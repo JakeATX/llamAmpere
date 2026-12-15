@@ -811,6 +811,9 @@ llama_build_and_test(test-lid-gather.cpp) # [ROUNDFIX] pooled-key gather read in
 llama_build_and_test(test-mtp-vocab.cpp)
 llama_build_and_test(test-mtp-vocab-builtin.cpp ../src/llama-mtp-vocab-builtin.cpp)
 if (NOT WIN32)
+    # fork (MOE-RAM-TIER, issue #196): CPU-only bounded hot-expert RAM tier test
+    llama_build_and_test(test-moe-ram-tier.cpp ../src/llama-moe-ram-tier.cpp)
+    target_include_directories(test-moe-ram-tier PRIVATE ${PROJECT_SOURCE_DIR}/src)
     # fork (NVMETIER): CPU-only NVMe expert tier test (O_DIRECT reads, eviction, bytes equal to the file)
     llama_build_and_test(test-moe-nvme-tier.cpp ../src/llama-moe-nvme.cpp ../src/llama-moe-nvme-stripe.cpp)
     target_include_directories(test-moe-nvme-tier PRIVATE ${PROJECT_SOURCE_DIR}/src)

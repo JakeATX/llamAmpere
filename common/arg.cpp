@@ -4178,6 +4178,49 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         }
     ));
     add_opt(common_arg(
+        {"--moe-ram-mib"}, "off|auto|N",
+        "bounded hot-expert RAM tier budget in MiB for host MoE experts exceeding RAM (default: auto — engages only when host experts exceed usable RAM; off/0 disables; N sets an explicit MiB cap)",
+        [](common_params &, const std::string & value) {
+            if (value == "off" || value == "0" || value == "auto") {
+                common_set_env("LLAMA_MOE_RAM_MIB", value);
+                return;
+            }
+            char * end = nullptr;
+            errno = 0;
+            const long long mib = strtoll(value.c_str(), &end, 10);
+            if (errno != 0 || end == value.c_str() || *end != '\0' || mib <= 0 || mib > 16ll * 1024 * 1024) {
+                throw std::invalid_argument("expected off, 0, auto, or a positive MiB budget");
+            }
+            common_set_env("LLAMA_MOE_RAM_MIB", value);
+        }
+    ).set_env("LLAMA_MOE_RAM_MIB"));
+    add_opt(common_arg(
+        {"--moe-ram-headroom-mib"}, "N",
+        "RAM headroom in MiB left free when auto-sizing --moe-ram-mib (default: host RAM headroom)",
+        [](common_params &, const std::string & value) {
+            char * end = nullptr;
+            errno = 0;
+            const long long mib = strtoll(value.c_str(), &end, 10);
+            if (errno != 0 || end == value.c_str() || *end != '\0' || mib < 0 || mib > 16ll * 1024 * 1024) {
+                throw std::invalid_argument("expected a non-negative MiB value");
+            }
+            common_set_env("LLAMA_MOE_RAM_TIER_HEADROOM_MIB", value);
+        }
+    ).set_env("LLAMA_MOE_RAM_TIER_HEADROOM_MIB"));
+    add_opt(common_arg(
+        {"--moe-ram-reserve-mib"}, "N",
+        "extra page-cache reserve in MiB for non-expert host tensors (e.g. PLE table) when auto-sizing --moe-ram-mib (default: 0)",
+        [](common_params &, const std::string & value) {
+            char * end = nullptr;
+            errno = 0;
+            const long long mib = strtoll(value.c_str(), &end, 10);
+            if (errno != 0 || end == value.c_str() || *end != '\0' || mib < 0 || mib > 16ll * 1024 * 1024) {
+                throw std::invalid_argument("expected a non-negative MiB value");
+            }
+            common_set_env("LLAMA_MOE_RAM_RESERVE_MIB", value);
+        }
+    ).set_env("LLAMA_MOE_RAM_RESERVE_MIB"));
+    add_opt(common_arg(
         {"--moe-profile"}, "FILE",
         "warm the startup card hot set from measured expert usage (fn/fast profile format)",
         [](common_params &, const std::string & value) { common_set_env("GGML_MOE_CACHE_PROFILE_LOAD", value); }

@@ -3,6 +3,7 @@
 #include "llama-impl.h"
 #include "llama-model.h"
 #include "llama-moe-arena.h"
+#include "llama-moe-ram-tier.h"
 
 #include <algorithm>
 #include <cerrno>
@@ -398,7 +399,7 @@ size_t llama_ink_host_layer_span(const void * ptr, ggml_backend_buffer_type_t bu
 }
 
 void llama_ink_host_prepare(const llama_model & model, ggml_backend_buffer_type_t buft_dev) {
-    if (model.ink_host_pin() || model.hparams.n_expert == 0) {
+    if (model.ink_host_pin() || model.hparams.n_expert == 0 || llama_moe_ram_tier_global() != nullptr) {
         return;
     }
     if (const auto * ink_buf = model.ink_host_buffer()) {

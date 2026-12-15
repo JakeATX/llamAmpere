@@ -14,6 +14,7 @@
 #include "llama-cparams.h"
 #include "llama-model-loader.h"
 #include "llama-moe-nvme.h"
+#include "llama-moe-ram-tier.h"
 
 #include "llama-kv-cache.h"
 #include "llama-kv-cache-iswa.h"
@@ -2477,6 +2478,7 @@ llama_model::~llama_model() {
         pimpl->ink_host_pin.reset();
     }
     llama_moe_nvme_global_release(this); // fork (NVMETIER): no-op unless LLAMA_MOE_NVME_TIER=1
+    llama_moe_ram_tier_global_release(this); // fork (MOE-RAM-TIER): zero-overhead no-op when inactive
     for (const void * data : moe_bank_registered) {
         ggml_moe_bank_unregister(data);
     }
@@ -2831,7 +2833,7 @@ struct ink_host_load {
 
 static ink_host_load prepare_ink_host_load(const llama_model & model, llama_model_loader & ml, int n_gpu_layers, bool use_mlock) {
     if (!llama_ink_host_direct_enabled() || llama_ink_host_has_overrides() || ml.no_alloc || ml.files.empty() ||
-            ml.use_moe_arena || llama_moe_nvme_enabled() || ml.overlay_idx >= 0 || n_gpu_layers <= 0 ||
+            ml.use_moe_arena || llama_moe_nvme_enabled() || llama_moe_ram_tier_explicit() || ml.overlay_idx >= 0 || n_gpu_layers <= 0 ||
             model.hparams.n_expert == 0 || model.n_devices() != 1 || model.devices.empty() ||
             !llama_ink_stream::wanted(model) || (ml.use_mmap && use_mlock)) {
         return {};
@@ -3828,6 +3830,8 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
     hydra_make_twins(); // HYDRA: the card-1 copies of the data-parallel layers' weights (no-op without the policy)
     if (llama_moe_nvme_enabled()) {
         llama_moe_nvme_setup(*this, ml); // fork (NVMETIER)
+    } else {
+        llama_moe_ram_tier_setup(*this, ml); // fork (MOE-RAM-TIER): bounded hot-expert RAM tier
     }
 
     // Transfer mmap ownership into pimpl before background PLE warm-up threads start so any later error during load

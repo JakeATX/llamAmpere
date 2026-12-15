@@ -8,7 +8,9 @@
 #include "llama-impl.h"
 #include "llama-memory.h"
 #include "llama-model.h"
+#include "llama-ink-host.h"
 #include "llama-moe-nvme.h"
+#include "llama-moe-ram-tier.h"
 #include "llama-moe-onegraph.h"
 #include "ggml-h2d-budget.h"
 
@@ -539,11 +541,13 @@ struct llama_moe_cache::impl {
         size_t bytes  = 0;
     };
 
-    // fork (INKOFFLOAD): LLAMA_MOE_CACHE_MAX_BATCH raises the largest ubatch that runs through the cache (default 32).
-    // Without op offload (small cards with looped layers), larger prompt ubatches would otherwise run on the CPU.
+    // fork (INKOFFLOAD / MOE-RAM-TIER): LLAMA_MOE_CACHE_MAX_BATCH raises the largest ubatch that runs through the cache
+    // (default 32; 512 when the bounded hot-expert RAM tier is active so 33..512-token prompts stay on O_DIRECT reads
+    // instead of faulting all experts through cold mmap).
     const int64_t max_batch = [] {
         const char * env = getenv("LLAMA_MOE_CACHE_MAX_BATCH");
-        const long long v = env ? atoll(env) : 32;
+        const long long def = llama_moe_ram_tier_global() != nullptr ? 512 : 32;
+        const long long v = env ? atoll(env) : def;
         return (int64_t) std::max(1LL, std::min(v, 65536LL));
     }();
 
@@ -741,6 +745,10 @@ struct llama_moe_cache::impl {
     // fork (NVMETIER, LLAMA_MOE_NVME_TIER=1): the uploads read the host experts from the RAM tier, which reads the
     // missing ones from the model file; nullptr (the default) reads them from the mapping as before
     llama_moe_nvme_tier * nvme = llama_moe_nvme_global();
+    // fork (MOE-RAM-TIER, issue #196): bounded hot-expert RAM pool with O_DIRECT cold misses & optional CUDA pinning.
+    // nullptr when inactive (zero overhead on normal models that fit in RAM).
+    llama_moe_ram_tier  * ram_tier = llama_moe_ram_tier_global();
+    mutable std::vector<uint8_t> ram_stage_buf; // ephemeral staging buffer when tiny RAM tier is saturated
     // host bytes of an upload: the RAM tier copy when the tier is on
     const uint8_t * host_src(const ggml_tensor * w, size_t offs, size_t size) const {
         const uint8_t * p = (const uint8_t *) w->data + offs;
@@ -750,6 +758,39 @@ struct llama_moe_cache::impl {
             }
         }
         return p;
+    }
+    // Upload a single expert [e] of `w` into `bank` slot [s] through ram_tier (DMA from pinned pool, or O_DIRECT stage).
+    void ram_tier_upload_expert(ggml_backend_t backend, ggml_tensor * bank, const ggml_tensor * w,
+                                int32_t e, int32_t s, bool async) {
+        const size_t expert_size = bank->nb[2];
+        const uint8_t * host_p = (const uint8_t *) w->data + (size_t) e * w->nb[2];
+        const void * src = ram_tier->lookup_resident(host_p, expert_size);
+        if (src == nullptr) {
+            src = ram_tier->ensure(host_p, expert_size);
+        }
+        if (src != nullptr) {
+            if (async && !tsplit) {
+                ggml_backend_tensor_set_async(backend, bank, src, (size_t) s * expert_size, expert_size);
+            } else {
+                ggml_backend_tensor_set(bank, src, (size_t) s * expert_size, expert_size);
+            }
+            return;
+        }
+        if (ram_tier->contains(host_p, expert_size)) {
+            if (ram_stage_buf.size() < expert_size) {
+                ram_stage_buf.resize(expert_size);
+            }
+            if (ram_tier->read(host_p, expert_size, ram_stage_buf.data())) {
+                // Synchronous upload so ram_stage_buf can be reused safely on the next expert.
+                ggml_backend_tensor_set(bank, ram_stage_buf.data(), (size_t) s * expert_size, expert_size);
+                return;
+            }
+        }
+        if (async && !tsplit) {
+            ggml_backend_tensor_set_async(backend, bank, host_p, (size_t) s * expert_size, expert_size);
+        } else {
+            ggml_backend_tensor_set(bank, host_p, (size_t) s * expert_size, expert_size);
+        }
     }
     // fork (ONEGRAPH, LLAMA_MOE_ONEGRAPH=1, off by default): decode lookups on the GPU, misses served by a host worker
     // (llama-moe-onegraph.h). Declared last: it stops its worker before the rest of the cache goes away.
@@ -797,6 +838,8 @@ struct llama_moe_cache::impl {
     bool    og_pf_paused = false;
     std::vector<int32_t> og_ids;
     std::vector<moe_cache_lru::fill> og_fills, og_cpu;
+    void * og_ram_stage       = nullptr; // pinned ONEGRAPH staging buffer (only when tiny ram_tier has <64 slots/pool)
+    size_t og_ram_stage_bytes = 0;
     std::unique_ptr<llama_moe_og> og;
 
 
@@ -925,10 +968,11 @@ struct llama_moe_cache::impl {
                 }
             }
             if (const char * nw = getenv("LLAMA_MOE_CACHE_NOWAIT"); nw && atoi(nw) != 0) {
-                if (stage_on) {
+                if (stage_on && ram_tier == nullptr) {
                     nowait_on = true;
                 } else {
-                    LLAMA_LOG_WARN("%s: [MCROUND] LLAMA_MOE_CACHE_NOWAIT=%s ignored: requires LLAMA_MOE_CACHE_ROUND=1\n", __func__, nw);
+                    LLAMA_LOG_WARN("%s: [MCROUND] LLAMA_MOE_CACHE_NOWAIT=%s ignored: %s\n", __func__, nw,
+                            ram_tier != nullptr ? "off under the hot-expert RAM tier" : "requires LLAMA_MOE_CACHE_ROUND=1");
                 }
             }
             if (const char * ss = getenv("LLAMA_MOE_CACHE_SEED_SAVE"); ss && ss[0]) {
@@ -971,6 +1015,7 @@ struct llama_moe_cache::impl {
         const bool trace_requested = trace_env != nullptr && trace_env[0] != '\0';
         if (moe_prefetch != 0 && !no_alloc && !tsplit && devices.size() == 1 && !kvtail_ok &&
                 n_zero == 0 && !round_on && !stage_on && fewrow_r == 0 && !trace_requested &&
+                ram_tier == nullptr &&
                 model.layers.size() <= GGML_MOE_OG_PF_MAX_LAYERS &&
                 llama_moe_og::mode(model.arch == LLM_ARCH_QWEN4EXP && !kvtail_ok) == 1) {
             const char * kv = getenv("LLAMA_MOE_PREFETCH_K");
@@ -1211,10 +1256,11 @@ struct llama_moe_cache::impl {
         }
 
         if (!no_alloc) {
-            if (model.moe_arena_size() == 0) {
+            if (model.moe_arena_size() == 0 && ram_tier == nullptr) {
                 ramlock = llama_moe_ramlock::from_env((int32_t) layers.size(), (int32_t) model.hparams.n_expert);
             } else if (const char * g = getenv("LLAMA_MOE_RAM_LOCK_GIB"); g && atof(g) > 0.0) {
-                LLAMA_LOG_WARN("%s: [RAMLOCK] skipped: host experts are already pinned in the MoE arena\n", __func__);
+                LLAMA_LOG_WARN("%s: [RAMLOCK] skipped: host experts are already managed by %s\n", __func__,
+                        ram_tier != nullptr ? "the bounded hot-expert RAM tier" : "the MoE arena");
             }
             if (ramlock) {
                 for (const group & g : groups) {
@@ -1227,8 +1273,9 @@ struct llama_moe_cache::impl {
                 ramlock->start();
             }
             prefetch = llama_moe_prefetch::from_env((int32_t) layers.size());
-            if (prefetch && tsplit) {
-                LLAMA_LOG_INFO("%s: [INKTSPLIT] NEXTPF (uploads ahead of the lookup) is off under tensor split\n", __func__);
+            if (prefetch && (tsplit || ram_tier != nullptr)) {
+                LLAMA_LOG_INFO("%s: NEXTPF (uploads ahead of the lookup) is off under %s\n", __func__,
+                        ram_tier != nullptr ? "the hot-expert RAM tier" : "tensor split");
                 prefetch.reset();
             }
             if (prefetch && (round_on || det_on)) {
@@ -1318,7 +1365,9 @@ struct llama_moe_cache::impl {
             LLAMA_LOG_WARN("%s: [ONEGRAPH] off: one device and one expert count only\n", __func__);
             return;
         }
-        // the host experts the GPU copies misses from (looped visits share their canonical layer's tensors)
+        // the host experts the GPU copies misses from (looped visits share their canonical layer's tensors).
+        // When the bounded hot-expert RAM tier is active, register ONLY its bounded pool buffers (plus a small
+        // staging buffer if a pool has < GGML_MOE_OG_MAX_IDS slots) instead of pinning the full model file mapping!
         struct pin_range {
             ggml_backend_buffer_t buf;
             void * data;
@@ -1326,14 +1375,44 @@ struct llama_moe_cache::impl {
         };
         std::vector<pin_range> pins;
         std::set<const void *> seen;
+        size_t max_tuple_bytes = 0;
         for (const layer & l : layers) {
             if (l.ig < 0) {
                 continue;
             }
+            size_t tuple_bytes = 0;
             for (const ggml_tensor * w : l.experts) {
+                tuple_bytes += w->nb[1] * w->ne[1];
                 const size_t span = w->ne[2] > 0 ? (size_t) (w->ne[2] - 1) * (size_t) w->nb[2] + (size_t) w->nb[1] * (size_t) w->ne[1] : 0;
                 if (span > 0 && seen.insert(w->data).second) {
-                    pins.push_back({ w->buffer, w->data, span });
+                    if (ram_tier == nullptr || !ram_tier->contains(w->data, span)) {
+                        pins.push_back({ w->buffer, w->data, span });
+                    }
+                }
+            }
+            max_tuple_bytes = std::max(max_tuple_bytes, tuple_bytes);
+        }
+        if (ram_tier != nullptr) {
+            for (const auto & pr : ram_tier->pin_ranges()) {
+                pins.push_back({ nullptr, pr.first, pr.second });
+            }
+            if (ram_tier->min_pool_slots() < (size_t) GGML_MOE_OG_MAX_COPY) {
+                const size_t max_og_exp = std::min<size_t>((size_t) GGML_MOE_OG_MAX_IDS, (size_t) og_n_expert);
+                const size_t need_stage = ((max_og_exp * (max_tuple_bytes + 256) + 4095) & ~(size_t) 4095);
+                if (need_stage > (64ull << 20)) {
+                    LLAMA_LOG_WARN("%s: [ONEGRAPH] off: bounded RAM tier pool has only %zu slots (< %d) and staging would need %.1f MiB; using regular MoE cache path\n",
+                            __func__, ram_tier->min_pool_slots(), GGML_MOE_OG_MAX_COPY, need_stage / 1048576.0);
+                    return;
+                }
+                if (need_stage > 0) {
+                    og_ram_stage = llama_ink_host_alloc(need_stage);
+                    if (og_ram_stage == nullptr) {
+                        LLAMA_LOG_WARN("%s: [ONEGRAPH] off: failed to allocate %.1f MiB staging buffer for RAM tier\n",
+                                __func__, need_stage / 1048576.0);
+                        return;
+                    }
+                    og_ram_stage_bytes = need_stage;
+                    pins.push_back({ nullptr, og_ram_stage, og_ram_stage_bytes });
                 }
             }
         }
@@ -1444,20 +1523,62 @@ struct llama_moe_cache::impl {
             GGML_ABORT("the MoE cache is too small for the experts selected in layer %d", il);
         }
         size_t bytes = 0;
-        for (size_t ip = 0; ip < l.experts.size(); ++ip) {
-            const ggml_tensor * w    = l.experts[ip];
-            ggml_tensor       * bank = g.banks[ip];
-            const size_t expert_size = bank->nb[2];
-            for (size_t i = 0; i < og_fills.size();) {
-                size_t n = 1;
-                while (w->nb[2] == expert_size && i + n < og_fills.size() && og_fills[i + n].expert == og_fills[i].expert + (int32_t) n &&
-                        og_fills[i + n].slot == og_fills[i].slot + (int32_t) n) {
-                    n++;
+        if (ram_tier != nullptr && !og_fills.empty()) {
+            // GPU is spinning waiting on rec.need == 1, so every prior og_serve copy has 100% completed.
+            ram_tier->epoch();
+            std::vector<std::pair<const void *, size_t>> want;
+            want.reserve(l.experts.size() * og_fills.size());
+            for (size_t ip = 0; ip < l.experts.size(); ++ip) {
+                const ggml_tensor * w = l.experts[ip];
+                const size_t expert_size = g.banks[ip]->nb[2];
+                for (const auto & f : og_fills) {
+                    want.emplace_back((const uint8_t *) w->data + (size_t) f.expert * w->nb[2], expert_size);
                 }
-                copies.push_back({ (uint64_t) (uintptr_t) ((const uint8_t *) w->data + og_fills[i].expert*w->nb[2]),
-                                   (uint64_t) (uintptr_t) ((uint8_t *) bank->data + og_fills[i].slot*expert_size), (uint64_t) (n*expert_size) });
-                bytes += n*expert_size;
-                i += n;
+            }
+            ram_tier->ensure_many(want);
+            size_t stage_off = 0;
+            for (size_t ip = 0; ip < l.experts.size(); ++ip) {
+                const ggml_tensor * w    = l.experts[ip];
+                ggml_tensor       * bank = g.banks[ip];
+                const size_t expert_size = bank->nb[2];
+                for (const auto & f : og_fills) {
+                    const uint8_t * host_p = (const uint8_t *) w->data + (size_t) f.expert * w->nb[2];
+                    const void * src = ram_tier->lookup_resident(host_p, expert_size);
+                    if (src == nullptr) {
+                        if (ram_tier->contains(host_p, expert_size)) {
+                            if (og_ram_stage != nullptr && stage_off + expert_size <= og_ram_stage_bytes) {
+                                uint8_t * dst_s = (uint8_t *) og_ram_stage + stage_off;
+                                if (ram_tier->read(host_p, expert_size, dst_s)) {
+                                    src = dst_s;
+                                    stage_off += (expert_size + 63u) & ~(size_t) 63u;
+                                }
+                            }
+                        } else {
+                            src = host_p;
+                        }
+                    }
+                    copies.push_back({ (uint64_t) (uintptr_t) src,
+                                       (uint64_t) (uintptr_t) ((uint8_t *) bank->data + (size_t) f.slot * expert_size),
+                                       (uint64_t) expert_size });
+                    bytes += expert_size;
+                }
+            }
+        } else {
+            for (size_t ip = 0; ip < l.experts.size(); ++ip) {
+                const ggml_tensor * w    = l.experts[ip];
+                ggml_tensor       * bank = g.banks[ip];
+                const size_t expert_size = bank->nb[2];
+                for (size_t i = 0; i < og_fills.size();) {
+                    size_t n = 1;
+                    while (w->nb[2] == expert_size && i + n < og_fills.size() && og_fills[i + n].expert == og_fills[i].expert + (int32_t) n &&
+                            og_fills[i + n].slot == og_fills[i].slot + (int32_t) n) {
+                        n++;
+                    }
+                    copies.push_back({ (uint64_t) (uintptr_t) ((const uint8_t *) w->data + og_fills[i].expert*w->nb[2]),
+                                       (uint64_t) (uintptr_t) ((uint8_t *) bank->data + og_fills[i].slot*expert_size), (uint64_t) (n*expert_size) });
+                    bytes += n*expert_size;
+                    i += n;
+                }
             }
         }
         stats & st = og_ids.size() <= (size_t) 8*n_expert_used ? stats_small : stats_large;
@@ -1781,7 +1902,11 @@ struct llama_moe_cache::impl {
                 for (size_t ip = 0; ip < l.experts.size(); ++ip) {
                     const ggml_tensor * w    = l.experts[ip];
                     ggml_tensor       * bank = g.banks[ip];
-                    ggml_backend_tensor_set(bank, (const uint8_t *) w->data + lru.key_expert(key)*w->nb[2], s*bank->nb[2], bank->nb[2]);
+                    if (ram_tier != nullptr) {
+                        ram_tier_upload_expert(devices[g.id].backend, bank, w, lru.key_expert(key), s, false);
+                    } else {
+                        ggml_backend_tensor_set(bank, (const uint8_t *) w->data + lru.key_expert(key)*w->nb[2], s*bank->nb[2], bank->nb[2]);
+                    }
                 }
             }
             n_seeded += rank.size();
@@ -1851,6 +1976,12 @@ struct llama_moe_cache::impl {
         }
         if (trace != nullptr) {
             fclose(trace);
+        }
+        og.reset(); // stop ONEGRAPH worker & unpin og_ram_stage before freeing it
+        if (og_ram_stage != nullptr) {
+            llama_ink_host_free(og_ram_stage, og_ram_stage_bytes);
+            og_ram_stage = nullptr;
+            og_ram_stage_bytes = 0;
         }
     }
 
@@ -2047,6 +2178,10 @@ struct llama_moe_cache::impl {
             ggml_backend_tensor_get_async(backend, sel, ids.data(), 0, sel_bytes);
             ggml_backend_synchronize(backend);
         }
+        if (ram_tier != nullptr) {
+            // Backend is synchronized above: every prior H2D copy from the RAM tier has completed.
+            ram_tier->epoch();
+        }
         if (split.active()) {
             split.on_ids(il, sel->src[0]->ne[1]); // fork (INKCACHEUX) #249: layer interval, ids to ids
         }
@@ -2156,35 +2291,57 @@ struct llama_moe_cache::impl {
 
         // upload the missing experts, consecutive experts going to consecutive slots are uploaded together
         size_t bytes = 0;
-        if (nvme != nullptr && !fills.empty()) {
-            // fork (NVMETIER): read every missing expert of the layer into the RAM tier at once (parallel reads)
+        if (ram_tier != nullptr && !fills.empty()) {
             std::vector<std::pair<const void *, size_t>> want;
-            for (const ggml_tensor * w : l.experts) {
+            want.reserve(l.experts.size() * fills.size());
+            for (size_t ip = 0; ip < l.experts.size(); ++ip) {
+                const ggml_tensor * w = l.experts[ip];
+                const size_t expert_size = g.banks[ip]->nb[2];
                 for (const auto & f : fills) {
-                    want.emplace_back((const uint8_t *) w->data + f.expert*w->nb[2], (size_t) w->nb[2]);
+                    want.emplace_back((const uint8_t *) w->data + (size_t) f.expert * w->nb[2], expert_size);
                 }
             }
-            nvme->ensure_many(want);
-        }
-        for (size_t ip = 0; ip < l.experts.size(); ++ip) {
-            const ggml_tensor * w    = l.experts[ip];
-            ggml_tensor       * bank = g.banks[ip];
-            const size_t expert_size = bank->nb[2];
-            for (size_t i = 0; i < fills.size();) {
-                size_t n = 1;
-                while (w->nb[2] == expert_size && i + n < fills.size() && fills[i + n].expert == fills[i].expert + (int32_t) n && fills[i + n].slot == fills[i].slot + (int32_t) n) {
-                    n++;
+            ram_tier->ensure_many(want);
+            for (size_t ip = 0; ip < l.experts.size(); ++ip) {
+                const ggml_tensor * w    = l.experts[ip];
+                ggml_tensor       * bank = g.banks[ip];
+                const size_t expert_size = bank->nb[2];
+                for (const auto & f : fills) {
+                    ram_tier_upload_expert(backend, bank, w, f.expert, f.slot, true);
+                    bytes += expert_size;
                 }
-                const uint8_t * src = nvme ? host_src(w, fills[i].expert*w->nb[2], n*expert_size) : (const uint8_t *) w->data + fills[i].expert*w->nb[2];
-                if (tsplit) {
-                    // [INKTSPLIT] whole experts at a slot offset: the meta buffer cuts the write per card. Synchronous:
-                    // the backend was synchronized after the ids were read and nothing was queued on it since.
-                    ggml_backend_tensor_set(bank, src, fills[i].slot*expert_size, n*expert_size);
-                } else {
-                    ggml_backend_tensor_set_async(backend, bank, src, fills[i].slot*expert_size, n*expert_size);
+            }
+        } else {
+            if (nvme != nullptr && !fills.empty()) {
+                // fork (NVMETIER): read every missing expert of the layer into the RAM tier at once (parallel reads)
+                std::vector<std::pair<const void *, size_t>> want;
+                for (const ggml_tensor * w : l.experts) {
+                    for (const auto & f : fills) {
+                        want.emplace_back((const uint8_t *) w->data + f.expert*w->nb[2], (size_t) w->nb[2]);
+                    }
                 }
-                bytes += n*expert_size;
-                i += n;
+                nvme->ensure_many(want);
+            }
+            for (size_t ip = 0; ip < l.experts.size(); ++ip) {
+                const ggml_tensor * w    = l.experts[ip];
+                ggml_tensor       * bank = g.banks[ip];
+                const size_t expert_size = bank->nb[2];
+                for (size_t i = 0; i < fills.size();) {
+                    size_t n = 1;
+                    while (w->nb[2] == expert_size && i + n < fills.size() && fills[i + n].expert == fills[i].expert + (int32_t) n && fills[i + n].slot == fills[i].slot + (int32_t) n) {
+                        n++;
+                    }
+                    const uint8_t * src = nvme ? host_src(w, fills[i].expert*w->nb[2], n*expert_size) : (const uint8_t *) w->data + fills[i].expert*w->nb[2];
+                    if (tsplit) {
+                        // [INKTSPLIT] whole experts at a slot offset: the meta buffer cuts the write per card. Synchronous:
+                        // the backend was synchronized after the ids were read and nothing was queued on it since.
+                        ggml_backend_tensor_set(bank, src, fills[i].slot*expert_size, n*expert_size);
+                    } else {
+                        ggml_backend_tensor_set_async(backend, bank, src, fills[i].slot*expert_size, n*expert_size);
+                    }
+                    bytes += n*expert_size;
+                    i += n;
+                }
             }
         }
 
@@ -2345,8 +2502,12 @@ struct llama_moe_cache::impl {
                 for (size_t ip = 0; ip < l.experts.size(); ++ip) {
                     const ggml_tensor * w    = l.experts[ip];
                     ggml_tensor       * bank = g.banks[ip];
-                    const uint8_t * src = nvme ? host_src(w, e*w->nb[2], bank->nb[2]) : (const uint8_t *) w->data + e*w->nb[2];
-                    ggml_backend_tensor_set_async(backend, bank, src, s*bank->nb[2], bank->nb[2]);
+                    if (ram_tier != nullptr) {
+                        ram_tier_upload_expert(backend, bank, w, e, s, true);
+                    } else {
+                        const uint8_t * src = nvme ? host_src(w, e*w->nb[2], bank->nb[2]) : (const uint8_t *) w->data + e*w->nb[2];
+                        ggml_backend_tensor_set_async(backend, bank, src, s*bank->nb[2], bank->nb[2]);
+                    }
                     stats_small.bytes += bank->nb[2];
                 }
                 n_swap++;
@@ -2758,7 +2919,7 @@ struct llama_moe_cache::impl {
     // (LLAMA_MOE_KVTAIL_D2D=1: one device copy from the slot that goes, one sync per call).
     void kvtail_keep_hot(group & g, int32_t n_keep, int32_t n_live) {
         moe_cache_lru & lru = g.lru;
-        if (kvtail_hot <= 0 || nvme != nullptr || n_keep <= 0) {
+        if (kvtail_hot <= 0 || nvme != nullptr || ram_tier != nullptr || n_keep <= 0) {
             return; // (the RAM tier of LLAMA_MOE_NVME_TIER reads through its own batches: no moves there)
         }
         auto heat = [&](int32_t key) { return lru.decayed_crf(lru.key_layer(key), key); };
@@ -3244,8 +3405,8 @@ struct llama_moe_cache::impl {
                     res_bytes += (size_t) n*slot_bytes(g);
                 }
                 const layer & l = layers[il];
-                if (nvme != nullptr) {
-                    // fork (NVMETIER): queued, read into the RAM tier in parallel batches below
+                if (nvme != nullptr || ram_tier != nullptr) {
+                    // fork (NVMETIER / MOE-RAM-TIER): queued, read through the bounded RAM tier in parallel batches below
                     for (size_t ip = 0; ip < l.experts.size(); ++ip) {
                         for (int32_t k = 0; k < n; ++k) {
                             nvme_refill.push_back({ l.experts[ip], g.banks[ip], e + k, s + k });
@@ -3273,7 +3434,7 @@ struct llama_moe_cache::impl {
                 s += n;
             }
         }
-        if (nvme != nullptr) {
+        if (nvme != nullptr || ram_tier != nullptr) {
             nvme_refill_flush();
         }
         if (!ops.empty() && !(use_up && up(ops))) {
@@ -3304,6 +3465,22 @@ struct llama_moe_cache::impl {
     static constexpr size_t nvme_refill_batch = 256u << 20;
     void nvme_refill_flush() {
         if (nvme_refill.empty()) {
+            return;
+        }
+        if (ram_tier != nullptr) {
+            ram_tier->epoch();
+            std::vector<std::pair<const void *, size_t>> want;
+            want.reserve(nvme_refill.size());
+            for (const auto & u : nvme_refill) {
+                want.emplace_back((const uint8_t *) u.w->data + (size_t) u.e * u.w->nb[2], (size_t) u.bank->nb[2]);
+            }
+            ram_tier->ensure_many(want);
+            for (const auto & u : nvme_refill) {
+                ram_tier_upload_expert(nullptr, u.bank, u.w, u.e, u.s, false);
+            }
+            nvme_refill.clear();
+            nvme_refill_bytes = 0;
+            ram_tier->epoch();
             return;
         }
         nvme->epoch();
@@ -3351,6 +3528,9 @@ struct llama_moe_cache::impl {
         }
         if (nvme != nullptr) {
             nvme->print_stats("MoE cache");
+        }
+        if (ram_tier != nullptr) {
+            ram_tier->print_stats("MoE cache");
         }
     }
 
@@ -3443,10 +3623,16 @@ struct llama_moe_cache::impl {
                     ggml_tensor       * bank = g.banks[ip];
                     const size_t expert_size = bank->nb[2];
                     for (size_t k = 0; k < n; ) {
-                        size_t run = w->nb[2] == expert_size ? n - k : 1;
-                        ggml_backend_tensor_set(bank, (const uint8_t *) w->data + (e + k)*w->nb[2], (s + k)*expert_size, run*expert_size);
-                        bytes += run*expert_size;
-                        k += run;
+                        if (ram_tier != nullptr) {
+                            ram_tier_upload_expert(nullptr, bank, w, e + (int32_t) k, (int32_t) (s + k), false);
+                            bytes += expert_size;
+                            k++;
+                        } else {
+                            size_t run = w->nb[2] == expert_size ? n - k : 1;
+                            ggml_backend_tensor_set(bank, (const uint8_t *) w->data + (e + k)*w->nb[2], (s + k)*expert_size, run*expert_size);
+                            bytes += run*expert_size;
+                            k += run;
+                        }
                     }
                 }
                 s += n;

@@ -1,0 +1,402 @@
+// fork (MOE-RAM-TIER, issue #196): CPU-only unit test for the bounded hot-expert RAM tier.
+// Verifies:
+//   1. Pure budget planner (auto zero-overhead when experts fit, auto engage when exceeding RAM, explicit cap, off).
+//   2. Hard bounded RAM ceiling (allocated <= budget, resident <= allocated <= budget) across multiple size classes.
+//   3. Bit-exact byte retrieval across unaligned O_DIRECT cold misses, hot hits, and streamed multi-expert reads.
+//   4. 2-bit CLOCK eviction retaining frequently-used hot experts over cold ones.
+//   5. Epoch protection and saturation bypass (never overflows budget even when one window > pool capacity).
+//   6. Ranked (layer, expert) STRP warm-seeding without evictions.
+//   7. Multi-thread safety under concurrent ensure / ensure_many / read / epoch stress.
+#include "llama-moe-ram-tier.h"
+
+#include <atomic>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <random>
+#include <string>
+#include <thread>
+#include <utility>
+#include <vector>
+
+static int n_fail = 0;
+#define CHECK(c) do { if (!(c)) { fprintf(stderr, "FAIL %s:%d: %s\n", __FILE__, __LINE__, #c); n_fail++; } } while (0)
+
+static void test_budget_planner() {
+    constexpr size_t GiB = 1ull << 30;
+    constexpr size_t MiB = 1ull << 20;
+
+    // 1. Explicitly off: never engages
+    {
+        llama_moe_ram_budget_input in;
+        in.mode              = llama_moe_ram_mode::off;
+        in.host_expert_bytes = 47 * GiB;
+        in.available_bytes   = 32 * GiB;
+        in.headroom_bytes    = 7 * GiB;
+        const auto p = llama_moe_ram_tier_plan_budget(in);
+        CHECK(!p.engage);
+        CHECK(p.budget_bytes == 0);
+    }
+
+    // 2. Auto mode when all host experts already fit in usable RAM -> zero overhead (inactive)
+    {
+        llama_moe_ram_budget_input in;
+        in.mode              = llama_moe_ram_mode::automatic;
+        in.host_expert_bytes = 18 * GiB;
+        in.available_bytes   = 80 * GiB;
+        in.headroom_bytes    = 7 * GiB;
+        const auto p = llama_moe_ram_tier_plan_budget(in);
+        CHECK(!p.engage);
+        CHECK(p.budget_bytes == 0);
+    }
+
+    // 3. Auto mode when host experts exceed usable RAM (Issue #196 scenario: 47 GiB experts on 34 GiB available)
+    {
+        llama_moe_ram_budget_input in;
+        in.mode              = llama_moe_ram_mode::automatic;
+        in.host_expert_bytes = 47 * GiB;
+        in.available_bytes   = 34 * GiB;
+        in.headroom_bytes    = 7 * GiB;
+        in.reserve_bytes     = 2 * GiB;
+        in.staging_bytes     = 64 * MiB;
+        const auto p = llama_moe_ram_tier_plan_budget(in);
+        CHECK(p.engage);
+        CHECK(p.budget_bytes == 25 * GiB - 64 * MiB);
+    }
+
+    // 4. Auto mode when usable RAM is below minimum budget -> stays inactive
+    {
+        llama_moe_ram_budget_input in;
+        in.mode              = llama_moe_ram_mode::automatic;
+        in.host_expert_bytes = 47 * GiB;
+        in.available_bytes   = 7 * GiB + 32 * MiB;
+        in.headroom_bytes    = 7 * GiB;
+        in.staging_bytes     = 64 * MiB;
+        const auto p = llama_moe_ram_tier_plan_budget(in);
+        CHECK(!p.engage);
+        CHECK(p.budget_bytes == 0);
+    }
+
+    // 5. Explicit MiB cap: clamps to min(explicit, host_expert_bytes)
+    {
+        llama_moe_ram_budget_input in;
+        in.mode              = llama_moe_ram_mode::explicit_mib;
+        in.explicit_bytes    = 2048 * MiB;
+        in.host_expert_bytes = 18 * GiB;
+        in.available_bytes   = 80 * GiB;
+        const auto p = llama_moe_ram_tier_plan_budget(in);
+        CHECK(p.engage);
+        CHECK(p.budget_bytes == 2048 * MiB);
+
+        in.explicit_bytes = 32 * GiB;
+        const auto p2 = llama_moe_ram_tier_plan_budget(in);
+        CHECK(p2.engage);
+        CHECK(p2.budget_bytes == 18 * GiB);
+    }
+}
+
+#if defined(__linux__)
+#include <fcntl.h>
+#include <sys/mman.h>
+#include <unistd.h>
+
+static size_t align_up_64(size_t n) { return (n + 63) & ~(size_t) 63; }
+static size_t align_up_4k(size_t n) { return (n + 4095) & ~(size_t) 4095; }
+
+int main() {
+    test_budget_planner();
+
+    const char * tmp = getenv("TMPDIR");
+    std::string path = std::string(tmp && *tmp ? tmp : "/tmp") + "/test-moe-ram-tier-XXXXXX";
+    std::vector<char> name(path.begin(), path.end());
+    name.push_back('\0');
+    const int wfd = mkstemp(name.data());
+    if (wfd < 0) {
+        perror("mkstemp");
+        return 1;
+    }
+
+    // Build a synthetic model file with TWO heterogeneous expert tensors at unaligned offsets.
+    const size_t head_a   = 777;
+    const size_t stride_a = (1u << 20) + 4100; // ~1 MiB + odd bytes (size class 0)
+    const int64_t n_exp   = 24;
+    const size_t gap      = 1333;
+    const size_t head_b   = head_a + stride_a * (size_t) n_exp + gap;
+    const size_t stride_b = (512u << 10) + 777; // ~512 KiB + odd bytes (size class 1)
+    const size_t tail     = 3000;
+    const size_t size     = head_b + stride_b * (size_t) n_exp + tail;
+
+    std::vector<char> bytes(size);
+    std::mt19937_64 rng(1337);
+    for (auto & c : bytes) {
+        c = (char) rng();
+    }
+    if (write(wfd, bytes.data(), size) != (ssize_t) size) {
+        perror("write");
+        close(wfd);
+        unlink(name.data());
+        return 1;
+    }
+    fsync(wfd);
+    close(wfd);
+
+    const int fd = open(name.data(), O_RDONLY);
+    CHECK(fd >= 0);
+    posix_fadvise(fd, 0, 0, POSIX_FADV_DONTNEED);
+    char * map = (char *) mmap(nullptr, size, PROT_READ, MAP_SHARED, fd, 0);
+    CHECK(map != MAP_FAILED);
+
+    const char * host_a = map + head_a;
+    const char * host_b = map + head_b;
+    auto file_a = [&](size_t o) { return bytes.data() + head_a + o; };
+    auto file_b = [&](size_t o) { return bytes.data() + head_b + o; };
+
+    // -------------------------------------------------------------------------
+    // Test 1: Multi-size-class bounded pool, O_DIRECT cold misses & hot hits
+    // -------------------------------------------------------------------------
+    {
+        const size_t budget = 10u << 20; // 10 MiB hard ceiling for ~36 MiB of experts
+        llama_moe_ram_tier tier(budget, 4);
+        CHECK(tier.add(host_a, fd, head_a, stride_a, n_exp, 0, &tier));
+        CHECK(!tier.add(host_a, fd, head_a, stride_a, n_exp, 0, &tier)); // duplicate refused
+        CHECK(tier.add(host_b, fd, head_b, stride_b, n_exp, 0, &tier));
+        CHECK(tier.finalize(false)); // CPU-only test: unpinned anonymous pools
+        CHECK(tier.pool_count() == 2);
+
+        const llama_moe_ram_stats st0 = tier.stats();
+        CHECK(st0.allocated > 0);
+        CHECK(st0.allocated <= budget);
+        CHECK(st0.resident == 0);
+        CHECK(tier.pin_ranges().size() == 2);
+        CHECK(tier.ensure(map, 16) == nullptr);                         // before tensor A
+        CHECK(tier.ensure(host_b + stride_b * n_exp, 1) == nullptr);    // after tensor B
+        CHECK(tier.ensure(host_a, stride_a * 2) == nullptr);            // multi-expert ensure refused
+        printf("O_DIRECT: %s (allocated %.2f / %.2f MiB, %zu slots across %zu pools)\n",
+               st0.direct_files ? "yes" : "no (buffered + DONTNEED)",
+               st0.allocated / 1048576.0, st0.budget / 1048576.0, st0.total_slots, st0.n_pools);
+
+        std::uniform_int_distribution<int> pick(0, (int) n_exp - 1);
+        for (int round = 0; round < 200; ++round) {
+            tier.epoch();
+            std::vector<std::pair<const void *, size_t>> want;
+            std::vector<int> es;
+            const int k = 1 + (round % 3);
+            for (int i = 0; i < k; ++i) {
+                const int e = pick(rng);
+                es.push_back(e);
+                want.emplace_back(host_a + (size_t) e * stride_a, stride_a);
+                want.emplace_back(host_b + (size_t) e * stride_b, stride_b);
+            }
+            tier.ensure_many(want);
+            for (int e : es) {
+                CHECK(tier.resident(host_a, e));
+                CHECK(tier.resident(host_b, e));
+                const char * pa = (const char *) tier.lookup_resident(host_a + (size_t) e * stride_a, stride_a);
+                const char * pb = (const char *) tier.lookup_resident(host_b + (size_t) e * stride_b, stride_b);
+                CHECK(pa != nullptr && pa != host_a + (size_t) e * stride_a);
+                CHECK(pb != nullptr && pb != host_b + (size_t) e * stride_b);
+                CHECK(memcmp(pa, file_a((size_t) e * stride_a), stride_a) == 0);
+                CHECK(memcmp(pb, file_b((size_t) e * stride_b), stride_b) == 0);
+            }
+            const llama_moe_ram_stats st = tier.stats();
+            CHECK(st.allocated <= budget);
+            CHECK(st.resident <= st.allocated);
+            CHECK(st.resident <= budget);
+        }
+
+        const llama_moe_ram_stats st = tier.stats();
+        CHECK(st.evictions > 0);
+        CHECK(st.bypasses == 0);
+        CHECK(st.fallbacks == 0);
+        CHECK(st.misses > 0 && st.hits > 0);
+
+        // Streamed read() across arbitrary multi-expert offsets: bit-exact & zero pool misses!
+        const uint64_t misses_before = tier.stats().misses;
+        const uint64_t evicts_before = tier.stats().evictions;
+        for (int i = 0; i < 200; ++i) {
+            const bool use_a = (i % 2 == 0);
+            const char * h = use_a ? host_a : host_b;
+            const size_t s = use_a ? stride_a : stride_b;
+            const size_t total_len = s * (size_t) n_exp;
+            const size_t o = rng() % (total_len - 1);
+            const size_t n = 1 + rng() % std::min<size_t>(3 * s, total_len - o);
+            std::vector<char> out(n);
+            CHECK(tier.read(h + o, n, out.data()));
+            CHECK(memcmp(out.data(), (use_a ? file_a(o) : file_b(o)), n) == 0);
+        }
+        CHECK(tier.stats().misses == misses_before);
+        CHECK(tier.stats().evictions == evicts_before);
+        std::vector<char> dummy(8);
+        CHECK(!tier.read(map, 8, dummy.data())); // outside registered tensors
+
+        tier.print_stats("test-multi-class");
+        tier.remove(&tier);
+        CHECK(tier.empty());
+        CHECK(tier.stats().resident == 0);
+        CHECK(tier.stats().allocated == 0);
+    }
+
+    // -------------------------------------------------------------------------
+    // Test 2: 2-bit CLOCK hot retention + saturation bypass (never overflows budget)
+    // -------------------------------------------------------------------------
+    {
+        const size_t sb = align_up_64(stride_a);
+        const size_t budget = align_up_4k(4 * sb); // exact 4-slot ceiling!
+        llama_moe_ram_tier tier(budget, 2);
+        CHECK(tier.add(host_a, fd, head_a, stride_a, n_exp, 0, &tier));
+        CHECK(tier.finalize(false));
+        CHECK(tier.stats().total_slots == 4);
+        CHECK(tier.stats().allocated <= budget);
+
+        // Fill all 4 slots with experts 0, 1, 2, 3
+        tier.epoch();
+        for (int e = 0; e < 4; ++e) {
+            const void * p = tier.ensure(host_a + (size_t) e * stride_a, stride_a);
+            CHECK(p != nullptr && memcmp(p, file_a((size_t) e * stride_a), stride_a) == 0);
+        }
+        // Boost experts 0 and 2 (hot!) across two hits
+        tier.epoch();
+        CHECK(tier.ensure(host_a + 0 * stride_a, stride_a) != nullptr);
+        CHECK(tier.ensure(host_a + 2 * stride_a, stride_a) != nullptr);
+        tier.epoch();
+        CHECK(tier.ensure(host_a + 0 * stride_a, stride_a) != nullptr);
+        CHECK(tier.ensure(host_a + 2 * stride_a, stride_a) != nullptr);
+
+        // New epoch: insert cold experts 4 and 5 -> must evict cold 1 and 3, keeping hot 0 and 2!
+        tier.epoch();
+        const void * p4 = tier.ensure(host_a + 4 * stride_a, stride_a);
+        const void * p5 = tier.ensure(host_a + 5 * stride_a, stride_a);
+        CHECK(p4 != nullptr && memcmp(p4, file_a(4 * stride_a), stride_a) == 0);
+        CHECK(p5 != nullptr && memcmp(p5, file_a(5 * stride_a), stride_a) == 0);
+        CHECK(tier.resident(host_a, 0));
+        CHECK(tier.resident(host_a, 2));
+        CHECK(!tier.resident(host_a, 1));
+        CHECK(!tier.resident(host_a, 3));
+
+        // Saturation test: request 8 experts in ONE single epoch when pool holds only 4 slots!
+        tier.epoch();
+        std::vector<std::pair<const void *, size_t>> big;
+        for (int e = 10; e < 18; ++e) {
+            big.emplace_back(host_a + (size_t) e * stride_a, stride_a);
+        }
+        tier.ensure_many(big);
+        CHECK(tier.stats().allocated <= budget);
+        CHECK(tier.stats().resident <= budget);
+        CHECK(tier.stats().bypasses >= 4);
+        // Even bypassed experts are still served bit-exactly via read()!
+        for (int e = 10; e < 18; ++e) {
+            std::vector<char> out(stride_a);
+            CHECK(tier.read(host_a + (size_t) e * stride_a, stride_a, out.data()));
+            CHECK(memcmp(out.data(), file_a((size_t) e * stride_a), stride_a) == 0);
+        }
+        // After advancing epoch, pool accepts new experts cleanly again!
+        tier.epoch();
+        const void * p20 = tier.ensure(host_a + 20 * stride_a, stride_a);
+        CHECK(p20 != nullptr && memcmp(p20, file_a(20 * stride_a), stride_a) == 0);
+        CHECK(tier.stats().resident <= budget);
+    }
+
+    // -------------------------------------------------------------------------
+    // Test 3: STRP ranked warm-seeding (gate/down loaded together, 0 evictions)
+    // -------------------------------------------------------------------------
+    {
+        const size_t budget = 6u << 20; // holds ~3-4 (A, B) tuples
+        llama_moe_ram_tier tier(budget, 4);
+        CHECK(tier.add(host_a, fd, head_a, stride_a, n_exp, 0, &tier));
+        CHECK(tier.add(host_b, fd, head_b, stride_b, n_exp, 0, &tier));
+        CHECK(tier.finalize(false));
+
+        std::vector<std::pair<int32_t, int32_t>> ranked = {
+            {0, 5}, {0, 12}, {0, 2}, {0, 19}, {0, 7}, {0, 1}, {0, 9}, {0, 15}
+        };
+        const size_t n_pre = tier.prefill_ranked(ranked);
+        CHECK(n_pre >= 2);
+        CHECK(tier.stats().evictions == 0);
+        CHECK(tier.stats().resident <= budget);
+        CHECK(tier.resident(host_a, 5) && tier.resident(host_b, 5));
+        const void * pa5 = tier.lookup_resident(host_a + 5 * stride_a, stride_a);
+        const void * pb5 = tier.lookup_resident(host_b + 5 * stride_b, stride_b);
+        CHECK(pa5 != nullptr && memcmp(pa5, file_a(5 * stride_a), stride_a) == 0);
+        CHECK(pb5 != nullptr && memcmp(pb5, file_b(5 * stride_b), stride_b) == 0);
+    }
+
+    // -------------------------------------------------------------------------
+    // Test 4: Multi-thread stress (8 threads hammering ensure, ensure_many, read, epoch)
+    // -------------------------------------------------------------------------
+    {
+        const size_t budget = 8u << 20;
+        llama_moe_ram_tier tier(budget, 4);
+        CHECK(tier.add(host_a, fd, head_a, stride_a, n_exp, 0, &tier));
+        CHECK(tier.add(host_b, fd, head_b, stride_b, n_exp, 0, &tier));
+        CHECK(tier.finalize(false));
+
+        std::atomic<int> bad{0};
+        std::vector<std::thread> th;
+        for (int t = 0; t < 8; ++t) {
+            th.emplace_back([&, t] {
+                std::mt19937_64 r((uint64_t) t * 997 + 17);
+                for (int i = 0; i < 120; ++i) {
+                    const bool use_a = (r() & 1) == 0;
+                    const char * h = use_a ? host_a : host_b;
+                    const size_t s = use_a ? stride_a : stride_b;
+                    const int e = (int) (r() % (size_t) n_exp);
+                    if (t % 3 == 0) {
+                        // Reader thread: read() protects slot with pins while copying
+                        const size_t o = (size_t) e * s + (r() % s);
+                        const size_t n = std::min<size_t>(1 + (r() % (2 * s)), s * (size_t) n_exp - o);
+                        std::vector<char> out(n);
+                        if (!tier.read(h + o, n, out.data()) ||
+                                memcmp(out.data(), use_a ? file_a(o) : file_b(o), n) != 0) {
+                            bad++;
+                        }
+                    } else if (t % 3 == 1) {
+                        // Batch ensure + verified read
+                        std::vector<std::pair<const void *, size_t>> batch = {
+                            { host_a + (size_t) e * stride_a, stride_a },
+                            { host_b + (size_t) e * stride_b, stride_b },
+                        };
+                        tier.ensure_many(batch);
+                        std::vector<char> out(s);
+                        if (!tier.read(h + (size_t) e * s, s, out.data()) ||
+                                memcmp(out.data(), use_a ? file_a((size_t) e * s) : file_b((size_t) e * s), s) != 0) {
+                            bad++;
+                        }
+                    } else {
+                        // Periodic epoch advance + ensure + read verification
+                        if (i % 4 == 0) {
+                            tier.epoch();
+                        }
+                        (void) tier.ensure(h + (size_t) e * s, s);
+                        std::vector<char> out(s);
+                        if (!tier.read(h + (size_t) e * s, s, out.data()) ||
+                                memcmp(out.data(), use_a ? file_a((size_t) e * s) : file_b((size_t) e * s), s) != 0) {
+                            bad++;
+                        }
+                    }
+                }
+            });
+        }
+        for (auto & t : th) {
+            t.join();
+        }
+        CHECK(bad.load() == 0);
+        const llama_moe_ram_stats st = tier.stats();
+        CHECK(st.allocated <= budget);
+        CHECK(st.resident <= budget);
+        CHECK(st.fallbacks == 0);
+        tier.print_stats("test-mt-stress");
+    }
+
+    munmap(map, size);
+    close(fd);
+    unlink(name.data());
+    printf("test-moe-ram-tier: %s\n", n_fail ? "FAILED" : "OK");
+    return n_fail ? 1 : 0;
+}
+#else
+int main() {
+    test_budget_planner();
+    printf("test-moe-ram-tier (non-Linux planner checks): %s\n", n_fail ? "FAILED" : "OK");
+    return n_fail ? 1 : 0;
+}
+#endif

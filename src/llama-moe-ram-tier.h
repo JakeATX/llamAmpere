@@ -1,0 +1,172 @@
+#pragma once
+
+// fork (MOE-RAM-TIER, issue #196): bounded hot-expert RAM tier for host-resident MoE models whose
+// routed experts exceed usable host RAM.
+//
+// Design:
+// - Keeps w->data pointing at the original model file mapping (zero tensor pointer changes,
+//   bit-identical weights by construction).
+// - Allocates a strictly bounded pool of fixed-size slots grouped by expert byte-size class
+//   (sum of all pool buffers <= configured budget, never exceeded).
+// - Optionally CUDA host-pins the bounded pool ONCE at startup so GPU MoE cache misses upload via
+//   zero-copy PCIe DMA and ONEGRAPH can borrow the pool's device alias without pinning the entire
+//   multi-tens-of-GiB file mapping.
+// - Cold misses read from the model file via O_DIRECT (on a fixed reader thread pool into unpinned
+//   per-thread aligned bounce buffers, then memcpy into the bounded pool slot — 100% HMM-safe and
+//   zero OS page-cache pollution). Falls back to buffered pread + POSIX_FADV_DONTNEED if the
+//   filesystem rejects O_DIRECT.
+// - Eviction uses scan-resistant 2-bit CLOCK with epoch and active-reader pin protection so an
+//   in-flight GPU DMA or concurrent read() can never be overwritten.
+// - When total host experts already fit within usable RAM headroom (auto mode), the tier stays
+//   completely inactive with zero memory and zero runtime overhead.
+//
+// CLI / Environment:
+//   --moe-ram-mib off|auto|N          / LLAMA_MOE_RAM_MIB=off|auto|N (default: auto)
+//   --moe-ram-headroom-mib N          / LLAMA_MOE_RAM_TIER_HEADROOM_MIB=N
+//   --moe-ram-reserve-mib N           / LLAMA_MOE_RAM_RESERVE_MIB=N
+//   LLAMA_MOE_RAM_THREADS=N           reader threads (default 8, 1..64)
+//   LLAMA_MOE_RAM_PIN=0|1             CUDA host-pin the bounded pool (default 1)
+//   LLAMA_MOE_RAM_DROP=0|1            drop expert file page cache at load (default 1)
+//   LLAMA_MOE_RAM_PREFILL=0|1         warm-seed from --moe-profile STRP if present (default 1)
+//   LLAMA_MOE_RAM_STATS=0|1           print tier stats at MoE cache stats prints
+
+#include <cstddef>
+#include <cstdint>
+#include <memory>
+#include <utility>
+#include <vector>
+
+enum class llama_moe_ram_mode {
+    off,
+    automatic,
+    explicit_mib,
+};
+
+struct llama_moe_ram_budget_input {
+    llama_moe_ram_mode mode = llama_moe_ram_mode::automatic;
+    size_t explicit_bytes    = 0;          // requested budget when mode == explicit_mib
+    size_t host_expert_bytes = 0;          // total mapped host expert bytes
+    size_t available_bytes   = 0;          // cgroup-aware available RAM
+    size_t headroom_bytes    = 0;          // OS / process headroom to keep free
+    size_t reserve_bytes     = 0;          // extra page-cache reserve (e.g. PLE / non-expert host tensors)
+    size_t staging_bytes     = 64ull << 20; // staging + reader bounce allowance
+    size_t min_budget_bytes  = 64ull << 20; // minimum useful auto tier size
+};
+
+struct llama_moe_ram_budget_plan {
+    bool         engage       = false;
+    size_t       budget_bytes = 0;
+    const char * reason       = "";
+};
+
+// Pure budget planner (unit-tested directly).
+llama_moe_ram_budget_plan llama_moe_ram_tier_plan_budget(const llama_moe_ram_budget_input & in);
+
+// Parse LLAMA_MOE_RAM_MIB ("off"/"0", "auto"/unset, or positive integer MiB).
+llama_moe_ram_mode llama_moe_ram_tier_env_mode(size_t * explicit_bytes_out = nullptr);
+
+// True when LLAMA_MOE_RAM_MIB explicitly requested a fixed MiB cap (bypassing full moe_arena / PINHOST).
+bool llama_moe_ram_tier_explicit();
+
+// True when load-time mmap prefetch should skip expert tensors to avoid thrashing the page cache.
+bool llama_moe_ram_tier_should_skip_prefetch(size_t total_expert_bytes);
+
+// Expert tensor names eligible for the hot-expert RAM tier.
+bool llama_moe_ram_tier_is_expert_name(const char * name);
+
+struct llama_moe_ram_stats {
+    uint64_t hits         = 0; // single-expert ensure/read hits served from the bounded RAM pool
+    uint64_t misses       = 0; // cold misses loaded from file into the bounded RAM pool
+    uint64_t evictions    = 0; // CLOCK victims replaced in the bounded RAM pool
+    uint64_t bypasses     = 0; // misses when every pool slot was actively pinned/in-epoch (never overflows budget)
+    uint64_t bytes_read   = 0; // aligned bytes read from storage
+    uint64_t direct_reads = 0; // bytes streamed directly from file via read() without polluting the pool
+    uint64_t fallbacks    = 0; // storage reads that failed and fell back to the mapping
+    uint64_t prefilled    = 0; // experts warm-seeded from STRP profile at startup
+    uint64_t direct_files = 0; // registered tensors reading via O_DIRECT
+    double   read_s       = 0; // cumulative wall time spent waiting on storage reads
+    size_t   budget       = 0; // configured hard ceiling in bytes
+    size_t   allocated    = 0; // exact bytes allocated across all pools (always <= budget)
+    size_t   resident     = 0; // currently populated slot bytes (always <= allocated <= budget)
+    size_t   total_slots  = 0; // total fixed slots across all pools
+    size_t   used_slots   = 0; // currently occupied slots
+    size_t   n_pools      = 0; // number of expert byte-size classes
+    bool     pinned       = false; // true if all allocated pools are CUDA host-pinned
+};
+
+class llama_moe_ram_tier {
+public:
+    llama_moe_ram_tier(size_t budget_bytes, int n_threads);
+    ~llama_moe_ram_tier();
+
+    llama_moe_ram_tier(const llama_moe_ram_tier &) = delete;
+    llama_moe_ram_tier & operator=(const llama_moe_ram_tier &) = delete;
+
+    // Register one mapped host expert tensor before finalize().
+    // host: mapped tensor->data; fd: backing file descriptor (reopened with O_DIRECT);
+    // file_offset: byte offset of host[0] in file; stride: tensor->nb[2]; n_expert: tensor->ne[2];
+    // layer: physical layer index (-1 if unknown); owner: lifetime tag (e.g. &model).
+    bool add(const void * host, int fd, size_t file_offset, size_t stride, int64_t n_expert,
+             int32_t layer, const void * owner);
+
+    // Partition budget across size-class pools, allocate bounded buffers (strictly <= budget_bytes),
+    // and optionally CUDA host-pin them once for DMA + ONEGRAPH aliasing.
+    bool finalize(bool try_pin = true);
+
+    // Warm-seed up to pool capacity from ranked (layer, expert) pairs (gate/up/down loaded together).
+    // Never evicts; returns number of (tensor, expert) entries loaded.
+    size_t prefill_ranked(const std::vector<std::pair<int32_t, int32_t>> & ranked);
+
+    // Release all tensors owned by `owner`.
+    void remove(const void * owner);
+
+    bool empty() const;
+    bool finalized() const;
+    bool contains(const void * host, size_t len) const;
+    bool is_pinned() const;
+    size_t min_pool_slots() const;
+
+    // Bounded pool memory ranges [base, bytes] for ONEGRAPH device-alias borrowing.
+    std::vector<std::pair<void *, size_t>> pin_ranges() const;
+
+    // Advance protection epoch (call once prior GPU DMA / ONEGRAPH copies have completed).
+    void epoch();
+
+    // Ensure every single-expert range in `ranges` is loaded into the bounded RAM pool (in parallel).
+    void ensure_many(const std::vector<std::pair<const void *, size_t>> & ranges);
+
+    // Ensure a single-expert range [host, host+len) is in the bounded RAM pool and return its pool
+    // pointer, or nullptr if not registered, multi-expert, or all slots in its pool are currently
+    // pinned/in-epoch (caller should serve via read() into a staging buffer).
+    const void * ensure(const void * host, size_t len);
+
+    // O(1) non-blocking lookup of an already-ensured single-expert range in the bounded RAM pool.
+    // Returns pool pointer if resident, else nullptr.
+    const void * lookup_resident(const void * host, size_t len) const;
+
+    // Copy [host, host+len) into dst: resident experts copied from the bounded RAM pool under pin
+    // protection; cold experts read directly from storage via O_DIRECT without evicting hot slots
+    // or polluting OS page cache. Returns false if `host` is not in a registered tensor.
+    bool read(const void * host, size_t len, void * dst);
+
+    llama_moe_ram_stats stats() const;
+    void print_stats(const char * tag) const;
+
+    // Test / diagnostic hooks
+    bool   resident(const void * host, int64_t e) const;
+    size_t pool_count() const;
+
+private:
+    struct impl;
+    std::unique_ptr<impl> pimpl;
+};
+
+// Process-global active hot-expert RAM tier (nullptr when inactive: zero overhead fast path).
+llama_moe_ram_tier * llama_moe_ram_tier_global();
+void llama_moe_ram_tier_global_set(std::unique_ptr<llama_moe_ram_tier> tier);
+void llama_moe_ram_tier_global_release(const void * owner);
+
+// Model-loader integration (lives in llama-moe-ram-tier-setup.cpp so unit tests link without llama-model).
+struct llama_model;
+struct llama_model_loader;
+void llama_moe_ram_tier_setup(const llama_model & model, llama_model_loader & ml);

@@ -7,6 +7,7 @@
 #include "../ggml/src/ggml-backend-moe-cache.h"
 #include "llama-hparams.h"
 #include "llama-moe-nvme.h"
+#include "llama-moe-ram-tier.h"
 #include "llama.h"
 
 #include <algorithm>
@@ -1749,8 +1750,14 @@ llama_model_loader::llama_model_loader(
         }
     }
     // fork: reserve host headroom before changing expert placement, including fit-only loads.
+    // fork (MOE-RAM-TIER): explicit --moe-ram-mib N bypasses the full all-experts arena so experts
+    // stay file-backed behind the bounded hot-expert RAM tier.
     const char * arena = getenv("LLAMA_MOE_ARENA");
-    if (!files.empty() && (!arena || strcmp(arena, "off") != 0)) {
+    const bool ram_tier_explicit = llama_moe_ram_tier_explicit();
+    if (ram_tier_explicit && !no_alloc && llama_mmap::SUPPORTED) {
+        use_mmap = true;
+    }
+    if (!files.empty() && !ram_tier_explicit && (!arena || strcmp(arena, "off") != 0)) {
         size_t bytes = 0;
         bool supported = true;
         std::map<int, int> roles;
@@ -2786,12 +2793,22 @@ void llama_model_loader::init_mappings(bool prefetch, llama_mlocks * mlock_mmaps
             const bool direct_overlay = (int) idx == overlay_idx && file->has_direct_io();
             const size_t prefetch_size = prefetch && use_mmap && !use_moe_arena && !direct_overlay ? -1 : 0;
 
-            // fork (NVMETIER / PINHOST): excluded ranges are not prefetched into the file mapping
+            // fork (NVMETIER / MOE-RAM-TIER / PINHOST): excluded ranges are not prefetched into the file mapping
             llama_mmap::ranges excluded = lazy.for_file(idx);
             const bool nvme_tier = llama_moe_nvme_enabled();
-            if (nvme_tier) {
+            size_t total_file_expert_bytes = 0;
+            if (!nvme_tier) {
                 for (const auto & [name, weight] : weights_map) {
-                    if (weight.idx == idx && llama_moe_nvme_is_expert_name(name.c_str())) {
+                    if (llama_moe_ram_tier_is_expert_name(name.c_str())) {
+                        total_file_expert_bytes += ggml_nbytes(weight.tensor);
+                    }
+                }
+            }
+            const bool ram_tier_skip = !nvme_tier && llama_moe_ram_tier_should_skip_prefetch(total_file_expert_bytes);
+            if (nvme_tier || ram_tier_skip) {
+                for (const auto & [name, weight] : weights_map) {
+                    if (weight.idx == idx && (nvme_tier ? llama_moe_nvme_is_expert_name(name.c_str())
+                                                        : llama_moe_ram_tier_is_expert_name(name.c_str()))) {
                         excluded.emplace_back(weight.offs, weight.offs + ggml_nbytes(weight.tensor));
                     }
                 }
