@@ -352,7 +352,46 @@ json server_task_result_cmpl_final::to_json() {
         body["loop_period"] = stats.loop_period;
         body["loop_repeats"] = stats.loop_repeats;
     }
+    if (pit_on) {
+        json & final = res.is_array() ? res.back() : res;
+        json & body = final.contains("data") ? final["data"] : final;
+        body["pit"] = pit_to_json();
+    }
     return res;
+}
+
+// served-distribution calibration gate: one entry per generated token. u is null where no value could be taken
+// (see status); status counts say why. A nonzero out_of_support count is itself a finding (a token the sampled
+// distribution gives probability 0).
+json server_task_result_cmpl_final::pit_to_json() const {
+    json u = json::array();
+    json p = json::array();
+    json st = json::array();
+    json counts = {
+        {"ok", 0}, {"no_logits", 0}, {"out_of_support", 0}, {"unsupported", 0}, {"replaced", 0}, {"not_captured", 0},
+    };
+    static const char * names[] = { "ok", "no_logits", "out_of_support", "unsupported", "replaced", "not_captured" };
+    for (const auto & v : pit_log) {
+        const int32_t s = v.status >= 0 && v.status <= COMMON_PIT_NOT_CAPTURED ? v.status : COMMON_PIT_NOT_CAPTURED;
+        counts[names[s]] = counts[names[s]].get<int>() + 1;
+        st.push_back(s);
+        if (s == COMMON_PIT_OK) {
+            u.push_back(v.u);
+            p.push_back(v.p);
+        } else {
+            u.push_back(nullptr);
+            p.push_back(nullptr);
+        }
+    }
+    return json {
+        {"enabled", pit_active},
+        {"note",    pit_note},
+        {"n",       pit_log.size()},
+        {"counts",  counts},
+        {"status",  st}, // 0 ok, 1 no_logits, 2 out_of_support, 3 unsupported, 4 replaced, 5 not_captured
+        {"u",       u},
+        {"p",       p},
+    };
 }
 
 json server_task_result_cmpl_final::to_json_non_oaicompat() {

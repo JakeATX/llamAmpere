@@ -404,6 +404,17 @@ void common_sampling_add_grammar_triggers(common_params_sampling & sampling, con
 llama_sampler * llama_sampler_init_llg(const llama_vocab * vocab,
                 const char * grammar_kind, const char * grammar_data);
 
+// Served-distribution calibration gate (PIT, see common/pit.h). Fills (ids, weights) with the distribution the request's
+// sampler chain draws from at one full-vocabulary logits row: the chain run up to its final dist sampler, then the
+// softmax of the surviving candidates (weights are unnormalised, ids ascending). Returns false, with a reason in *why,
+// when the chain is not stateless (penalties, DRY, XTC, mirostat, grammar, greedy tail). Does not touch the sampler.
+bool common_sampler_pit_chain_supported(const struct llama_sampler * chain, std::string * why = nullptr);
+bool common_sampler_pit_chain_dist(struct llama_sampler * chain, const float * logits, int32_t n_vocab,
+        std::vector<llama_token> & ids, std::vector<double> & weights, std::string * why = nullptr);
+bool common_sampler_pit_supported(struct common_sampler * gsmpl, std::string * why = nullptr);
+bool common_sampler_pit_dist(struct common_sampler * gsmpl, const float * logits, int32_t n_vocab,
+        std::vector<llama_token> & ids, std::vector<double> & weights, std::string * why = nullptr);
+
 struct common_sampler_deleter {
     void operator()(common_sampler * s) { common_sampler_free(s); }
 };

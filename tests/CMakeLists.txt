@@ -277,6 +277,7 @@ if (NOT WIN32 OR NOT BUILD_SHARED_LIBS)
     llama_build_and_test(test-bookkeep-timing.cpp)                                              # HOSTCPU-2, flag on
     llama_build_and_test(test-bookkeep-timing.cpp NAME test-bookkeep-timing-off ARGS off)        # HOSTCPU-2, flag off
     llama_build_and_test(test-sampler-topk-law.cpp)    # [HOSTGAP08]
+    llama_build_and_test(test-pit-calibration.cpp)     # PITGATE: randomized-PIT law tests (CPU)
     llama_build_and_test(test-sampler-presort-cull.cpp)   # fork LOGITCULL: opt-in pre-sort cull == no cull, bit for bit
     llama_build_and_test(test-spec-beat.cpp)
     llama_build_and_test(test-spec-occdraft.cpp)

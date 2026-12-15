@@ -33,6 +33,9 @@ std::vector<std::unique_ptr<field>> make_llama_cmpl_schema(const common_params &
     add((new field_bool("cache_prompt", params.cache_prompt))
         ->set_desc("Re-use KV cache from a previous request if possible. This way the common prefix does not have to be re-processed, only the suffix that differs between the requests"));
 
+    add((new field_bool("pit", params.pit))
+        ->set_desc("Served-distribution calibration gate (server started with LLAMA_SERVER_PIT=1): add a `pit` object to the final response with one randomized probability-integral-transform value per generated token, computed from the target model's own distribution (the request's stateless sampler chain) at the position the token was emitted from. Uniform on [0,1) when the server samples exactly. Forces full-logits verification (no GPU top-K candidate verify)"));
+
     add((new field_bool("return_tokens", params.return_tokens))
         ->set_desc("Return the raw generated token ids in the `tokens` field"));
 
