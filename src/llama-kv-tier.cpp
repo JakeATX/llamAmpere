@@ -62,18 +62,6 @@ static void * kv_tier_proc(ggml_backend_dev_t dev, const char * name) {
     return reg ? ggml_backend_reg_get_proc_address(reg, name) : nullptr;
 }
 
-static bool env_eq_ci(const char * s, const char * lit) {
-    if (!s) return false;
-    while (*s && *lit) {
-        if (std::tolower(static_cast<unsigned char>(*s)) != std::tolower(static_cast<unsigned char>(*lit))) {
-            return false;
-        }
-        ++s;
-        ++lit;
-    }
-    return *s == '\0' && *lit == '\0';
-}
-
 static int64_t env_i64(const char * name, int64_t def, int64_t min_val, int64_t max_val, bool * parsed_ok = nullptr) {
     if (parsed_ok) {
         *parsed_ok = false;
@@ -105,25 +93,12 @@ static int64_t env_i64(const char * name, int64_t def, int64_t min_val, int64_t 
 const llama_kv_tier_config & llama_kv_tier_cfg() {
     static const llama_kv_tier_config cfg = []() {
         llama_kv_tier_config c;
-        c.enabled     = true;  // default ON (auto); kill switch: LLAMA_KV_TIER=off|0
-        c.explicit_on = false;
-        c.force_on    = false;
-        const char * e = std::getenv("LLAMA_KV_TIER");
-        if (e && e[0]) {
-            if (env_eq_ci(e, "auto")) {
-                c.enabled     = true;
-                c.explicit_on = true;
-                c.force_on    = false;
-            } else if (env_eq_ci(e, "on") || env_eq_ci(e, "true") || env_eq_ci(e, "force") || std::strcmp(e, "1") == 0) {
-                c.enabled     = true;
-                c.explicit_on = true;
-                c.force_on    = true;
-            } else if (env_eq_ci(e, "off") || env_eq_ci(e, "false") || std::strcmp(e, "0") == 0) {
-                c.enabled     = false;
-                c.explicit_on = false;
-                c.force_on    = false;
-            }
-        }
+        llama_kv_tier_resolve_enabled(
+                std::getenv("LLAMA_KV_TIER"),
+                llama_kv_tier_default_enabled(),
+                c.enabled,
+                c.explicit_on,
+                c.force_on);
         // Compose cleanly with feat/v09-lsa-adapt-floor: honor LLAMA_KV_TIER_FLOOR_CELLS first,
         // falling back to LLAMA_LSA_KEEP_MIN_CELLS if set, else default 51,072 cells.
         // M5: Clamp env integers to bounded ranges so downstream MiB/cell arithmetic cannot overflow.
@@ -954,10 +929,21 @@ bool llama_kv_tier_runtime::evaluate(
         if (dec.action == LLAMA_KV_TIER_ACT_NONE) {
             if (e.stage == LLAMA_KV_TIER_STAGE1_FULL_VRAM) {
                 // R4-H2: Reject incompatible explicit ceiling configurations BEFORE allowing any Stage 1 growth!
+                // If the ceiling itself is valid and Stage 1 already holds every required group within the ceiling
+                // (zero new VMM pages needed), warn instead of failing the batch on transient external VRAM dips.
+                const int64_t total_u_e = int64_t(e.total_records) * int64_t(u_per_rec);
+                const bool ceiling_incompatible = e.has_hot_ceiling && (
+                        e.hot_ceiling_cells <= 0 ||
+                        !llama_kv_tier_ceiling_fits_floor(probe_min_cells, e.hot_ceiling_cells, e.spec.unit_cells, total_u_e));
                 if (dec.budget_infeasible && e.has_hot_ceiling) {
-                    LLAMA_LOG_ERROR("%s: [KV-TIER] %s (hot_ceiling_cells=%lld)\n",
-                            __func__, dec.why.c_str(), (long long) e.hot_ceiling_cells);
-                    all_ok = false;
+                    if (ceiling_incompatible || clamped_need > e.mapped_groups || kv_tier_exceeds_explicit_ceiling(e, clamped_need)) {
+                        LLAMA_LOG_ERROR("%s: [KV-TIER] %s (hot_ceiling_cells=%lld)\n",
+                                __func__, dec.why.c_str(), (long long) e.hot_ceiling_cells);
+                        all_ok = false;
+                    } else {
+                        LLAMA_LOG_WARN("%s: [KV-TIER] %s (hot_ceiling_cells=%lld); keeping existing Stage 1 mapping (%u groups)\n",
+                                __func__, dec.why.c_str(), (long long) e.hot_ceiling_cells, e.mapped_groups);
+                    }
                 } else if (clamped_need > e.mapped_groups) {
                     if (!try_stage1_grow_capped(dec.budget_infeasible ? "infeasible cutover" : "Stage 1 grow")) {
                         all_ok = false;

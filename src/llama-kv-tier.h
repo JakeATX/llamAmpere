@@ -8,6 +8,7 @@
 // host RAM 5 GiB floor veto, hysteresis, 51,072-cell floor clamping, and Stage 3 -> Stage 1 reset.
 
 #include <algorithm>
+#include <cctype>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
@@ -153,11 +154,12 @@ static inline int64_t llama_kv_tier_hard_reserve(int64_t total_vram_bytes, bool 
     if (total_vram_bytes <= 0) {
         return 1024ll * MiB;
     }
-    if (total_vram_bytes >= 20480ll * MiB) {
-        // 24 GB card: hard cap = 23,552 MiB
+    if (total_vram_bytes >= 20480ll * MiB && total_vram_bytes <= 26624ll * MiB) {
+        // 24 GB-class card (e.g. RTX 3090 / 3090 Ti / 4090): hard cap = 23,552 MiB
         return std::max<int64_t>(512ll * MiB, total_vram_bytes - 23552ll * MiB);
     }
-    // 8 / 10 / 12 / 16 GB cards: headed total - 1,024 MiB; headless total - 500 MiB
+    // Small cards (8/10/12/16 GB) and >24 GB cards (32/48/80 GB, e.g. RTX 5090 / A100):
+    // headed total - 1,024 MiB; headless total - 500 MiB
     return headless ? (500ll * MiB) : (1024ll * MiB);
 }
 
@@ -1379,7 +1381,7 @@ static inline void llama_kv_tier_finalize_peak_admission(
 // ============================================================================
 
 struct llama_kv_tier_config {
-    bool     enabled          = true;  // LLAMA_KV_TIER=auto (default ON; kill switch: LLAMA_KV_TIER=off|0)
+    bool     enabled          = true;  // LLAMA_KV_TIER=auto (default ON on Linux and Windows; kill switch: LLAMA_KV_TIER=off|0)
     bool     explicit_on      = false; // true when LLAMA_KV_TIER was explicitly set (auto|on|true|1|force)
     bool     force_on         = false; // true when LLAMA_KV_TIER=force|on|true|1 (overrides fixed static budgets)
     bool     floor_explicit   = false; // true when LLAMA_KV_TIER_FLOOR_CELLS or LLAMA_LSA_KEEP_MIN_CELLS was set
@@ -1390,6 +1392,49 @@ struct llama_kv_tier_config {
     int64_t  reserve_mib      = 1024;  // LLAMA_KV_TIER_RESERVE_MIB (default 1,024 MiB)
     bool     headless         = false; // LLAMA_KV_TIER_HEADLESS=1
 };
+
+// Dynamic Tiered KV defaults ON on both Linux and Windows (kill switch: LLAMA_KV_TIER=off|0).
+static inline bool llama_kv_tier_default_enabled() {
+    return true;
+}
+
+// Parse LLAMA_KV_TIER override against a caller-supplied platform default (pure helper for config + unit tests).
+static inline void llama_kv_tier_resolve_enabled(
+        const char * env_val,
+        bool         default_enabled,
+        bool       & enabled_out,
+        bool       & explicit_on_out,
+        bool       & force_on_out) {
+    enabled_out     = default_enabled;
+    explicit_on_out = false;
+    force_on_out    = false;
+    if (!env_val || !env_val[0]) {
+        return;
+    }
+    auto eq_ci = [](const char * s, const char * lit) {
+        while (*s && *lit) {
+            if (std::tolower(static_cast<unsigned char>(*s)) != std::tolower(static_cast<unsigned char>(*lit))) {
+                return false;
+            }
+            ++s;
+            ++lit;
+        }
+        return *s == '\0' && *lit == '\0';
+    };
+    if (eq_ci(env_val, "auto")) {
+        enabled_out     = true;
+        explicit_on_out = true;
+        force_on_out    = false;
+    } else if (eq_ci(env_val, "on") || eq_ci(env_val, "true") || eq_ci(env_val, "force") || std::strcmp(env_val, "1") == 0) {
+        enabled_out     = true;
+        explicit_on_out = true;
+        force_on_out    = true;
+    } else if (eq_ci(env_val, "off") || eq_ci(env_val, "false") || std::strcmp(env_val, "0") == 0) {
+        enabled_out     = false;
+        explicit_on_out = false;
+        force_on_out    = false;
+    }
+}
 
 const llama_kv_tier_config & llama_kv_tier_cfg();
 

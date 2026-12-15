@@ -33,8 +33,10 @@ static const char * qsa_resident_name(ggml_backend_buffer_type_t buft) {
     return static_cast<qsa_resident_type *>(buft->context)->name.c_str();
 }
 
+static ggml_backend_buffer_t qsa_resident_alloc(ggml_backend_buffer_type_t buft, size_t size);
+
 bool ggml_cuda_qsa_resident_is_buft(ggml_backend_buffer_type_t buft) {
-    return buft && (buft->iface.get_name == qsa_resident_name || ggml_cuda_qsa_clock_is_buft(buft) ||
+    return buft && (buft->iface.alloc_buffer == qsa_resident_alloc || ggml_cuda_qsa_clock_is_buft(buft) ||
             ggml_cuda_kv_tier_buft_is_tiered(buft));
 }
 
@@ -42,7 +44,7 @@ static qsa_resident_tensor * qsa_resident_entry(const ggml_tensor * tensor) {
     while (tensor->view_src) {
         tensor = tensor->view_src;
     }
-    return tensor->buffer && tensor->buffer->buft->iface.get_name == qsa_resident_name ?
+    return tensor->buffer && tensor->buffer->buft->iface.alloc_buffer == qsa_resident_alloc ?
         static_cast<qsa_resident_tensor *>(tensor->extra) : nullptr;
 }
 
