@@ -8400,7 +8400,7 @@ bool llama_context::mtp_device_feedback_init() {
     const char * value = getenv("LLAMA_MTP_DEVICE_FEEDBACK");
     const bool enabled = (value && strcmp(value, "1") == 0) ||
                          (llama_q4s_pipestop_enabled() && (!value || strcmp(value, "0") != 0));
-    if (!enabled || model.arch != LLM_ARCH_QWEN4EXP ||
+    if (!enabled || (model.arch != LLM_ARCH_QWEN4EXP && model.arch != LLM_ARCH_QWEN35) ||
             model.no_alloc() || model.hparams.n_layer_nextn != 1 || model.hparams.n_embd_nextn() == 0 ||
             cparams.ctx_type != LLAMA_CONTEXT_TYPE_MTP || cparams.n_seq_max != 1 ||
             cparams.training || cparams.embeddings || !cparams.embeddings_nextn ||
@@ -8861,7 +8861,7 @@ bool llama_context::mtp_pipe_init() {
     const ggml_tensor * tok_embd_w = (model.hparams.n_layer() < model.layers.size() && model.layers[model.hparams.n_layer()].nextn.embed_tokens)
         ? model.layers[model.hparams.n_layer()].nextn.embed_tokens
         : model.tok_embd;
-    if (!enabled || (upload && atoi(upload) == 0) || !mtp_feedback.rows || !mtp_feedback.backend || !tok_embd_w ||
+    if (!enabled || model.arch != LLM_ARCH_QWEN4EXP || (upload && atoi(upload) == 0) || !mtp_feedback.rows || !mtp_feedback.backend || !tok_embd_w ||
             !tok_embd_w->buffer || !ggml_backend_buffer_is_host(tok_embd_w->buffer) || !tok_embd_w->data ||
             (tok_embd_w->type != GGML_TYPE_F32 && !ggml_get_type_traits(tok_embd_w->type)->to_float)) {
         if (enabled && tok_embd_w && tok_embd_w->buffer && !ggml_backend_buffer_is_host(tok_embd_w->buffer)) {
@@ -9609,7 +9609,7 @@ build_graph:
             // strictly opt-in for ubatch.n_seqs_unq > 1 and disjoint from catch-up slots (2..32) and slot 1.
             want = 33 + (int) n_outputs;
         } else if (llama_q4s_win_enabled() && cparams.ctx_type == LLAMA_CONTEXT_TYPE_MTP &&
-                !cparams.mtp_chain && model.arch == LLM_ARCH_QWEN4EXP &&
+                !cparams.mtp_chain && (model.arch == LLM_ARCH_QWEN4EXP || model.arch == LLM_ARCH_QWEN35) &&
                 ubatch.n_tokens >= 1 && ubatch.n_tokens <= 16 &&
                 ((n_outputs == 1 && ubatch.data && !ubatch.data->embd_state_row.empty()) || n_outputs == 0)) {
             // [Q4S-WIN] Per-width CUDA graph plan slots on ctx_dft:
@@ -9618,7 +9618,7 @@ build_graph:
             //   slot 1       = sequential draft steps 1..N (n_outputs=1, h_device)
             want = (n_outputs == 1 ? 1 : 17) + (int) ubatch.n_tokens;
         } else if (cparams.ctx_type == LLAMA_CONTEXT_TYPE_MTP &&
-                !cparams.mtp_chain && !(llama_q4s_win_enabled() && model.arch == LLM_ARCH_QWEN4EXP) &&
+                !cparams.mtp_chain && !(llama_q4s_win_enabled() && (model.arch == LLM_ARCH_QWEN4EXP || model.arch == LLM_ARCH_QWEN35)) &&
                 n_outputs == 0 && ubatch.n_tokens >= 2 && ubatch.n_tokens <= 32 &&
                 [] {
                     static const int env_mode = [] {
@@ -9662,7 +9662,7 @@ build_graph:
                 if (llama_log_once(dgraph_logged)) {
                     LLAMA_LOG_INFO("%s: DSpark DGRAPH ENGAGED (LLAMA_DSPARK_DGRAPH=1): one kept drafter graph per inject row count / walk depth\n", __func__);
                 }
-            } else if (llama_q4s_win_enabled() && model.arch == LLM_ARCH_QWEN4EXP && dg_slot >= 2 && cparams.ctx_type == LLAMA_CONTEXT_TYPE_MTP && !cparams.mtp_chain) {
+            } else if (llama_q4s_win_enabled() && (model.arch == LLM_ARCH_QWEN4EXP || model.arch == LLM_ARCH_QWEN35) && dg_slot >= 2 && cparams.ctx_type == LLAMA_CONTEXT_TYPE_MTP && !cparams.mtp_chain) {
                 static std::atomic<int> win_dft_slots_logged{-1};
                 if (llama_log_once(win_dft_slots_logged)) {
                     LLAMA_LOG_INFO("%s: [Q4S-WIN] MTP per-width CUDA graph plan slots enabled (slots 2..33)\n", __func__);

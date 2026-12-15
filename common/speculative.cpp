@@ -3848,9 +3848,10 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
         const bool qwen_chain_on = (qwen_chain && std::strcmp(qwen_chain, "1") == 0) ||
                 (q4p_round && !(qwen_chain && std::strcmp(qwen_chain, "0") == 0));
         char arch_name[32] = {};
-        const bool is_qwen4exp =
-                llama_model_meta_val_str(llama_get_model(ctx_dft), "general.architecture", arch_name, sizeof(arch_name)) >= 0 &&
-                std::strcmp(arch_name, "qwen4exp") == 0;
+        const bool has_arch_name =
+                llama_model_meta_val_str(llama_get_model(ctx_dft), "general.architecture", arch_name, sizeof(arch_name)) >= 0;
+        const bool is_qwen4exp = has_arch_name && std::strcmp(arch_name, "qwen4exp") == 0;
+        const bool is_qwen35   = has_arch_name && std::strcmp(arch_name, "qwen35") == 0;
         chain_qwen4exp = qwen_chain_on && is_qwen4exp;
         const bool chain_enabled = common_speculative_mtp_chain_enabled(this->params) || chain_qwen4exp;
 
@@ -3893,8 +3894,9 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
                 return e != nullptr && (std::strcmp(e, "1") == 0 || std::strcmp(e, "check") == 0 || std::strcmp(e, "2") == 0);
             }();
             const int64_t tgt_n_seq_max = llama_n_seq_max(ctx_tgt);
-            const bool want_dev_h = chain_h_dev_env && is_qwen4exp && !is_mem_shared && !chain_heads && !prefill_device &&
-                    ((chain_qwen4exp && chain_graph && !handoff) || win_h_dev_on);
+            const bool want_dev_h = chain_h_dev_env && !is_mem_shared && !chain_heads && !prefill_device &&
+                    ((is_qwen4exp && ((chain_qwen4exp && chain_graph && !handoff) || win_h_dev_on)) ||
+                     (is_qwen35 && win_h_dev_on));
             const bool use_capped_h = want_dev_h && (handoff || !chain_graph);
             if (want_dev_h &&
                     (use_capped_h ? llama_set_embeddings_nextn_dev_cap(ctx_tgt, 64)
