@@ -2223,7 +2223,6 @@ bool server_prompt_cache::load(server_prompt & prompt, const server_tokens & tok
     const float f_sim_pre       = f_sim_best;
 
     // the disk tier competes under the same rule; a RAM entry wins ties
-    // disk entries are text-only, so with a projector loaded they can still be a prefix of a prompt with media
     if (disk_enabled() && !admit_refused_disk.empty()) {
         // forget refused files the disk tier no longer holds (evicted or superseded)
         std::unordered_set<std::string> live;
@@ -2243,12 +2242,8 @@ bool server_prompt_cache::load(server_prompt & prompt, const server_tokens & tok
                 continue; // another model or KV configuration
             }
 
-            // fork: scan the text index without a full token copy before RAM admission.
-            size_t lcp_cur = 0;
-            const size_t n = std::min(it->tokens.size(), tokens_new.size());
-            while (lcp_cur < n && it->tokens[lcp_cur] == tokens_new[lcp_cur]) {
-                ++lcp_cur;
-            }
+            // fork: scan the index without a full token copy before RAM admission.
+            const size_t lcp_cur = server_prompt_disk_lcp(*it, tokens_new);
 
             const float f_keep_cur = float(lcp_cur) / it->tokens.size();
             const float f_sim_cur  = float(lcp_cur) / tokens_new.size();
@@ -2283,7 +2278,12 @@ bool server_prompt_cache::load(server_prompt & prompt, const server_tokens & tok
         // keep the slot's projector flag (set at slot init when an mmproj is loaded), so media chunks can still follow
         // the restored text prefix. The request's flag is false for a raw-string /completion or token-array prompt (chat
         // requests carry true), and an image request after such a restore aborted in push_back_placeholder.
-        state.prompt.tokens      = server_tokens(rec.tokens, prompt.tokens.has_mtmd);
+        try {
+            state.prompt.tokens = server_tokens::deserialize(rec.tokens, prompt.tokens.has_mtmd);
+        } catch (const std::exception & e) {
+            SRV_WRN(" - failed to restore prompt tokens from the disk tier: %s\n", e.what());
+            return false;
+        }
         state.prompt.checkpoints = std::move(rec.checkpoints);
         state.prompt.lora_scales = std::move(rec.lora_scales);
         state.data.main          = std::move(rec.main);
@@ -2798,20 +2798,6 @@ void server_prompt_cache::evict_front() {
 }
 
 bool server_prompt_cache::disk_spill(const server_prompt_cache_state & state) {
-    // with --mmproj every prompt has has_mtmd set; only prompts that really hold media chunks skip the disk tier
-    if (state.prompt.tokens.has_media()) {
-        static bool warned = false;
-        if (!warned) {
-            warned = true;
-            SRV_WRN("%s", " - prompts with image/audio chunks are not spilled to the disk tier (text-only prompts are); "
-                    "further skips are logged at debug level\n");
-        } else {
-            SRV_DBG("%s", " - not spilling prompt with media chunks to disk\n");
-        }
-
-        return false;
-    }
-
     if (state.data.main.empty()) {
         return false;
     }
@@ -2823,8 +2809,10 @@ bool server_prompt_cache::disk_spill(const server_prompt_cache_state & state) {
         SRV_WRN("%s", "prompt cache disk spill skipped to leave 5 GiB free\n");
         return false;
     }
-    return disk.write(state.prompt.tokens.get_text_tokens(), state.data.main, state.data.drft, state.prompt.checkpoints,
-            state.data.spec, state.prompt.lora_scales, fit_ram ? budget - token_bytes : SIZE_MAX);
+    const bool media = state.prompt.tokens.has_media();
+    return disk.write(media ? llama_tokens() : state.prompt.tokens.get_text_tokens(), state.data.main, state.data.drft,
+            state.prompt.checkpoints, state.data.spec, state.prompt.lora_scales, fit_ram ? budget - token_bytes : SIZE_MAX,
+            media ? &state.prompt.tokens : nullptr);
 }
 
 void server_prompt_cache::flush_to_disk() {

@@ -1,7 +1,7 @@
 // Unit tests of the server prompt-cache defaults and disk tier (no model needed):
 //   RAM tier selection from mocked host memory, eviction (including the order rebuilt from mtimes after a
 //   restart), the free-space guard, key mismatch, corrupt / partial / outdated entry cleanup, the
-//   supersede / dedupe rules, and the least-recently-used order and age limit.
+//   supersede / dedupe rules, least-recently-used order and age limit, and prompts with media chunks.
 
 #if defined(__GNUC__) && !defined(__clang__)
 // the replaced global operator new below returns malloc memory on purpose
@@ -13,6 +13,7 @@
 #include "common.h"
 #include "ggml.h"
 #include "log.h"
+#include "mtmd.h"
 
 #include <chrono>
 #include <cstdio>
@@ -990,6 +991,81 @@ static void test_max_age_and_touch(const std::string & root) {
     }
 }
 
+// mtmd's test chunks (5 text tokens, then the image "image_1") with the image renamed to image_id, then n_text tokens
+static server_tokens make_media_prompt(const char * image_id, int seed, size_t n_text) {
+    mtmd::input_chunks chunks(mtmd_test_create_input_chunks());
+    server_tokens st(chunks, true);
+    for (size_t i = 0; i < n_text; ++i) {
+        st.push_back((llama_token) (seed * 100000 + i));
+    }
+    std::vector<char> buf = st.serialize();
+    std::string bytes(buf.begin(), buf.end());
+    const size_t pos = bytes.find("image_1");
+    CHECK(pos != std::string::npos && strlen(image_id) == 7);
+    memcpy(buf.data() + pos, image_id, 7);
+    llama_tokens packed(buf.size() / sizeof(llama_token));
+    memcpy(packed.data(), buf.data(), packed.size() * sizeof(llama_token));
+    return server_tokens::deserialize(packed, true);
+}
+
+static void test_media_entries(const std::string & root) {
+    const std::string dir = root + "/media";
+    const entry_data d = make_entry(31, 1, 256*1024, 1);
+    server_tokens a = make_media_prompt("image_1", 31, 300);
+    CHECK(a.has_media() && a.size() > 5 + 300);
+
+    {
+        server_prompt_disk_tier t = make_tier(dir, "k", 0);
+        CHECK(t.write({}, d.main, d.drft, d.ckpts, d.spec, {}, SIZE_MAX, &a));
+        CHECK(t.n_match() == 1);
+        CHECK(t.entries.front().media != nullptr);
+        CHECK(t.entries.front().tokens.size() == a.size());
+        CHECK(t.entries.front().tokens[5] == LLAMA_TOKEN_NULL);
+        // the same prompt again: already on disk, nothing written
+        CHECK(t.write({}, d.main, d.drft, d.ckpts, d.spec, {}, SIZE_MAX, &a));
+        CHECK(count_files(dir, ".bin") == 1);
+    }
+    {
+        // after a restart the entry is indexed with its chunk
+        server_prompt_disk_tier t = make_tier(dir, "k", 0);
+        CHECK(t.n_match() == 1);
+        const auto & e = t.entries.front();
+        CHECK(e.media != nullptr && e.tokens.size() == a.size());
+
+        server_tokens longer = make_media_prompt("image_1", 31, 400);
+        CHECK(server_prompt_disk_lcp(e, longer) == a.size());
+        // another image at the same place, or text where the image was: the prefix ends at the image
+        server_tokens other = make_media_prompt("image_2", 31, 400);
+        CHECK(server_prompt_disk_lcp(e, other) == 5);
+        server_tokens text(llama_tokens{1, 2, 3, 4, 5, 6, 7}, true);
+        CHECK(server_prompt_disk_lcp(e, text) == 5);
+
+        // the read returns the serialized prompt, which deserializes to the same cells and chunk
+        server_prompt_disk_record r;
+        CHECK(t.read(t.entries.begin(), r));
+        CHECK(r.main == d.main && r.checkpoints.size() == d.ckpts.size());
+        server_tokens back = server_tokens::deserialize(r.tokens, true);
+        CHECK(back.has_media() && back.size() == a.size());
+        CHECK(back.get_common_prefix(a) == a.size());
+
+        // a longer prompt with the same image supersedes it; one with another image does not
+        CHECK(t.write({}, d.main, d.drft, d.ckpts, d.spec, {}, SIZE_MAX, &longer));
+        CHECK(t.n_match() == 1 && t.entries.front().tokens.size() == longer.size());
+        CHECK(t.write({}, d.main, d.drft, d.ckpts, d.spec, {}, SIZE_MAX, &other));
+        CHECK(t.n_match() == 2);
+    }
+    {
+        // the RAM tier spills a prompt with media to disk
+        const std::string dir2 = root + "/media-spill";
+        server_prompt_cache pc(1024, 0);
+        pc.disk = make_tier(dir2, "k", 0);
+        server_prompt p;
+        p.tokens = make_media_prompt("image_1", 32, 100);
+        CHECK(pc.alloc(p, 1*MiB, 0, nullptr, {}) != nullptr);
+        pc.flush_to_disk();
+        CHECK(pc.disk.n_match() == 1 && pc.disk.entries.front().media != nullptr);
+    }
+}
 // a cache entry keeps the adapter scales its KV state was computed with: in RAM, through the staging area, and on disk
 static void test_lora_scales(const std::string & root) {
     const std::string dir = root + "/lora";
@@ -1303,6 +1379,7 @@ int main() {
     test_fit_ram(root);
     test_disk_lookup_ram(root);
     test_max_age_and_touch(root);
+    test_media_entries(root);
 
     std::error_code ec;
     fs::remove_all(root, ec);
