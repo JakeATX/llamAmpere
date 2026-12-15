@@ -187,6 +187,7 @@
 #include "ggml-cuda/vgemv-exp.cuh"
 #include "ggml-cuda/ait-mm.cuh"
 #include "ggml-cuda/ait-pf-do.cuh"
+#include "ggml-cuda/ait-fuse.cuh"
 #include "ggml-cuda/exl3.cuh"
 #include "ggml-cuda/chain.cuh"
 #include "ggml-cuda/pad_reflect_1d.cuh"
@@ -20808,6 +20809,10 @@ static int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph 
         if (n_prefill > 0) {
             return n_prefill;
         }
+        const int n_ait = ggml_cuda_try_add_rms_norm_mul_ait(*cuda_ctx, cgraph, i, look_graph, look_skip_begin, look_skip_end);
+        if (n_ait > 0) {
+            return n_ait;
+        }
         const int n_skip = ggml_cuda_try_add_rms_norm_mul(*cuda_ctx, cgraph, i, look_graph, look_skip_begin, look_skip_end);
         if (n_skip > 0) {
             return n_skip;
@@ -21784,12 +21789,20 @@ static int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph 
         return 2;
     }
 
+    if (node->op == GGML_OP_RMS_NORM) {
+        const int n_gdn = ggml_cuda_try_gdn_norm_gate_ait(*cuda_ctx, cgraph, i, look_graph, look_skip_begin, look_skip_end);
+        if (n_gdn > 0) {
+            return n_gdn;
+        }
+    }
+
     if (ggml_cuda_can_fuse(cgraph, i, { GGML_OP_RMS_NORM, GGML_OP_MUL }, {})) {
         const int n_prefill = ggml_cuda_try_fuse_prefill_norm(cuda_ctx, cgraph, i, look_graph, look_skip_begin, look_skip_end);
         if (n_prefill > 0) {
             return n_prefill;
         }
-        if (!ggml_cuda_try_rms_norm_mmq(*cuda_ctx, cgraph, i) &&
+        if (!ggml_cuda_try_rms_norm_mul_ait(*cuda_ctx, cgraph, i, look_graph, look_skip_begin, look_skip_end) &&
+                !ggml_cuda_try_rms_norm_mmq(*cuda_ctx, cgraph, i) &&
                 !ggml_cuda_try_rms_norm_ai4(*cuda_ctx, cgraph, i, look_graph, look_skip_begin, look_skip_end)) {   // [OPT9] false at once while off
             ggml_cuda_op_rms_norm_fused(*cuda_ctx, node, cgraph->nodes[i + 1]);
         }
@@ -21814,7 +21827,9 @@ static int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph 
     if (ggml_cuda_can_fuse(cgraph, i, { GGML_OP_UNARY, GGML_OP_MUL }, { GGML_UNARY_OP_SILU }) ||
         ggml_cuda_can_fuse(cgraph, i, { GGML_OP_UNARY, GGML_OP_MUL }, { GGML_UNARY_OP_SIGMOID }) ||
         ggml_cuda_can_fuse(cgraph, i, { GGML_OP_UNARY, GGML_OP_MUL }, { GGML_UNARY_OP_SOFTPLUS })) {
-        ggml_cuda_op_unary_mul(*cuda_ctx, node, cgraph->nodes[i + 1]);
+        if (!ggml_cuda_try_swiglu_ait(*cuda_ctx, cgraph, i, look_graph, look_skip_begin, look_skip_end)) {
+            ggml_cuda_op_unary_mul(*cuda_ctx, node, cgraph->nodes[i + 1]);
+        }
         return 1;
     }
 
@@ -24317,6 +24332,13 @@ static bool ggml_cuda_graph_evaluate_and_capture(
                 // [OPT9] GGML_CUDA_AI_FUSE_ACT: an unfused GLU that also writes its AI+ consumer's int8 activation
                 bool ok = node->op == GGML_OP_GLU && !head2_nofuse && !ggml_cuda_fusion_disabled() &&
                           ggml_cuda_try_glu_ai4(*cuda_ctx, &fusion_graph, i);
+                if (!ok && node->op == GGML_OP_GLU && !head2_nofuse && !ggml_cuda_fusion_disabled() &&
+                        !is_concurrent_event_active) {
+                    ok = ggml_cuda_try_glu_ait(*cuda_ctx, &fusion_graph, i,
+                            gdn_look ? cgraph : nullptr,
+                            gdn_look ? shexp_runs[shexp_next].begin : -1,
+                            gdn_look ? shexp_runs[shexp_next].end   : -1);
+                }
                 // [Q4_ATTN_OUT_PREP] Fused 1-warp TURBO_WHT(plain256) + QWEN4_ATTN_GATE_MUL(256) + AI65 S128 prep
                 int aop_skip = 0;
                 if (!ok && (node->op == GGML_OP_TURBO_WHT || node->op == GGML_OP_QWEN4_ATTN_GATE_MUL) &&

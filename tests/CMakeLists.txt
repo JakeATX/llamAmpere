@@ -1180,6 +1180,13 @@ if (GGML_CUDA AND NOT GGML_BACKEND_DL) # test-magic2-v2 links ggml-cuda directly
     target_compile_features(test-head2-q6k PRIVATE cxx_std_17)
     llama_test(test-head2-q6k LABEL "cuda")
     set_tests_properties(test-head2-q6k PROPERTIES SKIP_RETURN_CODE 77)
+
+    add_executable(test-ait-fuse test-ait-fuse.cpp)
+    target_link_libraries(test-ait-fuse PRIVATE ggml ggml-base ggml-cuda)
+    target_include_directories(test-ait-fuse PRIVATE ${PROJECT_SOURCE_DIR}/ggml/src)
+    target_compile_features(test-ait-fuse PRIVATE cxx_std_17)
+    llama_test(test-ait-fuse LABEL "cuda")
+    set_tests_properties(test-ait-fuse PROPERTIES SKIP_RETURN_CODE 77)
 endif()
 
 # Pure-CPU verification harness for prefill-glue numerics (zero CUDA runtime / GPU device usage)
