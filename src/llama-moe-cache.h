@@ -119,6 +119,10 @@ public:
     // LLAMA_MOE_CACHE_FEWROW_CPU=auto (see llama-moe-cache-policy.h); a no-op with both unset
     void   calibrate(int32_t n_threads, int32_t n_threads_batch);
 
+    // Cold-SSD low-weight expert skipping (LLAMA_MOE_SSD_SKIP_BUDGET > 0): decode only; prompt processing stays lossless.
+    bool   ssd_skip_enabled() const;
+    void   set_decode_weights(int32_t il, ggml_tensor * weights) const;
+
 private:
     struct impl;
     std::unique_ptr<impl> pimpl;

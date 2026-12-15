@@ -635,3 +635,119 @@ std::vector<size_t> llama_moe_cache_plan_explicit_budgets(
     }
     return out;
 }
+
+int llama_moe_ssd_skip_select(
+        const float   * weights,
+        const uint8_t * fast,
+        int             n_used,
+        float           budget,
+        int             rank_floor,
+        uint8_t       * drop) {
+    if (!weights || !fast || !drop || n_used <= 0) {
+        return 0;
+    }
+    for (int j = 0; j < n_used; ++j) {
+        drop[j] = 0;
+    }
+    if (budget <= 0.0f || rank_floor >= n_used) {
+        return 0;
+    }
+    const int floor_clamped = std::max(1, rank_floor);
+    if (floor_clamped >= n_used) {
+        return 0;
+    }
+    int order[64];
+    const int n = std::min(n_used, 64);
+    double total = 0.0;
+    for (int j = 0; j < n; ++j) {
+        order[j] = j;
+        if (weights[j] > 0.0f) {
+            total += (double) weights[j];
+        }
+    }
+    if (total <= 0.0) {
+        return 0;
+    }
+    // Sort descending by router weight (ties preserve original rank index).
+    std::sort(order, order + n, [&](int a, int b) {
+        return weights[a] != weights[b] ? weights[a] > weights[b] : a < b;
+    });
+    const double max_drop = (double) budget * total + 1e-12 * total;
+    double dropped_mass = 0.0;
+    int n_dropped = 0;
+    // Walk lowest-weight tail ranks [n-1 .. floor_clamped]; top [0 .. floor_clamped-1] are always protected.
+    for (int r = n - 1; r >= floor_clamped; --r) {
+        const int idx = order[r];
+        if (fast[idx]) {
+            continue;
+        }
+        const double w = weights[idx] > 0.0f ? (double) weights[idx] : 0.0;
+        if (dropped_mass + w <= max_drop) {
+            drop[idx] = 1;
+            dropped_mass += w;
+            n_dropped++;
+        }
+    }
+    return n_dropped;
+}
+
+int llama_moe_ssd_skip_reconcile_and_weights(
+        const int32_t * ids,
+        const float   * weights,
+        const uint8_t * fast,
+        int             n_tokens,
+        int             n_used,
+        float           budget,
+        int             rank_floor,
+        bool            renorm,
+        uint8_t       * drop,
+        float         * out_weights) {
+    if (!ids || !weights || !fast || !drop || !out_weights || n_tokens <= 0 || n_used <= 0) {
+        return 0;
+    }
+    const int total_routes = n_tokens * n_used;
+    int n_dropped = 0;
+    for (int t = 0; t < n_tokens; ++t) {
+        n_dropped += llama_moe_ssd_skip_select(
+                weights + t * n_used,
+                fast    + t * n_used,
+                n_used, budget, rank_floor,
+                drop    + t * n_used);
+    }
+    if (n_dropped > 0 && n_tokens > 1) {
+        // Multi-token decode: if any other token in the batch keeps expert e, un-drop e everywhere (zero extra SSD I/O).
+        for (int i = 0; i < total_routes; ++i) {
+            if (!drop[i]) {
+                continue;
+            }
+            const int32_t e = ids[i];
+            for (int j = 0; j < total_routes; ++j) {
+                if (!drop[j] && ids[j] == e) {
+                    drop[i] = 0;
+                    n_dropped--;
+                    break;
+                }
+            }
+        }
+    }
+    for (int t = 0; t < n_tokens; ++t) {
+        const int base = t * n_used;
+        double total_w = 0.0;
+        double kept_w  = 0.0;
+        bool any_tok_drop = false;
+        for (int k = 0; k < n_used; ++k) {
+            const double w = (double) weights[base + k];
+            total_w += w;
+            if (drop[base + k]) {
+                any_tok_drop = true;
+            } else {
+                kept_w += w;
+            }
+        }
+        const float scale = (any_tok_drop && renorm && kept_w > 0.0) ? (float) (total_w / kept_w) : 1.0f;
+        for (int k = 0; k < n_used; ++k) {
+            out_weights[base + k] = drop[base + k] ? 0.0f : weights[base + k] * scale;
+        }
+    }
+    return n_dropped;
+}

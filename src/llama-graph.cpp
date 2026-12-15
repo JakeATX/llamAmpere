@@ -4485,8 +4485,12 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
     }
     ggml_tensor * stream_slots = stream_ok ? build_moe_stream_slots(selected_experts, il) : nullptr;
     moe_stream_il = stream_slots ? il : -1;
+    const bool allow_ssd_skip = moe_cache != nullptr && moe_cache->ssd_skip_enabled() &&
+        !cparams.embeddings && !weight_before_ffn &&
+        n_tokens >= 1 && n_tokens <= 8 && n_outputs == n_tokens && weights != nullptr;
     const llm_graph_moe_cache_slots cache = stream_slots ? llm_graph_moe_cache_slots{ stream_slots, nullptr } :
-        build_moe_cache_slots(selected_experts, up_exps, gate_exps, down_exps, gate_up_exps, can_cpu_share, il);
+        build_moe_cache_slots(selected_experts, up_exps, gate_exps, down_exps, gate_up_exps, can_cpu_share, il,
+                weights, allow_ssd_skip);
 
     cur = ggml_reshape_3d(ctx0, cur, n_embd, 1, n_tokens);
     ggml_tensor * const moe_in = cur;
@@ -4930,10 +4934,14 @@ llm_graph_moe_cache_slots llm_graph_context::build_moe_cache_slots(
          ggml_tensor * down_exps,
          ggml_tensor * gate_up_exps,
                 bool   cpu_part,
-                 int   il) const {
+                 int   il,
+         ggml_tensor * weights,
+                bool   allow_ssd_skip) const {
     if (moe_cache == nullptr) {
         return { nullptr, nullptr };
     }
+    // Always update per-layer decode_weights (cleared to nullptr on prompt batches so prefill is 100% lossless).
+    moe_cache->set_decode_weights(il, allow_ssd_skip ? weights : nullptr);
 
     ggml_tensor * cpu_map  = cpu_part ? moe_cache->get_cpu_map(il, selected_experts->ne[1]) : nullptr;
     ggml_tensor * slot_map = moe_cache->get_slot_map(il, selected_experts->ne[1], selected_experts->ne[0], cpu_map != nullptr);

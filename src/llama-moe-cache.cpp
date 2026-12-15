@@ -534,6 +534,7 @@ struct llama_moe_cache::impl {
         std::vector<int32_t> cpu_experts;   // experts set in cpu_map
         uint32_t cpu_acc = 0;               // fraction of a miss carried over to the next plan, in 1/65536
         std::vector<ggml_tensor *> experts; // host expert tensors, in the order of the banks
+        ggml_tensor * decode_weights = nullptr; // [SSD-SKIP] decode router weights [1, n_used, n_tokens] (null on prompts)
     };
 
     struct binding {
@@ -757,6 +758,37 @@ struct llama_moe_cache::impl {
     // nullptr when inactive (zero overhead on normal models that fit in RAM).
     llama_moe_ram_tier  * ram_tier = llama_moe_ram_tier_global();
     mutable std::vector<uint8_t> ram_stage_buf; // ephemeral staging buffer when tiny RAM tier is saturated
+
+    // Cold-SSD low-weight expert skipping (decode only; prompt processing stays 100% lossless).
+    //   LLAMA_MOE_SSD_SKIP_BUDGET=0.15      max cumulative weight share dropped among cold SSD misses (0 = off)
+    //   LLAMA_MOE_SSD_SKIP_RANK_FLOOR=4     top-K ranked experts ALWAYS protected per token (default 4)
+    //   LLAMA_MOE_SSD_SKIP_RENORM=0|1       0 = unscaled kept weights (default), 1 = rescale by total/kept
+    const float ssd_skip_budget = [] {
+        const char * e = getenv("LLAMA_MOE_SSD_SKIP_BUDGET");
+        if (!e || !e[0]) { return 0.0f; }
+        char * end = nullptr;
+        const float v = strtof(e, &end);
+        return (end != e && v > 0.0f) ? std::clamp(v, 0.0f, 0.50f) : 0.0f;
+    }();
+    const int32_t ssd_skip_rank_floor = [] {
+        const char * e = getenv("LLAMA_MOE_SSD_SKIP_RANK_FLOOR");
+        return (e && e[0]) ? std::clamp(atoi(e), 1, 64) : 4;
+    }();
+    const bool ssd_skip_renorm = [] {
+        const char * e = getenv("LLAMA_MOE_SSD_SKIP_RENORM");
+        return e != nullptr && atoi(e) != 0;
+    }();
+    std::vector<float>   ssd_w_in;
+    std::vector<float>   ssd_w_out;
+    std::vector<uint8_t> ssd_fast;
+    std::vector<uint8_t> ssd_drop;
+    std::vector<int32_t> ssd_kept_ids;
+    std::vector<std::pair<int32_t, int32_t>> ssd_dropped_slots;
+    uint64_t ssd_skip_routes      = 0;
+    uint64_t ssd_skip_cold_routes = 0;
+    uint64_t ssd_skip_dropped_r   = 0;
+    uint64_t ssd_skip_dropped_e   = 0;
+    uint64_t ssd_skip_saved_bytes = 0;
     // host bytes of an upload: the RAM tier copy when the tier is on
     const uint8_t * host_src(const ggml_tensor * w, size_t offs, size_t size) const {
         const uint8_t * p = (const uint8_t *) w->data + offs;
@@ -1039,7 +1071,13 @@ struct llama_moe_cache::impl {
             nowait_on   = false;
             fewrow_use  = 0;
         }
-        n_zero = !tsplit && ((cpu_share > 0.0f && !det_on) || round_on || fewrow_r > 0) ? std::min<int32_t>(n_expert_used, 64) : 0; // merge: cache + prompt zero-slot users
+        n_zero = !tsplit && ((cpu_share > 0.0f && !det_on) || round_on || fewrow_r > 0 || ssd_skip_budget > 0.0f)
+            ? std::min<int32_t>(n_expert_used, 64) : 0; // merge: cache + prompt + ssd-skip zero-slot users
+        if (ssd_skip_budget > 0.0f && !no_alloc) {
+            LLAMA_LOG_WARN("%s: [SSD-SKIP] cold-SSD low-weight expert skipping ON (decode only): rank_floor=%d budget=%.2f renorm=%d (%s; prompt processing 100%% lossless)\n",
+                    __func__, ssd_skip_rank_floor, ssd_skip_budget, (int) ssd_skip_renorm,
+                    ssd_skip_renorm ? "rescaled total/kept" : "unscaled");
+        }
         if (stage_on) {
             LLAMA_LOG_WARN("%s: [MCROUND] staged admission on: %d staging slots per group, %d admissions per window (x%d after "
                     "a window that ran out), pair margin %.2f%s\n", __func__, n_stage, round_swaps, round_boost, pair_margin,
@@ -2403,10 +2441,32 @@ struct llama_moe_cache::impl {
         GGML_ASSERT(sel->op == GGML_OP_RESHAPE); // of the [n_expert_used, n_tokens] ids, see build_moe_cache_slots
 
         const int32_t n_used = (int32_t) sel->src[0]->ne[0];
+        const int64_t n_tok  = sel->src[0]->ne[1];
 
         const size_t sel_ne    = ggml_nelements(sel);
         const size_t sel_bytes = ggml_nbytes(sel);
+
+        // Cold-SSD low-weight skipping (decode only): verify decode_weights was computed in an earlier split.
+        bool try_ssd_skip = ssd_skip_budget > 0.0f && !has_cpu && n_zero > 0 &&
+                n_tok >= 1 && n_tok <= 8 && n_used > ssd_skip_rank_floor &&
+                l.decode_weights != nullptr && l.decode_weights->data != nullptr && l.decode_weights->buffer != nullptr &&
+                l.decode_weights->type == GGML_TYPE_F32 && ggml_is_contiguous(l.decode_weights) &&
+                (size_t) ggml_nelements(l.decode_weights) == sel_ne;
+        if (try_ssd_skip) {
+            for (int i = 0; i < n_nodes; ++i) {
+                const ggml_tensor * node = ggml_graph_node(graph, i);
+                if (node == l.decode_weights || (l.decode_weights->view_src != nullptr && node == l.decode_weights->view_src)) {
+                    try_ssd_skip = false;
+                    break;
+                }
+            }
+        }
+
         ids.resize(sel_ne);
+        if (try_ssd_skip) {
+            ssd_w_in.resize(sel_ne);
+            ggml_backend_tensor_get_async(backend, l.decode_weights, ssd_w_in.data(), 0, sel_ne * sizeof(float));
+        }
         if (ids_pinned != nullptr && sel_bytes <= ids_pinned_bytes) {
             ggml_backend_tensor_get_async(backend, sel, ids_pinned, 0, sel_bytes);
             ggml_backend_synchronize(backend);
@@ -2473,8 +2533,138 @@ struct llama_moe_cache::impl {
         size_t n_hit = 0;
         const int32_t few_rows = has_cpu && fewrow_use > 0 && sel->src[0]->ne[1] >= fewrow_min &&
                 g.lru.n_filled == g.lru.n_slots - g.lru.n_dead ? fewrow_use : 0;
-        if (!g.lru.plan(ci, ids.data(), ids.size(), sel->src[0]->ne[1], n_used, n_zero, n_cpu, fills, cpu, n_hit, ci == il, few_rows)) {
-            GGML_ABORT("the MoE cache is too small for the experts selected in layer %d", il);
+
+        ssd_dropped_slots.clear();
+        bool did_ssd_skip = false;
+        if (try_ssd_skip) {
+            ssd_fast.resize(sel_ne);
+            ssd_drop.resize(sel_ne);
+            ssd_w_out.resize(sel_ne);
+            const int32_t * slots = g.lru.slot_map[ci];
+            uint64_t cold_routes = 0;
+            for (size_t i = 0; i < sel_ne; ++i) {
+                const int32_t e = ids[i];
+                bool is_fast = true;
+                if (e >= 0 && e < g.lru.n_expert) {
+                    if (slots[e] < g.n_slots) {
+                        is_fast = true; // VRAM hit
+                    } else if (ram_tier != nullptr) {
+                        // Fast if every ram_tier-managed projection of expert e is resident in the bounded RAM tier.
+                        for (size_t ip = 0; ip < l.experts.size(); ++ip) {
+                            const ggml_tensor * w = l.experts[ip];
+                            const size_t expert_size = g.banks[ip]->nb[2];
+                            const uint8_t * host_p = (const uint8_t *) w->data + (size_t) e * w->nb[2];
+                            if (ram_tier->contains(host_p, expert_size) &&
+                                    ram_tier->lookup_resident(host_p, expert_size) == nullptr) {
+                                is_fast = false;
+                                break;
+                            }
+                        }
+                    } else {
+                        is_fast = false;
+                    }
+                }
+                ssd_fast[i] = is_fast ? 1 : 0;
+                cold_routes += is_fast ? 0 : 1;
+            }
+            ssd_skip_routes      += sel_ne;
+            ssd_skip_cold_routes += cold_routes;
+            int n_dropped = llama_moe_ssd_skip_reconcile_and_weights(
+                    ids.data(), ssd_w_in.data(), ssd_fast.data(),
+                    (int) n_tok, n_used, ssd_skip_budget, ssd_skip_rank_floor, ssd_skip_renorm,
+                    ssd_drop.data(), ssd_w_out.data());
+            if (n_dropped > 0) {
+                // Assign distinct zero slots per token for every dropped expert; un-drop if zero slots ever run out.
+                std::vector<uint64_t> tok_zero((size_t) n_tok, 0);
+                std::vector<int32_t> dropped_uniq;
+                for (size_t i = 0; i < sel_ne; ++i) {
+                    if (!ssd_drop[i]) { continue; }
+                    const int32_t e = ids[i];
+                    if (std::find(dropped_uniq.begin(), dropped_uniq.end(), e) == dropped_uniq.end()) {
+                        dropped_uniq.push_back(e);
+                    }
+                }
+                bool any_undropped = false;
+                for (int32_t e : dropped_uniq) {
+                    uint64_t used_mask = 0;
+                    for (int64_t t = 0; t < n_tok; ++t) {
+                        for (int32_t k = 0; k < n_used; ++k) {
+                            if (ids[(size_t) t * n_used + k] == e) {
+                                used_mask |= tok_zero[t];
+                            }
+                        }
+                    }
+                    int32_t z = 0;
+                    while (z < n_zero && z < 64 && ((used_mask >> z) & 1ull)) {
+                        z++;
+                    }
+                    if (z >= n_zero || z >= 64) {
+                        for (size_t i = 0; i < sel_ne; ++i) {
+                            if (ids[i] == e && ssd_drop[i]) {
+                                ssd_drop[i] = 0;
+                                n_dropped--;
+                                any_undropped = true;
+                            }
+                        }
+                        continue;
+                    }
+                    for (int64_t t = 0; t < n_tok; ++t) {
+                        for (int32_t k = 0; k < n_used; ++k) {
+                            if (ids[(size_t) t * n_used + k] == e) {
+                                tok_zero[t] |= (1ull << z);
+                            }
+                        }
+                    }
+                    ssd_dropped_slots.emplace_back(e, g.n_slots + z);
+                }
+                if (any_undropped && n_dropped > 0) {
+                    for (int64_t t = 0; t < n_tok; ++t) {
+                        const size_t base = (size_t) t * n_used;
+                        double tot_w = 0.0, kept_w = 0.0;
+                        bool tok_d = false;
+                        for (int32_t k = 0; k < n_used; ++k) {
+                            tot_w += (double) ssd_w_in[base + k];
+                            if (ssd_drop[base + k]) { tok_d = true; } else { kept_w += (double) ssd_w_in[base + k]; }
+                        }
+                        const float sc = (tok_d && ssd_skip_renorm && kept_w > 0.0) ? (float) (tot_w / kept_w) : 1.0f;
+                        for (int32_t k = 0; k < n_used; ++k) {
+                            ssd_w_out[base + k] = ssd_drop[base + k] ? 0.0f : ssd_w_in[base + k] * sc;
+                        }
+                    }
+                }
+                if (n_dropped > 0 && !ssd_dropped_slots.empty()) {
+                    did_ssd_skip = true;
+                    ssd_kept_ids.clear();
+                    ssd_kept_ids.reserve(sel_ne - (size_t) n_dropped);
+                    for (size_t i = 0; i < sel_ne; ++i) {
+                        if (!ssd_drop[i]) {
+                            ssd_kept_ids.push_back(ids[i]);
+                        }
+                    }
+                    size_t tuple_bytes = 0;
+                    for (size_t ip = 0; ip < g.banks.size(); ++ip) {
+                        tuple_bytes += g.banks[ip]->nb[2];
+                    }
+                    ssd_skip_dropped_r   += (uint64_t) n_dropped;
+                    ssd_skip_dropped_e   += (uint64_t) ssd_dropped_slots.size();
+                    ssd_skip_saved_bytes += (uint64_t) ssd_dropped_slots.size() * (uint64_t) tuple_bytes;
+                }
+            }
+        }
+
+        if (did_ssd_skip) {
+            auto no_cpu = [](size_t) { return (size_t) 0; };
+            if (!g.lru.plan(ci, ssd_kept_ids.data(), ssd_kept_ids.size(), n_tok, (int32_t) ssd_kept_ids.size(), 0, no_cpu, fills, cpu, n_hit, ci == il, 0)) {
+                GGML_ABORT("the MoE cache is too small for the experts selected in layer %d", il);
+            }
+            for (const auto & [e, zslot] : ssd_dropped_slots) {
+                g.lru.slot_map[ci][e] = zslot;
+            }
+            ggml_backend_tensor_set_async(backend, l.decode_weights, ssd_w_out.data(), 0, sel_ne * sizeof(float));
+        } else {
+            if (!g.lru.plan(ci, ids.data(), ids.size(), sel->src[0]->ne[1], n_used, n_zero, n_cpu, fills, cpu, n_hit, ci == il, few_rows)) {
+                GGML_ABORT("the MoE cache is too small for the experts selected in layer %d", il);
+            }
         }
         if (stage_on) {
             if (staged) {
@@ -3767,6 +3957,16 @@ struct llama_moe_cache::impl {
         if (ram_tier != nullptr) {
             ram_tier->print_stats("MoE cache");
         }
+        if (ssd_skip_budget > 0.0f && ssd_skip_routes > 0) {
+            LLAMA_LOG_WARN("llama_moe_cache: [SSD-SKIP] decode routes=%llu cold_ssd_misses=%llu dropped_routes=%llu (%.1f%% of cold misses) dropped_experts=%llu saved=%.2f MiB (rank_floor=%d budget=%.2f renorm=%d)\n",
+                    (unsigned long long) ssd_skip_routes,
+                    (unsigned long long) ssd_skip_cold_routes,
+                    (unsigned long long) ssd_skip_dropped_r,
+                    ssd_skip_cold_routes ? 100.0 * (double) ssd_skip_dropped_r / (double) ssd_skip_cold_routes : 0.0,
+                    (unsigned long long) ssd_skip_dropped_e,
+                    ssd_skip_saved_bytes / 1048576.0,
+                    ssd_skip_rank_floor, ssd_skip_budget, (int) ssd_skip_renorm);
+        }
     }
 
     // fork (INKCACHEUX): end of the constructor. GS1 log, #249/GS9 policy, GS4 profile load and warm slots.
@@ -4261,6 +4461,16 @@ void llama_moe_cache::og_prepare() {
 
 void llama_moe_cache::calibrate(int32_t n_threads, int32_t n_threads_batch) {
     pimpl->calibrate(n_threads, n_threads_batch);
+}
+
+bool llama_moe_cache::ssd_skip_enabled() const {
+    return pimpl->ssd_skip_budget > 0.0f;
+}
+
+void llama_moe_cache::set_decode_weights(int32_t il, ggml_tensor * weights) const {
+    if (il >= 0 && (size_t) il < pimpl->layers.size()) {
+        pimpl->layers[il].decode_weights = weights;
+    }
 }
 
 size_t llama_moe_cache::allocated_bytes() const {

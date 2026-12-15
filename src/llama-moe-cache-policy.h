@@ -182,3 +182,37 @@ std::vector<size_t> llama_moe_cache_plan_explicit_budgets(
         const std::vector<llama_moe_cache_dev_explicit_input> & devs,
         size_t total_budget,
         size_t slack_bytes);
+
+// Cold-SSD low-weight MoE expert skipping (decode only; prompt processing stays 100% lossless).
+// For a single token's `n_used` routed experts:
+//   - Sorts indices by descending router weight so the top `rank_floor` (e.g. 4) are ALWAYS protected.
+//   - Considers skipping ONLY cold SSD misses (`fast[j] == 0`, i.e. not in VRAM and not in the host RAM tier)
+//     in ranks >= `rank_floor`, greedily from lowest weight upward while cumulative dropped weight share
+//     stays <= `budget` (e.g. 0.15 = bottom 15% of summed router weight).
+// Returns the number of dropped routes (`drop[j] = 1`).
+int llama_moe_ssd_skip_select(
+        const float   * weights,
+        const uint8_t * fast,
+        int             n_used,
+        float           budget,
+        int             rank_floor,
+        uint8_t       * drop);
+
+// Multi-token batch reconciliation & weight adjustment:
+//   - Runs `llama_moe_ssd_skip_select` per token.
+//   - If any expert dropped by token A is kept by another token B in the same decode batch, un-drops it for
+//     token A (zero extra SSD I/O since the expert is loaded anyway).
+//   - Writes `out_weights`: 0.0f for dropped routes; if `renorm` is true, rescales kept weights per token by
+//     `total / kept` (preserving summed weight); if `renorm` is false, leaves kept weights unscaled.
+// Returns total dropped routes remaining across the batch.
+int llama_moe_ssd_skip_reconcile_and_weights(
+        const int32_t * ids,
+        const float   * weights,
+        const uint8_t * fast,
+        int             n_tokens,
+        int             n_used,
+        float           budget,
+        int             rank_floor,
+        bool            renorm,
+        uint8_t       * drop,
+        float         * out_weights);

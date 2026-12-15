@@ -2235,7 +2235,9 @@ struct llm_graph_context {
              ggml_tensor * down_exps,
              ggml_tensor * gate_up_exps,
                     bool   cpu_part,
-                     int   il) const;
+                     int   il,
+             ggml_tensor * weights = nullptr,
+                    bool   allow_ssd_skip = false) const;
 
     //
     // inputs

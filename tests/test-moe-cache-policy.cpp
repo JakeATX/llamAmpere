@@ -268,12 +268,75 @@ static void test_multigpu_budgets() {
     }
 }
 
+static void test_ssd_skip() {
+    // 1. DeepSeek-V4.1 6-expert decode: top-4 protected even when unsorted, ranks 5-6 cold SSD misses within bottom 15% dropped
+    {
+        // Unsorted weights summing to 1.0:
+        // Sorted descending: idx2 (0.30), idx0 (0.25), idx4 (0.20), idx1 (0.13) [top-4 protected]
+        //                    idx5 (0.07), idx3 (0.05) [ranks 4 & 5, sum = 0.12 <= 0.15]
+        const int32_t ids[6]   = { 10, 20, 30, 40, 50, 60 };
+        const float   w[6]     = { 0.25f, 0.13f, 0.30f, 0.05f, 0.20f, 0.07f };
+        const uint8_t fast[6]  = { 0, 0, 0, 0, 0, 0 }; // all cold SSD misses
+        uint8_t drop[6]        = {};
+        float   out_un[6]      = {};
+        float   out_re[6]      = {};
+
+        // Unscaled (renorm=false): idx3 and idx5 dropped, top-4 kept unchanged
+        int nd = llama_moe_ssd_skip_reconcile_and_weights(ids, w, fast, 1, 6, 0.15f, 4, false, drop, out_un);
+        CHECK(nd == 2 && drop[3] == 1 && drop[5] == 1 && drop[0] == 0 && drop[1] == 0 && drop[2] == 0 && drop[4] == 0);
+        CHECK(out_un[3] == 0.0f && out_un[5] == 0.0f && std::fabs(out_un[2] - 0.30f) < 1e-6f);
+
+        // Rescaled (renorm=true): kept weights scaled by 1.0 / 0.88 so sum == 1.0
+        nd = llama_moe_ssd_skip_reconcile_and_weights(ids, w, fast, 1, 6, 0.15f, 4, true, drop, out_re);
+        CHECK(nd == 2);
+        float s = 0.0f;
+        for (int i = 0; i < 6; ++i) { s += out_re[i]; }
+        CHECK(std::fabs(s - 1.0f) < 1e-5f && out_re[3] == 0.0f && out_re[5] == 0.0f);
+    }
+
+    // 2. Fast experts (VRAM or 74 GiB RAM tier hits) are NEVER skipped even in ranks 5-6
+    {
+        const int32_t ids[6]  = { 1, 2, 3, 4, 5, 6 };
+        const float   w[6]    = { 0.30f, 0.25f, 0.20f, 0.13f, 0.07f, 0.05f };
+        const uint8_t fast[6] = { 0, 0, 0, 0, 1, 0 }; // idx4 is RAM-tier hit, idx5 is cold SSD miss
+        uint8_t drop[6]       = {};
+        float   out[6]        = {};
+        const int nd = llama_moe_ssd_skip_reconcile_and_weights(ids, w, fast, 1, 6, 0.15f, 4, false, drop, out);
+        CHECK(nd == 1 && drop[4] == 0 && drop[5] == 1);
+    }
+
+    // 3. Budget cap respected: rank 5 (0.09) dropped, rank 4 (0.10) kept because 0.09 + 0.10 = 0.19 > 0.15
+    {
+        const int32_t ids[6]  = { 1, 2, 3, 4, 5, 6 };
+        const float   w[6]    = { 0.28f, 0.22f, 0.17f, 0.14f, 0.10f, 0.09f };
+        const uint8_t fast[6] = { 0, 0, 0, 0, 0, 0 };
+        uint8_t drop[6]       = {};
+        float   out[6]        = {};
+        const int nd = llama_moe_ssd_skip_reconcile_and_weights(ids, w, fast, 1, 6, 0.15f, 4, false, drop, out);
+        CHECK(nd == 1 && drop[5] == 1 && drop[4] == 0);
+    }
+
+    // 4. Multi-token reconciliation (4-user decode): expert 99 dropped by tok0 (rank 5) is KEPT by tok1 (rank 0) -> un-dropped for tok0!
+    {
+        const int32_t ids[12]  = { 1, 2, 3, 4, 5, 99,   99, 10, 11, 12, 13, 14 };
+        const float   w[12]    = { 0.30f, 0.25f, 0.20f, 0.13f, 0.07f, 0.05f,
+                                   0.35f, 0.25f, 0.18f, 0.12f, 0.06f, 0.04f };
+        const uint8_t fast[12] = { 0,0,0,0,0,0,  0,0,0,0,0,0 };
+        uint8_t drop[12]       = {};
+        float   out[12]        = {};
+        const int nd = llama_moe_ssd_skip_reconcile_and_weights(ids, w, fast, 2, 6, 0.15f, 4, false, drop, out);
+        // tok0: expert 5 dropped, expert 99 un-dropped (kept by tok1); tok1: experts 13 & 14 dropped -> 3 dropped routes total
+        CHECK(nd == 3 && drop[4] == 1 && drop[5] == 0 && drop[6] == 0 && drop[10] == 1 && drop[11] == 1);
+    }
+}
+
 int main() {
     test_parse();
     test_heat();
     test_fit_minimax();
     test_online_and_sched();
     test_multigpu_budgets();
+    test_ssd_skip();
     if (n_fail) {
         fprintf(stderr, "test-moe-cache-policy: %d FAILED\n", n_fail);
         return 1;
