@@ -11,6 +11,8 @@
 //   - GGML_TYPE_AIT2_U2/512/U(2.025–2.125 bpw, H256/H128, L=16 1MAD C=0xC3CCD12D, ROLL=64)
 //   - GGML_TYPE_AIF25_V3     (2.5625 bpw, type 155, SPAN=256, H256, 46-lvl IH3, ROLL=31)
 //   - GGML_TYPE_AIF25_V3_128 (2.6250 bpw, type 156, SPAN=128, H128, 46-lvl IH3, ROLL=31)
+//   - GGML_TYPE_AIF35_V3     (3.5625 bpw, type 157, SPAN=256, H256, 61-lvl IH4, ROLL=31)
+//   - GGML_TYPE_AIF35_V3_128 (3.6250 bpw, type 158, SPAN=128, H128, 61-lvl IH4, ROLL=31)
 //   - GGML_TYPE_AIT3_U2/512/U(3.025–3.125 bpw, H256/H128, L=16 1MAD C=0x87D8D12D, ROLL=64)
 //   - GGML_TYPE_AIT4_U2/512/U(4.025–4.125 bpw, H256/H128, L=16 1MAD C=0xAA73876B, ROLL=64)
 //   - GGML_TYPE_AIT5_U       (5.1250 bpw, type 114, H256/H128, L=16 1MAD C=0xAA73876B, ROLL=64)
@@ -92,7 +94,7 @@ struct ai4_v3_hess_plan {
     std::vector<float> H_rot_full;
 };
 
-// Format string parser/formatter (accepts: ait2/3/4_u2[_512], ait2/3/4/5_u, aif25_v3[_128], ai65nl, q8_0, q6_k).
+// Format string parser/formatter (accepts: ait2/3/4_u2[_512], ait2/3/4/5_u, aif25_v3[_128], aif35_v3[_128], ai65nl, q8_0, q6_k).
 ggml_type ai4_v3_parse_type(const char * name);
 bool      ai4_v3_is_v3_type(ggml_type type);
 bool      ai4_v3_is_aitk_type(ggml_type type);

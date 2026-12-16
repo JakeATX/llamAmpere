@@ -14497,13 +14497,15 @@ static bool is_ai4_family(ggml_type t) {
 }
 
 static bool is_aif25_v3_family(ggml_type t) {
-    return t == GGML_TYPE_AIF25_V3 || t == GGML_TYPE_AIF25_V3_128;
+    return t == GGML_TYPE_AIF25_V3 || t == GGML_TYPE_AIF25_V3_128 ||
+           t == GGML_TYPE_AIF35_V3 || t == GGML_TYPE_AIF35_V3_128;
 }
 
 static void init_tensor_aif25_v3_random(ggml_tensor * t, const std::vector<bool> * used = nullptr) {
     GGML_ASSERT(is_aif25_v3_family(t->type) && ggml_is_contiguous(t));
-    const int64_t span = (t->type == GGML_TYPE_AIF25_V3) ? 256 : 128;
-    const size_t  bb   = (t->type == GGML_TYPE_AIF25_V3) ? 1312 : 672;
+    const bool is35 = (t->type == GGML_TYPE_AIF35_V3 || t->type == GGML_TYPE_AIF35_V3_128);
+    const int64_t span = (t->type == GGML_TYPE_AIF25_V3 || t->type == GGML_TYPE_AIF35_V3) ? 256 : 128;
+    const size_t  bb   = is35 ? ((span == 256) ? 1824 : 928) : ((span == 256) ? 1312 : 672);
     GGML_ASSERT(t->ne[0] % span == 0 && t->ne[1] % 16 == 0);
     const char * seed_env = getenv("GGML_TEST_SEED");
     std::mt19937 rng(seed_env ? (unsigned) strtoul(seed_env, nullptr, 10) : 20261125u);
@@ -38778,6 +38780,30 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     test_cases.emplace_back(new test_mul_mat_id_ai4(GGML_TYPE_AIF25_V3,     1019, 6, false, 2304, 512, 5120, false, false, 1)); // EP2 bank tile_imma regime
     test_cases.emplace_back(new test_mul_mat_id_ai4(GGML_TYPE_AIF25_V3,     1030, 6, false, 512,  16,  512,  false, false, 1)); // n_exp > MOE_SMEM_MAX_EXP (1024)
 
+    // [B3] AIF35_V3 (SPAN=256, 3.5625 bpw, H256) and AIF35_V3_128 (SPAN=128, 3.6250 bpw, H128):
+    // dense & 3D MoE across all batch regimes (T=1 dp4a, T=2..8 IMMA, SPLIT_K, ballot, tile_imma, BN16..128 prefill, skip=0/1)
+    for (int n : {1, 2, 4, 5, 8, 9, 16, 32, 64, 128}) {
+        test_cases.emplace_back(new test_mul_mat_ai4(48, n, 512,  GGML_TYPE_AIF35_V3));
+        test_cases.emplace_back(new test_mul_mat_ai4(64, n, 2560, GGML_TYPE_AIF35_V3));
+        test_cases.emplace_back(new test_mul_mat_ai4(48, n, 640,  GGML_TYPE_AIF35_V3_128));
+        test_cases.emplace_back(new test_mul_mat_ai4(64, n, 1152, GGML_TYPE_AIF35_V3_128));
+    }
+    test_cases.emplace_back(new test_mul_mat_ai4(128, 1, 5120, GGML_TYPE_AIF35_V3));     // SPLIT_K=2 T=1
+    test_cases.emplace_back(new test_mul_mat_ai4(128, 8, 5120, GGML_TYPE_AIF35_V3));     // SPLIT_K=2 T=8
+    for (int n : {1, 4, 8, 16, 64}) {
+        test_cases.emplace_back(new test_mul_mat_id_ai4(GGML_TYPE_AIF35_V3,     16, 4, false, 64, n, 512,  false, false, 0));
+        test_cases.emplace_back(new test_mul_mat_id_ai4(GGML_TYPE_AIF35_V3,     16, 4, true,  64, n, 512,  true,  false, 1));
+        test_cases.emplace_back(new test_mul_mat_id_ai4(GGML_TYPE_AIF35_V3_128, 16, 4, false, 64, n, 1152, false, false, 0));
+        test_cases.emplace_back(new test_mul_mat_id_ai4(GGML_TYPE_AIF35_V3_128, 16, 4, true,  48, n, 640,  true,  false, 1));
+    }
+    // Qwen 4 MoE dimensions (gate/up K=2048 M=512, down K=512 M=2048) with skip=0/1
+    for (int n : {1, 5, 8, 32}) {
+        test_cases.emplace_back(new test_mul_mat_id_ai4(GGML_TYPE_AIF35_V3, 16, 8, true,  512,  n, 2048, false, false, 0));
+        test_cases.emplace_back(new test_mul_mat_id_ai4(GGML_TYPE_AIF35_V3, 16, 8, true,  512,  n, 2048, true,  false, 1));
+        test_cases.emplace_back(new test_mul_mat_id_ai4(GGML_TYPE_AIF35_V3, 16, 8, false, 2048, n, 512,  false, false, 0));
+        test_cases.emplace_back(new test_mul_mat_id_ai4(GGML_TYPE_AIF35_V3, 16, 8, false, 2048, n, 512,  true,  false, 1));
+    }
+
     add_sj_fill_cases(test_cases, false);
     add_exl3_cpu_cases(test_cases, false);
     add_mmq_prefill_cases(test_cases, false);
@@ -45970,8 +45996,9 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
             return ggml_mul_mat_id(ctx, w_down, glu, ids);
         }
     };
-    for (ggml_type ta : { GGML_TYPE_AIT4_U, GGML_TYPE_AIT3_U, GGML_TYPE_AIT2_U }) {
-        for (int64_t nt : { 1, 2, 4, 8 }) {
+    for (ggml_type ta : { GGML_TYPE_AIT4_U, GGML_TYPE_AIT3_U, GGML_TYPE_AIT2_U,
+                          GGML_TYPE_AIT4_U2_512, GGML_TYPE_AIT3_U2_512, GGML_TYPE_AIT2_U2_512 }) {
+        for (int64_t nt : { 1, 2, 4, 8, 64 }) {
             test_cases.emplace_back(new test_q4_ai4_moeglu(ta, 64, 8, nt, 2048, 512, false));
             test_cases.emplace_back(new test_q4_ai4_moeglu(ta, 64, 8, nt, 2048, 512, true));
         }

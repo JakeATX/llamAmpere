@@ -273,6 +273,8 @@ double amp_format_eff_bpw(ggml_type type) {
         case GGML_TYPE_AIT3_U2:      return 3.0250;
         case GGML_TYPE_AIT3_U2_512:  return 3.03125;
         case GGML_TYPE_AIT3_U:       return 3.1250;
+        case GGML_TYPE_AIF35_V3:     return 3.5625;
+        case GGML_TYPE_AIF35_V3_128: return 3.6250;
         case GGML_TYPE_AIT4_U2:      return 4.0250;
         case GGML_TYPE_AIT4_U2_512:  return 4.03125;
         case GGML_TYPE_AIT4_U:       return 4.1250;
@@ -309,6 +311,11 @@ ggml_type amp_resolve_compatible_type(ggml_type req, int64_t K, int64_t M, int64
     // Resolve AIF25_V3 -> AIF25_V3_128 if K % 256 != 0 and K % 128 == 0
     if (req == GGML_TYPE_AIF25_V3 && (K % 256) != 0 && (K % 128) == 0) {
         req = GGML_TYPE_AIF25_V3_128;
+    }
+
+    // Resolve AIF35_V3 -> AIF35_V3_128 if K % 256 != 0 and K % 128 == 0
+    if (req == GGML_TYPE_AIF35_V3 && (K % 256) != 0 && (K % 128) == 0) {
+        req = GGML_TYPE_AIF35_V3_128;
     }
 
     if (amp_exact_tensor_nbytes(req, K, M, E) > 0) {
@@ -523,12 +530,16 @@ AmpAllocResult amp_allocate_mixed_precision(
         GGML_TYPE_AIT2_U2_512,
         GGML_TYPE_AIF25_V3,
         GGML_TYPE_AIT3_U2_512,
+        GGML_TYPE_AIF35_V3,
         GGML_TYPE_AIT4_U2_512,
         GGML_TYPE_AIT5_U,
         GGML_TYPE_AI65NL,
     };
     if (!opts.allow_aif25) {
         base_ladder.erase(std::remove(base_ladder.begin(), base_ladder.end(), GGML_TYPE_AIF25_V3), base_ladder.end());
+    }
+    if (!opts.allow_aif35) {
+        base_ladder.erase(std::remove(base_ladder.begin(), base_ladder.end(), GGML_TYPE_AIF35_V3), base_ladder.end());
     }
 
     // Calibrate fallback_role_sensitivity onto the EXACT same unit scale as measured probe KLD

@@ -568,6 +568,185 @@ static void test_mckp_allocator_guardrails() {
                   "B2: tensor naming matches runtime loader contract");
     }
 
+    // [B3] Verify AIF35_V3 (3.5625 bpw) / AIF35_V3_128 (3.6250 bpw) sizing and resolution
+    {
+        AMP_CHECK(amp::amp_exact_tensor_nbytes(GGML_TYPE_AIF35_V3,     2048, 512, 1) == (size_t) (512 / 16) * (2048 / 256) * 1824u,
+                  "B3: exact AIF35_V3 slab bytes");
+        AMP_CHECK(amp::amp_exact_tensor_nbytes(GGML_TYPE_AIF35_V3_128,  640, 512, 1) == (size_t) (512 / 16) * (640 / 128) * 928u,
+                  "B3: exact AIF35_V3_128 slab bytes");
+        AMP_CHECK(amp::amp_resolve_compatible_type(GGML_TYPE_AIF35_V3, 2048, 512, 256, GGML_TYPE_BF16) == GGML_TYPE_AIF35_V3,
+                  "B3: K=2048 keeps AIF35_V3");
+        AMP_CHECK(amp::amp_resolve_compatible_type(GGML_TYPE_AIF35_V3,  640, 512, 256, GGML_TYPE_BF16) == GGML_TYPE_AIF35_V3_128,
+                  "B3: K=640 (%256 != 0, %128 == 0) resolves AIF35_V3 -> AIF35_V3_128");
+        AMP_CHECK(std::fabs(amp::amp_format_eff_bpw(GGML_TYPE_AIF35_V3) - 3.5625) < 1e-9,
+                  "B3: AIF35_V3 eff_bpw == 3.5625");
+        AMP_CHECK(std::fabs(amp::amp_format_eff_bpw(GGML_TYPE_AIF35_V3_128) - 3.6250) < 1e-9,
+                  "B3: AIF35_V3_128 eff_bpw == 3.6250");
+    }
+
+    // Major #8: Verify blk.0..7 (ALL 8 early layers, not n_layers/8) stay >= 4-bit even on a 16-layer model at 3.3 bpw!
+    {
+        amp::AmpAllocOptions eopts;
+        eopts.target_bpw     = 3.3;
+        eopts.n_layers_total = 16;
+        const auto eres = amp::amp_allocate_mixed_precision(tensors, nullptr, &probes, eopts);
+        AMP_CHECK(eres.ok, "3.3 bpw allocation succeeded");
+        for (int L = 0; L < 8; ++L) {
+            const std::string nm = "blk." + std::to_string(L) + ".ffn_down.weight";
+            AMP_CHECK(amp::amp_format_eff_bpw(eres.target_types.at(nm)) >= 4.0, "Major #8: blk.0..7 >= 4-bit at 3.3 bpw");
+        }
+    }
+
+    // Fused MoE gate_up_exps (Inkling 2 Mini / Qwen4 layout: 24 layers x 2 _exps tensors = 48, not 72!)
+    {
+        std::vector<amp::AmpAllocTensorInfo> fused_tensors;
+        auto add_ft = [&](const std::string & name, int64_t K, int64_t M, int64_t E, bool lin) {
+            amp::AmpAllocTensorInfo info;
+            info.name       = name;
+            info.ne[0]      = K; info.ne[1] = M; info.ne[2] = E; info.ne[3] = 1;
+            info.src_type   = GGML_TYPE_BF16;
+            info.layer_idx  = amp::amp_parse_layer_idx(name);
+            info.role_flags = amp::amp_classify_tensor_role(name, K, M, E);
+            info.is_moe_3d  = (E > 1 && name.find("_exps") != std::string::npos);
+            info.is_linear  = lin;
+            fused_tensors.push_back(std::move(info));
+        };
+        add_ft("token_embd.weight", 2304, 32768, 1, true);
+        add_ft("output.weight", 2304, 32768, 1, true);
+        for (int L = 0; L < 24; ++L) {
+            const std::string p = "blk." + std::to_string(L) + ".";
+            add_ft(p + "ffn_gate_inp.weight", 2304, 128, 1, true);
+            add_ft(p + "ffn_gate_up_exps.weight", 2304, 2304, 128, true);
+            add_ft(p + "ffn_down_exps.weight", 1152, 2304, 128, true);
+        }
+        amp::AmpAllocOptions fopts;
+        fopts.target_bpw     = 3.8;
+        fopts.n_layers_total = 24;
+        const auto fres = amp::amp_allocate_mixed_precision(fused_tensors, nullptr, nullptr, fopts);
+        AMP_CHECK(fres.ok, "fused gate_up_exps 24-layer MoE allocation succeeded");
+        AMP_CHECK(fres.target_types.at("token_embd.weight") == GGML_TYPE_Q8_0, "fused MoE token_embd locked to Q8_0");
+        AMP_CHECK(fres.target_types.at("blk.0.ffn_gate_inp.weight") == GGML_TYPE_Q8_0, "fused MoE router locked to Q8_0");
+        size_t n_exps_planned = 0;
+        for (const auto & kv : fres.target_types) {
+            if (kv.first.find("_exps.weight") != std::string::npos) {
+                ++n_exps_planned;
+                AMP_CHECK(kv.second != GGML_TYPE_AIT2_U2 &&
+                          kv.second != GGML_TYPE_AIT3_U2 &&
+                          kv.second != GGML_TYPE_AIT4_U2 &&
+                          kv.second != GGML_TYPE_AIT2_U2_512 &&
+                          kv.second != GGML_TYPE_AIT3_U2_512 &&
+                          kv.second != GGML_TYPE_AIT4_U2_512,
+                          "fused 3D MoE experts with K % 512 != 0 (2304/1152) downgrade U2_512 cleanly to _U");
+            }
+        }
+        AMP_CHECK(n_exps_planned == 48u, "24-layer fused gate_up_exps + down_exps plans exactly 48 _exps tensors");
+    }
+
+    // Blocker #3: Hybrid GDN/SWA/MLA GGUF KV profile test (64 layers, 1:4 full_attention_interval -> 16 KV layers, NOT 64!)
+    {
+        struct gguf_context * gf_hyb = gguf_init_empty();
+        gguf_set_val_str(gf_hyb, "general.architecture", "qwen35");
+        gguf_set_val_u32(gf_hyb, "qwen35.block_count", 64u);
+        gguf_set_val_u32(gf_hyb, "qwen35.full_attention_interval", 4u);
+        gguf_set_val_u32(gf_hyb, "qwen35.attention.head_count_kv", 4u);
+        gguf_set_val_u32(gf_hyb, "qwen35.attention.key_length", 256u);
+        gguf_set_val_u32(gf_hyb, "qwen35.attention.value_length", 256u);
+        const auto kp = amp::amp_inspect_gguf_kv_profile(gf_hyb, 262144u);
+        gguf_free(gf_hyb);
+        AMP_CHECK(kp.n_layers_kv == 16u && kp.n_layers_recr == 48u, "Blocker #3: 1:4 hybrid yields 16 KV + 48 recurrent layers");
+        const double kv_gib = (double) kp.kv_cache_bytes / (1024.0 * 1024.0 * 1024.0);
+        AMP_CHECK(kv_gib > 4.2 && kv_gib < 5.2, "Blocker #3: 64L 1:4 hybrid 256K KV is ~4.7 GiB (not 18 GiB!)");
+
+        // Per-layer head_count_kv array + SWA test
+        struct gguf_context * gf_arr = gguf_init_empty();
+        gguf_set_val_str(gf_arr, "general.architecture", "gemma3");
+        gguf_set_val_u32(gf_arr, "gemma3.block_count", 4u);
+        const uint32_t hkv_a[4] = { 0u, 4u, 4u, 4u };
+        gguf_set_arr_data(gf_arr, "gemma3.attention.head_count_kv", GGUF_TYPE_UINT32, hkv_a, 4);
+        gguf_set_val_u32(gf_arr, "gemma3.attention.key_length", 128u);
+        gguf_set_val_u32(gf_arr, "gemma3.attention.sliding_window", 4096u);
+        gguf_set_val_u32(gf_arr, "gemma3.attention.sliding_window_pattern", 4u);
+        const auto kp_arr = amp::amp_inspect_gguf_kv_profile(gf_arr, 262144u);
+        gguf_free(gf_arr);
+        AMP_CHECK(kp_arr.n_layers_kv == 3u && kp_arr.n_layers_recr == 1u && kp_arr.n_layers_swa_kv == 2u && kp_arr.n_layers_full_kv == 1u,
+                  "Blocker #3: per-layer head_count_kv array + SWA pattern exact");
+
+        // B-1: Gemma-3 with sliding_window and NO sliding_window_pattern key -> default pattern=6 (1 full per 6 layers!)
+        struct gguf_context * gf_g3 = gguf_init_empty();
+        gguf_set_val_str(gf_g3, "general.architecture", "gemma3");
+        gguf_set_val_u32(gf_g3, "gemma3.block_count", 18u);
+        gguf_set_val_u32(gf_g3, "gemma3.attention.head_count_kv", 4u);
+        gguf_set_val_u32(gf_g3, "gemma3.attention.key_length", 256u);
+        gguf_set_val_u32(gf_g3, "gemma3.attention.sliding_window", 1024u);
+        const auto kp_g3 = amp::amp_inspect_gguf_kv_profile(gf_g3, 131072u);
+        gguf_free(gf_g3);
+        AMP_CHECK(kp_g3.n_layers_full_kv == 3u && kp_g3.n_layers_swa_kv == 15u,
+                  "B-1: Gemma-3 default SWA pattern=6 without pattern key (3 full + 15 SWA)");
+
+        // B-1: gpt-oss with sliding_window and NO sliding_window_pattern key -> default pattern=2 (half full, half SWA!)
+        struct gguf_context * gf_gpt = gguf_init_empty();
+        gguf_set_val_str(gf_gpt, "general.architecture", "gpt-oss");
+        gguf_set_val_u32(gf_gpt, "gpt-oss.block_count", 24u);
+        gguf_set_val_u32(gf_gpt, "gpt-oss.attention.head_count_kv", 8u);
+        gguf_set_val_u32(gf_gpt, "gpt-oss.attention.key_length", 64u);
+        gguf_set_val_u32(gf_gpt, "gpt-oss.attention.sliding_window", 128u);
+        const auto kp_gpt = amp::amp_inspect_gguf_kv_profile(gf_gpt, 131072u);
+        gguf_free(gf_gpt);
+        AMP_CHECK(kp_gpt.n_layers_full_kv == 12u && kp_gpt.n_layers_swa_kv == 12u,
+                  "B-1: gpt-oss default SWA pattern=2 without pattern key (12 full + 12 SWA)");
+
+        // B-1: Unknown arch with sliding_window and NO pattern key -> conservatively charges ALL layers at full ctx!
+        struct gguf_context * gf_unk = gguf_init_empty();
+        gguf_set_val_str(gf_unk, "general.architecture", "future_unknown_arch");
+        gguf_set_val_u32(gf_unk, "future_unknown_arch.block_count", 16u);
+        gguf_set_val_u32(gf_unk, "future_unknown_arch.attention.head_count_kv", 4u);
+        gguf_set_val_u32(gf_unk, "future_unknown_arch.attention.key_length", 128u);
+        gguf_set_val_u32(gf_unk, "future_unknown_arch.attention.sliding_window", 4096u);
+        const auto kp_unk = amp::amp_inspect_gguf_kv_profile(gf_unk, 131072u);
+        gguf_free(gf_unk);
+        AMP_CHECK(kp_unk.n_layers_full_kv == 16u && kp_unk.n_layers_swa_kv == 0u,
+                  "B-1: unknown arch without SWA pattern key conservatively charges all layers full ctx");
+
+        // B-1: Legacy DeepSeek (kv_lora_rank present WITHOUT key_length_mla/value_length_mla) -> NOT treated as compressed MLA!
+        struct gguf_context * gf_ds_leg = gguf_init_empty();
+        gguf_set_val_str(gf_ds_leg, "general.architecture", "deepseek2");
+        gguf_set_val_u32(gf_ds_leg, "deepseek2.block_count", 8u);
+        gguf_set_val_u32(gf_ds_leg, "deepseek2.attention.head_count_kv", 16u);
+        gguf_set_val_u32(gf_ds_leg, "deepseek2.attention.key_length", 192u);
+        gguf_set_val_u32(gf_ds_leg, "deepseek2.attention.value_length", 128u);
+        gguf_set_val_u32(gf_ds_leg, "deepseek2.attention.kv_lora_rank", 512u);
+        const auto kp_leg = amp::amp_inspect_gguf_kv_profile(gf_ds_leg, 32768u);
+        gguf_free(gf_ds_leg);
+        // Full GQA KV = 8 * 32768 * 16 * (192+128) * 0.5625 = 754 MiB (whereas compressed MLA would be ~85 MiB)
+        AMP_CHECK(kp_leg.kv_lora_rank == 0u && kp_leg.kv_cache_bytes > 700ULL * 1024ULL * 1024ULL,
+                  "B-1: legacy DeepSeek without key_length_mla charges full non-MLA KV");
+    }
+
+    // Major #6: Infeasible --target-vram MUST fail loudly with shortfall message (never silently fall back)!
+    {
+        amp::AmpAllocOptions bad_v;
+        bad_v.vram_target_mib = 2048u; // 2 GB VRAM cannot fit 256K KV + model
+        bad_v.target_ctx      = 262144u;
+        bad_v.n_layers_total  = 16u;
+        bad_v.n_layers_kv     = 16u;
+        bad_v.n_head_kv       = 4u;
+        bad_v.head_dim        = 128u;
+        const auto bad_res = amp::amp_allocate_mixed_precision(tensors, nullptr, &probes, bad_v);
+        AMP_CHECK(!bad_res.ok && bad_res.error_msg.find("shortfall") != std::string::npos,
+                  "Major #6: infeasible --target-vram returns error with exact MiB shortfall");
+    }
+
+    // Also verify VRAM target budgeting math (12 GB headed at 250K ctx)
+    amp::AmpAllocOptions vopts;
+    vopts.vram_target_mib = 12288u;
+    vopts.target_ctx      = 256000u;
+    vopts.headed          = true;
+    vopts.n_layers_kv     = 16u;
+    vopts.n_head_kv       = 4u;
+    vopts.head_dim        = 128u;
+    const uint64_t wb = amp::amp_compute_vram_weight_budget(vopts);
+    AMP_CHECK(wb > 6ULL * 1024ULL * 1024ULL * 1024ULL && wb < 11ULL * 1024ULL * 1024ULL * 1024ULL,
+              "12GB headed 250K VRAM weight budget reasonable");
     printf("  [PASS] test_mckp_allocator_guardrails (+ Blocker #3 hybrid KV, Major #6 infeasible, Major #8 blk.0..7)\n");
 }
 

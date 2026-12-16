@@ -45,6 +45,7 @@ struct AmpAllocOptions {
     bool        protect_early      = true; // Enforce >= 4-bit on layers 0..min(7, n_layers-1) when bpw >= 3.2
     bool        protect_head       = true; // Enforce >= 5-bit on output.weight & MTP head (guardrail)
     bool        allow_aif25        = true; // Allow 2.56 bpw AIF25_V3 on low-budget (<3.5 bpw) allocations
+    bool        allow_aif35        = true; // Allow 3.56 bpw AIF35_V3 to bridge the 3.0 -> 4.0 bpw cliff
     double      power_law_alpha    = 1.74; // KLD(b) ~ S * 2^(-alpha * b)
     uint32_t    n_layers_total     = 0;
     uint32_t    n_layers_kv        = 0;    // Attention layers holding KV cache (for VRAM budgeting)

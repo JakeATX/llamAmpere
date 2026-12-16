@@ -143,6 +143,8 @@ static double min_cos_floor_for_type(ggml_type t, bool has_hess) {
             case GGML_TYPE_AIT4_U:
             case GGML_TYPE_AIT4_U2:
             case GGML_TYPE_AIT4_U2_512:  return 0.9600;
+            case GGML_TYPE_AIF35_V3:
+            case GGML_TYPE_AIF35_V3_128: return 0.9450;
             case GGML_TYPE_AIT3_U:
             case GGML_TYPE_AIT3_U2:
             case GGML_TYPE_AIT3_U2_512:  return 0.9200;
@@ -161,6 +163,8 @@ static double min_cos_floor_for_type(ggml_type t, bool has_hess) {
         case GGML_TYPE_AIT4_U:
         case GGML_TYPE_AIT4_U2:
         case GGML_TYPE_AIT4_U2_512:  return 0.9850;
+        case GGML_TYPE_AIF35_V3:
+        case GGML_TYPE_AIF35_V3_128: return 0.9780;
         case GGML_TYPE_AIT3_U:
         case GGML_TYPE_AIT3_U2:
         case GGML_TYPE_AIT3_U2_512:  return 0.9650;
@@ -1102,8 +1106,10 @@ int main(int argc, char ** argv) {
                 case GGML_TYPE_AIT2_U:       return GGML_TYPE_AIT3_U;
                 case GGML_TYPE_AIF25_V3:     return GGML_TYPE_AIT3_U2_512;
                 case GGML_TYPE_AIF25_V3_128: return GGML_TYPE_AIT3_U;
-                case GGML_TYPE_AIT3_U2_512:  return GGML_TYPE_AIT4_U2_512;
-                case GGML_TYPE_AIT3_U:       return GGML_TYPE_AIT4_U;
+                case GGML_TYPE_AIT3_U2_512:  return GGML_TYPE_AIF35_V3;
+                case GGML_TYPE_AIT3_U:       return GGML_TYPE_AIF35_V3;
+                case GGML_TYPE_AIF35_V3:     return GGML_TYPE_AIT4_U2_512;
+                case GGML_TYPE_AIF35_V3_128: return GGML_TYPE_AIT4_U;
                 case GGML_TYPE_AIT4_U2_512:  return GGML_TYPE_AIT5_U;
                 case GGML_TYPE_AIT4_U:       return GGML_TYPE_AIT5_U;
                 default:                     return t;
@@ -1112,8 +1118,10 @@ int main(int argc, char ** argv) {
         auto step_down_type = [](ggml_type t) -> ggml_type {
             switch (t) {
                 case GGML_TYPE_AIT5_U:       return GGML_TYPE_AIT4_U2_512;
-                case GGML_TYPE_AIT4_U2_512:  return GGML_TYPE_AIT3_U2_512;
-                case GGML_TYPE_AIT4_U:       return GGML_TYPE_AIT3_U;
+                case GGML_TYPE_AIT4_U2_512:  return GGML_TYPE_AIF35_V3;
+                case GGML_TYPE_AIT4_U:       return GGML_TYPE_AIF35_V3;
+                case GGML_TYPE_AIF35_V3:     return GGML_TYPE_AIT3_U2_512;
+                case GGML_TYPE_AIF35_V3_128: return GGML_TYPE_AIT3_U;
                 case GGML_TYPE_AIT3_U2_512:  return GGML_TYPE_AIF25_V3;
                 case GGML_TYPE_AIT3_U:       return GGML_TYPE_AIF25_V3;
                 case GGML_TYPE_AIF25_V3:     return GGML_TYPE_AIT2_U2_512;
@@ -1470,6 +1478,7 @@ int main(int argc, char ** argv) {
         uint32_t ftype_u32 = (uint32_t) LLAMA_FTYPE_MOSTLY_Q8_0;
         if (dom == GGML_TYPE_AI65NL) ftype_u32 = (uint32_t) LLAMA_FTYPE_MOSTLY_AI65NL;
         else if (dom == GGML_TYPE_AIF25_V3 || dom == GGML_TYPE_AIF25_V3_128) ftype_u32 = (uint32_t) LLAMA_FTYPE_MOSTLY_AIF25_V3;
+        else if (dom == GGML_TYPE_AIF35_V3 || dom == GGML_TYPE_AIF35_V3_128) ftype_u32 = (uint32_t) LLAMA_FTYPE_MOSTLY_AIF35_V3;
         else if (ai4_v3_is_aitk_type(dom)) ftype_u32 = (uint32_t) LLAMA_FTYPE_MOSTLY_AI4;
         gguf_set_val_u32(gf_out, "general.file_type", ftype_u32);
     }

@@ -2,11 +2,13 @@
 
 #include "ggml-ai4-decode.h"
 #include "ggml-aif25v3.h"
+#include "ggml-aif35v3.h"
 
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <limits>
 #include <random>
 #include <vector>
 
@@ -72,6 +74,8 @@ static void test_all_4_formats_roundtrip() {
         { GGML_TYPE_AIF25_V3_128, 32,  640, 14.45, 0.980 },
         { GGML_TYPE_AIT3_U2,      16,  640, 17.3,  0.990 },
         { GGML_TYPE_AIT3_U,       16,  512, 17.5,  0.990 },
+        { GGML_TYPE_AIF35_V3,     64, 1024, 20.1,  0.995 },
+        { GGML_TYPE_AIF35_V3_128, 32,  640, 20.1,  0.995 },
         { GGML_TYPE_AIT4_U,       16,  512, 23.2,  0.997 },
         { GGML_TYPE_AIT4_U2,      16,  640, 23.2,  0.997 },
         { GGML_TYPE_AIT4_U2_512,  16,  512, 23.2,  0.997 },
@@ -168,7 +172,8 @@ static void test_full_hess_ldlq_gain() {
 
     const ggml_type core6[] = {
         GGML_TYPE_AIT2_U2, GGML_TYPE_AIF25_V3_128,
-        GGML_TYPE_AIT3_U2, GGML_TYPE_AIT4_U2, GGML_TYPE_AIT5_U, GGML_TYPE_AI65NL,
+        GGML_TYPE_AIT3_U2, GGML_TYPE_AIF35_V3_128,
+        GGML_TYPE_AIT4_U2, GGML_TYPE_AIT5_U, GGML_TYPE_AI65NL,
     };
     for (ggml_type t : core6) {
         const size_t nb = ai4_v3_tensor_nbytes(t, M, K);
@@ -490,6 +495,152 @@ static void test_aitk_blk8_extreme_outlier_and_u2_span() {
     }
 }
 
+static void test_h256_joint_schur_refit_and_verifier() {
+    printf("=== Test 7: H256 Coupled Joint Schur Refit (AIF35_V3 & AIF25_V3) + Verifier Hardening ===\n");
+    std::mt19937 rng(20261219);
+    std::normal_distribution<float> nd(0.0f, 0.08f);
+
+    // 7A. Correlated H256 (K=512 = 2 spans) with strong within-span ch0<->ch1 coupling + cross-span coupling
+    {
+        const int64_t M = 16, K = 512;
+        std::vector<float> W((size_t) M * (size_t) K);
+        for (float & v : W) v = nd(rng);
+
+        // Build SPD H_orig = I + sum_k v_k v_k^T with strong off-diagonal couplings within span 0 (ch0<->ch1) and across spans
+        std::vector<double> H((size_t) K * (size_t) K, 0.0);
+        for (int64_t i = 0; i < K; ++i) H[(size_t) i * (size_t) K + (size_t) i] = 1.0;
+        for (int m = 0; m < 12; ++m) {
+            std::vector<double> v((size_t) K, 0.0);
+            for (int64_t i = 0; i < K; ++i) {
+                v[(size_t) i] = (double) nd(rng) * 35.0;
+            }
+            for (int64_t i = 0; i < K; ++i) {
+                for (int64_t j = 0; j < K; ++j) {
+                    H[(size_t) i * (size_t) K + (size_t) j] += v[(size_t) i] * v[(size_t) j];
+                }
+            }
+        }
+        // Extra explicit ch0<->ch1 coupling inside span 0 and span 1
+        for (int sp = 0; sp < 2; ++sp) {
+            for (int k = 0; k < 16; ++k) {
+                const int64_t a = sp * 256 + k * 7;
+                const int64_t b = sp * 256 + 128 + k * 7;
+                H[(size_t) a * (size_t) K + (size_t) a] += 2500.0;
+                H[(size_t) b * (size_t) K + (size_t) b] += 2500.0;
+                H[(size_t) a * (size_t) K + (size_t) b] += 2200.0;
+                H[(size_t) b * (size_t) K + (size_t) a] += 2200.0;
+            }
+        }
+
+        for (ggml_type t : { GGML_TYPE_AIF35_V3, GGML_TYPE_AIF25_V3 }) {
+            const size_t nb = ai4_v3_tensor_nbytes(t, M, K);
+            ai4_v3_hess_plan plan;
+            CHECK(ai4_v3_build_hess_plan_fp64(H.data(), K, 256, t, 0.02, nullptr, plan), "build correlated H256 plan");
+            ai4_v3_encode_opts o_h, o_u;
+            o_h.ldlq_mode = AI4_V3_LDLQ_AUTO; o_h.mm_iters = 2; o_h.refine_passes = 2; o_h.hess_scale = true;
+            o_u.ldlq_mode = AI4_V3_LDLQ_AUTO; o_u.mm_iters = 0; o_u.refine_passes = 2; o_u.hess_scale = false;
+
+            std::vector<uint8_t> enc_h(nb), enc_u(nb);
+            CHECK(ai4_v3_cpu_encode_tensor_ex(t, W.data(), M, K, &plan, nullptr, o_h, enc_h.data(), nb), "correlated H256 encode");
+            CHECK(ai4_v3_cpu_encode_tensor_ex(t, W.data(), M, K, nullptr, nullptr, o_u, enc_u.data(), nb), "unweighted H256 encode");
+
+            std::vector<float> deq_h((size_t) M * (size_t) K), deq_u((size_t) M * (size_t) K);
+            CHECK(ggml_ai4_dequantize_slab(t, enc_h.data(), K, 0, deq_h.data()), "deq H256");
+            CHECK(ggml_ai4_dequantize_slab(t, enc_u.data(), K, 0, deq_u.data()), "deq unw H256");
+
+            const double db_h = weighted_sqnr_db(W, deq_h, H, M, K);
+            const double db_u = weighted_sqnr_db(W, deq_u, H, M, K);
+            const auto st = ai4_v3_verify_dequant_cpu(t, W.data(), enc_h.data(), nb, M, K, 0.94, true);
+
+            // Verify perturbing span scales +/- 25% strictly degrades the true Hessian-weighted objective
+            const size_t blk_b = (t == GGML_TYPE_AIF35_V3) ? (size_t) AIF35_V3_SPAN256_BYTES : (size_t) AIF25_V3_SPAN256_BYTES;
+            auto eval_scaled_db = [&](float mult) -> double {
+                std::vector<uint8_t> pert = enc_h;
+                for (int sp = 0; sp < 2; ++sp) {
+                    uint16_t * dh = reinterpret_cast<uint16_t *>(pert.data() + (size_t) sp * blk_b);
+                    for (int r = 0; r < 16; ++r) {
+                        const float df = ggml_fp16_to_fp32(dh[r]) * mult;
+                        dh[r] = ggml_fp32_to_fp16(df);
+                    }
+                }
+                std::vector<float> dq((size_t) M * (size_t) K);
+                CHECK(ggml_ai4_dequantize_slab(t, pert.data(), K, 0, dq.data()), "deq pert");
+                return weighted_sqnr_db(W, dq, H, M, K);
+            };
+            const double db_lo = eval_scaled_db(0.75f);
+            const double db_hi = eval_scaled_db(1.25f);
+
+            printf("  %-10s correlated H256: H-LDLQ=%.2f dB vs unw=%.2f dB (+%.2f dB) | pert(0.75x)=%.2f pert(1.25x)=%.2f | cos=%.5f rel_rmse=%.4f\n",
+                   ggml_type_name(t), db_h, db_u, db_h - db_u, db_lo, db_hi, st.min_cos, st.rel_rmse);
+            CHECK(st.ok, "correlated H256 verify passes");
+            CHECK(db_h > db_u + 1.0, "correlated H256 joint Schur refit beats unweighted by >1 dB");
+            CHECK(db_h > db_lo && db_h > db_hi, "joint Schur refit scale sits near exact H-weighted optimum");
+        }
+    }
+
+    // 7B. Verifier hardening (Astra P1-10) & quantize_slab nonfinite rejection (Astra P1-11)
+    {
+        const int64_t M = 16, K = 256;
+        const size_t nb = ai4_v3_tensor_nbytes(GGML_TYPE_AIF35_V3, M, K);
+        std::vector<float> W_zero((size_t) M * (size_t) K, 0.0f);
+        std::vector<float> W_nz((size_t) M * (size_t) K);
+        for (float & v : W_nz) v = nd(rng);
+        std::vector<uint8_t> enc_zero(nb, 0u), enc_nz(nb, 0u);
+
+        CHECK(ggml_aif35_v3_quantize_slab(GGML_TYPE_AIF35_V3, W_zero.data(), K, enc_zero.data(), nb), "quantize all-zero slab");
+        CHECK(ggml_aif35_v3_quantize_slab(GGML_TYPE_AIF35_V3, W_nz.data(),   K, enc_nz.data(),   nb), "quantize non-zero slab");
+
+        // Both energies zero -> accept
+        const auto st_zz = ai4_v3_verify_dequant_cpu(GGML_TYPE_AIF35_V3, W_zero.data(), enc_zero.data(), nb, M, K, 0.95, true);
+        CHECK(st_zz.ok && st_zz.nan_count == 0, "all-zero ref + all-zero encoded must pass");
+
+        // Non-zero ref + all-zero encoded (collapsed zero) -> MUST FAIL
+        const auto st_nz_z = ai4_v3_verify_dequant_cpu(GGML_TYPE_AIF35_V3, W_nz.data(), enc_zero.data(), nb, M, K, 0.95, true);
+        CHECK(!st_nz_z.ok, "non-zero ref collapsed to all-zero encoded must FAIL verifier");
+
+        // All-zero ref + non-zero encoded -> MUST FAIL
+        const auto st_z_nz = ai4_v3_verify_dequant_cpu(GGML_TYPE_AIF35_V3, W_zero.data(), enc_nz.data(), nb, M, K, 0.95, true);
+        CHECK(!st_z_nz.ok, "all-zero ref with non-zero encoded must FAIL verifier");
+
+        // Non-finite reference -> MUST FAIL
+        std::vector<float> W_nan = W_nz;
+        W_nan[17] = std::numeric_limits<float>::quiet_NaN();
+        const auto st_nan = ai4_v3_verify_dequant_cpu(GGML_TYPE_AIF35_V3, W_nan.data(), enc_nz.data(), nb, M, K, 0.95, true);
+        CHECK(!st_nan.ok && st_nan.nan_count > 0, "NaN in W_ref must FAIL verifier");
+
+        // 3x scale corruption (cos ~ 1.0, rel_rmse ~ 2.0) -> MUST FAIL relative RMSE guard
+        std::vector<uint8_t> enc_3x = enc_nz;
+        uint16_t * dh = reinterpret_cast<uint16_t *>(enc_3x.data());
+        for (int r = 0; r < 16; ++r) {
+            dh[r] = ggml_fp32_to_fp16(ggml_fp16_to_fp32(dh[r]) * 3.0f);
+        }
+        const auto st_3x = ai4_v3_verify_dequant_cpu(GGML_TYPE_AIF35_V3, W_nz.data(), enc_3x.data(), nb, M, K, 0.95, true);
+        CHECK(!st_3x.ok && st_3x.rel_rmse > 1.5, "3x scale corruption must FAIL verifier rel_rmse check despite high cosine");
+
+        // Asymmetric-zero slab (1 collapsed slab among 3 energetic slabs) -> MUST FAIL even with min_cos_thresh == 0.0 (Astra P1-10)
+        {
+            const int64_t M3 = 48;
+            const size_t nb3 = ai4_v3_tensor_nbytes(GGML_TYPE_AIF35_V3, M3, K);
+            std::vector<float> W3((size_t) M3 * (size_t) K);
+            for (float & v : W3) v = nd(rng);
+            std::vector<uint8_t> enc3(nb3, 0u);
+            const size_t sb1 = nb3 / 3u;
+            CHECK(ggml_aif35_v3_quantize_slab(GGML_TYPE_AIF35_V3, W3.data() + 0 * 16 * K, K, enc3.data() + 0 * sb1, sb1), "quantize slab 0");
+            CHECK(ggml_aif35_v3_quantize_slab(GGML_TYPE_AIF35_V3, W3.data() + 1 * 16 * K, K, enc3.data() + 1 * sb1, sb1), "quantize slab 1");
+            // Leave slab 2 all-zero -> rel_rmse ~ 0.577 < 0.90, min_cos = 0.0 == min_cos_thresh(0.0), must STILL FAIL!
+            const auto st_az = ai4_v3_verify_dequant_cpu(GGML_TYPE_AIF35_V3, W3.data(), enc3.data(), nb3, M3, K, 0.0, true);
+            CHECK(!st_az.ok, "asymmetric-zero slab must FAIL verifier even at min_cos_thresh=0.0");
+        }
+
+        // Non-finite input to ggml_aif35_v3_quantize_slab -> MUST return false
+        std::vector<uint8_t> enc_bad(nb, 0u);
+        CHECK(!ggml_aif35_v3_quantize_slab(GGML_TYPE_AIF35_V3, W_nan.data(), K, enc_bad.data(), nb), "NaN source must fail quantize_slab");
+        W_nan[17] = std::numeric_limits<float>::infinity();
+        CHECK(!ggml_aif35_v3_quantize_slab(GGML_TYPE_AIF35_V3, W_nan.data(), K, enc_bad.data(), nb), "Inf source must fail quantize_slab");
+        printf("  [PASS] verifier zero/collapse/NaN/3x-scale + quantize_slab nonfinite rejection\n");
+    }
+}
+
 int main() {
     test_all_4_formats_roundtrip();
     test_diag_imatrix_intra_block_ldlq();
@@ -497,6 +648,7 @@ int main() {
     test_pre_hadamard_pis();
     test_qwen35_gdn_permutation();
     test_aitk_blk8_extreme_outlier_and_u2_span();
+    test_h256_joint_schur_refit_and_verifier();
     if (g_failures == 0) {
         printf("\n[test-v3-encoder-cpu] ALL CPU TESTS PASSED (failures=0)\n");
         return 0;

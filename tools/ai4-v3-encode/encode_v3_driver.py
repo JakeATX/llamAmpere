@@ -78,6 +78,8 @@ TYPE_ID: Dict[str, int] = {
     "AIF175_V3":      152,
     "AIF25_V3":       155,
     "AIF25_V3_128":   156,
+    "AIF35_V3":       157,
+    "AIF35_V3_128":   158,
 }
 
 # Formats accepted by tools/ai4-v3-encode/ai4_v3_encode_cpu.cpp::ai4_v3_parse_type()
@@ -94,13 +96,15 @@ V3_CLI_FMT: Dict[str, str] = {
     "AIT4_U2_512":  "ait4_u2_512",
     "AIF25_V3":     "aif25_v3",
     "AIF25_V3_128": "aif25_v3_128",
+    "AIF35_V3":     "aif35_v3",
+    "AIF35_V3_128": "aif35_v3_128",
     "AI65NL":       "ai65nl",
     "Q8_0":         "q8_0",
     "Q6_K":         "q6_k",
 }
 
 SLAB16_TYPES: Set[int] = {
-    114, 115, 116, 117, 118, 122, 123, 124, 125, 126, 127, 128, 129, 130, 131, 144, 152, 155, 156,
+    114, 115, 116, 117, 118, 122, 123, 124, 125, 126, 127, 128, 129, 130, 131, 144, 152, 155, 156, 157, 158,
 }
 
 # 2D-only U2 formats without 3D MoE expert runtime kernels (AIT{2,3,4}_U2_512 = 128/129/130 ARE 3D MoE-capable!)
@@ -120,6 +124,8 @@ FMT_K_DIV: Dict[str, int] = {
     "AIT4_U2_512":  512,
     "AIF25_V3":     256,
     "AIF25_V3_128": 128,
+    "AIF35_V3":     256,
+    "AIF35_V3_128": 128,
     "AI65NL":       128,
     "Q8_0":         32,
     "Q6_K":         256,
@@ -135,6 +141,8 @@ PER_FORMAT_MIN_COS: Dict[str, float] = {
     "AIT4_U":       0.9900,
     "AIT4_U2":      0.9900,
     "AIT4_U2_512":  0.9900,
+    "AIF35_V3":     0.9850,
+    "AIF35_V3_128": 0.9850,
     "AIT3_U":       0.9800,
     "AIT3_U2":      0.9800,
     "AIT3_U2_512":  0.9800,
@@ -157,6 +165,8 @@ PER_FORMAT_HESS_MIN_COS: Dict[str, float] = {
     "AIT4_U":       0.9800,
     "AIT4_U2":      0.9800,
     "AIT4_U2_512":  0.9800,
+    "AIF35_V3":     0.9700,
+    "AIF35_V3_128": 0.9700,
     "AIT3_U":       0.9550,
     "AIT3_U2":      0.9550,
     "AIT3_U2_512":  0.9550,
@@ -833,6 +843,8 @@ def preflight_validate_recipe(
         fmt = str(raw_fmt).strip().upper()
         if fmt == "AIF25_V3" and (K % 256 != 0) and (K % 128 == 0):
             fmt = "AIF25_V3_128"
+        if fmt == "AIF35_V3" and (K % 256 != 0) and (K % 128 == 0):
+            fmt = "AIF35_V3_128"
 
         if fmt not in V3_CLI_FMT or fmt not in TYPE_ID:
             errors.append(f"Unsupported format '{raw_fmt}' (resolved '{fmt}') for {name}; CLI supports {sorted(V3_CLI_FMT)}")
@@ -943,6 +955,8 @@ def choose_output_file_type(resolved_fmts: Dict[str, str]) -> int:
         return 54  # MOSTLY_AI65NL
     if fmts <= {"AIF25_V3", "AIF25_V3_128"}:
         return 59  # MOSTLY_AIF25_V3
+    if fmts <= {"AIF35_V3", "AIF35_V3_128"}:
+        return 60  # MOSTLY_AIF35_V3
     if fmts == {"Q8_0"}:
         return 7   # MOSTLY_Q8_0
     if fmts == {"Q6_K"}:

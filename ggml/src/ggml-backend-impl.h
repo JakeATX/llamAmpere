@@ -142,6 +142,8 @@ extern "C" {
             case GGML_TYPE_AI65NL:
             case GGML_TYPE_AIF25_V3:
             case GGML_TYPE_AIF25_V3_128:
+            case GGML_TYPE_AIF35_V3:
+            case GGML_TYPE_AIF35_V3_128:
             case GGML_TYPE_AIF25_U:
             case GGML_TYPE_AIF25_U2:
             case GGML_TYPE_AIF175_U2:

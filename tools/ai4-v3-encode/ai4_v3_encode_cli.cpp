@@ -22,7 +22,7 @@ static void print_usage(const char * prog) {
            "  %s --parity-check [--M <rows>] [--K <cols>]\n"
            "\n"
            "Formats: ait2_u, ait3_u, ait4_u, ait5_u, ait2_u2, ait3_u2, ait4_u2,\n"
-           "         ait2_u2_512, ait3_u2_512, ait4_u2_512, aif25_v3, aif25_v3_128, ai65nl, q8_0, q6_k\n",
+           "         ait2_u2_512, ait3_u2_512, ait4_u2_512, aif25_v3, aif25_v3_128, aif35_v3, aif35_v3_128, ai65nl, q8_0, q6_k\n",
            prog, prog, prog);
 }
 
@@ -172,7 +172,8 @@ int main(int argc, char ** argv) {
             W[i] = (((float) (x & 0xFFFFu) / 32768.0f) - 1.0f) * 0.08f;
         }
         const ggml_type fmts[] = {
-            GGML_TYPE_AIF25_V3, GGML_TYPE_AIF25_V3_128, GGML_TYPE_AIT4_U, GGML_TYPE_AIT4_U2, GGML_TYPE_AIT4_U2_512, GGML_TYPE_AIT5_U, GGML_TYPE_AI65NL,
+            GGML_TYPE_AIF25_V3, GGML_TYPE_AIF25_V3_128, GGML_TYPE_AIF35_V3, GGML_TYPE_AIF35_V3_128,
+            GGML_TYPE_AIT4_U, GGML_TYPE_AIT4_U2, GGML_TYPE_AIT4_U2_512, GGML_TYPE_AIT5_U, GGML_TYPE_AI65NL,
         };
         int failures = 0;
         for (ggml_type t : fmts) {
@@ -205,8 +206,8 @@ int main(int argc, char ** argv) {
                 std::vector<ggml_type> types;
             };
             const std::vector<parity_suite> suites = {
-                { 1280, 640, { GGML_TYPE_AIT2_U2, GGML_TYPE_AIT3_U2, GGML_TYPE_AIT4_U2, GGML_TYPE_AIT3_U, GGML_TYPE_AIT4_U, GGML_TYPE_AIT5_U, GGML_TYPE_AI65NL, GGML_TYPE_AIF25_V3_128 } },
-                { 1024, 512, { GGML_TYPE_AIT2_U2_512, GGML_TYPE_AIT3_U2_512, GGML_TYPE_AIT4_U2_512, GGML_TYPE_AIF25_V3 } },
+                { 1280, 640, { GGML_TYPE_AIT2_U2, GGML_TYPE_AIT3_U2, GGML_TYPE_AIT4_U2, GGML_TYPE_AIT3_U, GGML_TYPE_AIT4_U, GGML_TYPE_AIT5_U, GGML_TYPE_AI65NL, GGML_TYPE_AIF25_V3_128, GGML_TYPE_AIF35_V3_128 } },
+                { 1024, 512, { GGML_TYPE_AIT2_U2_512, GGML_TYPE_AIT3_U2_512, GGML_TYPE_AIT4_U2_512, GGML_TYPE_AIF25_V3, GGML_TYPE_AIF35_V3 } },
             };
             for (const auto & su : suites) {
                 const int64_t Kp = su.K_p;
@@ -336,7 +337,7 @@ int main(int argc, char ** argv) {
             if (b + 137 < K) h_diag[(size_t) (b + 137)] = 400.0;
             if (b + 219 < K) h_diag[(size_t) (b + 219)] = 180.0;
         }
-        for (ggml_type t : { GGML_TYPE_AIF25_V3, GGML_TYPE_AIF25_V3_128 }) {
+        for (ggml_type t : { GGML_TYPE_AIF25_V3, GGML_TYPE_AIF25_V3_128, GGML_TYPE_AIF35_V3, GGML_TYPE_AIF35_V3_128 }) {
             const size_t nb = ai4_v3_tensor_nbytes(t, M, K);
             if (nb == 0) continue;
             ai4_v3_hess_plan plan;
@@ -374,6 +375,9 @@ int main(int argc, char ** argv) {
     ggml_type type = ai4_v3_parse_type(fmt_str.c_str());
     if (type == GGML_TYPE_AIF25_V3 && (K % 256) != 0 && (K % 128) == 0) {
         type = GGML_TYPE_AIF25_V3_128;
+    }
+    if (type == GGML_TYPE_AIF35_V3 && (K % 256) != 0 && (K % 128) == 0) {
+        type = GGML_TYPE_AIF35_V3_128;
     }
     if (type == GGML_TYPE_COUNT) {
         fprintf(stderr, "ERROR: unsupported format '%s'\n", fmt_str.c_str());

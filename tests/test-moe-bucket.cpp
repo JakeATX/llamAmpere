@@ -615,6 +615,7 @@ int main() {
         if (test_full_ffn_equivalence(backend, bname, /*merged_gate_up=*/true,  /*use_pis_fold=*/true)  != 0) return 1;
         if (test_quantized_bucket_equivalence(backend, bname, GGML_TYPE_AIT4_U2_512, GGML_TYPE_AIF25_V3) != 0) return 1;
         if (test_quantized_bucket_equivalence(backend, bname, GGML_TYPE_AIT4_U2_512, GGML_TYPE_AIT2_U2_512) != 0) return 1;
+        if (test_quantized_bucket_equivalence(backend, bname, GGML_TYPE_AIF35_V3,  GGML_TYPE_AIT2_U2_512) != 0) return 1;
         return 0;
     };
 

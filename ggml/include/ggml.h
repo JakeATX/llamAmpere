@@ -338,7 +338,10 @@ extern "C" {
         // AIF25_V3 (IH3-4b, zero-SMEM zero-table packed 4-way SIMD Irwin-Hall 2.5-bit):
         GGML_TYPE_AIF25_V3     = 155, // SPAN=256 (H256), 1,312 B per 16x256 slab (82 B/row, 2.5625 bpw), K % 256 == 0
         GGML_TYPE_AIF25_V3_128 = 156, // SPAN=128 (H128),   672 B per 16x128 slab (42 B/row, 2.6250 bpw), K % 128 == 0
-        GGML_TYPE_COUNT        = 157,
+        // AIF35_V3 (IH4-4b, zero-SMEM zero-table packed 4-way SIMD Irwin-Hall 3.5-bit, 7 bits/pair):
+        GGML_TYPE_AIF35_V3     = 157, // SPAN=256 (H256), 1,824 B per 16x256 slab (114 B/row, 3.5625 bpw), K % 256 == 0
+        GGML_TYPE_AIF35_V3_128 = 158, // SPAN=128 (H128),   928 B per 16x128 slab ( 58 B/row, 3.6250 bpw), K % 128 == 0
+        GGML_TYPE_COUNT        = 159,
     };
 
     // [TAG_GGML_PREC]
@@ -402,6 +405,7 @@ extern "C" {
         GGML_FTYPE_MOSTLY_F8_E4M3  = 32, // except 1d tensors (upstream uses 29 = our Q8_CR)
         GGML_FTYPE_MOSTLY_AI8H     = 33, // except 1d tensors (Hadamard-rotated 8-bit slabs)
         GGML_FTYPE_MOSTLY_AIF25_V3 = 59, // 2.5-bit zero-SMEM Irwin-Hall slabs (SPAN=256/128), except 1d/embd tensors
+        GGML_FTYPE_MOSTLY_AIF35_V3 = 60, // 3.5-bit zero-SMEM Irwin-Hall slabs (SPAN=256/128), except 1d/embd tensors
     };
 
     // available tensor operations:
