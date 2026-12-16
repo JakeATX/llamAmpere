@@ -1,10 +1,11 @@
-// Coalesced multi-warp Ampere (SM >= 8.0) Q8_0 GDN gate projection + epilogue (T = 1..32).
+// Coalesced float4 multi-row multi-warp Ampere (SM >= 8.0) Q8_0 GDN gate projection + epilogue (T = 1..32).
 //
-// Each warp processes one full block_q8_0 (32 contiguous int8 weights across 32 lanes + 1 uniform fp16 scale)
-// against coalesced 128-byte f32 activation loads, pre-multiplying wf = d * (float)q once per block and
-// reusing it across TB tokens. Eliminates unaligned 2-byte get_int_b2 loads, drops register count from ~110
-// to ~32-44, saturates all SMs via multi-warp CTAs + token tiling, and extends fused Q8_0 GDN gates from
-// T <= 8 up to T <= 32 (covering 4-user speculative verify batches).
+// Each warp loads 4 contiguous block_q8_0 blocks (128 elements) against 128-bit float4 activation loads
+// (y_f32 loaded ONCE per step and reused across R output rows), cutting y_f32 L1/L2 traffic by R*x
+// and LDG issue count by 4*R*x while keeping exact FP32 activation arithmetic and extending fused
+// Q8_0 GDN gates from T <= 8 up to T <= 32 (covering 4-user speculative verify batches).
+//
+// Switch: GGML_CUDA_GDNG_FAST=0|1|2|3|4|5 (default 1 = auto-tuned; 0 = kill switch).
 
 #include "gdn-gates-fast.cuh"
 #include "q8a16.cuh"
@@ -24,7 +25,7 @@ static std::atomic<int64_t> g_gdng_fast_launches{0};
 static int gdng_fast_parse_env() {
     const char * e = std::getenv("GGML_CUDA_GDNG_FAST");
     if (e == nullptr || e[0] == '\0') {
-        return 1; // default ON on Ampere+
+        return 1;
     }
     if (std::strcmp(e, "0") == 0 || std::strcmp(e, "off") == 0 ||
             std::strcmp(e, "false") == 0 || std::strcmp(e, "no") == 0) {
@@ -111,118 +112,27 @@ static __device__ __forceinline__ void write_epilogue(
     }
 }
 
-// Single-row-per-CTA coalesced Q8_0 GDN gates kernel (1 block_q8_0 per warp per step).
-// Grid: (2 * nrows, ceil(T / TB), 1), Block: (32, NWARPS, 1).
-template <int NWARPS, int TB, int MINB>
-static __global__ void __launch_bounds__(NWARPS * WARP_SIZE, MINB) k_gdng_fast_row(
-        const block_q8_0 * __restrict__ w_alpha,
-        const block_q8_0 * __restrict__ w_beta,
-        const float      * __restrict__ y_f32,
-        const float      * __restrict__ dt,
-        const float      * __restrict__ a,
-        float            * __restrict__ gate,
-        float            * __restrict__ beta,
-        const int                       nb,
-        const int64_t                   stride_row_alpha,
-        const int64_t                   stride_row_beta,
-        const int64_t                   stride_col_y_f32,
-        const int                       nrows,
-        const int                       T_total) {
-    static_assert(WARP_SIZE == 32, "gdn-gates-fast requires 32-lane warps");
-    static_assert(NWARPS == 4 || NWARPS == 8, "unsupported NWARPS");
-    static_assert(TB >= 1 && TB <= 8, "unsupported TB");
-
-    const int  bidx    = (int) blockIdx.x;
-    const bool is_beta = bidx >= nrows;
-    const int  row     = is_beta ? (bidx - nrows) : bidx;
-    const int  t0      = (int) blockIdx.y * TB;
-    const int  t_cnt   = (T_total - t0 < TB) ? (T_total - t0) : TB;
-    const int  lane    = (int) threadIdx.x;
-    const int  warp    = (int) threadIdx.y;
-
-    const block_q8_0 * w_row = is_beta
-        ? (w_beta  + (int64_t) row * stride_row_beta)
-        : (w_alpha + (int64_t) row * stride_row_alpha);
-    const float * y_base = y_f32 + (int64_t) t0 * stride_col_y_f32 + lane;
-
-    float acc[TB];
-#pragma unroll
-    for (int j = 0; j < TB; ++j) {
-        acc[j] = 0.0f;
-    }
-
-    if (t_cnt == TB) {
-        int ib = warp;
-        for (; ib + NWARPS < nb; ib += 2 * NWARPS) {
-            const block_q8_0 * bw0 = w_row + ib;
-            const block_q8_0 * bw1 = w_row + ib + NWARPS;
-            const int8_t q0 = __ldg(&bw0->qs[lane]);
-            const half   d0 = __ldg(&bw0->d);
-            const int8_t q1 = __ldg(&bw1->qs[lane]);
-            const half   d1 = __ldg(&bw1->d);
-            const float  w0 = __half2float(d0) * (float) q0;
-            const float  w1 = __half2float(d1) * (float) q1;
-            const float * yp0 = y_base + (int64_t) ib * QK8_0;
-            const float * yp1 = y_base + (int64_t) (ib + NWARPS) * QK8_0;
-#pragma unroll
-            for (int j = 0; j < TB; ++j) {
-                const float x0 = __ldg(yp0 + (int64_t) j * stride_col_y_f32);
-                const float x1 = __ldg(yp1 + (int64_t) j * stride_col_y_f32);
-                acc[j] = fmaf(w0, x0, acc[j]);
-                acc[j] = fmaf(w1, x1, acc[j]);
-            }
-        }
-        if (ib < nb) {
-            const block_q8_0 * bw0 = w_row + ib;
-            const float w0 = __half2float(__ldg(&bw0->d)) * (float) __ldg(&bw0->qs[lane]);
-            const float * yp0 = y_base + (int64_t) ib * QK8_0;
-#pragma unroll
-            for (int j = 0; j < TB; ++j) {
-                const float x0 = __ldg(yp0 + (int64_t) j * stride_col_y_f32);
-                acc[j] = fmaf(w0, x0, acc[j]);
-            }
-        }
-    } else {
-        for (int ib = warp; ib < nb; ib += NWARPS) {
-            const block_q8_0 * bw0 = w_row + ib;
-            const float w0 = __half2float(__ldg(&bw0->d)) * (float) __ldg(&bw0->qs[lane]);
-            const float * yp0 = y_base + (int64_t) ib * QK8_0;
-#pragma unroll
-            for (int j = 0; j < TB; ++j) {
-                if (j < t_cnt) {
-                    const float x0 = __ldg(yp0 + (int64_t) j * stride_col_y_f32);
-                    acc[j] = fmaf(w0, x0, acc[j]);
-                }
-            }
-        }
-    }
-
-    __shared__ float smem[NWARPS][TB];
-#pragma unroll
-    for (int j = 0; j < TB; ++j) {
-        if (j < t_cnt) {
-            const float s = warp_reduce_sum<WARP_SIZE>(acc[j]);
-            if (lane == 0) {
-                smem[warp][j] = s;
-            }
-        }
-    }
-    __syncthreads();
-
-    if (warp == 0 && lane < t_cnt) {
-        float val = smem[0][lane];
-#pragma unroll
-        for (int w = 1; w < NWARPS; ++w) {
-            val += smem[w][lane];
-        }
-        write_epilogue(is_beta, row, t0 + lane, nrows, val, dt, a, gate, beta);
-    }
+static __device__ __forceinline__ void cvt4_s8_f32(const uint32_t q, float (&f)[4]) {
+    const uint32_t u = q ^ 0x80808080u;
+    f[0] = __uint_as_float(__byte_perm(u, 0x4B000000u, 0x7540)) - 8388736.0f;
+    f[1] = __uint_as_float(__byte_perm(u, 0x4B000000u, 0x7541)) - 8388736.0f;
+    f[2] = __uint_as_float(__byte_perm(u, 0x4B000000u, 0x7542)) - 8388736.0f;
+    f[3] = __uint_as_float(__byte_perm(u, 0x4B000000u, 0x7543)) - 8388736.0f;
 }
 
-// Paired alpha+beta per CTA: loads y_f32 ONCE and applies both w_alpha[row] and w_beta[row].
-// Grid: (nrows, ceil(T / TB), 1), Block: (32, NWARPS, 1).
-template <int NWARPS, int TB, int MINB>
-static __global__ void __launch_bounds__(NWARPS * WARP_SIZE, MINB) k_gdng_fast_paired(
+static __device__ __forceinline__ uint32_t ldg_u32_b2(const int8_t * p) {
+    const uint16_t * p16 = (const uint16_t *) p;
+    const uint32_t lo = (uint32_t) __ldg(p16);
+    const uint32_t hi = (uint32_t) __ldg(p16 + 1);
+    return lo | (hi << 16);
+}
+
+// Multi-row float4-activation Q8_0 GDN gates kernel.
+// Grid: (ceil(2*nrows / R), ceil(T / TB), 1), Block: (32, NWARPS, 1).
+// Each warp loads 4 block_q8_0 (128 elements) per K-step via 128-bit float4 y_f32 loads,
+// reusing y_f32 across R output rows.
+template <int R, int NWARPS, int TB, int MINB>
+static __global__ void __launch_bounds__(NWARPS * WARP_SIZE, MINB) k_gdng_fast_f4(
         const block_q8_0 * __restrict__ w_alpha,
         const block_q8_0 * __restrict__ w_beta,
         const float      * __restrict__ y_f32,
@@ -233,96 +143,200 @@ static __global__ void __launch_bounds__(NWARPS * WARP_SIZE, MINB) k_gdng_fast_p
         const int                       nb,
         const int64_t                   stride_row_alpha,
         const int64_t                   stride_row_beta,
-        const int64_t                   stride_col_y_f32,
+        const int64_t                   stride_col_y4,
         const int                       nrows,
         const int                       T_total) {
     static_assert(WARP_SIZE == 32, "gdn-gates-fast requires 32-lane warps");
+    static_assert(R == 1 || R == 2 || R == 4, "unsupported R");
     static_assert(NWARPS == 4 || NWARPS == 8, "unsupported NWARPS");
-    static_assert(TB >= 1 && TB <= 4, "paired kernel supports TB <= 4");
+    static_assert(TB >= 1 && TB <= 4, "unsupported TB");
 
-    const int row   = (int) blockIdx.x;
-    const int t0    = (int) blockIdx.y * TB;
-    const int t_cnt = (T_total - t0 < TB) ? (T_total - t0) : TB;
-    const int lane  = (int) threadIdx.x;
-    const int warp  = (int) threadIdx.y;
+    const int total_rows = 2 * nrows;
+    const int row0       = (int) blockIdx.x * R;
+    const int t0         = (int) blockIdx.y * TB;
+    const int t_cnt      = (T_total - t0 < TB) ? (T_total - t0) : TB;
+    const int lane       = (int) threadIdx.x;
+    const int warp       = (int) threadIdx.y;
+    const int b_in_4     = lane >> 3;       // 0..3: which block_q8_0 inside the 4-block group
+    const int iq4        = (lane & 7) * 4;  // 0, 4, ..., 28: byte offset inside qs[32]
 
-    const block_q8_0 * wa_row = w_alpha + (int64_t) row * stride_row_alpha;
-    const block_q8_0 * wb_row = w_beta  + (int64_t) row * stride_row_beta;
-    const float      * y_base = y_f32   + (int64_t) t0 * stride_col_y_f32 + lane;
-
-    float acc_a[TB];
-    float acc_b[TB];
+    const block_q8_0 * w_rows[R];
+    bool row_live[R];
 #pragma unroll
-    for (int j = 0; j < TB; ++j) {
-        acc_a[j] = 0.0f;
-        acc_b[j] = 0.0f;
+    for (int r = 0; r < R; ++r) {
+        const int gidx = row0 + r;
+        row_live[r] = (gidx < total_rows);
+        const int safe_g = row_live[r] ? gidx : 0;
+        const bool is_b  = safe_g >= nrows;
+        const int  lr    = is_b ? (safe_g - nrows) : safe_g;
+        w_rows[r] = is_b ? (w_beta + (int64_t) lr * stride_row_beta)
+                         : (w_alpha + (int64_t) lr * stride_row_alpha);
     }
 
+    const float4 * y4_base = (const float4 *) y_f32 + (int64_t) t0 * stride_col_y4 + lane;
+
+    float acc[R][TB];
+#pragma unroll
+    for (int r = 0; r < R; ++r) {
+#pragma unroll
+        for (int j = 0; j < TB; ++j) {
+            acc[r][j] = 0.0f;
+        }
+    }
+
+    const int nb4 = nb >> 2;
     if (t_cnt == TB) {
-        for (int ib = warp; ib < nb; ib += NWARPS) {
-            const block_q8_0 * bwa = wa_row + ib;
-            const block_q8_0 * bwb = wb_row + ib;
-            const int8_t qa = __ldg(&bwa->qs[lane]);
-            const half   da = __ldg(&bwa->d);
-            const int8_t qb = __ldg(&bwb->qs[lane]);
-            const half   db = __ldg(&bwb->d);
-            const float  wa = __half2float(da) * (float) qa;
-            const float  wb = __half2float(db) * (float) qb;
-            const float * yp = y_base + (int64_t) ib * QK8_0;
+        for (int ib4 = warp; ib4 < nb4; ib4 += NWARPS) {
+            const float4 * yp = y4_base + (int64_t) ib4 * 32;
+            float4 xv[TB];
 #pragma unroll
             for (int j = 0; j < TB; ++j) {
-                const float x = __ldg(yp + (int64_t) j * stride_col_y_f32);
-                acc_a[j] = fmaf(wa, x, acc_a[j]);
-                acc_b[j] = fmaf(wb, x, acc_b[j]);
+                xv[j] = __ldg(yp + (int64_t) j * stride_col_y4);
+            }
+            const int ib = (ib4 << 2) + b_in_4;
+#pragma unroll
+            for (int r = 0; r < R; ++r) {
+                if (row_live[r]) {
+                    const block_q8_0 * bw = w_rows[r] + ib;
+                    const uint32_t q32 = ldg_u32_b2(bw->qs + iq4);
+                    const float    d   = __half2float(__ldg(&bw->d));
+                    float wf[4];
+                    cvt4_s8_f32(q32, wf);
+#pragma unroll
+                    for (int j = 0; j < TB; ++j) {
+                        float p = wf[0] * xv[j].x;
+                        p = fmaf(wf[1], xv[j].y, p);
+                        p = fmaf(wf[2], xv[j].z, p);
+                        p = fmaf(wf[3], xv[j].w, p);
+                        acc[r][j] = fmaf(d, p, acc[r][j]);
+                    }
+                }
+            }
+        }
+        // Tail when nb % 4 != 0
+        if (warp == 0 && (nb & 3) != 0) {
+            const int ib = (nb4 << 2) + b_in_4;
+            if (ib < nb) {
+                const float4 * yp = y4_base + (int64_t) nb4 * 32;
+                float4 xv[TB];
+#pragma unroll
+                for (int j = 0; j < TB; ++j) {
+                    xv[j] = __ldg(yp + (int64_t) j * stride_col_y4);
+                }
+#pragma unroll
+                for (int r = 0; r < R; ++r) {
+                    if (row_live[r]) {
+                        const block_q8_0 * bw = w_rows[r] + ib;
+                        const uint32_t q32 = ldg_u32_b2(bw->qs + iq4);
+                        const float    d   = __half2float(__ldg(&bw->d));
+                        float wf[4];
+                        cvt4_s8_f32(q32, wf);
+#pragma unroll
+                        for (int j = 0; j < TB; ++j) {
+                            float p = wf[0] * xv[j].x;
+                            p = fmaf(wf[1], xv[j].y, p);
+                            p = fmaf(wf[2], xv[j].z, p);
+                            p = fmaf(wf[3], xv[j].w, p);
+                            acc[r][j] = fmaf(d, p, acc[r][j]);
+                        }
+                    }
+                }
             }
         }
     } else {
-        for (int ib = warp; ib < nb; ib += NWARPS) {
-            const block_q8_0 * bwa = wa_row + ib;
-            const block_q8_0 * bwb = wb_row + ib;
-            const float wa = __half2float(__ldg(&bwa->d)) * (float) __ldg(&bwa->qs[lane]);
-            const float wb = __half2float(__ldg(&bwb->d)) * (float) __ldg(&bwb->qs[lane]);
-            const float * yp = y_base + (int64_t) ib * QK8_0;
+        for (int ib4 = warp; ib4 < nb4; ib4 += NWARPS) {
+            const float4 * yp = y4_base + (int64_t) ib4 * 32;
+            float4 xv[TB];
 #pragma unroll
             for (int j = 0; j < TB; ++j) {
                 if (j < t_cnt) {
-                    const float x = __ldg(yp + (int64_t) j * stride_col_y_f32);
-                    acc_a[j] = fmaf(wa, x, acc_a[j]);
-                    acc_b[j] = fmaf(wb, x, acc_b[j]);
+                    xv[j] = __ldg(yp + (int64_t) j * stride_col_y4);
+                }
+            }
+            const int ib = (ib4 << 2) + b_in_4;
+#pragma unroll
+            for (int r = 0; r < R; ++r) {
+                if (row_live[r]) {
+                    const block_q8_0 * bw = w_rows[r] + ib;
+                    const uint32_t q32 = ldg_u32_b2(bw->qs + iq4);
+                    const float    d   = __half2float(__ldg(&bw->d));
+                    float wf[4];
+                    cvt4_s8_f32(q32, wf);
+#pragma unroll
+                    for (int j = 0; j < TB; ++j) {
+                        if (j < t_cnt) {
+                            float p = wf[0] * xv[j].x;
+                            p = fmaf(wf[1], xv[j].y, p);
+                            p = fmaf(wf[2], xv[j].z, p);
+                            p = fmaf(wf[3], xv[j].w, p);
+                            acc[r][j] = fmaf(d, p, acc[r][j]);
+                        }
+                    }
+                }
+            }
+        }
+        if (warp == 0 && (nb & 3) != 0) {
+            const int ib = (nb4 << 2) + b_in_4;
+            if (ib < nb) {
+                const float4 * yp = y4_base + (int64_t) nb4 * 32;
+                float4 xv[TB];
+#pragma unroll
+                for (int j = 0; j < TB; ++j) {
+                    if (j < t_cnt) {
+                        xv[j] = __ldg(yp + (int64_t) j * stride_col_y4);
+                    }
+                }
+#pragma unroll
+                for (int r = 0; r < R; ++r) {
+                    if (row_live[r]) {
+                        const block_q8_0 * bw = w_rows[r] + ib;
+                        const uint32_t q32 = ldg_u32_b2(bw->qs + iq4);
+                        const float    d   = __half2float(__ldg(&bw->d));
+                        float wf[4];
+                        cvt4_s8_f32(q32, wf);
+#pragma unroll
+                        for (int j = 0; j < TB; ++j) {
+                            if (j < t_cnt) {
+                                float p = wf[0] * xv[j].x;
+                                p = fmaf(wf[1], xv[j].y, p);
+                                p = fmaf(wf[2], xv[j].z, p);
+                                p = fmaf(wf[3], xv[j].w, p);
+                                acc[r][j] = fmaf(d, p, acc[r][j]);
+                            }
+                        }
+                    }
                 }
             }
         }
     }
 
-    __shared__ float smem_a[NWARPS][TB];
-    __shared__ float smem_b[NWARPS][TB];
+    __shared__ float smem[NWARPS][R][TB];
 #pragma unroll
-    for (int j = 0; j < TB; ++j) {
-        if (j < t_cnt) {
-            const float sa = warp_reduce_sum<WARP_SIZE>(acc_a[j]);
-            const float sb = warp_reduce_sum<WARP_SIZE>(acc_b[j]);
-            if (lane == 0) {
-                smem_a[warp][j] = sa;
-                smem_b[warp][j] = sb;
+    for (int r = 0; r < R; ++r) {
+#pragma unroll
+        for (int j = 0; j < TB; ++j) {
+            if (j < t_cnt) {
+                const float s = warp_reduce_sum<WARP_SIZE>(acc[r][j]);
+                if (lane == 0) {
+                    smem[warp][r][j] = s;
+                }
             }
         }
     }
     __syncthreads();
 
-    if (warp == 0 && lane < t_cnt) {
-        float va = smem_a[0][lane];
+    if (warp < R && lane < t_cnt) {
+        const int gidx = row0 + warp;
+        if (gidx < total_rows) {
+            float val = smem[0][warp][lane];
 #pragma unroll
-        for (int w = 1; w < NWARPS; ++w) {
-            va += smem_a[w][lane];
+            for (int w = 1; w < NWARPS; ++w) {
+                val += smem[w][warp][lane];
+            }
+            const bool is_b = gidx >= nrows;
+            const int  lr   = is_b ? (gidx - nrows) : gidx;
+            write_epilogue(is_b, lr, t0 + lane, nrows, val, dt, a, gate, beta);
         }
-        write_epilogue(false, row, t0 + lane, nrows, va, dt, a, gate, beta);
-    } else if (warp == 1 && lane < t_cnt) {
-        float vb = smem_b[0][lane];
-#pragma unroll
-        for (int w = 1; w < NWARPS; ++w) {
-            vb += smem_b[w][lane];
-        }
-        write_epilogue(true, row, t0 + lane, nrows, vb, dt, a, gate, beta);
     }
 }
 
@@ -340,14 +354,14 @@ static bool weight_eligible(const ggml_tensor * w, const ggml_tensor * y) {
     const int64_t T = y->ne[1];
     if (y->type != GGML_TYPE_F32 || y->ne[0] != w->ne[0] || T < 1 || T > GDNG_FAST_MAX_T ||
             y->ne[2] != 1 || y->ne[3] != 1 || y->nb[0] != sizeof(float) ||
-            (y->nb[1] % sizeof(float)) != 0 || ((uintptr_t) y->data & 3u) != 0) {
+            (y->nb[1] % 16) != 0 || ((uintptr_t) y->data & 15u) != 0) {
         return false;
     }
     return true;
 }
 
-template <int NWARPS, int TB, int MINB>
-static void launch_row(
+template <int R, int NWARPS, int TB, int MINB>
+static void launch_f4(
         cudaStream_t       stream,
         const block_q8_0 * w_alpha,
         const block_q8_0 * w_beta,
@@ -359,37 +373,14 @@ static void launch_row(
         int                nb,
         int64_t            stride_row_alpha,
         int64_t            stride_row_beta,
-        int64_t            stride_col_y_f32,
+        int64_t            stride_col_y4,
         int                nrows,
         int                T) {
-    const dim3 grid((unsigned) (2 * nrows), (unsigned) ((T + TB - 1) / TB), 1);
+    const dim3 grid((unsigned) ((2 * nrows + R - 1) / R), (unsigned) ((T + TB - 1) / TB), 1);
     const dim3 block(WARP_SIZE, NWARPS, 1);
-    k_gdng_fast_row<NWARPS, TB, MINB><<<grid, block, 0, stream>>>(
+    k_gdng_fast_f4<R, NWARPS, TB, MINB><<<grid, block, 0, stream>>>(
         w_alpha, w_beta, y_f32, dt, a, gate, beta,
-        nb, stride_row_alpha, stride_row_beta, stride_col_y_f32, nrows, T);
-}
-
-template <int NWARPS, int TB, int MINB>
-static void launch_paired(
-        cudaStream_t       stream,
-        const block_q8_0 * w_alpha,
-        const block_q8_0 * w_beta,
-        const float      * y_f32,
-        const float      * dt,
-        const float      * a,
-        float            * gate,
-        float            * beta,
-        int                nb,
-        int64_t            stride_row_alpha,
-        int64_t            stride_row_beta,
-        int64_t            stride_col_y_f32,
-        int                nrows,
-        int                T) {
-    const dim3 grid((unsigned) nrows, (unsigned) ((T + TB - 1) / TB), 1);
-    const dim3 block(WARP_SIZE, NWARPS, 1);
-    k_gdng_fast_paired<NWARPS, TB, MINB><<<grid, block, 0, stream>>>(
-        w_alpha, w_beta, y_f32, dt, a, gate, beta,
-        nb, stride_row_alpha, stride_row_beta, stride_col_y_f32, nrows, T);
+        nb, stride_row_alpha, stride_row_beta, stride_col_y4, nrows, T);
 }
 
 } // namespace gdng_fast
@@ -437,7 +428,7 @@ bool ggml_cuda_gdng_fast_try(
 
     const int64_t stride_row_alpha = (int64_t) (w_alpha->nb[1] / sizeof(block_q8_0));
     const int64_t stride_row_beta  = (int64_t) (w_beta->nb[1]  / sizeof(block_q8_0));
-    const int64_t stride_col_y_f32 = (int64_t) (y->nb[1] / sizeof(float));
+    const int64_t stride_col_y4    = (int64_t) (y->nb[1] / sizeof(float4));
 
     const block_q8_0 * wa_ptr = (const block_q8_0 *) w_alpha->data + row_off_alpha * stride_row_alpha;
     const block_q8_0 * wb_ptr = (const block_q8_0 *) w_beta->data  + row_off_beta  * stride_row_beta;
@@ -454,48 +445,48 @@ bool ggml_cuda_gdng_fast_try(
 
     static std::atomic<int> logged{-1};
     if (ggml_log_once(logged)) {
-        GGML_LOG_INFO("[GDNG-FAST] engaged (mode=%d, K=%lld, nrows=%lld, T=%d, wide=%d)\n",
+        GGML_LOG_INFO("[GDNG-FAST] engaged (v2-f4 mode=%d, K=%lld, nrows=%lld, T=%d, wide=%d)\n",
                       mode, (long long) K, (long long) nrows, T, ggml_cuda_gdng_fast_wide_enabled() ? 1 : 0);
     }
     g_gdng_fast_launches.fetch_add(1, std::memory_order_relaxed);
 
     if (mode == 2) {
+        // R=2, NWARPS=8, TB=4 (MINB=2 -> 0 spills)
         switch (T) {
-            case 1:  gdng_fast::launch_row<8, 1, 4>(stream, wa_ptr, wb_ptr, y_f32, dt_ptr, a_ptr, gate_dst, beta_dst, nb, stride_row_alpha, stride_row_beta, stride_col_y_f32, (int) nrows, T); break;
-            case 2:  gdng_fast::launch_row<8, 2, 4>(stream, wa_ptr, wb_ptr, y_f32, dt_ptr, a_ptr, gate_dst, beta_dst, nb, stride_row_alpha, stride_row_beta, stride_col_y_f32, (int) nrows, T); break;
-            case 3:  gdng_fast::launch_row<8, 3, 4>(stream, wa_ptr, wb_ptr, y_f32, dt_ptr, a_ptr, gate_dst, beta_dst, nb, stride_row_alpha, stride_row_beta, stride_col_y_f32, (int) nrows, T); break;
-            case 4:  gdng_fast::launch_row<8, 4, 4>(stream, wa_ptr, wb_ptr, y_f32, dt_ptr, a_ptr, gate_dst, beta_dst, nb, stride_row_alpha, stride_row_beta, stride_col_y_f32, (int) nrows, T); break;
-            default: gdng_fast::launch_row<8, 8, 3>(stream, wa_ptr, wb_ptr, y_f32, dt_ptr, a_ptr, gate_dst, beta_dst, nb, stride_row_alpha, stride_row_beta, stride_col_y_f32, (int) nrows, T); break;
+            case 1:  gdng_fast::launch_f4<2, 8, 1, 3>(stream, wa_ptr, wb_ptr, y_f32, dt_ptr, a_ptr, gate_dst, beta_dst, nb, stride_row_alpha, stride_row_beta, stride_col_y4, (int) nrows, T); break;
+            case 2:  gdng_fast::launch_f4<2, 8, 2, 3>(stream, wa_ptr, wb_ptr, y_f32, dt_ptr, a_ptr, gate_dst, beta_dst, nb, stride_row_alpha, stride_row_beta, stride_col_y4, (int) nrows, T); break;
+            case 3:  gdng_fast::launch_f4<2, 8, 3, 2>(stream, wa_ptr, wb_ptr, y_f32, dt_ptr, a_ptr, gate_dst, beta_dst, nb, stride_row_alpha, stride_row_beta, stride_col_y4, (int) nrows, T); break;
+            default: gdng_fast::launch_f4<2, 8, 4, 2>(stream, wa_ptr, wb_ptr, y_f32, dt_ptr, a_ptr, gate_dst, beta_dst, nb, stride_row_alpha, stride_row_beta, stride_col_y4, (int) nrows, T); break;
         }
     } else if (mode == 3) {
+        // R=4, NWARPS=4, TB=4 (4x y_f32 reuse)
         switch (T) {
-            case 1:  gdng_fast::launch_paired<8, 1, 4>(stream, wa_ptr, wb_ptr, y_f32, dt_ptr, a_ptr, gate_dst, beta_dst, nb, stride_row_alpha, stride_row_beta, stride_col_y_f32, (int) nrows, T); break;
-            case 2:  gdng_fast::launch_paired<8, 2, 4>(stream, wa_ptr, wb_ptr, y_f32, dt_ptr, a_ptr, gate_dst, beta_dst, nb, stride_row_alpha, stride_row_beta, stride_col_y_f32, (int) nrows, T); break;
-            case 3:  gdng_fast::launch_paired<8, 3, 4>(stream, wa_ptr, wb_ptr, y_f32, dt_ptr, a_ptr, gate_dst, beta_dst, nb, stride_row_alpha, stride_row_beta, stride_col_y_f32, (int) nrows, T); break;
-            default: gdng_fast::launch_paired<8, 4, 4>(stream, wa_ptr, wb_ptr, y_f32, dt_ptr, a_ptr, gate_dst, beta_dst, nb, stride_row_alpha, stride_row_beta, stride_col_y_f32, (int) nrows, T); break;
+            case 1:  gdng_fast::launch_f4<4, 4, 1, 4>(stream, wa_ptr, wb_ptr, y_f32, dt_ptr, a_ptr, gate_dst, beta_dst, nb, stride_row_alpha, stride_row_beta, stride_col_y4, (int) nrows, T); break;
+            case 2:  gdng_fast::launch_f4<4, 4, 2, 4>(stream, wa_ptr, wb_ptr, y_f32, dt_ptr, a_ptr, gate_dst, beta_dst, nb, stride_row_alpha, stride_row_beta, stride_col_y4, (int) nrows, T); break;
+            case 3:  gdng_fast::launch_f4<4, 4, 3, 3>(stream, wa_ptr, wb_ptr, y_f32, dt_ptr, a_ptr, gate_dst, beta_dst, nb, stride_row_alpha, stride_row_beta, stride_col_y4, (int) nrows, T); break;
+            default: gdng_fast::launch_f4<4, 4, 4, 3>(stream, wa_ptr, wb_ptr, y_f32, dt_ptr, a_ptr, gate_dst, beta_dst, nb, stride_row_alpha, stride_row_beta, stride_col_y4, (int) nrows, T); break;
         }
     } else if (mode == 4) {
+        // R=4, NWARPS=8, TB=2 (4x y_f32 reuse, 96 CTAs at T=8)
         switch (T) {
-            case 1:  gdng_fast::launch_row<4, 1, 6>(stream, wa_ptr, wb_ptr, y_f32, dt_ptr, a_ptr, gate_dst, beta_dst, nb, stride_row_alpha, stride_row_beta, stride_col_y_f32, (int) nrows, T); break;
-            case 2:  gdng_fast::launch_row<4, 2, 6>(stream, wa_ptr, wb_ptr, y_f32, dt_ptr, a_ptr, gate_dst, beta_dst, nb, stride_row_alpha, stride_row_beta, stride_col_y_f32, (int) nrows, T); break;
-            case 3:  gdng_fast::launch_row<4, 3, 6>(stream, wa_ptr, wb_ptr, y_f32, dt_ptr, a_ptr, gate_dst, beta_dst, nb, stride_row_alpha, stride_row_beta, stride_col_y_f32, (int) nrows, T); break;
-            case 4:  gdng_fast::launch_row<4, 4, 6>(stream, wa_ptr, wb_ptr, y_f32, dt_ptr, a_ptr, gate_dst, beta_dst, nb, stride_row_alpha, stride_row_beta, stride_col_y_f32, (int) nrows, T); break;
-            default: gdng_fast::launch_row<4, 8, 4>(stream, wa_ptr, wb_ptr, y_f32, dt_ptr, a_ptr, gate_dst, beta_dst, nb, stride_row_alpha, stride_row_beta, stride_col_y_f32, (int) nrows, T); break;
+            case 1:  gdng_fast::launch_f4<4, 8, 1, 2>(stream, wa_ptr, wb_ptr, y_f32, dt_ptr, a_ptr, gate_dst, beta_dst, nb, stride_row_alpha, stride_row_beta, stride_col_y4, (int) nrows, T); break;
+            default: gdng_fast::launch_f4<4, 8, 2, 2>(stream, wa_ptr, wb_ptr, y_f32, dt_ptr, a_ptr, gate_dst, beta_dst, nb, stride_row_alpha, stride_row_beta, stride_col_y4, (int) nrows, T); break;
         }
     } else if (mode == 5) {
+        // R=1, NWARPS=4, TB=4 control (float4 loads, 1 row/CTA)
         switch (T) {
-            case 1:  gdng_fast::launch_row<4, 1, 6>(stream, wa_ptr, wb_ptr, y_f32, dt_ptr, a_ptr, gate_dst, beta_dst, nb, stride_row_alpha, stride_row_beta, stride_col_y_f32, (int) nrows, T); break;
-            case 2:  gdng_fast::launch_row<4, 2, 6>(stream, wa_ptr, wb_ptr, y_f32, dt_ptr, a_ptr, gate_dst, beta_dst, nb, stride_row_alpha, stride_row_beta, stride_col_y_f32, (int) nrows, T); break;
-            case 3:  gdng_fast::launch_row<4, 3, 6>(stream, wa_ptr, wb_ptr, y_f32, dt_ptr, a_ptr, gate_dst, beta_dst, nb, stride_row_alpha, stride_row_beta, stride_col_y_f32, (int) nrows, T); break;
-            default: gdng_fast::launch_row<4, 4, 6>(stream, wa_ptr, wb_ptr, y_f32, dt_ptr, a_ptr, gate_dst, beta_dst, nb, stride_row_alpha, stride_row_beta, stride_col_y_f32, (int) nrows, T); break;
+            case 1:  gdng_fast::launch_f4<1, 4, 1, 6>(stream, wa_ptr, wb_ptr, y_f32, dt_ptr, a_ptr, gate_dst, beta_dst, nb, stride_row_alpha, stride_row_beta, stride_col_y4, (int) nrows, T); break;
+            case 2:  gdng_fast::launch_f4<1, 4, 2, 6>(stream, wa_ptr, wb_ptr, y_f32, dt_ptr, a_ptr, gate_dst, beta_dst, nb, stride_row_alpha, stride_row_beta, stride_col_y4, (int) nrows, T); break;
+            case 3:  gdng_fast::launch_f4<1, 4, 3, 6>(stream, wa_ptr, wb_ptr, y_f32, dt_ptr, a_ptr, gate_dst, beta_dst, nb, stride_row_alpha, stride_row_beta, stride_col_y4, (int) nrows, T); break;
+            default: gdng_fast::launch_f4<1, 4, 4, 4>(stream, wa_ptr, wb_ptr, y_f32, dt_ptr, a_ptr, gate_dst, beta_dst, nb, stride_row_alpha, stride_row_beta, stride_col_y4, (int) nrows, T); break;
         }
     } else {
-        // Auto-tuned default (mode == 1): 4-warp TB=4 for T <= 4 and T > 8, 4-warp TB=4 for T = 5..8 (192 CTAs on 27B)
+        // mode == 1: R=2, NWARPS=4, TB=2..4 (2x y_f32 reuse + float4 loads, 0 spills)
         switch (T) {
-            case 1:  gdng_fast::launch_row<4, 1, 6>(stream, wa_ptr, wb_ptr, y_f32, dt_ptr, a_ptr, gate_dst, beta_dst, nb, stride_row_alpha, stride_row_beta, stride_col_y_f32, (int) nrows, T); break;
-            case 2:  gdng_fast::launch_row<4, 2, 6>(stream, wa_ptr, wb_ptr, y_f32, dt_ptr, a_ptr, gate_dst, beta_dst, nb, stride_row_alpha, stride_row_beta, stride_col_y_f32, (int) nrows, T); break;
-            case 3:  gdng_fast::launch_row<4, 3, 6>(stream, wa_ptr, wb_ptr, y_f32, dt_ptr, a_ptr, gate_dst, beta_dst, nb, stride_row_alpha, stride_row_beta, stride_col_y_f32, (int) nrows, T); break;
-            default: gdng_fast::launch_row<4, 4, 6>(stream, wa_ptr, wb_ptr, y_f32, dt_ptr, a_ptr, gate_dst, beta_dst, nb, stride_row_alpha, stride_row_beta, stride_col_y_f32, (int) nrows, T); break;
+            case 1:  gdng_fast::launch_f4<2, 4, 1, 6>(stream, wa_ptr, wb_ptr, y_f32, dt_ptr, a_ptr, gate_dst, beta_dst, nb, stride_row_alpha, stride_row_beta, stride_col_y4, (int) nrows, T); break;
+            case 2:  gdng_fast::launch_f4<2, 4, 2, 6>(stream, wa_ptr, wb_ptr, y_f32, dt_ptr, a_ptr, gate_dst, beta_dst, nb, stride_row_alpha, stride_row_beta, stride_col_y4, (int) nrows, T); break;
+            case 3:  gdng_fast::launch_f4<2, 4, 3, 4>(stream, wa_ptr, wb_ptr, y_f32, dt_ptr, a_ptr, gate_dst, beta_dst, nb, stride_row_alpha, stride_row_beta, stride_col_y4, (int) nrows, T); break;
+            default: gdng_fast::launch_f4<2, 4, 4, 4>(stream, wa_ptr, wb_ptr, y_f32, dt_ptr, a_ptr, gate_dst, beta_dst, nb, stride_row_alpha, stride_row_beta, stride_col_y4, (int) nrows, T); break;
         }
     }
     CUDA_CHECK(cudaGetLastError());
