@@ -510,24 +510,29 @@ std::string common_decensor_cache_dir(const std::string & dir_override) {
     if (!dir_override.empty()) {
         return dir_override;
     }
+#ifdef _WIN32
+    if (const wchar_t * env_dir = _wgetenv(L"LLAMA_DECENSOR_CACHE")) {
+        if (env_dir[0] != L'\0') {
+            return decensor_u8str(std::filesystem::path(env_dir));
+        }
+    }
+    if (const wchar_t * local_app = _wgetenv(L"LOCALAPPDATA")) {
+        if (local_app[0] != L'\0') {
+            return decensor_u8str(std::filesystem::path(local_app) / L"llamampere" / L"decensor");
+        }
+    }
+    if (const wchar_t * user_prof = _wgetenv(L"USERPROFILE")) {
+        if (user_prof[0] != L'\0') {
+            return decensor_u8str(std::filesystem::path(user_prof) / L".cache" / L"llamampere" / L"decensor");
+        }
+    }
+    return "llamampere_decensor_cache";
+#else
     if (const char * env_dir = std::getenv("LLAMA_DECENSOR_CACHE")) {
         if (env_dir[0] != '\0') {
             return std::string(env_dir);
         }
     }
-#ifdef _WIN32
-    if (const char * local_app = std::getenv("LOCALAPPDATA")) {
-        if (local_app[0] != '\0') {
-            return decensor_u8str(decensor_u8path(local_app) / "llamampere" / "decensor");
-        }
-    }
-    if (const char * user_prof = std::getenv("USERPROFILE")) {
-        if (user_prof[0] != '\0') {
-            return decensor_u8str(decensor_u8path(user_prof) / ".cache" / "llamampere" / "decensor");
-        }
-    }
-    return "llamampere_decensor_cache";
-#else
     if (const char * xdg = std::getenv("XDG_CACHE_HOME")) {
         if (xdg[0] != '\0') {
             return (std::filesystem::path(xdg) / "llamampere" / "decensor").string();
