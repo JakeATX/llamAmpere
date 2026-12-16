@@ -2158,9 +2158,9 @@ llama_model_dflash::graph_dsv4::graph_dsv4(const llm_graph_params & params) :
     if (output == nullptr) {
         GGML_ASSERT(cparams.ctx_other != nullptr);
         const auto * model_other = llama_get_model(cparams.ctx_other);
-        GGML_ASSERT(model_other->output != nullptr && "DSpark decoder requires the target model's output projection");
-        output   = model_other->output;
-        output_s = model_other->output_s;
+        GGML_ASSERT((cparams.output_dev != nullptr || model_other->output != nullptr) && "DSpark decoder requires the target model's output projection");
+        output   = cparams.output_dev ? cparams.output_dev : model_other->output;
+        output_s = cparams.output_s_dev ? cparams.output_s_dev : model_other->output_s;
     }
 
     cur = build_lora_mm(output, cur, output_s);
@@ -2320,7 +2320,7 @@ llama_model_dflash::graph_dsv41::graph_dsv41(const llm_graph_params & params) :
 
             out = ggml_reshape_3d(ctx0, out, o_group_dim, n_groups, n_tokens);
             out = ggml_permute(ctx0, out, 0, 2, 1, 3);
-            ggml_tensor * oa = ggml_mul_mat(ctx0, layer.wo_a, out);
+            ggml_tensor * oa = ggml_mul_mat(ctx0, ggml_reshape_3d(ctx0, layer.wo_a, layer.wo_a->ne[0], o_lora_rank, n_groups), out);
             cb(oa, "attn_wo_a", il);
             oa = ggml_permute(ctx0, oa, 0, 2, 1, 3);
             oa = ggml_cont_2d(ctx0, oa, o_lora_rank*n_groups, n_tokens);
@@ -2387,9 +2387,9 @@ llama_model_dflash::graph_dsv41::graph_dsv41(const llm_graph_params & params) :
     if (output == nullptr) {
         GGML_ASSERT(cparams.ctx_other != nullptr);
         const auto * model_other = llama_get_model(cparams.ctx_other);
-        GGML_ASSERT(model_other->output != nullptr && "DSpark decoder requires the target model's output projection");
-        output   = model_other->output;
-        output_s = model_other->output_s;
+        GGML_ASSERT((cparams.output_dev != nullptr || model_other->output != nullptr) && "DSpark decoder requires the target model's output projection");
+        output   = cparams.output_dev ? cparams.output_dev : model_other->output;
+        output_s = cparams.output_s_dev ? cparams.output_s_dev : model_other->output_s;
     }
 
     cur = build_lora_mm(output, cur, output_s);
@@ -2593,9 +2593,9 @@ llama_model_dflash::graph_mistral_large4::graph_mistral_large4(const llm_graph_p
     if (output == nullptr) {
         GGML_ASSERT(cparams.ctx_other != nullptr);
         const auto * model_other = llama_get_model(cparams.ctx_other);
-        GGML_ASSERT(model_other->output != nullptr && "DSpark decoder requires the target model's output projection");
-        output   = model_other->output;
-        output_s = model_other->output_s;
+        GGML_ASSERT((cparams.output_dev != nullptr || model_other->output != nullptr) && "DSpark decoder requires the target model's output projection");
+        output   = cparams.output_dev ? cparams.output_dev : model_other->output;
+        output_s = cparams.output_s_dev ? cparams.output_s_dev : model_other->output_s;
     }
 
     ggml_tensor * logits = build_lora_mm(output, cur, output_s);

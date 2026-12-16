@@ -38759,6 +38759,15 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
         test_cases.emplace_back(new test_mul_mat_id_ai4(GGML_TYPE_AIF25_V3_128, 16, 8, false, 2560, n, 640,  true,  false, 1));
     }
 
+    // [EP2C] Skipped routes (id < 0 / out-of-range) on AIF25_V3 / AIF25_V3_128 across all MoE dispatch regimes
+    // (T=1 direct, T=2..5 ballot, tile_imma, BN16..64 prefill_imma, and multi-CTA n_exp > 1024 bucketizer)
+    for (int n : {1, 2, 4, 8, 16, 64, 410, 512}) {
+        test_cases.emplace_back(new test_mul_mat_id_ai4(GGML_TYPE_AIF25_V3,     384,  6, false, 2304, n, 5120, false, false, 1));
+        test_cases.emplace_back(new test_mul_mat_id_ai4(GGML_TYPE_AIF25_V3_128, 384,  6, false, 5120, n, 2304, false, false, 1));
+    }
+    test_cases.emplace_back(new test_mul_mat_id_ai4(GGML_TYPE_AIF25_V3,     1019, 6, false, 2304, 512, 5120, false, false, 1)); // EP2 bank tile_imma regime
+    test_cases.emplace_back(new test_mul_mat_id_ai4(GGML_TYPE_AIF25_V3,     1030, 6, false, 512,  16,  512,  false, false, 1)); // n_exp > MOE_SMEM_MAX_EXP (1024)
+
     add_sj_fill_cases(test_cases, false);
     add_exl3_cpu_cases(test_cases, false);
     add_mmq_prefill_cases(test_cases, false);

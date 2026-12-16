@@ -309,6 +309,36 @@ static std::string strip_quant_suffixes(std::string slug) {
     return slug;
 }
 
+static std::filesystem::path decensor_u8path(const std::string & s) {
+#ifdef _WIN32
+    return std::filesystem::u8path(s);
+#else
+    return std::filesystem::path(s);
+#endif
+}
+
+static std::string decensor_u8str(const std::filesystem::path & p) {
+#ifdef _WIN32
+    return p.u8string();
+#else
+    return p.string();
+#endif
+}
+
+struct decensor_eval_cb_guard {
+    struct llama_context * ctx = nullptr;
+    ggml_backend_sched_eval_callback orig_cb = nullptr;
+    void * orig_ud = nullptr;
+
+    ~decensor_eval_cb_guard() {
+        if (ctx != nullptr) {
+            llama_set_eval_callback(ctx, orig_cb, orig_ud);
+            llama_memory_clear(llama_get_memory(ctx), true);
+            llama_perf_context_reset(ctx);
+        }
+    }
+};
+
 static bool atomic_rename_replace(const std::filesystem::path & src, const std::filesystem::path & dst) {
     std::error_code ec;
     std::filesystem::rename(src, dst, ec);
@@ -422,7 +452,7 @@ static bool try_pull_remote_map(
             return false;
         }
         const auto stamp = std::chrono::steady_clock::now().time_since_epoch().count();
-        const std::filesystem::path tmp_path = dst_path.string() + ".tmp." + std::to_string(stamp);
+        const std::filesystem::path tmp_path = decensor_u8path(decensor_u8str(dst_path) + ".tmp." + std::to_string(stamp));
         {
             std::ofstream fout(tmp_path, std::ios::binary);
             if (!fout) {
@@ -488,12 +518,12 @@ std::string common_decensor_cache_dir(const std::string & dir_override) {
 #ifdef _WIN32
     if (const char * local_app = std::getenv("LOCALAPPDATA")) {
         if (local_app[0] != '\0') {
-            return (std::filesystem::path(local_app) / "llamampere" / "decensor").string();
+            return decensor_u8str(decensor_u8path(local_app) / "llamampere" / "decensor");
         }
     }
     if (const char * user_prof = std::getenv("USERPROFILE")) {
         if (user_prof[0] != '\0') {
-            return (std::filesystem::path(user_prof) / ".cache" / "llamampere" / "decensor").string();
+            return decensor_u8str(decensor_u8path(user_prof) / ".cache" / "llamampere" / "decensor");
         }
     }
     return "llamampere_decensor_cache";
@@ -545,11 +575,12 @@ std::string common_decensor_model_hash(
 
     if (!model_path.empty()) {
         std::error_code ec;
-        const auto fsz = std::filesystem::file_size(model_path, ec);
+        const std::filesystem::path mpath = decensor_u8path(model_path);
+        const auto fsz = std::filesystem::file_size(mpath, ec);
         if (!ec) {
             h.update_u64((uint64_t) fsz);
         }
-        std::ifstream fin(model_path, std::ios::binary);
+        std::ifstream fin(mpath, std::ios::binary);
         if (fin) {
             // Hash up to 1 MiB of GGUF header + tensor directory (fast, uniquely identifies quant)
             constexpr size_t k_hdr_bytes = 1024u * 1024u;
@@ -808,7 +839,7 @@ bool common_decensor_apply(
     const std::string cache_dir = common_decensor_cache_dir(dparams.cache_dir);
     const std::string fp        = common_decensor_model_hash(model, model_path);
     const std::string family    = common_decensor_model_family(model, model_path);
-    const std::filesystem::path hash_cache_path = std::filesystem::path(cache_dir) / (fp + ".gguf");
+    const std::filesystem::path hash_cache_path = decensor_u8path(cache_dir) / (fp + ".gguf");
 
     // Mode 1: Explicit Hugging Face file ("hf:<owner/repo>:<filename>")
     if (spec.rfind("hf:", 0) == 0) {
@@ -823,7 +854,7 @@ bool common_decensor_apply(
         Fnv64 hf_h;
         hf_h.update_str(repo);
         hf_h.update_str(file);
-        const std::filesystem::path local_hf = std::filesystem::path(cache_dir) / ("hf-" + hf_h.hex() + ".gguf");
+        const std::filesystem::path local_hf = decensor_u8path(cache_dir) / ("hf-" + hf_h.hex() + ".gguf");
 
         std::error_code ec;
         if (!std::filesystem::exists(local_hf, ec) || ec) {
@@ -835,7 +866,8 @@ bool common_decensor_apply(
             }
         }
         int32_t n_dir = 0;
-        if (load_and_attach_gguf(ctx, local_hf.string(), n_layer, n_embd, il_start, il_end, dparams.strength, &n_dir)) {
+        const std::string local_hf_str = decensor_u8str(local_hf);
+        if (load_and_attach_gguf(ctx, local_hf_str, n_layer, n_embd, il_start, il_end, dparams.strength, &n_dir)) {
             const double sec = std::chrono::duration<double>(std::chrono::steady_clock::now() - t_start).count();
             LOG_INF("decensor: applied HF map %s (n_dir=%d, strength=%.2f) in %.3fs\n",
                     local_hf.string().c_str(), n_dir, dparams.strength, sec);
@@ -887,12 +919,12 @@ bool common_decensor_apply(
             const std::vector<std::pair<std::string, std::filesystem::path>> candidates = {
                 { "https://huggingface.co/" + repo + "/resolve/main/maps/by-hash/" + fp + ".gguf", hash_cache_path },
                 { "https://huggingface.co/" + repo + "/resolve/main/maps/by-family/" + pull_family + ".gguf",
-                  std::filesystem::path(cache_dir) / ("family-" + pull_family + ".gguf") },
+                  decensor_u8path(cache_dir) / ("family-" + pull_family + ".gguf") },
             };
             for (const auto & cand : candidates) {
                 if (try_pull_remote_map(cand.first, cand.second, dparams)) {
                     int32_t n_dir = 0;
-                    if (load_and_attach_gguf(ctx, cand.second.string(), n_layer, n_embd, il_start, il_end, dparams.strength, &n_dir)) {
+                    if (load_and_attach_gguf(ctx, decensor_u8str(cand.second), n_layer, n_embd, il_start, il_end, dparams.strength, &n_dir)) {
                         const double sec = std::chrono::duration<double>(std::chrono::steady_clock::now() - t_start).count();
                         LOG_INF("decensor: pulled & applied map from %s (n_dir=%d, strength=%.2f) in %.3fs\n",
                                 cand.first.c_str(), n_dir, dparams.strength, sec);
@@ -964,6 +996,7 @@ bool common_decensor_apply(
     cap.mid_acts.assign(layer_embd, 0.0f);
     cap.seen.assign((size_t) n_layer, 0);
 
+    decensor_eval_cb_guard cb_guard { ctx, dparams.restore_cb_eval, dparams.restore_cb_eval_user_data };
     llama_set_eval_callback(ctx, decensor_eval_cb, &cap);
 
     bool ok = true;
@@ -1096,6 +1129,7 @@ bool common_decensor_apply(
 
     // Restore caller eval callback & clean context state immediately before computing directions
     llama_set_eval_callback(ctx, dparams.restore_cb_eval, dparams.restore_cb_eval_user_data);
+    cb_guard.ctx = nullptr;
     llama_memory_clear(llama_get_memory(ctx), true);
     llama_perf_context_reset(ctx);
 
@@ -1188,8 +1222,8 @@ bool common_decensor_apply(
     std::filesystem::create_directories(hash_cache_path.parent_path(), ec);
     if (!ec) {
         const auto stamp = std::chrono::steady_clock::now().time_since_epoch().count();
-        const std::filesystem::path tmp_path = hash_cache_path.string() + ".tmp." + std::to_string(stamp);
-        if (write_decensor_gguf(tmp_path.string(), family, arch_str, fp, modes_csv, n_layer, n_embd, n_modes, active_layers, layer_bases)) {
+        const std::filesystem::path tmp_path = decensor_u8path(decensor_u8str(hash_cache_path) + ".tmp." + std::to_string(stamp));
+        if (write_decensor_gguf(decensor_u8str(tmp_path), family, arch_str, fp, modes_csv, n_layer, n_embd, n_modes, active_layers, layer_bases)) {
             if (!atomic_rename_replace(tmp_path, hash_cache_path)) {
                 LOG_WRN("decensor: failed to move cached map into place at %s\n", hash_cache_path.string().c_str());
             }

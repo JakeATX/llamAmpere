@@ -806,7 +806,7 @@ static bool try_norm_ait_common(
     const unsigned  grid_x = (Y0 != nullptr || Y1 != nullptr) ? (unsigned) (NT + 64) : (unsigned) NT;
 
     auto launch = [&](auto tag_add, auto tag_nait, auto tag_wn, auto tag_ai5) {
-        k_add_rms_norm_mul_ait_actq<tag_add.value, tag_nait.value, tag_wn.value, tag_ai5.value>
+        k_add_rms_norm_mul_ait_actq<decltype(tag_add)::value, decltype(tag_nait)::value, decltype(tag_wn)::value, decltype(tag_ai5)::value>
             <<<grid_x, threads, 0, stream>>>(
                 a_p, b_p, sum_p, g_p, n_p, eps,
                 W0, mm_k[0], XQ0, SA0, Y0, M0,

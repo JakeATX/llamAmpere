@@ -1535,11 +1535,14 @@ static bool common_params_parse_ex(int argc, char ** argv, common_params_context
         const bool off = is_off(cap_env) || is_off(lower(std::getenv("LLAMA_PRESET_MU_WIN0")));
         const bool auto_slots = ctx_arg.ex == LLAMA_EXAMPLE_SERVER && params.n_parallel < 0;
         const int  n_parallel = auto_slots ? common_params::n_parallel_auto_slots : params.n_parallel;
-        const bool small_card_budget = common_is_small_card_preset_or_gpu(params) ||
-                (n_parallel > 1 && string_starts_with(params.card_preset, "16"));
+        const bool small_card_lt16 = common_is_small_card_preset_or_gpu(params);
+        const bool card_16g_mu     = !small_card_lt16 && n_parallel > 1 && string_starts_with(params.card_preset, "16");
+        const bool small_card_budget = small_card_lt16 || card_16g_mu;
         const bool cap_auto = cap_env.empty() || cap_env == "on" || cap_env == "true" || cap_env == "yes";
         const int  cap = cap_auto
-                         ? common_default_draft_window_cap(n_parallel, small_card_budget)
+                         ? (card_16g_mu
+                                 ? std::max(4096, ((65536 / std::max(1, n_parallel)) / 1024) * 1024)
+                                 : common_default_draft_window_cap(n_parallel, small_card_lt16))
                          : std::max(0, std::atoi(cap_env.c_str()));
         // Dense 24 GB multi-user (24dense, np >= 2): 96K budget at 2u (49152/slot; +3.0% 3-seed win at 100K) and
         // 64K nominal at 3+u (21504 / 16384 / 8192, floor 4096; peak at 4u 50K), without affecting Qwen 4 (qwen4exp) or DSpark (24ink).

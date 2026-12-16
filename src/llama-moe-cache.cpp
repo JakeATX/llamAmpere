@@ -585,9 +585,10 @@ struct llama_moe_cache::impl {
     std::vector<moe_cache_lru::fill> fills;
     std::vector<moe_cache_lru::fill> cpu;
 
-    float    cpu_share = 0.0f;
+    float    cpu_share   = 0.0f;
     uint32_t cpu_share_q = 0; // cpu_share in 1/65536, integer so that a simulator can reproduce the rounding
-    int32_t  n_zero    = 0; // zero slots per group
+    int32_t  n_zero      = 0; // zero slots per group
+    bool     cpu_tier_on = false; // true only when slot_map_cpu / cpu_map host tensors are used
 
     // LLAMA_MOE_CACHE_TRACE: the selected experts of each slot lookup, for a simulator of the cache
     FILE * trace = nullptr;
@@ -1031,6 +1032,13 @@ struct llama_moe_cache::impl {
                 continue;
             }
             const int32_t id = (int32_t) (it_dev - devices.begin());
+            if (ep2) {
+                for (const ggml_tensor * t : experts) {
+                    if (!ggml_backend_meta_ep2_type_supported(t->type)) {
+                        throw std::runtime_error(std::string("LLAMA_DSV41_EP2=1 does not support expert weight type ") + ggml_type_name(t->type));
+                    }
+                }
+            }
             if (!llama_moe_cache_backend_supports_layer(devices[id].backend, model.layers[il], experts, n_expert_used)) {
                 continue;
             }
@@ -1130,7 +1138,8 @@ struct llama_moe_cache::impl {
             nowait_on   = false;
             fewrow_use  = 0;
         }
-        n_zero = !tsplit && ((cpu_share > 0.0f && !det_on) || round_on || fewrow_r > 0 || ssd_skip_budget > 0.0f)
+        cpu_tier_on = !tsplit && ((cpu_share > 0.0f && !det_on) || round_on || fewrow_r > 0);
+        n_zero = (cpu_tier_on || (!tsplit && ssd_skip_budget > 0.0f))
             ? std::min<int32_t>(n_expert_used, 64) : 0; // merge: cache + prompt + ssd-skip zero-slot users
         if (ssd_skip_budget > 0.0f && !no_alloc) {
             LLAMA_LOG_WARN("%s: [SSD-SKIP] cold-SSD low-weight expert skipping ON (decode only): rank_floor=%d budget=%.2f renorm=%d (%s; prompt processing 100%% lossless)\n",
@@ -1290,7 +1299,7 @@ struct llama_moe_cache::impl {
             }
             init_stage(g);
             n_tensors[g.id] += g.ref.size()*(1 + g.layers.size()) + (ep2 ? 1 : 0);
-            n_tensors_host  += g.layers.size()*(n_zero > 0 ? 3 : 1); // slot maps and CPU map
+            n_tensors_host  += g.layers.size()*(cpu_tier_on ? 3 : 1); // slot maps and CPU map (zero-slot CPU tier only)
         }
         if (n_tensors_host == 0) {
             throw std::runtime_error("MoE cache is too small to hold the experts of one token");
@@ -1375,7 +1384,7 @@ struct llama_moe_cache::impl {
                 ggml_format_name(l.slot_map, "moe_cache.slot_map-%d", il);
                 layer_of[l.slot_map] = { il, false };
                 buf_host_size += GGML_PAD(ggml_nbytes(l.slot_map), alignment_host);
-                if (n_zero > 0) {
+                if (cpu_tier_on) {
                     l.slot_map_cpu = ggml_new_tensor_2d(ctx_host.get(), GGML_TYPE_I32, 1, g.ref[0]->ne[2]);
                     ggml_format_name(l.slot_map_cpu, "moe_cache.slot_map_cpu-%d", il);
                     layer_of[l.slot_map_cpu] = { il, true };
@@ -3914,7 +3923,7 @@ struct llama_moe_cache::impl {
             }
             return false;
         }
-        if (!is_suspended || (n_zero > 0 && !round_on && !(fewrow_r > 0 && cpu_share == 0.0f)) || trace != nullptr || groups.empty() ||
+        if (!is_suspended || (cpu_tier_on && n_zero > 0 && !round_on && !(fewrow_r > 0 && cpu_share == 0.0f)) || trace != nullptr || groups.empty() ||
                 ux.slots > 0 || !ux.dev_mib.empty()) { // fork (INKCACHEUX) GS1: an explicit slot count / MiB list stays
             return false;
         }

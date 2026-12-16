@@ -350,12 +350,24 @@ static bool ggml_backend_meta_device_supports_buft(ggml_backend_dev_t dev, ggml_
 static bool ggml_backend_meta_device_offload_op(ggml_backend_dev_t dev, const ggml_tensor * op) {
     // [EP2] Offload host-weight MUL_MAT_ID to the meta backend when LLAMA_DSV41_EP2=1 so uncached large-batch
     // prefill runs expert-parallel on both GPUs via sched_copy_experts instead of falling back to CPU.
-    // All other -sm tensor workloads keep the exact prior scheduling behavior.
+    // Guarded to 2-device MIRRORED weights whose CUDA kernel honors skipped id < 0 routes; all other workloads keep
+    // exact prior scheduling behavior.
     static const bool ep2_on = [] { const char * e = getenv("LLAMA_DSV41_EP2"); return e && atoi(e) != 0; }();
-    if (!ep2_on || op == nullptr || op->op != GGML_OP_MUL_MAT_ID) {
+    if (!ep2_on || op == nullptr || op->op != GGML_OP_MUL_MAT_ID || op->src[0] == nullptr) {
+        return false;
+    }
+    const ggml_tensor * src0 = op->src[0];
+    const ggml_tensor * base = src0->view_src ? src0->view_src : src0;
+    if (!ggml_backend_meta_ep2_type_supported(src0->type) ||
+            base->buffer == nullptr || !ggml_backend_buffer_is_host(base->buffer) ||
+            std::strncmp(base->name, "blk.", 4) != 0) {
         return false;
     }
     const ggml_backend_meta_device_context * meta_dev_ctx = (const ggml_backend_meta_device_context *) dev->context;
+    if (meta_dev_ctx->simple_devs.size() != 2 || meta_dev_ctx->get_split_state == nullptr ||
+            meta_dev_ctx->get_split_state(base, meta_dev_ctx->get_split_state_ud).axis != GGML_BACKEND_SPLIT_AXIS_MIRRORED) {
+        return false;
+    }
     return std::all_of(meta_dev_ctx->simple_devs.begin(), meta_dev_ctx->simple_devs.end(),
             [op](ggml_backend_dev_t simple_dev) { return ggml_backend_dev_offload_op(simple_dev, op); });
 }

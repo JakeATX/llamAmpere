@@ -2389,8 +2389,9 @@ static void common_apply_qwen4_mtp_draft_cap(
                            std::find(params.speculative.types.begin(), params.speculative.types.end(),
             COMMON_SPECULATIVE_TYPE_DRAFT_MTP_ADAPTIVE) != params.speculative.types.end();
     const int np = std::max(1, params.n_parallel);
-    const bool small_card_budget = common_is_small_card_preset_or_gpu(params) ||
-            (np > 1 && string_starts_with(params.card_preset, "16"));
+    const bool small_card_lt16 = common_is_small_card_preset_or_gpu(params);
+    const bool card_16g_mu     = !small_card_lt16 && np > 1 && string_starts_with(params.card_preset, "16");
+    const bool small_card_budget = small_card_lt16 || card_16g_mu;
     const bool card_ok = params.card_preset.empty() || string_starts_with(params.card_preset, "24") ||
             string_starts_with(params.card_preset, "16qwen4") ||
             (small_card_budget && params.speculative.draft.attn_window == 0);
@@ -2414,7 +2415,9 @@ static void common_apply_qwen4_mtp_draft_cap(
     if (!cap_off && !params.speculative.draft.sj_kvarn && params.speculative.draft.attn_window == 0 &&
             info.arch == "qwen4exp" && n_slot > 0) {
         const bool cap_default = cap_env.empty() || cap_env == "on" || cap_env == "true" || cap_env == "yes";
-        const int default_cap  = common_default_draft_window_cap(np, small_card_budget);
+        const int default_cap  = card_16g_mu
+                ? std::max(4096, ((65536 / np) / 1024) * 1024)
+                : common_default_draft_window_cap(np, small_card_lt16);
         const int cap = cap_default ? default_cap : std::max(0, std::atoi(cap_env.c_str()));
         if (cap > 0 && n_slot > cap) {
             params.speculative.draft.attn_window = cap;

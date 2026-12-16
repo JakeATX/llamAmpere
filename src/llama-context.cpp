@@ -1004,10 +1004,10 @@ llama_context::llama_context(const llama_model & model, llama_context_params par
         }
     }
 
-    // DFlash/DSpine drafters routed to graph<false> that borrow a Meta-split (-sm tensor) target output head
-    // cannot run per-row top-k or get_rows on an AXIS_1-split head; materialize a mirrored copy on the drafter's
-    // output device. DSpark (graph_inkling2), Mistral-Large-4, and DSV4 do not read cparams.output_dev.
-    if (model.arch == LLM_ARCH_DFLASH && model.output == nullptr && model.hparams.dflash_uses_generic_graph() && cparams.ctx_other != nullptr) {
+    // DFlash/DSpine/DSpark drafters that borrow a Meta-split (-sm tensor) target output head cannot run
+    // per-row top-k, get_rows, or single-GPU draft graphs on a Meta/AXIS_1-split head; alias MIRRORED
+    // Meta heads zero-copy onto single-GPU drafters or materialize a local copy when split across cards.
+    if (model.arch == LLM_ARCH_DFLASH && model.output == nullptr && cparams.ctx_other != nullptr) {
         const llama_model * model_other = llama_get_model(cparams.ctx_other);
         const ggml_tensor * src = model_other != nullptr ? model_other->output : nullptr;
         ggml_backend_buffer_type_t src_buft = (src != nullptr && src->buffer != nullptr) ? ggml_backend_buffer_get_type(src->buffer) : nullptr;
@@ -1015,19 +1015,60 @@ llama_context::llama_context(const llama_model & model, llama_context_params par
         ggml_backend_dev_t dst_dev = model.dev_output();
         ggml_backend_meta_split_state src_ss {};
         const bool src_is_meta = src_dev != nullptr && ggml_backend_dev_type(src_dev) == GGML_BACKEND_DEVICE_TYPE_META;
-        const bool src_mirrored_compatible = src_is_meta && dst_dev != nullptr &&
-                ggml_backend_dev_type(dst_dev) == GGML_BACKEND_DEVICE_TYPE_META &&
-                ggml_backend_dev_supports_buft(dst_dev, src_buft) &&
+        const bool src_is_mirrored = src_is_meta &&
                 ggml_backend_meta_get_tensor_split_state(src, &src_ss, nullptr) &&
                 src_ss.axis == GGML_BACKEND_SPLIT_AXIS_MIRRORED;
-        if (src_is_meta && !src_mirrored_compatible) {
+        const ggml_tensor * src_s = model_other != nullptr ? model_other->output_s : nullptr;
+        const bool src_s_is_meta = src_s != nullptr && src_s->buffer != nullptr &&
+                ggml_backend_buft_get_device(ggml_backend_buffer_get_type(src_s->buffer)) != nullptr &&
+                ggml_backend_dev_type(ggml_backend_buft_get_device(ggml_backend_buffer_get_type(src_s->buffer))) == GGML_BACKEND_DEVICE_TYPE_META;
+        const bool src_mirrored_compatible = src_is_mirrored && dst_dev != nullptr &&
+                ggml_backend_dev_type(dst_dev) == GGML_BACKEND_DEVICE_TYPE_META &&
+                ggml_backend_dev_supports_buft(dst_dev, src_buft);
+        bool aliased_mirrored = false;
+        if (src_is_mirrored && !src_mirrored_compatible && dst_dev != nullptr &&
+                ggml_backend_dev_type(dst_dev) != GGML_BACKEND_DEVICE_TYPE_META) {
+            const size_t n_sub = ggml_backend_meta_device_n_devs(src_dev);
+            for (size_t j = 0; j < n_sub; ++j) {
+                if (ggml_backend_meta_device_simple_dev(src_dev, j) == dst_dev) {
+                    if (!model.no_alloc() && !model_other->no_alloc()) {
+                        ggml_tensor * st   = ggml_backend_meta_buffer_get_simple_tensor(src, j, /*mirrored_only =*/ true);
+                        ggml_tensor * st_s = src_s_is_meta ? ggml_backend_meta_buffer_get_simple_tensor(src_s, j, /*mirrored_only =*/ true) : const_cast<ggml_tensor *>(src_s);
+                        if (st != nullptr && (!src_s_is_meta || st_s != nullptr)) {
+                            cparams.output_dev   = st;
+                            cparams.output_s_dev = st_s;
+                            aliased_mirrored = true;
+                        }
+                    } else {
+                        output_dev_ctx.reset();
+                        output_dev_buf.reset();
+                        ggml_backend_buffer_type_t dst_buft = ggml_backend_dev_buffer_type(dst_dev);
+                        ggml_init_params ip = { /*.mem_size =*/ (src_s_is_meta ? 4u : 2u) * ggml_tensor_overhead(), /*.mem_buffer =*/ nullptr, /*.no_alloc =*/ true };
+                        output_dev_ctx.reset(ggml_init(ip));
+                        if (output_dev_ctx) {
+                            output_dev_buf.reset(ggml_backend_buft_alloc_buffer(dst_buft, /*size =*/ 0));
+                            ggml_tensor * dst = ggml_dup_tensor(output_dev_ctx.get(), src);
+                            ggml_tensor * dst_s = src_s_is_meta ? ggml_dup_tensor(output_dev_ctx.get(), src_s) : const_cast<ggml_tensor *>(src_s);
+                            if (output_dev_buf && dst && (!src_s_is_meta || dst_s != nullptr)) {
+                                dst->buffer = output_dev_buf.get();
+                                if (src_s_is_meta) {
+                                    dst_s->buffer = output_dev_buf.get();
+                                }
+                                cparams.output_dev   = dst;
+                                cparams.output_s_dev = dst_s;
+                                aliased_mirrored = true;
+                            }
+                        }
+                    }
+                    break;
+                }
+            }
+        }
+        if (src_is_meta && !src_mirrored_compatible && !aliased_mirrored) {
             output_dev_ctx.reset();
             output_dev_buf.reset();
             ggml_backend_buffer_type_t dst_buft = dst_dev != nullptr ? ggml_backend_dev_buffer_type(dst_dev) : ggml_backend_cpu_buffer_type();
-            const ggml_tensor * src_s = model_other->output_s;
-            const bool copy_out_s = src_s != nullptr && src_s->buffer != nullptr &&
-                    ggml_backend_buft_get_device(ggml_backend_buffer_get_type(src_s->buffer)) != nullptr &&
-                    ggml_backend_dev_type(ggml_backend_buft_get_device(ggml_backend_buffer_get_type(src_s->buffer))) == GGML_BACKEND_DEVICE_TYPE_META;
+            const bool copy_out_s = src_s_is_meta;
             ggml_init_params ip = { /*.mem_size =*/ (copy_out_s ? 4u : 2u) * ggml_tensor_overhead(), /*.mem_buffer =*/ nullptr, /*.no_alloc =*/ true };
             output_dev_ctx.reset(ggml_init(ip));
             if (!output_dev_ctx) {
@@ -17328,7 +17369,10 @@ bool llama_context::sched_copy_experts(ggml_backend_t backend, const ggml_tensor
             for (int64_t token = 0; token < ids->ne[1]; ++token) {
                 for (int64_t rank = 0; rank < ids->ne[0]; ++rank) {
                     const int32_t id = data[(token * ids->nb[1] + rank * ids->nb[0]) / sizeof(int32_t)];
-                    GGML_ASSERT(id >= 0 && id < src->ne[2]);
+                    if (id < 0) {
+                        continue;
+                    }
+                    GGML_ASSERT(id < src->ne[2]);
                     used[id] = true;
                 }
             }
@@ -17440,6 +17484,9 @@ bool llama_context::sched_copy_experts(ggml_backend_t backend, const ggml_tensor
             const size_t pad_bytes = std::min<size_t>(expert_size, sizeof(ep2_zero_pad));
             llama_moe_ram_tier * ram_tier = llama_moe_ram_tier_global();
             if (ram_tier != nullptr) {
+                // Ensure any prior split's async H2D DMAs from ram_tier's pinned staging slots have finished
+                // before reclaiming pool slots for this layer.
+                ggml_backend_synchronize(backend);
                 ram_tier->epoch();
                 const size_t chunk = std::max<size_t>(1, std::min<size_t>(64, ram_tier->min_pool_slots() / 4));
                 const size_t max_len = std::max(miss_d[0].size(), miss_d[1].size());
@@ -17519,7 +17566,10 @@ bool llama_context::sched_copy_experts(ggml_backend_t backend, const ggml_tensor
         for (int64_t i1 = 0; i1 < ids->ne[1]; i1++) {
             for (int64_t i0 = 0; i0 < ids->ne[0]; i0++) {
                 const int32_t id = st.ids_data[i1*ids->nb[1]/sizeof(int32_t) + i0*ids->nb[0]/sizeof(int32_t)];
-                GGML_ASSERT(id >= 0 && id < n_expert);
+                if (id < 0) {
+                    continue;
+                }
+                GGML_ASSERT(id < n_expert);
                 st.used[id] = true;
             }
         }

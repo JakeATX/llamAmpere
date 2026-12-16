@@ -1396,11 +1396,118 @@ static void test_qwen4_kvgpu_auto_size() {
     puts("qwen4 auto-sized GPU KV page cache search & safety guards: PASS");
 }
 
+static void test_qwen35_arch_defaults_scope() {
+#ifndef _WIN32
+    char path[] = "/tmp/test-arch-qwen35-XXXXXX";
+    const int fd = mkstemp(path);
+    assert(fd >= 0);
+    close(fd);
+    {
+        auto * metadata = gguf_init_empty();
+        gguf_set_val_str(metadata, "general.architecture", "qwen35");
+        gguf_set_val_u32(metadata, "qwen35.block_count", 2);
+        assert(gguf_write_to_file(metadata, path, true));
+        gguf_free(metadata);
+    }
+
+    const char * keys[] = {
+        "LLAMA_NK_KV_PAD", "LLAMA_NK_KV_PAD_MIN", "LLAMA_Q4S_WIN", "LLAMA_TOPK_PLAIN",
+        "LLAMA_Q4S_DQ", "LLAMA_MTP_DEVICE_FEEDBACK", "LLAMA_MTP_PIPELINE",
+        "LLAMA_Q4S_PIPESTOP", "LLAMA_Q4S_PIPESTOP_SURV",
+        "LLAMA_Q4S_PIPESTOP_NMIN", "LLAMA_Q4S_PIPESTOP_NMAX",
+        "LLAMA_LEAN_PROMPT", "GGML_CUDA_AIT_FUSE_ACT", "GGML_CUDA_AIT_V8"
+    };
+    auto clear_keys = [&]() {
+        for (const char * k : keys) {
+            common_set_env(k, "");
+        }
+        common_arch_defaults_rearm();
+    };
+    auto unset_or_empty = [](const char * k) {
+        const char * v = std::getenv(k);
+        return v == nullptr || v[0] == '\0';
+    };
+
+    // 1. Small card / 16dense -np 2 must NEVER receive 24 GB LLAMA_Q4S_WIN or LLAMA_NK_KV_PAD=256 (preserves Q4P_MU)
+    {
+        clear_keys();
+        common_params p;
+        p.model.path    = path;
+        p.card_preset   = "16dense";
+        p.n_parallel    = 2;
+        common_arch_defaults_apply(p);
+        assert(unset_or_empty("LLAMA_NK_KV_PAD"));
+        assert(unset_or_empty("LLAMA_NK_KV_PAD_MIN"));
+        assert(unset_or_empty("LLAMA_Q4S_WIN"));
+        assert(unset_or_empty("LLAMA_MTP_DEVICE_FEEDBACK"));
+        assert(unset_or_empty("LLAMA_Q4S_PIPESTOP"));
+        assert(unset_or_empty("LLAMA_Q4S_PIPESTOP_NMAX"));
+    }
+
+    // 2. Single-card vs multi-GPU on 24 GB (when CUDA devices >= 23552 MiB are present)
+    ggml_backend_load_all();
+    std::vector<ggml_backend_dev_t> big_gpus;
+    for (size_t i = 0; i < ggml_backend_dev_count(); ++i) {
+        ggml_backend_dev_t dev = ggml_backend_dev_get(i);
+        if (ggml_backend_dev_type(dev) == GGML_BACKEND_DEVICE_TYPE_GPU) {
+            size_t free_b = 0, total_b = 0;
+            ggml_backend_dev_memory(dev, &free_b, &total_b);
+            if ((total_b >> 20) >= 23552 &&
+                    std::find(big_gpus.begin(), big_gpus.end(), dev) == big_gpus.end()) {
+                big_gpus.push_back(dev);
+            }
+        }
+    }
+    if (!big_gpus.empty()) {
+        clear_keys();
+        common_params p1;
+        p1.model.path = path;
+        p1.n_parallel = 1;
+        p1.devices    = { big_gpus[0] };
+        common_arch_defaults_apply(p1);
+        assert(common_get_env("LLAMA_Q4S_WIN") == "1");
+        assert(common_get_env("LLAMA_Q4S_PIPESTOP") == "0.25");
+        assert(common_get_env("LLAMA_NK_KV_PAD") == "4096");
+
+        // Multi-slot 24 GB skips single-slot decode stack
+        clear_keys();
+        common_params pm;
+        pm.model.path = path;
+        pm.n_parallel = 2;
+        pm.devices    = { big_gpus[0] };
+        common_arch_defaults_apply(pm);
+        assert(unset_or_empty("LLAMA_Q4S_WIN"));
+        assert(unset_or_empty("LLAMA_MTP_DEVICE_FEEDBACK"));
+        assert(unset_or_empty("LLAMA_Q4S_PIPESTOP"));
+        assert(common_get_env("LLAMA_NK_KV_PAD") == "1024");
+    }
+    if (big_gpus.size() >= 2) {
+        // Multi-GPU 24 GB single-slot skips 1-card decode stack (leaves VGRAPH2C / -sm layer clean)
+        clear_keys();
+        common_params p2;
+        p2.model.path = path;
+        p2.n_parallel = 1;
+        p2.split_mode = LLAMA_SPLIT_MODE_LAYER;
+        p2.devices    = { big_gpus[0], big_gpus[1] };
+        common_arch_defaults_apply(p2);
+        assert(unset_or_empty("LLAMA_Q4S_WIN"));
+        assert(unset_or_empty("LLAMA_MTP_DEVICE_FEEDBACK"));
+        assert(unset_or_empty("LLAMA_Q4S_PIPESTOP"));
+        assert(common_get_env("LLAMA_NK_KV_PAD") == "4096");
+    }
+
+    clear_keys();
+    assert(unlink(path) == 0);
+    puts("qwen35 arch-defaults single-card / small-card scoping: PASS");
+#endif
+}
+
 int main(int argc, char ** argv) {
     test_model_mtp_default();
     test_arch_file_drafter();
     test_qwen4_dflash2_default();
     test_qwen4_kvgpu_auto_size();
+    test_qwen35_arch_defaults_scope();
     test_verifier_identity(); test_identity_and_ties(); test_laws(); test_mode_distribution();
     test_mb_weighted();
     if (argc == 2) { test_model_state(argv[1], false); test_model_state(argv[1], true); }

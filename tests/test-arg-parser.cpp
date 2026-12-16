@@ -710,6 +710,10 @@ static void test(void) {
                 assert(p12.speculative.draft.attn_window == 2048 && p12.draft_window_ladder.empty());
                 const common_params p16 = window({"--preset", "16dense"});
                 assert(p16.speculative.draft.attn_window == 2048 && p16.draft_window_ladder.empty());
+                const common_params pq12_1 = window({"--preset", "12qwen4"});
+                assert(pq12_1.speculative.draft.attn_window == 0 && pq12_1.draft_window_ladder.empty()); // resolved in common.cpp to 16384 for qwen4exp
+                const common_params pq16_2 = window({"--preset", "16qwen4", "-np", "2"});
+                assert(pq16_2.speculative.draft.attn_window == 0 && pq16_2.draft_window_ladder.empty());
             }
             // a slot ctx above the cap gives the per-slot budget window (still larger than the old 4096: ladder kept); one slot on a
             // SJ-KVaRN trunk keeps full attention (the SJ-KVaRN draft cache takes no window)
