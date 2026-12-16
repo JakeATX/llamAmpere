@@ -1992,7 +1992,7 @@ llama_model_dflash::graph<false>::graph(const llm_graph_params & params) : llm_g
         build_dflash2_selector(*this, model, inp_tokens, dflash2_short ? draft_vocab_ids : nullptr, dflash2_lattice_only);
     } else if (model.lilicorr_pass_hidden_proj && ubatch.embd_state && n_tokens == (int64_t) hparams.dflash_block_size * ubatch.n_seqs_unq) {
         build_lilicorr_scores(*this, model, tok_embd, inp_anchor);
-    } else if (model.dspine_codebook) {
+    } else if (model.dspine_codebook && output && !ggml_type_is_exl3_nt(output->type)) {
         if (dspine_fast) {
             build_dspine_lattice_fast(*this, model, dspine_anchor_codes, output, dspine,
                     dspine_short ? draft_vocab_ids : nullptr, dspine_lattice_only);

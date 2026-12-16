@@ -3920,7 +3920,8 @@ void llama_context::init_draft_vocab(const char * path, int32_t n_hot, size_t * 
         // fork (Q4ARCH-G4): optionally store the tiered compact head as Q4_0 in <= 16 MiB host chunks
         bool use_q4 = llama_draft_head_q4_enabled() && llama_draft_head_q4_can_convert(orig_ct, K);
         for (int t = 0; use_q4 && t < n_tiers; ++t) {
-            use_q4 = types[t] == GGML_TYPE_Q4_0 || ggml_get_type_traits(types[t])->to_float != nullptr;
+            use_q4 = types[t] == GGML_TYPE_Q4_0 ||
+                (!ggml_type_is_exl3_nt(types[t]) && ggml_get_type_traits(types[t])->to_float != nullptr);
         }
         const ggml_type ct = use_q4 ? GGML_TYPE_Q4_0 : orig_ct;
         std::vector<int32_t> tmap(ggml_nelements(tiered->output_tier_map));
@@ -4172,11 +4173,12 @@ void llama_context::init_draft_vocab(const char * path, int32_t n_hot, size_t * 
         const char * env = getenv("LLAMA_DRAFT_VOCAB_COMPACT");
         const int force = env != nullptr && env[0] != '\0' ? atoi(env) : -1;
         is_exl3 = ggml_exl3_bits(head->type) != 0;
+        const bool is_exl3_nt = ggml_type_is_exl3_nt(head->type);
         is_ai   = head_model->arch == LLM_ARCH_QWEN4EXP ? llama_is_ai_slab_type(head->type) : llama_is_ai_v1_slab_type(head->type); // Keep Inkling 2 Mini on v1 slab behavior; allow Qwen4 on v1/v2/AI8H slabs
         const bool full_head = llama_draft_vocab_full_head(head);
         // fork (Q4ARCH-G4): LLAMA_DRAFT_HEAD_Q4=1 builds a Q4_0 compact head when it shrinks plain or AI+ rows
         const ggml_type q4_ref_type = is_ai ? GGML_TYPE_Q6_K : head->type;
-        const bool q4_want = draft_head_q4 && !is_exl3 && llama_draft_head_q4_can_convert(q4_ref_type, head->ne[0]);
+        const bool q4_want = draft_head_q4 && !is_exl3 && !is_exl3_nt && llama_draft_head_q4_can_convert(q4_ref_type, head->ne[0]);
         const bool want = (dry_bytes != nullptr || !head_model->no_alloc() || q4_want) && !head_model->hadamard_rotations.count(head) &&
                 !full_head && n_sel < head->ne[1] && (force == 1 || (force != 0 && (is_exl3 || is_ai || q4_want)));
         if (full_head) {
@@ -4222,7 +4224,7 @@ void llama_context::init_draft_vocab(const char * path, int32_t n_hot, size_t * 
                 LLAMA_LOG_WARN("%s: AI+ head %s (%s) is not whole 16-row slabs, no compact draft head\n",
                         __func__, ggml_get_name(head), ggml_type_name(head->type));
                 compact_type = GGML_TYPE_COUNT;
-            } else if (!is_exl3 && !is_ai && (ggml_get_type_traits(head->type)->to_float == nullptr || !ggml_is_contiguous(head))) {
+            } else if (is_exl3_nt || (!is_exl3 && !is_ai && (ggml_get_type_traits(head->type)->to_float == nullptr || !ggml_is_contiguous(head)))) {
                 LLAMA_LOG_WARN("%s: head %s (%s) has no row decoder, no compact draft head\n",
                         __func__, ggml_get_name(head), ggml_type_name(head->type));
                 compact_type = GGML_TYPE_COUNT;
@@ -8983,7 +8985,8 @@ bool llama_context::mtp_pipe_init() {
         : model.tok_embd;
     if (!enabled || model.arch != LLM_ARCH_QWEN4EXP || (upload && atoi(upload) == 0) || !mtp_feedback.rows || !mtp_feedback.backend || !tok_embd_w ||
             !tok_embd_w->buffer || !ggml_backend_buffer_is_host(tok_embd_w->buffer) || !tok_embd_w->data ||
-            (tok_embd_w->type != GGML_TYPE_F32 && !ggml_get_type_traits(tok_embd_w->type)->to_float)) {
+            (tok_embd_w->type != GGML_TYPE_F32 &&
+             (ggml_type_is_exl3_nt(tok_embd_w->type) || !ggml_get_type_traits(tok_embd_w->type)->to_float))) {
         if (enabled && tok_embd_w && tok_embd_w->buffer && !ggml_backend_buffer_is_host(tok_embd_w->buffer)) {
             LLAMA_LOG_WARN("%s: pipelined MTP disabled: embedding table '%s' is not on host\n", __func__, tok_embd_w->name);
         }

@@ -146,7 +146,7 @@ inline bool llama_draft_compact_build(
         return false;
     }
     const ggml_type_traits * tt = ggml_get_type_traits(src.type);
-    if (bits == 0 && !is_ai && (tt == nullptr || tt->to_float == nullptr)) {
+    if (bits == 0 && !is_ai && (ggml_type_is_exl3_nt(src.type) || tt == nullptr || tt->to_float == nullptr)) {
         return false;
     }
     for (int64_t i = 0; i < n_sel; ++i) {

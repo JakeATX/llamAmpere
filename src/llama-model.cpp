@@ -1930,6 +1930,19 @@ struct ggml_backend_meta_split_state llama_meta_device_get_split_state(const str
         }
     }
 
+    // If any routed MoE weight in this layer is EXL3_MIX (opaque multi-bit blob, mirrored), keep the whole
+    // routed MoE group in that layer mirrored so MUL_MAT_ID / SwiGLU never mix split and mirrored activations.
+    if (tc.tensor_axis_0 != nullptr && tc.tensor_axis_0->ne[2] > 1 && tc.axis >= 0 && tc.axis < GGML_MAX_DIMS) {
+        const std::string pfx = "blk." + std::to_string(tc.il) + ".";
+        for (const char * suf : { "ffn_up_exps.weight", "ffn_gate_exps.weight", "ffn_gate_up_exps.weight", "ffn_down_exps.weight" }) {
+            const ggml_tensor * mt = ud->model->get_tensor((pfx + suf).c_str());
+            if (mt != nullptr && ggml_type_is_exl3_mixed(mt->type)) {
+                tc.axis = GGML_BACKEND_SPLIT_AXIS_MIRRORED;
+                break;
+            }
+        }
+    }
+
     split_state.axis = tc.axis;
     if (split_state.axis >= 0 && split_state.axis < GGML_MAX_DIMS) {
         const int64_t blck_size = ggml_blck_size(tc.tensor_axis_0->type);

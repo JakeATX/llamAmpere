@@ -92,8 +92,10 @@ std::string source_identity(const fs::path & root, const std::vector<fs::path> &
     for (const auto * name : metadata) {
         if (fs::is_regular_file(root / name)) paths.push_back(root / name);
     }
-    for (const auto & entry : fs::directory_iterator(root)) {
-        if (entry.is_regular_file() && entry.path().extension() == ".safetensors") paths.push_back(entry.path());
+    if (fs::is_directory(root)) {
+        for (const auto & entry : fs::directory_iterator(root)) {
+            if (entry.is_regular_file() && entry.path().extension() == ".safetensors") paths.push_back(entry.path());
+        }
     }
     // Indexed shards can be nested, including below symlinked directories.
     paths.insert(paths.end(), indexed.begin(), indexed.end());
@@ -137,6 +139,9 @@ std::string source_identity(const fs::path &, const std::vector<fs::path> &) {
 
 llama_repack_cache::llama_repack_cache(const fs::path & source, const fs::path & directory) :
     source_(fs::canonical(source)), directory_(fs::weakly_canonical(directory)) {
+    if (!fs::is_directory(source_)) {
+        throw std::runtime_error("--repack-cache requires a safetensors model directory");
+    }
     const auto relative = directory_.lexically_relative(source_);
     if (relative.empty() || *relative.begin() != "..") {
         throw std::runtime_error("--repack-cache must be outside the source model directory");

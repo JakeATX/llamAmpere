@@ -2661,8 +2661,9 @@ struct ggml_tensor * llama_model_loader::create_tensor(
         const bool preparable = !region && tensor_source && llama_mmap::SUPPORTED &&
                 (use_mmap || (flags & TENSOR_READ_LAZY)) && tensor_source->can_prepare_file(&t_meta);
         const auto cpu_buft = (region || preparable) ? lazy_read::buft() : nullptr;
+        const size_t min_align = cpu_buft ? std::max<size_t>(ggml_backend_buft_get_alignment(cpu_buft), alignof(float)) : alignof(float);
         const bool backing_supported = cpu_buft && mmap_buffer_device(cpu_buft) &&
-            (!region || region->offset % std::min<size_t>(ggml_type_size(type), alignof(float)) == 0);
+            (!region || region->offset % min_align == 0);
         if (backing_supported && (flags & TENSOR_READ_LAZY) && !has_non_cpu_override()) {
             is_lazy = lazy.add(tn.str(), &t_meta, nullptr);
         }
