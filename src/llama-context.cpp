@@ -17577,6 +17577,75 @@ bool llama_context::sched_copy_experts(ggml_backend_t backend, const ggml_tensor
         st.ids = ids;
     }
 
+    // [MOE-RAM-TIER] When bounded hot-RAM tier covers this host expert tensor (e.g. -sm layer on 169 GiB DSV4.1),
+    // stream misses via O_DIRECT + CUDA-pinned ram_tier instead of page-cache mmap faults (~8x faster prefill).
+    if (llama_moe_ram_tier * ram_tier = llama_moe_ram_tier_global();
+            ram_tier != nullptr && !ink_tsplit && ram_tier->contains(src->data, expert_size)) {
+        std::vector<int64_t> miss;
+        miss.reserve((size_t) n_expert);
+        for (int64_t e = 0; e < n_expert; ) {
+            if (!st.used[e]) {
+                e++;
+                continue;
+            }
+            if (lctx->moe_cache) {
+                int64_t last = e;
+                while (last + 1 < n_expert && st.used[last + 1]) {
+                    last++;
+                }
+                const int64_t n = lctx->moe_cache->copy_experts(backend, src, dst, e, last);
+                if (n > 0) {
+                    e += n;
+                    continue;
+                }
+            }
+            miss.push_back(e);
+            e++;
+        }
+        ggml_backend_synchronize(backend);
+        ram_tier->epoch();
+        const size_t chunk = std::max<size_t>(1, std::min<size_t>(384, ram_tier->min_pool_slots() / 4));
+        std::vector<uint8_t> stage_buf;
+        for (size_t off = 0; off < miss.size(); off += chunk) {
+            if (off > 0) {
+                ggml_backend_synchronize(backend);
+                ram_tier->epoch();
+            }
+            const size_t end = std::min(miss.size(), off + chunk);
+            std::vector<std::pair<const void *, size_t>> want;
+            want.reserve(end - off);
+            for (size_t k = off; k < end; ++k) {
+                want.emplace_back((const uint8_t *) src->data + (size_t) miss[k] * expert_size, expert_size);
+            }
+            ram_tier->ensure_many(want);
+            for (size_t k = off; k < end; ++k) {
+                const int64_t e = miss[k];
+                const uint8_t * host_p = (const uint8_t *) src->data + (size_t) e * expert_size;
+                const void * res = ram_tier->lookup_resident(host_p, expert_size);
+                if (res == nullptr) {
+                    res = ram_tier->ensure(host_p, expert_size);
+                }
+                if (res != nullptr) {
+                    ggml_backend_tensor_set_async(backend, dst, res, (size_t) e * expert_size, expert_size);
+                } else if (ram_tier->read(host_p, expert_size, (stage_buf.resize(expert_size), stage_buf.data()))) {
+                    ggml_backend_synchronize(backend);
+                    ggml_backend_tensor_set(dst, stage_buf.data(), (size_t) e * expert_size, expert_size);
+                } else {
+                    ggml_backend_tensor_set_async(backend, dst, host_p, (size_t) e * expert_size, expert_size);
+                }
+                g_pp_upload_bytes.fetch_add(expert_size, std::memory_order_relaxed);
+            }
+        }
+        static const uint8_t rt_zero_pad[512] = {};
+        const size_t pad_bytes = std::min<size_t>(expert_size, sizeof(rt_zero_pad));
+        for (int64_t e = 0; e < n_expert - 1; ++e) {
+            if (st.used[e] && !st.used[e + 1]) {
+                ggml_backend_tensor_set_async(backend, dst, rt_zero_pad, (size_t) (e + 1) * expert_size, pad_bytes);
+            }
+        }
+        return true;
+    }
+
     const llama_moe_copy_dense_table & dense = llama_moe_copy_dense_get();
     size_t dense_gap    = 0;
     size_t dense_cached = 0;

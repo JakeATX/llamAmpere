@@ -556,11 +556,13 @@ struct llama_moe_cache::impl {
     };
 
     // fork (INKOFFLOAD / MOE-RAM-TIER): LLAMA_MOE_CACHE_MAX_BATCH raises the largest ubatch that runs through the cache
-    // (default 32; 512 when the bounded hot-expert RAM tier is active so 33..512-token prompts stay on O_DIRECT reads
-    // instead of faulting all experts through cold mmap).
+    // (default 32; 512 when the bounded hot-expert RAM tier is active on non-EP2 so 33..512-token prompts stay on
+    // O_DIRECT reads. Under EP2, sched_copy_experts already uses O_DIRECT ram_tier + GPU-local D2D cache reuse, so
+    // keeping max_batch = 32 preserves VRAM cache residency and avoids copy_ep2 thrash/races on 512-row prompt chunks).
     const int64_t max_batch = [] {
         const char * env = getenv("LLAMA_MOE_CACHE_MAX_BATCH");
-        const long long def = llama_moe_ram_tier_global() != nullptr ? 512 : 32;
+        const bool ep2_env = getenv("LLAMA_DSV41_EP2") != nullptr && atoi(getenv("LLAMA_DSV41_EP2")) != 0;
+        const long long def = (!ep2_env && llama_moe_ram_tier_global() != nullptr) ? 512 : 32;
         const long long v = env ? atoll(env) : def;
         return (int64_t) std::max(1LL, std::min(v, 65536LL));
     }();
