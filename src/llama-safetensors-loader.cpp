@@ -195,7 +195,7 @@ llama_model * llama_model_load_from_safetensors_dir(
     // Capture before opening import sources; reject a replacement during import.
     std::unique_ptr<llama_repack_cache> cache;
     if (params.repack_cache && *params.repack_cache) {
-        cache = std::make_unique<llama_repack_cache>(model_dir, params.repack_cache);
+        cache = std::make_unique<llama_repack_cache>(model_dir, llama_safetensors_u8path(params.repack_cache));
     }
     std::unique_ptr<llama_safetensors_importer> importer = select_importer(model_dir, source_io_mode(params.load_mode));
     if (cache) cache->validate_source();
@@ -247,14 +247,14 @@ llama_model * llama_model_load_from_safetensors_dir(
                                    [&](const auto & write) { importer_->stream(tensor->name, write); });
             }
             const char * cache = std::getenv("LLAMA_CACHE");
-            const auto directory = cache && *cache ? std::filesystem::path(cache) : model_dir_;
+            const auto directory = cache && *cache ? llama_safetensors_u8path(cache) : model_dir_;
             if (cache && *cache) std::filesystem::create_directories(directory);
-            auto file = llama_file::create_temp(directory.string());
+            auto file = llama_file::create_temp(llama_safetensors_u8str(directory));
             size_t written = 0;
             size_t unsynced = 0;
             const size_t expected = ggml_nbytes(tensor);
             LLAMA_LOG_INFO("%s: preparing %s (%.2f MiB) in %s\n", __func__, tensor->name,
-                           expected / (1024.0 * 1024.0), directory.string().c_str());
+                           expected / (1024.0 * 1024.0), llama_safetensors_u8str(directory).c_str());
             importer_->stream(tensor->name, [&](const void * data, size_t size) {
                 poll();
                 if (size > expected - written) throw std::runtime_error("prepared tensor exceeds destination");

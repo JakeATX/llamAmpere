@@ -76,10 +76,19 @@ std::string top_types(const common_feature_census & c, bool expert) {
     return s.empty() ? "none" : s;
 }
 
+// a UTF-8 path from the environment: on Windows the narrow string would go through the ANSI code page
+std::filesystem::path map_path(const char * p) {
+#if defined(_WIN32)
+    return std::filesystem::u8path(p);
+#else
+    return std::filesystem::path(p);
+#endif
+}
+
 bool read_one(const std::string & path, common_feature_census & c, int & n_split) {
     {
         std::error_code ec;
-        if (std::filesystem::is_directory(std::filesystem::path(path), ec)) {
+        if (std::filesystem::is_directory(map_path(path.c_str()), ec)) {
             return false;
         }
     }
@@ -99,15 +108,6 @@ bool read_one(const std::string & path, common_feature_census & c, int & n_split
     }
     gguf_free(g);
     return true;
-}
-
-// a UTF-8 path from the environment: on Windows the narrow string would go through the ANSI code page
-std::filesystem::path map_path(const char * p) {
-#if defined(_WIN32)
-    return std::filesystem::u8path(p);
-#else
-    return std::filesystem::path(p);
-#endif
 }
 
 const char * env_str(const char * name) {

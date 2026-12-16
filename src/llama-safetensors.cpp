@@ -94,7 +94,7 @@ std::pair<llama_safetensors_dtype, uint32_t> parse_dtype(const std::string & nam
 }
 
 std::filesystem::path checked_shard_path(const std::filesystem::path & model_dir, const std::string & shard_name) {
-    const std::filesystem::path relative(shard_name);
+    const std::filesystem::path relative = llama_safetensors_u8path(shard_name);
     if (relative.empty() || relative.is_absolute()) {
         throw std::runtime_error("invalid safetensors shard path '" + shard_name + "'");
     }
@@ -1724,7 +1724,7 @@ llama_safetensors_registry llama_safetensors_registry::load(
 
     if (std::filesystem::is_regular_file(model_dir) && model_dir.extension() == ".safetensors") {
         base_dir = model_dir.parent_path();
-        shard_names.insert(model_dir.filename().string());
+        shard_names.insert(llama_safetensors_u8str(model_dir.filename()));
     } else {
         const auto index_path = model_dir / "model.safetensors.index.json";
         if (std::filesystem::is_regular_file(index_path)) {
@@ -1740,7 +1740,7 @@ llama_safetensors_registry llama_safetensors_registry::load(
             bool any = false;
             for (const auto & entry : std::filesystem::directory_iterator(model_dir)) {
                 if (entry.is_regular_file() && entry.path().extension() == ".safetensors") {
-                    shard_names.insert(entry.path().filename().string());
+                    shard_names.insert(llama_safetensors_u8str(entry.path().filename()));
                     any = true;
                 }
             }
@@ -1755,7 +1755,7 @@ llama_safetensors_registry llama_safetensors_registry::load(
             if (!entry.is_regular_file() || entry.path().extension() != ".safetensors") {
                 continue;
             }
-            const std::string name = entry.path().filename().string();
+            const std::string name = llama_safetensors_u8str(entry.path().filename());
             if (name.rfind("model", 0) == 0 || shard_names.count(name)) {
                 continue;   // index shards (or the single model file) are already covered
             }
@@ -1858,7 +1858,7 @@ void llama_safetensors_registry::open_files(llama_safetensors_io_mode io_mode) {
     const size_t first = files_.size();
     for (size_t i = first; i < shards_.size(); ++i) {
         files_.push_back(std::make_unique<llama_file>(
-            shards_[i].path.string().c_str(), "rb", io_mode == llama_safetensors_io_mode::DIRECT));
+            llama_safetensors_u8str(shards_[i].path).c_str(), "rb", io_mode == llama_safetensors_io_mode::DIRECT));
     }
     if (io_mode == llama_safetensors_io_mode::MMAP && llama_mmap::SUPPORTED) {
         for (size_t i = first; i < files_.size(); ++i) {

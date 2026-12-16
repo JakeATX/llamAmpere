@@ -18,6 +18,30 @@
 struct llama_model;
 struct llama_model_params;
 
+inline std::filesystem::path llama_safetensors_u8path(const char * path) {
+#if defined(_WIN32)
+    return std::filesystem::u8path(path ? path : "");
+#else
+    return std::filesystem::path(path ? path : "");
+#endif
+}
+
+inline std::filesystem::path llama_safetensors_u8path(const std::string & path) {
+#if defined(_WIN32)
+    return std::filesystem::u8path(path);
+#else
+    return std::filesystem::path(path);
+#endif
+}
+
+inline std::string llama_safetensors_u8str(const std::filesystem::path & path) {
+#if defined(_WIN32)
+    return path.u8string();
+#else
+    return path.string();
+#endif
+}
+
 // Read config.json and merge the producer-specific quantization sidecars that
 // are part of the native safetensors model contract. Keeping this resolution
 // in one place prevents architecture selection and quantization binding from

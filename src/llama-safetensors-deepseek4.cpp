@@ -304,9 +304,9 @@ std::vector<uint64_t> engram_primes(size_t count, uint64_t vocab_size) {
 // EXL3 packs leave out the Engram tables: they come from the base checkpoint's shards
 std::filesystem::path engram_base_dir(const llama_safetensors_json & config) {
     std::vector<std::filesystem::path> dirs;
-    if (const char * env = std::getenv("LLAMA_SAFETENSORS_BASE_DIR")) dirs.emplace_back(env);
+    if (const char * env = std::getenv("LLAMA_SAFETENSORS_BASE_DIR")) dirs.push_back(llama_safetensors_u8path(env));
     if (config.contains("engram_table_dir") && config.at("engram_table_dir").is_string()) {
-        dirs.emplace_back(config.at("engram_table_dir").get<std::string>());
+        dirs.push_back(llama_safetensors_u8path(config.at("engram_table_dir").get<std::string>()));
     }
     for (const auto & dir : dirs) {
         if (std::filesystem::is_regular_file(dir / "model.safetensors.index.json")) return dir;

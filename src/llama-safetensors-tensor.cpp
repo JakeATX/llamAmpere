@@ -168,7 +168,7 @@ std::optional<llama_model_tensor_file_region> llama_safetensors_tensor_file_regi
     if (source_type != destination->type || source->size != ggml_nbytes(destination)) {
         return std::nullopt;
     }
-    return llama_model_tensor_file_region { registry.shards().at(source->shard).path.string(), size_t(source->offset) };
+    return llama_model_tensor_file_region { llama_safetensors_u8str(registry.shards().at(source->shard).path), size_t(source->offset) };
 }
 
 bool llama_safetensors_load_tensor_direct(const llama_safetensors_registry &       registry,

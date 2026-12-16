@@ -855,22 +855,43 @@ void dequantize_row_exl3(const void * GGML_RESTRICT x, float * GGML_RESTRICT y, 
 static float ggml_exl3_mul1_lut[1021];
 #if defined(_MSC_VER)
 #include <intrin.h>
+// 0 = uninitialized, 1 = initializing, 2 = ready
 static volatile long ggml_exl3_mul1_lut_ready = 0;
 #else
 static int ggml_exl3_mul1_lut_ready = 0;
 #endif
 
-static void ggml_exl3_mul1_lut_init(void) {
+static void ggml_exl3_mul1_lut_fill(void) {
     const float k_inv  = GGML_FP16_TO_FP32(0x1eee);
     const float k_bias = GGML_FP16_TO_FP32(0xc931);
     for (int s = 0; s <= 1020; ++s) {
         const float h = (float) (1024 + s);
         ggml_exl3_mul1_lut[s] = GGML_FP16_TO_FP32(GGML_FP32_TO_FP16(h * k_inv + k_bias));
     }
+}
+
+static void ggml_exl3_mul1_lut_init(void) {
 #if defined(_MSC_VER)
-    _InterlockedExchange(&ggml_exl3_mul1_lut_ready, 1);
+    if (_InterlockedCompareExchange(&ggml_exl3_mul1_lut_ready, 1, 0) == 0) {
+        ggml_exl3_mul1_lut_fill();
+        _InterlockedExchange(&ggml_exl3_mul1_lut_ready, 2);
+    } else {
+        while (_InterlockedCompareExchange(&ggml_exl3_mul1_lut_ready, 0, 0) != 2) {
+#if defined(_M_AMD64) || defined(_M_IX86)
+            _mm_pause();
+#endif
+        }
+    }
 #else
-    __atomic_store_n(&ggml_exl3_mul1_lut_ready, 1, __ATOMIC_RELEASE);
+    int expected = 0;
+    if (__atomic_compare_exchange_n(&ggml_exl3_mul1_lut_ready, &expected, 1, 0, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+        ggml_exl3_mul1_lut_fill();
+        __atomic_store_n(&ggml_exl3_mul1_lut_ready, 2, __ATOMIC_RELEASE);
+    } else {
+        while (__atomic_load_n(&ggml_exl3_mul1_lut_ready, __ATOMIC_ACQUIRE) != 2) {
+            // spin until initializing thread publishes the LUT
+        }
+    }
 #endif
 }
 
@@ -893,11 +914,17 @@ static inline uint32_t ggml_exl3n_read_chunk(const uint16_t * bits, int pos, int
 
 static void dequantize_row_exl3n_dim(const uint16_t * GGML_RESTRICT x, float * GGML_RESTRICT y, int64_t k, int K, int row_dim) {
 #if defined(_MSC_VER)
-    if (!_InterlockedOr(&ggml_exl3_mul1_lut_ready, 0)) {
+#if defined(_M_AMD64) || defined(_M_IX86)
+    if (ggml_exl3_mul1_lut_ready != 2) {
         ggml_exl3_mul1_lut_init();
     }
 #else
-    if (!__atomic_load_n(&ggml_exl3_mul1_lut_ready, __ATOMIC_ACQUIRE)) {
+    if (_InterlockedCompareExchange(&ggml_exl3_mul1_lut_ready, 0, 0) != 2) {
+        ggml_exl3_mul1_lut_init();
+    }
+#endif
+#else
+    if (__atomic_load_n(&ggml_exl3_mul1_lut_ready, __ATOMIC_ACQUIRE) != 2) {
         ggml_exl3_mul1_lut_init();
     }
 #endif
