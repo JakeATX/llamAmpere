@@ -1119,6 +1119,13 @@ llama_build_and_test(test-ai65nl-cpu.cpp)
 llama_build_and_test(test-gguf-deprecated-ai.cpp)
 llama_build_and_test(test-gguf-typemap.cpp)   # [TYPEMAP] upstream on-disk type IDs mapped at load (CPU only)
 
+# [TRACEREPLAY] CPU-only tests of scripts/agentic-trace-replay.py (fake server, no model)
+find_package(Python3 COMPONENTS Interpreter QUIET)
+if (Python3_Interpreter_FOUND)
+    add_test(NAME test-agentic-trace-replay COMMAND ${Python3_EXECUTABLE} -I ${CMAKE_CURRENT_SOURCE_DIR}/test-agentic-trace-replay.py)
+    set_tests_properties(test-agentic-trace-replay PROPERTIES LABELS "main;cpu")
+endif()
+
 llama_build_and_test(test-i8qk-ext-cpu.cpp LABEL "cpu" LINK ggml-base)
 if (NOT LLAMA_USE_SYSTEM_GGML AND GGML_CPU)
     add_executable(test-sjkvarn-verify-cpu test-sjkvarn-verify-cpu.cpp)
