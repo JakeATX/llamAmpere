@@ -59,7 +59,22 @@ std::vector<fs::path> index_shards(const fs::path & root) {
         nlohmann::json parsed;
         index >> parsed;
         for (const auto & item : parsed.at("weight_map").items()) {
-            paths.push_back(root / item.value().get<std::string>());
+            const std::string shard_name = item.value().get<std::string>();
+#ifdef _WIN32
+            const fs::path relative = fs::u8path(shard_name);
+#else
+            const fs::path relative(shard_name);
+#endif
+            if (relative.empty() || relative.is_absolute() || relative.has_root_path() ||
+                relative.has_root_name() || relative.has_root_directory()) {
+                throw std::runtime_error("invalid safetensors shard path '" + shard_name + "'");
+            }
+            for (const auto & component : relative) {
+                if (component == "..") {
+                    throw std::runtime_error("safetensors shard path escapes the model directory: '" + shard_name + "'");
+                }
+            }
+            paths.push_back(root / relative);
         }
         std::sort(paths.begin(), paths.end());
         paths.erase(std::unique(paths.begin(), paths.end()), paths.end());

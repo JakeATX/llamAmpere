@@ -29,8 +29,12 @@
         default: GGML_ABORT("invalid EXL3 codebook");         \
     }
 
+#include <algorithm>
+#include <cstdlib>
 #include <cstring>
+#include <memory>
 #include <mutex>
+#include <unordered_map>
 #include <vector>
 
 template <typename K>
@@ -63,6 +67,32 @@ using exl3::FragB;
 using exl3::FragC_h;
 
 constexpr float EXL3_HAD_SCALE = exl3_had::SCALE;
+
+struct exl3_pinned_slot {
+    int32_t *   ptr     = nullptr;
+    size_t      cap     = 0;
+    cudaEvent_t ev      = nullptr;
+    bool        pending = false;
+    int         device  = -1;
+};
+
+struct exl3_pinned_ring {
+    static constexpr int RING_N = 16;
+    exl3_pinned_slot ring[RING_N];
+    int ring_idx = 0;
+};
+
+std::mutex g_exl3_pinned_mtx;
+std::unordered_map<const ggml_backend_cuda_context *, std::unique_ptr<exl3_pinned_ring>> g_exl3_pinned_rings;
+
+exl3_pinned_ring & exl3_pinned_ring_for(const ggml_backend_cuda_context * ctx) {
+    std::lock_guard<std::mutex> lock(g_exl3_pinned_mtx);
+    auto & ptr = g_exl3_pinned_rings[ctx];
+    if (!ptr) {
+        ptr = std::make_unique<exl3_pinned_ring>();
+    }
+    return *ptr;
+}
 
 // Runtime CC alone is insufficient: a compatible older cubin/PTX can execute
 // on SM86 without the SM86-only kernels or their compact shared-memory layout.
@@ -2199,18 +2229,10 @@ bool ggml_cuda_mul_mat_id_exl3_prefill(ggml_backend_cuda_context & ctx,
         ggml_cuda_pool_alloc<int32_t> meta_dev(ctx.pool(), meta_host.size());
         ggml_cuda_pool_alloc<half> xh(ctx.pool(), size_t(ne_active_rows) * size_t(k));
         {
-            // Small pinned ring avoids draining the GPU stream 120x/prefill on cudaStreamSynchronize.
-            struct pinned_slot {
-                int32_t * ptr = nullptr;
-                size_t    cap = 0;
-                cudaEvent_t ev = nullptr;
-                bool      pending = false;
-            };
-            static constexpr int RING_N = 16;
-            static thread_local pinned_slot ring[RING_N];
-            static thread_local int ring_idx = 0;
-            pinned_slot & sl = ring[ring_idx];
-            ring_idx = (ring_idx + 1) & (RING_N - 1);
+            // Small per-context pinned ring avoids draining the GPU stream 120x/prefill on cudaStreamSynchronize.
+            exl3_pinned_ring & pr = exl3_pinned_ring_for(&ctx);
+            exl3_pinned_slot & sl = pr.ring[pr.ring_idx];
+            pr.ring_idx = (pr.ring_idx + 1) & (exl3_pinned_ring::RING_N - 1);
             if (sl.pending) {
                 CUDA_CHECK(cudaEventSynchronize(sl.ev));
                 sl.pending = false;
@@ -2218,16 +2240,23 @@ bool ggml_cuda_mul_mat_id_exl3_prefill(ggml_backend_cuda_context & ctx,
             const size_t need = meta_host.size();
             if (need > sl.cap) {
                 if (sl.ptr) {
+                    if (sl.device >= 0) {
+                        ggml_cuda_set_device(sl.device);
+                    }
                     CUDA_CHECK(cudaFreeHost(sl.ptr));
                     sl.ptr = nullptr;
                     sl.cap = 0;
                 }
+                ggml_cuda_set_device(ctx.device);
                 const size_t alloc_n = std::max<size_t>(need, 16384);
                 CUDA_CHECK(cudaHostAlloc(&sl.ptr, alloc_n * sizeof(int32_t), cudaHostAllocDefault));
                 sl.cap = alloc_n;
+                sl.device = ctx.device;
             }
             if (!sl.ev) {
+                ggml_cuda_set_device(ctx.device);
                 CUDA_CHECK(cudaEventCreateWithFlags(&sl.ev, cudaEventDisableTiming));
+                sl.device = ctx.device;
             }
             memcpy(sl.ptr, meta_host.data(), need * sizeof(int32_t));
             CUDA_CHECK(cudaMemcpyAsync(meta_dev.get(), sl.ptr, need * sizeof(int32_t), cudaMemcpyHostToDevice, stream));
@@ -2635,10 +2664,14 @@ void ggml_cuda_op_mul_mat_id_exl3_nt(ggml_backend_cuda_context & ctx, ggml_tenso
     }
     CUDA_CHECK(cudaStreamSynchronize(stream));
 
+    const int32_t n_local = ggml_mmid_window_n_local(dst);
+    const int32_t id_lo   = n_local != 0 ? ggml_mmid_window_lo(dst) : 0;
+
     for (int64_t i12 = 0; i12 < ne12; ++i12) {
         const char * row_ptr = ids_host.data() + i12 * ids->nb[1];
         for (int64_t iex = 0; iex < n_expert_used; ++iex) {
-            const int32_t expert_to_use = *(const int32_t *)(row_ptr + iex * ids->nb[0]);
+            const int32_t raw_id = *(const int32_t *)(row_ptr + iex * ids->nb[0]);
+            const int32_t expert_to_use = ggml_mmid_expert_index(raw_id, id_lo, n_local);
             if (expert_to_use < 0 || expert_to_use >= n_expert_eff) {
                 continue;
             }
@@ -2656,7 +2689,8 @@ void ggml_cuda_op_mul_mat_id_exl3_nt(ggml_backend_cuda_context & ctx, ggml_tenso
     for (int64_t i12 = 0; i12 < ne12; ++i12) {
         const char * row_ptr = ids_host.data() + i12 * ids->nb[1];
         for (int64_t iex = 0; iex < n_expert_used; ++iex) {
-            const int32_t expert_to_use = *(const int32_t *)(row_ptr + iex * ids->nb[0]);
+            const int32_t raw_id = *(const int32_t *)(row_ptr + iex * ids->nb[0]);
+            const int32_t expert_to_use = ggml_mmid_expert_index(raw_id, id_lo, n_local);
             if (expert_to_use < 0 || expert_to_use >= n_expert_eff) {
                 continue;
             }
@@ -2786,4 +2820,47 @@ void ggml_cuda_op_mul_mat_id_exl3_nt(ggml_backend_cuda_context & ctx, ggml_tenso
         ne1, ne2, ne3, sizeof(int32_t), size_t(ne1) * sizeof(int32_t), size_t(ne1 * ne2) * sizeof(int32_t),
         nb1, nb2, nb3, stream);
     CUDA_CHECK(cudaGetLastError());
+}
+
+void ggml_cuda_exl3_ctx_free(const ggml_backend_cuda_context * ctx) {
+    std::unique_ptr<exl3_pinned_ring> pr;
+    {
+        std::lock_guard<std::mutex> lock(g_exl3_pinned_mtx);
+        auto it = g_exl3_pinned_rings.find(ctx);
+        if (it == g_exl3_pinned_rings.end()) {
+            return;
+        }
+        pr = std::move(it->second);
+        g_exl3_pinned_rings.erase(it);
+    }
+    for (auto & sl : pr->ring) {
+        if (!sl.ev && !sl.ptr) {
+            continue;
+        }
+        if (sl.device >= 0) {
+            ggml_cuda_set_device(sl.device);
+        }
+        if (sl.pending && sl.ev) {
+            const cudaError_t err = cudaEventSynchronize(sl.ev);
+            if (err != cudaSuccess && err != cudaErrorCudartUnloading) {
+                CUDA_CHECK(err);
+            }
+            sl.pending = false;
+        }
+        if (sl.ev) {
+            const cudaError_t err = cudaEventDestroy(sl.ev);
+            if (err != cudaSuccess && err != cudaErrorCudartUnloading) {
+                CUDA_CHECK(err);
+            }
+            sl.ev = nullptr;
+        }
+        if (sl.ptr) {
+            const cudaError_t err = cudaFreeHost(sl.ptr);
+            if (err != cudaSuccess && err != cudaErrorCudartUnloading) {
+                CUDA_CHECK(err);
+            }
+            sl.ptr = nullptr;
+            sl.cap = 0;
+        }
+    }
 }

@@ -94,11 +94,19 @@ __device__ inline half2 decode_mul1_product_2(uint32_t x0, uint32_t x1)
     // asm ("vabsdiff4.u32.u32.u32.add %0, %1, %2, %3;" : "=r"(sum1) : "r"(x1), "r"(0), "r"(acc) : );
     uint32_t sum0 = byte_sum(x0, acc);
     uint32_t sum1 = byte_sum(x1, acc);
+#if defined(GGML_USE_HIP) || !defined(__CUDA_ARCH__) || __CUDA_ARCH__ >= 530
     half2 k_inv_h2 = __half2half2(__ushort_as_half(0x1eee));  //  0.00677 = 1/147.7
     half2 k_bias_h2 = __half2half2(__ushort_as_half(0xc931));  // -10.39 = (-1024.0 - 510.0) * k_inv_h
     half_uint16 h0((uint16_t) sum0);
     half_uint16 h1((uint16_t) sum1);
     return __hfma2(__halves2half2(h0.as_half, h1.as_half), k_inv_h2, k_bias_h2);
+#else
+    const float k_inv  = __half2float(__ushort_as_half(0x1eee));
+    const float k_bias = __half2float(__ushort_as_half(0xc931));
+    const float f0 = fmaf(__half2float(__ushort_as_half(uint16_t(sum0))), k_inv, k_bias);
+    const float f1 = fmaf(__half2float(__ushort_as_half(uint16_t(sum1))), k_inv, k_bias);
+    return __floats2half2_rn(f0, f1);
+#endif
 }
 
 // Ditto mcg (cb 1)
@@ -108,9 +116,15 @@ __device__ inline half2 decode_mcg_product_2(uint32_t x0, uint32_t x1)
     x1 = codebook_mask(x1);
     half2_uint32 xu0(x0);
     half2_uint32 xu1(x1);
+#if defined(GGML_USE_HIP) || !defined(__CUDA_ARCH__) || __CUDA_ARCH__ >= 530
     half2 d0 = __lows2half2(xu0.as_half2, xu1.as_half2);
     half2 d1 = __highs2half2(xu0.as_half2, xu1.as_half2);
     return __hadd2(d0, d1);
+#else
+    const float a0 = __half2float(__ushort_as_half(uint16_t(x0))) + __half2float(__ushort_as_half(uint16_t(x0 >> 16)));
+    const float a1 = __half2float(__ushort_as_half(uint16_t(x1))) + __half2float(__ushort_as_half(uint16_t(x1 >> 16)));
+    return __floats2half2_rn(a0, a1);
+#endif
 }
 
 template <int cb>
@@ -122,7 +136,11 @@ __device__ inline half decode_3inst(uint32_t x)
         x += 64248484u;
         x = codebook_mask(x);
         half2_uint32 xu(x);
+#if defined(GGML_USE_HIP) || !defined(__CUDA_ARCH__) || __CUDA_ARCH__ >= 530
         return __hadd(__low2half(xu.as_half2), __high2half(xu.as_half2));
+#else
+        return __float2half(__half2float(__ushort_as_half(uint16_t(x))) + __half2float(__ushort_as_half(uint16_t(x >> 16))));
+#endif
     }
     if constexpr (cb == 1)
     {
@@ -131,7 +149,11 @@ __device__ inline half decode_3inst(uint32_t x)
 
         x = codebook_mask(x);
         half2_uint32 xu(x);
+#if defined(GGML_USE_HIP) || !defined(__CUDA_ARCH__) || __CUDA_ARCH__ >= 530
         return __hadd(__low2half(xu.as_half2), __high2half(xu.as_half2));
+#else
+        return __float2half(__half2float(__ushort_as_half(uint16_t(x))) + __half2float(__ushort_as_half(uint16_t(x >> 16))));
+#endif
     }
     if constexpr (cb == 2)
     {
@@ -142,10 +164,16 @@ __device__ inline half decode_3inst(uint32_t x)
         // uint32_t sum;
         // asm ("vabsdiff4.u32.u32.u32.add %0, %1, %2, %3;" : "=r"(sum) : "r"(x), "r"(0), "r"(acc) : );
         uint32_t sum = byte_sum(x, acc);
+#if defined(GGML_USE_HIP) || !defined(__CUDA_ARCH__) || __CUDA_ARCH__ >= 530
         const __half k_inv_h = __ushort_as_half(0x1eee);  //  0.00677 = 1/147.7
         const __half k_bias_h = __ushort_as_half(0xc931);  // -10.39 = (-1024.0 - 510.0) * k_inv_h
         half_uint16 h((uint16_t) sum);
         return __hfma(h.as_half, k_inv_h, k_bias_h);
+#else
+        const float k_inv  = __half2float(__ushort_as_half(0x1eee));
+        const float k_bias = __half2float(__ushort_as_half(0xc931));
+        return __float2half(fmaf(__half2float(__ushort_as_half(uint16_t(sum))), k_inv, k_bias));
+#endif
     }
 }
 
@@ -162,9 +190,15 @@ __device__ inline half2 decode_3inst_2(uint32_t x0, uint32_t x1)
         x1 = codebook_mask(x1);
         half2_uint32 xu0(x0);
         half2_uint32 xu1(x1);
+#if defined(GGML_USE_HIP) || !defined(__CUDA_ARCH__) || __CUDA_ARCH__ >= 530
         half2 d0 = __lows2half2(xu0.as_half2, xu1.as_half2);
         half2 d1 = __highs2half2(xu0.as_half2, xu1.as_half2);
         return __hadd2(d0, d1);
+#else
+        const float a0 = __half2float(__ushort_as_half(uint16_t(x0))) + __half2float(__ushort_as_half(uint16_t(x0 >> 16)));
+        const float a1 = __half2float(__ushort_as_half(uint16_t(x1))) + __half2float(__ushort_as_half(uint16_t(x1 >> 16)));
+        return __floats2half2_rn(a0, a1);
+#endif
     }
     if constexpr (cb == 1)
     {

@@ -684,6 +684,10 @@ struct ggml_backend_meta_split_state llama_meta_device_get_split_state(const str
         }
     }
 
+    if (ggml_type_is_exl3_mixed(tensor->type)) {
+        return {GGML_BACKEND_SPLIT_AXIS_MIRRORED, {0}, {1}, 1};
+    }
+
     // EXL3 side vectors: .suh [K] scales the input of the weight W[K, N], .svh [N] its output (see build_lora_mm).
     // Every rule below is written for the weight, so a side vector takes its weight's name and reference tensor
     // and its axis is mapped afterwards: split on its only axis where it follows the weight's split axis, mirrored
@@ -707,18 +711,39 @@ struct ggml_backend_meta_split_state llama_meta_device_get_split_state(const str
     // [INKTSPLIT] only reached with LLAMA_INK_TSPLIT=1 (llm_arch_supports_sm_tensor refuses the load otherwise)
     const bool is_inkling2 = ud->model->arch == LLM_ARCH_INKLING2 || ud->model->arch == LLM_ARCH_INKLING2_LOOP;
 
-    // a per-output-channel scale indexes the weight's ne[1], so it splits on ne[0] to match
-    if (tensor_name.size() >= 6 && tensor_name.compare(tensor_name.size() - 6, 6, ".scale") == 0) {
-        const std::string weight_name = tensor_name.substr(0, tensor_name.size() - 6) + ".weight";
+    // Native safetensors EXL3 side vectors (.input_scale [K]/[K,E] = suh, .scale [N]/[N,E] = svh) and
+    // legacy per-output-channel .scale ([N]): follow the owning weight's exact split shard.
+    const size_t dot_pos = tensor_name.rfind('.');
+    const std::string dot_suffix = dot_pos == std::string::npos ? std::string() : tensor_name.substr(dot_pos + 1);
+    if (dot_suffix == "scale" || dot_suffix == "input_scale") {
+        const std::string weight_name = tensor_name.substr(0, dot_pos + 1) + "weight";
         const ggml_tensor * w = ud->model->get_tensor(weight_name.c_str());
-        if (w != nullptr) {
+        if (w != nullptr && ggml_type_is_exl3_nt(w->type)) {
+            if (ggml_type_is_exl3_mixed(w->type)) {
+                return {GGML_BACKEND_SPLIT_AXIS_MIRRORED, {0}, {1}, 1};
+            }
             ggml_backend_meta_split_state ws = llama_meta_device_get_split_state(w, userdata);
-            if (ws.axis == GGML_BACKEND_SPLIT_AXIS_1 && tensor->ne[0] == w->ne[1]) {
+            const int vector_axis = dot_suffix == "input_scale" ? GGML_BACKEND_SPLIT_AXIS_0 : GGML_BACKEND_SPLIT_AXIS_1;
+            if (ws.axis == vector_axis) {
                 ws.axis = GGML_BACKEND_SPLIT_AXIS_0;
                 return ws;
             }
+            if (ws.axis == GGML_BACKEND_SPLIT_AXIS_2 && tensor->ne[1] == w->ne[2]) {
+                ws.axis = GGML_BACKEND_SPLIT_AXIS_1;
+                return ws;
+            }
+            return {GGML_BACKEND_SPLIT_AXIS_MIRRORED, {0}, {1}, 1};
         }
-        return {GGML_BACKEND_SPLIT_AXIS_MIRRORED, {0}, {1}, 1};
+        if (dot_suffix == "scale") {
+            if (w != nullptr) {
+                ggml_backend_meta_split_state ws = llama_meta_device_get_split_state(w, userdata);
+                if (ws.axis == GGML_BACKEND_SPLIT_AXIS_1 && tensor->ne[0] == w->ne[1]) {
+                    ws.axis = GGML_BACKEND_SPLIT_AXIS_0;
+                    return ws;
+                }
+            }
+            return {GGML_BACKEND_SPLIT_AXIS_MIRRORED, {0}, {1}, 1};
+        }
     }
 
     static const std::regex pattern_q_weight        ("blk\\.\\d*\\.attn_q.weight");
@@ -803,7 +828,7 @@ struct ggml_backend_meta_split_state llama_meta_device_get_split_state(const str
             if (exact_refuse != nullptr) { break; }
             if (name.compare(0, 4, "blk.") == 0 && (ends_with(name, ".attn_output.weight") ||
                     ends_with(name, ".ssm_out.weight") || ends_with(name, ".ffn_down.weight"))) {
-                if (ggml_exl3_bits(t->type) != 0) {
+                if (ggml_exl3_bits(t->type) != 0 || ggml_type_is_exl3_nt(t->type)) {
                     exact_refuse = "EXL3 reduce-side weights not supported";
                     break;
                 }
@@ -864,6 +889,10 @@ struct ggml_backend_meta_split_state llama_meta_device_get_split_state(const str
                     bool is_exl3_suh = false;
                     if (base_name.size() > 6 && base_name.compare(base_name.size() - 6, 6, ".scale") == 0) {
                         base_name = base_name.substr(0, base_name.size() - 6) + ".weight";
+                    } else if (base_name.size() > 12 && base_name.compare(base_name.size() - 12, 12, ".input_scale") == 0) {
+                        base_name = base_name.substr(0, base_name.size() - 12) + ".weight";
+                        const ggml_tensor * wt = ud->model->get_tensor(base_name.c_str());
+                        is_exl3_suh = wt != nullptr && ggml_type_is_exl3_nt(wt->type);
                     } else if (base_name.size() > 4 && base_name.compare(base_name.size() - 4, 4, ".suh") == 0) {
                         is_exl3_suh = true;
                         base_name = base_name.substr(0, base_name.size() - 4) + ".weight";
@@ -1915,11 +1944,15 @@ struct ggml_backend_meta_split_state llama_meta_device_get_split_state(const str
         }
         const std::vector<std::pair<int64_t, uint32_t>> segments = get_split_segments(split_state.axis, tc.il);
         std::vector<int64_t> granularity = get_split_granularity(blck_size, tc.il, segments);
-        if (ggml_exl3_bits(self_ref->type) != 0) {
+        if (ggml_exl3_bits(self_ref->type) != 0 ||
+                (ggml_type_is_exl3_nt(self_ref->type) && !ggml_type_is_exl3_mixed(self_ref->type) &&
+                 (split_state.axis == GGML_BACKEND_SPLIT_AXIS_0 || split_state.axis == GGML_BACKEND_SPLIT_AXIS_1))) {
             // EXL3 weights are stored as 16x16 trellis tiles with a 128-wide glue Hadamard on both axes, and the meta
             // backend slices them (and the side vectors that follow them) in whole tiles: every per-device slice must
-            // be a whole number of quant blocks on either axis
-            const int64_t g_exl3 = ggml_blck_size(self_ref->type);
+            // be a whole number of quant blocks (and 128-aligned for H128 on n-tile-major) on either axis
+            const int64_t g_exl3 = ggml_type_is_exl3_nt(self_ref->type)
+                ? std::lcm(int64_t(128), ggml_blck_size(self_ref->type))
+                : ggml_blck_size(self_ref->type);
             for (int64_t & g : granularity) {
                 g = std::lcm(g, g_exl3);
             }
@@ -3662,7 +3695,8 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
     // Decide direct host expert placement before the loader maps or prefetches the file.
     auto ink_load = prepare_ink_host_load(*this, ml, n_gpu_layers, use_mlock);
     pimpl->ink_host = std::move(ink_load.state);
-    ml.init_mappings(true, use_mlock ? &pimpl->mlock_mmaps : nullptr, private_dense, params.fit_ram);
+    ml.init_mappings(true, use_mlock ? &pimpl->mlock_mmaps : nullptr, private_dense, params.fit_ram,
+            params.progress_callback, params.progress_callback_user_data);
     prefetch_remaining.store(ml.prefetch_remaining, std::memory_order_relaxed);
     pimpl->mappings.reserve(ml.mappings.size());
     pimpl->moe_arena = ml.load_moe_arena(params.progress_callback, params.progress_callback_user_data, params.fit_ram,
@@ -3717,8 +3751,9 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
 
         // a lazy context is mapped whatever the load mode, but the memory-fit pass maps nothing
         const bool is_lazy_mapped = ctx_key.lazy && !ml.no_alloc;
+        const bool mapped_context = ml.tensor_source ? ctx_key.source_mapped : (ml.use_mmap || is_lazy_mapped);
 
-        if (!allocated && !ml.files.empty() && (ml.use_mmap || is_lazy_mapped) && use_mmap_buffer && buffer_from_host_ptr_supported && is_default_buft) {
+        if (!allocated && !ml.files.empty() && mapped_context && use_mmap_buffer && buffer_from_host_ptr_supported && is_default_buft) {
             GGML_ASSERT(!ml.no_alloc);
             const size_t max_size = ggml_get_max_tensor_size(ctx);
 

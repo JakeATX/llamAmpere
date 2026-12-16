@@ -95,7 +95,8 @@ std::pair<llama_safetensors_dtype, uint32_t> parse_dtype(const std::string & nam
 
 std::filesystem::path checked_shard_path(const std::filesystem::path & model_dir, const std::string & shard_name) {
     const std::filesystem::path relative = llama_safetensors_u8path(shard_name);
-    if (relative.empty() || relative.is_absolute()) {
+    if (relative.empty() || relative.is_absolute() || relative.has_root_path() ||
+        relative.has_root_name() || relative.has_root_directory()) {
         throw std::runtime_error("invalid safetensors shard path '" + shard_name + "'");
     }
     for (const auto & component : relative) {

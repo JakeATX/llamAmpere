@@ -171,6 +171,7 @@ void llama_moe_ram_tier_setup(const llama_model & model, llama_model_loader & ml
         const auto & layer = model.layers[il];
         for (const ggml_tensor * t : { layer.ffn_gate_up_exps, layer.ffn_gate_exps, layer.ffn_up_exps, layer.ffn_down_exps }) {
             if (t == nullptr || t->buffer == nullptr || t->data == nullptr || t->view_src != nullptr || t->extra != nullptr ||
+                    ggml_type_is_exl3_nt(t->type) ||
                     !ggml_backend_buffer_is_host(t->buffer) || !ggml_is_contiguous(t) || t->ne[3] != 1 || t->ne[2] <= 0) {
                 continue;
             }

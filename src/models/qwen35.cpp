@@ -2001,7 +2001,7 @@ llama_model_qwen35::graph_mtp::graph_mtp(const llm_graph_params & params)
             ggml_tensor * logits_j = build_draft_vocab_logits_chain(head_w2, head_s2, h_next_j);
             // an EXL3 head is K-major tiled and needs the suh/svh glue (build_lora_mm): a leading-rows view of it
             // is not its first rows, so it scores the full head as with LLAMA_SPEC_CHAIN_SUB=0
-            const bool sub_exl3 = ggml_exl3_bits(head_w2->type) != 0;
+            const bool sub_exl3 = ggml_exl3_bits(head_w2->type) != 0 || ggml_type_is_exl3_nt(head_w2->type);
             if (logits_j != nullptr) {
                 id_map = draft_vocab_ids;
             } else if (n_sub_env > 0 && n_sub_env < head_w2->ne[1] &&

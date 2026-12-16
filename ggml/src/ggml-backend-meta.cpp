@@ -2541,7 +2541,7 @@ static void ggml_backend_meta_buffer_exl3_op(ggml_backend_buffer_t buffer, const
     const size_t n_t = size   / row_full;
     for (const ggml_backend_meta_exl3_run & run : runs) {
         ggml_tensor * simple_tensor = ggml_backend_meta_buffer_simple_tensor(tensor, run.j);
-        const size_t row_j  = ((is_nt ? simple_tensor->ne[0] : simple_tensor->ne[1]) / 16) * tb;
+        const size_t row_j  = (simple_tensor->ne[1] / 16) * tb;
         const size_t dst    = t0 * row_j + run.dst_unit * tb;
         const size_t nbytes = run.n_units * tb;
         char * d = (char *) data + run.src_unit * tb;

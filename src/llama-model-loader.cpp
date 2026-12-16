@@ -2159,6 +2159,20 @@ static ggml_backend_buffer_type_t select_weight_buft(const llama_hparams & hpara
     return nullptr;
 }
 
+ggml_backend_dev_t llama_model_loader::mmap_buffer_device(ggml_backend_buffer_type_t buft) {
+    auto * dev = ggml_backend_buft_get_device(buft);
+    if (!dev) {
+        // Some CPU buffer types have no associated device.
+        dev = ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_CPU);
+        if (!dev) {
+            throw std::runtime_error("no CPU backend found");
+        }
+    }
+    ggml_backend_dev_props props;
+    ggml_backend_dev_get_props(dev, &props);
+    return props.caps.buffer_from_host_ptr && buft == ggml_backend_dev_buffer_type(dev) ? dev : nullptr;
+}
+
 ggml_backend_buffer_type_t llama_model_loader::lazy_read::buft() {
     auto * cpu_dev = ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_CPU);
     if (!cpu_dev) {
@@ -2244,9 +2258,10 @@ struct ggml_tensor * llama_model_loader::create_tensor(
         const buft_list_t * buft_list_layer, const LLM_TN_IMPL & tn, const std::initializer_list<int64_t> & ne, int flags) {
     // set below, before buft_for_tensor() runs
     bool is_lazy = false;
+    bool source_mapped = false;
 
     auto ctx_for_buft = [&](ggml_backend_buffer_type_t buft) -> ggml_context * {
-        const ctx_key key { buft, is_lazy };
+        const ctx_key key { buft, is_lazy, source_mapped };
 
         auto it = ctx_map.find(key);
         if (it == ctx_map.end()) {
@@ -2541,6 +2556,23 @@ struct ggml_tensor * llama_model_loader::create_tensor(
         return buft;
     };
 
+    // Explicit non-CPU -ot overrides take precedence over TENSOR_READ_LAZY so
+    // e.g. -ot per_layer_token_embd=CUDA0 places the table in VRAM without also
+    // requiring --lazy-mode off.
+    auto has_non_cpu_override = [&]() -> bool {
+        if (!tensor_buft_overrides) {
+            return false;
+        }
+        const std::string tensor_name = tn.str();
+        for (const auto * overrides = tensor_buft_overrides; overrides->pattern != nullptr; ++overrides) {
+            std::regex pattern(overrides->pattern);
+            if (std::regex_search(tensor_name, pattern)) {
+                return overrides->buft != ggml_backend_cpu_buffer_type();
+            }
+        }
+        return false;
+    };
+
     if (files.empty()) {
         if ((flags & (TENSOR_SKIP_IF_VIRTUAL | TENSOR_SKIP)) || llm_tensor_info_for(tn.tensor).op == GGML_OP_NONE) {
             return nullptr;
@@ -2624,8 +2656,24 @@ struct ggml_tensor * llama_model_loader::create_tensor(
         }
         ggml_set_name(&t_meta, tn.str().c_str());
 
+        const auto region = tensor_source && llama_mmap::SUPPORTED &&
+                (use_mmap || (flags & TENSOR_READ_LAZY)) ? tensor_source->file_region(&t_meta) : std::nullopt;
+        const bool preparable = !region && tensor_source && llama_mmap::SUPPORTED &&
+                (use_mmap || (flags & TENSOR_READ_LAZY)) && tensor_source->can_prepare_file(&t_meta);
+        const auto cpu_buft = (region || preparable) ? lazy_read::buft() : nullptr;
+        const bool backing_supported = cpu_buft && mmap_buffer_device(cpu_buft) &&
+            (!region || region->offset % std::min<size_t>(ggml_type_size(type), alignof(float)) == 0);
+        if (backing_supported && (flags & TENSOR_READ_LAZY) && !has_non_cpu_override()) {
+            is_lazy = lazy.add(tn.str(), &t_meta, nullptr);
+        }
+
         ggml_backend_buffer_type_t buft = buft_for_tensor(&t_meta);
-        GGML_ASSERT(buft != nullptr);
+        if (buft == nullptr) {
+            return nullptr;
+        }
+        // Only default CPU buffers can directly use these file bytes. Transformed
+        // tensors keep a separate allocated context even when they share a buft.
+        source_mapped = backing_supported && (use_mmap || is_lazy) && buft == cpu_buft;
         ggml_context * ctx = ctx_for_buft(buft);
         if (flags & TENSOR_DUPLICATED) {
             if (ggml_tensor * existing = ggml_get_tensor(ctx, tn.str().c_str())) {
@@ -2634,6 +2682,9 @@ struct ggml_tensor * llama_model_loader::create_tensor(
         }
         ggml_tensor * ret = ggml_dup_tensor(ctx, &t_meta);
         ggml_set_name(ret, tn.str().c_str());
+        if (source_mapped && !no_alloc) {
+            source_regions.emplace(ret, region);
+        }
         if (tensor_source != nullptr) {
             tensor_source->bind(tn.str());
             size_data  += ggml_nbytes(ret);
@@ -2787,7 +2838,7 @@ bool llama_model_loader::try_borrow_tensor(const LLM_TN_IMPL & tn, const std::in
     const auto * meta = get_tensor_meta(tn.str().c_str());
     if (no_alloc || files.empty() || !meta || !donor || !donor->buffer || !donor->data || strcmp(meta->name, donor->name) != 0 ||
             meta->type != donor->type || !ggml_are_same_shape(meta, donor) || !ggml_is_contiguous(donor) ||
-            ggml_exl3_bits(donor->type) || donor->type == GGML_TYPE_NVFP4 ||
+            ggml_exl3_bits(donor->type) || ggml_type_is_exl3_nt(donor->type) || donor->type == GGML_TYPE_NVFP4 ||
             ggml_backend_buft_get_alloc_size(ggml_backend_buffer_get_type(donor->buffer), donor) != ggml_nbytes(donor)) {
         return false;
     }
@@ -2866,13 +2917,53 @@ void llama_model_loader::done_getting_tensors(bool partial) const {
     }
 }
 
-void llama_model_loader::init_mappings(bool prefetch, llama_mlocks * mlock_mmaps, bool private_dense, bool fit_ram) {
+void llama_model_loader::init_mappings(bool prefetch, llama_mlocks * mlock_mmaps, bool private_dense, bool fit_ram,
+        llama_progress_callback progress, void * progress_data) {
 #ifndef _POSIX_MAPPED_FILES
     if (private_dense) {
         LLAMA_LOG_INFO("%s: private dense remapping unavailable on this platform; using normal model mappings\n", __func__);
         private_dense = false;
     }
 #endif
+    // Populate the same file/offset records used by GGUF, after tensor placement
+    // and the no_alloc fit pass. A source can supply raw regions or prepare
+    // canonical CPU bytes; unsupported transforms keep the allocated path.
+    if (!no_alloc && !source_regions.empty()) {
+        std::map<std::string, uint16_t> source_files;
+        for (const auto & [tensor, region] : source_regions) {
+            uint16_t idx;
+            if (!region) {
+                if (files.size() > UINT16_MAX) {
+                    throw std::runtime_error("too many mapped model files");
+                }
+                idx = uint16_t(files.size());
+                files.push_back(tensor_source->prepare_file(tensor, [&]() {
+                    if (progress && !progress(0.0f, progress_data)) {
+                        throw std::runtime_error("model load cancelled during weight preparation");
+                    }
+                }));
+            } else {
+                auto it = source_files.find(region->path);
+                if (it == source_files.end()) {
+                    if (files.size() > UINT16_MAX) {
+                        throw std::runtime_error("too many mapped model files");
+                    }
+                    const uint16_t next = uint16_t(files.size());
+                    files.emplace_back(new llama_file(region->path.c_str(), "rb"));
+                    it = source_files.emplace(region->path, next).first;
+                }
+                idx = it->second;
+            }
+            const auto [weight, inserted] = weights_map.emplace(tensor->name,
+                llama_tensor_weight(files[idx].get(), idx, region ? region->offset : 0, tensor));
+            (void) inserted;
+            for (const auto & [key, ctx] : ctx_map) {
+                if (key.lazy && ggml_get_tensor(ctx.get(), tensor->name) == tensor) {
+                    lazy.add(tensor->name, tensor, &weight->second);
+                }
+            }
+        }
+    }
     prefetch_remaining = SIZE_MAX;
     const auto fit_prefetch = [](size_t requested, void * data) noexcept -> size_t {
         auto & remaining = *static_cast<size_t *>(data);
@@ -2918,14 +3009,14 @@ void llama_model_loader::init_mappings(bool prefetch, llama_mlocks * mlock_mmaps
             llama_mmap::ranges excluded = lazy.for_file(idx);
             const bool nvme_tier = llama_moe_nvme_enabled();
             size_t total_file_expert_bytes = 0;
-            if (!nvme_tier) {
+            if (tensor_source == nullptr && !nvme_tier) {
                 for (const auto & [name, weight] : weights_map) {
                     if (llama_moe_ram_tier_is_expert_name(name.c_str())) {
                         total_file_expert_bytes += ggml_nbytes(weight.tensor);
                     }
                 }
             }
-            const bool ram_tier_skip = !nvme_tier && llama_moe_ram_tier_should_skip_prefetch(total_file_expert_bytes);
+            const bool ram_tier_skip = tensor_source == nullptr && !nvme_tier && llama_moe_ram_tier_should_skip_prefetch(total_file_expert_bytes);
             if (nvme_tier || ram_tier_skip) {
                 for (const auto & [name, weight] : weights_map) {
                     if (weight.idx == idx && (nvme_tier ? llama_moe_nvme_is_expert_name(name.c_str())
@@ -3125,7 +3216,7 @@ bool llama_model_loader::load_all_data(
     size_t dio_bounce_align = 0;
     ggml_backend_t upload_backend = [&](const char * func) -> ggml_backend_t {
         const bool direct_overlay = overlay_idx >= 0 && files.at(overlay_idx)->has_direct_io();
-        if ((use_mmap && !direct_overlay) || check_tensors) {
+        if (tensor_source || (use_mmap && !direct_overlay) || check_tensors) {
             return nullptr;
         }
         // When not using mmaped io use async uploads from pinned memory to GPU memory.
@@ -3276,6 +3367,15 @@ bool llama_model_loader::load_all_data(
     // allocated from the CPU buffer type, which uses vm_allocate on Apple platforms, so freeing it returns its pages to the OS right away
     ggml_backend_buffer_ptr read_buf;
     for (struct ggml_tensor * cur : tensors) {
+        if (tensor_source != nullptr && !source_regions.count(cur)) {
+            if (progress_callback &&
+                    !progress_callback(size_data == 0 ? 0.0f : (float) size_done / size_data, progress_callback_user_data)) {
+                return false;
+            }
+            tensor_source->load(cur);
+            size_done += ggml_nbytes(cur);
+            continue;
+        }
         const auto * weight = get_weight(ggml_get_name(cur));
         if (weight == nullptr) {
             // this can happen with split experts models
@@ -3353,7 +3453,7 @@ bool llama_model_loader::load_all_data(
                 }
             }
 
-            if (check_tensors) {
+            if (check_tensors && tensor_source == nullptr) {
                 validation_result.emplace_back(std::async(std::launch::async, [cur, data, n_size] {
                     return std::make_pair(cur, ggml_validate_row_data(cur->type, data, n_size));
                 }));
@@ -3362,6 +3462,9 @@ bool llama_model_loader::load_all_data(
             GGML_ASSERT(buf_mmap || cur->data); // either we have a buffer to allocate the tensor in, or it is already allocated
             if (buf_mmap && cur->data == nullptr) {
                 ggml_backend_tensor_alloc(buf_mmap, cur, data);
+                if (tensor_source != nullptr) {
+                    tensor_source->load(cur, true);
+                }
 
                 // locking a lazy tensor would fault all of it in, which is what lazy avoids
                 if (lmlocks && !lazy.has(cur)) {
@@ -3380,6 +3483,9 @@ bool llama_model_loader::load_all_data(
 #endif
             } else {
                 ggml_backend_tensor_set(cur, data, 0, n_size);
+                if (tensor_source != nullptr) {
+                    tensor_source->load(cur, true);
+                }
                 upload_bytes += n_size;
             }
         } else {
@@ -3388,7 +3494,9 @@ bool llama_model_loader::load_all_data(
             if (ggml_backend_buffer_is_host(cur->buffer)) {
                 file->seek(weight->offs, SEEK_SET);
                 file->read_raw(cur->data, n_size);
-                if (check_tensors) {
+                if (tensor_source != nullptr) {
+                    tensor_source->load(cur, true);
+                } else if (check_tensors) {
                     validation_result.emplace_back(std::async(std::launch::async, [cur, n_size] {
                         return std::make_pair(cur, ggml_validate_row_data(cur->type, cur->data, n_size));
                     }));

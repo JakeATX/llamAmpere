@@ -42,9 +42,17 @@ __device__ __forceinline__ half2 exl3_decode_pair_cb2(uint32_t x0, uint32_t x1) 
     x1 *= 0x83DCD12Du;
     const uint32_t sum0 = exl3::byte_sum(x0, 0x6400u);
     const uint32_t sum1 = exl3::byte_sum(x1, 0x6400u);
+#if defined(GGML_USE_HIP) || !defined(__CUDA_ARCH__) || __CUDA_ARCH__ >= 530
     const half2 k_inv  = __half2half2(__ushort_as_half(0x1eee));
     const half2 k_bias = __half2half2(__ushort_as_half(0xc931));
     return __hfma2(__halves2half2(__ushort_as_half(uint16_t(sum0)), __ushort_as_half(uint16_t(sum1))), k_inv, k_bias);
+#else
+    const float k_inv  = __half2float(__ushort_as_half(0x1eee));
+    const float k_bias = __half2float(__ushort_as_half(0xc931));
+    const float f0 = fmaf(__half2float(__ushort_as_half(uint16_t(sum0))), k_inv, k_bias);
+    const float f1 = fmaf(__half2float(__ushort_as_half(uint16_t(sum1))), k_inv, k_bias);
+    return __floats2half2_rn(f0, f1);
+#endif
 }
 
 template <int cb>
@@ -138,7 +146,7 @@ __global__ void __launch_bounds__(WK * 32) exl3_gemv_kernel(const half * __restr
 
     const uint32_t * B32 = reinterpret_cast<const uint32_t *>(B);
     const half2 * A2 = reinterpret_cast<const half2 *>(A);
-    const half2 hzero = __half2half2(__ushort_as_half(0));
+    const half2 hzero = __floats2half2_rn(0.0f, 0.0f);
 
     const int r0 = lane >> 2;
     const size_t a_row0 = size_t(r0) * (size_k / 2);

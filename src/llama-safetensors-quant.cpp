@@ -4,6 +4,7 @@
 #include "llama-safetensors-tensor.h"
 #include "llama.h"
 
+#include <algorithm>
 #include <cmath>
 #include <cstring>
 #include <limits>

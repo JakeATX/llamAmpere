@@ -1884,6 +1884,7 @@ ggml_backend_cuda_context::~ggml_backend_cuda_context() {
     ggml_cuda_prefill_glue_free(this);
     ggml_cuda_moe_prefill_var_free(this);
     ggml_cuda_q8_cache_side_free(this);
+    ggml_cuda_exl3_ctx_free(this);
     ggml_cuda_routergate_ctx_free(this);
     ggml_cuda_router_union_ctx_free(this);
     ggml_cuda_moe_distinct_stats_flush();

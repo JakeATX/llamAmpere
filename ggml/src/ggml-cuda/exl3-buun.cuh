@@ -128,3 +128,5 @@ void ggml_cuda_exl3_cache_mmv(const void * weights, ggml_type type,
 
 // Dequantize the whole tensor to F16 rows W[n][k] (row n contiguous over k); rows [n0, n1).
 void ggml_cuda_exl3_nt_reconstruct_rows(const ggml_tensor * src0, int64_t n0, int64_t n1, half * dst, cudaStream_t stream);
+
+void ggml_cuda_exl3_ctx_free(const ggml_backend_cuda_context * ctx);

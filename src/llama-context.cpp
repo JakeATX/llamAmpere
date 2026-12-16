@@ -4005,7 +4005,8 @@ void llama_context::init_draft_vocab(const char * path, int32_t n_hot, size_t * 
         } else if (ai_head && (head->ne[1] % 16 != 0 || llama_ai_slab_nbytes(head->type, head->ne[0]) == 0 ||
                 !llama_draft_compact_type_ok(ai_ct, head->ne[0]))) {
             why = "AI+ head is not whole 16-row slabs of a compact-head row length";
-        } else if (!ai_head && (ggml_get_type_traits(head->type)->to_float == nullptr || ggml_exl3_bits(head->type) != 0 ||
+        } else if (!ai_head && (ggml_get_type_traits(head->type)->to_float == nullptr ||
+                ggml_exl3_bits(head->type) != 0 || ggml_type_is_exl3_nt(head->type) ||
                 ggml_ai4_rate(head->type) != 0 || ggml_ait_rate(head->type) != 0 || llama_draft_vocab_aif_head(head->type) ||
                 (head_model->arch == LLM_ARCH_QWEN4EXP && llama_is_ai_slab_type(head->type)))) {
             why = "head type has no plain rows (EXL3 / AI+ slabs)";
@@ -4105,7 +4106,8 @@ void llama_context::init_draft_vocab(const char * path, int32_t n_hot, size_t * 
                 head_model->split_mode() == LLAMA_SPLIT_MODE_TENSOR ||
                 head_model->hadamard_rotations.count(head) || head_model->hadamard_inverses.count(head) ||
                 (cparams.output_dev != nullptr && (head_model->hadamard_rotations.count(head_model->output) || head_model->hadamard_inverses.count(head_model->output))) ||
-                ggml_exl3_bits(head->type) != 0 || ggml_ai4_rate(head->type) != 0 || ggml_ait_rate(head->type) != 0 ||
+                ggml_exl3_bits(head->type) != 0 || ggml_type_is_exl3_nt(head->type) ||
+                ggml_ai4_rate(head->type) != 0 || ggml_ait_rate(head->type) != 0 ||
                 (head_model->arch == LLM_ARCH_QWEN4EXP && llama_is_ai_slab_type(head->type)) ||
                 (!ggml_backend_buft_is_host(hb) && (hd == nullptr || ggml_backend_dev_buffer_type(hd) != hb))) {
             LLAMA_LOG_WARN("%s: DSpine draft vocabulary shortlist not applied (head %s %s), the lattice scores the full head\n",
@@ -9243,7 +9245,7 @@ int32_t llama_context::mtp_chain_vocab_limit() const {
         const char * env = std::getenv("LLAMA_SPEC_CHAIN_SUB");
         return env != nullptr ? std::atoll(env) : 32768;
     }();
-    const bool sub_exl3 = ggml_exl3_bits(head_w->type) != 0;
+    const bool sub_exl3 = ggml_exl3_bits(head_w->type) != 0 || ggml_type_is_exl3_nt(head_w->type);
     if (n_sub_env > 0 && n_sub_env < limit &&
             model.hadamard_rotations.count(head_w) == 0 && !sub_exl3) {
         limit = n_sub_env;

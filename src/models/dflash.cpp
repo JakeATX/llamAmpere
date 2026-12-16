@@ -2956,7 +2956,7 @@ llama_model_dflash::graph_inkling2::graph_inkling2(const llm_graph_params & para
     const bool target_head_direct = !has_compact && tensor_on_cuda(target->output) &&
             ggml_is_quantized(target->output->type) &&
             ggml_ai4_rate(target->output->type) == 0 && ggml_ait_rate(target->output->type) == 0 &&
-            ggml_exl3_bits(target->output->type) == 0 &&
+            ggml_exl3_bits(target->output->type) == 0 && !ggml_type_is_exl3_nt(target->output->type) &&
             !(hadamard_rotations && hadamard_rotations->count(target->output));
     const bool use_shortlist = use_shortlist_env && ids_out && use_fold_env &&
             nb <= 8 && cur_base->ne[1] >= 1 && cur_base->ne[1] <= 8 && ggml_is_contiguous(cur_base) &&
