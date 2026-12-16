@@ -238,7 +238,7 @@ static bool write_padding_zeros(std::ofstream & fout, size_t nbytes) {
 
 // Resumable checkpoint shard header (96 bytes, bound to exact input + fold + encoder config SHA-256).
 struct ShardHeader {
-    char     magic[8]; // "AMPSHD02"
+    char     magic[8]; // "AMPSHD03" (ordinary) or "AMPB2S03" (B2 hot+cold bucket pair)
     int32_t  dst_type;
     uint32_t reserved;
     int64_t  K;
@@ -261,7 +261,7 @@ static std::array<uint8_t, 32> compute_shard_config_sha256(
         bool allow_unwt,
         ggml_type dst_type) {
     amp::Sha256 s;
-    s.update_str("amp-quant-shard-v2");
+    s.update_str("amp-quant-shard-v3");
     s.update(model_sha.data(), 32);
     const uint8_t flags = (have_cal ? 1u : 0u) | (enable_fold ? 2u : 0u) | (allow_unwt ? 4u : 0u) | (enc_opts.hess_scale ? 8u : 0u) | (enc_opts.verify_cpu ? 16u : 0u);
     s.update_pod(flags);
@@ -279,6 +279,50 @@ static std::array<uint8_t, 32> compute_shard_config_sha256(
     s.update_pod(enc_opts.mm_iters);
     s.update_pod(enc_opts.refine_passes);
     s.update_pod(dst_i);
+    return s.finish();
+}
+
+static std::array<uint8_t, 32> compute_bucket_shard_config_sha256(
+        const std::array<uint8_t, 32> & model_sha,
+        bool have_cal,
+        const std::array<uint8_t, 32> & cal_meta_toc_sha,
+        bool enable_fold,
+        const std::vector<float> * col_div,
+        const std::vector<float> * row_mul,
+        const std::string & quality_str,
+        const ai4_v3_encode_opts & enc_opts,
+        bool allow_unwt,
+        ggml_type t_hot,
+        ggml_type t_cold,
+        int64_t n_hot,
+        int64_t n_cold,
+        const std::vector<uint16_t> & perm) {
+    amp::Sha256 s;
+    s.update_str("amp-quant-b2shard-v3");
+    s.update(model_sha.data(), 32);
+    const uint8_t flags = (have_cal ? 1u : 0u) | (enable_fold ? 2u : 0u) | (allow_unwt ? 4u : 0u) | (enc_opts.hess_scale ? 8u : 0u) | (enc_opts.verify_cpu ? 16u : 0u);
+    s.update_pod(flags);
+    if (have_cal) s.update(cal_meta_toc_sha.data(), 32);
+    const uint64_t cd_n = col_div ? (uint64_t) col_div->size() : 0u;
+    const uint64_t rm_n = row_mul ? (uint64_t) row_mul->size() : 0u;
+    s.update_pod(cd_n);
+    if (col_div && !col_div->empty()) s.update(col_div->data(), col_div->size() * sizeof(float));
+    s.update_pod(rm_n);
+    if (row_mul && !row_mul->empty()) s.update(row_mul->data(), row_mul->size() * sizeof(float));
+    s.update_str(quality_str);
+    const int32_t ldlq_i = (int32_t) enc_opts.ldlq_mode;
+    const int32_t th_i   = (int32_t) t_hot;
+    const int32_t tc_i   = (int32_t) t_cold;
+    s.update_pod(ldlq_i);
+    s.update_pod(enc_opts.mm_iters);
+    s.update_pod(enc_opts.refine_passes);
+    s.update_pod(th_i);
+    s.update_pod(tc_i);
+    s.update_pod(n_hot);
+    s.update_pod(n_cold);
+    const uint64_t perm_n = (uint64_t) perm.size();
+    s.update_pod(perm_n);
+    if (!perm.empty()) s.update(perm.data(), perm.size() * sizeof(uint16_t));
     return s.finish();
 }
 
@@ -326,7 +370,7 @@ static bool try_load_shard(
     ShardHeader hdr{};
     ifs.read(reinterpret_cast<char *>(&hdr), sizeof(hdr));
     if (ifs.gcount() != (std::streamsize) sizeof(hdr)) return false;
-    if (std::memcmp(hdr.magic, "AMPSHD02", 8) != 0) return false;
+    if (std::memcmp(hdr.magic, "AMPSHD03", 8) != 0) return false;
     if (hdr.dst_type != (int32_t) expected_type || hdr.K != K || hdr.M != M || hdr.E != E ||
         hdr.payload_bytes != (uint64_t) expected_bytes) {
         return false;
@@ -351,7 +395,7 @@ static bool save_shard_atomic(
         const std::array<uint8_t, 32> & cfg_sha,
         const std::vector<uint8_t> & payload) {
     ShardHeader hdr{};
-    std::memcpy(hdr.magic, "AMPSHD02", 8);
+    std::memcpy(hdr.magic, "AMPSHD03", 8);
     hdr.dst_type      = (int32_t) dst_type;
     hdr.K             = K;
     hdr.M             = M;
@@ -368,6 +412,81 @@ static bool save_shard_atomic(
     if (!ofs) return false;
     ofs.write(reinterpret_cast<const char *>(&hdr), sizeof(hdr));
     ofs.write(reinterpret_cast<const char *>(payload.data()), (std::streamsize) payload.size());
+    ofs.flush();
+    const bool ok = ofs.good();
+    ofs.close();
+    if (!ok) {
+        std::error_code ec;
+        fs::remove(tmp, ec);
+        return false;
+    }
+    return amp::atomic_replace_file(tmp, shard_path);
+}
+
+static bool try_load_bucket_shard(
+        const fs::path & shard_path,
+        ggml_type expected_hot,
+        ggml_type expected_cold,
+        int64_t K, int64_t M, int64_t E,
+        size_t expected_hot_bytes,
+        size_t expected_cold_bytes,
+        const std::array<uint8_t, 32> & expected_cfg_sha,
+        std::vector<uint8_t> & out_hot,
+        std::vector<uint8_t> & out_cold) {
+    std::ifstream ifs(shard_path, std::ios::binary);
+    if (!ifs) return false;
+    ShardHeader hdr{};
+    ifs.read(reinterpret_cast<char *>(&hdr), sizeof(hdr));
+    if (ifs.gcount() != (std::streamsize) sizeof(hdr)) return false;
+    if (std::memcmp(hdr.magic, "AMPB2S03", 8) != 0) return false;
+    const uint64_t tot_bytes = (uint64_t) expected_hot_bytes + (uint64_t) expected_cold_bytes;
+    if (hdr.dst_type != (int32_t) expected_hot || hdr.reserved != (uint32_t) expected_cold ||
+        hdr.K != K || hdr.M != M || hdr.E != E || hdr.payload_bytes != tot_bytes) {
+        return false;
+    }
+    if (std::memcmp(hdr.config_sha256, expected_cfg_sha.data(), 32) != 0) return false;
+    out_hot.resize(expected_hot_bytes);
+    out_cold.resize(expected_cold_bytes);
+    ifs.read(reinterpret_cast<char *>(out_hot.data()), (std::streamsize) expected_hot_bytes);
+    if ((size_t) ifs.gcount() != expected_hot_bytes) return false;
+    ifs.read(reinterpret_cast<char *>(out_cold.data()), (std::streamsize) expected_cold_bytes);
+    if ((size_t) ifs.gcount() != expected_cold_bytes) return false;
+    amp::Sha256 sha;
+    sha.update(out_hot.data(), out_hot.size());
+    sha.update(out_cold.data(), out_cold.size());
+    const auto got = sha.finish();
+    return std::memcmp(got.data(), hdr.payload_sha256, 32) == 0;
+}
+
+static bool save_bucket_shard_atomic(
+        const fs::path & shard_path,
+        ggml_type t_hot,
+        ggml_type t_cold,
+        int64_t K, int64_t M, int64_t E,
+        const std::array<uint8_t, 32> & cfg_sha,
+        const std::vector<uint8_t> & hot_payload,
+        const std::vector<uint8_t> & cold_payload) {
+    ShardHeader hdr{};
+    std::memcpy(hdr.magic, "AMPB2S03", 8);
+    hdr.dst_type      = (int32_t) t_hot;
+    hdr.reserved      = (uint32_t) t_cold;
+    hdr.K             = K;
+    hdr.M             = M;
+    hdr.E             = E;
+    hdr.payload_bytes = (uint64_t) hot_payload.size() + (uint64_t) cold_payload.size();
+    std::memcpy(hdr.config_sha256, cfg_sha.data(), 32);
+    amp::Sha256 sha;
+    sha.update(hot_payload.data(), hot_payload.size());
+    sha.update(cold_payload.data(), cold_payload.size());
+    const auto psha = sha.finish();
+    std::memcpy(hdr.payload_sha256, psha.data(), 32);
+
+    const fs::path tmp = amp::make_unique_tmp_path(shard_path);
+    std::ofstream ofs(tmp, std::ios::binary | std::ios::trunc);
+    if (!ofs) return false;
+    ofs.write(reinterpret_cast<const char *>(&hdr), sizeof(hdr));
+    ofs.write(reinterpret_cast<const char *>(hot_payload.data()), (std::streamsize) hot_payload.size());
+    ofs.write(reinterpret_cast<const char *>(cold_payload.data()), (std::streamsize) cold_payload.size());
     ofs.flush();
     const bool ok = ofs.good();
     ofs.close();
@@ -596,6 +715,9 @@ int main(int argc, char ** argv) {
     int32_t     n_threads   = 0;
     bool        cpu_only    = false;
     bool        verbose     = false;
+    double      moe_bucket_split = 0.0; // [B2] >0 in (0,1): static 2-bucket hot/cold split fraction
+    std::string moe_bucket_hot_str;
+    std::string moe_bucket_cold_str;
 
     for (int i = 1; i < argc; ++i) {
         const std::string a = argv[i];
@@ -638,6 +760,17 @@ int main(int argc, char ** argv) {
         else if ((a == "-t" || a == "--threads") && i + 1 < argc)   n_threads   = std::atoi(argv[++i]);
         else if (a == "--cpu-only")                                 cpu_only    = true;
         else if (a == "-v" || a == "--verbose")                     verbose     = true;
+        else if (a == "--moe-bucket-split" && i + 1 < argc) {
+            const char * arg = argv[++i];
+            char * end = nullptr;
+            moe_bucket_split = std::strtod(arg, &end);
+            if (!end || end == arg || *end != '\0' || !std::isfinite(moe_bucket_split)) {
+                fprintf(stderr, "ERROR: invalid --moe-bucket-split value '%s'\n", arg);
+                return 2;
+            }
+        }
+        else if (a == "--moe-bucket-hot-type" && i + 1 < argc)      moe_bucket_hot_str = argv[++i];
+        else if (a == "--moe-bucket-cold-type" && i + 1 < argc)     moe_bucket_cold_str = argv[++i];
         else {
             fprintf(stderr, "ERROR: unknown argument '%s'\n", a.c_str());
             print_usage(argv[0]);
@@ -673,6 +806,30 @@ int main(int argc, char ** argv) {
     if (embd_fmt != "q8_0" && embd_fmt != "keep") {
         fprintf(stderr, "ERROR: --embd-fmt must be 'q8_0' or 'keep' (got '%s')\n", embd_fmt.c_str());
         return 2;
+    }
+    if (moe_bucket_split != 0.0 && (!std::isfinite(moe_bucket_split) || moe_bucket_split <= 0.0 || moe_bucket_split >= 1.0)) {
+        fprintf(stderr, "ERROR: --moe-bucket-split must be 0 or strictly inside (0, 1) (got %g)\n", moe_bucket_split);
+        return 2;
+    }
+    if (moe_bucket_split > 0.0 && worker_n > 0) {
+        fprintf(stderr, "ERROR: --moe-bucket-split cannot be combined with AMP_WORKER parallel worker sharding\n");
+        return 2;
+    }
+    ggml_type moe_bucket_hot_override  = GGML_TYPE_COUNT;
+    ggml_type moe_bucket_cold_override = GGML_TYPE_COUNT;
+    if (!moe_bucket_hot_str.empty()) {
+        moe_bucket_hot_override = ai4_v3_parse_type(moe_bucket_hot_str.c_str());
+        if (moe_bucket_hot_override == GGML_TYPE_COUNT) {
+            fprintf(stderr, "ERROR: unknown --moe-bucket-hot-type '%s'\n", moe_bucket_hot_str.c_str());
+            return 2;
+        }
+    }
+    if (!moe_bucket_cold_str.empty()) {
+        moe_bucket_cold_override = ai4_v3_parse_type(moe_bucket_cold_str.c_str());
+        if (moe_bucket_cold_override == GGML_TYPE_COUNT) {
+            fprintf(stderr, "ERROR: unknown --moe-bucket-cold-type '%s'\n", moe_bucket_cold_str.c_str());
+            return 2;
+        }
     }
 
     // 1. Fingerprint input GGUF and open GGUF header metadata.
@@ -714,6 +871,12 @@ int main(int argc, char ** argv) {
         if (kid >= 0 && gguf_get_kv_type(gf_in, kid) == GGUF_TYPE_STRING) {
             arch = gguf_get_val_str(gf_in, kid);
         }
+    }
+    if (moe_bucket_split > 0.0 && arch != "qwen4exp" && arch != "deepseek41") {
+        fprintf(stderr, "ERROR: --moe-bucket-split is currently supported only for architectures with static 2-bucket runtime loaders (qwen4exp, deepseek41); got '%s'\n",
+                arch.c_str());
+        cleanup_in();
+        return 2;
     }
     // Blocker #3: Derive exact hybrid/GDN, per-layer head_count_kv, SWA, and MLA KV profile from GGUF metadata!
     const amp::AmpKvCacheProfile kv_prof = amp::amp_inspect_gguf_kv_profile(gf_in, target_ctx);
@@ -912,19 +1075,287 @@ int main(int argc, char ** argv) {
         return 2;
     }
 
+    // [B2] Plan optional static 2-bucket hot/cold expert split BEFORE --dry-run and budget enforcement.
+    struct BucketTensorMeta {
+        int32_t     layer_idx = -1;
+        std::string hot_name;
+        std::string cold_name;
+        std::string perm_name;
+        ggml_type   t_hot     = GGML_TYPE_COUNT;
+        ggml_type   t_cold    = GGML_TYPE_COUNT;
+        bool        emit_perm = false;
+    };
+    std::unordered_map<int32_t, amp::AmpMoeBucketPlan> bucket_plans_by_layer;
+    std::unordered_map<std::string, BucketTensorMeta>  bucket_meta_by_tensor;
+    size_t n_extra_bucket_tensors = 0;
+
+    uint64_t final_total_bytes        = alloc.total_bytes;
+    uint64_t final_alloc_bytes        = alloc.alloc_bytes;
+    uint64_t split_vram_overhead_bytes = 0;
+    auto     final_format_counts      = alloc.format_counts;
+    double   final_effective_bpw      = alloc.effective_bpw;
+
+    if (moe_bucket_split > 0.0) {
+        auto step_up_type = [](ggml_type t) -> ggml_type {
+            switch (t) {
+                case GGML_TYPE_AIT2_U2_512:  return GGML_TYPE_AIT3_U2_512;
+                case GGML_TYPE_AIT2_U:       return GGML_TYPE_AIT3_U;
+                case GGML_TYPE_AIF25_V3:     return GGML_TYPE_AIT3_U2_512;
+                case GGML_TYPE_AIF25_V3_128: return GGML_TYPE_AIT3_U;
+                case GGML_TYPE_AIT3_U2_512:  return GGML_TYPE_AIT4_U2_512;
+                case GGML_TYPE_AIT3_U:       return GGML_TYPE_AIT4_U;
+                case GGML_TYPE_AIT4_U2_512:  return GGML_TYPE_AIT5_U;
+                case GGML_TYPE_AIT4_U:       return GGML_TYPE_AIT5_U;
+                default:                     return t;
+            }
+        };
+        auto step_down_type = [](ggml_type t) -> ggml_type {
+            switch (t) {
+                case GGML_TYPE_AIT5_U:       return GGML_TYPE_AIT4_U2_512;
+                case GGML_TYPE_AIT4_U2_512:  return GGML_TYPE_AIT3_U2_512;
+                case GGML_TYPE_AIT4_U:       return GGML_TYPE_AIT3_U;
+                case GGML_TYPE_AIT3_U2_512:  return GGML_TYPE_AIF25_V3;
+                case GGML_TYPE_AIT3_U:       return GGML_TYPE_AIF25_V3;
+                case GGML_TYPE_AIF25_V3:     return GGML_TYPE_AIT2_U2_512;
+                case GGML_TYPE_AIF25_V3_128: return GGML_TYPE_AIT2_U;
+                default:                     return t;
+            }
+        };
+        // Complete FFN layout preflight per MoE layer before accepting any B2 split plan.
+        struct LayerFfnPreflight {
+            int64_t n_exp    = -1;
+            int64_t k_in     = -1;
+            int64_t m_ffn    = -1;
+            int     n_gate   = 0;
+            int     n_up     = 0;
+            int     n_gu     = 0;
+            int     n_down   = 0;
+        };
+        std::unordered_map<int32_t, LayerFfnPreflight> layer_preflight;
+        std::unordered_map<int32_t, int64_t> layer_n_exp;
+        std::unordered_map<int32_t, std::vector<double>> layer_scores;
+        for (const auto & info : alloc_inputs) {
+            if (!info.is_moe_3d || info.layer_idx < 0 || info.ne[2] < 2) continue;
+            std::string hn, cn, pn;
+            if (!amp::amp_bucket_split_tensor_names(info.name, hn, cn, pn)) continue;
+            auto & pf = layer_preflight[info.layer_idx];
+            if (pf.n_exp < 0) {
+                pf.n_exp = info.ne[2];
+                layer_n_exp[info.layer_idx] = info.ne[2];
+            } else if (pf.n_exp != info.ne[2]) {
+                fprintf(stderr, "ERROR: B2 preflight failed on layer %d: mismatched expert counts (%lld vs %lld on '%s')\n",
+                        info.layer_idx, (long long) pf.n_exp, (long long) info.ne[2], info.name.c_str());
+                cleanup_in();
+                return 2;
+            }
+            if (info.name.find(".ffn_gate_up_exps.weight") != std::string::npos) {
+                ++pf.n_gu;
+                if ((info.ne[1] % 2) != 0) {
+                    fprintf(stderr, "ERROR: B2 preflight failed on layer %d: merged gate_up '%s' has odd M=%lld\n",
+                            info.layer_idx, info.name.c_str(), (long long) info.ne[1]);
+                    cleanup_in();
+                    return 2;
+                }
+                pf.k_in  = info.ne[0];
+                pf.m_ffn = info.ne[1] / 2;
+            } else if (info.name.find(".ffn_gate_exps.weight") != std::string::npos) {
+                ++pf.n_gate;
+                if (pf.k_in >= 0 && (pf.k_in != info.ne[0] || pf.m_ffn != info.ne[1])) {
+                    fprintf(stderr, "ERROR: B2 preflight failed on layer %d: gate/up shape mismatch on '%s'\n",
+                            info.layer_idx, info.name.c_str());
+                    cleanup_in();
+                    return 2;
+                }
+                pf.k_in  = info.ne[0];
+                pf.m_ffn = info.ne[1];
+            } else if (info.name.find(".ffn_up_exps.weight") != std::string::npos) {
+                ++pf.n_up;
+                if (pf.k_in >= 0 && (pf.k_in != info.ne[0] || pf.m_ffn != info.ne[1])) {
+                    fprintf(stderr, "ERROR: B2 preflight failed on layer %d: gate/up shape mismatch on '%s'\n",
+                            info.layer_idx, info.name.c_str());
+                    cleanup_in();
+                    return 2;
+                }
+                pf.k_in  = info.ne[0];
+                pf.m_ffn = info.ne[1];
+            } else if (info.name.find(".ffn_down_exps.weight") != std::string::npos) {
+                ++pf.n_down;
+            } else {
+                fprintf(stderr, "ERROR: B2 preflight failed on layer %d: unsupported routed expert tensor '%s'\n",
+                        info.layer_idx, info.name.c_str());
+                cleanup_in();
+                return 2;
+            }
+            // Scan all split tensors in the layer until per-expert counts are found (down_exps may follow gate_exps).
+            if (have_cal && layer_scores.count(info.layer_idx) == 0) {
+                const uint32_t gid = cal_reader.find_group_for_tensor(info.name);
+                if (gid != UINT32_MAX) {
+                    amp::AmpHessGroupData hg;
+                    if (cal_reader.load_hess_group(gid, hg) && hg.n_experts == info.ne[2] &&
+                        (int64_t) hg.expert_counts.size() == info.ne[2]) {
+                        std::vector<double> sc((size_t) info.ne[2], 0.0);
+                        for (int64_t e = 0; e < info.ne[2]; ++e) {
+                            sc[(size_t) e] = (double) hg.expert_counts[(size_t) e];
+                        }
+                        layer_scores[info.layer_idx] = std::move(sc);
+                    }
+                }
+            }
+        }
+        for (const auto & kv : layer_preflight) {
+            const auto & pf = kv.second;
+            const bool sep_ok = (pf.n_gate == 1 && pf.n_up == 1 && pf.n_gu == 0 && pf.n_down == 1);
+            const bool mrg_ok = (pf.n_gate == 0 && pf.n_up == 0 && pf.n_gu == 1 && pf.n_down == 1);
+            if (!sep_ok && !mrg_ok) {
+                fprintf(stderr, "ERROR: B2 preflight failed on layer %d: incomplete/ambiguous FFN layout (gate=%d up=%d gate_up=%d down=%d)\n",
+                        kv.first, pf.n_gate, pf.n_up, pf.n_gu, pf.n_down);
+                cleanup_in();
+                return 2;
+            }
+        }
+        const size_t align_est = gguf_get_alignment(gf_in);
+        std::set<int32_t> perm_emitted;
+        std::set<std::string> emitted_names;
+        int64_t alloc_bytes_delta = 0;
+        int64_t total_bytes_delta = 0;
+        for (const auto & info : alloc_inputs) {
+            if (!info.is_moe_3d || info.layer_idx < 0 || info.ne[2] < 2) {
+                if (!emitted_names.insert(info.name).second) {
+                    fprintf(stderr, "ERROR: duplicate output tensor name '%s'\n", info.name.c_str());
+                    cleanup_in();
+                    return 2;
+                }
+                continue;
+            }
+            std::string hn, cn, pn;
+            if (!amp::amp_bucket_split_tensor_names(info.name, hn, cn, pn)) {
+                if (!emitted_names.insert(info.name).second) {
+                    fprintf(stderr, "ERROR: duplicate output tensor name '%s'\n", info.name.c_str());
+                    cleanup_in();
+                    return 2;
+                }
+                continue;
+            }
+            if (bucket_plans_by_layer.count(info.layer_idx) == 0) {
+                amp::AmpMoeBucketPlan bp;
+                std::string berr;
+                const std::vector<double> empty_scores;
+                const auto & sc = layer_scores.count(info.layer_idx) ? layer_scores[info.layer_idx] : empty_scores;
+                if (!amp::amp_plan_moe_2bucket_split(info.layer_idx, info.ne[2], sc, moe_bucket_split,
+                                                     GGML_TYPE_COUNT, GGML_TYPE_COUNT, bp, &berr)) {
+                    fprintf(stderr, "ERROR: B2 bucket plan failed on layer %d: %s\n", info.layer_idx, berr.c_str());
+                    cleanup_in();
+                    return 2;
+                }
+                bucket_plans_by_layer[info.layer_idx] = std::move(bp);
+            }
+            const auto & bp = bucket_plans_by_layer[info.layer_idx];
+            const ggml_type base_dt = alloc.target_types.at(info.name);
+            const ggml_type req_hot  = (moe_bucket_hot_override  != GGML_TYPE_COUNT) ? moe_bucket_hot_override  : step_up_type(base_dt);
+            const ggml_type req_cold = (moe_bucket_cold_override != GGML_TYPE_COUNT) ? moe_bucket_cold_override : step_down_type(base_dt);
+            BucketTensorMeta bm;
+            bm.layer_idx = info.layer_idx;
+            bm.hot_name  = hn;
+            bm.cold_name = cn;
+            bm.perm_name = pn;
+            // Resolve against original full 3D expert count info.ne[2] so n_hot/n_cold == 1 still preserves 3D MoE semantics.
+            bm.t_hot     = amp::amp_resolve_compatible_type(req_hot,  info.ne[0], info.ne[1], info.ne[2], info.src_type);
+            bm.t_cold    = amp::amp_resolve_compatible_type(req_cold, info.ne[0], info.ne[1], info.ne[2], info.src_type);
+            bm.emit_perm = perm_emitted.insert(info.layer_idx).second;
+            if (!emitted_names.insert(bm.hot_name).second ||
+                !emitted_names.insert(bm.cold_name).second ||
+                (bm.emit_perm && !emitted_names.insert(bm.perm_name).second)) {
+                fprintf(stderr, "ERROR: B2 duplicate emitted tensor name for '%s'\n", info.name.c_str());
+                cleanup_in();
+                return 2;
+            }
+
+            const uint64_t orig_b = (uint64_t) amp::amp_exact_tensor_nbytes(base_dt, info.ne[0], info.ne[1], info.ne[2]);
+            const uint64_t hot_b  = (uint64_t) amp::amp_exact_tensor_nbytes(bm.t_hot,  info.ne[0], info.ne[1], bp.n_hot);
+            const uint64_t cold_b = (uint64_t) amp::amp_exact_tensor_nbytes(bm.t_cold, info.ne[0], info.ne[1], bp.n_cold);
+            const uint64_t perm_b = bm.emit_perm ? (uint64_t) GGML_PAD((size_t) bp.n_expert * sizeof(uint16_t), align_est) : 0u;
+            const uint64_t orig_padded  = (uint64_t) GGML_PAD(orig_b, align_est);
+            const uint64_t split_padded = (uint64_t) GGML_PAD(hot_b, align_est) + (uint64_t) GGML_PAD(cold_b, align_est) + perm_b;
+            total_bytes_delta += (int64_t) split_padded - (int64_t) orig_padded;
+            alloc_bytes_delta += (int64_t) (hot_b + cold_b + perm_b) - (int64_t) orig_b;
+            if (bm.emit_perm) {
+                // Runtime expands each I16 perm[E] into two F32 lookup maps (hot_map + cold_map) on device.
+                split_vram_overhead_bytes += (uint64_t) bp.n_expert * 2u * sizeof(float);
+            }
+            const std::string base_name = ggml_type_name(base_dt);
+            auto fit = final_format_counts.find(base_name);
+            if (fit != final_format_counts.end() && fit->second > 0) {
+                if (--fit->second == 0) final_format_counts.erase(fit);
+            }
+            final_format_counts[ggml_type_name(bm.t_hot)]  += 1u;
+            final_format_counts[ggml_type_name(bm.t_cold)] += 1u;
+
+            n_extra_bucket_tensors += 2 + (bm.emit_perm ? 1 : 0);
+            bucket_meta_by_tensor[info.name] = std::move(bm);
+        }
+        if (n_extra_bucket_tensors > 0) {
+            final_total_bytes = (uint64_t) std::max<int64_t>(0, (int64_t) final_total_bytes + total_bytes_delta);
+            final_alloc_bytes = (uint64_t) std::max<int64_t>(0, (int64_t) final_alloc_bytes + alloc_bytes_delta);
+            const double alloc_params = (alloc.effective_bpw > 0.0)
+                ? (8.0 * (double) alloc.alloc_bytes / alloc.effective_bpw) : 0.0;
+            if (alloc_params > 0.0) {
+                final_effective_bpw = 8.0 * (double) final_alloc_bytes / alloc_params;
+            }
+        }
+    }
+
     printf("[llama-amp-quantize] Plan for arch='%s' (%lld tensors): effective=%.3f bpw | total=%.2f GiB (budget=%.2f GiB)\n",
-           arch.c_str(), (long long) n_in, alloc.effective_bpw,
-           (double) alloc.total_bytes / (1024.0 * 1024.0 * 1024.0),
+           arch.c_str(), (long long) n_in, final_effective_bpw,
+           (double) final_total_bytes / (1024.0 * 1024.0 * 1024.0),
            (double) alloc.budget_bytes / (1024.0 * 1024.0 * 1024.0));
+    if (!bucket_plans_by_layer.empty()) {
+        printf("[llama-amp-quantize] [B2] Static 2-bucket split active on %zu MoE layers (hot_frac=%.2f, +%llu B runtime maps)\n",
+               bucket_plans_by_layer.size(), moe_bucket_split, (unsigned long long) split_vram_overhead_bytes);
+    }
     printf("[llama-amp-quantize] Format mix:");
-    for (const auto & kv : alloc.format_counts) {
+    for (const auto & kv : final_format_counts) {
         printf(" %s=%u", kv.first.c_str(), kv.second);
     }
     printf("\n");
 
+    if (!bucket_plans_by_layer.empty() && alloc.budget_bytes > 0) {
+        const uint64_t total_with_maps = final_total_bytes + split_vram_overhead_bytes;
+        // Preserve the same 16 MiB GGUF header allowance reserved by amp_allocate_mixed_precision() under --target-vram.
+        const uint64_t hdr_headroom = (vram_mib > 0) ? (16ULL * 1024ULL * 1024ULL) : 0ULL;
+        const uint64_t usable_budget = (alloc.budget_bytes > hdr_headroom) ? (alloc.budget_bytes - hdr_headroom) : 0ULL;
+        if (vram_mib > 0 && total_with_maps > usable_budget) {
+            fprintf(stderr, "ERROR: B2 bucket split total (%.2f GiB including runtime maps) exceeds usable VRAM weight budget (%.2f GiB after 16 MiB header reserve); adjust --moe-bucket-split or bucket types\n",
+                    (double) total_with_maps / (1024.0 * 1024.0 * 1024.0),
+                    (double) usable_budget / (1024.0 * 1024.0 * 1024.0));
+            cleanup_in();
+            return 2;
+        }
+        if (vram_mib == 0 && total_with_maps > alloc.budget_bytes) {
+            fprintf(stderr, "WARNING: B2 bucket split total (%.2f GiB, %.3f bpw) exceeds target budget (%.2f GiB, %.3f bpw); adjust --moe-bucket-split or bucket types if strict size is required\n",
+                    (double) total_with_maps / (1024.0 * 1024.0 * 1024.0), final_effective_bpw,
+                    (double) alloc.budget_bytes / (1024.0 * 1024.0 * 1024.0), target_bpw);
+        }
+    }
+
     if (dry_run) {
         if (verbose) {
             for (const auto & info : alloc_inputs) {
+                auto bit = bucket_meta_by_tensor.find(info.name);
+                if (bit != bucket_meta_by_tensor.end()) {
+                    const auto & bm = bit->second;
+                    const auto & bp = bucket_plans_by_layer.at(bm.layer_idx);
+                    printf("  %-44s [%5lld x %5lld x %3lld] %-6s -> %-11s (hot)\n",
+                           bm.hot_name.c_str(), (long long) info.ne[0], (long long) info.ne[1], (long long) bp.n_hot,
+                           ggml_type_name(info.src_type), ggml_type_name(bm.t_hot));
+                    printf("  %-44s [%5lld x %5lld x %3lld] %-6s -> %-11s (cold)\n",
+                           bm.cold_name.c_str(), (long long) info.ne[0], (long long) info.ne[1], (long long) bp.n_cold,
+                           ggml_type_name(info.src_type), ggml_type_name(bm.t_cold));
+                    if (bm.emit_perm) {
+                        printf("  %-44s [%5lld]               %-6s -> %-11s (perm)\n",
+                               bm.perm_name.c_str(), (long long) bp.n_expert, "I16", "I16");
+                    }
+                    continue;
+                }
                 const ggml_type dt = alloc.target_types.at(info.name);
                 if (dt != info.src_type) {
                     printf("  %-44s [%5lld x %5lld x %3lld] %-6s -> %-11s\n",
@@ -969,18 +1400,50 @@ int main(int argc, char ** argv) {
     std::set<int> used_ait_types;
     std::unordered_map<ggml_type, uint64_t> bytes_by_type;
 
+    // Allocate metadata-only ggml context for B2 emitted tensors if any.
+    struct ggml_context * ggml_bucket_meta = nullptr;
+    if (n_extra_bucket_tensors > 0) {
+        struct ggml_init_params bmp = { (n_extra_bucket_tensors + 8) * ggml_tensor_overhead(), nullptr, true };
+        ggml_bucket_meta = ggml_init(bmp);
+    }
+
+    auto note_ait_type = [&](ggml_type dt, int64_t K, int64_t M, int64_t E) {
+        if ((int) dt >= 110 && (int) dt <= 117) {
+            any_ait_110_117 = true;
+            used_ait_types.insert((int) dt);
+        }
+        bytes_by_type[dt] += (uint64_t) amp::amp_exact_tensor_nbytes(dt, K, M, E);
+    };
+
     for (const auto & info : alloc_inputs) {
         const ggml_tensor * t = ggml_get_tensor(ggml_in, info.name.c_str());
+        auto bit = bucket_meta_by_tensor.find(info.name);
+        if (bit != bucket_meta_by_tensor.end()) {
+            const auto & bm = bit->second;
+            const auto & bp = bucket_plans_by_layer.at(bm.layer_idx);
+            ggml_tensor * th = ggml_new_tensor_3d(ggml_bucket_meta, bm.t_hot,  t->ne[0], t->ne[1], bp.n_hot);
+            ggml_set_name(th, bm.hot_name.c_str());
+            gguf_add_tensor(gf_out, th);
+            note_ait_type(bm.t_hot, t->ne[0], t->ne[1], bp.n_hot);
+
+            ggml_tensor * tc = ggml_new_tensor_3d(ggml_bucket_meta, bm.t_cold, t->ne[0], t->ne[1], bp.n_cold);
+            ggml_set_name(tc, bm.cold_name.c_str());
+            gguf_add_tensor(gf_out, tc);
+            note_ait_type(bm.t_cold, t->ne[0], t->ne[1], bp.n_cold);
+
+            if (bm.emit_perm) {
+                ggml_tensor * tp = ggml_new_tensor_1d(ggml_bucket_meta, GGML_TYPE_I16, bp.n_expert);
+                ggml_set_name(tp, bm.perm_name.c_str());
+                gguf_add_tensor(gf_out, tp);
+            }
+            continue;
+        }
         const ggml_type dt = alloc.target_types.at(info.name);
         gguf_add_tensor(gf_out, t);
         if (dt != t->type) {
             gguf_set_tensor_type(gf_out, info.name.c_str(), dt);
         }
-        if ((int) dt >= 110 && (int) dt <= 117) {
-            any_ait_110_117 = true;
-            used_ait_types.insert((int) dt);
-        }
-        bytes_by_type[dt] += (uint64_t) amp::amp_exact_tensor_nbytes(dt, t->ne[0], std::max<int64_t>(1, t->ne[1]), std::max<int64_t>(1, t->ne[2]));
+        note_ait_type(dt, t->ne[0], std::max<int64_t>(1, t->ne[1]), std::max<int64_t>(1, t->ne[2]));
     }
 
     if (any_ait_110_117) {
@@ -1023,7 +1486,8 @@ int main(int argc, char ** argv) {
     }
     if (!fin || (worker_n == 0 && !fout)) {
         fprintf(stderr, "ERROR: cannot open '%s' / '%s'\n", model_path.c_str(), tmp_out_path.c_str());
-        gguf_free(gf_out);
+        if (ggml_bucket_meta) ggml_free(ggml_bucket_meta);
+    gguf_free(gf_out);
         cleanup_in();
         return 2;
     }
@@ -1033,7 +1497,8 @@ int main(int argc, char ** argv) {
         fout.close();
         std::error_code ec;
         fs::remove(tmp_out_path, ec);
-        gguf_free(gf_out);
+        if (ggml_bucket_meta) ggml_free(ggml_bucket_meta);
+    gguf_free(gf_out);
         cleanup_in();
         return 3;
     };
@@ -1062,6 +1527,118 @@ int main(int argc, char ** argv) {
     // Cache last loaded Hessian group in memory (reused seamlessly by shared-input siblings e.g. q/k/v or gate/up!)
     uint32_t cached_gid = UINT32_MAX;
     amp::AmpHessGroupData cached_hess;
+    uint64_t n_slices_full_h = 0, n_slices_diag_h = 0, n_slices_unwt = 0;
+
+    auto load_group_hess = [&](const std::string & tname, int64_t K_dim, bool require_v3_hess,
+                               bool & has_group_h_out, std::string & err_out) -> bool {
+        has_group_h_out = false;
+        const uint32_t gid = have_cal ? cal_reader.find_group_for_tensor(tname) : UINT32_MAX;
+        if (gid != UINT32_MAX) {
+            if (gid != cached_gid) {
+                std::string herr;
+                if (!cal_reader.load_hess_group(gid, cached_hess, &herr)) {
+                    err_out = "failed loading Hessian group for " + tname + ": " + herr;
+                    return false;
+                }
+                cached_gid = gid;
+            }
+            has_group_h_out = (cached_hess.K == K_dim);
+        }
+        if (require_v3_hess && have_cal && !has_group_h_out && !allow_unwt) {
+            err_out = "missing Hessian in .ampcal for '" + tname +
+                      "' (refusing silent unweighted fallback; pass --allow-unweighted to override)";
+            return false;
+        }
+        return true;
+    };
+
+    auto prepare_slice = [&](const amp::AmpAllocTensorInfo & sinfo,
+                             const ggml_tensor * st,
+                             const uint8_t * raw_slice_ptr,
+                             int64_t e,
+                             int64_t E_total,
+                             int64_t M_dim,
+                             int64_t K_dim,
+                             bool slice_is_v3,
+                             bool has_group_h,
+                             bool has_col_div_f,
+                             bool has_row_mul_f,
+                             std::vector<float> & W_out,
+                             std::vector<double> & H_full_out,
+                             std::vector<double> & h_diag_out,
+                             std::string & err_out) -> bool {
+        if (!convert_raw_slice_to_f32(st->type, raw_slice_ptr, M_dim, K_dim, W_out)) {
+            err_out = "dequant to FP32 failed on " + sinfo.name;
+            return false;
+        }
+        H_full_out.clear();
+        h_diag_out.clear();
+        if (has_group_h) {
+            // Always check reconstruct_slice_hess return value; never use partially zeroed H.
+            const bool h_ok = amp::AmpCalReader::reconstruct_slice_hess(
+                cached_hess, (E_total > 1 ? e : -1), H_full_out, h_diag_out);
+            if (!h_ok) {
+                H_full_out.clear();
+                h_diag_out.clear();
+                // Try valid, positive-energy finite diagonal-only recovery ONLY if exact expert slice is in bounds and observed;
+                // never fall back silently to expert 0 or all-zero diagonal.
+                const bool diag_e_valid = (E_total > 1) ? (e >= 0 && e < cached_hess.n_experts) : (cached_hess.n_experts >= 1);
+                const int64_t diag_e = (E_total > 1) ? e : 0;
+                const bool obs_ok = cached_hess.expert_counts.empty() ||
+                                    (diag_e_valid && (size_t) diag_e < cached_hess.expert_counts.size() && cached_hess.expert_counts[(size_t) diag_e] > 0);
+                if (diag_e_valid && obs_ok && (size_t) (diag_e + 1) * (size_t) K_dim <= cached_hess.diag_f64.size()) {
+                    bool all_fin = true;
+                    double diag_sum = 0.0;
+                    h_diag_out.resize((size_t) K_dim);
+                    for (int64_t c = 0; c < K_dim; ++c) {
+                        const double v = cached_hess.diag_f64[(size_t) diag_e * (size_t) K_dim + (size_t) c];
+                        if (!std::isfinite(v) || v < 0.0) { all_fin = false; break; }
+                        h_diag_out[(size_t) c] = v;
+                        diag_sum += v;
+                    }
+                    if (!all_fin || !std::isfinite(diag_sum) || !(diag_sum > 0.0)) h_diag_out.clear();
+                }
+                if (!h_diag_out.empty()) {
+                    fprintf(stderr, "WARNING: non-finite full Hessian on '%s' slice %lld; falling back to diagonal-only\n",
+                            sinfo.name.c_str(), (long long) e);
+                } else if (slice_is_v3 && !allow_unwt) {
+                    err_out = "missing/zero-energy/corrupt Hessian on '" + sinfo.name + "' slice " + std::to_string(e) +
+                              " (refusing silent unweighted fallback; pass --allow-unweighted to override)";
+                    return false;
+                }
+            }
+        }
+        if (!H_full_out.empty())      ++n_slices_full_h;
+        else if (!h_diag_out.empty()) ++n_slices_diag_h;
+        else                          ++n_slices_unwt;
+
+        // Apply on-the-fly in-memory algebraic folds (updates W_slice AND H_full/h_diag consistently!)
+        if (has_col_div_f || has_row_mul_f) {
+            amp::amp_apply_fold_to_slice(
+                fold_plan, sinfo.name, (E_total > 1 ? e : -1), M_dim, K_dim,
+                W_out.data(),
+                H_full_out.empty() ? nullptr : H_full_out.data(),
+                h_diag_out.empty() ? nullptr : h_diag_out.data());
+        }
+        return true;
+    };
+
+    auto build_damp_ladder = [](bool has_any_h, const std::vector<double> & h_diag, int64_t K_dim) -> std::vector<double> {
+        if (!has_any_h) return { -1.0 };
+        double init_d = 0.05;
+        if (!h_diag.empty()) {
+            std::vector<double> pos;
+            pos.reserve((size_t) K_dim);
+            for (double v : h_diag) if (std::isfinite(v) && v > 0.0) pos.push_back(v);
+            if (!pos.empty()) {
+                std::nth_element(pos.begin(), pos.begin() + pos.size() / 2, pos.end());
+                const double med = pos[pos.size() / 2];
+                const double mx  = *std::max_element(pos.begin(), pos.end());
+                if (med > 0.0 && (mx / med) <= 500.0) init_d = 0.025;
+            }
+        }
+        return { init_d, 0.10, 0.25 };
+    };
 
     std::signal(SIGINT, on_stop_signal);
     std::signal(SIGTERM, on_stop_signal);
@@ -1070,7 +1647,8 @@ int main(int argc, char ** argv) {
             fout.close();
             std::error_code ec;
             fs::remove(tmp_out_path, ec);
-            gguf_free(gf_out);
+            if (ggml_bucket_meta) ggml_free(ggml_bucket_meta);
+    gguf_free(gf_out);
             cleanup_in();
             printf("[llama-amp-quantize] stop requested: finished '%s', %u shards saved, resume with the same command\n",
                    last_encoded.empty() ? "-" : last_encoded.c_str(), n_shards_saved);
@@ -1100,8 +1678,9 @@ int main(int argc, char ** argv) {
             }
         }
 
-        // Fast path: untouched tensor copied verbatim byte-for-byte
-        if (dst_type == t->type && !has_norm_ov && !has_col_div && !has_row_mul) {
+        // Fast path: untouched non-split tensor copied verbatim byte-for-byte
+        if (dst_type == t->type && !has_norm_ov && !has_col_div && !has_row_mul &&
+            bucket_meta_by_tensor.count(info.name) == 0) {
             raw_in.resize(raw_bytes);
             fin.seekg((std::streamoff) in_off, std::ios::beg);
             fin.read(reinterpret_cast<char *>(raw_in.data()), (std::streamsize) raw_bytes);
@@ -1134,6 +1713,159 @@ int main(int argc, char ** argv) {
             fout.write(reinterpret_cast<const char *>(norm_bytes.data()), (std::streamsize) norm_bytes.size());
             if (!fout || !write_padding_zeros(fout, pad)) return fail_write("write failed on norm " + info.name);
             out_cursor += norm_bytes.size() + pad;
+            ++n_encoded;
+            continue;
+        }
+
+        const auto bucket_it = bucket_meta_by_tensor.find(info.name);
+        if (bucket_it != bucket_meta_by_tensor.end()) {
+            // [B2] Static 2-bucket fixed-stride hot/cold expert split encode, checkpoint resume, & GGUF emission
+            const auto & bm = bucket_it->second;
+            const auto & bp = bucket_plans_by_layer.at(bm.layer_idx);
+            const size_t hot_total_bytes  = amp::amp_exact_tensor_nbytes(bm.t_hot,  K, M, bp.n_hot);
+            const size_t cold_total_bytes = amp::amp_exact_tensor_nbytes(bm.t_cold, K, M, bp.n_cold);
+            const size_t slice_hot_bytes  = hot_total_bytes  / (size_t) bp.n_hot;
+            const size_t slice_cold_bytes = cold_total_bytes / (size_t) bp.n_cold;
+            std::vector<uint8_t> encoded_hot(hot_total_bytes);
+            std::vector<uint8_t> encoded_cold(cold_total_bytes);
+
+            auto write_bucket_blob = [&](const std::string & nm, const void * ptr, size_t nbytes) -> bool {
+                const int64_t out_tid = gguf_find_tensor(gf_out, nm.c_str());
+                if (out_tid < 0 || gguf_get_tensor_offset(gf_out, out_tid) != out_cursor) return false;
+                const size_t pad = GGML_PAD(nbytes, align_out) - nbytes;
+                fout.write(reinterpret_cast<const char *>(ptr), (std::streamsize) nbytes);
+                if (!fout || !write_padding_zeros(fout, pad)) return false;
+                out_cursor += nbytes + pad;
+                return true;
+            };
+
+            const fs::path b2_shard_p = shard_dir / (amp::sanitize_tensor_filename(info.name) + ".b2shard");
+            const std::vector<float> * col_div_b2 = has_col_div ? &fold_plan.col_div_by_tensor.at(info.name) : nullptr;
+            const std::vector<float> * row_mul_b2 = has_row_mul ? &fold_plan.row_mul_by_tensor.at(info.name) : nullptr;
+            const std::array<uint8_t, 32> zero_sha_b2{};
+            const std::array<uint8_t, 32> b2_cfg_sha = compute_bucket_shard_config_sha256(
+                model_sha, have_cal, have_cal ? cal_reader.meta_toc_sha256() : zero_sha_b2,
+                enable_fold, col_div_b2, row_mul_b2, quality_str, enc_opts, allow_unwt,
+                bm.t_hot, bm.t_cold, bp.n_hot, bp.n_cold, bp.perm);
+
+            if (do_resume && try_load_bucket_shard(b2_shard_p, bm.t_hot, bm.t_cold, K, M, E,
+                                                   hot_total_bytes, cold_total_bytes, b2_cfg_sha,
+                                                   encoded_hot, encoded_cold)) {
+                if (!write_bucket_blob(bm.hot_name,  encoded_hot.data(),  encoded_hot.size()) ||
+                    !write_bucket_blob(bm.cold_name, encoded_cold.data(), encoded_cold.size()) ||
+                    (bm.emit_perm && !write_bucket_blob(bm.perm_name, bp.perm.data(), bp.perm.size() * sizeof(uint16_t)))) {
+                    return fail_write("B2 resumed GGUF write/offset mismatch on " + info.name);
+                }
+                ++n_resumed;
+                last_encoded = info.name;
+                if (verbose) {
+                    printf("  [RESUME-B2] %-39s [%5lld x %5lld x %3lld] -> hot=%s(%lld) cold=%s(%lld)\n",
+                           info.name.c_str(), (long long) K, (long long) M, (long long) E,
+                           ggml_type_name(bm.t_hot), (long long) bp.n_hot,
+                           ggml_type_name(bm.t_cold), (long long) bp.n_cold);
+                }
+                continue;
+            }
+
+            raw_in.resize(raw_bytes);
+            fin.seekg((std::streamoff) in_off, std::ios::beg);
+            fin.read(reinterpret_cast<char *>(raw_in.data()), (std::streamsize) raw_bytes);
+            if (!fin || (size_t) fin.gcount() != raw_bytes) return fail_write("short read on " + info.name);
+
+            bool has_group_h = false;
+            const bool b2_require_v3_h = ai4_v3_is_v3_type(bm.t_hot) || ai4_v3_is_v3_type(bm.t_cold);
+            std::string herr;
+            if (!load_group_hess(info.name, K, b2_require_v3_h, has_group_h, herr)) {
+                return fail_write(herr);
+            }
+
+            const size_t slice_in_bytes = (size_t) M * ggml_row_size(t->type, K);
+            for (int64_t e = 0; e < E; ++e) {
+                const uint16_t p      = bp.perm[(size_t) e];
+                const bool     is_cld = (p & 0x8000u) != 0u;
+                const uint16_t slot   = (uint16_t) (p & 0x7FFFu);
+                const ggml_type etype = is_cld ? bm.t_cold : bm.t_hot;
+                const size_t    ebyt  = is_cld ? slice_cold_bytes : slice_hot_bytes;
+                uint8_t *       edst  = is_cld ? (encoded_cold.data() + (size_t) slot * slice_cold_bytes)
+                                               : (encoded_hot.data()  + (size_t) slot * slice_hot_bytes);
+                const bool slice_is_v3 = ai4_v3_is_v3_type(etype);
+
+                std::vector<double> H_full, h_diag;
+                std::string serr;
+                if (!prepare_slice(info, t, raw_in.data() + (size_t) e * slice_in_bytes, e, E, M, K,
+                                   slice_is_v3, has_group_h, has_col_div, has_row_mul,
+                                   W_slice, H_full, h_diag, serr)) {
+                    return fail_write(serr);
+                }
+                if (!slice_is_v3) {
+                    std::vector<float> imat_f32;
+                    if (!h_diag.empty()) {
+                        imat_f32.resize((size_t) K);
+                        for (int64_t c = 0; c < K; ++c) imat_f32[(size_t) c] = (float) std::max(0.0, h_diag[(size_t) c]);
+                    }
+                    std::vector<uint8_t> tmp_std;
+                    if (!encode_f32_to_raw_type(W_slice.data(), M, K, etype, imat_f32.empty() ? nullptr : imat_f32.data(), tmp_std) ||
+                        tmp_std.size() != ebyt) {
+                        return fail_write("B2 standard encode failed on " + info.name);
+                    }
+                    std::memcpy(edst, tmp_std.data(), ebyt);
+                    continue;
+                }
+                const int rb = ai4_v3_rot_size(etype, K);
+                const bool has_any_h = !H_full.empty() || !h_diag.empty();
+                const double floor_cos = min_cos_floor_for_type(etype, has_any_h);
+                const std::vector<double> damp_ladder = build_damp_ladder(has_any_h, h_diag, K);
+                bool slice_ok = false;
+                for (double cur_damp : damp_ladder) {
+                    ai4_v3_hess_plan plan;
+                    const ai4_v3_hess_plan * plan_ptr = nullptr;
+                    if (cur_damp >= 0.0) {
+                        bool pok = !H_full.empty()
+#ifdef GGML_USE_CUDA
+                            ? (!cpu_only ? ai4_v3_build_hess_plan_gpu_fp64(H_full.data(), K, rb, etype, cur_damp, nullptr, plan)
+                                         : ai4_v3_build_hess_plan_fp64(H_full.data(), K, rb, etype, cur_damp, nullptr, plan))
+#else
+                            ? ai4_v3_build_hess_plan_fp64(H_full.data(), K, rb, etype, cur_damp, nullptr, plan)
+#endif
+                            : ai4_v3_build_hess_plan_diag_fp64(h_diag.data(), K, rb, etype, cur_damp, nullptr, plan);
+                        if (!pok) continue;
+                        plan_ptr = &plan;
+                    }
+                    ai4_v3_encode_opts o = enc_opts;
+                    o.ldlq_damp = std::max(0.0, cur_damp);
+                    o.min_cos   = floor_cos;
+                    bool eok = false;
+#ifdef GGML_USE_CUDA
+                    if (!cpu_only) {
+                        float gpu_ms = 0.0f;
+                        eok = (ai4_v3_cuda_encode_tensor_ex(etype, W_slice.data(), M, K, plan_ptr, nullptr, o, edst, ebyt, &gpu_ms) == 0);
+                    } else
+#endif
+                    {
+                        eok = ai4_v3_cpu_encode_tensor_ex(etype, W_slice.data(), M, K, plan_ptr, nullptr, o, edst, ebyt);
+                    }
+                    if (!eok) continue;
+                    if (!verify) { slice_ok = true; break; }
+                    auto vs = ai4_v3_verify_dequant_cpu(etype, W_slice.data(), edst, ebyt, M, K, floor_cos, true);
+                    if (vs.ok && vs.nan_count == 0) { slice_ok = true; break; }
+                }
+                if (!slice_ok) {
+                    return fail_write("B2 encode/verify failed on '" + info.name + "' expert " + std::to_string(e));
+                }
+            }
+
+            if (!save_bucket_shard_atomic(b2_shard_p, bm.t_hot, bm.t_cold, K, M, E, b2_cfg_sha, encoded_hot, encoded_cold)) {
+                fprintf(stderr, "WARNING: failed saving B2 resume shard for '%s'\n", info.name.c_str());
+            } else {
+                ++n_shards_saved;
+            }
+            last_encoded = info.name;
+
+            if (!write_bucket_blob(bm.hot_name,  encoded_hot.data(),  encoded_hot.size()) ||
+                !write_bucket_blob(bm.cold_name, encoded_cold.data(), encoded_cold.size()) ||
+                (bm.emit_perm && !write_bucket_blob(bm.perm_name, bp.perm.data(), bp.perm.size() * sizeof(uint16_t)))) {
+                return fail_write("B2 GGUF write/offset mismatch on " + info.name);
+            }
             ++n_encoded;
             continue;
         }
@@ -1175,21 +1907,12 @@ int main(int argc, char ** argv) {
         if (!fin || (size_t) fin.gcount() != raw_bytes) return fail_write("short read on " + info.name);
 
         // Load Hessian group from .ampcal (with 1-group cache for shared-input siblings!)
-        const uint32_t gid = have_cal ? cal_reader.find_group_for_tensor(info.name) : UINT32_MAX;
         bool has_group_h = false;
-        if (gid != UINT32_MAX) {
-            if (gid != cached_gid) {
-                std::string herr;
-                if (!cal_reader.load_hess_group(gid, cached_hess, &herr)) {
-                    return fail_write("failed loading Hessian group for " + info.name + ": " + herr);
-                }
-                cached_gid = gid;
+        {
+            std::string herr;
+            if (!load_group_hess(info.name, K, is_v3, has_group_h, herr)) {
+                return fail_write(herr);
             }
-            has_group_h = (cached_hess.K == K);
-        }
-
-        if (is_v3 && have_cal && !has_group_h && !allow_unwt) {
-            return fail_write("missing Hessian in .ampcal for '" + info.name + "' (refusing silent unweighted fallback; pass --allow-unweighted to override)");
         }
 
         const size_t slice_in_bytes  = (size_t) M * ggml_row_size(t->type, K);
@@ -1200,46 +1923,12 @@ int main(int argc, char ** argv) {
         double min_cos_all = 1.0;
 
         for (int64_t e = 0; e < E; ++e) {
-            if (!convert_raw_slice_to_f32(t->type, raw_in.data() + (size_t) e * slice_in_bytes, M, K, W_slice)) {
-                return fail_write("dequant to FP32 failed on " + info.name);
-            }
-
             std::vector<double> H_full, h_diag;
-            if (has_group_h) {
-                // Major #7: Always check reconstruct_slice_hess return value; never use partially zeroed H!
-                const bool h_ok = amp::AmpCalReader::reconstruct_slice_hess(cached_hess, (E > 1 ? e : -1), H_full, h_diag);
-                if (!h_ok) {
-                    H_full.clear();
-                    h_diag.clear();
-                    // Try finite diagonal-only recovery if available; else fail loudly unless --allow-unweighted.
-                    const int64_t diag_e = (E > 1 && e < cached_hess.n_experts) ? e : 0;
-                    if ((size_t) (diag_e + 1) * (size_t) K <= cached_hess.diag_f64.size()) {
-                        bool all_fin = true;
-                        h_diag.resize((size_t) K);
-                        for (int64_t c = 0; c < K; ++c) {
-                            const double v = cached_hess.diag_f64[(size_t) diag_e * (size_t) K + (size_t) c];
-                            if (!std::isfinite(v) || v < 0.0) { all_fin = false; break; }
-                            h_diag[(size_t) c] = v;
-                        }
-                        if (!all_fin) h_diag.clear();
-                    }
-                    if (!h_diag.empty()) {
-                        fprintf(stderr, "WARNING: non-finite full Hessian on '%s' slice %lld; falling back to diagonal-only\n",
-                                info.name.c_str(), (long long) e);
-                    } else if (is_v3 && !allow_unwt) {
-                        return fail_write("non-finite/corrupt Hessian on '" + info.name + "' slice " + std::to_string(e) +
-                                          " (refusing silent unweighted fallback; pass --allow-unweighted to override)");
-                    }
-                }
-            }
-
-            // Apply on-the-fly in-memory algebraic folds (updates W_slice AND H_full/h_diag consistently!)
-            if (has_col_div || has_row_mul) {
-                amp::amp_apply_fold_to_slice(
-                    fold_plan, info.name, (E > 1 ? e : -1), M, K,
-                    W_slice.data(),
-                    H_full.empty() ? nullptr : H_full.data(),
-                    h_diag.empty() ? nullptr : h_diag.data());
+            std::string serr;
+            if (!prepare_slice(info, t, raw_in.data() + (size_t) e * slice_in_bytes, e, E, M, K,
+                               is_v3, has_group_h, has_col_div, has_row_mul,
+                               W_slice, H_full, h_diag, serr)) {
+                return fail_write(serr);
             }
 
             uint8_t * dst_slice = encoded_all.data() + (size_t) e * slice_out_bytes;
@@ -1265,26 +1954,7 @@ int main(int argc, char ** argv) {
             const int rb = ai4_v3_rot_size(dst_type, K);
             const bool has_any_h = !H_full.empty() || !h_diag.empty();
             const double floor_cos = min_cos_floor_for_type(dst_type, has_any_h);
-
-            std::vector<double> damp_ladder;
-            if (!has_any_h) {
-                damp_ladder = { -1.0 };
-            } else {
-                // Pick 0.025 when diagonal is balanced, else 0.05, with monotonic fallback on Cholesky/cos failure
-                double init_d = 0.05;
-                if (!h_diag.empty()) {
-                    std::vector<double> pos;
-                    pos.reserve((size_t) K);
-                    for (double v : h_diag) if (std::isfinite(v) && v > 0.0) pos.push_back(v);
-                    if (!pos.empty()) {
-                        std::nth_element(pos.begin(), pos.begin() + pos.size() / 2, pos.end());
-                        const double med = pos[pos.size() / 2];
-                        const double mx  = *std::max_element(pos.begin(), pos.end());
-                        if (med > 0.0 && (mx / med) <= 500.0) init_d = 0.025;
-                    }
-                }
-                damp_ladder = { init_d, 0.10, 0.25 };
-            }
+            const std::vector<double> damp_ladder = build_damp_ladder(has_any_h, h_diag, K);
 
             bool slice_ok = false;
             ai4_v3_verify_stats vstat;
@@ -1392,7 +2062,8 @@ int main(int argc, char ** argv) {
         fout.close();
         std::error_code ec;
         fs::remove(tmp_out_path, ec);
-        gguf_free(gf_out);
+        if (ggml_bucket_meta) ggml_free(ggml_bucket_meta);
+    gguf_free(gf_out);
         cleanup_in();
         printf("[llama-amp-quantize] stop requested: finished '%s', %u shards saved, resume with the same command\n",
                last_encoded.empty() ? "-" : last_encoded.c_str(), n_shards_saved);
@@ -1400,7 +2071,8 @@ int main(int argc, char ** argv) {
     }
 
     if (worker_n > 0) {
-        gguf_free(gf_out);
+        if (ggml_bucket_meta) ggml_free(ggml_bucket_meta);
+    gguf_free(gf_out);
         cleanup_in();
         const double elapsed = std::chrono::duration<double>(std::chrono::steady_clock::now() - t_start).count();
         printf("[llama-amp-quantize] worker %lld/%lld DONE in %.1f s | encoded=%u resumed=%u -> %s\n",
@@ -1420,6 +2092,7 @@ int main(int argc, char ** argv) {
     const bool write_ok = fout.good();
     fout.close();
 
+    if (ggml_bucket_meta) ggml_free(ggml_bucket_meta);
     gguf_free(gf_out);
     cleanup_in();
 
@@ -1480,8 +2153,9 @@ int main(int argc, char ** argv) {
     }
 
     const double elapsed = std::chrono::duration<double>(std::chrono::steady_clock::now() - t_start).count();
-    printf("[llama-amp-quantize] DONE in %.1f s | encoded=%u resumed=%u copied=%u | %.2f GiB -> %s\n",
+    printf("[llama-amp-quantize] DONE in %.1f s | encoded=%u resumed=%u copied=%u | slices(fullH=%llu diagH=%llu unwt=%llu) | %.2f GiB -> %s\n",
            elapsed, n_encoded, n_resumed, n_copied,
+           (unsigned long long) n_slices_full_h, (unsigned long long) n_slices_diag_h, (unsigned long long) n_slices_unwt,
            (double) (meta_size + out_cursor) / (1024.0 * 1024.0 * 1024.0),
            out_path.c_str());
     return 0;

@@ -1,0 +1,640 @@
+#include "common.h"
+#include "fit.h"
+#include "ggml.h"
+#include "ggml-ai4-decode.h"
+#include "ggml-backend.h"
+#include "ggml-cpu.h"
+#include "../src/llama-moe-bucket.h"
+
+#include <cmath>
+#include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <limits>
+#include <random>
+#include <regex>
+#include <string>
+#include <vector>
+
+#define CHECK(cond, msg) do { \
+    if (!(cond)) { \
+        fprintf(stderr, "FAIL [%s:%d]: %s\n", __FILE__, __LINE__, (msg)); \
+        return 1; \
+    } \
+} while (0)
+
+static bool check_finite_close(const std::vector<float> & a, const std::vector<float> & b, float tol, float & max_diff_out) {
+    if (a.size() != b.size()) return false;
+    max_diff_out = 0.0f;
+    for (size_t i = 0; i < a.size(); ++i) {
+        if (!std::isfinite(a[i]) || !std::isfinite(b[i])) {
+            max_diff_out = std::numeric_limits<float>::quiet_NaN();
+            return false;
+        }
+        const float d = std::fabs(a[i] - b[i]);
+        if (d > max_diff_out) max_diff_out = d;
+    }
+    return std::isfinite(max_diff_out) && max_diff_out <= tol;
+}
+
+static int test_perm_validation() {
+    const int64_t E = 16, n_hot = 5, n_cold = 11;
+    std::vector<uint16_t> perm((size_t) E);
+    uint16_t hs = 0, cs = 0;
+    for (int64_t e = 0; e < E; ++e) {
+        const bool hot = (e % 3 == 0 && hs < n_hot);
+        perm[(size_t) e] = llama_moe_bucket_encode_perm(!hot, hot ? hs++ : cs++);
+    }
+    std::string err;
+    CHECK(llama_moe_bucket_validate_perm(perm.data(), E, n_hot, n_cold, &err), "valid bijection must pass");
+
+    auto bad_dup = perm;
+    bad_dup[3] = bad_dup[0];
+    CHECK(!llama_moe_bucket_validate_perm(bad_dup.data(), E, n_hot, n_cold, &err), "duplicate hot slot must fail");
+
+    auto bad_oob = perm;
+    bad_oob[1] = llama_moe_bucket_encode_perm(true, (uint16_t) n_cold);
+    CHECK(!llama_moe_bucket_validate_perm(bad_oob.data(), E, n_hot, n_cold, &err), "OOB cold slot must fail");
+
+    CHECK(!llama_moe_bucket_validate_perm(perm.data(), E, n_hot + 1, n_cold, &err), "bad E_hot + E_cold must fail");
+
+    std::vector<float> hmap, cmap;
+    llama_moe_bucket_expand_maps(perm.data(), E, hmap, cmap);
+    CHECK((int64_t) hmap.size() == E && (int64_t) cmap.size() == E, "expanded map sizes");
+    for (int64_t e = 0; e < E; ++e) {
+        const bool is_cold = llama_moe_bucket_is_cold(perm[(size_t) e]);
+        const float slot   = (float) llama_moe_bucket_slot(perm[(size_t) e]);
+        if (!is_cold) {
+            CHECK(hmap[(size_t) e] == slot && cmap[(size_t) e] == -1.0f, "hot expert maps to hot slot and -1 cold");
+        } else {
+            CHECK(hmap[(size_t) e] == -1.0f && cmap[(size_t) e] == slot, "cold expert maps to -1 hot and cold slot");
+        }
+    }
+    printf("  [PASS] test_perm_validation (bijection, rejection, expand_maps)\n");
+    return 0;
+}
+
+static int test_regex_classification() {
+    const std::regex re_exps(LLM_FFN_EXPS_REGEX);
+    const std::regex re_cache(common_moe_cache_tensor_override_pattern());
+    for (const auto * re : { &re_exps, &re_cache }) {
+        for (const char * nm : { "blk.3.ffn_up_exps.weight", "blk.3.ffn_down_exps_cold.weight",
+                                 "blk.3.ffn_gate_exps_cold.weight", "blk.3.ffn_gate_up_exps_cold.weight" }) {
+            CHECK(std::regex_search(nm, *re), "monolithic and cold bucket tensors must match offload regex");
+        }
+        for (const char * nm : { "blk.3.ffn_up_exps_hot.weight", "blk.3.ffn_down_exps_hot.weight",
+                                 "blk.3.ffn_gate_up_exps_hot.weight", "blk.3.ffn_exps_perm.weight" }) {
+            CHECK(!std::regex_search(nm, *re), "hot bucket and perm tensors must stay unmatched for GPU residency");
+        }
+    }
+    printf("  [PASS] test_regex_classification (cold offloads, hot stays GPU-resident)\n");
+    return 0;
+}
+
+// Verify [MOE-CACHE] 2D sentinel clamp preserves reshape_1d(2D [n_used, n_tokens]) contract for the LRU callback
+// while mapping negative skipped bucket IDs safely to the sentinel row (slot -1).
+static int test_moe_cache_sentinel_shape(ggml_backend_t backend, const char * bname) {
+    const int64_t n_exp_bucket = 5;
+    const int64_t n_used = 4, n_tok = 3;
+
+    // slot_map [1, n_exp_bucket + 1] with sentinel row at index n_exp_bucket = -1
+    std::vector<float> slot_map_data = { 10.0f, 11.0f, 12.0f, 13.0f, 14.0f, -1.0f };
+    // Mix valid [0..4] and skipped (-1) bucket IDs
+    std::vector<int32_t> bucket_ids = {
+        -1, 0, -1, 4,
+         2, -1, 1, -1,
+         3,  0, -1, 2
+    };
+
+    ggml_init_params p = { 4 * 1024 * 1024, nullptr, true };
+    ggml_context * ctx_w = ggml_init(p);
+    ggml_tensor * t_smap = ggml_new_tensor_2d(ctx_w, GGML_TYPE_F32, 1, n_exp_bucket + 1);
+    ggml_tensor * t_bids = ggml_new_tensor_2d(ctx_w, GGML_TYPE_I32, n_used, n_tok);
+
+    ggml_backend_buffer_t buf_w = ggml_backend_alloc_ctx_tensors(ctx_w, backend);
+    CHECK(buf_w != nullptr, "alloc sentinel test buffer");
+    ggml_backend_tensor_set(t_smap, slot_map_data.data(), 0, slot_map_data.size() * sizeof(float));
+    ggml_backend_tensor_set(t_bids, bucket_ids.data(),    0, bucket_ids.size()    * sizeof(int32_t));
+
+    ggml_context * ctx_g = ggml_init(p);
+    ggml_cgraph * gf = ggml_new_graph(ctx_g);
+
+    // Exact pattern from src/llama-graph.cpp build_moe_cache_slots():
+    // clamp negative IDs on the 2D [n_used, n_tok] tensor BEFORE ggml_reshape_1d!
+    ggml_tensor * bids_f32    = ggml_cast(ctx_g, t_bids, GGML_TYPE_F32);
+    ggml_tensor * neg_mask    = ggml_step(ctx_g, ggml_scale(ctx_g, bids_f32, -1.0f));
+    ggml_tensor * clamped_2d  = ggml_cast(ctx_g, ggml_add(ctx_g, bids_f32, ggml_scale(ctx_g, neg_mask, (float) (n_exp_bucket + 1))), GGML_TYPE_I32);
+    ggml_tensor * lookup_ids  = ggml_reshape_1d(ctx_g, clamped_2d, n_used * n_tok);
+    ggml_tensor * slots_f32   = ggml_get_rows(ctx_g, t_smap, lookup_ids);
+    ggml_tensor * slots_2d    = ggml_cast(ctx_g, ggml_reshape_2d(ctx_g, slots_f32, n_used, n_tok), GGML_TYPE_I32);
+
+    // Assert exact ggml_moe_cache_eval_cb shape contract:
+    CHECK(slots_f32->op == GGML_OP_GET_ROWS, "slots_f32 must be GET_ROWS");
+    CHECK(slots_f32->src[1]->op == GGML_OP_RESHAPE, "GET_ROWS lookup_ids must be RESHAPE");
+    CHECK(slots_f32->src[1]->src[0]->ne[0] == n_used && slots_f32->src[1]->src[0]->ne[1] == n_tok,
+          "RESHAPE source must preserve 2D [n_used, n_tokens]");
+
+    ggml_build_forward_expand(gf, slots_2d);
+    ggml_gallocr_t allocr = ggml_gallocr_new(ggml_backend_get_default_buffer_type(backend));
+    CHECK(ggml_gallocr_alloc_graph(allocr, gf), "alloc sentinel graph");
+    CHECK(ggml_backend_graph_compute(backend, gf) == GGML_STATUS_SUCCESS, "compute sentinel graph");
+
+    std::vector<int32_t> got((size_t) (n_used * n_tok));
+    ggml_backend_tensor_get(slots_2d, got.data(), 0, got.size() * sizeof(int32_t));
+    for (size_t i = 0; i < got.size(); ++i) {
+        const int32_t exp = (bucket_ids[i] < 0) ? -1 : (int32_t) slot_map_data[(size_t) bucket_ids[i]];
+        CHECK(got[i] == exp, "sentinel slot lookup must map -1 -> -1 and valid -> slot");
+    }
+
+    ggml_gallocr_free(allocr);
+    ggml_free(ctx_g);
+    ggml_backend_buffer_free(buf_w);
+    ggml_free(ctx_w);
+    printf("  [PASS] test_moe_cache_sentinel_shape(%s): 2D reshape contract & sentinel map verified\n", bname);
+    return 0;
+}
+
+// Full MoE FFN equivalence: separate gate+up+SwiGLU->down AND merged gate_up+SwiGLU->down,
+// optionally with a non-identity PIS fold (x' = x * p, W_in' = W_in / p) applied prior to splitting!
+static int test_full_ffn_equivalence(ggml_backend_t backend, const char * bname, bool merged_gate_up, bool use_pis_fold) {
+    const int64_t E = 16, n_hot = 5, n_cold = 11;
+    const int64_t K = 128, M = 64, n_used = 4, n_tok = 4;
+
+    std::vector<uint16_t> perm((size_t) E);
+    uint16_t hs = 0, cs = 0;
+    for (int64_t e = 0; e < E; ++e) {
+        const bool hot = (e == 1 || e == 4 || e == 7 || e == 10 || e == 14);
+        perm[(size_t) e] = llama_moe_bucket_encode_perm(!hot, hot ? hs++ : cs++);
+    }
+    std::vector<float> hmap, cmap;
+    llama_moe_bucket_expand_maps(perm.data(), E, hmap, cmap);
+
+    std::mt19937 rng(20261216u + (merged_gate_up ? 17u : 0u) + (use_pis_fold ? 31u : 0u));
+    std::uniform_real_distribution<float> dist(-0.35f, 0.35f);
+    std::uniform_real_distribution<float> pdist(0.5f, 2.0f);
+
+    std::vector<float> pis_p((size_t) K, 1.0f);
+    if (use_pis_fold) {
+        for (float & v : pis_p) v = pdist(rng);
+    }
+
+    std::vector<float> w_gate((size_t) (K * M * E));
+    std::vector<float> w_up((size_t) (K * M * E));
+    std::vector<float> w_down((size_t) (M * K * E));
+    for (float & v : w_gate) v = dist(rng);
+    for (float & v : w_up)   v = dist(rng);
+    for (float & v : w_down) v = dist(rng);
+
+    std::vector<float> w_gu_full;
+    if (merged_gate_up) {
+        w_gu_full.resize((size_t) (K * (2 * M) * E));
+        for (int64_t e = 0; e < E; ++e) {
+            memcpy(w_gu_full.data() + (size_t) e * (size_t) (K * 2 * M),
+                   w_gate.data() + (size_t) e * (size_t) (K * M),
+                   (size_t) (K * M) * sizeof(float));
+            memcpy(w_gu_full.data() + (size_t) e * (size_t) (K * 2 * M) + (size_t) (K * M),
+                   w_up.data() + (size_t) e * (size_t) (K * M),
+                   (size_t) (K * M) * sizeof(float));
+        }
+    }
+
+    auto split_with_fold = [&](const std::vector<float> & src, int64_t K_s, int64_t M_s, bool apply_col_div,
+                               std::vector<float> & hot_out, std::vector<float> & cold_out) {
+        hot_out.resize((size_t) (K_s * M_s * n_hot));
+        cold_out.resize((size_t) (K_s * M_s * n_cold));
+        const size_t se = (size_t) (K_s * M_s);
+        for (int64_t e = 0; e < E; ++e) {
+            const bool cold = llama_moe_bucket_is_cold(perm[(size_t) e]);
+            const uint16_t slot = llama_moe_bucket_slot(perm[(size_t) e]);
+            float * dst = cold ? (cold_out.data() + (size_t) slot * se)
+                               : (hot_out.data()  + (size_t) slot * se);
+            const float * s = src.data() + (size_t) e * se;
+            if (apply_col_div) {
+                for (int64_t r = 0; r < M_s; ++r) {
+                    for (int64_t c = 0; c < K_s; ++c) {
+                        dst[(size_t) (r * K_s + c)] = s[(size_t) (r * K_s + c)] / pis_p[(size_t) c];
+                    }
+                }
+            } else {
+                memcpy(dst, s, se * sizeof(float));
+            }
+        }
+    };
+
+    std::vector<float> w_gate_h, w_gate_c, w_up_h, w_up_c, w_gu_h, w_gu_c, w_down_h, w_down_c;
+    if (merged_gate_up) {
+        split_with_fold(w_gu_full, K, 2 * M, use_pis_fold, w_gu_h, w_gu_c);
+    } else {
+        split_with_fold(w_gate, K, M, use_pis_fold, w_gate_h, w_gate_c);
+        split_with_fold(w_up,   K, M, use_pis_fold, w_up_h,   w_up_c);
+    }
+    split_with_fold(w_down, M, K, false, w_down_h, w_down_c);
+
+    std::vector<float> x_in((size_t) (K * n_tok));
+    std::vector<float> x_folded((size_t) (K * n_tok));
+    for (int64_t t = 0; t < n_tok; ++t) {
+        for (int64_t c = 0; c < K; ++c) {
+            const float v = dist(rng);
+            x_in[(size_t) (t * K + c)]     = v;
+            x_folded[(size_t) (t * K + c)] = v * pis_p[(size_t) c];
+        }
+    }
+
+    std::vector<int32_t> sel((size_t) (n_used * n_tok));
+    for (int64_t t = 0; t < n_tok; ++t) {
+        for (int64_t u = 0; u < n_used; ++u) {
+            sel[(size_t) (t * n_used + u)] = (int32_t) ((t * 3 + u * 4 + 1) % E);
+        }
+    }
+
+    ggml_init_params p = { 8 * 1024 * 1024, nullptr, true };
+    ggml_context * ctx_w = ggml_init(p);
+    ggml_tensor * t_hmap   = ggml_new_tensor_1d(ctx_w, GGML_TYPE_F32, E);
+    ggml_tensor * t_cmap   = ggml_new_tensor_1d(ctx_w, GGML_TYPE_F32, E);
+    ggml_tensor * t_x      = ggml_new_tensor_3d(ctx_w, GGML_TYPE_F32, K, 1, n_tok);
+    ggml_tensor * t_xf     = ggml_new_tensor_3d(ctx_w, GGML_TYPE_F32, K, 1, n_tok);
+    ggml_tensor * t_ids    = ggml_new_tensor_2d(ctx_w, GGML_TYPE_I32, n_used, n_tok);
+    ggml_tensor * t_down   = ggml_new_tensor_3d(ctx_w, GGML_TYPE_F32, M, K, E);
+    ggml_tensor * t_down_h = ggml_new_tensor_3d(ctx_w, GGML_TYPE_F32, M, K, n_hot);
+    ggml_tensor * t_down_c = ggml_new_tensor_3d(ctx_w, GGML_TYPE_F32, M, K, n_cold);
+
+    ggml_tensor * t_gate = nullptr, * t_up = nullptr, * t_gate_h = nullptr, * t_gate_c = nullptr, * t_up_h = nullptr, * t_up_c = nullptr;
+    ggml_tensor * t_gu = nullptr, * t_gu_h = nullptr, * t_gu_c = nullptr;
+    if (merged_gate_up) {
+        t_gu   = ggml_new_tensor_3d(ctx_w, GGML_TYPE_F32, K, 2 * M, E);
+        t_gu_h = ggml_new_tensor_3d(ctx_w, GGML_TYPE_F32, K, 2 * M, n_hot);
+        t_gu_c = ggml_new_tensor_3d(ctx_w, GGML_TYPE_F32, K, 2 * M, n_cold);
+    } else {
+        t_gate   = ggml_new_tensor_3d(ctx_w, GGML_TYPE_F32, K, M, E);
+        t_up     = ggml_new_tensor_3d(ctx_w, GGML_TYPE_F32, K, M, E);
+        t_gate_h = ggml_new_tensor_3d(ctx_w, GGML_TYPE_F32, K, M, n_hot);
+        t_gate_c = ggml_new_tensor_3d(ctx_w, GGML_TYPE_F32, K, M, n_cold);
+        t_up_h   = ggml_new_tensor_3d(ctx_w, GGML_TYPE_F32, K, M, n_hot);
+        t_up_c   = ggml_new_tensor_3d(ctx_w, GGML_TYPE_F32, K, M, n_cold);
+    }
+
+    ggml_backend_buffer_t buf_w = ggml_backend_alloc_ctx_tensors(ctx_w, backend);
+    CHECK(buf_w != nullptr, "allocate full FFN weight buffer");
+    ggml_backend_tensor_set(t_hmap,   hmap.data(),     0, hmap.size()     * sizeof(float));
+    ggml_backend_tensor_set(t_cmap,   cmap.data(),     0, cmap.size()     * sizeof(float));
+    ggml_backend_tensor_set(t_x,      x_in.data(),     0, x_in.size()     * sizeof(float));
+    ggml_backend_tensor_set(t_xf,     x_folded.data(), 0, x_folded.size() * sizeof(float));
+    ggml_backend_tensor_set(t_ids,    sel.data(),      0, sel.size()      * sizeof(int32_t));
+    ggml_backend_tensor_set(t_down,   w_down.data(),   0, w_down.size()   * sizeof(float));
+    ggml_backend_tensor_set(t_down_h, w_down_h.data(), 0, w_down_h.size() * sizeof(float));
+    ggml_backend_tensor_set(t_down_c, w_down_c.data(), 0, w_down_c.size() * sizeof(float));
+    if (merged_gate_up) {
+        ggml_backend_tensor_set(t_gu,   w_gu_full.data(), 0, w_gu_full.size() * sizeof(float));
+        ggml_backend_tensor_set(t_gu_h, w_gu_h.data(),    0, w_gu_h.size()    * sizeof(float));
+        ggml_backend_tensor_set(t_gu_c, w_gu_c.data(),    0, w_gu_c.size()    * sizeof(float));
+    } else {
+        ggml_backend_tensor_set(t_gate,   w_gate.data(),   0, w_gate.size()   * sizeof(float));
+        ggml_backend_tensor_set(t_up,     w_up.data(),     0, w_up.size()     * sizeof(float));
+        ggml_backend_tensor_set(t_gate_h, w_gate_h.data(), 0, w_gate_h.size() * sizeof(float));
+        ggml_backend_tensor_set(t_gate_c, w_gate_c.data(), 0, w_gate_c.size() * sizeof(float));
+        ggml_backend_tensor_set(t_up_h,   w_up_h.data(),   0, w_up_h.size()   * sizeof(float));
+        ggml_backend_tensor_set(t_up_c,   w_up_c.data(),   0, w_up_c.size()   * sizeof(float));
+    }
+
+    ggml_context * ctx_g = ggml_init(p);
+    ggml_cgraph * gf = ggml_new_graph(ctx_g);
+
+    // Monolithic reference FFN
+    ggml_tensor * act_ref = nullptr;
+    if (merged_gate_up) {
+        ggml_tensor * gu_r = ggml_mul_mat_id(ctx_g, t_gu, t_x, t_ids);
+        act_ref = ggml_swiglu_split(ctx_g,
+            ggml_view_3d(ctx_g, gu_r, M, n_used, n_tok, gu_r->nb[1], gu_r->nb[2], 0),
+            ggml_view_3d(ctx_g, gu_r, M, n_used, n_tok, gu_r->nb[1], gu_r->nb[2], (size_t) M * gu_r->nb[0]));
+    } else {
+        ggml_tensor * g_r = ggml_mul_mat_id(ctx_g, t_gate, t_x, t_ids);
+        ggml_tensor * u_r = ggml_mul_mat_id(ctx_g, t_up,   t_x, t_ids);
+        act_ref = ggml_swiglu_split(ctx_g, g_r, u_r);
+    }
+    ggml_tensor * y_ref = ggml_mul_mat_id(ctx_g, t_down, act_ref, t_ids);
+
+    // Static 2-bucket split FFN (with folded input + folded weights when use_pis_fold=true)
+    ggml_tensor * hot_ids  = llama_moe_bucket_remap_ids(ctx_g, t_hmap, t_ids, E);
+    ggml_tensor * cold_ids = llama_moe_bucket_remap_ids(ctx_g, t_cmap, t_ids, E);
+    ggml_tensor * act_spl  = nullptr;
+    if (merged_gate_up) {
+        ggml_tensor * gu_s = ggml_add(ctx_g,
+            ggml_mul_mat_id(ctx_g, t_gu_h, t_xf, hot_ids),
+            ggml_mul_mat_id(ctx_g, t_gu_c, t_xf, cold_ids));
+        act_spl = ggml_swiglu_split(ctx_g,
+            ggml_view_3d(ctx_g, gu_s, M, n_used, n_tok, gu_s->nb[1], gu_s->nb[2], 0),
+            ggml_view_3d(ctx_g, gu_s, M, n_used, n_tok, gu_s->nb[1], gu_s->nb[2], (size_t) M * gu_s->nb[0]));
+    } else {
+        ggml_tensor * g_s = ggml_add(ctx_g,
+            ggml_mul_mat_id(ctx_g, t_gate_h, t_xf, hot_ids),
+            ggml_mul_mat_id(ctx_g, t_gate_c, t_xf, cold_ids));
+        ggml_tensor * u_s = ggml_add(ctx_g,
+            ggml_mul_mat_id(ctx_g, t_up_h, t_xf, hot_ids),
+            ggml_mul_mat_id(ctx_g, t_up_c, t_xf, cold_ids));
+        act_spl = ggml_swiglu_split(ctx_g, g_s, u_s);
+    }
+    ggml_tensor * y_spl = ggml_add(ctx_g,
+        ggml_mul_mat_id(ctx_g, t_down_h, act_spl, hot_ids),
+        ggml_mul_mat_id(ctx_g, t_down_c, act_spl, cold_ids));
+
+    ggml_build_forward_expand(gf, y_ref);
+    ggml_build_forward_expand(gf, y_spl);
+
+    ggml_gallocr_t allocr = ggml_gallocr_new(ggml_backend_get_default_buffer_type(backend));
+    CHECK(ggml_gallocr_alloc_graph(allocr, gf), "alloc full FFN graph");
+    CHECK(ggml_backend_graph_compute(backend, gf) == GGML_STATUS_SUCCESS, "compute full FFN graph");
+
+    std::vector<float> out_ref((size_t) ggml_nelements(y_ref));
+    std::vector<float> out_spl((size_t) ggml_nelements(y_spl));
+    ggml_backend_tensor_get(y_ref, out_ref.data(), 0, out_ref.size() * sizeof(float));
+    ggml_backend_tensor_get(y_spl, out_spl.data(), 0, out_spl.size() * sizeof(float));
+
+    float max_diff = 0.0f;
+    // GPU F32 cuBLAS uses TF32 (~1e-3 mantissa) when folded operands differ in mantissa; CPU & unfolded stay <= 2e-5.
+    const float tol = (use_pis_fold && std::strcmp(bname, "CPU") != 0) ? 2e-3f : 2e-5f;
+    const bool ok = check_finite_close(out_ref, out_spl, tol, max_diff);
+
+    ggml_gallocr_free(allocr);
+    ggml_free(ctx_g);
+    ggml_backend_buffer_free(buf_w);
+    ggml_free(ctx_w);
+
+    printf("  [%s] test_full_ffn_equivalence(%s, merged_gu=%d, pis_fold=%d): max_abs_diff=%.2e\n",
+           ok ? "PASS" : "FAIL", bname, (int) merged_gate_up, (int) use_pis_fold, (double) max_diff);
+    CHECK(ok, "full MoE FFN 2-bucket split must match monolithic reference (finite & close)");
+    return 0;
+}
+
+// Fill one [M, K] slab16 AI+ slice (AIT*_U2_512 / AIF25_V3 / AIF35_V3) with valid finite FP16 row scales + random
+// payload bytes and optionally dequantize to FP32 reference via ggml_ai4_dequantize_slab().
+static bool fill_ai_slab_slice(ggml_type wt, int64_t K, int64_t M, std::mt19937 & rng, uint8_t * dst, float * deq_out) {
+    const int64_t blck = ggml_blck_size(wt);
+    const size_t  t_sz = ggml_type_size(wt);
+    if (blck <= 0 || (K % blck) != 0 || (M % 16) != 0) return false;
+    const size_t blk_bytes = 16u * t_sz; // 16-row block: [0..31] FP16 scales, [32..blk_bytes-1] payload
+    const int64_t n_blks   = K / blck;
+    const int64_t n_slabs  = M / 16;
+    const size_t slab_b    = (size_t) n_blks * blk_bytes;
+    std::uniform_real_distribution<float> sdist(0.002f, 0.015f);
+    for (int64_t g = 0; g < n_slabs; ++g) {
+        for (int64_t b = 0; b < n_blks; ++b) {
+            uint8_t * blk = dst + (size_t) g * slab_b + (size_t) b * blk_bytes;
+            uint16_t * sc = reinterpret_cast<uint16_t *>(blk);
+            for (int r = 0; r < 16; ++r) {
+                sc[r] = ggml_fp32_to_fp16(sdist(rng));
+            }
+            for (size_t i = 32u; i < blk_bytes; ++i) {
+                blk[i] = (uint8_t) (rng() & 0xFFu);
+            }
+        }
+        if (deq_out) {
+            if (!ggml_ai4_dequantize_slab(wt, dst, K, g, deq_out + (size_t) g * 16u * (size_t) K)) {
+                return false;
+            }
+        }
+    }
+    return true;
+}
+
+// Mixed-bitrate quantized 2-bucket equivalence (e.g. hot=AIT4_U2_512 + cold=AIF25_V3 / AIT2_U2_512 / AIF35_V3)
+// vs F32 reference computed from the exact dequantized hot/cold expert weights.
+static int test_quantized_bucket_equivalence(ggml_backend_t backend, const char * bname,
+                                             ggml_type t_hot_type, ggml_type t_cold_type) {
+    const int64_t E = 16, n_hot = 5, n_cold = 11;
+    const int64_t K = 512, M = 64, n_used = 4, n_tok = 4;
+
+    std::vector<uint16_t> perm((size_t) E);
+    uint16_t hs = 0, cs = 0;
+    for (int64_t e = 0; e < E; ++e) {
+        const bool hot = (e == 0 || e == 3 || e == 6 || e == 9 || e == 13);
+        perm[(size_t) e] = llama_moe_bucket_encode_perm(!hot, hot ? hs++ : cs++);
+    }
+    std::vector<float> hmap, cmap;
+    llama_moe_bucket_expand_maps(perm.data(), E, hmap, cmap);
+
+    std::mt19937 rng(20261217u + (uint32_t) t_hot_type * 13u + (uint32_t) t_cold_type);
+    std::uniform_real_distribution<float> dist(-0.4f, 0.4f);
+
+    const size_t hot_slice_bytes  = (size_t) M * ggml_row_size(t_hot_type,  K);
+    const size_t cold_slice_bytes = (size_t) M * ggml_row_size(t_cold_type, K);
+    std::vector<uint8_t> q_hot((size_t) n_hot * hot_slice_bytes);
+    std::vector<uint8_t> q_cold((size_t) n_cold * cold_slice_bytes);
+    std::vector<float>   w_deq_full((size_t) (K * M * E));
+
+    for (int64_t e = 0; e < E; ++e) {
+        const bool cold = llama_moe_bucket_is_cold(perm[(size_t) e]);
+        const uint16_t slot = llama_moe_bucket_slot(perm[(size_t) e]);
+        float * deq_dst = w_deq_full.data() + (size_t) e * (size_t) (K * M);
+        if (!cold) {
+            uint8_t * dst = q_hot.data() + (size_t) slot * hot_slice_bytes;
+            CHECK(fill_ai_slab_slice(t_hot_type, K, M, rng, dst, deq_dst), "fill & deq hot slice");
+        } else {
+            uint8_t * dst = q_cold.data() + (size_t) slot * cold_slice_bytes;
+            CHECK(fill_ai_slab_slice(t_cold_type, K, M, rng, dst, deq_dst), "fill & deq cold slice");
+        }
+    }
+
+    std::vector<float> x_in((size_t) (K * n_tok));
+    for (float & v : x_in) v = dist(rng);
+    std::vector<int32_t> sel((size_t) (n_used * n_tok));
+    for (int64_t t = 0; t < n_tok; ++t) {
+        for (int64_t u = 0; u < n_used; ++u) {
+            sel[(size_t) (t * n_used + u)] = (int32_t) ((t * 5 + u * 3 + 1) % E);
+        }
+    }
+
+    ggml_init_params p = { 8 * 1024 * 1024, nullptr, true };
+    ggml_context * ctx_w = ggml_init(p);
+    ggml_tensor * t_ref  = ggml_new_tensor_3d(ctx_w, GGML_TYPE_F32, K, M, E);
+    ggml_tensor * t_hot  = ggml_new_tensor_3d(ctx_w, t_hot_type,    K, M, n_hot);
+    ggml_tensor * t_cold = ggml_new_tensor_3d(ctx_w, t_cold_type,   K, M, n_cold);
+    ggml_tensor * t_hmap = ggml_new_tensor_1d(ctx_w, GGML_TYPE_F32, E);
+    ggml_tensor * t_cmap = ggml_new_tensor_1d(ctx_w, GGML_TYPE_F32, E);
+    ggml_tensor * t_x    = ggml_new_tensor_3d(ctx_w, GGML_TYPE_F32, K, 1, n_tok);
+    ggml_tensor * t_ids  = ggml_new_tensor_2d(ctx_w, GGML_TYPE_I32, n_used, n_tok);
+
+    ggml_backend_buffer_t buf_w = ggml_backend_alloc_ctx_tensors(ctx_w, backend);
+    CHECK(buf_w != nullptr, "allocate quantized bucket buffer");
+    ggml_backend_tensor_set(t_ref,  w_deq_full.data(), 0, w_deq_full.size() * sizeof(float));
+    ggml_backend_tensor_set(t_hot,  q_hot.data(),      0, q_hot.size());
+    ggml_backend_tensor_set(t_cold, q_cold.data(),     0, q_cold.size());
+    ggml_backend_tensor_set(t_hmap, hmap.data(),       0, hmap.size() * sizeof(float));
+    ggml_backend_tensor_set(t_cmap, cmap.data(),       0, cmap.size() * sizeof(float));
+    ggml_backend_tensor_set(t_x,    x_in.data(),       0, x_in.size() * sizeof(float));
+    ggml_backend_tensor_set(t_ids,  sel.data(),        0, sel.size()  * sizeof(int32_t));
+
+    ggml_context * ctx_g = ggml_init(p);
+    ggml_cgraph * gf = ggml_new_graph(ctx_g);
+    ggml_tensor * y_ref = ggml_mul_mat_id(ctx_g, t_ref, t_x, t_ids);
+    ggml_tensor * hot_ids  = llama_moe_bucket_remap_ids(ctx_g, t_hmap, t_ids, E);
+    ggml_tensor * cold_ids = llama_moe_bucket_remap_ids(ctx_g, t_cmap, t_ids, E);
+    ggml_tensor * y_spl = ggml_add(ctx_g,
+        ggml_mul_mat_id(ctx_g, t_hot,  t_x, hot_ids),
+        ggml_mul_mat_id(ctx_g, t_cold, t_x, cold_ids));
+
+    ggml_build_forward_expand(gf, y_ref);
+    ggml_build_forward_expand(gf, y_spl);
+
+    ggml_gallocr_t allocr = ggml_gallocr_new(ggml_backend_get_default_buffer_type(backend));
+    CHECK(ggml_gallocr_alloc_graph(allocr, gf), "alloc quantized bucket graph");
+    CHECK(ggml_backend_graph_compute(backend, gf) == GGML_STATUS_SUCCESS, "compute quantized bucket graph");
+
+    std::vector<float> out_ref((size_t) ggml_nelements(y_ref));
+    std::vector<float> out_spl((size_t) ggml_nelements(y_spl));
+    ggml_backend_tensor_get(y_ref, out_ref.data(), 0, out_ref.size() * sizeof(float));
+    ggml_backend_tensor_get(y_spl, out_spl.data(), 0, out_spl.size() * sizeof(float));
+
+    float max_diff = 0.0f;
+    // Q8_1 activation quantization on GPU/CPU adds ~1e-2 relative noise vs FP32 dot
+    const bool ok = check_finite_close(out_ref, out_spl, 0.15f, max_diff);
+
+    ggml_gallocr_free(allocr);
+    ggml_free(ctx_g);
+    ggml_backend_buffer_free(buf_w);
+    ggml_free(ctx_w);
+
+    printf("  [%s] test_quantized_bucket_equivalence(%s, hot=%s, cold=%s): max_abs_diff=%.2e\n",
+           ok ? "PASS" : "FAIL", bname, ggml_type_name(t_hot_type), ggml_type_name(t_cold_type), (double) max_diff);
+    CHECK(ok, "quantized mixed hot/cold bucket split must match dequantized reference");
+    return 0;
+}
+
+// Astra P1-1 targeted regression: U2_512 3D MoE skipped-route (-1) zeroing MUST work on CUDA
+// even when GGML_CUDA_AI_ID_SKIP_ZERO=0, no bank is registered, bucket_split_refs == 0,
+// and the destination buffer is prefilled with NaN across general-fallback token counts {9,16,32,63}
+// and n_used=10, n_tok=8 (MMV_ID_BN fallback).
+static int test_u2_512_nan_prefill_skip_zero(ggml_backend_t gpu, const char * bname) {
+    const ggml_type types[] = { GGML_TYPE_AIT2_U2_512, GGML_TYPE_AIT3_U2_512, GGML_TYPE_AIT4_U2_512 };
+    struct Case { int64_t n_used; int64_t n_tok; };
+    const Case cases[] = { {4, 9}, {4, 16}, {4, 32}, {4, 63}, {10, 8} };
+
+    const int64_t K = 512, M = 64, E = 12;
+    std::mt19937 rng(20261218u);
+    std::uniform_real_distribution<float> dist(-0.3f, 0.3f);
+
+    for (ggml_type wt : types) {
+        const size_t slice_bytes = (size_t) M * ggml_row_size(wt, K);
+        std::vector<uint8_t> q_w((size_t) E * slice_bytes);
+        for (int64_t e = 0; e < E; ++e) {
+            CHECK(fill_ai_slab_slice(wt, K, M, rng, q_w.data() + (size_t) e * slice_bytes, nullptr), "fill u2_512 test weights");
+        }
+
+        for (const auto & cs : cases) {
+            std::vector<float> x_in((size_t) (K * cs.n_tok));
+            for (float & v : x_in) v = dist(rng);
+            std::vector<int32_t> sel((size_t) (cs.n_used * cs.n_tok));
+            for (size_t i = 0; i < sel.size(); ++i) {
+                sel[i] = (i % 3 == 0) ? -1 : (int32_t) (i % (size_t) E);
+            }
+
+            ggml_init_params p = { 4 * 1024 * 1024, nullptr, true };
+            ggml_context * ctx_w = ggml_init(p);
+            ggml_tensor * t_w   = ggml_new_tensor_3d(ctx_w, wt,            K, M, E);
+            ggml_tensor * t_x   = ggml_new_tensor_3d(ctx_w, GGML_TYPE_F32, K, 1, cs.n_tok);
+            ggml_tensor * t_ids = ggml_new_tensor_2d(ctx_w, GGML_TYPE_I32, cs.n_used, cs.n_tok);
+            ggml_backend_buffer_t buf_w = ggml_backend_alloc_ctx_tensors(ctx_w, gpu);
+            CHECK(buf_w != nullptr, "alloc u2_512 skip-zero buffer");
+            ggml_backend_tensor_set(t_w,   q_w.data(),  0, q_w.size());
+            ggml_backend_tensor_set(t_x,   x_in.data(), 0, x_in.size() * sizeof(float));
+            ggml_backend_tensor_set(t_ids, sel.data(),  0, sel.size()  * sizeof(int32_t));
+
+            ggml_context * ctx_g = ggml_init(p);
+            ggml_cgraph * gf = ggml_new_graph(ctx_g);
+            ggml_tensor * y = ggml_mul_mat_id(ctx_g, t_w, t_x, t_ids);
+            ggml_build_forward_expand(gf, y);
+
+            ggml_gallocr_t allocr = ggml_gallocr_new(ggml_backend_get_default_buffer_type(gpu));
+            CHECK(ggml_gallocr_alloc_graph(allocr, gf), "alloc u2_512 skip-zero graph");
+
+            // Prefill destination tensor with NaN BEFORE compute to catch any unzeroed skipped route!
+            std::vector<float> nan_fill((size_t) ggml_nelements(y), std::numeric_limits<float>::quiet_NaN());
+            ggml_backend_tensor_set(y, nan_fill.data(), 0, nan_fill.size() * sizeof(float));
+
+            CHECK(ggml_backend_graph_compute(gpu, gf) == GGML_STATUS_SUCCESS, "compute u2_512 skip-zero graph");
+
+            std::vector<float> got((size_t) ggml_nelements(y));
+            ggml_backend_tensor_get(y, got.data(), 0, got.size() * sizeof(float));
+
+            for (int64_t tok = 0; tok < cs.n_tok; ++tok) {
+                for (int64_t u = 0; u < cs.n_used; ++u) {
+                    const int32_t eid = sel[(size_t) (tok * cs.n_used + u)];
+                    const size_t base = (size_t) ((tok * cs.n_used + u) * M);
+                    for (int64_t r = 0; r < M; ++r) {
+                        const float v = got[base + (size_t) r];
+                        CHECK(std::isfinite(v), "u2_512 output must have zero NaNs");
+                        if (eid < 0) {
+                            CHECK(v == 0.0f, "u2_512 skipped route (id < 0) must be strictly zeroed");
+                        }
+                    }
+                }
+            }
+
+            ggml_gallocr_free(allocr);
+            ggml_free(ctx_g);
+            ggml_backend_buffer_free(buf_w);
+            ggml_free(ctx_w);
+        }
+    }
+    printf("  [PASS] test_u2_512_nan_prefill_skip_zero(%s): all 3 U2_512 types x {n_tok=9,16,32,63 + 10x8} with NaN prefill\n", bname);
+    return 0;
+}
+
+int main() {
+    ggml_backend_load_all();
+
+    if (test_perm_validation() != 0) return 1;
+    if (test_regex_classification() != 0) return 1;
+
+    // Run U2_512 NaN-prefill skipped-route test FIRST with bucket_split_refs == 0 and GGML_CUDA_AI_ID_SKIP_ZERO=0!
+    ggml_backend_t gpu = nullptr;
+    std::string gpu_name;
+    for (size_t i = 0; i < ggml_backend_dev_count(); ++i) {
+        ggml_backend_dev_t dev = ggml_backend_dev_get(i);
+        if (ggml_backend_dev_type(dev) == GGML_BACKEND_DEVICE_TYPE_GPU) {
+            gpu = ggml_backend_dev_init(dev, nullptr);
+            if (gpu) {
+                gpu_name = ggml_backend_dev_name(dev);
+                break;
+            }
+        }
+    }
+    if (gpu) {
+        if (test_u2_512_nan_prefill_skip_zero(gpu, gpu_name.c_str()) != 0) {
+            ggml_backend_free(gpu);
+            return 1;
+        }
+    }
+
+    ggml_moe_bucket_split_add_ref(+1);
+    auto run_all_for = [&](ggml_backend_t backend, const char * bname) -> int {
+        if (test_moe_cache_sentinel_shape(backend, bname) != 0) return 1;
+        if (test_full_ffn_equivalence(backend, bname, /*merged_gate_up=*/false, /*use_pis_fold=*/false) != 0) return 1;
+        if (test_full_ffn_equivalence(backend, bname, /*merged_gate_up=*/true,  /*use_pis_fold=*/false) != 0) return 1;
+        if (test_full_ffn_equivalence(backend, bname, /*merged_gate_up=*/false, /*use_pis_fold=*/true)  != 0) return 1;
+        if (test_full_ffn_equivalence(backend, bname, /*merged_gate_up=*/true,  /*use_pis_fold=*/true)  != 0) return 1;
+        if (test_quantized_bucket_equivalence(backend, bname, GGML_TYPE_AIT4_U2_512, GGML_TYPE_AIF25_V3) != 0) return 1;
+        if (test_quantized_bucket_equivalence(backend, bname, GGML_TYPE_AIT4_U2_512, GGML_TYPE_AIT2_U2_512) != 0) return 1;
+        return 0;
+    };
+
+    ggml_backend_t cpu = ggml_backend_cpu_init();
+    int rc = run_all_for(cpu, "CPU");
+    ggml_backend_free(cpu);
+    if (rc != 0) {
+        if (gpu) ggml_backend_free(gpu);
+        ggml_moe_bucket_split_add_ref(-1);
+        return rc;
+    }
+    if (gpu) {
+        rc = run_all_for(gpu, gpu_name.c_str());
+        ggml_backend_free(gpu);
+        if (rc != 0) {
+            ggml_moe_bucket_split_add_ref(-1);
+            return rc;
+        }
+    }
+    ggml_moe_bucket_split_add_ref(-1);
+    printf("ALL test-moe-bucket checks PASSED!\n");
+    return 0;
+}

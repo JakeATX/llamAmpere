@@ -1,6 +1,7 @@
 #pragma once
 
 #include "llama-expmix.h"
+#include "llama-moe-bucket.h"
 #include "llama-arch.h"
 #include "llama-batch.h"
 #include "llama-hydra.h"
@@ -2043,6 +2044,8 @@ struct llm_graph_context {
     // fork (EXPMIX): the hot/cold expert banks of the next build_moe_ffn call (set by the model, consumed by the call;
     // llama-expmix.h); the call's own expert tensors are unused (null in a split file)
     mutable llama_expmix_bank moe_split;
+    // [B2] static 2-bucket fixed-stride hot/cold expert split (llama-moe-bucket.h); consumed by build_moe_ffn
+    mutable llama_moe_bucket_split moe_bucket;
     mutable bool          moe_defer_reduce     = false;
     mutable bool          moe_b1_bypass        = false; // [B1] hot bank call inside the routing phase: compute it now
     mutable ggml_tensor * moe_route_skip       = nullptr; // per-route value >= 0: the cold MUL_MAT_IDs may skip the route

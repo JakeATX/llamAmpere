@@ -210,9 +210,36 @@ void llama_model_deepseek41::load_arch_tensors(llama_model_loader & ml) {
         layer.ffn_exp_probs_b_vl = create_tensor(tn(LLM_TENSOR_FFN_EXP_PROBS_B_VL, "bias", i), {n_expert}, TENSOR_NOT_REQUIRED);
         layer.ffn_norm        = create_tensor(tn(LLM_TENSOR_FFN_NORM,        "weight", i), {n_embd}, 0);
 
-        layer.ffn_gate_exps = create_tensor(tn(LLM_TENSOR_FFN_GATE_EXPS, "weight", i), {n_embd,   n_ff_exp, n_expert}, 0);
-        layer.ffn_down_exps = create_tensor(tn(LLM_TENSOR_FFN_DOWN_EXPS, "weight", i), {n_ff_exp, n_embd,   n_expert}, 0);
-        layer.ffn_up_exps   = create_tensor(tn(LLM_TENSOR_FFN_UP_EXPS,   "weight", i), {n_embd,   n_ff_exp, n_expert}, 0);
+        if (ml.get_tensor_meta(tn(LLM_TENSOR_FFN_EXPS_PERM, "weight", i).str().c_str())) {
+            // [B2] Static 2-bucket fixed-stride hot/cold expert split (disjoint E_hot + E_cold == n_expert)
+            const ggml_tensor * hot_dn_meta  = ml.get_tensor_meta(tn(LLM_TENSOR_FFN_DOWN_EXPS_HOT,  "weight", i).str().c_str());
+            const ggml_tensor * cold_dn_meta = ml.get_tensor_meta(tn(LLM_TENSOR_FFN_DOWN_EXPS_COLD, "weight", i).str().c_str());
+            if (!hot_dn_meta || !cold_dn_meta) {
+                throw std::runtime_error(format("deepseek41: layer %d: ffn_exps_perm present without hot/cold down experts", i));
+            }
+            const int64_t n_hot  = hot_dn_meta->ne[2];
+            const int64_t n_cold = cold_dn_meta->ne[2];
+            if (n_hot <= 0 || n_cold <= 0 || n_hot + n_cold != n_expert) {
+                throw std::runtime_error(format("deepseek41: layer %d: hot (%lld) + cold (%lld) != n_expert (%lld)",
+                        i, (long long) n_hot, (long long) n_cold, (long long) n_expert));
+            }
+            layer.ffn_exps_perm      = create_tensor(tn(LLM_TENSOR_FFN_EXPS_PERM,      "weight", i), {n_expert}, 0);
+            layer.ffn_down_exps_hot  = create_tensor(tn(LLM_TENSOR_FFN_DOWN_EXPS_HOT,  "weight", i), {n_ff_exp, n_embd, n_hot},  0);
+            layer.ffn_down_exps_cold = create_tensor(tn(LLM_TENSOR_FFN_DOWN_EXPS_COLD, "weight", i), {n_ff_exp, n_embd, n_cold}, 0);
+            if (ml.get_tensor_meta(tn(LLM_TENSOR_FFN_GATE_UP_EXPS_HOT, "weight", i).str().c_str())) {
+                layer.ffn_gate_up_exps_hot  = create_tensor(tn(LLM_TENSOR_FFN_GATE_UP_EXPS_HOT,  "weight", i), {n_embd, 2 * n_ff_exp, n_hot},  0);
+                layer.ffn_gate_up_exps_cold = create_tensor(tn(LLM_TENSOR_FFN_GATE_UP_EXPS_COLD, "weight", i), {n_embd, 2 * n_ff_exp, n_cold}, 0);
+            } else {
+                layer.ffn_gate_exps_hot  = create_tensor(tn(LLM_TENSOR_FFN_GATE_EXPS_HOT,  "weight", i), {n_embd, n_ff_exp, n_hot},  0);
+                layer.ffn_up_exps_hot    = create_tensor(tn(LLM_TENSOR_FFN_UP_EXPS_HOT,    "weight", i), {n_embd, n_ff_exp, n_hot},  0);
+                layer.ffn_gate_exps_cold = create_tensor(tn(LLM_TENSOR_FFN_GATE_EXPS_COLD, "weight", i), {n_embd, n_ff_exp, n_cold}, 0);
+                layer.ffn_up_exps_cold   = create_tensor(tn(LLM_TENSOR_FFN_UP_EXPS_COLD,   "weight", i), {n_embd, n_ff_exp, n_cold}, 0);
+            }
+        } else {
+            layer.ffn_gate_exps = create_tensor(tn(LLM_TENSOR_FFN_GATE_EXPS, "weight", i), {n_embd,   n_ff_exp, n_expert}, 0);
+            layer.ffn_down_exps = create_tensor(tn(LLM_TENSOR_FFN_DOWN_EXPS, "weight", i), {n_ff_exp, n_embd,   n_expert}, 0);
+            layer.ffn_up_exps   = create_tensor(tn(LLM_TENSOR_FFN_UP_EXPS,   "weight", i), {n_embd,   n_ff_exp, n_expert}, 0);
+        }
 
         layer.ffn_gate_shexp = create_tensor(tn(LLM_TENSOR_FFN_GATE_SHEXP, "weight", i), {n_embd, n_ff_exp * n_expert_shared}, 0);
         layer.ffn_down_shexp = create_tensor(tn(LLM_TENSOR_FFN_DOWN_SHEXP, "weight", i), {n_ff_exp * n_expert_shared, n_embd}, 0);
@@ -1050,6 +1077,18 @@ llama_model_deepseek41::graph::graph(const llm_graph_params & params) :
             exp_probs_b = layer.ffn_exp_probs_b_vl;
         }
 
+        if (layer.has_moe_bucket_split()) {
+            moe_bucket.gate[0]    = layer.ffn_gate_exps_hot;
+            moe_bucket.up[0]      = layer.ffn_up_exps_hot;
+            moe_bucket.gate_up[0] = layer.ffn_gate_up_exps_hot;
+            moe_bucket.down[0]    = layer.ffn_down_exps_hot;
+            moe_bucket.gate[1]    = layer.ffn_gate_exps_cold;
+            moe_bucket.up[1]      = layer.ffn_up_exps_cold;
+            moe_bucket.gate_up[1] = layer.ffn_gate_up_exps_cold;
+            moe_bucket.down[1]    = layer.ffn_down_exps_cold;
+            moe_bucket.map[0]     = layer.ffn_exps_bucket_hot_map;
+            moe_bucket.map[1]     = layer.ffn_exps_bucket_cold_map;
+        }
         // the reference normalizes only when it routes to more than one expert
         ggml_tensor * moe_out = build_moe_ffn(cur,
                 layer.ffn_gate_inp,

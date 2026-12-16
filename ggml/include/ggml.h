@@ -3645,6 +3645,8 @@ extern "C" {
     GGML_API void            ggml_moe_bank_unregister(const void * weight_data);
     // true once some registered tensor has bank experts (a model with hot-bank tensors is loaded)
     GGML_API bool            ggml_moe_bank_any       (void);
+    GGML_API void            ggml_moe_bucket_split_add_ref(int delta);
+    GGML_API bool            ggml_moe_bucket_split_any(void);
     // fork AIPFIX ONEPATH: true while the CUDA expert cache's device tables carry the bank rows of every banked tensor
     // (the one path computes bank routes from them); false before the tables exist, when they were refused, or after
     GGML_API void            ggml_moe_bank_onepath_set_live(bool live);

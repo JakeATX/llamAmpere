@@ -13,6 +13,7 @@
 #include "llama-mmap.h"
 #include "llama-cparams.h"
 #include "llama-model-loader.h"
+#include "llama-moe-bucket.h"
 #include "llama-moe-nvme.h"
 #include "llama-moe-ram-tier.h"
 
@@ -766,12 +767,12 @@ struct ggml_backend_meta_split_state llama_meta_device_get_split_state(const str
     static const std::regex pattern_kda_conv1d      ("blk\\.\\d*\\.ssm_conv1d_(q|k|v)\\.weight");
     static const std::regex pattern_kda_gate_b      ("blk\\.\\d*\\.ssm_(f|g)_b\\.weight");
 
-    static const std::regex pattern_ffn_up_weight     ("blk\\.\\d*\\.ffn_up(_exps)?.weight");
+    static const std::regex pattern_ffn_up_weight     ("blk\\.\\d*\\.ffn_up(_exps(_hot|_cold)?)?.weight");
     static const std::regex pattern_ffn_up_bias       ("blk\\.\\d*\\.ffn_up(_exps)?.bias");
-    static const std::regex pattern_ffn_gate_weight   ("blk\\.\\d*\\.ffn_gate(_exps)?.weight");
+    static const std::regex pattern_ffn_gate_weight   ("blk\\.\\d*\\.ffn_gate(_exps(_hot|_cold)?)?.weight");
     static const std::regex pattern_ffn_gate_bias     ("blk\\.\\d*\\.ffn_gate(_exps)?.bias");
-    static const std::regex pattern_ffn_gate_up_weight("blk\\.\\d*\\.ffn_gate_up(_exps)?.weight");
-    static const std::regex pattern_ffn_down_weight   ("blk\\.\\d*\\.ffn_down(_exps)?.weight");
+    static const std::regex pattern_ffn_gate_up_weight("blk\\.\\d*\\.ffn_gate_up(_exps(_hot|_cold)?)?.weight");
+    static const std::regex pattern_ffn_down_weight   ("blk\\.\\d*\\.ffn_down(_exps(_hot|_cold)?)?.weight");
     static const std::regex pattern_ffn_down_bias         ("blk\\.\\d*\\.ffn_down.bias");
     static const std::regex pattern_ffn_down_exps_bias    ("blk\\.\\d*\\.ffn_down_exps.bias");
     static const std::regex pattern_ffn_up_shexp_weight   ("blk\\.\\d*\\.ffn_up_shexp.weight");
@@ -1078,7 +1079,7 @@ struct ggml_backend_meta_split_state llama_meta_device_get_split_state(const str
                 return get_tensor_config_impl(GGML_BACKEND_SPLIT_AXIS_MIRRORED);
             }
             if (ud->model->arch == LLM_ARCH_DEEPSEEK41 && llm_dsv41_ep2_on()) {
-                static const std::regex pattern_dsv41_exps_weight("blk\\.\\d*\\.ffn_(up|gate|gate_up|down)_exps\\.weight");
+                static const std::regex pattern_dsv41_exps_weight("blk\\.\\d*\\.ffn_(up|gate|gate_up|down)_exps(_hot|_cold)?\\.weight");
                 if (std::regex_match(tensor_name, pattern_dsv41_exps_weight)) {
                     // [EP2] routed experts stay intact (un-sliced) on each GPU; even experts run on GPU 0 and
                     // odd experts run on GPU 1 via MUL_MAT_ID id < 0 skip, with zero duplicate VRAM storage.
@@ -1217,18 +1218,27 @@ struct ggml_backend_meta_split_state llama_meta_device_get_split_state(const str
             return get_tensor_config_impl(exact_active ? GGML_BACKEND_SPLIT_AXIS_MIRRORED : GGML_BACKEND_SPLIT_AXIS_0);
         }
 
-        // FFN
+        // FFN (including [B2] static 2-bucket _exps_hot / _exps_cold tensors)
+        auto ffn_down_ref = [&]() -> const char * {
+            if (tensor_name.size() >= 11 && tensor_name.compare(tensor_name.size() - 11, 11, "_hot.weight") == 0) {
+                return "ffn_down_exps_hot.weight";
+            }
+            if (tensor_name.size() >= 12 && tensor_name.compare(tensor_name.size() - 12, 12, "_cold.weight") == 0) {
+                return "ffn_down_exps_cold.weight";
+            }
+            return "ffn_down_exps.weight";
+        };
         if (std::regex_match(tensor_name, pattern_ffn_up_weight) || std::regex_match(tensor_name, pattern_ffn_gate_weight)) {
-            return get_tensor_config_impl(GGML_BACKEND_SPLIT_AXIS_1, "ffn_down.weight", "ffn_down_exps.weight");
+            return get_tensor_config_impl(GGML_BACKEND_SPLIT_AXIS_1, "ffn_down.weight", ffn_down_ref());
         }
         if (std::regex_match(tensor_name, pattern_ffn_up_bias) || std::regex_match(tensor_name, pattern_ffn_gate_bias)) {
             return get_tensor_config_impl(GGML_BACKEND_SPLIT_AXIS_0, "ffn_down.weight", "ffn_down_exps.weight");
         }
         if (std::regex_match(tensor_name, pattern_ffn_gate_up_weight)) {
-            return get_tensor_config_impl(GGML_BACKEND_SPLIT_AXIS_1, "ffn_down.weight", "ffn_down_exps.weight");
+            return get_tensor_config_impl(GGML_BACKEND_SPLIT_AXIS_1, "ffn_down.weight", ffn_down_ref());
         }
         if (std::regex_match(tensor_name, pattern_ffn_down_weight)) {
-            return get_tensor_config_impl(exact_active ? GGML_BACKEND_SPLIT_AXIS_MIRRORED : GGML_BACKEND_SPLIT_AXIS_0, "ffn_down.weight", "ffn_down_exps.weight");
+            return get_tensor_config_impl(exact_active ? GGML_BACKEND_SPLIT_AXIS_MIRRORED : GGML_BACKEND_SPLIT_AXIS_0, "ffn_down.weight", ffn_down_ref());
         }
         if (std::regex_match(tensor_name, pattern_ffn_down_bias)) {
             return get_tensor_config_impl(GGML_BACKEND_SPLIT_AXIS_MIRRORED);
@@ -1728,7 +1738,9 @@ struct ggml_backend_meta_split_state llama_meta_device_get_split_state(const str
                  std::regex_match(tensor_name, pattern_ffn_gate_bias) ||
                  std::regex_match(tensor_name, pattern_ffn_gate_up_weight) ||
                  std::regex_match(tensor_name, pattern_ffn_down_weight)) &&
-                tensor_name.find("_exps.") != std::string::npos;
+                (tensor_name.find("_exps.") != std::string::npos ||
+                 tensor_name.find("_exps_hot.") != std::string::npos ||
+                 tensor_name.find("_exps_cold.") != std::string::npos);
         if (is_shexp ||
                 std::regex_match(tensor_name, pattern_ffn_up_weight) || std::regex_match(tensor_name, pattern_ffn_up_bias) ||
                 std::regex_match(tensor_name, pattern_ffn_gate_weight) || std::regex_match(tensor_name, pattern_ffn_gate_bias) ||
@@ -1749,7 +1761,11 @@ struct ggml_backend_meta_split_state llama_meta_device_get_split_state(const str
             const int64_t ffn_ai_req = is_shexp
                 ? ai_layer_req(il, {{"ffn_gate_shexp.weight", 1}, {"ffn_up_shexp.weight", 1}, {"ffn_down_shexp.weight", 0}})
                 : is_exps
-                ? ai_layer_req(il, {{"ffn_gate_exps.weight", 1}, {"ffn_up_exps.weight", 1}, {"ffn_gate_up_exps.weight", 1}, {"ffn_down_exps.weight", 0}})
+                ? ai_layer_req(il, {
+                    {"ffn_gate_exps.weight", 1}, {"ffn_up_exps.weight", 1}, {"ffn_gate_up_exps.weight", 1}, {"ffn_down_exps.weight", 0},
+                    {"ffn_gate_exps_hot.weight", 1}, {"ffn_up_exps_hot.weight", 1}, {"ffn_gate_up_exps_hot.weight", 1}, {"ffn_down_exps_hot.weight", 0},
+                    {"ffn_gate_exps_cold.weight", 1}, {"ffn_up_exps_cold.weight", 1}, {"ffn_gate_up_exps_cold.weight", 1}, {"ffn_down_exps_cold.weight", 0},
+                  })
                 : ai_layer_req(il, {{"ffn_gate.weight", 1}, {"ffn_up.weight", 1}, {"ffn_gate_up.weight", 1}, {"ffn_down.weight", 0}});
             const int64_t blck_size_perf = std::lcm(std::lcm(blck_size, ink_nvfp4_64 ? int64_t(64) : int64_t(128)), ffn_ai_req);
             GGML_ASSERT(segments.size() == 1);
@@ -1880,13 +1896,21 @@ struct ggml_backend_meta_split_state llama_meta_device_get_split_state(const str
         tc.axis = follows ? GGML_BACKEND_SPLIT_AXIS_0 : GGML_BACKEND_SPLIT_AXIS_MIRRORED;
     }
 
-    // Shared experts whose intermediate dimension cannot split cleanly across ud->n_devices (e.g. narrow shexp or
-    // wide-block AI+ quant) mirror cleanly as a cohesive FFN group rather than aborting layer load.
+    // Shared experts and [B2] static 2-bucket routed experts whose intermediate dimension cannot split cleanly across
+    // ud->n_devices (e.g. narrow shexp or K=512 U2_512 on 2 GPUs) mirror cleanly as a cohesive FFN group rather than
+    // aborting layer load.
     const bool is_shexp_tensor =
             std::regex_match(tensor_name, pattern_ffn_up_shexp_weight) ||
             std::regex_match(tensor_name, pattern_ffn_gate_shexp_weight) ||
             std::regex_match(tensor_name, pattern_ffn_down_shexp_weight);
-    if (is_shexp_tensor && tc.axis >= 0 && tc.axis < GGML_MAX_DIMS) {
+    const bool is_bucket_exps_tensor =
+            (std::regex_match(tensor_name, pattern_ffn_up_weight) ||
+             std::regex_match(tensor_name, pattern_ffn_gate_weight) ||
+             std::regex_match(tensor_name, pattern_ffn_gate_up_weight) ||
+             std::regex_match(tensor_name, pattern_ffn_down_weight)) &&
+            (tensor_name.find("_exps_hot.") != std::string::npos ||
+             tensor_name.find("_exps_cold.") != std::string::npos);
+    if ((is_shexp_tensor || is_bucket_exps_tensor) && tc.axis >= 0 && tc.axis < GGML_MAX_DIMS) {
         const int64_t blck_s = ggml_blck_size(tc.tensor_axis_0->type);
         const std::vector<std::pair<int64_t, uint32_t>> segs_s = get_split_segments(tc.axis, tc.il);
         const std::vector<int64_t> gran_s = get_split_granularity(blck_s, tc.il, segs_s);
@@ -2489,6 +2513,189 @@ llama_model::llama_model(const llama_model_params & params) : params(params), pi
     pimpl->has_tensor_overrides = params.tensor_buft_overrides && params.tensor_buft_overrides[0].pattern;
 }
 
+void llama_model::init_moe_bucket_splits(bool no_alloc) {
+    std::vector<size_t> split_layers;
+    for (size_t il = 0; il < layers.size(); ++il) {
+        if (layers[il].ffn_exps_perm != nullptr) {
+            split_layers.push_back(il);
+        }
+    }
+    if (split_layers.empty()) {
+        return;
+    }
+
+    if (split_mode() == LLAMA_SPLIT_MODE_TENSOR && llm_dsv41_ep2_on()) {
+        throw std::runtime_error(
+            "moe-bucket: LLAMA_DSV41_EP2=1 is not yet supported with static 2-bucket split MoE models; unset LLAMA_DSV41_EP2 and use -sm layer");
+    }
+    if (hydra.on) {
+        throw std::runtime_error(
+            "moe-bucket: LLAMA_TSPLIT_HYDRA is not yet supported with static 2-bucket split MoE models; unset LLAMA_TSPLIT_HYDRA");
+    }
+
+    struct pending_map {
+        size_t               il;
+        ggml_tensor        * hot_map  = nullptr;
+        ggml_tensor        * cold_map = nullptr;
+        std::vector<float>   hot_vals;
+        std::vector<float>   cold_vals;
+    };
+
+    struct perm_map_key {
+        const ggml_tensor          * perm_t;
+        ggml_backend_buffer_type_t   buft;
+        int64_t                      n_hot;
+        int64_t                      n_cold;
+        bool operator==(const perm_map_key & o) const {
+            return perm_t == o.perm_t && buft == o.buft && n_hot == o.n_hot && n_cold == o.n_cold;
+        }
+    };
+    struct perm_map_key_hash {
+        size_t operator()(const perm_map_key & k) const {
+            size_t h = std::hash<const void *>{}(k.perm_t);
+            h ^= std::hash<const void *>{}(k.buft) + 0x9e3779b9u + (h << 6) + (h >> 2);
+            h ^= std::hash<int64_t>{}(k.n_hot)     + 0x9e3779b9u + (h << 6) + (h >> 2);
+            h ^= std::hash<int64_t>{}(k.n_cold)    + 0x9e3779b9u + (h << 6) + (h >> 2);
+            return h;
+        }
+    };
+
+    std::unordered_map<ggml_backend_buffer_type_t, ggml_context_ptr> buft_ctxs;
+    std::unordered_map<ggml_backend_buffer_type_t, std::vector<pending_map>> buft_maps;
+    std::unordered_map<perm_map_key, std::pair<ggml_tensor *, ggml_tensor *>, perm_map_key_hash> shared_perm_maps;
+
+    size_t n_unique = 0;
+    for (size_t il : split_layers) {
+        auto & layer = layers[il];
+        ggml_tensor * perm_t = layer.ffn_exps_perm;
+        if (perm_t->type != GGML_TYPE_I16 || ggml_n_dims(perm_t) != 1 || perm_t->ne[0] <= 0) {
+            throw std::runtime_error(format("moe-bucket: layer %zu: ffn_exps_perm must be 1D I16 [n_expert]", il));
+        }
+        if (!layer.ffn_down_exps_hot || !layer.ffn_down_exps_cold) {
+            throw std::runtime_error(format("moe-bucket: layer %zu: missing ffn_down_exps_hot or ffn_down_exps_cold", il));
+        }
+        const int64_t n_expert = perm_t->ne[0];
+        const int64_t n_hot    = layer.ffn_down_exps_hot->ne[2];
+        const int64_t n_cold   = layer.ffn_down_exps_cold->ne[2];
+
+        const bool has_split_gu  = layer.ffn_gate_exps_hot && layer.ffn_up_exps_hot &&
+                                   layer.ffn_gate_exps_cold && layer.ffn_up_exps_cold;
+        const bool has_merged_gu = layer.ffn_gate_up_exps_hot && layer.ffn_gate_up_exps_cold;
+        if (!has_split_gu && !has_merged_gu) {
+            throw std::runtime_error(format("moe-bucket: layer %zu: incomplete hot/cold gate/up expert tensors", il));
+        }
+        if (has_split_gu && (layer.ffn_gate_exps_hot->ne[2] != n_hot || layer.ffn_up_exps_hot->ne[2] != n_hot ||
+                             layer.ffn_gate_exps_cold->ne[2] != n_cold || layer.ffn_up_exps_cold->ne[2] != n_cold)) {
+            throw std::runtime_error(format("moe-bucket: layer %zu: hot/cold gate/up expert counts mismatch down", il));
+        }
+        if (has_merged_gu && (layer.ffn_gate_up_exps_hot->ne[2] != n_hot || layer.ffn_gate_up_exps_cold->ne[2] != n_cold)) {
+            throw std::runtime_error(format("moe-bucket: layer %zu: hot/cold gate_up expert counts mismatch down", il));
+        }
+
+        // Allocate derived F32 maps on the layer's actual compute device (prefer non-host expert or router buffer
+        // rather than I16 perm_t which CUDA GET_ROWS places on CPU).
+        ggml_backend_buffer_type_t buft = nullptr;
+        for (const ggml_tensor * cand : { layer.ffn_down_exps_hot, layer.ffn_gate_exps_hot, layer.ffn_gate_up_exps_hot,
+                                          layer.ffn_down_exps_cold, layer.ffn_gate_inp }) {
+            if (cand != nullptr && cand->buffer != nullptr) {
+                ggml_backend_buffer_type_t cb = ggml_backend_buffer_get_type(cand->buffer);
+                if (cb != nullptr && !ggml_backend_buft_is_host(cb)) {
+                    buft = cb;
+                    break;
+                }
+            }
+        }
+        if (buft == nullptr) {
+            buft = ggml_backend_cpu_buffer_type();
+        }
+
+        const perm_map_key key { perm_t, buft, n_hot, n_cold };
+        auto shared_it = shared_perm_maps.find(key);
+        if (shared_it != shared_perm_maps.end()) {
+            layer.ffn_exps_bucket_hot_map  = shared_it->second.first;
+            layer.ffn_exps_bucket_cold_map = shared_it->second.second;
+            continue;
+        }
+
+        std::vector<uint16_t> perm;
+        if (!no_alloc) {
+            perm.resize((size_t) n_expert);
+            ggml_backend_tensor_get(perm_t, perm.data(), 0, (size_t) n_expert * sizeof(uint16_t));
+            std::string err;
+            if (!llama_moe_bucket_validate_perm(perm.data(), n_expert, n_hot, n_cold, &err)) {
+                throw std::runtime_error(format("moe-bucket: layer %zu: invalid ffn_exps_perm: %s", il, err.c_str()));
+            }
+        }
+
+        auto & ctx_ptr = buft_ctxs[buft];
+        if (!ctx_ptr) {
+            const size_t max_tensors = 2 * split_layers.size() + 4;
+            ggml_init_params ip = {
+                /*.mem_size   =*/ max_tensors * ggml_tensor_overhead(),
+                /*.mem_buffer =*/ nullptr,
+                /*.no_alloc   =*/ true,
+            };
+            ctx_ptr.reset(ggml_init(ip));
+            if (!ctx_ptr) {
+                throw std::runtime_error("moe-bucket: failed to allocate ggml context for derived bucket maps");
+            }
+        }
+
+        pending_map pm;
+        pm.il       = il;
+        pm.hot_map  = ggml_new_tensor_1d(ctx_ptr.get(), GGML_TYPE_F32, n_expert);
+        pm.cold_map = ggml_new_tensor_1d(ctx_ptr.get(), GGML_TYPE_F32, n_expert);
+        ggml_format_name(pm.hot_map,  "blk.%zu.ffn_exps_bucket_hot_map",  il);
+        ggml_format_name(pm.cold_map, "blk.%zu.ffn_exps_bucket_cold_map", il);
+        if (!no_alloc) {
+            llama_moe_bucket_expand_maps(perm.data(), n_expert, pm.hot_vals, pm.cold_vals);
+        }
+
+        layer.ffn_exps_bucket_hot_map  = pm.hot_map;
+        layer.ffn_exps_bucket_cold_map = pm.cold_map;
+        shared_perm_maps[key] = { pm.hot_map, pm.cold_map };
+        buft_maps[buft].push_back(std::move(pm));
+        ++n_unique;
+    }
+
+    for (auto & [buft, ctx_ptr] : buft_ctxs) {
+        ggml_backend_buffer_ptr buf;
+        if (no_alloc) {
+            // Fit/reserve dry run: 0-size placeholder buffer on the exact destination buft (matching hydra_make_twins)
+            buf.reset(ggml_backend_buft_alloc_buffer(buft, /*size=*/ 0));
+            if (!buf) {
+                throw std::runtime_error("moe-bucket: failed to allocate placeholder buffer for derived bucket maps");
+            }
+            ggml_backend_buffer_set_usage(buf.get(), GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
+            for (const auto & pm : buft_maps[buft]) {
+                pm.hot_map->buffer  = buf.get();
+                pm.cold_map->buffer = buf.get();
+            }
+        } else {
+            buf.reset(ggml_backend_alloc_ctx_tensors_from_buft(ctx_ptr.get(), buft));
+            if (!buf) {
+                throw std::runtime_error("moe-bucket: failed to allocate device buffer for derived bucket maps");
+            }
+            ggml_backend_buffer_set_usage(buf.get(), GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
+            for (const auto & pm : buft_maps[buft]) {
+                ggml_backend_tensor_set(pm.hot_map,  pm.hot_vals.data(),  0, pm.hot_vals.size()  * sizeof(float));
+                ggml_backend_tensor_set(pm.cold_map, pm.cold_vals.data(), 0, pm.cold_vals.size() * sizeof(float));
+            }
+        }
+        std::vector<ggml_backend_buffer_ptr> bufs;
+        bufs.push_back(std::move(buf));
+        pimpl->ctxs_bufs.emplace_back(std::move(ctx_ptr), std::move(bufs));
+    }
+
+    if (!no_alloc) {
+        if (!has_moe_bucket_splits) {
+            has_moe_bucket_splits = true;
+            ggml_moe_bucket_split_add_ref(+1);
+        }
+        LLAMA_LOG_INFO("[moe-bucket] loaded %zu static 2-bucket fixed-stride MoE layers\n", n_unique);
+    }
+}
+
 llama_model::~llama_model() {
     // Join any background PLE warm-up threads while tensor buffers and mappings are still intact.
     ple_warm.reset();
@@ -2501,6 +2708,9 @@ llama_model::~llama_model() {
     }
     llama_moe_nvme_global_release(this); // fork (NVMETIER): no-op unless LLAMA_MOE_NVME_TIER=1
     llama_moe_ram_tier_global_release(this); // fork (MOE-RAM-TIER): zero-overhead no-op when inactive
+    if (has_moe_bucket_splits) {
+        ggml_moe_bucket_split_add_ref(-1);
+    }
     for (const void * data : moe_bank_registered) {
         ggml_moe_bank_unregister(data);
     }
@@ -3829,6 +4039,7 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
     }
 
     if (ml.no_alloc) {
+        init_moe_bucket_splits(/*no_alloc=*/true); // [B2] placeholder derived maps for fit/reserve graph
         load_head_hotword(-1); // HOTWORD-ROWS: placeholder tensors so the fit counts them (no-op when unset)
         hydra_make_twins(); // HYDRA: placeholder card-1 copies, so the reserve graph of the fit run has them (no-op without the policy)
         return true;
@@ -3860,6 +4071,7 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
             return false;
         }
     }
+    init_moe_bucket_splits();
     load_arch_data_post();
     hydra_make_twins(); // HYDRA: the card-1 copies of the data-parallel layers' weights (no-op without the policy)
     if (llama_moe_nvme_enabled()) {
@@ -4295,6 +4507,8 @@ void llama_model_base::load_hparams_hadamard(llama_model_loader & ml) {
                 "attn_q", "attn_k", "attn_v", "attn_qkv", "attn_gate", "attn_output",
                 "ffn_gate", "ffn_up", "ffn_down",
                 "ffn_gate_exps", "ffn_up_exps", "ffn_down_exps", "ffn_gate_up_exps",
+                "ffn_gate_exps_hot", "ffn_gate_exps_cold", "ffn_up_exps_hot", "ffn_up_exps_cold",
+                "ffn_down_exps_hot", "ffn_down_exps_cold", "ffn_gate_up_exps_hot", "ffn_gate_up_exps_cold",
                 "ffn_gate_shexp", "ffn_up_shexp", "ffn_down_shexp",
                 "ssm_out",
                 "shortconv.in_proj", "shortconv.out_proj",

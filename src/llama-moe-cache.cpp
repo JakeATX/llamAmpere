@@ -260,7 +260,10 @@ struct moe_cache_lru {
         }
         uniq.clear();
         for (size_t i = 0; i < n_ids; ++i) {
-            GGML_ASSERT(ids[i] >= 0 && ids[i] < n_expert);
+            // [B2] Skipped routes (< 0 or sentinel == n_expert) belong to the other bucket and do not touch cache slots.
+            if (ids[i] < 0 || ids[i] >= n_expert) {
+                continue;
+            }
             if (seen[ids[i]] != seen_gen) {
                 seen[ids[i]] = seen_gen;
                 uniq.push_back(ids[i]);
@@ -291,7 +294,9 @@ struct moe_cache_lru {
         if (few_rows > 0) {
             miss_rows.assign(n_expert, 0);
             for (size_t i = 0; i < n_ids; ++i) {
-                miss_rows[ids[i]]++;
+                if (ids[i] >= 0 && ids[i] < n_expert) {
+                    miss_rows[ids[i]]++;
+                }
             }
             for (int32_t e : misses) {
                 n_c += miss_rows[e] <= few_rows ? 1 : 0;
@@ -404,9 +409,36 @@ struct moe_cache_lru {
     }
 };
 
-// gate, up, down or gate_up, down
+static bool llama_moe_cache_is_host_weight(const ggml_tensor * t);
+
+// gate, up, down or gate_up, down (for B2 static 2-bucket split layers, returns the host-resident cold bucket
+// if offloaded, or host-resident hot bucket otherwise, keeping fixed uniform ne[2] per cached layer).
 static std::vector<ggml_tensor *> llama_moe_cache_layer_experts(const llama_layer & layer) {
     std::vector<ggml_tensor *> res;
+    if (layer.has_moe_bucket_split()) {
+        std::vector<ggml_tensor *> cold;
+        for (ggml_tensor * t : { layer.ffn_gate_up_exps_cold, layer.ffn_gate_exps_cold, layer.ffn_up_exps_cold, layer.ffn_down_exps_cold }) {
+            if (t != nullptr) {
+                cold.push_back(t);
+            }
+        }
+        bool cold_host = !cold.empty();
+        for (const ggml_tensor * t : cold) {
+            if (!llama_moe_cache_is_host_weight(t)) {
+                cold_host = false;
+                break;
+            }
+        }
+        if (cold_host) {
+            return cold;
+        }
+        for (ggml_tensor * t : { layer.ffn_gate_up_exps_hot, layer.ffn_gate_exps_hot, layer.ffn_up_exps_hot, layer.ffn_down_exps_hot }) {
+            if (t != nullptr) {
+                res.push_back(t);
+            }
+        }
+        return res;
+    }
     for (ggml_tensor * t : { layer.ffn_gate_up_exps, layer.ffn_gate_exps, layer.ffn_up_exps, layer.ffn_down_exps }) {
         if (t != nullptr) {
             res.push_back(t);
@@ -1380,16 +1412,17 @@ struct llama_moe_cache::impl {
                     ggml_format_name(cached, "moe_cache.%s", l.experts[ip]->name);
                     bindings[l.experts[ip]] = { il, (int32_t) ip, cached };
                 }
-                l.slot_map = ggml_new_tensor_2d(ctx_host.get(), GGML_TYPE_I32, 1, g.ref[0]->ne[2]);
+                const int64_t map_rows = g.ref[0]->ne[2] + (model.layers[il].has_moe_bucket_split() ? 1 : 0);
+                l.slot_map = ggml_new_tensor_2d(ctx_host.get(), GGML_TYPE_I32, 1, map_rows);
                 ggml_format_name(l.slot_map, "moe_cache.slot_map-%d", il);
                 layer_of[l.slot_map] = { il, false };
                 buf_host_size += GGML_PAD(ggml_nbytes(l.slot_map), alignment_host);
                 if (cpu_tier_on) {
-                    l.slot_map_cpu = ggml_new_tensor_2d(ctx_host.get(), GGML_TYPE_I32, 1, g.ref[0]->ne[2]);
+                    l.slot_map_cpu = ggml_new_tensor_2d(ctx_host.get(), GGML_TYPE_I32, 1, map_rows);
                     ggml_format_name(l.slot_map_cpu, "moe_cache.slot_map_cpu-%d", il);
                     layer_of[l.slot_map_cpu] = { il, true };
                     buf_host_size += GGML_PAD(ggml_nbytes(l.slot_map_cpu), alignment_host);
-                    l.cpu_map = ggml_new_tensor_2d(ctx_host.get(), GGML_TYPE_I32, 1, g.ref[0]->ne[2]);
+                    l.cpu_map = ggml_new_tensor_2d(ctx_host.get(), GGML_TYPE_I32, 1, map_rows);
                     ggml_format_name(l.cpu_map, "moe_cache.cpu_map-%d", il);
                     buf_host_size += GGML_PAD(ggml_nbytes(l.cpu_map), alignment_host);
                 }
@@ -1448,12 +1481,18 @@ struct llama_moe_cache::impl {
                     if (layers[il].slot_map != nullptr) {
                         int32_t * slots = (int32_t *) layers[il].slot_map->data;
                         std::fill(slots, slots + layers[il].slot_map->ne[1], g.lru.empty);
+                        if (layers[il].slot_map->ne[1] == g.lru.n_expert + 1) {
+                            slots[g.lru.n_expert] = -1; // [B2] sentinel row for skipped other-bucket routes
+                        }
                         if (canon[il] == il) {
                             g.lru.slot_map[il] = slots; // visits of a looped layer plan and upload this one
                             if (ep2) {
                                 const int32_t ne = (int32_t) layers[il].slot_map->ne[1];
                                 for (int d = 0; d < 2; ++d) {
                                     g.ep2_slot_maps[d][il].assign(ne, g.ep2_lru[d].empty);
+                                    if (ne == g.ep2_lru[d].n_expert + 1) {
+                                        g.ep2_slot_maps[d][il][g.ep2_lru[d].n_expert] = -1;
+                                    }
                                     g.ep2_lru[d].slot_map[il] = g.ep2_slot_maps[d][il].data();
                                 }
                             }
@@ -4000,6 +4039,9 @@ struct llama_moe_cache::impl {
             for (int32_t il : g.layers) {
                 int32_t * slots = (int32_t *) layers[il].slot_map->data;
                 std::fill(slots, slots + layers[il].slot_map->ne[1], lru.empty);
+                if (layers[il].slot_map->ne[1] == lru.n_expert + 1) {
+                    slots[lru.n_expert] = -1; // [B2] sentinel row for skipped other-bucket routes
+                }
             }
             for (size_t k = 0; k < n_keep; ++k) {
                 lru.key_of[k] = keep[k];

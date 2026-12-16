@@ -92,4 +92,35 @@ AmpAllocResult amp_allocate_mixed_precision(
         const std::vector<AmpProbeRecord> * probes_opt,
         const AmpAllocOptions & opts);
 
+// [B2] Static 2-bucket fixed-stride hot/cold expert split plan for one MoE layer.
+struct AmpMoeBucketPlan {
+    int32_t               layer_idx   = -1;
+    int64_t               n_expert    = 0;
+    int64_t               n_hot       = 0;
+    int64_t               n_cold      = 0;
+    ggml_type             t_hot       = GGML_TYPE_COUNT;
+    ggml_type             t_cold      = GGML_TYPE_COUNT;
+    std::vector<uint16_t> perm; // bit15=is_cold (0=hot, 1=cold), bits0..14=local slot
+};
+
+// Partition E experts into static fixed-stride hot (top hot_frac by score) and cold buckets,
+// returning a verified bijective u16 perm[E] preserving ascending expert order within each bucket.
+bool amp_plan_moe_2bucket_split(
+        int32_t                     layer_idx,
+        int64_t                     n_expert,
+        const std::vector<double> & expert_scores,
+        double                      hot_frac,
+        ggml_type                   t_hot,
+        ggml_type                   t_cold,
+        AmpMoeBucketPlan          & out_plan,
+        std::string               * err_out = nullptr);
+
+// Derive B2 GGUF tensor names for a 3D MoE tensor (e.g. "blk.0.ffn_down_exps.weight" ->
+// "blk.0.ffn_down_exps_hot.weight", "blk.0.ffn_down_exps_cold.weight", "blk.0.ffn_exps_perm.weight").
+bool amp_bucket_split_tensor_names(
+        const std::string & orig_name,
+        std::string       & hot_name,
+        std::string       & cold_name,
+        std::string       & perm_name);
+
 } // namespace amp

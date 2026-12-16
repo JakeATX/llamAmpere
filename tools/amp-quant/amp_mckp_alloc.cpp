@@ -790,4 +790,91 @@ AmpAllocResult amp_allocate_mixed_precision(
     return res;
 }
 
+bool amp_plan_moe_2bucket_split(
+        int32_t                     layer_idx,
+        int64_t                     n_expert,
+        const std::vector<double> & expert_scores,
+        double                      hot_frac,
+        ggml_type                   t_hot,
+        ggml_type                   t_cold,
+        AmpMoeBucketPlan          & out_plan,
+        std::string               * err_out) {
+    auto fail = [&](const std::string & msg) {
+        if (err_out) *err_out = msg;
+        return false;
+    };
+    if (n_expert < 2 || n_expert > 32767) {
+        return fail("n_expert must be in [2, 32767] for 2-bucket u16 split");
+    }
+    if (!std::isfinite(hot_frac) || hot_frac <= 0.0 || hot_frac >= 1.0) {
+        return fail("hot_frac must be strictly inside (0, 1)");
+    }
+    int64_t n_hot = (int64_t) std::llround(hot_frac * (double) n_expert);
+    n_hot = std::max<int64_t>(1, std::min<int64_t>(n_expert - 1, n_hot));
+    const int64_t n_cold = n_expert - n_hot;
+
+    std::vector<int64_t> order((size_t) n_expert);
+    for (int64_t e = 0; e < n_expert; ++e) order[(size_t) e] = e;
+
+    const bool has_scores = (int64_t) expert_scores.size() == n_expert;
+    if (has_scores) {
+        std::stable_sort(order.begin(), order.end(), [&](int64_t a, int64_t b) {
+            const double sa = std::isfinite(expert_scores[(size_t) a]) ? expert_scores[(size_t) a] : -1e30;
+            const double sb = std::isfinite(expert_scores[(size_t) b]) ? expert_scores[(size_t) b] : -1e30;
+            if (sa != sb) return sa > sb;
+            return a < b;
+        });
+    }
+
+    std::vector<uint8_t> is_hot((size_t) n_expert, 0u);
+    for (int64_t i = 0; i < n_hot; ++i) {
+        is_hot[(size_t) order[(size_t) i]] = 1u;
+    }
+
+    out_plan = {};
+    out_plan.layer_idx = layer_idx;
+    out_plan.n_expert  = n_expert;
+    out_plan.n_hot     = n_hot;
+    out_plan.n_cold    = n_cold;
+    out_plan.t_hot     = t_hot;
+    out_plan.t_cold    = t_cold;
+    out_plan.perm.resize((size_t) n_expert, 0u);
+
+    uint16_t hot_slot  = 0;
+    uint16_t cold_slot = 0;
+    for (int64_t e = 0; e < n_expert; ++e) {
+        if (is_hot[(size_t) e]) {
+            out_plan.perm[(size_t) e] = hot_slot++;
+        } else {
+            out_plan.perm[(size_t) e] = (uint16_t) (0x8000u | (cold_slot++ & 0x7FFFu));
+        }
+    }
+    if ((int64_t) hot_slot != n_hot || (int64_t) cold_slot != n_cold) {
+        return fail("internal error: bucket slot count mismatch");
+    }
+    return true;
+}
+
+bool amp_bucket_split_tensor_names(
+        const std::string & orig_name,
+        std::string       & hot_name,
+        std::string       & cold_name,
+        std::string       & perm_name) {
+    const std::string suf = "_exps.weight";
+    const size_t pos = orig_name.rfind(suf);
+    if (pos == std::string::npos || pos + suf.size() != orig_name.size()) {
+        return false;
+    }
+    const std::string prefix = orig_name.substr(0, pos);
+    hot_name  = prefix + "_exps_hot.weight";
+    cold_name = prefix + "_exps_cold.weight";
+
+    const size_t blk_dot = orig_name.find(".ffn_");
+    if (blk_dot == std::string::npos) {
+        return false;
+    }
+    perm_name = orig_name.substr(0, blk_dot) + ".ffn_exps_perm.weight";
+    return true;
+}
+
 } // namespace amp

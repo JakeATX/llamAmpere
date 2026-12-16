@@ -48,6 +48,14 @@ bool llama_moe_ram_tier_is_expert_name(const char * name) {
         ".ffn_up_exps.weight",
         ".ffn_down_exps.weight",
         ".ffn_gate_up_exps.weight",
+        ".ffn_gate_exps_hot.weight",
+        ".ffn_up_exps_hot.weight",
+        ".ffn_down_exps_hot.weight",
+        ".ffn_gate_up_exps_hot.weight",
+        ".ffn_gate_exps_cold.weight",
+        ".ffn_up_exps_cold.weight",
+        ".ffn_down_exps_cold.weight",
+        ".ffn_gate_up_exps_cold.weight",
     };
     const size_t length = strlen(name);
     for (const char * suffix : suffixes) {

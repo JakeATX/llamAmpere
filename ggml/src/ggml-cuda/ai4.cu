@@ -1921,7 +1921,7 @@ static __global__ void __launch_bounds__(256) k_ai4_zero_skipped(const char * __
 // Skipped ids only come from an expert bank; without one the zeroing launch is left out (no change to other models).
 static bool ai4_id_skip_on() {
     static const bool forced = ai4_env_int("GGML_CUDA_AI_ID_SKIP_ZERO", nullptr, 0) != 0;
-    return forced || ggml_moe_bank_any();
+    return forced || ggml_moe_bank_any() || ggml_moe_bucket_split_any();
 }
 
 static void ai4_zero_skipped(const ggml_tensor * ids, int n_used, int n_tok, int n_expert, int M, float * Y, cudaStream_t stream, bool force = false) {

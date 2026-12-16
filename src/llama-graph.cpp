@@ -4018,7 +4018,7 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
     // so logits keeps a single consumer (preserving router fusion) and dead router ops are not emitted
     const bool skip_router = moe_defer_reduce && selected_experts_in != nullptr && !weight_before_ffn &&
             moe_weights_override == nullptr && res->get_b1_ffn_phase() == 0 && !moe_split.on() &&
-            moe_hot.hot_map == nullptr;
+            !moe_bucket.on() && moe_hot.hot_map == nullptr;
     if (!skip_router) {
 
     if (probs_in == nullptr) {
@@ -4219,6 +4219,32 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
     // the merged gate_up projection only
     if (pass_scale_gate_up && !gate_up_exps) {
         GGML_ABORT("%s: a gate_up pass scale needs merged gate_up experts (layer %d)", __func__, il);
+    }
+    // [B2] Static 2-bucket fixed-stride hot/cold expert split (llama-moe-bucket.h):
+    // Remap selected_experts -> hot_ids / cold_ids (other bucket gets -1, skipped with exact 0 output),
+    // run one fixed-stride MUL_MAT_ID chain per bucket, merge via ggml_add, then apply router weights + reduce.
+    if (moe_bucket.on()) {
+        const llama_moe_bucket_split bucket = moe_bucket;
+        moe_bucket = {};
+        GGML_ASSERT(moe_hot.hot_map == nullptr && !moe_split.on() && !weight_before_ffn &&
+                    !moe_defer_reduce && moe_weights_override == nullptr && res->get_b1_ffn_phase() == 0);
+        ggml_tensor * bucket_out[2] = {};
+        for (int s = 0; s < 2; ++s) {
+            ggml_tensor * b_ids = llama_moe_bucket_remap_ids(ctx0, bucket.map[s], selected_experts, n_expert);
+            cb(b_ids, s == 0 ? "ffn_moe_bucket_hot_ids" : "ffn_moe_bucket_cold_ids", il);
+            const int64_t n_bucket = bucket.down[s]->ne[2];
+            moe_defer_reduce = true;
+            bucket_out[s] = build_moe_ffn(cur, gate_inp,
+                    bucket.up[s], bucket.gate[s], bucket.down[s], exp_probs_b,
+                    n_bucket, n_expert_used, type_op, norm_w, w_scale, gating_op, il,
+                    nullptr, bucket.gate_up[s],
+                    bucket.up_s[s], bucket.gate_s[s], bucket.down_s[s],
+                    b_ids, post_exp_norm, post_exp_norm_eps);
+            moe_defer_reduce = false;
+        }
+        ggml_tensor * experts = ggml_add(ctx0, bucket_out[0], bucket_out[1]);
+        cb(experts, "ffn_moe_bucket_merged", il);
+        return build_moe_reduce(experts, weights, n_expert_used, il);
     }
     // fork (EXPMIX): hot and cold expert banks (llama-expmix.h): one unweighted expert chain per bank on bank ids, each
     // route's output taken from its own bank, then the weighting and reduction below this call's (same nodes)
@@ -4932,6 +4958,7 @@ ggml_tensor * llm_graph_context::build_moe_stream_slots(ggml_tensor * selected_e
         ids = ggml_cont(ctx0, ids);
     }
     ids = ggml_reshape_1d(ctx0, ids, ggml_nelements(ids));
+
     // the map is a host weight: the scheduler splits here and its copy callback makes the compute stream wait for the slot
     ggml_tensor * slots = ggml_get_rows(ctx0, map, ids); // [1, n_expert_used*n_tokens], equal to ids
     if (!ggml_backend_supports_op(moe_stream->backend(), slots)) {
@@ -5015,19 +5042,36 @@ llm_graph_moe_cache_slots llm_graph_context::build_moe_cache_slots(
         }
     }
 
-    ggml_tensor * ids = selected_experts;
-    if (!ggml_is_contiguous(ids)) {
-        ids = ggml_cont(ctx0, ids);
+    ggml_tensor * ids_2d = selected_experts;
+    if (!ggml_is_contiguous(ids_2d)) {
+        ids_2d = ggml_cont(ctx0, ids_2d);
     }
-    ids = ggml_reshape_1d(ctx0, ids, ggml_nelements(ids));
+
+    // [B2] When slot_map carries an extra sentinel row at index n_exp (value -1) for static 2-bucket
+    // hot/cold splits, clamp negative skipped route IDs on the 2D [n_used, n_tokens] tensor BEFORE
+    // ggml_reshape_1d so llama_moe_cache::impl::copy() still sees sel->op == GGML_OP_RESHAPE with
+    // sel->src[0]->ne[0..1] == {n_used, n_tokens}.
+    const ggml_tensor * ref_w = down_exps ? down_exps : (gate_up_exps ? gate_up_exps : gate_exps);
+    const int64_t n_exp_bucket = ref_w ? ref_w->ne[2] : 0;
+    const bool is_bucket_sentinel = (n_exp_bucket > 0 && slot_map->ne[1] == n_exp_bucket + 1);
+    ggml_tensor * safe_2d = ids_2d;
+    if (is_bucket_sentinel) {
+        ggml_tensor * id_f   = ggml_cast(ctx0, ids_2d, GGML_TYPE_F32);
+        ggml_tensor * valid  = ggml_step(ctx0, ggml_scale_bias(ctx0, id_f, 1.0f, 0.5f)); // 1 if id >= 0 else 0
+        ggml_tensor * inv_v  = ggml_scale_bias(ctx0, valid, -1.0f, 1.0f);
+        ggml_tensor * safe_f = ggml_add(ctx0, ggml_mul(ctx0, id_f, valid), ggml_scale(ctx0, inv_v, (float) n_exp_bucket));
+        safe_2d = ggml_cast(ctx0, safe_f, GGML_TYPE_I32);
+    }
+    ggml_tensor * lookup_ids = ggml_reshape_1d(ctx0, safe_2d, ggml_nelements(safe_2d));
 
     // fork (ONEGRAPH, LLAMA_MOE_ONEGRAPH=1): decode lookups read a device copy of the slot maps; a host worker serves
     // the misses, so no split starts here (nullptr when off or not applicable: the regular lookup below)
     // Require graph-wide n_tokens <= 8 so a cropped final layer (crop_before_nextn) cannot use og_slots inside a graph
     // whose uncropped layers ran the regular copy() path and mutated LRU state mid-graph.
-    if (cpu_map == nullptr && n_tokens >= 1 && n_tokens <= 8 &&
+    // Disabled for static 2-bucket sentinel layers because moe-onegraph.cu maps invalid/negative routes to slot 0.
+    if (!is_bucket_sentinel && cpu_map == nullptr && n_tokens >= 1 && n_tokens <= 8 &&
             n_tokens * std::max(n_expert_used, selected_experts->ne[0]) <= GGML_MOE_OG_MAX_IDS) {
-        if (ggml_tensor * og = moe_cache->og_slots(ctx0, ids, il, selected_experts->ne[1], selected_experts->ne[0])) {
+        if (ggml_tensor * og = moe_cache->og_slots(ctx0, lookup_ids, il, selected_experts->ne[1], selected_experts->ne[0])) {
             ggml_backend_sched_set_tensor_backend(sched, og, moe_cache->backend(il));
             cb(og, "ffn_moe_og_slots", il);
             ggml_build_forward_expand(gf, og);
@@ -5037,7 +5081,7 @@ llm_graph_moe_cache_slots llm_graph_context::build_moe_cache_slots(
 
     // the slot map is a host weight, so the scheduler starts a new split here and copies it with the copy callback
     // the callback reads the selected experts, uploads the missing ones and updates the slot map
-    ggml_tensor * slots = ggml_get_rows(ctx0, slot_map, ids); // [1, n_expert_used*n_tokens]
+    ggml_tensor * slots = ggml_get_rows(ctx0, slot_map, lookup_ids); // [1, n_expert_used*n_tokens]
     if (!ggml_backend_supports_op(moe_cache->backend(il), slots)) {
         return { nullptr, nullptr };
     }
@@ -5050,7 +5094,7 @@ llm_graph_moe_cache_slots llm_graph_context::build_moe_cache_slots(
     // the misses computed from the host experts, read after the lookup has picked them
     ggml_tensor * cpu_ids = nullptr;
     if (cpu_map != nullptr) {
-        cpu_ids = ggml_get_rows(ctx0, cpu_map, ids); // [1, n_expert_used*n_tokens]
+        cpu_ids = ggml_get_rows(ctx0, cpu_map, lookup_ids); // [1, n_expert_used*n_tokens]
         cpu_ids = ggml_reshape_2d(ctx0, cpu_ids, selected_experts->ne[0], selected_experts->ne[1]);
     }
 

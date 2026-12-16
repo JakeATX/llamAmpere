@@ -852,25 +852,89 @@ bool AmpCalReader::reconstruct_slice_hess(
     const int64_t K = g.K;
     if (K <= 0 || K > AMPCAL_MAX_K || g.n_experts <= 0 || g.n_experts > AMPCAL_MAX_EXPS) return false;
 
+    auto validate_diag_slice = [](const double * d, int64_t n) -> bool {
+        double sum = 0.0;
+        for (int64_t c = 0; c < n; ++c) {
+            const double v = d[(size_t) c];
+            if (!std::isfinite(v) || v < 0.0) return false;
+            sum += v;
+        }
+        return std::isfinite(sum) && sum > 0.0;
+    };
+
     if (g.kind == AMP_HESS_FULL_TRIU) {
         if (!unpack_triu_to_f64(g.shared_triu_f32.data(), K, H_full_out)) return false;
-        h_diag_out = g.diag_f64;
+        h_diag_out.resize((size_t) K);
+        for (int64_t c = 0; c < K; ++c) h_diag_out[(size_t) c] = H_full_out[(size_t) c * (size_t) K + (size_t) c];
+        if (!validate_diag_slice(h_diag_out.data(), K)) {
+            H_full_out.clear();
+            h_diag_out.clear();
+            return false;
+        }
         return true;
     }
 
     if (g.kind == AMP_HESS_DIAG_ONLY) {
-        const int64_t e = (expert_idx >= 0 && expert_idx < g.n_experts) ? expert_idx : 0;
+        int64_t e = 0;
+        if (g.n_experts > 1) {
+            if (expert_idx < 0 || expert_idx >= g.n_experts) return false;
+            e = expert_idx;
+        } else {
+            if (expert_idx != -1 && expert_idx != 0) return false;
+            e = 0;
+        }
         if ((size_t) (e + 1) * (size_t) K > g.diag_f64.size()) return false;
-        h_diag_out.assign(g.diag_f64.begin() + (size_t) e * (size_t) K,
-                          g.diag_f64.begin() + (size_t) (e + 1) * (size_t) K);
-        return true;
+        const bool have_counts = ((int64_t) g.expert_counts.size() == g.n_experts);
+        const bool observed    = !have_counts || (g.expert_counts[(size_t) e] > 0);
+        const double * de      = g.diag_f64.data() + (size_t) e * (size_t) K;
+        if (observed && validate_diag_slice(de, K)) {
+            h_diag_out.assign(de, de + K);
+            return true;
+        }
+        // Unobserved expert (zero count or zero diagonal energy) in a multi-expert group:
+        // fall back to the pooled layer diagonal over all valid observed experts if one exists!
+        if (g.n_experts > 1 && (size_t) g.n_experts * (size_t) K <= g.diag_f64.size()) {
+            // Reject corrupted (NaN/Inf/negative) target slice rather than silently masking corruption.
+            for (int64_t c = 0; c < K; ++c) {
+                if (!std::isfinite(de[(size_t) c]) || de[(size_t) c] < 0.0) return false;
+            }
+            std::vector<double> pooled((size_t) K, 0.0);
+            int64_t n_valid = 0;
+            for (int64_t oe = 0; oe < g.n_experts; ++oe) {
+                if (have_counts && g.expert_counts[(size_t) oe] == 0) continue;
+                const double * doe = g.diag_f64.data() + (size_t) oe * (size_t) K;
+                if (!validate_diag_slice(doe, K)) continue;
+                for (int64_t c = 0; c < K; ++c) pooled[(size_t) c] += doe[(size_t) c];
+                ++n_valid;
+            }
+            if (n_valid > 0 && validate_diag_slice(pooled.data(), K)) {
+                const double inv_n = 1.0 / (double) n_valid;
+                for (int64_t c = 0; c < K; ++c) pooled[(size_t) c] *= inv_n;
+                h_diag_out = std::move(pooled);
+                return true;
+            }
+        }
+        return false;
     }
 
     if (g.kind == AMP_HESS_MOE_SHARED_PLUS_DIAG) {
         if (!unpack_triu_to_f64(g.shared_triu_f32.data(), K, H_full_out)) return false;
+        if (g.n_experts > 1 && expert_idx >= g.n_experts) {
+            H_full_out.clear();
+            return false;
+        }
+        {
+            std::vector<double> sh_d((size_t) K);
+            for (int64_t c = 0; c < K; ++c) sh_d[(size_t) c] = H_full_out[(size_t) c * (size_t) K + (size_t) c];
+            if (!validate_diag_slice(sh_d.data(), K)) {
+                H_full_out.clear();
+                return false;
+            }
+        }
         if (expert_idx >= 0 && expert_idx < g.n_experts &&
             (size_t) expert_idx < g.expert_counts.size() && g.expert_counts[(size_t) expert_idx] > 0 &&
-            (size_t) (expert_idx + 1) * (size_t) K <= g.diag_f64.size()) {
+            (size_t) (expert_idx + 1) * (size_t) K <= g.diag_f64.size() &&
+            validate_diag_slice(g.diag_f64.data() + (size_t) expert_idx * (size_t) K, K)) {
             const double cnt = (double) g.expert_counts[(size_t) expert_idx];
             const double lam = 64.0 / (cnt + 64.0);
             const double * de = g.diag_f64.data() + (size_t) expert_idx * (size_t) K;
@@ -903,6 +967,7 @@ bool AmpCalReader::reconstruct_slice_hess(
     }
 
     if (g.kind == AMP_HESS_MOE_PER_EXPERT_FULL) {
+        if (g.n_experts > 1 && expert_idx >= g.n_experts) return false;
         std::vector<double> H_pool;
         if (!unpack_triu_to_f64(g.shared_triu_f32.data(), K, H_pool)) return false;
         size_t n_tri = 0;
@@ -925,7 +990,12 @@ bool AmpCalReader::reconstruct_slice_hess(
             }
         }
         h_diag_out.resize((size_t) K);
-        for (int64_t c = 0; c < K; ++c) h_diag_out[(size_t) c] = std::max(0.0, H_full_out[(size_t) c * (size_t) K + (size_t) c]);
+        for (int64_t c = 0; c < K; ++c) h_diag_out[(size_t) c] = H_full_out[(size_t) c * (size_t) K + (size_t) c];
+        if (!validate_diag_slice(h_diag_out.data(), K)) {
+            H_full_out.clear();
+            h_diag_out.clear();
+            return false;
+        }
         return true;
     }
 

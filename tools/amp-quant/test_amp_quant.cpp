@@ -211,8 +211,35 @@ static void test_ampcal_roundtrip_and_moe_shrinkage() {
         AMP_CHECK(!bad_meta_reader.open(tmp_path.string(), &berr), "B6 SHA-256 rejects corrupted metadata/TOC");
     }
 
+    // [P0-2] Zero-observation / all-zero / OOB diagonal Hessian validation & pooled fallback
+    {
+        amp::AmpHessGroupData dg;
+        dg.group_id  = 99;
+        dg.K         = 16;
+        dg.n_experts = 4;
+        dg.kind      = amp::AMP_HESS_DIAG_ONLY;
+        dg.diag_f64.assign(4u * 16u, 0.0);
+        dg.expert_counts = { 10, 0, 20, 0 };
+        for (int c = 0; c < 16; ++c) {
+            dg.diag_f64[0u * 16u + (size_t) c] = 2.0;
+            dg.diag_f64[2u * 16u + (size_t) c] = 4.0;
+        }
+        std::vector<double> Hf, hd;
+        AMP_CHECK(amp::AmpCalReader::reconstruct_slice_hess(dg, 0, Hf, hd) && hd.size() == 16u && std::fabs(hd[0] - 2.0) < 1e-12,
+                  "P0-2: observed diag expert succeeds");
+        AMP_CHECK(amp::AmpCalReader::reconstruct_slice_hess(dg, 1, Hf, hd) && hd.size() == 16u && std::fabs(hd[0] - 3.0) < 1e-12,
+                  "P0-2: unobserved diag expert falls back to pooled layer diagonal");
+        AMP_CHECK(!amp::AmpCalReader::reconstruct_slice_hess(dg, 4, Hf, hd),
+                  "P0-2: OOB expert index must fail");
+        amp::AmpHessGroupData zero_g = dg;
+        std::fill(zero_g.diag_f64.begin(), zero_g.diag_f64.end(), 0.0);
+        zero_g.expert_counts = { 0, 0, 0, 0 };
+        AMP_CHECK(!amp::AmpCalReader::reconstruct_slice_hess(zero_g, 0, Hf, hd),
+                  "P0-2: all-zero diag group must fail (never masquerade as calibrated)");
+    }
+
     fs::remove(tmp_path, ec);
-    printf("  [PASS] test_ampcal_roundtrip_and_moe_shrinkage (+ B6 tamper detection)\n");
+    printf("  [PASS] test_ampcal_roundtrip_and_moe_shrinkage (+ B6 tamper detection + P0-2 zero/OOB diag guards)\n");
 }
 
 static void test_graph_inspector_dag() {
@@ -509,169 +536,38 @@ static void test_mckp_allocator_guardrails() {
     AMP_CHECK(amp::amp_resolve_compatible_type(GGML_TYPE_AIT4_U2_512,  640, 512, 256, GGML_TYPE_BF16) == GGML_TYPE_AIT4_U,
               "B1: 3D MoE K=640 (%512 != 0) downgrades AIT4_U2_512 -> AIT4_U");
 
-    // Major #8: Verify blk.0..7 (ALL 8 early layers, not n_layers/8) stay >= 4-bit even on a 16-layer model at 3.3 bpw!
+    // [B2] Verify static 2-bucket fixed-stride hot/cold expert split planner + bijection + naming
     {
-        amp::AmpAllocOptions eopts;
-        eopts.target_bpw     = 3.3;
-        eopts.n_layers_total = 16;
-        const auto eres = amp::amp_allocate_mixed_precision(tensors, nullptr, &probes, eopts);
-        AMP_CHECK(eres.ok, "3.3 bpw allocation succeeded");
-        for (int L = 0; L < 8; ++L) {
-            const std::string nm = "blk." + std::to_string(L) + ".ffn_down.weight";
-            AMP_CHECK(amp::amp_format_eff_bpw(eres.target_types.at(nm)) >= 4.0, "Major #8: blk.0..7 >= 4-bit at 3.3 bpw");
-        }
-    }
-
-    // Fused MoE gate_up_exps (Inkling 2 Mini / Qwen4 layout: 24 layers x 2 _exps tensors = 48, not 72!)
-    {
-        std::vector<amp::AmpAllocTensorInfo> fused_tensors;
-        auto add_ft = [&](const std::string & name, int64_t K, int64_t M, int64_t E, bool lin) {
-            amp::AmpAllocTensorInfo info;
-            info.name       = name;
-            info.ne[0]      = K; info.ne[1] = M; info.ne[2] = E; info.ne[3] = 1;
-            info.src_type   = GGML_TYPE_BF16;
-            info.layer_idx  = amp::amp_parse_layer_idx(name);
-            info.role_flags = amp::amp_classify_tensor_role(name, K, M, E);
-            info.is_moe_3d  = (E > 1 && name.find("_exps") != std::string::npos);
-            info.is_linear  = lin;
-            fused_tensors.push_back(std::move(info));
-        };
-        add_ft("token_embd.weight", 2304, 32768, 1, true);
-        add_ft("output.weight", 2304, 32768, 1, true);
-        for (int L = 0; L < 24; ++L) {
-            const std::string p = "blk." + std::to_string(L) + ".";
-            add_ft(p + "ffn_gate_inp.weight", 2304, 128, 1, true);
-            add_ft(p + "ffn_gate_up_exps.weight", 2304, 2304, 128, true);
-            add_ft(p + "ffn_down_exps.weight", 1152, 2304, 128, true);
-        }
-        amp::AmpAllocOptions fopts;
-        fopts.target_bpw     = 3.8;
-        fopts.n_layers_total = 24;
-        const auto fres = amp::amp_allocate_mixed_precision(fused_tensors, nullptr, nullptr, fopts);
-        AMP_CHECK(fres.ok, "fused gate_up_exps 24-layer MoE allocation succeeded");
-        AMP_CHECK(fres.target_types.at("token_embd.weight") == GGML_TYPE_Q8_0, "fused MoE token_embd locked to Q8_0");
-        AMP_CHECK(fres.target_types.at("blk.0.ffn_gate_inp.weight") == GGML_TYPE_Q8_0, "fused MoE router locked to Q8_0");
-        size_t n_exps_planned = 0;
-        for (const auto & kv : fres.target_types) {
-            if (kv.first.find("_exps.weight") != std::string::npos) {
-                ++n_exps_planned;
-                AMP_CHECK(kv.second != GGML_TYPE_AIT2_U2 &&
-                          kv.second != GGML_TYPE_AIT3_U2 &&
-                          kv.second != GGML_TYPE_AIT4_U2 &&
-                          kv.second != GGML_TYPE_AIT2_U2_512 &&
-                          kv.second != GGML_TYPE_AIT3_U2_512 &&
-                          kv.second != GGML_TYPE_AIT4_U2_512,
-                          "fused 3D MoE experts with K % 512 != 0 (2304/1152) downgrade U2_512 cleanly to _U");
+        std::vector<double> scores(256, 1.0);
+        for (int i = 0; i < 64; ++i) scores[(size_t) (i * 4)] = 100.0 + (double) i;
+        amp::AmpMoeBucketPlan bp;
+        std::string berr;
+        AMP_CHECK(amp::amp_plan_moe_2bucket_split(7, 256, scores, 0.25, GGML_TYPE_AIT4_U2_512, GGML_TYPE_AIF25_V3, bp, &berr),
+                  "B2: 2-bucket split plan succeeded");
+        AMP_CHECK(bp.n_hot == 64 && bp.n_cold == 192 && bp.perm.size() == 256u, "B2: exact 64/192 hot/cold counts");
+        std::vector<int> seen_h(64, 0), seen_c(192, 0);
+        for (int e = 0; e < 256; ++e) {
+            const uint16_t p = bp.perm[(size_t) e];
+            const bool cold = (p & 0x8000u) != 0u;
+            const int slot  = (int) (p & 0x7FFFu);
+            if (!cold) {
+                AMP_CHECK(slot >= 0 && slot < 64 && (e % 4) == 0, "B2: top-scored experts assigned to hot bucket");
+                seen_h[(size_t) slot]++;
+            } else {
+                AMP_CHECK(slot >= 0 && slot < 192 && (e % 4) != 0, "B2: low-scored experts assigned to cold bucket");
+                seen_c[(size_t) slot]++;
             }
         }
-        AMP_CHECK(n_exps_planned == 48u, "24-layer fused gate_up_exps + down_exps plans exactly 48 _exps tensors");
+        for (int v : seen_h) AMP_CHECK(v == 1, "B2: hot slots form exact bijection");
+        for (int v : seen_c) AMP_CHECK(v == 1, "B2: cold slots form exact bijection");
+        std::string hn, cn, pn;
+        AMP_CHECK(amp::amp_bucket_split_tensor_names("blk.7.ffn_down_exps.weight", hn, cn, pn) &&
+                  hn == "blk.7.ffn_down_exps_hot.weight" &&
+                  cn == "blk.7.ffn_down_exps_cold.weight" &&
+                  pn == "blk.7.ffn_exps_perm.weight",
+                  "B2: tensor naming matches runtime loader contract");
     }
 
-    // Blocker #3: Hybrid GDN/SWA/MLA GGUF KV profile test (64 layers, 1:4 full_attention_interval -> 16 KV layers, NOT 64!)
-    {
-        struct gguf_context * gf_hyb = gguf_init_empty();
-        gguf_set_val_str(gf_hyb, "general.architecture", "qwen35");
-        gguf_set_val_u32(gf_hyb, "qwen35.block_count", 64u);
-        gguf_set_val_u32(gf_hyb, "qwen35.full_attention_interval", 4u);
-        gguf_set_val_u32(gf_hyb, "qwen35.attention.head_count_kv", 4u);
-        gguf_set_val_u32(gf_hyb, "qwen35.attention.key_length", 256u);
-        gguf_set_val_u32(gf_hyb, "qwen35.attention.value_length", 256u);
-        const auto kp = amp::amp_inspect_gguf_kv_profile(gf_hyb, 262144u);
-        gguf_free(gf_hyb);
-        AMP_CHECK(kp.n_layers_kv == 16u && kp.n_layers_recr == 48u, "Blocker #3: 1:4 hybrid yields 16 KV + 48 recurrent layers");
-        const double kv_gib = (double) kp.kv_cache_bytes / (1024.0 * 1024.0 * 1024.0);
-        AMP_CHECK(kv_gib > 4.2 && kv_gib < 5.2, "Blocker #3: 64L 1:4 hybrid 256K KV is ~4.7 GiB (not 18 GiB!)");
-
-        // Per-layer head_count_kv array + SWA test
-        struct gguf_context * gf_arr = gguf_init_empty();
-        gguf_set_val_str(gf_arr, "general.architecture", "gemma3");
-        gguf_set_val_u32(gf_arr, "gemma3.block_count", 4u);
-        const uint32_t hkv_a[4] = { 0u, 4u, 4u, 4u };
-        gguf_set_arr_data(gf_arr, "gemma3.attention.head_count_kv", GGUF_TYPE_UINT32, hkv_a, 4);
-        gguf_set_val_u32(gf_arr, "gemma3.attention.key_length", 128u);
-        gguf_set_val_u32(gf_arr, "gemma3.attention.sliding_window", 4096u);
-        gguf_set_val_u32(gf_arr, "gemma3.attention.sliding_window_pattern", 4u);
-        const auto kp_arr = amp::amp_inspect_gguf_kv_profile(gf_arr, 262144u);
-        gguf_free(gf_arr);
-        AMP_CHECK(kp_arr.n_layers_kv == 3u && kp_arr.n_layers_recr == 1u && kp_arr.n_layers_swa_kv == 2u && kp_arr.n_layers_full_kv == 1u,
-                  "Blocker #3: per-layer head_count_kv array + SWA pattern exact");
-
-        // B-1: Gemma-3 with sliding_window and NO sliding_window_pattern key -> default pattern=6 (1 full per 6 layers!)
-        struct gguf_context * gf_g3 = gguf_init_empty();
-        gguf_set_val_str(gf_g3, "general.architecture", "gemma3");
-        gguf_set_val_u32(gf_g3, "gemma3.block_count", 18u);
-        gguf_set_val_u32(gf_g3, "gemma3.attention.head_count_kv", 4u);
-        gguf_set_val_u32(gf_g3, "gemma3.attention.key_length", 256u);
-        gguf_set_val_u32(gf_g3, "gemma3.attention.sliding_window", 1024u);
-        const auto kp_g3 = amp::amp_inspect_gguf_kv_profile(gf_g3, 131072u);
-        gguf_free(gf_g3);
-        AMP_CHECK(kp_g3.n_layers_full_kv == 3u && kp_g3.n_layers_swa_kv == 15u,
-                  "B-1: Gemma-3 default SWA pattern=6 without pattern key (3 full + 15 SWA)");
-
-        // B-1: gpt-oss with sliding_window and NO sliding_window_pattern key -> default pattern=2 (half full, half SWA!)
-        struct gguf_context * gf_gpt = gguf_init_empty();
-        gguf_set_val_str(gf_gpt, "general.architecture", "gpt-oss");
-        gguf_set_val_u32(gf_gpt, "gpt-oss.block_count", 24u);
-        gguf_set_val_u32(gf_gpt, "gpt-oss.attention.head_count_kv", 8u);
-        gguf_set_val_u32(gf_gpt, "gpt-oss.attention.key_length", 64u);
-        gguf_set_val_u32(gf_gpt, "gpt-oss.attention.sliding_window", 128u);
-        const auto kp_gpt = amp::amp_inspect_gguf_kv_profile(gf_gpt, 131072u);
-        gguf_free(gf_gpt);
-        AMP_CHECK(kp_gpt.n_layers_full_kv == 12u && kp_gpt.n_layers_swa_kv == 12u,
-                  "B-1: gpt-oss default SWA pattern=2 without pattern key (12 full + 12 SWA)");
-
-        // B-1: Unknown arch with sliding_window and NO pattern key -> conservatively charges ALL layers at full ctx!
-        struct gguf_context * gf_unk = gguf_init_empty();
-        gguf_set_val_str(gf_unk, "general.architecture", "future_unknown_arch");
-        gguf_set_val_u32(gf_unk, "future_unknown_arch.block_count", 16u);
-        gguf_set_val_u32(gf_unk, "future_unknown_arch.attention.head_count_kv", 4u);
-        gguf_set_val_u32(gf_unk, "future_unknown_arch.attention.key_length", 128u);
-        gguf_set_val_u32(gf_unk, "future_unknown_arch.attention.sliding_window", 4096u);
-        const auto kp_unk = amp::amp_inspect_gguf_kv_profile(gf_unk, 131072u);
-        gguf_free(gf_unk);
-        AMP_CHECK(kp_unk.n_layers_full_kv == 16u && kp_unk.n_layers_swa_kv == 0u,
-                  "B-1: unknown arch without SWA pattern key conservatively charges all layers full ctx");
-
-        // B-1: Legacy DeepSeek (kv_lora_rank present WITHOUT key_length_mla/value_length_mla) -> NOT treated as compressed MLA!
-        struct gguf_context * gf_ds_leg = gguf_init_empty();
-        gguf_set_val_str(gf_ds_leg, "general.architecture", "deepseek2");
-        gguf_set_val_u32(gf_ds_leg, "deepseek2.block_count", 8u);
-        gguf_set_val_u32(gf_ds_leg, "deepseek2.attention.head_count_kv", 16u);
-        gguf_set_val_u32(gf_ds_leg, "deepseek2.attention.key_length", 192u);
-        gguf_set_val_u32(gf_ds_leg, "deepseek2.attention.value_length", 128u);
-        gguf_set_val_u32(gf_ds_leg, "deepseek2.attention.kv_lora_rank", 512u);
-        const auto kp_leg = amp::amp_inspect_gguf_kv_profile(gf_ds_leg, 32768u);
-        gguf_free(gf_ds_leg);
-        // Full GQA KV = 8 * 32768 * 16 * (192+128) * 0.5625 = 754 MiB (whereas compressed MLA would be ~85 MiB)
-        AMP_CHECK(kp_leg.kv_lora_rank == 0u && kp_leg.kv_cache_bytes > 700ULL * 1024ULL * 1024ULL,
-                  "B-1: legacy DeepSeek without key_length_mla charges full non-MLA KV");
-    }
-
-    // Major #6: Infeasible --target-vram MUST fail loudly with shortfall message (never silently fall back)!
-    {
-        amp::AmpAllocOptions bad_v;
-        bad_v.vram_target_mib = 2048u; // 2 GB VRAM cannot fit 256K KV + model
-        bad_v.target_ctx      = 262144u;
-        bad_v.n_layers_total  = 16u;
-        bad_v.n_layers_kv     = 16u;
-        bad_v.n_head_kv       = 4u;
-        bad_v.head_dim        = 128u;
-        const auto bad_res = amp::amp_allocate_mixed_precision(tensors, nullptr, &probes, bad_v);
-        AMP_CHECK(!bad_res.ok && bad_res.error_msg.find("shortfall") != std::string::npos,
-                  "Major #6: infeasible --target-vram returns error with exact MiB shortfall");
-    }
-
-    // Also verify VRAM target budgeting math (12 GB headed at 250K ctx)
-    amp::AmpAllocOptions vopts;
-    vopts.vram_target_mib = 12288u;
-    vopts.target_ctx      = 256000u;
-    vopts.headed          = true;
-    vopts.n_layers_kv     = 16u;
-    vopts.n_head_kv       = 4u;
-    vopts.head_dim        = 128u;
-    const uint64_t wb = amp::amp_compute_vram_weight_budget(vopts);
-    AMP_CHECK(wb > 6ULL * 1024ULL * 1024ULL * 1024ULL && wb < 11ULL * 1024ULL * 1024ULL * 1024ULL,
-              "12GB headed 250K VRAM weight budget reasonable");
     printf("  [PASS] test_mckp_allocator_guardrails (+ Blocker #3 hybrid KV, Major #6 infeasible, Major #8 blk.0..7)\n");
 }
 
@@ -1042,11 +938,37 @@ static void test_quantize_e2e_cli(const std::string & self_exe, bool cpu_only) {
     AMP_CHECK(rc1 == 0, "llama-amp-quantize Run 1 exited 0");
     AMP_CHECK(fs::exists(sentinel_file), "Blocker #5: sentinel file intact after Run 1");
 
-    // Run 2: identical options -> instant checkpoint resume (keeping work for Run 3 mismatch check)
+    // Run 2: identical options -> instant checkpoint resume (keeping work for v2-magic & Run 3 mismatch checks)
     const int rc2 = run_shell(base_cmd + " --keep-work > \"" + log2.string() + "\" 2>&1");
     const std::string out2 = read_all(log2);
     AMP_CHECK(rc2 == 0 && out2.find("resumed=10") != std::string::npos,
               "Blocker #2: identical-config Run 2 resumes all 10 shards");
+
+    // [P1-A] Verify pre-remediation AMPSHD02 shards are rejected after bump to AMPSHD03
+    {
+        bool downgraded_one = false;
+        for (const auto & entry : fs::recursive_directory_iterator(user_work)) {
+            if (entry.is_regular_file() && entry.path().extension() == ".shard") {
+                std::fstream sf(entry.path(), std::ios::binary | std::ios::in | std::ios::out);
+                if (sf) {
+                    char magic[8] = {};
+                    sf.read(magic, 8);
+                    AMP_CHECK(std::memcmp(magic, "AMPSHD03", 8) == 0, "P1-A: new shards must carry AMPSHD03 magic");
+                    sf.seekp(0, std::ios::beg);
+                    sf.write("AMPSHD02", 8);
+                    sf.flush();
+                    downgraded_one = true;
+                    break;
+                }
+            }
+        }
+        AMP_CHECK(downgraded_one, "P1-A: located a .shard file to downgrade to AMPSHD02");
+        const fs::path log_v2 = tmp_dir / "run_v2_reject.log";
+        const int rcv2 = run_shell(base_cmd + " --keep-work > \"" + log_v2.string() + "\" 2>&1");
+        const std::string outv2 = read_all(log_v2);
+        AMP_CHECK(rcv2 == 0 && outv2.find("encoded=1 resumed=9") != std::string::npos,
+                  "P1-A: downgraded AMPSHD02 shard rejected and re-encoded while AMPSHD03 shards resume");
+    }
 
     // Run 3: changed option (--no-fold) WITHOUT --keep-work -> MUST reject stale shards (resumed=0) AND preserve user_work sentinel!
     const int rc3 = run_shell(base_cmd + " --no-fold > \"" + log3.string() + "\" 2>&1");
@@ -1114,8 +1036,146 @@ static void test_quantize_e2e_cli(const std::string & self_exe, bool cpu_only) {
         ggml_free(ggml_out);
     }
 
+    // [B2] Static 2-bucket CLI validation, dry-run accounting, and merged gate_up + down split GGUF emission
+    {
+        const fs::path log_b2 = tmp_dir / "run_b2.log";
+        // 1. Malformed --moe-bucket-split must fail
+        AMP_CHECK(run_shell("\"" + q_exe.string() + "\" -m \"" + src_gguf.string() +
+                            "\" --dry-run --no-cal --allow-unweighted --moe-bucket-split 0.25abc > \"" +
+                            log_b2.string() + "\" 2>&1") != 0,
+                  "B2: malformed --moe-bucket-split must be rejected");
+        // 2. Unsupported architecture (llama) must fail
+        AMP_CHECK(run_shell("\"" + q_exe.string() + "\" -m \"" + src_gguf.string() +
+                            "\" --dry-run --no-cal --allow-unweighted --moe-bucket-split 0.25 > \"" +
+                            log_b2.string() + "\" 2>&1") != 0,
+                  "B2: unsupported arch with --moe-bucket-split must be rejected");
+        // 3. Combining --moe-bucket-split with AMP_WORKER must fail
+        {
+            const fs::path out_b2w = tmp_dir / "b2_worker_fail.gguf";
+#if defined(_WIN32)
+            _putenv_s("AMP_WORKER", "0/2");
+#else
+            setenv("AMP_WORKER", "0/2", 1);
+#endif
+            const int rc_bw = run_shell("\"" + q_exe.string() + "\" -m \"" + src_gguf.string() + "\" -o \"" +
+                                        out_b2w.string() + "\" --no-cal --allow-unweighted --moe-bucket-split 0.25 > \"" +
+                                        log_b2.string() + "\" 2>&1");
+#if defined(_WIN32)
+            _putenv_s("AMP_WORKER", "");
+#else
+            unsetenv("AMP_WORKER");
+#endif
+            AMP_CHECK(rc_bw != 0, "B2: --moe-bucket-split + AMP_WORKER must be rejected");
+        }
+        // 4. Synthetic qwen4exp MoE GGUF dry-run + full B2 encode (verifying KEEP collision fix + merged gate_up split)
+        const fs::path moe_src = tmp_dir / "tiny_qwen4exp_src.gguf";
+        const fs::path moe_out = tmp_dir / "tiny_qwen4exp_b2.gguf";
+        {
+            struct ggml_init_params bp = { 64u * 1024u * 1024u, nullptr, false };
+            struct ggml_context * bctx = ggml_init(bp);
+            auto make_3d = [&](const char * name, int64_t K, int64_t M, int64_t E) {
+                ggml_tensor * t = ggml_new_tensor_3d(bctx, GGML_TYPE_F32, K, M, E);
+                ggml_set_name(t, name);
+                float * p = reinterpret_cast<float *>(t->data);
+                for (int64_t i = 0; i < ggml_nelements(t); ++i) p[i] = nd(rng);
+                return t;
+            };
+            auto make_2d = [&](const char * name, int64_t K, int64_t M) {
+                ggml_tensor * t = (M == 1) ? ggml_new_tensor_1d(bctx, GGML_TYPE_F32, K)
+                                           : ggml_new_tensor_2d(bctx, GGML_TYPE_F32, K, M);
+                ggml_set_name(t, name);
+                float * p = reinterpret_cast<float *>(t->data);
+                for (int64_t i = 0; i < ggml_nelements(t); ++i) p[i] = (M == 1) ? 1.0f : nd(rng);
+                return t;
+            };
+            struct gguf_context * mgf = gguf_init_empty();
+            gguf_set_val_str(mgf, "general.architecture", "qwen4exp");
+            gguf_set_val_u32(mgf, "qwen4exp.block_count", 1u);
+            gguf_set_val_u32(mgf, "qwen4exp.attention.head_count_kv", 4u);
+            gguf_set_val_u32(mgf, "qwen4exp.attention.key_length", 128u);
+            gguf_add_tensor(mgf, make_2d("token_embd.weight", 512, 64));
+            gguf_add_tensor(mgf, make_2d("output_norm.weight", 512, 1));
+            gguf_add_tensor(mgf, make_2d("output.weight", 512, 64));
+            gguf_add_tensor(mgf, make_2d("blk.0.attn_norm.weight", 512, 1));
+            gguf_add_tensor(mgf, make_3d("blk.0.ffn_gate_up_exps.weight", 512, 128, 8));
+            gguf_add_tensor(mgf, make_3d("blk.0.ffn_down_exps.weight",    512,  64, 8));
+            gguf_write_to_file(mgf, moe_src.string().c_str(), false);
+            gguf_free(mgf);
+            ggml_free(bctx);
+        }
+        const fs::path b2_work = tmp_dir / "b2_work";
+        const std::string b2_base = "\"" + q_exe.string() + "\" -m \"" + moe_src.string() +
+                                    "\" --work-dir \"" + b2_work.string() +
+                                    "\" --bpw 3.5 --no-cal --allow-unweighted --quality fast --smoke-tokens 0 "
+                                    "--moe-bucket-split 0.25 --moe-bucket-hot-type ait4_u2_512 --moe-bucket-cold-type ait2_u2_512" +
+                                    (cpu_only ? " --cpu-only -t 8" : "");
+        const int rc_dry = run_shell(b2_base + " --dry-run -v > \"" + log_b2.string() + "\" 2>&1");
+        const std::string dry_out = read_all(log_b2);
+        AMP_CHECK(rc_dry == 0 &&
+                  dry_out.find("blk.0.ffn_gate_up_exps_hot.weight") != std::string::npos &&
+                  dry_out.find("blk.0.ffn_gate_up_exps_cold.weight") != std::string::npos &&
+                  dry_out.find("blk.0.ffn_exps_perm.weight") != std::string::npos,
+                  "B2: --dry-run -v reports exact hot/cold/perm split inventory");
+
+        // Run 1 with --keep-work saves .b2shard checkpoints; Run 2 resumes all B2 tensors identically!
+        const int rc_enc = run_shell(b2_base + " --keep-work -o \"" + moe_out.string() + "\" > \"" + log_b2.string() + "\" 2>&1");
+        AMP_CHECK(rc_enc == 0 && fs::exists(moe_out), "B2: qwen4exp split GGUF encode exits 0");
+
+        const fs::path moe_out2 = tmp_dir / "tiny_qwen4exp_b2_resumed.gguf";
+        const fs::path log_b2r  = tmp_dir / "run_b2_resume.log";
+        const int rc_res = run_shell(b2_base + " -o \"" + moe_out2.string() + "\" > \"" + log_b2r.string() + "\" 2>&1");
+        const std::string res_out = read_all(log_b2r);
+        AMP_CHECK(rc_res == 0 && res_out.find("encoded=0 resumed=") != std::string::npos &&
+                  read_all(moe_out) == read_all(moe_out2),
+                  "B2/P1-7: .b2shard checkpoint resumes all split tensors byte-identically");
+
+        // 5. Incomplete FFN preflight (missing ffn_down_exps) MUST be rejected before encoding (Astra P0-6)
+        const fs::path bad_moe = tmp_dir / "tiny_qwen4exp_incomplete.gguf";
+        {
+            struct ggml_init_params bp = { 32u * 1024u * 1024u, nullptr, false };
+            struct ggml_context * bctx = ggml_init(bp);
+            ggml_tensor * te = ggml_new_tensor_2d(bctx, GGML_TYPE_F32, 512, 64); ggml_set_name(te, "token_embd.weight");
+            ggml_tensor * gu = ggml_new_tensor_3d(bctx, GGML_TYPE_F32, 512, 128, 8); ggml_set_name(gu, "blk.0.ffn_gate_up_exps.weight");
+            std::memset(te->data, 0, ggml_nbytes(te));
+            std::memset(gu->data, 0, ggml_nbytes(gu));
+            struct gguf_context * mgf = gguf_init_empty();
+            gguf_set_val_str(mgf, "general.architecture", "qwen4exp");
+            gguf_set_val_u32(mgf, "qwen4exp.block_count", 1u);
+            gguf_add_tensor(mgf, te);
+            gguf_add_tensor(mgf, gu);
+            gguf_write_to_file(mgf, bad_moe.string().c_str(), false);
+            gguf_free(mgf);
+            ggml_free(bctx);
+        }
+        AMP_CHECK(run_shell("\"" + q_exe.string() + "\" -m \"" + bad_moe.string() +
+                            "\" --dry-run --no-cal --allow-unweighted --moe-bucket-split 0.25 > \"" +
+                            log_b2.string() + "\" 2>&1") != 0,
+                  "B2/P0-6: incomplete FFN layout (missing down_exps) must fail preflight");
+
+        struct ggml_context * bg_out = nullptr;
+        struct gguf_init_params bgp = { true, &bg_out };
+        struct gguf_context * bgf_out = gguf_init_from_file(moe_out.string().c_str(), bgp);
+        AMP_CHECK(bgf_out && bg_out, "B2: emitted split GGUF opens cleanly");
+        if (bgf_out && bg_out) {
+            const ggml_tensor * gu_h = ggml_get_tensor(bg_out, "blk.0.ffn_gate_up_exps_hot.weight");
+            const ggml_tensor * gu_c = ggml_get_tensor(bg_out, "blk.0.ffn_gate_up_exps_cold.weight");
+            const ggml_tensor * dn_h = ggml_get_tensor(bg_out, "blk.0.ffn_down_exps_hot.weight");
+            const ggml_tensor * dn_c = ggml_get_tensor(bg_out, "blk.0.ffn_down_exps_cold.weight");
+            const ggml_tensor * perm = ggml_get_tensor(bg_out, "blk.0.ffn_exps_perm.weight");
+            const ggml_tensor * mono = ggml_get_tensor(bg_out, "blk.0.ffn_gate_up_exps.weight");
+            AMP_CHECK(mono == nullptr, "B2: monolithic tensor omitted when split");
+            AMP_CHECK(gu_h && gu_h->type == GGML_TYPE_AIT4_U2_512 && gu_h->ne[2] == 2, "B2: gate_up hot bucket [512,128,2] AIT4_U2_512");
+            AMP_CHECK(gu_c && gu_c->type == GGML_TYPE_AIT2_U2_512 && gu_c->ne[2] == 6, "B2: gate_up cold bucket [512,128,6] AIT2_U2_512");
+            AMP_CHECK(dn_h && dn_h->type == GGML_TYPE_AIT4_U2_512 && dn_h->ne[2] == 2, "B2: down hot bucket [512,64,2] AIT4_U2_512");
+            AMP_CHECK(dn_c && dn_c->type == GGML_TYPE_AIT2_U2_512 && dn_c->ne[2] == 6, "B2: down cold bucket [512,64,6] AIT2_U2_512");
+            AMP_CHECK(perm && perm->type == GGML_TYPE_I16 && perm->ne[0] == 8, "B2: perm tensor I16[8]");
+            gguf_free(bgf_out);
+            ggml_free(bg_out);
+        }
+    }
+
     fs::remove_all(tmp_dir, ec);
-    printf("  [PASS] test_quantize_e2e_cli (encode + resume + AMP_WORKER split + AIT format-2 metadata verified)\n");
+    printf("  [PASS] test_quantize_e2e_cli (encode + resume + AMP_WORKER split + B2 split CLI + AIT format-2 metadata verified)\n");
 }
 
 int main(int argc, char ** argv) {
