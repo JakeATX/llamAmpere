@@ -496,9 +496,18 @@ static void test_mckp_allocator_guardrails() {
         AMP_CHECK(res.target_types.at(p + "ffn_gate.weight") == res.target_types.at(p + "ffn_up.weight"), "dense SwiGLU paired");
         AMP_CHECK(res.target_types.at(p + "ffn_gate_exps.weight") == res.target_types.at(p + "ffn_up_exps.weight"), "MoE SwiGLU paired");
         const ggml_type ex_t = res.target_types.at(p + "ffn_gate_exps.weight");
-        AMP_CHECK(ex_t != GGML_TYPE_AIT2_U2_512 && ex_t != GGML_TYPE_AIT3_U2_512 && ex_t != GGML_TYPE_AIT4_U2_512,
-                  "3D MoE experts never assigned U2 format");
+        AMP_CHECK(ex_t != GGML_TYPE_AIT2_U2 && ex_t != GGML_TYPE_AIT3_U2 && ex_t != GGML_TYPE_AIT4_U2,
+                  "3D MoE experts never assigned 640-K U2 format (512-K U2_512 allowed when K % 512 == 0)");
     }
+    // [B1] Verify 3D MoE U2_512 resolution: K % 512 == 0 keeps U2_512; K % 512 != 0 downgrades cleanly to _U
+    AMP_CHECK(amp::amp_resolve_compatible_type(GGML_TYPE_AIT4_U2_512, 2048, 512, 256, GGML_TYPE_BF16) == GGML_TYPE_AIT4_U2_512,
+              "B1: 3D MoE K=2048 keeps AIT4_U2_512");
+    AMP_CHECK(amp::amp_resolve_compatible_type(GGML_TYPE_AIT3_U2_512,  512, 2048, 256, GGML_TYPE_BF16) == GGML_TYPE_AIT3_U2_512,
+              "B1: 3D MoE K=512 keeps AIT3_U2_512");
+    AMP_CHECK(amp::amp_resolve_compatible_type(GGML_TYPE_AIT2_U2_512, 2048, 512, 256, GGML_TYPE_BF16) == GGML_TYPE_AIT2_U2_512,
+              "B1: 3D MoE K=2048 keeps AIT2_U2_512");
+    AMP_CHECK(amp::amp_resolve_compatible_type(GGML_TYPE_AIT4_U2_512,  640, 512, 256, GGML_TYPE_BF16) == GGML_TYPE_AIT4_U,
+              "B1: 3D MoE K=640 (%512 != 0) downgrades AIT4_U2_512 -> AIT4_U");
 
     // Major #8: Verify blk.0..7 (ALL 8 early layers, not n_layers/8) stay >= 4-bit even on a 16-layer model at 3.3 bpw!
     {
@@ -552,7 +561,7 @@ static void test_mckp_allocator_guardrails() {
                           kv.second != GGML_TYPE_AIT2_U2_512 &&
                           kv.second != GGML_TYPE_AIT3_U2_512 &&
                           kv.second != GGML_TYPE_AIT4_U2_512,
-                          "fused 3D MoE experts never assigned U2 format");
+                          "fused 3D MoE experts with K % 512 != 0 (2304/1152) downgrade U2_512 cleanly to _U");
             }
         }
         AMP_CHECK(n_exps_planned == 48u, "24-layer fused gate_up_exps + down_exps plans exactly 48 _exps tensors");

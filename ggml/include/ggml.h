@@ -315,9 +315,9 @@ extern "C" {
         // AIF25_U2 with one FP16 row scale per 512 columns: four 640-byte pair-stream chunks share 16 row scales,
         // 2592 bytes per 16x512 block (2.53125 bpw). For matrix widths that divide by 512 but not by 640.
         GGML_TYPE_AIF25_U2_512 = 127,
-        // AITk_U2 (k = 2/3) with one fp16 row scale per 512 K: block = 16 rows x 512 K = [16 fp16 scales][4 chunks x 16 tiles x 16k bytes],
+        // AITk_U2 (k = 2/3/4) with one fp16 row scale per 512 K: block = 16 rows x 512 K = [16 fp16 scales][4 chunks x 16 tiles x 16k bytes],
         // 64k + 2 bytes per row and block, k + 0.03125 bpw. Same tiles, constants and level rule as AITk_U2. For matrix widths that
-        // divide by 512 but not by 640. Dense MUL_MAT kernels only (no expert-bank / MUL_MAT_ID kernels).
+        // divide by 512 (both dense MUL_MAT and 3D MoE MUL_MAT_ID).
         GGML_TYPE_AIT2_U2_512 = 128,
         GGML_TYPE_AIT3_U2_512 = 129,
         GGML_TYPE_AIT4_U2_512 = 130, // the 4-bit sibling: 258 bytes per row and block, 4.03125 bpw

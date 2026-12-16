@@ -290,11 +290,12 @@ double amp_format_eff_bpw(ggml_type type) {
 ggml_type amp_resolve_compatible_type(ggml_type req, int64_t K, int64_t M, int64_t E, ggml_type src_type) {
     if (req == GGML_TYPE_COUNT || req == src_type) return src_type;
 
-    // 3D MoE experts cannot use U2 formats (no 3D U2 runtime kernel) -> downgrade cleanly to _U!
-    if (E > 1 && is_u2_type(req)) {
-        if (req == GGML_TYPE_AIT2_U2_512 || req == GGML_TYPE_AIT2_U2) req = GGML_TYPE_AIT2_U;
-        else if (req == GGML_TYPE_AIT3_U2_512 || req == GGML_TYPE_AIT3_U2) req = GGML_TYPE_AIT3_U;
-        else if (req == GGML_TYPE_AIT4_U2_512 || req == GGML_TYPE_AIT4_U2) req = GGML_TYPE_AIT4_U;
+    // 3D MoE experts: AIT{2,3,4}_U2_512 is supported natively whenever K % 512 == 0;
+    // 640-K U2 formats still downgrade cleanly to _U on 3D experts.
+    if (E > 1 && (req == GGML_TYPE_AIT2_U2 || req == GGML_TYPE_AIT3_U2 || req == GGML_TYPE_AIT4_U2)) {
+        if (req == GGML_TYPE_AIT2_U2) req = GGML_TYPE_AIT2_U;
+        else if (req == GGML_TYPE_AIT3_U2) req = GGML_TYPE_AIT3_U;
+        else if (req == GGML_TYPE_AIT4_U2) req = GGML_TYPE_AIT4_U;
     }
 
     // Resolve U2_512 -> _U if K % 512 != 0 but K % 128 == 0

@@ -103,8 +103,8 @@ SLAB16_TYPES: Set[int] = {
     114, 115, 116, 117, 118, 122, 123, 124, 125, 126, 127, 128, 129, 130, 131, 144, 152, 155, 156,
 }
 
-# U2 formats (no 3D MoE expert runtime kernels — 2D dense matrices only)
-U2_TYPES: Set[int] = {122, 123, 124, 125, 126, 127, 128, 129, 130}
+# 2D-only U2 formats without 3D MoE expert runtime kernels (AIT{2,3,4}_U2_512 = 128/129/130 ARE 3D MoE-capable!)
+U2_TYPES: Set[int] = {122, 123, 124, 125, 126, 127}
 
 # Exact required K divisibility for every CLI format
 FMT_K_DIV: Dict[str, int] = {

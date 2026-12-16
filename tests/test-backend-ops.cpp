@@ -34935,8 +34935,8 @@ static void add_ai23_cases(std::vector<std::unique_ptr<test_case>> & cases) {
     }
 }
 
-// AIT2_U2_512 / AIT3_U2_512 (one row scale per 512 K): dense MUL_MAT only, at the dense 27B widths (3072, 4096, 6144, 9216,
-// 17408 do not divide by 640) and at widths both layouts hold; decode widths 1-9 and prompt widths.
+// AIT2_U2_512 / AIT3_U2_512 / AIT4_U2_512 (one row scale per 512 K): dense MUL_MAT + 3D MoE MUL_MAT_ID
+// at Qwen 4 / dense 27B widths; decode widths 1-9 and prompt widths.
 static void add_ai4_u2_512_cases(std::vector<std::unique_ptr<test_case>> & cases) {
     for (ggml_type t : {GGML_TYPE_AIT2_U2_512, GGML_TYPE_AIT3_U2_512, GGML_TYPE_AIT4_U2_512}) {
         for (int64_t k : {512, 1024, 3072, 4096, 5120, 6144, 9216, 17408}) {
@@ -34946,6 +34946,16 @@ static void add_ai4_u2_512_cases(std::vector<std::unique_ptr<test_case>> & cases
         }
         cases.emplace_back(new test_mul_mat_ai4(1024, 5, 6144, t));
         cases.emplace_back(new test_mul_mat_ai4(1024, 130, 6144, t));
+        // [B1] 3D MoE MUL_MAT_ID (Qwen 4 shapes: gate/up K=2048 M=512, down K=512 M=2048), decode + verify + prefill + skipped ids
+        for (int skip : {0, 1}) {
+            for (int n : {1, 2, 4, 8, 9, 16, 32, 63, 64, 128}) {
+                cases.emplace_back(new test_mul_mat_id_ai4(t, 32, 8, true,  512,  n, 2048, false, false, skip));
+                cases.emplace_back(new test_mul_mat_id_ai4(t, 32, 8, false, 2048, n, 512,  false, false, skip));
+            }
+            // Exercise MMV_ID_BN fallback (n_used=10, n_tok=8 -> n_pairs=80 > 64 direct decode cap)
+            cases.emplace_back(new test_mul_mat_id_ai4(t, 32, 10, true,  512, 8, 2048, false, false, skip));
+            cases.emplace_back(new test_mul_mat_id_ai4(t, 32, 10, false, 2048, 8, 512,  false, false, skip));
+        }
     }
 }
 

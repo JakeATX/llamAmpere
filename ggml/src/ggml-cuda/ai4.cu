@@ -34,6 +34,7 @@
 #include "unary.cuh"
 #include "vecdotq.cuh"
 #include "ai4-split-decl.inc" // BUILDFAST: gemm/mmv/ampere_mmv/mmvr(DIRECT=false) instances live in ai4-split-NN.cu
+#include "ai4-u2-512-moe.cuh" // [B1] 3D MoE MUL_MAT_ID kernels for AIT{2,3,4}_U2_512
 
 // ai4-coop128.cu (own TU): opt-in BN=128 cooperative AIT4_U prefill GEMM, GGML_CUDA_AI4_COOP128=1 (MoE expert tiles),
 // GGML_CUDA_AI4_COOP128_DENSE=1 (dense MUL_MAT at the gemm<128> width)
@@ -1923,8 +1924,8 @@ static bool ai4_id_skip_on() {
     return forced || ggml_moe_bank_any();
 }
 
-static void ai4_zero_skipped(const ggml_tensor * ids, int n_used, int n_tok, int n_expert, int M, float * Y, cudaStream_t stream) {
-    if (!ai4_id_skip_on()) {
+static void ai4_zero_skipped(const ggml_tensor * ids, int n_used, int n_tok, int n_expert, int M, float * Y, cudaStream_t stream, bool force = false) {
+    if (!force && !ai4_id_skip_on()) {
         return;
     }
     for (int t0 = 0; t0 < n_tok; t0 += 65535) {
@@ -2048,9 +2049,6 @@ bool ggml_cuda_ai4_supported(const ggml_tensor * op) {
     if (b->type != GGML_TYPE_F32 || op->type != GGML_TYPE_F32 || a->ne[0] % 128 != 0 || a->ne[1] % 16 != 0 ||
             (ggml_ai4v2_rate(a->type) != 0 && a->ne[0] % (128*ggml_ai4v2_chunks(a->type)) != 0) || a->ne[3] != 1 || !a_ok || !ggml_is_contiguous(b) || !ggml_is_contiguous(op)) {
         return false;
-    }
-    if (op->op != GGML_OP_MUL_MAT && ggml_ai4v2_chunks(a->type) == 4) {
-        return false;   // 512-K row-scale siblings: dense MUL_MAT only, no expert-bank kernels are built for them
     }
     if (op->op == GGML_OP_MUL_MAT) {
         return a->ne[2] == 1;
@@ -2937,12 +2935,13 @@ void ggml_cuda_mul_mat_id_ai4(ggml_backend_cuda_context & ctx, const ggml_tensor
 
     // skipped pairs (id outside [0, n_expert)) get zero columns; the kernels below never write them. Small batches on the
     // routed fast path zero them inside the routing helper (no extra launch per decode step).
+    const bool is_u2_512 = (ggml_ai4v2_chunks(src0->type) == 4);
     const bool ref_path = !ai4_fast_ok(ctx) || ai4_id_ref_only_type(src0->type);
 
     if (ref_path) {
         ggml_cuda_path_log("ai4-id-ref", src0, n_tok);   // KLM-TYPECOV (GGML_CUDA_PATH_LOG=1)
         if (!y_into) {
-            ai4_zero_skipped(ids, n_used, n_tok, n_expert, M, y_out, stream);
+            ai4_zero_skipped(ids, n_used, n_tok, n_expert, M, y_out, stream, /*force=*/is_u2_512);
         }
         // reference: reconstruct each selected expert to f32, one SGEMV per (slot, token) pair (host-side routing)
         std::vector<int32_t> h((size_t) n_pairs);
@@ -2993,10 +2992,11 @@ void ggml_cuda_mul_mat_id_ai4(ggml_backend_cuda_context & ctx, const ggml_tensor
     const bool ampere_grouped = !fd_first && sms && src0->type == GGML_TYPE_AIT4_U && ai4_ampere_mmv_id(n_tok) &&
                                 !ggml_cuda_ai4_exp_turbo_mu_groups(ctx, src0->type, M, K, n_tok, n_used, ne11, n_expert);
     static const int aikern_direct_max = ai4_env_int("GGML_CUDA_AIKERN_DIRECT", nullptr, 64);
-    const bool aikern_direct = !ampere_grouped && ai4_aikern() && rate >= 2 && rate <= 4 && (rate == 4 || ai4_mmvr_on_id());
+    const bool u2_512 = ggml_ai4v2_chunks(src0->type) == 4;
+    const bool aikern_direct = !u2_512 && !ampere_grouped && ai4_aikern() && rate >= 2 && rate <= 4 && (rate == 4 || ai4_mmvr_on_id());
     const bool direct = aikern_direct ?
         (n_tok <= aikern_direct_max && ai4_mmvid_route(n_tok, n_used, n_expert, rate)) :
-        (ai4_mmvr_on_id() && (rate == 2 || rate == 3) && n_tok <= direct_max);
+        (!u2_512 && ai4_mmvr_on_id() && (rate == 2 || rate == 3) && n_tok <= direct_max);
     // fork: one output column per direct block; zero skipped slots in that same kernel.
     const bool verify_compact = ai4_env_int("GGML_CUDA_AI23_VERIFY_COMPACT", nullptr, 1) != 0;
     const bool direct_zero = direct && verify_compact && !y_into;
@@ -3119,6 +3119,14 @@ void ggml_cuda_mul_mat_id_ai4(ggml_backend_cuda_context & ctx, const ggml_tensor
     const int8_t * const xq = pre ? pre_q : q_buf.get();
     const float  * const xs = pre ? pre_s : s_buf.get();
 
+    // [B1] Ampere SM 8.0+ fast 4-warp 3D MoE decode for AIT{2,3,4}_U2_512 (N = 1..8, n_pairs <= 64, K % 512 == 0).
+    if (!fd_first && !fused && sms && u2_512 && n_tok <= 8 &&
+            ggml_cuda_ai4_u2_512_decode_id_try(ctx, src0, ids, xq, xs, y_out, M, K, n_tok, n_used, ne11, n_expert, y_into != nullptr)) {
+        CUDA_CHECK(cudaGetLastError());
+        GGML_CUDA_PATH_FAM("ai4-u2-512-moe", "mul_mat_id", src0, n_tok);
+        return;
+    }
+
     // [TURBO-IDS] opt-in GGML_CUDA_AI4_TURBO_IDS=n (default 0 = never taken): AIT4_U / AIT3_U at n_tok 1..n on the turbo
     // split-K matvec with direct routing ids (ai4-turbo-ids.cu), ahead of T1 and decode-fast.
     if (!fd_first && !ampere_grouped && !fused && sms &&
@@ -3194,10 +3202,11 @@ void ggml_cuda_mul_mat_id_ai4(ggml_backend_cuda_context & ctx, const ggml_tensor
     const bool tight = tight_grid && (rate == 2 || rate == 3) && bn != ai4k::MMV_ID_BN;
     const int max_tiles = direct ? (int) n_pairs : ai4k::ids_max_tiles(n_expert, n_pairs, bn, tight);
     static const bool prompt_zero = ai4_env_int("GGML_CUDA_AI23_ID_ZERO", nullptr, 0) != 0;
+    const bool need_skip_zero = ai4_id_skip_on() || is_u2_512;
     const bool zero_in_helper = !direct && !y_into && (n_tok <= 8 ||
         (prompt_zero && (rate == 2 || rate == 3) && bn != ai4k::MMV_ID_BN));
     if (!zero_in_helper && !direct_zero && !y_into) {
-        ai4_zero_skipped(ids, n_used, n_tok, n_expert, M, y_out, stream);
+        ai4_zero_skipped(ids, n_used, n_tok, n_expert, M, y_out, stream, /*force=*/is_u2_512);
     }
     GGML_ASSERT(max_tiles <= 65535);
     ggml_cuda_pool_alloc<int> routing(ctx.pool());
@@ -3222,7 +3231,7 @@ void ggml_cuda_mul_mat_id_ai4(ggml_backend_cuda_context & ctx, const ggml_tensor
             routing.alloc((size_t) ai4k::ids_helper_ints(n_expert, n_pairs, max_tiles));
             idm = ai4k::launch_ids_helper(ids->data, ids->nb[0], ids->nb[1], n_used, n_tok, ne11, n_expert, bn,
                                         max_tiles, src0->nb[2], routing.get(), stream,
-                                        zero_in_helper && ai4_id_skip_on() ? y_out : nullptr, M, aggregate, compact);
+                                        zero_in_helper && need_skip_zero ? y_out : nullptr, M, aggregate, compact);
         }
         static const bool tail_skip = ai4_env_int("GGML_CUDA_AI4_TAIL_SKIP", nullptr, 1) != 0;   // INKPF3, exact
         idm.tail_skip = tail_skip;
@@ -3243,6 +3252,11 @@ void ggml_cuda_mul_mat_id_ai4(ggml_backend_cuda_context & ctx, const ggml_tensor
         AI4_MMID_U(ai4k::LAY_AIT4_U2)
         AI4_MMID_U(ai4k::LAY_AIT4_U)
         AI4_MMID_U(ai4k::LAY_AIT5_U)
+        case ai4k::LAY_AIT2_U2_512:
+        case ai4k::LAY_AIT3_U2_512:
+        case ai4k::LAY_AIT4_U2_512:
+            ggml_cuda_ai4_u2_512_mm_id(src0->type, W, xq, xs, Y, M, K, bn, idm, max_tiles, stream);
+            break;
 #undef AI4_MMID_U
         default: GGML_ABORT("not an AI+ unit type");
     }
