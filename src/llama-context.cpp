@@ -2821,16 +2821,71 @@ llama_context::llama_context(const llama_model & model, llama_context_params par
 
                 if (n_gpu == 1) {
                     size_t free = 0, total = 0;
-                    if (tsplit_cache && ggml_backend_dev_type(gpu) == GGML_BACKEND_DEVICE_TYPE_META) {
-                        ggml_backend_meta_device_get_memory_min(gpu, &free, &total);
-                    } else {
-                        ggml_backend_dev_memory(gpu, &free, &total);
-                    }
                     const double kv_tier_extra = (kv_for_moe && kv_for_moe->kv_tier_on())
                             ? kv_for_moe->kv_tier_moe_reserve_mib(gpu, moe_margin_mib) : 0.0;
-                    const double free_mib = (double) free / (1024.0 * 1024.0);
                     const double host_cap_mib = (dsv41_ep2 ? 0.5 : 1.0) * (double) host_bytes / (1024.0 * 1024.0) + 64.0;
-                    const double want_mib = std::min(free_mib - (reserve + kv_tier_extra), host_cap_mib);
+                    double free_mib = 0.0;
+                    double eff_reserve = reserve;
+                    double want_mib = 0.0;
+
+                    if (tsplit_cache && ggml_backend_dev_type(gpu) == GGML_BACKEND_DEVICE_TYPE_META) {
+                        ggml_backend_meta_device_get_memory_min(gpu, &free, &total);
+                        free_mib = (double) free / (1024.0 * 1024.0);
+                        // If fit published per-physical-device drafter reserves ("CUDA0=1600,CUDA1=4350"),
+                        // evaluate (free_j - base_reserve - extra_j) per physical sub-device so a drafter
+                        // living on one card (or split unevenly) does not double-penalize the other card!
+                        const char * dev_res_env = getenv("LLAMA_MOE_CACHE_AUTO_RESERVE_DEV_MIB");
+                        std::map<std::string, double> dev_extra_map;
+                        if (dev_res_env != nullptr && dev_res_env[0] != '\0') {
+                            const std::string s(dev_res_env);
+                            size_t pos = 0;
+                            while (pos < s.size()) {
+                                size_t comma = s.find(',', pos);
+                                const std::string tok = s.substr(pos, comma == std::string::npos ? std::string::npos : comma - pos);
+                                const size_t eq = tok.find('=');
+                                if (eq != std::string::npos && eq > 0 && eq + 1 < tok.size()) {
+                                    dev_extra_map[tok.substr(0, eq)] = std::max(0.0, atof(tok.c_str() + eq + 1));
+                                }
+                                if (comma == std::string::npos) {
+                                    break;
+                                }
+                                pos = comma + 1;
+                            }
+                        }
+                        const size_t n_sub = ggml_backend_meta_device_n_devs(gpu);
+                        if (!dev_extra_map.empty() && n_sub > 1) {
+                            const double extra_only = extra_env ? std::max(0.0, atof(extra_env)) : 0.0;
+                            const double base_reserve = reserve - extra_only;
+                            double min_sub_want = std::numeric_limits<double>::max();
+                            double bottleneck_free = free_mib;
+                            double bottleneck_res  = reserve;
+                            for (size_t j = 0; j < n_sub; ++j) {
+                                ggml_backend_dev_t sub = ggml_backend_meta_device_simple_dev(gpu, j);
+                                size_t sf_b = 0, st_b = 0;
+                                ggml_backend_dev_memory(sub, &sf_b, &st_b);
+                                const double sf_mib = (double) sf_b / (1024.0 * 1024.0);
+                                const char * sname = ggml_backend_dev_name(sub);
+                                const auto it = (sname != nullptr) ? dev_extra_map.find(sname) : dev_extra_map.end();
+                                const double sub_extra = (it != dev_extra_map.end()) ? it->second : 0.0;
+                                const double sub_res = base_reserve + sub_extra + kv_tier_extra;
+                                const double sub_want = sf_mib - sub_res;
+                                if (sub_want < min_sub_want) {
+                                    min_sub_want    = sub_want;
+                                    bottleneck_free = sf_mib;
+                                    bottleneck_res  = sub_res;
+                                }
+                            }
+                            free_mib    = bottleneck_free;
+                            eff_reserve = bottleneck_res;
+                            want_mib    = std::min(min_sub_want, host_cap_mib);
+                        } else {
+                            want_mib = std::min(free_mib - (reserve + kv_tier_extra), host_cap_mib);
+                        }
+                    } else {
+                        ggml_backend_dev_memory(gpu, &free, &total);
+                        free_mib = (double) free / (1024.0 * 1024.0);
+                        want_mib = std::min(free_mib - (reserve + kv_tier_extra), host_cap_mib);
+                    }
                     if (sf.on) {
                         const double total_mib = (double) total / (1024.0 * 1024.0);
                         LLAMA_LOG_WARN("%s: [SMALLFIT] FIT boot: line %.0f MiB = total %.0f - margin %.0f; keep free %.0f (margin + guard %.0f); "
@@ -2846,11 +2901,11 @@ llama_context::llama_context(const llama_model & model, llama_context_params par
                         cparams.moe_cache_size = (size_t) want_mib * 1024 * 1024;
                         LLAMA_LOG_WARN("%s: MoE cache auto-size %.0f MiB (free %.0f MiB - reserve %.0f MiB [ctx %u, ub %u, extra %.0f]; "
                                        "host experts %.0f MiB; --moe-cache-mib N sets it, LLAMA_MOE_CACHE_AUTO=0 turns it off)\n", __func__,
-                                       want_mib, free_mib, reserve, cparams.n_ctx, cparams.n_ubatch, extra,
+                                       want_mib, free_mib, eff_reserve, cparams.n_ctx, cparams.n_ubatch, extra,
                                        (double) host_bytes / (1024.0 * 1024.0));
                     } else {
                         LLAMA_LOG_WARN("%s: MoE cache auto-size: only %.0f MiB would be left (free %.0f - reserve %.0f), cache stays off\n",
-                                       __func__, want_mib, free_mib, reserve);
+                                       __func__, want_mib, free_mib, eff_reserve);
                     }
                 } else if (getenv("LLAMA_MOE_CACHE_AUTO_MULTI") && strcmp(getenv("LLAMA_MOE_CACHE_AUTO_MULTI"), "0") == 0) {
                     // Kill switch: LLAMA_MOE_CACHE_AUTO_MULTI=0 disables multi-GPU per-device auto-sizing
@@ -17455,8 +17510,9 @@ bool llama_context::sched_copy_experts(ggml_backend_t backend, const ggml_tensor
             }
             ggml_backend_synchronize(backend);
 
-            std::vector<uint8_t> used_d[2];
-            std::vector<int64_t> miss_d[2];
+            std::vector<uint8_t>  used_d[2];
+            std::vector<uint32_t> freq_all((size_t) n_expert, 0);
+            std::vector<int64_t>  miss_d[2];
             for (int d = 0; d < 2; ++d) {
                 used_d[d].assign((size_t) n_expert, 0);
                 for (int64_t i1 = 0; i1 < ids->ne[1]; ++i1) {
@@ -17465,6 +17521,7 @@ bool llama_context::sched_copy_experts(ggml_backend_t backend, const ggml_tensor
                         if (id >= 0) {
                             GGML_ASSERT(id < n_expert);
                             used_d[d][id] = 1;
+                            freq_all[(size_t) id]++;
                         }
                     }
                 }
@@ -17483,7 +17540,69 @@ bool llama_context::sched_copy_experts(ggml_backend_t backend, const ggml_tensor
             static const uint8_t ep2_zero_pad[512] = {};
             const size_t pad_bytes = std::min<size_t>(expert_size, sizeof(ep2_zero_pad));
             llama_moe_ram_tier * ram_tier = llama_moe_ram_tier_global();
-            if (ram_tier != nullptr) {
+            if (ram_tier != nullptr && ram_tier->prefill_bypass_enabled()) {
+                // Zero-eviction prefill stream-bypass: stream cold prefill misses through a small CUDA-pinned
+                // scratch buffer so large prefill batches NEVER evict warm decode experts from the RAM tier.
+                // On cold boot while free slots remain, warm-seed up to `region_cap` top-frequency experts per
+                // layer (tuple-aligned across gate/up/down via deterministic frequency ranking) with 0 extra reads.
+                const size_t n_reg = std::max<size_t>(1, ram_tier->region_count());
+                const size_t region_cap = ram_tier->total_pool_slots() / n_reg;
+                std::vector<uint8_t> admit_e((size_t) n_expert, 0);
+                if (ids->ne[1] >= 32 && region_cap > 0) {
+                    std::vector<int32_t> order((size_t) n_expert);
+                    for (int64_t e = 0; e < n_expert; ++e) {
+                        order[(size_t) e] = (int32_t) e;
+                    }
+                    const size_t top_k = std::min<size_t>(region_cap, (size_t) n_expert);
+                    std::partial_sort(order.begin(), order.begin() + top_k, order.end(),
+                        [&](int32_t a, int32_t b) {
+                            return freq_all[(size_t) a] != freq_all[(size_t) b]
+                                ? freq_all[(size_t) a] > freq_all[(size_t) b]
+                                : a < b;
+                        });
+                    for (size_t k = 0; k < top_k; ++k) {
+                        if (freq_all[(size_t) order[k]] > 0) {
+                            admit_e[(size_t) order[k]] = 1;
+                        }
+                    }
+                }
+                // Wait for any prior layer/tensor async DMAs before reusing ram_tier's streaming scratch buffer.
+                ggml_backend_synchronize(backend);
+                ram_tier->epoch();
+                const size_t chunk = 32; // up to 64 total experts per chunk across both cards (~230 MiB pinned scratch)
+                const size_t max_len = std::max(miss_d[0].size(), miss_d[1].size());
+                for (size_t off = 0; off < max_len; off += chunk) {
+                    if (off > 0) {
+                        ggml_backend_synchronize(backend);
+                        ram_tier->epoch();
+                    }
+                    std::vector<std::pair<const void *, size_t>> want;
+                    std::vector<uint8_t> hints;
+                    want.reserve(chunk * 2);
+                    hints.reserve(chunk * 2);
+                    for (int d = 0; d < 2; ++d) {
+                        const size_t end = std::min(miss_d[d].size(), off + chunk);
+                        for (size_t k = off; k < end; ++k) {
+                            const int64_t e = miss_d[d][k];
+                            want.emplace_back((const uint8_t *) src->data + (size_t) e * expert_size, expert_size);
+                            hints.push_back(admit_e[(size_t) e]);
+                        }
+                    }
+                    const auto ptrs = ram_tier->stream_batch(want, &hints, region_cap);
+                    size_t pi = 0;
+                    for (int d = 0; d < 2; ++d) {
+                        const size_t end = std::min(miss_d[d].size(), off + chunk);
+                        for (size_t k = off; k < end; ++k, ++pi) {
+                            const int64_t e = miss_d[d][k];
+                            const void * p = (pi < ptrs.size() && ptrs[pi] != nullptr)
+                                ? ptrs[pi]
+                                : (const void *) ((const uint8_t *) src->data + (size_t) e * expert_size);
+                            ggml_backend_tensor_set_async(simple_be[d], simple_dst[d], p, (size_t) e * expert_size, expert_size);
+                            g_pp_upload_bytes.fetch_add(expert_size, std::memory_order_relaxed);
+                        }
+                    }
+                }
+            } else if (ram_tier != nullptr) {
                 // Ensure any prior split's async H2D DMAs from ram_tier's pinned staging slots have finished
                 // before reclaiming pool slots for this layer.
                 ggml_backend_synchronize(backend);
@@ -17604,6 +17723,69 @@ bool llama_context::sched_copy_experts(ggml_backend_t backend, const ggml_tensor
         }
         ggml_backend_synchronize(backend);
         ram_tier->epoch();
+        if (ram_tier->prefill_bypass_enabled()) {
+            std::vector<uint32_t> freq_all((size_t) n_expert, 0);
+            for (int64_t i1 = 0; i1 < ids->ne[1]; i1++) {
+                for (int64_t i0 = 0; i0 < ids->ne[0]; i0++) {
+                    const int32_t id = st.ids_data[i1*ids->nb[1]/sizeof(int32_t) + i0*ids->nb[0]/sizeof(int32_t)];
+                    if (id >= 0 && id < n_expert) {
+                        freq_all[(size_t) id]++;
+                    }
+                }
+            }
+            const size_t n_reg = std::max<size_t>(1, ram_tier->region_count());
+            const size_t region_cap = ram_tier->total_pool_slots() / n_reg;
+            std::vector<uint8_t> admit_e((size_t) n_expert, 0);
+            if (ids->ne[1] >= 32 && region_cap > 0) {
+                std::vector<int32_t> order((size_t) n_expert);
+                for (int64_t e = 0; e < n_expert; ++e) {
+                    order[(size_t) e] = (int32_t) e;
+                }
+                const size_t top_k = std::min<size_t>(region_cap, (size_t) n_expert);
+                std::partial_sort(order.begin(), order.begin() + top_k, order.end(),
+                    [&](int32_t a, int32_t b) {
+                        return freq_all[(size_t) a] != freq_all[(size_t) b]
+                            ? freq_all[(size_t) a] > freq_all[(size_t) b]
+                            : a < b;
+                    });
+                for (size_t k = 0; k < top_k; ++k) {
+                    if (freq_all[(size_t) order[k]] > 0) {
+                        admit_e[(size_t) order[k]] = 1;
+                    }
+                }
+            }
+            if (st.last_ram_stream_backend != nullptr && st.last_ram_stream_backend != backend) {
+                // In multi-GPU -sm layer, wait for the previous GPU's async H2D DMAs before overwriting shared stream scratch.
+                ggml_backend_synchronize(st.last_ram_stream_backend);
+            }
+            const size_t chunk = 64;
+            for (size_t off = 0; off < miss.size(); off += chunk) {
+                if (off > 0) {
+                    ggml_backend_synchronize(backend);
+                    ram_tier->epoch();
+                }
+                const size_t end = std::min(miss.size(), off + chunk);
+                std::vector<std::pair<const void *, size_t>> want;
+                std::vector<uint8_t> hints;
+                want.reserve(end - off);
+                hints.reserve(end - off);
+                for (size_t k = off; k < end; ++k) {
+                    const int64_t e = miss[k];
+                    want.emplace_back((const uint8_t *) src->data + (size_t) e * expert_size, expert_size);
+                    hints.push_back(admit_e[(size_t) e]);
+                }
+                const auto ptrs = ram_tier->stream_batch(want, &hints, region_cap);
+                st.last_ram_stream_backend = backend;
+                for (size_t k = off, pi = 0; k < end; ++k, ++pi) {
+                    const int64_t e = miss[k];
+                    const void * p = (pi < ptrs.size() && ptrs[pi] != nullptr)
+                        ? ptrs[pi]
+                        : (const void *) ((const uint8_t *) src->data + (size_t) e * expert_size);
+                    ggml_backend_tensor_set_async(backend, dst, p, (size_t) e * expert_size, expert_size);
+                    g_pp_upload_bytes.fetch_add(expert_size, std::memory_order_relaxed);
+                }
+            }
+        } else {
         const size_t chunk = std::max<size_t>(1, std::min<size_t>(384, ram_tier->min_pool_slots() / 4));
         std::vector<uint8_t> stage_buf;
         for (size_t off = 0; off < miss.size(); off += chunk) {
@@ -17635,6 +17817,7 @@ bool llama_context::sched_copy_experts(ggml_backend_t backend, const ggml_tensor
                 }
                 g_pp_upload_bytes.fetch_add(expert_size, std::memory_order_relaxed);
             }
+        }
         }
         static const uint8_t rt_zero_pad[512] = {};
         const size_t pad_bytes = std::min<size_t>(expert_size, sizeof(rt_zero_pad));

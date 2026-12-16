@@ -232,7 +232,8 @@ common_params_fit_status common_fit_params(
              common_fit_moe_placement * moe_placement = nullptr,   // out: selected prefix, logged by the caller after any retries
                                bool   kv_gpu_tokens_explicit = false,
                                bool   op_offload_explicit = false,
-                             size_t * verified_full_kv_past_margin = nullptr);
+                             size_t * verified_full_kv_past_margin = nullptr,
+    std::vector<std::pair<std::string, size_t>> * extra_device_bytes_by_name = nullptr);
 
 // Update LLAMA_ELASTIC_KV_KEEP_MIB from fitter-adjacent code (e.g. mmproj subtraction or probe/fallback restore)
 // so a later common_fit_params() call does not mistake it for an explicit user override.

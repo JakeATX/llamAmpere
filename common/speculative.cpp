@@ -22,6 +22,7 @@
 #include "speculative-inkdepth-mu.h"
 
 #include <array>
+#include <filesystem>
 #include "speculative-copy.h"
 #include "speculative-copy-ctl.h"
 #include "speculative-copy-json.h"
@@ -8378,6 +8379,54 @@ common_params common_base_params_to_speculative(const common_params & params) {
                 [](ggml_backend_dev_t d) { return d != nullptr; });
         if (n_devs == 1) {
             result.split_mode = LLAMA_SPLIT_MODE_LAYER;
+        } else if (n_devs > 1 && params.split_mode == LLAMA_SPLIT_MODE_TENSOR) {
+            const bool is_dspark = std::find(params.speculative.types.begin(), params.speculative.types.end(),
+                    COMMON_SPECULATIVE_TYPE_DRAFT_DSPARK) != params.speculative.types.end();
+            const char * split_env = std::getenv("LLAMA_DSPARK_LAYER_SPLIT");
+            const bool allow_layer_split = split_env == nullptr || std::strcmp(split_env, "0") != 0;
+            const char * env_dev = std::getenv("GGML_TS_DRAFT_ONE_CARD");
+            const bool one_card_off = env_dev != nullptr && (std::strcmp(env_dev, "off") == 0 || std::strcmp(env_dev, "-1") == 0);
+            uint64_t draft_bytes = 0;
+            if (is_dspark && allow_layer_split && !one_card_off && !params_spec.mparams.path.empty()) {
+                std::error_code ec;
+                draft_bytes = std::filesystem::file_size(std::filesystem::u8path(params_spec.mparams.path), ec);
+                if (ec) {
+                    draft_bytes = 0;
+                }
+            }
+            if (draft_bytes >= (2ull << 30)) {
+                result.split_mode = LLAMA_SPLIT_MODE_LAYER;
+                result.main_gpu   = 0;
+                bool has_user_split = false;
+                for (size_t i = 0; i < n_devs; ++i) {
+                    has_user_split = has_user_split || params.tensor_split[i] != 0.0f;
+                }
+                if (!has_user_split) {
+                    std::fill(std::begin(result.tensor_split), std::end(result.tensor_split), 0.0f);
+                    std::vector<size_t> free_vec(n_devs, 0);
+                    size_t wi = 0;
+                    for (ggml_backend_dev_t d : result.devices) {
+                        if (d == nullptr || wi >= n_devs) {
+                            break;
+                        }
+                        size_t f = 0, t = 0;
+                        ggml_backend_dev_memory(d, &f, &t);
+                        free_vec[wi] = f;
+                        result.tensor_split[wi] = std::max(1.0f, (float) (f / (1024 * 1024)));
+                        wi++;
+                    }
+                    if (n_devs == 2) {
+                        const size_t asym = 512ull << 20;
+                        if (free_vec[0] + asym < free_vec[1]) {
+                            result.tensor_split[0] = 0.24f;
+                            result.tensor_split[1] = 0.76f;
+                        } else if (free_vec[1] + asym < free_vec[0]) {
+                            result.tensor_split[0] = 0.76f;
+                            result.tensor_split[1] = 0.24f;
+                        }
+                    }
+                }
+            }
         }
 
         // fork (DRAFTPLACE): the Gemma 4 assistant reads the main model's KV cache in place. Under -sm tensor that cache

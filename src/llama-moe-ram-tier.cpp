@@ -196,6 +196,7 @@ struct ram_region {
     const void * owner       = nullptr;
     int64_t      first       = 0; // global id of expert 0
     size_t       pool_idx    = 0; // index into pools[]
+    size_t       used_slots  = 0; // resident slots belonging to this region
     bool         live        = true;
 };
 
@@ -363,11 +364,21 @@ struct llama_moe_ram_tier::impl {
     llama_moe_ram_stats st;
     ram_reader_pool reader;
 
+    // Reusable CUDA-pinned streaming scratch buffer for zero-eviction prefill bypass (lazy-allocated).
+    char * stream_base        = nullptr;
+    size_t stream_alloc_bytes = 0;
+    size_t stream_slot_bytes  = 0;
+    size_t stream_n_slots     = 0;
+    bool   stream_pinned      = false;
+    bool   prefill_bypass     = true;
+
+    bool (*cuda_pin)(void *, size_t) = nullptr;
     void (*cuda_unpin)(void *) = nullptr;
 
     impl(size_t budget_bytes, int n_threads)
         : budget(budget_bytes), reader(std::clamp(n_threads, 1, 64)) {
         st.budget = budget_bytes;
+        prefill_bypass = ram_env_long("LLAMA_MOE_RAM_PREFILL_BYPASS", 1, 0, 1) == 1;
     }
 
     ~impl() {
@@ -388,7 +399,48 @@ struct llama_moe_ram_tier::impl {
         r.live = false;
     }
 
+    void release_stream_scratch() {
+        if (stream_base) {
+            if (stream_pinned && cuda_unpin) {
+                cuda_unpin(stream_base);
+                stream_pinned = false;
+            }
+            munmap(stream_base, stream_alloc_bytes);
+            stream_base        = nullptr;
+            stream_alloc_bytes = 0;
+            stream_slot_bytes  = 0;
+            stream_n_slots     = 0;
+        }
+    }
+
+    bool ensure_stream_scratch_locked(size_t need_slots, size_t max_slot_bytes) {
+        if (need_slots == 0 || max_slot_bytes == 0) {
+            return true;
+        }
+        if (stream_base && need_slots <= stream_n_slots && max_slot_bytes <= stream_slot_bytes) {
+            return true;
+        }
+        release_stream_scratch();
+        const size_t cap_slots = std::max<size_t>(need_slots, 64);
+        const size_t sb = align_up(max_slot_bytes, ram_tier_slot_align);
+        const size_t bytes = align_up(cap_slots * sb, ram_tier_align);
+        void * m = mmap(nullptr, bytes, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+        if (m == MAP_FAILED) {
+            return false;
+        }
+        stream_base        = (char *) m;
+        stream_alloc_bytes = bytes;
+        stream_slot_bytes  = sb;
+        stream_n_slots     = cap_slots;
+        stream_pinned      = false;
+        if (st.pinned && cuda_pin && cuda_unpin) {
+            stream_pinned = cuda_pin(stream_base, stream_alloc_bytes);
+        }
+        return true;
+    }
+
     void release_pools() {
+        release_stream_scratch();
         for (auto & p : pools) {
             if (p.base) {
                 if (p.pinned && cuda_unpin) {
@@ -466,7 +518,12 @@ struct llama_moe_ram_tier::impl {
                 continue;
             }
             // Evict victim
-            entries[(size_t) sl.entry_id].slot = -1;
+            const int64_t vic_id = sl.entry_id;
+            const uint32_t vic_r = entries[(size_t) vic_id].region;
+            if (vic_r < regions.size() && regions[vic_r].used_slots > 0) {
+                regions[vic_r].used_slots--;
+            }
+            entries[(size_t) vic_id].slot = -1;
             sl.entry_id = -1;
             st.evictions++;
             return (int32_t) s;
@@ -567,6 +624,7 @@ struct llama_moe_ram_tier::impl {
                     sl.loading  = true;
                     en.slot     = s;
                     en.loading  = true;
+                    regions[en.region].used_slots++;
                     st.misses++;
                     load.push_back({ id, r.pool_idx, s });
                 }
@@ -818,13 +876,13 @@ bool llama_moe_ram_tier::finalize(bool try_pin) {
     bool all_pinned = false;
     if (try_pin && ram_env_long("LLAMA_MOE_RAM_PIN", 1, 0, 1) == 1) {
         ggml_backend_reg_t reg = ggml_backend_reg_by_name("CUDA");
-        auto cuda_pin = reg ? (bool (*)(void *, size_t)) ggml_backend_reg_get_proc_address(reg, "ggml_backend_cuda_host_pin") : nullptr;
-        P.cuda_unpin  = reg ? (void (*)(void *)) ggml_backend_reg_get_proc_address(reg, "ggml_backend_cuda_host_unpin") : nullptr;
-        if (cuda_pin && P.cuda_unpin) {
+        P.cuda_pin   = reg ? (bool (*)(void *, size_t)) ggml_backend_reg_get_proc_address(reg, "ggml_backend_cuda_host_pin") : nullptr;
+        P.cuda_unpin = reg ? (void (*)(void *)) ggml_backend_reg_get_proc_address(reg, "ggml_backend_cuda_host_unpin") : nullptr;
+        if (P.cuda_pin && P.cuda_unpin) {
             all_pinned = true;
             for (auto & pool : P.pools) {
                 if (pool.base && pool.alloc_bytes > 0) {
-                    if (cuda_pin(pool.base, pool.alloc_bytes)) {
+                    if (P.cuda_pin(pool.base, pool.alloc_bytes)) {
                         pool.pinned = true;
                     } else {
                         all_pinned = false;
@@ -908,6 +966,7 @@ size_t llama_moe_ram_tier::prefill_ranked(const std::vector<std::pair<int32_t, i
                 sl.loading  = true;
                 P.entries[(size_t) id].slot    = s;
                 P.entries[(size_t) id].loading = true;
+                P.regions[P.entries[(size_t) id].region].used_slots++;
                 load.push_back({ id, pi, s });
             }
         }
@@ -943,6 +1002,7 @@ void llama_moe_ram_tier::remove(const void * owner) {
                 P.entries[(size_t) id].loading = false;
             }
         }
+        r.used_slots = 0;
         P.by_host.erase((uintptr_t) r.host);
         impl::release_region(r);
     }
@@ -973,6 +1033,11 @@ bool llama_moe_ram_tier::is_pinned() const {
     return pimpl->st.pinned;
 }
 
+bool llama_moe_ram_tier::prefill_bypass_enabled() const {
+    std::lock_guard<std::mutex> lk(pimpl->mtx);
+    return pimpl->prefill_bypass;
+}
+
 size_t llama_moe_ram_tier::min_pool_slots() const {
     std::lock_guard<std::mutex> lk(pimpl->mtx);
     if (pimpl->pools.empty()) {
@@ -983,6 +1048,16 @@ size_t llama_moe_ram_tier::min_pool_slots() const {
         m = std::min(m, p.n_slots);
     }
     return m == SIZE_MAX ? 0 : m;
+}
+
+size_t llama_moe_ram_tier::total_pool_slots() const {
+    std::lock_guard<std::mutex> lk(pimpl->mtx);
+    return pimpl->st.total_slots;
+}
+
+size_t llama_moe_ram_tier::region_count() const {
+    std::lock_guard<std::mutex> lk(pimpl->mtx);
+    return pimpl->by_host.size();
 }
 
 std::vector<std::pair<void *, size_t>> llama_moe_ram_tier::pin_ranges() const {
@@ -1022,6 +1097,208 @@ void llama_moe_ram_tier::ensure_many(const std::vector<std::pair<const void *, s
     std::sort(ids.begin(), ids.end());
     ids.erase(std::unique(ids.begin(), ids.end()), ids.end());
     pimpl->ensure_ids(ids);
+}
+
+std::vector<const void *> llama_moe_ram_tier::stream_batch(
+        const std::vector<std::pair<const void *, size_t>> & ranges,
+        const std::vector<uint8_t> * admit_hints,
+        size_t max_region_cap) {
+    auto & P = *pimpl;
+    std::vector<const void *> out(ranges.size(), nullptr);
+    if (ranges.empty()) {
+        return out;
+    }
+
+    struct stream_job {
+        const ram_region * r;
+        int64_t            e;
+        char *             dst;
+        size_t             nbytes;
+    };
+    struct resolved_item {
+        size_t             idx;
+        int64_t            id;
+        size_t             ridx;
+        int64_t            e;
+        size_t             inner_off;
+        size_t             len;
+        bool               want_admit;
+    };
+
+    std::vector<impl::load_job> pool_loads;
+    std::vector<stream_job>     stream_loads;
+    std::vector<int64_t>        wait_ids;
+    std::vector<std::pair<size_t, std::pair<size_t, size_t>>> wait_out; // (out_idx, (id, inner_off))
+    uint64_t                    stream_bytes = 0;
+
+    {
+        std::lock_guard<std::mutex> lk(P.mtx);
+        if (!P.is_finalized) {
+            return out;
+        }
+        size_t max_slot_bytes = 0;
+        for (const auto & pool : P.pools) {
+            max_slot_bytes = std::max(max_slot_bytes, pool.slot_bytes);
+        }
+
+        // First resolve hits, waits, and classify misses (admit into free slot vs stream through scratch).
+        std::vector<resolved_item> stream_misses;
+        stream_misses.reserve(ranges.size());
+        std::unordered_map<int64_t, size_t> scratch_slot_by_id;
+        std::unordered_map<int64_t, std::pair<size_t, int32_t>> newly_admitted; // id -> (pool_idx, slot)
+
+        for (size_t i = 0; i < ranges.size(); ++i) {
+            const void * host = ranges[i].first;
+            const size_t len  = ranges[i].second;
+            if (host == nullptr || len == 0) {
+                continue;
+            }
+            const ram_region * r = P.find_locked(host, len);
+            if (r == nullptr) {
+                continue;
+            }
+            const size_t o = (size_t) ((const char *) host - r->host);
+            const int64_t e0 = (int64_t) (o / r->stride);
+            const int64_t e1 = (int64_t) ((o + len - 1) / r->stride);
+            if (e0 != e1) {
+                continue;
+            }
+            const int64_t id = r->first + e0;
+            const size_t inner_off = o % r->stride;
+            ram_entry & en = P.entries[(size_t) id];
+            ram_pool & p   = P.pools[r->pool_idx];
+
+            if (en.slot >= 0 && !en.loading) {
+                p.slots[(size_t) en.slot].epoch = P.cur_epoch;
+                out[i] = p.slot_ptr(en.slot) + inner_off;
+                P.st.hits++;
+                continue;
+            }
+            if (en.loading) {
+                auto it = newly_admitted.find(id);
+                if (it != newly_admitted.end()) {
+                    out[i] = P.pools[it->second.first].slot_ptr(it->second.second) + inner_off;
+                } else {
+                    if (en.slot >= 0) {
+                        p.slots[(size_t) en.slot].epoch = P.cur_epoch;
+                    }
+                    wait_ids.push_back(id);
+                    wait_out.push_back({ i, { (size_t) id, inner_off } });
+                }
+                continue;
+            }
+
+            const bool want_admit = admit_hints != nullptr && i < admit_hints->size() && (*admit_hints)[i] != 0;
+            const size_t ridx = en.region;
+            if (want_admit && p.next_free < p.n_slots &&
+                    (max_region_cap == 0 || P.regions[ridx].used_slots < max_region_cap)) {
+                const int32_t s = (int32_t) p.next_free++;
+                p.used_slots++;
+                P.st.used_slots++;
+                P.st.resident += p.slot_bytes;
+                P.regions[ridx].used_slots++;
+                ram_slot & sl = p.slots[(size_t) s];
+                sl.entry_id = id;
+                sl.epoch    = P.cur_epoch;
+                sl.ref_bits = 1;
+                sl.loading  = true;
+                en.slot     = s;
+                en.loading  = true;
+                P.st.misses++;
+                pool_loads.push_back({ id, r->pool_idx, s });
+                newly_admitted[id] = { r->pool_idx, s };
+                out[i] = p.slot_ptr(s) + inner_off;
+                continue;
+            }
+
+            stream_misses.push_back({ i, id, ridx, e0, inner_off, len, false });
+        }
+
+        if (!stream_misses.empty()) {
+            // Count unique stream misses so scratch buffer is sized cleanly without ever evicting pool slots.
+            size_t uniq_stream = 0;
+            for (const auto & m : stream_misses) {
+                if (scratch_slot_by_id.emplace(m.id, uniq_stream).second) {
+                    uniq_stream++;
+                }
+            }
+            if (P.ensure_stream_scratch_locked(uniq_stream, max_slot_bytes)) {
+                std::vector<uint8_t> scheduled(uniq_stream, 0);
+                for (const auto & m : stream_misses) {
+                    const size_t sc = scratch_slot_by_id[m.id];
+                    char * dst = P.stream_base + sc * P.stream_slot_bytes;
+                    out[m.idx] = dst + m.inner_off;
+                    if (!scheduled[sc]) {
+                        scheduled[sc] = 1;
+                        const ram_region * r = &P.regions[m.ridx];
+                        stream_loads.push_back({ r, m.e, dst, r->stride });
+                        stream_bytes += r->stride;
+                    }
+                }
+            }
+        }
+    }
+
+    // Execute both admitted cold-boot loads and scratch-stream loads in one parallel O_DIRECT batch.
+    if (!pool_loads.empty() || !stream_loads.empty()) {
+        std::lock_guard<std::mutex> lp(P.mtx_pool);
+        std::atomic<uint64_t> nread{0}, nfail{0};
+        std::vector<std::function<void()>> jobs;
+        jobs.reserve(pool_loads.size() + stream_loads.size());
+        for (const auto & lj : pool_loads) {
+            const ram_region * r = &P.regions[P.entries[(size_t) lj.entry_id].region];
+            const int64_t e = lj.entry_id - r->first;
+            char * dst = P.pools[lj.pool_idx].slot_ptr(lj.slot);
+            jobs.emplace_back([r, e, dst, &nread, &nfail] {
+                uint64_t nr = 0;
+                if (!pread_aligned_into(*r, (size_t) e * r->stride, r->stride, dst, nr)) {
+                    memcpy(dst, r->host + (size_t) e * r->stride, r->stride);
+                    nfail++;
+                }
+                nread += nr;
+            });
+        }
+        for (const auto & sj : stream_loads) {
+            jobs.emplace_back([sj, &nread, &nfail] {
+                uint64_t nr = 0;
+                if (!pread_aligned_into(*sj.r, (size_t) sj.e * sj.r->stride, sj.r->stride, sj.dst, nr)) {
+                    memcpy(sj.dst, sj.r->host + (size_t) sj.e * sj.r->stride, sj.r->stride);
+                    nfail++;
+                }
+                nread += nr;
+            });
+        }
+        const auto t0 = std::chrono::steady_clock::now();
+        P.reader.run(jobs);
+        const double dt = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+        {
+            std::lock_guard<std::mutex> lk(P.mtx);
+            for (const auto & lj : pool_loads) {
+                P.entries[(size_t) lj.entry_id].loading = false;
+                P.pools[lj.pool_idx].slots[(size_t) lj.slot].loading = false;
+            }
+            P.st.bytes_read   += nread.load();
+            P.st.direct_reads += stream_bytes;
+            P.st.fallbacks    += nfail.load();
+            P.st.read_s       += dt;
+        }
+        P.cv_loaded.notify_all();
+    }
+
+    if (!wait_ids.empty()) {
+        std::unique_lock<std::mutex> lk(P.mtx);
+        for (int64_t id : wait_ids) {
+            P.cv_loaded.wait(lk, [&] { return !P.entries[(size_t) id].loading; });
+        }
+        for (const auto & w : wait_out) {
+            const ram_entry & en = P.entries[w.second.first];
+            if (en.slot >= 0) {
+                const ram_region & r = P.regions[en.region];
+                out[w.first] = P.pools[r.pool_idx].slot_ptr(en.slot) + w.second.second;
+            }
+        }
+    }
+    return out;
 }
 
 const void * llama_moe_ram_tier::lookup_resident(const void * host, size_t len) const {
@@ -1226,10 +1503,16 @@ bool llama_moe_ram_tier::empty() const { return true; }
 bool llama_moe_ram_tier::finalized() const { return false; }
 bool llama_moe_ram_tier::contains(const void *, size_t) const { return false; }
 bool llama_moe_ram_tier::is_pinned() const { return false; }
+bool llama_moe_ram_tier::prefill_bypass_enabled() const { return false; }
 size_t llama_moe_ram_tier::min_pool_slots() const { return 0; }
+size_t llama_moe_ram_tier::total_pool_slots() const { return 0; }
+size_t llama_moe_ram_tier::region_count() const { return 0; }
 std::vector<std::pair<void *, size_t>> llama_moe_ram_tier::pin_ranges() const { return {}; }
 void llama_moe_ram_tier::epoch() {}
 void llama_moe_ram_tier::ensure_many(const std::vector<std::pair<const void *, size_t>> &) {}
+std::vector<const void *> llama_moe_ram_tier::stream_batch(const std::vector<std::pair<const void *, size_t>> & r, const std::vector<uint8_t> *, size_t) {
+    return std::vector<const void *>(r.size(), nullptr);
+}
 const void * llama_moe_ram_tier::ensure(const void *, size_t) { return nullptr; }
 const void * llama_moe_ram_tier::lookup_resident(const void *, size_t) const { return nullptr; }
 bool llama_moe_ram_tier::read(const void *, size_t, void *) { return false; }

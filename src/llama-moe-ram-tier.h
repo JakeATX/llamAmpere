@@ -124,7 +124,10 @@ public:
     bool finalized() const;
     bool contains(const void * host, size_t len) const;
     bool is_pinned() const;
+    bool prefill_bypass_enabled() const;
     size_t min_pool_slots() const;
+    size_t total_pool_slots() const;
+    size_t region_count() const;
 
     // Bounded pool memory ranges [base, bytes] for ONEGRAPH device-alias borrowing.
     std::vector<std::pair<void *, size_t>> pin_ranges() const;
@@ -134,6 +137,17 @@ public:
 
     // Ensure every single-expert range in `ranges` is loaded into the bounded RAM pool (in parallel).
     void ensure_many(const std::vector<std::pair<const void *, size_t>> & ranges);
+
+    // Stream a batch of single-expert ranges for bulk prefill WITHOUT evicting hot decode slots:
+    // - Resident experts return their pinned RAM-pool pointer (0 SSD read, 0 eviction).
+    // - Cold misses with admit_hints[i] != 0 whose pool still has never-used free slots (and whose
+    //   region has < max_region_cap slots, if > 0) are warm-seeded into the RAM pool in parallel.
+    // - All other cold misses are read in parallel via O_DIRECT into a reusable CUDA-pinned scratch
+    //   buffer (0 evictions). Caller must synchronize GPU copies before the next stream_batch() call.
+    std::vector<const void *> stream_batch(
+            const std::vector<std::pair<const void *, size_t>> & ranges,
+            const std::vector<uint8_t> * admit_hints = nullptr,
+            size_t max_region_cap = 0);
 
     // Ensure a single-expert range [host, host+len) is in the bounded RAM pool and return its pool
     // pointer, or nullptr if not registered, multi-expert, or all slots in its pool are currently

@@ -1443,12 +1443,17 @@ static void common_moe_cache_auto_reserve_set(const std::string & mib) {
     common_set_env("LLAMA_MOE_CACHE_AUTO_RESERVE_MIB", mib);
 }
 
+static void common_moe_cache_auto_reserve_dev_set(const std::string & dev_spec) {
+    common_set_env("LLAMA_MOE_CACHE_AUTO_RESERVE_DEV_MIB", dev_spec);
+}
+
 static const char * const g_fit_env_names[] = {
     "LLAMA_MOE_ARENA",
     "LLAMA_MOEPLACE",
     "LLAMA_ELASTIC_KV_MU_PCT",
     "LLAMA_ELASTIC_KV_KEEP_MIB",
     "LLAMA_MOE_CACHE_AUTO_RESERVE_MIB",
+    "LLAMA_MOE_CACHE_AUTO_RESERVE_DEV_MIB",
     "LLAMA_MOE_CACHE_AUTO_MMPROJ_MIB",
     "LLAMA_LSA_RESIDENT_MARGIN_MIB",
     "LLAMA_LSA_RESIDENT_MARGIN_FROM",
@@ -2548,6 +2553,7 @@ void common_fit_apply(common_params & params, llama_model_params & mparams, llam
         size_t verified_free_min = 0;
         size_t verified_full_kv_past_margin = 0;
         size_t extra_device_bytes = 0;
+        std::vector<std::pair<std::string, size_t>> extra_device_bytes_by_name;
         common_fit_moe_placement moe_placement;
         const auto moe_mode = ncmoe_auto ? COMMON_FIT_MOE_AUTO :
             params.n_cpu_moe_set ? COMMON_FIT_MOE_EXPLICIT : COMMON_FIT_MOE_DEFAULT;
@@ -2558,6 +2564,7 @@ void common_fit_apply(common_params & params, llama_model_params & mparams, llam
             verified_free_min = 0;
             verified_full_kv_past_margin = 0;
             extra_device_bytes = 0;
+            extra_device_bytes_by_name.clear();
             common_fit_draft_extra_state draft_state;
             const auto * draft_extra = common_fit_build_draft_extra(params, /*force_single_parallel_dft=*/false, draft_state);
 
@@ -2579,7 +2586,7 @@ void common_fit_apply(common_params & params, llama_model_params & mparams, llam
                 &fit_margins_verified, params.card_preset_ctx_default ? cparams.n_ctx : 0, params.card_preset_fit_target,
                 &verified_free_min, draft_state.active ? &extra_device_bytes : nullptr,
                 allow_kv_share_stepdown, skip_partial_moe ? COMMON_FIT_MOE_EXPLICIT : moe_mode, &moe_placement, params.kv_gpu_tokens_explicit, params.op_offload_explicit,
-                &verified_full_kv_past_margin);
+                &verified_full_kv_past_margin, draft_state.active ? &extra_device_bytes_by_name : nullptr);
         };
         // fork (KVGPU, COORD 12-04): Qwen4 with SJ-KVaRN 4/4 QSA KV. The default --kv-gpu-tokens 32768 seals older QSA cells
         // into pinned host RAM even when the whole body fits on the card; decode attention then reads host pages in the
@@ -2829,8 +2836,23 @@ void common_fit_apply(common_params & params, llama_model_params & mparams, llam
             const size_t mib = std::max<size_t>((extra_device_bytes + (1u << 20) - 1) / (1u << 20) + pad_mib, min_mib);
             params.moe_cache.auto_reserve_mib = (uint32_t) mib;
             common_moe_cache_auto_reserve_set(std::to_string(mib));
-            COM_INF("%s at ctx %u: %zu MiB of VRAM (fit measurement) stay out of the auto-sized expert cache\n",
-                    has_draft ? "drafter" : "built-in MTP", cparams.n_ctx, mib - pad_mib);
+            if (!extra_device_bytes_by_name.empty()) {
+                std::string dev_spec;
+                for (const auto & [dname, dbytes] : extra_device_bytes_by_name) {
+                    const size_t dmib = dbytes > 0 ? ((dbytes + (1u << 20) - 1) / (1u << 20) + pad_mib) : 0;
+                    if (!dev_spec.empty()) {
+                        dev_spec += ",";
+                    }
+                    dev_spec += dname + "=" + std::to_string(dmib);
+                }
+                common_moe_cache_auto_reserve_dev_set(dev_spec);
+                COM_INF("%s at ctx %u: %zu MiB of VRAM (fit measurement; per-device: %s) stay out of the auto-sized expert cache\n",
+                        has_draft ? "drafter" : "built-in MTP", cparams.n_ctx, mib - pad_mib, dev_spec.c_str());
+            } else {
+                common_moe_cache_auto_reserve_dev_set("");
+                COM_INF("%s at ctx %u: %zu MiB of VRAM (fit measurement) stay out of the auto-sized expert cache\n",
+                        has_draft ? "drafter" : "built-in MTP", cparams.n_ctx, mib - pad_mib);
+            }
         }
         *verify_compact_fit_safe = common_fit_verify_compact_margins(fit_margins_verified, fit_targets,
             vram_floor, params.card_preset_fit_target, verified_free_min);
@@ -4354,6 +4376,7 @@ struct llama_context_params common_context_params_to_llama(const common_params &
     if (params.moe_cache_size == 0 && !params.speculative.has_dft() && !has_mtp && getenv("LLAMA_MOE_CACHE_AUTO_RESERVE_MIB") &&
             common_moe_cache_auto_reserve_is_default()) {
         common_moe_cache_auto_reserve_set("0");
+        common_moe_cache_auto_reserve_dev_set("");
     }
     if (params.moe_cache_size == 0 && !params.speculative.has_dft() && has_mtp && common_moe_cache_auto_reserve_is_default()) {
         // Built-in GPU MTP weights reside on the model before context creation; reserve at least 256 MiB for

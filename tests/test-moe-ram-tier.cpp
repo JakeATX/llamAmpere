@@ -387,6 +387,63 @@ int main() {
         tier.print_stats("test-mt-stress");
     }
 
+    // -------------------------------------------------------------------------
+    // Test 6: Zero-eviction prefill stream_batch() + cold-boot per-region warm-seeding
+    // -------------------------------------------------------------------------
+    {
+        const size_t sb_a = align_up_64(stride_a);
+        const size_t budget = align_up_4k(6 * sb_a); // room for 6 slots of A
+        llama_moe_ram_tier tier(budget, 4);
+        CHECK(tier.add(host_a, fd, head_a, stride_a, n_exp, 0, &tier));
+        CHECK(tier.finalize(false));
+        CHECK(tier.prefill_bypass_enabled());
+
+        // Cold prefill: request all 16 experts, but hint only top-4 (experts 0..3) with region_cap=4
+        std::vector<std::pair<const void *, size_t>> batch;
+        std::vector<uint8_t> hints;
+        for (int e = 0; e < n_exp; ++e) {
+            batch.emplace_back(host_a + (size_t) e * stride_a, stride_a);
+            hints.push_back(e < 4 ? 1 : 0);
+        }
+        auto ptrs = tier.stream_batch(batch, &hints, 4);
+        CHECK(ptrs.size() == (size_t) n_exp);
+        for (int e = 0; e < n_exp; ++e) {
+            CHECK(ptrs[e] != nullptr);
+            CHECK(memcmp(ptrs[e], file_a((size_t) e * stride_a), stride_a) == 0);
+        }
+        // Only hinted 0..3 admitted; 4..15 streamed without polluting pool!
+        for (int e = 0; e < 4; ++e) {
+            CHECK(tier.resident(host_a, e));
+        }
+        for (int e = 4; e < n_exp; ++e) {
+            CHECK(!tier.resident(host_a, e));
+        }
+        CHECK(tier.stats().evictions == 0);
+        CHECK(tier.stats().direct_reads == (uint64_t) (n_exp - 4) * stride_a);
+
+        // Fill remaining 2 decode slots (experts 4, 5) via ensure_many, then re-run full prefill stream_batch:
+        // ZERO evictions must occur and experts 0..5 must ALL stay resident!
+        tier.epoch();
+        tier.ensure_many({
+            { host_a + 4 * stride_a, stride_a },
+            { host_a + 5 * stride_a, stride_a },
+        });
+        CHECK(tier.resident(host_a, 4));
+        CHECK(tier.resident(host_a, 5));
+        const uint64_t ev_before = tier.stats().evictions;
+        tier.epoch();
+        ptrs = tier.stream_batch(batch, &hints, 4);
+        for (int e = 0; e < n_exp; ++e) {
+            CHECK(ptrs[e] != nullptr);
+            CHECK(memcmp(ptrs[e], file_a((size_t) e * stride_a), stride_a) == 0);
+        }
+        CHECK(tier.stats().evictions == ev_before);
+        for (int e = 0; e < 6; ++e) {
+            CHECK(tier.resident(host_a, e));
+        }
+        tier.print_stats("test-stream-bypass");
+    }
+
     munmap(map, size);
     close(fd);
     unlink(name.data());

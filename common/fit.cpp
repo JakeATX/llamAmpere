@@ -1249,7 +1249,8 @@ static void common_params_fit_impl(
         const common_fit_extra_model * extra, enum ggml_log_level log_level, bool * margins_verified, uint32_t n_ctx_preset_max,
         bool preset_total_margin, size_t * verified_free_min, size_t * extra_device_bytes, bool allow_kv_share_stepdown,
         size_t * elastic_keep_bytes, common_fit_moe_mode moe_mode, common_fit_moe_placement & moe_placement,
-        bool kv_gpu_tokens_explicit, bool op_offload_explicit, size_t * verified_full_kv_past_margin) {
+        bool kv_gpu_tokens_explicit, bool op_offload_explicit, size_t * verified_full_kv_past_margin,
+        std::vector<std::pair<std::string, size_t>> * extra_device_bytes_by_name) {
     // tensor split: every device holds a slice of every layer, so the only free variable is the context. The model is one
     // meta device whose buffers report their largest per-device slice and whose memory is that of the smallest card
     // (common_get_device_memory_data_impl), so the single-device context fit applies. LLAMA_FIT_SM_TENSOR=0: old refusal.
@@ -1307,6 +1308,7 @@ static void common_params_fit_impl(
     const bool     n_ctx_auto = cparams->n_ctx == 0 || n_ctx_preset_max != 0;
 
     dmds_t   dmds_extra;       // memory of the extra model, laid out on the devices of the main model
+    std::vector<std::pair<std::string, llama_memory_breakdown_data>> dmds_extra_phys; // per physical draft GPU breakdown
     std::vector<size_t> dmds_extra_unmapped; // unmapped Stage 1 KV-tier growth of the extra model per device
     uint32_t n_ctx_extra = 0;  // context that memory was measured at
     bool extra_complete = true;
@@ -1340,6 +1342,14 @@ static void common_params_fit_impl(
             sum += mem.model + mem.context + mem.compute;
         }
         *extra_device_bytes = sum;
+        if (extra_device_bytes_by_name && !dmds_extra_phys.empty()) {
+            extra_device_bytes_by_name->clear();
+            for (const auto & [dname, mb] : dmds_extra_phys) {
+                const common_fit_extra_memory mem = common_fit_extra_memory_at(
+                    {mb.model, mb.context, mb.compute}, n_ctx_extra, cparams->n_ctx, 0, false);
+                extra_device_bytes_by_name->emplace_back(dname, mem.model + mem.context + mem.compute);
+            }
+        }
     } };
 
     // the extra model competes for the same memory as the main model, add it to every measurement
@@ -1425,12 +1435,14 @@ static void common_params_fit_impl(
                 LOG_WRN("%s: failed to measure the memory of the extra model, fitting without it: %s\n", __func__, e.what());
                 extra_complete = false;
                 dmds_extra = dmds_t(devs.size() + 1);
+                dmds_extra_phys.clear();
                 dmds_extra_unmapped.assign(devs.size(), 0);
                 n_ctx_extra = n_ctx_measure;
                 return;
             }
 
             dmds_extra = dmds_t(devs.size() + 1);
+            dmds_extra_phys.clear();
             dmds_extra_unmapped.assign(devs.size(), 0);
             dmds_extra.back().mb = measured.back().mb;
             for (size_t je = 0; je < devs_extra.size(); je++) {
@@ -1446,6 +1458,13 @@ static void common_params_fit_impl(
                         }
                         break;
                     }
+                }
+                if (found && devs_extra[je] != nullptr && ggml_backend_dev_name(devs_extra[je]) != nullptr) {
+                    llama_memory_breakdown_data pmb = measured[je].mb;
+                    if (extra->shares_model) {
+                        pmb.model = 0;
+                    }
+                    dmds_extra_phys.emplace_back(ggml_backend_dev_name(devs_extra[je]), pmb);
                 }
                 if (!found) {
                     extra_complete = false;
@@ -1519,6 +1538,7 @@ static void common_params_fit_impl(
             }
             // Probe the drafter again against the final target placement, even at the same context size.
             dmds_extra.clear();
+            dmds_extra_phys.clear();
             dmds_extra_unmapped.clear();
             add_extra_memory(final_memory, nullptr, &final_kv_tier_unmapped);
             std::vector<int64_t> headroom;
@@ -1704,6 +1724,7 @@ static void common_params_fit_impl(
             }
             cparams->kv_gpu_tokens = 0;
             dmds_extra.clear();
+            dmds_extra_phys.clear();
             extra_complete = true;
             dmds_t dmds_kv0 = common_get_device_memory_data_impl(
                 paths_model, mparams, cparams, devs, hp_ngl, hp_nsk, hp_nct, hp_nex, log_level);
@@ -1742,6 +1763,7 @@ static void common_params_fit_impl(
                     common_set_env("LLAMA_MOE_ARENA", "");
                 }
                 dmds_extra.clear();
+            dmds_extra_phys.clear();
                 extra_complete = true;
                 if (last_kvfit_sig.exchange(sig, std::memory_order_relaxed) != sig) {
                     LOG_INF("%s: [Q4P_KVFIT] full SJ-KVaRN KV at ctx %" PRIu32 " does not fit on GPU with all experts "
@@ -1942,6 +1964,7 @@ static void common_params_fit_impl(
                     break;
                 }
                 dmds_extra.clear();
+            dmds_extra_phys.clear();
                 dmds_extra_unmapped.clear();
                 extra_complete = true;
                 add_extra_memory(memory, &candidate, &cand_kv_tier_unmapped);
@@ -1996,6 +2019,7 @@ static void common_params_fit_impl(
         } else {
             common_set_env("LLAMA_MOE_ARENA", "");
             dmds_extra.clear();
+            dmds_extra_phys.clear();
             extra_complete = true;
             LOG_INF("%s: MoE placement: experts do not fit on the GPU at ctx %" PRIu32 " (%" PRId64
                 " MiB left): expert arena placement kept\n", __func__, cparams->n_ctx, free_min/MiB);
@@ -3328,13 +3352,17 @@ enum common_params_fit_status common_fit_params(
         ggml_log_level log_level, bool * margins_verified, uint32_t n_ctx_preset_max, bool preset_total_margin,
         size_t * verified_free_min, size_t * extra_device_bytes, bool allow_kv_share_stepdown, common_fit_moe_mode moe_mode,
         common_fit_moe_placement * moe_placement, bool kv_gpu_tokens_explicit, bool op_offload_explicit,
-        size_t * verified_full_kv_past_margin) {
+        size_t * verified_full_kv_past_margin,
+        std::vector<std::pair<std::string, size_t>> * extra_device_bytes_by_name) {
     const int64_t t0_us = llama_time_us();
     if (margins_verified) {
         *margins_verified = false;
     }
     if (extra_device_bytes) {
         *extra_device_bytes = 0;
+    }
+    if (extra_device_bytes_by_name) {
+        extra_device_bytes_by_name->clear();
     }
     if (verified_free_min) {
         *verified_free_min = 0;
@@ -3367,7 +3395,7 @@ enum common_params_fit_status common_fit_params(
     common_params_fit_status status = COMMON_PARAMS_FIT_STATUS_SUCCESS;
     g_fit_last_error.clear();
     try {
-        common_params_fit_impl(paths_model, mparams, cparams, tensor_split, tensor_buft_overrides, moe_cache, margins, n_ctx_min, extra, log_level, margins_verified, n_ctx_preset_max, preset_total_margin, verified_free_min, extra_device_bytes, allow_kv_share_stepdown, &fit_keep_bytes, moe_mode, placement, kv_gpu_tokens_explicit, op_offload_explicit, verified_full_kv_past_margin);
+        common_params_fit_impl(paths_model, mparams, cparams, tensor_split, tensor_buft_overrides, moe_cache, margins, n_ctx_min, extra, log_level, margins_verified, n_ctx_preset_max, preset_total_margin, verified_free_min, extra_device_bytes, allow_kv_share_stepdown, &fit_keep_bytes, moe_mode, placement, kv_gpu_tokens_explicit, op_offload_explicit, verified_full_kv_past_margin, extra_device_bytes_by_name);
         LOG_TRC("%s: successfully fit params to free device memory\n", __func__);
     } catch (const common_params_fit_no_room & e) {
         g_fit_last_error = e.what();
@@ -3408,6 +3436,9 @@ enum common_params_fit_status common_fit_params(
     }
     if (extra_device_bytes && status != COMMON_PARAMS_FIT_STATUS_SUCCESS) {
         *extra_device_bytes = 0;
+    }
+    if (extra_device_bytes_by_name && status != COMMON_PARAMS_FIT_STATUS_SUCCESS) {
+        extra_device_bytes_by_name->clear();
     }
     if (moe_placement) {
         *moe_placement = placement;

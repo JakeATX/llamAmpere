@@ -896,33 +896,54 @@ static server_shared_draft_device_config server_prepare_shared_draft_devices(con
         }
 
         if (weight_devices.empty()) {
-            ggml_backend_dev_t target_primary = nullptr;
-            if (params.main_gpu >= 0) {
-                if (!params.devices.empty() && (size_t) params.main_gpu < params.devices.size()) {
-                    target_primary = params.devices[params.main_gpu];
-                } else if (params.devices.empty() && (size_t) params.main_gpu < target_devices.size()) {
-                    target_primary = target_devices[params.main_gpu];
+            const bool is_dspark = std::find(types.begin(), types.end(), COMMON_SPECULATIVE_TYPE_DRAFT_DSPARK) != types.end();
+            const char * split_env = std::getenv("LLAMA_DSPARK_LAYER_SPLIT");
+            const bool allow_layer_split = split_env == nullptr || std::strcmp(split_env, "0") != 0;
+            uint64_t draft_bytes = 0;
+            if (is_dspark && params.split_mode == LLAMA_SPLIT_MODE_TENSOR && target_devices.size() > 1 &&
+                    allow_layer_split && !params.speculative.draft.mparams.path.empty()) {
+                std::error_code ec;
+                draft_bytes = std::filesystem::file_size(std::filesystem::u8path(params.speculative.draft.mparams.path), ec);
+                if (ec) {
+                    draft_bytes = 0;
                 }
             }
+            if (draft_bytes >= (2ull << 30)) {
+                // Large multi-layer DSpark (>= 2 GiB, e.g. DeepSeek-V4.1 4.6 GiB 3-layer DSpark):
+                // splitting across target GPUs under -sm layer avoids a 6 GiB single-card VRAM cliff
+                // that would starve BOTH cards' symmetric EP2 MoE expert cache.
+                weight_devices = target_devices;
+                SRV_INF("[spec] auto-splitting large DSpark drafter (%.2f GiB) across %zu GPUs (-sm layer) to preserve EP2 expert cache\n",
+                        (double) draft_bytes / (1024.0 * 1024.0 * 1024.0), weight_devices.size());
+            } else {
+                ggml_backend_dev_t target_primary = nullptr;
+                if (params.main_gpu >= 0) {
+                    if (!params.devices.empty() && (size_t) params.main_gpu < params.devices.size()) {
+                        target_primary = params.devices[params.main_gpu];
+                    } else if (params.devices.empty() && (size_t) params.main_gpu < target_devices.size()) {
+                        target_primary = target_devices[params.main_gpu];
+                    }
+                }
 
-            ggml_backend_dev_t draft_primary = nullptr;
-            size_t draft_free = 0;
-            for (ggml_backend_dev_t device : target_devices) {
-                if (target_devices.size() > 1 && device == target_primary) {
-                    continue;
+                ggml_backend_dev_t draft_primary = nullptr;
+                size_t draft_free = 0;
+                for (ggml_backend_dev_t device : target_devices) {
+                    if (target_devices.size() > 1 && device == target_primary) {
+                        continue;
+                    }
+                    size_t free = 0;
+                    size_t total = 0;
+                    ggml_backend_dev_memory(device, &free, &total);
+                    if (draft_primary == nullptr || free > draft_free) {
+                        draft_primary = device;
+                        draft_free = free;
+                    }
                 }
-                size_t free = 0;
-                size_t total = 0;
-                ggml_backend_dev_memory(device, &free, &total);
-                if (draft_primary == nullptr || free > draft_free) {
-                    draft_primary = device;
-                    draft_free = free;
-                }
+
+                GGML_ASSERT(draft_primary != nullptr);
+                weight_devices.push_back(draft_primary);
+                SRV_INF("[spec] auto-selected %s as the primary draft device\n", ggml_backend_dev_name(draft_primary));
             }
-
-            GGML_ASSERT(draft_primary != nullptr);
-            weight_devices.push_back(draft_primary);
-            SRV_INF("[spec] auto-selected %s as the primary draft device\n", ggml_backend_dev_name(draft_primary));
         }
     }
 
@@ -953,11 +974,26 @@ static server_shared_draft_device_config server_prepare_shared_draft_devices(con
             has_user_split = has_user_split || result.tensor_split[i] != 0.0f;
         }
         if (!has_user_split) {
+            std::vector<size_t> free_vec(result.n_weight_devices, 0);
             for (size_t i = 0; i < result.n_weight_devices; i++) {
                 size_t free = 0;
                 size_t total = 0;
                 ggml_backend_dev_memory(weight_devices[i], &free, &total);
+                free_vec[i] = free;
                 result.tensor_split[i] = std::max(1.0f, (float) (free / (1024 * 1024)));
+            }
+            // On asymmetric 2-GPU systems (e.g. headed GPU 0 with >= 512 MiB less free VRAM than headless GPU 1),
+            // bias a 3-layer DSpark split to 1 layer on the tighter card + 2 layers + output on the roomier card
+            // so both cards retain maximum symmetric EP2 MoE expert cache headroom.
+            if (result.n_weight_devices == 2) {
+                const size_t asym = 512ull << 20;
+                if (free_vec[0] + asym < free_vec[1]) {
+                    result.tensor_split[0] = 0.24f;
+                    result.tensor_split[1] = 0.76f;
+                } else if (free_vec[1] + asym < free_vec[0]) {
+                    result.tensor_split[0] = 0.76f;
+                    result.tensor_split[1] = 0.24f;
+                }
             }
         }
     }

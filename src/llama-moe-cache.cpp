@@ -900,6 +900,11 @@ struct llama_moe_cache::impl {
     std::vector<moe_cache_lru::fill> ep2_fills[2];
     std::vector<moe_cache_lru::fill> ep2_cpu[2];
     std::vector<int32_t> ep2_upload_map[2];
+    uint64_t ep2_calls   = 0;
+    uint64_t ep2_toks    = 0;
+    double   ep2_sync_s  = 0.0;
+    double   ep2_ram_s   = 0.0;
+    double   ep2_h2d_s   = 0.0;
     // bytes one cached expert of the host tensor t takes on a device: the whole expert, or under the split the
     // largest per-card slice of it
     size_t dev_expert_bytes(const llama_model & model, const ggml_tensor * t) const {
@@ -2926,12 +2931,17 @@ struct llama_moe_cache::impl {
         }
 
         ids.resize(sel_ne);
+        const auto ep2_t0 = std::chrono::steady_clock::now();
         if (try_ssd_skip) {
             ssd_w_in.resize(sel_ne);
             ggml_backend_tensor_get_async(backend, l.decode_weights, ssd_w_in.data(), 0, sel_ne * sizeof(float));
         }
         ggml_backend_tensor_get_async(backend, sel, ids.data(), 0, sel_bytes);
         ggml_backend_synchronize(backend); // synchronizes BOTH GPU 0 & GPU 1 before reusing RAM-tier / bank slots
+        const auto ep2_t1 = std::chrono::steady_clock::now();
+        ep2_sync_s += std::chrono::duration<double>(ep2_t1 - ep2_t0).count();
+        ep2_calls++;
+        ep2_toks += (uint64_t) n_tok;
         if (ram_tier != nullptr) {
             ram_tier->epoch();
         }
@@ -3043,7 +3053,10 @@ struct llama_moe_cache::impl {
                     }
                 }
             }
+            const auto ep2_tr0 = std::chrono::steady_clock::now();
             ram_tier->ensure_many(want);
+            const auto ep2_tr1 = std::chrono::steady_clock::now();
+            ep2_ram_s += std::chrono::duration<double>(ep2_tr1 - ep2_tr0).count();
             // Enqueue async H2D uploads concurrently on GPU 0 and GPU 1 (independent PCIe Gen4 x8 links).
             for (size_t ip = 0; ip < l.experts.size(); ++ip) {
                 const ggml_tensor * w = l.experts[ip];
@@ -3060,6 +3073,8 @@ struct llama_moe_cache::impl {
                     }
                 }
             }
+            const auto ep2_tr2 = std::chrono::steady_clock::now();
+            ep2_h2d_s += std::chrono::duration<double>(ep2_tr2 - ep2_tr1).count();
         } else if (any_fills) {
             if (nvme != nullptr) {
                 std::vector<std::pair<const void *, size_t>> want;
@@ -4396,6 +4411,15 @@ struct llama_moe_cache::impl {
         }
         if (ram_tier != nullptr) {
             ram_tier->print_stats("MoE cache");
+        }
+        if (ep2 && ep2_calls > 0) {
+            const double steps = (double) ep2_calls / (double) std::max<size_t>(1, layers.size());
+            LLAMA_LOG_WARN("llama_moe_cache: [EP2-TIMING] calls=%llu (~%.1f steps, mean_bs=%.2f): sync=%.2fs (%.2f ms/step) ram_ssd=%.2fs (%.2f ms/step) h2d_enq=%.2fs (%.2f ms/step)\n",
+                    (unsigned long long) ep2_calls, steps,
+                    (double) ep2_toks / (double) ep2_calls,
+                    ep2_sync_s, steps > 0 ? 1000.0 * ep2_sync_s / steps : 0.0,
+                    ep2_ram_s,  steps > 0 ? 1000.0 * ep2_ram_s  / steps : 0.0,
+                    ep2_h2d_s,  steps > 0 ? 1000.0 * ep2_h2d_s  / steps : 0.0);
         }
         if (ssd_skip_budget > 0.0f && ssd_skip_routes > 0) {
             LLAMA_LOG_WARN("llama_moe_cache: [SSD-SKIP] decode routes=%llu cold_ssd_misses=%llu dropped_routes=%llu (%.1f%% of cold misses) dropped_experts=%llu saved=%.2f MiB (rank_floor=%d budget=%.2f renorm=%d)\n",
