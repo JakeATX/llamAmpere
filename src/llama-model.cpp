@@ -32,6 +32,7 @@
 
 #include "ggml.h"
 #include "ggml-cpp.h"
+#include "../ggml/src/ggml-backend-impl.h"
 #include "../ggml/src/ggml-backend-moe-cache.h"
 
 #include <algorithm>
@@ -3831,6 +3832,18 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
         load_head_hotword(-1); // HOTWORD-ROWS: placeholder tensors so the fit counts them (no-op when unset)
         hydra_make_twins(); // HYDRA: placeholder card-1 copies, so the reserve graph of the fit run has them (no-op without the policy)
         return true;
+    }
+
+    if (arch == LLM_ARCH_DEEPSEEK41 && split_mode == LLAMA_SPLIT_MODE_TENSOR && llm_dsv41_ep2_on()) {
+        for (const auto & layer : layers) {
+            for (const ggml_tensor * t : { layer.ffn_up_exps, layer.ffn_gate_exps, layer.ffn_down_exps, layer.ffn_gate_up_exps }) {
+                if (t != nullptr && !ggml_backend_meta_ep2_type_supported(t->type)) {
+                    throw std::runtime_error(format(
+                        "LLAMA_DSV41_EP2=1 does not support expert weight type %s; unset LLAMA_DSV41_EP2 and use -sm layer",
+                        ggml_type_name(t->type)));
+                }
+            }
+        }
     }
 
     // without mmap, load non-host buffers first: their tensors go through a staging buffer, which is cheapest while the fewest weights are resident

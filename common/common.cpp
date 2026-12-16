@@ -2842,6 +2842,10 @@ void common_fit_apply(common_params & params, llama_model_params & mparams, llam
         }
         common_fit_rethrow_if_missing_ple(fit_status, params);
         if (fit_status == COMMON_PARAMS_FIT_STATUS_ERROR) {
+            const char * fit_err = common_fit_last_error();
+            if (fit_err && std::strstr(fit_err, "LLAMA_DSV41_EP2=1") != nullptr) {
+                throw std::runtime_error(fit_err);
+            }
             throw std::runtime_error(
                 "failed to fit parameters to device memory (hard error); retry with -fit off");
         }

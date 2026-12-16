@@ -6,6 +6,7 @@
 #include "llama-cpp.h"
 #include "log.h"
 
+#include "../ggml/src/ggml-backend-impl.h"
 #include "../ggml/src/ggml-backend-moe-cache.h"
 #include "../src/llama-ext.h"
 #include "../src/llama-kv-tier.h"
@@ -2349,6 +2350,15 @@ static void common_params_fit_impl(
                 kvfit_arch == "deepseek41" && nd == 1 && devs[0] != nullptr &&
                 ggml_backend_dev_type(devs[0]) == GGML_BACKEND_DEVICE_TYPE_META &&
                 ggml_backend_meta_device_n_devs(devs[0]) == 2;
+        if (dsv41_ep2) {
+            for (const auto & t : moe_tensors) {
+                if (!ggml_backend_meta_ep2_type_supported(t.type)) {
+                    throw std::runtime_error(
+                        std::string("LLAMA_DSV41_EP2=1 does not support expert weight type ") +
+                        ggml_type_name(t.type) + "; unset LLAMA_DSV41_EP2 and use -sm layer");
+                }
+            }
+        }
         if (dsv41_ep2 && hp_nex > 0 && tensor_buft_overrides != nullptr &&
                 (!mparams->tensor_buft_overrides || !mparams->tensor_buft_overrides[0].pattern)) {
             const uint32_t saved_ctx = cparams->n_ctx;
@@ -3299,6 +3309,12 @@ void common_fit_moe_placement::log() const {
     }
 }
 
+static thread_local std::string g_fit_last_error;
+
+const char * common_fit_last_error() {
+    return g_fit_last_error.c_str();
+}
+
 enum common_params_fit_status common_fit_params(
         const std::vector<std::string> & paths_model,
         llama_model_params * mparams,
@@ -3349,16 +3365,20 @@ enum common_params_fit_status common_fit_params(
     size_t fit_keep_bytes = SIZE_MAX;
     common_fit_moe_placement placement;
     common_params_fit_status status = COMMON_PARAMS_FIT_STATUS_SUCCESS;
+    g_fit_last_error.clear();
     try {
         common_params_fit_impl(paths_model, mparams, cparams, tensor_split, tensor_buft_overrides, moe_cache, margins, n_ctx_min, extra, log_level, margins_verified, n_ctx_preset_max, preset_total_margin, verified_free_min, extra_device_bytes, allow_kv_share_stepdown, &fit_keep_bytes, moe_mode, placement, kv_gpu_tokens_explicit, op_offload_explicit, verified_full_kv_past_margin);
         LOG_TRC("%s: successfully fit params to free device memory\n", __func__);
     } catch (const common_params_fit_no_room & e) {
+        g_fit_last_error = e.what();
         LOG_ERR("%s: no placement fits in device memory: %s\n", __func__, e.what());
         status = COMMON_PARAMS_FIT_STATUS_NO_ROOM;
     } catch (const common_params_fit_exception & e) {
+        g_fit_last_error = e.what();
         LOG_WRN("%s: failed to fit params to free device memory: %s\n", __func__, e.what());
         status = COMMON_PARAMS_FIT_STATUS_FAILURE;
     } catch (const std::runtime_error & e) {
+        g_fit_last_error = e.what();
         LOG_ERR("%s: encountered an error while trying to fit params to free device memory: %s\n", __func__, e.what());
         status = COMMON_PARAMS_FIT_STATUS_ERROR;
     }

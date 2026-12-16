@@ -42,6 +42,7 @@ struct common_params;
 std::vector<size_t> common_fit_vram_targets(const common_params & params, size_t floor, uint32_t n_seq_max = 1);
 size_t common_fit_preset_target(size_t total, size_t free, size_t margin);
 bool common_fit_verify_compact_margins(bool verified, const std::vector<size_t> & margins, size_t floor, bool preset_total_margin, size_t verified_free_min);
+const char * common_fit_last_error();
 
 uint64_t common_fit_eval_cache_ram_bytes(uint64_t available, bool fit);
 uint64_t common_fit_eval_cache_load_bytes(uint64_t available, bool fit, uint64_t n_tokens);
