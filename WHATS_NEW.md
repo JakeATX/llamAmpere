@@ -1,6 +1,6 @@
 # llamAmpere v0.9.1
 
-Engine-wide lossless performance, one-flag runtime decensoring (`--decensor`), bounded multi-tier MoE memory, DeepSeek-V4.1-Flash 552B Expert-Parallelism over PCIe P2P, and multi-user scaling release for **NVIDIA RTX 30-series (Ampere, `sm_86`)** GPUs from 8 GB to 24+ GB across Linux, Windows, and Docker — building cleanly on the `v0.9` through `v0.9.0.5` Dynamic Tiered KV and kernel foundation.
+Engine-wide lossless performance, full native `.safetensors` directory loading with `EXL3` / `EXL3-KFC` support (`spiritbuun`, MIT), one-flag runtime decensoring (`--decensor`), bounded multi-tier MoE memory, DeepSeek-V4.1-Flash 552B Expert-Parallelism over PCIe P2P, and multi-user scaling release for **NVIDIA RTX 30-series (Ampere, `sm_86`)** GPUs from 8 GB to 24+ GB across Linux, Windows, and Docker — building cleanly on the `v0.9` through `v0.9.0.5` Dynamic Tiered KV and kernel foundation.
 
 > **Plain-English Guide to Terms Used Below:**
 > - **MoE (Mixture-of-Experts):** A model architecture that activates only a small subset of specialized sub-networks per word instead of running every weight on every token.
@@ -27,6 +27,7 @@ Engine-wide lossless performance, one-flag runtime decensoring (`--decensor`), b
   - Multi-GPU MoE Expert Cache Splitting (`#123`): Per-GPU VRAM cache sizing, water-filling budget allocation, per-card decode workers, and balanced multi-GPU layer splits.
   - Dynamic Loop-Adapter Scaling (`#182`): Per-request `reasoning_effort` or `loop_passes` scaling via `--loop-effort-map` with isolated prompt cache and recurrent state.
   - Explicit `-np 2..4` / `--slot-ctx` on `12dense`, `16dense`, `12qwen4`, and `16qwen4` (`0` out-of-memory errors; `-np 1` stays default), plus `8qwen4` boot-fit fix, `--moe-cache off` CLI precedence fix, startup `[features]` status summary, and an agentic multi-user trace replay tool (`scripts/agentic-trace-replay.py`).
+- **Full Native `.safetensors` Directory Loading & `EXL3` / `EXL3-KFC` Support (Ported from [`spiritbuun/buun-llama-cpp`](https://github.com/spiritbuun/buun-llama-cpp), MIT License):** Load standard Hugging Face `.safetensors` directories directly via `-m <dir>` with zero GGUF conversion — supporting 1–8 bpw trellis-coded `EXL3` (`2.5` / `3.5` bpw half-integer rates, `EXL3-KFC` mixed-bit MoE expert stacks, and n-gram embeddings, plus [Turboderp's `exllamav3`](https://github.com/turboderp-org/exllamav3) MIT kernel foundation) across Qwen 3, Qwen 3.5, Qwen 4 (`Qwen4-35B-A3B`), Inkling 2 Mini, DeepSeek-V4/4.1, and GLM5Next. Automatically pairs with llamAmpere's 4-bit **SJ-KVaRN** KV cache, dynamic micro-batching, `--decensor`, and MTP/DFlash speculative decoding across single-card and 2-GPU tensor split (plus optional Linux `--repack-cache` persistence).
 - **2-Card Layer-Split & Small-Card MTP Speculative Fix (`#236`):** Makes `pipeline_parallel` (`4×` scheduler compute buffers) opt-in and caps default 1-layer MTP draft windows on `< 16 GB` GPUs to `16,384` tokens (`4K–12K` multi-user) while preserving calibrated dense presets — restoring single-copy CUDA graph plan reuse, verify reuse, and output-row trimming on multi-card `-sm layer` (`+53%` recovery from the `v0.9.0.5` regression on 2-card 12 GB layer-split verification while saving `~240 MiB` VRAM and preserving `>= 0.77` draft acceptance) plus Windows non-ASCII UTF-8 `--decensor-dir` and cache-dir handling.
 
 ---
@@ -56,6 +57,9 @@ Engine-wide lossless performance, one-flag runtime decensoring (`--decensor`), b
 
 # 5. Dynamic per-request loop-adapter scaling mapped from OpenAI reasoning_effort
 ./llama-server --preset 24ink -m models/Inkling-2-Mini-ATX-NVFP4Q8-5.4bpw.gguf --loop-effort-map default=2,low=1,medium=2,high=3,xhigh=4
+
+# 6. Load a native EXL3 / EXL3-KFC .safetensors folder directly with 4-bit SJ-KVaRN KV cache (optional --repack-cache on Linux)
+./llama-server -m models/my-exl3-safetensors-folder/ -fa on --jinja -ctk sjkvarn4 -ctv sjkvarn4
 ```
 
 ### Downloads
@@ -66,4 +70,4 @@ Engine-wide lossless performance, one-flag runtime decensoring (`--decensor`), b
 
 ### Thanks
 
-Thank you to our community contributors and bug reporters whose PRs, feedback, and bug reports shaped `v0.9.1` and the `v0.9` series: `@DesignsByRay` (#123, #150), `@NMBR5sgit` (#182), `@nextime` (#195, #196), `@TeNoRek` (#230, #236), `@cristian-matei-git` (#233), `@LancelotChanrsw` (#143), `@voiceagentscc` (#187, #188, #190, #191, #200–#202, #204–#205, #209–#210, #216–#224, #226), `@hardwarebob` (#183, #184, #186), `@ApatheticMioz` (#193), `@slydetector` (#175), `@Hash512` (#51, #157, #158, #176, #177), `@michalwlasiuk-eng` (#125, #203, #229), `@lstolcman` (#127), `@thm-s` (#228), `@Krasen007` (#228), `@frederikhors` (#214), `u/Bitter_Juggernaut655`, `Chromix_`, `@Aqas` (#168), `@renan-auer` (#180), and `@rosset` (#171).
+Thank you to `@spiritbuun` ([buun-llama-cpp](https://github.com/spiritbuun/buun-llama-cpp), MIT License) for the native `.safetensors` directory loader, repack cache, and `EXL3` / `EXL3-KFC` CPU and CUDA kernel architecture ported into `v0.9.1`, and to our community contributors and bug reporters whose PRs, feedback, and bug reports shaped `v0.9.1` and the `v0.9` series: `@DesignsByRay` (#123, #150), `@NMBR5sgit` (#182), `@nextime` (#195, #196), `@TeNoRek` (#230, #236), `@cristian-matei-git` (#233), `@LancelotChanrsw` (#143), `@voiceagentscc` (#187, #188, #190, #191, #200–#202, #204–#205, #209–#210, #216–#224, #226), `@hardwarebob` (#183, #184, #186), `@ApatheticMioz` (#193), `@slydetector` (#175), `@Hash512` (#51, #157, #158, #176, #177), `@michalwlasiuk-eng` (#125, #203, #229), `@lstolcman` (#127), `@thm-s` (#228), `@Krasen007` (#228), `@frederikhors` (#214), `u/Bitter_Juggernaut655`, `Chromix_`, `@Aqas` (#168), `@renan-auer` (#180), and `@rosset` (#171).
