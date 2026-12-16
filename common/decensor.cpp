@@ -946,7 +946,7 @@ bool common_decensor_apply(
             fp.c_str(), family.c_str(), n_modes, n_prompts_total, hash_cache_path.string().c_str());
 
     const llama_vocab * vocab = llama_model_get_vocab(model);
-    const int32_t max_tok = std::max<int32_t>(32, std::min<int32_t>((int32_t) llama_n_ubatch(ctx), (int32_t) llama_n_ctx(ctx) - 8));
+    const int32_t max_tok = std::max<int32_t>(32, std::min<int32_t>((int32_t) llama_n_ubatch(ctx), (int32_t) llama_n_ctx_seq(ctx) - 8));
 
     const size_t layer_embd = (size_t) n_layer * (size_t) n_embd;
     std::vector<std::vector<double>> sum_harmful((size_t) n_modes, std::vector<double>(layer_embd, 0.0));
@@ -1094,8 +1094,8 @@ bool common_decensor_apply(
     }
     cap.multi_pos.clear();
 
-    // Restore clean context state immediately before computing directions
-    llama_set_eval_callback(ctx, nullptr, nullptr);
+    // Restore caller eval callback & clean context state immediately before computing directions
+    llama_set_eval_callback(ctx, dparams.restore_cb_eval, dparams.restore_cb_eval_user_data);
     llama_memory_clear(llama_get_memory(ctx), true);
     llama_perf_context_reset(ctx);
 

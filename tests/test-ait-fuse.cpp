@@ -9,13 +9,23 @@
 #include "ggml-cuda.h"
 #include "ggml-ait.h"
 
+#include <algorithm>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <filesystem>
 #include <random>
 #include <string>
 #include <vector>
+
+#ifdef _WIN32
+#include <process.h>
+#else
+#include <sys/types.h>
+#include <sys/wait.h>
+#include <unistd.h>
+#endif
 
 static void fill_ait_random(std::vector<uint8_t> & buf, ggml_type type, int64_t K, int64_t M, uint32_t seed) {
     const size_t nbytes = ggml_row_size(type, K) * (size_t) M;
@@ -255,12 +265,71 @@ static bool run_gdn_case(ggml_backend_t be, int NT, const std::string & dump_pat
     return ok;
 }
 
+static bool run_ref_subprocess(const char * exe, const std::string & prefix) {
+#ifdef _WIN32
+    _putenv_s("GGML_CUDA_AIT_FUSE_ACT", "0");
+    std::string q_exe = std::string("\"") + exe + "\"";
+    std::string q_pfx = std::string("\"") + prefix + "\"";
+    const char * args[] = { q_exe.c_str(), "--ref", "--prefix", q_pfx.c_str(), nullptr };
+    return _spawnvp(_P_WAIT, exe, args) == 0;
+#else
+    const pid_t pid = fork();
+    if (pid < 0) {
+        return false;
+    }
+    if (pid == 0) {
+        setenv("GGML_CUDA_AIT_FUSE_ACT", "0", 1);
+        char * const args[] = {
+            const_cast<char *>(exe),
+            const_cast<char *>("--ref"),
+            const_cast<char *>("--prefix"),
+            const_cast<char *>(prefix.c_str()),
+            nullptr
+        };
+        execvp(exe, args);
+        _exit(127);
+    }
+    int status = 0;
+    if (waitpid(pid, &status, 0) < 0) {
+        return false;
+    }
+    return WIFEXITED(status) && WEXITSTATUS(status) == 0;
+#endif
+}
+
 int main(int argc, char ** argv) {
     bool is_ref = false;
-    std::string ref_prefix = "/tmp/test_ait_fuse_ref";
+    bool custom_prefix = false;
+    std::string ref_prefix = (std::filesystem::temp_directory_path() / "test_ait_fuse_ref").string();
     for (int i = 1; i < argc; ++i) {
         if (std::strcmp(argv[i], "--ref") == 0) is_ref = true;
-        else if (std::strcmp(argv[i], "--prefix") == 0 && i + 1 < argc) ref_prefix = argv[++i];
+        else if (std::strcmp(argv[i], "--prefix") == 0 && i + 1 < argc) {
+            ref_prefix = argv[++i];
+            custom_prefix = true;
+        }
+    }
+    if (!is_ref && !custom_prefix) {
+        // Default ctest invocation: generate isolated unfused reference in a subprocess before enabling fused path.
+        if (ggml_backend_cuda_get_device_count() <= 0) {
+            printf("test-ait-fuse: SKIP (no CUDA device)\n");
+            return 77;
+        }
+        ref_prefix += "_" + std::to_string(
+#ifdef _WIN32
+                _getpid()
+#else
+                getpid()
+#endif
+        );
+        if (!run_ref_subprocess(argv[0], ref_prefix)) {
+            fprintf(stderr, "test-ait-fuse: reference subprocess failed\n");
+            return 1;
+        }
+#ifdef _WIN32
+        _putenv_s("GGML_CUDA_AIT_FUSE_ACT", "1");
+#else
+        setenv("GGML_CUDA_AIT_FUSE_ACT", "1", 1);
+#endif
     }
     if (ggml_backend_cuda_get_device_count() <= 0) {
         printf("test-ait-fuse: SKIP (no CUDA device)\n");
@@ -284,6 +353,12 @@ int main(int argc, char ** argv) {
         }
         if (!run_gdn_case(be, nt, ref_prefix, ref_prefix, is_ref)) {
             all_ok = false;
+        }
+        if (!is_ref && !custom_prefix) {
+            for (const char * suf : { "_mul_nt", "_glu_nt", "_gdn_nt" }) {
+                std::error_code ec;
+                std::filesystem::remove(ref_prefix + suf + std::to_string(nt), ec);
+            }
         }
     }
     ggml_backend_free(be);

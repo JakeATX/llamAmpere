@@ -78,7 +78,7 @@ std::string server_prompt_cache_routing_key(
 }
 
 static const char     PC_MAGIC[4] = {'L', 'C', 'P', 'C'};
-static const uint32_t PC_VERSION  = 5;
+static const uint32_t PC_VERSION  = 6;
 
 static constexpr uint64_t PC_MAX_KEY_LEN  = 1u << 20;
 static constexpr uint64_t PC_MAX_N_TOKENS = 1u << 26;
@@ -435,11 +435,12 @@ bool server_prompt_disk_tier::parse_header(const std::string & file, server_prom
     uint32_t key_len  = 0;
     uint64_t n_tokens = 0;
     uint64_t payload  = 0;
+    int32_t  lp       = 0;
 
     f.read(magic, 4);
     f.read((char *) &version, sizeof(version));
     if (!f || memcmp(magic, PC_MAGIC, 4) != 0 || version != PC_VERSION) {
-        bad = true; // includes v1 files (no model/KV key) and v2/v3 files (no lora scales)
+        bad = true; // includes v1 files (no model/KV key), v2/v3 (no lora scales), v5 (no loop_passes)
         return false;
     }
 
@@ -452,6 +453,7 @@ bool server_prompt_disk_tier::parse_header(const std::string & file, server_prom
 
     std::string fkey(key_len, '\0');
     f.read(fkey.data(), key_len);
+    f.read((char *) &lp, sizeof(lp));
     f.read((char *) &n_tokens, sizeof(n_tokens));
     if (!f || n_tokens > PC_MAX_N_TOKENS) {
         bad = true;
@@ -473,7 +475,7 @@ bool server_prompt_disk_tier::parse_header(const std::string & file, server_prom
         return false;
     }
 
-    const uint64_t header = 4 + 4 + 8 + 4 + (uint64_t) key_len + 8 + n_tokens * sizeof(llama_token) + 8;
+    const uint64_t header = 4 + 4 + 8 + 4 + (uint64_t) key_len + 4 + 8 + n_tokens * sizeof(llama_token) + 8;
     if (header + payload + 8 != fsize) {
         bad = true; // truncated or trailing garbage
         return false;
@@ -542,10 +544,11 @@ bool server_prompt_disk_tier::parse_header(const std::string & file, server_prom
         }
     }
 
-    e.file   = file;
-    e.size   = fsize;
-    e.mtime  = pc_mtime_ns(file);
-    e.match  = match;
+    e.file        = file;
+    e.size        = fsize;
+    e.mtime       = pc_mtime_ns(file);
+    e.loop_passes = lp;
+    e.match       = match;
 
     return true;
 }
@@ -810,7 +813,8 @@ bool server_prompt_disk_tier::write(const llama_tokens & tokens,
                                     const std::list<common_prompt_checkpoint> & checkpoints,
                                     const std::vector<uint8_t> & spec,
                                     const std::vector<float> & lora_scales, size_t ram_budget,
-                                    const server_tokens * prompt) {
+                                    const server_tokens * prompt,
+                                    int32_t loop_passes) {
     const bool with_media = prompt != nullptr && prompt->has_media();
     const size_t n_cells = with_media ? prompt->size() : tokens.size();
     if (!enabled() || n_cells == 0 || main.empty()) {
@@ -845,9 +849,9 @@ bool server_prompt_disk_tier::write(const llama_tokens & tokens,
     const llama_tokens & stored = with_media ? packed : tokens;
     const llama_tokens & idx    = with_media ? cells  : tokens;
 
-    // already on disk (this prompt is a prefix of, or equal to, a stored one)
+    // already on disk (this prompt is a prefix of, or equal to, a stored one with matching loop_passes)
     for (const auto & e : entries) {
-        if (e.match && pc_entry_lcp(e, idx, media.get()) == idx.size()) {
+        if (e.match && e.loop_passes == loop_passes && pc_entry_lcp(e, idx, media.get()) == idx.size()) {
             SRV_TRC("prompt cache disk tier: prompt with %zu tokens is already on disk\n", idx.size());
             return true;
         }
@@ -858,7 +862,7 @@ bool server_prompt_disk_tier::write(const llama_tokens & tokens,
         payload += 8 + 4 + 4 + 4 + 8 + c.data_tgt.size() + 8 + c.data_dft.size() + 8 + c.data_spec.size();
     }
     payload += 4 + lora_scales.size() * sizeof(float);
-    const uint64_t header = 4 + 4 + 8 + 4 + key.size() + 8 + stored.size() * sizeof(llama_token) + 8;
+    const uint64_t header = 4 + 4 + 8 + 4 + key.size() + 4 + 8 + stored.size() * sizeof(llama_token) + 8;
     const uint64_t total  = header + payload + 8;
 
     if (limit > 0 && total > limit) {
@@ -907,6 +911,7 @@ bool server_prompt_disk_tier::write(const llama_tokens & tokens,
     w.val<uint64_t>(key_hash);
     w.val<uint32_t>((uint32_t) key.size());
     w.bytes(key.data(), key.size());
+    w.val<int32_t>(loop_passes);
     w.val<uint64_t>(stored.size());
     w.bytes(stored.data(), stored.size() * sizeof(llama_token));
     w.val<uint64_t>(payload);
@@ -945,9 +950,9 @@ bool server_prompt_disk_tier::write(const llama_tokens & tokens,
         return false;
     }
 
-    // superseded: stored prompts that are a prefix of this one
+    // superseded: stored prompts that are a prefix of this one with matching loop_passes
     for (auto it = entries.begin(); it != entries.end();) {
-        if (it->match && pc_entry_lcp(*it, idx, media.get()) == it->tokens.size()) {
+        if (it->match && it->loop_passes == loop_passes && pc_entry_lcp(*it, idx, media.get()) == it->tokens.size()) {
             SRV_TRC("prompt cache disk tier: removing superseded entry with %zu tokens\n", it->tokens.size());
             auto cur = it++;
             remove(cur);
@@ -965,9 +970,10 @@ bool server_prompt_disk_tier::write(const llama_tokens & tokens,
             e.checkpoint_n_tokens.push_back(c.n_tokens);
         }
     }
-    e.size   = total;
-    e.mtime  = pc_mtime_ns(file);
-    e.match  = true;
+    e.size        = total;
+    e.mtime       = pc_mtime_ns(file);
+    e.loop_passes = loop_passes;
+    e.match       = true;
     entries.push_back(std::move(e));
 
     SRV_INF("prompt cache disk tier: wrote %zu tokens%s, %zu checkpoints, %.1f MiB in %.1f ms (%zu entries, %.1f MiB on disk)\n",
@@ -1009,6 +1015,7 @@ bool server_prompt_disk_tier::read(std::list<server_prompt_disk_entry>::iterator
     uint32_t    version  = 0;
     uint64_t    khash    = 0;
     uint32_t    key_len  = 0;
+    int32_t     lp       = 0;
     uint64_t    n_tokens = 0;
     uint64_t    payload  = 0;
     std::string fkey;
@@ -1028,10 +1035,13 @@ bool server_prompt_disk_tier::read(std::list<server_prompt_disk_entry>::iterator
         } else if (khash != key_hash || fkey != key) {
             why     = "key mismatch";
             foreign = true;
+        } else if (!r.val(lp)) {
+            why = "truncated";
         } else if (!r.val(n_tokens) || n_tokens > PC_MAX_N_TOKENS ||
                 !r.claim(2 * n_tokens * sizeof(llama_token))) {
             why = "bad token count";
         } else {
+            out.loop_passes = lp;
             out.tokens.resize(n_tokens);
             if (!r.bytes(out.tokens.data(), n_tokens * sizeof(llama_token)) || !r.val(payload) || payload + 8 != r.remaining) {
                 why = "truncated";

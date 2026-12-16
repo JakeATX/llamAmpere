@@ -44,10 +44,10 @@ struct ait_fuse_slot {
 };
 
 struct ait_fuse_device_cache {
+    std::mutex    mtx;
     ait_fuse_slot slots[AIT_FUSE_RING_SLOTS];
     int8_t      * pool_xq    = nullptr;
     float       * pool_sa    = nullptr;
-    uint64_t      last_epoch = 0;
     int           next_slot  = 0;
     int64_t       stat_swiglu    = 0;
     int64_t       stat_add_rms   = 0;
@@ -114,7 +114,7 @@ static bool stream_is_capturing(cudaStream_t stream) {
     return cudaStreamIsCapturing(stream, &st) == cudaSuccess && st != cudaStreamCaptureStatusNone;
 }
 
-static ait_fuse_slot * ait_fuse_reserve_slot(
+static bool ait_fuse_reserve_slot(
         ggml_backend_cuda_context & ctx,
         const float               * X,
         const uint8_t             * W,
@@ -122,26 +122,27 @@ static ait_fuse_slot * ait_fuse_reserve_slot(
         int                         M_zero,
         int                         NT,
         int                         K,
-        int                         k) {
-    auto & dc = g_ait_fuse_cache[ctx.device];
-    if (dc.last_epoch != ctx.graph_epoch) {
-        dc.last_epoch = ctx.graph_epoch;
-        dc.next_slot  = 0;
-        for (auto & s : dc.slots) {
-            s.valid = false;
-        }
-    }
+        int                         k,
+        ait_fuse_slot             & out_copy) {
     const size_t xq_slot_bytes = GGML_PAD((size_t) AIT_FUSE_MAX_NT * (size_t) AIT_FUSE_MAX_K, 256);
     const size_t sa_slot_bytes = GGML_PAD((size_t) AIT_FUSE_MAX_NT * (size_t) (AIT_FUSE_MAX_K / 512) * sizeof(float), 256);
     const size_t xq_bytes = (size_t) NT * (size_t) K;
     const size_t sa_bytes = (size_t) NT * (size_t) (K / 512) * sizeof(float);
     if (xq_bytes > xq_slot_bytes || sa_bytes > sa_slot_bytes) {
-        return nullptr;
+        return false;
+    }
+    cudaStream_t stream = ctx.stream();
+    auto & dc = g_ait_fuse_cache[ctx.device];
+    std::lock_guard<std::mutex> lock(dc.mtx);
+    for (auto & s : dc.slots) {
+        if (s.valid && s.stream == stream && s.epoch != ctx.graph_epoch) {
+            s.valid = false;
+        }
     }
     if (dc.pool_xq == nullptr) {
         // Never cudaMalloc inside CUDA graph capture; allocate all 8 persistent slots once on first eager eval.
-        if (stream_is_capturing(ctx.stream())) {
-            return nullptr;
+        if (stream_is_capturing(stream)) {
+            return false;
         }
         void * p_xq = nullptr;
         void * p_sa = nullptr;
@@ -156,11 +157,21 @@ static ait_fuse_slot * ait_fuse_reserve_slot(
             dc.slots[s].sa_cap = sa_slot_bytes;
         }
     }
-    const int idx = dc.next_slot % AIT_FUSE_RING_SLOTS;
-    dc.next_slot++;
+    int idx = -1;
+    for (int off = 0; off < AIT_FUSE_RING_SLOTS; ++off) {
+        const int cand = (dc.next_slot + off) % AIT_FUSE_RING_SLOTS;
+        if (!dc.slots[cand].valid) {
+            idx = cand;
+            break;
+        }
+    }
+    if (idx < 0) {
+        idx = dc.next_slot % AIT_FUSE_RING_SLOTS;
+    }
+    dc.next_slot = (idx + 1) % AIT_FUSE_RING_SLOTS;
     auto & sl = dc.slots[idx];
     sl.epoch  = ctx.graph_epoch;
-    sl.stream = ctx.stream();
+    sl.stream = stream;
     sl.X      = X;
     sl.W      = W;
     sl.Y_zero = Y_zero;
@@ -169,7 +180,8 @@ static ait_fuse_slot * ait_fuse_reserve_slot(
     sl.K      = K;
     sl.k      = k;
     sl.valid  = true;
-    return &sl;
+    out_copy  = sl;
+    return true;
 }
 
 static bool ai5_prep_reserve(
@@ -745,21 +757,22 @@ static bool try_norm_ait_common(
     }
 
     const bool zero_y = ait_need_zero_y(NT);
-    ait_fuse_slot * sl0 = nullptr;
-    ait_fuse_slot * sl1 = nullptr;
+    ait_fuse_slot sl0{}, sl1{};
+    bool has_sl0 = false;
+    bool has_sl1 = false;
     if (n_ait >= 1) {
-        sl0 = ait_fuse_reserve_slot(ctx, (const float *) mul->data, (const uint8_t *) mm[0]->src[0]->data,
-                                    zero_y ? (const float *) mm[0]->data : nullptr,
-                                    zero_y ? (int) mm[0]->src[0]->ne[1] : 0, (int) NT, (int) K, mm_k[0]);
-        if (sl0 == nullptr) {
+        has_sl0 = ait_fuse_reserve_slot(ctx, (const float *) mul->data, (const uint8_t *) mm[0]->src[0]->data,
+                                        zero_y ? (const float *) mm[0]->data : nullptr,
+                                        zero_y ? (int) mm[0]->src[0]->ne[1] : 0, (int) NT, (int) K, mm_k[0], sl0);
+        if (!has_sl0) {
             n_ait = 0;
         }
     }
     if (n_ait == 2) {
-        sl1 = ait_fuse_reserve_slot(ctx, (const float *) mul->data, (const uint8_t *) mm[1]->src[0]->data,
-                                    zero_y ? (const float *) mm[1]->data : nullptr,
-                                    zero_y ? (int) mm[1]->src[0]->ne[1] : 0, (int) NT, (int) K, mm_k[1]);
-        if (sl1 == nullptr) {
+        has_sl1 = ait_fuse_reserve_slot(ctx, (const float *) mul->data, (const uint8_t *) mm[1]->src[0]->data,
+                                        zero_y ? (const float *) mm[1]->data : nullptr,
+                                        zero_y ? (int) mm[1]->src[0]->ne[1] : 0, (int) NT, (int) K, mm_k[1], sl1);
+        if (!has_sl1) {
             n_ait = 1;
         }
     }
@@ -780,16 +793,16 @@ static bool try_norm_ait_common(
     float         * sum_p = add ? (float *) add->data : nullptr;
     const float   * g_p   = (const float *) gamma->data;
     float         * n_p   = (float *) mul->data;
-    const uint8_t * W0    = sl0 ? sl0->W : nullptr;
-    int8_t        * XQ0   = sl0 ? sl0->xq : nullptr;
-    float         * SA0   = sl0 ? sl0->sa : nullptr;
-    float         * Y0    = (sl0 && zero_y) ? (float *) mm[0]->data : nullptr;
-    const int       M0    = (sl0 && zero_y) ? sl0->M_zero : 0;
-    const uint8_t * W1    = sl1 ? sl1->W : nullptr;
-    int8_t        * XQ1   = sl1 ? sl1->xq : nullptr;
-    float         * SA1   = sl1 ? sl1->sa : nullptr;
-    float         * Y1    = (sl1 && zero_y) ? (float *) mm[1]->data : nullptr;
-    const int       M1    = (sl1 && zero_y) ? sl1->M_zero : 0;
+    const uint8_t * W0    = has_sl0 ? sl0.W : nullptr;
+    int8_t        * XQ0   = has_sl0 ? sl0.xq : nullptr;
+    float         * SA0   = has_sl0 ? sl0.sa : nullptr;
+    float         * Y0    = (has_sl0 && zero_y) ? (float *) mm[0]->data : nullptr;
+    const int       M0    = (has_sl0 && zero_y) ? sl0.M_zero : 0;
+    const uint8_t * W1    = has_sl1 ? sl1.W : nullptr;
+    int8_t        * XQ1   = has_sl1 ? sl1.xq : nullptr;
+    float         * SA1   = has_sl1 ? sl1.sa : nullptr;
+    float         * Y1    = (has_sl1 && zero_y) ? (float *) mm[1]->data : nullptr;
+    const int       M1    = (has_sl1 && zero_y) ? sl1.M_zero : 0;
     const unsigned  grid_x = (Y0 != nullptr || Y1 != nullptr) ? (unsigned) (NT + 64) : (unsigned) NT;
 
     auto launch = [&](auto tag_add, auto tag_nait, auto tag_wn, auto tag_ai5) {
@@ -830,13 +843,16 @@ static bool try_norm_ait_common(
     CUDA_CHECK(cudaGetLastError());
 
     auto & dc = g_ait_fuse_cache[ctx.device];
-    if (add) {
-        dc.stat_add_rms++;
-    } else {
-        dc.stat_rms++;
-    }
-    if (has_ai5) {
-        dc.stat_ai5_prep++;
+    {
+        std::lock_guard<std::mutex> lock(dc.mtx);
+        if (add) {
+            dc.stat_add_rms++;
+        } else {
+            dc.stat_rms++;
+        }
+        if (has_ai5) {
+            dc.stat_ai5_prep++;
+        }
     }
     return true;
 }
@@ -866,11 +882,8 @@ bool ggml_cuda_ait_fuse_lookup(
         return false;
     }
     auto & dc = g_ait_fuse_cache[ctx.device];
-    if (dc.last_epoch != ctx.graph_epoch) {
-        dc.stat_misses++;
-        return false;
-    }
     cudaStream_t stream = ctx.stream();
+    std::lock_guard<std::mutex> lock(dc.mtx);
     for (int s = 0; s < AIT_FUSE_RING_SLOTS; ++s) {
         const auto & sl = dc.slots[s];
         if (!sl.valid || sl.epoch != ctx.graph_epoch || sl.stream != stream ||
@@ -975,11 +988,11 @@ static bool try_swiglu_ait_common(
 
     const bool zero_y = ait_need_zero_y(NT);
     const int M = (int) mm->src[0]->ne[1];
-    ait_fuse_slot * sl = ait_fuse_reserve_slot(
+    ait_fuse_slot sl{};
+    if (!ait_fuse_reserve_slot(
             ctx, (const float *) out_t->data, (const uint8_t *) mm->src[0]->data,
             zero_y ? (const float *) mm->data : nullptr,
-            zero_y ? M : 0, (int) NT, (int) K, rk);
-    if (sl == nullptr) {
+            zero_y ? M : 0, (int) NT, (int) K, rk, sl)) {
         return false;
     }
     // Always write f32 output so any consumer that misses the cache (e.g. side/aux stream) still reads exact f32.
@@ -989,15 +1002,19 @@ static bool try_swiglu_ait_common(
     cudaStream_t stream = ctx.stream();
     if (write_f32) {
         k_swiglu_ait_actq<true><<<(unsigned) (NT * S), 64, 0, stream>>>(
-                (const float *) gate->data, (const float *) up->data, sl->W,
-                (float *) out_t->data, sl->xq, sl->sa, y_zero_p, M, (int) K, rk, (int) NT);
+                (const float *) gate->data, (const float *) up->data, sl.W,
+                (float *) out_t->data, sl.xq, sl.sa, y_zero_p, M, (int) K, rk, (int) NT);
     } else {
         k_swiglu_ait_actq<false><<<(unsigned) (NT * S), 64, 0, stream>>>(
-                (const float *) gate->data, (const float *) up->data, sl->W,
-                nullptr, sl->xq, sl->sa, y_zero_p, M, (int) K, rk, (int) NT);
+                (const float *) gate->data, (const float *) up->data, sl.W,
+                nullptr, sl.xq, sl.sa, y_zero_p, M, (int) K, rk, (int) NT);
     }
     CUDA_CHECK(cudaGetLastError());
-    g_ait_fuse_cache[ctx.device].stat_swiglu++;
+    {
+        auto & dc = g_ait_fuse_cache[ctx.device];
+        std::lock_guard<std::mutex> lock(dc.mtx);
+        dc.stat_swiglu++;
+    }
     return true;
 }
 
@@ -1209,9 +1226,12 @@ int ggml_cuda_try_gdn_norm_gate_ait(
     CUDA_CHECK(cudaGetLastError());
 
     auto & dc = g_ait_fuse_cache[ctx.device];
-    dc.stat_gdn_norm++;
-    if (has_ai5) {
-        dc.stat_ai5_prep++;
+    {
+        std::lock_guard<std::mutex> lock(dc.mtx);
+        dc.stat_gdn_norm++;
+        if (has_ai5) {
+            dc.stat_ai5_prep++;
+        }
     }
     return n_skip;
 }

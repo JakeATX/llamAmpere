@@ -6680,7 +6680,7 @@ private:
         const common_prompt_checkpoint * checkpoint = nullptr;
         size_t depth = 0;
         const server_prompt_cache_state * entry = prompt_cache->share_pick(task.tokens, have, server_prefix_radix_share_min(),
-                cut_anywhere, ckpt_needs_dft(), receiver.n_ctx_cap, checkpoint, depth);
+                cut_anywhere, ckpt_needs_dft(), receiver.n_ctx_cap, checkpoint, depth, resolve_task_loop_passes(task.params));
         if (entry == nullptr) {
             return;
         }
@@ -6756,6 +6756,7 @@ private:
             }
             receiver.prompt = std::move(shared);
             receiver.lora   = requested_lora;
+            receiver.loop_passes = receiver.prompt.loop_passes;
             // the transfer line is built before the top-up below: that may evict the entry the listed checkpoints live in
             const std::string xfer_at = xfer.empty() ? std::string() : ckpt_tokens_str(xfer);
             if (!xfer.empty()) {
@@ -6879,6 +6880,8 @@ private:
         slot.prompt.tokens = server_tokens(std::move(rec.tokens), slot.mctx != nullptr);
         slot.note_kv_state();
         slot.eval_cache_restored = true;
+        slot.loop_passes = loop_passes_default;
+        slot.prompt.loop_passes = loop_passes_default;
         slot.loop_guard = {};
         slot.prompt.checkpoints = std::move(rec.checkpoints);
         // the restored checkpoints belong to this prompt: treat them like checkpoints this task created
@@ -12050,7 +12053,8 @@ private:
                     };
                     int64_t eval_cache_end = 0;
                     if (eval_cache && eval_cache->writable && slot.task->params.eval_cache_save_at > 0 &&
-                            slot.task->type == SERVER_TASK_TYPE_COMPLETION && !input_tokens.has_mtmd && slot.prompt.n_tokens() == 0) {
+                            slot.task->type == SERVER_TASK_TYPE_COMPLETION && !input_tokens.has_mtmd && slot.prompt.n_tokens() == 0 &&
+                            resolve_task_loop_passes(slot.task->params) == loop_passes_default) {
                         // Leave a logits tail and keep the cold prefill's physical batch and record boundaries.
                         const int64_t at = std::min<int64_t>(slot.task->params.eval_cache_save_at, n_task - 1);
                         eval_cache_end = sj_kvarn_ckpt_floor(at - at % n_ubatch);
@@ -12629,7 +12633,8 @@ private:
                     // cache, so a restored prompt runs the rest of its batches exactly as an uncached one. Taken
                     // before this batch's checkpoint, which the restored prompt then creates itself.
                     if (eval_cache && eval_cache->writable && slot.task->params.eval_cache_save_at > 0 && !has_mtmd &&
-                            slot.task->type == SERVER_TASK_TYPE_COMPLETION) {
+                            slot.task->type == SERVER_TASK_TYPE_COMPLETION &&
+                            resolve_task_loop_passes(slot.task->params) == loop_passes_default) {
                         const int64_t at  = std::min<int64_t>(slot.task->params.eval_cache_save_at, slot.task->n_tokens());
                         const int64_t end = slot.prompt.n_tokens();
                         if (n_tokens_start <= at && (at < end || end == slot.task->n_tokens())) {

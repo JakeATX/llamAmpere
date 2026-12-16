@@ -22,7 +22,6 @@
 #if defined(__linux__)
 #include <fcntl.h>
 #define LLAMA_MOE_RAM_SETUP_LINUX 1
-#endif
 
 static size_t ram_setup_env_mib(const char * name, bool & is_set) {
     is_set = false;
@@ -62,6 +61,7 @@ static int ram_setup_threads() {
     }
     return std::clamp(atoi(v), 1, 64);
 }
+#endif
 
 bool llama_moe_ram_tier_should_skip_prefetch(size_t total_expert_bytes) {
 #ifdef LLAMA_MOE_RAM_SETUP_LINUX

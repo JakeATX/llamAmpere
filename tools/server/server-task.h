@@ -912,7 +912,8 @@ struct server_prompt_cache {
     // share_restore: write a copy of that entry's state into the slot's sequence. The entry keeps its bytes and
     // moves to the young end of the list (evicted last).
     const server_prompt_cache_state * share_pick(const server_tokens & tokens_new, size_t have, size_t min_gain, bool cut_anywhere,
-            bool need_dft, int32_t n_ctx_max, const common_prompt_checkpoint *& ckpt, size_t & depth);
+            bool need_dft, int32_t n_ctx_max, const common_prompt_checkpoint *& ckpt, size_t & depth,
+            int32_t required_loop_passes = 0);
     // pos_end > 0 [RADIX-PFX]: only the attention cells at positions < pos_end are placed (see llama_state_seq_set_data_upto)
     bool share_restore(const server_prompt_cache_state * entry, llama_context * ctx_tgt, llama_context * ctx_dft, int32_t id_slot,
             common_speculative * spec = nullptr, llama_pos pos_end = 0);

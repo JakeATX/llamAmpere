@@ -26,6 +26,8 @@ struct common_decensor_params {
     int32_t     layer_end   = -1;      // optional layer range end (1-based inclusive; <=0 = auto)
     bool        offline     = false;   // forbid remote pulls
     bool        is_embedding = false;  // skip embedding models
+    ggml_backend_sched_eval_callback restore_cb_eval = nullptr; // optional callback restored after extraction
+    void *      restore_cb_eval_user_data = nullptr;
 };
 
 // Resolve the platform cache directory (or explicit override / LLAMA_DECENSOR_CACHE env var).

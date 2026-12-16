@@ -12,6 +12,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <filesystem>
 #include <fstream>
 #include <random>
 #include <string>
@@ -230,8 +231,9 @@ static bool write_test_cvec_gguf(const std::string & path, int n_embd, int n_dir
 }
 
 static void test_gguf_loader_and_cli() {
-    const std::string p1 = "/tmp/test_cvec_1d.gguf";
-    const std::string p3 = "/tmp/test_cvec_3d.gguf";
+    const auto tmp = std::filesystem::temp_directory_path();
+    const std::string p1 = (tmp / "test_cvec_1d.gguf").string();
+    const std::string p3 = (tmp / "test_cvec_3d.gguf").string();
     const int n_embd = 64;
     const int n_layers = 4;
 
@@ -357,14 +359,16 @@ static void test_decensor_math_and_cache() {
     }
 
     // 2. Cache dir, family normalization & deterministic fingerprint check
-    CHECK(common_decensor_cache_dir("/tmp/custom_dec") == "/tmp/custom_dec", "cache dir override");
+    const auto tmp = std::filesystem::temp_directory_path();
+    const std::string custom_dec = (tmp / "custom_dec").string();
+    CHECK(common_decensor_cache_dir(custom_dec) == custom_dec, "cache dir override");
     CHECK(!common_decensor_cache_dir("").empty(), "default cache dir non-empty");
     CHECK(common_decensor_model_family(nullptr, "/models/Qwen4-35B-A3B-ATX-12GB-3.5bpw.gguf") == "qwen4-35b-a3b", "family slug Qwen4");
     CHECK(common_decensor_model_family(nullptr, "/models/Inkling-2-Mini-v08-4.4bpw-fold.gguf") == "inkling-2-mini", "family slug Inkling");
     CHECK(common_decensor_model_family(nullptr, "/models/Qwen3.8-27B-UD-Q5_K_XL.gguf") == "qwen3.8-27b", "family slug Qwen3.8");
 
-    const std::string fa = "/tmp/test_dec_fp_a.bin";
-    const std::string fb = "/tmp/test_dec_fp_b.bin";
+    const std::string fa = (tmp / "test_dec_fp_a.bin").string();
+    const std::string fb = (tmp / "test_dec_fp_b.bin").string();
     { std::ofstream f(fa, std::ios::binary); f << "quant-A-header-bytes"; }
     { std::ofstream f(fb, std::ios::binary); f << "quant-B-header-bytes"; }
     const std::string fp_a1 = common_decensor_model_hash(nullptr, fa);

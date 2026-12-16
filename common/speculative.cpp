@@ -3914,8 +3914,8 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
                         dev_ring_cap    = (int32_t) std::min<int64_t>(ring_avail, 64);
                         dev_carry_valid.assign(n_seq, 0);
                         pending_h_host_valid.assign(n_seq, 1);
-                        SPC_INF("[Q4S-WIN] Qwen4exp MTP keeps target hidden states on device (zero-copy h_nextn_dev, batch_cap=%d, ring=%d rows, handoff=%d)\n",
-                                dev_carry_base, dev_ring_cap, handoff ? 1 : 0);
+                        SPC_INF("[Q4S-WIN] %s MTP keeps target hidden states on device (zero-copy h_nextn_dev, batch_cap=%d, ring=%d rows, handoff=%d)\n",
+                                is_qwen35 ? "Qwen3.5" : "Qwen4exp", dev_carry_base, dev_ring_cap, handoff ? 1 : 0);
                     } else {
                         llama_set_ctx_state_src(ctx_dft, nullptr);
                         llama_set_embeddings_nextn_dev(ctx_tgt, false);
