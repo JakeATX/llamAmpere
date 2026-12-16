@@ -46,6 +46,7 @@
 #include "ggml-cuda/cross-entropy-loss.cuh"
 #include "ggml-cuda/cumsum.cuh"
 #include "ggml-cuda/diag.cuh"
+#include "ggml-cuda/exl3-buun.cuh"
 #include "ggml-cuda/fattn.cuh"
 #include "ggml-cuda/fattn-sjkvarn-rows.cuh"
 #include "ggml-cuda/fp8.cuh"
@@ -1908,6 +1909,12 @@ ggml_backend_cuda_context::~ggml_backend_cuda_context() {
 
     ggml_cuda_aux_events_free_ctx(this);
     ggml_cuda_set_device(device);
+
+    for (int * ptr : exl3_int8_counter_storage) {
+        if (ptr != nullptr) {
+            CUDA_CHECK(cudaFree(ptr));
+        }
+    }
 
     if (copy_event != nullptr) {
         CUDA_CHECK(cudaEventDestroy(copy_event));
@@ -4903,7 +4910,7 @@ static bool ggml_cuda_should_fuse_mul_mat_vec_q(const ggml_tensor * tensor, bool
 
     const bool is_tq_weight = (src0->type == GGML_TYPE_TQ4_1S || src0->type == GGML_TYPE_TQ3_1S);
     bool use_mul_mat_vec_q = ggml_is_quantized(src0->type) && !bad_padding_clear && !is_tq_weight &&
-                             ggml_exl3_bits(src0->type) == 0 && ggml_ai4_rate(src0->type) == 0 && ggml_ait_rate(src0->type) == 0 && src0->type != GGML_TYPE_AIF25_U && src0->type != GGML_TYPE_AIF25_U2 && src0->type != GGML_TYPE_AIF175_U2 && src0->type != GGML_TYPE_AIF25_U2_512 &&
+                             ggml_exl3_bits(src0->type) == 0 && !ggml_cuda_is_exl3(src0->type) && ggml_ai4_rate(src0->type) == 0 && ggml_ait_rate(src0->type) == 0 && src0->type != GGML_TYPE_AIF25_U && src0->type != GGML_TYPE_AIF25_U2 && src0->type != GGML_TYPE_AIF175_U2 && src0->type != GGML_TYPE_AIF25_U2_512 &&
                              src0->type != GGML_TYPE_AI8H && src0->type != GGML_TYPE_AI65NL &&
                              src0->type != GGML_TYPE_Q8_CR &&
                              src0->type != GGML_TYPE_Q5_CR &&
@@ -5409,6 +5416,9 @@ static ggml_cuda_mm_route ggml_cuda_mul_mat_route(const ggml_tensor * src0, cons
 
     // TQ weight types use the fused dp4a path (decode) or runtime q8_0 conversion + cuBLAS (prefill),
     // never mmvq/mmq (mmvq's type switch has no TQ cases and aborts).
+    if (ggml_cuda_is_exl3(src0->type)) {
+        return GGML_CUDA_MM_ROUTE_OTHER;
+    }
     if (src0->type == GGML_TYPE_AI8H) {
         return GGML_CUDA_MM_ROUTE_OTHER;
     }
@@ -5583,6 +5593,12 @@ static void ggml_cuda_mul_mat(ggml_backend_cuda_context & ctx, const ggml_tensor
     const int32_t hint = ggml_get_op_params_i32(dst, 1);
     if (hint == GGML_HINT_SRC0_IS_HADAMARD && ggml_cuda_op_fwht(ctx, src1, dst)) {
         GGML_CUDA_PATH_FAM("fwht", "mul_mat", src0_, src1_->ne[1]*src1_->ne[2]*src1_->ne[3]);
+        return;
+    }
+
+    if (ggml_cuda_is_exl3(src0->type)) {
+        GGML_CUDA_PATH_FAM("exl3-nt", "mul_mat", src0_, src1_->ne[1]*src1_->ne[2]*src1_->ne[3]);
+        ggml_cuda_mul_mat_exl3_nt(ctx, src0, src1, dst);
         return;
     }
 
@@ -5892,6 +5908,9 @@ static bool ggml_cuda_mul_mat_id_needs_sync(const ggml_tensor * dst, const int c
         return true;
     }
 
+    if (ggml_cuda_is_exl3(src0->type)) {
+        return !ggml_cuda_exl3_mul_mat_id_fast(dst);
+    }
     if (src0->type == GGML_TYPE_AI8H) {
         return ggml_cuda_ai8h_id_needs_sync(cc, src0->type);
     }
@@ -6012,6 +6031,11 @@ static void ggml_cuda_mul_mat_id(ggml_backend_cuda_context & ctx, ggml_tensor * 
     // TQ weights: small batch uses the capture-safe device-routed matvec (ggml_cuda_mul_mat_id_tq);
     // large batch falls through to the dequant-to-f16 cuBLAS path, which synchronizes the stream.
     const bool is_tq_weight_id = (src0->type == GGML_TYPE_TQ4_1S || src0->type == GGML_TYPE_TQ3_1S);
+    if (ggml_cuda_is_exl3(src0->type)) {
+        GGML_CUDA_PATH_FAM("exl3-nt", "mul_mat_id", src0, ne2);
+        ggml_cuda_op_mul_mat_id_exl3_nt(ctx, dst);
+        return;
+    }
     if (src0->type == GGML_TYPE_AI8H) {
         ggml_cuda_mmid_skip_guard(ctx, ids, "AI8H mul_mat_id");
         GGML_CUDA_PATH_FAM("ai8h:entry", "mul_mat_id", src0, ne2);
@@ -12953,7 +12977,7 @@ static ggml_type ggml_cuda_add_rms_q8_consumer_type(const ggml_backend_cuda_cont
         const ggml_tensor * w = node->src[0];
         const bool rotated = w->type == GGML_TYPE_Q8_CR || w->type == GGML_TYPE_Q5_CR || w->type == GGML_TYPE_Q6_CR ||
                 ggml_is_aif25_v3(w->type) || w->type == GGML_TYPE_AI8H || w->type == GGML_TYPE_AI65NL;
-        if (rotated || w->buffer == nullptr || ggml_exl3_bits(w->type) != 0 || ggml_ai4_rate(w->type) != 0 || ggml_ait_rate(w->type) != 0 || (w->type == GGML_TYPE_AIF25_U || w->type == GGML_TYPE_AIF25_U2 || w->type == GGML_TYPE_AIF175_U2 || w->type == GGML_TYPE_AIF25_U2_512) ||
+        if (rotated || w->buffer == nullptr || ggml_exl3_bits(w->type) != 0 || ggml_cuda_is_exl3(w->type) || ggml_ai4_rate(w->type) != 0 || ggml_ait_rate(w->type) != 0 || (w->type == GGML_TYPE_AIF25_U || w->type == GGML_TYPE_AIF25_U2 || w->type == GGML_TYPE_AIF175_U2 || w->type == GGML_TYPE_AIF25_U2_512) ||
                 ggml_get_op_params_i32(node, 1) == GGML_HINT_SRC0_IS_HADAMARD ||
                 ggml_cuda_mul_mat_route(w, act, node, cc, warp_size) != GGML_CUDA_MM_ROUTE_MMVQ) {
             return GGML_TYPE_COUNT;
@@ -14153,7 +14177,7 @@ static bool ggml_cuda_try_hc_up_q8(ggml_backend_cuda_context & ctx, ggml_cgraph 
             const ggml_tensor * w = node->src[0];
             const bool rotated = w->type == GGML_TYPE_Q8_CR || w->type == GGML_TYPE_Q5_CR || w->type == GGML_TYPE_Q6_CR ||
                     ggml_is_aif25_v3(w->type) || w->type == GGML_TYPE_AI8H || w->type == GGML_TYPE_AI65NL;
-            if (rotated || w->buffer == nullptr || ggml_exl3_bits(w->type) != 0 || ggml_ai4_rate(w->type) != 0 ||
+            if (rotated || w->buffer == nullptr || ggml_exl3_bits(w->type) != 0 || ggml_cuda_is_exl3(w->type) || ggml_ai4_rate(w->type) != 0 ||
                     ggml_get_op_params_i32(node, 1) == GGML_HINT_SRC0_IS_HADAMARD ||
                     ggml_cuda_mul_mat_route(w, dst, node, cc, warp_size) != GGML_CUDA_MM_ROUTE_MMVQ) {
                 continue;
@@ -20650,6 +20674,118 @@ static int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph 
         return 0;
     }
 
+    // Native safetensors EXL3: whole MoE layer fusion at decode (up, gate, swiglu, down, weighted expert reduction + optional shared expert).
+    if (node->op == GGML_OP_MUL_MAT_ID && ggml_cuda_is_exl3(node->src[0]->type) && i + 4 < cgraph->n_nodes &&
+            cuda_ctx->stream_context().concurrent_events.empty()) {
+        const ggml_tensor * glu  = cgraph->nodes[i + 2];
+        const ggml_tensor * down = cgraph->nodes[i + 3];
+        ggml_cuda_moe_weighted_reduction_match match;
+        if (cgraph->nodes[i + 1]->op == GGML_OP_MUL_MAT_ID && glu->op == GGML_OP_GLU && glu->src[1] != nullptr &&
+                ggml_get_op_params_i32(glu, 1) == 0 &&
+                (ggml_get_glu_op(glu) == GGML_GLU_OP_SWIGLU || ggml_get_glu_op(glu) == GGML_GLU_OP_SWIGLU_CLAMP) &&
+                ((glu->src[0] == node && glu->src[1] == cgraph->nodes[i + 1]) ||
+                 (glu->src[1] == node && glu->src[0] == cgraph->nodes[i + 1])) &&
+                down->op == GGML_OP_MUL_MAT_ID && down->src[1] == glu &&
+                ggml_cuda_match_moe_weighted_reduction(cgraph, i + 4, match) &&
+                match.experts == down && match.expert_scale == nullptr) {
+            const int count = 4 + match.node_count;
+            const float limit = ggml_get_glu_op(glu) == GGML_GLU_OP_SWIGLU_CLAMP ? ggml_get_op_params_f32(glu, 3) : 0.0f;
+            const bool limit_ok = ggml_get_glu_op(glu) == GGML_GLU_OP_SWIGLU || limit > 0.0f;
+            const ggml_tensor * sh_glu = nullptr, * sh_down = nullptr;
+            ggml_tensor * sh_add = nullptr;
+            int sh_nodes = 0;
+            if (i + count + 4 < cgraph->n_nodes) {
+                const ggml_tensor * m0 = cgraph->nodes[i + count], * m1 = cgraph->nodes[i + count + 1];
+                sh_glu  = cgraph->nodes[i + count + 2];
+                sh_down = cgraph->nodes[i + count + 3];
+                const bool sh_ffn_ok = m0->op == GGML_OP_MUL_MAT && m1->op == GGML_OP_MUL_MAT &&
+                    sh_glu->op == GGML_OP_GLU && ggml_get_glu_op(sh_glu) == ggml_get_glu_op(glu) &&
+                    ggml_get_op_params_i32(sh_glu, 1) == 0 && (limit == 0.0f || ggml_get_op_params_f32(sh_glu, 3) == limit) &&
+                    ((sh_glu->src[0] == m0 && sh_glu->src[1] == m1) || (sh_glu->src[0] == m1 && sh_glu->src[1] == m0)) &&
+                    sh_down->op == GGML_OP_MUL_MAT && sh_down->src[1] == sh_glu;
+                if (sh_ffn_ok) {
+                    ggml_tensor * cand_add = cgraph->nodes[i + count + 4];
+                    if (cand_add->op == GGML_OP_ADD && ggml_are_same_shape(cand_add, match.dst) &&
+                            ((cand_add->src[0] == match.dst && cand_add->src[1] == sh_down) ||
+                             (cand_add->src[0] == sh_down && cand_add->src[1] == match.dst))) {
+                        sh_add = cand_add;
+                        sh_nodes = 5;
+                    }
+                }
+            }
+            const auto try_fuse = [&](int n_sh) {
+                const int n = count + n_sh;
+                const int out_idx = i + n - 1;
+                ggml_op ops[40];
+                if (n >= 40) {
+                    return false;
+                }
+                for (int j = 0; j < n; ++j) {
+                    ops[j] = cgraph->nodes[i + j]->op;
+                }
+                ggml_tensor * out_t = n_sh ? sh_add : match.dst;
+                const bool aliases = !ggml_cuda_check_fusion_memory_ranges(cgraph, i, n, &out_idx, 1);
+                return ggml_can_fuse_subgraph(cgraph, i, n, ops, &out_idx, 1) &&
+                    ggml_cuda_exl3_moe_fused(*cuda_ctx, glu->src[1], glu->src[0], down, limit, match.weights,
+                        n_sh ? sh_glu->src[1] : nullptr, n_sh ? sh_glu->src[0] : nullptr, n_sh ? sh_down : nullptr,
+                        out_t, aliases);
+            };
+            if (limit_ok) {
+                if (sh_add && try_fuse(sh_nodes)) {
+                    return count + sh_nodes - 1;
+                }
+                if (try_fuse(0)) {
+                    return count - 1;
+                }
+            }
+        }
+    }
+
+    // Native safetensors EXL3: paired dense projections sharing an input.
+    if (node->op == GGML_OP_MUL_MAT && node->src[0] != nullptr && ggml_cuda_is_exl3(node->src[0]->type) &&
+            i + 1 < cgraph->n_nodes && cuda_ctx->stream_context().concurrent_events.empty()) {
+        const int exl3_cc = ggml_cuda_info().devices[cuda_ctx->device].cc;
+        if (GGML_CUDA_CC_IS_NVIDIA(exl3_cc) && exl3_cc >= GGML_CUDA_CC_AMPERE &&
+                node->ne[1] == 1 && ggml_cuda_exl3_codebook(node->src[0]->type) == 2 &&
+                ggml_cuda_exl3_supports_mul_mat(node) && node->src[2] && node->src[3]) {
+            ggml_tensor * mms[GGML_CUDA_EXL3_MULTI_MAX];
+            mms[0] = node;
+            int n_mats = 1;
+            const ggml_type ref_type = node->src[0]->type;
+            while (n_mats < GGML_CUDA_EXL3_MULTI_MAX && i + n_mats < cgraph->n_nodes) {
+                ggml_tensor * m = cgraph->nodes[i + n_mats];
+                if (m->op != GGML_OP_MUL_MAT || !m->src[0] || m->src[0]->type != ref_type ||
+                        m->ne[1] != 1 || !ggml_cuda_exl3_supports_mul_mat(m) || !m->src[2] || !m->src[3]) {
+                    break;
+                }
+                mms[n_mats++] = m;
+            }
+            if (n_mats >= 2) {
+                ggml_op ops[GGML_CUDA_EXL3_MULTI_MAX];
+                int outputs[GGML_CUDA_EXL3_MULTI_MAX];
+                for (int p = 0; p < n_mats; ++p) {
+                    ops[p] = GGML_OP_MUL_MAT;
+                    outputs[p] = i + p;
+                }
+                if (ggml_can_fuse_subgraph(cgraph, i, n_mats, ops, outputs, n_mats) &&
+                        ggml_cuda_check_fusion_memory_ranges(cgraph, i, n_mats, outputs, n_mats) &&
+                        ggml_cuda_exl3_multi(*cuda_ctx, mms, n_mats, nullptr)) {
+                    return n_mats - 1;
+                }
+            }
+        }
+        if (cgraph->nodes[i + 1]->op == GGML_OP_MUL_MAT && cgraph->nodes[i + 1]->src[0] &&
+                ggml_cuda_is_exl3(cgraph->nodes[i + 1]->src[0]->type)) {
+            const ggml_op ops[2] = { GGML_OP_MUL_MAT, GGML_OP_MUL_MAT };
+            const int outputs[2] = { i, i + 1 };
+            if (ggml_can_fuse_subgraph(cgraph, i, 2, ops, outputs, 2) &&
+                    ggml_cuda_check_fusion_memory_ranges(cgraph, i, 2, outputs, 2) &&
+                    ggml_cuda_exl3_bundle(*cuda_ctx, node, cgraph->nodes[i + 1])) {
+                return 1;
+            }
+        }
+    }
+
     if (node->op == GGML_OP_MUL_MAT_ID && ggml_cuda_q4p_moeg_mode() != 0) {
         const auto is_local = +[](const ggml_backend_cuda_context & c, const ggml_tensor * t) -> bool {
             if (t == nullptr || t->buffer == nullptr || !ggml_backend_buffer_is_cuda(t->buffer)) {
@@ -21919,6 +22055,45 @@ static int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph 
         return 2;
     }
 
+    // Native safetensors EXL3: clamped SwiGLU computed inside the input load of the EXL3 projection consuming it
+    {
+        ggml_tensor * down = node->op == GGML_OP_GLU && node->src[1] && i + 1 < cgraph->n_nodes ? cgraph->nodes[i + 1] : nullptr;
+        if (down && down->op == GGML_OP_MUL_MAT && down->src[1] == node && ggml_cuda_is_exl3(down->src[0]->type)) {
+            auto exl3_tensors_overlap = [](const ggml_tensor * a, const ggml_tensor * b) -> bool {
+                if (!a || !b || !a->data || !b->data) {
+                    return false;
+                }
+                const uintptr_t a0 = reinterpret_cast<uintptr_t>(a->data);
+                const uintptr_t a1 = a0 + ggml_nbytes(a);
+                const uintptr_t b0 = reinterpret_cast<uintptr_t>(b->data);
+                const uintptr_t b1 = b0 + ggml_nbytes(b);
+                return a0 < b1 && b0 < a1;
+            };
+            ggml_tensor * add = i + 2 < cgraph->n_nodes ? cgraph->nodes[i + 2] : nullptr;
+            if (add && add->op == GGML_OP_ADD && (add->src[0] == down) != (add->src[1] == down)) {
+                const ggml_tensor * residual = add->src[add->src[0] == down ? 1 : 0];
+                const ggml_op ops3[] = { GGML_OP_GLU, GGML_OP_MUL_MAT, GGML_OP_ADD };
+                const int sum_idx = i + 2;
+                if (residual->type == GGML_TYPE_F32 && add->type == GGML_TYPE_F32 &&
+                        ggml_are_same_shape(residual, down) && ggml_are_same_shape(add, down) &&
+                        ggml_is_contiguous(residual) && ggml_is_contiguous(add) &&
+                        (add->data == residual->data || !exl3_tensors_overlap(add, residual)) &&
+                        !exl3_tensors_overlap(add, node->src[0]) && !exl3_tensors_overlap(add, node->src[1]) &&
+                        ggml_can_fuse_subgraph(cgraph, i, 3, ops3, &sum_idx, 1) &&
+                        ggml_cuda_mul_mat_exl3_glu(*cuda_ctx, node, down, residual, add)) {
+                    return 2;
+                }
+            }
+            const ggml_op ops[] = { GGML_OP_GLU, GGML_OP_MUL_MAT };
+            const int out_idx = i + 1;
+            if (ggml_can_fuse_subgraph(cgraph, i, 2, ops, &out_idx, 1) &&
+                    ggml_cuda_check_fusion_memory_ranges(cgraph, i, 2, &out_idx, 1) &&
+                    ggml_cuda_mul_mat_exl3_glu(*cuda_ctx, node, down)) {
+                return 1;
+            }
+        }
+    }
+
     return 0;
 }
 
@@ -22883,7 +23058,7 @@ static bool ggml_cuda_side_node_uses_cublas(const ggml_backend_cuda_context * ct
     if (ggml_get_op_params_i32(node, 1) == GGML_HINT_SRC0_IS_HADAMARD) {
         return true;
     }
-    if (ggml_exl3_bits(src0->type) != 0 || src0->type == GGML_TYPE_F8_E4M3) {
+    if (ggml_exl3_bits(src0->type) != 0 || ggml_cuda_is_exl3(src0->type) || src0->type == GGML_TYPE_F8_E4M3) {
         return true;
     }
     if (ggml_is_aif25_v3(src0->type) ||
@@ -25138,6 +25313,8 @@ static enum ggml_status ggml_backend_cuda_graph_compute(ggml_backend_t backend, 
     ggml_cuda_aux_stream_prepare(*cuda_ctx, cgraph, !use_cuda_graph || cuda_graph_update_required, aux_runs);
 
     if (use_cuda_graph && cuda_graph_update_required) {
+        // Pre-allocate and zero persistent EXL3 int8 counters outside capture.
+        ggml_cuda_exl3_prepare_capture(*cuda_ctx, cgraph);
         // Start CUDA graph capture
         {
             std::lock_guard<std::mutex> lock(ggml_cuda_lock);
@@ -26605,6 +26782,20 @@ static bool ggml_backend_cuda_device_supports_op(ggml_backend_dev_t dev, const g
                 if (ggml_ait_rate(a->type) != 0) {
                     return ggml_cuda_ait_supported(op);
                 }
+                if (ggml_cuda_is_exl3(a->type)) {
+                    if (ggml_cuda_info().devices[dev_ctx->device].warp_size != 32) {
+                        return false;
+                    }
+                    if (op->op == GGML_OP_MUL_MAT_ID) {
+                        if (ggml_cuda_is_exl3_mixed(a->type)) {
+                            return op->src[1] && op->src[1]->type == GGML_TYPE_F32 && op->type == GGML_TYPE_F32 &&
+                                   op->src[2] && op->src[2]->type == GGML_TYPE_I32;
+                        }
+                        return ggml_cuda_exl3_supports_mul_mat_id(op, /*allow_bare_probe=*/true);
+                    }
+                    return !ggml_cuda_is_exl3_mixed(a->type) && op->op == GGML_OP_MUL_MAT &&
+                           ggml_cuda_exl3_supports_mul_mat_batched(op);
+                }
                 if (ggml_exl3_bits(a->type) != 0) {
                     // EXL3: 2-D weights, f32 contiguous activations/output, no MoE
                     return op->op == GGML_OP_MUL_MAT && b->type == GGML_TYPE_F32 && op->type == GGML_TYPE_F32
@@ -28011,6 +28202,13 @@ static void * ggml_backend_cuda_reg_get_proc_address(ggml_backend_reg_t reg, con
     }
     if (strcmp(name, "ggml_backend_comm_allreduce_tensor") == 0) {
         return (void *)ggml_backend_cuda_comm_allreduce_tensor;
+    }
+    if (strcmp(name, "ggml_backend_cuda_exl3_int8_max_m") == 0) {
+        static auto fn = +[](ggml_backend_dev_t dev, int bits) -> int {
+            auto * dev_ctx = (ggml_backend_cuda_device_context *) dev->context;
+            return ggml_cuda_exl3_int8_max_m(dev_ctx->device, bits);
+        };
+        return (void *) fn;
     }
     if (strcmp(name, "ggml_backend_cuda_set_graph_cache_min") == 0) {
         return (void *) ggml_backend_cuda_set_graph_cache_min;

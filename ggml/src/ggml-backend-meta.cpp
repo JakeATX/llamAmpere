@@ -2361,7 +2361,7 @@ struct ggml_backend_meta_exl3_run {
 
 static std::vector<ggml_backend_meta_exl3_run> ggml_backend_meta_exl3_runs(
         const ggml_tensor * tensor, const ggml_backend_meta_split_state & split_state, size_t n_bufs) {
-    GGML_ASSERT(ggml_exl3_bits(tensor->type) != 0);
+    GGML_ASSERT(ggml_exl3_bits(tensor->type) != 0 || ggml_type_is_exl3_nt(tensor->type));
     GGML_ASSERT(split_state.axis == GGML_BACKEND_SPLIT_AXIS_0 || split_state.axis == GGML_BACKEND_SPLIT_AXIS_1);
     GGML_ASSERT(tensor->ne[2] == 1 && tensor->ne[3] == 1);
     GGML_ASSERT(tensor->ne[0] % 16 == 0 && tensor->ne[1] % 16 == 0);
@@ -2394,13 +2394,129 @@ static void ggml_backend_meta_buffer_exl3_op(ggml_backend_buffer_t buffer, const
         const ggml_backend_meta_split_state & split_state, ggml_backend_meta_exl3_op op,
         void * data, uint8_t value, size_t offset, size_t size) {
     const size_t n_bufs = ggml_backend_meta_buffer_n_bufs(buffer);
-    const std::vector<ggml_backend_meta_exl3_run> runs = ggml_backend_meta_exl3_runs(tensor, split_state, n_bufs);
-    const size_t tb       = ggml_type_size(tensor->type);   // one 16x16 tile
-    const size_t row_full = (tensor->ne[1] / 16) * tb;      // one k-tile row of the full tensor
+    const bool is_nt = ggml_type_is_exl3_nt(tensor->type);
     GGML_ASSERT(offset + size <= ggml_nbytes(tensor));
 
-    if (split_state.axis == GGML_BACKEND_SPLIT_AXIS_0) {
-        // device j holds the k-tile rows [src_unit, src_unit + n_units): one contiguous run
+    if (is_nt) {
+        // n-tile-major (safetensors EXL3): [ne3][ne2][N/16][K/16][16*half_bits bytes]
+        // Handles 2D/3D/4D tensors, split axis 0/1/2, multi-segment, and arbitrary byte ranges.
+        const int axis = split_state.axis;
+        GGML_ASSERT(axis == GGML_BACKEND_SPLIT_AXIS_0 || axis == GGML_BACKEND_SPLIT_AXIS_1 || axis == GGML_BACKEND_SPLIT_AXIS_2);
+        const size_t tb = (size_t) (16 * ggml_exl3_nt_half_bits(tensor->type));
+        const int64_t unit_elems = axis == GGML_BACKEND_SPLIT_AXIS_0 ? 16 : (axis == GGML_BACKEND_SPLIT_AXIS_1 ? 16 : 1);
+        const size_t  unit_bytes = axis == GGML_BACKEND_SPLIT_AXIS_0 ? tb
+                                 : (axis == GGML_BACKEND_SPLIT_AXIS_1 ? (size_t) (tensor->ne[0] / 16) * tb : tensor->nb[2]);
+        const bool whole = split_state.n_segments == 1 && split_state.nr[0] == 1;
+        std::vector<size_t> piece(split_state.n_segments * n_bufs);
+        std::vector<size_t> local_stripe(n_bufs, 0);
+        for (size_t s = 0; s < split_state.n_segments; ++s) {
+            for (size_t rank = 0; rank < n_bufs; ++rank) {
+                const int64_t ne = whole ? ggml_backend_meta_buffer_simple_tensor(tensor, rank)->ne[axis]
+                                         : split_state.ne[s * n_bufs + rank];
+                GGML_ASSERT(ne % unit_elems == 0);
+                piece[s * n_bufs + rank] = (size_t) (ne / unit_elems) * unit_bytes;
+            }
+            for (size_t rank = 0; rank < n_bufs; ++rank) {
+                local_stripe[rank] += split_state.nr[s] * piece[s * n_bufs + rank];
+            }
+        }
+        const size_t stripe_bytes = (size_t) (tensor->ne[axis] / unit_elems) * unit_bytes;
+        const size_t n_stripes    = ggml_nbytes(tensor) / stripe_bytes;
+        for (size_t j = 0; j < n_bufs; ++j) {
+            ggml_tensor * simple_tensor = ggml_backend_meta_buffer_simple_tensor(tensor, j);
+            struct span_t { size_t full; size_t local; size_t len; };
+            std::vector<span_t> spans;
+            for (size_t stripe = offset / stripe_bytes; stripe < n_stripes && stripe * stripe_bytes < offset + size; ++stripe) {
+                size_t full  = stripe * stripe_bytes;
+                size_t local = stripe * local_stripe[j];
+                for (size_t s = 0; s < split_state.n_segments; ++s) {
+                    for (size_t r = 0; r < split_state.nr[s]; ++r) {
+                        for (size_t rank = 0; rank < n_bufs; ++rank) {
+                            const size_t bytes = piece[s * n_bufs + rank];
+                            if (rank == j) {
+                                const size_t lo = std::max(full, offset);
+                                const size_t hi = std::min(full + bytes, offset + size);
+                                if (hi > lo) {
+                                    spans.push_back({ lo, local + (lo - full), hi - lo });
+                                }
+                                local += bytes;
+                            }
+                            full += bytes;
+                        }
+                    }
+                }
+            }
+            if (spans.empty()) {
+                continue;
+            }
+            if (op == GGML_META_EXL3_MEMSET) {
+                // coalesce contiguous local ranges
+                size_t run_lo = spans[0].local, run_len = spans[0].len;
+                for (size_t k = 1; k < spans.size(); ++k) {
+                    if (spans[k].local == run_lo + run_len) {
+                        run_len += spans[k].len;
+                    } else {
+                        ggml_backend_tensor_memset(simple_tensor, value, run_lo, run_len);
+                        run_lo = spans[k].local;
+                        run_len = spans[k].len;
+                    }
+                }
+                ggml_backend_tensor_memset(simple_tensor, value, run_lo, run_len);
+                continue;
+            }
+            // Check if spans are uniformly strided for a single 2D transfer; otherwise stage through host.
+            size_t stride = spans.size() > 1 ? spans[1].full - spans[0].full : spans[0].len;
+            bool uniform = true;
+            for (size_t k = 1; k < spans.size(); ++k) {
+                if (spans[k].len != spans[0].len || spans[k].full - spans[k - 1].full != stride ||
+                        spans[k].local != spans[k - 1].local + spans[k - 1].len) {
+                    uniform = false;
+                    break;
+                }
+            }
+            if (uniform && spans.size() == 1) {
+                if (op == GGML_META_EXL3_SET) {
+                    ggml_backend_tensor_set(simple_tensor, (const char *) data + (spans[0].full - offset), spans[0].local, spans[0].len);
+                } else {
+                    ggml_backend_tensor_get(simple_tensor, (char *) data + (spans[0].full - offset), spans[0].local, spans[0].len);
+                }
+            } else if (uniform) {
+                if (op == GGML_META_EXL3_SET) {
+                    ggml_backend_tensor_set_2d(simple_tensor, (const char *) data + (spans[0].full - offset),
+                        spans[0].local, spans[0].len, spans.size(), spans[0].len, stride);
+                } else {
+                    ggml_backend_tensor_get_2d(simple_tensor, (char *) data + (spans[0].full - offset),
+                        spans[0].local, spans[0].len, spans.size(), spans[0].len, stride);
+                }
+            } else {
+                const size_t start = spans.front().local;
+                const size_t total = spans.back().local + spans.back().len - start;
+                std::vector<uint8_t> staging(total);
+                if (op == GGML_META_EXL3_GET) {
+                    ggml_backend_tensor_get(simple_tensor, staging.data(), start, total);
+                    for (const auto & sp : spans) {
+                        memcpy((char *) data + (sp.full - offset), staging.data() + (sp.local - start), sp.len);
+                    }
+                } else {
+                    // Preserve any untouched gaps if needed (spans are always contiguous in local for single-j)
+                    for (const auto & sp : spans) {
+                        memcpy(staging.data() + (sp.local - start), (const char *) data + (sp.full - offset), sp.len);
+                    }
+                    ggml_backend_tensor_set(simple_tensor, staging.data(), start, total);
+                }
+            }
+        }
+        return;
+    }
+
+    const std::vector<ggml_backend_meta_exl3_run> runs = ggml_backend_meta_exl3_runs(tensor, split_state, n_bufs);
+    // k-tile-major (GGUF EXL3): tb = ggml_type_size(type) (32*bits).
+    const size_t tb       = ggml_type_size(tensor->type);
+    const size_t row_full = (tensor->ne[1] / 16) * tb;
+
+    const bool contiguous_axis = (split_state.axis == GGML_BACKEND_SPLIT_AXIS_0);
+    if (contiguous_axis) {
+        // device j holds whole major-tile rows [src_unit, src_unit + n_units): one contiguous run
         for (const ggml_backend_meta_exl3_run & run : runs) {
             ggml_tensor * simple_tensor = ggml_backend_meta_buffer_simple_tensor(tensor, run.j);
             const size_t src_lo = std::max(offset,        run.src_unit * row_full);
@@ -2419,22 +2535,22 @@ static void ggml_backend_meta_buffer_exl3_op(ggml_backend_buffer_t buffer, const
         return;
     }
 
-    // axis 1: device j holds the n-tiles [src_unit, src_unit + n_units) of every k-tile row
-    GGML_ASSERT(offset % row_full == 0 && size % row_full == 0); // whole k-tile rows (the loader sets whole tensors)
-    const size_t kt0  = offset / row_full;
-    const size_t n_kt = size   / row_full;
+    // strided minor-tile axis (axis 1 for k-tile-major, axis 0 for n-tile-major)
+    GGML_ASSERT(offset % row_full == 0 && size % row_full == 0);
+    const size_t t0  = offset / row_full;
+    const size_t n_t = size   / row_full;
     for (const ggml_backend_meta_exl3_run & run : runs) {
         ggml_tensor * simple_tensor = ggml_backend_meta_buffer_simple_tensor(tensor, run.j);
-        const size_t row_j  = (simple_tensor->ne[1] / 16) * tb;
-        const size_t dst    = kt0 * row_j + run.dst_unit * tb;
+        const size_t row_j  = ((is_nt ? simple_tensor->ne[0] : simple_tensor->ne[1]) / 16) * tb;
+        const size_t dst    = t0 * row_j + run.dst_unit * tb;
         const size_t nbytes = run.n_units * tb;
-        char * d = (char *) data + run.src_unit * tb; // in k-tile row kt0 of the request
+        char * d = (char *) data + run.src_unit * tb;
         switch (op) {
-            case GGML_META_EXL3_SET: ggml_backend_tensor_set_2d(simple_tensor, d, dst, nbytes, n_kt, row_j, row_full); break;
-            case GGML_META_EXL3_GET: ggml_backend_tensor_get_2d(simple_tensor, d, dst, nbytes, n_kt, row_j, row_full); break;
+            case GGML_META_EXL3_SET: ggml_backend_tensor_set_2d(simple_tensor, d, dst, nbytes, n_t, row_j, row_full); break;
+            case GGML_META_EXL3_GET: ggml_backend_tensor_get_2d(simple_tensor, d, dst, nbytes, n_t, row_j, row_full); break;
             case GGML_META_EXL3_MEMSET: {
-                for (size_t kt = 0; kt < n_kt; kt++) {
-                    ggml_backend_tensor_memset(simple_tensor, value, dst + kt * row_j, nbytes);
+                for (size_t ti = 0; ti < n_t; ti++) {
+                    ggml_backend_tensor_memset(simple_tensor, value, dst + ti * row_j, nbytes);
                 }
             } break;
         }
@@ -2495,6 +2611,11 @@ static void ggml_backend_meta_buffer_memset_tensor(
     const size_t slab = ggml_backend_meta_slab_rows(tensor);
     GGML_ASSERT(ggml_is_contiguous(tensor) || split_state.axis == GGML_BACKEND_SPLIT_AXIS_MIRRORED);
 
+    if (ggml_type_is_exl3_nt(tensor->type) && !ggml_type_is_exl3_mixed(tensor->type) &&
+            (split_state.axis == GGML_BACKEND_SPLIT_AXIS_0 || split_state.axis == GGML_BACKEND_SPLIT_AXIS_1 || split_state.axis == GGML_BACKEND_SPLIT_AXIS_2)) {
+        ggml_backend_meta_buffer_exl3_op(buffer, tensor, split_state, GGML_META_EXL3_MEMSET, nullptr, value, offset, size);
+        return;
+    }
     if (ggml_exl3_bits(tensor->type) != 0 &&
             (split_state.axis == GGML_BACKEND_SPLIT_AXIS_0 || split_state.axis == GGML_BACKEND_SPLIT_AXIS_1)) {
         ggml_backend_meta_buffer_exl3_op(buffer, tensor, split_state, GGML_META_EXL3_MEMSET, nullptr, value, offset, size);
@@ -2613,6 +2734,11 @@ static void ggml_backend_meta_buffer_set_tensor(ggml_backend_buffer_t buffer, gg
     }
     GGML_ASSERT(ggml_is_contiguous(tensor) || split_state.axis == GGML_BACKEND_SPLIT_AXIS_MIRRORED);
 
+    if (ggml_type_is_exl3_nt(tensor->type) && !ggml_type_is_exl3_mixed(tensor->type) &&
+            (split_state.axis == GGML_BACKEND_SPLIT_AXIS_0 || split_state.axis == GGML_BACKEND_SPLIT_AXIS_1 || split_state.axis == GGML_BACKEND_SPLIT_AXIS_2)) {
+        ggml_backend_meta_buffer_exl3_op(buffer, tensor, split_state, GGML_META_EXL3_SET, const_cast<void *>(data), 0, offset, size);
+        return;
+    }
     if (ggml_exl3_bits(tensor->type) != 0 &&
             (split_state.axis == GGML_BACKEND_SPLIT_AXIS_0 || split_state.axis == GGML_BACKEND_SPLIT_AXIS_1)) {
         ggml_backend_meta_buffer_exl3_op(buffer, tensor, split_state, GGML_META_EXL3_SET, const_cast<void *>(data), 0, offset, size);
@@ -2765,6 +2891,11 @@ static void ggml_backend_meta_buffer_get_tensor(ggml_backend_buffer_t buffer, co
     const size_t slab = ggml_backend_meta_slab_rows(tensor);
     GGML_ASSERT(ggml_is_contiguous(tensor) || split_state.axis == GGML_BACKEND_SPLIT_AXIS_MIRRORED);
 
+    if (ggml_type_is_exl3_nt(tensor->type) && !ggml_type_is_exl3_mixed(tensor->type) &&
+            (split_state.axis == GGML_BACKEND_SPLIT_AXIS_0 || split_state.axis == GGML_BACKEND_SPLIT_AXIS_1 || split_state.axis == GGML_BACKEND_SPLIT_AXIS_2)) {
+        ggml_backend_meta_buffer_exl3_op(buffer, tensor, split_state, GGML_META_EXL3_GET, data, 0, offset, size);
+        return;
+    }
     if (ggml_exl3_bits(tensor->type) != 0 &&
             (split_state.axis == GGML_BACKEND_SPLIT_AXIS_0 || split_state.axis == GGML_BACKEND_SPLIT_AXIS_1)) {
         ggml_backend_meta_buffer_exl3_op(buffer, tensor, split_state, GGML_META_EXL3_GET, data, 0, offset, size);
@@ -3519,7 +3650,8 @@ static bool ggml_backend_meta_buffer_has_custom_buft(ggml_backend_buffer_t buffe
 
 static void ggml_backend_meta_set_tensor_async(ggml_backend_t backend, ggml_tensor * tensor, const void * data, size_t offset, size_t size) {
     const size_t n_backends = ggml_backend_meta_n_backends(backend);
-    if (ggml_backend_meta_buffer_has_custom_buft(tensor->buffer)) {
+    if (ggml_backend_meta_buffer_has_custom_buft(tensor->buffer) ||
+            (ggml_type_is_exl3_nt(tensor->type) && !ggml_type_is_exl3_mixed(tensor->type))) {
         for (size_t j = 0; j < n_backends; j++) {
             ggml_backend_synchronize(ggml_backend_meta_simple_backend(backend, j));
         }
@@ -3580,7 +3712,8 @@ static void ggml_backend_meta_set_tensor_async(ggml_backend_t backend, ggml_tens
 
 static void ggml_backend_meta_get_tensor_async(ggml_backend_t backend, const ggml_tensor * tensor, void * data, size_t offset, size_t size) {
     const size_t n_backends = ggml_backend_meta_n_backends(backend);
-    if (ggml_backend_meta_buffer_has_custom_buft(tensor->buffer)) {
+    if (ggml_backend_meta_buffer_has_custom_buft(tensor->buffer) ||
+            (ggml_type_is_exl3_nt(tensor->type) && !ggml_type_is_exl3_mixed(tensor->type))) {
         for (size_t j = 0; j < n_backends; j++) {
             ggml_backend_synchronize(ggml_backend_meta_simple_backend(backend, j));
         }

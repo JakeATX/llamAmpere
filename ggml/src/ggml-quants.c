@@ -836,6 +836,148 @@ void dequantize_row_f8_e4m3(const ggml_fp8_e4m3_t * GGML_RESTRICT x, float * GGM
     }
 }
 
+void dequantize_row_f8_e8m0(const uint8_t * GGML_RESTRICT x, float * GGML_RESTRICT y, int64_t k) {
+    for (int64_t i = 0; i < k; ++i) {
+        y[i] = GGML_E8M0_TO_FP32_HALF(x[i]) * 2.0f;
+    }
+}
+
+// EXL3 tiles span 16 rows; a single row cannot be decoded from its own bytes.
+// Ported from spiritbuun/buun-llama-cpp (MIT License).
+void dequantize_row_exl3(const void * GGML_RESTRICT x, float * GGML_RESTRICT y, int64_t k) {
+    GGML_UNUSED(x); GGML_UNUSED(y); GGML_UNUSED(k);
+    GGML_ABORT("tiled EXL3 requires a matrix executor; standalone row dequantization is unsupported");
+}
+
+// exllamav3 n-gram rows: word 0 = fp16 row scale, then row_dim K-bit chunks (LSB-first words);
+// element i is mul1(state_i) * scale where state_i concatenates the chunks of positions
+// i, i-1, i-2, ... (tail-biting) into 16 bits.
+static float ggml_exl3_mul1_lut[1021];
+#if defined(_MSC_VER)
+#include <intrin.h>
+static volatile long ggml_exl3_mul1_lut_ready = 0;
+#else
+static int ggml_exl3_mul1_lut_ready = 0;
+#endif
+
+static void ggml_exl3_mul1_lut_init(void) {
+    const float k_inv  = GGML_FP16_TO_FP32(0x1eee);
+    const float k_bias = GGML_FP16_TO_FP32(0xc931);
+    for (int s = 0; s <= 1020; ++s) {
+        const float h = (float) (1024 + s);
+        ggml_exl3_mul1_lut[s] = GGML_FP16_TO_FP32(GGML_FP32_TO_FP16(h * k_inv + k_bias));
+    }
+#if defined(_MSC_VER)
+    _InterlockedExchange(&ggml_exl3_mul1_lut_ready, 1);
+#else
+    __atomic_store_n(&ggml_exl3_mul1_lut_ready, 1, __ATOMIC_RELEASE);
+#endif
+}
+
+static inline float ggml_exl3_mul1_fast(uint32_t state) {
+    const uint32_t x = state * 0x83DCD12Du;
+    const uint32_t s = (((x & 0x00FF00FFu) + ((x >> 8) & 0x00FF00FFu)) * 0x00010001u) >> 16;
+    return ggml_exl3_mul1_lut[s];
+}
+
+static inline uint32_t ggml_exl3n_read_chunk(const uint16_t * bits, int pos, int K, uint32_t mask) {
+    const int b = pos * K;
+    const int w = b >> 4;
+    const int sh = b & 15;
+    uint32_t v = (uint32_t) bits[w] >> sh;
+    if (sh + K > 16) {
+        v |= (uint32_t) bits[w + 1] << (16 - sh);
+    }
+    return v & mask;
+}
+
+static void dequantize_row_exl3n_dim(const uint16_t * GGML_RESTRICT x, float * GGML_RESTRICT y, int64_t k, int K, int row_dim) {
+#if defined(_MSC_VER)
+    if (!_InterlockedOr(&ggml_exl3_mul1_lut_ready, 0)) {
+        ggml_exl3_mul1_lut_init();
+    }
+#else
+    if (!__atomic_load_n(&ggml_exl3_mul1_lut_ready, __ATOMIC_ACQUIRE)) {
+        ggml_exl3_mul1_lut_init();
+    }
+#endif
+    const int words = 1 + (row_dim / 16) * K;
+    if (K == 8) {
+        for (int64_t r = 0; r < k / row_dim; ++r) {
+            const uint16_t * row = x + r * words;
+            const float scale = GGML_FP16_TO_FP32(row[0]);
+            const uint8_t * bytes = (const uint8_t *) (row + 1);
+            float * out = y + r * row_dim;
+            uint32_t prev = bytes[row_dim - 1];
+            for (int i = 0; i < row_dim; ++i) {
+                const uint32_t cur = bytes[i];
+                const uint32_t state = cur | (prev << 8);
+                prev = cur;
+                out[i] = ggml_exl3_mul1_fast(state) * scale;
+            }
+        }
+        return;
+    }
+    const uint32_t mask = (1u << K) - 1u;
+    const int pre_chunks = (15 + K - 1) / K;
+    for (int64_t r = 0; r < k / row_dim; ++r) {
+        const uint16_t * row = x + r * words;
+        const float scale = GGML_FP16_TO_FP32(row[0]);
+        const uint16_t * bits = row + 1;
+        float * out = y + r * row_dim;
+        uint32_t state = 0;
+        for (int p = pre_chunks; p >= 1; --p) {
+            state = ((state << K) | ggml_exl3n_read_chunk(bits, row_dim - p, K, mask)) & 0xFFFFu;
+        }
+        for (int i = 0; i < row_dim; ++i) {
+            state = ((state << K) | ggml_exl3n_read_chunk(bits, i, K, mask)) & 0xFFFFu;
+            out[i] = ggml_exl3_mul1_fast(state) * scale;
+        }
+    }
+}
+void dequantize_row_exl3n_2(const void * GGML_RESTRICT x, float * GGML_RESTRICT y, int64_t k) {
+    dequantize_row_exl3n_dim((const uint16_t *) x, y, k, 2, QK_EXL3N);
+}
+void dequantize_row_exl3n_3(const void * GGML_RESTRICT x, float * GGML_RESTRICT y, int64_t k) {
+    dequantize_row_exl3n_dim((const uint16_t *) x, y, k, 3, QK_EXL3N);
+}
+void dequantize_row_exl3n_4(const void * GGML_RESTRICT x, float * GGML_RESTRICT y, int64_t k) {
+    dequantize_row_exl3n_dim((const uint16_t *) x, y, k, 4, QK_EXL3N);
+}
+void dequantize_row_exl3n_5(const void * GGML_RESTRICT x, float * GGML_RESTRICT y, int64_t k) {
+    dequantize_row_exl3n_dim((const uint16_t *) x, y, k, 5, QK_EXL3N);
+}
+void dequantize_row_exl3n_6(const void * GGML_RESTRICT x, float * GGML_RESTRICT y, int64_t k) {
+    dequantize_row_exl3n_dim((const uint16_t *) x, y, k, 6, QK_EXL3N);
+}
+void dequantize_row_exl3n_7(const void * GGML_RESTRICT x, float * GGML_RESTRICT y, int64_t k) {
+    dequantize_row_exl3n_dim((const uint16_t *) x, y, k, 7, QK_EXL3N);
+}
+void dequantize_row_exl3n_8(const void * GGML_RESTRICT x, float * GGML_RESTRICT y, int64_t k) {
+    dequantize_row_exl3n_dim((const uint16_t *) x, y, k, 8, QK_EXL3N);
+}
+void dequantize_row_exl3n128_2(const void * GGML_RESTRICT x, float * GGML_RESTRICT y, int64_t k) {
+    dequantize_row_exl3n_dim((const uint16_t *) x, y, k, 2, QK_EXL3N128);
+}
+void dequantize_row_exl3n128_3(const void * GGML_RESTRICT x, float * GGML_RESTRICT y, int64_t k) {
+    dequantize_row_exl3n_dim((const uint16_t *) x, y, k, 3, QK_EXL3N128);
+}
+void dequantize_row_exl3n128_4(const void * GGML_RESTRICT x, float * GGML_RESTRICT y, int64_t k) {
+    dequantize_row_exl3n_dim((const uint16_t *) x, y, k, 4, QK_EXL3N128);
+}
+void dequantize_row_exl3n128_5(const void * GGML_RESTRICT x, float * GGML_RESTRICT y, int64_t k) {
+    dequantize_row_exl3n_dim((const uint16_t *) x, y, k, 5, QK_EXL3N128);
+}
+void dequantize_row_exl3n128_6(const void * GGML_RESTRICT x, float * GGML_RESTRICT y, int64_t k) {
+    dequantize_row_exl3n_dim((const uint16_t *) x, y, k, 6, QK_EXL3N128);
+}
+void dequantize_row_exl3n128_7(const void * GGML_RESTRICT x, float * GGML_RESTRICT y, int64_t k) {
+    dequantize_row_exl3n_dim((const uint16_t *) x, y, k, 7, QK_EXL3N128);
+}
+void dequantize_row_exl3n128_8(const void * GGML_RESTRICT x, float * GGML_RESTRICT y, int64_t k) {
+    dequantize_row_exl3n_dim((const uint16_t *) x, y, k, 8, QK_EXL3N128);
+}
+
 //
 // 2-6 bit quantization in super-blocks
 //
@@ -5895,6 +6037,32 @@ bool ggml_validate_row_data(enum ggml_type type, const void * data, size_t nbyte
     }
 
     const size_t nb = nbytes/ggml_type_size(type);
+
+    // Tiled EXL3 stores only trellis bits; every bit pattern selects a finite
+    // procedural codebook value. Sign/scale vectors are separate F16 tensors.
+    if (ggml_type_is_exl3_nt(type)) {
+        return true;
+    }
+    if (ggml_type_is_exl3_ngram(type)) {
+        const size_t stride = ggml_type_size(type);
+        for (size_t i = 0; i < nb; ++i) {
+            ggml_fp16_t scale;
+            memcpy(&scale, (const char *) data + i * stride, sizeof(scale));
+            if (!validate_fp16(scale, i)) {
+                return false;
+            }
+        }
+        return true;
+    }
+    if (type == GGML_TYPE_F8_E8M0) {
+        const uint8_t * e8 = (const uint8_t *) data;
+        for (size_t i = 0; i < nb; ++i) {
+            if (!validate_e_e8m0(e8[i], i)) {
+                return false;
+            }
+        }
+        return true;
+    }
 
     switch (type) {
         case GGML_TYPE_BF16:
