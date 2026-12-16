@@ -104,6 +104,7 @@ struct llama_context {
 
     LLAMA_API const llama_model   & get_model()   const;
     LLAMA_API const llama_cparams & get_cparams() const;
+    bool is_graph_reuse_disabled() const { return graph_reuse_disable; }
 
     LLAMA_API ggml_backend_sched_t get_sched() const;
     LLAMA_API size_t moe_cache_allocated_bytes() const;

@@ -1561,9 +1561,10 @@ size_t common_kvgpu_auto_size_margin_bytes(size_t fit_target_bytes, uint32_t n_s
 int common_default_draft_window_cap(int n_parallel, bool small_card) {
     const int np = std::max(1, n_parallel);
     if (small_card) {
-        // Small cards (8 / 10 / 12 GB): 64K / 96K / 128K / 160K total for 1 / 2 / 3 / 4+ users,
-        // split evenly per user (65536 / 49152 / 43008 / 40960 / 163840/np), floor 4096.
-        const int total_budget = np == 1 ? 65536 : (np == 2 ? 98304 : (np == 3 ? 131072 : 163840));
+        // Small cards (< 16 GiB: 8 / 10 / 12 GB, 360-448 GB/s): 16K + 128 sinks for 1 user keeps ~96% of 64K
+        // MTP acceptance while outperforming 64K and 4K on deep decode speed and saving ~240 MiB VRAM.
+        // Multi-user keeps <= 32K total split evenly (12288 / 10240 / 8192 / 4096), floor 4096.
+        const int total_budget = np == 1 ? 16384 : (np == 2 ? 24576 : 32768);
         const int aligned = ((total_budget / np) / 1024) * 1024;
         return std::max(4096, aligned);
     }

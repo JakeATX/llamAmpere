@@ -1556,10 +1556,10 @@ static bool common_params_parse_ex(int argc, char ** argv, common_params_context
                 });
         const bool sj_draft_ok = params.n_parallel == 1 && params.sj_kvarn_bits_k > 0 && params.sj_kvarn_bits_v > 0;
         // Scope: 24 GB presets and non-preset runs use the full budget ladder; small-card presets (8/10/12 GB)
-        // cap down uncapped windows (prev == 0, e.g. 8/10/12qwen4) or windows exceeding their small-card budget
-        // (64K/96K/128K/160K total) without ever raising tighter small-card preset windows (e.g. 8dense 20480, 10/12dense 2048).
+        // cap down uncapped windows (prev == 0, e.g. 8/10/12qwen4) without ever touching calibrated small-card
+        // preset windows (e.g. 8dense 20480, 10/12dense 2048) unless an explicit LLAMA_DRAFT_WINDOW_CAP=N is lower.
         const bool small_preset_cap_down = small_card_budget && !params.card_preset.empty() &&
-                (prev == 0 || (cap > 0 && prev > cap));
+                (prev == 0 || (!cap_auto && cap > 0 && prev > cap));
         const bool card_ok = params.card_preset.empty() || string_starts_with(params.card_preset, "24") ||
                 string_starts_with(params.card_preset, "16qwen4") || small_preset_cap_down;
         // fork (ELASTICMEM): keep the floor draft window for --spec-draft-window-max only when the paged MU elastic
@@ -1593,7 +1593,8 @@ static bool common_params_parse_ex(int argc, char ** argv, common_params_context
             return devs.size() == 1 && ggml_backend_dev_type(devs[0]) == GGML_BACKEND_DEVICE_TYPE_GPU;
         };
         if (!win_given("--spec-draft-window") && !(win_given("--spec-draft-window-max") && mu_pool_on && is_single_gpu()) && !off && dense_mu_cap > 0 && n_slot > 0 && mtp_head && card_ok) {
-            const int target = n_slot <= dense_mu_cap || sj_draft_ok ? 0 : dense_mu_cap;   // 0 = full attention (= the slot ctx)
+            const bool force_cap_down = small_preset_cap_down && prev > dense_mu_cap;
+            const int target = (!force_cap_down && (n_slot <= dense_mu_cap || sj_draft_ok)) ? 0 : dense_mu_cap;   // 0 = full attention (= the slot ctx)
             const int eff    = target == 0 ? n_slot : target;     // positions the target window keeps
             const int eff_prev = prev == 0 ? n_slot : std::min(prev, n_slot);
             if (target != prev && eff != eff_prev) {

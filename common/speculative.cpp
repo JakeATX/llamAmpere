@@ -4095,8 +4095,7 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
             pipestop_on = pc.on && !chain_heads && !same_position_draft && !is_mem_shared;
             if (pipestop_on) {
                 const int eff_nmin = std::min(pc.n_min, std::max(1, this->params.n_max));
-                const char * vg_env = std::getenv("LLAMA_SPEC_VGRAPH");
-                const int vg_on = (vg_env && *vg_env) ? (std::atoi(vg_env) != 0 ? 1 : 0) : 1;
+                const int vg_on = llama_context_vgraph_enabled(ctx_tgt) ? 1 : 0;
                 LOG_INF("[Q4S-PIPESTOP] engaged: thr=%.3f surv=%.3f mu_thr=%.3f mu_surv=%.3f n_min=%d n_max=%d pipe=%d feedback=%d chain=%d vgraph=%d\n",
                         (double) pc.thr_step, (double) pc.thr_surv, (double) pc.mu_thr_step, (double) pc.mu_thr_surv,
                         eff_nmin, this->params.n_max, (int) mtp_pipe, (int) device_feedback, (int) chain_graph, vg_on);

@@ -96,6 +96,7 @@ struct llama_context::b1_warm_job {
 #endif
 
 static int vgraph_default_maxw(); // [VGRAPH2C] default kept-width cap (LLAMA_SPEC_VGRAPH_MAXW)
+static bool llama_context_vgraph_env_enabled(const llama_model & model, const llama_cparams & cparams, int * maxw_out = nullptr, bool log_vgraph2c = false);
 
 static bool llama_q4p_round_enabled() {
     const char * e = std::getenv("GGML_CUDA_Q4P_ROUND");
@@ -2916,9 +2917,18 @@ llama_context::llama_context(const llama_model & model, llama_context_params par
             }
         }
 
-        // TODO: move these checks to ggml_backend_sched
-        // enabling pipeline parallelism in the scheduler increases memory usage, so it is only done when necessary
-        bool pipeline_parallel = model.n_devices() > 1 && model.n_gpu_layers() > model.hparams.n_layer_all &&
+        // Pipeline parallelism (`n_copies = 4` in ggml_backend_sched) multiplies compute buffer VRAM and
+        // disables single-copy scheduler graph plan slots (VGRAPH / MTP / DFlash2 plan reuse), CUDA Graph
+        // verify reuse, GDNSTATEDST, and output-row trimming, while server/speculative decode synchronizes
+        // after every batch unless overlapped verify windows (`LLAMA_SPLIT_OVERLAP=1`) are active.
+        // Opt in with LLAMA_PIPELINE_PARALLEL=1 (or LLAMA_SPLIT_OVERLAP=1); =0 forces off.
+        const char * pp_env = getenv("LLAMA_PIPELINE_PARALLEL");
+        const char * so_env = getenv("LLAMA_SPLIT_OVERLAP");
+        const bool pp_opt_in = (pp_env && *pp_env)
+                ? (atoi(pp_env) != 0)
+                : (so_env && *so_env && atoi(so_env) == 1);
+        bool pipeline_parallel = pp_opt_in &&
+                                 model.n_devices() > 1 && model.n_gpu_layers() > model.hparams.n_layer_all &&
                                  model.split_mode() == LLAMA_SPLIT_MODE_LAYER && cparams.offload_kqv &&
                                  !model.has_tensor_overrides() &&
                                  cparams.moe_cache_size == 0; // not supported by the MoE cache
@@ -9527,22 +9537,7 @@ build_graph:
     // wider verifies (hybrid n-gram rounds reach 32) use slot 0 as before, so host RAM stays bounded (~80 MiB per kept width).
     // An explicit LLAMA_SPEC_VGRAPH=1 keeps every width (unchanged opt-in behaviour).
     int vgraph_maxw = LLAMA_PLAN_SLOTS_MAX;
-    const bool vgraph_env = [&] {
-        const char * v = getenv("LLAMA_SPEC_VGRAPH");
-        if (v != nullptr && *v != '\0') {
-            return atoi(v) != 0;
-        }
-        if (model.arch == LLM_ARCH_QWEN35 && model.split_mode() == LLAMA_SPLIT_MODE_TENSOR && cparams.n_seq_max == 1) {
-            static std::atomic<bool> logged{false};
-            if (!logged.exchange(true)) {
-                LLAMA_LOG_INFO("llama_context: [VGRAPH2C] per-width verify graph default on (qwen35, -sm tensor, one slot; widths <= %d kept; LLAMA_SPEC_VGRAPH=0 turns it off)\n",
-                        vgraph_default_maxw());
-            }
-            vgraph_maxw = vgraph_default_maxw();
-            return true;
-        }
-        return llama_q4p_round_enabled() || llama_q4p_mu_enabled() || llama_q4s_pipestop_enabled() || llama_q4s_win_enabled();
-    }();
+    const bool vgraph_env = llama_context_vgraph_env_enabled(model, cparams, &vgraph_maxw, /*log_vgraph2c=*/ true);
     // DGRAPH (opt-in: LLAMA_DSPARK_DGRAPH=1): the DSpark drafter keeps one allocated graph per feature-inject row count
     // (1..8 rows -> plan slots 8..15) and per draft walk depth (2..7 -> plan slots 2..7), next to its two slots (0 =
     // inject, 1 = draft). Without it a round whose verify width or walk depth differs from the previous round's
@@ -20238,6 +20233,45 @@ uint32_t llama_n_seq_max(const llama_context * ctx) {
 
 uint32_t llama_n_rs_seq(const llama_context * ctx) {
     return ctx->get_cparams().n_rs_seq;
+}
+
+static bool llama_context_vgraph_env_enabled(
+        const llama_model & model, const llama_cparams & cparams, int * maxw_out, bool log_vgraph2c) {
+    const char * v = getenv("LLAMA_SPEC_VGRAPH");
+    if (v != nullptr && *v != '\0') {
+        return atoi(v) != 0;
+    }
+    if (model.arch == LLM_ARCH_QWEN35 && model.split_mode() == LLAMA_SPLIT_MODE_TENSOR && cparams.n_seq_max == 1) {
+        if (log_vgraph2c) {
+            static std::atomic<bool> logged{false};
+            if (!logged.exchange(true)) {
+                LLAMA_LOG_INFO("llama_context: [VGRAPH2C] per-width verify graph default on (qwen35, -sm tensor, one slot; widths <= %d kept; LLAMA_SPEC_VGRAPH=0 turns it off)\n",
+                        vgraph_default_maxw());
+            }
+        }
+        if (maxw_out) {
+            *maxw_out = vgraph_default_maxw();
+        }
+        return true;
+    }
+    return llama_q4p_round_enabled() || llama_q4p_mu_enabled() || llama_q4s_pipestop_enabled() || llama_q4s_win_enabled();
+}
+
+bool llama_context_uses_pipeline_parallel(const llama_context * ctx) {
+    return ctx != nullptr && ctx->get_cparams().pipeline_parallel;
+}
+
+bool llama_context_vgraph_enabled(const llama_context * ctx) {
+    if (ctx == nullptr) {
+        return false;
+    }
+    const auto & cparams = ctx->get_cparams();
+    const auto & model   = ctx->get_model();
+    if (ctx->is_graph_reuse_disabled() || cparams.pipeline_parallel ||
+            cparams.ctx_type == LLAMA_CONTEXT_TYPE_MTP || model.arch == LLM_ARCH_DFLASH) {
+        return false;
+    }
+    return llama_context_vgraph_env_enabled(model, cparams);
 }
 
 // TREE1SEQ: plain KV cache or supported hybrid GDN + plain KV cache (N1/N2)
