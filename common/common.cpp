@@ -2565,10 +2565,13 @@ void common_fit_apply(common_params & params, llama_model_params & mparams, llam
                 params.model.get_paths(), &mparams, &cparams,
                 params.tensor_split,
                 params.tensor_buft_overrides.data(),
-                // fork (INKSMALL2): *ink presets cache experts in llama_moe_cache (sized after the fit from what it leaves
-                // free); the provider pool allocates nothing there, so its 1 GiB minimum must not fail the 8 GB boot fit.
-                // 24ink keeps every expert on the GPU and takes the default path.
-                string_ends_with(params.card_preset, "ink") && params.card_preset != "24ink" ? nullptr : &params.moe_cache,
+                // fork (INKSMALL2, QWEN4SMALL): small-card *ink and *qwen4 presets cache host experts in
+                // llama_moe_cache (sized after the fit from what it leaves free); the provider pool allocates nothing
+                // there, so its default reserve + 1 GiB minimum must not fail the 8 GB boot fit.
+                // 24ink keeps every expert on the GPU and explicit --moe-cache honors the user's request.
+                ((string_ends_with(params.card_preset, "ink") && params.card_preset != "24ink") ||
+                 (string_ends_with(params.card_preset, "qwen4") && !params.moe_cache.mode_explicit))
+                    ? nullptr : &params.moe_cache,
                 fit_targets.data(),
                 params.fit_params_min_ctx,
                 draft_extra,
