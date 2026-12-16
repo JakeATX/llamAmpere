@@ -42,10 +42,12 @@ Use the card's total memory from step 1:
 | Card memory | Preset | Notes |
 |---|---|---|
 | 24 GB (3090, 3090 Ti, A5000) | `24dense` | up to four users |
-| 16 GB (RTX A4000, RTX 3080 Ti Laptop 16 GB) | `16dense` | one user; uses the 12 GB file with the KV cache on the card |
-| 12 GB (3060 12 GB, 3080 12 GB) | `12dense` | one user; add `headless` if no display uses the card |
+| 16 GB (RTX A4000, RTX 3080 Ti Laptop 16 GB) | `16dense` | 1 user default; `-np 2..4` supported (`12 GB` file, KV cache on card) |
+| 12 GB (3060 12 GB, 3080 12 GB) | `12dense` | 1 user default; `-np 2..4` supported; add `headless` if no display uses the card |
 | 10 GB (3080 10 GB) | `10dense` | one user |
 | 8 GB (3060 Ti, 3070, 3070 Ti) | `8dense` | one user, headless only (no display on the card) |
+
+For **Qwen4-35B-A3B** (MoE), use `--preset auto` (which detects `8qwen4`, `10qwen4`, `12qwen4`, or `16qwen4` automatically, or zero preset on 24 GB cards; `12qwen4` and `16qwen4` also support `-np 2..4`). Optional `--decensor` removes refusals at runtime with zero extra VRAM.
 
 Other sizes (20 GB cards such as the A4500) have no preset: ask the user which one to try rather than picking one
 yourself.

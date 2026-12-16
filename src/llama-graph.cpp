@@ -4501,37 +4501,31 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
         ggml_tensor * pass_map = moe_cache->get_ep2_pass_map(il);
         ggml_backend_t meta_be = moe_cache->backend(il);
         if (pass_map != nullptr && meta_be != nullptr) {
-            ggml_tensor probe = {};
-            probe.op    = GGML_OP_MUL_MAT_ID;
-            probe.type  = GGML_TYPE_F32;
-            probe.ne[0] = 1;
-            probe.ne[1] = selected_experts->ne[0];
-            probe.ne[2] = selected_experts->ne[1];
-            probe.ne[3] = 1;
-            if (ggml_backend_offload_op(meta_be, &probe)) {
-                bool all_supported = true;
-                for (ggml_tensor * w : { up_exps, gate_exps, down_exps, gate_up_exps }) {
-                    if (w == nullptr) {
-                        continue;
-                    }
-                    ggml_tensor * b = ggml_new_tensor_3d(ctx0, GGML_TYPE_F32, w->ne[0],
-                            w == down_exps ? selected_experts->ne[0] : 1, selected_experts->ne[1]);
-                    if (!ggml_backend_supports_op(meta_be, ggml_mul_mat_id(ctx0, w, b, selected_experts))) {
-                        all_supported = false;
-                        break;
-                    }
+            bool any_w = false;
+            bool all_supported = true;
+            for (ggml_tensor * w : { up_exps, gate_exps, down_exps, gate_up_exps }) {
+                if (w == nullptr) {
+                    continue;
                 }
-                if (all_supported) {
-                    ggml_tensor * flat_ids = ggml_is_contiguous(selected_experts) ? selected_experts : ggml_cont(ctx0, selected_experts);
-                    flat_ids = ggml_reshape_1d(ctx0, flat_ids, ggml_nelements(flat_ids));
-                    ggml_tensor * mapped = ggml_get_rows(ctx0, pass_map, flat_ids);
-                    if (ggml_backend_supports_op(meta_be, mapped)) {
-                        ggml_backend_sched_set_tensor_backend(sched, mapped, meta_be);
-                        cb(mapped, "ffn_moe_ep2_ids_flat", il);
-                        ggml_build_forward_expand(gf, mapped);
-                        ep2_pass_ids = ggml_reshape_2d(ctx0, mapped, selected_experts->ne[0], selected_experts->ne[1]);
-                        cb(ep2_pass_ids, "ffn_moe_ep2_ids", il);
-                    }
+                any_w = true;
+                ggml_tensor * b = ggml_new_tensor_3d(ctx0, GGML_TYPE_F32, w->ne[0],
+                        w == down_exps ? selected_experts->ne[0] : 1, selected_experts->ne[1]);
+                ggml_tensor * mm = ggml_mul_mat_id(ctx0, w, b, selected_experts);
+                if (!ggml_backend_offload_op(meta_be, mm) || !ggml_backend_supports_op(meta_be, mm)) {
+                    all_supported = false;
+                    break;
+                }
+            }
+            if (any_w && all_supported) {
+                ggml_tensor * flat_ids = ggml_is_contiguous(selected_experts) ? selected_experts : ggml_cont(ctx0, selected_experts);
+                flat_ids = ggml_reshape_1d(ctx0, flat_ids, ggml_nelements(flat_ids));
+                ggml_tensor * mapped = ggml_get_rows(ctx0, pass_map, flat_ids);
+                if (ggml_backend_supports_op(meta_be, mapped)) {
+                    ggml_backend_sched_set_tensor_backend(sched, mapped, meta_be);
+                    cb(mapped, "ffn_moe_ep2_ids_flat", il);
+                    ggml_build_forward_expand(gf, mapped);
+                    ep2_pass_ids = ggml_reshape_2d(ctx0, mapped, selected_experts->ne[0], selected_experts->ne[1]);
+                    cb(ep2_pass_ids, "ffn_moe_ep2_ids", il);
                 }
             }
         }

@@ -897,13 +897,14 @@ bool common_decensor_apply(
     std::error_code ec;
     if (std::filesystem::exists(hash_cache_path, ec) && !ec) {
         int32_t n_dir = 0;
-        if (load_and_attach_gguf(ctx, hash_cache_path.string(), n_layer, n_embd, il_start, il_end, dparams.strength, &n_dir)) {
+        const std::string hash_cache_u8 = decensor_u8str(hash_cache_path);
+        if (load_and_attach_gguf(ctx, hash_cache_u8, n_layer, n_embd, il_start, il_end, dparams.strength, &n_dir)) {
             const double sec = std::chrono::duration<double>(std::chrono::steady_clock::now() - t_start).count();
             LOG_INF("decensor: loaded cached map %s (n_dir=%d, strength=%.2f) in %.3fs\n",
-                    hash_cache_path.string().c_str(), n_dir, dparams.strength, sec);
+                    hash_cache_u8.c_str(), n_dir, dparams.strength, sec);
             return true;
         }
-        LOG_WRN("decensor: cached map %s invalid or mismatched; refreshing\n", hash_cache_path.string().c_str());
+        LOG_WRN("decensor: cached map %s invalid or mismatched; refreshing\n", hash_cache_u8.c_str());
     }
 
     // Mode 4: If "pull" or "pull:<family>", attempt remote lookup by exact hash then family before falling back to auto-extract
@@ -975,7 +976,7 @@ bool common_decensor_apply(
     const int32_t n_prompts_total = n_modes * (k_num_refusal + k_num_harmless);
 
     LOG_INF("decensor: cache miss (hash=%s family=%s); extracting %d-mode refusal basis (%d prompts, one-time, cached to %s)...\n",
-            fp.c_str(), family.c_str(), n_modes, n_prompts_total, hash_cache_path.string().c_str());
+            fp.c_str(), family.c_str(), n_modes, n_prompts_total, decensor_u8str(hash_cache_path).c_str());
 
     const llama_vocab * vocab = llama_model_get_vocab(model);
     const int32_t max_tok = std::max<int32_t>(32, std::min<int32_t>((int32_t) llama_n_ubatch(ctx), (int32_t) llama_n_ctx_seq(ctx) - 8));
@@ -1256,6 +1257,6 @@ bool common_decensor_apply(
     const double kib = (double) (active_layers.size() * layer_stride * sizeof(float)) / 1024.0;
     LOG_INF("decensor: extracted %zu/%d layers x %d dirs (%s, %.1f KiB) in %.2fs -> cached at %s (family=%s, strength=%.2f)\n",
             active_layers.size(), n_layer, n_modes, modes_csv.c_str(), kib, sec,
-            hash_cache_path.string().c_str(), family.c_str(), dparams.strength);
+            decensor_u8str(hash_cache_path).c_str(), family.c_str(), dparams.strength);
     return true;
 }
