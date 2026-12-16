@@ -3,6 +3,7 @@
 
 #include "q8p.cuh"
 #include "q8a16.cuh"
+#include "gdn-gates-q4p.cuh"
 #include "bf16-det.cuh"
 #include "dflash2-sel.cuh"
 #include "head2.cuh"
@@ -481,7 +482,7 @@ ggml_cuda_q8p_excl ggml_cuda_q8p_check_eligible(const ggml_tensor * w, int * out
     }
 
     // Lane G1 compatibility: fused GDN gate kernel reads ssm_beta_alpha (and split ssm_alpha/ssm_beta) blocks directly.
-    if (q8p_env_nonzero("GGML_CUDA_Q4P_GDNG") && q8p_name_is_gdn_gates(w->name)) {
+    if (ggml_cuda_q4p_gdng_mode() != 0 && q8p_name_is_gdn_gates(w->name)) {
         return GGML_CUDA_Q8P_EXCL_G1_GDNG;
     }
 
