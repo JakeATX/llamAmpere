@@ -6019,7 +6019,7 @@ static void ggml_cuda_mul_mat_id(ggml_backend_cuda_context & ctx, ggml_tensor * 
         return;
     }
     if (ggml_is_aif25_v3(src0->type)) {
-        ggml_cuda_mmid_skip_guard(ctx, ids, "AIF25 v3 mul_mat_id");
+        // AIF25_V3 supports skipped route id < 0 across all MoE dispatch paths (aif25v3.cu + moe-cache.cu).
         GGML_CUDA_PATH_FAM("aif25-v3", "mul_mat_id", src0, ne2);
         ggml_cuda_op_mul_mat_id_aif25_v3(ctx, dst);
         return;

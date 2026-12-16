@@ -2818,6 +2818,25 @@ llama_context::llama_context(const llama_model & model, llama_context_params par
                 const double reserve = reserve0 + std::max(sf_extra, fit_extra);
                 const double moe_margin_mib = 256.0 + std::max(sf_extra, fit_extra);
                 llama_kv_cache * kv_for_moe = llama_sj_kvarn_cache(memory.get());
+                const char * dev_res_env = getenv("LLAMA_MOE_CACHE_AUTO_RESERVE_DEV_MIB");
+                std::map<std::string, double> dev_extra_map;
+                if (dev_res_env != nullptr && dev_res_env[0] != '\0') {
+                    const std::string s(dev_res_env);
+                    size_t pos = 0;
+                    while (pos < s.size()) {
+                        const size_t comma = s.find(',', pos);
+                        const std::string tok = s.substr(pos, comma == std::string::npos ? std::string::npos : comma - pos);
+                        const size_t eq = tok.find('=');
+                        if (eq != std::string::npos && eq > 0 && eq + 1 < tok.size()) {
+                            dev_extra_map[tok.substr(0, eq)] = std::max(0.0, atof(tok.c_str() + eq + 1));
+                        }
+                        if (comma == std::string::npos) {
+                            break;
+                        }
+                        pos = comma + 1;
+                    }
+                }
+                const double extra_only = extra_env ? std::max(0.0, atof(extra_env)) : 0.0;
 
                 if (n_gpu == 1) {
                     size_t free = 0, total = 0;
@@ -2834,27 +2853,8 @@ llama_context::llama_context(const llama_model & model, llama_context_params par
                         // If fit published per-physical-device drafter reserves ("CUDA0=1600,CUDA1=4350"),
                         // evaluate (free_j - base_reserve - extra_j) per physical sub-device so a drafter
                         // living on one card (or split unevenly) does not double-penalize the other card!
-                        const char * dev_res_env = getenv("LLAMA_MOE_CACHE_AUTO_RESERVE_DEV_MIB");
-                        std::map<std::string, double> dev_extra_map;
-                        if (dev_res_env != nullptr && dev_res_env[0] != '\0') {
-                            const std::string s(dev_res_env);
-                            size_t pos = 0;
-                            while (pos < s.size()) {
-                                size_t comma = s.find(',', pos);
-                                const std::string tok = s.substr(pos, comma == std::string::npos ? std::string::npos : comma - pos);
-                                const size_t eq = tok.find('=');
-                                if (eq != std::string::npos && eq > 0 && eq + 1 < tok.size()) {
-                                    dev_extra_map[tok.substr(0, eq)] = std::max(0.0, atof(tok.c_str() + eq + 1));
-                                }
-                                if (comma == std::string::npos) {
-                                    break;
-                                }
-                                pos = comma + 1;
-                            }
-                        }
                         const size_t n_sub = ggml_backend_meta_device_n_devs(gpu);
                         if (!dev_extra_map.empty() && n_sub > 1) {
-                            const double extra_only = extra_env ? std::max(0.0, atof(extra_env)) : 0.0;
                             const double base_reserve = reserve - extra_only;
                             double min_sub_want = std::numeric_limits<double>::max();
                             double bottleneck_free = free_mib;
@@ -2958,7 +2958,14 @@ llama_context::llama_context(const llama_model & model, llama_context_params par
                         dev_free_mib[i] = (double) f / (1024.0 * 1024.0);
                         const double kv_tier_extra_i = (kv_for_moe && kv_for_moe->kv_tier_on())
                                 ? kv_for_moe->kv_tier_moe_reserve_mib(model.devices[i].dev, moe_margin_mib) : 0.0;
-                        const double res_mib_i = std::max(0.0, reserve + kv_tier_extra_i);
+                        double dev_res_i = reserve;
+                        if (!dev_extra_map.empty()) {
+                            const char * dname = ggml_backend_dev_name(model.devices[i].dev);
+                            const auto it = (dname != nullptr) ? dev_extra_map.find(dname) : dev_extra_map.end();
+                            const double sub_extra = (it != dev_extra_map.end()) ? it->second : 0.0;
+                            dev_res_i = (reserve - extra_only) + sub_extra;
+                        }
+                        const double res_mib_i = std::max(0.0, dev_res_i + kv_tier_extra_i);
                         auto_in[i].free_bytes    = f;
                         auto_in[i].reserve_bytes = (size_t) (res_mib_i * 1024.0 * 1024.0);
                         auto_in[i].host_bytes    = dev_host_bytes[i];
@@ -5140,6 +5147,11 @@ void llama_context::sched_new(const sched_params & params) {
         LLAMA_LOG_DEBUG("%s: reusing scheduler: max_nodes = %zu (current max_nodes = %zu)\n",
                 __func__, params.max_nodes, sched_params_cur.max_nodes);
         return;
+    }
+
+    if (last_ram_stream_backend != nullptr) {
+        ggml_backend_synchronize(last_ram_stream_backend);
+        last_ram_stream_backend = nullptr;
     }
 
     sched.reset(ggml_backend_sched_new(
@@ -17566,7 +17578,12 @@ bool llama_context::sched_copy_experts(ggml_backend_t backend, const ggml_tensor
                         }
                     }
                 }
-                // Wait for any prior layer/tensor async DMAs before reusing ram_tier's streaming scratch buffer.
+                // Wait for any prior layer/tensor async DMAs (including across ubatches or different backends)
+                // before reclaiming/reusing ram_tier's shared streaming scratch buffer.
+                if (lctx->last_ram_stream_backend != nullptr && lctx->last_ram_stream_backend != backend) {
+                    ggml_backend_synchronize(lctx->last_ram_stream_backend);
+                    lctx->last_ram_stream_backend = nullptr;
+                }
                 ggml_backend_synchronize(backend);
                 ram_tier->epoch();
                 const size_t chunk = 32; // up to 64 total experts per chunk across both cards (~230 MiB pinned scratch)
@@ -17589,6 +17606,7 @@ bool llama_context::sched_copy_experts(ggml_backend_t backend, const ggml_tensor
                         }
                     }
                     const auto ptrs = ram_tier->stream_batch(want, &hints, region_cap);
+                    lctx->last_ram_stream_backend = backend;
                     size_t pi = 0;
                     for (int d = 0; d < 2; ++d) {
                         const size_t end = std::min(miss_d[d].size(), off + chunk);
@@ -17721,6 +17739,11 @@ bool llama_context::sched_copy_experts(ggml_backend_t backend, const ggml_tensor
             miss.push_back(e);
             e++;
         }
+        if (lctx->last_ram_stream_backend != nullptr && lctx->last_ram_stream_backend != backend) {
+            // In multi-GPU -sm layer (and across ubatches), sync prior GPU's async DMAs before ram_tier epoch / scratch overwrite.
+            ggml_backend_synchronize(lctx->last_ram_stream_backend);
+            lctx->last_ram_stream_backend = nullptr;
+        }
         ggml_backend_synchronize(backend);
         ram_tier->epoch();
         if (ram_tier->prefill_bypass_enabled()) {
@@ -17754,10 +17777,6 @@ bool llama_context::sched_copy_experts(ggml_backend_t backend, const ggml_tensor
                     }
                 }
             }
-            if (st.last_ram_stream_backend != nullptr && st.last_ram_stream_backend != backend) {
-                // In multi-GPU -sm layer, wait for the previous GPU's async H2D DMAs before overwriting shared stream scratch.
-                ggml_backend_synchronize(st.last_ram_stream_backend);
-            }
             const size_t chunk = 64;
             for (size_t off = 0; off < miss.size(); off += chunk) {
                 if (off > 0) {
@@ -17775,7 +17794,7 @@ bool llama_context::sched_copy_experts(ggml_backend_t backend, const ggml_tensor
                     hints.push_back(admit_e[(size_t) e]);
                 }
                 const auto ptrs = ram_tier->stream_batch(want, &hints, region_cap);
-                st.last_ram_stream_backend = backend;
+                lctx->last_ram_stream_backend = backend;
                 for (size_t k = off, pi = 0; k < end; ++k, ++pi) {
                     const int64_t e = miss[k];
                     const void * p = (pi < ptrs.size() && ptrs[pi] != nullptr)

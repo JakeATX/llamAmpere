@@ -2572,12 +2572,11 @@ void common_fit_apply(common_params & params, llama_model_params & mparams, llam
                 params.model.get_paths(), &mparams, &cparams,
                 params.tensor_split,
                 params.tensor_buft_overrides.data(),
-                // fork (INKSMALL2, QWEN4SMALL): small-card *ink and *qwen4 presets cache host experts in
-                // llama_moe_cache (sized after the fit from what it leaves free); the provider pool allocates nothing
-                // there, so its default reserve + 1 GiB minimum must not fail the 8 GB boot fit.
-                // 24ink keeps every expert on the GPU and explicit --moe-cache honors the user's request.
-                ((string_ends_with(params.card_preset, "ink") && params.card_preset != "24ink") ||
-                 (string_ends_with(params.card_preset, "qwen4") && !params.moe_cache.mode_explicit))
+                // fork (INKSMALL2): *ink presets cache experts in llama_moe_cache (sized after the fit from what it leaves
+                // free); the provider pool allocates nothing there, so its 1 GiB minimum must not fail the 8 GB boot fit.
+                // 24ink keeps every expert on the GPU and takes the default path. Small *qwen4 presets pass &params.moe_cache
+                // so try_partial cannot disable llama_moe_cache (fit.cpp skips the provider floor unless binding).
+                (string_ends_with(params.card_preset, "ink") && params.card_preset != "24ink")
                     ? nullptr : &params.moe_cache,
                 fit_targets.data(),
                 params.fit_params_min_ctx,
@@ -3255,8 +3254,9 @@ common_init_result::common_init_result(common_params & params, bool model_only) 
     const std::string pre_df2_arena   = params.speculative.auto_qwen4_dflash2 ? common_get_env("LLAMA_MOE_ARENA") : std::string{};
     const std::string pre_df2_mupct   = params.speculative.auto_qwen4_dflash2 ? common_get_env("LLAMA_ELASTIC_KV_MU_PCT") : std::string{};
     const std::string pre_df2_keep    = params.speculative.auto_qwen4_dflash2 ? common_get_env("LLAMA_ELASTIC_KV_KEEP_MIB") : std::string{};
-    const std::string pre_df2_res_env = params.speculative.auto_qwen4_dflash2 ? common_get_env("LLAMA_MOE_CACHE_AUTO_RESERVE_MIB") : std::string{};
-    const std::string pre_df2_res_g   = g_moe_cache_auto_reserve_mib;
+    const std::string pre_df2_res_env     = params.speculative.auto_qwen4_dflash2 ? common_get_env("LLAMA_MOE_CACHE_AUTO_RESERVE_MIB") : std::string{};
+    const std::string pre_df2_res_dev_env = params.speculative.auto_qwen4_dflash2 ? common_get_env("LLAMA_MOE_CACHE_AUTO_RESERVE_DEV_MIB") : std::string{};
+    const std::string pre_df2_res_g       = g_moe_cache_auto_reserve_mib;
 
     auto mparams = common_model_params_to_llama(params);
     auto cparams = common_context_params_to_llama(params);
@@ -3318,6 +3318,7 @@ common_init_result::common_init_result(common_params & params, bool model_only) 
         common_set_env("LLAMA_ELASTIC_KV_MU_PCT", pre_df2_mupct);
         common_fit_set_elastic_keep_mib(pre_df2_keep);
         common_set_env("LLAMA_MOE_CACHE_AUTO_RESERVE_MIB", pre_df2_res_env);
+        common_set_env("LLAMA_MOE_CACHE_AUTO_RESERVE_DEV_MIB", pre_df2_res_dev_env);
         g_moe_cache_auto_reserve_mib = pre_df2_res_g;
 
         common_speculative_fallback_qwen4_mtp(params);
@@ -4381,6 +4382,9 @@ struct llama_context_params common_context_params_to_llama(const common_params &
     if (params.moe_cache_size == 0 && !params.speculative.has_dft() && has_mtp && common_moe_cache_auto_reserve_is_default()) {
         // Built-in GPU MTP weights reside on the model before context creation; reserve at least 256 MiB for
         // post-target MTP KV/idx/scratch, or any larger footprint measured by fit.
+        if (params.moe_cache.auto_reserve_mib == 0) {
+            common_moe_cache_auto_reserve_dev_set("");
+        }
         const size_t mib = std::max<size_t>(256, params.moe_cache.auto_reserve_mib);
         common_moe_cache_auto_reserve_set(std::to_string(mib));
     }
@@ -4389,6 +4393,9 @@ struct llama_context_params common_context_params_to_llama(const common_params &
         // fork (INKSMALL2): the drafter loads after the target context, so its weights + KV + compute (measured
         // 1,307-1,327 MiB for the Inkling DSpark Q8_0 fold drafter at ctx 16K-40K) stay out of the auto-sized cache
         // (fork DFIT: a fit replaces this with its measurement of the drafter at the fitted ctx, common_fit_apply)
+        if (params.moe_cache.auto_reserve_mib == 0) {
+            common_moe_cache_auto_reserve_dev_set("");
+        }
         const size_t mib = std::max<size_t>(1400, params.moe_cache.auto_reserve_mib);
         common_moe_cache_auto_reserve_set(std::to_string(mib));
     }

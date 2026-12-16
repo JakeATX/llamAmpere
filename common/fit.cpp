@@ -1560,7 +1560,13 @@ static void common_params_fit_impl(
                     return;
                 }
             }
-            if (moe_cache && moe_cache->mode != COMMON_MOE_CACHE_MODE_OFF && !final_tensors.empty() &&
+            // Only enforce the ggml-cuda provider pool's reserve/minimum-slab floor when fit selected a split
+            // placement or the user explicitly demanded --moe-cache; in implicit AUTO with host-arena experts
+            // (e.g. small-card *qwen4 presets), llama_context auto-sizes llama_moe_cache post-fit cleanly.
+            const bool moe_cache_required = moe_cache &&
+                (moe_cache->fit_selected || moe_cache->mode_explicit || moe_cache->budget_mib > 0) &&
+                moe_cache->mode != COMMON_MOE_CACHE_MODE_OFF;
+            if (moe_cache_required && !final_tensors.empty() &&
                 !common_moe_cache_evaluate_fit(moe_cache, final_tensors, devs, final_memory, targets).feasible) {
                 return;
             }
