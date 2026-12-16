@@ -77,6 +77,12 @@ std::string top_types(const common_feature_census & c, bool expert) {
 }
 
 bool read_one(const std::string & path, common_feature_census & c, int & n_split) {
+    {
+        std::error_code ec;
+        if (std::filesystem::is_directory(std::filesystem::path(path), ec)) {
+            return false;
+        }
+    }
     ggml_context * meta = nullptr;
     gguf_init_params gp = { /*no_alloc =*/ true, /*ctx =*/ &meta };
     gguf_context * g = gguf_init_from_file(path.c_str(), gp);

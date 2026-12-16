@@ -1051,6 +1051,7 @@ llama_model_loader::llama_model_loader(
         struct gguf_context * meta,
         llama_model_set_tensor_data_t set_tensor_data,
         void * set_tensor_data_ud,
+        const llama_model_tensor_source * tensor_source,
         const std::string & fname,
         std::vector<std::string> & splits,
         FILE * file,
@@ -1060,7 +1061,8 @@ llama_model_loader::llama_model_loader(
         bool load_mtp,
         const llama_model_kv_override * param_overrides_p,
         const llama_model_tensor_buft_override * param_tensor_buft_overrides_p)
-        : metadata(meta), set_tensor_data(set_tensor_data), set_tensor_data_ud(set_tensor_data_ud) {
+        : metadata(meta), set_tensor_data(set_tensor_data), set_tensor_data_ud(set_tensor_data_ud),
+          tensor_source(tensor_source) {
     int trace = 0;
     if (getenv("LLAMA_TRACE")) {
         trace = atoi(getenv("LLAMA_TRACE"));
@@ -1582,6 +1584,15 @@ llama_model_loader::llama_model_loader(
 
     n_kv      = gguf_get_n_kv(metadata);
     n_tensors = weights_map.size();
+    if (tensor_source != nullptr) {
+        const size_t hint = tensor_source->tensor_capacity_hint();
+        if (hint > static_cast<size_t>(std::numeric_limits<int>::max())) {
+            throw std::runtime_error("tensor source capacity exceeds runtime limits");
+        }
+        tensor_capacity = static_cast<int>(hint);
+    } else {
+        tensor_capacity = n_tensors;
+    }
 
     fver = (enum llama_fver) gguf_get_version(metadata);
 
@@ -1874,6 +1885,43 @@ struct ggml_tensor * llama_model_loader::get_tensor_meta(const char * name) cons
     return weight->tensor;
 }
 
+bool llama_model_loader::get_tensor_info(
+        const char * name, ggml_type & type, std::array<int64_t, GGML_MAX_DIMS> & ne) const {
+    if (const llama_tensor_weight * weight = get_weight(name)) {
+        type = weight->tensor->type;
+        std::copy_n(weight->tensor->ne, GGML_MAX_DIMS, ne.begin());
+        return true;
+    }
+    if (!files.empty()) {
+        return false;
+    }
+    if (tensor_source != nullptr && tensor_source->describe(name, type, ne)) {
+        return true;
+    }
+    const int64_t tid = gguf_find_tensor(metadata, name);
+    if (tid < 0) {
+        return false;
+    }
+    type = gguf_get_tensor_type(metadata, tid);
+    std::copy_n(gguf_get_tensor_ne(metadata, tid), GGML_MAX_DIMS, ne.begin());
+    return true;
+}
+
+bool llama_model_loader::has_tensor_exact(const char * name) const {
+    if (weights_map.find(name) != weights_map.end()) {
+        return true;
+    }
+    if (!files.empty()) {
+        return false;
+    }
+    if (tensor_source != nullptr) {
+        ggml_type type = GGML_TYPE_COUNT;
+        std::array<int64_t, GGML_MAX_DIMS> ne{};
+        return tensor_source->describe(name, type, ne);
+    }
+    return gguf_find_tensor(metadata, name) >= 0;
+}
+
 struct ggml_tensor * llama_model_loader::require_tensor_meta(const std::string & name) const {
     struct ggml_tensor * tensor = get_tensor_meta(name.c_str());
     if (!tensor) {
@@ -1971,20 +2019,32 @@ static bool weight_buft_supported(const llama_hparams & hparams, ggml_tensor * w
             } break;
         case GGML_OP_MUL_MAT:
             {
-                ggml_tensor * b = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, w->ne[0], 512, w->ne[2], w->ne[3]);
+                ggml_tensor * a = ggml_type_is_exl3_nt(w->type) && (w->ne[2] > 1 || w->ne[3] > 1) ?
+                    ggml_view_2d(ctx, w, w->ne[0], w->ne[1], w->nb[1], 0) : w;
+                ggml_tensor * b = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, a->ne[0], 512, a->ne[2], a->ne[3]);
                 // UPSYNC: no scale here. This fork applies .scale as a separate multiply after the matmul, and the
                 // CUDA backend refuses a mul_mat with src[10] set, so a scale would push the weight to the CPU.
                 GGML_UNUSED(scale_meta);
-                op_tensor = ggml_mul_mat(ctx, w, b);
+                op_tensor = ggml_mul_mat(ctx, a, b);
             } break;
         case GGML_OP_MUL_MAT_ID:
             {
                 // Used for either MoE expert routing or embedded adapter routing
                 const int n_ids_used = hparams.router_layer >= 0 ? 1 : hparams.n_expert_used_max();
                 GGML_ASSERT(n_ids_used > 0);
-                ggml_tensor * b = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, w->ne[0], n_ids_used, 512);
-                ggml_tensor * ids = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, n_ids_used, 512);
-                op_tensor = ggml_mul_mat_id(ctx, w, b, ids); // UPSYNC: no scale, see GGML_OP_MUL_MAT above
+                if (ggml_type_is_exl3_mixed(w->type)) {
+                    ggml_tensor * b   = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, hparams.n_embd, n_ids_used, 512);
+                    ggml_tensor * ids = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, n_ids_used, 512);
+                    op_tensor = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, hparams.n_embd, n_ids_used, 512);
+                    op_tensor->op     = GGML_OP_MUL_MAT_ID;
+                    op_tensor->src[0] = w;
+                    op_tensor->src[1] = b;
+                    op_tensor->src[2] = ids;
+                } else {
+                    ggml_tensor * b = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, w->ne[0], n_ids_used, 512);
+                    ggml_tensor * ids = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, n_ids_used, 512);
+                    op_tensor = ggml_mul_mat_id(ctx, w, b, ids); // UPSYNC: no scale, see GGML_OP_MUL_MAT above
+                }
             } break;
         case GGML_OP_ADD:
             {
@@ -2191,10 +2251,10 @@ struct ggml_tensor * llama_model_loader::create_tensor(
         auto it = ctx_map.find(key);
         if (it == ctx_map.end()) {
             // one ggml context per buffer type
-            int max_n_tensors = n_tensors;
+            int max_n_tensors = tensor_capacity > 0 ? tensor_capacity : n_tensors;
             max_n_tensors += 1;                   // duplicated output tensor
             max_n_tensors += hparams.n_layer()*2; // duplicated rope freq tensors
-            if (files.empty()) {
+            if (files.empty() && tensor_source == nullptr) {
                 max_n_tensors += hparams.n_layer_all*256; // include draft-only layers in generated models
             }
             const size_t ctx_size = ggml_tensor_overhead()*max_n_tensors;
@@ -2486,9 +2546,22 @@ struct ggml_tensor * llama_model_loader::create_tensor(
             return nullptr;
         }
         ggml_type type = GGML_TYPE_F32;
-        const int64_t tid = gguf_find_tensor(metadata, tn.str().c_str());
-        if (tid != -1) {
-            type = gguf_get_tensor_type(metadata, tid);
+        std::array<int64_t, GGML_MAX_DIMS> source_ne = { 1, 1, 1, 1 };
+        if (tensor_source != nullptr) {
+            if (!get_tensor_info(tn.str().c_str(), type, source_ne)) {
+                if (flags & TENSOR_NOT_REQUIRED) {
+                    return nullptr;
+                }
+                throw std::runtime_error(format("missing tensor '%s'", tn.str().c_str()));
+            }
+        } else {
+            const int64_t tid = gguf_find_tensor(metadata, tn.str().c_str());
+            if (tid != -1) {
+                type = gguf_get_tensor_type(metadata, tid);
+            }
+            for (size_t dim = 0; dim < GGML_MAX_DIMS; ++dim) {
+                source_ne[dim] = dim < ne.size() ? ne.begin()[dim] : 1;
+            }
         }
 
         // for tensors that are not required some of the dimensions can be invalid:
@@ -2500,11 +2573,45 @@ struct ggml_tensor * llama_model_loader::create_tensor(
             }
         }
 
+        const bool exl3_mix_blob = ggml_type_is_exl3_mixed(type);
+        if (tensor_source != nullptr) {
+            if (exl3_mix_blob) {
+                if (source_ne[0] <= 0 || source_ne[1] != 1 || source_ne[2] != 1 || source_ne[3] != 1) {
+                    throw std::runtime_error(format("invalid packed EXL3_MIX blob shape for tensor '%s'", tn.str().c_str()));
+                }
+            } else if (flags & TENSOR_ALLOW_RESHAPE) {
+                int64_t expected_elements = 1;
+                int64_t metadata_elements = 1;
+                for (size_t dim = 0; dim < GGML_MAX_DIMS; ++dim) {
+                    const int64_t expected = dim < ne.size() ? ne.begin()[dim] : 1;
+                    if (expected <= 0 || source_ne[dim] <= 0 ||
+                        expected > INT64_MAX / expected_elements || source_ne[dim] > INT64_MAX / metadata_elements) {
+                        throw std::runtime_error(format("invalid dimensions for tensor '%s'", tn.str().c_str()));
+                    }
+                    expected_elements *= expected;
+                    metadata_elements *= source_ne[dim];
+                }
+                if (expected_elements != metadata_elements) {
+                    throw std::runtime_error(format("tensor '%s' has %" PRId64 " elements, expected %" PRId64,
+                                                    tn.str().c_str(), metadata_elements, expected_elements));
+                }
+            } else {
+                for (size_t dim = 0; dim < GGML_MAX_DIMS; ++dim) {
+                    const int64_t expected = dim < ne.size() ? ne.begin()[dim] : 1;
+                    if (source_ne[dim] != expected) {
+                        throw std::runtime_error(format(
+                            "tensor '%s' has wrong shape; dimension %zu is %" PRId64 ", expected %" PRId64,
+                            tn.str().c_str(), dim, source_ne[dim], expected));
+                    }
+                }
+            }
+        }
+
         ggml_tensor t_meta;
         memset(&t_meta, 0, sizeof(ggml_tensor));
         t_meta.type = type;
         for (size_t dim = 0; dim < GGML_MAX_DIMS; dim++) {
-            t_meta.ne[dim] = dim < ne.size() ? ne.begin()[dim] : 1;
+            t_meta.ne[dim] = exl3_mix_blob ? source_ne[dim] : (dim < ne.size() ? ne.begin()[dim] : 1);
             GGML_ASSERT(t_meta.ne[dim] >= 1);
             if (dim == 0) {
                 t_meta.nb[dim] = ggml_type_size(type);
@@ -2520,8 +2627,20 @@ struct ggml_tensor * llama_model_loader::create_tensor(
         ggml_backend_buffer_type_t buft = buft_for_tensor(&t_meta);
         GGML_ASSERT(buft != nullptr);
         ggml_context * ctx = ctx_for_buft(buft);
+        if (flags & TENSOR_DUPLICATED) {
+            if (ggml_tensor * existing = ggml_get_tensor(ctx, tn.str().c_str())) {
+                return existing;
+            }
+        }
         ggml_tensor * ret = ggml_dup_tensor(ctx, &t_meta);
         ggml_set_name(ret, tn.str().c_str());
+        if (tensor_source != nullptr) {
+            tensor_source->bind(tn.str());
+            size_data  += ggml_nbytes(ret);
+            n_bytes    += ggml_nbytes(ret);
+            n_elements += ggml_nelements(ret);
+            n_created++;
+        }
         return ret;
     }
 
@@ -2724,15 +2843,17 @@ void llama_model_loader::done_getting_tensors(bool partial) const {
         }
     }
 
-    if (n_created > n_tensors) {
-        throw std::runtime_error(format("%s: too many tensors created; expected %d, got %d", __func__, n_tensors, n_created));
-    }
-    if (n_created < n_tensors) {
-        if (!partial) {
-            throw std::runtime_error(format("%s: wrong number of tensors; expected %d, got %d", __func__, n_tensors, n_created));
+    if (!files.empty()) {
+        if (n_created > n_tensors) {
+            throw std::runtime_error(format("%s: too many tensors created; expected %d, got %d", __func__, n_tensors, n_created));
         }
-        LLAMA_LOG_INFO("%s: partial load — used %d of %d tensors in the file (rest belong to a sibling model on the same .gguf)\n",
-                __func__, n_created, n_tensors);
+        if (n_created < n_tensors) {
+            if (!partial) {
+                throw std::runtime_error(format("%s: wrong number of tensors; expected %d, got %d", __func__, n_tensors, n_created));
+            }
+            LLAMA_LOG_INFO("%s: partial load — used %d of %d tensors in the file (rest belong to a sibling model on the same .gguf)\n",
+                    __func__, n_created, n_tensors);
+        }
     }
     if (n_offload_repack_skipped > 0) {
         LLAMA_LOG_INFO("%s: %zu CPU-overridden weights on GPU layers kept unrepacked so the GPU can offload their large batches (LLAMA_OFFLOAD_KEEP_REPACK=1 to repack)\n",
@@ -2843,9 +2964,11 @@ void llama_model_loader::init_mappings(bool prefetch, llama_mlocks * mlock_mmaps
         }
     }
 
-    // compute the total size of all tensors for progress reporting
-    for (const auto & it : weights_map) {
-        size_data += ggml_nbytes(it.second.tensor);
+    if (tensor_source == nullptr) {
+        // compute the total size of all tensors for progress reporting
+        for (const auto & it : weights_map) {
+            size_data += ggml_nbytes(it.second.tensor);
+        }
     }
 }
 
@@ -2960,7 +3083,20 @@ bool llama_model_loader::load_all_data(
         void * progress_callback_user_data) {
     if (files.empty()) {
         for (ggml_tensor * t = ggml_get_first_tensor(ctx); t != nullptr; t = ggml_get_next_tensor(ctx, t)) {
-            set_tensor_data(t, set_tensor_data_ud);
+            if (progress_callback &&
+                    !progress_callback(size_data == 0 ? 0.0f : (float) size_done / size_data,
+                                       progress_callback_user_data)) {
+                return false;
+            }
+            if (tensor_source != nullptr) {
+                tensor_source->load(t);
+            } else {
+                set_tensor_data(t, set_tensor_data_ud);
+            }
+            size_done += ggml_nbytes(t);
+        }
+        if (size_done >= size_data && progress_callback) {
+            return progress_callback(1.0f, progress_callback_user_data);
         }
         return true;
     }
@@ -3493,10 +3629,11 @@ std::string llama_model_loader::ftype_name() const {
 void llama_model_loader::print_info() const {
     LLAMA_LOG_INFO("%s: file format = %s\n", __func__, llama_file_version_name(fver));
     LLAMA_LOG_INFO("%s: file type   = %s\n", __func__, llama_ftype_name(ftype));
+    const double bpw = n_elements > 0 ? n_bytes*8.0/n_elements : 0.0;
     if (n_bytes < GiB) {
-        LLAMA_LOG_INFO("%s: file size   = %.2f MiB (%.2f BPW) \n", __func__, n_bytes/1024.0/1024.0,        n_bytes*8.0/n_elements);
+        LLAMA_LOG_INFO("%s: file size   = %.2f MiB (%.2f BPW) \n", __func__, n_bytes/1024.0/1024.0,        bpw);
     } else {
-        LLAMA_LOG_INFO("%s: file size   = %.2f GiB (%.2f BPW) \n", __func__, n_bytes/1024.0/1024.0/1024.0, n_bytes*8.0/n_elements);
+        LLAMA_LOG_INFO("%s: file size   = %.2f GiB (%.2f BPW) \n", __func__, n_bytes/1024.0/1024.0/1024.0, bpw);
     }
 }
 

@@ -3718,7 +3718,7 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
         // a lazy context is mapped whatever the load mode, but the memory-fit pass maps nothing
         const bool is_lazy_mapped = ctx_key.lazy && !ml.no_alloc;
 
-        if (!allocated && (ml.use_mmap || is_lazy_mapped) && use_mmap_buffer && buffer_from_host_ptr_supported && is_default_buft) {
+        if (!allocated && !ml.files.empty() && (ml.use_mmap || is_lazy_mapped) && use_mmap_buffer && buffer_from_host_ptr_supported && is_default_buft) {
             GGML_ASSERT(!ml.no_alloc);
             const size_t max_size = ggml_get_max_tensor_size(ctx);
 
@@ -3859,6 +3859,9 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
         if (!ml.load_all_data(ctx, bufs, use_mlock ? &pimpl->mlock_mmaps : NULL, params.progress_callback, params.progress_callback_user_data)) {
             return false;
         }
+    }
+    if (ml.tensor_source != nullptr) {
+        ml.tensor_source->validate_complete();
     }
     load_arch_data_post();
     hydra_make_twins(); // HYDRA: the card-1 copies of the data-parallel layers' weights (no-op without the policy)
@@ -4824,12 +4827,15 @@ ggml_tensor * llama_model_base::create_tensor(llama_model_loader & ml, const LLM
             }
             // decline only where the graph's auto scale will apply it instead (F8_E4M3 by default, every type with
             // LLAMA_AUTO_WEIGHT_SCALES=1, none with =0); otherwise a mismatch fails loudly as in the RC
-            const ggml_tensor * wm = ml.get_tensor_meta(LLM_TN_IMPL(tn.arch, tn.tensor, "weight", tn.bid, tn.xid).str().c_str());
+            ggml_type w_type = GGML_TYPE_COUNT;
+            std::array<int64_t, GGML_MAX_DIMS> w_ne{};
+            const bool has_w = ml.get_tensor_info(LLM_TN_IMPL(tn.arch, tn.tensor, "weight", tn.bid, tn.xid).str().c_str(), w_type, w_ne);
             const char * ae = getenv("LLAMA_AUTO_WEIGHT_SCALES");
             const int amode = ae == nullptr ? 1 : atoi(ae) != 0 ? 2 : 0;
-            const bool auto_applies = strcmp(tn.suffix, "scale") == 0 && wm != nullptr &&
-                (amode == 2 || (amode == 1 && wm->type == GGML_TYPE_F8_E4M3));
-            const bool is_input_scale = strcmp(tn.suffix, "input_scale") == 0; // never applied by our graphs
+            const bool is_exl3_nt = has_w && ggml_type_is_exl3_nt(w_type);
+            const bool auto_applies = is_exl3_nt || (strcmp(tn.suffix, "scale") == 0 && has_w &&
+                (amode == 2 || (amode == 1 && w_type == GGML_TYPE_F8_E4M3)));
+            const bool is_input_scale = strcmp(tn.suffix, "input_scale") == 0; // never applied by our graphs (except EXL3)
             if ((flags & TENSOR_NOT_REQUIRED) && (auto_applies || is_input_scale)) {
                 return nullptr;
             }
@@ -4901,17 +4907,12 @@ ggml_tensor * llama_model_base::create_tensor(llama_model_loader & ml, const LLM
     for (const auto & [suffix, map] : scale_suffixes) {
         const LLM_TN_IMPL tn_s(tn.arch, tn.tensor, suffix, tn.bid, tn.xid);
         const std::string name = tn_s.str();
-        const ggml_tensor * meta = ml.get_tensor_meta(name.c_str());
-        const int64_t * ne = nullptr;
-        if (meta != nullptr) {
-            ne = meta->ne;
-        } else {
-            const int64_t tid = gguf_find_tensor(ml.metadata, name.c_str());
-            if (tid == -1) {
-                continue;
-            }
-            ne = gguf_get_tensor_ne(ml.metadata, tid);
+        std::array<int64_t, GGML_MAX_DIMS> s_ne = { 1, 1, 1, 1 };
+        ggml_type s_type = GGML_TYPE_COUNT;
+        if (!ml.get_tensor_info(name.c_str(), s_type, s_ne)) {
+            continue;
         }
+        const int64_t * ne = s_ne.data();
         ggml_tensor * s = nullptr;
         if (const auto it = scales_by_name.find(name); it != scales_by_name.end()) {
             s = it->second;
@@ -4924,12 +4925,18 @@ ggml_tensor * llama_model_base::create_tensor(llama_model_loader & ml, const LLM
             }
         }
         if (t != nullptr && s != nullptr) {
-            if (s->type != GGML_TYPE_F32) {
-                throw std::runtime_error(format("scale tensor %s must be F32", s->name));
-            }
-            if (strcmp(suffix, "input_scale") == 0 && !ggml_is_scalar(s) &&
-                    !(op == GGML_OP_MUL_MAT_ID && ggml_is_vector(s) && s->ne[0] == t->ne[2])) {
-                throw std::runtime_error(format("input scale tensor %s must be scalar or have one value per expert", s->name));
+            if (ggml_type_is_exl3_nt(t->type)) {
+                if (s->type != GGML_TYPE_F16) {
+                    throw std::runtime_error(format("EXL3 side tensor %s must be F16", s->name));
+                }
+            } else {
+                if (s->type != GGML_TYPE_F32) {
+                    throw std::runtime_error(format("scale tensor %s must be F32", s->name));
+                }
+                if (strcmp(suffix, "input_scale") == 0 && !ggml_is_scalar(s) &&
+                        !(op == GGML_OP_MUL_MAT_ID && ggml_is_vector(s) && s->ne[0] == t->ne[2])) {
+                    throw std::runtime_error(format("input scale tensor %s must be scalar or have one value per expert", s->name));
+                }
             }
             (*map)[t] = s;
         }
@@ -6299,6 +6306,7 @@ llama_model_params llama_model_default_params() {
         /*.progress_callback_user_data =*/ nullptr,
         /*.kv_overrides                =*/ nullptr,
         /*.tensor_borrow_from          =*/ nullptr,
+        /*.repack_cache                =*/ nullptr,
         /*.vocab_only                  =*/ false,
         /*.check_tensors               =*/ false,
         /*.use_extra_bufts             =*/ true,

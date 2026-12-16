@@ -6,6 +6,7 @@
 #include <utility>
 #include <vector>
 #include <cstdio>
+#include <string>
 
 // staging buffer size for direct I/O reads, 64MB works well for NVMe drives
 #define LLAMA_DIRECT_IO_BUFFER_SIZE (64 * 1024 * 1024)
@@ -22,6 +23,12 @@ struct llama_file {
     llama_file(const char * fname, const char * mode, bool use_direct_io = false);
     llama_file(FILE * file);
     ~llama_file();
+
+    // Disposable disk backing, owned until the last mapping/handle is closed.
+    static const bool TEMP_SUPPORTED;
+    static std::unique_ptr<llama_file> create_temp(const std::string & directory);
+    void sync_write(); // drain buffered writes without changing the file position
+    void finish_write();
 
     size_t tell() const;
     size_t size() const;
@@ -42,6 +49,8 @@ struct llama_file {
     size_t read_alignment() const;
     const char * path() const;
     bool has_direct_io() const;
+    // Best-effort read-ahead hint for this open handle; false restores NORMAL.
+    void advise_random(bool enabled) const;
 private:
     struct impl;
     std::unique_ptr<impl> pimpl;
@@ -68,6 +77,10 @@ struct llama_mmap {
 
     void unmap_fragment(size_t first, size_t last);
     void remap_private_writable(struct llama_file * file, size_t first, size_t last);
+    // Best-effort hint over a live mapped range; false restores NORMAL.
+    void advise_random(size_t first, size_t last, bool enabled) const;
+    // Best-effort: map [first, last) now if it is page-cached, so its first touch does not fault.
+    bool populate(size_t first, size_t last) const;
 
     // [WINRELEASE] true when this mapping no longer backs anything the process can read (every range it
     // covered was released with unmap_fragment): on Windows that means the MapViewOfFile view and the

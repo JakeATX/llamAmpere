@@ -409,6 +409,9 @@ static std::vector<ggml_tensor *> llama_moe_cache_layer_experts(const llama_laye
     std::vector<ggml_tensor *> res;
     for (ggml_tensor * t : { layer.ffn_gate_up_exps, layer.ffn_gate_exps, layer.ffn_up_exps, layer.ffn_down_exps }) {
         if (t != nullptr) {
+            if (ggml_type_is_exl3_nt(t->type)) {
+                return {};
+            }
             res.push_back(t);
         }
     }

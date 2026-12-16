@@ -256,6 +256,8 @@ struct llama_layer_nextn {
     struct ggml_tensor * eh_proj               = nullptr;
     struct ggml_tensor * eh_proj_in_s          = nullptr;
     struct ggml_tensor * eh_proj_s             = nullptr;
+    struct ggml_tensor * eh_proj_embd          = nullptr;
+    struct ggml_tensor * eh_proj_hidden        = nullptr;
     struct ggml_tensor * embed_tokens          = nullptr;
     struct ggml_tensor * enorm                 = nullptr;
     struct ggml_tensor * hnorm                 = nullptr;

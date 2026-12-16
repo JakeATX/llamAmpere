@@ -4417,8 +4417,7 @@ private:
                 char * end = nullptr;
                 std::string ws_arch;
                 if (std::strcmp(ws, "1") == 0 && !params.model.path.empty()) {
-                    struct gguf_init_params gp = { /* .no_alloc = */ true, /* .ctx = */ nullptr };
-                    gguf_context_ptr g(gguf_init_from_file(params.model.path.c_str(), gp));
+                    gguf_context_ptr g(llama_model_load_metadata(params.model.path.c_str()));
                     const int64_t id = g ? gguf_find_key(g.get(), "general.architecture") : -1;
                     if (id >= 0 && gguf_get_kv_type(g.get(), id) == GGUF_TYPE_STRING) {
                         ws_arch = gguf_get_val_str(g.get(), id);

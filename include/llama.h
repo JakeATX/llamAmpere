@@ -382,6 +382,9 @@ extern "C" {
         // Optional donor for identical output/embedding tensors; storage remains alive with the borrower.
         const struct llama_model * tensor_borrow_from;
 
+        // Optional directory for retaining prepared host safetensors across launches (Linux only).
+        const char * repack_cache;
+
         // Keep the booleans together to avoid misalignment during copy-by-value.
         bool vocab_only;      // only load the vocabulary, no weights
         bool check_tensors;   // validate model tensor data
@@ -647,12 +650,16 @@ extern "C" {
                                    void * set_tensor_data_ud, // userdata for function
               struct llama_model_params   params);
 
-    // Load a model from a file
+    // Load a model from a file (GGUF or native safetensors model directory)
     // If the file is split into multiple parts, the file name must follow this pattern: <name>-%05d-of-%05d.gguf
     // If the split file name does not follow this pattern, use llama_model_load_from_splits
     LLAMA_API struct llama_model * llama_model_load_from_file(
                              const char * path_model,
               struct llama_model_params   params);
+
+    // Load only GGUF metadata (supports both GGUF files and native safetensors directories)
+    LLAMA_API struct gguf_context * llama_model_load_metadata(
+                             const char * path);
 
     // Load a model from an open FILE pointer
     // The GGUF is read from the current position, so it can be embedded in a larger file

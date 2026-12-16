@@ -3243,7 +3243,23 @@ ggml_tensor * llm_graph_context::build_lora_mm(
     ggml_tensor * res = nullptr;
 
     const llama_model::exl3_side * exl3 = model_ref ? model_ref->exl3_side_of(w) : nullptr;
-    if (exl3) {
+    if (ggml_type_is_exl3_nt(w->type)) {
+        // Native safetensors EXL3 (n-tile-major): svh (F16 [N] or [N, planes]) -> src[2], suh (F16 [K] or [K, planes]) -> src[3].
+        ggml_tensor * svh = model.w_scales.get(w);
+        ggml_tensor * suh = model.w_scales.get_input(w);
+        if (w_s != nullptr && svh == nullptr) {
+            svh = w_s;
+        }
+        GGML_ASSERT(svh != nullptr && svh->type == GGML_TYPE_F16 && ggml_nelements(svh) == w->ne[1] * w->ne[2]);
+        GGML_ASSERT(suh != nullptr && suh->type == GGML_TYPE_F16 && ggml_nelements(suh) == w->ne[0] * w->ne[2]);
+        if (!ggml_is_contiguous(cur_mm)) {
+            cur_mm = ggml_cont(ctx0, cur_mm);
+        }
+        res = ggml_mul_mat(ctx0, w, cur_mm);
+        res->src[2] = svh;
+        res->src[3] = suh;
+        w_s = nullptr; // consumed inside the EXL3 matmul kernel
+    } else if (exl3) {
         // y = svh * H128( W_trellis . H128( suh * x ) )   (exllamav3 exl3.py forward, Hadamard block 128)
         // fused form: the mul_mat node carries suh/svh as src[2]/src[3] and the backend applies the scales and
         // the 128-block Hadamards itself (ggml-cuda exl3.cu, ggml-cpu mul_mat_exl3). LLAMA_EXL3_GLUE_GRAPH=1
@@ -3399,10 +3415,39 @@ ggml_tensor * llm_graph_context::build_lora_mm_id(
         GGML_ASSERT(wp != nullptr);
         w_mm = wp;
     }
-    ggml_tensor * res = slots == nullptr ?
-        ggml_mul_mat_id(ctx0, w_mm, cur_mm, ids) :
-        ggml_mul_mat_id(ctx0, !cached ? w_mm : moe_stream_il >= 0 ? moe_stream->get_experts(w, moe_stream_il) : moe_cache->get_experts(w), cur_mm, slots);
-    if (moe_route_skip && !ggml_exl3_bits(w->type) && ggml_nelements(moe_route_skip) == res->ne[1]*res->ne[2]) {
+    ggml_tensor * res = nullptr;
+    if (ggml_type_is_exl3_mixed(w->type)) {
+        ggml_tensor * svh = model.w_scales.get(w);
+        ggml_tensor * suh = model.w_scales.get_input(w);
+        GGML_ASSERT(svh != nullptr && svh->type == GGML_TYPE_F16 && svh->ne[2] == 1 && svh->ne[3] == 1);
+        GGML_ASSERT(suh != nullptr && suh->type == GGML_TYPE_F16 && suh->ne[1] == svh->ne[1] && suh->ne[2] == 1);
+        GGML_ASSERT(cur_mm->ne[0] == suh->ne[0] && ids->type == GGML_TYPE_I32);
+        GGML_ASSERT(ids->ne[1] == cur_mm->ne[2] && ids->ne[0] % cur_mm->ne[1] == 0);
+        res = ggml_new_tensor_3d(ctx0, GGML_TYPE_F32, svh->ne[0], ids->ne[0], cur_mm->ne[2]);
+        res->op     = GGML_OP_MUL_MAT_ID;
+        res->src[0] = w_mm;
+        res->src[1] = cur_mm;
+        res->src[2] = ids;
+        res->src[3] = svh;
+        res->src[4] = suh;
+        w_s  = nullptr;
+        a_ws = nullptr;
+    } else {
+        res = slots == nullptr ?
+            ggml_mul_mat_id(ctx0, w_mm, cur_mm, ids) :
+            ggml_mul_mat_id(ctx0, !cached ? w_mm : moe_stream_il >= 0 ? moe_stream->get_experts(w, moe_stream_il) : moe_cache->get_experts(w), cur_mm, slots);
+        if (ggml_type_is_exl3_nt(w->type)) {
+            ggml_tensor * svh = model.w_scales.get(w);
+            ggml_tensor * suh = model.w_scales.get_input(w);
+            GGML_ASSERT(svh != nullptr && svh->type == GGML_TYPE_F16 && svh->ne[0] == w->ne[1] && svh->ne[1] == w->ne[2]);
+            GGML_ASSERT(suh != nullptr && suh->type == GGML_TYPE_F16 && suh->ne[0] == w->ne[0] && suh->ne[1] == w->ne[2]);
+            res->src[3] = svh;
+            res->src[4] = suh;
+            w_s  = nullptr;
+            a_ws = nullptr;
+        }
+    }
+    if (moe_route_skip && !ggml_exl3_bits(w->type) && !ggml_type_is_exl3_nt(w->type) && ggml_nelements(moe_route_skip) == res->ne[1]*res->ne[2]) {
         res->src[3] = moe_route_skip; // a backend that ignores it computes those routes (their weight is zero)
     }
 

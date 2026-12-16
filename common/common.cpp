@@ -1333,12 +1333,7 @@ common_decision_type common_get_decision_type(const struct llama_model * model) 
 common_gguf_info common_get_gguf_info(const std::string & fname) {
     common_gguf_info info;
 
-    struct gguf_init_params gguf_params = {
-        /* .no_alloc = */ true,
-        /* .ctx      = */ nullptr,
-    };
-
-    gguf_context_ptr gguf_ctx(gguf_init_from_file(fname.c_str(), gguf_params));
+    gguf_context_ptr gguf_ctx(llama_model_load_metadata(fname.c_str()));
     if (!gguf_ctx) {
         return info; // missing or unreadable file
     }
@@ -4109,7 +4104,8 @@ struct llama_model_params common_model_params_to_llama(common_params & params) {
     mparams.main_gpu        = params.main_gpu;
     mparams.split_mode      = params.split_mode;
     mparams.load_mode       = params.load_mode;
-    mparams.lazy_mode = params.lazy_mode;
+    mparams.lazy_mode       = params.lazy_mode;
+    mparams.repack_cache    = params.repack_cache.empty() ? nullptr : params.repack_cache.c_str();
     mparams.tensor_split    = params.tensor_split;
     mparams.check_tensors   = params.check_tensors;
     mparams.use_extra_bufts = !params.no_extra_bufts;

@@ -140,12 +140,7 @@ static bool common_speculative_read_arch_nextn(
         std::string & arch,
         uint32_t & n_nextn,
         spec_target_meta_info * out_info = nullptr) {
-    const struct gguf_init_params gguf_params = {
-        /* .no_alloc = */ true,
-        /* .ctx      = */ nullptr,
-    };
-
-    gguf_context_ptr ctx(gguf_init_from_file(path.c_str(), gguf_params));
+    gguf_context_ptr ctx(llama_model_load_metadata(path.c_str()));
     if (!ctx) {
         return false;
     }
@@ -171,6 +166,12 @@ static bool common_speculative_read_arch_nextn(
         return true;
     }
 
+    // Synthetic metadata-only contexts (e.g. native safetensors directories) do not populate GGUF tensor tables;
+    // their importer already verifies MTP tensor presence before setting nextn_predict_layers.
+    if (gguf_get_n_tensors(ctx.get()) == 0) {
+        return true;
+    }
+
     // the MTP blocks are the last ones: look for the eh_proj of the last block, in every split
     const uint32_t n_block = spec_gguf_get_uint(ctx.get(), arch + ".block_count");
     const std::string name = "blk." + std::to_string(n_block > 0 ? n_block - 1 : 0) + ".nextn.eh_proj.weight";
@@ -179,6 +180,7 @@ static bool common_speculative_read_arch_nextn(
 
     const uint32_t n_split = spec_gguf_get_uint(ctx.get(), "split.count");
     if (!found && n_split > 1) {
+        gguf_init_params gguf_params = { /*.no_alloc =*/ true, /*.ctx =*/ nullptr };
         std::vector<char> prefix(path.size() + 64);
         if (llama_split_prefix(prefix.data(), prefix.size(), path.c_str(), 0, (int32_t) n_split) > 0) {
             std::vector<char> split_path(path.size() + 64);
@@ -229,8 +231,7 @@ void common_speculative_apply_dspark_default(common_params & params) {
     const char * ea = getenv("LLAMA_DSPARK_ADAPT");
     const bool   adapt = ea && atoi(ea) != 0;
     if (!spec.draft.mparams.path.empty()) {
-        const struct gguf_init_params gp = { /* .no_alloc = */ true, /* .ctx = */ nullptr };
-        gguf_context_ptr ctx(gguf_init_from_file(spec.draft.mparams.path.c_str(), gp));
+        gguf_context_ptr ctx(llama_model_load_metadata(spec.draft.mparams.path.c_str()));
         if (ctx && gguf_find_key(ctx.get(), "dflash.dspark.markov_rank") < 0) {
             return;
         }
@@ -533,11 +534,7 @@ static bool spec_is_valid_dflash2_gguf(
         const std::string & path,
         int32_t * out_block_size,
         const spec_target_meta_info * target_info = nullptr) {
-    const struct gguf_init_params gp = {
-        /* .no_alloc = */ true,
-        /* .ctx      = */ nullptr,
-    };
-    gguf_context_ptr ctx(gguf_init_from_file(path.c_str(), gp));
+    gguf_context_ptr ctx(llama_model_load_metadata(path.c_str()));
     if (!ctx) {
         return false;
     }

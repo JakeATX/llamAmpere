@@ -6,6 +6,7 @@
 #include "llama-arch.h"
 #include "llama-hparams.h"
 #include "llama-mmap.h"
+#include "llama-model-source.h"
 #include "llama-moe-arena.h"
 #include "llama-d1.h"
 
@@ -164,6 +165,8 @@ struct llama_model_loader {
     struct gguf_context * metadata; // either metadata_ptr.get() or externally set
     llama_model_set_tensor_data_t set_tensor_data;
     void * set_tensor_data_ud;
+    const llama_model_tensor_source * tensor_source = nullptr;
+    int tensor_capacity = 0;
     std::vector<ggml_context_ptr> contexts;
 
     std::string arch_name;
@@ -217,6 +220,7 @@ struct llama_model_loader {
         struct gguf_context * metadata,
         llama_model_set_tensor_data_t set_tensor_data,
         void * set_tensor_data_ud,
+        const llama_model_tensor_source * tensor_source,
         const std::string & fname,
         std::vector<std::string> & splits, // optional, only need if the split does not follow naming scheme
         FILE * file,
@@ -267,6 +271,10 @@ struct llama_model_loader {
     const llama_tensor_weight & require_weight(const char * name) const;
 
     struct ggml_tensor * get_tensor_meta(const char * name) const;
+
+    bool get_tensor_info(const char * name, ggml_type & type, std::array<int64_t, GGML_MAX_DIMS> & ne) const;
+
+    bool has_tensor_exact(const char * name) const;
 
     struct ggml_tensor * require_tensor_meta(const std::string & name) const;
 

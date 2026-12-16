@@ -477,7 +477,12 @@ void llama_model_qwen4exp::load_arch_tensors(llama_model_loader & ml) {
         load_block(il, mtp_flags);
 
         auto & nextn = layers[il].nextn;
-        nextn.eh_proj          = create_tensor(tn(LLM_TENSOR_NEXTN_EH_PROJ,          "weight", il), { 2*n_embd, n_embd }, mtp_flags);
+        nextn.eh_proj          = create_tensor(tn(LLM_TENSOR_NEXTN_EH_PROJ,          "weight", il), { 2*n_embd, n_embd }, mtp_flags | TENSOR_NOT_REQUIRED);
+        nextn.eh_proj_embd     = create_tensor(tn(LLM_TENSOR_NEXTN_EH_PROJ_EMBD,     "weight", il), { n_embd, n_embd },   mtp_flags | TENSOR_NOT_REQUIRED);
+        nextn.eh_proj_hidden   = create_tensor(tn(LLM_TENSOR_NEXTN_EH_PROJ_HIDDEN,   "weight", il), { n_embd, n_embd },   mtp_flags | TENSOR_NOT_REQUIRED);
+        if (ml.load_mtp && !nextn.eh_proj && !(nextn.eh_proj_embd && nextn.eh_proj_hidden)) {
+            throw std::runtime_error("qwen4exp MTP block needs nextn.eh_proj or nextn.eh_proj_embd + nextn.eh_proj_hidden");
+        }
         nextn.enorm            = create_tensor(tn(LLM_TENSOR_NEXTN_ENORM,            "weight", il), { n_embd }, mtp_flags);
         // RMS per hc stream of the trunk residual, so the gammas load as [n_embd, hc] like the mixer norms
         nextn.hnorm            = create_tensor(tn(LLM_TENSOR_NEXTN_HNORM,            "weight", il), { n_embd, hc }, mtp_flags | TENSOR_ALLOW_RESHAPE);
@@ -1805,7 +1810,7 @@ llama_model_qwen4exp::graph::graph(const llm_graph_params & params) :
         const int il_mtp = (int) hparams.n_layer();
         const auto & mtp_layer = model.layers[il_mtp];
         ggml_tensor * tok_embd_w = mtp_layer.nextn.embed_tokens ? mtp_layer.nextn.embed_tokens : model.tok_embd;
-        GGML_ASSERT(tok_embd_w && mtp_layer.nextn.eh_proj && mtp_layer.nextn.enorm && mtp_layer.nextn.hnorm);
+        GGML_ASSERT(tok_embd_w && (mtp_layer.nextn.eh_proj || (mtp_layer.nextn.eh_proj_embd && mtp_layer.nextn.eh_proj_hidden)) && mtp_layer.nextn.enorm && mtp_layer.nextn.hnorm);
 
         ggml_tensor * h_tgt = ggml_reshape_2d(ctx0, res_hc, n_embd*hc, n_tokens);
         ggml_tensor * h_mtp = n_tokens == 1
@@ -1829,36 +1834,49 @@ llama_model_qwen4exp::graph::graph(const llm_graph_params & params) :
             const char * e = std::getenv("LLAMA_QWEN4_MTP_COMB_FUSED");
             return e == nullptr || std::strcmp(e, "0") != 0;
         }();
-        ggml_tensor * eh_input = nullptr;
-        const bool can_fuse = qwen4_mtp_comb_fused &&
-            mtp_tok->type == GGML_TYPE_F32 && h_mtp->type == GGML_TYPE_F32 &&
-            ggml_is_contiguous(mtp_tok) && ggml_is_contiguous(h_mtp) &&
-            (mtp_layer.nextn.enorm->type == GGML_TYPE_F32 || mtp_layer.nextn.enorm->type == GGML_TYPE_F16 || mtp_layer.nextn.enorm->type == GGML_TYPE_BF16) &&
-            (mtp_layer.nextn.hnorm->type == GGML_TYPE_F32 || mtp_layer.nextn.hnorm->type == GGML_TYPE_F16 || mtp_layer.nextn.hnorm->type == GGML_TYPE_BF16) &&
-            ggml_is_contiguous(mtp_layer.nextn.enorm) && ggml_is_contiguous(mtp_layer.nextn.hnorm);
-        if (can_fuse) {
-            eh_input = ggml_qwen4_mtp_comb(ctx0, mtp_tok, h_mtp, mtp_layer.nextn.enorm, mtp_layer.nextn.hnorm,
-                    nullptr, hparams.f_norm_rms_eps, (int32_t) hc);
-        } else {
+        ggml_tensor * mtp_hc = nullptr;
+        if (!mtp_layer.nextn.eh_proj) {
             ggml_tensor * hn = build_norm(ggml_reshape_3d(ctx0, h_mtp, n_embd, hc, n_tokens),
                     mtp_layer.nextn.hnorm, nullptr, LLM_NORM_RMS, il_mtp);
             ggml_tensor * en = build_norm(mtp_tok, mtp_layer.nextn.enorm, nullptr, LLM_NORM_RMS, il_mtp);
             en = ggml_repeat_4d(ctx0, ggml_reshape_3d(ctx0, en, n_embd, 1, n_tokens), n_embd, hc, n_tokens, 1);
-            eh_input = ggml_concat(ctx0, en, hn, 0);
-        }
+            ggml_tensor * e2 = ggml_reshape_2d(ctx0, ggml_cont(ctx0, en), n_embd, hc*n_tokens);
+            ggml_tensor * h2 = ggml_reshape_2d(ctx0, ggml_cont(ctx0, hn), n_embd, hc*n_tokens);
+            mtp_hc = ggml_reshape_3d(ctx0, ggml_add(ctx0,
+                    build_lora_mm(mtp_layer.nextn.eh_proj_embd, e2),
+                    build_lora_mm(mtp_layer.nextn.eh_proj_hidden, h2)), n_embd, hc, n_tokens);
+        } else {
+            ggml_tensor * eh_input = nullptr;
+            const bool can_fuse = qwen4_mtp_comb_fused &&
+                mtp_tok->type == GGML_TYPE_F32 && h_mtp->type == GGML_TYPE_F32 &&
+                ggml_is_contiguous(mtp_tok) && ggml_is_contiguous(h_mtp) &&
+                (mtp_layer.nextn.enorm->type == GGML_TYPE_F32 || mtp_layer.nextn.enorm->type == GGML_TYPE_F16 || mtp_layer.nextn.enorm->type == GGML_TYPE_BF16) &&
+                (mtp_layer.nextn.hnorm->type == GGML_TYPE_F32 || mtp_layer.nextn.hnorm->type == GGML_TYPE_F16 || mtp_layer.nextn.hnorm->type == GGML_TYPE_BF16) &&
+                ggml_is_contiguous(mtp_layer.nextn.enorm) && ggml_is_contiguous(mtp_layer.nextn.hnorm);
+            if (can_fuse) {
+                eh_input = ggml_qwen4_mtp_comb(ctx0, mtp_tok, h_mtp, mtp_layer.nextn.enorm, mtp_layer.nextn.hnorm,
+                        nullptr, hparams.f_norm_rms_eps, (int32_t) hc);
+            } else {
+                ggml_tensor * hn = build_norm(ggml_reshape_3d(ctx0, h_mtp, n_embd, hc, n_tokens),
+                        mtp_layer.nextn.hnorm, nullptr, LLM_NORM_RMS, il_mtp);
+                ggml_tensor * en = build_norm(mtp_tok, mtp_layer.nextn.enorm, nullptr, LLM_NORM_RMS, il_mtp);
+                en = ggml_repeat_4d(ctx0, ggml_reshape_3d(ctx0, en, n_embd, 1, n_tokens), n_embd, hc, n_tokens, 1);
+                eh_input = ggml_concat(ctx0, en, hn, 0);
+            }
 
-        // Match graph_mtp semantics: batch [2*n_embd, hc, T] -> [2*n_embd, hc*T] only when LLAMA_MTP_EH_BATCH=1
-        static const bool batch_eh = [] {
-            const char * value = std::getenv("LLAMA_MTP_EH_BATCH");
-            return value != nullptr && std::strcmp(value, "1") == 0;
-        }();
-        const bool eh_batched = (batch_eh || mtp_layer.nextn.eh_proj->type == GGML_TYPE_Q8_0) && n_tokens > 1 && ggml_is_contiguous(eh_input);
-        if (eh_batched) {
-            eh_input = ggml_reshape_2d(ctx0, eh_input, 2*n_embd, hc*n_tokens);
-        }
-        ggml_tensor * mtp_hc = build_lora_mm(mtp_layer.nextn.eh_proj, eh_input, mtp_layer.nextn.eh_proj_s);
-        if (eh_batched) {
-            mtp_hc = ggml_reshape_3d(ctx0, mtp_hc, n_embd, hc, n_tokens);
+            // Match graph_mtp semantics: batch [2*n_embd, hc, T] -> [2*n_embd, hc*T] only when LLAMA_MTP_EH_BATCH=1
+            static const bool batch_eh = [] {
+                const char * value = std::getenv("LLAMA_MTP_EH_BATCH");
+                return value != nullptr && std::strcmp(value, "1") == 0;
+            }();
+            const bool eh_batched = (batch_eh || mtp_layer.nextn.eh_proj->type == GGML_TYPE_Q8_0) && n_tokens > 1 && ggml_is_contiguous(eh_input);
+            if (eh_batched) {
+                eh_input = ggml_reshape_2d(ctx0, eh_input, 2*n_embd, hc*n_tokens);
+            }
+            mtp_hc = build_lora_mm(mtp_layer.nextn.eh_proj, eh_input, mtp_layer.nextn.eh_proj_s);
+            if (eh_batched) {
+                mtp_hc = ggml_reshape_3d(ctx0, mtp_hc, n_embd, hc, n_tokens);
+            }
         }
         cb(mtp_hc, "mtp_eh_proj", il_mtp);
 
@@ -2445,6 +2463,18 @@ llama_model_qwen4exp::graph_mtp::graph_mtp(const llm_graph_params & params) :
         }
 
         auto build_proj = [&](ggml_tensor * token, ggml_tensor * hidden, int64_t width) {
+            if (!layer.nextn.eh_proj) {
+                ggml_tensor * hn = build_norm(ggml_reshape_3d(ctx0, hidden, n_embd, hc, width),
+                        layer.nextn.hnorm, nullptr, LLM_NORM_RMS, il);
+                ggml_tensor * en = build_norm(token, layer.nextn.enorm, nullptr, LLM_NORM_RMS, il);
+                en = ggml_repeat_4d(ctx0, ggml_reshape_3d(ctx0, en, n_embd, 1, width), n_embd, hc, width, 1);
+                ggml_tensor * e2 = ggml_reshape_2d(ctx0, ggml_cont(ctx0, en), n_embd, hc*width);
+                ggml_tensor * h2 = ggml_reshape_2d(ctx0, ggml_cont(ctx0, hn), n_embd, hc*width);
+                ggml_tensor * out = ggml_add(ctx0,
+                        build_lora_mm(layer.nextn.eh_proj_embd, e2),
+                        build_lora_mm(layer.nextn.eh_proj_hidden, h2));
+                return ggml_reshape_3d(ctx0, out, n_embd, hc, width);
+            }
             ggml_tensor * eh_in = build_eh_input(token, hidden, width);
             const bool flat_eh = (cparams.mtp_chain_merge || layer.nextn.eh_proj->type == GGML_TYPE_Q8_0) && width > 1 && ggml_is_contiguous(eh_in);
             if (flat_eh) {
@@ -2728,27 +2758,42 @@ llama_model_qwen4exp::graph_mtp::graph_mtp(const llm_graph_params & params) :
         return;
     }
 
-    ggml_tensor * eh_input = build_eh_input(tok_embd, h, n_tokens);
-    // The original [2*n_embd, hc, n_tokens] shape dispatches a separate
-    // hc-column projection per token. Flattening the contiguous token/HC
-    // columns lets prompt catch-up reuse the same weights in a large GEMM.
-    // LLAMA_MTP_EH_BATCH=1 (kv_only catch-up) is still opt-in; a Q8_0 eh_proj always takes the flat 2D form (the planar Q8P kernel aborts on the 3D shape).
-    static const bool batch_eh = [] {
-        const char * value = std::getenv("LLAMA_MTP_EH_BATCH");
-        return value != nullptr && std::strcmp(value, "1") == 0;
-    }();
-    const bool eh_batched = ((batch_eh && kv_only) || layer.nextn.eh_proj->type == GGML_TYPE_Q8_0) && n_tokens > 1 && ggml_is_contiguous(eh_input);
-    if (eh_batched) {
-        GGML_ASSERT(ggml_is_contiguous(eh_input));
-        eh_input = ggml_reshape_2d(ctx0, eh_input, 2*n_embd, hc*n_tokens);
-        static std::atomic_flag noted = ATOMIC_FLAG_INIT;
-        if (!noted.test_and_set()) {
-            LLAMA_LOG_INFO("%s: MTP catch-up EH projection batches HC/token columns (LLAMA_MTP_EH_BATCH=1 or a Q8_0 eh_proj)\n", __func__);
+    ggml_tensor * res_hc = nullptr;
+    if (!layer.nextn.eh_proj) {
+        ggml_tensor * hn = build_norm(ggml_reshape_3d(ctx0, h, n_embd, hc, n_tokens),
+                layer.nextn.hnorm, nullptr, LLM_NORM_RMS, il);
+        cb(hn, "mtp_hnorm", il);
+        ggml_tensor * en = build_norm(tok_embd, layer.nextn.enorm, nullptr, LLM_NORM_RMS, il);
+        en = ggml_repeat_4d(ctx0, ggml_reshape_3d(ctx0, en, n_embd, 1, n_tokens), n_embd, hc, n_tokens, 1);
+        cb(en, "mtp_enorm", il);
+        ggml_tensor * e2 = ggml_reshape_2d(ctx0, ggml_cont(ctx0, en), n_embd, hc*n_tokens);
+        ggml_tensor * h2 = ggml_reshape_2d(ctx0, ggml_cont(ctx0, hn), n_embd, hc*n_tokens);
+        res_hc = ggml_reshape_3d(ctx0, ggml_add(ctx0,
+                build_lora_mm(layer.nextn.eh_proj_embd, e2),
+                build_lora_mm(layer.nextn.eh_proj_hidden, h2)), n_embd, hc, n_tokens);
+    } else {
+        ggml_tensor * eh_input = build_eh_input(tok_embd, h, n_tokens);
+        // The original [2*n_embd, hc, n_tokens] shape dispatches a separate
+        // hc-column projection per token. Flattening the contiguous token/HC
+        // columns lets prompt catch-up reuse the same weights in a large GEMM.
+        // LLAMA_MTP_EH_BATCH=1 (kv_only catch-up) is still opt-in; a Q8_0 eh_proj always takes the flat 2D form (the planar Q8P kernel aborts on the 3D shape).
+        static const bool batch_eh = [] {
+            const char * value = std::getenv("LLAMA_MTP_EH_BATCH");
+            return value != nullptr && std::strcmp(value, "1") == 0;
+        }();
+        const bool eh_batched = ((batch_eh && kv_only) || layer.nextn.eh_proj->type == GGML_TYPE_Q8_0) && n_tokens > 1 && ggml_is_contiguous(eh_input);
+        if (eh_batched) {
+            GGML_ASSERT(ggml_is_contiguous(eh_input));
+            eh_input = ggml_reshape_2d(ctx0, eh_input, 2*n_embd, hc*n_tokens);
+            static std::atomic_flag noted = ATOMIC_FLAG_INIT;
+            if (!noted.test_and_set()) {
+                LLAMA_LOG_INFO("%s: MTP catch-up EH projection batches HC/token columns (LLAMA_MTP_EH_BATCH=1 or a Q8_0 eh_proj)\n", __func__);
+            }
         }
-    }
-    ggml_tensor * res_hc = build_lora_mm(layer.nextn.eh_proj, eh_input, layer.nextn.eh_proj_s);
-    if (eh_batched) {
-        res_hc = ggml_reshape_3d(ctx0, res_hc, n_embd, hc, n_tokens);
+        res_hc = build_lora_mm(layer.nextn.eh_proj, eh_input, layer.nextn.eh_proj_s);
+        if (eh_batched) {
+            res_hc = ggml_reshape_3d(ctx0, res_hc, n_embd, hc, n_tokens);
+        }
     }
     cb(res_hc, "mtp_eh_proj", il);
 

@@ -4171,6 +4171,16 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         }
     ).set_env("LLAMA_ARG_LAZY_MODE"));
     add_opt(common_arg(
+        {"--repack-cache"}, "DIR",
+        "persist prepared host safetensors weights in a dedicated directory outside the model (Linux only; opt-in, may use tens of GiB)",
+        [](common_params & params, const std::string & value) {
+            if (value.empty()) {
+                throw std::invalid_argument("repack cache directory must not be empty");
+            }
+            params.repack_cache = value;
+        }
+    ));
+    add_opt(common_arg(
         {"--numa"}, "TYPE",
         "attempt optimizations that help on some NUMA systems\n"
         "- distribute: spread execution evenly over all nodes\n"
