@@ -481,12 +481,18 @@ bool ggml_cuda_gdng_fast_try(
             default: gdng_fast::launch_f4<1, 4, 4, 4>(stream, wa_ptr, wb_ptr, y_f32, dt_ptr, a_ptr, gate_dst, beta_dst, nb, stride_row_alpha, stride_row_beta, stride_col_y4, (int) nrows, T); break;
         }
     } else {
-        // mode == 1: R=2, NWARPS=4, TB=2..4 (2x y_f32 reuse + float4 loads, 0 spills)
-        switch (T) {
-            case 1:  gdng_fast::launch_f4<2, 4, 1, 6>(stream, wa_ptr, wb_ptr, y_f32, dt_ptr, a_ptr, gate_dst, beta_dst, nb, stride_row_alpha, stride_row_beta, stride_col_y4, (int) nrows, T); break;
-            case 2:  gdng_fast::launch_f4<2, 4, 2, 6>(stream, wa_ptr, wb_ptr, y_f32, dt_ptr, a_ptr, gate_dst, beta_dst, nb, stride_row_alpha, stride_row_beta, stride_col_y4, (int) nrows, T); break;
-            case 3:  gdng_fast::launch_f4<2, 4, 3, 4>(stream, wa_ptr, wb_ptr, y_f32, dt_ptr, a_ptr, gate_dst, beta_dst, nb, stride_row_alpha, stride_row_beta, stride_col_y4, (int) nrows, T); break;
-            default: gdng_fast::launch_f4<2, 4, 4, 4>(stream, wa_ptr, wb_ptr, y_f32, dt_ptr, a_ptr, gate_dst, beta_dst, nb, stride_row_alpha, stride_row_beta, stride_col_y4, (int) nrows, T); break;
+        // mode == 1 (auto default): measured Ampere sm_86 winner at every token width T=1..32
+        //   T <= 8 : R=2, NWARPS=8, TB=min(T,4)  (-10% at T=1, -19% at T=4, -27% at T=6, -33% at T=8)
+        //   T >  8 : R=4, NWARPS=8, TB=2         (-39% at T=16, -40% at T=24 vs merged, plus avoids 240+ unfused launches)
+        if (T <= 8) {
+            switch (T) {
+                case 1:  gdng_fast::launch_f4<2, 8, 1, 3>(stream, wa_ptr, wb_ptr, y_f32, dt_ptr, a_ptr, gate_dst, beta_dst, nb, stride_row_alpha, stride_row_beta, stride_col_y4, (int) nrows, T); break;
+                case 2:  gdng_fast::launch_f4<2, 8, 2, 3>(stream, wa_ptr, wb_ptr, y_f32, dt_ptr, a_ptr, gate_dst, beta_dst, nb, stride_row_alpha, stride_row_beta, stride_col_y4, (int) nrows, T); break;
+                case 3:  gdng_fast::launch_f4<2, 8, 3, 2>(stream, wa_ptr, wb_ptr, y_f32, dt_ptr, a_ptr, gate_dst, beta_dst, nb, stride_row_alpha, stride_row_beta, stride_col_y4, (int) nrows, T); break;
+                default: gdng_fast::launch_f4<2, 8, 4, 2>(stream, wa_ptr, wb_ptr, y_f32, dt_ptr, a_ptr, gate_dst, beta_dst, nb, stride_row_alpha, stride_row_beta, stride_col_y4, (int) nrows, T); break;
+            }
+        } else {
+            gdng_fast::launch_f4<4, 8, 2, 2>(stream, wa_ptr, wb_ptr, y_f32, dt_ptr, a_ptr, gate_dst, beta_dst, nb, stride_row_alpha, stride_row_beta, stride_col_y4, (int) nrows, T);
         }
     }
     CUDA_CHECK(cudaGetLastError());
