@@ -314,6 +314,12 @@ def collect(arm, base, args):
             rows[k] += int(pit.get("rows", {}).get(k, 0))
         n_tok += pit["n"]
         n_req += 1
+        # stop early when the arm is not producing values: without this an arm with ok == 0 never fills u and loops forever.
+        # The check after the loop then marks the arm invalid with the per-status counts.
+        if n_req >= 10 and n_tok and (n_tok - counts.get("ok", 0)) / n_tok > args.max_nonok:
+            print("  %s: stopping after %d requests: %d of %d tokens have no usable value (above --max-nonok)" % (
+                arm, n_req, n_tok - counts.get("ok", 0), n_tok), file=sys.stderr)
+            break
         if n_req % 10 == 0:
             print("  %s: %d requests, %d generated tokens, %d usable u values (%.0f s)" % (
                 arm, n_req, n_tok, len(u), time.time() - t0), file=sys.stderr)

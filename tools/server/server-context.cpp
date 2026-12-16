@@ -7896,7 +7896,10 @@ private:
         std::string why;
         bool ok;
         int32_t path;
-        if (const llama_token * cand = llama_get_sampled_candidates_ith(slot.ctx_tgt, row)) {
+        // llama_get_sampled_candidates_ith never returns null (it falls back to the full-vocab id list), so the row kind is
+        // decided by the candidate count: > 0 only when the backend really produced a top-K candidate row for this position
+        if (llama_get_sampled_candidates_count_ith(slot.ctx_tgt, row) > 0) {
+            const llama_token * cand = llama_get_sampled_candidates_ith(slot.ctx_tgt, row);
             // GPU top-K candidate row: ids + logits as the card returned them; the chain is replayed from the production split point
             const float * sl = llama_get_sampled_logits_ith(slot.ctx_tgt, row);
             const int32_t n = (int32_t) llama_get_sampled_logits_count_ith(slot.ctx_tgt, row);
