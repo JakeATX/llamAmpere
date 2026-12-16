@@ -620,7 +620,7 @@ std::string common_decensor_model_family(
         }
     }
     if (slug.empty() && !model_path.empty()) {
-        std::string cand = strip_quant_suffixes(slugify(std::filesystem::path(model_path).stem().string()));
+        std::string cand = strip_quant_suffixes(slugify(decensor_u8str(decensor_u8path(model_path).stem())));
         if (!cand.empty()) {
             slug = std::move(cand);
         }
@@ -870,10 +870,10 @@ bool common_decensor_apply(
         if (load_and_attach_gguf(ctx, local_hf_str, n_layer, n_embd, il_start, il_end, dparams.strength, &n_dir)) {
             const double sec = std::chrono::duration<double>(std::chrono::steady_clock::now() - t_start).count();
             LOG_INF("decensor: applied HF map %s (n_dir=%d, strength=%.2f) in %.3fs\n",
-                    local_hf.string().c_str(), n_dir, dparams.strength, sec);
+                    local_hf_str.c_str(), n_dir, dparams.strength, sec);
             return true;
         }
-        LOG_ERR("decensor: pulled map %s did not match model dimensions (n_embd=%d)\n", local_hf.string().c_str(), n_embd);
+        LOG_ERR("decensor: pulled map %s did not match model dimensions (n_embd=%d)\n", local_hf_str.c_str(), n_embd);
         return false;
     }
 
@@ -1225,12 +1225,12 @@ bool common_decensor_apply(
         const std::filesystem::path tmp_path = decensor_u8path(decensor_u8str(hash_cache_path) + ".tmp." + std::to_string(stamp));
         if (write_decensor_gguf(decensor_u8str(tmp_path), family, arch_str, fp, modes_csv, n_layer, n_embd, n_modes, active_layers, layer_bases)) {
             if (!atomic_rename_replace(tmp_path, hash_cache_path)) {
-                LOG_WRN("decensor: failed to move cached map into place at %s\n", hash_cache_path.string().c_str());
+                LOG_WRN("decensor: failed to move cached map into place at %s\n", decensor_u8str(hash_cache_path).c_str());
             }
         } else {
             std::error_code ec2;
             std::filesystem::remove(tmp_path, ec2);
-            LOG_WRN("decensor: failed to write cache file %s (continuing in-memory)\n", hash_cache_path.string().c_str());
+            LOG_WRN("decensor: failed to write cache file %s (continuing in-memory)\n", decensor_u8str(hash_cache_path).c_str());
         }
     } else {
         LOG_WRN("decensor: failed to create cache dir %s (continuing in-memory)\n", cache_dir.c_str());
