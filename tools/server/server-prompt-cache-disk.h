@@ -264,8 +264,16 @@ struct server_prompt_disk_async {
         uint64_t queue_bytes = 4ull << 30;      // pending spill bytes the queue may hold
         uint64_t single_max  = 0;               // an empty queue still takes ONE entry up to this (the server: --cache-ram); 0 = strict cap
         bool     queue_explicit = false;        // LLAMA_CACHE_DISK_ASYNC_QUEUE_MIB was set: the server does not shrink it to cache-ram / 4
+        // LLAMA_CACHE_DISK_ASYNC_FULL (T20-SAVEQ): what a save does when the queue is full. false = the older rule (write it
+        // synchronously). true = (1) a queued save that the new one supersedes (its prompt is a prefix) leaves the queue,
+        // (2) a queue still below its cap takes one more entry over it (at most single_max bytes more), (3) only then the
+        // synchronous write. drop_when_full: (3) skips the disk copy instead (counted and logged; that prompt is a full
+        // miss if it comes back).
+        bool     noblock        = false;
+        bool     drop_when_full = false;
     };
 
+    // read LLAMA_CACHE_DISK_ASYNC_FULL: unset | 1 | soft = noblock; 0 | off = the older full-queue rule; drop = noblock + drop_when_full.
     // read LLAMA_CACHE_DISK_ASYNC (off | 1 | spill: the same thing; prefetch is not built), _MBPS (spill rate limit, MiB/s,
     // 0 = unlimited), _QUEUE_MIB (pending spill bytes, default min(4096, cache-ram / 4)). false = off. LLAMA_CACHE_DISK_TIMING sets timing.
     static bool config_from_env(config & c);
@@ -274,6 +282,7 @@ struct server_prompt_disk_async {
         std::vector<uint8_t>                main, drft, spec;
         std::list<common_prompt_checkpoint> checkpoints;
         std::vector<float>                  lora_scales;
+        size_t                              ram_budget = SIZE_MAX; // the budget the save was admitted with (a queued save pulled out and re-queued keeps it)
     };
 
     explicit server_prompt_disk_async(server_prompt_disk_tier & tier, const config & cfg);
@@ -286,6 +295,8 @@ struct server_prompt_disk_async {
 
     // tests only: called on the writer thread before a queued write starts (a replay holds the write until its own clock says it is done)
     std::function<void(const server_prompt_disk_tier::write_plan &)> before_write;
+    // tests only: called (owner thread) before a synchronous fallback write (a test makes the disk slow with it)
+    std::function<void()> before_sync_write;
     // tests only: called (owner thread) with the id of the queued write a load is about to wait for
     std::function<void(uint64_t)> on_wait_pending;
 
@@ -324,6 +335,7 @@ struct server_prompt_disk_async {
 
     // counters (owner thread, for logs and tests)
     uint64_t n_spill_async = 0, n_spill_sync_fallback = 0, n_spill_dup = 0, n_spill_failed = 0, n_spill_waited = 0;
+    uint64_t n_spill_coalesced = 0, bytes_spill_coalesced = 0, n_spill_dropped = 0, bytes_spill_dropped = 0;
     uint64_t bytes_spill_async = 0;
     int64_t  us_spill_main = 0;   // owner-thread time spent in spill() (prepare + queueing, or the synchronous fallback)
     int64_t  us_spill_write = 0;  // writer-thread time of finished jobs
@@ -341,6 +353,7 @@ private:
     std::atomic<int> sync_reads{0};
 
     void commit(writer_t::result & r);
+    bool spill_impl(llama_tokens && tokens, int32_t loop_passes, spill_payload && p, size_t ram_budget, bool allow_coalesce);
 };
 
 template <class Tokens>

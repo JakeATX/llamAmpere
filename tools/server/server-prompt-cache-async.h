@@ -134,10 +134,13 @@ public:
         if (stopping) {
             return false;
         }
-        const bool over_cap = pending_bytes_locked() + bytes > cap_bytes;
-        if (over_cap && (!jobs.empty() || bytes > single_max)) {
+        bool overshoot = false;
+        if (!accepts_locked(pending_bytes_locked(), !jobs.empty(), bytes, &overshoot)) {
             n_rejected++;
             return false;
+        }
+        if (overshoot) {
+            n_overshoot_++;
         }
         if (!thread.joinable()) {
             thread = std::thread([this]() { loop(); });
@@ -153,6 +156,70 @@ public:
         jobs.push_back(std::move(j));
         cv_work.notify_one();
         return true;
+    }
+
+    // Soft cap (install before the first submit; off = the strict rule above, exactly as before). On: a non-empty queue
+    // that is still below its cap accepts one more job that crosses it, if the job is at most min(single_max, cap) bytes. The
+    // queue then holds less than cap + min(single_max, cap) bytes, and a full queue is reached later: a save that would have waited for
+    // the writer goes in.
+    void set_soft_overshoot(bool on) { soft_overshoot = on; }
+
+    // would a job of `bytes` be accepted right now? (the answer can change before the submit; submit() decides)
+    bool would_accept(uint64_t bytes) const {
+        std::lock_guard<std::mutex> lock(mu);
+        return !stopping && accepts_locked(pending_bytes_locked(), !jobs.empty(), bytes, nullptr);
+    }
+
+    struct pulled_job {
+        uint64_t id = 0;
+        Meta     meta;
+        Payload  payload;
+        uint64_t bytes = 0;
+    };
+
+    // Take queued jobs that have NOT started out of the queue (the one being written stays), when removing them makes room
+    // for a new job of `new_bytes` (would_accept turns true). pred(meta) picks the candidates. Nothing is removed
+    // otherwise. The jobs come back with their payload, so the caller can drop or re-queue them: nothing is lost here.
+    template <class Pred> std::vector<pulled_job> extract_if_room(Pred && pred, uint64_t new_bytes) {
+        std::vector<pulled_job> out;
+        std::lock_guard<std::mutex> lock(mu);
+        if (stopping) {
+            return out;
+        }
+        uint64_t freed = 0;
+        size_t   n_cand = 0;
+        auto first = jobs.begin();
+        if (running && first != jobs.end()) {
+            ++first; // the running job keeps its place
+        }
+        for (auto it = first; it != jobs.end(); ++it) {
+            if (pred(it->meta)) {
+                freed += it->bytes;
+                n_cand++;
+            }
+        }
+        if (n_cand == 0) {
+            return out;
+        }
+        const uint64_t left = pending_bytes_locked() - freed;
+        if (!accepts_locked(left, jobs.size() > n_cand, new_bytes, nullptr)) {
+            return out;
+        }
+        for (auto it = first; it != jobs.end();) {
+            if (pred(it->meta)) {
+                pulled_job pj;
+                pj.id      = it->id;
+                pj.meta    = std::move(it->meta);
+                pj.payload = std::move(*it->payload);
+                pj.bytes   = it->bytes;
+                out.push_back(std::move(pj));
+                it = jobs.erase(it);
+            } else {
+                ++it;
+            }
+        }
+        cv_done.notify_all();
+        return out;
     }
 
     // finished jobs since the last call (in completion order)
@@ -269,6 +336,7 @@ public:
     // counters
     uint64_t n_submitted() const { std::lock_guard<std::mutex> lock(mu); return next_id; }
     uint64_t n_rejected_full() const { std::lock_guard<std::mutex> lock(mu); return n_rejected; }
+    uint64_t n_overshoot() const { std::lock_guard<std::mutex> lock(mu); return n_overshoot_; }
 
 private:
     struct job {
@@ -284,6 +352,24 @@ private:
             n += j.bytes;
         }
         return n;
+    }
+
+    // the one admission rule: below the cap, or the first job of an empty queue (up to single_max), or (soft cap) one job
+    // that crosses the cap while the queue is still below it
+    bool accepts_locked(uint64_t pending, bool queue_not_empty, uint64_t bytes, bool * overshoot) const {
+        if (pending + bytes <= cap_bytes) {
+            return true;
+        }
+        if (!queue_not_empty && bytes <= single_max) {
+            return true;
+        }
+        if (soft_overshoot && queue_not_empty && pending < cap_bytes && bytes <= std::min(single_max, cap_bytes)) {
+            if (overshoot) {
+                *overshoot = true;
+            }
+            return true;
+        }
+        return false;
     }
 
     bool is_pending_locked(uint64_t id) const {
@@ -361,6 +447,8 @@ private:
     std::thread             thread;
     uint64_t next_id    = 1;
     uint64_t n_rejected = 0;
+    uint64_t n_overshoot_ = 0;
+    bool     soft_overshoot = false;
     bool     running  = false;
     bool     stopping = false;
     bool     drop_all = false;

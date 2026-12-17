@@ -1323,6 +1323,7 @@ server_prompt_disk_async::server_prompt_disk_async(server_prompt_disk_tier & t, 
     }, cfg.queue_bytes, cfg.bytes_per_s, cfg.single_max);
     // reads win the disk: the writer pauses between chunks while a synchronous restore runs
     writer->set_read_busy([this]() { return sync_reads.load() > 0; });
+    writer->set_soft_overshoot(cfg.noblock);
 
     unlinker = std::make_unique<pc_async::background_unlinker>([this](const std::string & f) {
         if (before_unlink) {
@@ -1351,6 +1352,16 @@ bool server_prompt_disk_async::config_from_env(config & c) {
     if ((e = getenv("LLAMA_CACHE_DISK_ASYNC_QUEUE_MIB")) && *e) {
         c.queue_bytes = (uint64_t) std::max(0LL, atoll(e)) << 20;
         c.queue_explicit = true;
+    }
+    c.noblock = true;
+    if ((e = getenv("LLAMA_CACHE_DISK_ASYNC_FULL")) && *e) {
+        if (strcmp(e, "0") == 0 || strcmp(e, "off") == 0) {
+            c.noblock = false;
+        } else if (strcmp(e, "drop") == 0) {
+            c.drop_when_full = true;
+        } else if (strcmp(e, "1") != 0 && strcmp(e, "on") != 0 && strcmp(e, "soft") != 0) {
+            SRV_WRN("LLAMA_CACHE_DISK_ASYNC_FULL=%s is not off | soft | drop, using soft\n", e);
+        }
     }
     return true;
 }
@@ -1388,6 +1399,10 @@ void server_prompt_disk_async::poll() {
 }
 
 bool server_prompt_disk_async::spill(llama_tokens && tokens, int32_t loop_passes, spill_payload && p, size_t ram_budget) {
+    return spill_impl(std::move(tokens), loop_passes, std::move(p), ram_budget, true);
+}
+
+bool server_prompt_disk_async::spill_impl(llama_tokens && tokens, int32_t loop_passes, spill_payload && p, size_t ram_budget, bool allow_coalesce) {
     const int64_t t0 = ggml_time_us();
     const auto log_blocked = [&](const char * how, uint64_t bytes) {
         const int64_t dt = ggml_time_us() - t0;
@@ -1414,14 +1429,72 @@ bool server_prompt_disk_async::spill(llama_tokens && tokens, int32_t loop_passes
         return true;
     }
 
+    // Full queue (LLAMA_CACHE_DISK_ASYNC_FULL, default on with the async layer). The size is known before the plan exists
+    // (the file adds a small header): when the queue would refuse it, queued saves this one supersedes leave the queue
+    // first (their prompt is a prefix of this one, so the file this one writes serves every request theirs would).
+    // The older ones are held until this save has a place: if it ends up not stored, they are queued again.
+    std::vector<writer_t::pulled_job> pulled;
+    size_t   n_tokens_new = tokens.size();
+    uint64_t est = (uint64_t) p.main.size() + p.drft.size() + p.spec.size() + n_tokens_new * sizeof(llama_token);
+    for (const auto & c : p.checkpoints) {
+        est += (uint64_t) c.data_tgt.size() + c.data_dft.size() + c.data_spec.size();
+    }
+    if (writer && cfg.noblock && allow_coalesce && !writer->would_accept(est)) {
+        pulled = writer->extract_if_room([&](const server_prompt_disk_tier::write_plan & q) {
+            return q.loop_passes == loop_passes && !q.media && q.idx.size() < n_tokens_new &&
+                   std::equal(q.idx.begin(), q.idx.end(), tokens.begin());
+        }, est);
+        for (auto & x : pulled) {
+            tier.commit_write(x.meta, false, 0); // release its accounting (bytes in flight, victims it had marked)
+        }
+        if (!pulled.empty()) {
+            SRV_INF("prompt cache disk tier: async write queue full, %zu queued save(s) are prefixes of this %zu-token prompt and leave the queue\n",
+                    pulled.size(), n_tokens_new);
+        }
+    }
+    // The older saves are covered once this one is stored (written or queued); otherwise they go back to the queue.
+    const auto settle_pulled = [&](bool covered) {
+        for (auto & x : pulled) {
+            if (covered) {
+                n_spill_coalesced++;
+                bytes_spill_coalesced += x.bytes;
+                SRV_INF("prompt cache disk tier: save of %zu tokens (%.1f MiB) replaced by the longer save of the same conversation (%" PRIu64 " coalesced so far)\n",
+                        x.meta.idx.size(), x.bytes / (1024.0 * 1024.0), n_spill_coalesced);
+            } else {
+                llama_tokens tk = std::move(x.meta.idx);
+                const size_t budget_old = x.payload.ram_budget;
+                spill_impl(std::move(tk), x.meta.loop_passes, std::move(x.payload), budget_old, false);
+            }
+        }
+        pulled.clear();
+    };
+    const auto drop = [&](uint64_t bytes) {
+        n_spill_dropped++;
+        bytes_spill_dropped += bytes;
+        if (((n_spill_dropped) & (n_spill_dropped - 1)) == 0) { // 1st, 2nd, 4th, 8th ...
+            SRV_WRN("prompt cache disk tier: async write queue full, the %zu-token prompt (%.1f MiB) is NOT saved to disk "
+                    "(LLAMA_CACHE_DISK_ASYNC_FULL=drop; %" PRIu64 " dropped so far, %.1f MiB)\n",
+                    n_tokens_new, bytes / (1024.0 * 1024.0), n_spill_dropped, bytes_spill_dropped / (1024.0 * 1024.0));
+        }
+        log_blocked("(dropped, queue full)", 0);
+    };
+
+    if (writer && cfg.noblock && cfg.drop_when_full && !writer->would_accept(est)) {
+        drop(est);
+        settle_pulled(false);
+        return false;
+    }
+
     server_prompt_disk_tier::write_plan plan;
     switch (tier.prepare_write(tokens, p.main, p.drft, p.checkpoints, p.spec, p.lora_scales, ram_budget, nullptr, loop_passes,
                                writer != nullptr, plan)) {
         case server_prompt_disk_tier::write_prep::DONE:
             log_blocked("(already on disk)", 0);
+            settle_pulled(true); // the prompt is on disk and the older ones are prefixes of it
             return true;
         case server_prompt_disk_tier::write_prep::FAILED:
             log_blocked("(skipped)", 0);
+            settle_pulled(false);
             return false;
         case server_prompt_disk_tier::write_prep::READY:
             break;
@@ -1429,9 +1502,17 @@ bool server_prompt_disk_async::spill(llama_tokens && tokens, int32_t loop_passes
 
     if (writer) {
         const uint64_t total = plan.total;
+        p.ram_budget = ram_budget;
         if (writer->submit(std::move(p), plan, total)) {
             log_blocked("queued", total);
+            settle_pulled(true);
             return true;
+        }
+        if (cfg.noblock && cfg.drop_when_full) { // the estimate was a little low: release the plan and skip
+            tier.commit_write(plan, false, 0);
+            drop(total);
+            settle_pulled(false);
+            return false;
         }
         // queue full: write here, as without the layer; the RAM the queue may hold stays bounded
         if (((n_spill_sync_fallback + 1) & n_spill_sync_fallback) == 0) { // 1st, 2nd, 4th, 8th ... fallback
@@ -1445,10 +1526,14 @@ bool server_prompt_disk_async::spill(llama_tokens && tokens, int32_t loop_passes
     }
 
     n_spill_sync_fallback++;
+    if (before_sync_write) {
+        before_sync_write();
+    }
     const int64_t t1 = ggml_time_us();
     const bool ok = server_prompt_disk_tier::write_file(plan, p.main, p.drft, p.checkpoints, p.spec, p.lora_scales);
     const bool res = tier.commit_write(plan, ok, ggml_time_us() - t1);
     log_blocked("synchronous", plan.total);
+    settle_pulled(res);
     return res;
 }
 
@@ -1478,5 +1563,8 @@ std::string server_prompt_disk_async::summary() const {
     return string_format("spill: %" PRIu64 " async (%.1f MiB, writer %.1f s), %" PRIu64 " sync fallback, %" PRIu64 " dup, %" PRIu64 " failed, main loop %.1f ms in spill(), "
                          "%" PRIu64 " waited for a pending write (%.1f ms)",
                          n_spill_async, bytes_spill_async / (1024.0 * 1024.0), us_spill_write / 1e6, n_spill_sync_fallback, n_spill_dup, n_spill_failed,
-                         us_spill_main / 1000.0, n_spill_waited, us_wait_pending / 1000.0);
+                         us_spill_main / 1000.0, n_spill_waited, us_wait_pending / 1000.0) +
+           (cfg.noblock ? string_format(", full-queue: %" PRIu64 " over the cap, %" PRIu64 " coalesced (%.1f MiB), %" PRIu64 " dropped (%.1f MiB)",
+                         writer ? writer->n_overshoot() : 0, n_spill_coalesced, bytes_spill_coalesced / (1024.0 * 1024.0),
+                         n_spill_dropped, bytes_spill_dropped / (1024.0 * 1024.0)) : std::string());
 }
