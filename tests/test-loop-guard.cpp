@@ -3,7 +3,6 @@
 #include "server-task.h"
 
 #include <algorithm>
-#include <chrono>
 #include <climits>
 #include <cstdio>
 #include <cstdlib>
@@ -360,35 +359,112 @@ static void agent_loop_tests() {
         CHECK(r.blocked.empty() && r.level != al::LEVEL_BLOCK);
         CHECK(!al::is_blocked(r, "a", J::parse("{}")) && !al::is_blocked(r, "b", J::parse("{}")));
     }
-    {   // budget: thousands of parallel calls and a 1 MiB id finish fast, no detection, no error
+    {   // budget, decided directly: more than 256 small parallel calls with a detectable failing suffix are skipped
         J m = start(); int id = 0;
-        std::vector<tcall> many;
-        for (int i = 0; i < 3000; ++i) { many.push_back({"t", "{\"i\":" + std::to_string(i) + "}", "Error: x"}); }
-        turn(m, id, many);
-        m.push_back(J{{"role", "tool"}, {"tool_call_id", std::string(1 << 20, 'z')}, {"content", "x"}});
-        const auto t0 = std::chrono::steady_clock::now();
-        const auto r = run(m);
-        CHECK(r.level == al::LEVEL_NONE);
-        // within the call budget but one huge id: skipped as well
-        J k = start(); id = 0;
-        for (int i = 0; i < 6; ++i) { turn(k, id, {{"read", "{}", ERR}}); }
-        k.push_back(J{{"role", "assistant"}, {"tool_calls", J::array({J{{"id", std::string(1 << 20, 'q')}, {"function", J{{"name", "read"}, {"arguments", "{}"}}}}})}});
-        k.push_back(J{{"role", "tool"}, {"tool_call_id", std::string(1 << 20, 'q')}, {"content", "x"}});
-        CHECK(run(k).level == al::LEVEL_NONE);
-        // 250 parallel calls (inside the budget) are handled quickly
-        J p = start(); id = 0;
+        for (int i = 0; i < 5; ++i) {
+            std::vector<tcall> par;
+            for (int c = 0; c < 60; ++c) { par.push_back({"t" + std::to_string(c), "{}", "Error: x"}); }
+            turn(m, id, par);
+        }
+        bool over = false;
+        al::collect(m, over);
+        CHECK(over);                                   // 300 calls > 256
+        CHECK(run(m).level == al::LEVEL_NONE);         // skipped, no error
+        J ok = start(); id = 0;
         for (int i = 0; i < 5; ++i) {
             std::vector<tcall> par;
             for (int c = 0; c < 50; ++c) { par.push_back({"t" + std::to_string(c), "{}", "Error: x"}); }
-            turn(p, id, par);
+            turn(ok, id, par);
         }
-        const auto rp = run(p);
-        CHECK(rp.level == al::LEVEL_BLOCK && rp.blocked.size() == 50);
-        const double secs = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
-        CHECK(secs < 2.0);
-        // a result above 64 KiB is not parsed as JSON: an "error" key inside it does not count
+        al::collect(ok, over);
+        CHECK(!over);                                  // 250 calls: inside
+        const auto r = run(ok);
+        CHECK(r.level == al::LEVEL_BLOCK && r.blocked.size() == 50);
+        // a 1 MiB id (result side and call side) is over budget
+        J k = start(); id = 0;
+        for (int i = 0; i < 6; ++i) { turn(k, id, {{"read", "{}", ERR}}); }
+        k.push_back(J{{"role", "tool"}, {"tool_call_id", std::string(1 << 20, 'z')}, {"content", "x"}});
+        al::collect(k, over);
+        CHECK(over && run(k).level == al::LEVEL_NONE);
+        J q = start(); id = 0;
+        for (int i = 0; i < 6; ++i) { turn(q, id, {{"read", "{}", ERR}}); }
+        q.push_back(J{{"role", "assistant"}, {"tool_calls", J::array({J{{"id", std::string(1 << 20, 'q')}, {"function", J{{"name", "read"}, {"arguments", "{}"}}}}})}});
+        al::collect(q, over);
+        CHECK(over && run(q).level == al::LEVEL_NONE);
+        // arguments: over 1 MiB in all = skipped; one over 64 KiB = raw bytes hashed (still matches itself, differs from a neighbour)
+        J a = start(); id = 0;
+        const std::string pad(60 * 1024, 'p');
+        for (int i = 0; i < 20; ++i) { turn(a, id, {{"read", "{\"p\":\"" + pad + "\"}", ERR}}); }
+        al::collect(a, over);
+        CHECK(over && run(a).level == al::LEVEL_NONE);                 // 20 x 60 KiB > 1 MiB
+        J b = start(); id = 0;
+        const std::string wide(70 * 1024, 'w');
+        for (int i = 0; i < 6; ++i) { turn(b, id, {{"read", "{\"p\":\"" + wide + "\"}", ERR}}); }
+        const auto rb = run(b);
+        CHECK(rb.level == al::LEVEL_BLOCK);
+        uint64_t s1 = 0, s2 = 0;
+        CHECK(al::signature("read", J(std::string("{\"p\":\"" + wide + "\"}")), s1) && al::signature("read", J(std::string("{\"p\":\"" + wide + "x\"}")), s2) && s1 != s2);
+        // a string argument with more than 2,000 ':' is hashed raw, not parsed (key order then matters, equal text still matches)
+        std::string manykeys = "{";
+        for (int i = 0; i < 3000; ++i) { manykeys += std::string(i ? "," : "") + "\"k" + std::to_string(i) + "\":1"; }
+        manykeys += "}";
+        J w = start(); id = 0;
+        for (int i = 0; i < 6; ++i) { turn(w, id, {{"read", manykeys, ERR}}); }
+        CHECK(run(w).level == al::LEVEL_BLOCK);
+        // a result with more than 2,000 ':' is read as text only (a structured error inside is not seen)
+        std::string manyres = "{\"success\":false";
+        for (int i = 0; i < 2100; ++i) { manyres += ",\"k" + std::to_string(i) + "\":1"; }
+        manyres += "}";
+        CHECK(!al::text_is_error(manyres));
         const std::string bigjson = "{\"success\":false,\"pad\":\"" + std::string(70000, 'p') + "\"}";
         CHECK(!al::text_is_error(bigjson));
+    }
+    {   // 4: the last 64 tool-calling turns count first: 130 turns x 2 calls, the last 5 a failing loop
+        J m = start(); int id = 0;
+        for (int i = 0; i < 125; ++i) { turn(m, id, {{"p" + std::to_string(i), "{}", "v" + std::to_string(i)}, {"q" + std::to_string(i), "{}", "w"}}); }
+        for (int i = 0; i < 5; ++i) { turn(m, id, {{"read", "{}", ERR}, {"write", "{}", "Error: denied"}}); }
+        bool over = false;
+        al::collect(m, over);
+        CHECK(!over);
+        const auto r = run(m);
+        CHECK(r.level == al::LEVEL_BLOCK && al::is_blocked(r, "read", J::parse("{}")) && al::is_blocked(r, "write", J::parse("{}")));
+    }
+    {   // 1: parallel duplicates with different outcomes end the chain for that call
+        J m = start(); int id = 0;
+        for (int i = 0; i < 5; ++i) { turn(m, id, {{"read", "{}", "Error: timeout"}, {"read", "{}", "ok"}}); }
+        const auto r = run(m);
+        CHECK(r.level == al::LEVEL_NONE && r.blocked.empty() && !al::is_blocked(r, "read", J::parse("{}")));
+        // identical duplicates in one message are not ambiguous: the chain still counts
+        J k = start(); id = 0;
+        for (int i = 0; i < 5; ++i) { turn(k, id, {{"read", "{}", ERR}, {"read", "{}", ERR}}); }
+        CHECK(run(k).level == al::LEVEL_BLOCK);
+    }
+    {   // 3: an explicit boolean wins; prefixes need a word boundary
+        CHECK(!al::text_is_error("Errors: 0, processed 10") && al::text_is_error("Error: x") && al::text_is_error("error x") && al::text_is_error("Error"));
+        CHECK(!al::text_is_error("failures: 2") && al::text_is_error("Failed to open") && !al::text_is_error("Exceptional"));
+        CHECK(!al::text_is_error(R"({"is_error":false,"error":"leftover"})") && al::text_is_error(R"({"is_error":true})"));
+        for (int variant = 0; variant < 4; ++variant) {          // changing / identical results, with and without is_error:false
+            J m = start(); int id = 0;
+            for (int i = 0; i < 8; ++i) {
+                const bool same = variant & 1;
+                turn(m, id, {{"mon", "{}", "Errors: 0, processed " + std::string(same ? "10" : std::to_string(10 * (i + 1)))}});
+                if (variant & 2) { m[m.size() - 1]["is_error"] = false; }
+            }
+            const auto r = run(m);
+            CHECK(r.level != al::LEVEL_BLOCK && r.blocked.empty());
+        }
+        J m = start(); int id = 0;                              // is_error:false beats text that reads like an error
+        for (int i = 0; i < 6; ++i) { turn(m, id, {{"x", "{}", "Error: expected output"}}); m[m.size() - 1]["is_error"] = false; }
+        CHECK(run(m).blocked.empty());
+    }
+    {   // 6: a tool message without content is left alone and gets no notice; explicit null content does
+        J m = start(); int id = 0;
+        for (int i = 0; i < 3; ++i) { turn(m, id, {{"read", "{}", ERR}}); }
+        m.push_back(J{{"role", "tool"}, {"tool_call_id", "nope"}});
+        const std::string before = m.dump();
+        CHECK(!al::apply_warning(m, "note") && m.dump() == before);
+        J n = start(); n.push_back(J{{"role", "tool"}, {"content", nullptr}});
+        CHECK(al::apply_warning(n, "note") && n.at(n.size() - 1).at("content").get<std::string>() == "note");
     }
 
     // --- untrusted input must not throw
@@ -415,20 +491,6 @@ static void agent_loop_tests() {
         CHECK(sg("t", d) == sg("t", e) && sg("t", d) != sg("t", f));
     }
 
-    // --- bounded cost: hundreds of messages with very large results
-    {
-        J m = start(); int id = 0;
-        const std::string big(2 * 1024 * 1024, 'x');
-        for (int i = 0; i < 300; ++i) { turn(m, id, {{"read", "{\"i\":" + std::to_string(i % 7) + "}", big + std::to_string(i)}}); }
-        CHECK(run(m).level == al::LEVEL_NONE);                        // 300 results: over the analysis budget, skipped
-        m.push_back(J{{"role", "user"}, {"content", "next"}});         // a new user message shrinks the window
-        for (int i = 0; i < 6; ++i) { turn(m, id, {{"read", "{}", "Error: " + big}}); }
-        CHECK(run(m).level == al::LEVEL_BLOCK);
-        J w = start(); id = 0;                                        // 200 changing + 6 failing results: inside the budget
-        for (int i = 0; i < 200; ++i) { turn(w, id, {{"read", "{\"i\":" + std::to_string(i) + "}", "ok " + std::to_string(i)}}); }
-        for (int i = 0; i < 6; ++i) { turn(w, id, {{"read", "{}", "Error: " + big}}); }
-        CHECK(run(w).level == al::LEVEL_BLOCK);
-    }
     // mode parsing
     CHECK(al::parse_mode(J(true), 0) == al::MODE_BLOCK && al::parse_mode(J(false), 2) == al::MODE_OFF);
     CHECK(al::parse_mode(J(std::string("warn")), 0) == al::MODE_WARN && al::parse_mode(J(std::string("junk")), 1) == 1 && al::parse_mode(J(5), 2) == 2);

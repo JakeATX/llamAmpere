@@ -7,6 +7,7 @@
 #include <array>
 #include <cctype>
 #include <cstdint>
+#include <cstring>
 #include <string>
 #include <unordered_map>
 #include <vector>
@@ -59,6 +60,9 @@ struct server_loop_guard {
 //    calls in one message do not hide or implicate each other).
 //  - cycle: the last N periods of 2..6 flattened calls repeat (A,B,A,B...), each call with the same result as one period ago.
 //
+// Limits: only the last 64 tool-calling assistant messages are kept, so a cycle of p calls can be seen at most 64/p times
+// (thresholds above that never fire for it). Analysis budget: 256 calls, 256 results, ids <= 256 bytes, arguments <= 64 KiB
+// each and 1 MiB in all (a larger one is hashed raw, or detection is skipped), no parsing of strings with > 2,000 ':'.
 // Count N = number of consecutive attempts that carry the evidence. warn_at 3: two identical failed tries can be a
 // legitimate retry, the third is not. block_at 5: leaves the model two more tries after the warning before a call is cut.
 // ---------------------------------------------------------------------------------------------------------------------
@@ -98,6 +102,8 @@ inline uint64_t fnv(uint64_t h, const char * p, size_t n) {
 }
 inline uint64_t fnv(uint64_t h, const std::string & s) { return fnv(h, s.data(), s.size()); }
 static constexpr uint64_t FNV0 = 1469598103934665603ULL;
+static constexpr size_t MAX_STRUCTURED = 64 * 1024;   // larger results are not parsed
+static constexpr size_t MAX_ARG_BYTES = 64 * 1024, MAX_ARG_TOTAL = 1024 * 1024, MAX_COLONS = 2000;   // arguments: see canonical_args
 
 // canonical text of a JSON value: object keys sorted, no whitespace
 inline void canonical(const common_json & j, std::string & out, bool & ok, int depth = 0) {
@@ -129,13 +135,26 @@ inline void canonical(const common_json & j, std::string & out, bool & ok, int d
 }
 
 // arguments arrive as a JSON string (OpenAI) or already as an object; false = not canonicalisable (too deep)
-inline bool canonical_args(const common_json & args, std::string & out) {
+inline size_t count_colons(const std::string & t) {
+    size_t n = 0;
+    for (char c : t) { n += (c == ':'); }
+    return n;
+}
+
+// bytes of argument text looked at (summed by the caller against MAX_ARG_TOTAL)
+inline bool canonical_args(const common_json & args, std::string & out, size_t * bytes = nullptr) {
     bool ok = true;
     if (args.is_string()) {
         const std::string raw = args.get<std::string>();
+        if (bytes) { *bytes += raw.size(); }
         const size_t b = raw.find_first_not_of(" \t\r\n");
         if (b == std::string::npos) {
             out = "{}";
+            return true;
+        }
+        // one argument string over 64 KiB, or wider than 2,000 members: raw bytes are hashed, nothing is parsed
+        if (raw.size() > MAX_ARG_BYTES || count_colons(raw) > MAX_COLONS) {
+            out = "raw:" + raw;
             return true;
         }
         common_json parsed = common_json::parse_no_throw(raw);
@@ -146,6 +165,8 @@ inline bool canonical_args(const common_json & args, std::string & out) {
         canonical(parsed, out, ok);
     } else if (args.is_null()) {
         out = "{}";
+    } else if (args.is_object() && args.size() > MAX_COLONS) {   // key count, no copy
+        out = "rawobj:" + args.dump_safe();
     } else {
         canonical(args, out, ok);
     }
@@ -153,9 +174,9 @@ inline bool canonical_args(const common_json & args, std::string & out) {
 }
 
 // false when the arguments are deeper than the limit: such a call is excluded from matching
-inline bool signature(const std::string & name, const common_json & args, uint64_t & sig) {
+inline bool signature(const std::string & name, const common_json & args, uint64_t & sig, size_t * bytes = nullptr) {
     std::string c;
-    if (!canonical_args(args, c)) { return false; }
+    if (!canonical_args(args, c, bytes)) { return false; }
     uint64_t h = fnv(FNV0, name);
     h = fnv(h, "\0", 1);
     sig = fnv(h, c);
@@ -176,7 +197,7 @@ inline bool same_outcome(const event & a, const event & b) {
     return a.sig == b.sig && a.has_res && b.has_res && a.err == b.err && (a.err || a.res == b.res);
 }
 
-static constexpr size_t MAX_STRUCTURED = 64 * 1024;   // larger results are not parsed
+
 // analysis budget (checked before any work; over budget = detection skipped, no error)
 static constexpr size_t MAX_CALLS = 256, MAX_RESULTS = 256, MAX_ID_BYTES = 256;
 
@@ -194,10 +215,11 @@ inline bool meaningful(const common_json & v) {
 inline bool text_is_error(const std::string & text) {
     const size_t b = text.find_first_not_of(" \t\r\n");
     if (b != std::string::npos && (text[b] == '{' || text[b] == '[')) {
-        if (text.size() <= MAX_STRUCTURED) {
+        if (text.size() <= MAX_STRUCTURED && count_colons(text) <= MAX_COLONS) {
             common_json j = common_json::parse_no_throw(text);
             if (!j.is_discarded()) {
                 if (!j.is_object()) { return false; }
+                if (j.contains("is_error") && j.at("is_error").is_boolean()) { return j.at("is_error").get<bool>(); }   // explicit flag wins
                 for (const char * k : {"success", "ok"}) {
                     if (j.contains(k) && j.at(k).is_boolean()) {
                         if (j.at(k).get<bool>()) { return false; }   // explicit success wins
@@ -220,7 +242,9 @@ inline bool text_is_error(const std::string & text) {
     for (auto & c : s) { c = (char) std::tolower((unsigned char) c); }
     static const char * const pre[] = { "error", "exception", "traceback", "fatal", "failed" };
     for (const char * p : pre) {
-        if (s.rfind(p, 0) == 0) { return true; }
+        const size_t n = std::strlen(p);
+        // the word must end there: "Error: x" and "error x" count, "Errors: 0" does not
+        if (s.rfind(p, 0) == 0 && (s.size() == n || !std::isalnum((unsigned char) s[n]))) { return true; }
     }
     return false;
 }
@@ -254,8 +278,14 @@ inline void result_of(const common_json & msg, event & ev) {
     }
     ev.res = h;
     ev.err = err;
-    if (msg.contains("is_error") && msg.at("is_error").is_boolean() && msg.at("is_error").get<bool>()) {
-        ev.err = true;
+    // an explicit flag on the message wins over any text reading
+    if (msg.contains("is_error") && msg.at("is_error").is_boolean()) {
+        ev.err = msg.at("is_error").get<bool>();
+    } else if (msg.contains("status") && msg.at("status").is_string()) {
+        std::string st = msg.at("status").get<std::string>();
+        for (auto & c : st) { c = (char) std::tolower((unsigned char) c); }
+        if (st == "error" || st == "failed" || st == "failure") { ev.err = true; }
+        else if (st == "ok" || st == "success" || st == "completed") { ev.err = false; }
     }
 }
 
@@ -286,7 +316,16 @@ inline std::vector<std::vector<event>> collect(const common_json & messages, boo
     for (size_t i = n; i-- > lo;) {
         if (role_of(messages.at(i)) == "user") { lo = i + 1; break; }
     }
-    {   // budget first, cheap counts only
+    {   // the last 64 tool-calling assistant messages first, then the budget on that window
+        std::vector<size_t> at;
+        for (size_t i = lo; i < n; ++i) {
+            const common_json & m = messages.at(i);
+            if (role_of(m) == "assistant" && m.contains("tool_calls") && m.at("tool_calls").is_array()) { at.push_back(i); }
+        }
+        if (at.size() > 64) { lo = at[at.size() - 64]; }
+    }
+    size_t arg_bytes = 0;
+    {   // budget, cheap counts only
         size_t calls = 0, results = 0;
         for (size_t i = lo; i < n; ++i) {
             const common_json & m = messages.at(i);
@@ -346,7 +385,8 @@ inline std::vector<std::vector<event>> collect(const common_json & messages, boo
             event ev;
             ev.name = clean_name(fn->at("name").get<std::string>());
             const common_json args = fn->contains("arguments") ? fn->at("arguments") : common_json();
-            const bool sig_ok = signature(fn->at("name").get<std::string>(), args, ev.sig);
+            const bool sig_ok = signature(fn->at("name").get<std::string>(), args, ev.sig, &arg_bytes);
+            if (arg_bytes > MAX_ARG_TOTAL) { over_budget = true; out.clear(); return out; }
             if (sig_ok && pick[c] >= 0) { result_of(*results[pick[c]], ev); }   // too-deep arguments: never matched
             kept.push_back(std::move(ev));
         }
@@ -378,18 +418,22 @@ inline report analyze(const common_json & messages, const config & cfg) {
             rep.blocked.push_back({sig, name, cnt, cyc});
         };
         // first event per signature in each message, indexed once
+        // a signature seen twice in one message with different outcomes is ambiguous (nullptr): it ends the chain there
         std::vector<std::unordered_map<uint64_t, const event *>> idx(msgs.size());
         for (size_t k = 0; k < msgs.size(); ++k) {
-            for (const auto & e : msgs[k]) { idx[k].emplace(e.sig, &e); }
+            for (const auto & e : msgs[k]) {
+                auto ins = idx[k].emplace(e.sig, &e);
+                if (!ins.second && ins.first->second != nullptr && !same_outcome(*ins.first->second, e)) { ins.first->second = nullptr; }
+            }
         }
         const auto & last = msgs.back();
         for (const auto & ev : last) {
-            if (!ev.has_res) { continue; }
+            if (!ev.has_res || idx.back().at(ev.sig) == nullptr) { continue; }
             int cnt = 1;
             const event * cur = &ev;
             for (size_t k = msgs.size() - 1; k-- > 0;) {
                 auto it = idx[k].find(ev.sig);
-                if (it == idx[k].end() || !same_outcome(*it->second, *cur)) { break; }
+                if (it == idx[k].end() || it->second == nullptr || !same_outcome(*it->second, *cur)) { break; }
                 cur = it->second;
                 ++cnt;
             }
@@ -475,7 +519,8 @@ inline bool apply_warning(common_json & messages, const std::string & note) {
         const std::string role = role_of(last);
         if (role == "assistant") { return false; }
         if (role == "tool") {
-            if (!last.contains("content") || last.at("content").is_null()) {
+            if (!last.contains("content")) { return false; }   // missing field: left to the existing request validation
+            if (last.at("content").is_null()) {
                 last["content"] = note;
                 return true;
             }
