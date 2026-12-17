@@ -3177,6 +3177,10 @@ static void ggml_compute_forward(struct ggml_compute_params * params, struct ggm
             {
                 ggml_compute_forward_lightning_indexer(params, tensor);
             } break;
+        case GGML_OP_SPARSE_MQA:
+            {
+                ggml_compute_forward_sparse_mqa(params, tensor);
+            } break;
         case GGML_OP_DSV4_HC_COMB:
             {
                 ggml_compute_forward_dsv4_hc_comb(params, tensor);
@@ -3468,6 +3472,7 @@ static int ggml_get_n_tasks(struct ggml_tensor * node, int n_threads) {
                 n_tasks = 1;
             } break;
         case GGML_OP_LIGHTNING_INDEXER:
+        case GGML_OP_SPARSE_MQA:
             {
                 n_tasks = n_threads;
             } break;

@@ -1,0 +1,144 @@
+// GGML_OP_SPARSE_MQA, CPU reference (lane M5-ATTN, Mistral 5 Nano sparse attention).
+//
+// H query heads share one K/V head of D channels. Each query token attends to the positions listed in its row of
+// `indices` and to nothing else. The picks are visited in ascending position order, so the result does not depend on
+// the order the top-k returned them (ties at the k-th score included). Rows come from an SJ-KVaRN cache: sink and ring
+// rows exactly (k / v tensors), sealed groups from the record body, decoded with the shared scalar codec
+// (ggml-sjkvarn.h), the same one the CPU flash attention uses.
+//
+// UNCOMPILED when committed (no builds allowed for this lane): compile and run test-backend-ops -o SPARSE_MQA first.
+
+#include "ops.h"
+
+#include "ggml-impl.h"
+#include "ggml-cpu.h"
+#include "ggml-cpu-impl.h"
+#include "../ggml-sjkvarn.h"
+
+#include <algorithm>
+#include <cmath>
+#include <cstdint>
+#include <cstring>
+#include <vector>
+
+extern "C" void ggml_compute_forward_sparse_mqa(const struct ggml_compute_params * params, struct ggml_tensor * dst) {
+    const ggml_tensor * q    = dst->src[0];
+    const ggml_tensor * k    = dst->src[1];
+    const ggml_tensor * v    = dst->src[2];
+    const ggml_tensor * idx  = dst->src[3];
+    const ggml_tensor * desc = dst->src[4];
+    const ggml_tensor * body = dst->src[5];
+
+    GGML_ASSERT(q->type == GGML_TYPE_F32 && dst->type == GGML_TYPE_F32);
+    GGML_ASSERT(k->type == v->type);
+    GGML_ASSERT(idx->type == GGML_TYPE_I32 && desc->type == GGML_TYPE_I32);
+    GGML_ASSERT(q->nb[0] == sizeof(float) && dst->nb[0] == sizeof(float));
+
+    const int64_t D    = q->ne[0];
+    const int64_t H    = q->ne[1];
+    const int64_t T    = q->ne[2];
+    const int64_t ns   = q->ne[3];
+    const int64_t topk = idx->ne[0];
+
+    float scale = 1.0f;
+    memcpy(&scale, (const float *) dst->op_params + 0, sizeof(float));
+    const int32_t bits   = ggml_get_op_params_i32(dst, 1);
+    const int     bits_k = bits >> 8, bits_v = bits & 0xff;
+
+    ggml_to_float_t const to_float = ggml_get_type_traits(k->type)->to_float;
+    GGML_ASSERT(to_float != nullptr);
+
+    std::vector<float>   krow(D), vrow(D), acc(H*D), M(H), Ssum(H);
+    std::vector<int32_t> picks;
+    picks.reserve(topk);
+
+    const int64_t n_rows = T*ns;
+    for (int64_t row = params->ith; row < n_rows; row += params->nth) {
+        const int64_t s = row / T;
+        const int64_t t = row % T;
+
+        const int32_t * dd = (const int32_t *) ((const char *) desc->data + s*desc->nb[1]);
+        const int32_t S = dd[GGML_SJKVARN_DESC_S], cap = dd[GGML_SJKVARN_DESC_CAP], B = dd[GGML_SJKVARN_DESC_B];
+        const int32_t N = dd[GGML_SJKVARN_DESC_N], qpos0 = dd[GGML_SJKVARN_DESC_QPOS0];
+        const int32_t G = dd[GGML_SJKVARN_DESC_G];
+        const size_t  rec_bytes = (size_t) dd[GGML_SJKVARN_DESC_RECBYTES];
+        const bool    paged = dd[GGML_SJKVARN_DESC_TABLE] != 0;
+        const bool    trellis_body = dd[GGML_SJKVARN_DESC_BODY_TYPE] == GGML_TYPE_I16;
+        GGML_ASSERT(dd[GGML_SJKVARN_DESC_BODY_TYPE] != GGML_TYPE_TURBO4_0);
+        GGML_ASSERT(B == S || body != nullptr);
+        GGML_ASSERT(B == S || (G > 0 && (B - S) % G == 0));
+        GGML_ASSERT(cap > 0 || B >= N);
+
+        ggml_sj_kvarn::layout lay{};
+        if (body != nullptr) {
+            lay = ggml_sj_kvarn::make_layout((int) D, G, bits_k, bits_v);
+            GGML_ASSERT(lay.bytes == rec_bytes);
+        }
+
+        // causal bound of this query: the key at position p is visible iff p < QPOS0 + t + 1 (and p < N)
+        const int32_t limit = std::min<int32_t>(N, qpos0 + (int32_t) t + 1);
+        const int32_t * pi = (const int32_t *) ((const char *) idx->data + t*idx->nb[1] + s*idx->nb[3]);
+        picks.clear();
+        for (int64_t i = 0; i < topk; ++i) {
+            if (pi[i] >= 0 && pi[i] < limit) {
+                picks.push_back(pi[i]);
+            }
+        }
+        std::sort(picks.begin(), picks.end());
+
+        std::fill(acc.begin(), acc.end(), 0.0f);
+        std::fill(M.begin(), M.end(), -INFINITY);
+        std::fill(Ssum.begin(), Ssum.end(), 0.0f);
+
+        for (const int32_t p : picks) {
+            if (p >= S && p < B) {
+                const int32_t g = (p - S) / G, tk = (p - S) % G;
+                const int32_t gr = paged ? dd[GGML_SJKVARN_DESC_N_ENTRIES + g] : g;
+                const uint8_t * rec = (const uint8_t *) body->data + (size_t) gr*rec_bytes;
+                ggml_sj_kvarn::decode_k_row(rec, lay, tk, krow.data(), trellis_body);
+                ggml_sj_kvarn::decode_v_row(rec, lay, tk, vrow.data(), trellis_body);
+            } else {
+                const int32_t r = p < S ? p : S + (p - S) % cap;
+                const char * kr = (const char *) k->data + r*k->nb[1] + s*k->nb[3];
+                const char * vr = (const char *) v->data + r*v->nb[1] + s*v->nb[3];
+                const bool f16_sink = p < S && dd[GGML_SJKVARN_DESC_SINK_TYPE] == GGML_TYPE_F16;
+                if (f16_sink) { // the sink kept as F16 rows appended after the ring (one KV head)
+                    kr = (const char *) k->data + (size_t) (S + cap)*k->nb[1] + s*k->nb[3] + (size_t) p*D*sizeof(ggml_fp16_t);
+                    vr = (const char *) v->data + (size_t) (S + cap)*v->nb[1] + s*v->nb[3] + (size_t) p*D*sizeof(ggml_fp16_t);
+                }
+                ggml_to_float_t const cvt = f16_sink ? ggml_get_type_traits(GGML_TYPE_F16)->to_float : to_float;
+                cvt(kr, krow.data(), D);
+                cvt(vr, vrow.data(), D);
+            }
+
+            for (int64_t h = 0; h < H; ++h) {
+                const float * qh = (const float *) ((const char *) q->data + h*q->nb[1] + t*q->nb[2] + s*q->nb[3]);
+                float * a = acc.data() + h*D;
+                float sc = 0.0f;
+                for (int64_t d = 0; d < D; ++d) {
+                    sc += qh[d] * krow[d];
+                }
+                sc *= scale;
+                const float Mold = M[h];
+                float ms = 1.0f, vs = 1.0f;
+                if (sc > M[h]) {
+                    M[h] = sc;
+                    ms = expf(Mold - sc);      // exp(-inf) = 0 on the first pick
+                    for (int64_t d = 0; d < D; ++d) a[d] *= ms;
+                } else {
+                    vs = expf(sc - M[h]);
+                }
+                for (int64_t d = 0; d < D; ++d) a[d] += vrow[d]*vs;
+                Ssum[h] = Ssum[h]*ms + vs;
+            }
+        }
+
+        for (int64_t h = 0; h < H; ++h) {
+            float * out = (float *) ((char *) dst->data + h*dst->nb[1] + t*dst->nb[2] + s*dst->nb[3]);
+            const float inv = Ssum[h] == 0.0f ? 0.0f : 1.0f/Ssum[h]; // no valid pick: zeros
+            for (int64_t d = 0; d < D; ++d) {
+                out[d] = acc[h*D + d]*inv;
+            }
+        }
+    }
+}

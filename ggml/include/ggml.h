@@ -551,6 +551,7 @@ extern "C" {
         GGML_OP_GATED_DELTA_NET,
         GGML_OP_TURBO_WHT,
         GGML_OP_LIGHTNING_INDEXER,
+        GGML_OP_SPARSE_MQA,
         GGML_OP_SJKVARN_SEAL,
         GGML_OP_DSV4_HC_COMB,
         GGML_OP_DSV4_HC_PRE,
@@ -3231,6 +3232,55 @@ extern "C" {
             struct ggml_tensor  * k,
             struct ggml_tensor  * weights,
             struct ggml_tensor  * mask);
+
+    // Sparse multi-query attention over picked rows (Mistral 5 Nano "DSA" layers, lane M5-ATTN).
+    // H query heads (16) of D (256) share ONE key/value head. No positional encoding. Each query token attends
+    // only to the positions listed in its row of `indices`; nothing else is read.
+    //   q        F32 [D, H, T, ns]   queries (already in the cache basis, e.g. after ggml_turbo_wht for SJ-KVaRN)
+    //   k, v     F16/Q8_0/TQ6_0 [D, rows, 1, ns]  the EXACT rows of the SJ-KVaRN cache (sink + ring, see
+    //            ggml_flash_attn_ext_set_sj_kvarn); with no body they are the whole cache (S = 0, cap = rows)
+    //   indices  I32 [topk, T, 1, ns]  absolute positions, any order, -1 = unused; positions >= the query's
+    //            causal bound min(N, QPOS0 + t + 1) are ignored (so the unused slots of ggml_top_k, which point at
+    //            masked keys, need no -1 fix up)
+    //   desc     I32 [desc_len, ns]  ggml_sj_kvarn_desc rows, one per stream (S, CAP, B, N, QPOS0, G, D, RECBYTES, ...)
+    // dst F32 [D, H, T, ns]: softmax(scale * q.K[p]) over the valid picks, applied to V[p]. No valid pick -> zeros.
+    // Picks are processed in ascending position order (result does not depend on the order top-k returned them).
+    GGML_API struct ggml_tensor * ggml_sparse_mqa(
+            struct ggml_context * ctx,
+            struct ggml_tensor  * q,
+            struct ggml_tensor  * k,
+            struct ggml_tensor  * v,
+            struct ggml_tensor  * indices,
+            struct ggml_tensor  * desc,
+            float                 scale);
+
+    // sealed body: positions S <= p < B live in SJ-KVaRN records of `body` (same pool, table and record layout as
+    // ggml_flash_attn_ext_set_sj_kvarn); picks in the sink or the ring are read from k / v
+    GGML_API void ggml_sparse_mqa_set_sj_kvarn(
+            struct ggml_tensor * a,
+            struct ggml_tensor * body,
+            int32_t              bits_k,
+            int32_t              bits_v);
+
+    GGML_API bool ggml_sparse_mqa_is_sj_kvarn(const struct ggml_tensor * a);
+
+    // Top-k selection for ggml_sparse_mqa, built from ggml_lightning_indexer (Q8_0 keys [128, 1, n_kv, ns] on CUDA take
+    // the INT8 tensor-core scorer for >= 8 tokens and the DP4A scorer below that) + ggml_top_k. mask is the range mask of
+    // ggml_lightning_indexer (I32 [2, T, 1, ns] = [0, causal bound)). The T tokens are scored in tiles so that a tile's
+    // F32 scores [n_kv, tile] stay under max_score_bytes (0 = 512 MiB). Returns I32 [topk, T, 1, ns].
+    GGML_API struct ggml_tensor * ggml_sparse_mqa_select(
+            struct ggml_context * ctx,
+            struct ggml_tensor  * q,
+            struct ggml_tensor  * k,
+            struct ggml_tensor  * weights,
+            struct ggml_tensor  * mask,
+            int32_t               topk,
+            size_t                max_score_bytes);
+
+    // Prefill batches: true when the per-query gather is expected to beat a masked tiled pass (flash attention over the
+    // whole context with a top-k mask) at this context depth. The crossover is a measured setting: GGML_SMQA_XOVER
+    // (tokens of depth, default 12288 = an ESTIMATE, 0 = always gather, -1 = never gather).
+    GGML_API bool ggml_sparse_mqa_prefer_gather(int64_t depth, int64_t n_tokens, int64_t topk);
 
     // Fused QSA k-pool update: mean over kpool raw rows -> RMSNorm -> RoPE -> scatter into pooled cache.
     // Writes pooled rows in-place through the returned view tensor; skips entries with dst_rows[p] < 0.
