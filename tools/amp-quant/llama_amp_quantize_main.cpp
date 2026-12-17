@@ -625,33 +625,44 @@ static bool try_load_m5_shard(
         const std::array<uint8_t, 32> & cfg_sha,
         std::vector<uint8_t> & hot, std::vector<uint8_t> & cold,
         std::vector<float> & sc_hot, std::vector<float> & sc_cold, std::string & rows) {
+    // Nothing read from a shard is visible to the caller unless the whole file validates: a rejected shard leaves the
+    // scales at 1.0 and the rows empty, so a fresh encode starts from a clean state (no rows or scales of a corrupt file).
+    auto reject = [&]() {
+        rows.clear();
+        std::fill(sc_hot.begin(), sc_hot.end(), 1.0f);
+        std::fill(sc_cold.begin(), sc_cold.end(), 1.0f);
+        return false;
+    };
+    rows.clear();
     std::ifstream ifs(shard_path, std::ios::binary);
-    if (!ifs) return false;
+    if (!ifs) return reject();
     ShardHeader hdr{};
     ifs.read(reinterpret_cast<char *>(&hdr), sizeof(hdr));
-    if (ifs.gcount() != (std::streamsize) sizeof(hdr) || std::memcmp(hdr.magic, "AMPM5S01", 8) != 0) return false;
-    if (hdr.dst_type != (int32_t) t_hot || hdr.reserved != (uint32_t) t_cold || hdr.K != K || hdr.M != M || hdr.E != E) return false;
-    if (std::memcmp(hdr.config_sha256, cfg_sha.data(), 32) != 0) return false;
+    if (ifs.gcount() != (std::streamsize) sizeof(hdr) || std::memcmp(hdr.magic, "AMPM5S01", 8) != 0) return reject();
+    if (hdr.dst_type != (int32_t) t_hot || hdr.reserved != (uint32_t) t_cold || hdr.K != K || hdr.M != M || hdr.E != E) return reject();
+    if (std::memcmp(hdr.config_sha256, cfg_sha.data(), 32) != 0) return reject();
     const uint64_t fixed = (uint64_t) hot.size() + cold.size() + sc_hot.size() * sizeof(float) + sc_cold.size() * sizeof(float);
-    if (hdr.payload_bytes < fixed || hdr.payload_bytes - fixed > (64ull << 20)) return false; // the exact payload length is part of the contract
-    rows.assign((size_t) (hdr.payload_bytes - fixed), '\0');
+    if (hdr.payload_bytes < fixed || hdr.payload_bytes - fixed > (64ull << 20)) return reject(); // the exact payload length is part of the contract
+    std::string tmp_rows((size_t) (hdr.payload_bytes - fixed), '\0');
     ifs.read(reinterpret_cast<char *>(hot.data()), (std::streamsize) hot.size());
     ifs.read(reinterpret_cast<char *>(cold.data()), (std::streamsize) cold.size());
     ifs.read(reinterpret_cast<char *>(sc_hot.data()), (std::streamsize) (sc_hot.size() * sizeof(float)));
     ifs.read(reinterpret_cast<char *>(sc_cold.data()), (std::streamsize) (sc_cold.size() * sizeof(float)));
-    ifs.read(&rows[0], (std::streamsize) rows.size());
-    if (!ifs) return false;
+    if (!tmp_rows.empty()) ifs.read(&tmp_rows[0], (std::streamsize) tmp_rows.size());
+    if (!ifs) return reject();
     char extra = 0;
     ifs.read(&extra, 1);
-    if (ifs.gcount() != 0) return false; // trailing bytes: not our file
+    if (ifs.gcount() != 0) return reject(); // trailing bytes: not our file
     amp::Sha256 sha;
     sha.update(hot.data(), hot.size());
     sha.update(cold.data(), cold.size());
     sha.update(sc_hot.data(), sc_hot.size() * sizeof(float));
     sha.update(sc_cold.data(), sc_cold.size() * sizeof(float));
-    sha.update(rows.data(), rows.size());
+    sha.update(tmp_rows.data(), tmp_rows.size());
     const auto got = sha.finish();
-    return std::memcmp(got.data(), hdr.payload_sha256, 32) == 0;
+    if (std::memcmp(got.data(), hdr.payload_sha256, 32) != 0) return reject();
+    rows = std::move(tmp_rows); // published only after the checksum matched
+    return true;
 }
 
 enum class SmokeStatus {
@@ -1079,6 +1090,8 @@ int main(int argc, char ** argv) {
     std::string m5_shift_str   = "pow2";      // --m5-nvfp4-shift
     std::string m5_inexact_str = "refuse";    // --m5-nvfp4-inexact
     std::string m5_report_path;               // --m5-report
+    fs::path    m5_report_tmp;                // unique temp the report is written to, then atomically moved onto m5_report_path
+    std::ofstream m5_report;
     bool        keep_indexers_bf16 = false; // --keep-indexers-bf16
     bool        keep_hc_shexp_q8 = false; // --keep-hc-shexp-q8
     bool        protect_early_moe = false; // --protect-early-moe
@@ -1551,11 +1564,19 @@ int main(int argc, char ** argv) {
             fprintf(stderr, "ERROR: --m5-plan cannot be combined with --shard-worker\n");
             return 2;
         }
+        if (!plan_file_path.empty()) {
+            // The M5 plan owns every routed-expert tensor and its byte count; an ordinary plan-file would rebuild the budget from the unsplit types.
+            fprintf(stderr, "ERROR: --m5-plan cannot be combined with --plan-file (the plan owns the routed experts and their bytes; override tiers by editing the M5 plan, or use --plan-file alone for an all-one-tier control)\n");
+            return 2;
+        }
         // sparse-attention gradients must never silently turn dense (see amp_yaqa.cpp, AMP_YAQA_REQUIRE_MASK)
+        // Forced (overwrites an inherited =0) and part of the YAQA cache key, so an old dense-approximation result is never reused.
 #ifdef _WIN32
         _putenv_s("AMP_YAQA_REQUIRE_MASK", "1");
+        _putenv_s("AMP_YAQA_M5_OPS", "1");
 #else
-        setenv("AMP_YAQA_REQUIRE_MASK", "1", 0);
+        setenv("AMP_YAQA_REQUIRE_MASK", "1", 1);
+        setenv("AMP_YAQA_M5_OPS", "1", 1);
 #endif
         if (m5_shift_str == "pow2")      m5_shift = amp::AMP_M5_SHIFT_POW2;
         else if (m5_shift_str == "none") m5_shift = amp::AMP_M5_SHIFT_NONE;
@@ -1802,15 +1823,35 @@ int main(int argc, char ** argv) {
     }
     if (m5_active) {
         // the plan's expert count must be the model's: the runtime loader validates every perm against the model-wide count
-        const int64_t ec_key = gguf_find_key(gf_in, (arch + ".expert_count").c_str());
-        if (ec_key >= 0) {
-            const int64_t model_e = (int64_t) gguf_get_val_u32(gf_in, ec_key);
-            if (model_e != m5_shape.n_expert) {
-                fprintf(stderr, "ERROR: --m5-plan has %lld experts per layer but the model says %s.expert_count = %lld\n",
-                        (long long) m5_shape.n_expert, arch.c_str(), (long long) model_e);
-                cleanup_in();
-                return 2;
-            }
+        const std::string ec_name = arch + ".expert_count";
+        const int64_t ec_key = gguf_find_key(gf_in, ec_name.c_str());
+        if (ec_key < 0) {
+            fprintf(stderr, "ERROR: the model has no '%s' metadata; cannot check the plan's expert count\n", ec_name.c_str());
+            cleanup_in();
+            return 2;
+        }
+        int64_t model_e = -1;
+        switch (gguf_get_kv_type(gf_in, ec_key)) { // a scalar integer of any width; the getter aborts on a wrong type, so ask first
+            case GGUF_TYPE_UINT8:  model_e = gguf_get_val_u8(gf_in, ec_key);  break;
+            case GGUF_TYPE_INT8:   model_e = gguf_get_val_i8(gf_in, ec_key);  break;
+            case GGUF_TYPE_UINT16: model_e = gguf_get_val_u16(gf_in, ec_key); break;
+            case GGUF_TYPE_INT16:  model_e = gguf_get_val_i16(gf_in, ec_key); break;
+            case GGUF_TYPE_UINT32: model_e = gguf_get_val_u32(gf_in, ec_key); break;
+            case GGUF_TYPE_INT32:  model_e = gguf_get_val_i32(gf_in, ec_key); break;
+            case GGUF_TYPE_UINT64: { const uint64_t v = gguf_get_val_u64(gf_in, ec_key); model_e = v > (uint64_t) INT64_MAX ? -1 : (int64_t) v; } break;
+            case GGUF_TYPE_INT64:  model_e = gguf_get_val_i64(gf_in, ec_key); break;
+            default: break;
+        }
+        if (model_e < 2 || model_e > 32767) {
+            fprintf(stderr, "ERROR: '%s' is not a scalar integer in 2..32767 (type %d)\n", ec_name.c_str(), (int) gguf_get_kv_type(gf_in, ec_key));
+            cleanup_in();
+            return 2;
+        }
+        if (model_e != m5_shape.n_expert) {
+            fprintf(stderr, "ERROR: --m5-plan has %lld experts per layer but the model says %s = %lld\n",
+                    (long long) m5_shape.n_expert, ec_name.c_str(), (long long) model_e);
+            cleanup_in();
+            return 2;
         }
     }
     if (moe_bucket_split > 0.0 && arch != "qwen4exp" && arch != "deepseek41") {
@@ -1839,6 +1880,21 @@ int main(int argc, char ** argv) {
         model_work_dir = fs::path(work_dir) / fp_hex;
         shard_dir      = model_work_dir / "shards";
         lock_path      = model_work_dir / "amp_quant.lock";
+        if (!m5_report_path.empty()) { // the managed work directory (auto.ampcal, auto.ampyaqa, shards, lock) is not a place for the report
+            std::error_code e1, e2;
+            const fs::path rp = fs::weakly_canonical(fs::path(m5_report_path), e1);
+            const fs::path wd = fs::weakly_canonical(model_work_dir, e2);
+            bool inside = false;
+            if (!e1 && !e2) {
+                const fs::path rel = rp.lexically_relative(wd);
+                inside = !rel.empty() && *rel.begin() != "..";
+            }
+            if (inside || paths_alias(m5_report_path, lock_path.string())) {
+                fprintf(stderr, "ERROR: --m5-report '%s' is inside the managed work directory '%s' (calibration, YAQA and shard files live there and are cleaned up)\n",
+                        m5_report_path.c_str(), model_work_dir.string().c_str());
+                return 2;
+            }
+        }
         if (!dump_plan_path.empty() &&
             (paths_alias(dump_plan_path, lock_path.string()) ||
              paths_alias(dump_plan_path, (model_work_dir / "auto.ampcal").string()) ||
@@ -2964,6 +3020,11 @@ int main(int argc, char ** argv) {
             std::error_code ec;
             fs::remove(tmp_out_path, ec);
         }
+        if (!m5_report_tmp.empty()) {
+            if (m5_report.is_open()) m5_report.close();
+            std::error_code ec;
+            fs::remove(m5_report_tmp, ec);
+        }
         if (ggml_bucket_meta) ggml_free(ggml_bucket_meta);
         gguf_free(gf_out);
         cleanup_in();
@@ -3354,12 +3415,12 @@ int main(int argc, char ** argv) {
     };
 
     // [M5] per-expert-matrix report (one row each): what tier it got and, for MXFP4 sources, whether the move was exact.
-    std::ofstream m5_report;
     uint64_t m5_rows_native = 0, m5_rows_nv_exact = 0, m5_rows_nv_inexact = 0, m5_rows_ai = 0;
     uint64_t m5_rows_written = 0, m5_tensors_fresh = 0, m5_tensors_resumed = 0;
     if (m5_active && !m5_report_path.empty()) {
-        m5_report.open(m5_report_path, std::ios::trunc);
-        if (!m5_report) return fail_write("cannot open --m5-report file '" + m5_report_path + "'");
+        m5_report_tmp = amp::make_unique_tmp_path(fs::path(m5_report_path));
+        m5_report.open(m5_report_tmp, std::ios::trunc);
+        if (!m5_report) return fail_write("cannot open the --m5-report temp file '" + m5_report_tmp.string() + "'");
         m5_report << "tensor\tlayer\texpert\tgroup\tslot\ttier\texact\tshift_pow2\tscale_spread\tflushed_blocks\tsaturated_blocks\tenergy_lost_rel\n";
     }
 
@@ -3500,6 +3561,11 @@ int main(int argc, char ** argv) {
                 }
                 continue;
             }
+
+            // A shard that failed validation (or was never there) must leave no rows or scales behind in this fresh encode.
+            m5_rows_txt.clear();
+            std::fill(m5_scale_hot.begin(),  m5_scale_hot.end(),  1.0f);
+            std::fill(m5_scale_cold.begin(), m5_scale_cold.end(), 1.0f);
 
             raw_in.resize(raw_bytes);
             fin.seekg((std::streamoff) in_off, std::ios::beg);
@@ -3938,6 +4004,8 @@ int main(int argc, char ** argv) {
         if (m5_report.is_open()) {
             m5_report.close();
             if (!m5_report) { fprintf(stderr, "ERROR: writing --m5-report '%s' failed\n", m5_report_path.c_str()); return 3; }
+            if (!amp::atomic_replace_file(m5_report_tmp, fs::path(m5_report_path))) { fprintf(stderr, "ERROR: could not publish --m5-report '%s'\n", m5_report_path.c_str()); return 3; }
+            m5_report_tmp.clear();
         }
         // one row per expert matrix: 2 matrices per layer, E experts each
         uint64_t m5_rows_expected = 0;

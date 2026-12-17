@@ -333,6 +333,10 @@ void amp_yaqa_finalize_moe_diag_rows(
 
 AmpYaqaSummary amp_run_yaqa_collection(const AmpYaqaOptions & opts);
 
+// [M5-ENC] Tag of the sparse-attention / NemoChonk backward policy read from AMP_YAQA_REQUIRE_MASK, AMP_YAQA_M5_OPS and
+// AMP_YAQA_MAX_MASK_ELEMS; empty when the M5 policy is off. Part of the YAQA cache key.
+std::string amp_yaqa_mask_policy_tag();
+
 std::string amp_compute_yaqa_cache_hex(
         const std::array<uint8_t, 32> & model_sha,
         const std::array<uint8_t, 32> & cal_toc_sha,

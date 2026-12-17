@@ -21,12 +21,14 @@ sizes, it does not replace a run through the normal runtime.
 """
 import argparse, collections, os, struct, sys, tempfile
 
-BITS = {"mx4": 4.25, "nv4": 4.5, "ait4": 4.125, "ait4m": 4.078125, "aif35": 3.5625, "ait3": 3.125,
+BITS = {"mx4": 4.25, "nv4": 4.5, "ait4": 4.125, "ait4m": 4.078125, "aif35": 3.5625, "ait3": 3.125, "ait3m": 3.078125,
         "aif25": 2.5625, "ait2": 2.125, "ait2m": 2.078125}
 GIB = 1024 ** 3
 
 
 def expert_bytes(tier, latent=768, ff=4096):
+    if tier not in BITS:
+        raise SystemExit("unknown tier '%s' (known: %s)" % (tier, ", ".join(sorted(BITS))))
     return 2 * latent * ff * BITS[tier] / 8.0
 
 
@@ -68,6 +70,19 @@ def read_plan(path):
             i += 1
         i += 1
     return tiers, hot
+
+
+def check_plan(name, plan_tiers, plan_hot, config, tr):
+    """The simulator must simulate the plan it was given, not a quiet substitute."""
+    ht, ct = config[0], config[1]
+    if tuple(plan_tiers) != (ht, ct):
+        raise SystemExit("config %s asks for tiers %s/%s but its plan file says %s/%s" % (name, ht, ct, plan_tiers[0], plan_tiers[1]))
+    missing = [l for l in tr["layers"] if l not in plan_hot]
+    if missing:
+        raise SystemExit("config %s: the plan has no entry for traced layers %s" % (name, missing))
+    for l in tr["layers"]:
+        if len(plan_hot[l]) != tr["n_expert"]:
+            raise SystemExit("config %s: plan layer %d has %d experts, the trace has %d" % (name, l, len(plan_hot[l]), tr["n_expert"]))
 
 
 def decode_counts(tr):
@@ -256,6 +271,13 @@ def selftest():
             f.write(bytes([1, 0]) + struct.pack("<H", 0) + struct.pack("<%dH" % len(ids), *ids))
     tr = read_seq(path)
     assert len(tr["tokens"]) == n_tok and tr["layers"] == layers
+    for t in ("mx4", "nv4", "ait4", "ait4m", "aif35", "ait3", "ait3m", "aif25", "ait2", "ait2m"):
+        assert expert_bytes(t) > 0                      # every tier the encoder supports is known here
+    try:
+        check_plan("X", ("mx4", "aif25"), {1: [True] * E}, ("mx4", "aif25", 0.4), tr)
+        raise AssertionError("a plan missing traced layers must be refused")
+    except SystemExit:
+        pass
     cfg = {"A": ("mx4", "aif25", 0.4), "B": ("aif25", "aif25", 0.0)}
     tot_gib = n_l * E * expert_bytes("mx4") / GIB
     rows, _ = run(tr, cfg, [0.0, tot_gib * 0.25, tot_gib * 0.5, tot_gib * 2], ["lru", "oracle", "b2"], 25.0, {})
@@ -300,7 +322,9 @@ def main():
         p = rest.split(",")
         configs[name] = (p[0], p[1], float(p[2]))
         if len(p) > 3:
-            plans[name] = read_plan(p[3])[1]
+            ptiers, phot = read_plan(p[3])
+            check_plan(name, ptiers, phot, configs[name], tr)
+            plans[name] = phot
     rows, n = run(tr, configs, [float(x) for x in a.cache_gib.split(",")], a.policies.split(","), a.bw_gbs, plans)
     print_rows(rows, n, a.bw_gbs)
 

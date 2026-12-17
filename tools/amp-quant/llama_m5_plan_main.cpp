@@ -128,6 +128,11 @@ int main(int argc, char ** argv) {
         fprintf(stderr, "ERROR: %s\n", err.c_str());
         return 2;
     }
+    if (!a.uniform_out.empty() && t_uni.repack) {
+        // an ordinary --plan-file cannot convert MXFP4 -> NVFP4 (no repack, no per-expert scale tensors); the NVFP4 arm only exists inside an M5 plan
+        fprintf(stderr, "ERROR: --uniform-tier %s needs the MXFP4 -> NVFP4 repack with per-expert scales, which a plain plan-file cannot do; use a native or AI+ tier for the control arm\n", t_uni.name.c_str());
+        return 2;
+    }
 
     // ---- usage counts per layer ---------------------------------------------------------------------------
     std::map<int, std::vector<double>> usage;

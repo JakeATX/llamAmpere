@@ -1288,6 +1288,8 @@ struct AmpReverseTape::Impl {
     // (too many elements) is an error in strict mode instead of a silent dense-attention gradient. Off by default because for plain
     // causal attention the null-mask path is exact (causality comes from pos_offset).
     bool                            require_mask        = [] { const char * e = std::getenv("AMP_YAQA_REQUIRE_MASK"); return e && e[0] == '1'; }();
+    // [M5-ENC] AMP_YAQA_M5_OPS=1: LayerNorm backward and left-pad PAD backward. Off = the exact previous behaviour (LayerNorm unhandled, PAD slices from 0).
+    bool                            m5_ops              = [] { const char * e = std::getenv("AMP_YAQA_M5_OPS"); return e && e[0] == '1'; }();
     double                          cb_d2h_ms           = 0.0;
     int32_t                         cap_nodes_taken     = 0;
     const CaptureProfile *          active_cap_prof     = nullptr;
@@ -2261,6 +2263,14 @@ bool AmpReverseTape::Impl::sweep_backward_impl(
                 break;
             }
             case GGML_OP_NORM: {
+                if (!imp.m5_ops) { // previous behaviour: no handler
+                    record_drop(nd.op, g_out, nel, "unhandled op");
+                    if (imp.strict_unhandled) {
+                        if (err_out) *err_out = std::string("unhandled op in reverse tape: ") + ggml_op_name(nd.op);
+                        return false;
+                    }
+                    break;
+                }
                 // [M5-ENC] LayerNorm (mean + variance, no weight: weight and bias are separate MUL / ADD nodes). Needed by the
                 // NemoChonk sparse-attention indexer (indexer_q_norm / indexer_k_norm are LLM_NORM with bias).
                 // y = (x - mu) * inv_std,  inv_std = 1 / sqrt(var + eps);  dx = inv_std * (g - mean(g) - y * mean(g * y)).
@@ -2966,6 +2976,15 @@ bool AmpReverseTape::Impl::sweep_backward_impl(
 
                         const bool has_mask = (nd.src[3] && (int64_t) nd.aux_f32.size() >= T * kv_len &&
                                                nd.src[3]->ne[0] == kv_len && nd.src[3]->ne[1] >= T);
+                        if (nd.src[3] && has_mask && imp.require_mask && (nd.src[3]->ne[2] != 1 || nd.src[3]->ne[3] != 1)) {
+                            record_drop(nd.op, g_out, nel, "attention mask layout unsupported on");
+                            if (imp.strict_unhandled) {
+                                if (err_out) *err_out = "FLASH_ATTN_EXT mask has per-head or per-sequence planes ([kv, T, " + std::to_string((long long) nd.src[3]->ne[2]) + ", " +
+                                                        std::to_string((long long) nd.src[3]->ne[3]) + "]); the backward indexes one [kv, T] plane, so it cannot apply distinct head masks";
+                                return false;
+                            }
+                            break;
+                        }
                         if (nd.src[3] && !has_mask && imp.require_mask) {
                             record_drop(nd.op, g_out, nel, "attention mask not captured on");
                             if (imp.strict_unhandled) {
@@ -3330,8 +3349,10 @@ bool AmpReverseTape::Impl::sweep_backward_impl(
                     const int64_t snel = sne[0] * sne[1] * sne[2] * sne[3];
                     // [M5-ENC] left padding (ggml_pad_ext lp0..lp3 in op_params[0,2,4,6]; NemoChonk pads the query on the left
                     // along the update axis). Circular padding is not a plain slice: leave it unhandled so strict mode says so.
-                    const int64_t lp[4] = { nd.op_params[0], nd.op_params[2], nd.op_params[4], nd.op_params[6] };
-                    const bool lp_ok = nd.op_params[8] == 0 &&
+                    // Without AMP_YAQA_M5_OPS this is exactly the previous code: right padding only, left pads read as zero.
+                    const int64_t lp[4] = { imp.m5_ops ? nd.op_params[0] : 0, imp.m5_ops ? nd.op_params[2] : 0,
+                                            imp.m5_ops ? nd.op_params[4] : 0, imp.m5_ops ? nd.op_params[6] : 0 };
+                    const bool lp_ok = (!imp.m5_ops || nd.op_params[8] == 0) &&
                                        lp[0] >= 0 && lp[1] >= 0 && lp[2] >= 0 && lp[3] >= 0 &&
                                        lp[0] + sne[0] <= nd.ne[0] && lp[1] + sne[1] <= nd.ne[1] &&
                                        lp[2] + sne[2] <= nd.ne[2] && lp[3] + sne[3] <= nd.ne[3];
@@ -4686,6 +4707,17 @@ bool AmpYaqaReader::load_factor(const std::string & name, AmpYaqaFactor & out, s
     return true;
 }
 
+std::string amp_yaqa_mask_policy_tag() {
+    const char * r = std::getenv("AMP_YAQA_REQUIRE_MASK");
+    const char * m = std::getenv("AMP_YAQA_M5_OPS");
+    const bool req = r && r[0] == '1';
+    const bool ops = m && m[0] == '1';
+    if (!req && !ops) return std::string();
+    const char * c = std::getenv("AMP_YAQA_MAX_MASK_ELEMS");
+    const long long cap = (c && std::atoll(c) > 0) ? std::atoll(c) : 8388608LL;
+    return std::string("m5-policy:require_mask=") + (req ? "1" : "0") + ";m5_ops=" + (ops ? "1" : "0") + ";mask_cap=" + std::to_string(cap);
+}
+
 std::string amp_compute_yaqa_cache_hex(
         const std::array<uint8_t, 32> & model_sha,
         const std::array<uint8_t, 32> & cal_toc_sha,
@@ -4744,6 +4776,10 @@ std::string amp_compute_yaqa_cache_hex(
     ysha.update_pod(y_kcb);
     ysha.update_pod(y_moe);
     ysha.update_pod(y_strict);
+    {   // [M5-ENC] results collected under another sparse-mask policy are a different measurement; empty tag (switch off) keeps old keys
+        const std::string tag = amp_yaqa_mask_policy_tag();
+        if (!tag.empty()) ysha.update_str(tag);
+    }
     return Sha256::to_hex(ysha.finish());
 }
 

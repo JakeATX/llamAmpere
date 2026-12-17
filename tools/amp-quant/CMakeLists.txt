@@ -94,3 +94,6 @@ target_compile_features(llama-m5-scan PRIVATE cxx_std_17)
 if (LLAMA_TOOLS_INSTALL)
     install(TARGETS llama-m5-plan llama-m5-scan RUNTIME)
 endif()
+
+# the end-to-end M5 tests run these three executables next to test-amp-quant: build them with it
+add_dependencies(test-amp-quant llama-amp-quantize llama-m5-plan llama-m5-scan)
