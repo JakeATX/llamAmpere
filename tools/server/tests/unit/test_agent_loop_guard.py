@@ -88,8 +88,14 @@ def test_block_mode_replies_stay_valid(stream):
 
 
 def test_malformed_history_does_not_break_the_request():
+    # the call below is not a valid tool call for the chat parser (no type, no arguments, numeric name): whatever the
+    # server answers without the guard, it must answer the same with it, and the next valid request must work.
+    # No trailing user message: that would reset the detector before it looks at the call.
     server.start()
     msgs = [{"role": "user", "content": "x"}, {"role": "assistant", "tool_calls": [{"function": {"name": 5}}], "content": ""},
-            {"role": "tool", "content": None}, {"role": "user", "content": "go"}]
-    res = server.make_request("POST", "/v1/chat/completions", data={"messages": msgs, "agent_loop_guard": "block", "max_tokens": 2})
-    assert res.status_code == 200
+            {"role": "tool", "content": None}]
+    off = server.make_request("POST", "/v1/chat/completions", data={"messages": msgs, "max_tokens": 2})
+    on = server.make_request("POST", "/v1/chat/completions", data={"messages": msgs, "agent_loop_guard": "block", "max_tokens": 2})
+    assert on.status_code == off.status_code
+    ok = server.make_request("POST", "/v1/chat/completions", data={"messages": history(4), "agent_loop_guard": "block", "max_tokens": 2})
+    assert ok.status_code == 200

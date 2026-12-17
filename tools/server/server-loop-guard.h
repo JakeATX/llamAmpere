@@ -8,6 +8,7 @@
 #include <cctype>
 #include <cstdint>
 #include <string>
+#include <unordered_map>
 #include <vector>
 
 struct server_loop_guard {
@@ -171,8 +172,13 @@ struct event {
 
 // the same call, and its result repeats or both are explicit errors
 inline bool same_outcome(const event & a, const event & b) {
-    return a.sig == b.sig && a.has_res && b.has_res && ((a.err && b.err) || a.res == b.res);
+    // the error status must match: a change of status starts a new chain
+    return a.sig == b.sig && a.has_res && b.has_res && a.err == b.err && (a.err || a.res == b.res);
 }
+
+static constexpr size_t MAX_STRUCTURED = 64 * 1024;   // larger results are not parsed
+// analysis budget (checked before any work; over budget = detection skipped, no error)
+static constexpr size_t MAX_CALLS = 256, MAX_RESULTS = 256, MAX_ID_BYTES = 256;
 
 // a structured value that really signals an error: not null, not empty, not false, not 0
 inline bool meaningful(const common_json & v) {
@@ -188,7 +194,7 @@ inline bool meaningful(const common_json & v) {
 inline bool text_is_error(const std::string & text) {
     const size_t b = text.find_first_not_of(" \t\r\n");
     if (b != std::string::npos && (text[b] == '{' || text[b] == '[')) {
-        if (text.size() <= (1u << 20)) {
+        if (text.size() <= MAX_STRUCTURED) {
             common_json j = common_json::parse_no_throw(text);
             if (!j.is_discarded()) {
                 if (!j.is_object()) { return false; }
@@ -208,7 +214,7 @@ inline bool text_is_error(const std::string & text) {
                 return false;
             }
         }
-        return false;   // JSON too large to read, or broken: no failure claim
+        // JSON too large to read: treated as unstructured text, prefix check only (a '{' start matches no prefix)
     }
     std::string s = text.substr(b == std::string::npos ? text.size() : b, 48);
     for (auto & c : s) { c = (char) std::tolower((unsigned char) c); }
@@ -268,15 +274,36 @@ inline std::string clean_name(const std::string & s) {
     return o;
 }
 
-// events of the tool-calling assistant messages after the last user message (at most 64 such messages)
-inline std::vector<std::vector<event>> collect(const common_json & messages) {
+// events of the tool-calling assistant messages after the last user message (at most 64 such messages).
+// over_budget = more than MAX_CALLS calls / MAX_RESULTS results in the window or an id longer than MAX_ID_BYTES:
+// the caller skips detection.
+inline std::vector<std::vector<event>> collect(const common_json & messages, bool & over_budget) {
     std::vector<std::vector<event>> out;
+    over_budget = false;
     if (!messages.is_array()) { return out; }
     const size_t n = messages.size();
     size_t lo = n > 512 ? n - 512 : 0;
     for (size_t i = n; i-- > lo;) {
         if (role_of(messages.at(i)) == "user") { lo = i + 1; break; }
     }
+    {   // budget first, cheap counts only
+        size_t calls = 0, results = 0;
+        for (size_t i = lo; i < n; ++i) {
+            const common_json & m = messages.at(i);
+            const std::string r = role_of(m);
+            if (r == "tool" || r == "function") { ++results; }
+            else if (r == "assistant" && m.contains("tool_calls") && m.at("tool_calls").is_array()) { calls += m.at("tool_calls").size(); }
+            if (calls > MAX_CALLS || results > MAX_RESULTS) { over_budget = true; return out; }
+        }
+    }
+    auto id_of = [&](const common_json & o, const char * key, std::string & id) -> bool {
+        id.clear();
+        if (o.is_object() && o.contains(key) && o.at(key).is_string()) {
+            id = o.at(key).get<std::string>();
+            if (id.size() > MAX_ID_BYTES) { over_budget = true; return false; }
+        }
+        return true;
+    };
     for (size_t i = lo; i < n; ++i) {
         const common_json & m = messages.at(i);
         if (role_of(m) != "assistant" || !m.contains("tool_calls") || !m.at("tool_calls").is_array()) { continue; }
@@ -290,23 +317,25 @@ inline std::vector<std::vector<event>> collect(const common_json & messages) {
             results.push_back(&messages.at(j));
         }
         std::vector<bool> used(results.size(), false);
-        std::vector<event> evs(calls.size());
-        std::vector<int> pick(calls.size(), -1);
-        auto tc_id = [](const common_json & o, const char * key) -> std::string {
-            return o.is_object() && o.contains(key) && o.at(key).is_string() ? o.at(key).get<std::string>() : "";
-        };
-        for (size_t c = 0; c < calls.size(); ++c) {                      // pair by id first
-            const std::string id = tc_id(calls.at(c), "id");
-            if (id.empty()) { continue; }
-            for (size_t r = 0; r < results.size(); ++r) {
-                if (!used[r] && tc_id(*results[r], "tool_call_id") == id) { used[r] = true; pick[c] = (int) r; break; }
-            }
+        std::unordered_map<std::string, size_t> by_id;      // first result per id
+        std::vector<size_t> idless;                         // results without an id, in order
+        std::string id;
+        for (size_t r = 0; r < results.size(); ++r) {
+            if (!id_of(*results[r], "tool_call_id", id)) { out.clear(); return out; }
+            if (id.empty()) { idless.push_back(r); } else { by_id.emplace(id, r); }
         }
+        std::vector<int> pick(calls.size(), -1);
+        for (size_t c = 0; c < calls.size(); ++c) {                      // pair by id first
+            if (!id_of(calls.at(c), "id", id)) { out.clear(); return out; }
+            if (id.empty()) { continue; }
+            auto it = by_id.find(id);
+            if (it != by_id.end() && !used[it->second]) { used[it->second] = true; pick[c] = (int) it->second; }
+        }
+        size_t next_idless = 0;
         for (size_t c = 0; c < calls.size(); ++c) {                      // then in order, id-less results only
             if (pick[c] >= 0) { continue; }
-            for (size_t r = 0; r < results.size(); ++r) {
-                if (!used[r] && tc_id(*results[r], "tool_call_id").empty()) { used[r] = true; pick[c] = (int) r; break; }
-            }
+            while (next_idless < idless.size() && used[idless[next_idless]]) { ++next_idless; }
+            if (next_idless < idless.size()) { used[idless[next_idless]] = true; pick[c] = (int) idless[next_idless]; }
         }
         std::vector<event> kept;
         for (size_t c = 0; c < calls.size(); ++c) {
@@ -330,19 +359,15 @@ inline std::vector<std::vector<event>> collect(const common_json & messages) {
     return out;
 }
 
-inline const event * find_sig(const std::vector<event> & v, uint64_t sig) {
-    for (const auto & e : v) { if (e.sig == sig) { return &e; } }
-    return nullptr;
-}
-
 inline report analyze(const common_json & messages, const config & cfg) {
     report rep;
     if (cfg.mode == MODE_OFF) { return rep; }
     try {
         const int warn_at  = std::max(2, cfg.warn_at);
         const int block_at = std::max(warn_at, cfg.block_at);
-        const auto msgs = collect(messages);
-        if (msgs.empty()) { return rep; }
+        bool over = false;
+        const auto msgs = collect(messages, over);
+        if (over || msgs.empty()) { return rep; }   // over the analysis budget: skip detection, no error
         std::string best_name;
         int best = 0;
         bool best_cycle = false;
@@ -352,20 +377,24 @@ inline report analyze(const common_json & messages, const config & cfg) {
             for (auto & b : rep.blocked) { if (b.sig == sig) { return; } }
             rep.blocked.push_back({sig, name, cnt, cyc});
         };
+        // first event per signature in each message, indexed once
+        std::vector<std::unordered_map<uint64_t, const event *>> idx(msgs.size());
+        for (size_t k = 0; k < msgs.size(); ++k) {
+            for (const auto & e : msgs[k]) { idx[k].emplace(e.sig, &e); }
+        }
         const auto & last = msgs.back();
         for (const auto & ev : last) {
             if (!ev.has_res) { continue; }
             int cnt = 1;
-            bool had_err = ev.err;
-            event cur = ev;
+            const event * cur = &ev;
             for (size_t k = msgs.size() - 1; k-- > 0;) {
-                const event * prev = find_sig(msgs[k], ev.sig);
-                if (prev == nullptr || !same_outcome(*prev, cur)) { break; }
-                cur = *prev;
-                had_err = had_err || cur.err;
+                auto it = idx[k].find(ev.sig);
+                if (it == idx[k].end() || !same_outcome(*it->second, *cur)) { break; }
+                cur = it->second;
                 ++cnt;
             }
-            if (cnt >= block_at && had_err) { note_block(ev.sig, ev.name, cnt, false); }
+            // hard rule: the most recent result is a real error and the run of errors (a status change ends it) is long enough
+            if (cnt >= block_at && ev.err) { note_block(ev.sig, ev.name, cnt, false); }
             if (cnt > best) { best = cnt; best_name = ev.name; best_cycle = false; }
         }
         // cycles of 2..6 flattened calls (calls inside a message are ordered by signature)
@@ -393,13 +422,13 @@ inline report analyze(const common_json & messages, const config & cfg) {
             }
             if (seen.size() < 2) { continue; }                       // a single call repeating is the repeat rule
             if (reps >= block_at) {
-                // only members whose own repeated results include an error are cut
+                // a member is cut only when every occurrence of it in the cycle (so its most recent one too) is an error
                 const size_t lo = nf - (size_t) reps * p;
                 for (uint64_t sg : seen) {
-                    bool e = false;
+                    bool all_err = true;
                     std::string nm;
-                    for (size_t j = lo; j < nf; ++j) { if (flat[j].sig == sg) { e = e || flat[j].err; nm = flat[j].name; } }
-                    if (e) { note_block(sg, nm, reps, true); }
+                    for (size_t j = lo; j < nf; ++j) { if (flat[j].sig == sg) { all_err = all_err && flat[j].err; nm = flat[j].name; } }
+                    if (all_err) { note_block(sg, nm, reps, true); }
                 }
             }
             if (reps > best) { best = reps; best_name = names; best_cycle = true; }
@@ -469,7 +498,7 @@ inline bool apply_warning(common_json & messages, const std::string & note) {
 // Non-streaming OpenAI chat response: remove only the blocked tool calls. If none are left the choice ends with
 // finish_reason "stop" and the notice as content. Notice and response field come from the calls really removed.
 // Returns the number of calls removed.
-inline int filter_response(common_json & resp, const report & rep) {
+inline int filter_response(common_json & resp, const report & rep, std::string * what = nullptr) {
     int removed = 0;
     if (rep.level != LEVEL_BLOCK) { return 0; }
     try {
@@ -514,6 +543,7 @@ inline int filter_response(common_json & resp, const report & rep) {
             int top = 0;
             for (const auto & g : gone) { names += (names.empty() ? "" : ", ") + clean_name(g.name); top = std::max(top, g.count); }
             resp["agent_loop_guard"] = { {"action", "blocked"}, {"blocked_calls", removed}, {"names", names}, {"count", top} };
+            if (what) { *what = names + " (up to " + std::to_string(top) + " identical attempts)"; }
         }
     } catch (...) {}
     return removed;

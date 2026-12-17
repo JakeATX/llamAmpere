@@ -15836,9 +15836,10 @@ std::unique_ptr<server_res_generator> server_routes::handle_completions_impl(
         auto build_final = [build_final_raw, res_type, agent_loop_rep](std::vector<server_task_result_ptr> & results) -> json {
             json j = build_final_raw(results);
             if (agent_loop_rep && agent_loop_rep->level == agent_loop::LEVEL_BLOCK && res_type == TASK_RESPONSE_TYPE_OAI_CHAT) {
-                const int n = agent_loop::filter_response(j, *agent_loop_rep);
+                std::string what;
+                const int n = agent_loop::filter_response(j, *agent_loop_rep, &what);
                 if (n > 0) {
-                    SRV_WRN("agent-loop-guard ENGAGED: blocked %d repeated tool call(s): %s\n", n, agent_loop_rep->reason.c_str());
+                    SRV_WRN("agent-loop-guard ENGAGED: blocked %d repeated tool call(s): %s\n", n, what.c_str());
                 }
             }
             return j;
@@ -16742,7 +16743,7 @@ void server_routes::init_routes() {
             files,
             session);
         if (loop_warned) {
-            SRV_WRN("agent-loop-guard ENGAGED: warning appended to the prompt (%s)\n", loop_reason.c_str());
+            SRV_WRN("agent-loop-guard ENGAGED: notice added to messages (%s)\n", loop_reason.c_str());
         }
         return handle_completions_impl(
             req,

@@ -3,6 +3,7 @@
 #include "server-task.h"
 
 #include <algorithm>
+#include <chrono>
 #include <climits>
 #include <cstdio>
 #include <cstdlib>
@@ -326,6 +327,70 @@ static void agent_loop_tests() {
         CHECK(two.at("choices").at(1).at("message").at("tool_calls").size() == 1);
     }
 
+    // --- review round 2
+    {   // identical content, error status changes: the run restarts, nothing is blocked
+        J m = start(); int id = 0;
+        for (int i = 0; i < 5; ++i) {
+            turn(m, id, {{"finish", "{}", "done"}});
+            m[m.size() - 1]["is_error"] = (i == 0);
+        }
+        const auto r = run(m);
+        CHECK(r.level != al::LEVEL_BLOCK && r.blocked.empty() && !al::is_blocked(r, "finish", J::parse("{}")));
+        // five real errors in a row do block
+        J e = start(); id = 0;
+        for (int i = 0; i < 5; ++i) { turn(e, id, {{"finish", "{}", "done"}}); e[e.size() - 1]["is_error"] = true; }
+        CHECK(run(e).level == al::LEVEL_BLOCK);
+        // error x4 then success: most recent result is not an error
+        J f = start(); id = 0;
+        for (int i = 0; i < 5; ++i) { turn(f, id, {{"finish", "{}", "done"}}); f[f.size() - 1]["is_error"] = (i < 4); }
+        CHECK(!al::is_blocked(run(f), "finish", J::parse("{}")));
+        // four identical successes, then the same content flagged as an error: one error only, a new chain
+        J g = start(); id = 0;
+        for (int i = 0; i < 5; ++i) { turn(g, id, {{"finish", "{}", "done"}}); g[g.size() - 1]["is_error"] = (i == 4); }
+        CHECK(run(g).blocked.empty() && run(g).level == al::LEVEL_NONE);
+    }
+    {   // cycle [A err, B ok, A ok] x5: A's most recent result succeeded, nothing is cut
+        J m = start(); int id = 0;
+        for (int i = 0; i < 5; ++i) {
+            turn(m, id, {{"a", "{}", "Error: x"}});
+            turn(m, id, {{"b", "{}", "fine"}});
+            turn(m, id, {{"a", "{}", "fine again"}});
+        }
+        const auto r = run(m);
+        CHECK(r.blocked.empty() && r.level != al::LEVEL_BLOCK);
+        CHECK(!al::is_blocked(r, "a", J::parse("{}")) && !al::is_blocked(r, "b", J::parse("{}")));
+    }
+    {   // budget: thousands of parallel calls and a 1 MiB id finish fast, no detection, no error
+        J m = start(); int id = 0;
+        std::vector<tcall> many;
+        for (int i = 0; i < 3000; ++i) { many.push_back({"t", "{\"i\":" + std::to_string(i) + "}", "Error: x"}); }
+        turn(m, id, many);
+        m.push_back(J{{"role", "tool"}, {"tool_call_id", std::string(1 << 20, 'z')}, {"content", "x"}});
+        const auto t0 = std::chrono::steady_clock::now();
+        const auto r = run(m);
+        CHECK(r.level == al::LEVEL_NONE);
+        // within the call budget but one huge id: skipped as well
+        J k = start(); id = 0;
+        for (int i = 0; i < 6; ++i) { turn(k, id, {{"read", "{}", ERR}}); }
+        k.push_back(J{{"role", "assistant"}, {"tool_calls", J::array({J{{"id", std::string(1 << 20, 'q')}, {"function", J{{"name", "read"}, {"arguments", "{}"}}}}})}});
+        k.push_back(J{{"role", "tool"}, {"tool_call_id", std::string(1 << 20, 'q')}, {"content", "x"}});
+        CHECK(run(k).level == al::LEVEL_NONE);
+        // 250 parallel calls (inside the budget) are handled quickly
+        J p = start(); id = 0;
+        for (int i = 0; i < 5; ++i) {
+            std::vector<tcall> par;
+            for (int c = 0; c < 50; ++c) { par.push_back({"t" + std::to_string(c), "{}", "Error: x"}); }
+            turn(p, id, par);
+        }
+        const auto rp = run(p);
+        CHECK(rp.level == al::LEVEL_BLOCK && rp.blocked.size() == 50);
+        const double secs = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+        CHECK(secs < 2.0);
+        // a result above 64 KiB is not parsed as JSON: an "error" key inside it does not count
+        const std::string bigjson = "{\"success\":false,\"pad\":\"" + std::string(70000, 'p') + "\"}";
+        CHECK(!al::text_is_error(bigjson));
+    }
+
     // --- untrusted input must not throw
     {
         const char * bad[] = {
@@ -355,9 +420,14 @@ static void agent_loop_tests() {
         J m = start(); int id = 0;
         const std::string big(2 * 1024 * 1024, 'x');
         for (int i = 0; i < 300; ++i) { turn(m, id, {{"read", "{\"i\":" + std::to_string(i % 7) + "}", big + std::to_string(i)}}); }
-        CHECK(run(m).level == al::LEVEL_NONE);
+        CHECK(run(m).level == al::LEVEL_NONE);                        // 300 results: over the analysis budget, skipped
+        m.push_back(J{{"role", "user"}, {"content", "next"}});         // a new user message shrinks the window
         for (int i = 0; i < 6; ++i) { turn(m, id, {{"read", "{}", "Error: " + big}}); }
         CHECK(run(m).level == al::LEVEL_BLOCK);
+        J w = start(); id = 0;                                        // 200 changing + 6 failing results: inside the budget
+        for (int i = 0; i < 200; ++i) { turn(w, id, {{"read", "{\"i\":" + std::to_string(i) + "}", "ok " + std::to_string(i)}}); }
+        for (int i = 0; i < 6; ++i) { turn(w, id, {{"read", "{}", "Error: " + big}}); }
+        CHECK(run(w).level == al::LEVEL_BLOCK);
     }
     // mode parsing
     CHECK(al::parse_mode(J(true), 0) == al::MODE_BLOCK && al::parse_mode(J(false), 2) == al::MODE_OFF);

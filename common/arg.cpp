@@ -1254,7 +1254,7 @@ static bool common_params_parse_ex(int argc, char ** argv, common_params_context
     params.moe_cache.parse_layer = 2;
     parse_cli_args();
 
-    if (params.agent_loop_mode != 0 && !(2 <= params.agent_loop_warn && params.agent_loop_warn <= params.agent_loop_block && params.agent_loop_block <= 64)) {
+    if (!(2 <= params.agent_loop_warn && params.agent_loop_warn <= params.agent_loop_block && params.agent_loop_block <= 64)) {
         throw std::invalid_argument(string_format(
             "agent loop guard needs 2 <= --agent-loop-warn <= --agent-loop-block <= 64 (got warn %d, block %d)",
             params.agent_loop_warn, params.agent_loop_block));
