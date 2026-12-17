@@ -8,6 +8,7 @@
 //   spill_writer  bounded queue of whole-file writes executed by one background thread. The caller keeps the
 //                 index (what is on disk); the thread only produces files, and finished jobs come back through
 //                 poll() so the caller commits them to its index on its own thread.
+//   background_unlinker  deletes files on its own thread (freeing a multi-GB file blocks the caller for tens of ms).
 //
 // Everything here uses std::thread / std::mutex / std::condition_variable only (Windows builds too).
 
@@ -20,6 +21,7 @@
 #include <list>
 #include <memory>
 #include <mutex>
+#include <string>
 #include <thread>
 #include <utility>
 #include <vector>
@@ -365,6 +367,69 @@ private:
     std::atomic<bool> abort_now{false};
     std::atomic<int>  expedite{0}; // callers blocked on the queue: no pauses
     std::atomic<bool> hurry{false}; // stopping: no more rate-limit waits
+};
+
+// ---------------------------------------------------------------------------------------------------------------
+// deletes files in the background, in the order they were pushed. The destructor finishes the queue first.
+class background_unlinker {
+public:
+    explicit background_unlinker(std::function<void(const std::string &)> fn) : unlink(std::move(fn)) {}
+
+    ~background_unlinker() {
+        {
+            std::lock_guard<std::mutex> lock(mu);
+            stopping = true;
+        }
+        cv_work.notify_all();
+        if (thread.joinable()) {
+            thread.join();
+        }
+    }
+
+    background_unlinker(const background_unlinker &) = delete;
+    background_unlinker & operator=(const background_unlinker &) = delete;
+
+    void push(const std::string & file) {
+        std::lock_guard<std::mutex> lock(mu);
+        if (!thread.joinable()) {
+            thread = std::thread([this]() { loop(); });
+        }
+        files.push_back(file);
+        cv_work.notify_one();
+    }
+
+    // block until every pushed file has been handled
+    void wait() {
+        std::unique_lock<std::mutex> lock(mu);
+        cv_done.wait(lock, [&]() { return files.empty(); });
+    }
+
+private:
+    void loop() {
+        std::unique_lock<std::mutex> lock(mu);
+        for (;;) {
+            cv_work.wait(lock, [&]() { return !files.empty() || stopping; });
+            if (files.empty()) {
+                return;
+            }
+            const std::string file = files.front(); // stays listed while it is deleted, so wait() covers it
+            lock.unlock();
+            unlink(file);
+            lock.lock();
+            files.pop_front();
+            if (files.empty()) {
+                cv_done.notify_all();
+            }
+        }
+    }
+
+    std::function<void(const std::string &)> unlink;
+    std::mutex              mu;
+    std::condition_variable cv_work;
+    std::condition_variable cv_done;
+    std::list<std::string>  files;
+    std::thread             thread;
+    bool                    stopping = false;
 };
 
 } // namespace pc_async

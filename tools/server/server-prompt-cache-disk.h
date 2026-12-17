@@ -168,6 +168,12 @@ struct server_prompt_disk_tier {
 
     void remove(std::list<server_prompt_disk_entry>::iterator it);
 
+    // delete an entry file. Freeing a multi-GB file takes tens of ms, so with unlink_later set the file is only renamed
+    // here (to a .pc-*.tmp name: never indexed, cleaned at the next start if a crash leaves it) and deleted over there.
+    void dispose(const std::string & file);
+    std::function<void(const std::string &)> unlink_later; // null = delete at once
+    std::function<void()>                    unlink_wait;  // block until every file handed over is gone
+
     // --- write split (the async layer below runs the middle step on a background thread) ---
     // prepare_write and commit_write touch the index and run on the owner's thread; write_file reads nothing but its
     // arguments, so it is safe on any thread. write() is these three steps back to back.
@@ -275,6 +281,9 @@ struct server_prompt_disk_async {
 
     const config cfg;
 
+    // tests only: called on the delete thread before a file is deleted
+    std::function<void(const std::string &)> before_unlink;
+
     // tests only: called on the writer thread before a queued write starts (a replay holds the write until its own clock says it is done)
     std::function<void(const server_prompt_disk_tier::write_plan &)> before_write;
     // tests only: called (owner thread) with the id of the queued write a load is about to wait for
@@ -327,6 +336,7 @@ private:
 
     server_prompt_disk_tier & tier;
     std::unique_ptr<writer_t> writer;
+    std::unique_ptr<pc_async::background_unlinker> unlinker;
     bool stopped = false;
     std::atomic<int> sync_reads{0};
 

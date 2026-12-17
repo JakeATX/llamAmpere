@@ -663,9 +663,22 @@ void server_prompt_disk_tier::expire() {
 }
 
 void server_prompt_disk_tier::remove(std::list<server_prompt_disk_entry>::iterator it) {
-    std::error_code ec;
-    fs::remove(it->file, ec);
+    dispose(it->file);
     entries.erase(it);
+}
+
+void server_prompt_disk_tier::dispose(const std::string & file) {
+    std::error_code ec;
+    if (unlink_later) {
+        const fs::path p(file);
+        const std::string trash = (p.parent_path() / (".pc-del-" + p.filename().string() + ".tmp")).string();
+        fs::rename(p, trash, ec);
+        if (!ec) {
+            unlink_later(trash);
+            return;
+        }
+    }
+    fs::remove(file, ec);
 }
 
 void server_prompt_disk_tier::touch(std::list<server_prompt_disk_entry>::iterator it) {
@@ -800,6 +813,14 @@ bool server_prompt_disk_tier::guard_allows(uint64_t need, uint64_t inflight) {
     const uint64_t reserve = guard_floor(capacity);
 
     constexpr double GiB = 1024.0*1024.0*1024.0;
+
+    if (available < need + inflight + reserve && unlink_wait) {
+        // files handed to the delete thread still hold their space: let them go before giving up on this write
+        unlink_wait();
+        if (!space_fn(dir, capacity, available)) {
+            return true;
+        }
+    }
 
     if (available < need + inflight + reserve) {
         n_guard_skips++;
@@ -1093,8 +1114,7 @@ bool server_prompt_disk_tier::commit_write(const write_plan & plan, bool ok, int
         redundant = it != self && it->match && it->loop_passes == plan.loop_passes && pc_entry_lcp(*it, plan.idx, plan.media.get()) == plan.idx.size();
     }
     if (redundant) {
-        std::error_code ec;
-        fs::remove(file, ec);
+        dispose(file);
         if (self != entries.end()) {
             entries.erase(self);
         }
@@ -1303,6 +1323,16 @@ server_prompt_disk_async::server_prompt_disk_async(server_prompt_disk_tier & t, 
     }, cfg.queue_bytes, cfg.bytes_per_s, cfg.single_max);
     // reads win the disk: the writer pauses between chunks while a synchronous restore runs
     writer->set_read_busy([this]() { return sync_reads.load() > 0; });
+
+    unlinker = std::make_unique<pc_async::background_unlinker>([this](const std::string & f) {
+        if (before_unlink) {
+            before_unlink(f);
+        }
+        std::error_code ec;
+        fs::remove(f, ec);
+    });
+    tier.unlink_later = [this](const std::string & f) { unlinker->push(f); };
+    tier.unlink_wait  = [this]() { unlinker->wait(); };
 }
 
 bool server_prompt_disk_async::config_from_env(config & c) {
@@ -1439,6 +1469,9 @@ void server_prompt_disk_async::shutdown() {
         writer->stop(false); // finish what is queued: those entries left RAM already
         poll();
     }
+    tier.unlink_later = nullptr; // the tier outlives this layer and deletes by itself again
+    tier.unlink_wait  = nullptr;
+    unlinker.reset(); // deletes what is left, then joins
 }
 
 std::string server_prompt_disk_async::summary() const {

@@ -565,6 +565,7 @@ static void test_eviction_race_same_key(const std::string & root) {
     a.drain();
     CHECK(t.size() <= 1000000);
     CHECK(count_files(dir, ".bin") == t.entries.size());
+    t.unlink_wait(); // replaced files are renamed to .tmp and deleted in the background
     CHECK(count_files(dir, ".tmp") == 0);
     CHECK(t.inflight_bytes == 0);
     // the newest write is on disk and readable
@@ -627,6 +628,54 @@ static void test_touch_undooms(const std::string & root) {
     CHECK(t.size() <= 3 * MiB + 600000);
     CHECK(count_files(dir, ".bin") == t.entries.size());
     CHECK(t.doomed.empty() && t.inflight_bytes == 0);
+}
+
+// deleting a replaced entry never blocks the caller; the free-space check waits for pending deletes before it skips a write
+static void test_background_delete(const std::string & root) {
+    const std::string dir = root + "/unlink";
+    server_prompt_disk_tier t;
+    open_tier(t, dir, 2 * MiB + 600000); // two entries of ~1 MiB fit, a third does not
+    {
+        server_prompt_disk_async a(t, cfg_default());
+        std::atomic<bool> hold{true};
+        std::atomic<int>  n_deleted{0};
+        a.before_unlink = [&](const std::string &) {
+            while (hold.load()) { pc_async::real_sleep_us(1000); }
+            n_deleted++;
+        };
+        const entry_data e1 = make_entry(50, 100, 1 * MiB), e2 = make_entry(51, 100, 1 * MiB), e3 = make_entry(52, 100, 1 * MiB), e4 = make_entry(53, 100, 1 * MiB);
+        CHECK(spill(a, e1));
+        CHECK(spill(a, e2));
+        a.drain();
+        CHECK(spill(a, e3));
+        a.drain(); // commits e3 and drops e1 while its delete is held: this returns
+        CHECK(n_deleted.load() == 0);
+        CHECK(find_entry(t, e1.tokens) == t.entries.end());
+        CHECK(count_files(dir, ".bin") == 2);
+        CHECK(count_files(dir, ".tmp") == 1); // e1, renamed, still there
+
+        // the disk looks full until the held delete finishes
+        const auto space0 = t.space_fn;
+        t.space_fn = [&](const std::string &, uint64_t & cap, uint64_t & avail) {
+            cap   = 1ull << 40;
+            avail = n_deleted.load() > 0 ? cap : 0;
+            return true;
+        };
+        std::thread release([&]() { pc_async::real_sleep_us(50000); hold.store(false); });
+        const size_t skips0 = t.n_guard_skips;
+        CHECK(spill(a, e4));
+        release.join();
+        CHECK(t.n_guard_skips == skips0);
+        CHECK(t.entries.size() == 2);         // the spill rescanned the directory: the renamed file is never indexed again
+        t.space_fn = space0;
+        a.drain();
+        CHECK(find_entry(t, e4.tokens) != t.entries.end());
+        a.shutdown();
+        CHECK(n_deleted.load() == 2);
+        CHECK(count_files(dir, ".tmp") == 0);
+        CHECK(count_files(dir, ".bin") == 2);
+        CHECK(!t.unlink_later && !t.unlink_wait);
+    }
 }
 
 // the quota under in-flight writes: the async tier keeps at least what the synchronous tier keeps (the first GPU
@@ -941,6 +990,7 @@ int main() {
     test_limit_with_inflight(root);
     test_committed_matches_sync(root);
     test_touch_undooms(root);
+    test_background_delete(root);
     test_queue_full_fallback(root);
     test_settle_for(root);
     test_queue_cap_sync(root);
