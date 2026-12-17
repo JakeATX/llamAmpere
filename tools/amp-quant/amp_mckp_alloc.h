@@ -24,6 +24,8 @@ struct AmpAllocTensorInfo {
     bool        is_moe_3d  = false;
     bool        is_linear  = false; // True if executed in MUL_MAT / MUL_MAT_ID (or eligible 2D/3D weight)
     bool        observed   = true;  // False when a .ampcal topology exists but the calibration graph never ran this tensor
+    uint64_t    external_fixed_bytes = 0; // >0: [M5] the caller owns this tensor's layout (per-expert hot/cold plan); it never
+                                          // enters the MCKP ladder and counts exactly this many bytes (already padded by the caller)
 };
 
 // True for tensors of a never-calibrated (MTP/nextn) layer that --always-on-ai8h may encode without a Hessian:
@@ -69,6 +71,7 @@ struct AmpAllocOptions {
     bool        protect_agentic    = false; // Umbrella compounding-drift protection: implies keep_routers_f32, keep_indexers_bf16, keep_hc_shexp_q8, and protects recurrent/GDN projections >= 6.5 bpw (at >= 4.0 bpw)
     bool        keep_routers_f32   = false; // Keep MoE routers (ffn_gate_inp) in unquantized source precision (F32/BF16) instead of Q8_0
     bool        keep_indexers_bf16 = false; // Keep sparse/Lightning indexers (index_*/indexer.*) in unquantized source precision (BF16/F16/F32)
+    bool        keep_structural_full = false; // [M5] every STRUCTURAL / router tensor (hc_*, ssm alpha/beta/conv, indexers, <2M-element) stays in source precision (never Q8_0/AI8H)
     bool        keep_hc_shexp_q8   = false; // Under --always-on-ai8h, keep hc_* and _shexp in Q8_0 to preserve Qwen 4 dense Q8 fast paths
     double      power_law_alpha    = 1.74; // KLD(b) ~ S * 2^(-alpha * b)
     uint32_t    n_layers_total     = 0;

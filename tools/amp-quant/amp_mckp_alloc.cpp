@@ -585,6 +585,14 @@ AmpAllocResult amp_allocate_mixed_precision(
             ? ti.src_nbytes
             : (uint64_t) amp_exact_tensor_nbytes(ti.src_type, K, M, E * D3);
 
+        // [M5] Caller-owned layout (per-expert hot/cold plan): fixed at the caller's exact byte count, never on the ladder.
+        if (ti.external_fixed_bytes > 0u) {
+            res.target_types[ti.name] = ti.src_type;
+            is_fixed[i] = true;
+            fixed_bytes += ti.external_fixed_bytes;
+            continue;
+        }
+
         // Guardrail 1: 1D norms, 2D norms (hnorm/enorm), residual queries, biases, scales, convs, 4D non-linears -> ALWAYS KEEP
         if (is_1d || D3 > 1 || !ti.is_linear || has_suffix(ti.name, ".bias") || has_suffix(ti.name, ".scale") ||
             ti.name.find("conv1d") != std::string::npos || ti.name.find("_norm") != std::string::npos ||
@@ -659,7 +667,9 @@ AmpAllocResult amp_allocate_mixed_precision(
         // Guardrail 3: Structural / tiny / MoE routers / hyper-connections / indexers / PLE -> ALWAYS Q8_0 (or KEEP/AI8H)
         if (ti.role_flags & (AMP_ROLE_STRUCTURAL | AMP_ROLE_MOE_ROUTER)) {
             ggml_type st = ((K % 32) == 0 && amp_format_eff_bpw(ti.src_type) > 8.5) ? GGML_TYPE_Q8_0 : ti.src_type;
-            if (eff_keep_routers_f32 && (ti.role_flags & AMP_ROLE_MOE_ROUTER)) {
+            if (opts.keep_structural_full) {
+                st = ti.src_type; // [M5] router, residual mixing (hc_*), decay/beta/alpha, conv, indexers: full source precision
+            } else if (eff_keep_routers_f32 && (ti.role_flags & AMP_ROLE_MOE_ROUTER)) {
                 st = ti.src_type; // Keep routers unquantized (F32/BF16) to eliminate top-k routing drift
             } else if (eff_keep_hc_shexp_q8 && is_hc_or_shexp_tensor(ti) &&
                        (ti.src_type == GGML_TYPE_Q8_0 || ((K % 32) == 0 && amp_format_eff_bpw(ti.src_type) > 8.5))) {

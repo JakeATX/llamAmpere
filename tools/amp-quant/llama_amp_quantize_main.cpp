@@ -4,6 +4,8 @@
 #include "amp_default_calib.h"
 #include "amp_fold.h"
 #include "amp_kl_polish.h"
+#include "amp_m5_alloc.h"
+#include "amp_m5_tiers.h"
 #include "amp_mckp_alloc.h"
 #include "amp_portability.h"
 #include "amp_tui.h"
@@ -62,6 +64,11 @@ static void print_usage(const char * prog) {
            "  --no-unpair-swiglu-hi      Opt out of --unpair-swiglu-hi (useful to override a preset)\n"
            "  --agentic-protect          Compounding-drift protection: routers F32, indexers BF16, hc_*/shexp Q8_0 fast path, SSM/GDN >=6.5 bpw\n"
            "  --no-agentic-protect       Opt out of --agentic-protect (useful to override a preset)\n"
+           "  --keep-structural-full     [M5] Router, residual mixing (hc_*), decay/beta/alpha, conv and indexer tensors stay in source precision\n"
+           "  --m5-plan <file>           [M5] Per-expert hot/cold plan from llama-m5-plan (NemoChonk): every layer keeps both groups\n"
+           "  --m5-nvfp4-shift <m>       [M5] none|pow2 (default pow2): per-expert power-of-two scale tensor for MXFP4->NVFP4 repack\n"
+           "  --m5-nvfp4-inexact <m>     [M5] refuse|flush (default refuse): what to do with an expert whose MXFP4 scales do not fit NVFP4\n"
+           "  --m5-report <file.tsv>     [M5] write one row per expert matrix: tier, exactness, flushed blocks, lost energy\n"
            "  --keep-routers-f32         Keep MoE router gates in source F32/BF16 precision (never quantize to Q8_0)\n"
            "  --keep-indexers-bf16       Keep sparse/Lightning indexer weights in source BF16/F16/F32 precision\n"
            "  --keep-hc-shexp-q8         Keep Qwen-4 hc_* and _shexp weights in Q8_0 fast path under --always-on-ai8h\n"
@@ -995,6 +1002,11 @@ int main(int argc, char ** argv) {
     bool        unpair_swiglu_hi = false; // --unpair-swiglu-hi
     bool        protect_agentic  = false; // --agentic-protect
     bool        keep_routers_f32 = false; // --keep-routers-f32
+    bool        keep_structural_full = false; // --keep-structural-full [M5]
+    std::string m5_plan_path;                 // --m5-plan [M5]
+    std::string m5_shift_str   = "pow2";      // --m5-nvfp4-shift
+    std::string m5_inexact_str = "refuse";    // --m5-nvfp4-inexact
+    std::string m5_report_path;               // --m5-report
     bool        keep_indexers_bf16 = false; // --keep-indexers-bf16
     bool        keep_hc_shexp_q8 = false; // --keep-hc-shexp-q8
     bool        protect_early_moe = false; // --protect-early-moe
@@ -1114,6 +1126,11 @@ int main(int argc, char ** argv) {
         else if (a == "--agentic-protect")                          { protect_agentic  = true;  has_protect_agentic  = true; }
         else if (a == "--no-agentic-protect")                       { protect_agentic  = false; has_protect_agentic  = true; }
         else if (a == "--keep-routers-f32")                         keep_routers_f32 = true;
+        else if (a == "--keep-structural-full")                     keep_structural_full = true;
+        else if (a == "--m5-plan" && i + 1 < argc)                  m5_plan_path = argv[++i];
+        else if (a == "--m5-nvfp4-shift" && i + 1 < argc)           m5_shift_str = argv[++i];
+        else if (a == "--m5-nvfp4-inexact" && i + 1 < argc)         m5_inexact_str = argv[++i];
+        else if (a == "--m5-report" && i + 1 < argc)                m5_report_path = argv[++i];
         else if (a == "--keep-indexers-bf16")                       keep_indexers_bf16 = true;
         else if (a == "--keep-hc-shexp-q8")                         keep_hc_shexp_q8 = true;
         else if (a == "--protect-early-moe")                        protect_early_moe = true;
@@ -1444,6 +1461,53 @@ int main(int argc, char ** argv) {
         fprintf(stderr, "ERROR: --moe-bucket-split cannot be combined with --shard-worker parallel worker sharding\n");
         return 2;
     }
+    // [M5] Per-expert hot/cold plan (NemoChonk). Everything is validated before any model byte is read.
+    const bool m5_active = !m5_plan_path.empty();
+    amp::AmpM5Plan        m5_plan;
+    amp::AmpM5Tier        m5_hot, m5_cold;
+    amp::AmpM5ExpertShape m5_shape;
+    amp::AmpM5ShiftMode   m5_shift = amp::AMP_M5_SHIFT_POW2;
+    bool                  m5_allow_inexact = false;
+    std::unordered_map<int32_t, size_t> m5_layer_pos;
+    if (m5_active) {
+        std::string m5err;
+        if (moe_bucket_split > 0.0 || !moe_bucket_hot_str.empty() || !moe_bucket_cold_str.empty()) {
+            fprintf(stderr, "ERROR: --m5-plan replaces --moe-bucket-split / --moe-bucket-hot-type / --moe-bucket-cold-type; do not combine them\n");
+            return 2;
+        }
+        if (shard_worker_m > 0) {
+            fprintf(stderr, "ERROR: --m5-plan cannot be combined with --shard-worker\n");
+            return 2;
+        }
+        if (m5_shift_str == "pow2")      m5_shift = amp::AMP_M5_SHIFT_POW2;
+        else if (m5_shift_str == "none") m5_shift = amp::AMP_M5_SHIFT_NONE;
+        else { fprintf(stderr, "ERROR: --m5-nvfp4-shift must be none or pow2 (got '%s')\n", m5_shift_str.c_str()); return 2; }
+        if (m5_inexact_str == "flush")       m5_allow_inexact = true;
+        else if (m5_inexact_str == "refuse") m5_allow_inexact = false;
+        else { fprintf(stderr, "ERROR: --m5-nvfp4-inexact must be refuse or flush (got '%s')\n", m5_inexact_str.c_str()); return 2; }
+        int64_t m5_lat = 0, m5_ff = 0;
+        if (!amp::amp_m5_read_plan(m5_plan_path, m5_plan, &m5_lat, &m5_ff, &m5err)) {
+            fprintf(stderr, "ERROR: %s\n", m5err.c_str());
+            return 2;
+        }
+        m5_shape.latent   = m5_lat;
+        m5_shape.ff       = m5_ff;
+        m5_shape.n_expert = m5_plan.layers.empty() ? 0 : m5_plan.layers[0].n_expert;
+        if (!amp::amp_m5_find_tier(m5_plan.tier_hot, m5_hot, &m5err) || !amp::amp_m5_find_tier(m5_plan.tier_cold, m5_cold, &m5err) ||
+            !amp::amp_m5_validate_tier(m5_hot, m5_shape, &m5err) || !amp::amp_m5_validate_tier(m5_cold, m5_shape, &m5err)) {
+            fprintf(stderr, "ERROR: %s\n", m5err.c_str());
+            return 2;
+        }
+        for (size_t i = 0; i < m5_plan.layers.size(); ++i) {
+            if (!m5_layer_pos.emplace(m5_plan.layers[i].layer_idx, i).second) {
+                fprintf(stderr, "ERROR: --m5-plan lists layer %d twice\n", (int) m5_plan.layers[i].layer_idx);
+                return 2;
+            }
+        }
+        printf("[llama-amp-quantize] [M5] ENGAGED: per-expert plan '%s' hot=%s cold=%s, %zu layers, %lld hot + %lld cold experts, nvfp4 shift=%s inexact=%s\n",
+               m5_plan_path.c_str(), m5_hot.name.c_str(), m5_cold.name.c_str(), m5_plan.layers.size(),
+               (long long) m5_plan.n_hot_total, (long long) m5_plan.n_cold_total, m5_shift_str.c_str(), m5_inexact_str.c_str());
+    }
     ggml_type moe_bucket_hot_override  = GGML_TYPE_COUNT;
     ggml_type moe_bucket_cold_override = GGML_TYPE_COUNT;
     if (!moe_bucket_hot_str.empty()) {
@@ -1640,6 +1704,11 @@ int main(int argc, char ** argv) {
         if (kid >= 0 && gguf_get_kv_type(gf_in, kid) == GGUF_TYPE_STRING) {
             arch = gguf_get_val_str(gf_in, kid);
         }
+    }
+    if (m5_active && arch != "nemochonk") {
+        fprintf(stderr, "ERROR: --m5-plan is only for the NemoChonk architecture (general.architecture = 'nemochonk'); got '%s'\n", arch.c_str());
+        cleanup_in();
+        return 2;
     }
     if (moe_bucket_split > 0.0 && arch != "qwen4exp" && arch != "deepseek41") {
         fprintf(stderr, "ERROR: --moe-bucket-split is currently supported only for architectures with static 2-bucket runtime loaders (qwen4exp, deepseek41); got '%s'\n",
@@ -1976,7 +2045,69 @@ int main(int argc, char ** argv) {
         alloc_inputs.push_back(std::move(info));
     }
 
+    // [M5] Routed experts of a NemoChonk file are laid out by the per-expert plan, not by the MCKP ladder.
+    // Each ffn_{up,down}_exps tensor is fixed at the exact padded bytes of its hot + cold buckets (+ perm + repack scales).
+    auto m5_expert_kind = [](const std::string & n) -> int { // 1 up, 2 down, -1 gate / gate_up (not NemoChonk), 0 other
+        if (n.find(".ffn_up_exps.weight")   != std::string::npos) return 1;
+        if (n.find(".ffn_down_exps.weight") != std::string::npos) return 2;
+        if (n.find(".ffn_gate_exps.weight") != std::string::npos || n.find(".ffn_gate_up_exps.weight") != std::string::npos) return -1;
+        return 0;
+    };
+    if (m5_active) {
+        const size_t m5_align = gguf_get_alignment(gf_in);
+        size_t m5_seen = 0;
+        for (auto & info : alloc_inputs) {
+            if (info.layer_idx < 0 || info.ne[2] < 2 || info.name.find("_exps") == std::string::npos) continue;
+            const int kind = m5_expert_kind(info.name);
+            if (kind == 0) continue;
+            if (kind < 0) {
+                fprintf(stderr, "ERROR: '%s': NemoChonk routed experts are squared-ReLU (up + down only); a gate matrix means this is not the expected layout\n", info.name.c_str());
+                cleanup_in();
+                return 2;
+            }
+            const auto lit = m5_layer_pos.find(info.layer_idx);
+            if (lit == m5_layer_pos.end()) {
+                fprintf(stderr, "ERROR: '%s' has routed experts but --m5-plan has no entry for layer %d\n", info.name.c_str(), (int) info.layer_idx);
+                cleanup_in();
+                return 2;
+            }
+            const amp::AmpM5LayerPlan & lp = m5_plan.layers[lit->second];
+            const int64_t want_k = (kind == 1) ? m5_shape.latent : m5_shape.ff;
+            const int64_t want_m = (kind == 1) ? m5_shape.ff     : m5_shape.latent;
+            if (info.ne[0] != want_k || info.ne[1] != want_m || info.ne[2] != lp.n_expert || info.ne[3] != 1) {
+                fprintf(stderr, "ERROR: '%s' is [%lld x %lld x %lld] but the plan says [%lld x %lld x %lld]\n", info.name.c_str(),
+                        (long long) info.ne[0], (long long) info.ne[1], (long long) info.ne[2],
+                        (long long) want_k, (long long) want_m, (long long) lp.n_expert);
+                cleanup_in();
+                return 2;
+            }
+            if ((m5_hot.native || m5_hot.repack || m5_cold.native || m5_cold.repack) && info.src_type != GGML_TYPE_MXFP4) {
+                fprintf(stderr, "ERROR: '%s' is %s but a native/NVFP4 tier needs MXFP4 source experts (use the native converter output, never a re-encoded file)\n",
+                        info.name.c_str(), ggml_type_name(info.src_type));
+                cleanup_in();
+                return 2;
+            }
+            const ggml_type th = (kind == 1) ? m5_hot.t_up  : m5_hot.t_down;
+            const ggml_type tc = (kind == 1) ? m5_cold.t_up : m5_cold.t_down;
+            uint64_t ext = (uint64_t) GGML_PAD(amp::amp_exact_tensor_nbytes(th, info.ne[0], info.ne[1], lp.n_hot),  m5_align) +
+                           (uint64_t) GGML_PAD(amp::amp_exact_tensor_nbytes(tc, info.ne[0], info.ne[1], lp.n_cold), m5_align);
+            if (kind == 1) ext += (uint64_t) GGML_PAD((size_t) lp.n_expert * sizeof(uint16_t), m5_align);
+            if (m5_hot.repack)  ext += (uint64_t) GGML_PAD((size_t) lp.n_hot  * sizeof(float), m5_align);
+            if (m5_cold.repack) ext += (uint64_t) GGML_PAD((size_t) lp.n_cold * sizeof(float), m5_align);
+            info.external_fixed_bytes = ext;
+            info.is_linear            = true;
+            ++m5_seen;
+        }
+        if (m5_seen != 2 * m5_plan.layers.size()) {
+            fprintf(stderr, "ERROR: --m5-plan covers %zu layers but the model has %zu routed expert tensors (expected 2 per layer: up and down)\n",
+                    m5_plan.layers.size(), m5_seen);
+            cleanup_in();
+            return 2;
+        }
+    }
+
     amp::AmpAllocOptions aopts;
+    aopts.keep_structural_full = keep_structural_full;
     aopts.target_bpw           = target_bpw;
     aopts.vram_target_mib      = vram_mib;
     aopts.target_ctx           = target_ctx;
@@ -2261,6 +2392,10 @@ int main(int argc, char ** argv) {
         ggml_type   t_hot     = GGML_TYPE_COUNT;
         ggml_type   t_cold    = GGML_TYPE_COUNT;
         bool        emit_perm = false;
+        bool        m5        = false; // [M5] per-expert plan tensor (hot/cold types come from the tiers, never resolved)
+        int         m5_kind   = 0;     // 1 up, 2 down
+        std::string scale_hot_name;    // [M5] F32 [n_hot]  per-expert 2^-t for an NVFP4 hot tier ("" = none)
+        std::string scale_cold_name;   // [M5] F32 [n_cold] likewise for an NVFP4 cold tier
     };
     std::unordered_map<int32_t, amp::AmpMoeBucketPlan> bucket_plans_by_layer;
     std::unordered_map<std::string, BucketTensorMeta>  bucket_meta_by_tensor;
@@ -2272,7 +2407,7 @@ int main(int argc, char ** argv) {
     auto     final_format_counts       = alloc.format_counts;
     double   final_effective_bpw       = alloc.effective_bpw;
 
-    if (moe_bucket_split > 0.0) {
+    if (moe_bucket_split > 0.0 || m5_active) {
         auto step_up_type = [](ggml_type t) -> ggml_type {
             switch (t) {
                 case GGML_TYPE_AIT2_U2_512:  return GGML_TYPE_AIT3_U2_512;
@@ -2386,7 +2521,8 @@ int main(int argc, char ** argv) {
             const auto & pf = kv.second;
             const bool sep_ok = (pf.n_gate == 1 && pf.n_up == 1 && pf.n_gu == 0 && pf.n_down == 1);
             const bool mrg_ok = (pf.n_gate == 0 && pf.n_up == 0 && pf.n_gu == 1 && pf.n_down == 1);
-            if (!sep_ok && !mrg_ok) {
+            const bool upo_ok = m5_active && (pf.n_gate == 0 && pf.n_up == 1 && pf.n_gu == 0 && pf.n_down == 1); // squared-ReLU: no gate
+            if (!sep_ok && !mrg_ok && !upo_ok) {
                 fprintf(stderr, "ERROR: B2 preflight failed on layer %d: incomplete/ambiguous FFN layout (gate=%d up=%d gate_up=%d down=%d)\n",
                         kv.first, pf.n_gate, pf.n_up, pf.n_gu, pf.n_down);
                 cleanup_in();
@@ -2416,6 +2552,16 @@ int main(int argc, char ** argv) {
                 }
                 continue;
             }
+            if (m5_active && bucket_plans_by_layer.count(info.layer_idx) == 0) {
+                const amp::AmpM5LayerPlan & lp = m5_plan.layers[m5_layer_pos.at(info.layer_idx)];
+                amp::AmpMoeBucketPlan bp;
+                bp.layer_idx = lp.layer_idx;
+                bp.n_expert  = lp.n_expert;
+                bp.n_hot     = lp.n_hot;
+                bp.n_cold    = lp.n_cold;
+                bp.perm      = lp.perm;
+                bucket_plans_by_layer[info.layer_idx] = std::move(bp);
+            }
             if (bucket_plans_by_layer.count(info.layer_idx) == 0) {
                 amp::AmpMoeBucketPlan bp;
                 std::string berr;
@@ -2438,9 +2584,21 @@ int main(int argc, char ** argv) {
             bm.hot_name  = hn;
             bm.cold_name = cn;
             bm.perm_name = pn;
+            if (m5_active) {
+                // Tier types are taken as written: a shape that does not fit was already refused with a plain message.
+                bm.m5      = true;
+                bm.m5_kind = m5_expert_kind(info.name);
+                bm.t_hot   = (bm.m5_kind == 1) ? m5_hot.t_up  : m5_hot.t_down;
+                bm.t_cold  = (bm.m5_kind == 1) ? m5_cold.t_up : m5_cold.t_down;
+                bm.emit_perm = (bm.m5_kind == 1);
+                perm_emitted.insert(info.layer_idx);
+                if (m5_hot.repack)  bm.scale_hot_name  = hn.substr(0, hn.size() - std::string(".weight").size()) + ".scale";
+                if (m5_cold.repack) bm.scale_cold_name = cn.substr(0, cn.size() - std::string(".weight").size()) + ".scale";
+            } else {
             bm.t_hot     = amp::amp_resolve_compatible_type(req_hot,  info.ne[0], info.ne[1], info.ne[2], info.src_type);
             bm.t_cold    = amp::amp_resolve_compatible_type(req_cold, info.ne[0], info.ne[1], info.ne[2], info.src_type);
             bm.emit_perm = perm_emitted.insert(info.layer_idx).second;
+            }
             if (!emitted_names.insert(bm.hot_name).second ||
                 !emitted_names.insert(bm.cold_name).second ||
                 (bm.emit_perm && !emitted_names.insert(bm.perm_name).second)) {
@@ -2449,14 +2607,16 @@ int main(int argc, char ** argv) {
                 return 2;
             }
 
-            const uint64_t orig_b = (uint64_t) amp::amp_exact_tensor_nbytes(base_dt, info.ne[0], info.ne[1], info.ne[2]);
+            const uint64_t orig_b = m5_active ? 0u : (uint64_t) amp::amp_exact_tensor_nbytes(base_dt, info.ne[0], info.ne[1], info.ne[2]);
             const uint64_t hot_b  = (uint64_t) amp::amp_exact_tensor_nbytes(bm.t_hot,  info.ne[0], info.ne[1], bp.n_hot);
             const uint64_t cold_b = (uint64_t) amp::amp_exact_tensor_nbytes(bm.t_cold, info.ne[0], info.ne[1], bp.n_cold);
             const uint64_t perm_b = bm.emit_perm ? (uint64_t) GGML_PAD((size_t) bp.n_expert * sizeof(uint16_t), align_est) : 0u;
             const uint64_t orig_padded  = (uint64_t) GGML_PAD(orig_b, align_est);
             const uint64_t split_padded = (uint64_t) GGML_PAD(hot_b, align_est) + (uint64_t) GGML_PAD(cold_b, align_est) + perm_b;
-            total_bytes_delta += (int64_t) split_padded - (int64_t) orig_padded;
-            alloc_bytes_delta += (int64_t) (hot_b + cold_b + perm_b) - (int64_t) orig_b;
+            if (!m5_active) { // [M5] the plan's bytes are already inside the allocation as external_fixed_bytes
+                total_bytes_delta += (int64_t) split_padded - (int64_t) orig_padded;
+                alloc_bytes_delta += (int64_t) (hot_b + cold_b + perm_b) - (int64_t) orig_b;
+            }
             if (bm.emit_perm) {
                 split_vram_overhead_bytes += (uint64_t) bp.n_expert * 2u * sizeof(float);
             }
@@ -2468,7 +2628,7 @@ int main(int argc, char ** argv) {
             final_format_counts[ggml_type_name(bm.t_hot)]  += 1u;
             final_format_counts[ggml_type_name(bm.t_cold)] += 1u;
 
-            n_extra_bucket_tensors += 2 + (bm.emit_perm ? 1 : 0);
+            n_extra_bucket_tensors += 2 + (bm.emit_perm ? 1 : 0) + (bm.scale_hot_name.empty() ? 0 : 1) + (bm.scale_cold_name.empty() ? 0 : 1);
             bucket_meta_by_tensor[info.name] = std::move(bm);
         }
         if (n_extra_bucket_tensors > 0) {
@@ -2485,8 +2645,9 @@ int main(int argc, char ** argv) {
            (double) final_total_bytes / (1024.0 * 1024.0 * 1024.0),
            (double) alloc.budget_bytes / (1024.0 * 1024.0 * 1024.0));
     if (!bucket_plans_by_layer.empty()) {
-        printf("[llama-amp-quantize] [B2] Static 2-bucket split active on %zu MoE layers (hot_frac=%.2f, +%llu B runtime maps)\n",
-               bucket_plans_by_layer.size(), moe_bucket_split, (unsigned long long) split_vram_overhead_bytes);
+        printf("[llama-amp-quantize] [B2] Static 2-bucket split active on %zu MoE layers (%s, +%llu B runtime maps)\n",
+               bucket_plans_by_layer.size(), m5_active ? "per-expert M5 plan, hot count varies by layer" : ("hot_frac=" + std::to_string(moe_bucket_split)).c_str(),
+               (unsigned long long) split_vram_overhead_bytes);
     }
     printf("[llama-amp-quantize] Format mix:");
     for (const auto & kv : final_format_counts) {
@@ -2619,6 +2780,16 @@ int main(int argc, char ** argv) {
                 ggml_tensor * tp = ggml_new_tensor_1d(ggml_bucket_meta, GGML_TYPE_I16, bp.n_expert);
                 ggml_set_name(tp, bm.perm_name.c_str());
                 gguf_add_tensor(gf_out, tp);
+            }
+            if (!bm.scale_hot_name.empty()) {
+                ggml_tensor * tsh = ggml_new_tensor_1d(ggml_bucket_meta, GGML_TYPE_F32, bp.n_hot);
+                ggml_set_name(tsh, bm.scale_hot_name.c_str());
+                gguf_add_tensor(gf_out, tsh);
+            }
+            if (!bm.scale_cold_name.empty()) {
+                ggml_tensor * tsc = ggml_new_tensor_1d(ggml_bucket_meta, GGML_TYPE_F32, bp.n_cold);
+                ggml_set_name(tsc, bm.scale_cold_name.c_str());
+                gguf_add_tensor(gf_out, tsc);
             }
             continue;
         }
@@ -3076,6 +3247,15 @@ int main(int argc, char ** argv) {
         return true;
     };
 
+    // [M5] per-expert-matrix report (one row each): what tier it got and, for MXFP4 sources, whether the move was exact.
+    std::ofstream m5_report;
+    uint64_t m5_rows_native = 0, m5_rows_nv_exact = 0, m5_rows_nv_inexact = 0, m5_rows_ai = 0;
+    if (m5_active && !m5_report_path.empty()) {
+        m5_report.open(m5_report_path, std::ios::trunc);
+        if (!m5_report) return fail_write("cannot open --m5-report file '" + m5_report_path + "'");
+        m5_report << "tensor\tlayer\texpert\tgroup\tslot\ttier\texact\tshift_pow2\tscale_spread\tflushed_blocks\tsaturated_blocks\tenergy_lost_rel\n";
+    }
+
     for (int64_t tid = 0; tid < n_in; ++tid) {
         const auto & info = alloc_inputs[(size_t) tid];
         const ggml_tensor * t = ggml_get_tensor(ggml_in, info.name.c_str());
@@ -3148,6 +3328,9 @@ int main(int argc, char ** argv) {
             const size_t slice_cold_bytes = cold_total_bytes / (size_t) bp.n_cold;
             std::vector<uint8_t> encoded_hot(hot_total_bytes);
             std::vector<uint8_t> encoded_cold(cold_total_bytes);
+            std::vector<float>   m5_scale_hot, m5_scale_cold; // [M5] 2^-t per expert for an NVFP4 tier, 1.0 when no shift was needed
+            if (!bm.scale_hot_name.empty())  m5_scale_hot.assign((size_t) bp.n_hot,  1.0f);
+            if (!bm.scale_cold_name.empty()) m5_scale_cold.assign((size_t) bp.n_cold, 1.0f);
 
             auto write_bucket_blob = [&](const std::string & nm, const void * ptr, size_t nbytes) -> bool {
                 const int64_t out_tid = gguf_find_tensor(gf_out, nm.c_str());
@@ -3159,6 +3342,14 @@ int main(int argc, char ** argv) {
                 return true;
             };
 
+            // GGUF tensor order is fixed at declaration time: hot, cold, perm, hot scale, cold scale.
+            auto write_b2_payload = [&]() -> bool {
+                return write_bucket_blob(bm.hot_name,  encoded_hot.data(),  encoded_hot.size()) &&
+                       write_bucket_blob(bm.cold_name, encoded_cold.data(), encoded_cold.size()) &&
+                       (!bm.emit_perm || write_bucket_blob(bm.perm_name, bp.perm.data(), bp.perm.size() * sizeof(uint16_t))) &&
+                       (bm.scale_hot_name.empty()  || write_bucket_blob(bm.scale_hot_name,  m5_scale_hot.data(),  m5_scale_hot.size()  * sizeof(float))) &&
+                       (bm.scale_cold_name.empty() || write_bucket_blob(bm.scale_cold_name, m5_scale_cold.data(), m5_scale_cold.size() * sizeof(float)));
+            };
             const bool b2_any_v3 = ai4_v3_is_v3_type(bm.t_hot) || ai4_v3_is_v3_type(bm.t_cold);
             const bool b2_use_yaqa = (have_yaqa && b2_any_v3 && yaqa_reader.has_tensor(info.name));
             const bool b2_moe_rare = (E > 1 && b2_any_v3 && moe_rare_damp);
@@ -3170,15 +3361,36 @@ int main(int argc, char ** argv) {
                 model_sha, have_cal, have_cal ? cal_reader.meta_toc_sha256() : zero_sha_b2,
                 b2_use_yaqa, b2_use_yaqa ? yaqa_reader.toc_sha256() : zero_sha_b2,
                 yaqa_damp_out, yaqa_row_blk, yaqa_keep_cal_b, b2_moe_rare,
-                enable_fold, col_div_b2, row_mul_b2, quality_str, enc_opts, allow_unwt,
+                enable_fold, col_div_b2, row_mul_b2,
+                bm.m5 ? (quality_str + "|m5|" + m5_plan.tier_hot + "|" + m5_plan.tier_cold + "|" + m5_shift_str + "|" + m5_inexact_str) : quality_str,
+                enc_opts, allow_unwt,
                 bm.t_hot, bm.t_cold, bp.n_hot, bp.n_cold, bp.perm);
+
+            // [M5] The repack scales live next to the shard; a shard without them is not a hit.
+            const fs::path m5_scale_side = fs::path(b2_shard_p.string() + ".m5sc");
+            auto m5_load_scales = [&]() -> bool {
+                if (m5_scale_hot.empty() && m5_scale_cold.empty()) return true;
+                std::ifstream sf(m5_scale_side, std::ios::binary);
+                if (!sf) return false;
+                char mg[8] = {};
+                sf.read(mg, 8);
+                if (sf.gcount() != 8 || std::memcmp(mg, "M5SC0001", 8) != 0) return false;
+                sf.read(reinterpret_cast<char *>(m5_scale_hot.data()),  (std::streamsize) (m5_scale_hot.size()  * sizeof(float)));
+                sf.read(reinterpret_cast<char *>(m5_scale_cold.data()), (std::streamsize) (m5_scale_cold.size() * sizeof(float)));
+                return (bool) sf;
+            };
+            auto m5_save_scales = [&]() {
+                if (m5_scale_hot.empty() && m5_scale_cold.empty()) return;
+                std::ofstream sf(m5_scale_side, std::ios::binary | std::ios::trunc);
+                sf.write("M5SC0001", 8);
+                sf.write(reinterpret_cast<const char *>(m5_scale_hot.data()),  (std::streamsize) (m5_scale_hot.size()  * sizeof(float)));
+                sf.write(reinterpret_cast<const char *>(m5_scale_cold.data()), (std::streamsize) (m5_scale_cold.size() * sizeof(float)));
+            };
 
             if (do_resume && try_load_bucket_shard(b2_shard_p, bm.t_hot, bm.t_cold, K, M, E,
                                                    hot_total_bytes, cold_total_bytes, b2_cfg_sha,
-                                                   encoded_hot, encoded_cold)) {
-                if (!write_bucket_blob(bm.hot_name,  encoded_hot.data(),  encoded_hot.size()) ||
-                    !write_bucket_blob(bm.cold_name, encoded_cold.data(), encoded_cold.size()) ||
-                    (bm.emit_perm && !write_bucket_blob(bm.perm_name, bp.perm.data(), bp.perm.size() * sizeof(uint16_t)))) {
+                                                   encoded_hot, encoded_cold) && m5_load_scales()) {
+                if (!write_b2_payload()) {
                     return fail_write("B2 resumed GGUF write/offset mismatch on " + info.name);
                 }
                 ++n_resumed;
@@ -3198,7 +3410,9 @@ int main(int argc, char ** argv) {
 
             bool has_group_h = false;
             std::string herr;
-            if (!load_group_hess(info.name, K, b2_any_v3, info.observed, has_group_h, herr)) {
+            // [M5] when both groups keep source bytes (native / NVFP4 repack) no Hessian is read: it would be 1 GiB+ of unused data per tensor.
+            const bool m5_src_only = bm.m5 && (m5_hot.native || m5_hot.repack) && (m5_cold.native || m5_cold.repack);
+            if (!m5_src_only && !load_group_hess(info.name, K, b2_any_v3, info.observed, has_group_h, herr)) {
                 return fail_write(herr);
             }
 
@@ -3232,6 +3446,48 @@ int main(int argc, char ** argv) {
                 uint8_t *       edst  = is_cld ? (encoded_cold.data() + (size_t) slot * slice_cold_bytes)
                                                : (encoded_hot.data()  + (size_t) slot * slice_hot_bytes);
                 std::string serr;
+                const amp::AmpM5Tier * m5_tier = bm.m5 ? (is_cld ? &m5_cold : &m5_hot) : nullptr;
+                if (m5_tier != nullptr && (m5_tier->native || m5_tier->repack)) {
+                    // [M5] MXFP4 source bytes: copy exactly, or repack to NVFP4 with a per-expert exactness report. Never re-encoded.
+                    const uint8_t * ep = raw_in.data() + (size_t) e * slice_in_bytes;
+                    if (has_col_div || has_row_mul) {
+                        return fail_write("M5: a fold is planned for '" + info.name + "' but the " + m5_tier->name +
+                                          " tier keeps source bytes; disable the fold for routed experts (--no-fold) or choose an AI+ tier");
+                    }
+                    const char * grp = is_cld ? "cold" : "hot";
+                    if (m5_tier->native) {
+                        if (slice_in_bytes != ebyt) return fail_write("M5: native copy size mismatch on " + info.name);
+                        std::memcpy(edst, ep, ebyt);
+                        ++m5_rows_native;
+                        if (m5_report) {
+                            m5_report << info.name << '\t' << info.layer_idx << '\t' << e << '\t' << grp << '\t' << slot << '\t' << m5_tier->name
+                                      << "\t1\t0\t0\t0\t0\t0\n";
+                        }
+                    } else {
+                        amp::AmpM5RepackReport rr;
+                        std::string rerr;
+                        if (!amp::amp_m5_mxfp4_to_nvfp4(ep, K, M, m5_shift, true, edst, rr, &rerr)) {
+                            return fail_write("M5 repack of '" + info.name + "' expert " + std::to_string(e) + ": " + rerr);
+                        }
+                        if (!rr.exact && !m5_allow_inexact) {
+                            return fail_write("M5: '" + info.name + "' expert " + std::to_string(e) + " does not repack to NVFP4 exactly (" +
+                                              std::to_string(rr.n_flushed) + " blocks below the scale window, " + std::to_string(rr.n_saturated) +
+                                              " above, scale spread " + std::to_string(rr.spread) + " binades, lost energy " +
+                                              std::to_string(rr.energy_lost_rel) + "). Not re-encoding silently: put this expert in another tier, "
+                                              "or pass --m5-nvfp4-inexact flush to accept the loss (it stays in --m5-report)");
+                        }
+                        (rr.exact ? m5_rows_nv_exact : m5_rows_nv_inexact) += 1;
+                        std::vector<float> & sv = is_cld ? m5_scale_cold : m5_scale_hot;
+                        if (!sv.empty()) sv[(size_t) slot] = (float) std::ldexp(1.0, -rr.shift_pow2);
+                        if (m5_report) {
+                            m5_report << info.name << '\t' << info.layer_idx << '\t' << e << '\t' << grp << '\t' << slot << '\t' << m5_tier->name
+                                      << '\t' << (rr.exact ? 1 : 0) << '\t' << rr.shift_pow2 << '\t' << rr.spread << '\t' << rr.n_flushed
+                                      << '\t' << rr.n_saturated << '\t' << rr.energy_lost_rel << '\n';
+                        }
+                    }
+                    continue;
+                }
+                if (m5_tier != nullptr) ++m5_rows_ai;
                 if (!prepare_and_encode_slice(
                         info, t, raw_in.data() + (size_t) e * slice_in_bytes, e, E, M, K,
                         etype, edst, ebyt,
@@ -3245,9 +3501,8 @@ int main(int argc, char ** argv) {
             if (!save_bucket_shard_atomic(b2_shard_p, bm.t_hot, bm.t_cold, K, M, E, b2_cfg_sha, encoded_hot, encoded_cold)) {
                 fprintf(stderr, "WARNING: failed saving B2 resume shard for '%s'\n", info.name.c_str());
             }
-            if (!write_bucket_blob(bm.hot_name,  encoded_hot.data(),  encoded_hot.size()) ||
-                !write_bucket_blob(bm.cold_name, encoded_cold.data(), encoded_cold.size()) ||
-                (bm.emit_perm && !write_bucket_blob(bm.perm_name, bp.perm.data(), bp.perm.size() * sizeof(uint16_t)))) {
+            m5_save_scales();
+            if (!write_b2_payload()) {
                 return fail_write("B2 GGUF write/offset mismatch on " + info.name);
             }
             ++n_encoded;
@@ -3573,6 +3828,12 @@ int main(int argc, char ** argv) {
         }
     }
 
+    if (m5_active) {
+        if (m5_report.is_open()) m5_report.close();
+        printf("[llama-amp-quantize] [M5] expert matrices: native-copied=%llu nvfp4-exact=%llu nvfp4-inexact=%llu ai-encoded=%llu (resumed shards are not recounted)%s%s\n",
+               (unsigned long long) m5_rows_native, (unsigned long long) m5_rows_nv_exact, (unsigned long long) m5_rows_nv_inexact,
+               (unsigned long long) m5_rows_ai, m5_report_path.empty() ? "" : " | report: ", m5_report_path.c_str());
+    }
     const double elapsed = std::chrono::duration<double>(std::chrono::steady_clock::now() - t_start).count();
     printf("[llama-amp-quantize] DONE in %.1f s | encoded=%u resumed=%u copied=%u | slices(fullH=%llu diagH=%llu unwt=%llu) | %.2f GiB -> %s\n",
            elapsed, n_encoded, n_resumed, n_copied,

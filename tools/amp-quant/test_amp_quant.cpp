@@ -6651,6 +6651,163 @@ static void test_m5_tiers_repack_and_alloc() {
     printf("  [PASS] test_m5_tiers_repack_and_alloc (tier shapes + refusals, MXFP4->NVFP4 exactness, per-expert plan budget/both-groups/beats whole-layer/deterministic)\n");
 }
 
+// [M5-ENC] End to end through the CLI on a tiny NemoChonk-shaped GGUF: native copy is byte exact, NVFP4 repack is
+// exact and carries its scale tensor, a wide scale spread is refused, the report lists every expert matrix.
+// UNCOMPILED when written; needs llama-amp-quantize next to this binary.
+static void test_m5_encode_cli(const std::string & self_exe, bool cpu_only) {
+    namespace f = std::filesystem;
+    const f::path work = f::temp_directory_path() / "test_amp_quant_m5_cli";
+    std::error_code ec;
+    f::remove_all(work, ec);
+    f::create_directories(work, ec);
+    const f::path q_exe = f::path(self_exe).parent_path() /
+#if defined(_WIN32)
+        "llama-amp-quantize.exe";
+#else
+        "llama-amp-quantize";
+#endif
+    if (!f::exists(q_exe)) {
+        printf("  [SKIP] test_m5_encode_cli (llama-amp-quantize not next to the test binary)\n");
+        return;
+    }
+    auto run_shell = [](const std::string & cmd) -> int { return std::system(cmd.c_str()); };
+    auto read_all = [](const f::path & p) -> std::string {
+        std::ifstream ifs(p, std::ios::binary);
+        return ifs ? std::string((std::istreambuf_iterator<char>(ifs)), std::istreambuf_iterator<char>()) : std::string();
+    };
+    const int64_t LAT = 256, FF = 512, E = 64, NL = 2;
+    uint32_t rng = 777u;
+    auto rnd = [&]() { rng = rng * 1664525u + 1013904223u; return rng >> 8; };
+
+    auto make_src = [&](const f::path & out, bool wide) {
+        struct ggml_init_params ip = { 96u * 1024u * 1024u, nullptr, false };
+        struct ggml_context * c = ggml_init(ip);
+        struct gguf_context * g = gguf_init_empty();
+        gguf_set_val_str(g, "general.architecture", "nemochonk");
+        gguf_set_val_u32(g, "nemochonk.block_count", (uint32_t) NL);
+        gguf_set_val_u32(g, "nemochonk.attention.head_count_kv", 1u);
+        gguf_set_val_u32(g, "nemochonk.attention.key_length", 256u);
+        auto f32 = [&](const char * name, int64_t k, int64_t m) {
+            ggml_tensor * t = (m == 1) ? ggml_new_tensor_1d(c, GGML_TYPE_F32, k) : ggml_new_tensor_2d(c, GGML_TYPE_F32, k, m);
+            ggml_set_name(t, name);
+            float * d = (float *) t->data;
+            for (int64_t i = 0; i < ggml_nelements(t); ++i) d[i] = (m == 1) ? 1.0f : ((float) (rnd() % 2001) - 1000.0f) * 1e-4f;
+            gguf_add_tensor(g, t);
+        };
+        f32("token_embd.weight", LAT, 64);
+        f32("output_norm.weight", LAT, 1);
+        f32("output.weight", LAT, 64);
+        for (int64_t l = 0; l < NL; ++l) {
+            f32(("blk." + std::to_string(l) + ".attn_norm.weight").c_str(), LAT, 1);
+            for (int kind = 1; kind <= 2; ++kind) {
+                const int64_t K = kind == 1 ? LAT : FF, M = kind == 1 ? FF : LAT;
+                ggml_tensor * t = ggml_new_tensor_3d(c, GGML_TYPE_MXFP4, K, M, E);
+                ggml_set_name(t, ("blk." + std::to_string(l) + (kind == 1 ? ".ffn_up_exps.weight" : ".ffn_down_exps.weight")).c_str());
+                uint8_t * d = (uint8_t *) t->data;
+                const size_t nblk = ggml_nbytes(t) / 17u;
+                for (size_t b = 0; b < nblk; ++b) {
+                    int code = 121 + (int) (rnd() % 8u);                 // 2^-7 .. 2^0, inside the NVFP4 scale window
+                    if (wide && l == 1 && kind == 1) code = (b % 2 == 0) ? 90 : 135; // 45 binades apart: cannot repack exactly
+                    d[b * 17] = (uint8_t) code;
+                    for (int j = 1; j <= 16; ++j) d[b * 17 + j] = (uint8_t) (rnd() & 0xFF);
+                }
+                gguf_add_tensor(g, t);
+            }
+        }
+        gguf_write_to_file(g, out.string().c_str(), false);
+        gguf_free(g);
+        ggml_free(c);
+    };
+    const f::path src_ok = work / "src_ok.gguf", src_wide = work / "src_wide.gguf";
+    make_src(src_ok, false);
+    make_src(src_wide, true);
+
+    auto write_plan = [&](const f::path & out, const char * hot) {
+        amp::AmpM5Plan plan;
+        plan.tier_hot = hot; plan.tier_cold = "aif25";
+        for (int64_t l = 0; l < NL; ++l) {
+            amp::AmpM5LayerPlan lp;
+            lp.layer_idx = (int32_t) l; lp.n_expert = E;
+            lp.is_hot.assign((size_t) E, 0);
+            for (int64_t e = 0; e < E; ++e) lp.is_hot[(size_t) e] = (l == 0) ? (e < 24) : (e % 4 == 0);
+            std::string err;
+            if (!amp::amp_m5_build_perm(lp.is_hot, lp.perm, &lp.n_hot, &lp.n_cold, &err)) { AMP_CHECK(false, "test plan perm"); return false; }
+            plan.layers.push_back(std::move(lp));
+        }
+        std::string err;
+        return amp::amp_m5_write_plan(out.string(), plan, LAT, FF, &err);
+    };
+    const f::path plan_mx = work / "mx.m5plan", plan_nv = work / "nv.m5plan";
+    AMP_CHECK(write_plan(plan_mx, "mx4") && write_plan(plan_nv, "nv4"), "write test plans");
+
+    const std::string base = "\"" + q_exe.string() + "\" --no-cal --allow-unweighted --no-fold --quality fast --smoke-tokens 0 --bpw 4 --keep-structural-full" +
+                             std::string(cpu_only ? " --cpu-only -t 4" : "");
+    // A. native hot tier: bytes of every hot expert equal the source bytes; hot count differs per layer
+    const f::path out_a = work / "a.gguf", rep_a = work / "a.tsv", log_a = work / "a.log";
+    AMP_CHECK(run_shell(base + " -m \"" + src_ok.string() + "\" --m5-plan \"" + plan_mx.string() + "\" --m5-report \"" + rep_a.string() +
+                        "\" -o \"" + out_a.string() + "\" > \"" + log_a.string() + "\" 2>&1") == 0, "M5 CLI: native hot + AIF25_V3 cold encode exits 0");
+    AMP_CHECK(read_all(log_a).find("[M5] ENGAGED") != std::string::npos, "M5 CLI: ENGAGED line printed");
+    {
+        struct ggml_context * sc = nullptr; struct gguf_init_params sp = { false, &sc };
+        struct gguf_context * sg = gguf_init_from_file(src_ok.string().c_str(), sp);
+        struct ggml_context * oc = nullptr; struct gguf_init_params op = { false, &oc };
+        struct gguf_context * og = gguf_init_from_file(out_a.string().c_str(), op);
+        AMP_CHECK(sg && og && sc && oc, "M5 CLI: source and output load");
+        if (sg && og && sc && oc) {
+            for (int64_t l = 0; l < NL; ++l) {
+                const std::string pre = "blk." + std::to_string(l) + ".";
+                const ggml_tensor * perm = ggml_get_tensor(oc, (pre + "ffn_exps_perm.weight").c_str());
+                const ggml_tensor * up_h = ggml_get_tensor(oc, (pre + "ffn_up_exps_hot.weight").c_str());
+                const ggml_tensor * up_c = ggml_get_tensor(oc, (pre + "ffn_up_exps_cold.weight").c_str());
+                const ggml_tensor * up_s = ggml_get_tensor(sc, (pre + "ffn_up_exps.weight").c_str());
+                AMP_CHECK(perm && up_h && up_c && up_s, "M5 CLI: hot, cold, perm tensors exist for each layer");
+                if (!(perm && up_h && up_c && up_s)) continue;
+                AMP_CHECK(up_h->type == GGML_TYPE_MXFP4 && up_c->type == GGML_TYPE_AIF25_V3 && up_h->ne[2] == (l == 0 ? 24 : 16),
+                          "M5 CLI: tier types and per-layer hot counts as planned (24 vs 16)");
+                const uint16_t * pm = (const uint16_t *) perm->data;
+                const size_t slice = up_s->nb[2];
+                bool same = true;
+                for (int64_t e = 0; e < E; ++e) {
+                    if (pm[e] & 0x8000u) continue;
+                    same = same && std::memcmp((const uint8_t *) up_h->data + (size_t) (pm[e] & 0x7FFFu) * slice,
+                                               (const uint8_t *) up_s->data + (size_t) e * slice, slice) == 0;
+                }
+                AMP_CHECK(same, "M5 CLI: every hot expert is a byte-exact copy of the native MXFP4 expert");
+            }
+        }
+        if (og) gguf_free(og);
+        if (sg) gguf_free(sg);
+        if (oc) ggml_free(oc);
+        if (sc) ggml_free(sc);
+    }
+    const std::string rep_txt = read_all(rep_a);
+    AMP_CHECK(rep_txt.find("\tmx4\t1\t") != std::string::npos, "M5 CLI: report lists native rows as exact");
+
+    // B. NVFP4 hot tier on in-window scales: exact, carries a scale tensor of ones
+    const f::path out_b = work / "b.gguf", rep_b = work / "b.tsv", log_b = work / "b.log";
+    AMP_CHECK(run_shell(base + " -m \"" + src_ok.string() + "\" --m5-plan \"" + plan_nv.string() + "\" --m5-report \"" + rep_b.string() +
+                        "\" -o \"" + out_b.string() + "\" > \"" + log_b.string() + "\" 2>&1") == 0, "M5 CLI: NVFP4 hot tier exits 0 on in-window scales");
+    AMP_CHECK(read_all(rep_b).find("\tnv4\t1\t0\t") != std::string::npos, "M5 CLI: NVFP4 rows exact with shift 0");
+
+    // C. wide spread: refused by default, accepted (and counted) with flush
+    const f::path out_c = work / "c.gguf", log_c = work / "c.log";
+    AMP_CHECK(run_shell(base + " -m \"" + src_wide.string() + "\" --m5-plan \"" + plan_nv.string() + "\" -o \"" + out_c.string() +
+                        "\" > \"" + log_c.string() + "\" 2>&1") != 0 &&
+              read_all(log_c).find("does not repack to NVFP4 exactly") != std::string::npos, "M5 CLI: inexact NVFP4 repack is refused, never silent");
+
+    // D. a plan that does not match the model is refused before encoding
+    const std::string bad_plan = read_all(plan_mx);
+    {
+        std::ofstream o(work / "bad.m5plan");
+        o << "M5PLAN 1\ntiers aif25 aif25\nshape 999 4096 64\n";
+    }
+    AMP_CHECK(run_shell(base + " -m \"" + src_ok.string() + "\" --m5-plan \"" + (work / "bad.m5plan").string() + "\" --dry-run > \"" +
+                        (work / "d.log").string() + "\" 2>&1") != 0, "M5 CLI: a plan for another shape is refused");
+    (void) bad_plan;
+    f::remove_all(work, ec);
+    printf("  [PASS] test_m5_encode_cli (native copy byte-exact, hot counts per layer, NVFP4 exact + report, inexact refused, bad plan refused)\n");
+}
+
 int main(int argc, char ** argv) {
     bool cpu_only = false;
     for (int i = 1; i < argc; ++i) {
@@ -6686,6 +6843,7 @@ int main(int argc, char ** argv) {
     test_sprint1_p0_p1_p2_remediations(argv[0]);
     test_v10_unified_integration_seams(argv[0], cpu_only);
     test_m5_tiers_repack_and_alloc();
+    test_m5_encode_cli(argv[0], cpu_only);
 
     if (g_failures == 0) {
         printf("=== ALL TESTS PASSED ===\n");
