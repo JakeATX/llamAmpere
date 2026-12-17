@@ -823,6 +823,8 @@ if (GGML_METAL AND NOT GGML_BACKEND_DL)
 endif()
 
 llama_build_and_test(test-backend-ops.cpp LINK ggml Threads::Threads)
+llama_build_and_test(test-m5-moe.cpp LINK ggml Threads::Threads) # [M5-MOE] fused Nano expert op vs the plain op chain, CPU only
+target_include_directories(test-m5-moe PRIVATE ${PROJECT_SOURCE_DIR}/src)
 llama_build_and_test(test-fattn-prefill-policy.cpp)
 llama_build(test-i8qk-flagcache.cpp)
 llama_build_and_test(test-fa-skip-dead.cpp) # [ROUNDFIX] dead-tile skip bit-identity; skips without a GPU backend
