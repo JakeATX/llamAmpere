@@ -4,6 +4,7 @@
 
 #include "common.h"
 #include "log.h"
+#include "gguf.h"
 #include "spec-pipestop.h"
 #include "speculative.h"
 
@@ -57,6 +58,7 @@ R"ARCHJSON(
       "kv": {"type_k": "sjkvarn4", "type_v": "sjkvarn4", "why": "Jake 11-22: Inkling ships SJ-KVaRN 4/4 (LLAMA_INK_KV44 engine default)"},
       "spec": {"type": "draft-dspark", "model": "Inkling-2-Mini-ATX-Drafter-Q8_0.gguf",
                "model_alt": ["Inkling-2-Mini-DSpark-Q8_0-fold.gguf"], "ngl": 99, "ubatch": 64,
+               "env_drafter_key": "dflash.dspark.markov_rank",
                "type_k": "f16", "type_v": "f16", "min_gpu_mib": 23552,
                "env": [
                  {"env": "LLAMA_DSPARK_FRNN_DEV", "value": "1", "single_slot": true, "why": "DSpark f_rnn handoff stays on the device: 100K cold prefill +2.31% (6/6 seeds, 24ink, HOME 3090 Ti 350 W, ABBA), replies token-identical, decode flat; LLAMA_DSPARK_FRNN_DEV=0 turns it off"}
@@ -614,6 +616,49 @@ static void note_env(const std::string & name) {
 
 static const json * spec_row_for_run(const json * row, const common_params & params);
 
+// T20-FIXES: is the running drafter the one this spec row's env list was measured for? Old rule: the row's own file
+// beside the main model. A row that names "env_drafter_key" is decided by what the drafter file IS instead: a GGUF
+// of general.architecture "dflash" that carries that metadata key (DSpark f_rnn rows: dflash.dspark.markov_rank as UINT32 > 0, the
+// same key common/speculative.cpp uses to turn the f_rnn context on), wherever it sits and whatever it is called.
+// LLAMA_ARCH_DRAFTER_BY_PATH=1 restores the path-only rule.
+static bool gguf_has_arch_key(const std::string & path, const std::string & want_arch, const std::string & key) {
+    gguf_init_params ip = { /*.no_alloc =*/ true, /*.ctx =*/ nullptr };
+    gguf_context * g = gguf_init_from_file(path.c_str(), ip);
+    if (!g) {
+        return false;
+    }
+    const int64_t aid = gguf_find_key(g, "general.architecture");
+    // the key must be a UINT32 rank above 0 (the graph reads it as uint32 and builds the Markov head only for rank > 0)
+    const int64_t kid = gguf_find_key(g, key.c_str());
+    const bool ok = aid >= 0 && gguf_get_kv_type(g, aid) == GGUF_TYPE_STRING && want_arch == gguf_get_val_str(g, aid) &&
+                    kid >= 0 && gguf_get_kv_type(g, kid) == GGUF_TYPE_UINT32 && gguf_get_val_u32(g, kid) > 0;
+    gguf_free(g);
+    return ok;
+}
+
+static bool spec_drafter_is_row_drafter(const json & s, const common_params & params) {
+    const std::string dpath = params.speculative.draft.mparams.path;
+    const std::string key   = s.value("env_drafter_key", "");
+    const char * by_path    = getenv("LLAMA_ARCH_DRAFTER_BY_PATH");
+    if (!key.empty() && !(by_path && by_path[0] == '1')) {
+        return !dpath.empty() && gguf_has_arch_key(dpath, s.value("env_drafter_arch", "dflash"), key);
+    }
+    // the running drafter must be the row's own file (another drafter of the same type gets nothing)
+    common_arch_spec_default d;
+    d.model     = s.value("model", "");
+    d.model_alt = s.value("model_alt", std::vector<std::string>());
+    const std::string want = common_arch_spec_default_file(d, params.model.path);
+    std::error_code ec;
+    return !(want.empty() || !std::filesystem::equivalent(want, dpath, ec) || ec);
+}
+
+// test hook: a fixed total-GPU-memory figure (MiB) for the spec env gate; SIZE_MAX = use the real devices
+static size_t g_test_gpu_mib = (size_t) -1;
+void common_arch_test_set_gpu_mib(size_t mib) { g_test_gpu_mib = mib; }
+static size_t spec_env_gpu_mib(const common_params & params) {
+    return g_test_gpu_mib != (size_t) -1 ? g_test_gpu_mib : common_arch_min_gpu_total_mib(params);
+}
+
 // the spec row's env list when its drafter (same type, same file) is the one this run uses; else nullptr.
 // `killed` (optional) is set when the list's kill switch is 0: the caller then sets nothing.
 static const json * spec_env_for_run(const json * row, const common_params & params, bool * killed = nullptr) {
@@ -624,16 +669,10 @@ static const json * spec_env_for_run(const json * row, const common_params & par
     if (!s || !s->contains("env") || !params.speculative.has_dft()) {
         return nullptr;
     }
-    if (common_arch_min_gpu_total_mib(params) < s->value("min_gpu_mib", (size_t) 0)) {
+    if (spec_env_gpu_mib(params) < s->value("min_gpu_mib", (size_t) 0)) {
         return nullptr;
     }
-    // the running drafter must be the row's own file (another drafter of the same type gets nothing)
-    common_arch_spec_default d;
-    d.model     = s->value("model", "");
-    d.model_alt = s->value("model_alt", std::vector<std::string>());
-    const std::string want = common_arch_spec_default_file(d, params.model.path);
-    std::error_code ec;
-    if (want.empty() || !std::filesystem::equivalent(want, params.speculative.draft.mparams.path, ec) || ec) {
+    if (!spec_drafter_is_row_drafter(*s, params)) {
         return nullptr;
     }
     const std::string type = s->value("type", "");

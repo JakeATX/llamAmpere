@@ -67,8 +67,21 @@ llama_memory_recurrent::llama_memory_recurrent(
         if (n_rs_seq > 0 && hparams.n_embd_s_ingredient() > 0 && !gdn_replay_req && env_forces && sm_veto) {
             LLAMA_LOG_WARN("%s: LLAMA_GDN_REPLAY is not supported with tensor split yet, using snapshot rollback\n", __func__);
         }
+        // T20-FIXES: replay rebuilds a delta-net state from per-token ingredients. The Mamba-family builders
+        // (llm_build_mamba_base) have no replay graph and assert equal_seqs(), so replay on them aborted in the graph
+        // reserve. n_embd_s_ingredient() is nonzero for them (it only excludes RWKV), so the arch is vetoed here.
+        // LLAMA_GDN_REPLAY_MAMBA=1 restores the old behaviour (abort).
+        const char * env_mamba = getenv("LLAMA_GDN_REPLAY_MAMBA");
+        const bool mamba_veto = (model.arch == LLM_ARCH_MAMBA || model.arch == LLM_ARCH_MAMBA2 || model.arch == LLM_ARCH_JAMBA ||
+                                 model.arch == LLM_ARCH_FALCON_H1 || model.arch == LLM_ARCH_NEMOTRON_H ||
+                                 model.arch == LLM_ARCH_NEMOTRON_H_MOE || model.arch == LLM_ARCH_METIS16 ||
+                                 model.arch == LLM_ARCH_GRANITE_HYBRID) && !(env_mamba && env_mamba[0] == '1');
+        if (mamba_veto && n_rs_seq > 0 && (gdn_replay_req || env_forces)) {
+            LLAMA_LOG_WARN("%s: [GDN-REPLAY] not supported on %s (Mamba-style recurrent layers have no replay graph); using snapshot rollback "
+                           "(LLAMA_GDN_REPLAY_MAMBA=1 forces the old path)\n", __func__, llm_arch_name(model.arch));
+        }
         this->gdn_replay = n_rs_seq > 0 && hparams.n_embd_s_ingredient() > 0 &&
-            (gdn_replay_req || env_forces) && !sm_veto;
+            (gdn_replay_req || env_forces) && !sm_veto && !mamba_veto;
     }
     replay_len.assign(n_seq_max, 0);
     ckpt_span.assign(n_seq_max, 0);
