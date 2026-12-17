@@ -2247,6 +2247,47 @@ bool AmpReverseTape::Impl::sweep_backward_impl(
                 }
                 break;
             }
+            case GGML_OP_NORM: {
+                // [M5-ENC] LayerNorm (mean + variance, no weight: weight and bias are separate MUL / ADD nodes). Needed by the
+                // NemoChonk sparse-attention indexer (indexer_q_norm / indexer_k_norm are LLM_NORM with bias).
+                // y = (x - mu) * inv_std,  inv_std = 1 / sqrt(var + eps);  dx = inv_std * (g - mean(g) - y * mean(g * y)).
+                int64_t xn[4] = {};
+                const auto * xv = imp.get_val(nd.src[0], xn);
+                if (nd.src[0] && xv && (int64_t) xv->size() == nel) {
+                    float eps = 1e-5f;
+                    std::memcpy(&eps, &nd.op_params[0], sizeof(float));
+                    const int64_t K = nd.ne[0];
+                    const int64_t n_rows = nel / K;
+                    std::vector<float> gx((size_t) nel);
+                    parallel_for_range(imp.n_threads, n_rows, (nel >= 262144LL ? 64LL : n_rows + 1), [&](int64_t r0, int64_t r1) {
+                        for (int64_t r = r0; r < r1; ++r) {
+                            const float * xr = xv->data() + (size_t) r * (size_t) K;
+                            const float * gr = g_out.data() + (size_t) r * (size_t) K;
+                            float *       dx = gx.data() + (size_t) r * (size_t) K;
+                            double sx = 0.0;
+                            for (int64_t c = 0; c < K; ++c) sx += (double) xr[c];
+                            const double mu = sx / (double) K;
+                            double sv = 0.0, sg = 0.0;
+                            for (int64_t c = 0; c < K; ++c) {
+                                const double d = (double) xr[c] - mu;
+                                sv += d * d;
+                                sg += (double) gr[c];
+                            }
+                            const double inv = 1.0 / std::sqrt(sv / (double) K + (double) eps);
+                            double sgy = 0.0;
+                            for (int64_t c = 0; c < K; ++c) sgy += (double) gr[c] * (((double) xr[c] - mu) * inv);
+                            const double mg = sg / (double) K, mgy = sgy / (double) K;
+                            for (int64_t c = 0; c < K; ++c) {
+                                const double y = ((double) xr[c] - mu) * inv;
+                                dx[c] = (float) (inv * ((double) gr[c] - mg - y * mgy));
+                            }
+                        }
+                    });
+                    accum_move_or_add(grads, nd.src[0], nd.src[0]->ne, std::move(gx), imp.n_threads);
+                    op_handled = true;
+                }
+                break;
+            }
             case GGML_OP_UNARY: {
                 const auto uop = (ggml_unary_op) nd.op_params[0];
                 if (uop == GGML_UNARY_OP_NEG && nd.src[0]) {
@@ -3262,14 +3303,21 @@ bool AmpReverseTape::Impl::sweep_backward_impl(
                 if (nd.src[0]) {
                     const int64_t * sne = nd.src[0]->ne;
                     const int64_t snel = sne[0] * sne[1] * sne[2] * sne[3];
-                    if (snel > 0 && sne[0] <= nd.ne[0] && sne[1] <= nd.ne[1] && sne[2] <= nd.ne[2] && sne[3] <= nd.ne[3]) {
+                    // [M5-ENC] left padding (ggml_pad_ext lp0..lp3 in op_params[0,2,4,6]; NemoChonk pads the query on the left
+                    // along the update axis). Circular padding is not a plain slice: leave it unhandled so strict mode says so.
+                    const int64_t lp[4] = { nd.op_params[0], nd.op_params[2], nd.op_params[4], nd.op_params[6] };
+                    const bool lp_ok = nd.op_params[8] == 0 &&
+                                       lp[0] >= 0 && lp[1] >= 0 && lp[2] >= 0 && lp[3] >= 0 &&
+                                       lp[0] + sne[0] <= nd.ne[0] && lp[1] + sne[1] <= nd.ne[1] &&
+                                       lp[2] + sne[2] <= nd.ne[2] && lp[3] + sne[3] <= nd.ne[3];
+                    if (snel > 0 && lp_ok) {
                         std::vector<float> gx((size_t) snel);
                         size_t p = 0;
                         for (int64_t i3 = 0; i3 < sne[3]; ++i3)
                             for (int64_t i2 = 0; i2 < sne[2]; ++i2)
                                 for (int64_t i1 = 0; i1 < sne[1]; ++i1)
                                     for (int64_t i0 = 0; i0 < sne[0]; ++i0) {
-                                        gx[p++] = g_out[(size_t) (((i3 * nd.ne[2] + i2) * nd.ne[1] + i1) * nd.ne[0] + i0)];
+                                        gx[p++] = g_out[(size_t) ((((i3 + lp[3]) * nd.ne[2] + (i2 + lp[2])) * nd.ne[1] + (i1 + lp[1])) * nd.ne[0] + (i0 + lp[0]))];
                                     }
                         accum_move_or_add(grads, nd.src[0], sne, std::move(gx), imp.n_threads);
                         op_handled = true;

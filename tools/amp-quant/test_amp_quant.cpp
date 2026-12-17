@@ -4997,6 +4997,63 @@ static void test_tape_strided_moe_and_op_adjoint_fd(bool cpu_only) {
         ggml_free(ctx_w);
     }
 
+    // 3b. [M5-ENC] NemoChonk ops: LayerNorm backward (indexer q/k norms) and LEFT padding (query padded on the update axis).
+    // Not run when written (no builds allowed); finite-difference against the analytical tape like the cases above.
+    {
+        std::mt19937 rng_m5(20261217u);
+        std::normal_distribution<float> nd_m5(0.0f, 0.6f);
+        const int64_t D = 8, T = 3;
+        ggml_init_params gp_w = { 4u * 1024u * 1024u, nullptr, true };
+        ggml_context * ctx_w = ggml_init(gp_w);
+        ggml_tensor * nx = ggml_new_tensor_2d(ctx_w, GGML_TYPE_F32, D, T);
+        ggml_backend_buffer_t buf_w = ggml_backend_alloc_ctx_tensors(ctx_w, cpu_be);
+        std::vector<float> nx_d((size_t) (D * T));
+        for (float & v : nx_d) v = nd_m5(rng_m5);
+        ggml_backend_tensor_set(nx, nx_d.data(), 0, nx_d.size() * sizeof(float));
+
+        ggml_context * ctx_g = ggml_init(gp_w);
+        ggml_tensor * y   = ggml_norm(ctx_g, nx, 1e-5f);
+        ggml_tensor * y4  = ggml_reshape_4d(ctx_g, y, D, 1, T, 1);
+        ggml_tensor * pad = ggml_pad_ext(ctx_g, y4, 0, 0, 0, 0, 2, 1, 0, 0); // left 2, right 1 on the third axis: [D, 1, T + 3, 1]
+        ggml_tensor * out = ggml_sqr(ctx_g, pad);
+        ggml_cgraph * gf = ggml_new_graph(ctx_g);
+        ggml_build_forward_expand(gf, out);
+        std::vector<float> seed((size_t) (D * (T + 3)));
+        for (float & v : seed) v = nd_m5(rng_m5);
+
+        ggml_backend_sched_t sched = ggml_backend_sched_new(&cpu_be, nullptr, 1, 256, false, false);
+        amp::AmpReverseTape tape;
+        tape.set_use_cuda(false);
+        tape.set_strict_unhandled(true);
+        std::unordered_map<const ggml_tensor *, std::vector<float>> grads;
+        std::string berr;
+        AMP_CHECK(tape.eval_cgraph_backward(sched, gf, { { out, seed } }, {}, grads, &berr) && tape.n_dropped_ops() == 0u,
+                  "M5: LayerNorm + left PAD + SQR backward ok under strict mode (no dropped ops)");
+        auto run_loss = [&]() -> double {
+            ggml_backend_tensor_set(nx, nx_d.data(), 0, nx_d.size() * sizeof(float));
+            ggml_backend_sched_graph_compute(sched, gf);
+            std::vector<float> yo(seed.size());
+            ggml_backend_tensor_get(out, yo.data(), 0, yo.size() * sizeof(float));
+            double dot = 0.0;
+            for (size_t i = 0; i < seed.size(); ++i) dot += (double) yo[i] * (double) seed[i];
+            return dot;
+        };
+        if (grads.count(nx)) {
+            const auto & g = grads.at(nx);
+            std::vector<float> dir(g.size());
+            double dot = 0.0;
+            for (size_t i = 0; i < g.size(); ++i) { dir[i] = nd_m5(rng_m5); dot += (double) g[i] * (double) dir[i]; }
+            const std::vector<float> base = nx_d;
+            verify_fd("FD M5 LayerNorm + left PAD", base, nx_d, dir, dot, run_loss, 1e-3, 1e-2, &g);
+        } else {
+            AMP_CHECK(false, "M5: no gradient reached the LayerNorm input");
+        }
+        ggml_backend_sched_free(sched);
+        ggml_backend_buffer_free(buf_w);
+        ggml_free(ctx_g);
+        ggml_free(ctx_w);
+    }
+
     // 4. External --ple / split inspection + cache-key invalidation tests
     {
         const fs::path tmp_dir = fs::temp_directory_path() / "test_amp_ple_cache";
