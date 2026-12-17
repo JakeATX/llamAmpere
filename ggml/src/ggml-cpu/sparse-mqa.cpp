@@ -72,13 +72,14 @@ extern "C" void ggml_compute_forward_sparse_mqa(const struct ggml_compute_params
         // Descriptor sanity, once per stream. A descriptor that disagrees with the op's static parameters or with the
         // real sizes of k, v, body and desc gives zeros: no row outside those tensors is ever read.
         const int64_t k_rows = k->ne[1];
-        bool ok = S >= 0 && cap >= 0 && B >= S && N >= 0 && (int64_t) S + cap <= k_rows;
+        // N > B + cap: positions B..N-1 would not fit the ring and the oldest would read what a newer one overwrote
+        bool ok = S >= 0 && cap >= 0 && B >= S && N >= 0 && (int64_t) S + cap <= k_rows && (int64_t) N <= (int64_t) B + cap;
         if (ok && S > 0 && dd[GGML_SJKVARN_DESC_SINK_TYPE] == GGML_TYPE_F16) { // F16 sink block appended after the ring
-            ok = ((int64_t) S + cap)*(int64_t) k->nb[1] + (int64_t) S*D*(int64_t) sizeof(ggml_fp16_t) <= k_rows*(int64_t) k->nb[1] &&
-                 ((int64_t) S + cap)*(int64_t) v->nb[1] + (int64_t) S*D*(int64_t) sizeof(ggml_fp16_t) <= v->ne[1]*(int64_t) v->nb[1];
-        }
-        if (ok && N > B && cap == 0) {
-            ok = false;
+            // against the real span of the tensor, not rows * stride: the last row has no trailing stride padding
+            const int64_t k_span = (k->ne[1] - 1)*(int64_t) k->nb[1] + (int64_t) ggml_row_size(k->type, D);
+            const int64_t v_span = (v->ne[1] - 1)*(int64_t) v->nb[1] + (int64_t) ggml_row_size(v->type, D);
+            ok = ((int64_t) S + cap)*(int64_t) k->nb[1] + (int64_t) S*D*(int64_t) sizeof(ggml_fp16_t) <= k_span &&
+                 ((int64_t) S + cap)*(int64_t) v->nb[1] + (int64_t) S*D*(int64_t) sizeof(ggml_fp16_t) <= v_span;
         }
         int64_t n_rec = 0;
         if (ok && B > S) {
@@ -98,7 +99,8 @@ extern "C" void ggml_compute_forward_sparse_mqa(const struct ggml_compute_params
         }
 
         // causal bound of this query: the key at position p is visible iff p < QPOS0 + t + 1 (and p < N)
-        const int32_t limit = std::min<int32_t>(N, qpos0 + (int32_t) t + 1);
+        // 64-bit: QPOS0 + t + 1 can pass INT32_MAX; the result is <= N, so it narrows safely
+        const int32_t limit = (int32_t) std::min<int64_t>(N, (int64_t) qpos0 + t + 1);
         const int32_t * pi = (const int32_t *) ((const char *) idx->data + t*idx->nb[1] + s*idx->nb[3]);
         picks.clear();
         for (int64_t i = 0; i < topk; ++i) {

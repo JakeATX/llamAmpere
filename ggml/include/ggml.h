@@ -3270,16 +3270,18 @@ extern "C" {
 
     GGML_API bool ggml_sparse_mqa_is_sj_kvarn(const struct ggml_tensor * a);
 
-    // The one shape / type / stride / size check, used by the CPU and CUDA supports and kernels: types, shapes, element
-    // strides, view offsets and base addresses aligned for the vector loads (16 bytes for q, k, v; 4 for idx, desc, body),
-    // H = 16 and D = 256, topk in [1, 4096], T and ns in 64-bit (T, ns <= 65535, ns*T*next_pow2(topk) <= 2^28), desc
-    // length >= GGML_SJKVARN_DESC_N_ENTRIES, a body only as I8 with the parameters set by ggml_sparse_mqa_set_sj_kvarn.
+    // The shape / type / stride / size check of the CPU reference (also its supports_op): types, shapes, element strides,
+    // view offsets and base addresses aligned for scalar loads, K and V rows packed or strided but never overlapping, H = 16
+    // and D = 256, topk in [1, 4096], T and ns in 64-bit (T, ns <= 65535, ns*T*next_pow2(topk) <= 2^28), desc length >=
+    // GGML_SJKVARN_DESC_N_ENTRIES, a body only as a CONTIGUOUS I8 run of whole records (scalar or trellis format) with the
+    // parameters set by ggml_sparse_mqa_set_sj_kvarn. CUDA adds 16-byte alignment, F16/Q8_0 rows, scalar 4/4, G = 128
+    // (ggml-sparse-mqa.h, ggml_sparse_mqa_cuda_ok).
     GGML_API bool ggml_sparse_mqa_valid(const struct ggml_tensor * op);
 
     // Top-k selection for ggml_sparse_mqa, built from ggml_lightning_indexer (Q8_0 keys [128, 1, n_kv, ns] on CUDA take
     // the INT8 tensor-core scorer for >= 8 tokens and the DP4A scorer below that) + ggml_top_k. mask is the range mask of
     // ggml_lightning_indexer (I32 [2, T, 1, ns] = [0, causal bound)). The T tokens are scored in tiles so that a tile's
-    // F32 scores [n_kv, tile] stay under max_score_bytes (0 = 512 MiB). Returns I32 [topk, T, 1, ns].
+    // F32 scores [n_kv, tile, 1, ns] stay under max_score_bytes (0 = 512 MiB; at least one token's scores, 4*n_kv*ns bytes, or it asserts). Returns I32 [topk, T, 1, ns].
     GGML_API struct ggml_tensor * ggml_sparse_mqa_select(
             struct ggml_context * ctx,
             struct ggml_tensor  * q,

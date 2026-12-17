@@ -27645,6 +27645,19 @@ struct test_sparse_mqa : public test_case {
 
     double max_nmse_err() override { return 1e-6; }
 
+    // Every sparse attention case must actually run on the tested backend: a backend that declines the op is a failure here,
+    // not a skip (otherwise `-o SPARSE_MQA` could pass with every attention kernel unsupported).
+    test_status_t eval(ggml_backend_t backend1, ggml_backend_t backend2, const char * op_names_filter, printer * output_printer) override {
+        const test_status_t status = test_case::eval(backend1, backend2, op_names_filter, output_printer);
+        if (status == test_status_t::NOT_SUPPORTED &&
+                ggml_backend_dev_type(ggml_backend_get_device(backend1)) != GGML_BACKEND_DEVICE_TYPE_CPU) {
+            printf("  SPARSE_MQA(%s): declined by %s, every sparse attention case must run on the tested backend\n",
+                    vars().c_str(), ggml_backend_name(backend1));
+            return test_status_t::FAIL;
+        }
+        return status;
+    }
+
     uint64_t op_flops(ggml_tensor * t) override {
         GGML_UNUSED(t);
         return (uint64_t) (4*H*D*topk*T*ns);
@@ -27795,14 +27808,14 @@ struct test_sparse_mqa : public test_case {
 // SUM of the picked scores, and the number of DISTINCT picked positions (a one-hot scatter into a zero row, then a row sum;
 // must equal topk). The inputs are controlled so that both backends score identically: q holds integers with a +-127
 // entry in every head (the INT8 query quantisation is exact), weights are small integers, keys are Q8_0 of multiples of
-// 0.25. The node name is SPARSE_MQA so that `-o SPARSE_MQA` runs it; run_whole_graph compares the final node only.
+// 0.25. The node name is SPARSE_MQA_SELECT (run it with `-o SPARSE_MQA_SELECT`; `-o SPARSE_MQA` is the attention op only); run_whole_graph compares the final node only.
 struct test_sparse_mqa_select_ties : public test_case {
     const int64_t kv, T, ns, topk;
 
     test_sparse_mqa_select_ties(int64_t kv, int64_t T, int64_t ns, int64_t topk) : kv(kv), T(T), ns(ns), topk(topk) {}
 
     std::string vars() override { return std::string("select_ties,") + VARS_TO_STR4(kv, T, ns, topk); }
-    std::string op_desc(ggml_tensor * t) override { GGML_UNUSED(t); return "SPARSE_MQA"; }
+    std::string op_desc(ggml_tensor * t) override { GGML_UNUSED(t); return "SPARSE_MQA_SELECT"; } // own name: -o SPARSE_MQA is the attention op only
     bool run_whole_graph() override { return true; }
     double max_nmse_err() override { return 1e-9; }
 

@@ -16,6 +16,7 @@
 
 #ifndef SMQA_HOST_EMU // tests/sparse-mqa-host-emu.cpp includes this file with emulated CUDA, see there
 #include "sparse-mqa.cuh"
+#include "../ggml-sparse-mqa.h"
 #endif
 
 #if !defined(SMQA_HOST_EMU) && (defined(GGML_USE_HIP) || defined(GGML_USE_MUSA))
@@ -62,6 +63,7 @@ struct smqa_params {
     int   desc_len;                             // ints per desc row (page table entries = desc_len - GGML_SJKVARN_DESC_N_ENTRIES)
     int   n_rec;                                // records in the body pool
     int   k_rows;                               // rows of k (and v) per stream
+    int64_t k_span, v_span;                     // bytes of one stream that really belong to k / v: (rows - 1)*nb1 + one row
     int   group;                                // G the op was built for (128)
     int   rec_bytes;                            // expected record bytes for D = 256, G, 4/4
 };
@@ -71,17 +73,16 @@ struct smqa_params {
 // of the page-table entry against n_rec (about 2 instructions against roughly 1,000 for decoding a row).
 static __device__ __forceinline__ bool smqa_stream_ok(const smqa_params & prm, const int32_t * dd) {
     const int64_t S = dd[GGML_SJKVARN_DESC_S], cap = dd[GGML_SJKVARN_DESC_CAP], B = dd[GGML_SJKVARN_DESC_B], N = dd[GGML_SJKVARN_DESC_N];
-    if (S < 0 || cap < 0 || B < S || N < 0 || S + cap > prm.k_rows) {
+    // N > B + cap: positions B..N-1 would not fit the ring and the oldest would read what a newer one overwrote
+    if (S < 0 || cap < 0 || B < S || N < 0 || S + cap > prm.k_rows || N > B + cap) {
         return false;
     }
     if (S > 0 && dd[GGML_SJKVARN_DESC_SINK_TYPE] == GGML_TYPE_F16) { // F16 sink block appended after the ring
-        if ((S + cap)*(int64_t) prm.nbk1 + S*SMQA_D*2 > (int64_t) prm.k_rows*(int64_t) prm.nbk1 ||
-            (S + cap)*(int64_t) prm.nbv1 + S*SMQA_D*2 > (int64_t) prm.k_rows*(int64_t) prm.nbv1) {
+        // against the real span of the tensor, not rows * stride: the last row has no trailing stride padding
+        if ((S + cap)*(int64_t) prm.nbk1 + S*SMQA_D*2 > prm.k_span ||
+            (S + cap)*(int64_t) prm.nbv1 + S*SMQA_D*2 > prm.v_span) {
             return false;
         }
-    }
-    if (N > B && cap == 0) {
-        return false;
     }
     if (B > S) {
         if (prm.body == nullptr || dd[GGML_SJKVARN_DESC_G] != prm.group || dd[GGML_SJKVARN_DESC_D] != SMQA_D ||
@@ -113,7 +114,8 @@ static __global__ void __launch_bounds__(1024) smqa_sort_kernel(
 
     const int t = blockIdx.x, s = blockIdx.y, tid = threadIdx.x, nth = blockDim.x;
     const int32_t * dd = (const int32_t *) (prm.desc + (size_t) s*prm.nbd1);
-    const int limit = min(dd[GGML_SJKVARN_DESC_N], dd[GGML_SJKVARN_DESC_QPOS0] + t + 1);
+    // causal bound in 64-bit (QPOS0 + t + 1 can pass INT_MAX); the result is <= N, so it narrows safely (negative: no pick valid)
+    const int limit = (int) min((int64_t) dd[GGML_SJKVARN_DESC_N], (int64_t) dd[GGML_SJKVARN_DESC_QPOS0] + t + 1);
     const int32_t * pi = (const int32_t *) (prm.idx + (size_t) t*prm.nbi1 + (size_t) s*prm.nbi3);
 
     if (tid == 0) {
@@ -490,6 +492,8 @@ void ggml_cuda_sparse_mqa(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
     prm.type_kv = k->type;
     prm.desc_len = (int) desc->ne[0];
     prm.k_rows   = (int) k->ne[1];
+    prm.k_span   = (int64_t) (k->ne[1] - 1)*(int64_t) k->nb[1] + (int64_t) ggml_row_size(k->type, SMQA_D);
+    prm.v_span   = (int64_t) (v->ne[1] - 1)*(int64_t) v->nb[1] + (int64_t) ggml_row_size(v->type, SMQA_D);
     prm.group    = body ? dst->op_params[4] : 0;
     prm.rec_bytes = body ? (int) ggml_sj_kvarn_rec_bytes(SMQA_D, prm.group, 4, 4) : 0;
     prm.n_rec    = body ? (int) std::min<int64_t>(INT_MAX, (int64_t) ggml_nbytes(body)/prm.rec_bytes) : 0;
@@ -535,29 +539,10 @@ void ggml_cuda_sparse_mqa(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
     }
 }
 
-// All shape, stride, alignment and size checks are ggml_sparse_mqa_valid (ggml.c); here only what this kernel adds.
+// Every shape, stride, alignment, span and body check is ggml-sparse-mqa.h (shared with the CPU reference and the emulation test).
 bool ggml_cuda_sparse_mqa_supported(int device, const ggml_tensor * dst) {
     GGML_UNUSED(device);
-    if (!ggml_sparse_mqa_valid(dst)) {
-        return false;
-    }
-    const ggml_tensor * k    = dst->src[1];
-    const ggml_tensor * body = dst->src[5];
-    // the exact rows: F16 or Q8_0 (TQ6_0 rings are not decoded here: the graph keeps flash attention for them)
-    if (k->type != GGML_TYPE_F16 && k->type != GGML_TYPE_Q8_0) {
-        return false;
-    }
-    if (body != nullptr) {
-        // scalar SJ-KVaRN only (body->op_params[7] == 0 as captured at set time: a trellis body is also I8 storage),
-        // 4-bit K and V in fragment order, G = 128 (the lane mapping is tested for G = 128 only)
-        if (dst->op_params[3] != 0 || dst->op_params[1] != ((4 << 8) | 4) || dst->op_params[4] != 128) {
-            return false;
-        }
-        if (reinterpret_cast<uintptr_t>(body->data) & 3) { // a tagged resident / strip map pointer is not a plain body
-            return false;
-        }
-    }
-    return true;
+    return ggml_sparse_mqa_cuda_ok(dst);
 }
 
 #endif // SMQA_HOST_EMU
