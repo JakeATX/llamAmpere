@@ -27,7 +27,263 @@ static void periodic(int p, int reps, int span, int stop_at, int group) {
     CHECK(guard.repeats == double(stop_at)/p);
 }
 
+
+// ---- agent failure-loop guard (multi-turn history detector) ----
+using J = common_json;
+namespace al = agent_loop;
+
+static J P(const std::string & text) { return J::parse(text); }
+
+// one tool-calling turn: calls = {name, args-json-text}, results in the same order
+struct tcall { std::string name, args, result; };
+static void turn(J & msgs, int & id, const std::vector<tcall> & cs, bool swap_results = false) {
+    J calls = J::array();
+    std::vector<std::string> ids;
+    for (const auto & c : cs) {
+        const std::string cid = "call_" + std::to_string(id++);
+        ids.push_back(cid);
+        calls.push_back(J{{"id", cid}, {"type", "function"}, {"function", J{{"name", c.name}, {"arguments", c.args}}}});
+    }
+    msgs.push_back(J{{"role", "assistant"}, {"content", nullptr}, {"tool_calls", calls}});
+    std::vector<size_t> order(cs.size());
+    for (size_t i = 0; i < order.size(); ++i) { order[i] = swap_results ? order.size() - 1 - i : i; }
+    for (size_t i : order) {
+        msgs.push_back(J{{"role", "tool"}, {"tool_call_id", ids[i]}, {"content", cs[i].result}});
+    }
+}
+static J start() {
+    J m = J::array();
+    m.push_back(J{{"role", "system"}, {"content", "sys"}});
+    m.push_back(J{{"role", "user"}, {"content", "fix it"}});
+    return m;
+}
+static al::report run(const J & m, int mode = al::MODE_BLOCK) {
+    al::config c; c.mode = mode;
+    return al::analyze(m, c);
+}
+static const char * ERR = "Error: file not found";
+
+static void agent_loop_tests() {
+    // --- true positives
+    {   // same failing call: below warn nothing, 3 warn, 5 block
+        J m = start(); int id = 0;
+        for (int i = 1; i <= 6; ++i) {
+            turn(m, id, {{"read", R"({"path":"/a"})", ERR}});
+            const auto r = run(m);
+            if (i < 3)       { CHECK(r.level == al::LEVEL_NONE); }
+            else if (i < 5)  { CHECK(r.level == al::LEVEL_WARN && r.count == i); CHECK(!r.note.empty()); }
+            else             { CHECK(r.level == al::LEVEL_BLOCK && r.count == i); }
+        }
+        const auto r = run(m);
+        CHECK(al::is_blocked(r, "read", P(R"({"path":"/a"})")));
+        CHECK(al::is_blocked(r, "read", J(std::string(R"({"path":"/a"})"))));   // arguments as a string
+        CHECK(!al::is_blocked(r, "read", P(R"({"path":"/b"})")));               // different args: no earlier failure
+        CHECK(!al::is_blocked(r, "write", P(R"({"path":"/a"})")));
+        CHECK(!run(m, al::MODE_WARN).blocked.size() && run(m, al::MODE_WARN).level == al::LEVEL_WARN);  // warn mode never blocks
+        CHECK(run(m, al::MODE_OFF).level == al::LEVEL_NONE);
+    }
+    {   // same non-error result repeated (no explicit error) counts; reordered keys are the same call
+        J m = start(); int id = 0;
+        turn(m, id, {{"run", R"({"a":1,"b":{"x":1,"y":2}})", "exit 1"}});
+        turn(m, id, {{"run", R"({"b":{"y":2,"x":1},"a":1})", "exit 1"}});
+        turn(m, id, {{"run", R"({ "a" : 1 , "b" : {"x":1,"y":2} })", "exit 1"}});
+        const auto r = run(m);
+        CHECK(r.level == al::LEVEL_WARN && r.count == 3);
+    }
+    {   // different error texts are still explicit errors
+        J m = start(); int id = 0;
+        turn(m, id, {{"curl", "{}", "Error: timeout after 3s"}});
+        turn(m, id, {{"curl", "{}", "error: timeout after 4s"}});
+        turn(m, id, {{"curl", "{}", R"({"error":"timeout"})"}});
+        CHECK(run(m).level == al::LEVEL_WARN);
+    }
+    {   // cycle A,B,A,B: 3 repetitions warn, 5 block; both members blocked
+        J m = start(); int id = 0;
+        for (int i = 1; i <= 5; ++i) {
+            turn(m, id, {{"build", "{}", "link failed"}});
+            turn(m, id, {{"clean", R"({"all":true})", "ok done"}});
+            const auto r = run(m);
+            if (i < 3)       { CHECK(r.level == al::LEVEL_NONE); }
+            else if (i < 5)  { CHECK(r.level == al::LEVEL_WARN && r.cycle); }
+            else {
+                CHECK(r.level == al::LEVEL_BLOCK && r.cycle);
+                CHECK(al::is_blocked(r, "build", J::parse("{}")) && al::is_blocked(r, "clean", P(R"({"all":true})")));
+                CHECK(!al::is_blocked(r, "clean", P(R"({"all":false})")));
+            }
+        }
+    }
+    {   // 3-cycle with parallel pair inside one message
+        J m = start(); int id = 0;
+        for (int i = 0; i < 3; ++i) {
+            turn(m, id, {{"a", "{}", "same"}, {"b", "{}", "same2"}});
+            turn(m, id, {{"c", "{}", "same3"}});
+        }
+        const auto r = run(m);
+        CHECK(r.level == al::LEVEL_WARN);
+    }
+    {   // the warning lands at the end only: earlier messages byte-identical
+        J m = start(); int id = 0;
+        for (int i = 0; i < 3; ++i) { turn(m, id, {{"read", "{}", ERR}}); }
+        const std::string before = m.dump();
+        const size_t n = m.size();
+        J w = m; const auto r = run(w);
+        al::apply_warning(w, r.note);
+        CHECK(w.size() == n);
+        J head_a = J::array(), head_b = J::array();
+        for (size_t i = 0; i + 1 < n; ++i) { head_a.push_back(m.at(i)); head_b.push_back(w.at(i)); }
+        CHECK(head_a.dump() == head_b.dump());
+        const std::string last_old = m.at(n - 1).at("content").get<std::string>();
+        const std::string last_new = w.at(n - 1).at("content").get<std::string>();
+        CHECK(last_new.rfind(last_old, 0) == 0 && last_new.size() > last_old.size());
+        J u = start();                                       // last message not a tool message: a new user message
+        al::apply_warning(u, "note");
+        CHECK(u.size() == 3 && u.at(2).at("role").get<std::string>() == "user");
+        CHECK(m.dump() == before);
+    }
+    {   // block removes only the stuck call from a reply, keeps others; all stuck -> stop
+        J m = start(); int id = 0;
+        for (int i = 0; i < 5; ++i) { turn(m, id, {{"read", R"({"p":1})", ERR}, {"poll", "{}", "tick " + std::to_string(i)}}); }
+        const auto r = run(m);
+        CHECK(r.level == al::LEVEL_BLOCK);
+        CHECK(al::is_blocked(r, "read", P(R"({"p":1})")) && !al::is_blocked(r, "poll", P("{}")));
+        J resp = P(R"({"choices":[{"index":0,"finish_reason":"tool_calls","message":{"role":"assistant","content":null,"tool_calls":[
+            {"id":"x","type":"function","function":{"name":"read","arguments":"{\"p\":1}"}},
+            {"id":"y","type":"function","function":{"name":"poll","arguments":"{}"}}]}}]})");
+        CHECK(al::filter_response(resp, r) == 1);
+        CHECK(resp.at("choices").at(0).at("message").at("tool_calls").size() == 1);
+        CHECK(resp.at("choices").at(0).at("finish_reason").get<std::string>() == "tool_calls");
+        CHECK(resp.contains("agent_loop_guard"));
+        J resp2 = P(R"({"choices":[{"index":0,"finish_reason":"tool_calls","message":{"role":"assistant","content":"hi","tool_calls":[
+            {"id":"x","type":"function","function":{"name":"read","arguments":{"p":1}}}]}}]})");
+        CHECK(al::filter_response(resp2, r) == 1);
+        CHECK(!resp2.at("choices").at(0).at("message").contains("tool_calls"));
+        CHECK(resp2.at("choices").at(0).at("finish_reason").get<std::string>() == "stop");
+        J resp3 = P(R"({"choices":[{"finish_reason":"tool_calls","message":{"tool_calls":[{"function":{"name":"read","arguments":"{\"p\":2}"}}]}}]})");
+        CHECK(al::filter_response(resp3, r) == 0);                                  // different args untouched
+        J resp4 = P(R"({"choices":[{"finish_reason":"tool_calls","message":{"tool_calls":[{"function":{"name":"read","arguments":"{\"p\":1}"}}]}}]})");
+        CHECK(al::filter_response(resp4, run(m, al::MODE_WARN)) == 0);               // warn mode never filters
+    }
+
+    // --- false positives: all of these must stay silent
+    {   // polling with a result that changes
+        J m = start(); int id = 0;
+        for (int i = 0; i < 12; ++i) { turn(m, id, {{"status", R"({"job":7})", "running " + std::to_string(i) + "%"}}); }
+        CHECK(run(m).level == al::LEVEL_NONE);
+    }
+    {   // retry that later succeeds resets; a new identical call afterwards is not blocked
+        J m = start(); int id = 0;
+        for (int i = 0; i < 4; ++i) { turn(m, id, {{"fetch", "{}", ERR}}); }
+        CHECK(run(m).level == al::LEVEL_WARN);
+        turn(m, id, {{"fetch", "{}", "<html>fine</html>"}});
+        const auto r = run(m);
+        CHECK(r.level == al::LEVEL_NONE && r.count == 1);
+        CHECK(!al::is_blocked(r, "fetch", J::parse("{}")));
+        turn(m, id, {{"fetch", "{}", "<html>fine 2</html>"}});
+        CHECK(run(m).level == al::LEVEL_NONE);
+    }
+    {   // 4 errors then success then 1 more error: no chain
+        J m = start(); int id = 0;
+        for (int i = 0; i < 6; ++i) { turn(m, id, {{"fetch", "{}", ERR}}); }
+        turn(m, id, {{"fetch", "{}", "ok"}});
+        turn(m, id, {{"fetch", "{}", ERR}});
+        CHECK(run(m).level == al::LEVEL_NONE);
+    }
+    {   // same tool, different arguments
+        J m = start(); int id = 0;
+        for (int i = 0; i < 12; ++i) { turn(m, id, {{"read", "{\"path\":\"/f" + std::to_string(i) + "\"}", ERR}}); }
+        CHECK(run(m).level == al::LEVEL_NONE);
+    }
+    {   // same arguments, different non-error results (file edited between reads)
+        J m = start(); int id = 0;
+        for (int i = 0; i < 12; ++i) { turn(m, id, {{"read", R"({"path":"/a"})", "version " + std::to_string(i)}}); }
+        CHECK(run(m).level == al::LEVEL_NONE);
+    }
+    {   // two identical failures only
+        J m = start(); int id = 0;
+        turn(m, id, {{"read", "{}", ERR}});
+        turn(m, id, {{"read", "{}", ERR}});
+        CHECK(run(m).level == al::LEVEL_NONE);
+    }
+    {   // parallel calls: a changing call beside a stuck one is never implicated
+        J m = start(); int id = 0;
+        for (int i = 0; i < 6; ++i) { turn(m, id, {{"stuck", "{}", ERR}, {"live", "{}", "v" + std::to_string(i)}}); }
+        const auto r = run(m);
+        CHECK(r.level == al::LEVEL_BLOCK);
+        CHECK(al::is_blocked(r, "stuck", J::parse("{}")));
+        CHECK(!al::is_blocked(r, "live", J::parse("{}")));
+        // all-different parallel calls every turn
+        J k = start(); id = 0;
+        for (int i = 0; i < 8; ++i) { turn(k, id, {{"a", "{\"i\":" + std::to_string(i) + "}", ERR}, {"b", "{\"i\":" + std::to_string(i) + "}", ERR}}); }
+        CHECK(run(k).level == al::LEVEL_NONE);
+        // results delivered in the opposite order, matched by id: a changing result stays attached to its call
+        J q = start(); id = 0;
+        for (int i = 0; i < 6; ++i) { turn(q, id, {{"x", "{}", "same"}, {"y", "{}", "y" + std::to_string(i)}}, true); }
+        const auto rq = run(q);
+        CHECK(al::is_blocked(rq, "x", J::parse("{}")) && !al::is_blocked(rq, "y", J::parse("{}")));
+    }
+    {   // alternating calls whose results change: not a cycle
+        J m = start(); int id = 0;
+        for (int i = 0; i < 8; ++i) {
+            turn(m, id, {{"edit", "{}", "edited " + std::to_string(i)}});
+            turn(m, id, {{"test", "{}", "failures: " + std::to_string(8 - i)}});
+        }
+        CHECK(run(m).level == al::LEVEL_NONE);
+    }
+    {   // a user message in between starts over
+        J m = start(); int id = 0;
+        for (int i = 0; i < 4; ++i) { turn(m, id, {{"read", "{}", ERR}}); }
+        CHECK(run(m).level == al::LEVEL_WARN);
+        m.push_back(J{{"role", "user"}, {"content", "try again please"}});
+        turn(m, id, {{"read", "{}", ERR}});
+        CHECK(run(m).level == al::LEVEL_NONE);
+    }
+    {   // a call still waiting for its result is never counted
+        J m = start(); int id = 0;
+        for (int i = 0; i < 6; ++i) { turn(m, id, {{"read", "{}", ERR}}); }
+        m.push_back(J{{"role", "assistant"}, {"content", nullptr}, {"tool_calls", J::array({J{{"id", "zz"}, {"function", J{{"name", "read"}, {"arguments", "{}"}}}}})}});
+        CHECK(run(m).level == al::LEVEL_NONE);
+    }
+
+    // --- untrusted input must not throw
+    {
+        const char * bad[] = {
+            "null", "42", "\"str\"", "{}", "[]", "[1,2,null,\"x\"]",
+            R"([{"role":"assistant","tool_calls":"nope"},{"role":"tool"}])",
+            R"([{"role":7,"tool_calls":[{}]},{"role":"tool","content":5}])",
+            R"([{"role":"assistant","tool_calls":[{"function":{"name":5}},{"function":{"arguments":"{"}},null,3]},{"role":"tool","content":[1,{"text":2},null]}])",
+            R"([{"role":"assistant","tool_calls":[{"function":{"name":"a","arguments":"{not json"}}]},{"role":"tool","content":null},
+                {"role":"assistant","tool_calls":[{"function":{"name":"a","arguments":"{not json"}}]},{"role":"tool"},
+                {"role":"assistant","tool_calls":[{"function":{"name":"a","arguments":"{not json"}}]},{"role":"tool","content":"x"}])",
+        };
+        for (const char * b : bad) { (void) run(P(b)); }
+        // missing ids and ids that do not match: results pair by position, and still detect a real loop
+        J m = start();
+        for (int i = 0; i < 5; ++i) {
+            m.push_back(P(R"({"role":"assistant","tool_calls":[{"function":{"name":"a","arguments":"{}"}}]})"));
+            m.push_back(P(R"({"role":"tool","content":"Error: nope"})"));
+        }
+        CHECK(run(m).level == al::LEVEL_BLOCK);
+        CHECK(al::signature("a", J::parse("{}")) == al::signature("a", J(std::string(""))));   // empty args = {}
+        J d = P(R"({"a":[1,{"z":1,"y":2}]})"), e = P(R"({"a":[1,{"y":2,"z":1}]})"), f = P(R"({"a":[{"y":2,"z":1},1]})");
+        CHECK(al::signature("t", d) == al::signature("t", e) && al::signature("t", d) != al::signature("t", f));
+    }
+
+    // --- bounded cost: hundreds of messages with very large results
+    {
+        J m = start(); int id = 0;
+        const std::string big(2 * 1024 * 1024, 'x');
+        for (int i = 0; i < 300; ++i) { turn(m, id, {{"read", "{\"i\":" + std::to_string(i % 7) + "}", big + std::to_string(i)}}); }
+        CHECK(run(m).level == al::LEVEL_NONE);
+        for (int i = 0; i < 6; ++i) { turn(m, id, {{"read", "{}", big}}); }
+        CHECK(run(m).level == al::LEVEL_BLOCK);
+    }
+    // mode parsing
+    CHECK(al::parse_mode(J(true), 0) == al::MODE_BLOCK && al::parse_mode(J(false), 2) == al::MODE_OFF);
+    CHECK(al::parse_mode(J(std::string("warn")), 0) == al::MODE_WARN && al::parse_mode(J(std::string("junk")), 1) == 1 && al::parse_mode(J(5), 2) == 2);
+}
+
 int main() {
+    agent_loop_tests();
     for (int p : {1, 2, 6, 18, 64}) {
         int stop_at = std::min(100*p, std::max(400, 4*p));
         for (int group : {1, 3, 8}) {

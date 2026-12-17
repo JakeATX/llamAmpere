@@ -5509,6 +5509,32 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         }
     ).set_examples({LLAMA_EXAMPLE_SERVER}));
     add_opt(common_arg(
+        {"--agent-loop-guard"}, "off|warn|block",
+        "agent failure-loop protection on chat requests (default: off). warn: append a notice at the end of the prompt when the history shows the same tool call failing repeatedly; block: also drop such a call from a non-streaming reply. Per request: agent_loop_guard",
+        [](common_params & params, const std::string & value) {
+            if (value == "off") { params.agent_loop_mode = 0; }
+            else if (value == "warn") { params.agent_loop_mode = 1; }
+            else if (value == "block") { params.agent_loop_mode = 2; }
+            else { throw std::invalid_argument("--agent-loop-guard expects off, warn or block"); }
+        }
+    ).set_examples({LLAMA_EXAMPLE_SERVER}));
+    add_opt(common_arg(
+        {"--agent-loop-warn"}, "N",
+        string_format("failing identical tool-call attempts before the warning (default: %d, min 2)", params.agent_loop_warn),
+        [](common_params & params, int value) {
+            if (value < 2) { throw std::invalid_argument("agent loop warn must be at least 2"); }
+            params.agent_loop_warn = value;
+        }
+    ).set_examples({LLAMA_EXAMPLE_SERVER}));
+    add_opt(common_arg(
+        {"--agent-loop-block"}, "N",
+        string_format("failing identical tool-call attempts before a new identical call is blocked (default: %d)", params.agent_loop_block),
+        [](common_params & params, int value) {
+            if (value < 2) { throw std::invalid_argument("agent loop block must be at least 2"); }
+            params.agent_loop_block = value;
+        }
+    ).set_examples({LLAMA_EXAMPLE_SERVER}));
+    add_opt(common_arg(
         {"--loop-effort-map"}, "SPEC",
         "map OpenAI reasoning_effort levels to loop-adapter pass counts (comma-separated key=N, keys: default,none,off,minimal,low,medium,high,xhigh,max; e.g. default=1,low=1,medium=1,high=2,xhigh=3)",
         [](common_params & params, const std::string & value) {
