@@ -32,6 +32,7 @@ bool ggml_cuda_sparse_mqa_supported(int device, const ggml_tensor * dst) {
 
 #include <algorithm>
 #include <climits>
+#include <cstring>
 
 #define SMQA_D        256   // head size of q, k and v
 #define SMQA_H        16    // query heads sharing the K/V head
