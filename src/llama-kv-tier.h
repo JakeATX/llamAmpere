@@ -1522,7 +1522,14 @@ static inline llama_kv_tier_step_out llama_kv_tier_step(const llama_kv_tier_step
             // R2-H3: Explicitly reject infeasible VRAM budget that cannot hold the hard cell floor!
             out.next_stage = LLAMA_KV_TIER_STAGE1_FULL_VRAM;
             out.action     = LLAMA_KV_TIER_ACT_NONE;
-            out.why        = "Stage 2 cutover rejected: VRAM budget infeasible (cannot hold hard cell floor + metadata)";
+            snprintf(buf, sizeof(buf),
+                    "Stage 2 cutover rejected: VRAM budget infeasible (cannot hold hard cell floor + metadata): "
+                    "mapped %.0f + free %.0f - reserve %.0f MiB < floor %.0f MiB (%lld cells) + meta %.0f MiB",
+                    in.vmm_mapped_bytes / MiB, in.free_vram_bytes / MiB, eff_reserve / MiB,
+                    double(effective_min_global) * double(in.unit_slot_bytes_total + std::max<int64_t>(0, in.per_slot_meta_bytes_total)) / MiB,
+                    (long long) min_cells,
+                    double(std::max<int64_t>(0, in.fixed_meta_bytes_total) + std::max<int64_t>(0, in.vmm_page_rounding_bytes)) / MiB);
+            out.why        = buf;
             return out;
         }
         out.next_stage         = LLAMA_KV_TIER_STAGE2_CUTOVER;

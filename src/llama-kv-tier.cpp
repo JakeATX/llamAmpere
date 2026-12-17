@@ -1357,9 +1357,9 @@ bool llama_kv_tier_runtime::evaluate(
                             (long long) e.hot_ceiling_cells);
                     set_last_reject(LLAMA_KV_TIER_REJECT_HOT_CEILING);
                 } else {
-                    LLAMA_LOG_ERROR("%s: [KV-TIER] %s: Stage 1 growth to %u groups (+%.1f MiB) would breach VRAM cap (headroom %.1f MiB); rejecting\n",
+                    LLAMA_LOG_ERROR("%s: [KV-TIER] %s: Stage 1 growth to %u groups (+%.1f MiB) would breach VRAM cap (headroom %.1f MiB); rejecting [%s]\n",
                             __func__, reason, clamped_need,
-                            double(next_growth_bytes) / (1024.0 * 1024.0), double(headroom) / (1024.0 * 1024.0));
+                            double(next_growth_bytes) / (1024.0 * 1024.0), double(headroom) / (1024.0 * 1024.0), dec.why.c_str());
                     set_last_reject(vram_reject_code);
                 }
                 return false;
