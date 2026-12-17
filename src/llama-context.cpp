@@ -8554,10 +8554,12 @@ bool llama_context::mtp_device_feedback_init() {
         const ggml_tensor * proj = model.nextn_proj_post;
         // a plain CPU buffer type reports no device: it matches only a CPU assistant (the CPU test fixture)
         ggml_backend_dev_t proj_dev = proj && proj->buffer ? ggml_backend_buft_get_device(ggml_backend_buffer_get_type(proj->buffer)) : nullptr;
+        // pinned host memory (CUDA_Host) names the GPU as its device, but the projection would still run on the CPU
         const bool proj_ok = proj && proj->buffer &&
-                (proj_dev == model.dev_output() ||
+                ((proj_dev == model.dev_output() &&
+                  (ggml_backend_dev_type(model.dev_output()) == GGML_BACKEND_DEVICE_TYPE_CPU || !ggml_backend_buffer_is_host(proj->buffer))) ||
                  (proj_dev == nullptr && ggml_backend_dev_type(model.dev_output()) == GGML_BACKEND_DEVICE_TYPE_CPU));
-        if (!gpu || !same_dev || !proj_ok || model_other->split_mode() == LLAMA_SPLIT_MODE_TENSOR ||
+        if (!gpu || !same_dev || !proj_ok || cparams.ctx_other->n_seq_max() != 1 || model_other->split_mode() == LLAMA_SPLIT_MODE_TENSOR ||
                 model.no_alloc() || model.hparams.n_embd_nextn() == 0 ||
                 (int64_t) model.hparams.n_embd_nextn() != (int64_t) model.hparams.n_embd_inp() ||
                 cparams.ctx_type != LLAMA_CONTEXT_TYPE_MTP || cparams.n_seq_max != 1 ||
@@ -8720,7 +8722,7 @@ int llama_context::mtp_device_feedback_decode(llama_batch batch, bool use_previo
         stage.n_continue++;
         if (!stage.engaged_logged) {
             stage.engaged_logged = true;
-            LLAMA_LOG_INFO("%s: [GEMMA4-FB] ENGAGED: first draft step continued from the staged hidden row on the card\n", __func__);
+            LLAMA_LOG_INFO("%s: [GEMMA4-FB] ENGAGED: first draft step continued from the staged hidden row on %s\n", __func__, ggml_backend_name(stage.backend));
         }
     }
     return result;

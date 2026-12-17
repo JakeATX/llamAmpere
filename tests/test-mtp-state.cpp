@@ -913,7 +913,10 @@ static void run_gemma4_device_feedback(bool cuda) {
     }
     if (cuda) {
         // a post-projection weight overridden onto the CPU must keep the host path (the scheduler would run it there)
-        ggml_backend_buffer_type_t cpu_buft = ggml_backend_dev_buffer_type(ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_CPU));
+        // pinned host memory names the GPU as its device, but the projection still runs on the CPU
+        for (ggml_backend_buffer_type_t cpu_buft : { ggml_backend_dev_buffer_type(ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_CPU)),
+                                                     ggml_backend_dev_host_buffer_type(device) }) {
+        require(cpu_buft != nullptr, "host buffer type is available");
         const llama_model_tensor_buft_override overrides[] = { { "post_projection", cpu_buft }, { nullptr, nullptr } };
         model_geometry g2;
         g2.layers = 2;
@@ -926,6 +929,7 @@ static void run_gemma4_device_feedback(bool cuda) {
         require(cpu_proj != nullptr, "create assistant context with a CPU post-projection");
         llama_set_embeddings_nextn(cpu_proj.get(), true, true);
         require(!llama_mtp_device_feedback_init(cpu_proj.get()), "a CPU-overridden post-projection keeps the host path");
+        }
     }
     printf("PASS Gemma4 assistant %s device feedback: %zu draft steps bit-identical (poisoned host rows, %zu control steps differ), "
            "partial accepts, rollback, short rounds, off/opt-in/CPU/two-user fall-backs, stage cleared by a plain decode\n",
