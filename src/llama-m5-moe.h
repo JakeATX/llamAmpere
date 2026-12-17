@@ -56,25 +56,55 @@ struct llama_m5_moe_group {
     ggml_tensor * up   = nullptr; // [K1, F, E]
     ggml_tensor * down = nullptr; // [F, K1, E]
     ggml_tensor * rs   = nullptr; // F32 [R, T, 2] or nullptr
+    // false only when the caller KNOWS no id is negative (one group, router ids, no cache slots, no CPU share): then a group on
+    // the plain path may use any format. Default true: ids may be -1 (the other bucket's routes, cache misses), and only the
+    // formats whose mul_mat_id kernels implement skipped routes (zero output, no weight read) may be built by this header.
+    bool          masked = true;
 };
+
+// formats whose CUDA mul_mat_id path was read and handles id < 0 (MMVQ: mul_mat_vec_q_body channel_x < 0; MMQ: mm_ids helper;
+// AIF25_V3: all paths; AI+ unit types: ai4 zeroes skipped pairs). NOT these: native TQ (mmvq-tq.cu indexes the expert stack
+// with the id), AI8H, AI65NL, AIF rows, DSPARK F16 rows, the wstable / INKNVFP4K fusions (they carry a skip guard instead).
+static inline bool llama_m5_moe_neg_id_ok(ggml_type t) {
+    return t == GGML_TYPE_MXFP4 || t == GGML_TYPE_AIF25_V3 || t == GGML_TYPE_AIF25_V3_128 ||
+           t == GGML_TYPE_AIT2_U || t == GGML_TYPE_AIT3_U || t == GGML_TYPE_AIT4_U;
+}
+
+static constexpr int64_t LLAMA_M5_MOE_MAX_ROUTES = 1024; // = M5_MAX_ROUTES in m5-moe-kern.cuh
+
+static inline bool llama_m5_moe_mat_ok(const ggml_tensor * w) {
+    return w != nullptr && w->ne[3] == 1 && w->nb[0] == ggml_type_size(w->type) && w->nb[1] == ggml_row_size(w->type, w->ne[0]) &&
+           w->nb[2] >= w->nb[1] * (size_t) w->ne[1] && w->nb[2] % 4 == 0 &&
+           (w->buffer == nullptr || !ggml_backend_buffer_is_host(w->buffer));
+}
 
 // same conditions as ggml_cuda_m5_moe_supported for one group (the backend stays the final judge for the node, so this is
 // conservative: a group this refuses is built from plain ops, never left to the scheduler)
 static inline bool llama_m5_moe_group_fusable(const llama_m5_moe_group & g, int64_t n_tokens) {
     static const bool nvfp4 = llama_m5_moe_env_on("LLAMA_M5_MOE_NVFP4");
     auto type_ok = [&](ggml_type t) { return t == GGML_TYPE_MXFP4 || (nvfp4 && t == GGML_TYPE_NVFP4); };
-    auto on_device = [](const ggml_tensor * w) { return w->buffer == nullptr || !ggml_backend_buffer_is_host(w->buffer); };
     if (g.ids == nullptr || g.up == nullptr || g.down == nullptr || n_tokens > 8) {
+        return false;
+    }
+    if (g.ids->type != GGML_TYPE_I32 || g.ids->nb[0] != sizeof(int32_t) || g.ids->nb[1] % sizeof(int32_t) != 0 ||
+            g.ids->ne[0] * g.ids->ne[1] > LLAMA_M5_MOE_MAX_ROUTES) {
+        return false;
+    }
+    if (g.map != nullptr && (g.map->type != GGML_TYPE_F32 || !ggml_is_contiguous(g.map) || g.map->ne[1] != 1 || g.map->ne[2] != 1)) {
+        return false;
+    }
+    if (g.rs != nullptr && (g.rs->type != GGML_TYPE_F32 || !ggml_is_contiguous(g.rs))) {
         return false;
     }
     const int64_t K1 = g.up->ne[0];
     const int64_t F  = g.up->ne[1];
-    return type_ok(g.up->type) && type_ok(g.down->type) && on_device(g.up) && on_device(g.down) &&
+    return type_ok(g.up->type) && type_ok(g.down->type) && llama_m5_moe_mat_ok(g.up) && llama_m5_moe_mat_ok(g.down) &&
+           g.down->ne[0] == F && g.down->ne[1] == K1 && g.down->ne[2] == g.up->ne[2] &&
            K1 % 64 == 0 && K1 <= 1536 && F % 64 == 0 && F <= 4096;
 }
 
 // x: F32 [K1, T] contiguous. weights: F32 with R * T elements, contiguous (the [1, R, T] tensor of build_moe_ffn).
-// Returns F32 [K1, T], or nullptr when the switch is off (the caller then builds the plain path).
+// Returns F32 [K1, T], or nullptr when the switch is off or a group cannot be built safely (the caller then builds the plain path).
 static inline ggml_tensor * llama_m5_moe_build(
         ggml_context * ctx, ggml_tensor * x, const llama_m5_moe_group * groups, int n_groups,
         ggml_tensor * weights, ggml_tensor * norm_w, float eps, float limit) {
@@ -84,10 +114,30 @@ static inline ggml_tensor * llama_m5_moe_build(
     const int64_t K1 = x->ne[0];
     const int64_t T  = x->ne[1];
     const int64_t R  = groups[0].ids->ne[0];
+    if (x->type != GGML_TYPE_F32 || !ggml_is_contiguous(x) || x->ne[2] != 1 || weights->type != GGML_TYPE_F32 ||
+            !ggml_is_contiguous(weights) || ggml_nelements(weights) != R * T) {
+        return nullptr;
+    }
+    for (int i = 0; i < n_groups; ++i) {
+        const llama_m5_moe_group & g = groups[i];
+        if (g.ids == nullptr || g.up == nullptr || g.down == nullptr || g.ids->ne[0] != R || g.ids->ne[1] != T ||
+                g.up->ne[0] != K1 || g.down->ne[1] != K1 || g.down->ne[0] != g.up->ne[1] || g.up->ne[2] != g.down->ne[2]) {
+            return nullptr;
+        }
+    }
 
     std::vector<const llama_m5_moe_group *> fused, plain;
     for (int i = 0; i < n_groups; ++i) {
-        (llama_m5_moe_group_fusable(groups[i], T) ? fused : plain).push_back(&groups[i]);
+        // two fused groups share one node: same F and ids shape (the node asserts it)
+        const bool fits = llama_m5_moe_group_fusable(groups[i], T) &&
+                (fused.empty() || fused[0]->up->ne[1] == groups[i].up->ne[1]);
+        (fits ? fused : plain).push_back(&groups[i]);
+    }
+    // a masked group on the plain path must use a format with verified id < 0 support, else the caller keeps its own path
+    for (const llama_m5_moe_group * g : plain) {
+        if (g->masked && (!llama_m5_moe_neg_id_ok(g->up->type) || !llama_m5_moe_neg_id_ok(g->down->type))) {
+            return nullptr;
+        }
     }
 
     std::vector<ggml_tensor *> ys;

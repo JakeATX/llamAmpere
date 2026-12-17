@@ -324,7 +324,7 @@ def check_router_and_weights(rng):
 def case(name, ok, detail=''):
     print(('PASS ' if ok else 'FAIL ') + name + ('  ' + detail if detail else '')); return ok
 
-def run_case(name, rng, fmts, scaled=False, repeat=False, skip=False, T=3, n_used=3, E=10, big=1.0, norm=True, use_maps=False):
+def run_case(name, rng, fmts, scaled=False, repeat=False, skip=False, T=3, n_used=3, E=10, big=1.0, norm=True, use_maps=False, same=False):
     K1, F = 128, 256
     groups = [Group(rng, E, K1, F, f, mag=big) for f in fmts]
     if scaled:                                           # per-expert power-of-two scales on the matrix outputs
@@ -333,14 +333,16 @@ def run_case(name, rng, fmts, scaled=False, repeat=False, skip=False, T=3, n_use
     x = [[rng.gauss(0, 1) * big * 30.0 / 10 for _ in range(K1)] for _ in range(T)]
     ids = [[[-1] * n_used for _ in range(T)] for _ in groups]
     pool = [(gi, e) for gi in range(len(groups)) for e in range(E)]
-    first = rng.sample(pool, n_used)
+    first = rng.sample(pool, min(n_used, len(pool)))
     for t in range(T):
         if repeat and t > 0:                             # experts shared across tokens (dedupe path)
             chosen = first[:n_used - 1]
             extra = [p for p in pool if p not in chosen]
             chosen = chosen + [rng.choice(extra)]
         else:
-            chosen = first if t == 0 else rng.sample(pool, n_used)
+            chosen = first if t == 0 else rng.sample(pool, min(n_used, len(pool)))
+        if same:                                         # every route on expert 0 of group 0 (any follower count)
+            chosen = [(0, 0)] * n_used
         for r, (gi, e) in enumerate(chosen):
             ids[gi][t][r] = e
         if skip and n_used > 1:                          # a route owned by neither group (id -1 in all)
@@ -482,6 +484,8 @@ def main():
         ("C  mixed MXFP4 + composed cold group, repeated, 5 tokens", ['mxfp4', None], dict(T=5, repeat=True, E=4)),
         ("C  8 tokens (two follower passes), 3 routes of 3 experts: all share", ['mxfp4'], dict(T=8, n_used=3, E=3, repeat=True)),
         ("C  bucket maps resolved in the op (logical ids + two maps), skipped routes, 5 tokens", ['mxfp4', 'nvfp4'], dict(T=5, skip=True, use_maps=True)),
+        ("C  20 routes on ONE expert (T=2, R=10): followers beyond 16 are served", ['mxfp4'], dict(T=2, n_used=10, E=3, same=True)),
+        ("C  24 tokens on one expert (R=1)", ['mxfp4'], dict(T=24, n_used=1, E=2, same=True, norm=False)),
         ("C  skipped routes (id -1 in all groups)", ['mxfp4', 'nvfp4'], dict(T=3, skip=True)),
         ("C  per-expert power-of-two scales, mixed", ['nvfp4', 'mxfp4'], dict(T=3, scaled=True)),
         ("C  clamp reached (large activations)", ['mxfp4'], dict(T=2, big=6.0)),

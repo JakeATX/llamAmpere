@@ -1749,7 +1749,6 @@ static const char * GGML_OP_NAME[GGML_OP_COUNT] = {
     "QWEN4_ATTN_GATE_MUL",
     "QWEN4_MTP_COMB",
     "DFLASH2_CONV",
-    "M5_MOE",
 
     "UNARY",
 
@@ -1770,6 +1769,8 @@ static const char * GGML_OP_NAME[GGML_OP_COUNT] = {
     "SLEEP",
 
     "SIGMOID_BACK",
+
+    "M5_MOE",
 };
 
 static_assert(GGML_OP_COUNT == 119, "GGML_OP_COUNT != 119");
@@ -1884,7 +1885,6 @@ static const char * GGML_OP_SYMBOL[GGML_OP_COUNT] = {
     "qwen4_attn_gate_mul(cur, q_full)",
     "qwen4_mtp_comb(token, hidden)",
     "dflash2_conv(hidden, dynamic, base)",
-    "m5_moe(x, ids, up, down)",
 
     "unary(x)",
 
@@ -1905,6 +1905,8 @@ static const char * GGML_OP_SYMBOL[GGML_OP_COUNT] = {
     "sleep(x)",
 
     "sigmoid_back(x)",
+
+    "m5_moe(x, ids, up, down)",
 };
 
 static_assert(GGML_OP_COUNT == 119, "GGML_OP_COUNT != 119");
@@ -9043,7 +9045,8 @@ static void ggml_m5_moe_check_group(const struct ggml_tensor * x, const struct g
     GGML_ASSERT(g->up->ne[0] == x->ne[0] && g->down->ne[1] == x->ne[0] && g->up->ne[1] == g->down->ne[0]);
     GGML_ASSERT(g->up->ne[2] == g->down->ne[2] && g->up->ne[3] == 1 && g->down->ne[3] == 1);
     if (g->map) {
-        GGML_ASSERT(g->map->type == GGML_TYPE_F32 && ggml_is_contiguous(g->map) && ggml_nelements(g->map) >= 2);
+        GGML_ASSERT(g->map->type == GGML_TYPE_F32 && ggml_is_contiguous(g->map) && g->map->ne[0] >= 2 &&
+                    g->map->ne[1] == 1 && g->map->ne[2] == 1 && g->map->ne[3] == 1); // one-dimensional, as documented
     }
     if (g->rs) {
         GGML_ASSERT(g->rs->type == GGML_TYPE_F32 && ggml_is_contiguous(g->rs));
@@ -9090,7 +9093,7 @@ struct ggml_tensor * ggml_m5_moe_act(
         struct ggml_context * ctx,
         struct ggml_tensor  * a,
         float                 limit) {
-    GGML_ASSERT(a && a->type == GGML_TYPE_F32 && limit > 0.0f);
+    GGML_ASSERT(a && a->type == GGML_TYPE_F32 && ggml_is_contiguous(a) && limit > 0.0f);
     struct ggml_tensor * result = ggml_new_tensor(ctx, GGML_TYPE_F32, GGML_MAX_DIMS, a->ne);
 
     ggml_set_op_params_i32(result, 0, GGML_M5_MOE_ACT);

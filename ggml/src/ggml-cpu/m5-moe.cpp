@@ -23,6 +23,9 @@ static float m5_act(float z, float limit, float inv_limit) {
 }
 
 static bool m5_type_ok(enum ggml_type t) {
+    if (t == GGML_TYPE_F32) {
+        return true; // rows are used in place: F32 has no to_float callback
+    }
     if (ggml_is_aif25_v3(t)) {
         return true; // 16-row slabs, original basis through ggml_aif25_v3_dequantize_slab
     }
@@ -68,6 +71,9 @@ bool ggml_cpu_m5_moe_supports(const ggml_tensor * dst) {
         if (!m5_mat_ok(s[2]) || !m5_mat_ok(s[3]) || s[0]->ne[0] != dst->ne[1]) {
             return false;
         }
+        if (s[1] != nullptr && (s[1]->type != GGML_TYPE_F32 || !ggml_is_contiguous(s[1]) || s[1]->ne[1] != 1 || s[1]->ne[2] != 1)) {
+            return false;
+        }
         // sizes < 2^31 for the int casts below
         if (s[2]->ne[0] > (1 << 20) || s[2]->ne[1] > (1 << 20)) {
             return false;
@@ -95,9 +101,17 @@ static void m5_matvec(const ggml_tensor * w, int64_t e, const float * x, float *
     const int64_t M = w->ne[1];
     const char * base = (const char *) w->data + e * w->nb[2];
     const bool slab = ggml_is_aif25_v3(w->type);
-    const struct ggml_type_traits * tt = ggml_get_type_traits(w->type);
+    const struct ggml_type_traits * tt = ggml_get_type_traits(w->type); // to_float is null for F32 (handled above)
     for (int64_t r0 = 0; r0 < M; r0 += 16) {
         const int64_t n = std::min<int64_t>(16, M - r0);
+        if (w->type == GGML_TYPE_F32) {
+            for (int64_t i = 0; i < n; ++i) {
+                float sum = 0.0f;
+                ggml_vec_dot_f32((int) K, &sum, 0, (const float *) (base + (r0 + i) * w->nb[1]), 0, x, 0, 1);
+                y[r0 + i] = sum;
+            }
+            continue;
+        }
         if (slab) {
             const bool ok = ggml_aif25_v3_dequantize_slab(w->type, base, K, r0 / 16, rowbuf);
             GGML_ASSERT(ok && n == 16);

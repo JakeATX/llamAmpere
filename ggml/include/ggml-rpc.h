@@ -17,7 +17,7 @@ extern "C" {
 // 115: + GGML_OP_TOP_K_ROWS_PACKED.
 // 116-117: + GGML_OP_QWEN4_ATTN_GATE_MUL, GGML_OP_QWEN4_MTP_COMB.
 // 118: + GGML_OP_DFLASH2_CONV.
-// 119 (M5-MOE): + GGML_OP_M5_MOE (after DFLASH2_CONV; shifts UNARY..SIGMOID_BACK). M5-GDP adds GGML_OP_GDP_NET at the same place: renumber to 120 when both merge.
+// 119 (M5-MOE): + GGML_OP_M5_MOE appended right before GGML_OP_COUNT (no existing opcode moves). M5-GDP / M5-ATTN / M5-RES append too: renumber at merge.
 // 119 (UPSYNC09): upstream catch-up to a48159cd9: RPC supports_op cache (protocol-visible op layout unchanged).
 static_assert(GGML_OP_COUNT == 119, "GGML_OP_COUNT has changed - update RPC_PROTO_PATCH_VERSION");
 #endif

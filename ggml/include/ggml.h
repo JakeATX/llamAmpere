@@ -570,7 +570,6 @@ extern "C" {
         GGML_OP_QWEN4_ATTN_GATE_MUL,
         GGML_OP_QWEN4_MTP_COMB,
         GGML_OP_DFLASH2_CONV,
-        GGML_OP_M5_MOE,
 
         GGML_OP_UNARY,
 
@@ -591,6 +590,8 @@ extern "C" {
         GGML_OP_SLEEP,
 
         GGML_OP_SIGMOID_BACK,
+
+        GGML_OP_M5_MOE, // appended last: no existing opcode moves (RPC); GDP / ATTN / RES do the same, renumbered at merge
 
         GGML_OP_COUNT,
     };

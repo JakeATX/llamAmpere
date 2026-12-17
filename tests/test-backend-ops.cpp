@@ -15657,7 +15657,9 @@ struct test_m5_moe : public test_case {
     const int amp; // amplitude of x: large values drive the pre-activation past the tanh clamp (limit 16)
 
     std::string vars() override {
-        return VARS_TO_STR15(type_up0, type_dn0, type_up1, type_dn1, n_e0, n_e1, n_used, n_tok, K1, F, skip, scaled, norm, maps, amp);
+        auto tn = [](ggml_type t) { return t == GGML_TYPE_COUNT ? std::string("none") : std::string(ggml_type_name(t)); }; // no group: not a type
+        return "type_up0=" + tn(type_up0) + ",type_dn0=" + tn(type_dn0) + ",type_up1=" + tn(type_up1) + ",type_dn1=" + tn(type_dn1) + "," +
+               VARS_TO_STR11(n_e0, n_e1, n_used, n_tok, K1, F, skip, scaled, norm, maps, amp);
     }
 
     double max_nmse_err() override { return 2e-3; }
@@ -41693,7 +41695,8 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
 
     // GGML_OP_M5_MOE (Mistral 5 Nano): 768 -> 4096 -> 768 experts, 10 routes. One group (hot only / cold only), two groups, repeated
     // experts across tokens (few experts, many tokens), skipped routes, per-route scales, clamp reached (large x), no norm.
-    // CUDA runs MXFP4 (NVFP4 with LLAMA_M5_MOE_NVFP4=1); other types and more than 8 tokens are CPU-reference only (CUDA: not supported).
+    // CUDA runs MXFP4 (NVFP4 with LLAMA_M5_MOE_NVFP4=1); other types are CPU-reference only (CUDA: not supported). Every CUDA configuration must show
+    // an '[M5-MOE] ENGAGED fused Nano expert kernel' line in the log (else the EXPERTS cases were all unsupported and the sweep proved nothing).
     for (int n_tok : {1, 3, 8}) {
         test_cases.emplace_back(new test_m5_moe(GGML_TYPE_MXFP4, GGML_TYPE_MXFP4, GGML_TYPE_COUNT, GGML_TYPE_COUNT, 32, 0, 10, n_tok));
         test_cases.emplace_back(new test_m5_moe(GGML_TYPE_MXFP4, GGML_TYPE_MXFP4, GGML_TYPE_MXFP4, GGML_TYPE_MXFP4, 24, 24, 10, n_tok, 768, 4096, true));
@@ -41704,11 +41707,15 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     test_cases.emplace_back(new test_m5_moe(GGML_TYPE_MXFP4, GGML_TYPE_MXFP4, GGML_TYPE_COUNT, GGML_TYPE_COUNT, 16, 0, 10, 2, 768, 4096, false, false, false)); // no norm
     test_cases.emplace_back(new test_m5_moe(GGML_TYPE_NVFP4, GGML_TYPE_NVFP4, GGML_TYPE_COUNT, GGML_TYPE_COUNT, 24, 0, 10, 3));
     test_cases.emplace_back(new test_m5_moe(GGML_TYPE_MXFP4, GGML_TYPE_MXFP4, GGML_TYPE_NVFP4, GGML_TYPE_NVFP4, 24, 24, 10, 4, 768, 4096, true));     // mixed formats, one launch
+    // 24 routes on ONE expert (the follower passes: 6 x 4), and 40 on one expert
+    for (int n_tok : {24, 40}) {
+        test_cases.emplace_back(new test_m5_moe(GGML_TYPE_MXFP4, GGML_TYPE_MXFP4, GGML_TYPE_COUNT, GGML_TYPE_COUNT, 1, 0, 1, n_tok));
+    }
     for (int n_tok : {1, 5}) {
         test_cases.emplace_back(new test_m5_moe(GGML_TYPE_MXFP4, GGML_TYPE_MXFP4, GGML_TYPE_MXFP4, GGML_TYPE_MXFP4, 20, 28, 10, n_tok, 768, 4096, true, true, true, 2, true)); // bucket maps in the op
     }
     test_cases.emplace_back(new test_m5_moe(GGML_TYPE_Q8_0, GGML_TYPE_Q8_0, GGML_TYPE_COUNT, GGML_TYPE_COUNT, 8, 0, 4, 3, 256, 512));                  // CPU reference only
-    test_cases.emplace_back(new test_m5_moe(GGML_TYPE_MXFP4, GGML_TYPE_MXFP4, GGML_TYPE_COUNT, GGML_TYPE_COUNT, 24, 0, 10, 12));                       // prefill size: CPU reference only
+    test_cases.emplace_back(new test_m5_moe(GGML_TYPE_MXFP4, GGML_TYPE_MXFP4, GGML_TYPE_COUNT, GGML_TYPE_COUNT, 24, 0, 10, 12));                       // 120 routes
     for (std::array<int64_t, 4> ne : { std::array<int64_t, 4>{ 4096, 10, 1, 1 }, { 4096, 10, 40, 1 }, { 4093, 7, 3, 1 } }) {
         test_cases.emplace_back(new test_m5_moe_act(ne));
     }

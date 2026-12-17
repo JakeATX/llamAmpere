@@ -61,7 +61,7 @@ static ggml_tensor * make_weights(ggml_context * ctx, ggml_type type, int64_t ne
 static void compute(ggml_context * ctx, ggml_tensor * out) {
     ggml_cgraph * gf = ggml_new_graph(ctx);
     ggml_build_forward_expand(gf, out);
-    ggml_graph_compute_with_ctx(ctx, gf, 2);
+    CHECK(ggml_graph_compute_with_ctx(ctx, gf, 2) == GGML_STATUS_SUCCESS);
 }
 
 // rms_norm(sum_r w_r y_r) * nw from the plain ops: weights, route sum through views and adds, rms_norm, mul
@@ -196,7 +196,7 @@ static std::vector<float> run_case(const m5_case & c, bool hard_clamp, int varia
         out = ggml_m5_moe_reduce(ctx, y, nullptr, w, nw, eps);
     } else {
         llama_m5_moe_group lg[2];
-        for (int gi = 0; gi < n_groups; ++gi) { lg[gi] = { g[gi].ids, g[gi].map, g[gi].up, g[gi].dn, g[gi].rs }; }
+        for (int gi = 0; gi < n_groups; ++gi) { lg[gi] = { g[gi].ids, g[gi].map, g[gi].up, g[gi].dn, g[gi].rs, false }; } // CPU mul_mat_id skips id < 0 for every type
         out = llama_m5_moe_build(ctx, x, lg, n_groups, w, nw, eps, limit);
         CHECK(out != nullptr);
     }
@@ -211,14 +211,59 @@ static double max_rel(const std::vector<float> & a, const std::vector<float> & b
     CHECK(a.size() == b.size());
     double mx = 0.0, d = 0.0;
     for (size_t i = 0; i < a.size() && i < b.size(); ++i) {
+        if (!std::isfinite(a[i]) || !std::isfinite(b[i])) { // std::max would drop a NaN and report zero error
+            fprintf(stderr, "non-finite value at %zu: %g vs %g\n", i, (double) a[i], (double) b[i]);
+            return INFINITY;
+        }
         mx = std::max(mx, (double) std::fabs(b[i]));
         d  = std::max(d, (double) std::fabs(a[i] - b[i]));
     }
     return d / (mx > 0.0 ? mx : 1.0);
 }
 
-int main() {
-    setenv("LLAMA_M5_MOE_FUSED", "1", 1); // read once, on the first llama_m5_moe_fused_enabled()
+static void set_env(const char * name, const char * value) {
+#ifdef _WIN32
+    _putenv_s(name, value);
+#else
+    setenv(name, value, 1);
+#endif
+}
+
+// OFF: the builder returns nullptr and builds no node; a native TQ group on the plain path (its mul_mat_id kernel does not
+// skip id < 0) is refused when masked. Run in its own process (the switch is read once): `test-m5-moe --off`.
+static void test_off() {
+    ggml_context * ctx = ggml_init({ 16u << 20, nullptr, true });
+    ggml_tensor * x = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 64, 2);
+    ggml_tensor * ids = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, 3, 2);
+    ggml_tensor * w = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, 1, 3, 2);
+    llama_m5_moe_group g;
+    g.ids = ids; g.up = ggml_new_tensor_3d(ctx, GGML_TYPE_MXFP4, 64, 128, 4); g.down = ggml_new_tensor_3d(ctx, GGML_TYPE_MXFP4, 128, 64, 4);
+    CHECK(llama_m5_moe_build(ctx, x, &g, 1, w, nullptr, 1e-5f, 16.0f) == nullptr);
+    ggml_free(ctx);
+}
+
+static void test_tq_refused() {
+    ggml_context * ctx = ggml_init({ 16u << 20, nullptr, true });
+    ggml_tensor * x = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 256, 2);
+    ggml_tensor * ids = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, 3, 2);
+    ggml_tensor * w = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, 1, 3, 2);
+    llama_m5_moe_group g;
+    g.ids = ids; g.up = ggml_new_tensor_3d(ctx, GGML_TYPE_TQ4_1S, 256, 256, 4); g.down = ggml_new_tensor_3d(ctx, GGML_TYPE_TQ4_1S, 256, 256, 4);
+    CHECK(llama_m5_moe_build(ctx, x, &g, 1, w, nullptr, 1e-5f, 16.0f) == nullptr);   // masked (default): refused
+    g.masked = false;
+    CHECK(llama_m5_moe_build(ctx, x, &g, 1, w, nullptr, 1e-5f, 16.0f) != nullptr);   // the caller vouches for no -1: plain chain
+    ggml_free(ctx);
+}
+
+int main(int argc, char ** argv) {
+    if (argc > 1 && strcmp(argv[1], "--off") == 0) {
+        set_env("LLAMA_M5_MOE_FUSED", "0");
+        test_off();
+        printf(failures == 0 ? "OFF PASS\n" : "%d FAILED\n", failures);
+        return failures == 0 ? 0 : 1;
+    }
+    set_env("LLAMA_M5_MOE_FUSED", "1"); // read once, on the first llama_m5_moe_fused_enabled()
+    test_tq_refused();
     const ggml_type CNT = GGML_TYPE_COUNT, F32 = GGML_TYPE_F32, MX = GGML_TYPE_MXFP4, Q8 = GGML_TYPE_Q8_0;
     const m5_case cases[] = {
         // name                       types         n_e      R  T   K1   F    skip   scaled norm   repeat cold   maps  amp
@@ -233,6 +278,7 @@ int main() {
         { "prefill size",             { F32, F32 }, { 5, 5 }, 4, 24, 64, 128, true,  true,  true,  true,  false, false, 3.0f },
         { "mxfp4 + q8_0 mixed",       { MX,  Q8  }, { 4, 4 }, 3, 3,  64, 128, false, false, true,  false, false, false, 1.0f },
         { "bucket maps in the op",    { F32, F32 }, { 4, 4 }, 3, 3,  64, 128, true,  true,  true,  true,  false, true,  1.0f },
+        { "24 tokens on one expert",  { F32, CNT }, { 1, 0 }, 1, 24, 64, 128, false, false, true,  true,  false, false, 1.0f },
         { "mxfp4 only",               { MX,  CNT }, { 8, 0 }, 4, 5,  64, 128, true,  true,  true,  true,  false, false, 4.0f },
     };
     for (const m5_case & c : cases) {
