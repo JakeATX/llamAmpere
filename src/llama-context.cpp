@@ -8551,15 +8551,22 @@ bool llama_context::mtp_device_feedback_init() {
         for (uint32_t il = 0; same_dev && il < model_other->hparams.n_layer_all; ++il) {
             same_dev = model_other->dev_layer((int) il) == model.dev_output();
         }
-        const ggml_tensor * proj = model.nextn_proj_post;
-        // a plain CPU buffer type reports no device: it matches only a CPU assistant (the CPU test fixture)
-        ggml_backend_dev_t proj_dev = proj && proj->buffer ? ggml_backend_buft_get_device(ggml_backend_buffer_get_type(proj->buffer)) : nullptr;
+        // both projections must really sit on the card: the post-projection makes the hidden row, the pre-projection reads it
+        // back, and a CPU consumer would read the staged row without waiting for its copy.
+        // a plain CPU buffer type reports no device: it matches only a CPU assistant (the CPU test fixture);
         // pinned host memory (CUDA_Host) names the GPU as its device, but the projection would still run on the CPU
-        const bool proj_ok = proj && proj->buffer &&
-                ((proj_dev == model.dev_output() &&
-                  (ggml_backend_dev_type(model.dev_output()) == GGML_BACKEND_DEVICE_TYPE_CPU || !ggml_backend_buffer_is_host(proj->buffer))) ||
-                 (proj_dev == nullptr && ggml_backend_dev_type(model.dev_output()) == GGML_BACKEND_DEVICE_TYPE_CPU));
-        if (!gpu || !same_dev || !proj_ok || cparams.ctx_other->n_seq_max() != 1 || model_other->split_mode() == LLAMA_SPLIT_MODE_TENSOR ||
+        const bool cpu_dev = model.dev_output() && ggml_backend_dev_type(model.dev_output()) == GGML_BACKEND_DEVICE_TYPE_CPU;
+        const auto on_dev = [&](const ggml_tensor * t) {
+            if (!t || !t->buffer) {
+                return false;
+            }
+            if (cpu_dev) {
+                return ggml_backend_buffer_is_host(t->buffer);
+            }
+            return ggml_backend_buft_get_device(ggml_backend_buffer_get_type(t->buffer)) == model.dev_output() && !ggml_backend_buffer_is_host(t->buffer);
+        };
+        const bool proj_ok = on_dev(model.nextn_proj_pre) && on_dev(model.nextn_proj_post);
+        if (!gpu || !same_dev || !proj_ok || cparams.ctx_other->n_seq_max() != 1 || cparams.cb_eval || model_other->split_mode() == LLAMA_SPLIT_MODE_TENSOR ||
                 model.no_alloc() || model.hparams.n_embd_nextn() == 0 ||
                 (int64_t) model.hparams.n_embd_nextn() != (int64_t) model.hparams.n_embd_inp() ||
                 cparams.ctx_type != LLAMA_CONTEXT_TYPE_MTP || cparams.n_seq_max != 1 ||
@@ -8683,7 +8690,7 @@ int llama_context::mtp_device_feedback_decode(llama_batch batch, bool use_previo
     // that position (the stage is only valid within one round: any other decode on this context clears it)
     const bool same_pos = model.arch == LLM_ARCH_GEMMA4_ASSISTANT;
     if (!stage.rows || stage.active || mtp_hidden_source || cparams.mtp_chain || cparams.embeddings ||
-            !cparams.embeddings_nextn || !cparams.embeddings_nextn_masked || (same_pos && req_src_row >= 0) ||
+            !cparams.embeddings_nextn || !cparams.embeddings_nextn_masked || (same_pos && (req_src_row >= 0 || cparams.cb_eval)) ||
             batch.n_tokens != 1 || !batch.token || (!batch.embd && req_src_row < 0) || !batch.pos || !batch.logits || !batch.logits[0] ||
             !batch.n_seq_id || batch.n_seq_id[0] != 1 || !batch.seq_id || !batch.seq_id[0] || batch.seq_id[0][0] != 0 ||
             (use_previous && (!stage.valid || batch.pos[0] < (same_pos ? 0 : 1) || stage.pos != (same_pos ? batch.pos[0] : batch.pos[0] - 1)))) {
