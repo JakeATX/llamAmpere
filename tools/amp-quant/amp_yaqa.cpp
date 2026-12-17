@@ -1,0 +1,5992 @@
+#include "amp_yaqa.h"
+#include "amp_cal_engine.h"
+#include "amp_default_calib.h"
+#include "amp_graph_inspect.h"
+#include "amp_portability.h"
+#include "kld-topk.h"
+
+#include "ai4_v3_encode.h"
+#include "common.h"
+#include "ggml-ai4-decode.h"
+#include "ggml-backend.h"
+#include "ggml-tree1seq.h"
+#include "ggml.h"
+#include "gguf.h"
+#include "llama.h"
+
+#include <algorithm>
+#include <chrono>
+#include <cmath>
+#include <cstdio>
+#include <cstring>
+#include <filesystem>
+#include <fstream>
+#include <map>
+#include <mutex>
+#include <numeric>
+#include <set>
+#include <thread>
+#include <unordered_map>
+#include <unordered_set>
+#include <vector>
+
+namespace fs = std::filesystem;
+
+namespace amp {
+
+// =================================================================================================
+// 1. Pure YAQA Kronecker Fisher ALS Math (Exact Match to W-ENC-YAQA kron_math.py)
+// =================================================================================================
+
+static void matmul_cpu_nn(const float * A, int64_t M, int64_t K, const float * B, int64_t N, float * C, bool accumulate, int n_threads) {
+    if (!accumulate) std::memset(C, 0, (size_t) M * (size_t) N * sizeof(float));
+    const int hw = std::max(1, (int) std::thread::hardware_concurrency());
+    int nt = (n_threads > 0) ? std::min(n_threads, hw) : std::min(8, hw);
+    if (nt <= 1 || M < 16) nt = 1;
+    auto worker = [&](int tid) {
+        for (int64_t i = tid; i < M; i += nt) {
+            const float * ai = A + (size_t) i * (size_t) K;
+            float *       ci = C + (size_t) i * (size_t) N;
+            for (int64_t k = 0; k < K; ++k) {
+                const float aik = ai[k];
+                if (aik == 0.0f) continue;
+                const float * bk = B + (size_t) k * (size_t) N;
+                for (int64_t j = 0; j < N; ++j) ci[j] += aik * bk[j];
+            }
+        }
+    };
+    if (nt <= 1) {
+        worker(0);
+    } else {
+        std::vector<std::thread> pool;
+        pool.reserve((size_t) nt);
+        for (int t = 0; t < nt; ++t) pool.emplace_back(worker, t);
+        for (auto & th : pool) th.join();
+    }
+}
+
+bool amp_kron_accumulate_cpu(
+        const float * G, int64_t T, int64_t M,
+        const float * X, int64_t K,
+        const double * A_prev,
+        const double * B_prev,
+        AmpYaqaLevel level,
+        double * A_acc_f64,
+        double * B_acc_f64) {
+    if (!G || !X || !A_prev || !B_prev || !A_acc_f64 || !B_acc_f64) return false;
+    if (T <= 0 || M <= 0 || K <= 0) return false;
+
+    if (level == AMP_YAQA_TOKEN) {
+        // w_t = x_t^T B x_t, v_t = g_t^T A g_t
+        std::vector<double> w((size_t) T, 0.0);
+        std::vector<double> v((size_t) T, 0.0);
+        for (int64_t t = 0; t < T; ++t) {
+            const float * xt = X + (size_t) t * (size_t) K;
+            double wt = 0.0;
+            for (int64_t i = 0; i < K; ++i) {
+                const double xi = (double) xt[i];
+                if (xi == 0.0) continue;
+                const double * bi = B_prev + (size_t) i * (size_t) K;
+                double s = 0.0;
+                for (int64_t j = 0; j < K; ++j) s += bi[j] * (double) xt[j];
+                wt += xi * s;
+            }
+            w[(size_t) t] = std::max(0.0, wt);
+
+            const float * gt = G + (size_t) t * (size_t) M;
+            double vt = 0.0;
+            for (int64_t i = 0; i < M; ++i) {
+                const double gi = (double) gt[i];
+                if (gi == 0.0) continue;
+                const double * ai = A_prev + (size_t) i * (size_t) M;
+                double s = 0.0;
+                for (int64_t j = 0; j < M; ++j) s += ai[j] * (double) gt[j];
+                vt += gi * s;
+            }
+            v[(size_t) t] = std::max(0.0, vt);
+        }
+        // A_acc += sum_t w_t g_t g_t^T; B_acc += sum_t v_t x_t x_t^T
+        for (int64_t t = 0; t < T; ++t) {
+            const double wt = w[(size_t) t];
+            if (wt > 0.0) {
+                const float * gt = G + (size_t) t * (size_t) M;
+                for (int64_t i = 0; i < M; ++i) {
+                    const double wg = wt * (double) gt[i];
+                    if (wg == 0.0) continue;
+                    double * dst = A_acc_f64 + (size_t) i * (size_t) M;
+                    for (int64_t j = i; j < M; ++j) {
+                        const double prod = wg * (double) gt[j];
+                        dst[j] += prod;
+                        if (i != j) A_acc_f64[(size_t) j * (size_t) M + (size_t) i] += prod;
+                    }
+                }
+            }
+            const double vt = v[(size_t) t];
+            if (vt > 0.0) {
+                const float * xt = X + (size_t) t * (size_t) K;
+                for (int64_t i = 0; i < K; ++i) {
+                    const double vx = vt * (double) xt[i];
+                    if (vx == 0.0) continue;
+                    double * dst = B_acc_f64 + (size_t) i * (size_t) K;
+                    for (int64_t j = i; j < K; ++j) {
+                        const double prod = vx * (double) xt[j];
+                        dst[j] += prod;
+                        if (i != j) B_acc_f64[(size_t) j * (size_t) K + (size_t) i] += prod;
+                    }
+                }
+            }
+        }
+        return true;
+    }
+
+    // AMP_YAQA_SEQ: Gam = G^T X [M, K], A_acc += (Gam B) Gam^T, B_acc += Gam^T (A Gam)
+    std::vector<double> Gam((size_t) M * (size_t) K, 0.0);
+    for (int64_t t = 0; t < T; ++t) {
+        const float * gt = G + (size_t) t * (size_t) M;
+        const float * xt = X + (size_t) t * (size_t) K;
+        for (int64_t i = 0; i < M; ++i) {
+            const double gi = (double) gt[i];
+            if (gi == 0.0) continue;
+            double * gr = Gam.data() + (size_t) i * (size_t) K;
+            for (int64_t j = 0; j < K; ++j) gr[j] += gi * (double) xt[j];
+        }
+    }
+
+    // GamB = Gam @ B_prev [M, K] -> A_acc += GamB @ Gam^T
+    std::vector<double> GamB((size_t) M * (size_t) K, 0.0);
+    for (int64_t i = 0; i < M; ++i) {
+        const double * gr = Gam.data() + (size_t) i * (size_t) K;
+        double *       dr = GamB.data() + (size_t) i * (size_t) K;
+        for (int64_t k = 0; k < K; ++k) {
+            const double gv = gr[k];
+            if (gv == 0.0) continue;
+            const double * bk = B_prev + (size_t) k * (size_t) K;
+            for (int64_t j = 0; j < K; ++j) dr[j] += gv * bk[j];
+        }
+    }
+    for (int64_t i = 0; i < M; ++i) {
+        const double * gbi = GamB.data() + (size_t) i * (size_t) K;
+        for (int64_t j = i; j < M; ++j) {
+            const double * gj = Gam.data() + (size_t) j * (size_t) K;
+            double s = 0.0;
+            for (int64_t k = 0; k < K; ++k) s += gbi[k] * gj[k];
+            A_acc_f64[(size_t) i * (size_t) M + (size_t) j] += s;
+            if (i != j) A_acc_f64[(size_t) j * (size_t) M + (size_t) i] += s;
+        }
+    }
+
+    // AGam = A_prev @ Gam [M, K] -> B_acc += Gam^T @ AGam
+    std::vector<double> AGam((size_t) M * (size_t) K, 0.0);
+    for (int64_t i = 0; i < M; ++i) {
+        const double * ai = A_prev + (size_t) i * (size_t) M;
+        double *       dr = AGam.data() + (size_t) i * (size_t) K;
+        for (int64_t m = 0; m < M; ++m) {
+            const double aim = ai[m];
+            if (aim == 0.0) continue;
+            const double * gm = Gam.data() + (size_t) m * (size_t) K;
+            for (int64_t j = 0; j < K; ++j) dr[j] += aim * gm[j];
+        }
+    }
+    for (int64_t i = 0; i < K; ++i) {
+        for (int64_t j = i; j < K; ++j) {
+            double s = 0.0;
+            for (int64_t m = 0; m < M; ++m) {
+                s += Gam[(size_t) m * (size_t) K + (size_t) i] * AGam[(size_t) m * (size_t) K + (size_t) j];
+            }
+            B_acc_f64[(size_t) i * (size_t) K + (size_t) j] += s;
+            if (i != j) B_acc_f64[(size_t) j * (size_t) K + (size_t) i] += s;
+        }
+    }
+    return true;
+}
+
+bool amp_kron_seq_pass0_full_cpu(
+        const float * G, int64_t T, int64_t M,
+        const float * X, int64_t K,
+        double * A_acc_f64,
+        double * emp_trace_acc_out) {
+    if (!G || !X || !A_acc_f64 || T <= 0 || M <= 0 || K <= 0) return false;
+    std::vector<double> Gam((size_t) M * (size_t) K, 0.0);
+    for (int64_t t = 0; t < T; ++t) {
+        const float * gt = G + (size_t) t * (size_t) M;
+        const float * xt = X + (size_t) t * (size_t) K;
+        for (int64_t i = 0; i < M; ++i) {
+            const double gi = (double) gt[i];
+            if (gi == 0.0) continue;
+            double * gr = Gam.data() + (size_t) i * (size_t) K;
+            for (int64_t j = 0; j < K; ++j) gr[j] += gi * (double) xt[j];
+        }
+    }
+    double gnorm2 = 0.0;
+    for (int64_t i = 0; i < M; ++i) {
+        const double * gi = Gam.data() + (size_t) i * (size_t) K;
+        for (int64_t k = 0; k < K; ++k) gnorm2 += gi[k] * gi[k];
+        for (int64_t j = i; j < M; ++j) {
+            const double * gj = Gam.data() + (size_t) j * (size_t) K;
+            double s = 0.0;
+            for (int64_t k = 0; k < K; ++k) s += gi[k] * gj[k];
+            A_acc_f64[(size_t) i * (size_t) M + (size_t) j] += s;
+            if (i != j) A_acc_f64[(size_t) j * (size_t) M + (size_t) i] += s;
+        }
+    }
+    if (emp_trace_acc_out) *emp_trace_acc_out += gnorm2;
+    return true;
+}
+
+bool amp_kron_accumulate_diag_cpu(
+        const float * G, int64_t T, int64_t M,
+        const float * X, int64_t K,
+        const double * A_prev,
+        const double * B_prev,
+        const float * B_diag_prev,
+        bool b_diag_scale_inv_k,
+        AmpYaqaLevel level,
+        double * A_acc_f64,
+        double * B_acc_f64,
+        double * emp_trace_acc_out,
+        int n_threads) {
+    if (!G || !X || !A_acc_f64 || T <= 0 || M <= 0 || K <= 0) return false;
+    (void) n_threads;
+
+    const double inv_k = 1.0 / (double) std::max<int64_t>(1, K);
+    const double bd_scale = b_diag_scale_inv_k ? inv_k : 1.0;
+
+    if (level == AMP_YAQA_TOKEN) {
+        double tr_sum = 0.0;
+        for (int64_t t = 0; t < T; ++t) {
+            const float * gt = G + (size_t) t * (size_t) M;
+            const float * xt = X + (size_t) t * (size_t) K;
+            double wt = 0.0;
+            if (B_prev) {
+                for (int64_t i = 0; i < K; ++i) {
+                    const double xi = (double) xt[i];
+                    if (xi == 0.0) continue;
+                    const double * bi = B_prev + (size_t) i * (size_t) K;
+                    double s = 0.0;
+                    for (int64_t j = 0; j < K; ++j) s += bi[j] * (double) xt[j];
+                    wt += xi * s;
+                }
+            } else if (B_diag_prev) {
+                for (int64_t c = 0; c < K; ++c) wt += (double) B_diag_prev[c] * (double) xt[c] * (double) xt[c];
+                wt *= bd_scale;
+            } else {
+                for (int64_t c = 0; c < K; ++c) wt += (double) xt[c] * (double) xt[c];
+                wt *= bd_scale;
+            }
+            wt = std::max(0.0, wt);
+
+            double g2 = 0.0, vt = 0.0;
+            for (int64_t r = 0; r < M; ++r) {
+                const double gr2 = (double) gt[r] * (double) gt[r];
+                g2 += gr2;
+                A_acc_f64[(size_t) r] += wt * gr2;
+                if (A_prev) vt += A_prev[(size_t) r] * gr2;
+            }
+            if (emp_trace_acc_out) {
+                double x2 = 0.0;
+                for (int64_t c = 0; c < K; ++c) x2 += (double) xt[c] * (double) xt[c];
+                tr_sum += g2 * x2;
+            }
+            vt = std::max(0.0, vt);
+            if (B_acc_f64 && vt > 0.0) {
+                for (int64_t i = 0; i < K; ++i) {
+                    const double vx = vt * (double) xt[i];
+                    if (vx == 0.0) continue;
+                    double * dst = B_acc_f64 + (size_t) i * (size_t) K;
+                    for (int64_t j = i; j < K; ++j) {
+                        const double prod = vx * (double) xt[j];
+                        dst[j] += prod;
+                        if (i != j) B_acc_f64[(size_t) j * (size_t) K + (size_t) i] += prod;
+                    }
+                }
+            }
+        }
+        if (emp_trace_acc_out) *emp_trace_acc_out += tr_sum;
+        return true;
+    }
+
+    // AMP_YAQA_SEQ: tile over rows [r0..r1) so Gam_blk [tile_M, K] never balloons host RAM even for huge M.
+    constexpr int64_t kTileM = 128;
+    std::vector<double> gam_blk((size_t) kTileM * (size_t) K);
+    std::vector<double> gam_b_row((size_t) K);
+    double tr_sum = 0.0;
+    for (int64_t r0 = 0; r0 < M; r0 += kTileM) {
+        const int64_t mr = std::min<int64_t>(kTileM, M - r0);
+        std::fill_n(gam_blk.data(), (size_t) mr * (size_t) K, 0.0);
+        for (int64_t t = 0; t < T; ++t) {
+            const float * gt = G + (size_t) t * (size_t) M + (size_t) r0;
+            const float * xt = X + (size_t) t * (size_t) K;
+            for (int64_t dr = 0; dr < mr; ++dr) {
+                const double gi = (double) gt[dr];
+                if (gi == 0.0) continue;
+                double * gr = gam_blk.data() + (size_t) dr * (size_t) K;
+                for (int64_t c = 0; c < K; ++c) gr[c] += gi * (double) xt[c];
+            }
+        }
+        for (int64_t dr = 0; dr < mr; ++dr) {
+            const double * gr = gam_blk.data() + (size_t) dr * (size_t) K;
+            if (emp_trace_acc_out) {
+                double rn2 = 0.0;
+                for (int64_t c = 0; c < K; ++c) rn2 += gr[c] * gr[c];
+                tr_sum += rn2;
+            }
+            double a_inc = 0.0;
+            if (B_prev) {
+                for (int64_t i = 0; i < K; ++i) {
+                    const double gv = gr[i];
+                    if (gv == 0.0) { gam_b_row[(size_t) i] = 0.0; continue; }
+                    double s = 0.0;
+                    const double * bi = B_prev + (size_t) i * (size_t) K;
+                    for (int64_t j = 0; j < K; ++j) s += bi[j] * gr[j];
+                    gam_b_row[(size_t) i] = s;
+                }
+                for (int64_t c = 0; c < K; ++c) a_inc += gr[c] * gam_b_row[(size_t) c];
+            } else if (B_diag_prev) {
+                for (int64_t c = 0; c < K; ++c) a_inc += (double) B_diag_prev[c] * gr[c] * gr[c];
+                a_inc *= bd_scale;
+            } else {
+                for (int64_t c = 0; c < K; ++c) a_inc += gr[c] * gr[c];
+                a_inc *= bd_scale;
+            }
+            A_acc_f64[(size_t) (r0 + dr)] += std::max(0.0, a_inc);
+
+            if (B_acc_f64 && A_prev) {
+                const double ar = std::max(0.0, A_prev[(size_t) (r0 + dr)]);
+                if (ar > 0.0) {
+                    for (int64_t i = 0; i < K; ++i) {
+                        const double vx = ar * gr[i];
+                        if (vx == 0.0) continue;
+                        double * dst = B_acc_f64 + (size_t) i * (size_t) K;
+                        for (int64_t j = i; j < K; ++j) {
+                            const double prod = vx * gr[j];
+                            dst[j] += prod;
+                            if (i != j) B_acc_f64[(size_t) j * (size_t) K + (size_t) i] += prod;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if (emp_trace_acc_out) *emp_trace_acc_out += tr_sum;
+    return true;
+}
+
+bool amp_kron_finalize_cpu(
+        const double * A_acc_f64,
+        const double * B_acc_f64,
+        int64_t M, int64_t K,
+        double n_samples,
+        const double * A_prev,
+        const double * B_prev,
+        std::vector<double> & A_new_out,
+        std::vector<double> & B_new_out) {
+    if (!A_acc_f64 || !B_acc_f64 || !A_prev || !B_prev || M <= 0 || K <= 0 || !(n_samples > 0.0)) return false;
+    double na = 0.0, nb = 0.0;
+    for (size_t i = 0; i < (size_t) M * (size_t) M; ++i) na += A_prev[i] * A_prev[i];
+    for (size_t i = 0; i < (size_t) K * (size_t) K; ++i) nb += B_prev[i] * B_prev[i];
+    if (!(na > 0.0) || !(nb > 0.0) || !std::isfinite(na) || !std::isfinite(nb)) return false;
+
+    const double inv_a = 1.0 / (n_samples * nb);
+    const double inv_b = 1.0 / (n_samples * na);
+
+    A_new_out.resize((size_t) M * (size_t) M);
+    B_new_out.resize((size_t) K * (size_t) K);
+
+    double tr_a_prev = 0.0;
+    for (int64_t i = 0; i < M; ++i) tr_a_prev += A_prev[(size_t) i * (size_t) M + (size_t) i];
+    const double s_prev = tr_a_prev / (double) M;
+    if (!(s_prev > 0.0) || !std::isfinite(s_prev)) return false;
+
+    double tr_a = 0.0;
+    for (int64_t i = 0; i < M; ++i) {
+        for (int64_t j = i; j < M; ++j) {
+            const double v = 0.5 * (A_acc_f64[(size_t) i * (size_t) M + (size_t) j] +
+                                    A_acc_f64[(size_t) j * (size_t) M + (size_t) i]) * inv_a;
+            if (!std::isfinite(v)) return false;
+            A_new_out[(size_t) i * (size_t) M + (size_t) j] = v;
+            A_new_out[(size_t) j * (size_t) M + (size_t) i] = v;
+        }
+        tr_a += A_new_out[(size_t) i * (size_t) M + (size_t) i];
+    }
+    const double s_raw = tr_a / (double) M;
+    if (!(s_raw > 0.0) || !std::isfinite(s_raw)) return false;
+    const double inv_s = 1.0 / s_raw;
+
+    for (double & v : A_new_out) v *= inv_s;
+
+    // Normalize B_new by s_prev = tr(A_prev)/M (NOT s_raw!) so simultaneous ALS
+    // preserves exact F = A ⊗ B scale without 1/(c_a * c_b) scale oscillation!
+    for (int64_t i = 0; i < K; ++i) {
+        for (int64_t j = i; j < K; ++j) {
+            const double v = 0.5 * (B_acc_f64[(size_t) i * (size_t) K + (size_t) j] +
+                                    B_acc_f64[(size_t) j * (size_t) K + (size_t) i]) * inv_b * s_prev;
+            if (!std::isfinite(v)) return false;
+            B_new_out[(size_t) i * (size_t) K + (size_t) j] = v;
+            B_new_out[(size_t) j * (size_t) K + (size_t) i] = v;
+        }
+    }
+    return true;
+}
+
+double amp_kron_rel_change(const double * A_new, const double * A_old, size_t n) {
+    if (!A_new || !A_old || n == 0) return 0.0;
+    double n1 = 0.0, n2 = 0.0;
+    for (size_t i = 0; i < n; ++i) {
+        n1 += A_new[i] * A_new[i];
+        n2 += A_old[i] * A_old[i];
+    }
+    if (!(n1 > 0.0) || !(n2 > 0.0)) return 0.0;
+    const double inv1 = 1.0 / std::sqrt(n1);
+    const double inv2 = 1.0 / std::sqrt(n2);
+    double d2 = 0.0;
+    for (size_t i = 0; i < n; ++i) {
+        const double d = A_new[i] * inv1 - A_old[i] * inv2;
+        d2 += d * d;
+    }
+    return std::sqrt(d2);
+}
+
+bool amp_ssm_conv_bwd_cpu(
+        const float * g_out,
+        const float * conv_kernel,
+        int64_t nc, int64_t ncs, int64_t nr, int64_t n_t, int64_t n_s,
+        float * g_src0_out,
+        int n_threads) {
+    if (!g_out || !conv_kernel || !g_src0_out) return false;
+    if (nc <= 0 || nr <= 0 || n_t <= 0 || n_s <= 0 || ncs != nc - 1 + n_t) return false;
+
+    const size_t total_out = (size_t) ncs * (size_t) nr * (size_t) n_s;
+    std::memset(g_src0_out, 0, total_out * sizeof(float));
+
+    const int use_t = (n_threads > 1 && nr >= 64) ? std::min<int>(n_threads, (int) (nr / 32)) : 1;
+    auto run_rows = [&](int64_t r0, int64_t r1) {
+        for (int64_t i3 = 0; i3 < n_s; ++i3) {
+            for (int64_t i1 = r0; i1 < r1; ++i1) {
+                const float * c_row = conv_kernel + (size_t) i1 * (size_t) nc;
+                float *       dst_r = g_src0_out + (size_t) (i3 * nr + i1) * (size_t) ncs;
+                for (int64_t i2 = 0; i2 < n_t; ++i2) {
+                    const float go = g_out[(size_t) ((i3 * n_t + i2) * nr + i1)];
+                    if (go == 0.0f) continue;
+                    for (int64_t i0 = 0; i0 < nc; ++i0) {
+                        dst_r[(size_t) (i2 + i0)] += go * c_row[(size_t) i0];
+                    }
+                }
+            }
+        }
+    };
+
+    if (use_t <= 1) {
+        run_rows(0, nr);
+    } else {
+        std::vector<std::thread> workers;
+        workers.reserve((size_t) use_t);
+        for (int tid = 0; tid < use_t; ++tid) {
+            const int64_t r0 = (nr * tid) / use_t;
+            const int64_t r1 = (nr * (tid + 1)) / use_t;
+            workers.emplace_back(run_rows, r0, r1);
+        }
+        for (auto & th : workers) th.join();
+    }
+    return true;
+}
+
+bool amp_gdn_bwd_cpu(
+        const float * q,
+        const float * k,
+        const float * v,
+        const float * g,
+        const float * beta,
+        const float * state_init,
+        const float * g_attn_out,
+        int64_t S_v, int64_t H, int64_t H_q, int64_t H_k,
+        int64_t T, int64_t B, int64_t B_q, int64_t B_k, int64_t G_d,
+        float * gq_out,
+        float * gk_out,
+        float * gv_out,
+        float * gg_out,
+        float * gbeta_out,
+        float * gstate_out,
+        int n_threads) {
+    if (!q || !k || !v || !g || !beta || !g_attn_out || !gq_out || !gk_out || !gv_out || !gg_out || !gbeta_out) {
+        return false;
+    }
+    if (S_v <= 0 || S_v > 256 || H <= 0 || H_q <= 0 || H_k <= 0 || T <= 0 || T > 2048 ||
+        B <= 0 || B_q <= 0 || B_k <= 0 || (G_d != 1 && G_d != S_v)) {
+        return false;
+    }
+    if ((H % H_q) != 0 || (H % H_k) != 0 || (B % B_q) != 0 || (B % B_k) != 0) {
+        return false;
+    }
+
+    const size_t q_nel = (size_t) S_v * (size_t) H_q * (size_t) T * (size_t) B_q;
+    const size_t k_nel = (size_t) S_v * (size_t) H_k * (size_t) T * (size_t) B_k;
+    const size_t v_nel = (size_t) S_v * (size_t) H   * (size_t) T * (size_t) B;
+    const size_t g_nel = (size_t) G_d * (size_t) H   * (size_t) T * (size_t) B;
+    const size_t b_nel = (size_t) H   * (size_t) T   * (size_t) B;
+    std::memset(gq_out,    0, q_nel * sizeof(float));
+    std::memset(gk_out,    0, k_nel * sizeof(float));
+    std::memset(gv_out,    0, v_nel * sizeof(float));
+    std::memset(gg_out,    0, g_nel * sizeof(float));
+    std::memset(gbeta_out, 0, b_nel * sizeof(float));
+    if (gstate_out) {
+        std::memset(gstate_out, 0, (size_t) S_v * (size_t) S_v * (size_t) H * (size_t) B * sizeof(float));
+    }
+
+    const bool    kda     = (G_d == S_v);
+    const float   scale   = 1.0f / std::sqrt((float) S_v);
+    const int64_t rq3     = B / B_q;
+    const int64_t rk3     = B / B_k;
+    const int64_t n_tasks = B * H;
+    const size_t  ss      = (size_t) S_v * (size_t) S_v;
+    const int     use_t   = (n_threads > 1 && n_tasks > 1) ? std::min<int>(n_threads, (int) n_tasks) : 1;
+    const bool    share_qk = (use_t > 1) && (H_q < H || H_k < H || B_q < B || B_k < B);
+
+    auto run_range = [&](int64_t ir0, int64_t ir1, float * dq_dst, float * dk_dst) {
+        std::vector<float> M_hist((size_t) (T + 1) * ss);
+        std::vector<float> diff_hist((size_t) T * (size_t) S_v);
+        std::vector<float> delta_hist((size_t) T * (size_t) S_v);
+        std::vector<float> dM(ss);
+        std::vector<float> d_pred((size_t) S_v), decay((size_t) S_v);
+
+        for (int64_t ir = ir0; ir < ir1; ++ir) {
+            const int64_t h   = ir % H;
+            const int64_t b   = ir / H;
+            const int64_t iq1 = h % H_q;
+            const int64_t ik1 = h % H_k;
+            const int64_t iq3 = b / rq3;
+            const int64_t ik3 = b / rk3;
+
+            if (state_init) {
+                std::memcpy(M_hist.data(), state_init + (size_t) (b * H + h) * ss, ss * sizeof(float));
+            } else {
+                std::memset(M_hist.data(), 0, ss * sizeof(float));
+            }
+
+            // 1. Exact forward replay for (b, h) storing state trajectory M_hist[0..T]
+            for (int64_t t = 0; t < T; ++t) {
+                const float * k_t    = k + (size_t) (((ik3 * T + t) * H_k + ik1) * S_v);
+                const float * v_t    = v + (size_t) (((b   * T + t) * H   + h  ) * S_v);
+                const float * g_t    = g + (size_t) (((b   * T + t) * H   + h  ) * G_d);
+                const float   beta_t = beta[(size_t) ((b * T + t) * H + h)];
+                const float * M_prev = M_hist.data() + (size_t) t * ss;
+                float *       M_cur  = M_hist.data() + (size_t) (t + 1) * ss;
+                float *       df_t   = diff_hist.data()  + (size_t) t * (size_t) S_v;
+                float *       dl_t   = delta_hist.data() + (size_t) t * (size_t) S_v;
+
+                if (kda) {
+                    for (int64_t i = 0; i < S_v; ++i) decay[(size_t) i] = std::exp(std::clamp(g_t[i], -60.0f, 20.0f));
+                    for (int64_t j = 0; j < S_v; ++j) {
+                        const float * mp = M_prev + (size_t) j * (size_t) S_v;
+                        float *       mc = M_cur  + (size_t) j * (size_t) S_v;
+                        float pred = 0.0f;
+                        for (int64_t i = 0; i < S_v; ++i) {
+                            const float mt = mp[i] * decay[(size_t) i];
+                            mc[i] = mt;
+                            pred += mt * k_t[i];
+                        }
+                        const float diff = v_t[j] - pred;
+                        const float del  = diff * beta_t;
+                        df_t[j] = diff;
+                        dl_t[j] = del;
+                        for (int64_t i = 0; i < S_v; ++i) mc[i] += del * k_t[i];
+                    }
+                } else {
+                    const float a = std::exp(std::clamp(g_t[0], -60.0f, 20.0f));
+                    for (int64_t j = 0; j < S_v; ++j) {
+                        const float * mp = M_prev + (size_t) j * (size_t) S_v;
+                        float *       mc = M_cur  + (size_t) j * (size_t) S_v;
+                        float pred = 0.0f;
+                        for (int64_t i = 0; i < S_v; ++i) {
+                            const float mt = mp[i] * a;
+                            mc[i] = mt;
+                            pred += mt * k_t[i];
+                        }
+                        const float diff = v_t[j] - pred;
+                        const float del  = diff * beta_t;
+                        df_t[j] = diff;
+                        dl_t[j] = del;
+                        for (int64_t i = 0; i < S_v; ++i) mc[i] += del * k_t[i];
+                    }
+                }
+            }
+
+            // 2. Exact reverse-mode BPTT from t = T - 1 down to 0
+            std::memset(dM.data(), 0, ss * sizeof(float));
+            for (int64_t t = T - 1; t >= 0; --t) {
+                const float * q_t    = q          + (size_t) (((iq3 * T + t) * H_q + iq1) * S_v);
+                const float * k_t    = k          + (size_t) (((ik3 * T + t) * H_k + ik1) * S_v);
+                const float * g_t    = g          + (size_t) (((b   * T + t) * H   + h  ) * G_d);
+                const float   beta_t = beta[(size_t) ((b * T + t) * H + h)];
+                const float * dy_t   = g_attn_out + (size_t) (((b   * T + t) * H   + h  ) * S_v);
+                const float * M_prev = M_hist.data() + (size_t) t * ss;
+                const float * M_cur  = M_hist.data() + (size_t) (t + 1) * ss;
+                const float * df_t   = diff_hist.data()  + (size_t) t * (size_t) S_v;
+                const float * dl_t   = delta_hist.data() + (size_t) t * (size_t) S_v;
+
+                float * dq_t = dq_dst + (size_t) (((iq3 * T + t) * H_q + iq1) * S_v);
+                float * dk_t = dk_dst + (size_t) (((ik3 * T + t) * H_k + ik1) * S_v);
+                float * dv_t = gv_out + (size_t) (((b   * T + t) * H   + h  ) * S_v);
+                float * dg_t = gg_out + (size_t) (((b   * T + t) * H   + h  ) * G_d);
+
+                for (int64_t j = 0; j < S_v; ++j) {
+                    const float   dys = scale * dy_t[j];
+                    const float * mc  = M_cur + (size_t) j * (size_t) S_v;
+                    float *       dm  = dM.data() + (size_t) j * (size_t) S_v;
+                    for (int64_t i = 0; i < S_v; ++i) {
+                        dq_t[i] += dys * mc[i];
+                        dm[i]   += dys * q_t[i];
+                    }
+                }
+
+                float dbeta = 0.0f;
+                for (int64_t j = 0; j < S_v; ++j) {
+                    const float * dm  = dM.data() + (size_t) j * (size_t) S_v;
+                    const float   del = dl_t[j];
+                    float dd = 0.0f;
+                    for (int64_t i = 0; i < S_v; ++i) {
+                        dd      += dm[i] * k_t[i];
+                        dk_t[i] += dm[i] * del;
+                    }
+                    dbeta += dd * df_t[j];
+                    const float ddiff = beta_t * dd;
+                    dv_t[j] = ddiff;
+                    d_pred[(size_t) j] = -ddiff;
+                }
+                gbeta_out[(size_t) ((b * T + t) * H + h)] = dbeta;
+
+                if (kda) {
+                    for (int64_t i = 0; i < S_v; ++i) decay[(size_t) i] = std::exp(std::clamp(g_t[i], -60.0f, 20.0f));
+                    for (int64_t j = 0; j < S_v; ++j) {
+                        const float   dp = d_pred[(size_t) j];
+                        const float * mp = M_prev + (size_t) j * (size_t) S_v;
+                        float *       dm = dM.data() + (size_t) j * (size_t) S_v;
+                        for (int64_t i = 0; i < S_v; ++i) {
+                            const float a   = decay[(size_t) i];
+                            const float mt  = mp[i] * a;
+                            dk_t[i]        += dp * mt;
+                            const float dmt = dm[i] + dp * k_t[i];
+                            dg_t[i]        += dmt * mt;
+                            dm[i]           = dmt * a;
+                        }
+                    }
+                } else {
+                    const float a = std::exp(std::clamp(g_t[0], -60.0f, 20.0f));
+                    double dg_sum = 0.0;
+                    for (int64_t j = 0; j < S_v; ++j) {
+                        const float   dp = d_pred[(size_t) j];
+                        const float * mp = M_prev + (size_t) j * (size_t) S_v;
+                        float *       dm = dM.data() + (size_t) j * (size_t) S_v;
+                        for (int64_t i = 0; i < S_v; ++i) {
+                            const float mt  = mp[i] * a;
+                            dk_t[i]        += dp * mt;
+                            const float dmt = dm[i] + dp * k_t[i];
+                            dg_sum         += (double) dmt * (double) mt;
+                            dm[i]           = dmt * a;
+                        }
+                    }
+                    dg_t[0] = (float) dg_sum;
+                }
+            }
+
+            if (gstate_out) {
+                std::memcpy(gstate_out + (size_t) (b * H + h) * ss, dM.data(), ss * sizeof(float));
+            }
+        }
+    };
+
+    if (use_t <= 1) {
+        run_range(0, n_tasks, gq_out, gk_out);
+    } else if (!share_qk) {
+        std::vector<std::thread> workers;
+        workers.reserve((size_t) use_t);
+        for (int tid = 0; tid < use_t; ++tid) {
+            const int64_t ir0 = (n_tasks * tid) / use_t;
+            const int64_t ir1 = (n_tasks * (tid + 1)) / use_t;
+            workers.emplace_back(run_range, ir0, ir1, gq_out, gk_out);
+        }
+        for (auto & th : workers) th.join();
+    } else {
+        std::vector<std::vector<float>> dq_parts((size_t) use_t, std::vector<float>(q_nel, 0.0f));
+        std::vector<std::vector<float>> dk_parts((size_t) use_t, std::vector<float>(k_nel, 0.0f));
+        std::vector<std::thread> workers;
+        workers.reserve((size_t) use_t);
+        for (int tid = 0; tid < use_t; ++tid) {
+            const int64_t ir0 = (n_tasks * tid) / use_t;
+            const int64_t ir1 = (n_tasks * (tid + 1)) / use_t;
+            workers.emplace_back(run_range, ir0, ir1, dq_parts[(size_t) tid].data(), dk_parts[(size_t) tid].data());
+        }
+        for (auto & th : workers) th.join();
+        for (int tid = 0; tid < use_t; ++tid) {
+            const float * qp = dq_parts[(size_t) tid].data();
+            const float * kp = dk_parts[(size_t) tid].data();
+            for (size_t i = 0; i < q_nel; ++i) gq_out[i] += qp[i];
+            for (size_t i = 0; i < k_nel; ++i) gk_out[i] += kp[i];
+        }
+    }
+    return true;
+}
+
+// =================================================================================================
+// 2. Shared Native C++/CUDA Reverse-Mode Tape (Supports BF16/F16/F32/Q8_0/NVFP4/MXFP4/AmpInt+!)
+// =================================================================================================
+
+namespace {
+
+static inline ggml_backend_buffer_t tensor_backing_buffer(const ggml_tensor * t) {
+    while (t && t->view_src) t = t->view_src;
+    return t ? t->buffer : nullptr;
+}
+
+static bool dequantize_weight_rows_f32(
+        const ggml_tensor * w,
+        int64_t row_start,
+        int64_t n_rows,
+        int64_t expert_idx,
+        std::vector<float> & out_f32,
+        int n_threads = 1) {
+    ggml_backend_buffer_t buf = tensor_backing_buffer(w);
+    if (!w || !buf || !w->data || n_rows <= 0) return false;
+    const int64_t K = w->ne[0];
+    const int64_t M = std::max<int64_t>(1, w->ne[1]);
+    const int64_t E = std::max<int64_t>(1, w->ne[2]);
+    if (K <= 0 || row_start < 0 || row_start + n_rows > M || expert_idx < 0 || expert_idx >= E) return false;
+
+    out_f32.resize((size_t) n_rows * (size_t) K);
+    const int nt = std::max(1, n_threads);
+
+    // Handle AmpInt+ v3 slab16 types (AIT2/2P/3/4/5, AIF25_V3, AI65NL, AI8H) via unified ggml_ai4_dequantize_slab!
+    if (ai4_v3_is_slab16_decode_type(w->type)) {
+        const size_t slab_b = ggml_ai4_slab_nbytes(w->type, K);
+        if (slab_b == 0 || (M % 16) != 0) return false;
+        const size_t slice_b = (size_t) (M / 16) * slab_b;
+        const size_t exp_stride = (E > 1 && w->nb[2] >= slice_b) ? w->nb[2] : slice_b;
+        const int64_t g0 = row_start / 16;
+        const int64_t g1 = (row_start + n_rows + 15) / 16;
+        const int64_t n_slabs = g1 - g0;
+        const size_t read_b = (size_t) n_slabs * slab_b;
+        const size_t byte_off = (size_t) expert_idx * exp_stride + (size_t) g0 * slab_b;
+
+        std::vector<uint8_t> raw(read_b);
+        ggml_backend_tensor_get(w, raw.data(), byte_off, read_b);
+
+        const int use_t = (nt > 1 && n_slabs >= 16) ? std::min<int>(nt, (int) n_slabs) : 1;
+        if (use_t == 1) {
+            std::vector<float> slab_f32((size_t) 16 * (size_t) K);
+            for (int64_t g = g0; g < g1; ++g) {
+                if (!ggml_ai4_dequantize_slab(w->type, raw.data(), K, g - g0, slab_f32.data())) return false;
+                for (int r = 0; r < 16; ++r) {
+                    const int64_t gr = g * 16 + r;
+                    if (gr < row_start || gr >= row_start + n_rows) continue;
+                    std::memcpy(out_f32.data() + (size_t) (gr - row_start) * (size_t) K,
+                                slab_f32.data() + (size_t) r * (size_t) K,
+                                (size_t) K * sizeof(float));
+                }
+            }
+            return true;
+        }
+        std::vector<uint8_t> ok_flags((size_t) use_t, 1u);
+        std::vector<std::thread> workers;
+        workers.reserve((size_t) use_t);
+        for (int tid = 0; tid < use_t; ++tid) {
+            const int64_t s0 = g0 + (n_slabs * tid) / use_t;
+            const int64_t s1 = g0 + (n_slabs * (tid + 1)) / use_t;
+            workers.emplace_back([&, tid, s0, s1]() {
+                std::vector<float> slab_f32((size_t) 16 * (size_t) K);
+                for (int64_t g = s0; g < s1; ++g) {
+                    if (!ggml_ai4_dequantize_slab(w->type, raw.data(), K, g - g0, slab_f32.data())) {
+                        ok_flags[(size_t) tid] = 0u;
+                        return;
+                    }
+                    for (int r = 0; r < 16; ++r) {
+                        const int64_t gr = g * 16 + r;
+                        if (gr < row_start || gr >= row_start + n_rows) continue;
+                        std::memcpy(out_f32.data() + (size_t) (gr - row_start) * (size_t) K,
+                                    slab_f32.data() + (size_t) r * (size_t) K,
+                                    (size_t) K * sizeof(float));
+                    }
+                }
+            });
+        }
+        for (auto & th : workers) th.join();
+        for (uint8_t f : ok_flags) if (!f) return false;
+        return true;
+    }
+
+    const size_t row_bytes = ggml_row_size(w->type, K);
+    const size_t row_stride = (M > 1 && w->nb[1] >= row_bytes) ? w->nb[1] : row_bytes;
+    const size_t tight_slice = (size_t) M * row_stride;
+    const size_t slice_stride = (E > 1 && w->nb[2] >= tight_slice) ? w->nb[2] : tight_slice;
+    const size_t byte_off = (size_t) expert_idx * slice_stride + (size_t) row_start * row_stride;
+    const size_t read_bytes = (size_t) (n_rows - 1) * row_stride + row_bytes;
+
+    std::vector<uint8_t> raw(read_bytes);
+    ggml_backend_tensor_get(w, raw.data(), byte_off, read_bytes);
+
+    if (w->type == GGML_TYPE_F32) {
+        if (row_stride == row_bytes) {
+            std::memcpy(out_f32.data(), raw.data(), read_bytes);
+        } else {
+            for (int64_t r = 0; r < n_rows; ++r) {
+                std::memcpy(out_f32.data() + (size_t) r * (size_t) K, raw.data() + (size_t) r * row_stride, row_bytes);
+            }
+        }
+        return true;
+    }
+    const auto * tr = ggml_get_type_traits(w->type);
+    if (w->type != GGML_TYPE_F16 && w->type != GGML_TYPE_BF16 && (!tr || !tr->to_float)) return false;
+
+    auto deq_range = [&](int64_t r0, int64_t r1) {
+        if (w->type == GGML_TYPE_F16) {
+            for (int64_t r = r0; r < r1; ++r) {
+                ggml_fp16_to_fp32_row(reinterpret_cast<const ggml_fp16_t *>(raw.data() + (size_t) r * row_stride),
+                                       out_f32.data() + (size_t) r * (size_t) K, K);
+            }
+        } else if (w->type == GGML_TYPE_BF16) {
+            for (int64_t r = r0; r < r1; ++r) {
+                ggml_bf16_to_fp32_row(reinterpret_cast<const ggml_bf16_t *>(raw.data() + (size_t) r * row_stride),
+                                       out_f32.data() + (size_t) r * (size_t) K, K);
+            }
+        } else {
+            for (int64_t r = r0; r < r1; ++r) {
+                tr->to_float(raw.data() + (size_t) r * row_stride, out_f32.data() + (size_t) r * (size_t) K, K);
+            }
+        }
+    };
+
+    const int use_t = (nt > 1 && n_rows >= 256) ? std::min<int>(nt, (int) (n_rows / 64)) : 1;
+    if (use_t <= 1) {
+        deq_range(0, n_rows);
+    } else {
+        std::vector<std::thread> workers;
+        workers.reserve((size_t) use_t);
+        for (int tid = 0; tid < use_t; ++tid) {
+            const int64_t r0 = (n_rows * tid) / use_t;
+            const int64_t r1 = (n_rows * (tid + 1)) / use_t;
+            workers.emplace_back(deq_range, r0, r1);
+        }
+        for (auto & th : workers) th.join();
+    }
+    return true;
+}
+
+static bool capture_tensor_f32(const ggml_tensor * t, std::vector<float> & out, int64_t max_nel = 16777216LL) {
+    ggml_backend_buffer_t buf = tensor_backing_buffer(t);
+    if (!t || !buf || !t->data) return false;
+    const int64_t ne0 = t->ne[0], ne1 = t->ne[1], ne2 = t->ne[2], ne3 = t->ne[3];
+    const int64_t nel = ne0 * ne1 * ne2 * ne3;
+    if (nel <= 0 || nel > max_nel) return false;
+
+    const size_t nb = ggml_nbytes(t);
+    const bool is_host = ggml_backend_buffer_is_host(buf);
+    // Zero-double-copy fast path for contiguous F32 (99% of captured forward activations!)
+    if (t->type == GGML_TYPE_F32 && ggml_is_contiguous(t) && t->nb[0] == sizeof(float)) {
+        out.resize((size_t) nel);
+        if (is_host) {
+            std::memcpy(out.data(), t->data, (size_t) nel * sizeof(float));
+        } else {
+            ggml_backend_tensor_get(t, out.data(), 0, (size_t) nel * sizeof(float));
+        }
+        return true;
+    }
+
+    std::vector<char> raw(nb);
+    if (is_host) {
+        std::memcpy(raw.data(), t->data, nb);
+    } else {
+        ggml_backend_tensor_get(t, raw.data(), 0, nb);
+    }
+
+    if (t->type == GGML_TYPE_F32) {
+        return amp_cal_gather_strided_f32(
+            raw.data(), nb, ne0, ne1, ne2, ne3,
+            t->nb[0], t->nb[1], t->nb[2], t->nb[3], out);
+    }
+    if (t->type == GGML_TYPE_F16) {
+        out.resize((size_t) nel);
+        if (ggml_is_contiguous(t) && t->nb[0] == sizeof(ggml_fp16_t)) {
+            ggml_fp16_to_fp32_row(reinterpret_cast<const ggml_fp16_t *>(raw.data()), out.data(), nel);
+            return true;
+        }
+        size_t pos = 0;
+        for (int64_t i3 = 0; i3 < ne3; ++i3)
+            for (int64_t i2 = 0; i2 < ne2; ++i2)
+                for (int64_t i1 = 0; i1 < ne1; ++i1)
+                    for (int64_t i0 = 0; i0 < ne0; ++i0) {
+                        const size_t boff = (size_t) i3 * t->nb[3] + (size_t) i2 * t->nb[2] +
+                                            (size_t) i1 * t->nb[1] + (size_t) i0 * t->nb[0];
+                        if (boff + sizeof(ggml_fp16_t) > nb) return false;
+                        ggml_fp16_t h;
+                        std::memcpy(&h, raw.data() + boff, sizeof(h));
+                        out[pos++] = ggml_fp16_to_fp32(h);
+                    }
+        return true;
+    }
+    if (t->type == GGML_TYPE_BF16) {
+        out.resize((size_t) nel);
+        if (ggml_is_contiguous(t) && t->nb[0] == sizeof(ggml_bf16_t)) {
+            ggml_bf16_to_fp32_row(reinterpret_cast<const ggml_bf16_t *>(raw.data()), out.data(), nel);
+            return true;
+        }
+        size_t pos = 0;
+        for (int64_t i3 = 0; i3 < ne3; ++i3)
+            for (int64_t i2 = 0; i2 < ne2; ++i2)
+                for (int64_t i1 = 0; i1 < ne1; ++i1)
+                    for (int64_t i0 = 0; i0 < ne0; ++i0) {
+                        const size_t boff = (size_t) i3 * t->nb[3] + (size_t) i2 * t->nb[2] +
+                                            (size_t) i1 * t->nb[1] + (size_t) i0 * t->nb[0];
+                        if (boff + sizeof(ggml_bf16_t) > nb) return false;
+                        ggml_bf16_t b;
+                        std::memcpy(&b, raw.data() + boff, sizeof(b));
+                        out[pos++] = ggml_bf16_to_fp32(b);
+                    }
+        return true;
+    }
+    return false;
+}
+
+static bool capture_tensor_i64(const ggml_tensor * t, std::vector<int64_t> & out) {
+    ggml_backend_buffer_t buf = tensor_backing_buffer(t);
+    if (!t || !buf || !t->data) return false;
+    const int64_t ne0 = t->ne[0], ne1 = t->ne[1], ne2 = t->ne[2], ne3 = t->ne[3];
+    const int64_t nel = ne0 * ne1 * ne2 * ne3;
+    if (nel <= 0 || nel > 1048576LL) return false;
+    const bool is_host = ggml_backend_buffer_is_host(buf);
+    if (t->type == GGML_TYPE_I64) {
+        out.resize((size_t) nel);
+        if (ggml_is_contiguous(t) && t->nb[0] == sizeof(int64_t)) {
+            if (is_host) std::memcpy(out.data(), t->data, (size_t) nel * sizeof(int64_t));
+            else         ggml_backend_tensor_get(t, out.data(), 0, (size_t) nel * sizeof(int64_t));
+            return true;
+        }
+        const size_t nb = ggml_nbytes(t);
+        if (nb < sizeof(int64_t)) return false;
+        std::vector<char> raw(nb);
+        if (is_host) std::memcpy(raw.data(), t->data, nb);
+        else         ggml_backend_tensor_get(t, raw.data(), 0, nb);
+        size_t pos = 0;
+        for (int64_t i3 = 0; i3 < ne3; ++i3)
+            for (int64_t i2 = 0; i2 < ne2; ++i2)
+                for (int64_t i1 = 0; i1 < ne1; ++i1)
+                    for (int64_t i0 = 0; i0 < ne0; ++i0) {
+                        const size_t boff = (size_t) i3 * t->nb[3] + (size_t) i2 * t->nb[2] +
+                                            (size_t) i1 * t->nb[1] + (size_t) i0 * t->nb[0];
+                        if (boff + sizeof(int64_t) > nb) return false;
+                        int64_t v = 0;
+                        std::memcpy(&v, raw.data() + boff, sizeof(v));
+                        out[pos++] = v;
+                    }
+        return true;
+    }
+    if (t->type == GGML_TYPE_I32) {
+        out.resize((size_t) nel);
+        if (ggml_is_contiguous(t) && t->nb[0] == sizeof(int32_t)) {
+            std::vector<int32_t> tmp((size_t) nel);
+            if (is_host) std::memcpy(tmp.data(), t->data, (size_t) nel * sizeof(int32_t));
+            else         ggml_backend_tensor_get(t, tmp.data(), 0, (size_t) nel * sizeof(int32_t));
+            for (int64_t i = 0; i < nel; ++i) out[(size_t) i] = (int64_t) tmp[(size_t) i];
+            return true;
+        }
+        const size_t nb = ggml_nbytes(t);
+        if (nb < sizeof(int32_t)) return false;
+        std::vector<char> raw(nb);
+        if (is_host) std::memcpy(raw.data(), t->data, nb);
+        else         ggml_backend_tensor_get(t, raw.data(), 0, nb);
+        size_t pos = 0;
+        for (int64_t i3 = 0; i3 < ne3; ++i3)
+            for (int64_t i2 = 0; i2 < ne2; ++i2)
+                for (int64_t i1 = 0; i1 < ne1; ++i1)
+                    for (int64_t i0 = 0; i0 < ne0; ++i0) {
+                        const size_t boff = (size_t) i3 * t->nb[3] + (size_t) i2 * t->nb[2] +
+                                            (size_t) i1 * t->nb[1] + (size_t) i0 * t->nb[0];
+                        if (boff + sizeof(int32_t) > nb) return false;
+                        int32_t v = 0;
+                        std::memcpy(&v, raw.data() + boff, sizeof(v));
+                        out[pos++] = (int64_t) v;
+                    }
+        return true;
+    }
+    return false;
+}
+
+static bool capture_tensor_i32(const ggml_tensor * t, std::vector<int32_t> & out) {
+    ggml_backend_buffer_t buf = tensor_backing_buffer(t);
+    if (!t || !buf || !t->data || t->type != GGML_TYPE_I32) return false;
+    const int64_t ne0 = t->ne[0], ne1 = t->ne[1], ne2 = t->ne[2], ne3 = t->ne[3];
+    const int64_t nel = ne0 * ne1 * ne2 * ne3;
+    if (nel <= 0 || nel > 1048576LL) return false;
+    const bool is_host = ggml_backend_buffer_is_host(buf);
+    if (ggml_is_contiguous(t) && t->nb[0] == sizeof(int32_t)) {
+        out.resize((size_t) nel);
+        if (is_host) {
+            std::memcpy(out.data(), t->data, (size_t) nel * sizeof(int32_t));
+        } else {
+            ggml_backend_tensor_get(t, out.data(), 0, (size_t) nel * sizeof(int32_t));
+        }
+        return true;
+    }
+    const size_t nb = ggml_nbytes(t);
+    if (nb < sizeof(int32_t)) return false;
+    std::vector<char> raw(nb);
+    if (is_host) {
+        std::memcpy(raw.data(), t->data, nb);
+    } else {
+        ggml_backend_tensor_get(t, raw.data(), 0, nb);
+    }
+    out.resize((size_t) nel);
+    size_t pos = 0;
+    for (int64_t i3 = 0; i3 < ne3; ++i3) {
+        for (int64_t i2 = 0; i2 < ne2; ++i2) {
+            for (int64_t i1 = 0; i1 < ne1; ++i1) {
+                for (int64_t i0 = 0; i0 < ne0; ++i0) {
+                    const size_t boff = (size_t) i3 * t->nb[3] + (size_t) i2 * t->nb[2] +
+                                        (size_t) i1 * t->nb[1] + (size_t) i0 * t->nb[0];
+                    if (boff + sizeof(int32_t) > nb) return false;
+                    int32_t v = 0;
+                    std::memcpy(&v, raw.data() + boff, sizeof(v));
+                    out[pos++] = v;
+                }
+            }
+        }
+    }
+    return true;
+}
+
+static inline float rope_yarn_ramp_f(float low, float high, int64_t i0) {
+    const float y = ((float) (i0 / 2) - low) / std::max(0.001f, high - low);
+    return 1.0f - std::clamp(y, 0.0f, 1.0f);
+}
+
+static inline void rope_yarn_corr_dims_f(int n_dims, int n_ctx_orig, float freq_base, float beta_fast, float beta_slow, float dims[2]) {
+    const float start = std::floor((float) n_dims * std::log((float) std::max(1, n_ctx_orig) / (beta_fast * 2.0f * 3.14159265358979323846f)) / (2.0f * std::log(freq_base)));
+    const float end   = std::ceil((float) n_dims * std::log((float) std::max(1, n_ctx_orig) / (beta_slow * 2.0f * 3.14159265358979323846f)) / (2.0f * std::log(freq_base)));
+    dims[0] = std::max(0.0f, start);
+    dims[1] = std::min((float) (n_dims - 1), end);
+}
+
+static inline void rope_yarn_cs(
+        float theta_extrap, float freq_scale, const float corr_dims[2], int64_t i0,
+        float ext_factor, float mscale, float & c_out, float & s_out) {
+    const float theta_interp = freq_scale * theta_extrap;
+    float theta = theta_interp;
+    if (ext_factor != 0.0f) {
+        const float ramp_mix = rope_yarn_ramp_f(corr_dims[0], corr_dims[1], i0) * ext_factor;
+        theta = theta_interp * (1.0f - ramp_mix) + theta_extrap * ramp_mix;
+        mscale *= 1.0f + 0.1f * std::log(1.0f / std::max(freq_scale, 1e-6f));
+    }
+    c_out = std::cos(theta) * mscale;
+    s_out = std::sin(theta) * mscale;
+}
+
+static const ggml_tensor * unwrap_weight_tensor(const ggml_tensor * t) {
+    while (t && (t->view_src != nullptr || t->op == GGML_OP_VIEW || t->op == GGML_OP_RESHAPE || t->op == GGML_OP_CONT)) {
+        t = t->view_src ? t->view_src : t->src[0];
+    }
+    return t;
+}
+
+struct TapeNode {
+    const ggml_tensor * ptr        = nullptr;
+    ggml_op             op         = GGML_OP_NONE;
+    int32_t             op_params[16] = {};
+    int64_t             ne[4]      = { 1, 1, 1, 1 };
+    size_t              nb[4]      = { 0, 0, 0, 0 };
+    ggml_type           type       = GGML_TYPE_F32;
+    const ggml_tensor * src[10]    = {};
+    const ggml_tensor * view_src   = nullptr;
+    size_t              view_offs  = 0;
+    std::string         name;
+    bool                has_val    = false;
+    std::vector<float>  val_f32;
+    std::vector<int32_t> val_i32;
+    std::vector<int64_t> val_i64;
+    std::vector<float>   aux_f32;   // Optional leaf tensor (e.g. ROPE freq_factors, DSV4_HC_COMB scale)
+    std::vector<float>   aux_f32_2; // Optional 2nd leaf tensor (e.g. DSV4_HC_COMB base)
+    std::vector<int32_t> aux_i32;   // Optional leaf tensor (e.g. ROPE pos, MUL_MAT_ID ids, GET_ROWS ids)
+    std::vector<int64_t> aux_i64;   // Optional leaf tensor (e.g. SET_ROWS row indices)
+};
+
+template <typename Fn>
+static inline void parallel_for_range(int n_threads, int64_t n_items, int64_t min_par, Fn && fn) {
+    if (n_items <= 0) return;
+    if (n_threads <= 1 || n_items < min_par) {
+        fn(0, n_items);
+        return;
+    }
+    const int use_t = std::min<int>(n_threads, (int) std::max<int64_t>(1, n_items / std::max<int64_t>(1, min_par / 2)));
+    if (use_t <= 1) {
+        fn(0, n_items);
+        return;
+    }
+    std::vector<std::thread> workers;
+    workers.reserve((size_t) use_t);
+    for (int tid = 0; tid < use_t; ++tid) {
+        const int64_t i0 = (n_items * tid) / use_t;
+        const int64_t i1 = (n_items * (tid + 1)) / use_t;
+        workers.emplace_back([&, i0, i1]() { fn(i0, i1); });
+    }
+    for (auto & th : workers) th.join();
+}
+
+static inline void accum_broadcast(
+        std::unordered_map<const ggml_tensor *, std::vector<float>> & grads,
+        const ggml_tensor * dst_ptr,
+        const int64_t dst_ne[4],
+        const float * src_g,
+        const int64_t src_ne[4],
+        float sign = 1.0f,
+        int n_threads = 1) {
+    if (!dst_ptr || !src_g) return;
+    const int64_t dst_nel = dst_ne[0] * dst_ne[1] * dst_ne[2] * dst_ne[3];
+    const int64_t src_nel = src_ne[0] * src_ne[1] * src_ne[2] * src_ne[3];
+    if (dst_nel <= 0 || src_nel <= 0) return;
+
+    auto & dg = grads[dst_ptr];
+    const bool fresh = ((int64_t) dg.size() != dst_nel);
+    if (dst_nel == src_nel) {
+        if (fresh) {
+            dg.resize((size_t) dst_nel);
+            if (sign == 1.0f) {
+                std::memcpy(dg.data(), src_g, (size_t) dst_nel * sizeof(float));
+            } else {
+                parallel_for_range(n_threads, dst_nel, 262144LL, [&](int64_t i0, int64_t i1) {
+                    float * d = dg.data();
+                    for (int64_t i = i0; i < i1; ++i) d[i] = sign * src_g[i];
+                });
+            }
+            return;
+        }
+        if (sign == 1.0f) {
+            parallel_for_range(n_threads, dst_nel, 262144LL, [&](int64_t i0, int64_t i1) {
+                float * d = dg.data();
+                for (int64_t i = i0; i < i1; ++i) d[i] += src_g[i];
+            });
+        } else {
+            parallel_for_range(n_threads, dst_nel, 262144LL, [&](int64_t i0, int64_t i1) {
+                float * d = dg.data();
+                for (int64_t i = i0; i < i1; ++i) d[i] += sign * src_g[i];
+            });
+        }
+        return;
+    }
+    if (fresh) dg.assign((size_t) dst_nel, 0.0f);
+
+    // General 4D broadcast reduction (covers 1D norms, biases, channel scales, etc.)
+    const int64_t d0 = dst_ne[0], d1 = dst_ne[1], d2 = dst_ne[2], d3 = dst_ne[3];
+    const int64_t s0 = src_ne[0], s1 = src_ne[1], s2 = src_ne[2], s3 = src_ne[3];
+    for (int64_t i3 = 0; i3 < s3; ++i3) {
+        const int64_t j3 = (d3 == 1) ? 0 : (i3 % d3);
+        for (int64_t i2 = 0; i2 < s2; ++i2) {
+            const int64_t j2 = (d2 == 1) ? 0 : (i2 % d2);
+            for (int64_t i1 = 0; i1 < s1; ++i1) {
+                const int64_t j1 = (d1 == 1) ? 0 : (i1 % d1);
+                const size_t soff = (size_t) (((i3 * s2 + i2) * s1 + i1) * s0);
+                const size_t doff = (size_t) (((j3 * d2 + j2) * d1 + j1) * d0);
+                if (d0 == s0) {
+                    for (int64_t i0 = 0; i0 < s0; ++i0) dg[doff + (size_t) i0] += sign * src_g[soff + (size_t) i0];
+                } else if (d0 == 1) {
+                    float acc = 0.0f;
+                    for (int64_t i0 = 0; i0 < s0; ++i0) acc += src_g[soff + (size_t) i0];
+                    dg[doff] += sign * acc;
+                } else {
+                    for (int64_t i0 = 0; i0 < s0; ++i0) dg[doff + (size_t) (i0 % d0)] += sign * src_g[soff + (size_t) i0];
+                }
+            }
+        }
+    }
+}
+
+static inline void accum_move_or_add(
+        std::unordered_map<const ggml_tensor *, std::vector<float>> & grads,
+        const ggml_tensor * dst_ptr,
+        const int64_t dst_ne[4],
+        std::vector<float> && src_vec,
+        int n_threads) {
+    if (!dst_ptr || src_vec.empty()) return;
+    const int64_t dst_nel = dst_ne[0] * dst_ne[1] * dst_ne[2] * dst_ne[3];
+    if ((int64_t) src_vec.size() != dst_nel) {
+        accum_broadcast(grads, dst_ptr, dst_ne, src_vec.data(), dst_ne, 1.0f, n_threads);
+        return;
+    }
+    auto & dg = grads[dst_ptr];
+    if ((int64_t) dg.size() != dst_nel) {
+        dg = std::move(src_vec);
+        return;
+    }
+    parallel_for_range(n_threads, dst_nel, 262144LL, [&](int64_t i0, int64_t i1) {
+        float * d = dg.data();
+        const float * s = src_vec.data();
+        for (int64_t i = i0; i < i1; ++i) d[i] += s[i];
+    });
+}
+
+static inline float eval_broadcast_val(const std::vector<float> & v, const int64_t vne[4], int64_t i0, int64_t i1, int64_t i2, int64_t i3) {
+    const int64_t j0 = (vne[0] == 1) ? 0 : (i0 % vne[0]);
+    const int64_t j1 = (vne[1] == 1) ? 0 : (i1 % vne[1]);
+    const int64_t j2 = (vne[2] == 1) ? 0 : (i2 % vne[2]);
+    const int64_t j3 = (vne[3] == 1) ? 0 : (i3 % vne[3]);
+    return v[(size_t) (((j3 * vne[2] + j2) * vne[1] + j1) * vne[0] + j0)];
+}
+
+static inline float silu_f(float x) {
+    const float s = 1.0f / (1.0f + std::exp(-std::clamp(x, -40.0f, 40.0f)));
+    return x * s;
+}
+
+static inline float silu_deriv_f(float x) {
+    const float s = 1.0f / (1.0f + std::exp(-std::clamp(x, -40.0f, 40.0f)));
+    return s * (1.0f + x * (1.0f - s));
+}
+
+static inline float gelu_f(float x) {
+    constexpr float c0 = 0.7978845608f; // sqrt(2/pi)
+    const float t = std::tanh(c0 * (x + 0.044715f * x * x * x));
+    return 0.5f * x * (1.0f + t);
+}
+
+static inline float gelu_deriv_f(float x) {
+    constexpr float c0 = 0.7978845608f;
+    const float inner = c0 * (x + 0.044715f * x * x * x);
+    const float t = std::tanh(inner);
+    const float dt = c0 * (1.0f + 3.0f * 0.044715f * x * x) * (1.0f - t * t);
+    return 0.5f * (1.0f + t) + 0.5f * x * dt;
+}
+
+} // namespace
+
+struct AmpReverseTape::Impl {
+    bool                            recording           = false;
+    bool                            use_cuda            = false;
+    bool                            enable_gdn_grad     = true;
+    bool                            strict_unhandled    = false;
+    bool                            skip_lm_head_capture = true;
+    size_t                          n_dropped_ops       = 0;
+    int                             n_threads           = 4;
+    int32_t                         n_vocab             = 0;
+    int32_t                         pos_offset          = 0;
+    bool                            parallel_logit_grad = false;
+    bool                            profile_first_seq   = false;
+    int32_t                         seq_call_count      = 0;
+    std::unordered_set<int>         warned_dropped_ops;
+    struct CaptureProfile {
+        std::vector<ggml_op> ops;
+        std::vector<int64_t> nels;
+        std::vector<uint8_t> mask; // bit 0 = need val, bit 1 = need aux
+    };
+    static constexpr uint8_t CAP_NEED_VAL = 1u;
+    static constexpr uint8_t CAP_NEED_AUX = 2u;
+
+    double                          cb_d2h_ms           = 0.0;
+    int32_t                         cap_nodes_taken     = 0;
+    const CaptureProfile *          active_cap_prof     = nullptr;
+    std::unordered_map<int64_t, CaptureProfile> cap_profiles;
+    std::vector<uint8_t>            used_mask;
+    AmpReverseTape::AmpRowMulFn           row_mul_fn;
+    AmpReverseTape::AmpBuildCudaTargetsFn cuda_targets_fn;
+    AmpReverseTape::AmpNeedLinearYFn      need_linear_y_fn;
+    std::unordered_set<std::string> allowed_weights;
+    std::unordered_set<std::string> target_weights;
+    std::vector<TapeNode>           nodes;
+    std::unordered_map<const ggml_tensor *, size_t> ptr_to_idx;
+    std::unordered_map<const ggml_tensor *, std::vector<float>> small_weight_cache;
+    std::mutex                      mu;
+
+    // Timing/telemetry accumulated across sweep calls within a sequence run
+    double ms_mulmat_deq  = 0.0;
+    double ms_mulmat_gemm = 0.0;
+    double ms_hooks       = 0.0;
+    double ms_flash       = 0.0;
+    int gpu_wcache_hits   = 0;
+    int gpu_direct_hits   = 0;
+    int gpu_flash_hits    = 0;
+
+    bool is_model_weight(const ggml_tensor * t) const {
+        ggml_backend_buffer_t buf = tensor_backing_buffer(t);
+        if (!t || !buf) return false;
+        if (ggml_backend_buffer_get_usage(buf) != GGML_BACKEND_BUFFER_USAGE_WEIGHTS) return false;
+        const std::string nm = GraphInspector::canonical_tensor_name(t->name);
+        if (nm.empty()) return false;
+        if (!allowed_weights.empty() && !allowed_weights.count(nm)) return false;
+        return true;
+    }
+
+    const std::vector<float> * get_val(const ggml_tensor * p, int64_t ne_out[4]) {
+        if (!p) return nullptr;
+        auto it = ptr_to_idx.find(p);
+        if (it != ptr_to_idx.end()) {
+            if (it->second < used_mask.size()) used_mask[it->second] |= CAP_NEED_VAL;
+            if (nodes[it->second].has_val) {
+                for (int d = 0; d < 4; ++d) ne_out[d] = nodes[it->second].ne[d];
+                return &nodes[it->second].val_f32;
+            }
+        }
+        // Small weight or input leaf (1D norms, 2D HC norms/base/scale, graph inputs): readable cleanly.
+        ggml_backend_buffer_t pbuf = tensor_backing_buffer(p);
+        const int64_t pnel = p->ne[0] * p->ne[1] * p->ne[2] * p->ne[3];
+        if (pbuf && p->data && pnel > 0 && pnel <= 16777216LL &&
+            (p->op == GGML_OP_NONE || ggml_backend_buffer_get_usage(pbuf) == GGML_BACKEND_BUFFER_USAGE_WEIGHTS)) {
+            for (int d = 0; d < 4; ++d) ne_out[d] = p->ne[d];
+            auto wit = small_weight_cache.find(p);
+            if (wit == small_weight_cache.end()) {
+                std::vector<float> wf;
+                bool loaded = false;
+                if (p->type == GGML_TYPE_F32 || p->type == GGML_TYPE_F16 || p->type == GGML_TYPE_BF16) {
+                    loaded = capture_tensor_f32(p, wf);
+                } else if (p->ne[2] == 1 && p->ne[3] == 1) {
+                    loaded = dequantize_weight_rows_f32(p, 0, p->ne[1], 0, wf);
+                }
+                if (!loaded) return nullptr;
+                wit = small_weight_cache.emplace(p, std::move(wf)).first;
+            }
+            return &wit->second;
+        }
+        return nullptr;
+    }
+
+    bool sweep_backward_impl(
+            int start_idx,
+            int min_stop_idx,
+            std::unordered_map<const ggml_tensor *, std::vector<float>> & grads,
+            const AmpBackwardHooks & hooks,
+            std::string * err_out);
+};
+
+AmpReverseTape::AmpReverseTape() : impl_(new Impl()) {}
+AmpReverseTape::~AmpReverseTape() {
+#ifdef GGML_USE_CUDA
+    if (impl_ && impl_->use_cuda) amp_yaqa_cuda_wcache_clear();
+#endif
+    delete impl_;
+}
+
+void AmpReverseTape::set_allowed_weights(const std::unordered_set<std::string> & names) {
+    impl_->allowed_weights = names;
+}
+void AmpReverseTape::set_target_weights(const std::unordered_set<std::string> & names) {
+    impl_->target_weights = names;
+    impl_->cap_profiles.clear();
+}
+void AmpReverseTape::set_use_cuda(bool use_cuda) { impl_->use_cuda = use_cuda; }
+void AmpReverseTape::set_n_threads(int n_threads) { impl_->n_threads = std::max(1, n_threads); }
+void AmpReverseTape::set_n_vocab(int32_t n_vocab) { impl_->n_vocab = n_vocab; }
+void AmpReverseTape::set_enable_gdn_grad(bool enable) {
+    if (impl_->enable_gdn_grad != enable) {
+        impl_->enable_gdn_grad = enable;
+        impl_->cap_profiles.clear();
+    }
+}
+void AmpReverseTape::set_strict_unhandled(bool strict) { impl_->strict_unhandled = strict; }
+size_t AmpReverseTape::n_dropped_ops() const { return impl_ ? impl_->n_dropped_ops : 0; }
+void AmpReverseTape::set_parallel_logit_grad(bool enable) { impl_->parallel_logit_grad = enable; }
+void AmpReverseTape::set_profile_first_seq(bool enable) { impl_->profile_first_seq = enable; }
+void AmpReverseTape::set_need_linear_y_fn(AmpNeedLinearYFn fn) {
+    impl_->need_linear_y_fn = std::move(fn);
+    impl_->cap_profiles.clear();
+}
+void AmpReverseTape::set_row_mul_fn(AmpRowMulFn fn) { impl_->row_mul_fn = std::move(fn); }
+void AmpReverseTape::set_cuda_logit_targets_fn(AmpBuildCudaTargetsFn fn) { impl_->cuda_targets_fn = std::move(fn); }
+void AmpReverseTape::clear_weight_cache() {
+#ifdef GGML_USE_CUDA
+    amp_yaqa_cuda_wcache_clear();
+#endif
+}
+
+bool AmpReverseTape::eval_callback(struct ggml_tensor * t, bool ask, void * user_data) {
+    auto * self = reinterpret_cast<AmpReverseTape *>(user_data);
+    if (!self || !self->impl_ || !self->impl_->recording || !t) return false;
+
+    auto & imp = *self->impl_;
+    if (ask) {
+        if (t->op == GGML_OP_NONE) return false;
+        std::lock_guard<std::mutex> lock(imp.mu);
+        size_t idx = imp.nodes.size();
+        if (!imp.nodes.empty() && imp.nodes.back().ptr == t) {
+            idx = imp.nodes.size() - 1;
+        } else {
+            TapeNode nd;
+            nd.ptr  = t;
+            nd.op   = t->op;
+            nd.type = t->type;
+            nd.name = t->name;
+            std::memcpy(nd.op_params, t->op_params, sizeof(nd.op_params));
+            for (int d = 0; d < 4; ++d) {
+                nd.ne[d] = t->ne[d];
+                nd.nb[d] = t->nb[d];
+            }
+            for (int s = 0; s < 10; ++s) nd.src[s] = t->src[s];
+            nd.view_src  = t->view_src;
+            nd.view_offs = t->view_offs;
+            imp.nodes.push_back(std::move(nd));
+            imp.ptr_to_idx[t] = idx;
+        }
+        const auto & nd = imp.nodes[idx];
+        const int64_t nel = nd.ne[0] * nd.ne[1] * nd.ne[2] * nd.ne[3];
+        if (imp.skip_lm_head_capture) {
+            const bool is_lm_head_out = (nd.op == GGML_OP_MUL_MAT) &&
+                ((imp.n_vocab > 0) ? (nd.ne[0] == imp.n_vocab) : (nd.ne[0] >= 32768));
+            if (is_lm_head_out) return false;
+        }
+
+        if (imp.active_cap_prof &&
+            idx < imp.active_cap_prof->ops.size() &&
+            imp.active_cap_prof->ops[idx] == nd.op &&
+            imp.active_cap_prof->nels[idx] == nel) {
+            return imp.active_cap_prof->mask[idx] != 0;
+        }
+        return true;
+    }
+
+    std::lock_guard<std::mutex> lock(imp.mu);
+    auto it = imp.ptr_to_idx.find(t);
+    if (it == imp.ptr_to_idx.end()) return true;
+    const size_t idx = it->second;
+    auto & nd = imp.nodes[idx];
+    const int64_t nel = nd.ne[0] * nd.ne[1] * nd.ne[2] * nd.ne[3];
+
+    uint8_t want = Impl::CAP_NEED_VAL | Impl::CAP_NEED_AUX;
+    if (imp.active_cap_prof &&
+        idx < imp.active_cap_prof->ops.size() &&
+        imp.active_cap_prof->ops[idx] == nd.op &&
+        imp.active_cap_prof->nels[idx] == nel) {
+        want = imp.active_cap_prof->mask[idx];
+    }
+
+    const auto cb_t0 = std::chrono::steady_clock::now();
+    ++imp.cap_nodes_taken;
+    ggml_backend_buffer_t tbuf = tensor_backing_buffer(t);
+    const bool big_y_cap = (nd.op == GGML_OP_MUL_MAT_ID || nd.op == GGML_OP_MUL_MAT) && (bool) imp.need_linear_y_fn;
+    const int64_t val_cap = big_y_cap ? 67108864LL : 16777216LL;
+    if ((want & Impl::CAP_NEED_VAL) && nel > 0 && nel <= val_cap && tbuf) {
+        if (t->type == GGML_TYPE_I32) {
+            capture_tensor_i32(t, nd.val_i32);
+        } else if (t->type == GGML_TYPE_I64) {
+            capture_tensor_i64(t, nd.val_i64);
+        } else if (t->type == GGML_TYPE_F32 || t->type == GGML_TYPE_F16 || t->type == GGML_TYPE_BF16) {
+            nd.has_val = capture_tensor_f32(t, nd.val_f32, val_cap);
+        }
+    }
+
+    // Capture auxiliary inputs (including GGML_OP_NONE leaves and strided top-k views):
+    if (want & Impl::CAP_NEED_AUX) {
+        if (nd.op == GGML_OP_SET_ROWS && t->src[1]) {
+            capture_tensor_i64(t->src[1], nd.aux_i64);
+        } else if (nd.op == GGML_OP_ROPE) {
+            if (t->src[1]) capture_tensor_i32(t->src[1], nd.aux_i32);
+            if (t->src[2]) capture_tensor_f32(t->src[2], nd.aux_f32);
+        } else if (nd.op == GGML_OP_MUL_MAT_ID && t->src[2]) {
+            capture_tensor_i32(t->src[2], nd.aux_i32);
+        } else if (nd.op == GGML_OP_GET_ROWS && t->src[1]) {
+            capture_tensor_i32(t->src[1], nd.aux_i32);
+        } else if (nd.op == GGML_OP_ADD_ID && t->src[2]) {
+            capture_tensor_i32(t->src[2], nd.aux_i32);
+        } else if (nd.op == GGML_OP_DSV4_HC_COMB) {
+            if (t->src[1]) capture_tensor_f32(t->src[1], nd.aux_f32);
+            if (t->src[2]) capture_tensor_f32(t->src[2], nd.aux_f32_2);
+        } else if (nd.op == GGML_OP_FLASH_ATTN_EXT && t->src[3]) {
+            if (ggml_nelements(t->src[3]) <= 8388608LL &&
+                (t->src[3]->type == GGML_TYPE_F32 || t->src[3]->type == GGML_TYPE_F16 || t->src[3]->type == GGML_TYPE_BF16)) {
+                capture_tensor_f32(t->src[3], nd.aux_f32);
+            }
+        } else if (nd.op == GGML_OP_SSM_CONV && t->src[1]) {
+            if (ggml_nelements(t->src[1]) <= 8388608LL &&
+                (t->src[1]->type == GGML_TYPE_F32 || t->src[1]->type == GGML_TYPE_F16 || t->src[1]->type == GGML_TYPE_BF16)) {
+                capture_tensor_f32(t->src[1], nd.aux_f32);
+            }
+        }
+    }
+    imp.cb_d2h_ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - cb_t0).count();
+    return true;
+}
+
+double AmpReverseTape::run_sequence_backward(
+        llama_context * lctx,
+        const llama_token * toks,
+        int32_t n_tok,
+        const AmpLogitGradFn & logit_grad_fn,
+        const AmpBackwardHooks & hooks,
+        std::string * err_out,
+        const llama_token * prefix_toks,
+        int32_t n_prefix) {
+    if (!logit_grad_fn) {
+        if (err_out) *err_out = "invalid logit_grad_fn in run_sequence_backward";
+        return -1.0;
+    }
+    AmpMultiLogitGradFn wrapped = [&](int32_t t, int32_t /*draw_idx*/, const float * logits, int32_t n_vocab, float * gz) -> double {
+        return logit_grad_fn(t, logits, n_vocab, gz);
+    };
+    return run_sequence_backward_draws(lctx, toks, n_tok, 1, wrapped, hooks, err_out, prefix_toks, n_prefix);
+}
+
+double AmpReverseTape::run_sequence_backward_draws(
+        llama_context * lctx,
+        const llama_token * toks,
+        int32_t n_tok,
+        int32_t n_draws,
+        const AmpMultiLogitGradFn & logit_grad_fn,
+        const AmpBackwardHooks & hooks,
+        std::string * err_out,
+        const llama_token * prefix_toks,
+        int32_t n_prefix) {
+    const int32_t eff_draws = std::clamp<int32_t>(n_draws, 1, 8);
+    if (!lctx || !toks || n_tok <= 0 || !logit_grad_fn || n_prefix < 0) {
+        if (err_out) *err_out = "invalid arguments to run_sequence_backward_draws";
+        return -1.0;
+    }
+
+    auto & imp = *impl_;
+    const auto seq_t0 = std::chrono::steady_clock::now();
+    imp.nodes.clear();
+    imp.ptr_to_idx.clear();
+    imp.small_weight_cache.clear();
+    imp.pos_offset = 0;
+    imp.cb_d2h_ms  = 0.0;
+    imp.cap_nodes_taken = 0;
+    imp.n_dropped_ops = 0;
+    imp.skip_lm_head_capture = true;
+    imp.ms_mulmat_deq = 0.0;
+    imp.ms_mulmat_gemm = 0.0;
+    imp.ms_hooks = 0.0;
+    imp.ms_flash = 0.0;
+    imp.gpu_wcache_hits = 0;
+    imp.gpu_direct_hits = 0;
+    imp.gpu_flash_hits = 0;
+
+    const int64_t cap_key = ((int64_t) n_tok << 32) | (int64_t) (uint32_t) n_prefix;
+    auto cpit = imp.cap_profiles.find(cap_key);
+    imp.active_cap_prof = (cpit != imp.cap_profiles.end()) ? &cpit->second : nullptr;
+    ++imp.seq_call_count;
+    double ms_fwd = 0.0, ms_logit_lm = 0.0, ms_elem = 0.0;
+    int gpu_logit_used = 0;
+
+    const llama_model * model = llama_get_model(lctx);
+    const llama_vocab * vocab = llama_model_get_vocab(model);
+    const int32_t n_vocab = llama_vocab_n_tokens(vocab);
+    imp.n_vocab = n_vocab;
+
+    llama_memory_clear(llama_get_memory(lctx), true);
+    common_batch batch(lctx);
+    if (prefix_toks && n_prefix > 0) {
+        const int32_t pchunk = std::max<int32_t>(1, std::min<int32_t>(n_tok, (int32_t) llama_n_batch(lctx)));
+        imp.recording = false;
+        for (int32_t pos = 0; pos < n_prefix; pos += pchunk) {
+            const int32_t cur = std::min<int32_t>(pchunk, n_prefix - pos);
+            batch.clear();
+            for (int32_t k = 0; k < cur; ++k) {
+                batch.add(prefix_toks[pos + k], pos + k, 0, /*output=*/false);
+            }
+            if (llama_process(lctx, LLAMA_PROCESS_TYPE_DECODE, batch.get()) != 0) {
+                if (err_out) *err_out = "prefix prefill failed in reverse tape";
+                return -1.0;
+            }
+        }
+        imp.pos_offset = n_prefix;
+    }
+
+    batch.clear();
+    for (int32_t k = 0; k < n_tok; ++k) {
+        batch.add(toks[k], imp.pos_offset + k, 0, /*output=*/true);
+    }
+
+    imp.recording = true;
+    const int rc = llama_process(lctx, LLAMA_PROCESS_TYPE_DECODE, batch.get());
+    imp.recording = false;
+    if (rc != 0) {
+        if (err_out) *err_out = "forward pass failed in reverse tape";
+        return -1.0;
+    }
+    llama_synchronize(lctx);
+    imp.used_mask.assign(imp.nodes.size(), 0u);
+    ms_fwd = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - seq_t0).count();
+
+    // Locate final lm_head MUL_MAT node (weight has ne[1] == n_vocab, or last MUL_MAT with ne[0] == n_vocab).
+    int lm_head_idx = -1;
+    const ggml_tensor * lm_head_w = nullptr;
+    for (int i = (int) imp.nodes.size() - 1; i >= 0; --i) {
+        const auto & nd = imp.nodes[(size_t) i];
+        if (nd.op == GGML_OP_MUL_MAT && nd.ne[0] == n_vocab && nd.ne[1] == n_tok) {
+            const ggml_tensor * w = unwrap_weight_tensor(nd.src[0]);
+            if (w && w->ne[1] == n_vocab) {
+                lm_head_idx = i;
+                lm_head_w   = w;
+                break;
+            }
+        }
+    }
+    if (lm_head_idx < 0 || !lm_head_w) {
+        if (err_out) *err_out = "could not locate lm_head MUL_MAT node in forward tape";
+        return -1.0;
+    }
+
+    // Optional early-stop index: when target_weights is non-empty, find earliest node referencing any target weight!
+    int min_stop_idx = 0;
+    if (!imp.target_weights.empty()) {
+        int earliest = lm_head_idx;
+        for (int i = 0; i < lm_head_idx; ++i) {
+            const auto & nd = imp.nodes[(size_t) i];
+            if (nd.op == GGML_OP_MUL_MAT || nd.op == GGML_OP_MUL_MAT_ID) {
+                const ggml_tensor * w = unwrap_weight_tensor(nd.src[0]);
+                if (w) {
+                    const std::string wn = GraphInspector::canonical_tensor_name(w->name);
+                    if (imp.target_weights.count(wn)) {
+                        earliest = i;
+                        break;
+                    }
+                }
+            }
+        }
+        min_stop_idx = earliest;
+    }
+
+    const int64_t K_embd = lm_head_w->ne[0];
+    std::vector<const float *> logit_ptrs((size_t) n_tok, nullptr);
+    for (int32_t t = 0; t < n_tok; ++t) {
+        logit_ptrs[(size_t) t] = llama_get_logits_ith(lctx, t);
+        if (!logit_ptrs[(size_t) t]) {
+            if (err_out) *err_out = "null logits during reverse tape";
+            return -1.0;
+        }
+    }
+
+    double total_loss_sum = 0.0;
+    ggml_backend_buffer_t lm_buf = tensor_backing_buffer(lm_head_w);
+    const ggml_tensor * lm_src1 = imp.nodes[(size_t) lm_head_idx].src[1];
+
+    for (int32_t draw_idx = 0; draw_idx < eff_draws; ++draw_idx) {
+        const auto lm_t0 = std::chrono::steady_clock::now();
+        std::vector<float> G_embd((size_t) n_tok * (size_t) K_embd, 0.0f);
+        double loss_sum = 0.0;
+
+        bool fused_gpu_lm_done = false;
+#ifdef GGML_USE_CUDA
+        if (eff_draws == 1 && imp.use_cuda && imp.cuda_targets_fn && lm_head_w->data && lm_buf) {
+            AmpReverseTape::CudaLogitTargets ctargets;
+            if (imp.cuda_targets_fn(n_tok, n_vocab, ctargets)) {
+                fused_gpu_lm_done = amp_yaqa_cuda_logit_grad_and_lm_head(
+                    logit_ptrs.data(), ctargets, (int) lm_head_w->type, lm_head_w->data,
+                    K_embd, G_embd.data(), &loss_sum);
+                if (fused_gpu_lm_done) gpu_logit_used = 1;
+            }
+        }
+#endif
+
+        if (!fused_gpu_lm_done) {
+            std::vector<float> G_z_all((size_t) n_tok * (size_t) n_vocab);
+            if (imp.parallel_logit_grad && imp.n_threads > 1 && n_tok >= 8) {
+                const int use_t = std::min<int>(imp.n_threads, (int) n_tok);
+                std::vector<double> t_loss((size_t) use_t, 0.0);
+                std::vector<uint8_t> t_ok((size_t) use_t, 1u);
+                std::vector<std::thread> workers;
+                workers.reserve((size_t) use_t);
+                for (int tid = 0; tid < use_t; ++tid) {
+                    const int32_t t0 = (n_tok * tid) / use_t;
+                    const int32_t t1 = (n_tok * (tid + 1)) / use_t;
+                    workers.emplace_back([&, tid, t0, t1, draw_idx]() {
+                        double ls = 0.0;
+                        for (int32_t t = t0; t < t1; ++t) {
+                            const double lt = logit_grad_fn(t, draw_idx, logit_ptrs[(size_t) t], n_vocab,
+                                                            G_z_all.data() + (size_t) t * (size_t) n_vocab);
+                            if (lt < 0.0 || !std::isfinite(lt)) {
+                                t_ok[(size_t) tid] = 0u;
+                                return;
+                            }
+                            ls += lt;
+                        }
+                        t_loss[(size_t) tid] = ls;
+                    });
+                }
+                for (auto & th : workers) th.join();
+                for (int tid = 0; tid < use_t; ++tid) {
+                    if (!t_ok[(size_t) tid]) {
+                        if (err_out) *err_out = "invalid loss/gradient from logit_grad_fn";
+                        return -1.0;
+                    }
+                    loss_sum += t_loss[(size_t) tid];
+                }
+            } else {
+                for (int32_t t = 0; t < n_tok; ++t) {
+                    const double lt = logit_grad_fn(t, draw_idx, logit_ptrs[(size_t) t], n_vocab,
+                                                    G_z_all.data() + (size_t) t * (size_t) n_vocab);
+                    if (lt < 0.0 || !std::isfinite(lt)) {
+                        if (err_out) *err_out = "invalid loss/gradient from logit_grad_fn";
+                        return -1.0;
+                    }
+                    loss_sum += lt;
+                }
+            }
+
+            // Stream lm_head backward: G_embd [T, K] += G_z_blk [T, mr] @ W_out_blk [mr, K]
+            constexpr int64_t kVocabBlk = 8192;
+            std::vector<float> W_blk, Gz_blk;
+            for (int64_t v0 = 0; v0 < n_vocab; v0 += kVocabBlk) {
+                const int64_t mr = std::min<int64_t>(kVocabBlk, n_vocab - v0);
+                if (!dequantize_weight_rows_f32(lm_head_w, v0, mr, 0, W_blk, imp.n_threads)) {
+                    if (err_out) *err_out = "failed dequantizing lm_head block";
+                    return -1.0;
+                }
+                Gz_blk.resize((size_t) n_tok * (size_t) mr);
+                for (int32_t t = 0; t < n_tok; ++t) {
+                    std::memcpy(Gz_blk.data() + (size_t) t * (size_t) mr,
+                                G_z_all.data() + (size_t) t * (size_t) n_vocab + (size_t) v0,
+                                (size_t) mr * sizeof(float));
+                }
+                bool gpu_ok = false;
+#ifdef GGML_USE_CUDA
+                if (imp.use_cuda) {
+                    gpu_ok = amp_yaqa_cuda_gemm_nn(Gz_blk.data(), n_tok, mr, W_blk.data(), K_embd, G_embd.data(), /*accumulate=*/true);
+                }
+#endif
+                if (!gpu_ok) {
+                    matmul_cpu_nn(Gz_blk.data(), n_tok, mr, W_blk.data(), K_embd, G_embd.data(), /*accumulate=*/true, imp.n_threads);
+                }
+            }
+            std::vector<float>().swap(G_z_all);
+        }
+        ms_logit_lm += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - lm_t0).count();
+        total_loss_sum += loss_sum;
+
+        std::unordered_map<const ggml_tensor *, std::vector<float>> grads;
+        if (lm_src1) {
+            grads[lm_src1] = std::move(G_embd);
+        }
+        if (!imp.sweep_backward_impl(lm_head_idx - 1, min_stop_idx, grads, hooks, err_out)) {
+            return -1.0;
+        }
+    }
+
+    if (!imp.active_cap_prof && !imp.nodes.empty()) {
+        Impl::CaptureProfile prof;
+        prof.ops.resize(imp.nodes.size());
+        prof.nels.resize(imp.nodes.size());
+        prof.mask = imp.used_mask;
+        for (size_t i = 0; i < imp.nodes.size(); ++i) {
+            prof.ops[i]  = imp.nodes[i].op;
+            prof.nels[i] = imp.nodes[i].ne[0] * imp.nodes[i].ne[1] * imp.nodes[i].ne[2] * imp.nodes[i].ne[3];
+        }
+        imp.cap_profiles[cap_key] = std::move(prof);
+    }
+
+    const double ms_total = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - seq_t0).count();
+    ms_elem = std::max(0.0, ms_total - ms_fwd - ms_logit_lm - imp.ms_mulmat_deq - imp.ms_mulmat_gemm - imp.ms_hooks - imp.ms_flash);
+    if (imp.profile_first_seq && (imp.seq_call_count <= 4 || imp.seq_call_count == 9)) {
+        printf("[amp-tape-profile] seq=%d (T=%d, pre=%d, draws=%d, cap=%d/%zu): total=%.0fms | fwd=%.0fms (cb_d2h=%.0fms) | logit+lm=%.0fms (gpu=%d) | "
+               "mm_deq=%.0fms mm_gemm=%.0fms (wcache=%d direct=%d) | hooks=%.0fms | flash=%.0fms (gpu=%d) | elem=%.0fms\n",
+               imp.seq_call_count, n_tok, n_prefix, eff_draws, imp.cap_nodes_taken, imp.nodes.size(), ms_total, ms_fwd, imp.cb_d2h_ms,
+               ms_logit_lm, gpu_logit_used, imp.ms_mulmat_deq, imp.ms_mulmat_gemm,
+               imp.gpu_wcache_hits, imp.gpu_direct_hits, imp.ms_hooks, imp.ms_flash, imp.gpu_flash_hits, ms_elem);
+        fflush(stdout);
+    }
+
+    return total_loss_sum / (double) ((int64_t) eff_draws * (int64_t) n_tok);
+}
+
+bool AmpReverseTape::eval_cgraph_backward(
+        ggml_backend_sched_t sched,
+        struct ggml_cgraph * gf,
+        const std::vector<CGraphSeed> & seeds,
+        const AmpBackwardHooks & hooks,
+        std::unordered_map<const ggml_tensor *, std::vector<float>> & out_grads,
+        std::string * err_out) {
+    out_grads.clear();
+    if (!sched || !gf || seeds.empty()) {
+        if (err_out) *err_out = "invalid arguments to eval_cgraph_backward";
+        return false;
+    }
+
+    auto & imp = *impl_;
+    imp.nodes.clear();
+    imp.ptr_to_idx.clear();
+    imp.small_weight_cache.clear();
+    imp.pos_offset = 0;
+    imp.cb_d2h_ms = 0.0;
+    imp.cap_nodes_taken = 0;
+    imp.n_dropped_ops = 0;
+    imp.active_cap_prof = nullptr;
+    imp.skip_lm_head_capture = false;
+    imp.n_vocab = 0;
+
+    ggml_backend_sched_set_eval_callback(sched, AmpReverseTape::eval_callback, this);
+    imp.recording = true;
+    const enum ggml_status st = ggml_backend_sched_graph_compute(sched, gf);
+    imp.recording = false;
+    ggml_backend_sched_synchronize(sched);
+    ggml_backend_sched_set_eval_callback(sched, nullptr, nullptr);
+    imp.skip_lm_head_capture = true;
+
+    if (st != GGML_STATUS_SUCCESS) {
+        if (err_out) *err_out = "ggml_backend_sched_graph_compute failed in eval_cgraph_backward";
+        return false;
+    }
+    imp.used_mask.assign(imp.nodes.size(), 0u);
+
+    for (const auto & sd : seeds) {
+        if (!sd.target) {
+            if (err_out) *err_out = "null seed target in eval_cgraph_backward";
+            return false;
+        }
+        const int64_t nel = ggml_nelements(sd.target);
+        if (nel <= 0 || (int64_t) sd.grad_out.size() != nel) {
+            if (err_out) *err_out = "seed gradient size mismatch in eval_cgraph_backward";
+            return false;
+        }
+        accum_broadcast(out_grads, sd.target, sd.target->ne, sd.grad_out.data(), sd.target->ne, 1.0f, imp.n_threads);
+    }
+
+    if (imp.nodes.empty()) return true;
+    return imp.sweep_backward_impl((int) imp.nodes.size() - 1, 0, out_grads, hooks, err_out);
+}
+
+bool AmpReverseTape::Impl::sweep_backward_impl(
+        int start_idx,
+        int min_stop_idx,
+        std::unordered_map<const ggml_tensor *, std::vector<float>> & grads,
+        const AmpBackwardHooks & hooks,
+        std::string * err_out) {
+    auto & imp = *this;
+    bool drop_recorded = false;
+    auto record_drop = [&](ggml_op op, const std::vector<float> & g_out, int64_t nel, const char * reason) {
+        if (drop_recorded) return;
+        drop_recorded = true;
+        double gn2 = 0.0;
+        for (float v : g_out) gn2 += (double) v * (double) v;
+        if (!std::isfinite(gn2) || gn2 > 0.0) {
+            ++imp.n_dropped_ops;
+            if (imp.warned_dropped_ops.insert((int) op).second) {
+                fprintf(stderr, "[amp-tape] WARNING: %s %s dropped non-zero backward gradient (nel=%lld, norm=%.3e)\n",
+                        reason, ggml_op_name(op), (long long) nel, std::sqrt(gn2));
+            }
+        }
+    };
+
+    std::vector<float> W_tmp, G_in_tmp;
+    for (int idx = start_idx; idx >= min_stop_idx; --idx) {
+        drop_recorded = false;
+        const auto & nd = imp.nodes[(size_t) idx];
+
+        // Side-effect KV-cache write ops: gradients accumulate on destination buffer (src[2] for SET_ROWS,
+        // src[1] or src[1]->view_src for CPY), NOT on nd.ptr! Handle before skipping empty grads[nd.ptr].
+        if (nd.op == GGML_OP_SET_ROWS && nd.src[0] && nd.src[1] && nd.src[2]) {
+            if (!nd.aux_i64.empty() && (size_t) idx < imp.used_mask.size()) imp.used_mask[(size_t) idx] |= Impl::CAP_NEED_AUX;
+            const ggml_tensor * b_src = nd.src[0];
+            const ggml_tensor * a_dst = nd.src[2];
+            // Unwrap contiguous reshape/view on a_dst if grads landed on underlying KV tensor
+            const ggml_tensor * a_base = a_dst;
+            size_t a_byte_off = 0;
+            while (a_base && a_base->view_src && grads.find(a_base) == grads.end()) {
+                a_byte_off += a_base->view_offs;
+                a_base = a_base->view_src;
+            }
+            auto agit = grads.find(a_base);
+            if (agit == grads.end() || agit->second.empty()) {
+                agit = grads.find(nd.ptr);
+                a_byte_off = 0;
+            }
+            if (agit != grads.end() && !agit->second.empty() && !nd.aux_i64.empty()) {
+                auto & ag = agit->second;
+                const int64_t row_w  = b_src->ne[0];
+                const int64_t n_rows = b_src->ne[1];
+                const int64_t b2     = b_src->ne[2];
+                const int64_t b3     = b_src->ne[3];
+                const int64_t c1     = std::max<int64_t>(1, nd.src[1]->ne[1]);
+                const int64_t c2     = std::max<int64_t>(1, nd.src[1]->ne[2]);
+                const int64_t a_rows = a_dst->ne[1];
+                const size_t  f_off  = a_byte_off / sizeof(float);
+                const int64_t b_nel  = row_w * n_rows * b2 * b3;
+                if (b_nel > 0 && row_w == a_dst->ne[0] && (int64_t) nd.aux_i64.size() >= n_rows) {
+                    std::vector<float> gb((size_t) b_nel, 0.0f);
+                    for (int64_t i3 = 0; i3 < b3; ++i3) {
+                        for (int64_t i2 = 0; i2 < b2; ++i2) {
+                            for (int64_t i1 = 0; i1 < n_rows; ++i1) {
+                                const size_t cidx = (size_t) (((i3 % c2) * c1 + (i2 % c1)) * n_rows + i1);
+                                if (cidx >= nd.aux_i64.size()) continue;
+                                const int64_t rdst = nd.aux_i64[cidx];
+                                if (rdst < 0 || rdst >= a_rows) continue;
+                                const size_t a_pos = f_off + (size_t) (((i3 * b2 + i2) * a_rows + rdst) * row_w);
+                                const size_t b_pos = (size_t) (((i3 * b2 + i2) * n_rows + i1) * row_w);
+                                if (a_pos + (size_t) row_w <= ag.size()) {
+                                    for (int64_t c = 0; c < row_w; ++c) {
+                                        gb[b_pos + (size_t) c] += ag[a_pos + (size_t) c];
+                                        ag[a_pos + (size_t) c]  = 0.0f; // Overwritten by SET_ROWS
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    accum_broadcast(grads, b_src, b_src->ne, gb.data(), b_src->ne, 1.0f);
+                }
+            }
+            grads.erase(nd.ptr);
+            continue;
+        }
+
+        if (nd.op == GGML_OP_CPY && nd.src[0] && nd.src[1]) {
+            const ggml_tensor * csrc = nd.src[0];
+            const ggml_tensor * cdst = nd.src[1];
+            const int64_t snel = csrc->ne[0] * csrc->ne[1] * csrc->ne[2] * csrc->ne[3];
+            // Check direct grad on nd.ptr or cdst first
+            auto git_p = grads.find(nd.ptr);
+            if (git_p != grads.end() && (int64_t) git_p->second.size() == snel) {
+                accum_broadcast(grads, csrc, csrc->ne, git_p->second.data(), csrc->ne, 1.0f);
+                grads.erase(git_p);
+            }
+            auto git_d = grads.find(cdst);
+            if (git_d != grads.end() && (int64_t) git_d->second.size() == snel) {
+                accum_broadcast(grads, csrc, csrc->ne, git_d->second.data(), csrc->ne, 1.0f);
+                grads.erase(git_d);
+            } else {
+                const ggml_tensor * cbase = cdst;
+                size_t base_view_off = 0;
+                while (cbase && cbase->view_src && grads.find(cbase) == grads.end()) {
+                    base_view_off += cbase->view_offs;
+                    cbase = cbase->view_src;
+                }
+                if (cbase && cbase != cdst && cbase->type == GGML_TYPE_F32) {
+                    auto git_b = grads.find(cbase);
+                    if (git_b != grads.end() && !git_b->second.empty() && snel > 0) {
+                        auto & bg = git_b->second;
+                        std::vector<float> gs((size_t) snel, 0.0f);
+                        size_t pos = 0;
+                        for (int64_t i3 = 0; i3 < cdst->ne[3]; ++i3)
+                            for (int64_t i2 = 0; i2 < cdst->ne[2]; ++i2)
+                                for (int64_t i1 = 0; i1 < cdst->ne[1]; ++i1)
+                                    for (int64_t i0 = 0; i0 < cdst->ne[0]; ++i0) {
+                                        const size_t boff = base_view_off + (size_t) i3 * cdst->nb[3] +
+                                                            (size_t) i2 * cdst->nb[2] + (size_t) i1 * cdst->nb[1] +
+                                                            (size_t) i0 * cdst->nb[0];
+                                        const size_t fi = boff / sizeof(float);
+                                        if (pos < gs.size() && fi < bg.size()) {
+                                            gs[pos] = bg[fi];
+                                            bg[fi]  = 0.0f;
+                                        }
+                                        ++pos;
+                                    }
+                        accum_broadcast(grads, csrc, csrc->ne, gs.data(), csrc->ne, 1.0f);
+                    }
+                }
+            }
+            continue;
+        }
+
+        auto git = grads.find(nd.ptr);
+        if (git == grads.end() || git->second.empty()) continue;
+
+        const std::vector<float> g_out = std::move(git->second);
+        grads.erase(git);
+
+        const int64_t nel = nd.ne[0] * nd.ne[1] * nd.ne[2] * nd.ne[3];
+        if ((int64_t) g_out.size() != nel) {
+            record_drop(nd.op, g_out, nel, "gradient size mismatch in");
+            if (imp.strict_unhandled) return false;
+            continue;
+        }
+
+        bool op_handled = false;
+        switch (nd.op) {
+            case GGML_OP_ADD: {
+                if (nd.src[0]) accum_broadcast(grads, nd.src[0], nd.src[0]->ne, g_out.data(), nd.ne, +1.0f, imp.n_threads);
+                if (nd.src[1]) accum_broadcast(grads, nd.src[1], nd.src[1]->ne, g_out.data(), nd.ne, +1.0f, imp.n_threads);
+                op_handled = (nd.src[0] != nullptr);
+                break;
+            }
+            case GGML_OP_SUB: {
+                if (nd.src[0]) accum_broadcast(grads, nd.src[0], nd.src[0]->ne, g_out.data(), nd.ne, +1.0f, imp.n_threads);
+                if (nd.src[1]) accum_broadcast(grads, nd.src[1], nd.src[1]->ne, g_out.data(), nd.ne, -1.0f, imp.n_threads);
+                op_handled = (nd.src[0] != nullptr);
+                break;
+            }
+            case GGML_OP_SCALE: {
+                float s = 1.0f;
+                std::memcpy(&s, &nd.op_params[0], sizeof(float));
+                if (nd.src[0]) {
+                    accum_broadcast(grads, nd.src[0], nd.src[0]->ne, g_out.data(), nd.ne, s, imp.n_threads);
+                    op_handled = true;
+                }
+                break;
+            }
+            case GGML_OP_MUL: {
+                int64_t n0[4] = {}, n1[4] = {};
+                const auto * v0 = imp.get_val(nd.src[0], n0);
+                const auto * v1 = imp.get_val(nd.src[1], n1);
+                const int64_t s0 = nd.ne[0], s1 = nd.ne[1], s2 = nd.ne[2], s3 = nd.ne[3];
+                const int64_t n_rows = (s0 > 0) ? (nel / s0) : 0;
+                const bool s0_eq = (n0[0] == s0 && n0[1] == s1 && n0[2] == s2 && n0[3] == s3);
+                const bool s1_eq = (n1[0] == s0 && n1[1] == s1 && n1[2] == s2 && n1[3] == s3);
+                const bool s0_1d = (n0[0] == s0 && n0[1] == 1 && n0[2] == 1 && n0[3] == 1);
+                const bool s1_1d = (n1[0] == s0 && n1[1] == 1 && n1[2] == 1 && n1[3] == 1);
+
+                // Fast path A: [s0, rows] * 1D [s0] (every RMSNorm / LayerNorm weight multiply!)
+                if (nd.src[0] && nd.src[1] && v0 && v1 && s0_eq && s1_1d) {
+                    const ggml_tensor * w1 = unwrap_weight_tensor(nd.src[1]);
+                    const bool is_norm_w1 = (hooks.on_norm_weight && w1 && imp.is_model_weight(w1) && w1->ne[1] == 1 && w1->ne[2] == 1 && w1->ne[0] == s0);
+                    std::vector<float> g0((size_t) nel);
+                    std::vector<float> gw((size_t) s0, 0.0f);
+                    const float * x0p = v0->data();
+                    const float * w1p = v1->data();
+                    const float * gop = g_out.data();
+                    bool gpu_ok = false;
+#ifdef GGML_USE_CUDA
+                    if (imp.use_cuda && nel >= 262144LL) {
+                        gpu_ok = amp_yaqa_cuda_mul_1d_bwd(x0p, w1p, gop, n_rows, s0, g0.data(), gw.data());
+                    }
+#endif
+                    if (!gpu_ok) {
+                        const int use_t = (imp.n_threads > 1 && nel >= 262144LL) ? std::min<int>(imp.n_threads, (int) std::max<int64_t>(1, n_rows / 16)) : 1;
+                        if (use_t <= 1) {
+                            for (int64_t r = 0; r < n_rows; ++r) {
+                                const size_t base = (size_t) r * (size_t) s0;
+                                for (int64_t c = 0; c < s0; ++c) {
+                                    const float go = gop[base + (size_t) c];
+                                    g0[base + (size_t) c] = go * w1p[c];
+                                    gw[(size_t) c] += go * x0p[base + (size_t) c];
+                                }
+                            }
+                        } else {
+                            std::vector<std::vector<float>> gw_part((size_t) use_t, std::vector<float>((size_t) s0, 0.0f));
+                            std::vector<std::thread> workers;
+                            workers.reserve((size_t) use_t);
+                            for (int tid = 0; tid < use_t; ++tid) {
+                                const int64_t r0 = (n_rows * tid) / use_t;
+                                const int64_t r1 = (n_rows * (tid + 1)) / use_t;
+                                workers.emplace_back([&, tid, r0, r1]() {
+                                    float * l_gw = gw_part[(size_t) tid].data();
+                                    float * d_g0 = g0.data();
+                                    for (int64_t r = r0; r < r1; ++r) {
+                                        const size_t base = (size_t) r * (size_t) s0;
+                                        for (int64_t c = 0; c < s0; ++c) {
+                                            const float go = gop[base + (size_t) c];
+                                            d_g0[base + (size_t) c] = go * w1p[c];
+                                            l_gw[c] += go * x0p[base + (size_t) c];
+                                        }
+                                    }
+                                });
+                            }
+                            for (auto & th : workers) th.join();
+                            for (int tid = 0; tid < use_t; ++tid) {
+                                const float * l_gw = gw_part[(size_t) tid].data();
+                                for (int64_t c = 0; c < s0; ++c) gw[(size_t) c] += l_gw[c];
+                            }
+                        }
+                    }
+                    accum_move_or_add(grads, nd.src[0], nd.src[0]->ne, std::move(g0), imp.n_threads);
+                    if (is_norm_w1) {
+                        const std::string wn = GraphInspector::canonical_tensor_name(w1->name);
+                        hooks.on_norm_weight(wn, w1, gw.data(), w1->ne[0]);
+                    } else {
+                        accum_broadcast(grads, nd.src[1], nd.src[1]->ne, gw.data(), n1, 1.0f, imp.n_threads);
+                    }
+                    op_handled = true;
+                    break;
+                }
+                // Fast path B: identical shapes (e.g. SwiGLU gate * up)
+                if (nd.src[0] && nd.src[1] && v0 && v1 && s0_eq && s1_eq) {
+                    std::vector<float> g0((size_t) nel), g1((size_t) nel);
+                    const float * p0 = v0->data(), * p1 = v1->data(), * gop = g_out.data();
+                    bool gpu_ok = false;
+#ifdef GGML_USE_CUDA
+                    if (imp.use_cuda && nel >= 262144LL) {
+                        gpu_ok = amp_yaqa_cuda_mul_eq_bwd(p0, p1, gop, nel, g0.data(), g1.data());
+                    }
+#endif
+                    if (!gpu_ok) {
+                        parallel_for_range(imp.n_threads, nel, 262144LL, [&](int64_t i0, int64_t i1) {
+                            float * d0 = g0.data(), * d1 = g1.data();
+                            for (int64_t i = i0; i < i1; ++i) {
+                                const float go = gop[i];
+                                d0[i] = go * p1[i];
+                                d1[i] = go * p0[i];
+                            }
+                        });
+                    }
+                    accum_move_or_add(grads, nd.src[0], nd.src[0]->ne, std::move(g0), imp.n_threads);
+                    accum_move_or_add(grads, nd.src[1], nd.src[1]->ne, std::move(g1), imp.n_threads);
+                    op_handled = true;
+                    break;
+                }
+                // General fallback (arbitrary broadcast)
+                bool did0 = (!nd.src[0]), did1 = (!nd.src[1]);
+                if (nd.src[0] && v1) {
+                    std::vector<float> g0((size_t) nel);
+                    if (s1_eq) {
+                        const float * p1 = v1->data(), * gop = g_out.data();
+                        parallel_for_range(imp.n_threads, nel, 262144LL, [&](int64_t i0, int64_t i1) {
+                            float * d0 = g0.data();
+                            for (int64_t i = i0; i < i1; ++i) d0[i] = gop[i] * p1[i];
+                        });
+                    } else if (s1_1d) {
+                        const float * p1 = v1->data(), * gop = g_out.data();
+                        parallel_for_range(imp.n_threads, n_rows, 512LL, [&](int64_t r0, int64_t r1) {
+                            float * d0 = g0.data();
+                            for (int64_t r = r0; r < r1; ++r) {
+                                const size_t base = (size_t) r * (size_t) s0;
+                                for (int64_t c = 0; c < s0; ++c) d0[base + (size_t) c] = gop[base + (size_t) c] * p1[c];
+                            }
+                        });
+                    } else {
+                        for (int64_t i3 = 0; i3 < s3; ++i3)
+                            for (int64_t i2 = 0; i2 < s2; ++i2)
+                                for (int64_t i1 = 0; i1 < s1; ++i1)
+                                    for (int64_t i0 = 0; i0 < s0; ++i0) {
+                                        const size_t p = (size_t) (((i3 * s2 + i2) * s1 + i1) * s0 + i0);
+                                        g0[p] = g_out[p] * eval_broadcast_val(*v1, n1, i0, i1, i2, i3);
+                                    }
+                    }
+                    const ggml_tensor * w0 = unwrap_weight_tensor(nd.src[0]);
+                    if (hooks.on_norm_weight && w0 && imp.is_model_weight(w0) && w0->ne[1] == 1 && w0->ne[2] == 1) {
+                        std::unordered_map<const ggml_tensor *, std::vector<float>> tmp_g;
+                        accum_broadcast(tmp_g, w0, w0->ne, g0.data(), nd.ne, 1.0f);
+                        const std::string wn = GraphInspector::canonical_tensor_name(w0->name);
+                        hooks.on_norm_weight(wn, w0, tmp_g[w0].data(), w0->ne[0]);
+                    } else if (s0_eq) {
+                        accum_move_or_add(grads, nd.src[0], nd.src[0]->ne, std::move(g0), imp.n_threads);
+                    } else {
+                        accum_broadcast(grads, nd.src[0], nd.src[0]->ne, g0.data(), nd.ne, 1.0f, imp.n_threads);
+                    }
+                    did0 = true;
+                }
+                if (nd.src[1] && v0) {
+                    std::vector<float> g1((size_t) nel);
+                    if (s0_eq) {
+                        const float * p0 = v0->data(), * gop = g_out.data();
+                        parallel_for_range(imp.n_threads, nel, 262144LL, [&](int64_t i0, int64_t i1) {
+                            float * d1 = g1.data();
+                            for (int64_t i = i0; i < i1; ++i) d1[i] = gop[i] * p0[i];
+                        });
+                    } else if (s0_1d) {
+                        const float * p0 = v0->data(), * gop = g_out.data();
+                        parallel_for_range(imp.n_threads, n_rows, 512LL, [&](int64_t r0, int64_t r1) {
+                            float * d1 = g1.data();
+                            for (int64_t r = r0; r < r1; ++r) {
+                                const size_t base = (size_t) r * (size_t) s0;
+                                for (int64_t c = 0; c < s0; ++c) d1[base + (size_t) c] = gop[base + (size_t) c] * p0[c];
+                            }
+                        });
+                    } else {
+                        for (int64_t i3 = 0; i3 < s3; ++i3)
+                            for (int64_t i2 = 0; i2 < s2; ++i2)
+                                for (int64_t i1 = 0; i1 < s1; ++i1)
+                                    for (int64_t i0 = 0; i0 < s0; ++i0) {
+                                        const size_t p = (size_t) (((i3 * s2 + i2) * s1 + i1) * s0 + i0);
+                                        g1[p] = g_out[p] * eval_broadcast_val(*v0, n0, i0, i1, i2, i3);
+                                    }
+                    }
+                    const ggml_tensor * w1 = unwrap_weight_tensor(nd.src[1]);
+                    if (hooks.on_norm_weight && w1 && imp.is_model_weight(w1) && w1->ne[1] == 1 && w1->ne[2] == 1) {
+                        std::unordered_map<const ggml_tensor *, std::vector<float>> tmp_g;
+                        accum_broadcast(tmp_g, w1, w1->ne, g1.data(), nd.ne, 1.0f);
+                        const std::string wn = GraphInspector::canonical_tensor_name(w1->name);
+                        hooks.on_norm_weight(wn, w1, tmp_g[w1].data(), w1->ne[0]);
+                    } else if (s1_eq) {
+                        accum_move_or_add(grads, nd.src[1], nd.src[1]->ne, std::move(g1), imp.n_threads);
+                    } else {
+                        accum_broadcast(grads, nd.src[1], nd.src[1]->ne, g1.data(), nd.ne, 1.0f, imp.n_threads);
+                    }
+                    did1 = true;
+                }
+                op_handled = did0 && did1;
+                break;
+            }
+            case GGML_OP_DIV: {
+                int64_t n0[4] = {}, n1[4] = {};
+                const auto * v0 = imp.get_val(nd.src[0], n0);
+                const auto * v1 = imp.get_val(nd.src[1], n1);
+                if (nd.src[0] && nd.src[1] && v0 && v1) {
+                    const int64_t s0 = nd.ne[0], s1 = nd.ne[1], s2 = nd.ne[2], s3 = nd.ne[3];
+                    std::vector<float> g0((size_t) nel), g1((size_t) nel);
+                    for (int64_t i3 = 0; i3 < s3; ++i3)
+                        for (int64_t i2 = 0; i2 < s2; ++i2)
+                            for (int64_t i1 = 0; i1 < s1; ++i1)
+                                for (int64_t i0 = 0; i0 < s0; ++i0) {
+                                    const size_t p = (size_t) (((i3 * s2 + i2) * s1 + i1) * s0 + i0);
+                                    const double a = (double) eval_broadcast_val(*v0, n0, i0, i1, i2, i3);
+                                    const double b = (double) eval_broadcast_val(*v1, n1, i0, i1, i2, i3);
+                                    const double inv_b = (b != 0.0 && std::isfinite(b)) ? (1.0 / b) : 0.0;
+                                    const double go = (double) g_out[p];
+                                    g0[p] = (float) (go * inv_b);
+                                    g1[p] = (float) (-go * a * inv_b * inv_b);
+                                }
+                    accum_broadcast(grads, nd.src[0], nd.src[0]->ne, g0.data(), nd.ne, 1.0f, imp.n_threads);
+                    accum_broadcast(grads, nd.src[1], nd.src[1]->ne, g1.data(), nd.ne, 1.0f, imp.n_threads);
+                    op_handled = true;
+                }
+                break;
+            }
+            case GGML_OP_RMS_NORM: {
+                int64_t xn[4] = {};
+                const auto * xv = imp.get_val(nd.src[0], xn);
+                if (nd.src[0] && xv && (int64_t) xv->size() == nel) {
+                    float eps = 1e-6f;
+                    std::memcpy(&eps, &nd.op_params[0], sizeof(float));
+                    const int64_t K = nd.ne[0];
+                    const int64_t n_rows = nel / K;
+                    std::vector<float> gx((size_t) nel);
+                    bool gpu_ok = false;
+#ifdef GGML_USE_CUDA
+                    if (imp.use_cuda && nel >= 262144LL) {
+                        gpu_ok = amp_yaqa_cuda_rms_norm_bwd(xv->data(), g_out.data(), n_rows, K, eps, gx.data());
+                    }
+#endif
+                    if (!gpu_ok) {
+                        parallel_for_range(imp.n_threads, n_rows, (nel >= 262144LL ? 64LL : n_rows + 1), [&](int64_t r0, int64_t r1) {
+                            for (int64_t r = r0; r < r1; ++r) {
+                                const float * xr = xv->data() + (size_t) r * (size_t) K;
+                                const float * gr = g_out.data() + (size_t) r * (size_t) K;
+                                float *       dx = gx.data() + (size_t) r * (size_t) K;
+                                double s2 = 0.0, dot = 0.0;
+                                for (int64_t c = 0; c < K; ++c) {
+                                    s2  += (double) xr[c] * (double) xr[c];
+                                    dot += (double) gr[c] * (double) xr[c];
+                                }
+                                const double inv_rms = 1.0 / std::sqrt(s2 / (double) K + (double) eps);
+                                const double coef    = (inv_rms * inv_rms * inv_rms) * dot / (double) K;
+                                for (int64_t c = 0; c < K; ++c) {
+                                    dx[c] = (float) (inv_rms * (double) gr[c] - coef * (double) xr[c]);
+                                }
+                            }
+                        });
+                    }
+                    accum_move_or_add(grads, nd.src[0], nd.src[0]->ne, std::move(gx), imp.n_threads);
+                    op_handled = true;
+                }
+                break;
+            }
+            case GGML_OP_UNARY: {
+                const auto uop = (ggml_unary_op) nd.op_params[0];
+                if (uop == GGML_UNARY_OP_NEG && nd.src[0]) {
+                    accum_broadcast(grads, nd.src[0], nd.src[0]->ne, g_out.data(), nd.ne, -1.0f, imp.n_threads);
+                    op_handled = true;
+                    break;
+                }
+                if (uop == GGML_UNARY_OP_SGN || uop == GGML_UNARY_OP_STEP ||
+                    uop == GGML_UNARY_OP_FLOOR || uop == GGML_UNARY_OP_CEIL ||
+                    uop == GGML_UNARY_OP_ROUND || uop == GGML_UNARY_OP_TRUNC) {
+                    // Piecewise-constant operations have zero derivative almost everywhere.
+                    op_handled = (nd.src[0] != nullptr);
+                    break;
+                }
+                int64_t xn[4] = {};
+                const auto * xv = imp.get_val(nd.src[0], xn);
+                const bool known_uop = (
+                    uop == GGML_UNARY_OP_SILU || uop == GGML_UNARY_OP_GELU ||
+                    uop == GGML_UNARY_OP_GELU_ERF || uop == GGML_UNARY_OP_GELU_QUICK ||
+                    uop == GGML_UNARY_OP_SIGMOID || uop == GGML_UNARY_OP_TANH ||
+                    uop == GGML_UNARY_OP_RELU || uop == GGML_UNARY_OP_ELU ||
+                    uop == GGML_UNARY_OP_ABS || uop == GGML_UNARY_OP_EXP ||
+                    uop == GGML_UNARY_OP_EXPM1 || uop == GGML_UNARY_OP_SOFTPLUS ||
+                    uop == GGML_UNARY_OP_HARDSIGMOID || uop == GGML_UNARY_OP_HARDSWISH);
+                if (known_uop && nd.src[0] && xv && (int64_t) xv->size() == nel) {
+                    std::vector<float> gx((size_t) nel);
+                    parallel_for_range(imp.n_threads, nel, 262144LL, [&](int64_t i0, int64_t i1) {
+                        const float * xp = xv->data(), * gop = g_out.data();
+                        float * dp = gx.data();
+                        for (int64_t i = i0; i < i1; ++i) {
+                            const float x = xp[i];
+                            float d = 0.0f;
+                            if (uop == GGML_UNARY_OP_SILU)          d = silu_deriv_f(x);
+                            else if (uop == GGML_UNARY_OP_GELU)     d = gelu_deriv_f(x);
+                            else if (uop == GGML_UNARY_OP_GELU_ERF) {
+                                constexpr float inv_sqrt2 = 0.70710678118654752440f;
+                                constexpr float inv_sqrt2pi = 0.39894228040143267794f;
+                                d = 0.5f * (1.0f + std::erf(x * inv_sqrt2)) + x * inv_sqrt2pi * std::exp(-0.5f * x * x);
+                            } else if (uop == GGML_UNARY_OP_GELU_QUICK) {
+                                const float s = 1.0f / (1.0f + std::exp(-std::clamp(1.702f * x, -40.0f, 40.0f)));
+                                d = s * (1.0f + 1.702f * x * (1.0f - s));
+                            } else if (uop == GGML_UNARY_OP_SIGMOID) {
+                                const float s = 1.0f / (1.0f + std::exp(-std::clamp(x, -40.0f, 40.0f)));
+                                d = s * (1.0f - s);
+                            } else if (uop == GGML_UNARY_OP_TANH) {
+                                const float t = std::tanh(x);
+                                d = 1.0f - t * t;
+                            } else if (uop == GGML_UNARY_OP_RELU) {
+                                d = (x > 0.0f) ? 1.0f : 0.0f;
+                            } else if (uop == GGML_UNARY_OP_ELU) {
+                                d = (x > 0.0f) ? 1.0f : std::exp(std::clamp(x, -40.0f, 20.0f));
+                            } else if (uop == GGML_UNARY_OP_ABS) {
+                                d = (x > 0.0f) ? 1.0f : ((x < 0.0f) ? -1.0f : 0.0f);
+                            } else if (uop == GGML_UNARY_OP_EXP || uop == GGML_UNARY_OP_EXPM1) {
+                                d = std::exp(std::clamp(x, -40.0f, 20.0f));
+                            } else if (uop == GGML_UNARY_OP_SOFTPLUS) {
+                                d = (x > 20.0f) ? 1.0f : (1.0f / (1.0f + std::exp(-std::clamp(x, -40.0f, 40.0f))));
+                            } else if (uop == GGML_UNARY_OP_HARDSIGMOID) {
+                                d = (x > -3.0f && x < 3.0f) ? (1.0f / 6.0f) : 0.0f;
+                            } else if (uop == GGML_UNARY_OP_HARDSWISH) {
+                                d = (x <= -3.0f) ? 0.0f : ((x >= 3.0f) ? 1.0f : ((2.0f * x + 3.0f) / 6.0f));
+                            }
+                            dp[i] = gop[i] * d;
+                        }
+                    });
+                    accum_move_or_add(grads, nd.src[0], nd.src[0]->ne, std::move(gx), imp.n_threads);
+                    op_handled = true;
+                }
+                break;
+            }
+            case GGML_OP_CLAMP: {
+                int64_t xn[4] = {};
+                const auto * xv = imp.get_val(nd.src[0], xn);
+                if (nd.src[0] && xv && (int64_t) xv->size() == nel) {
+                    float cmin = 0.0f, cmax = 0.0f;
+                    std::memcpy(&cmin, &nd.op_params[0], sizeof(float));
+                    std::memcpy(&cmax, &nd.op_params[1], sizeof(float));
+                    std::vector<float> gx((size_t) nel);
+                    parallel_for_range(imp.n_threads, nel, 262144LL, [&](int64_t i0, int64_t i1) {
+                        for (int64_t i = i0; i < i1; ++i) {
+                            const float x = (*xv)[(size_t) i];
+                            gx[(size_t) i] = (x > cmin && x < cmax) ? g_out[(size_t) i] : 0.0f;
+                        }
+                    });
+                    accum_move_or_add(grads, nd.src[0], nd.src[0]->ne, std::move(gx), imp.n_threads);
+                    op_handled = true;
+                }
+                break;
+            }
+            case GGML_OP_SQR: {
+                int64_t xn[4] = {};
+                const auto * xv = imp.get_val(nd.src[0], xn);
+                if (nd.src[0] && xv && (int64_t) xv->size() == nel) {
+                    std::vector<float> gx((size_t) nel);
+                    parallel_for_range(imp.n_threads, nel, 262144LL, [&](int64_t i0, int64_t i1) {
+                        for (int64_t i = i0; i < i1; ++i) gx[(size_t) i] = g_out[(size_t) i] * 2.0f * (*xv)[(size_t) i];
+                    });
+                    accum_move_or_add(grads, nd.src[0], nd.src[0]->ne, std::move(gx), imp.n_threads);
+                    op_handled = true;
+                }
+                break;
+            }
+            case GGML_OP_SQRT: {
+                int64_t xn[4] = {};
+                const auto * xv = imp.get_val(nd.src[0], xn);
+                if (nd.src[0] && xv && (int64_t) xv->size() == nel) {
+                    std::vector<float> gx((size_t) nel);
+                    parallel_for_range(imp.n_threads, nel, 262144LL, [&](int64_t i0, int64_t i1) {
+                        for (int64_t i = i0; i < i1; ++i) {
+                            const float x = (*xv)[(size_t) i];
+                            gx[(size_t) i] = (x > 0.0f) ? (g_out[(size_t) i] * (0.5f / std::sqrt(x))) : 0.0f;
+                        }
+                    });
+                    accum_move_or_add(grads, nd.src[0], nd.src[0]->ne, std::move(gx), imp.n_threads);
+                    op_handled = true;
+                }
+                break;
+            }
+            case GGML_OP_SUM_ROWS:
+            case GGML_OP_MEAN: {
+                if (nd.src[0] && nd.ne[0] == 1 &&
+                    nd.ne[1] == nd.src[0]->ne[1] && nd.ne[2] == nd.src[0]->ne[2] && nd.ne[3] == nd.src[0]->ne[3]) {
+                    const int64_t K = nd.src[0]->ne[0];
+                    const int64_t nr = nel;
+                    if (K > 0 && nr > 0) {
+                        const float factor = (nd.op == GGML_OP_MEAN) ? (1.0f / (float) K) : 1.0f;
+                        std::vector<float> gx((size_t) nr * (size_t) K);
+                        parallel_for_range(imp.n_threads, nr, 512LL, [&](int64_t r0, int64_t r1) {
+                            for (int64_t r = r0; r < r1; ++r) {
+                                const float v = g_out[(size_t) r] * factor;
+                                float * dst = gx.data() + (size_t) r * (size_t) K;
+                                for (int64_t c = 0; c < K; ++c) dst[c] = v;
+                            }
+                        });
+                        accum_move_or_add(grads, nd.src[0], nd.src[0]->ne, std::move(gx), imp.n_threads);
+                        op_handled = true;
+                    }
+                }
+                break;
+            }
+            case GGML_OP_GLU: {
+                const auto gop = (ggml_glu_op) nd.op_params[0];
+                const bool swapped = (nd.op_params[1] != 0);
+                float glu_alpha = 1.702f, glu_limit = 0.0f;
+                std::memcpy(&glu_alpha, &nd.op_params[2], sizeof(float));
+                std::memcpy(&glu_limit, &nd.op_params[3], sizeof(float));
+                auto eval_glu_deriv = [&](float a, float b, float go, float & dgp, float & dup) {
+                    if (gop == GGML_GLU_OP_SWIGLU_CLAMP) {
+                        const float ga = std::min(a, glu_limit);
+                        const float ub = std::clamp(b, -glu_limit, glu_limit);
+                        const float fa = silu_f(ga);
+                        const float dfa = (a < glu_limit) ? silu_deriv_f(ga) : 0.0f;
+                        dup = (b > -glu_limit && b < glu_limit) ? (go * fa) : 0.0f;
+                        dgp = go * ub * dfa;
+                    } else if (gop == GGML_GLU_OP_SWIGLU_OAI) {
+                        const float ga = std::min(a, glu_limit);
+                        const float ub = std::clamp(b, -glu_limit, glu_limit);
+                        const float ac = std::clamp(glu_alpha * ga, -40.0f, 40.0f);
+                        const float s  = 1.0f / (1.0f + std::exp(-ac));
+                        const float fa = ga * s;
+                        const float dfa = (a < glu_limit) ? (s * (1.0f + glu_alpha * ga * (1.0f - s))) : 0.0f;
+                        dup = (b > -glu_limit && b < glu_limit) ? (go * fa) : 0.0f;
+                        dgp = go * (ub + 1.0f) * dfa;
+                    } else if (gop == GGML_GLU_OP_GEGLU) {
+                        dup = go * gelu_f(a);
+                        dgp = go * b * gelu_deriv_f(a);
+                    } else if (gop == GGML_GLU_OP_GEGLU_ERF) {
+                        constexpr float inv_sqrt2 = 0.70710678118654752440f;
+                        constexpr float inv_sqrt2pi = 0.39894228040143267794f;
+                        const float erf_v = std::erf(a * inv_sqrt2);
+                        const float fa = 0.5f * a * (1.0f + erf_v);
+                        const float dfa = 0.5f * (1.0f + erf_v) + a * inv_sqrt2pi * std::exp(-0.5f * a * a);
+                        dup = go * fa;
+                        dgp = go * b * dfa;
+                    } else if (gop == GGML_GLU_OP_GEGLU_QUICK) {
+                        const float s = 1.0f / (1.0f + std::exp(-std::clamp(1.702f * a, -40.0f, 40.0f)));
+                        dup = go * (a * s);
+                        dgp = go * b * (s * (1.0f + 1.702f * a * (1.0f - s)));
+                    } else if (gop == GGML_GLU_OP_REGLU) {
+                        dup = go * std::max(0.0f, a);
+                        dgp = go * b * ((a > 0.0f) ? 1.0f : 0.0f);
+                    } else {
+                        dup = go * silu_f(a);
+                        dgp = go * b * silu_deriv_f(a);
+                    }
+                };
+                if (nd.src[0] && nd.src[1]) {
+                    const ggml_tensor * g_t = swapped ? nd.src[1] : nd.src[0];
+                    const ggml_tensor * u_t = swapped ? nd.src[0] : nd.src[1];
+                    int64_t gn[4] = {}, un[4] = {};
+                    const auto * gv = imp.get_val(g_t, gn);
+                    const auto * uv = imp.get_val(u_t, un);
+                    if (gv && uv && (int64_t) gv->size() == nel && (int64_t) uv->size() == nel) {
+                        std::vector<float> gg((size_t) nel), gu((size_t) nel);
+                        bool gpu_ok = false;
+#ifdef GGML_USE_CUDA
+                        if (imp.use_cuda && nel >= 262144LL) {
+                            gpu_ok = amp_yaqa_cuda_glu_split_bwd(gv->data(), uv->data(), g_out.data(), nel, (int) gop, gg.data(), gu.data(), glu_alpha, glu_limit);
+                        }
+#endif
+                        if (!gpu_ok) {
+                            parallel_for_range(imp.n_threads, nel, 262144LL, [&](int64_t i0, int64_t i1) {
+                                const float * gvp = gv->data(), * uvp = uv->data(), * gop_d = g_out.data();
+                                float * dgp = gg.data(), * dup = gu.data();
+                                for (int64_t i = i0; i < i1; ++i) {
+                                    eval_glu_deriv(gvp[i], uvp[i], gop_d[i], dgp[i], dup[i]);
+                                }
+                            });
+                        }
+                        accum_move_or_add(grads, g_t, g_t->ne, std::move(gg), imp.n_threads);
+                        accum_move_or_add(grads, u_t, u_t->ne, std::move(gu), imp.n_threads);
+                        op_handled = true;
+                    }
+                } else if (nd.src[0] && !nd.src[1]) {
+                    int64_t xn[4] = {};
+                    const auto * xv = imp.get_val(nd.src[0], xn);
+                    const int64_t H = nd.ne[0];
+                    const int64_t n_rows = (H > 0) ? (nel / H) : 0;
+                    if (xv && xn[0] == 2 * H && (int64_t) xv->size() == 2 * nel) {
+                        std::vector<float> gx((size_t) (2 * nel), 0.0f);
+                        parallel_for_range(imp.n_threads, n_rows, (nel >= 262144LL ? 64LL : n_rows + 1), [&](int64_t r0, int64_t r1) {
+                            for (int64_t r = r0; r < r1; ++r) {
+                                const float * xr  = xv->data() + (size_t) r * (size_t) (2 * H);
+                                const float * gor = g_out.data() + (size_t) r * (size_t) H;
+                                float *       gxr = gx.data() + (size_t) r * (size_t) (2 * H);
+                                const float * ga = swapped ? (xr + H) : xr;
+                                const float * ub = swapped ? xr : (xr + H);
+                                float *       dg = swapped ? (gxr + H) : gxr;
+                                float *       du = swapped ? gxr : (gxr + H);
+                                for (int64_t c = 0; c < H; ++c) {
+                                    eval_glu_deriv(ga[c], ub[c], gor[c], dg[c], du[c]);
+                                }
+                            }
+                        });
+                        accum_move_or_add(grads, nd.src[0], nd.src[0]->ne, std::move(gx), imp.n_threads);
+                        op_handled = true;
+                    }
+                }
+                break;
+            }
+            case GGML_OP_MUL_MAT: {
+                const ggml_tensor * w = unwrap_weight_tensor(nd.src[0]);
+                const ggml_tensor * x = nd.src[1];
+                if (w && x && imp.is_model_weight(w) && w->ne[2] == 1 && w->ne[3] == 1 &&
+                    nd.src[0]->ne[0] == w->ne[0] && nd.src[0]->ne[1] == w->ne[1]) {
+                    const int64_t K = w->ne[0];
+                    const int64_t M = w->ne[1];
+                    const int64_t T = nd.ne[1] * nd.ne[2] * nd.ne[3];
+                    if (nd.ne[0] == M && T > 0 && K > 0 && K == x->ne[0] &&
+                        T == (x->ne[1] * x->ne[2] * x->ne[3])) {
+                        const std::string wn = GraphInspector::canonical_tensor_name(w->name);
+                        const bool want_lin_y = hooks.on_linear && (!imp.need_linear_y_fn || imp.need_linear_y_fn(wn, w));
+                        if (want_lin_y && (size_t) idx < imp.used_mask.size()) imp.used_mask[(size_t) idx] |= Impl::CAP_NEED_VAL;
+                        if (want_lin_y) {
+                            const float * x_ptr = nullptr;
+                            if (!imp.need_linear_y_fn) {
+                                int64_t xn[4] = {};
+                                const auto * xv = imp.get_val(x, xn);
+                                if (xv && (int64_t) xv->size() == T * K) x_ptr = xv->data();
+                                if (!x_ptr) {
+                                    record_drop(nd.op, g_out, nel, "missing activation x for on_linear in");
+                                    if (imp.strict_unhandled) {
+                                        if (err_out) *err_out = "missing input activation X for " + wn;
+                                        return false;
+                                    }
+                                }
+                            } else {
+                                if (!nd.has_val || (int64_t) nd.val_f32.size() != T * M) {
+                                    record_drop(nd.op, g_out, nel, "missing requested forward Y activation in");
+                                    if (err_out) *err_out = "missing requested forward Y activation for " + wn;
+                                    return false;
+                                }
+                            }
+                            if (imp.need_linear_y_fn || x_ptr != nullptr) {
+                                const auto ht0 = std::chrono::steady_clock::now();
+                                hooks.on_linear(wn, w, x_ptr, nd.has_val ? nd.val_f32.data() : nullptr, g_out.data(), T, M, K);
+                                imp.ms_hooks += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - ht0).count();
+                            }
+                        }
+
+                        G_in_tmp.assign((size_t) T * (size_t) K, 0.0f);
+                        bool mm_done = false;
+                        ggml_backend_buffer_t w_buf = tensor_backing_buffer(w);
+#ifdef GGML_USE_CUDA
+                        if (imp.use_cuda && (int64_t) T * M * K >= 65536LL) {
+                            const auto gt0 = std::chrono::steady_clock::now();
+                            if (w->data && w_buf &&
+                                (w->type == GGML_TYPE_Q8_0 || w->type == GGML_TYPE_F16 ||
+                                 w->type == GGML_TYPE_BF16 || w->type == GGML_TYPE_F32 ||
+                                 ai4_v3_is_slab16_decode_type(w->type))) {
+                                mm_done = amp_yaqa_cuda_direct_mul_mat_bwd(
+                                    (int) w->type, w->data, g_out.data(), T, M, K, G_in_tmp.data());
+                                if (mm_done) ++imp.gpu_direct_hits;
+                            }
+                            if (!mm_done && imp.row_mul_fn && ai4_v3_is_slab16_decode_type(w->type)) {
+                                const float * rmul = imp.row_mul_fn(wn, M);
+                                if (amp_yaqa_cuda_wcache_has(w)) {
+                                    mm_done = amp_yaqa_cuda_wcache_mul_mat_bwd(
+                                        w, g_out.data(), rmul, T, M, K, G_in_tmp.data());
+                                    if (mm_done) ++imp.gpu_wcache_hits;
+                                }
+                            }
+                            if (mm_done) {
+                                imp.ms_mulmat_gemm += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - gt0).count();
+                            }
+                        }
+#endif
+                        if (!mm_done) {
+                            const auto dt0 = std::chrono::steady_clock::now();
+                            const bool deq_ok = dequantize_weight_rows_f32(w, 0, M, 0, W_tmp, imp.n_threads);
+                            imp.ms_mulmat_deq += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - dt0).count();
+                            if (deq_ok) {
+                                const auto gt0 = std::chrono::steady_clock::now();
+                                bool gpu_ok = false;
+#ifdef GGML_USE_CUDA
+                                if (imp.use_cuda && (int64_t) T * M * K >= 65536LL) {
+                                    if (imp.row_mul_fn && ai4_v3_is_slab16_decode_type(w->type) && imp.seq_call_count == 1) {
+                                        (void) amp_yaqa_cuda_wcache_put_f32_as_fp16(w, W_tmp.data(), M, K);
+                                    }
+                                    gpu_ok = amp_yaqa_cuda_gemm_nn(g_out.data(), T, M, W_tmp.data(), K, G_in_tmp.data(), false);
+                                }
+#endif
+                                if (!gpu_ok) {
+                                    matmul_cpu_nn(g_out.data(), T, M, W_tmp.data(), K, G_in_tmp.data(), false, imp.n_threads);
+                                }
+                                imp.ms_mulmat_gemm += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - gt0).count();
+                                mm_done = true;
+                            }
+                        }
+                        if (mm_done) {
+                            accum_broadcast(grads, x, x->ne, G_in_tmp.data(), x->ne, 1.0f, imp.n_threads);
+                            op_handled = true;
+                        }
+                    }
+                } else if (nd.src[0] && nd.src[1]) {
+                    // General activation x activation (or 3D/4D batched weight/head matmul) VJP:
+                    // dst[i, j, b2, b3] = sum_k A[k, i, b2/r2, b3/r3] * B[k, j, b2, b3]
+                    const ggml_tensor * a = nd.src[0];
+                    const ggml_tensor * b = nd.src[1];
+                    int64_t an[4] = {}, bn[4] = {};
+                    const auto * av = imp.get_val(a, an);
+                    const auto * bv = imp.get_val(b, bn);
+                    const int64_t K = a->ne[0], M = a->ne[1], N = b->ne[1];
+                    const int64_t ne02 = std::max<int64_t>(1, a->ne[2]), ne03 = std::max<int64_t>(1, a->ne[3]);
+                    const int64_t ne12 = std::max<int64_t>(1, b->ne[2]), ne13 = std::max<int64_t>(1, b->ne[3]);
+                    const bool is_w0 = (w && imp.is_model_weight(w));
+                    if (K > 0 && M > 0 && N > 0 && K == b->ne[0] &&
+                        nd.ne[0] == M && nd.ne[1] == N && nd.ne[2] == ne12 && nd.ne[3] == ne13 &&
+                        (ne12 % ne02) == 0 && (ne13 % ne03) == 0 && bv != nullptr) {
+                        const int64_t r2 = ne12 / ne02;
+                        const int64_t r3 = ne13 / ne03;
+                        const int64_t a_nel = K * M * ne02 * ne03;
+                        const int64_t b_nel = K * N * ne12 * ne13;
+                        std::vector<float> ga, gb((size_t) b_nel, 0.0f);
+                        if (!is_w0) ga.assign((size_t) a_nel, 0.0f);
+                        bool ok_all = true;
+                        for (int64_t i13 = 0; i13 < ne13 && ok_all; ++i13) {
+                            const int64_t i03 = i13 / r3;
+                            for (int64_t i12 = 0; i12 < ne12 && ok_all; ++i12) {
+                                const int64_t i02 = i12 / r2;
+                                const float * a_slice = nullptr;
+                                if (av) {
+                                    a_slice = av->data() + (size_t) ((i03 * ne02 + i02) * M * K);
+                                } else if (is_w0 && i03 == 0) {
+                                    if (!dequantize_weight_rows_f32(w, 0, M, i02, W_tmp, imp.n_threads)) {
+                                        ok_all = false;
+                                        break;
+                                    }
+                                    a_slice = W_tmp.data();
+                                } else {
+                                    ok_all = false;
+                                    break;
+                                }
+                                const float * go_sl = g_out.data() + (size_t) ((i13 * ne12 + i12) * N * M);
+                                float *       gb_sl = gb.data() + (size_t) ((i13 * ne12 + i12) * N * K);
+                                // G_B [N, K] = G_out [N, M] @ A [M, K]
+                                matmul_cpu_nn(go_sl, N, M, a_slice, K, gb_sl, false, imp.n_threads);
+                                if (!is_w0) {
+                                    const float * b_sl = bv->data() + (size_t) ((i13 * ne12 + i12) * N * K);
+                                    float *       ga_sl = ga.data() + (size_t) ((i03 * ne02 + i02) * M * K);
+                                    // G_A [M, K] += G_out^T [M, N] @ B [N, K]
+                                    for (int64_t i = 0; i < M; ++i) {
+                                        float * dst_r = ga_sl + (size_t) i * (size_t) K;
+                                        for (int64_t j = 0; j < N; ++j) {
+                                            const float go = go_sl[(size_t) j * (size_t) M + (size_t) i];
+                                            if (go == 0.0f) continue;
+                                            const float * br = b_sl + (size_t) j * (size_t) K;
+                                            for (int64_t k = 0; k < K; ++k) dst_r[k] += go * br[k];
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        if (ok_all) {
+                            accum_move_or_add(grads, b, b->ne, std::move(gb), imp.n_threads);
+                            if (!is_w0) {
+                                accum_move_or_add(grads, a, a->ne, std::move(ga), imp.n_threads);
+                            }
+                            op_handled = true;
+                        }
+                    }
+                }
+                break;
+            }
+            case GGML_OP_MUL_MAT_ID: {
+                const ggml_tensor * w   = unwrap_weight_tensor(nd.src[0]);
+                const ggml_tensor * x   = nd.src[1];
+                const ggml_tensor * ids = nd.src[2];
+                if (w && x && ids) {
+                    if ((size_t) idx < imp.used_mask.size()) imp.used_mask[(size_t) idx] |= Impl::CAP_NEED_AUX;
+                    auto iit = imp.ptr_to_idx.find(ids);
+                    if (iit != imp.ptr_to_idx.end() && iit->second < imp.used_mask.size()) imp.used_mask[iit->second] |= Impl::CAP_NEED_VAL;
+                    std::vector<int32_t> fallback_ids;
+                    const std::vector<int32_t> * id_ptr = !nd.aux_i32.empty() ? &nd.aux_i32
+                        : ((iit != imp.ptr_to_idx.end() && !imp.nodes[iit->second].val_i32.empty())
+                           ? &imp.nodes[iit->second].val_i32 : nullptr);
+                    if (!id_ptr && ids->op == GGML_OP_NONE && capture_tensor_i32(ids, fallback_ids)) {
+                        id_ptr = &fallback_ids;
+                    }
+
+                    const int64_t K = w->ne[0], M = w->ne[1], E = w->ne[2];
+                    const int64_t top_k = ids->ne[0], T = ids->ne[1];
+                    const int64_t x_ne1 = x->ne[1];
+                    if (nd.ne[0] != M || nd.ne[1] != top_k || nd.ne[2] != T || K <= 0 || M <= 0 || E <= 0 || x_ne1 <= 0) {
+                        record_drop(nd.op, g_out, nel, "shape mismatch in");
+                        if (imp.strict_unhandled) return false;
+                        break;
+                    }
+                    if (!id_ptr || (int64_t) id_ptr->size() < top_k * T) {
+                        record_drop(nd.op, g_out, nel, "missing or truncated routing IDs in");
+                        if (err_out) *err_out = "MUL_MAT_ID missing or truncated routing IDs tensor";
+                        return false;
+                    }
+
+                    const auto & idv = *id_ptr;
+                    std::map<int32_t, std::vector<std::pair<int64_t, int64_t>>> by_exp;
+                    for (int64_t t = 0; t < T; ++t) {
+                        for (int64_t rk = 0; rk < top_k; ++rk) {
+                            const int32_t ex = idv[(size_t) (t * top_k + rk)];
+                            if (ex == -1) continue; // bank-split masked slot
+                            if (ex < 0 || ex >= E) {
+                                record_drop(nd.op, g_out, nel, "out-of-range expert index in");
+                                if (err_out) *err_out = "MUL_MAT_ID out-of-range expert index";
+                                return false;
+                            }
+                            by_exp[ex].push_back({ t, rk });
+                        }
+                    }
+
+                    const bool is_model_w = imp.is_model_weight(w);
+                    const bool elig_moe_w = is_model_w || (imp.allowed_weights.empty() && !imp.need_linear_y_fn);
+                    const std::string wn = GraphInspector::canonical_tensor_name(w->name);
+                    const bool want_moe = hooks.on_moe_linear && elig_moe_w && (!imp.need_linear_y_fn || imp.need_linear_y_fn(wn, w));
+                    if (want_moe && imp.need_linear_y_fn && (size_t) idx < imp.used_mask.size()) {
+                        imp.used_mask[(size_t) idx] |= Impl::CAP_NEED_VAL;
+                    }
+                    int64_t xn[4] = {};
+                    const bool need_x_val = (want_moe && !imp.need_linear_y_fn) || !is_model_w;
+                    const auto * xv = need_x_val ? imp.get_val(x, xn) : nullptr;
+                    if ((want_moe && !imp.need_linear_y_fn) && !by_exp.empty() && !xv) {
+                        record_drop(nd.op, g_out, nel, "missing activation x for on_moe_linear in");
+                        if (imp.strict_unhandled) return false;
+                    }
+
+                    if (!by_exp.empty()) {
+                        std::vector<int32_t> active_exps;
+                        std::vector<int64_t> exp_offsets;
+                        std::vector<std::pair<int64_t, int64_t>> slots_flat;
+                        active_exps.reserve(by_exp.size());
+                        exp_offsets.reserve(by_exp.size() + 1u);
+                        int64_t total_ns = 0;
+                        for (const auto & kv : by_exp) total_ns += (int64_t) kv.second.size();
+                        slots_flat.reserve((size_t) total_ns);
+
+                        const float * y_val_ptr = (want_moe && nd.has_val && (int64_t) nd.val_f32.size() == top_k * T * M)
+                            ? nd.val_f32.data() : nullptr;
+                        if (want_moe && imp.need_linear_y_fn && !y_val_ptr) {
+                            record_drop(nd.op, g_out, nel, "missing requested forward Y_ex activation in");
+                            if (err_out) *err_out = "missing requested forward Y_ex activation for " + wn;
+                            return false;
+                        }
+                        std::vector<float> g_ex_all((size_t) total_ns * (size_t) M);
+                        std::vector<float> y_ex_all;
+                        if (y_val_ptr) y_ex_all.resize((size_t) total_ns * (size_t) M);
+                        exp_offsets.push_back(0);
+                        int64_t cur_off = 0;
+                        for (const auto & kv : by_exp) {
+                            active_exps.push_back(kv.first);
+                            for (const auto & sl : kv.second) {
+                                slots_flat.push_back(sl);
+                                const size_t slot_off = (size_t) ((sl.first * top_k + sl.second) * M);
+                                std::memcpy(g_ex_all.data() + (size_t) cur_off * (size_t) M,
+                                            g_out.data() + slot_off,
+                                            (size_t) M * sizeof(float));
+                                if (y_val_ptr) {
+                                    std::memcpy(y_ex_all.data() + (size_t) cur_off * (size_t) M,
+                                                y_val_ptr + slot_off,
+                                                (size_t) M * sizeof(float));
+                                }
+                                ++cur_off;
+                            }
+                            exp_offsets.push_back(cur_off);
+                        }
+
+                        if (want_moe && (imp.need_linear_y_fn || xv != nullptr)) {
+                            const int64_t x_cap = xv ? (int64_t) xv->size() : 0;
+                            std::vector<float> x_ex;
+                            for (size_t ai = 0; ai < active_exps.size(); ++ai) {
+                                const int32_t ex = active_exps[ai];
+                                const int64_t s0 = exp_offsets[ai], s1 = exp_offsets[ai + 1];
+                                const int64_t ns = s1 - s0;
+                                const float * x_ex_ptr = nullptr;
+                                if (xv != nullptr) {
+                                    x_ex.assign((size_t) ns * (size_t) K, 0.0f);
+                                    for (int64_t s = 0; s < ns; ++s) {
+                                        const auto & sl = slots_flat[(size_t) (s0 + s)];
+                                        const int64_t i11 = sl.second % x_ne1;
+                                        const int64_t x_off = (sl.first * x_ne1 + i11) * K;
+                                        if (x_off >= 0 && x_off + K <= x_cap) {
+                                            std::memcpy(x_ex.data() + (size_t) s * (size_t) K,
+                                                        xv->data() + (size_t) x_off,
+                                                        (size_t) K * sizeof(float));
+                                        }
+                                    }
+                                    x_ex_ptr = x_ex.data();
+                                }
+                                const float * y_ex_ptr = y_val_ptr ? (y_ex_all.data() + (size_t) s0 * (size_t) M) : nullptr;
+                                const auto ht0 = std::chrono::steady_clock::now();
+                                hooks.on_moe_linear(wn, w, ex, x_ex_ptr, y_ex_ptr, g_ex_all.data() + (size_t) s0 * (size_t) M, ns, M, K);
+                                imp.ms_hooks += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - ht0).count();
+                            }
+                        }
+
+                        std::vector<float> gin_ex_all((size_t) total_ns * (size_t) K, 0.0f);
+                        bool mmid_done = false;
+                        ggml_backend_buffer_t w_buf = tensor_backing_buffer(w);
+#ifdef GGML_USE_CUDA
+                        if (imp.use_cuda && is_model_w && (int64_t) total_ns * M * K >= 65536LL &&
+                            w->data && w_buf &&
+                            (w->type == GGML_TYPE_Q8_0 || w->type == GGML_TYPE_F16 ||
+                             w->type == GGML_TYPE_BF16 || w->type == GGML_TYPE_F32 ||
+                             ai4_v3_is_slab16_decode_type(w->type))) {
+                            const auto gt0 = std::chrono::steady_clock::now();
+                            mmid_done = amp_yaqa_cuda_direct_mul_mat_id_bwd(
+                                (int) w->type, w->data, M, K, E, w->nb[2],
+                                active_exps.data(), exp_offsets.data(), (int64_t) active_exps.size(),
+                                g_ex_all.data(), gin_ex_all.data());
+                            if (mmid_done) {
+                                ++imp.gpu_direct_hits;
+                                imp.ms_mulmat_gemm += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - gt0).count();
+                            }
+                        }
+#endif
+                        if (!mmid_done) {
+                            const size_t n_act = active_exps.size();
+                            const int use_t = (imp.n_threads > 1 && n_act > 1 && total_ns * M * K >= 65536LL)
+                                ? std::min<int>(imp.n_threads, (int) n_act) : 1;
+                            std::vector<uint8_t> ok_flags((size_t) use_t, 1u);
+                            const auto ct0 = std::chrono::steady_clock::now();
+                            auto run_exp_range = [&](size_t a0, size_t a1, int tid) {
+                                std::vector<float> w_loc;
+                                for (size_t ai = a0; ai < a1; ++ai) {
+                                    const int32_t ex = active_exps[ai];
+                                    const int64_t s0 = exp_offsets[ai], s1 = exp_offsets[ai + 1];
+                                    const int64_t ns = s1 - s0;
+                                    if (!dequantize_weight_rows_f32(w, 0, M, ex, w_loc, use_t == 1 ? imp.n_threads : 1)) {
+                                        ok_flags[(size_t) tid] = 0u;
+                                        return;
+                                    }
+                                    matmul_cpu_nn(g_ex_all.data() + (size_t) s0 * (size_t) M, ns, M,
+                                                  w_loc.data(), K,
+                                                  gin_ex_all.data() + (size_t) s0 * (size_t) K,
+                                                  false, use_t == 1 ? imp.n_threads : 1);
+                                }
+                            };
+                            if (use_t <= 1) {
+                                run_exp_range(0, n_act, 0);
+                            } else {
+                                std::vector<std::thread> workers;
+                                workers.reserve((size_t) use_t);
+                                for (int tid = 0; tid < use_t; ++tid) {
+                                    const size_t a0 = (n_act * (size_t) tid) / (size_t) use_t;
+                                    const size_t a1 = (n_act * (size_t) (tid + 1)) / (size_t) use_t;
+                                    workers.emplace_back(run_exp_range, a0, a1, tid);
+                                }
+                                for (auto & th : workers) th.join();
+                            }
+                            imp.ms_mulmat_gemm += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - ct0).count();
+                            mmid_done = std::all_of(ok_flags.begin(), ok_flags.end(), [](uint8_t f) { return f != 0u; });
+                        }
+
+                        if (!mmid_done) {
+                            record_drop(nd.op, g_out, nel, "weight dequant/matmul failed in");
+                            if (imp.strict_unhandled) return false;
+                            break;
+                        }
+
+                        const int64_t x_nel = x->ne[0] * x->ne[1] * x->ne[2] * x->ne[3];
+                        std::vector<float> gx((size_t) x_nel, 0.0f);
+                        for (int64_t s = 0; s < total_ns; ++s) {
+                            const auto & sl = slots_flat[(size_t) s];
+                            const int64_t i11 = sl.second % x_ne1;
+                            float * dst = gx.data() + (size_t) ((sl.first * x_ne1 + i11) * K);
+                            const float * src = gin_ex_all.data() + (size_t) s * (size_t) K;
+                            for (int64_t c = 0; c < K; ++c) dst[c] += src[c];
+                        }
+                        accum_move_or_add(grads, x, x->ne, std::move(gx), imp.n_threads);
+
+                        if (!is_model_w && xv && w->ne[3] == 1) {
+                            const int64_t w_nel = K * M * E;
+                            std::vector<float> gw((size_t) w_nel, 0.0f);
+                            const int64_t x_cap = (int64_t) xv->size();
+                            for (size_t ai = 0; ai < active_exps.size(); ++ai) {
+                                const int32_t ex = active_exps[ai];
+                                const int64_t s0 = exp_offsets[ai], s1 = exp_offsets[ai + 1];
+                                float * gw_e = gw.data() + (size_t) ex * (size_t) (M * K);
+                                for (int64_t s = s0; s < s1; ++s) {
+                                    const auto & sl = slots_flat[(size_t) s];
+                                    const int64_t i11 = sl.second % x_ne1;
+                                    const int64_t x_off = (sl.first * x_ne1 + i11) * K;
+                                    if (x_off < 0 || x_off + K > x_cap) continue;
+                                    const float * gs = g_ex_all.data() + (size_t) s * (size_t) M;
+                                    const float * xs = xv->data() + (size_t) x_off;
+                                    for (int64_t r = 0; r < M; ++r) {
+                                        const float gr = gs[r];
+                                        if (gr == 0.0f) continue;
+                                        float * row_dst = gw_e + (size_t) r * (size_t) K;
+                                        for (int64_t c = 0; c < K; ++c) row_dst[c] += gr * xs[c];
+                                    }
+                                }
+                            }
+                            accum_move_or_add(grads, w, w->ne, std::move(gw), imp.n_threads);
+                        }
+                    }
+                    op_handled = true;
+                }
+                break;
+            }
+            case GGML_OP_FLASH_ATTN_EXT: {
+                // Exact causal scaled dot-product attention VJP on Q [d, T, n_h], K [d, kv_len, n_h_kv], V [dv, kv_len, n_h_kv]
+                // Output is [dv, n_h, T] (permuted in llama.cpp flash_attn_ext!).
+                const ggml_tensor * q = nd.src[0];
+                const ggml_tensor * k = nd.src[1];
+                const ggml_tensor * v = nd.src[2];
+                int64_t qn[4] = {}, kn[4] = {}, vn[4] = {};
+                const auto * qv = imp.get_val(q, qn);
+                const auto * kv = imp.get_val(k, kn);
+                const auto * vv = imp.get_val(v, vn);
+                if (qv && kv && vv && qn[0] == kn[0] && kn[2] == vn[2] && qn[2] > 0 && kn[2] > 0 && (qn[2] % kn[2]) == 0) {
+                    const int64_t d = qn[0], dv = vn[0];
+                    const int64_t T = qn[1], kv_len = kn[1];
+                    const int64_t n_h = qn[2], n_h_kv = kn[2];
+                    const int64_t gqa = n_h / n_h_kv;
+                    if (T <= kv_len && T <= 1024 && nd.ne[0] == dv && nd.ne[1] == n_h && nd.ne[2] == T) {
+                        float scale = 1.0f / std::sqrt((float) d);
+                        std::memcpy(&scale, &nd.op_params[0], sizeof(float));
+                        if (!std::isfinite(scale) || scale <= 0.0f) scale = 1.0f / std::sqrt((float) d);
+
+                        const auto ft0 = std::chrono::steady_clock::now();
+                        std::vector<float> gq(qv->size(), 0.0f);
+                        std::vector<float> gk(kv->size(), 0.0f);
+                        std::vector<float> gv(vv->size(), 0.0f);
+
+                        const bool has_mask = (nd.src[3] && (int64_t) nd.aux_f32.size() >= T * kv_len &&
+                                               nd.src[3]->ne[0] == kv_len && nd.src[3]->ne[1] >= T);
+                        if (has_mask && (size_t) idx < imp.used_mask.size()) imp.used_mask[(size_t) idx] |= Impl::CAP_NEED_AUX;
+                        const int64_t pos_off = (int64_t) std::max<int32_t>(0, imp.pos_offset);
+
+                        bool fa_gpu_ok = false;
+#ifdef GGML_USE_CUDA
+                        if (imp.use_cuda && d <= 256 && dv <= 256) {
+                            fa_gpu_ok = amp_yaqa_cuda_flash_attn_bwd(
+                                qv->data(), kv->data(), vv->data(),
+                                has_mask ? nd.aux_f32.data() : nullptr,
+                                g_out.data(),
+                                T, kv_len, n_h, n_h_kv, d, dv, scale, pos_off,
+                                gq.data(), gk.data(), gv.data());
+                            if (fa_gpu_ok) ++gpu_flash_hits;
+                        }
+#endif
+                        if (!fa_gpu_ok) {
+                            auto run_kv_head_range = [&](int64_t hkv0, int64_t hkv1) {
+                                std::vector<float> p_row((size_t) kv_len), dp_row((size_t) kv_len);
+                                for (int64_t hkv = hkv0; hkv < hkv1; ++hkv) {
+                                    for (int64_t g = 0; g < gqa; ++g) {
+                                        const int64_t h = hkv * gqa + g;
+                                        for (int64_t qi = 0; qi < T; ++qi) {
+                                            const float * q_vec = qv->data() + (size_t) ((h * T + qi) * d);
+                                            const float * do_vec = g_out.data() + (size_t) ((qi * n_h + h) * dv);
+                                            const int64_t kj_end = std::min<int64_t>(kv_len - 1, pos_off + qi);
+                                            const float * m_row = has_mask ? (nd.aux_f32.data() + (size_t) (qi * kv_len)) : nullptr;
+
+                                            float mx = -1e30f;
+                                            for (int64_t kj = 0; kj <= kj_end; ++kj) {
+                                                if (m_row && (!std::isfinite(m_row[kj]) || m_row[kj] < -1e4f)) {
+                                                    p_row[(size_t) kj] = -1e30f;
+                                                    continue;
+                                                }
+                                                const float * k_vec = kv->data() + (size_t) ((hkv * kv_len + kj) * d);
+                                                float dot = 0.0f;
+                                                for (int64_t c = 0; c < d; ++c) dot += q_vec[c] * k_vec[c];
+                                                const float sc = dot * scale + (m_row ? m_row[kj] : 0.0f);
+                                                p_row[(size_t) kj] = sc;
+                                                if (sc > mx) mx = sc;
+                                            }
+                                            double se = 0.0;
+                                            for (int64_t kj = 0; kj <= kj_end; ++kj) {
+                                                if (p_row[(size_t) kj] <= -1e29f) {
+                                                    p_row[(size_t) kj] = 0.0f;
+                                                    continue;
+                                                }
+                                                p_row[(size_t) kj] = std::exp(p_row[(size_t) kj] - mx);
+                                                se += (double) p_row[(size_t) kj];
+                                            }
+                                            const float inv_se = (float) (1.0 / std::max(se, 1e-30));
+                                            for (int64_t kj = 0; kj <= kj_end; ++kj) p_row[(size_t) kj] *= inv_se;
+
+                                            double p_dp = 0.0;
+                                            for (int64_t kj = 0; kj <= kj_end; ++kj) {
+                                                const float pj = p_row[(size_t) kj];
+                                                if (pj == 0.0f) { dp_row[(size_t) kj] = 0.0f; continue; }
+                                                const float * v_vec = vv->data() + (size_t) ((hkv * kv_len + kj) * dv);
+                                                float dp = 0.0f;
+                                                if (kj >= pos_off) {
+                                                    float * gv_vec = gv.data() + (size_t) ((hkv * kv_len + kj) * dv);
+                                                    for (int64_t c = 0; c < dv; ++c) {
+                                                        dp += do_vec[c] * v_vec[c];
+                                                        gv_vec[c] += pj * do_vec[c];
+                                                    }
+                                                } else {
+                                                    for (int64_t c = 0; c < dv; ++c) dp += do_vec[c] * v_vec[c];
+                                                }
+                                                dp_row[(size_t) kj] = dp;
+                                                p_dp += (double) pj * (double) dp;
+                                            }
+
+                                            float * gq_vec = gq.data() + (size_t) ((h * T + qi) * d);
+                                            for (int64_t kj = 0; kj <= kj_end; ++kj) {
+                                                const float pj = p_row[(size_t) kj];
+                                                if (pj == 0.0f) continue;
+                                                const float ds = pj * (dp_row[(size_t) kj] - (float) p_dp) * scale;
+                                                const float * k_vec = kv->data() + (size_t) ((hkv * kv_len + kj) * d);
+                                                if (kj >= pos_off) {
+                                                    float * gk_vec = gk.data() + (size_t) ((hkv * kv_len + kj) * d);
+                                                    for (int64_t c = 0; c < d; ++c) {
+                                                        gq_vec[c] += ds * k_vec[c];
+                                                        gk_vec[c] += ds * q_vec[c];
+                                                    }
+                                                } else {
+                                                    for (int64_t c = 0; c < d; ++c) gq_vec[c] += ds * k_vec[c];
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            };
+
+                            const int use_t = (imp.n_threads > 1 && n_h_kv > 1) ? std::min<int>(imp.n_threads, (int) n_h_kv) : 1;
+                            if (use_t <= 1) {
+                                run_kv_head_range(0, n_h_kv);
+                            } else {
+                                std::vector<std::thread> workers;
+                                workers.reserve((size_t) use_t);
+                                for (int tid = 0; tid < use_t; ++tid) {
+                                    const int64_t h0 = (n_h_kv * tid) / use_t;
+                                    const int64_t h1 = (n_h_kv * (tid + 1)) / use_t;
+                                    workers.emplace_back(run_kv_head_range, h0, h1);
+                                }
+                                for (auto & th : workers) th.join();
+                            }
+                        }
+                        imp.ms_flash += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - ft0).count();
+                        accum_broadcast(grads, q, q->ne, gq.data(), qn, 1.0f);
+                        accum_broadcast(grads, k, k->ne, gk.data(), kn, 1.0f);
+                        accum_broadcast(grads, v, v->ne, gv.data(), vn, 1.0f);
+                        op_handled = true;
+                    }
+                }
+                break;
+            }
+            case GGML_OP_SOFT_MAX: {
+                if ((size_t) idx < imp.used_mask.size()) imp.used_mask[(size_t) idx] |= Impl::CAP_NEED_VAL;
+                if (nd.src[0] && nd.has_val && (int64_t) nd.val_f32.size() == nel) {
+                    float scale = 1.0f;
+                    std::memcpy(&scale, &nd.op_params[0], sizeof(float));
+                    if (!std::isfinite(scale) || scale == 0.0f) scale = 1.0f;
+                    const int64_t K = nd.ne[0];
+                    const int64_t nr = nel / K;
+                    std::vector<float> gx((size_t) nel);
+                    for (int64_t r = 0; r < nr; ++r) {
+                        const float * pr = nd.val_f32.data() + (size_t) r * (size_t) K;
+                        const float * gr = g_out.data() + (size_t) r * (size_t) K;
+                        float *       dx = gx.data() + (size_t) r * (size_t) K;
+                        double dot = 0.0;
+                        for (int64_t c = 0; c < K; ++c) dot += (double) pr[c] * (double) gr[c];
+                        for (int64_t c = 0; c < K; ++c) dx[c] = scale * pr[c] * (gr[c] - (float) dot);
+                    }
+                    accum_broadcast(grads, nd.src[0], nd.src[0]->ne, gx.data(), nd.ne, 1.0f);
+                    op_handled = true;
+                }
+                break;
+            }
+            case GGML_OP_PERMUTE: {
+                if (nd.src[0]) {
+                    const int ax0 = nd.op_params[0], ax1 = nd.op_params[1], ax2 = nd.op_params[2], ax3 = nd.op_params[3];
+                    const int64_t * sne = nd.src[0]->ne;
+                    const int64_t snel = sne[0] * sne[1] * sne[2] * sne[3];
+                    if (snel == nel) {
+                        std::vector<float> gx((size_t) snel, 0.0f);
+                        const int64_t n_outer = sne[3] * sne[2];
+                        parallel_for_range(imp.n_threads, n_outer, (nel >= 262144LL ? 8LL : n_outer + 1), [&](int64_t o0, int64_t o1) {
+                            int64_t si[4], di[4];
+                            for (int64_t o = o0; o < o1; ++o) {
+                                si[3] = o / sne[2];
+                                si[2] = o - si[3] * sne[2];
+                                for (si[1] = 0; si[1] < sne[1]; ++si[1]) {
+                                    for (si[0] = 0; si[0] < sne[0]; ++si[0]) {
+                                        di[ax0] = si[0]; di[ax1] = si[1]; di[ax2] = si[2]; di[ax3] = si[3];
+                                        const size_t sidx = (size_t) (((si[3] * sne[2] + si[2]) * sne[1] + si[1]) * sne[0] + si[0]);
+                                        const size_t didx = (size_t) (((di[3] * nd.ne[2] + di[2]) * nd.ne[1] + di[1]) * nd.ne[0] + di[0]);
+                                        gx[sidx] = g_out[didx];
+                                    }
+                                }
+                            }
+                        });
+                        accum_move_or_add(grads, nd.src[0], nd.src[0]->ne, std::move(gx), imp.n_threads);
+                        op_handled = true;
+                    }
+                }
+                break;
+            }
+            case GGML_OP_TRANSPOSE: {
+                if (nd.src[0]) {
+                    const int64_t * sne = nd.src[0]->ne;
+                    const int64_t snel = sne[0] * sne[1] * sne[2] * sne[3];
+                    if (snel == nel) {
+                        std::vector<float> gx((size_t) snel, 0.0f);
+                        for (int64_t i3 = 0; i3 < sne[3]; ++i3)
+                            for (int64_t i2 = 0; i2 < sne[2]; ++i2)
+                                for (int64_t i1 = 0; i1 < sne[1]; ++i1)
+                                    for (int64_t i0 = 0; i0 < sne[0]; ++i0) {
+                                        const size_t sidx = (size_t) (((i3 * sne[2] + i2) * sne[1] + i1) * sne[0] + i0);
+                                        const size_t didx = (size_t) (((i3 * nd.ne[2] + i2) * nd.ne[1] + i0) * nd.ne[0] + i1);
+                                        gx[sidx] = g_out[didx];
+                                    }
+                        accum_broadcast(grads, nd.src[0], nd.src[0]->ne, gx.data(), nd.src[0]->ne, 1.0f);
+                        op_handled = true;
+                    }
+                }
+                break;
+            }
+            case GGML_OP_ROPE: {
+                if (nd.src[0]) {
+                    const int64_t ne0 = nd.ne[0], ne1 = nd.ne[1], ne2 = nd.ne[2], ne3 = nd.ne[3];
+                    const int n_dims     = nd.op_params[1];
+                    const int mode       = nd.op_params[2];
+                    const int n_ctx_orig = nd.op_params[4];
+                    float freq_base = 10000.0f, freq_scale = 1.0f, ext_factor = 0.0f, attn_factor = 1.0f;
+                    float beta_fast = 32.0f, beta_slow = 1.0f;
+                    std::memcpy(&freq_base,   &nd.op_params[5],  sizeof(float));
+                    std::memcpy(&freq_scale,  &nd.op_params[6],  sizeof(float));
+                    std::memcpy(&ext_factor,  &nd.op_params[7],  sizeof(float));
+                    std::memcpy(&attn_factor, &nd.op_params[8],  sizeof(float));
+                    std::memcpy(&beta_fast,   &nd.op_params[9],  sizeof(float));
+                    std::memcpy(&beta_slow,   &nd.op_params[10], sizeof(float));
+                    const bool is_neox  = (mode & GGML_ROPE_TYPE_NEOX)  != 0;
+                    const bool is_mrope = (mode & GGML_ROPE_TYPE_MROPE) != 0;
+                    const bool use_neox_pair = is_neox || is_mrope;
+                    const int eff_dims = std::min<int>((int) ne0, (n_dims > 0 ? n_dims : (int) ne0)) & ~1;
+
+                    if (eff_dims > 0 && !nd.aux_i32.empty() && (int64_t) nd.aux_i32.size() >= ne2) {
+                        if ((size_t) idx < imp.used_mask.size()) imp.used_mask[(size_t) idx] |= Impl::CAP_NEED_AUX;
+                        float corr_dims[2] = { 0.0f, 0.0f };
+                        if (ext_factor != 0.0f) {
+                            rope_yarn_corr_dims_f(eff_dims, n_ctx_orig, freq_base, beta_fast, beta_slow, corr_dims);
+                        }
+                        const float theta_scale = std::pow(std::max(freq_base, 1.0f), -2.0f / (float) eff_dims);
+                        const int half = eff_dims / 2;
+                        const int sec0 = nd.op_params[11], sec1 = nd.op_params[12], sec2 = nd.op_params[13], sec3 = nd.op_params[14];
+                        const int sect_sum = sec0 + sec1 + sec2 + sec3;
+
+                        std::vector<float> gx = g_out; // Copies dims >= eff_dims as exact identity
+                        parallel_for_range(imp.n_threads, ne2, (nel >= 131072LL ? 32LL : ne2 + 1), [&](int64_t t0, int64_t t1) {
+                            std::vector<float> c_tab((size_t) half), s_tab((size_t) half);
+                            for (int64_t i3 = 0; i3 < ne3; ++i3) {
+                                for (int64_t i2 = t0; i2 < t1; ++i2) {
+                                    float theta_pow = 1.0f;
+                                    for (int k = 0; k < half; ++k) {
+                                        int32_t pos = nd.aux_i32[(size_t) i2];
+                                        if (is_mrope && sect_sum > 0 && (int64_t) nd.aux_i32.size() >= 4 * ne2) {
+                                            const int sec = k % sect_sum;
+                                            if (sec >= sec0 && sec < sec0 + sec1) pos = nd.aux_i32[(size_t) (ne2 + i2)];
+                                            else if (sec >= sec0 + sec1 && sec < sec0 + sec1 + sec2) pos = nd.aux_i32[(size_t) (2 * ne2 + i2)];
+                                            else if (sec >= sec0 + sec1 + sec2) pos = nd.aux_i32[(size_t) (3 * ne2 + i2)];
+                                        }
+                                        const float ff = (k < (int) nd.aux_f32.size() && nd.aux_f32[(size_t) k] != 0.0f) ? nd.aux_f32[(size_t) k] : 1.0f;
+                                        const float theta_extrap = (float) pos * theta_pow / ff;
+                                        rope_yarn_cs(theta_extrap, freq_scale, corr_dims, (int64_t) (2 * k),
+                                                     ext_factor, attn_factor, c_tab[(size_t) k], s_tab[(size_t) k]);
+                                        theta_pow *= theta_scale;
+                                    }
+                                    for (int64_t i1 = 0; i1 < ne1; ++i1) {
+                                        const size_t base = (size_t) (((i3 * ne2 + i2) * ne1 + i1) * ne0);
+                                        const float * gy = g_out.data() + base;
+                                        float *       dx = gx.data() + base;
+                                        if (use_neox_pair) {
+                                            for (int k = 0; k < half; ++k) {
+                                                const float c = c_tab[(size_t) k], s = s_tab[(size_t) k];
+                                                const float y0 = gy[k], y1 = gy[k + half];
+                                                dx[k]        =  y0 * c + y1 * s;
+                                                dx[k + half] = -y0 * s + y1 * c;
+                                            }
+                                        } else {
+                                            for (int k = 0; k < half; ++k) {
+                                                const float c = c_tab[(size_t) k], s = s_tab[(size_t) k];
+                                                const float y0 = gy[2 * k], y1 = gy[2 * k + 1];
+                                                dx[2 * k]     =  y0 * c + y1 * s;
+                                                dx[2 * k + 1] = -y0 * s + y1 * c;
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        });
+                        accum_move_or_add(grads, nd.src[0], nd.src[0]->ne, std::move(gx), imp.n_threads);
+                        op_handled = true;
+                    } else if (eff_dims == 0) {
+                        const int64_t snel = nd.src[0]->ne[0] * nd.src[0]->ne[1] * nd.src[0]->ne[2] * nd.src[0]->ne[3];
+                        if (snel == nel) {
+                            accum_broadcast(grads, nd.src[0], nd.src[0]->ne, g_out.data(), nd.src[0]->ne, 1.0f);
+                            op_handled = true;
+                        }
+                    }
+                }
+                break;
+            }
+            case GGML_OP_L2_NORM: {
+                int64_t xn[4] = {};
+                const auto * xv = imp.get_val(nd.src[0], xn);
+                if (nd.src[0] && xv && (int64_t) xv->size() == nel) {
+                    float eps = 1e-6f;
+                    std::memcpy(&eps, &nd.op_params[0], sizeof(float));
+                    const int64_t K = nd.ne[0];
+                    const int64_t n_rows = nel / K;
+                    std::vector<float> gx((size_t) nel);
+                    for (int64_t r = 0; r < n_rows; ++r) {
+                        const float * xr = xv->data() + (size_t) r * (size_t) K;
+                        const float * gr = g_out.data() + (size_t) r * (size_t) K;
+                        float *       dx = gx.data() + (size_t) r * (size_t) K;
+                        double s2 = 0.0, dot = 0.0;
+                        for (int64_t c = 0; c < K; ++c) {
+                            s2  += (double) xr[c] * (double) xr[c];
+                            dot += (double) gr[c] * (double) xr[c];
+                        }
+                        const double denom2  = std::max(s2, (double) eps * (double) eps);
+                        const double inv_n   = 1.0 / std::sqrt(denom2);
+                        const double coef    = inv_n * dot / denom2;
+                        for (int64_t c = 0; c < K; ++c) {
+                            dx[c] = (float) (inv_n * (double) gr[c] - coef * (double) xr[c]);
+                        }
+                    }
+                    accum_broadcast(grads, nd.src[0], nd.src[0]->ne, gx.data(), nd.ne, 1.0f);
+                    op_handled = true;
+                }
+                break;
+            }
+            case GGML_OP_REPEAT: {
+                if (nd.src[0]) {
+                    accum_broadcast(grads, nd.src[0], nd.src[0]->ne, g_out.data(), nd.ne, 1.0f, imp.n_threads);
+                    op_handled = true;
+                }
+                break;
+            }
+            case GGML_OP_CONCAT: {
+                const int dim = nd.op_params[0];
+                if (nd.src[0] && nd.src[1] && dim >= 0 && dim < 4) {
+                    const int64_t * a_ne = nd.src[0]->ne;
+                    const int64_t * b_ne = nd.src[1]->ne;
+                    const int64_t a_nel = a_ne[0] * a_ne[1] * a_ne[2] * a_ne[3];
+                    const int64_t b_nel = b_ne[0] * b_ne[1] * b_ne[2] * b_ne[3];
+                    if (a_nel + b_nel == nel) {
+                        std::vector<float> ga((size_t) a_nel), gb((size_t) b_nel);
+                        size_t pa = 0, pb = 0;
+                        for (int64_t i3 = 0; i3 < nd.ne[3]; ++i3)
+                            for (int64_t i2 = 0; i2 < nd.ne[2]; ++i2)
+                                for (int64_t i1 = 0; i1 < nd.ne[1]; ++i1)
+                                    for (int64_t i0 = 0; i0 < nd.ne[0]; ++i0) {
+                                        const int64_t idx_d = (dim == 0) ? i0 : (dim == 1) ? i1 : (dim == 2) ? i2 : i3;
+                                        const size_t go_p = (size_t) (((i3 * nd.ne[2] + i2) * nd.ne[1] + i1) * nd.ne[0] + i0);
+                                        if (idx_d < a_ne[dim]) ga[pa++] = g_out[go_p];
+                                        else                   gb[pb++] = g_out[go_p];
+                                    }
+                        accum_broadcast(grads, nd.src[0], a_ne, ga.data(), a_ne, 1.0f);
+                        accum_broadcast(grads, nd.src[1], b_ne, gb.data(), b_ne, 1.0f);
+                        op_handled = true;
+                    }
+                }
+                break;
+            }
+            case GGML_OP_RESHAPE:
+            case GGML_OP_CONT:
+            case GGML_OP_DUP: {
+                if (nd.src[0]) {
+                    const int64_t snel = nd.src[0]->ne[0] * nd.src[0]->ne[1] * nd.src[0]->ne[2] * nd.src[0]->ne[3];
+                    if (snel == nel) {
+                        accum_broadcast(grads, nd.src[0], nd.src[0]->ne, g_out.data(), nd.src[0]->ne, 1.0f, imp.n_threads);
+                        op_handled = true;
+                    }
+                }
+                break;
+            }
+            case GGML_OP_PAD: {
+                if (nd.src[0]) {
+                    const int64_t * sne = nd.src[0]->ne;
+                    const int64_t snel = sne[0] * sne[1] * sne[2] * sne[3];
+                    if (snel > 0 && sne[0] <= nd.ne[0] && sne[1] <= nd.ne[1] && sne[2] <= nd.ne[2] && sne[3] <= nd.ne[3]) {
+                        std::vector<float> gx((size_t) snel);
+                        size_t p = 0;
+                        for (int64_t i3 = 0; i3 < sne[3]; ++i3)
+                            for (int64_t i2 = 0; i2 < sne[2]; ++i2)
+                                for (int64_t i1 = 0; i1 < sne[1]; ++i1)
+                                    for (int64_t i0 = 0; i0 < sne[0]; ++i0) {
+                                        gx[p++] = g_out[(size_t) (((i3 * nd.ne[2] + i2) * nd.ne[1] + i1) * nd.ne[0] + i0)];
+                                    }
+                        accum_move_or_add(grads, nd.src[0], sne, std::move(gx), imp.n_threads);
+                        op_handled = true;
+                    }
+                }
+                break;
+            }
+            case GGML_OP_VIEW: {
+                const ggml_tensor * base = nd.view_src ? nd.view_src : nd.src[0];
+                size_t tot_view_offs = nd.view_src ? nd.view_offs : 0;
+                while (base && base->view_src && !imp.ptr_to_idx.count(base)) {
+                    tot_view_offs += base->view_offs;
+                    base = base->view_src;
+                }
+                if (base) {
+                    const int64_t bnel = base->ne[0] * base->ne[1] * base->ne[2] * base->ne[3];
+                    if (imp.is_model_weight(base) && base->op == GGML_OP_NONE &&
+                        (base->type != GGML_TYPE_F32 || bnel > 16777216LL)) {
+                        op_handled = true;
+                        break;
+                    }
+                    const bool is_contig_f32 = (nd.nb[0] == sizeof(float) &&
+                        nd.nb[1] == (size_t) nd.ne[0] * nd.nb[0] &&
+                        nd.nb[2] == (size_t) nd.ne[1] * nd.nb[1] &&
+                        nd.nb[3] == (size_t) nd.ne[2] * nd.nb[2]);
+                    if (bnel == nel && tot_view_offs == 0 && is_contig_f32) {
+                        accum_broadcast(grads, base, base->ne, g_out.data(), base->ne, 1.0f, imp.n_threads);
+                        op_handled = true;
+                    } else if (base->type == GGML_TYPE_F32 && (tot_view_offs % sizeof(float)) == 0 && bnel > 0) {
+                        auto & bg = grads[base];
+                        if ((int64_t) bg.size() != bnel) bg.assign((size_t) bnel, 0.0f);
+                        size_t pos = 0;
+                        for (int64_t i3 = 0; i3 < nd.ne[3]; ++i3)
+                            for (int64_t i2 = 0; i2 < nd.ne[2]; ++i2)
+                                for (int64_t i1 = 0; i1 < nd.ne[1]; ++i1)
+                                    for (int64_t i0 = 0; i0 < nd.ne[0]; ++i0) {
+                                        const size_t boff = tot_view_offs + (size_t) i3 * nd.nb[3] +
+                                                            (size_t) i2 * nd.nb[2] + (size_t) i1 * nd.nb[1] +
+                                                            (size_t) i0 * nd.nb[0];
+                                        const size_t fi = boff / sizeof(float);
+                                        if (fi < bg.size()) bg[fi] += g_out[pos];
+                                        ++pos;
+                                    }
+                        op_handled = true;
+                    }
+                }
+                break;
+            }
+            case GGML_OP_GET_ROWS: {
+                const ggml_tensor * src0 = nd.src[0];
+                const ggml_tensor * ids  = nd.src[1];
+                if (src0 && ids) {
+                    if ((size_t) idx < imp.used_mask.size()) imp.used_mask[(size_t) idx] |= Impl::CAP_NEED_AUX;
+                    auto iit = imp.ptr_to_idx.find(ids);
+                    if (iit != imp.ptr_to_idx.end() && iit->second < imp.used_mask.size()) imp.used_mask[iit->second] |= Impl::CAP_NEED_VAL;
+                    std::vector<int32_t> fallback_ids;
+                    const std::vector<int32_t> * id_ptr = !nd.aux_i32.empty() ? &nd.aux_i32
+                        : ((iit != imp.ptr_to_idx.end() && !imp.nodes[iit->second].val_i32.empty())
+                           ? &imp.nodes[iit->second].val_i32 : nullptr);
+                    if (!id_ptr && ids->op == GGML_OP_NONE && capture_tensor_i32(ids, fallback_ids)) {
+                        id_ptr = &fallback_ids;
+                    }
+                    const int64_t nc = src0->ne[0], ne01 = src0->ne[1];
+                    const int64_t ne10 = ids->ne[0], ne11 = ids->ne[1], ne12 = ids->ne[2];
+                    const int64_t nr = ne10 * ne11 * ne12;
+                    if (src0->op == GGML_OP_NONE && imp.is_model_weight(src0)) {
+                        // Embedding lookup table leaf: stop reverse flow without allocating multi-GB embedding gradients.
+                        op_handled = true;
+                        break;
+                    }
+                    if (id_ptr && (int64_t) id_ptr->size() >= nr && nd.ne[0] == nc && nc > 0 && ne01 > 0 &&
+                        nd.ne[1] == ne10 && nd.ne[2] == ne11 && nd.ne[3] == ne12) {
+                        const int64_t snel = nc * ne01 * src0->ne[2] * src0->ne[3];
+                        auto & g0 = grads[src0];
+                        if ((int64_t) g0.size() != snel) g0.assign((size_t) snel, 0.0f);
+                        for (int64_t i = 0; i < nr; ++i) {
+                            const int64_t i12 = i / (ne11 * ne10);
+                            const int64_t i11 = (i - i12 * ne11 * ne10) / ne10;
+                            const int32_t i01 = (*id_ptr)[(size_t) i];
+                            if (i01 < 0 || i01 >= ne01) continue;
+                            const size_t s_off = (size_t) i * (size_t) nc;
+                            const size_t d_off = (size_t) (((i12 * src0->ne[2] + i11) * ne01 + i01) * nc);
+                            if (d_off + (size_t) nc <= g0.size() && s_off + (size_t) nc <= g_out.size()) {
+                                for (int64_t c = 0; c < nc; ++c) g0[d_off + (size_t) c] += g_out[s_off + (size_t) c];
+                            }
+                        }
+                        op_handled = true;
+                    }
+                }
+                break;
+            }
+            case GGML_OP_ADD_ID: {
+                const ggml_tensor * src0 = nd.src[0];
+                const ggml_tensor * src1 = nd.src[1];
+                const ggml_tensor * ids  = nd.src[2];
+                if (src0 && src1 && ids) {
+                    if ((size_t) idx < imp.used_mask.size()) imp.used_mask[(size_t) idx] |= Impl::CAP_NEED_AUX;
+                    accum_broadcast(grads, src0, src0->ne, g_out.data(), nd.ne, 1.0f, imp.n_threads);
+                    auto iit = imp.ptr_to_idx.find(ids);
+                    if (iit != imp.ptr_to_idx.end() && iit->second < imp.used_mask.size()) imp.used_mask[iit->second] |= Impl::CAP_NEED_VAL;
+                    std::vector<int32_t> fallback_ids;
+                    const std::vector<int32_t> * id_ptr = !nd.aux_i32.empty() ? &nd.aux_i32
+                        : ((iit != imp.ptr_to_idx.end() && !imp.nodes[iit->second].val_i32.empty())
+                           ? &imp.nodes[iit->second].val_i32 : nullptr);
+                    if (!id_ptr && ids->op == GGML_OP_NONE && capture_tensor_i32(ids, fallback_ids)) {
+                        id_ptr = &fallback_ids;
+                    }
+                    const int64_t ne0 = nd.ne[0], ne1 = nd.ne[1], ne2 = nd.ne[2], ne3 = nd.ne[3];
+                    const int64_t ne11 = src1->ne[1];
+                    const int64_t n20 = ids->ne[0], n21 = ids->ne[1];
+                    if (!imp.is_model_weight(src1) && src1->ne[0] == ne0 && id_ptr && (int64_t) id_ptr->size() >= n20 * n21) {
+                        auto & g1 = grads[src1];
+                        const int64_t s1_nel = ne0 * ne11 * src1->ne[2] * src1->ne[3];
+                        if ((int64_t) g1.size() != s1_nel) g1.assign((size_t) s1_nel, 0.0f);
+                        for (int64_t i3 = 0; i3 < ne3; ++i3) {
+                            for (int64_t i2 = 0; i2 < ne2; ++i2) {
+                                for (int64_t i1 = 0; i1 < ne1; ++i1) {
+                                    const size_t id_pos = (size_t) ((i2 % n21) * n20 + (i1 % n20));
+                                    const int32_t i11 = (*id_ptr)[id_pos];
+                                    if (i11 < 0 || i11 >= ne11) continue;
+                                    const size_t go_off = (size_t) (((i3 * ne2 + i2) * ne1 + i1) * ne0);
+                                    const size_t d_off  = (size_t) i11 * (size_t) ne0;
+                                    for (int64_t c = 0; c < ne0; ++c) g1[d_off + (size_t) c] += g_out[go_off + (size_t) c];
+                                }
+                            }
+                        }
+                    }
+                    op_handled = (id_ptr != nullptr);
+                }
+                break;
+            }
+            case GGML_OP_QWEN4_ATTN_GATE_MUL: {
+                const ggml_tensor * cur    = nd.src[0];
+                const ggml_tensor * q_full = nd.src[1];
+                int64_t cn[4] = {}, qfn[4] = {};
+                const auto * cv = imp.get_val(cur, cn);
+                const auto * qv = imp.get_val(q_full, qfn);
+                const int64_t hd = (int64_t) nd.op_params[0];
+                if (cur && q_full && cv && qv && hd > 0 && (nel % hd) == 0 &&
+                    (int64_t) cv->size() == nel && (int64_t) qv->size() == 2 * nel) {
+                    std::vector<float> gc((size_t) nel), gqf((size_t) (2 * nel), 0.0f);
+                    const int64_t n_chunks = nel / hd;
+                    parallel_for_range(imp.n_threads, n_chunks, 256LL, [&](int64_t c0, int64_t c1) {
+                        for (int64_t c = c0; c < c1; ++c) {
+                            const float * cur_c = cv->data() + (size_t) c * (size_t) hd;
+                            const float * go_c  = g_out.data() + (size_t) c * (size_t) hd;
+                            const float * g_c   = qv->data() + (size_t) c * (size_t) (2 * hd) + (size_t) hd;
+                            float *       gc_d  = gc.data() + (size_t) c * (size_t) hd;
+                            float *       gqg_d = gqf.data() + (size_t) c * (size_t) (2 * hd) + (size_t) hd;
+                            for (int64_t d = 0; d < hd; ++d) {
+                                const float gv = std::clamp(g_c[d], -40.0f, 40.0f);
+                                const float s  = 1.0f / (1.0f + std::exp(-gv));
+                                const float go = go_c[d];
+                                gc_d[d]  = go * s;
+                                gqg_d[d] = go * cur_c[d] * s * (1.0f - s);
+                            }
+                        }
+                    });
+                    accum_move_or_add(grads, cur, cur->ne, std::move(gc), imp.n_threads);
+                    accum_move_or_add(grads, q_full, q_full->ne, std::move(gqf), imp.n_threads);
+                    op_handled = true;
+                }
+                break;
+            }
+            case GGML_OP_DSV4_HC_PRE: {
+                const ggml_tensor * x = nd.src[0];
+                const ggml_tensor * w = nd.src[1];
+                int64_t xn[4] = {}, wn[4] = {};
+                const auto * xv = imp.get_val(x, xn);
+                const auto * wv = imp.get_val(w, wn);
+                float scale = 1.0f;
+                std::memcpy(&scale, &nd.op_params[0], sizeof(float));
+                const bool gated = (nd.op_params[1] != 0);
+                if (x && w && xv && wv && xn[0] > 0 && xn[1] > 0 && xn[2] > 0 &&
+                    nd.ne[0] == xn[0] && nd.ne[1] == xn[2]) {
+                    const int64_t n_embd = xn[0], hc = xn[1], T = xn[2];
+                    const int64_t x_nel = n_embd * hc * T;
+                    const int64_t w_nel = wn[0] * wn[1] * wn[2] * wn[3];
+                    std::vector<float> gx((size_t) x_nel, 0.0f), gw((size_t) w_nel, 0.0f);
+                    if (gated && wn[0] == n_embd && wn[1] == hc && wn[2] == T) {
+                        for (int64_t it = 0; it < T; ++it) {
+                            for (int64_t ih = 0; ih < hc; ++ih) {
+                                const size_t x_off = (size_t) ((it * hc + ih) * n_embd);
+                                const size_t d_off = (size_t) (it * n_embd);
+                                for (int64_t i0 = 0; i0 < n_embd; ++i0) {
+                                    const float gos = g_out[d_off + (size_t) i0] * scale;
+                                    const float gv  = std::clamp((*wv)[x_off + (size_t) i0], -40.0f, 40.0f);
+                                    const float s   = 1.0f / (1.0f + std::exp(-gv));
+                                    gx[x_off + (size_t) i0] = gos * s;
+                                    gw[x_off + (size_t) i0] = gos * (*xv)[x_off + (size_t) i0] * s * (1.0f - s);
+                                }
+                            }
+                        }
+                        op_handled = true;
+                    } else if (!gated && wn[0] == hc && wn[1] == T) {
+                        for (int64_t it = 0; it < T; ++it) {
+                            for (int64_t ih = 0; ih < hc; ++ih) {
+                                const float w_val = (*wv)[(size_t) (it * hc + ih)];
+                                const size_t x_off = (size_t) ((it * hc + ih) * n_embd);
+                                const size_t d_off = (size_t) (it * n_embd);
+                                float dw_acc = 0.0f;
+                                for (int64_t i0 = 0; i0 < n_embd; ++i0) {
+                                    const float gos = g_out[d_off + (size_t) i0] * scale;
+                                    gx[x_off + (size_t) i0] = gos * w_val;
+                                    dw_acc += gos * (*xv)[x_off + (size_t) i0];
+                                }
+                                gw[(size_t) (it * hc + ih)] = dw_acc;
+                            }
+                        }
+                        op_handled = true;
+                    }
+                    if (op_handled) {
+                        accum_move_or_add(grads, x, x->ne, std::move(gx), imp.n_threads);
+                        accum_move_or_add(grads, w, w->ne, std::move(gw), imp.n_threads);
+                    }
+                }
+                break;
+            }
+            case GGML_OP_DSV4_HC_POST: {
+                const ggml_tensor * x        = nd.src[0];
+                const ggml_tensor * residual = nd.src[1];
+                const ggml_tensor * post     = nd.src[2];
+                const ggml_tensor * comb     = nd.src[3];
+                int64_t xn[4] = {}, rn[4] = {}, pn[4] = {}, cn[4] = {};
+                const auto * xv = imp.get_val(x, xn);
+                const auto * pv = imp.get_val(post, pn);
+                const auto * rv = comb ? imp.get_val(residual, rn) : nullptr;
+                const auto * cv = comb ? imp.get_val(comb, cn) : nullptr;
+                if (x && residual && post && xv && pv &&
+                    (!comb || (rv && cv && cn[0] == nd.ne[1] && cn[1] == nd.ne[1] && cn[2] == nd.ne[2]))) {
+                    const int64_t n_embd = nd.ne[0], hc = nd.ne[1], T = nd.ne[2];
+                    if (xn[0] == n_embd && xn[1] == T && pn[0] == hc && pn[1] == T &&
+                        residual->ne[0] == n_embd && residual->ne[1] == hc && residual->ne[2] == T) {
+                        std::vector<float> gx((size_t) (n_embd * T), 0.0f);
+                        std::vector<float> gpost((size_t) (hc * T), 0.0f);
+                        std::vector<float> gres((size_t) (n_embd * hc * T), 0.0f);
+                        std::vector<float> gcomb;
+                        if (comb) gcomb.assign((size_t) (hc * hc * T), 0.0f);
+                        for (int64_t it = 0; it < T; ++it) {
+                            for (int64_t idst = 0; idst < hc; ++idst) {
+                                const float post_val = (*pv)[(size_t) (it * hc + idst)];
+                                const size_t go_off  = (size_t) ((it * hc + idst) * n_embd);
+                                const size_t x_off   = (size_t) (it * n_embd);
+                                float dp = 0.0f;
+                                for (int64_t i0 = 0; i0 < n_embd; ++i0) {
+                                    const float go = g_out[go_off + (size_t) i0];
+                                    gx[x_off + (size_t) i0] += go * post_val;
+                                    dp += go * (*xv)[x_off + (size_t) i0];
+                                }
+                                gpost[(size_t) (it * hc + idst)] = dp;
+                                if (!comb) {
+                                    for (int64_t i0 = 0; i0 < n_embd; ++i0) {
+                                        gres[go_off + (size_t) i0] += g_out[go_off + (size_t) i0];
+                                    }
+                                } else {
+                                    for (int64_t isrc = 0; isrc < hc; ++isrc) {
+                                        const float cv_val = (*cv)[(size_t) ((it * hc + isrc) * hc + idst)];
+                                        const size_t r_off = (size_t) ((it * hc + isrc) * n_embd);
+                                        float dc = 0.0f;
+                                        for (int64_t i0 = 0; i0 < n_embd; ++i0) {
+                                            const float go = g_out[go_off + (size_t) i0];
+                                            gres[r_off + (size_t) i0] += go * cv_val;
+                                            dc += go * (*rv)[r_off + (size_t) i0];
+                                        }
+                                        gcomb[(size_t) ((it * hc + isrc) * hc + idst)] += dc;
+                                    }
+                                }
+                            }
+                        }
+                        accum_move_or_add(grads, x, x->ne, std::move(gx), imp.n_threads);
+                        accum_move_or_add(grads, post, post->ne, std::move(gpost), imp.n_threads);
+                        accum_move_or_add(grads, residual, residual->ne, std::move(gres), imp.n_threads);
+                        if (comb) accum_move_or_add(grads, comb, comb->ne, std::move(gcomb), imp.n_threads);
+                        op_handled = true;
+                    }
+                }
+                break;
+            }
+            case GGML_OP_DSV4_HC_COMB: {
+                const ggml_tensor * mixes = nd.src[0];
+                const ggml_tensor * scale = nd.src[1];
+                const ggml_tensor * base  = nd.src[2];
+                int64_t mn[4] = {}, sn[4] = {}, bn[4] = {};
+                const auto * mv = imp.get_val(mixes, mn);
+                const std::vector<float> * sv = !nd.aux_f32.empty() ? &nd.aux_f32 : (scale ? imp.get_val(scale, sn) : nullptr);
+                const std::vector<float> * bv = !nd.aux_f32_2.empty() ? &nd.aux_f32_2 : (base ? imp.get_val(base, bn) : nullptr);
+                if (mixes && scale && base && mv && sv && bv &&
+                    !nd.aux_f32.empty()) {
+                    if ((size_t) idx < imp.used_mask.size()) imp.used_mask[(size_t) idx] |= Impl::CAP_NEED_AUX;
+                } else if (mixes && scale && base && mv && sv && bv) {
+                    if ((size_t) idx < imp.used_mask.size()) imp.used_mask[(size_t) idx] |= Impl::CAP_NEED_AUX;
+                }
+                constexpr int64_t hc = 4;
+                constexpr int64_t comb_offset = 2 * hc;
+                constexpr int64_t hc_mix_dim  = (2 + hc) * hc;
+                float eps = 1e-6f;
+                int32_t n_iter = 1;
+                std::memcpy(&eps, &nd.op_params[0], sizeof(float));
+                std::memcpy(&n_iter, &nd.op_params[1], sizeof(int32_t));
+                if (mixes && scale && base && mv && sv && bv &&
+                    mn[0] == hc_mix_dim && sv->size() >= 3u && bv->size() >= (size_t) hc_mix_dim && n_iter > 0) {
+                    const int64_t T = mn[1];
+                    const float scale_comb = (*sv)[2];
+                    std::vector<float> gmix(mv->size(), 0.0f);
+                    std::vector<float> gscale(sv->size(), 0.0f);
+                    std::vector<float> gbase(bv->size(), 0.0f);
+
+                    auto norm_cols_bwd = [&](const float * prev, const float * post_m, float * g_mat) {
+                        for (int64_t idst = 0; idst < hc; ++idst) {
+                            double sum = (double) eps, dot = 0.0;
+                            for (int64_t isrc = 0; isrc < hc; ++isrc) {
+                                const int64_t k = idst + hc * isrc;
+                                sum += (double) prev[k];
+                                dot += (double) g_mat[k] * (double) post_m[k];
+                            }
+                            const double inv_s = 1.0 / sum;
+                            for (int64_t isrc = 0; isrc < hc; ++isrc) {
+                                const int64_t k = idst + hc * isrc;
+                                g_mat[k] = (float) (((double) g_mat[k] - dot) * inv_s);
+                            }
+                        }
+                    };
+                    auto norm_rows_bwd = [&](const float * prev, const float * post_m, float * g_mat) {
+                        for (int64_t isrc = 0; isrc < hc; ++isrc) {
+                            double sum = (double) eps, dot = 0.0;
+                            for (int64_t idst = 0; idst < hc; ++idst) {
+                                const int64_t k = idst + hc * isrc;
+                                sum += (double) prev[k];
+                                dot += (double) g_mat[k] * (double) post_m[k];
+                            }
+                            const double inv_s = 1.0 / sum;
+                            for (int64_t idst = 0; idst < hc; ++idst) {
+                                const int64_t k = idst + hc * isrc;
+                                g_mat[k] = (float) (((double) g_mat[k] - dot) * inv_s);
+                            }
+                        }
+                    };
+
+                    const int n_stages = 1 + 1 + 2 * (n_iter - 1);
+                    std::vector<float> hist((size_t) n_stages * 16u);
+                    for (int64_t it = 0; it < T; ++it) {
+                        float * st0 = hist.data();
+                        float p_sm[16];
+                        for (int64_t isrc = 0; isrc < hc; ++isrc) {
+                            float mx = -1e30f;
+                            float vtmp[4];
+                            for (int64_t idst = 0; idst < hc; ++idst) {
+                                const int64_t k = idst + hc * isrc;
+                                const float xv = (*mv)[(size_t) (it * hc_mix_dim + comb_offset + k)];
+                                const float bval = (*bv)[(size_t) (comb_offset + k)];
+                                vtmp[idst] = xv * scale_comb + bval;
+                                if (vtmp[idst] > mx) mx = vtmp[idst];
+                            }
+                            double se = 0.0;
+                            for (int64_t idst = 0; idst < hc; ++idst) {
+                                vtmp[idst] = std::exp(vtmp[idst] - mx);
+                                se += (double) vtmp[idst];
+                            }
+                            const float inv_se = (float) (1.0 / se);
+                            for (int64_t idst = 0; idst < hc; ++idst) {
+                                const int64_t k = idst + hc * isrc;
+                                const float pk = vtmp[idst] * inv_se;
+                                p_sm[k] = pk;
+                                st0[k]  = pk + eps;
+                            }
+                        }
+                        int st_idx = 1;
+                        std::memcpy(hist.data() + (size_t) st_idx * 16u, st0, 16u * sizeof(float));
+                        {
+                            float * m = hist.data() + (size_t) st_idx * 16u;
+                            for (int64_t idst = 0; idst < hc; ++idst) {
+                                float s = eps;
+                                for (int64_t isrc = 0; isrc < hc; ++isrc) s += m[idst + hc * isrc];
+                                const float inv_s = 1.0f / s;
+                                for (int64_t isrc = 0; isrc < hc; ++isrc) m[idst + hc * isrc] *= inv_s;
+                            }
+                        }
+                        for (int32_t i = 1; i < n_iter; ++i) {
+                            ++st_idx;
+                            std::memcpy(hist.data() + (size_t) st_idx * 16u, hist.data() + (size_t) (st_idx - 1) * 16u, 16u * sizeof(float));
+                            float * mr = hist.data() + (size_t) st_idx * 16u;
+                            for (int64_t isrc = 0; isrc < hc; ++isrc) {
+                                float s = eps;
+                                for (int64_t idst = 0; idst < hc; ++idst) s += mr[idst + hc * isrc];
+                                const float inv_s = 1.0f / s;
+                                for (int64_t idst = 0; idst < hc; ++idst) mr[idst + hc * isrc] *= inv_s;
+                            }
+                            ++st_idx;
+                            std::memcpy(hist.data() + (size_t) st_idx * 16u, mr, 16u * sizeof(float));
+                            float * mc = hist.data() + (size_t) st_idx * 16u;
+                            for (int64_t idst = 0; idst < hc; ++idst) {
+                                float s = eps;
+                                for (int64_t isrc = 0; isrc < hc; ++isrc) s += mc[idst + hc * isrc];
+                                const float inv_s = 1.0f / s;
+                                for (int64_t isrc = 0; isrc < hc; ++isrc) mc[idst + hc * isrc] *= inv_s;
+                            }
+                        }
+
+                        float g_mat[16];
+                        std::memcpy(g_mat, g_out.data() + (size_t) it * 16u, 16u * sizeof(float));
+                        int cur = n_stages - 1;
+                        for (int32_t i = n_iter - 1; i >= 1; --i) {
+                            norm_cols_bwd(hist.data() + (size_t) (cur - 1) * 16u, hist.data() + (size_t) cur * 16u, g_mat);
+                            --cur;
+                            norm_rows_bwd(hist.data() + (size_t) (cur - 1) * 16u, hist.data() + (size_t) cur * 16u, g_mat);
+                            --cur;
+                        }
+                        norm_cols_bwd(hist.data(), hist.data() + 16u, g_mat);
+
+                        // Softmax VJP through C_0 = p_sm + eps
+                        for (int64_t isrc = 0; isrc < hc; ++isrc) {
+                            double dot = 0.0;
+                            for (int64_t idst = 0; idst < hc; ++idst) {
+                                const int64_t k = idst + hc * isrc;
+                                dot += (double) p_sm[k] * (double) g_mat[k];
+                            }
+                            for (int64_t idst = 0; idst < hc; ++idst) {
+                                const int64_t k = idst + hc * isrc;
+                                const float dv = (float) ((double) p_sm[k] * ((double) g_mat[k] - dot));
+                                const size_t m_idx = (size_t) (it * hc_mix_dim + comb_offset + k);
+                                gmix[m_idx]  = dv * scale_comb;
+                                gscale[2]   += dv * (*mv)[m_idx];
+                                gbase[(size_t) (comb_offset + k)] += dv;
+                            }
+                        }
+                    }
+                    accum_move_or_add(grads, mixes, mixes->ne, std::move(gmix), imp.n_threads);
+                    if (!imp.is_model_weight(scale)) accum_broadcast(grads, scale, scale->ne, gscale.data(), scale->ne, 1.0f);
+                    if (!imp.is_model_weight(base))  accum_broadcast(grads, base, base->ne, gbase.data(), base->ne, 1.0f);
+                    op_handled = true;
+                }
+                break;
+            }
+            case GGML_OP_DSV4_HC_DOWN: {
+                const ggml_tensor * x        = nd.src[0];
+                const ggml_tensor * w_norm   = nd.src[1];
+                const ggml_tensor * w_down   = nd.src[2];
+                const ggml_tensor * w_inject = nd.src[3];
+                int64_t xn[4] = {}, wnn[4] = {};
+                const auto * xv  = imp.get_val(x, xn);
+                const auto * wnv = imp.get_val(w_norm, wnn);
+                float eps = 1e-6f, lo_scale = 1.0f, inj_scale = 1.0f;
+                int32_t hc_inj = 0;
+                std::memcpy(&eps,       &nd.op_params[0], sizeof(float));
+                std::memcpy(&hc_inj,    &nd.op_params[1], sizeof(int32_t));
+                std::memcpy(&lo_scale,  &nd.op_params[2], sizeof(float));
+                std::memcpy(&inj_scale, &nd.op_params[3], sizeof(float));
+                if (x && w_norm && w_down && xv && wnv && xn[0] > 0 && xn[1] > 0 && xn[2] > 0) {
+                    const int64_t n_embd = xn[0], hc = xn[1], T = xn[2];
+                    const int64_t R = w_down->ne[1];
+                    std::vector<float> wd_f32, wi_f32;
+                    const bool ok_wd = (w_down->ne[0] == hc * n_embd) && dequantize_weight_rows_f32(w_down, 0, R, 0, wd_f32, imp.n_threads);
+                    const bool ok_wi = (!w_inject) || (w_inject->ne[0] == hc * n_embd && w_inject->ne[1] == hc_inj &&
+                                                       dequantize_weight_rows_f32(w_inject, 0, hc_inj, 0, wi_f32, imp.n_threads));
+                    if (ok_wd && ok_wi && nel == (R + hc_inj + hc) * T) {
+                        std::vector<float> gx((size_t) (n_embd * hc * T), 0.0f);
+                        std::vector<float> gwn((size_t) (n_embd * hc), 0.0f);
+                        const bool need_wd_grad = (w_down->type == GGML_TYPE_F32) && !imp.is_model_weight(unwrap_weight_tensor(w_down));
+                        const bool need_wi_grad = w_inject && (w_inject->type == GGML_TYPE_F32) && !imp.is_model_weight(unwrap_weight_tensor(w_inject));
+                        std::vector<float> gwd(need_wd_grad ? (size_t) (R * hc * n_embd) : 0u, 0.0f);
+                        std::vector<float> gwi(need_wi_grad ? (size_t) (hc_inj * hc * n_embd) : 0u, 0.0f);
+
+                        const ggml_tensor * wu_d = unwrap_weight_tensor(w_down);
+                        const ggml_tensor * wu_i = w_inject ? unwrap_weight_tensor(w_inject) : nullptr;
+                        const bool want_lin_hooks = hooks.on_linear &&
+                            ((wu_d && imp.is_model_weight(wu_d) && (!imp.need_linear_y_fn || imp.need_linear_y_fn(GraphInspector::canonical_tensor_name(wu_d->name), wu_d))) ||
+                             (wu_i && imp.is_model_weight(wu_i) && (!imp.need_linear_y_fn || imp.need_linear_y_fn(GraphInspector::canonical_tensor_name(wu_i->name), wu_i))));
+                        std::vector<float> X_norm_hook(want_lin_hooks ? (size_t) (T * hc * n_embd) : 0u);
+                        std::vector<float> G_d_hook(want_lin_hooks ? (size_t) (T * R) : 0u);
+                        std::vector<float> G_i_hook((want_lin_hooks && w_inject) ? (size_t) (T * hc_inj) : 0u);
+
+                        std::vector<float> r_s((size_t) hc), u_s((size_t) (hc * n_embd));
+                        std::vector<float> z_ds((size_t) (R * hc)), z_is((size_t) (hc_inj * hc));
+                        std::vector<float> gz_d((size_t) R), gz_i((size_t) hc_inj), dr((size_t) hc);
+
+                        for (int64_t t = 0; t < T; ++t) {
+                            for (int64_t s = 0; s < hc; ++s) {
+                                const float * xr = xv->data() + (size_t) ((t * hc + s) * n_embd);
+                                const float * gr = wnv->data() + (size_t) (s * n_embd);
+                                double s2 = 0.0;
+                                for (int64_t i = 0; i < n_embd; ++i) {
+                                    s2 += (double) xr[i] * (double) xr[i];
+                                    u_s[(size_t) (s * n_embd + i)] = xr[i] * gr[i];
+                                }
+                                r_s[(size_t) s] = 1.0f / std::sqrt((float) (s2 / (double) n_embd) + eps);
+                                if (want_lin_hooks) {
+                                    float * xh = X_norm_hook.data() + (size_t) ((t * hc + s) * n_embd);
+                                    for (int64_t i = 0; i < n_embd; ++i) xh[i] = r_s[(size_t) s] * u_s[(size_t) (s * n_embd + i)];
+                                }
+                            }
+                            for (int64_t k = 0; k < R; ++k) {
+                                const float * wr = wd_f32.data() + (size_t) k * (size_t) (hc * n_embd);
+                                float total = 0.0f;
+                                for (int64_t s = 0; s < hc; ++s) {
+                                    double acc = 0.0;
+                                    const float * ws = wr + (size_t) (s * n_embd);
+                                    const float * us = u_s.data() + (size_t) (s * n_embd);
+                                    for (int64_t i = 0; i < n_embd; ++i) acc += (double) ws[i] * (double) us[i];
+                                    z_ds[(size_t) (k * hc + s)] = (float) acc;
+                                    total += r_s[(size_t) s] * (float) acc;
+                                }
+                                const float v = lo_scale * total;
+                                const float gd = g_out[(size_t) (t * R + k)] * silu_deriv_f(v) * lo_scale;
+                                gz_d[(size_t) k] = gd;
+                                if (want_lin_hooks) G_d_hook[(size_t) (t * R + k)] = gd;
+                            }
+                            for (int64_t kr = 0; kr < hc_inj; ++kr) {
+                                const float * wr = wi_f32.data() + (size_t) kr * (size_t) (hc * n_embd);
+                                float total = 0.0f;
+                                for (int64_t s = 0; s < hc; ++s) {
+                                    double acc = 0.0;
+                                    const float * ws = wr + (size_t) (s * n_embd);
+                                    const float * us = u_s.data() + (size_t) (s * n_embd);
+                                    for (int64_t i = 0; i < n_embd; ++i) acc += (double) ws[i] * (double) us[i];
+                                    z_is[(size_t) (kr * hc + s)] = (float) acc;
+                                    total += r_s[(size_t) s] * (float) acc;
+                                }
+                                const float v = std::clamp(inj_scale * total, -40.0f, 40.0f);
+                                const float sig = 1.0f / (1.0f + std::exp(-v));
+                                const float gi = g_out[(size_t) (R * T + t * hc_inj + kr)] * (2.0f * sig * (1.0f - sig)) * inj_scale;
+                                gz_i[(size_t) kr] = gi;
+                                if (want_lin_hooks) G_i_hook[(size_t) (t * hc_inj + kr)] = gi;
+                            }
+                            for (int64_t s = 0; s < hc; ++s) {
+                                double d_r = (double) g_out[(size_t) ((R + hc_inj) * T + t * hc + s)];
+                                for (int64_t k = 0; k < R; ++k)       d_r += (double) gz_d[(size_t) k] * (double) z_ds[(size_t) (k * hc + s)];
+                                for (int64_t kr = 0; kr < hc_inj; ++kr) d_r += (double) gz_i[(size_t) kr] * (double) z_is[(size_t) (kr * hc + s)];
+                                const float rval = r_s[(size_t) s];
+                                const double coef_r = -d_r * (double) rval * (double) rval * (double) rval / (double) n_embd;
+                                const float * xr  = xv->data() + (size_t) ((t * hc + s) * n_embd);
+                                const float * gnr = wnv->data() + (size_t) (s * n_embd);
+                                float * dx_r = gx.data() + (size_t) ((t * hc + s) * n_embd);
+                                float * dwn_r = gwn.data() + (size_t) (s * n_embd);
+                                for (int64_t i = 0; i < n_embd; ++i) {
+                                    double du = 0.0;
+                                    for (int64_t k = 0; k < R; ++k) {
+                                        const double gzd = (double) gz_d[(size_t) k];
+                                        du += gzd * (double) wd_f32[(size_t) k * (size_t) (hc * n_embd) + (size_t) (s * n_embd + i)];
+                                        if (need_wd_grad) gwd[(size_t) k * (size_t) (hc * n_embd) + (size_t) (s * n_embd + i)] += (float) (gzd * (double) rval * (double) u_s[(size_t) (s * n_embd + i)]);
+                                    }
+                                    for (int64_t kr = 0; kr < hc_inj; ++kr) {
+                                        const double gzi = (double) gz_i[(size_t) kr];
+                                        du += gzi * (double) wi_f32[(size_t) kr * (size_t) (hc * n_embd) + (size_t) (s * n_embd + i)];
+                                        if (need_wi_grad) gwi[(size_t) kr * (size_t) (hc * n_embd) + (size_t) (s * n_embd + i)] += (float) (gzi * (double) rval * (double) u_s[(size_t) (s * n_embd + i)]);
+                                    }
+                                    du *= (double) rval;
+                                    dx_r[i]  += (float) (coef_r * (double) xr[i] + du * (double) gnr[i]);
+                                    dwn_r[i] += (float) (du * (double) xr[i]);
+                                }
+                            }
+                        }
+                        if (want_lin_hooks) {
+                            if (wu_d && wu_d == wu_i && imp.is_model_weight(wu_d) && wu_d->ne[1] == R + hc_inj) {
+                                std::vector<float> G_comb((size_t) (T * (R + hc_inj)));
+                                for (int64_t t = 0; t < T; ++t) {
+                                    std::memcpy(G_comb.data() + (size_t) t * (size_t) (R + hc_inj), G_d_hook.data() + (size_t) t * (size_t) R, (size_t) R * sizeof(float));
+                                    std::memcpy(G_comb.data() + (size_t) t * (size_t) (R + hc_inj) + (size_t) R, G_i_hook.data() + (size_t) t * (size_t) hc_inj, (size_t) hc_inj * sizeof(float));
+                                }
+                                hooks.on_linear(GraphInspector::canonical_tensor_name(wu_d->name), wu_d,
+                                                X_norm_hook.data(), nullptr, G_comb.data(), T, R + hc_inj, hc * n_embd);
+                            } else {
+                                if (wu_d && imp.is_model_weight(wu_d) && wu_d->ne[1] == R) {
+                                    hooks.on_linear(GraphInspector::canonical_tensor_name(wu_d->name), wu_d,
+                                                    X_norm_hook.data(), nullptr, G_d_hook.data(), T, R, hc * n_embd);
+                                }
+                                if (wu_i && imp.is_model_weight(wu_i) && wu_i->ne[1] == hc_inj) {
+                                    hooks.on_linear(GraphInspector::canonical_tensor_name(wu_i->name), wu_i,
+                                                    X_norm_hook.data(), nullptr, G_i_hook.data(), T, hc_inj, hc * n_embd);
+                                }
+                            }
+                        }
+                        accum_move_or_add(grads, x, x->ne, std::move(gx), imp.n_threads);
+                        accum_move_or_add(grads, w_norm, w_norm->ne, std::move(gwn), imp.n_threads);
+                        if (need_wd_grad) accum_broadcast(grads, w_down, w_down->ne, gwd.data(), w_down->ne, 1.0f);
+                        if (need_wi_grad) accum_broadcast(grads, w_inject, w_inject->ne, gwi.data(), w_inject->ne, 1.0f);
+                        op_handled = true;
+                    }
+                }
+                break;
+            }
+            case GGML_OP_DSV4_HC_UP: {
+                const ggml_tensor * x      = nd.src[0];
+                const ggml_tensor * w_norm = nd.src[1];
+                const ggml_tensor * dn     = nd.src[2];
+                const ggml_tensor * w_up   = nd.src[3];
+                int64_t xn[4] = {}, wnn[4] = {}, dnn[4] = {};
+                const auto * xv  = imp.get_val(x, xn);
+                const auto * wnv = imp.get_val(w_norm, wnn);
+                const auto * dnv = imp.get_val(dn, dnn);
+                float out_scale = 1.0f;
+                int32_t hc_inj = 0;
+                std::memcpy(&out_scale, &nd.op_params[0], sizeof(float));
+                std::memcpy(&hc_inj,    &nd.op_params[1], sizeof(int32_t));
+                if (x && w_norm && dn && w_up && xv && wnv && dnv && xn[0] > 0 && xn[1] > 0 && xn[2] > 0) {
+                    const int64_t n_embd = xn[0], hc = xn[1], T = xn[2];
+                    const int64_t R = w_up->ne[0];
+                    std::vector<float> wup_f32;
+                    if (w_up->ne[1] == hc * n_embd && R > 0 && (int64_t) dnv->size() == (R + hc_inj + hc) * T &&
+                        nd.ne[0] == n_embd && nd.ne[1] == T &&
+                        dequantize_weight_rows_f32(w_up, 0, hc * n_embd, 0, wup_f32, imp.n_threads)) {
+                        const float * act = dnv->data();
+                        const float * r   = dnv->data() + (size_t) ((R + hc_inj) * T);
+                        std::vector<float> gx((size_t) (n_embd * hc * T), 0.0f);
+                        std::vector<float> gwn((size_t) (n_embd * hc), 0.0f);
+                        std::vector<float> gdn(dnv->size(), 0.0f);
+                        const ggml_tensor * wu_up = unwrap_weight_tensor(w_up);
+                        const bool need_wup_grad = (w_up->type == GGML_TYPE_F32) && !imp.is_model_weight(wu_up);
+                        std::vector<float> gwup(need_wup_grad ? (size_t) (hc * n_embd * R) : 0u, 0.0f);
+                        const bool want_lin_up = hooks.on_linear && wu_up && imp.is_model_weight(wu_up) &&
+                            (!imp.need_linear_y_fn || imp.need_linear_y_fn(GraphInspector::canonical_tensor_name(wu_up->name), wu_up));
+                        std::vector<float> G_up_hook(want_lin_up ? (size_t) (T * hc * n_embd) : 0u);
+
+                        for (int64_t t = 0; t < T; ++t) {
+                            const float * at = act + (size_t) (t * R);
+                            const float * got = g_out.data() + (size_t) (t * n_embd);
+                            float * g_at = gdn.data() + (size_t) (t * R);
+                            for (int64_t s = 0; s < hc; ++s) {
+                                const float rs = r[(size_t) (t * hc + s)];
+                                const float * xr  = xv->data() + (size_t) ((t * hc + s) * n_embd);
+                                const float * gnr = wnv->data() + (size_t) (s * n_embd);
+                                float * dx_r = gx.data() + (size_t) ((t * hc + s) * n_embd);
+                                float * dwn_r = gwn.data() + (size_t) (s * n_embd);
+                                double dr_acc = 0.0;
+                                for (int64_t i = 0; i < n_embd; ++i) {
+                                    const size_t row_idx = (size_t) (s * n_embd + i);
+                                    const float * wr = wup_f32.data() + row_idx * (size_t) R;
+                                    double g = 0.0;
+                                    for (int64_t k = 0; k < R; ++k) g += (double) wr[k] * (double) at[k];
+                                    const float gc = std::clamp((float) g, -40.0f, 40.0f);
+                                    const float sig = 1.0f / (1.0f + std::exp(-gc));
+                                    const float go = got[i] * out_scale;
+                                    const float xn_val = xr[i] * rs * gnr[i];
+                                    const float dxn = go * sig;
+                                    dx_r[i]  += dxn * rs * gnr[i];
+                                    dwn_r[i] += dxn * xr[i] * rs;
+                                    dr_acc   += (double) dxn * (double) xr[i] * (double) gnr[i];
+                                    const float dg = go * xn_val * sig * (1.0f - sig);
+                                    if (want_lin_up) G_up_hook[(size_t) t * (size_t) (hc * n_embd) + row_idx] = dg;
+                                    for (int64_t k = 0; k < R; ++k) {
+                                        g_at[k] += dg * wr[k];
+                                        if (need_wup_grad) gwup[row_idx * (size_t) R + (size_t) k] += dg * at[k];
+                                    }
+                                }
+                                gdn[(size_t) ((R + hc_inj) * T + t * hc + s)] += (float) dr_acc;
+                            }
+                        }
+                        if (want_lin_up) {
+                            hooks.on_linear(GraphInspector::canonical_tensor_name(wu_up->name), wu_up,
+                                            act, nullptr, G_up_hook.data(), T, hc * n_embd, R);
+                        }
+                        accum_move_or_add(grads, x, x->ne, std::move(gx), imp.n_threads);
+                        accum_move_or_add(grads, w_norm, w_norm->ne, std::move(gwn), imp.n_threads);
+                        accum_move_or_add(grads, dn, dn->ne, std::move(gdn), imp.n_threads);
+                        if (need_wup_grad) accum_broadcast(grads, w_up, w_up->ne, gwup.data(), w_up->ne, 1.0f);
+                        op_handled = true;
+                    }
+                }
+                break;
+            }
+            case GGML_OP_SSM_CONV: {
+                const bool is_tree = (nd.op_params[GGML_TREE1SEQ_CONV_OP_PARAM] == GGML_TREE1SEQ_CONV_MAGIC);
+                const bool is_leaf = (nd.op_params[0] != 0);
+                if (imp.enable_gdn_grad && !is_tree && !is_leaf && nd.src[0] && nd.src[1]) {
+                    const int64_t nc  = nd.src[1]->ne[0];
+                    const int64_t ncs = nd.src[0]->ne[0];
+                    const int64_t nr  = nd.src[0]->ne[1];
+                    const int64_t n_t = nd.ne[1];
+                    const int64_t n_s = nd.ne[2];
+                    if ((size_t) idx < imp.used_mask.size()) imp.used_mask[(size_t) idx] |= Impl::CAP_NEED_AUX;
+                    if (nd.ne[0] == nr && ncs == nc - 1 + n_t && (int64_t) nd.aux_f32.size() == nc * nr) {
+                        std::vector<float> gs0((size_t) (ncs * nr * n_s), 0.0f);
+                        if (amp_ssm_conv_bwd_cpu(g_out.data(), nd.aux_f32.data(), nc, ncs, nr, n_t, n_s, gs0.data(), imp.n_threads)) {
+                            accum_move_or_add(grads, nd.src[0], nd.src[0]->ne, std::move(gs0), imp.n_threads);
+                            op_handled = true;
+                        }
+                    }
+                }
+                if (!op_handled) {
+                    record_drop(nd.op, g_out, nel, imp.enable_gdn_grad ? "incomplete capture on" : "disabled gdn_grad on");
+                }
+                break;
+            }
+            case GGML_OP_GATED_DELTA_NET: {
+                const bool is_tree   = (nd.op_params[GGML_TREE1SEQ_GDN_OP_PARAM] == GGML_TREE1SEQ_GDN_MAGIC);
+                const bool has_pref  = (nd.op_params[2] > 0);
+                if (imp.enable_gdn_grad && !is_tree && !has_pref &&
+                    nd.src[0] && nd.src[1] && nd.src[2] && nd.src[3] && nd.src[4] && nd.src[5]) {
+                    int64_t qn[4] = {}, kn[4] = {}, vn[4] = {}, gn[4] = {}, bn[4] = {}, sn[4] = {};
+                    const auto * qv = imp.get_val(nd.src[0], qn);
+                    const auto * kv = imp.get_val(nd.src[1], kn);
+                    const auto * vv = imp.get_val(nd.src[2], vn);
+                    const auto * gv = imp.get_val(nd.src[3], gn);
+                    const auto * bv = imp.get_val(nd.src[4], bn);
+                    const auto * sv = imp.get_val(nd.src[5], sn);
+                    if (qv && kv && vv && gv && bv && sv) {
+                        const int64_t S_v = vn[0], H = vn[1], T = vn[2], B = vn[3];
+                        const int64_t H_q = qn[1], H_k = kn[1], B_q = qn[3], B_k = kn[3], G_d = gn[0];
+                        const int64_t attn_elems = S_v * H * T * B;
+                        const bool state_ok = ((int64_t) sv->size() == S_v * S_v * H * B);
+                        if (state_ok && S_v > 0 && attn_elems > 0 && attn_elems <= nel &&
+                            qn[0] == S_v && kn[0] == S_v && qn[2] == T && kn[2] == T &&
+                            gn[1] == H && gn[2] == T && gn[3] == B &&
+                            bn[0] == 1 && bn[1] == H && bn[2] == T && bn[3] == B) {
+                            std::vector<float> gq(qv->size()), gk(kv->size()), gvv(vv->size()), gg(gv->size()), gbeta(bv->size());
+                            if (amp_gdn_bwd_cpu(
+                                    qv->data(), kv->data(), vv->data(), gv->data(), bv->data(),
+                                    sv->data(),
+                                    g_out.data(),
+                                    S_v, H, H_q, H_k, T, B, B_q, B_k, G_d,
+                                    gq.data(), gk.data(), gvv.data(), gg.data(), gbeta.data(), nullptr, imp.n_threads)) {
+                                accum_move_or_add(grads, nd.src[0], nd.src[0]->ne, std::move(gq), imp.n_threads);
+                                accum_move_or_add(grads, nd.src[1], nd.src[1]->ne, std::move(gk), imp.n_threads);
+                                accum_move_or_add(grads, nd.src[2], nd.src[2]->ne, std::move(gvv), imp.n_threads);
+                                accum_move_or_add(grads, nd.src[3], nd.src[3]->ne, std::move(gg), imp.n_threads);
+                                accum_move_or_add(grads, nd.src[4], nd.src[4]->ne, std::move(gbeta), imp.n_threads);
+                                op_handled = true;
+                            }
+                        }
+                    }
+                }
+                if (!op_handled) {
+                    record_drop(nd.op, g_out, nel, imp.enable_gdn_grad ? "incomplete capture on" : "disabled gdn_grad on");
+                }
+                break;
+            }
+            default: {
+                record_drop(nd.op, g_out, nel, "unhandled op");
+                if (imp.strict_unhandled) {
+                    if (err_out) *err_out = std::string("unhandled op in reverse tape: ") + ggml_op_name(nd.op);
+                    return false;
+                }
+                break;
+            }
+        }
+        if (!op_handled && !drop_recorded) {
+            record_drop(nd.op, g_out, nel, "incomplete input/aux capture on");
+            if (imp.strict_unhandled) {
+                if (err_out) *err_out = std::string("incomplete input/aux capture in reverse tape: ") + ggml_op_name(nd.op);
+                return false;
+            }
+        }
+    }
+
+    if (imp.strict_unhandled && imp.n_dropped_ops > 0) {
+        if (err_out) *err_out = "reverse tape dropped non-zero gradient under strict mode";
+        return false;
+    }
+    return true;
+}
+
+// =================================================================================================
+// 3. `.ampyaqa` Atomic Binary Format Writer/Reader + Native YAQA Collection Driver
+// =================================================================================================
+
+namespace {
+
+static constexpr char     AMPYAQ_MAGIC[8]    = { 'A', 'M', 'P', 'Y', 'A', 'Q', '0', '1' };
+
+struct YaqaFileHdr {
+    char     magic[8];
+    uint32_t version;
+    uint32_t endian_magic;
+    uint64_t model_file_size;
+    uint8_t  model_sha256[32];
+    uint64_t toc_off;
+    uint64_t toc_size;
+    uint64_t toc_count;
+    uint8_t  toc_sha256[32];
+};
+
+static bool pack_full_to_triu_f32(const double * full, int64_t N, std::vector<float> & triu) {
+    const size_t ntri = (size_t) N * (size_t) (N + 1) / 2u;
+    triu.resize(ntri);
+    size_t pos = 0;
+    for (int64_t r = 0; r < N; ++r) {
+        for (int64_t c = r; c < N; ++c) {
+            triu[pos++] = (float) (0.5 * (full[(size_t) r * (size_t) N + (size_t) c] +
+                                          full[(size_t) c * (size_t) N + (size_t) r]));
+        }
+    }
+    return true;
+}
+
+static void normalize_diag_vec_f64_to_f32(const double * src, int64_t N, std::vector<float> & dst) {
+    dst.assign((size_t) N, 1.0f);
+    if (!src || N <= 0) return;
+    double sum = 0.0;
+    for (int64_t i = 0; i < N; ++i) {
+        const double v = std::isfinite(src[i]) ? std::max(0.0, src[i]) : 0.0;
+        sum += v;
+    }
+    const double mean = sum / (double) N;
+    if (!(mean > 1e-30) || !std::isfinite(mean)) return;
+    double mean2 = 0.0;
+    std::vector<double> tmp((size_t) N);
+    for (int64_t i = 0; i < N; ++i) {
+        const double v = std::isfinite(src[i]) ? std::max(0.0, src[i]) : 0.0;
+        tmp[(size_t) i] = std::max(1e-6, v / mean);
+        mean2 += tmp[(size_t) i];
+    }
+    mean2 /= (double) N;
+    const double inv2 = (mean2 > 1e-30) ? (1.0 / mean2) : 1.0;
+    for (int64_t i = 0; i < N; ++i) dst[(size_t) i] = (float) (tmp[(size_t) i] * inv2);
+}
+
+static double compute_cal_raw_b_mean(const AmpHessGroupData & hg) {
+    if (hg.K <= 0) return 1.0;
+    auto triu_mean = [&](const float * triu) -> double {
+        if (!triu) return 0.0;
+        double s = 0.0;
+        size_t pos = 0;
+        for (int64_t r = 0; r < hg.K; ++r) {
+            const double v = std::isfinite(triu[pos]) ? std::max(0.0, (double) triu[pos]) : 0.0;
+            s += v;
+            pos += (size_t) (hg.K - r);
+        }
+        return s / (double) hg.K;
+    };
+    if (hg.kind == AMP_HESS_FULL_TRIU) {
+        if ((int64_t) hg.diag_f64.size() >= hg.K) {
+            double s = 0.0;
+            for (int64_t c = 0; c < hg.K; ++c) s += std::isfinite(hg.diag_f64[(size_t) c]) ? std::max(0.0, hg.diag_f64[(size_t) c]) : 0.0;
+            const double m = s / (double) hg.K;
+            if (m > 0.0 && std::isfinite(m)) return m;
+        }
+        const double tm = triu_mean(hg.shared_triu_f32.data());
+        return (tm > 0.0 && std::isfinite(tm)) ? tm : 1.0;
+    }
+    if (!hg.shared_triu_f32.empty()) {
+        const double tm = triu_mean(hg.shared_triu_f32.data());
+        if (tm > 0.0 && std::isfinite(tm)) return tm;
+    }
+    if ((hg.kind == AMP_HESS_DIAG_ONLY || hg.kind == AMP_HESS_MOE_SHARED_PLUS_DIAG) &&
+        hg.n_experts > 0 && (int64_t) hg.diag_f64.size() >= hg.n_experts * hg.K) {
+        double wsum = 0.0, dsum = 0.0;
+        for (int64_t e = 0; e < hg.n_experts; ++e) {
+            const double w = (!hg.expert_counts.empty() && (size_t) e < hg.expert_counts.size())
+                ? (double) hg.expert_counts[(size_t) e] : 1.0;
+            if (!hg.expert_counts.empty() && hg.expert_counts[(size_t) e] == 0u) continue;
+            const double * de = hg.diag_f64.data() + (size_t) e * (size_t) hg.K;
+            double es = 0.0;
+            for (int64_t c = 0; c < hg.K; ++c) es += std::isfinite(de[(size_t) c]) ? std::max(0.0, de[(size_t) c]) : 0.0;
+            if (es > 0.0) {
+                dsum += w * (es / (double) hg.K);
+                wsum += w;
+            }
+        }
+        if (wsum > 0.0) return dsum / wsum;
+    }
+    return 1.0;
+}
+
+static void extract_cal_diag_norm_slices(
+        const AmpHessGroupData & hg,
+        int64_t K,
+        int64_t E_expected,
+        bool is_moe,
+        std::vector<float> & out_norm) {
+    const int64_t n_slices = is_moe ? std::max<int64_t>(1, E_expected) : 1;
+    out_norm.assign((size_t) n_slices * (size_t) K, 1.0f);
+    if (hg.K != K || K <= 0) return;
+
+    const bool is_unaligned = is_moe && amp_is_unaligned_moe_name(hg.rep_name);
+    for (int64_t e = 0; e < n_slices; ++e) {
+        std::vector<double> d_rec;
+        if (!AmpCalReader::reconstruct_slice_diag(hg, is_moe ? e : -1, d_rec) || (int64_t) d_rec.size() != K) {
+            continue;
+        }
+        if (is_unaligned && hg.expert_counts.size() > (size_t) e && hg.expert_counts[(size_t) e] == 0u) {
+            // Leave cold unaligned ffn_down_exps uniform 1.0f
+            continue;
+        }
+        std::vector<float> slice_norm;
+        normalize_diag_vec_f64_to_f32(d_rec.data(), K, slice_norm);
+        std::memcpy(out_norm.data() + (size_t) e * (size_t) K, slice_norm.data(), (size_t) K * sizeof(float));
+    }
+}
+
+} // namespace
+
+double amp_yaqa_sample_fisher_grad_full(
+        const float * logits,
+        int32_t n_vocab,
+        int32_t n_draws,
+        uint64_t rng_seed,
+        float * gz_out) {
+    if (!logits || !gz_out || n_vocab <= 0) return -1.0;
+    const int32_t draws = std::clamp<int32_t>(n_draws, 1, 8);
+
+    float mx = -1e30f;
+    for (int32_t v = 0; v < n_vocab; ++v) {
+        if (!std::isfinite(logits[v])) return -1.0;
+        if (logits[v] > mx) mx = logits[v];
+    }
+    double se = 0.0;
+    for (int32_t v = 0; v < n_vocab; ++v) {
+        const float ev = std::exp(logits[v] - mx);
+        gz_out[v] = ev;
+        se += (double) ev;
+    }
+    const double inv_se = 1.0 / std::max(se, 1e-30);
+    for (int32_t v = 0; v < n_vocab; ++v) {
+        gz_out[v] = (float) ((double) gz_out[v] * inv_se);
+    }
+
+    PortableRng tok_rng(rng_seed);
+    std::array<std::pair<double, int32_t>, 8> u_ord{};
+    for (int32_t d = 0; d < draws; ++d) {
+        u_ord[(size_t) d] = { (double) (tok_rng.next_u64() >> 11) * (1.0 / 9007199254740992.0), d };
+    }
+    std::sort(u_ord.begin(), u_ord.begin() + draws,
+              [](const auto & a, const auto & b) { return a.first < b.first; });
+
+    int32_t last_pos = n_vocab - 1;
+    for (int32_t v = n_vocab - 1; v >= 0; --v) {
+        if (gz_out[v] > 0.0f) { last_pos = v; break; }
+    }
+    std::array<int32_t, 8> chosen_y{};
+    chosen_y.fill(last_pos);
+    int32_t next_d = 0;
+    double cdf = 0.0;
+    for (int32_t v = 0; v < n_vocab && next_d < draws; ++v) {
+        cdf += (double) gz_out[v];
+        while (next_d < draws && cdf >= u_ord[(size_t) next_d].first) {
+            chosen_y[(size_t) u_ord[(size_t) next_d].second] = v;
+            ++next_d;
+        }
+    }
+
+    double nll_sum = 0.0;
+    for (int32_t d = 0; d < draws; ++d) {
+        const double py = std::max((double) gz_out[chosen_y[(size_t) d]], 1e-30);
+        nll_sum += -std::log(py);
+    }
+    for (int32_t d = 1; d < draws; ++d) {
+        std::memcpy(gz_out + (size_t) d * (size_t) n_vocab, gz_out, (size_t) n_vocab * sizeof(float));
+    }
+    for (int32_t d = 0; d < draws; ++d) {
+        gz_out[(size_t) d * (size_t) n_vocab + (size_t) chosen_y[(size_t) d]] -= 1.0f;
+    }
+    return nll_sum / (double) draws;
+}
+
+double amp_yaqa_sample_fisher_grad_sparse(
+        const float * logits,
+        int32_t n_vocab,
+        AmpYaqaTarget target,
+        int32_t sampler_top_k,
+        double sampler_temp,
+        double sampler_top_p,
+        double sampler_min_p,
+        int32_t n_draws,
+        uint64_t rng_seed,
+        float * gz_out) {
+    if (!logits || !gz_out || n_vocab <= 0) return -1.0;
+    for (int32_t v = 0; v < n_vocab; ++v) {
+        if (!std::isfinite(logits[v])) return -1.0;
+    }
+
+    kld_topk::sampler_params sp_eff;
+    if (target == AMP_YAQA_TARGET_EAR50) {
+        sp_eff.top_k = 50;
+        sp_eff.temp  = 1.0;
+        sp_eff.top_p = 1.0;
+        sp_eff.min_p = 0.0;
+    } else {
+        sp_eff.top_k = std::clamp<int>(sampler_top_k, 1, kld_topk::MAX_SAMPLER_K);
+        sp_eff.temp  = (sampler_temp > 1e-6) ? sampler_temp : 1.0;
+        sp_eff.top_p = std::clamp(sampler_top_p, 1e-4, 1.0);
+        sp_eff.min_p = std::clamp(sampler_min_p, 0.0, 1.0);
+    }
+
+    const int32_t draws = std::clamp<int32_t>(n_draws, 1, 8);
+    const kld_topk::sampler_dist dp = kld_topk::apply_sampler(logits, n_vocab, sp_eff);
+    std::memset(gz_out, 0, (size_t) draws * (size_t) n_vocab * sizeof(float));
+    if (dp.n <= 0) return 0.0;
+
+    const float inv_t_f = (float) ((sp_eff.temp > 1e-6) ? (1.0 / sp_eff.temp) : 1.0);
+    for (int i = 0; i < dp.n; ++i) {
+        gz_out[dp.id[i]] = (float) (dp.p[i] * (double) inv_t_f);
+    }
+
+    PortableRng tok_rng(rng_seed);
+    std::array<std::pair<double, int32_t>, 8> u_ord{};
+    for (int32_t d = 0; d < draws; ++d) {
+        u_ord[(size_t) d] = { (double) (tok_rng.next_u64() >> 11) * (1.0 / 9007199254740992.0), d };
+    }
+    std::sort(u_ord.begin(), u_ord.begin() + draws,
+              [](const auto & a, const auto & b) { return a.first < b.first; });
+
+    std::array<int, 8> chosen_idx{};
+    chosen_idx.fill(dp.n - 1);
+    int32_t next_d = 0;
+    double cdf = 0.0;
+    for (int i = 0; i < dp.n && next_d < draws; ++i) {
+        cdf += dp.p[i];
+        while (next_d < draws && cdf >= u_ord[(size_t) next_d].first) {
+            chosen_idx[(size_t) u_ord[(size_t) next_d].second] = i;
+            ++next_d;
+        }
+    }
+
+    double nll_sum = 0.0;
+    for (int32_t d = 0; d < draws; ++d) {
+        const double py = std::max(dp.p[chosen_idx[(size_t) d]], 1e-30);
+        nll_sum += -std::log(py);
+    }
+    for (int32_t d = 1; d < draws; ++d) {
+        std::memcpy(gz_out + (size_t) d * (size_t) n_vocab, gz_out, (size_t) n_vocab * sizeof(float));
+    }
+    for (int32_t d = 0; d < draws; ++d) {
+        gz_out[(size_t) d * (size_t) n_vocab + (size_t) dp.id[chosen_idx[(size_t) d]]] -= inv_t_f;
+    }
+    return nll_sum / (double) draws;
+}
+
+void amp_yaqa_finalize_moe_diag_rows(
+        int64_t E,
+        int64_t M,
+        const std::vector<double> & A_acc,
+        const std::vector<uint64_t> & expert_hits,
+        std::vector<float> & out_em,
+        bool align_outputs,
+        double prior_weight,
+        int32_t hits_per_event,
+        std::vector<float> * expert_trace_out,
+        std::vector<float> * expert_freq_out,
+        const std::vector<uint64_t> * freq_hits_override) {
+    if (E <= 0 || M <= 0) {
+        out_em.clear();
+        if (expert_trace_out) expert_trace_out->clear();
+        if (expert_freq_out)  expert_freq_out->clear();
+        return;
+    }
+    out_em.assign((size_t) E * (size_t) M, 1.0f);
+    if (expert_trace_out) expert_trace_out->assign((size_t) E, 1.0f);
+    if (expert_freq_out)  expert_freq_out->assign((size_t) E, 1.0f / (float) E);
+    if (A_acc.size() < (size_t) E * (size_t) M) return;
+
+    const double draws_div = (double) std::max<int32_t>(1, hits_per_event);
+    const double tau = std::max(0.0, prior_weight);
+
+    std::vector<double> pooled_acc((size_t) M, 0.0);
+    std::vector<float>  raw_norm_em((size_t) E * (size_t) M, 1.0f);
+    std::vector<uint8_t> valid_ex((size_t) E, 0u);
+    std::vector<double> ex_raw_trace((size_t) E, 0.0);
+    std::vector<float>  tmp_row((size_t) M);
+    uint64_t total_valid_hits   = 0;
+    uint64_t total_routing_hits = 0;
+    const std::vector<uint64_t> & freq_src = freq_hits_override ? *freq_hits_override : expert_hits;
+    double global_trace_num = 0.0;
+
+    for (int64_t ex = 0; ex < E; ++ex) {
+        const uint64_t fcnt = ((size_t) ex < freq_src.size()) ? freq_src[(size_t) ex] : 0u;
+        total_routing_hits += fcnt;
+        const uint64_t hcnt = ((size_t) ex < expert_hits.size()) ? expert_hits[(size_t) ex] : 0u;
+        if (hcnt == 0u) continue;
+        const double * src = A_acc.data() + (size_t) ex * (size_t) M;
+        double rsum = 0.0;
+        for (int64_t r = 0; r < M; ++r) {
+            if (std::isfinite(src[(size_t) r]) && src[(size_t) r] > 0.0) rsum += src[(size_t) r];
+        }
+        if (!(rsum > 1e-30) || !std::isfinite(rsum)) continue;
+
+        normalize_diag_vec_f64_to_f32(src, M, tmp_row);
+        std::memcpy(raw_norm_em.data() + (size_t) ex * (size_t) M, tmp_row.data(), (size_t) M * sizeof(float));
+        valid_ex[(size_t) ex] = 1u;
+        total_valid_hits += hcnt;
+        ex_raw_trace[(size_t) ex] = rsum / ((double) M * (double) hcnt);
+        global_trace_num += rsum / (double) M;
+        if (align_outputs) {
+            const double hw = (double) hcnt;
+            for (int64_t r = 0; r < M; ++r) {
+                pooled_acc[(size_t) r] += hw * (double) tmp_row[(size_t) r];
+            }
+        }
+    }
+
+    std::vector<float> prior_prof((size_t) M, 1.0f);
+    if (align_outputs && total_valid_hits > 0u) {
+        normalize_diag_vec_f64_to_f32(pooled_acc.data(), M, prior_prof);
+    }
+
+    const double mean_trace = (total_valid_hits > 0u && global_trace_num > 0.0)
+        ? (global_trace_num / (double) total_valid_hits)
+        : 1.0;
+    const double inv_mean_trace = (mean_trace > 1e-30 && std::isfinite(mean_trace)) ? (1.0 / mean_trace) : 1.0;
+
+    std::vector<double> shrunk_d((size_t) M);
+    for (int64_t ex = 0; ex < E; ++ex) {
+        const uint64_t hcnt = ((size_t) ex < expert_hits.size()) ? expert_hits[(size_t) ex] : 0u;
+        const uint64_t fcnt = ((size_t) ex < freq_src.size()) ? freq_src[(size_t) ex] : 0u;
+        const double n_eff  = (double) hcnt / draws_div;
+        const double alpha  = (!valid_ex[(size_t) ex]) ? 0.0
+                            : ((tau > 0.0) ? (n_eff / (n_eff + tau)) : 1.0);
+
+        if (!valid_ex[(size_t) ex] || alpha <= 1e-12) {
+            std::memcpy(out_em.data() + (size_t) ex * (size_t) M, prior_prof.data(), (size_t) M * sizeof(float));
+        } else if (alpha >= 1.0 - 1e-12) {
+            std::memcpy(out_em.data() + (size_t) ex * (size_t) M, raw_norm_em.data() + (size_t) ex * (size_t) M, (size_t) M * sizeof(float));
+        } else {
+            const float * u_ex = raw_norm_em.data() + (size_t) ex * (size_t) M;
+            const double one_m_a = 1.0 - alpha;
+            for (int64_t r = 0; r < M; ++r) {
+                shrunk_d[(size_t) r] = alpha * (double) u_ex[(size_t) r] + one_m_a * (double) prior_prof[(size_t) r];
+            }
+            normalize_diag_vec_f64_to_f32(shrunk_d.data(), M, tmp_row);
+            std::memcpy(out_em.data() + (size_t) ex * (size_t) M, tmp_row.data(), (size_t) M * sizeof(float));
+        }
+
+        if (expert_trace_out) {
+            const double rel_tr = valid_ex[(size_t) ex] ? (ex_raw_trace[(size_t) ex] * inv_mean_trace) : 1.0;
+            const double st = alpha * rel_tr + (1.0 - alpha) * 1.0;
+            (*expert_trace_out)[(size_t) ex] = (std::isfinite(st) && st > 0.0) ? (float) st : 1.0f;
+        }
+        if (expert_freq_out) {
+            (*expert_freq_out)[(size_t) ex] = (total_routing_hits > 0u)
+                ? (float) ((double) fcnt / (double) total_routing_hits)
+                : (1.0f / (float) E);
+        }
+    }
+}
+
+AmpYaqaReader::~AmpYaqaReader() { close(); }
+void AmpYaqaReader::close() {
+    version_ = 0;
+    path_.clear();
+    toc_.clear();
+    name_to_idx_.clear();
+    file_size_ = 0;
+    model_file_size_ = 0;
+    ple_file_size_ = 0;
+    model_sha256_.fill(0u);
+    ple_sha256_.fill(0u);
+    toc_sha256_.fill(0u);
+}
+
+bool AmpYaqaReader::open(const std::string & path, std::string * err) {
+    close();
+    std::error_code ec;
+    file_size_ = fs::file_size(fs::path(path), ec);
+    if (ec || file_size_ < sizeof(YaqaFileHdr)) {
+        if (err) *err = "cannot open or file too small: " + path;
+        return false;
+    }
+    std::ifstream ifs(fs::path(path), std::ios::binary);
+    if (!ifs) {
+        if (err) *err = "cannot open " + path;
+        return false;
+    }
+    YaqaFileHdr hdr{};
+    ifs.read(reinterpret_cast<char *>(&hdr), sizeof(hdr));
+    if (std::memcmp(hdr.magic, AMPYAQ_MAGIC, 8) != 0 ||
+        (hdr.version < AMPYAQ_VERSION_V1 || hdr.version > AMPYAQ_VERSION) ||
+        hdr.endian_magic != AMPCAL_ENDIAN_LE) {
+        if (err) *err = "invalid .ampyaqa header";
+        return false;
+    }
+    if (hdr.toc_off < sizeof(YaqaFileHdr) || hdr.toc_size > file_size_ ||
+        hdr.toc_off > file_size_ - hdr.toc_size || hdr.toc_count > 100000u) {
+        if (err) *err = "corrupt .ampyaqa TOC bounds";
+        return false;
+    }
+    std::vector<char> toc_buf((size_t) hdr.toc_size);
+    ifs.seekg((std::streamoff) hdr.toc_off, std::ios::beg);
+    ifs.read(toc_buf.data(), (std::streamsize) hdr.toc_size);
+    if ((uint64_t) ifs.gcount() != hdr.toc_size) {
+        if (err) *err = "short read on .ampyaqa TOC";
+        return false;
+    }
+    Sha256 sha;
+    sha.update(toc_buf.data(), toc_buf.size());
+    const auto got_sha = sha.finish();
+    if (std::memcmp(got_sha.data(), hdr.toc_sha256, 32) != 0) {
+        if (err) *err = "SHA-256 mismatch on .ampyaqa TOC";
+        return false;
+    }
+
+    const char * p = toc_buf.data();
+    const char * end = p + toc_buf.size();
+    auto rd = [&](void * dst, size_t n) -> bool {
+        if ((size_t) (end - p) < n) return false;
+        std::memcpy(dst, p, n);
+        p += n;
+        return true;
+    };
+
+    toc_.reserve((size_t) hdr.toc_count);
+    for (uint64_t i = 0; i < hdr.toc_count; ++i) {
+        TocEntry e;
+        uint32_t slen = 0;
+        if (!rd(&slen, 4) || slen > 4096u) return false;
+        e.name.resize(slen);
+        if (slen > 0 && !rd(e.name.data(), slen)) return false;
+        if (!rd(&e.M, 8) || !rd(&e.K, 8)) return false;
+        if (hdr.version >= AMPYAQ_VERSION_V2) {
+            if (!rd(&e.E, 8)) return false;
+        } else {
+            e.E = 1;
+        }
+        if (!rd(&e.a_is_diag, 1)) return false;
+        if (hdr.version >= AMPYAQ_VERSION_V3) {
+            if (!rd(&e.raw_trace, 8)) return false;
+        } else {
+            e.raw_trace = 0.0;
+        }
+        if (!rd(&e.file_off, 8) || !rd(&e.byte_size, 8) || !rd(e.sha256.data(), 32)) {
+            return false;
+        }
+        if (e.M <= 0 || e.K <= 0 || e.M > AMPCAL_MAX_K || e.K > AMPCAL_MAX_K ||
+            e.E < 1 || e.E > AMPCAL_MAX_EXPS || e.a_is_diag > 2u ||
+            (hdr.version == AMPYAQ_VERSION_V1 && e.a_is_diag > 1u) ||
+            (e.a_is_diag == 0u && e.E != 1) ||
+            !std::isfinite(e.raw_trace) || e.raw_trace < 0.0 ||
+            e.file_off < sizeof(YaqaFileHdr) || e.byte_size > file_size_ ||
+            e.file_off > file_size_ - e.byte_size ||
+            e.file_off + e.byte_size > hdr.toc_off) {
+            return false;
+        }
+        if (!name_to_idx_.emplace(e.name, toc_.size()).second) return false;
+        toc_.push_back(std::move(e));
+    }
+    if (hdr.version >= AMPYAQ_VERSION) {
+        if (!rd(&ple_file_size_, 8) || !rd(ple_sha256_.data(), 32)) return false;
+    } else {
+        ple_file_size_ = 0;
+        ple_sha256_.fill(0u);
+    }
+    if (p != end) return false;
+
+    version_         = hdr.version;
+    path_            = path;
+    model_file_size_ = hdr.model_file_size;
+    std::memcpy(model_sha256_.data(), hdr.model_sha256, 32);
+    std::memcpy(toc_sha256_.data(), hdr.toc_sha256, 32);
+    return true;
+}
+
+bool AmpYaqaReader::has_tensor(const std::string & name) const {
+    return name_to_idx_.count(name) > 0;
+}
+
+bool AmpYaqaReader::tensor_has_full_a(const std::string & name) const {
+    auto it = name_to_idx_.find(name);
+    if (it == name_to_idx_.end()) return false;
+    return toc_[it->second].a_is_diag == 0u;
+}
+
+bool AmpYaqaReader::tensor_has_diag_a(const std::string & name) const {
+    auto it = name_to_idx_.find(name);
+    if (it == name_to_idx_.end()) return false;
+    return toc_[it->second].a_is_diag != 0u;
+}
+
+bool AmpYaqaReader::tensor_has_moe_diag_a(const std::string & name) const {
+    auto it = name_to_idx_.find(name);
+    if (it == name_to_idx_.end()) return false;
+    return toc_[it->second].a_is_diag == 2u;
+}
+
+int64_t AmpYaqaReader::tensor_n_experts(const std::string & name) const {
+    auto it = name_to_idx_.find(name);
+    if (it == name_to_idx_.end()) return 0;
+    return toc_[it->second].E;
+}
+
+double AmpYaqaReader::tensor_raw_trace(const std::string & name) const {
+    auto it = name_to_idx_.find(name);
+    if (it == name_to_idx_.end()) return 0.0;
+    return toc_[it->second].raw_trace;
+}
+
+std::vector<std::string> AmpYaqaReader::tensor_names() const {
+    std::vector<std::string> out;
+    out.reserve(toc_.size());
+    for (const auto & e : toc_) out.push_back(e.name);
+    return out;
+}
+
+bool AmpYaqaReader::load_factor(const std::string & name, AmpYaqaFactor & out, std::string * err) const {
+    auto it = name_to_idx_.find(name);
+    if (it == name_to_idx_.end()) return false;
+    const auto & e = toc_[it->second];
+
+    std::ifstream ifs(fs::path(path_), std::ios::binary);
+    if (!ifs) {
+        if (err) *err = "cannot reopen " + path_;
+        return false;
+    }
+    std::vector<char> raw((size_t) e.byte_size);
+    ifs.seekg((std::streamoff) e.file_off, std::ios::beg);
+    ifs.read(raw.data(), (std::streamsize) e.byte_size);
+    if ((uint64_t) ifs.gcount() != e.byte_size) {
+        if (err) *err = "short read on YAQA factor " + name;
+        return false;
+    }
+    Sha256 sha;
+    sha.update(raw.data(), raw.size());
+    const auto got = sha.finish();
+    if (std::memcmp(got.data(), e.sha256.data(), 32) != 0) {
+        if (err) *err = "SHA-256 mismatch on YAQA factor " + name;
+        return false;
+    }
+
+    const size_t n_a = (e.a_is_diag == 2u)
+        ? ((size_t) e.E * (size_t) e.M)
+        : ((e.a_is_diag == 1u) ? (size_t) e.M : ((size_t) e.M * (size_t) (e.M + 1) / 2u));
+    const size_t n_moe_meta = (version_ >= AMPYAQ_VERSION_V3 && e.a_is_diag == 2u) ? (2u * (size_t) e.E) : 0u;
+    const size_t n_a_tot = n_a + n_moe_meta;
+    const size_t n_b = (size_t) e.K * (size_t) (e.K + 1) / 2u;
+    const size_t expect_ab = (n_a_tot + n_b) * sizeof(float);
+    const size_t expect_a  = n_a_tot * sizeof(float);
+    if (raw.size() != expect_ab && raw.size() != expect_a) {
+        if (err) *err = "size mismatch on YAQA factor " + name;
+        return false;
+    }
+    out.tensor_name   = e.name;
+    out.M             = e.M;
+    out.K             = e.K;
+    out.E             = e.E;
+    out.a_is_diag     = (e.a_is_diag != 0u);
+    out.a_is_moe_diag = (e.a_is_diag == 2u);
+    out.raw_trace     = e.raw_trace;
+    out.A_triu_f32.resize(n_a);
+    std::memcpy(out.A_triu_f32.data(), raw.data(), n_a * sizeof(float));
+    if (n_moe_meta > 0u) {
+        out.expert_trace_f32.resize((size_t) e.E);
+        out.expert_freq_f32.resize((size_t) e.E);
+        std::memcpy(out.expert_trace_f32.data(), raw.data() + n_a * sizeof(float), (size_t) e.E * sizeof(float));
+        std::memcpy(out.expert_freq_f32.data(), raw.data() + (n_a + (size_t) e.E) * sizeof(float), (size_t) e.E * sizeof(float));
+    } else {
+        out.expert_trace_f32.clear();
+        out.expert_freq_f32.clear();
+    }
+    if (raw.size() == expect_ab) {
+        out.B_triu_f32.resize(n_b);
+        std::memcpy(out.B_triu_f32.data(), raw.data() + n_a_tot * sizeof(float), n_b * sizeof(float));
+    } else {
+        out.B_triu_f32.clear();
+    }
+    return true;
+}
+
+std::string amp_compute_yaqa_cache_hex(
+        const std::array<uint8_t, 32> & model_sha,
+        const std::array<uint8_t, 32> & cal_toc_sha,
+        const AmpYaqaOptions & opts) {
+    Sha256 ysha;
+    ysha.update_str("amp-autoyaqa-v7");
+    ysha.update(model_sha.data(), 32);
+    ysha.update(cal_toc_sha.data(), 32);
+    if (!opts.ple_path.empty()) {
+        ysha.update_str("ple:");
+        ysha.update_str(opts.ple_path);
+        std::array<uint8_t, 32> ple_sha{};
+        uint64_t ple_sz = 0;
+        if (fingerprint_file_sha256(opts.ple_path, ple_sha, ple_sz)) {
+            ysha.update_pod(ple_sz);
+            ysha.update(ple_sha.data(), 32);
+        } else {
+            return "";
+        }
+    }
+    if (opts.calib_text_path.empty()) {
+        ysha.update_str("builtin-tmpl-v2-ps1");
+    } else {
+        ysha.update_str("file-sha-ps1-v2:");
+        ysha.update_str(opts.calib_text_path);
+        std::array<uint8_t, 32> fsha{};
+        uint64_t fsz = 0;
+        if (fingerprint_file_sha256(opts.calib_text_path, fsha, fsz)) {
+            ysha.update_pod(fsz);
+            ysha.update(fsha.data(), 32);
+        } else {
+            return "";
+        }
+    }
+    const uint32_t ylv = (uint32_t) opts.level;
+    ysha.update_pod(ylv);
+    if (opts.target != AMP_YAQA_TARGET_FULL) {
+        const uint32_t yt = (uint32_t) opts.target;
+        ysha.update_pod(yt);
+        ysha.update_pod(opts.sampler_top_k);
+        ysha.update_pod(opts.sampler_temp);
+        ysha.update_pod(opts.sampler_top_p);
+        ysha.update_pod(opts.sampler_min_p);
+    }
+    ysha.update_pod(opts.iters);
+    ysha.update_pod(opts.n_tokens);
+    ysha.update_pod(opts.seq_len);
+    ysha.update_pod(opts.yaqa_draws);
+    ysha.update_pod(opts.max_yaqa_m);
+    ysha.update_pod(opts.seed);
+    const uint8_t y_gdn    = opts.enable_gdn_grad ? 1u : 0u;
+    const uint8_t y_kcb    = opts.keep_cal_b ? 1u : 0u;
+    const uint8_t y_moe    = opts.include_moe_diag ? 1u : 0u;
+    const uint8_t y_strict = opts.strict_tape ? 1u : 0u;
+    ysha.update_pod(y_gdn);
+    ysha.update_pod(y_kcb);
+    ysha.update_pod(y_moe);
+    ysha.update_pod(y_strict);
+    return Sha256::to_hex(ysha.finish());
+}
+
+AmpYaqaSummary amp_run_yaqa_collection(const AmpYaqaOptions & opts) {
+    AmpYaqaSummary sum;
+    const auto t0 = std::chrono::steady_clock::now();
+
+    if (opts.model_path.empty() || opts.cal_path.empty() || opts.out_path.empty()) {
+        sum.error_msg = "model_path, cal_path, and out_path are required for YAQA";
+        return sum;
+    }
+
+    AmpCalReader cal;
+    std::string cerr;
+    if (!cal.open(opts.cal_path, &cerr)) {
+        sum.error_msg = "failed opening .ampcal for YAQA: " + cerr;
+        return sum;
+    }
+
+    AmpModelSource model_src;
+    std::string src_err;
+    if (!amp_inspect_model_sources(opts.model_path, opts.ple_path, model_src, &src_err, false)) {
+        sum.error_msg = "failed inspecting model sources for YAQA: " + src_err;
+        return sum;
+    }
+
+    std::array<uint8_t, 32> model_sha{}, ple_sha{};
+    uint64_t model_sz = 0, ple_sz = 0;
+    if (!compute_model_source_fingerprint(opts.model_path, opts.ple_path, model_sha, model_sz, ple_sha, ple_sz)) {
+        sum.error_msg = "failed fingerprinting model/PLE sources";
+        return sum;
+    }
+    if (model_sha != cal.meta().model_sha256 || model_sz != cal.meta().model_file_size) {
+        sum.error_msg = "YAQA .ampcal fingerprint mismatch with input model";
+        return sum;
+    }
+    if ((!opts.ple_path.empty() || cal.version() >= AMPCAL_VERSION) &&
+        (ple_sha != cal.meta().ple_sha256 || ple_sz != cal.meta().ple_file_size)) {
+        sum.error_msg = "YAQA .ampcal external PLE fingerprint mismatch (recalibrate with current --ple)";
+        return sum;
+    }
+
+    // Populate allowed_names from all model GGUF sources (base splits + optional external PLE!)
+    std::unordered_set<std::string> allowed_names;
+    for (const auto & lp : model_src.split_paths) {
+        struct gguf_init_params gp = { true, nullptr };
+        struct gguf_context * gf_inv = gguf_init_from_file(lp.c_str(), gp);
+        if (gf_inv) {
+            const int64_t nt = gguf_get_n_tensors(gf_inv);
+            for (int64_t i = 0; i < nt; ++i) {
+                const char * nm = gguf_get_tensor_name(gf_inv, i);
+                if (nm && nm[0]) allowed_names.insert(nm);
+            }
+            gguf_free(gf_inv);
+        }
+    }
+
+    // Collect eligible 2D linear trunk tensors AND 3D MoE experts (optional lightweight [E, M] diag(H_out))
+    std::vector<AmpTensorRecord> active_tensors;
+    std::set<int32_t> layer_set;
+    for (const auto & tr : cal.meta().topology.tensors) {
+        allowed_names.insert(tr.name);
+        const bool is_moe = (tr.is_moe_3d != 0u || tr.ne[2] > 1);
+        if (is_moe && (!opts.include_moe_diag || tr.ne[2] <= 1 || tr.ne[2] > AMPCAL_MAX_EXPS)) continue;
+        if (tr.role_flags & (AMP_ROLE_EMBED | AMP_ROLE_STRUCTURAL | AMP_ROLE_MOE_ROUTER | AMP_ROLE_OUTPUT)) continue;
+        if ((tr.ne[0] % 128) != 0 || (tr.ne[1] % 16) != 0) continue;
+        active_tensors.push_back(tr);
+        layer_set.insert(tr.layer_idx);
+    }
+    if (active_tensors.empty()) {
+        sum.error_msg = "no eligible linear tensors for YAQA Kronecker Fisher";
+        return sum;
+    }
+
+    // Optional external calibration text (if empty, built-in corpus will be rendered cleanly using the model chat template)
+    std::string calib_text;
+    if (!opts.calib_text_path.empty()) {
+        std::ifstream tf(fs::path(opts.calib_text_path), std::ios::binary | std::ios::ate);
+        if (!tf) {
+            sum.error_msg = "cannot open calibration text file '" + opts.calib_text_path + "' for YAQA";
+            return sum;
+        }
+        const auto sz_pos = tf.tellg();
+        const size_t read_sz = (sz_pos > 0) ? std::min<size_t>((size_t) sz_pos, 64ULL << 20) : 0u;
+        tf.seekg(0, std::ios::beg);
+        calib_text.resize(read_sz);
+        if (read_sz > 0) {
+            tf.read(&calib_text[0], (std::streamsize) read_sz);
+            if (!tf) calib_text.resize((size_t) tf.gcount());
+        }
+        if (calib_text.size() < 256u) {
+            sum.error_msg = "YAQA calibration text file is too small (< 256 bytes)";
+            return sum;
+        }
+    }
+
+    llama_backend_init();
+    const uint64_t total_load_sz = (model_src.total_size_bytes > 0) ? model_src.total_size_bytes : model_sz;
+    const int32_t eff_ngl = (opts.n_gpu_layers >= 0)
+        ? (opts.cpu_only ? 0 : opts.n_gpu_layers)
+        : amp_estimate_auto_ngl(opts.model_path, total_load_sz, opts.cpu_only, opts.vram_budget_gib, 3.0);
+
+    llama_model_params mparams = llama_model_default_params();
+    mparams.n_gpu_layers = eff_ngl;
+    mparams.load_mode    = LLAMA_LOAD_MODE_MMAP;
+
+    // Check O(1) TOC metadata: fixed-cal-B 1-pass A-only mode requires every active 2D tensor to have a full .ampcal Hessian.
+    // 3D MoE tensors use per-expert diagonal H_out + per-expert B_diag_norm from .ampcal without forcing coupled-ALS.
+    std::unordered_map<uint32_t, const AmpHessTocEntry *> gid_to_toc;
+    for (const auto & te : cal.meta().hess_toc) gid_to_toc[te.group_id] = &te;
+    uint32_t n_missing_full_cal_h = 0;
+    size_t n_dense_active = 0;
+    for (const auto & tr : active_tensors) {
+        if (tr.is_moe_3d != 0u || tr.ne[2] > 1) continue;
+        ++n_dense_active;
+        const uint32_t gid = cal.find_group_for_tensor(tr.name);
+        auto tit = gid_to_toc.find(gid);
+        const bool has_full = (gid != UINT32_MAX && tit != gid_to_toc.end() &&
+                               tit->second->K == tr.ne[0] &&
+                               tit->second->kind != AMP_HESS_NONE &&
+                               tit->second->kind != AMP_HESS_DIAG_ONLY);
+        if (!has_full) ++n_missing_full_cal_h;
+    }
+    const bool fixed_cal_b_fast = opts.keep_cal_b && (opts.level == AMP_YAQA_TOKEN) && (n_missing_full_cal_h == 0);
+    if (opts.keep_cal_b && (opts.level == AMP_YAQA_TOKEN) && n_missing_full_cal_h > 0) {
+        printf("[amp-yaqa] Note: %u/%zu dense active tensors lack a full .ampcal Hessian (diagonal-only/missing); "
+               "using coupled-ALS mode to supply full B factors\n",
+               n_missing_full_cal_h, n_dense_active);
+    }
+
+    const int32_t yaqa_draws = std::clamp<int32_t>(opts.yaqa_draws, 1, 8);
+    printf("[amp-yaqa] Loading '%s' (splits=%zu%s%s, ngl=%d, level=%s, mode=%s, iters=%d, tokens=%lld, seq=%d, draws=%d, moe_diag=%s, gdn_grad=%s, active=%zu tensors)...\n",
+           opts.model_path.c_str(),
+           model_src.split_paths.size(),
+           opts.ple_path.empty() ? "" : ", ple=",
+           opts.ple_path.empty() ? "" : opts.ple_path.c_str(),
+           eff_ngl,
+           opts.level == AMP_YAQA_TOKEN ? "token" : "seq",
+           fixed_cal_b_fast ? "fixed-cal-B-1pass" : "coupled-ALS",
+           fixed_cal_b_fast ? 1 : opts.iters, (long long) opts.n_tokens, opts.seq_len,
+           yaqa_draws, opts.include_moe_diag ? "ON" : "OFF",
+           opts.enable_gdn_grad ? "ON" : "OFF", active_tensors.size());
+    fflush(stdout);
+
+    llama_model * model = amp_load_model_with_sources(model_src, mparams);
+    if (!model) {
+        sum.error_msg = "failed loading model for YAQA";
+        return sum;
+    }
+
+    const llama_vocab * vocab = llama_model_get_vocab(model);
+    const char * chat_tmpl = llama_model_chat_template(model, nullptr);
+    const int64_t tok_pool_cap = std::clamp<int64_t>(opts.n_tokens, 4096LL, 4194304LL);
+    std::vector<llama_token> all_toks;
+    if (calib_text.size() >= 256) {
+        std::vector<std::vector<llama_token>> dummy_docs;
+        amp_tokenize_calib_docs_preserving_controls(
+            vocab, amp_split_calib_text_docs_with_delims(calib_text), dummy_docs, all_toks);
+        calib_text.clear();
+        calib_text.shrink_to_fit();
+        if ((int64_t) all_toks.size() > tok_pool_cap) {
+            all_toks.resize((size_t) tok_pool_cap);
+        }
+    }
+    if (all_toks.empty()) {
+        AmpCalibMixRecipe rec;
+        rec.frac_deep_100k = 0.0; // YAQA backward sequences use fixed seq_len windows (e.g. 256)
+        const size_t cap_bytes = (size_t) std::min<int64_t>(tok_pool_cap * 6LL, 24LL << 20);
+        const std::vector<AmpCalibSegment> segs = build_calibration_segments(cap_bytes, rec);
+        all_toks.reserve((size_t) std::min<int64_t>(tok_pool_cap, 1048576LL));
+        for (const auto & seg : segs) {
+            std::vector<llama_token> st = amp_tokenize_calib_segment(vocab, chat_tmpl, seg, nullptr);
+            if (st.empty()) continue;
+            const size_t remain = (size_t) tok_pool_cap - std::min<size_t>(all_toks.size(), (size_t) tok_pool_cap);
+            if (remain == 0) break;
+            const size_t take = std::min(remain, st.size());
+            all_toks.insert(all_toks.end(), st.begin(), st.begin() + (ptrdiff_t) take);
+        }
+        if (all_toks.empty()) {
+            const std::string fb = build_default_calibration_corpus((size_t) std::min<int64_t>(tok_pool_cap * 6LL, 4LL << 20));
+            all_toks = common_tokenize(vocab, fb, false, true);
+        }
+    }
+    if (all_toks.empty()) {
+        llama_model_free(model);
+        sum.error_msg = "calibration corpus tokenized to 0 tokens for YAQA";
+        return sum;
+    }
+    const int32_t seq_len = std::clamp<int32_t>(opts.seq_len, 32, 512);
+    const int64_t n_seqs  = std::max<int64_t>(1, opts.n_tokens / seq_len);
+
+    const int32_t nt = (opts.n_threads > 0) ? opts.n_threads : std::max(1, (int) std::thread::hardware_concurrency() / 2);
+
+    AmpReverseTape tape;
+    tape.set_allowed_weights(allowed_names);
+    tape.set_use_cuda(!opts.cpu_only);
+    tape.set_n_threads(nt);
+    tape.set_n_vocab(llama_vocab_n_tokens(vocab));
+    tape.set_enable_gdn_grad(opts.enable_gdn_grad);
+    tape.set_strict_unhandled(opts.strict_tape);
+    tape.set_parallel_logit_grad(true);
+
+    llama_context_params cparams = llama_context_default_params();
+    cparams.n_ctx             = (uint32_t) seq_len;
+    cparams.n_batch           = (uint32_t) seq_len;
+    cparams.n_ubatch          = (uint32_t) seq_len;
+    cparams.n_threads         = nt;
+    cparams.n_threads_batch   = nt;
+    cparams.type_k            = GGML_TYPE_F32; // Exact F32 KV cache so SET_ROWS/VIEW backprop reaches attn_k/attn_v cleanly!
+    cparams.type_v            = GGML_TYPE_F32;
+    cparams.sj_kvarn_bits_k   = 0;
+    cparams.sj_kvarn_bits_v   = 0;
+    cparams.op_offload        = false;
+    cparams.moe_cache_size    = SIZE_MAX;
+    cparams.flash_attn_type   = LLAMA_FLASH_ATTN_TYPE_ENABLED;
+    cparams.cb_eval           = AmpReverseTape::eval_callback;
+    cparams.cb_eval_user_data = &tape;
+
+    llama_context * lctx = llama_init_from_model(model, cparams);
+    if (!lctx) {
+        cparams.flash_attn_type = LLAMA_FLASH_ATTN_TYPE_AUTO;
+        lctx = llama_init_from_model(model, cparams);
+    }
+    if (!lctx) {
+        llama_model_free(model);
+        sum.error_msg = "failed creating llama_context for YAQA";
+        return sum;
+    }
+
+    // Partition layers into RAM-budgeted slices so full M x M + K x K accumulators NEVER OOM!
+    std::vector<int32_t> layers(layer_set.begin(), layer_set.end());
+    const int32_t max_lpp = std::max<int32_t>(1, (fixed_cal_b_fast && opts.layers_per_pass == 8) ? 16 : opts.layers_per_pass);
+    const uint64_t avail_ram = get_available_host_ram_bytes();
+    uint64_t yaqa_ram_budget = 8ULL << 30;
+    if (opts.max_acc_ram_gib > 0.0) {
+        yaqa_ram_budget = (uint64_t) (opts.max_acc_ram_gib * 1024.0 * 1024.0 * 1024.0);
+    } else if (avail_ram > 0) {
+        yaqa_ram_budget = std::clamp<uint64_t>(avail_ram / 3u, 2ULL << 30, 12ULL << 30);
+    }
+
+    std::unordered_map<int32_t, uint64_t> layer_bytes;
+    for (const auto & tr : active_tensors) {
+        const uint64_t K = (uint64_t) tr.ne[0];
+        const uint64_t M = (uint64_t) tr.ne[1];
+        const bool is_moe = (tr.is_moe_3d != 0u || tr.ne[2] > 1);
+        const uint64_t E = is_moe ? (uint64_t) std::max<int64_t>(1, tr.ne[2]) : 1u;
+        const bool diag_a = is_moe || (tr.ne[1] > opts.max_yaqa_m);
+        const bool is_unaligned = is_moe && amp_is_unaligned_moe_name(tr.name);
+        if (fixed_cal_b_fast || is_unaligned) {
+            if (is_moe) {
+                layer_bytes[tr.layer_idx] += E * (M * 8u + K * 4u + 8u);
+            } else if (diag_a) {
+                layer_bytes[tr.layer_idx] += (M * 8u + K * K * 4u);
+            } else {
+                layer_bytes[tr.layer_idx] += (M * M * 8u + K * K * 4u);
+            }
+        } else {
+            const uint64_t a_b = is_moe ? (2u * E * M * 8u + E * 8u)
+                                        : (diag_a ? (2u * M * 8u) : (2u * M * M * 8u + M * M * 4u));
+            const uint64_t b_b = 2u * K * K * 8u + K * K * 4u;
+            layer_bytes[tr.layer_idx] += (a_b + b_b);
+        }
+    }
+
+    std::vector<std::vector<int32_t>> layer_slices;
+    {
+        std::vector<int32_t> cur;
+        uint64_t cur_b = 0;
+        for (int32_t L : layers) {
+            const uint64_t lb = layer_bytes[L];
+            if (!cur.empty() && ((int32_t) cur.size() >= max_lpp || cur_b + lb > yaqa_ram_budget)) {
+                layer_slices.push_back(std::move(cur));
+                cur.clear();
+                cur_b = 0;
+            }
+            cur.push_back(L);
+            cur_b += lb;
+        }
+        if (!cur.empty()) layer_slices.push_back(std::move(cur));
+    }
+    printf("[amp-yaqa] Auto-packed %zu layers into %zu memory-safe slices (RAM budget %.2f GiB, max_yaqa_m=%lld)\n",
+           layers.size(), layer_slices.size(),
+           (double) yaqa_ram_budget / (1024.0 * 1024.0 * 1024.0),
+           (long long) opts.max_yaqa_m);
+    fflush(stdout);
+
+    // Atomic output writer
+    const fs::path out_p(opts.out_path);
+    const fs::path tmp_p = make_unique_tmp_path(out_p);
+    std::ofstream ofs(tmp_p, std::ios::binary | std::ios::trunc);
+    if (!ofs) {
+        llama_free(lctx);
+        llama_model_free(model);
+        sum.error_msg = "cannot open temp .ampyaqa file";
+        return sum;
+    }
+    YaqaFileHdr hdr{};
+    ofs.write(reinterpret_cast<const char *>(&hdr), sizeof(hdr));
+    uint64_t cursor = sizeof(hdr);
+
+    struct OutToc {
+        std::string             name;
+        int64_t                 M = 0, K = 0, E = 1;
+        uint8_t                 a_is_diag = 0; // 0=full [M,M], 1=2D diag [M], 2=3D MoE diag [E,M]
+        double                  raw_trace = 0.0;
+        uint64_t                off = 0, size = 0;
+        std::array<uint8_t, 32> sha{};
+    };
+    std::vector<OutToc> out_toc;
+
+    const int32_t n_slices = (int32_t) layer_slices.size();
+    double worst_rel = 0.0;
+
+    for (int32_t si = 0; si < n_slices; ++si) {
+        std::unordered_set<int32_t> slice_layers(layer_slices[(size_t) si].begin(), layer_slices[(size_t) si].end());
+
+        struct TensorKronState {
+            std::string           name;
+            int64_t               M = 0, K = 0, E = 1;
+            bool                  a_is_diag        = false;
+            bool                  is_moe           = false;
+            bool                  unaligned_moe_b  = false;
+            bool                  single_pass_only = false;
+            std::vector<double>   A_cur; // [M*M], [M], or [E*M]
+            std::vector<double>   B_cur; // [K*K]
+            std::vector<float>    expert_trace_f32; // [E]
+            std::vector<float>    expert_freq_f32;  // [E]
+            std::vector<float>    A_cur_f32; // Cached FP32 copy refreshed once per pass for GPU GEMM
+            std::vector<float>    B_cur_f32;
+            std::vector<float>    B_diag_norm_f32; // [K] or [E*K] normalized diag input Hessian from .ampcal (or 1.0 isotropic)
+            std::vector<double>   A_acc;
+            std::vector<double>   B_acc;
+            std::vector<uint64_t> expert_hits;
+            std::vector<uint64_t> expert_seq_hits;
+            double                b_raw_mean           = 1.0;
+            double                emp_fisher_trace_sum = 0.0;
+            double                raw_trace            = 0.0;
+            double                rel_a = 0.0, rel_b = 0.0;
+            double                grad_norm_sq         = 0.0;
+            uint64_t              hits                 = 0;
+            bool                  a_valid              = true;
+        };
+        std::unordered_map<std::string, TensorKronState> st_map;
+        std::vector<std::string> slice_names;
+
+        for (const auto & tr : active_tensors) {
+            if (!slice_layers.count(tr.layer_idx)) continue;
+            TensorKronState ts;
+            ts.name            = tr.name;
+            ts.K               = tr.ne[0];
+            ts.M               = tr.ne[1];
+            ts.is_moe          = (tr.is_moe_3d != 0u || tr.ne[2] > 1);
+            ts.E               = ts.is_moe ? std::max<int64_t>(1, tr.ne[2]) : 1;
+            ts.a_is_diag       = ts.is_moe || (ts.M > opts.max_yaqa_m);
+            ts.unaligned_moe_b = ts.is_moe && amp_is_unaligned_moe_name(ts.name);
+            ts.expert_hits.assign((size_t) ts.E, 0u);
+            ts.expert_seq_hits.assign((size_t) ts.E, 0u);
+
+            const uint32_t gid = cal.find_group_for_tensor(tr.name);
+            AmpHessGroupData hg;
+            const bool hg_ok = (gid != UINT32_MAX && cal.load_hess_group(gid, hg) && hg.K == ts.K);
+            ts.b_raw_mean = hg_ok ? compute_cal_raw_b_mean(hg) : 1.0;
+            ts.single_pass_only = fixed_cal_b_fast || ts.unaligned_moe_b ||
+                                  (opts.keep_cal_b && opts.level == AMP_YAQA_TOKEN && ts.is_moe && hg_ok);
+
+            if (ts.single_pass_only) {
+                if (ts.is_moe) {
+                    if (hg_ok && (opts.keep_cal_b || (fixed_cal_b_fast))) {
+                        extract_cal_diag_norm_slices(hg, ts.K, ts.E, true, ts.B_diag_norm_f32);
+                    } else {
+                        ts.B_diag_norm_f32.assign((size_t) ts.E * (size_t) ts.K, 1.0f);
+                    }
+                } else {
+                    std::vector<double> h_full, h_diag;
+                    if (hg_ok && AmpCalReader::reconstruct_slice_hess(hg, -1, h_full, h_diag) &&
+                        (int64_t) h_full.size() == ts.K * ts.K) {
+                        double tr_b = 0.0;
+                        for (int64_t c = 0; c < ts.K; ++c) tr_b += std::max(0.0, h_full[(size_t) c * (size_t) ts.K + (size_t) c]);
+                        const double mean_b = tr_b / (double) ts.K;
+                        const double inv_b  = (mean_b > 1e-30 && std::isfinite(mean_b)) ? (1.0 / mean_b) : 1.0;
+                        ts.B_cur_f32.resize(h_full.size());
+                        for (size_t i = 0; i < h_full.size(); ++i) ts.B_cur_f32[i] = (float) (h_full[i] * inv_b);
+                    } else if (hg_ok) {
+                        extract_cal_diag_norm_slices(hg, ts.K, 1, false, ts.B_diag_norm_f32);
+                    } else {
+                        ts.B_diag_norm_f32.assign((size_t) ts.K, 1.0f);
+                    }
+                }
+            } else {
+                // Seed B_cur from .ampcal's Pass-1 Hessian (or calibrated diagonal, else identity fallback)
+                std::vector<double> h_full, h_diag;
+                if (hg_ok && !ts.is_moe && AmpCalReader::reconstruct_slice_hess(hg, -1, h_full, h_diag)) {
+                    if ((int64_t) h_full.size() == ts.K * ts.K) {
+                        ts.B_cur = std::move(h_full);
+                    } else if ((int64_t) h_diag.size() == ts.K) {
+                        ts.B_cur.assign((size_t) ts.K * (size_t) ts.K, 0.0);
+                        for (int64_t c = 0; c < ts.K; ++c) {
+                            const double dv = std::isfinite(h_diag[(size_t) c]) ? std::max(0.0, h_diag[(size_t) c]) : 0.0;
+                            ts.B_cur[(size_t) c * (size_t) ts.K + (size_t) c] = dv;
+                        }
+                    }
+                } else if (hg_ok && ts.is_moe && !ts.unaligned_moe_b) {
+                    // Aligned MoE input (e.g. ffn_gate/up_exps): reconstruct shared .ampcal input Hessian if available.
+                    if (AmpCalReader::reconstruct_slice_hess(hg, 0, h_full, h_diag)) {
+                        if ((int64_t) h_full.size() == ts.K * ts.K) {
+                            ts.B_cur = std::move(h_full);
+                        } else if ((int64_t) h_diag.size() == ts.K) {
+                            ts.B_cur.assign((size_t) ts.K * (size_t) ts.K, 0.0);
+                            for (int64_t c = 0; c < ts.K; ++c) {
+                                const double dv = std::isfinite(h_diag[(size_t) c]) ? std::max(0.0, h_diag[(size_t) c]) : 0.0;
+                                ts.B_cur[(size_t) c * (size_t) ts.K + (size_t) c] = dv;
+                            }
+                        }
+                    }
+                }
+                if ((int64_t) ts.B_cur.size() != ts.K * ts.K) {
+                    ts.B_cur.assign((size_t) ts.K * (size_t) ts.K, 0.0);
+                    for (int64_t c = 0; c < ts.K; ++c) ts.B_cur[(size_t) c * (size_t) ts.K + (size_t) c] = 1.0;
+                }
+
+                // Seed A_cur = Identity (iteration 0 will measure exact pass-0 output Fisher, then passes 1..iters refine coupled A x B!)
+                if (ts.is_moe) {
+                    ts.A_cur.assign((size_t) ts.E * (size_t) ts.M, 1.0);
+                } else if (ts.a_is_diag) {
+                    ts.A_cur.assign((size_t) ts.M, 1.0);
+                } else {
+                    ts.A_cur.assign((size_t) ts.M * (size_t) ts.M, 0.0);
+                    for (int64_t r = 0; r < ts.M; ++r) ts.A_cur[(size_t) r * (size_t) ts.M + (size_t) r] = 1.0;
+                }
+            }
+            slice_names.push_back(tr.name);
+            st_map[tr.name] = std::move(ts);
+        }
+        std::unordered_set<std::string> slice_name_set(slice_names.begin(), slice_names.end());
+        tape.set_target_weights(slice_name_set);
+
+        bool slice_has_coupled = false;
+        for (const auto & nm : slice_names) {
+            if (!st_map[nm].single_pass_only) { slice_has_coupled = true; break; }
+        }
+        const int32_t total_passes = (!slice_has_coupled) ? 1 : (1 + std::max<int32_t>(1, opts.iters));
+        std::vector<llama_token> seq_toks((size_t) seq_len);
+        for (int32_t pass = 0; pass < total_passes; ++pass) {
+            const auto pass_t0 = std::chrono::steady_clock::now();
+            for (auto & kv : st_map) {
+                auto & ts = kv.second;
+                if (ts.single_pass_only && pass > 0) continue;
+                ts.hits = 0;
+                ts.expert_hits.assign((size_t) ts.E, 0u);
+                ts.expert_seq_hits.assign((size_t) ts.E, 0u);
+                if (pass == 0) {
+                    ts.grad_norm_sq = 0.0;
+                    ts.emp_fisher_trace_sum = 0.0;
+                    ts.raw_trace = 0.0;
+                }
+                if (ts.is_moe) {
+                    ts.A_acc.assign((size_t) ts.E * (size_t) ts.M, 0.0);
+                } else if (ts.a_is_diag) {
+                    ts.A_acc.assign((size_t) ts.M, 0.0);
+                } else {
+                    ts.A_acc.assign((size_t) ts.M * (size_t) ts.M, 0.0);
+                    if (!ts.single_pass_only && pass > 0 && !opts.cpu_only) {
+                        ts.A_cur_f32.resize(ts.A_cur.size());
+                        for (size_t i = 0; i < ts.A_cur.size(); ++i) ts.A_cur_f32[i] = (float) ts.A_cur[i];
+                    }
+                }
+                if (!ts.single_pass_only) {
+                    ts.B_acc.assign((size_t) ts.K * (size_t) ts.K, 0.0);
+                    if (pass > 0 && !opts.cpu_only) {
+                        ts.B_cur_f32.resize(ts.B_cur.size());
+                        for (size_t i = 0; i < ts.B_cur.size(); ++i) ts.B_cur_f32[i] = (float) ts.B_cur[i];
+                    }
+                }
+            }
+
+            for (int64_t sq = 0; sq < n_seqs; ++sq) {
+                const size_t avail_n = all_toks.size();
+                const size_t base_off = (size_t) sq * (size_t) seq_len;
+                for (int32_t k = 0; k < seq_len; ++k) {
+                    seq_toks[(size_t) k] = all_toks[(base_off + (size_t) k) % avail_n];
+                }
+
+                // Deterministic per-(seq, tok, draw_idx) RNG: 100% thread-safe under parallel_logit_grad=true!
+                AmpMultiLogitGradFn grad_fn = [&](int32_t t, int32_t draw_idx, const float * logits, int32_t n_vocab, float * gz_out) -> double {
+                    const uint64_t rng_seed = opts.seed ^
+                                              ((uint64_t) (sq + 1) * 0x9E3779B97F4A7C15ULL) ^
+                                              ((uint64_t) (t + 1) * 0xBF58476D1CE4E5B9ULL) ^
+                                              ((uint64_t) (draw_idx + 1) * 0x94D049BB133111EBULL);
+                    if (opts.target == AMP_YAQA_TARGET_EAR50 || opts.target == AMP_YAQA_TARGET_SAMPLER20) {
+                        return amp_yaqa_sample_fisher_grad_sparse(
+                            logits, n_vocab, opts.target,
+                            opts.sampler_top_k, opts.sampler_temp, opts.sampler_top_p, opts.sampler_min_p,
+                            1, rng_seed, gz_out);
+                    }
+                    return amp_yaqa_sample_fisher_grad_full(logits, n_vocab, 1, rng_seed, gz_out);
+                };
+
+                AmpBackwardHooks hooks;
+                hooks.on_linear = [&](const std::string & wname, const ggml_tensor *,
+                                      const float * X, const float *, const float * G,
+                                      int64_t T, int64_t M, int64_t K) {
+                    auto it = st_map.find(wname);
+                    if (it == st_map.end()) return;
+                    auto & ts = it->second;
+                    if (ts.is_moe || ts.M != M || ts.K != K || !X || !G) return;
+                    if (ts.single_pass_only && pass > 0) return;
+                    ts.hits += 1u;
+
+                    if (pass == 0) {
+                        double g2_sum = 0.0;
+                        double emp_tr = 0.0;
+                        const bool accum_tok_trace = (opts.level == AMP_YAQA_TOKEN);
+                        for (int64_t t = 0; t < T; ++t) {
+                            const float * gt = G + (size_t) t * (size_t) M;
+                            const float * xt = X + (size_t) t * (size_t) K;
+                            double g2t = 0.0;
+                            for (int64_t r = 0; r < M; ++r) g2t += (double) gt[r] * (double) gt[r];
+                            g2_sum += g2t;
+                            if (accum_tok_trace) {
+                                double x2t = 0.0;
+                                for (int64_t c = 0; c < K; ++c) x2t += (double) xt[c] * (double) xt[c];
+                                emp_tr += g2t * x2t;
+                            }
+                        }
+                        ts.grad_norm_sq += g2_sum;
+                        if (accum_tok_trace) ts.emp_fisher_trace_sum += emp_tr;
+                    }
+
+                    if (ts.single_pass_only) {
+                        std::vector<float> w_f32((size_t) T, 0.0f);
+                        if (!ts.B_cur_f32.empty()) {
+                            std::vector<float> XB((size_t) T * (size_t) K, 0.0f);
+                            bool xb_ok = false;
+#ifdef GGML_USE_CUDA
+                            if (!opts.cpu_only) {
+                                xb_ok = amp_yaqa_cuda_gemm_nn(X, T, K, ts.B_cur_f32.data(), K, XB.data(), false);
+                            }
+#endif
+                            if (!xb_ok) {
+                                matmul_cpu_nn(X, T, K, ts.B_cur_f32.data(), K, XB.data(), false, nt);
+                            }
+                            for (int64_t t = 0; t < T; ++t) {
+                                double wt = 0.0;
+                                const float * xt  = X  + (size_t) t * (size_t) K;
+                                const float * xbt = XB.data() + (size_t) t * (size_t) K;
+                                for (int64_t c = 0; c < K; ++c) wt += (double) xt[c] * (double) xbt[c];
+                                w_f32[(size_t) t] = (float) std::max(0.0, wt);
+                            }
+                        } else {
+                            const float * bd = ((int64_t) ts.B_diag_norm_f32.size() == K) ? ts.B_diag_norm_f32.data() : nullptr;
+                            const double inv_k = 1.0 / (double) std::max<int64_t>(1, K);
+                            for (int64_t t = 0; t < T; ++t) {
+                                double wt = 0.0;
+                                const float * xt = X + (size_t) t * (size_t) K;
+                                for (int64_t c = 0; c < K; ++c) {
+                                    const double bv = bd ? (double) bd[c] : 1.0;
+                                    wt += bv * (double) xt[c] * (double) xt[c];
+                                }
+                                w_f32[(size_t) t] = (float) std::max(0.0, wt * inv_k);
+                            }
+                        }
+
+                        if (ts.a_is_diag) {
+                            for (int64_t t = 0; t < T; ++t) {
+                                const double wt = (double) w_f32[(size_t) t];
+                                if (!(wt > 0.0)) continue;
+                                const float * gt = G + (size_t) t * (size_t) M;
+                                for (int64_t r = 0; r < M; ++r) {
+                                    ts.A_acc[(size_t) r] += wt * (double) gt[r] * (double) gt[r];
+                                }
+                            }
+                            return;
+                        }
+
+                        bool syrk_ok = false;
+#ifdef GGML_USE_CUDA
+                        if (!opts.cpu_only) {
+                            syrk_ok = amp_yaqa_cuda_weighted_syrk_f64(G, w_f32.data(), T, M, ts.A_acc.data());
+                        }
+#endif
+                        if (!syrk_ok) {
+                            for (int64_t t = 0; t < T; ++t) {
+                                const double wt = (double) w_f32[(size_t) t];
+                                if (wt <= 0.0) continue;
+                                const float * gt = G + (size_t) t * (size_t) M;
+                                for (int64_t i = 0; i < M; ++i) {
+                                    const double wg = wt * (double) gt[i];
+                                    if (wg == 0.0) continue;
+                                    for (int64_t j = i; j < M; ++j) {
+                                        const double prod = wg * (double) gt[j];
+                                        ts.A_acc[(size_t) i * (size_t) M + (size_t) j] += prod;
+                                        if (i != j) ts.A_acc[(size_t) j * (size_t) M + (size_t) i] += prod;
+                                    }
+                                }
+                            }
+                        }
+                        return;
+                    }
+
+                    if (pass == 0) {
+                        if (opts.level == AMP_YAQA_SEQ) {
+                            if (ts.a_is_diag) {
+                                (void) amp_kron_accumulate_diag_cpu(
+                                    G, T, M, X, K, nullptr, nullptr, nullptr, false,
+                                    AMP_YAQA_SEQ, ts.A_acc.data(), nullptr, &ts.emp_fisher_trace_sum, nt);
+                            } else {
+                                (void) amp_kron_seq_pass0_full_cpu(
+                                    G, T, M, X, K, ts.A_acc.data(), &ts.emp_fisher_trace_sum);
+                            }
+                            return;
+                        }
+                        // Pass 0 (token mode): collect exact independent output Fisher A_0 = E[g g^T]
+                        if (ts.a_is_diag) {
+                            for (int64_t t = 0; t < T; ++t) {
+                                const float * gt = G + (size_t) t * (size_t) M;
+                                for (int64_t r = 0; r < M; ++r) ts.A_acc[(size_t) r] += (double) gt[r] * (double) gt[r];
+                            }
+                        } else {
+                            bool gpu_ok = false;
+#ifdef GGML_USE_CUDA
+                            if (!opts.cpu_only) {
+                                gpu_ok = amp_yaqa_cuda_weighted_syrk_f64(G, nullptr, T, M, ts.A_acc.data());
+                            }
+#endif
+                            if (!gpu_ok) {
+                                for (int64_t t = 0; t < T; ++t) {
+                                    const float * gt = G + (size_t) t * (size_t) M;
+                                    for (int64_t r = 0; r < M; ++r) {
+                                        const double gr = (double) gt[r];
+                                        if (gr == 0.0) continue;
+                                        for (int64_t c = r; c < M; ++c) {
+                                            const double prod = gr * (double) gt[c];
+                                            ts.A_acc[(size_t) r * (size_t) M + (size_t) c] += prod;
+                                            if (r != c) ts.A_acc[(size_t) c * (size_t) M + (size_t) r] += prod;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        return;
+                    }
+
+                    // Coupled Kronecker ALS pass (pass >= 1)
+                    if (ts.a_is_diag) {
+                        if (opts.level == AMP_YAQA_SEQ) {
+                            (void) amp_kron_accumulate_diag_cpu(
+                                G, T, M, X, K, ts.A_cur.data(), ts.B_cur.data(), nullptr, false,
+                                AMP_YAQA_SEQ, ts.A_acc.data(), ts.B_acc.data(), nullptr, nt);
+                            return;
+                        }
+                        // Diagonal-A token coupled update: w_t = x_t^T B x_t (GPU GEMM!), v_t = sum_r A_r g_{t,r}^2
+                        std::vector<float> w_f32((size_t) T, 0.0f);
+                        bool xb_ok = false;
+#ifdef GGML_USE_CUDA
+                        if (!opts.cpu_only && !ts.B_cur_f32.empty()) {
+                            std::vector<float> XB((size_t) T * (size_t) K);
+                            if (amp_yaqa_cuda_gemm_nn(X, T, K, ts.B_cur_f32.data(), K, XB.data(), false)) {
+                                for (int64_t t = 0; t < T; ++t) {
+                                    double wt = 0.0;
+                                    const float * xt  = X + (size_t) t * (size_t) K;
+                                    const float * xbt = XB.data() + (size_t) t * (size_t) K;
+                                    for (int64_t c = 0; c < K; ++c) wt += (double) xt[c] * (double) xbt[c];
+                                    w_f32[(size_t) t] = (float) std::max(0.0, wt);
+                                }
+                                xb_ok = true;
+                            }
+                        }
+#endif
+                        if (!xb_ok) {
+                            parallel_for_range(nt, T, 4LL, [&](int64_t t0, int64_t t1) {
+                                for (int64_t t = t0; t < t1; ++t) {
+                                    const float * xt = X + (size_t) t * (size_t) K;
+                                    double wt = 0.0;
+                                    for (int64_t i = 0; i < K; ++i) {
+                                        const double xi = (double) xt[i];
+                                        if (xi == 0.0) continue;
+                                        const double * bi = ts.B_cur.data() + (size_t) i * (size_t) K;
+                                        double s = 0.0;
+                                        for (int64_t j = 0; j < K; ++j) s += bi[j] * (double) xt[j];
+                                        wt += xi * s;
+                                    }
+                                    w_f32[(size_t) t] = (float) std::max(0.0, wt);
+                                }
+                            });
+                        }
+                        std::vector<float> v_f32((size_t) T, 0.0f);
+                        for (int64_t t = 0; t < T; ++t) {
+                            const float * gt = G + (size_t) t * (size_t) M;
+                            const double wt = (double) w_f32[(size_t) t];
+                            double vt = 0.0;
+                            for (int64_t r = 0; r < M; ++r) {
+                                const double g2 = (double) gt[r] * (double) gt[r];
+                                ts.A_acc[(size_t) r] += wt * g2;
+                                vt += ts.A_cur[(size_t) r] * g2;
+                            }
+                            v_f32[(size_t) t] = (float) std::max(0.0, vt);
+                        }
+                        bool gpu_ok = false;
+#ifdef GGML_USE_CUDA
+                        if (!opts.cpu_only) {
+                            gpu_ok = amp_yaqa_cuda_weighted_syrk_f64(X, v_f32.data(), T, K, ts.B_acc.data());
+                        }
+#endif
+                        if (!gpu_ok) {
+                            for (int64_t t = 0; t < T; ++t) {
+                                const double vt = (double) v_f32[(size_t) t];
+                                if (vt <= 0.0) continue;
+                                const float * xt = X + (size_t) t * (size_t) K;
+                                for (int64_t i = 0; i < K; ++i) {
+                                    const double vx = vt * (double) xt[i];
+                                    for (int64_t j = i; j < K; ++j) {
+                                        const double prod = vx * (double) xt[j];
+                                        ts.B_acc[(size_t) i * (size_t) K + (size_t) j] += prod;
+                                        if (i != j) ts.B_acc[(size_t) j * (size_t) K + (size_t) i] += prod;
+                                    }
+                                }
+                            }
+                        }
+                    } else if (opts.level == AMP_YAQA_TOKEN && !opts.cpu_only) {
+#ifdef GGML_USE_CUDA
+                        // Fast GPU token-level coupled Kronecker accumulation using pass-cached FP32 A/B:
+                        std::vector<float> XB((size_t) T * (size_t) K), GA((size_t) T * (size_t) M);
+                        const bool ok1 = !ts.B_cur_f32.empty() && amp_yaqa_cuda_gemm_nn(X, T, K, ts.B_cur_f32.data(), K, XB.data(), false);
+                        const bool ok2 = !ts.A_cur_f32.empty() && amp_yaqa_cuda_gemm_nn(G, T, M, ts.A_cur_f32.data(), M, GA.data(), false);
+                        if (ok1 && ok2) {
+                            std::vector<float> w_f32((size_t) T), v_f32((size_t) T);
+                            for (int64_t t = 0; t < T; ++t) {
+                                double wt = 0.0, vt = 0.0;
+                                for (int64_t c = 0; c < K; ++c) wt += (double) X[t * K + c] * (double) XB[t * K + c];
+                                for (int64_t c = 0; c < M; ++c) vt += (double) G[t * M + c] * (double) GA[t * M + c];
+                                w_f32[(size_t) t] = (float) std::max(0.0, wt);
+                                v_f32[(size_t) t] = (float) std::max(0.0, vt);
+                            }
+                            const bool ok3 = amp_yaqa_cuda_weighted_syrk_f64(G, w_f32.data(), T, M, ts.A_acc.data());
+                            if (!ok3) {
+                                for (int64_t t = 0; t < T; ++t) {
+                                    const double wt = (double) w_f32[(size_t) t];
+                                    if (wt <= 0.0) continue;
+                                    const float * gt = G + (size_t) t * (size_t) M;
+                                    for (int64_t i = 0; i < M; ++i) {
+                                        const double wg = wt * (double) gt[i];
+                                        for (int64_t j = i; j < M; ++j) {
+                                            const double prod = wg * (double) gt[j];
+                                            ts.A_acc[(size_t) i * (size_t) M + (size_t) j] += prod;
+                                            if (i != j) ts.A_acc[(size_t) j * (size_t) M + (size_t) i] += prod;
+                                        }
+                                    }
+                                }
+                            }
+                            const bool ok4 = amp_yaqa_cuda_weighted_syrk_f64(X, v_f32.data(), T, K, ts.B_acc.data());
+                            if (!ok4) {
+                                for (int64_t t = 0; t < T; ++t) {
+                                    const double vt = (double) v_f32[(size_t) t];
+                                    if (vt <= 0.0) continue;
+                                    const float * xt = X + (size_t) t * (size_t) K;
+                                    for (int64_t i = 0; i < K; ++i) {
+                                        const double vx = vt * (double) xt[i];
+                                        for (int64_t j = i; j < K; ++j) {
+                                            const double prod = vx * (double) xt[j];
+                                            ts.B_acc[(size_t) i * (size_t) K + (size_t) j] += prod;
+                                            if (i != j) ts.B_acc[(size_t) j * (size_t) K + (size_t) i] += prod;
+                                        }
+                                    }
+                                }
+                            }
+                            return;
+                        }
+#endif
+                        (void) amp_kron_accumulate_cpu(G, T, M, X, K, ts.A_cur.data(), ts.B_cur.data(),
+                                                       opts.level, ts.A_acc.data(), ts.B_acc.data());
+                    } else {
+                        (void) amp_kron_accumulate_cpu(G, T, M, X, K, ts.A_cur.data(), ts.B_cur.data(),
+                                                       opts.level, ts.A_acc.data(), ts.B_acc.data());
+                    }
+                };
+
+                hooks.on_moe_linear = [&](const std::string & wname, const ggml_tensor *,
+                                          int32_t expert_idx, const float * X_ex, const float *,
+                                          const float * G_ex, int64_t ns, int64_t M, int64_t K) {
+                    auto it = st_map.find(wname);
+                    if (it == st_map.end()) return;
+                    auto & ts = it->second;
+                    if (!ts.is_moe || ts.M != M || ts.K != K || expert_idx < 0 || expert_idx >= ts.E || ns <= 0 || !X_ex || !G_ex) return;
+                    if (ts.single_pass_only && pass > 0) return;
+                    ts.hits += (uint64_t) ns;
+                    ts.expert_hits[(size_t) expert_idx] += (uint64_t) ns;
+                    ts.expert_seq_hits[(size_t) expert_idx] += 1u;
+
+                    double * a_row = ts.A_acc.data() + (size_t) expert_idx * (size_t) M;
+                    if (pass == 0) {
+                        double g2_sum = 0.0;
+                        double emp_tr = 0.0;
+                        const bool accum_tok_trace = (opts.level == AMP_YAQA_TOKEN);
+                        for (int64_t s = 0; s < ns; ++s) {
+                            const float * gs = G_ex + (size_t) s * (size_t) M;
+                            const float * xs = X_ex + (size_t) s * (size_t) K;
+                            double g2s = 0.0;
+                            for (int64_t r = 0; r < M; ++r) g2s += (double) gs[r] * (double) gs[r];
+                            g2_sum += g2s;
+                            if (accum_tok_trace) {
+                                double x2s = 0.0;
+                                for (int64_t c = 0; c < K; ++c) x2s += (double) xs[c] * (double) xs[c];
+                                emp_tr += g2s * x2s;
+                            }
+                        }
+                        ts.grad_norm_sq += g2_sum;
+                        if (accum_tok_trace) ts.emp_fisher_trace_sum += emp_tr;
+                    }
+
+                    if (ts.single_pass_only) {
+                        const float * b_diag = ((int64_t) ts.B_diag_norm_f32.size() >= (expert_idx + 1) * K)
+                            ? (ts.B_diag_norm_f32.data() + (size_t) expert_idx * (size_t) K)
+                            : nullptr;
+                        if (opts.level == AMP_YAQA_SEQ) {
+                            (void) amp_kron_accumulate_diag_cpu(
+                                G_ex, ns, M, X_ex, K, nullptr, nullptr, b_diag, true,
+                                AMP_YAQA_SEQ, a_row, nullptr, &ts.emp_fisher_trace_sum, nt);
+                            return;
+                        }
+                        const double inv_k = 1.0 / (double) std::max<int64_t>(1, K);
+                        for (int64_t s = 0; s < ns; ++s) {
+                            const float * xs = X_ex + (size_t) s * (size_t) K;
+                            const float * gs = G_ex + (size_t) s * (size_t) M;
+                            double ws = 0.0;
+                            for (int64_t c = 0; c < K; ++c) {
+                                const double bv = b_diag ? (double) b_diag[c] : 1.0;
+                                ws += bv * (double) xs[c] * (double) xs[c];
+                            }
+                            ws = std::max(0.0, ws * inv_k);
+                            if (!(ws > 0.0)) continue;
+                            for (int64_t r = 0; r < M; ++r) {
+                                a_row[(size_t) r] += ws * (double) gs[r] * (double) gs[r];
+                            }
+                        }
+                        return;
+                    }
+
+                    if (pass == 0) {
+                        if (opts.level == AMP_YAQA_SEQ) {
+                            (void) amp_kron_accumulate_diag_cpu(
+                                G_ex, ns, M, X_ex, K, nullptr, nullptr, nullptr, false,
+                                AMP_YAQA_SEQ, a_row, nullptr, &ts.emp_fisher_trace_sum, nt);
+                            return;
+                        }
+                        for (int64_t s = 0; s < ns; ++s) {
+                            const float * gs = G_ex + (size_t) s * (size_t) M;
+                            for (int64_t r = 0; r < M; ++r) {
+                                a_row[(size_t) r] += (double) gs[r] * (double) gs[r];
+                            }
+                        }
+                        return;
+                    }
+
+                    // Coupled ALS pass >= 1 for aligned 3D MoE experts ONLY (unaligned_moe_b already returned above!).
+                    const double * a_cur_row = ts.A_cur.data() + (size_t) expert_idx * (size_t) M;
+                    if (opts.level == AMP_YAQA_SEQ) {
+                        (void) amp_kron_accumulate_diag_cpu(
+                            G_ex, ns, M, X_ex, K, a_cur_row, ts.B_cur.data(), nullptr, false,
+                            AMP_YAQA_SEQ, a_row, ts.B_acc.data(), nullptr, nt);
+                        return;
+                    }
+
+                    std::vector<float> w_f32((size_t) ns, 0.0f);
+                    bool xb_ok = false;
+#ifdef GGML_USE_CUDA
+                    if (!opts.cpu_only && ns >= 16 && !ts.B_cur_f32.empty()) {
+                        std::vector<float> XB((size_t) ns * (size_t) K);
+                        if (amp_yaqa_cuda_gemm_nn(X_ex, ns, K, ts.B_cur_f32.data(), K, XB.data(), false)) {
+                            for (int64_t s = 0; s < ns; ++s) {
+                                double ws = 0.0;
+                                const float * xs  = X_ex + (size_t) s * (size_t) K;
+                                const float * xbs = XB.data() + (size_t) s * (size_t) K;
+                                for (int64_t c = 0; c < K; ++c) ws += (double) xs[c] * (double) xbs[c];
+                                w_f32[(size_t) s] = (float) std::max(0.0, ws);
+                            }
+                            xb_ok = true;
+                        }
+                    }
+#endif
+                    if (!xb_ok) {
+                        for (int64_t s = 0; s < ns; ++s) {
+                            const float * xs = X_ex + (size_t) s * (size_t) K;
+                            double ws = 0.0;
+                            for (int64_t i = 0; i < K; ++i) {
+                                const double xi = (double) xs[i];
+                                if (xi == 0.0) continue;
+                                const double * bi = ts.B_cur.data() + (size_t) i * (size_t) K;
+                                double acc = 0.0;
+                                for (int64_t j = 0; j < K; ++j) acc += bi[j] * (double) xs[j];
+                                ws += xi * acc;
+                            }
+                            w_f32[(size_t) s] = (float) std::max(0.0, ws);
+                        }
+                    }
+
+                    std::vector<float> v_f32((size_t) ns, 0.0f);
+                    for (int64_t s = 0; s < ns; ++s) {
+                        const float * gs = G_ex + (size_t) s * (size_t) M;
+                        const double ws = (double) w_f32[(size_t) s];
+                        double vs = 0.0;
+                        for (int64_t r = 0; r < M; ++r) {
+                            const double g2 = (double) gs[r] * (double) gs[r];
+                            a_row[(size_t) r] += ws * g2;
+                            vs += a_cur_row[(size_t) r] * g2;
+                        }
+                        v_f32[(size_t) s] = (float) std::max(0.0, vs);
+                    }
+
+                    bool syrk_ok = false;
+#ifdef GGML_USE_CUDA
+                    if (!opts.cpu_only && ns >= 16) {
+                        syrk_ok = amp_yaqa_cuda_weighted_syrk_f64(X_ex, v_f32.data(), ns, K, ts.B_acc.data());
+                    }
+#endif
+                    if (!syrk_ok) {
+                        for (int64_t s = 0; s < ns; ++s) {
+                            const double vs = (double) v_f32[(size_t) s];
+                            if (!(vs > 0.0)) continue;
+                            const float * xs = X_ex + (size_t) s * (size_t) K;
+                            for (int64_t i = 0; i < K; ++i) {
+                                const double vx = vs * (double) xs[i];
+                                if (vx == 0.0) continue;
+                                for (int64_t j = i; j < K; ++j) {
+                                    const double prod = vx * (double) xs[j];
+                                    ts.B_acc[(size_t) i * (size_t) K + (size_t) j] += prod;
+                                    if (i != j) ts.B_acc[(size_t) j * (size_t) K + (size_t) i] += prod;
+                                }
+                            }
+                        }
+                    }
+                };
+
+                std::string terr;
+                const double nll = tape.run_sequence_backward_draws(
+                    lctx, seq_toks.data(), seq_len, yaqa_draws, grad_fn, hooks, &terr);
+                if (nll < 0.0) {
+                    ofs.close();
+                    std::error_code ec; fs::remove(tmp_p, ec);
+                    llama_free(lctx);
+                    llama_model_free(model);
+                    sum.error_msg = "YAQA backward pass failed: " + terr;
+                    return sum;
+                }
+                if (sq == 0 && tape.n_dropped_ops() > 0) {
+                    fprintf(stderr, "[amp-yaqa] WARNING: slice %d/%d pass %d reverse tape dropped %zu non-zero gradient nodes\n",
+                            si + 1, n_slices, pass, tape.n_dropped_ops());
+                }
+            }
+
+            // Finalize factors for this pass! (Use per-tensor ts.hits so looped models don't inflate B by loop count!)
+            const double total_tok_draws = (double) std::max<int64_t>(1, n_seqs * (int64_t) seq_len * (int64_t) yaqa_draws);
+            const double total_seq_draws = (double) std::max<int64_t>(1, n_seqs * (int64_t) yaqa_draws);
+            const double emp_denom = (opts.level == AMP_YAQA_SEQ) ? total_seq_draws : total_tok_draws;
+            for (const auto & nm : slice_names) {
+                auto & ts = st_map[nm];
+                if (ts.single_pass_only && pass > 0) continue;
+                if (ts.hits == 0) continue;
+
+                if (pass == 0) {
+                    ts.raw_trace = (std::isfinite(ts.emp_fisher_trace_sum) && ts.emp_fisher_trace_sum > 0.0)
+                        ? (ts.emp_fisher_trace_sum / ((double) ts.E * (double) ts.M * (double) ts.K * emp_denom))
+                        : 0.0;
+                }
+
+                double n_samples = 0.0;
+                if (ts.is_moe) {
+                    if (opts.level == AMP_YAQA_SEQ) {
+                        for (uint64_t sh : ts.expert_seq_hits) n_samples += (double) sh;
+                    } else {
+                        n_samples = (double) ts.hits;
+                    }
+                } else {
+                    n_samples = (double) ((opts.level == AMP_YAQA_SEQ) ? ts.hits : (ts.hits * (uint64_t) seq_len));
+                }
+                const std::vector<uint64_t> & moe_shrink_hits =
+                    (opts.level == AMP_YAQA_SEQ) ? ts.expert_seq_hits : ts.expert_hits;
+                const std::vector<uint64_t> * moe_freq_hits =
+                    (opts.level == AMP_YAQA_SEQ) ? &ts.expert_hits : nullptr;
+
+                if (ts.single_pass_only) {
+                    if (ts.is_moe) {
+                        std::vector<float> moe_em;
+                        amp_yaqa_finalize_moe_diag_rows(
+                            ts.E, ts.M, ts.A_acc, moe_shrink_hits, moe_em,
+                            amp_is_moe_aligned_output_name(ts.name), 64.0, yaqa_draws,
+                            &ts.expert_trace_f32, &ts.expert_freq_f32, moe_freq_hits);
+                        ts.A_cur.resize(moe_em.size());
+                        for (size_t i = 0; i < moe_em.size(); ++i) ts.A_cur[i] = (double) moe_em[i];
+                        ts.a_valid = std::isfinite(ts.grad_norm_sq) && ts.grad_norm_sq > 0.0;
+                    } else if (ts.a_is_diag) {
+                        double mean_d = 0.0;
+                        for (double v : ts.A_acc) mean_d += std::isfinite(v) ? std::max(0.0, v) : 0.0;
+                        mean_d /= (double) ts.M;
+                        if (mean_d > 1e-30 && std::isfinite(mean_d)) {
+                            std::vector<float> df32;
+                            normalize_diag_vec_f64_to_f32(ts.A_acc.data(), ts.M, df32);
+                            ts.A_cur.resize((size_t) ts.M);
+                            for (int64_t r = 0; r < ts.M; ++r) ts.A_cur[(size_t) r] = (double) df32[(size_t) r];
+                            ts.a_valid = true;
+                        } else {
+                            ts.a_valid = false;
+                            fprintf(stderr, "[amp-yaqa] WARNING: diag tensor '%s' produced degenerate fixed-B output Fisher (mean_diag=%.3e); skipping\n",
+                                    ts.name.c_str(), mean_d);
+                        }
+                    } else if (!ts.A_acc.empty()) {
+                        double tr = 0.0;
+                        for (int64_t r = 0; r < ts.M; ++r) tr += std::max(0.0, ts.A_acc[(size_t) r * (size_t) ts.M + (size_t) r]);
+                        const double mean_d = tr / (double) ts.M;
+                        if (mean_d > 1e-30 && std::isfinite(mean_d)) {
+                            const double inv = 1.0 / mean_d;
+                            for (int64_t r = 0; r < ts.M; ++r) {
+                                for (int64_t c = r; c < ts.M; ++c) {
+                                    const double v = 0.5 * (ts.A_acc[(size_t) r * (size_t) ts.M + (size_t) c] +
+                                                            ts.A_acc[(size_t) c * (size_t) ts.M + (size_t) r]) * inv;
+                                    ts.A_acc[(size_t) r * (size_t) ts.M + (size_t) c] = v;
+                                    ts.A_acc[(size_t) c * (size_t) ts.M + (size_t) r] = v;
+                                }
+                            }
+                            ts.a_valid = true;
+                        } else {
+                            ts.a_valid = false;
+                            fprintf(stderr, "[amp-yaqa] WARNING: tensor '%s' produced degenerate/non-finite fixed-B output Fisher (mean_diag=%.3e); skipping\n",
+                                    ts.name.c_str(), mean_d);
+                        }
+                    }
+                    continue;
+                }
+                if (pass == 0) {
+                    if (ts.is_moe) {
+                        std::vector<float> moe_em;
+                        amp_yaqa_finalize_moe_diag_rows(
+                            ts.E, ts.M, ts.A_acc, moe_shrink_hits, moe_em,
+                            amp_is_moe_aligned_output_name(ts.name), 64.0, yaqa_draws,
+                            &ts.expert_trace_f32, &ts.expert_freq_f32, moe_freq_hits);
+                        for (size_t i = 0; i < moe_em.size(); ++i) ts.A_cur[i] = (double) moe_em[i];
+                    } else if (ts.a_is_diag) {
+                        double mean_d = 0.0;
+                        for (double v : ts.A_acc) mean_d += std::max(0.0, v);
+                        mean_d /= (double) ts.M;
+                        if (mean_d > 1e-30) {
+                            for (int64_t r = 0; r < ts.M; ++r) ts.A_cur[(size_t) r] = std::max(1e-6, ts.A_acc[(size_t) r] / mean_d);
+                        } else if (opts.level == AMP_YAQA_SEQ) {
+                            std::fill(ts.A_cur.begin(), ts.A_cur.end(), 0.0);
+                        }
+                    } else {
+                        double tr = 0.0;
+                        for (int64_t r = 0; r < ts.M; ++r) tr += std::max(0.0, ts.A_acc[(size_t) r * (size_t) ts.M + (size_t) r]);
+                        const double mean_d = tr / (double) ts.M;
+                        if (mean_d > 1e-30) {
+                            const double inv = 1.0 / mean_d;
+                            for (int64_t r = 0; r < ts.M; ++r) {
+                                for (int64_t c = r; c < ts.M; ++c) {
+                                    const double v = 0.5 * (ts.A_acc[(size_t) r * (size_t) ts.M + (size_t) c] +
+                                                            ts.A_acc[(size_t) c * (size_t) ts.M + (size_t) r]) * inv;
+                                    ts.A_cur[(size_t) r * (size_t) ts.M + (size_t) c] = v;
+                                    ts.A_cur[(size_t) c * (size_t) ts.M + (size_t) r] = v;
+                                }
+                            }
+                        } else if (opts.level == AMP_YAQA_SEQ) {
+                            std::fill(ts.A_cur.begin(), ts.A_cur.end(), 0.0);
+                        }
+                    }
+                } else {
+                    if (ts.is_moe) {
+                        double tr_a_prev = 0.0, na_tot = 0.0;
+                        for (double v : ts.A_cur) { na_tot += v * v; tr_a_prev += v; }
+                        const double na = na_tot / (double) ts.E;
+                        const double s_prev = tr_a_prev / (double) (ts.E * ts.M);
+                        std::vector<float> moe_em;
+                        amp_yaqa_finalize_moe_diag_rows(
+                            ts.E, ts.M, ts.A_acc, moe_shrink_hits, moe_em,
+                            amp_is_moe_aligned_output_name(ts.name), 64.0, yaqa_draws,
+                            &ts.expert_trace_f32, &ts.expert_freq_f32, moe_freq_hits);
+                        std::vector<double> A_new(moe_em.size());
+                        for (size_t i = 0; i < moe_em.size(); ++i) A_new[i] = (double) moe_em[i];
+                        if (na > 0.0 && s_prev > 0.0 && n_samples > 0.0 && std::isfinite(s_prev)) {
+                            std::vector<double> B_new((size_t) ts.K * (size_t) ts.K);
+                            const double scale_b = s_prev / (n_samples * na);
+                            for (int64_t i = 0; i < ts.K; ++i)
+                                for (int64_t j = i; j < ts.K; ++j) {
+                                    const double v = 0.5 * (ts.B_acc[(size_t) i * (size_t) ts.K + (size_t) j] +
+                                                            ts.B_acc[(size_t) j * (size_t) ts.K + (size_t) i]) * scale_b;
+                                    B_new[(size_t) i * (size_t) ts.K + (size_t) j] = v;
+                                    B_new[(size_t) j * (size_t) ts.K + (size_t) i] = v;
+                                }
+                            ts.rel_a = amp_kron_rel_change(A_new.data(), ts.A_cur.data(), A_new.size());
+                            ts.rel_b = amp_kron_rel_change(B_new.data(), ts.B_cur.data(), B_new.size());
+                            ts.A_cur = std::move(A_new);
+                            ts.B_cur = std::move(B_new);
+                            worst_rel = std::max({ worst_rel, ts.rel_a, ts.rel_b });
+                        }
+                    } else if (ts.a_is_diag) {
+                        double tr_a = 0.0, tr_a_prev = 0.0, na = 0.0, nb = 0.0;
+                        for (double v : ts.A_cur) { na += v * v; tr_a_prev += v; }
+                        for (double v : ts.B_cur) nb += v * v;
+                        const double s_prev = tr_a_prev / (double) ts.M;
+                        if (na > 0.0 && nb > 0.0 && s_prev > 0.0 && std::isfinite(s_prev)) {
+                            std::vector<double> A_new((size_t) ts.M);
+                            for (int64_t r = 0; r < ts.M; ++r) {
+                                A_new[(size_t) r] = std::max(0.0, ts.A_acc[(size_t) r] / (n_samples * nb));
+                                tr_a += A_new[(size_t) r];
+                            }
+                            const double s_raw = tr_a / (double) ts.M;
+                            if (s_raw > 0.0 && std::isfinite(s_raw)) {
+                                for (double & v : A_new) v /= s_raw;
+                                std::vector<double> B_new((size_t) ts.K * (size_t) ts.K);
+                                const double scale_b = s_prev / (n_samples * na);
+                                for (int64_t i = 0; i < ts.K; ++i)
+                                    for (int64_t j = i; j < ts.K; ++j) {
+                                        const double v = 0.5 * (ts.B_acc[(size_t) i * (size_t) ts.K + (size_t) j] +
+                                                                ts.B_acc[(size_t) j * (size_t) ts.K + (size_t) i]) * scale_b;
+                                        B_new[(size_t) i * (size_t) ts.K + (size_t) j] = v;
+                                        B_new[(size_t) j * (size_t) ts.K + (size_t) i] = v;
+                                    }
+                                ts.rel_a = amp_kron_rel_change(A_new.data(), ts.A_cur.data(), A_new.size());
+                                ts.rel_b = amp_kron_rel_change(B_new.data(), ts.B_cur.data(), B_new.size());
+                                ts.A_cur = std::move(A_new);
+                                ts.B_cur = std::move(B_new);
+                                worst_rel = std::max({ worst_rel, ts.rel_a, ts.rel_b });
+                            }
+                        }
+                    } else {
+                        std::vector<double> A_new, B_new;
+                        if (amp_kron_finalize_cpu(ts.A_acc.data(), ts.B_acc.data(), ts.M, ts.K, n_samples,
+                                                  ts.A_cur.data(), ts.B_cur.data(), A_new, B_new)) {
+                            ts.rel_a = amp_kron_rel_change(A_new.data(), ts.A_cur.data(), A_new.size());
+                            ts.rel_b = amp_kron_rel_change(B_new.data(), ts.B_cur.data(), B_new.size());
+                            ts.A_cur = std::move(A_new);
+                            ts.B_cur = std::move(B_new);
+                            worst_rel = std::max({ worst_rel, ts.rel_a, ts.rel_b });
+                        }
+                    }
+                }
+            }
+
+            if (opts.progress_cb) {
+                const double done_frac = (double) (si * total_passes + pass + 1) / (double) (n_slices * total_passes);
+                opts.progress_cb("yaqa-fisher", done_frac,
+                                 "slice " + std::to_string(si + 1) + "/" + std::to_string(n_slices) +
+                                 " iter " + std::to_string(pass) + "/" + std::to_string(opts.iters));
+            }
+            uint64_t slice_hits = 0;
+            uint32_t slice_hit_tensors = 0;
+            std::vector<std::string> zero_grad_names;
+            std::vector<std::string> nonfinite_grad_names;
+            for (const auto & nm : slice_names) {
+                const auto & ts = st_map[nm];
+                const bool grad_valid = (pass > 0) || (std::isfinite(ts.grad_norm_sq) && ts.grad_norm_sq > 0.0);
+                if (ts.hits > 0 && grad_valid) {
+                    slice_hits += ts.hits;
+                    ++slice_hit_tensors;
+                } else if (pass == 0) {
+                    if (!std::isfinite(ts.grad_norm_sq)) nonfinite_grad_names.push_back(nm);
+                    else zero_grad_names.push_back(nm);
+                }
+            }
+            const double pass_sec = std::chrono::duration<double>(std::chrono::steady_clock::now() - pass_t0).count();
+            printf("[amp-yaqa] Slice %d/%d pass %d/%d done in %.1fs (hit_tensors=%u/%zu, max_rel=%.3e)\n",
+                   si + 1, n_slices, pass, fixed_cal_b_fast ? 0 : opts.iters, pass_sec,
+                   slice_hit_tensors, slice_names.size(), worst_rel);
+            if (pass == 0 && !zero_grad_names.empty()) {
+                sum.n_zero_grad += (uint32_t) zero_grad_names.size();
+                std::string sample;
+                const size_t show = std::min<size_t>(zero_grad_names.size(), 6u);
+                for (size_t zi = 0; zi < show; ++zi) {
+                    if (zi > 0) sample += ", ";
+                    sample += zero_grad_names[zi];
+                }
+                if (zero_grad_names.size() > show) sample += ", ...";
+                fprintf(stderr, "[amp-yaqa] WARNING: %zu/%zu active tensors in slice %d received ZERO backward gradient (%s)\n",
+                        zero_grad_names.size(), slice_names.size(), si + 1, sample.c_str());
+            }
+            if (pass == 0 && !nonfinite_grad_names.empty()) {
+                sum.n_zero_grad += (uint32_t) nonfinite_grad_names.size();
+                std::string sample;
+                const size_t show = std::min<size_t>(nonfinite_grad_names.size(), 6u);
+                for (size_t zi = 0; zi < show; ++zi) {
+                    if (zi > 0) sample += ", ";
+                    sample += nonfinite_grad_names[zi];
+                }
+                if (nonfinite_grad_names.size() > show) sample += ", ...";
+                fprintf(stderr, "[amp-yaqa] WARNING: %zu/%zu active tensors in slice %d received NON-FINITE backward gradient (%s)\n",
+                        nonfinite_grad_names.size(), slice_names.size(), si + 1, sample.c_str());
+            }
+            fflush(stdout);
+            if (pass == 0 && (slice_hits == 0 || (opts.strict_tape && (!zero_grad_names.empty() || !nonfinite_grad_names.empty())))) {
+                ofs.close();
+                std::error_code ec; fs::remove(tmp_p, ec);
+                llama_free(lctx);
+                llama_model_free(model);
+                sum.error_msg = (slice_hits == 0)
+                    ? ("YAQA backward pass recorded 0 linear gradient hits on slice " + std::to_string(si + 1))
+                    : ("YAQA strict tape mode aborted: " + std::to_string(zero_grad_names.size() + nonfinite_grad_names.size()) +
+                       " active tensors in slice " + std::to_string(si + 1) + " missed backward gradient (pass --allow-partial-tape to override)");
+                return sum;
+            }
+        }
+
+        // Stream slice factors to .ampyaqa and free RAM immediately!
+        for (const auto & nm : slice_names) {
+            const auto & ts = st_map[nm];
+            if (ts.hits == 0 || !std::isfinite(ts.grad_norm_sq) || !(ts.grad_norm_sq > 0.0)) continue;
+            if (ts.single_pass_only && !ts.a_valid) continue;
+            std::vector<float> a_out, b_out;
+            uint8_t mode_flag = 0u;
+            if (ts.is_moe) {
+                a_out.resize((size_t) ts.E * (size_t) ts.M + 2u * (size_t) ts.E);
+                const size_t n_em = (size_t) ts.E * (size_t) ts.M;
+                for (size_t i = 0; i < n_em; ++i) a_out[i] = (float) ts.A_cur[i];
+                for (size_t e = 0; e < (size_t) ts.E; ++e) {
+                    a_out[n_em + e] = (e < ts.expert_trace_f32.size()) ? ts.expert_trace_f32[e] : 1.0f;
+                    a_out[n_em + (size_t) ts.E + e] = (e < ts.expert_freq_f32.size()) ? ts.expert_freq_f32[e] : (1.0f / (float) ts.E);
+                }
+                mode_flag = 2u;
+                ++sum.n_moe_diag_a;
+            } else if (ts.a_is_diag) {
+                a_out.resize((size_t) ts.M);
+                for (int64_t r = 0; r < ts.M; ++r) a_out[(size_t) r] = (float) ts.A_cur[(size_t) r];
+                mode_flag = 1u;
+                ++sum.n_diag_a;
+            } else {
+                const double * a_src = ts.single_pass_only ? ts.A_acc.data() : ts.A_cur.data();
+                pack_full_to_triu_f32(a_src, ts.M, a_out);
+                mode_flag = 0u;
+                ++sum.n_full_a;
+            }
+            if (!ts.single_pass_only) {
+                pack_full_to_triu_f32(ts.B_cur.data(), ts.K, b_out);
+            }
+
+            Sha256 sha;
+            sha.update(a_out.data(), a_out.size() * sizeof(float));
+            if (!b_out.empty()) sha.update(b_out.data(), b_out.size() * sizeof(float));
+
+            OutToc te;
+            te.name      = ts.name;
+            te.M         = ts.M;
+            te.K         = ts.K;
+            te.E         = ts.E;
+            te.a_is_diag = mode_flag;
+            te.raw_trace = (std::isfinite(ts.raw_trace) && ts.raw_trace >= 0.0) ? ts.raw_trace : 0.0;
+            te.off       = cursor;
+            te.size      = (uint64_t) (a_out.size() + b_out.size()) * sizeof(float);
+            te.sha       = sha.finish();
+
+            ofs.write(reinterpret_cast<const char *>(a_out.data()), (std::streamsize) (a_out.size() * sizeof(float)));
+            if (!b_out.empty()) {
+                ofs.write(reinterpret_cast<const char *>(b_out.data()), (std::streamsize) (b_out.size() * sizeof(float)));
+            }
+            cursor += te.size;
+            out_toc.push_back(std::move(te));
+            ++sum.n_tensors;
+        }
+    }
+
+    llama_free(lctx);
+    llama_model_free(model);
+
+    // Serialize TOC and backpatch header atomically
+    std::vector<char> toc_bytes;
+    auto push_bytes = [&](const void * src, size_t n) {
+        const size_t o = toc_bytes.size();
+        toc_bytes.resize(o + n);
+        std::memcpy(toc_bytes.data() + o, src, n);
+    };
+    for (const auto & e : out_toc) {
+        const uint32_t slen = (uint32_t) e.name.size();
+        push_bytes(&slen, 4);
+        if (slen > 0) push_bytes(e.name.data(), slen);
+        push_bytes(&e.M, 8);
+        push_bytes(&e.K, 8);
+        push_bytes(&e.E, 8);
+        push_bytes(&e.a_is_diag, 1);
+        push_bytes(&e.raw_trace, 8);
+        push_bytes(&e.off, 8);
+        push_bytes(&e.size, 8);
+        push_bytes(e.sha.data(), 32);
+    }
+    push_bytes(&ple_sz, 8);
+    push_bytes(ple_sha.data(), 32);
+
+    const uint64_t toc_off = cursor;
+    ofs.write(toc_bytes.data(), (std::streamsize) toc_bytes.size());
+
+    std::memcpy(hdr.magic, AMPYAQ_MAGIC, 8);
+    hdr.version         = AMPYAQ_VERSION;
+    hdr.endian_magic    = AMPCAL_ENDIAN_LE;
+    hdr.model_file_size = model_sz;
+    std::memcpy(hdr.model_sha256, model_sha.data(), 32);
+    hdr.toc_off   = toc_off;
+    hdr.toc_size  = (uint64_t) toc_bytes.size();
+    hdr.toc_count = (uint64_t) out_toc.size();
+    Sha256 tsha;
+    tsha.update(toc_bytes.data(), toc_bytes.size());
+    const auto tdig = tsha.finish();
+    std::memcpy(hdr.toc_sha256, tdig.data(), 32);
+
+    ofs.seekp(0, std::ios::beg);
+    ofs.write(reinterpret_cast<const char *>(&hdr), sizeof(hdr));
+    ofs.flush();
+    const bool ok_w = ofs.good();
+    ofs.close();
+    if (!ok_w || !atomic_replace_file(tmp_p, out_p)) {
+        std::error_code ec; fs::remove(tmp_p, ec);
+        sum.error_msg = "failed finalizing .ampyaqa file";
+        return sum;
+    }
+
+    sum.ok             = true;
+    sum.max_rel_change = worst_rel;
+    sum.elapsed_sec    = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+    if (sum.n_zero_grad > 0) {
+        fprintf(stderr, "[amp-yaqa] WARNING: %u/%zu active tensors received ZERO backward gradient across all slices!\n",
+                sum.n_zero_grad, active_tensors.size());
+    }
+    return sum;
+}
+
+} // namespace amp

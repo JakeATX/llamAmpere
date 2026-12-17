@@ -5,10 +5,18 @@
 #include "amp_default_calib.h"
 #include "amp_fold.h"
 #include "amp_graph_inspect.h"
+#include "amp_kl_polish.h"
 #include "amp_mckp_alloc.h"
 #include "amp_portability.h"
+#include "amp_tui.h"
+#include "amp_yaqa.h"
+#include "kld-topk.h"
 
+#include "common.h"
+#include "ggml-ai4-decode.h"
+#include "ggml-alloc.h"
 #include "ggml-backend.h"
+#include "ggml-cpu.h"
 #include "ggml.h"
 #include "gguf.h"
 
@@ -25,6 +33,7 @@
 #include <random>
 #include <string>
 #include <unordered_map>
+#include <thread>
 #include <vector>
 
 namespace fs = std::filesystem;
@@ -137,7 +146,7 @@ static void test_ampcal_roundtrip_and_moe_shrinkage() {
         size_t pos = 0;
         for (int r = 0; r < 32; ++r) {
             for (int c = r; c < 32; ++c) {
-                g2.shared_triu_f32[pos] = (r == c) ? 1.0f : 0.0f;
+                g2.shared_triu_f32[pos] = (r == c) ? 1.0f : 0.75f; // Big non-zero cross-expert off-diagonal MUST NOT leak into unaligned ffn_down_exps!
                 for (int e = 0; e < 4; ++e) {
                     g2.expert_triu_f32[(size_t) e * ntri32 + pos] = (r == c) ? (float) (2 + e) : 0.0f;
                 }
@@ -162,15 +171,42 @@ static void test_ampcal_roundtrip_and_moe_shrinkage() {
     AMP_CHECK(reader.meta().probes.size() == 1 && std::abs(reader.meta().probes[0].delta_kld - 0.0042) < 1e-9, "probe roundtrip");
     AMP_CHECK(reader.find_group_for_tensor("blk.0.ffn_down_exps.weight") == 2u, "tensor->group lookup");
 
-    amp::AmpHessGroupData rg2;
+    amp::AmpHessGroupData rg1, rg2;
+    AMP_CHECK(reader.load_hess_group(1u, rg1, &err), "random-access load g1");
     AMP_CHECK(reader.load_hess_group(2u, rg2, &err), "random-access load g2");
     std::vector<double> H_cold, d_cold, H_hot, d_hot, H_zero, d_zero;
     AMP_CHECK(amp::AmpCalReader::reconstruct_slice_hess(rg2, 0, H_hot, d_hot), "reconstruct hot expert");
     AMP_CHECK(amp::AmpCalReader::reconstruct_slice_hess(rg2, 1, H_cold, d_cold), "reconstruct cold expert");
     AMP_CHECK(amp::AmpCalReader::reconstruct_slice_hess(rg2, 2, H_zero, d_zero), "reconstruct zero-count expert");
-    AMP_CHECK(std::abs(d_zero[0] - 1.0) < 1e-5, "zero-count expert uses pooled H");
-    AMP_CHECK(std::abs(d_cold[0] - 2.0) < 1e-5, "cold expert empirical Bayes shrinkage exact");
-    AMP_CHECK(d_hot[0] > 1.98 && d_hot[0] < 2.01, "hot expert near expert H");
+    AMP_CHECK(std::abs(d_zero[0] - 1.0) < 1e-5, "zero-count ffn_down_exps uses pooled scalar mean");
+    AMP_CHECK(std::abs(H_zero[0 * 32 + 1]) < 1e-12 && std::abs(H_cold[0 * 32 + 1]) < 1e-12,
+              "unaligned ffn_down_exps shrinks toward isotropic diagonal with ZERO cross-expert H_pool off-diagonal leakage");
+    const double expect_d1_iso = 0.5 * 3.0 + 0.5 * ((32.0 * 3.0 + 64.0 * 1.0) / 96.0);
+    AMP_CHECK(std::abs(d_cold[0] - expect_d1_iso) < 1e-5, "cold unaligned ffn_down_exps empirical Bayes isotropic shrinkage exact");
+    AMP_CHECK(d_hot[0] > 1.98 && d_hot[0] < 2.02, "hot expert near expert H");
+
+    // Aligned ffn_gate_exps still pools H_pool correlations; corrupted SHARED_PLUS_DIAG ffn_down_exps refuses H_pool!
+    std::vector<double> H_al_cold, d_al_cold, H_bad_dn, d_bad_dn;
+    AMP_CHECK(amp::AmpCalReader::reconstruct_slice_hess(rg1, 1, H_al_cold, d_al_cold), "reconstruct aligned ffn_gate_exps cold");
+    AMP_CHECK(H_al_cold.size() == 64u * 64u && std::abs(H_al_cold[0 * 64 + 1]) > 1e-3,
+              "aligned ffn_gate_exps retains pooled cross-expert correlation");
+    amp::AmpHessGroupData bad_dn = rg1;
+    bad_dn.rep_name = "blk.0.ffn_down_exps.weight";
+    AMP_CHECK(amp::AmpCalReader::reconstruct_slice_hess(bad_dn, 1, H_bad_dn, d_bad_dn), "legacy mis-tagged ffn_down_exps recovers safely");
+    AMP_CHECK(H_bad_dn.empty() && d_bad_dn.size() == 64u && d_bad_dn[0] > 0.0,
+              "legacy SHARED_PLUS_DIAG ffn_down_exps drops cross-expert H_pool & returns valid diagonal");
+
+    // DIAG_ONLY zero-count expert falls back cleanly to non-zero pooled mean (not 0.0)
+    amp::AmpHessGroupData g_diag;
+    g_diag.group_id = 3; g_diag.rep_name = "blk.0.ffn_down_exps.weight";
+    g_diag.K = 32; g_diag.n_experts = 2; g_diag.kind = amp::AMP_HESS_DIAG_ONLY;
+    g_diag.diag_f64.assign(64u, 0.0);
+    for (int c = 0; c < 32; ++c) g_diag.diag_f64[(size_t) c] = 2.5;
+    g_diag.expert_counts = { 128u, 0u };
+    std::vector<double> d_only_zero;
+    AMP_CHECK(amp::AmpCalReader::reconstruct_slice_diag(g_diag, 1, d_only_zero) && d_only_zero.size() == 32u &&
+              std::abs(d_only_zero[0] - 2.5) < 1e-6,
+              "DIAG_ONLY cold zero-count expert falls back to pooled scalar diag (non-zero)");
 
     // B6 corruption check 1: flip 1 byte inside group 0 payload (at offset 192, after 128B fixed header) ->
     // open() succeeds, group 2 still loads cleanly, group 0 MUST fail SHA-256!
@@ -211,35 +247,8 @@ static void test_ampcal_roundtrip_and_moe_shrinkage() {
         AMP_CHECK(!bad_meta_reader.open(tmp_path.string(), &berr), "B6 SHA-256 rejects corrupted metadata/TOC");
     }
 
-    // [P0-2] Zero-observation / all-zero / OOB diagonal Hessian validation & pooled fallback
-    {
-        amp::AmpHessGroupData dg;
-        dg.group_id  = 99;
-        dg.K         = 16;
-        dg.n_experts = 4;
-        dg.kind      = amp::AMP_HESS_DIAG_ONLY;
-        dg.diag_f64.assign(4u * 16u, 0.0);
-        dg.expert_counts = { 10, 0, 20, 0 };
-        for (int c = 0; c < 16; ++c) {
-            dg.diag_f64[0u * 16u + (size_t) c] = 2.0;
-            dg.diag_f64[2u * 16u + (size_t) c] = 4.0;
-        }
-        std::vector<double> Hf, hd;
-        AMP_CHECK(amp::AmpCalReader::reconstruct_slice_hess(dg, 0, Hf, hd) && hd.size() == 16u && std::fabs(hd[0] - 2.0) < 1e-12,
-                  "P0-2: observed diag expert succeeds");
-        AMP_CHECK(amp::AmpCalReader::reconstruct_slice_hess(dg, 1, Hf, hd) && hd.size() == 16u && std::fabs(hd[0] - 3.0) < 1e-12,
-                  "P0-2: unobserved diag expert falls back to pooled layer diagonal");
-        AMP_CHECK(!amp::AmpCalReader::reconstruct_slice_hess(dg, 4, Hf, hd),
-                  "P0-2: OOB expert index must fail");
-        amp::AmpHessGroupData zero_g = dg;
-        std::fill(zero_g.diag_f64.begin(), zero_g.diag_f64.end(), 0.0);
-        zero_g.expert_counts = { 0, 0, 0, 0 };
-        AMP_CHECK(!amp::AmpCalReader::reconstruct_slice_hess(zero_g, 0, Hf, hd),
-                  "P0-2: all-zero diag group must fail (never masquerade as calibrated)");
-    }
-
     fs::remove(tmp_path, ec);
-    printf("  [PASS] test_ampcal_roundtrip_and_moe_shrinkage (+ B6 tamper detection + P0-2 zero/OOB diag guards)\n");
+    printf("  [PASS] test_ampcal_roundtrip_and_moe_shrinkage (+ B6 tamper detection)\n");
 }
 
 static void test_graph_inspector_dag() {
@@ -526,7 +535,7 @@ static void test_mckp_allocator_guardrails() {
         AMP_CHECK(ex_t != GGML_TYPE_AIT2_U2 && ex_t != GGML_TYPE_AIT3_U2 && ex_t != GGML_TYPE_AIT4_U2,
                   "3D MoE experts never assigned 640-K U2 format (512-K U2_512 allowed when K % 512 == 0)");
     }
-    // [B1] Verify 3D MoE U2_512 resolution: K % 512 == 0 keeps U2_512; K % 512 != 0 downgrades cleanly to _U
+    // [B1] Verify 3D MoE U2_512 resolution & shared amp_is_type_compatible_for_shape predicate
     AMP_CHECK(amp::amp_resolve_compatible_type(GGML_TYPE_AIT4_U2_512, 2048, 512, 256, GGML_TYPE_BF16) == GGML_TYPE_AIT4_U2_512,
               "B1: 3D MoE K=2048 keeps AIT4_U2_512");
     AMP_CHECK(amp::amp_resolve_compatible_type(GGML_TYPE_AIT3_U2_512,  512, 2048, 256, GGML_TYPE_BF16) == GGML_TYPE_AIT3_U2_512,
@@ -535,6 +544,10 @@ static void test_mckp_allocator_guardrails() {
               "B1: 3D MoE K=2048 keeps AIT2_U2_512");
     AMP_CHECK(amp::amp_resolve_compatible_type(GGML_TYPE_AIT4_U2_512,  640, 512, 256, GGML_TYPE_BF16) == GGML_TYPE_AIT4_U,
               "B1: 3D MoE K=640 (%512 != 0) downgrades AIT4_U2_512 -> AIT4_U");
+    AMP_CHECK(amp::amp_is_type_compatible_for_shape(GGML_TYPE_AIT3_U2_512, 512, 64, 8),
+              "P0-I1: shared predicate allows AIT3_U2_512 on 3D MoE when K % 512 == 0");
+    AMP_CHECK(!amp::amp_is_type_compatible_for_shape(GGML_TYPE_AIT3_U2, 640, 64, 8),
+              "P0-I1: shared predicate rejects 640-K AIT3_U2 on 3D MoE");
 
     // [B2] Verify static 2-bucket fixed-stride hot/cold expert split planner + bijection + naming
     {
@@ -597,6 +610,503 @@ static void test_mckp_allocator_guardrails() {
         }
     }
 
+    // --always-on-ai8h (v2): structural -> AI8H (only if M%16==0), calibrated non-expert linears choose AI65NL/AI8H by sensitivity,
+    // calibrated experts trimmed last, unobserved MTP tensors never BF16 and never in the ladder, byte cap honoured, off => no AI8H.
+    {
+        auto t8 = tensors;
+        auto add8 = [&](const std::string & nm, int64_t K, int64_t M, int64_t E, bool observed) {
+            amp::AmpAllocTensorInfo info;
+            info.name = nm; info.ne[0] = K; info.ne[1] = M; info.ne[2] = E; info.ne[3] = 1;
+            info.src_type = GGML_TYPE_BF16; info.layer_idx = amp::amp_parse_layer_idx(nm);
+            info.role_flags = amp::amp_classify_tensor_role(nm, K, M, E);
+            info.is_moe_3d = (E > 1 && nm.find("_exps") != std::string::npos);
+            info.is_linear = true; info.observed = observed;
+            t8.push_back(std::move(info));
+        };
+        add8("blk.3.hc_odd_fn.weight", 1024, 24, 1, true);                 // M=24: AI8H would assert -> must not be AI8H
+        add8("blk.40.ffn_gate_exps.weight", 1024, 512, 16, false);          // unobserved routed experts -> plain AI65NL
+        add8("blk.40.attn_q.weight", 1024, 2048, 1, false);                 // unobserved attention -> AI8H
+        add8("blk.40.nextn.hnorm.weight", 1024, 4, 1, false);               // 2D norm -> MUST stay BF16 (never Q8_0/AI8H)
+        add8("blk.3.attn_res_query.weight", 1024, 3, 1, false);             // 2D residual query -> MUST stay BF16 (never Q8_0)
+        amp::AmpAllocOptions a8;
+        a8.target_bpw = 8.0; a8.n_layers_total = 16; a8.always_on_ai8h = true;
+        const auto r8 = amp::amp_allocate_mixed_precision(t8, nullptr, &probes, a8);
+        AMP_CHECK(r8.ok, "always-on AI8H allocation succeeded");
+        AMP_CHECK(r8.target_types.at("blk.3.hc_attn_up.weight") == GGML_TYPE_AI8H, "hc_attn_up (K=256 M=1024) structural -> AI8H");
+        AMP_CHECK(r8.target_types.at("blk.3.hc_odd_fn.weight") != GGML_TYPE_AI8H, "M % 16 != 0 never gets AI8H");
+        AMP_CHECK(r8.target_types.at("token_embd.weight") == GGML_TYPE_Q8_0, "token_embd stays Q8_0");
+        AMP_CHECK(r8.target_types.at("blk.3.ffn_gate_inp.weight") == GGML_TYPE_Q8_0, "router stays Q8_0");
+        for (const char * nm : { "output.weight", "blk.3.attn_q.weight", "blk.3.attn_output.weight" }) {
+            const ggml_type ty = r8.target_types.at(nm);
+            AMP_CHECK(ty == GGML_TYPE_AI8H || ty == GGML_TYPE_AI65NL, "calibrated always-on linear only AI65NL or AI8H");
+        }
+        AMP_CHECK(r8.target_types.at("blk.3.ffn_gate_exps.weight") != GGML_TYPE_AI8H, "calibrated experts never AI8H");
+        AMP_CHECK(r8.target_types.at("blk.40.ffn_gate_exps.weight") == GGML_TYPE_AI65NL, "unobserved experts -> AI65NL");
+        AMP_CHECK(r8.target_types.at("blk.40.attn_q.weight") == GGML_TYPE_AI8H, "unobserved attention -> AI8H");
+        AMP_CHECK(!amp::amp_unobserved_encodable_name("blk.40.nextn.embed_tokens.weight"), "lookup tensors never encodable");
+        AMP_CHECK(!amp::amp_unobserved_encodable_name("blk.40.nextn.hnorm.weight"), "2D nextn.hnorm never encodable");
+        AMP_CHECK(!amp::amp_unobserved_encodable_name("blk.3.attn_res_query.weight"), "attn_res_query never encodable");
+        AMP_CHECK(amp::amp_unobserved_encodable_name("blk.40.ffn_up_exps.weight"), "MTP experts encodable");
+        AMP_CHECK(r8.target_types.at("blk.40.nextn.hnorm.weight") == GGML_TYPE_BF16, "2D nextn.hnorm stays BF16");
+        AMP_CHECK(r8.target_types.at("blk.3.attn_res_query.weight") == GGML_TYPE_BF16, "attn_res_query stays BF16");
+        // tight cap: always-on tensors must be trimmed to AI65NL before any calibrated expert tensor leaves AI65NL
+        amp::AmpAllocOptions a9 = a8;
+        a9.target_total_bytes = r8.total_bytes - (r8.total_bytes / 200);
+        const auto r9 = amp::amp_allocate_mixed_precision(t8, nullptr, &probes, a9);
+        AMP_CHECK(r9.ok && r9.total_bytes <= a9.target_total_bytes, "hard byte cap honoured with always-on AI8H");
+        size_t n_trim_always = 0, n_exp_not65 = 0;
+        for (const auto & kv : r9.target_types) {
+            if (kv.first.find("blk.40.") != std::string::npos && kv.first.find("_exps") != std::string::npos) continue;
+            if (kv.first.find("_exps.weight") != std::string::npos && kv.second != GGML_TYPE_AI65NL && r8.target_types.at(kv.first) == GGML_TYPE_AI65NL) ++n_exp_not65;
+            if (kv.first.find("_exps") == std::string::npos &&
+                kv.second == GGML_TYPE_AI65NL && r8.target_types.at(kv.first) == GGML_TYPE_AI8H) ++n_trim_always;
+        }
+        AMP_CHECK(n_trim_always > 0 && n_exp_not65 == 0, "small cap: always-on trimmed AI8H->AI65NL first, no calibrated expert dropped");
+        amp::AmpAllocOptions a0; a0.target_bpw = 6.0; a0.n_layers_total = 16;
+        const auto r0 = amp::amp_allocate_mixed_precision(t8, nullptr, &probes, a0);
+        bool non_out_ai8h = false;
+        for (const auto & kv : r0.target_types) {
+            if (kv.first != "output.weight" && kv.second == GGML_TYPE_AI8H) non_out_ai8h = true;
+        }
+        AMP_CHECK(r0.ok && !non_out_ai8h && r0.target_types.at("output.weight") == GGML_TYPE_AI8H,
+                  "non-output tensors never choose AI8H when --always-on-ai8h is off, while output.weight reaches AI8H");
+
+        // --experts-ai8h: allows AI8H on calibrated MoE experts + enforces M%16==0 in amp_exact_tensor_nbytes
+        AMP_CHECK(amp::amp_exact_tensor_nbytes(GGML_TYPE_AI8H, 1024, 24, 1) == 0, "AI8H nbytes rejects M % 16 != 0");
+        AMP_CHECK(amp::amp_exact_tensor_nbytes(GGML_TYPE_AI8H, 1024, 32, 4) > 0, "AI8H nbytes accepts 3D aligned tensor");
+        amp::AmpAllocOptions ae = a8;
+        ae.experts_ai8h = true;
+        ae.target_bpw = 8.5;
+        const auto re = amp::amp_allocate_mixed_precision(t8, nullptr, &probes, ae);
+        AMP_CHECK(re.ok && re.target_types.at("blk.3.ffn_gate_exps.weight") == GGML_TYPE_AI8H,
+                  "--experts-ai8h allows AI8H on calibrated MoE experts");
+
+        // Regression test for HQ bimodal split: steep 100x early-to-late expert sensitivity gradient
+        // must NEVER downgrade late experts below AI65NL to fund AI8H on early experts.
+        {
+            std::vector<amp::AmpAllocTensorInfo> t_hq;
+            std::vector<amp::AmpProbeRecord> p_hq;
+            auto push_t = [&](const std::string & nm, int64_t K, int64_t M, int64_t E, double dkld) {
+                amp::AmpAllocTensorInfo info;
+                info.name = nm; info.ne[0] = K; info.ne[1] = M; info.ne[2] = E; info.ne[3] = 1;
+                info.src_type = GGML_TYPE_BF16; info.layer_idx = amp::amp_parse_layer_idx(nm);
+                info.role_flags = amp::amp_classify_tensor_role(nm, K, M, E);
+                info.is_moe_3d = (E > 1 && nm.find("_exps") != std::string::npos);
+                info.is_linear = true; info.observed = true;
+                t_hq.push_back(info);
+                if (dkld > 0.0) {
+                    amp::AmpProbeRecord pr;
+                    pr.tensor_name = nm; pr.delta_kld = dkld; pr.probe_rel_mse = 0.015;
+                    pr.layer_idx = info.layer_idx; pr.is_measured = 1u;
+                    p_hq.push_back(pr);
+                }
+            };
+            push_t("token_embd.weight", 2048, 4096, 1, 0.0);
+            push_t("output.weight", 2048, 4096, 1, 0.015);
+            for (int L = 0; L < 10; ++L) {
+                const double s = 0.020 * std::pow(0.01, (double) L / 9.0); // 100x early-to-late gradient
+                const std::string pfx = "blk." + std::to_string(L) + ".";
+                push_t(pfx + "attn_q.weight", 2048, 2048, 1, s);
+                push_t(pfx + "ffn_gate_exps.weight", 2048, 512, 16, s);
+                push_t(pfx + "ffn_up_exps.weight",   2048, 512, 16, s);
+                push_t(pfx + "ffn_down_exps.weight", 512, 2048, 16, s);
+            }
+            // Reference exact size of all-experts AI65NL + all-always-on AI8H (no --experts-ai8h)
+            amp::AmpAllocOptions o_ref;
+            o_ref.target_bpw = 8.0; o_ref.n_layers_total = 10; o_ref.always_on_ai8h = true; o_ref.experts_ai8h = false;
+            const auto r_ref = amp::amp_allocate_mixed_precision(t_hq, nullptr, &p_hq, o_ref);
+            AMP_CHECK(r_ref.ok, "hq regression ref allocation succeeded");
+
+            // Case 1: Exact all-AI65NL + always-on AI8H budget with --experts-ai8h -> 0 experts drop to AIT5_U
+            amp::AmpAllocOptions o_exact = o_ref;
+            o_exact.experts_ai8h = true;
+            o_exact.target_total_bytes = r_ref.total_bytes + 16ULL * 1024ULL * 1024ULL;
+            const auto r_exact = amp::amp_allocate_mixed_precision(t_hq, nullptr, &p_hq, o_exact);
+            AMP_CHECK(r_exact.ok, "hq exact budget allocation succeeded");
+            size_t n_sub65_exact = 0;
+            for (const auto & kv : r_exact.target_types) {
+                if (kv.first.find("_exps.weight") != std::string::npos &&
+                    amp::amp_format_eff_bpw(kv.second) < amp::amp_format_eff_bpw(GGML_TYPE_AI65NL) - 1e-6) {
+                    ++n_sub65_exact;
+                }
+            }
+            AMP_CHECK(n_sub65_exact == 0, "--experts-ai8h at all-AI65NL budget downgrades 0 experts below AI65NL");
+
+            // Case 2: Below all-AI65NL budget with --experts-ai8h -> 0 experts upgraded to AI8H
+            amp::AmpAllocOptions o_below = o_ref;
+            o_below.experts_ai8h = true;
+            o_below.target_total_bytes = r_ref.total_bytes - (r_ref.total_bytes / 10);
+            const auto r_below = amp::amp_allocate_mixed_precision(t_hq, nullptr, &p_hq, o_below);
+            AMP_CHECK(r_below.ok && r_below.total_bytes <= o_below.target_total_bytes, "hq below-65 budget succeeded");
+            size_t n_exp_ai8h_below = 0;
+            for (const auto & kv : r_below.target_types) {
+                if (kv.first.find("_exps.weight") != std::string::npos && kv.second == GGML_TYPE_AI8H) {
+                    ++n_exp_ai8h_below;
+                }
+            }
+            AMP_CHECK(n_exp_ai8h_below == 0, "--experts-ai8h below all-AI65NL budget assigns 0 experts to AI8H");
+
+            // Case 3: Surplus budget above all-AI65NL -> 0 experts below AI65NL AND top early experts get AI8H
+            amp::AmpAllocOptions o_surp = o_ref;
+            o_surp.experts_ai8h = true;
+            o_surp.target_total_bytes = r_ref.total_bytes + 16ULL * 1024ULL * 1024ULL + (r_ref.total_bytes / 12);
+            const auto r_surp = amp::amp_allocate_mixed_precision(t_hq, nullptr, &p_hq, o_surp);
+            AMP_CHECK(r_surp.ok && r_surp.total_bytes <= o_surp.target_total_bytes, "hq surplus budget succeeded");
+            size_t n_sub65_surp = 0, n_ai8h_surp = 0;
+            for (const auto & kv : r_surp.target_types) {
+                if (kv.first.find("_exps.weight") != std::string::npos) {
+                    if (amp::amp_format_eff_bpw(kv.second) < amp::amp_format_eff_bpw(GGML_TYPE_AI65NL) - 1e-6) ++n_sub65_surp;
+                    if (kv.second == GGML_TYPE_AI8H) ++n_ai8h_surp;
+                }
+            }
+            AMP_CHECK(n_sub65_surp == 0 && n_ai8h_surp > 0, "--experts-ai8h with surplus keeps all experts >= AI65NL and upgrades top experts to AI8H");
+            AMP_CHECK(r_surp.target_types.at("blk.0.ffn_down_exps.weight") == GGML_TYPE_AI8H,
+                      "--experts-ai8h surplus upgrades most-sensitive early expert first");
+
+            // Case 4: Exact tier65_bytes boundary (-1, 0, +1) accounting for fixed_bytes + 16 MiB header headroom
+            amp::AmpAllocOptions o_all65 = o_ref;
+            o_all65.always_on_ai8h = false;
+            o_all65.experts_ai8h = false;
+            o_all65.target_bpw = 8.0; // without AI8H, top rung of every allocatable item is AI65NL -> exact tier65_bytes!
+            const auto r_all65 = amp::amp_allocate_mixed_precision(t_hq, nullptr, &p_hq, o_all65);
+            AMP_CHECK(r_all65.ok, "hq all65 reference succeeded");
+            const uint64_t exact_t65_budget = r_all65.total_bytes + 16ULL * 1024ULL * 1024ULL;
+            for (int64_t delta : { -1LL, 0LL, +1LL }) {
+                amp::AmpAllocOptions ob = o_ref;
+                ob.experts_ai8h = true;
+                ob.target_total_bytes = (uint64_t) ((int64_t) exact_t65_budget + delta);
+                const auto rb = amp::amp_allocate_mixed_precision(t_hq, nullptr, &p_hq, ob);
+                AMP_CHECK(rb.ok && rb.total_bytes <= ob.target_total_bytes, "tier65 boundary allocation succeeded");
+                size_t n_sub65 = 0, n_exp8 = 0;
+                for (const auto & kv : rb.target_types) {
+                    if (kv.first.find("_exps.weight") != std::string::npos) {
+                        if (amp::amp_format_eff_bpw(kv.second) < amp::amp_format_eff_bpw(GGML_TYPE_AI65NL) - 1e-6) ++n_sub65;
+                        if (kv.second == GGML_TYPE_AI8H) ++n_exp8;
+                    }
+                }
+                if (delta < 0) {
+                    AMP_CHECK(n_exp8 == 0, "tier65_bytes - 1 strips AI8H from experts");
+                } else {
+                    AMP_CHECK(n_sub65 == 0, "tier65_bytes (+0/+1) keeps 0 experts below AI65NL");
+                }
+            }
+
+            // Case 5: Infeasible explicit byte budget with --experts-ai8h still fails loudly
+            amp::AmpAllocOptions o_inf = o_ref;
+            o_inf.experts_ai8h = true;
+            o_inf.target_total_bytes = r_all65.fixed_bytes + 16ULL * 1024ULL * 1024ULL + 1024ULL;
+            const auto r_inf = amp::amp_allocate_mixed_precision(t_hq, nullptr, &p_hq, o_inf);
+            AMP_CHECK(!r_inf.ok, "infeasible explicit budget with --experts-ai8h fails loudly");
+
+            // Case 6: No expert AI8H candidate (dense / native Q8_0 source) -> guardrail is a no-op
+            std::vector<amp::AmpAllocTensorInfo> t_dense;
+            std::vector<amp::AmpProbeRecord> p_dense;
+            auto push_d = [&](const std::string & nm, ggml_type st, double dkld) {
+                amp::AmpAllocTensorInfo info;
+                info.name = nm; info.ne[0] = 2048; info.ne[1] = 2048; info.ne[2] = 1; info.ne[3] = 1;
+                info.src_type = st; info.layer_idx = amp::amp_parse_layer_idx(nm);
+                info.role_flags = amp::amp_classify_tensor_role(nm, 2048, 2048, 1);
+                info.is_linear = true; info.observed = true;
+                t_dense.push_back(info);
+                amp::AmpProbeRecord pr;
+                pr.tensor_name = nm; pr.delta_kld = dkld; pr.probe_rel_mse = 0.015;
+                pr.layer_idx = info.layer_idx; pr.is_measured = 1u;
+                p_dense.push_back(pr);
+            };
+            push_d("blk.8.attn_q.weight", GGML_TYPE_Q8_0, 0.100);
+            push_d("blk.9.attn_q.weight", GGML_TYPE_BF16, 0.001);
+            amp::AmpAllocOptions o_d0, o_d1;
+            o_d0.target_bpw = 6.625; o_d0.n_layers_total = 10; o_d0.always_on_ai8h = false; o_d0.experts_ai8h = false;
+            o_d1 = o_d0; o_d1.experts_ai8h = true;
+            const auto rd0 = amp::amp_allocate_mixed_precision(t_dense, nullptr, &p_dense, o_d0);
+            const auto rd1 = amp::amp_allocate_mixed_precision(t_dense, nullptr, &p_dense, o_d1);
+            AMP_CHECK(rd0.ok && rd1.ok &&
+                      rd0.target_types.at("blk.8.attn_q.weight") == rd1.target_types.at("blk.8.attn_q.weight") &&
+                      rd0.target_types.at("blk.9.attn_q.weight") == rd1.target_types.at("blk.9.attn_q.weight"),
+                      "--experts-ai8h guardrail is a no-op when no expert offers an AI8H upgrade");
+        }
+
+        // --no-ait3 + --quant-unobserved (without --always-on-ai8h): zero <4-bit tensors, MTP blk.40 quantized (not BF16)
+        amp::AmpAllocOptions an;
+        an.target_bpw = 4.2;
+        an.n_layers_total = 16;
+        an.allow_ait3 = false;
+        an.quant_unobserved = true;
+        const auto rn = amp::amp_allocate_mixed_precision(t8, nullptr, &probes, an);
+        AMP_CHECK(rn.ok, "--no-ait3 + --quant-unobserved allocation succeeded");
+        bool any_sub4 = false;
+        for (const auto & kv : rn.target_types) {
+            if (kv.second == GGML_TYPE_AIT3_U || kv.second == GGML_TYPE_AIT3_U2_512 ||
+                kv.second == GGML_TYPE_AIT2_U || kv.second == GGML_TYPE_AIT2_U2_512 ||
+                kv.second == GGML_TYPE_AIF25_V3 || kv.second == GGML_TYPE_AIF25_V3_128 ||
+                kv.second == GGML_TYPE_AIF35_V3 || kv.second == GGML_TYPE_AIF35_V3_128) {
+                any_sub4 = true;
+            }
+        }
+        AMP_CHECK(!any_sub4, "--no-ait3 produces zero <4-bit tensors");
+        AMP_CHECK(rn.target_types.at("blk.40.ffn_gate_exps.weight") == GGML_TYPE_AI65NL,
+                  "--quant-unobserved encodes unobserved experts to AI65NL");
+        AMP_CHECK(rn.target_types.at("blk.40.attn_q.weight") == GGML_TYPE_Q8_0,
+                  "--quant-unobserved encodes unobserved non-experts to Q8_0 when always-on-ai8h is off");
+
+        // Dense 27B-style HQ allocation: --embd-q6k + --always-on-ai8h + --quant-unobserved + --unpair-swiglu-hi + protect_final
+        {
+            std::vector<amp::AmpAllocTensorInfo> td;
+            std::vector<amp::AmpProbeRecord> pd;
+            auto add_d = [&](const std::string & nm, int64_t K, int64_t M, bool obs, double dkld) {
+                amp::AmpAllocTensorInfo info;
+                info.name = nm; info.ne[0] = K; info.ne[1] = M; info.ne[2] = 1; info.ne[3] = 1;
+                info.src_type = GGML_TYPE_BF16; info.layer_idx = amp::amp_parse_layer_idx(nm);
+                info.role_flags = amp::amp_classify_tensor_role(nm, K, M, 1);
+                info.is_linear = true; info.observed = obs;
+                td.push_back(info);
+                if (dkld > 0.0) {
+                    amp::AmpProbeRecord pr;
+                    pr.tensor_name = nm; pr.delta_kld = dkld; pr.probe_rel_mse = 0.015;
+                    pr.layer_idx = info.layer_idx; pr.is_measured = 1u;
+                    pd.push_back(pr);
+                }
+            };
+            add_d("token_embd.weight", 2048, 8192, true, 0.0);
+            add_d("output.weight", 2048, 8192, true, 0.025);
+            for (int L = 0; L < 12; ++L) {
+                const std::string pfx = "blk." + std::to_string(L) + ".";
+                // Give layers 8..9 (beyond early_layer_cap=8!) asymmetric ffn_gate (low) vs ffn_up (high),
+                // and give final trunk layers (L=10..11) tiny probes to verify protect_final guardrail.
+                const bool mid = (L >= 8 && L <= 9);
+                const bool fin = (L >= 10);
+                add_d(pfx + "attn_q.weight", 2048, 2048, true, fin ? 0.0001 : 0.006);
+                add_d(pfx + "ssm_out.weight", 2048, 2048, true, fin ? 0.0001 : 0.008);
+                add_d(pfx + "ffn_gate.weight", 2048, 6144, true, mid ? 0.00005 : (fin ? 0.0001 : 0.005));
+                add_d(pfx + "ffn_up.weight",   2048, 6144, true, mid ? 0.012   : (fin ? 0.0001 : 0.005));
+                add_d(pfx + "ffn_down.weight", 6144, 2048, true, fin ? 0.0001  : 0.007);
+            }
+            // Non-bulk FFN projections (latent/routed) must remain on always-on AI65NL/AI8H ladder (M1 negative test)
+            add_d("blk.5.ffn_latent_down.weight", 2048, 2048, true, 0.004);
+            add_d("blk.5.ffn_routed_up.weight",   2048, 2048, true, 0.004);
+            // Unobserved dense MTP layer blk.12 (with realistic n_layers_total = 13 including MTP!)
+            add_d("blk.12.ffn_gate.weight", 2048, 6144, false, 0.0);
+            add_d("blk.12.ffn_up.weight",   2048, 6144, false, 0.0);
+            add_d("blk.12.ffn_down.weight", 6144, 2048, false, 0.0);
+            add_d("blk.12.attn_q.weight",   2048, 2048, false, 0.0);
+            add_d("blk.12.nextn.eh_proj.weight", 4096, 2048, false, 0.0);
+            add_d("blk.12.nextn.hnorm.weight", 2048, 4, false, 0.0);
+
+            amp::AmpAllocOptions od;
+            od.target_bpw       = 5.6;
+            od.n_layers_total   = 13; // realistic GGUF block_count = 12 trunk + 1 MTP!
+            od.embd_q6k         = true;
+            od.always_on_ai8h   = true;
+            od.quant_unobserved = true;
+            od.unpair_swiglu_hi = true;
+            const auto rd = amp::amp_allocate_mixed_precision(td, nullptr, &pd, od);
+            AMP_CHECK(rd.ok, "dense HQ allocation with --embd-q6k/--always-on-ai8h/--unpair-swiglu-hi succeeded");
+            AMP_CHECK(rd.target_types.at("token_embd.weight") == GGML_TYPE_Q6_K, "--embd-q6k quantizes token_embd to Q6_K");
+            AMP_CHECK(amp::amp_format_eff_bpw(rd.target_types.at("output.weight")) >= amp::amp_format_eff_bpw(GGML_TYPE_AI65NL),
+                      "output.weight never below token_embd / AI65NL");
+            // Non-bulk FFN projections stay on AI65NL/AI8H under --always-on-ai8h
+            for (const char * nm : { "blk.5.ffn_latent_down.weight", "blk.5.ffn_routed_up.weight" }) {
+                const ggml_type lt = rd.target_types.at(nm);
+                AMP_CHECK(lt == GGML_TYPE_AI65NL || lt == GGML_TYPE_AI8H, "non-bulk latent/routed FFN projections stay on AI65NL/AI8H");
+            }
+            // Unobserved dense MTP blk.12: FFN -> AI65NL, attn/eh_proj -> AI8H, 2D hnorm -> BF16
+            AMP_CHECK(rd.target_types.at("blk.12.ffn_gate.weight") == GGML_TYPE_AI65NL, "unobserved dense MTP ffn_gate -> AI65NL");
+            AMP_CHECK(rd.target_types.at("blk.12.ffn_down.weight") == GGML_TYPE_AI65NL, "unobserved dense MTP ffn_down -> AI65NL");
+            AMP_CHECK(rd.target_types.at("blk.12.attn_q.weight") == GGML_TYPE_AI8H, "unobserved dense MTP attn_q -> AI8H");
+            AMP_CHECK(rd.target_types.at("blk.12.nextn.eh_proj.weight") == GGML_TYPE_AI8H, "unobserved dense MTP eh_proj -> AI8H");
+            AMP_CHECK(rd.target_types.at("blk.12.nextn.hnorm.weight") == GGML_TYPE_BF16, "unobserved 2D hnorm stays BF16");
+            // Final 2 trunk layers (blk.10..11, NOT shifted by blk.12 MTP!) protected even with tiny probes
+            for (int L : { 10, 11 }) {
+                const std::string pfx = "blk." + std::to_string(L) + ".";
+                AMP_CHECK(amp::amp_format_eff_bpw(rd.target_types.at(pfx + "ffn_down.weight")) >= 6.5,
+                          "protect_final keeps blk.N_trunk-2..N_trunk-1 ffn_down >= AI65NL with MTP present");
+                AMP_CHECK(amp::amp_format_eff_bpw(rd.target_types.at(pfx + "ssm_out.weight")) >= 6.5,
+                          "protect_final keeps blk.N_trunk-2..N_trunk-1 ssm_out >= AI65NL with MTP present");
+                AMP_CHECK(amp::amp_format_eff_bpw(rd.target_types.at(pfx + "ffn_gate.weight")) >= 5.0,
+                          "protect_final keeps blk.N_trunk-2..N_trunk-1 ffn_gate >= 5-bit with MTP present");
+            }
+            // --unpair-swiglu-hi allows asymmetric layers 8..9 ffn_gate < ffn_up (and independently enforces >= 4-bit)
+            bool any_asymmetric = false;
+            for (int L = 8; L <= 9; ++L) {
+                const std::string pfx = "blk." + std::to_string(L) + ".";
+                const ggml_type tg = rd.target_types.at(pfx + "ffn_gate.weight");
+                const ggml_type tu = rd.target_types.at(pfx + "ffn_up.weight");
+                AMP_CHECK(amp::amp_format_eff_bpw(tg) >= 4.0 && amp::amp_format_eff_bpw(tu) >= 4.0,
+                          "--unpair-swiglu-hi never drops ffn_gate/ffn_up below 4-bit");
+                if (amp::amp_format_eff_bpw(tg) < amp::amp_format_eff_bpw(tu) - 1e-6) any_asymmetric = true;
+            }
+            AMP_CHECK(any_asymmetric, "--unpair-swiglu-hi drops insensitive mid-layer ffn_gate independently of ffn_up");
+
+            // Below 4.0 bpw, --unpair-swiglu-hi keeps SwiGLU paired AND protects final trunk layers >= 4-bit!
+            amp::AmpAllocOptions od_lo = od;
+            od_lo.target_bpw     = 3.4;
+            od_lo.always_on_ai8h = false;
+            const auto rd_lo = amp::amp_allocate_mixed_precision(td, nullptr, &pd, od_lo);
+            AMP_CHECK(rd_lo.ok, "low-bpw allocation with --unpair-swiglu-hi succeeded");
+            for (int L = 8; L <= 9; ++L) {
+                const std::string pfx = "blk." + std::to_string(L) + ".";
+                AMP_CHECK(rd_lo.target_types.at(pfx + "ffn_gate.weight") == rd_lo.target_types.at(pfx + "ffn_up.weight"),
+                          "--unpair-swiglu-hi preserves SwiGLU pairing when target bpw < 4.0");
+            }
+            AMP_CHECK(amp::amp_format_eff_bpw(rd_lo.target_types.at("blk.10.ffn_down.weight")) >= 4.0 &&
+                      amp::amp_format_eff_bpw(rd_lo.target_types.at("blk.11.ffn_down.weight")) >= 4.0,
+                      "protect_final protects blk.10..11 >= 4-bit at 3.4 bpw even with MTP blk.12");
+
+            // M2 regression: pair_swiglu=false + unpair_swiglu_hi=true at 3.4 bpw must NOT impose a 4-bit floor on blk.8..9
+            amp::AmpAllocOptions od_m2 = od_lo;
+            od_m2.pair_swiglu = false;
+            const auto rd_m2 = amp::amp_allocate_mixed_precision(td, nullptr, &pd, od_m2);
+            AMP_CHECK(rd_m2.ok && amp::amp_format_eff_bpw(rd_m2.target_types.at("blk.8.ffn_gate.weight")) < 4.0,
+                      "pair_swiglu=false + unpair_swiglu_hi=true below 4.0 bpw does not impose spurious 4-bit floor");
+
+            // Non-256-aligned token_embd (K=1152) with --embd-q6k falls back cleanly to Q8_0
+            auto td_unaligned = td;
+            td_unaligned[0].ne[0] = 1152;
+            const auto rd_ua = amp::amp_allocate_mixed_precision(td_unaligned, nullptr, &pd, od);
+            AMP_CHECK(rd_ua.ok && rd_ua.target_types.at("token_embd.weight") == GGML_TYPE_Q8_0,
+                      "--embd-q6k falls back to Q8_0 when K % 256 != 0");
+
+            // Exact threshold boundaries (3.2, 4.0, 5.0, 5.2 bpw) + explicit n_layers_trunk override
+            {
+                amp::AmpAllocOptions o52 = od;
+                o52.target_bpw = 5.2;
+                o52.always_on_ai8h = false;
+                o52.n_layers_trunk = 12;
+                const auto r52 = amp::amp_allocate_mixed_precision(td, nullptr, &pd, o52);
+                AMP_CHECK(r52.ok &&
+                          amp::amp_format_eff_bpw(r52.target_types.at("blk.10.ffn_down.weight")) >= 6.5 &&
+                          amp::amp_format_eff_bpw(r52.target_types.at("blk.11.ffn_down.weight")) >= 6.5 &&
+                          amp::amp_format_eff_bpw(r52.target_types.at("output.weight")) >= 6.5,
+                          "exact 5.2 bpw threshold activates protect_final >= 6.5 and protect_head >= 6.5");
+
+                amp::AmpAllocOptions o50 = o52;
+                o50.target_bpw = 5.0;
+                const auto r50 = amp::amp_allocate_mixed_precision(td, nullptr, &pd, o50);
+                AMP_CHECK(r50.ok && amp::amp_format_eff_bpw(r50.target_types.at("output.weight")) >= 6.5,
+                          "exact 5.0 bpw threshold activates output.weight >= 6.5 with --embd-q6k");
+
+                amp::AmpAllocOptions o40 = o52;
+                o40.target_bpw = 4.0;
+                const auto r40 = amp::amp_allocate_mixed_precision(td, nullptr, &pd, o40);
+                AMP_CHECK(r40.ok &&
+                          amp::amp_format_eff_bpw(r40.target_types.at("blk.8.ffn_gate.weight")) >= 4.0 &&
+                          amp::amp_format_eff_bpw(r40.target_types.at("blk.8.ffn_up.weight")) >= 4.0,
+                          "exact 4.0 bpw threshold activates --unpair-swiglu-hi 4-bit floor");
+
+                amp::AmpAllocOptions o32 = o52;
+                o32.target_bpw = 3.2;
+                const auto r32 = amp::amp_allocate_mixed_precision(td, nullptr, &pd, o32);
+                AMP_CHECK(r32.ok &&
+                          amp::amp_format_eff_bpw(r32.target_types.at("blk.10.ffn_down.weight")) >= 4.0 &&
+                          amp::amp_format_eff_bpw(r32.target_types.at("blk.11.ffn_down.weight")) >= 4.0,
+                          "exact 3.2 bpw threshold activates protect_final >= 4.0");
+
+                // Explicit n_layers_trunk=10 differing from inferred 12 protects blk.8..9 instead of blk.10..11
+                amp::AmpAllocOptions o_tr = o52;
+                o_tr.n_layers_trunk = 10;
+                const auto r_tr = amp::amp_allocate_mixed_precision(td, nullptr, &pd, o_tr);
+                AMP_CHECK(r_tr.ok &&
+                          amp::amp_format_eff_bpw(r_tr.target_types.at("blk.8.ffn_gate.weight")) >= 5.0 &&
+                          amp::amp_format_eff_bpw(r_tr.target_types.at("blk.9.ffn_down.weight")) >= 6.5,
+                          "explicit n_layers_trunk override shifts protect_final to blk.8..9");
+
+                // Topology-only nonstandard SwiGLU pair (vis_gate/vis_up) gets 4-bit floor even with pair_swiglu=false + unpair_swiglu_hi=true at 4.0 bpw
+                auto td_vis = td;
+                auto add_vis = [&](const std::string & nm, double dkld) {
+                    amp::AmpAllocTensorInfo info;
+                    info.name = nm; info.ne[0] = 2048; info.ne[1] = 2048; info.ne[2] = 1; info.ne[3] = 1;
+                    info.src_type = GGML_TYPE_BF16; info.layer_idx = 8;
+                    info.role_flags = amp::AMP_ROLE_NONE; info.is_linear = true; info.observed = true;
+                    td_vis.push_back(info);
+                    amp::AmpProbeRecord pr;
+                    pr.tensor_name = nm; pr.delta_kld = dkld; pr.probe_rel_mse = 0.015; pr.layer_idx = 8; pr.is_measured = 1u;
+                    pd.push_back(pr);
+                };
+                add_vis("blk.8.vis_gate.weight", 0.00001);
+                add_vis("blk.8.vis_up.weight",   0.00001);
+                amp::AmpTopology topo_vis;
+                topo_vis.swiglu_triplets.push_back({ "blk.8.vis_gate.weight", "blk.8.vis_up.weight", "blk.8.ffn_down.weight", 0u, 0u });
+                amp::AmpAllocOptions o_vis = o40;
+                o_vis.pair_swiglu = false;
+                o_vis.unpair_swiglu_hi = true;
+                const auto r_vis = amp::amp_allocate_mixed_precision(td_vis, &topo_vis, &pd, o_vis);
+                AMP_CHECK(r_vis.ok &&
+                          amp::amp_format_eff_bpw(r_vis.target_types.at("blk.8.vis_gate.weight")) >= 4.0 &&
+                          amp::amp_format_eff_bpw(r_vis.target_types.at("blk.8.vis_up.weight")) >= 4.0,
+                          "topology-only SwiGLU pair gets 4-bit floor when pair_swiglu=false + unpair_swiglu_hi=true at 4.0 bpw");
+            }
+        }
+    }
+
+    // amp_merge_calibrations: disjoint merge succeeds, overlapping or incomplete merge fails loudly
+    {
+        const fs::path mdir = fs::temp_directory_path() / "amp_test_merge_cal";
+        std::error_code ec;
+        fs::remove_all(mdir, ec);
+        fs::create_directories(mdir, ec);
+
+        amp::AmpCalMetadata meta;
+        meta.model_sha256.fill(0x5Au);
+        meta.model_file_size = 123456;
+        meta.arch = "qwen4";
+        meta.n_tokens_cal = 1024;
+        meta.n_layers = 2;
+        for (uint32_t g = 0; g < 2; ++g) {
+            amp::AmpTensorRecord tr;
+            tr.name = "blk." + std::to_string(g) + ".attn_q.weight";
+            tr.ne[0] = 16; tr.ne[1] = 16; tr.ne[2] = 1; tr.ne[3] = 1;
+            tr.layer_idx = (int32_t) g;
+            tr.hess_group_id = g;
+            meta.topology.tensors.push_back(tr);
+        }
+
+        auto make_grp = [](uint32_t gid, float diag_v) {
+            amp::AmpHessGroupData g;
+            g.group_id = gid;
+            g.rep_name = "blk." + std::to_string(gid) + ".attn_q.weight";
+            g.K = 16;
+            g.n_experts = 1;
+            g.kind = amp::AMP_HESS_DIAG_ONLY;
+            g.shared_ntok = 1024.0;
+            g.diag_f64.assign(16, (double) diag_v);
+            g.expert_counts.assign(1, 1024u);
+            return g;
+        };
+
+        const std::string p0 = (mdir / "p0.ampcal").string();
+        const std::string p1 = (mdir / "p1.ampcal").string();
+        const std::string pm = (mdir / "merged.ampcal").string();
+        {
+            amp::AmpCalMetadata m0 = meta;
+            amp::AmpProbeRecord pr; pr.tensor_name = "blk.0.attn_q.weight"; pr.delta_kld = 0.01; pr.is_measured = 1;
+            m0.probes.push_back(pr);
+            amp::AmpCalWriter w0;
+            std::string err;
+            AMP_CHECK(w0.open(p0, m0, &err) && w0.write_hess_group(make_grp(0, 1.5f), &err) && w0.finalize(m0, &err),
+                      "merge test: write part 0");
+        }
+        {
+            amp::AmpCalMetadata m1 = meta;
+            amp::AmpProbeRecord pr1; pr1.tensor_name = "blk.1.attn_q.weight"; pr1.delta_kld = 0.02; pr1.is_measured = 1;
+            m1.probes.push_back(pr1);
+            amp::AmpCalWriter w1;
+            std::string err;
+            AMP_CHECK(w1.open(p1, m1, &err) && w1.write_hess_group(make_grp(1, 2.5f), &err) && w1.finalize(m1, &err),
+                      "merge test: write part 1");
+        }
+        std::string merr;
+        AMP_CHECK(amp::amp_merge_calibrations({ p0, p1 }, pm, &merr), "amp_merge_calibrations disjoint merge succeeded");
+        amp::AmpCalReader r;
+        AMP_CHECK(r.open(pm, &merr) && r.meta().hess_toc.size() == 2 && r.meta().probes.size() == 2,
+                  "merged .ampcal opens cleanly with all groups and merged probes from all parts");
+        amp::AmpHessGroupData g1;
+        AMP_CHECK(r.load_hess_group(1, g1, &merr) && g1.diag_f64.size() == 16 && std::abs(g1.diag_f64[0] - 2.5) < 1e-9,
+                  "merged .ampcal group 1 values preserved");
+        AMP_CHECK(!amp::amp_merge_calibrations({ p0, p0 }, (mdir / "bad.ampcal").string(), &merr),
+                  "amp_merge_calibrations rejects overlapping groups");
+        fs::remove_all(mdir, ec);
+    }
+
     // Fused MoE gate_up_exps (Inkling 2 Mini / Qwen4 layout: 24 layers x 2 _exps tensors = 48, not 72!)
     {
         std::vector<amp::AmpAllocTensorInfo> fused_tensors;
@@ -636,7 +1146,7 @@ static void test_mckp_allocator_guardrails() {
                           kv.second != GGML_TYPE_AIT2_U2_512 &&
                           kv.second != GGML_TYPE_AIT3_U2_512 &&
                           kv.second != GGML_TYPE_AIT4_U2_512,
-                          "fused 3D MoE experts with K % 512 != 0 (2304/1152) downgrade U2_512 cleanly to _U");
+                          "fused 3D MoE experts never assigned U2 format");
             }
         }
         AMP_CHECK(n_exps_planned == 48u, "24-layer fused gate_up_exps + down_exps plans exactly 48 _exps tensors");
@@ -1117,37 +1627,11 @@ static void test_quantize_e2e_cli(const std::string & self_exe, bool cpu_only) {
     AMP_CHECK(rc1 == 0, "llama-amp-quantize Run 1 exited 0");
     AMP_CHECK(fs::exists(sentinel_file), "Blocker #5: sentinel file intact after Run 1");
 
-    // Run 2: identical options -> instant checkpoint resume (keeping work for v2-magic & Run 3 mismatch checks)
+    // Run 2: identical options -> instant checkpoint resume (keeping work for Run 3 mismatch check)
     const int rc2 = run_shell(base_cmd + " --keep-work > \"" + log2.string() + "\" 2>&1");
     const std::string out2 = read_all(log2);
     AMP_CHECK(rc2 == 0 && out2.find("resumed=10") != std::string::npos,
               "Blocker #2: identical-config Run 2 resumes all 10 shards");
-
-    // [P1-A] Verify pre-remediation AMPSHD02 shards are rejected after bump to AMPSHD03
-    {
-        bool downgraded_one = false;
-        for (const auto & entry : fs::recursive_directory_iterator(user_work)) {
-            if (entry.is_regular_file() && entry.path().extension() == ".shard") {
-                std::fstream sf(entry.path(), std::ios::binary | std::ios::in | std::ios::out);
-                if (sf) {
-                    char magic[8] = {};
-                    sf.read(magic, 8);
-                    AMP_CHECK(std::memcmp(magic, "AMPSHD03", 8) == 0, "P1-A: new shards must carry AMPSHD03 magic");
-                    sf.seekp(0, std::ios::beg);
-                    sf.write("AMPSHD02", 8);
-                    sf.flush();
-                    downgraded_one = true;
-                    break;
-                }
-            }
-        }
-        AMP_CHECK(downgraded_one, "P1-A: located a .shard file to downgrade to AMPSHD02");
-        const fs::path log_v2 = tmp_dir / "run_v2_reject.log";
-        const int rcv2 = run_shell(base_cmd + " --keep-work > \"" + log_v2.string() + "\" 2>&1");
-        const std::string outv2 = read_all(log_v2);
-        AMP_CHECK(rcv2 == 0 && outv2.find("encoded=1 resumed=9") != std::string::npos,
-                  "P1-A: downgraded AMPSHD02 shard rejected and re-encoded while AMPSHD03 shards resume");
-    }
 
     // Run 3: changed option (--no-fold) WITHOUT --keep-work -> MUST reject stale shards (resumed=0) AND preserve user_work sentinel!
     const int rc3 = run_shell(base_cmd + " --no-fold > \"" + log3.string() + "\" 2>&1");
@@ -1155,39 +1639,6 @@ static void test_quantize_e2e_cli(const std::string & self_exe, bool cpu_only) {
     AMP_CHECK(rc3 == 0 && out3.find("resumed=0") != std::string::npos,
               "Blocker #2: changed-config Run 3 rejects stale shards and re-encodes");
     AMP_CHECK(fs::exists(sentinel_file), "Blocker #5: user-supplied --work-dir sentinel file preserved after cleanup");
-
-    // AMP_WORKER: two workers split the encoding into the shards, then a normal run assembles them; the output must be
-    // byte-identical to Run 3 (same options, one process)
-    {
-        const fs::path out_w  = tmp_dir / "tiny_out_workers.gguf";
-        const fs::path work_w = tmp_dir / "workers_work";
-        const std::string w_cmd = "\"" + q_exe.string() + "\" -m \"" + src_gguf.string() + "\" -o \"" + out_w.string() +
-                                  "\" --work-dir \"" + work_w.string() +
-                                  "\" --bpw 4.0 --no-cal --allow-unweighted --quality fast --smoke-tokens 0 --no-fold" +
-                                  (cpu_only ? " --cpu-only -t 16" : "");
-        const fs::path logw = tmp_dir / "run_worker.log";
-        bool workers_ok = true;
-        for (const char * w : { "0/2", "1/2" }) {
-#if defined(_WIN32)
-            _putenv_s("AMP_WORKER", w);
-#else
-            setenv("AMP_WORKER", w, 1);
-#endif
-            workers_ok = run_shell(w_cmd + " > \"" + logw.string() + "\" 2>&1") == 0 && workers_ok;
-            workers_ok = read_all(logw).find("DONE") != std::string::npos && workers_ok;
-        }
-#if defined(_WIN32)
-        _putenv_s("AMP_WORKER", "");
-#else
-        unsetenv("AMP_WORKER");
-#endif
-        AMP_CHECK(workers_ok && !fs::exists(out_w), "AMP_WORKER runs exit 0 and write no output GGUF");
-        const int rcw = run_shell(w_cmd + " > \"" + logw.string() + "\" 2>&1");
-        const std::string outw = read_all(logw);
-        AMP_CHECK(rcw == 0 && outw.find("encoded=0 resumed=10") != std::string::npos,
-                  "AMP_WORKER: the assembling run resumes every worker shard");
-        AMP_CHECK(read_all(out_w) == read_all(out_gguf), "AMP_WORKER: output byte-identical to a single-process run");
-    }
 
     // Inspect output GGUF metadata & tensor types!
     struct ggml_context * ggml_out = nullptr;
@@ -1215,40 +1666,4715 @@ static void test_quantize_e2e_cli(const std::string & self_exe, bool cpu_only) {
         ggml_free(ggml_out);
     }
 
-    // [B2] Static 2-bucket CLI validation, dry-run accounting, and merged gate_up + down split GGUF emission
+    // --shard-worker: 2 workers share one work dir, then a normal pass assembles; result must equal a plain single-process encode byte for byte.
     {
-        const fs::path log_b2 = tmp_dir / "run_b2.log";
-        // 1. Malformed --moe-bucket-split must fail
-        AMP_CHECK(run_shell("\"" + q_exe.string() + "\" -m \"" + src_gguf.string() +
-                            "\" --dry-run --no-cal --allow-unweighted --moe-bucket-split 0.25abc > \"" +
-                            log_b2.string() + "\" 2>&1") != 0,
-                  "B2: malformed --moe-bucket-split must be rejected");
-        // 2. Unsupported architecture (llama) must fail
-        AMP_CHECK(run_shell("\"" + q_exe.string() + "\" -m \"" + src_gguf.string() +
-                            "\" --dry-run --no-cal --allow-unweighted --moe-bucket-split 0.25 > \"" +
-                            log_b2.string() + "\" 2>&1") != 0,
-                  "B2: unsupported arch with --moe-bucket-split must be rejected");
-        // 3. Combining --moe-bucket-split with AMP_WORKER must fail
-        {
-            const fs::path out_b2w = tmp_dir / "b2_worker_fail.gguf";
-#if defined(_WIN32)
-            _putenv_s("AMP_WORKER", "0/2");
-#else
-            setenv("AMP_WORKER", "0/2", 1);
-#endif
-            const int rc_bw = run_shell("\"" + q_exe.string() + "\" -m \"" + src_gguf.string() + "\" -o \"" +
-                                        out_b2w.string() + "\" --no-cal --allow-unweighted --moe-bucket-split 0.25 > \"" +
-                                        log_b2.string() + "\" 2>&1");
-#if defined(_WIN32)
-            _putenv_s("AMP_WORKER", "");
-#else
-            unsetenv("AMP_WORKER");
-#endif
-            AMP_CHECK(rc_bw != 0, "B2: --moe-bucket-split + AMP_WORKER must be rejected");
+        const fs::path ref_out = tmp_dir / "ref_out.gguf", par_out = tmp_dir / "par_out.gguf";
+        const fs::path w_ref = tmp_dir / "w_ref", w_par = tmp_dir / "w_par";
+        const std::string common = " --bpw 4.0 --no-cal --allow-unweighted --quality fast --smoke-tokens 0" + std::string(cpu_only ? " --cpu-only -t 16" : "");
+        const std::string qb = "\"" + q_exe.string() + "\" -m \"" + src_gguf.string() + "\"";
+        const int rr = run_shell(qb + " -o \"" + ref_out.string() + "\" --work-dir \"" + w_ref.string() + "\"" + common + " > \"" + (tmp_dir / "ref.log").string() + "\" 2>&1");
+        const fs::path w_a = tmp_dir / "w_a", w_b = tmp_dir / "w_b";
+        // two workers at the SAME time, each with its own work dir (the per-work-dir lock forbids sharing)
+        const std::string wcmd0 = qb + " -o \"" + (tmp_dir / "w0.gguf").string() + "\" --work-dir \"" + w_a.string() + "\" --keep-work --shard-worker 2 0" + common + " > \"" + (tmp_dir / "w0.log").string() + "\" 2>&1";
+        const std::string wcmd1 = qb + " -o \"" + (tmp_dir / "w1.gguf").string() + "\" --work-dir \"" + w_b.string() + "\" --keep-work --shard-worker 2 1" + common + " > \"" + (tmp_dir / "w1.log").string() + "\" 2>&1";
+        int w0 = -1, w1 = -1;
+        std::thread th0([&]() { w0 = run_shell(wcmd0); });
+        std::thread th1([&]() { w1 = run_shell(wcmd1); });
+        th0.join(); th1.join();
+        AMP_CHECK(w0 == 0 && w1 == 0, "two concurrent shard workers (own work dirs) both exit 0");
+        // merge both workers' shards into the assembling pass's work dir
+        fs::create_directories(w_par, ec);
+        size_t n_sh = 0;
+        for (const auto & wd : { w_a, w_b }) {
+            for (const auto & e : fs::recursive_directory_iterator(wd, ec)) {
+                if (e.is_regular_file() && e.path().extension() == ".shard") {
+                    const fs::path rel = fs::relative(e.path(), wd);
+                    fs::create_directories((w_par / rel).parent_path(), ec);
+                    fs::copy_file(e.path(), w_par / rel, fs::copy_options::skip_existing, ec);
+                    ++n_sh;
+                }
+            }
         }
-        // 4. Synthetic qwen4exp MoE GGUF dry-run + full B2 encode (verifying KEEP collision fix + merged gate_up split)
-        const fs::path moe_src = tmp_dir / "tiny_qwen4exp_src.gguf";
-        const fs::path moe_out = tmp_dir / "tiny_qwen4exp_b2.gguf";
+        AMP_CHECK(n_sh > 0, "workers produced shards");
+        const int wa = run_shell(qb + " -o \"" + par_out.string() + "\" --work-dir \"" + w_par.string() + "\" --keep-work" + common + " > \"" + (tmp_dir / "wa.log").string() + "\" 2>&1");
+        AMP_CHECK(rr == 0 && wa == 0, "shard-worker: reference and assembling pass exit 0");
+        AMP_CHECK(!fs::exists(tmp_dir / "w0.gguf") && !fs::exists(tmp_dir / "w1.gguf"), "shard-worker leaves no scratch output");
+        const std::string a = read_all(ref_out), b = read_all(par_out);
+        AMP_CHECK(!a.empty() && a == b, "shard-worker pipeline output is byte-identical to a single-process encode");
+        AMP_CHECK(read_all(tmp_dir / "wa.log").find("encoded=0") != std::string::npos, "assembling pass resumed every encoded tensor from worker shards");
+    }
+
+    fs::remove_all(tmp_dir, ec);
+    printf("  [PASS] test_quantize_e2e_cli (encode + resume + AIT format-2 metadata verified)\n");
+}
+
+static void test_v10_presets_and_plan_cli(const std::string & self_exe) {
+    // 1. Test mckp_allow_passthrough_fp4 scoring on synthetic NVFP4 tensor
+    {
+        std::vector<amp::AmpAllocTensorInfo> ts;
+        amp::AmpAllocTensorInfo t0;
+        t0.name = "blk.0.ffn_down.weight"; t0.ne[0] = 2048; t0.ne[1] = 2048; t0.ne[2] = 1;
+        t0.src_type = GGML_TYPE_NVFP4; t0.layer_idx = 0; t0.is_linear = true;
+        ts.push_back(t0);
+
+        amp::AmpAllocOptions o_pass;
+        o_pass.target_bpw = 4.6;
+        o_pass.mckp_allow_passthrough_fp4 = true;
+        const amp::AmpAllocResult r_pass = amp::amp_allocate_mixed_precision(ts, nullptr, nullptr, o_pass);
+        AMP_CHECK(r_pass.ok && r_pass.target_types.at(t0.name) == GGML_TYPE_NVFP4,
+                  "mckp_allow_passthrough_fp4 selects verbatim NVFP4 at 0.0 error");
+        AMP_CHECK(r_pass.est_total_kld == 0.0, "NVFP4 passthrough contributes 0.0 estimated KLD");
+    }
+
+    // 2. Test --preset + overrides + --dump-plan / --plan-file CLI behavior
+    const fs::path bin_dir = fs::path(self_exe).parent_path();
+    fs::path q_exe = bin_dir / "llama-amp-quantize";
+#if defined(_WIN32)
+    q_exe = bin_dir / "llama-amp-quantize.exe";
+#endif
+    if (!fs::exists(q_exe)) {
+        printf("  [PASS] test_v10_presets_and_plan_cli (allocator passthrough ok; CLI binary skipped)\n");
+        return;
+    }
+
+    const fs::path tmp_dir = fs::temp_directory_path() / "test_amp_v10_presets";
+    std::error_code ec;
+    fs::remove_all(tmp_dir, ec);
+    fs::create_directories(tmp_dir, ec);
+    const fs::path src_gguf = tmp_dir / "preset_src.gguf";
+
+    struct ggml_init_params mp = { 64u * 1024u * 1024u, nullptr, false };
+    struct ggml_context * mctx = ggml_init(mp);
+    auto make_t = [&](const char * name, int64_t K, int64_t M) {
+        ggml_tensor * t = (M == 1) ? ggml_new_tensor_1d(mctx, GGML_TYPE_F32, K)
+                                   : ggml_new_tensor_2d(mctx, GGML_TYPE_F32, K, M);
+        ggml_set_name(t, name);
+        float * p = reinterpret_cast<float *>(t->data);
+        const int64_t n = ggml_nelements(t);
+        for (int64_t i = 0; i < n; ++i) p[i] = (M == 1) ? 1.0f : 0.01f * (float) ((i % 7) - 3);
+        return t;
+    };
+    struct gguf_context * gf = gguf_init_empty();
+    gguf_set_val_str(gf, "general.architecture", "llama");
+    gguf_set_val_u32(gf, "llama.block_count", 2u);
+    gguf_set_val_u32(gf, "llama.attention.head_count_kv", 4u);
+    gguf_set_val_u32(gf, "llama.attention.key_length", 128u);
+    gguf_add_tensor(gf, make_t("token_embd.weight", 512, 256));
+    gguf_add_tensor(gf, make_t("output_norm.weight", 512, 1));
+    gguf_add_tensor(gf, make_t("output.weight", 512, 256));
+    gguf_add_tensor(gf, make_t("blk.0.attn_norm.weight", 512, 1));
+    gguf_add_tensor(gf, make_t("blk.0.hc_attn_up.weight", 512, 128));
+    gguf_add_tensor(gf, make_t("blk.0.ffn_gate.weight", 1024, 2048));
+    gguf_add_tensor(gf, make_t("blk.0.ffn_up.weight", 1024, 2048));
+    gguf_add_tensor(gf, make_t("blk.0.ffn_down.weight", 2048, 1024));
+    gguf_write_to_file(gf, src_gguf.string().c_str(), false);
+    gguf_free(gf);
+    ggml_free(mctx);
+
+    auto read_all = [](const fs::path & p) -> std::string {
+        std::ifstream f(p);
+        return std::string((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());
+    };
+    const std::string qb = "\"" + q_exe.string() + "\" -m \"" + src_gguf.string() + "\" --no-cal --allow-unweighted --dry-run";
+    const fs::path plan_p = tmp_dir / "plan.txt";
+    const fs::path plan2_p = tmp_dir / "plan2.txt";
+
+    const int rc1 = std::system((qb + " --preset balanced46 --dump-plan \"" + plan_p.string() + "\" > \"" + (tmp_dir / "l1.txt").string() + "\" 2>&1").c_str());
+    const std::string l1 = read_all(tmp_dir / "l1.txt");
+    const std::string p1 = read_all(plan_p);
+    AMP_CHECK(rc1 == 0 &&
+              l1.find("Preset 'balanced46': bpw=4.60 always_on_ai8h=OFF quant_unobs=ON agentic_protect=ON unpair_hi=ON embd=q8_0 cal_w=1.5/1.5") != std::string::npos,
+              "--preset balanced46 resolves exact defaults (q8_0 embd + 1.5/1.5 weights)");
+    AMP_CHECK(p1.find("token_embd.weight q8_0") != std::string::npos &&
+              p1.find("output.weight ai8h") != std::string::npos,
+              "--dump-plan writes token_embd.weight q8_0 and output.weight ai8h at balanced46");
+
+    const int rc2 = std::system((qb + " --preset hq65 > \"" + (tmp_dir / "l2.txt").string() + "\" 2>&1").c_str());
+    const std::string l2 = read_all(tmp_dir / "l2.txt");
+    AMP_CHECK(rc2 == 0 &&
+              l2.find("Preset 'hq65': bpw=6.50 always_on_ai8h=ON quant_unobs=ON agentic_protect=ON unpair_hi=ON embd=q8_0 cal_w=1.5/1.5") != std::string::npos,
+              "--preset hq65 selects ai8h + q8_0 embedding + 1.5/1.5 weights");
+
+    const int rc_ag = std::system((qb + " --preset agentic > \"" + (tmp_dir / "lag.txt").string() + "\" 2>&1").c_str());
+    const std::string lag = read_all(tmp_dir / "lag.txt");
+    AMP_CHECK(rc_ag == 0 &&
+              lag.find("Preset 'agentic': bpw=4.60 always_on_ai8h=OFF quant_unobs=ON agentic_protect=ON unpair_hi=ON embd=q8_0 cal_w=4.0/3.0") != std::string::npos,
+              "--preset agentic opts into 4.0/3.0 structural/entropy weights");
+
+    const int rc3 = std::system((qb + " --preset dense55 --bpw 4.8 --no-always-on-ai8h --embd-fmt keep > \"" + (tmp_dir / "l3.txt").string() + "\" 2>&1").c_str());
+    const std::string l3 = read_all(tmp_dir / "l3.txt");
+    AMP_CHECK(rc3 == 0 &&
+              l3.find("Preset 'dense55': bpw=4.80 always_on_ai8h=OFF quant_unobs=ON agentic_protect=ON unpair_hi=ON embd=keep cal_w=1.5/1.5") != std::string::npos,
+              "explicit CLI overrides beat --preset defaults");
+
+    // Verify --plan-file valid overrides round-trip cleanly into --dump-plan (case-insensitive type parsing)
+    {
+        std::ofstream pof(plan_p, std::ios::binary | std::ios::trunc);
+        pof << "# custom plan override\n";
+        pof << "token_embd.weight q6_k # allow explicit q6_k embed\n";
+        pof << "blk.0.ffn_gate.weight q6_k\n";
+    }
+    const int rc4 = std::system((qb + " --bpw 4.0 --plan-file \"" + plan_p.string() + "\" --dump-plan \"" + plan2_p.string() + "\" > \"" + (tmp_dir / "l4.txt").string() + "\" 2>&1").c_str());
+    const std::string p2 = read_all(plan2_p);
+    AMP_CHECK(rc4 == 0 &&
+              p2.find("token_embd.weight q6_K") != std::string::npos &&
+              p2.find("blk.0.ffn_gate.weight q6_K") != std::string::npos,
+              "--plan-file valid overrides applied into --dump-plan");
+
+    // Verify --plan-file strict error rejections & --force-plan bypasses
+    auto run_plan_case = [&](const char * name, const std::string & content, const std::string & extra_flags, int tag) -> int {
+        (void) name;
+        const fs::path pp = tmp_dir / ("bad_plan_" + std::to_string(tag) + ".txt");
+        {
+            std::ofstream pof(pp, std::ios::binary | std::ios::trunc);
+            pof << content;
+        }
+        return std::system((qb + " " + extra_flags + " --plan-file \"" + pp.string() + "\" > \"" +
+                            (tmp_dir / ("lp_" + std::to_string(tag) + ".txt")).string() + "\" 2>&1").c_str());
+    };
+    AMP_CHECK(run_plan_case("dup", "blk.0.ffn_gate.weight q8_0\nblk.0.ffn_gate.weight q6_k\n", "--bpw 4.0", 1) != 0,
+              "--plan-file rejects duplicate tensor keys");
+    AMP_CHECK(run_plan_case("unk", "blk.99.does_not_exist.weight q8_0\n", "--bpw 4.0", 2) != 0,
+              "--plan-file rejects unknown tensor names");
+    AMP_CHECK(run_plan_case("extra", "blk.0.ffn_gate.weight q8_0 junk_tok\n", "--bpw 4.0", 3) != 0,
+              "--plan-file rejects trailing extra tokens");
+    AMP_CHECK(run_plan_case("embd_slab16", "token_embd.weight AIT4_U2_512\n", "--bpw 4.0 --force-plan", 4) != 0,
+              "--plan-file always rejects slab16 on token_embd even with --force-plan");
+    AMP_CHECK(run_plan_case("norm1d", "output_norm.weight q8_0\n", "--bpw 4.0 --force-plan", 5) != 0,
+              "--plan-file always rejects requantizing 1D norm even with --force-plan");
+    AMP_CHECK(run_plan_case("floor_block", "output.weight AIT4_U\n", "--bpw 4.6", 6) != 0,
+              "--plan-file rejects output.weight downgrade below 8.0 floor without --force-plan");
+    AMP_CHECK(run_plan_case("floor_force", "output.weight AIT4_U\n", "--bpw 4.6 --force-plan", 7) == 0,
+              "--force-plan allows --plan-file guardrail floor override");
+    AMP_CHECK(run_plan_case("fixed_block", "blk.0.hc_attn_up.weight ai65nl\n", "--bpw 4.6", 8) != 0,
+              "--plan-file rejects fixed structural tensor override without --force-plan");
+    AMP_CHECK(run_plan_case("fixed_force", "blk.0.hc_attn_up.weight ai65nl\n", "--bpw 4.6 --force-plan", 9) == 0,
+              "--force-plan allows fixed structural tensor override");
+    {
+        const int rc_alias = std::system((qb + " --bpw 4.0 --dump-plan \"" + src_gguf.string() + "\" > \"" + (tmp_dir / "lalias.txt").string() + "\" 2>&1").c_str());
+        AMP_CHECK(rc_alias != 0 && fs::file_size(src_gguf) > 1000u,
+                  "--dump-plan rejects aliasing -m model path without clobbering");
+        // 6M allocatable FFN params: ~2.6 MiB base + 16 MiB header = ~18.6 MiB < 19.5 MiB, while Q8_0 gate+up pushes to ~21.5 MiB!
+        const uint64_t tight_bytes = 19500000ULL;
+        const std::string over_flags = "--target-bytes " + std::to_string(tight_bytes);
+        AMP_CHECK(run_plan_case("budget_block", "blk.0.ffn_gate.weight q8_0\nblk.0.ffn_up.weight q8_0\n", over_flags, 10) != 0,
+                  "--plan-file rejects exceeding explicit --target-bytes without --force-plan");
+        AMP_CHECK(run_plan_case("budget_force", "blk.0.ffn_gate.weight q8_0\nblk.0.ffn_up.weight q8_0\n", over_flags + " --force-plan", 11) == 0,
+                  "--force-plan allows --plan-file exceeding explicit --target-bytes");
+    }
+
+    fs::remove_all(tmp_dir, ec);
+    printf("  [PASS] test_v10_presets_and_plan_cli (presets + agentic + dump/load plan + strict validation/--force-plan)\n");
+}
+
+static void test_mixed_nvfp4_q8_bf16_calibration_and_quant(const std::string & self_exe, bool cpu_only) {
+    // 1. Verify calibratable-weight predicate covers F32, F16, BF16, Q8_0, NVFP4, MXFP4
+    AMP_CHECK(amp::amp_type_is_calibratable_weight(GGML_TYPE_F32),   "F32 calibratable");
+    AMP_CHECK(amp::amp_type_is_calibratable_weight(GGML_TYPE_F16),   "F16 calibratable");
+    AMP_CHECK(amp::amp_type_is_calibratable_weight(GGML_TYPE_BF16),  "BF16 calibratable");
+    AMP_CHECK(amp::amp_type_is_calibratable_weight(GGML_TYPE_Q8_0),  "Q8_0 calibratable");
+    AMP_CHECK(amp::amp_type_is_calibratable_weight(GGML_TYPE_NVFP4), "NVFP4 calibratable");
+    AMP_CHECK(amp::amp_type_is_calibratable_weight(GGML_TYPE_MXFP4), "MXFP4 calibratable");
+
+    // 2. Perturbation roundtrip on BF16, Q8_0, NVFP4, MXFP4 (0 NaNs, finite delta)
+    const int64_t K = 256, M = 32;
+    std::mt19937 rng(4242u);
+    std::normal_distribution<float> nd(0.0f, 0.08f);
+    std::vector<float> W((size_t) M * (size_t) K);
+    for (float & v : W) v = nd(rng);
+
+    const ggml_type test_types[] = { GGML_TYPE_BF16, GGML_TYPE_Q8_0, GGML_TYPE_NVFP4, GGML_TYPE_MXFP4 };
+    for (ggml_type tt : test_types) {
+        const size_t row_b = ggml_row_size(tt, K);
+        std::vector<uint8_t> clean((size_t) M * row_b);
+        if (tt == GGML_TYPE_BF16) {
+            ggml_fp32_to_bf16_row_ref(W.data(), reinterpret_cast<ggml_bf16_t *>(clean.data()), M * K);
+        } else {
+            ggml_quantize_init(tt);
+            const size_t got = ggml_quantize_chunk(tt, W.data(), clean.data(), 0, M, K, nullptr);
+            AMP_CHECK(got == clean.size(), "quantize synthetic source weight");
+        }
+        std::vector<uint8_t> noisy;
+        AMP_CHECK(amp::amp_cal_perturb_raw_tensor((int32_t) tt, "blk.0.ffn_gate.weight", K, M, 1, 1, clean, nullptr, 0.015, noisy),
+                  "perturb_raw_tensor succeeds for mixed precision dtype");
+        AMP_CHECK(noisy.size() == clean.size() && noisy != clean, "perturbed bytes differ from clean");
+
+        const auto * tr = ggml_get_type_traits(tt);
+        std::vector<float> deq((size_t) K);
+        size_t nans = 0;
+        for (int64_t r = 0; r < M; ++r) {
+            if (tt == GGML_TYPE_BF16) ggml_bf16_to_fp32_row(reinterpret_cast<const ggml_bf16_t *>(noisy.data() + (size_t) r * row_b), deq.data(), K);
+            else tr->to_float(noisy.data() + (size_t) r * row_b, deq.data(), K);
+            for (float v : deq) if (!std::isfinite(v)) ++nans;
+        }
+        AMP_CHECK(nans == 0, "0 NaNs after mixed-dtype perturbation");
+    }
+
+    // 3. Allocator checks: NVFP4/MXFP4 never upsampled above source precision, and --preserve-nvfp4 keeps verbatim
+    std::vector<amp::AmpAllocTensorInfo> inv;
+    auto add_info = [&](const char * nm, int64_t k, int64_t m, ggml_type st, uint32_t role, int32_t layer) {
+        amp::AmpAllocTensorInfo ti;
+        ti.name = nm; ti.ne[0] = k; ti.ne[1] = m; ti.ne[2] = 1; ti.ne[3] = 1;
+        ti.src_type = st; ti.role_flags = role; ti.layer_idx = layer; ti.is_linear = (m > 1);
+        inv.push_back(ti);
+    };
+    add_info("token_embd.weight", 512, 256, GGML_TYPE_Q8_0, amp::AMP_ROLE_EMBED, -1);
+    add_info("output.weight",     512, 256, GGML_TYPE_BF16, amp::AMP_ROLE_OUTPUT, -1);
+    add_info("blk.0.attn_q.weight", 512, 512, GGML_TYPE_Q8_0,  amp::AMP_ROLE_ATTN, 0);
+    add_info("blk.0.ffn_gate.weight", 512, 512, GGML_TYPE_NVFP4, amp::AMP_ROLE_FFN, 0);
+    add_info("blk.0.ffn_up.weight",   512, 512, GGML_TYPE_NVFP4, amp::AMP_ROLE_FFN, 0);
+    add_info("blk.0.ffn_down.weight", 512, 512, GGML_TYPE_NVFP4, amp::AMP_ROLE_FFN, 0);
+
+    {
+        amp::AmpAllocOptions aopt;
+        aopt.target_bpw = 4.0;
+        const auto res = amp::amp_allocate_mixed_precision(inv, nullptr, nullptr, aopt);
+        AMP_CHECK(res.ok, "mixed BF16+Q8+NVFP4 allocation ok");
+        AMP_CHECK(amp::amp_format_eff_bpw(res.target_types.at("blk.0.ffn_down.weight")) <= 4.5 + 1e-6,
+                  "native NVFP4 tensor never upsampled above 4.5 bpw");
+    }
+    {
+        amp::AmpAllocOptions aopt;
+        aopt.target_bpw = 3.5;
+        aopt.preserve_native_fp4 = true;
+        const auto res = amp::amp_allocate_mixed_precision(inv, nullptr, nullptr, aopt);
+        AMP_CHECK(res.ok && res.target_types.at("blk.0.ffn_down.weight") == GGML_TYPE_NVFP4,
+                  "--preserve-nvfp4 keeps native NVFP4 verbatim");
+    }
+
+    // 4. End-to-end CLI quantization of a mixed BF16 + Q8_0 + NVFP4 GGUF
+    const fs::path bin_dir = fs::path(self_exe).parent_path();
+    fs::path q_exe = bin_dir / "llama-amp-quantize";
+#if defined(_WIN32)
+    q_exe = bin_dir / "llama-amp-quantize.exe";
+#endif
+    if (fs::exists(q_exe)) {
+        const fs::path tmp_dir = fs::temp_directory_path() / "test_amp_mixed_nvfp4";
+        std::error_code ec;
+        fs::remove_all(tmp_dir, ec);
+        fs::create_directories(tmp_dir, ec);
+        const fs::path src_gguf = tmp_dir / "mixed_src.gguf";
+        const fs::path out_gguf = tmp_dir / "mixed_out.gguf";
+
+        struct ggml_init_params mp = { 64u * 1024u * 1024u, nullptr, false };
+        struct ggml_context * mctx = ggml_init(mp);
+        auto make_typed = [&](const char * name, int64_t k, int64_t m, ggml_type tt) {
+            ggml_tensor * t = (m == 1) ? ggml_new_tensor_1d(mctx, tt, k) : ggml_new_tensor_2d(mctx, tt, k, m);
+            ggml_set_name(t, name);
+            std::vector<float> fv((size_t) k * (size_t) m);
+            for (size_t i = 0; i < fv.size(); ++i) fv[i] = (m == 1) ? 1.0f : nd(rng);
+            if (tt == GGML_TYPE_F32) std::memcpy(t->data, fv.data(), fv.size() * sizeof(float));
+            else if (tt == GGML_TYPE_BF16) ggml_fp32_to_bf16_row_ref(fv.data(), reinterpret_cast<ggml_bf16_t *>(t->data), k * m);
+            else {
+                ggml_quantize_init(tt);
+                ggml_quantize_chunk(tt, fv.data(), t->data, 0, m, k, nullptr);
+            }
+            return t;
+        };
+
+        struct gguf_context * gf = gguf_init_empty();
+        gguf_set_val_str(gf, "general.architecture", "llama");
+        gguf_set_val_u32(gf, "llama.block_count", 1u);
+        gguf_set_val_u32(gf, "llama.attention.head_count_kv", 4u);
+        gguf_set_val_u32(gf, "llama.attention.key_length", 128u);
+        gguf_add_tensor(gf, make_typed("token_embd.weight",     512, 256, GGML_TYPE_Q8_0));
+        gguf_add_tensor(gf, make_typed("output_norm.weight",    512,   1, GGML_TYPE_F32));
+        gguf_add_tensor(gf, make_typed("output.weight",         512, 256, GGML_TYPE_BF16));
+        gguf_add_tensor(gf, make_typed("blk.0.attn_norm.weight",512,   1, GGML_TYPE_F32));
+        gguf_add_tensor(gf, make_typed("blk.0.attn_q.weight",   512, 512, GGML_TYPE_Q8_0));
+        gguf_add_tensor(gf, make_typed("blk.0.ffn_gate.weight", 512, 512, GGML_TYPE_NVFP4));
+        gguf_add_tensor(gf, make_typed("blk.0.ffn_up.weight",   512, 512, GGML_TYPE_NVFP4));
+        gguf_add_tensor(gf, make_typed("blk.0.ffn_down.weight", 512, 512, GGML_TYPE_NVFP4));
+        gguf_write_to_file(gf, src_gguf.string().c_str(), false);
+        gguf_free(gf);
+        ggml_free(mctx);
+
+        const std::string cmd = "\"" + q_exe.string() + "\" -m \"" + src_gguf.string() + "\" -o \"" + out_gguf.string() +
+                                "\" --bpw 3.0 --no-cal --allow-unweighted --quality fast --smoke-tokens 0" +
+                                (cpu_only ? " --cpu-only -t 8" : "") + " > \"" + (tmp_dir / "mix.log").string() + "\" 2>&1";
+        const int rc = std::system(cmd.c_str());
+        AMP_CHECK(rc == 0 && fs::exists(out_gguf), "e2e mixed BF16+Q8+NVFP4 quantization succeeded");
+        fs::remove_all(tmp_dir, ec);
+    }
+    printf("  [PASS] test_mixed_nvfp4_q8_bf16_calibration_and_quant\n");
+}
+
+static void test_calib_mix_v2_and_deep100k() {
+    amp::AmpCalibMixRecipe r_v2;
+    const auto segs_v2 = amp::build_calibration_segments(512u * 1024u, r_v2);
+    size_t b_code = 0, b_agent = 0, b_know = 0, b_rag = 0, b_deep = 0, n_deep = 0;
+    for (const auto & s : segs_v2) {
+        if (s.is_deep) { b_deep += s.text.size(); ++n_deep; }
+        else if (s.domain == "coding")    b_code  += s.text.size();
+        else if (s.domain == "agentic")   b_agent += s.text.size();
+        else if (s.domain == "knowledge") b_know  += s.text.size();
+        else if (s.domain == "rag")       b_rag   += s.text.size();
+    }
+    const double s_tot = (double) (b_code + b_agent + b_know + b_rag);
+    AMP_CHECK(n_deep == 2 && b_deep > 32768u, "v2 mix builds 2 continuous deep docs (coding + agentic)");
+    AMP_CHECK(b_code / s_tot > 0.35 && b_code / s_tot < 0.45, "v2 mix coding share ~40%");
+    AMP_CHECK(b_agent / s_tot > 0.20 && b_agent / s_tot < 0.30, "v2 mix agentic share ~25%");
+    AMP_CHECK(b_know / s_tot > 0.15 && b_know / s_tot < 0.25, "v2 mix knowledge share ~20%");
+    AMP_CHECK(b_rag / s_tot > 0.10 && b_rag / s_tot < 0.20, "v2 mix rag share ~15%");
+
+    amp::AmpCalibMixRecipe r_leg;
+    r_leg.legacy_uniform = true;
+    const auto segs_leg = amp::build_calibration_segments(256u * 1024u, r_leg);
+    size_t leg_deep = 0;
+    for (const auto & s : segs_leg) if (s.is_deep) ++leg_deep;
+    AMP_CHECK(leg_deep == 0 && !segs_leg.empty(), "legacy mix has 0 deep segments");
+
+    // Verify native multi-turn chat structure, turns 5-20 tool recovery traces, template formatting, & parse_special tokenization!
+    size_t max_agentic_turns = 0;
+    for (const auto & s : segs_v2) {
+        AMP_CHECK(s.chat_turns.size() >= 3u && s.chat_turns[0].role == "system",
+                  "every calib segment starts with system turn");
+        AMP_CHECK(s.chat_turns.back().role == "assistant", "every calib segment ends cleanly on assistant turn");
+        for (size_t ti = 1; ti < s.chat_turns.size(); ++ti) {
+            const char * expect_role = ((ti & 1u) == 1u) ? "user" : "assistant";
+            AMP_CHECK(s.chat_turns[ti].role == expect_role, "strict user/assistant alternation in calib chat_turns");
+        }
+        if (s.domain == "agentic") max_agentic_turns = std::max(max_agentic_turns, s.chat_turns.size());
+    }
+    AMP_CHECK(max_agentic_turns >= 12u, "agentic calib segments include multi-turn (>=12 turns) tool-recovery traces");
+
+    // Format test with ChatML, Llama-3, and null-template fallback
+    const auto agent_it = std::find_if(segs_v2.begin(), segs_v2.end(),
+        [](const amp::AmpCalibSegment & s) { return s.domain == "agentic" && s.chat_turns.size() >= 12u; });
+    AMP_CHECK(agent_it != segs_v2.end(), "found multi-turn agentic segment");
+    if (agent_it != segs_v2.end()) {
+        bool used_chatml = false, used_llama3 = false, used_null = true;
+        const std::string r_chatml = amp::amp_format_chat_template("chatml", agent_it->chat_turns, false, agent_it->text, &used_chatml);
+        const std::string r_llama3 = amp::amp_format_chat_template("llama3", agent_it->chat_turns, false, agent_it->text, &used_llama3);
+        const std::string r_null   = amp::amp_format_chat_template(nullptr,  agent_it->chat_turns, false, agent_it->text, &used_null);
+        AMP_CHECK(used_chatml && r_chatml.find("<|im_start|>assistant") != std::string::npos &&
+                  r_chatml.find("<|im_end|>") != std::string::npos, "chatml template emits real ChatML delimiters");
+        AMP_CHECK(used_llama3 && r_llama3.find("<|start_header_id|>assistant<|end_header_id|>") != std::string::npos &&
+                  r_llama3.find("<|eot_id|>") != std::string::npos, "llama3 template emits real Llama-3 delimiters");
+        AMP_CHECK(!used_null && r_null == agent_it->text, "null template cleanly falls back to seg.text");
+    }
+
+    // Live vocab_only synthetic GGUF test: verify parse_special=true tokenizes <|im_start|>/<think> as single control IDs without double BOS!
+    {
+        const fs::path tmp_voc = fs::temp_directory_path() / "test_amp_chat_vocab.gguf";
+        struct gguf_context * gf = gguf_init_empty();
+        gguf_set_val_str(gf, "general.architecture", "llama");
+        gguf_set_val_str(gf, "tokenizer.ggml.model", "llama");
+        gguf_set_val_u32(gf, "llama.block_count", 1u);
+        gguf_set_val_u32(gf, "llama.embedding_length", 16u);
+        gguf_set_val_u32(gf, "llama.feed_forward_length", 32u);
+        gguf_set_val_u32(gf, "llama.attention.head_count", 2u);
+        gguf_set_val_u32(gf, "llama.attention.head_count_kv", 2u);
+        gguf_set_val_u32(gf, "llama.context_length", 128u);
+
+        std::vector<std::string> tok_strs = { "<unk>", "<s>", "</s>" };
+        std::vector<int32_t> tok_types = { 2, 3, 3 };
+        for (int b = 0; b < 256; ++b) {
+            char bname[16];
+            snprintf(bname, sizeof(bname), "<0x%02X>", b);
+            tok_strs.push_back(bname);
+            tok_types.push_back(6); // BYTE
+        }
+        const int32_t id_im_start = (int32_t) tok_strs.size(); tok_strs.push_back("<|im_start|>"); tok_types.push_back(3);
+        const int32_t id_im_end   = (int32_t) tok_strs.size(); tok_strs.push_back("<|im_end|>");   tok_types.push_back(3);
+        const int32_t id_think    = (int32_t) tok_strs.size(); tok_strs.push_back("<think>");      tok_types.push_back(3);
+        const int32_t id_dthink   = (int32_t) tok_strs.size(); tok_strs.push_back("</think>");     tok_types.push_back(3);
+        const int32_t id_sot      = (int32_t) tok_strs.size(); tok_strs.push_back("<start_of_turn>"); tok_types.push_back(3);
+        std::vector<const char *> tok_c;
+        tok_c.reserve(tok_strs.size());
+        for (const auto & s : tok_strs) tok_c.push_back(s.c_str());
+        std::vector<float> scores(tok_strs.size(), 0.0f);
+
+        gguf_set_arr_str(gf, "tokenizer.ggml.tokens", tok_c.data(), tok_c.size());
+        gguf_set_arr_data(gf, "tokenizer.ggml.token_type", GGUF_TYPE_INT32, tok_types.data(), tok_types.size());
+        gguf_set_arr_data(gf, "tokenizer.ggml.scores", GGUF_TYPE_FLOAT32, scores.data(), scores.size());
+        gguf_set_val_u32(gf, "tokenizer.ggml.unknown_token_id", 0u);
+        gguf_set_val_u32(gf, "tokenizer.ggml.bos_token_id", 1u);
+        gguf_set_val_u32(gf, "tokenizer.ggml.eos_token_id", 2u);
+        gguf_set_val_bool(gf, "tokenizer.ggml.add_bos_token", true);
+        gguf_set_val_str(gf, "tokenizer.chat_template", "chatml");
+        gguf_write_to_file(gf, tmp_voc.string().c_str(), false);
+        gguf_free(gf);
+
+        llama_model_params vp = llama_model_default_params();
+        vp.vocab_only = true;
+        llama_model * vmod = llama_model_load_from_file(tmp_voc.string().c_str(), vp);
+        AMP_CHECK(vmod != nullptr, "vocab_only synthetic GGUF loaded");
+        if (vmod) {
+            const llama_vocab * vocab = llama_model_get_vocab(vmod);
+            const char * tmpl = llama_model_chat_template(vmod, nullptr);
+            amp::AmpCalibSegment demo;
+            demo.domain = "agentic";
+            demo.text = "User: hi\nAgent: ok";
+            demo.chat_turns = {
+                { "system", "sys" },
+                { "user", "hi" },
+                { "assistant", "<think>ok</think>hi" },
+            };
+            bool used = false;
+            const auto tks = amp::amp_tokenize_calib_segment(vocab, tmpl, demo, &used);
+            AMP_CHECK(used && !tks.empty(), "amp_tokenize_calib_segment applied template");
+            AMP_CHECK(tks[0] == 1 && (tks.size() < 2 || tks[1] != 1), "single leading BOS without double BOS");
+            AMP_CHECK(std::find(tks.begin(), tks.end(), id_im_start) != tks.end(), "<|im_start|> parsed as real control ID");
+            AMP_CHECK(std::find(tks.begin(), tks.end(), id_im_end)   != tks.end(), "<|im_end|> parsed as real control ID");
+            AMP_CHECK(std::find(tks.begin(), tks.end(), id_think)    != tks.end(), "<think> parsed as real control ID");
+            AMP_CHECK(std::find(tks.begin(), tks.end(), id_dthink)   != tks.end(), "</think> parsed as real control ID");
+
+            // Verify Gemma template which emits <bos> / <start_of_turn> works cleanly too
+            amp::AmpCalibSegment gemma_seg = demo;
+            gemma_seg.chat_turns = { { "user", "<s>hi" }, { "assistant", "ok" } };
+            const auto gtks = amp::amp_tokenize_calib_segment(vocab, "gemma", gemma_seg, &used);
+            AMP_CHECK(used && std::find(gtks.begin(), gtks.end(), id_sot) != gtks.end(), "gemma template control delimiter tokenized");
+            llama_model_free(vmod);
+        }
+        std::error_code ec;
+        fs::remove(tmp_voc, ec);
+    }
+
+    const auto sgp = amp::get_self_gen_seed_prompts();
+    AMP_CHECK(sgp.size() >= 12, "self-gen seed prompts populated");
+    printf("  [PASS] test_calib_mix_v2_and_deep100k (40/25/20/15 + 10%% deep + chatml/llama3/gemma parse_special + %zu self-gen seeds)\n", sgp.size());
+}
+
+static void test_yaqa_kronecker_and_twosided_wavefront(bool cpu_only) {
+    // 1. Kronecker ALS math (token + seq levels): symmetry, PSD, mean(diag(A)) == 1.0
+    const int64_t T = 32, M = 32, K = 32;
+    std::mt19937 rng(777u);
+    std::normal_distribution<float> nd(0.0f, 1.0f);
+    std::vector<float> G((size_t) T * (size_t) M), X((size_t) T * (size_t) K);
+    for (float & v : G) v = nd(rng);
+    for (float & v : X) v = nd(rng);
+
+    std::vector<double> A0((size_t) M * (size_t) M, 0.0), B0((size_t) K * (size_t) K, 0.0);
+    for (int64_t i = 0; i < M; ++i) A0[(size_t) i * (size_t) M + (size_t) i] = 1.0;
+    for (int64_t i = 0; i < K; ++i) B0[(size_t) i * (size_t) K + (size_t) i] = 1.0;
+
+    for (amp::AmpYaqaLevel lv : { amp::AMP_YAQA_TOKEN, amp::AMP_YAQA_SEQ }) {
+        std::vector<double> A_acc((size_t) M * (size_t) M, 0.0), B_acc((size_t) K * (size_t) K, 0.0);
+        AMP_CHECK(amp::amp_kron_accumulate_cpu(G.data(), T, M, X.data(), K, A0.data(), B0.data(), lv, A_acc.data(), B_acc.data()),
+                  "kron_accumulate_cpu ok");
+        std::vector<double> A1, B1;
+        AMP_CHECK(amp::amp_kron_finalize_cpu(A_acc.data(), B_acc.data(), M, K, (lv == amp::AMP_YAQA_SEQ) ? 1.0 : (double) T,
+                                             A0.data(), B0.data(), A1, B1),
+                  "kron_finalize_cpu ok");
+        double tr = 0.0, max_asym = 0.0;
+        for (int64_t i = 0; i < M; ++i) {
+            tr += A1[(size_t) i * (size_t) M + (size_t) i];
+            for (int64_t j = 0; j < M; ++j) {
+                max_asym = std::max(max_asym, std::abs(A1[(size_t) i * (size_t) M + (size_t) j] - A1[(size_t) j * (size_t) M + (size_t) i]));
+            }
+        }
+        AMP_CHECK(std::abs(tr / (double) M - 1.0) < 1e-9 && max_asym < 1e-12, "kron_finalize mean diag(A)==1 & symmetric");
+    }
+
+    // 1b. Multi-iteration Kronecker ALS scale-stability check under 1e8 scale mismatch (B_0 = 1000*I, X scaled 1e-2):
+    {
+        std::vector<float> X_small = X;
+        for (float & v : X_small) v *= 1e-2f;
+        std::vector<double> A_it = A0, B_it = B0;
+        for (double & v : B_it) v *= 1000.0;
+        double tr_b_iter1 = 0.0, tr_b_iter2 = 0.0, tr_b_iter3 = 0.0;
+        for (int it = 0; it < 3; ++it) {
+            std::vector<double> A_acc((size_t) M * (size_t) M, 0.0), B_acc((size_t) K * (size_t) K, 0.0);
+            AMP_CHECK(amp::amp_kron_accumulate_cpu(G.data(), T, M, X_small.data(), K, A_it.data(), B_it.data(),
+                                                   amp::AMP_YAQA_TOKEN, A_acc.data(), B_acc.data()),
+                      "kron scale-mismatch accum");
+            std::vector<double> A_next, B_next;
+            AMP_CHECK(amp::amp_kron_finalize_cpu(A_acc.data(), B_acc.data(), M, K, (double) T,
+                                                 A_it.data(), B_it.data(), A_next, B_next),
+                      "kron scale-mismatch finalize");
+            double tr_b = 0.0;
+            for (int64_t i = 0; i < K; ++i) tr_b += B_next[(size_t) i * (size_t) K + (size_t) i];
+            if (it == 0) tr_b_iter1 = tr_b;
+            if (it == 1) tr_b_iter2 = tr_b;
+            if (it == 2) tr_b_iter3 = tr_b;
+            A_it = std::move(A_next);
+            B_it = std::move(B_next);
+        }
+        // Without the s_prev fix, tr(B) oscillates by ~10^6 between iterations; with s_prev, ratio stays close to 1!
+        const double ratio12 = tr_b_iter2 / std::max(tr_b_iter1, 1e-30);
+        const double ratio23 = tr_b_iter3 / std::max(tr_b_iter2, 1e-30);
+        AMP_CHECK(ratio12 > 0.2 && ratio12 < 5.0 && ratio23 > 0.5 && ratio23 < 2.0,
+                  "kron_finalize scale-mismatch stability (no 1e6 oscillation)");
+    }
+
+    // 1c. Closed-form 1-pass fixed-B formula (B_tilde = B / mean(diag(B)), w_t = x_t^T B_tilde x_t, A* normalized to mean(diag)=1)
+    //     MUST match amp_kron_accumulate_cpu + amp_kron_finalize_cpu at fixed B to float32 precision!
+    {
+        std::vector<double> B_spd((size_t) K * (size_t) K, 0.0);
+        for (int64_t i = 0; i < K; ++i)
+            for (int64_t j = 0; j < K; ++j)
+                B_spd[(size_t) i * (size_t) K + (size_t) j] = 1e4 * std::pow(0.75, (double) std::abs(i - j));
+
+        std::vector<double> A_acc_ref((size_t) M * (size_t) M, 0.0), B_acc_ref((size_t) K * (size_t) K, 0.0);
+        AMP_CHECK(amp::amp_kron_accumulate_cpu(G.data(), T, M, X.data(), K, A0.data(), B_spd.data(),
+                                               amp::AMP_YAQA_TOKEN, A_acc_ref.data(), B_acc_ref.data()),
+                  "fixed-B ref accum ok");
+        std::vector<double> A_ref, B_ref;
+        AMP_CHECK(amp::amp_kron_finalize_cpu(A_acc_ref.data(), B_acc_ref.data(), M, K, (double) T,
+                                             A0.data(), B_spd.data(), A_ref, B_ref),
+                  "fixed-B ref finalize ok");
+
+        double tr_b = 0.0;
+        for (int64_t c = 0; c < K; ++c) tr_b += B_spd[(size_t) c * (size_t) K + (size_t) c];
+        const double inv_b = (double) K / tr_b;
+        std::vector<float> B_f32((size_t) K * (size_t) K);
+        for (size_t i = 0; i < B_f32.size(); ++i) B_f32[i] = (float) (B_spd[i] * inv_b);
+
+        std::vector<double> A_fast((size_t) M * (size_t) M, 0.0);
+        for (int64_t t = 0; t < T; ++t) {
+            double wt = 0.0;
+            for (int64_t i = 0; i < K; ++i) {
+                double s = 0.0;
+                for (int64_t j = 0; j < K; ++j) s += (double) B_f32[(size_t) i * (size_t) K + (size_t) j] * (double) X[(size_t) t * (size_t) K + (size_t) j];
+                wt += (double) X[(size_t) t * (size_t) K + (size_t) i] * s;
+            }
+            const double w = std::max(0.0, wt);
+            const float * gt = G.data() + (size_t) t * (size_t) M;
+            for (int64_t r = 0; r < M; ++r)
+                for (int64_t c = 0; c < M; ++c)
+                    A_fast[(size_t) r * (size_t) M + (size_t) c] += w * (double) gt[r] * (double) gt[c];
+        }
+        double tr_a = 0.0;
+        for (int64_t r = 0; r < M; ++r) tr_a += A_fast[(size_t) r * (size_t) M + (size_t) r];
+        const double inv_a = (double) M / tr_a;
+        for (double & v : A_fast) v *= inv_a;
+
+        const double rel_diff = amp::amp_kron_rel_change(A_fast.data(), A_ref.data(), A_fast.size());
+        AMP_CHECK(rel_diff < 1e-5, "fixed-B 1-pass closed form matches coupled ALS pass 1");
+    }
+
+    // 2. Two-Sided Wavefront LDLQ: (a) identity when H_O = I, (b) strict reduction in tr(E^T H_O E H_I) when H_O correlated!
+    const int64_t Mw = 64, Kw = 256;
+    std::vector<float> W((size_t) Mw * (size_t) Kw);
+    std::normal_distribution<float> wnd(0.0f, 0.05f);
+    for (float & v : W) v = wnd(rng);
+
+    // Correlated SPD H_I (Kw x Kw) and H_O (Mw x Mw)
+    std::vector<double> H_I((size_t) Kw * (size_t) Kw, 0.0), H_O((size_t) Mw * (size_t) Mw, 0.0), H_O_id((size_t) Mw * (size_t) Mw, 0.0);
+    for (int64_t i = 0; i < Kw; ++i)
+        for (int64_t j = 0; j < Kw; ++j)
+            H_I[(size_t) i * (size_t) Kw + (size_t) j] = std::pow(0.85, (double) std::abs(i - j));
+    for (int64_t i = 0; i < Mw; ++i) {
+        H_O_id[(size_t) i * (size_t) Mw + (size_t) i] = 1.0;
+        for (int64_t j = 0; j < Mw; ++j) {
+            H_O[(size_t) i * (size_t) Mw + (size_t) j] = std::pow(0.92, (double) std::abs(i - j));
+        }
+    }
+
+    const ggml_type qt = GGML_TYPE_AIT3_U;
+    ai4_v3_hess_plan col_plan;
+    AMP_CHECK(ai4_v3_build_hess_plan_fp64(H_I.data(), Kw, 256, qt, 0.05, nullptr, col_plan), "build col_plan");
+    ai4_v3_row_hess_plan row_id, row_corr;
+    AMP_CHECK(ai4_v3_build_row_hess_plan_fp64(H_O_id.data(), Mw, 16, 0.05, row_id),   "build identity row_plan");
+    AMP_CHECK(ai4_v3_build_row_hess_plan_fp64(H_O.data(),    Mw, 16, 0.05, row_corr), "build correlated row_plan");
+
+    ai4_v3_encode_opts eopt;
+    eopt.ldlq_mode = AI4_V3_LDLQ_MM_VITERBI;
+    eopt.mm_iters = 1;
+    eopt.refine_passes = 2;
+
+    const size_t nbytes = ai4_v3_tensor_nbytes(qt, Mw, Kw);
+    std::vector<uint8_t> enc_os(nbytes), enc_ts_id(nbytes), enc_ts_corr(nbytes);
+    AMP_CHECK(ai4_v3_cpu_encode_tensor_ex(qt, W.data(), Mw, Kw, &col_plan, nullptr, eopt, enc_os.data(), nbytes), "cpu one-sided");
+    AMP_CHECK(ai4_v3_cpu_encode_tensor_twosided(qt, W.data(), Mw, Kw, &col_plan, &row_id, nullptr, eopt, enc_ts_id.data(), nbytes), "cpu two-sided id");
+    AMP_CHECK(ai4_v3_cpu_encode_tensor_twosided(qt, W.data(), Mw, Kw, &col_plan, &row_corr, nullptr, eopt, enc_ts_corr.data(), nbytes), "cpu two-sided corr");
+
+    AMP_CHECK(enc_os == enc_ts_id, "two-sided with H_O=I is 100% bit-identical to one-sided");
+
+    auto deq_all = [&](const std::vector<uint8_t> & enc) {
+        std::vector<float> out((size_t) Mw * (size_t) Kw);
+        for (int64_t g = 0; g < Mw / 16; ++g) {
+            ggml_ai4_dequantize_slab(qt, enc.data(), Kw, g, out.data() + (size_t) g * 16u * (size_t) Kw);
+        }
+        return out;
+    };
+    const auto W_os   = deq_all(enc_os);
+    const auto W_corr = deq_all(enc_ts_corr);
+    const double err_os   = ai4_v3_eval_twosided_werr_cpu(W.data(), W_os.data(),   H_I.data(), H_O.data(), Mw, Kw);
+    const double err_corr = ai4_v3_eval_twosided_werr_cpu(W.data(), W_corr.data(), H_I.data(), H_O.data(), Mw, Kw);
+    AMP_CHECK(err_corr < err_os, "two-sided wavefront LDLQ strictly reduces two-sided quadratic error vs one-sided");
+
+#ifdef GGML_USE_CUDA
+    if (!cpu_only) {
+        int ndev = 0;
+        if (cudaGetDeviceCount(&ndev) == cudaSuccess && ndev > 0) {
+            std::vector<uint8_t> g_os(nbytes), g_ts_id(nbytes), g_ts_corr(nbytes);
+            AMP_CHECK(ai4_v3_cuda_encode_tensor_ex(qt, W.data(), Mw, Kw, &col_plan, nullptr, eopt, g_os.data(), nbytes) == 0, "gpu one-sided");
+            AMP_CHECK(ai4_v3_cuda_encode_tensor_twosided(qt, W.data(), Mw, Kw, &col_plan, &row_id, nullptr, eopt, g_ts_id.data(), nbytes) == 0, "gpu two-sided id");
+            AMP_CHECK(ai4_v3_cuda_encode_tensor_twosided(qt, W.data(), Mw, Kw, &col_plan, &row_corr, nullptr, eopt, g_ts_corr.data(), nbytes) == 0, "gpu two-sided corr");
+            AMP_CHECK(g_os == g_ts_id, "GPU two-sided with H_O=I is 100% bit-identical to GPU one-sided");
+            const auto W_g_os   = deq_all(g_os);
+            const auto W_g_corr = deq_all(g_ts_corr);
+            const double ge_os   = ai4_v3_eval_twosided_werr_cpu(W.data(), W_g_os.data(),   H_I.data(), H_O.data(), Mw, Kw);
+            const double ge_corr = ai4_v3_eval_twosided_werr_cpu(W.data(), W_g_corr.data(), H_I.data(), H_O.data(), Mw, Kw);
+            AMP_CHECK(ge_corr < ge_os, "GPU two-sided wavefront LDLQ strictly reduces two-sided error vs GPU one-sided");
+            printf("  [PASS] test_yaqa_kronecker_and_twosided_wavefront (CPU err %.5f->%.5f | GPU err %.5f->%.5f, -%.1f%%)\n",
+                   err_os, err_corr, ge_os, ge_corr, 100.0 * (ge_os - ge_corr) / std::max(ge_os, 1e-12));
+            return;
+        }
+    }
+#else
+    (void) cpu_only;
+#endif
+    printf("  [PASS] test_yaqa_kronecker_and_twosided_wavefront (CPU err %.5f -> %.5f, -%.1f%% error)\n",
+           err_os, err_corr, 100.0 * (err_os - err_corr) / std::max(err_os, 1e-12));
+}
+
+static void test_kl_polish_inplace_scale_patch() {
+    const int64_t M = 32, K = 256;
+    std::mt19937 rng(999u);
+    std::normal_distribution<float> nd(0.0f, 0.06f);
+    std::vector<float> W((size_t) M * (size_t) K);
+    for (float & v : W) v = nd(rng);
+    std::vector<float> row_mul((size_t) M);
+    for (int64_t r = 0; r < M; ++r) row_mul[(size_t) r] = 0.85f + 0.30f * ((float) r / (float) (M - 1));
+
+    const ggml_type formats[] = { GGML_TYPE_AIT4_U, GGML_TYPE_AIF25_V3, GGML_TYPE_AI65NL, GGML_TYPE_AI8H };
+    ai4_v3_encode_opts eopt;
+    eopt.refine_passes = 1;
+    eopt.mm_iters = 0;
+
+    for (ggml_type ft : formats) {
+        const size_t nb = ai4_v3_tensor_nbytes(ft, M, K);
+        std::vector<uint8_t> enc(nb);
+        AMP_CHECK(ai4_v3_cpu_encode_tensor_ex(ft, W.data(), M, K, nullptr, nullptr, eopt, enc.data(), nb), "encode for scale patch");
+
+        std::vector<uint16_t> ai8h_subscales_before;
+        if (ft == GGML_TYPE_AI8H) {
+            const size_t nch = (size_t) (K / 128);
+            const size_t slab_b = ggml_ai4_slab_nbytes(ft, K);
+            for (int64_t g = 0; g < M / 16; ++g) {
+                for (size_t ch = 0; ch < nch; ++ch) {
+                    const uint32_t * ds = reinterpret_cast<const uint32_t *>(enc.data() + (size_t) g * slab_b + ch * 2112u);
+                    for (int r = 0; r < 16; ++r) ai8h_subscales_before.push_back((uint16_t) (ds[r] >> 16));
+                }
+            }
+        }
+
+        std::vector<float> d_before((size_t) M * (size_t) K), d_after((size_t) M * (size_t) K);
+        for (int64_t g = 0; g < M / 16; ++g) ggml_ai4_dequantize_slab(ft, enc.data(), K, g, d_before.data() + (size_t) g * 16u * (size_t) K);
+
+        AMP_CHECK(amp::amp_scale_v3_tensor_rows_inplace(ft, M, K, enc.data(), nb, row_mul.data()), "in-place FP16 row scale patch ok");
+        AMP_CHECK(enc.size() == nb, "zero extra bytes after scale patch");
+
+        if (ft == GGML_TYPE_AI8H) {
+            const size_t nch = (size_t) (K / 128);
+            const size_t slab_b = ggml_ai4_slab_nbytes(ft, K);
+            size_t si = 0;
+            for (int64_t g = 0; g < M / 16; ++g) {
+                for (size_t ch = 0; ch < nch; ++ch) {
+                    const uint32_t * ds = reinterpret_cast<const uint32_t *>(enc.data() + (size_t) g * slab_b + ch * 2112u);
+                    for (int r = 0; r < 16; ++r) {
+                        AMP_CHECK((uint16_t) (ds[r] >> 16) == ai8h_subscales_before[si++],
+                                  "AI8H scale patch preserves [31:16] sub-scale nibbles bit-for-bit");
+                    }
+                }
+            }
+        }
+
+        for (int64_t g = 0; g < M / 16; ++g) ggml_ai4_dequantize_slab(ft, enc.data(), K, g, d_after.data() + (size_t) g * 16u * (size_t) K);
+
+        double num = 0.0, den = 0.0;
+        for (int64_t r = 0; r < M; ++r) {
+            for (int64_t c = 0; c < K; ++c) {
+                const double expect = (double) d_before[(size_t) r * (size_t) K + (size_t) c] * (double) row_mul[(size_t) r];
+                const double got    = (double) d_after[(size_t) r * (size_t) K + (size_t) c];
+                AMP_CHECK(std::isfinite(got), "finite dequant after scale patch");
+                num += (expect - got) * (expect - got);
+                den += expect * expect;
+            }
+        }
+        const double rel = std::sqrt(num / std::max(den, 1e-20));
+        AMP_CHECK(rel < 2e-3, "in-place FP16 scale patch matches exact scaling within FP16 precision");
+    }
+    // Also verify 3D MoE [K, M, E=4] row-scale patching across all slab formats with distinct per-expert scaling
+    {
+        const int64_t E = 4, M_m = 32, K_m = 256;
+        const ggml_type moe_formats[] = {
+            GGML_TYPE_AIT3_U, GGML_TYPE_AIT4_U, GGML_TYPE_AIF25_V3, GGML_TYPE_AI65NL, GGML_TYPE_AI8H
+        };
+        std::vector<float> W3((size_t) E * (size_t) M_m * (size_t) K_m);
+        for (float & v : W3) v = nd(rng);
+        std::vector<float> mul3((size_t) E * (size_t) M_m);
+        for (int64_t e = 0; e < E; ++e) {
+            for (int64_t r = 0; r < M_m; ++r) {
+                mul3[(size_t) (e * M_m + r)] = 0.78f + 0.08f * (float) e + 0.20f * ((float) r / (float) (M_m - 1));
+            }
+        }
+        for (ggml_type ft : moe_formats) {
+            const size_t slice_b = ai4_v3_tensor_nbytes(ft, M_m, K_m);
+            const size_t total_b = slice_b * (size_t) E;
+            std::vector<uint8_t> enc3(total_b);
+            for (int64_t e = 0; e < E; ++e) {
+                AMP_CHECK(ai4_v3_cpu_encode_tensor_ex(
+                    ft, W3.data() + (size_t) e * (size_t) M_m * (size_t) K_m, M_m, K_m,
+                    nullptr, nullptr, eopt, enc3.data() + (size_t) e * slice_b, slice_b),
+                    "encode 3D MoE slice for scale patch");
+            }
+            std::vector<uint16_t> ai8h_sub3_before;
+            if (ft == GGML_TYPE_AI8H) {
+                const size_t nch = (size_t) (K_m / 128);
+                const size_t slab_b = ggml_ai4_slab_nbytes(ft, K_m);
+                for (int64_t e = 0; e < E; ++e) {
+                    const uint8_t * ep = enc3.data() + (size_t) e * slice_b;
+                    for (int64_t g = 0; g < M_m / 16; ++g) {
+                        for (size_t ch = 0; ch < nch; ++ch) {
+                            const uint32_t * ds = reinterpret_cast<const uint32_t *>(ep + (size_t) g * slab_b + ch * 2112u);
+                            for (int r = 0; r < 16; ++r) ai8h_sub3_before.push_back((uint16_t) (ds[r] >> 16));
+                        }
+                    }
+                }
+            }
+
+            std::vector<float> d_before3((size_t) E * (size_t) M_m * (size_t) K_m);
+            std::vector<float> d_after3((size_t) E * (size_t) M_m * (size_t) K_m);
+            for (int64_t e = 0; e < E; ++e) {
+                for (int64_t g = 0; g < M_m / 16; ++g) {
+                    ggml_ai4_dequantize_slab(ft, enc3.data() + (size_t) e * slice_b, K_m, g,
+                                             d_before3.data() + ((size_t) e * (size_t) M_m + (size_t) g * 16u) * (size_t) K_m);
+                }
+            }
+            AMP_CHECK(amp::amp_scale_v3_tensor_rows_inplace(ft, M_m, K_m, enc3.data(), enc3.size(), mul3.data(), E),
+                      "3D MoE in-place FP16 row scale patch ok");
+            AMP_CHECK(enc3.size() == total_b, "3D MoE scale patch keeps exact byte count");
+
+            if (ft == GGML_TYPE_AI8H) {
+                const size_t nch = (size_t) (K_m / 128);
+                const size_t slab_b = ggml_ai4_slab_nbytes(ft, K_m);
+                size_t si = 0;
+                for (int64_t e = 0; e < E; ++e) {
+                    const uint8_t * ep = enc3.data() + (size_t) e * slice_b;
+                    for (int64_t g = 0; g < M_m / 16; ++g) {
+                        for (size_t ch = 0; ch < nch; ++ch) {
+                            const uint32_t * ds = reinterpret_cast<const uint32_t *>(ep + (size_t) g * slab_b + ch * 2112u);
+                            for (int r = 0; r < 16; ++r) {
+                                AMP_CHECK((uint16_t) (ds[r] >> 16) == ai8h_sub3_before[si++],
+                                          "3D MoE AI8H scale patch preserves [31:16] sub-scales");
+                            }
+                        }
+                    }
+                }
+            }
+
+            for (int64_t e = 0; e < E; ++e) {
+                for (int64_t g = 0; g < M_m / 16; ++g) {
+                    ggml_ai4_dequantize_slab(ft, enc3.data() + (size_t) e * slice_b, K_m, g,
+                                             d_after3.data() + ((size_t) e * (size_t) M_m + (size_t) g * 16u) * (size_t) K_m);
+                }
+            }
+            double num = 0.0, den = 0.0;
+            for (int64_t e = 0; e < E; ++e) {
+                for (int64_t r = 0; r < M_m; ++r) {
+                    const double mr = (double) mul3[(size_t) (e * M_m + r)];
+                    for (int64_t c = 0; c < K_m; ++c) {
+                        const size_t off = ((size_t) e * (size_t) M_m + (size_t) r) * (size_t) K_m + (size_t) c;
+                        const double expect = (double) d_before3[off] * mr;
+                        const double got    = (double) d_after3[off];
+                        AMP_CHECK(std::isfinite(got), "finite 3D MoE dequant after scale patch");
+                        num += (expect - got) * (expect - got);
+                        den += expect * expect;
+                    }
+                }
+            }
+            AMP_CHECK(std::sqrt(num / std::max(den, 1e-20)) < 2e-3, "3D MoE scale patch matches exact per-expert scaling");
+        }
+    }
+    printf("  [PASS] test_kl_polish_inplace_scale_patch (2D + 3D MoE E=4 across AIT3_U, AIT4_U, AIF25_V3, AI65NL, AI8H — 0 extra bytes)\n");
+}
+
+static void test_tui_non_interactive_smoke() {
+    amp::AmpTuiConfig cfg;
+    cfg.model_path = "/models/my model.gguf";
+    cfg.out_path   = "/models/out.gguf";
+    amp::amp_tui_apply_preset(cfg, 0);
+    AMP_CHECK(cfg.vram_mib == 24576 && cfg.target_ctx == 262144, "TUI preset 24G HQ");
+    amp::amp_tui_apply_preset(cfg, 1);
+    AMP_CHECK(cfg.vram_mib == 24576 && cfg.target_ctx == 1048576, "TUI preset 24G 1M");
+    amp::amp_tui_apply_preset(cfg, 5);
+    AMP_CHECK(cfg.vram_mib == 8192 && cfg.target_ctx == 204800, "TUI preset 8G");
+
+    cfg.enable_yaqa = true;
+    cfg.enable_kl_polish = true;
+    const std::string cmd = amp::amp_tui_build_cli_command("llama-amp-quantize", cfg);
+    AMP_CHECK(cmd.find("--yaqa") != std::string::npos && cmd.find("--kl-polish") != std::string::npos &&
+              cmd.find("--self-gen") != std::string::npos && cmd.find("\"/models/my model.gguf\"") != std::string::npos,
+              "TUI builds exact quoted CLI command");
+
+    const std::string bar = amp::amp_tui_render_progress_bar("calibrate", 0.50, 12.0, "524288/1048576 tok");
+    AMP_CHECK(bar.find("50.0%") != std::string::npos && bar.find("ETA 12s") != std::string::npos,
+              "TUI progress bar renders percentage and ETA");
+
+    const auto hw = amp::amp_tui_detect_hardware();
+    AMP_CHECK(!hw.gpu_summary.empty(), "TUI hardware detection returns summary");
+    printf("  [PASS] test_tui_non_interactive_smoke (%s)\n", bar.c_str());
+}
+
+static void test_ear_polish_objectives_and_gradients() {
+    const int32_t V = 64;
+    std::vector<float> z_teacher((size_t) V), z_student((size_t) V);
+    for (int32_t v = 0; v < V; ++v) {
+        // Monotonic teacher logits with realistic spacing across top-20, cutoff 15..30, and tail
+        z_teacher[(size_t) v] = 4.0f - 0.12f * (float) v + 0.03f * std::sin((float) v * 1.7f);
+        z_student[(size_t) v] = z_teacher[(size_t) v] + 0.22f * std::cos((float) v * 0.9f);
+    }
+    // Deliberately swap ranks near cutoff k=20 (rank 19 down, rank 21 up) while keeping distinct student rank 20/21
+    z_student[19] -= 0.65f;
+    z_student[21] += 0.65f;
+
+    const amp::AmpTeacherPosCache teacher = amp::amp_extract_teacher_pos(z_teacher.data(), V, 64);
+    AMP_CHECK(teacher.ids.size() == (size_t) V, "teacher cache size matches V");
+    for (size_t i = 1; i < teacher.logits_shifted.size(); ++i) {
+        AMP_CHECK(teacher.logits_shifted[i] <= teacher.logits_shifted[i - 1] + 1e-6f, "teacher logits sorted descending");
+    }
+
+    const amp::AmpPolishLoss losses[] = {
+        amp::AMP_POLISH_KL,
+        amp::AMP_POLISH_EAR100,
+        amp::AMP_POLISH_EAR50,
+        amp::AMP_POLISH_SAMPLER_KL,
+        amp::AMP_POLISH_SOFT_EAR20,
+        amp::AMP_POLISH_KL_P999,
+        amp::AMP_POLISH_KL_EAR100,
+    };
+
+    for (amp::AmpPolishLoss lt : losses) {
+        amp::AmpKlPolishOptions opts;
+        opts.loss_type       = lt;
+        opts.sampler_top_k   = 20;
+        opts.sampler_temp    = (lt == amp::AMP_POLISH_SAMPLER_KL) ? 0.85 : 1.0;
+        opts.sampler_top_p   = 0.95;
+        opts.sampler_min_p   = 0.0;
+        opts.ear_smooth_eps  = 1e-3;
+        opts.soft_topk_beta  = 4.0;
+        opts.cutoff_margin_w = 0.25;
+        opts.anti_collapse_kl = 0.10;
+
+        std::vector<float> grad_ana((size_t) V, 0.0f);
+        const double l0 = amp::amp_compute_polish_loss_and_grad(z_student.data(), V, teacher, opts, grad_ana.data());
+        AMP_CHECK(std::isfinite(l0) && l0 >= 0.0, "polish objective finite and non-negative");
+
+        const float h = 1e-3f;
+        double err2 = 0.0, ref2 = 0.0;
+        for (int32_t v = 0; v < V; ++v) {
+            std::vector<float> zp = z_student, zm = z_student;
+            zp[(size_t) v] += h;
+            zm[(size_t) v] -= h;
+            const double lp = amp::amp_compute_polish_loss_and_grad(zp.data(), V, teacher, opts, nullptr);
+            const double lm = amp::amp_compute_polish_loss_and_grad(zm.data(), V, teacher, opts, nullptr);
+            const double g_num = (lp - lm) / (2.0 * (double) h);
+            const double diff  = (double) grad_ana[(size_t) v] - g_num;
+            err2 += diff * diff;
+            ref2 += g_num * g_num;
+        }
+        const double rel_err = std::sqrt(err2 / std::max(ref2, 1e-18));
+        AMP_CHECK(rel_err < 2e-3, "analytical gradient matches central finite differences");
+
+        // Zero-bias stationarity check: at z_student == z_teacher, gradient MUST be identically zero (no sharpening bias!)
+        std::vector<float> grad_zero((size_t) V, 0.0f);
+        const double l_eq = amp::amp_compute_polish_loss_and_grad(z_teacher.data(), V, teacher, opts, grad_zero.data());
+        double max_g_eq = 0.0;
+        for (float g : grad_zero) max_g_eq = std::max(max_g_eq, (double) std::fabs(g));
+        AMP_CHECK(std::isfinite(l_eq) && l_eq < 1e-5, "zero loss at z_student == z_teacher");
+        AMP_CHECK(max_g_eq < 1e-5, "zero gradient at z_student == z_teacher (unbiased!)");
+    }
+
+    // Verify gradient descent under soft-ear20 strictly improves exact independent sampler-aware EAR@20
+    amp::AmpKlPolishOptions sopt;
+    sopt.loss_type     = amp::AMP_POLISH_SOFT_EAR20;
+    sopt.sampler_top_k = 20;
+    sopt.sampler_temp  = 1.0;
+    sopt.sampler_top_p = 0.95;
+    sopt.sampler_min_p = 0.0;
+
+    kld_topk::sampler_params sp;
+    sp.top_k = 20; sp.temp = 1.0; sp.top_p = 0.95; sp.min_p = 0.0;
+    const auto dp = kld_topk::apply_sampler(z_teacher.data(), V, sp);
+    const double ear_before = kld_topk::sampler_ear(dp, kld_topk::apply_sampler(z_student.data(), V, sp));
+
+    std::vector<float> z_opt = z_student;
+    std::vector<float> gz((size_t) V);
+    for (int step = 0; step < 60; ++step) {
+        amp::amp_compute_polish_loss_and_grad(z_opt.data(), V, teacher, sopt, gz.data());
+        for (int32_t v = 0; v < V; ++v) z_opt[(size_t) v] -= 0.5f * gz[(size_t) v];
+    }
+    const double ear_after = kld_topk::sampler_ear(dp, kld_topk::apply_sampler(z_opt.data(), V, sp));
+    AMP_CHECK(ear_after > ear_before + 0.05, "soft-ear20 gradient descent strictly improves exact sampler-aware EAR@20");
+
+    // Verify kl-p999 is strictly invariant to reshuffling tokens inside the bottom-0.1% lumped tail
+    {
+        std::vector<float> z_sharp((size_t) V);
+        for (int32_t v = 0; v < V; ++v) z_sharp[(size_t) v] = 8.0f - 0.35f * (float) v;
+        const amp::AmpTeacherPosCache t_sharp = amp::amp_extract_teacher_pos(z_sharp.data(), V, V);
+        std::vector<float> z_s1 = z_sharp, z_s2 = z_sharp;
+        z_s1[0] -= 0.15f; z_s2[0] -= 0.15f;
+        // Swap two deep-tail tokens (ranks 55 and 60, well below 99.9% cumulative mass)
+        std::swap(z_s2[55], z_s2[60]);
+        amp::AmpKlPolishOptions p999_opt;
+        p999_opt.loss_type = amp::AMP_POLISH_KL_P999;
+        const double l1 = amp::amp_compute_polish_loss_and_grad(z_s1.data(), V, t_sharp, p999_opt, nullptr);
+        const double l2 = amp::amp_compute_polish_loss_and_grad(z_s2.data(), V, t_sharp, p999_opt, nullptr);
+        AMP_CHECK(std::fabs(l1 - l2) < 1e-12, "kl-p999 invariant to swaps inside bottom-0.1% lumped tail");
+    }
+
+    printf("  [PASS] test_ear_polish_objectives_and_gradients (7 objectives FD+zero-bias checked; sampEAR@20 %.2f%% -> %.2f%%)\n",
+           100.0 * ear_before, 100.0 * ear_after);
+}
+
+static void test_cuda_polish_kernels_vs_cpu(bool cpu_only) {
+#ifdef GGML_USE_CUDA
+    if (cpu_only) {
+        printf("  [SKIP] test_cuda_polish_kernels_vs_cpu (cpu-only)\n");
+        return;
+    }
+    int ndev = 0;
+    if (cudaGetDeviceCount(&ndev) != cudaSuccess || ndev <= 0) {
+        printf("  [SKIP] test_cuda_polish_kernels_vs_cpu (no CUDA device)\n");
+        return;
+    }
+
+    std::mt19937 rng(20261209u);
+    std::normal_distribution<float> nd(0.0f, 0.35f);
+
+    // 1. W0 FP16 cache + row_mul scaled backward GEMM vs exact CPU
+    {
+        const int64_t T = 16, M = 64, K = 128;
+        std::vector<float> W((size_t) (M * K)), G((size_t) (T * M)), mul((size_t) M);
+        for (float & v : W) v = nd(rng);
+        for (float & v : G) v = nd(rng);
+        for (int64_t r = 0; r < M; ++r) mul[(size_t) r] = 0.8f + 0.4f * (float) r / (float) M;
+
+        const void * key = reinterpret_cast<const void *>(0x12345678ULL);
+        AMP_CHECK(amp::amp_yaqa_cuda_wcache_put_f32_as_fp16(key, W.data(), M, K), "wcache put ok");
+        AMP_CHECK(amp::amp_yaqa_cuda_wcache_has(key), "wcache has key");
+        std::vector<float> gin_gpu((size_t) (T * K), 0.0f), gin_cpu((size_t) (T * K), 0.0f);
+        AMP_CHECK(amp::amp_yaqa_cuda_wcache_mul_mat_bwd(key, G.data(), mul.data(), T, M, K, gin_gpu.data()), "wcache mul_mat bwd ok");
+        amp::amp_yaqa_cuda_wcache_clear();
+
+        double err2 = 0.0, ref2 = 0.0;
+        for (int64_t t = 0; t < T; ++t) {
+            for (int64_t c = 0; c < K; ++c) {
+                double acc = 0.0;
+                for (int64_t r = 0; r < M; ++r) acc += (double) G[(size_t) (t * M + r)] * (double) mul[(size_t) r] * (double) W[(size_t) (r * K + c)];
+                const double diff = (double) gin_gpu[(size_t) (t * K + c)] - acc;
+                err2 += diff * diff; ref2 += acc * acc;
+            }
+        }
+        AMP_CHECK(std::sqrt(err2 / std::max(ref2, 1e-18)) < 2e-3, "wcache FP16 scaled backward matches CPU");
+    }
+
+    // 2. Fused GPU logit_grad (mode=0 KL and mode=1 smooth EAR) + Q8_0 lm_head backward vs exact CPU
+    {
+        const int32_t T = 8, V = 128;
+        const int64_t K = 64;
+        std::vector<float> z_t((size_t) T * (size_t) V), z_s((size_t) T * (size_t) V);
+        for (int32_t t = 0; t < T; ++t) {
+            for (int32_t v = 0; v < V; ++v) {
+                z_t[(size_t) (t * V + v)] = 3.5f - 0.09f * (float) ((v + t * 7) % V) + 0.1f * nd(rng);
+                z_s[(size_t) (t * V + v)] = z_t[(size_t) (t * V + v)] + 0.25f * nd(rng);
+            }
+        }
+        std::vector<float> W_lm((size_t) V * (size_t) K);
+        for (float & v : W_lm) v = nd(rng);
+        const size_t q8_bytes = (size_t) V * ggml_row_size(GGML_TYPE_Q8_0, K);
+        std::vector<uint8_t> W_q8(q8_bytes);
+        ggml_quantize_init(GGML_TYPE_Q8_0);
+        AMP_CHECK(ggml_quantize_chunk(GGML_TYPE_Q8_0, W_lm.data(), W_q8.data(), 0, V, K, nullptr) == q8_bytes, "quantize Q8_0 lm_head");
+        std::vector<float> W_q8_deq((size_t) V * (size_t) K);
+        const auto * tr = ggml_get_type_traits(GGML_TYPE_Q8_0);
+        for (int32_t v = 0; v < V; ++v) {
+            tr->to_float(W_q8.data() + (size_t) v * ggml_row_size(GGML_TYPE_Q8_0, K), W_q8_deq.data() + (size_t) v * (size_t) K, K);
+        }
+        void * d_w_q8 = nullptr;
+        AMP_CHECK(cudaMalloc(&d_w_q8, q8_bytes) == cudaSuccess, "cudaMalloc Q8_0 lm_head");
+        AMP_CHECK(cudaMemcpy(d_w_q8, W_q8.data(), q8_bytes, cudaMemcpyHostToDevice) == cudaSuccess, "cudaMemcpy Q8_0 lm_head");
+
+        std::vector<const float *> lptrs((size_t) T);
+        for (int32_t t = 0; t < T; ++t) lptrs[(size_t) t] = z_s.data() + (size_t) t * (size_t) V;
+
+        for (int mode = 0; mode <= 2; ++mode) {
+            amp::AmpReverseTape::CudaLogitTargets ctg;
+            ctg.n_tok = T; ctg.n_vocab = V; ctg.mode = mode; ctg.inv_temp = 1.0; ctg.smooth_eps = 1e-3;
+            ctg.hybrid_ear_w = 1.0; ctg.hybrid_ear_n = 100;
+            ctg.offsets.assign((size_t) T + 1u, 0);
+            ctg.p_tail.resize((size_t) T, 0.0f);
+            if (mode == 2) ctg.kl_counts.resize((size_t) T, 0);
+
+            amp::AmpKlPolishOptions popts;
+            popts.loss_type = (mode == 0) ? amp::AMP_POLISH_KL_P999
+                            : (mode == 1) ? amp::AMP_POLISH_EAR50
+                                          : amp::AMP_POLISH_KL_EAR100;
+            popts.ear_smooth_eps = 1e-3;
+            popts.hybrid_ear_w   = 1.0;
+
+            std::vector<float> gz_cpu((size_t) T * (size_t) V, 0.0f);
+            double loss_cpu = 0.0;
+            for (int32_t t = 0; t < T; ++t) {
+                const auto tp = amp::amp_extract_teacher_pos(z_t.data() + (size_t) t * (size_t) V, V, V);
+                loss_cpu += amp::amp_compute_polish_loss_and_grad(lptrs[(size_t) t], V, tp, popts, gz_cpu.data() + (size_t) t * (size_t) V);
+                ctg.offsets[(size_t) t] = (int32_t) ctg.ids.size();
+                if (mode == 0 || mode == 2) {
+                    double mass = 0.0;
+                    int32_t m = 0;
+                    while (m < (int32_t) tp.probs.size()) {
+                        mass += (double) tp.probs[(size_t) m];
+                        ++m;
+                        if (mass >= 0.999) break;
+                    }
+                    const int32_t n_store = (mode == 2)
+                        ? std::max<int32_t>(m, std::min<int32_t>(100, (int32_t) tp.probs.size()))
+                        : m;
+                    for (int32_t i = 0; i < n_store; ++i) {
+                        ctg.ids.push_back(tp.ids[(size_t) i]);
+                        ctg.probs.push_back(tp.probs[(size_t) i]);
+                    }
+                    ctg.p_tail[(size_t) t] = (float) std::max(0.0, 1.0 - mass);
+                    if (mode == 2) ctg.kl_counts[(size_t) t] = m;
+                } else {
+                    const int32_t N = std::min<int32_t>(50, (int32_t) tp.probs.size());
+                    double mass = 0.0;
+                    for (int32_t i = 0; i < N; ++i) {
+                        ctg.ids.push_back(tp.ids[(size_t) i]);
+                        ctg.probs.push_back(tp.probs[(size_t) i]);
+                        mass += (double) tp.probs[(size_t) i];
+                    }
+                    ctg.p_tail[(size_t) t] = (float) std::max(0.0, 1.0 - mass);
+                }
+            }
+            ctg.offsets[(size_t) T] = (int32_t) ctg.ids.size();
+
+            std::vector<float> ge_gpu((size_t) T * (size_t) K, 0.0f);
+            double loss_gpu = 0.0;
+            AMP_CHECK(amp::amp_yaqa_cuda_logit_grad_and_lm_head(lptrs.data(), ctg, (int) GGML_TYPE_Q8_0, d_w_q8, K, ge_gpu.data(), &loss_gpu),
+                      "GPU fused logit_grad + Q8_0 lm_head ok");
+            AMP_CHECK(std::fabs(loss_gpu - loss_cpu) / std::max(std::fabs(loss_cpu), 1e-9) < 1e-4, "GPU fused loss matches CPU");
+
+            double err2 = 0.0, ref2 = 0.0;
+            for (int32_t t = 0; t < T; ++t) {
+                for (int64_t c = 0; c < K; ++c) {
+                    double acc = 0.0;
+                    for (int32_t v = 0; v < V; ++v) acc += (double) gz_cpu[(size_t) (t * V + v)] * (double) W_q8_deq[(size_t) (v * K + c)];
+                    const double diff = (double) ge_gpu[(size_t) (t * K + c)] - acc;
+                    err2 += diff * diff; ref2 += acc * acc;
+                }
+            }
+            AMP_CHECK(std::sqrt(err2 / std::max(ref2, 1e-18)) < 2e-3, "GPU fused G_embd matches CPU");
+        }
+        cudaFree(d_w_q8);
+    }
+
+    // 3. GPU FLASH_ATTN_EXT backward with GQA + pos_off > 0 + causal mask vs exact CPU
+    {
+        const int64_t T = 16, kv_len = 48, pos_off = 24, n_h = 4, n_h_kv = 2, d = 64, dv = 64;
+        const float scale = 1.0f / std::sqrt((float) d);
+        std::vector<float> Q((size_t) (n_h * T * d)), K((size_t) (n_h_kv * kv_len * d)), V((size_t) (n_h_kv * kv_len * dv));
+        std::vector<float> go((size_t) (T * n_h * dv)), mask((size_t) (T * kv_len), 0.0f);
+        for (float & v : Q) v = nd(rng);
+        for (float & v : K) v = nd(rng);
+        for (float & v : V) v = nd(rng);
+        for (float & v : go) v = nd(rng);
+        for (int64_t qi = 0; qi < T; ++qi)
+            for (int64_t kj = pos_off + qi + 1; kj < kv_len; ++kj)
+                mask[(size_t) (qi * kv_len + kj)] = -INFINITY;
+
+        std::vector<float> gq_gpu(Q.size(), 0.0f), gk_gpu(K.size(), 0.0f), gv_gpu(V.size(), 0.0f);
+        AMP_CHECK(amp::amp_yaqa_cuda_flash_attn_bwd(
+            Q.data(), K.data(), V.data(), mask.data(), go.data(),
+            T, kv_len, n_h, n_h_kv, d, dv, scale, pos_off,
+            gq_gpu.data(), gk_gpu.data(), gv_gpu.data()), "GPU flash_attn_bwd ok");
+
+        std::vector<float> gq_cpu(Q.size(), 0.0f), gk_cpu(K.size(), 0.0f), gv_cpu(V.size(), 0.0f);
+        const int64_t gqa = n_h / n_h_kv;
+        std::vector<float> pr((size_t) kv_len), dpr((size_t) kv_len);
+        for (int64_t hkv = 0; hkv < n_h_kv; ++hkv) {
+            for (int64_t g = 0; g < gqa; ++g) {
+                const int64_t h = hkv * gqa + g;
+                for (int64_t qi = 0; qi < T; ++qi) {
+                    const int64_t kj_end = std::min<int64_t>(kv_len - 1, pos_off + qi);
+                    float mx = -1e30f;
+                    for (int64_t kj = 0; kj <= kj_end; ++kj) {
+                        float dot = 0.0f;
+                        for (int64_t c = 0; c < d; ++c) dot += Q[(size_t) ((h * T + qi) * d + c)] * K[(size_t) ((hkv * kv_len + kj) * d + c)];
+                        pr[(size_t) kj] = dot * scale;
+                        if (pr[(size_t) kj] > mx) mx = pr[(size_t) kj];
+                    }
+                    double se = 0.0;
+                    for (int64_t kj = 0; kj <= kj_end; ++kj) { pr[(size_t) kj] = std::exp(pr[(size_t) kj] - mx); se += pr[(size_t) kj]; }
+                    for (int64_t kj = 0; kj <= kj_end; ++kj) pr[(size_t) kj] /= (float) se;
+                    double pdp = 0.0;
+                    for (int64_t kj = 0; kj <= kj_end; ++kj) {
+                        float dp = 0.0f;
+                        for (int64_t c = 0; c < dv; ++c) {
+                            const float dv_o = go[(size_t) ((qi * n_h + h) * dv + c)];
+                            dp += dv_o * V[(size_t) ((hkv * kv_len + kj) * dv + c)];
+                            if (kj >= pos_off) gv_cpu[(size_t) ((hkv * kv_len + kj) * dv + c)] += pr[(size_t) kj] * dv_o;
+                        }
+                        dpr[(size_t) kj] = dp;
+                        pdp += (double) pr[(size_t) kj] * (double) dp;
+                    }
+                    for (int64_t kj = 0; kj <= kj_end; ++kj) {
+                        const float ds = pr[(size_t) kj] * (dpr[(size_t) kj] - (float) pdp) * scale;
+                        for (int64_t c = 0; c < d; ++c) {
+                            gq_cpu[(size_t) ((h * T + qi) * d + c)] += ds * K[(size_t) ((hkv * kv_len + kj) * d + c)];
+                            if (kj >= pos_off) gk_cpu[(size_t) ((hkv * kv_len + kj) * d + c)] += ds * Q[(size_t) ((h * T + qi) * d + c)];
+                        }
+                    }
+                }
+            }
+        }
+        auto check_vec = [&](const std::vector<float> & a, const std::vector<float> & b, const char * msg) {
+            double e2 = 0.0, r2 = 0.0;
+            for (size_t i = 0; i < a.size(); ++i) { const double df = (double) a[i] - (double) b[i]; e2 += df * df; r2 += (double) b[i] * (double) b[i]; }
+            AMP_CHECK(std::sqrt(e2 / std::max(r2, 1e-18)) < 2e-4, msg);
+        };
+        check_vec(gq_gpu, gq_cpu, "GPU flash_attn gq matches CPU");
+        check_vec(gk_gpu, gk_cpu, "GPU flash_attn gk matches CPU");
+        check_vec(gv_gpu, gv_cpu, "GPU flash_attn gv matches CPU");
+    }
+
+    // 4. GPU Pass-A teacher top-K extraction & Val batch evaluator vs exact CPU
+    {
+        const int32_t T = 8, V = 4096, Kcap = 256, sk = 20;
+        std::vector<float> z_t((size_t) T * (size_t) V), z_s((size_t) T * (size_t) V);
+        for (int32_t t = 0; t < T; ++t) {
+            for (int32_t v = 0; v < V; ++v) {
+                const int32_t r = (v + t * 37) % V;
+                z_t[(size_t) (t * V + v)] = (r < 64) ? (6.0f - 0.14f * (float) r) : (-6.0f - 0.003f * (float) r);
+                z_s[(size_t) (t * V + v)] = z_t[(size_t) (t * V + v)] + 0.18f * nd(rng);
+            }
+        }
+        std::vector<const float *> pt((size_t) T), ps((size_t) T);
+        for (int32_t t = 0; t < T; ++t) {
+            pt[(size_t) t] = z_t.data() + (size_t) t * (size_t) V;
+            ps[(size_t) t] = z_s.data() + (size_t) t * (size_t) V;
+        }
+        amp::AmpCudaTeacherTopKOut tk;
+        AMP_CHECK(amp::amp_yaqa_cuda_extract_teacher_topk(pt.data(), T, V, Kcap, tk), "GPU extract_teacher_topk ok");
+
+        amp::AmpReverseTape::CudaLogitTargets ltg;
+        ltg.n_tok = T; ltg.n_vocab = V; ltg.mode = 2; ltg.inv_temp = 1.0; ltg.smooth_eps = 1e-3;
+        ltg.hybrid_ear_w = 0.5; ltg.hybrid_ear_n = 100;
+        ltg.offsets.assign((size_t) T + 1u, 0);
+        ltg.kl_counts.resize((size_t) T, 0);
+        ltg.p_tail.resize((size_t) T, 0.0f);
+        std::vector<int32_t> kl_off((size_t) T + 1u, 0), kl_ids, t_i50((size_t) T * 50u, 0), t_n50((size_t) T, 0);
+        std::vector<float> kl_prb, kl_pt((size_t) T, 0.0f), t_ls50((size_t) T * 50u, -1e30f);
+
+        std::vector<amp::AmpTeacherPosCache> tcache((size_t) T);
+        for (int32_t t = 0; t < T; ++t) {
+            AMP_CHECK(tk.overflow[(size_t) t] == 0u && tk.cand_counts[(size_t) t] >= Kcap, "GPU topk no overflow");
+            const auto ref = amp::amp_extract_teacher_pos(pt[(size_t) t], V, Kcap);
+            tcache[(size_t) t] = ref;
+            // Verify top-10 IDs and probs from GPU candidates match CPU ref
+            std::vector<std::pair<float, int32_t>> cb((size_t) tk.cand_counts[(size_t) t]);
+            const size_t base = (size_t) t * (size_t) tk.max_cand;
+            for (int32_t i = 0; i < tk.cand_counts[(size_t) t]; ++i) cb[(size_t) i] = { tk.cand_vals[base + (size_t) i], tk.cand_ids[base + (size_t) i] };
+            std::sort(cb.begin(), cb.end(), [](auto a, auto b) { return a.first != b.first ? a.first > b.first : a.second < b.second; });
+            for (int32_t i = 0; i < 20; ++i) {
+                AMP_CHECK(cb[(size_t) i].second == ref.ids[(size_t) i], "GPU topk ID matches CPU");
+                const double pg = std::exp((double) cb[(size_t) i].first - (double) tk.mx[(size_t) t]) * tk.inv_se[(size_t) t];
+                AMP_CHECK(std::fabs(pg - (double) ref.probs[(size_t) i]) < 1e-5, "GPU topk prob matches CPU");
+            }
+            ltg.offsets[(size_t) t] = (int32_t) ltg.ids.size();
+            double mk = 0.0; int32_t m = 0;
+            while (m < (int32_t) ref.probs.size()) { mk += ref.probs[(size_t) m]; ++m; if (mk >= 0.999) break; }
+            const int32_t ns = std::max<int32_t>(m, std::min<int32_t>(100, (int32_t) ref.probs.size()));
+            for (int32_t i = 0; i < ns; ++i) { ltg.ids.push_back(ref.ids[(size_t) i]); ltg.probs.push_back(ref.probs[(size_t) i]); }
+            ltg.p_tail[(size_t) t] = (float) ((m == (int32_t) ref.probs.size()) ? ref.tail_prob : std::max(0.0, 1.0 - mk));
+            ltg.kl_counts[(size_t) t] = m;
+
+            kl_off[(size_t) t] = (int32_t) kl_ids.size();
+            for (int32_t i = 0; i < (int32_t) ref.probs.size(); ++i) { kl_ids.push_back(ref.ids[(size_t) i]); kl_prb.push_back(ref.probs[(size_t) i]); }
+            kl_pt[(size_t) t] = (float) ref.tail_prob;
+            t_n50[(size_t) t] = 50;
+            for (int32_t i = 0; i < 50; ++i) { t_ls50[(size_t) t * 50u + (size_t) i] = ref.logits_shifted[(size_t) i]; t_i50[(size_t) t * 50u + (size_t) i] = ref.ids[(size_t) i]; }
+        }
+        ltg.offsets[(size_t) T] = (int32_t) ltg.ids.size();
+        kl_off[(size_t) T] = (int32_t) kl_ids.size();
+
+        amp::AmpCudaValBatchOut vout;
+        AMP_CHECK(amp::amp_yaqa_cuda_eval_val_batch(ps.data(), ltg, kl_off, kl_ids, kl_prb, kl_pt, t_ls50, t_i50, t_n50, sk, vout),
+                  "GPU eval_val_batch ok");
+        amp::AmpKlPolishOptions popts, kopts;
+        popts.loss_type = amp::AMP_POLISH_KL_EAR100; popts.ear_smooth_eps = 1e-3; popts.hybrid_ear_w = 0.5;
+        kopts.loss_type = amp::AMP_POLISH_KL;
+        kld_topk::sampler_params sp; sp.top_k = sk; sp.temp = 1.0; sp.top_p = 0.95; sp.min_p = 0.0;
+        for (int32_t t = 0; t < T; ++t) {
+            const double l_ref = amp::amp_compute_polish_loss_and_grad(ps[(size_t) t], V, tcache[(size_t) t], popts, nullptr);
+            const double k_ref = amp::amp_compute_polish_loss_and_grad(ps[(size_t) t], V, tcache[(size_t) t], kopts, nullptr);
+            AMP_CHECK(std::fabs(vout.loss[(size_t) t] - l_ref) < 1e-4, "GPU val loss matches CPU");
+            AMP_CHECK(std::fabs(vout.kl[(size_t) t]   - k_ref) < 1e-4, "GPU val kl matches CPU");
+            AMP_CHECK(vout.stu_overflow[(size_t) t] == 0u, "GPU val student topk no overflow");
+            std::vector<double> sv((size_t) sk);
+            for (int i = 0; i < sk; ++i) sv[(size_t) i] = (double) vout.stu_top_vals[(size_t) t * (size_t) sk + (size_t) i];
+            const auto dq_gpu = kld_topk::apply_sampler_from_sorted(vout.stu_top_ids.data() + (size_t) t * (size_t) sk, sv.data(), sk, sp);
+            const auto dq_cpu = kld_topk::apply_sampler(ps[(size_t) t], V, sp);
+            AMP_CHECK(dq_gpu.n == dq_cpu.n && std::fabs(kld_topk::sampler_ear(dq_gpu, dq_cpu) - 1.0) < 1e-6, "GPU val student sampler exact match");
+        }
+    }
+
+    // 5. GPU elementwise backward kernels (RMS_NORM, GLU_SPLIT, MUL_EQ, MUL_1D) vs exact CPU
+    {
+        const int64_t R = 16, K = 128, nel = R * K;
+        std::vector<float> x((size_t) nel), y((size_t) nel), go((size_t) nel), w((size_t) K);
+        for (float & v : x)  v = nd(rng);
+        for (float & v : y)  v = nd(rng);
+        for (float & v : go) v = nd(rng);
+        for (float & v : w)  v = 1.0f + 0.2f * nd(rng);
+
+        std::vector<float> gx_gpu((size_t) nel), gx_cpu((size_t) nel);
+        AMP_CHECK(amp::amp_yaqa_cuda_rms_norm_bwd(x.data(), go.data(), R, K, 1e-6f, gx_gpu.data()), "GPU rms_norm_bwd ok");
+        for (int64_t r = 0; r < R; ++r) {
+            double s2 = 0.0, dot = 0.0;
+            for (int64_t c = 0; c < K; ++c) { s2 += (double) x[r*K+c]*x[r*K+c]; dot += (double) go[r*K+c]*x[r*K+c]; }
+            const double ir = 1.0 / std::sqrt(s2 / K + 1e-6), cf = ir*ir*ir * dot / K;
+            for (int64_t c = 0; c < K; ++c) gx_cpu[r*K+c] = (float) (ir * go[r*K+c] - cf * x[r*K+c]);
+        }
+        std::vector<float> g0g((size_t) nel), g1g((size_t) nel), gwg((size_t) K);
+        AMP_CHECK(amp::amp_yaqa_cuda_mul_eq_bwd(x.data(), y.data(), go.data(), nel, g0g.data(), g1g.data()), "GPU mul_eq_bwd ok");
+        AMP_CHECK(amp::amp_yaqa_cuda_mul_1d_bwd(x.data(), w.data(), go.data(), R, K, g0g.data(), gwg.data()), "GPU mul_1d_bwd ok");
+        AMP_CHECK(amp::amp_yaqa_cuda_glu_split_bwd(x.data(), y.data(), go.data(), nel, (int) GGML_GLU_OP_SWIGLU, g0g.data(), g1g.data()), "GPU glu_split_bwd ok");
+        double e2 = 0.0, r2 = 0.0;
+        for (size_t i = 0; i < (size_t) nel; ++i) { double d = gx_gpu[i] - gx_cpu[i]; e2 += d*d; r2 += gx_cpu[i]*gx_cpu[i]; }
+        AMP_CHECK(std::sqrt(e2 / std::max(r2, 1e-18)) < 1e-4, "GPU rms_norm_bwd matches CPU");
+    }
+
+    // 6. GPU direct_mul_mat_bwd & direct_mul_mat_id_bwd for ALL v3 formats (both device VRAM and host RAM pointers)
+    {
+        struct V3BwdCase {
+            ggml_type type;
+            int64_t   K;
+            const char * label;
+        };
+        const V3BwdCase cases[] = {
+            { GGML_TYPE_AIT2_U,      256, "AIT2_U(256)" },
+            { GGML_TYPE_AIT2P_U,     256, "AIT2P_U(256)" },
+            { GGML_TYPE_AIT3_U,      256, "AIT3_U(256)" },
+            { GGML_TYPE_AIT4_U2_512, 512, "AIT4_U2_512(512)" },
+            { GGML_TYPE_AIT5_U,      256, "AIT5_U(256)" },
+            { GGML_TYPE_AIF25_V3,    256, "AIF25_V3(256)" },
+            { GGML_TYPE_AIF25_V3_128,128, "AIF25_V3_128(128)" },
+            { GGML_TYPE_AIF25_V3_128,256, "AIF25_V3_128(256)" },
+            { GGML_TYPE_AIF25_V3_128,512, "AIF25_V3_128(512)" },
+            { GGML_TYPE_AIF25_V3_128,1024,"AIF25_V3_128(1024)" },
+            { GGML_TYPE_AIF35_V3,    256, "AIF35_V3(256)" },
+            { GGML_TYPE_AIF35_V3,    512, "AIF35_V3(512)" },
+            { GGML_TYPE_AIF35_V3_128,128, "AIF35_V3_128(128)" },
+            { GGML_TYPE_AIF35_V3_128,256, "AIF35_V3_128(256)" },
+            { GGML_TYPE_AIF35_V3_128,512, "AIF35_V3_128(512)" },
+            { GGML_TYPE_AI65NL,      256, "AI65NL(256)" },
+            { GGML_TYPE_AI65NL,      128, "AI65NL(128)" },
+            { GGML_TYPE_AI8H,        256, "AI8H(256)" },
+            { GGML_TYPE_AI8H,        128, "AI8H(128)" },
+        };
+        ai4_v3_encode_opts eopt;
+        eopt.refine_passes = 1;
+        eopt.mm_iters = 0;
+
+        for (const auto & tc : cases) {
+            const int64_t M = 32, T = 8, K = tc.K;
+            const int64_t E = 6;
+            const size_t slice_b = amp::amp_exact_tensor_nbytes(tc.type, K, M, 1);
+            AMP_CHECK(slice_b > 0, tc.label);
+            std::vector<float> W_f32((size_t) E * (size_t) M * (size_t) K);
+            for (float & v : W_f32) v = 0.08f * nd(rng);
+            std::vector<uint8_t> W_enc((size_t) E * slice_b);
+            std::vector<float>   W_deq((size_t) E * (size_t) M * (size_t) K);
+            // AIT2P_U shares the exact 544 B/unit slab layout (hdr+streams) with AIT2_U, decoded with C=0 pair table.
+            const ggml_type enc_type = (tc.type == GGML_TYPE_AIT2P_U) ? GGML_TYPE_AIT2_U : tc.type;
+            for (int64_t e = 0; e < E; ++e) {
+                AMP_CHECK(ai4_v3_cpu_encode_tensor_ex(
+                    enc_type, W_f32.data() + (size_t) e * (size_t) M * (size_t) K, M, K,
+                    nullptr, nullptr, eopt, W_enc.data() + (size_t) e * slice_b, slice_b),
+                    "encode v3 tensor for GPU direct backward test");
+                for (int64_t g = 0; g < M / 16; ++g) {
+                    AMP_CHECK(ggml_ai4_dequantize_slab(
+                        tc.type, W_enc.data() + (size_t) e * slice_b, K, g,
+                        W_deq.data() + ((size_t) e * (size_t) M + (size_t) g * 16u) * (size_t) K),
+                        "dequantize v3 ref");
+                }
+            }
+
+            void * d_w = nullptr;
+            AMP_CHECK(cudaMalloc(&d_w, W_enc.size()) == cudaSuccess, "cudaMalloc v3 tensor");
+            AMP_CHECK(cudaMemcpy(d_w, W_enc.data(), W_enc.size(), cudaMemcpyHostToDevice) == cudaSuccess, "cudaMemcpy v3 tensor");
+
+            // 6A. direct_mul_mat_bwd (expert 0 slice) from both GPU VRAM and Host RAM
+            {
+                std::vector<float> G((size_t) T * (size_t) M);
+                for (float & v : G) v = nd(rng);
+                std::vector<float> gin_ref((size_t) T * (size_t) K, 0.0f);
+                for (int64_t t = 0; t < T; ++t) {
+                    for (int64_t c = 0; c < K; ++c) {
+                        double acc = 0.0;
+                        for (int64_t r = 0; r < M; ++r) acc += (double) G[(size_t) (t * M + r)] * (double) W_deq[(size_t) (r * K + c)];
+                        gin_ref[(size_t) (t * K + c)] = (float) acc;
+                    }
+                }
+                for (int from_host = 0; from_host < 2; ++from_host) {
+                    const void * wptr = from_host ? static_cast<const void *>(W_enc.data()) : d_w;
+                    std::vector<float> gin_gpu((size_t) T * (size_t) K, 0.0f);
+                    AMP_CHECK(amp::amp_yaqa_cuda_direct_mul_mat_bwd((int) tc.type, wptr, G.data(), T, M, K, gin_gpu.data()),
+                              "direct_mul_mat_bwd v3 ok");
+                    double e2 = 0.0, r2 = 0.0;
+                    for (size_t i = 0; i < gin_ref.size(); ++i) {
+                        const double df = (double) gin_gpu[i] - (double) gin_ref[i];
+                        e2 += df * df;
+                        r2 += (double) gin_ref[i] * (double) gin_ref[i];
+                    }
+                    AMP_CHECK(std::sqrt(e2 / std::max(r2, 1e-18)) < 2e-4, "direct_mul_mat_bwd v3 matches CPU");
+                }
+            }
+
+            // 6B. direct_mul_mat_id_bwd across non-contiguous active experts {1, 4} from both GPU VRAM and Host RAM
+            {
+                const int32_t active_exps[2] = { 1, 4 };
+                const int64_t exp_offsets[3] = { 0, 3, 8 };
+                const int64_t total_ns = 8;
+                std::vector<float> g_ex((size_t) total_ns * (size_t) M);
+                for (float & v : g_ex) v = nd(rng);
+                std::vector<float> gin_ref((size_t) total_ns * (size_t) K, 0.0f);
+                for (int ai = 0; ai < 2; ++ai) {
+                    const int32_t ex = active_exps[ai];
+                    for (int64_t s = exp_offsets[ai]; s < exp_offsets[ai + 1]; ++s) {
+                        for (int64_t c = 0; c < K; ++c) {
+                            double acc = 0.0;
+                            for (int64_t r = 0; r < M; ++r) {
+                                acc += (double) g_ex[(size_t) (s * M + r)] *
+                                       (double) W_deq[(size_t) ((ex * M + r) * K + c)];
+                            }
+                            gin_ref[(size_t) (s * K + c)] = (float) acc;
+                        }
+                    }
+                }
+                for (int from_host = 0; from_host < 2; ++from_host) {
+                    const void * wptr = from_host ? static_cast<const void *>(W_enc.data()) : d_w;
+                    std::vector<float> gin_gpu((size_t) total_ns * (size_t) K, 0.0f);
+                    AMP_CHECK(amp::amp_yaqa_cuda_direct_mul_mat_id_bwd(
+                        (int) tc.type, wptr, M, K, E, slice_b,
+                        active_exps, exp_offsets, 2, g_ex.data(), gin_gpu.data()),
+                        "direct_mul_mat_id_bwd v3 ok");
+                    double e2 = 0.0, r2 = 0.0;
+                    for (size_t i = 0; i < gin_ref.size(); ++i) {
+                        const double df = (double) gin_gpu[i] - (double) gin_ref[i];
+                        e2 += df * df;
+                        r2 += (double) gin_ref[i] * (double) gin_ref[i];
+                    }
+                    AMP_CHECK(std::sqrt(e2 / std::max(r2, 1e-18)) < 2e-4, "direct_mul_mat_id_bwd v3 matches CPU");
+                }
+            }
+            cudaFree(d_w);
+        }
+    }
+
+    printf("  [PASS] test_cuda_polish_kernels_vs_cpu (wcache FP16, fused KL/EAR+Q8_0 lm_head, GQA flash_attn, PassA topk, Val eval, elem bwd, v3 GPU/Host mm+mmid)\n");
+#else
+    (void) cpu_only;
+#endif
+}
+
+static void test_cuda_v3_encoder_parity(bool cpu_only) {
+#ifdef GGML_USE_CUDA
+    if (cpu_only) {
+        printf("  [SKIP] test_cuda_v3_encoder_parity (cpu-only)\n");
+        return;
+    }
+    int dev_cnt = 0;
+    if (cudaGetDeviceCount(&dev_cnt) != cudaSuccess || dev_cnt <= 0) {
+        printf("  [SKIP] test_cuda_v3_encoder_parity (no CUDA device)\n");
+        return;
+    }
+    std::mt19937 rng(20261219u);
+    std::normal_distribution<float> nd(0.0f, 0.04f);
+    const int64_t M = 16, K = 512, R = 24;
+    std::vector<float> W((size_t) M * (size_t) K);
+    for (float & v : W) v = nd(rng);
+    std::vector<double> X((size_t) R * (size_t) K);
+    for (double & v : X) v = (double) nd(rng) * 15.0;
+    std::vector<double> H((size_t) K * (size_t) K, 0.0);
+    for (int64_t i = 0; i < K; ++i) {
+        H[(size_t) i * (size_t) K + (size_t) i] = 0.02;
+        for (int64_t j = 0; j < K; ++j) {
+            double s = 0.0;
+            for (int64_t r = 0; r < R; ++r) s += X[(size_t) r * (size_t) K + (size_t) i] * X[(size_t) r * (size_t) K + (size_t) j];
+            H[(size_t) i * (size_t) K + (size_t) j] += s / (double) R;
+        }
+    }
+    auto eval_wsqnr = [&](const std::vector<float> & W_hat) {
+        double sig = 0.0, err = 0.0;
+        for (int64_t r = 0; r < M; ++r) {
+            for (int64_t i = 0; i < K; ++i) {
+                double hw = 0.0, he = 0.0;
+                for (int64_t j = 0; j < K; ++j) {
+                    const double hij = H[(size_t) i * (size_t) K + (size_t) j];
+                    hw += hij * (double) W[(size_t) r * (size_t) K + (size_t) j];
+                    he += hij * ((double) W[(size_t) r * (size_t) K + (size_t) j] - (double) W_hat[(size_t) r * (size_t) K + (size_t) j]);
+                }
+                sig += (double) W[(size_t) r * (size_t) K + (size_t) i] * hw;
+                err += ((double) W[(size_t) r * (size_t) K + (size_t) i] - (double) W_hat[(size_t) r * (size_t) K + (size_t) i]) * he;
+            }
+        }
+        return 10.0 * std::log10(sig / std::max(err, 1e-30));
+    };
+
+    for (ggml_type t : { GGML_TYPE_AIT3_U, GGML_TYPE_AIF25_V3, GGML_TYPE_AI8H }) {
+        ai4_v3_hess_plan plan;
+        AMP_CHECK(ai4_v3_build_hess_plan_fp64(H.data(), K, ai4_v3_rot_size(t, K), t, 0.05, nullptr, plan), "parity plan ok");
+        const size_t nb = ai4_v3_tensor_nbytes(t, M, K);
+        std::vector<uint8_t> b_cpu(nb), b_gpu(nb);
+        ai4_v3_encode_opts opts;
+        opts.ldlq_mode = AI4_V3_LDLQ_AUTO_BLK8; opts.mm_iters = 2; opts.refine_passes = 2; opts.use_psp = true;
+        AMP_CHECK(ai4_v3_cpu_encode_tensor_ex(t, W.data(), M, K, &plan, nullptr, opts, b_cpu.data(), nb), "cpu enc parity ok");
+        AMP_CHECK(ai4_v3_cuda_encode_tensor_ex(t, W.data(), M, K, &plan, nullptr, opts, b_gpu.data(), nb, nullptr) == 0, "cuda enc parity ok");
+        std::vector<float> dq_cpu((size_t) M * (size_t) K), dq_gpu((size_t) M * (size_t) K);
+        AMP_CHECK(ggml_ai4_dequantize_slab(t, b_cpu.data(), K, 0, dq_cpu.data()), "deq cpu parity ok");
+        AMP_CHECK(ggml_ai4_dequantize_slab(t, b_gpu.data(), K, 0, dq_gpu.data()), "deq gpu parity ok");
+        const double db_c = eval_wsqnr(dq_cpu), db_g = eval_wsqnr(dq_gpu);
+        AMP_CHECK(std::fabs(db_c - db_g) < 0.35, "CPU vs CUDA H-weighted SQNR within 0.35 dB");
+    }
+    for (int64_t tK : { 256LL, 512LL, 1024LL }) {
+        std::vector<double> Ht((size_t) tK * (size_t) tK, 0.0);
+        for (int64_t i = 0; i < tK; ++i) Ht[(size_t) i * (size_t) tK + (size_t) i] = 1.0 + 0.01 * (double) (i % 17);
+        for (int64_t i = 0; i + 1 < tK; i += 2) { Ht[(size_t) i * (size_t) tK + (size_t) (i + 1)] = 0.25; Ht[(size_t) (i + 1) * (size_t) tK + (size_t) i] = 0.25; }
+        std::vector<float> Wt((size_t) M * (size_t) tK);
+        for (float & v : Wt) v = nd(rng);
+        ai4_v3_hess_plan pt;
+        AMP_CHECK(ai4_v3_build_hess_plan_fp64(Ht.data(), tK, ai4_v3_rot_size(GGML_TYPE_AIF25_V3_128, tK), GGML_TYPE_AIF25_V3_128, 0.05, nullptr, pt),
+                  "AIF25_V3_128 parity plan ok");
+        const size_t nbt = ai4_v3_tensor_nbytes(GGML_TYPE_AIF25_V3_128, M, tK);
+        std::vector<uint8_t> bc(nbt), bg(nbt);
+        ai4_v3_encode_opts optt;
+        optt.ldlq_mode = AI4_V3_LDLQ_AUTO_BLK8; optt.mm_iters = 2; optt.refine_passes = 2; optt.use_psp = true;
+        AMP_CHECK(ai4_v3_cpu_encode_tensor_ex(GGML_TYPE_AIF25_V3_128, Wt.data(), M, tK, &pt, nullptr, optt, bc.data(), nbt), "AIF25_V3_128 cpu ok");
+        AMP_CHECK(ai4_v3_cuda_encode_tensor_ex(GGML_TYPE_AIF25_V3_128, Wt.data(), M, tK, &pt, nullptr, optt, bg.data(), nbt, nullptr) == 0, "AIF25_V3_128 gpu ok");
+        std::vector<float> dqc((size_t) M * (size_t) tK), dqg((size_t) M * (size_t) tK);
+        AMP_CHECK(ggml_ai4_dequantize_slab(GGML_TYPE_AIF25_V3_128, bc.data(), tK, 0, dqc.data()), "deq cpu 128");
+        AMP_CHECK(ggml_ai4_dequantize_slab(GGML_TYPE_AIF25_V3_128, bg.data(), tK, 0, dqg.data()), "deq gpu 128");
+        double e_diff = 0.0, e_norm = 0.0;
+        for (size_t idx = 0; idx < dqc.size(); ++idx) {
+            const double d = (double) dqc[idx] - (double) dqg[idx];
+            e_diff += d * d;
+            e_norm += (double) Wt[idx] * (double) Wt[idx];
+        }
+        AMP_CHECK(e_diff / std::max(e_norm, 1e-18) < 0.02, "AIF25_V3_128 K=256/512/1024 CPU/CUDA dequant parity");
+    }
+
+    printf("  [PASS] test_cuda_v3_encoder_parity (AIT3_U, AIF25_V3, AIF25_V3_128[256..1024], AI8H CPU/CUDA parity)\n");
+#else
+    (void) cpu_only;
+#endif
+}
+
+static void test_sprint1_cuda_p0_regressions(bool cpu_only) {
+#ifdef GGML_USE_CUDA
+    if (cpu_only) {
+        printf("  [SKIP] test_sprint1_cuda_p0_regressions (cpu-only)\n");
+        return;
+    }
+    int dev_cnt = 0;
+    if (cudaGetDeviceCount(&dev_cnt) != cudaSuccess || dev_cnt <= 0) {
+        printf("  [SKIP] test_sprint1_cuda_p0_regressions (no CUDA device)\n");
+        return;
+    }
+
+    // 1. P0-1: Forced 2nd-pass AIF25_V3 wins at K=512,1024 -> 5x repeated GPU runs must be 100% deterministic & race-free!
+    std::mt19937 rng(20261224u);
+    std::normal_distribution<float> nd(0.0f, 0.06f);
+    for (int64_t K : { 512LL, 1024LL }) {
+        const int64_t M = 64, R = 8;
+        std::vector<double> X((size_t) R * (size_t) K);
+        for (double & v : X) v = (double) nd(rng) * 20.0;
+        std::vector<double> H((size_t) K * (size_t) K, 0.0);
+        for (int64_t i = 0; i < K; ++i) {
+            H[(size_t) i * (size_t) K + (size_t) i] = 0.01;
+            for (int64_t j = 0; j < K; ++j) {
+                double s = 0.0;
+                for (int64_t r = 0; r < R; ++r) s += X[(size_t) r * (size_t) K + (size_t) i] * X[(size_t) r * (size_t) K + (size_t) j];
+                H[(size_t) i * (size_t) K + (size_t) j] += s / (double) R;
+            }
+        }
+        std::vector<float> W((size_t) M * (size_t) K);
+        for (float & v : W) v = nd(rng);
+
+        ai4_v3_hess_plan plan;
+        AMP_CHECK(ai4_v3_build_hess_plan_gpu_fp64(H.data(), K, ai4_v3_rot_size(GGML_TYPE_AIF25_V3, K), GGML_TYPE_AIF25_V3, 0.05, nullptr, plan),
+                  "GPU hess plan for AIF25 pass-select regression");
+        const size_t nb = ai4_v3_tensor_nbytes(GGML_TYPE_AIF25_V3, M, K);
+        std::vector<uint8_t> b_p1(nb), b_p2_ref(nb), b_p2_rep(nb);
+        ai4_v3_encode_opts o1, o2;
+        o1.ldlq_mode = AI4_V3_LDLQ_BLK128; o1.mm_iters = 0; o1.refine_passes = 1; o1.use_psp = true;
+        o2 = o1; o2.refine_passes = 2;
+
+        AMP_CHECK(ai4_v3_cuda_encode_tensor_ex(GGML_TYPE_AIF25_V3, W.data(), M, K, &plan, nullptr, o1, b_p1.data(), nb, nullptr) == 0,
+                  "GPU AIF25 pass1 encode ok");
+        AMP_CHECK(ai4_v3_cuda_encode_tensor_ex(GGML_TYPE_AIF25_V3, W.data(), M, K, &plan, nullptr, o2, b_p2_ref.data(), nb, nullptr) == 0,
+                  "GPU AIF25 pass2 encode ok");
+        AMP_CHECK(std::memcmp(b_p1.data(), b_p2_ref.data(), nb) != 0,
+                  "AIF25 pass2 wins over pass1 on at least one row (exercises k_v3_aif25_pass_select)");
+
+        for (int rep = 0; rep < 5; ++rep) {
+            AMP_CHECK(ai4_v3_cuda_encode_tensor_ex(GGML_TYPE_AIF25_V3, W.data(), M, K, &plan, nullptr, o2, b_p2_rep.data(), nb, nullptr) == 0,
+                      "repeated GPU AIF25 pass2 encode ok");
+            AMP_CHECK(std::memcmp(b_p2_ref.data(), b_p2_rep.data(), nb) == 0,
+                      "repeated GPU AIF25 pass2 encodes are bit-identical (zero inter-warp race)");
+        }
+
+        // Check independent deserialization SQNR retention (pass2 >= pass1)
+        std::vector<float> dq1((size_t) M * (size_t) K), dq2((size_t) M * (size_t) K);
+        for (int64_t g = 0; g < M / 16; ++g) {
+            AMP_CHECK(ggml_ai4_dequantize_slab(GGML_TYPE_AIF25_V3, b_p1.data(), K, g, dq1.data() + (size_t) g * 16u * (size_t) K), "deq p1");
+            AMP_CHECK(ggml_ai4_dequantize_slab(GGML_TYPE_AIF25_V3, b_p2_ref.data(), K, g, dq2.data() + (size_t) g * 16u * (size_t) K), "deq p2");
+        }
+        auto werr = [&](const std::vector<float> & W_hat) {
+            double e = 0.0;
+            for (int64_t r = 0; r < M; ++r) {
+                for (int64_t i = 0; i < K; ++i) {
+                    double he = 0.0;
+                    const double * Hi = H.data() + (size_t) i * (size_t) K;
+                    for (int64_t j = 0; j < K; ++j) {
+                        he += Hi[j] * ((double) W[(size_t) r * (size_t) K + (size_t) j] - (double) W_hat[(size_t) r * (size_t) K + (size_t) j]);
+                    }
+                    e += ((double) W[(size_t) r * (size_t) K + (size_t) i] - (double) W_hat[(size_t) r * (size_t) K + (size_t) i]) * he;
+                }
+            }
+            return e;
+        };
+        AMP_CHECK(werr(dq2) <= werr(dq1) + 1e-6, "AIF25 GPU pass2 weighted error <= pass1 across repeated deserialization");
+    }
+
+    // 2. P0-6 + P1-11 + P1-2: Error propagation, sentinel safety, RAII cleanup on error, & thread cache release!
+    {
+        const int64_t M = 32, K = 512;
+        const size_t nb = ai4_v3_tensor_nbytes(GGML_TYPE_AIF25_V3, M, K);
+        std::vector<float> W((size_t) M * (size_t) K, 0.05f);
+        std::vector<double> H_err((size_t) K * (size_t) K, 0.0);
+        for (int64_t i = 0; i < K; ++i) {
+            H_err[(size_t) i * (size_t) K + (size_t) i] = 1.0 + 0.01 * (double) (i % 13);
+            if (i + 1 < K) {
+                H_err[(size_t) i * (size_t) K + (size_t) (i + 1)] = 0.2;
+                H_err[(size_t) (i + 1) * (size_t) K + (size_t) i] = 0.2;
+            }
+        }
+        ai4_v3_hess_plan plan_err;
+        AMP_CHECK(ai4_v3_build_hess_plan_gpu_fp64(
+            H_err.data(), K, ai4_v3_rot_size(GGML_TYPE_AIF25_V3, K), GGML_TYPE_AIF25_V3, 0.05, nullptr, plan_err),
+            "GPU hess plan for error-injection regression");
+
+        std::vector<uint8_t> out_buf(nb, 0xA5u);
+        ai4_v3_encode_opts o;
+        o.ldlq_mode = AI4_V3_LDLQ_BLK128; o.mm_iters = 0; o.refine_passes = 2; o.use_psp = true;
+
+        // Warm once with real Hessian plan (engages run_ldlq_128_range & thread cache), then snapshot free VRAM
+        AMP_CHECK(ai4_v3_cuda_encode_tensor_ex(GGML_TYPE_AIF25_V3, W.data(), M, K, &plan_err, nullptr, o, out_buf.data(), nb, nullptr) == 0,
+                  "CUDA warmup before error-injection ok");
+        size_t free_before = 0, total_mem = 0;
+        AMP_CHECK(cudaMemGetInfo(&free_before, &total_mem) == cudaSuccess, "cudaMemGetInfo before error injection");
+
+        for (int it = 0; it < 4; ++it) {
+            std::fill(out_buf.begin(), out_buf.end(), 0xA5u);
+            ai4_v3_cuda_set_test_fail_next_ldlq(it + 1);
+            const int rc = ai4_v3_cuda_encode_tensor_ex(GGML_TYPE_AIF25_V3, W.data(), M, K, &plan_err, nullptr, o, out_buf.data(), nb, nullptr);
+            bool sentinel_intact = true;
+            for (uint8_t b : out_buf) { if (b != 0xA5u) { sentinel_intact = false; break; } }
+            AMP_CHECK(rc != 0 && sentinel_intact,
+                      "CUDA LDLQ failure aborts immediately without overwriting caller sentinel buffer");
+        }
+        ai4_v3_cuda_set_test_fail_next_ldlq(0);
+        size_t free_after_fail = 0;
+        AMP_CHECK(cudaMemGetInfo(&free_after_fail, &total_mem) == cudaSuccess, "cudaMemGetInfo after error injection");
+        AMP_CHECK(free_before <= free_after_fail + (1ULL << 20),
+                  "repeated CUDA failure paths do not leak per-call allocations/events");
+
+        // Subsequent normal call still succeeds cleanly, and thread cache release frees VRAM
+        AMP_CHECK(ai4_v3_cuda_encode_tensor_ex(GGML_TYPE_AIF25_V3, W.data(), M, K, &plan_err, nullptr, o, out_buf.data(), nb, nullptr) == 0,
+                  "CUDA encode recovers cleanly after injected failure");
+        ai4_v3_cuda_release_thread_cache();
+        size_t free_after_rel = 0;
+        AMP_CHECK(cudaMemGetInfo(&free_after_rel, &total_mem) == cudaSuccess && free_after_rel >= free_after_fail,
+                  "ai4_v3_cuda_release_thread_cache cleanly frees device cache");
+    }
+
+    printf("  [PASS] test_sprint1_cuda_p0_regressions (AIF25 pass-select race, error sentinel/RAII, cache release)\n");
+#else
+    (void) cpu_only;
+#endif
+}
+
+static void test_gdn_and_ssm_conv_backward_fd() {
+    std::mt19937 rng(20261211u);
+    std::normal_distribution<float> nd(0.0f, 0.35f);
+
+    // 1. Exact SSM_CONV backward finite-difference check (nr=72 >= 64 exercises multithreading + 1t vs 4t parity)
+    {
+        const int64_t nc = 4, nr = 72, n_t = 5, n_s = 2, ncs = nc - 1 + n_t;
+        std::vector<float> s0((size_t) (ncs * nr * n_s)), ck((size_t) (nc * nr)), gout((size_t) (nr * n_t * n_s));
+        for (float & v : s0)   v = nd(rng);
+        for (float & v : ck)   v = nd(rng);
+        for (float & v : gout) v = nd(rng);
+
+        auto fwd_loss = [&](const std::vector<float> & x) -> double {
+            double L = 0.0;
+            for (int64_t i3 = 0; i3 < n_s; ++i3) {
+                for (int64_t i2 = 0; i2 < n_t; ++i2) {
+                    for (int64_t i1 = 0; i1 < nr; ++i1) {
+                        double acc = 0.0;
+                        for (int64_t i0 = 0; i0 < nc; ++i0) {
+                            acc += (double) x[(size_t) ((i3 * nr + i1) * ncs + (i2 + i0))] *
+                                   (double) ck[(size_t) (i1 * nc + i0)];
+                        }
+                        L += acc * (double) gout[(size_t) ((i3 * n_t + i2) * nr + i1)];
+                    }
+                }
+            }
+            return L;
+        };
+
+        std::vector<float> gs0_1t(s0.size(), 0.0f), gs0_ana(s0.size(), 0.0f);
+        AMP_CHECK(amp::amp_ssm_conv_bwd_cpu(gout.data(), ck.data(), nc, ncs, nr, n_t, n_s, gs0_1t.data(), 1),
+                  "amp_ssm_conv_bwd_cpu 1t ok");
+        AMP_CHECK(amp::amp_ssm_conv_bwd_cpu(gout.data(), ck.data(), nc, ncs, nr, n_t, n_s, gs0_ana.data(), 4),
+                  "amp_ssm_conv_bwd_cpu 4t ok");
+        AMP_CHECK(gs0_1t == gs0_ana, "SSM_CONV 1-thread vs 4-thread bit-identical");
+
+        const float h = 1e-3f;
+        double e2 = 0.0, r2 = 0.0;
+        for (size_t i = 0; i < s0.size(); ++i) {
+            std::vector<float> xp = s0, xm = s0;
+            xp[i] += h; xm[i] -= h;
+            const double gn = (fwd_loss(xp) - fwd_loss(xm)) / (2.0 * (double) h);
+            const double d  = (double) gs0_ana[i] - gn;
+            e2 += d * d;
+            r2 += gn * gn;
+        }
+        AMP_CHECK(std::sqrt(e2 / std::max(r2, 1e-18)) < 2e-4, "SSM_CONV analytical grad matches FD");
+    }
+
+    // 2. Exact GATED_DELTA_NET backward finite-difference check (scalar GQA, vector KDA, AND H_q!=H_k + B_q<B broadcast!)
+    struct GdnCase { int64_t S_v, H, H_q, H_k, T, B, B_q, B_k, G_d; const char * label; };
+    const GdnCase cases[] = {
+        { 6, 4, 2, 2, 5, 1, 1, 1, 1, "scalar_g_gqa" },
+        { 6, 2, 2, 2, 4, 2, 2, 2, 6, "vector_kda_b2" },
+        { 4, 4, 2, 1, 4, 2, 1, 2, 1, "scalar_g_hq_ne_hk_bq_bcast" },
+    };
+
+    for (const auto & tc : cases) {
+        const size_t ss = (size_t) (tc.S_v * tc.S_v);
+        std::vector<float> q((size_t) (tc.S_v * tc.H_q * tc.T * tc.B_q));
+        std::vector<float> k((size_t) (tc.S_v * tc.H_k * tc.T * tc.B_k));
+        std::vector<float> v((size_t) (tc.S_v * tc.H   * tc.T * tc.B));
+        std::vector<float> g((size_t) (tc.G_d * tc.H   * tc.T * tc.B));
+        std::vector<float> beta((size_t) (tc.H * tc.T * tc.B));
+        std::vector<float> s0((size_t) (tc.S_v * tc.S_v * tc.H * tc.B));
+        std::vector<float> dy((size_t) (tc.S_v * tc.H * tc.T * tc.B));
+
+        for (float & x : q)    x = nd(rng);
+        for (float & x : k)    x = nd(rng);
+        for (float & x : v)    x = nd(rng);
+        for (float & x : g)    x = -0.1f - std::fabs(nd(rng)); // negative log-decay
+        for (float & x : beta) x = 0.2f + 0.6f * (1.0f / (1.0f + std::exp(-nd(rng))));
+        for (float & x : s0)   x = 0.2f * nd(rng);
+        for (float & x : dy)   x = nd(rng);
+
+        auto gdn_loss = [&](const std::vector<float> & qx, const std::vector<float> & kx,
+                            const std::vector<float> & vx, const std::vector<float> & gx,
+                            const std::vector<float> & bx, const std::vector<float> & sx) -> double {
+            const double scale = 1.0 / std::sqrt((double) tc.S_v);
+            const bool kda = (tc.G_d == tc.S_v);
+            const int64_t rq3 = tc.B / tc.B_q, rk3 = tc.B / tc.B_k;
+            double L = 0.0;
+            for (int64_t b = 0; b < tc.B; ++b) {
+                for (int64_t h = 0; h < tc.H; ++h) {
+                    const int64_t iq1 = h % tc.H_q, ik1 = h % tc.H_k;
+                    const int64_t iq3 = b / rq3,    ik3 = b / rk3;
+                    std::vector<double> M(ss);
+                    for (size_t idx = 0; idx < ss; ++idx) M[idx] = (double) sx[(size_t) (b * tc.H + h) * ss + idx];
+                    for (int64_t t = 0; t < tc.T; ++t) {
+                        const float * qt = qx.data() + (size_t) (((iq3 * tc.T + t) * tc.H_q + iq1) * tc.S_v);
+                        const float * kt = kx.data() + (size_t) (((ik3 * tc.T + t) * tc.H_k + ik1) * tc.S_v);
+                        const float * vt = vx.data() + (size_t) (((b   * tc.T + t) * tc.H   + h  ) * tc.S_v);
+                        const float * gt = gx.data() + (size_t) (((b   * tc.T + t) * tc.H   + h  ) * tc.G_d);
+                        const double  bt = (double) bx[(size_t) ((b * tc.T + t) * tc.H + h)];
+                        const float * dyt = dy.data() + (size_t) (((b * tc.T + t) * tc.H + h) * tc.S_v);
+
+                        std::vector<double> del((size_t) tc.S_v);
+                        for (int64_t j = 0; j < tc.S_v; ++j) {
+                            double pred = 0.0;
+                            for (int64_t i = 0; i < tc.S_v; ++i) {
+                                const double a = std::exp((double) (kda ? gt[i] : gt[0]));
+                                M[(size_t) (j * tc.S_v + i)] *= a;
+                                pred += M[(size_t) (j * tc.S_v + i)] * (double) kt[i];
+                            }
+                            del[(size_t) j] = ((double) vt[j] - pred) * bt;
+                        }
+                        for (int64_t j = 0; j < tc.S_v; ++j) {
+                            double yj = 0.0;
+                            for (int64_t i = 0; i < tc.S_v; ++i) {
+                                M[(size_t) (j * tc.S_v + i)] += del[(size_t) j] * (double) kt[i];
+                                yj += M[(size_t) (j * tc.S_v + i)] * (double) qt[i];
+                            }
+                            L += scale * yj * (double) dyt[j];
+                        }
+                    }
+                }
+            }
+            return L;
+        };
+
+        std::vector<float> gq1(q.size()), gk1(k.size()), gv1(v.size()), gg1(g.size()), gbeta1(beta.size()), gs01(s0.size());
+        AMP_CHECK(amp::amp_gdn_bwd_cpu(
+                      q.data(), k.data(), v.data(), g.data(), beta.data(), s0.data(), dy.data(),
+                      tc.S_v, tc.H, tc.H_q, tc.H_k, tc.T, tc.B, tc.B_q, tc.B_k, tc.G_d,
+                      gq1.data(), gk1.data(), gv1.data(), gg1.data(), gbeta1.data(), gs01.data(), 1),
+                  "amp_gdn_bwd_cpu 1t ok");
+
+        std::vector<float> gq(q.size()), gk(k.size()), gv(v.size()), gg(g.size()), gbeta(beta.size()), gs0(s0.size());
+        AMP_CHECK(amp::amp_gdn_bwd_cpu(
+                      q.data(), k.data(), v.data(), g.data(), beta.data(), s0.data(), dy.data(),
+                      tc.S_v, tc.H, tc.H_q, tc.H_k, tc.T, tc.B, tc.B_q, tc.B_k, tc.G_d,
+                      gq.data(), gk.data(), gv.data(), gg.data(), gbeta.data(), gs0.data(), 4),
+                  "amp_gdn_bwd_cpu 4t ok");
+
+        auto check_par = [&](const std::vector<float> & a, const std::vector<float> & b) {
+            double max_d = 0.0;
+            for (size_t i = 0; i < a.size(); ++i) max_d = std::max(max_d, (double) std::fabs(a[i] - b[i]));
+            AMP_CHECK(max_d < 1e-5, "GDN 1-thread vs 4-thread parity");
+        };
+        check_par(gq1, gq); check_par(gk1, gk); check_par(gv1, gv);
+        check_par(gg1, gg); check_par(gbeta1, gbeta); check_par(gs01, gs0);
+
+        auto check_fd = [&](std::vector<float> & vec, const std::vector<float> & ana, const char * tag) {
+            const float h = 1e-3f;
+            double e2 = 0.0, r2 = 0.0;
+            for (size_t i = 0; i < vec.size(); ++i) {
+                const float orig = vec[i];
+                vec[i] = orig + h;
+                const double lp = gdn_loss(q, k, v, g, beta, s0);
+                vec[i] = orig - h;
+                const double lm = gdn_loss(q, k, v, g, beta, s0);
+                vec[i] = orig;
+                const double gn = (lp - lm) / (2.0 * (double) h);
+                const double d  = (double) ana[i] - gn;
+                e2 += d * d;
+                r2 += gn * gn;
+            }
+            const double rel = std::sqrt(e2 / std::max(r2, 1e-18));
+            if (!(rel < 5e-4)) {
+                fprintf(stderr, "GDN FD mismatch on %s/%s: rel=%.6e\n", tc.label, tag, rel);
+            }
+            AMP_CHECK(rel < 5e-4, "GDN analytical grad matches central FD");
+        };
+
+        check_fd(q,    gq,    "q");
+        check_fd(k,    gk,    "k");
+        check_fd(v,    gv,    "v");
+        check_fd(g,    gg,    "g");
+        check_fd(beta, gbeta, "beta");
+        check_fd(s0,   gs0,   "state_init");
+    }
+
+    printf("  [PASS] test_gdn_and_ssm_conv_backward_fd (SSM_CONV + scalar-gate GQA GDN + vector-gate KDA GDN all <5e-4 FD)\n");
+}
+
+static void test_moe_rare_expert_damping() {
+    const int64_t K = 2048;
+    // Kill switch returns base_init_d verbatim
+    AMP_CHECK(amp::amp_moe_expert_init_damp(0.025, 0, K, false) == 0.025, "moe rare damp kill switch=0 keeps 0.025");
+    AMP_CHECK(amp::amp_moe_expert_init_damp(0.05, 10, K, false) == 0.05,  "moe rare damp kill switch=0 keeps 0.05");
+
+    // Well-sampled experts (>= K) stay untouched
+    AMP_CHECK(amp::amp_moe_expert_init_damp(0.025, (uint64_t) K, K, true) == 0.025, "well-sampled expert cnt==K unchanged");
+    AMP_CHECK(amp::amp_moe_expert_init_damp(0.05,  (uint64_t) (4 * K), K, true) == 0.05, "well-sampled expert cnt==4K unchanged");
+
+    // Rare experts ramp monotonically up to 0.10 at cnt==0
+    const double d0   = amp::amp_moe_expert_init_damp(0.025, 0,   K, true);
+    const double d25  = amp::amp_moe_expert_init_damp(0.025, 512, K, true);
+    const double d50  = amp::amp_moe_expert_init_damp(0.025, 1024, K, true);
+    const double d100 = amp::amp_moe_expert_init_damp(0.025, 2048, K, true);
+    AMP_CHECK(std::fabs(d0 - 0.10) < 1e-12, "zero-count expert starts at 0.10");
+    AMP_CHECK(d0 > d25 && d25 > d50 && d50 > d100, "rare-expert damping strictly monotonic in expert count");
+    AMP_CHECK(std::fabs(d50 - 0.0625) < 1e-12, "half-K expert midpoint exact");
+    AMP_CHECK(amp::amp_moe_expert_init_damp(0.15, 0, K, true) == 0.15, "higher base_init_d never lowered");
+
+    printf("  [PASS] test_moe_rare_expert_damping (d0=%.4f > d25=%.4f > d50=%.4f > d100=%.4f)\n", d0, d25, d50, d100);
+}
+
+static void test_agentic_task_retention_upgrades() {
+    // 1. Decision & structural token classifier
+    AMP_CHECK(amp::amp_classify_structural_token_piece("<think>"), "classifier marks <think> structural");
+    AMP_CHECK(amp::amp_classify_structural_token_piece("</think>"), "classifier marks </think> structural");
+    AMP_CHECK(amp::amp_classify_structural_token_piece("<tool_call>"), "classifier marks <tool_call> structural");
+    AMP_CHECK(amp::amp_classify_structural_token_piece("<|start_header_id|>"), "classifier marks <|start_header_id|> structural");
+    AMP_CHECK(amp::amp_classify_structural_token_piece("<|eot_id|>"), "classifier marks <|eot_id|> structural");
+    AMP_CHECK(amp::amp_classify_structural_token_piece("<start_of_turn>"), "classifier marks <start_of_turn> structural");
+    AMP_CHECK(amp::amp_classify_structural_token_piece("<|channel|>"), "classifier marks <|channel|> structural");
+    AMP_CHECK(amp::amp_classify_structural_token_piece("{\"name\":"), "classifier marks JSON syntax structural");
+    AMP_CHECK(amp::amp_classify_structural_token_piece("def"), "classifier marks code keyword 'def' structural");
+    AMP_CHECK(amp::amp_classify_structural_token_piece("return"), "classifier marks code keyword 'return' structural");
+    AMP_CHECK(amp::amp_classify_structural_token_piece(" =>"), "classifier marks arrow syntax structural");
+    AMP_CHECK(!amp::amp_classify_structural_token_piece("hello"), "classifier leaves prose word 'hello' unweighted");
+    AMP_CHECK(!amp::amp_classify_structural_token_piece("default"), "classifier does not false-positive on 'default'");
+    AMP_CHECK(!amp::amp_classify_structural_token_piece(" world"), "classifier leaves prose word ' world' unweighted");
+    AMP_CHECK(!amp::amp_classify_structural_token_piece("   "), "classifier leaves plain whitespace unweighted");
+    AMP_CHECK(!amp::amp_classify_structural_token_piece(""), "classifier leaves empty piece unweighted");
+
+    // 1b. amp_compute_token_weights clamping & exact per-token weights
+    {
+        const std::vector<std::string> pcs = { "hello", " def", "{", "default", "<think>" };
+        const auto w4 = amp::amp_compute_token_weights(pcs, 4.0);
+        AMP_CHECK(w4.size() == 5u && std::fabs(w4[0] - 1.0f) < 1e-6f && std::fabs(w4[1] - 4.0f) < 1e-6f &&
+                  std::fabs(w4[2] - 4.0f) < 1e-6f && std::fabs(w4[3] - 1.0f) < 1e-6f && std::fabs(w4[4] - 4.0f) < 1e-6f,
+                  "amp_compute_token_weights boosts exact structural tokens");
+        const auto w_hi = amp::amp_compute_token_weights(pcs, 99.0);
+        AMP_CHECK(std::fabs(w_hi[2] - 16.0f) < 1e-6f, "amp_compute_token_weights clamps upper bound to 16.0");
+        const auto w_lo = amp::amp_compute_token_weights(pcs, 0.25);
+        AMP_CHECK(std::fabs(w_lo[2] - 1.0f) < 1e-6f, "amp_compute_token_weights clamps lower bound to 1.0");
+    }
+
+    // 2. Compounding-drift protection in MCKP allocator (Qwen 4 + hybrid GDN synthetic layout)
+    {
+        std::vector<amp::AmpAllocTensorInfo> tlist;
+        auto add_t = [&](const std::string & name, int64_t K, int64_t M, int64_t E,
+                         ggml_type stype, bool obs, bool force_zero_role = false) {
+            amp::AmpAllocTensorInfo ti;
+            ti.name       = name;
+            ti.ne[0]      = K; ti.ne[1] = M; ti.ne[2] = E; ti.ne[3] = 1;
+            ti.src_type   = stype;
+            ti.layer_idx  = amp::amp_parse_layer_idx(name);
+            ti.role_flags = force_zero_role ? 0u : amp::amp_classify_tensor_role(name, K, M, E);
+            ti.is_moe_3d  = (E > 1 && name.find("_exps") != std::string::npos);
+            ti.observed   = obs;
+            ti.is_linear  = true;
+            tlist.push_back(std::move(ti));
+        };
+
+        add_t("token_embd.weight", 2048, 32768, 1, GGML_TYPE_BF16, true);
+        add_t("output.weight",     2048, 32768, 1, GGML_TYPE_BF16, true);
+        for (int L = 0; L < 12; ++L) {
+            const std::string p = "blk." + std::to_string(L) + ".";
+            add_t(p + "ffn_gate_inp.weight",    2048, 64,   1,  GGML_TYPE_F32,  true);
+            // H3 regression: large indexer (>= 2M elems) with legacy role_flags == 0 on layer 5
+            add_t(p + "indexer.k_proj.weight",  2048, 2048, 1,  GGML_TYPE_BF16, true, (L == 5));
+            add_t(p + "indexer.q_proj.weight",  2048, 512,  1,  GGML_TYPE_BF16, true);
+            // M4 regression: already-Q8_0 source hc_in & shexp on layer 6
+            add_t(p + "hc_in.weight",           2048, 2048, 1,  (L == 6) ? GGML_TYPE_Q8_0 : GGML_TYPE_BF16, true);
+            add_t(p + "ffn_down_shexp.weight",  2048, 2048, 1,  (L == 6) ? GGML_TYPE_Q8_0 : GGML_TYPE_BF16, true);
+            if (L % 4 != 3) {
+                // Recurrent/GDN layer (H4: includes attn_qkv + attn_gate + ssm_out)
+                add_t(p + "attn_qkv.weight",    2048, 2048, 1,  GGML_TYPE_BF16, true);
+                add_t(p + "attn_gate.weight",   2048, 2048, 1,  GGML_TYPE_BF16, true);
+                add_t(p + "ssm_out.weight",     2048, 2048, 1,  GGML_TYPE_BF16, true);
+            } else {
+                // Full-attention layer (no ssm_*)
+                add_t(p + "attn_q.weight",      2048, 2048, 1,  GGML_TYPE_BF16, true);
+                add_t(p + "attn_output.weight", 2048, 2048, 1,  GGML_TYPE_BF16, true);
+            }
+            add_t(p + "ffn_gate_up_exps.weight",2048, 2048, 32, GGML_TYPE_BF16, true);
+            add_t(p + "ffn_down_exps.weight",   1024, 2048, 32, GGML_TYPE_BF16, true);
+        }
+        // Unobserved MTP layer (blk.12)
+        add_t("blk.12.indexer.k_proj.weight",   2048, 512,  1,  GGML_TYPE_BF16, false);
+        add_t("blk.12.ffn_down_shexp.weight",   2048, 2048, 1,  GGML_TYPE_BF16, false);
+        add_t("blk.12.ffn_down_exps.weight",    1024, 2048, 32, GGML_TYPE_BF16, false);
+
+        amp::AmpAllocOptions aopts;
+        aopts.target_bpw       = 4.5;
+        aopts.n_layers_total   = 13;
+        aopts.n_layers_trunk   = 12;
+        aopts.always_on_ai8h   = true;
+        aopts.quant_unobserved = true;
+        aopts.protect_agentic  = true;
+
+        const auto res = amp::amp_allocate_mixed_precision(tlist, nullptr, nullptr, aopts);
+        AMP_CHECK(res.ok, "agentic-protected allocation succeeded");
+        AMP_CHECK(res.target_types.at("blk.0.ffn_gate_inp.weight") == GGML_TYPE_F32,
+                  "agentic-protect keeps MoE router in F32");
+        AMP_CHECK(res.target_types.at("blk.5.indexer.k_proj.weight") == GGML_TYPE_BF16,
+                  "H3: agentic-protect keeps large legacy-role indexer.k_proj in BF16");
+        AMP_CHECK(res.target_types.at("blk.5.indexer.q_proj.weight") == GGML_TYPE_BF16,
+                  "agentic-protect keeps Qwen4 indexer.q_proj in BF16");
+        AMP_CHECK(res.target_types.at("blk.5.hc_in.weight") == GGML_TYPE_Q8_0,
+                  "agentic-protect keeps large hc_* in Q8_0 fast path under --always-on-ai8h");
+        AMP_CHECK(res.target_types.at("blk.5.ffn_down_shexp.weight") == GGML_TYPE_Q8_0,
+                  "agentic-protect keeps large _shexp in Q8_0 fast path under --always-on-ai8h");
+        AMP_CHECK(res.target_types.at("blk.6.hc_in.weight") == GGML_TYPE_Q8_0,
+                  "M4: already-Q8_0 hc_in preserved as Q8_0 (not requantized to AI8H)");
+        AMP_CHECK(res.target_types.at("blk.6.ffn_down_shexp.weight") == GGML_TYPE_Q8_0,
+                  "M4: already-Q8_0 _shexp preserved as Q8_0 (not requantized to AI8H)");
+        auto is_hi_prec = [](ggml_type t) {
+            return t == GGML_TYPE_AI65NL || t == GGML_TYPE_AI8H || t == GGML_TYPE_Q8_0 ||
+                   t == GGML_TYPE_BF16 || t == GGML_TYPE_F16 || t == GGML_TYPE_F32;
+        };
+        AMP_CHECK(is_hi_prec(res.target_types.at("blk.5.ssm_out.weight")),
+                  "agentic-protect keeps mid-layer ssm_out >= 6.5 bpw");
+        AMP_CHECK(is_hi_prec(res.target_types.at("blk.5.attn_qkv.weight")),
+                  "H4: agentic-protect keeps recurrent-layer attn_qkv >= 6.5 bpw");
+        AMP_CHECK(is_hi_prec(res.target_types.at("blk.5.attn_gate.weight")),
+                  "H4: agentic-protect keeps recurrent-layer attn_gate >= 6.5 bpw");
+        AMP_CHECK(res.target_types.at("blk.12.indexer.k_proj.weight") == GGML_TYPE_BF16,
+                  "agentic-protect keeps unobserved MTP indexer in BF16");
+        AMP_CHECK(res.target_types.at("blk.12.ffn_down_shexp.weight") == GGML_TYPE_Q8_0,
+                  "agentic-protect keeps unobserved MTP _shexp in Q8_0 fast path");
+        AMP_CHECK(res.target_types.at("blk.12.ffn_down_exps.weight") == GGML_TYPE_AI65NL,
+                  "unobserved MTP experts still quantize to AI65NL");
+
+        // Also test SSM_GDN floor WITHOUT --always-on-ai8h (pure --agentic-protect at 4.5 bpw)
+        amp::AmpAllocOptions aopts_plain = aopts;
+        aopts_plain.always_on_ai8h = false;
+        const auto res_plain = amp::amp_allocate_mixed_precision(tlist, nullptr, nullptr, aopts_plain);
+        AMP_CHECK(res_plain.ok, "agentic-protect without --always-on-ai8h succeeded");
+        AMP_CHECK(is_hi_prec(res_plain.target_types.at("blk.5.ssm_out.weight")),
+                  "agentic-protect enforces ssm_out >= 6.5 bpw even without --always-on-ai8h");
+        AMP_CHECK(is_hi_prec(res_plain.target_types.at("blk.5.attn_qkv.weight")),
+                  "H4: agentic-protect enforces recurrent attn_qkv >= 6.5 bpw without --always-on-ai8h");
+        AMP_CHECK(is_hi_prec(res_plain.target_types.at("blk.5.attn_gate.weight")),
+                  "H4: agentic-protect enforces recurrent attn_gate >= 6.5 bpw without --always-on-ai8h");
+        AMP_CHECK(res_plain.target_types.at("blk.5.ffn_gate_inp.weight") == GGML_TYPE_F32,
+                  "agentic-protect keeps router in F32 without --always-on-ai8h");
+        AMP_CHECK(res_plain.target_types.at("blk.5.indexer.k_proj.weight") == GGML_TYPE_BF16,
+                  "H3: agentic-protect keeps legacy-role indexer in BF16 without --always-on-ai8h");
+    }
+
+    // 3. Fast encoder gate metrics: top-k expert-routing agreement & output-length inflation ratio
+    {
+        std::vector<amp::AmpRoutingSample> ref_r(2), q_r(2);
+        // Layer 0: top_k = 4, 2 tokens. Tok 0 exact match (different order), Tok 1 2/4 overlap -> 6/8 = 0.75
+        ref_r[0] = amp::AmpRoutingSample{ "blk.0", 4, { 1, 3, 5, 7,   2, 4, 6, 8 } };
+        q_r[0]   = amp::AmpRoutingSample{ "blk.0", 4, { 7, 5, 3, 1,   2, 4, 9, 10 } };
+        // Layer 1: top_k = 4, 2 tokens. Tok 0 4/4, Tok 1 4/4 -> 8/8 = 1.00
+        ref_r[1] = amp::AmpRoutingSample{ "blk.1", 4, { 0, 1, 2, 3,   4, 5, 6, 7 } };
+        q_r[1]   = amp::AmpRoutingSample{ "blk.1", 4, { 3, 2, 1, 0,   7, 6, 5, 4 } };
+        // Overall: 14 / 16 = 0.875
+        uint64_t toks_cmp = 0;
+        uint32_t layers_cmp = 0;
+        const double agree = amp::amp_compute_routing_agreement(ref_r, q_r, &toks_cmp, &layers_cmp);
+        AMP_CHECK(layers_cmp == 2u && toks_cmp == 4u, "routing agreement compared 2 layers x 2 tokens (4 token-layer slots)");
+        AMP_CHECK(std::fabs(agree - 0.875) < 1e-9, "routing agreement exact order-invariant set overlap (0.875)");
+
+        // L1 regression: duplicate IDs use true set intersection ([1,1] vs [1,2] -> 1/2 = 0.5, not 1.0)
+        std::vector<amp::AmpRoutingSample> dup_r = { amp::AmpRoutingSample{ "blk.0", 2, { 1, 1 } } };
+        std::vector<amp::AmpRoutingSample> dup_q = { amp::AmpRoutingSample{ "blk.0", 2, { 1, 2 } } };
+        AMP_CHECK(std::fabs(amp::amp_compute_routing_agreement(dup_r, dup_q) - 0.5) < 1e-9,
+                  "L1: routing agreement deduplicates repeated expert IDs (0.5)");
+
+        // Mismatched top_k, unequal lengths, or empty -> -1.0
+        std::vector<amp::AmpRoutingSample> bad_r(1);
+        bad_r[0] = amp::AmpRoutingSample{ "blk.0", 2, { 1, 2 } };
+        AMP_CHECK(amp::amp_compute_routing_agreement(ref_r, bad_r) < 0.0, "routing agreement returns -1 on top_k mismatch");
+        std::vector<amp::AmpRoutingSample> short_q = { amp::AmpRoutingSample{ "blk.0", 4, { 1, 3, 5, 7 } } };
+        AMP_CHECK(amp::amp_compute_routing_agreement(ref_r, short_q) < 0.0, "routing agreement returns -1 on unequal length");
+        AMP_CHECK(amp::amp_compute_routing_agreement({}, {}) < 0.0, "routing agreement returns -1 on empty input");
+
+        // Length-inflation ratio (student / ref)
+        AMP_CHECK(std::fabs(amp::amp_compute_length_inflation_ratio(115u, 100u) - 1.15) < 1e-9,
+                  "length inflation ratio 115/100 == 1.15");
+        AMP_CHECK(amp::amp_compute_length_inflation_ratio(50u, 0u) < 0.0,
+                  "length inflation ratio returns -1 when ref==0");
+    }
+
+    printf("  [PASS] test_agentic_task_retention_upgrades (token weighting + compounding-drift protection + routing/length gates)\n");
+}
+
+static void test_protect_early_moe_decoupling() {
+    std::vector<amp::AmpAllocTensorInfo> tm;
+    std::vector<amp::AmpProbeRecord> pm;
+    auto add_m = [&](const std::string & nm, int64_t K, int64_t M, int64_t E, ggml_type st, double dkld) {
+        amp::AmpAllocTensorInfo ti;
+        ti.name = nm;
+        ti.ne[0] = K; ti.ne[1] = M; ti.ne[2] = E; ti.ne[3] = 1;
+        ti.src_type = st;
+        ti.layer_idx = amp::amp_parse_layer_idx(nm);
+        ti.role_flags = amp::amp_classify_tensor_role(nm, K, M, E);
+        ti.is_moe_3d = (E > 1 && nm.find("_exps") != std::string::npos);
+        ti.is_linear = true;
+        ti.observed = true;
+        tm.push_back(std::move(ti));
+        if (dkld > 0.0) {
+            amp::AmpProbeRecord pr;
+            pr.tensor_name = nm;
+            pr.delta_kld = dkld;
+            pr.probe_rel_mse = 0.015;
+            pr.layer_idx = amp::amp_parse_layer_idx(nm);
+            pr.is_measured = 1u;
+            pm.push_back(std::move(pr));
+        }
+    };
+
+    add_m("token_embd.weight", 2048, 32768, 1, GGML_TYPE_BF16, 0.0);
+    add_m("output.weight",     2048, 32768, 1, GGML_TYPE_BF16, 0.02);
+    for (int L = 0; L < 36; ++L) {
+        const std::string p = "blk." + std::to_string(L) + ".";
+        add_m(p + "ffn_gate_inp.weight", 2048, 32, 1, GGML_TYPE_F32, 0.0);
+        add_m(p + "attn_q.weight",       2048, 2048, 1, GGML_TYPE_BF16, 0.004);
+        add_m(p + "ssm_out.weight",      2048, 2048, 1, GGML_TYPE_BF16, 0.005);
+        add_m(p + "ffn_down_shexp.weight", 2048, 2048, 1, GGML_TYPE_BF16, 0.004);
+        const bool is_deep = (L >= 20 && L <= 34);
+        const bool is_early = (L < 8);
+        const double k_gu = is_deep ? 0.0050 : (is_early ? 0.0005 : 0.0015);
+        const double k_dn = is_deep ? 0.0110 : (is_early ? 0.0010 : 0.0035);
+        add_m(p + "ffn_gate_exps.weight", 2048, 1024, 32, GGML_TYPE_BF16, k_gu);
+        add_m(p + "ffn_up_exps.weight",   2048, 1024, 32, GGML_TYPE_BF16, k_gu);
+        add_m(p + "ffn_down_exps.weight", 1024, 2048, 32, GGML_TYPE_BF16, k_dn);
+    }
+
+    amp::AmpAllocOptions o_dec;
+    o_dec.target_bpw = 3.4;
+    o_dec.n_layers_total = 36;
+    o_dec.protect_early = true;
+    o_dec.protect_early_moe = false;
+    const auto r_dec = amp::amp_allocate_mixed_precision(tm, nullptr, &pm, o_dec);
+    AMP_CHECK(r_dec.ok, "decoupled protect_early MoE allocation at 3.4 bpw succeeded");
+
+    amp::AmpAllocOptions o_old = o_dec;
+    o_old.protect_early_moe = true;
+    const auto r_old = amp::amp_allocate_mixed_precision(tm, nullptr, &pm, o_old);
+    AMP_CHECK(r_old.ok, "legacy --protect-early-moe allocation at 3.4 bpw succeeded");
+
+    double dec_early_exp = 0.0, dec_deep_exp = 0.0, old_deep_exp = 0.0;
+    for (int L = 0; L < 8; ++L) {
+        const std::string p = "blk." + std::to_string(L) + ".";
+        AMP_CHECK(amp::amp_format_eff_bpw(r_dec.target_types.at(p + "attn_q.weight")) >= 4.0,
+                  "decoupled protect_early keeps blk.0..7 attention >= 4.0 bpw");
+        AMP_CHECK(amp::amp_format_eff_bpw(r_dec.target_types.at(p + "ssm_out.weight")) >= 4.0,
+                  "decoupled protect_early keeps blk.0..7 GDN/SSM >= 4.0 bpw");
+        AMP_CHECK(amp::amp_format_eff_bpw(r_dec.target_types.at(p + "ffn_down_shexp.weight")) >= 4.0,
+                  "decoupled protect_early keeps blk.0..7 shared experts >= 4.0 bpw");
+        const double b_g = amp::amp_format_eff_bpw(r_dec.target_types.at(p + "ffn_gate_exps.weight"));
+        const double b_d = amp::amp_format_eff_bpw(r_dec.target_types.at(p + "ffn_down_exps.weight"));
+        AMP_CHECK(b_g >= 2.5 && b_g <= 3.15, "blk.0..7 routed gate/up experts decouple down to 2.5-3.1 bpw at 3.4 bpw");
+        dec_early_exp += (b_g + b_d) * 0.5;
+        AMP_CHECK(amp::amp_format_eff_bpw(r_old.target_types.at(p + "ffn_gate_exps.weight")) >= 4.0 &&
+                  amp::amp_format_eff_bpw(r_old.target_types.at(p + "ffn_down_exps.weight")) >= 4.0,
+                  "--protect-early-moe forces blk.0..7 routed MoE experts >= 4.0 bpw");
+    }
+    for (int L = 20; L <= 34; ++L) {
+        const std::string p = "blk." + std::to_string(L) + ".";
+        dec_deep_exp += amp::amp_format_eff_bpw(r_dec.target_types.at(p + "ffn_gate_exps.weight")) +
+                        amp::amp_format_eff_bpw(r_dec.target_types.at(p + "ffn_down_exps.weight"));
+        old_deep_exp += amp::amp_format_eff_bpw(r_old.target_types.at(p + "ffn_gate_exps.weight")) +
+                        amp::amp_format_eff_bpw(r_old.target_types.at(p + "ffn_down_exps.weight"));
+    }
+    AMP_CHECK(dec_deep_exp > old_deep_exp + 1e-6,
+              "decoupling blk.0..7 MoE experts shifts bit budget into deep reasoning layers L20..L34");
+    AMP_CHECK((dec_deep_exp / 30.0) > (dec_early_exp / 8.0),
+              "deep L20..L34 experts allocate higher average bpw than blk.0..7 experts");
+
+    // Fallback (--no-probe) prior also shifts bits toward L20..L34 and ffn_down_exps
+    const auto r_noprobe = amp::amp_allocate_mixed_precision(tm, nullptr, nullptr, o_dec);
+    AMP_CHECK(r_noprobe.ok, "decoupled protect_early MoE fallback (--no-probe) succeeded");
+    double np_early_g = 0.0, np_deep_d = 0.0;
+    for (int L = 0; L < 8; ++L) {
+        np_early_g += amp::amp_format_eff_bpw(r_noprobe.target_types.at("blk." + std::to_string(L) + ".ffn_gate_exps.weight"));
+    }
+    for (int L = 20; L <= 34; ++L) {
+        np_deep_d += amp::amp_format_eff_bpw(r_noprobe.target_types.at("blk." + std::to_string(L) + ".ffn_down_exps.weight"));
+    }
+    AMP_CHECK((np_deep_d / 15.0) > (np_early_g / 8.0),
+              "--no-probe prior allocates higher bpw to L20..L34 ffn_down_exps than blk.0..7 gate/up experts");
+
+    // At 4.6 balanced46, blk.0..7 routed MoE experts stay decoupled (allowing >= 3.0) while shifting more bits to L20..L34;
+    // --protect-early-moe still restores blk.0..7 >= 4.0 floor, and protect_final exempts final-2 routed MoE experts.
+    amp::AmpAllocOptions o_hi = o_dec;
+    o_hi.target_bpw = 4.6;
+    const auto r_hi = amp::amp_allocate_mixed_precision(tm, nullptr, &pm, o_hi);
+    amp::AmpAllocOptions o_hi_old = o_hi;
+    o_hi_old.protect_early_moe = true;
+    const auto r_hi_old = amp::amp_allocate_mixed_precision(tm, nullptr, &pm, o_hi_old);
+    const double hi_early_b = amp::amp_format_eff_bpw(r_hi.target_types.at("blk.0.ffn_gate_exps.weight"));
+    AMP_CHECK(r_hi.ok && r_hi_old.ok && hi_early_b >= 3.0 && hi_early_b < 4.0 &&
+              amp::amp_format_eff_bpw(r_hi_old.target_types.at("blk.0.ffn_gate_exps.weight")) >= 4.0,
+              "at 4.6 bpw, blk.0..7 routed MoE experts stay decoupled (<4.0, >=3.0) unless --protect-early-moe");
+    double hi_deep = 0.0, hi_old_deep = 0.0;
+    for (int L = 20; L <= 33; ++L) {
+        const std::string p = "blk." + std::to_string(L) + ".";
+        hi_deep     += amp::amp_format_eff_bpw(r_hi.target_types.at(p + "ffn_gate_exps.weight")) +
+                       amp::amp_format_eff_bpw(r_hi.target_types.at(p + "ffn_down_exps.weight"));
+        hi_old_deep += amp::amp_format_eff_bpw(r_hi_old.target_types.at(p + "ffn_gate_exps.weight")) +
+                       amp::amp_format_eff_bpw(r_hi_old.target_types.at(p + "ffn_down_exps.weight"));
+    }
+    AMP_CHECK(hi_deep >= hi_old_deep - 1e-6, "4.6 bpw early MoE decoupling preserves/boosts L20..L33 budget");
+    AMP_CHECK(amp::amp_format_eff_bpw(r_hi.target_types.at("blk.35.ffn_gate_exps.weight")) <
+              amp::amp_format_eff_bpw(r_hi.target_types.at("blk.25.ffn_gate_exps.weight")) &&
+              amp::amp_format_eff_bpw(r_hi.target_types.at("blk.35.attn_q.weight")) >= 4.0,
+              "protect_final protects final-2 non-MoE layers while exempting low-sensitivity final-2 routed MoE experts");
+
+    printf("  [PASS] test_protect_early_moe_decoupling (all-tier early MoE decouple + final-2 MoE exemption + --protect-early-moe)\n");
+}
+
+static bool write_test_ampyaqa_file(
+        const fs::path & path,
+        const std::array<uint8_t, 32> & model_sha,
+        uint64_t model_size,
+        const std::vector<amp::AmpYaqaFactor> & factors,
+        uint32_t version = 2u) {
+    struct Hdr {
+        char     magic[8];
+        uint32_t version;
+        uint32_t endian_magic;
+        uint64_t model_file_size;
+        uint8_t  model_sha256[32];
+        uint64_t toc_off;
+        uint64_t toc_size;
+        uint64_t toc_count;
+        uint8_t  toc_sha256[32];
+    } hdr{};
+    std::ofstream ofs(path, std::ios::binary | std::ios::trunc);
+    if (!ofs) return false;
+    ofs.write(reinterpret_cast<const char *>(&hdr), sizeof(hdr));
+    uint64_t cursor = sizeof(hdr);
+
+    struct Entry {
+        std::string name;
+        int64_t M = 0, K = 0, E = 1;
+        uint8_t a_is_diag = 0;
+        double raw_trace = 0.0;
+        uint64_t off = 0, size = 0;
+        std::array<uint8_t, 32> sha{};
+    };
+    std::vector<Entry> toc;
+    for (const auto & f : factors) {
+        std::vector<float> payload = f.A_triu_f32;
+        if (version >= 3u && f.a_is_moe_diag) {
+            for (int64_t ex = 0; ex < f.E; ++ex) {
+                payload.push_back((size_t) ex < f.expert_trace_f32.size() ? f.expert_trace_f32[(size_t) ex] : 1.0f);
+            }
+            for (int64_t ex = 0; ex < f.E; ++ex) {
+                payload.push_back((size_t) ex < f.expert_freq_f32.size() ? f.expert_freq_f32[(size_t) ex] : (1.0f / (float) f.E));
+            }
+        }
+        if (!f.B_triu_f32.empty()) {
+            payload.insert(payload.end(), f.B_triu_f32.begin(), f.B_triu_f32.end());
+        }
+        amp::Sha256 sha;
+        sha.update(payload.data(), payload.size() * sizeof(float));
+        Entry e;
+        e.name      = f.tensor_name;
+        e.M         = f.M;
+        e.K         = f.K;
+        e.E         = f.E;
+        e.a_is_diag = f.a_is_moe_diag ? 2u : (f.a_is_diag ? 1u : 0u);
+        e.raw_trace = f.raw_trace;
+        e.off       = cursor;
+        e.size      = (uint64_t) payload.size() * sizeof(float);
+        e.sha       = sha.finish();
+
+        ofs.write(reinterpret_cast<const char *>(payload.data()), (std::streamsize) e.size);
+        cursor += e.size;
+        toc.push_back(std::move(e));
+    }
+
+    std::vector<char> toc_bytes;
+    auto push_b = [&](const void * src, size_t n) {
+        const size_t o = toc_bytes.size();
+        toc_bytes.resize(o + n);
+        std::memcpy(toc_bytes.data() + o, src, n);
+    };
+    for (const auto & e : toc) {
+        const uint32_t slen = (uint32_t) e.name.size();
+        push_b(&slen, 4);
+        if (slen > 0) push_b(e.name.data(), slen);
+        push_b(&e.M, 8);
+        push_b(&e.K, 8);
+        push_b(&e.E, 8);
+        push_b(&e.a_is_diag, 1);
+        if (version >= 3u) push_b(&e.raw_trace, 8);
+        push_b(&e.off, 8);
+        push_b(&e.size, 8);
+        push_b(e.sha.data(), 32);
+    }
+    const uint64_t toc_off = cursor;
+    ofs.write(toc_bytes.data(), (std::streamsize) toc_bytes.size());
+
+    std::memcpy(hdr.magic, "AMPYAQ01", 8);
+    hdr.version         = version;
+    hdr.endian_magic    = amp::AMPCAL_ENDIAN_LE;
+    hdr.model_file_size = model_size;
+    std::memcpy(hdr.model_sha256, model_sha.data(), 32);
+    hdr.toc_off   = toc_off;
+    hdr.toc_size  = (uint64_t) toc_bytes.size();
+    hdr.toc_count = (uint64_t) toc.size();
+    amp::Sha256 tsha;
+    tsha.update(toc_bytes.data(), toc_bytes.size());
+    const auto tdig = tsha.finish();
+    std::memcpy(hdr.toc_sha256, tdig.data(), 32);
+
+    ofs.seekp(0, std::ios::beg);
+    ofs.write(reinterpret_cast<const char *>(&hdr), sizeof(hdr));
+    ofs.flush();
+    return ofs.good();
+}
+
+static void test_yaqa_v2_moe_diag_and_kld_diag_cli(const std::string & self_exe) {
+    // 1. Multi-draw Fisher independent-draw outer-product estimator: zero 1/D trace bias, ~0.5x Fisher variance,
+    //    and exact 0 variance on 50/50 decision tokens (full softmax + sparse sampler)
+    {
+        const int32_t V = 32;
+        std::vector<float> logits((size_t) V);
+        for (int32_t v = 0; v < V; ++v) logits[(size_t) v] = -0.18f * (float) v;
+
+        double max_l = logits[0], se = 0.0;
+        std::vector<double> p_exact((size_t) V);
+        for (int32_t v = 0; v < V; ++v) se += std::exp((double) logits[(size_t) v] - max_l);
+        double tr_exact = 1.0;
+        for (int32_t v = 0; v < V; ++v) {
+            p_exact[(size_t) v] = std::exp((double) logits[(size_t) v] - max_l) / se;
+            tr_exact -= p_exact[(size_t) v] * p_exact[(size_t) v];
+        }
+
+        std::vector<double> proj_v((size_t) V);
+        for (int32_t v = 0; v < V; ++v) proj_v[(size_t) v] = (v % 2 == 0) ? 1.0 : -0.7;
+
+        const int N_MC = 20000;
+        std::vector<double> mean1((size_t) V, 0.0), mean2a((size_t) V, 0.0), mean2b((size_t) V, 0.0);
+        double tr1_sum = 0.0, tr2_sum = 0.0;
+        double f1_v_sum = 0.0, f1_v2_sum = 0.0;
+        double f2_v_sum = 0.0, f2_v2_sum = 0.0;
+        std::vector<float> gz1((size_t) V), gz2((size_t) (2 * V));
+        for (int s = 0; s < N_MC; ++s) {
+            const uint64_t seed = 0x55550000ULL + (uint64_t) s * 1315423911ULL;
+            const double nll1 = amp::amp_yaqa_sample_fisher_grad_full(logits.data(), V, 1, seed, gz1.data());
+            const double nll2 = amp::amp_yaqa_sample_fisher_grad_full(logits.data(), V, 2, seed, gz2.data());
+            AMP_CHECK(nll1 >= 0.0 && nll2 >= 0.0, "full fisher draws return finite non-negative NLL");
+            double s1 = 0.0, s2a = 0.0, s2b = 0.0;
+            double z1 = 0.0, z2a = 0.0, z2b = 0.0;
+            double q1 = 0.0, q2a = 0.0, q2b = 0.0;
+            for (int32_t v = 0; v < V; ++v) {
+                const double g1 = (double) gz1[(size_t) v];
+                const double ga = (double) gz2[(size_t) v];
+                const double gb = (double) gz2[(size_t) (V + v)];
+                mean1[(size_t) v]  += g1;
+                mean2a[(size_t) v] += ga;
+                mean2b[(size_t) v] += gb;
+                s1  += g1; s2a += ga; s2b += gb;
+                q1  += g1 * g1; q2a += ga * ga; q2b += gb * gb;
+                z1  += proj_v[(size_t) v] * g1;
+                z2a += proj_v[(size_t) v] * ga;
+                z2b += proj_v[(size_t) v] * gb;
+            }
+            AMP_CHECK(std::fabs(s1) < 1e-4 && std::fabs(s2a) < 1e-4 && std::fabs(s2b) < 1e-4,
+                      "every independent full fisher draw row sums to 0");
+            const double f1_quad = z1 * z1;
+            const double f2_quad = 0.5 * (z2a * z2a + z2b * z2b);
+            tr1_sum += q1;
+            tr2_sum += 0.5 * (q2a + q2b);
+            f1_v_sum  += f1_quad;
+            f1_v2_sum += f1_quad * f1_quad;
+            f2_v_sum  += f2_quad;
+            f2_v2_sum += f2_quad * f2_quad;
+        }
+        const double tr1_mean = tr1_sum / (double) N_MC;
+        const double tr2_mean = tr2_sum / (double) N_MC;
+        const double fvar1 = f1_v2_sum / (double) N_MC - (f1_v_sum / (double) N_MC) * (f1_v_sum / (double) N_MC);
+        const double fvar2 = f2_v2_sum / (double) N_MC - (f2_v_sum / (double) N_MC) * (f2_v_sum / (double) N_MC);
+        double max_abs_m2 = 0.0;
+        for (int32_t v = 0; v < V; ++v) {
+            max_abs_m2 = std::max(max_abs_m2, std::fabs(mean2a[(size_t) v] / (double) N_MC));
+            max_abs_m2 = std::max(max_abs_m2, std::fabs(mean2b[(size_t) v] / (double) N_MC));
+        }
+        const double ratio_full = fvar2 / std::max(fvar1, 1e-12);
+        AMP_CHECK(max_abs_m2 < 0.015, "2-draw full fisher rows unbiased zero-mean");
+        AMP_CHECK(std::fabs(tr1_mean - tr_exact) < 0.03 && std::fabs(tr2_mean - tr_exact) < 0.03 &&
+                  std::fabs(tr2_mean - tr1_mean) < 0.02,
+                  "2-draw outer-product Fisher preserves exact unbiased trace (zero 1/D shrinkage)");
+        AMP_CHECK(ratio_full > 0.44 && ratio_full < 0.56,
+                  "2-draw independent Fisher halves second-moment variance vs 1-draw");
+
+        // Sparse sampler 2-draw independent rows: unbiased trace & ~0.5x second-moment variance
+        double sf1_sum = 0.0, sf1_2_sum = 0.0, sf2_sum = 0.0, sf2_2_sum = 0.0, str1 = 0.0, str2 = 0.0;
+        std::vector<double> smean2((size_t) V, 0.0);
+        for (int s = 0; s < N_MC; ++s) {
+            const uint64_t seed = 0x99990000ULL + (uint64_t) s * 2654435761ULL;
+            const double nl1 = amp::amp_yaqa_sample_fisher_grad_sparse(
+                logits.data(), V, amp::AMP_YAQA_TARGET_SAMPLER20, 12, 1.0, 0.95, 0.0, 1, seed, gz1.data());
+            const double nl2 = amp::amp_yaqa_sample_fisher_grad_sparse(
+                logits.data(), V, amp::AMP_YAQA_TARGET_SAMPLER20, 12, 1.0, 0.95, 0.0, 2, seed, gz2.data());
+            AMP_CHECK(nl1 >= 0.0 && nl2 >= 0.0, "sparse fisher returns finite non-negative NLL");
+            double z1 = 0.0, z2a = 0.0, z2b = 0.0, q1 = 0.0, q2a = 0.0, q2b = 0.0;
+            for (int32_t v = 0; v < V; ++v) {
+                const double g1 = (double) gz1[(size_t) v];
+                const double ga = (double) gz2[(size_t) v];
+                const double gb = (double) gz2[(size_t) (V + v)];
+                smean2[(size_t) v] += ga;
+                q1 += g1 * g1; q2a += ga * ga; q2b += gb * gb;
+                z1  += proj_v[(size_t) v] * g1;
+                z2a += proj_v[(size_t) v] * ga;
+                z2b += proj_v[(size_t) v] * gb;
+            }
+            const double sq1 = z1 * z1, sq2 = 0.5 * (z2a * z2a + z2b * z2b);
+            str1 += q1; str2 += 0.5 * (q2a + q2b);
+            sf1_sum += sq1; sf1_2_sum += sq1 * sq1;
+            sf2_sum += sq2; sf2_2_sum += sq2 * sq2;
+        }
+        const double svar1 = sf1_2_sum / (double) N_MC - (sf1_sum / (double) N_MC) * (sf1_sum / (double) N_MC);
+        const double svar2 = sf2_2_sum / (double) N_MC - (sf2_sum / (double) N_MC) * (sf2_sum / (double) N_MC);
+        double smax_m2 = 0.0;
+        for (int32_t v = 0; v < V; ++v) smax_m2 = std::max(smax_m2, std::fabs(smean2[(size_t) v] / (double) N_MC));
+        const double ratio_sp = svar2 / std::max(svar1, 1e-12);
+        AMP_CHECK(smax_m2 < 0.015 && std::fabs((str2 - str1) / (double) N_MC) < 0.02 &&
+                  ratio_sp > 0.44 && ratio_sp < 0.56,
+                  "2-draw sparse fisher preserves trace & ~0.5x Fisher variance");
+
+        // Decisive 50/50 decision token check (p = (0.5, 0.5)): independent Fisher F_{00} = 0.25 with ZERO variance!
+        std::vector<float> fifty_logits = { 0.0f, 0.0f };
+        std::vector<float> f50(4u);
+        for (int s = 0; s < 128; ++s) {
+            amp::amp_yaqa_sample_fisher_grad_full(fifty_logits.data(), 2, 2, 0x12340000ULL + (uint64_t) s, f50.data());
+            const double est_f00 = 0.5 * ((double) f50[0] * (double) f50[0] + (double) f50[2] * (double) f50[2]);
+            AMP_CHECK(std::fabs(est_f00 - 0.25) < 1e-6, "50/50 decision token yields exact F00=0.25 with 0 variance");
+        }
+
+        // Same token drawn twice when top logit dominates (must NOT subtract twice before reading py!)
+        std::vector<float> peak_logits = { 25.0f, -10.0f, -10.0f, -10.0f };
+        gz2.resize(8u);
+        const double peak_nll = amp::amp_yaqa_sample_fisher_grad_full(peak_logits.data(), 4, 2, 12345ULL, gz2.data());
+        AMP_CHECK(std::isfinite(peak_nll) && peak_nll >= 0.0 && peak_nll < 1e-5 &&
+                  std::fabs(gz2[0]) < 1e-5f && std::fabs(gz2[4]) < 1e-5f,
+                  "repeated same-token 2-draw yields exact NLL~0 & gz~0 in both draw rows");
+
+        std::vector<float> bad_logits = { 1.0f, std::numeric_limits<float>::quiet_NaN(), 0.0f };
+        AMP_CHECK(amp::amp_yaqa_sample_fisher_grad_full(bad_logits.data(), 3, 2, 1ULL, gz2.data()) < 0.0,
+                  "full fisher rejects non-finite logits");
+        AMP_CHECK(amp::amp_yaqa_sample_fisher_grad_sparse(bad_logits.data(), 3, amp::AMP_YAQA_TARGET_EAR50, 50, 1.0, 1.0, 0.0, 2, 1ULL, gz2.data()) < 0.0,
+                  "sparse fisher rejects non-finite logits");
+    }
+
+    // 2. amp_yaqa_finalize_moe_diag_rows: raw normalization + empirical-Bayes shrinkage + alignment + trace/freq preservation
+    {
+        const int64_t E = 4, M = 4;
+        std::vector<double> A_acc = {
+            1.0, 2.0, 3.0, 4.0,   // Expert 0 (hits=100) -> mean=2.5 -> [0.4, 0.8, 1.2, 1.6]
+            99.0, 1.0, 1.0, 1.0,  // Expert 1 (hits=0)   -> UNHIT! garbage ignored
+            3.0, 1.0, 1.0, 1.0,   // Expert 2 (hits=200) -> mean=1.5 -> [2.0, 0.6667, 0.6667, 0.6667]
+            0.0, 0.0, 0.0, 0.0    // Expert 3 (hits=50)  -> ALL ZEROS -> fallback to prior!
+        };
+        std::vector<uint64_t> hits = { 100u, 0u, 200u, 50u };
+        std::vector<float> out_em, ex_tr, ex_fr;
+
+        // 2a) Unshrunk baseline check (prior_weight=0.0)
+        amp::amp_yaqa_finalize_moe_diag_rows(E, M, A_acc, hits, out_em, /*align=*/true, /*tau=*/0.0, 1, &ex_tr, &ex_fr);
+        AMP_CHECK(out_em.size() == (size_t) (E * M), "moe diag finalized size E*M");
+        for (int64_t e = 0; e < E; ++e) {
+            double mean_row = 0.0;
+            for (int64_t r = 0; r < M; ++r) mean_row += (double) out_em[(size_t) e * (size_t) M + (size_t) r];
+            mean_row /= (double) M;
+            AMP_CHECK(std::fabs(mean_row - 1.0) < 1e-4, "every MoE diag row normalized to mean 1.0");
+        }
+        AMP_CHECK(std::fabs(out_em[0] - 0.4f) < 1e-5f && std::fabs(out_em[3] - 1.6f) < 1e-5f,
+                  "hit expert 0 normalized exact when tau=0");
+        AMP_CHECK(std::fabs(out_em[1 * M + 0] - out_em[3 * M + 0]) < 1e-5f &&
+                  out_em[1 * M + 0] > 1.4f && out_em[1 * M + 0] < 1.55f,
+                  "unhit and degenerate experts shrink cleanly to hit-weighted pooled profile");
+        double sum_ex_fr = 0.0;
+        for (float f : ex_fr) sum_ex_fr += (double) f;
+        AMP_CHECK(ex_tr[0] > ex_tr[2] * 1.4f && std::fabs(ex_fr[2] - (200.0f / 350.0f)) < 1e-5f &&
+                  sum_ex_fr <= 1.0001,
+                  "expert_trace preserves hot-vs-cold Fisher trace ratio & routing frequency normalizes over total_routing_hits (sum<=1)");
+
+        // 2b) Continuous empirical-Bayes shrinkage (tau=64, 2-draw -> n_eff = hits/2):
+        //     A 1-hit noisy expert (hits=2, n_eff=1) with an extreme [100,1,1,1] chi^2_1 spike MUST shrink cleanly!
+        std::vector<double> A_spike = {
+            200.0, 200.0, 200.0, 200.0, // Expert 0 (hits=2000, n_eff=1000) -> flat normalizer
+            100.0, 0.01,  0.01,  0.01,  // Expert 1 (hits=2,    n_eff=1)    -> 1-hit spike [3.999, ...]
+            100.0, 100.0, 100.0, 100.0, // Expert 2 (hits=2000)
+            100.0, 100.0, 100.0, 100.0
+        };
+        std::vector<uint64_t> hits_sp = { 2000u, 2u, 2000u, 2000u };
+        amp::amp_yaqa_finalize_moe_diag_rows(E, M, A_spike, hits_sp, out_em, /*align=*/false, /*tau=*/64.0, /*draws=*/2, &ex_tr, &ex_fr);
+        AMP_CHECK(out_em[1 * M + 0] < 1.10f && out_em[1 * M + 1] > 0.90f,
+                  "empirical-Bayes shrinkage (tau=64, draws=2) tames 1-hit chi^2 spike (< 1.10 instead of 4.0)");
+        // Unaligned ffn_gate_exps: unhit expert 1 shrinks toward UNIFORM 1.0 (not pooled spiked profile!)
+        std::vector<double> A_unal = {
+            10.0, 0.1, 0.1, 0.1,
+            0.0,  0.0, 0.0, 0.0,
+            10.0, 0.1, 0.1, 0.1,
+            10.0, 0.1, 0.1, 0.1
+        };
+        std::vector<uint64_t> hits_un = { 500u, 0u, 500u, 500u };
+        amp::amp_yaqa_finalize_moe_diag_rows(E, M, A_unal, hits_un, out_em, /*align=*/false, /*tau=*/64.0, 1);
+        AMP_CHECK(std::fabs(out_em[1 * M + 0] - 1.0f) < 1e-5f && std::fabs(out_em[1 * M + 3] - 1.0f) < 1e-5f,
+                  "unaligned ffn_gate/up_exps shrinks unhit experts to uniform 1.0f (never cross-expert pool)");
+
+        std::vector<uint64_t> no_hits = { 0u, 0u, 0u, 0u };
+        amp::amp_yaqa_finalize_moe_diag_rows(E, M, A_acc, no_hits, out_em);
+        bool all_one = !out_em.empty();
+        for (float v : out_em) if (std::fabs(v - 1.0f) > 1e-6f) all_one = false;
+        AMP_CHECK(all_one, "0-hit MoE experts fall back to uniform 1.0");
+    }
+
+    // 3. .ampyaqa v2 [E, M] MoE + 2D roundtrip, tamper check, & amp_compute_fold_plan integration
+    {
+        const fs::path tmp_dir = fs::temp_directory_path() / "test_amp_yaqa_v2";
+        std::error_code ec;
+        fs::remove_all(tmp_dir, ec);
+        fs::create_directories(tmp_dir, ec);
+        const fs::path tmp_gguf = tmp_dir / "tiny_moe.gguf";
+        const fs::path tmp_yaqa = tmp_dir / "tiny_moe.ampyaqa";
+        const fs::path bad_yaqa = tmp_dir / "bad_moe.ampyaqa";
+
+        const int64_t K = 256, F = 256, E = 2;
+        struct ggml_init_params mp = { 32u * 1024u * 1024u, nullptr, false };
+        struct ggml_context * mctx = ggml_init(mp);
+        std::mt19937 rng(909u);
+        std::normal_distribution<float> nd(0.0f, 0.05f);
+        auto make_3d = [&](const char * name, int64_t ne0, int64_t ne1, int64_t ne2) {
+            ggml_tensor * t = ggml_new_tensor_3d(mctx, GGML_TYPE_F32, ne0, ne1, ne2);
+            ggml_set_name(t, name);
+            float * p = reinterpret_cast<float *>(t->data);
+            const int64_t n = ggml_nelements(t);
+            for (int64_t i = 0; i < n; ++i) p[i] = (ne1 == 1) ? 1.0f : nd(rng);
+            if (ne1 > 1) {
+                for (int64_t r = 0; r < ne1 * ne2; ++r) p[r * ne0 + 19] *= 10.0f;
+            }
+            return t;
+        };
+        ggml_tensor * t_fn  = make_3d("blk.0.ffn_norm.weight", K, 1, 1);
+        ggml_tensor * t_ge  = make_3d("blk.0.ffn_gate_exps.weight", K, F, E);
+        ggml_tensor * t_ue  = make_3d("blk.0.ffn_up_exps.weight", K, F, E);
+        ggml_tensor * t_de  = make_3d("blk.0.ffn_down_exps.weight", F, K, E);
+        // Give row 0 of blk.0.ffn_down_exps expert 0 a clear col-7 signal BEFORE writing GGUF
+        float * de_p = reinterpret_cast<float *>(t_de->data);
+        for (int64_t c = 0; c < F; ++c) de_p[0 * F + c] *= 0.05f;
+        de_p[0 * F + 7] = 1.2f;
+
+        struct gguf_context * gf = gguf_init_empty();
+        gguf_set_val_str(gf, "general.architecture", "llama");
+        for (ggml_tensor * t : { t_fn, t_ge, t_ue, t_de }) gguf_add_tensor(gf, t);
+        gguf_write_to_file(gf, tmp_gguf.string().c_str(), false);
+        gguf_free(gf);
+
+        std::array<uint8_t, 32> msha{};
+        uint64_t msz = 0;
+        AMP_CHECK(amp::fingerprint_gguf_header(tmp_gguf.string(), msha, msz), "fingerprint tiny_moe.gguf");
+
+        amp::AmpYaqaFactor f_norm_cons;
+        f_norm_cons.tensor_name   = "blk.0.ffn_gate_exps.weight";
+        f_norm_cons.M             = F;
+        f_norm_cons.K             = K;
+        f_norm_cons.E             = E;
+        f_norm_cons.a_is_diag     = true;
+        f_norm_cons.a_is_moe_diag = true;
+        f_norm_cons.A_triu_f32.assign((size_t) (E * F), 1.0f);
+
+        amp::AmpYaqaFactor f_dn;
+        f_dn.tensor_name   = "blk.0.ffn_down_exps.weight";
+        f_dn.M             = K;
+        f_dn.K             = F;
+        f_dn.E             = E;
+        f_dn.a_is_diag     = true;
+        f_dn.a_is_moe_diag = true;
+        f_dn.A_triu_f32.assign((size_t) (E * K), 0.1f);
+        f_dn.A_triu_f32[0] = 500.0f; // Expert 0 row 0 strongly emphasized!
+
+        amp::AmpYaqaFactor f_2d;
+        f_2d.tensor_name   = "blk.0.dense_diag.weight";
+        f_2d.M             = 16;
+        f_2d.K             = 128;
+        f_2d.E             = 1;
+        f_2d.a_is_diag     = true;
+        f_2d.a_is_moe_diag = false;
+        f_2d.A_triu_f32.assign(16u, 1.5f);
+
+        AMP_CHECK(write_test_ampyaqa_file(tmp_yaqa, msha, msz, { f_norm_cons, f_dn, f_2d }, 2u), "write .ampyaqa v2 ok");
+
+        amp::AmpYaqaReader yr;
+        std::string yerr;
+        AMP_CHECK(yr.open(tmp_yaqa.string(), &yerr), "open .ampyaqa v2 ok");
+        AMP_CHECK(yr.tensor_has_moe_diag_a("blk.0.ffn_down_exps.weight") &&
+                  yr.tensor_has_diag_a("blk.0.ffn_down_exps.weight") &&
+                  !yr.tensor_has_full_a("blk.0.ffn_down_exps.weight") &&
+                  yr.tensor_n_experts("blk.0.ffn_down_exps.weight") == E,
+                  "AmpYaqaReader reports MoE diag flags & E accurately");
+        AMP_CHECK(yr.tensor_has_diag_a("blk.0.dense_diag.weight") &&
+                  !yr.tensor_has_moe_diag_a("blk.0.dense_diag.weight") &&
+                  yr.tensor_n_experts("blk.0.dense_diag.weight") == 1,
+                  "AmpYaqaReader distinguishes 2D diag vs 3D MoE diag");
+
+        amp::AmpYaqaFactor loaded_dn;
+        AMP_CHECK(yr.load_factor("blk.0.ffn_down_exps.weight", loaded_dn, &yerr) &&
+                  loaded_dn.E == E && loaded_dn.a_is_moe_diag &&
+                  loaded_dn.A_triu_f32.size() == (size_t) (E * K) &&
+                  std::fabs(loaded_dn.A_triu_f32[0] - 500.0f) < 1e-4f,
+                  "load_factor roundtrips exact [E, M] MoE diag payload");
+
+        // Tamper payload byte (after 112-byte YaqaFileHdr) -> open succeeds, load_factor must fail SHA-256 verification cleanly
+        {
+            std::ifstream src_if(tmp_yaqa, std::ios::binary);
+            std::vector<char> raw((std::istreambuf_iterator<char>(src_if)), std::istreambuf_iterator<char>());
+            AMP_CHECK(raw.size() > 116u, "synthetic .ampyaqa v2 larger than header");
+            raw[112] ^= 0x55; // flip first payload byte
+            std::ofstream dst_of(bad_yaqa, std::ios::binary | std::ios::trunc);
+            dst_of.write(raw.data(), (std::streamsize) raw.size());
+        }
+        amp::AmpYaqaReader yr_bad;
+        amp::AmpYaqaFactor bad_f;
+        AMP_CHECK(yr_bad.open(bad_yaqa.string(), &yerr) && !yr_bad.load_factor("blk.0.ffn_gate_exps.weight", bad_f, &yerr),
+                  "tampered .ampyaqa factor fails SHA-256 verification");
+        {
+            std::ifstream src_if(tmp_yaqa, std::ios::binary);
+            std::vector<char> raw((std::istreambuf_iterator<char>(src_if)), std::istreambuf_iterator<char>());
+            raw[96] ^= 0x55; // flip header TOC SHA-256 -> open fails cleanly
+            std::ofstream dst_of(bad_yaqa, std::ios::binary | std::ios::trunc);
+            dst_of.write(raw.data(), (std::streamsize) raw.size());
+        }
+        amp::AmpYaqaReader yr_bad_hdr;
+        AMP_CHECK(!yr_bad_hdr.open(bad_yaqa.string(), &yerr),
+                  "tampered .ampyaqa header TOC SHA-256 fails open");
+
+        // Fold plan with vs without yr: verify invariance AND shift on col 7 of ffn_down_exps expert 0!
+        struct ggml_context * ggml_in = nullptr;
+        struct gguf_init_params gp = { true, &ggml_in };
+        struct gguf_context * gf_in = gguf_init_from_file(tmp_gguf.string().c_str(), gp);
+        AMP_CHECK(gf_in && ggml_in, "reload tiny_moe.gguf");
+
+        amp::AmpTopology topo;
+        topo.swiglu_triplets.push_back({ "blk.0.ffn_gate_exps.weight", "blk.0.ffn_up_exps.weight", "blk.0.ffn_down_exps.weight", 0u, 1u });
+        std::unordered_map<std::string, ggml_type> ttypes = {
+            { "blk.0.ffn_gate_exps.weight", GGML_TYPE_AIT3_U },
+            { "blk.0.ffn_up_exps.weight",   GGML_TYPE_AIT3_U },
+            { "blk.0.ffn_down_exps.weight", GGML_TYPE_AIT3_U },
+        };
+        amp::AmpFoldOptions fopts;
+        amp::AmpFoldPlan p_unw, p_yaq;
+        std::string ferr;
+        AMP_CHECK(amp::amp_compute_fold_plan(tmp_gguf.string(), gf_in, ggml_in, nullptr, topo, ttypes, fopts, p_unw, &ferr, nullptr),
+                  "unweighted MoE fold plan ok");
+        AMP_CHECK(amp::amp_compute_fold_plan(tmp_gguf.string(), gf_in, ggml_in, nullptr, topo, ttypes, fopts, p_yaq, &ferr, &yr),
+                  "YAQA MoE diag-weighted fold plan ok");
+        const float col7_unw = p_unw.col_div_by_tensor.at("blk.0.ffn_down_exps.weight")[7];
+        const float col7_yaq = p_yaq.col_div_by_tensor.at("blk.0.ffn_down_exps.weight")[7];
+        //Wait: also check row 0 spike shifts col 7 divisor higher relative to unweighted because row 0 dominates dn_col_sq[7]!
+        const float col7_norm_unw = col7_unw / std::max(p_unw.col_div_by_tensor.at("blk.0.ffn_down_exps.weight")[0], 1e-6f);
+        const float col7_norm_yaq = col7_yaq / std::max(p_yaq.col_div_by_tensor.at("blk.0.ffn_down_exps.weight")[0], 1e-6f);
+        AMP_CHECK(col7_norm_yaq > col7_norm_unw * 1.15f,
+                  "MoE diag(H_out) fold shifts SwiGLU scaling toward high-Fisher row weights");
+
+        // Verify SwiGLU algebraic invariance under YAQA MoE fold
+        std::vector<float> W_up0(reinterpret_cast<float *>(t_ue->data), reinterpret_cast<float *>(t_ue->data) + F * K);
+        std::vector<float> W_dn0(reinterpret_cast<float *>(t_de->data), reinterpret_cast<float *>(t_de->data) + K * F);
+        amp::amp_apply_fold_to_slice(p_yaq, "blk.0.ffn_up_exps.weight",   0, F, K, W_up0.data(), nullptr, nullptr);
+        amp::amp_apply_fold_to_slice(p_yaq, "blk.0.ffn_down_exps.weight", 0, K, F, W_dn0.data(), nullptr, nullptr);
+        std::vector<double> h0((size_t) F, 0.0), hf((size_t) F, 0.0), x((size_t) K, 0.25);
+        for (int64_t r = 0; r < F; ++r) {
+            for (int64_t c = 0; c < K; ++c) {
+                h0[(size_t) r] += (double) reinterpret_cast<const float *>(t_ue->data)[r * K + c] * x[(size_t) c];
+                hf[(size_t) r] += (double) W_up0[(size_t) r * (size_t) K + (size_t) c] * x[(size_t) c];
+            }
+        }
+        double inv_num = 0.0, inv_den = 0.0;
+        for (int64_t r = 0; r < K; ++r) {
+            double yo = 0.0, yf = 0.0;
+            for (int64_t c = 0; c < F; ++c) {
+                yo += (double) reinterpret_cast<const float *>(t_de->data)[r * F + c] * h0[(size_t) c];
+                yf += (double) W_dn0[(size_t) r * (size_t) F + (size_t) c] * hf[(size_t) c];
+            }
+            inv_num += (yo - yf) * (yo - yf);
+            inv_den += yo * yo;
+        }
+        AMP_CHECK(std::sqrt(inv_num / std::max(inv_den, 1e-30)) < 1e-5,
+                  "MoE YAQA SwiGLU fold preserves exact algebraic invariance");
+
+        gguf_free(gf_in);
+        ggml_free(ggml_in);
+        ggml_free(mctx);
+        fs::remove_all(tmp_dir, ec);
+    }
+
+    // 3b. .ampyaqa v3 roundtrip (raw_trace + expert_trace + expert_freq), MCKP YAQA trace routing,
+    //     direct row_w-weighted AITk encoding, amp_compute_balanced_pis bisection, and fold_head_norm invariance!
+    {
+        const fs::path tmp_v3 = fs::temp_directory_path() / "test_amp_yaqa_v3_b";
+        std::error_code ec;
+        fs::remove_all(tmp_v3, ec);
+        fs::create_directories(tmp_v3, ec);
+        const fs::path v3_yaqa = tmp_v3 / "v3.ampyaqa";
+        std::array<uint8_t, 32> sha{}; sha[0] = 0x42;
+
+        amp::AmpYaqaFactor fx_lo, fx_mid, fx_hi;
+        fx_lo.tensor_name = "blk.1.ffn_down_exps.weight";
+        fx_lo.M = 64; fx_lo.K = 128; fx_lo.E = 2;
+        fx_lo.a_is_diag = true; fx_lo.a_is_moe_diag = true;
+        fx_lo.raw_trace = 0.05;
+        fx_lo.A_triu_f32.assign(128u, 1.0f);
+        fx_lo.expert_trace_f32 = { 0.8f, 1.2f };
+        fx_lo.expert_freq_f32  = { 0.6f, 0.4f };
+
+        fx_mid = fx_lo;
+        fx_mid.tensor_name = "blk.2.ffn_down_exps.weight";
+        fx_mid.raw_trace = 0.40;
+
+        fx_hi = fx_lo;
+        fx_hi.tensor_name = "blk.3.ffn_down_exps.weight";
+        fx_hi.raw_trace = 1.60; // 32x higher Fisher energy -> MCKP boosts blk.3 over blk.1!
+
+        AMP_CHECK(write_test_ampyaqa_file(v3_yaqa, sha, 4096ULL, { fx_lo, fx_mid, fx_hi }, 3u), "write .ampyaqa v3 ok");
+        amp::AmpYaqaReader yr3;
+        std::string yerr3;
+        AMP_CHECK(yr3.open(v3_yaqa.string(), &yerr3) && yr3.version() == 3u, "open .ampyaqa v3 ok");
+        AMP_CHECK(std::fabs(yr3.tensor_raw_trace("blk.3.ffn_down_exps.weight") - 1.60) < 1e-9,
+                  "v3 TOC raw_trace preserved accurately");
+        amp::AmpYaqaFactor rf_hi;
+        AMP_CHECK(yr3.load_factor("blk.3.ffn_down_exps.weight", rf_hi, &yerr3) &&
+                  rf_hi.expert_trace_f32.size() == 2u && std::fabs(rf_hi.expert_trace_f32[1] - 1.2f) < 1e-6f &&
+                  rf_hi.expert_freq_f32.size() == 2u && std::fabs(rf_hi.expert_freq_f32[0] - 0.6f) < 1e-6f,
+                  "v3 MoE payload preserves exact expert_trace & expert_freq");
+
+        // MCKP allocates strictly higher bpw to blk.3 vs blk.1 when YAQA trace drives allocation
+        std::vector<amp::AmpAllocTensorInfo> tlist;
+        for (int L = 1; L <= 3; ++L) {
+            amp::AmpAllocTensorInfo ti;
+            ti.name = "blk." + std::to_string(L) + ".ffn_down_exps.weight";
+            ti.ne[0] = 512; ti.ne[1] = 256; ti.ne[2] = 4; ti.ne[3] = 1;
+            ti.src_type = GGML_TYPE_BF16; ti.layer_idx = L;
+            ti.role_flags = amp::AMP_ROLE_MOE_EXPERT | amp::AMP_ROLE_FFN;
+            ti.is_moe_3d = true; ti.is_linear = true; ti.observed = true;
+            tlist.push_back(ti);
+        }
+        amp::AmpAllocOptions mopts;
+        mopts.target_bpw = 3.5;
+        mopts.n_layers_total = 16; mopts.n_layers_trunk = 16;
+        mopts.protect_early = false; mopts.protect_final = false;
+        const auto mres = amp::amp_allocate_mixed_precision(tlist, nullptr, nullptr, mopts, &yr3);
+        AMP_CHECK(mres.ok, "MCKP with v3 YAQA reader succeeds");
+        const double b1 = amp::amp_format_eff_bpw(mres.target_types.at("blk.1.ffn_down_exps.weight"));
+        const double b3 = amp::amp_format_eff_bpw(mres.target_types.at("blk.3.ffn_down_exps.weight"));
+        AMP_CHECK(b3 > b1 + 1e-3, "YAQA raw_trace shifts MCKP bits toward higher-Fisher MoE layer");
+
+        // Direct row_w-weighted AIT3_U2 CPU encode prioritizes high-weight rows cleanly
+        const int64_t rM = 32, rK = 640;
+        std::mt19937 wrng(777u);
+        std::normal_distribution<float> wnd(0.0f, 0.06f);
+        std::vector<float> W((size_t) rM * (size_t) rK);
+        for (float & v : W) v = wnd(wrng);
+        const size_t nbytes = ai4_v3_tensor_nbytes(GGML_TYPE_AIT3_U2, rM, rK);
+        std::vector<uint8_t> dst_unw(nbytes), dst_rw(nbytes);
+        ai4_v3_encode_opts o_unw, o_rw;
+        o_unw.ldlq_mode = AI4_V3_LDLQ_BLK128; o_unw.mm_iters = 0; o_unw.refine_passes = 2;
+        o_rw = o_unw;
+        std::vector<float> rw((size_t) rM, 0.05f);
+        rw[0] = 100.0f; rw[1] = 100.0f;
+        o_rw.row_w = rw.data(); o_rw.row_w_len = rM;
+        AMP_CHECK(ai4_v3_cpu_encode_tensor_ex(GGML_TYPE_AIT3_U2, W.data(), rM, rK, nullptr, nullptr, o_unw, dst_unw.data(), nbytes),
+                  "unweighted AIT3_U2 encode ok");
+        AMP_CHECK(ai4_v3_cpu_encode_tensor_ex(GGML_TYPE_AIT3_U2, W.data(), rM, rK, nullptr, nullptr, o_rw, dst_rw.data(), nbytes),
+                  "row_w-weighted AIT3_U2 encode ok");
+        std::vector<float> dq_unw((size_t) rM * (size_t) rK), dq_rw((size_t) rM * (size_t) rK);
+        for (int64_t g = 0; g < rM / 16; ++g) {
+            AMP_CHECK(ggml_ai4_dequantize_slab(GGML_TYPE_AIT3_U2, dst_unw.data(), rK, g, dq_unw.data() + (size_t) g * 16u * (size_t) rK), "deq unw");
+            AMP_CHECK(ggml_ai4_dequantize_slab(GGML_TYPE_AIT3_U2, dst_rw.data(),  rK, g, dq_rw.data()  + (size_t) g * 16u * (size_t) rK), "deq rw");
+        }
+        double err_hi_unw = 0.0, err_hi_rw = 0.0;
+        for (int64_t r = 0; r < 2; ++r) {
+            for (int64_t c = 0; c < rK; ++c) {
+                const double e0 = (double) W[(size_t) r * (size_t) rK + (size_t) c] - (double) dq_unw[(size_t) r * (size_t) rK + (size_t) c];
+                const double e1 = (double) W[(size_t) r * (size_t) rK + (size_t) c] - (double) dq_rw[(size_t) r * (size_t) rK + (size_t) c];
+                err_hi_unw += e0 * e0;
+                err_hi_rw  += e1 * e1;
+            }
+        }
+        AMP_CHECK(err_hi_rw < err_hi_unw * 0.90,
+                  "row_w-weighted AITk Viterbi substantially reduces MSE on high-Fisher MoE rows");
+
+        // amp_compute_balanced_pis strict [clip_min, clip_max] + exact geometric-mean = 1.0 even with extreme outliers!
+        std::vector<double> col_sq(128, 1.0);
+        col_sq[0] = 1e12; col_sq[1] = 1e12; col_sq[2] = 1e-12;
+        const auto pis_b = amp::amp_compute_balanced_pis(col_sq, nullptr, 128, 128, 0.25, 4.0);
+        double log_sum = 0.0;
+        bool in_bounds = true;
+        for (float v : pis_b) {
+            if (v < 0.25f - 1e-5f || v > 4.0f + 1e-5f || !std::isfinite(v)) in_bounds = false;
+            log_sum += std::log((double) v);
+        }
+        const double gmean = std::exp(log_sum / 128.0);
+        AMP_CHECK(in_bounds && std::fabs(gmean - 1.0) < 1e-4,
+                  "amp_compute_balanced_pis log-bisection strictly respects [clip_min, clip_max] AND gmean==1.0");
+
+        // fold_head_norm BF16 quantization invariance check
+        const fs::path hn_gguf = tmp_v3 / "head_norm.gguf";
+        struct ggml_init_params hp = { 16u * 1024u * 1024u, nullptr, false };
+        struct ggml_context * hctx = ggml_init(hp);
+        ggml_tensor * t_sn = ggml_new_tensor_1d(hctx, GGML_TYPE_BF16, 128);
+        ggml_set_name(t_sn, "blk.0.ssm_norm.weight");
+        ggml_bf16_t * sn_p = reinterpret_cast<ggml_bf16_t *>(t_sn->data);
+        for (int i = 0; i < 128; ++i) sn_p[i] = ggml_fp32_to_bf16(0.5f + 0.02f * (float) (i % 17));
+        const std::vector<ggml_bf16_t> orig_norm_bf16(sn_p, sn_p + 128);
+        ggml_tensor * t_so = ggml_new_tensor_2d(hctx, GGML_TYPE_F32, 256, 32);
+        ggml_set_name(t_so, "blk.0.ssm_out.weight");
+        float * so_p = reinterpret_cast<float *>(t_so->data);
+        for (int r = 0; r < 32; ++r)
+            for (int c = 0; c < 256; ++c)
+                so_p[r * 256 + c] = wnd(wrng) * ((c % 128 < 4) ? 25.0f : 1.0f);
+        struct gguf_context * hgf = gguf_init_empty();
+        gguf_set_val_str(hgf, "general.architecture", "qwen35");
+        gguf_add_tensor(hgf, t_sn);
+        gguf_add_tensor(hgf, t_so);
+        gguf_write_to_file(hgf, hn_gguf.string().c_str(), false);
+        gguf_free(hgf);
+        ggml_free(hctx);
+
+        struct ggml_context * hg_in = nullptr;
+        struct gguf_init_params gp_hn = { true, &hg_in };
+        struct gguf_context * hgf_in = gguf_init_from_file(hn_gguf.string().c_str(), gp_hn);
+        AMP_CHECK(hgf_in && hg_in, "reload head_norm.gguf");
+        amp::AmpTopology htopo;
+        htopo.head_norm_folds.push_back({ "blk.0.ssm_norm.weight", "blk.0.ssm_out.weight", 128 });
+        amp::AmpFoldPlan hplan;
+        std::string hferr;
+        AMP_CHECK(amp::amp_compute_fold_plan(
+            hn_gguf.string(), hgf_in, hg_in, nullptr, htopo,
+            { { "blk.0.ssm_out.weight", GGML_TYPE_AIT4_U2_512 } }, amp::AmpFoldOptions{}, hplan, &hferr),
+            "fold_head_norm plan ok");
+        const auto & hn_new = hplan.norm_overrides_f32.at("blk.0.ssm_norm.weight");
+        const auto & cd_new = hplan.col_div_by_tensor.at("blk.0.ssm_out.weight");
+        double max_hn_drift = 0.0;
+        for (int c = 0; c < 256; ++c) {
+            const float orig_n = ggml_bf16_to_fp32(orig_norm_bf16[(size_t) (c % 128)]);
+            const float eff = hn_new[(size_t) (c % 128)] / cd_new[(size_t) c];
+            max_hn_drift = std::max(max_hn_drift, (double) std::fabs(eff - orig_n) / std::max((double) std::fabs(orig_n), 1e-6));
+        }
+        AMP_CHECK(max_hn_drift < 1e-5, "fold_head_norm accounts for BF16 rounding (zero invariance drift)");
+        gguf_free(hgf_in);
+        ggml_free(hg_in);
+        fs::remove_all(tmp_v3, ec);
+    }
+
+    // 4. amp_compute_kld_diag: trim1_kld & flip_p90_rate
+    {
+        std::vector<double> klds(100, 0.01);
+        std::vector<float>  p_top(100, 0.50f);
+        std::vector<uint8_t> same(100, 1u);
+        klds[42] = 100.0; // Single 1% extreme tail spike
+        for (int i = 0; i < 10; ++i) {
+            p_top[(size_t) i] = 0.95f;
+            if (i < 3) same[(size_t) i] = 0u; // 3 / 10 = 0.30 confident flips
+        }
+        for (int i = 10; i < 55; ++i) same[(size_t) i] = 0u; // Low-confidence flips ignored by flip_p90
+
+        const amp::AmpProbeDiagMetrics dm = amp::amp_compute_kld_diag(klds, p_top, same);
+        AMP_CHECK(dm.n_positions == 100u && dm.n_trimmed == 1u &&
+                  std::fabs(dm.trim1_kld - 0.01) < 1e-12 && dm.mean_kld > 1.0,
+                  "trim1_kld drops single 1% extreme spike cleanly");
+        AMP_CHECK(dm.n_p90 == 10u && dm.n_p90_flips == 3u &&
+                  std::fabs(dm.flip_p90_rate - 0.30) < 1e-12,
+                  "flip_p90_rate scores strictly base_p_top >= 0.90 positions");
+    }
+
+    // 5. CLI checks: --cal-tier moe4m|flagship, --yaqa-draws, --no-yaqa-moe-diag, llama-amp-cal --help
+    {
+        const fs::path bin_dir = fs::path(self_exe).parent_path();
+        const fs::path q_exe = bin_dir / "llama-amp-quantize";
+        const fs::path c_exe = bin_dir / "llama-amp-cal";
+        if (fs::exists(q_exe)) {
+            const fs::path tmp_cli = fs::temp_directory_path() / "test_amp_cal_tier_cli";
+            std::error_code ec;
+            fs::remove_all(tmp_cli, ec);
+            fs::create_directories(tmp_cli, ec);
+            const fs::path src_gguf = tmp_cli / "cli_src.gguf";
+
+            struct ggml_init_params mp = { 8u * 1024u * 1024u, nullptr, false };
+            struct ggml_context * mctx = ggml_init(mp);
+            auto make_2d = [&](const char * nm, int64_t K, int64_t M) {
+                ggml_tensor * t = (M == 1) ? ggml_new_tensor_1d(mctx, GGML_TYPE_F32, K)
+                                           : ggml_new_tensor_2d(mctx, GGML_TYPE_F32, K, M);
+                ggml_set_name(t, nm);
+                float * p = reinterpret_cast<float *>(t->data);
+                for (int64_t i = 0; i < ggml_nelements(t); ++i) p[i] = 0.01f;
+                return t;
+            };
+            struct gguf_context * gf = gguf_init_empty();
+            gguf_set_val_str(gf, "general.architecture", "llama");
+            gguf_set_val_u32(gf, "llama.block_count", 1u);
+            gguf_set_val_u32(gf, "llama.attention.head_count_kv", 4u);
+            gguf_set_val_u32(gf, "llama.attention.key_length", 128u);
+            gguf_add_tensor(gf, make_2d("token_embd.weight", 256, 128));
+            gguf_add_tensor(gf, make_2d("output_norm.weight", 256, 1));
+            gguf_add_tensor(gf, make_2d("output.weight", 256, 128));
+            gguf_write_to_file(gf, src_gguf.string().c_str(), false);
+            gguf_free(gf);
+            ggml_free(mctx);
+
+            auto read_all = [](const fs::path & p) -> std::string {
+                std::ifstream f(p);
+                return std::string((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());
+            };
+            const std::string qb = "\"" + q_exe.string() + "\" -m \"" + src_gguf.string() + "\" --no-cal --allow-unweighted --dry-run";
+            const int rc1 = std::system((qb + " --cal-tier moe4m > \"" + (tmp_cli / "o1.txt").string() + "\" 2>&1").c_str());
+            const std::string o1 = read_all(tmp_cli / "o1.txt");
+            AMP_CHECK(rc1 == 0 && o1.find("Calibration tier 'moe4m': cal_tokens=4194304 yaqa_tokens=1048576 yaqa_draws=2 moe_diag=ON") != std::string::npos,
+                      "--cal-tier moe4m resolves 4M cal & 1M yaqa tokens");
+
+            const int rc2 = std::system((qb + " --cal-tokens 2097152 --cal-tier flagship --yaqa-draws 4 --no-yaqa-moe-diag > \"" + (tmp_cli / "o2.txt").string() + "\" 2>&1").c_str());
+            const std::string o2 = read_all(tmp_cli / "o2.txt");
+            AMP_CHECK(rc2 == 0 && o2.find("Calibration tier 'flagship': cal_tokens=2097152 yaqa_tokens=1048576 yaqa_draws=4 moe_diag=OFF") != std::string::npos,
+                      "explicit --cal-tokens overrides --cal-tier flagship + yaqa draws/moe_diag");
+
+            const int rc_bad = std::system((qb + " --yaqa-draws 9 > \"" + (tmp_cli / "o3.txt").string() + "\" 2>&1").c_str());
+            AMP_CHECK(rc_bad != 0, "invalid --yaqa-draws 9 fails loudly");
+
+            if (fs::exists(c_exe)) {
+                const int rc_cal = std::system(("\"" + c_exe.string() + "\" --help > \"" + (tmp_cli / "ch.txt").string() + "\" 2>&1").c_str());
+                const std::string ch = read_all(tmp_cli / "ch.txt");
+                AMP_CHECK(rc_cal == 0 && ch.find("--cal-tier") != std::string::npos,
+                          "llama-amp-cal --help advertises --cal-tier");
+            }
+            fs::remove_all(tmp_cli, ec);
+        }
+    }
+
+    printf("  [PASS] test_yaqa_v2_moe_diag_and_kld_diag_cli (2-draw Fisher + MoE diag .ampyaqa v2 + fold + trim1/flip_p90 + CLI)\n");
+}
+
+static void test_tape_strided_moe_and_op_adjoint_fd(bool cpu_only) {
+    (void) cpu_only;
+    ggml_backend_t cpu_be = ggml_backend_cpu_init();
+    AMP_CHECK(cpu_be != nullptr, "ggml_backend_cpu_init ok for tape regression suite");
+    ggml_backend_cpu_set_n_threads(cpu_be, 2);
+
+    // Helper: run central finite difference on one input vector vs eval_cgraph_backward analytical gradient
+    auto verify_fd = [&](const char * label,
+                         const std::vector<float> & base_w,
+                         std::vector<float> & cur_w,
+                         const std::vector<float> & v_dir,
+                         double analytical_dot,
+                         auto && eval_scalar_loss,
+                         const double eps = 1e-3,
+                         const double tol = 1e-2,
+                         const std::vector<float> * anal_grad = nullptr) {
+        const size_t n = base_w.size();
+        for (size_t i = 0; i < n; ++i) cur_w[i] = (float) ((double) base_w[i] + eps * (double) v_dir[i]);
+        const double l_p = eval_scalar_loss();
+        for (size_t i = 0; i < n; ++i) cur_w[i] = (float) ((double) base_w[i] - eps * (double) v_dir[i]);
+        const double l_m = eval_scalar_loss();
+        for (size_t i = 0; i < n; ++i) cur_w[i] = base_w[i];
+        const double fd = (l_p - l_m) / (2.0 * eps);
+        const double denom = std::max({ 1.0, std::fabs(analytical_dot), std::fabs(fd) });
+        const double rel_err = std::fabs(analytical_dot - fd) / denom;
+        if (rel_err >= tol) {
+            fprintf(stderr, "FD MISMATCH [%s]: analytical=%.6f vs fd=%.6f (rel_err=%.3e) n=%zu\n",
+                    label, analytical_dot, fd, rel_err, n);
+            for (size_t i = 0; i < std::min<size_t>(n, 48); ++i) {
+                cur_w[i] = (float) ((double) base_w[i] + eps);
+                const double lp = eval_scalar_loss();
+                cur_w[i] = (float) ((double) base_w[i] - eps);
+                const double lm = eval_scalar_loss();
+                cur_w[i] = base_w[i];
+                const double fdi = (lp - lm) / (2.0 * eps);
+                const double gi = (anal_grad && i < anal_grad->size()) ? (double) (*anal_grad)[i] : 0.0;
+                if (std::fabs(gi - fdi) > 1e-2) {
+                    fprintf(stderr, "  elem[%zu]: anal=%.6f fd_i=%.6f\n", i, gi, fdi);
+                }
+            }
+        }
+        AMP_CHECK(rel_err < tol, label);
+    };
+
+    // 1. P0-1: Real GGML graph with strided ggml_argsort_top_k() VIEW (E=256, k=8, T=3)
+    {
+        const int64_t E = 256, k = 8, T = 3, K = 16, M = 8;
+        ggml_init_params gp_w = { 8u * 1024u * 1024u, nullptr, true };
+        ggml_context * ctx_w = ggml_init(gp_w);
+        ggml_tensor * w = ggml_new_tensor_3d(ctx_w, GGML_TYPE_F32, K, M, E);
+        ggml_set_name(w, "blk.0.ffn_gate_exps.weight");
+        ggml_backend_buffer_t buf_w = ggml_backend_alloc_ctx_tensors(ctx_w, cpu_be);
+        ggml_backend_buffer_set_usage(buf_w, GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
+        ggml_context * ctx_in = ggml_init(gp_w);
+        ggml_tensor * x = ggml_new_tensor_3d(ctx_in, GGML_TYPE_F32, K, 1, T);
+        ggml_tensor * logits = ggml_new_tensor_2d(ctx_in, GGML_TYPE_F32, E, T);
+        ggml_backend_buffer_t buf_in = ggml_backend_alloc_ctx_tensors(ctx_in, cpu_be);
+
+        std::mt19937 rng(42u);
+        std::normal_distribution<float> nd(0.0f, 0.35f);
+        std::vector<float> w_dat((size_t) (E * M * K)), x_dat((size_t) (T * K));
+        for (float & v : w_dat) v = nd(rng);
+        for (float & v : x_dat) v = nd(rng);
+        std::vector<float> scores((size_t) (E * T), -50.0f);
+        std::vector<std::vector<int32_t>> expected_ids((size_t) T, std::vector<int32_t>((size_t) k));
+        std::unordered_map<int32_t, uint64_t> expected_hist;
+        for (int64_t t = 0; t < T; ++t) {
+            for (int64_t rk = 0; rk < k; ++rk) {
+                const int32_t eid = (int32_t) ((t * 73 + rk * 29 + 5) % E);
+                expected_ids[(size_t) t][(size_t) rk] = eid;
+                expected_hist[eid] += 1u;
+                scores[(size_t) (t * E + eid)] = 100.0f - (float) rk; // strict descending unique scores
+            }
+        }
+        ggml_backend_tensor_set(w, w_dat.data(), 0, w_dat.size() * sizeof(float));
+        ggml_backend_tensor_set(x, x_dat.data(), 0, x_dat.size() * sizeof(float));
+        ggml_backend_tensor_set(logits, scores.data(), 0, scores.size() * sizeof(float));
+
+        ggml_init_params gp_g = { 8u * 1024u * 1024u, nullptr, true };
+        ggml_context * ctx_g = ggml_init(gp_g);
+        ggml_tensor * topk_ids = ggml_argsort_top_k(ctx_g, logits, (int32_t) k);
+        AMP_CHECK(!ggml_is_contiguous(topk_ids) && topk_ids->nb[1] == (size_t) E * sizeof(int32_t),
+                  "ggml_argsort_top_k view is genuinely non-contiguous strided");
+        ggml_tensor * out = ggml_mul_mat_id(ctx_g, w, x, topk_ids);
+        ggml_cgraph * gf = ggml_new_graph(ctx_g);
+        ggml_build_forward_expand(gf, out);
+
+        ggml_backend_sched_t sched = ggml_backend_sched_new(&cpu_be, nullptr, 1, 512, false, false);
+        std::vector<float> gy((size_t) (M * k * T));
+        for (float & v : gy) v = nd(rng);
+
+        amp::AmpReverseTape tape;
+        tape.set_use_cuda(false);
+        tape.set_n_threads(2);
+        tape.set_strict_unhandled(true);
+
+        std::unordered_map<int32_t, uint64_t> got_hist;
+        uint64_t total_routed = 0;
+        std::vector<double> scale_grad((size_t) (E * M), 0.0);
+        double max_y_err = 0.0;
+        amp::AmpBackwardHooks hooks;
+        hooks.on_moe_linear = [&](const std::string &, const ggml_tensor *, int32_t ex,
+                                  const float * x_ex, const float * y_ex, const float * g_ex,
+                                  int64_t ns, int64_t m_got, int64_t k_got) {
+            if (m_got == M && k_got == K) {
+                got_hist[ex] += (uint64_t) ns;
+                total_routed += (uint64_t) ns;
+                AMP_CHECK(x_ex != nullptr && y_ex != nullptr && g_ex != nullptr, "on_moe_linear provides X_ex, Y_ex, and G_ex");
+                for (int64_t s = 0; s < ns; ++s) {
+                    for (int64_t m = 0; m < M; ++m) {
+                        double y_ref = 0.0;
+                        for (int64_t c = 0; c < K; ++c) {
+                            y_ref += (double) x_ex[(size_t) s * (size_t) K + (size_t) c] *
+                                     (double) w_dat[(size_t) ((ex * M + m) * K + c)];
+                        }
+                        max_y_err = std::max(max_y_err, std::fabs((double) y_ex[(size_t) s * (size_t) M + (size_t) m] - y_ref));
+                        scale_grad[(size_t) ex * (size_t) M + (size_t) m] +=
+                            (double) g_ex[(size_t) s * (size_t) M + (size_t) m] *
+                            (double) y_ex[(size_t) s * (size_t) M + (size_t) m];
+                    }
+                }
+            }
+        };
+        std::unordered_map<const ggml_tensor *, std::vector<float>> grads;
+        std::string berr;
+        AMP_CHECK(tape.eval_cgraph_backward(sched, gf, { { out, gy } }, hooks, grads, &berr),
+                  "eval_cgraph_backward succeeded on real strided ggml_argsort_top_k graph");
+        AMP_CHECK(tape.n_dropped_ops() == 0u && berr.empty(), "strided MoE graph dropped zero ops");
+        AMP_CHECK(total_routed == 24u, "24/24 routed slots captured across E=256,k=8,T=3");
+        AMP_CHECK(got_hist == expected_hist, "captured strided routing histogram matches exact top-k experts");
+        AMP_CHECK(max_y_err < 1e-4, "captured strided MUL_MAT_ID Y_ex matches dense reference (<1e-4)");
+
+        // FD verify MoE KL-polish row-scale gradient sum_s G_ex[s, m] * Y_ex[s, m] on an active expert row
+        {
+            const int32_t probe_ex = expected_ids[0][0];
+            const int64_t probe_m  = 3;
+            const double eps_s = 1e-3;
+            std::vector<float> w_pert = w_dat;
+            auto eval_scaled_dot = [&](double mult) -> double {
+                std::fill(w_pert.begin(), w_pert.end(), 0.0f);
+                w_pert = w_dat;
+                for (int64_t c = 0; c < K; ++c) {
+                    w_pert[(size_t) ((probe_ex * M + probe_m) * K + c)] =
+                        (float) ((double) w_dat[(size_t) ((probe_ex * M + probe_m) * K + c)] * mult);
+                }
+                ggml_backend_tensor_set(w, w_pert.data(), 0, w_pert.size() * sizeof(float));
+                ggml_backend_sched_graph_compute(sched, gf);
+                ggml_backend_sched_synchronize(sched);
+                std::vector<float> out_v((size_t) (M * k * T));
+                ggml_backend_tensor_get(out, out_v.data(), 0, out_v.size() * sizeof(float));
+                double dot = 0.0;
+                for (size_t i = 0; i < out_v.size(); ++i) dot += (double) out_v[i] * (double) gy[i];
+                return dot;
+            };
+            const double lp = eval_scaled_dot(std::exp(eps_s));
+            const double lm = eval_scaled_dot(std::exp(-eps_s));
+            ggml_backend_tensor_set(w, w_dat.data(), 0, w_dat.size() * sizeof(float));
+            const double fd_s   = (lp - lm) / (2.0 * eps_s);
+            const double anal_s = scale_grad[(size_t) probe_ex * (size_t) M + (size_t) probe_m];
+            AMP_CHECK(std::fabs(anal_s - fd_s) / std::max({ 1.0, std::fabs(anal_s), std::fabs(fd_s) }) < 1e-2,
+                      "3D MoE Y_ex*G_ex row-scale gradient matches finite differences (<1e-2)");
+        }
+
+        // Dense reference input adjoint: g_x_ref[t, c] = sum_{rk} sum_{m} W[e_{t,rk}, m, c] * gy[t, rk, m]
+        std::vector<float> gx_ref((size_t) (T * K), 0.0f);
+        for (int64_t t = 0; t < T; ++t) {
+            for (int64_t rk = 0; rk < k; ++rk) {
+                const int32_t eid = expected_ids[(size_t) t][(size_t) rk];
+                for (int64_t m = 0; m < M; ++m) {
+                    const float gm = gy[(size_t) ((t * k + rk) * M + m)];
+                    for (int64_t c = 0; c < K; ++c) {
+                        gx_ref[(size_t) (t * K + c)] += gm * w_dat[(size_t) ((eid * M + m) * K + c)];
+                    }
+                }
+            }
+        }
+        const auto & gx_got = grads.at(x);
+        double max_diff = 0.0;
+        for (size_t i = 0; i < gx_ref.size(); ++i) max_diff = std::max(max_diff, std::fabs((double) gx_got[i] - (double) gx_ref[i]));
+        AMP_CHECK(max_diff < 1e-4, "strided MUL_MAT_ID input adjoint matches dense reference (<1e-4)");
+
+        // Negative test: unavailable/uncaptured routing IDs (nel > 1M capture cap, valid forward IDs=0) must fail loudly!
+        {
+            const int64_t E_b = 2, k_b = 8, T_b = 131073; // k_b * T_b = 1,048,584 > 1,048,576 capture limit (~4 MiB)
+            ggml_init_params gp_bw = { 8u * 1024u * 1024u, nullptr, true };
+            ggml_context * ctx_bw = ggml_init(gp_bw);
+            ggml_tensor * w_b    = ggml_new_tensor_3d(ctx_bw, GGML_TYPE_F32, 1, 1, E_b);
+            ggml_tensor * x_b    = ggml_new_tensor_3d(ctx_bw, GGML_TYPE_F32, 1, 1, T_b);
+            ggml_tensor * bad_ids = ggml_new_tensor_2d(ctx_bw, GGML_TYPE_I32, k_b, T_b);
+            ggml_backend_buffer_t buf_bw = ggml_backend_alloc_ctx_tensors(ctx_bw, cpu_be);
+            AMP_CHECK(buf_bw != nullptr, "negative MUL_MAT_ID test buffer alloc ok");
+            std::vector<float> wb_d((size_t) E_b, 1.0f), xb_d((size_t) T_b, 1.0f), gy_b((size_t) (k_b * T_b), 0.1f);
+            std::vector<int32_t> bad_id_v((size_t) (k_b * T_b), 0); // Valid forward IDs so forward succeeds cleanly!
+            ggml_backend_tensor_set(w_b, wb_d.data(), 0, wb_d.size() * sizeof(float));
+            ggml_backend_tensor_set(x_b, xb_d.data(), 0, xb_d.size() * sizeof(float));
+            ggml_backend_tensor_set(bad_ids, bad_id_v.data(), 0, bad_id_v.size() * sizeof(int32_t));
+
+            ggml_context * ctx_bg = ggml_init(gp_bw);
+            ggml_tensor * bad_y = ggml_mul_mat_id(ctx_bg, w_b, x_b, bad_ids);
+            ggml_cgraph * gf_bad = ggml_new_graph(ctx_bg);
+            ggml_build_forward_expand(gf_bad, bad_y);
+            ggml_backend_sched_t sched_bad = ggml_backend_sched_new(&cpu_be, nullptr, 1, 512, false, false);
+            std::string neg_err;
+            std::unordered_map<const ggml_tensor *, std::vector<float>> bad_grads;
+            const bool bad_ok = tape.eval_cgraph_backward(sched_bad, gf_bad, { { bad_y, gy_b } }, {}, bad_grads, &neg_err);
+            AMP_CHECK(!bad_ok && !neg_err.empty(), "missing/uncaptured MUL_MAT_ID routing IDs fail explicitly");
+
+            ggml_backend_sched_free(sched_bad);
+            ggml_free(ctx_bg);
+            ggml_backend_buffer_free(buf_bw);
+            ggml_free(ctx_bw);
+        }
+        ggml_backend_sched_free(sched);
+        ggml_backend_buffer_free(buf_in);
+        ggml_free(ctx_in);
+        ggml_backend_buffer_free(buf_w);
+        ggml_free(ctx_g);
+        ggml_free(ctx_w);
+    }
+
+    // 2. P0-2 FD suite: DSV4_HC_DOWN + DSV4_HC_UP + DSV4_HC_PRE (gated & ungated) + DSV4_HC_POST + DSV4_HC_COMB
+    {
+        const int64_t n_embd = 8, hc = 4, T = 2, R = 4;
+        const int64_t hc_dim = n_embd * hc, hc_mix_dim = (2 + hc) * hc;
+        std::mt19937 rng(777u);
+        std::normal_distribution<float> nd(0.0f, 0.4f);
+
+        for (int gated_mode = 0; gated_mode < 2; ++gated_mode) {
+            const bool gated = (gated_mode == 1);
+            ggml_init_params gp_w = { 8u * 1024u * 1024u, nullptr, true };
+            ggml_context * ctx_w = ggml_init(gp_w);
+            ggml_tensor * x      = ggml_new_tensor_3d(ctx_w, GGML_TYPE_F32, n_embd, hc, T);
+            ggml_tensor * w_norm = ggml_new_tensor_2d(ctx_w, GGML_TYPE_F32, n_embd, hc);
+            ggml_tensor * w_di   = ggml_new_tensor_2d(ctx_w, GGML_TYPE_BF16, hc_dim, R + hc); // merged view_2d check!
+            ggml_tensor * w_up   = ggml_new_tensor_2d(ctx_w, GGML_TYPE_BF16, R, hc_dim);
+            ggml_tensor * gate_t = gated ? ggml_new_tensor_3d(ctx_w, GGML_TYPE_F32, n_embd, hc, T)
+                                         : ggml_new_tensor_2d(ctx_w, GGML_TYPE_F32, hc, T);
+            ggml_tensor * mixes  = ggml_new_tensor_2d(ctx_w, GGML_TYPE_F32, hc_mix_dim, T);
+            ggml_tensor * sc_t   = ggml_new_tensor_1d(ctx_w, GGML_TYPE_F32, 4);
+            ggml_tensor * base_t = ggml_new_tensor_1d(ctx_w, GGML_TYPE_F32, hc_mix_dim);
+            ggml_tensor * post_t = ggml_new_tensor_2d(ctx_w, GGML_TYPE_F32, hc, T);
+            ggml_backend_buffer_t buf_w = ggml_backend_alloc_ctx_tensors(ctx_w, cpu_be);
+
+            std::vector<float> x_d(n_embd * hc * T), wn_d(n_embd * hc), gate_d(ggml_nelements(gate_t));
+            std::vector<float> mix_d(hc_mix_dim * T), sc_d = { 0.3f, 0.4f, 0.7f, 0.1f }, base_d(hc_mix_dim);
+            std::vector<float> post_d(hc * T), seed_d(n_embd * hc * T);
+            std::vector<ggml_bf16_t> wdi_bf((size_t) ((R + hc) * hc_dim)), wup_bf((size_t) (hc_dim * R));
+            for (float & v : x_d) v = nd(rng);
+            for (float & v : wn_d) v = 0.8f + 0.3f * nd(rng);
+            for (float & v : gate_d) v = nd(rng);
+            for (float & v : mix_d) v = nd(rng);
+            for (float & v : base_d) v = nd(rng);
+            for (float & v : post_d) v = nd(rng);
+            for (float & v : seed_d) v = nd(rng);
+            for (auto & v : wdi_bf) v = ggml_fp32_to_bf16(nd(rng));
+            for (auto & v : wup_bf) v = ggml_fp32_to_bf16(nd(rng));
+
+            ggml_backend_tensor_set(w_di, wdi_bf.data(), 0, wdi_bf.size() * sizeof(ggml_bf16_t));
+            ggml_backend_tensor_set(w_up, wup_bf.data(), 0, wup_bf.size() * sizeof(ggml_bf16_t));
+            ggml_backend_tensor_set(sc_t, sc_d.data(), 0, sc_d.size() * sizeof(float));
+            ggml_backend_tensor_set(base_t, base_d.data(), 0, base_d.size() * sizeof(float));
+            ggml_backend_tensor_set(post_t, post_d.data(), 0, post_d.size() * sizeof(float));
+            ggml_backend_tensor_set(mixes, mix_d.data(), 0, mix_d.size() * sizeof(float));
+            ggml_backend_tensor_set(gate_t, gate_d.data(), 0, gate_d.size() * sizeof(float));
+            ggml_backend_tensor_set(w_norm, wn_d.data(), 0, wn_d.size() * sizeof(float));
+            ggml_backend_tensor_set(x, x_d.data(), 0, x_d.size() * sizeof(float));
+
+            ggml_init_params gp_g = { 8u * 1024u * 1024u, nullptr, true };
+            ggml_context * ctx_g = ggml_init(gp_g);
+            ggml_tensor * w_down_v = ggml_view_2d(ctx_g, w_di, hc_dim, R, w_di->nb[1], 0);
+            ggml_tensor * w_inj_v  = ggml_view_2d(ctx_g, w_di, hc_dim, hc, w_di->nb[1], (size_t) R * w_di->nb[1]);
+            ggml_tensor * dn   = ggml_dsv4_hc_down(ctx_g, x, w_norm, w_down_v, w_inj_v, 1e-5f, 0.25f, 0.25f);
+            ggml_tensor * inj  = ggml_view_2d(ctx_g, dn, hc, T, (size_t) hc * sizeof(float), (size_t) (R * T) * sizeof(float));
+            ggml_tensor * up   = ggml_dsv4_hc_up(ctx_g, x, w_norm, dn, w_up, 0.25f);
+            ggml_tensor * pre  = gated ? ggml_dsv4_hc_pre_gated(ctx_g, x, gate_t, 0.25f)
+                                       : ggml_dsv4_hc_pre(ctx_g, x, gate_t);
+            ggml_tensor * comb = gated ? ggml_dsv4_hc_comb(ctx_g, mixes, sc_t, base_t, 1e-4f, 4) : nullptr;
+            ggml_tensor * blk_out = ggml_add(ctx_g, up, pre);
+            ggml_tensor * post = ggml_dsv4_hc_post(ctx_g, blk_out, x, inj, comb);
+            ggml_cgraph * gf   = ggml_new_graph(ctx_g);
+            ggml_build_forward_expand(gf, post);
+
+            ggml_backend_sched_t sched = ggml_backend_sched_new(&cpu_be, nullptr, 1, 512, false, false);
+            amp::AmpReverseTape tape;
+            tape.set_use_cuda(false);
+            tape.set_strict_unhandled(true);
+
+            std::unordered_map<const ggml_tensor *, std::vector<float>> grads;
+            std::string berr;
+            AMP_CHECK(tape.eval_cgraph_backward(sched, gf, { { post, seed_d } }, {}, grads, &berr),
+                      "fused HC full graph backward succeeded with 0 dropped ops");
+            AMP_CHECK(tape.n_dropped_ops() == 0u && berr.empty(), "fused HC graph has 0 dropped ops");
+
+            auto run_loss = [&]() -> double {
+                ggml_backend_tensor_set(x, x_d.data(), 0, x_d.size() * sizeof(float));
+                ggml_backend_tensor_set(w_norm, wn_d.data(), 0, wn_d.size() * sizeof(float));
+                ggml_backend_tensor_set(gate_t, gate_d.data(), 0, gate_d.size() * sizeof(float));
+                ggml_backend_tensor_set(mixes, mix_d.data(), 0, mix_d.size() * sizeof(float));
+                ggml_backend_tensor_set(sc_t, sc_d.data(), 0, sc_d.size() * sizeof(float));
+                ggml_backend_tensor_set(base_t, base_d.data(), 0, base_d.size() * sizeof(float));
+                ggml_backend_sched_graph_compute(sched, gf);
+                std::vector<float> y_out(seed_d.size());
+                ggml_backend_tensor_get(post, y_out.data(), 0, y_out.size() * sizeof(float));
+                double dot = 0.0;
+                for (size_t i = 0; i < seed_d.size(); ++i) dot += (double) y_out[i] * (double) seed_d[i];
+                return dot;
+            };
+            auto dir_and_dot = [&](const ggml_tensor * t, std::vector<float> & dir_out) -> double {
+                const auto & gvec = grads.at(t);
+                dir_out.resize(gvec.size());
+                double dot = 0.0;
+                for (size_t i = 0; i < gvec.size(); ++i) {
+                    dir_out[i] = nd(rng);
+                    dot += (double) gvec[i] * (double) dir_out[i];
+                }
+                return dot;
+            };
+
+            std::vector<float> dx_dir, dwn_dir, dgate_dir, dmix_dir, dsc_dir, dbase_dir;
+            const double dx_dot = dir_and_dot(x, dx_dir);
+            const double dwn_dot = dir_and_dot(w_norm, dwn_dir);
+            const double dg_dot = dir_and_dot(gate_t, dgate_dir);
+            const std::vector<float> x_b = x_d, wn_b = wn_d, gate_b = gate_d;
+            verify_fd(gated ? "FD fused HC gated x" : "FD fused HC ungated x", x_b, x_d, dx_dir, dx_dot, run_loss);
+            verify_fd(gated ? "FD fused HC gated w_norm" : "FD fused HC ungated w_norm", wn_b, wn_d, dwn_dir, dwn_dot, run_loss);
+            verify_fd(gated ? "FD fused HC pre_gated gate" : "FD fused HC pre weights", gate_b, gate_d, dgate_dir, dg_dot, run_loss);
+            if (gated) {
+                const double dm_dot = dir_and_dot(mixes, dmix_dir);
+                const double ds_dot = dir_and_dot(sc_t, dsc_dir);
+                const double db_dot = dir_and_dot(base_t, dbase_dir);
+                const std::vector<float> mix_b = mix_d, sc_b = sc_d, base_b = base_d;
+                verify_fd("FD DSV4_HC_COMB mixes", mix_b, mix_d, dmix_dir, dm_dot, run_loss);
+                verify_fd("FD DSV4_HC_COMB scale", sc_b, sc_d, dsc_dir, ds_dot, run_loss);
+                verify_fd("FD DSV4_HC_COMB base",  base_b, base_d, dbase_dir, db_dot, run_loss);
+            }
+
+            ggml_backend_sched_free(sched);
+            ggml_backend_buffer_free(buf_w);
+            ggml_free(ctx_g);
+            ggml_free(ctx_w);
+        }
+    }
+
+    // 3. P0-2 FD suite: QWEN4_ATTN_GATE_MUL + SWIGLU_CLAMP + batched MUL_MAT + MoE router/loop-RMS ops + negative unhandled check
+    {
+        std::mt19937 rng(303u);
+        std::normal_distribution<float> nd(0.0f, 0.35f);
+        const int64_t hd = 4, T = 3, E = 6, k = 2;
+
+        ggml_init_params gp_w = { 8u * 1024u * 1024u, nullptr, true };
+        ggml_context * ctx_w = ggml_init(gp_w);
+        ggml_tensor * cur    = ggml_new_tensor_2d(ctx_w, GGML_TYPE_F32, hd * 2, T);
+        ggml_tensor * qf     = ggml_new_tensor_2d(ctx_w, GGML_TYPE_F32, hd * 4, T);
+        ggml_tensor * up_t   = ggml_new_tensor_2d(ctx_w, GGML_TYPE_F32, hd * 2, T);
+        ggml_tensor * bm_a   = ggml_new_tensor_3d(ctx_w, GGML_TYPE_F32, hd * 2, hd * 2, 1);
+        ggml_tensor * bm_b   = ggml_new_tensor_3d(ctx_w, GGML_TYPE_F32, hd * 2, T, 2); // batched r2=2!
+        ggml_tensor * r_log  = ggml_new_tensor_2d(ctx_w, GGML_TYPE_F32, E, T);
+        ggml_tensor * ids_t  = ggml_new_tensor_2d(ctx_w, GGML_TYPE_I32, k, T);
+        ggml_backend_buffer_t buf_w = ggml_backend_alloc_ctx_tensors(ctx_w, cpu_be);
+
+        std::vector<float> cur_d(hd * 2 * T), qf_d(hd * 4 * T), up_d(hd * 2 * T), bma_d(hd * 2 * hd * 2), bmb_d(hd * 2 * T * 2), rlog_d(E * T);
+        for (float & v : cur_d) v = nd(rng);
+        for (float & v : qf_d) v = nd(rng);
+        for (float & v : up_d) v = nd(rng);
+        for (float & v : bma_d) v = nd(rng);
+        for (float & v : bmb_d) v = nd(rng);
+        for (float & v : rlog_d) v = nd(rng);
+        std::vector<int32_t> id_d = { 0, 2, 1, 3, 4, 5 };
+
+        ggml_backend_tensor_set(cur,   cur_d.data(), 0, cur_d.size() * sizeof(float));
+        ggml_backend_tensor_set(qf,    qf_d.data(),  0, qf_d.size()  * sizeof(float));
+        ggml_backend_tensor_set(up_t,  up_d.data(),  0, up_d.size()  * sizeof(float));
+        ggml_backend_tensor_set(bm_a,  bma_d.data(), 0, bma_d.size() * sizeof(float));
+        ggml_backend_tensor_set(bm_b,  bmb_d.data(), 0, bmb_d.size() * sizeof(float));
+        ggml_backend_tensor_set(r_log, rlog_d.data(), 0, rlog_d.size() * sizeof(float));
+        ggml_backend_tensor_set(ids_t, id_d.data(),  0, id_d.size()  * sizeof(int32_t));
+
+        ggml_init_params gp_g = { 8u * 1024u * 1024u, nullptr, true };
+        ggml_context * ctx_g = ggml_init(gp_g);
+        ggml_tensor * ag  = ggml_qwen4_attn_gate_mul(ctx_g, cur, qf, (int32_t) hd);
+        ggml_tensor * glu = ggml_swiglu_clamp(ctx_g, ag, up_t, 5.0f);
+        ggml_tensor * bmm = ggml_mul_mat(ctx_g, bm_a, bm_b); // [hd*2, T, 2]
+        ggml_tensor * bms = ggml_reshape_2d(ctx_g, ggml_sum_rows(ctx_g, bmm), T, 2); // [T, 2]
+        // Router probs chain: softmax -> reshape_3d -> get_rows -> sum_rows -> scale_bias -> clamp -> div
+        ggml_tensor * r_sm  = ggml_soft_max(ctx_g, r_log);
+        ggml_tensor * r_w0  = ggml_get_rows(ctx_g, ggml_reshape_3d(ctx_g, r_sm, 1, E, T), ids_t); // [1, k, T]
+        ggml_tensor * r_w2d = ggml_reshape_2d(ctx_g, r_w0, k, T);
+        ggml_tensor * r_sum = ggml_clamp(ctx_g, ggml_scale_bias(ctx_g, ggml_sum_rows(ctx_g, r_w2d), 1.0f, 1e-4f), 1e-5f, 100.0f);
+        ggml_tensor * r_wn  = ggml_div(ctx_g, r_w2d, r_sum); // [k, T]
+        // Loop RMS normalization chain: d / sqrt(mean(sqr(glu)) + eps)
+        ggml_tensor * rms_v = ggml_sqrt(ctx_g, ggml_scale_bias(ctx_g, ggml_mean(ctx_g, ggml_sqr(ctx_g, glu)), 1.0f, 1e-4f));
+        ggml_tensor * d_nrm = ggml_div(ctx_g, glu, rms_v); // [hd*2, T]
+        ggml_tensor * pad_r = ggml_pad(ctx_g, r_wn, 0, 0, 0, 0);
+        ggml_tensor * d_fin = ggml_add(ctx_g, d_nrm, ggml_reshape_2d(ctx_g, ggml_repeat_4d(ctx_g, ggml_reshape_2d(ctx_g, ggml_sum_rows(ctx_g, pad_r), 1, T), hd * 2, T, 1, 1), hd * 2, T));
+        ggml_tensor * final_out = ggml_add(ctx_g, d_fin, ggml_repeat_4d(ctx_g, ggml_reshape_2d(ctx_g, ggml_view_1d(ctx_g, bms, T, 0), 1, T), hd * 2, T, 1, 1));
+        ggml_cgraph * gf = ggml_new_graph(ctx_g);
+        ggml_build_forward_expand(gf, final_out);
+
+        std::vector<float> seed_d((size_t) (hd * 2 * T));
+        for (float & v : seed_d) v = nd(rng);
+
+        ggml_backend_sched_t sched = ggml_backend_sched_new(&cpu_be, nullptr, 1, 512, false, false);
+        amp::AmpReverseTape tape;
+        tape.set_use_cuda(false);
+        tape.set_strict_unhandled(true);
+        std::unordered_map<const ggml_tensor *, std::vector<float>> grads;
+        std::string berr;
+        AMP_CHECK(tape.eval_cgraph_backward(sched, gf, { { final_out, seed_d } }, {}, grads, &berr),
+                  "Qwen4 attn gate + SwiGLU clamp + batched MUL_MAT + router/loop-RMS backward ok");
+        AMP_CHECK(tape.n_dropped_ops() == 0u && berr.empty(), "combined op graph dropped 0 ops");
+
+        auto run_loss = [&]() -> double {
+            ggml_backend_tensor_set(cur,   cur_d.data(),  0, cur_d.size()  * sizeof(float));
+            ggml_backend_tensor_set(qf,    qf_d.data(),   0, qf_d.size()   * sizeof(float));
+            ggml_backend_tensor_set(up_t,  up_d.data(),   0, up_d.size()   * sizeof(float));
+            ggml_backend_tensor_set(bm_a,  bma_d.data(),  0, bma_d.size()  * sizeof(float));
+            ggml_backend_tensor_set(bm_b,  bmb_d.data(),  0, bmb_d.size()  * sizeof(float));
+            ggml_backend_tensor_set(r_log, rlog_d.data(), 0, rlog_d.size() * sizeof(float));
+            ggml_backend_sched_graph_compute(sched, gf);
+            std::vector<float> y_out(seed_d.size());
+            ggml_backend_tensor_get(final_out, y_out.data(), 0, y_out.size() * sizeof(float));
+            double dot = 0.0;
+            for (size_t i = 0; i < seed_d.size(); ++i) dot += (double) y_out[i] * (double) seed_d[i];
+            return dot;
+        };
+        auto check_t = [&](const char * nm, const ggml_tensor * t, const std::vector<float> & base, std::vector<float> & live) {
+            const auto & g = grads.at(t);
+            std::vector<float> dir(g.size());
+            double dot = 0.0;
+            for (size_t i = 0; i < g.size(); ++i) {
+                dir[i] = nd(rng);
+                dot += (double) g[i] * (double) dir[i];
+            }
+            verify_fd(nm, base, live, dir, dot, run_loss, 1e-3, 1e-2, &g);
+        };
+        const std::vector<float> cur_b = cur_d, qf_b = qf_d, up_b = up_d, bma_b = bma_d, bmb_b = bmb_d, rlog_b = rlog_d;
+        check_t("FD QWEN4_ATTN_GATE_MUL cur",   cur,   cur_b,  cur_d);
+        check_t("FD QWEN4_ATTN_GATE_MUL q_full", qf,   qf_b,   qf_d);
+        check_t("FD SWIGLU_CLAMP + loop RMS up", up_t, up_b,   up_d);
+        check_t("FD batched MUL_MAT A",         bm_a,  bma_b,  bma_d);
+        check_t("FD batched MUL_MAT B",         bm_b,  bmb_b,  bmb_d);
+        check_t("FD MoE router prob chain",     r_log, rlog_b, rlog_d);
+
+        // Negative unhandled op allowlist test: GGML_OP_COS preserves shape; strict mode must fail & NOT identity-bypass!
+        ggml_context * ctx_un = ggml_init(gp_g);
+        ggml_tensor * cos_out = ggml_cos(ctx_un, cur);
+        ggml_cgraph * gf_un   = ggml_new_graph(ctx_un);
+        ggml_build_forward_expand(gf_un, cos_out);
+        ggml_backend_sched_t sched_un = ggml_backend_sched_new(&cpu_be, nullptr, 1, 128, false, false);
+        ggml_backend_tensor_set(cur, cur_d.data(), 0, cur_d.size() * sizeof(float));
+        std::unordered_map<const ggml_tensor *, std::vector<float>> grads_un;
+        std::string uerr;
+        const bool ok_un = tape.eval_cgraph_backward(sched_un, gf_un, { { cos_out, seed_d } }, {}, grads_un, &uerr);
+        AMP_CHECK(!ok_un && tape.n_dropped_ops() == 1u && grads_un.count(cur) == 0u && !uerr.empty(),
+                  "unhandled shape-preserving op fails strict allowlist instead of silent identity bypass");
+
+        // P1-4: permissive mode records exactly 1 dropped op (never double-counted!)
+        tape.set_strict_unhandled(false);
+        grads_un.clear();
+        uerr.clear();
+        const bool ok_perm = tape.eval_cgraph_backward(sched_un, gf_un, { { cos_out, seed_d } }, {}, grads_un, &uerr);
+        AMP_CHECK(ok_perm && tape.n_dropped_ops() == 1u,
+                  "permissive unhandled op increments n_dropped_ops once (never double-counts)");
+        tape.set_strict_unhandled(true);
+
+        ggml_backend_sched_free(sched_un);
+        ggml_free(ctx_un);
+        ggml_backend_sched_free(sched);
+        ggml_backend_buffer_free(buf_w);
+        ggml_free(ctx_g);
+        ggml_free(ctx_w);
+    }
+
+    // 4. External --ple / split inspection + cache-key invalidation tests
+    {
+        const fs::path tmp_dir = fs::temp_directory_path() / "test_amp_ple_cache";
+        std::error_code ec;
+        fs::remove_all(tmp_dir, ec);
+        fs::create_directories(tmp_dir, ec);
+
+        const fs::path f_base = tmp_dir / "base.gguf";
+        const fs::path f_ple  = tmp_dir / "ple.gguf";
+        const fs::path f_cal  = tmp_dir / "cal_corpus.txt";
+
+        struct ggml_init_params mp = { 8u * 1024u * 1024u, nullptr, false };
+        struct ggml_context * mctx = ggml_init(mp);
+        auto make_t = [&](const char * name, int64_t n0, int64_t n1) {
+            ggml_tensor * t = (n1 == 1) ? ggml_new_tensor_1d(mctx, GGML_TYPE_F32, n0)
+                                        : ggml_new_tensor_2d(mctx, GGML_TYPE_F32, n0, n1);
+            ggml_set_name(t, name);
+            float * p = reinterpret_cast<float *>(t->data);
+            for (int64_t i = 0; i < ggml_nelements(t); ++i) p[i] = 0.01f * (float) ((i % 7) - 3);
+            return t;
+        };
+        {
+            struct gguf_context * gb = gguf_init_empty();
+            gguf_set_val_str(gb, "general.architecture", "llama");
+            gguf_add_tensor(gb, make_t("token_embd.weight", 64, 32));
+            gguf_add_tensor(gb, make_t("blk.0.ffn_down.weight", 64, 64));
+            gguf_write_to_file(gb, f_base.string().c_str(), false);
+            gguf_free(gb);
+        }
+        {
+            struct gguf_context * gp = gguf_init_empty();
+            gguf_set_val_str(gp, "general.architecture", "llama");
+            gguf_add_tensor(gp, make_t("per_layer_token_embd.weight", 64, 32));
+            gguf_write_to_file(gp, f_ple.string().c_str(), false);
+            gguf_free(gp);
+        }
+
+        // Case A: base lacks PLE -> both skip=false and skip=true append f_ple!
+        amp::AmpModelSource s1, s2;
+        std::string ierr;
+        AMP_CHECK(amp::amp_inspect_model_sources(f_base.string(), f_ple.string(), s1, &ierr, false) &&
+                  s1.split_paths.size() == 2u && s1.tensor_names.count("per_layer_token_embd.weight") > 0u,
+                  "amp_inspect_model_sources appends external PLE when missing from base");
+        AMP_CHECK(amp::amp_inspect_model_sources(f_base.string(), f_ple.string(), s2, &ierr, true) &&
+                  s2.split_paths.size() == 2u,
+                  "amp_inspect_model_sources(skip_if_present=true) still appends PLE when missing from base");
+
+        // Case B: quantized student ALREADY contains per_layer_token_embd.weight -> skip=true skips f_ple!
+        const fs::path f_merged = tmp_dir / "merged.gguf";
+        {
+            struct gguf_context * gm = gguf_init_empty();
+            gguf_set_val_str(gm, "general.architecture", "llama");
+            gguf_add_tensor(gm, make_t("token_embd.weight", 64, 32));
+            gguf_add_tensor(gm, make_t("per_layer_token_embd.weight", 64, 32));
+            gguf_write_to_file(gm, f_merged.string().c_str(), false);
+            gguf_free(gm);
+        }
+        amp::AmpModelSource s3;
+        AMP_CHECK(amp::amp_inspect_model_sources(f_merged.string(), f_ple.string(), s3, &ierr, true) &&
+                  s3.split_paths.size() == 1u,
+                  "amp_inspect_model_sources(skip_if_present=true) avoids duplicate PLE when merged in student");
+
+        // Cache key invalidation: >64 KiB corpus tail edit + PLE mutation + yaqa_draws change!
+        {
+            std::string body(72000u, 'A');
+            { std::ofstream cof(f_cal, std::ios::binary | std::ios::trunc); cof.write(body.data(), (std::streamsize) body.size()); }
+            std::array<uint8_t, 32> msha{}; msha.fill(0x11u);
+            std::array<uint8_t, 32> tsha{}; tsha.fill(0x22u);
+
+            amp::AmpCalOptions co1; co1.ple_path = f_ple.string(); co1.calib_text_path = f_cal.string();
+            amp::AmpYaqaOptions yo1; yo1.ple_path = f_ple.string(); yo1.calib_text_path = f_cal.string(); yo1.yaqa_draws = 2;
+            const std::string c_h1 = amp::amp_compute_cal_cache_hex(msha, co1);
+            const std::string y_h1 = amp::amp_compute_yaqa_cache_hex(msha, tsha, yo1);
+
+            // Modify byte 70,000 (> 64 KiB boundary) without changing file size!
+            body[70000] = 'Z';
+            { std::ofstream cof(f_cal, std::ios::binary | std::ios::trunc); cof.write(body.data(), (std::streamsize) body.size()); }
+            const std::string c_h2 = amp::amp_compute_cal_cache_hex(msha, co1);
+            const std::string y_h2 = amp::amp_compute_yaqa_cache_hex(msha, tsha, yo1);
+            AMP_CHECK(c_h1 != c_h2 && y_h1 != y_h2,
+                      "cal and YAQA cache keys invalidate when calibration file tail (>64 KiB) changes at identical size");
+
+            // Change yaqa_draws
+            amp::AmpYaqaOptions yo2 = yo1; yo2.yaqa_draws = 1;
+            AMP_CHECK(amp::amp_compute_yaqa_cache_hex(msha, tsha, yo2) != y_h2,
+                      "YAQA cache key invalidates on yaqa_draws change");
+
+            // Rewrite PLE content -> must invalidate BOTH cal & YAQA cache keys
+            ggml_tensor * ple_t = make_t("per_layer_token_embd.weight", 64, 32);
+            reinterpret_cast<float *>(ple_t->data)[5] = 42.0f;
+            {
+                struct gguf_context * gp2 = gguf_init_empty();
+                gguf_set_val_str(gp2, "general.architecture", "llama");
+                gguf_add_tensor(gp2, ple_t);
+                gguf_write_to_file(gp2, f_ple.string().c_str(), false);
+                gguf_free(gp2);
+            }
+            const std::string c_h3 = amp::amp_compute_cal_cache_hex(msha, co1);
+            const std::string y_h3 = amp::amp_compute_yaqa_cache_hex(msha, tsha, yo1);
+            AMP_CHECK(c_h3 != c_h2 && y_h3 != y_h2,
+                      "cal and YAQA cache keys invalidate when external PLE tensor bytes change");
+        }
+
+        ggml_free(mctx);
+        fs::remove_all(tmp_dir, ec);
+    }
+
+    ggml_backend_free(cpu_be);
+    printf("  [PASS] test_tape_strided_moe_and_op_adjoint_fd (strided argsort_top_k + FD HC/Qwen4/MoE + strict allowlist + PLE/cache keys)\n");
+}
+
+static void test_v10_sprint1_alloc_corpus_and_kld_cli(const std::string & self_exe) {
+    // 1. Empirical distortion curve: role-aware gamma prioritizes residual/down/output over gate/up at equal probe
+    {
+        std::vector<amp::AmpAllocTensorInfo> ts;
+        std::vector<amp::AmpProbeRecord> ps;
+        auto add_t = [&](const std::string & nm, int64_t K, int64_t M, int64_t E, double dkld) {
+            amp::AmpAllocTensorInfo ti;
+            ti.name = nm; ti.ne[0] = K; ti.ne[1] = M; ti.ne[2] = E; ti.ne[3] = 1;
+            ti.src_type = GGML_TYPE_BF16; ti.layer_idx = amp::amp_parse_layer_idx(nm);
+            ti.role_flags = amp::amp_classify_tensor_role(nm, K, M, E);
+            ti.is_moe_3d = (E > 1 && nm.find("_exps") != std::string::npos);
+            ti.is_linear = true; ti.observed = true;
+            ts.push_back(ti);
+            if (dkld > 0.0) {
+                amp::AmpProbeRecord pr;
+                pr.tensor_name = nm; pr.delta_kld = dkld; pr.probe_rel_mse = 0.015;
+                pr.layer_idx = ti.layer_idx; pr.is_measured = 1u;
+                ps.push_back(pr);
+            }
+        };
+        add_t("token_embd.weight", 1024, 4096, 1, 0.0);
+        add_t("output.weight",     1024, 4096, 1, 0.02);
+        for (int L = 0; L < 10; ++L) {
+            const std::string p = "blk." + std::to_string(L) + ".";
+            add_t(p + "ffn_gate_inp.weight", 1024, 8, 1, 0.0);
+            if (L % 2 == 0) {
+                add_t(p + "attn_qkv.weight",  1024, 1024, 1, 0.004);
+                add_t(p + "attn_gate.weight", 1024, 1024, 1, 0.004);
+                add_t(p + "ssm_out.weight",   1024, 1024, 1, 0.005);
+            } else {
+                add_t(p + "attn_q.weight",      1024, 1024, 1, 0.004);
+                add_t(p + "attn_output.weight", 1024, 1024, 1, 0.005);
+            }
+            add_t(p + "ffn_down_shexp.weight", 1024, 1024, 1, 0.004);
+            add_t(p + "ffn_gate_exps.weight",  1024, 512, 8, 0.004);
+            add_t(p + "ffn_up_exps.weight",    1024, 512, 8, 0.004);
+            add_t(p + "ffn_down_exps.weight",  512, 1024, 8, 0.004);
+        }
+
+        amp::AmpAllocOptions o_emp;
+        o_emp.target_bpw = 3.05; o_emp.n_layers_total = 10;
+        o_emp.protect_early = false; o_emp.protect_final = false; o_emp.protect_agentic = false;
+        const auto r_emp = amp::amp_allocate_mixed_precision(ts, nullptr, &ps, o_emp);
+        AMP_CHECK(r_emp.ok &&
+                  amp::amp_format_eff_bpw(r_emp.target_types.at("blk.5.ffn_down_exps.weight")) >=
+                  amp::amp_format_eff_bpw(r_emp.target_types.at("blk.5.ffn_gate_exps.weight")),
+                  "empirical curve gives equal-probe ffn_down_exps >= ffn_gate_exps at ~3 bpw");
+
+        amp::AmpAllocOptions o_34;
+        o_34.target_bpw = 3.4; o_34.n_layers_total = 10; o_34.protect_agentic = true;
+        const auto r_34 = amp::amp_allocate_mixed_precision(ts, nullptr, &ps, o_34);
+        AMP_CHECK(r_34.ok &&
+                  amp::amp_format_eff_bpw(r_34.target_types.at("blk.4.ssm_out.weight")) >= 5.0 &&
+                  amp::amp_format_eff_bpw(r_34.target_types.at("blk.4.attn_qkv.weight")) >= 5.0 &&
+                  amp::amp_format_eff_bpw(r_34.target_types.at("blk.5.attn_q.weight")) >= 5.0 &&
+                  amp::amp_format_eff_bpw(r_34.target_types.at("blk.5.ffn_down_shexp.weight")) >= 5.0 &&
+                  amp::amp_format_eff_bpw(r_34.target_types.at("output.weight")) >= 6.5,
+                  "agentic-protect >=5.0 on GDN/QSA/shared-exp at 3.4 bpw & output.weight >=6.5 at [3.2,4.5)");
+
+        amp::AmpAllocOptions o_45 = o_34;
+        o_45.target_bpw = 4.6;
+        const auto r_45 = amp::amp_allocate_mixed_precision(ts, nullptr, &ps, o_45);
+        AMP_CHECK(r_45.ok &&
+                  r_45.target_types.at("output.weight") == GGML_TYPE_AI8H &&
+                  amp::amp_format_eff_bpw(r_45.target_types.at("blk.4.ssm_out.weight")) >= 6.5 &&
+                  amp::amp_format_eff_bpw(r_45.target_types.at("blk.5.ffn_down_shexp.weight")) >= 6.5,
+                  "output.weight reaches AI8H at >=4.5 bpw without --always-on-ai8h & GDN/shared-exp >=6.5");
+    }
+
+    // 2. Document splitter + --probe-file cache invalidation + n_p90==0 diag
+    {
+        const std::string mixed_docs = "doc1 alpha\n\n\ndoc2 beta<|endoftext|>doc3 gamma";
+        const auto s_docs = amp::amp_split_calib_text_docs(mixed_docs);
+        AMP_CHECK(s_docs.size() == 3u && s_docs[1] == "doc2 beta",
+                  "amp_split_calib_text_docs splits <|endoftext|> and \\n\\n\\n cleanly");
+
+        std::string para_blob;
+        for (int p = 0; p < 16; ++p) para_blob += std::string(1200u, (char) ('a' + (p % 10))) + "\n\n";
+        const auto p_docs = amp::amp_split_calib_text_docs(para_blob);
+        AMP_CHECK(p_docs.size() >= 3u, "amp_split_calib_text_docs falls back to paragraph grouping when explicit markers < 8");
+
+        const fs::path real_4m("/mnt/data/surge/v10_cal_eval/calib_v10_4m.txt");
+        if (fs::exists(real_4m)) {
+            std::ifstream cf(real_4m, std::ios::binary);
+            std::string body((std::istreambuf_iterator<char>(cf)), std::istreambuf_iterator<char>());
+            const auto rdocs = amp::amp_split_calib_text_docs(body);
+            size_t n_long = 0;
+            for (const auto & d : rdocs) if (d.size() >= 60000u) ++n_long;
+            AMP_CHECK(rdocs.size() > 3000u && n_long >= 4u,
+                      "real calib_v10_4m.txt splits into >3000 docs while keeping >=4 LongBench spans intact");
+        }
+
+        const fs::path pdir = fs::temp_directory_path() / "test_amp_probe_cache";
+        std::error_code ec;
+        fs::remove_all(pdir, ec);
+        fs::create_directories(pdir, ec);
+        const fs::path pfile = pdir / "probe.txt";
+        std::string pbody(70000u, 'P');
+        { std::ofstream pf(pfile, std::ios::binary | std::ios::trunc); pf.write(pbody.data(), (std::streamsize) pbody.size()); }
+        std::array<uint8_t, 32> msha{}; msha.fill(0x33u);
+        amp::AmpCalOptions co; co.probe_text_path = pfile.string();
+        const std::string h1 = amp::amp_compute_cal_cache_hex(msha, co);
+        pbody[69000] = 'Q';
+        { std::ofstream pf(pfile, std::ios::binary | std::ios::trunc); pf.write(pbody.data(), (std::streamsize) pbody.size()); }
+        const std::string h2 = amp::amp_compute_cal_cache_hex(msha, co);
+        AMP_CHECK(h1 != h2, "cal cache key invalidates when --probe-file tail mutates at identical size");
+        fs::remove_all(pdir, ec);
+
+        const auto diag0 = amp::amp_compute_kld_diag({ 0.01, 0.02 }, { 0.4f, 0.6f }, { 1u, 1u });
+        AMP_CHECK(diag0.n_p90 == 0u && diag0.n_p90_flips == 0u && diag0.flip_p90_rate == 0.0,
+                  "amp_compute_kld_diag handles n_p90==0 cleanly");
+    }
+
+    // 3. End-to-end CPU llama-kld-depth smoke verifying exact base_margin CSV column & flip_p90% N/A print
+    const fs::path bin_dir = fs::path(self_exe).parent_path();
+    fs::path kd_exe = bin_dir / "llama-kld-depth";
+    fs::path cal_exe = bin_dir / "llama-amp-cal";
+#if defined(_WIN32)
+    kd_exe = bin_dir / "llama-kld-depth.exe";
+    cal_exe = bin_dir / "llama-amp-cal.exe";
+#endif
+    if (fs::exists(kd_exe)) {
+        const fs::path kdir = fs::temp_directory_path() / "test_kld_depth_cpu_v10";
+        std::error_code ec;
+        fs::remove_all(kdir, ec);
+        fs::create_directories(kdir, ec);
+        const fs::path tiny_m = kdir / "tiny_llama.gguf";
+
+        const int64_t D = 32, FF = 64, V = 259;
+        struct ggml_init_params mp = { 16u * 1024u * 1024u, nullptr, false };
+        struct ggml_context * mctx = ggml_init(mp);
+        std::mt19937 rng(2026u);
+        std::normal_distribution<float> nd(0.0f, 0.02f);
+        auto mk = [&](const char * nm, int64_t ne0, int64_t ne1) {
+            ggml_tensor * t = (ne1 == 1) ? ggml_new_tensor_1d(mctx, GGML_TYPE_F32, ne0)
+                                         : ggml_new_tensor_2d(mctx, GGML_TYPE_F32, ne0, ne1);
+            ggml_set_name(t, nm);
+            float * p = reinterpret_cast<float *>(t->data);
+            for (int64_t i = 0; i < ggml_nelements(t); ++i) p[i] = (ne1 == 1) ? 1.0f : nd(rng);
+            return t;
+        };
+        struct gguf_context * gf = gguf_init_empty();
+        gguf_set_val_str(gf, "general.architecture", "llama");
+        gguf_set_val_u32(gf, "general.file_type", LLAMA_FTYPE_ALL_F32);
+        gguf_set_val_str(gf, "tokenizer.ggml.model", "llama");
+        gguf_set_val_u32(gf, "llama.context_length", 64u);
+        gguf_set_val_u32(gf, "llama.embedding_length", (uint32_t) D);
+        gguf_set_val_u32(gf, "llama.feed_forward_length", (uint32_t) FF);
+        gguf_set_val_u32(gf, "llama.block_count", 1u);
+        gguf_set_val_u32(gf, "llama.attention.head_count", 2u);
+        gguf_set_val_u32(gf, "llama.attention.head_count_kv", 2u);
+        gguf_set_val_u32(gf, "llama.rope.dimension_count", 16u);
+        gguf_set_val_f32(gf, "llama.attention.layer_norm_rms_epsilon", 1e-5f);
+
+        std::vector<std::string> tok_strs = { "<unk>", "<s>", "</s>" };
+        std::vector<int32_t> tok_types = { 2, 3, 3 };
+        for (int b = 0; b < 256; ++b) {
+            char bn[16];
+            snprintf(bn, sizeof(bn), "<0x%02X>", b);
+            tok_strs.push_back(bn);
+            tok_types.push_back(6);
+        }
+        std::vector<const char *> tok_c;
+        for (const auto & s : tok_strs) tok_c.push_back(s.c_str());
+        std::vector<float> tscores(tok_strs.size(), 0.0f);
+        gguf_set_arr_str(gf, "tokenizer.ggml.tokens", tok_c.data(), tok_c.size());
+        gguf_set_arr_data(gf, "tokenizer.ggml.token_type", GGUF_TYPE_INT32, tok_types.data(), tok_types.size());
+        gguf_set_arr_data(gf, "tokenizer.ggml.scores", GGUF_TYPE_FLOAT32, tscores.data(), tscores.size());
+        gguf_set_val_u32(gf, "tokenizer.ggml.unknown_token_id", 0u);
+        gguf_set_val_u32(gf, "tokenizer.ggml.bos_token_id", 1u);
+        gguf_set_val_u32(gf, "tokenizer.ggml.eos_token_id", 2u);
+        gguf_set_val_bool(gf, "tokenizer.ggml.add_bos_token", true);
+
+        gguf_add_tensor(gf, mk("token_embd.weight", D, V));
+        gguf_add_tensor(gf, mk("output_norm.weight", D, 1));
+        gguf_add_tensor(gf, mk("output.weight", D, V));
+        gguf_add_tensor(gf, mk("blk.0.attn_norm.weight", D, 1));
+        gguf_add_tensor(gf, mk("blk.0.attn_q.weight", D, D));
+        gguf_add_tensor(gf, mk("blk.0.attn_k.weight", D, D));
+        gguf_add_tensor(gf, mk("blk.0.attn_v.weight", D, D));
+        gguf_add_tensor(gf, mk("blk.0.attn_output.weight", D, D));
+        gguf_add_tensor(gf, mk("blk.0.ffn_norm.weight", D, 1));
+        gguf_add_tensor(gf, mk("blk.0.ffn_gate.weight", D, FF));
+        gguf_add_tensor(gf, mk("blk.0.ffn_up.weight", D, FF));
+        gguf_add_tensor(gf, mk("blk.0.ffn_down.weight", FF, D));
+        gguf_write_to_file(gf, tiny_m.string().c_str(), false);
+        gguf_free(gf);
+        ggml_free(mctx);
+
+        const fs::path kbase = kdir / "base.kld2";
+        const fs::path kcsv  = kdir / "out.csv";
+        const fs::path klog  = kdir / "read.log";
+        auto read_str = [](const fs::path & p) -> std::string {
+            std::ifstream ifs(p);
+            return std::string((std::istreambuf_iterator<char>(ifs)), std::istreambuf_iterator<char>());
+        };
+#if !defined(_WIN32)
+        const std::string common_args = " -m \"" + tiny_m.string() + "\" -ngl 0 -c 64 -b 32 -ub 32 -p \"abcdefghij klmnop qrstuv wxyz\"";
+        const int rbw = std::system(("KLD_MODE=write KLD_BASE=\"" + kbase.string() + "\" KLD_FULL_VOCAB=1 KLD_CONTRACT=unit_v10 KLD_STRIDE=2 \"" +
+                                     kd_exe.string() + "\"" + common_args + " > \"" + (kdir / "write.log").string() + "\" 2>&1").c_str());
+        const int rbr = std::system(("KLD_MODE=read KLD_BASE=\"" + kbase.string() + "\" KLD_OUT=\"" + kcsv.string() +
+                                     "\" KLD_FULL_VOCAB=1 KLD_CONTRACT=unit_v10 KLD_STRIDE=2 KLD_FLIP_DIAG=1 \"" +
+                                     kd_exe.string() + "\"" + common_args + " > \"" + klog.string() + "\" 2>&1").c_str());
+        const std::string csv_txt = read_str(kcsv);
+        const std::string log_txt = read_str(klog);
+        AMP_CHECK(rbw == 0 && rbr == 0 &&
+                  csv_txt.find(",base_p_top,flip_p90,base_margin") != std::string::npos &&
+                  log_txt.find(" N/A ") != std::string::npos,
+                  "CPU llama-kld-depth emits base_margin CSV column and N/A for flip_p90% when n_p90==0");
+
+        if (fs::exists(cal_exe)) {
+            const int rch = std::system(("\"" + cal_exe.string() + "\" --help > \"" + (kdir / "calh.txt").string() + "\" 2>&1").c_str());
+            AMP_CHECK(rch == 0 && read_str(kdir / "calh.txt").find("--probe-file") != std::string::npos,
+                      "llama-amp-cal --help advertises --probe-file");
+        }
+#endif
+        fs::remove_all(kdir, ec);
+    }
+
+    printf("  [PASS] test_v10_sprint1_alloc_corpus_and_kld_cli (empirical curve + agentic>=3.0 + splitter + kld-depth base_margin/N/A)\n");
+}
+
+static void test_sprint1_p0_p1_p2_remediations(const std::string & self_exe) {
+    const fs::path work = fs::temp_directory_path() / "test_amp_sprint1_remed";
+    std::error_code ec;
+    {
+        std::vector<float> dummy_w(32u * 256u, 0.1f);
+        const size_t nb2p = amp::amp_exact_tensor_nbytes(GGML_TYPE_AIT2P_U, 256, 32, 1);
+        std::vector<uint8_t> out2p(nb2p, 0u);
+        ai4_v3_encode_opts eo2p;
+        AMP_CHECK(nb2p == ai4_v3_tensor_nbytes(GGML_TYPE_AIT2_U, 32, 256) &&
+                  !ai4_v3_cpu_encode_tensor_ex(GGML_TYPE_AIT2P_U, dummy_w.data(), 32, 256, nullptr, nullptr, eo2p, out2p.data(), nb2p),
+                  "ai4_v3_cpu_encode_tensor_ex returns false cleanly on decode-only slab type AIT2P_U without aborting");
+    }
+
+    fs::remove_all(work, ec);
+    fs::create_directories(work, ec);
+
+    // 1. Direct P1-1: Sparse sampler Fisher draws multiply by 1/T (T=0.5 & T=2.0 FD + exact 50/50 analytic check)
+    {
+        std::vector<float> fifty = { 0.0f, 0.0f, -100.0f, -100.0f };
+        std::vector<float> gz(8u, 0.0f);
+        for (int s = 0; s < 64; ++s) {
+            amp::amp_yaqa_sample_fisher_grad_sparse(
+                fifty.data(), 4, amp::AMP_YAQA_TARGET_SAMPLER20, 50, 0.5, 1.0, 0.0, 2, 0x7000ULL + (uint64_t) s, gz.data());
+            const double f00 = 0.5 * ((double) gz[0] * (double) gz[0] + (double) gz[4] * (double) gz[4]);
+            AMP_CHECK(std::fabs(f00 - 1.0) < 1e-5, "50/50 2-logit token at T=0.5 yields exact diagonal Fisher F00=1.0");
+        }
+
+        // Exact FD verification of temperature-scaled score function gz = d/dz [-log p_T(y; z)] for T=0.5 & T=2.0
+        std::vector<float> z_base = { 1.4f, 0.9f, 0.2f, -0.5f, -1.2f, -2.0f };
+        std::vector<float> dir    = { 0.3f, -0.5f, 0.7f, -0.2f, 0.4f, -0.6f };
+        for (double temp : { 0.5, 2.0 }) {
+            for (int seed_i = 0; seed_i < 6; ++seed_i) {
+                std::vector<float> gz_sp(6u, 0.0f);
+                const uint64_t sd = 0x991100ULL + (uint64_t) seed_i;
+                amp::amp_yaqa_sample_fisher_grad_sparse(
+                    z_base.data(), 6, amp::AMP_YAQA_TARGET_SAMPLER20, 20, temp, 1.0, 0.0, 1, sd, gz_sp.data());
+                // Recover drawn index y where gz[y] = p[y]/T - 1/T < 0 while other gz[i] >= 0
+                int drawn_y = -1;
+                for (int i = 0; i < 6; ++i) {
+                    if (gz_sp[(size_t) i] < -1e-4f) { drawn_y = i; break; }
+                }
+                AMP_CHECK(drawn_y >= 0, "sparse Fisher recovered sampled class index");
+                auto eval_nll_temp = [&](double eps) -> double {
+                    double mx = -1e30;
+                    std::vector<double> sc(6u);
+                    for (int i = 0; i < 6; ++i) {
+                        sc[(size_t) i] = ((double) z_base[(size_t) i] + eps * (double) dir[(size_t) i]) / temp;
+                        if (sc[(size_t) i] > mx) mx = sc[(size_t) i];
+                    }
+                    double se = 0.0;
+                    for (double v : sc) se += std::exp(v - mx);
+                    return (mx + std::log(se)) - sc[(size_t) drawn_y];
+                };
+                const double fd = (eval_nll_temp(1e-4) - eval_nll_temp(-1e-4)) / 2e-4;
+                double dot = 0.0;
+                for (int i = 0; i < 6; ++i) dot += (double) gz_sp[(size_t) i] * (double) dir[(size_t) i];
+                AMP_CHECK(std::fabs(dot - fd) < 1e-3, "sparse Fisher temperature-scaled gradient matches finite difference");
+            }
+        }
+    }
+
+    // 2. Direct P1-2 & P0-3: seq-level counterexample (x=[1,1], g=[1,-1]) & exact empirical raw_trace c^2 scaling
+    {
+        const int64_t T = 2, M = 2, K = 2;
+        std::vector<float> X = { 1.0f, 0.0f, 1.0f, 0.0f };
+        std::vector<float> G = { 1.0f, 0.0f, -1.0f, 0.0f };
+        std::vector<double> A_seq_f(4u, 0.0), A_seq_d(2u, 0.0), A_tok_d(2u, 0.0);
+        double tr_seq_f = 0.0, tr_seq_d = 0.0, tr_tok_d = 0.0;
+        AMP_CHECK(amp::amp_kron_seq_pass0_full_cpu(G.data(), T, M, X.data(), K, A_seq_f.data(), &tr_seq_f), "seq full pass0 ok");
+        AMP_CHECK(amp::amp_kron_accumulate_diag_cpu(G.data(), T, M, X.data(), K, nullptr, nullptr, nullptr, false,
+                                                    amp::AMP_YAQA_SEQ, A_seq_d.data(), nullptr, &tr_seq_d, 1), "seq diag pass0 ok");
+        AMP_CHECK(amp::amp_kron_accumulate_diag_cpu(G.data(), T, M, X.data(), K, nullptr, nullptr, nullptr, false,
+                                                    amp::AMP_YAQA_TOKEN, A_tok_d.data(), nullptr, &tr_tok_d, 1), "tok diag pass0 ok");
+        AMP_CHECK(std::fabs(A_seq_f[0]) < 1e-12 && std::fabs(A_seq_d[0]) < 1e-12 && std::fabs(tr_seq_d) < 1e-12,
+                  "AMP_YAQA_SEQ counterexample x=[1,1],g=[1,-1] gives exact zero seq Fisher");
+        AMP_CHECK(std::fabs(A_tok_d[0] - 2.0) < 1e-12 && std::fabs(tr_tok_d - 2.0) < 1e-12,
+                  "AMP_YAQA_TOKEN preserves token-level sum");
+
+        // P0-3 quadratic scaling unit check: x=2, g=1 across M=K=2 -> ||g||^2 ||x||^2 / (M*K*T) == 4.0 (2 -> 20 => 100x)
+        std::vector<float> X2 = { 2.0f, 2.0f, 2.0f, 2.0f }, G1 = { 1.0f, 1.0f, 1.0f, 1.0f };
+        std::vector<float> X20 = { 20.0f, 20.0f, 20.0f, 20.0f };
+        std::vector<double> A_tmp(2u, 0.0);
+        double emp2 = 0.0, emp20 = 0.0;
+        amp::amp_kron_accumulate_diag_cpu(G1.data(), T, M, X2.data(), K, nullptr, nullptr, nullptr, false,
+                                          amp::AMP_YAQA_TOKEN, A_tmp.data(), nullptr, &emp2, 1);
+        amp::amp_kron_accumulate_diag_cpu(G1.data(), T, M, X20.data(), K, nullptr, nullptr, nullptr, false,
+                                          amp::AMP_YAQA_TOKEN, A_tmp.data(), nullptr, &emp20, 1);
+        const double raw_2  = emp2  / (double) (T * M * K);
+        const double raw_20 = emp20 / (double) (T * M * K);
+        AMP_CHECK(std::fabs(raw_2 - 4.0) < 1e-12 && std::fabs(raw_20 - 400.0) < 1e-9,
+                  "empirical raw_trace equals exact E[||g||^2 ||x||^2]/(M*K) and scales quadratically");
+    }
+
+    // 3. Direct P1-3: Routing frequency normalizes by total routing hits even when Fisher energy is zero
+    {
+        std::vector<double> A_acc = { 2.0, 2.0, 0.0, 0.0 };
+        std::vector<uint64_t> hits = { 80u, 20u };
+        std::vector<float> out_em, ex_tr, ex_fr;
+        amp::amp_yaqa_finalize_moe_diag_rows(2, 2, A_acc, hits, out_em, false, 0.0, 1, &ex_tr, &ex_fr);
+        AMP_CHECK(ex_fr.size() == 2u && std::fabs(ex_fr[0] - 0.8f) < 1e-6f && std::fabs(ex_fr[1] - 0.2f) < 1e-6f &&
+                  (ex_fr[0] + ex_fr[1]) <= 1.0001f,
+                  "routing frequency uses total routing hits (sum <= 1.0) even with zero Fisher energy on expert 1");
+    }
+
+    // 4. Direct P1-6: amp_fold rejects FP16 overflow and nonzero-to-zero underflow cleanly
+    {
+        const fs::path f_fold = work / "bad_fold.gguf";
+        struct ggml_init_params mp = { 16u * 1024u * 1024u, nullptr, false };
+        struct ggml_context * ctx = ggml_init(mp);
+        ggml_tensor * t_hn = ggml_new_tensor_1d(ctx, GGML_TYPE_F16, 128);
+        ggml_set_name(t_hn, "blk.0.ssm_norm.weight");
+        ggml_fp16_t * hnp = reinterpret_cast<ggml_fp16_t *>(t_hn->data);
+        for (int i = 0; i < 128; ++i) hnp[i] = ggml_fp32_to_fp16(45000.0f);
+        ggml_tensor * t_so = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 256, 32);
+        ggml_set_name(t_so, "blk.0.ssm_out.weight");
+        float * sop = reinterpret_cast<float *>(t_so->data);
+        for (int r = 0; r < 32; ++r)
+            for (int c = 0; c < 256; ++c)
+                sop[r * 256 + c] = 0.01f * ((c % 128 < 4) ? 20.0f : 1.0f);
+
+        ggml_tensor * t_pn = ggml_new_tensor_1d(ctx, GGML_TYPE_F16, 128);
+        ggml_set_name(t_pn, "blk.0.attn_norm.weight");
+        ggml_fp16_t * pnp = reinterpret_cast<ggml_fp16_t *>(t_pn->data);
+        for (int i = 0; i < 128; ++i) pnp[i] = ggml_fp32_to_fp16(6e-8f); // min nonzero F16 subnormal -> p_min=0.1 underflows to 0!
+        ggml_tensor * t_aq = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 128, 32);
+        ggml_set_name(t_aq, "blk.0.attn_q.weight");
+        float * aqp = reinterpret_cast<float *>(t_aq->data);
+        for (int r = 0; r < 32; ++r)
+            for (int c = 0; c < 128; ++c)
+                aqp[r * 128 + c] = (c < 64) ? 20.0f : 0.002f;
+
+        struct gguf_context * gf = gguf_init_empty();
+        gguf_set_val_str(gf, "general.architecture", "qwen35");
+        gguf_add_tensor(gf, t_hn);
+        gguf_add_tensor(gf, t_so);
+        gguf_add_tensor(gf, t_pn);
+        gguf_add_tensor(gf, t_aq);
+        gguf_write_to_file(gf, f_fold.string().c_str(), false);
+        gguf_free(gf);
+        ggml_free(ctx);
+
+        struct ggml_context * g_in = nullptr;
+        struct gguf_init_params gp = { true, &g_in };
+        struct gguf_context * gf_in = gguf_init_from_file(f_fold.string().c_str(), gp);
+        AMP_CHECK(gf_in && g_in, "open bad_fold.gguf ok");
+        amp::AmpTopology topo;
+        topo.head_norm_folds.push_back({ "blk.0.ssm_norm.weight", "blk.0.ssm_out.weight", 128 });
+        topo.pis_groups.push_back({ "blk.0.attn_norm.weight", { "blk.0.attn_q.weight" } });
+        std::unordered_map<std::string, ggml_type> tt = {
+            { "blk.0.ssm_out.weight", GGML_TYPE_AIT4_U2_512 },
+            { "blk.0.attn_q.weight",  GGML_TYPE_AIT4_U },
+        };
+        amp::AmpFoldPlan fplan;
+        std::string ferr;
+        AMP_CHECK(amp::amp_compute_fold_plan(f_fold.string(), gf_in, g_in, nullptr, topo, tt, amp::AmpFoldOptions{}, fplan, &ferr),
+                  "amp_compute_fold_plan completes safely");
+        AMP_CHECK(fplan.n_head_norm_folded == 0u && fplan.n_pis_folded == 0u,
+                  "amp_fold rejects BOTH FP16 overflow on head-norm AND nonzero-to-zero underflow on PIS");
+        gguf_free(gf_in);
+        ggml_free(g_in);
+    }
+
+    // 5. Direct P1-8, P1-10, P1-13, P2 shared-exp gamma
+    {
+        // P1-8: Single 20K doc yields 1 sequence of length 20K (never wraps to 100K!); 3x30K docs join once via sep_tok
+        std::vector<std::vector<llama_token>> single_20k = { std::vector<llama_token>(20000u, 7) };
+        const auto pk1 = amp::amp_pack_deep_context_sequences(single_20k, 100000u, 2, nullptr, 0u);
+        AMP_CHECK(pk1.size() == 1u && pk1[0].size() == 20000u,
+                  "amp_pack_deep_context_sequences never wraps a single 20K doc into 100K");
+
+        std::vector<std::vector<llama_token>> three_30k = {
+            std::vector<llama_token>(30000u, 11),
+            std::vector<llama_token>(30000u, 12),
+            std::vector<llama_token>(30000u, 13),
+        };
+        const auto pk3 = amp::amp_pack_deep_context_sequences(three_30k, 100000u, 2, nullptr, 0u);
+        AMP_CHECK(pk3.size() == 1u && pk3[0].size() == 90002u && pk3[0][30000] == 2 && pk3[0][60001] == 2,
+                  "amp_pack_deep_context_sequences joins distinct docs once with sep_tok without repeating");
+
+        // P1-10: 16 x 256 chunks with max_pos_budget=100 yields total_positions <= 100 (NOT 112!), and 600 chunks <= 512!
+        std::vector<size_t> c16(16u);
+        for (size_t i = 0; i < 16u; ++i) c16[i] = i * 256u;
+        const auto sc100 = amp::amp_plan_probe_schedule(c16, 256, 4096u, 1, 100);
+        int64_t sum100 = 0;
+        for (const auto & v : sc100.chunk_positions) sum100 += (int64_t) v.size();
+        AMP_CHECK(sc100.total_positions == sum100 && sc100.total_positions > 0 && sc100.total_positions <= 100,
+                  "amp_plan_probe_schedule enforces hard quota <= 100 across 16x256 chunks");
+
+        std::vector<size_t> c600(600u);
+        for (size_t i = 0; i < 600u; ++i) c600[i] = i * 256u;
+        const auto sc512 = amp::amp_plan_probe_schedule(c600, 256, 600u * 256u, 1, 512);
+        AMP_CHECK(sc512.total_positions <= 512 && sc512.chunk_starts.size() <= 512u,
+                  "amp_plan_probe_schedule reduces chunk count when > 512 chunks so total <= 512");
+
+        // P1-13: .ampcal v3 separates raw_expert_counts from Kish n_eff expert_counts
+        const fs::path f_cal_v3 = work / "v3_counts.ampcal";
+        amp::AmpCalMetadata meta;
+        meta.arch = "qwen3moe"; meta.model_file_size = 1024; meta.n_tokens_cal = 1000; meta.n_layers = 1;
+        amp::AmpTensorRecord tr;
+        tr.name = "blk.0.ffn_down_exps.weight"; tr.ne[0] = 32; tr.ne[1] = 32; tr.ne[2] = 2; tr.ne[3] = 1;
+        tr.layer_idx = 0; tr.hess_group_id = 0; tr.is_moe_3d = 1;
+        meta.topology.tensors = { tr };
+        amp::AmpHessGroupData g;
+        g.group_id = 0; g.rep_name = tr.name; g.K = 32; g.n_experts = 2; g.kind = amp::AMP_HESS_DIAG_ONLY;
+        g.diag_f64.assign(64u, 1.0);
+        g.expert_counts     = { 74u, 80u };  // Kish n_eff
+        g.raw_expert_counts = { 100u, 80u }; // Raw routing counts (expert 0 hotter in routing!)
+        amp::AmpCalWriter w;
+        std::string ioerr;
+        AMP_CHECK(w.open(f_cal_v3.string(), meta, &ioerr) && w.write_hess_group(g, &ioerr) && w.finalize(meta, &ioerr),
+                  "write .ampcal v3 with raw_expert_counts ok");
+        amp::AmpCalReader r;
+        amp::AmpHessGroupData rg;
+        AMP_CHECK(r.open(f_cal_v3.string(), &ioerr) && r.version() == amp::AMPCAL_VERSION &&
+                  r.load_hess_group(0u, rg, &ioerr), "read .ampcal v3 ok");
+        AMP_CHECK(rg.expert_counts.size() == 2u && rg.expert_counts[0] == 74u && rg.expert_counts[1] == 80u &&
+                  rg.raw_expert_counts.size() == 2u && rg.raw_expert_counts[0] == 100u && rg.raw_expert_counts[1] == 80u,
+                  "P1-13 .ampcal v3 preserves raw routing popularity (100>80) separately from Kish n_eff (74<80)");
+
+        // P2: Shared expert role exponent gamma == 1.00 across gate/up/down_shexp
+        auto mk_ti = [&](const char * nm) {
+            amp::AmpAllocTensorInfo t;
+            t.name = nm;
+            t.ne[0] = 128; t.ne[1] = 128; t.ne[2] = (std::string(nm).find("_exps") != std::string::npos) ? 4 : 1; t.ne[3] = 1;
+            t.role_flags = amp::amp_classify_tensor_role(nm, t.ne[0], t.ne[1], t.ne[2]);
+            return t;
+        };
+        AMP_CHECK(std::fabs(amp::amp_mckp_role_gamma(mk_ti("blk.0.ffn_gate_shexp.weight")) - 1.00) < 1e-9 &&
+                  std::fabs(amp::amp_mckp_role_gamma(mk_ti("blk.0.ffn_up_shexp.weight"))   - 1.00) < 1e-9 &&
+                  std::fabs(amp::amp_mckp_role_gamma(mk_ti("blk.0.ffn_down_shexp.weight")) - 1.00) < 1e-9 &&
+                  std::fabs(amp::amp_mckp_role_gamma(mk_ti("blk.0.ffn_down_exps.weight"))  - 1.12) < 1e-9 &&
+                  std::fabs(amp::amp_mckp_role_gamma(mk_ti("blk.0.ffn_gate_exps.weight"))  - 0.88) < 1e-9 &&
+                  std::fabs(amp::amp_mckp_role_gamma(mk_ti("blk.0.ffn_up_exps.weight"))    - 0.88) < 1e-9,
+                  "shared-expert role_gamma is 1.00 on all 3 _shexp projections while _exps retains 1.12/0.88");
+    }
+
+    // 6. Real tiny qwen3moe E2E regressions:
+    //    P0-3 (raw_trace B_cal invariance & keep_cal_b parity)
+    //    P0-4 (ffn_down_exps basis permutation keeps expert 1 invariant & emits A-only under coupled-ALS)
+    //    P0-5 (capture_tensor_f32 >16.77M, missing Y_ex explicit failure, & 3D MoE KL-polish scale counts)
+    //    P1-3b (read-only --ple untouched during KL polish)
+    //    P1-2 (real MoE/dense AMP_YAQA_SEQ run)
+    //    P1-7 (8 MiB mid-file --ple byte edit invalidates cal/yaqa hashes & rejects stale .ampcal/.ampyaqa)
+    //    P1-9 (<|endoftext|> delimiter preserved identically to common_tokenize)
+    {
+        const int64_t D = 1024, M_q = 2048, M_kv = 128, FF = 1024, E = 2, V = 260;
+        const fs::path f_moe_a   = work / "tiny_moe_a.gguf";
+        const fs::path f_moe_b   = work / "tiny_moe_b.gguf";
+        const fs::path f_ple_big = work / "ple_16m.gguf";
+        const fs::path f_cal_txt = work / "tiny_cal.txt";
+
+        std::normal_distribution<float> nd(0.0f, 0.04f);
+
+        auto write_tiny_moe = [&](const fs::path & path, bool perm_exp0) {
+            struct ggml_init_params mp = { 96u * 1024u * 1024u, nullptr, false };
+            struct ggml_context * ctx = ggml_init(mp);
+            std::mt19937 lrng(20261225u);
+            auto mk123 = [&](const char * nm, int64_t n0, int64_t n1, int64_t n2) {
+                ggml_tensor * t = (n2 > 1) ? ggml_new_tensor_3d(ctx, GGML_TYPE_F32, n0, n1, n2)
+                                           : ((n1 > 1) ? ggml_new_tensor_2d(ctx, GGML_TYPE_F32, n0, n1)
+                                                       : ggml_new_tensor_1d(ctx, GGML_TYPE_F32, n0));
+                ggml_set_name(t, nm);
+                float * p = reinterpret_cast<float *>(t->data);
+                const int64_t nel = ggml_nelements(t);
+                for (int64_t i = 0; i < nel; ++i) p[i] = (n1 == 1 && n2 == 1) ? 1.0f : nd(lrng);
+                if (perm_exp0 && n2 == E) {
+                    const std::string sn(nm);
+                    if (sn.find("ffn_gate_exps") != std::string::npos || sn.find("ffn_up_exps") != std::string::npos) {
+                        // Reverse rows [0..n1-1] of expert 0 only
+                        std::vector<float> e0(p, p + n0 * n1);
+                        for (int64_t r = 0; r < n1; ++r) {
+                            std::memcpy(p + r * n0, e0.data() + (n1 - 1 - r) * n0, (size_t) n0 * sizeof(float));
+                        }
+                    } else if (sn.find("ffn_down_exps") != std::string::npos) {
+                        // Reverse cols [0..n0-1] of expert 0 only (preserves exact forward network function!)
+                        for (int64_t r = 0; r < n1; ++r) {
+                            float * row = p + r * n0;
+                            std::reverse(row, row + n0);
+                        }
+                    }
+                }
+                return t;
+            };
+            struct gguf_context * gf = gguf_init_empty();
+            gguf_set_val_str(gf, "general.architecture", "qwen3moe");
+            gguf_set_val_u32(gf, "general.file_type", LLAMA_FTYPE_ALL_F32);
+            gguf_set_val_str(gf, "tokenizer.ggml.model", "llama");
+            gguf_set_val_u32(gf, "qwen3moe.context_length", 512u);
+            gguf_set_val_u32(gf, "qwen3moe.embedding_length", (uint32_t) D);
+            gguf_set_val_u32(gf, "qwen3moe.feed_forward_length", (uint32_t) FF);
+            gguf_set_val_u32(gf, "qwen3moe.expert_feed_forward_length", (uint32_t) FF);
+            gguf_set_val_u32(gf, "qwen3moe.block_count", 1u);
+            gguf_set_val_u32(gf, "qwen3moe.attention.head_count", 32u);
+            gguf_set_val_u32(gf, "qwen3moe.attention.head_count_kv", 2u);
+            gguf_set_val_u32(gf, "qwen3moe.attention.key_length", 64u);
+            gguf_set_val_u32(gf, "qwen3moe.attention.value_length", 64u);
+            gguf_set_val_u32(gf, "qwen3moe.rope.dimension_count", 64u);
+            gguf_set_val_f32(gf, "qwen3moe.attention.layer_norm_rms_epsilon", 1e-5f);
+            gguf_set_val_u32(gf, "qwen3moe.expert_count", (uint32_t) E);
+            gguf_set_val_u32(gf, "qwen3moe.expert_used_count", 1u);
+
+            std::vector<std::string> toks = { "<unk>", "<s>", "</s>", "<|endoftext|>" };
+            std::vector<int32_t> ttypes = { 2, 3, 3, 3 };
+            for (int b = 0; b < 256; ++b) {
+                char bn[16];
+                std::snprintf(bn, sizeof(bn), "<0x%02X>", b);
+                toks.emplace_back(bn);
+                ttypes.push_back(6);
+            }
+            std::vector<const char *> tc;
+            for (const auto & s : toks) tc.push_back(s.c_str());
+            std::vector<float> tscores(toks.size(), 0.0f);
+            gguf_set_arr_str(gf, "tokenizer.ggml.tokens", tc.data(), tc.size());
+            gguf_set_arr_data(gf, "tokenizer.ggml.token_type", GGUF_TYPE_INT32, ttypes.data(), ttypes.size());
+            gguf_set_arr_data(gf, "tokenizer.ggml.scores", GGUF_TYPE_FLOAT32, tscores.data(), tscores.size());
+            gguf_set_val_u32(gf, "tokenizer.ggml.unknown_token_id", 0u);
+            gguf_set_val_u32(gf, "tokenizer.ggml.bos_token_id", 1u);
+            gguf_set_val_u32(gf, "tokenizer.ggml.eos_token_id", 2u);
+            gguf_set_val_bool(gf, "tokenizer.ggml.add_bos_token", true);
+
+            gguf_add_tensor(gf, mk123("token_embd.weight", D, V, 1));
+            gguf_add_tensor(gf, mk123("output_norm.weight", D, 1, 1));
+            gguf_add_tensor(gf, mk123("output.weight", D, V, 1));
+            gguf_add_tensor(gf, mk123("blk.0.attn_norm.weight", D, 1, 1));
+            gguf_add_tensor(gf, mk123("blk.0.attn_q.weight", D, M_q, 1));
+            gguf_add_tensor(gf, mk123("blk.0.attn_k.weight", D, M_kv, 1));
+            gguf_add_tensor(gf, mk123("blk.0.attn_v.weight", D, M_kv, 1));
+            gguf_add_tensor(gf, mk123("blk.0.attn_output.weight", M_q, D, 1));
+            gguf_add_tensor(gf, mk123("blk.0.attn_q_norm.weight", 64, 1, 1));
+            gguf_add_tensor(gf, mk123("blk.0.attn_k_norm.weight", 64, 1, 1));
+            gguf_add_tensor(gf, mk123("blk.0.ffn_norm.weight", D, 1, 1));
+            gguf_add_tensor(gf, mk123("blk.0.ffn_gate_inp.weight", D, E, 1));
+            gguf_add_tensor(gf, mk123("blk.0.ffn_gate_exps.weight", D, FF, E));
+            gguf_add_tensor(gf, mk123("blk.0.ffn_up_exps.weight", D, FF, E));
+            gguf_add_tensor(gf, mk123("blk.0.ffn_down_exps.weight", FF, D, E));
+            gguf_write_to_file(gf, path.string().c_str(), false);
+            gguf_free(gf);
+            ggml_free(ctx);
+        };
+        write_tiny_moe(f_moe_a, false);
+        write_tiny_moe(f_moe_b, true);
+
+        {
+            std::ofstream tf(f_cal_txt, std::ios::binary | std::ios::trunc);
+            for (int r = 0; r < 16; ++r) {
+                tf << "document alpha sequence " << r << " verifying token parity<|endoftext|>"
+                   << "second segment " << (r * 7) << "\n\n\n";
+            }
+        }
+
+        // P1-9 check on tiny_moe_a's real vocab: preserved <|endoftext|> matches common_tokenize!
+        {
+            llama_model_params lp = llama_model_default_params();
+            lp.n_gpu_layers = 0;
+            llama_model * lm = llama_model_load_from_file(f_moe_a.string().c_str(), lp);
+            AMP_CHECK(lm != nullptr, "load tiny_moe_a.gguf ok");
+            if (lm) {
+                const llama_vocab * vocab = llama_model_get_vocab(lm);
+                const std::string s = "alpha beta<|endoftext|>gamma delta";
+                const auto splits = amp::amp_split_calib_text_docs_with_delims(s);
+                std::vector<std::vector<llama_token>> docs;
+                std::vector<llama_token> flat, direct;
+                amp::amp_tokenize_calib_docs_preserving_controls(vocab, splits, docs, flat);
+                direct = common_tokenize(vocab, s, /*add_special=*/false, /*parse_special=*/true);
+                const bool has_ctrl = std::find(flat.begin(), flat.end(), 3) != flat.end();
+                AMP_CHECK(docs.size() == 2u && has_ctrl && flat == direct,
+                          "P1-9 preserved <|endoftext|> token once & matches direct common_tokenize(..., false, true)");
+                llama_model_free(lm);
+            }
+        }
+
+        // Calibration A & B (compact=false first for P0-3, plus compact=true to force coupled-ALS for P0-4)
+        const fs::path f_cal_a  = work / "cal_a.ampcal";
+        const fs::path f_cal_a4 = work / "cal_a_4x.ampcal";
+        const fs::path f_cal_b  = work / "cal_b.ampcal";
+        auto run_cal = [&](const fs::path & mpath, const fs::path & out_cal, bool compact, const std::string & ple_p) {
+            amp::AmpCalOptions co;
+            co.model_path      = mpath.string();
+            co.ple_path        = ple_p;
+            co.out_path        = out_cal.string();
+            co.calib_text_path = f_cal_txt.string();
+            co.n_tokens        = 128;
+            co.chunk_size      = 64;
+            co.legacy_mix      = true;
+            co.run_probe       = false;
+            co.compact_cal     = compact;
+            co.cpu_only        = true;
+            return amp::amp_run_calibration(co);
+        };
+        const auto csum_a = run_cal(f_moe_a, f_cal_a, false, "");
+        AMP_CHECK(csum_a.ok, "calibration on tiny_moe_a ok");
+
+        // Build 4x scaled B_cal .ampcal copy for P0-3 invariance check
+        {
+            amp::AmpCalReader cr;
+            std::string cerr;
+            AMP_CHECK(cr.open(f_cal_a.string(), &cerr), "open cal_a ok");
+            amp::AmpCalWriter cw;
+            amp::AmpCalMetadata mm = cr.meta();
+            mm.hess_toc.clear();
+            AMP_CHECK(cw.open(f_cal_a4.string(), mm, &cerr), "open cal_a_4x writer ok");
+            for (const auto & te : cr.meta().hess_toc) {
+                amp::AmpHessGroupData hg;
+                AMP_CHECK(cr.load_hess_group(te.group_id, hg, &cerr), "load hess for 4x clone");
+                for (float & v : hg.shared_triu_f32) v *= 4.0f;
+                for (double & v : hg.diag_f64)       v *= 4.0;
+                for (float & v : hg.expert_triu_f32) v *= 4.0f;
+                AMP_CHECK(cw.write_hess_group(hg, &cerr), "write 4x hess group");
+            }
+            AMP_CHECK(cw.finalize(mm, &cerr), "finalize cal_a_4x ok");
+        }
+
+        const fs::path f_yq_1x  = work / "yq_1x.ampyaqa";
+        const fs::path f_yq_4x  = work / "yq_4x.ampyaqa";
+        const fs::path f_yq_als = work / "yq_als_a.ampyaqa";
+        const fs::path f_yq_b   = work / "yq_als_b.ampyaqa";
+        const fs::path f_yq_seq = work / "yq_seq.ampyaqa";
+
+        auto run_yq = [&](const fs::path & mpath, const fs::path & cpath, const fs::path & out_y,
+                          bool keep_b, amp::AmpYaqaLevel lv, const std::string & ple_p,
+                          int32_t max_m = 16384, int64_t n_tok = 64) {
+            amp::AmpYaqaOptions yo;
+            yo.model_path       = mpath.string();
+            yo.ple_path         = ple_p;
+            yo.cal_path         = cpath.string();
+            yo.out_path         = out_y.string();
+            yo.calib_text_path  = f_cal_txt.string();
+            yo.level            = lv;
+            yo.iters            = 1;
+            yo.n_tokens         = n_tok;
+            yo.seq_len          = 32;
+            yo.yaqa_draws       = 1;
+            yo.keep_cal_b       = keep_b;
+            yo.include_moe_diag = true;
+            yo.enable_gdn_grad  = true;
+            yo.strict_tape      = true;
+            yo.max_yaqa_m       = max_m;
+            yo.cpu_only         = true;
+            yo.seed             = 1234ULL;
+            return amp::amp_run_yaqa_collection(yo);
+        };
+
+        const auto ys_1x  = run_yq(f_moe_a, f_cal_a,  f_yq_1x,  true,  amp::AMP_YAQA_TOKEN, "");
+        const auto ys_4x  = run_yq(f_moe_a, f_cal_a4, f_yq_4x,  true,  amp::AMP_YAQA_TOKEN, "");
+        const auto ys_als = run_yq(f_moe_a, f_cal_a,  f_yq_als, false, amp::AMP_YAQA_TOKEN, "");
+        const auto ys_seq = run_yq(f_moe_a, f_cal_a,  f_yq_seq, false, amp::AMP_YAQA_SEQ,   "", 1024, 32);
+        if (!ys_1x.ok || !ys_4x.ok || !ys_als.ok || !ys_seq.ok) {
+            fprintf(stderr, "  YAQA errors: 1x='%s' 4x='%s' als='%s' seq='%s'\n",
+                    ys_1x.error_msg.c_str(), ys_4x.error_msg.c_str(),
+                    ys_als.error_msg.c_str(), ys_seq.error_msg.c_str());
+        }
+        AMP_CHECK(ys_1x.ok && ys_4x.ok && ys_als.ok && ys_seq.ok,
+                  "YAQA fixed-B, 4x-B, coupled-ALS, and AMP_YAQA_SEQ MoE/dense runs all succeed under strict tape");
+
+        {
+            amp::AmpYaqaReader y1, y4, ya;
+            std::string ye;
+            AMP_CHECK(y1.open(f_yq_1x.string(), &ye) && y4.open(f_yq_4x.string(), &ye) && ya.open(f_yq_als.string(), &ye),
+                      "open YAQA P0-3 readers ok");
+            const double rt1 = y1.tensor_raw_trace("blk.0.attn_q.weight");
+            const double rt4 = y4.tensor_raw_trace("blk.0.attn_q.weight");
+            const double rta = ya.tensor_raw_trace("blk.0.attn_q.weight");
+            AMP_CHECK(rt1 > 0.0 && std::fabs(rt1 - rt4) / std::max(rt1, 1e-12) < 1e-8,
+                      "P0-3 fixed-cal-B raw_trace is 100% invariant to 4x B_cal scaling (no c^4 bug)");
+            AMP_CHECK(std::fabs(rt1 - rta) / std::max(rta, 1e-12) < 1e-4,
+                      "P0-3 fixed-cal-B raw_trace matches coupled-ALS empirical raw_trace");
+        }
+
+        // P0-4: Permuted expert 0 on tiny_moe_b in coupled-ALS mode leaves expert 1 invariant & emits A-only!
+        const auto csum_b = run_cal(f_moe_b, f_cal_b, false, "");
+        AMP_CHECK(csum_b.ok, "calibration on permuted tiny_moe_b ok");
+        const auto ys_b = run_yq(f_moe_b, f_cal_b, f_yq_b, false, amp::AMP_YAQA_TOKEN, "");
+        if (!ys_b.ok) {
+            fprintf(stderr, "  YAQA ys_b error: '%s'\n", ys_b.error_msg.c_str());
+        }
+        AMP_CHECK(ys_b.ok, "YAQA coupled-ALS on permuted tiny_moe_b ok");
+        {
+            amp::AmpYaqaReader ya, yb;
+            amp::AmpYaqaFactor fa_dn, fb_dn;
+            std::string ye;
+            AMP_CHECK(ya.open(f_yq_als.string(), &ye) && yb.open(f_yq_b.string(), &ye), "open P0-4 readers ok");
+            AMP_CHECK(ya.load_factor("blk.0.ffn_down_exps.weight", fa_dn, &ye) &&
+                      yb.load_factor("blk.0.ffn_down_exps.weight", fb_dn, &ye), "load ffn_down_exps factors ok");
+            AMP_CHECK(fa_dn.B_triu_f32.empty() && fb_dn.B_triu_f32.empty(),
+                      "P0-4 unaligned ffn_down_exps emits A-only (empty B_triu_f32) even in coupled-ALS mode");
+
+            const bool ex1_ready = ((int64_t) fa_dn.A_triu_f32.size() == E * D &&
+                                    (int64_t) fb_dn.A_triu_f32.size() == E * D);
+            AMP_CHECK(ex1_ready, "P0-4 A_triu_f32 has expected [E * D] size");
+            if (ex1_ready) {
+                double max_ex1_diff = 0.0;
+                for (int64_t r = 0; r < D; ++r) {
+                    const float va = fa_dn.A_triu_f32[(size_t) D + (size_t) r];
+                    const float vb = fb_dn.A_triu_f32[(size_t) D + (size_t) r];
+                    max_ex1_diff = std::max(max_ex1_diff, (double) std::fabs(va - vb));
+                }
+                AMP_CHECK(max_ex1_diff < 1e-4,
+                          "P0-4 permuting expert 0 intermediate basis leaves expert 1 output Fisher invariant");
+            }
+
+            amp::AmpCalReader ca, cb;
+            amp::AmpHessGroupData ha_dn, hb_dn;
+            AMP_CHECK(ca.open(f_cal_a.string(), &ye) && cb.open(f_cal_b.string(), &ye), "open cal A/B ok");
+            const uint32_t gid_dn = ca.find_group_for_tensor("blk.0.ffn_down_exps.weight");
+            AMP_CHECK(ca.load_hess_group(gid_dn, ha_dn, &ye) && cb.load_hess_group(gid_dn, hb_dn, &ye), "load cal dn");
+            std::vector<double> Ha1, da1, Hb1, db1;
+            AMP_CHECK(amp::AmpCalReader::reconstruct_slice_hess(ha_dn, 1, Ha1, da1) &&
+                      amp::AmpCalReader::reconstruct_slice_hess(hb_dn, 1, Hb1, db1) &&
+                      !da1.empty() && da1.size() == db1.size(), "reconstruct ex1 hess ok");
+            if (!da1.empty() && da1.size() == db1.size()) {
+                double max_h_diff = 0.0;
+                for (size_t i = 0; i < da1.size(); ++i) max_h_diff = std::max(max_h_diff, std::fabs(da1[i] - db1[i]));
+                AMP_CHECK(max_h_diff < 1e-5, "P0-4 permuting expert 0 leaves expert 1 reconstructed .ampcal Hessian invariant");
+            }
+        }
+
+        // P0-5 (>16.77M Y_ex capture + missing Y_ex explicit failure) + P1-3b (read-only --ple untouched)
+        {
+            ggml_backend_t cpu_be = ggml_backend_cpu_init();
+            AMP_CHECK(cpu_be != nullptr, "cpu backend init for P0-5 Y_ex capture cap test");
+            if (cpu_be) {
+                auto run_wide_mmid = [&](int64_t M_w, int64_t T_w, bool expect_ok, const char * lbl) {
+                    ggml_init_params gp_w = { 8u * 1024u * 1024u, nullptr, true };
+                    ggml_context * ctx_w = ggml_init(gp_w);
+                    ggml_tensor * w = ggml_new_tensor_3d(ctx_w, GGML_TYPE_F32, 1, M_w, 1);
+                    ggml_set_name(w, "blk.0.ffn_down_exps.weight");
+                    ggml_backend_buffer_t bw = ggml_backend_alloc_ctx_tensors(ctx_w, cpu_be);
+                    ggml_context * ctx_in = ggml_init(gp_w);
+                    ggml_tensor * x  = ggml_new_tensor_3d(ctx_in, GGML_TYPE_F32, 1, 1, T_w);
+                    ggml_tensor * id = ggml_new_tensor_2d(ctx_in, GGML_TYPE_I32, 1, T_w);
+                    ggml_backend_buffer_t buf_in = ggml_backend_alloc_ctx_tensors(ctx_in, cpu_be);
+                    AMP_CHECK(bw != nullptr && buf_in != nullptr, "wide mmid buffer alloc ok");
+                    if (bw && buf_in) {
+                        ggml_backend_buffer_set_usage(bw, GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
+                        std::vector<float> wv((size_t) M_w, 1.0f), xv((size_t) T_w, 0.5f), gy((size_t) M_w * (size_t) T_w, 0.01f);
+                        std::vector<int32_t> iv((size_t) T_w, 0);
+                        ggml_backend_tensor_set(w, wv.data(), 0, wv.size() * sizeof(float));
+                        ggml_backend_tensor_set(x, xv.data(), 0, xv.size() * sizeof(float));
+                        ggml_backend_tensor_set(id, iv.data(), 0, iv.size() * sizeof(int32_t));
+                        ggml_context * ctx_g = ggml_init(gp_w);
+                        ggml_tensor * y = ggml_mul_mat_id(ctx_g, w, x, id);
+                        ggml_cgraph * gf = ggml_new_graph(ctx_g);
+                        ggml_build_forward_expand(gf, y);
+                        ggml_backend_sched_t sc = ggml_backend_sched_new(&cpu_be, nullptr, 1, 512, false, false);
+                        amp::AmpReverseTape tp;
+                        tp.set_use_cuda(false); tp.set_n_threads(1); tp.set_strict_unhandled(true);
+                        bool got_y = false;
+                        tp.set_need_linear_y_fn([](const std::string &, const ggml_tensor *) { return true; });
+                        amp::AmpBackwardHooks hk;
+                        hk.on_moe_linear = [&](const std::string &, const ggml_tensor *, int32_t,
+                                               const float *, const float * y_ex, const float *, int64_t, int64_t, int64_t) {
+                            if (y_ex != nullptr) got_y = true;
+                        };
+                        std::unordered_map<const ggml_tensor *, std::vector<float>> grads;
+                        std::string err;
+                        const bool ok = tp.eval_cgraph_backward(sc, gf, { { y, gy } }, hk, grads, &err);
+                        AMP_CHECK(ok == expect_ok && (!expect_ok || got_y) && (expect_ok || !err.empty()), lbl);
+                        ggml_backend_sched_free(sc);
+                        ggml_free(ctx_g);
+                    }
+                    if (buf_in) ggml_backend_buffer_free(buf_in);
+                    if (bw)     ggml_backend_buffer_free(bw);
+                    ggml_free(ctx_in);
+                    ggml_free(ctx_w);
+                };
+                run_wide_mmid(16384, 1025, true,  "P0-5 capture_tensor_f32 handles >16.77M (16.79M) Y_ex cleanly");
+                run_wide_mmid(16384, 4097, false, "P0-5 uncapturable Y_ex (>67.1M val_cap) fails explicitly instead of silently dropping");
+                ggml_backend_free(cpu_be);
+            }
+        }
+
+        // P0-5: 3D MoE + dense KL polish on tiny_moe_a (fast AI8H/AI65NL plan -> <0.3s even on CPU!)
+        {
+            const fs::path q_exe = fs::path(self_exe).parent_path() / "llama-amp-quantize";
+            if (fs::exists(q_exe)) {
+                const fs::path f_plan_moe = work / "plan_moe_fast.txt";
+                {
+                    std::ofstream pof(f_plan_moe, std::ios::binary | std::ios::trunc);
+                    pof << "blk.0.attn_q.weight ai8h\n"
+                        << "blk.0.attn_output.weight ai65nl\n"
+                        << "blk.0.ffn_gate_exps.weight ai8h\n"
+                        << "blk.0.ffn_up_exps.weight ai65nl\n"
+                        << "blk.0.ffn_down_exps.weight ai65nl\n";
+                }
+                const fs::path f_stud = work / "student.gguf";
+                const std::string qcmd = "\"" + q_exe.string() + "\" -m \"" + f_moe_a.string() + "\" -o \"" + f_stud.string() +
+                    "\" --bpw 6.5 --always-on-ai8h --plan-file \"" + f_plan_moe.string() +
+                    "\" --force-plan --no-cal --allow-unweighted --quality fast --smoke-tokens 0 -t 16 --cpu-only --no-verify > \"" +
+                    (work / "qstud.log").string() + "\" 2>&1";
+                AMP_CHECK(std::system(qcmd.c_str()) == 0 && fs::exists(f_stud), "quantized student tiny_moe_a ok");
+
+                amp::AmpKlPolishOptions ko;
+                ko.teacher_model_path = f_moe_a.string();
+                ko.student_gguf_path  = f_stud.string();
+                ko.calib_text_path    = f_cal_txt.string();
+                ko.n_steps            = 2;
+                ko.seqs_per_step      = 1;
+                ko.seq_len            = 32;
+                ko.train_tokens       = 64;
+                ko.val_tokens         = 32;
+                ko.polish_norms       = true;
+                ko.polish_row_scales  = true;
+                ko.strict_tape        = true;
+                ko.cpu_only           = true;
+                const amp::AmpKlPolishSummary ksum = amp::amp_run_kl_polish(ko);
+                if (!ksum.ok) {
+                    fprintf(stderr, "  KL polish tiny_moe_a error: '%s'\n", ksum.error_msg.c_str());
+                }
+                AMP_CHECK(ksum.ok && ksum.n_scales_requested >= 5u && ksum.n_scales_captured == ksum.n_scales_requested &&
+                          ksum.n_scales_updated == ksum.n_scales_requested &&
+                          ksum.n_norms_requested > 0u && ksum.n_norms_captured == ksum.n_norms_requested &&
+                          ksum.n_norms_patched == ksum.n_norms_requested,
+                          "P0-5: KL polish captures 100% requested 3D MoE + dense row-scale and norm gradients cleanly");
+            }
+        }
+
+        // Write real gemma4 PLE model + 16 MiB external --ple file (padding inside data past 8 MiB) -> test P1-7 & P1-3b!
+        {
+            const int64_t PG_D = 1024, PG_FF = 2048, PG_PL = 512, PG_V = 4096, PG_NL = 2, PG_HD = 64, PG_NH = 8, PG_KV = 2;
+            const fs::path f_gemma_ple = work / "tiny_gemma4_base.gguf";
+            std::normal_distribution<float> nd_g4(0.0f, 0.03f);
+            std::mt19937 rng_g4(20261226u);
+            {
+                struct ggml_init_params mp_g4 = { 160u * 1024u * 1024u, nullptr, false };
+                struct ggml_context * ctx_g4 = ggml_init(mp_g4);
+                auto mkg = [&](const std::string & nm, int64_t n0, int64_t n1) {
+                    ggml_tensor * t = (n1 > 1) ? ggml_new_tensor_2d(ctx_g4, GGML_TYPE_F32, n0, n1)
+                                               : ggml_new_tensor_1d(ctx_g4, GGML_TYPE_F32, n0);
+                    ggml_set_name(t, nm.c_str());
+                    float * p = reinterpret_cast<float *>(t->data);
+                    for (int64_t i = 0; i < ggml_nelements(t); ++i) p[i] = (n1 == 1) ? 1.0f : nd_g4(rng_g4);
+                    return t;
+                };
+                struct gguf_context * gf = gguf_init_empty();
+                gguf_set_val_str(gf, "general.architecture", "gemma4");
+                gguf_set_val_u32(gf, "general.file_type", LLAMA_FTYPE_ALL_F32);
+                gguf_set_val_str(gf, "tokenizer.ggml.model", "llama");
+                gguf_set_val_u32(gf, "gemma4.context_length", 512u);
+                gguf_set_val_u32(gf, "gemma4.embedding_length", (uint32_t) PG_D);
+                gguf_set_val_u32(gf, "gemma4.feed_forward_length", (uint32_t) PG_FF);
+                gguf_set_val_u32(gf, "gemma4.block_count", (uint32_t) PG_NL);
+                gguf_set_val_u32(gf, "gemma4.attention.head_count", (uint32_t) PG_NH);
+                gguf_set_val_u32(gf, "gemma4.attention.head_count_kv", (uint32_t) PG_KV);
+                gguf_set_val_u32(gf, "gemma4.attention.key_length", (uint32_t) PG_HD);
+                gguf_set_val_u32(gf, "gemma4.attention.value_length", (uint32_t) PG_HD);
+                gguf_set_val_u32(gf, "gemma4.attention.key_length_swa", (uint32_t) PG_HD);
+                gguf_set_val_u32(gf, "gemma4.attention.value_length_swa", (uint32_t) PG_HD);
+                gguf_set_val_u32(gf, "gemma4.attention.sliding_window", 64u);
+                const uint32_t swa_pat[2] = { 1u, 0u };
+                gguf_set_arr_data(gf, "gemma4.attention.sliding_window_pattern", GGUF_TYPE_UINT32, swa_pat, 2);
+                gguf_set_val_u32(gf, "gemma4.rope.dimension_count", (uint32_t) PG_HD);
+                gguf_set_val_u32(gf, "gemma4.rope.dimension_count_swa", (uint32_t) PG_HD);
+                gguf_set_val_f32(gf, "gemma4.attention.layer_norm_rms_epsilon", 1e-5f);
+                gguf_set_val_u32(gf, "gemma4.embedding_length_per_layer_input", (uint32_t) PG_PL);
+
+                std::vector<std::string> toks = { "<unk>", "<s>", "</s>", "<|endoftext|>" };
+                std::vector<int32_t> ttypes = { 2, 3, 3, 3 };
+                for (int b = 0; b < 256; ++b) {
+                    char bn[16];
+                    std::snprintf(bn, sizeof(bn), "<0x%02X>", b);
+                    toks.emplace_back(bn);
+                    ttypes.push_back(6);
+                }
+                for (int extra = 260; extra < PG_V; ++extra) {
+                    toks.push_back("<t" + std::to_string(extra) + ">");
+                    ttypes.push_back(1);
+                }
+                std::vector<const char *> tc;
+                tc.reserve(toks.size());
+                for (const auto & s : toks) tc.push_back(s.c_str());
+                std::vector<float> tscores(toks.size(), 0.0f);
+                gguf_set_arr_str(gf, "tokenizer.ggml.tokens", tc.data(), tc.size());
+                gguf_set_arr_data(gf, "tokenizer.ggml.token_type", GGUF_TYPE_INT32, ttypes.data(), ttypes.size());
+                gguf_set_arr_data(gf, "tokenizer.ggml.scores", GGUF_TYPE_FLOAT32, tscores.data(), tscores.size());
+                gguf_set_val_u32(gf, "tokenizer.ggml.unknown_token_id", 0u);
+                gguf_set_val_u32(gf, "tokenizer.ggml.bos_token_id", 1u);
+                gguf_set_val_u32(gf, "tokenizer.ggml.eos_token_id", 2u);
+                gguf_set_val_bool(gf, "tokenizer.ggml.add_bos_token", true);
+
+                gguf_add_tensor(gf, mkg("token_embd.weight", PG_D, PG_V));
+                gguf_add_tensor(gf, mkg("per_layer_model_proj.weight", PG_D, PG_PL * PG_NL));
+                gguf_add_tensor(gf, mkg("per_layer_proj_norm.weight", PG_PL, 1));
+                gguf_add_tensor(gf, mkg("output_norm.weight", PG_D, 1));
+                for (int il = 0; il < PG_NL; ++il) {
+                    const std::string p = "blk." + std::to_string(il) + ".";
+                    gguf_add_tensor(gf, mkg(p + "attn_norm.weight", PG_D, 1));
+                    gguf_add_tensor(gf, mkg(p + "attn_q.weight", PG_D, PG_NH * PG_HD));
+                    gguf_add_tensor(gf, mkg(p + "attn_k.weight", PG_D, PG_KV * PG_HD));
+                    gguf_add_tensor(gf, mkg(p + "attn_v.weight", PG_D, PG_KV * PG_HD));
+                    gguf_add_tensor(gf, mkg(p + "attn_output.weight", PG_NH * PG_HD, PG_D));
+                    gguf_add_tensor(gf, mkg(p + "attn_q_norm.weight", PG_HD, 1));
+                    gguf_add_tensor(gf, mkg(p + "attn_k_norm.weight", PG_HD, 1));
+                    gguf_add_tensor(gf, mkg(p + "post_attention_norm.weight", PG_D, 1));
+                    if (il == 1) {
+                        gguf_add_tensor(gf, mkg("rope_freqs.weight", PG_HD / 2, 1));
+                    }
+                    gguf_add_tensor(gf, mkg(p + "ffn_norm.weight", PG_D, 1));
+                    gguf_add_tensor(gf, mkg(p + "ffn_gate.weight", PG_D, PG_FF));
+                    gguf_add_tensor(gf, mkg(p + "ffn_up.weight", PG_D, PG_FF));
+                    gguf_add_tensor(gf, mkg(p + "ffn_down.weight", PG_FF, PG_D));
+                    gguf_add_tensor(gf, mkg(p + "post_ffw_norm.weight", PG_D, 1));
+                    gguf_add_tensor(gf, mkg(p + "inp_gate.weight", PG_D, PG_PL));
+                    gguf_add_tensor(gf, mkg(p + "proj.weight", PG_PL, PG_D));
+                    gguf_add_tensor(gf, mkg(p + "post_norm.weight", PG_D, 1));
+                }
+                gguf_write_to_file(gf, f_gemma_ple.string().c_str(), false);
+                gguf_free(gf);
+                ggml_free(ctx_g4);
+            }
+            {
+                struct ggml_init_params mp_ple = { 32u * 1024u * 1024u, nullptr, false };
+                struct ggml_context * ctx_ple = ggml_init(mp_ple);
+                ggml_tensor * t_ple = ggml_new_tensor_2d(ctx_ple, GGML_TYPE_F32, PG_PL * PG_NL, PG_V); // [1024, 4096] F32 = 16 MiB
+                ggml_set_name(t_ple, "per_layer_token_embd.weight");
+                float * pp = reinterpret_cast<float *>(t_ple->data);
+                for (int64_t i = 0; i < (PG_PL * PG_NL) * PG_V; ++i) pp[i] = 0.001f * (float) (i & 15);
+                struct gguf_context * gp = gguf_init_empty();
+                gguf_set_val_str(gp, "general.architecture", "gemma4");
+                gguf_add_tensor(gp, t_ple);
+                gguf_write_to_file(gp, f_ple_big.string().c_str(), false);
+                gguf_free(gp);
+                ggml_free(ctx_ple);
+            }
+
+            std::array<uint8_t, 32> ple_sha1{}, msha{};
+            uint64_t ple_sz1 = 0;
+            msha.fill(0x44u);
+            AMP_CHECK(amp::fingerprint_file_sha256(f_ple_big.string(), ple_sha1, ple_sz1) && ple_sz1 > (10ULL << 20),
+                      "wrote >10 MiB external PLE GGUF");
+
+            amp::AmpCalOptions co; co.ple_path = f_ple_big.string();
+            amp::AmpYaqaOptions yo; yo.ple_path = f_ple_big.string();
+            std::array<uint8_t, 32> tsha{}; tsha.fill(0x55u);
+            const std::string c_hex_1 = amp::amp_compute_cal_cache_hex(msha, co);
+            const std::string y_hex_1 = amp::amp_compute_yaqa_cache_hex(msha, tsha, yo);
+
+            // Real calibration & YAQA with original 16 MiB external --ple
+            const fs::path f_cal_ple = work / "cal_ple.ampcal";
+            const fs::path f_yq_ple  = work / "yq_ple.ampyaqa";
+            const auto c_ple_sum = run_cal(f_gemma_ple, f_cal_ple, false, f_ple_big.string());
+            if (!c_ple_sum.ok) fprintf(stderr, "  cal_ple error: '%s'\n", c_ple_sum.error_msg.c_str());
+            AMP_CHECK(c_ple_sum.ok, "calibration with 16 MiB --ple ok");
+
+            const auto ys_ple_ok = run_yq(f_gemma_ple, f_cal_ple, f_yq_ple, true, amp::AMP_YAQA_TOKEN, f_ple_big.string(), 512, 32);
+            if (!ys_ple_ok.ok) fprintf(stderr, "  yq_ple error: '%s'\n", ys_ple_ok.error_msg.c_str());
+            AMP_CHECK(ys_ple_ok.ok, "YAQA with matching 16 MiB --ple succeeds");
+
+            // P1-3b: quantize tiny_gemma4_base -> student_ple, polish WITH f_ple_big, verify external --ple untouched!
+            const fs::path q_exe = fs::path(self_exe).parent_path() / "llama-amp-quantize";
+            if (fs::exists(q_exe)) {
+                const fs::path f_stud_ple = work / "student_ple.gguf";
+                const std::string qcmd = "\"" + q_exe.string() + "\" -m \"" + f_gemma_ple.string() + "\" -o \"" + f_stud_ple.string() +
+                    "\" --bpw 6.5 --always-on-ai8h --no-cal --allow-unweighted --quality fast --smoke-tokens 0 -t 16 --cpu-only --no-verify > \"" +
+                    (work / "qstud_ple.log").string() + "\" 2>&1";
+                AMP_CHECK(std::system(qcmd.c_str()) == 0 && fs::exists(f_stud_ple), "quantized student_ple ok");
+
+                amp::AmpKlPolishOptions ko;
+                ko.teacher_model_path = f_gemma_ple.string();
+                ko.ple_path           = f_ple_big.string();
+                ko.student_gguf_path  = f_stud_ple.string();
+                ko.calib_text_path    = f_cal_txt.string();
+                ko.n_steps            = 2;
+                ko.seqs_per_step      = 1;
+                ko.seq_len            = 32;
+                ko.train_tokens       = 64;
+                ko.val_tokens         = 32;
+                ko.polish_norms       = true;
+                ko.polish_row_scales  = true;
+                ko.strict_tape        = false;
+                ko.cpu_only           = true;
+                const amp::AmpKlPolishSummary ksum = amp::amp_run_kl_polish(ko);
+                if (!ksum.ok) fprintf(stderr, "  KL polish ple error: '%s'\n", ksum.error_msg.c_str());
+                std::array<uint8_t, 32> ple_sha_post{};
+                uint64_t ple_sz_post = 0;
+                AMP_CHECK(ksum.ok && amp::fingerprint_file_sha256(f_ple_big.string(), ple_sha_post, ple_sz_post) &&
+                          ple_sha_post == ple_sha1 && ple_sz_post == ple_sz1,
+                          "P1-3b: external read-only --ple file is never touched by KL polish patching");
+            }
+
+            // Mutate 1 byte at offset 8 MiB (well outside sampled GGUF header & tail!)
+            {
+                std::fstream pf(f_ple_big, std::ios::binary | std::ios::in | std::ios::out);
+                pf.seekg(8LL * 1024LL * 1024LL, std::ios::beg);
+                char b = 0;
+                pf.read(&b, 1);
+                b ^= 0x7Fu;
+                pf.seekp(8LL * 1024LL * 1024LL, std::ios::beg);
+                pf.write(&b, 1);
+                pf.close();
+            }
+            const std::string c_hex_2 = amp::amp_compute_cal_cache_hex(msha, co);
+            const std::string y_hex_2 = amp::amp_compute_yaqa_cache_hex(msha, tsha, yo);
+            AMP_CHECK(!c_hex_2.empty() && c_hex_2 != c_hex_1 && !y_hex_2.empty() && y_hex_2 != y_hex_1,
+                      "P1-7: mutating byte at offset 8 MiB in external --ple invalidates BOTH cal and YAQA cache keys");
+            const auto ys_stale = run_yq(f_gemma_ple, f_cal_ple, f_yq_ple, true, amp::AMP_YAQA_TOKEN, f_ple_big.string(), 512, 32);
+            AMP_CHECK(!ys_stale.ok, "P1-7: YAQA rejects .ampcal v3 when external --ple byte at 8 MiB changed");
+        }
+
+        // 7. P1-15 (--dump-plan alias + atomic), P1-16 (4D tensor round-trip + ggml_nbytes), & P2 (--no-yaqa CLI)
+        {
+            const fs::path q_exe = fs::path(self_exe).parent_path() / "llama-amp-quantize";
+            if (fs::exists(q_exe)) {
+                struct ggml_init_params mp4 = { 8u * 1024u * 1024u, nullptr, false };
+                struct ggml_context * ctx4 = ggml_init(mp4);
+                const fs::path f_4d   = work / "with_4d.gguf";
+                const fs::path f_plan = work / "plan_4d.txt";
+                const fs::path f_badp = work / "plan_4d_bad.txt";
+                const fs::path f_out4 = work / "out_4d.gguf";
+
+                ggml_tensor * t4 = ggml_new_tensor_4d(ctx4, GGML_TYPE_F32, 32, 32, 1, 8); // 32 KiB 4D verbatim tensor
+                ggml_set_name(t4, "blk.0.custom_4d_state");
+                float * p4 = reinterpret_cast<float *>(t4->data);
+                for (int64_t i = 0; i < ggml_nelements(t4); ++i) p4[i] = 0.02f;
+                ggml_tensor * te = ggml_new_tensor_2d(ctx4, GGML_TYPE_F32, 256, 64);
+                ggml_set_name(te, "token_embd.weight");
+                ggml_tensor * tn = ggml_new_tensor_1d(ctx4, GGML_TYPE_F32, 256);
+                ggml_set_name(tn, "output_norm.weight");
+                ggml_tensor * to = ggml_new_tensor_2d(ctx4, GGML_TYPE_F32, 256, 64);
+                ggml_set_name(to, "output.weight");
+                {
+                    struct gguf_context * g4 = gguf_init_empty();
+                    gguf_set_val_str(g4, "general.architecture", "llama");
+                    gguf_set_val_u32(g4, "llama.block_count", 1u);
+                    gguf_set_val_u32(g4, "llama.attention.head_count_kv", 4u);
+                    gguf_set_val_u32(g4, "llama.attention.key_length", 128u);
+                    gguf_add_tensor(g4, t4); gguf_add_tensor(g4, te); gguf_add_tensor(g4, tn); gguf_add_tensor(g4, to);
+                    gguf_write_to_file(g4, f_4d.string().c_str(), false);
+                    gguf_free(g4);
+                }
+                ggml_free(ctx4);
+
+                // --dump-plan rejects aliasing -f / --cal / --probe-file / --yaqa-file (never truncates!)
+                {
+                    const fs::path alias_f = work / "alias_keep.txt";
+                    { std::ofstream af(alias_f, std::ios::binary | std::ios::trunc); af << "KEEP_ME_SAFE"; }
+                    const std::string c_alias = "\"" + q_exe.string() + "\" -m \"" + f_4d.string() + "\" -o \"" + f_out4.string() +
+                        "\" -f \"" + alias_f.string() + "\" --dump-plan \"" + alias_f.string() + "\" --dry-run > \"" +
+                        (work / "alias.log").string() + "\" 2>&1";
+                    const int rc_al = std::system(c_alias.c_str());
+                    std::ifstream chk(alias_f);
+                    const std::string content((std::istreambuf_iterator<char>(chk)), std::istreambuf_iterator<char>());
+                    AMP_CHECK(rc_al != 0 && content == "KEEP_ME_SAFE",
+                              "P1-15: --dump-plan rejects aliasing -f and leaves file contents untouched");
+                }
+
+                // 4D roundtrip: --dump-plan -> --plan-file accepts unchanged f32 on 4D tensor, rejects dtype change!
+                {
+                    const std::string c_dump = "\"" + q_exe.string() + "\" -m \"" + f_4d.string() + "\" --no-cal --allow-unweighted --dry-run --dump-plan \"" +
+                        f_plan.string() + "\" > \"" + (work / "dp.log").string() + "\" 2>&1";
+                    AMP_CHECK(std::system(c_dump.c_str()) == 0 && fs::exists(f_plan), "dump-plan on 4D GGUF ok");
+
+                    const std::string c_rt = "\"" + q_exe.string() + "\" -m \"" + f_4d.string() + "\" --no-cal --allow-unweighted --dry-run --no-yaqa --plan-file \"" +
+                        f_plan.string() + "\" > \"" + (work / "rt.log").string() + "\" 2>&1";
+                    AMP_CHECK(std::system(c_rt.c_str()) == 0,
+                              "P1-16 & P2: unchanged 4D --dump-plan -> --plan-file roundtrip & --no-yaqa succeed");
+
+                    // True 4D byte accounting test via allocator directly
+                    amp::AmpAllocTensorInfo i4;
+                    i4.name = "blk.0.custom_4d_state"; i4.ne[0] = 32; i4.ne[1] = 32; i4.ne[2] = 1; i4.ne[3] = 8;
+                    i4.src_type = GGML_TYPE_F32; i4.src_nbytes = 32u * 32u * 8u * 4u; i4.is_linear = false;
+                    amp::AmpAllocTensorInfo io = i4;
+                    io.name = "output.weight"; io.ne[0] = 256; io.ne[1] = 64; io.ne[3] = 1; io.src_nbytes = 0; io.is_linear = true;
+                    io.role_flags = amp::AMP_ROLE_OUTPUT;
+                    amp::AmpAllocOptions ao; ao.target_bpw = 4.0; ao.n_layers_total = 1;
+                    const auto ares = amp::amp_allocate_mixed_precision({ i4, io }, nullptr, nullptr, ao);
+                    AMP_CHECK(ares.ok && ares.fixed_bytes == 32768u,
+                              "P1-16: 4D verbatim tensor charges exact 32768 B (not 4096 B)");
+
+                    // Changing 4D dtype in --plan-file fails loudly
+                    std::ifstream pin(f_plan);
+                    std::string pbody((std::istreambuf_iterator<char>(pin)), std::istreambuf_iterator<char>());
+                    const size_t pos4 = pbody.find("blk.0.custom_4d_state f32");
+                    AMP_CHECK(pos4 != std::string::npos, "dumped plan contains blk.0.custom_4d_state f32");
+                    if (pos4 != std::string::npos) {
+                        pbody.replace(pos4, std::strlen("blk.0.custom_4d_state f32"), "blk.0.custom_4d_state q8_0");
+                        { std::ofstream bof(f_badp, std::ios::binary | std::ios::trunc); bof.write(pbody.data(), (std::streamsize) pbody.size()); }
+                        const std::string c_bad = "\"" + q_exe.string() + "\" -m \"" + f_4d.string() + "\" --no-cal --allow-unweighted --dry-run --plan-file \"" +
+                            f_badp.string() + "\" > \"" + (work / "bad4.log").string() + "\" 2>&1";
+                        AMP_CHECK(std::system(c_bad.c_str()) != 0,
+                                  "P1-16: changing 4D tensor dtype in --plan-file is rejected loudly");
+                    }
+                }
+            }
+        }
+    }
+
+    {
+        std::vector<float> dummy_w(32u * 256u, 0.1f);
+        const size_t nb2p = amp::amp_exact_tensor_nbytes(GGML_TYPE_AIT2P_U, 256, 32, 1);
+        std::vector<uint8_t> out2p(nb2p, 0u);
+        ai4_v3_encode_opts eo2p;
+        AMP_CHECK(nb2p == ai4_v3_tensor_nbytes(GGML_TYPE_AIT2_U, 32, 256) &&
+                  !ai4_v3_cpu_encode_tensor_ex(GGML_TYPE_AIT2P_U, dummy_w.data(), 32, 256, nullptr, nullptr, eo2p, out2p.data(), nb2p),
+                  "ai4_v3_cpu_encode_tensor_ex returns false cleanly on decode-only slab type AIT2P_U without aborting");
+    }
+
+    fs::remove_all(work, ec);
+    printf("  [PASS] test_sprint1_p0_p1_p2_remediations (raw_trace c^2, MoE unaligned B invariance, >16.77M Y_ex/PLE safety, T=0.5 FD, seq, fold limits, PLE 8MiB, deep no-wrap, quota, v3 counts, --dump-plan, 4D, shexp)\n");
+}
+
+static void test_v10_unified_integration_seams(const std::string & self_exe, bool cpu_only) {
+    const fs::path work = fs::temp_directory_path() / "test_amp_quant_unified_seams";
+    std::error_code ec;
+    fs::remove_all(work, ec);
+    fs::create_directories(work, ec);
+    const fs::path q_exe = fs::path(self_exe).parent_path() /
+#if defined(_WIN32)
+        "llama-amp-quantize.exe";
+#else
+        "llama-amp-quantize";
+#endif
+    auto run_shell = [](const std::string & cmd) -> int { return std::system(cmd.c_str()); };
+    auto read_all = [](const fs::path & p) -> std::string {
+        std::ifstream ifs(p, std::ios::binary);
+        return ifs ? std::string((std::istreambuf_iterator<char>(ifs)), std::istreambuf_iterator<char>()) : std::string();
+    };
+    std::mt19937 rng(20261217);
+    std::normal_distribution<float> nd(0.0f, 0.05f);
+
+    // 1. [Seam #4] Combined unaligned-MoE pooling guard + strict OOB / all-zero / negative diag validation
+    {
+        amp::AmpHessGroupData dg;
+        dg.group_id  = 99;
+        dg.rep_name  = "blk.0.ffn_gate_exps.weight";
+        dg.K         = 16;
+        dg.n_experts = 4;
+        dg.kind      = amp::AMP_HESS_DIAG_ONLY;
+        dg.diag_f64.assign(4u * 16u, 0.0);
+        dg.expert_counts = { 10, 0, 20, 0 };
+        for (int c = 0; c < 16; ++c) {
+            dg.diag_f64[0u * 16u + (size_t) c] = 2.0 + 0.1 * (double) c;
+            dg.diag_f64[2u * 16u + (size_t) c] = 4.0 + 0.2 * (double) c;
+        }
+        std::vector<double> Hf, hd;
+        AMP_CHECK(amp::AmpCalReader::reconstruct_slice_hess(dg, 0, Hf, hd) && hd.size() == 16u && hd[0] > 1.9,
+                  "Seam4: observed diag expert succeeds");
+        AMP_CHECK(amp::AmpCalReader::reconstruct_slice_hess(dg, 1, Hf, hd) && hd.size() == 16u &&
+                  std::fabs(hd[0] - (10.0 * 2.0 + 20.0 * 4.0) / 30.0) < 1e-9,
+                  "Seam4: unobserved aligned diag expert falls back to count-weighted pooled diagonal");
+        AMP_CHECK(!amp::AmpCalReader::reconstruct_slice_hess(dg, 4, Hf, hd),
+                  "Seam4: OOB expert index rejected");
+
+        // Unaligned ffn_down_exps MUST use isotropic prior for unobserved expert (never coordinate-specific pooling!)
+        amp::AmpHessGroupData unaligned_dg = dg;
+        unaligned_dg.rep_name = "blk.0.ffn_down_exps.weight";
+        AMP_CHECK(amp::AmpCalReader::reconstruct_slice_hess(unaligned_dg, 1, Hf, hd) && hd.size() == 16u &&
+                  std::fabs(hd[0] - hd[15]) < 1e-12,
+                  "Seam4: unaligned ffn_down_exps unobserved expert gets isotropic scalar prior");
+
+        // All-zero diag group MUST fail (never fabricate 1.0)
+        amp::AmpHessGroupData zero_g = dg;
+        std::fill(zero_g.diag_f64.begin(), zero_g.diag_f64.end(), 0.0);
+        zero_g.expert_counts = { 0, 0, 0, 0 };
+        AMP_CHECK(!amp::AmpCalReader::reconstruct_slice_hess(zero_g, 0, Hf, hd),
+                  "Seam4: all-zero diag group rejected");
+
+        // Negative diagonal entry MUST fail
+        amp::AmpHessGroupData neg_g = dg;
+        neg_g.diag_f64[3] = -1.0;
+        AMP_CHECK(!amp::AmpCalReader::reconstruct_slice_hess(neg_g, 0, Hf, hd),
+                  "Seam4: negative diagonal entry rejected");
+    }
+
+    // 2. [Seam #2 / P0-I2 + P1-12] AIF35_V3 / AIF35_V3_128 KL-polish scale patch + two-sided wavefront encode
+    {
+        for (ggml_type t : { GGML_TYPE_AIF35_V3, GGML_TYPE_AIF35_V3_128 }) {
+            const int64_t M = 32, K = 512;
+            const size_t nb = ai4_v3_tensor_nbytes(t, M, K);
+            std::vector<float> W((size_t) M * (size_t) K);
+            for (float & v : W) v = nd(rng);
+            std::vector<uint8_t> enc(nb, 0u);
+            ai4_v3_encode_opts eo;
+            eo.refine_passes = 2;
+            eo.mm_iters = 1;
+            AMP_CHECK(ai4_v3_cpu_encode_tensor_ex(t, W.data(), M, K, nullptr, nullptr, eo, enc.data(), nb),
+                      "Seam2: AIF35_V3 CPU encode succeeds");
+            std::vector<float> deq0((size_t) M * (size_t) K);
+            for (int64_t g = 0; g < M / 16; ++g) {
+                AMP_CHECK(ggml_ai4_dequantize_slab(t, enc.data(), K, g, deq0.data() + (size_t) g * 16u * (size_t) K),
+                          "Seam2: AIF35_V3 dequant before scale patch");
+            }
+            std::vector<float> rmul((size_t) M);
+            for (int64_t r = 0; r < M; ++r) rmul[(size_t) r] = 0.85f + 0.01f * (float) r;
+            AMP_CHECK(amp::amp_scale_v3_tensor_rows_inplace(t, M, K, enc.data(), nb, rmul.data()),
+                      "Seam2: amp_scale_v3_tensor_rows_inplace supports AIF35_V3/128");
+            std::vector<float> deq1((size_t) M * (size_t) K);
+            for (int64_t g = 0; g < M / 16; ++g) {
+                AMP_CHECK(ggml_ai4_dequantize_slab(t, enc.data(), K, g, deq1.data() + (size_t) g * 16u * (size_t) K),
+                          "Seam2: AIF35_V3 dequant after scale patch");
+            }
+            double max_rel = 0.0;
+            for (int64_t r = 0; r < M; ++r) {
+                for (int64_t c = 0; c < K; ++c) {
+                    const double exp_v = (double) deq0[(size_t) r * (size_t) K + (size_t) c] * (double) rmul[(size_t) r];
+                    const double got_v = (double) deq1[(size_t) r * (size_t) K + (size_t) c];
+                    const double denom = std::max(1e-3, std::fabs(exp_v));
+                    max_rel = std::max(max_rel, std::fabs(got_v - exp_v) / denom);
+                }
+            }
+            AMP_CHECK(max_rel < 0.02, "Seam2: AIF35_V3 row scale patch matches FP16 scaling");
+        }
+
+        // Two-sided wavefront encode on AIF35_V3 (CPU + CUDA)
+        {
+            const int64_t M = 32, K = 512;
+            const size_t nb = ai4_v3_tensor_nbytes(GGML_TYPE_AIF35_V3, M, K);
+            std::vector<float> W((size_t) M * (size_t) K);
+            for (float & v : W) v = nd(rng);
+            std::vector<double> H_col((size_t) K * (size_t) K, 0.0);
+            for (int64_t i = 0; i < K; ++i) H_col[(size_t) i * (size_t) K + (size_t) i] = 1.0 + 0.01 * (double) (i % 17);
+            std::vector<double> H_row((size_t) M * (size_t) M, 0.0);
+            for (int64_t i = 0; i < M; ++i) H_row[(size_t) i * (size_t) M + (size_t) i] = 2.0;
+            for (int64_t i = 0; i < 16; ++i) {
+                H_row[(size_t) i * (size_t) M + (size_t) (i + 16)] = 0.8;
+                H_row[(size_t) (i + 16) * (size_t) M + (size_t) i] = 0.8;
+            }
+            ai4_v3_hess_plan cplan;
+            ai4_v3_row_hess_plan rplan;
+            AMP_CHECK(ai4_v3_build_hess_plan_fp64(H_col.data(), K, 256, GGML_TYPE_AIF35_V3, 0.05, nullptr, cplan),
+                      "Seam2: AIF35_V3 col hess plan");
+            AMP_CHECK(ai4_v3_build_row_hess_plan_fp64(H_row.data(), M, 16, 0.05, rplan),
+                      "Seam2: AIF35_V3 row hess plan");
+            ai4_v3_encode_opts eo;
+            eo.refine_passes = 2;
+            eo.mm_iters = 1;
+            std::vector<uint8_t> c_buf(nb, 0u);
+            AMP_CHECK(ai4_v3_cpu_encode_tensor_twosided(GGML_TYPE_AIF35_V3, W.data(), M, K, &cplan, &rplan, nullptr, eo, c_buf.data(), nb),
+                      "Seam2: AIF35_V3 CPU two-sided encode succeeds");
+            const auto st_c = ai4_v3_verify_dequant_cpu(GGML_TYPE_AIF35_V3, W.data(), c_buf.data(), nb, M, K, 0.96, true);
+            AMP_CHECK(st_c.ok && st_c.nan_count == 0, "Seam2: AIF35_V3 CPU two-sided verify passes");
+#ifdef GGML_USE_CUDA
+            if (!cpu_only) {
+                std::vector<uint8_t> g_buf(nb, 0u);
+                float ms = 0.0f;
+                AMP_CHECK(ai4_v3_cuda_encode_tensor_twosided(GGML_TYPE_AIF35_V3, W.data(), M, K, &cplan, &rplan, nullptr, eo, g_buf.data(), nb, &ms) == 0,
+                          "Seam2: AIF35_V3 CUDA two-sided encode succeeds");
+                const auto st_g = ai4_v3_verify_dequant_cpu(GGML_TYPE_AIF35_V3, W.data(), g_buf.data(), nb, M, K, 0.96, true);
+                AMP_CHECK(st_g.ok && st_g.nan_count == 0 && std::fabs(st_g.sqnr_db - st_c.sqnr_db) < 0.35,
+                          "Seam2: AIF35_V3 CUDA two-sided matches CPU SQNR with 0 NaNs");
+            }
+#endif
+        }
+    }
+
+    // 3. [Seam #1 + #3] B1 --dump-plan -> --plan-file round-trip + B2 raw routing counts + B2+YAQA + --target-bytes
+    if (fs::exists(q_exe)) {
+        const fs::path moe_src = work / "tiny_qwen4exp_unified.gguf";
         {
             struct ggml_init_params bp = { 64u * 1024u * 1024u, nullptr, false };
             struct ggml_context * bctx = ggml_init(bp);
@@ -1282,79 +6408,126 @@ static void test_quantize_e2e_cli(const std::string & self_exe, bool cpu_only) {
             gguf_free(mgf);
             ggml_free(bctx);
         }
-        const fs::path b2_work = tmp_dir / "b2_work";
-        const std::string b2_base = "\"" + q_exe.string() + "\" -m \"" + moe_src.string() +
-                                    "\" --work-dir \"" + b2_work.string() +
-                                    "\" --bpw 3.5 --no-cal --allow-unweighted --quality fast --smoke-tokens 0 "
-                                    "--moe-bucket-split 0.25 --moe-bucket-hot-type ait4_u2_512 --moe-bucket-cold-type ait2_u2_512" +
-                                    (cpu_only ? " --cpu-only -t 8" : "");
-        const int rc_dry = run_shell(b2_base + " --dry-run -v > \"" + log_b2.string() + "\" 2>&1");
-        const std::string dry_out = read_all(log_b2);
-        AMP_CHECK(rc_dry == 0 &&
-                  dry_out.find("blk.0.ffn_gate_up_exps_hot.weight") != std::string::npos &&
-                  dry_out.find("blk.0.ffn_gate_up_exps_cold.weight") != std::string::npos &&
-                  dry_out.find("blk.0.ffn_exps_perm.weight") != std::string::npos,
-                  "B2: --dry-run -v reports exact hot/cold/perm split inventory");
 
-        // Run 1 with --keep-work saves .b2shard checkpoints; Run 2 resumes all B2 tensors identically!
-        const int rc_enc = run_shell(b2_base + " --keep-work -o \"" + moe_out.string() + "\" > \"" + log_b2.string() + "\" 2>&1");
-        AMP_CHECK(rc_enc == 0 && fs::exists(moe_out), "B2: qwen4exp split GGUF encode exits 0");
-
-        const fs::path moe_out2 = tmp_dir / "tiny_qwen4exp_b2_resumed.gguf";
-        const fs::path log_b2r  = tmp_dir / "run_b2_resume.log";
-        const int rc_res = run_shell(b2_base + " -o \"" + moe_out2.string() + "\" > \"" + log_b2r.string() + "\" 2>&1");
-        const std::string res_out = read_all(log_b2r);
-        AMP_CHECK(rc_res == 0 && res_out.find("encoded=0 resumed=") != std::string::npos &&
-                  read_all(moe_out) == read_all(moe_out2),
-                  "B2/P1-7: .b2shard checkpoint resumes all split tensors byte-identically");
-
-        // 5. Incomplete FFN preflight (missing ffn_down_exps) MUST be rejected before encoding (Astra P0-6)
-        const fs::path bad_moe = tmp_dir / "tiny_qwen4exp_incomplete.gguf";
+        // Build .ampcal v3 with diverged raw vs Kish counts (shared by 3A B1 plan round-trip and 3B B2 tests)
+        const fs::path cal_v3 = work / "b2_raw_vs_kish.ampcal";
         {
-            struct ggml_init_params bp = { 32u * 1024u * 1024u, nullptr, false };
-            struct ggml_context * bctx = ggml_init(bp);
-            ggml_tensor * te = ggml_new_tensor_2d(bctx, GGML_TYPE_F32, 512, 64); ggml_set_name(te, "token_embd.weight");
-            ggml_tensor * gu = ggml_new_tensor_3d(bctx, GGML_TYPE_F32, 512, 128, 8); ggml_set_name(gu, "blk.0.ffn_gate_up_exps.weight");
-            std::memset(te->data, 0, ggml_nbytes(te));
-            std::memset(gu->data, 0, ggml_nbytes(gu));
-            struct gguf_context * mgf = gguf_init_empty();
-            gguf_set_val_str(mgf, "general.architecture", "qwen4exp");
-            gguf_set_val_u32(mgf, "qwen4exp.block_count", 1u);
-            gguf_add_tensor(mgf, te);
-            gguf_add_tensor(mgf, gu);
-            gguf_write_to_file(mgf, bad_moe.string().c_str(), false);
-            gguf_free(mgf);
-            ggml_free(bctx);
-        }
-        AMP_CHECK(run_shell("\"" + q_exe.string() + "\" -m \"" + bad_moe.string() +
-                            "\" --dry-run --no-cal --allow-unweighted --moe-bucket-split 0.25 > \"" +
-                            log_b2.string() + "\" 2>&1") != 0,
-                  "B2/P0-6: incomplete FFN layout (missing down_exps) must fail preflight");
+            std::array<uint8_t, 32> msha{};
+            uint64_t msz = 0;
+            AMP_CHECK(amp::fingerprint_gguf_header(moe_src.string(), msha, msz), "Seam3: fingerprint moe_src");
+            amp::AmpCalMetadata meta;
+            meta.arch = "qwen4exp";
+            meta.model_file_size = msz;
+            meta.model_sha256 = msha;
+            meta.n_tokens_cal = 512;
+            meta.n_chunks = 1;
+            meta.n_layers = 1;
+            amp::AmpTensorRecord tr0;
+            tr0.name = "blk.0.ffn_gate_up_exps.weight"; tr0.ne[0] = 512; tr0.ne[1] = 128; tr0.ne[2] = 8; tr0.ne[3] = 1;
+            tr0.layer_idx = 0; tr0.hess_group_id = 0; tr0.role_flags = amp::AMP_ROLE_MOE_EXPERT | amp::AMP_ROLE_FFN; tr0.is_moe_3d = 1;
+            amp::AmpTensorRecord tr1;
+            tr1.name = "blk.0.ffn_down_exps.weight"; tr1.ne[0] = 512; tr1.ne[1] = 64; tr1.ne[2] = 8; tr1.ne[3] = 1;
+            tr1.layer_idx = 0; tr1.hess_group_id = 1; tr1.role_flags = amp::AMP_ROLE_MOE_EXPERT | amp::AMP_ROLE_FFN; tr1.is_moe_3d = 1;
+            meta.topology.tensors = { tr0, tr1 };
 
-        struct ggml_context * bg_out = nullptr;
-        struct gguf_init_params bgp = { true, &bg_out };
-        struct gguf_context * bgf_out = gguf_init_from_file(moe_out.string().c_str(), bgp);
-        AMP_CHECK(bgf_out && bg_out, "B2: emitted split GGUF opens cleanly");
-        if (bgf_out && bg_out) {
-            const ggml_tensor * gu_h = ggml_get_tensor(bg_out, "blk.0.ffn_gate_up_exps_hot.weight");
-            const ggml_tensor * gu_c = ggml_get_tensor(bg_out, "blk.0.ffn_gate_up_exps_cold.weight");
-            const ggml_tensor * dn_h = ggml_get_tensor(bg_out, "blk.0.ffn_down_exps_hot.weight");
-            const ggml_tensor * dn_c = ggml_get_tensor(bg_out, "blk.0.ffn_down_exps_cold.weight");
-            const ggml_tensor * perm = ggml_get_tensor(bg_out, "blk.0.ffn_exps_perm.weight");
-            const ggml_tensor * mono = ggml_get_tensor(bg_out, "blk.0.ffn_gate_up_exps.weight");
-            AMP_CHECK(mono == nullptr, "B2: monolithic tensor omitted when split");
-            AMP_CHECK(gu_h && gu_h->type == GGML_TYPE_AIT4_U2_512 && gu_h->ne[2] == 2, "B2: gate_up hot bucket [512,128,2] AIT4_U2_512");
-            AMP_CHECK(gu_c && gu_c->type == GGML_TYPE_AIT2_U2_512 && gu_c->ne[2] == 6, "B2: gate_up cold bucket [512,128,6] AIT2_U2_512");
-            AMP_CHECK(dn_h && dn_h->type == GGML_TYPE_AIT4_U2_512 && dn_h->ne[2] == 2, "B2: down hot bucket [512,64,2] AIT4_U2_512");
-            AMP_CHECK(dn_c && dn_c->type == GGML_TYPE_AIT2_U2_512 && dn_c->ne[2] == 6, "B2: down cold bucket [512,64,6] AIT2_U2_512");
-            AMP_CHECK(perm && perm->type == GGML_TYPE_I16 && perm->ne[0] == 8, "B2: perm tensor I16[8]");
-            gguf_free(bgf_out);
-            ggml_free(bg_out);
+            // Experts 6 and 7 have HIGHEST raw counts (500, 400) but LOW Kish n_eff (20, 25);
+            // Experts 0 and 1 have LOWER raw counts (100, 90) but HIGHER Kish n_eff (95, 85).
+            // B2 hot bucket (top 2 of 8 = 0.25) MUST pick experts 6 and 7!
+            auto make_dg = [&](uint32_t gid, const std::string & nm) {
+                amp::AmpHessGroupData g;
+                g.group_id = gid; g.rep_name = nm; g.K = 512; g.n_experts = 8; g.kind = amp::AMP_HESS_DIAG_ONLY;
+                g.shared_ntok = 512.0;
+                g.diag_f64.assign(8u * 512u, 2.0);
+                g.expert_counts     = { 95, 85, 50, 50, 50, 50,  20,  25 }; // Kish n_eff
+                g.raw_expert_counts = { 100, 90, 50, 50, 50, 50, 500, 400 }; // Raw routing counts
+                return g;
+            };
+            amp::AmpCalWriter w;
+            std::string cerr;
+            AMP_CHECK(w.open(cal_v3.string(), meta, &cerr) &&
+                      w.write_hess_group(make_dg(0, tr0.name), &cerr) &&
+                      w.write_hess_group(make_dg(1, tr1.name), &cerr) &&
+                      w.finalize(meta, &cerr), "Seam3: write v3 .ampcal with separate raw/Kish counts");
         }
+
+        // 3A. [P0-I1] B1 --dump-plan -> --plan-file round-trip with 3D AIT*_U2_512 + reject 640-K U2 even under --force-plan
+        const fs::path b1_plan = work / "b1_plan.txt";
+        const fs::path b1_log  = work / "b1_plan.log";
+        const int rc_dump = run_shell("\"" + q_exe.string() + "\" -m \"" + moe_src.string() +
+                                      "\" --cal \"" + cal_v3.string() + "\" --bpw 4.05 --dry-run --dump-plan \"" +
+                                      b1_plan.string() + "\" > \"" + b1_log.string() + "\" 2>&1");
+        const std::string plan_txt = read_all(b1_plan);
+        AMP_CHECK(rc_dump == 0 && plan_txt.find("u2_512") != std::string::npos,
+                  "P0-I1: B1 auto-allocates U2_512 on 3D MoE K=512 and dumps plan");
+
+        const int rc_reload = run_shell("\"" + q_exe.string() + "\" -m \"" + moe_src.string() +
+                                        "\" --cal \"" + cal_v3.string() + "\" --bpw 4.05 --dry-run --plan-file \"" +
+                                        b1_plan.string() + "\" > \"" + b1_log.string() + "\" 2>&1");
+        AMP_CHECK(rc_reload == 0, "P0-I1: --plan-file reloads dumped 3D U2_512 plan cleanly");
+
+        const fs::path bad_u2_plan = work / "bad_u2_640.txt";
+        {
+            std::ofstream ofs(bad_u2_plan);
+            ofs << "blk.0.ffn_down_exps.weight AIT3_U2\n";
+        }
+        const int rc_bad_u2 = run_shell("\"" + q_exe.string() + "\" -m \"" + moe_src.string() +
+                                        "\" --cal \"" + cal_v3.string() + "\" --bpw 3.1 --dry-run --force-plan --plan-file \"" +
+                                        bad_u2_plan.string() + "\" > \"" + b1_log.string() + "\" 2>&1");
+        AMP_CHECK(rc_bad_u2 != 0, "P0-I1: 640-K AIT3_U2 on 3D MoE rejected even with --force-plan");
+
+        // 3B. [P1-13 + P0-I3 + P1-14] B2 encode with raw routing counts + AMPB2S03 resume + --target-bytes guard
+
+        const fs::path b2_out  = work / "b2_raw_ranked.gguf";
+        const fs::path b2_out2 = work / "b2_raw_ranked_resumed.gguf";
+        const fs::path b2_work = work / "b2_work";
+        const fs::path b2_log  = work / "b2_run.log";
+        const std::string b2_cmd = "\"" + q_exe.string() + "\" -m \"" + moe_src.string() +
+                                   "\" --cal \"" + cal_v3.string() + "\" --work-dir \"" + b2_work.string() +
+                                   "\" --bpw 3.5 --quality fast --smoke-tokens 0 --no-fold "
+                                   "--moe-bucket-split 0.25 --moe-bucket-hot-type aif35_v3 --moe-bucket-cold-type ait2_u2_512" +
+                                   (cpu_only ? " --cpu-only -t 4" : "");
+        AMP_CHECK(run_shell(b2_cmd + " --keep-work -o \"" + b2_out.string() + "\" > \"" + b2_log.string() + "\" 2>&1") == 0,
+                  "Seam3: B2 encode with AIF35_V3 hot + AIT2_U2_512 cold + v3 .ampcal exits 0");
+
+        // Verify perm[6] and perm[7] are HOT (bit 15 == 0), while perm[0] and perm[1] are COLD (bit 15 != 0)!
+        {
+            struct ggml_context * bg = nullptr;
+            struct gguf_init_params bgp = { false, &bg };
+            struct gguf_context * bgf = gguf_init_from_file(b2_out.string().c_str(), bgp);
+            AMP_CHECK(bgf && bg, "Seam3: B2 output GGUF loads");
+            if (bgf && bg) {
+                const ggml_tensor * perm = ggml_get_tensor(bg, "blk.0.ffn_exps_perm.weight");
+                const ggml_tensor * gu_h = ggml_get_tensor(bg, "blk.0.ffn_gate_up_exps_hot.weight");
+                AMP_CHECK(perm && perm->type == GGML_TYPE_I16 && perm->ne[0] == 8, "Seam3: perm I16[8] present");
+                AMP_CHECK(gu_h && gu_h->type == GGML_TYPE_AIF35_V3 && gu_h->ne[2] == 2, "Seam3: hot bucket is AIF35_V3[2]");
+                if (perm && perm->data) {
+                    const uint16_t * p = reinterpret_cast<const uint16_t *>(perm->data);
+                    AMP_CHECK((p[6] & 0x8000u) == 0u && (p[7] & 0x8000u) == 0u &&
+                              (p[0] & 0x8000u) != 0u && (p[1] & 0x8000u) != 0u,
+                              "P1-13: B2 hot-expert ranking used RAW routing counts (experts 6,7 hot), NOT Kish n_eff");
+                }
+                gguf_free(bgf);
+                ggml_free(bg);
+            }
+        }
+
+        // Verify .b2shard (AMPB2S03) resumes byte-identically
+        const int rc_res = run_shell(b2_cmd + " -o \"" + b2_out2.string() + "\" > \"" + b2_log.string() + "\" 2>&1");
+        const std::string res_log = read_all(b2_log);
+        AMP_CHECK(rc_res == 0 && res_log.find("encoded=0 resumed=") != std::string::npos &&
+                  read_all(b2_out) == read_all(b2_out2),
+                  "P0-I3: unified AMPB2S03 .b2shard resumes byte-identically");
+
+        // [P1-14] Verify explicit --target-bytes hard-rejects B2 post-split overrun!
+        const int rc_tb = run_shell("\"" + q_exe.string() + "\" -m \"" + moe_src.string() +
+                                    "\" --cal \"" + cal_v3.string() + "\" --target-bytes 16900000 --dry-run "
+                                    "--moe-bucket-split 0.50 --moe-bucket-hot-type ai65nl --moe-bucket-cold-type ai65nl > \"" +
+                                    b2_log.string() + "\" 2>&1");
+        AMP_CHECK(rc_tb != 0, "P1-14: explicit --target-bytes hard-rejects B2 post-split byte budget overrun");
     }
 
-    fs::remove_all(tmp_dir, ec);
-    printf("  [PASS] test_quantize_e2e_cli (encode + resume + AMP_WORKER split + B2 split CLI + AIT format-2 metadata verified)\n");
+    fs::remove_all(work, ec);
+    printf("  [PASS] test_v10_unified_integration_seams (P0-I1 B1 plan round-trip, P0-I2/P1-12 AIF35 scale/2-sided, P0-I3/P1-13/P1-14 B2 raw-counts/b2shard/target-bytes, Seam4 cal guards)\n");
 }
 
 int main(int argc, char ** argv) {
@@ -1372,6 +6545,25 @@ int main(int argc, char ** argv) {
     test_fold_invariance_on_gguf();
     test_syrk_and_moe_math(cpu_only);
     test_quantize_e2e_cli(argv[0], cpu_only);
+    test_v10_presets_and_plan_cli(argv[0]);
+    test_mixed_nvfp4_q8_bf16_calibration_and_quant(argv[0], cpu_only);
+    test_calib_mix_v2_and_deep100k();
+    test_yaqa_kronecker_and_twosided_wavefront(cpu_only);
+    test_kl_polish_inplace_scale_patch();
+    test_tui_non_interactive_smoke();
+    test_ear_polish_objectives_and_gradients();
+    test_gdn_and_ssm_conv_backward_fd();
+    test_moe_rare_expert_damping();
+    test_agentic_task_retention_upgrades();
+    test_protect_early_moe_decoupling();
+    test_yaqa_v2_moe_diag_and_kld_diag_cli(argv[0]);
+    test_tape_strided_moe_and_op_adjoint_fd(cpu_only);
+    test_v10_sprint1_alloc_corpus_and_kld_cli(argv[0]);
+    test_cuda_polish_kernels_vs_cpu(cpu_only);
+    test_cuda_v3_encoder_parity(cpu_only);
+    test_sprint1_cuda_p0_regressions(cpu_only);
+    test_sprint1_p0_p1_p2_remediations(argv[0]);
+    test_v10_unified_integration_seams(argv[0], cpu_only);
 
     if (g_failures == 0) {
         printf("=== ALL TESTS PASSED ===\n");

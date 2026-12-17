@@ -3,14 +3,17 @@
 #include "ggml-ai4-decode.h"
 #include "ggml-aif25v3.h"
 #include "ggml-aif35v3.h"
+#include "ggml-ai8h.h"
 #include "../../ggml/src/ggml-ai4.h"
 #include "../../ggml/src/ggml-ai65nl.h"
+#include "../../ggml/src/ggml-ai8h-impl.h"
 
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <thread>
 #if defined(_WIN32)
 #define strcasecmp _stricmp
 #else
@@ -39,6 +42,7 @@ ggml_type ai4_v3_parse_type(const char * name) {
     if (strcasecmp(name, "ait4_u") == 0 || strcasecmp(name, "ait4u") == 0)             return GGML_TYPE_AIT4_U;
     if (strcasecmp(name, "ait5_u") == 0 || strcasecmp(name, "ait5u") == 0)             return GGML_TYPE_AIT5_U;
     if (strcasecmp(name, "ai65nl") == 0 || strcasecmp(name, "ai6.5nl") == 0)          return GGML_TYPE_AI65NL;
+    if (strcasecmp(name, "ai8h") == 0)                                                return GGML_TYPE_AI8H;
     if (strcasecmp(name, "q8_0") == 0)                                                return GGML_TYPE_Q8_0;
     if (strcasecmp(name, "q6_k") == 0)                                                return GGML_TYPE_Q6_K;
     return GGML_TYPE_COUNT;
@@ -80,7 +84,8 @@ bool ai4_v3_is_v3_type(ggml_type type) {
            type == GGML_TYPE_AIF35_V3 ||
            type == GGML_TYPE_AIF35_V3_128 ||
            ai4_v3_is_aitk_type(type) ||
-           type == GGML_TYPE_AI65NL;
+           type == GGML_TYPE_AI65NL ||
+           type == GGML_TYPE_AI8H;
 }
 
 int ai4_v3_rot_size(ggml_type type, int64_t K) {
@@ -273,10 +278,94 @@ static double max_eig_spd_128(const double * S) {
     return std::max(lam, 1e-12);
 }
 
-// Compute exact intra-128 block reverse Cholesky G_sub (for bw = 16 or 32) on 128x128 SPD Schur complement S_ch,
+// Exact 1x1 reverse Cholesky factor on an n_dim x n_dim symmetric submatrix of Sk (stride = sk_ld):
+//   Sk_sub = G * diag(D) * G^T, where G is upper unit-triangular.
+static void reverse_scalar_cholesky_sub(
+        const double * Sk, int sk_ld, int n_dim, double lam_fallback, float * G_out, float * D_out) {
+    std::vector<double> A((size_t) n_dim * (size_t) n_dim);
+    for (int i = 0; i < n_dim; ++i) {
+        for (int j = 0; j < n_dim; ++j) {
+            A[(size_t) i * (size_t) n_dim + (size_t) j] =
+                0.5 * (Sk[(size_t) i * (size_t) sk_ld + (size_t) j] +
+                       Sk[(size_t) j * (size_t) sk_ld + (size_t) i]);
+        }
+    }
+    std::vector<double> G((size_t) n_dim * (size_t) n_dim, 0.0);
+    for (int i = 0; i < n_dim; ++i) G[(size_t) i * (size_t) n_dim + (size_t) i] = 1.0;
+
+    for (int c = n_dim - 1; c >= 0; --c) {
+        double dc = A[(size_t) c * (size_t) n_dim + (size_t) c];
+        if (!(dc > 1e-18)) {
+            dc = std::max(lam_fallback, 1e-18);
+        }
+        D_out[c] = (float) dc;
+        if (c == 0) break;
+
+        const double inv_dc = 1.0 / dc;
+        for (int i = 0; i < c; ++i) {
+            G[(size_t) i * (size_t) n_dim + (size_t) c] = A[(size_t) i * (size_t) n_dim + (size_t) c] * inv_dc;
+        }
+        const double * rc = A.data() + (size_t) c * (size_t) n_dim;
+        for (int i = 0; i < c; ++i) {
+            const double gic = G[(size_t) i * (size_t) n_dim + (size_t) c];
+            double * Ai = A.data() + (size_t) i * (size_t) n_dim;
+            for (int j = i; j < c; ++j) {
+                Ai[j] -= gic * rc[j];
+            }
+        }
+        for (int i = 0; i < c; ++i) {
+            for (int j = i + 1; j < c; ++j) {
+                A[(size_t) j * (size_t) n_dim + (size_t) i] = A[(size_t) i * (size_t) n_dim + (size_t) j];
+            }
+        }
+    }
+    for (size_t idx = 0; idx < (size_t) n_dim * (size_t) n_dim; ++idx) G_out[idx] = (float) G[idx];
+}
+
+// Compute one 8x8 reverse Cholesky factor U_tile8, D_tile8; optionally normalize D_tile8 per 8-col tile (AITk).
+static void normalize_psp_tile8(
+        const double * mat8, int ld, double lam_fallback, float * u_dst, float * d_dst,
+        bool norm_per_tile = true) {
+    reverse_scalar_cholesky_sub(mat8, ld, 8, lam_fallback, u_dst, d_dst);
+    if (!norm_per_tile) return;
+    double dsum = 0.0;
+    for (int c = 0; c < 8; ++c) dsum += std::max(0.0, (double) d_dst[c]);
+    const double mean_d = dsum / 8.0;
+    if (mean_d > 1e-30 && std::isfinite(mean_d)) {
+        const float inv_mean = (float) (1.0 / mean_d);
+        for (int c = 0; c < 8; ++c) d_dst[c] = std::max(0.0f, d_dst[c] * inv_mean);
+    } else {
+        for (int c = 0; c < 8; ++c) d_dst[c] = 1.0f;
+    }
+}
+
+// Normalize all 128 entries of D_tile8 across a 128-col chunk once so inter-tile Schur ratios survive (AIF25_V3).
+static void normalize_psp_chunk128(float * d128) {
+    double dsum = 0.0;
+    for (int c = 0; c < 128; ++c) dsum += std::max(0.0, (double) d128[c]);
+    const double mean_d = dsum / 128.0;
+    if (mean_d > 1e-30 && std::isfinite(mean_d)) {
+        const float inv_mean = (float) (1.0 / mean_d);
+        for (int c = 0; c < 128; ++c) d128[c] = std::max(0.0f, d128[c] * inv_mean);
+    } else {
+        for (int c = 0; c < 128; ++c) d128[c] = 1.0f;
+    }
+}
+
+// Exact 1x1 scalar reverse Cholesky on 128x128 SPD Sk_f64 for AI8H intra-128 scalar LDLQ:
+//   Sk = G_scalar1 * diag(D_scalar1) * G_scalar1^T, where G_scalar1 is upper unit-triangular.
+static void build_intra128_scalar1_g(
+        const double * Sk_f64, double lam_fallback, float * G_out, float * D_out) {
+    reverse_scalar_cholesky_sub(Sk_f64, 128, 128, lam_fallback, G_out, D_out);
+}
+
+// Compute exact intra-128 block reverse Cholesky G_sub (for bw = 8, 16 or 32) on 128x128 SPD Schur complement S_ch,
 // permuted into Viterbi step order if perm != nullptr. Returns theoretical intra-128 gain in dB: 10*log10(tr(S)/sum tr(S_b)).
+// When bw == 8 and U_tile8_blk8_out/D_tile8_blk8_out are non-null, also factors each conditioned 8x8 Schur block S_bk^{cond}.
 static double build_intra128_subblock_g(
-        const double * S_ch, const int * perm, int bw, double lam_fallback, float * G_out) {
+        const double * S_ch, const int * perm, int bw, double lam_fallback, float * G_out,
+        float * U_tile8_blk8_out = nullptr, float * D_tile8_blk8_out = nullptr,
+        bool norm_per_tile = true) {
     std::vector<double> A(128u * 128u);
     double tr_orig = 0.0;
     for (int i = 0; i < 128; ++i) {
@@ -305,11 +394,20 @@ static double build_intra128_subblock_g(
                            A[(size_t) (k0 + c) * 128u + (size_t) (k0 + r)]);
             }
         }
-        if (k0 == 0) break;
+        if (k0 == 0) {
+            if (bw == 8 && U_tile8_blk8_out && D_tile8_blk8_out) {
+                normalize_psp_tile8(Sk.data(), 8, lam_fallback, U_tile8_blk8_out, D_tile8_blk8_out, norm_per_tile);
+            } else if (bw == 16 && U_tile8_blk8_out && D_tile8_blk8_out) {
+                normalize_psp_tile8(Sk.data(), 16, lam_fallback, U_tile8_blk8_out, D_tile8_blk8_out, norm_per_tile);
+                normalize_psp_tile8(Sk.data() + 8 * 16 + 8, 16, lam_fallback,
+                                    U_tile8_blk8_out + 64u, D_tile8_blk8_out + 8u, norm_per_tile);
+            }
+            break;
+        }
         std::vector<double> RHS((size_t) bw * (size_t) k0);
         for (int r = 0; r < bw; ++r) {
             memcpy(RHS.data() + (size_t) r * (size_t) k0,
-                   A.data() + (size_t) (k0 + r) * 128u,
+                   A.data() + (size_t) (k0 + r) * (size_t) 128u,
                    (size_t) k0 * sizeof(double));
         }
         if (!cholesky_solve_spd_f64(Sk, bw, RHS, k0)) {
@@ -317,6 +415,18 @@ static double build_intra128_subblock_g(
             if (!cholesky_solve_spd_f64(Sk, bw, RHS, k0)) {
                 std::fill(RHS.begin(), RHS.end(), 0.0);
             }
+        }
+        if (bw == 8 && U_tile8_blk8_out && D_tile8_blk8_out) {
+            normalize_psp_tile8(Sk.data(), 8, lam_fallback,
+                                U_tile8_blk8_out + (size_t) bk * 64u,
+                                D_tile8_blk8_out + (size_t) bk * 8u, norm_per_tile);
+        } else if (bw == 16 && U_tile8_blk8_out && D_tile8_blk8_out) {
+            normalize_psp_tile8(Sk.data(), 16, lam_fallback,
+                                U_tile8_blk8_out + (size_t) (bk * 2 + 0) * 64u,
+                                D_tile8_blk8_out + (size_t) (bk * 2 + 0) * 8u, norm_per_tile);
+            normalize_psp_tile8(Sk.data() + 8 * 16 + 8, 16, lam_fallback,
+                                U_tile8_blk8_out + (size_t) (bk * 2 + 1) * 64u,
+                                D_tile8_blk8_out + (size_t) (bk * 2 + 1) * 8u, norm_per_tile);
         }
         for (int i = 0; i < k0; ++i) {
             for (int r = 0; r < bw; ++r) {
@@ -401,6 +511,22 @@ static void build_intra128_pair2_g(
     for (size_t idx = 0; idx < 128u * 128u; ++idx) G_out[idx] = (float) G[idx];
 }
 
+// Per-tile 8x8 reverse Cholesky for unconditioned full-tile PSP on independent-tile AITk modes (blk128 / AUTO).
+static void build_intra8_tile_psp(
+        const double * Sk_f64, double lam_fallback, float * U_tile8_out, float * D_tile8_out,
+        bool norm_per_tile = true) {
+    for (int ct = 0; ct < 16; ++ct) {
+        const double * Sk_ct = Sk_f64 + (size_t) (ct * 8) * 128u + (size_t) (ct * 8);
+        normalize_psp_tile8(Sk_ct, 128, lam_fallback,
+                            U_tile8_out + (size_t) ct * 64u,
+                            D_tile8_out + (size_t) ct * 8u,
+                            norm_per_tile);
+    }
+    if (!norm_per_tile) {
+        normalize_psp_chunk128(D_tile8_out);
+    }
+}
+
 static double compute_diag_max_over_med_f64(const double * diag, int64_t K) {
     if (!diag || K <= 0) return 1.0;
     std::vector<double> pos;
@@ -448,16 +574,44 @@ void ai4_v3_finalize_chunk_schur_cpu(
     float * s_dst = plan.S_ch.data() + (size_t) bk * 128u * 128u;
     for (size_t i = 0; i < 128u * 128u; ++i) s_dst[i] = (float) Sk_f64[i];
     plan.S_lam_max[(size_t) bk] = (float) max_eig_spd_128(Sk_f64);
+    float * u8_b16 = (plan.for_aif25 && !plan.U_tile8_blk8.empty()) ? (plan.U_tile8_blk8.data() + (size_t) bk * 16u * 64u) : nullptr;
+    float * d8_b16 = (plan.for_aif25 && !plan.D_tile8_blk8.empty()) ? (plan.D_tile8_blk8.data() + (size_t) bk * 16u * 8u) : nullptr;
     const double g16 = build_intra128_subblock_g(
-        Sk_f64, use_perm, 16, lam_fallback, plan.G_sub16.data() + (size_t) bk * 128u * 128u);
+        Sk_f64, use_perm, 16, lam_fallback, plan.G_sub16.data() + (size_t) bk * 128u * 128u, u8_b16, d8_b16,
+        /*norm_per_tile=*/!plan.for_aif25);
+    if (plan.for_aif25 && d8_b16) {
+        normalize_psp_chunk128(d8_b16);
+    }
     (void) build_intra128_subblock_g(
         Sk_f64, use_perm, 32, lam_fallback, plan.G_sub32.data() + (size_t) bk * 128u * 128u);
     plan.intra_gain_db[(size_t) bk] = (float) g16;
+    if (plan.for_aif25 && !plan.U_tile8.empty() && !plan.D_tile8.empty()) {
+        std::vector<double> Sk_perm(128u * 128u);
+        for (int i = 0; i < 128; ++i) {
+            const int ci = perm128[i];
+            for (int j = 0; j < 128; ++j) {
+                Sk_perm[(size_t) i * 128u + (size_t) j] = Sk_f64[(size_t) ci * 128u + (size_t) perm128[j]];
+            }
+        }
+        build_intra8_tile_psp(
+            Sk_perm.data(), lam_fallback,
+            plan.U_tile8.data() + (size_t) bk * 16u * 64u,
+            plan.D_tile8.data() + (size_t) bk * 16u * 8u,
+            /*norm_per_tile=*/false);
+    }
     if (plan.for_aitk && !plan.G_sub8.empty()) {
+        float * u8_b8 = !plan.U_tile8_blk8.empty() ? (plan.U_tile8_blk8.data() + (size_t) bk * 16u * 64u) : nullptr;
+        float * d8_b8 = !plan.D_tile8_blk8.empty() ? (plan.D_tile8_blk8.data() + (size_t) bk * 16u * 8u) : nullptr;
         const double g8 = build_intra128_subblock_g(
-            Sk_f64, nullptr, 8, lam_fallback, plan.G_sub8.data() + (size_t) bk * 128u * 128u);
+            Sk_f64, nullptr, 8, lam_fallback, plan.G_sub8.data() + (size_t) bk * 128u * 128u, u8_b8, d8_b8);
         if ((size_t) bk < plan.intra_gain_blk8_db.size()) {
             plan.intra_gain_blk8_db[(size_t) bk] = (float) g8;
+        }
+        if (!plan.U_tile8.empty() && !plan.D_tile8.empty()) {
+            build_intra8_tile_psp(
+                Sk_f64, lam_fallback,
+                plan.U_tile8.data() + (size_t) bk * 16u * 64u,
+                plan.D_tile8.data() + (size_t) bk * 16u * 8u);
         }
     }
     if (plan.for_ai65nl && !plan.G_pair2.empty() && !plan.D_pair2.empty()) {
@@ -465,6 +619,12 @@ void ai4_v3_finalize_chunk_schur_cpu(
             Sk_f64, lam_fallback,
             plan.G_pair2.data() + (size_t) bk * 128u * 128u,
             plan.D_pair2.data() + (size_t) bk * 128u);
+    }
+    if (plan.for_ai8h && !plan.G_scalar1.empty() && !plan.D_scalar1.empty()) {
+        build_intra128_scalar1_g(
+            Sk_f64, lam_fallback,
+            plan.G_scalar1.data() + (size_t) bk * 128u * 128u,
+            plan.D_scalar1.data() + (size_t) bk * 128u);
     }
 }
 
@@ -483,6 +643,7 @@ bool ai4_v3_build_hess_plan_diag_fp64(
     plan_out.for_aif25 = ggml_is_aif25_v3(type) || ggml_is_aif35_v3(type);
     plan_out.for_aitk = ai4_v3_is_aitk_type(type);
     plan_out.for_ai65nl = (type == GGML_TYPE_AI65NL);
+    plan_out.for_ai8h = (type == GGML_TYPE_AI8H);
     {
         std::vector<double> d_eff((size_t) K);
         for (int64_t i = 0; i < K; ++i) {
@@ -503,9 +664,19 @@ bool ai4_v3_build_hess_plan_diag_fp64(
         plan_out.G_sub8.resize((size_t) nch * 128u * 128u);
         plan_out.intra_gain_blk8_db.resize((size_t) nch, 0.0f);
     }
+    if (plan_out.for_aitk || plan_out.for_aif25) {
+        plan_out.U_tile8.resize((size_t) nch * 16u * 64u);
+        plan_out.D_tile8.resize((size_t) nch * 16u * 8u);
+        plan_out.U_tile8_blk8.resize((size_t) nch * 16u * 64u);
+        plan_out.D_tile8_blk8.resize((size_t) nch * 16u * 8u);
+    }
     if (plan_out.for_ai65nl) {
         plan_out.G_pair2.resize((size_t) nch * 128u * 128u);
         plan_out.D_pair2.resize((size_t) nch * 128u);
+    }
+    if (plan_out.for_ai8h) {
+        plan_out.G_scalar1.resize((size_t) nch * 128u * 128u);
+        plan_out.D_scalar1.resize((size_t) nch * 128u);
     }
     plan_out.H_rot_blk.resize((size_t) nblk * (size_t) rb * (size_t) rb);
     if (rb == 256) {
@@ -642,6 +813,7 @@ bool ai4_v3_build_hess_plan_fp64(
     plan_out.for_aif25 = ggml_is_aif25_v3(type) || ggml_is_aif35_v3(type);
     plan_out.for_aitk = ai4_v3_is_aitk_type(type);
     plan_out.for_ai65nl = (type == GGML_TYPE_AI65NL);
+    plan_out.for_ai8h = (type == GGML_TYPE_AI8H);
     plan_out.h_diag_max_over_med = h_diag_ratio;
 
     const int64_t nch = K / 128;
@@ -680,9 +852,19 @@ bool ai4_v3_build_hess_plan_fp64(
         plan_out.G_sub8.resize((size_t) nch * 128u * 128u);
         plan_out.intra_gain_blk8_db.resize((size_t) nch, 0.0f);
     }
+    if (plan_out.for_aitk || plan_out.for_aif25) {
+        plan_out.U_tile8.resize((size_t) nch * 16u * 64u);
+        plan_out.D_tile8.resize((size_t) nch * 16u * 8u);
+        plan_out.U_tile8_blk8.resize((size_t) nch * 16u * 64u);
+        plan_out.D_tile8_blk8.resize((size_t) nch * 16u * 8u);
+    }
     if (plan_out.for_ai65nl) {
         plan_out.G_pair2.resize((size_t) nch * 128u * 128u);
         plan_out.D_pair2.resize((size_t) nch * 128u);
+    }
+    if (plan_out.for_ai8h) {
+        plan_out.G_scalar1.resize((size_t) nch * 128u * 128u);
+        plan_out.D_scalar1.resize((size_t) nch * 128u);
     }
 
     std::vector<double> Sk(128u * 128u);
@@ -879,12 +1061,16 @@ bool ai4_v3_permute_qwen35_gdn_f32(const char * tensor_name, const float * src, 
 static constexpr float CPU_IH3_RMS_Q = 7.984359711335656f;
 
 struct cpu_aif25_ws {
-    uint8_t idx0[65536];
-    uint8_t idx1[65536];
-    float   lev_q[46];
-    float   mscr0[2048];
-    float   mscr1[2048];
-    uint8_t arg[64 * 2048];
+    uint8_t  idx0[65536];
+    uint8_t  idx1[65536];
+    float    lev_q[46];
+    float    mscr0[2048];
+    float    mscr1[2048];
+    uint64_t qp0[2048];
+    uint64_t qp1[2048];
+    float    adj0[2048];
+    float    adj1[2048];
+    uint8_t  arg[64 * 2048];
 
     cpu_aif25_ws() {
         for (uint32_t s = 0; s < 65536u; ++s) {
@@ -924,6 +1110,72 @@ static inline uint16_t cpu_f32_to_f16(float x) {
     return (uint16_t) (sign | ((uint32_t) e << 10) | q);
 }
 
+uint16_t ai4_v3_conditional_refit_fp16_row(
+        const float * Q_eff_row,
+        const float * Y_eff_row,
+        const float * S_ch_base,
+        int sc_n,
+        uint16_t cur_du_fallback,
+        double * out_best_j) {
+    if (!Q_eff_row || !Y_eff_row || sc_n <= 0) {
+        if (out_best_j) *out_best_j = 0.0;
+        return cur_du_fallback;
+    }
+    double num = 0.0, den = 0.0;
+    if (S_ch_base) {
+        for (int u = 0; u < sc_n; ++u) {
+            const float * S128 = S_ch_base + (size_t) u * 128u * 128u;
+            const float * qc   = Q_eff_row + (size_t) u * 128u;
+            const float * yc   = Y_eff_row + (size_t) u * 128u;
+            for (int i = 0; i < 128; ++i) {
+                double sy = 0.0, sq = 0.0;
+                const float * Si = S128 + (size_t) i * 128u;
+                for (int j = 0; j < 128; ++j) {
+                    sy += (double) Si[j] * (double) yc[j];
+                    sq += (double) Si[j] * (double) qc[j];
+                }
+                num += (double) qc[i] * sy;
+                den += (double) qc[i] * sq;
+            }
+        }
+    } else {
+        const int span = sc_n * 128;
+        for (int i = 0; i < span; ++i) {
+            num += (double) Y_eff_row[i] * (double) Q_eff_row[i];
+            den += (double) Q_eff_row[i] * (double) Q_eff_row[i];
+        }
+    }
+
+    const uint16_t safe_fb = ((cur_du_fallback & 0x7FFFu) < 0x7C00u) ? cur_du_fallback : 0u;
+    const double d_fb = (double) ai4_fp16_to_fp32(safe_fb);
+    const double d_cont = (den > 1e-30) ? ((num > 0.0) ? (num / den) : 0.0) : d_fb;
+    uint16_t dh_star = (d_cont > 0.0 && std::isfinite(d_cont)) ? cpu_f32_to_f16((float) d_cont) : 0u;
+    if ((dh_star & 0x7FFFu) >= 0x7C00u) dh_star = 0x7BFFu;
+
+    uint16_t best_du = safe_fb;
+    double best_j = 1e300;
+    auto try_du = [&](uint16_t cand) {
+        if ((cand & 0x7FFFu) >= 0x7C00u) return;
+        const double d = (double) ai4_fp16_to_fp32(cand);
+        if (!std::isfinite(d)) return;
+        const double jv = d * d * den - 2.0 * d * num;
+        if (jv < best_j) {
+            best_j = jv;
+            best_du = cand;
+        }
+    };
+    try_du(safe_fb);
+    try_du(0u);
+    try_du(1u);
+    try_du(2u);
+    for (int delta = -2; delta <= 2; ++delta) {
+        const int ci = (int) dh_star + delta;
+        if (ci >= 0 && ci <= 0x7BFF) try_du((uint16_t) ci);
+    }
+    if (out_best_j) *out_best_j = best_j;
+    return best_du;
+}
+
 static inline void cpu_aif25_pack_10w(const uint16_t st[64], uint8_t * dst40) {
     uint32_t w10[10] = {0};
     for (int k = 0; k < 64; ++k) {
@@ -939,48 +1191,146 @@ static inline void cpu_aif25_pack_10w(const uint16_t st[64], uint8_t * dst40) {
 
 static void cpu_aif25_viterbi_window(
         cpu_aif25_ws & ws, const float * y_pair128, float d_scale,
-        int p_lo, int p_end, int st_in, int st_out, uint16_t * out_st) {
+        int p_lo, int p_end, int st_in, int st_out,
+        const float * U_tile8, const float * D_tile8, uint16_t * out_st) {
     const int L = p_end - p_lo;
     const float INF = 1e30f;
     float * cur = ws.mscr0;
     float * nxt = ws.mscr1;
     for (int t = 0; t < 2048; ++t) cur[t] = (st_in >= 0 && t != st_in) ? INF : 0.0f;
 
-    float em0[46], em1[46];
+    bool tile_psp[16] = {};
+    bool any_psp = false;
+    if (U_tile8) {
+        for (int ct = 0; ct < 16; ++ct) {
+            const float * U8 = U_tile8 + (size_t) ct * 64u;
+            bool psp = false;
+            for (int k = 0; k < 8 && !psp; ++k) {
+                for (int c = k + 1; c < 8; ++c) {
+                    if (std::fabs(U8[k * 8 + c]) > 0.05f) { psp = true; break; }
+                }
+            }
+            tile_psp[ct] = psp;
+            if (psp) any_psp = true;
+        }
+    }
+
+    uint64_t * qp_cur = ws.qp0;
+    uint64_t * qp_nxt = ws.qp1;
+    if (any_psp) memset(qp_cur, 0, sizeof(ws.qp0));
+
+    float sq_scaled[46];
+    for (int i = 0; i < 46; ++i) sq_scaled[i] = d_scale * ws.lev_q[i];
+
+    float em0[46], em1[46], intra_u0[46];
+    float diff_k[6][46];
+    auto prepare_step = [&](int s, int p, int & ct_out, int & m_out, bool & use_psp_out,
+                            float & wc0_out, float & wc1_out) {
+        const int ct = p >> 2;
+        const int m  = p & 3;
+        ct_out = ct;
+        m_out  = m;
+        use_psp_out = tile_psp[ct];
+        wc0_out = D_tile8 ? D_tile8[ct * 8 + 2 * m + 0] : 1.0f;
+        wc1_out = D_tile8 ? D_tile8[ct * 8 + 2 * m + 1] : 1.0f;
+        const float y0 = y_pair128[2 * p + 0], y1 = y_pair128[2 * p + 1];
+        if (!use_psp_out) {
+            for (int i = 0; i < 46; ++i) {
+                const float e0 = sq_scaled[i] - y0;
+                const float e1 = sq_scaled[i] - y1;
+                em0[i] = wc0_out * e0 * e0;
+                em1[i] = wc1_out * e1 * e1;
+            }
+            return;
+        }
+        const float * U8 = U_tile8 + (size_t) ct * 64u;
+        const int c0 = 2 * m, c1 = 2 * m + 1;
+        const float u01 = U8[c0 * 8 + c1];
+        for (int i = 0; i < 46; ++i) intra_u0[i] = (y0 - sq_scaled[i]) * u01;
+
+        const int k_hist_lo = (s >= m) ? 0 : 2 * (m - s);
+        const int k_hist_hi = 2 * m;
+        if (k_hist_lo >= k_hist_hi) {
+            for (int idx = 0; idx < 2048; ++idx) {
+                ws.adj0[idx] = y0;
+                ws.adj1[idx] = y1;
+            }
+        } else {
+            for (int k = k_hist_lo; k < k_hist_hi; ++k) {
+                const float yk = y_pair128[ct * 8 + k];
+                for (int i = 0; i < 46; ++i) diff_k[k][i] = yk - sq_scaled[i];
+            }
+            for (int idx = 0; idx < 2048; ++idx) {
+                const uint64_t qp = qp_cur[idx];
+                float a0 = y0, a1 = y1;
+                for (int k = k_hist_lo; k < k_hist_hi; ++k) {
+                    const uint32_t qk = (uint32_t) ((qp >> (8 * k)) & 0xFFu);
+                    const float ek = diff_k[k][qk];
+                    a0 = std::fma(ek, U8[k * 8 + c0], a0);
+                    a1 = std::fma(ek, U8[k * 8 + c1], a1);
+                }
+                ws.adj0[idx] = a0;
+                ws.adj1[idx] = a1;
+            }
+        }
+    };
+
     for (int s = 0; s < L - 1; ++s) {
         const int p = (p_lo + s) & 63;
-        const float y0 = y_pair128[2 * p + 0], y1 = y_pair128[2 * p + 1];
-        for (int i = 0; i < 46; ++i) {
-            const float e0 = d_scale * ws.lev_q[i] - y0;
-            const float e1 = d_scale * ws.lev_q[i] - y1;
-            em0[i] = e0 * e0;
-            em1[i] = e1 * e1;
-        }
+        int ct = 0, m = 0;
+        bool use_psp = false;
+        float wc0 = 1.0f, wc1 = 1.0f;
+        prepare_step(s, p, ct, m, use_psp, wc0, wc1);
         uint8_t * as = ws.arg + (size_t) s * 2048u;
+        const bool keep_pack = any_psp && use_psp && (m < 3);
+        const int sh_pack = 16 * m;
+
         for (int t = 0; t < 2048; ++t) {
             float bc = INF;
             uint8_t blo = 0;
+            uint32_t b_st = 0u;
+            int b_prev = 0;
             const uint32_t base = (uint32_t) t << 5;
             const int mbase = (t & 63) << 5;
-            for (int lo = 0; lo < 32; ++lo) {
-                const uint32_t st = base | (uint32_t) lo;
-                const float c = cur[mbase + lo] + em0[ws.idx0[st]] + em1[ws.idx1[st]];
-                if (c < bc) { bc = c; blo = (uint8_t) lo; }
+            if (!use_psp) {
+                for (int lo = 0; lo < 32; ++lo) {
+                    const uint32_t st = base | (uint32_t) lo;
+                    const float c = cur[mbase + lo] + em0[ws.idx0[st]] + em1[ws.idx1[st]];
+                    if (c < bc) { bc = c; blo = (uint8_t) lo; }
+                }
+            } else {
+                for (int lo = 0; lo < 32; ++lo) {
+                    const uint32_t st = base | (uint32_t) lo;
+                    const int pidx = mbase + lo;
+                    const uint8_t u0 = ws.idx0[st];
+                    const uint8_t u1 = ws.idx1[st];
+                    const float d0 = sq_scaled[u0] - ws.adj0[pidx];
+                    const float d1 = sq_scaled[u1] - (ws.adj1[pidx] + intra_u0[u0]);
+                    const float c = cur[pidx] + wc0 * (d0 * d0) + wc1 * (d1 * d1);
+                    if (c < bc) { bc = c; blo = (uint8_t) lo; b_st = st; b_prev = pidx; }
+                }
             }
             nxt[t] = bc;
             as[t]  = blo;
+            if (any_psp) {
+                if (keep_pack) {
+                    const uint64_t pack_pair = ((uint64_t) ws.idx0[b_st] | ((uint64_t) ws.idx1[b_st] << 8)) << sh_pack;
+                    qp_nxt[t] = (m == 0) ? pack_pair : (qp_cur[b_prev] | pack_pair);
+                } else {
+                    qp_nxt[t] = 0ULL;
+                }
+            }
         }
         std::swap(cur, nxt);
+        if (any_psp) std::swap(qp_cur, qp_nxt);
     }
 
     const int p_last = (p_lo + L - 1) & 63;
-    const float y0 = y_pair128[2 * p_last + 0], y1 = y_pair128[2 * p_last + 1];
-    for (int i = 0; i < 46; ++i) {
-        const float e0 = d_scale * ws.lev_q[i] - y0;
-        const float e1 = d_scale * ws.lev_q[i] - y1;
-        em0[i] = e0 * e0;
-        em1[i] = e1 * e1;
-    }
+    int ct_last = 0, m_last = 0;
+    bool use_psp_last = false;
+    float wc0_last = 1.0f, wc1_last = 1.0f;
+    prepare_step(L - 1, p_last, ct_last, m_last, use_psp_last, wc0_last, wc1_last);
+
     float bc = INF;
     int bs = 0;
     const int t0 = (st_out >= 0) ? st_out : 0;
@@ -988,10 +1338,23 @@ static void cpu_aif25_viterbi_window(
     for (int t = t0; t < t1; ++t) {
         const uint32_t base = (uint32_t) t << 5;
         const int mbase = (t & 63) << 5;
-        for (int lo = 0; lo < 32; ++lo) {
-            const uint32_t st = base | (uint32_t) lo;
-            const float c = cur[mbase + lo] + em0[ws.idx0[st]] + em1[ws.idx1[st]];
-            if (c < bc) { bc = c; bs = (int) st; }
+        if (!use_psp_last) {
+            for (int lo = 0; lo < 32; ++lo) {
+                const uint32_t st = base | (uint32_t) lo;
+                const float c = cur[mbase + lo] + em0[ws.idx0[st]] + em1[ws.idx1[st]];
+                if (c < bc) { bc = c; bs = (int) st; }
+            }
+        } else {
+            for (int lo = 0; lo < 32; ++lo) {
+                const uint32_t st = base | (uint32_t) lo;
+                const int pidx = mbase + lo;
+                const uint8_t u0 = ws.idx0[st];
+                const uint8_t u1 = ws.idx1[st];
+                const float d0 = sq_scaled[u0] - ws.adj0[pidx];
+                const float d1 = sq_scaled[u1] - (ws.adj1[pidx] + intra_u0[u0]);
+                const float c = cur[pidx] + wc0_last * (d0 * d0) + wc1_last * (d1 * d1);
+                if (c < bc) { bc = c; bs = (int) st; }
+            }
         }
     }
     int cs = bs;
@@ -1039,8 +1402,15 @@ static void cpu_aif25_encode_chunk128(
         else if ((opts.ldlq_mode == AI4_V3_LDLQ_AUTO || opts.ldlq_mode == AI4_V3_LDLQ_AUTO_BLK8) && plan->intra_gain_db[(size_t) ch] > 0.45f) use_subblk = 16;
     }
 
+    const bool use_diag_w = opts.use_ldlq && plan != nullptr;
+    const bool can_psp    = opts.use_psp && use_diag_w;
+    const float * U_t8 = (can_psp && use_subblk == 0 && !plan->U_tile8.empty()) ? (plan->U_tile8.data() + (size_t) ch * 16u * 64u)
+                       : (can_psp && use_subblk == 16 && !plan->U_tile8_blk8.empty()) ? (plan->U_tile8_blk8.data() + (size_t) ch * 16u * 64u) : nullptr;
+    const float * D_t8 = (use_diag_w && use_subblk == 0 && !plan->D_tile8.empty()) ? (plan->D_tile8.data() + (size_t) ch * 16u * 8u)
+                       : (use_diag_w && use_subblk == 16 && !plan->D_tile8_blk8.empty()) ? (plan->D_tile8_blk8.data() + (size_t) ch * 16u * 8u) : nullptr;
+
     uint16_t st_roll[64];
-    cpu_aif25_viterbi_window(ws, yp, d_scale, AIF25_V3_ROLL, AIF25_V3_ROLL + 64, -1, -1, st_roll);
+    cpu_aif25_viterbi_window(ws, yp, d_scale, AIF25_V3_ROLL, AIF25_V3_ROLL + 64, -1, -1, U_t8, D_t8, st_roll);
     const int ring = (int) (st_roll[63 - AIF25_V3_ROLL] >> 5);
 
     if (use_subblk > 0 && plan) {
@@ -1059,7 +1429,7 @@ static void cpu_aif25_encode_chunk128(
             const int p_hi  = p_lo + spb;
             const int p_end = std::min(64, p_hi + 16);
             const int s_out = (p_end == 64) ? ring : -1;
-            cpu_aif25_viterbi_window(ws, y_work, d_scale, p_lo, p_end, cur_in, s_out, win);
+            cpu_aif25_viterbi_window(ws, y_work, d_scale, p_lo, p_end, cur_in, s_out, U_t8, D_t8, win);
             for (int s = 0; s < spb; ++s) {
                 const int p = p_lo + s;
                 st_out[p] = win[s];
@@ -1086,7 +1456,7 @@ static void cpu_aif25_encode_chunk128(
     }
 
     // Unbroken circular ring pass
-    cpu_aif25_viterbi_window(ws, yp, d_scale, 0, 64, ring, ring, st_out);
+    cpu_aif25_viterbi_window(ws, yp, d_scale, 0, 64, ring, ring, U_t8, D_t8, st_out);
     for (int p = 0; p < 64; ++p) {
         const int cp = aif25_pair_to_colpair_cpu(p);
         q_rot128_out[2 * cp + 0] = ws.lev_q[ws.idx0[st_out[p]]];
@@ -1128,9 +1498,9 @@ static void cpu_aif25_encode_chunk128(
                 zp[2 * p + 1] = z[2 * cp + 1];
             }
             uint16_t st_r2[64], st_c[64];
-            cpu_aif25_viterbi_window(ws, zp, d_scale, AIF25_V3_ROLL, AIF25_V3_ROLL + 64, -1, -1, st_r2);
+            cpu_aif25_viterbi_window(ws, zp, d_scale, AIF25_V3_ROLL, AIF25_V3_ROLL + 64, -1, -1, nullptr, nullptr, st_r2);
             const int r2 = (int) (st_r2[63 - AIF25_V3_ROLL] >> 5);
-            cpu_aif25_viterbi_window(ws, zp, d_scale, 0, 64, r2, r2, st_c);
+            cpu_aif25_viterbi_window(ws, zp, d_scale, 0, 64, r2, r2, nullptr, nullptr, st_c);
             for (int p = 0; p < 64; ++p) {
                 const int cp = aif25_pair_to_colpair_cpu(p);
                 qc[2 * cp + 0] = ws.lev_q[ws.idx0[st_c[p]]];
@@ -1392,33 +1762,43 @@ static bool cpu_encode_rotated_ex(
         const ai4_v3_hess_plan * plan,
         const float * U_rot_legacy,
         const ai4_v3_encode_opts & opts,
-        uint8_t * dst, size_t dst_nbytes) {
+        uint8_t * dst, size_t dst_nbytes,
+        const float * P_row_bias = nullptr) {
     const size_t sb = ggml_ai4_slab_nbytes(type, K);
     const int64_t n_slabs = M / 16;
     if (sb == 0 || dst_nbytes != (size_t) n_slabs * sb) return false;
     memset(dst, 0, dst_nbytes);
 
     std::vector<float> Y(W_rot, W_rot + (size_t) M * (size_t) K);
+    if (P_row_bias) {
+        for (size_t i = 0; i < Y.size(); ++i) Y[i] += P_row_bias[i];
+    }
 
-    auto propagate_ldlq_128_range = [&](int64_t ch, int64_t dst_col0, int64_t dst_col_limit, const std::vector<float> & W_hat_blk) {
-        const int64_t col0      = ch * 128;
-        const int64_t col_next  = col0 + 128;
-        const int64_t dst_start = std::max(col_next, dst_col0);
-        const int64_t lim       = std::min(K, dst_col_limit);
-        if (dst_start >= lim) return;
+    auto propagate_ldlq_matrix_range = [&](
+            int64_t ch,
+            const float * src_mat, int64_t src_ld, int64_t src_col0,
+            const float * sub_mat, int64_t sub_ld, int64_t sub_col0,
+            float * dst_mat, int64_t dst_ld, int64_t dst_K_offset,
+            int64_t dst_col0_K, int64_t dst_col_end_K) {
+        const int64_t col0 = ch * 128;
+        const int64_t col_next = col0 + 128;
+        const int64_t dst_start = std::max(col_next, dst_col0_K);
+        const int64_t dst_lim = std::min(K, dst_col_end_K);
+        if (dst_start >= dst_lim) return;
 
         if (plan && plan->is_diag_only) {
-            if (plan->rb == 256 && (ch & 1) == 0 && col_next >= dst_start && col_next + 128 <= lim) {
+            if (plan->rb == 256 && (ch & 1) == 0 && col_next >= dst_start && col_next + 128 <= dst_lim) {
                 const float * G01 = plan->G01_diag.data() + (size_t) (ch / 2) * 128u * 128u;
+                const int64_t dst_rel = col_next - dst_K_offset;
                 for (int64_t r = 0; r < M; ++r) {
-                    const float * wr = W_rot + (size_t) r * (size_t) K + (size_t) col0;
-                    const float * wh = W_hat_blk.data() + (size_t) r * 128u;
-                    float *       yr = Y.data() + (size_t) r * (size_t) K + (size_t) col_next;
+                    const float * sr = src_mat + (size_t) r * (size_t) src_ld + (size_t) src_col0;
+                    const float * br = sub_mat ? (sub_mat + (size_t) r * (size_t) sub_ld + (size_t) sub_col0) : nullptr;
+                    float *       dr = dst_mat + (size_t) r * (size_t) dst_ld + (size_t) dst_rel;
                     for (int b = 0; b < 128; ++b) {
-                        const float err = wr[b] - wh[b];
+                        const float err = sr[b] - (br ? br[b] : 0.0f);
                         if (err == 0.0f) continue;
                         const float * gb = G01 + (size_t) b * 128u;
-                        for (int c = 0; c < 128; ++c) yr[c] += err * gb[c];
+                        for (int c = 0; c < 128; ++c) dr[c] += err * gb[c];
                     }
                 }
             }
@@ -1427,22 +1807,51 @@ static bool cpu_encode_rotated_ex(
 
         const float * U = (plan && !plan->U_rot.empty()) ? plan->U_rot.data() : U_rot_legacy;
         if (!U) return;
-        const int64_t rem = lim - dst_start;
+        const int64_t rem = dst_lim - dst_start;
+        const int64_t dst_rel = dst_start - dst_K_offset;
         for (int64_t r = 0; r < M; ++r) {
-            const float * wr = W_rot + (size_t) r * (size_t) K + (size_t) col0;
-            const float * wh = W_hat_blk.data() + (size_t) r * 128u;
-            float *       yr = Y.data() + (size_t) r * (size_t) K + (size_t) dst_start;
+            const float * sr = src_mat + (size_t) r * (size_t) src_ld + (size_t) src_col0;
+            const float * br = sub_mat ? (sub_mat + (size_t) r * (size_t) sub_ld + (size_t) sub_col0) : nullptr;
+            float *       dr = dst_mat + (size_t) r * (size_t) dst_ld + (size_t) dst_rel;
             for (int b = 0; b < 128; ++b) {
-                const float err = wr[b] - wh[b];
+                const float err = sr[b] - (br ? br[b] : 0.0f);
                 if (err == 0.0f) continue;
                 const float * ub = U + (size_t) (col0 + b) * (size_t) K + (size_t) dst_start;
-                for (int64_t c = 0; c < rem; ++c) yr[c] += err * ub[c];
+                for (int64_t c = 0; c < rem; ++c) dr[c] += err * ub[c];
             }
         }
     };
 
+    auto propagate_ldlq_128_range = [&](int64_t ch, const std::vector<float> & W_hat_blk, int64_t dst_col0, int64_t dst_col_end) {
+        propagate_ldlq_matrix_range(
+            ch, W_rot, K, ch * 128,
+            W_hat_blk.data(), 128, 0,
+            Y.data(), K, 0,
+            dst_col0, dst_col_end);
+    };
+
     auto propagate_ldlq_128 = [&](int64_t ch, const std::vector<float> & W_hat_blk) {
-        propagate_ldlq_128_range(ch, ch * 128 + 128, K, W_hat_blk);
+        propagate_ldlq_128_range(ch, W_hat_blk, ch * 128 + 128, K);
+    };
+
+    auto build_span_eff = [&](
+            int64_t sp, int sc_n,
+            const float * base_span,
+            const float * src_full,
+            std::vector<float> & eff_out) {
+        const int span = sc_n * 128;
+        const int64_t sp_col0 = sp * (int64_t) span;
+        const int64_t sp_col_end = sp_col0 + (int64_t) span;
+        eff_out.assign(base_span, base_span + (size_t) M * (size_t) span);
+        if (!src_full || sc_n <= 1) return;
+        for (int u = 0; u < sc_n - 1; ++u) {
+            const int64_t ch = sp * (int64_t) sc_n + (int64_t) u;
+            propagate_ldlq_matrix_range(
+                ch, src_full, K, ch * 128,
+                nullptr, 0, 0,
+                eff_out.data(), span, sp_col0,
+                (ch + 1) * 128, sp_col_end);
+        }
     };
 
     // Exact AI65NL intra-128 pairwise LDLQ encoder (matches GPU k_v3_ai65nl_encode_chunk_ldlq bit-for-bit!)
@@ -1637,120 +2046,201 @@ static bool cpu_encode_rotated_ex(
         return true;
     }
 
-    // Exact within-span Schur-weighted scale refit (accounting for ch0 -> ch1 coupling G01 when sc_n == 2,
-    // FP16 rounding, and monotone weighted-objective acceptance). Shared by AIF25_V3 and AIF35_V3!
-    auto refit_span_scale_joint = [&](int64_t sp, int sc_n,
-                                      const std::vector<float> & q_all,
-                                      std::vector<float> & d_row,
-                                      std::vector<uint16_t> & d_all,
-                                      int64_t n_span) {
-        const int64_t ch0  = sp * sc_n;
-        const int64_t col0 = ch0 * 128;
-        const int64_t col1 = col0 + 128;
-        const float * G_loc = nullptr;
-        int64_t G_stride = 128;
-        if (sc_n == 2) {
-            if (plan && plan->is_diag_only && plan->rb == 256 && !plan->G01_diag.empty()) {
-                G_loc    = plan->G01_diag.data() + (size_t) sp * 128u * 128u;
-                G_stride = 128;
-            } else if (plan && !plan->U_rot.empty()) {
-                G_loc    = plan->U_rot.data() + (size_t) col0 * (size_t) K + (size_t) col1;
-                G_stride = K;
-            } else if (U_rot_legacy) {
-                G_loc    = U_rot_legacy + (size_t) col0 * (size_t) K + (size_t) col1;
-                G_stride = K;
+    if (type == GGML_TYPE_AI8H) {
+        const int64_t nch = K / 128;
+        std::vector<float> wh_blk((size_t) M * 128u);
+        const bool use_intra_scalar = (plan != nullptr) && plan->for_ai8h && !plan->G_scalar1.empty() && !plan->D_scalar1.empty() && opts.use_ldlq;
+
+        auto cpu_ai8h_encode_row128_ldlq = [&](
+                const float * y_in, const float * G_s1, const float * wt,
+                uint32_t * ds_out, uint8_t * unit, int r, float * wh_out) {
+            float y0[AI8H_SPAN];
+            for (int c = 0; c < AI8H_SPAN; ++c) y0[c] = y_in[c];
+
+            uint16_t dh1 = 0u;
+            int m1[4] = { 16, 16, 16, 16 };
+            ai8h_select_group128_scales_w(y0, wt, &dh1, m1, nullptr);
+            if (dh1 == 0u) {
+                *ds_out = ai8h_pack_ds(0u, m1);
+                for (int k16 = 0; k16 < 8; ++k16) {
+                    memset(unit + ai8h_q_offset(k16, r, 0), 0, 16);
+                }
+                memset(wh_out, 0, AI8H_SPAN * sizeof(float));
+                return;
             }
+
+            if (!G_s1) {
+                const float df = ai4_fp16_to_fp32(dh1);
+                int8_t q128[AI8H_SPAN];
+                for (int c = 0; c < AI8H_SPAN; ++c) {
+                    const float d_sub = df * ((float) m1[c >> 5] * 0.0625f);
+                    const int8_t qv = (d_sub > 0.0f) ? ai8h_round_clamp_i8(y0[c] / d_sub) : 0;
+                    q128[c] = qv;
+                    wh_out[c] = d_sub * (float) qv;
+                }
+                *ds_out = ai8h_pack_ds(dh1, m1);
+                for (int k16 = 0; k16 < 8; ++k16) memcpy(unit + ai8h_q_offset(k16, r, 0), q128 + k16 * 16, 16);
+                return;
+            }
+
+            double y0G[AI8H_SPAN];
+            for (int c = 0; c < AI8H_SPAN; ++c) {
+                double s = 0.0;
+                for (int i = 0; i <= c; ++i) s += (double) y0[i] * (double) G_s1[(size_t) i * AI8H_SPAN + (size_t) c];
+                y0G[c] = s;
+            }
+
+            auto run_scalar_ldlq = [&](uint16_t dh_use, const int m_use[4], int8_t q_out[AI8H_SPAN],
+                                       float & max_need_top_out, bool & clipped_out) {
+                float y[AI8H_SPAN];
+                for (int c = 0; c < AI8H_SPAN; ++c) y[c] = y0[c];
+                const float df = ai4_fp16_to_fp32(dh_use);
+                float max_need = 0.0f;
+                bool clipped = false;
+                for (int c = 0; c < AI8H_SPAN; ++c) {
+                    const float sm = (float) m_use[c >> 5] * 0.0625f;
+                    const float d_sub = df * sm;
+                    const int8_t qv = (d_sub > 0.0f) ? ai8h_round_clamp_i8(y[c] / d_sub) : 0;
+                    if (d_sub > 0.0f && std::fabs(y[c]) > 127.0f * d_sub) clipped = true;
+                    const float need_top = (sm > 0.0f) ? (std::fabs(y[c]) / (127.0f * sm)) : 0.0f;
+                    if (need_top > max_need) max_need = need_top;
+                    q_out[c] = qv;
+                    const float wh = d_sub * (float) qv;
+                    if (c + 1 < AI8H_SPAN) {
+                        const float err = y0[c] - wh;
+                        const float * gc = G_s1 + (size_t) c * AI8H_SPAN;
+                        for (int k = c + 1; k < AI8H_SPAN; ++k) y[k] += err * gc[k];
+                    }
+                }
+                max_need_top_out = max_need;
+                clipped_out = clipped;
+            };
+
+            auto eval_schur_refit = [&](uint16_t dh_in, const int m_use[4], const int8_t q_in[AI8H_SPAN],
+                                        uint16_t & dh_out, double & loss_out) {
+                double fG[AI8H_SPAN];
+                for (int c = 0; c < AI8H_SPAN; ++c) {
+                    double s = 0.0;
+                    for (int i = 0; i <= c; ++i) {
+                        const double fi = ((double) m_use[i >> 5] * 0.0625) * (double) q_in[i];
+                        s += fi * (double) G_s1[(size_t) i * AI8H_SPAN + (size_t) c];
+                    }
+                    fG[c] = s;
+                }
+                double num = 0.0, den = 0.0;
+                for (int c = 0; c < AI8H_SPAN; ++c) {
+                    const double w = wt ? (double) wt[c] : 1.0;
+                    num += w * y0G[c] * fG[c];
+                    den += w * fG[c] * fG[c];
+                }
+                uint16_t dh_opt = (den > 1e-30)
+                    ? ((num > 0.0) ? cpu_f32_to_f16((float) (num / den)) : 0u)
+                    : dh_in;
+                if ((dh_opt & 0x7FFFu) >= 0x7C00u) dh_opt = 0x7BFFu;
+                dh_out = dh_in;
+                loss_out = 1e300;
+                auto try_dh = [&](uint16_t cand) {
+                    if ((cand & 0x7FFFu) >= 0x7C00u) return;
+                    const double d = (double) ai4_fp16_to_fp32(cand);
+                    if (!(d >= 0.0) || !std::isfinite(d)) return;
+                    double l = 0.0;
+                    for (int c = 0; c < AI8H_SPAN; ++c) {
+                        const double w = wt ? (double) wt[c] : 1.0;
+                        const double rdiff = y0G[c] - d * fG[c];
+                        l += w * rdiff * rdiff;
+                    }
+                    if (l < loss_out) { loss_out = l; dh_out = cand; }
+                };
+                try_dh(dh_in);
+                try_dh(0u);
+                try_dh(1u);
+                try_dh(2u);
+                for (int delta = -1; delta <= 1; ++delta) {
+                    const int ci = (int) dh_opt + delta;
+                    if (ci >= 0 && ci <= 0x7BFF) try_dh((uint16_t) ci);
+                }
+            };
+
+            int8_t win_q[AI8H_SPAN], cand_q[AI8H_SPAN];
+            float need_top1 = 0.0f;
+            bool clipped1 = false;
+            run_scalar_ldlq(dh1, m1, win_q, need_top1, clipped1);
+            uint16_t win_dh = dh1;
+            double win_loss = 1e300;
+            eval_schur_refit(dh1, m1, win_q, win_dh, win_loss);
+
+            const uint16_t dh_refit1 = win_dh;
+            if (dh_refit1 != dh1 && dh_refit1 != 0u) {
+                float dummy_need = 0.0f; bool dummy_clip = false;
+                run_scalar_ldlq(dh_refit1, m1, cand_q, dummy_need, dummy_clip);
+                uint16_t dh2 = dh_refit1;
+                double loss2 = 1e300;
+                eval_schur_refit(dh_refit1, m1, cand_q, dh2, loss2);
+                if (loss2 < win_loss) {
+                    win_loss = loss2;
+                    win_dh = dh2;
+                    memcpy(win_q, cand_q, sizeof(cand_q));
+                }
+            }
+            if (clipped1 && need_top1 > 0.0f) {
+                uint16_t dh_nc = cpu_f32_to_f16(need_top1 * 1.002f);
+                if ((dh_nc & 0x7FFFu) >= 0x7C00u) dh_nc = 0x7BFFu;
+                if (dh_nc > 0u && dh_nc != dh1 && dh_nc != dh_refit1) {
+                    float dummy_need = 0.0f; bool dummy_clip = false;
+                    run_scalar_ldlq(dh_nc, m1, cand_q, dummy_need, dummy_clip);
+                    uint16_t dh3 = dh_nc;
+                    double loss3 = 1e300;
+                    eval_schur_refit(dh_nc, m1, cand_q, dh3, loss3);
+                    if (loss3 < win_loss) {
+                        win_loss = loss3;
+                        win_dh = dh3;
+                        memcpy(win_q, cand_q, sizeof(cand_q));
+                    }
+                }
+            }
+
+            const float win_df = ai4_fp16_to_fp32(win_dh);
+            for (int c = 0; c < AI8H_SPAN; ++c) {
+                wh_out[c] = (win_df * ((float) m1[c >> 5] * 0.0625f)) * (float) win_q[c];
+            }
+            *ds_out = ai8h_pack_ds(win_dh, m1);
+            for (int k16 = 0; k16 < 8; ++k16) {
+                memcpy(unit + ai8h_q_offset(k16, r, 0), win_q + k16 * 16, 16);
+            }
+        };
+
+        for (int64_t ch = 0; ch < nch; ++ch) {
+            const float * G_s1 = use_intra_scalar ? (plan->G_scalar1.data() + (size_t) ch * 128u * 128u) : nullptr;
+            const float * D_s1 = use_intra_scalar ? (plan->D_scalar1.data() + (size_t) ch * 128u) : nullptr;
+            float wt_norm[AI8H_SPAN];
+            const float * wt_ptr = nullptr;
+            if (D_s1) {
+                double d_sum = 0.0;
+                for (int c = 0; c < AI8H_SPAN; ++c) {
+                    const float dv = std::isfinite(D_s1[c]) ? std::max(0.0f, D_s1[c]) : 1.0f;
+                    wt_norm[c] = dv;
+                    d_sum += (double) dv;
+                }
+                if (d_sum > 0.0) {
+                    const float sc = (float) (128.0 / d_sum);
+                    for (int c = 0; c < AI8H_SPAN; ++c) wt_norm[c] *= sc;
+                    wt_ptr = wt_norm;
+                }
+            }
+            for (int64_t g = 0; g < n_slabs; ++g) {
+                uint8_t * unit = dst + (size_t) g * sb + (size_t) ch * AI8H_UNIT_BYTES;
+                uint32_t * ds = reinterpret_cast<uint32_t *>(unit);
+                for (int r = 0; r < AI8H_SLAB_ROWS; ++r) {
+                    const int64_t row = g * 16 + r;
+                    const float * y128 = Y.data() + (size_t) row * (size_t) K + (size_t) ch * 128u;
+                    float * wh = wh_blk.data() + (size_t) row * 128u;
+                    cpu_ai8h_encode_row128_ldlq(y128, G_s1, wt_ptr, &ds[r], unit, r, wh);
+                }
+            }
+            propagate_ldlq_128(ch, wh_blk);
         }
-        double qg[128], q1_eff[128], y1_eff[128];
-        for (int64_t r = 0; r < M; ++r) {
-            const float d_old_f = d_row[(size_t) r];
-            if (!(d_old_f > 0.0f) || !std::isfinite(d_old_f)) {
-                d_all[(size_t) r * (size_t) n_span + (size_t) sp] = 0u;
-                d_row[(size_t) r] = 0.0f;
-                continue;
-            }
-            uint16_t old_u16 = cpu_f32_to_f16(d_old_f);
-            if ((old_u16 & 0x7FFFu) >= 0x7C00u) old_u16 = (uint16_t) ((old_u16 & 0x8000u) | 0x7BFFu);
-            const double d_old_q = (double) ai4_fp16_to_fp32(old_u16);
-
-            const float * q0 = q_all.data() + (size_t) r * (size_t) K + (size_t) col0;
-            const float * y0 = Y.data()     + (size_t) r * (size_t) K + (size_t) col0;
-
-            if (sc_n == 2) {
-                const float * q1 = q0 + 128;
-                const float * y1 = y0 + 128;
-                if (G_loc) {
-                    for (int c = 0; c < 128; ++c) qg[c] = 0.0;
-                    for (int b = 0; b < 128; ++b) {
-                        const double qb = (double) q0[b];
-                        const float * gb = G_loc + (size_t) b * (size_t) G_stride;
-                        for (int c = 0; c < 128; ++c) qg[c] += qb * (double) gb[c];
-                    }
-                    for (int c = 0; c < 128; ++c) {
-                        q1_eff[c] = (double) q1[c] + qg[c];
-                        y1_eff[c] = (double) y1[c] + (double) d_old_f * qg[c];
-                    }
-                } else {
-                    for (int c = 0; c < 128; ++c) {
-                        q1_eff[c] = (double) q1[c];
-                        y1_eff[c] = (double) y1[c];
-                    }
-                }
-            }
-
-            double num = 0.0, den = 0.0;
-            if (plan && opts.hess_scale) {
-                const float * S0 = plan->S_ch.data() + (size_t) ch0 * 128u * 128u;
-                for (int i = 0; i < 128; ++i) {
-                    double sy = 0.0, sq = 0.0;
-                    const float * Si = S0 + (size_t) i * 128u;
-                    for (int j = 0; j < 128; ++j) {
-                        sy += (double) Si[j] * (double) y0[j];
-                        sq += (double) Si[j] * (double) q0[j];
-                    }
-                    num += (double) q0[i] * sy;
-                    den += (double) q0[i] * sq;
-                }
-                if (sc_n == 2) {
-                    const float * S1 = plan->S_ch.data() + (size_t) (ch0 + 1) * 128u * 128u;
-                    for (int i = 0; i < 128; ++i) {
-                        double sy = 0.0, sq = 0.0;
-                        const float * Si = S1 + (size_t) i * 128u;
-                        for (int j = 0; j < 128; ++j) {
-                            sy += (double) Si[j] * y1_eff[j];
-                            sq += (double) Si[j] * q1_eff[j];
-                        }
-                        num += q1_eff[i] * sy;
-                        den += q1_eff[i] * sq;
-                    }
-                }
-            } else {
-                for (int i = 0; i < 128; ++i) {
-                    num += (double) y0[i] * (double) q0[i];
-                    den += (double) q0[i] * (double) q0[i];
-                }
-                if (sc_n == 2) {
-                    for (int i = 0; i < 128; ++i) {
-                        num += y1_eff[i] * q1_eff[i];
-                        den += q1_eff[i] * q1_eff[i];
-                    }
-                }
-            }
-
-            double df = (den > 1e-18 && num > 0.0) ? (num / den) : d_old_q;
-            if (!std::isfinite(df) || df < 0.0) df = 0.0;
-            uint16_t cand_u16 = cpu_f32_to_f16((float) df);
-            if ((cand_u16 & 0x7FFFu) >= 0x7C00u) cand_u16 = (uint16_t) ((cand_u16 & 0x8000u) | 0x7BFFu);
-            const double d_cand_q = (double) ai4_fp16_to_fp32(cand_u16);
-
-            // Evaluate exact weighted objective delta J(d) - const = d*(d*den - 2*num) on FP16 scales!
-            const double obj_old  = d_old_q  * (d_old_q  * den - 2.0 * num);
-            const double obj_cand = d_cand_q * (d_cand_q * den - 2.0 * num);
-            const uint16_t chosen_u16 = (d_cand_q > 0.0 && obj_cand <= obj_old) ? cand_u16 : old_u16;
-            d_all[(size_t) r * (size_t) n_span + (size_t) sp] = chosen_u16;
-            d_row[(size_t) r] = ai4_fp16_to_fp32(chosen_u16);
-        }
-    };
+        return true;
+    }
 
     if (ggml_is_aif25_v3(type)) {
         const int span = ggml_aif25_v3_span(type);
@@ -1763,31 +2253,47 @@ static bool cpu_encode_rotated_ex(
         std::vector<uint16_t> d_all((size_t) M * (size_t) n_span, 0u);
         std::vector<float>    wh_blk((size_t) M * 128u, 0.0f);
 
+        const bool has_hess = (plan != nullptr) || (U_rot_legacy != nullptr);
         const int n_passes = std::max(1, std::min(2, opts.refine_passes));
 
+        std::vector<float> Y_span_in((size_t) M * (size_t) span);
+        std::vector<float> Y_eff_span((size_t) M * (size_t) span);
+        std::vector<float> Q_eff_span((size_t) M * (size_t) span);
+        std::vector<float> d_row((size_t) M, 0.0f);
+        std::vector<uint16_t> d_du_row((size_t) M, 0u);
+        std::vector<double> best_j_row((size_t) M, 1e300);
+        std::vector<uint16_t> best_du_row((size_t) M, 0u);
+        std::vector<float> best_q_span;
+        std::vector<uint8_t> best_w40_span;
+        if (n_passes > 1) {
+            best_q_span.assign((size_t) M * (size_t) span, 0.0f);
+            best_w40_span.assign((size_t) M * (size_t) sc_n * 40u, 0u);
+        }
+
         for (int64_t sp = 0; sp < n_span; ++sp) {
-            // Save Y[:, sp*span .. (sp+1)*span] entering this span (for clean 2-pass scale refinement!)
-            std::vector<float> Y_span_in((size_t) M * (size_t) span);
+            const int64_t sp_col0 = sp * (int64_t) span;
+            const int64_t sp_col_end = sp_col0 + (int64_t) span;
             for (int64_t r = 0; r < M; ++r) {
                 memcpy(Y_span_in.data() + (size_t) r * (size_t) span,
-                       Y.data() + (size_t) r * (size_t) K + (size_t) sp * (size_t) span,
+                       Y.data() + (size_t) r * (size_t) K + (size_t) sp_col0,
                        (size_t) span * sizeof(float));
-            }
-
-            // Initialize per-row scale d_cur from RMS of Y_span_in
-            std::vector<float> d_row((size_t) M, 0.0f);
-            for (int64_t r = 0; r < M; ++r) {
                 const float * ys = Y_span_in.data() + (size_t) r * (size_t) span;
                 double e2 = 0.0;
                 for (int i = 0; i < span; ++i) e2 += (double) ys[i] * (double) ys[i];
                 const float rrms = (float) std::sqrt(e2 / (double) span);
-                d_row[(size_t) r] = (rrms > 1e-18f && std::isfinite(rrms)) ? ((rrms * 1.05f) / CPU_IH3_RMS_Q) : 0.0f;
+                uint16_t du_init = (rrms > 1e-18f && std::isfinite(rrms))
+                    ? cpu_f32_to_f16((rrms * 1.05f) / CPU_IH3_RMS_Q) : 0u;
+                if ((du_init & 0x7FFFu) >= 0x7C00u) du_init = 0x7BFFu;
+                d_du_row[(size_t) r] = du_init;
+                d_row[(size_t) r] = ai4_fp16_to_fp32(du_init);
+                best_j_row[(size_t) r] = 1e300;
+                best_du_row[(size_t) r] = du_init;
             }
+            build_span_eff(sp, sc_n, Y_span_in.data(), has_hess ? W_rot : nullptr, Y_eff_span);
 
             for (int pass = 0; pass < n_passes; ++pass) {
-                // Restore Y[:, sp*span .. (sp+1)*span] for this span pass
                 for (int64_t r = 0; r < M; ++r) {
-                    memcpy(Y.data() + (size_t) r * (size_t) K + (size_t) sp * (size_t) span,
+                    memcpy(Y.data() + (size_t) r * (size_t) K + (size_t) sp_col0,
                            Y_span_in.data() + (size_t) r * (size_t) span,
                            (size_t) span * sizeof(float));
                 }
@@ -1815,38 +2321,89 @@ static bool cpu_encode_rotated_ex(
                         }
                     }
 
-                    // Propagate intra-span error (ch0 -> ch1 ONLY) during span passes; defer cross-span
-                    // feedback until after the span's final FP16 scale refit so future spans see exact error.
-                    if (c_in == 0 && sc_n == 2) {
-                        propagate_ldlq_128_range(ch, sp * span + 128, (sp + 1) * span, wh_blk);
+                    // Propagate intra-span error strictly WITHIN the current span during passes!
+                    if (has_hess && c_in < sc_n - 1) {
+                        propagate_ldlq_128_range(ch, wh_blk, (ch + 1) * 128, sp_col_end);
                     }
                 }
 
-                // Exact coupled Schur-weighted span scale refit (accounts for ch0 -> ch1 G01 coupling)!
-                refit_span_scale_joint(sp, sc_n, q_all, d_row, d_all, n_span);
+                // Exact conditional Schur-weighted span scale refit on Q_eff = Q(I+N), Y_eff = Y_in + WN
+                std::vector<float> Q_span_base((size_t) M * (size_t) span);
+                for (int64_t r = 0; r < M; ++r) {
+                    memcpy(Q_span_base.data() + (size_t) r * (size_t) span,
+                           q_all.data() + (size_t) r * (size_t) K + (size_t) sp_col0,
+                           (size_t) span * sizeof(float));
+                }
+                build_span_eff(sp, sc_n, Q_span_base.data(), has_hess ? q_all.data() : nullptr, Q_eff_span);
+                const float * S_span = (plan && opts.hess_scale && !plan->S_ch.empty())
+                    ? (plan->S_ch.data() + (size_t) (sp * sc_n) * 128u * 128u) : nullptr;
+
+                for (int64_t r = 0; r < M; ++r) {
+                    if (d_row[(size_t) r] <= 0.0f) {
+                        d_all[(size_t) r * (size_t) n_span + (size_t) sp] = 0u;
+                        d_du_row[(size_t) r] = 0u;
+                        best_du_row[(size_t) r] = 0u;
+                        continue;
+                    }
+                    double cur_j = 0.0;
+                    const uint16_t cand_du = ai4_v3_conditional_refit_fp16_row(
+                        Q_eff_span.data() + (size_t) r * (size_t) span,
+                        Y_eff_span.data() + (size_t) r * (size_t) span,
+                        S_span, sc_n, d_du_row[(size_t) r], &cur_j);
+
+                    if (n_passes == 1 || cur_j < best_j_row[(size_t) r]) {
+                        best_j_row[(size_t) r] = cur_j;
+                        best_du_row[(size_t) r] = cand_du;
+                        if (n_passes > 1) {
+                            memcpy(best_q_span.data() + (size_t) r * (size_t) span,
+                                   q_all.data() + (size_t) r * (size_t) K + (size_t) sp_col0,
+                                   (size_t) span * sizeof(float));
+                            const int64_t g = r >> 4;
+                            const int rr = (int) (r & 15);
+                            const uint8_t * blk = dst + (size_t) g * sb + (size_t) sp * blk_b;
+                            for (int u = 0; u < sc_n; ++u) {
+                                memcpy(best_w40_span.data() + ((size_t) r * (size_t) sc_n + (size_t) u) * 40u,
+                                       blk + 32u + (size_t) u * 640u + (size_t) rr * 40u, 40u);
+                            }
+                        }
+                    }
+                    d_du_row[(size_t) r] = cand_du;
+                    d_row[(size_t) r] = ai4_fp16_to_fp32(cand_du);
+                    d_all[(size_t) r * (size_t) n_span + (size_t) sp] = cand_du;
+                }
             }
 
-            // Write final FP16 span scales and propagate ALL chunks in this span to future spans [(sp+1)*span .. K)
-            // using the exact final FP16 scale!
+            // Finalize winning pass per row, serialize scale + packed bits, and replay ALL chunks to [sp_col_end .. K)!
             for (int64_t g = 0; g < n_slabs; ++g) {
                 uint8_t * blk = dst + (size_t) g * sb + (size_t) sp * blk_b;
                 uint16_t * dh = reinterpret_cast<uint16_t *>(blk);
                 for (int r = 0; r < 16; ++r) {
                     const int64_t row = g * 16 + r;
-                    dh[r] = d_all[(size_t) row * (size_t) n_span + (size_t) sp];
+                    const uint16_t win_du = best_du_row[(size_t) row];
+                    d_all[(size_t) row * (size_t) n_span + (size_t) sp] = win_du;
+                    d_row[(size_t) row] = ai4_fp16_to_fp32(win_du);
+                    dh[r] = win_du;
+                    if (n_passes > 1) {
+                        memcpy(q_all.data() + (size_t) row * (size_t) K + (size_t) sp_col0,
+                               best_q_span.data() + (size_t) row * (size_t) span,
+                               (size_t) span * sizeof(float));
+                        for (int u = 0; u < sc_n; ++u) {
+                            memcpy(blk + 32u + (size_t) u * 640u + (size_t) r * 40u,
+                                   best_w40_span.data() + ((size_t) row * (size_t) sc_n + (size_t) u) * 40u, 40u);
+                        }
+                    }
                 }
             }
-            const int64_t next_span_col = (sp + 1) * span;
-            if (next_span_col < K) {
-                for (int c_in = 0; c_in < sc_n; ++c_in) {
-                    const int64_t ch = sp * sc_n + c_in;
-                    for (int64_t r = 0; r < M; ++r) {
-                        const float df = ai4_fp16_to_fp32(d_all[(size_t) r * (size_t) n_span + (size_t) sp]);
-                        const float * qc = q_all.data() + (size_t) r * (size_t) K + (size_t) ch * 128u;
-                        float * wh = wh_blk.data() + (size_t) r * 128u;
-                        for (int i = 0; i < 128; ++i) wh[i] = df * qc[i];
+            if (has_hess && sp_col_end < K) {
+                for (int u = 0; u < sc_n; ++u) {
+                    const int64_t ch_u = sp * sc_n + u;
+                    for (int64_t row = 0; row < M; ++row) {
+                        const float df = d_row[(size_t) row];
+                        const float * qu = q_all.data() + (size_t) row * (size_t) K + (size_t) ch_u * 128u;
+                        float * wh = wh_blk.data() + (size_t) row * 128u;
+                        for (int i = 0; i < 128; ++i) wh[i] = df * qu[i];
                     }
-                    propagate_ldlq_128_range(ch, next_span_col, K, wh_blk);
+                    propagate_ldlq_128_range(ch_u, wh_blk, sp_col_end, K);
                 }
             }
         }
@@ -1864,28 +2421,47 @@ static bool cpu_encode_rotated_ex(
         std::vector<uint16_t> d_all((size_t) M * (size_t) n_span, 0u);
         std::vector<float>    wh_blk((size_t) M * 128u, 0.0f);
 
+        const bool has_hess = (plan != nullptr) || (U_rot_legacy != nullptr);
         const int n_passes = std::max(1, std::min(2, opts.refine_passes));
 
+        std::vector<float> Y_span_in((size_t) M * (size_t) span);
+        std::vector<float> Y_eff_span((size_t) M * (size_t) span);
+        std::vector<float> Q_eff_span((size_t) M * (size_t) span);
+        std::vector<float> d_row((size_t) M, 0.0f);
+        std::vector<uint16_t> d_du_row((size_t) M, 0u);
+        std::vector<double> best_j_row((size_t) M, 1e300);
+        std::vector<uint16_t> best_du_row((size_t) M, 0u);
+        std::vector<float> best_q_span;
+        std::vector<uint8_t> best_w56_span;
+        if (n_passes > 1) {
+            best_q_span.assign((size_t) M * (size_t) span, 0.0f);
+            best_w56_span.assign((size_t) M * (size_t) sc_n * 56u, 0u);
+        }
+
         for (int64_t sp = 0; sp < n_span; ++sp) {
-            std::vector<float> Y_span_in((size_t) M * (size_t) span);
+            const int64_t sp_col0 = sp * (int64_t) span;
+            const int64_t sp_col_end = sp_col0 + (int64_t) span;
             for (int64_t r = 0; r < M; ++r) {
                 memcpy(Y_span_in.data() + (size_t) r * (size_t) span,
-                       Y.data() + (size_t) r * (size_t) K + (size_t) sp * (size_t) span,
+                       Y.data() + (size_t) r * (size_t) K + (size_t) sp_col0,
                        (size_t) span * sizeof(float));
-            }
-
-            std::vector<float> d_row((size_t) M, 0.0f);
-            for (int64_t r = 0; r < M; ++r) {
                 const float * ys = Y_span_in.data() + (size_t) r * (size_t) span;
                 double e2 = 0.0;
                 for (int i = 0; i < span; ++i) e2 += (double) ys[i] * (double) ys[i];
                 const float rrms = (float) std::sqrt(e2 / (double) span);
-                d_row[(size_t) r] = (rrms > 1e-18f && std::isfinite(rrms)) ? ((rrms * 1.05f) / CPU_IH4_RMS_Q) : 0.0f;
+                uint16_t du_init = (rrms > 1e-18f && std::isfinite(rrms))
+                    ? cpu_f32_to_f16((rrms * 1.05f) / CPU_IH4_RMS_Q) : 0u;
+                if ((du_init & 0x7FFFu) >= 0x7C00u) du_init = 0x7BFFu;
+                d_du_row[(size_t) r] = du_init;
+                d_row[(size_t) r] = ai4_fp16_to_fp32(du_init);
+                best_j_row[(size_t) r] = 1e300;
+                best_du_row[(size_t) r] = du_init;
             }
+            build_span_eff(sp, sc_n, Y_span_in.data(), has_hess ? W_rot : nullptr, Y_eff_span);
 
             for (int pass = 0; pass < n_passes; ++pass) {
                 for (int64_t r = 0; r < M; ++r) {
-                    memcpy(Y.data() + (size_t) r * (size_t) K + (size_t) sp * (size_t) span,
+                    memcpy(Y.data() + (size_t) r * (size_t) K + (size_t) sp_col0,
                            Y_span_in.data() + (size_t) r * (size_t) span,
                            (size_t) span * sizeof(float));
                 }
@@ -1913,38 +2489,86 @@ static bool cpu_encode_rotated_ex(
                         }
                     }
 
-                    // Propagate intra-span error (ch0 -> ch1 ONLY) during span passes; defer cross-span
-                    // feedback until after the span's final FP16 scale refit so future spans see exact error.
-                    if (c_in == 0 && sc_n == 2) {
-                        propagate_ldlq_128_range(ch, sp * span + 128, (sp + 1) * span, wh_blk);
+                    if (has_hess && c_in < sc_n - 1) {
+                        propagate_ldlq_128_range(ch, wh_blk, (ch + 1) * 128, sp_col_end);
                     }
                 }
 
-                // Exact coupled Schur-weighted span scale refit (accounts for ch0 -> ch1 G01 coupling)!
-                refit_span_scale_joint(sp, sc_n, q_all, d_row, d_all, n_span);
+                std::vector<float> Q_span_base((size_t) M * (size_t) span);
+                for (int64_t r = 0; r < M; ++r) {
+                    memcpy(Q_span_base.data() + (size_t) r * (size_t) span,
+                           q_all.data() + (size_t) r * (size_t) K + (size_t) sp_col0,
+                           (size_t) span * sizeof(float));
+                }
+                build_span_eff(sp, sc_n, Q_span_base.data(), has_hess ? q_all.data() : nullptr, Q_eff_span);
+                const float * S_span = (plan && opts.hess_scale && !plan->S_ch.empty())
+                    ? (plan->S_ch.data() + (size_t) (sp * sc_n) * 128u * 128u) : nullptr;
+
+                for (int64_t r = 0; r < M; ++r) {
+                    if (d_row[(size_t) r] <= 0.0f) {
+                        d_all[(size_t) r * (size_t) n_span + (size_t) sp] = 0u;
+                        d_du_row[(size_t) r] = 0u;
+                        best_du_row[(size_t) r] = 0u;
+                        continue;
+                    }
+                    double cur_j = 0.0;
+                    const uint16_t cand_du = ai4_v3_conditional_refit_fp16_row(
+                        Q_eff_span.data() + (size_t) r * (size_t) span,
+                        Y_eff_span.data() + (size_t) r * (size_t) span,
+                        S_span, sc_n, d_du_row[(size_t) r], &cur_j);
+
+                    if (n_passes == 1 || cur_j < best_j_row[(size_t) r]) {
+                        best_j_row[(size_t) r] = cur_j;
+                        best_du_row[(size_t) r] = cand_du;
+                        if (n_passes > 1) {
+                            memcpy(best_q_span.data() + (size_t) r * (size_t) span,
+                                   q_all.data() + (size_t) r * (size_t) K + (size_t) sp_col0,
+                                   (size_t) span * sizeof(float));
+                            const int64_t g = r >> 4;
+                            const int rr = (int) (r & 15);
+                            const uint8_t * blk = dst + (size_t) g * sb + (size_t) sp * blk_b;
+                            for (int u = 0; u < sc_n; ++u) {
+                                memcpy(best_w56_span.data() + ((size_t) r * (size_t) sc_n + (size_t) u) * 56u,
+                                       blk + 32u + (size_t) u * 896u + (size_t) rr * 56u, 56u);
+                            }
+                        }
+                    }
+                    d_du_row[(size_t) r] = cand_du;
+                    d_row[(size_t) r] = ai4_fp16_to_fp32(cand_du);
+                    d_all[(size_t) r * (size_t) n_span + (size_t) sp] = cand_du;
+                }
             }
 
-            // Write final FP16 span scales and propagate ALL chunks in this span to future spans [(sp+1)*span .. K)
-            // using the exact final FP16 scale!
             for (int64_t g = 0; g < n_slabs; ++g) {
                 uint8_t * blk = dst + (size_t) g * sb + (size_t) sp * blk_b;
                 uint16_t * dh = reinterpret_cast<uint16_t *>(blk);
                 for (int r = 0; r < 16; ++r) {
                     const int64_t row = g * 16 + r;
-                    dh[r] = d_all[(size_t) row * (size_t) n_span + (size_t) sp];
+                    const uint16_t win_du = best_du_row[(size_t) row];
+                    d_all[(size_t) row * (size_t) n_span + (size_t) sp] = win_du;
+                    d_row[(size_t) row] = ai4_fp16_to_fp32(win_du);
+                    dh[r] = win_du;
+                    if (n_passes > 1) {
+                        memcpy(q_all.data() + (size_t) row * (size_t) K + (size_t) sp_col0,
+                               best_q_span.data() + (size_t) row * (size_t) span,
+                               (size_t) span * sizeof(float));
+                        for (int u = 0; u < sc_n; ++u) {
+                            memcpy(blk + 32u + (size_t) u * 896u + (size_t) r * 56u,
+                                   best_w56_span.data() + ((size_t) row * (size_t) sc_n + (size_t) u) * 56u, 56u);
+                        }
+                    }
                 }
             }
-            const int64_t next_span_col = (sp + 1) * span;
-            if (next_span_col < K) {
-                for (int c_in = 0; c_in < sc_n; ++c_in) {
-                    const int64_t ch = sp * sc_n + c_in;
-                    for (int64_t r = 0; r < M; ++r) {
-                        const float df = ai4_fp16_to_fp32(d_all[(size_t) r * (size_t) n_span + (size_t) sp]);
-                        const float * qc = q_all.data() + (size_t) r * (size_t) K + (size_t) ch * 128u;
-                        float * wh = wh_blk.data() + (size_t) r * 128u;
-                        for (int i = 0; i < 128; ++i) wh[i] = df * qc[i];
+            if (has_hess && sp_col_end < K) {
+                for (int u = 0; u < sc_n; ++u) {
+                    const int64_t ch_u = sp * sc_n + u;
+                    for (int64_t row = 0; row < M; ++row) {
+                        const float df = d_row[(size_t) row];
+                        const float * qu = q_all.data() + (size_t) row * (size_t) K + (size_t) ch_u * 128u;
+                        float * wh = wh_blk.data() + (size_t) row * 128u;
+                        for (int i = 0; i < 128; ++i) wh[i] = df * qu[i];
                     }
-                    propagate_ldlq_128_range(ch, next_span_col, K, wh_blk);
+                    propagate_ldlq_128_range(ch_u, wh_blk, sp_col_end, K);
                 }
             }
         }
@@ -1972,33 +2596,196 @@ static bool cpu_encode_rotated_ex(
             lv_u8[s] = (uint8_t) (aik_level_c(s, C_mul) + 128);
         }
 
-        std::vector<float> cur((size_t) G), nxt((size_t) G);
-        std::vector<uint8_t> arg(128u * (size_t) G);
+        struct AitkTileScratch {
+            std::vector<float> cur, nxt, adj_prev;
+            std::vector<uint64_t> qp_cur, qp_nxt;
+            std::vector<uint8_t> arg;
+            void init(int G_sz) {
+                cur.resize((size_t) G_sz);
+                nxt.resize((size_t) G_sz);
+                adj_prev.resize((size_t) G_sz);
+                qp_cur.assign((size_t) G_sz, 0u);
+                qp_nxt.assign((size_t) G_sz, 0u);
+                arg.resize(128u * (size_t) G_sz);
+            }
+        };
+        const int hw_t = std::max(1, (int) std::thread::hardware_concurrency());
+        const int enc_threads = (opts.n_threads > 0) ? std::min(opts.n_threads, hw_t) : std::min(8, hw_t);
+        std::vector<AitkTileScratch> tile_scr((size_t) std::max(1, enc_threads));
+        for (auto & ts : tile_scr) ts.init(G);
 
-        // Exact ROLL=64 2-pass circular pinned Viterbi for one 16x8 tile (128 weights, matches GPU bit-for-bit!)
-        auto encode_tile128 = [&](const float tgt128[128], const float d16[16], float q128_out[128], uint32_t wd_out[20]) {
+        const float * row_w = (opts.row_w && opts.row_w_len >= M) ? opts.row_w : nullptr;
+
+        // Exact ROLL=64 2-pass circular pinned Viterbi for one 16x8 tile (with optional Per-Survivor Processing!)
+        auto encode_tile128 = [&](AitkTileScratch & ws,
+                                  const float tgt128[128], const float d16[16],
+                                  const float * u_tile8, const float * wd_tile8, const float * rw16,
+                                  float q128_out[128], uint32_t wd_out[20]) {
             const float INF = 1e30f;
+            bool do_psp = false;
+            if (u_tile8) {
+                for (int k = 0; k < 8 && !do_psp; ++k) {
+                    for (int c = k + 1; c < 8; ++c) {
+                        if (std::fabs(u_tile8[k * 8 + c]) > 0.05f) { do_psp = true; break; }
+                    }
+                }
+            }
+            auto & cur = ws.cur;
+            auto & nxt = ws.nxt;
+            auto & adj_prev = ws.adj_prev;
+            auto & qp_cur = ws.qp_cur;
+            auto & qp_nxt = ws.qp_nxt;
+            auto & arg = ws.arg;
+            float lv_val_row[16][256];
+            for (int rr = 0; rr < 16; ++rr) {
+                const float dr = d16[rr];
+                for (int lv = 0; lv < 256; ++lv) lv_val_row[rr][lv] = dr * (float) (lv - 128);
+            }
             auto run_step = [&](int n, uint8_t * arg_row) {
                 const int r = n >> 3;
-                const float dr = d16[r];
+                const int c = n & 7;
                 const float tv = tgt128[n];
-                float em[256];
-                for (int lv = 0; lv < 256; ++lv) {
-                    const float diff = dr * (float) (lv - 128) - tv;
-                    em[lv] = diff * diff;
-                }
-                for (int gn = 0; gn < G; ++gn) {
-                    float best = INF;
-                    uint8_t b_hi = 0;
-                    for (int hi = 0; hi < n_trans; ++hi) {
-                        const uint32_t s = ((uint32_t) hi << (16 - kbits)) | (uint32_t) gn;
-                        const float c = cur[s >> kbits] + em[lv_u8[s]];
-                        if (c < best) { best = c; b_hi = (uint8_t) hi; }
+                const float wc = (wd_tile8 ? wd_tile8[c] : 1.0f) * (rw16 ? rw16[r] : 1.0f);
+                const float * lv_val = lv_val_row[r];
+                if (!do_psp || c == 0) {
+                    float em[256];
+                    for (int lv = 0; lv < 256; ++lv) {
+                        const float diff = lv_val[lv] - tv;
+                        em[lv] = wc * (diff * diff);
                     }
-                    nxt[(size_t) gn] = best;
-                    if (arg_row) arg_row[(size_t) gn] = b_hi;
+                    for (int gn = 0; gn < G; ++gn) {
+                        float best = INF;
+                        uint8_t b_hi = 0;
+                        uint8_t b_lv = 0;
+                        for (int hi = 0; hi < n_trans; ++hi) {
+                            const uint32_t s = ((uint32_t) hi << (16 - kbits)) | (uint32_t) gn;
+                            const uint8_t lv = lv_u8[s];
+                            const float cost = cur[s >> kbits] + em[lv];
+                            if (cost < best) { best = cost; b_hi = (uint8_t) hi; b_lv = lv; }
+                        }
+                        nxt[(size_t) gn] = best;
+                        if (arg_row) arg_row[(size_t) gn] = b_hi;
+                        if (do_psp) qp_nxt[(size_t) gn] = (uint64_t) b_lv;
+                    }
+                } else {
+                    const int row_base = r * 8;
+                    float lv_diff[7][256];
+                    float uc[7];
+                    for (int k = 0; k < c; ++k) {
+                        const float tk = tgt128[row_base + k];
+                        uc[k] = u_tile8[k * 8 + c];
+                        for (int lv = 0; lv < 256; ++lv) {
+                            lv_diff[k][lv] = tk - lv_val[lv];
+                        }
+                    }
+                    const uint64_t * qp_p = qp_cur.data();
+                    float * adj_p = adj_prev.data();
+                    switch (c) {
+                        case 1:
+                            for (int p = 0; p < G; ++p) {
+                                const uint64_t qp = qp_p[p];
+                                adj_p[p] = std::fma(lv_diff[0][qp & 0xFFu], uc[0], tv);
+                            }
+                            break;
+                        case 2:
+                            for (int p = 0; p < G; ++p) {
+                                const uint64_t qp = qp_p[p];
+                                float acc = std::fma(lv_diff[0][qp & 0xFFu], uc[0], tv);
+                                adj_p[p] = std::fma(lv_diff[1][(qp >> 8) & 0xFFu], uc[1], acc);
+                            }
+                            break;
+                        case 3:
+                            for (int p = 0; p < G; ++p) {
+                                const uint64_t qp = qp_p[p];
+                                float acc = std::fma(lv_diff[0][qp & 0xFFu], uc[0], tv);
+                                acc = std::fma(lv_diff[1][(qp >> 8) & 0xFFu], uc[1], acc);
+                                adj_p[p] = std::fma(lv_diff[2][(qp >> 16) & 0xFFu], uc[2], acc);
+                            }
+                            break;
+                        case 4:
+                            for (int p = 0; p < G; ++p) {
+                                const uint64_t qp = qp_p[p];
+                                float acc = std::fma(lv_diff[0][qp & 0xFFu], uc[0], tv);
+                                acc = std::fma(lv_diff[1][(qp >> 8) & 0xFFu], uc[1], acc);
+                                acc = std::fma(lv_diff[2][(qp >> 16) & 0xFFu], uc[2], acc);
+                                adj_p[p] = std::fma(lv_diff[3][(qp >> 24) & 0xFFu], uc[3], acc);
+                            }
+                            break;
+                        case 5:
+                            for (int p = 0; p < G; ++p) {
+                                const uint64_t qp = qp_p[p];
+                                float acc = std::fma(lv_diff[0][qp & 0xFFu], uc[0], tv);
+                                acc = std::fma(lv_diff[1][(qp >> 8) & 0xFFu], uc[1], acc);
+                                acc = std::fma(lv_diff[2][(qp >> 16) & 0xFFu], uc[2], acc);
+                                acc = std::fma(lv_diff[3][(qp >> 24) & 0xFFu], uc[3], acc);
+                                adj_p[p] = std::fma(lv_diff[4][(qp >> 32) & 0xFFu], uc[4], acc);
+                            }
+                            break;
+                        case 6:
+                            for (int p = 0; p < G; ++p) {
+                                const uint64_t qp = qp_p[p];
+                                float acc = std::fma(lv_diff[0][qp & 0xFFu], uc[0], tv);
+                                acc = std::fma(lv_diff[1][(qp >> 8) & 0xFFu], uc[1], acc);
+                                acc = std::fma(lv_diff[2][(qp >> 16) & 0xFFu], uc[2], acc);
+                                acc = std::fma(lv_diff[3][(qp >> 24) & 0xFFu], uc[3], acc);
+                                acc = std::fma(lv_diff[4][(qp >> 32) & 0xFFu], uc[4], acc);
+                                adj_p[p] = std::fma(lv_diff[5][(qp >> 40) & 0xFFu], uc[5], acc);
+                            }
+                            break;
+                        default:
+                            for (int p = 0; p < G; ++p) {
+                                const uint64_t qp = qp_p[p];
+                                float acc = std::fma(lv_diff[0][qp & 0xFFu], uc[0], tv);
+                                acc = std::fma(lv_diff[1][(qp >> 8) & 0xFFu], uc[1], acc);
+                                acc = std::fma(lv_diff[2][(qp >> 16) & 0xFFu], uc[2], acc);
+                                acc = std::fma(lv_diff[3][(qp >> 24) & 0xFFu], uc[3], acc);
+                                acc = std::fma(lv_diff[4][(qp >> 32) & 0xFFu], uc[4], acc);
+                                acc = std::fma(lv_diff[5][(qp >> 40) & 0xFFu], uc[5], acc);
+                                adj_p[p] = std::fma(lv_diff[6][(qp >> 48) & 0xFFu], uc[6], acc);
+                            }
+                            break;
+                    }
+                    const float * cur_p = cur.data();
+                    float * nxt_p = nxt.data();
+                    if (c < 7) {
+                        const int sh = 8 * c;
+                        uint64_t * qpn_p = qp_nxt.data();
+                        for (int gn = 0; gn < G; ++gn) {
+                            float best = INF;
+                            uint8_t b_hi = 0;
+                            uint32_t b_pg = (uint32_t) gn >> kbits;
+                            uint8_t b_lv = 0;
+                            for (int hi = 0; hi < n_trans; ++hi) {
+                                const uint32_t s = ((uint32_t) hi << (16 - kbits)) | (uint32_t) gn;
+                                const uint32_t pg = s >> kbits;
+                                const uint8_t lv = lv_u8[s];
+                                const float diff = lv_val[lv] - adj_p[pg];
+                                const float cost = cur_p[pg] + wc * (diff * diff);
+                                if (cost < best) { best = cost; b_hi = (uint8_t) hi; b_pg = pg; b_lv = lv; }
+                            }
+                            nxt_p[gn] = best;
+                            if (arg_row) arg_row[(size_t) gn] = b_hi;
+                            qpn_p[gn] = qp_p[b_pg] | ((uint64_t) b_lv << sh);
+                        }
+                    } else {
+                        for (int gn = 0; gn < G; ++gn) {
+                            float best = INF;
+                            uint8_t b_hi = 0;
+                            for (int hi = 0; hi < n_trans; ++hi) {
+                                const uint32_t s = ((uint32_t) hi << (16 - kbits)) | (uint32_t) gn;
+                                const uint32_t pg = s >> kbits;
+                                const uint8_t lv = lv_u8[s];
+                                const float diff = lv_val[lv] - adj_p[pg];
+                                const float cost = cur_p[pg] + wc * (diff * diff);
+                                if (cost < best) { best = cost; b_hi = (uint8_t) hi; }
+                            }
+                            nxt_p[gn] = best;
+                            if (arg_row) arg_row[(size_t) gn] = b_hi;
+                        }
+                    }
                 }
                 cur.swap(nxt);
+                if (do_psp && c < 7) qp_cur.swap(qp_nxt);
                 // Deterministic rebase every 16 steps (identical on CPU & GPU!)
                 if ((n & 15) == 15) {
                     const float ref = cur[0];
@@ -2058,14 +2845,16 @@ static bool cpu_encode_rotated_ex(
         auto encode_chunk_slabs = [&](const float * src_mat, int64_t src_stride, int64_t src_col0,
                                       const std::vector<float> & d_row,
                                       const float * G_sub8_ch,
+                                      const float * U_tile8_ch,
+                                      const float * D_tile8_ch,
                                       std::vector<float> & q_out, std::vector<uint32_t> & wd_out) {
             q_out.assign((size_t) M * 128u, 0.0f);
             wd_out.assign((size_t) n_slabs * 16u * (size_t) tw, 0u);
-            for (int64_t g = 0; g < n_slabs; ++g) {
-                float d16[16];
-                for (int r = 0; r < 16; ++r) d16[r] = d_row[(size_t) (g * 16 + r)];
-                if (G_sub8_ch) {
-                    // Intra-128 8-column tile-to-tile LDLQ (exact FMTFREEZE 16x8 tile granularity, 0 broken tiles!)
+            if (G_sub8_ch) {
+                auto run_slab = [&](int64_t g, int tid) {
+                    AitkTileScratch & ws = tile_scr[(size_t) tid];
+                    float d16[16];
+                    for (int r = 0; r < 16; ++r) d16[r] = d_row[(size_t) (g * 16 + r)];
                     float y_work[16 * 128];
                     float w_orig[16 * 128];
                     for (int r = 0; r < 16; ++r) {
@@ -2079,8 +2868,11 @@ static bool cpu_encode_rotated_ex(
                             const int r = n >> 3, c = ct * 8 + (n & 7);
                             tgt128[n] = y_work[r * 128 + c];
                         }
+                        const float * ut8 = U_tile8_ch ? (U_tile8_ch + (size_t) ct * 64u) : nullptr;
+                        const float * wt8 = D_tile8_ch ? (D_tile8_ch + (size_t) ct * 8u) : nullptr;
+                        const float * rw16 = row_w ? (row_w + (size_t) g * 16u) : nullptr;
                         uint32_t wtmp[20];
-                        encode_tile128(tgt128, d16, q128, wtmp);
+                        encode_tile128(ws, tgt128, d16, ut8, wt8, rw16, q128, wtmp);
                         memcpy(wd_out.data() + ((size_t) g * 16u + (size_t) ct) * (size_t) tw, wtmp, (size_t) tw * sizeof(uint32_t));
                         for (int n = 0; n < 128; ++n) {
                             const int r = n >> 3, c = ct * 8 + (n & 7);
@@ -2105,60 +2897,56 @@ static bool cpu_encode_rotated_ex(
                             }
                         }
                     }
+                };
+                const int use_t = (enc_threads > 1 && n_slabs > 1) ? std::min<int>(enc_threads, (int) n_slabs) : 1;
+                if (use_t <= 1) {
+                    for (int64_t g = 0; g < n_slabs; ++g) run_slab(g, 0);
                 } else {
-                    for (int ct = 0; ct < 16; ++ct) {
-                        float tgt128[128], q128[128];
-                        for (int n = 0; n < 128; ++n) {
-                            const int r = n >> 3, c = ct * 8 + (n & 7);
-                            tgt128[n] = src_mat[(size_t) (g * 16 + r) * (size_t) src_stride + (size_t) (src_col0 + c)];
-                        }
-                        uint32_t wtmp[20];
-                        encode_tile128(tgt128, d16, q128, wtmp);
-                        memcpy(wd_out.data() + ((size_t) g * 16u + (size_t) ct) * (size_t) tw, wtmp, (size_t) tw * sizeof(uint32_t));
-                        for (int n = 0; n < 128; ++n) {
-                            const int r = n >> 3, c = ct * 8 + (n & 7);
-                            q_out[(size_t) (g * 16 + r) * 128u + (size_t) c] = q128[n];
-                        }
+                    std::vector<std::thread> pool;
+                    pool.reserve((size_t) use_t);
+                    for (int tid = 0; tid < use_t; ++tid) {
+                        pool.emplace_back([&, tid]() {
+                            for (int64_t g = tid; g < n_slabs; g += use_t) run_slab(g, tid);
+                        });
                     }
-                }
-            }
-        };
-
-        auto propagate_ldlq_128_range = [&](int64_t ch, const std::vector<float> & wh_cur, int64_t dst_col0, int64_t dst_col_end) {
-            const int64_t col0 = ch * 128;
-            const int64_t col_next = col0 + 128;
-            const int64_t dst_start = std::max(col_next, dst_col0);
-            const int64_t dst_lim = std::min(K, dst_col_end);
-            if (dst_start >= dst_lim) return;
-            if (plan && plan->is_diag_only) {
-                if (plan->rb == 256 && (ch & 1) == 0 && col_next >= dst_start && col_next + 128 <= dst_lim) {
-                    const float * G01 = plan->G01_diag.data() + (size_t) (ch / 2) * 128u * 128u;
-                    for (int64_t r = 0; r < M; ++r) {
-                        const float * wr = W_rot + (size_t) r * (size_t) K + (size_t) col0;
-                        const float * wh = wh_cur.data() + (size_t) r * 128u;
-                        float * yr = Y.data() + (size_t) r * (size_t) K + (size_t) col_next;
-                        for (int b = 0; b < 128; ++b) {
-                            const float err = wr[b] - wh[b];
-                            const float * gb = G01 + (size_t) b * 128u;
-                            for (int c = 0; c < 128; ++c) yr[c] += err * gb[c];
-                        }
-                    }
+                    for (auto & th : pool) th.join();
                 }
             } else {
-                const float * U = (plan && !plan->U_rot.empty()) ? plan->U_rot.data() : U_rot_legacy;
-                if (U) {
-                    const int64_t rem = dst_lim - dst_start;
-                    for (int64_t r = 0; r < M; ++r) {
-                        const float * wr = W_rot + (size_t) r * (size_t) K + (size_t) col0;
-                        const float * wh = wh_cur.data() + (size_t) r * 128u;
-                        float * yr = Y.data() + (size_t) r * (size_t) K + (size_t) dst_start;
-                        for (int b = 0; b < 128; ++b) {
-                            const float err = wr[b] - wh[b];
-                            if (err == 0.0f) continue;
-                            const float * ub = U + (size_t) (col0 + b) * (size_t) K + (size_t) dst_start;
-                            for (int64_t c = 0; c < rem; ++c) yr[c] += err * ub[c];
-                        }
+                const int64_t total_tiles = n_slabs * 16;
+                auto run_tile = [&](int64_t tile_idx, int tid) {
+                    AitkTileScratch & ws = tile_scr[(size_t) tid];
+                    const int64_t g  = tile_idx >> 4;
+                    const int     ct = (int) (tile_idx & 15);
+                    float d16[16];
+                    for (int r = 0; r < 16; ++r) d16[r] = d_row[(size_t) (g * 16 + r)];
+                    float tgt128[128], q128[128];
+                    for (int n = 0; n < 128; ++n) {
+                        const int r = n >> 3, c = ct * 8 + (n & 7);
+                        tgt128[n] = src_mat[(size_t) (g * 16 + r) * (size_t) src_stride + (size_t) (src_col0 + c)];
                     }
+                    const float * ut8 = U_tile8_ch ? (U_tile8_ch + (size_t) ct * 64u) : nullptr;
+                    const float * wt8 = D_tile8_ch ? (D_tile8_ch + (size_t) ct * 8u) : nullptr;
+                    const float * rw16 = row_w ? (row_w + (size_t) g * 16u) : nullptr;
+                    uint32_t wtmp[20];
+                    encode_tile128(ws, tgt128, d16, ut8, wt8, rw16, q128, wtmp);
+                    memcpy(wd_out.data() + (size_t) tile_idx * (size_t) tw, wtmp, (size_t) tw * sizeof(uint32_t));
+                    for (int n = 0; n < 128; ++n) {
+                        const int r = n >> 3, c = ct * 8 + (n & 7);
+                        q_out[(size_t) (g * 16 + r) * 128u + (size_t) c] = q128[n];
+                    }
+                };
+                const int use_t = (enc_threads > 1 && total_tiles >= 4) ? std::min<int>(enc_threads, (int) total_tiles) : 1;
+                if (use_t <= 1) {
+                    for (int64_t t = 0; t < total_tiles; ++t) run_tile(t, 0);
+                } else {
+                    std::vector<std::thread> pool;
+                    pool.reserve((size_t) use_t);
+                    for (int tid = 0; tid < use_t; ++tid) {
+                        pool.emplace_back([&, tid]() {
+                            for (int64_t t = tid; t < total_tiles; t += use_t) run_tile(t, tid);
+                        });
+                    }
+                    for (auto & th : pool) th.join();
                 }
             }
         };
@@ -2166,14 +2954,27 @@ static bool cpu_encode_rotated_ex(
         std::vector<float> q_all((size_t) M * (size_t) K, 0.0f);
         std::vector<uint16_t> d_all((size_t) M * (size_t) n_span, 0u);
         std::vector<float> d_row((size_t) M, 0.0f);
+        std::vector<uint16_t> d_du_row((size_t) M, 0u);
         std::vector<float> wh_blk((size_t) M * 128u, 0.0f);
         std::vector<float> Y_span_save((size_t) M * (size_t) span, 0.0f);
+        std::vector<float> Y_eff_span((size_t) M * (size_t) span, 0.0f);
+        std::vector<float> Q_eff_span((size_t) M * (size_t) span, 0.0f);
+        std::vector<double> best_j_slab((size_t) n_slabs, 1e300);
+        std::vector<uint16_t> cand_du_row((size_t) M, 0u);
+        std::vector<double> cur_j_row((size_t) M, 0.0);
+        std::vector<uint16_t> best_du_row((size_t) M, 0u);
+        std::vector<float> best_q_span;
+        std::vector<uint32_t> best_wd_span;
         std::vector<float> q_best, q_cand;
         std::vector<uint32_t> wd_best, wd_cand;
 
         const bool has_hess = (plan != nullptr) || (U_rot_legacy != nullptr);
         const bool use_blk8 = ai4_v3_plan_prefers_aitk_blk8(plan, opts);
         const int n_passes = std::max(1, std::min(2, opts.refine_passes));
+        if (n_passes > 1) {
+            best_q_span.assign((size_t) M * (size_t) span, 0.0f);
+            best_wd_span.assign((size_t) n_slabs * (size_t) units * 16u * (size_t) tw, 0u);
+        }
 
         for (int64_t sp = 0; sp < n_span; ++sp) {
             const int64_t sp_col0 = sp * span;
@@ -2189,9 +2990,14 @@ static bool cpu_encode_rotated_ex(
                 }
                 const float rms = (float) std::sqrt(s2 / (double) span);
                 const float smul_init = (kbits == 5) ? 1.12f : 1.0f;
-                const uint16_t du = (rms > 1e-12f) ? cpu_f32_to_f16((rms * smul_init) / rms_1mad) : 0u;
+                uint16_t du = (rms > 1e-12f) ? cpu_f32_to_f16((rms * smul_init) / rms_1mad) : 0u;
+                if ((du & 0x7FFFu) >= 0x7C00u) du = 0x7BFFu;
+                d_du_row[(size_t) r] = du;
                 d_row[(size_t) r] = ai4_fp16_to_fp32(du);
+                best_du_row[(size_t) r] = du;
             }
+            std::fill(best_j_slab.begin(), best_j_slab.end(), 1e300);
+            build_span_eff(sp, units, Y_span_save.data(), has_hess ? W_rot : nullptr, Y_eff_span);
 
             for (int pass = 0; pass < n_passes; ++pass) {
                 if (pass > 0) {
@@ -2205,7 +3011,18 @@ static bool cpu_encode_rotated_ex(
                 for (int c_in = 0; c_in < units; ++c_in) {
                     const int64_t ch = sp * units + c_in;
                     const float * G_sub8_ch = use_blk8 ? (plan->G_sub8.data() + (size_t) ch * 128u * 128u) : nullptr;
-                    encode_chunk_slabs(Y.data(), K, ch * 128, d_row, G_sub8_ch, q_best, wd_best);
+                    const bool use_dw_ch = opts.use_ldlq && plan &&
+                        (use_blk8 ? !plan->D_tile8_blk8.empty() : !plan->D_tile8.empty());
+                    const bool use_psp_ch = opts.use_psp && opts.use_ldlq && plan &&
+                        (use_blk8 ? (!plan->U_tile8_blk8.empty() && !plan->D_tile8_blk8.empty())
+                                  : (!plan->U_tile8.empty() && !plan->D_tile8.empty()));
+                    const float * U_t8_ch = use_psp_ch
+                        ? ((use_blk8 ? plan->U_tile8_blk8.data() : plan->U_tile8.data()) + (size_t) ch * 16u * 64u)
+                        : nullptr;
+                    const float * D_t8_ch = use_dw_ch
+                        ? ((use_blk8 ? plan->D_tile8_blk8.data() : plan->D_tile8.data()) + (size_t) ch * 16u * 8u)
+                        : nullptr;
+                    encode_chunk_slabs(Y.data(), K, ch * 128, d_row, G_sub8_ch, U_t8_ch, D_t8_ch, q_best, wd_best);
 
                     // Optional intra-128 MM-Viterbi proximal polish on exact S_ch (only when blk8 is NOT active)
                     if (!use_blk8 && plan && !plan->S_ch.empty() && opts.mm_iters > 0 &&
@@ -2241,28 +3058,32 @@ static bool cpu_encode_rotated_ex(
                                 float * zr = Z.data() + (size_t) r * 128u;
                                 for (int i = 0; i < 128; ++i) zr[i] = dr * qb[i] - eta * gr[i];
                             }
-                            encode_chunk_slabs(Z.data(), 128, 0, d_row, nullptr, q_cand, wd_cand);
+                            encode_chunk_slabs(Z.data(), 128, 0, d_row, nullptr, nullptr, nullptr, q_cand, wd_cand);
                             // Accept per 16-row slab strictly if quadratic Schur error decreases!
                             for (int64_t g = 0; g < n_slabs; ++g) {
                                 double loss_b = 0.0, loss_c = 0.0;
                                 for (int rr = 0; rr < 16; ++rr) {
                                     const int64_t r = g * 16 + rr;
+                                    const double rw = row_w ? (double) row_w[(size_t) r] : 1.0;
                                     const float dr = d_row[(size_t) r];
                                     const float * yr = Y.data() + (size_t) r * (size_t) K + (size_t) ch * 128u;
                                     const float * er = E_best.data() + (size_t) r * 128u;
                                     const float * gr = G_best.data() + (size_t) r * 128u;
                                     const float * qc = q_cand.data() + (size_t) r * 128u;
                                     float ec[128];
+                                    double rb = 0.0, rc = 0.0;
                                     for (int i = 0; i < 128; ++i) {
-                                        loss_b += (double) er[i] * (double) gr[i];
+                                        rb += (double) er[i] * (double) gr[i];
                                         ec[i] = dr * qc[i] - yr[i];
                                     }
                                     for (int i = 0; i < 128; ++i) {
                                         double s = 0.0;
                                         const float * Si = S128 + (size_t) i * 128u;
                                         for (int j = 0; j < 128; ++j) s += (double) Si[j] * (double) ec[j];
-                                        loss_c += (double) ec[i] * s;
+                                        rc += (double) ec[i] * s;
                                     }
+                                    loss_b += rw * rb;
+                                    loss_c += rw * rc;
                                 }
                                 if (loss_c < loss_b) {
                                     memcpy(q_best.data() + (size_t) g * 16u * 128u,
@@ -2292,60 +3113,98 @@ static bool cpu_encode_rotated_ex(
                     }
 
                     // Propagate inter-128 LDLQ strictly WITHIN the current span [ch*128+128 .. sp_col_end) during passes!
-                    // (Cross-span propagation to [sp_col_end .. K) runs for ALL units after the final scale refit!)
                     if (has_hess && c_in < units - 1) {
                         propagate_ldlq_128_range(ch, wh_blk, (ch + 1) * 128, sp_col_end);
                     }
                 }
 
-                // Refit span scale dh[r] across all `units` chunks using exact Schur/Hessian-weighted formula!
+                // Exact conditional Schur refit across all `units` chunks on Q_eff = Q(I+N), Y_eff = Y_in + WN
+                std::vector<float> Q_span_base((size_t) M * (size_t) span);
+                for (int64_t r = 0; r < M; ++r) {
+                    memcpy(Q_span_base.data() + (size_t) r * (size_t) span,
+                           q_all.data() + (size_t) r * (size_t) K + (size_t) sp_col0,
+                           (size_t) span * sizeof(float));
+                }
+                build_span_eff(sp, units, Q_span_base.data(), has_hess ? q_all.data() : nullptr, Q_eff_span);
+                const float * S_span = (plan && opts.hess_scale && !plan->S_ch.empty())
+                    ? (plan->S_ch.data() + (size_t) (sp * units) * 128u * 128u) : nullptr;
+
                 for (int64_t r = 0; r < M; ++r) {
                     if (d_row[(size_t) r] <= 0.0f) {
+                        cand_du_row[(size_t) r] = 0u;
+                        cur_j_row[(size_t) r] = 0.0;
+                        d_du_row[(size_t) r] = 0u;
+                        d_row[(size_t) r] = 0.0f;
                         d_all[(size_t) r * (size_t) n_span + (size_t) sp] = 0u;
                         continue;
                     }
-                    const float * qsp = q_all.data() + (size_t) r * (size_t) K + (size_t) sp_col0;
-                    const float * ysp = Y.data() + (size_t) r * (size_t) K + (size_t) sp_col0;
-                    double num = 0.0, den = 0.0;
-                    if (plan && opts.hess_scale && !plan->S_ch.empty()) {
-                        for (int c_in = 0; c_in < units; ++c_in) {
-                            const int64_t ch = sp * units + c_in;
-                            const float * S128 = plan->S_ch.data() + (size_t) ch * 128u * 128u;
-                            const float * qc = qsp + c_in * 128;
-                            const float * yc = ysp + c_in * 128;
-                            for (int i = 0; i < 128; ++i) {
-                                double sy = 0.0, sq = 0.0;
-                                const float * Si = S128 + (size_t) i * 128u;
-                                for (int j = 0; j < 128; ++j) {
-                                    sy += (double) Si[j] * (double) yc[j];
-                                    sq += (double) Si[j] * (double) qc[j];
-                                }
-                                num += (double) qc[i] * sy;
-                                den += (double) qc[i] * sq;
+                    double cur_j = 0.0;
+                    const uint16_t cand_du = ai4_v3_conditional_refit_fp16_row(
+                        Q_eff_span.data() + (size_t) r * (size_t) span,
+                        Y_eff_span.data() + (size_t) r * (size_t) span,
+                        S_span, units, d_du_row[(size_t) r], &cur_j);
+                    cand_du_row[(size_t) r] = cand_du;
+                    cur_j_row[(size_t) r] = cur_j;
+                    d_du_row[(size_t) r] = cand_du;
+                    d_row[(size_t) r] = ai4_fp16_to_fp32(cand_du);
+                    d_all[(size_t) r * (size_t) n_span + (size_t) sp] = cand_du;
+                }
+
+                // AITk 16x8 tiles couple all 16 rows of slab `g` via a shared circular trellis bitstream:
+                // best-of-passes retention MUST accept/revert all 16 rows of slab `g` atomically (never split rows!).
+                for (int64_t g = 0; g < n_slabs; ++g) {
+                    double cur_slab_j = 0.0;
+                    for (int rr = 0; rr < 16; ++rr) {
+                        const int64_t row = g * 16 + rr;
+                        const double rw = row_w ? (double) row_w[(size_t) row] : 1.0;
+                        cur_slab_j += rw * cur_j_row[(size_t) row];
+                    }
+                    uint8_t * blk = dst + (size_t) g * sb + (size_t) sp * blk_b;
+                    if (n_passes == 1 || cur_slab_j < best_j_slab[(size_t) g]) {
+                        best_j_slab[(size_t) g] = cur_slab_j;
+                        for (int rr = 0; rr < 16; ++rr) {
+                            const int64_t row = g * 16 + rr;
+                            best_du_row[(size_t) row] = cand_du_row[(size_t) row];
+                        }
+                        if (n_passes > 1 && pass + 1 < n_passes) {
+                            for (int rr = 0; rr < 16; ++rr) {
+                                const int64_t row = g * 16 + rr;
+                                memcpy(best_q_span.data() + (size_t) row * (size_t) span,
+                                       q_all.data() + (size_t) row * (size_t) K + (size_t) sp_col0,
+                                       (size_t) span * sizeof(float));
+                            }
+                            for (int c_in = 0; c_in < units; ++c_in) {
+                                const uint32_t * wcur = reinterpret_cast<const uint32_t *>(blk + AI4U_SCALE_BYTES + (size_t) c_in * 16u * (size_t) AI4U_TILE_BYTES(kbits));
+                                uint32_t * wsave = best_wd_span.data() + ((size_t) g * (size_t) units + (size_t) c_in) * 16u * (size_t) tw;
+                                memcpy(wsave, wcur, 16u * (size_t) tw * sizeof(uint32_t));
                             }
                         }
-                    } else {
-                        for (int i = 0; i < span; ++i) {
-                            num += (double) ysp[i] * (double) qsp[i];
-                            den += (double) qsp[i] * (double) qsp[i];
+                    } else if (n_passes > 1 && pass > 0) {
+                        for (int rr = 0; rr < 16; ++rr) {
+                            const int64_t row = g * 16 + rr;
+                            memcpy(q_all.data() + (size_t) row * (size_t) K + (size_t) sp_col0,
+                                   best_q_span.data() + (size_t) row * (size_t) span,
+                                   (size_t) span * sizeof(float));
+                        }
+                        for (int c_in = 0; c_in < units; ++c_in) {
+                            uint32_t * wdst = reinterpret_cast<uint32_t *>(blk + AI4U_SCALE_BYTES + (size_t) c_in * 16u * (size_t) AI4U_TILE_BYTES(kbits));
+                            const uint32_t * wsrc = best_wd_span.data() + ((size_t) g * (size_t) units + (size_t) c_in) * 16u * (size_t) tw;
+                            memcpy(wdst, wsrc, 16u * (size_t) tw * sizeof(uint32_t));
                         }
                     }
-                    float df = (den > 1e-18 && num > 0.0) ? (float) (num / den) : d_row[(size_t) r];
-                    if (!std::isfinite(df)) df = 0.0f;
-                    uint16_t du = cpu_f32_to_f16(df);
-                    if ((du & 0x7FFFu) >= 0x7C00u) du = (uint16_t) ((du & 0x8000u) | 0x7BFFu);
-                    d_all[(size_t) r * (size_t) n_span + (size_t) sp] = du;
-                    d_row[(size_t) r] = ai4_fp16_to_fp32(du);
                 }
             }
 
-            // Write final FP16 span scales & propagate ALL `units` chunks of this span using the FINAL scale to [sp_col_end .. K)!
+            // Write final winning FP16 span scales & propagate ALL `units` chunks of this span using the FINAL scale to [sp_col_end .. K)!
             for (int64_t g = 0; g < n_slabs; ++g) {
                 uint8_t * blk = dst + (size_t) g * sb + (size_t) sp * blk_b;
                 uint16_t * dh = reinterpret_cast<uint16_t *>(blk);
                 for (int rr = 0; rr < 16; ++rr) {
                     const int64_t row = g * 16 + rr;
-                    dh[rr] = d_all[(size_t) row * (size_t) n_span + (size_t) sp];
+                    const uint16_t win_du = best_du_row[(size_t) row];
+                    d_all[(size_t) row * (size_t) n_span + (size_t) sp] = win_du;
+                    d_row[(size_t) row] = ai4_fp16_to_fp32(win_du);
+                    dh[rr] = win_du;
                 }
             }
             if (has_hess && sp_col_end < K) {
@@ -2378,6 +3237,10 @@ bool ai4_v3_cpu_encode_tensor_ex(
     if (need == 0 || dst_nbytes != need) return false;
 
     if (!ai4_v3_is_v3_type(type)) {
+        const struct ggml_type_traits * tt = ggml_get_type_traits(type);
+        if (!tt || (ggml_is_quantized(type) && !tt->from_float_ref)) {
+            return false;
+        }
         std::vector<float> W_scaled;
         const float * src = W;
         if (pis) {
@@ -2414,6 +3277,7 @@ bool ai4_v3_cpu_encode_tensor_ex(
             if (ggml_is_aif25_v3(type))            ok = ggml_aif25_v3_quantize_slab(type, use_w, K, dslab, sb);
             else if (ggml_is_aif35_v3(type))       ok = ggml_aif35_v3_quantize_slab(type, use_w, K, dslab, sb);
             else if (type == GGML_TYPE_AI65NL)     ok = ggml_ai65nl_quantize_slab(use_w, K, dslab, sb);
+            else if (type == GGML_TYPE_AI8H)       ok = ggml_ai8h_quantize_slab(use_w, K, dslab, sb);
             if (!ok) return false;
         }
         return true;
@@ -2422,6 +3286,254 @@ bool ai4_v3_cpu_encode_tensor_ex(
     std::vector<float> W_rot((size_t) M * (size_t) K);
     ai4_v3_rotate_matrix_cpu(W, W_rot.data(), M, K, ai4_v3_rot_size(type, K), pis ? pis_inv.data() : nullptr);
     return cpu_encode_rotated_ex(type, W_rot.data(), M, K, plan, nullptr, opts, dst, dst_nbytes);
+}
+
+bool ai4_v3_build_row_hess_plan_fp64(
+        const double * H_O_orig, int64_t M, int64_t br, double damp_out,
+        ai4_v3_row_hess_plan & plan_out) {
+    plan_out = ai4_v3_row_hess_plan{};
+    if (!H_O_orig || M <= 0 || (M % 16) != 0) return false;
+    if (br <= 0) br = 128;
+    br = std::min<int64_t>(M, std::max<int64_t>(16, (br / 16) * 16));
+
+    std::vector<double> A((size_t) M * (size_t) M);
+    double mean_diag = 0.0;
+    for (int64_t i = 0; i < M; ++i) {
+        for (int64_t j = 0; j < M; ++j) {
+            const double v = 0.5 * (H_O_orig[(size_t) i * (size_t) M + (size_t) j] +
+                                    H_O_orig[(size_t) j * (size_t) M + (size_t) i]);
+            if (!std::isfinite(v)) return false;
+            A[(size_t) i * (size_t) M + (size_t) j] = v;
+        }
+        mean_diag += std::max(0.0, A[(size_t) i * (size_t) M + (size_t) i]);
+    }
+    mean_diag /= (double) M;
+    if (!(mean_diag > 0.0) || !std::isfinite(mean_diag)) return false;
+
+    const double eff_damp = std::max(1e-6, damp_out);
+    const double lambda = std::max(1e-12, eff_damp * mean_diag);
+    for (int64_t i = 0; i < M; ++i) {
+        const double d_i = std::max(0.0, A[(size_t) i * (size_t) M + (size_t) i]);
+        A[(size_t) i * (size_t) M + (size_t) i] += std::max(lambda, 0.01 * eff_damp * d_i);
+    }
+
+    plan_out.M         = M;
+    plan_out.br        = br;
+    plan_out.damp_used = eff_damp;
+    plan_out.U_O.assign((size_t) M * (size_t) M, 0.0f);
+    for (int64_t i = 0; i < M; ++i) plan_out.U_O[(size_t) i * (size_t) M + (size_t) i] = 1.0f;
+
+    // Exact FP64 Block Reverse Cholesky at block size br (tail block may be < br if M % br != 0):
+    // H_O_damped = U_O * S_O * U_O^T with U_O upper block-unit-triangular.
+    const int64_t nblk = (M + br - 1) / br;
+    for (int64_t bk = nblk - 1; bk >= 0; --bk) {
+        const int64_t r0 = bk * br;
+        const int64_t nr = std::min<int64_t>(br, M - r0);
+        if (r0 == 0) break;
+
+        std::vector<double> Sk((size_t) nr * (size_t) nr);
+        for (int64_t r = 0; r < nr; ++r) {
+            for (int64_t c = 0; c < nr; ++c) {
+                Sk[(size_t) r * (size_t) nr + (size_t) c] =
+                    0.5 * (A[(size_t) (r0 + r) * (size_t) M + (size_t) (r0 + c)] +
+                           A[(size_t) (r0 + c) * (size_t) M + (size_t) (r0 + r)]);
+            }
+        }
+        std::vector<double> RHS((size_t) nr * (size_t) r0);
+        for (int64_t r = 0; r < nr; ++r) {
+            memcpy(RHS.data() + (size_t) r * (size_t) r0,
+                   A.data() + (size_t) (r0 + r) * (size_t) M,
+                   (size_t) r0 * sizeof(double));
+        }
+        if (!cholesky_solve_spd_f64(Sk, nr, RHS, r0)) {
+            for (int64_t r = 0; r < nr; ++r) Sk[(size_t) r * (size_t) nr + (size_t) r] += lambda;
+            if (!cholesky_solve_spd_f64(Sk, nr, RHS, r0)) return false;
+        }
+        std::vector<double> G_panel((size_t) r0 * (size_t) nr);
+        for (int64_t i = 0; i < r0; ++i) {
+            for (int64_t r = 0; r < nr; ++r) {
+                const double v = RHS[(size_t) r * (size_t) r0 + (size_t) i];
+                G_panel[(size_t) i * (size_t) nr + (size_t) r] = v;
+                plan_out.U_O[(size_t) i * (size_t) M + (size_t) (r0 + r)] = (float) v;
+            }
+        }
+        for (int64_t i = 0; i < r0; ++i) {
+            const double * Gi = G_panel.data() + (size_t) i * (size_t) nr;
+            double * Ai = A.data() + (size_t) i * (size_t) M;
+            for (int64_t r = 0; r < nr; ++r) {
+                const double gir = Gi[r];
+                const double * Akr = A.data() + (size_t) (r0 + r) * (size_t) M;
+                for (int64_t j = i; j < r0; ++j) Ai[j] -= gir * Akr[j];
+            }
+        }
+        for (int64_t i = 0; i < r0; ++i) {
+            for (int64_t j = i + 1; j < r0; ++j) {
+                A[(size_t) j * (size_t) M + (size_t) i] = A[(size_t) i * (size_t) M + (size_t) j];
+            }
+        }
+    }
+    return true;
+}
+
+double ai4_v3_eval_twosided_werr_cpu(
+        const float * W, const float * W_hat,
+        const double * H_I, const double * H_O,
+        int64_t M, int64_t K) {
+    if (!W || !W_hat || !H_I || !H_O || M <= 0 || K <= 0) return -1.0;
+    auto quad = [&](const std::vector<double> & A) -> double {
+        // Compute tr(A^T H_O A H_I) = <H_O A, A H_I>_F
+        std::vector<double> T1((size_t) M * (size_t) K, 0.0);
+        std::vector<double> T2((size_t) M * (size_t) K, 0.0);
+        for (int64_t r = 0; r < M; ++r) {
+            for (int64_t k = 0; k < K; ++k) {
+                const double ark = A[(size_t) r * (size_t) K + (size_t) k];
+                if (ark == 0.0) continue;
+                const double * hk = H_I + (size_t) k * (size_t) K;
+                double * t1r = T1.data() + (size_t) r * (size_t) K;
+                for (int64_t c = 0; c < K; ++c) t1r[c] += ark * hk[c];
+            }
+        }
+        for (int64_t r = 0; r < M; ++r) {
+            const double * hor = H_O + (size_t) r * (size_t) M;
+            double * t2r = T2.data() + (size_t) r * (size_t) K;
+            for (int64_t j = 0; j < M; ++j) {
+                const double hrj = hor[j];
+                if (hrj == 0.0) continue;
+                const double * aj = A.data() + (size_t) j * (size_t) K;
+                for (int64_t c = 0; c < K; ++c) t2r[c] += hrj * aj[c];
+            }
+        }
+        double acc = 0.0;
+        for (size_t i = 0; i < (size_t) M * (size_t) K; ++i) acc += T1[i] * T2[i];
+        return acc;
+    };
+    std::vector<double> W64((size_t) M * (size_t) K), E64((size_t) M * (size_t) K);
+    for (size_t i = 0; i < (size_t) M * (size_t) K; ++i) {
+        W64[i] = (double) W[i];
+        E64[i] = (double) W[i] - (double) W_hat[i];
+    }
+    const double num = quad(E64);
+    const double den = quad(W64);
+    return (den > 1e-30) ? (num / den) : 0.0;
+}
+
+bool ai4_v3_cpu_encode_tensor_twosided(
+        ggml_type type,
+        const float * W, int64_t M, int64_t K,
+        const ai4_v3_hess_plan * col_plan,
+        const ai4_v3_row_hess_plan * row_plan,
+        const float * pis,
+        const ai4_v3_encode_opts & opts,
+        uint8_t * dst, size_t dst_nbytes) {
+    if (!row_plan || row_plan->U_O.empty() || row_plan->M != M || !ai4_v3_is_v3_type(type)) {
+        return ai4_v3_cpu_encode_tensor_ex(type, W, M, K, col_plan, pis, opts, dst, dst_nbytes);
+    }
+    if (!W || !dst || M <= 0 || K <= 0 || (M % 16) != 0) return false;
+    const size_t need = ai4_v3_tensor_nbytes(type, M, K);
+    if (need == 0 || dst_nbytes != need) return false;
+
+    const int rb = ai4_v3_rot_size(type, K);
+    const size_t slab_b = ggml_ai4_slab_nbytes(type, K);
+    std::vector<float> pis_inv;
+    if (pis) {
+        pis_inv.resize((size_t) K);
+        for (int64_t c = 0; c < K; ++c) pis_inv[(size_t) c] = (pis[c] != 0.0f) ? (1.0f / pis[c]) : 1.0f;
+    }
+
+    std::vector<float> W_rot((size_t) M * (size_t) K);
+    ai4_v3_rotate_matrix_cpu(W, W_rot.data(), M, K, rb, pis ? pis_inv.data() : nullptr);
+
+    std::vector<float> P((size_t) M * (size_t) K, 0.0f);
+    const int64_t br = std::max<int64_t>(16, (row_plan->br / 16) * 16);
+    std::vector<float> deq_blk, Q_rot_blk, E_blk, D_blk;
+
+    for (int64_t r0 = 0; r0 < M; r0 += br) {
+        const int64_t nr = std::min<int64_t>(br, M - r0);
+        const size_t blk_bytes = (size_t) (nr / 16) * slab_b;
+        uint8_t * dst_blk = dst + (size_t) (r0 / 16) * slab_b;
+
+        ai4_v3_encode_opts sub_opts = opts;
+        if (opts.row_w && opts.row_w_len >= r0 + nr) {
+            sub_opts.row_w     = opts.row_w + r0;
+            sub_opts.row_w_len = nr;
+        } else {
+            sub_opts.row_w     = nullptr;
+            sub_opts.row_w_len = 0;
+        }
+        if (!cpu_encode_rotated_ex(
+                type,
+                W_rot.data() + (size_t) r0 * (size_t) K,
+                nr, K,
+                col_plan, nullptr, sub_opts,
+                dst_blk, blk_bytes,
+                P.data() + (size_t) r0 * (size_t) K)) {
+            return false;
+        }
+
+        const int64_t r_next = r0 + nr;
+        if (r_next >= M) break;
+
+        // Reconstruct exact quantized rotated block Q_rot_blk and true error E_blk = Y_0 - Q_rot
+        deq_blk.resize((size_t) nr * (size_t) K);
+        for (int64_t g = 0; g < nr / 16; ++g) {
+            if (!ggml_ai4_dequantize_slab(type, dst_blk, K, g, deq_blk.data() + (size_t) g * 16u * (size_t) K)) {
+                return false;
+            }
+        }
+        Q_rot_blk.resize((size_t) nr * (size_t) K);
+        ai4_v3_rotate_matrix_cpu(deq_blk.data(), Q_rot_blk.data(), nr, K, rb, nullptr);
+
+        E_blk.resize((size_t) nr * (size_t) K);
+        const float * y0_blk = W_rot.data() + (size_t) r0 * (size_t) K;
+        for (size_t i = 0; i < E_blk.size(); ++i) E_blk[i] = y0_blk[i] - Q_rot_blk[i];
+
+        // D_blk = E_blk @ U_I (exact column-compensated residual!)
+        D_blk.assign((size_t) nr * (size_t) K, 0.0f);
+        if (col_plan && !col_plan->is_diag_only && !col_plan->U_rot.empty()) {
+            const float * U = col_plan->U_rot.data();
+            for (int64_t r = 0; r < nr; ++r) {
+                const float * er = E_blk.data() + (size_t) r * (size_t) K;
+                float *       dr = D_blk.data() + (size_t) r * (size_t) K;
+                for (int64_t j = 0; j < K; ++j) {
+                    const float ev = er[j];
+                    if (ev == 0.0f) continue;
+                    const float * uj = U + (size_t) j * (size_t) K;
+                    for (int64_t c = j; c < K; ++c) dr[c] += ev * uj[c];
+                }
+            }
+        } else if (col_plan && col_plan->is_diag_only && col_plan->rb == 256 && !col_plan->G01_diag.empty()) {
+            D_blk = E_blk;
+            for (int64_t b = 0; b < K / 256; ++b) {
+                const float * G01 = col_plan->G01_diag.data() + (size_t) b * 128u * 128u;
+                const int64_t c0 = b * 256;
+                for (int64_t r = 0; r < nr; ++r) {
+                    const float * er = E_blk.data() + (size_t) r * (size_t) K + (size_t) c0;
+                    float *       dr = D_blk.data() + (size_t) r * (size_t) K + (size_t) (c0 + 128);
+                    for (int j = 0; j < 128; ++j) {
+                        const float ev = er[j];
+                        if (ev == 0.0f) continue;
+                        const float * gj = G01 + (size_t) j * 128u;
+                        for (int c = 0; c < 128; ++c) dr[c] += ev * gj[c];
+                    }
+                }
+            }
+        } else {
+            D_blk = E_blk;
+        }
+
+        // Downward row feedback: P[r_next..M, :] += U_O[r0..r0+nr, r_next..M]^T @ D_blk
+        for (int64_t j = 0; j < nr; ++j) {
+            const float * uo_row = row_plan->U_O.data() + (size_t) (r0 + j) * (size_t) M;
+            const float * dj     = D_blk.data() + (size_t) j * (size_t) K;
+            for (int64_t dst_r = r_next; dst_r < M; ++dst_r) {
+                const float coef = uo_row[dst_r];
+                if (coef == 0.0f) continue;
+                float * pr = P.data() + (size_t) dst_r * (size_t) K;
+                for (int64_t c = 0; c < K; ++c) pr[c] += coef * dj[c];
+            }
+        }
+    }
+    return true;
 }
 
 bool ai4_v3_cpu_encode_tensor(
@@ -2509,7 +3621,6 @@ ai4_v3_verify_stats ai4_v3_verify_dequant_cpu(
             } else if (s_sig > 0.0 && s_deq > 0.0) {
                 cos_s = s_dot / std::sqrt(s_sig * s_deq);
             } else {
-                // Exactly one of reference/decoded slab energy is zero -> unconditional hard failure!
                 cos_s = 0.0;
                 has_asym_zero = true;
             }

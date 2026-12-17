@@ -113,6 +113,48 @@ int main() {
         expect("agree: 6 of 10 shared", kld_topk::agree(a, c), 0.6);
         expect("agree: 5-token list vs top 10", kld_topk::agree(d, a), 0.5);
     }
+    // 8. Sampler-aware EAR cutoff swap example: top_k=3, temp=1.0, top_p=1.0, min_p=0.0
+    //    p = (0.40, 0.25, 0.15, 0.12, 0.08) -> top-3 renorm = (0.50, 0.3125, 0.1875) on {0,1,2}
+    //    q = (0.40, 0.25, 0.09, 0.18, 0.08) -> top-3 renorm = (40/83, 25/83, 18/83) on {0,1,3}
+    //    sampler_ear = 40/83 + 25/83 = 65/83 ~= 0.783132530
+    {
+        const double lp[5] = { std::log(0.40), std::log(0.25), std::log(0.15), std::log(0.12), std::log(0.08) };
+        const double lq[5] = { std::log(0.40), std::log(0.25), std::log(0.09), std::log(0.18), std::log(0.08) };
+        kld_topk::sampler_params sp;
+        sp.top_k = 3; sp.temp = 1.0; sp.top_p = 1.0; sp.min_p = 0.0;
+        const auto dp = kld_topk::apply_sampler(lp, 5, sp);
+        const auto dq = kld_topk::apply_sampler(lq, 5, sp);
+        expect("sampler_ear: top_k=3 cutoff swap", kld_topk::sampler_ear(dp, dq), 65.0 / 83.0, 1e-6);
+        expect("sampler_ear: identical = 1", kld_topk::sampler_ear(dp, dp), 1.0, 1e-6);
+    }
+    // 9. Sampler-aware EAR with top_p and min_p filtering
+    {
+        const double lp[4] = { std::log(0.80), std::log(0.16), std::log(0.03), std::log(0.01) };
+        kld_topk::sampler_params sp;
+        sp.top_k = 20; sp.temp = 1.0; sp.top_p = 0.95; sp.min_p = 0.0;
+        const auto dp = kld_topk::apply_sampler(lp, 4, sp);
+        expect("sampler top_p=0.95 keeps 2 tokens", dp.n, 2.0, 1e-9);
+        expect("sampler top_p=0.95 renorm p0", dp.p[0], 0.80 / 0.96, 1e-6);
+
+        sp.top_p = 1.0; sp.min_p = 0.10; // thresh = 0.08 -> keeps 0.80 and 0.16
+        const auto dm = kld_topk::apply_sampler(lp, 4, sp);
+        expect("sampler min_p=0.10 keeps 2 tokens", dm.n, 2.0, 1e-9);
+    }
+    // 10. EAR@50 via top_k_n<50>
+    {
+        kld_topk::top_k_n<50> t50;
+        std::vector<double> lp(60), lq(60);
+        for (int i = 0; i < 60; ++i) {
+            lp[i] = -0.1 * i;
+            lq[i] = -0.1 * i;
+            t50.push(i, (float) lp[i]);
+        }
+        float lq50[50];
+        for (int k = 0; k < t50.n; ++k) lq50[k] = (float) lq[t50.id[k]];
+        const auto r50 = kld_topk::over(t50.lp, lq50, t50.n);
+        expect("EAR@50 identical = 1", r50.ear, 1.0, 1e-6);
+        expect("KL@50 identical = 0", r50.kl, 0.0, 1e-6);
+    }
     std::printf("%s\n", g_fail ? "FAIL" : "PASS");
     return g_fail ? 1 : 0;
 }
