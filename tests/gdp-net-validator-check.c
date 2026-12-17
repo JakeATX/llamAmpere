@@ -40,5 +40,10 @@ int main(void) {
     struct ggml_tensor fake = *op; fake.src[0]=q2; fake.src[1]=k2; fake.src[2]=v2; fake.src[3]=b2; fake.src[4]=g2; fake.src[5]=s2; fake.src[6]=NULL;
     fake.ne[0] = Dv; fake.ne[1] = GGML_GDP_MAX_TOKENS_PER_SEQ + 1 + 4*D; CHECK(!ggml_gdp_net_valid(&fake));
     ((int32_t *) fake.op_params)[0] = 1 << 30; CHECK(!ggml_gdp_net_valid(&fake));
+    /* destination and view-offset alignment */
+    { void * keep = op->data; op->data = (void *) ((char *) 0x1000 + 2); CHECK(!ggml_gdp_net_valid(op)); op->data = (void *) 0x1000; CHECK(ggml_gdp_net_valid(op)); op->data = keep; }
+    { struct ggml_tensor * bigb = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, H*R*N + 8);
+      struct ggml_tensor * bv = ggml_view_3d(ctx, bigb, H,R,N, H*4, H*R*4, 2); struct ggml_tensor * keep = op->src[3];
+      op->src[3] = bv; CHECK(!ggml_gdp_net_valid(op)); op->src[3] = ggml_view_3d(ctx, bigb, H,R,N, H*4, H*R*4, 4); CHECK(ggml_gdp_net_valid(op)); op->src[3] = keep; }
     printf(fails ? "FAILED\n" : "ALL PASS\n"); return fails;
 }

@@ -9742,6 +9742,7 @@ struct test_gdp_net : public test_case {
     int init_calls = 0;
     int eval_rounds = 0;
     int64_t before_cnt[2] = { -1, -1 };
+    int64_t replays_before = -1;
 
     test_gdp_net(int64_t H, int64_t T, int64_t n_seqs, int64_t n_snap, std::vector<int32_t> lens0 = {},
             std::vector<int32_t> lens1 = {}, bool strided = false)
@@ -9769,7 +9770,10 @@ struct test_gdp_net : public test_case {
     // in everything the op wrote)
     bool run_whole_graph() override { return true; }
     bool allow_nonfinite_compare() override { return true; }
-    int graph_replays() override { return lens1.empty() ? 1 : 2; }
+    // 4 rounds alternating the two length sets: the CUDA backend runs the first call eagerly and captures a graph on a later
+    // one, so rounds 3 and 4 replay an already captured graph with changed lengths (GGML_TEST_REQUIRE_GRAPH_REPLAY=1 makes
+    // the test fail if no graph replay happened)
+    int graph_replays() override { return lens1.empty() ? 1 : 4; }
 
     uint64_t op_flops(ggml_tensor *) override {
         return (uint64_t) (4 * R + 3) * D * Dv * H * T * n_seqs;
@@ -9853,8 +9857,18 @@ struct test_gdp_net : public test_case {
         return reg ? (gdp_count_t) ggml_backend_reg_get_proc_address(reg, "ggml_backend_cuda_gdp_dispatch_count") : nullptr;
     }
 
+    typedef int64_t (*fusion_count_fn)(ggml_backend_t, const char *);
+    static fusion_count_fn fusion_counter(ggml_backend_t backend) {
+        ggml_backend_reg_t reg = ggml_backend_dev_backend_reg(ggml_backend_get_device(backend));
+        return reg ? (fusion_count_fn) ggml_backend_reg_get_proc_address(reg, "ggml_backend_cuda_fusion_count") : nullptr;
+    }
+
     void before_backend_eval(ggml_backend_t backend) override {
         ++eval_rounds;
+        if (eval_rounds == 1) {
+            fusion_count_fn fc = fusion_counter(backend);
+            replays_before = fc ? fc(backend, "cuda_graph_replays") : -1;
+        }
         gdp_count_t f = gdp_counter(backend);
         before_cnt[0] = f ? f(backend, 0) : -1;
         before_cnt[1] = f ? f(backend, 1) : -1;
@@ -9862,6 +9876,22 @@ struct test_gdp_net : public test_case {
 
     bool verify_backend_result(ggml_backend_t backend) override {
         gdp_count_t f = gdp_counter(backend);
+        // the last round of a replay case: a graph replay must have happened when the run is told to require one
+        if (eval_rounds == graph_replays() && graph_replays() > 1) {
+            const char * req = getenv("GGML_TEST_REQUIRE_GRAPH_REPLAY");
+            fusion_count_fn fc = fusion_counter(backend);
+            if (req != nullptr && atoi(req) != 0 && fc != nullptr && fc(backend, "cuda_graph_replays") <= replays_before) {
+                printf("[GDP_NET] no CUDA graph replay happened in %d rounds ", eval_rounds);
+                return false;
+            }
+        }
+        // a CUDA backend that can run GDP_NET must expose the dispatch counter: its absence fails, it never skips
+        ggml_backend_reg_t reg = ggml_backend_dev_backend_reg(ggml_backend_get_device(backend));
+        const bool is_cuda = reg != nullptr && strncmp(ggml_backend_reg_name(reg), "CUDA", 4) == 0;
+        if (uses_gdp() && is_cuda && eval_rounds == 1 && f == nullptr) {
+            printf("[GDP_NET] CUDA backend has no ggml_backend_cuda_gdp_dispatch_count: cannot tell which arithmetic ran ");
+            return false;
+        }
         // first round only: a replayed CUDA graph does not enqueue the kernel again
         if (!uses_gdp() || f == nullptr || before_cnt[0] < 0 || eval_rounds != 1) {
             return true;

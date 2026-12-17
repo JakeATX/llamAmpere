@@ -316,7 +316,7 @@ static bool gdp_rank3_env() {
     return on;
 }
 
-// per device and arithmetic: launches enqueued, and whether the ENGAGED line was printed
+// per device and arithmetic: launch calls accepted (eager enqueues and graph captures; a submission count, not execution)
 static std::atomic<uint64_t> g_gdp_launches[GGML_CUDA_MAX_DEVICES][2];
 
 uint64_t ggml_cuda_gdp_net_dispatch_count(int device, bool rank3) {
@@ -369,14 +369,26 @@ static void gdp_launch(ggml_backend_cuda_context & ctx, const ggml_tensor * dst,
         1.0f / sqrtf((float) GDP_D));
     CUDA_CHECK(cudaGetLastError());
 
-    // only after the launch (or its capture into a graph) was accepted: count it, and print once per device and arithmetic
+    // after the launch call was accepted: count it (eager enqueues AND captures; the counter is a submission count, it
+    // does not prove execution), and print once per device and arithmetic. Capture into a CUDA graph is reported
+    // separately: the kernel is not enqueued for execution by that call.
     const int dev = ctx.device;
     if (dev >= 0 && dev < GGML_CUDA_MAX_DEVICES) {
+        cudaStreamCaptureStatus cap = cudaStreamCaptureStatusNone;
+        const bool capturing = cudaStreamIsCapturing(ctx.stream(), &cap) == cudaSuccess && cap != cudaStreamCaptureStatusNone;
         const uint64_t prev = g_gdp_launches[dev][RANK3 ? 1 : 0].fetch_add(1, std::memory_order_relaxed);
-        if (prev == 0) {
-            fprintf(stderr, "[M5-GDP] fused gdp_net CUDA engaged on device %d: launch accepted, path=%s arithmetic=%s "
-                            "(GGML_CUDA_GDP_RANK3=1 selects the one-pass rank-3 arithmetic, off by default)\n",
-                    dev, path, RANK3 ? "rank3" : "sequential");
+        static std::atomic<uint32_t> printed[GGML_CUDA_MAX_DEVICES]; // bit 0/1: eager line, bit 2/3: capture line, per arithmetic
+        const uint32_t bit = 1u << ((capturing ? 2 : 0) + (RANK3 ? 1 : 0));
+        GGML_UNUSED(prev);
+        if ((printed[dev].fetch_or(bit, std::memory_order_relaxed) & bit) == 0) {
+            if (capturing) {
+                fprintf(stderr, "[M5-GDP] gdp_net CUDA: kernel captured into a CUDA graph on device %d (not yet executed): path=%s arithmetic=%s\n",
+                        dev, path, RANK3 ? "rank3" : "sequential");
+            } else {
+                fprintf(stderr, "[M5-GDP] fused gdp_net CUDA engaged on device %d: kernel enqueued, path=%s arithmetic=%s "
+                                "(GGML_CUDA_GDP_RANK3=1 selects the one-pass rank-3 arithmetic, off by default)\n",
+                        dev, path, RANK3 ? "rank3" : "sequential");
+            }
         }
     }
 }

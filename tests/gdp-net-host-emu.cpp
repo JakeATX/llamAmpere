@@ -63,7 +63,9 @@ static double ref_and_compare(const std::vector<float> & q, const std::vector<fl
         int64_t H, int64_t N, int64_t T, int64_t S, int n_snap, int & bad) {
     const int D = 128, DV = 64, R = 3; double worst = 0; bad = 0;
     const float SENT = 12345.0f; const float * snaps = dst.data() + DV * H * N; const int64_t ss = (int64_t) D * DV * H * S;
-    auto chk = [&](float got, float want, double & num, double & den) { num += (double) (got - want) * (got - want); den += (double) want * want; };
+    auto chk = [&](float got, float want, double & num, double & den) {
+        if (!std::isfinite(got) || !std::isfinite(want)) { ++bad; return; }      // NaN / Inf anywhere written fails the case
+        num += (double) (got - want) * (got - want); den += (double) want * want; };
     double num = 0, den = 0, snum = 0, sden = 0;
     for (int64_t seq = 0; seq < S; ++seq) for (int64_t h = 0; h < H; ++h) {
         const int64_t len = lens ? (*lens)[seq] : T; const int64_t head = seq * H + h;
@@ -106,7 +108,7 @@ static bool run(const char * name, int64_t T, int64_t S, int64_t H, int n_snap, 
     const std::vector<int32_t> * lens = lens_v.empty() ? nullptr : &lens_v;
     launch<NW, NC, TILE, RANK3>(q, k, v, beta, decay, st, lens, dst, H, N, T, S, n_snap);
     int bad = 0; const double e = ref_and_compare(q, k, v, beta, decay, st, lens, dst, H, N, T, S, n_snap, bad);
-    const bool ok = e < 1e-9 && bad == 0;   // float vs double reference: nmse ~ 1e-13
+    const bool ok = std::isfinite(e) && e < 1e-9 && bad == 0;   // float vs double reference: nmse ~ 1e-13
     printf("%s %-26s T=%2ld S=%ld H=%ld snap=%d lens=%s nmse=%.2e bad=%d\n", ok ? "PASS" : "FAIL", name, (long) T, (long) S, (long) H, n_snap, lens ? "yes" : "no", e, bad);
     return ok;
 }

@@ -9041,6 +9041,14 @@ static bool gdp_mul(int64_t a, int64_t b, int64_t * r) {
     return true;
 }
 
+// the view offset and a present data pointer are multiples of `a` bytes
+static bool gdp_aligned(const struct ggml_tensor * t, size_t a) {
+    if (t->view_src != NULL && t->view_offs % a != 0) {
+        return false;
+    }
+    return t->data == NULL || (uintptr_t) t->data % a == 0;
+}
+
 // q, k, v: rows of floats, strides and the view offset multiples of the element size
 static bool gdp_float_view_ok(const struct ggml_tensor * t) {
     if (t->nb[0] != sizeof(float) || !ggml_is_contiguous_rows(t)) {
@@ -9051,10 +9059,7 @@ static bool gdp_float_view_ok(const struct ggml_tensor * t) {
             return false;
         }
     }
-    if (t->view_src != NULL && t->view_offs % sizeof(float) != 0) {
-        return false;
-    }
-    return t->data == NULL || (uintptr_t) t->data % sizeof(float) == 0;
+    return gdp_aligned(t, sizeof(float));
 }
 
 // shared by the constructor and ggml_gdp_net_valid; out_ne = the result's ne[0], ne[1]
@@ -9074,7 +9079,7 @@ static bool gdp_net_check(
     }
     const struct ggml_tensor * flat[3] = { beta, decay, state };
     for (int i = 0; i < 3; ++i) {
-        if (!ggml_is_contiguous(flat[i]) || (flat[i]->data != NULL && (uintptr_t) flat[i]->data % sizeof(float) != 0)) {
+        if (!ggml_is_contiguous(flat[i]) || !gdp_aligned(flat[i], sizeof(float))) {
             return false;
         }
     }
@@ -9105,7 +9110,7 @@ static bool gdp_net_check(
         return false;
     }
     if (lens != NULL && (lens->type != GGML_TYPE_I32 || !ggml_is_contiguous(lens) || ggml_nelements(lens) != S ||
-            (lens->data != NULL && (uintptr_t) lens->data % sizeof(int32_t) != 0))) {
+            !gdp_aligned(lens, sizeof(int32_t)))) {
         return false;
     }
 
@@ -9135,7 +9140,8 @@ bool ggml_gdp_net_valid(const struct ggml_tensor * op) {
     if (!gdp_net_check(op->src[0], op->src[1], op->src[2], op->src[3], op->src[4], op->src[5], op->src[6], n_snap, ne)) {
         return false;
     }
-    return op->ne[0] == ne[0] && op->ne[1] == ne[1] && op->ne[2] == 1 && op->ne[3] == 1 && ggml_is_contiguous(op);
+    return op->ne[0] == ne[0] && op->ne[1] == ne[1] && op->ne[2] == 1 && op->ne[3] == 1 && ggml_is_contiguous(op) &&
+           gdp_aligned(op, sizeof(float)); // the destination is written as float*
 }
 
 struct ggml_tensor * ggml_gdp_net(

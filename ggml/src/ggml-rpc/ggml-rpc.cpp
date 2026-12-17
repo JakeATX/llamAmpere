@@ -2272,6 +2272,11 @@ bool rpc_server::graph_compute(const std::vector<uint8_t> & input) {
             LOG_ERROR("[%s] graph node %u (%s) is a custom op, or it or one of its sources is not allocated on this server\n", __func__, i, node->name);
             return false;
         }
+        if (node->op == GGML_OP_GDP_NET && !ggml_backend_supports_op(backends[device], node)) {
+            // valid for the CPU reference but not for this backend (e.g. D != 128 on CUDA): refuse, never assert in the kernel path
+            LOG_ERROR("[%s] graph node %u (%s): GDP_NET is not supported by the selected backend\n", __func__, i, node->name);
+            return false;
+        }
         const size_t hash_pos = ggml_hash_insert(&graph->visited_hash_set, node);
         if (hash_pos == GGML_HASHSET_ALREADY_EXISTS) {
             LOG_ERROR("[%s] graph node %u (id=%" PRIu64 ") is a duplicate\n", __func__, i, id);
