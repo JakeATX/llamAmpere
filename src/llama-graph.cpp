@@ -14186,6 +14186,16 @@ ggml_tensor * llm_graph_context::build_draft_vocab_compact(
     if (head_s) {
         logits = ggml_mul(ctx0, logits, head_s);
     }
+    // [M5-RES] the one ENGAGED line of the AI8H shortlist head: a real (non-reserve) draft graph is scoring the shortlist rows
+    if (head_w->type == GGML_TYPE_AI8H && llama_m5_draft_shortlist_enabled() && !is_reserve) {
+        static std::atomic<int> told{-1};
+        if (llama_log_once(told)) {
+            LLAMA_LOG_WARN("%s: [M5-RES] ENGAGED draft shortlist head: the draft scores %lld of %lld output rows (%s rows decoded from the %s head, "
+                    "%.1f of %.1f MiB read per draft step); verification still reads the full head\n", __func__,
+                    (long long) n_sel, (long long) head_w->ne[1], ggml_type_name(draft_vocab_compact->type), ggml_type_name(head_w->type),
+                    ggml_nbytes(draft_vocab_compact) / 1048576.0, ggml_nbytes(head_w) / 1048576.0);
+        }
+    }
     return logits;
 }
 

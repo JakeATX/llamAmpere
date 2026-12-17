@@ -4178,7 +4178,9 @@ void llama_context::init_draft_vocab(const char * path, int32_t n_hot, size_t * 
         const int force = env != nullptr && env[0] != '\0' ? atoi(env) : -1;
         is_exl3 = ggml_exl3_bits(head->type) != 0;
         const bool is_exl3_nt = ggml_type_is_exl3_nt(head->type);
-        is_ai   = head_model->arch == LLM_ARCH_QWEN4EXP ? llama_is_ai_slab_type(head->type) : llama_is_ai_v1_slab_type(head->type); // Keep Inkling 2 Mini on v1 slab behavior; allow Qwen4 on v1/v2/AI8H slabs
+        is_ai   = head_model->arch == LLM_ARCH_QWEN4EXP ? llama_is_ai_slab_type(head->type) :
+                  (llama_is_ai_v1_slab_type(head->type) || (head->type == GGML_TYPE_AI8H && llama_m5_draft_shortlist_enabled())); // [M5-RES] AI8H heads of other archs, opt-in
+        // Keep Inkling 2 Mini on v1 slab behavior; allow Qwen4 on v1/v2/AI8H slabs
         const bool full_head = llama_draft_vocab_full_head(head);
         // fork (Q4ARCH-G4): LLAMA_DRAFT_HEAD_Q4=1 builds a Q4_0 compact head when it shrinks plain or AI+ rows
         const ggml_type q4_ref_type = is_ai ? GGML_TYPE_Q6_K : head->type;

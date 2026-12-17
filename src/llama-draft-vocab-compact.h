@@ -42,6 +42,15 @@ inline bool llama_draft_vocab_aif_head(ggml_type t) {
     return t == GGML_TYPE_AIF25_U || t == GGML_TYPE_AIF25_U2 || t == GGML_TYPE_AIF175_U2 || t == GGML_TYPE_AIF25_U2_512;
 }
 
+// [M5-RES] LLAMA_M5_DRAFT_SHORTLIST=1 (default off): an AI8H output head takes the compact shortlist draft head on every architecture
+// (until now only Qwen4 accepted AI8H slabs). Mistral 5 Nano ships its head as AI8H and its MTP drafter reads that head on every draft
+// step; with this switch and a --spec-draft-vocab-map the drafter scores the shortlist rows (decoded from the AI8H slabs into Q6_K, or
+// Q4_0 with LLAMA_DRAFT_HEAD_Q4=1) and only the verification pass reads the full head, so the output does not change.
+inline bool llama_m5_draft_shortlist_enabled() {
+    const char * env = std::getenv("LLAMA_M5_DRAFT_SHORTLIST");
+    return env != nullptr && env[0] != '\0' && std::atoi(env) != 0;
+}
+
 // Shipped AmpInt+ v1 16-row slab formats (preserved for Inkling 2 Mini identity).
 inline bool llama_is_ai_v1_slab_type(ggml_type t) {
     return ggml_ai4_rate(t) != 0 || ggml_ait_rate(t) != 0 || t == GGML_TYPE_AI65NL;
