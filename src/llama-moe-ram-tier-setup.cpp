@@ -318,6 +318,11 @@ void llama_moe_ram_tier_setup(const llama_model & model, llama_model_loader & ml
 
     const llama_moe_ram_stats st = tier->stats();
     llama_moe_ram_tier_global_set(std::move(tier));
+#ifdef LLAMA_MOE_RAM_SETUP_LINUX
+    const char * page_cache_mode = drop ? "dropped" : "kept";
+#else
+    const char * page_cache_mode = "OS-managed";
+#endif
     LLAMA_LOG_WARN("%s: [MOE-RAM-TIER] active (%s): %zu expert tensors (%.2f GiB on storage) behind %.1f / %.1f MiB "
             "bounded hot-RAM pool (%zu slots across %zu size classes, %s, direct-IO %llu/%zu (%zu open handles), "
             "dual-NVMe mirror %llu/%zu (%zu shards, %zu open handles), %d threads, %s page cache%s)\n",
@@ -328,11 +333,7 @@ void llama_moe_ram_tier_setup(const llama_model & model, llama_model_loader & ml
             (unsigned long long) st.direct_files, n_reg, st.open_primary_handles,
             (unsigned long long) st.mirror_files, n_reg, n_mirror_shards, st.open_mirror_handles,
             n_threads,
-#ifdef LLAMA_MOE_RAM_SETUP_LINUX
-            drop ? "dropped" : "kept",
-#else
-            "OS-managed",
-#endif
+            page_cache_mode,
             n_prefilled > 0 ? ", STRP warm-seeded" : "");
 #endif
 }
