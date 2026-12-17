@@ -605,9 +605,9 @@ struct ggml_cuda_ar_pipeline {
     char *                    dev_tmp[GGML_CUDA_MAX_DEVICES];    // device scratch for copy-engine path
     uint32_t *                dev_counter[GGML_CUDA_MAX_DEVICES]; // per-(slot, block) monotonic counter in VRAM (lockstep)
     cudaStream_t             streams[GGML_CUDA_MAX_DEVICES];   // non-blocking
-    // Duplex wire (GGML_CUDA_AR_DUPLEX=1): second non-blocking stream per
+    // Duplex wire (default without P2P, GGML_CUDA_AR_DUPLEX): second non-blocking stream per
     // device that carries the copy-engine H2Ds, so streams[i] carries only the
-    // D2Hs.  nullptr when duplex is off.
+    // D2Hs.  Unused when duplex is off.
     cudaStream_t             streams_h2d[GGML_CUDA_MAX_DEVICES];
     bool                     duplex;
     bool                     fuse_add;
@@ -1009,11 +1009,18 @@ ggml_cuda_ar_pipeline * ggml_cuda_ar_pipeline_init(const int * devices, size_t n
     p->p2p_call = true;
     p->n_p2p_calls = 0;
     p->n_host_calls = 0;
-    // Default off: D2H and H2D of one device share streams[i], so a device
-    // uploads nothing until all of its downloads are queued behind it.  With
-    // GGML_CUDA_AR_DUPLEX=1 the H2Ds get their own stream and the two
-    // directions of the link run at the same time.
+    // Duplex wire: the H2Ds get their own stream, so the two directions of the
+    // link run at the same time.  With one shared stream a device uploads
+    // nothing until all of its downloads are queued behind it.
+    // Default: on when reductions are host-staged (no P2P; resolved after
+    // ggml_cuda_ar_p2p_init below), CUDA only.  GGML_CUDA_AR_DUPLEX=0/1 forces it.
+    const char * duplex_env      = getenv("GGML_CUDA_AR_DUPLEX");
+    const bool   duplex_explicit = duplex_env != nullptr && duplex_env[0] != '\0';
+#if defined(GGML_USE_HIP) || defined(GGML_USE_MUSA)
     p->duplex           = ggml_cuda_ar_env_u64("GGML_CUDA_AR_DUPLEX", 0) != 0;
+#else
+    p->duplex           = ggml_cuda_ar_env_u64("GGML_CUDA_AR_DUPLEX", 1) != 0;
+#endif
     // Default off: GGML_CUDA_AR_FUSE_ADD=1 enables the fused AllReduce +
     // replicated-residual ADD epilogue entry point (FP32 wire only).
     p->fuse_add         = ggml_cuda_ar_env_u64("GGML_CUDA_AR_FUSE_ADD", 0) != 0;
@@ -1498,8 +1505,11 @@ ggml_cuda_ar_pipeline * ggml_cuda_ar_pipeline_init(const int * devices, size_t n
                           p->p2p.enabled ? 1 : 0, p->mapped.enabled ? 1 : 0, p->use_q8 ? 1 : 0);
         }
     }
+    if (p->p2p.enabled && !duplex_explicit) {
+        p->duplex = false; // default: P2P hosts keep the single-stream wire for their small host-staged reductions
+    }
     if (p->duplex) {
-        GGML_LOG_INFO("%s: duplex wire on (GGML_CUDA_AR_DUPLEX): copy-engine H2D on its own stream\n", __func__);
+        GGML_LOG_INFO("%s: duplex wire on (GGML_CUDA_AR_DUPLEX=0 disables): copy-engine H2D on its own stream\n", __func__);
     }
     if (p->fuse_add) {
         GGML_LOG_INFO("%s: fused residual add epilogue on (GGML_CUDA_AR_FUSE_ADD)\n", __func__);
