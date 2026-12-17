@@ -141,6 +141,48 @@ static void test_arch_file_drafter() {
 #endif
 }
 
+// T20-FIXES: the LLAMA_DSPARK_FRNN_DEV default follows what the drafter file is (DSpark GGUF with a Markov context),
+// not the folder it sits in or its file name.
+static void test_frnn_drafter_identity() {
+#ifndef _WIN32
+    char dir_a[] = "/tmp/test-frnn-a-XXXXXX";
+    char dir_b[] = "/tmp/test-frnn-b-XXXXXX";
+    assert(mkdtemp(dir_a) && mkdtemp(dir_b));
+    const std::string model = std::string(dir_a) + "/model.gguf";
+    const std::string far   = std::string(dir_b) + "/my-renamed-drafter.gguf";
+    const std::string plain = std::string(dir_b) + "/plain-dspark.gguf";
+    const std::string wrong = std::string(dir_b) + "/other-arch.gguf";
+    auto write = [](const std::string & f, const char * arch, bool markov) {
+        auto * g = gguf_init_empty();
+        gguf_set_val_str(g, "general.architecture", arch);
+        if (markov) { gguf_set_val_u32(g, "dflash.dspark.markov_rank", 256); }
+        assert(gguf_write_to_file(g, f.c_str(), true));
+        gguf_free(g);
+    };
+    write(model, "inkling2", false);
+    write(far,   "dflash", true);
+    write(plain, "dflash", false);
+    write(wrong, "llama",  true);
+    auto run = [&](const std::string & draft) {
+        common_params params;
+        params.model.path = model;
+        params.speculative.types = { COMMON_SPECULATIVE_TYPE_DRAFT_DSPARK };
+        params.speculative.draft.mparams.path = draft;
+        return common_arch_spec_env_drafter_ok("inkling2", params);
+    };
+    assert(run(far));           // other folder, other name, DSpark Markov drafter: the default applies
+    assert(!run(plain));        // a DSpark file without the Markov context is not the measured kind
+    assert(!run(wrong));        // wrong architecture
+    assert(!run(std::string(dir_b) + "/missing.gguf"));
+    setenv("LLAMA_ARCH_DRAFTER_BY_PATH", "1", 1);
+    assert(!run(far));          // kill switch: the old beside-the-model rule
+    unsetenv("LLAMA_ARCH_DRAFTER_BY_PATH");
+    for (const auto & f : { model, far, plain, wrong }) { assert(unlink(f.c_str()) == 0); }
+    assert(rmdir(dir_a) == 0 && rmdir(dir_b) == 0);
+    puts("frnn drafter identity: other folder/name, plain, wrong arch, missing, kill switch: PASS");
+#endif
+}
+
 static std::vector<llama_token_data> probs(std::initializer_list<float> p) {
     std::vector<llama_token_data> result;
     for (float value : p) {
@@ -1505,6 +1547,7 @@ static void test_qwen35_arch_defaults_scope() {
 int main(int argc, char ** argv) {
     test_model_mtp_default();
     test_arch_file_drafter();
+    test_frnn_drafter_identity();
     test_qwen4_dflash2_default();
     test_qwen4_kvgpu_auto_size();
     test_qwen35_arch_defaults_scope();

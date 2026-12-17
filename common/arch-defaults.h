@@ -32,6 +32,10 @@ bool common_arch_defaults_enabled();
 // general.architecture of the GGUF header (cached per path); empty if unreadable
 std::string common_arch_of_model(const std::string & path);
 
+// T20-FIXES: true when the run's drafter is the one the arch row's spec env list is for (see spec_drafter_is_row_drafter);
+// test hook for the identity rule, no GPU needed
+bool common_arch_spec_env_drafter_ok(const std::string & arch, const common_params & params);
+
 // smallest total memory (MiB) of the GPUs this run uses (params.devices, else all GPU devices); 0 = no GPU
 size_t common_arch_min_gpu_total_mib(const common_params & params);
 
