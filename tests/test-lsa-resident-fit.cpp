@@ -748,26 +748,28 @@ int main() {
         namespace fs = std::filesystem;
         std::error_code tec;
         fs::path tdir = fs::temp_directory_path(tec);
-        CHECK(!tec);
+        // no own directory = stop here: nothing below may write to or remove the shared temp directory
+        if (tec) { fprintf(stderr, "FAIL: no temp directory\n"); return 1; }
         {
             std::string tmpl = (tdir / "lsa-fit-test-XXXXXX").string();
 #if defined(_WIN32)
             tdir = tdir / ("lsa-fit-test-" + std::to_string((unsigned long long) std::chrono::steady_clock::now().time_since_epoch().count()));
-            fs::create_directories(tdir, tec);
+            if (!fs::create_directory(tdir, tec) && !tec) { tec = std::make_error_code(std::errc::file_exists); }
 #else
             std::vector<char> buf(tmpl.begin(), tmpl.end()); buf.push_back('\0');
             if (mkdtemp(buf.data()) == nullptr) { tec = std::make_error_code(std::errc::io_error); } else { tdir = buf.data(); }
 #endif
-            CHECK(!tec);
+            if (tec) { fprintf(stderr, "FAIL: cannot create a private temp directory\n"); return 1; }
         }
-        const std::string map_ok      = (tdir / "present.gguf").string();
-        const std::string map_absent  = (tdir / "absent.gguf").string();
-        const std::string map_as_dir  = (tdir / "a-directory.gguf").string();
+        // UTF-8 strings and ggml_fopen, as in the loader
+        const std::string map_ok      = (tdir / "present.gguf").u8string();
+        const std::string map_absent  = (tdir / "absent.gguf").u8string();
+        const std::string map_as_dir  = (tdir / "a-directory.gguf").u8string();
         {
-            FILE * mf = fopen(map_ok.c_str(), "wb");
+            FILE * mf = ggml_fopen(map_ok.c_str(), "wb");
             CHECK(mf != nullptr);
             if (mf) { fclose(mf); }
-            fs::create_directory(map_as_dir, tec);
+            fs::create_directory(tdir / "a-directory.gguf", tec);
             CHECK(!tec);
         }
 
@@ -847,7 +849,10 @@ int main() {
             cfg = llama_lsa_cfg_from_env();
             CHECK(cfg.mode == llama_lsa_config::ORACLE);
         }
-        fs::remove_all(tdir, tec); // clean up the temp dir
+        // clean up only what this test made (never recursive)
+        fs::remove(tdir / "present.gguf", tec);
+        fs::remove(tdir / "a-directory.gguf", tec);
+        fs::remove(tdir, tec);
     }
     printf("%s (%d failures)\n", n_fail ? "FAIL" : "OK", n_fail);
     return n_fail ? 1 : 0;
