@@ -9735,56 +9735,89 @@ struct test_gdp_net : public test_case {
     const int64_t T;            // tokens per sequence (the padded length when lens is set)
     const int64_t n_seqs;
     const int64_t n_snap;
-    const std::vector<int32_t> lens; // empty: every sequence has T tokens
+    const std::vector<int32_t> lens0; // empty: every sequence has T tokens
+    const std::vector<int32_t> lens1; // non-empty: the graph is run a second time with these lengths (same graph, new inputs)
+    const bool strided;               // q, k, v are views of one conv-output-like buffer (the model's layout), not normalised
+    std::vector<int32_t> lens;        // the lengths of the current round
+    int init_calls = 0;
+    int eval_rounds = 0;
+    int64_t before_cnt[2] = { -1, -1 };
 
-    test_gdp_net(int64_t H, int64_t T, int64_t n_seqs, int64_t n_snap, std::vector<int32_t> lens = {})
-        : H(H), T(T), n_seqs(n_seqs), n_snap(n_snap), lens(std::move(lens)) {}
+    test_gdp_net(int64_t H, int64_t T, int64_t n_seqs, int64_t n_snap, std::vector<int32_t> lens0 = {},
+            std::vector<int32_t> lens1 = {}, bool strided = false)
+        : H(H), T(T), n_seqs(n_seqs), n_snap(n_snap), lens0(std::move(lens0)), lens1(std::move(lens1)), strided(strided) {
+        lens = this->lens0;
+    }
 
     std::string op_desc(ggml_tensor *) override { return "GDP_NET"; }
 
     std::string vars() override {
-        std::string l;
-        for (int32_t x : lens) {
-            l += (l.empty() ? "" : "/") + std::to_string(x);
-        }
-        return VARS_TO_STR4(H, T, n_seqs, n_snap) + ",lens=" + (l.empty() ? "all" : l);
+        auto join = [](const std::vector<int32_t> & v) {
+            std::string l;
+            for (int32_t x : v) {
+                l += (l.empty() ? "" : "/") + std::to_string(x);
+            }
+            return l.empty() ? std::string("all") : l;
+        };
+        return VARS_TO_STR4(H, T, n_seqs, n_snap) + ",lens=" + join(lens0) + (lens1.empty() ? "" : ",lens_replay=" + join(lens1)) +
+               ",strided=" + std::to_string(strided);
     }
 
     double max_nmse_err() override { return 1e-8; }
     // only the op is compared (err() reads its packed layout); snapshot slots a short sequence did not write hold
-    // whatever the buffer held, so they must not trip the non-finite check
+    // whatever the buffer held, so they must not trip the non-finite check (err() itself rejects non-finite values
+    // in everything the op wrote)
     bool run_whole_graph() override { return true; }
     bool allow_nonfinite_compare() override { return true; }
+    int graph_replays() override { return lens1.empty() ? 1 : 2; }
 
     uint64_t op_flops(ggml_tensor *) override {
         return (uint64_t) (4 * R + 3) * D * Dv * H * T * n_seqs;
     }
 
-    // the inputs; q and k L2-normalised as the model does
+    virtual bool uses_gdp() { return true; }
+
+    // the inputs; q and k L2-normalised as the model does, or (strided) views of one [channels, N] buffer in the conv
+    // output's layout: q | k (update-minor) | v (update-minor) per token
     void make_inputs(ggml_context * ctx, ggml_tensor *& q, ggml_tensor *& k, ggml_tensor *& v,
             ggml_tensor *& beta, ggml_tensor *& decay, ggml_tensor *& state) {
         const int64_t N = T * n_seqs;
-        q     = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, D,  H, N);
-        k     = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, D,  H, R, N);
-        v     = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, Dv, H, R, N);
+        if (strided) {
+            const int64_t C = H * (D + R * (D + Dv));
+            ggml_tensor * mixed = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, C, N);
+            ggml_set_name(mixed, "mixed");
+            const size_t es = sizeof(float);
+            q = ggml_view_3d(ctx, mixed, D, H, N, D * es, C * es, 0);
+            k = ggml_view_4d(ctx, mixed, D, H, R, N, D * es, H * D * es, C * es, H * D * es);
+            v = ggml_view_4d(ctx, mixed, Dv, H, R, N, Dv * es, H * Dv * es, C * es, H * D * (1 + R) * es);
+        } else {
+            q = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, D,  H, N);
+            k = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, D,  H, R, N);
+            v = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, Dv, H, R, N);
+            ggml_set_name(q, "q");
+            ggml_set_name(k, "k");
+            ggml_set_name(v, "v");
+        }
         beta  = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, H, R, N);
         decay = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, H, N);
         state = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, D, Dv, H, n_seqs);
-        ggml_set_name(q, "q");
-        ggml_set_name(k, "k");
-        ggml_set_name(v, "v");
         ggml_set_name(beta, "beta");
         ggml_set_name(decay, "decay");
         ggml_set_name(state, "state");
-        q = ggml_l2_norm(ctx, q, 1e-6f);
-        k = ggml_l2_norm(ctx, k, 1e-6f);
+        if (!strided) {
+            q = ggml_l2_norm(ctx, q, 1e-6f);
+            k = ggml_l2_norm(ctx, k, 1e-6f);
+        }
     }
 
     ggml_tensor * build_graph(ggml_context * ctx) override {
+        init_calls = 0;
+        eval_rounds = 0;
+        lens = lens0;
         ggml_tensor * q, * k, * v, * beta, * decay, * state;
         make_inputs(ctx, q, k, v, beta, decay, state);
         ggml_tensor * out = ggml_gdp_net(ctx, q, k, v, beta, decay, state, n_snap);
-        if (!lens.empty()) {
+        if (!lens0.empty()) {
             ggml_tensor * l = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, n_seqs);
             ggml_set_name(l, "lens");
             ggml_gdp_net_set_seq_len(out, l);
@@ -9793,6 +9826,8 @@ struct test_gdp_net : public test_case {
     }
 
     void initialize_tensors(ggml_context * ctx) override {
+        // call 0 = first run, call 1 = the replay: same graph and pointers, different lengths and data
+        lens = (init_calls++ % 2 == 1 && !lens1.empty()) ? lens1 : lens0;
         for (ggml_tensor * t = ggml_get_first_tensor(ctx); t != nullptr; t = ggml_get_next_tensor(ctx, t)) {
             if (ggml_is_view_op(t->op)) { continue; }
             if (strcmp(t->name, "lens") == 0) {
@@ -9803,10 +9838,44 @@ struct test_gdp_net : public test_case {
                 init_tensor_uniform(t, 0.05f, 0.98f);
             } else if (strcmp(t->name, "state") == 0) {
                 init_tensor_uniform(t, -0.5f, 0.5f);
+            } else if (strcmp(t->name, "mixed") == 0) {
+                init_tensor_uniform(t, -0.08f, 0.08f);      // |k| ~ 0.5: the unnormalised delta rule stays stable
             } else {
                 init_tensor_uniform(t);
             }
         }
+    }
+
+    // which arithmetic ran: the backend counts launches per device and arithmetic (CUDA only; other backends have no counter)
+    typedef int64_t (*gdp_count_t)(ggml_backend_t, int);
+    static gdp_count_t gdp_counter(ggml_backend_t backend) {
+        ggml_backend_reg_t reg = ggml_backend_dev_backend_reg(ggml_backend_get_device(backend));
+        return reg ? (gdp_count_t) ggml_backend_reg_get_proc_address(reg, "ggml_backend_cuda_gdp_dispatch_count") : nullptr;
+    }
+
+    void before_backend_eval(ggml_backend_t backend) override {
+        ++eval_rounds;
+        gdp_count_t f = gdp_counter(backend);
+        before_cnt[0] = f ? f(backend, 0) : -1;
+        before_cnt[1] = f ? f(backend, 1) : -1;
+    }
+
+    bool verify_backend_result(ggml_backend_t backend) override {
+        gdp_count_t f = gdp_counter(backend);
+        // first round only: a replayed CUDA graph does not enqueue the kernel again
+        if (!uses_gdp() || f == nullptr || before_cnt[0] < 0 || eval_rounds != 1) {
+            return true;
+        }
+        const char * e = getenv("GGML_CUDA_GDP_RANK3");
+        const bool want_rank3 = e != nullptr && e[0] != '\0' && atoi(e) != 0;
+        const int64_t d_seq = f(backend, 0) - before_cnt[0];
+        const int64_t d_r3  = f(backend, 1) - before_cnt[1];
+        const bool ok = want_rank3 ? (d_r3 > 0 && d_seq == 0) : (d_seq > 0 && d_r3 == 0);
+        if (!ok) {
+            printf("[GDP_NET] wrong arithmetic dispatched: wanted %s, launches sequential=%lld rank3=%lld ",
+                   want_rank3 ? "rank3" : "sequential", (long long) d_seq, (long long) d_r3);
+        }
+        return ok;
     }
 
     double err(const float * a, const float * b, size_t n) override {
@@ -9829,7 +9898,8 @@ struct test_gdp_net : public test_case {
                 for (size_t i = 0; i < (size_t) (H * D * Dv); ++i) { acc(base + i); }
             }
         }
-        return num / std::max(den, DBL_MIN);
+        const double r = num / std::max(den, DBL_MIN);
+        return std::isfinite(r) ? r : INFINITY;
     }
 };
 
@@ -9846,6 +9916,9 @@ struct test_gdp_net_vs_padded : public test_gdp_net {
 
     std::string op_desc(ggml_tensor *) override { return mode == 0 ? "GDP_NET_VS_PADDED" : mode == 1 ? "GDP_NET_FUSED" : "GDP_NET_PADDED3"; }
     std::string vars() override { return test_gdp_net::vars() + ",mode=" + std::to_string(mode); }
+    bool uses_gdp() override { return mode != 2; }
+    // every slot is written in these cases, so the ordinary non-finite check applies to the whole output
+    bool allow_nonfinite_compare() override { return false; }
 
     ggml_tensor * build_graph(ggml_context * ctx) override {
         ggml_tensor * q, * k, * v, * beta, * decay, * state;
@@ -9883,6 +9956,7 @@ struct test_gdp_net_vs_padded : public test_gdp_net {
         if (n != fused_n + ref_n) { return INFINITY; }
         // 1) backend against CPU, whole output
         double worst = nmse(a, b, n);
+        if (!std::isfinite(worst)) { return INFINITY; }
         // 2) fused part against the padded graph, both from the backend under test
         const float * f = a;
         const float * r = a + fused_n;
@@ -9914,7 +9988,7 @@ struct test_gdp_net_vs_padded : public test_gdp_net {
             }
         }
         worst = std::max(worst, num / std::max(den, DBL_MIN));
-        return worst;
+        return std::isfinite(worst) && !std::isnan(num) ? worst : INFINITY; // NaN must fail, not slip past "err > max"
     }
 };
 
@@ -9943,6 +10017,16 @@ static void add_gdp_net_cases(std::vector<std::unique_ptr<test_case>> & cases, b
         cases.emplace_back(new test_gdp_net(4, 19, 3, 5, {19, 1, 7}));
         cases.emplace_back(new test_gdp_net(4, 1, 3, 2, {1, 0, 1}));
         cases.emplace_back(new test_gdp_net(4, 40, 4, 3, {40, 17, 0, 33}));
+        // q, k, v as strided views of one conv-output-like buffer (the model's layout)
+        cases.emplace_back(new test_gdp_net(6, 1, 1, 1, {}, {}, true));
+        cases.emplace_back(new test_gdp_net(6, 5, 2, 3, {}, {}, true));
+        cases.emplace_back(new test_gdp_net(4, 20, 2, 2, {}, {}, true));
+        cases.emplace_back(new test_gdp_net(4, 9, 3, 3, {9, 2, 0}, {}, true));
+        // the same graph run twice with different lengths (and new data) in the second run
+        cases.emplace_back(new test_gdp_net(6, 8, 4, 4, {8, 3, 5, 0}, {2, 8, 0, 6}));
+        cases.emplace_back(new test_gdp_net(4, 19, 3, 5, {19, 1, 7}, {3, 19, 19}));
+        cases.emplace_back(new test_gdp_net(4, 1, 3, 2, {1, 0, 1}, {0, 1, 1}));
+        cases.emplace_back(new test_gdp_net(4, 20, 2, 3, {20, 5}, {0, 20}, true));
         // against the unfused padded graph on the same backend
         cases.emplace_back(new test_gdp_net_vs_padded(2, 1, 1, 1));
         cases.emplace_back(new test_gdp_net_vs_padded(2, 5, 2, 3));

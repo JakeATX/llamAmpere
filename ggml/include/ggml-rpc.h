@@ -17,7 +17,8 @@ extern "C" {
 // 115: + GGML_OP_TOP_K_ROWS_PACKED.
 // 116-117: + GGML_OP_QWEN4_ATTN_GATE_MUL, GGML_OP_QWEN4_MTP_COMB.
 // 118: + GGML_OP_DFLASH2_CONV.
-// 120 (M5-GDP): + GGML_OP_GDP_NET (after DFLASH2_CONV; shifts UNARY..SIGMOID_BACK).
+// 120 (M5-GDP): + GGML_OP_GDP_NET, appended last (before COUNT): existing op ids are unchanged, so an older peer that does not use
+// the new op still interoperates; a peer that sends it to an older server is rejected by the server's op-count check.
 // 119 (UPSYNC09): upstream catch-up to a48159cd9: RPC supports_op cache (protocol-visible op layout unchanged).
 static_assert(GGML_OP_COUNT == 119, "GGML_OP_COUNT has changed - update RPC_PROTO_PATCH_VERSION");
 #endif

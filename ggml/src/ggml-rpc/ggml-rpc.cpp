@@ -1578,6 +1578,9 @@ static bool rpc_check_node(const ggml_tensor * node) {
     if (ggml_op_is_empty(node->op)) {
         return true;
     }
+    if (node->op == GGML_OP_GDP_NET && !ggml_gdp_net_valid(node)) {
+        return false; // shapes, strides, snapshot count and lens must be consistent before any backend reads them
+    }
     if (ggml_nelements(node) > 0 && node->buffer == nullptr) {
         return false;
     }

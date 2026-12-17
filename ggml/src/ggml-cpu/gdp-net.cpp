@@ -17,18 +17,11 @@ static int64_t gdp_work_floats(const ggml_tensor * dst) {
 }
 
 bool ggml_cpu_gdp_net_supports(const ggml_tensor * dst) {
-    for (int i = 0; i < 6; ++i) {
-        if (dst->src[i] == nullptr || dst->src[i]->type != GGML_TYPE_F32) {
-            return false;
-        }
-    }
-    const ggml_tensor * lens = dst->src[6];
-    return dst->type == GGML_TYPE_F32 && ggml_is_contiguous(dst) &&
-           (lens == nullptr || lens->type == GGML_TYPE_I32) &&
-           dst->src[0]->nb[0] == sizeof(float) && dst->src[1]->nb[0] == sizeof(float) && dst->src[2]->nb[0] == sizeof(float);
+    return ggml_gdp_net_valid(dst); // the one shared validator (types, shapes, strides, lens, result size)
 }
 
 size_t ggml_cpu_gdp_net_work_size(const ggml_tensor * dst, int n_threads) {
+    GGML_ASSERT(ggml_gdp_net_valid(dst)); // D, Dv <= 4096 there: the scratch size below cannot overflow
     return (size_t) gdp_work_floats(dst) * sizeof(float) * (size_t) n_threads;
 }
 

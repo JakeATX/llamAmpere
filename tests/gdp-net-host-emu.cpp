@@ -2,6 +2,11 @@
 //   nice g++ -O1 -std=c++17 -pthread tests/gdp-net-host-emu.cpp -o /tmp/gdp-emu && nice taskset -c 0,1 /tmp/gdp-emu   (~25 s)
 // Host emulation of the gdp_net_cuda kernel body: one OS thread per CUDA thread, pthread barriers for
 // __syncthreads and per-warp barriers for __shfl_xor_sync. Checks the real kernel source's index math and maths.
+#if defined(_MSC_VER) || defined(_WIN32)
+// needs POSIX pthread barriers: skipped on native Windows / MSVC builds
+#include <cstdio>
+int main() { std::puts("gdp-net-host-emu: skipped (POSIX threads required)"); return 0; }
+#else
 #include <cstdint>
 #include <cmath>
 #include <cstdio>
@@ -121,3 +126,5 @@ int main() {
     ALL(false) ALL(true)
     printf(ok ? "ALL PASS\n" : "FAILED\n"); return ok ? 0 : 1;
 }
+
+#endif // _MSC_VER || _WIN32

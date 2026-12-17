@@ -29080,6 +29080,14 @@ static void * ggml_backend_cuda_reg_get_proc_address(ggml_backend_reg_t reg, con
         };
     }
     if (strcmp(name, "ggml_backend_cuda_gdn_record") == 0) { return (void *) ggml_backend_cuda_gdn_record; }
+    if (strcmp(name, "ggml_backend_cuda_gdp_dispatch_count") == 0) { // (backend, rank3) -> launches enqueued on its device
+        return (void *) +[](ggml_backend_t backend, int rank3) -> int64_t {
+            if (!ggml_backend_is_cuda(backend)) {
+                return -1;
+            }
+            return (int64_t) ggml_cuda_gdp_net_dispatch_count(((ggml_backend_cuda_context *) backend->context)->device, rank3 != 0);
+        };
+    }
     if (strcmp(name, "ggml_backend_cuda_nk_q6k_head_run") == 0) {
         return (void *)ggml_backend_cuda_nk_q6k_head_run;
     }

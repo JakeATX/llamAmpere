@@ -316,36 +316,32 @@ static bool gdp_rank3_env() {
     return on;
 }
 
+// per device and arithmetic: launches enqueued, and whether the ENGAGED line was printed
+static std::atomic<uint64_t> g_gdp_launches[GGML_CUDA_MAX_DEVICES][2];
+
+uint64_t ggml_cuda_gdp_net_dispatch_count(int device, bool rank3) {
+    if (device < 0 || device >= GGML_CUDA_MAX_DEVICES) {
+        return 0;
+    }
+    return g_gdp_launches[device][rank3 ? 1 : 0].load(std::memory_order_relaxed);
+}
+
 bool ggml_cuda_gdp_net_supported(const ggml_tensor * op) {
 #if defined(GGML_USE_HIP) || defined(GGML_USE_MUSA)
     GGML_UNUSED(op);
     return false; // 32-lane warps assumed
 #else
-    if (op == nullptr || op->op != GGML_OP_GDP_NET || op->type != GGML_TYPE_F32) {
+    // the shared validator: types, shapes, strides (multiples of 4 bytes), lens size, n_snap and T limits, result size.
+    // T <= GGML_GDP_MAX_TOKENS_PER_SEQ (2^20) there keeps every int token counter and tile step in this kernel in range.
+    if (!ggml_gdp_net_valid(op)) {
         return false;
     }
-    for (int i = 0; i < 6; ++i) {
-        if (op->src[i] == nullptr || op->src[i]->type != GGML_TYPE_F32) {
-            return false;
-        }
-    }
-    const ggml_tensor * lens = op->src[6];
-    if (lens != nullptr && (lens->type != GGML_TYPE_I32 || !ggml_is_contiguous(lens))) {
-        return false;
-    }
-    const ggml_tensor * q = op->src[0];
-    const ggml_tensor * k = op->src[1];
-    const ggml_tensor * v = op->src[2];
-    return q->ne[0] == GDP_D && v->ne[0] == GDP_DV && k->ne[2] == GDP_R &&
-           q->nb[0] == sizeof(float) && k->nb[0] == sizeof(float) && v->nb[0] == sizeof(float) &&
-           ggml_is_contiguous(op) && ggml_is_contiguous(op->src[5]) &&
-           ggml_is_contiguous(op->src[3]) && ggml_is_contiguous(op->src[4]) &&
-           q->ne[1] <= 65535 && op->src[5]->ne[3] <= 65535;
+    return op->src[0]->ne[0] == GDP_D && op->src[2]->ne[0] == GDP_DV && op->src[1]->ne[2] == GDP_R;
 #endif
 }
 
 template <int NW, int NC, int TILE, bool RANK3>
-static void gdp_launch(cudaStream_t stream, const ggml_tensor * dst, const char * path) {
+static void gdp_launch(ggml_backend_cuda_context & ctx, const ggml_tensor * dst, const char * path) {
     const ggml_tensor * q = dst->src[0];
     const ggml_tensor * k = dst->src[1];
     const ggml_tensor * v = dst->src[2];
@@ -360,13 +356,7 @@ static void gdp_launch(cudaStream_t stream, const ggml_tensor * dst, const char 
     const dim3 grid((unsigned) H, (unsigned) S, GDP_DV / (NW * NC));
     const dim3 block(32, NW);
 
-    static std::atomic<bool> logged{false};
-    if (!logged.exchange(true)) {
-        fprintf(stderr, "[M5-GDP] fused gdp_net CUDA engaged: path=%s rank3=%d (GGML_CUDA_GDP_RANK3=1 enables the one-pass rank-3 variant, off by default)\n",
-                path, RANK3 ? 1 : 0);
-    }
-
-    gdp_net_cuda<NW, NC, TILE, RANK3><<<grid, block, 0, stream>>>(
+    gdp_net_cuda<NW, NC, TILE, RANK3><<<grid, block, 0, ctx.stream()>>>(
         (const float *) q->data, (const float *) k->data, (const float *) v->data,
         (const float *) dst->src[3]->data, (const float *) dst->src[4]->data,
         (const float *) dst->src[5]->data,
@@ -378,21 +368,31 @@ static void gdp_launch(cudaStream_t stream, const ggml_tensor * dst, const char 
         v->nb[1] / es, v->nb[2] / es, v->nb[3] / es,
         1.0f / sqrtf((float) GDP_D));
     CUDA_CHECK(cudaGetLastError());
+
+    // only after the launch (or its capture into a graph) was accepted: count it, and print once per device and arithmetic
+    const int dev = ctx.device;
+    if (dev >= 0 && dev < GGML_CUDA_MAX_DEVICES) {
+        const uint64_t prev = g_gdp_launches[dev][RANK3 ? 1 : 0].fetch_add(1, std::memory_order_relaxed);
+        if (prev == 0) {
+            fprintf(stderr, "[M5-GDP] fused gdp_net CUDA engaged on device %d: launch accepted, path=%s arithmetic=%s "
+                            "(GGML_CUDA_GDP_RANK3=1 selects the one-pass rank-3 arithmetic, off by default)\n",
+                    dev, path, RANK3 ? "rank3" : "sequential");
+        }
+    }
 }
 
 void ggml_cuda_gdp_net(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
     GGML_ASSERT(ggml_cuda_gdp_net_supported(dst));
-    cudaStream_t stream = ctx.stream();
 
     const int64_t T     = dst->src[0]->ne[2] / dst->src[5]->ne[3];
     const bool    rank3 = gdp_rank3_env();
 
     if (T == 1) {
-        rank3 ? gdp_launch<2, 2, 1, true >(stream, dst, "decode") : gdp_launch<2, 2, 1, false>(stream, dst, "decode");
+        rank3 ? gdp_launch<2, 2, 1, true >(ctx, dst, "decode") : gdp_launch<2, 2, 1, false>(ctx, dst, "decode");
     } else if (T <= 8) {
-        rank3 ? gdp_launch<4, 4, 8, true >(stream, dst, "draft")  : gdp_launch<4, 4, 8, false>(stream, dst, "draft");
+        rank3 ? gdp_launch<4, 4, 8, true >(ctx, dst, "draft")  : gdp_launch<4, 4, 8, false>(ctx, dst, "draft");
     } else {
-        rank3 ? gdp_launch<4, 4, 16, true>(stream, dst, "prefill") : gdp_launch<4, 4, 16, false>(stream, dst, "prefill");
+        rank3 ? gdp_launch<4, 4, 16, true>(ctx, dst, "prefill") : gdp_launch<4, 4, 16, false>(ctx, dst, "prefill");
     }
 }
 

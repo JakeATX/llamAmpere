@@ -1749,7 +1749,6 @@ static const char * GGML_OP_NAME[GGML_OP_COUNT] = {
     "QWEN4_ATTN_GATE_MUL",
     "QWEN4_MTP_COMB",
     "DFLASH2_CONV",
-    "GDP_NET",
 
     "UNARY",
 
@@ -1770,6 +1769,8 @@ static const char * GGML_OP_NAME[GGML_OP_COUNT] = {
     "SLEEP",
 
     "SIGMOID_BACK",
+
+    "GDP_NET",
 };
 
 static_assert(GGML_OP_COUNT == 119, "GGML_OP_COUNT != 119");
@@ -1884,7 +1885,6 @@ static const char * GGML_OP_SYMBOL[GGML_OP_COUNT] = {
     "qwen4_attn_gate_mul(cur, q_full)",
     "qwen4_mtp_comb(token, hidden)",
     "dflash2_conv(hidden, dynamic, base)",
-    "gdp_net(q, k, v, beta, decay, state)",
 
     "unary(x)",
 
@@ -1905,6 +1905,8 @@ static const char * GGML_OP_SYMBOL[GGML_OP_COUNT] = {
     "sleep(x)",
 
     "sigmoid_back(x)",
+
+    "gdp_net(q, k, v, beta, decay, state)",
 };
 
 static_assert(GGML_OP_COUNT == 119, "GGML_OP_COUNT != 119");
@@ -9031,6 +9033,111 @@ struct ggml_tensor * ggml_dflash2_conv(
 
 // ggml_gdp_net
 
+static bool gdp_mul(int64_t a, int64_t b, int64_t * r) {
+    if (a < 0 || b < 0 || (a != 0 && b > INT64_MAX / a)) {
+        return false;
+    }
+    *r = a * b;
+    return true;
+}
+
+// q, k, v: rows of floats, strides and the view offset multiples of the element size
+static bool gdp_float_view_ok(const struct ggml_tensor * t) {
+    if (t->nb[0] != sizeof(float) || !ggml_is_contiguous_rows(t)) {
+        return false;
+    }
+    for (int i = 1; i < GGML_MAX_DIMS; ++i) {
+        if (t->nb[i] % sizeof(float) != 0) {
+            return false;
+        }
+    }
+    if (t->view_src != NULL && t->view_offs % sizeof(float) != 0) {
+        return false;
+    }
+    return t->data == NULL || (uintptr_t) t->data % sizeof(float) == 0;
+}
+
+// shared by the constructor and ggml_gdp_net_valid; out_ne = the result's ne[0], ne[1]
+static bool gdp_net_check(
+        const struct ggml_tensor * q, const struct ggml_tensor * k, const struct ggml_tensor * v,
+        const struct ggml_tensor * beta, const struct ggml_tensor * decay, const struct ggml_tensor * state,
+        const struct ggml_tensor * lens, int64_t n_snap, int64_t out_ne[2]) {
+    if (!q || !k || !v || !beta || !decay || !state) {
+        return false;
+    }
+    if (q->type != GGML_TYPE_F32 || k->type != GGML_TYPE_F32 || v->type != GGML_TYPE_F32 ||
+        beta->type != GGML_TYPE_F32 || decay->type != GGML_TYPE_F32 || state->type != GGML_TYPE_F32) {
+        return false;
+    }
+    if (!gdp_float_view_ok(q) || !gdp_float_view_ok(k) || !gdp_float_view_ok(v)) {
+        return false;
+    }
+    const struct ggml_tensor * flat[3] = { beta, decay, state };
+    for (int i = 0; i < 3; ++i) {
+        if (!ggml_is_contiguous(flat[i]) || (flat[i]->data != NULL && (uintptr_t) flat[i]->data % sizeof(float) != 0)) {
+            return false;
+        }
+    }
+    if (n_snap < 1 || n_snap > GGML_GDP_MAX_SNAP) {
+        return false;
+    }
+
+    const int64_t D  = q->ne[0];
+    const int64_t H  = q->ne[1];
+    const int64_t N  = q->ne[2];
+    const int64_t R  = k->ne[2];
+    const int64_t Dv = v->ne[0];
+    const int64_t S  = state->ne[3];
+
+    if (D < 1 || D > 4096 || Dv < 1 || Dv > 4096 || R < 1 || R > 16 || H < 1 || H > 65535 || S < 1 || S > 65535 || N < 1) {
+        return false;
+    }
+    if (q->ne[3] != 1 || k->ne[3] != N || v->ne[3] != N || k->ne[0] != D || k->ne[1] != H ||
+        v->ne[1] != H || v->ne[2] != R) {
+        return false;
+    }
+    if (beta->ne[0] != H || beta->ne[1] != R || beta->ne[2] != N || beta->ne[3] != 1 ||
+        decay->ne[0] != H || decay->ne[1] != N || decay->ne[2] != 1 || decay->ne[3] != 1 ||
+        state->ne[0] != D || state->ne[1] != Dv || state->ne[2] != H) {
+        return false;
+    }
+    if (N % S != 0 || N / S > GGML_GDP_MAX_TOKENS_PER_SEQ) {
+        return false;
+    }
+    if (lens != NULL && (lens->type != GGML_TYPE_I32 || !ggml_is_contiguous(lens) || ggml_nelements(lens) != S ||
+            (lens->data != NULL && (uintptr_t) lens->data % sizeof(int32_t) != 0))) {
+        return false;
+    }
+
+    // result [Dv*H, N + n_snap*D*S] F32: every product checked, and the byte count must fit
+    int64_t snap_rows, rows, ne0, elems, bytes;
+    if (!gdp_mul(n_snap, D, &snap_rows) || !gdp_mul(snap_rows, S, &snap_rows) || snap_rows > INT64_MAX - N) {
+        return false;
+    }
+    rows = N + snap_rows;
+    if (!gdp_mul(Dv, H, &ne0) || !gdp_mul(ne0, rows, &elems) || !gdp_mul(elems, (int64_t) sizeof(float), &bytes)) {
+        return false;
+    }
+    if ((uint64_t) bytes > (uint64_t) SIZE_MAX) {
+        return false;
+    }
+    out_ne[0] = ne0;
+    out_ne[1] = rows;
+    return true;
+}
+
+bool ggml_gdp_net_valid(const struct ggml_tensor * op) {
+    if (op == NULL || op->op != GGML_OP_GDP_NET || op->type != GGML_TYPE_F32) {
+        return false;
+    }
+    int64_t ne[2];
+    const int32_t n_snap = ggml_get_op_params_i32(op, 0);
+    if (!gdp_net_check(op->src[0], op->src[1], op->src[2], op->src[3], op->src[4], op->src[5], op->src[6], n_snap, ne)) {
+        return false;
+    }
+    return op->ne[0] == ne[0] && op->ne[1] == ne[1] && op->ne[2] == 1 && op->ne[3] == 1 && ggml_is_contiguous(op);
+}
+
 struct ggml_tensor * ggml_gdp_net(
         struct ggml_context * ctx,
         struct ggml_tensor  * q,
@@ -9040,30 +9147,10 @@ struct ggml_tensor * ggml_gdp_net(
         struct ggml_tensor  * decay,
         struct ggml_tensor  * state,
         int64_t               n_snap) {
-    GGML_ASSERT(q && k && v && beta && decay && state);
-    GGML_ASSERT(q->type == GGML_TYPE_F32 && k->type == GGML_TYPE_F32 && v->type == GGML_TYPE_F32);
-    GGML_ASSERT(beta->type == GGML_TYPE_F32 && decay->type == GGML_TYPE_F32 && state->type == GGML_TYPE_F32);
-    GGML_ASSERT(ggml_is_contiguous_rows(q) && ggml_is_contiguous_rows(k) && ggml_is_contiguous_rows(v));
-    GGML_ASSERT(ggml_is_contiguous(beta) && ggml_is_contiguous(decay) && ggml_is_contiguous(state));
-    GGML_ASSERT(n_snap >= 1 && n_snap <= INT32_MAX);
+    int64_t ne2[2];
+    GGML_ASSERT(gdp_net_check(q, k, v, beta, decay, state, NULL, n_snap, ne2) && "ggml_gdp_net: invalid shapes, types or strides");
 
-    const int64_t D  = q->ne[0];
-    const int64_t H  = q->ne[1];
-    const int64_t N  = q->ne[2];
-    const int64_t R  = k->ne[2];
-    const int64_t Dv = v->ne[0];
-    const int64_t S  = state->ne[3];
-
-    GGML_ASSERT(D > 0 && H > 0 && N > 0 && R > 0 && Dv > 0 && S > 0);
-    GGML_ASSERT(q->ne[3] == 1 && k->ne[3] == N && v->ne[3] == N);
-    GGML_ASSERT(k->ne[0] == D && k->ne[1] == H);
-    GGML_ASSERT(v->ne[1] == H && v->ne[2] == R);
-    GGML_ASSERT(beta->ne[0] == H && beta->ne[1] == R && beta->ne[2] == N && beta->ne[3] == 1);
-    GGML_ASSERT(decay->ne[0] == H && decay->ne[1] == N && decay->ne[2] == 1 && decay->ne[3] == 1);
-    GGML_ASSERT(state->ne[0] == D && state->ne[1] == Dv && state->ne[2] == H);
-    GGML_ASSERT(N % S == 0);
-
-    const int64_t ne[4] = { Dv * H, N + n_snap * D * S, 1, 1 };
+    const int64_t ne[4] = { ne2[0], ne2[1], 1, 1 };
     struct ggml_tensor * result = ggml_new_tensor(ctx, GGML_TYPE_F32, 4, ne);
 
     ggml_set_op_params_i32(result, 0, (int32_t) n_snap);

@@ -570,7 +570,6 @@ extern "C" {
         GGML_OP_QWEN4_ATTN_GATE_MUL,
         GGML_OP_QWEN4_MTP_COMB,
         GGML_OP_DFLASH2_CONV,
-        GGML_OP_GDP_NET,
 
         GGML_OP_UNARY,
 
@@ -591,6 +590,8 @@ extern "C" {
         GGML_OP_SLEEP,
 
         GGML_OP_SIGMOID_BACK,
+
+        GGML_OP_GDP_NET, // appended last: existing op ids (sent as numbers over RPC) do not move
 
         GGML_OP_COUNT,
     };
@@ -3191,6 +3192,17 @@ extern "C" {
 
     // lens: I32 [n_seqs], 0 <= lens[s] <= T = N / n_seqs. Without it every sequence has T tokens.
     GGML_API void ggml_gdp_net_set_seq_len(struct ggml_tensor * gdp, struct ggml_tensor * lens);
+
+    // limits enforced by the validator
+    #define GGML_GDP_MAX_SNAP 64            // n_snap
+    #define GGML_GDP_MAX_TOKENS_PER_SEQ (1 << 20) // T
+
+    // The one shape / type / stride / output-size check, used by the constructor and by every backend's supports_op
+    // (and so for nodes rebuilt from the wire): all six inputs present and F32, sizes consistent (lens, when given, is
+    // an I32 vector of exactly n_seqs), q/k/v rows contiguous with strides and offsets that are multiples of 4 bytes,
+    // beta/decay/state contiguous, n_snap in [1, GGML_GDP_MAX_SNAP], T <= GGML_GDP_MAX_TOKENS_PER_SEQ, the result
+    // shape equal to what the constructor builds, and no size computation overflowing.
+    GGML_API bool ggml_gdp_net_valid(const struct ggml_tensor * op);
 
     // TurboQuant Walsh-Hadamard Transform (O(d log d) rotation for KV cache compression)
     // Applies WHT rotation to 128-element groups along ne[0]: sign1 → butterfly → sign2 → normalize
