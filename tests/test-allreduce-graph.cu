@@ -3001,6 +3001,29 @@ static uint64_t test_fuse_norm_and_tag3(
                     (int) d_t9, (int) d_off, (int) d_alias, (int) d_dev, (int) d_eps, (int) d_fp32, (int) d_vec,
                     all_ok ? "PASS" : "FAIL");
         if (!all_ok) { total_diffs += 1; }
+
+        // The 8-bit wire is per tensor. With GGML_CUDA_AR_Q8=1 the fused BF16 path must still take a tensor under the Q8
+        // threshold (small decode tensor, 4 x 2048 F32 = 32,768 B) and decline one at or over it.
+        {
+            ggml_cuda_ar_pipeline * p_q8_small = nullptr, * p_q8_big = nullptr;
+            set_env_var("GGML_CUDA_AR_Q8", "1");
+            set_env_var("GGML_CUDA_AR_Q8_THRESHOLD", "65536");
+            p_q8_small = ggml_cuda_ar_pipeline_init(devs, 2);
+            set_env_var("GGML_CUDA_AR_Q8_THRESHOLD", "16384");
+            p_q8_big = ggml_cuda_ar_pipeline_init(devs, 2);
+            set_env_var("GGML_CUDA_AR_Q8", "0");
+            set_env_var("GGML_CUDA_AR_Q8_THRESHOLD", nullptr);
+            const bool q8_on     = p_q8_small && p_q8_big && ggml_cuda_ar_pipeline_is_q8(p_q8_small) && ggml_cuda_ar_pipeline_is_q8(p_q8_big);
+            const bool fits_fn   = ggml_cuda_ar_fuse_norm_fits(p_fn, tp, tx, tr, tn, tg, tm); // control: same tensors, Q8 off
+            const bool q8_small  = q8_on && ggml_cuda_ar_fuse_norm_fits(p_q8_small, tp, tx, tr, tn, tg, tm);  // below threshold: fused
+            const bool q8_big    = q8_on && !ggml_cuda_ar_fuse_norm_fits(p_q8_big, tp, tx, tr, tn, tg, tm);   // over threshold: declines
+            const bool q8_ok     = q8_on && fits_fn && q8_small && q8_big;
+            std::printf("UNIT fuse_norm_q8_per_tensor q8_on=%d control_fits=%d below_thr_fits=%d over_thr_declines=%d %s\n",
+                        (int) q8_on, (int) fits_fn, (int) q8_small, (int) q8_big, q8_ok ? "PASS" : "FAIL");
+            if (!q8_ok) { total_diffs += 1; }
+            if (p_q8_small) { ggml_cuda_ar_pipeline_free(p_q8_small); }
+            if (p_q8_big)   { ggml_cuda_ar_pipeline_free(p_q8_big); }
+        }
         for (int d = 0; d < 2; ++d) { ggml_backend_buffer_free(bufs[d]); ggml_free(ctx[d]); }
         ggml_cuda_ar_pipeline_free(p_fp32);
         ggml_cuda_ar_pipeline_free(p_fn);
