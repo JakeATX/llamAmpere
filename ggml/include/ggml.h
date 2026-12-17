@@ -3448,8 +3448,8 @@ extern "C" {
     // streams: F32 [n_embd, 3, n_tokens]; any element strides (a stream-innermost [3, n_embd*n_tokens] tensor passes as the
     //          permuted view with nb = {12, 4, 12*n_embd}); the stream index is the second dimension
     // update:  F32 [n_embd, n_tokens] with nb[0] == 4, or NULL = read only (S' = S, nothing is written back)
-    // mix:     F32 [3, 3], mix[o*3 + i] = coefficient of input stream i in output stream o (ggml ne = {3 in, 3 out}); NULL if update is NULL
-    // wscale:  F32 [3]; NULL if update is NULL
+    // mix:     F32 [3, 3] (ne exactly {3, 3, 1, 1}), mix[o*3 + i] = coefficient of input stream i in output stream o (ggml ne = {3 in, 3 out}); NULL if update is NULL
+    // wscale:  F32 [3] (ne {3, 1, 1, 1}); NULL if update is NULL
     // rd0, rd1: F32 [3] read weights; gamma0, gamma1: F32 [n_embd] norm weights. rd1 and gamma1 are NULL or both set.
     //
     // result: F32 [n_embd, 3*(update != NULL) + n_read, n_tokens], contiguous. With an update, slots 0..2 are the new

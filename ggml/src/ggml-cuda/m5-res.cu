@@ -36,6 +36,40 @@ static __device__ __forceinline__ float m5_res_warp_sum(float v) {
     return v;
 }
 
+static __device__ __forceinline__ float m5_res_warp_max(float v) {
+#pragma unroll
+    for (int o = 16; o > 0; o >>= 1) {
+        v = fmaxf(v, __shfl_xor_sync(0xffffffffu, v, o, 32));
+    }
+    return v;
+}
+
+// block-wide sum (or max) of two values; result in tot[0], tot[1] (read after this returns). Every thread of the block must call it.
+// red: NW x 2 floats of shared memory, reusable by a later call (the barriers order the reuse)
+template <int NW, bool MAX>
+static __device__ __forceinline__ void m5_res_block2(float a, float b, float (*red)[NW], float * tot) {
+    const int lane = threadIdx.x & 31;
+    const int wid  = threadIdx.x >> 5;
+    a = MAX ? m5_res_warp_max(a) : m5_res_warp_sum(a);
+    b = MAX ? m5_res_warp_max(b) : m5_res_warp_sum(b);
+    if (lane == 0) {
+        red[0][wid] = a;
+        red[1][wid] = b;
+    }
+    __syncthreads();
+    if (wid == 0) {
+        float x = lane < NW ? red[0][lane] : (MAX ? 0.0f : 0.0f);
+        float y = lane < NW ? red[1][lane] : 0.0f;
+        x = MAX ? m5_res_warp_max(x) : m5_res_warp_sum(x);
+        y = MAX ? m5_res_warp_max(y) : m5_res_warp_sum(y);
+        if (lane == 0) {
+            tot[0] = x;
+            tot[1] = y;
+        }
+    }
+    __syncthreads();
+}
+
 // a0*x0 + a1*x1 + a2*x2 in this order; fma selects fused multiply-adds
 static __device__ __forceinline__ float m5_res_dot3(const float * a, float x0, float x1, float x2, bool fma) {
     if (fma) {
@@ -62,8 +96,6 @@ static __global__ void __launch_bounds__(NT) m5_res_kernel(
     const int64_t t    = blockIdx.x;
     const int     tid  = threadIdx.x;
     const bool    fma  = use_fma != 0;
-    const int     lane = tid & 31;
-    const int     wid  = tid >> 5;
 
     float m[9] = {0, 0, 0, 0, 0, 0, 0, 0, 0};
     float w[3] = {0, 0, 0};
@@ -118,36 +150,52 @@ static __global__ void __launch_bounds__(NT) m5_res_kernel(
         }
     }
 
-    ss0 = m5_res_warp_sum(ss0);
-    ss1 = m5_res_warp_sum(ss1);
-    if (lane == 0) {
-        s_red[0][wid] = ss0;
-        s_red[1][wid] = ss1;
-    }
-    __syncthreads();
-    if (wid == 0) {
-        float x = lane < NW ? s_red[0][lane] : 0.0f;
-        float y = lane < NW ? s_red[1][lane] : 0.0f;
-        x = m5_res_warp_sum(x);
-        y = m5_res_warp_sum(y);
-        if (lane == 0) {
-            s_tot[0] = x;
-            s_tot[1] = y;
-        }
-    }
-    __syncthreads();
+    m5_res_block2<NW, false>(ss0, ss1, s_red, s_tot);
 
-    const float sc0 = rsqrtf(s_tot[0] / (float) E + eps);
-    const float sc1 = rsqrtf(s_tot[1] / (float) E + eps);
+    // The fast path is the plain sum of squares. It overflows only when some |v| is above about 1e17 (a square or the sum
+    // exceeds FLT_MAX while the true rms is finite): then, block-uniformly, both reads are redone on values scaled by
+    // 1/max|v| (sum of squares of at most E numbers <= 1), which cannot overflow. s_tot is shared, so the branch is uniform.
+    const bool ovf = isinf(s_tot[0]) || (n_read > 1 && isinf(s_tot[1]));
+    float sc0 = 1.0f, sc1 = 1.0f; // multiplier applied to v before the norm scale (1 on the fast path)
+    float rs0, rs1;               // the norm scale
+    if (!ovf) {
+        rs0 = rsqrtf(s_tot[0] / (float) E + eps);
+        rs1 = rsqrtf(s_tot[1] / (float) E + eps);
+    } else {
+        float m0 = 0.0f, m1 = 0.0f;
+#pragma unroll
+        for (int k = 0; k < K; ++k) {
+            m0 = fmaxf(m0, fabsf(v0[k]));
+            m1 = fmaxf(m1, fabsf(v1[k]));
+        }
+        m5_res_block2<NW, true>(m0, m1, s_red, s_tot);
+        const float mx0 = s_tot[0], mx1 = s_tot[1];
+        // an infinite input is not an overflow of finite data: keep the unfused result (scale 0)
+        sc0 = (mx0 > 0.0f && !isinf(mx0)) ? 1.0f / mx0 : 1.0f;
+        sc1 = (mx1 > 0.0f && !isinf(mx1)) ? 1.0f / mx1 : 1.0f;
+        float q0 = 0.0f, q1 = 0.0f;
+#pragma unroll
+        for (int k = 0; k < K; ++k) {
+            const float t0 = __fmul_rn(v0[k], sc0);
+            const float t1 = __fmul_rn(v1[k], sc1);
+            q0 = __fadd_rn(q0, __fmul_rn(t0, t0));
+            q1 = __fadd_rn(q1, __fmul_rn(t1, t1));
+        }
+        m5_res_block2<NW, false>(q0, q1, s_red, s_tot);
+        // mean(v^2) + eps = (mean(t^2) + eps*sc^2) / sc^2 with t = v*sc: apply rsqrt(mean(t^2) + eps*sc^2) to t
+        rs0 = isinf(mx0) ? 0.0f : rsqrtf(s_tot[0] / (float) E + eps * sc0 * sc0);
+        rs1 = isinf(mx1) ? 0.0f : rsqrtf(s_tot[1] / (float) E + eps * sc1 * sc1);
+    }
+
     float * o0 = out + (int64_t) (has_up ? 3 : 0) * E;
     float * o1 = o0 + E;
 #pragma unroll
     for (int k = 0; k < K; ++k) {
         const int c = tid + k * NT;
         if (c < E) {
-            o0[c] = __fmul_rn(__fmul_rn(sc0, v0[k]), g0[c]);
+            o0[c] = __fmul_rn(__fmul_rn(rs0, __fmul_rn(v0[k], sc0)), g0[c]);
             if (n_read > 1) {
-                o1[c] = __fmul_rn(__fmul_rn(sc1, v1[k]), g1[c]);
+                o1[c] = __fmul_rn(__fmul_rn(rs1, __fmul_rn(v1[k], sc1)), g1[c]);
             }
         }
     }
@@ -203,16 +251,23 @@ static void m5_res_launch(ggml_backend_cuda_context & ctx, const ggml_tensor * d
         eps, has_up, n_read, fma ? 1 : 0);
     CUDA_CHECK(cudaGetLastError());
 
-    // only after the launch (or its capture into a graph) was accepted: count it and print once per device
+    // only after the launch was accepted: count it, and print once per device on the first write+read launch (the read-only
+    // first step of a token is not the feature). A launch recorded while a CUDA graph is being captured has not run yet:
+    // the line says so; the graph replays it.
     const int dev = ctx.device;
     if (dev >= 0 && dev < GGML_CUDA_MAX_DEVICES) {
         const uint64_t prev = g_m5_res_launches[dev].fetch_add(1, std::memory_order_relaxed);
-        if (prev == 0) {
-            fprintf(stderr, "[M5-RES] ENGAGED fused residual write+read on CUDA device %d: launch accepted "
-                            "(n_embd=%d tokens=%lld reads=%d write=%d block=%d arithmetic=%s; "
+        static std::atomic<int> g_told[GGML_CUDA_MAX_DEVICES];
+        if (has_up && g_told[dev].exchange(1, std::memory_order_relaxed) == 0) {
+            cudaStreamCaptureStatus st = cudaStreamCaptureStatusNone;
+            const bool capturing = cudaStreamIsCapturing(ctx.stream(), &st) == cudaSuccess && st != cudaStreamCaptureStatusNone;
+            fprintf(stderr, "[M5-RES] ENGAGED fused residual write+read on CUDA device %d: %s "
+                            "(n_embd=%d tokens=%lld reads=%d block=%d arithmetic=%s; "
                             "GGML_CUDA_M5_RES_FMA=1 selects fused multiply-add rounding, off by default)\n",
-                    dev, (int) S->ne[0], (long long) T, n_read, has_up, NT, fma ? "fma" : "sequential");
+                    dev, capturing ? "launch recorded into a CUDA graph capture, replays execute it" : "launch accepted",
+                    (int) S->ne[0], (long long) T, n_read, NT, fma ? "fma" : "sequential");
         }
+        GGML_UNUSED(prev);
     }
 }
 

@@ -25,7 +25,6 @@ bool ggml_cuda_ai8_coop128_mul_mat_id(
 
 // [M5-RES] 2..8 AI8H matmuls sharing one 2..8-token f32 src1: one activation quantize, then each member's own GEMM (m5-ai8h-vgroup.inc)
 bool     ggml_cuda_m5_ai8h_vgroup_enabled(void);
-uint64_t ggml_cuda_m5_ai8h_vgroup_count(void);
 bool     ggml_cuda_ai8_coop128_group(
         ggml_backend_cuda_context & ctx,
         ggml_tensor * const * dsts,

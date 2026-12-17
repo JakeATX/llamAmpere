@@ -40,6 +40,7 @@ static float m5_emu_rsqrtf(float x) { return 1.0f / sqrtf(x); }
 #define __launch_bounds__(...)
 #define __restrict__
 #define __shared__ static
+using std::isinf;
 #define M5_RES_HOST_EMU 1
 #include "../ggml/src/ggml-cuda/m5-res.cu"
 
@@ -60,7 +61,9 @@ static void launch(const float * S, const float * U, const float * mix, const fl
     }
 }
 
-struct Case { int E; int64_t T; bool has_up; int n_read; bool pr_layout; bool full_mix; int nt; int fma; int nan_mode; };
+// big: 1 = stream 0 of the last token is 1e18 (the sum of squares overflows FP32, the rms is finite) and read 1 stays normal; 2 = all
+// three streams 3e18; 3 = stream 0 is 3e38 (finite, near FLT_MAX)
+struct Case { int E; int64_t T; bool has_up; int n_read; bool pr_layout; bool full_mix; int nt; int fma; int nan_mode; int big = 0; };
 
 static int run(const Case & c, std::mt19937 & rng) {
     const int E = c.E; const int64_t T = c.T; const float eps = 1e-5f;
@@ -74,6 +77,9 @@ static int run(const Case & c, std::mt19937 & rng) {
     for (int o = 0; o < 3; ++o) { ws[o] = 2.0f * dr(rng); rd0[o] = dr(rng); rd1[o] = dr(rng); mix[o * 3 + o] = 1.0f - 0.1f * dr(rng); }
     if (c.full_mix) for (int i = 0; i < 9; ++i) if (i % 4) mix[i] = 0.1f * d(rng);
     std::vector<float> g0(E), g1(E); for (auto & x : g0) x = dg(rng); for (auto & x : g1) x = dg(rng);
+    if (c.big == 1 || c.big == 3) { for (int col = 0; col < E; ++col) Sl[idx(T - 1, 0, col)] = c.big == 3 ? 3e38f : 1e18f; }
+    if (c.big == 2) { for (int s = 0; s < 3; ++s) for (int col = 0; col < E; ++col) Sl[idx(T - 1, s, col)] = 3e18f; }
+    if (c.big == 1) { rd1[0] = 0.0f; rd1[1] = 0.4f; rd1[2] = 0.6f; }
     if (c.nan_mode == 1) Sl[idx(T - 1, 1, E / 2)] = NAN;                       // NaN in the last token only
     if (c.nan_mode == 2) { Sl[idx(0, 2, 3)] = INFINITY; mix[1 * 3 + 2] = 0.0f; mix[0 * 3 + 2] = 0.0f; } // inf x zero coefficient = NaN, as unfused
 
@@ -118,15 +124,16 @@ static int run(const Case & c, std::mt19937 & rng) {
                 v[col] = x; ss += (double) x * x;
                 vd[col] = (double) r[0] * nd[0][col] + (double) r[1] * nd[1][col] + (double) r[2] * nd[2][col]; ssd += vd[col] * vd[col];
             }
-            const float sc = 1.0f / sqrtf((float) (ss / E) + eps); const double scd = 1.0 / sqrt(ssd / E + (double) eps);
+            const bool chain_ok = std::isfinite((float) (ss / E)); const float sc = 1.0f / sqrtf((float) (ss / E) + eps); const double scd = 1.0 / sqrt(ssd / E + (double) eps);
             for (int col = 0; col < E; ++col) {
                 const float want = (sc * v[col]) * g[col]; const double wd = scd * vd[col] * g[col];
                 const float got = dst[(size_t) t * nslot * E + (size_t) ((c.has_up ? 3 : 0) + j) * E + col];
                 if (std::isnan(want) || std::isnan(got)) { if (std::isnan(want) != std::isnan(got)) { if (bad < 5) printf("  nan pattern read%d t=%lld col=%d got=%g want=%g\n", j, (long long) t, col, got, want); ++bad; } continue; }
-                const double rel = fabs((double) got - (double) want) / (1e-3 + fabs((double) want));
+                const double rel = chain_ok ? fabs((double) got - (double) want) / (1e-3 + fabs((double) want)) : 0.0;
                 worst_x = std::max(worst_x, rel);
                 if (rel > 2e-6) { if (bad < 5) printf("  read%d mismatch t=%lld col=%d got=%g want=%g\n", j, (long long) t, col, got, want); ++bad; }
                 worst_d = std::max(worst_d, fabs((double) got - wd) / (1.0 + fabs(wd)));
+                if (std::isinf(got) || got == 0.0f && std::fabs(wd) > 1e-3) { if (bad < 5) printf("  read%d wrong zero/inf t=%lld col=%d got=%g want(double)=%g\n", j, (long long) t, col, got, wd); ++bad; }
             }
         }
     }
@@ -153,6 +160,12 @@ int main() {
     fails += run({ 5000, 2, true, 2, false, false, 1024, 0, 0 }, rng);
     fails += run({ 7000, 2, true, 2, false, false, 256, 0, 0 }, rng);
     fails += run({ 31, 3, true, 2, false, false, 256, 0, 0 }, rng);
+    // finite inputs whose squares overflow FP32 (the reviewed 1e18 case, both block shapes, one read overflowing and the other not)
+    fails += run({ 3072, 1, false, 2, false, false, 1024, 0, 0, 1 }, rng);   // read-only, 1e18
+    fails += run({ 3072, 2, true,  2, false, false, 1024, 0, 0, 1 }, rng);
+    fails += run({ 3072, 70, true, 2, true,  false, 256, 0, 0, 2 }, rng);
+    fails += run({ 3072, 2, true,  1, false, false, 1024, 0, 0, 3 }, rng);   // 3e38, near FLT_MAX
+    fails += run({ 5000, 2, true,  2, false, false, 1024, 0, 0, 2 }, rng);
     printf("m5-res-host-emu: %s (%d failing cases)\n", fails ? "FAIL" : "OK", fails);
     return fails ? 1 : 0;
 }

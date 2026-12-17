@@ -15087,7 +15087,9 @@ static int ggml_cuda_try_ai8h_group(ggml_backend_cuda_context & ctx, ggml_cgraph
     const ggml_tensor * src1 = a->src[1];
     // [M5-RES] 2..8 tokens: the verify group (one shared activation quantize), off unless GGML_CUDA_M5_AI8H_VGROUP=1
     const bool vgroup = src1->ne[1] >= 2 && src1->ne[1] <= 8 && ggml_cuda_m5_ai8h_vgroup_enabled();
-    if ((src1->ne[1] != 1 && !vgroup) || src1->ne[2] != 1 || src1->ne[3] != 1 || !ggml_is_contiguous(src1) ||
+    if ((src1->ne[1] != 1 && !vgroup) || src1->ne[2] != 1 || src1->ne[3] != 1 ||
+            !(ggml_is_contiguous(src1) || (vgroup && src1->nb[0] == sizeof(float) && src1->nb[1] % sizeof(float) == 0 &&
+                    src1->nb[1] >= (size_t) src1->ne[0] * sizeof(float))) ||
             (a->flags & GGML_TENSOR_FLAG_COMPUTE) == 0) {
         return 0;
     }
@@ -27500,8 +27502,8 @@ int64_t ggml_backend_cuda_fusion_count(ggml_backend_t backend, const char * name
     if (strcmp(name, "autofuse") == 0) {
         return ctx->fusion_stats.autofuse;
     }
-    if (strcmp(name, "m5_ai8h_vgroup") == 0) {   // [M5-RES] process-wide count of AI8H verify groups launched
-        return (int64_t) ggml_cuda_m5_ai8h_vgroup_count();
+    if (strcmp(name, "m5_ai8h_vgroup") == 0) {   // [M5-RES] AI8H verify groups launched by THIS backend context
+        return ctx->fusion_stats.m5_ai8h_vgroup;
     }
     if (strcmp(name, "elem_chain") == 0) {
         return ctx->fusion_stats.elem_chain;

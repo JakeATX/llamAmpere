@@ -62,10 +62,11 @@ void ggml_cpu_m5_res_compute(const ggml_compute_params * params, ggml_tensor * d
             for (int64_t c = 0; c < E; ++c) {
                 ss += (double) v[c]*v[c];
             }
-            const float scale = 1.0f/sqrtf((float) (ss/(double) E) + eps);
+            // everything from the sum of squares on in double: finite inputs near FLT_MAX do not overflow the sum or the scale
+            const double scale = 1.0/sqrt(ss/(double) E + (double) eps);
             float * o = out + (size_t) (first_rd + j)*E;
             for (int64_t c = 0; c < E; ++c) {
-                o[c] = (scale*v[c])*g[j][c];
+                o[c] = (float) (((double) v[c]*scale)*(double) g[j][c]);
             }
         }
     }

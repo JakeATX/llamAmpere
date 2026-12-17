@@ -2004,6 +2004,7 @@ struct ggml_backend_cuda_context {
         int64_t prefill_norm_actq = 0;      // [PREFILL-GLUE] fused RMS_NORM(+ADD) runs that also wrote one
         int64_t prefill_mix_actq = 0;       // [PREFILL-GLUE] depth mix + norm runs that also wrote one
         int64_t prefill_actq_hits = 0;      // [PREFILL-GLUE] consumer matmuls that took a cached activation
+        int64_t m5_ai8h_vgroup = 0;         // [M5-RES] AI8H verify groups (shared activation quantize) launched by this context
     } fusion_stats;
     // Landing slots for paged-in experts. One slab per expert tensor, n_slots experts wide; the
     // address table is pointed at a slot instead of at the expert's home address once it is copied.

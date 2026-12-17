@@ -9033,9 +9033,12 @@ struct ggml_tensor * ggml_dflash2_conv(
 
 // ggml_m5_res ([M5-RES])
 
-static bool m5_res_f32_vec(const struct ggml_tensor * t, int64_t n) {
-    return t != NULL && t->type == GGML_TYPE_F32 && ggml_is_contiguous(t) && ggml_nelements(t) == n &&
-           (t->data == NULL || (uintptr_t) t->data % sizeof(float) == 0);
+// F32, contiguous, ne = {n0, n1, 1, 1} exactly (the documented shape), 4-byte aligned data and view offset
+static bool m5_res_f32_shape(const struct ggml_tensor * t, int64_t n0, int64_t n1) {
+    return t != NULL && t->type == GGML_TYPE_F32 && ggml_is_contiguous(t) &&
+           t->ne[0] == n0 && t->ne[1] == n1 && t->ne[2] == 1 && t->ne[3] == 1 &&
+           (t->data == NULL || (uintptr_t) t->data % sizeof(float) == 0) &&
+           (t->view_src == NULL || t->view_offs % sizeof(float) == 0);
 }
 
 // shared by the constructor and ggml_m5_res_valid; the shape of the result is derived from the sources
@@ -9070,13 +9073,13 @@ static bool m5_res_check(
             (update->view_src != NULL && update->view_offs % sizeof(float) != 0)) {
             return false;
         }
-        if (!m5_res_f32_vec(mix, 9) || !m5_res_f32_vec(wscale, 3)) {
+        if (!m5_res_f32_shape(mix, 3, 3) || !m5_res_f32_shape(wscale, 3, 1)) {
             return false;
         }
     } else if (mix != NULL || wscale != NULL) {
         return false;
     }
-    if (!m5_res_f32_vec(rd0, 3) || !m5_res_f32_vec(gamma0, E)) {
+    if (!m5_res_f32_shape(rd0, 3, 1) || !m5_res_f32_shape(gamma0, E, 1)) {
         return false;
     }
     if ((rd1 == NULL) != (gamma1 == NULL)) {
@@ -9084,7 +9087,7 @@ static bool m5_res_check(
     }
     int64_t n_read = 1;
     if (rd1 != NULL) {
-        if (!m5_res_f32_vec(rd1, 3) || !m5_res_f32_vec(gamma1, E)) {
+        if (!m5_res_f32_shape(rd1, 3, 1) || !m5_res_f32_shape(gamma1, E, 1)) {
             return false;
         }
         n_read = 2;

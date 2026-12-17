@@ -16,7 +16,7 @@
 #include <cstdio>
 
 namespace {
-static std::atomic<uint64_t> g_m5_ai8h_vgroup_count{0};
+static std::atomic<int> g_m5_ai8h_vgroup_told[GGML_CUDA_MAX_DEVICES];
 
 static inline int m5_ai8h_dense_max_t() {   // the same rule as a16_env_dense_max_t in ai8a16.cu
     for (const char * name : { "GGML_CUDA_AI8H_A16_DENSE_MAXT", "GGML_CUDA_AI8H_A16_MAXT" }) {
@@ -34,10 +34,6 @@ bool ggml_cuda_m5_ai8h_vgroup_enabled(void) {
     return on;
 }
 
-uint64_t ggml_cuda_m5_ai8h_vgroup_count(void) {
-    return g_m5_ai8h_vgroup_count.load(std::memory_order_relaxed);
-}
-
 bool ggml_cuda_ai8_coop128_group(ggml_backend_cuda_context & ctx, ggml_tensor * const * dsts, int n) {
     if (!ggml_cuda_m5_ai8h_vgroup_enabled() || !ggml_cuda_ai8_coop128_enabled() || n < 2 || n > 8) {
         return false;
@@ -47,7 +43,9 @@ bool ggml_cuda_ai8_coop128_group(ggml_backend_cuda_context & ctx, ggml_tensor * 
         return false;
     }
     const ggml_tensor * src1 = dsts[0]->src[1];
-    if (!src1 || src1->type != GGML_TYPE_F32 || src1->ne[2] != 1 || src1->ne[3] != 1 || !ggml_is_contiguous(src1)) {
+    // rows of K floats at any row stride that is a whole number of floats (the fused residual's read view has one)
+    if (!src1 || src1->type != GGML_TYPE_F32 || src1->ne[2] != 1 || src1->ne[3] != 1 || src1->nb[0] != sizeof(float) ||
+            src1->nb[1] % sizeof(float) != 0 || src1->nb[1] < (size_t) src1->ne[0] * sizeof(float)) {
         return false;
     }
     const int N = (int) src1->ne[1];
@@ -127,9 +125,16 @@ bool ggml_cuda_ai8_coop128_group(ggml_backend_cuda_context & ctx, ggml_tensor * 
         g_ai8h_coop_fire[0].fetch_add(1, std::memory_order_relaxed);
     }
 
-    if (g_m5_ai8h_vgroup_count.fetch_add(1, std::memory_order_relaxed) == 0) {
-        fprintf(stderr, "[M5-RES] ENGAGED AI8H verify group: %d matmuls share one activation quantize (tokens=%d K=%d); "
-                        "GGML_CUDA_M5_AI8H_VGROUP=0 turns it off\n", n, N, K);
+    // the launches above were accepted (nothing else is checked after them): count them in THIS context, and print once per device
+    CUDA_CHECK(cudaGetLastError());
+    ctx.fusion_stats.m5_ai8h_vgroup++;
+    const int dev = ctx.device;
+    if (dev >= 0 && dev < GGML_CUDA_MAX_DEVICES && g_m5_ai8h_vgroup_told[dev].exchange(1, std::memory_order_relaxed) == 0) {
+        cudaStreamCaptureStatus st = cudaStreamCaptureStatusNone;
+        const bool capturing = cudaStreamIsCapturing(stream, &st) == cudaSuccess && st != cudaStreamCaptureStatusNone;
+        fprintf(stderr, "[M5-RES] ENGAGED AI8H verify group on CUDA device %d: %s (%d matmuls share one activation quantize, "
+                        "tokens=%d K=%d); GGML_CUDA_M5_AI8H_VGROUP=0 turns it off\n", dev,
+                capturing ? "launch recorded into a CUDA graph capture, replays execute it" : "launch accepted", n, N, K);
     }
     return true;
 }
