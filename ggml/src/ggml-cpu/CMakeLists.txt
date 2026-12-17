@@ -33,6 +33,8 @@ function(ggml_add_cpu_backend_variant_impl tag_name)
         ggml-cpu/exl3.h
         ggml-cpu/exl3-buun.cpp
         ggml-cpu/exl3-buun.h
+        ggml-cpu/m5-moe.cpp
+        ggml-cpu/m5-moe.h
         ggml-cpu/ai4-avx2.cpp
         ggml-cpu/ai4-avx2.h
         ggml-cpu/aif25v3-avx2.cpp

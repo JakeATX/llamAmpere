@@ -570,6 +570,7 @@ extern "C" {
         GGML_OP_QWEN4_ATTN_GATE_MUL,
         GGML_OP_QWEN4_MTP_COMB,
         GGML_OP_DFLASH2_CONV,
+        GGML_OP_M5_MOE,
 
         GGML_OP_UNARY,
 
@@ -3434,6 +3435,50 @@ extern "C" {
             int32_t               kernel_size,
             int32_t               group_size,
             int32_t               side);
+
+    // Mistral 5 Nano routed experts (M5-MOE): per route up (K1 -> F), clamped squared ReLU, down (F -> K1); NO gate matrix.
+    //   act(z) = relu(limit * tanh(z / limit))^2          (limit = squared_relu_tanh_clamp_scale = 16; a soft clamp)
+    // One op, three modes (op_params[0], ggml_m5_moe_mode); all F32 activations, contiguous. Maths and the plain-op equivalent: tests/m5_moe_ref.py.
+    //
+    // GGML_M5_MOE_EXPERTS: for every (route r, token t), unweighted: Y[:, r, t] = scale_dn * down_e . act(scale_up * up_e . x[:, t])
+    //   with e = ids[r, t]; a route with e < 0 or e >= E in every group gets zeros. Up to two groups (the hot and the cold
+    //   bucket of a layer), each with its own weights, ids and format; a route belongs to at most one group (group 0 wins).
+    //   x [K1, T]; ids_g I32 [R, T]; up_g [K1, F, E_g]; down_g [F, K1, E_g] (any weight type the backend can read, expert
+    //   stride from nb[2], so an MoE-cache bank with slot ids works exactly like for mul_mat_id); rs_g F32 [R, T, 2] optional
+    //   per-route output scales gathered by the caller (row 0 multiplies the up output before the activation, row 1 the down
+    //   output). Result Y [K1, R, T]: the layout of the mul_mat_id down output, so routes can be added to other passes.
+    // GGML_M5_MOE_ACT: result = act(src) elementwise (the prefill path: plain mul_mat_id, this op, plain mul_mat_id).
+    // GGML_M5_MOE_REDUCE: out[:, t] = norm(sum_r w[r, t] * (y0[:, r, t] + y1[:, r, t])), routes added in ascending order;
+    //   norm = rms_norm(.., eps) * norm_w when norm_w is given. y1 and norm_w optional.
+    enum ggml_m5_moe_mode { GGML_M5_MOE_EXPERTS = 0, GGML_M5_MOE_ACT = 1, GGML_M5_MOE_REDUCE = 2 };
+
+    GGML_API struct ggml_tensor * ggml_m5_moe_experts(
+            struct ggml_context * ctx,
+            struct ggml_tensor  * x,
+            struct ggml_tensor  * ids0,
+            struct ggml_tensor  * up0,
+            struct ggml_tensor  * down0,
+            struct ggml_tensor  * rs0,
+            struct ggml_tensor  * ids1,
+            struct ggml_tensor  * up1,
+            struct ggml_tensor  * down1,
+            struct ggml_tensor  * rs1,
+            float                 limit);
+
+    GGML_API struct ggml_tensor * ggml_m5_moe_act(
+            struct ggml_context * ctx,
+            struct ggml_tensor  * a,
+            float                 limit);
+
+    GGML_API struct ggml_tensor * ggml_m5_moe_reduce(
+            struct ggml_context * ctx,
+            struct ggml_tensor  * y0,
+            struct ggml_tensor  * y1,
+            struct ggml_tensor  * wts,
+            struct ggml_tensor  * norm_w,
+            float                 eps);
+
+    GGML_API int32_t ggml_m5_moe_mode(const struct ggml_tensor * t);
 
     // custom operators
 

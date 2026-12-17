@@ -26,6 +26,7 @@
 #include "tiled/tiled.h"
 #include "exl3.h"
 #include "exl3-buun.h"
+#include "m5-moe.h"
 
 #if defined(_MSC_VER) || defined(__MINGW32__)
 #include <malloc.h> // using malloc.h with MSC/MINGW
@@ -3245,6 +3246,10 @@ static void ggml_compute_forward(struct ggml_compute_params * params, struct ggm
             {
                 ggml_compute_forward_dflash2_conv(params, tensor);
             } break;
+        case GGML_OP_M5_MOE:
+            {
+                ggml_cpu_m5_moe_compute(params, tensor);
+            } break;
         case GGML_OP_LSA_PREFETCH:
             {
                 // slot-map hint for a GPU record-page body: nothing to do on the CPU
@@ -3453,6 +3458,7 @@ static int ggml_get_n_tasks(struct ggml_tensor * node, int n_threads) {
         case GGML_OP_QWEN4_ATTN_GATE_MUL:
         case GGML_OP_QWEN4_MTP_COMB:
         case GGML_OP_DFLASH2_CONV:
+        case GGML_OP_M5_MOE:
             {
                 n_tasks = n_threads;
             } break;
@@ -4250,6 +4256,10 @@ struct ggml_cplan ggml_graph_plan(
                         const int64_t state_bufs  = is_tree ? (1 + GGML_TREE1SEQ_MAX_LIVE) : (use_scratch ? 1 : 0);
                         const int64_t per_thread  = S_v + state_bufs * S_v * S_v;
                         cur = per_thread * sizeof(float) * n_tasks;
+                    } break;
+                case GGML_OP_M5_MOE:
+                    {
+                        cur = ggml_cpu_m5_moe_work_size(node, n_tasks);
                     } break;
                 case GGML_OP_TURBO_WHT:
                     {

@@ -1749,6 +1749,7 @@ static const char * GGML_OP_NAME[GGML_OP_COUNT] = {
     "QWEN4_ATTN_GATE_MUL",
     "QWEN4_MTP_COMB",
     "DFLASH2_CONV",
+    "M5_MOE",
 
     "UNARY",
 
@@ -1771,7 +1772,7 @@ static const char * GGML_OP_NAME[GGML_OP_COUNT] = {
     "SIGMOID_BACK",
 };
 
-static_assert(GGML_OP_COUNT == 118, "GGML_OP_COUNT != 118");
+static_assert(GGML_OP_COUNT == 119, "GGML_OP_COUNT != 119");
 
 static const char * GGML_OP_SYMBOL[GGML_OP_COUNT] = {
     "none",
@@ -1883,6 +1884,7 @@ static const char * GGML_OP_SYMBOL[GGML_OP_COUNT] = {
     "qwen4_attn_gate_mul(cur, q_full)",
     "qwen4_mtp_comb(token, hidden)",
     "dflash2_conv(hidden, dynamic, base)",
+    "m5_moe(x, ids, up, down)",
 
     "unary(x)",
 
@@ -1905,7 +1907,7 @@ static const char * GGML_OP_SYMBOL[GGML_OP_COUNT] = {
     "sigmoid_back(x)",
 };
 
-static_assert(GGML_OP_COUNT == 118, "GGML_OP_COUNT != 118");
+static_assert(GGML_OP_COUNT == 119, "GGML_OP_COUNT != 119");
 
 static_assert(GGML_OP_POOL_COUNT == 2, "GGML_OP_POOL_COUNT != 2");
 
@@ -9024,6 +9026,112 @@ struct ggml_tensor * ggml_dflash2_conv(
 
     int32_t params[5] = { (int32_t) B, n_blocks, kernel_size, group_size, side };
     ggml_set_op_params(result, params, sizeof(params));
+    return result;
+}
+
+// ggml_m5_moe (Mistral 5 Nano routed experts: up, clamped squared ReLU, down, weighted sum)
+
+int32_t ggml_m5_moe_mode(const struct ggml_tensor * t) {
+    GGML_ASSERT(t->op == GGML_OP_M5_MOE);
+    return ggml_get_op_params_i32(t, 0);
+}
+
+static void ggml_m5_moe_check_group(const struct ggml_tensor * x, const struct ggml_tensor * ids,
+        const struct ggml_tensor * up, const struct ggml_tensor * down, const struct ggml_tensor * rs) {
+    GGML_ASSERT(ids && up && down);
+    GGML_ASSERT(ids->type == GGML_TYPE_I32 && ids->ne[2] == 1 && ids->ne[3] == 1 && ids->nb[0] == sizeof(int32_t));
+    GGML_ASSERT(ids->ne[1] == x->ne[1]);
+    GGML_ASSERT(up->ne[0] == x->ne[0] && down->ne[1] == x->ne[0] && up->ne[1] == down->ne[0]);
+    GGML_ASSERT(up->ne[2] == down->ne[2] && up->ne[3] == 1 && down->ne[3] == 1);
+    if (rs) {
+        GGML_ASSERT(rs->type == GGML_TYPE_F32 && ggml_is_contiguous(rs));
+        GGML_ASSERT(rs->ne[0] == ids->ne[0] && rs->ne[1] == ids->ne[1] && rs->ne[2] == 2 && rs->ne[3] == 1);
+    }
+}
+
+struct ggml_tensor * ggml_m5_moe_experts(
+        struct ggml_context * ctx,
+        struct ggml_tensor  * x,
+        struct ggml_tensor  * ids0,
+        struct ggml_tensor  * up0,
+        struct ggml_tensor  * down0,
+        struct ggml_tensor  * rs0,
+        struct ggml_tensor  * ids1,
+        struct ggml_tensor  * up1,
+        struct ggml_tensor  * down1,
+        struct ggml_tensor  * rs1,
+        float                 limit) {
+    GGML_ASSERT(x && x->type == GGML_TYPE_F32 && ggml_is_contiguous(x) && x->ne[2] == 1 && x->ne[3] == 1);
+    GGML_ASSERT(limit > 0.0f);
+    ggml_m5_moe_check_group(x, ids0, up0, down0, rs0);
+    if (ids1 || up1 || down1 || rs1) {
+        ggml_m5_moe_check_group(x, ids1, up1, down1, rs1);
+        GGML_ASSERT(ids1->ne[0] == ids0->ne[0] && up1->ne[1] == up0->ne[1]);
+    }
+
+    const int64_t ne[4] = { x->ne[0], ids0->ne[0], x->ne[1], 1 };
+    struct ggml_tensor * result = ggml_new_tensor(ctx, GGML_TYPE_F32, 4, ne);
+
+    ggml_set_op_params_i32(result, 0, GGML_M5_MOE_EXPERTS);
+    ggml_set_op_params_f32(result, 1, limit);
+
+    result->op     = GGML_OP_M5_MOE;
+    result->src[0] = x;
+    result->src[1] = ids0;
+    result->src[2] = up0;
+    result->src[3] = down0;
+    result->src[4] = rs0;
+    result->src[5] = ids1;
+    result->src[6] = up1;
+    result->src[7] = down1;
+    result->src[8] = rs1;
+    return result;
+}
+
+struct ggml_tensor * ggml_m5_moe_act(
+        struct ggml_context * ctx,
+        struct ggml_tensor  * a,
+        float                 limit) {
+    GGML_ASSERT(a && a->type == GGML_TYPE_F32 && limit > 0.0f);
+    struct ggml_tensor * result = ggml_new_tensor(ctx, GGML_TYPE_F32, GGML_MAX_DIMS, a->ne);
+
+    ggml_set_op_params_i32(result, 0, GGML_M5_MOE_ACT);
+    ggml_set_op_params_f32(result, 1, limit);
+
+    result->op     = GGML_OP_M5_MOE;
+    result->src[0] = a;
+    return result;
+}
+
+struct ggml_tensor * ggml_m5_moe_reduce(
+        struct ggml_context * ctx,
+        struct ggml_tensor  * y0,
+        struct ggml_tensor  * y1,
+        struct ggml_tensor  * wts,
+        struct ggml_tensor  * norm_w,
+        float                 eps) {
+    GGML_ASSERT(y0 && wts && y0->type == GGML_TYPE_F32 && wts->type == GGML_TYPE_F32);
+    GGML_ASSERT(y0->ne[3] == 1 && ggml_is_contiguous(y0) && ggml_is_contiguous(wts));
+    GGML_ASSERT(ggml_nelements(wts) == y0->ne[1] * y0->ne[2]);
+    if (y1) {
+        GGML_ASSERT(y1->type == GGML_TYPE_F32 && ggml_are_same_shape(y0, y1) && ggml_is_contiguous(y1));
+    }
+    if (norm_w) {
+        GGML_ASSERT(norm_w->type == GGML_TYPE_F32 && ggml_nelements(norm_w) == y0->ne[0] && ggml_is_contiguous(norm_w));
+        GGML_ASSERT(eps >= 0.0f);
+    }
+
+    const int64_t ne[4] = { y0->ne[0], y0->ne[2], 1, 1 };
+    struct ggml_tensor * result = ggml_new_tensor(ctx, GGML_TYPE_F32, 4, ne);
+
+    ggml_set_op_params_i32(result, 0, GGML_M5_MOE_REDUCE);
+    ggml_set_op_params_f32(result, 2, eps);
+
+    result->op     = GGML_OP_M5_MOE;
+    result->src[0] = y0;
+    result->src[1] = wts;
+    result->src[2] = norm_w;
+    result->src[3] = y1;
     return result;
 }
 
