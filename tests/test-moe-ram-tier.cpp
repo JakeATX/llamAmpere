@@ -444,6 +444,146 @@ int main() {
         tier.print_stats("test-stream-bypass");
     }
 
+    // -------------------------------------------------------------------------
+    // Test 7: Dual-NVMe mirror striping (byte-exact reads, faster-drive weighting, fallback)
+    // -------------------------------------------------------------------------
+    {
+        // Create exact mirror copy and a truncated (size-mismatched) copy
+        std::string mpath = std::string(tmp && *tmp ? tmp : "/tmp") + "/test-moe-ram-tier-mirror-XXXXXX";
+        std::vector<char> mname(mpath.begin(), mpath.end());
+        mname.push_back('\0');
+        const int mwfd = mkstemp(mname.data());
+        CHECK(mwfd >= 0);
+        if (mwfd >= 0) {
+            CHECK(write(mwfd, bytes.data(), size) == (ssize_t) size);
+            fsync(mwfd);
+            close(mwfd);
+        }
+
+        std::string bpath = std::string(tmp && *tmp ? tmp : "/tmp") + "/test-moe-ram-tier-badsize-XXXXXX";
+        std::vector<char> bname(bpath.begin(), bpath.end());
+        bname.push_back('\0');
+        const int bwfd = mkstemp(bname.data());
+        CHECK(bwfd >= 0);
+        if (bwfd >= 0) {
+            CHECK(write(bwfd, bytes.data(), size - 128) == (ssize_t) (size - 128));
+            fsync(bwfd);
+            close(bwfd);
+        }
+
+        // 7a. Byte-exact dual-drive striping across primary + mirror (live EMA)
+        {
+            const size_t budget = 6u << 20;
+            llama_moe_ram_tier tier(budget, 8);
+            CHECK(tier.add(host_a, fd, head_a, stride_a, n_exp, 0, &tier, mname.data()));
+            CHECK(tier.add(host_b, fd, head_b, stride_b, n_exp, 0, &tier, mname.data()));
+            CHECK(tier.finalize(false));
+            CHECK(tier.stats().mirror_files == 2);
+
+            std::vector<std::pair<const void *, size_t>> batch;
+            for (int e = 0; e < n_exp; ++e) {
+                batch.emplace_back(host_a + (size_t) e * stride_a, stride_a);
+                batch.emplace_back(host_b + (size_t) e * stride_b, stride_b);
+            }
+            for (int r = 0; r < 3; ++r) {
+                auto ptrs = tier.stream_batch(batch, nullptr, 0);
+                CHECK(ptrs.size() == batch.size());
+                for (int e = 0; e < n_exp; ++e) {
+                    CHECK(ptrs[2 * e] != nullptr && memcmp(ptrs[2 * e], file_a((size_t) e * stride_a), stride_a) == 0);
+                    CHECK(ptrs[2 * e + 1] != nullptr && memcmp(ptrs[2 * e + 1], file_b((size_t) e * stride_b), stride_b) == 0);
+                }
+            }
+            const llama_moe_ram_stats st = tier.stats();
+            CHECK(st.fallbacks == 0);
+            CHECK(st.primary_reads > 0);
+            CHECK(st.mirror_reads > 0);
+            CHECK(st.primary_bytes > 0);
+            CHECK(st.mirror_bytes > 0);
+            CHECK(st.primary_ema_bw > 0.0);
+            CHECK(st.mirror_ema_bw > 0.0);
+            tier.print_stats("test-dual-nvme-live");
+        }
+
+        // 7b. Dynamic faster-drive weighting under (in_flight + req) / ema_bw
+        {
+            constexpr double GiB = 1073741824.0;
+            // Primary 3x faster than mirror -> primary absorbs majority of reads
+            {
+                const size_t budget = 4u << 20;
+                llama_moe_ram_tier tier(budget, 8);
+                CHECK(tier.add(host_a, fd, head_a, stride_a, n_exp, 0, &tier, mname.data()));
+                CHECK(tier.finalize(false));
+                tier.set_drive_ema_bw_for_test(9.0 * GiB, 3.0 * GiB, true);
+
+                std::vector<std::pair<const void *, size_t>> batch;
+                for (int e = 0; e < n_exp; ++e) {
+                    batch.emplace_back(host_a + (size_t) e * stride_a, stride_a);
+                }
+                for (int r = 0; r < 6; ++r) {
+                    auto ptrs = tier.stream_batch(batch, nullptr, 0);
+                    for (int e = 0; e < n_exp; ++e) {
+                        CHECK(ptrs[e] != nullptr && memcmp(ptrs[e], file_a((size_t) e * stride_a), stride_a) == 0);
+                    }
+                }
+                const llama_moe_ram_stats st = tier.stats();
+                CHECK(st.fallbacks == 0);
+                CHECK(st.primary_reads > st.mirror_reads);
+                CHECK(st.primary_reads * 100 >= (st.primary_reads + st.mirror_reads) * 60);
+                tier.print_stats("test-dual-nvme-fast-primary");
+            }
+            // Mirror 3x faster than primary -> mirror absorbs majority of reads
+            {
+                const size_t budget = 4u << 20;
+                llama_moe_ram_tier tier(budget, 8);
+                CHECK(tier.add(host_a, fd, head_a, stride_a, n_exp, 0, &tier, mname.data()));
+                CHECK(tier.finalize(false));
+                tier.set_drive_ema_bw_for_test(3.0 * GiB, 9.0 * GiB, true);
+
+                std::vector<std::pair<const void *, size_t>> batch;
+                for (int e = 0; e < n_exp; ++e) {
+                    batch.emplace_back(host_a + (size_t) e * stride_a, stride_a);
+                }
+                for (int r = 0; r < 6; ++r) {
+                    auto ptrs = tier.stream_batch(batch, nullptr, 0);
+                    for (int e = 0; e < n_exp; ++e) {
+                        CHECK(ptrs[e] != nullptr && memcmp(ptrs[e], file_a((size_t) e * stride_a), stride_a) == 0);
+                    }
+                }
+                const llama_moe_ram_stats st = tier.stats();
+                CHECK(st.fallbacks == 0);
+                CHECK(st.mirror_reads > st.primary_reads);
+                CHECK(st.mirror_reads * 100 >= (st.primary_reads + st.mirror_reads) * 60);
+                tier.print_stats("test-dual-nvme-fast-mirror");
+            }
+        }
+
+        // 7c. Graceful fallback: missing mirror, size-mismatched mirror, and same-inode self-alias
+        {
+            const char * bad_mirrors[3] = {
+                "/tmp/test-moe-ram-tier-does-not-exist-999999.gguf",
+                bname.data(),
+                name.data(), // same inode as primary
+            };
+            for (const char * bm : bad_mirrors) {
+                const size_t budget = 4u << 20;
+                llama_moe_ram_tier tier(budget, 4);
+                CHECK(tier.add(host_a, fd, head_a, stride_a, n_exp, 0, &tier, bm));
+                CHECK(tier.finalize(false));
+                CHECK(tier.stats().mirror_files == 0);
+                std::vector<char> out(stride_a);
+                CHECK(tier.read(host_a + 3 * stride_a, stride_a, out.data()));
+                CHECK(memcmp(out.data(), file_a(3 * stride_a), stride_a) == 0);
+                const llama_moe_ram_stats st = tier.stats();
+                CHECK(st.primary_reads > 0);
+                CHECK(st.mirror_reads == 0);
+                CHECK(st.fallbacks == 0);
+            }
+        }
+
+        unlink(mname.data());
+        unlink(bname.data());
+    }
+
     munmap(map, size);
     close(fd);
     unlink(name.data());

@@ -4309,6 +4309,15 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         }
     ).set_env("LLAMA_MOE_RAM_RESERVE_MIB"));
     add_opt(common_arg(
+        {"--moe-mirror-dir"}, "DIR",
+        "directory holding a second-NVMe mirror copy of model shard files for dual-NVMe direct-I/O cold-expert striping "
+        "(shards matched by basename and exact byte size; falls back to primary-only if absent)",
+        [](common_params & params, const std::string & value) {
+            params.moe_mirror_dir = value;
+            common_set_env("LLAMA_MOE_MIRROR_DIR", value);
+        }
+    ).set_env("LLAMA_MOE_MIRROR_DIR"));
+    add_opt(common_arg(
         {"--moe-profile"}, "FILE",
         "warm the startup card hot set from measured expert usage (fn/fast profile format)",
         [](common_params &, const std::string & value) { common_set_env("GGML_MOE_CACHE_PROFILE_LOAD", value); }

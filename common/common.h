@@ -811,6 +811,7 @@ struct common_params {
 
     enum llama_lazy_mode lazy_mode = LLAMA_LAZY_MODE_AUTO; // on-demand reading of tensors marked by the arch
     std::string repack_cache; // retain prepared host safetensors only when explicitly requested
+    std::string moe_mirror_dir; // optional second-NVMe mirror directory for cold-expert direct-I/O striping
 
 
     common_cpu_params cpuparams;

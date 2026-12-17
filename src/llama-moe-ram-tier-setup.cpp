@@ -14,14 +14,22 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <filesystem>
 #include <fstream>
 #include <set>
+#include <string>
 #include <utility>
 #include <vector>
 
 #if defined(__linux__)
 #include <fcntl.h>
 #define LLAMA_MOE_RAM_SETUP_LINUX 1
+#define LLAMA_MOE_RAM_SETUP_ACTIVE 1
+#elif defined(_WIN32)
+#define LLAMA_MOE_RAM_SETUP_ACTIVE 1
+#endif
+
+#ifdef LLAMA_MOE_RAM_SETUP_ACTIVE
 
 static size_t ram_setup_env_mib(const char * name, bool & is_set) {
     is_set = false;
@@ -64,7 +72,7 @@ static int ram_setup_threads() {
 #endif
 
 bool llama_moe_ram_tier_should_skip_prefetch(size_t total_expert_bytes) {
-#ifdef LLAMA_MOE_RAM_SETUP_LINUX
+#ifdef LLAMA_MOE_RAM_SETUP_ACTIVE
     if (total_expert_bytes == 0) {
         return false;
     }
@@ -89,7 +97,7 @@ bool llama_moe_ram_tier_should_skip_prefetch(size_t total_expert_bytes) {
 #endif
 }
 
-#ifdef LLAMA_MOE_RAM_SETUP_LINUX
+#ifdef LLAMA_MOE_RAM_SETUP_ACTIVE
 // Parse optional STRP expert ranking profile (--moe-profile / GGML_MOE_CACHE_PROFILE_LOAD).
 static std::vector<std::pair<int32_t, int32_t>> load_strp_ranked(const char * path, size_t skip_top) {
     std::vector<std::pair<int32_t, int32_t>> out;
@@ -134,18 +142,19 @@ static std::vector<std::pair<int32_t, int32_t>> load_strp_ranked(const char * pa
 }
 #endif
 
-void llama_moe_ram_tier_setup(const llama_model & model, llama_model_loader & ml) {
+void llama_moe_ram_tier_setup(const llama_model & model, llama_model_loader & ml, const char * moe_mirror_dir) {
     size_t explicit_bytes = 0;
     const llama_moe_ram_mode mode = llama_moe_ram_tier_env_mode(&explicit_bytes);
     if (mode == llama_moe_ram_mode::off) {
         return;
     }
-#ifndef LLAMA_MOE_RAM_SETUP_LINUX
+#ifndef LLAMA_MOE_RAM_SETUP_ACTIVE
     if (mode == llama_moe_ram_mode::explicit_mib) {
-        LLAMA_LOG_WARN("%s: [MOE-RAM-TIER] --moe-ram-mib is currently supported on Linux only; disabled\n", __func__);
+        LLAMA_LOG_WARN("%s: [MOE-RAM-TIER] --moe-ram-mib is not supported on this platform; disabled\n", __func__);
     }
     (void) model;
     (void) ml;
+    (void) moe_mirror_dir;
     return;
 #else
     if (!ml.use_mmap || ml.mappings.empty()) {
@@ -155,9 +164,39 @@ void llama_moe_ram_tier_setup(const llama_model & model, llama_model_loader & ml
         return;
     }
 
+    const char * mirror_dir = (moe_mirror_dir && *moe_mirror_dir) ? moe_mirror_dir : getenv("LLAMA_MOE_MIRROR_DIR");
+    std::vector<std::string> mirror_paths(ml.files.size());
+    size_t n_mirror_shards = 0;
+    if (mirror_dir != nullptr && *mirror_dir != '\0') {
+        const std::filesystem::path mdir(mirror_dir);
+        for (size_t fi = 0; fi < ml.files.size(); ++fi) {
+            if (!ml.files[fi]) {
+                continue;
+            }
+            const std::filesystem::path src_path(ml.files[fi]->path());
+            const std::filesystem::path cand_path = mdir / src_path.filename();
+            std::error_code ec;
+            if (!std::filesystem::is_regular_file(cand_path, ec) || ec) {
+                LLAMA_LOG_WARN("%s: [MOE-RAM-TIER] mirror shard missing for %s (%s); using primary only\n",
+                        __func__, src_path.filename().string().c_str(), cand_path.string().c_str());
+                continue;
+            }
+            const uintmax_t msize = std::filesystem::file_size(cand_path, ec);
+            if (ec || msize != ml.files[fi]->size()) {
+                LLAMA_LOG_WARN("%s: [MOE-RAM-TIER] mirror shard size mismatch for %s (mirror %llu != primary %zu); using primary only\n",
+                        __func__, src_path.filename().string().c_str(),
+                        (unsigned long long) msize, ml.files[fi]->size());
+                continue;
+            }
+            mirror_paths[fi] = cand_path.string();
+            n_mirror_shards++;
+        }
+    }
+
     struct cand {
         const ggml_tensor * tensor;
         int                 fd;
+        size_t              file_idx;
         size_t              offs;
         size_t              nbytes;
         int32_t             layer;
@@ -190,7 +229,7 @@ void llama_moe_ram_tier_setup(const llama_model & model, llama_model_loader & ml
                 continue;
             }
             const int fd = ml.files.at(w.idx)->file_id();
-            cands.push_back({ t, fd, w.offs, nb, (int32_t) il });
+            cands.push_back({ t, fd, w.idx, w.offs, nb, (int32_t) il });
             total_host_bytes += nb;
         }
     }
@@ -229,11 +268,15 @@ void llama_moe_ram_tier_setup(const llama_model & model, llama_model_loader & ml
     const bool drop = drop_env == nullptr || strcmp(drop_env, "0") != 0;
     size_t n_reg = 0;
     for (const cand & c : cands) {
-        if (tier->add(c.tensor->data, c.fd, c.offs, c.tensor->nb[2], c.tensor->ne[2], c.layer, &model)) {
+        const char * mpath = (c.file_idx < mirror_paths.size() && !mirror_paths[c.file_idx].empty())
+            ? mirror_paths[c.file_idx].c_str() : nullptr;
+        if (tier->add(c.tensor->data, c.fd, c.offs, c.tensor->nb[2], c.tensor->ne[2], c.layer, &model, mpath)) {
             n_reg++;
+#ifdef LLAMA_MOE_RAM_SETUP_LINUX
             if (drop) {
                 posix_fadvise(c.fd, (off_t) c.offs, (off_t) c.nbytes, POSIX_FADV_DONTNEED);
             }
+#endif
         }
     }
     if (n_reg == 0 || !tier->finalize(true)) {
@@ -261,12 +304,14 @@ void llama_moe_ram_tier_setup(const llama_model & model, llama_model_loader & ml
     const llama_moe_ram_stats st = tier->stats();
     llama_moe_ram_tier_global_set(std::move(tier));
     LLAMA_LOG_WARN("%s: [MOE-RAM-TIER] active (%s): %zu expert tensors (%.2f GiB on storage) behind %.1f / %.1f MiB "
-            "bounded hot-RAM pool (%zu slots across %zu size classes, %s, O_DIRECT %llu/%zu, %d threads, %s page cache%s)\n",
+            "bounded hot-RAM pool (%zu slots across %zu size classes, %s, direct-IO %llu/%zu, dual-NVMe mirror %llu/%zu (%zu shards), %d threads, %s page cache%s)\n",
             __func__, plan.reason, n_reg, total_host_bytes / 1073741824.0,
             st.allocated / 1048576.0, st.budget / 1048576.0,
             st.total_slots, st.n_pools,
             st.pinned ? "CUDA-pinned" : "unpinned",
-            (unsigned long long) st.direct_files, n_reg, n_threads,
+            (unsigned long long) st.direct_files, n_reg,
+            (unsigned long long) st.mirror_files, n_reg, n_mirror_shards,
+            n_threads,
             drop ? "dropped" : "kept",
             n_prefilled > 0 ? ", STRP warm-seeded" : "");
 #endif

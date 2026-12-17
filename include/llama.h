@@ -385,6 +385,9 @@ extern "C" {
         // Optional directory for retaining prepared host safetensors across launches (Linux only).
         const char * repack_cache;
 
+        // Optional directory holding a mirror copy of model shard files for dual-NVMe cold-expert striping.
+        const char * moe_mirror_dir;
+
         // Keep the booleans together to avoid misalignment during copy-by-value.
         bool vocab_only;      // only load the vocabulary, no weights
         bool check_tensors;   // validate model tensor data

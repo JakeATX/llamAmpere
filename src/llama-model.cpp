@@ -3916,7 +3916,7 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
     if (llama_moe_nvme_enabled()) {
         llama_moe_nvme_setup(*this, ml); // fork (NVMETIER)
     } else {
-        llama_moe_ram_tier_setup(*this, ml); // fork (MOE-RAM-TIER): bounded hot-expert RAM tier
+        llama_moe_ram_tier_setup(*this, ml, params.moe_mirror_dir); // fork (MOE-RAM-TIER): bounded hot-expert RAM tier
     }
 
     // Transfer mmap ownership into pimpl before background PLE warm-up threads start so any later error during load
@@ -6355,6 +6355,7 @@ llama_model_params llama_model_default_params() {
         /*.kv_overrides                =*/ nullptr,
         /*.tensor_borrow_from          =*/ nullptr,
         /*.repack_cache                =*/ nullptr,
+        /*.moe_mirror_dir              =*/ nullptr,
         /*.vocab_only                  =*/ false,
         /*.check_tensors               =*/ false,
         /*.use_extra_bufts             =*/ true,

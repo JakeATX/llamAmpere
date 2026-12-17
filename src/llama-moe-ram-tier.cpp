@@ -21,8 +21,22 @@
 #if defined(__linux__)
 #include <fcntl.h>
 #include <sys/mman.h>
+#include <sys/stat.h>
 #include <unistd.h>
 #define LLAMA_MOE_RAM_TIER_LINUX 1
+#define LLAMA_MOE_RAM_TIER_ACTIVE 1
+#elif defined(_WIN32)
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#include <io.h>
+#include <malloc.h>
+#define LLAMA_MOE_RAM_TIER_WIN32 1
+#define LLAMA_MOE_RAM_TIER_ACTIVE 1
 #endif
 
 static long ram_env_long(const char * name, long def, long lo, long hi) {
@@ -84,7 +98,7 @@ llama_moe_ram_mode llama_moe_ram_tier_env_mode(size_t * explicit_bytes_out) {
 }
 
 bool llama_moe_ram_tier_explicit() {
-#ifdef LLAMA_MOE_RAM_TIER_LINUX
+#ifdef LLAMA_MOE_RAM_TIER_ACTIVE
     size_t bytes = 0;
     return llama_moe_ram_tier_env_mode(&bytes) == llama_moe_ram_mode::explicit_mib && bytes > 0;
 #else
@@ -143,9 +157,9 @@ llama_moe_ram_budget_plan llama_moe_ram_tier_plan_budget(const llama_moe_ram_bud
     return out;
 }
 
-#ifdef LLAMA_MOE_RAM_TIER_LINUX
+#ifdef LLAMA_MOE_RAM_TIER_ACTIVE
 
-static constexpr size_t ram_tier_align      = 4096; // page & O_DIRECT alignment
+static constexpr size_t ram_tier_align      = 4096; // page & O_DIRECT / FILE_FLAG_NO_BUFFERING alignment
 static constexpr size_t ram_tier_slot_align = 64;   // cache-line / SIMD alignment
 
 static size_t align_up(size_t n, size_t a) {
@@ -153,6 +167,58 @@ static size_t align_up(size_t n, size_t a) {
 }
 
 namespace {
+
+#ifdef LLAMA_MOE_RAM_TIER_LINUX
+using ram_file_handle = int;
+static constexpr ram_file_handle ram_invalid_handle = -1;
+static inline bool ram_handle_valid(ram_file_handle h) { return h >= 0; }
+static inline void ram_close_handle(ram_file_handle & h) {
+    if (h >= 0) {
+        close(h);
+        h = -1;
+    }
+}
+static inline void * ram_alloc_aligned(size_t align, size_t bytes) {
+    void * p = nullptr;
+    return (posix_memalign(&p, align, bytes) == 0) ? p : nullptr;
+}
+static inline void ram_free_aligned(void * p) {
+    free(p);
+}
+static inline void * ram_alloc_pool_mem(size_t bytes) {
+    void * m = mmap(nullptr, bytes, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    return (m == MAP_FAILED) ? nullptr : m;
+}
+static inline void ram_free_pool_mem(void * ptr, size_t bytes) {
+    if (ptr) {
+        munmap(ptr, bytes);
+    }
+}
+#else // LLAMA_MOE_RAM_TIER_WIN32
+using ram_file_handle = HANDLE;
+static const ram_file_handle ram_invalid_handle = INVALID_HANDLE_VALUE;
+static inline bool ram_handle_valid(ram_file_handle h) { return h != INVALID_HANDLE_VALUE && h != nullptr; }
+static inline void ram_close_handle(ram_file_handle & h) {
+    if (h != INVALID_HANDLE_VALUE && h != nullptr) {
+        CloseHandle(h);
+        h = INVALID_HANDLE_VALUE;
+    }
+}
+static inline void * ram_alloc_aligned(size_t align, size_t bytes) {
+    return _aligned_malloc(bytes, align);
+}
+static inline void ram_free_aligned(void * p) {
+    _aligned_free(p);
+}
+static inline void * ram_alloc_pool_mem(size_t bytes) {
+    return VirtualAlloc(nullptr, bytes, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
+}
+static inline void ram_free_pool_mem(void * ptr, size_t /*bytes*/) {
+    if (ptr) {
+        VirtualFree(ptr, 0, MEM_RELEASE);
+    }
+}
+#endif
 
 struct ram_entry {
     int32_t  slot    = -1;    // slot index in its pool, or -1 if absent
@@ -185,19 +251,21 @@ struct ram_pool {
 };
 
 struct ram_region {
-    const char * host        = nullptr;
-    size_t       nbytes      = 0; // n_expert * stride
-    size_t       stride      = 0;
-    int64_t      n_expert    = 0;
-    size_t       file_offset = 0;
-    int          fd          = -1;
-    bool         direct      = false;
-    int32_t      layer       = -1;
-    const void * owner       = nullptr;
-    int64_t      first       = 0; // global id of expert 0
-    size_t       pool_idx    = 0; // index into pools[]
-    size_t       used_slots  = 0; // resident slots belonging to this region
-    bool         live        = true;
+    const char *    host          = nullptr;
+    size_t          nbytes        = 0; // n_expert * stride
+    size_t          stride        = 0;
+    int64_t         n_expert      = 0;
+    size_t          file_offset   = 0;
+    ram_file_handle handle        = ram_invalid_handle;
+    bool            direct        = false;
+    ram_file_handle mirror_handle = ram_invalid_handle;
+    bool            mirror_direct = false;
+    int32_t         layer         = -1;
+    const void *    owner         = nullptr;
+    int64_t         first         = 0; // global id of expert 0
+    size_t          pool_idx      = 0; // index into pools[]
+    size_t          used_slots    = 0; // resident slots belonging to this region
+    bool            live          = true;
 };
 
 // Fixed worker thread pool: run(jobs) executes all jobs on workers + calling thread.
@@ -282,14 +350,14 @@ struct ram_reader_pool {
     }
 };
 
-// Per-thread unpinned 4 KiB-aligned bounce buffer (NEVER cudaHostRegister'd: 100% HMM-safe for O_DIRECT).
+// Per-thread unpinned 4 KiB-aligned bounce buffer (NEVER cudaHostRegister'd: 100% HMM-safe for O_DIRECT / NO_BUFFERING).
 struct unpinned_bounce {
     void * ptr  = nullptr;
     size_t size = 0;
 
     ~unpinned_bounce() {
         if (ptr) {
-            free(ptr);
+            ram_free_aligned(ptr);
         }
     }
     char * ensure(size_t need) {
@@ -297,12 +365,12 @@ struct unpinned_bounce {
             return (char *) ptr;
         }
         const size_t alloc = align_up(std::max<size_t>(need, ram_tier_align), ram_tier_align);
-        void * p = nullptr;
-        if (posix_memalign(&p, ram_tier_align, alloc) != 0 || p == nullptr) {
+        void * p = ram_alloc_aligned(ram_tier_align, alloc);
+        if (p == nullptr) {
             return nullptr;
         }
         if (ptr) {
-            free(ptr);
+            ram_free_aligned(ptr);
         }
         ptr = p;
         size = alloc;
@@ -310,10 +378,188 @@ struct unpinned_bounce {
     }
 };
 
-bool pread_aligned_into(const ram_region & r, size_t offset_in_region, size_t len, void * dst, uint64_t & bytes_read_out) {
-    const size_t f  = r.file_offset + offset_in_region;
-    const size_t fa = f & ~(ram_tier_align - 1);
-    const size_t fe = align_up(f + len, ram_tier_align);
+#ifdef LLAMA_MOE_RAM_TIER_WIN32
+struct win32_ov_event {
+    HANDLE ev = nullptr;
+    win32_ov_event() { ev = CreateEventA(nullptr, TRUE, FALSE, nullptr); }
+    ~win32_ov_event() { if (ev) { CloseHandle(ev); } }
+};
+
+static bool win32_pread_chunk(HANDLE h, void * dst, size_t len, uint64_t offset, size_t & got_out) {
+    got_out = 0;
+    thread_local win32_ov_event ov_ev;
+    if (ov_ev.ev == nullptr) {
+        return false;
+    }
+    ResetEvent(ov_ev.ev);
+    OVERLAPPED ov{};
+    ov.Offset     = (DWORD) (offset & 0xFFFFFFFFull);
+    ov.OffsetHigh = (DWORD) (offset >> 32);
+    ov.hEvent     = ov_ev.ev;
+    const DWORD req = (DWORD) std::min<size_t>(len, (size_t) 0x7FFFF000u);
+    DWORD got = 0;
+    if (!ReadFile(h, dst, req, &got, &ov)) {
+        const DWORD err = GetLastError();
+        if (err == ERROR_HANDLE_EOF) {
+            got_out = 0;
+            return true;
+        }
+        if (err != ERROR_IO_PENDING) {
+            return false;
+        }
+        if (!GetOverlappedResult(h, &ov, &got, TRUE)) {
+            if (GetLastError() == ERROR_HANDLE_EOF) {
+                got_out = got;
+                return true;
+            }
+            return false;
+        }
+    }
+    got_out = (size_t) got;
+    return true;
+}
+
+static ram_file_handle ram_open_path_win32(const char * path, size_t probe_offset, bool & direct_out) {
+    direct_out = true;
+    HANDLE h = CreateFileA(path, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+            nullptr, OPEN_EXISTING, FILE_FLAG_NO_BUFFERING | FILE_FLAG_OVERLAPPED | FILE_FLAG_RANDOM_ACCESS, nullptr);
+    if (h == INVALID_HANDLE_VALUE) {
+        direct_out = false;
+        h = CreateFileA(path, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                nullptr, OPEN_EXISTING, FILE_FLAG_OVERLAPPED | FILE_FLAG_RANDOM_ACCESS, nullptr);
+        if (h == INVALID_HANDLE_VALUE) {
+            return INVALID_HANDLE_VALUE;
+        }
+    }
+    if (direct_out) {
+        void * probe = ram_alloc_aligned(ram_tier_align, ram_tier_align);
+        if (probe != nullptr) {
+            const uint64_t fa = (uint64_t) (probe_offset & ~(ram_tier_align - 1));
+            size_t got = 0;
+            if (!win32_pread_chunk(h, probe, ram_tier_align, fa, got)) {
+                CloseHandle(h);
+                h = CreateFileA(path, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                        nullptr, OPEN_EXISTING, FILE_FLAG_OVERLAPPED | FILE_FLAG_RANDOM_ACCESS, nullptr);
+                direct_out = false;
+            }
+            ram_free_aligned(probe);
+        }
+    }
+    return h;
+}
+#endif
+
+static ram_file_handle ram_open_primary(int fd, size_t probe_offset, bool & direct_out) {
+#ifdef LLAMA_MOE_RAM_TIER_LINUX
+    char path[64];
+    snprintf(path, sizeof(path), "/proc/self/fd/%d", fd);
+    direct_out = true;
+    int dfd = open(path, O_RDONLY | O_CLOEXEC | O_DIRECT);
+    if (dfd < 0) {
+        direct_out = false;
+        dfd = open(path, O_RDONLY | O_CLOEXEC);
+        if (dfd < 0) {
+            return -1;
+        }
+    }
+    if (direct_out) {
+        void * probe = ram_alloc_aligned(ram_tier_align, ram_tier_align);
+        if (probe != nullptr) {
+            const size_t fa = probe_offset & ~(ram_tier_align - 1);
+            if (pread(dfd, probe, ram_tier_align, (off_t) fa) < 0 && errno == EINVAL) {
+                close(dfd);
+                dfd = open(path, O_RDONLY | O_CLOEXEC);
+                direct_out = false;
+            }
+            ram_free_aligned(probe);
+        }
+    }
+    return dfd;
+#else
+    HANDLE h_orig = (HANDLE) _get_osfhandle(fd);
+    if (h_orig == INVALID_HANDLE_VALUE || h_orig == nullptr) {
+        direct_out = false;
+        return INVALID_HANDLE_VALUE;
+    }
+    char path[4096];
+    const DWORD n = GetFinalPathNameByHandleA(h_orig, path, (DWORD) sizeof(path), FILE_NAME_NORMALIZED);
+    if (n == 0 || n >= sizeof(path)) {
+        direct_out = false;
+        return INVALID_HANDLE_VALUE;
+    }
+    return ram_open_path_win32(path, probe_offset, direct_out);
+#endif
+}
+
+static ram_file_handle ram_open_mirror(ram_file_handle primary, const char * mirror_path,
+                                       size_t probe_offset, bool & direct_out) {
+    direct_out = false;
+    if (!ram_handle_valid(primary) || mirror_path == nullptr || *mirror_path == '\0') {
+        return ram_invalid_handle;
+    }
+#ifdef LLAMA_MOE_RAM_TIER_LINUX
+    struct stat st_pri{};
+    if (fstat(primary, &st_pri) != 0 || !S_ISREG(st_pri.st_mode)) {
+        return -1;
+    }
+    bool direct = true;
+    int mfd = open(mirror_path, O_RDONLY | O_CLOEXEC | O_DIRECT);
+    if (mfd < 0) {
+        direct = false;
+        mfd = open(mirror_path, O_RDONLY | O_CLOEXEC);
+        if (mfd < 0) {
+            return -1;
+        }
+    }
+    struct stat st_mir{};
+    if (fstat(mfd, &st_mir) != 0 || !S_ISREG(st_mir.st_mode) || st_mir.st_size != st_pri.st_size ||
+            (st_mir.st_dev == st_pri.st_dev && st_mir.st_ino == st_pri.st_ino)) {
+        close(mfd);
+        return -1;
+    }
+    if (direct) {
+        void * probe = ram_alloc_aligned(ram_tier_align, ram_tier_align);
+        if (probe != nullptr) {
+            const size_t fa = probe_offset & ~(ram_tier_align - 1);
+            if (pread(mfd, probe, ram_tier_align, (off_t) fa) < 0 && errno == EINVAL) {
+                close(mfd);
+                mfd = open(mirror_path, O_RDONLY | O_CLOEXEC);
+                direct = false;
+            }
+            ram_free_aligned(probe);
+        }
+    }
+    direct_out = (mfd >= 0) && direct;
+    return mfd;
+#else
+    BY_HANDLE_FILE_INFORMATION info_pri{}, info_mir{};
+    LARGE_INTEGER sz_pri{}, sz_mir{};
+    if (!GetFileSizeEx(primary, &sz_pri) || !GetFileInformationByHandle(primary, &info_pri)) {
+        return INVALID_HANDLE_VALUE;
+    }
+    bool direct = false;
+    HANDLE mh = ram_open_path_win32(mirror_path, probe_offset, direct);
+    if (!ram_handle_valid(mh)) {
+        return INVALID_HANDLE_VALUE;
+    }
+    if (!GetFileSizeEx(mh, &sz_mir) || !GetFileInformationByHandle(mh, &info_mir) ||
+            sz_mir.QuadPart != sz_pri.QuadPart ||
+            (info_mir.dwVolumeSerialNumber == info_pri.dwVolumeSerialNumber &&
+             info_mir.nFileIndexHigh == info_pri.nFileIndexHigh &&
+             info_mir.nFileIndexLow == info_pri.nFileIndexLow)) {
+        CloseHandle(mh);
+        return INVALID_HANDLE_VALUE;
+    }
+    direct_out = direct;
+    return mh;
+#endif
+}
+
+static bool pread_handle_into(ram_file_handle h, bool direct, size_t f, size_t len,
+                              void * dst, size_t & done_out) {
+    done_out = 0;
+    const size_t fa   = f & ~(ram_tier_align - 1);
+    const size_t fe   = align_up(f + len, ram_tier_align);
     const size_t span = fe - fa;
     thread_local unpinned_bounce bounce_buf;
     char * bounce = bounce_buf.ensure(span);
@@ -321,12 +567,14 @@ bool pread_aligned_into(const ram_region & r, size_t offset_in_region, size_t le
         return false;
     }
     size_t done = 0;
+#ifdef LLAMA_MOE_RAM_TIER_LINUX
     while (fa + done < f + len) {
-        const ssize_t n = pread(r.fd, bounce + done, span - done, (off_t) (fa + done));
+        const ssize_t n = pread(h, bounce + done, span - done, (off_t) (fa + done));
         if (n < 0) {
             if (errno == EINTR) {
                 continue;
             }
+            done_out = done;
             return false;
         }
         if (n == 0) {
@@ -334,16 +582,71 @@ bool pread_aligned_into(const ram_region & r, size_t offset_in_region, size_t le
         }
         done += (size_t) n;
     }
-    bytes_read_out += done;
-    if (!r.direct && done > 0) {
-        posix_fadvise(r.fd, (off_t) fa, (off_t) done, POSIX_FADV_DONTNEED);
+    done_out = done;
+    if (!direct && done > 0) {
+        posix_fadvise(h, (off_t) fa, (off_t) done, POSIX_FADV_DONTNEED);
     }
+#else
+    (void) direct;
+    while (fa + done < f + len) {
+        size_t n = 0;
+        if (!win32_pread_chunk(h, bounce + done, span - done, (uint64_t) (fa + done), n)) {
+            done_out = done;
+            return false;
+        }
+        if (n == 0) {
+            break;
+        }
+        done += n;
+    }
+    done_out = done;
+#endif
     if (fa + done < f + len) {
         return false;
     }
     memcpy(dst, bounce + (f - fa), len);
     return true;
 }
+
+// Per-drive dynamic completion-time tracker for dual-NVMe direct-I/O striping.
+// Tracks atomic in_flight_bytes + aggregate-busy EMA bandwidth so faster NVMe drives
+// (e.g. Gen5 vs Gen4) automatically absorb proportionally more concurrent cold reads.
+struct ram_drive_state {
+    static constexpr double k_init_bw = 4.0 * 1073741824.0;   // 4.0 GiB/s neutral initial estimate
+    static constexpr double k_min_bw  = 10.0 * 1048576.0;     // 10 MiB/s clamp floor
+    static constexpr double k_max_bw  = 100.0 * 1073741824.0; // 100 GiB/s clamp ceiling
+
+    std::atomic<int64_t>  in_flight_bytes{0};
+    std::atomic<uint64_t> ema_bw_bits{0};
+    std::atomic<uint64_t> reads{0};
+    std::atomic<uint64_t> bytes{0};
+
+    // Protected by impl::mtx_sched (tracks aggregate drive-busy throughput across concurrent threads).
+    int32_t                               active_reads = 0;
+    std::chrono::steady_clock::time_point busy_start{};
+    uint64_t                              period_bytes = 0;
+
+    ram_drive_state() { store_bw(k_init_bw); }
+
+    double load_bw() const {
+        const uint64_t bits = ema_bw_bits.load(std::memory_order_relaxed);
+        double v = k_init_bw;
+        memcpy(&v, &bits, sizeof(v));
+        return v;
+    }
+    void store_bw(double v) {
+        const double clamped = std::clamp(v, k_min_bw, k_max_bw);
+        uint64_t bits = 0;
+        memcpy(&bits, &clamped, sizeof(bits));
+        ema_bw_bits.store(bits, std::memory_order_relaxed);
+    }
+    void update_bw(double sample_bps) {
+        constexpr double alpha = 0.2;
+        const double clamped = std::clamp(sample_bps, k_min_bw, k_max_bw);
+        const double cur = load_bw();
+        store_bw((1.0 - alpha) * cur + alpha * clamped);
+    }
+};
 
 } // namespace
 
@@ -363,6 +666,93 @@ struct llama_moe_ram_tier::impl {
     uint64_t cur_epoch = 2;
     llama_moe_ram_stats st;
     ram_reader_pool reader;
+
+    // Dual-NVMe drive scheduler state (0 = primary, 1 = mirror).
+    mutable std::mutex mtx_sched;
+    ram_drive_state    drives[2];
+    bool               freeze_ema = false;
+
+    int acquire_drive(bool has_mirror, size_t req_bytes) {
+        std::lock_guard<std::mutex> lk(mtx_sched);
+        int d = 0;
+        if (has_mirror) {
+            if (!freeze_ema && drives[1].reads.load(std::memory_order_relaxed) == 0 &&
+                    drives[0].reads.load(std::memory_order_relaxed) > 0 && drives[1].active_reads == 0) {
+                d = 1; // probe mirror at least once so both drives measure real bandwidth
+            } else {
+                const double bw0 = drives[0].load_bw();
+                const double bw1 = drives[1].load_bw();
+                const double q0  = (double) (drives[0].in_flight_bytes.load(std::memory_order_relaxed) + (int64_t) req_bytes) / bw0;
+                const double q1  = (double) (drives[1].in_flight_bytes.load(std::memory_order_relaxed) + (int64_t) req_bytes) / bw1;
+                d = (q1 < q0) ? 1 : 0;
+            }
+        }
+        drives[d].in_flight_bytes.fetch_add((int64_t) req_bytes, std::memory_order_acq_rel);
+        if (drives[d].active_reads++ == 0) {
+            drives[d].busy_start   = std::chrono::steady_clock::now();
+            drives[d].period_bytes = 0;
+        }
+        return d;
+    }
+
+    void acquire_drive_specific(int d, size_t req_bytes) {
+        std::lock_guard<std::mutex> lk(mtx_sched);
+        drives[d].in_flight_bytes.fetch_add((int64_t) req_bytes, std::memory_order_acq_rel);
+        if (drives[d].active_reads++ == 0) {
+            drives[d].busy_start   = std::chrono::steady_clock::now();
+            drives[d].period_bytes = 0;
+        }
+    }
+
+    void release_drive(int d, size_t req_bytes, size_t done_bytes, bool ok) {
+        std::lock_guard<std::mutex> lk(mtx_sched);
+        drives[d].in_flight_bytes.fetch_sub((int64_t) req_bytes, std::memory_order_acq_rel);
+        const auto now = std::chrono::steady_clock::now();
+        if (ok) {
+            drives[d].reads.fetch_add(1, std::memory_order_relaxed);
+            drives[d].bytes.fetch_add((uint64_t) done_bytes, std::memory_order_relaxed);
+            drives[d].period_bytes += (uint64_t) done_bytes;
+        }
+        if (drives[d].active_reads > 0) {
+            drives[d].active_reads--;
+        }
+        if (!freeze_ema && drives[d].period_bytes > 0) {
+            const double dt = std::chrono::duration<double>(now - drives[d].busy_start).count();
+            if (drives[d].active_reads == 0 || dt >= 0.002) {
+                if (dt > 1e-6) {
+                    drives[d].update_bw((double) drives[d].period_bytes / dt);
+                }
+                drives[d].busy_start   = now;
+                drives[d].period_bytes = 0;
+            }
+        }
+    }
+
+    bool read_region_into(const ram_region & r, size_t offset_in_region, size_t len, void * dst, uint64_t & bytes_read_out) {
+        const size_t f    = r.file_offset + offset_in_region;
+        const size_t fa   = f & ~(ram_tier_align - 1);
+        const size_t fe   = align_up(f + len, ram_tier_align);
+        const size_t span = fe - fa;
+        const bool has_mirror = ram_handle_valid(r.mirror_handle);
+        const int d0 = acquire_drive(has_mirror, span);
+        size_t done = 0;
+        bool ok = pread_handle_into(d0 == 1 ? r.mirror_handle : r.handle,
+                                    d0 == 1 ? r.mirror_direct : r.direct,
+                                    f, len, dst, done);
+        release_drive(d0, span, done, ok);
+        bytes_read_out += done;
+        if (!ok && has_mirror) {
+            const int d1 = 1 - d0;
+            acquire_drive_specific(d1, span);
+            size_t done2 = 0;
+            ok = pread_handle_into(d1 == 1 ? r.mirror_handle : r.handle,
+                                   d1 == 1 ? r.mirror_direct : r.direct,
+                                   f, len, dst, done2);
+            release_drive(d1, span, done2, ok);
+            bytes_read_out += done2;
+        }
+        return ok;
+    }
 
     // Reusable CUDA-pinned streaming scratch buffer for zero-eviction prefill bypass (lazy-allocated).
     char * stream_base        = nullptr;
@@ -392,10 +782,8 @@ struct llama_moe_ram_tier::impl {
         if (!r.live) {
             return;
         }
-        if (r.fd >= 0) {
-            close(r.fd);
-            r.fd = -1;
-        }
+        ram_close_handle(r.handle);
+        ram_close_handle(r.mirror_handle);
         r.live = false;
     }
 
@@ -405,7 +793,7 @@ struct llama_moe_ram_tier::impl {
                 cuda_unpin(stream_base);
                 stream_pinned = false;
             }
-            munmap(stream_base, stream_alloc_bytes);
+            ram_free_pool_mem(stream_base, stream_alloc_bytes);
             stream_base        = nullptr;
             stream_alloc_bytes = 0;
             stream_slot_bytes  = 0;
@@ -424,8 +812,8 @@ struct llama_moe_ram_tier::impl {
         const size_t cap_slots = std::max<size_t>(need_slots, 64);
         const size_t sb = align_up(max_slot_bytes, ram_tier_slot_align);
         const size_t bytes = align_up(cap_slots * sb, ram_tier_align);
-        void * m = mmap(nullptr, bytes, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
-        if (m == MAP_FAILED) {
+        void * m = ram_alloc_pool_mem(bytes);
+        if (m == nullptr) {
             return false;
         }
         stream_base        = (char *) m;
@@ -447,7 +835,7 @@ struct llama_moe_ram_tier::impl {
                     cuda_unpin(p.base);
                     p.pinned = false;
                 }
-                munmap(p.base, p.alloc_bytes);
+                ram_free_pool_mem(p.base, p.alloc_bytes);
                 p.base = nullptr;
                 p.alloc_bytes = 0;
             }
@@ -549,9 +937,9 @@ struct llama_moe_ram_tier::impl {
             const ram_region * r = &regions[entries[(size_t) lj.entry_id].region];
             const int64_t e = lj.entry_id - r->first;
             char * dst = pools[lj.pool_idx].slot_ptr(lj.slot);
-            jobs.emplace_back([r, e, dst, &nread, &nfail] {
+            jobs.emplace_back([this, r, e, dst, &nread, &nfail] {
                 uint64_t nr = 0;
-                if (!pread_aligned_into(*r, (size_t) e * r->stride, r->stride, dst, nr)) {
+                if (!read_region_into(*r, (size_t) e * r->stride, r->stride, dst, nr)) {
                     memcpy(dst, r->host + (size_t) e * r->stride, r->stride);
                     nfail++;
                 }
@@ -659,7 +1047,7 @@ llama_moe_ram_tier::llama_moe_ram_tier(size_t budget_bytes, int n_threads)
 llama_moe_ram_tier::~llama_moe_ram_tier() = default;
 
 bool llama_moe_ram_tier::add(const void * host, int fd, size_t file_offset, size_t stride,
-                             int64_t n_expert, int32_t layer, const void * owner) {
+                             int64_t n_expert, int32_t layer, const void * owner, const char * mirror_path) {
     if (host == nullptr || fd < 0 || stride == 0 || n_expert <= 0) {
         return false;
     }
@@ -676,53 +1064,35 @@ bool llama_moe_ram_tier::add(const void * host, int fd, size_t file_offset, size
         }
     }
 
-    char path[64];
-    snprintf(path, sizeof(path), "/proc/self/fd/%d", fd);
-    bool direct = true;
-    int dfd = open(path, O_RDONLY | O_CLOEXEC | O_DIRECT);
-    if (dfd < 0) {
-        direct = false;
-        dfd = open(path, O_RDONLY | O_CLOEXEC);
-        if (dfd < 0) {
-            return false;
-        }
+    bool direct = false;
+    ram_file_handle primary_h = ram_open_primary(fd, file_offset, direct);
+    if (!ram_handle_valid(primary_h)) {
+        return false;
     }
-    // Probe one 4 KiB read into an unpinned aligned buffer to verify O_DIRECT support on this filesystem.
-    if (direct) {
-        void * probe = nullptr;
-        if (posix_memalign(&probe, ram_tier_align, ram_tier_align) == 0 && probe != nullptr) {
-            const size_t fa = file_offset & ~(ram_tier_align - 1);
-            if (pread(dfd, probe, ram_tier_align, (off_t) fa) < 0 && errno == EINVAL) {
-                close(dfd);
-                dfd = open(path, O_RDONLY | O_CLOEXEC);
-                if (dfd < 0) {
-                    free(probe);
-                    return false;
-                }
-                direct = false;
-            }
-            free(probe);
-        }
-    }
+    bool mirror_direct = false;
+    ram_file_handle mirror_h = ram_open_mirror(primary_h, mirror_path, file_offset, mirror_direct);
 
     std::lock_guard<std::mutex> lk(pimpl->mtx);
     auto & P = *pimpl;
     if (P.is_finalized || P.find_locked(host, 1) != nullptr) {
-        close(dfd);
+        ram_close_handle(primary_h);
+        ram_close_handle(mirror_h);
         return false;
     }
 
     ram_region r;
-    r.host        = (const char *) host;
-    r.stride      = stride;
-    r.n_expert    = n_expert;
-    r.nbytes      = stride * (size_t) n_expert;
-    r.file_offset = file_offset;
-    r.fd          = dfd;
-    r.direct      = direct;
-    r.layer       = layer;
-    r.owner       = owner;
-    r.first       = (int64_t) P.entries.size();
+    r.host          = (const char *) host;
+    r.stride        = stride;
+    r.n_expert      = n_expert;
+    r.nbytes        = stride * (size_t) n_expert;
+    r.file_offset   = file_offset;
+    r.handle        = primary_h;
+    r.direct        = direct;
+    r.mirror_handle = mirror_h;
+    r.mirror_direct = mirror_direct;
+    r.layer         = layer;
+    r.owner         = owner;
+    r.first         = (int64_t) P.entries.size();
 
     const size_t ridx = P.regions.size();
     P.entries.resize(P.entries.size() + (size_t) n_expert);
@@ -735,6 +1105,7 @@ bool llama_moe_ram_tier::add(const void * host, int fd, size_t file_offset, size
     }
     P.regions.push_back(r);
     P.st.direct_files += direct ? 1 : 0;
+    P.st.mirror_files += ram_handle_valid(mirror_h) ? 1 : 0;
     return true;
 }
 
@@ -853,8 +1224,8 @@ bool llama_moe_ram_tier::finalize(bool try_pin) {
         pool.n_slots     = c.n_slots;
         pool.alloc_bytes = alloc_for_slots(c.n_slots, c.slot_bytes);
         if (pool.n_slots > 0) {
-            void * m = mmap(nullptr, pool.alloc_bytes, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
-            if (m == MAP_FAILED) {
+            void * m = ram_alloc_pool_mem(pool.alloc_bytes);
+            if (m == nullptr) {
                 P.release_pools();
                 return false;
             }
@@ -1249,9 +1620,9 @@ std::vector<const void *> llama_moe_ram_tier::stream_batch(
             const ram_region * r = &P.regions[P.entries[(size_t) lj.entry_id].region];
             const int64_t e = lj.entry_id - r->first;
             char * dst = P.pools[lj.pool_idx].slot_ptr(lj.slot);
-            jobs.emplace_back([r, e, dst, &nread, &nfail] {
+            jobs.emplace_back([&P, r, e, dst, &nread, &nfail] {
                 uint64_t nr = 0;
-                if (!pread_aligned_into(*r, (size_t) e * r->stride, r->stride, dst, nr)) {
+                if (!P.read_region_into(*r, (size_t) e * r->stride, r->stride, dst, nr)) {
                     memcpy(dst, r->host + (size_t) e * r->stride, r->stride);
                     nfail++;
                 }
@@ -1259,9 +1630,9 @@ std::vector<const void *> llama_moe_ram_tier::stream_batch(
             });
         }
         for (const auto & sj : stream_loads) {
-            jobs.emplace_back([sj, &nread, &nfail] {
+            jobs.emplace_back([&P, sj, &nread, &nfail] {
                 uint64_t nr = 0;
-                if (!pread_aligned_into(*sj.r, (size_t) sj.e * sj.r->stride, sj.r->stride, sj.dst, nr)) {
+                if (!P.read_region_into(*sj.r, (size_t) sj.e * sj.r->stride, sj.r->stride, sj.dst, nr)) {
                     memcpy(sj.dst, sj.r->host + (size_t) sj.e * sj.r->stride, sj.r->stride);
                     nfail++;
                 }
@@ -1427,7 +1798,7 @@ bool llama_moe_ram_tier::read(const void * host, size_t len, void * dst) {
             continue;
         }
         uint64_t nr = 0;
-        if (pread_aligned_into(*r, s.o, s.n, out, nr)) {
+        if (P.read_region_into(*r, s.o, s.n, out, nr)) {
             nread   += nr;
             ndirect += s.n;
         } else {
@@ -1451,7 +1822,14 @@ bool llama_moe_ram_tier::read(const void * host, size_t len, void * dst) {
 
 llama_moe_ram_stats llama_moe_ram_tier::stats() const {
     std::lock_guard<std::mutex> lk(pimpl->mtx);
-    return pimpl->st;
+    llama_moe_ram_stats s = pimpl->st;
+    s.primary_reads  = pimpl->drives[0].reads.load(std::memory_order_relaxed);
+    s.mirror_reads   = pimpl->drives[1].reads.load(std::memory_order_relaxed);
+    s.primary_bytes  = pimpl->drives[0].bytes.load(std::memory_order_relaxed);
+    s.mirror_bytes   = pimpl->drives[1].bytes.load(std::memory_order_relaxed);
+    s.primary_ema_bw = pimpl->drives[0].load_bw();
+    s.mirror_ema_bw  = pimpl->drives[1].load_bw();
+    return s;
 }
 
 void llama_moe_ram_tier::print_stats(const char * tag) const {
@@ -1473,6 +1851,17 @@ void llama_moe_ram_tier::print_stats(const char * tag) const {
             s.resident / mib, s.budget / mib,
             s.used_slots, s.total_slots, s.n_pools,
             s.pinned ? "CUDA-pinned" : "unpinned");
+    if (s.mirror_files > 0) {
+        const uint64_t tot_reads = s.primary_reads + s.mirror_reads;
+        const double pri_pct = tot_reads > 0 ? 100.0 * (double) s.primary_reads / (double) tot_reads : 0.0;
+        const double mir_pct = tot_reads > 0 ? 100.0 * (double) s.mirror_reads  / (double) tot_reads : 0.0;
+        fprintf(stderr,
+                "llama_moe_ram_tier: [MOE-RAM-TIER] %s dual-NVMe: primary %llu reads (%.1f%%, %.2f GiB, EMA %.2f GiB/s) | "
+                "mirror %llu reads (%.1f%%, %.2f GiB, EMA %.2f GiB/s)\n",
+                tag,
+                (unsigned long long) s.primary_reads, pri_pct, s.primary_bytes / gib, s.primary_ema_bw / gib,
+                (unsigned long long) s.mirror_reads,  mir_pct, s.mirror_bytes  / gib, s.mirror_ema_bw  / gib);
+    }
 }
 
 bool llama_moe_ram_tier::resident(const void * host, int64_t e) const {
@@ -1490,12 +1879,19 @@ size_t llama_moe_ram_tier::pool_count() const {
     return pimpl->pools.size();
 }
 
-#else // non-Linux: compile-safe no-op stubs
+void llama_moe_ram_tier::set_drive_ema_bw_for_test(double primary_bps, double mirror_bps, bool freeze_ema) {
+    std::lock_guard<std::mutex> lk(pimpl->mtx_sched);
+    pimpl->drives[0].store_bw(primary_bps);
+    pimpl->drives[1].store_bw(mirror_bps);
+    pimpl->freeze_ema = freeze_ema;
+}
+
+#else // unsupported platform: compile-safe no-op stubs
 
 struct llama_moe_ram_tier::impl {};
 llama_moe_ram_tier::llama_moe_ram_tier(size_t, int) {}
 llama_moe_ram_tier::~llama_moe_ram_tier() = default;
-bool llama_moe_ram_tier::add(const void *, int, size_t, size_t, int64_t, int32_t, const void *) { return false; }
+bool llama_moe_ram_tier::add(const void *, int, size_t, size_t, int64_t, int32_t, const void *, const char *) { return false; }
 bool llama_moe_ram_tier::finalize(bool) { return false; }
 size_t llama_moe_ram_tier::prefill_ranked(const std::vector<std::pair<int32_t, int32_t>> &) { return 0; }
 void llama_moe_ram_tier::remove(const void *) {}
@@ -1520,6 +1916,7 @@ llama_moe_ram_stats llama_moe_ram_tier::stats() const { return {}; }
 void llama_moe_ram_tier::print_stats(const char *) const {}
 bool llama_moe_ram_tier::resident(const void *, int64_t) const { return false; }
 size_t llama_moe_ram_tier::pool_count() const { return 0; }
+void llama_moe_ram_tier::set_drive_ema_bw_for_test(double, double, bool) {}
 
 #endif
 

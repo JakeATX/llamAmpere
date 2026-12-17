@@ -4106,6 +4106,7 @@ struct llama_model_params common_model_params_to_llama(common_params & params) {
     mparams.load_mode       = params.load_mode;
     mparams.lazy_mode       = params.lazy_mode;
     mparams.repack_cache    = params.repack_cache.empty() ? nullptr : params.repack_cache.c_str();
+    mparams.moe_mirror_dir  = params.moe_mirror_dir.empty() ? nullptr : params.moe_mirror_dir.c_str();
     mparams.tensor_split    = params.tensor_split;
     mparams.check_tensors   = params.check_tensors;
     mparams.use_extra_bufts = !params.no_extra_bufts;

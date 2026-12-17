@@ -24,6 +24,7 @@
 //   --moe-ram-mib off|auto|N          / LLAMA_MOE_RAM_MIB=off|auto|N (default: auto)
 //   --moe-ram-headroom-mib N          / LLAMA_MOE_RAM_TIER_HEADROOM_MIB=N
 //   --moe-ram-reserve-mib N           / LLAMA_MOE_RAM_RESERVE_MIB=N
+//   --moe-mirror-dir DIR              / LLAMA_MOE_MIRROR_DIR=DIR (second-NVMe mirror for cold-expert striping)
 //   LLAMA_MOE_RAM_THREADS=N           reader threads (default 8, 1..64)
 //   LLAMA_MOE_RAM_PIN=0|1             CUDA host-pin the bounded pool (default 1)
 //   LLAMA_MOE_RAM_DROP=0|1            drop expert file page cache at load (default 1)
@@ -83,8 +84,15 @@ struct llama_moe_ram_stats {
     uint64_t direct_reads = 0; // bytes streamed directly from file via read() without polluting the pool
     uint64_t fallbacks    = 0; // storage reads that failed and fell back to the mapping
     uint64_t prefilled    = 0; // experts warm-seeded from STRP profile at startup
-    uint64_t direct_files = 0; // registered tensors reading via O_DIRECT
-    double   read_s       = 0; // cumulative wall time spent waiting on storage reads
+    uint64_t direct_files   = 0; // registered tensors reading via O_DIRECT / FILE_FLAG_NO_BUFFERING
+    uint64_t mirror_files   = 0; // registered tensors with an active second-drive mirror handle
+    uint64_t primary_reads  = 0; // cold direct-I/O reads dispatched to primary drive
+    uint64_t mirror_reads   = 0; // cold direct-I/O reads dispatched to mirror drive
+    uint64_t primary_bytes  = 0; // aligned bytes read from primary drive
+    uint64_t mirror_bytes   = 0; // aligned bytes read from mirror drive
+    double   primary_ema_bw = 0; // measured primary drive EMA bandwidth (bytes/s)
+    double   mirror_ema_bw  = 0; // measured mirror drive EMA bandwidth (bytes/s)
+    double   read_s         = 0; // cumulative wall time spent waiting on storage reads
     size_t   budget       = 0; // configured hard ceiling in bytes
     size_t   allocated    = 0; // exact bytes allocated across all pools (always <= budget)
     size_t   resident     = 0; // currently populated slot bytes (always <= allocated <= budget)
@@ -103,11 +111,12 @@ public:
     llama_moe_ram_tier & operator=(const llama_moe_ram_tier &) = delete;
 
     // Register one mapped host expert tensor before finalize().
-    // host: mapped tensor->data; fd: backing file descriptor (reopened with O_DIRECT);
+    // host: mapped tensor->data; fd: backing file descriptor (reopened with O_DIRECT / FILE_FLAG_NO_BUFFERING);
     // file_offset: byte offset of host[0] in file; stride: tensor->nb[2]; n_expert: tensor->ne[2];
-    // layer: physical layer index (-1 if unknown); owner: lifetime tag (e.g. &model).
+    // layer: physical layer index (-1 if unknown); owner: lifetime tag (e.g. &model);
+    // mirror_path: optional mirror shard file path (must match exact primary file size; falls back to primary-only).
     bool add(const void * host, int fd, size_t file_offset, size_t stride, int64_t n_expert,
-             int32_t layer, const void * owner);
+             int32_t layer, const void * owner, const char * mirror_path = nullptr);
 
     // Partition budget across size-class pools, allocate bounded buffers (strictly <= budget_bytes),
     // and optionally CUDA host-pin them once for DMA + ONEGRAPH aliasing.
@@ -169,6 +178,7 @@ public:
     // Test / diagnostic hooks
     bool   resident(const void * host, int64_t e) const;
     size_t pool_count() const;
+    void   set_drive_ema_bw_for_test(double primary_bps, double mirror_bps, bool freeze_ema = false);
 
 private:
     struct impl;
@@ -183,4 +193,4 @@ void llama_moe_ram_tier_global_release(const void * owner);
 // Model-loader integration (lives in llama-moe-ram-tier-setup.cpp so unit tests link without llama-model).
 struct llama_model;
 struct llama_model_loader;
-void llama_moe_ram_tier_setup(const llama_model & model, llama_model_loader & ml);
+void llama_moe_ram_tier_setup(const llama_model & model, llama_model_loader & ml, const char * moe_mirror_dir = nullptr);
