@@ -12,6 +12,8 @@ set(AMP_QUANT_CORE_SRCS
     amp_cal_engine.cpp
     amp_fold.cpp
     amp_mckp_alloc.cpp
+    amp_m5_tiers.cpp
+    amp_m5_alloc.cpp
     amp_yaqa.cpp
     amp_kl_polish.cpp
     amp_tui.cpp

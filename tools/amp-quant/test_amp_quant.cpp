@@ -6,6 +6,8 @@
 #include "amp_fold.h"
 #include "amp_graph_inspect.h"
 #include "amp_kl_polish.h"
+#include "amp_m5_alloc.h"
+#include "amp_m5_tiers.h"
 #include "amp_mckp_alloc.h"
 #include "amp_portability.h"
 #include "amp_tui.h"
@@ -6528,6 +6530,127 @@ static void test_v10_unified_integration_seams(const std::string & self_exe, boo
     printf("  [PASS] test_v10_unified_integration_seams (P0-I1 B1 plan round-trip, P0-I2/P1-12 AIF35 scale/2-sided, P0-I3/P1-13/P1-14 B2 raw-counts/b2shard/target-bytes, Seam4 cal guards)\n");
 }
 
+
+// [M5-ENC] NemoChonk tiers, MXFP4 -> NVFP4 repack exactness and the per-expert hot/cold allocator.
+// UNCOMPILED when written (rules forbid builds); mirrors tools/m5/m5_plan_ref.py and m5_repack_ref.py, which were run.
+static void test_m5_tiers_repack_and_alloc() {
+    using namespace amp;
+    AmpM5ExpertShape nano;   // 768 x 4096, 512 experts
+
+    // --- tier shapes: 256-wide fits both matrices, 512-wide shared headers fit only the 4096 side, refusal is plain
+    AmpM5Tier t;
+    std::string err;
+    AMP_CHECK(amp_m5_find_tier("aif25", t, &err) && amp_m5_validate_tier(t, nano, &err), "aif25 fits 768 and 4096");
+    AMP_CHECK(amp_m5_find_tier("ait2", t, &err)  && amp_m5_validate_tier(t, nano, &err), "ait2 (_U) fits both");
+    AMP_CHECK(amp_m5_find_tier("ait2m", t, &err) && amp_m5_validate_tier(t, nano, &err), "ait2m: _U up, U2_512 down");
+    AmpM5Tier bad = t;
+    bad.name = "bad"; bad.t_up = GGML_TYPE_AIT2_U2_512; bad.t_down = GGML_TYPE_AIT2_U2_512;
+    err.clear();
+    AMP_CHECK(!amp_m5_validate_tier(bad, nano, &err), "U2_512 on the 768-wide matrix must be refused");
+    AMP_CHECK(err.find("K=768") != std::string::npos && err.find("512") != std::string::npos, "refusal names the shape and the rule");
+    AMP_CHECK(!amp_m5_find_tier("nope", t, &err) && err.find("valid:") != std::string::npos, "unknown tier lists the valid ones");
+    AmpM5Tier mx, aif25;
+    AMP_CHECK(amp_m5_find_tier("mx4", mx, nullptr) && amp_m5_find_tier("aif25", aif25, nullptr), "tier lookup");
+    AMP_CHECK(amp_m5_tier_expert_bytes(mx, nano) == 2u * (uint64_t) 768 * 4096 / 32u * 17u, "mxfp4 expert bytes = 2 matrices x 17 B per 32 weights");
+
+    // --- repack: exact when the scales sit in the UE4M3 window, identical dequantised floats
+    uint32_t rng = 12345u;
+    auto rnd = [&]() { rng = rng * 1664525u + 1013904223u; return rng >> 8; };
+    const int64_t K = 256, M = 4;
+    const size_t mx_bytes = (size_t) M * (size_t) (K / 32) * 17u, nv_bytes = (size_t) M * (size_t) (K / 64) * 36u;
+    std::vector<uint8_t> src(mx_bytes), dst(nv_bytes);
+    auto fill = [&](int p_lo, int p_hi) {
+        for (size_t b = 0; b < mx_bytes / 17; ++b) {
+            src[b * 17] = (uint8_t) (128 + p_lo + (int) (rnd() % (uint32_t) (p_hi - p_lo + 1)));
+            for (int j = 1; j <= 16; ++j) src[b * 17 + j] = (uint8_t) (rnd() & 0xFF);
+        }
+    };
+    const ggml_type_traits * tmx = ggml_get_type_traits(GGML_TYPE_MXFP4);
+    const ggml_type_traits * tnv = ggml_get_type_traits(GGML_TYPE_NVFP4);
+    std::vector<float> a((size_t) (M * K)), b((size_t) (M * K));
+    AmpM5RepackReport rep;
+    fill(-10, 7);
+    AMP_CHECK(amp_m5_mxfp4_to_nvfp4(src.data(), K, M, AMP_M5_SHIFT_NONE, true, dst.data(), rep, &err), "repack in-window");
+    AMP_CHECK(rep.exact && rep.shift_pow2 == 0 && !rep.needs_scale, "in-window repack is exact with no scale tensor");
+    tmx->to_float(src.data(), a.data(), M * K);
+    tnv->to_float(dst.data(), b.data(), M * K);
+    AMP_CHECK(std::memcmp(a.data(), b.data(), a.size() * sizeof(float)) == 0, "exact repack dequantises to identical floats");
+
+    // scales 2^-30 .. 2^-14: not exact without a shift, exact with a per-expert power-of-two scale
+    fill(-30, -14);
+    AMP_CHECK(amp_m5_mxfp4_analyze(src.data(), K, M, AMP_M5_SHIFT_NONE, true, rep, &err) && !rep.exact && rep.n_flushed > 0, "below-window scales are reported inexact");
+    AMP_CHECK(amp_m5_mxfp4_to_nvfp4(src.data(), K, M, AMP_M5_SHIFT_POW2, true, dst.data(), rep, &err) && rep.exact && rep.needs_scale, "pow2 shift rescues spread <= 17");
+    tmx->to_float(src.data(), a.data(), M * K);
+    tnv->to_float(dst.data(), b.data(), M * K);
+    bool shifted_ok = true;
+    for (size_t i = 0; i < a.size(); ++i) {
+        if ((double) a[i] * std::ldexp(1.0, rep.shift_pow2) != (double) b[i]) { shifted_ok = false; break; }
+    }
+    AMP_CHECK(shifted_ok, "shifted repack equals the source times 2^t exactly");
+
+    // spread 22 binades: never silent, counted and flushed
+    for (size_t bl = 0; bl < mx_bytes / 17; ++bl) src[bl * 17] = (uint8_t) (128 + ((bl % 2 == 0) ? -5 : -27));
+    AMP_CHECK(amp_m5_mxfp4_to_nvfp4(src.data(), K, M, AMP_M5_SHIFT_POW2, true, dst.data(), rep, &err), "wide spread still repacks");
+    AMP_CHECK(!rep.exact && rep.n_flushed > 0 && rep.energy_lost_rel > 0.0 && rep.energy_lost_rel < 1e-9, "wide spread flagged inexact with a tiny lost energy");
+
+    // --- allocator
+    std::vector<AmpM5LayerInput> layers;
+    uint32_t lcg = 99u;
+    auto u01 = [&]() { lcg = lcg * 1664525u + 1013904223u; return (double) (lcg >> 8) / (double) (1u << 24); };
+    const int E = 512, NL = 28;
+    for (int l = 0; l < NL; ++l) {
+        AmpM5LayerInput L;
+        L.layer_idx = l;
+        L.sens = 0.5 + u01();
+        const double alpha = 1.1 * (0.4 + 1.6 * u01());
+        std::vector<int> perm((size_t) E);
+        for (int e = 0; e < E; ++e) perm[(size_t) e] = e;
+        for (int e = E - 1; e > 0; --e) std::swap(perm[(size_t) e], perm[(size_t) (u01() * (e + 1)) % (size_t) (e + 1)]);
+        L.usage.assign((size_t) E, 0.0);
+        for (int r = 0; r < E; ++r) L.usage[(size_t) perm[(size_t) r]] = 1e6 / std::pow((double) (r + 1), alpha);
+        L.err_hot.assign((size_t) E, 0.0);
+        L.err_cold.resize((size_t) E);
+        for (int e = 0; e < E; ++e) L.err_cold[(size_t) e] = 0.8 + 0.4 * u01();
+        layers.push_back(std::move(L));
+    }
+    AmpM5AllocOptions opt;
+    opt.bytes_hot  = amp_m5_tier_expert_bytes(mx, nano);
+    opt.bytes_cold = amp_m5_tier_expert_bytes(aif25, nano);
+    const double w = 2.0 * 768.0 * 4096.0;
+    opt.budget_bytes = (uint64_t) (NL * E * w * 3.26 / 8.0);
+    AmpM5Plan p1, p2, wl;
+    AMP_CHECK(amp_m5_plan_experts(layers, opt, p1, &err), "plan at 3.26 bits/expert");
+    AMP_CHECK(p1.bytes <= opt.budget_bytes && opt.budget_bytes - p1.bytes < (uint64_t) opt.hot_step * (opt.bytes_hot - opt.bytes_cold), "plan hits the byte budget within one step");
+    int64_t mn = 1 << 30, mxn = 0;
+    bool both = true;
+    for (const auto & lp : p1.layers) { mn = std::min(mn, lp.n_hot); mxn = std::max(mxn, lp.n_hot); both = both && lp.n_hot > 0 && lp.n_cold > 0 && lp.n_hot % opt.hot_step == 0 && lp.perm.size() == (size_t) E; }
+    AMP_CHECK(both, "every layer keeps both groups with hot counts in whole steps");
+    AMP_CHECK(mn != mxn, "hot count varies between layers");
+    AMP_CHECK(amp_m5_plan_whole_layer(layers, opt, wl, &err) && wl.bytes <= opt.budget_bytes, "whole-layer baseline");
+    AMP_CHECK(p1.loss < wl.loss, "per-expert plan beats the whole-layer assignment on the same objective");
+    AMP_CHECK(amp_m5_plan_experts(layers, opt, p2, &err), "second plan");
+    bool same = p1.bytes == p2.bytes && p1.layers.size() == p2.layers.size();
+    for (size_t i = 0; same && i < p1.layers.size(); ++i) same = p1.layers[i].is_hot == p2.layers[i].is_hot && p1.layers[i].perm == p2.layers[i].perm;
+    AMP_CHECK(same, "plan is deterministic");
+    std::vector<uint8_t> none(E, 0);
+    std::vector<uint16_t> pm;
+    AMP_CHECK(!amp_m5_build_perm(none, pm, nullptr, nullptr, &err), "all-cold layer refused (both groups required)");
+    AmpM5AllocOptions tight = opt;
+    tight.budget_bytes = 1;
+    AMP_CHECK(!amp_m5_plan_experts(layers, tight, p2, &err) && err.find("floor") != std::string::npos, "impossible budget is refused plainly");
+
+    // plan file round trip
+    const std::string pf = (fs::temp_directory_path() / "m5_plan_roundtrip.m5plan").string();
+    p1.tier_hot = "mx4"; p1.tier_cold = "aif25";
+    AmpM5Plan back;
+    int64_t lat = 0, ffd = 0;
+    AMP_CHECK(amp_m5_write_plan(pf, p1, 768, 4096, &err) && amp_m5_read_plan(pf, back, &lat, &ffd, &err), "plan file round trip");
+    AMP_CHECK(lat == 768 && ffd == 4096 && back.layers.size() == p1.layers.size() && back.layers[3].perm == p1.layers[3].perm, "plan file keeps shape and perm");
+    std::error_code ec;
+    fs::remove(pf, ec);
+    printf("  [PASS] test_m5_tiers_repack_and_alloc (tier shapes + refusals, MXFP4->NVFP4 exactness, per-expert plan budget/both-groups/beats whole-layer/deterministic)\n");
+}
+
 int main(int argc, char ** argv) {
     bool cpu_only = false;
     for (int i = 1; i < argc; ++i) {
@@ -6562,6 +6685,7 @@ int main(int argc, char ** argv) {
     test_sprint1_cuda_p0_regressions(cpu_only);
     test_sprint1_p0_p1_p2_remediations(argv[0]);
     test_v10_unified_integration_seams(argv[0], cpu_only);
+    test_m5_tiers_repack_and_alloc();
 
     if (g_failures == 0) {
         printf("=== ALL TESTS PASSED ===\n");
