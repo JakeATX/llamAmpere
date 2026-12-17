@@ -2121,7 +2121,9 @@ void llama_moe_ram_tier::set_drive_ema_bw_for_test(double, double, bool) {}
 
 static std::mutex g_ram_tier_mtx;
 static std::shared_ptr<llama_moe_ram_tier> g_ram_tier;
+static std::vector<std::weak_ptr<llama_moe_ram_tier>> g_ram_tier_retired;
 static std::atomic<llama_moe_ram_tier *> g_ram_tier_fast{nullptr};
+static std::atomic<size_t> g_ram_tier_retired_count{0};
 
 llama_moe_ram_tier * llama_moe_ram_tier_global() {
     return g_ram_tier_fast.load(std::memory_order_acquire);
@@ -2137,15 +2139,33 @@ std::shared_ptr<llama_moe_ram_tier> llama_moe_ram_tier_global_shared() {
 
 void llama_moe_ram_tier_global_set(std::unique_ptr<llama_moe_ram_tier> tier) {
     std::lock_guard<std::mutex> lk(g_ram_tier_mtx);
+    if (g_ram_tier) {
+        g_ram_tier_retired.emplace_back(g_ram_tier);
+        g_ram_tier_retired_count.store(g_ram_tier_retired.size(), std::memory_order_release);
+    }
     g_ram_tier = std::move(tier);
     g_ram_tier_fast.store(g_ram_tier && !g_ram_tier->empty() ? g_ram_tier.get() : nullptr, std::memory_order_release);
 }
 
 void llama_moe_ram_tier_global_release(const void * owner) {
-    if (g_ram_tier_fast.load(std::memory_order_acquire) == nullptr) {
+    if (g_ram_tier_fast.load(std::memory_order_acquire) == nullptr &&
+            g_ram_tier_retired_count.load(std::memory_order_acquire) == 0) {
         return; // zero-overhead fast path when inactive
     }
     std::lock_guard<std::mutex> lk(g_ram_tier_mtx);
+    if (!g_ram_tier_retired.empty()) {
+        size_t keep = 0;
+        for (size_t i = 0; i < g_ram_tier_retired.size(); ++i) {
+            if (auto sp = g_ram_tier_retired[i].lock()) {
+                sp->remove(owner);
+                if (!sp->empty()) {
+                    g_ram_tier_retired[keep++] = g_ram_tier_retired[i];
+                }
+            }
+        }
+        g_ram_tier_retired.resize(keep);
+        g_ram_tier_retired_count.store(keep, std::memory_order_release);
+    }
     if (!g_ram_tier) {
         g_ram_tier_fast.store(nullptr, std::memory_order_release);
         return;
