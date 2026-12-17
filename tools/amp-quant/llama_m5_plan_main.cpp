@@ -12,17 +12,21 @@
 #include "amp_cal_format.h"
 #include "amp_m5_alloc.h"
 #include "amp_m5_tiers.h"
+#include "amp_portability.h"
 
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
+#include <filesystem>
 #include <fstream>
 #include <map>
 #include <set>
 #include <sstream>
 #include <string>
 #include <vector>
+
+namespace fs = std::filesystem;
 
 namespace {
 
@@ -38,6 +42,7 @@ struct Args {
 
 void usage() {
     printf("llama-m5-plan (--counts counts.tsv | --cal model.ampcal) --out plan.m5plan --hot mx4 --cold aif25\n"
+           "   or, for the all-one-tier control arm only: --uniform-tier aif25 --uniform-plan-out file   (no --out, no budget, no split)\n"
            "              (--expert-bits 3.26 | --expert-bytes N) [--err-table scan.tsv] [--hot-step 32] [--min-hot 32] [--min-cold 32]\n"
            "              [--latent 768 --ff 4096 --experts 512] [--no-sens] [--uniform-plan-out f --uniform-tier aif25]\n"
            "tiers: %s\n", amp::amp_m5_tier_names().c_str());
@@ -68,7 +73,10 @@ bool parse(int argc, char ** argv, Args & a) {
         else if (k == "--min-cold")           a.min_cold = std::atoi(v);
         else return false;
     }
-    return !a.out.empty() && (!a.cal.empty() || !a.counts.empty()) && (a.expert_bits > 0.0 || a.expert_bytes > 0);
+    // --out (split plan) needs a budget; --uniform-plan-out alone (the all-one-tier control) needs neither a budget nor a split
+    const bool want_split = !a.out.empty();
+    return (want_split || !a.uniform_out.empty()) && (!a.cal.empty() || !a.counts.empty()) &&
+           (!want_split || a.expert_bits > 0.0 || a.expert_bytes > 0) && (a.uniform_out.empty() || !a.uniform_tier.empty());
 }
 
 // Names the --plan-file parser (ai4_v3_parse_type) accepts.
@@ -88,15 +96,35 @@ const char * plan_type_name(ggml_type t) {
 
 } // namespace
 
+bool paths_alias(const std::string & x, const std::string & y) {
+    if (x.empty() || y.empty()) return false;
+    std::error_code e1, e2, e3;
+    const fs::path px = fs::weakly_canonical(fs::path(x), e1), py = fs::weakly_canonical(fs::path(y), e2);
+    if (!e1 && !e2 && px == py) return true;
+    if (fs::exists(x, e1) && fs::exists(y, e2) && fs::equivalent(x, y, e3)) return true;
+    return fs::path(x).lexically_normal() == fs::path(y).lexically_normal();
+}
+
 int main(int argc, char ** argv) {
     Args a;
     if (!parse(argc, argv, a)) { usage(); return 2; }
     std::string err;
+    for (const std::string * o : { &a.out, &a.uniform_out }) {
+        for (const std::string * in : { &a.cal, &a.counts, &a.err_table, o == &a.out ? &a.uniform_out : &a.out }) {
+            if (paths_alias(*o, *in)) { fprintf(stderr, "ERROR: output '%s' aliases an input or another output ('%s')\n", o->c_str(), in->c_str()); return 2; }
+        }
+    }
 
     amp::AmpM5Tier t_hot, t_cold;
     amp::AmpM5ExpertShape shape; shape.latent = a.latent; shape.ff = a.ff; shape.n_expert = a.n_expert;
-    if (!amp::amp_m5_find_tier(a.hot, t_hot, &err) || !amp::amp_m5_find_tier(a.cold, t_cold, &err) ||
-        !amp::amp_m5_validate_tier(t_hot, shape, &err) || !amp::amp_m5_validate_tier(t_cold, shape, &err)) {
+    if (!a.out.empty() &&
+        (!amp::amp_m5_find_tier(a.hot, t_hot, &err) || !amp::amp_m5_find_tier(a.cold, t_cold, &err) ||
+         !amp::amp_m5_validate_tier(t_hot, shape, &err) || !amp::amp_m5_validate_tier(t_cold, shape, &err))) {
+        fprintf(stderr, "ERROR: %s\n", err.c_str());
+        return 2;
+    }
+    amp::AmpM5Tier t_uni;
+    if (!a.uniform_out.empty() && (!amp::amp_m5_find_tier(a.uniform_tier, t_uni, &err) || !amp::amp_m5_validate_tier(t_uni, shape, &err))) {
         fprintf(stderr, "ERROR: %s\n", err.c_str());
         return 2;
     }
@@ -185,6 +213,22 @@ int main(int argc, char ** argv) {
         layers.push_back(std::move(L));
     }
 
+    if (!a.uniform_out.empty()) { // the "all one tier" control arm: a plain --plan-file for llama-amp-quantize, no split allocation
+        const fs::path tmp = amp::make_unique_tmp_path(fs::path(a.uniform_out));
+        {
+            std::ofstream o(tmp, std::ios::trunc);
+            for (const auto & L : layers) {
+                o << "blk." << L.layer_idx << ".ffn_up_exps.weight "   << plan_type_name(t_uni.t_up)   << "\n";
+                o << "blk." << L.layer_idx << ".ffn_down_exps.weight " << plan_type_name(t_uni.t_down) << "\n";
+            }
+            if (!o) { fprintf(stderr, "ERROR: cannot write %s\n", tmp.string().c_str()); return 2; }
+        }
+        if (!amp::atomic_replace_file(tmp, fs::path(a.uniform_out))) { fprintf(stderr, "ERROR: cannot replace %s\n", a.uniform_out.c_str()); return 2; }
+        printf("[llama-m5-plan] wrote uniform %s plan-file %s: %zu layers, %.4f bits/weight\n", t_uni.name.c_str(), a.uniform_out.c_str(), layers.size(),
+               8.0 * (double) amp::amp_m5_tier_expert_bytes(t_uni, shape) / (2.0 * (double) a.latent * (double) a.ff));
+        if (a.out.empty()) return 0;
+    }
+
     amp::AmpM5AllocOptions opt;
     opt.bytes_hot  = amp::amp_m5_tier_expert_bytes(t_hot, shape);
     opt.bytes_cold = amp::amp_m5_tier_expert_bytes(t_cold, shape);
@@ -225,16 +269,5 @@ int main(int argc, char ** argv) {
     }
     printf("[llama-m5-plan] wrote %s\n", a.out.c_str());
 
-    if (!a.uniform_out.empty()) { // the "all one tier" arm: a plain --plan-file for llama-amp-quantize
-        amp::AmpM5Tier tu;
-        if (!amp::amp_m5_find_tier(a.uniform_tier, tu, &err) || !amp::amp_m5_validate_tier(tu, shape, &err)) { fprintf(stderr, "ERROR: %s\n", err.c_str()); return 2; }
-        std::ofstream o(a.uniform_out, std::ios::trunc);
-        for (const auto & L : layers) {
-            o << "blk." << L.layer_idx << ".ffn_up_exps.weight "   << plan_type_name(tu.t_up)   << "\n";
-            o << "blk." << L.layer_idx << ".ffn_down_exps.weight " << plan_type_name(tu.t_down) << "\n";
-        }
-        printf("[llama-m5-plan] wrote uniform %s plan-file %s (%.4f bits/weight)\n", tu.name.c_str(), a.uniform_out.c_str(),
-               8.0 * (double) amp::amp_m5_tier_expert_bytes(tu, shape) / (2.0 * (double) a.latent * (double) a.ff));
-    }
     return 0;
 }

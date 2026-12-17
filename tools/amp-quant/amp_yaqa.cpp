@@ -1284,6 +1284,10 @@ struct AmpReverseTape::Impl {
         const long long v = e ? std::atoll(e) : 0;
         return v > 0 ? (int64_t) v : (int64_t) 8388608;
     }();
+    // [M5-ENC] AMP_YAQA_REQUIRE_MASK=1 (set by llama-amp-quantize for NemoChonk): a supplied attention mask that was NOT captured
+    // (too many elements) is an error in strict mode instead of a silent dense-attention gradient. Off by default because for plain
+    // causal attention the null-mask path is exact (causality comes from pos_offset).
+    bool                            require_mask        = [] { const char * e = std::getenv("AMP_YAQA_REQUIRE_MASK"); return e && e[0] == '1'; }();
     double                          cb_d2h_ms           = 0.0;
     int32_t                         cap_nodes_taken     = 0;
     const CaptureProfile *          active_cap_prof     = nullptr;
@@ -2962,6 +2966,18 @@ bool AmpReverseTape::Impl::sweep_backward_impl(
 
                         const bool has_mask = (nd.src[3] && (int64_t) nd.aux_f32.size() >= T * kv_len &&
                                                nd.src[3]->ne[0] == kv_len && nd.src[3]->ne[1] >= T);
+                        if (nd.src[3] && !has_mask && imp.require_mask) {
+                            record_drop(nd.op, g_out, nel, "attention mask not captured on");
+                            if (imp.strict_unhandled) {
+                                if (err_out) {
+                                    *err_out = "FLASH_ATTN_EXT mask not captured: " + std::to_string((long long) ggml_nelements(nd.src[3])) +
+                                               " elements (T x kv_len) over the cap " + std::to_string((long long) imp.max_mask_elems) +
+                                               "; raise AMP_YAQA_MAX_MASK_ELEMS or shorten the YAQA prefix (a sparse mask would otherwise become dense)";
+                                }
+                                return false;
+                            }
+                            break;
+                        }
                         if (has_mask && (size_t) idx < imp.used_mask.size()) imp.used_mask[(size_t) idx] |= Impl::CAP_NEED_AUX;
                         const int64_t pos_off = (int64_t) std::max<int32_t>(0, imp.pos_offset);
 

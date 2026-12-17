@@ -6,7 +6,7 @@
 // into a hot group (higher-bit tier, e.g. native MXFP4) and a cold group (lower-bit tier, e.g. AIF25_V3).
 // The hot COUNT differs from layer to layer; the choice is made per expert, by measured benefit per byte:
 //
-//   gain(l, e) = usage(l, e) * sens(l) * (err_cold(l, e) - err_hot(l, e))     (>= 0)
+//   gain(l, e) = usage(l, e) * sens(l) * (err_cold(l, e) - err_hot(l, e))     (SIGNED: negative when the hot tier is worse)
 //   loss(plan) = sum over l, e of usage * sens * err_{tier of e}
 //
 // Slots inside a group are equal-sized (every expert of a tier has the same bytes), which is what the
@@ -17,7 +17,8 @@
 // Optimality: with a fixed step every extra step costs the same bytes, and inside one layer the step
 // gains are non-increasing (experts are sorted by gain), so taking the globally largest steps is the
 // exact optimum of the step-quantised problem. No heuristics, no randomness: ties break by layer, then
-// by expert index.
+// by expert index. Steps beyond the mandatory min_hot are taken only while their gain is > 0, so the plan never pays
+// bytes for a tier that is worse (a lossy NVFP4 repack can be worse than staying in the cold tier).
 //
 // UNCOMPILED beyond `g++ -fsyntax-only` until the coordinator arranges a build. A Python mirror of this
 // exact algorithm is in tools/m5/m5_plan_ref.py and is what the checked numbers come from.

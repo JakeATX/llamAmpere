@@ -14,6 +14,7 @@
 
 #include "amp_cal_format.h"
 #include "amp_m5_tiers.h"
+#include "amp_portability.h"
 #include "ggml.h"
 #include "gguf.h"
 
@@ -23,11 +24,14 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <filesystem>
 #include <fstream>
 #include <mutex>
 #include <string>
 #include <thread>
 #include <vector>
+
+namespace fs = std::filesystem;
 
 namespace {
 
@@ -89,9 +93,23 @@ double proxy_rel_mse(const std::vector<float> & W, int64_t K, int64_t M, double 
 
 } // namespace
 
+// Same rule as llama-amp-quantize: weakly_canonical (symlinks) + fs::equivalent (hard links) + lexical.
+bool paths_alias(const std::string & x, const std::string & y) {
+    if (x.empty() || y.empty()) return false;
+    std::error_code e1, e2, e3;
+    const fs::path px = fs::weakly_canonical(fs::path(x), e1), py = fs::weakly_canonical(fs::path(y), e2);
+    if (!e1 && !e2 && px == py) return true;
+    if (fs::exists(x, e1) && fs::exists(y, e2) && fs::equivalent(x, y, e3)) return true;
+    return fs::path(x).lexically_normal() == fs::path(y).lexically_normal();
+}
+
 int main(int argc, char ** argv) {
     Args a;
     if (!parse(argc, argv, a)) { usage(); return 2; }
+    if (paths_alias(a.out, a.model) || paths_alias(a.out, a.cal)) {
+        fprintf(stderr, "ERROR: --out '%s' aliases the model or the calibration file; refusing to truncate an input\n", a.out.c_str());
+        return 2;
+    }
 
     struct gguf_init_params gp = { /*no_alloc=*/true, nullptr };
     struct ggml_context * meta_ctx = nullptr;
@@ -116,8 +134,9 @@ int main(int argc, char ** argv) {
         }
     }
 
-    std::ofstream out(a.out, std::ios::trunc);
-    if (!out) { fprintf(stderr, "ERROR: cannot write '%s'\n", a.out.c_str()); return 2; }
+    const fs::path out_tmp = amp::make_unique_tmp_path(fs::path(a.out));
+    std::ofstream out(out_tmp, std::ios::trunc);
+    if (!out) { fprintf(stderr, "ERROR: cannot write '%s'\n", out_tmp.string().c_str()); return 2; }
     out << "# layer\texpert\ttier\trel_mse\tmatrix\texact\tscale_spread\tshift_pow2\tflushed\tsaturated\n";
 
     const ggml_type_traits * mx = ggml_get_type_traits(GGML_TYPE_MXFP4);
@@ -200,6 +219,7 @@ int main(int argc, char ** argv) {
         fflush(stdout);
     }
     out.close();
+    if (!out || !amp::atomic_replace_file(out_tmp, fs::path(a.out))) { fprintf(stderr, "ERROR: could not finish writing '%s'\n", a.out.c_str()); return 3; }
     printf("[llama-m5-scan] mode=%s matrices=%llu rows=%llu", a.mode.c_str(), (unsigned long long) n_matrices, (unsigned long long) n_rows);
     if (a.mode == "nvfp4") printf(" inexact=%llu (%.2f%%)", (unsigned long long) n_inexact, n_matrices ? 100.0 * (double) n_inexact / (double) n_matrices : 0.0);
     printf(" -> %s\n", a.out.c_str());

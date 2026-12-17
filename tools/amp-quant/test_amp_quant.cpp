@@ -27,6 +27,7 @@
 #endif
 
 #include <algorithm>
+#include <chrono>
 #include <cmath>
 #include <cstdio>
 #include <cstring>
@@ -5054,6 +5055,66 @@ static void test_tape_strided_moe_and_op_adjoint_fd(bool cpu_only) {
         ggml_free(ctx_w);
     }
 
+    // 3c. [M5-ENC] A masked attention whose mask was not captured must fail strict backward when AMP_YAQA_REQUIRE_MASK=1, and pass
+    // when the cap is raised (both sides of the limit). UNCOMPILED when written.
+    {
+        const int64_t d = 8, T = 4, KV = 8, NH = 2;
+        auto run_case = [&](const char * max_elems, bool expect_ok, const char * label) {
+#ifdef _WIN32
+            _putenv_s("AMP_YAQA_REQUIRE_MASK", "1");
+            _putenv_s("AMP_YAQA_MAX_MASK_ELEMS", max_elems);
+#else
+            setenv("AMP_YAQA_REQUIRE_MASK", "1", 1);
+            setenv("AMP_YAQA_MAX_MASK_ELEMS", max_elems, 1);
+#endif
+            ggml_init_params gp = { 4u * 1024u * 1024u, nullptr, true };
+            ggml_context * cw = ggml_init(gp);
+            ggml_tensor * q = ggml_new_tensor_4d(cw, GGML_TYPE_F32, d, T, NH, 1);
+            ggml_tensor * k = ggml_new_tensor_4d(cw, GGML_TYPE_F16, d, KV, 1, 1);
+            ggml_tensor * v = ggml_new_tensor_4d(cw, GGML_TYPE_F16, d, KV, 1, 1);
+            ggml_tensor * m = ggml_new_tensor_4d(cw, GGML_TYPE_F16, KV, GGML_PAD(T, 64), 1, 1);
+            ggml_backend_buffer_t bw = ggml_backend_alloc_ctx_tensors(cw, cpu_be);
+            std::vector<float> qd((size_t) (d * T * NH)), kd((size_t) (d * KV)), vd((size_t) (d * KV));
+            std::mt19937 r2(5u);
+            std::normal_distribution<float> n2(0.0f, 0.5f);
+            for (float & x : qd) x = n2(r2);
+            std::vector<ggml_fp16_t> kh(kd.size()), vh(vd.size()), mh((size_t) (KV * GGML_PAD(T, 64)), ggml_fp32_to_fp16(0.0f));
+            for (size_t i = 0; i < kh.size(); ++i) { kh[i] = ggml_fp32_to_fp16(n2(r2)); vh[i] = ggml_fp32_to_fp16(n2(r2)); }
+            for (int64_t qi = 0; qi < T; ++qi) for (int64_t kj = qi + 1; kj < KV; ++kj) mh[(size_t) (qi * KV + kj)] = ggml_fp32_to_fp16(-INFINITY); // a real mask, not all zeros
+            ggml_backend_tensor_set(q, qd.data(), 0, qd.size() * sizeof(float));
+            ggml_backend_tensor_set(k, kh.data(), 0, kh.size() * sizeof(ggml_fp16_t));
+            ggml_backend_tensor_set(v, vh.data(), 0, vh.size() * sizeof(ggml_fp16_t));
+            ggml_backend_tensor_set(m, mh.data(), 0, mh.size() * sizeof(ggml_fp16_t));
+            ggml_context * cg = ggml_init(gp);
+            ggml_tensor * fa = ggml_flash_attn_ext(cg, q, k, v, m, 1.0f / std::sqrt((float) d), 0.0f, 0.0f);
+            ggml_cgraph * gf = ggml_new_graph(cg);
+            ggml_build_forward_expand(gf, fa);
+            std::vector<float> seed((size_t) ggml_nelements(fa), 1.0f);
+            ggml_backend_sched_t sched = ggml_backend_sched_new(&cpu_be, nullptr, 1, 256, false, false);
+            amp::AmpReverseTape tape; // reads the environment at construction
+            tape.set_use_cuda(false);
+            tape.set_strict_unhandled(true);
+            std::unordered_map<const ggml_tensor *, std::vector<float>> grads;
+            std::string berr;
+            const bool ok = tape.eval_cgraph_backward(sched, gf, { { fa, seed } }, {}, grads, &berr);
+            AMP_CHECK(ok == expect_ok, label);
+            if (!expect_ok) AMP_CHECK(berr.find("mask not captured") != std::string::npos, "M5: the refusal names the uncaptured mask");
+            ggml_backend_sched_free(sched);
+            ggml_backend_buffer_free(bw);
+            ggml_free(cg);
+            ggml_free(cw);
+        };
+        run_case("64", false, "M5: strict backward refuses a mask over the capture cap (512 > 64 elements)");
+        run_case("100000", true, "M5: the same graph passes when the cap covers the mask");
+#ifdef _WIN32
+        _putenv_s("AMP_YAQA_REQUIRE_MASK", "");
+        _putenv_s("AMP_YAQA_MAX_MASK_ELEMS", "");
+#else
+        unsetenv("AMP_YAQA_REQUIRE_MASK");
+        unsetenv("AMP_YAQA_MAX_MASK_ELEMS");
+#endif
+    }
+
     // 4. External --ple / split inspection + cache-key invalidation tests
     {
         const fs::path tmp_dir = fs::temp_directory_path() / "test_amp_ple_cache";
@@ -6588,6 +6649,13 @@ static void test_v10_unified_integration_seams(const std::string & self_exe, boo
 }
 
 
+// Unique per invocation: two test processes at once must not share or delete each other's files.
+static std::filesystem::path m5_unique_test_dir(const char * tag) {
+    std::random_device rd;
+    const auto t = std::chrono::steady_clock::now().time_since_epoch().count();
+    return std::filesystem::temp_directory_path() / (std::string(tag) + "_" + std::to_string((long long) t) + "_" + std::to_string(rd()));
+}
+
 // [M5-ENC] NemoChonk tiers, MXFP4 -> NVFP4 repack exactness and the per-expert hot/cold allocator.
 // UNCOMPILED when written (rules forbid builds); mirrors tools/m5/m5_plan_ref.py and m5_repack_ref.py, which were run.
 static void test_m5_tiers_repack_and_alloc() {
@@ -6697,14 +6765,33 @@ static void test_m5_tiers_repack_and_alloc() {
     AMP_CHECK(!amp_m5_plan_experts(layers, tight, p2, &err) && err.find("floor") != std::string::npos, "impossible budget is refused plainly");
 
     // plan file round trip
-    const std::string pf = (fs::temp_directory_path() / "m5_plan_roundtrip.m5plan").string();
+    const fs::path pf_dir = m5_unique_test_dir("m5_plan_roundtrip");
+    std::error_code ec_dir;
+    fs::create_directories(pf_dir, ec_dir);
+    const std::string pf = (pf_dir / "plan.m5plan").string();
     p1.tier_hot = "mx4"; p1.tier_cold = "aif25";
     AmpM5Plan back;
     int64_t lat = 0, ffd = 0;
     AMP_CHECK(amp_m5_write_plan(pf, p1, 768, 4096, &err) && amp_m5_read_plan(pf, back, &lat, &ffd, &err), "plan file round trip");
     AMP_CHECK(lat == 768 && ffd == 4096 && back.layers.size() == p1.layers.size() && back.layers[3].perm == p1.layers[3].perm, "plan file keeps shape and perm");
+    AMP_CHECK(amp_m5_write_plan(pf, p1, 768, 4096, &err), "plan file can be rewritten over an existing one (atomic replace)");
+    AMP_CHECK(back.n_hot_total == p1.n_hot_total && back.n_cold_total == p1.n_cold_total && back.n_hot_total > 0, "read plan accumulates hot and cold totals");
     std::error_code ec;
-    fs::remove(pf, ec);
+    fs::remove_all(pf_dir, ec);
+
+    // signed gains: the hot tier is WORSE for expert 0 (a lossy repack); it must stay cold, and the plan may use fewer bytes than the budget
+    {
+        AmpM5LayerInput L;
+        L.layer_idx = 0; L.usage = { 1.0, 1.0, 1.0 }; L.sens = 1.0;
+        L.err_hot = { 0.90, 0.02, 0.0 }; L.err_cold = { 0.01, 0.01, 0.10 };
+        AmpM5AllocOptions o;
+        o.bytes_hot = 10; o.bytes_cold = 4; o.hot_step = 1; o.min_hot = 1; o.min_cold = 1;
+        o.budget_bytes = 3 * 4 + 2 * 6; // room for two hot experts
+        AmpM5Plan pn;
+        AMP_CHECK(amp_m5_plan_experts({ L }, o, pn, &err), "negative-gain plan");
+        AMP_CHECK(pn.layers[0].is_hot == std::vector<uint8_t>({ 0, 0, 1 }) && std::fabs(pn.loss - 0.02) < 1e-12,
+                  "only the expert that gains is hot; a worse hot tier is never bought (loss 0.02, not 0.91)");
+    }
     printf("  [PASS] test_m5_tiers_repack_and_alloc (tier shapes + refusals, MXFP4->NVFP4 exactness, per-expert plan budget/both-groups/beats whole-layer/deterministic)\n");
 }
 
@@ -6713,9 +6800,8 @@ static void test_m5_tiers_repack_and_alloc() {
 // UNCOMPILED when written; needs llama-amp-quantize next to this binary.
 static void test_m5_encode_cli(const std::string & self_exe, bool cpu_only) {
     namespace f = std::filesystem;
-    const f::path work = f::temp_directory_path() / "test_amp_quant_m5_cli";
+    const f::path work = m5_unique_test_dir("test_amp_quant_m5_cli");
     std::error_code ec;
-    f::remove_all(work, ec);
     f::create_directories(work, ec);
     const f::path q_exe = f::path(self_exe).parent_path() /
 #if defined(_WIN32)
@@ -6724,7 +6810,7 @@ static void test_m5_encode_cli(const std::string & self_exe, bool cpu_only) {
         "llama-amp-quantize";
 #endif
     if (!f::exists(q_exe)) {
-        printf("  [SKIP] test_m5_encode_cli (llama-amp-quantize not next to the test binary)\n");
+        AMP_CHECK(false, "test_m5_encode_cli needs llama-amp-quantize next to the test binary (build it): a green run must mean the CLI ran");
         return;
     }
     auto run_shell = [](const std::string & cmd) -> int { return std::system(cmd.c_str()); };
@@ -6736,7 +6822,7 @@ static void test_m5_encode_cli(const std::string & self_exe, bool cpu_only) {
     uint32_t rng = 777u;
     auto rnd = [&]() { rng = rng * 1664525u + 1013904223u; return rng >> 8; };
 
-    auto make_src = [&](const f::path & out, bool wide) {
+    auto make_src = [&](const f::path & out, bool wide, bool scale_collision = false) {
         struct ggml_init_params ip = { 96u * 1024u * 1024u, nullptr, false };
         struct ggml_context * c = ggml_init(ip);
         struct gguf_context * g = gguf_init_empty();
@@ -6771,13 +6857,16 @@ static void test_m5_encode_cli(const std::string & self_exe, bool cpu_only) {
                 gguf_add_tensor(g, t);
             }
         }
+        gguf_set_val_u32(g, "nemochonk.expert_count", (uint32_t) E);
+        if (scale_collision) f32("blk.0.ffn_up_exps_hot.scale", 8, 1);
         gguf_write_to_file(g, out.string().c_str(), false);
         gguf_free(g);
         ggml_free(c);
     };
-    const f::path src_ok = work / "src_ok.gguf", src_wide = work / "src_wide.gguf";
+    const f::path src_ok = work / "src_ok.gguf", src_wide = work / "src_wide.gguf", src_coll = work / "src_coll.gguf";
     make_src(src_ok, false);
     make_src(src_wide, true);
+    make_src(src_coll, false, true);
 
     auto write_plan = [&](const f::path & out, const char * hot) {
         amp::AmpM5Plan plan;
@@ -6803,7 +6892,13 @@ static void test_m5_encode_cli(const std::string & self_exe, bool cpu_only) {
     const f::path out_a = work / "a.gguf", rep_a = work / "a.tsv", log_a = work / "a.log";
     AMP_CHECK(run_shell(base + " -m \"" + src_ok.string() + "\" --m5-plan \"" + plan_mx.string() + "\" --m5-report \"" + rep_a.string() +
                         "\" -o \"" + out_a.string() + "\" > \"" + log_a.string() + "\" 2>&1") == 0, "M5 CLI: native hot + AIF25_V3 cold encode exits 0");
-    AMP_CHECK(read_all(log_a).find("[M5] ENGAGED") != std::string::npos, "M5 CLI: ENGAGED line printed");
+    AMP_CHECK(read_all(log_a).find("[M5] ENGAGED") != std::string::npos && read_all(log_a).find("PLAN LOADED") != std::string::npos,
+              "M5 CLI: PLAN LOADED at start, ENGAGED only after the buckets were processed");
+    {
+        const f::path dlog = work / "dry.log";
+        run_shell(base + " -m \"" + src_ok.string() + "\" --m5-plan \"" + plan_mx.string() + "\" --dry-run > \"" + dlog.string() + "\" 2>&1");
+        AMP_CHECK(read_all(dlog).find("[M5] ENGAGED") == std::string::npos, "M5 CLI: a dry run never prints ENGAGED");
+    }
     {
         struct ggml_context * sc = nullptr; struct gguf_init_params sp = { false, &sc };
         struct gguf_context * sg = gguf_init_from_file(src_ok.string().c_str(), sp);
@@ -6817,6 +6912,11 @@ static void test_m5_encode_cli(const std::string & self_exe, bool cpu_only) {
                 const ggml_tensor * up_h = ggml_get_tensor(oc, (pre + "ffn_up_exps_hot.weight").c_str());
                 const ggml_tensor * up_c = ggml_get_tensor(oc, (pre + "ffn_up_exps_cold.weight").c_str());
                 const ggml_tensor * up_s = ggml_get_tensor(sc, (pre + "ffn_up_exps.weight").c_str());
+                const ggml_tensor * dn_h = ggml_get_tensor(oc, (pre + "ffn_down_exps_hot.weight").c_str());
+                const ggml_tensor * dn_s = ggml_get_tensor(sc, (pre + "ffn_down_exps.weight").c_str());
+                const ggml_tensor * dn_c = ggml_get_tensor(oc, (pre + "ffn_down_exps_cold.weight").c_str());
+                AMP_CHECK(dn_h && dn_s && dn_c && dn_h->type == GGML_TYPE_MXFP4 && dn_c->type == GGML_TYPE_AIF25_V3 && dn_c->ne[2] == E - dn_h->ne[2],
+                          "M5 CLI: the down matrix is split with the same perm (hot MXFP4, cold AIF25_V3)");
                 AMP_CHECK(perm && up_h && up_c && up_s, "M5 CLI: hot, cold, perm tensors exist for each layer");
                 if (!(perm && up_h && up_c && up_s)) continue;
                 AMP_CHECK(up_h->type == GGML_TYPE_MXFP4 && up_c->type == GGML_TYPE_AIF25_V3 && up_h->ne[2] == (l == 0 ? 24 : 16),
@@ -6829,7 +6929,15 @@ static void test_m5_encode_cli(const std::string & self_exe, bool cpu_only) {
                     same = same && std::memcmp((const uint8_t *) up_h->data + (size_t) (pm[e] & 0x7FFFu) * slice,
                                                (const uint8_t *) up_s->data + (size_t) e * slice, slice) == 0;
                 }
-                AMP_CHECK(same, "M5 CLI: every hot expert is a byte-exact copy of the native MXFP4 expert");
+                if (dn_h && dn_s) {
+                    const size_t dslice = dn_s->nb[2];
+                    for (int64_t e = 0; e < E; ++e) {
+                        if (pm[e] & 0x8000u) continue;
+                        same = same && std::memcmp((const uint8_t *) dn_h->data + (size_t) (pm[e] & 0x7FFFu) * dslice,
+                                                   (const uint8_t *) dn_s->data + (size_t) e * dslice, dslice) == 0;
+                    }
+                }
+                AMP_CHECK(same, "M5 CLI: every hot expert (up and down) is a byte-exact copy of the native MXFP4 expert");
             }
         }
         if (og) gguf_free(og);
@@ -6845,24 +6953,159 @@ static void test_m5_encode_cli(const std::string & self_exe, bool cpu_only) {
     AMP_CHECK(run_shell(base + " -m \"" + src_ok.string() + "\" --m5-plan \"" + plan_nv.string() + "\" --m5-report \"" + rep_b.string() +
                         "\" -o \"" + out_b.string() + "\" > \"" + log_b.string() + "\" 2>&1") == 0, "M5 CLI: NVFP4 hot tier exits 0 on in-window scales");
     AMP_CHECK(read_all(rep_b).find("\tnv4\t1\t0\t") != std::string::npos, "M5 CLI: NVFP4 rows exact with shift 0");
+    {
+        const std::string rb = read_all(rep_b);
+        AMP_CHECK((size_t) std::count(rb.begin(), rb.end(), '\n') == 1u + (size_t) (2 * NL * E), "M5 CLI: one report row per expert matrix (AI+ rows included)");
+        AMP_CHECK(rb.find("\taif25\t-\t-") != std::string::npos, "M5 CLI: AI+ rows carry explicit unavailable metrics");
+        struct ggml_context * oc = nullptr; struct gguf_init_params op = { false, &oc };
+        struct gguf_context * og = gguf_init_from_file(out_b.string().c_str(), op);
+        const ggml_tensor * sc = oc ? ggml_get_tensor(oc, "blk.0.ffn_up_exps_hot.scale") : nullptr;
+        const ggml_tensor * hb = oc ? ggml_get_tensor(oc, "blk.0.ffn_up_exps_hot.weight") : nullptr;
+        AMP_CHECK(sc && hb && sc->type == GGML_TYPE_F32 && hb->type == GGML_TYPE_NVFP4 && sc->ne[0] == 24, "M5 CLI: NVFP4 hot bucket has its F32 scale tensor [n_hot]");
+        if (sc) { bool ones = true; for (int64_t i = 0; i < sc->ne[0]; ++i) ones = ones && ((const float *) sc->data)[i] == 1.0f; AMP_CHECK(ones, "M5 CLI: in-window repack needs no shift (scales are 1.0)"); }
+        if (og) gguf_free(og);
+        if (oc) ggml_free(oc);
+    }
+    // B2. resume: a second run in the same work dir reuses the shards (scales are INSIDE the hashed shard), same bytes, same report
+    {
+        const f::path wd = work / "wd_resume", out1 = work / "r1.gguf", out2 = work / "r2.gguf", rp1 = work / "r1.tsv", rp2 = work / "r2.tsv", l1 = work / "r1.log", l2 = work / "r2.log";
+        AMP_CHECK(run_shell(base + " -m \"" + src_ok.string() + "\" --m5-plan \"" + plan_nv.string() + "\" --m5-report \"" + rp1.string() + "\" --work-dir \"" + wd.string() +
+                            "\" --keep-work -o \"" + out1.string() + "\" > \"" + l1.string() + "\" 2>&1") == 0, "M5 CLI: first run for the resume test");
+        AMP_CHECK(run_shell(base + " -m \"" + src_ok.string() + "\" --m5-plan \"" + plan_nv.string() + "\" --m5-report \"" + rp2.string() + "\" --work-dir \"" + wd.string() +
+                            "\" --keep-work -o \"" + out2.string() + "\" > \"" + l2.string() + "\" 2>&1") == 0, "M5 CLI: second run resumes");
+        AMP_CHECK(read_all(out1) == read_all(out2) && !read_all(out1).empty(), "M5 CLI: resumed output is byte-identical (weights and scales)");
+        AMP_CHECK(read_all(rp1) == read_all(rp2) && read_all(rp2).size() > 200, "M5 CLI: the report survives a resume (rows replayed from the shard)");
+        AMP_CHECK(read_all(l2).find("resumed from shards") != std::string::npos && read_all(l2).find("0 tensors encoded fresh") != std::string::npos, "M5 CLI: ENGAGED line distinguishes resumed from fresh");
+    }
 
+    // B3. scale tensor name collides with an existing tensor: a normal diagnostic, not an abort
+    {
+        const f::path cl = work / "coll.log";
+        AMP_CHECK(run_shell(base + " -m \"" + src_coll.string() + "\" --m5-plan \"" + plan_nv.string() + "\" -o \"" + (work / "coll.gguf").string() + "\" > \"" + cl.string() + "\" 2>&1") != 0 &&
+                  read_all(cl).find("duplicate") != std::string::npos, "M5 CLI: a pre-existing .scale tensor name is refused with a diagnostic");
+    }
+
+    // B4. the report and the scan output must not be able to truncate the model (direct path, symlink, hard link)
+    {
+        const std::string before = read_all(src_ok);
+        const f::path lnk = work / "report_symlink.tsv", hard = work / "report_hard.tsv";
+        std::error_code lec;
+        f::create_symlink(src_ok, lnk, lec);
+        f::create_hard_link(src_ok, hard, lec);
+        const char * names[3] = { nullptr, nullptr, nullptr };
+        std::string cand[3] = { src_ok.string(), lnk.string(), hard.string() };
+        (void) names;
+        for (const std::string & rp : cand) {
+            AMP_CHECK(run_shell(base + " -m \"" + src_ok.string() + "\" --m5-plan \"" + plan_mx.string() + "\" --m5-report \"" + rp +
+                                "\" -o \"" + (work / "alias.gguf").string() + "\" > \"" + (work / "alias.log").string() + "\" 2>&1") != 0, "M5 CLI: --m5-report aliasing the model is refused");
+        }
+        const f::path scan = f::path(self_exe).parent_path() / "llama-m5-scan";
+        if (f::exists(scan)) {
+            for (const std::string & rp : cand) {
+                AMP_CHECK(run_shell("\"" + scan.string() + "\" -m \"" + src_ok.string() + "\" --out \"" + rp + "\" > \"" + (work / "scan.log").string() + "\" 2>&1") != 0, "M5 scan: --out aliasing the model is refused");
+            }
+        }
+        AMP_CHECK(read_all(src_ok) == before && !before.empty(), "M5 CLI: the source model is untouched after every alias attempt");
+    }
+
+    // C0. flush accepts what refuse rejects, and the report keeps the loss
+    {
+        const f::path rp = work / "flush.tsv", fl = work / "flush.log";
+        AMP_CHECK(run_shell(base + " -m \"" + src_wide.string() + "\" --m5-plan \"" + plan_nv.string() + "\" --m5-nvfp4-inexact flush --m5-report \"" + rp.string() +
+                            "\" -o \"" + (work / "flush.gguf").string() + "\" > \"" + fl.string() + "\" 2>&1") == 0, "M5 CLI: --m5-nvfp4-inexact flush completes");
+        AMP_CHECK(read_all(rp).find("\tnv4\t0\t") != std::string::npos, "M5 CLI: flushed experts are listed as inexact in the report");
+    }
     // C. wide spread: refused by default, accepted (and counted) with flush
     const f::path out_c = work / "c.gguf", log_c = work / "c.log";
     AMP_CHECK(run_shell(base + " -m \"" + src_wide.string() + "\" --m5-plan \"" + plan_nv.string() + "\" -o \"" + out_c.string() +
                         "\" > \"" + log_c.string() + "\" 2>&1") != 0 &&
               read_all(log_c).find("does not repack to NVFP4 exactly") != std::string::npos, "M5 CLI: inexact NVFP4 repack is refused, never silent");
 
-    // D. a plan that does not match the model is refused before encoding
-    const std::string bad_plan = read_all(plan_mx);
+    // D. plans that do not match are refused with the reason
     {
         std::ofstream o(work / "bad.m5plan");
-        o << "M5PLAN 1\ntiers aif25 aif25\nshape 999 4096 64\n";
+        o << "M5PLAN 1\ntiers aif25 aif25\nshape 999 4096 64\nlayer 0 64 1\nH" << std::string(63, 'C') << "\n";
     }
     AMP_CHECK(run_shell(base + " -m \"" + src_ok.string() + "\" --m5-plan \"" + (work / "bad.m5plan").string() + "\" --dry-run > \"" +
-                        (work / "d.log").string() + "\" 2>&1") != 0, "M5 CLI: a plan for another shape is refused");
-    (void) bad_plan;
+                        (work / "d.log").string() + "\" 2>&1") != 0 && read_all(work / "d.log").find("does not fit") != std::string::npos, "M5 CLI: a plan for another shape is refused with the rule");
+    {
+        std::ofstream o(work / "badE.m5plan");
+        o << "M5PLAN 1\ntiers mx4 aif25\nshape 256 512 64\nlayer 0 32 1\nH" << std::string(31, 'C') << "\n";
+    }
+    AMP_CHECK(run_shell(base + " -m \"" + src_ok.string() + "\" --m5-plan \"" + (work / "badE.m5plan").string() + "\" --dry-run > \"" +
+                        (work / "e.log").string() + "\" 2>&1") != 0 && read_all(work / "e.log").find("shape line says") != std::string::npos, "M5 CLI: a layer with another expert count than the shape line is refused");
+    {   // model metadata says 64 experts, plan declares 32 in every layer: refused against the model
+        std::ofstream o(work / "badM.m5plan");
+        o << "M5PLAN 1\ntiers mx4 aif25\nshape 256 512 32\nlayer 0 32 1\nH" << std::string(31, 'C') << "\nlayer 1 32 1\nH" << std::string(31, 'C') << "\n";
+    }
+    AMP_CHECK(run_shell(base + " -m \"" + src_ok.string() + "\" --m5-plan \"" + (work / "badM.m5plan").string() + "\" --dry-run > \"" +
+                        (work / "m.log").string() + "\" 2>&1") != 0 && read_all(work / "m.log").find("expert_count") != std::string::npos, "M5 CLI: plan expert count checked against the model's expert_count");
+
+    // E. the all-one-tier control plan from the handoff's exact command shape (no --out, no budget, no split)
+    {
+        const f::path planner = f::path(self_exe).parent_path() / "llama-m5-plan";
+        if (f::exists(planner)) {
+            const f::path counts = work / "counts.tsv", uni = work / "uniform.plan", ul = work / "uni.log";
+            {
+                std::ofstream o(counts);
+                for (int l = 0; l < 2; ++l) for (int e = 0; e < 512; ++e) o << l << '\t' << e << '\t' << (1000 / (e + 1)) << '\n';
+            }
+            AMP_CHECK(run_shell("\"" + planner.string() + "\" --counts \"" + counts.string() + "\" --hot mx4 --cold aif25 --expert-bits 2.5625 --uniform-plan-out \"" + uni.string() +
+                                "\" --uniform-tier aif25 > \"" + ul.string() + "\" 2>&1") == 0, "M5 plan CLI: the all-aif25 control plan is generated (Nano shape, budget = all cold)");
+            const std::string ut = read_all(uni);
+            AMP_CHECK(ut.find("blk.0.ffn_up_exps.weight aif25_v3") != std::string::npos && ut.find("blk.1.ffn_down_exps.weight aif25_v3") != std::string::npos, "M5 plan CLI: uniform plan-file lists every expert tensor");
+        } else {
+            printf("  [SKIP] uniform plan CLI (llama-m5-plan not next to the test binary)\n");
+        }
+    }
     f::remove_all(work, ec);
     printf("  [PASS] test_m5_encode_cli (native copy byte-exact, hot counts per layer, NVFP4 exact + report, inexact refused, bad plan refused)\n");
+}
+
+// [M5-ENC] The NemoChonk allocator behaviour is OFF for every other architecture: same tensors, same options, only m5_nemochonk differs.
+// UNCOMPILED when written.
+static void test_m5_alloc_switch_off_unchanged() {
+    std::vector<amp::AmpAllocTensorInfo> tensors;
+    auto add_t = [&](const std::string & name, int64_t K, int64_t M, bool lin, bool observed = true) {
+        amp::AmpAllocTensorInfo info;
+        info.name = name; info.ne[0] = K; info.ne[1] = M; info.ne[2] = 1; info.ne[3] = 1;
+        info.src_type = GGML_TYPE_BF16;
+        info.layer_idx = amp::amp_parse_layer_idx(name);
+        info.role_flags = amp::amp_classify_tensor_role(name, K, M, 1);
+        info.is_linear = lin; info.observed = observed;
+        tensors.push_back(std::move(info));
+    };
+    add_t("token_embd.weight", 256, 1024, true);
+    add_t("output.weight", 256, 1024, true);
+    for (int L = 0; L < 4; ++L) {
+        const std::string p = "blk." + std::to_string(L) + ".";
+        add_t(p + "attn_q.weight", 512, 512, true);
+        add_t(p + "attn_output.weight", 512, 512, true);
+        add_t(p + "ssm_out.weight", 512, 512, true);
+        add_t(p + "ffn_up.weight", 512, 1024, true);
+        add_t(p + "ffn_down.weight", 1024, 512, true);
+    }
+    add_t("blk.5.ssm_alpha.weight", 256, 64, true, /*observed=*/false); // unobserved structural tensor
+    amp::AmpAllocOptions o;
+    o.target_bpw = 4.5; o.protect_agentic = true; o.n_layers_total = 6;
+    amp::AmpAllocOptions on = o;
+    on.m5_nemochonk = true;
+    const auto r0 = amp::amp_allocate_mixed_precision(tensors, nullptr, nullptr, o);
+    const auto r1 = amp::amp_allocate_mixed_precision(tensors, nullptr, nullptr, on);
+    AMP_CHECK(r0.ok && r1.ok, "allocator runs with and without the M5 switch");
+    const double f_off = r0.min_bpw_floors.count("blk.1.attn_q.weight") ? r0.min_bpw_floors.at("blk.1.attn_q.weight") : 0.0;
+    const double f_on  = r1.min_bpw_floors.count("blk.1.attn_q.weight") ? r1.min_bpw_floors.at("blk.1.attn_q.weight") : 0.0;
+    AMP_CHECK(f_off < 6.5 && f_on >= 6.5, "attn_q in a layer with ssm_* gets the GDN projection floor only with the M5 switch (old matcher unchanged when off)");
+    // structural order: with keep_structural_full an UNOBSERVED structural tensor stays in source precision even under --quant-unobserved
+    amp::AmpAllocOptions k = o;
+    k.keep_structural_full = true; k.quant_unobserved = true;
+    const auto r2 = amp::amp_allocate_mixed_precision(tensors, nullptr, nullptr, k);
+    AMP_CHECK(r2.ok && r2.target_types.at("blk.5.ssm_alpha.weight") == GGML_TYPE_BF16, "keep_structural_full wins over --quant-unobserved for structural tensors");
+    amp::AmpAllocOptions k2 = o;
+    k2.quant_unobserved = true;
+    const auto r3 = amp::amp_allocate_mixed_precision(tensors, nullptr, nullptr, k2);
+    AMP_CHECK(r3.ok && r3.target_types.at("blk.5.ssm_alpha.weight") != GGML_TYPE_COUNT, "without the switch the old unobserved handling still applies");
+    printf("  [PASS] test_m5_alloc_switch_off_unchanged\n");
 }
 
 int main(int argc, char ** argv) {
@@ -6900,6 +7143,7 @@ int main(int argc, char ** argv) {
     test_sprint1_p0_p1_p2_remediations(argv[0]);
     test_v10_unified_integration_seams(argv[0], cpu_only);
     test_m5_tiers_repack_and_alloc();
+    test_m5_alloc_switch_off_unchanged();
     test_m5_encode_cli(argv[0], cpu_only);
 
     if (g_failures == 0) {

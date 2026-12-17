@@ -582,6 +582,78 @@ static bool save_bucket_shard_atomic(
     return amp::atomic_replace_file(tmp, shard_path);
 }
 
+// [M5] One atomic, hashed file per tensor: hot payload, cold payload, the NVFP4 per-expert scales and the report rows. The scales can
+// never be paired with weights from another run because they live in the same checksummed payload (no sidecar).
+static bool save_m5_shard_atomic(
+        const fs::path & shard_path, ggml_type t_hot, ggml_type t_cold, int64_t K, int64_t M, int64_t E,
+        const std::array<uint8_t, 32> & cfg_sha,
+        const std::vector<uint8_t> & hot, const std::vector<uint8_t> & cold,
+        const std::vector<float> & sc_hot, const std::vector<float> & sc_cold, const std::string & rows) {
+    ShardHeader hdr{};
+    std::memcpy(hdr.magic, "AMPM5S01", 8);
+    hdr.dst_type = (int32_t) t_hot;
+    hdr.reserved = (uint32_t) t_cold;
+    hdr.K = K; hdr.M = M; hdr.E = E;
+    hdr.payload_bytes = (uint64_t) hot.size() + cold.size() + sc_hot.size() * sizeof(float) + sc_cold.size() * sizeof(float) + rows.size();
+    std::memcpy(hdr.config_sha256, cfg_sha.data(), 32);
+    amp::Sha256 sha;
+    sha.update(hot.data(), hot.size());
+    sha.update(cold.data(), cold.size());
+    sha.update(sc_hot.data(), sc_hot.size() * sizeof(float));
+    sha.update(sc_cold.data(), sc_cold.size() * sizeof(float));
+    sha.update(rows.data(), rows.size());
+    const auto psha = sha.finish();
+    std::memcpy(hdr.payload_sha256, psha.data(), 32);
+    const fs::path tmp = amp::make_unique_tmp_path(shard_path);
+    std::ofstream ofs(tmp, std::ios::binary | std::ios::trunc);
+    if (!ofs) return false;
+    ofs.write(reinterpret_cast<const char *>(&hdr), sizeof(hdr));
+    ofs.write(reinterpret_cast<const char *>(hot.data()), (std::streamsize) hot.size());
+    ofs.write(reinterpret_cast<const char *>(cold.data()), (std::streamsize) cold.size());
+    ofs.write(reinterpret_cast<const char *>(sc_hot.data()), (std::streamsize) (sc_hot.size() * sizeof(float)));
+    ofs.write(reinterpret_cast<const char *>(sc_cold.data()), (std::streamsize) (sc_cold.size() * sizeof(float)));
+    ofs.write(rows.data(), (std::streamsize) rows.size());
+    ofs.flush();
+    const bool ok = ofs.good();
+    ofs.close();
+    if (!ok) { std::error_code ec; fs::remove(tmp, ec); return false; }
+    return amp::atomic_replace_file(tmp, shard_path);
+}
+
+static bool try_load_m5_shard(
+        const fs::path & shard_path, ggml_type t_hot, ggml_type t_cold, int64_t K, int64_t M, int64_t E,
+        const std::array<uint8_t, 32> & cfg_sha,
+        std::vector<uint8_t> & hot, std::vector<uint8_t> & cold,
+        std::vector<float> & sc_hot, std::vector<float> & sc_cold, std::string & rows) {
+    std::ifstream ifs(shard_path, std::ios::binary);
+    if (!ifs) return false;
+    ShardHeader hdr{};
+    ifs.read(reinterpret_cast<char *>(&hdr), sizeof(hdr));
+    if (ifs.gcount() != (std::streamsize) sizeof(hdr) || std::memcmp(hdr.magic, "AMPM5S01", 8) != 0) return false;
+    if (hdr.dst_type != (int32_t) t_hot || hdr.reserved != (uint32_t) t_cold || hdr.K != K || hdr.M != M || hdr.E != E) return false;
+    if (std::memcmp(hdr.config_sha256, cfg_sha.data(), 32) != 0) return false;
+    const uint64_t fixed = (uint64_t) hot.size() + cold.size() + sc_hot.size() * sizeof(float) + sc_cold.size() * sizeof(float);
+    if (hdr.payload_bytes < fixed || hdr.payload_bytes - fixed > (64ull << 20)) return false; // the exact payload length is part of the contract
+    rows.assign((size_t) (hdr.payload_bytes - fixed), '\0');
+    ifs.read(reinterpret_cast<char *>(hot.data()), (std::streamsize) hot.size());
+    ifs.read(reinterpret_cast<char *>(cold.data()), (std::streamsize) cold.size());
+    ifs.read(reinterpret_cast<char *>(sc_hot.data()), (std::streamsize) (sc_hot.size() * sizeof(float)));
+    ifs.read(reinterpret_cast<char *>(sc_cold.data()), (std::streamsize) (sc_cold.size() * sizeof(float)));
+    ifs.read(&rows[0], (std::streamsize) rows.size());
+    if (!ifs) return false;
+    char extra = 0;
+    ifs.read(&extra, 1);
+    if (ifs.gcount() != 0) return false; // trailing bytes: not our file
+    amp::Sha256 sha;
+    sha.update(hot.data(), hot.size());
+    sha.update(cold.data(), cold.size());
+    sha.update(sc_hot.data(), sc_hot.size() * sizeof(float));
+    sha.update(sc_cold.data(), sc_cold.size() * sizeof(float));
+    sha.update(rows.data(), rows.size());
+    const auto got = sha.finish();
+    return std::memcmp(got.data(), hdr.payload_sha256, 32) == 0;
+}
+
 enum class SmokeStatus {
     PASS = 0,
     LOAD_FAILED = 1, // OOM / host too small -> WARN and preserve output GGUF!
@@ -1479,6 +1551,12 @@ int main(int argc, char ** argv) {
             fprintf(stderr, "ERROR: --m5-plan cannot be combined with --shard-worker\n");
             return 2;
         }
+        // sparse-attention gradients must never silently turn dense (see amp_yaqa.cpp, AMP_YAQA_REQUIRE_MASK)
+#ifdef _WIN32
+        _putenv_s("AMP_YAQA_REQUIRE_MASK", "1");
+#else
+        setenv("AMP_YAQA_REQUIRE_MASK", "1", 0);
+#endif
         if (m5_shift_str == "pow2")      m5_shift = amp::AMP_M5_SHIFT_POW2;
         else if (m5_shift_str == "none") m5_shift = amp::AMP_M5_SHIFT_NONE;
         else { fprintf(stderr, "ERROR: --m5-nvfp4-shift must be none or pow2 (got '%s')\n", m5_shift_str.c_str()); return 2; }
@@ -1504,7 +1582,7 @@ int main(int argc, char ** argv) {
                 return 2;
             }
         }
-        printf("[llama-amp-quantize] [M5] ENGAGED: per-expert plan '%s' hot=%s cold=%s, %zu layers, %lld hot + %lld cold experts, nvfp4 shift=%s inexact=%s\n",
+        printf("[llama-amp-quantize] [M5] PLAN LOADED (not yet applied): per-expert plan '%s' hot=%s cold=%s, %zu layers, %lld hot + %lld cold experts, nvfp4 shift=%s inexact=%s\n",
                m5_plan_path.c_str(), m5_hot.name.c_str(), m5_cold.name.c_str(), m5_plan.layers.size(),
                (long long) m5_plan.n_hot_total, (long long) m5_plan.n_cold_total, m5_shift_str.c_str(), m5_inexact_str.c_str());
     }
@@ -1549,6 +1627,18 @@ int main(int argc, char ** argv) {
             fprintf(stderr, "ERROR: --dump-plan '%s' cannot alias any active input, calibration, YAQA, or output file\n",
                     dump_plan_path.c_str());
             return 2;
+        }
+    }
+    // [M5] --m5-report is truncated on open: it must not alias ANY input or other output (symlinks and hard links included,
+    // paths_alias uses weakly_canonical + fs::equivalent). Same rule for the plan file, which is only read.
+    if (!m5_report_path.empty()) {
+        const std::string * others[] = { &model_path, &out_path, &ple_path, &plan_file_path, &cal_path, &calib_file, &probe_file, &yaqa_path,
+                                         &polish_calib_file, &polish_only_in, &dump_plan_path, &m5_plan_path };
+        for (const std::string * o : others) {
+            if (paths_alias(m5_report_path, *o)) {
+                fprintf(stderr, "ERROR: --m5-report '%s' cannot alias an input or another output file ('%s')\n", m5_report_path.c_str(), o->c_str());
+                return 2;
+            }
         }
     }
     if (model_path.empty() || (!dry_run && out_path.empty())) {
@@ -1709,6 +1799,19 @@ int main(int argc, char ** argv) {
         fprintf(stderr, "ERROR: --m5-plan is only for the NemoChonk architecture (general.architecture = 'nemochonk'); got '%s'\n", arch.c_str());
         cleanup_in();
         return 2;
+    }
+    if (m5_active) {
+        // the plan's expert count must be the model's: the runtime loader validates every perm against the model-wide count
+        const int64_t ec_key = gguf_find_key(gf_in, (arch + ".expert_count").c_str());
+        if (ec_key >= 0) {
+            const int64_t model_e = (int64_t) gguf_get_val_u32(gf_in, ec_key);
+            if (model_e != m5_shape.n_expert) {
+                fprintf(stderr, "ERROR: --m5-plan has %lld experts per layer but the model says %s.expert_count = %lld\n",
+                        (long long) m5_shape.n_expert, arch.c_str(), (long long) model_e);
+                cleanup_in();
+                return 2;
+            }
+        }
     }
     if (moe_bucket_split > 0.0 && arch != "qwen4exp" && arch != "deepseek41") {
         fprintf(stderr, "ERROR: --moe-bucket-split is currently supported only for architectures with static 2-bucket runtime loaders (qwen4exp, deepseek41); got '%s'\n",
@@ -2108,6 +2211,7 @@ int main(int argc, char ** argv) {
 
     amp::AmpAllocOptions aopts;
     aopts.keep_structural_full = keep_structural_full;
+    aopts.m5_nemochonk         = m5_active;
     aopts.target_bpw           = target_bpw;
     aopts.vram_target_mib      = vram_mib;
     aopts.target_ctx           = target_ctx;
@@ -2601,7 +2705,9 @@ int main(int argc, char ** argv) {
             }
             if (!emitted_names.insert(bm.hot_name).second ||
                 !emitted_names.insert(bm.cold_name).second ||
-                (bm.emit_perm && !emitted_names.insert(bm.perm_name).second)) {
+                (bm.emit_perm && !emitted_names.insert(bm.perm_name).second) ||
+                (!bm.scale_hot_name.empty() && !emitted_names.insert(bm.scale_hot_name).second) ||
+                (!bm.scale_cold_name.empty() && !emitted_names.insert(bm.scale_cold_name).second)) {
                 fprintf(stderr, "ERROR: B2 duplicate emitted tensor name for '%s'\n", info.name.c_str());
                 cleanup_in();
                 return 2;
@@ -3250,6 +3356,7 @@ int main(int argc, char ** argv) {
     // [M5] per-expert-matrix report (one row each): what tier it got and, for MXFP4 sources, whether the move was exact.
     std::ofstream m5_report;
     uint64_t m5_rows_native = 0, m5_rows_nv_exact = 0, m5_rows_nv_inexact = 0, m5_rows_ai = 0;
+    uint64_t m5_rows_written = 0, m5_tensors_fresh = 0, m5_tensors_resumed = 0;
     if (m5_active && !m5_report_path.empty()) {
         m5_report.open(m5_report_path, std::ios::trunc);
         if (!m5_report) return fail_write("cannot open --m5-report file '" + m5_report_path + "'");
@@ -3369,34 +3476,22 @@ int main(int argc, char ** argv) {
             // [M5] Both groups keep source bytes (native copy / NVFP4 repack): nothing expensive to resume, so no shard is read or
             // written (a shard would copy the whole 40+ GiB of experts to disk a second time).
             const bool m5_src_only = bm.m5 && (m5_hot.native || m5_hot.repack) && (m5_cold.native || m5_cold.repack);
-            // [M5] The repack scales live next to the shard; a shard without them is not a hit.
-            const fs::path m5_scale_side = fs::path(b2_shard_p.string() + ".m5sc");
-            auto m5_load_scales = [&]() -> bool {
-                if (m5_scale_hot.empty() && m5_scale_cold.empty()) return true;
-                std::ifstream sf(m5_scale_side, std::ios::binary);
-                if (!sf) return false;
-                char mg[8] = {};
-                sf.read(mg, 8);
-                if (sf.gcount() != 8 || std::memcmp(mg, "M5SC0001", 8) != 0) return false;
-                sf.read(reinterpret_cast<char *>(m5_scale_hot.data()),  (std::streamsize) (m5_scale_hot.size()  * sizeof(float)));
-                sf.read(reinterpret_cast<char *>(m5_scale_cold.data()), (std::streamsize) (m5_scale_cold.size() * sizeof(float)));
-                return (bool) sf;
-            };
-            auto m5_save_scales = [&]() {
-                if (m5_scale_hot.empty() && m5_scale_cold.empty()) return;
-                std::ofstream sf(m5_scale_side, std::ios::binary | std::ios::trunc);
-                sf.write("M5SC0001", 8);
-                sf.write(reinterpret_cast<const char *>(m5_scale_hot.data()),  (std::streamsize) (m5_scale_hot.size()  * sizeof(float)));
-                sf.write(reinterpret_cast<const char *>(m5_scale_cold.data()), (std::streamsize) (m5_scale_cold.size() * sizeof(float)));
-            };
-
-            if (do_resume && !m5_src_only && try_load_bucket_shard(b2_shard_p, bm.t_hot, bm.t_cold, K, M, E,
-                                                   hot_total_bytes, cold_total_bytes, b2_cfg_sha,
-                                                   encoded_hot, encoded_cold) && m5_load_scales()) {
+            std::string m5_rows_txt;   // this tensor's report rows (also stored in the shard, replayed on resume)
+            const bool m5_shard = bm.m5 && !m5_src_only;
+            if (do_resume && !m5_src_only &&
+                (m5_shard ? try_load_m5_shard(b2_shard_p, bm.t_hot, bm.t_cold, K, M, E, b2_cfg_sha, encoded_hot, encoded_cold,
+                                              m5_scale_hot, m5_scale_cold, m5_rows_txt)
+                          : try_load_bucket_shard(b2_shard_p, bm.t_hot, bm.t_cold, K, M, E, hot_total_bytes, cold_total_bytes, b2_cfg_sha,
+                                                  encoded_hot, encoded_cold))) {
                 if (!write_b2_payload()) {
                     return fail_write("B2 resumed GGUF write/offset mismatch on " + info.name);
                 }
                 ++n_resumed;
+                if (m5_shard) {
+                    ++m5_tensors_resumed;
+                    m5_rows_written += (uint64_t) std::count(m5_rows_txt.begin(), m5_rows_txt.end(), '\n');
+                    if (m5_report) m5_report << m5_rows_txt;
+                }
                 if (verbose) {
                     printf("  [RESUME-B2] %-39s [%5lld x %5lld x %3lld] -> hot=%s(%lld) cold=%s(%lld)\n",
                            info.name.c_str(), (long long) K, (long long) M, (long long) E,
@@ -3461,10 +3556,8 @@ int main(int argc, char ** argv) {
                         if (slice_in_bytes != ebyt) return fail_write("M5: native copy size mismatch on " + info.name);
                         std::memcpy(edst, ep, ebyt);
                         ++m5_rows_native;
-                        if (m5_report) {
-                            m5_report << info.name << '\t' << info.layer_idx << '\t' << e << '\t' << grp << '\t' << slot << '\t' << m5_tier->name
-                                      << "\t1\t0\t0\t0\t0\t0\n";
-                        }
+                        m5_rows_txt += info.name + '\t' + std::to_string(info.layer_idx) + '\t' + std::to_string(e) + '\t' + grp + '\t' +
+                                       std::to_string(slot) + '\t' + m5_tier->name + "\t1\t0\t0\t0\t0\t0\n";
                     } else {
                         amp::AmpM5RepackReport rr;
                         std::string rerr;
@@ -3481,15 +3574,19 @@ int main(int argc, char ** argv) {
                         (rr.exact ? m5_rows_nv_exact : m5_rows_nv_inexact) += 1;
                         std::vector<float> & sv = is_cld ? m5_scale_cold : m5_scale_hot;
                         if (!sv.empty()) sv[(size_t) slot] = (float) std::ldexp(1.0, -rr.shift_pow2);
-                        if (m5_report) {
-                            m5_report << info.name << '\t' << info.layer_idx << '\t' << e << '\t' << grp << '\t' << slot << '\t' << m5_tier->name
-                                      << '\t' << (rr.exact ? 1 : 0) << '\t' << rr.shift_pow2 << '\t' << rr.spread << '\t' << rr.n_flushed
-                                      << '\t' << rr.n_saturated << '\t' << rr.energy_lost_rel << '\n';
-                        }
+                        m5_rows_txt += info.name + '\t' + std::to_string(info.layer_idx) + '\t' + std::to_string(e) + '\t' + grp + '\t' +
+                                       std::to_string(slot) + '\t' + m5_tier->name + '\t' + (rr.exact ? "1" : "0") + '\t' + std::to_string(rr.shift_pow2) +
+                                       '\t' + std::to_string(rr.spread) + '\t' + std::to_string(rr.n_flushed) + '\t' + std::to_string(rr.n_saturated) +
+                                       '\t' + std::to_string(rr.energy_lost_rel) + '\n';
                     }
                     continue;
                 }
-                if (m5_tier != nullptr) ++m5_rows_ai;
+                if (m5_tier != nullptr) {
+                    ++m5_rows_ai;
+                    // AI+ encode: exactness and block-scale metrics do not exist for it ("-"); the row still records tier and slot
+                    m5_rows_txt += info.name + '\t' + std::to_string(info.layer_idx) + '\t' + std::to_string(e) + '\t' + (is_cld ? "cold" : "hot") + '\t' +
+                                   std::to_string(slot) + '\t' + m5_tier->name + "\t-\t-\t-\t-\t-\t-\n";
+                }
                 if (!prepare_and_encode_slice(
                         info, t, raw_in.data() + (size_t) e * slice_in_bytes, e, E, M, K,
                         etype, edst, ebyt,
@@ -3500,10 +3597,17 @@ int main(int argc, char ** argv) {
                 }
             }
 
-            if (!m5_src_only && !save_bucket_shard_atomic(b2_shard_p, bm.t_hot, bm.t_cold, K, M, E, b2_cfg_sha, encoded_hot, encoded_cold)) {
+            if (!m5_src_only &&
+                !(m5_shard ? save_m5_shard_atomic(b2_shard_p, bm.t_hot, bm.t_cold, K, M, E, b2_cfg_sha, encoded_hot, encoded_cold,
+                                                  m5_scale_hot, m5_scale_cold, m5_rows_txt)
+                           : save_bucket_shard_atomic(b2_shard_p, bm.t_hot, bm.t_cold, K, M, E, b2_cfg_sha, encoded_hot, encoded_cold))) {
                 fprintf(stderr, "WARNING: failed saving B2 resume shard for '%s'\n", info.name.c_str());
             }
-            if (!m5_src_only) m5_save_scales();
+            if (bm.m5) {
+                ++m5_tensors_fresh;
+                m5_rows_written += (uint64_t) std::count(m5_rows_txt.begin(), m5_rows_txt.end(), '\n');
+                if (m5_report) m5_report << m5_rows_txt;
+            }
             if (!write_b2_payload()) {
                 return fail_write("B2 GGUF write/offset mismatch on " + info.name);
             }
@@ -3831,10 +3935,23 @@ int main(int argc, char ** argv) {
     }
 
     if (m5_active) {
-        if (m5_report.is_open()) m5_report.close();
-        printf("[llama-amp-quantize] [M5] expert matrices: native-copied=%llu nvfp4-exact=%llu nvfp4-inexact=%llu ai-encoded=%llu (resumed shards are not recounted)%s%s\n",
-               (unsigned long long) m5_rows_native, (unsigned long long) m5_rows_nv_exact, (unsigned long long) m5_rows_nv_inexact,
-               (unsigned long long) m5_rows_ai, m5_report_path.empty() ? "" : " | report: ", m5_report_path.c_str());
+        if (m5_report.is_open()) {
+            m5_report.close();
+            if (!m5_report) { fprintf(stderr, "ERROR: writing --m5-report '%s' failed\n", m5_report_path.c_str()); return 3; }
+        }
+        // one row per expert matrix: 2 matrices per layer, E experts each
+        uint64_t m5_rows_expected = 0;
+        for (const auto & lp : m5_plan.layers) m5_rows_expected += 2u * (uint64_t) lp.n_expert;
+        if (m5_rows_written != m5_rows_expected) {
+            fprintf(stderr, "ERROR: [M5] report has %llu rows, expected %llu (2 matrices x experts x layers)\n",
+                    (unsigned long long) m5_rows_written, (unsigned long long) m5_rows_expected);
+            return 3;
+        }
+        // Printed only now: the buckets were really processed.
+        printf("[llama-amp-quantize] [M5] ENGAGED: %llu tensors encoded fresh, %llu resumed from shards | expert matrices this run: native-copied=%llu nvfp4-exact=%llu nvfp4-inexact=%llu ai-encoded=%llu | report rows %llu%s%s\n",
+               (unsigned long long) m5_tensors_fresh, (unsigned long long) m5_tensors_resumed, (unsigned long long) m5_rows_native,
+               (unsigned long long) m5_rows_nv_exact, (unsigned long long) m5_rows_nv_inexact, (unsigned long long) m5_rows_ai,
+               (unsigned long long) m5_rows_written, m5_report_path.empty() ? "" : " -> ", m5_report_path.c_str());
     }
     const double elapsed = std::chrono::duration<double>(std::chrono::steady_clock::now() - t_start).count();
     printf("[llama-amp-quantize] DONE in %.1f s | encoded=%u resumed=%u copied=%u | slices(fullH=%llu diagH=%llu unwt=%llu) | %.2f GiB -> %s\n",

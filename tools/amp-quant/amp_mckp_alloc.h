@@ -71,6 +71,7 @@ struct AmpAllocOptions {
     bool        protect_agentic    = false; // Umbrella compounding-drift protection: implies keep_routers_f32, keep_indexers_bf16, keep_hc_shexp_q8, and protects recurrent/GDN projections >= 6.5 bpw (at >= 4.0 bpw)
     bool        keep_routers_f32   = false; // Keep MoE routers (ffn_gate_inp) in unquantized source precision (F32/BF16) instead of Q8_0
     bool        keep_indexers_bf16 = false; // Keep sparse/Lightning indexers (index_*/indexer.*) in unquantized source precision (BF16/F16/F32)
+    bool        m5_nemochonk       = false; // [M5] NemoChonk file: linear-attention mixer attn_* count as GDN projections; mixer, router, latent and output-head matrices (no 8-bit scales in the source) form their own YAQA sensitivity group
     bool        keep_structural_full = false; // [M5] every STRUCTURAL / router tensor (hc_*, ssm alpha/beta/conv, indexers, <2M-element) stays in source precision (never Q8_0/AI8H)
     bool        keep_hc_shexp_q8   = false; // Under --always-on-ai8h, keep hc_* and _shexp in Q8_0 to preserve Qwen 4 dense Q8 fast paths
     double      power_law_alpha    = 1.74; // KLD(b) ~ S * 2^(-alpha * b)

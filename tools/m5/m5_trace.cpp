@@ -78,7 +78,7 @@ int env_int(const char * k, int d) { const char * v = std::getenv(k); return (v 
 
 int main(int argc, char ** argv) {
     common_params params;
-    params.n_ctx = 8192; params.n_batch = 1024; params.n_ubatch = 512;
+    params.n_ctx = 8192; params.n_batch = 512; params.n_ubatch = 512; // all rows are output rows while tracing: n_batch x vocab floats of logits
     if (!common_params_parse(argc, argv, params, LLAMA_EXAMPLE_PERPLEXITY)) return 1;
     common_init();
 
@@ -126,11 +126,20 @@ int main(int argc, char ** argv) {
 
     const std::string prefix = env_out;
     std::ofstream seq(prefix + ".seq", std::ios::binary | std::ios::trunc);
+    if (!seq) { fprintf(stderr, "cannot write %s.seq (does the directory exist?)\n", prefix.c_str()); return 1; }
     bool header_done = false;
     std::vector<std::vector<int64_t>> cnt_all, cnt_dec; // [slot][expert]
 
     auto flush_decode = [&](int n_tok, bool decode_phase, int prompt_id) {
         const int n_layers = (int) tr.layer_ids.size();
+        if (n_layers == 0 || tr.n_used <= 0) {
+            fprintf(stderr, "no router output was seen: the graph has no tensor named ffn_moe_topk-<layer> (not an MoE model, or the arch does not name its router output)\n");
+            std::exit(3);
+        }
+        if (header_done && (int) cnt_all.size() != n_layers) {
+            fprintf(stderr, "the set of traced layers changed after the header was written (%zu -> %d)\n", cnt_all.size(), n_layers);
+            std::exit(3);
+        }
         for (const auto & p : tr.pending) {
             if ((int) p.size() != n_tok * tr.n_used) { fprintf(stderr, "router trace incomplete: %zu entries for %d tokens x %d\n", p.size(), n_tok, tr.n_used); std::exit(3); }
         }
@@ -156,6 +165,7 @@ int main(int argc, char ** argv) {
                 const auto & p = tr.pending[(size_t) order[(size_t) oi]];
                 for (int k = 0; k < tr.n_used; ++k) {
                     const int32_t e = p[(size_t) tok * (size_t) tr.n_used + (size_t) k];
+                    if (e < 0 || e >= n_expert) { fprintf(stderr, "router returned expert id %d outside [0, %d)\n", (int) e, n_expert); std::exit(3); }
                     const uint16_t e16 = (uint16_t) e;
                     seq.write(reinterpret_cast<const char *>(&e16), 2);
                     if (e >= 0 && e < n_expert) { cnt_all[(size_t) oi][(size_t) e]++; if (decode_phase) cnt_dec[(size_t) oi][(size_t) e]++; }
@@ -180,7 +190,9 @@ int main(int argc, char ** argv) {
         while (pos < (int) toks.size()) {
             const int n = std::min<int>((int) toks.size() - pos, params.n_batch);
             common_batch_clear(batch);
-            for (int i = 0; i < n; ++i) common_batch_add(batch, toks[(size_t) pos + i], pos + i, { 0 }, pos + i == (int) toks.size() - 1);
+            // Every row is an output row. With final-token-only outputs the graph gathers rows BEFORE the last layer's FFN (as
+            // qwen3moe does), so the last router would see 1 token while the others see n and the trace would be incomplete.
+            for (int i = 0; i < n; ++i) common_batch_add(batch, toks[(size_t) pos + i], pos + i, { 0 }, true);
             if (llama_decode(ctx, batch) != 0) { fprintf(stderr, "decode failed (prefill)\n"); return 1; }
             flush_decode(n, /*decode_phase=*/false, (int) pi);
             pos += n; n_prefill += (uint64_t) n;
@@ -198,19 +210,24 @@ int main(int argc, char ** argv) {
         fprintf(stderr, "prompt %zu/%zu: %zu prompt tokens, decoded so far %llu\n", pi + 1, prompts.size(), toks.size(), (unsigned long long) n_decode);
     }
     seq.close();
+    if (!header_done || !seq) { fprintf(stderr, "trace failed: %s\n", header_done ? "could not write the sequence file" : "no tokens were traced"); return 3; }
 
     std::vector<int> sorted_ids = tr.layer_ids;
     std::sort(sorted_ids.begin(), sorted_ids.end());
     auto write_counts = [&](const std::string & path, const std::vector<std::vector<int64_t>> & c) {
         std::ofstream o(path, std::ios::trunc);
+        if (!o) { fprintf(stderr, "cannot write %s\n", path.c_str()); std::exit(3); }
         o << "# layer\texpert\tcount\n";
         for (size_t oi = 0; oi < c.size(); ++oi) for (int e = 0; e < n_expert; ++e) o << sorted_ids[oi] << '\t' << e << '\t' << c[oi][(size_t) e] << '\n';
     };
     write_counts(prefix + ".counts_all.tsv", cnt_all);
     write_counts(prefix + ".counts_decode.tsv", cnt_dec);
+    if (n_decode == 0) fprintf(stderr, "WARNING: no decode tokens were traced (counts_decode.tsv is all zero)\n");
     std::ofstream meta(prefix + ".meta.txt", std::ios::trunc);
     meta << "layers " << sorted_ids.size() << "\nexperts " << n_expert << "\nused_per_token " << tr.n_used << "\nprompts " << prompts.size()
          << "\nprefill_tokens " << n_prefill << "\ndecode_tokens " << n_decode << "\ntemp " << temp << "\nseed " << seed << "\n";
+    meta.close();
+    if (!meta) { fprintf(stderr, "cannot write %s.meta.txt\n", prefix.c_str()); return 3; }
     fprintf(stderr, "wrote %s.{seq,counts_all.tsv,counts_decode.tsv,meta.txt}: %zu layers, %llu prefill + %llu decode tokens\n", prefix.c_str(), sorted_ids.size(),
             (unsigned long long) n_prefill, (unsigned long long) n_decode);
     llama_batch_free(batch);

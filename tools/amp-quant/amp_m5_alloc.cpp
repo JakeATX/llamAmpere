@@ -1,11 +1,16 @@
 #include "amp_m5_alloc.h"
 
+#include "amp_portability.h"
+
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <fstream>
+#include <filesystem>
 #include <sstream>
+
+namespace fs = std::filesystem;
 
 namespace amp {
 
@@ -42,7 +47,7 @@ bool check_inputs(const std::vector<AmpM5LayerInput> & layers, const AmpM5AllocO
 double expert_gain(const AmpM5LayerInput & L, const AmpM5AllocOptions & opt, int64_t e) {
     const double g = clean(L.usage[(size_t) e]) * L.sens *
                      (err_of(L.err_cold, e, opt.err_cold_default) - err_of(L.err_hot, e, opt.err_hot_default));
-    return (std::isfinite(g) && g > 0.0) ? g : 0.0;
+    return std::isfinite(g) ? g : 0.0; // SIGNED: a lossy repack can be worse than staying cold, and the plan must see that
 }
 
 void finish_plan(const std::vector<AmpM5LayerInput> & layers, const AmpM5AllocOptions & opt, AmpM5Plan & out) {
@@ -165,7 +170,11 @@ bool amp_m5_plan_experts(const std::vector<AmpM5LayerInput> & layers, const AmpM
     struct Cand { double gain; size_t li; int64_t s; };
     std::vector<Cand> cand;
     for (size_t li = 0; li < layers.size(); ++li) {
-        for (int64_t s = W[li].min_steps; s < W[li].max_steps; ++s) cand.push_back({ W[li].step_gain[(size_t) s], li, s });
+        // Optional steps only while they lower the loss (gain > 0). Step gains are non-increasing inside a layer, so the
+        // steps kept here are a prefix. The mandatory min_hot steps are taken regardless of sign.
+        for (int64_t s = W[li].min_steps; s < W[li].max_steps; ++s) {
+            if (W[li].step_gain[(size_t) s] > 0.0) cand.push_back({ W[li].step_gain[(size_t) s], li, s });
+        }
     }
     std::stable_sort(cand.begin(), cand.end(), [](const Cand & a, const Cand & b) {
         if (a.gain != b.gain) return a.gain > b.gain;
@@ -174,7 +183,7 @@ bool amp_m5_plan_experts(const std::vector<AmpM5LayerInput> & layers, const AmpM
     });
     const uint64_t room = opt.budget_bytes - base_bytes - initial_extra;
     uint64_t n_take = room / ((uint64_t) step * delta);
-    if (room >= max_extra - initial_extra) n_take = cand.size();
+    if (room >= max_extra - initial_extra) n_take = cand.size(); // everything that still helps fits
     n_take = std::min<uint64_t>(n_take, cand.size());
     for (uint64_t i = 0; i < n_take; ++i) W[cand[(size_t) i].li].taken += 1; // prefix per layer: gains are non-increasing in s
 
@@ -221,7 +230,7 @@ bool amp_m5_plan_whole_layer(const std::vector<AmpM5LayerInput> & layers, const 
     std::vector<uint8_t> whole_hot(layers.size(), 0);
     for (size_t li : order) {
         const uint64_t cost = (uint64_t) layers[li].usage.size() * (opt.bytes_hot - opt.bytes_cold);
-        if (cost <= room) { whole_hot[li] = 1; room -= cost; }
+        if (gain[li] > 0.0 && cost <= room) { whole_hot[li] = 1; room -= cost; }
     }
     out = {};
     out.budget = opt.budget_bytes;
@@ -244,8 +253,9 @@ bool amp_m5_plan_whole_layer(const std::vector<AmpM5LayerInput> & layers, const 
 // -------------------------------------------------------------------------------------------------
 
 bool amp_m5_write_plan(const std::string & path, const AmpM5Plan & plan, int64_t latent, int64_t ff, std::string * err) {
-    std::ofstream f(path + ".tmp", std::ios::trunc);
-    if (!f) { if (err) *err = "cannot open " + path + ".tmp for writing"; return false; }
+    const fs::path tmp = amp::make_unique_tmp_path(fs::path(path));
+    std::ofstream f(tmp, std::ios::trunc);
+    if (!f) { if (err) *err = "cannot open " + tmp.string() + " for writing"; return false; }
     f << "M5PLAN 1\n";
     f << "tiers " << plan.tier_hot << " " << plan.tier_cold << "\n";
     f << "shape " << latent << " " << ff << " " << (plan.layers.empty() ? 0 : plan.layers[0].n_expert) << "\n";
@@ -257,8 +267,8 @@ bool amp_m5_write_plan(const std::string & path, const AmpM5Plan & plan, int64_t
         f << s << "\n";
     }
     f.close();
-    if (!f) { if (err) *err = "write failed for " + path + ".tmp"; return false; }
-    if (std::rename((path + ".tmp").c_str(), path.c_str()) != 0) { if (err) *err = "rename failed for " + path; return false; }
+    if (!f) { std::error_code ec; fs::remove(tmp, ec); if (err) *err = "write failed for " + tmp.string(); return false; }
+    if (!amp::atomic_replace_file(tmp, fs::path(path))) { std::error_code ec; fs::remove(tmp, ec); if (err) *err = "replace failed for " + path; return false; }
     return true;
 }
 
@@ -270,6 +280,7 @@ bool amp_m5_read_plan(const std::string & path, AmpM5Plan & plan, int64_t * late
     if (!std::getline(f, line) || line != "M5PLAN 1") return fail("missing 'M5PLAN 1' header");
     plan = {};
     int64_t lat = 0, ffd = 0, ne = 0;
+    bool have_shape = false;
     while (std::getline(f, line)) {
         std::istringstream ss(line);
         std::string key;
@@ -278,6 +289,8 @@ bool amp_m5_read_plan(const std::string & path, AmpM5Plan & plan, int64_t * late
             ss >> plan.tier_hot >> plan.tier_cold;
         } else if (key == "shape") {
             ss >> lat >> ffd >> ne;
+            have_shape = true;
+            if (lat <= 0 || ffd <= 0 || ne < 2 || ne > 32767) return fail("'shape' needs positive latent and ff and 2..32767 experts");
         } else if (key == "budget") {
             std::string kw; ss >> plan.budget >> kw >> plan.bytes;
         } else if (key == "layer") {
@@ -285,6 +298,8 @@ bool amp_m5_read_plan(const std::string & path, AmpM5Plan & plan, int64_t * late
             int64_t declared_hot = 0;
             ss >> lp.layer_idx >> lp.n_expert >> declared_hot;
             std::string hc;
+            if (!have_shape) return fail("'layer' before 'shape'");
+            if (lp.n_expert != ne) return fail("layer " + std::to_string(lp.layer_idx) + " has " + std::to_string(lp.n_expert) + " experts but the shape line says " + std::to_string(ne));
             if (!std::getline(f, hc) || (int64_t) hc.size() != lp.n_expert) return fail("bad H/C line for layer " + std::to_string(lp.layer_idx));
             lp.is_hot.assign((size_t) lp.n_expert, 0);
             for (int64_t e = 0; e < lp.n_expert; ++e) {
@@ -294,12 +309,15 @@ bool amp_m5_read_plan(const std::string & path, AmpM5Plan & plan, int64_t * late
             std::string perr;
             if (!amp_m5_build_perm(lp.is_hot, lp.perm, &lp.n_hot, &lp.n_cold, &perr)) return fail("layer " + std::to_string(lp.layer_idx) + ": " + perr);
             if (lp.n_hot != declared_hot) return fail("layer " + std::to_string(lp.layer_idx) + ": n_hot does not match the H count");
+            plan.n_hot_total  += lp.n_hot;
+            plan.n_cold_total += lp.n_cold;
             plan.layers.push_back(std::move(lp));
         } else if (!key.empty()) {
             return fail("unknown line '" + key + "'");
         }
     }
     if (plan.tier_hot.empty() || plan.tier_cold.empty()) return fail("missing 'tiers' line");
+    if (!have_shape || plan.layers.empty()) return fail("missing 'shape' line or no layers");
     if (latent) *latent = lat;
     if (ff)     *ff     = ffd;
     return true;

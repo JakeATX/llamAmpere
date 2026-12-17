@@ -17,8 +17,7 @@ def plan_experts(layers, budget, bytes_hot, bytes_cold, step=32, min_hot=32, min
     def eh(L, e): return err_hot_default if not L.get("err_hot") else max(0.0, L["err_hot"][e])
     def ec(L, e): return err_cold_default if not L.get("err_cold") else max(0.0, L["err_cold"][e])
     def gain(L, e):
-        g = max(0.0, L["usage"][e]) * L["sens"] * (ec(L, e) - eh(L, e))
-        return g if g > 0 else 0.0
+        return max(0.0, L["usage"][e]) * L["sens"] * (ec(L, e) - eh(L, e))  # SIGNED
 
     W = []
     base = init_extra = max_extra = 0
@@ -37,7 +36,7 @@ def plan_experts(layers, budget, bytes_hot, bytes_cold, step=32, min_hot=32, min
         max_extra += max_steps * step * delta
     if budget < base + init_extra:
         raise ValueError("budget below floor")
-    cand = [(W[i]["sg"][s], i, s) for i in range(len(layers)) for s in range(W[i]["min_steps"], W[i]["max_steps"])]
+    cand = [(W[i]["sg"][s], i, s) for i in range(len(layers)) for s in range(W[i]["min_steps"], W[i]["max_steps"]) if W[i]["sg"][s] > 0]
     cand.sort(key=lambda c: (-c[0], c[1], c[2]))
     room = budget - base - init_extra
     n_take = len(cand) if room >= max_extra - init_extra else min(len(cand), room // (step * delta))
@@ -59,14 +58,14 @@ def plan_whole_layer(layers, budget, bytes_hot, bytes_cold, err_hot_default=0.0,
     delta = bytes_hot - bytes_cold
     def eh(L, e): return err_hot_default if not L.get("err_hot") else max(0.0, L["err_hot"][e])
     def ec(L, e): return err_cold_default if not L.get("err_cold") else max(0.0, L["err_cold"][e])
-    gains = [sum(max(0.0, L["usage"][e]) * L["sens"] * max(0.0, ec(L, e) - eh(L, e)) for e in range(len(L["usage"]))) for L in layers]
+    gains = [sum(max(0.0, L["usage"][e]) * L["sens"] * (ec(L, e) - eh(L, e)) for e in range(len(L["usage"]))) for L in layers]
     base = sum(len(L["usage"]) * bytes_cold for L in layers)
     room = budget - base
     order = sorted(range(len(layers)), key=lambda i: (-gains[i] / (len(layers[i]["usage"]) * delta), i))
     hot = [0] * len(layers)
     for i in order:
         cost = len(layers[i]["usage"]) * delta
-        if cost <= room:
+        if gains[i] > 0 and cost <= room:
             hot[i] = 1; room -= cost
     loss = 0.0; total = 0
     for i, L in enumerate(layers):
@@ -127,12 +126,12 @@ def selftest():
         ls = []
         for l in range(nl):
             ls.append(dict(layer=l, usage=[rnd.random() ** 3 * 100 for _ in range(Et)], sens=0.5 + rnd.random(),
-                           err_hot=[rnd.random() * 0.2 for _ in range(Et)], err_cold=[0.5 + rnd.random() for _ in range(Et)]))
+                           err_hot=[rnd.random() * (0.2 if trial < 10 else 1.6) for _ in range(Et)], err_cold=[0.5 + rnd.random() for _ in range(Et)]))  # trials 10+: hot is often WORSE (negative gain)
         bh, bc = 10, 4
         budget_t = nl * Et * bc + nl * st * (bh - bc) + rnd.randint(0, nl * (Et // st - 2)) * st * (bh - bc) + rnd.randint(0, st * (bh - bc) - 1)
         pt = plan_experts(ls, budget_t, bh, bc, step=st, min_hot=st, min_cold=st)
         best = None
-        # enumerate hot counts per layer (multiples of step, within min/max) and choose best experts inside each layer
+        # enumerate (the plan may use FEWER bytes than the budget when the next step does not help) hot counts per layer (multiples of step, within min/max) and choose best experts inside each layer
         def layer_loss(L, k):
             def eh(e): return L["err_hot"][e]; 
             gains = sorted(range(Et), key=lambda e: -(L["usage"][e] * L["sens"] * (L["err_cold"][e] - L["err_hot"][e])))
@@ -146,6 +145,10 @@ def selftest():
             if best is None or lo < best - 1e-12:
                 best = lo
         assert best is not None and abs(pt["loss"] - best) < 1e-9 * max(1.0, best), (trial, pt["loss"], best)
+    # reviewer case: three equally used experts, hot is worse for expert 0, budget allows two hot; the optimum keeps only expert 2 hot
+    L3 = [dict(layer=0, usage=[1, 1, 1], sens=1.0, err_hot=[0.90, 0.02, 0.0], err_cold=[0.01, 0.01, 0.10])]
+    p3 = plan_experts(L3, budget=3 * 4 + 2 * 6, bytes_hot=10, bytes_cold=4, step=1, min_hot=1, min_cold=1)
+    assert p3["layers"][0]["is_hot"] == [0, 0, 1] and abs(p3["loss"] - 0.02) < 1e-12, p3
     print("m5_plan_ref self-test PASS: budget, both-groups, varying hot counts %s..%s, beats whole-layer (%.4g < %.4g, %.1f%% lower), deterministic, exhaustive optimum x20, 2.7 split hot share %.3f"
           % (min(n_hot), max(n_hot), p["loss"], wl["loss"], 100 * (1 - p["loss"] / wl["loss"]), hot_share))
 

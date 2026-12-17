@@ -8,8 +8,8 @@ Output: hit rate and expert bytes fetched per token, per cache size, for each fi
 Cache models (all count bytes, because hot and cold experts have different sizes):
   lru     one LRU over (layer, expert); every expert costs its tier's bytes; the experts of the token being
           served are not evicted by it. This is the simple model of the runtime's recency cache.
-  oracle  pin the most-used decode experts that fit, never replace: the best a static cache could do
-          (an upper bound for any policy that does not look ahead; useful to see how much recency costs).
+  oracle  the best STATIC selection (pin experts, never replace), exact for two expert sizes. It bounds every static
+          cache; a recency policy can in principle beat it, so it is a reference line, not an upper bound on lru.
   b2      the cache as built today: llama_moe_cache_layer_experts caches ONE bucket per layer (the cold one)
           and the hot bucket must be fully resident. Reported as 'n/a' when the hot bytes alone exceed the cache.
 Real runtime numbers (CRF classes, zero slots, staging) will differ a little; this ranks configurations and
@@ -136,16 +136,45 @@ def sim_lru(tr, size, cap_bytes, keys_filter=None):
 
 
 def sim_oracle(tr, size, cap_bytes, counts, keys_filter=None):
+    """Best STATIC selection (pinned, never replaced). Experts come in at most two sizes (hot tier, cold tier), so the
+    optimum is exact: for every number a of pinned experts of the larger size (best a by count, prefix sums), fill the rest of
+    the bytes with the best experts of the smaller size. More than two distinct sizes: refuse rather than approximate."""
     n_l, n_u, E = len(tr["layers"]), tr["n_used"], tr["n_expert"]
-    ranked = sorted(((counts[li][e], li, e) for li in range(n_l) for e in range(E)), key=lambda x: (-x[0], x[1], x[2]))
-    pinned, used = set(), 0.0
-    for c, li, e in ranked:
-        if keys_filter is not None and not keys_filter(li, e):
-            continue
-        b = size[li][e]
-        if used + b <= cap_bytes:
+    groups = collections.defaultdict(list)       # size -> [(count, li, e)]
+    for li in range(n_l):
+        for e in range(E):
+            if keys_filter is not None and not keys_filter(li, e):
+                continue
+            groups[size[li][e]].append((counts[li][e], li, e))
+    sizes = sorted(groups, reverse=True)
+    if len(sizes) > 2:
+        raise SystemExit("oracle supports at most two expert sizes (hot + cold tier)")
+    for sz in sizes:
+        groups[sz].sort(key=lambda x: (-x[0], x[1], x[2]))
+    pre = {}
+    for sz in sizes:
+        acc = [0]
+        for c, _, _ in groups[sz]:
+            acc.append(acc[-1] + c)
+        pre[sz] = acc
+    best = (-1, 0, 0)
+    big = sizes[0] if sizes else 0
+    small = sizes[1] if len(sizes) == 2 else None
+    for a in range(0, len(groups[big]) + 1):
+        left = cap_bytes - a * big
+        if left < 0:
+            break
+        b = 0 if small is None else min(len(groups[small]), int(left // small))
+        val = pre[big][a] + (pre[small][b] if small is not None else 0)
+        if val > best[0]:
+            best = (val, a, b)
+    pinned = set()
+    if sizes:
+        for c, li, e in groups[big][:best[1]]:
             pinned.add(li * E + e)
-            used += b
+        if small is not None:
+            for c, li, e in groups[small][:best[2]]:
+                pinned.add(li * E + e)
     hits = miss = 0
     miss_bytes = 0.0
     for ids in tr["tokens"]:
@@ -236,9 +265,15 @@ def selftest():
         hr = [d[("A", g, pol)][4] for g in sizes]
         assert hr[0] == 0.0 and all(hr[i] <= hr[i + 1] + 1e-12 for i in range(len(hr) - 1)), (pol, hr)
         assert hr[-1] > 0.95, "cache bigger than the model must hit after warm-up: %s" % hr
-    assert d[("A", sizes[2], "oracle")][4] >= d[("A", sizes[2], "lru")][4] - 0.02, "oracle is an upper bound up to warm-up noise"
+    assert d[("A", sizes[2], "oracle")][4] >= d[("A", sizes[2], "lru")][4] - 0.02, "static oracle should be near or above lru on a skewed trace"
     assert d[("B", sizes[1], "lru")][4] >= d[("A", sizes[1], "lru")][4], "smaller experts (all 2.56 bit) fit more of them in the same bytes"
     assert d[("A", sizes[0], "b2")][4] is None and d[("A", sizes[3], "b2")][4] is not None, "b2 is n/a when hot bytes exceed the cache"
+    # reviewer case: a big expert used 10x, two small ones used 9x each, room for exactly the two small ones: optimum = 18 hits
+    tr2 = dict(layers=[0], n_used=1, n_expert=3, tokens=[(0,)] * 10 + [(1,)] * 9 + [(2,)] * 9)
+    sz2 = [[3.0, 1.0, 1.0]]
+    cn2 = [[10, 9, 9]]
+    h, m, _ = sim_oracle(tr2, sz2, 2.0, cn2)
+    assert h == 18, h
     print("m5_cache_sim self-test PASS (monotonic in size, oracle >= lru, warm cache hits >95%%, b2 n/a rule, smaller experts hit more): lru@25%%=%.3f oracle@25%%=%.3f" %
           (d[("A", sizes[1], "lru")][4], d[("A", sizes[1], "oracle")][4]))
 
