@@ -4031,7 +4031,7 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
         }
         if (device_feedback && !same_position_draft) {
             SPC_INF("%s", "sequential MTP: helper hidden feedback stays on device (LLAMA_MTP_DEVICE_FEEDBACK)\n");
-        } else if (gemma_fb) {
+        } else if (gemma_fb && !device_feedback) {
             SPC_INF("%s", "[GEMMA4-FB] not engaged: the assistant context is not eligible (needs one user, one GPU, masked nextn rows); host path\n");
         }
         mtp_pipe = device_feedback && !same_position_draft && llama_mtp_pipe_init(ctx_dft);
