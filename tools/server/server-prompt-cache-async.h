@@ -170,58 +170,6 @@ public:
         return !stopping && accepts_locked(pending_bytes_locked(), !jobs.empty(), bytes, nullptr);
     }
 
-    struct pulled_job {
-        uint64_t id = 0;
-        Meta     meta;
-        Payload  payload;
-        uint64_t bytes = 0;
-    };
-
-    // Take queued jobs that have NOT started out of the queue (the one being written stays), when removing them makes room
-    // for a new job of `new_bytes` (would_accept turns true). pred(meta) picks the candidates. Nothing is removed
-    // otherwise. The jobs come back with their payload, so the caller can drop or re-queue them: nothing is lost here.
-    template <class Pred> std::vector<pulled_job> extract_if_room(Pred && pred, uint64_t new_bytes) {
-        std::vector<pulled_job> out;
-        std::lock_guard<std::mutex> lock(mu);
-        if (stopping) {
-            return out;
-        }
-        uint64_t freed = 0;
-        size_t   n_cand = 0;
-        auto first = jobs.begin();
-        if (running && first != jobs.end()) {
-            ++first; // the running job keeps its place
-        }
-        for (auto it = first; it != jobs.end(); ++it) {
-            if (pred(it->meta)) {
-                freed += it->bytes;
-                n_cand++;
-            }
-        }
-        if (n_cand == 0) {
-            return out;
-        }
-        const uint64_t left = pending_bytes_locked() - freed;
-        if (!accepts_locked(left, jobs.size() > n_cand, new_bytes, nullptr)) {
-            return out;
-        }
-        for (auto it = first; it != jobs.end();) {
-            if (pred(it->meta)) {
-                pulled_job pj;
-                pj.id      = it->id;
-                pj.meta    = std::move(it->meta);
-                pj.payload = std::move(*it->payload);
-                pj.bytes   = it->bytes;
-                out.push_back(std::move(pj));
-                it = jobs.erase(it);
-            } else {
-                ++it;
-            }
-        }
-        cv_done.notify_all();
-        return out;
-    }
-
     // finished jobs since the last call (in completion order)
     void poll(std::vector<result> & out) {
         std::lock_guard<std::mutex> lock(mu);

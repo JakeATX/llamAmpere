@@ -2753,7 +2753,7 @@ bool server_prompt_cache::disk_open(const std::string & dir, const std::string &
             // there the queue counts against the read budget and an exception entry would make saves fail
             ac.single_max = fit_ram ? 0 : limit_size;
             const double bound_mib = (fit_ram || limit_size == 0) ? -1.0 :
-                    (ac.noblock ? (double) ac.queue_bytes + (double) std::min(ac.queue_bytes, ac.single_max) :
+                    (ac.noblock ? std::max<double>((double) ac.single_max, (double) ac.queue_bytes + (double) std::min(ac.queue_bytes, ac.single_max)) :
                                   std::max<double>((double) ac.queue_bytes, (double) ac.single_max)) / (1024.0 * 1024.0);
             disk_async = std::make_unique<server_prompt_disk_async>(disk, ac);
             SRV_INF("prompt cache disk tier: async spill ENGAGED: background writer, write limit %s, queued spills <= %.2f MiB; %s; "
@@ -2764,9 +2764,11 @@ bool server_prompt_cache::disk_open(const std::string & dir, const std::string &
                               "one entry up to --cache-ram is also taken when the queue is empty",
                     bound_mib < 0 ? "bounded by live host RAM (fit-ram) or unlimited cache" :
                             string_format("at most %.0f MiB", bound_mib).c_str(),
-                    !ac.noblock ? "older rule, write synchronously (LLAMA_CACHE_DISK_ASYNC_FULL=off)" :
-                    ac.drop_when_full ? "NOBLOCK ENGAGED: coalesce superseded saves, one entry over the cap, then DROP the disk copy (counted)" :
-                                        "NOBLOCK ENGAGED: coalesce superseded saves, one entry over the cap (not in fit-ram mode), then write synchronously");
+                    !ac.noblock ? "policy: older rule, a full queue means a synchronous write (LLAMA_CACHE_DISK_ASYNC_FULL=off)" :
+                    ac.drop_when_full ? (fit_ram ? "policy: drop (no overshoot in fit-ram mode): a full queue skips the disk copy, counted" :
+                                                   "policy: drop: a queue below its cap takes one entry over it, a full queue skips the disk copy, counted") :
+                                        (fit_ram ? "policy: soft (no overshoot in fit-ram mode): a full queue means a synchronous write" :
+                                                   "policy: soft: a queue below its cap takes one entry over it, a full queue means a synchronous write"));
         }
     }
 

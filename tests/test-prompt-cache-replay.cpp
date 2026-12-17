@@ -146,7 +146,7 @@ struct replay_result {
     double reprocessed_followup = 0; // sum over follow-up turns of the tokens that were not cached
     int    n_disk_hits = 0, n_ram_hits = 0, n_waited = 0;
     std::vector<std::pair<int, int>> misses;   // (user, turn)
-    uint64_t n_sync_fallback = 0, n_overshoot_or_coalesced = 0, n_dropped = 0; // full-queue handling (async arms)
+    uint64_t n_sync_fallback = 0, n_dropped = 0; // full-queue handling (async arms)
     uint64_t peak_extra_bytes = 0;             // peak bytes held outside the RAM cache (queued spills)
 };
 
@@ -390,8 +390,7 @@ static replay_result run_replay(const replay_cfg & rc, const sched_ev * sched, s
         gate.release_all();
         cache.disk_async->drain();
         res.n_sync_fallback = cache.disk_async->n_spill_sync_fallback;
-        res.n_overshoot_or_coalesced = cache.disk_async->n_spill_coalesced;
-        res.n_dropped = cache.disk_async->n_spill_dropped;
+                res.n_dropped = cache.disk_async->n_spill_dropped;
     }
     return res;
 }
@@ -436,7 +435,7 @@ int main() {
     const replay_result async_Al  = run_replay(cfg_of("async_A_lru",        true,  true),  SCHED_DEEP_A, nA, root);
     const replay_result sync_Bl   = run_replay(cfg_of("sync_B_lru",         false, true),  SCHED_DEEP_B, nB, root);
     const replay_result async_Bl  = run_replay(cfg_of("async_B_lru",        true,  true),  SCHED_DEEP_B, nB, root);
-    // T20-SAVEQ: the same schedules with the full-queue rule on (default with the async layer): the writer may not be slower than the older rule's
+    // T20-SAVEQ: the same schedules with the full-queue rule on (default with the async layer): a full queue is not reached on the measured schedule, so these arms must equal the older rule's
     const replay_result nb_A  = run_replay(cfg_of("noblock_A_writeorder", true, false, true), SCHED_DEEP_A, nA, root);
     const replay_result nb_B  = run_replay(cfg_of("noblock_B_writeorder", true, false, true), SCHED_DEEP_B, nB, root);
     const replay_result nb_Al = run_replay(cfg_of("noblock_A_lru",        true, true,  true), SCHED_DEEP_A, nA, root);
@@ -505,7 +504,7 @@ int main() {
     for (const replay_result * r : {&nb_A, &nb_B, &nb_Al, &nb_Bl}) {
         CHECK(r->peak_extra_bytes <= scaled_mib(8192) + scaled_mib(6300));
     }
-    // 3c. a queue that fills up: the older rule writes on the main loop, noblock queues the entry over the cap (or coalesces) instead,
+    // 3c. a queue that fills up: the older rule writes on the main loop, noblock queues the entry over the cap instead,
     //     finds the same entries, and its extra RAM stays under cap + one entry
     print_result("small queue (6000 MiB), 90 s writes, older rule, sched A", q_old_A);
     print_result("small queue (6000 MiB), 90 s writes, noblock,    sched A", q_new_A);
