@@ -13,6 +13,7 @@
 // FP32-activation dense kernel (the separate launches would not use coop128 either).
 //
 // UNCOMPILED: written without nvcc access.
+#include <cstdio>
 
 namespace {
 static std::atomic<uint64_t> g_m5_ai8h_vgroup_count{0};
