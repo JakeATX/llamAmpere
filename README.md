@@ -19,7 +19,7 @@
 
 ## Verified Speeds & Quality (v0.9.1)
 
-Benchmarked at ~100K-token prompts (chat template, temperature 1.0, 5,120-token natural replies, never greedy) with 4-bit **SJ-KVaRN** KV cache on **llamAmpere v0.9.1**. Full methodology and historical rows: [docs/BENCHMARKS.md](docs/BENCHMARKS.md).
+Benchmarked at ~100K-token prompts (chat template, temperature 1.0, 5,120-token natural replies, never greedy) with 4-bit **SJ-KVaRN** KV cache on **llamAmpere v0.9.1**. Our published 24 GB speeds come from tensor-unlocked cards. Full methodology and historical rows: [docs/BENCHMARKS.md](docs/BENCHMARKS.md).
 
 ### 24 GB & Dual-24 GB RTX 3090 Headlines
 
@@ -30,7 +30,7 @@ Benchmarked at ~100K-token prompts (chat template, temperature 1.0, 5,120-token 
 | **Qwen4-35B-A3B** 6-bit XL (30.45 GB, **2-card, 4-user Tensor Split**) | 2× RTX 3090 | **314.1** *(`+58.8%`; `+2.5%` P2P decode)* | **4,768** *(`+12.5%` P2P)* | 428,672 | **0.0091 / 96.8%** |
 | **Qwen4-35B-A3B** 24 GB 1M (3.7 bpw + MTP) | 1× RTX 3090 | **270.0** | **5,327** | 1,048,576 | **0.030 / 94.3%** |
 | **Qwen3.8 27B** 4.2 bpw (14.4 GB + MTP, **2-card P2P: 1-user / 4-user**) | 2× RTX 3090 | **196.9–219.9 / 313.3** | **1,958** *(2-card P2P)* | 262,144/card | **0.0078 / 97.7%** (`2.18×` lower KLD vs. QEngine INT4) |
-| **Qwen3.8 27B** 4.2 bpw (14.4 GB + MTP, **1-card: 1-user / 2-user**) | 1× RTX 3090 | **131.3–144.6 / 188.8** *(131.3 6-seed mix · 153.0 @ 3K)* | 1,350 | 262,144 | **0.0078 / 97.7%** *(+7.7% vs. `v0.9.0.5` · +18.1% vs. `v0.8.2.3` · 7/7 vs. QEngine)* |
+| **Qwen3.8 27B** 4.2 bpw (14.4 GB + MTP, **1-card: 1-user / 2-user**) | 1× RTX 3090 *(unlocked)* | **111.7 / 188.8** *(fresh prompts, 6/6 seeds · 153.0 @ 3K)* | 1,350 | 262,144 | **+10.8% vs. `v0.9.0.5`** · `144.6` vs. QEngine `142.1` *(repetitive agent-style prompts, 4 seeds)* · **0.0078 / 97.7%** (`2.18×` lower KLD vs. QEngine INT4) |
 | **Qwen3.8 27B** 5.79 bpw (**19.99 GB 5-bit v2** + MTP, **2-card: 1-user / 4-user**) | 2× RTX 3090 | **142.8 / 246.3** | Pipelined P2P | 262,144 *(1u)* · 428,672 *(4u)* | **0.0015 / 99.1%** (`99.15%` EAR@100; `-17.0%` vs. `UD-Q5_K_XL`) |
 | **Inkling 2 Mini** 5.4 bpw + DSpark (`24ink`) | 1× RTX 3090 | **178.6** | **2,632** | 385,024 | **0.0032 / 98.0%** *(5.36× decode vs. stock `33.3`)* |
 | **Nanbeige 4.3 3B** `Q4_K_M` + DFlash 2 | 1× RTX 3090 | **79.3** *(`5.31×` vs. stock 8-bit KV)* | 549 | 131,072 | `0.0066` *(32K vs. 16-bit KV)* |
@@ -53,6 +53,16 @@ Measured directly on physical consumer RTX 30-series cards at ~100K prompt depth
 | **16 GB** | **Qwen4-35B-A3B** (`16qwen4`) & **Qwen3.8 27B** (`16dense`) | Fit verified (`256/256` greedy exact) | 100% GPU prefill | **262,144** | `0.034 / 94.1%` (Qwen 4) · `0.027 / 96.0%` (27B) |
 
 - **Notes:** Small-card `Inkling 2 Mini` tiers (`8ink` / `10ink` / `12ink`) fit `212,992–262,144` context with 0 out-of-memory errors (`0.0063` KLD on 12 GB, `0.011 / 96.1%` on 8/10 GB). On 2× RTX 3090, `Qwen3.8 Flash-Next` also runs at `71.7 tok/s` at 100K depth with Dynamic Tiered KV.
+
+### Optional: unlock full tensor speed on GeForce cards
+
+NVIDIA limits FP16/BF16 tensor math on many GeForce cards. These third-party projects remove that limit. They mainly help prompt processing; expect little change in reply speed. We did not write them, and you use them at your own risk. Our published speeds come from unlocked cards.
+
+- **Windows or Linux:** [nv-uefi-unlocker](https://github.com/physicsdolphin/nv-uefi-unlocker) runs from a USB stick before the OS starts. Its authors list GTX 16 and RTX 20/30/40 support. Nothing is flashed and powering off clears it. Read its FAQ on Secure Boot and sleep first. We have not tested it.
+- **Linux:** [gpu-unlock](https://github.com/Zagitta/gpu-unlock) is a kernel module. This is what our RTX 3090 and 3090 Ti use.
+- **Two cards on Linux:** direct card-to-card transfers, see [docs/p2p-unlock.md](docs/p2p-unlock.md).
+
+Use only one tensor unlock at a time.
 
 ## Quick Start
 
@@ -90,9 +100,9 @@ Measured directly on physical consumer RTX 30-series cards at ~100K prompt depth
 
 ## What's New in v0.9.1
 
-- **Qwen 3.8 27B Lossless Single-Card & Default Direct P2P Speedups:** Reaches **131.3 tok/s** across our verified apples-to-apples 6-seed Coding + RAG + Agentic 100K suite (**+7.7%** vs. `v0.9.0.5`, **+18.1%** vs. `v0.8.2.3`) and sweeps `7/7` QEngine 2.1.0 benchmarks (`+15.0%` 1-card 3K to `153.0 tok/s`, `+6.9%` 1-card 100K to `144.6 tok/s`, `+7.2%` 2-user 100K to `188.8 tok/s`, `+3.9%` 4-user 3K) with `0.0000` KLD drift and **2.18× lower KLD** in `5.0 GB` less space (`14.4 GB` vs. `19.5 GB`), plus `+4.5%` on 3K Qwen 4. Default direct PCIe P2P AllReduce (`6/6` byte-exact) and `32 MiB` pipelined prefill lift dual-RTX 3090 27B by **+16.4% prefill / +3.7% decode** (`196.9 tok/s`; `+22.6%` 4-user tensor-split prefill / `313.3` Replica) and Qwen 4 4-user tensor split by **+12.5% prefill / +2.5% decode**.
+- **Qwen 3.8 27B Lossless Single-Card & 2-Card Transport Speedups (Unlocked RTX 3090):** Reaches **111.7 tok/s** at 100K depth on fresh prompts (**+10.8%** vs. `v0.9.0.5`, `6/6` seeds, zero quality drift), alongside **+15.0%** at 3K (`153.0 tok/s`), **+7.2%** at 2-user 100K (`188.8 tok/s`), **+3.9%** at 4-user 3K, `144.6 tok/s` vs. QEngine `142.1` *(repetitive agent-style prompts, 4 seeds)* with **2.18× lower KLD** in `5.0 GB` less space (`14.4 GB` vs. `19.5 GB`), and `+4.5%` on 3K Qwen 4. On 2 cards, default direct PCIe P2P (`6/6` byte-exact) lifts dual-RTX 3090 27B by **+16.4% prefill / +3.7% decode** (`196.9 tok/s`; `+22.6%` 4-user tensor-split prefill / `313.3` Replica) and Qwen 4 4-user tensor split by **+12.5% prefill / +2.5% decode**; when P2P is unavailable (`--split-mode tensor`), **default two-way host-staged transfers** overlap sends and receives so 100K prompts read **+11.5% faster** (`1,664 -> 1,855 tok/s`, decode neutral `-0.1%`, `6/6` identical replies).
 - **One-Flag Runtime Decensoring (`--decensor`):** Pure C++17 refusal projection with **0 extra VRAM**, **< 10 ms warm loads** (`6.2–22.2 s` one-time extract), **0/15 Thinking-ON refusals**, and **-0.66% to +0.94% prose perplexity delta** across Qwen 3.8 27B, Qwen 4, and Inkling 2 Mini (`--decensor pull` + cross-quant map transfer).
-- **DeepSeek-V4.1-Flash 552B on 48 GB VRAM + 96 GB RAM + Dual NVMe:** Disjoint per-GPU expert banks + concurrent dual-PCIe streaming (`26.7 GiB/s` aggregate) + 4-bit SSD Engram caching + zero-eviction prefill bypass (`2.56-bit AIF25_V3` EP2 & layer-split supported) deliver **9.5× prefill** and **4.7× lossless / 5.2× opt-in cold-SSD-skip 4-user wall throughput**, fitting **4 × 250K users (`1M` live tokens)** in `1.80 GiB` of 8-bit KV.
+- **DeepSeek-V4.1-Flash 552B on 48 GB VRAM + 96 GB RAM + Dual NVMe:** Disjoint per-GPU expert banks + concurrent dual-PCIe streaming (`26.7 GiB/s` aggregate) + dual-NVMe mirrored cold-expert striping (`--moe-mirror-dir`, live-bandwidth weighted direct I/O with primary-only fallback) + per-expert 2-bucket MoE split support (host RAM, GPU cache, 2-card Expert Parallelism, and `--split-mode layer`) + 4-bit SSD Engram caching + zero-eviction prefill bypass deliver **9.5× prefill** and **4.7× lossless / 5.2× opt-in cold-SSD-skip 4-user wall throughput**, fitting **4 × 250K users (`1M` live tokens)** in `1.80 GiB` of 8-bit KV *(final 552B re-encode KLD and 2-bucket speed numbers pending final evaluation)*.
 - **Native `.safetensors` Directory Loading & `EXL3-KFC` Support (`spiritbuun`, MIT):** Load Hugging Face `.safetensors` model folders directly via `-m <dir>` (no GGUF conversion required), adding `EXL3-KFC` mixed-bit MoE stacks and `2.5` / `3.5` bpw support alongside llamAmpere's existing `EXL3` support across Qwen 3, Qwen 3.5, Qwen 4, Inkling 2 Mini, DeepSeek-V4/4.1, and GLM5Next — automatically paired with llamAmpere's 4-bit `SJ-KVaRN` KV cache, dynamic micro-batching, `--decensor`, and MTP/DFlash speculative decoding (plus opt-in Linux `--repack-cache`).
 - **Community Memory, Multi-User & `#236` Fixes:** Bounded Hot-Expert RAM Tier (`--moe-ram-mib`, `#196`: **-82.0% peak host RAM**, `0` swap, `5.86 GiB/s` direct SSD streaming), Multi-GPU MoE Cache Splitting (`#123`), Dynamic Per-Request Loop Scaling (`--loop-effort-map`, `#182`), safe `-np 2..4` on `12dense`/`16dense`/`12qwen4`/`16qwen4`, and `#236` 2-card `-sm layer` + small-card 16K MTP window decode restoration.
 
@@ -102,4 +112,4 @@ Full `v0.9.1` + `v0.9` notes, contributors, and downloads: **[WHATS_NEW.md](WHAT
 
 llamAmpere is MIT licensed (see [LICENSE](LICENSE)), based on mainline [llama.cpp](https://github.com/ggml-org/llama.cpp), includes TheTom's TurboQuant KV-cache work, `EXL3-KFC` support, native `.safetensors` directory loading & repack cache ported from [spiritbuun/buun-llama-cpp](https://github.com/spiritbuun/buun-llama-cpp) (MIT, complementing llamAmpere's existing `exllamav3` MIT `EXL3` kernels), and succeeds [llama-cpp-qwen-ampere](https://github.com/JakeATX/llama-cpp-qwen-ampere). See [CREDITS.md](CREDITS.md) and [CONTRIBUTING.md](CONTRIBUTING.md).
 
-Our sparse-attention selector is adapted from Distilled Latent Sparse Attention (D-LSA, [arXiv:2610.42147v2](https://arxiv.org/abs/2610.42147v2)) using the authors' [Qwend2048 projection map](https://github.com/Prefrontal-AI/latent-sparse-attention/releases/tag/d-lsa-weights-v1); see [measured quality & limits](docs/KV-cache-quantization.md#lsa-attribution-and-measured-quality). Linux power/P2P community add-ons ([Zagitta/gpu-unlock](https://github.com/Zagitta/gpu-unlock), [aikitoria/open-gpu-kernel-modules](https://github.com/aikitoria/open-gpu-kernel-modules)) are documented in [docs/SETUP.md](docs/SETUP.md).
+Our sparse-attention selector is adapted from Distilled Latent Sparse Attention (D-LSA, [arXiv:2610.42147v2](https://arxiv.org/abs/2610.42147v2)) using the authors' [Qwend2048 projection map](https://github.com/Prefrontal-AI/latent-sparse-attention/releases/tag/d-lsa-weights-v1); see [measured quality & limits](docs/KV-cache-quantization.md#lsa-attribution-and-measured-quality). Optional GeForce tensor-unlock and Linux P2P setup guides are listed above and in [docs/SETUP.md](docs/SETUP.md).

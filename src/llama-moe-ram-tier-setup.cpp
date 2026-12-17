@@ -280,8 +280,6 @@ void llama_moe_ram_tier_setup(const llama_model & model, llama_model_loader & ml
 #ifdef LLAMA_MOE_RAM_SETUP_LINUX
     const char * drop_env = getenv("LLAMA_MOE_RAM_DROP");
     const bool drop = drop_env == nullptr || strcmp(drop_env, "0") != 0;
-#else
-    const bool drop = false;
 #endif
     size_t n_reg = 0;
     for (const cand & c : cands) {
