@@ -1,0 +1,8 @@
+# [M5-ENC] llama-m5-trace: per-layer expert usage counts and access sequence from real prompts (UNCOMPILED until built by the coordinator)
+set(TARGET llama-m5-trace)
+add_executable(${TARGET} m5_trace.cpp)
+target_link_libraries(${TARGET} PRIVATE llama-common llama ${CMAKE_THREAD_LIBS_INIT})
+target_compile_features(${TARGET} PRIVATE cxx_std_17)
+if (LLAMA_TOOLS_INSTALL)
+    install(TARGETS ${TARGET} RUNTIME)
+endif()
