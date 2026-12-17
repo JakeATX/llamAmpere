@@ -4019,16 +4019,24 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
             }
         }
 
+        // LLAMA_GEMMA4_DEVICE_FEEDBACK=1 (default off): the Gemma 4 assistant (same-position drafting) keeps its own
+        // hidden row on the card between draft steps. One user only; the context checks the card/KV/graph side.
+        const char * gemma_fb_env = getenv("LLAMA_GEMMA4_DEVICE_FEEDBACK");
+        const bool gemma_fb = same_position_draft && gemma_fb_env != nullptr && std::strcmp(gemma_fb_env, "1") == 0;
         device_feedback = n_seq == 1 && !chain_heads && !chain_graph && (!defer_enabled || win_defer) &&
-            !same_position_draft && llama_mtp_device_feedback_init(ctx_dft);
+            (!same_position_draft || gemma_fb) && llama_mtp_device_feedback_init(ctx_dft);
         if (win_defer && !device_feedback) {
             win_defer     = false;
             defer_enabled = false;
         }
-        if (device_feedback) {
+        if (device_feedback && same_position_draft) {
+            SPC_INF("%s", "[GEMMA4-FB] ENGAGED: assistant hidden state stays on device between draft steps (LLAMA_GEMMA4_DEVICE_FEEDBACK=1)\n");
+        } else if (device_feedback) {
             SPC_INF("%s", "sequential MTP: helper hidden feedback stays on device (LLAMA_MTP_DEVICE_FEEDBACK)\n");
+        } else if (gemma_fb) {
+            SPC_INF("%s", "[GEMMA4-FB] not engaged: the assistant context is not eligible (needs one user, one GPU, masked nextn rows); host path\n");
         }
-        mtp_pipe = device_feedback && llama_mtp_pipe_init(ctx_dft);
+        mtp_pipe = device_feedback && !same_position_draft && llama_mtp_pipe_init(ctx_dft);
         if (mtp_pipe) {
             SPC_INF("%s", "sequential MTP: next guess step queued before its token is drawn (LLAMA_MTP_PIPELINE)\n");
         }
@@ -6364,6 +6372,19 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
                         llama_mtp_device_feedback_set_src_row(ctx_dft, step0_src_row);
                     }
                     ret = device_feedback ? llama_mtp_device_feedback_decode(ctx_dft, batch, i > 0) : llama_decode(ctx_dft, batch);
+                    if (ret == -4 && same_position_draft && device_feedback) {
+                        // [GEMMA4-FB] the context refused the on-device step. Step 0 still carries the host row, so the plain
+                        // decode gives the old path's result; a later step has no host row, so the round ends with the
+                        // tokens it has. Later rounds use the host path.
+                        SPC_WRN("[GEMMA4-FB] device feedback refused step %d; falling back to the host path\n", i);
+                        device_feedback = false;
+                        if (i == 0) {
+                            ret = llama_decode(ctx_dft, batch);
+                        } else {
+                            ret = 0;
+                            break;
+                        }
+                    }
                     if (ret == -4 && i == 0 && step0_src_row >= 0) {
                         ensure_host_carry(step0_seq_id);
                         std::memcpy(batch.embd, pending_h[step0_seq_id].data(), row_bytes);
@@ -6575,7 +6596,9 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
                     // note: with shared memory (e.g. Gemma4 assistants) we use the same position for all draft tokens
                     // ref: https://github.com/huggingface/transformers/blob/effde20942e3f82a1b97449f60b3a48c5ff96145/docs/source/en/model_doc/gemma4_assistant.md?plain=1#L36-L37
                     common_batch_add(batch, id, dp.pos0, { seq_id }, true);
-                    std::memcpy(batch.embd + (size_t) (batch.n_tokens - 1) * n_embd, h_row, row_bytes);
+                    if (!device_feedback) {
+                        std::memcpy(batch.embd + (size_t) (batch.n_tokens - 1) * n_embd, h_row, row_bytes);
+                    }
                 } else {
                     // is_mem_shared models with a real trained NextN head (qwen35, qwen4exp, ...)
                     // still draft at incrementing positions, same as the non-shared-memory path

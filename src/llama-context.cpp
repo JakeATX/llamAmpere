@@ -8518,11 +8518,43 @@ static bool llama_q4s_pipestop_enabled() {
     return on;
 }
 
+// LLAMA_GEMMA4_DEVICE_FEEDBACK=1 (default off, exactly "1"): the Gemma 4 assistant keeps its own hidden state on the card
+// between the draft steps of one round. The test-only LLAMA_GEMMA4_DEVICE_FEEDBACK_CPU=1 also admits a CPU backend.
+static bool llama_gemma4_device_feedback_env() {
+    const char * v = getenv("LLAMA_GEMMA4_DEVICE_FEEDBACK");
+    return v && strcmp(v, "1") == 0;
+}
+
 bool llama_context::mtp_device_feedback_init() {
     const char * value = getenv("LLAMA_MTP_DEVICE_FEEDBACK");
-    const bool enabled = (value && strcmp(value, "1") == 0) ||
-                         (llama_q4s_pipestop_enabled() && (!value || strcmp(value, "0") != 0));
-    if (!enabled || (model.arch != LLM_ARCH_QWEN4EXP && model.arch != LLM_ARCH_QWEN35) ||
+    const bool gemma_assistant = model.arch == LLM_ARCH_GEMMA4_ASSISTANT;
+    const bool enabled = gemma_assistant ? llama_gemma4_device_feedback_env()
+                                         : ((value && strcmp(value, "1") == 0) ||
+                                            (llama_q4s_pipestop_enabled() && (!value || strcmp(value, "0") != 0)));
+    if (!enabled) {
+        return false;
+    }
+    if (gemma_assistant) {
+        // one user, one card: every layer, the output and the target all sit on one GPU; a CPU-side drafter keeps the host path
+        bool one_dev = model.n_devices() <= 1 && model.dev_output() != nullptr;
+        for (uint32_t il = 0; one_dev && il < model.hparams.n_layer_all; ++il) {
+            one_dev = model.dev_layer((int) il) == model.dev_output();
+        }
+        const llama_model * model_other = cparams.ctx_other ? llama_get_model(cparams.ctx_other) : nullptr;
+        const char * cpu_ok = getenv("LLAMA_GEMMA4_DEVICE_FEEDBACK_CPU");
+        const bool gpu = one_dev && (ggml_backend_dev_type(model.dev_output()) == GGML_BACKEND_DEVICE_TYPE_GPU ||
+                (cpu_ok && strcmp(cpu_ok, "1") == 0));
+        if (!gpu || !model_other || model_other->n_devices() > 1 || model_other->split_mode() == LLAMA_SPLIT_MODE_TENSOR ||
+                model.no_alloc() || model.hparams.n_embd_nextn() == 0 ||
+                (int64_t) model.hparams.n_embd_nextn() != (int64_t) model.hparams.n_embd_inp() ||
+                cparams.ctx_type != LLAMA_CONTEXT_TYPE_MTP || cparams.n_seq_max != 1 ||
+                cparams.training || cparams.embeddings || !cparams.embeddings_nextn ||
+                !cparams.embeddings_nextn_masked || cparams.mtp_chain ||
+                cparams.pooling_type != LLAMA_POOLING_TYPE_NONE ||
+                model.split_mode() == LLAMA_SPLIT_MODE_TENSOR) {
+            return false;
+        }
+    } else if ((model.arch != LLM_ARCH_QWEN4EXP && model.arch != LLM_ARCH_QWEN35) ||
             model.no_alloc() || model.hparams.n_layer_nextn != 1 || model.hparams.n_embd_nextn() == 0 ||
             cparams.ctx_type != LLAMA_CONTEXT_TYPE_MTP || cparams.n_seq_max != 1 ||
             cparams.training || cparams.embeddings || !cparams.embeddings_nextn ||
@@ -8564,6 +8596,9 @@ bool llama_context::mtp_device_feedback_init() {
         : nullptr;
     LLAMA_LOG_INFO("%s: sequential MTP hidden feedback = %.3f MiB (stream_upload=%d)\n", __func__,
             ggml_backend_buffer_get_size(stage.buf.get()) / 1048576.0, stage.upload_small ? 1 : 0);
+    if (gemma_assistant) {
+        LLAMA_LOG_INFO("%s: [GEMMA4-FB] ENGAGED: assistant hidden state stays on the card between draft steps (LLAMA_GEMMA4_DEVICE_FEEDBACK=1)\n", __func__);
+    }
     return true;
 }
 
@@ -8618,11 +8653,14 @@ int llama_context::mtp_device_feedback_decode(llama_batch batch, bool use_previo
     auto & stage = mtp_feedback;
     const int32_t req_src_row = (!use_previous) ? stage.next_src_row : -1;
     stage.next_src_row = -1;
+    // Gemma 4 assistant: every draft step of a round sits at the same position, so the previous row is the one captured at
+    // that position (the stage is only valid within one round: any other decode on this context clears it)
+    const bool same_pos = model.arch == LLM_ARCH_GEMMA4_ASSISTANT;
     if (!stage.rows || stage.active || mtp_hidden_source || cparams.mtp_chain || cparams.embeddings ||
-            !cparams.embeddings_nextn || !cparams.embeddings_nextn_masked ||
+            !cparams.embeddings_nextn || !cparams.embeddings_nextn_masked || (same_pos && req_src_row >= 0) ||
             batch.n_tokens != 1 || !batch.token || (!batch.embd && req_src_row < 0) || !batch.pos || !batch.logits || !batch.logits[0] ||
             !batch.n_seq_id || batch.n_seq_id[0] != 1 || !batch.seq_id || !batch.seq_id[0] || batch.seq_id[0][0] != 0 ||
-            (use_previous && (!stage.valid || batch.pos[0] <= 0 || stage.pos != batch.pos[0] - 1))) {
+            (use_previous && (!stage.valid || batch.pos[0] < (same_pos ? 0 : 1) || stage.pos != (same_pos ? batch.pos[0] : batch.pos[0] - 1)))) {
         return -4;
     }
     if (req_src_row >= 0) {
@@ -8662,7 +8700,7 @@ int llama_context::mtp_device_feedback_decode_ext(const llama_batch_ext & batch)
     stage.next_src_row = -1;
     const size_t n_tok = batch.tokens.size();
     const size_t max_tok = std::min<size_t>(16, (size_t) cparams.n_ubatch);
-    if (!stage.rows || stage.active || mtp_hidden_source || cparams.mtp_chain || cparams.embeddings ||
+    if (!stage.rows || stage.active || model.arch == LLM_ARCH_GEMMA4_ASSISTANT || mtp_hidden_source || cparams.mtp_chain || cparams.embeddings ||
             !cparams.embeddings_nextn || !cparams.embeddings_nextn_masked ||
             n_tok < 1 || n_tok > max_tok ||
             !cparams.ctx_state_src || !cparams.ctx_state_src->get_h_nextn_dev() ||
