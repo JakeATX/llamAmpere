@@ -1762,9 +1762,11 @@ public:
         uint32_t              n_layers          = 0;
         uint32_t              total_records     = 0;
         uint32_t              mapped_groups     = 0;
+        uint32_t              boot_groups       = 0;
         uint32_t              stage             = LLAMA_KV_TIER_STAGE1_FULL_VRAM;
-        int64_t               baseline_free     = -1;
-        int64_t               total_vram        = 0;
+        int64_t               baseline_free       = -1;
+        int64_t               synced_hard_reserve = 0;
+        int64_t               total_vram          = 0;
         int64_t               hot_ceiling_cells    = 0;
         bool                  has_hot_ceiling      = false;
         bool                  hot_ceiling_explicit = true;  // GH #233: false for auto/default soft ceiling (relaxes on host veto)
@@ -1856,11 +1858,12 @@ public:
     // Returns false if restoring Stage 1 boot mapping failed (surviving mapped prefix is still accurately tracked).
     bool reset(uint32_t initial_groups = 0, ggml_backend * fallback_be = nullptr);
 
-    // Test hook: configure per-entry ceiling/floor and optional host RAM override (INT64_MIN = live probe).
+    // Test hook: configure per-entry ceiling/floor and optional host/VRAM overrides (INT64_MIN = live probe).
     void set_test_overrides(int64_t ceiling_cells, int64_t floor_cells, int64_t host_avail_override = INT64_MIN,
-            bool ceiling_explicit = true);
+            bool ceiling_explicit = true, int64_t free_vram_override = INT64_MIN);
 
 private:
     std::vector<entry> entries;
     int64_t            host_avail_override_ = INT64_MIN;
+    int64_t            free_vram_override_  = INT64_MIN;
 };
