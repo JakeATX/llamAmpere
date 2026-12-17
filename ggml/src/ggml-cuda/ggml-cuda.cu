@@ -96,6 +96,7 @@
 #include "ggml-cuda/qwen4-gate-mul.cuh"
 #include "ggml-cuda/qwen4-mtp-comb.cuh"
 #include "ggml-cuda/dflash2-conv.cuh"
+#include "ggml-cuda/m5-moe.cuh"
 #include "ggml-cuda/mean.cuh"
 #include "ggml-cuda/tsembd.cuh"
 #include "ggml-cuda/topk-moe.cuh"
@@ -6588,6 +6589,9 @@ static bool ggml_cuda_compute_forward(ggml_backend_cuda_context & ctx, struct gg
             break;
         case GGML_OP_DFLASH2_CONV:
             ggml_cuda_dflash2_conv(ctx, dst);
+            break;
+        case GGML_OP_M5_MOE:
+            ggml_cuda_m5_moe(ctx, dst);
             break;
         case GGML_OP_LSA_PREFETCH:
             ggml_cuda_lsa_prefetch(ctx, dst); // no-op unless the body has record-page slots
@@ -27313,6 +27317,8 @@ static bool ggml_backend_cuda_device_supports_op(ggml_backend_dev_t dev, const g
             return ggml_cuda_qwen4_mtp_comb_supported(op);
         case GGML_OP_DFLASH2_CONV:
             return ggml_cuda_dflash2_conv_supported(op);
+        case GGML_OP_M5_MOE:
+            return ggml_cuda_m5_moe_supported(op, ggml_cuda_info().devices[dev_ctx->device].cc);
         case GGML_OP_LSA_PREFETCH:
             return true;
         case GGML_OP_MOE_OG_SLOTS:
