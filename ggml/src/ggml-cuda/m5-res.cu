@@ -208,7 +208,7 @@ static void m5_res_launch(ggml_backend_cuda_context & ctx, const ggml_tensor * d
     if (dev >= 0 && dev < GGML_CUDA_MAX_DEVICES) {
         const uint64_t prev = g_m5_res_launches[dev].fetch_add(1, std::memory_order_relaxed);
         if (prev == 0) {
-            fprintf(stderr, "[M5-RES] fused residual write+read CUDA engaged on device %d: launch accepted "
+            fprintf(stderr, "[M5-RES] ENGAGED fused residual write+read on CUDA device %d: launch accepted "
                             "(n_embd=%d tokens=%lld reads=%d write=%d block=%d arithmetic=%s; "
                             "GGML_CUDA_M5_RES_FMA=1 selects fused multiply-add rounding, off by default)\n",
                     dev, (int) S->ne[0], (long long) T, n_read, has_up, NT, fma ? "fma" : "sequential");

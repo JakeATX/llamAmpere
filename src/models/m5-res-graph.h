@@ -4,7 +4,7 @@
 //
 // Off by default: llama_m5_res_fused_enabled() is true only when LLAMA_M5_RES_FUSED is set to a non-zero value (unset or 0 =
 // the plain-op graph exactly as written from the reference, refs/pr/35028 src/models/nemochonk.cpp lines 212-256). The
-// ENGAGED line is printed by the CUDA backend after its first accepted launch ("[M5-RES] fused residual ... engaged").
+// ENGAGED line is printed by the CUDA backend after its first accepted launch ("[M5-RES] ENGAGED fused residual ...").
 //
 // Usage in build_trunk (fused branch):
 //   llama_m5_res_fused res(ctx0, x /* [n_embd, n_tokens] f32 */, hparams.f_norm_rms_eps);

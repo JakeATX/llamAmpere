@@ -25,6 +25,7 @@
 #include "ggml-inksj.h"
 #include "ggml-inksjd128.h"
 #include "ggml-ai4-decode.h"
+#include "ggml-ai8h.h"
 #include "nmse-masked-inf.h"
 #include "../ggml/src/ggml-impl.h"
 #include "../ggml/src/ggml-ai4.h"
@@ -31572,6 +31573,107 @@ struct test_qwen4_mtp_comb : public test_case {
     }
 };
 
+// [M5-RES] AI8H weights from random slabs through the real quantizer (the CPU backend dequantizes them for the reference)
+static void init_tensor_ai8h_random(ggml_tensor * t) {
+    GGML_ASSERT(t->type == GGML_TYPE_AI8H && ggml_is_contiguous(t) && t->ne[0] % 128 == 0 && t->ne[1] % 16 == 0);
+    const int64_t K = t->ne[0], M = t->ne[1];
+    const size_t  sb = ggml_ai8h_slab_nbytes(K);
+    GGML_ASSERT(sb * (size_t) (M / 16) == ggml_nbytes(t));
+    std::mt19937 rng(4242 + (unsigned) M);
+    std::normal_distribution<float> nd(0.0f, 0.1f);
+    std::vector<uint8_t> buf(ggml_nbytes(t));
+    std::vector<float> slab((size_t) 16 * K);
+    for (int64_t g = 0; g < M / 16; ++g) {
+        for (float & v : slab) { v = nd(rng); }
+        GGML_ASSERT(ggml_ai8h_quantize_slab(slab.data(), K, buf.data() + (size_t) g * sb, sb));
+    }
+    ggml_backend_tensor_set(t, buf.data(), 0, buf.size());
+}
+
+// [M5-RES] AI8H verify group: 2..8 AI8H matmuls (Nano linear-attention q/k/v/gate, sparse q/k/v) that read ONE activation tensor of N
+// tokens, vs the same matmuls reading N separate bitwise copies of it (never grouped). Must be BIT-IDENTICAL on the same backend and
+// within tolerance of the CPU reference. With GGML_CUDA_M5_AI8H_VGROUP=1 the grouped side must have fired ("m5_ai8h_vgroup" counter).
+struct test_m5_ai8h_vgroup : public test_case {
+    const int64_t N;
+    const int64_t K;
+    const std::vector<int64_t> Ms;
+
+    std::vector<ggml_tensor *> t_grp, t_sep;
+
+    std::string op_desc(ggml_tensor *) override { return "M5_AI8H_VGROUP"; }
+    std::string vars() override {
+        std::string s = VARS_TO_STR2(N, K) + ",Ms=";
+        for (size_t i = 0; i < Ms.size(); ++i) { s += (i ? "/" : "") + std::to_string(Ms[i]); }
+        return s;
+    }
+    bool run_whole_graph() override { return true; }
+    double max_nmse_err() override { return 5e-3; }
+    size_t max_tensors() override { return 128; }
+
+    static bool env_on(const char * name) {
+        const char * e = getenv(name);
+        return e != nullptr && atoi(e) != 0;
+    }
+    const char * required_fusion() override {
+        const char * mt = getenv("GGML_CUDA_AI8H_A16_DENSE_MAXT");
+        const bool dense = mt != nullptr && atoi(mt) >= N;
+        return env_on("GGML_CUDA_M5_AI8H_VGROUP") && !dense && !env_on("GGML_CUDA_DISABLE_FUSION") ? "m5_ai8h_vgroup" : nullptr;
+    }
+
+    test_m5_ai8h_vgroup(int64_t N, int64_t K, std::vector<int64_t> Ms) : N(N), K(K), Ms(std::move(Ms)) {}
+
+    void initialize_tensors(ggml_context * ctx) override {
+        for (ggml_tensor * t = ggml_get_first_tensor(ctx); t != nullptr; t = ggml_get_next_tensor(ctx, t)) {
+            if (t->type == GGML_TYPE_AI8H) {
+                init_tensor_ai8h_random(t);
+            } else if (t->op == GGML_OP_NONE) {
+                init_tensor_uniform(t, -1.0f, 1.0f);
+            }
+        }
+    }
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        ggml_tensor * x = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, K, N);
+        ggml_set_name(x, "x");
+        std::vector<ggml_tensor *> w;
+        for (size_t i = 0; i < Ms.size(); ++i) {
+            w.push_back(ggml_new_tensor_2d(ctx, GGML_TYPE_AI8H, K, Ms[i]));
+            ggml_set_name(w.back(), ("w" + std::to_string(i)).c_str());
+        }
+        // grouped side: consecutive matmuls on the one tensor x
+        for (size_t i = 0; i < Ms.size(); ++i) {
+            t_grp.push_back(ggml_mul_mat(ctx, w[i], x));
+        }
+        // separate side: each matmul reads its own exact copy (scale by 1.0f), so the pointers differ and nothing is grouped
+        for (size_t i = 0; i < Ms.size(); ++i) {
+            t_sep.push_back(ggml_mul_mat(ctx, w[i], ggml_scale(ctx, x, 1.0f)));
+        }
+        ggml_tensor * out = nullptr;
+        for (size_t i = 0; i < Ms.size(); ++i) {
+            ggml_set_output(t_grp[i]);
+            ggml_set_output(t_sep[i]);
+            for (ggml_tensor * t : { t_grp[i], t_sep[i] }) {
+                ggml_tensor * f = ggml_reshape_1d(ctx, t, ggml_nelements(t));
+                out = out ? ggml_concat(ctx, out, f, 0) : f;
+            }
+        }
+        return out;
+    }
+
+    bool verify_backend_result(ggml_backend_t backend) override {
+        GGML_UNUSED(backend);
+        for (size_t i = 0; i < Ms.size(); ++i) {
+            const std::vector<float> a = tensor_to_float(t_grp[i]);
+            const std::vector<float> b = tensor_to_float(t_sep[i]);
+            if (a.size() != b.size() || memcmp(a.data(), b.data(), a.size() * sizeof(float)) != 0) {
+                printf("[M5_AI8H_VGROUP] member %zu (M=%lld): grouped output is not bit-identical to the separate launch ", i, (long long) Ms[i]);
+                return false;
+            }
+        }
+        return true;
+    }
+};
+
 // [M5-RES] GGML_OP_M5_RES (Mistral 5 Nano three-stream residual): write of one sublayer + up to two reads with RMS norm, vs the
 // unfused graph written from the reference (mul_mat on the stream-innermost [3, n_embd*T] layout, add, mul_mat read, rms_norm, mul).
 // layout 0: contiguous [E,3,T]; 1: the reference's stream-innermost tensor seen through a permuted view (nb = {12, 4, 12E});
@@ -45812,6 +45914,15 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     test_cases.emplace_back(new test_m5_res(3072, 5, true, 2, 0, false, true, 1));  // NaN in the middle token only
     test_cases.emplace_back(new test_m5_res(3072, 70, true, 2, 2, true, true, 1));
     test_cases.emplace_back(new test_m5_res(3072, 4, true, 2, 0, false, false, 2)); // inf x zero coefficient = NaN, like the unfused chain
+
+    // [M5-RES] AI8H verify group (off unless GGML_CUDA_M5_AI8H_VGROUP=1; the bit-identity and CPU checks run either way): Nano linear-attention
+    // q / k / v / gate (K 3072: 3072, 9216, 4608, 1536), sparse-attention q / k / v (4096, 256, 256), widths 2..8
+    for (int64_t nt = 2; nt <= 8; ++nt) {
+        test_cases.emplace_back(new test_m5_ai8h_vgroup(nt, 3072, { 3072, 9216, 4608, 1536 }));
+    }
+    test_cases.emplace_back(new test_m5_ai8h_vgroup(4, 3072, { 4096, 256, 256 }));
+    test_cases.emplace_back(new test_m5_ai8h_vgroup(3, 768, { 3072, 4096 }));
+    test_cases.emplace_back(new test_m5_ai8h_vgroup(8, 12288, { 3072, 3072 }));
 
     // [QWEN4-DAY0] Upstream w_down_inject sliced via view_2d in dsv4_hc_down + dsv4_hc_up
     for (ggml_type wt : { GGML_TYPE_BF16, GGML_TYPE_Q8_0 }) {
