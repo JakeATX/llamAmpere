@@ -3,7 +3,8 @@
 //           (no files): bounded queue, ordering, completion hand-back, read priority, shutdown drain / drop, failure;
 //   part 2: the same layer over the real disk tier in a temp directory: atomic rename (no half-written entry is
 //           ever indexed or readable), eviction races with the same key, the scan-before-commit race, limit and
-//           cache-ram accounting, queue-full fallback, pending-write wait.
+//           cache-ram accounting, queue-full fallback, pending-write wait;
+//   part 3 (T20-SAVEQ): a full queue does not block the main loop: soft cap, slow writer, stress.
 
 #include "server-prompt-cache-disk.h"
 #include "server-prompt-cache-async.h"
@@ -15,6 +16,7 @@
 
 #include <atomic>
 #include <chrono>
+#include <cinttypes>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -311,6 +313,73 @@ static void test_writer_single_job() {
     CHECK(!w.submit(fake_payload{3}, fake_meta{3}, 50));     // not empty: 950 > 100
     g.release();
     w.drain();
+}
+
+// T20-SAVEQ: the soft cap and the pull of not-yet-started jobs (fake store)
+static void test_writer_soft_cap() {
+    gate g;
+    pc_async::spill_writer<fake_payload, fake_meta> w([&](fake_payload & p, const fake_meta &, decltype(w) &) {
+        if (p.id == 1) {
+            g.wait();
+        }
+        return true;
+    }, /*cap*/ 100, 0.0, /*single_max*/ 80);
+    w.set_soft_overshoot(true);
+    uint64_t pend = 0;
+    bool over = true;
+    CHECK(w.submit(fake_payload{1}, fake_meta{1}, 60, nullptr, &pend, &over));  // empty queue
+    CHECK(pend == 60 && !over);
+    CHECK(!w.submit(fake_payload{9}, fake_meta{9}, 90)); // below the cap of 100, but above single_max = 80: not taken over it
+    CHECK(w.submit(fake_payload{2}, fake_meta{2}, 60, nullptr, &pend, &over));  // 120 > 100 but the queue (60) is below its cap: over by one job
+    CHECK(over && pend == 120);                          // the count is taken under the queue's lock
+    CHECK(w.pending_bytes() == 120);
+    CHECK(!w.submit(fake_payload{3}, fake_meta{3}, 1)); // 120 >= cap: now full
+    CHECK(w.n_rejected_full() == 2);
+    g.release();
+    w.drain();
+
+    // a job above min(single_max, cap) never goes over the cap through the soft rule
+    gate g2;
+    pc_async::spill_writer<fake_payload, fake_meta> w2([&](fake_payload & p, const fake_meta &, decltype(w2) &) {
+        if (p.id == 1) {
+            g2.wait();
+        }
+        return true;
+    }, /*cap*/ 100, 0.0, /*single_max*/ 1000);
+    w2.set_soft_overshoot(true);
+    CHECK(w2.submit(fake_payload{1}, fake_meta{1}, 10));
+    CHECK(!w2.submit(fake_payload{2}, fake_meta{2}, 150)); // 150 > cap: not taken by the soft rule
+    CHECK(w2.submit(fake_payload{3}, fake_meta{3}, 95));   // 105 > 100, 95 <= cap: taken
+    g2.release();
+    w2.drain();
+
+    // an empty queue takes one job of more than twice the cap (single_max), then nothing more: the bound is max(single_max, cap + min(cap, single_max))
+    gate g5;
+    pc_async::spill_writer<fake_payload, fake_meta> w5([&](fake_payload & p, const fake_meta &, decltype(w5) &) {
+        if (p.id == 1) {
+            g5.wait();
+        }
+        return true;
+    }, /*cap*/ 100, 0.0, /*single_max*/ 1000);
+    w5.set_soft_overshoot(true);
+    CHECK(w5.submit(fake_payload{1}, fake_meta{1}, 450));   // empty queue, 4.5 x the cap
+    CHECK(w5.pending_bytes() == 450);
+    CHECK(!w5.submit(fake_payload{2}, fake_meta{2}, 1)); // at or above the cap: nothing more
+    g5.release();
+    w5.drain();
+
+    // soft cap off (the default): the strict rule, no overshoot
+    gate g3;
+    pc_async::spill_writer<fake_payload, fake_meta> w3([&](fake_payload & p, const fake_meta &, decltype(w3) &) {
+        if (p.id == 1) {
+            g3.wait();
+        }
+        return true;
+    }, 100, 0.0, 80);
+    CHECK(w3.submit(fake_payload{1}, fake_meta{1}, 60));
+    CHECK(!w3.submit(fake_payload{2}, fake_meta{2}, 60));
+    g3.release();
+    w3.drain();
 }
 
 // n4: time skipped by an expedited wait is not paid back by the next job
@@ -941,6 +1010,193 @@ static void test_sync_path_unchanged(const std::string & root) {
     CHECK(!s3.empty() && s3 == s4);
 }
 
+//
+// T20-SAVEQ: a full queue must not block the main loop (LLAMA_CACHE_DISK_ASYNC_FULL)
+//
+
+// one slow-writer scenario, run with the older rule and the new one: the writer is held, so the queue stays full
+struct fullq_result {
+    int64_t  us_second = 0;       // main-loop time of the save that meets the full queue
+    uint64_t n_sync = 0, n_over = 0;
+    bool     second_stored = false;
+    bool     restored_ok = false; // every stored entry reads back byte for byte
+    size_t   n_entries = 0;
+};
+
+static fullq_result run_fullq(const std::string & dir, bool noblock) {
+    fullq_result res;
+    server_prompt_disk_tier t;
+    open_tier(t, dir, 0);
+    auto c = cfg_default();
+    c.queue_bytes = 3 * MiB;
+    c.single_max  = 8 * MiB;
+    c.noblock     = noblock;
+    server_prompt_disk_async a(t, c);
+    gate g;
+    std::atomic<bool> started{false};
+    a.before_write = [&](const server_prompt_disk_tier::write_plan &) { started = true; g.wait(); }; // the slow disk: the first write never ends
+    a.before_sync_write = [] { std::this_thread::sleep_for(300ms); };                                     // the same slow disk for a write on the main loop
+
+    const entry_data e1 = make_entry(60, 100, 2 * MiB);
+    const entry_data e2 = make_entry(61, 100, 2 * MiB);
+    CHECK(spill(a, e1));
+    CHECK(wait_for([&]() { return started.load(); }));
+    const int64_t t0 = ggml_time_us();
+    res.second_stored = spill(a, e2); // 2 + 2 > 3 MiB: the queue is full
+    res.us_second = ggml_time_us() - t0;
+    res.n_sync = a.n_spill_sync_fallback;
+    res.n_over = a.n_spill_overshoot;
+    g.release();
+    a.drain();
+    res.n_entries = t.entries.size();
+    res.restored_ok = true;
+    for (const auto * e : { &e1, &e2 }) {
+        auto it = find_entry(t, e->tokens);
+        server_prompt_disk_record r;
+        res.restored_ok = res.restored_ok && it != t.entries.end() && t.read(it, r) && same(r, *e);
+    }
+    CHECK(t.inflight_bytes == 0 && t.doomed.empty());
+    CHECK(count_files(dir, ".tmp") == 0);
+    return res;
+}
+
+static void test_full_queue_noblock(const std::string & root) {
+    const fullq_result old_rule = run_fullq(root + "/fullq_old", false);
+    const fullq_result new_rule = run_fullq(root + "/fullq_new", true);
+    fprintf(stderr, "full queue, slow disk: older rule blocked the main loop %.1f ms (%" PRIu64 " sync write); new rule %.1f ms (%" PRIu64 " sync write, %" PRIu64 " saved over the cap)\n",
+            old_rule.us_second / 1000.0, old_rule.n_sync, new_rule.us_second / 1000.0, new_rule.n_sync, new_rule.n_over);
+    // the older rule writes on the main loop, so it waits for the (slow) disk; the new one queues over the cap
+    CHECK(old_rule.n_sync == 1 && old_rule.us_second >= 250000);
+    CHECK(new_rule.n_sync == 0 && new_rule.n_over == 1); // deterministic: no synchronous write, two jobs queued (the time above is informational)
+    // nothing lost either way, and the data is the same byte for byte
+    CHECK(old_rule.second_stored && new_rule.second_stored);
+    CHECK(old_rule.restored_ok && new_rule.restored_ok && old_rule.n_entries == 2 && new_rule.n_entries == 2);
+}
+
+// the RAM bound holds: one entry over the cap, the next one is not taken (written synchronously, the last resort)
+static void test_full_queue_bound(const std::string & root) {
+    const std::string dir = root + "/fullb";
+    server_prompt_disk_tier t;
+    open_tier(t, dir, 0);
+    auto c = cfg_default();
+    c.queue_bytes = 3 * MiB;
+    c.single_max  = 8 * MiB;
+    c.noblock     = true;
+    server_prompt_disk_async a(t, c);
+    gate g;
+    std::atomic<bool> started{false};
+    a.before_write = [&](const server_prompt_disk_tier::write_plan &) { started = true; g.wait(); };
+    const entry_data e1 = make_entry(62, 100, 2 * MiB), e2 = make_entry(63, 100, 2 * MiB), e3 = make_entry(64, 100, 2 * MiB);
+    CHECK(spill(a, e1));
+    CHECK(wait_for([&]() { return started.load(); }));
+    CHECK(spill(a, e2));                              // 2 < 3 MiB: over the cap by one entry
+    CHECK(a.n_spill_overshoot == 1);
+    CHECK(a.pending_spill_bytes() > 4 * MiB && a.pending_spill_bytes() < 3 * MiB + 2 * MiB + 100000); // < cap + one entry
+    CHECK(spill(a, e3));                              // queue at 4 MiB >= cap: full, last resort
+    CHECK(a.n_spill_sync_fallback == 1 && a.n_spill_overshoot == 1);
+    CHECK(a.pending_spill_bytes() < 3 * MiB + 2 * MiB + 100000);
+    g.release();
+    a.drain();
+    for (const auto * e : { &e1, &e2, &e3 }) {
+        auto it = find_entry(t, e->tokens);
+        server_prompt_disk_record r;
+        CHECK(it != t.entries.end() && t.read(it, r) && same(r, *e));
+    }
+    CHECK(count_files(dir, ".tmp") == 0 && count_files(dir, ".bin") == t.entries.size());
+    CHECK(t.inflight_bytes == 0 && t.doomed.empty());
+    CHECK(a.summary().find("1 queued over the cap") != std::string::npos);
+}
+
+// a producer on the main thread against the real writer thread (ThreadSanitizer target): every save is either on disk
+// byte for byte or covered by a longer one on disk (none is left out)
+static void test_full_queue_stress(const std::string & root) {
+    const std::string dir = root + "/fullstress";
+    server_prompt_disk_tier t;
+    open_tier(t, dir, 0);
+    auto c = cfg_default();
+    c.queue_bytes = 3 * MiB;
+    c.single_max  = 4 * MiB;
+    c.bytes_per_s = 6.0 * MiB; // slow enough that the queue is full most of the time
+    c.noblock     = true;
+    server_prompt_disk_async a(t, c);
+    // the first write is held until the producer has forced one synchronous fallback (queue full for certain), then the writer runs freely
+    gate g;
+    std::atomic<bool> first{true};
+    a.before_write = [&](const server_prompt_disk_tier::write_plan &) { if (first.exchange(false)) { g.wait(); } };
+    std::vector<entry_data> sent;
+    std::vector<bool> stored_ok;
+    for (int round = 0; round < 6; ++round) {
+        for (int conv = 0; conv < 5; ++conv) {
+            entry_data e = make_entry(400 + conv, 100 + 40 * round, 600 * 1024 + 100000 * conv);
+            e.tokens.resize(100 + 40 * round);
+            for (size_t i = 0; i < e.tokens.size(); ++i) { e.tokens[i] = (llama_token) (conv * 100000 + i); } // a conversation grows by appending
+            sent.push_back(e);
+            stored_ok.push_back(spill(a, e));
+            if (a.n_spill_sync_fallback >= 1) { g.release(); }
+        }
+    }
+    g.release(); // (already released once a fallback was forced; a no-op then)
+    a.drain();
+    if (t.unlink_wait) { t.unlink_wait(); } // replaced files go on the delete thread
+    CHECK(a.pending_spill_bytes() == 0 && t.inflight_bytes == 0 && t.doomed.empty());
+    CHECK(count_files(dir, ".tmp") == 0 && count_files(dir, ".bin") == t.entries.size());
+    size_t n_lost = 0;
+    for (size_t i = 0; i < sent.size(); ++i) {
+        const auto & e = sent[i];
+        // on disk exactly, or a prefix of an entry on disk (the longer save of the conversation)
+        bool covered = false;
+        for (auto & de : t.entries) {
+            if (de.tokens.size() >= e.tokens.size() && std::equal(e.tokens.begin(), e.tokens.end(), de.tokens.begin())) {
+                covered = true;
+            }
+        }
+        if (!covered) {
+            n_lost++;
+        }
+        CHECK(stored_ok[i]);
+    }
+    CHECK(n_lost == 0); // no save is left out
+    // bytes: every entry that is on disk reads back exactly the longest save of its conversation
+    for (int conv = 0; conv < 5; ++conv) {
+        for (size_t i = sent.size(); i-- > 0;) {
+            if (sent[i].tokens.empty() || sent[i].tokens[0] != (llama_token) (conv * 100000)) { continue; }
+            auto it = find_entry(t, sent[i].tokens);
+            if (it != t.entries.end()) {
+                server_prompt_disk_record r;
+                CHECK(t.read(it, r) && same(r, sent[i]));
+                break;
+            }
+        }
+    }
+    CHECK(a.n_spill_sync_fallback >= 1 && a.n_spill_overshoot >= 1); // the queue really was full (the held first write)
+    fprintf(stderr, "stress: %s\n", a.summary().c_str());
+}
+
+static void test_full_queue_env() {
+    common_set_env("LLAMA_CACHE_DISK_ASYNC_FULL", ""); // the caller's environment must not decide the default
+    common_set_env("LLAMA_CACHE_DISK_ASYNC", "1");
+    server_prompt_disk_async::config c;
+    CHECK(server_prompt_disk_async::config_from_env(c) && c.noblock);
+    common_set_env("LLAMA_CACHE_DISK_ASYNC_FULL", "off");
+    server_prompt_disk_async::config c0;
+    CHECK(server_prompt_disk_async::config_from_env(c0) && !c0.noblock);
+    common_set_env("LLAMA_CACHE_DISK_ASYNC_FULL", "0");
+    server_prompt_disk_async::config c1;
+    CHECK(server_prompt_disk_async::config_from_env(c1) && !c1.noblock);
+    common_set_env("LLAMA_CACHE_DISK_ASYNC_FULL", "soft");
+    server_prompt_disk_async::config c3;
+    CHECK(server_prompt_disk_async::config_from_env(c3) && c3.noblock);
+    common_set_env("LLAMA_CACHE_DISK_ASYNC_FULL", "garbage");
+    server_prompt_disk_async::config c4;
+    CHECK(server_prompt_disk_async::config_from_env(c4) && c4.noblock);
+    // the async layer itself off: the new value changes nothing
+    common_set_env("LLAMA_CACHE_DISK_ASYNC", "");
+    common_set_env("LLAMA_CACHE_DISK_ASYNC_FULL", "soft");
+    server_prompt_disk_async::config c5;
+    CHECK(!server_prompt_disk_async::config_from_env(c5) && !c5.noblock);
+    common_set_env("LLAMA_CACHE_DISK_ASYNC_FULL", "");
+}
+
 static void test_config_from_env() {
     server_prompt_disk_async::config c;
     common_set_env("LLAMA_CACHE_DISK_ASYNC", "");
@@ -981,6 +1237,7 @@ int main() {
     test_writer_strict_cap();
     test_writer_single_job();
     test_rate_forgive();
+    test_writer_soft_cap();
 
     test_sync_path_unchanged(root);
     test_atomic_rename(root);
@@ -997,6 +1254,10 @@ int main() {
     test_single_entry_above_cap(root);
     test_settle_expedited(root);
     test_shutdown(root);
+    test_full_queue_noblock(root);
+    test_full_queue_bound(root);
+    test_full_queue_stress(root);
+    test_full_queue_env();
     test_config_from_env();
 
     std::error_code ec;

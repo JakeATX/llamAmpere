@@ -129,15 +129,22 @@ public:
 
     // true: queued (the payload was moved from). false: queue full, stopped, or not started; payload untouched.
     // An empty queue always accepts one job, so an entry larger than the cap still goes through the thread.
-    bool submit(Payload && payload, Meta meta, uint64_t bytes, uint64_t * id_out = nullptr) {
+    // pending_out: the pending bytes right after this job was admitted (incl. it), read under the queue's lock;
+    // overshoot_out: true when the soft cap took it over the cap.
+    bool submit(Payload && payload, Meta meta, uint64_t bytes, uint64_t * id_out = nullptr, uint64_t * pending_out = nullptr,
+                bool * overshoot_out = nullptr) {
         std::lock_guard<std::mutex> lock(mu);
         if (stopping) {
             return false;
         }
-        const bool over_cap = pending_bytes_locked() + bytes > cap_bytes;
-        if (over_cap && (!jobs.empty() || bytes > single_max)) {
+        const uint64_t pending = pending_bytes_locked();
+        bool overshoot = false;
+        if (!accepts_locked(pending, !jobs.empty(), bytes, &overshoot)) {
             n_rejected++;
             return false;
+        }
+        if (overshoot_out) {
+            *overshoot_out = overshoot;
         }
         if (!thread.joinable()) {
             thread = std::thread([this]() { loop(); });
@@ -151,9 +158,18 @@ public:
             *id_out = j.id;
         }
         jobs.push_back(std::move(j));
+        if (pending_out) {
+            *pending_out = pending + bytes;
+        }
         cv_work.notify_one();
         return true;
     }
+
+    // Soft cap (install before the first submit; off = the strict rule above, exactly as before). On: a non-empty queue
+    // that is still below its cap accepts one more job that crosses it, if the job is at most min(single_max, cap) bytes. The
+    // queue then holds less than cap + min(single_max, cap) bytes, and a full queue is reached later: a save that would have waited for
+    // the writer goes in.
+    void set_soft_overshoot(bool on) { soft_overshoot = on; }
 
     // finished jobs since the last call (in completion order)
     void poll(std::vector<result> & out) {
@@ -286,6 +302,24 @@ private:
         return n;
     }
 
+    // the one admission rule: below the cap, or the first job of an empty queue (up to single_max), or (soft cap) one job
+    // that crosses the cap while the queue is still below it
+    bool accepts_locked(uint64_t pending, bool queue_not_empty, uint64_t bytes, bool * overshoot) const {
+        if (pending + bytes <= cap_bytes) {
+            return true;
+        }
+        if (!queue_not_empty && bytes <= single_max) {
+            return true;
+        }
+        if (soft_overshoot && queue_not_empty && pending < cap_bytes && bytes <= std::min(single_max, cap_bytes)) {
+            if (overshoot) {
+                *overshoot = true;
+            }
+            return true;
+        }
+        return false;
+    }
+
     bool is_pending_locked(uint64_t id) const {
         for (const auto & j : jobs) {
             if (j.id == id) {
@@ -361,6 +395,7 @@ private:
     std::thread             thread;
     uint64_t next_id    = 1;
     uint64_t n_rejected = 0;
+    bool     soft_overshoot = false;
     bool     running  = false;
     bool     stopping = false;
     bool     drop_all = false;

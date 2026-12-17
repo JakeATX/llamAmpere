@@ -1323,6 +1323,7 @@ server_prompt_disk_async::server_prompt_disk_async(server_prompt_disk_tier & t, 
     }, cfg.queue_bytes, cfg.bytes_per_s, cfg.single_max);
     // reads win the disk: the writer pauses between chunks while a synchronous restore runs
     writer->set_read_busy([this]() { return sync_reads.load() > 0; });
+    writer->set_soft_overshoot(cfg.noblock);
 
     unlinker = std::make_unique<pc_async::background_unlinker>([this](const std::string & f) {
         if (before_unlink) {
@@ -1351,6 +1352,14 @@ bool server_prompt_disk_async::config_from_env(config & c) {
     if ((e = getenv("LLAMA_CACHE_DISK_ASYNC_QUEUE_MIB")) && *e) {
         c.queue_bytes = (uint64_t) std::max(0LL, atoll(e)) << 20;
         c.queue_explicit = true;
+    }
+    c.noblock = true;
+    if ((e = getenv("LLAMA_CACHE_DISK_ASYNC_FULL")) && *e) {
+        if (strcmp(e, "0") == 0 || strcmp(e, "off") == 0) {
+            c.noblock = false;
+        } else if (strcmp(e, "1") != 0 && strcmp(e, "on") != 0 && strcmp(e, "soft") != 0) {
+            SRV_WRN("LLAMA_CACHE_DISK_ASYNC_FULL=%s is not off | soft, using soft\n", e);
+        }
     }
     return true;
 }
@@ -1429,7 +1438,17 @@ bool server_prompt_disk_async::spill(llama_tokens && tokens, int32_t loop_passes
 
     if (writer) {
         const uint64_t total = plan.total;
-        if (writer->submit(std::move(p), plan, total)) {
+        uint64_t pending_after = 0;
+        bool     overshoot = false;
+        if (writer->submit(std::move(p), plan, total, nullptr, &pending_after, &overshoot)) {
+            if (overshoot) {
+                n_spill_overshoot++;
+                if ((n_spill_overshoot & (n_spill_overshoot - 1)) == 0) { // 1st, 2nd, 4th ...
+                    SRV_INF("prompt cache disk tier: async spill NOBLOCK ENGAGED: the queue was below its cap and took this %.1f MiB entry over it "
+                            "(%.1f MiB pending after admission) instead of a synchronous write (%" PRIu64 " so far)\n",
+                            total / (1024.0 * 1024.0), pending_after / (1024.0 * 1024.0), n_spill_overshoot);
+                }
+            }
             log_blocked("queued", total);
             return true;
         }
@@ -1445,6 +1464,9 @@ bool server_prompt_disk_async::spill(llama_tokens && tokens, int32_t loop_passes
     }
 
     n_spill_sync_fallback++;
+    if (before_sync_write) {
+        before_sync_write();
+    }
     const int64_t t1 = ggml_time_us();
     const bool ok = server_prompt_disk_tier::write_file(plan, p.main, p.drft, p.checkpoints, p.spec, p.lora_scales);
     const bool res = tier.commit_write(plan, ok, ggml_time_us() - t1);
@@ -1478,5 +1500,6 @@ std::string server_prompt_disk_async::summary() const {
     return string_format("spill: %" PRIu64 " async (%.1f MiB, writer %.1f s), %" PRIu64 " sync fallback, %" PRIu64 " dup, %" PRIu64 " failed, main loop %.1f ms in spill(), "
                          "%" PRIu64 " waited for a pending write (%.1f ms)",
                          n_spill_async, bytes_spill_async / (1024.0 * 1024.0), us_spill_write / 1e6, n_spill_sync_fallback, n_spill_dup, n_spill_failed,
-                         us_spill_main / 1000.0, n_spill_waited, us_wait_pending / 1000.0);
+                         us_spill_main / 1000.0, n_spill_waited, us_wait_pending / 1000.0) +
+           (cfg.noblock ? string_format(", %" PRIu64 " queued over the cap", n_spill_overshoot) : std::string());
 }
