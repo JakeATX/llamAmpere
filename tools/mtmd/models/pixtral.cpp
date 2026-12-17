@@ -1,6 +1,11 @@
 #include "models.h"
 
 ggml_tensor * mtmd_graph_pixtral::build_mm(ggml_tensor * w, ggml_tensor * x) const {
+    // BF16 accumulation only for the NemoChonk projector (its metadata selects the OpenCV resize); every other Pixtral model
+    // keeps exactly the default matmul
+    if ((hparams.image_resize_algo & RESIZE_ALGO_FLAG_OPENCV) == 0) {
+        return mtmd_graph::build_mm(w, x);
+    }
     ggml_tensor * cur = ggml_mul_mat(ctx0, w, x);
     ggml_prec_set_acc(cur, GGML_PREC_BF16);
     return cur;

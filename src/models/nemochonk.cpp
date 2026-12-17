@@ -393,7 +393,7 @@ ggml_tensor * llm_build_nemochonk_base::build_dsa(
 
     ggml_tensor * score = nullptr;
     // the CUDA scorer takes 128 x {4, 16, 32, 64} heads; Flash has 8, which scores with plain ops
-    const bool fused_lid = cparams.fused_lid && d == 128 && (h == 4 || h == 16 || h == 32 || h == 64);
+    const bool fused_lid = cparams.fused_lid && llama_nc_indexer_fused_ok(d, h);
     if (fused_lid) {
         auto * mask_f16 = mask->type == GGML_TYPE_F16 ? mask : ggml_cast(ctx0, mask, GGML_TYPE_F16);
         score = ggml_lightning_indexer(ctx0, iq, ik, iw, mask_f16);
@@ -403,8 +403,7 @@ ggml_tensor * llm_build_nemochonk_base::build_dsa(
         // and its element count overflows the int of the CUDA unary kernels, so it is built per tile of query tokens
         // (at most 2^28 elements, 1 GiB, per intermediate) and the tiles are concatenated along the token axis
         const int64_t n_kv_i = ik->ne[2];
-        const int64_t lim    = int64_t(1) << 28;
-        const int64_t tile   = std::max<int64_t>(1, std::min<int64_t>(n_tok_s, lim/std::max<int64_t>(1, h*n_kv_i*n_stream)));
+        const int64_t tile   = llama_nc_indexer_tile(n_tok_s, h, n_kv_i, n_stream);
         auto * k_p = ggml_permute(ctx0, ik, 0, 2, 1, 3); // [d, n_kv, 1, n_stream]
         for (int64_t t0 = 0; t0 < n_tok_s; t0 += tile) {
             const int64_t tt = std::min<int64_t>(tile, n_tok_s - t0);
@@ -486,14 +485,17 @@ ggml_tensor * llm_build_nemochonk_base::build_gdp(llm_graph_input_rs * inp, ggml
         // fused op (lane M5-GDP, handoffs/M5-GDP.md section 0): q [d,h,n], k [d,h,r,n], v [v,h,r,n] (no pad), beta [h,r,n],
         // decay [h,n] (log factor, no pad), state [d,v,h,n_seqs]. Result [v*h, n + n_snap*d*n_seqs]: the n attention rows,
         // then n_snap state snapshots, most recent first, counted in TOKENS.
+        // the memory decides how many groups this ubatch writes: min(t, K), or fewer under the ring layout / LLAMA_RS_KEEP_BASE
+        // (inp->n_written, the number of destination rows of rs_wr per sequence), as build_recurrent_attn_upd does
         const int64_t K = (int64_t) cparams.n_rs_seq + 1;
-        const int64_t n_written = std::min<int64_t>(t, K);
+        const int64_t n_written = inp->rs_wr != nullptr ? (int64_t) inp->n_written : std::min<int64_t>(t, K);
+        GGML_ASSERT(n_written >= 1 && n_written <= t);
         auto * state = ggml_reshape_4d(ctx0, build_rs(inp, states, hparams.n_embd_s(il), s), d, v, h, s);
         auto * res_g = ggml_gdp_net(ctx0,
                 ggml_reshape_3d(ctx0, q, d, h, n_tokens),
                 k, value,
                 ggml_reshape_3d(ctx0, beta, h, r, n_tokens),
-                g, state, (int) K);
+                g, state, (int) n_written);
         const size_t es = ggml_element_size(res_g);
         out = ggml_view_2d(ctx0, res_g, v*h, n_tokens, res_g->nb[1], 0);
         out = ggml_cont(ctx0, out);

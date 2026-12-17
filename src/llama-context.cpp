@@ -15299,6 +15299,23 @@ uint32_t llama_context::graph_max_nodes(uint32_t n_tokens) const {
         model.arch == LLM_ARCH_INKLING2 ||
         model.arch == LLM_ARCH_INKLING2_LOOP) {
         res = std::max<uint32_t>(n_tokens * 40, 32u * model.n_tensors());
+    } else if (model.arch == LLM_ARCH_NEMOCHONK) {
+        // [M5-PORT] sized from the shape, not from the tensor count: the plain (padded) linear attention builds a chunked
+        // delta-net of 3 updates per token (64-step chunks, ~48 nodes per chunk) plus one chained call per kept rollback
+        // token, and the plain-op indexer scorer (heads the fused CUDA op does not take, Flash: 8) builds ~16 nodes per tile
+        // of query tokens, the tile count following n_tokens * heads * cells (llama_nc_indexer_tile, shared with the graph).
+        const auto & hp = model.hparams;
+        const uint32_t K       = cparams.n_rs_seq + 1;
+        const uint32_t chunks  = (n_tokens*std::max<uint32_t>(1u, hp.ssm_householder_count) + 63u)/64u;
+        const uint64_t n_cells = std::max<uint32_t>(cparams.n_ctx_seq, 1u);
+        const int64_t  tile    = llama_nc_indexer_tile(std::max<int64_t>(1, n_tokens), hp.indexer_n_head, (int64_t) n_cells, 1);
+        const uint64_t tiles   = llama_nc_indexer_fused_ok(hp.indexer_head_size, hp.indexer_n_head) ? 1u : (n_tokens + tile - 1)/tile;
+        uint64_t nodes = 0;
+        for (uint32_t il = 0; il < hp.n_layer_all; ++il) {
+            nodes += 400; // streams, norms, MoE / FFN, projections, MTP-less trunk glue
+            nodes += hp.is_recr(il) ? 120u + 48ull*(chunks + 2u*K) : 200u + 16ull*tiles;
+        }
+        res = (uint32_t) std::min<uint64_t>(UINT32_MAX/2, std::max<uint64_t>(std::max<uint64_t>(nodes, 32ull*model.n_tensors()), 1024ull));
     } else if (model.arch == LLM_ARCH_DFLASH && model.hparams.dflash_selector_rank > 0) {
         // DFlash2's convolutions and selector are shape work rather than matmuls,
         // so they cost ~8.6 nodes per tensor against ~5.9 for a plain DFlash draft

@@ -16,6 +16,8 @@ expert path); past 2,048 tokens the same with <= 0.10 (selection ties differ). A
 """
 import json
 import sys
+
+N_PROBS = 20
 import urllib.request
 
 SHORT = [
@@ -71,14 +73,17 @@ def compare(ref_path, our_path, min_overlap=15):
     print(f"{'prompt':14s} top1  overlap  max|dlogp|")
     for k in sorted(ref):
         ri, rl, oi, ol = ref[k]["ids"], ref[k]["logprobs"], our[k]["ids"], our[k]["logprobs"]
-        if not (len(ri) == len(rl) > 0 and len(oi) == len(ol) > 0 and all(math.isfinite(x) and x <= 1e-6 for x in rl + ol)):
-            print(f"{k:14s} FAIL (malformed or non-finite log-probs)"); ok = False; continue
-        shared = set(ri) & set(oi)
-        d = max((abs(rl[ri.index(t)] - ol[oi.index(t)]) for t in shared), default=float("inf"))
-        bar = 0.05 if k.startswith("short") else 0.10
-        good = ri[0] == oi[0] and len(shared) >= min(min_overlap, len(ri), len(oi)) and d <= bar
-        ok &= good
-        print(f"{k:14s} {'yes' if ri[0] == oi[0] else 'NO ':4s}  {len(shared):2d}/{len(ri)}   {d:8.4f}  {'ok' if good else 'FAIL'}")
+        for tag, ids, lps in (("reference", ri, rl), ("candidate", oi, ol)):
+            if not (len(ids) == len(lps) == N_PROBS and len(set(ids)) == N_PROBS and all(math.isfinite(x) and x <= 1e-6 for x in lps)):
+                print(f"{k:14s} FAIL ({tag}: need exactly {N_PROBS} distinct ids with finite log-probs <= 0)"); ok = False
+                break
+        else:
+            shared = set(ri) & set(oi)
+            d = max((abs(rl[ri.index(t)] - ol[oi.index(t)]) for t in shared), default=float("inf"))
+            bar = 0.05 if k.startswith("short") else 0.10
+            good = ri[0] == oi[0] and len(shared) >= min_overlap and d <= bar
+            ok &= good
+            print(f"{k:14s} {'yes' if ri[0] == oi[0] else 'NO ':4s}  {len(shared):2d}/{len(ri)}   {d:8.4f}  {'ok' if good else 'FAIL'}")
     print(f"compared {len(ref)} prompts: " + ("ALL PASS" if ok else "FAIL"))
     return 0 if ok else 1
 

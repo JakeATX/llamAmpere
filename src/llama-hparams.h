@@ -709,3 +709,16 @@ static_assert(std::is_trivially_copyable<llama_hparams>::value, "llama_hparams m
 // LLAMA_GDN_INGR_COMPACT is set to anything but 0, else 1. The ring size (n_embd_s_ingredient) and
 // the replay graph both follow it.
 int32_t llama_gdn_ingr_emit_mode();
+
+// [M5-PORT] NemoChonk plain-op indexer scorer. The CUDA lightning indexer takes 128-wide keys with 4, 16, 32 or 64 heads; other
+// head counts (Flash: 8) score with plain ops, tiled over query tokens so that no intermediate passes 2^28 elements. One
+// definition for graph construction (models/nemochonk.cpp) and for the node budget (llama_context::graph_max_nodes).
+inline bool llama_nc_indexer_fused_ok(int64_t d, int64_t n_head) {
+    return d == 128 && (n_head == 4 || n_head == 16 || n_head == 32 || n_head == 64);
+}
+inline int64_t llama_nc_indexer_tile(int64_t n_tok_s, int64_t n_head, int64_t n_kv, int64_t n_stream) {
+    const int64_t lim = int64_t(1) << 28;
+    const int64_t per = n_head*n_kv*n_stream;
+    const int64_t t   = per > 0 ? lim/per : n_tok_s;
+    return t < 1 ? 1 : (t > n_tok_s ? n_tok_s : t);
+}
