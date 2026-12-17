@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
-"""Numeric checks of the index math behind ggml-cuda/sparse-mqa.cu (no GPU, numpy only, tiny).
+"""MATHS SANITY ONLY (Python compared with Python; it does not guard the kernel: tests/sparse-mqa-host-emu.cpp runs the real source).
+Numeric checks of the index math behind ggml-cuda/sparse-mqa.cu (no GPU, numpy only, tiny).
 1. the lane-wise fragment-order decode used by smqa_body_row8 equals the host codec (ggml-sjkvarn.h code_bit/k_ch_idx/v_ch_idx)
 2. bitonic network of smqa_sort_kernel sorts
 3. split-K online softmax + merge (smqa_attn_kernel / smqa_merge_kernel) equals a plain softmax

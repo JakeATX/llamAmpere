@@ -27676,7 +27676,7 @@ struct test_sparse_mqa : public test_case {
         if (n_groups > 0) {
             ggml_tensor * body = ggml_new_tensor_1d(ctx, GGML_TYPE_I8, rec_bytes()*n_rec_pool());
             ggml_set_name(body, "body");
-            ggml_sparse_mqa_set_sj_kvarn(out, body, 4, 4);
+            ggml_sparse_mqa_set_sj_kvarn(out, body, 4, 4, (int32_t) G);
         }
         ggml_set_name(out, "out");
         return out;
@@ -27790,15 +27790,21 @@ struct test_sparse_mqa : public test_case {
     }
 };
 
-// Tied scores in the selector: keys repeat in blocks of 5, so the k-th score is tied with others. top-k may return any of
-// the tied keys, so the test compares the SUM of the selected scores (tie independent), CPU against backend.
+// Tied scores in the selector (ggml_sparse_mqa_select: tiled lightning indexer + top-k). Keys repeat in blocks of 5, so the
+// k-th score is tied with others, and top-k may return any of the tied keys. The output is tie independent: per query the
+// SUM of the picked scores, and the number of DISTINCT picked positions (a one-hot scatter into a zero row, then a row sum;
+// must equal topk). The inputs are controlled so that both backends score identically: q holds integers with a +-127
+// entry in every head (the INT8 query quantisation is exact), weights are small integers, keys are Q8_0 of multiples of
+// 0.25. The node name is SPARSE_MQA so that `-o SPARSE_MQA` runs it; run_whole_graph compares the final node only.
 struct test_sparse_mqa_select_ties : public test_case {
     const int64_t kv, T, ns, topk;
 
     test_sparse_mqa_select_ties(int64_t kv, int64_t T, int64_t ns, int64_t topk) : kv(kv), T(T), ns(ns), topk(topk) {}
 
-    std::string vars() override { return VARS_TO_STR4(kv, T, ns, topk); }
-    double max_nmse_err() override { return 1e-6; }
+    std::string vars() override { return std::string("select_ties,") + VARS_TO_STR4(kv, T, ns, topk); }
+    std::string op_desc(ggml_tensor * t) override { GGML_UNUSED(t); return "SPARSE_MQA"; }
+    bool run_whole_graph() override { return true; }
+    double max_nmse_err() override { return 1e-9; }
 
     ggml_tensor * build_graph(ggml_context * ctx) override {
         ggml_tensor * q = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, 128, 4, T, ns);
@@ -27811,12 +27817,19 @@ struct test_sparse_mqa_select_ties : public test_case {
         ggml_set_name(m, "m");
         // two tiles (small max_score_bytes) so that the tiling path is exercised too
         ggml_tensor * picks = ggml_sparse_mqa_select(ctx, q, k, w, m, (int32_t) topk, (size_t) (sizeof(float)*kv*ns*((T + 1)/2)));
-        // scores of the picked keys: recompute the indexer scores and gather them with the picks
         ggml_tensor * scores = ggml_lightning_indexer(ctx, q, k, w, m);
         ggml_tensor * rows3  = ggml_reshape_3d(ctx, scores, 1, kv, T*ns);
         ggml_tensor * picks2 = ggml_reshape_2d(ctx, picks, topk, T*ns);
-        ggml_tensor * sel    = ggml_get_rows(ctx, rows3, picks2);
-        ggml_tensor * out    = ggml_sum(ctx, sel);
+        ggml_tensor * sel    = ggml_get_rows(ctx, rows3, picks2);                       // [1, topk, T*ns]
+        ggml_tensor * sums   = ggml_sum_rows(ctx, ggml_reshape_2d(ctx, sel, topk, T*ns)); // [1, T*ns]
+        // distinct picks: scatter ones into a zero row per query, then add up the row
+        ggml_tensor * zero   = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, 1, kv, T*ns);
+        ggml_set_name(zero, "zero");
+        ggml_tensor * ones   = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, 1, topk, T*ns);
+        ggml_set_name(ones, "ones");
+        ggml_tensor * hit    = ggml_set_rows(ctx, zero, ones, picks2);
+        ggml_tensor * count  = ggml_sum_rows(ctx, ggml_reshape_2d(ctx, hit, kv, T*ns));  // [1, T*ns], must be topk
+        ggml_tensor * out    = ggml_concat(ctx, sums, count, 0);                          // [2, T*ns]
         ggml_set_name(out, "out");
         return out;
     }
@@ -27827,7 +27840,17 @@ struct test_sparse_mqa_select_ties : public test_case {
             if (t->view_src != nullptr) {
                 continue;
             }
-            if (strcmp(t->name, "k") == 0) {
+            if (strcmp(t->name, "q") == 0) {
+                std::vector<float> values(ggml_nelements(t));
+                const int64_t D = t->ne[0];
+                for (int64_t i = 0; i < (int64_t) values.size(); ++i) { values[i] = (float) ((int) (rng() % 9) - 4); }
+                for (int64_t r = 0; r < (int64_t) values.size()/D; ++r) { values[r*D] = 127.0f; } // every head vector holds 127
+                ggml_backend_tensor_set(t, values.data(), 0, values.size()*sizeof(float));
+            } else if (strcmp(t->name, "w") == 0) {
+                std::vector<float> values(ggml_nelements(t));
+                for (auto & x : values) { x = (float) ((int) (rng() % 5) - 2); }
+                ggml_backend_tensor_set(t, values.data(), 0, values.size()*sizeof(float));
+            } else if (strcmp(t->name, "k") == 0) {
                 // blocks of 5 equal keys (equal Q8_0 rows -> exactly equal scores), values from a small set
                 const int64_t D = t->ne[0];
                 const int64_t n_rows = t->ne[2]*t->ne[3];
@@ -27844,6 +27867,12 @@ struct test_sparse_mqa_select_ties : public test_case {
                 std::vector<int32_t> range((size_t) 2*T*ns);
                 for (int64_t i = 0; i < T*ns; ++i) { range[2*i] = 0; range[2*i + 1] = (int32_t) kv; } // all keys visible
                 ggml_backend_tensor_set(t, range.data(), 0, range.size()*sizeof(int32_t));
+            } else if (strcmp(t->name, "zero") == 0) {
+                std::vector<float> values(ggml_nelements(t), 0.0f);
+                ggml_backend_tensor_set(t, values.data(), 0, values.size()*sizeof(float));
+            } else if (strcmp(t->name, "ones") == 0) {
+                std::vector<float> values(ggml_nelements(t), 1.0f);
+                ggml_backend_tensor_set(t, values.data(), 0, values.size()*sizeof(float));
             } else {
                 init_tensor_uniform(t);
             }

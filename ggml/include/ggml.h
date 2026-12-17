@@ -551,7 +551,6 @@ extern "C" {
         GGML_OP_GATED_DELTA_NET,
         GGML_OP_TURBO_WHT,
         GGML_OP_LIGHTNING_INDEXER,
-        GGML_OP_SPARSE_MQA,
         GGML_OP_SJKVARN_SEAL,
         GGML_OP_DSV4_HC_COMB,
         GGML_OP_DSV4_HC_PRE,
@@ -591,6 +590,8 @@ extern "C" {
         GGML_OP_SLEEP,
 
         GGML_OP_SIGMOID_BACK,
+
+        GGML_OP_SPARSE_MQA, // appended last: existing op ids (sent as numbers over RPC) do not move
 
         GGML_OP_COUNT,
     };
@@ -3255,14 +3256,25 @@ extern "C" {
             float                 scale);
 
     // sealed body: positions S <= p < B live in SJ-KVaRN records of `body` (same pool, table and record layout as
-    // ggml_flash_attn_ext_set_sj_kvarn); picks in the sink or the ring are read from k / v
+    // ggml_flash_attn_ext_set_sj_kvarn); picks in the sink or the ring are read from k / v. group = G, the tokens per
+    // record. The body format (scalar, trellis, Turbo) is read from body->op_params[7] as the cache sets it. The CUDA
+    // kernel takes only scalar bodies, bits 4/4, G = 128, D = 256; the CPU reference takes scalar and trellis bodies.
+    // A descriptor that disagrees with these parameters (G, D, record bytes, table length, record or ring bounds) makes
+    // the stream's output zeros: nothing is read outside k, v, body or desc.
     GGML_API void ggml_sparse_mqa_set_sj_kvarn(
             struct ggml_tensor * a,
             struct ggml_tensor * body,
             int32_t              bits_k,
-            int32_t              bits_v);
+            int32_t              bits_v,
+            int32_t              group);
 
     GGML_API bool ggml_sparse_mqa_is_sj_kvarn(const struct ggml_tensor * a);
+
+    // The one shape / type / stride / size check, used by the CPU and CUDA supports and kernels: types, shapes, element
+    // strides, view offsets and base addresses aligned for the vector loads (16 bytes for q, k, v; 4 for idx, desc, body),
+    // H = 16 and D = 256, topk in [1, 4096], T and ns in 64-bit (T, ns <= 65535, ns*T*next_pow2(topk) <= 2^28), desc
+    // length >= GGML_SJKVARN_DESC_N_ENTRIES, a body only as I8 with the parameters set by ggml_sparse_mqa_set_sj_kvarn.
+    GGML_API bool ggml_sparse_mqa_valid(const struct ggml_tensor * op);
 
     // Top-k selection for ggml_sparse_mqa, built from ggml_lightning_indexer (Q8_0 keys [128, 1, n_kv, ns] on CUDA take
     // the INT8 tensor-core scorer for >= 8 tokens and the DP4A scorer below that) + ggml_top_k. mask is the range mask of

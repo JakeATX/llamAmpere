@@ -29,10 +29,7 @@ extern "C" void ggml_compute_forward_sparse_mqa(const struct ggml_compute_params
     const ggml_tensor * desc = dst->src[4];
     const ggml_tensor * body = dst->src[5];
 
-    GGML_ASSERT(q->type == GGML_TYPE_F32 && dst->type == GGML_TYPE_F32);
-    GGML_ASSERT(k->type == v->type);
-    GGML_ASSERT(idx->type == GGML_TYPE_I32 && desc->type == GGML_TYPE_I32);
-    GGML_ASSERT(q->nb[0] == sizeof(float) && dst->nb[0] == sizeof(float));
+    GGML_ASSERT(ggml_sparse_mqa_valid(dst)); // shapes, types, strides, alignment: checked once, here and in the CUDA matcher
 
     const int64_t D    = q->ne[0];
     const int64_t H    = q->ne[1];
@@ -44,6 +41,14 @@ extern "C" void ggml_compute_forward_sparse_mqa(const struct ggml_compute_params
     memcpy(&scale, (const float *) dst->op_params + 0, sizeof(float));
     const int32_t bits   = ggml_get_op_params_i32(dst, 1);
     const int     bits_k = bits >> 8, bits_v = bits & 0xff;
+    const int32_t body_format = ggml_get_op_params_i32(dst, 3); // 0 scalar, GGML_TYPE_I16 trellis; Turbo is not decoded here
+    const int32_t op_G        = ggml_get_op_params_i32(dst, 4);
+    GGML_ASSERT(body == nullptr || (body_format == 0 || body_format == GGML_TYPE_I16));
+    const bool trellis_body = body_format == GGML_TYPE_I16;
+    ggml_sj_kvarn::layout lay{};
+    if (body != nullptr) {
+        lay = ggml_sj_kvarn::make_layout((int) D, op_G, bits_k, bits_v);
+    }
 
     ggml_to_float_t const to_float = ggml_get_type_traits(k->type)->to_float;
     GGML_ASSERT(to_float != nullptr);
@@ -63,16 +68,33 @@ extern "C" void ggml_compute_forward_sparse_mqa(const struct ggml_compute_params
         const int32_t G = dd[GGML_SJKVARN_DESC_G];
         const size_t  rec_bytes = (size_t) dd[GGML_SJKVARN_DESC_RECBYTES];
         const bool    paged = dd[GGML_SJKVARN_DESC_TABLE] != 0;
-        const bool    trellis_body = dd[GGML_SJKVARN_DESC_BODY_TYPE] == GGML_TYPE_I16;
-        GGML_ASSERT(dd[GGML_SJKVARN_DESC_BODY_TYPE] != GGML_TYPE_TURBO4_0);
-        GGML_ASSERT(B == S || body != nullptr);
-        GGML_ASSERT(B == S || (G > 0 && (B - S) % G == 0));
-        GGML_ASSERT(cap > 0 || B >= N);
 
-        ggml_sj_kvarn::layout lay{};
-        if (body != nullptr) {
-            lay = ggml_sj_kvarn::make_layout((int) D, G, bits_k, bits_v);
-            GGML_ASSERT(lay.bytes == rec_bytes);
+        // Descriptor sanity, once per stream. A descriptor that disagrees with the op's static parameters or with the
+        // real sizes of k, v, body and desc gives zeros: no row outside those tensors is ever read.
+        const int64_t k_rows = k->ne[1];
+        bool ok = S >= 0 && cap >= 0 && B >= S && N >= 0 && (int64_t) S + cap <= k_rows;
+        if (ok && S > 0 && dd[GGML_SJKVARN_DESC_SINK_TYPE] == GGML_TYPE_F16) { // F16 sink block appended after the ring
+            ok = ((int64_t) S + cap)*(int64_t) k->nb[1] + (int64_t) S*D*(int64_t) sizeof(ggml_fp16_t) <= k_rows*(int64_t) k->nb[1] &&
+                 ((int64_t) S + cap)*(int64_t) v->nb[1] + (int64_t) S*D*(int64_t) sizeof(ggml_fp16_t) <= v->ne[1]*(int64_t) v->nb[1];
+        }
+        if (ok && N > B && cap == 0) {
+            ok = false;
+        }
+        int64_t n_rec = 0;
+        if (ok && B > S) {
+            ok = body != nullptr && G == op_G && dd[GGML_SJKVARN_DESC_D] == (int32_t) D && (B - S) % G == 0 &&
+                 dd[GGML_SJKVARN_DESC_BODY_TYPE] == body_format && rec_bytes == lay.bytes;
+            if (ok) {
+                n_rec = (int64_t) ggml_nbytes(body) / (int64_t) rec_bytes;
+                const int64_t n_groups = (B - S)/G;
+                ok = paged ? n_groups <= (int64_t) desc->ne[0] - GGML_SJKVARN_DESC_N_ENTRIES : n_groups <= n_rec;
+            }
+        }
+        if (!ok) {
+            for (int64_t h = 0; h < H; ++h) {
+                memset((char *) dst->data + h*dst->nb[1] + t*dst->nb[2] + s*dst->nb[3], 0, D*sizeof(float));
+            }
+            continue;
         }
 
         // causal bound of this query: the key at position p is visible iff p < QPOS0 + t + 1 (and p < N)
@@ -94,6 +116,9 @@ extern "C" void ggml_compute_forward_sparse_mqa(const struct ggml_compute_params
             if (p >= S && p < B) {
                 const int32_t g = (p - S) / G, tk = (p - S) % G;
                 const int32_t gr = paged ? dd[GGML_SJKVARN_DESC_N_ENTRIES + g] : g;
+                if (gr < 0 || gr >= n_rec) { // a page-table entry past the pool: skip the pick, read nothing
+                    continue;
+                }
                 const uint8_t * rec = (const uint8_t *) body->data + (size_t) gr*rec_bytes;
                 ggml_sj_kvarn::decode_k_row(rec, lay, tk, krow.data(), trellis_body);
                 ggml_sj_kvarn::decode_v_row(rec, lay, tk, vrow.data(), trellis_body);

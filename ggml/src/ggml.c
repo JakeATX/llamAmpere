@@ -1730,7 +1730,6 @@ static const char * GGML_OP_NAME[GGML_OP_COUNT] = {
     "GATED_DELTA_NET",
     "TURBO_WHT",
     "LIGHTNING_INDEXER",
-    "SPARSE_MQA",
     "SJKVARN_SEAL",
     "DSV4_HC_COMB",
     "DSV4_HC_PRE",
@@ -1770,6 +1769,8 @@ static const char * GGML_OP_NAME[GGML_OP_COUNT] = {
     "SLEEP",
 
     "SIGMOID_BACK",
+
+    "SPARSE_MQA",
 };
 
 static_assert(GGML_OP_COUNT == 119, "GGML_OP_COUNT != 119");
@@ -1865,7 +1866,6 @@ static const char * GGML_OP_SYMBOL[GGML_OP_COUNT] = {
     "gated_delta_net(q, k, v, g, beta, s)",
     "turbo_wht(a)",
     "lightning_indexer(q, k, weights, mask)",
-    "sparse_mqa(q, k, v, indices, desc, body)",
     "sj_kvarn_seal(k,v)",
     "dsv4_hc_comb(mixes, scale, base)",
     "dsv4_hc_pre(x, weights)",
@@ -1905,6 +1905,8 @@ static const char * GGML_OP_SYMBOL[GGML_OP_COUNT] = {
     "sleep(x)",
 
     "sigmoid_back(x)",
+
+    "sparse_mqa(q, k, v, indices, desc, body)",
 };
 
 static_assert(GGML_OP_COUNT == 119, "GGML_OP_COUNT != 119");
@@ -8433,6 +8435,8 @@ struct ggml_tensor * ggml_sparse_mqa(
     ggml_set_op_params_f32(result, 0, scale);
     ggml_set_op_params_i32(result, 1, 0);   // bits_k << 8 | bits_v, 0 = no sealed body
     ggml_set_op_params_i32(result, 2, 0);   // flags, reserved
+    ggml_set_op_params_i32(result, 3, 0);   // body format (body->op_params[7] at set time)
+    ggml_set_op_params_i32(result, 4, 0);   // tokens per record G
 
     result->op     = GGML_OP_SPARSE_MQA;
     result->src[0] = q;
@@ -8449,16 +8453,99 @@ void ggml_sparse_mqa_set_sj_kvarn(
         struct ggml_tensor * a,
         struct ggml_tensor * body,
         int32_t              bits_k,
-        int32_t              bits_v) {
+        int32_t              bits_v,
+        int32_t              group) {
     GGML_ASSERT(a->op == GGML_OP_SPARSE_MQA);
     GGML_ASSERT(body->type == GGML_TYPE_I8);
     GGML_ASSERT(bits_k >= 2 && bits_k <= 8 && bits_v >= 2 && bits_v <= 8);
+    GGML_ASSERT(group > 0 && group % 8 == 0);
     a->src[5] = body;
     a->op_params[1] = (bits_k << 8) | bits_v;
+    a->op_params[3] = body->op_params[7]; // body format as the cache set it: 0 = scalar SJ-KVaRN, GGML_TYPE_I16 = trellis, ...
+    a->op_params[4] = group;
 }
 
 bool ggml_sparse_mqa_is_sj_kvarn(const struct ggml_tensor * a) {
     return a->op == GGML_OP_SPARSE_MQA && a->src[5] != NULL;
+}
+
+static bool smqa_view_ok(const struct ggml_tensor * t, size_t align) {
+    if (t == NULL || t->view_offs % align != 0) {
+        return false;
+    }
+    if (t->data != NULL && ((uintptr_t) t->data) % align != 0) {
+        return false;
+    }
+    for (int i = 1; i < GGML_MAX_DIMS; ++i) {
+        if (t->nb[i] % align != 0) {
+            return false;
+        }
+    }
+    return true;
+}
+
+bool ggml_sparse_mqa_valid(const struct ggml_tensor * op) {
+    if (op == NULL || op->op != GGML_OP_SPARSE_MQA) {
+        return false;
+    }
+    const struct ggml_tensor * q    = op->src[0];
+    const struct ggml_tensor * k    = op->src[1];
+    const struct ggml_tensor * v    = op->src[2];
+    const struct ggml_tensor * idx  = op->src[3];
+    const struct ggml_tensor * desc = op->src[4];
+    const struct ggml_tensor * body = op->src[5];
+    if (q == NULL || k == NULL || v == NULL || idx == NULL || desc == NULL) {
+        return false;
+    }
+    if (op->type != GGML_TYPE_F32 || q->type != GGML_TYPE_F32 || idx->type != GGML_TYPE_I32 || desc->type != GGML_TYPE_I32) {
+        return false;
+    }
+    if (k->type != v->type || (k->type != GGML_TYPE_F16 && k->type != GGML_TYPE_Q8_0 && k->type != GGML_TYPE_TQ6_0)) {
+        return false;
+    }
+    // Nano: 16 heads of 256 over one K/V head
+    if (q->ne[0] != 256 || q->ne[1] != 16 || k->ne[0] != 256 || v->ne[0] != 256 || k->ne[2] != 1 || v->ne[2] != 1) {
+        return false;
+    }
+    const int64_t T = q->ne[2], ns = q->ne[3], topk = idx->ne[0];
+    if (T < 1 || ns < 1 || T > 65535 || ns > 65535 || topk < 1 || topk > 4096) {
+        return false;
+    }
+    if (k->ne[1] != v->ne[1] || k->ne[3] != ns || v->ne[3] != ns || k->ne[1] < 1) {
+        return false;
+    }
+    if (idx->ne[1] != T || idx->ne[2] != 1 || idx->ne[3] != ns || desc->ne[1] != ns || desc->ne[0] < GGML_SJKVARN_DESC_N_ENTRIES) {
+        return false;
+    }
+    if (op->ne[0] != 256 || op->ne[1] != 16 || op->ne[2] != T || op->ne[3] != ns || !ggml_is_contiguous(op)) {
+        return false;
+    }
+    // element strides, view offsets and base addresses for the vector loads
+    if (q->nb[0] != sizeof(float) || k->nb[0] != ggml_type_size(k->type) || v->nb[0] != ggml_type_size(v->type) ||
+            idx->nb[0] != sizeof(int32_t) || desc->nb[0] != sizeof(int32_t)) {
+        return false;
+    }
+    if (!smqa_view_ok(q, 16) || !smqa_view_ok(k, 16) || !smqa_view_ok(v, 16) || !smqa_view_ok(idx, 4) || !smqa_view_ok(desc, 4)) {
+        return false;
+    }
+    // scratch: ns*T*P sorted picks (P = next power of two >= topk) in 64-bit
+    int64_t P = 2;
+    while (P < topk) {
+        P <<= 1;
+    }
+    if (ns*T > (((int64_t) 1) << 28)/P) {
+        return false;
+    }
+    if (body == NULL) {
+        return op->op_params[1] == 0;
+    }
+    const int32_t bits = op->op_params[1];
+    const int32_t G    = op->op_params[4];
+    if (body->type != GGML_TYPE_I8 || !smqa_view_ok(body, 4) || (bits >> 8) < 2 || (bits >> 8) > 8 || (bits & 0xff) < 2 ||
+            (bits & 0xff) > 8 || G <= 0 || G % 8 != 0) {
+        return false;
+    }
+    return true;
 }
 
 struct ggml_tensor * ggml_sparse_mqa_select(
@@ -8495,24 +8582,24 @@ struct ggml_tensor * ggml_sparse_mqa_select(
 }
 
 bool ggml_sparse_mqa_prefer_gather(int64_t depth, int64_t n_tokens, int64_t topk) {
-    static int64_t xover = INT64_MIN; // read once; a benign race writes the same value
-    if (xover == INT64_MIN) {
-        int64_t value = 8192; // estimate, see the M5-ATTN handoff
-        const char * e = getenv("GGML_SMQA_XOVER");
-        if (e != NULL && *e != '\0') {
-            char * end = NULL;
-            const long long parsed = strtoll(e, &end, 10);
-            if (end != e) {
-                value = (int64_t) parsed;
-            }
+    if (depth <= topk) {
+        return false; // at or below topk every key is picked: dense flash attention, whatever the setting says
+    }
+    // read on every call (a getenv and a strtoll: negligible next to a graph build), so there is no shared state to race on
+    int64_t xover = 8192; // estimate, see the M5-ATTN handoff
+    const char * e = getenv("GGML_SMQA_XOVER");
+    if (e != NULL && *e != '\0') {
+        char * end = NULL;
+        const long long parsed = strtoll(e, &end, 10);
+        if (end != e) {
+            xover = (int64_t) parsed;
         }
-        xover = value;
     }
     if (xover == 0) {
         return true;
     }
-    if (xover < 0 || depth <= topk) {
-        return false; // at or below topk every key is picked: dense flash attention
+    if (xover < 0) {
+        return false;
     }
     // a single token or a few draft tokens read the picks directly at any depth above topk
     return n_tokens <= 8 || depth >= xover;
