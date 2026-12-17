@@ -3366,6 +3366,9 @@ int main(int argc, char ** argv) {
                 enc_opts, allow_unwt,
                 bm.t_hot, bm.t_cold, bp.n_hot, bp.n_cold, bp.perm);
 
+            // [M5] Both groups keep source bytes (native copy / NVFP4 repack): nothing expensive to resume, so no shard is read or
+            // written (a shard would copy the whole 40+ GiB of experts to disk a second time).
+            const bool m5_src_only = bm.m5 && (m5_hot.native || m5_hot.repack) && (m5_cold.native || m5_cold.repack);
             // [M5] The repack scales live next to the shard; a shard without them is not a hit.
             const fs::path m5_scale_side = fs::path(b2_shard_p.string() + ".m5sc");
             auto m5_load_scales = [&]() -> bool {
@@ -3387,7 +3390,7 @@ int main(int argc, char ** argv) {
                 sf.write(reinterpret_cast<const char *>(m5_scale_cold.data()), (std::streamsize) (m5_scale_cold.size() * sizeof(float)));
             };
 
-            if (do_resume && try_load_bucket_shard(b2_shard_p, bm.t_hot, bm.t_cold, K, M, E,
+            if (do_resume && !m5_src_only && try_load_bucket_shard(b2_shard_p, bm.t_hot, bm.t_cold, K, M, E,
                                                    hot_total_bytes, cold_total_bytes, b2_cfg_sha,
                                                    encoded_hot, encoded_cold) && m5_load_scales()) {
                 if (!write_b2_payload()) {
@@ -3411,7 +3414,6 @@ int main(int argc, char ** argv) {
             bool has_group_h = false;
             std::string herr;
             // [M5] when both groups keep source bytes (native / NVFP4 repack) no Hessian is read: it would be 1 GiB+ of unused data per tensor.
-            const bool m5_src_only = bm.m5 && (m5_hot.native || m5_hot.repack) && (m5_cold.native || m5_cold.repack);
             if (!m5_src_only && !load_group_hess(info.name, K, b2_any_v3, info.observed, has_group_h, herr)) {
                 return fail_write(herr);
             }
@@ -3498,10 +3500,10 @@ int main(int argc, char ** argv) {
                 }
             }
 
-            if (!save_bucket_shard_atomic(b2_shard_p, bm.t_hot, bm.t_cold, K, M, E, b2_cfg_sha, encoded_hot, encoded_cold)) {
+            if (!m5_src_only && !save_bucket_shard_atomic(b2_shard_p, bm.t_hot, bm.t_cold, K, M, E, b2_cfg_sha, encoded_hot, encoded_cold)) {
                 fprintf(stderr, "WARNING: failed saving B2 resume shard for '%s'\n", info.name.c_str());
             }
-            m5_save_scales();
+            if (!m5_src_only) m5_save_scales();
             if (!write_b2_payload()) {
                 return fail_write("B2 GGUF write/offset mismatch on " + info.name);
             }
