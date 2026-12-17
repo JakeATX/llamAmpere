@@ -52,6 +52,8 @@ struct server_loop_guard {
 // result. A different result (polling that progresses, a retry that succeeded) restarts the count. A call whose result
 // is missing is never counted. Pure CPU code, no server state, never throws.
 //
+// A call is only ever BLOCKED when its repeated outcomes include an explicit error; identical successful results can
+// warn but are never cut.
 //  - repeat: the same call in each of the last N tool-calling assistant messages (each call judged alone, so parallel
 //    calls in one message do not hide or implicate each other).
 //  - cycle: the last N periods of 2..6 flattened calls repeat (A,B,A,B...), each call with the same result as one period ago.
@@ -74,6 +76,7 @@ struct stuck_call {
     uint64_t    sig = 0;
     std::string name;
     int         count = 0;
+    bool        cycle = false;
 };
 
 struct report {
@@ -96,8 +99,8 @@ inline uint64_t fnv(uint64_t h, const std::string & s) { return fnv(h, s.data(),
 static constexpr uint64_t FNV0 = 1469598103934665603ULL;
 
 // canonical text of a JSON value: object keys sorted, no whitespace
-inline void canonical(const common_json & j, std::string & out, int depth = 0) {
-    if (depth > 64) { out += "?"; return; }
+inline void canonical(const common_json & j, std::string & out, bool & ok, int depth = 0) {
+    if (depth > 64) { ok = false; return; }   // too deep: the caller must not use this text as an equality key
     if (j.is_object()) {
         std::vector<std::pair<std::string, const common_json *>> kv;
         for (const auto & e : j.items()) {
@@ -108,14 +111,14 @@ inline void canonical(const common_json & j, std::string & out, int depth = 0) {
         for (const auto & p : kv) {
             out += common_json::make(p.first).dump_safe();
             out += ':';
-            canonical(*p.second, out, depth + 1);
+            canonical(*p.second, out, ok, depth + 1);
             out += ',';
         }
         out += '}';
     } else if (j.is_array()) {
         out += '[';
         for (size_t i = 0; i < j.size(); ++i) {
-            canonical(j.at(i), out, depth + 1);
+            canonical(j.at(i), out, ok, depth + 1);
             out += ',';
         }
         out += ']';
@@ -124,32 +127,38 @@ inline void canonical(const common_json & j, std::string & out, int depth = 0) {
     }
 }
 
-// arguments arrive as a JSON string (OpenAI) or already as an object
-inline std::string canonical_args(const common_json & args) {
-    std::string out;
+// arguments arrive as a JSON string (OpenAI) or already as an object; false = not canonicalisable (too deep)
+inline bool canonical_args(const common_json & args, std::string & out) {
+    bool ok = true;
     if (args.is_string()) {
         const std::string raw = args.get<std::string>();
         const size_t b = raw.find_first_not_of(" \t\r\n");
         if (b == std::string::npos) {
-            return "{}";
+            out = "{}";
+            return true;
         }
         common_json parsed = common_json::parse_no_throw(raw);
         if (parsed.is_discarded()) {
-            return "raw:" + raw;
+            out = "raw:" + raw;
+            return true;
         }
-        canonical(parsed, out);
+        canonical(parsed, out, ok);
     } else if (args.is_null()) {
-        return "{}";
+        out = "{}";
     } else {
-        canonical(args, out);
+        canonical(args, out, ok);
     }
-    return out;
+    return ok;
 }
 
-inline uint64_t signature(const std::string & name, const common_json & args) {
+// false when the arguments are deeper than the limit: such a call is excluded from matching
+inline bool signature(const std::string & name, const common_json & args, uint64_t & sig) {
+    std::string c;
+    if (!canonical_args(args, c)) { return false; }
     uint64_t h = fnv(FNV0, name);
     h = fnv(h, "\0", 1);
-    return fnv(h, canonical_args(args));
+    sig = fnv(h, c);
+    return true;
 }
 
 struct event {
@@ -165,20 +174,47 @@ inline bool same_outcome(const event & a, const event & b) {
     return a.sig == b.sig && a.has_res && b.has_res && ((a.err && b.err) || a.res == b.res);
 }
 
-inline bool looks_like_error(const std::string & head) {
-    size_t b = head.find_first_not_of(" \t\r\n\"'[{");
-    std::string s = head.substr(b == std::string::npos ? head.size() : b, 48);
+// a structured value that really signals an error: not null, not empty, not false, not 0
+inline bool meaningful(const common_json & v) {
+    if (v.is_null()) { return false; }
+    if (v.is_boolean()) { return v.get<bool>(); }
+    if (v.is_string()) { return v.get<std::string>().find_first_not_of(" \t\r\n") != std::string::npos; }
+    if (v.is_number()) { return v.dump() != "0" && v.dump() != "0.0"; }
+    return !v.empty();
+}
+
+// result text -> explicit failure? JSON objects are read by key (success:true wins; "error":null is no error);
+// anything that is not JSON is judged by its first words only.
+inline bool text_is_error(const std::string & text) {
+    const size_t b = text.find_first_not_of(" \t\r\n");
+    if (b != std::string::npos && (text[b] == '{' || text[b] == '[')) {
+        if (text.size() <= (1u << 20)) {
+            common_json j = common_json::parse_no_throw(text);
+            if (!j.is_discarded()) {
+                if (!j.is_object()) { return false; }
+                for (const char * k : {"success", "ok"}) {
+                    if (j.contains(k) && j.at(k).is_boolean()) {
+                        if (j.at(k).get<bool>()) { return false; }   // explicit success wins
+                        return true;
+                    }
+                }
+                if (j.contains("is_error") && meaningful(j.at("is_error"))) { return true; }
+                if (j.contains("error") && meaningful(j.at("error"))) { return true; }
+                if (j.contains("status") && j.at("status").is_string()) {
+                    std::string st = j.at("status").get<std::string>();
+                    for (auto & c : st) { c = (char) std::tolower((unsigned char) c); }
+                    if (st == "error" || st == "failed" || st == "failure") { return true; }
+                }
+                return false;
+            }
+        }
+        return false;   // JSON too large to read, or broken: no failure claim
+    }
+    std::string s = text.substr(b == std::string::npos ? text.size() : b, 48);
     for (auto & c : s) { c = (char) std::tolower((unsigned char) c); }
     static const char * const pre[] = { "error", "exception", "traceback", "fatal", "failed" };
     for (const char * p : pre) {
         if (s.rfind(p, 0) == 0) { return true; }
-    }
-    if (!head.empty() && head[0] == '{') {
-        if (head.find("\"error\"") != std::string::npos || head.find("\"is_error\":true") != std::string::npos ||
-            head.find("\"is_error\": true") != std::string::npos || head.find("\"success\":false") != std::string::npos ||
-            head.find("\"success\": false") != std::string::npos) {
-            return true;
-        }
     }
     return false;
 }
@@ -187,10 +223,10 @@ inline bool looks_like_error(const std::string & head) {
 inline void result_of(const common_json & msg, event & ev) {
     ev.has_res = true;
     uint64_t h = FNV0;
-    std::string head;
-    auto add = [&](const std::string & s) {
-        if (head.size() < 256) { head.append(s, 0, 256 - head.size()); }
-        h = fnv(h, s);
+    bool err = false;
+    auto add = [&](const std::string & t) {
+        if (text_is_error(t)) { err = true; }
+        h = fnv(h, t);
         h = fnv(h, "\x1f", 1);
     };
     if (msg.contains("content")) {
@@ -211,7 +247,7 @@ inline void result_of(const common_json & msg, event & ev) {
         }
     }
     ev.res = h;
-    ev.err = looks_like_error(head);
+    ev.err = err;
     if (msg.contains("is_error") && msg.at("is_error").is_boolean() && msg.at("is_error").get<bool>()) {
         ev.err = true;
     }
@@ -281,8 +317,8 @@ inline std::vector<std::vector<event>> collect(const common_json & messages) {
             event ev;
             ev.name = clean_name(fn->at("name").get<std::string>());
             const common_json args = fn->contains("arguments") ? fn->at("arguments") : common_json();
-            ev.sig = signature(fn->at("name").get<std::string>(), args);
-            if (pick[c] >= 0) { result_of(*results[pick[c]], ev); }
+            const bool sig_ok = signature(fn->at("name").get<std::string>(), args, ev.sig);
+            if (sig_ok && pick[c] >= 0) { result_of(*results[pick[c]], ev); }   // too-deep arguments: never matched
             kept.push_back(std::move(ev));
         }
         if (!kept.empty()) {
@@ -310,23 +346,26 @@ inline report analyze(const common_json & messages, const config & cfg) {
         std::string best_name;
         int best = 0;
         bool best_cycle = false;
-        auto note_block = [&](uint64_t sig, const std::string & name, int cnt) {
+        // a call is only ever blocked when its repeated outcomes include a real error; identical SUCCESS results
+        // (a poll that does not move) can warn but are never cut
+        auto note_block = [&](uint64_t sig, const std::string & name, int cnt, bool cyc) {
             for (auto & b : rep.blocked) { if (b.sig == sig) { return; } }
-            rep.blocked.push_back({sig, name, cnt});
+            rep.blocked.push_back({sig, name, cnt, cyc});
         };
-        // repeats: every call of the latest message, judged alone
         const auto & last = msgs.back();
         for (const auto & ev : last) {
             if (!ev.has_res) { continue; }
             int cnt = 1;
+            bool had_err = ev.err;
             event cur = ev;
             for (size_t k = msgs.size() - 1; k-- > 0;) {
                 const event * prev = find_sig(msgs[k], ev.sig);
                 if (prev == nullptr || !same_outcome(*prev, cur)) { break; }
                 cur = *prev;
+                had_err = had_err || cur.err;
                 ++cnt;
             }
-            if (cnt >= block_at) { note_block(ev.sig, ev.name, cnt); }
+            if (cnt >= block_at && had_err) { note_block(ev.sig, ev.name, cnt, false); }
             if (cnt > best) { best = cnt; best_name = ev.name; best_cycle = false; }
         }
         // cycles of 2..6 flattened calls (calls inside a message are ordered by signature)
@@ -354,15 +393,22 @@ inline report analyze(const common_json & messages, const config & cfg) {
             }
             if (seen.size() < 2) { continue; }                       // a single call repeating is the repeat rule
             if (reps >= block_at) {
-                for (size_t j = nf - p; j < nf; ++j) { note_block(flat[j].sig, flat[j].name, reps); }
+                // only members whose own repeated results include an error are cut
+                const size_t lo = nf - (size_t) reps * p;
+                for (uint64_t sg : seen) {
+                    bool e = false;
+                    std::string nm;
+                    for (size_t j = lo; j < nf; ++j) { if (flat[j].sig == sg) { e = e || flat[j].err; nm = flat[j].name; } }
+                    if (e) { note_block(sg, nm, reps, true); }
+                }
             }
             if (reps > best) { best = reps; best_name = names; best_cycle = true; }
         }
         rep.count = best;
         rep.cycle = best_cycle;
         if (best >= warn_at) {
-            rep.level = (cfg.mode == MODE_BLOCK && best >= block_at) ? LEVEL_BLOCK : LEVEL_WARN;
-            if (cfg.mode != MODE_BLOCK) { rep.blocked.clear(); }
+            rep.level = (cfg.mode == MODE_BLOCK && !rep.blocked.empty()) ? LEVEL_BLOCK : LEVEL_WARN;
+            if (rep.level != LEVEL_BLOCK) { rep.blocked.clear(); }
             rep.reason = best_cycle ? "cycle of tool calls (" + best_name + ") repeated " + std::to_string(best) + " times with the same results"
                                     : "tool call " + best_name + " repeated " + std::to_string(best) + " times with the same arguments and the same or an error result";
             rep.note = std::string("[Server notice: ") + rep.reason + ". Repeating it again will not change the outcome. "
@@ -374,59 +420,86 @@ inline report analyze(const common_json & messages, const config & cfg) {
     return rep;
 }
 
-// is a newly generated call one the report says to block? (never true without an earlier identical failure)
-inline bool is_blocked(const report & rep, const std::string & name, const common_json & args) {
-    if (rep.level != LEVEL_BLOCK) { return false; }
+// the stuck_call a newly generated call matches, or nullptr (never for a call with no earlier identical failure)
+inline const stuck_call * find_blocked(const report & rep, const std::string & name, const common_json & args) {
+    if (rep.level != LEVEL_BLOCK) { return nullptr; }
     try {
-        const uint64_t s = signature(name, args);
-        for (const auto & b : rep.blocked) { if (b.sig == s) { return true; } }
+        uint64_t s = 0;
+        if (!signature(name, args, s)) { return nullptr; }
+        for (const auto & b : rep.blocked) { if (b.sig == s) { return &b; } }
+    } catch (...) {}
+    return nullptr;
+}
+inline bool is_blocked(const report & rep, const std::string & name, const common_json & args) {
+    return find_blocked(rep, name, args) != nullptr;
+}
+
+// Warning goes to the END of the prompt only: a text part or suffix on the last tool message, or a new final user
+// message. Earlier messages are not edited. (Whether a template re-renders earlier tokens when a user message is
+// added is template-specific, which is why tool content is extended in place whenever it can be.)
+// Returns false when nothing was added. A trailing assistant message (prefill / continuation) is never followed by
+// a notice: that would change the request from a continuation to a new turn.
+inline bool apply_warning(common_json & messages, const std::string & note) {
+    if (!messages.is_array() || messages.size() == 0) { return false; }
+    try {
+        common_json & last = messages[messages.size() - 1];
+        const std::string role = role_of(last);
+        if (role == "assistant") { return false; }
+        if (role == "tool") {
+            if (!last.contains("content") || last.at("content").is_null()) {
+                last["content"] = note;
+                return true;
+            }
+            if (last.at("content").is_string()) {
+                last["content"] = last.at("content").get<std::string>() + "\n\n" + note;
+                return true;
+            }
+            if (last.at("content").is_array()) {
+                last["content"].push_back({{"type", "text"}, {"text", note}});
+                return true;
+            }
+            return false;
+        }
+        messages.push_back({{"role", "user"}, {"content", note}});
+        return true;
     } catch (...) {}
     return false;
 }
 
-// Warning goes to the END of the prompt only: appended to the last tool message, or as a new final user message.
-// Everything before it is unchanged, so the prompt cache prefix is untouched.
-inline void apply_warning(common_json & messages, const std::string & note) {
-    if (!messages.is_array() || messages.size() == 0) { return; }
-    try {
-        common_json & last = messages[messages.size() - 1];
-        if (last.is_object() && role_of(last) == "tool" && last.contains("content") && last.at("content").is_string()) {
-            last["content"] = last.at("content").get<std::string>() + "\n\n" + note;
-            return;
-        }
-        messages.push_back({{"role", "user"}, {"content", note}});
-    } catch (...) {}
-}
-
 // Non-streaming OpenAI chat response: remove only the blocked tool calls. If none are left the choice ends with
-// finish_reason "stop" and the notice as content. Returns the number of calls removed.
+// finish_reason "stop" and the notice as content. Notice and response field come from the calls really removed.
+// Returns the number of calls removed.
 inline int filter_response(common_json & resp, const report & rep) {
     int removed = 0;
     if (rep.level != LEVEL_BLOCK) { return 0; }
     try {
         if (!resp.is_object() || !resp.contains("choices") || !resp.at("choices").is_array()) { return 0; }
-        std::string names;
+        std::vector<stuck_call> gone;
         for (size_t i = 0; i < resp.at("choices").size(); ++i) {
             common_json & msg = resp["choices"][i]["message"];
             if (!msg.is_object() || !msg.contains("tool_calls") || !msg.at("tool_calls").is_array()) { continue; }
             common_json keep = common_json::array();
-            int dropped = 0;
+            std::vector<stuck_call> here;
             const common_json calls = msg.at("tool_calls");
             for (size_t c = 0; c < calls.size(); ++c) {
                 const common_json & call = calls.at(c);
-                bool drop = false;
+                const stuck_call * hit = nullptr;
                 if (call.is_object() && call.contains("function") && call.at("function").is_object()) {
                     const common_json & fn = call.at("function");
                     if (fn.contains("name") && fn.at("name").is_string()) {
-                        drop = is_blocked(rep, fn.at("name").get<std::string>(), fn.contains("arguments") ? fn.at("arguments") : common_json());
-                        if (drop) { names += (names.empty() ? "" : ", ") + clean_name(fn.at("name").get<std::string>()); }
+                        hit = find_blocked(rep, fn.at("name").get<std::string>(), fn.contains("arguments") ? fn.at("arguments") : common_json());
                     }
                 }
-                if (drop) { ++dropped; } else { keep.push_back(call); }
+                if (hit) { here.push_back(*hit); } else { keep.push_back(call); }
             }
-            if (dropped == 0) { continue; }
-            removed += dropped;
-            const std::string text = "[Server notice: blocked repeated tool call: " + rep.reason + ". Not executed; change approach.]";
+            if (here.empty()) { continue; }
+            removed += (int) here.size();
+            std::string list;
+            for (const auto & h : here) {
+                list += (list.empty() ? "" : ", ") + clean_name(h.name) + " (" + std::to_string(h.count) + " identical attempts" + (h.cycle ? ", repeating cycle" : "") + ")";
+                gone.push_back(h);
+            }
+            const std::string text = "[Server notice: blocked repeated tool call: " + list + ". Not executed; change approach.]";
             if (keep.size() == 0) {
                 msg.erase("tool_calls");
                 std::string old = msg.contains("content") && msg.at("content").is_string() ? msg.at("content").get<std::string>() : "";
@@ -437,7 +510,10 @@ inline int filter_response(common_json & resp, const report & rep) {
             }
         }
         if (removed > 0) {
-            resp["agent_loop_guard"] = { {"action", "blocked"}, {"blocked_calls", removed}, {"names", names}, {"count", rep.count}, {"reason", rep.reason} };
+            std::string names;
+            int top = 0;
+            for (const auto & g : gone) { names += (names.empty() ? "" : ", ") + clean_name(g.name); top = std::max(top, g.count); }
+            resp["agent_loop_guard"] = { {"action", "blocked"}, {"blocked_calls", removed}, {"names", names}, {"count", top} };
         }
     } catch (...) {}
     return removed;

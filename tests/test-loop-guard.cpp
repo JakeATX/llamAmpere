@@ -62,6 +62,7 @@ static al::report run(const J & m, int mode = al::MODE_BLOCK) {
     return al::analyze(m, c);
 }
 static const char * ERR = "Error: file not found";
+static uint64_t sg(const std::string & n, const J & a) { uint64_t v = 0; CHECK(al::signature(n, a, v)); return v; }
 
 static void agent_loop_tests() {
     // --- true positives
@@ -82,13 +83,15 @@ static void agent_loop_tests() {
         CHECK(!run(m, al::MODE_WARN).blocked.size() && run(m, al::MODE_WARN).level == al::LEVEL_WARN);  // warn mode never blocks
         CHECK(run(m, al::MODE_OFF).level == al::LEVEL_NONE);
     }
-    {   // same non-error result repeated (no explicit error) counts; reordered keys are the same call
+    {   // same non-error result repeated: warns, never blocks; reordered keys are the same call
         J m = start(); int id = 0;
         turn(m, id, {{"run", R"({"a":1,"b":{"x":1,"y":2}})", "exit 1"}});
         turn(m, id, {{"run", R"({"b":{"y":2,"x":1},"a":1})", "exit 1"}});
         turn(m, id, {{"run", R"({ "a" : 1 , "b" : {"x":1,"y":2} })", "exit 1"}});
         const auto r = run(m);
         CHECK(r.level == al::LEVEL_WARN && r.count == 3);
+        for (int i = 0; i < 4; ++i) { turn(m, id, {{"run", R"({"a":1,"b":{"x":1,"y":2}})", "exit 1"}}); }
+        CHECK(run(m).level == al::LEVEL_WARN && run(m).count == 7 && run(m).blocked.empty());   // no error evidence: never blocked
     }
     {   // different error texts are still explicit errors
         J m = start(); int id = 0;
@@ -100,14 +103,15 @@ static void agent_loop_tests() {
     {   // cycle A,B,A,B: 3 repetitions warn, 5 block; both members blocked
         J m = start(); int id = 0;
         for (int i = 1; i <= 5; ++i) {
-            turn(m, id, {{"build", "{}", "link failed"}});
+            turn(m, id, {{"build", "{}", "Error: link failed"}});
             turn(m, id, {{"clean", R"({"all":true})", "ok done"}});
             const auto r = run(m);
             if (i < 3)       { CHECK(r.level == al::LEVEL_NONE); }
             else if (i < 5)  { CHECK(r.level == al::LEVEL_WARN && r.cycle); }
             else {
                 CHECK(r.level == al::LEVEL_BLOCK && r.cycle);
-                CHECK(al::is_blocked(r, "build", J::parse("{}")) && al::is_blocked(r, "clean", P(R"({"all":true})")));
+                CHECK(al::is_blocked(r, "build", J::parse("{}")));
+                CHECK(!al::is_blocked(r, "clean", P(R"({"all":true})")));   // the cycle member that succeeds is not cut
                 CHECK(!al::is_blocked(r, "clean", P(R"({"all":false})")));
             }
         }
@@ -217,7 +221,7 @@ static void agent_loop_tests() {
         CHECK(run(k).level == al::LEVEL_NONE);
         // results delivered in the opposite order, matched by id: a changing result stays attached to its call
         J q = start(); id = 0;
-        for (int i = 0; i < 6; ++i) { turn(q, id, {{"x", "{}", "same"}, {"y", "{}", "y" + std::to_string(i)}}, true); }
+        for (int i = 0; i < 6; ++i) { turn(q, id, {{"x", "{}", "Error: same"}, {"y", "{}", "y" + std::to_string(i)}}, true); }
         const auto rq = run(q);
         CHECK(al::is_blocked(rq, "x", J::parse("{}")) && !al::is_blocked(rq, "y", J::parse("{}")));
     }
@@ -244,6 +248,84 @@ static void agent_loop_tests() {
         CHECK(run(m).level == al::LEVEL_NONE);
     }
 
+    // --- review round fixes
+    {   // structured results: "error":null with changing progress is not a failure
+        J m = start(); int id = 0;
+        for (int i = 1; i <= 8; ++i) { turn(m, id, {{"status", R"({"job":7})", "{\"success\":true,\"error\":null,\"progress\":" + std::to_string(i * 10) + "}"}}); }
+        CHECK(run(m).level == al::LEVEL_NONE);
+        // byte-identical SUCCESS polling may warn but is never blocked
+        J k = start(); id = 0;
+        for (int i = 0; i < 9; ++i) { turn(k, id, {{"status", "{}", R"({"success":true,"error":null,"progress":10})"}}); }
+        const auto rk = run(k);
+        CHECK(rk.level == al::LEVEL_WARN && rk.blocked.empty() && !al::is_blocked(rk, "status", J::parse("{}")));
+        // a real structured error does count and can block
+        J e = start(); id = 0;
+        for (int i = 0; i < 5; ++i) { turn(e, id, {{"x", "{}", R"({"error":"boom","code":2})"}}); }
+        CHECK(run(e).level == al::LEVEL_BLOCK);
+        J f = start(); id = 0;
+        for (int i = 0; i < 5; ++i) { turn(f, id, {{"x", "{}", R"({"success":false})"}}); }
+        CHECK(run(f).level == al::LEVEL_BLOCK);
+        // success:true beats an error key; empty / false / 0 error values are not errors
+        for (const char * ok : {R"({"success":true,"error":"none yet"})", R"({"error":""})", R"({"error":false})", R"({"error":0})", R"({"error":[]})", "[1,2]"}) {
+            CHECK(!al::text_is_error(ok));
+        }
+        CHECK(al::text_is_error(R"({"error":{"code":1}})") && al::text_is_error(R"({"status":"Failed"})") && al::text_is_error("Traceback (most recent call last)"));
+        CHECK(!al::text_is_error("all good, no error here"));
+    }
+    {   // continuation: a trailing assistant message gets no notice, and the request is left alone
+        J m = start(); int id = 0;
+        for (int i = 0; i < 4; ++i) { turn(m, id, {{"read", "{}", ERR}}); }
+        m.push_back(J{{"role", "assistant"}, {"content", "I will now"}});
+        const auto r = run(m);
+        CHECK(r.level == al::LEVEL_WARN);
+        const std::string before = m.dump();
+        CHECK(!al::apply_warning(m, r.note));
+        CHECK(m.dump() == before);
+    }
+    {   // array content gets a text part, not a new user message
+        J m = start(); int id = 0;
+        for (int i = 0; i < 3; ++i) { turn(m, id, {{"read", "{}", ERR}}); }
+        m.push_back(J{{"role", "tool"}, {"tool_call_id", "q"}, {"content", J::array({J{{"type", "text"}, {"text", "t"}}})}});
+        const size_t n = m.size();
+        CHECK(al::apply_warning(m, "note"));
+        CHECK(m.size() == n && m.at(n - 1).at("content").size() == 2);
+        J empty = J::array();
+        CHECK(!al::apply_warning(empty, "x"));
+    }
+    {   // arguments deeper than the limit are excluded from matching, never compared by a truncated key
+        auto deep = [](int levels, const std::string & leaf) {
+            std::string s = "\"" + leaf + "\"";
+            for (int i = 0; i < levels; ++i) { s = "{\"a\":" + s + "}"; }
+            return s;
+        };
+        J m = start(); int id = 0;
+        for (int i = 0; i < 6; ++i) { turn(m, id, {{"deep", deep(70, "one"), ERR}}); }
+        const auto r = run(m);
+        CHECK(r.level == al::LEVEL_NONE);
+        uint64_t v = 0;
+        CHECK(!al::signature("deep", P(deep(70, "two")), v));
+        CHECK(!al::is_blocked(r, "deep", P(deep(70, "two"))));
+        CHECK(al::signature("deep", P(deep(20, "two")), v));   // within the limit: fine
+    }
+    {   // removal notice and response field describe the calls really removed
+        J m = start(); int id = 0;
+        for (int i = 0; i < 6; ++i) { turn(m, id, {{"read", "{}", ERR}}); }
+        for (int i = 0; i < 5; ++i) { turn(m, id, {{"read", "{}", ERR}, {"write", "{}", "Error: denied"}}); }
+        const auto r = run(m);
+        CHECK(r.level == al::LEVEL_BLOCK);
+        J resp = P(R"({"choices":[{"finish_reason":"tool_calls","message":{"content":null,"tool_calls":[{"function":{"name":"write","arguments":"{}"}}]}}]})");
+        CHECK(al::filter_response(resp, r) == 1);
+        const std::string note = resp.at("choices").at(0).at("message").at("content").get<std::string>();
+        CHECK(note.find("write") != std::string::npos && note.find("read") == std::string::npos);
+        CHECK(resp.at("agent_loop_guard").at("names").get<std::string>() == "write");
+        CHECK(resp.at("agent_loop_guard").at("count").get<int>() == 5);
+        // a multi-choice reply: each choice filtered
+        J two = P(R"({"choices":[{"finish_reason":"tool_calls","message":{"tool_calls":[{"function":{"name":"write","arguments":"{}"}}]}},
+                                 {"finish_reason":"tool_calls","message":{"tool_calls":[{"function":{"name":"other","arguments":"{}"}}]}}]})");
+        CHECK(al::filter_response(two, r) == 1);
+        CHECK(two.at("choices").at(1).at("message").at("tool_calls").size() == 1);
+    }
+
     // --- untrusted input must not throw
     {
         const char * bad[] = {
@@ -263,9 +345,9 @@ static void agent_loop_tests() {
             m.push_back(P(R"({"role":"tool","content":"Error: nope"})"));
         }
         CHECK(run(m).level == al::LEVEL_BLOCK);
-        CHECK(al::signature("a", J::parse("{}")) == al::signature("a", J(std::string(""))));   // empty args = {}
+        CHECK(sg("a", J::parse("{}")) == sg("a", J(std::string(""))));   // empty args = {}
         J d = P(R"({"a":[1,{"z":1,"y":2}]})"), e = P(R"({"a":[1,{"y":2,"z":1}]})"), f = P(R"({"a":[{"y":2,"z":1},1]})");
-        CHECK(al::signature("t", d) == al::signature("t", e) && al::signature("t", d) != al::signature("t", f));
+        CHECK(sg("t", d) == sg("t", e) && sg("t", d) != sg("t", f));
     }
 
     // --- bounded cost: hundreds of messages with very large results
@@ -274,7 +356,7 @@ static void agent_loop_tests() {
         const std::string big(2 * 1024 * 1024, 'x');
         for (int i = 0; i < 300; ++i) { turn(m, id, {{"read", "{\"i\":" + std::to_string(i % 7) + "}", big + std::to_string(i)}}); }
         CHECK(run(m).level == al::LEVEL_NONE);
-        for (int i = 0; i < 6; ++i) { turn(m, id, {{"read", "{}", big}}); }
+        for (int i = 0; i < 6; ++i) { turn(m, id, {{"read", "{}", "Error: " + big}}); }
         CHECK(run(m).level == al::LEVEL_BLOCK);
     }
     // mode parsing

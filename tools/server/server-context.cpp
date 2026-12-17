@@ -16706,6 +16706,8 @@ void server_routes::init_routes() {
         auto warm_src = warm_source(body); // copy before parsing, which edits body
         // agent failure-loop guard: off unless --agent-loop-guard or the per-request field turns it on; off touches nothing
         std::shared_ptr<const agent_loop::report> loop_rep;
+        bool loop_warned = false;
+        std::string loop_reason;
         {
             agent_loop::config lcfg;
             lcfg.mode     = params.agent_loop_mode;
@@ -16724,9 +16726,11 @@ void server_routes::init_routes() {
                         rep.level = agent_loop::LEVEL_WARN;
                         rep.blocked.clear();
                     }
-                    SRV_WRN("agent-loop-guard ENGAGED: %s (%s)\n", rep.reason.c_str(), rep.level == agent_loop::LEVEL_BLOCK ? "block armed" : "warning appended");
-                    agent_loop::apply_warning(body["messages"], rep.note);
-                    loop_rep = std::make_shared<const agent_loop::report>(std::move(rep));
+                    loop_warned = agent_loop::apply_warning(body["messages"], rep.note);
+                    loop_reason = rep.reason;
+                    if (rep.level == agent_loop::LEVEL_BLOCK || loop_warned) {
+                        loop_rep = std::make_shared<const agent_loop::report>(std::move(rep));
+                    }
                 }
             }
         }
@@ -16737,6 +16741,9 @@ void server_routes::init_routes() {
             meta->chat_params,
             files,
             session);
+        if (loop_warned) {
+            SRV_WRN("agent-loop-guard ENGAGED: warning appended to the prompt (%s)\n", loop_reason.c_str());
+        }
         return handle_completions_impl(
             req,
             SERVER_TASK_TYPE_COMPLETION,
