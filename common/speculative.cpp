@@ -4029,9 +4029,7 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
             win_defer     = false;
             defer_enabled = false;
         }
-        if (device_feedback && same_position_draft) {
-            SPC_INF("%s", "[GEMMA4-FB] READY: assistant hidden state can stay on device between draft steps (LLAMA_GEMMA4_DEVICE_FEEDBACK=1); ENGAGED follows at the first continuation step\n");
-        } else if (device_feedback) {
+        if (device_feedback && !same_position_draft) {
             SPC_INF("%s", "sequential MTP: helper hidden feedback stays on device (LLAMA_MTP_DEVICE_FEEDBACK)\n");
         } else if (gemma_fb) {
             SPC_INF("%s", "[GEMMA4-FB] not engaged: the assistant context is not eligible (needs one user, one GPU, masked nextn rows); host path\n");

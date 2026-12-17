@@ -927,7 +927,7 @@ static void run_gemma4_device_feedback(bool cuda) {
         for (ggml_backend_buffer_type_t cpu_buft : { ggml_backend_dev_buffer_type(ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_CPU)),
                                                      ggml_backend_dev_host_buffer_type(device) }) {
         require(cpu_buft != nullptr, "host buffer type is available");
-        for (const char * name : { "post_projection", "pre_projection" }) {
+        for (const char * name : { "nextn\\.post_projection", "nextn\\.pre_projection" }) {
         const llama_model_tensor_buft_override overrides[] = { { name, cpu_buft }, { nullptr, nullptr } };
         model_geometry g2;
         g2.layers = 2;

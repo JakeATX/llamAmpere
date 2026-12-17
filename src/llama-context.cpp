@@ -8542,7 +8542,7 @@ bool llama_context::mtp_device_feedback_init() {
         }
         const llama_model * model_other = cparams.ctx_other ? llama_get_model(cparams.ctx_other) : nullptr;
         const char * cpu_ok = getenv("LLAMA_GEMMA4_DEVICE_FEEDBACK_CPU");
-        const bool gpu = one_dev && (ggml_backend_dev_type(model.dev_output()) == GGML_BACKEND_DEVICE_TYPE_GPU ||
+        const bool gpu = one_dev && (strncmp(ggml_backend_dev_name(model.dev_output()), "CUDA", 4) == 0 || // only CUDA has the card-to-card row copy
                 (cpu_ok && strcmp(cpu_ok, "1") == 0));
         // the target must sit wholly on the same device (a second GPU would be a second card), and the post-projection
         // weight must really live on that device: a tensor override can put it on the CPU, and the scheduler then runs the
