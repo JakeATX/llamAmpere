@@ -2110,6 +2110,9 @@ int main(int argc, char ** argv) {
                 return 2;
             }
             if (!alloc_name_to_idx.count(tname)) {
+                if (allow_partial_cal) {
+                    continue; // Global plan file applied to a partial/single-layer mini-GGUF
+                }
                 fprintf(stderr, "ERROR: unknown tensor '%s' on line %u in --plan-file '%s'\n",
                         tname.c_str(), line_no, plan_file_path.c_str());
                 cleanup_in();
