@@ -36,6 +36,8 @@ static const common_speculative_family_default common_speculative_family_default
     // (common/arch-defaults.cpp, "spec"), applied by common_speculative_apply_file_default below.
     { "qwen35",   true, "MTP drafter", COMMON_SPECULATIVE_TYPE_DRAFT_MTP_ADAPTIVE, 4, 3, 0.0f, "auto" },
     { "qwen4exp", true, "MTP drafter", COMMON_SPECULATIVE_TYPE_DRAFT_MTP_ADAPTIVE, 4, 3, 0.0f, "auto" },
+    // NemoChonk (Mistral 5): MTP depth 3, no vocab map (no built-in shortlist for its 262,144-token vocabulary); ungated, see M5-PORT.md
+    { "nemochonk", true, "MTP drafter", COMMON_SPECULATIVE_TYPE_DRAFT_MTP_ADAPTIVE, 3, 2, 0.0f, "" },
 };
 
 const common_speculative_family_default * common_speculative_family_default_find(const std::string & arch, uint32_t n_nextn) {

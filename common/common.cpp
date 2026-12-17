@@ -1347,6 +1347,9 @@ common_gguf_info common_get_gguf_info(const std::string & fname) {
         return info;
     }
     info.arch = arch;
+    if (arch == "nemochonk") {
+        llm_ffn_exps_hot_offload() = true; // [M5-PORT] hot bucket offloads like cold, see common.h
+    }
 
     const int64_t type_id = gguf_find_key(gguf_ctx.get(), (arch + ".decision.type").c_str());
     if (type_id < 0) {

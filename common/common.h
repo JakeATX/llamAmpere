@@ -1820,7 +1820,18 @@ const char * const LLM_KV_SPLIT_TENSORS_COUNT = "split.tensors.count";
 
 // Keep _exps_hot. unmatched so always-resident GPU hot banks ([MOE-BANK] and [B2] hot buckets) stay on GPU
 // while monolithic _exps. and [B2] _exps_cold. tensors offload to CPU / [MOE-CACHE].
-const char * const LLM_FFN_EXPS_REGEX = "\\.ffn_(up|down|gate|gate_up)_(ch|)exps(_cold)?\\.";
+// [M5-PORT, MERGE CHECK against the v0.9.1 DeepSeek fit fix in this same code] NemoChonk's [B2] hot group is a bucket of up to ~40%
+// of every layer, not a small always-resident bank: for that arch _exps_hot. must offload and cache like _cold (set when the
+// gguf probe reads general.architecture == "nemochonk", sticky). Every other arch keeps the pattern above unchanged.
+inline bool & llm_ffn_exps_hot_offload() {
+    static bool v = false;
+    return v;
+}
+inline const char * llm_ffn_exps_regex() {
+    return llm_ffn_exps_hot_offload() ? "\\.ffn_(up|down|gate|gate_up)_(ch|)exps(_cold|_hot)?\\."
+                                      : "\\.ffn_(up|down|gate|gate_up)_(ch|)exps(_cold)?\\.";
+}
+#define LLM_FFN_EXPS_REGEX (llm_ffn_exps_regex())
 
 const char * const LLM_FFN_DENSE_REGEX = "\\.ffn_(up|down|gate)\\.";
 
