@@ -2,7 +2,7 @@
 // Fused activation-prep kernels for AIT2/AIT3/AIT4 (k_ait_actq) and AIT5_U (rq4::quantize_act):
 //   1. {UNARY(SILU), MUL} + k_ait_actq(W_down) + optional Y_down zeroing (zero-ULP bit-exact)
 //   2. {ADD, RMS_NORM, MUL} / {RMS_NORM, MUL} + 1..2 k_ait_actq(W0[, W1]) + optional AIT5_U ai_prep_cache
-// Opt-in / kill switch: GGML_CUDA_AIT_FUSE_ACT=0|1 (stats: GGML_CUDA_AIT_FUSE_STATS=1).
+// Opt-in / kill switch: GGML_CUDA_AIT_FUSE_ACT=0|1|2, 2 = only the 0-ULP SwiGLU fusion (stats: GGML_CUDA_AIT_FUSE_STATS=1).
 
 #include "common.cuh"
 #include <stdint.h>
