@@ -25,9 +25,11 @@ public:
     // the device that caches layer il
     ggml_backend_t backend(int32_t il) const;
 
-    // resolve the internal cache layer index for expert weight tensor w (equals fallback_il on unsplit models;
-    // distinguishes hot vs cold host buckets on B2 static 2-bucket split layers).
-    int32_t layer_for_experts(const ggml_tensor * w, int32_t fallback_il) const;
+    // resolve the internal cache layer index for expert weight tensor w at logical model layer model_il:
+    // returns -1 if w is uncached (never aliasing onto another bucket's layer), preserves model_il on
+    // looped-layer revisits (never collapsing to canon[model_il]), and offsets by +n_model_layers for
+    // host-cached cold buckets on B2 static 2-bucket split models.
+    int32_t layer_for_experts(const ggml_tensor * w, int32_t model_il) const;
 
     // the slot map of layer il, if its experts can be read from the cache for n_tokens tokens, nullptr otherwise
     // cpu_part: the graph computes the misses in the CPU map of the layer (see get_cpu_map)
@@ -142,3 +144,15 @@ using llama_moe_cache_ptr = std::unique_ptr<llama_moe_cache>;
 
 // fork (INKSMALL2): host expert bytes the MoE cache could hold (looped layers once); 0 = nothing to cache
 size_t llama_moe_cache_host_expert_bytes(const llama_model & model);
+
+// Pure cache-layer resolver used by llama_moe_cache::layer_for_experts() (unit-tested directly):
+//   - binding_il < 0 (tensor not cached) -> -1 (no cross-bucket aliasing)
+//   - binding_il >= 0 -> preserves model_il (including looped revisits where model_il != canon[model_il])
+//     and adds +n_model_layers iff binding_il belongs to a B2 cold bucket (>= n_model_layers).
+static inline int32_t llama_moe_cache_resolve_layer(int32_t binding_il, int32_t model_il, size_t n_model_layers) {
+    if (binding_il < 0 || model_il < 0 || (size_t) model_il >= n_model_layers) {
+        return -1;
+    }
+    const bool is_cold = (size_t) binding_il >= n_model_layers;
+    return is_cold ? (model_il + (int32_t) n_model_layers) : model_il;
+}

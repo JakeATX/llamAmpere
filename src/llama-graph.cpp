@@ -5107,6 +5107,9 @@ llm_graph_moe_cache_slots llm_graph_context::build_moe_cache_slots(
     }
     const ggml_tensor * ref_w = down_exps ? down_exps : (gate_up_exps ? gate_up_exps : gate_exps);
     const int32_t cache_il = moe_cache->layer_for_experts(ref_w, il);
+    if (cache_il < 0) {
+        return { nullptr, nullptr };
+    }
     // Always update per-layer decode_weights (cleared to nullptr on prompt batches so prefill is 100% lossless).
     moe_cache->set_decode_weights(cache_il, allow_ssd_skip ? weights : nullptr);
 

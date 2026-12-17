@@ -277,8 +277,12 @@ void llama_moe_ram_tier_setup(const llama_model & model, llama_model_loader & ml
     const int n_threads = ram_setup_threads();
     auto tier = std::make_unique<llama_moe_ram_tier>(plan.budget_bytes, n_threads);
 
+#ifdef LLAMA_MOE_RAM_SETUP_LINUX
     const char * drop_env = getenv("LLAMA_MOE_RAM_DROP");
     const bool drop = drop_env == nullptr || strcmp(drop_env, "0") != 0;
+#else
+    const bool drop = false;
+#endif
     size_t n_reg = 0;
     for (const cand & c : cands) {
         const char * mpath = (c.file_idx < mirror_paths.size() && !mirror_paths[c.file_idx].empty())
@@ -317,15 +321,20 @@ void llama_moe_ram_tier_setup(const llama_model & model, llama_model_loader & ml
     const llama_moe_ram_stats st = tier->stats();
     llama_moe_ram_tier_global_set(std::move(tier));
     LLAMA_LOG_WARN("%s: [MOE-RAM-TIER] active (%s): %zu expert tensors (%.2f GiB on storage) behind %.1f / %.1f MiB "
-            "bounded hot-RAM pool (%zu slots across %zu size classes, %s, direct-IO %llu/%zu, dual-NVMe mirror %llu/%zu (%zu shards), %d threads, %s page cache%s)\n",
+            "bounded hot-RAM pool (%zu slots across %zu size classes, %s, direct-IO %llu/%zu (%zu open handles), "
+            "dual-NVMe mirror %llu/%zu (%zu shards, %zu open handles), %d threads, %s page cache%s)\n",
             __func__, plan.reason, n_reg, total_host_bytes / 1073741824.0,
             st.allocated / 1048576.0, st.budget / 1048576.0,
             st.total_slots, st.n_pools,
             st.pinned ? "CUDA-pinned" : "unpinned",
-            (unsigned long long) st.direct_files, n_reg,
-            (unsigned long long) st.mirror_files, n_reg, n_mirror_shards,
+            (unsigned long long) st.direct_files, n_reg, st.open_primary_handles,
+            (unsigned long long) st.mirror_files, n_reg, n_mirror_shards, st.open_mirror_handles,
             n_threads,
+#ifdef LLAMA_MOE_RAM_SETUP_LINUX
             drop ? "dropped" : "kept",
+#else
+            "OS-managed",
+#endif
             n_prefilled > 0 ? ", STRP warm-seeded" : "");
 #endif
 }

@@ -5,6 +5,7 @@
 #include "ggml-backend.h"
 #include "ggml-cpu.h"
 #include "../src/llama-moe-bucket.h"
+#include "../src/llama-moe-cache.h"
 
 #include <cmath>
 #include <cstdint>
@@ -73,6 +74,26 @@ static int test_perm_validation() {
     }
     CHECK(hmap[(size_t) E] == -1.0f && cmap[(size_t) E] == -1.0f, "sentinel entry at index E must be -1.0f");
     printf("  [PASS] test_perm_validation (bijection, rejection, expand_maps + sentinel)\n");
+    return 0;
+}
+
+static int test_cache_layer_resolution() {
+    const size_t N = 24;
+    // 1. Looped-model canonical revisit: canonical layer 3 revisited at logical layer 15 MUST return 15 (NOT 3!)
+    CHECK(llama_moe_cache_resolve_layer(/*binding_il=*/ 3, /*model_il=*/ 15, N) == 15,
+          "looped hot/unsplit revisit must preserve model_il, not collapse to canon[il]");
+    // 2. Looped B2 cold bucket revisit: canonical cold slot N+3 revisited at logical layer 15 MUST return N+15 (NOT N+3!)
+    CHECK(llama_moe_cache_resolve_layer(/*binding_il=*/ (int32_t) (N + 3), /*model_il=*/ 15, N) == (int32_t) (N + 15),
+          "looped cold revisit must preserve model_il + n_model_layers");
+    // 3. Uncached VRAM-resident tensor (not in bindings -> binding_il == -1) MUST return -1 (zero aliasing!)
+    CHECK(llama_moe_cache_resolve_layer(/*binding_il=*/ -1, /*model_il=*/ 5, N) == -1,
+          "uncached tensor must return -1 and never alias onto another bucket's layer");
+    // 4. Out-of-bounds model_il MUST return -1
+    CHECK(llama_moe_cache_resolve_layer(/*binding_il=*/ 0, /*model_il=*/ -1, N) == -1,
+          "negative model_il must return -1");
+    CHECK(llama_moe_cache_resolve_layer(/*binding_il=*/ 0, /*model_il=*/ (int32_t) N, N) == -1,
+          "OOB model_il must return -1");
+    printf("  [PASS] test_cache_layer_resolution (looped revisits preserve model_il; uncached returns -1)\n");
     return 0;
 }
 
@@ -700,6 +721,7 @@ int main() {
     ggml_backend_load_all();
 
     if (test_perm_validation() != 0) return 1;
+    if (test_cache_layer_resolution() != 0) return 1;
     if (test_regex_classification() != 0) return 1;
 
     ggml_backend_t gpu = nullptr;

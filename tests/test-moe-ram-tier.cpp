@@ -479,6 +479,9 @@ int main() {
             CHECK(tier.add(host_b, fd, head_b, stride_b, n_exp, 0, &tier, mname.data()));
             CHECK(tier.finalize(false));
             CHECK(tier.stats().mirror_files == 2);
+            // P1 FD deduplication: 2 tensors from the same shard share exactly 1 primary + 1 mirror OS handle!
+            CHECK(tier.stats().open_primary_handles == 1);
+            CHECK(tier.stats().open_mirror_handles  == 1);
 
             std::vector<std::pair<const void *, size_t>> batch;
             for (int e = 0; e < n_exp; ++e) {
@@ -502,6 +505,26 @@ int main() {
             CHECK(st.primary_ema_bw > 0.0);
             CHECK(st.mirror_ema_bw > 0.0);
             tier.print_stats("test-dual-nvme-live");
+            // Verify partial remove() keeps shared shard handles alive until last owner detaches
+            {
+                const size_t budget2 = 4u << 20;
+                int owner1 = 1, owner2 = 2;
+                llama_moe_ram_tier t2(budget2, 4);
+                CHECK(t2.add(host_a, fd, head_a, stride_a, n_exp, 0, &owner1, mname.data()));
+                CHECK(t2.add(host_b, fd, head_b, stride_b, n_exp, 0, &owner2, mname.data()));
+                CHECK(t2.finalize(false));
+                CHECK(t2.stats().open_primary_handles == 1);
+                CHECK(t2.stats().open_mirror_handles  == 1);
+                t2.remove(&owner1);
+                CHECK(t2.stats().open_primary_handles == 1);
+                CHECK(t2.stats().open_mirror_handles  == 1);
+                std::vector<char> out_b(stride_b);
+                CHECK(t2.read(host_b + 2 * stride_b, stride_b, out_b.data()));
+                CHECK(memcmp(out_b.data(), file_b(2 * stride_b), stride_b) == 0);
+                t2.remove(&owner2);
+                CHECK(t2.stats().open_primary_handles == 0);
+                CHECK(t2.stats().open_mirror_handles  == 0);
+            }
         }
 
         // 7b. Dynamic faster-drive weighting under (in_flight + req) / ema_bw

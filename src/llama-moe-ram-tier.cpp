@@ -15,6 +15,7 @@
 #include <limits>
 #include <map>
 #include <mutex>
+#include <string>
 #include <thread>
 #include <unordered_map>
 
@@ -259,21 +260,23 @@ struct ram_pool {
 };
 
 struct ram_region {
-    const char *    host          = nullptr;
-    size_t          nbytes        = 0; // n_expert * stride
-    size_t          stride        = 0;
-    int64_t         n_expert      = 0;
-    size_t          file_offset   = 0;
-    ram_file_handle handle        = ram_invalid_handle;
-    bool            direct        = false;
-    ram_file_handle mirror_handle = ram_invalid_handle;
-    bool            mirror_direct = false;
-    int32_t         layer         = -1;
-    const void *    owner         = nullptr;
-    int64_t         first         = 0; // global id of expert 0
-    size_t          pool_idx      = 0; // index into pools[]
-    size_t          used_slots    = 0; // resident slots belonging to this region
-    bool            live          = true;
+    const char *    host            = nullptr;
+    size_t          nbytes          = 0; // n_expert * stride
+    size_t          stride          = 0;
+    int64_t         n_expert        = 0;
+    size_t          file_offset     = 0;
+    ram_file_handle handle          = ram_invalid_handle;
+    bool            direct          = false;
+    ram_file_handle mirror_handle   = ram_invalid_handle;
+    bool            mirror_direct   = false;
+    int             primary_fd_key  = -1;
+    std::string     mirror_path_key;
+    int32_t         layer           = -1;
+    const void *    owner           = nullptr;
+    int64_t         first           = 0; // global id of expert 0
+    size_t          pool_idx        = 0; // index into pools[]
+    size_t          used_slots      = 0; // resident slots belonging to this region
+    bool            live            = true;
 };
 
 // Fixed worker thread pool: run(jobs) executes all jobs on workers + calling thread.
@@ -671,14 +674,26 @@ struct llama_moe_ram_tier::impl {
     std::vector<ram_entry> entries;
     std::vector<ram_pool> pools;
 
+    // Deduplicated per-shard OS file handles (O(shards) instead of O(tensors); avoids ulimit -n EMFILE on 552B B2 models).
+    struct shared_handle {
+        ram_file_handle handle = ram_invalid_handle;
+        bool            direct = false;
+        size_t          refs   = 0;
+    };
+    std::unordered_map<int, shared_handle>         primary_handles;
+    std::unordered_map<std::string, shared_handle> mirror_handles;
+
     uint64_t cur_epoch = 2;
     llama_moe_ram_stats st;
     ram_reader_pool reader;
 
-    // Dual-NVMe drive scheduler state (0 = primary, 1 = mirror).
-    mutable std::mutex mtx_sched;
-    ram_drive_state    drives[2];
-    bool               freeze_ema = false;
+    // Dual-NVMe drive scheduler state (0 = primary, 1 = mirror) + mirror consecutive-error circuit-breaker.
+    mutable std::mutex    mtx_sched;
+    ram_drive_state       drives[2];
+    bool                  freeze_ema = false;
+    std::atomic<uint32_t> mirror_consec_errors{0};
+    std::atomic<bool>     mirror_disabled{false};
+    static constexpr uint32_t k_mirror_err_limit = 8;
 
     int acquire_drive(bool has_mirror, size_t req_bytes) {
         std::lock_guard<std::mutex> lk(mtx_sched);
@@ -736,18 +751,32 @@ struct llama_moe_ram_tier::impl {
         }
     }
 
+    void note_mirror_result(bool ok) {
+        if (ok) {
+            mirror_consec_errors.store(0, std::memory_order_relaxed);
+            return;
+        }
+        const uint32_t n = mirror_consec_errors.fetch_add(1, std::memory_order_acq_rel) + 1;
+        if (n >= k_mirror_err_limit && !mirror_disabled.exchange(true, std::memory_order_acq_rel)) {
+            fprintf(stderr, "llama_moe_ram_tier: [MOE-RAM-TIER] mirror drive disabled after %u consecutive I/O errors; falling back to primary only\n", n);
+        }
+    }
+
     bool read_region_into(const ram_region & r, size_t offset_in_region, size_t len, void * dst, uint64_t & bytes_read_out) {
         const size_t f    = r.file_offset + offset_in_region;
         const size_t fa   = f & ~(ram_tier_align - 1);
         const size_t fe   = align_up(f + len, ram_tier_align);
         const size_t span = fe - fa;
-        const bool has_mirror = ram_handle_valid(r.mirror_handle);
+        const bool has_mirror = ram_handle_valid(r.mirror_handle) && !mirror_disabled.load(std::memory_order_acquire);
         const int d0 = acquire_drive(has_mirror, span);
         size_t done = 0;
         bool ok = pread_handle_into(d0 == 1 ? r.mirror_handle : r.handle,
                                     d0 == 1 ? r.mirror_direct : r.direct,
                                     f, len, dst, done);
         release_drive(d0, span, done, ok);
+        if (d0 == 1) {
+            note_mirror_result(ok);
+        }
         bytes_read_out += done;
         if (!ok && has_mirror) {
             const int d1 = 1 - d0;
@@ -757,6 +786,9 @@ struct llama_moe_ram_tier::impl {
                                    d1 == 1 ? r.mirror_direct : r.direct,
                                    f, len, dst, done2);
             release_drive(d1, span, done2, ok);
+            if (d1 == 1) {
+                note_mirror_result(ok);
+            }
             bytes_read_out += done2;
         }
         return ok;
@@ -782,17 +814,49 @@ struct llama_moe_ram_tier::impl {
     ~impl() {
         release_pools();
         for (auto & r : regions) {
-            release_region(r);
+            release_region_locked(r);
         }
+        for (auto & kv : primary_handles) {
+            ram_close_handle(kv.second.handle);
+        }
+        for (auto & kv : mirror_handles) {
+            ram_close_handle(kv.second.handle);
+        }
+        primary_handles.clear();
+        mirror_handles.clear();
     }
 
-    static void release_region(ram_region & r) {
+    void release_region_locked(ram_region & r) {
         if (!r.live) {
             return;
         }
-        ram_close_handle(r.handle);
-        ram_close_handle(r.mirror_handle);
-        r.live = false;
+        if (r.primary_fd_key >= 0) {
+            auto it = primary_handles.find(r.primary_fd_key);
+            if (it != primary_handles.end()) {
+                if (it->second.refs > 1) {
+                    it->second.refs--;
+                } else {
+                    ram_close_handle(it->second.handle);
+                    primary_handles.erase(it);
+                }
+            }
+            r.primary_fd_key = -1;
+        }
+        if (!r.mirror_path_key.empty()) {
+            auto it = mirror_handles.find(r.mirror_path_key);
+            if (it != mirror_handles.end()) {
+                if (it->second.refs > 1) {
+                    it->second.refs--;
+                } else {
+                    ram_close_handle(it->second.handle);
+                    mirror_handles.erase(it);
+                }
+            }
+            r.mirror_path_key.clear();
+        }
+        r.handle        = ram_invalid_handle;
+        r.mirror_handle = ram_invalid_handle;
+        r.live          = false;
     }
 
     void release_stream_scratch() {
@@ -1062,6 +1126,11 @@ bool llama_moe_ram_tier::add(const void * host, int fd, size_t file_offset, size
     if ((size_t) n_expert > SIZE_MAX / stride) {
         return false;
     }
+
+    const std::string mkey = (mirror_path != nullptr && *mirror_path != '\0') ? std::string(mirror_path) : std::string();
+    ram_file_handle cached_primary    = ram_invalid_handle;
+    bool            need_open_primary = true;
+    bool            need_open_mirror  = !mkey.empty();
     {
         std::lock_guard<std::mutex> lk(pimpl->mtx);
         if (pimpl->is_finalized) {
@@ -1070,37 +1139,97 @@ bool llama_moe_ram_tier::add(const void * host, int fd, size_t file_offset, size
         if (pimpl->find_locked(host, 1) != nullptr) {
             return false;
         }
+        auto pit = pimpl->primary_handles.find(fd);
+        if (pit != pimpl->primary_handles.end() && ram_handle_valid(pit->second.handle)) {
+            cached_primary    = pit->second.handle;
+            need_open_primary = false;
+        }
+        if (need_open_mirror) {
+            auto mit = pimpl->mirror_handles.find(mkey);
+            if (mit != pimpl->mirror_handles.end() && ram_handle_valid(mit->second.handle)) {
+                need_open_mirror = false;
+            }
+        }
     }
 
-    bool direct = false;
-    ram_file_handle primary_h = ram_open_primary(fd, file_offset, direct);
-    if (!ram_handle_valid(primary_h)) {
-        return false;
+    ram_file_handle new_primary = ram_invalid_handle;
+    bool            new_primary_direct = false;
+    if (need_open_primary) {
+        new_primary = ram_open_primary(fd, file_offset, new_primary_direct);
+        if (!ram_handle_valid(new_primary)) {
+            return false;
+        }
     }
-    bool mirror_direct = false;
-    ram_file_handle mirror_h = ram_open_mirror(primary_h, mirror_path, file_offset, mirror_direct);
+    ram_file_handle new_mirror = ram_invalid_handle;
+    bool            new_mirror_direct = false;
+    if (need_open_mirror) {
+        const ram_file_handle ref_pri = need_open_primary ? new_primary : cached_primary;
+        new_mirror = ram_open_mirror(ref_pri, mkey.c_str(), file_offset, new_mirror_direct);
+    }
 
     std::lock_guard<std::mutex> lk(pimpl->mtx);
     auto & P = *pimpl;
     if (P.is_finalized || P.find_locked(host, 1) != nullptr) {
-        ram_close_handle(primary_h);
-        ram_close_handle(mirror_h);
+        ram_close_handle(new_primary);
+        ram_close_handle(new_mirror);
         return false;
     }
 
+    // Bind or deduplicate primary handle for this shard fd.
+    auto pit = P.primary_handles.find(fd);
+    if (pit == P.primary_handles.end()) {
+        if (!ram_handle_valid(new_primary)) {
+            ram_close_handle(new_mirror);
+            return false;
+        }
+        pit = P.primary_handles.emplace(fd, impl::shared_handle{ new_primary, new_primary_direct, 0 }).first;
+        new_primary = ram_invalid_handle; // ownership transferred
+    } else {
+        ram_close_handle(new_primary); // another caller opened it concurrently
+    }
+    pit->second.refs++;
+    const ram_file_handle use_primary        = pit->second.handle;
+    const bool            use_primary_direct = pit->second.direct;
+
+    // Bind or deduplicate mirror handle for this mirror shard path.
+    ram_file_handle use_mirror        = ram_invalid_handle;
+    bool            use_mirror_direct = false;
+    std::string     use_mirror_key;
+    if (!mkey.empty()) {
+        auto mit = P.mirror_handles.find(mkey);
+        if (mit == P.mirror_handles.end()) {
+            if (ram_handle_valid(new_mirror)) {
+                mit = P.mirror_handles.emplace(mkey, impl::shared_handle{ new_mirror, new_mirror_direct, 0 }).first;
+                new_mirror = ram_invalid_handle; // ownership transferred
+            }
+        } else {
+            ram_close_handle(new_mirror);
+        }
+        if (mit != P.mirror_handles.end() && ram_handle_valid(mit->second.handle)) {
+            mit->second.refs++;
+            use_mirror        = mit->second.handle;
+            use_mirror_direct = mit->second.direct;
+            use_mirror_key    = mkey;
+        }
+    } else {
+        ram_close_handle(new_mirror);
+    }
+
     ram_region r;
-    r.host          = (const char *) host;
-    r.stride        = stride;
-    r.n_expert      = n_expert;
-    r.nbytes        = stride * (size_t) n_expert;
-    r.file_offset   = file_offset;
-    r.handle        = primary_h;
-    r.direct        = direct;
-    r.mirror_handle = mirror_h;
-    r.mirror_direct = mirror_direct;
-    r.layer         = layer;
-    r.owner         = owner;
-    r.first         = (int64_t) P.entries.size();
+    r.host            = (const char *) host;
+    r.stride          = stride;
+    r.n_expert        = n_expert;
+    r.nbytes          = stride * (size_t) n_expert;
+    r.file_offset     = file_offset;
+    r.handle          = use_primary;
+    r.direct          = use_primary_direct;
+    r.mirror_handle   = use_mirror;
+    r.mirror_direct   = use_mirror_direct;
+    r.primary_fd_key  = fd;
+    r.mirror_path_key = std::move(use_mirror_key);
+    r.layer           = layer;
+    r.owner           = owner;
+    r.first           = (int64_t) P.entries.size();
 
     const size_t ridx = P.regions.size();
     P.entries.resize(P.entries.size() + (size_t) n_expert);
@@ -1111,9 +1240,9 @@ bool llama_moe_ram_tier::add(const void * host, int fd, size_t file_offset, size
     if (layer >= 0) {
         P.by_layer[layer].push_back(ridx);
     }
-    P.regions.push_back(r);
-    P.st.direct_files += direct ? 1 : 0;
-    P.st.mirror_files += ram_handle_valid(mirror_h) ? 1 : 0;
+    P.regions.push_back(std::move(r));
+    P.st.direct_files += use_primary_direct ? 1 : 0;
+    P.st.mirror_files += ram_handle_valid(use_mirror) ? 1 : 0;
     return true;
 }
 
@@ -1383,7 +1512,7 @@ void llama_moe_ram_tier::remove(const void * owner) {
         }
         r.used_slots = 0;
         P.by_host.erase((uintptr_t) r.host);
-        impl::release_region(r);
+        P.release_region_locked(r);
     }
     if (P.by_host.empty()) {
         P.by_layer.clear();
@@ -1831,12 +1960,14 @@ bool llama_moe_ram_tier::read(const void * host, size_t len, void * dst) {
 llama_moe_ram_stats llama_moe_ram_tier::stats() const {
     std::lock_guard<std::mutex> lk(pimpl->mtx);
     llama_moe_ram_stats s = pimpl->st;
-    s.primary_reads  = pimpl->drives[0].reads.load(std::memory_order_relaxed);
-    s.mirror_reads   = pimpl->drives[1].reads.load(std::memory_order_relaxed);
-    s.primary_bytes  = pimpl->drives[0].bytes.load(std::memory_order_relaxed);
-    s.mirror_bytes   = pimpl->drives[1].bytes.load(std::memory_order_relaxed);
-    s.primary_ema_bw = pimpl->drives[0].load_bw();
-    s.mirror_ema_bw  = pimpl->drives[1].load_bw();
+    s.primary_reads        = pimpl->drives[0].reads.load(std::memory_order_relaxed);
+    s.mirror_reads         = pimpl->drives[1].reads.load(std::memory_order_relaxed);
+    s.primary_bytes        = pimpl->drives[0].bytes.load(std::memory_order_relaxed);
+    s.mirror_bytes         = pimpl->drives[1].bytes.load(std::memory_order_relaxed);
+    s.primary_ema_bw       = pimpl->drives[0].load_bw();
+    s.mirror_ema_bw        = pimpl->drives[1].load_bw();
+    s.open_primary_handles = pimpl->primary_handles.size();
+    s.open_mirror_handles  = pimpl->mirror_handles.size();
     return s;
 }
 

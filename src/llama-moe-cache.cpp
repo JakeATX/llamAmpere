@@ -605,6 +605,7 @@ struct llama_moe_cache::impl {
     }();
 
     int32_t n_expert_used;
+    size_t  n_model_layers = 0;
 
     stats stats_small; // up to 8 tokens per ubatch
     stats stats_large;
@@ -1012,9 +1013,9 @@ struct llama_moe_cache::impl {
     impl(const llama_model & model, bool no_alloc, const std::vector<ggml_backend_t> & backends, const std::vector<ggml_backend_buffer_type_t> & bufts, size_t size, float cpu_share, bool ploan, int32_t moe_prefetch,
          const std::vector<std::pair<ggml_backend_dev_t, size_t>> & dev_budgets) :
             n_expert_used(model.hparams.n_expert_used_max()),
+            n_model_layers(model.layers.size()),
             layers(model.has_moe_bucket_splits ? model.layers.size() * 2 : model.layers.size()),
             cpu_share(std::clamp(cpu_share, 0.0f, 1.0f)) {
-        const size_t n_model_layers = model.layers.size();
         auto cache_layer_experts = [&](size_t cil) {
             return llama_moe_cache_layer_experts_bucket(model.layers[cil % n_model_layers], cil >= n_model_layers);
         };
@@ -2090,12 +2091,12 @@ struct llama_moe_cache::impl {
         return devices[groups[layers[il].ig].id].backend;
     }
 
-    int32_t layer_for_experts(const ggml_tensor * w, int32_t fallback_il) const {
+    int32_t layer_for_experts(const ggml_tensor * w, int32_t model_il) const {
         if (w == nullptr) {
-            return fallback_il;
+            return -1;
         }
         const auto it = bindings.find(w);
-        return it != bindings.end() ? it->second.il : fallback_il;
+        return llama_moe_cache_resolve_layer(it == bindings.end() ? -1 : it->second.il, model_il, n_model_layers);
     }
 
     // fork (INKMISS): staging and admission state of a group's LRU (after every lru.init)
@@ -4846,8 +4847,8 @@ ggml_backend_t llama_moe_cache::backend(int32_t il) const {
     return pimpl->backend(il);
 }
 
-int32_t llama_moe_cache::layer_for_experts(const ggml_tensor * w, int32_t fallback_il) const {
-    return pimpl->layer_for_experts(w, fallback_il);
+int32_t llama_moe_cache::layer_for_experts(const ggml_tensor * w, int32_t model_il) const {
+    return pimpl->layer_for_experts(w, model_il);
 }
 
 ggml_tensor * llama_moe_cache::get_slot_map(int32_t il, int64_t n_tokens, int64_t n_expert_used, bool cpu_part) const {

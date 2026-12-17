@@ -84,8 +84,10 @@ struct llama_moe_ram_stats {
     uint64_t direct_reads = 0; // bytes streamed directly from file via read() without polluting the pool
     uint64_t fallbacks    = 0; // storage reads that failed and fell back to the mapping
     uint64_t prefilled    = 0; // experts warm-seeded from STRP profile at startup
-    uint64_t direct_files   = 0; // registered tensors reading via O_DIRECT / FILE_FLAG_NO_BUFFERING
-    uint64_t mirror_files   = 0; // registered tensors with an active second-drive mirror handle
+    uint64_t direct_files         = 0; // registered tensors reading via O_DIRECT / FILE_FLAG_NO_BUFFERING
+    uint64_t mirror_files         = 0; // registered tensors with an active second-drive mirror handle
+    size_t   open_primary_handles = 0; // deduplicated open primary OS file handles (O(shards), not O(tensors))
+    size_t   open_mirror_handles  = 0; // deduplicated open mirror OS file handles (O(shards), not O(tensors))
     uint64_t primary_reads  = 0; // cold direct-I/O reads dispatched to primary drive
     uint64_t mirror_reads   = 0; // cold direct-I/O reads dispatched to mirror drive
     uint64_t primary_bytes  = 0; // aligned bytes read from primary drive
