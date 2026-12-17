@@ -2120,11 +2120,19 @@ void llama_moe_ram_tier::set_drive_ema_bw_for_test(double, double, bool) {}
 #endif
 
 static std::mutex g_ram_tier_mtx;
-static std::unique_ptr<llama_moe_ram_tier> g_ram_tier;
+static std::shared_ptr<llama_moe_ram_tier> g_ram_tier;
 static std::atomic<llama_moe_ram_tier *> g_ram_tier_fast{nullptr};
 
 llama_moe_ram_tier * llama_moe_ram_tier_global() {
     return g_ram_tier_fast.load(std::memory_order_acquire);
+}
+
+std::shared_ptr<llama_moe_ram_tier> llama_moe_ram_tier_global_shared() {
+    if (g_ram_tier_fast.load(std::memory_order_acquire) == nullptr) {
+        return nullptr;
+    }
+    std::lock_guard<std::mutex> lk(g_ram_tier_mtx);
+    return (g_ram_tier && !g_ram_tier->empty()) ? g_ram_tier : nullptr;
 }
 
 void llama_moe_ram_tier_global_set(std::unique_ptr<llama_moe_ram_tier> tier) {

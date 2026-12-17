@@ -198,6 +198,7 @@ private:
 
 // Process-global active hot-expert RAM tier (nullptr when inactive: zero overhead fast path).
 llama_moe_ram_tier * llama_moe_ram_tier_global();
+std::shared_ptr<llama_moe_ram_tier> llama_moe_ram_tier_global_shared();
 void llama_moe_ram_tier_global_set(std::unique_ptr<llama_moe_ram_tier> tier);
 void llama_moe_ram_tier_global_release(const void * owner);
 

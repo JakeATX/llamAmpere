@@ -1082,7 +1082,9 @@ struct llama_moe_cache::impl {
     llama_moe_nvme_tier * nvme = llama_moe_nvme_global();
     // fork (MOE-RAM-TIER, issue #196): bounded hot-expert RAM pool with O_DIRECT cold misses & optional CUDA pinning.
     // nullptr when inactive (zero overhead on normal models that fit in RAM).
-    llama_moe_ram_tier  * ram_tier = llama_moe_ram_tier_global();
+    // The reference keeps the tier alive when a second model with a tier of its own replaces the global one.
+    std::shared_ptr<llama_moe_ram_tier> ram_tier_ref = llama_moe_ram_tier_global_shared();
+    llama_moe_ram_tier                * ram_tier     = ram_tier_ref.get();
     mutable std::vector<uint8_t> ram_stage_buf; // ephemeral staging buffer when tiny RAM tier is saturated
 
     // Cold-SSD low-weight expert skipping (decode only; prompt processing stays 100% lossless).
