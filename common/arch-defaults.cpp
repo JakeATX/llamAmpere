@@ -169,7 +169,9 @@ R"ARCHJSON(
         {"env": "LLAMA_PRESET_UB_CEILING",   "why": "PRESET-CEILINGS: raise the dense presets' -ub ceiling, gate pending"},
         {"env": "LLAMA_FIT_COUNT_SCRATCH",   "why": "FIT-SCRATCH: count the writing scratch in the fit (8dense may fall under 200K), gate pending"},
         {"env": "LLAMA_LSA_COMP_DROP",       "why": "BC-LSASMALL fix A (COMP=1 only), KLD gate pending"},
-        {"env": "LLAMA_LSA_COMP_VAR",        "why": "BC-LSASMALL fix B (COMP=1 only), KLD gate pending"}
+        {"env": "LLAMA_LSA_COMP_VAR",        "why": "BC-LSASMALL fix B (COMP=1 only), KLD gate pending"},
+        {"env": "GGML_CUDA_Q8P_GDNG_KEEP",   "why": "GDNGFAST: Q8P repack leaves the GDN gate matrices plain whenever the gate kernel is on (stock repacks them unless GGML_CUDA_Q4P_GDNG is set), gate pending"},
+        {"env": "GGML_CUDA_GDNG_FAST",       "why": "GDNGFAST: multi-row Q8_0 GDN gate kernel for T up to 32 (implies GGML_CUDA_Q8P_GDNG_KEEP), gate pending"}
       ],
       "best": {
         "24g":   {"preset": "24dense", "args": "", "env": "", "file": "P76",

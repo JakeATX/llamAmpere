@@ -6,7 +6,7 @@
 //   gate = softplus(W_alpha y + dt) * a
 //   beta = sigmoid(W_beta y)
 //
-// Switch: GGML_CUDA_GDNG_FAST=0|1|2|3|4|5 (default 1 = auto-tuned on SM >= 8.0; 0 = kill switch).
+// Switch: GGML_CUDA_GDNG_FAST=0|1|2|3|4|5 (default 0 = off: the legacy gate kernel; 1 = auto-tuned on SM >= 8.0).
 //   1 = auto-tuned fast path (T = 1..32)
 //   2 = 8-warp, TB=8, 1 row/CTA
 //   3 = 8-warp, TB=4, paired alpha+beta (2 rows/CTA sharing y_f32 loads)

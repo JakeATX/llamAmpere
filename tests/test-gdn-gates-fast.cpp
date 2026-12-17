@@ -244,7 +244,7 @@ static void run_bench(ggml_backend_t be) {
 
     const char * env_mode = std::getenv("GGML_CUDA_GDNG_FAST");
     std::printf("BENCH GGML_CUDA_GDNG_FAST=%s (48 layers x [5120, 96] Q8_0 = 25.1 MB cold-L2)\n",
-                env_mode ? env_mode : "default(1)");
+                env_mode ? env_mode : "default(0, off)");
 
     ggml_init_params wp = { 32u * 1024u * 1024u, nullptr, true };
     ggml_context * wctx = ggml_init(wp);
