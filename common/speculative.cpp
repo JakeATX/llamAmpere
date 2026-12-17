@@ -2646,6 +2646,13 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
             LOG_WRN("%s: llama_decode returned %d\n", __func__, ret);
             return;
         }
+        if (all_dev_frnn) {
+            // T20-FIXES: proof of use, not of configuration: this decode took its anchor f_rnn rows from the device
+            static std::atomic<bool> frnn_dev_used_logged{false};
+            if (!frnn_dev_used_logged.exchange(true)) {
+                LOG_INF("%s: [FRNN-DEV] ENGAGED: first draft decode read the anchor f_rnn from device rows (no host copy)\n", __func__);
+            }
+        }
 
         // VERIFY-PRESTAGE: one drafting sequence that asked for it, fixed-length readback (ids from the graph, no stop
         // rule, no INKDEPTH, no tree, no drafter-logit log): hand out placeholders now, the target's hook reads the ids

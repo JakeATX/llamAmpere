@@ -2196,6 +2196,10 @@ llama_context::llama_context(const llama_model & model, llama_context_params par
             }
         }
 
+        if (!model.no_alloc()) {
+            llama_lsa_warn_missing_map_once(); // T20-FIXES: LSA turned off by an unreadable map, said once from a real context
+        }
+
         // create a list of the set_n_threads functions in the backends
         for (auto & backend : backends) {
             ggml_backend_dev_t dev = ggml_backend_get_device(backend.get());

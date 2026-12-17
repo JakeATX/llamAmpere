@@ -18,7 +18,6 @@ extern "C" {
 #include <chrono>
 #include <cmath>
 #include <cstdlib>
-#include <filesystem>
 #include <cstring>
 #include <map>
 #include <memory>
@@ -285,12 +284,17 @@ llama_lsa_config llama_lsa_cfg_from_env() {
         // warning at start and LSA is off for the whole process. LLAMA_LSA_MISSING_MAP_OFF=0 restores the old path.
         if (c.mode != llama_lsa_config::OFF && !c.map_path.empty() && !c.mapless_probe() &&
                 lsa_env_i64("LLAMA_LSA_MISSING_MAP_OFF", 1) != 0) {
-            std::error_code ec;
-            if (!std::filesystem::is_regular_file(std::filesystem::path(c.map_path), ec)) {
-                LLAMA_LOG_WARN("%s: [LSA-MAP] ENGAGED: LSA map file \"%s\" (from LLAMA_LSA_MAP / --attn-sparse-map) does not exist or is "
-                               "not a regular file, so LSA is OFF for this run and attention uses the full KV cache. Put the map beside "
-                               "the model, or fix --attn-sparse-map / LLAMA_LSA_MAP, or set LLAMA_LSA_MODE=off to silence this.\n",
-                               __func__, c.map_path.c_str());
+            // open for reading with the loader's own UTF-8 aware call, read one byte: covers a missing file, a directory
+            // and a file the server account cannot read (a malformed but readable file still goes to the loader)
+            bool readable = false;
+            if (FILE * f = ggml_fopen(c.map_path.c_str(), "rb")) {
+                char b1;
+                const size_t n = fread(&b1, 1, 1, f);
+                readable = n == 1 || (feof(f) && !ferror(f));
+                fclose(f);
+            }
+            if (!readable) {
+                c.missing_map = c.map_path;
                 c.mode = llama_lsa_config::OFF;
                 c.j3 = false;
                 c.j3_lead = false;
@@ -313,6 +317,18 @@ llama_lsa_config llama_lsa_cfg_from_env() {
             // built inside the server's memory-fit dry run, whose logger drops WARN
         }
         return c;
+}
+
+void llama_lsa_warn_missing_map_once() {
+    const auto & cfg = llama_lsa_cfg();
+    static std::atomic<bool> done{false};
+    if (cfg.missing_map.empty() || done.exchange(true)) {
+        return;
+    }
+    LLAMA_LOG_WARN("%s: [LSA-MAP] ENGAGED: LSA map file \"%s\" (from LLAMA_LSA_MAP / --attn-sparse-map) cannot be opened for reading "
+                   "(missing, a directory or no permission), so LSA is OFF for this run and attention uses the full KV cache. Put the map "
+                   "beside the model, or fix --attn-sparse-map / LLAMA_LSA_MAP, or set LLAMA_LSA_MODE=off to silence this.\n",
+                   __func__, cfg.missing_map.c_str());
 }
 
 const llama_lsa_config & llama_lsa_cfg() {
