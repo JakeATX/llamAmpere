@@ -2340,6 +2340,16 @@ inline void ggml_cuda_flash_attn_ext_sj_kvarn_stream_impl(ggml_backend_cuda_cont
     }
     GGML_ASSERT(turbo4_body || rot || !ggml_cuda_fattn_sj_kvarn_rot(dst));
     if constexpr (!turbo4_body) {
+        // GGML_SJKVARN_COMPACT_IMMA (opt-in, off unless set) is tried before GGML_SJKVARN_FAST: setting it alone takes the shapes
+        // it accepts (packed D=256, GQA 6, n_q 4..8, see sjkvarn-compact-imma.cu) and every other shape still falls through to FAST.
+        // It declines at once when unset, so the default dispatch is unchanged. n_q > 8 never reaches it (compact16 below).
+        static const bool cimma_stable = getenv("GGML_SJKVARN_DIRECT_STABLE") != nullptr && atoi(getenv("GGML_SJKVARN_DIRECT_STABLE")) != 0;
+        if (dst->src[0]->ne[1] <= 8 && !cimma_stable && ggml_cuda_fattn_sj_live_records == nullptr && !strip_res && lsa_blk == 0 &&
+                !ggml_cuda_fattn_sj_kvarn_kqx_wanted(dst) && ggml_cuda_fattn_sj_kvarn_compact_imma_try(ctx, dst, rot)) {
+            return;
+        }
+    }
+    if constexpr (!turbo4_body) {
         // GGML_SJKVARN_FAST is default-on for n_q 2..8 and has no int8-QK body; yield to the stream path when I8QK is enabled
         if (!ggml_cuda_fattn_sj_kvarn_stream_i8qk_enabled() && !ggml_cuda_fattn_sj_kvarn_kqx_wanted(dst) &&
                 ggml_cuda_fattn_sj_kvarn_fast_try(ctx, dst, rot)) {
@@ -2359,12 +2369,6 @@ inline void ggml_cuda_flash_attn_ext_sj_kvarn_stream_impl(ggml_backend_cuda_cont
         return;
     }
     GGML_ASSERT(NT >= 1 && NT <= 8);
-    if constexpr (!turbo4_body) {
-        if (!stable && ggml_cuda_fattn_sj_live_records == nullptr && !strip_res && lsa_blk == 0 &&
-                !ggml_cuda_fattn_sj_kvarn_kqx_wanted(dst) && ggml_cuda_fattn_sj_kvarn_compact_imma_try(ctx, dst, rot)) {
-            return;
-        }
-    }
     if (stable) {
         if (NT == 5) {
             ggml_cuda_fattn_sj_kvarn_q5g6_off("the GGML_SJKVARN_DIRECT_STABLE launch");
