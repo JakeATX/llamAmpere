@@ -47003,6 +47003,20 @@ static void add_inkdense_cases(std::vector<std::unique_ptr<test_case>> & tc) {
 
 static std::vector<std::unique_ptr<test_case>> make_test_cases_perf() {
     std::vector<std::unique_ptr<test_case>> test_cases;
+    // SMQA_PERF=1 (perf mode): GGML_OP_SPARSE_MQA at ~256K and ~1M sealed positions (2000 / 8000 records of 128 tokens), top 2048,
+    // decode widths 1 and 4, four users on one pool, and a 512-token prefill batch at 64K. M5-ATTN: time these against the masked
+    // flash attention path of the same context for the gather-versus-masked crossover (GGML_SMQA_XOVER).
+    if (getenv("SMQA_PERF") && atoi(getenv("SMQA_PERF")) != 0) {
+        using sm = test_sparse_mqa;
+        for (int64_t ng : { 2000, 8000 }) {
+            for (int64_t T : { 1, 4 }) {
+                test_cases.emplace_back(new sm(T, 1, 64, ng, 256, 2048, GGML_TYPE_F16, false, sm::SC_RANDOM));
+            }
+        }
+        test_cases.emplace_back(new sm(1, 4, 64, 2000, 256, 2048, GGML_TYPE_F16, false, sm::SC_RANDOM));
+        test_cases.emplace_back(new sm(512, 1, 64, 500, 256, 2048, GGML_TYPE_F16, false, sm::SC_RANDOM));
+        return test_cases;
+    }
     // SJKV-FILL profile cases (SJKVFILL_PROF27=1; perf mode): the 27B 2-card verify attention per card (native 256-wide, 12 q
     // heads, 2 KV heads, GQA 6), widths 4 and 8, sealed body 24 / 40 / 128 / 780 records (3.7K / 5.8K / 17K / 100K positions with
     // ring 512 and 128 sinks). Run with GGML_SJKVARN_FAST_FILL unset and =1 (and other split knobs) to compare.

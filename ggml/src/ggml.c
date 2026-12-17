@@ -8497,7 +8497,7 @@ struct ggml_tensor * ggml_sparse_mqa_select(
 bool ggml_sparse_mqa_prefer_gather(int64_t depth, int64_t n_tokens, int64_t topk) {
     static int64_t xover = INT64_MIN; // read once; a benign race writes the same value
     if (xover == INT64_MIN) {
-        int64_t value = 12288;
+        int64_t value = 8192; // estimate, see the M5-ATTN handoff
         const char * e = getenv("GGML_SMQA_XOVER");
         if (e != NULL && *e != '\0') {
             char * end = NULL;

@@ -3279,7 +3279,7 @@ extern "C" {
 
     // Prefill batches: true when the per-query gather is expected to beat a masked tiled pass (flash attention over the
     // whole context with a top-k mask) at this context depth. The crossover is a measured setting: GGML_SMQA_XOVER
-    // (tokens of depth, default 12288 = an ESTIMATE, 0 = always gather, -1 = never gather).
+    // (tokens of depth, default 8192 = an ESTIMATE from arithmetic, 0 = always gather, -1 = never gather).
     GGML_API bool ggml_sparse_mqa_prefer_gather(int64_t depth, int64_t n_tokens, int64_t topk);
 
     // Fused QSA k-pool update: mean over kpool raw rows -> RMSNorm -> RoPE -> scatter into pooled cache.

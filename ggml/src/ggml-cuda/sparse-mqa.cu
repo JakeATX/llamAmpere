@@ -419,6 +419,7 @@ void ggml_cuda_sparse_mqa(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
     if (T == 0 || ns == 0) {
         return;
     }
+    GGML_ASSERT(T <= 65535 && ns <= 65535); // grid.y / grid.z
 
     smqa_params prm;
     prm.q    = (const char *) q->data;    prm.nbq1 = q->nb[1]; prm.nbq2 = q->nb[2]; prm.nbq3 = q->nb[3];
@@ -450,12 +451,13 @@ void ggml_cuda_sparse_mqa(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
     }
 
     // decode (few queries): split the picks of a query over several CTAs; prefill (many queries): one CTA each
+    // (2 CTAs per SM: 34 KB of shared memory each); at least 64 picks per CTA, at most 32 CTAs per query
     const int nsm = ggml_cuda_info().devices[ctx.device].nsm;
     const int Q   = T*ns;
     int nsplit = 1;
-    if (Q < 3*nsm) {
-        nsplit = std::min(16, (3*nsm + Q - 1)/Q);
-        nsplit = std::min(nsplit, std::max(1, topk/128));
+    if (Q < 2*nsm) {
+        nsplit = std::min(32, (2*nsm + Q - 1)/Q);
+        nsplit = std::min(nsplit, std::max(1, topk/64));
     }
 
     ggml_cuda_pool_alloc<float> part(ctx.pool());
