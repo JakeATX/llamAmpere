@@ -842,6 +842,10 @@ struct server_prompt_cache {
     // disk tier: RAM evictions are spilled here and consulted on a RAM miss (see server-prompt-cache-disk.h)
     server_prompt_disk_tier disk;
 
+    // LLAMA_CACHE_DISK_ASYNC (default off): background spill writer over `disk`. Declared after `disk` so it is
+    // destroyed (thread joined, queued writes finished) first.
+    std::unique_ptr<server_prompt_disk_async> disk_async;
+
     // --cache-ram-checkpoints: context checkpoints a RAM entry keeps, the newest ram_ckpt_keep plus one each time
     // the distance from the end doubles (server_prompt_keep_checkpoints); 0 = all. The slot keeps its full list.
     size_t ram_ckpt_keep          = 0;
@@ -940,6 +944,10 @@ private:
     void evict_front();
 
     bool disk_spill(const server_prompt_cache_state & state);
+    // false = this entry is not to be spilled; else ram_budget is what the writer may use, and token_bytes the size of its tokens
+    bool disk_spill_ok(const server_prompt_cache_state & state, size_t & ram_budget);
+    // an entry that is about to leave RAM: with the async writer its buffers are moved into the queue
+    bool disk_spill_evicted(server_prompt_cache_state & state);
 };
 
 // used exclusively by router mode

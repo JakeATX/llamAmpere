@@ -26,11 +26,15 @@
 
 #include "common.h"
 #include "llama.h"
+#include "server-prompt-cache-async.h"
 
+#include <atomic>
 #include <cstdint>
+#include <cstdlib>
 #include <functional>
 #include <list>
 #include <memory>
+#include <set>
 #include <string>
 #include <vector>
 
@@ -56,6 +60,16 @@ struct server_prompt_disk_record {
     std::vector<float>                  lora_scales;
     int32_t                             loop_passes = 0;
 };
+
+// LLAMA_CACHE_DISK_TIMING=1: log how long the blocking disk operations of the server's main loop take (works with the
+// async layer off: that is the baseline arm of a comparison)
+inline bool server_prompt_disk_timing() {
+    static const bool v = [] {
+        const char * e = getenv("LLAMA_CACHE_DISK_TIMING");
+        return e && *e && atoi(e) != 0;
+    }();
+    return v;
+}
 
 std::string server_prompt_cache_file_identity(const std::string & path, int split_count = 1);
 
@@ -154,6 +168,59 @@ struct server_prompt_disk_tier {
 
     void remove(std::list<server_prompt_disk_entry>::iterator it);
 
+    // --- write split (the async layer below runs the middle step on a background thread) ---
+    // prepare_write and commit_write touch the index and run on the owner's thread; write_file reads nothing but its
+    // arguments, so it is safe on any thread. write() is these three steps back to back.
+    struct write_plan {
+        std::string  file;          // final name (renamed into place once complete)
+        std::string  tmp;           // temp name the data is written to
+        std::string  key;           // copy of the tier's key, so write_file needs no tier state
+        uint64_t     key_hash = 0;
+        uint64_t     total    = 0;  // bytes of the finished file
+        llama_tokens stored;        // the tokens as written (serialized chunks for a prompt with media)
+        llama_tokens idx;           // the tokens as indexed (cells)
+        std::shared_ptr<const server_tokens> media;
+        int32_t      loop_passes = 0;
+        std::vector<int64_t> ckpt_n_tokens; // saved checkpoint positions, for the index
+        bool         async = false; // counted in inflight_bytes until commit_write
+        size_t       n_checkpoints = 0; // for the log line
+        std::vector<std::string> doomed; // async: least recently used files the synchronous path would have removed to make room
+    };
+    enum class write_prep { DONE, FAILED, READY }; // DONE: already on disk (write() returns true), nothing to do
+
+    // checks, makes room under the limit and names the files; READY fills `plan`. async: the bytes are added to
+    // inflight_bytes (written to disk soon but not in the index) so room and free-space checks count them, and the
+    // victims are only marked (see `doomed`).
+    write_prep prepare_write(const llama_tokens & tokens,
+                             const std::vector<uint8_t> & main,
+                             const std::vector<uint8_t> & drft,
+                             const std::list<common_prompt_checkpoint> & checkpoints,
+                             const std::vector<uint8_t> & spec,
+                             const std::vector<float> & lora_scales,
+                             size_t ram_budget, const server_tokens * prompt, int32_t loop_passes,
+                             bool async, write_plan & plan);
+
+    // write the temp file and rename it into place. pace(n) is called after each chunk of at most 4 MiB (rate
+    // limit); aborting() true = stop and remove the temp file. Either may be empty.
+    static bool write_file(const write_plan & plan,
+                           const std::vector<uint8_t> & main,
+                           const std::vector<uint8_t> & drft,
+                           const std::list<common_prompt_checkpoint> & checkpoints,
+                           const std::vector<uint8_t> & spec,
+                           const std::vector<float> & lora_scales,
+                           const std::function<void(size_t)> & pace = nullptr,
+                           const std::function<bool()> & aborting = nullptr);
+
+    // index the finished file (ok) or release the plan's accounting (!ok); removes superseded prefixes
+    bool commit_write(const write_plan & plan, bool ok, int64_t elapsed_us);
+
+    // bytes of writes prepared with async = true that commit_write has not seen yet
+    uint64_t inflight_bytes = 0;
+    // files an in-flight async write will remove at its commit: the least recently used ones, chosen at submit time exactly
+    // as the synchronous path chooses. They stay readable until then (a restore, i.e. touch(), takes the mark off: the entry
+    // is in use again), but a new spill no longer counts them as "already on disk".
+    std::set<std::string> doomed;
+
     // mark an entry as just used: it moves to the end of the eviction order and its age restarts
     void touch(std::list<server_prompt_disk_entry>::iterator it);
 
@@ -171,5 +238,127 @@ private:
     bool parse_header(const std::string & file, server_prompt_disk_entry & e, bool & bad) const;
     void scan(bool initial);
     void expire();
-    bool guard_allows(uint64_t need);
+    bool guard_allows(uint64_t need, uint64_t inflight = 0);
 };
+
+// Async spill over the disk tier (LLAMA_CACHE_DISK_ASYNC, default off). Owner-thread rules: spill, poll, settle_for,
+// drain and shutdown run on the thread that owns the tier's index (the server's main loop).
+//
+//   spill     an evicted entry's buffers are moved into a bounded queue; one writer thread streams them to a temp
+//             file (rate limited, paused while a synchronous read runs) and renames it into place; the owner indexes
+//             the file at its next poll(). Queue full = the write is done synchronously, as without the layer.
+//   settle_for a load whose best hit is still queued waits for that one write (moved to the front, no rate limit).
+//
+// An entry is in exactly one place at any time: RAM state -> queue (moved, not copied) -> file + index entry. The queue
+// holds the only copy of an evicted entry until its file is renamed in, so shutdown finishes the queue first.
+struct server_prompt_disk_async {
+    struct config {
+        bool     timing      = false;           // LLAMA_CACHE_DISK_TIMING: log every blocking disk op of the owner thread
+        double   bytes_per_s = 0.0;             // spill rate limit, 0 = unlimited
+        uint64_t queue_bytes = 4ull << 30;      // pending spill bytes the queue may hold
+        uint64_t single_max  = 0;               // an empty queue still takes ONE entry up to this (the server: --cache-ram); 0 = strict cap
+        bool     queue_explicit = false;        // LLAMA_CACHE_DISK_ASYNC_QUEUE_MIB was set: the server does not shrink it to cache-ram / 4
+    };
+
+    // read LLAMA_CACHE_DISK_ASYNC (off | 1 | spill: the same thing; prefetch is not built), _MBPS (spill rate limit, MiB/s,
+    // 0 = unlimited), _QUEUE_MIB (pending spill bytes, default min(4096, cache-ram / 4)). false = off. LLAMA_CACHE_DISK_TIMING sets timing.
+    static bool config_from_env(config & c);
+
+    struct spill_payload {
+        std::vector<uint8_t>                main, drft, spec;
+        std::list<common_prompt_checkpoint> checkpoints;
+        std::vector<float>                  lora_scales;
+    };
+
+    explicit server_prompt_disk_async(server_prompt_disk_tier & tier, const config & cfg);
+    ~server_prompt_disk_async();
+
+    const config cfg;
+
+    // spill one evicted entry (buffers are moved from `p` when queued). Same result as server_prompt_disk_tier::write:
+    // true = on disk or queued, false = skipped or failed.
+    bool spill(llama_tokens && tokens, int32_t loop_passes, spill_payload && p, size_t ram_budget);
+
+    // index the writes that finished since the last call
+    void poll();
+
+    // a pending write whose prompt would beat (f_keep_best, f_sim_best) for tokens_new is waited for and indexed, so the
+    // disk scan that follows finds it. loop_mismatch(entry passes) = true: the entry is not usable for this request.
+    template <class Tokens>
+    void settle_for(const Tokens & tokens_new, float f_keep_best, float f_sim_best, int32_t n_ctx_max,
+                    const std::function<bool(int32_t)> & loop_mismatch);
+
+    // wait for every pending write and index it (before a flush or a re-open)
+    void drain();
+
+    // drain, then stop the thread
+    void shutdown();
+
+    uint64_t pending_spill_bytes() const { return writer ? writer->pending_bytes() : 0; }
+
+    // the owner reads synchronously: counts as a read for the writer's read priority while it lives
+    class sync_read_scope {
+        std::atomic<int> * n;
+    public:
+        explicit sync_read_scope(std::atomic<int> * c) : n(c) { if (n) { ++*n; } }
+        ~sync_read_scope() { if (n) { --*n; } }
+        sync_read_scope(const sync_read_scope &) = delete;
+        sync_read_scope & operator=(const sync_read_scope &) = delete;
+    };
+    sync_read_scope sync_read() { return sync_read_scope(&sync_reads); }
+
+    // counters (owner thread, for logs and tests)
+    uint64_t n_spill_async = 0, n_spill_sync_fallback = 0, n_spill_dup = 0, n_spill_failed = 0, n_spill_waited = 0;
+    uint64_t bytes_spill_async = 0;
+    int64_t  us_spill_main = 0;   // owner-thread time spent in spill() (prepare + queueing, or the synchronous fallback)
+    int64_t  us_spill_write = 0;  // writer-thread time of finished jobs
+    int64_t  us_wait_pending = 0; // owner-thread time waiting in settle_for
+
+    std::string summary() const;
+
+private:
+    using writer_t = pc_async::spill_writer<spill_payload, server_prompt_disk_tier::write_plan>;
+
+    server_prompt_disk_tier & tier;
+    std::unique_ptr<writer_t> writer;
+    bool stopped = false;
+    std::atomic<int> sync_reads{0};
+
+    void commit(writer_t::result & r);
+};
+
+template <class Tokens>
+void server_prompt_disk_async::settle_for(const Tokens & tokens_new, float f_keep_best, float f_sim_best, int32_t n_ctx_max,
+                                          const std::function<bool(int32_t)> & loop_mismatch) {
+    if (!writer || tokens_new.size() == 0) {
+        return;
+    }
+    poll();
+    uint64_t wait_id = 0;
+    float    best_keep = f_keep_best, best_sim = f_sim_best;
+    writer->for_each_pending([&](uint64_t id, const server_prompt_disk_tier::write_plan & plan, uint64_t) {
+        const llama_tokens & toks = plan.idx;
+        if (toks.empty() || plan.media || (n_ctx_max > 0 && toks.size() > (size_t) n_ctx_max) || (loop_mismatch && loop_mismatch(plan.loop_passes))) {
+            return;
+        }
+        size_t lcp = 0;
+        const size_t n = std::min(toks.size(), (size_t) tokens_new.size());
+        while (lcp < n && toks[lcp] == tokens_new[lcp]) {
+            ++lcp;
+        }
+        const float f_keep = float(lcp) / toks.size();
+        const float f_sim  = float(lcp) / tokens_new.size();
+        if (f_keep >= 0.25f && best_keep < f_keep && best_sim < f_sim) {
+            best_keep = f_keep;
+            best_sim  = f_sim;
+            wait_id   = id;
+        }
+    });
+    if (wait_id != 0) {
+        const int64_t t0 = ggml_time_us();
+        writer->wait_expedited(wait_id); // the main loop is blocked: this job first, no rate limit
+        us_wait_pending += ggml_time_us() - t0;
+        n_spill_waited++;
+        poll();
+    }
+}

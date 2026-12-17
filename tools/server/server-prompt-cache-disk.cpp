@@ -208,16 +208,41 @@ struct pc_writer {
     FILE *    f  = nullptr;
     pc_hasher hs;
     bool      ok = true;
+    // async layer only: write in chunks of at most 4 MiB, calling pace(n) after each (rate limit) and stopping
+    // when aborting() turns true. Unset = one fwrite per call, as before.
+    const std::function<void(size_t)> * pace     = nullptr;
+    const std::function<bool()> *       aborting = nullptr;
 
     void bytes(const void * p, size_t n) {
         if (!ok || n == 0) {
             return;
         }
-        if (fwrite(p, 1, n, f) != n) {
-            ok = false;
+        if (!pace && !aborting) {
+            if (fwrite(p, 1, n, f) != n) {
+                ok = false;
+                return;
+            }
+            hs.update(p, n);
             return;
         }
-        hs.update(p, n);
+        const char * c = (const char *) p;
+        while (n > 0) {
+            if (aborting && *aborting && (*aborting)()) {
+                ok = false;
+                return;
+            }
+            const size_t k = std::min<size_t>(n, 4u << 20);
+            if (fwrite(c, 1, k, f) != k) {
+                ok = false;
+                return;
+            }
+            hs.update(c, k);
+            if (pace && *pace) {
+                (*pace)(k);
+            }
+            c += k;
+            n -= k;
+        }
     }
 
     template <typename T> void val(const T & v) { bytes(&v, sizeof(T)); }
@@ -357,6 +382,8 @@ size_t server_prompt_disk_tier::n_match() const {
 bool server_prompt_disk_tier::open(const std::string & dir_in, const std::string & key_in, size_t limit_bytes, std::string & err) {
     dir.clear();
     entries.clear();
+    inflight_bytes = 0;
+    doomed.clear();
 
     if (dir_in.empty()) {
         err = "no directory";
@@ -642,6 +669,7 @@ void server_prompt_disk_tier::remove(std::list<server_prompt_disk_entry>::iterat
 }
 
 void server_prompt_disk_tier::touch(std::list<server_prompt_disk_entry>::iterator it) {
+    doomed.erase(it->file); // used again: an in-flight async write no longer removes it
     std::error_code ec;
     fs::last_write_time(it->file, fs::file_time_type::clock::now(), ec);
     if (!ec) {
@@ -763,7 +791,7 @@ server_prompt_disk_tier::space_info server_prompt_disk_tier::space_check() const
     return si;
 }
 
-bool server_prompt_disk_tier::guard_allows(uint64_t need) {
+bool server_prompt_disk_tier::guard_allows(uint64_t need, uint64_t inflight) {
     uint64_t capacity = 0, available = 0;
     if (!space_fn || !space_fn(dir, capacity, available)) {
         return true; // cannot query: the write itself will fail cleanly if the disk is full
@@ -773,7 +801,7 @@ bool server_prompt_disk_tier::guard_allows(uint64_t need) {
 
     constexpr double GiB = 1024.0*1024.0*1024.0;
 
-    if (available < need + reserve) {
+    if (available < need + inflight + reserve) {
         n_guard_skips++;
         bytes_guard_skips += need;
 
@@ -815,17 +843,37 @@ bool server_prompt_disk_tier::write(const llama_tokens & tokens,
                                     const std::vector<float> & lora_scales, size_t ram_budget,
                                     const server_tokens * prompt,
                                     int32_t loop_passes) {
+    write_plan plan;
+    switch (prepare_write(tokens, main, drft, checkpoints, spec, lora_scales, ram_budget, prompt, loop_passes, false, plan)) {
+        case write_prep::DONE:   return true;
+        case write_prep::FAILED: return false;
+        case write_prep::READY:  break;
+    }
+
+    const int64_t t_start = ggml_time_us();
+    const bool ok = write_file(plan, main, drft, checkpoints, spec, lora_scales);
+    return commit_write(plan, ok, ggml_time_us() - t_start);
+}
+
+server_prompt_disk_tier::write_prep server_prompt_disk_tier::prepare_write(const llama_tokens & tokens,
+                                    const std::vector<uint8_t> & main,
+                                    const std::vector<uint8_t> & drft,
+                                    const std::list<common_prompt_checkpoint> & checkpoints,
+                                    const std::vector<uint8_t> & spec,
+                                    const std::vector<float> & lora_scales, size_t ram_budget,
+                                    const server_tokens * prompt, int32_t loop_passes,
+                                    bool async, write_plan & plan) {
     const bool with_media = prompt != nullptr && prompt->has_media();
     const size_t n_cells = with_media ? prompt->size() : tokens.size();
     if (!enabled() || n_cells == 0 || main.empty()) {
-        return false;
+        return write_prep::FAILED;
     }
 
     // fork: bound the I/O buffer and new token index before any bulk write allocation.
     const size_t overhead = (4u << 20) + 8192;
     if (ram_budget != SIZE_MAX && (ram_budget < overhead || n_cells > (ram_budget - overhead) / sizeof(llama_token))) {
         SRV_WRN("%s", "prompt cache disk write skipped to keep its RAM budget\n");
-        return false;
+        return write_prep::FAILED;
     }
 
     // a prompt with media is stored serialized; the index keeps its cells and placeholder chunks
@@ -839,21 +887,22 @@ bool server_prompt_disk_tier::write(const llama_tokens & tokens,
             memcpy(packed.data(), buf.data(), packed.size() * sizeof(llama_token));
         } catch (const std::exception & ex) {
             SRV_WRN("prompt cache disk tier: cannot serialize a prompt with media: %s\n", ex.what());
-            return false;
+            return write_prep::FAILED;
         }
         if (packed.size() > PC_MAX_N_TOKENS || !pc_unpack(packed, cells, media)) {
             SRV_WRN("%s", "prompt cache disk tier: a prompt with media did not round-trip, not writing\n");
-            return false;
+            return write_prep::FAILED;
         }
     }
     const llama_tokens & stored = with_media ? packed : tokens;
     const llama_tokens & idx    = with_media ? cells  : tokens;
 
-    // already on disk (this prompt is a prefix of, or equal to, a stored one with matching loop_passes)
+    // already on disk (this prompt is a prefix of, or equal to, a stored one with matching loop_passes). An entry an in-flight
+    // async write is about to remove does not count: the new prompt must be written, or it would be lost with it.
     for (const auto & e : entries) {
-        if (e.match && e.loop_passes == loop_passes && pc_entry_lcp(e, idx, media.get()) == idx.size()) {
+        if (e.match && !doomed.count(e.file) && e.loop_passes == loop_passes && pc_entry_lcp(e, idx, media.get()) == idx.size()) {
             SRV_TRC("prompt cache disk tier: prompt with %zu tokens is already on disk\n", idx.size());
-            return true;
+            return write_prep::DONE;
         }
     }
 
@@ -868,24 +917,44 @@ bool server_prompt_disk_tier::write(const llama_tokens & tokens,
     if (limit > 0 && total > limit) {
         SRV_WRN("prompt cache disk tier: entry of %.1f MiB exceeds the disk limit of %.1f MiB, not writing\n",
                 total / (1024.0 * 1024.0), limit / (1024.0 * 1024.0));
-        return false;
+        return write_prep::FAILED;
     }
 
-    if (!guard_allows(total)) {
-        return false;
+    if (!guard_allows(total, inflight_bytes)) {
+        return write_prep::FAILED;
     }
 
-    // make room first, so the directory never exceeds the limit
+    // make room first, so the directory never exceeds the limit (writes still in flight count: they land soon).
+    // An async write picks the same victims (the least recently used, the same sums) but removes them only at its
+    // commit: deleting committed entries now, while the new file is still being written (seconds), would leave lookups
+    // with fewer entries than the synchronous path ever shows (it blocks the main loop for the whole write). Until then
+    // the victims stay readable and no longer count as "already on disk".
     scan(false);
     if (limit > 0) {
-        while (!entries.empty() && size() + total > limit) {
+        uint64_t doomed_bytes = 0;
+        for (const auto & e : entries) {
+            if (doomed.count(e.file)) {
+                doomed_bytes += e.size;
+            }
+        }
+        for (auto it = entries.begin(); it != entries.end() && size() - (async ? doomed_bytes : 0) + inflight_bytes + total > limit;) {
+            if (async && doomed.count(it->file)) {
+                ++it;
+                continue;
+            }
             SRV_INF("prompt cache disk tier: making room, removing least recently used entry (%.1f MiB%s)\n",
-                    entries.front().size / (1024.0 * 1024.0), entries.front().match ? "" : ", other model/config");
-            remove(entries.begin());
+                    it->size / (1024.0 * 1024.0), it->match ? "" : ", other model/config");
+            if (async) {
+                doomed.insert(it->file);
+                plan.doomed.push_back(it->file);
+                doomed_bytes += it->size;
+                ++it;
+            } else {
+                remove(entries.begin());
+                it = entries.begin();
+            }
         }
     }
-
-    const int64_t t_start = ggml_time_us();
 
     const int      pid  = pc_getpid();
     const uint64_t s    = seq++;
@@ -893,8 +962,40 @@ bool server_prompt_disk_tier::write(const llama_tokens & tokens,
 
     char name[96];
     snprintf(name, sizeof(name), "pc-%016" PRIx64 "-%d-%" PRIu64 ".bin", (uint64_t) t_us, pid, s);
-    const std::string file = (fs::path(dir) / name).string();
-    const std::string tmp  = (fs::path(dir) / (std::string(".") + name + ".tmp")).string();
+    plan.file     = (fs::path(dir) / name).string();
+    plan.tmp      = (fs::path(dir) / (std::string(".") + name + ".tmp")).string();
+    plan.key      = key;
+    plan.key_hash = key_hash;
+    plan.total    = total;
+    plan.stored   = stored;
+    plan.idx      = idx;
+    plan.media    = media;
+    plan.loop_passes = loop_passes;
+    plan.async    = async;
+    plan.n_checkpoints = checkpoints.size();
+    for (const auto & c : checkpoints) {
+        if (!c.empty() && c.n_tokens > 0) {
+            plan.ckpt_n_tokens.push_back(c.n_tokens);
+        }
+    }
+    if (async) {
+        inflight_bytes += total;
+    }
+    return write_prep::READY;
+}
+
+bool server_prompt_disk_tier::write_file(const write_plan & plan,
+                                         const std::vector<uint8_t> & main,
+                                         const std::vector<uint8_t> & drft,
+                                         const std::list<common_prompt_checkpoint> & checkpoints,
+                                         const std::vector<uint8_t> & spec,
+                                         const std::vector<float> & lora_scales,
+                                         const std::function<void(size_t)> & pace,
+                                         const std::function<bool()> & aborting) {
+    const llama_tokens & stored = plan.stored;
+    const std::string  & tmp    = plan.tmp;
+    const std::string  & file   = plan.file;
+    const uint64_t payload = plan.total - (4 + 4 + 8 + 4 + plan.key.size() + 4 + 8 + stored.size() * sizeof(llama_token) + 8) - 8;
 
     FILE * f = fopen(tmp.c_str(), "wb");
     if (!f) {
@@ -906,12 +1007,14 @@ bool server_prompt_disk_tier::write(const llama_tokens & tokens,
 
     pc_writer w;
     w.f = f;
+    w.pace     = pace ? &pace : nullptr;
+    w.aborting = aborting ? &aborting : nullptr;
     w.bytes(PC_MAGIC, 4);
     w.val<uint32_t>(PC_VERSION);
-    w.val<uint64_t>(key_hash);
-    w.val<uint32_t>((uint32_t) key.size());
-    w.bytes(key.data(), key.size());
-    w.val<int32_t>(loop_passes);
+    w.val<uint64_t>(plan.key_hash);
+    w.val<uint32_t>((uint32_t) plan.key.size());
+    w.bytes(plan.key.data(), plan.key.size());
+    w.val<int32_t>(plan.loop_passes);
     w.val<uint64_t>(stored.size());
     w.bytes(stored.data(), stored.size() * sizeof(llama_token));
     w.val<uint64_t>(payload);
@@ -938,7 +1041,11 @@ bool server_prompt_disk_tier::write(const llama_tokens & tokens,
 
     std::error_code ec;
     if (!w.ok || !closed) {
-        SRV_WRN("prompt cache disk tier: failed to write %s\n", tmp.c_str());
+        if (aborting && aborting()) {
+            SRV_INF("prompt cache disk tier: write of %s abandoned at shutdown\n", tmp.c_str());
+        } else {
+            SRV_WRN("prompt cache disk tier: failed to write %s\n", tmp.c_str());
+        }
         fs::remove(tmp, ec);
         return false;
     }
@@ -949,10 +1056,55 @@ bool server_prompt_disk_tier::write(const llama_tokens & tokens,
         fs::remove(tmp, ec);
         return false;
     }
+    return true;
+}
+
+bool server_prompt_disk_tier::commit_write(const write_plan & plan, bool ok, int64_t elapsed_us) {
+    if (plan.async) {
+        inflight_bytes = inflight_bytes > plan.total ? inflight_bytes - plan.total : 0;
+    }
+    if (!ok) {
+        for (const auto & f : plan.doomed) {
+            doomed.erase(f); // the write failed: its victims were never needed
+        }
+        return false;
+    }
+
+    // the victims chosen when this write was queued go now that its file exists, unless a restore used one meanwhile
+    // (touch() took its mark off: it is the most recently used entry now, the trim below picks by the order as it is)
+    for (const auto & f : plan.doomed) {
+        if (doomed.erase(f) == 0) {
+            continue;
+        }
+        auto v = std::find_if(entries.begin(), entries.end(), [&](const server_prompt_disk_entry & e) { return e.file == f; });
+        if (v != entries.end()) {
+            remove(v);
+        }
+    }
+
+    const std::string & file = plan.file;
+
+    // scan() may have indexed the finished file already (it was renamed in before this commit): never supersede itself
+    auto self = std::find_if(entries.begin(), entries.end(), [&](const server_prompt_disk_entry & e) { return e.file == file; });
+
+    // a matching entry written meanwhile already holds this prompt (a longer write finished first): this file is redundant
+    bool redundant = false;
+    for (auto it = entries.begin(); it != entries.end() && !redundant; ++it) {
+        redundant = it != self && it->match && it->loop_passes == plan.loop_passes && pc_entry_lcp(*it, plan.idx, plan.media.get()) == plan.idx.size();
+    }
+    if (redundant) {
+        std::error_code ec;
+        fs::remove(file, ec);
+        if (self != entries.end()) {
+            entries.erase(self);
+        }
+        SRV_INF("prompt cache disk tier: dropped %s, a stored entry already holds this prompt\n", file.c_str());
+        return true;
+    }
 
     // superseded: stored prompts that are a prefix of this one with matching loop_passes
     for (auto it = entries.begin(); it != entries.end();) {
-        if (it->match && it->loop_passes == loop_passes && pc_entry_lcp(*it, idx, media.get()) == it->tokens.size()) {
+        if (it != self && it->match && it->loop_passes == plan.loop_passes && pc_entry_lcp(*it, plan.idx, plan.media.get()) == it->tokens.size()) {
             SRV_TRC("prompt cache disk tier: removing superseded entry with %zu tokens\n", it->tokens.size());
             auto cur = it++;
             remove(cur);
@@ -961,23 +1113,45 @@ bool server_prompt_disk_tier::write(const llama_tokens & tokens,
         }
     }
 
-    server_prompt_disk_entry e;
-    e.file   = file;
-    e.tokens = idx;
-    e.media  = media;
-    for (const auto & c : checkpoints) {
-        if (!c.empty() && c.n_tokens > 0) {
-            e.checkpoint_n_tokens.push_back(c.n_tokens);
+    if (self == entries.end()) {
+        server_prompt_disk_entry e;
+        e.file   = file;
+        e.tokens = plan.idx;
+        e.media  = plan.media;
+        e.checkpoint_n_tokens = plan.ckpt_n_tokens;
+        e.size        = plan.total;
+        e.mtime       = pc_mtime_ns(file);
+        e.loop_passes = plan.loop_passes;
+        e.match       = true;
+        entries.push_back(std::move(e));
+    } else {
+        self->tokens = plan.idx;
+        self->media  = plan.media;
+        self->checkpoint_n_tokens = plan.ckpt_n_tokens;
+        self->size   = plan.total;
+        self->mtime  = pc_mtime_ns(file);
+        self->loop_passes = plan.loop_passes;
+        self->match  = true;
+        entries.splice(entries.end(), entries, self); // a finished write is the most recently used
+    }
+
+    // async writes made no room at prepare time for entries touched since: trim to the limit now, least recently used
+    // first, after the superseded prefixes above are gone. A no-op for a synchronous write, which made room.
+    if (limit > 0) {
+        for (auto it = entries.begin(); it != entries.end() && size() > limit;) {
+            if (it->file == file || doomed.count(it->file)) {
+                ++it;
+                continue;
+            }
+            SRV_INF("prompt cache disk tier: limit %.1f MiB reached after a write, removing least recently used entry (%.1f MiB)\n",
+                    limit / (1024.0 * 1024.0), it->size / (1024.0 * 1024.0));
+            auto cur = it++;
+            remove(cur);
         }
     }
-    e.size        = total;
-    e.mtime       = pc_mtime_ns(file);
-    e.loop_passes = loop_passes;
-    e.match       = true;
-    entries.push_back(std::move(e));
 
     SRV_INF("prompt cache disk tier: wrote %zu tokens%s, %zu checkpoints, %.1f MiB in %.1f ms (%zu entries, %.1f MiB on disk)\n",
-            idx.size(), with_media ? " with media" : "", checkpoints.size(), total / (1024.0 * 1024.0), (ggml_time_us() - t_start) / 1000.0,
+            plan.idx.size(), plan.media ? " with media" : "", plan.n_checkpoints, plan.total / (1024.0 * 1024.0), elapsed_us / 1000.0,
             entries.size(), size() / (1024.0 * 1024.0));
 
     return true;
@@ -1112,4 +1286,161 @@ bool server_prompt_disk_tier::read(std::list<server_prompt_disk_entry>::iterator
     }
 
     return true;
+}
+
+//
+// async layer (LLAMA_CACHE_DISK_ASYNC)
+//
+
+server_prompt_disk_async::server_prompt_disk_async(server_prompt_disk_tier & t, const config & c) : cfg(c), tier(t) {
+    writer = std::make_unique<writer_t>([](spill_payload & p, const server_prompt_disk_tier::write_plan & plan, writer_t & w) {
+        const std::function<void(size_t)> pace = [&w](size_t n) { w.pace(n); };
+        const std::function<bool()>       stop = [&w]() { return w.aborting(); };
+        return server_prompt_disk_tier::write_file(plan, p.main, p.drft, p.checkpoints, p.spec, p.lora_scales, pace, stop);
+    }, cfg.queue_bytes, cfg.bytes_per_s, cfg.single_max);
+    // reads win the disk: the writer pauses between chunks while a synchronous restore runs
+    writer->set_read_busy([this]() { return sync_reads.load() > 0; });
+}
+
+bool server_prompt_disk_async::config_from_env(config & c) {
+    const char * e = getenv("LLAMA_CACHE_DISK_ASYNC");
+    c.timing = server_prompt_disk_timing();
+    if (!e || !*e || strcmp(e, "0") == 0 || strcmp(e, "off") == 0) {
+        return false;
+    }
+    if (strcmp(e, "1") != 0 && strcmp(e, "on") != 0 && strcmp(e, "spill") != 0) {
+        SRV_WRN("LLAMA_CACHE_DISK_ASYNC=%s is not off | 1 | spill, async disk tier stays off\n", e);
+        return false;
+    }
+    if ((e = getenv("LLAMA_CACHE_DISK_ASYNC_MBPS")) && *e) {
+        c.bytes_per_s = std::max(0.0, atof(e)) * 1024.0 * 1024.0;
+    }
+    if ((e = getenv("LLAMA_CACHE_DISK_ASYNC_QUEUE_MIB")) && *e) {
+        c.queue_bytes = (uint64_t) std::max(0LL, atoll(e)) << 20;
+        c.queue_explicit = true;
+    }
+    return true;
+}
+
+server_prompt_disk_async::~server_prompt_disk_async() {
+    shutdown();
+}
+
+void server_prompt_disk_async::commit(writer_t::result & r) {
+    const bool ok = r.ok && !r.abandoned;
+    tier.commit_write(r.meta, ok, r.t_write_us);
+    us_spill_write += r.t_write_us;
+    if (ok) {
+        n_spill_async++;
+        bytes_spill_async += r.meta.total;
+        if (cfg.timing) {
+            SRV_INF("prompt cache disk tier TIMING: background write done, %.1f MiB in %.1f ms (%.0f MiB/s), off the main loop\n",
+                    r.meta.total / (1024.0 * 1024.0), r.t_write_us / 1000.0,
+                    r.t_write_us > 0 ? (r.meta.total / (1024.0 * 1024.0)) / (r.t_write_us / 1e6) : 0.0);
+        }
+    } else {
+        n_spill_failed++;
+    }
+}
+
+void server_prompt_disk_async::poll() {
+    if (!writer) {
+        return;
+    }
+    std::vector<writer_t::result> done;
+    writer->poll(done);
+    for (auto & r : done) {
+        commit(r);
+    }
+}
+
+bool server_prompt_disk_async::spill(llama_tokens && tokens, int32_t loop_passes, spill_payload && p, size_t ram_budget) {
+    const int64_t t0 = ggml_time_us();
+    const auto log_blocked = [&](const char * how, uint64_t bytes) {
+        const int64_t dt = ggml_time_us() - t0;
+        us_spill_main += dt;
+        if (cfg.timing) {
+            SRV_INF("prompt cache disk tier TIMING: spill %s blocked the main loop %.1f ms (%.1f MiB)\n",
+                    how, dt / 1000.0, bytes / (1024.0 * 1024.0));
+        }
+    };
+
+    poll();
+
+    // a queued write already holds this prompt (as a prefix of a longer one, or equal)
+    bool dup = false;
+    if (writer) {
+        writer->for_each_pending([&](uint64_t, const server_prompt_disk_tier::write_plan & q, uint64_t) {
+            dup = dup || (q.loop_passes == loop_passes && !q.media && q.idx.size() >= tokens.size() &&
+                          std::equal(tokens.begin(), tokens.end(), q.idx.begin()));
+        });
+    }
+    if (dup) {
+        SRV_TRC("prompt cache disk tier: prompt with %zu tokens is already queued for writing\n", tokens.size());
+        n_spill_dup++;
+        return true;
+    }
+
+    server_prompt_disk_tier::write_plan plan;
+    switch (tier.prepare_write(tokens, p.main, p.drft, p.checkpoints, p.spec, p.lora_scales, ram_budget, nullptr, loop_passes,
+                               writer != nullptr, plan)) {
+        case server_prompt_disk_tier::write_prep::DONE:
+            log_blocked("(already on disk)", 0);
+            return true;
+        case server_prompt_disk_tier::write_prep::FAILED:
+            log_blocked("(skipped)", 0);
+            return false;
+        case server_prompt_disk_tier::write_prep::READY:
+            break;
+    }
+
+    if (writer) {
+        const uint64_t total = plan.total;
+        if (writer->submit(std::move(p), plan, total)) {
+            log_blocked("queued", total);
+            return true;
+        }
+        // queue full: write here, as without the layer; the RAM the queue may hold stays bounded
+        if (((n_spill_sync_fallback + 1) & n_spill_sync_fallback) == 0) { // 1st, 2nd, 4th, 8th ... fallback
+            SRV_WRN("prompt cache disk tier: async write queue full or entry above its cap (%.1f MiB pending), writing %.1f MiB synchronously "
+                    "(fallback #%" PRIu64 "; each one stalls the main loop like the synchronous tier)\n",
+                    writer->pending_bytes() / (1024.0 * 1024.0), total / (1024.0 * 1024.0), n_spill_sync_fallback + 1);
+        }
+        tier.inflight_bytes = tier.inflight_bytes > total ? tier.inflight_bytes - total : 0;
+        plan.async = false;
+        // the victims were only marked: the synchronous commit removes them
+    }
+
+    n_spill_sync_fallback++;
+    const int64_t t1 = ggml_time_us();
+    const bool ok = server_prompt_disk_tier::write_file(plan, p.main, p.drft, p.checkpoints, p.spec, p.lora_scales);
+    const bool res = tier.commit_write(plan, ok, ggml_time_us() - t1);
+    log_blocked("synchronous", plan.total);
+    return res;
+}
+
+void server_prompt_disk_async::drain() {
+    if (!writer) {
+        return;
+    }
+    writer->drain();
+    poll();
+}
+
+void server_prompt_disk_async::shutdown() {
+    if (stopped) {
+        return;
+    }
+    stopped = true;
+    if (writer) {
+        writer->stop(false); // finish what is queued: those entries left RAM already
+        poll();
+    }
+}
+
+std::string server_prompt_disk_async::summary() const {
+    return string_format("spill: %" PRIu64 " async (%.1f MiB, writer %.1f s), %" PRIu64 " sync fallback, %" PRIu64 " dup, %" PRIu64 " failed, main loop %.1f ms in spill(), "
+                         "%" PRIu64 " waited for a pending write (%.1f ms)",
+                         n_spill_async, bytes_spill_async / (1024.0 * 1024.0), us_spill_write / 1e6, n_spill_sync_fallback, n_spill_dup, n_spill_failed,
+                         us_spill_main / 1000.0, n_spill_waited, us_wait_pending / 1000.0);
 }

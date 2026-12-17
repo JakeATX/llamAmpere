@@ -1,0 +1,921 @@
+// Unit tests of the asynchronous prompt-cache disk tier (LLAMA_CACHE_DISK_ASYNC), CPU only, no model:
+//   part 1: the queue and rate limit of server-prompt-cache-async.h with a fake store
+//           (no files): bounded queue, ordering, completion hand-back, read priority, shutdown drain / drop, failure;
+//   part 2: the same layer over the real disk tier in a temp directory: atomic rename (no half-written entry is
+//           ever indexed or readable), eviction races with the same key, the scan-before-commit race, limit and
+//           cache-ram accounting, queue-full fallback, pending-write wait.
+
+#include "server-prompt-cache-disk.h"
+#include "server-prompt-cache-async.h"
+#include "server-task.h"
+
+#include "common.h"
+#include "ggml.h"
+#include "log.h"
+
+#include <atomic>
+#include <chrono>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <filesystem>
+#include <fstream>
+#include <condition_variable>
+#include <iterator>
+#include <list>
+#include <mutex>
+#include <stdexcept>
+#include <string>
+#include <thread>
+#include <vector>
+
+namespace fs = std::filesystem;
+using namespace std::chrono_literals;
+
+static int n_fail = 0;
+static int n_pass = 0;
+
+#define CHECK(cond) do { \
+    if (cond) { n_pass++; } else { n_fail++; fprintf(stderr, "FAIL %s:%d: %s\n", __FILE__, __LINE__, #cond); } \
+} while (0)
+
+static const uint64_t GiB = 1024ull*1024*1024;
+static const uint64_t MiB = 1024ull*1024;
+
+// poll `pred` for up to `ms` milliseconds
+template <class F> static bool wait_for(F pred, int ms = 5000) {
+    for (int i = 0; i < ms; ++i) {
+        if (pred()) {
+            return true;
+        }
+        std::this_thread::sleep_for(1ms);
+    }
+    return pred();
+}
+
+//
+// part 1: fake store
+//
+
+struct fake_payload {
+    int  id = 0;
+    bool fail = false;
+    bool throws = false;
+};
+struct fake_meta {
+    int id = 0;
+};
+
+// a one-shot gate the fake writer blocks on
+struct gate {
+    std::mutex m;
+    std::condition_variable cv;
+    bool open = false;
+    void wait() { std::unique_lock<std::mutex> l(m); cv.wait(l, [&]{ return open; }); }
+    void release() { { std::lock_guard<std::mutex> l(m); open = true; } cv.notify_all(); }
+};
+
+static void test_rate_limiter() {
+    int64_t now = 1000000;
+    std::vector<int64_t> sleeps;
+    pc_async::rate_limiter rl(1000.0, 0, [&]() { return now; }, [&](int64_t us) { sleeps.push_back(us); now += us; });
+
+    // 500 bytes at 1000 B/s = 0.5 s
+    int64_t waited = rl.acquire(500);
+    CHECK(waited == 500000);
+    // the next 500 bytes right after: the 0.5 s of debt is cleared, 0.5 s more
+    waited = rl.acquire(500);
+    CHECK(waited == 500000);
+    // an idle gap resets the debt: 2 s later nothing is owed
+    now += 2000000;
+    waited = rl.acquire(100);
+    CHECK(waited == 100000);
+
+    // unlimited
+    rl.set_rate(0.0);
+    CHECK(rl.acquire(1u << 30) == 0);
+
+    // burst: a quarter second of data ahead of the rate is free
+    now = 5000000;
+    pc_async::rate_limiter rb(1000.0, 250000, [&]() { return now; }, [&](int64_t us) { now += us; });
+    CHECK(rb.acquire(200) == 0);      // 0.2 s of data, inside the burst
+    CHECK(rb.acquire(300) == 250000); // 0.5 s owed in total, 0.25 s of it free
+
+    // cancel cuts the wait
+    int64_t now2 = 0;
+    pc_async::rate_limiter rc(100.0, 0, [&]() { return now2; }, [&](int64_t us) { now2 += us; });
+    int calls = 0;
+    waited = rc.acquire(100000, [&]() { return ++calls > 3; }); // 1000 s owed
+    CHECK(waited == 3 * 20000);
+}
+
+static void test_writer_queue() {
+    gate g, g4;
+    std::mutex m;
+    std::vector<int> order;
+    pc_async::spill_writer<fake_payload, fake_meta> w([&](fake_payload & p, const fake_meta &, decltype(w) &) {
+        if (p.id == 1) {
+            g.wait(); // the first job holds the thread
+        }
+        if (p.id == 4) {
+            g4.wait();
+        }
+        if (p.throws) {
+            throw std::runtime_error("boom");
+        }
+        std::lock_guard<std::mutex> l(m);
+        order.push_back(p.id);
+        return !p.fail;
+    }, /*cap*/ 100);
+
+    uint64_t id1 = 0, id2 = 0;
+    CHECK(w.submit(fake_payload{1}, fake_meta{1}, 60, &id1));
+    CHECK(w.pending_bytes() == 60);
+    // 60 + 60 > 100: rejected, payload untouched, nothing queued
+    fake_payload rejected{2};
+    CHECK(!w.submit(std::move(rejected), fake_meta{2}, 60));
+    CHECK(w.n_rejected_full() == 1);
+    CHECK(w.pending_jobs() == 1);
+    CHECK(w.submit(fake_payload{3}, fake_meta{3}, 30, &id2)); // fits: 90 <= 100
+    CHECK(w.pending_bytes() == 90);
+
+    // the running job is still pending (and visible to a lookup)
+    size_t seen = 0;
+    w.for_each_pending([&](uint64_t, const fake_meta &, uint64_t) { seen++; });
+    CHECK(seen == 2);
+
+    std::vector<decltype(w)::result> done;
+    w.poll(done);
+    CHECK(done.empty());
+
+    g.release();
+    w.wait(id2);
+    w.poll(done);
+    CHECK(done.size() == 2);
+    CHECK(done.size() == 2 && done[0].id == id1 && done[1].id == id2); // in submission order
+    CHECK(done.size() == 2 && done[0].meta.id == 1 && done[0].ok && done[1].ok);
+    CHECK(w.pending_bytes() == 0);
+
+    // an empty queue accepts one job larger than the cap
+    CHECK(w.submit(fake_payload{4}, fake_meta{4}, 5000));
+    CHECK(!w.submit(fake_payload{5}, fake_meta{5}, 1)); // 5000 + 1 > 100
+    g4.release();
+    w.drain();
+    done.clear();
+    w.poll(done);
+    CHECK(done.size() == 1);
+
+    // failure and exception come back as ok = false, the thread survives
+    CHECK(w.submit(fake_payload{6, true, false}, fake_meta{6}, 1));
+    CHECK(w.submit(fake_payload{7, false, true}, fake_meta{7}, 1));
+    CHECK(w.submit(fake_payload{8}, fake_meta{8}, 1));
+    w.drain();
+    done.clear();
+    w.poll(done);
+    CHECK(done.size() == 3);
+    CHECK(done.size() == 3 && !done[0].ok && !done[1].ok && done[2].ok);
+
+    // wait() on an unknown id returns at once
+    w.wait(99999);
+    CHECK(true);
+}
+
+static void test_writer_stop() {
+    // stop(false) finishes every queued job
+    {
+        std::atomic<int> n{0};
+        pc_async::spill_writer<fake_payload, fake_meta> w([&](fake_payload &, const fake_meta &, decltype(w) &) {
+            std::this_thread::sleep_for(5ms);
+            n++;
+            return true;
+        }, 1000, /*bytes_per_s*/ 1.0 /* absurdly slow: stop must lift the limit */);
+        for (int i = 0; i < 5; ++i) {
+            CHECK(w.submit(fake_payload{i}, fake_meta{i}, 10));
+        }
+        w.stop(false);
+        CHECK(n == 5);
+        std::vector<decltype(w)::result> done;
+        w.poll(done);
+        CHECK(done.size() == 5);
+        // no more submits after stop
+        CHECK(!w.submit(fake_payload{9}, fake_meta{9}, 10));
+        w.stop(false); // idempotent
+    }
+    // stop(true) aborts the running job and abandons the queued ones, all reported back
+    {
+        std::atomic<bool> started{false};
+        std::atomic<int>  finished{0};
+        pc_async::spill_writer<fake_payload, fake_meta> w([&](fake_payload &, const fake_meta &, decltype(w) & self) {
+            started = true;
+            while (!self.aborting()) {
+                std::this_thread::sleep_for(1ms);
+            }
+            finished++;
+            return false;
+        }, 1000);
+        CHECK(w.submit(fake_payload{1}, fake_meta{1}, 10));
+        CHECK(w.submit(fake_payload{2}, fake_meta{2}, 10));
+        CHECK(w.submit(fake_payload{3}, fake_meta{3}, 10));
+        CHECK(wait_for([&]() { return started.load(); }));
+        w.stop(true);
+        CHECK(finished == 1);
+        std::vector<decltype(w)::result> done;
+        w.poll(done);
+        CHECK(done.size() == 3);
+        int abandoned = 0;
+        for (auto & r : done) {
+            abandoned += r.abandoned ? 1 : 0;
+            CHECK(!r.ok);
+        }
+        CHECK(abandoned == 2);
+        CHECK(w.pending_bytes() == 0);
+    }
+    // destroying a writer that never started a thread
+    {
+        pc_async::spill_writer<fake_payload, fake_meta> w([](fake_payload &, const fake_meta &, decltype(w) &) { return true; }, 10);
+        CHECK(w.pending_jobs() == 0);
+    }
+}
+
+static void test_writer_read_priority() {
+    std::atomic<bool> reading{true};
+    std::atomic<int64_t> t_paced_us{0};
+    pc_async::spill_writer<fake_payload, fake_meta> w([&](fake_payload &, const fake_meta &, decltype(w) & self) {
+        const int64_t t0 = pc_async::steady_us();
+        self.pace(1);
+        t_paced_us = pc_async::steady_us() - t0;
+        return true;
+    }, 1000);
+    w.set_read_busy([&]() { return reading.load(); }, /*cap*/ 60000);
+    uint64_t idw = 0;
+    CHECK(w.submit(fake_payload{1}, fake_meta{1}, 1, &idw));
+    w.wait(idw); // (drain() would lift the pauses)
+    // a read in progress holds the write back, but only up to the cap (no starvation)
+    CHECK(t_paced_us.load() >= 55000);
+    CHECK(t_paced_us.load() < 1000000);
+
+    reading = false;
+    CHECK(w.submit(fake_payload{2}, fake_meta{2}, 1, &idw));
+    w.wait(idw);
+    CHECK(t_paced_us.load() < 30000);
+}
+
+static void test_writer_expedite() {
+    std::mutex m;
+    std::vector<int> order;
+    pc_async::spill_writer<fake_payload, fake_meta> w([&](fake_payload & p, const fake_meta &, decltype(w) & self) {
+        for (int i = 0; i < 10; ++i) {
+            self.pace(1000); // 10 KB per job at 1 KB/s: 10 s each unless the limit is lifted
+        }
+        std::lock_guard<std::mutex> l(m);
+        order.push_back(p.id);
+        return true;
+    }, 1u << 20, /*bytes_per_s*/ 1000.0);
+    uint64_t id1 = 0, id2 = 0, id3 = 0;
+    CHECK(w.submit(fake_payload{1}, fake_meta{1}, 10, &id1));
+    CHECK(w.submit(fake_payload{2}, fake_meta{2}, 10, &id2));
+    CHECK(w.submit(fake_payload{3}, fake_meta{3}, 10, &id3));
+    std::this_thread::sleep_for(50ms); // job 1 is running (and rate limited)
+    const int64_t t0 = pc_async::steady_us();
+    w.wait_expedited(id3);
+    CHECK(pc_async::steady_us() - t0 < 3000000);
+    {
+        std::lock_guard<std::mutex> l(m);
+        // the running job finished first, then the expedited one jumped ahead of job 2
+        CHECK(order.size() >= 2 && order[0] == 1 && order[1] == 3);
+    }
+    w.drain(); // drain lifts the limit too
+    CHECK(pc_async::steady_us() - t0 < 6000000);
+    std::vector<decltype(w)::result> done;
+    w.poll(done);
+    CHECK(done.size() == 3);
+    w.wait_expedited(99999); // unknown id: returns at once
+    CHECK(true);
+}
+
+// M1: the server's queue never holds more than its cap (an entry above it is not queued)
+static void test_writer_strict_cap() {
+    pc_async::spill_writer<fake_payload, fake_meta> w([](fake_payload &, const fake_meta &, decltype(w) &) { return true; }, 100, 0.0, /*single_job_max*/ 0);
+    CHECK(!w.submit(fake_payload{1}, fake_meta{1}, 101));
+    CHECK(w.submit(fake_payload{2}, fake_meta{2}, 100));
+    w.drain();
+}
+
+// N1: an empty queue takes ONE job above the cap (up to single_job_max); a second one waits / falls back
+static void test_writer_single_job() {
+    gate g;
+    pc_async::spill_writer<fake_payload, fake_meta> w([&](fake_payload &, const fake_meta &, decltype(w) &) { g.wait(); return true; },
+            100, 0.0, /*single_job_max*/ 1000);
+    CHECK(!w.submit(fake_payload{1}, fake_meta{1}, 1001));   // above single_job_max
+    CHECK(w.submit(fake_payload{2}, fake_meta{2}, 900));     // empty queue: above the cap but allowed
+    CHECK(!w.submit(fake_payload{3}, fake_meta{3}, 50));     // not empty: 950 > 100
+    g.release();
+    w.drain();
+}
+
+// n4: time skipped by an expedited wait is not paid back by the next job
+static void test_rate_forgive() {
+    int64_t now = 0;
+    pc_async::rate_limiter rl(1000.0, 0, [&]() { return now; }, [&](int64_t us) { now += us; });
+    CHECK(rl.acquire(5000, []() { return true; }) == 0); // an expedited wait: nothing slept, but 5 s of debt was booked
+    rl.forgive();
+    CHECK(rl.acquire(500) == 500000); // forgiven: only this chunk's time (without forgive() this is 5.5 s)
+    pc_async::rate_limiter ro(1000.0, 0, [&]() { return now; }, [&](int64_t us) { now += us; });
+    CHECK(ro.acquire(5000, []() { return true; }) == 0);
+    CHECK(ro.acquire(500) == 5500000);                    // control: the debt IS paid back without forgive()
+}
+
+//
+// part 2: real disk tier
+//
+
+struct entry_data {
+    llama_tokens tokens;
+    std::vector<uint8_t> main, drft, spec;
+    std::list<common_prompt_checkpoint> ckpts;
+};
+
+static entry_data make_entry(int id, size_t n_tokens, size_t main_bytes, int n_ckpt = 1) {
+    entry_data e;
+    for (size_t i = 0; i < n_tokens; ++i) {
+        e.tokens.push_back((llama_token) (id * 100000 + i));
+    }
+    e.main.resize(main_bytes);
+    for (size_t i = 0; i < main_bytes; ++i) {
+        e.main[i] = (uint8_t) (i * 31 + id);
+    }
+    e.drft.resize(main_bytes / 8 + 3);
+    for (size_t i = 0; i < e.drft.size(); ++i) {
+        e.drft[i] = (uint8_t) (i * 7 + id);
+    }
+    e.spec = std::vector<uint8_t>(31, (uint8_t) id);
+    for (int c = 0; c < n_ckpt; ++c) {
+        common_prompt_checkpoint ck;
+        ck.n_tokens = 10 + c;
+        ck.id_task  = c;
+        ck.pos_min  = c;
+        ck.pos_max  = 100 + c;
+        ck.data_tgt = std::vector<uint8_t>(1000 + c, (uint8_t) (id + c));
+        ck.data_dft = std::vector<uint8_t>(17, (uint8_t) c);
+        ck.data_spec = std::vector<uint8_t>(13 + c, (uint8_t) (id + c));
+        e.ckpts.push_back(std::move(ck));
+    }
+    return e;
+}
+
+// a prefix of an entry with the same state bytes (the entry a conversation had earlier)
+static entry_data prefix_of(const entry_data & e, size_t n_tokens) {
+    entry_data p = e;
+    p.tokens.resize(n_tokens);
+    return p;
+}
+
+static bool same(const server_prompt_disk_record & r, const entry_data & e) {
+    if (r.tokens != e.tokens || r.main != e.main || r.drft != e.drft || r.spec != e.spec || r.checkpoints.size() != e.ckpts.size()) {
+        return false;
+    }
+    auto a = r.checkpoints.begin();
+    auto b = e.ckpts.begin();
+    for (; a != r.checkpoints.end(); ++a, ++b) {
+        if (a->n_tokens != b->n_tokens || a->id_task != b->id_task || a->pos_min != b->pos_min || a->pos_max != b->pos_max ||
+            a->data_tgt != b->data_tgt || a->data_dft != b->data_dft || a->data_spec != b->data_spec) {
+            return false;
+        }
+    }
+    return true;
+}
+
+static size_t count_files(const std::string & dir, const char * suffix) {
+    size_t n = 0;
+    for (const auto & de : fs::directory_iterator(dir)) {
+        const std::string name = de.path().filename().string();
+        if (name.size() >= strlen(suffix) && name.compare(name.size() - strlen(suffix), strlen(suffix), suffix) == 0) {
+            n++;
+        }
+    }
+    return n;
+}
+
+static void open_tier(server_prompt_disk_tier & t, const std::string & dir, size_t limit) {
+    t.space_fn = [](const std::string &, uint64_t & cap, uint64_t & avail) { cap = 1000*GiB; avail = 900*GiB; return true; };
+    std::string err;
+    const bool ok = t.open(dir, "model=async;", limit, err);
+    if (!ok) {
+        fprintf(stderr, "open failed: %s\n", err.c_str());
+    }
+    CHECK(ok);
+}
+
+static std::list<server_prompt_disk_entry>::iterator find_entry(server_prompt_disk_tier & t, const llama_tokens & tokens) {
+    for (auto it = t.entries.begin(); it != t.entries.end(); ++it) {
+        if (it->match && it->tokens == tokens) {
+            return it;
+        }
+    }
+    return t.entries.end();
+}
+
+static bool spill(server_prompt_disk_async & a, entry_data e, size_t ram_budget = SIZE_MAX) {
+    server_prompt_disk_async::spill_payload p;
+    p.main        = std::move(e.main);
+    p.drft        = std::move(e.drft);
+    p.spec        = std::move(e.spec);
+    p.checkpoints = std::move(e.ckpts);
+    return a.spill(std::move(e.tokens), 0, std::move(p), ram_budget);
+}
+
+static server_prompt_disk_async::config cfg_default() {
+    server_prompt_disk_async::config c;
+    c.queue_bytes = 1ull << 30;
+    return c;
+}
+
+// the temp file is visible while a write runs, the final file and the index entry only after it is complete
+static void test_atomic_rename(const std::string & root) {
+    const std::string dir = root + "/atomic";
+    server_prompt_disk_tier t;
+    open_tier(t, dir, 0);
+
+    auto c = cfg_default();
+    c.bytes_per_s = 2.0 * MiB; // 6 MiB takes ~2 s: long enough to look at the directory in the middle
+    server_prompt_disk_async a(t, c);
+
+    const entry_data e = make_entry(1, 200, 6 * MiB, 2);
+    const entry_data keep = e;
+    CHECK(spill(a, e));
+    CHECK(a.pending_spill_bytes() > 6 * MiB);
+
+    // mid-write: a temp file, no final file, nothing indexed (so nothing can be read half-written)
+    CHECK(wait_for([&]() { return count_files(dir, ".tmp") == 1; }));
+    CHECK(count_files(dir, ".bin") == 0);
+    a.poll();
+    CHECK(t.entries.empty());
+    // even a rescan of the directory (another request's make-room) indexes nothing
+    t.enforce_limit();
+    CHECK(t.entries.empty());
+    CHECK(t.inflight_bytes > 6 * MiB);
+
+    CHECK(wait_for([&]() { return a.pending_spill_bytes() == 0; }, 15000)); // at the rate limit (drain() would lift it)
+    a.poll();
+    CHECK(count_files(dir, ".tmp") == 0);
+    CHECK(count_files(dir, ".bin") == 1);
+    CHECK(t.entries.size() == 1);
+    CHECK(t.inflight_bytes == 0);
+    auto it = find_entry(t, keep.tokens);
+    CHECK(it != t.entries.end());
+    server_prompt_disk_record r;
+    CHECK(it != t.entries.end() && t.read(it, r));
+    CHECK(same(r, keep)); // bit-exact against the data given at spill time
+    CHECK(a.n_spill_async == 1);
+    CHECK(a.us_spill_write > 1000000);   // the rate limit really paced the writer thread
+    CHECK(a.us_spill_main < 500000);     // while the owner thread only queued it
+}
+
+static void test_dedupe_and_supersede(const std::string & root) {
+    const std::string dir = root + "/supersede";
+    server_prompt_disk_tier t;
+    open_tier(t, dir, 0);
+    server_prompt_disk_async a(t, cfg_default());
+
+    const entry_data big = make_entry(2, 400, 300000, 2);
+    const entry_data small = prefix_of(big, 100);
+
+    // the same prompt twice, then a prefix of it while the first is still pending: queued once
+    CHECK(spill(a, big));
+    CHECK(spill(a, big));
+    CHECK(spill(a, small));
+    a.drain();
+    CHECK(count_files(dir, ".bin") == 1);
+    CHECK(a.n_spill_async == 1);
+    // a prefix after it is on disk: nothing written
+    CHECK(spill(a, small));
+    a.drain();
+    CHECK(count_files(dir, ".bin") == 1);
+
+    // shorter first, then longer: the shorter is superseded once the longer is on disk
+    const std::string dir2 = root + "/supersede2";
+    server_prompt_disk_tier t2;
+    open_tier(t2, dir2, 0);
+    server_prompt_disk_async a2(t2, cfg_default());
+    CHECK(spill(a2, small));
+    a2.drain();
+    CHECK(t2.entries.size() == 1);
+    CHECK(spill(a2, big));
+    a2.drain();
+    CHECK(t2.entries.size() == 1);
+    CHECK(count_files(dir2, ".bin") == 1);
+    CHECK(find_entry(t2, big.tokens) != t2.entries.end());
+
+    // both pending at once, the longer finishing first is not possible with one writer thread, but a
+    // longer entry written by ANOTHER path (the synchronous tier) before the shorter commits makes the shorter redundant
+    const std::string dir3 = root + "/supersede3";
+    server_prompt_disk_tier t3;
+    open_tier(t3, dir3, 0);
+    auto c3 = cfg_default();
+    c3.bytes_per_s = 8.0 * MiB;
+    server_prompt_disk_async a3(t3, c3);
+    const entry_data slow_small = make_entry(3, 100, 5 * MiB);
+    CHECK(spill(a3, slow_small));
+    const entry_data slow_big = [&]() { entry_data b = slow_small; for (int i = 0; i < 50; ++i) { b.tokens.push_back(300000 + 5000 + i); } return b; }();
+    CHECK(t3.write(slow_big.tokens, slow_big.main, slow_big.drft, slow_big.ckpts, slow_big.spec)); // sync write lands first
+    a3.drain();
+    CHECK(t3.entries.size() == 1);
+    CHECK(count_files(dir3, ".bin") == 1);
+    CHECK(find_entry(t3, slow_big.tokens) != t3.entries.end());
+    CHECK(t3.inflight_bytes == 0);
+}
+
+// scan (any make-room / enforce_limit) can index the finished file before the owner polls it: commit must not
+// duplicate it nor supersede itself
+static void test_scan_before_commit(const std::string & root) {
+    const std::string dir = root + "/scanrace";
+    server_prompt_disk_tier t;
+    open_tier(t, dir, 0);
+    server_prompt_disk_async a(t, cfg_default());
+    const entry_data e = make_entry(4, 50, 200000);
+    CHECK(spill(a, e));
+    CHECK(wait_for([&]() { return count_files(dir, ".bin") == 1; }));
+    t.enforce_limit(); // rescans: finds the file the writer just renamed in
+    CHECK(t.entries.size() == 1);
+    a.drain(); // commit: the entry exists already
+    CHECK(t.entries.size() == 1);
+    CHECK(count_files(dir, ".bin") == 1);
+    server_prompt_disk_record r;
+    auto it = find_entry(t, e.tokens);
+    CHECK(it != t.entries.end() && t.read(it, r) && same(r, e));
+    CHECK(t.inflight_bytes == 0);
+}
+
+// the evicted entry's disk file is removed (FIFO make-room, another server) while the same key is spilled again
+static void test_eviction_race_same_key(const std::string & root) {
+    const std::string dir = root + "/evictrace";
+    server_prompt_disk_tier t;
+    // limit holds one entry of ~600 KB but not two
+    open_tier(t, dir, 1000000);
+    server_prompt_disk_async a(t, cfg_default());
+
+    const entry_data a1 = make_entry(5, 300, 500000);
+    const entry_data b1 = make_entry(6, 300, 500000);
+    CHECK(spill(a, a1));
+    a.drain();
+    CHECK(t.entries.size() == 1);
+    // spilling b makes room by removing a (the oldest); same key a is spilled again right after
+    CHECK(spill(a, b1));
+    CHECK(spill(a, a1)); // a1's own file is being removed or gone: it has to be written again, not skipped as "on disk"
+    a.drain();
+    CHECK(t.size() <= 1000000);
+    CHECK(count_files(dir, ".bin") == t.entries.size());
+    CHECK(count_files(dir, ".tmp") == 0);
+    CHECK(t.inflight_bytes == 0);
+    // the newest write is on disk and readable
+    auto it = find_entry(t, a1.tokens);
+    server_prompt_disk_record r;
+    CHECK(it != t.entries.end() && t.read(it, r) && same(r, a1));
+}
+
+// writes in flight together count against the limit: the directory never ends above it
+static void test_limit_with_inflight(const std::string & root) {
+    const std::string dir = root + "/limit";
+    server_prompt_disk_tier t;
+    open_tier(t, dir, 2 * MiB + 300000);
+    auto c = cfg_default();
+    c.bytes_per_s = 8.0 * MiB;
+    server_prompt_disk_async a(t, c);
+    for (int i = 0; i < 4; ++i) {
+        CHECK(spill(a, make_entry(10 + i, 100, 1 * MiB)));
+    }
+    a.drain();
+    CHECK(t.size() <= 2 * MiB + 300000);
+    CHECK(count_files(dir, ".bin") == t.entries.size());
+    CHECK(t.entries.size() == 2);
+    CHECK(t.inflight_bytes == 0);
+    // the newest two survived (FIFO)
+    CHECK(find_entry(t, make_entry(13, 100, 1).tokens) != t.entries.end());
+    CHECK(find_entry(t, make_entry(10, 100, 1).tokens) == t.entries.end());
+}
+
+// the quota under in-flight writes: the async tier keeps at least what the synchronous tier keeps (the first GPU
+// re-test lost three whole sessions to victims removed at submit time instead of at commit)
+static void test_committed_matches_sync(const std::string & root) {
+    const uint64_t limit = 4 * MiB + 600000; // 4 entries of 1 MiB fit, a 5th does not
+    server_prompt_disk_tier ts, ta;
+    open_tier(ts, root + "/quota_sync", limit);
+    open_tier(ta, root + "/quota_async", limit);
+    auto c = cfg_default();
+    c.bytes_per_s = 4.0 * MiB; // a 1 MiB write takes a quarter second: every spill is still in flight when the next is queued
+    server_prompt_disk_async a(ta, c);
+
+    std::vector<llama_tokens> sent;
+    for (int i = 0; i < 9; ++i) {
+        entry_data e = make_entry(200 + i, 100, 1 * MiB);
+        sent.push_back(e.tokens);
+        CHECK(ts.write(e.tokens, e.main, e.drft, e.ckpts, e.spec));
+        CHECK(spill(a, e));
+        // the async tier has indexed the first n_done spills; the rest are in flight (the latest ones)
+        const size_t n_inflight = (size_t) (i + 1) - (size_t) (a.n_spill_async + a.n_spill_sync_fallback);
+        for (const auto & se : ts.entries) {
+            if (!se.match) { continue; }
+            bool committed = find_entry(ta, se.tokens) != ta.entries.end();
+            bool in_flight = false;
+            for (size_t k = 0; k < n_inflight; ++k) {
+                in_flight = in_flight || sent[sent.size() - 1 - k] == se.tokens;
+            }
+            CHECK(committed || in_flight); // never evicted early: an entry the sync tier keeps is on disk or in flight
+        }
+        CHECK(ta.size() <= limit + (uint64_t) n_inflight * (1 * MiB + 1000)); // a transient overshoot is only in-flight bytes
+    }
+    a.drain();
+    CHECK(ta.inflight_bytes == 0);
+    CHECK(ta.size() <= limit);
+    CHECK(ta.entries.size() == ts.entries.size());
+    for (const auto & se : ts.entries) {
+        CHECK(find_entry(ta, se.tokens) != ta.entries.end());
+    }
+    CHECK(count_files(root + "/quota_async", ".bin") == ta.entries.size());
+
+    // a longer prompt supersedes its prefix: the async tier then keeps at least what the synchronous tier keeps
+    server_prompt_disk_tier ts2, ta2;
+    open_tier(ts2, root + "/quota2_sync", limit);
+    open_tier(ta2, root + "/quota2_async", limit);
+    server_prompt_disk_async a2(ta2, c);
+    const entry_data base = make_entry(300, 200, 1 * MiB);
+    std::vector<entry_data> seq = { base, make_entry(301, 100, 1 * MiB), make_entry(302, 100, 1 * MiB), make_entry(303, 100, 1 * MiB),
+        prefix_of(base, 150), make_entry(304, 100, 1 * MiB), make_entry(305, 100, 1 * MiB) };
+    entry_data longer = base;
+    for (int i = 0; i < 40; ++i) { longer.tokens.push_back(9000 + i); }
+    seq.push_back(longer);
+    seq.push_back(make_entry(306, 100, 1 * MiB));
+    for (const auto & e : seq) {
+        CHECK(ts2.write(e.tokens, e.main, e.drft, e.ckpts, e.spec));
+        CHECK(spill(a2, e));
+    }
+    a2.drain();
+    CHECK(ta2.size() <= limit);
+    for (const auto & se : ts2.entries) {
+        CHECK(find_entry(ta2, se.tokens) != ta2.entries.end()); // everything the flag-off tier kept is kept
+    }
+    CHECK(ta2.entries.size() >= ts2.entries.size());
+}
+
+// the queue holds at most queue_bytes; beyond that the write is synchronous (no data lost, RAM bounded)
+static void test_queue_full_fallback(const std::string & root) {
+    const std::string dir = root + "/full";
+    server_prompt_disk_tier t;
+    open_tier(t, dir, 0);
+    auto c = cfg_default();
+    c.queue_bytes = 3 * MiB;
+    c.bytes_per_s = 4.0 * MiB;
+    server_prompt_disk_async a(t, c);
+    CHECK(spill(a, make_entry(20, 100, 2 * MiB))); // queued (empty queue)
+    CHECK(spill(a, make_entry(21, 100, 2 * MiB))); // 2 + 2 > 3 MiB: written here, synchronously
+    CHECK(a.n_spill_sync_fallback == 1);
+    CHECK(count_files(dir, ".bin") >= 1);
+    a.drain();
+    CHECK(t.entries.size() == 2);
+    CHECK(t.inflight_bytes == 0);
+    CHECK(count_files(dir, ".tmp") == 0);
+    CHECK(a.pending_spill_bytes() == 0);
+}
+
+// a load whose best hit is a write still in the queue waits for it
+static void test_settle_for(const std::string & root) {
+    const std::string dir = root + "/settle";
+    server_prompt_disk_tier t;
+    open_tier(t, dir, 0);
+    auto c = cfg_default();
+    c.bytes_per_s = 4.0 * MiB;
+    server_prompt_disk_async a(t, c);
+
+    const entry_data e = make_entry(30, 200, 3 * MiB);
+    CHECK(spill(a, e));
+    CHECK(t.entries.empty());
+
+    // an unrelated prompt does not wait
+    llama_tokens other(100, 77);
+    const int64_t t0 = ggml_time_us();
+    a.settle_for(other, -1.0f, -1.0f, 0, nullptr);
+    CHECK(ggml_time_us() - t0 < 200000);
+    CHECK(a.n_spill_waited == 0);
+
+    // a prompt that continues the queued one waits and then finds it indexed
+    llama_tokens next = e.tokens;
+    for (int i = 0; i < 20; ++i) { next.push_back(42); }
+    a.settle_for(next, -1.0f, -1.0f, 0, nullptr);
+    CHECK(a.n_spill_waited == 1);
+    CHECK(find_entry(t, e.tokens) != t.entries.end());
+
+    // a slot that already holds more of the prompt than the queued entry does not wait either
+    const entry_data e2 = make_entry(31, 200, 3 * MiB);
+    CHECK(spill(a, e2));
+    llama_tokens next2 = e2.tokens;
+    next2.push_back(1);
+    a.settle_for(next2, 1.0f, 1.0f, 0, nullptr);
+    CHECK(a.n_spill_waited == 1);
+    a.drain();
+}
+
+static void test_single_entry_above_cap(const std::string & root) {
+    const std::string dir = root + "/single";
+    server_prompt_disk_tier t;
+    open_tier(t, dir, 0);
+    auto c = cfg_default();
+    c.queue_bytes = 1 * MiB;
+    c.single_max  = 8 * MiB;
+    c.bytes_per_s = 2.0 * MiB;
+    server_prompt_disk_async a(t, c);
+    CHECK(spill(a, make_entry(95, 100, 3 * MiB)));
+    CHECK(a.n_spill_sync_fallback == 0 && a.pending_spill_bytes() > 3 * MiB);
+    CHECK(spill(a, make_entry(96, 100, 3 * MiB))); // queue not empty: synchronous
+    CHECK(a.n_spill_sync_fallback == 1);
+    a.drain();
+    CHECK(t.entries.size() == 2);
+    CHECK(a.summary().find("1 sync fallback") != std::string::npos);
+}
+
+// the queue cap is strict without single_max: an entry above it is written synchronously
+static void test_queue_cap_sync(const std::string & root) {
+    const std::string dir = root + "/cap";
+    server_prompt_disk_tier t;
+    open_tier(t, dir, 0);
+    auto c = cfg_default();
+    c.queue_bytes = 1 * MiB;
+    server_prompt_disk_async a(t, c);
+    CHECK(spill(a, make_entry(91, 100, 3 * MiB))); // above the cap even with an empty queue
+    CHECK(a.n_spill_sync_fallback == 1);
+    CHECK(a.pending_spill_bytes() == 0);
+    CHECK(t.entries.size() == 1);
+    CHECK(spill(a, make_entry(92, 100, 400000)));  // fits
+    CHECK(a.n_spill_sync_fallback == 1);
+    a.drain();
+    CHECK(t.entries.size() == 2);
+}
+
+// M2 at the tier: the main loop waits for ONE queued write, at full speed, although the limit is 0.5 MiB/s
+static void test_settle_expedited(const std::string & root) {
+    const std::string dir = root + "/settlefast";
+    server_prompt_disk_tier t;
+    open_tier(t, dir, 0);
+    auto c = cfg_default();
+    c.bytes_per_s = 0.5 * MiB; // 6 MiB would take ~12 s
+    server_prompt_disk_async a(t, c);
+    const entry_data first = make_entry(93, 100, 6 * MiB);
+    const entry_data e     = make_entry(94, 200, 6 * MiB);
+    CHECK(spill(a, first));
+    CHECK(spill(a, e));
+    std::this_thread::sleep_for(50ms);
+    llama_tokens next = e.tokens;
+    next.push_back(5);
+    const int64_t t0 = ggml_time_us();
+    a.settle_for(next, -1.0f, -1.0f, 0, nullptr);
+    CHECK(ggml_time_us() - t0 < 4000000);
+    CHECK(find_entry(t, e.tokens) != t.entries.end());
+    // flush path: drain lifts the limit
+    const int64_t t1 = ggml_time_us();
+    a.drain();
+    CHECK(ggml_time_us() - t1 < 4000000);
+    CHECK(t.entries.size() == 2);
+}
+
+static void test_shutdown(const std::string & root) {
+    const std::string dir = root + "/shutdown";
+    server_prompt_disk_tier t;
+    open_tier(t, dir, 0);
+    {
+        auto c = cfg_default();
+        c.bytes_per_s = 1.0 * MiB; // would take 8 s: shutdown has to lift the limit, not wait it out
+        server_prompt_disk_async a(t, c);
+        CHECK(spill(a, make_entry(60, 100, 4 * MiB)));
+        CHECK(spill(a, make_entry(61, 100, 4 * MiB)));
+        const int64_t t0 = ggml_time_us();
+        a.shutdown();
+        CHECK(ggml_time_us() - t0 < 4000000);
+        CHECK(t.entries.size() == 2); // both finished and indexed
+        a.shutdown();                 // idempotent
+    }
+    CHECK(count_files(dir, ".tmp") == 0);
+    CHECK(count_files(dir, ".bin") == 2);
+    CHECK(t.inflight_bytes == 0);
+
+    // destruction drains too
+    {
+        server_prompt_disk_async a(t, cfg_default());
+        CHECK(spill(a, make_entry(63, 100, 2 * MiB)));
+    }
+    CHECK(count_files(dir, ".tmp") == 0);
+    CHECK(count_files(dir, ".bin") == 3);
+    CHECK(t.entries.size() == 3);
+}
+
+// the synchronous tier is unchanged: write() = prepare + write_file + commit_write, with the same files
+static void test_sync_path_unchanged(const std::string & root) {
+    const std::string dir = root + "/sync";
+    server_prompt_disk_tier t;
+    open_tier(t, dir, 0);
+    const entry_data e = make_entry(80, 100, 100000, 2);
+    CHECK(t.write(e.tokens, e.main, e.drft, e.ckpts, e.spec));
+    CHECK(t.write(e.tokens, e.main, e.drft, e.ckpts, e.spec)); // already on disk: true, nothing written
+    CHECK(count_files(dir, ".bin") == 1);
+    CHECK(t.inflight_bytes == 0);
+
+    // the plan's total matches the file size
+    server_prompt_disk_tier::write_plan plan;
+    const entry_data f = make_entry(81, 100, 100000, 2);
+    CHECK(t.prepare_write(f.tokens, f.main, f.drft, f.ckpts, f.spec, {}, SIZE_MAX, nullptr, 0, false, plan) == server_prompt_disk_tier::write_prep::READY);
+    CHECK(server_prompt_disk_tier::write_file(plan, f.main, f.drft, f.ckpts, f.spec, {}));
+    CHECK(fs::file_size(plan.file) == plan.total);
+    CHECK(t.commit_write(plan, true, 1000));
+    CHECK(t.entries.size() == 2);
+
+    // an aborted write leaves nothing behind
+    const entry_data g = make_entry(82, 100, 3 * MiB);
+    server_prompt_disk_tier::write_plan plan2;
+    CHECK(t.prepare_write(g.tokens, g.main, g.drft, g.ckpts, g.spec, {}, SIZE_MAX, nullptr, 0, true, plan2) == server_prompt_disk_tier::write_prep::READY);
+    CHECK(t.inflight_bytes == plan2.total);
+    int chunks = 0;
+    const bool ok = server_prompt_disk_tier::write_file(plan2, g.main, g.drft, g.ckpts, g.spec, {},
+            [&](size_t) { chunks++; }, [&]() { return chunks >= 1; });
+    CHECK(!ok);
+    CHECK(!t.commit_write(plan2, ok, 0));
+    CHECK(t.inflight_bytes == 0);
+    CHECK(count_files(dir, ".tmp") == 0);
+    CHECK(count_files(dir, ".bin") == 2);
+
+    // a paced write produces the same bytes as an unpaced one
+    server_prompt_disk_tier::write_plan p3, p4;
+    const entry_data h = make_entry(83, 100, 9 * MiB, 2);
+    CHECK(t.prepare_write(h.tokens, h.main, h.drft, h.ckpts, h.spec, {}, SIZE_MAX, nullptr, 0, false, p3) == server_prompt_disk_tier::write_prep::READY);
+    p4 = p3;
+    p4.file += ".copy";
+    p4.tmp  += ".copy";
+    size_t paced = 0;
+    CHECK(server_prompt_disk_tier::write_file(p3, h.main, h.drft, h.ckpts, h.spec, {}));
+    CHECK(server_prompt_disk_tier::write_file(p4, h.main, h.drft, h.ckpts, h.spec, {}, [&](size_t n) { paced += n; }));
+    CHECK(paced >= 9 * MiB);
+    std::ifstream f3(p3.file, std::ios::binary), f4(p4.file, std::ios::binary);
+    std::string s3((std::istreambuf_iterator<char>(f3)), std::istreambuf_iterator<char>());
+    std::string s4((std::istreambuf_iterator<char>(f4)), std::istreambuf_iterator<char>());
+    CHECK(!s3.empty() && s3 == s4);
+}
+
+static void test_config_from_env() {
+    server_prompt_disk_async::config c;
+    common_set_env("LLAMA_CACHE_DISK_ASYNC", "");
+    CHECK(!server_prompt_disk_async::config_from_env(c));
+    common_set_env("LLAMA_CACHE_DISK_ASYNC", "0");
+    CHECK(!server_prompt_disk_async::config_from_env(c));
+    common_set_env("LLAMA_CACHE_DISK_ASYNC", "off");
+    CHECK(!server_prompt_disk_async::config_from_env(c));
+    common_set_env("LLAMA_CACHE_DISK_ASYNC", "garbage");
+    CHECK(!server_prompt_disk_async::config_from_env(c));
+    common_set_env("LLAMA_CACHE_DISK_ASYNC", "prefetch"); // prefetch is not built: not a mode
+    CHECK(!server_prompt_disk_async::config_from_env(c));
+    common_set_env("LLAMA_CACHE_DISK_ASYNC", "1");
+    common_set_env("LLAMA_CACHE_DISK_ASYNC_MBPS", "250");
+    common_set_env("LLAMA_CACHE_DISK_ASYNC_QUEUE_MIB", "512");
+    server_prompt_disk_async::config c1;
+    CHECK(server_prompt_disk_async::config_from_env(c1));
+    CHECK(c1.bytes_per_s == 250.0 * 1024 * 1024);
+    CHECK(c1.queue_bytes == 512ull << 20 && c1.queue_explicit);
+    common_set_env("LLAMA_CACHE_DISK_ASYNC", "spill");
+    server_prompt_disk_async::config c2;
+    CHECK(server_prompt_disk_async::config_from_env(c2) && !c2.queue_explicit == false);
+    common_set_env("LLAMA_CACHE_DISK_ASYNC", "");
+    common_set_env("LLAMA_CACHE_DISK_ASYNC_MBPS", "");
+    common_set_env("LLAMA_CACHE_DISK_ASYNC_QUEUE_MIB", "");
+}
+
+int main() {
+    ggml_time_init();
+    const std::string root = (fs::temp_directory_path() / ("llama.cpp-pcasync-test-" + std::to_string((long long) std::chrono::steady_clock::now().time_since_epoch().count()))).string();
+    fs::create_directories(root);
+
+    test_rate_limiter();
+    test_writer_queue();
+    test_writer_stop();
+    test_writer_read_priority();
+    test_writer_expedite();
+    test_writer_strict_cap();
+    test_writer_single_job();
+    test_rate_forgive();
+
+    test_sync_path_unchanged(root);
+    test_atomic_rename(root);
+    test_dedupe_and_supersede(root);
+    test_scan_before_commit(root);
+    test_eviction_race_same_key(root);
+    test_limit_with_inflight(root);
+    test_committed_matches_sync(root);
+    test_queue_full_fallback(root);
+    test_settle_for(root);
+    test_queue_cap_sync(root);
+    test_single_entry_above_cap(root);
+    test_settle_expedited(root);
+    test_shutdown(root);
+    test_config_from_env();
+
+    std::error_code ec;
+    fs::remove_all(root, ec);
+
+    printf("test-prompt-cache-async: %d passed, %d failed\n", n_pass, n_fail);
+    return n_fail == 0 ? 0 : 1;
+}
