@@ -15644,18 +15644,20 @@ static void init_mul_mat_id_tensors(ggml_context * ctx, int n_mats, bool skip = 
 
 // GGML_OP_M5_MOE (Mistral 5 Nano routed experts, M5-MOE): EXPERTS followed by REDUCE. Group 0 / group 1 are the hot / cold
 // bucket of a layer: the router row of every token is a random draw of n_used distinct experts from the union of both
-// buckets, split into the two bucket-local id tensors (-1 for the other bucket's routes). skip also clears the last route of
-// every other token in both groups. The CUDA kernel quantises activations to Q8_1 twice (x and the 4096-vector), the CPU
-// reference is plain F32 on dequantised weights, so the tolerance is the Q8_1 noise, not a rounding-order one.
+// buckets. maps = false: split into two bucket-local id tensors (-1 for the other bucket's routes); maps = true: one tensor of
+// logical ids and the two F32 bucket maps of llama-moe-bucket.h (id -> slot or -1, sentinel at the end), resolved in the op.
+// skip also clears the last route of every other token in both groups. The CUDA kernel quantises activations to Q8_1 twice (x
+// and the 4096-vector), the CPU reference is plain F32 on dequantised weights, so the tolerance is the Q8_1 noise, not a
+// rounding-order one.
 struct test_m5_moe : public test_case {
     const ggml_type type_up0, type_dn0, type_up1, type_dn1; // type_up1 == GGML_TYPE_COUNT: one group only
     const int n_e0, n_e1, n_used, n_tok;
     const int64_t K1, F;
-    const bool skip, scaled, norm;
+    const bool skip, scaled, norm, maps;
     const int amp; // amplitude of x: large values drive the pre-activation past the tanh clamp (limit 16)
 
     std::string vars() override {
-        return VARS_TO_STR14(type_up0, type_dn0, type_up1, type_dn1, n_e0, n_e1, n_used, n_tok, K1, F, skip, scaled, norm, amp);
+        return VARS_TO_STR15(type_up0, type_dn0, type_up1, type_dn1, n_e0, n_e1, n_used, n_tok, K1, F, skip, scaled, norm, maps, amp);
     }
 
     double max_nmse_err() override { return 2e-3; }
@@ -15668,32 +15670,44 @@ struct test_m5_moe : public test_case {
 
     test_m5_moe(ggml_type type_up0, ggml_type type_dn0, ggml_type type_up1, ggml_type type_dn1,
             int n_e0, int n_e1, int n_used, int n_tok, int64_t K1 = 768, int64_t F = 4096,
-            bool skip = false, bool scaled = false, bool norm = true, int amp = 1)
+            bool skip = false, bool scaled = false, bool norm = true, int amp = 1, bool maps = false)
         : type_up0(type_up0), type_dn0(type_dn0), type_up1(type_up1), type_dn1(type_dn1), n_e0(n_e0), n_e1(n_e1),
-            n_used(n_used), n_tok(n_tok), K1(K1), F(F), skip(skip), scaled(scaled), norm(norm), amp(amp) {
+            n_used(n_used), n_tok(n_tok), K1(K1), F(F), skip(skip), scaled(scaled), norm(norm), maps(maps), amp(amp) {
         GGML_ASSERT(n_used <= n_e0 + n_e1);
+        GGML_ASSERT(!maps || type_up1 != GGML_TYPE_COUNT);
     }
 
     ggml_tensor * build_graph(ggml_context * ctx) override {
         ggml_tensor * x = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, K1, n_tok);
         ggml_set_name(x, "x");
-        ggml_tensor * ids[2] = {}; ggml_tensor * up[2] = {}; ggml_tensor * dn[2] = {}; ggml_tensor * rs[2] = {};
+        const bool two = type_up1 != GGML_TYPE_COUNT;
         const ggml_type tu[2] = { type_up0, type_up1 };
         const ggml_type td[2] = { type_dn0, type_dn1 };
         const int       ne[2] = { n_e0, n_e1 };
-        for (int g = 0; g < (type_up1 == GGML_TYPE_COUNT ? 1 : 2); ++g) {
-            ids[g] = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, n_used, n_tok);
-            ggml_format_name(ids[g], "ids%d", g);
-            up[g] = ggml_new_tensor_3d(ctx, tu[g], K1, F, ne[g]);
-            ggml_format_name(up[g], "up%d", g);
-            dn[g] = ggml_new_tensor_3d(ctx, td[g], F, K1, ne[g]);
-            ggml_format_name(dn[g], "dn%d", g);
+        ggml_tensor * ids_shared = nullptr;
+        if (maps) {
+            ids_shared = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, n_used, n_tok);
+            ggml_set_name(ids_shared, "ids");
+        }
+        ggml_m5_moe_group g[2] = {};
+        for (int i = 0; i < (two ? 2 : 1); ++i) {
+            g[i].ids = ids_shared ? ids_shared : ggml_new_tensor_2d(ctx, GGML_TYPE_I32, n_used, n_tok);
+            if (!ids_shared) {
+                ggml_format_name(g[i].ids, "ids%d", i);
+            } else {
+                g[i].map = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, n_e0 + n_e1 + 1);
+                ggml_format_name(g[i].map, "map%d", i);
+            }
+            g[i].up = ggml_new_tensor_3d(ctx, tu[i], K1, F, ne[i]);
+            ggml_format_name(g[i].up, "up%d", i);
+            g[i].down = ggml_new_tensor_3d(ctx, td[i], F, K1, ne[i]);
+            ggml_format_name(g[i].down, "dn%d", i);
             if (scaled) {
-                rs[g] = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, n_used, n_tok, 2);
-                ggml_format_name(rs[g], "rs%d", g);
+                g[i].rs = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, n_used, n_tok, 2);
+                ggml_format_name(g[i].rs, "rs%d", i);
             }
         }
-        ggml_tensor * y = ggml_m5_moe_experts(ctx, x, ids[0], up[0], dn[0], rs[0], ids[1], up[1], dn[1], rs[1], 16.0f);
+        ggml_tensor * y = ggml_m5_moe_experts(ctx, x, &g[0], two ? &g[1] : nullptr, 16.0f);
         ggml_set_name(y, "y");
         ggml_tensor * w = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, 1, n_used, n_tok);
         ggml_set_name(w, "w");
@@ -15711,7 +15725,7 @@ struct test_m5_moe : public test_case {
         std::mt19937 rng(20261217);
         for (ggml_tensor * t = ggml_get_first_tensor(ctx); t != nullptr; t = ggml_get_next_tensor(ctx, t)) {
             const std::string name = ggml_get_name(t);
-            if (name.rfind("ids", 0) == 0) {
+            if (name.rfind("ids", 0) == 0 || name.rfind("map", 0) == 0) {
                 continue;
             } else if (name == "x") {
                 init_tensor_uniform(t, -(float) amp, (float) amp);
@@ -15727,6 +15741,7 @@ struct test_m5_moe : public test_case {
         }
         const int n_all = n_e0 + n_e1;
         std::vector<std::vector<int32_t>> data(2, std::vector<int32_t>((size_t) n_used * n_tok, -1));
+        std::vector<int32_t> logical((size_t) n_used * n_tok, -1);
         for (int t = 0; t < n_tok; ++t) {
             std::vector<int> pool(n_all);
             for (int i = 0; i < n_all; ++i) { pool[i] = i; }
@@ -15736,6 +15751,7 @@ struct test_m5_moe : public test_case {
                 if (skip && r == n_used - 1 && t % 2 == 0) {
                     continue; // owned by no group
                 }
+                logical[(size_t) t * n_used + r] = e;
                 if (e < n_e0) { data[0][(size_t) t * n_used + r] = e; } else { data[1][(size_t) t * n_used + r] = e - n_e0; }
             }
         }
@@ -15743,6 +15759,15 @@ struct test_m5_moe : public test_case {
             const std::string name = ggml_get_name(t);
             if (name == "ids0" || name == "ids1") {
                 ggml_backend_tensor_set(t, data[name == "ids1" ? 1 : 0].data(), 0, ggml_nbytes(t));
+            } else if (name == "ids") {
+                ggml_backend_tensor_set(t, logical.data(), 0, ggml_nbytes(t));
+            } else if (name == "map0" || name == "map1") {
+                const int which = name == "map1" ? 1 : 0;
+                std::vector<float> m(n_all + 1, -1.0f); // sentinel entry n_all stays -1
+                for (int e = 0; e < n_all; ++e) {
+                    if ((e < n_e0) == (which == 0)) { m[e] = (float) (which == 0 ? e : e - n_e0); }
+                }
+                ggml_backend_tensor_set(t, m.data(), 0, ggml_nbytes(t));
             }
         }
     }
@@ -41679,6 +41704,9 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     test_cases.emplace_back(new test_m5_moe(GGML_TYPE_MXFP4, GGML_TYPE_MXFP4, GGML_TYPE_COUNT, GGML_TYPE_COUNT, 16, 0, 10, 2, 768, 4096, false, false, false)); // no norm
     test_cases.emplace_back(new test_m5_moe(GGML_TYPE_NVFP4, GGML_TYPE_NVFP4, GGML_TYPE_COUNT, GGML_TYPE_COUNT, 24, 0, 10, 3));
     test_cases.emplace_back(new test_m5_moe(GGML_TYPE_MXFP4, GGML_TYPE_MXFP4, GGML_TYPE_NVFP4, GGML_TYPE_NVFP4, 24, 24, 10, 4, 768, 4096, true));     // mixed formats, one launch
+    for (int n_tok : {1, 5}) {
+        test_cases.emplace_back(new test_m5_moe(GGML_TYPE_MXFP4, GGML_TYPE_MXFP4, GGML_TYPE_MXFP4, GGML_TYPE_MXFP4, 20, 28, 10, n_tok, 768, 4096, true, true, true, 2, true)); // bucket maps in the op
+    }
     test_cases.emplace_back(new test_m5_moe(GGML_TYPE_Q8_0, GGML_TYPE_Q8_0, GGML_TYPE_COUNT, GGML_TYPE_COUNT, 8, 0, 4, 3, 256, 512));                  // CPU reference only
     test_cases.emplace_back(new test_m5_moe(GGML_TYPE_MXFP4, GGML_TYPE_MXFP4, GGML_TYPE_COUNT, GGML_TYPE_COUNT, 24, 0, 10, 12));                       // prefill size: CPU reference only
     for (std::array<int64_t, 4> ne : { std::array<int64_t, 4>{ 4096, 10, 1, 1 }, { 4096, 10, 40, 1 }, { 4093, 7, 3, 1 } }) {

@@ -36,11 +36,12 @@ struct m5_case {
     int          n_used, n_tok;
     int64_t      K1, F;
     bool         skip, scaled, norm, repeat, cold_only; // cold_only: every route goes to the second group
+    bool         maps;      // one logical id tensor + the two F32 bucket maps instead of bucket-local ids (needs two groups)
     float        amp;
 };
 
 struct m5_group_data {
-    ggml_tensor * ids = nullptr, * up = nullptr, * dn = nullptr, * rs = nullptr;
+    ggml_tensor * ids = nullptr, * map = nullptr, * up = nullptr, * dn = nullptr, * rs = nullptr;
     std::vector<int32_t> id_v;      // bucket-local ids, -1 = not this group's route
 };
 
@@ -128,9 +129,25 @@ static std::vector<float> run_case(const m5_case & c, bool hard_clamp, int varia
         std::uniform_real_distribution<float> ud(0.5f, 1.5f);
         for (int64_t i = 0; i < c.K1; ++i) { ((float *) nw->data)[i] = ud(rng); }
     }
+    ggml_tensor * ids_logical = nullptr;
+    if (c.maps) {
+        ids_logical = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, c.n_used, c.n_tok);
+        for (size_t k = 0; k < w_v.size(); ++k) {
+            const int32_t a = g[0].id_v[k], b = g[1].id_v[k];
+            ((int32_t *) ids_logical->data)[k] = a >= 0 ? a : (b >= 0 ? c.n_e[0] + b : -1);
+        }
+    }
     for (int gi = 0; gi < n_groups; ++gi) {
-        g[gi].ids = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, c.n_used, c.n_tok);
-        memcpy(g[gi].ids->data, g[gi].id_v.data(), g[gi].id_v.size() * sizeof(int32_t));
+        g[gi].ids = ids_logical ? ids_logical : ggml_new_tensor_2d(ctx, GGML_TYPE_I32, c.n_used, c.n_tok);
+        if (c.maps) {
+            g[gi].map = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, n_all + 1);
+            for (int e = 0; e <= n_all; ++e) {
+                const bool mine = e < n_all && ((e < c.n_e[0]) == (gi == 0));
+                ((float *) g[gi].map->data)[e] = mine ? (float) (gi == 0 ? e : e - c.n_e[0]) : -1.0f;
+            }
+        } else {
+            memcpy(g[gi].ids->data, g[gi].id_v.data(), g[gi].id_v.size() * sizeof(int32_t));
+        }
         g[gi].up = make_weights(ctx, c.type[gi], c.K1, c.F, c.n_e[gi], rng);
         g[gi].dn = make_weights(ctx, c.type[gi], c.F, c.K1, c.n_e[gi], rng);
         if (c.scaled) {
@@ -173,14 +190,13 @@ static std::vector<float> run_case(const m5_case & c, bool hard_clamp, int varia
         }
         out = plain_tail(ctx, ys, ws, nw, eps, c.n_used);
     } else if (variant == 1) {
-        ggml_tensor * y = ggml_m5_moe_experts(ctx, x,
-                g[0].ids, g[0].up, g[0].dn, g[0].rs,
-                n_groups > 1 ? g[1].ids : nullptr, n_groups > 1 ? g[1].up : nullptr, n_groups > 1 ? g[1].dn : nullptr,
-                n_groups > 1 ? g[1].rs : nullptr, limit);
+        const ggml_m5_moe_group a = { g[0].ids, g[0].map, g[0].up, g[0].dn, g[0].rs };
+        const ggml_m5_moe_group b = n_groups > 1 ? ggml_m5_moe_group{ g[1].ids, g[1].map, g[1].up, g[1].dn, g[1].rs } : ggml_m5_moe_group{};
+        ggml_tensor * y = ggml_m5_moe_experts(ctx, x, &a, n_groups > 1 ? &b : nullptr, limit);
         out = ggml_m5_moe_reduce(ctx, y, nullptr, w, nw, eps);
     } else {
         llama_m5_moe_group lg[2];
-        for (int gi = 0; gi < n_groups; ++gi) { lg[gi] = { g[gi].ids, g[gi].up, g[gi].dn, g[gi].rs }; }
+        for (int gi = 0; gi < n_groups; ++gi) { lg[gi] = { g[gi].ids, g[gi].map, g[gi].up, g[gi].dn, g[gi].rs }; }
         out = llama_m5_moe_build(ctx, x, lg, n_groups, w, nw, eps, limit);
         CHECK(out != nullptr);
     }
@@ -205,18 +221,19 @@ int main() {
     setenv("LLAMA_M5_MOE_FUSED", "1", 1); // read once, on the first llama_m5_moe_fused_enabled()
     const ggml_type CNT = GGML_TYPE_COUNT, F32 = GGML_TYPE_F32, MX = GGML_TYPE_MXFP4, Q8 = GGML_TYPE_Q8_0;
     const m5_case cases[] = {
-        // name                       types         n_e      R  T   K1   F    skip   scaled norm   repeat cold   amp
-        { "hot only f32",             { F32, CNT }, { 6, 0 }, 3, 2,  64, 128, false, false, true,  false, false, 1.0f },
-        { "cold only (2nd group)",    { F32, F32 }, { 3, 6 }, 3, 2,  64, 128, false, false, true,  false, true,  1.0f },
-        { "two groups f32",           { F32, F32 }, { 4, 4 }, 4, 3,  64, 128, false, false, true,  false, false, 1.0f },
-        { "repeated experts",         { F32, F32 }, { 3, 2 }, 3, 6,  64, 128, false, false, true,  true,  false, 1.0f },
-        { "skipped routes",           { F32, F32 }, { 4, 4 }, 4, 4,  64, 128, true,  false, true,  false, false, 1.0f },
-        { "per-route scales",         { F32, F32 }, { 4, 4 }, 3, 3,  64, 128, false, true,  true,  false, false, 1.0f },
-        { "no norm",                  { F32, F32 }, { 4, 4 }, 3, 2,  64, 128, false, false, false, false, false, 1.0f },
-        { "clamp reached",            { F32, F32 }, { 4, 4 }, 3, 2,  64, 128, false, false, true,  false, false, 40.0f },
-        { "prefill size",             { F32, F32 }, { 5, 5 }, 4, 24, 64, 128, true,  true,  true,  true,  false, 3.0f },
-        { "mxfp4 + q8_0 mixed",       { MX,  Q8  }, { 4, 4 }, 3, 3,  64, 128, false, false, true,  false, false, 1.0f },
-        { "mxfp4 only",               { MX,  CNT }, { 8, 0 }, 4, 5,  64, 128, true,  true,  true,  true,  false, 4.0f },
+        // name                       types         n_e      R  T   K1   F    skip   scaled norm   repeat cold   maps  amp
+        { "hot only f32",             { F32, CNT }, { 6, 0 }, 3, 2,  64, 128, false, false, true,  false, false, false, 1.0f },
+        { "cold only (2nd group)",    { F32, F32 }, { 3, 6 }, 3, 2,  64, 128, false, false, true,  false, true,  false, 1.0f },
+        { "two groups f32",           { F32, F32 }, { 4, 4 }, 4, 3,  64, 128, false, false, true,  false, false, false, 1.0f },
+        { "repeated experts",         { F32, F32 }, { 3, 2 }, 3, 6,  64, 128, false, false, true,  true,  false, false, 1.0f },
+        { "skipped routes",           { F32, F32 }, { 4, 4 }, 4, 4,  64, 128, true,  false, true,  false, false, false, 1.0f },
+        { "per-route scales",         { F32, F32 }, { 4, 4 }, 3, 3,  64, 128, false, true,  true,  false, false, false, 1.0f },
+        { "no norm",                  { F32, F32 }, { 4, 4 }, 3, 2,  64, 128, false, false, false, false, false, false, 1.0f },
+        { "clamp reached",            { F32, F32 }, { 4, 4 }, 3, 2,  64, 128, false, false, true,  false, false, false, 40.0f },
+        { "prefill size",             { F32, F32 }, { 5, 5 }, 4, 24, 64, 128, true,  true,  true,  true,  false, false, 3.0f },
+        { "mxfp4 + q8_0 mixed",       { MX,  Q8  }, { 4, 4 }, 3, 3,  64, 128, false, false, true,  false, false, false, 1.0f },
+        { "bucket maps in the op",    { F32, F32 }, { 4, 4 }, 3, 3,  64, 128, true,  true,  true,  true,  false, true,  1.0f },
+        { "mxfp4 only",               { MX,  CNT }, { 8, 0 }, 4, 5,  64, 128, true,  true,  true,  true,  false, false, 4.0f },
     };
     for (const m5_case & c : cases) {
         const bool exact = c.type[0] == F32 && (c.type[1] == F32 || c.type[1] == CNT);

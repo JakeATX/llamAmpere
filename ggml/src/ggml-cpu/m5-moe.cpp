@@ -61,15 +61,15 @@ bool ggml_cpu_m5_moe_supports(const ggml_tensor * dst) {
         return false;
     }
     for (int g = 0; g < 2; ++g) {
-        const ggml_tensor * const * s = dst->src + 1 + 4 * g; // ids, up, down, rs
+        const ggml_tensor * const * s = dst->src + 1 + 5 * g; // ids, map, up, down, rs
         if (g == 1 && s[0] == nullptr) {
             break;
         }
-        if (!m5_mat_ok(s[1]) || !m5_mat_ok(s[2]) || s[0]->ne[0] != dst->ne[1]) {
+        if (!m5_mat_ok(s[2]) || !m5_mat_ok(s[3]) || s[0]->ne[0] != dst->ne[1]) {
             return false;
         }
-        // every expert of one matrix must give up and down a whole number of rows, sizes < 2^31 for the int casts below
-        if (s[1]->ne[0] > (1 << 20) || s[1]->ne[1] > (1 << 20)) {
+        // sizes < 2^31 for the int casts below
+        if (s[2]->ne[0] > (1 << 20) || s[2]->ne[1] > (1 << 20)) {
             return false;
         }
     }
@@ -81,7 +81,7 @@ size_t ggml_cpu_m5_moe_work_size(const ggml_tensor * dst, int n_threads) {
     int64_t floats = 0;
     if (mode == GGML_M5_MOE_EXPERTS) {
         const int64_t K1 = dst->src[0]->ne[0];
-        const int64_t F  = dst->src[2]->ne[1];
+        const int64_t F  = dst->src[3]->ne[1];
         floats = F + 16 * m5_max(K1, F) + 2 * CACHE_LINE_SIZE_F32;
     } else if (mode == GGML_M5_MOE_REDUCE) {
         floats = dst->ne[0] + 2 * CACHE_LINE_SIZE_F32;
@@ -122,8 +122,8 @@ static void m5_experts(const ggml_compute_params * params, ggml_tensor * dst) {
     const int64_t T  = dst->ne[2];
     const float limit     = ggml_get_op_params_f32(dst, 1);
     const float inv_limit = 1.0f / limit;
-    const int ng = dst->src[5] != nullptr ? 2 : 1;
-    const int64_t F = dst->src[2]->ne[1];
+    const int ng = dst->src[6] != nullptr ? 2 : 1;
+    const int64_t F = dst->src[3]->ne[1];
 
     const int64_t per_thread = F + 16 * m5_max(K1, F) + 2 * CACHE_LINE_SIZE_F32;
     float * z      = (float *) params->wdata + (size_t) params->ith * per_thread;
@@ -137,9 +137,13 @@ static void m5_experts(const ggml_compute_params * params, ggml_tensor * dst) {
         int sel = -1;
         int64_t e = -1;
         for (int g = 0; g < ng && sel < 0; ++g) {
-            const ggml_tensor * ids = dst->src[1 + 4 * g];
-            const ggml_tensor * up  = dst->src[2 + 4 * g];
-            const int32_t id = *(const int32_t *) ((const char *) ids->data + r * ids->nb[0] + t * ids->nb[1]);
+            const ggml_tensor * ids = dst->src[1 + 5 * g];
+            const ggml_tensor * map = dst->src[2 + 5 * g];
+            const ggml_tensor * up  = dst->src[3 + 5 * g];
+            int32_t id = *(const int32_t *) ((const char *) ids->data + r * ids->nb[0] + t * ids->nb[1]);
+            if (map) { // logical id -> group-local slot, -1 for the other group's experts
+                id = (id >= 0 && id < map->ne[0]) ? (int32_t) ((const float *) map->data)[id] : -1;
+            }
             if (id >= 0 && id < up->ne[2]) {
                 sel = g;
                 e   = id;
@@ -149,9 +153,9 @@ static void m5_experts(const ggml_compute_params * params, ggml_tensor * dst) {
             memset(y, 0, K1 * sizeof(float));
             continue;
         }
-        const ggml_tensor * up = dst->src[2 + 4 * sel];
-        const ggml_tensor * dn = dst->src[3 + 4 * sel];
-        const ggml_tensor * rs = dst->src[4 + 4 * sel];
+        const ggml_tensor * up = dst->src[3 + 5 * sel];
+        const ggml_tensor * dn = dst->src[4 + 5 * sel];
+        const ggml_tensor * rs = dst->src[5 + 5 * sel];
         const float s_up = rs ? ((const float *) rs->data)[(0 * T + t) * R + r] : 1.0f;
         const float s_dn = rs ? ((const float *) rs->data)[(1 * T + t) * R + r] : 1.0f;
 

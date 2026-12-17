@@ -17,10 +17,15 @@
 // A pass the caller adds to this output (CPU cache-miss share, peer card) needs norm_w == nullptr here and its own
 // norm after the sum: the norm is not linear.
 //
-// Per group (hot / cold bucket, or the cache bank + slots): `ids` are bucket-local expert ids or cache slots, -1 for a
-// route another group owns (llama_moe_bucket_remap_ids gives exactly that for the B2 split), `up` [768, 4096, E],
-// `down` [4096, 768, E] in any format the plain mul_mat_id supports on the card, `rs` optional F32 [R, T, 2] per-route
-// scales (up then down) gathered by the caller from per-expert scale tensors (ggml_get_rows on the LOGICAL ids).
+// Per group (hot / cold bucket, or the cache bank + slots), either
+//   - `ids` = bucket-local expert ids or cache slots, -1 for a route another group owns, `map` = nullptr; or
+//   - `ids` = the router's LOGICAL ids (the same tensor for both groups) and `map` = the F32 [n_expert + 1] bucket map of
+//     llama-moe-bucket.h (logical id -> slot, -1 for the other bucket, sentinel last). The fused node resolves it in the
+//     kernel (no remap nodes: about 9 elementwise nodes per bucket in the graph otherwise); a group that takes the plain
+//     path gets llama_moe_bucket_remap_ids here.
+// `up` [768, 4096, E], `down` [4096, 768, E] in any format the plain mul_mat_id supports on the card, `rs` optional F32
+// [R, T, 2] per-route scales (up then down) gathered by the caller from per-expert scale tensors (ggml_get_rows on the
+// LOGICAL ids).
 //
 // Dispatch: groups the fused decode kernel takes (MXFP4 weights, T <= 8, device buffers, shapes in m5-moe.cu) share ONE
 // ggml_m5_moe_experts node; every other group (AIF25_V3, the 2-bit AI+ types, NVFP4 by default, any prefill batch) runs
@@ -47,6 +52,7 @@ static inline bool llama_m5_moe_fused_enabled() {
 
 struct llama_m5_moe_group {
     ggml_tensor * ids  = nullptr; // I32 [R, T]
+    ggml_tensor * map  = nullptr; // optional F32 [n_expert + 1]
     ggml_tensor * up   = nullptr; // [K1, F, E]
     ggml_tensor * down = nullptr; // [F, K1, E]
     ggml_tensor * rs   = nullptr; // F32 [R, T, 2] or nullptr
@@ -88,13 +94,14 @@ static inline ggml_tensor * llama_m5_moe_build(
     if (!fused.empty()) {
         const llama_m5_moe_group * a = fused[0];
         const llama_m5_moe_group * b = fused.size() > 1 ? fused[1] : nullptr;
-        ys.push_back(ggml_m5_moe_experts(ctx, x,
-                a->ids, a->up, a->down, a->rs,
-                b ? b->ids : nullptr, b ? b->up : nullptr, b ? b->down : nullptr, b ? b->rs : nullptr, limit));
+        const ggml_m5_moe_group ga = { a->ids, a->map, a->up, a->down, a->rs };
+        const ggml_m5_moe_group gb = b ? ggml_m5_moe_group{ b->ids, b->map, b->up, b->down, b->rs } : ggml_m5_moe_group{};
+        ys.push_back(ggml_m5_moe_experts(ctx, x, &ga, b ? &gb : nullptr, limit));
     }
     for (const llama_m5_moe_group * g : plain) {
         ggml_tensor * x3 = ggml_reshape_3d(ctx, x, K1, 1, T);
-        ggml_tensor * u = ggml_mul_mat_id(ctx, g->up, x3, g->ids);                 // [F, R, T]
+        ggml_tensor * ids = g->map ? llama_moe_bucket_remap_ids(ctx, g->map, g->ids, g->map->ne[0] - 1) : g->ids;
+        ggml_tensor * u = ggml_mul_mat_id(ctx, g->up, x3, ids);                    // [F, R, T]
         if (g->up->type == GGML_TYPE_NVFP4) {
             ggml_prec_set_acc(u, GGML_PREC_BF16);                                  // as build_lora_mm_id does for NVFP4
         }
@@ -102,7 +109,7 @@ static inline ggml_tensor * llama_m5_moe_build(
             u = ggml_mul(ctx, u, ggml_view_3d(ctx, g->rs, 1, R, T, g->rs->nb[0], g->rs->nb[1], 0));
         }
         ggml_tensor * a = ggml_m5_moe_act(ctx, u, limit);
-        ggml_tensor * d = ggml_mul_mat_id(ctx, g->down, a, g->ids);                // [K1, R, T]
+        ggml_tensor * d = ggml_mul_mat_id(ctx, g->down, a, ids);                   // [K1, R, T]
         if (g->down->type == GGML_TYPE_NVFP4) {
             ggml_prec_set_acc(d, GGML_PREC_BF16);
         }
@@ -116,16 +123,18 @@ static inline ggml_tensor * llama_m5_moe_build(
 }
 
 // B2 hot/cold layers: the split of llama-moe-bucket.h (gate-less: up[2] / down[2] / map[2]) and the router's selected experts
-// I32 [R, T]; the bucket-local ids come from llama_moe_bucket_remap_ids (-1 for the other bucket's routes).
+// I32 [R, T] (logical ids).
 static inline ggml_tensor * llama_m5_moe_build_split(
         ggml_context * ctx, ggml_tensor * x, const llama_moe_bucket_split & split, ggml_tensor * selected_experts,
         int64_t n_expert, ggml_tensor * weights, ggml_tensor * norm_w, float eps, float limit) {
     if (!llama_m5_moe_fused_enabled() || !split.on() || split.up[0] == nullptr || split.up[1] == nullptr) {
         return nullptr;
     }
+    GGML_UNUSED(n_expert); // the maps carry it (n_expert + 1 entries)
     llama_m5_moe_group g[2];
     for (int i = 0; i < 2; ++i) {
-        g[i].ids  = llama_moe_bucket_remap_ids(ctx, split.map[i], selected_experts, n_expert);
+        g[i].ids  = selected_experts;   // logical ids; the map is resolved inside the fused node (or by the plain path's remap)
+        g[i].map  = split.map[i];
         g[i].up   = split.up[i];
         g[i].down = split.down[i];
     }

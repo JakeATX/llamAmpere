@@ -199,8 +199,9 @@ class FusedEmu:
     """Executes m5-moe.cu's k_m5_moe_fused item by item. Items are claimed in ticket order by 'blocks' that run in a
     random interleaving; a down item whose route counter is not complete yields (the spin-wait); every up ticket is
     below every down ticket, so the loop always finishes."""
-    def __init__(self, groups, ids, x, n_used, rng):
+    def __init__(self, groups, ids, x, n_used, rng, logical=None, maps=None):
         self.G, self.ids, self.x, self.R, self.rng = groups, ids, x, n_used, rng
+        self.logical, self.maps = logical, maps          # the in-op bucket maps: one logical id tensor + one map per group
         self.T = len(x); self.Q = self.T * n_used
         self.K1, self.F = groups[0].K1, groups[0].F
         self.nU, self.nD = self.F // UT, self.K1 // DT
@@ -211,7 +212,11 @@ class FusedEmu:
     def ge(self, q):                                  # (group, expert) of route q; group 0 has priority
         t, r = divmod(q, self.R)
         for gi in range(len(self.G)):
-            e = self.ids[gi][t][r]
+            if self.maps is not None:                    # logical id -> slot, -1 for the other group, sentinel last
+                lid = self.logical[t][r]
+                e = int(self.maps[gi][lid]) if 0 <= lid < len(self.maps[gi]) else -1
+            else:
+                e = self.ids[gi][t][r]
             if 0 <= e < self.G[gi].E: return (gi, e)
         return None
 
@@ -293,8 +298,8 @@ def row_dot_mapping_h(fmt, rowb, k, hq):
     q8 = [(d, s, q) for (d, s, q) in hq]
     return row_dot_mapping(fmt, rowb, k, q8)
 
-def fused_moe(groups, ids, w, x, n_used, rng, norm_w, eps):
-    emu = FusedEmu(groups, ids, x, n_used, rng); Y = emu.run(); K1 = groups[0].K1; out = []
+def fused_moe(groups, ids, w, x, n_used, rng, norm_w, eps, logical=None, maps=None):
+    emu = FusedEmu(groups, ids, x, n_used, rng, logical, maps); Y = emu.run(); K1 = groups[0].K1; out = []
     for t in range(len(x)):
         acc = [0.0] * K1
         for r in range(n_used):
@@ -319,7 +324,7 @@ def check_router_and_weights(rng):
 def case(name, ok, detail=''):
     print(('PASS ' if ok else 'FAIL ') + name + ('  ' + detail if detail else '')); return ok
 
-def run_case(name, rng, fmts, scaled=False, repeat=False, skip=False, T=3, n_used=3, E=10, big=1.0, norm=True):
+def run_case(name, rng, fmts, scaled=False, repeat=False, skip=False, T=3, n_used=3, E=10, big=1.0, norm=True, use_maps=False):
     K1, F = 128, 256
     groups = [Group(rng, E, K1, F, f, mag=big) for f in fmts]
     if scaled:                                           # per-expert power-of-two scales on the matrix outputs
@@ -354,7 +359,19 @@ def run_case(name, rng, fmts, scaled=False, repeat=False, skip=False, T=3, n_use
                     clamp_reached = clamp_reached or max(abs(v) for v in z) > 2 * C
     exact = plain_moe(groups, ids, w, x, nw, eps, q8mode=False)
     plain_q8 = plain_moe(groups, ids, w, x, nw, eps, q8mode=True)
-    out, emu = fused_moe(groups, ids, w, x, n_used, rng, nw, eps)
+    logical = maps = None
+    if use_maps:                                         # the same routes as one logical id tensor plus the two bucket maps
+        n_all = sum(g.E for g in groups); logical = [[-1] * n_used for _ in range(T)]
+        maps = [[-1.0] * (n_all + 1) for _ in groups]; base = 0
+        for gi, g in enumerate(groups):
+            for e in range(g.E): maps[gi][base + e] = float(e)
+            base += g.E
+        offs = [sum(g.E for g in groups[:gi]) for gi in range(len(groups))]
+        for t in range(T):
+            for r in range(n_used):
+                for gi in range(len(groups)):
+                    if ids[gi][t][r] >= 0: logical[t][r] = offs[gi] + ids[gi][t][r]
+    out, emu = fused_moe(groups, ids, w, x, n_used, rng, nw, eps, logical, maps)
     # B/C: fused emulation vs plain separate ops with the same Q8_1 rounding (only float summation order differs)
     err_q8 = max(abs(a - b) for u, v in zip(out, plain_q8) for a, b in zip(u, v)) / (max(abs(a) for u in plain_q8 for a in u) or 1)
     # accuracy of the Q8_1 path against the exact (F32 activation) reference: the CPU reference is the exact one
@@ -464,6 +481,7 @@ def main():
         ("C  mixed MXFP4 + NVFP4 in one launch, 4 tokens", ['mxfp4', 'nvfp4'], dict(T=4)),
         ("C  mixed MXFP4 + composed cold group, repeated, 5 tokens", ['mxfp4', None], dict(T=5, repeat=True, E=4)),
         ("C  8 tokens (two follower passes), 3 routes of 3 experts: all share", ['mxfp4'], dict(T=8, n_used=3, E=3, repeat=True)),
+        ("C  bucket maps resolved in the op (logical ids + two maps), skipped routes, 5 tokens", ['mxfp4', 'nvfp4'], dict(T=5, skip=True, use_maps=True)),
         ("C  skipped routes (id -1 in all groups)", ['mxfp4', 'nvfp4'], dict(T=3, skip=True)),
         ("C  per-expert power-of-two scales, mixed", ['nvfp4', 'mxfp4'], dict(T=3, scaled=True)),
         ("C  clamp reached (large activations)", ['mxfp4'], dict(T=2, big=6.0)),

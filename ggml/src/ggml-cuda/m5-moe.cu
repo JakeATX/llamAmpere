@@ -83,7 +83,8 @@ struct m5_grp {
     const char    * dn;  int64_t dn_nb1, dn_nb2;
     const int32_t * ids; int64_t ids_nb0, ids_nb1;   // bytes
     const float   * rs;                               // [R, T, 2] contiguous or nullptr
-    int up_fmt, dn_fmt, n_e;
+    const float   * map;                              // logical id -> group-local slot (-1: not this group's), or nullptr
+    int up_fmt, dn_fmt, n_e, map_n;
 };
 
 struct m5_params {
@@ -165,7 +166,10 @@ static __device__ __forceinline__ int m5_route_code(const m5_params & P, const i
     const int r = q - t * P.R;
     for (int g = 0; g < P.ng; ++g) {
         const m5_grp & G = P.g[g];
-        const int id = *(const int32_t *) ((const char *) G.ids + (int64_t) r * G.ids_nb0 + (int64_t) t * G.ids_nb1);
+        int id = *(const int32_t *) ((const char *) G.ids + (int64_t) r * G.ids_nb0 + (int64_t) t * G.ids_nb1);
+        if (G.map != nullptr) {
+            id = (id >= 0 && id < G.map_n) ? (int) G.map[id] : -1;            // the B2 bucket maps: no remap nodes in the graph
+        }
         if (id >= 0 && id < G.n_e) {
             return (g << 28) | id;
         }
@@ -258,7 +262,9 @@ static __device__ void m5_up_item(const m5_params & P, const m5_grp & G, const i
             m5_dot_row<UF>(row, xq, M5_NBX_MAX, nblk, nc, lane, acc);
 #pragma unroll
             for (int j = 0; j < M5_FC; ++j) {
-                acc[j] = m5_warp_sum(acc[j]);
+                if (j < nc) {                                      // warp-uniform: skip the shuffles of unused followers
+                    acc[j] = m5_warp_sum(acc[j]);
+                }
             }
             if (lane == 0) {
 #pragma unroll
@@ -326,7 +332,9 @@ static __device__ void m5_down_item(const m5_params & P, const m5_grp & G, const
             m5_dot_row<DF>(rowp, hq, M5_NBH_MAX, nblk, nc, lane, acc);
 #pragma unroll
             for (int j = 0; j < M5_FC; ++j) {
-                acc[j] = m5_warp_sum(acc[j]);
+                if (j < nc) {                                      // warp-uniform: skip the shuffles of unused followers
+                    acc[j] = m5_warp_sum(acc[j]);
+                }
             }
             if (lane == 0) {
 #pragma unroll
@@ -489,10 +497,17 @@ static bool m5_mat_ok(const ggml_tensor * w, const bool nvfp4_ok) {
     return w->data == nullptr || ((uintptr_t) w->data % 4) == 0;
 }
 
-static bool m5_group_ok(const ggml_tensor * x, const ggml_tensor * ids, const ggml_tensor * up, const ggml_tensor * dn,
-        const ggml_tensor * rs, const bool nvfp4_ok) {
+static bool m5_group_ok(const ggml_tensor * x, const ggml_tensor * const * s, const bool nvfp4_ok) {
+    const ggml_tensor * ids = s[0];
+    const ggml_tensor * map = s[1];
+    const ggml_tensor * up  = s[2];
+    const ggml_tensor * dn  = s[3];
+    const ggml_tensor * rs  = s[4];
     if (ids == nullptr || up == nullptr || dn == nullptr || ids->type != GGML_TYPE_I32 || ids->nb[0] != sizeof(int32_t) ||
             ids->nb[1] % sizeof(int32_t) != 0) {
+        return false;
+    }
+    if (map != nullptr && (map->type != GGML_TYPE_F32 || !ggml_is_contiguous(map))) {
         return false;
     }
     if (!m5_mat_ok(up, nvfp4_ok) || !m5_mat_ok(dn, nvfp4_ok)) {
@@ -531,11 +546,10 @@ bool ggml_cuda_m5_moe_supported(const ggml_tensor * op, int cc) {
                     !ggml_is_contiguous(op)) {
                 return false;
             }
-            if (!m5_group_ok(x, op->src[1], op->src[2], op->src[3], op->src[4], nv)) {
+            if (!m5_group_ok(x, op->src + 1, nv)) {
                 return false;
             }
-            if (op->src[5] != nullptr && (!m5_group_ok(x, op->src[5], op->src[6], op->src[7], op->src[8], nv) ||
-                    op->src[6]->ne[1] != op->src[2]->ne[1])) {
+            if (op->src[6] != nullptr && (!m5_group_ok(x, op->src + 6, nv) || op->src[8]->ne[1] != op->src[3]->ne[1])) {
                 return false;
             }
             // every route has its own Q8_1 h vector (F/32 blocks of 36 bytes) in the scratch; keep it small
@@ -552,10 +566,10 @@ static void m5_log_engaged(const char * what, const ggml_tensor * dst) {
         return;
     }
     if (ggml_m5_moe_mode(dst) == GGML_M5_MOE_EXPERTS) {
-        const ggml_tensor * u1 = dst->src[6];
+        const ggml_tensor * u1 = dst->src[8];
         fprintf(stderr, "[M5-MOE] ENGAGED fused Nano expert path (LLAMA_M5_MOE_FUSED): first op %s, %d token(s) x %d routes, "
                         "group 0 %s%s%s, %s mode (LLAMA_M5_MOE_SPLIT=1 splits the launch, LLAMA_M5_MOE_NVFP4=1 allows NVFP4)\n",
-                what, (int) dst->ne[2], (int) dst->ne[1], ggml_type_name(dst->src[2]->type),
+                what, (int) dst->ne[2], (int) dst->ne[1], ggml_type_name(dst->src[3]->type),
                 u1 ? ", group 1 " : "", u1 ? ggml_type_name(u1->type) : "", m5_split_mode() ? "split" : "single-launch");
     } else {
         fprintf(stderr, "[M5-MOE] ENGAGED fused Nano expert path (LLAMA_M5_MOE_FUSED): first op %s (prefill / plain-kernel "
@@ -569,17 +583,20 @@ static void m5_experts(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
     cudaStream_t stream = ctx.stream();
 
     m5_params P = {};
-    P.ng = dst->src[5] != nullptr ? 2 : 1;
+    P.ng = dst->src[6] != nullptr ? 2 : 1;
     for (int g = 0; g < P.ng; ++g) {
-        const ggml_tensor * ids = dst->src[1 + 4 * g];
-        const ggml_tensor * up  = dst->src[2 + 4 * g];
-        const ggml_tensor * dn  = dst->src[3 + 4 * g];
-        const ggml_tensor * rs  = dst->src[4 + 4 * g];
+        const ggml_tensor * ids = dst->src[1 + 5 * g];
+        const ggml_tensor * map = dst->src[2 + 5 * g];
+        const ggml_tensor * up  = dst->src[3 + 5 * g];
+        const ggml_tensor * dn  = dst->src[4 + 5 * g];
+        const ggml_tensor * rs  = dst->src[5 + 5 * g];
         m5_grp & G = P.g[g];
         G.up = (const char *) up->data; G.up_nb1 = (int64_t) up->nb[1]; G.up_nb2 = (int64_t) up->nb[2];
         G.dn = (const char *) dn->data; G.dn_nb1 = (int64_t) dn->nb[1]; G.dn_nb2 = (int64_t) dn->nb[2];
         G.ids = (const int32_t *) ids->data; G.ids_nb0 = (int64_t) ids->nb[0]; G.ids_nb1 = (int64_t) ids->nb[1];
         G.rs = rs ? (const float *) rs->data : nullptr;
+        G.map = map ? (const float *) map->data : nullptr;
+        G.map_n = map ? (int) ggml_nelements(map) : 0;
         G.up_fmt = m5_fmt_of(up->type, nv);
         G.dn_fmt = m5_fmt_of(dn->type, nv);
         G.n_e = (int) up->ne[2];
@@ -590,7 +607,7 @@ static void m5_experts(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
     P.T  = (int) x->ne[1];
     P.R  = (int) dst->ne[1];
     P.Q  = P.R * P.T;
-    P.F  = (int) dst->src[2]->ne[1];
+    P.F  = (int) dst->src[3]->ne[1];
     P.nU = P.F / M5_UT;
     P.nD = P.K1 / M5_DT;
     P.limit     = ggml_get_op_params_f32(dst, 1);
