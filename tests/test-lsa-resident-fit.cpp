@@ -719,7 +719,7 @@ int main() {
         };
         const char * watched[] = {
             "LLAMA_LSA_MODE", "LLAMA_LSA_MAP", "LLAMA_LSA_ADAPT",
-            "LLAMA_LSA_KEEP_MIN_CELLS", "LLAMA_LSA_KEEP_MAX_CELLS",
+            "LLAMA_LSA_KEEP_MIN_CELLS", "LLAMA_LSA_MISSING_MAP_OFF", "LLAMA_LSA_KEEP_MAX_CELLS",
             "GGML_CUDA_TOPK_SELECT"
         };
         struct env_guard_t {
@@ -748,6 +748,8 @@ int main() {
         // (b) LSA enabled (MODE=key + MAP set) with LLAMA_LSA_ADAPT unset -> default ON with 51,072 cell floor
         {
             set_env_var("LLAMA_LSA_MODE", "key");
+            // the file must exist: a missing map turns LSA off at config time (T20-FIXES, case (f))
+            if (FILE * mf = fopen("/tmp/lsa-adapt-default-test.gguf", "wb")) { fclose(mf); }
             set_env_var("LLAMA_LSA_MAP", "/tmp/lsa-adapt-default-test.gguf");
             set_env_var("LLAMA_LSA_ADAPT", nullptr);
             const llama_lsa_config cfg = llama_lsa_cfg_from_env();
@@ -784,6 +786,24 @@ int main() {
             CHECK(cfg.mode == llama_lsa_config::OFF);
             CHECK(!cfg.adapt);
             CHECK(cfg.keep_min_cells == 0);
+        }
+
+        // (f) T20-FIXES: LSA on but the map file is missing -> OFF at config time (one warning), not a failure later
+        {
+            set_env_var("LLAMA_LSA_MODE", "key");
+            set_env_var("LLAMA_LSA_MAP", "/tmp/lsa-missing-map-does-not-exist.gguf");
+            llama_lsa_config cfg = llama_lsa_cfg_from_env();
+            CHECK(cfg.mode == llama_lsa_config::OFF);
+            CHECK(!cfg.adapt);
+            CHECK(!cfg.j3 && !cfg.multi);
+            set_env_var("LLAMA_LSA_MISSING_MAP_OFF", "0"); // kill switch: the old path, LSA stays on
+            cfg = llama_lsa_cfg_from_env();
+            CHECK(cfg.mode == llama_lsa_config::KEY);
+            set_env_var("LLAMA_LSA_MISSING_MAP_OFF", nullptr);
+            set_env_var("LLAMA_LSA_MODE", "oracle"); // mapless probe modes never need a file
+            set_env_var("LLAMA_LSA_MAP", nullptr);
+            cfg = llama_lsa_cfg_from_env();
+            CHECK(cfg.mode == llama_lsa_config::ORACLE);
         }
     }
     printf("%s (%d failures)\n", n_fail ? "FAIL" : "OK", n_fail);

@@ -18,6 +18,7 @@ extern "C" {
 #include <chrono>
 #include <cmath>
 #include <cstdlib>
+#include <filesystem>
 #include <cstring>
 #include <map>
 #include <memory>
@@ -278,6 +279,25 @@ llama_lsa_config llama_lsa_cfg_from_env() {
         if (c.mode != llama_lsa_config::OFF && c.map_path.empty() && !c.mapless_probe()) {
             LLAMA_LOG_WARN("%s: LLAMA_LSA_MODE set but LLAMA_LSA_MAP is empty, LSA stays off\n", __func__);
             c.mode = llama_lsa_config::OFF;
+        }
+        // T20-FIXES: a map file that is not there. Before, LSA stayed "on" here, the map loader logged one ERROR on first
+        // use and the prompt-cache state code threw "cannot identify the LSA map" mid-request. Now it is one clear
+        // warning at start and LSA is off for the whole process. LLAMA_LSA_MISSING_MAP_OFF=0 restores the old path.
+        if (c.mode != llama_lsa_config::OFF && !c.map_path.empty() && !c.mapless_probe() &&
+                lsa_env_i64("LLAMA_LSA_MISSING_MAP_OFF", 1) != 0) {
+            std::error_code ec;
+            if (!std::filesystem::is_regular_file(std::filesystem::path(c.map_path), ec)) {
+                LLAMA_LOG_WARN("%s: [LSA-MAP] ENGAGED: LSA map file \"%s\" (from LLAMA_LSA_MAP / --attn-sparse-map) does not exist or is "
+                               "not a regular file, so LSA is OFF for this run and attention uses the full KV cache. Put the map beside "
+                               "the model, or fix --attn-sparse-map / LLAMA_LSA_MAP, or set LLAMA_LSA_MODE=off to silence this.\n",
+                               __func__, c.map_path.c_str());
+                c.mode = llama_lsa_config::OFF;
+                c.j3 = false;
+                c.j3_lead = false;
+                c.multi = false;
+                c.multi_batch = false;
+                c.multi_reuse = 0;
+            }
         }
         // Adaptive 51K-floor controller: default ON whenever LSA is enabled (LLAMA_LSA_ADAPT=0 restores flat-keep mode).
         const bool lsa_on = c.mode != llama_lsa_config::OFF;
