@@ -96,6 +96,7 @@
 #include "ggml-cuda/qwen4-gate-mul.cuh"
 #include "ggml-cuda/qwen4-mtp-comb.cuh"
 #include "ggml-cuda/dflash2-conv.cuh"
+#include "ggml-cuda/m5-res.cuh"
 #include "ggml-cuda/mean.cuh"
 #include "ggml-cuda/tsembd.cuh"
 #include "ggml-cuda/topk-moe.cuh"
@@ -6589,6 +6590,9 @@ static bool ggml_cuda_compute_forward(ggml_backend_cuda_context & ctx, struct gg
         case GGML_OP_DFLASH2_CONV:
             ggml_cuda_dflash2_conv(ctx, dst);
             break;
+        case GGML_OP_M5_RES:
+            ggml_cuda_m5_res(ctx, dst);
+            break;
         case GGML_OP_LSA_PREFETCH:
             ggml_cuda_lsa_prefetch(ctx, dst); // no-op unless the body has record-page slots
             break;
@@ -7529,6 +7533,7 @@ static bool ggml_cuda_borrowed_plan(ggml_backend_cuda_context & ctx, const ggml_
             case GGML_OP_QWEN4_ATTN_GATE_MUL:
             case GGML_OP_QWEN4_MTP_COMB:
             case GGML_OP_DFLASH2_CONV:
+            case GGML_OP_M5_RES:
                 break;
             case GGML_OP_DSV4_HC_UP:
                 // hc-q8-exact.cu: optional Q8_0 epilogue allocates per-stream arrival counters from ctx.pool().
@@ -27313,6 +27318,8 @@ static bool ggml_backend_cuda_device_supports_op(ggml_backend_dev_t dev, const g
             return ggml_cuda_qwen4_mtp_comb_supported(op);
         case GGML_OP_DFLASH2_CONV:
             return ggml_cuda_dflash2_conv_supported(op);
+        case GGML_OP_M5_RES:
+            return ggml_cuda_m5_res_supported(op);
         case GGML_OP_LSA_PREFETCH:
             return true;
         case GGML_OP_MOE_OG_SLOTS:

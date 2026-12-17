@@ -1,0 +1,232 @@
+// [M5-RES] Fused residual step for Mistral 5 Nano (NemoChonk): three residual streams, 72 sublayers.
+//
+// The unfused graph does, per sublayer boundary, mul_mat(mix, S) + mul_mat(w, u) + add (write), then for every read
+// mul_mat(read, S') + rms_norm + mul (about 3 launches each, up to 2 reads: attention read and shortcut-MoE read).
+// Here ONE block per token does all of it: it reads the three stream rows and the sublayer output once, writes the new
+// streams once, and writes the one or two normalized reads. Nothing is re-read from global memory between the write and
+// the read, and the streams never make a round trip through a separate norm kernel.
+//
+//   S'[o]  = mix[o][0]*S[0] + mix[o][1]*S[1] + mix[o][2]*S[2] + ws[o]*u        (sequential float adds, no FMA by default)
+//   v_j    = rd_j[0]*S'[0] + rd_j[1]*S'[1] + rd_j[2]*S'[2]
+//   xn_j   = (rsqrt(mean(v_j^2) + eps) * v_j) * gamma_j                         (the order of rms_norm, then MUL)
+//
+// Result layout [n_embd, 3*has_update + n_read, n_tokens]: slots 0..2 = S', then the reads (ggml_m5_res_streams/read).
+//
+// Rounding: the default arithmetic issues the same operations in the same order as the CPU reference and the unfused
+// graph (separate multiplies and adds, no contraction); only the sum of squares is a block reduction. GGML_CUDA_M5_RES_FMA=1
+// contracts each multiply-add into one fused multiply-add: a different rounding, so it has its own switch, off by default.
+//
+// UNCOMPILED: written without nvcc access (build is arranged by the coordinator). tests/m5-res-host-emu.cpp includes this
+// file with M5_RES_HOST_EMU defined and runs the kernel body on the host.
+#ifndef M5_RES_HOST_EMU
+#include "m5-res.cuh"
+#endif
+
+#include <atomic>
+#include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+
+static __device__ __forceinline__ float m5_res_warp_sum(float v) {
+#pragma unroll
+    for (int o = 16; o > 0; o >>= 1) {
+        v += __shfl_xor_sync(0xffffffffu, v, o, 32);
+    }
+    return v;
+}
+
+// a0*x0 + a1*x1 + a2*x2 in this order; fma selects fused multiply-adds
+static __device__ __forceinline__ float m5_res_dot3(const float * a, float x0, float x1, float x2, bool fma) {
+    if (fma) {
+        return __fmaf_rn(a[2], x2, __fmaf_rn(a[1], x1, __fmul_rn(a[0], x0)));
+    }
+    return __fadd_rn(__fadd_rn(__fmul_rn(a[0], x0), __fmul_rn(a[1], x1)), __fmul_rn(a[2], x2));
+}
+
+// one block per token; NT threads, each owns the columns tid + k*NT, k < K (K*NT >= n_embd)
+template <int NT, int K>
+static __global__ void __launch_bounds__(NT) m5_res_kernel(
+        const float * __restrict__ S,   const float * __restrict__ U,
+        const float * __restrict__ mix, const float * __restrict__ ws,
+        const float * __restrict__ rd0, const float * __restrict__ g0,
+        const float * __restrict__ rd1, const float * __restrict__ g1,
+        float * __restrict__ dst,
+        const int E, const int64_t sS0, const int64_t sS1, const int64_t sS2, const int64_t sU1,
+        const float eps, const int has_up, const int n_read, const int use_fma) {
+    static_assert(NT % 32 == 0 && NT <= 1024, "bad block size");
+    constexpr int NW = NT / 32;
+    __shared__ float s_red[2][NW];
+    __shared__ float s_tot[2];
+
+    const int64_t t    = blockIdx.x;
+    const int     tid  = threadIdx.x;
+    const bool    fma  = use_fma != 0;
+    const int     lane = tid & 31;
+    const int     wid  = tid >> 5;
+
+    float m[9] = {0, 0, 0, 0, 0, 0, 0, 0, 0};
+    float w[3] = {0, 0, 0};
+    if (has_up) {
+#pragma unroll
+        for (int i = 0; i < 9; ++i) { m[i] = mix[i]; }
+#pragma unroll
+        for (int i = 0; i < 3; ++i) { w[i] = ws[i]; }
+    }
+    const float a0[3] = { rd0[0], rd0[1], rd0[2] };
+    float a1[3] = {0, 0, 0};
+    if (n_read > 1) {
+        a1[0] = rd1[0]; a1[1] = rd1[1]; a1[2] = rd1[2];
+    }
+
+    const int     nslot = (has_up ? 3 : 0) + n_read;
+    float * out = dst + t * (int64_t) nslot * E;
+
+    float v0[K], v1[K];
+    float ss0 = 0.0f, ss1 = 0.0f;
+
+#pragma unroll
+    for (int k = 0; k < K; ++k) {
+        v0[k] = 0.0f;
+        v1[k] = 0.0f;
+        const int c = tid + k * NT;
+        if (c < E) {
+            const float * sp = S + (int64_t) c * sS0 + t * sS2;
+            float n0 = sp[0];
+            float n1 = sp[sS1];
+            float n2 = sp[2 * sS1];
+            if (has_up) {
+                const float u = U[(int64_t) c + t * sU1];
+                const float x0 = n0, x1 = n1, x2 = n2;
+                const float wu0 = __fmul_rn(w[0], u), wu1 = __fmul_rn(w[1], u), wu2 = __fmul_rn(w[2], u);
+                const float d0 = m5_res_dot3(m + 0, x0, x1, x2, fma);
+                const float d1 = m5_res_dot3(m + 3, x0, x1, x2, fma);
+                const float d2 = m5_res_dot3(m + 6, x0, x1, x2, fma);
+                n0 = fma ? __fmaf_rn(w[0], u, d0) : __fadd_rn(d0, wu0);
+                n1 = fma ? __fmaf_rn(w[1], u, d1) : __fadd_rn(d1, wu1);
+                n2 = fma ? __fmaf_rn(w[2], u, d2) : __fadd_rn(d2, wu2);
+                out[c]         = n0;
+                out[E + c]     = n1;
+                out[2 * E + c] = n2;
+            }
+            v0[k] = m5_res_dot3(a0, n0, n1, n2, fma);
+            ss0 = __fadd_rn(ss0, __fmul_rn(v0[k], v0[k]));
+            if (n_read > 1) {
+                v1[k] = m5_res_dot3(a1, n0, n1, n2, fma);
+                ss1 = __fadd_rn(ss1, __fmul_rn(v1[k], v1[k]));
+            }
+        }
+    }
+
+    ss0 = m5_res_warp_sum(ss0);
+    ss1 = m5_res_warp_sum(ss1);
+    if (lane == 0) {
+        s_red[0][wid] = ss0;
+        s_red[1][wid] = ss1;
+    }
+    __syncthreads();
+    if (wid == 0) {
+        float x = lane < NW ? s_red[0][lane] : 0.0f;
+        float y = lane < NW ? s_red[1][lane] : 0.0f;
+        x = m5_res_warp_sum(x);
+        y = m5_res_warp_sum(y);
+        if (lane == 0) {
+            s_tot[0] = x;
+            s_tot[1] = y;
+        }
+    }
+    __syncthreads();
+
+    const float sc0 = rsqrtf(s_tot[0] / (float) E + eps);
+    const float sc1 = rsqrtf(s_tot[1] / (float) E + eps);
+    float * o0 = out + (int64_t) (has_up ? 3 : 0) * E;
+    float * o1 = o0 + E;
+#pragma unroll
+    for (int k = 0; k < K; ++k) {
+        const int c = tid + k * NT;
+        if (c < E) {
+            o0[c] = __fmul_rn(__fmul_rn(sc0, v0[k]), g0[c]);
+            if (n_read > 1) {
+                o1[c] = __fmul_rn(__fmul_rn(sc1, v1[k]), g1[c]);
+            }
+        }
+    }
+}
+
+#ifndef M5_RES_HOST_EMU
+
+static std::atomic<uint64_t> g_m5_res_launches[GGML_CUDA_MAX_DEVICES];
+
+uint64_t ggml_cuda_m5_res_launch_count(int device) {
+    return device >= 0 && device < GGML_CUDA_MAX_DEVICES ? g_m5_res_launches[device].load(std::memory_order_relaxed) : 0;
+}
+
+static bool m5_res_fma_env() {
+    static const bool on = [] {
+        const char * e = std::getenv("GGML_CUDA_M5_RES_FMA");
+        return e != nullptr && e[0] != '\0' && std::atoi(e) != 0;
+    }();
+    return on;
+}
+
+bool ggml_cuda_m5_res_supported(const ggml_tensor * op) {
+#if defined(GGML_USE_HIP) || defined(GGML_USE_MUSA)
+    GGML_UNUSED(op);
+    return false; // 32-lane warps assumed
+#else
+    return ggml_m5_res_valid(op); // types, shapes (n_embd <= GGML_M5_RES_MAX_EMBD), strides, alignment, result size
+#endif
+}
+
+template <int NT, int K>
+static void m5_res_launch(ggml_backend_cuda_context & ctx, const ggml_tensor * dst) {
+    const ggml_tensor * S = dst->src[0];
+    const ggml_tensor * U = dst->src[1];
+    constexpr int es = sizeof(float);
+    float eps;
+    memcpy(&eps, dst->op_params, sizeof(float));
+    const int n_read = ggml_get_op_params_i32(dst, 1);
+    const int has_up = ggml_get_op_params_i32(dst, 2);
+    const bool fma   = m5_res_fma_env();
+
+    const int64_t T = S->ne[2];
+    m5_res_kernel<NT, K><<<dim3((unsigned) T), dim3(NT), 0, ctx.stream()>>>(
+        (const float *) S->data,
+        has_up ? (const float *) U->data : nullptr,
+        has_up ? (const float *) dst->src[2]->data : nullptr,
+        has_up ? (const float *) dst->src[3]->data : nullptr,
+        (const float *) dst->src[4]->data, (const float *) dst->src[5]->data,
+        n_read > 1 ? (const float *) dst->src[6]->data : nullptr,
+        n_read > 1 ? (const float *) dst->src[7]->data : nullptr,
+        (float *) dst->data,
+        (int) S->ne[0], S->nb[0] / es, S->nb[1] / es, S->nb[2] / es, has_up ? U->nb[1] / es : 0,
+        eps, has_up, n_read, fma ? 1 : 0);
+    CUDA_CHECK(cudaGetLastError());
+
+    // only after the launch (or its capture into a graph) was accepted: count it and print once per device
+    const int dev = ctx.device;
+    if (dev >= 0 && dev < GGML_CUDA_MAX_DEVICES) {
+        const uint64_t prev = g_m5_res_launches[dev].fetch_add(1, std::memory_order_relaxed);
+        if (prev == 0) {
+            fprintf(stderr, "[M5-RES] fused residual write+read CUDA engaged on device %d: launch accepted "
+                            "(n_embd=%d tokens=%lld reads=%d write=%d block=%d arithmetic=%s; "
+                            "GGML_CUDA_M5_RES_FMA=1 selects fused multiply-add rounding, off by default)\n",
+                    dev, (int) S->ne[0], (long long) T, n_read, has_up, NT, fma ? "fma" : "sequential");
+        }
+    }
+}
+
+void ggml_cuda_m5_res(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
+    GGML_ASSERT(ggml_cuda_m5_res_supported(dst));
+
+    const int64_t E = dst->src[0]->ne[0];
+    const int64_t T = dst->src[0]->ne[2];
+
+    if (T <= 64) {          // decode, draft verification, short prefill tails: few blocks, spread each over 1024 threads
+        if (E <= 4096) { m5_res_launch<1024, 4>(ctx, dst); } else { m5_res_launch<1024, 8>(ctx, dst); }
+    } else {                // prefill: many blocks, 256 threads each
+        if (E <= 4096) { m5_res_launch<256, 16>(ctx, dst); } else { m5_res_launch<256, 32>(ctx, dst); }
+    }
+}
+
+#endif // M5_RES_HOST_EMU
