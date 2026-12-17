@@ -1818,7 +1818,9 @@ const char * const LLM_KV_SPLIT_TENSORS_COUNT = "split.tensors.count";
 // FFN offload utils
 //
 
-const char * const LLM_FFN_EXPS_REGEX = "\\.ffn_(up|down|gate|gate_up)_(ch|)exps\\.";
+// Keep _exps_hot. unmatched so always-resident GPU hot banks ([MOE-BANK] and [B2] hot buckets) stay on GPU
+// while monolithic _exps. and [B2] _exps_cold. tensors offload to CPU / [MOE-CACHE].
+const char * const LLM_FFN_EXPS_REGEX = "\\.ffn_(up|down|gate|gate_up)_(ch|)exps(_cold)?\\.";
 
 const char * const LLM_FFN_DENSE_REGEX = "\\.ffn_(up|down|gate)\\.";
 

@@ -25,6 +25,10 @@ public:
     // the device that caches layer il
     ggml_backend_t backend(int32_t il) const;
 
+    // resolve the internal cache layer index for expert weight tensor w (equals fallback_il on unsplit models;
+    // distinguishes hot vs cold host buckets on B2 static 2-bucket split layers).
+    int32_t layer_for_experts(const ggml_tensor * w, int32_t fallback_il) const;
+
     // the slot map of layer il, if its experts can be read from the cache for n_tokens tokens, nullptr otherwise
     // cpu_part: the graph computes the misses in the CPU map of the layer (see get_cpu_map)
     ggml_tensor * get_slot_map(int32_t il, int64_t n_tokens, int64_t n_expert_used, bool cpu_part) const;

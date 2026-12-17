@@ -17395,9 +17395,13 @@ bool llama_context::sched_copy_experts(ggml_backend_t backend, const ggml_tensor
             ggml_backend_tensor_set_async(backend, dst, data, offset, size);
         }
     };
+    const bool is_exps_weight =
+            strstr(src->name, "_exps.weight") != nullptr ||
+            strstr(src->name, "_exps_hot.weight") != nullptr ||
+            strstr(src->name, "_exps_cold.weight") != nullptr;
     // Layer split: experts that are resident on this card are copied on the card, not uploaded again.
     if (lctx->b1_cache_device_active && lctx->model.n_devices() > 1 && src->ne[3] == 1 && src->data &&
-            strstr(src->name, "_exps.weight") && ggml_graph_n_nodes(graph) > 0) {
+            is_exps_weight && ggml_graph_n_nodes(graph) > 0) {
         const auto * node = ggml_graph_node(graph, 0);
         if (node->op == GGML_OP_MUL_MAT_ID && node->src[0] == dst) {
             const auto * ids = node->src[2];
@@ -17411,7 +17415,10 @@ bool llama_context::sched_copy_experts(ggml_backend_t backend, const ggml_tensor
             for (int64_t token = 0; token < ids->ne[1] && valid; ++token) {
                 for (int64_t rank = 0; rank < ids->ne[0]; ++rank) {
                     const int32_t id = data[(token * ids->nb[1] + rank * ids->nb[0]) / sizeof(int32_t)];
-                    if (id < 0 || id >= src->ne[2]) {
+                    if (id < 0) {
+                        continue; // [B2] skipped bucket route
+                    }
+                    if (id >= src->ne[2]) {
                         valid = false;
                         break;
                     }
@@ -17428,7 +17435,7 @@ bool llama_context::sched_copy_experts(ggml_backend_t backend, const ggml_tensor
     // fork: pack arena expert planes without copying the intervening roles.
     const size_t expert_bytes = src->nb[1] * src->ne[1];
     if (src->ne[3] == 1 && src->nb[2] != dst->nb[2] && dst->nb[2] == expert_bytes &&
-            strstr(src->name, "_exps.weight") && ggml_is_contiguous_2(src) &&
+            is_exps_weight && ggml_is_contiguous_2(src) &&
             src->nb[1] == ggml_row_size(src->type, src->ne[0])) {
         std::vector<bool> used((size_t)src->ne[2], true);
         const auto * node = ggml_graph_n_nodes(graph) ? ggml_graph_node(graph, 0) : nullptr;

@@ -432,16 +432,43 @@ void llama_model_qwen4exp::load_arch_tensors(llama_model_loader & ml) {
             return;
         }
 
-        layer.ffn_gate_inp  = create_tensor(tn(LLM_TENSOR_FFN_GATE_INP,  "weight", il), { n_embd, n_expert }, flags);
-        layer.ffn_down_exps = create_tensor(tn(LLM_TENSOR_FFN_DOWN_EXPS, "weight", il), { n_ff_exp, n_embd, n_expert }, flags);
-        create_tensor_gate_up_exps(layer, il, n_embd, n_ff_exp, n_expert, flags);
+        layer.ffn_gate_inp = create_tensor(tn(LLM_TENSOR_FFN_GATE_INP, "weight", il), { n_embd, n_expert }, flags);
+        if (ml.get_tensor_meta(tn(LLM_TENSOR_FFN_EXPS_PERM, "weight", il).str().c_str())) {
+            // [B2] Static 2-bucket fixed-stride hot/cold expert split (disjoint E_hot + E_cold == n_expert)
+            const ggml_tensor * hot_dn_meta  = ml.get_tensor_meta(tn(LLM_TENSOR_FFN_DOWN_EXPS_HOT,  "weight", il).str().c_str());
+            const ggml_tensor * cold_dn_meta = ml.get_tensor_meta(tn(LLM_TENSOR_FFN_DOWN_EXPS_COLD, "weight", il).str().c_str());
+            if (!hot_dn_meta || !cold_dn_meta) {
+                throw std::runtime_error(format("qwen4exp: layer %d: ffn_exps_perm present without hot/cold down experts", il));
+            }
+            const int64_t n_hot  = hot_dn_meta->ne[2];
+            const int64_t n_cold = cold_dn_meta->ne[2];
+            if (n_hot <= 0 || n_cold <= 0 || n_hot + n_cold != n_expert) {
+                throw std::runtime_error(format("qwen4exp: layer %d: hot (%lld) + cold (%lld) != n_expert (%lld)",
+                        il, (long long) n_hot, (long long) n_cold, (long long) n_expert));
+            }
+            layer.ffn_exps_perm      = create_tensor(tn(LLM_TENSOR_FFN_EXPS_PERM,      "weight", il), { n_expert }, flags);
+            layer.ffn_down_exps_hot  = create_tensor(tn(LLM_TENSOR_FFN_DOWN_EXPS_HOT,  "weight", il), { n_ff_exp, n_embd, n_hot  }, flags);
+            layer.ffn_down_exps_cold = create_tensor(tn(LLM_TENSOR_FFN_DOWN_EXPS_COLD, "weight", il), { n_ff_exp, n_embd, n_cold }, flags);
+            if (ml.get_tensor_meta(tn(LLM_TENSOR_FFN_GATE_UP_EXPS_HOT, "weight", il).str().c_str())) {
+                layer.ffn_gate_up_exps_hot  = create_tensor(tn(LLM_TENSOR_FFN_GATE_UP_EXPS_HOT,  "weight", il), { n_embd, 2 * n_ff_exp, n_hot  }, flags);
+                layer.ffn_gate_up_exps_cold = create_tensor(tn(LLM_TENSOR_FFN_GATE_UP_EXPS_COLD, "weight", il), { n_embd, 2 * n_ff_exp, n_cold }, flags);
+            } else {
+                layer.ffn_gate_exps_hot  = create_tensor(tn(LLM_TENSOR_FFN_GATE_EXPS_HOT,  "weight", il), { n_embd, n_ff_exp, n_hot  }, flags);
+                layer.ffn_up_exps_hot    = create_tensor(tn(LLM_TENSOR_FFN_UP_EXPS_HOT,    "weight", il), { n_embd, n_ff_exp, n_hot  }, flags);
+                layer.ffn_gate_exps_cold = create_tensor(tn(LLM_TENSOR_FFN_GATE_EXPS_COLD, "weight", il), { n_embd, n_ff_exp, n_cold }, flags);
+                layer.ffn_up_exps_cold   = create_tensor(tn(LLM_TENSOR_FFN_UP_EXPS_COLD,   "weight", il), { n_embd, n_ff_exp, n_cold }, flags);
+            }
+        } else {
+            layer.ffn_down_exps = create_tensor(tn(LLM_TENSOR_FFN_DOWN_EXPS, "weight", il), { n_ff_exp, n_embd, n_expert }, flags);
+            create_tensor_gate_up_exps(layer, il, n_embd, n_ff_exp, n_expert, flags);
 
-        // optional always-resident hot-expert bank: the expert -> slot map here; the n_hot experts (own tensor type)
-        // are created by load_hot() after the whole block range, so the bank is one contiguous VRAM range that B1 can
-        // lend as a few large regions instead of one small region per layer
-        if (ml.get_tensor_meta(tn(LLM_TENSOR_FFN_DOWN_EXPS_HOT, "weight", il).str().c_str())) {
-            layer.ffn_exps_hot_map  = create_tensor(tn(LLM_TENSOR_FFN_EXPS_HOT_MAP,  "weight", il), { n_expert }, flags);
-            layer.ffn_exps_cold_map = create_tensor(tn(LLM_TENSOR_FFN_EXPS_COLD_MAP, "weight", il), { n_expert }, flags | TENSOR_NOT_REQUIRED);
+            // optional always-resident hot-expert bank: the expert -> slot map here; the n_hot experts (own tensor type)
+            // are created by load_hot() after the whole block range, so the bank is one contiguous VRAM range that B1 can
+            // lend as a few large regions instead of one small region per layer
+            if (ml.get_tensor_meta(tn(LLM_TENSOR_FFN_DOWN_EXPS_HOT, "weight", il).str().c_str())) {
+                layer.ffn_exps_hot_map  = create_tensor(tn(LLM_TENSOR_FFN_EXPS_HOT_MAP,  "weight", il), { n_expert }, flags);
+                layer.ffn_exps_cold_map = create_tensor(tn(LLM_TENSOR_FFN_EXPS_COLD_MAP, "weight", il), { n_expert }, flags | TENSOR_NOT_REQUIRED);
+            }
         }
 
         layer.ffn_gate_inp_shexp = create_tensor(tn(LLM_TENSOR_FFN_GATE_INP_SHEXP, "weight", il), { n_embd }, flags);
@@ -452,6 +479,9 @@ void llama_model_qwen4exp::load_arch_tensors(llama_model_loader & ml) {
 
     auto load_hot = [&](int il, int flags) {
         auto & layer = layers[il];
+        if (layer.has_moe_bucket_split()) {
+            return;
+        }
         const int64_t n_ff_exp = hparams.n_ff_exp() ? hparams.n_ff_exp() : n_ff / n_expert_used;
         if (const ggml_tensor * hot_meta = ml.get_tensor_meta(tn(LLM_TENSOR_FFN_DOWN_EXPS_HOT, "weight", il).str().c_str())) {
             const int64_t n_hot = hot_meta->ne[2];
@@ -4528,7 +4558,18 @@ ggml_tensor * llama_model_qwen4exp::graph::build_layer_ffn(ggml_tensor * cur, co
         }
     }
 
-    if (fl.ffn_exps_hot_map != nullptr) {
+    if (fl.has_moe_bucket_split()) {
+        moe_bucket.gate[0]    = fl.ffn_gate_exps_hot;
+        moe_bucket.up[0]      = fl.ffn_up_exps_hot;
+        moe_bucket.gate_up[0] = fl.ffn_gate_up_exps_hot;
+        moe_bucket.down[0]    = fl.ffn_down_exps_hot;
+        moe_bucket.gate[1]    = fl.ffn_gate_exps_cold;
+        moe_bucket.up[1]      = fl.ffn_up_exps_cold;
+        moe_bucket.gate_up[1] = fl.ffn_gate_up_exps_cold;
+        moe_bucket.down[1]    = fl.ffn_down_exps_cold;
+        moe_bucket.map[0]     = fl.ffn_exps_bucket_hot_map;
+        moe_bucket.map[1]     = fl.ffn_exps_bucket_cold_map;
+    } else if (fl.ffn_exps_hot_map != nullptr) {
         moe_hot.up       = fl.ffn_up_exps_hot;
         moe_hot.gate     = fl.ffn_gate_exps_hot;
         moe_hot.down     = fl.ffn_down_exps_hot;
@@ -4558,24 +4599,41 @@ ggml_tensor * llama_model_qwen4exp::graph::build_layer_ffn(ggml_tensor * cur, co
     const auto & qmf = static_cast<const llama_model_qwen4exp &>(model);
     ggml_tensor * exps[4] = { fl.ffn_up_exps, fl.ffn_gate_exps, fl.ffn_down_exps,
                               fl.ffn_gate_up_exps };
+    ggml_tensor ** all_exp_slots[12] = {
+        &exps[0], &exps[1], &exps[2], &exps[3],
+        &moe_bucket.up[0],      &moe_bucket.up[1],
+        &moe_bucket.gate[0],    &moe_bucket.gate[1],
+        &moe_bucket.down[0],    &moe_bucket.down[1],
+        &moe_bucket.gate_up[0], &moe_bucket.gate_up[1],
+    };
     // same questions as build_moe_cache_slots except its two supports_op checks (always true on CUDA); if those ever
     // fail, the shared leaves come back and so does the held copy
-    bool cache_serves = moe_cache && moe_cache->get_slot_map(il, cur->ne[1], n_used, false);
-    for (ggml_tensor * w : exps) {
-        cache_serves = cache_serves && (w == nullptr || moe_cache->get_experts(w) != nullptr);
+    bool cache_serves = moe_cache != nullptr;
+    for (ggml_tensor ** wp : all_exp_slots) {
+        ggml_tensor * w = *wp;
+        if (w == nullptr) {
+            continue;
+        }
+        const int32_t cil = moe_cache ? moe_cache->layer_for_experts(w, il) : il;
+        cache_serves = cache_serves && moe_cache->get_slot_map(cil, cur->ne[1], n_used, false) &&
+                       moe_cache->get_experts(w) != nullptr;
     }
     bool stream_serves = moe_stream && moe_stream->get_map(il) != nullptr &&
-        (!loras || loras->empty()) && moe_onechain_bank == nullptr && moe_route_skip == nullptr;
-    for (ggml_tensor * w : exps) {
+        (!loras || loras->empty()) && moe_onechain_bank == nullptr && moe_route_skip == nullptr &&
+        !fl.has_moe_bucket_split();
+    for (ggml_tensor ** wp : all_exp_slots) {
+        ggml_tensor * w = *wp;
         stream_serves = stream_serves && (w == nullptr || moe_stream->get_experts(w, il) != nullptr);
     }
     if (qmf.loop_phys(il) != il && !cache_serves && !stream_serves) {
-        for (const ggml_tensor * w : exps) {
+        for (ggml_tensor ** wp : all_exp_slots) {
+            const ggml_tensor * w = *wp;
             if (w != nullptr && model.hadamard_rotations.count(w) != 0) {
                 GGML_ABORT("qwen4exp loop: Hadamard-rotated experts are not supported with the looped core");
             }
         }
-        for (ggml_tensor *& w : exps) {
+        for (ggml_tensor ** wp : all_exp_slots) {
+            ggml_tensor *& w = *wp;
             if (w == nullptr || w->buffer == nullptr || !ggml_backend_buffer_is_host(w->buffer)) {
                 continue;
             }

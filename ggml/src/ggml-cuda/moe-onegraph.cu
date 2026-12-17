@@ -113,9 +113,11 @@ static __global__ void k_moe_og_publish(const int32_t * __restrict__ ids, int n_
 
     const int e = t < n_ids ? ids[t] : -1;
     const bool valid = e >= 0 && e < n_expert;
-    int slot0 = valid ? og_ld_volatile_i32(map_row + e) : 0;
+    int slot0 = valid ? og_ld_volatile_i32(map_row + e) : -1;
+    // Masked/sentinel routes (e < 0, e >= n_expert, or padded map_row[e] < 0 for smaller buckets) stay -1 and never miss.
+    const bool active = valid && slot0 >= 0;
     bool pf_hit = false;
-    if (valid && slot0 >= n_slots && s_pf_stamp != 0 && s_pf_tags != nullptr && s_pf_k > 0) {
+    if (active && slot0 >= n_slots && s_pf_stamp != 0 && s_pf_tags != nullptr && s_pf_k > 0) {
         const int set = og_pf_set(layer);
         const uint64_t want = og_pf_pack_tag(s_pf_stamp, layer, e);
         const uint64_t * set_tags = s_pf_tags + set * GGML_MOE_OG_PF_MAX_K;
@@ -131,7 +133,7 @@ static __global__ void k_moe_og_publish(const int32_t * __restrict__ ids, int n_
             atomicAdd(&s_pf_misses, 1u);
         }
     }
-    const int miss = __syncthreads_or(valid && !pf_hit && slot0 >= n_slots);
+    const int miss = __syncthreads_or(active && !pf_hit && slot0 >= n_slots);
 
     if (t == 0) {
         if (s_pf_hits || s_pf_misses) {
@@ -158,7 +160,7 @@ static __global__ void k_moe_og_publish(const int32_t * __restrict__ ids, int n_
     __syncthreads();
     const unsigned long long seq = s_seq;
     if (t < n_ids) {
-        ring->rec[seq % GGML_MOE_OG_RING].ids[t] = pf_hit ? -1 : e;
+        ring->rec[seq % GGML_MOE_OG_RING].ids[t] = (active && !pf_hit) ? e : -1;
     }
     __threadfence_system();
     __syncthreads();
@@ -422,7 +424,7 @@ static __global__ void k_moe_og_apply(const int32_t * __restrict__ ids, int n_id
     if (blockIdx.x != 0) {
         return;
     }
-    int slot = 0;
+    int slot = -1;
     if (t < n_ids) {
         const int prev_out = out[t];
         if (prev_out >= n_slots) {
@@ -437,9 +439,11 @@ static __global__ void k_moe_og_apply(const int32_t * __restrict__ ids, int n_id
                         slot = s_upd[2*u + 1];
                     }
                 }
-            }
-            if (slot < 0 || slot >= n_slots) {
-                slot = 0;   // only after a timeout (the host aborts on ring->error); never an out-of-range slot
+                if (slot >= n_slots) {
+                    slot = 0; // only after a timeout (the host aborts on ring->error); never an out-of-range slot
+                }
+            } else {
+                slot = -1; // masked/skipped bucket route (e < 0 or sentinel e >= n_expert): preserve -1
             }
         }
     }

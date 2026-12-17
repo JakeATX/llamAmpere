@@ -10684,6 +10684,30 @@ bool ggml_moe_bank_any(void) {
     return g_moe_bank_any;
 }
 
+#ifdef _MSC_VER
+static volatile LONG g_moe_bucket_split_refs = 0;
+#else
+static int g_moe_bucket_split_refs = 0;
+#endif
+
+void ggml_moe_bucket_split_add_ref(int delta) {
+#ifdef _MSC_VER
+    const LONG after = InterlockedExchangeAdd(&g_moe_bucket_split_refs, (LONG) delta) + (LONG) delta;
+    GGML_ASSERT(after >= 0);
+#else
+    const int after = __atomic_add_fetch(&g_moe_bucket_split_refs, delta, __ATOMIC_ACQ_REL);
+    GGML_ASSERT(after >= 0);
+#endif
+}
+
+bool ggml_moe_bucket_split_any(void) {
+#ifdef _MSC_VER
+    return InterlockedCompareExchange(&g_moe_bucket_split_refs, 0, 0) > 0;
+#else
+    return __atomic_load_n(&g_moe_bucket_split_refs, __ATOMIC_ACQUIRE) > 0;
+#endif
+}
+
 // fork AIPFIX ONEPATH: set by the CUDA expert cache while its device tables hold the bank rows of every banked tensor
 #ifdef _MSC_VER
 static volatile LONG g_moe_bank_onepath_live = 0;

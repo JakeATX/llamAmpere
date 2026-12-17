@@ -42,7 +42,7 @@ static int ink_stream_env(const char * name, int def) {
 }
 
 bool llama_ink_stream::wanted(const llama_model & model) {
-    if (ink_stream_env("LLAMA_INK_STREAM", 1) == 0) {
+    if (ink_stream_env("LLAMA_INK_STREAM", 1) == 0 || model.has_moe_bucket_splits) {
         return false;
     }
     return model.arch == LLM_ARCH_INKLING2 || model.arch == LLM_ARCH_INKLING2_LOOP || model.arch == LLM_ARCH_QWEN4EXP;
@@ -69,6 +69,9 @@ llama_ink_stream::llama_ink_stream(const llama_model & model, ggml_backend_t bac
     view_of.resize(n_layer);
     size_t n_views = 0;
     for (int il = 0; il < n_trunk; ++il) {
+        if (model.layers[il].has_moe_bucket_split()) {
+            continue; // [B2] static 2-bucket layers emit negative skipped IDs; excluded from INKSTREAM
+        }
         auto experts = llama_ink_host_layer_experts(model.layers[il]);
         if (experts.empty() || !std::all_of(experts.begin(), experts.end(), ink_stream_host_weight)) {
             continue; // resident (or no) experts: the normal path

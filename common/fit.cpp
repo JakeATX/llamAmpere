@@ -293,7 +293,7 @@ int64_t common_fit_vram_margin_surplus(int64_t free_bytes, const std::vector<int
 }
 
 const char * common_moe_cache_tensor_override_pattern() {
-    return "blk\\.\\d+\\.ffn_(up|down|gate_up|gate)_(ch|)exps\\.";
+    return "blk\\.\\d+\\.ffn_(up|down|gate_up|gate)_(ch|)exps(_cold)?\\.";
 }
 
 common_fit_vram_layer_result common_fit_vram_layer_step(uint32_t delta, int64_t low, int64_t high, int64_t target, int64_t free_bytes) {
@@ -2538,7 +2538,7 @@ static void common_params_fit_impl(
             case LAYER_FRACTION_MOE: {
                 static std::array<std::string, n_strings> patterns;
                 if (patterns[il].empty()) {
-                    patterns[il] = "blk\\." + std::to_string(il) + "\\.ffn_(up|down|gate_up|gate)_(ch|)exps\\.";
+                    patterns[il] = "blk\\." + std::to_string(il) + "\\.ffn_(up|down|gate_up|gate)_(ch|)exps(_cold)?\\.";
                 }
                 return patterns[il].c_str();
             }
