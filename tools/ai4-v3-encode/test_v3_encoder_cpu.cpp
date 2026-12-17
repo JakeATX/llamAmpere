@@ -83,6 +83,8 @@ static void test_all_4_formats_roundtrip() {
         { GGML_TYPE_AIT5_U,       32, 1152, 29.0,  0.9993 },
         { GGML_TYPE_AI65NL,       32, 1152, 36.0,  0.9998 },
         { GGML_TYPE_AI65NL,       32, 1024, 36.0,  0.9998 },
+        { GGML_TYPE_AI8H,         32, 1152, 44.0,  0.9999 },
+        { GGML_TYPE_AI8H,         32, 1024, 44.0,  0.9999 },
         { GGML_TYPE_Q8_0,         32, 1024, 38.0,  0.9999 },
         { GGML_TYPE_Q6_K,         32, 1024, 33.0,  0.9997 },
     };
@@ -145,6 +147,25 @@ static void test_diag_imatrix_intra_block_ldlq() {
            db_u, db_a, db_a - db_u, st_a.min_cos);
     CHECK(st_a.ok, "diagH verify failed (min_cos=%.5f)", st_a.min_cos);
     CHECK(db_a > db_u + 1.5, "diagH intra-block gain %.2f dB <= 1.5 dB", db_a - db_u);
+
+    // Also verify diagonal-imatrix intra-128 scalar LDLQ + weighted scale selection on AI8H
+    ai4_v3_hess_plan plan_8h;
+    CHECK(ai4_v3_build_hess_plan_diag_fp64(h_diag.data(), K, 256, GGML_TYPE_AI8H, 0.05, nullptr, plan_8h),
+          "build_hess_plan_diag_fp64 AI8H failed");
+    const size_t nb8h = ai4_v3_tensor_nbytes(GGML_TYPE_AI8H, M, K);
+    std::vector<uint8_t> enc_8h_u(nb8h), enc_8h_a(nb8h);
+    CHECK(ai4_v3_cpu_encode_tensor(GGML_TYPE_AI8H, W.data(), M, K, nullptr, nullptr, enc_8h_u.data(), nb8h), "AI8H unwt failed");
+    CHECK(ai4_v3_cpu_encode_tensor_ex(GGML_TYPE_AI8H, W.data(), M, K, &plan_8h, nullptr, o_auto, enc_8h_a.data(), nb8h), "AI8H diagH failed");
+    std::vector<float> deq_8hu((size_t) M * (size_t) K), deq_8ha((size_t) M * (size_t) K);
+    CHECK(ggml_ai4_dequantize_slab(GGML_TYPE_AI8H, enc_8h_u.data(), K, 0, deq_8hu.data()), "deq AI8H unwt failed");
+    CHECK(ggml_ai4_dequantize_slab(GGML_TYPE_AI8H, enc_8h_a.data(), K, 0, deq_8ha.data()), "deq AI8H diagH failed");
+    const auto st_8ha = ai4_v3_verify_dequant_cpu(GGML_TYPE_AI8H, W.data(), enc_8h_a.data(), nb8h, M, K, 0.9990, true);
+    const double db_8hu = diag_weighted_sqnr_db(W, deq_8hu, h_diag, M, K);
+    const double db_8ha = diag_weighted_sqnr_db(W, deq_8ha, h_diag, M, K);
+    printf("  AI8H     (SPAN=128) diag-imatrix SQNR: old-unwt=%.2f dB -> new-diagH(LDLQ)=%.2f dB (gain=%+.2f dB, min_cos=%.5f)\n",
+           db_8hu, db_8ha, db_8ha - db_8hu, st_8ha.min_cos);
+    CHECK(st_8ha.ok, "AI8H diagH verify failed (min_cos=%.5f)", st_8ha.min_cos);
+    CHECK(db_8ha > db_8hu + 3.0, "AI8H diagH intra-128 scalar LDLQ gain %.2f dB <= 3.0 dB", db_8ha - db_8hu);
 }
 
 static void test_full_hess_ldlq_gain() {
@@ -173,7 +194,7 @@ static void test_full_hess_ldlq_gain() {
     const ggml_type core6[] = {
         GGML_TYPE_AIT2_U2, GGML_TYPE_AIF25_V3_128,
         GGML_TYPE_AIT3_U2, GGML_TYPE_AIF35_V3_128,
-        GGML_TYPE_AIT4_U2, GGML_TYPE_AIT5_U, GGML_TYPE_AI65NL,
+        GGML_TYPE_AIT4_U2, GGML_TYPE_AIT5_U, GGML_TYPE_AI65NL, GGML_TYPE_AI8H,
     };
     for (ggml_type t : core6) {
         const size_t nb = ai4_v3_tensor_nbytes(t, M, K);
@@ -183,7 +204,7 @@ static void test_full_hess_ldlq_gain() {
 
         CHECK(ai4_v3_cpu_encode_tensor(t, W.data(), M, K, nullptr, nullptr, enc_no.data(), nb), "no-ldlq encode failed");
 
-        const double guard = (t == GGML_TYPE_AIT2_U2) ? 0.945 : 0.955;
+        const double guard = (t == GGML_TYPE_AIT2_U2) ? 0.945 : (t == GGML_TYPE_AI8H ? 0.9985 : 0.955);
         ai4_v3_verify_stats st;
         double used_d = 0.05;
         for (double d_try : { 0.05, 0.10, 0.20, 0.40, 0.80 }) {
@@ -336,7 +357,7 @@ static void test_aitk_blk8_extreme_outlier_and_u2_span() {
         CHECK(ai4_v3_build_hess_plan_fp64(H_flat.data(), K, ai4_v3_rot_size(cs.t, K), cs.t, 0.05, nullptr, plan_flat),
               "flat plan build");
         ai4_v3_encode_opts o_auto;
-        o_auto.ldlq_mode = AI4_V3_LDLQ_AUTO; o_auto.mm_iters = 0; o_auto.refine_passes = 2;
+        o_auto.ldlq_mode = AI4_V3_LDLQ_AUTO; o_auto.mm_iters = 0; o_auto.refine_passes = 2; o_auto.use_psp = false;
         ai4_v3_encode_opts o_auto8 = o_auto;
         o_auto8.ldlq_mode = AI4_V3_LDLQ_AUTO_BLK8;
         CHECK(!ai4_v3_plan_prefers_aitk_blk8(&plan_flat, o_auto),  "AUTO stays off blk8 on flat H=I");
@@ -407,7 +428,9 @@ static void test_aitk_blk8_extreme_outlier_and_u2_span() {
         printf("  %-14s 100,000x outlier: blk128=%.2f dB -> blk8=%.2f dB (error reduction = -%.1f%%, min_cos=%.5f, NaNs=%lld)\n",
                cs.name, db128, db8, err_red_pct, st8.min_cos, (long long) st8.nan_count);
         CHECK(st8.ok, "blk8 passes unweighted min_cos floor and 0 NaNs");
-        CHECK(err_red_pct > 50.0, "blk8 cuts outlier H-weighted error by >50%% vs blk128");
+        // Exact conditional Schur refit + monotonic 2-pass slab retention lifts blk128 on rank-1 outliers (~38-46 dB);
+        // blk8 (no_psp) still cuts remaining outlier error strictly (>20% across all formats, >60-98% with PSP in Test 7).
+        CHECK(err_red_pct > 20.0, "blk8 cuts outlier H-weighted error by >20%% vs blk128");
     }
 
     // Diagonal-imatrix AIT3_U test with blk8 (verifies diag_fp64 populates G_sub8 & improves weighted error)
@@ -424,8 +447,8 @@ static void test_aitk_blk8_extreme_outlier_and_u2_span() {
               "diag_fp64 plan build for AIT3_U");
         CHECK(plan_d.for_aitk && !plan_d.G_sub8.empty() && plan_d.h_diag_max_over_med > 20000.0, "diag_fp64 populates G_sub8");
         ai4_v3_encode_opts o128, o8;
-        o128.ldlq_mode = AI4_V3_LDLQ_BLK128; o128.mm_iters = 0; o128.refine_passes = 2;
-        o8.ldlq_mode   = AI4_V3_LDLQ_BLK8;   o8.mm_iters   = 0; o8.refine_passes   = 2;
+        o128.ldlq_mode = AI4_V3_LDLQ_BLK128; o128.mm_iters = 0; o128.refine_passes = 2; o128.use_psp = false;
+        o8.ldlq_mode   = AI4_V3_LDLQ_BLK8;   o8.mm_iters   = 0; o8.refine_passes   = 2; o8.use_psp   = false;
         std::vector<uint8_t> b128(nb), b8(nb);
         CHECK(ai4_v3_cpu_encode_tensor_ex(GGML_TYPE_AIT3_U, W.data(), M, K, &plan_d, nullptr, o128, b128.data(), nb), "diag blk128");
         CHECK(ai4_v3_cpu_encode_tensor_ex(GGML_TYPE_AIT3_U, W.data(), M, K, &plan_d, nullptr, o8,   b8.data(),   nb), "diag blk8");
@@ -473,7 +496,7 @@ static void test_aitk_blk8_extreme_outlier_and_u2_span() {
         CHECK(ai4_v3_build_hess_plan_fp64(H_xs.data(), K, ai4_v3_rot_size(GGML_TYPE_AIT3_U2, K), GGML_TYPE_AIT3_U2, 0.01, nullptr, plan_xs),
               "isolated U2 cross-span plan build");
         ai4_v3_encode_opts o_h;
-        o_h.ldlq_mode = AI4_V3_LDLQ_BLK128; o_h.mm_iters = 0; o_h.refine_passes = 2;
+        o_h.ldlq_mode = AI4_V3_LDLQ_BLK128; o_h.mm_iters = 0; o_h.refine_passes = 2; o_h.use_psp = false;
         std::vector<uint8_t> bdo(nb), bh(nb);
         CHECK(ai4_v3_cpu_encode_tensor_ex(GGML_TYPE_AIT3_U2, W.data(), M, K, &plan_do, nullptr, o_h, bdo.data(), nb), "xspan diag-only control");
         CHECK(ai4_v3_cpu_encode_tensor_ex(GGML_TYPE_AIT3_U2, W.data(), M, K, &plan_xs, nullptr, o_h, bh.data(),  nb), "xspan coupled blk128");
@@ -495,18 +518,538 @@ static void test_aitk_blk8_extreme_outlier_and_u2_span() {
     }
 }
 
+static void test_aitk_full_tile_psp() {
+    printf("[test-v3-encoder-cpu] 7. Full-tile Per-Survivor Processing (PSP) intra-8 causality & H=I invariance...\n");
+    fflush(stdout);
+    std::mt19937 rng(20261215u);
+    std::normal_distribution<float> nd(0.0f, 0.04f);
+
+    // 1. Flat H = I: PSP MUST match --no-psp bit-for-bit across AIT2_U, AIT3_U, AIT4_U!
+    {
+        const int64_t M = 16, K = 512;
+        std::vector<float> W((size_t) M * (size_t) K);
+        for (float & v : W) v = nd(rng);
+        std::vector<double> H_id((size_t) K * (size_t) K, 0.0);
+        for (int64_t i = 0; i < K; ++i) H_id[(size_t) i * (size_t) K + (size_t) i] = 1.0;
+
+        for (ggml_type t : { GGML_TYPE_AIT2_U, GGML_TYPE_AIT3_U, GGML_TYPE_AIT4_U }) {
+            ai4_v3_hess_plan plan;
+            CHECK(ai4_v3_build_hess_plan_fp64(H_id.data(), K, 256, t, 0.05, nullptr, plan), "PSP H=I plan build");
+            const size_t nb = ai4_v3_tensor_nbytes(t, M, K);
+            std::vector<uint8_t> b_psp(nb), b_no(nb);
+            ai4_v3_encode_opts o_psp, o_no;
+            o_psp.ldlq_mode = AI4_V3_LDLQ_BLK8; o_psp.mm_iters = 0; o_psp.refine_passes = 2; o_psp.use_psp = true;
+            o_no = o_psp; o_no.use_psp = false;
+            CHECK(ai4_v3_cpu_encode_tensor_ex(t, W.data(), M, K, &plan, nullptr, o_psp, b_psp.data(), nb), "PSP H=I encode");
+            CHECK(ai4_v3_cpu_encode_tensor_ex(t, W.data(), M, K, &plan, nullptr, o_no,  b_no.data(),  nb), "no-PSP H=I encode");
+            CHECK(memcmp(b_psp.data(), b_no.data(), nb) == 0, "PSP equals no-PSP bit-for-bit on flat H=I");
+        }
+        fflush(stdout);
+    }
+
+    // 1b. Extreme 100,000x outlier Hessian in default AUTO mode: PSP alone eliminates intra-8 outlier error!
+    {
+        const int64_t M = 16, K = 512;
+        std::vector<float> W((size_t) M * (size_t) K);
+        for (float & v : W) v = nd(rng);
+        std::vector<double> H_out((size_t) K * (size_t) K, 0.0);
+        for (int64_t i = 0; i < K; ++i) H_out[(size_t) i * (size_t) K + (size_t) i] = 1.0;
+        H_out[(size_t) 173 * (size_t) K + (size_t) 173] = 100000.0;
+        for (ggml_type t : { GGML_TYPE_AIT3_U, GGML_TYPE_AIT4_U }) {
+            ai4_v3_hess_plan plan;
+            CHECK(ai4_v3_build_hess_plan_fp64(H_out.data(), K, ai4_v3_rot_size(t, K), t, 0.01, nullptr, plan), "PSP outlier plan");
+            const size_t nb = ai4_v3_tensor_nbytes(t, M, K);
+            std::vector<uint8_t> b_no(nb), b_psp(nb);
+            ai4_v3_encode_opts o_no, o_psp;
+            o_no.ldlq_mode = AI4_V3_LDLQ_AUTO; o_no.mm_iters = 0; o_no.refine_passes = 2; o_no.use_psp = false;
+            o_psp = o_no; o_psp.use_psp = true;
+            CHECK(ai4_v3_cpu_encode_tensor_ex(t, W.data(), M, K, &plan, nullptr, o_no,  b_no.data(),  nb), "AUTO outlier no-PSP");
+            CHECK(ai4_v3_cpu_encode_tensor_ex(t, W.data(), M, K, &plan, nullptr, o_psp, b_psp.data(), nb), "AUTO outlier PSP");
+            std::vector<float> dq_no((size_t) M * (size_t) K), dq_psp((size_t) M * (size_t) K);
+            for (int64_t g = 0; g < M / 16; ++g) {
+                CHECK(ggml_ai4_dequantize_slab(t, b_no.data(),  K, g, dq_no.data()),  "deq outlier no-PSP");
+                CHECK(ggml_ai4_dequantize_slab(t, b_psp.data(), K, g, dq_psp.data()), "deq outlier PSP");
+            }
+            const double db_no  = weighted_sqnr_db(W, dq_no,  H_out, M, K);
+            const double db_psp = weighted_sqnr_db(W, dq_psp, H_out, M, K);
+            const double red_pct = (1.0 - std::pow(10.0, -(db_psp - db_no) / 10.0)) * 100.0;
+            printf("  %-8s mode=auto 100,000x outlier PSP: no_psp=%.2f dB -> psp=%.2f dB (error reduction = -%.1f%%)\n",
+                   ggml_type_name(t), db_no, db_psp, red_pct);
+            const double min_gain_db = (t == GGML_TYPE_AIT3_U) ? 3.0 : 1.2;
+            CHECK(db_psp > db_no + min_gain_db, "PSP improves AUTO mode on 100,000x outlier cleanly");
+        }
+        fflush(stdout);
+    }
+
+    // 2. Correlated intra-tile (8-col) Hessian AFTER rotation (blocks of rank-1 correlated spikes):
+    //    construct H_rot directly by choosing strong coupling inside every 8-col rotated tile and transforming back!
+    {
+        struct Case { ggml_type t; int64_t M; int64_t K; double min_cos; const char * name; };
+        const Case cases[] = {
+            { GGML_TYPE_AIT2_U,  16, 512,  0.915, "ait2_u"  },
+            { GGML_TYPE_AIT2_U2, 16, 640,  0.915, "ait2_u2" },
+            { GGML_TYPE_AIT3_U,  16, 512,  0.970, "ait3_u"  },
+            { GGML_TYPE_AIT3_U2, 16, 640,  0.970, "ait3_u2" },
+            { GGML_TYPE_AIT4_U,  16, 512,  0.990, "ait4_u"  },
+        };
+        for (const auto & cs : cases) {
+            const int64_t M = cs.M, K = cs.K;
+            const int rb = ai4_v3_rot_size(cs.t, K);
+            const size_t nb = ai4_v3_tensor_nbytes(cs.t, M, K);
+            std::vector<float> W((size_t) M * (size_t) K);
+            for (float & v : W) v = nd(rng);
+
+            // Build SPD H_rot with strong intra-8 tile coupling + anisotropy, then un-rotate H_orig = R H_rot R^T
+            std::vector<float> H_rot_f32((size_t) K * (size_t) K, 0.0f);
+            for (int64_t i = 0; i < K; ++i) H_rot_f32[(size_t) i * (size_t) K + (size_t) i] = 0.05f;
+            for (int64_t c0 = 0; c0 < K; c0 += 8) {
+                // Couple columns c0..c0+7 strongly inside each 8-col trellis tile!
+                double v8[8] = { 3.5, -2.8, 2.2, -1.7, 1.3, -0.9, 0.6, -0.4 };
+                for (int i = 0; i < 8; ++i) {
+                    for (int j = 0; j < 8; ++j) {
+                        H_rot_f32[(size_t) (c0 + i) * (size_t) K + (size_t) (c0 + j)] += (float) (4.0 * v8[i] * v8[j]);
+                    }
+                }
+            }
+            // Apply transpose rotation R * H_rot * R^T by rotating rows then columns with ai4_v3_unrotate_matrix_cpu
+            std::vector<float> tmp_mat((size_t) K * (size_t) K), H_unrot((size_t) K * (size_t) K);
+            ai4_v3_unrotate_matrix_cpu(H_rot_f32.data(), tmp_mat.data(), K, K, rb);
+            std::vector<float> tmp_T((size_t) K * (size_t) K);
+            for (int64_t i = 0; i < K; ++i)
+                for (int64_t j = 0; j < K; ++j)
+                    tmp_T[(size_t) j * (size_t) K + (size_t) i] = tmp_mat[(size_t) i * (size_t) K + (size_t) j];
+            ai4_v3_unrotate_matrix_cpu(tmp_T.data(), H_unrot.data(), K, K, rb);
+            std::vector<double> H_orig((size_t) K * (size_t) K);
+            for (int64_t i = 0; i < K; ++i) {
+                for (int64_t j = 0; j < K; ++j) {
+                    H_orig[(size_t) i * (size_t) K + (size_t) j] =
+                        0.5 * ((double) H_unrot[(size_t) i * (size_t) K + (size_t) j] +
+                               (double) H_unrot[(size_t) j * (size_t) K + (size_t) i]);
+                }
+            }
+
+            ai4_v3_hess_plan plan;
+            CHECK(ai4_v3_build_hess_plan_fp64(H_orig.data(), K, rb, cs.t, 0.01, nullptr, plan), "PSP correlated plan build");
+            CHECK(!plan.U_tile8.empty() && !plan.D_tile8.empty(), "plan populates U_tile8 & D_tile8");
+
+            for (ai4_v3_ldlq_mode md : { AI4_V3_LDLQ_BLK8, AI4_V3_LDLQ_AUTO }) {
+                ai4_v3_encode_opts o_no, o_psp;
+                o_no.ldlq_mode = md; o_no.mm_iters = 0; o_no.refine_passes = 2; o_no.use_psp = false;
+                o_psp = o_no; o_psp.use_psp = true;
+                std::vector<uint8_t> b_no(nb), b_psp(nb);
+                CHECK(ai4_v3_cpu_encode_tensor_ex(cs.t, W.data(), M, K, &plan, nullptr, o_no,  b_no.data(),  nb), "no-PSP encode");
+                CHECK(ai4_v3_cpu_encode_tensor_ex(cs.t, W.data(), M, K, &plan, nullptr, o_psp, b_psp.data(), nb), "PSP encode");
+
+                std::vector<float> dq_no((size_t) M * (size_t) K), dq_psp((size_t) M * (size_t) K);
+                CHECK(ggml_ai4_dequantize_slab(cs.t, b_no.data(),  K, 0, dq_no.data()),  "deq no-PSP");
+                CHECK(ggml_ai4_dequantize_slab(cs.t, b_psp.data(), K, 0, dq_psp.data()), "deq PSP");
+                const double db_no  = weighted_sqnr_db(W, dq_no,  H_orig, M, K);
+                const double db_psp = weighted_sqnr_db(W, dq_psp, H_orig, M, K);
+                const auto st_psp   = ai4_v3_verify_dequant_cpu(cs.t, W.data(), b_psp.data(), nb, M, K, cs.min_cos, true);
+                const double err_red_pct = (1.0 - std::pow(10.0, -(db_psp - db_no) / 10.0)) * 100.0;
+                printf("  %-8s mode=%s intra-8 PSP: no_psp=%.2f dB -> psp=%.2f dB (error reduction = -%.1f%%, min_cos=%.5f)\n",
+                       cs.name, (md == AI4_V3_LDLQ_BLK8 ? "blk8" : "auto"), db_no, db_psp, err_red_pct, st_psp.min_cos);
+                CHECK(st_psp.ok && st_psp.nan_count == 0, "PSP verify passes min_cos and 0 NaNs");
+                CHECK(db_psp > db_no + 0.8, "PSP improves H-weighted SQNR by >0.8 dB vs --no-psp");
+            }
+        }
+    }
+}
+
+static void test_aif25_cross_span_replay() {
+    printf("[test-v3-encoder-cpu] 8. AIF25_V3 cross-span replay verification (K=512, 1024)...\n");
+    std::mt19937 rng(20261216u);
+    std::normal_distribution<float> nd(0.0f, 0.05f);
+
+    for (int64_t K : { (int64_t) 512, (int64_t) 1024 }) {
+        const int64_t M = 16;
+        const size_t nb = ai4_v3_tensor_nbytes(GGML_TYPE_AIF25_V3, M, K);
+        const int rb = ai4_v3_rot_size(GGML_TYPE_AIF25_V3, K);
+
+        // Build W where span 0 has 10x larger energy in chunk 1 [128..255] than chunk 0 [0..127] so 2-pass refit shifts d_* significantly,
+        // and build SPD H_rot strongly coupling chunk 0 (col c0=17) with chunk 2 (span 1 col c2=273).
+        std::vector<float> W_rot_s((size_t) M * (size_t) K);
+        for (int64_t r = 0; r < M; ++r) {
+            for (int64_t c = 0; c < K; ++c) {
+                const float scale = (c >= 128 && c < 256) ? 10.0f : 1.0f;
+                W_rot_s[(size_t) r * (size_t) K + (size_t) c] = nd(rng) * scale;
+            }
+        }
+        std::vector<float> W((size_t) M * (size_t) K);
+        ai4_v3_unrotate_matrix_cpu(W_rot_s.data(), W.data(), M, K, rb);
+
+        const int64_t c0 = 17, c2 = 273;
+        std::vector<float> H_rot_f32((size_t) K * (size_t) K, 0.0f);
+        for (int64_t i = 0; i < K; ++i) H_rot_f32[(size_t) i * (size_t) K + (size_t) i] = 0.05f;
+        H_rot_f32[(size_t) c0 * (size_t) K + (size_t) c0] += 50.0f;
+        H_rot_f32[(size_t) c2 * (size_t) K + (size_t) c2] += 50.0f;
+        H_rot_f32[(size_t) c0 * (size_t) K + (size_t) c2] += 49.0f;
+        H_rot_f32[(size_t) c2 * (size_t) K + (size_t) c0] += 49.0f;
+
+        std::vector<float> tmp_mat((size_t) K * (size_t) K), H_unrot((size_t) K * (size_t) K);
+        ai4_v3_unrotate_matrix_cpu(H_rot_f32.data(), tmp_mat.data(), K, K, rb);
+        std::vector<float> tmp_T((size_t) K * (size_t) K);
+        for (int64_t i = 0; i < K; ++i)
+            for (int64_t j = 0; j < K; ++j)
+                tmp_T[(size_t) j * (size_t) K + (size_t) i] = tmp_mat[(size_t) i * (size_t) K + (size_t) j];
+        ai4_v3_unrotate_matrix_cpu(tmp_T.data(), H_unrot.data(), K, K, rb);
+        std::vector<double> H_orig((size_t) K * (size_t) K);
+        std::vector<double> h_diag((size_t) K);
+        for (int64_t i = 0; i < K; ++i) {
+            for (int64_t j = 0; j < K; ++j) {
+                H_orig[(size_t) i * (size_t) K + (size_t) j] =
+                    0.5 * ((double) H_unrot[(size_t) i * (size_t) K + (size_t) j] +
+                           (double) H_unrot[(size_t) j * (size_t) K + (size_t) i]);
+            }
+            h_diag[(size_t) i] = H_orig[(size_t) i * (size_t) K + (size_t) i];
+        }
+
+        ai4_v3_hess_plan p_full, p_diag;
+        CHECK(ai4_v3_build_hess_plan_fp64(H_orig.data(), K, rb, GGML_TYPE_AIF25_V3, 0.01, nullptr, p_full), "aif25 full plan K=%lld", (long long) K);
+        CHECK(ai4_v3_build_hess_plan_diag_fp64(h_diag.data(), K, rb, GGML_TYPE_AIF25_V3, 0.01, nullptr, p_diag), "aif25 diag plan K=%lld", (long long) K);
+
+        ai4_v3_encode_opts o;
+        o.ldlq_mode = AI4_V3_LDLQ_BLK128; o.mm_iters = 0; o.refine_passes = 2; o.use_psp = false;
+        std::vector<uint8_t> b_full(nb), b_diag(nb);
+        CHECK(ai4_v3_cpu_encode_tensor_ex(GGML_TYPE_AIF25_V3, W.data(), M, K, &p_full, nullptr, o, b_full.data(), nb), "aif25 full enc");
+        CHECK(ai4_v3_cpu_encode_tensor_ex(GGML_TYPE_AIF25_V3, W.data(), M, K, &p_diag, nullptr, o, b_diag.data(), nb), "aif25 diag enc");
+
+        std::vector<float> dq_f((size_t) M * (size_t) K), dq_d((size_t) M * (size_t) K);
+        CHECK(ggml_ai4_dequantize_slab(GGML_TYPE_AIF25_V3, b_full.data(), K, 0, dq_f.data()), "deq full");
+        CHECK(ggml_ai4_dequantize_slab(GGML_TYPE_AIF25_V3, b_diag.data(), K, 0, dq_d.data()), "deq diag");
+
+        // Compare rotated residual energy along coupled direction (e_c0 + e_c2)^2 in rotated space!
+        std::vector<float> qr_f((size_t) M * (size_t) K), qr_d((size_t) M * (size_t) K);
+        ai4_v3_rotate_matrix_cpu(dq_f.data(), qr_f.data(), M, K, rb, nullptr);
+        ai4_v3_rotate_matrix_cpu(dq_d.data(), qr_d.data(), M, K, rb, nullptr);
+        double ef = 0.0, ed = 0.0;
+        for (int64_t r = 0; r < M; ++r) {
+            const double df0 = (double) W_rot_s[(size_t) r * (size_t) K + (size_t) c0] - (double) qr_f[(size_t) r * (size_t) K + (size_t) c0];
+            const double df2 = (double) W_rot_s[(size_t) r * (size_t) K + (size_t) c2] - (double) qr_f[(size_t) r * (size_t) K + (size_t) c2];
+            const double dd0 = (double) W_rot_s[(size_t) r * (size_t) K + (size_t) c0] - (double) qr_d[(size_t) r * (size_t) K + (size_t) c0];
+            const double dd2 = (double) W_rot_s[(size_t) r * (size_t) K + (size_t) c2] - (double) qr_d[(size_t) r * (size_t) K + (size_t) c2];
+            ef += (df0 + df2) * (df0 + df2);
+            ed += (dd0 + dd2) * (dd0 + dd2);
+        }
+        const double red = (1.0 - ef / std::max(ed, 1e-30)) * 100.0;
+        printf("  AIF25_V3 K=%lld chunk0->span1 cross-span replay: coupled error reduction = -%.1f%%\n", (long long) K, red);
+        CHECK(red > 55.0, "AIF25_V3 K=%lld cross-span replay reduces coupled error >55%%", (long long) K);
+    }
+}
+
+static void test_conditional_scale_19_13_and_2pass() {
+    printf("[test-v3-encoder-cpu] 9. Conditional scale exactness (19/13 counterexample) & monotonic 2-pass retention...\n");
+
+    // 1. Exact 19/13 numerical counterexample on ai4_v3_conditional_refit_fp16_row:
+    //    W = Y_0 = (1, 2), Q = (1, 1), N_{0,128} = 0.5, S = I
+    //    => Y_eff = Y_0 + WN = (1, 2.5), Q_eff = Q(I+N) = (1, 1.5)
+    //    => d_* = <Q_eff, Y_eff> / <Q_eff, Q_eff> = (1 + 3.75) / (1 + 2.25) = 19/13 ≈ 1.46154
+    {
+        std::vector<float> q_eff(256, 0.0f), y_eff(256, 0.0f);
+        q_eff[0] = 1.0f; q_eff[128] = 1.5f;
+        y_eff[0] = 1.0f; y_eff[128] = 2.5f;
+        const uint16_t du_fb = 0x3C00u; // 1.0f
+        double best_j = 0.0;
+        const uint16_t du = ai4_v3_conditional_refit_fp16_row(q_eff.data(), y_eff.data(), nullptr, 2, du_fb, &best_j);
+        const double d_sel = (double) ggml_fp16_to_fp32((ggml_fp16_t) du);
+        const double expected = 19.0 / 13.0;
+        const double loss_sel = (d_sel - 1.0) * (d_sel - 1.0) + (1.5 * d_sel - 2.5) * (1.5 * d_sel - 2.5);
+        const double loss_15  = (1.5 - 1.0) * (1.5 - 1.0) + (1.5 * 1.5 - 2.5) * (1.5 * 1.5 - 2.5);
+        printf("  19/13 check: got d=%.6f (expected %.6f), loss=%.6f vs naive(1.5)=%.6f\n", d_sel, expected, loss_sel, loss_15);
+        CHECK(std::fabs(d_sel - expected) < 1e-3, "conditional refit selects 19/13 FP16 neighbor");
+        CHECK(loss_sel < loss_15 - 1e-3, "conditional refit strictly beats fixed-Y d=1.5");
+    }
+
+    // 2. Correlated full-Hessian 2-pass monotonic retention on AIF25_V3 and AIT3_U (refine_passes=2 >= refine_passes=1)
+    std::mt19937 rng(424242u);
+    std::normal_distribution<float> nd(0.0f, 0.05f);
+    const int64_t M = 16, K = 512;
+    const int64_t R = 16;
+    std::vector<double> X((size_t) R * (size_t) K);
+    for (double & v : X) v = (double) nd(rng) * 20.0;
+    std::vector<double> H((size_t) K * (size_t) K, 0.0);
+    for (int64_t i = 0; i < K; ++i) {
+        H[(size_t) i * (size_t) K + (size_t) i] = 0.01;
+        for (int64_t j = 0; j < K; ++j) {
+            double s = 0.0;
+            for (int64_t r = 0; r < R; ++r) s += X[(size_t) r * (size_t) K + (size_t) i] * X[(size_t) r * (size_t) K + (size_t) j];
+            H[(size_t) i * (size_t) K + (size_t) j] += s / (double) R;
+        }
+    }
+    std::vector<float> W((size_t) M * (size_t) K);
+    for (float & v : W) v = nd(rng);
+
+    for (ggml_type t : { GGML_TYPE_AIF25_V3, GGML_TYPE_AIT3_U }) {
+        ai4_v3_hess_plan plan;
+        CHECK(ai4_v3_build_hess_plan_fp64(H.data(), K, ai4_v3_rot_size(t, K), t, 0.05, nullptr, plan), "2pass plan build");
+        const size_t nb = ai4_v3_tensor_nbytes(t, M, K);
+        std::vector<uint8_t> b1(nb), b2(nb);
+        ai4_v3_encode_opts o1, o2;
+        o1.ldlq_mode = AI4_V3_LDLQ_AUTO_BLK8; o1.mm_iters = 0; o1.refine_passes = 1;
+        o2 = o1; o2.refine_passes = 2;
+        CHECK(ai4_v3_cpu_encode_tensor_ex(t, W.data(), M, K, &plan, nullptr, o1, b1.data(), nb), "1-pass encode");
+        CHECK(ai4_v3_cpu_encode_tensor_ex(t, W.data(), M, K, &plan, nullptr, o2, b2.data(), nb), "2-pass encode");
+        std::vector<float> dq1((size_t) M * (size_t) K), dq2((size_t) M * (size_t) K);
+        CHECK(ggml_ai4_dequantize_slab(t, b1.data(), K, 0, dq1.data()), "deq p1");
+        CHECK(ggml_ai4_dequantize_slab(t, b2.data(), K, 0, dq2.data()), "deq p2");
+        const double db1 = weighted_sqnr_db(W, dq1, H, M, K);
+        const double db2 = weighted_sqnr_db(W, dq2, H, M, K);
+        printf("  %-10s 2-pass best-retention: pass1=%.3f dB -> pass2=%.3f dB (delta=%+.3f dB)\n",
+               ggml_type_name(t), db1, db2, db2 - db1);
+        CHECK(db2 >= db1 - 0.02, "2-pass monotonic retention never meaningfully regresses");
+    }
+}
+
+static void test_ai8h_schur_refit_and_clipping() {
+    printf("[test-v3-encoder-cpu] 10. AI8H 2nd-pass Schur scale refit & causal clipping resilience...\n");
+    const int64_t M = 16, K = 256;
+    std::mt19937 rng(20261217u);
+    std::normal_distribution<float> nd(0.0f, 0.05f);
+
+    // Extreme rank-deficient + outlier Hessian causing strong causal feedback variance growth
+    const int64_t R = 8;
+    std::vector<double> X((size_t) R * (size_t) K);
+    for (double & v : X) v = (double) nd(rng) * 30.0;
+    std::vector<double> H((size_t) K * (size_t) K, 0.0);
+    for (int64_t i = 0; i < K; ++i) {
+        H[(size_t) i * (size_t) K + (size_t) i] = 0.005;
+        for (int64_t j = 0; j < K; ++j) {
+            double s = 0.0;
+            for (int64_t r = 0; r < R; ++r) s += X[(size_t) r * (size_t) K + (size_t) i] * X[(size_t) r * (size_t) K + (size_t) j];
+            H[(size_t) i * (size_t) K + (size_t) j] += s / (double) R;
+        }
+    }
+    std::vector<float> W((size_t) M * (size_t) K);
+    for (float & v : W) v = nd(rng);
+    // Inject sharp local spike to exercise causal headroom refit cleanly
+    for (int64_t r = 0; r < M; ++r) W[(size_t) r * (size_t) K + 5u] *= 6.0f;
+
+    ai4_v3_hess_plan plan;
+    CHECK(ai4_v3_build_hess_plan_fp64(H.data(), K, 256, GGML_TYPE_AI8H, 0.02, nullptr, plan), "AI8H ill-cond plan");
+    const size_t nb = ai4_v3_tensor_nbytes(GGML_TYPE_AI8H, M, K);
+    std::vector<uint8_t> b_noldlq(nb), b_ldlq(nb);
+    ai4_v3_encode_opts o_no, o_ld;
+    o_no.use_ldlq = false;
+    o_ld.use_ldlq = true;
+    CHECK(ai4_v3_cpu_encode_tensor_ex(GGML_TYPE_AI8H, W.data(), M, K, nullptr, nullptr, o_no, b_noldlq.data(), nb), "AI8H unwt enc");
+    CHECK(ai4_v3_cpu_encode_tensor_ex(GGML_TYPE_AI8H, W.data(), M, K, &plan,   nullptr, o_ld, b_ldlq.data(),   nb), "AI8H LDLQ refit enc");
+
+    std::vector<float> dq_no((size_t) M * (size_t) K), dq_ld((size_t) M * (size_t) K);
+    CHECK(ggml_ai4_dequantize_slab(GGML_TYPE_AI8H, b_noldlq.data(), K, 0, dq_no.data()), "deq AI8H unwt");
+    CHECK(ggml_ai4_dequantize_slab(GGML_TYPE_AI8H, b_ldlq.data(),   K, 0, dq_ld.data()), "deq AI8H ldlq");
+    const auto st = ai4_v3_verify_dequant_cpu(GGML_TYPE_AI8H, W.data(), b_ldlq.data(), nb, M, K, 0.9985, true);
+    const double db_no = weighted_sqnr_db(W, dq_no, H, M, K);
+    const double db_ld = weighted_sqnr_db(W, dq_ld, H, M, K);
+    printf("  AI8H 2nd-pass Schur refit SQNR: unwt=%.2f dB -> ldlq=%.2f dB (gain=%+.2f dB, min_cos=%.5f)\n",
+           db_no, db_ld, db_ld - db_no, st.min_cos);
+    CHECK(st.ok && st.nan_count == 0, "AI8H 2nd-pass verify ok");
+    CHECK(db_ld > db_no + 6.0, "AI8H 2nd-pass Schur refit gains >6 dB over RTN");
+}
+
+static void test_psp_weak_threshold_skip_and_aif25_psp() {
+    printf("[test-v3-encoder-cpu] 11. PSP 0.05 weak-offdiag skip identity & AIF25_V3 intra-tile PSP...\n");
+    std::mt19937 rng(20261218u);
+    std::normal_distribution<float> nd(0.0f, 0.04f);
+
+    // 1. Weak off-diagonal H_rot (|U_tile8[k,c]| ~ 0.015 < 0.05) MUST skip PSP bit-for-bit vs --no-psp
+    //    even when diagonal weights D vary by 10,000x across the matrix!
+    {
+        const int64_t M = 16, K = 512;
+        std::vector<float> W((size_t) M * (size_t) K);
+        for (float & v : W) v = nd(rng);
+        for (ggml_type t : { GGML_TYPE_AIT3_U, GGML_TYPE_AIT4_U, GGML_TYPE_AIF25_V3 }) {
+            const int rb = ai4_v3_rot_size(t, K);
+            std::vector<float> H_rot_f32((size_t) K * (size_t) K, 0.0f);
+            for (int64_t i = 0; i < K; ++i) {
+                H_rot_f32[(size_t) i * (size_t) K + (size_t) i] = (i < K / 2) ? 100.0f : 0.01f;
+            }
+            for (int64_t i = 0; i + 1 < K; i += 2) {
+                const float d0 = H_rot_f32[(size_t) i * (size_t) K + (size_t) i];
+                const float d1 = H_rot_f32[(size_t) (i + 1) * (size_t) K + (size_t) (i + 1)];
+                const float c = 0.015f * std::sqrt(d0 * d1);
+                H_rot_f32[(size_t) i * (size_t) K + (size_t) (i + 1)] = c;
+                H_rot_f32[(size_t) (i + 1) * (size_t) K + (size_t) i] = c;
+            }
+            std::vector<float> tmp_m((size_t) K * (size_t) K), H_un((size_t) K * (size_t) K);
+            ai4_v3_unrotate_matrix_cpu(H_rot_f32.data(), tmp_m.data(), K, K, rb);
+            std::vector<float> tmp_T((size_t) K * (size_t) K);
+            for (int64_t i = 0; i < K; ++i)
+                for (int64_t j = 0; j < K; ++j)
+                    tmp_T[(size_t) j * (size_t) K + (size_t) i] = tmp_m[(size_t) i * (size_t) K + (size_t) j];
+            ai4_v3_unrotate_matrix_cpu(tmp_T.data(), H_un.data(), K, K, rb);
+            std::vector<double> H_weak((size_t) K * (size_t) K);
+            for (int64_t i = 0; i < K; ++i)
+                for (int64_t j = 0; j < K; ++j)
+                    H_weak[(size_t) i * (size_t) K + (size_t) j] = 0.5 * ((double) H_un[(size_t) i * (size_t) K + (size_t) j] + (double) H_un[(size_t) j * (size_t) K + (size_t) i]);
+
+            ai4_v3_hess_plan plan;
+            CHECK(ai4_v3_build_hess_plan_fp64(H_weak.data(), K, rb, t, 0.01, nullptr, plan), "weak H plan");
+            const size_t nb = ai4_v3_tensor_nbytes(t, M, K);
+            std::vector<uint8_t> b_psp(nb), b_no(nb);
+            ai4_v3_encode_opts o_psp, o_no;
+            o_psp.ldlq_mode = AI4_V3_LDLQ_BLK128; o_psp.mm_iters = 0; o_psp.refine_passes = 2; o_psp.use_psp = true;
+            o_no = o_psp; o_no.use_psp = false;
+            CHECK(ai4_v3_cpu_encode_tensor_ex(t, W.data(), M, K, &plan, nullptr, o_psp, b_psp.data(), nb), "weak PSP enc");
+            CHECK(ai4_v3_cpu_encode_tensor_ex(t, W.data(), M, K, &plan, nullptr, o_no,  b_no.data(),  nb), "weak no-PSP enc");
+            CHECK(memcmp(b_psp.data(), b_no.data(), nb) == 0, "weak |U| <= 0.05 skips PSP bit-for-bit on %s", ggml_type_name(t));
+        }
+    }
+
+    // 2. Strong intra-tile (8-col in AIF25 perm128 order) coupling improves AIF25_V3 cleanly via PSP!
+    {
+        const int64_t M = 16, K = 512;
+        const int rb = ai4_v3_rot_size(GGML_TYPE_AIF25_V3, K);
+        const size_t nb = ai4_v3_tensor_nbytes(GGML_TYPE_AIF25_V3, M, K);
+        std::vector<float> W((size_t) M * (size_t) K);
+        for (float & v : W) v = nd(rng);
+
+        auto pair_to_colpair = [](int p) {
+            const int t = p >> 4, kg = (p >> 2) & 3, h = (p >> 1) & 1, q = p & 1;
+            return kg * 16 + h * 8 + t * 2 + q;
+        };
+        std::vector<float> H_rot_f32((size_t) K * (size_t) K, 0.0f);
+        for (int64_t i = 0; i < K; ++i) H_rot_f32[(size_t) i * (size_t) K + (size_t) i] = 0.05f;
+        const double v8[8] = { 3.5, -2.8, 2.2, -1.7, 1.3, -0.9, 0.6, -0.4 };
+        for (int64_t ch0 = 0; ch0 < K; ch0 += 128) {
+            for (int ct = 0; ct < 16; ++ct) {
+                int cols8[8];
+                for (int m = 0; m < 4; ++m) {
+                    const int cp = pair_to_colpair(ct * 4 + m);
+                    cols8[2 * m + 0] = (int) ch0 + 2 * cp + 0;
+                    cols8[2 * m + 1] = (int) ch0 + 2 * cp + 1;
+                }
+                for (int i = 0; i < 8; ++i)
+                    for (int j = 0; j < 8; ++j)
+                        H_rot_f32[(size_t) cols8[i] * (size_t) K + (size_t) cols8[j]] += (float) (4.0 * v8[i] * v8[j]);
+            }
+        }
+        std::vector<float> tmp_m((size_t) K * (size_t) K), H_un((size_t) K * (size_t) K);
+        ai4_v3_unrotate_matrix_cpu(H_rot_f32.data(), tmp_m.data(), K, K, rb);
+        std::vector<float> tmp_T((size_t) K * (size_t) K);
+        for (int64_t i = 0; i < K; ++i)
+            for (int64_t j = 0; j < K; ++j)
+                tmp_T[(size_t) j * (size_t) K + (size_t) i] = tmp_m[(size_t) i * (size_t) K + (size_t) j];
+        ai4_v3_unrotate_matrix_cpu(tmp_T.data(), H_un.data(), K, K, rb);
+        std::vector<double> H_orig((size_t) K * (size_t) K);
+        for (int64_t i = 0; i < K; ++i)
+            for (int64_t j = 0; j < K; ++j)
+                H_orig[(size_t) i * (size_t) K + (size_t) j] = 0.5 * ((double) H_un[(size_t) i * (size_t) K + (size_t) j] + (double) H_un[(size_t) j * (size_t) K + (size_t) i]);
+
+        ai4_v3_hess_plan plan;
+        CHECK(ai4_v3_build_hess_plan_fp64(H_orig.data(), K, rb, GGML_TYPE_AIF25_V3, 0.01, nullptr, plan), "AIF25 PSP plan");
+        ai4_v3_encode_opts o_no, o_psp;
+        o_no.ldlq_mode = AI4_V3_LDLQ_BLK128; o_no.mm_iters = 0; o_no.refine_passes = 2; o_no.use_psp = false;
+        o_psp = o_no; o_psp.use_psp = true;
+        std::vector<uint8_t> b_no(nb), b_psp(nb);
+        CHECK(ai4_v3_cpu_encode_tensor_ex(GGML_TYPE_AIF25_V3, W.data(), M, K, &plan, nullptr, o_no,  b_no.data(),  nb), "AIF25 no-PSP");
+        CHECK(ai4_v3_cpu_encode_tensor_ex(GGML_TYPE_AIF25_V3, W.data(), M, K, &plan, nullptr, o_psp, b_psp.data(), nb), "AIF25 PSP");
+        std::vector<float> dq_no((size_t) M * (size_t) K), dq_psp((size_t) M * (size_t) K);
+        CHECK(ggml_ai4_dequantize_slab(GGML_TYPE_AIF25_V3, b_no.data(),  K, 0, dq_no.data()),  "deq AIF25 no-PSP");
+        CHECK(ggml_ai4_dequantize_slab(GGML_TYPE_AIF25_V3, b_psp.data(), K, 0, dq_psp.data()), "deq AIF25 PSP");
+        const auto st = ai4_v3_verify_dequant_cpu(GGML_TYPE_AIF25_V3, W.data(), b_psp.data(), nb, M, K, 0.940, true);
+        const double db_no = weighted_sqnr_db(W, dq_no,  H_orig, M, K);
+        const double db_ps = weighted_sqnr_db(W, dq_psp, H_orig, M, K);
+        const double red = (1.0 - std::pow(10.0, -(db_ps - db_no) / 10.0)) * 100.0;
+        printf("  AIF25_V3 intra-8 PSP: no_psp=%.2f dB -> psp=%.2f dB (error reduction = -%.1f%%, min_cos=%.5f)\n",
+               db_no, db_ps, red, st.min_cos);
+        CHECK(st.ok && st.nan_count == 0, "AIF25 PSP verify ok");
+        CHECK(db_ps > db_no + 1.5, "AIF25_V3 PSP gains >1.5 dB on correlated intra-tile H");
+    }
+}
+
+static void test_sprint1_cpu_p1_p2_fixes() {
+    printf("[test-v3-encoder-cpu] 12. P1-5 nonnegative lower scale boundary & P2-1 AIF25 chunk-D normalization...\n");
+
+    // 1. P1-5: ai4_v3_conditional_refit_fp16_row evaluates 0u/1u/2u cleanly when num <= 0 & den > 0 and handles den==0
+    {
+        std::vector<float> q_eff(256, 0.0f), y_eff(256, 0.0f);
+        q_eff[0] = 1.0f;
+        y_eff[0] = -1.0f; // num = -1, den = 1 -> optimal nonnegative d >= 0 is exact d = 0 (J = 0 vs J(1) = 3)
+        double best_j = 123.0;
+        const uint16_t du_neg = ai4_v3_conditional_refit_fp16_row(q_eff.data(), y_eff.data(), nullptr, 2, 0x3C00u, &best_j);
+        CHECK(du_neg == 0u && std::fabs(best_j) < 1e-12, "num<=0, den>0 evaluates zero scale (du=0, J=0)");
+
+        y_eff[0] = 1e-7f; // tiny positive optimal scale near FP16 subnormal minimum
+        const uint16_t du_sub = ai4_v3_conditional_refit_fp16_row(q_eff.data(), y_eff.data(), nullptr, 2, 0x3C00u, &best_j);
+        CHECK((du_sub == 0u || du_sub == 1u || du_sub == 2u) && best_j < 1.0,
+              "tiny positive num evaluates nonnegative subnormal scales near zero cleanly");
+
+        q_eff[0] = 0.0f; y_eff[0] = 0.0f;
+        const uint16_t du_z = ai4_v3_conditional_refit_fp16_row(q_eff.data(), y_eff.data(), nullptr, 2, 0x3800u, &best_j);
+        CHECK(du_z == 0x3800u && std::fabs(best_j) < 1e-12, "degenerate den==0 safely keeps fallback scale");
+    }
+
+    // 2. P2-1: AIF25_V3 chunk-level D_tile8 normalization preserves inter-tile Schur weight ratios across 128 cols
+    {
+        const int64_t M = 16, K = 256;
+        const int rb = ai4_v3_rot_size(GGML_TYPE_AIF25_V3, K);
+        const size_t nb = ai4_v3_tensor_nbytes(GGML_TYPE_AIF25_V3, M, K);
+        std::mt19937 rng(20261221u);
+        std::normal_distribution<float> nd(0.0f, 0.05f);
+        std::vector<float> W((size_t) M * (size_t) K);
+        for (float & v : W) v = nd(rng);
+
+        auto pair_to_colpair = [](int p) {
+            const int t = p >> 4, kg = (p >> 2) & 3, h = (p >> 1) & 1, q = p & 1;
+            return kg * 16 + h * 8 + t * 2 + q;
+        };
+        std::vector<float> H_rot_f32((size_t) K * (size_t) K, 0.0f);
+        for (int64_t i = 0; i < K; ++i) H_rot_f32[(size_t) i * (size_t) K + (size_t) i] = 0.001f;
+        // Tile 0 within each 128-col chunk has 1000x larger Schur weight than tiles 1..15 (plus modest coupling so PSP runs)
+        for (int64_t ch0 = 0; ch0 < K; ch0 += 128) {
+            int hi_cols[8];
+            for (int m = 0; m < 4; ++m) {
+                const int cp = pair_to_colpair(m);
+                hi_cols[2 * m + 0] = (int) ch0 + 2 * cp + 0;
+                hi_cols[2 * m + 1] = (int) ch0 + 2 * cp + 1;
+            }
+            for (int i = 0; i < 8; ++i) H_rot_f32[(size_t) hi_cols[i] * (size_t) K + (size_t) hi_cols[i]] = 100.0f;
+            H_rot_f32[(size_t) hi_cols[0] * (size_t) K + (size_t) hi_cols[1]] = 20.0f;
+            H_rot_f32[(size_t) hi_cols[1] * (size_t) K + (size_t) hi_cols[0]] = 20.0f;
+        }
+        std::vector<float> tmp_m((size_t) K * (size_t) K), H_un((size_t) K * (size_t) K);
+        ai4_v3_unrotate_matrix_cpu(H_rot_f32.data(), tmp_m.data(), K, K, rb);
+        std::vector<float> tmp_T((size_t) K * (size_t) K);
+        for (int64_t i = 0; i < K; ++i)
+            for (int64_t j = 0; j < K; ++j)
+                tmp_T[(size_t) j * (size_t) K + (size_t) i] = tmp_m[(size_t) i * (size_t) K + (size_t) j];
+        ai4_v3_unrotate_matrix_cpu(tmp_T.data(), H_un.data(), K, K, rb);
+        std::vector<double> H_orig((size_t) K * (size_t) K);
+        for (int64_t i = 0; i < K; ++i)
+            for (int64_t j = 0; j < K; ++j)
+                H_orig[(size_t) i * (size_t) K + (size_t) j] = 0.5 * ((double) H_un[(size_t) i * (size_t) K + (size_t) j] + (double) H_un[(size_t) j * (size_t) K + (size_t) i]);
+
+        ai4_v3_hess_plan plan;
+        CHECK(ai4_v3_build_hess_plan_fp64(H_orig.data(), K, rb, GGML_TYPE_AIF25_V3, 0.01, nullptr, plan), "AIF25 chunk-D plan");
+        ai4_v3_encode_opts o_unw, o_h;
+        o_unw.ldlq_mode = AI4_V3_LDLQ_BLK128; o_unw.mm_iters = 0; o_unw.refine_passes = 2; o_unw.use_psp = true;
+        o_h = o_unw;
+        std::vector<uint8_t> b_unw(nb), b_h(nb);
+        CHECK(ai4_v3_cpu_encode_tensor_ex(GGML_TYPE_AIF25_V3, W.data(), M, K, nullptr, nullptr, o_unw, b_unw.data(), nb), "AIF25 unw enc");
+        CHECK(ai4_v3_cpu_encode_tensor_ex(GGML_TYPE_AIF25_V3, W.data(), M, K, &plan, nullptr, o_h, b_h.data(), nb), "AIF25 H enc");
+        std::vector<float> dq_u((size_t) M * (size_t) K), dq_h((size_t) M * (size_t) K);
+        CHECK(ggml_ai4_dequantize_slab(GGML_TYPE_AIF25_V3, b_unw.data(), K, 0, dq_u.data()), "deq unw");
+        CHECK(ggml_ai4_dequantize_slab(GGML_TYPE_AIF25_V3, b_h.data(), K, 0, dq_h.data()), "deq H");
+        const double db_u = weighted_sqnr_db(W, dq_u, H_orig, M, K);
+        const double db_h = weighted_sqnr_db(W, dq_h, H_orig, M, K);
+        const auto st = ai4_v3_verify_dequant_cpu(GGML_TYPE_AIF25_V3, W.data(), b_h.data(), nb, M, K, 0.90, true);
+        printf("  AIF25 chunk-D 128-col normalization: unw=%.2f dB -> H-LDLQ=%.2f dB (min_cos=%.5f)\n",
+               db_u, db_h, st.min_cos);
+        CHECK(st.ok && st.nan_count == 0 && db_h > db_u + 1.5,
+              "chunk-level D_tile8 preserves inter-tile Schur weight prioritization (+>1.5 dB)");
+    }
+}
+
 static void test_h256_joint_schur_refit_and_verifier() {
-    printf("=== Test 7: H256 Coupled Joint Schur Refit (AIF35_V3 & AIF25_V3) + Verifier Hardening ===\n");
+    printf("=== Test 13: H256 Coupled Joint Schur Refit (AIF35_V3 & AIF25_V3) + Verifier Hardening ===\n");
     std::mt19937 rng(20261219);
     std::normal_distribution<float> nd(0.0f, 0.08f);
 
-    // 7A. Correlated H256 (K=512 = 2 spans) with strong within-span ch0<->ch1 coupling + cross-span coupling
     {
         const int64_t M = 16, K = 512;
         std::vector<float> W((size_t) M * (size_t) K);
         for (float & v : W) v = nd(rng);
 
-        // Build SPD H_orig = I + sum_k v_k v_k^T with strong off-diagonal couplings within span 0 (ch0<->ch1) and across spans
         std::vector<double> H((size_t) K * (size_t) K, 0.0);
         for (int64_t i = 0; i < K; ++i) H[(size_t) i * (size_t) K + (size_t) i] = 1.0;
         for (int m = 0; m < 12; ++m) {
@@ -520,7 +1063,6 @@ static void test_h256_joint_schur_refit_and_verifier() {
                 }
             }
         }
-        // Extra explicit ch0<->ch1 coupling inside span 0 and span 1
         for (int sp = 0; sp < 2; ++sp) {
             for (int k = 0; k < 16; ++k) {
                 const int64_t a = sp * 256 + k * 7;
@@ -552,7 +1094,6 @@ static void test_h256_joint_schur_refit_and_verifier() {
             const double db_u = weighted_sqnr_db(W, deq_u, H, M, K);
             const auto st = ai4_v3_verify_dequant_cpu(t, W.data(), enc_h.data(), nb, M, K, 0.94, true);
 
-            // Verify perturbing span scales +/- 25% strictly degrades the true Hessian-weighted objective
             const size_t blk_b = (t == GGML_TYPE_AIF35_V3) ? (size_t) AIF35_V3_SPAN256_BYTES : (size_t) AIF25_V3_SPAN256_BYTES;
             auto eval_scaled_db = [&](float mult) -> double {
                 std::vector<uint8_t> pert = enc_h;
@@ -578,7 +1119,6 @@ static void test_h256_joint_schur_refit_and_verifier() {
         }
     }
 
-    // 7B. Verifier hardening (Astra P1-10) & quantize_slab nonfinite rejection (Astra P1-11)
     {
         const int64_t M = 16, K = 256;
         const size_t nb = ai4_v3_tensor_nbytes(GGML_TYPE_AIF35_V3, M, K);
@@ -590,25 +1130,20 @@ static void test_h256_joint_schur_refit_and_verifier() {
         CHECK(ggml_aif35_v3_quantize_slab(GGML_TYPE_AIF35_V3, W_zero.data(), K, enc_zero.data(), nb), "quantize all-zero slab");
         CHECK(ggml_aif35_v3_quantize_slab(GGML_TYPE_AIF35_V3, W_nz.data(),   K, enc_nz.data(),   nb), "quantize non-zero slab");
 
-        // Both energies zero -> accept
         const auto st_zz = ai4_v3_verify_dequant_cpu(GGML_TYPE_AIF35_V3, W_zero.data(), enc_zero.data(), nb, M, K, 0.95, true);
         CHECK(st_zz.ok && st_zz.nan_count == 0, "all-zero ref + all-zero encoded must pass");
 
-        // Non-zero ref + all-zero encoded (collapsed zero) -> MUST FAIL
         const auto st_nz_z = ai4_v3_verify_dequant_cpu(GGML_TYPE_AIF35_V3, W_nz.data(), enc_zero.data(), nb, M, K, 0.95, true);
         CHECK(!st_nz_z.ok, "non-zero ref collapsed to all-zero encoded must FAIL verifier");
 
-        // All-zero ref + non-zero encoded -> MUST FAIL
         const auto st_z_nz = ai4_v3_verify_dequant_cpu(GGML_TYPE_AIF35_V3, W_zero.data(), enc_nz.data(), nb, M, K, 0.95, true);
         CHECK(!st_z_nz.ok, "all-zero ref with non-zero encoded must FAIL verifier");
 
-        // Non-finite reference -> MUST FAIL
         std::vector<float> W_nan = W_nz;
         W_nan[17] = std::numeric_limits<float>::quiet_NaN();
         const auto st_nan = ai4_v3_verify_dequant_cpu(GGML_TYPE_AIF35_V3, W_nan.data(), enc_nz.data(), nb, M, K, 0.95, true);
         CHECK(!st_nan.ok && st_nan.nan_count > 0, "NaN in W_ref must FAIL verifier");
 
-        // 3x scale corruption (cos ~ 1.0, rel_rmse ~ 2.0) -> MUST FAIL relative RMSE guard
         std::vector<uint8_t> enc_3x = enc_nz;
         uint16_t * dh = reinterpret_cast<uint16_t *>(enc_3x.data());
         for (int r = 0; r < 16; ++r) {
@@ -617,7 +1152,6 @@ static void test_h256_joint_schur_refit_and_verifier() {
         const auto st_3x = ai4_v3_verify_dequant_cpu(GGML_TYPE_AIF35_V3, W_nz.data(), enc_3x.data(), nb, M, K, 0.95, true);
         CHECK(!st_3x.ok && st_3x.rel_rmse > 1.5, "3x scale corruption must FAIL verifier rel_rmse check despite high cosine");
 
-        // Asymmetric-zero slab (1 collapsed slab among 3 energetic slabs) -> MUST FAIL even with min_cos_thresh == 0.0 (Astra P1-10)
         {
             const int64_t M3 = 48;
             const size_t nb3 = ai4_v3_tensor_nbytes(GGML_TYPE_AIF35_V3, M3, K);
@@ -627,12 +1161,10 @@ static void test_h256_joint_schur_refit_and_verifier() {
             const size_t sb1 = nb3 / 3u;
             CHECK(ggml_aif35_v3_quantize_slab(GGML_TYPE_AIF35_V3, W3.data() + 0 * 16 * K, K, enc3.data() + 0 * sb1, sb1), "quantize slab 0");
             CHECK(ggml_aif35_v3_quantize_slab(GGML_TYPE_AIF35_V3, W3.data() + 1 * 16 * K, K, enc3.data() + 1 * sb1, sb1), "quantize slab 1");
-            // Leave slab 2 all-zero -> rel_rmse ~ 0.577 < 0.90, min_cos = 0.0 == min_cos_thresh(0.0), must STILL FAIL!
             const auto st_az = ai4_v3_verify_dequant_cpu(GGML_TYPE_AIF35_V3, W3.data(), enc3.data(), nb3, M3, K, 0.0, true);
             CHECK(!st_az.ok, "asymmetric-zero slab must FAIL verifier even at min_cos_thresh=0.0");
         }
 
-        // Non-finite input to ggml_aif35_v3_quantize_slab -> MUST return false
         std::vector<uint8_t> enc_bad(nb, 0u);
         CHECK(!ggml_aif35_v3_quantize_slab(GGML_TYPE_AIF35_V3, W_nan.data(), K, enc_bad.data(), nb), "NaN source must fail quantize_slab");
         W_nan[17] = std::numeric_limits<float>::infinity();
@@ -648,6 +1180,12 @@ int main() {
     test_pre_hadamard_pis();
     test_qwen35_gdn_permutation();
     test_aitk_blk8_extreme_outlier_and_u2_span();
+    test_aitk_full_tile_psp();
+    test_aif25_cross_span_replay();
+    test_conditional_scale_19_13_and_2pass();
+    test_ai8h_schur_refit_and_clipping();
+    test_psp_weak_threshold_skip_and_aif25_psp();
+    test_sprint1_cpu_p1_p2_fixes();
     test_h256_joint_schur_refit_and_verifier();
     if (g_failures == 0) {
         printf("\n[test-v3-encoder-cpu] ALL CPU TESTS PASSED (failures=0)\n");

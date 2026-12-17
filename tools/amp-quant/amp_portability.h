@@ -428,4 +428,42 @@ inline bool fingerprint_gguf_header(const std::filesystem::path & path, std::arr
     return true;
 }
 
+// Streaming full-file SHA-256 + byte size (for cache keys bound to external calibration text files).
+inline bool fingerprint_file_sha256(const std::filesystem::path & path, std::array<uint8_t, 32> & out_sha256, uint64_t & out_file_size) {
+    std::error_code ec;
+    out_file_size = (uint64_t) std::filesystem::file_size(path, ec);
+    if (ec) return false;
+    std::ifstream f(path, std::ios::binary);
+    if (!f) return false;
+    Sha256 sha;
+    sha.update_pod(out_file_size);
+    std::vector<char> buf(65536u);
+    while (f) {
+        f.read(buf.data(), (std::streamsize) buf.size());
+        const std::streamsize got = f.gcount();
+        if (got > 0) sha.update(buf.data(), (size_t) got);
+    }
+    if (!f.eof() && f.fail()) return false;
+    out_sha256 = sha.finish();
+    return true;
+}
+
+// Compute combined source identity for base model (fast sampled GGUF fingerprint) + optional external --ple
+// (full streaming SHA-256 + byte size so small middle edits in --ple can never hit stale caches).
+inline bool compute_model_source_fingerprint(
+        const std::filesystem::path & model_path,
+        const std::filesystem::path & ple_path,
+        std::array<uint8_t, 32> & out_model_sha,
+        uint64_t & out_model_sz,
+        std::array<uint8_t, 32> & out_ple_sha,
+        uint64_t & out_ple_sz) {
+    out_ple_sha.fill(0u);
+    out_ple_sz = 0;
+    if (!fingerprint_gguf_header(model_path, out_model_sha, out_model_sz)) return false;
+    if (!ple_path.empty()) {
+        if (!fingerprint_file_sha256(ple_path, out_ple_sha, out_ple_sz)) return false;
+    }
+    return true;
+}
+
 } // namespace amp

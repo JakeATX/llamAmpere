@@ -1,5 +1,7 @@
 #include "amp_mckp_alloc.h"
+#include "amp_yaqa.h"
 #include "ai4_v3_encode.h"
+#include "ggml-ai4-decode.h"
 
 #include <algorithm>
 #include <cmath>
@@ -21,28 +23,62 @@ static bool has_suffix(const std::string & s, const char * suf) {
     return s.size() >= sl && s.compare(s.size() - sl, sl, suf) == 0;
 }
 
-static bool is_u2_type(ggml_type t) {
-    return t == GGML_TYPE_AIT2_U2 || t == GGML_TYPE_AIT3_U2 || t == GGML_TYPE_AIT4_U2 ||
-           t == GGML_TYPE_AIT2_U2_512 || t == GGML_TYPE_AIT3_U2_512 || t == GGML_TYPE_AIT4_U2_512;
+static bool is_bulk_dense_ffn_name(const std::string & name) {
+    return name.find(".ffn_gate.") != std::string::npos ||
+           name.find(".ffn_up.")   != std::string::npos ||
+           name.find(".ffn_down.") != std::string::npos;
+}
+
+static bool is_indexer_name(const std::string & name) {
+    return name.find("index_") != std::string::npos ||
+           name.find("indexer_") != std::string::npos ||
+           name.find("indexer.") != std::string::npos;
+}
+
+static bool is_hc_or_shexp_tensor(const AmpAllocTensorInfo & ti) {
+    return (ti.role_flags & AMP_ROLE_SHARED_EXP) != 0u ||
+           ti.name.find("hc_") != std::string::npos;
+}
+
+static bool is_u2_640_type(ggml_type t) {
+    return t == GGML_TYPE_AIT2_U2 || t == GGML_TYPE_AIT3_U2 || t == GGML_TYPE_AIT4_U2;
+}
+
+static bool is_u2_512_type(ggml_type t) {
+    return t == GGML_TYPE_AIT2_U2_512 || t == GGML_TYPE_AIT3_U2_512 || t == GGML_TYPE_AIT4_U2_512;
 }
 
 // Role-based sensitivity prior used ONLY when direct probe measurements are absent (e.g. --no-probe).
-static double fallback_role_sensitivity(const AmpAllocTensorInfo & ti, uint32_t n_layers) {
+static double fallback_role_sensitivity(const AmpAllocTensorInfo & ti, uint32_t n_layers, bool protect_early_moe) {
     double s = 1.0;
     if (ti.role_flags & AMP_ROLE_OUTPUT)     return 14.0;
     if (ti.role_flags & AMP_ROLE_MTP)        return 1.5;
     if (ti.role_flags & AMP_ROLE_SHARED_EXP) s *= 2.2;
     if (ti.role_flags & AMP_ROLE_ATTN)       s *= 2.0;
     if (ti.role_flags & AMP_ROLE_SSM_GDN)    s *= 1.8;
+    const bool is_routed_moe_3d = ti.is_moe_3d || ((ti.role_flags & AMP_ROLE_MOE_EXPERT) != 0u && ti.ne[2] > 1);
     if (ti.role_flags & AMP_ROLE_MOE_EXPERT) s *= 0.75;
-    if (ti.name.find("ffn_down") != std::string::npos) s *= 1.35;
+    if (ti.name.find("ffn_down") != std::string::npos) {
+        s *= is_routed_moe_3d ? 1.65 : 1.35;
+    }
     if (ti.name.find("attn_output") != std::string::npos || ti.name.find("ssm_out") != std::string::npos) s *= 1.3;
-    if (ti.layer_idx == 0) {
-        s *= 4.0;
-    } else if (ti.layer_idx > 0 && ti.layer_idx < 8) {
-        s *= 1.6;
-    } else if (n_layers > 8 && ti.layer_idx >= (int32_t) n_layers - 2) {
-        s *= 1.5;
+    if (is_routed_moe_3d && !protect_early_moe && n_layers >= 16u) {
+        // Empirical MoE Fisher prior: early blk.0..7 experts tolerate lower bits while deep middle-to-late layers need extra precision.
+        if (ti.layer_idx >= 0 && ti.layer_idx < 8) {
+            s *= 0.85;
+        } else if (ti.layer_idx >= (int32_t) (n_layers / 2u) && ti.layer_idx < (int32_t) n_layers - 2) {
+            s *= 1.25;
+        } else if (ti.layer_idx >= (int32_t) n_layers - 2) {
+            s *= 1.15;
+        }
+    } else {
+        if (ti.layer_idx == 0) {
+            s *= 4.0;
+        } else if (ti.layer_idx > 0 && ti.layer_idx < 8) {
+            s *= 1.6;
+        } else if (n_layers > 8 && ti.layer_idx >= (int32_t) n_layers - 2) {
+            s *= 1.5;
+        }
     }
     const double n_params = (double) ti.ne[0] * (double) std::max<int64_t>(1, ti.ne[1]) * (double) std::max<int64_t>(1, ti.ne[2]);
     // Scale gently with parameter share so KLD scales proportionally to tensor mass.
@@ -59,7 +95,8 @@ struct MckpChoice {
 struct MckpItem {
     std::vector<size_t>     tensor_indices;
     std::vector<MckpChoice> choices; // sorted ascending by bytes, descending by kld
-    size_t                  chosen = 0;
+    size_t                  chosen         = 0;
+    bool                    is_expert_item = false;
 };
 
 static int64_t gguf_kv_i64_scalar(struct gguf_context * gf, const std::string & key, int64_t def) {
@@ -254,9 +291,11 @@ AmpKvCacheProfile amp_inspect_gguf_kv_profile(struct gguf_context * gf, uint32_t
 
 size_t amp_exact_tensor_nbytes(ggml_type type, int64_t K, int64_t M, int64_t E) {
     if (K <= 0 || M <= 0 || E <= 0) return 0;
-    if (ai4_v3_is_v3_type(type)) {
-        const size_t slice_b = ai4_v3_tensor_nbytes(type, M, K);
-        return slice_b * (size_t) E;
+    if (type == GGML_TYPE_AI8H && (M % 16) != 0) return 0; // AI8H requires 16-row slabs
+    if (ai4_v3_is_slab16_decode_type(type)) {
+        if (M % 16 != 0) return 0;
+        const size_t sb = ggml_ai4_slab_nbytes(type, K);
+        return (sb == 0) ? 0 : (size_t) E * (size_t) (M / 16) * sb;
     }
     const int64_t blck = ggml_blck_size(type);
     if (blck <= 0 || (K % blck) != 0) return 0;
@@ -282,11 +321,59 @@ double amp_format_eff_bpw(ggml_type type) {
         case GGML_TYPE_Q6_K:         return 6.5625;
         case GGML_TYPE_AI65NL:       return 6.6250;
         case GGML_TYPE_Q8_0:         return 8.5000;
+        case GGML_TYPE_AI8H:         return 8.2500;
+        case GGML_TYPE_NVFP4:        return 4.5000;
+        case GGML_TYPE_MXFP4:        return 4.2500;
+        case GGML_TYPE_Q4_K:         return 4.5000;
+        case GGML_TYPE_Q5_K:         return 5.5000;
+        case GGML_TYPE_IQ4_NL:       return 4.5000;
         case GGML_TYPE_F16:
         case GGML_TYPE_BF16:         return 16.0000;
         case GGML_TYPE_F32:          return 32.0000;
-        default:                     return 16.0000;
+        default: {
+            const int64_t blck = ggml_blck_size(type);
+            const size_t  tsz  = ggml_type_size(type);
+            if (blck > 0 && tsz > 0) {
+                return 8.0 * (double) tsz / (double) blck;
+            }
+            return 16.0000;
+        }
     }
+}
+
+bool amp_unobserved_encodable_name(const std::string & name) {
+    // Never encode lookup tables, norms (incl. nextn.hnorm/enorm), residual queries, convs, biases, or scales.
+    if (name.find("embed") != std::string::npos || name.find("embd") != std::string::npos ||
+        name.find("norm") != std::string::npos || name.find("_res_query") != std::string::npos ||
+        name.find("conv1d") != std::string::npos || has_suffix(name, ".bias") || has_suffix(name, ".scale")) {
+        return false;
+    }
+    return name.find("_exps.") != std::string::npos || name.find(".attn_") != std::string::npos ||
+           name.find("_shexp.") != std::string::npos || name.find(".ssm_") != std::string::npos ||
+           name.find(".nextn.") != std::string::npos || name.find(".ffn_gate.") != std::string::npos ||
+           name.find(".ffn_up.") != std::string::npos || name.find(".ffn_down.") != std::string::npos ||
+           name.find(".hc_") != std::string::npos || name.find(".index_") != std::string::npos ||
+           name.find(".ple_key") != std::string::npos || name.find(".ple_value") != std::string::npos;
+}
+
+bool amp_is_type_compatible_for_shape(ggml_type type, int64_t K, int64_t M, int64_t E, std::string * reason_out) {
+    if (type == GGML_TYPE_COUNT || K <= 0 || M <= 0 || E <= 0) {
+        if (reason_out) *reason_out = "invalid format or tensor shape";
+        return false;
+    }
+    if (E > 1 && is_u2_640_type(type)) {
+        if (reason_out) *reason_out = "640-K U2 format is unsupported on 3D MoE tensors (use U2_512 or _U)";
+        return false;
+    }
+    if (is_u2_512_type(type) && (K % 512) != 0) {
+        if (reason_out) *reason_out = "U2_512 format requires K % 512 == 0";
+        return false;
+    }
+    if (amp_exact_tensor_nbytes(type, K, M, E) == 0) {
+        if (reason_out) *reason_out = "tensor dimensions are incompatible with target format";
+        return false;
+    }
+    return true;
 }
 
 ggml_type amp_resolve_compatible_type(ggml_type req, int64_t K, int64_t M, int64_t E, ggml_type src_type) {
@@ -294,15 +381,14 @@ ggml_type amp_resolve_compatible_type(ggml_type req, int64_t K, int64_t M, int64
 
     // 3D MoE experts: AIT{2,3,4}_U2_512 is supported natively whenever K % 512 == 0;
     // 640-K U2 formats still downgrade cleanly to _U on 3D experts.
-    if (E > 1 && (req == GGML_TYPE_AIT2_U2 || req == GGML_TYPE_AIT3_U2 || req == GGML_TYPE_AIT4_U2)) {
+    if (E > 1 && is_u2_640_type(req)) {
         if (req == GGML_TYPE_AIT2_U2) req = GGML_TYPE_AIT2_U;
         else if (req == GGML_TYPE_AIT3_U2) req = GGML_TYPE_AIT3_U;
         else if (req == GGML_TYPE_AIT4_U2) req = GGML_TYPE_AIT4_U;
     }
 
     // Resolve U2_512 -> _U if K % 512 != 0 but K % 128 == 0
-    if ((req == GGML_TYPE_AIT2_U2_512 || req == GGML_TYPE_AIT3_U2_512 || req == GGML_TYPE_AIT4_U2_512) &&
-        (K % 512) != 0 && (K % 128) == 0) {
+    if (is_u2_512_type(req) && (K % 512) != 0 && (K % 128) == 0) {
         if (req == GGML_TYPE_AIT2_U2_512) req = GGML_TYPE_AIT2_U;
         else if (req == GGML_TYPE_AIT3_U2_512) req = GGML_TYPE_AIT3_U;
         else if (req == GGML_TYPE_AIT4_U2_512) req = GGML_TYPE_AIT4_U;
@@ -318,7 +404,7 @@ ggml_type amp_resolve_compatible_type(ggml_type req, int64_t K, int64_t M, int64
         req = GGML_TYPE_AIF35_V3_128;
     }
 
-    if (amp_exact_tensor_nbytes(req, K, M, E) > 0) {
+    if (amp_is_type_compatible_for_shape(req, K, M, E)) {
         return req;
     }
 
@@ -378,11 +464,31 @@ uint64_t amp_compute_vram_weight_budget(
     return usable_bytes - kv_bytes - compute_margin;
 }
 
+double amp_mckp_role_gamma(const AmpAllocTensorInfo & ti) {
+    if ((ti.role_flags & (AMP_ROLE_OUTPUT | AMP_ROLE_SSM_GDN)) != 0u ||
+        ti.name.find("attn_output") != std::string::npos) {
+        return 1.12;
+    }
+    if ((ti.role_flags & AMP_ROLE_SHARED_EXP) != 0u ||
+        ti.name.find("_shexp") != std::string::npos) {
+        return 1.00;
+    }
+    if (ti.name.find("ffn_down") != std::string::npos) {
+        return 1.12;
+    }
+    if (ti.name.find("ffn_gate") != std::string::npos ||
+        ti.name.find("ffn_up") != std::string::npos) {
+        return 0.88;
+    }
+    return 1.00;
+}
+
 AmpAllocResult amp_allocate_mixed_precision(
         const std::vector<AmpAllocTensorInfo> & tensors,
         const AmpTopology * topology_opt,
         const std::vector<AmpProbeRecord> * probes_opt,
-        const AmpAllocOptions & opts) {
+        const AmpAllocOptions & opts,
+        const AmpYaqaReader * yaqa_opt) {
     AmpAllocResult res;
     if (tensors.empty()) {
         res.error_msg = "empty tensor list";
@@ -404,7 +510,7 @@ AmpAllocResult amp_allocate_mixed_precision(
     for (size_t i = 0; i < tensors.size(); ++i) name_to_idx[tensors[i].name] = i;
 
     std::unordered_map<size_t, size_t> paired_partner; // gate_idx <-> up_idx
-    if (opts.pair_swiglu) {
+    if (opts.pair_swiglu || opts.unpair_swiglu_hi) {
         if (topology_opt) {
             for (const auto & sw : topology_opt->swiglu_triplets) {
                 auto git = name_to_idx.find(sw.gate_name);
@@ -441,8 +547,27 @@ AmpAllocResult amp_allocate_mixed_precision(
         for (const auto & t : tensors) mx = std::max(mx, t.layer_idx + 1);
         return (uint32_t) mx;
     }();
-    // Major #8: Protect full blk.0 .. min(7, n_layers - 1) (not n_layers/8).
-    const int32_t early_layer_cap = (n_layers > 0) ? (int32_t) std::min<uint32_t>(8u, n_layers) : 0;
+    // Derive trunk layer count excluding appended MTP/NextN layers so final-layer protection
+    // always targets the real last 2 trunk layers (e.g. blk.62..63 on 64-layer + blk.64 MTP).
+    const uint32_t n_layers_trunk = [&]() -> uint32_t {
+        if (opts.n_layers_trunk > 0) return opts.n_layers_trunk;
+        int32_t mx_obs = 0;
+        bool has_unobs_or_mtp = false;
+        for (const auto & t : tensors) {
+            if (t.layer_idx < 0) continue;
+            if (!t.observed || (t.role_flags & AMP_ROLE_MTP)) {
+                has_unobs_or_mtp = true;
+            } else {
+                mx_obs = std::max(mx_obs, t.layer_idx + 1);
+            }
+        }
+        if (has_unobs_or_mtp && mx_obs > 0) {
+            return (uint32_t) mx_obs;
+        }
+        return n_layers;
+    }();
+    // Major #8: Protect full blk.0 .. min(7, n_layers_trunk - 1) (not n_layers/8).
+    const int32_t early_layer_cap = (n_layers_trunk > 0) ? (int32_t) std::min<uint32_t>(8u, n_layers_trunk) : 0;
 
     // Partition tensors into FIXED (guardrail-locked) vs ALLOCATABLE (MCKP items).
     std::vector<bool> is_fixed(tensors.size(), false);
@@ -451,35 +576,116 @@ AmpAllocResult amp_allocate_mixed_precision(
 
     for (size_t i = 0; i < tensors.size(); ++i) {
         const auto & ti = tensors[i];
-        const int64_t K = ti.ne[0];
-        const int64_t M = std::max<int64_t>(1, ti.ne[1]);
-        const int64_t E = std::max<int64_t>(1, ti.ne[2]);
-        const bool is_1d = (ti.ne[1] <= 1 && ti.ne[2] <= 1);
+        const int64_t K  = ti.ne[0];
+        const int64_t M  = std::max<int64_t>(1, ti.ne[1]);
+        const int64_t E  = std::max<int64_t>(1, ti.ne[2]);
+        const int64_t D3 = std::max<int64_t>(1, ti.ne[3]);
+        const bool is_1d = (ti.ne[1] <= 1 && ti.ne[2] <= 1 && ti.ne[3] <= 1);
+        const uint64_t src_exact_nb = (D3 > 1 && ti.src_nbytes > 0u)
+            ? ti.src_nbytes
+            : (uint64_t) amp_exact_tensor_nbytes(ti.src_type, K, M, E * D3);
 
-        // Guardrail 1: 1D norms, biases, scales, convs -> ALWAYS KEEP
-        if (is_1d || !ti.is_linear || has_suffix(ti.name, ".bias") || has_suffix(ti.name, ".scale") ||
-            ti.name.find("conv1d") != std::string::npos || ti.name.find("_norm") != std::string::npos) {
+        // Guardrail 1: 1D norms, 2D norms (hnorm/enorm), residual queries, biases, scales, convs, 4D non-linears -> ALWAYS KEEP
+        if (is_1d || D3 > 1 || !ti.is_linear || has_suffix(ti.name, ".bias") || has_suffix(ti.name, ".scale") ||
+            ti.name.find("conv1d") != std::string::npos || ti.name.find("_norm") != std::string::npos ||
+            ti.name.find(".norm") != std::string::npos || ti.name.find("hnorm") != std::string::npos ||
+            ti.name.find("enorm") != std::string::npos || ti.name.find("_res_query") != std::string::npos) {
             res.target_types[ti.name] = ti.src_type;
             is_fixed[i] = true;
-            fixed_bytes += align32(amp_exact_tensor_nbytes(ti.src_type, K, M, E));
+            fixed_bytes += align32(src_exact_nb);
             continue;
         }
 
-        // Guardrail 2: Embeddings -> NEVER slab16; default Q8_0 (or KEEP if requested / incompatible)
+        // Guardrail 2: Embeddings -> NEVER slab16; default Q8_0 (or Q6_K via --embd-q6k, or KEEP if requested / incompatible)
         if (ti.role_flags & AMP_ROLE_EMBED) {
-            ggml_type et = (opts.embd_q8 && (K % 32) == 0) ? GGML_TYPE_Q8_0 : ti.src_type;
+            ggml_type et = ti.src_type;
+            if (opts.embd_q6k && (K % 256) == 0 && amp_format_eff_bpw(ti.src_type) > 6.5625) {
+                et = GGML_TYPE_Q6_K;
+            } else if (opts.embd_q8 && (K % 32) == 0 && amp_format_eff_bpw(ti.src_type) > 8.5) {
+                et = GGML_TYPE_Q8_0;
+            }
             res.target_types[ti.name] = et;
             is_fixed[i] = true;
             fixed_bytes += align32(amp_exact_tensor_nbytes(et, K, M, E));
             continue;
         }
 
-        // Guardrail 3: Structural / tiny / MoE routers / hyper-connections / indexers / PLE -> ALWAYS Q8_0 (or KEEP)
+        // Guardrail 2b (opt-in --always-on-ai8h). AI8H (8.25 bpw Hadamard 8-bit, smaller than Q8_0 at 8.5) needs K % 128 == 0
+        // and M % 16 == 0 (the quantizer asserts on M % 16) and a source wider than 8.25 bpw.
+        const bool ai8h_ok = opts.always_on_ai8h && amp_format_eff_bpw(ti.src_type) > 8.25 && (K % 128) == 0 && (M % 16) == 0 &&
+                             amp_exact_tensor_nbytes(GGML_TYPE_AI8H, K, M, E) > 0;
+        // Tensors the calibration graph never ran (MTP layer): no Hessian, never scored by KLD.
+        // Under --always-on-ai8h or --quant-unobserved: FFN (MoE _exps or dense .ffn_{gate,up,down}.) -> plain AI65NL (6.625 bpw, else Q8_0),
+        // indexers -> source when keep_indexers_bf16, hc_*/_shexp -> Q8_0 when keep_hc_shexp_q8,
+        // everything else -> AI8H (if --always-on-ai8h) else Q8_0 / KEEP. Never enters the MCKP ladder.
+        const bool eff_keep_routers_f32   = opts.keep_routers_f32   || opts.protect_agentic;
+        const bool eff_keep_indexers_bf16 = opts.keep_indexers_bf16 || opts.protect_agentic;
+        const bool eff_keep_hc_shexp_q8   = opts.keep_hc_shexp_q8   || opts.protect_agentic;
+        if ((opts.always_on_ai8h || opts.quant_unobserved) && !ti.observed && !(ti.role_flags & AMP_ROLE_MOE_ROUTER)) {
+            ggml_type ut = ti.src_type;
+            const bool is_unobs_ffn = (E > 1 && ti.name.find("_exps") != std::string::npos) ||
+                                      is_bulk_dense_ffn_name(ti.name);
+            if (eff_keep_indexers_bf16 && is_indexer_name(ti.name)) {
+                ut = ti.src_type;
+            } else if (is_unobs_ffn) {
+                if (amp_format_eff_bpw(ti.src_type) > 6.625 && (K % 128) == 0 && (M % 16) == 0 &&
+                    amp_exact_tensor_nbytes(GGML_TYPE_AI65NL, K, M, E) > 0) {
+                    ut = GGML_TYPE_AI65NL;
+                } else if ((K % 32) == 0 && amp_format_eff_bpw(ti.src_type) > 8.5) {
+                    ut = GGML_TYPE_Q8_0;
+                }
+            } else if (eff_keep_hc_shexp_q8 && is_hc_or_shexp_tensor(ti) &&
+                       (ti.src_type == GGML_TYPE_Q8_0 || ((K % 32) == 0 && amp_format_eff_bpw(ti.src_type) > 8.5))) {
+                ut = GGML_TYPE_Q8_0;
+            } else if (ai8h_ok) {
+                ut = GGML_TYPE_AI8H;
+            } else if ((K % 32) == 0 && amp_format_eff_bpw(ti.src_type) > 8.5) {
+                ut = GGML_TYPE_Q8_0;
+            }
+            res.target_types[ti.name] = ut;
+            is_fixed[i] = true;
+            fixed_bytes += align32(amp_exact_tensor_nbytes(ut, K, M, E));
+            continue;
+        }
+
+        // Guardrail 3a: Protect sparse/Lightning indexers independently of serialized role_flags (H3: handles legacy .ampcal files)
+        if (eff_keep_indexers_bf16 && is_indexer_name(ti.name)) {
+            res.target_types[ti.name] = ti.src_type;
+            is_fixed[i] = true;
+            fixed_bytes += align32(amp_exact_tensor_nbytes(ti.src_type, K, M, E));
+            continue;
+        }
+
+        // Guardrail 3: Structural / tiny / MoE routers / hyper-connections / indexers / PLE -> ALWAYS Q8_0 (or KEEP/AI8H)
         if (ti.role_flags & (AMP_ROLE_STRUCTURAL | AMP_ROLE_MOE_ROUTER)) {
-            ggml_type st = ((K % 32) == 0) ? GGML_TYPE_Q8_0 : ti.src_type;
+            ggml_type st = ((K % 32) == 0 && amp_format_eff_bpw(ti.src_type) > 8.5) ? GGML_TYPE_Q8_0 : ti.src_type;
+            if (eff_keep_routers_f32 && (ti.role_flags & AMP_ROLE_MOE_ROUTER)) {
+                st = ti.src_type; // Keep routers unquantized (F32/BF16) to eliminate top-k routing drift
+            } else if (eff_keep_hc_shexp_q8 && is_hc_or_shexp_tensor(ti) &&
+                       (ti.src_type == GGML_TYPE_Q8_0 || ((K % 32) == 0 && amp_format_eff_bpw(ti.src_type) > 8.5))) {
+                st = GGML_TYPE_Q8_0; // Preserve Qwen 4 Q8_0 fused HC & shexp fast paths (including Q8_0 sources)
+            } else if (ai8h_ok && !(ti.role_flags & AMP_ROLE_MOE_ROUTER)) {
+                st = GGML_TYPE_AI8H; // --always-on-ai8h: hc_*, shexp, indexers, small ssm
+            }
             res.target_types[ti.name] = st;
             is_fixed[i] = true;
             fixed_bytes += align32(amp_exact_tensor_nbytes(st, K, M, E));
+            continue;
+        }
+        // Also protect shared experts / hc_* that were not flagged AMP_ROLE_STRUCTURAL (>= 2M elems) when keep_hc_shexp_q8 is active
+        if (eff_keep_hc_shexp_q8 && opts.always_on_ai8h && is_hc_or_shexp_tensor(ti) &&
+            (ti.src_type == GGML_TYPE_Q8_0 || ((K % 32) == 0 && amp_format_eff_bpw(ti.src_type) > 8.5))) {
+            res.target_types[ti.name] = GGML_TYPE_Q8_0;
+            is_fixed[i] = true;
+            fixed_bytes += align32(amp_exact_tensor_nbytes(GGML_TYPE_Q8_0, K, M, E));
+            continue;
+        }
+
+        // Guardrail 3b: Optional native NVFP4/MXFP4 preservation (--preserve-nvfp4)
+        if (opts.preserve_native_fp4 && (ti.src_type == GGML_TYPE_NVFP4 || ti.src_type == GGML_TYPE_MXFP4)) {
+            res.target_types[ti.name] = ti.src_type;
+            is_fixed[i] = true;
+            fixed_bytes += align32(amp_exact_tensor_nbytes(ti.src_type, K, M, E));
             continue;
         }
 
@@ -523,7 +729,9 @@ AmpAllocResult amp_allocate_mixed_precision(
         total_budget = fixed_bytes + alloc_budget;
     }
 
-    const double est_target_bpw = (alloc_param_count > 0.0) ? (8.0 * (double) alloc_budget / alloc_param_count) : opts.target_bpw;
+    const double est_target_bpw = (explicit_byte_budget && alloc_param_count > 0.0)
+        ? (8.0 * (double) alloc_budget / alloc_param_count)
+        : opts.target_bpw;
 
     // Build candidate format ladder for each allocatable MCKP item.
     std::vector<ggml_type> base_ladder = {
@@ -541,6 +749,55 @@ AmpAllocResult amp_allocate_mixed_precision(
     if (!opts.allow_aif35) {
         base_ladder.erase(std::remove(base_ladder.begin(), base_ladder.end(), GGML_TYPE_AIF35_V3), base_ladder.end());
     }
+    if (!opts.allow_ait3) {
+        base_ladder.erase(
+            std::remove_if(base_ladder.begin(), base_ladder.end(), [](ggml_type t) {
+                return t == GGML_TYPE_AIT2_U2_512 || t == GGML_TYPE_AIF25_V3 ||
+                       t == GGML_TYPE_AIT3_U2_512 || t == GGML_TYPE_AIF35_V3;
+            }),
+            base_ladder.end());
+    }
+
+    auto yaqa_role_bucket = [&](const AmpAllocTensorInfo & ti) -> int {
+        const bool is_moe = ti.is_moe_3d || ((ti.role_flags & AMP_ROLE_MOE_EXPERT) != 0u && ti.ne[2] > 1);
+        if (is_moe) return (ti.name.find("ffn_down") != std::string::npos) ? 1 : 2;
+        if (ti.role_flags & AMP_ROLE_SHARED_EXP) return 3;
+        if (ti.role_flags & AMP_ROLE_SSM_GDN)    return 4;
+        if (ti.role_flags & AMP_ROLE_ATTN)       return (ti.name.find("attn_output") != std::string::npos) ? 5 : 6;
+        if (ti.name.find("ffn_down") != std::string::npos) return 7;
+        if (is_bulk_dense_ffn_name(ti.name))     return 8;
+        return 9;
+    };
+    std::unordered_map<int, double> yaqa_role_median;
+    if (yaqa_opt) {
+        std::unordered_map<int, std::vector<double>> by_bucket;
+        for (const auto & ti : tensors) {
+            const double rt = yaqa_opt->tensor_raw_trace(ti.name);
+            if (rt > 1e-30 && std::isfinite(rt)) {
+                by_bucket[yaqa_role_bucket(ti)].push_back(rt);
+            }
+        }
+        for (auto & kv : by_bucket) {
+            auto & v = kv.second;
+            if (!v.empty()) {
+                std::nth_element(v.begin(), v.begin() + v.size() / 2, v.end());
+                yaqa_role_median[kv.first] = v[v.size() / 2];
+            }
+        }
+    }
+
+    auto fallback_sens_with_yaqa = [&](const AmpAllocTensorInfo & ti) -> double {
+        double fb = fallback_role_sensitivity(ti, n_layers_trunk, opts.protect_early_moe);
+        if (yaqa_opt) {
+            const double rt = yaqa_opt->tensor_raw_trace(ti.name);
+            auto mit = yaqa_role_median.find(yaqa_role_bucket(ti));
+            if (rt > 1e-30 && std::isfinite(rt) && mit != yaqa_role_median.end() && mit->second > 1e-30) {
+                const double ratio = std::clamp(rt / mit->second, 0.35, 3.0);
+                fb *= ratio;
+            }
+        }
+        return fb;
+    };
 
     // Calibrate fallback_role_sensitivity onto the EXACT same unit scale as measured probe KLD
     // whenever a partial probe table is present (prevents unprobed tensors from dominating probed ones!).
@@ -551,7 +808,7 @@ AmpAllocResult amp_allocate_mixed_precision(
         for (const auto & ti : tensors) {
             auto pit = probe_map.find(ti.name);
             if (pit == probe_map.end()) continue;
-            const double fb = fallback_role_sensitivity(ti, n_layers);
+            const double fb = fallback_sens_with_yaqa(ti);
             if (fb > 1e-12 && pit->second.delta_kld > 0.0) {
                 ratios.push_back(pit->second.delta_kld / fb);
             }
@@ -562,41 +819,162 @@ AmpAllocResult amp_allocate_mixed_precision(
         }
     }
 
-    auto tensor_sensitivity_at_bpw = [&](const AmpAllocTensorInfo & ti, double bpw) -> double {
-        auto pit = probe_map.find(ti.name);
-        if (pit != probe_map.end()) {
-            // Calibrate power-law curve directly from measured single-tensor probe KLD!
-            // Reference probe rel_mse = 0.015 corresponds to ~3.5 bpw effective quantization error.
-            const double b_ref = 3.5;
-            const double scale = pit->second.delta_kld;
-            return scale * std::pow(2.0, -opts.power_law_alpha * (bpw - b_ref));
+    const double bpw_ai65nl = amp_format_eff_bpw(GGML_TYPE_AI65NL);
+
+    // Empirically anchored per-format relative distortion curve around b_ref = 3.5 bpw (normalized = 1.0 at 3.5 bpw),
+    // with role-specific rate exponent (residual/output bottlenecks suffer steeper low-rate knees than SwiGLU gate/up).
+    // Strictly decreasing with bpw across all candidate rungs so Pareto sorting holds monotonically for every role.
+    // NOTE: Initial rung constants are anchored to Gaussian H-LDLQ SQNR ratios and require E21 KLD recalibration in GPU gates.
+    auto empirical_rung_rel = [&](ggml_type t, const AmpAllocTensorInfo & ti) -> double {
+        double base_rel = 0.0;
+        switch (t) {
+            case GGML_TYPE_AIT2_U2:
+            case GGML_TYPE_AIT2_U2_512:  base_rel = 9.20; break;
+            case GGML_TYPE_AIT2_U:       base_rel = 8.20; break;
+            case GGML_TYPE_AIF25_V3:     base_rel = 3.65; break;
+            case GGML_TYPE_AIF25_V3_128: base_rel = 3.40; break;
+            case GGML_TYPE_AIT3_U2:
+            case GGML_TYPE_AIT3_U2_512:  base_rel = 1.85; break;
+            case GGML_TYPE_AIT3_U:       base_rel = 1.68; break;
+            case GGML_TYPE_AIF35_V3:     base_rel = 0.92; break;
+            case GGML_TYPE_AIF35_V3_128: base_rel = 0.88; break;
+            case GGML_TYPE_AIT4_U2:
+            case GGML_TYPE_AIT4_U2_512:  base_rel = 0.46; break;
+            case GGML_TYPE_AIT4_U:       base_rel = 0.42; break;
+            case GGML_TYPE_AIT5_U:       base_rel = 0.115; break;
+            case GGML_TYPE_Q6_K:         base_rel = 0.036; break;
+            case GGML_TYPE_AI65NL:       base_rel = 0.024; break;
+            case GGML_TYPE_AI8H:         base_rel = 0.0055; break;
+            case GGML_TYPE_Q8_0:         base_rel = 0.0050; break;
+            default:                     base_rel = std::pow(2.0, -1.74 * (amp_format_eff_bpw(t) - 3.5)); break;
         }
-        const double S = fallback_role_sensitivity(ti, n_layers) * fallback_scale;
-        return S * std::pow(2.0, -opts.power_law_alpha * (bpw - 3.5));
+        const double gamma = amp_mckp_role_gamma(ti);
+        return std::pow(base_rel, gamma);
     };
 
-    auto min_bpw_floor_for = [&](const AmpAllocTensorInfo & ti) -> double {
-        // Guardrail 4: Output head & MTP head NEVER below 5-bit!
-        if (opts.protect_head && (ti.role_flags & AMP_ROLE_OUTPUT)) {
-            return 5.0;
+    const bool use_empirical_curve = (std::fabs(opts.power_law_alpha - 1.74) <= 1e-6);
+    auto tensor_base_sensitivity = [&](const AmpAllocTensorInfo & ti) -> double {
+        auto pit = probe_map.find(ti.name);
+        if (pit != probe_map.end()) {
+            // For 3D MoE experts, refine single-pass probe with low-variance YAQA token-coverage Fisher trace when present.
+            double scale = pit->second.delta_kld;
+            if (yaqa_opt && (ti.is_moe_3d || ((ti.role_flags & AMP_ROLE_MOE_EXPERT) != 0u && ti.ne[2] > 1))) {
+                const double rt = yaqa_opt->tensor_raw_trace(ti.name);
+                auto mit = yaqa_role_median.find(yaqa_role_bucket(ti));
+                if (rt > 1e-30 && std::isfinite(rt) && mit != yaqa_role_median.end() && mit->second > 1e-30) {
+                    scale *= std::sqrt(std::clamp(rt / mit->second, 0.35, 3.0));
+                }
+            }
+            return scale;
         }
-        // Guardrail 5 (Major #8): Early layers (blk.0 .. min(7, n_layers-1)) protected >= 4-bit down to 3.2 bpw!
+        return fallback_sens_with_yaqa(ti) * fallback_scale;
+    };
+
+    auto tensor_sensitivity_at_bpw = [&](const AmpAllocTensorInfo & ti, double bpw) -> double {
+        return tensor_base_sensitivity(ti) * std::pow(2.0, -opts.power_law_alpha * (bpw - 3.5));
+    };
+
+    auto tensor_choice_kld = [&](const AmpAllocTensorInfo & ti, ggml_type resolved) -> double {
+        if (!use_empirical_curve) {
+            if (resolved == GGML_TYPE_AI8H && ti.observed) {
+                return tensor_sensitivity_at_bpw(ti, bpw_ai65nl) * 0.23;
+            }
+            return tensor_sensitivity_at_bpw(ti, amp_format_eff_bpw(resolved));
+        }
+        return tensor_base_sensitivity(ti) * empirical_rung_rel(resolved, ti);
+    };
+
+    const bool unpair_hi_active = opts.unpair_swiglu_hi && est_target_bpw >= 4.0;
+    const bool do_pair_swiglu   = opts.pair_swiglu && !unpair_hi_active;
+
+    // Identify recurrent/GDN layers and whether this architecture has a routed 3D MoE trunk.
+    std::unordered_set<int32_t> ssm_layers;
+    bool has_moe_trunk = false;
+    for (const auto & t : tensors) {
+        if (t.is_moe_3d || ((t.role_flags & AMP_ROLE_MOE_EXPERT) != 0u && t.ne[2] > 1)) {
+            has_moe_trunk = true;
+        }
+        if (t.layer_idx >= 0 && ((t.role_flags & AMP_ROLE_SSM_GDN) != 0u || t.name.find("ssm_") != std::string::npos)) {
+            ssm_layers.insert(t.layer_idx);
+        }
+    }
+
+    auto min_bpw_floor_for = [&](size_t idx) -> double {
+        const auto & ti = tensors[idx];
+        double fl = 2.0;
+        // Guardrail 4: Output head & MTP head >= 5.0 (<3.2), >= 6.5 (AI65NL/Q6_K at 3.2..4.5), >= 8.0 (AI8H/Q8_0 at >= 4.5 bpw)
+        if (opts.protect_head && (ti.role_flags & AMP_ROLE_OUTPUT)) {
+            fl = std::max(fl, 5.0);
+            if (est_target_bpw >= 3.2) {
+                fl = std::max(fl, 6.5);
+            }
+            if (est_target_bpw >= 4.5) {
+                fl = std::max(fl, 8.0);
+            }
+            return fl;
+        }
+        // Guardrail 5 (Major #8): Early layers (blk.0 .. min(7, n_layers_trunk-1)) protected >= 4-bit down to 3.2 bpw!
+        // Decouple blk.0..7 3D routed MoE experts from protect_early across all tiers (down to 2.5 at <3.7, >=3.0 at >=3.7)
+        // unless --protect-early-moe is set, shifting bits to deep reasoning layers and ffn_down_exps.
+        const bool is_routed_moe_3d = ti.is_moe_3d || ((ti.role_flags & AMP_ROLE_MOE_EXPERT) != 0u && ti.ne[2] > 1);
+        const bool exempt_early_moe = (!opts.protect_early_moe && is_routed_moe_3d);
         if (opts.protect_early && ti.layer_idx >= 0) {
-            if (ti.layer_idx == 0) {
-                return (est_target_bpw >= 3.2) ? 4.0 : 3.0;
+            if (exempt_early_moe) {
+                if (ti.layer_idx < early_layer_cap && est_target_bpw >= 3.0) {
+                    fl = std::max(fl, 2.5);
+                }
+            } else {
+                if (ti.layer_idx == 0) {
+                    fl = std::max(fl, (est_target_bpw >= 3.2) ? 4.0 : 3.0);
+                } else if (ti.layer_idx < early_layer_cap && est_target_bpw >= 3.2) {
+                    fl = std::max(fl, 4.0);
+                }
             }
-            if (ti.layer_idx < early_layer_cap && est_target_bpw >= 3.2) {
-                return 4.0;
+        }
+        // Guardrail 5b: Final 2 trunk transformer layers (blk.N_trunk-2..N_trunk-1) dense/attn/GDN/shexp protected
+        // (routed 3D MoE experts in final 2 layers are exempt so L20..L34 reasoning experts keep budget priority).
+        if (opts.protect_final && !is_routed_moe_3d && n_layers_trunk >= 4u &&
+            ti.layer_idx >= (int32_t) n_layers_trunk - 2 && ti.layer_idx < (int32_t) n_layers_trunk) {
+            if (est_target_bpw >= 5.2) {
+                const bool is_final_out = (ti.name.find("ffn_down") != std::string::npos ||
+                                           ti.name.find("attn_output") != std::string::npos ||
+                                           ti.name.find("ssm_out") != std::string::npos);
+                fl = std::max(fl, is_final_out ? 6.5 : 5.0);
+            } else if (est_target_bpw >= 3.2) {
+                fl = std::max(fl, 4.0);
             }
+        }
+        // Guardrail 5c: Compounding-drift protection for recurrent/GDN projections & MoE QSA/shared-experts (--agentic-protect)
+        if (opts.protect_agentic && est_target_bpw >= 3.0) {
+            const bool is_gdn_proj = ((ti.role_flags & AMP_ROLE_SSM_GDN) != 0u) ||
+                (ti.layer_idx >= 0 && ssm_layers.count(ti.layer_idx) &&
+                 (ti.name.find("attn_qkv") != std::string::npos || ti.name.find("attn_gate") != std::string::npos));
+            const bool is_moe_core_proj = has_moe_trunk && !is_routed_moe_3d &&
+                ((ti.role_flags & (AMP_ROLE_ATTN | AMP_ROLE_SHARED_EXP)) != 0u);
+            if (is_gdn_proj || is_moe_core_proj) {
+                fl = std::max(fl, (est_target_bpw >= 4.0) ? 6.5 : 5.0);
+            }
+        }
+        // When --unpair-swiglu-hi is active (>= 4.0 bpw), never let either unpaired SwiGLU side drop below 4-bit.
+        if (unpair_hi_active &&
+            (paired_partner.count(idx) ||
+             ti.name.find("ffn_gate") != std::string::npos ||
+             ti.name.find("ffn_up") != std::string::npos)) {
+            fl = std::max(fl, 4.0);
         }
         // Never allow 2-bit when target bitrate is comfortably >= 3.7 bpw
-        if (est_target_bpw >= 3.7) return 3.0;
-        return 2.0;
+        if (est_target_bpw >= 3.7) fl = std::max(fl, 3.0);
+        return fl;
     };
 
     std::vector<MckpItem> items;
     std::unordered_set<size_t> visited_idx;
 
+    for (size_t i = 0; i < tensors.size(); ++i) {
+        if (is_fixed[i]) {
+            res.fixed_tensors.insert(tensors[i].name);
+        }
+    }
     for (size_t i = 0; i < tensors.size(); ++i) {
         if (is_fixed[i] || visited_idx.count(i)) continue;
 
@@ -604,20 +982,72 @@ AmpAllocResult amp_allocate_mixed_precision(
         item.tensor_indices.push_back(i);
         visited_idx.insert(i);
 
-        auto pit = paired_partner.find(i);
-        if (pit != paired_partner.end() && !is_fixed[pit->second] && !visited_idx.count(pit->second)) {
-            item.tensor_indices.push_back(pit->second);
-            visited_idx.insert(pit->second);
+        if (do_pair_swiglu) {
+            auto pit = paired_partner.find(i);
+            if (pit != paired_partner.end() && !is_fixed[pit->second] && !visited_idx.count(pit->second)) {
+                item.tensor_indices.push_back(pit->second);
+                visited_idx.insert(pit->second);
+            }
         }
 
         double floor_bpw = 2.0;
         for (size_t idx : item.tensor_indices) {
-            floor_bpw = std::max(floor_bpw, min_bpw_floor_for(tensors[idx]));
+            const double tf = min_bpw_floor_for(idx);
+            res.min_bpw_floors[tensors[idx].name] = tf;
+            floor_bpw = std::max(floor_bpw, tf);
         }
 
         std::vector<MckpChoice> raw_choices;
-        for (ggml_type req : base_ladder) {
-            if (amp_format_eff_bpw(req) + 1e-6 < floor_bpw) continue;
+        // Never upsample an already-quantized tensor (e.g. native NVFP4/MXFP4 at 4.5 bpw) to a wider format:
+        // cap candidate bpw at the source tensor's own precision and include native source pass-through!
+        double max_src_bpw = 32.0;
+        bool has_native_quant_src = false;
+        for (size_t idx : item.tensor_indices) {
+            const ggml_type st = tensors[idx].src_type;
+            if (ggml_is_quantized(st)) {
+                has_native_quant_src = true;
+                max_src_bpw = std::min(max_src_bpw, amp_format_eff_bpw(st));
+            }
+        }
+        const double eff_floor_bpw = has_native_quant_src ? std::min(floor_bpw, max_src_bpw) : floor_bpw;
+
+        // --always-on-ai8h: calibrated non-FFN linears (attn, ssm_out, qkv_gate, output) choose only between AI65NL and AI8H;
+        // bulk FFN (MoE routed experts AND dense ffn_{gate,up,down}) stays on the main MCKP ladder.
+        // --experts-ai8h: routed MoE expert items add AI8H (8.25 bpw) as a surplus top rung on their ladder.
+        bool item_always_on = opts.always_on_ai8h;
+        bool item_all_experts = true;
+        bool item_ai8h_compat = true;
+        for (size_t idx : item.tensor_indices) {
+            const auto & tt = tensors[idx];
+            const int64_t tM = std::max<int64_t>(1, tt.ne[1]), tE = std::max<int64_t>(1, tt.ne[2]);
+            const bool is_exp = (tE > 1 && tt.name.find("_exps") != std::string::npos);
+            const bool is_dense_ffn = !is_exp && is_bulk_dense_ffn_name(tt.name);
+            if (is_exp || is_dense_ffn || (tt.ne[0] % 128) != 0 || (tM % 16) != 0) item_always_on = false;
+            if (!is_exp) item_all_experts = false;
+            if (amp_format_eff_bpw(tt.src_type) <= 8.25 || (tt.ne[0] % 128) != 0 || (tM % 16) != 0) {
+                item_ai8h_compat = false;
+            }
+        }
+        static const std::vector<ggml_type> always_on_ladder = { GGML_TYPE_AI65NL, GGML_TYPE_AI8H };
+        std::vector<ggml_type> custom_ladder;
+        const bool is_single_output = (item.tensor_indices.size() == 1u) &&
+            ((tensors[item.tensor_indices[0]].role_flags & AMP_ROLE_OUTPUT) != 0u);
+        const std::vector<ggml_type> * ladder_ptr = item_always_on ? &always_on_ladder : &base_ladder;
+        if (opts.experts_ai8h && item_all_experts && item_ai8h_compat) {
+            custom_ladder = base_ladder;
+            custom_ladder.push_back(GGML_TYPE_AI8H);
+            ladder_ptr = &custom_ladder;
+        } else if (!item_always_on && is_single_output) {
+            custom_ladder = base_ladder;
+            custom_ladder.push_back(GGML_TYPE_AI8H);
+            ladder_ptr = &custom_ladder;
+        }
+        const std::vector<ggml_type> & ladder_used = *ladder_ptr;
+        const bool weight_experts = opts.always_on_ai8h && !opts.experts_ai8h && item_all_experts;
+        item.is_expert_item = item_all_experts;
+        for (ggml_type req : ladder_used) {
+            if (amp_format_eff_bpw(req) + 1e-6 < eff_floor_bpw) continue;
+            if (has_native_quant_src && amp_format_eff_bpw(req) > max_src_bpw + 1e-6) continue;
             MckpChoice ch;
             bool ok_ch = true;
             double bpw_num = 0.0, bpw_den = 0.0;
@@ -625,12 +1055,15 @@ AmpAllocResult amp_allocate_mixed_precision(
                 const auto & ti = tensors[idx];
                 const int64_t K = ti.ne[0], M = std::max<int64_t>(1, ti.ne[1]), E = std::max<int64_t>(1, ti.ne[2]);
                 ggml_type resolved = amp_resolve_compatible_type(req, K, M, E, ti.src_type);
+                if (ggml_is_quantized(ti.src_type) && amp_format_eff_bpw(resolved) > amp_format_eff_bpw(ti.src_type) + 1e-6) {
+                    resolved = ti.src_type;
+                }
                 const size_t nb = amp_exact_tensor_nbytes(resolved, K, M, E);
                 if (nb == 0) { ok_ch = false; break; }
                 const double b = amp_format_eff_bpw(resolved);
                 ch.types.push_back(resolved);
                 ch.bytes += align32((uint64_t) nb);
-                ch.kld   += tensor_sensitivity_at_bpw(ti, b);
+                ch.kld   += tensor_choice_kld(ti, resolved) * (weight_experts ? opts.expert_kld_weight : 1.0);
                 const double pcnt = (double) K * (double) M * (double) E;
                 bpw_num += b * pcnt;
                 bpw_den += pcnt;
@@ -638,6 +1071,32 @@ AmpAllocResult amp_allocate_mixed_precision(
             if (!ok_ch) continue;
             ch.bpw = (bpw_den > 0.0) ? (bpw_num / bpw_den) : amp_format_eff_bpw(req);
             raw_choices.push_back(std::move(ch));
+        }
+
+        // For already-quantized sources (e.g. native NVFP4/MXFP4/Q8_0), always include exact pass-through as top choice!
+        if (has_native_quant_src) {
+            MckpChoice ch;
+            bool ok_ch = true;
+            double bpw_num = 0.0, bpw_den = 0.0;
+            for (size_t idx : item.tensor_indices) {
+                const auto & ti = tensors[idx];
+                const int64_t K = ti.ne[0], M = std::max<int64_t>(1, ti.ne[1]), E = std::max<int64_t>(1, ti.ne[2]);
+                const size_t nb = amp_exact_tensor_nbytes(ti.src_type, K, M, E);
+                if (nb == 0) { ok_ch = false; break; }
+                const double b = amp_format_eff_bpw(ti.src_type);
+                ch.types.push_back(ti.src_type);
+                ch.bytes += align32((uint64_t) nb);
+                const bool zero_err_fp4 = opts.mckp_allow_passthrough_fp4 &&
+                    (ti.src_type == GGML_TYPE_NVFP4 || ti.src_type == GGML_TYPE_MXFP4);
+                ch.kld   += zero_err_fp4 ? 0.0 : (tensor_sensitivity_at_bpw(ti, b) * 0.85); // Zero error vs native FP4 teacher or slight bonus for zero re-quantization loss
+                const double pcnt = (double) K * (double) M * (double) E;
+                bpw_num += b * pcnt;
+                bpw_den += pcnt;
+            }
+            if (ok_ch) {
+                ch.bpw = (bpw_den > 0.0) ? (bpw_num / bpw_den) : max_src_bpw;
+                raw_choices.push_back(std::move(ch));
+            }
         }
 
         // Safety net: if floor excluded everything (e.g. non-aligned head), allow Q6_K / Q8_0 / KEEP.
@@ -680,6 +1139,63 @@ AmpAllocResult amp_allocate_mixed_precision(
         items.push_back(std::move(item));
     }
 
+    // Surplus-only --experts-ai8h guardrail:
+    // Never downgrade calibrated tensors below AI65NL (6.625 bpw Hessian LDLQ) to fund AI8H
+    // upgrades on other MoE experts. Only activates when at least one expert item actually offers an
+    // AI8H upgrade; if budget < all-AI65NL, cap experts at AI65NL (strip AI8H); if budget >= all-AI65NL,
+    // floor every item at its AI65NL rung and spend only genuine surplus on AI8H.
+    if (opts.experts_ai8h && !items.empty()) {
+        bool any_expert_ai8h_choice = false;
+        for (const auto & it : items) {
+            if (!it.is_expert_item || it.choices.size() <= 1) continue;
+            for (const auto & ch : it.choices) {
+                for (ggml_type dt : ch.types) {
+                    if (dt == GGML_TYPE_AI8H) { any_expert_ai8h_choice = true; break; }
+                }
+                if (any_expert_ai8h_choice) break;
+            }
+            if (any_expert_ai8h_choice) break;
+        }
+        if (any_expert_ai8h_choice) {
+            std::vector<size_t> c65_idx(items.size(), 0);
+            uint64_t tier65_bytes = 0;
+            for (size_t i = 0; i < items.size(); ++i) {
+                const auto & chs = items[i].choices;
+                size_t best_j = 0;
+                for (size_t j = 0; j < chs.size(); ++j) {
+                    if (chs[j].bpw <= bpw_ai65nl + 1e-6) {
+                        best_j = j;
+                    }
+                }
+                c65_idx[i] = best_j;
+                tier65_bytes += chs[best_j].bytes;
+            }
+            if (alloc_budget < tier65_bytes) {
+                for (auto & it : items) {
+                    if (!it.is_expert_item || it.choices.size() <= 1) continue;
+                    std::vector<MckpChoice> filtered;
+                    filtered.reserve(it.choices.size());
+                    for (auto & ch : it.choices) {
+                        bool has_ai8h = false;
+                        for (ggml_type dt : ch.types) {
+                            if (dt == GGML_TYPE_AI8H) { has_ai8h = true; break; }
+                        }
+                        if (!has_ai8h) filtered.push_back(std::move(ch));
+                    }
+                    if (!filtered.empty()) {
+                        it.choices = std::move(filtered);
+                    }
+                }
+            } else {
+                for (size_t i = 0; i < items.size(); ++i) {
+                    if (c65_idx[i] > 0) {
+                        items[i].choices.erase(items[i].choices.begin(), items[i].choices.begin() + (ptrdiff_t) c65_idx[i]);
+                    }
+                }
+            }
+        }
+    }
+
     // Compute min and max feasible bytes across all MCKP items.
     uint64_t min_bytes = 0, max_bytes = 0;
     for (const auto & it : items) {
@@ -690,8 +1206,9 @@ AmpAllocResult amp_allocate_mixed_precision(
     // Major #6: If an explicit VRAM/byte budget is strictly below the minimum guarded size, abort with exact MiB shortfall!
     if (explicit_byte_budget && alloc_budget < min_bytes) {
         const uint64_t shortfall = min_bytes - alloc_budget;
+        const uint64_t hdr_headroom = 16ULL * 1024ULL * 1024ULL;
         res.error_msg = "infeasible --target-vram / byte budget: minimum guarded quantization requires " +
-                        fmt_mib(fixed_bytes + min_bytes) + " > budget " + fmt_mib(total_budget) +
+                        fmt_mib(fixed_bytes + min_bytes + hdr_headroom) + " > budget " + fmt_mib(total_budget) +
                         " (shortfall " + fmt_mib(shortfall) + "; reduce --ctx or increase --target-vram)";
         return res;
     }
@@ -791,13 +1308,15 @@ AmpAllocResult amp_allocate_mixed_precision(
         }
     }
 
-    res.ok            = true;
-    res.fixed_bytes   = fixed_bytes;
-    res.alloc_bytes   = alloc_used;
-    res.total_bytes   = fixed_bytes + alloc_used;
-    res.budget_bytes  = total_budget;
-    res.effective_bpw = (alloc_param_count > 0.0) ? (8.0 * (double) alloc_used / alloc_param_count) : 0.0;
-    res.est_total_kld = est_kld;
+    res.ok                = true;
+    res.fixed_bytes       = fixed_bytes;
+    res.alloc_bytes       = alloc_used;
+    res.total_bytes       = fixed_bytes + alloc_used;
+    res.budget_bytes      = total_budget;
+    res.alloc_param_count = alloc_param_count;
+    res.explicit_budget   = explicit_byte_budget;
+    res.effective_bpw     = (alloc_param_count > 0.0) ? (8.0 * (double) alloc_used / alloc_param_count) : 0.0;
+    res.est_total_kld     = est_kld;
     return res;
 }
 

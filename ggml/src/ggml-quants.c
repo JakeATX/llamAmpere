@@ -6312,6 +6312,9 @@ bool ggml_aif175_quantize_slab(const float * x, int64_t K, void * data, size_t n
 }
 
 size_t ggml_ai4_slab_nbytes(enum ggml_type type, int64_t K) {
+    if (type == GGML_TYPE_AI8H) {
+        return ggml_ai8h_slab_nbytes(K);
+    }
     if (type == GGML_TYPE_AI65NL) {
         return K > 0 && K % AI65NL_SPAN == 0 && (uint64_t) (K / AI65NL_SPAN) <= SIZE_MAX / AI65NL_UNIT_BYTES ?
             ai65nl_slab_bytes(K) : 0;
@@ -6353,6 +6356,9 @@ bool ggml_ai4_dequantize_slab(enum ggml_type type, const void * data, int64_t K,
     const size_t sb = ggml_ai4_slab_nbytes(type, K);
     if (sb == 0 || data == NULL || y == NULL || g < 0) {
         return false;
+    }
+    if (type == GGML_TYPE_AI8H) {
+        return ggml_ai8h_dequantize_slab(data, K, g, y);
     }
     if (type == GGML_TYPE_AI65NL) {
         if ((uint64_t) g > (SIZE_MAX - sb) / sb || (uint64_t) K > SIZE_MAX / (AI65NL_SLAB_ROWS * sizeof(float))) {

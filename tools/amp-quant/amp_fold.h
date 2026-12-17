@@ -11,6 +11,8 @@
 
 namespace amp {
 
+class AmpYaqaReader;
+
 struct AmpFoldPlan {
     // Modified 1D norm weights in FP32 (written directly into the output GGUF in source dtype).
     std::unordered_map<std::string, std::vector<float>> norm_overrides_f32;
@@ -59,7 +61,8 @@ bool amp_compute_fold_plan(
         const std::unordered_map<std::string, ggml_type> & target_types,
         const AmpFoldOptions & opts,
         AmpFoldPlan & out,
-        std::string * err = nullptr);
+        std::string * err = nullptr,
+        const AmpYaqaReader * yaqa_reader_opt = nullptr);
 
 // Apply on-the-fly fold transforms to a single [M, K] slice W (and optional H_full [K*K] / h_diag [K]).
 void amp_apply_fold_to_slice(

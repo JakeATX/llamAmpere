@@ -12,6 +12,9 @@ set(AMP_QUANT_CORE_SRCS
     amp_cal_engine.cpp
     amp_fold.cpp
     amp_mckp_alloc.cpp
+    amp_yaqa.cpp
+    amp_kl_polish.cpp
+    amp_tui.cpp
     ${PROJECT_SOURCE_DIR}/tools/ai4-v3-encode/ai4_v3_encode_cpu.cpp
 )
 
@@ -20,6 +23,7 @@ if (GGML_CUDA)
     find_package(CUDAToolkit REQUIRED)
     list(APPEND AMP_QUANT_CORE_SRCS
         amp_cal_cuda.cu
+        amp_yaqa_cuda.cu
         ${PROJECT_SOURCE_DIR}/tools/ai4-v3-encode/ai4_v3_encode.cu
     )
 endif()
@@ -28,6 +32,7 @@ add_library(amp-quant-core STATIC ${AMP_QUANT_CORE_SRCS})
 target_include_directories(amp-quant-core PUBLIC
     ${CMAKE_CURRENT_SOURCE_DIR}
     ${PROJECT_SOURCE_DIR}/tools/ai4-v3-encode
+    ${PROJECT_SOURCE_DIR}/tools/perplexity
     ${PROJECT_SOURCE_DIR}/ggml/include
     ${PROJECT_SOURCE_DIR}/ggml/src
     ${PROJECT_SOURCE_DIR}/include
@@ -35,6 +40,10 @@ target_include_directories(amp-quant-core PUBLIC
 )
 target_link_libraries(amp-quant-core PUBLIC llama-common llama ggml ggml-base Threads::Threads)
 target_compile_features(amp-quant-core PUBLIC cxx_std_17)
+find_package(OpenMP)
+if (OpenMP_CXX_FOUND)
+    target_link_libraries(amp-quant-core PUBLIC OpenMP::OpenMP_CXX)
+endif()
 
 if (GGML_CUDA)
     target_link_libraries(amp-quant-core PUBLIC CUDA::cudart CUDA::cublas)
