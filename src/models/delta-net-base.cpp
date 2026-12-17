@@ -1274,7 +1274,22 @@ ggml_tensor * llm_build_delta_net_base::build_recurrent_attn_upd(
         int64_t              n_upd) {
     GGML_ASSERT(n_upd >= 1);
     GGML_ASSERT(inp->tree_parent == nullptr && "delta-product layers have no tree recurrence");
-    GGML_ASSERT(!cparams.gdn_replay && "delta-product layers keep per-token snapshots, not an ingredient ring");
+    // a requested --gdn-replay is cleared for this arch at context init (llama-context.cpp) and the memory vetoes it
+    // (n_embd_s_ingredient() == 0), so the snapshot layout below is the only one that can be allocated
+
+    // LLAMA_M5_GDN_PLAIN=1: always the unfused chunking / autoregressive builders (test of the layout the fused op hides)
+    const char * plain_env = getenv("LLAMA_M5_GDN_PLAIN"); // read per graph build, the test toggles it
+    const bool plain_only = plain_env && plain_env[0] && strcmp(plain_env, "0") != 0;
+    auto delta = [&](ggml_tensor * q_, ggml_tensor * k_, ggml_tensor * v_, ggml_tensor * g_, ggml_tensor * b_, ggml_tensor * s_) {
+        if (!plain_only) {
+            return build_delta_net(q_, k_, v_, g_, b_, s_, il);
+        }
+        return q_->ne[2] == 1 ? build_delta_net_autoregressive(q_, k_, v_, g_, b_, s_, il)
+                              : build_delta_net_chunking(q_, k_, v_, g_, b_, s_, il);
+    };
+    // the chunking builder returns a permuted view of chunk-padded storage: only a contiguous tensor has the real
+    // (S_v, H_v, steps, n_seqs) sequence stride that the callers index with
+    auto contiguous = [&](ggml_tensor * x) { return ggml_is_contiguous(x) ? x : ggml_cont(ctx0, x); };
 
     const auto   kv_head    = inp->head_eff(); // [HYDRA]
     const int64_t S_v          = s->ne[0];
@@ -1287,14 +1302,14 @@ ggml_tensor * llm_build_delta_net_base::build_recurrent_attn_upd(
     GGML_ASSERT(D == S_v * S_v * H_v);
 
     if (cparams.n_rs_seq == 0) {
-        auto attn_out = build_delta_net(q, k, v, g, b, s, il);
+        auto attn_out = delta(q, k, v, g, b, s);
         cb(attn_out.first,  "attn_output", il);
         cb(attn_out.second, "new_state", il);
         ggml_build_forward_expand(gf,
-                ggml_cpy(ctx0, attn_out.second,
+                ggml_cpy(ctx0, contiguous(attn_out.second),
                     ggml_view_2d(ctx0, ssm_states_all, D, n_seqs, ssm_states_all->nb[1],
                         kv_head * ggml_row_size(ssm_states_all->type, D))));
-        return attn_out.first;
+        return contiguous(attn_out.first);
     }
 
     const int64_t K         = (int64_t) cparams.n_rs_seq + 1;
@@ -1314,10 +1329,10 @@ ggml_tensor * llm_build_delta_net_base::build_recurrent_attn_upd(
     int64_t t0 = 0;
     for (int64_t i = 0; i < n_written; ++i) {
         const int64_t nt = i == 0 ? n_seq_tokens - n_written + 1 : 1;
-        auto res_p = build_delta_net(piece(q, t0, nt), piece(k, t0, nt), piece(v, t0, nt),
-                piece(g, t0, nt), piece(b, t0, nt), state, il);
-        outs.push_back(res_p.first);
-        state = ggml_is_contiguous(res_p.second) ? res_p.second : ggml_cont(ctx0, res_p.second);
+        auto res_p = delta(piece(q, t0, nt), piece(k, t0, nt), piece(v, t0, nt),
+                piece(g, t0, nt), piece(b, t0, nt), state);
+        outs.push_back(contiguous(res_p.first));
+        state = contiguous(res_p.second);
         states.push_back(state);
         t0 += nt;
     }

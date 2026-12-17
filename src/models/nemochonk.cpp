@@ -399,15 +399,27 @@ ggml_tensor * llm_build_nemochonk_base::build_dsa(
         score = ggml_lightning_indexer(ctx0, iq, ik, iw, mask_f16);
         res->add_fused_node({LLM_FUSED_OP_LIGHTNING_INDEXER, score, il});
     } else {
-        auto * q_p = ggml_permute(ctx0, iq, 0, 2, 1, 3); // [d, n_tok_s, h, n_stream]
+        // plain-op scorer (Flash: 8 heads). The h x tokens x cells intermediate is 16 GiB for 2048 tokens over 262144 cells
+        // and its element count overflows the int of the CUDA unary kernels, so it is built per tile of query tokens
+        // (at most 2^28 elements, 1 GiB, per intermediate) and the tiles are concatenated along the token axis
+        const int64_t n_kv_i = ik->ne[2];
+        const int64_t lim    = int64_t(1) << 28;
+        const int64_t tile   = std::max<int64_t>(1, std::min<int64_t>(n_tok_s, lim/std::max<int64_t>(1, h*n_kv_i*n_stream)));
         auto * k_p = ggml_permute(ctx0, ik, 0, 2, 1, 3); // [d, n_kv, 1, n_stream]
-        auto * kq  = ggml_mul_mat(ctx0, k_p, q_p);       // [n_kv, n_tok_s, h, n_stream]
-        kq = ggml_cont(ctx0, ggml_permute(ctx0, kq, 2, 1, 0, 3)); // [h, n_tok_s, n_kv, n_stream]
-        score = ggml_relu(ctx0, kq);
-        score = ggml_mul(ctx0, score, ggml_reshape_4d(ctx0, iw, h, n_tok_s, 1, n_stream));
-        score = ggml_sum_rows(ctx0, score);                                    // [1, n_tok_s, n_kv, n_stream]
-        score = ggml_cont(ctx0, ggml_permute(ctx0, score, 2, 1, 0, 3));        // [n_kv, n_tok_s, 1, n_stream]
-        score = ggml_add(ctx0, score, mask);
+        for (int64_t t0 = 0; t0 < n_tok_s; t0 += tile) {
+            const int64_t tt = std::min<int64_t>(tile, n_tok_s - t0);
+            auto * iq_t = ggml_view_4d(ctx0, iq, d, h, tt, n_stream, iq->nb[1], iq->nb[2], iq->nb[3], t0*iq->nb[2]);
+            auto * iw_t = ggml_view_4d(ctx0, iw, h, tt, 1, n_stream, iw->nb[1], iw->nb[2], iw->nb[3], t0*iw->nb[1]);
+            auto * mk_t = ggml_view_4d(ctx0, mask, n_kv_i, tt, 1, n_stream, mask->nb[1], mask->nb[2], mask->nb[3], t0*mask->nb[1]);
+            auto * q_p  = ggml_permute(ctx0, iq_t, 0, 2, 1, 3);                       // [d, tt, h, n_stream]
+            auto * kq   = ggml_mul_mat(ctx0, k_p, q_p);                               // [n_kv, tt, h, n_stream]
+            kq = ggml_cont(ctx0, ggml_permute(ctx0, kq, 2, 1, 0, 3));                  // [h, tt, n_kv, n_stream]
+            auto * sc = ggml_mul(ctx0, ggml_relu(ctx0, kq), iw_t);                     // iw broadcasts over the cells
+            sc = ggml_sum_rows(ctx0, sc);                                              // [1, tt, n_kv, n_stream]
+            sc = ggml_cont(ctx0, ggml_permute(ctx0, sc, 2, 1, 0, 3));                  // [n_kv, tt, 1, n_stream]
+            sc = ggml_add(ctx0, sc, mk_t);
+            score = score ? ggml_concat(ctx0, score, sc, 1) : sc;
+        }
     }
     cb(score, "indexer_score", il);
 
@@ -510,7 +522,9 @@ ggml_tensor * llm_build_nemochonk_base::build_gdp(llm_graph_input_rs * inp, ggml
                 ggml_reshape_4d(ctx0, value, d, h, t*r, s),
                 ggml_reshape_4d(ctx0, g,     1, h, t*r, s),
                 ggml_reshape_4d(ctx0, beta,  1, h, t*r, s), state, il, r);
-        // the last update of every token, first 64 value columns
+        // the last update of every token, first 64 value columns. out is contiguous (S_v, H, steps, n_seqs) here
+        // (build_recurrent_attn_upd guarantees it), so r*nb[2] is the true stride between tokens across sequences too
+        GGML_ASSERT(ggml_is_contiguous(out));
         out = ggml_view_3d(ctx0, out, v, h, n_tokens, out->nb[1], r*out->nb[2], (r - 1)*out->nb[2]);
         out = ggml_cont_2d(ctx0, out, v*h, n_tokens);
     }

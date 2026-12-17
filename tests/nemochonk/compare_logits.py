@@ -11,7 +11,7 @@ Three steps, so the reference side can run wherever the 63 GB checkpoint and tor
                 it OFF, so the cost of our unquantized activations is measured (deviation 4 in the handoff).
   3. ours    : python3 compare_logits.py ours PROMPTS.json URL OUT.json      llama-server /completion, n_probs=20, temp 0
      compare : python3 compare_logits.py compare REF.json OURS.json         top-1 agreement, top-20 overlap, max |dlogprob|
-Pass bars (proposal, not measured): short prompts top-1 agree on all, max |dlogprob| on shared top-20 <= 0.05 (bf16 vs bf16 + MXFP4
+Pass bars (proposal, not measured): short prompts top-1 agree on all, max |dlogprob| on shared top-20 <= 0.05 and at least 15 of the 20 shared (bf16 vs bf16 + MXFP4
 expert path); past 2,048 tokens the same with <= 0.10 (selection ties differ). Anything worse: build the 128-token case first.
 """
 import json
@@ -59,21 +59,27 @@ def ours(prompts, url, out):
     print("wrote", out)
 
 
-def compare(ref_path, our_path):
+def compare(ref_path, our_path, min_overlap=15):
+    import math
     ref, our = json.load(open(ref_path)), json.load(open(our_path))
+    if not ref:
+        print("FAIL: empty reference"); return 1
+    if set(ref) != set(our):
+        print("FAIL: prompt sets differ; missing from ours:", sorted(set(ref) - set(our)), "extra:", sorted(set(our) - set(ref)))
+        return 1
     ok = True
     print(f"{'prompt':14s} top1  overlap  max|dlogp|")
     for k in sorted(ref):
-        if k not in our:
-            continue
         ri, rl, oi, ol = ref[k]["ids"], ref[k]["logprobs"], our[k]["ids"], our[k]["logprobs"]
+        if not (len(ri) == len(rl) > 0 and len(oi) == len(ol) > 0 and all(math.isfinite(x) and x <= 1e-6 for x in rl + ol)):
+            print(f"{k:14s} FAIL (malformed or non-finite log-probs)"); ok = False; continue
         shared = set(ri) & set(oi)
         d = max((abs(rl[ri.index(t)] - ol[oi.index(t)]) for t in shared), default=float("inf"))
         bar = 0.05 if k.startswith("short") else 0.10
-        good = ri[0] == oi[0] and d <= bar
+        good = ri[0] == oi[0] and len(shared) >= min(min_overlap, len(ri), len(oi)) and d <= bar
         ok &= good
-        print(f"{k:14s} {'yes' if ri[0] == oi[0] else 'NO ':4s}  {len(shared):2d}/20   {d:8.4f}  {'ok' if good else 'FAIL'}")
-    print("ALL PASS" if ok else "FAIL")
+        print(f"{k:14s} {'yes' if ri[0] == oi[0] else 'NO ':4s}  {len(shared):2d}/{len(ri)}   {d:8.4f}  {'ok' if good else 'FAIL'}")
+    print(f"compared {len(ref)} prompts: " + ("ALL PASS" if ok else "FAIL"))
     return 0 if ok else 1
 
 

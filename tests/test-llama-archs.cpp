@@ -1872,6 +1872,72 @@ static int test_kv_shift(const std::string & arch_filter, const size_t seed, con
     return n_failed == 0 ? 0 : 1;
 }
 
+// [M5-PORT] NemoChonk with two sequences: one joint batch against each sequence decoded alone. The graph indexes the
+// per-sequence outputs of the linear-attention layers by the real sequence stride, which only a ubatch of several
+// sequences (and, with LLAMA_M5_GDN_PLAIN=1, the unfused chunking builder) can get wrong. Also runs with a tiny top-k so
+// that the sparse branch (indexer, mask, selection) is executed instead of the dense one.
+static int test_nemochonk_multiseq(const size_t seed, const float stdev) {
+    const llm_arch arch = LLM_ARCH_NEMOCHONK;
+    int n_fail = 0;
+    for (const uint32_t top_k : { 131072u, 8u }) {
+        for (const char * plain : { "0", "1" }) {
+#ifdef _WIN32
+            _putenv_s("LLAMA_M5_GDN_PLAIN", plain);
+#else
+            setenv("LLAMA_M5_GDN_PLAIN", plain, 1);
+#endif
+            gguf_context_ptr gguf_ctx = get_gguf_ctx(arch, true);
+            gguf_set_val_u32(gguf_ctx.get(), llama_arch_kv_name(arch, LLM_KV_ATTENTION_INDEXER_TOP_K).c_str(), top_k);
+            llama_model_ptr model = get_model(gguf_ctx.get(), nullptr, seed, stdev, {});
+            llama_context_params cp = llama_context_default_params();
+            cp.n_ctx = 0; cp.n_threads = 4; cp.n_threads_batch = 4; cp.n_seq_max = 2; cp.n_ubatch = 64;
+            llama_context_ptr lctx(llama_init_from_model(model.get(), cp));
+            if (!lctx) {
+                throw std::runtime_error("failed to create llama context");
+            }
+            const uint32_t n_vocab = llama_vocab_n_tokens(llama_model_get_vocab(model.get()));
+            const uint32_t n = 12;
+            std::vector<llama_token> tok[2];
+            for (uint32_t i = 0; i < n; i++) {
+                tok[0].push_back((llama_token) ((7*i + 3) % n_vocab));
+                tok[1].push_back((llama_token) ((11*i + 5) % n_vocab));
+            }
+            auto run = [&](const std::vector<int> & seqs) {
+                llama_memory_clear(llama_get_memory(lctx.get()), true);
+                common_batch batch(lctx.get());
+                for (int sq : seqs) {
+                    for (uint32_t i = 0; i < n; i++) {
+                        batch.add(tok[sq][i], i, sq, true);
+                    }
+                }
+                if (llama_process(lctx.get(), LLAMA_PROCESS_TYPE_DECODE, batch.get())) {
+                    throw std::runtime_error("failed to decode batch");
+                }
+                std::vector<float> out;
+                for (uint32_t i = 0; i < n*seqs.size(); i++) {
+                    const float * l = llama_get_logits_ith(lctx.get(), i);
+                    out.insert(out.end(), l, l + n_vocab);
+                }
+                return out;
+            };
+            const std::vector<float> joint = run({0, 1});
+            std::vector<float> alone = run({0});
+            const std::vector<float> alone1 = run({1});
+            alone.insert(alone.end(), alone1.begin(), alone1.end());
+            const double e = nmse(alone, joint);
+            const bool ok = e <= 1e-4;
+            printf("nemochonk two sequences, top-k %u, plain gdn %s: nmse %.2e %s\n", top_k, plain, e, ok ? "OK" : "FAIL");
+            n_fail += !ok;
+        }
+    }
+#ifdef _WIN32
+    _putenv_s("LLAMA_M5_GDN_PLAIN", "0");
+#else
+    unsetenv("LLAMA_M5_GDN_PLAIN");
+#endif
+    return n_fail;
+}
+
 int main(int argc, char ** argv) {
     // init the logger at max verbosity. filter with a custom callback respecting the user-configure verbosity
     common_log_set_verbosity_thold(LOG_LEVEL_DEBUG);
@@ -1976,7 +2042,11 @@ int main(int argc, char ** argv) {
         if (kv_shift) {
             return test_kv_shift(arch_filter, seed, stdev, verbosity);
         }
-        return test_backends(arch_filter, seed, stdev, verbosity, target_backend);
+        int rc = test_backends(arch_filter, seed, stdev, verbosity, target_backend);
+        if (arch_matches(arch_filter, LLM_ARCH_NEMOCHONK) && !arch_filter.empty()) {
+            rc |= test_nemochonk_multiseq(seed, stdev) != 0;
+        }
+        return rc;
     } catch (const std::exception & err) {
         fprintf(stderr, "encountered runtime error: %s\n", err.what());
         return -1;

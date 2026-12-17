@@ -324,12 +324,11 @@ llama_memory_hybrid_idx::llama_memory_hybrid_idx(
         // NemoChonk: the model's indexer keys are FP8 (dsa.fp8_indexer), Jake 12-17: 8-bit indexer keys on every target.
         // Q8_0 has a GET_ROWS kernel and a lightning-indexer scorer on CUDA and CPU, and is not a rotating type, so it
         // also fits beside an SJ-KVaRN attention cache. LLAMA_NC_IDX_TYPE=f16 restores 16-bit keys.
-        if (model.arch == LLM_ARCH_NEMOCHONK && model.hparams.indexer_head_size % ggml_blck_size(GGML_TYPE_Q8_0) == 0) {
+        if (model.arch == LLM_ARCH_NEMOCHONK) {
             const char * e = std::getenv("LLAMA_NC_IDX_TYPE");
-            if (e == nullptr || std::strcmp(e, "f16") != 0) {
-                type_k_idx = GGML_TYPE_Q8_0;
-                type_v_idx = GGML_TYPE_Q8_0;
-            }
+            const bool want_f16 = e != nullptr && std::strcmp(e, "f16") == 0;
+            const bool q8_ok    = model.hparams.indexer_head_size % ggml_blck_size(GGML_TYPE_Q8_0) == 0;
+            type_k_idx = type_v_idx = (want_f16 || !q8_ok) ? GGML_TYPE_F16 : GGML_TYPE_Q8_0;
         }
         const bool      unified_idx = unified && !sj_kvarn.enabled();
 

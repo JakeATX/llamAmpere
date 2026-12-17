@@ -131,8 +131,8 @@ def check_converter():
     try:
         import torch
     except ImportError:
-        print("torch not installed: converter-vs-reference half skipped")
-        return
+        print("torch not installed: the PRODUCTION CONVERTER WAS NOT TESTED (numpy references only)")
+        return False
     sys.path.insert(0, str(REPO))
     sys.path.insert(0, str(REPO / "gguf-py"))
     from conversion.nemochonk import NemoChonkModel
@@ -152,11 +152,15 @@ def check_converter():
     out = ModelBase.repack_mxfp4_blocks(torch.from_numpy(packed), torch.from_numpy(scale8))
     assert np.array_equal(out, repack_ref(packed, scale8))
     print("converter vs reference: ok")
+    return True
 
 
 if __name__ == "__main__":
     check_fp8_grid()
     check_reorder()
     check_mxfp4()
-    check_converter()
-    print("ALL PASS")
+    converter_checked = check_converter()
+    if not converter_checked and "--allow-no-torch" not in sys.argv:
+        print("FAIL: converter not validated (needs torch; --allow-no-torch accepts the numpy half only)")
+        sys.exit(1)
+    print("numpy references pass; converter " + ("validated" if converter_checked else "NOT validated"))
