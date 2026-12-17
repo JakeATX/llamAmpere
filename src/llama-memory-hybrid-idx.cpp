@@ -319,8 +319,18 @@ llama_memory_hybrid_idx::llama_memory_hybrid_idx(
         // streams, since cell j is the same token in both.
         const bool rotating_k = type_k == GGML_TYPE_TURBO2_0 || type_k == GGML_TYPE_TURBO3_0 || type_k == GGML_TYPE_TURBO4_0 ||
                                 type_k == GGML_TYPE_TQ5_0    || type_k == GGML_TYPE_TQ6_0;
-        const ggml_type type_k_idx = sj_kvarn.enabled() || rotating_k ? GGML_TYPE_F16 : type_k;
-        const ggml_type type_v_idx = sj_kvarn.enabled() || rotating_k ? GGML_TYPE_F16 : type_v; // no V rows are cached
+        ggml_type type_k_idx = sj_kvarn.enabled() || rotating_k ? GGML_TYPE_F16 : type_k;
+        ggml_type type_v_idx = sj_kvarn.enabled() || rotating_k ? GGML_TYPE_F16 : type_v; // no V rows are cached
+        // NemoChonk: the model's indexer keys are FP8 (dsa.fp8_indexer), Jake 12-17: 8-bit indexer keys on every target.
+        // Q8_0 has a GET_ROWS kernel and a lightning-indexer scorer on CUDA and CPU, and is not a rotating type, so it
+        // also fits beside an SJ-KVaRN attention cache. LLAMA_NC_IDX_TYPE=f16 restores 16-bit keys.
+        if (model.arch == LLM_ARCH_NEMOCHONK && model.hparams.indexer_head_size % ggml_blck_size(GGML_TYPE_Q8_0) == 0) {
+            const char * e = std::getenv("LLAMA_NC_IDX_TYPE");
+            if (e == nullptr || std::strcmp(e, "f16") != 0) {
+                type_k_idx = GGML_TYPE_Q8_0;
+                type_v_idx = GGML_TYPE_Q8_0;
+            }
+        }
         const bool      unified_idx = unified && !sj_kvarn.enabled();
 
         LLAMA_LOG_INFO("%s: creating indexer KV cache, size = %u cells, type = %s\n", __func__, kv_size, ggml_type_name(type_k_idx));

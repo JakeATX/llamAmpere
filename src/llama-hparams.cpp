@@ -275,6 +275,12 @@ uint32_t llama_hparams::n_embd_r(uint32_t il) const {
         return 3 * (ssm_d_conv > 0 ? ssm_d_conv - 1 : 3) * d_inner;
     }
 
+    if (ssm_householder_count != 0) {
+        // NemoChonk: one conv over q (d), r keys (r*d) and r values (r*v), d = key dim * heads
+        const uint32_t q = ssm_n_group * ssm_d_state;
+        return (ssm_d_conv - 1) * (q + ssm_householder_count * (q + ssm_d_inner));
+    }
+
     // TODO: maybe support other convolution strides than 1
     // NOTE: since the first column of the conv_state is shifted out each time, it's not actually needed
     // Corresponds to Mamba's conv_states size
@@ -315,6 +321,13 @@ uint32_t llama_hparams::n_embd_s(uint32_t il) const {
         return d * d * mix_ssm_v_heads[il];
     }
 
+    if (ssm_householder_count != 0) {
+        // NemoChonk: the padded plain-op path keeps a square key-size state per head (the 64-wide values sit in the first
+        // 64 columns, the rest stay 0); the fused op (LLAMA_M5_GDP_FUSED=1, chosen at load) keeps the true 128 x 64. The two
+        // row sizes differ, so a saved state of one form is refused by the other (llama_memory_recurrent::state_read).
+        return ssm_d_state * (ssm_gdp_fused ? ssm_d_inner / ssm_n_group : ssm_d_state) * ssm_n_group;
+    }
+
     // corresponds to Mamba's ssm_states size
     return ssm_d_state * ssm_d_inner_l(il);
 }
@@ -333,6 +346,12 @@ uint32_t llama_hparams::n_embd_s_ingredient(uint32_t il) const {
     // branches, but returns 0 for wkv (RWKV's recurrence is not a delta-net rank-1 update, so
     // ingredient-replay doesn't apply).
     if (wkv_head_size != 0) {
+        return 0;
+    }
+
+    // [M5-PORT] a token of a delta-product layer is several chained updates; the ingredient ring is per update, so
+    // replay is not available and the arch keeps K per-token snapshots
+    if (ssm_householder_count != 0) {
         return 0;
     }
 

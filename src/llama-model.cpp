@@ -388,6 +388,8 @@ static llama_model * llama_model_mapping(llm_arch arch, const llama_model_params
             return new llama_model_vllm_decision2(params);
         case LLM_ARCH_CLOVER_MOE:
             return new llama_model_clover_moe(params);
+        case LLM_ARCH_NEMOCHONK:
+            return new llama_model_nemochonk(params);
         case LLM_ARCH_QWEN4EXP:
             return new llama_model_qwen4exp(params);
         case LLM_ARCH_MISTRAL3:
@@ -2622,8 +2624,15 @@ void llama_model::init_moe_bucket_splits(bool no_alloc) {
         const bool has_split_gu  = layer.ffn_gate_exps_hot && layer.ffn_up_exps_hot &&
                                    layer.ffn_gate_exps_cold && layer.ffn_up_exps_cold;
         const bool has_merged_gu = layer.ffn_gate_up_exps_hot && layer.ffn_gate_up_exps_cold;
-        if (!has_split_gu && !has_merged_gu) {
+        // [M5-PORT] ungated experts (NemoChonk: up, clamped squared ReLU, down) keep only the up projection per bucket
+        const bool has_up_only   = !layer.ffn_gate_exps_hot && !layer.ffn_gate_exps_cold &&
+                                   !layer.ffn_gate_up_exps_hot && !layer.ffn_gate_up_exps_cold &&
+                                   layer.ffn_up_exps_hot && layer.ffn_up_exps_cold;
+        if (!has_split_gu && !has_merged_gu && !has_up_only) {
             throw std::runtime_error(format("moe-bucket: layer %zu: incomplete hot/cold gate/up expert tensors", il));
+        }
+        if (has_up_only && (layer.ffn_up_exps_hot->ne[2] != n_hot || layer.ffn_up_exps_cold->ne[2] != n_cold)) {
+            throw std::runtime_error(format("moe-bucket: layer %zu: hot/cold up expert counts mismatch down", il));
         }
         if (has_split_gu && (layer.ffn_gate_exps_hot->ne[2] != n_hot || layer.ffn_up_exps_hot->ne[2] != n_hot ||
                              layer.ffn_gate_exps_cold->ne[2] != n_cold || layer.ffn_up_exps_cold->ne[2] != n_cold)) {
@@ -6152,7 +6161,7 @@ llama_memory_i * llama_model::create_memory(const llama_memory_params & params, 
                     // only the sparse-attention architectures use llama_memory_hybrid_idx
                     // a null filter_idx means the GGUF has no indexer tensors
                     llama_memory_hybrid::layer_filter_cb filter_idx  = nullptr;
-                    const bool needs_mem_idx = (arch == LLM_ARCH_QWEN4EXP || arch == LLM_ARCH_KIMI_K31);
+                    const bool needs_mem_idx = (arch == LLM_ARCH_QWEN4EXP || arch == LLM_ARCH_KIMI_K31 || arch == LLM_ARCH_NEMOCHONK);
                     if (arch == LLM_ARCH_KIMI_K31) {
                         // DSA layers keep a K-only MLA cache plus a per-token indexer key cache,
                         // the KDA layers stay recurrent
@@ -6176,13 +6185,25 @@ llama_memory_i * llama_model::create_memory(const llama_memory_params & params, 
                             return hparams.is_recr(il) && hparams.n_ff(il) == 0;
                         };
                     } else if (arch == LLM_ARCH_QWEN3NEXT || arch == LLM_ARCH_QWEN35 || arch == LLM_ARCH_QWEN35MOE || arch == LLM_ARCH_CLOVER_MOE || arch == LLM_ARCH_QWEN4EXP || arch == LLM_ARCH_MINIMAX_01 ||
-                               arch == LLM_ARCH_ZONOS3) {
+                               arch == LLM_ARCH_ZONOS3 || arch == LLM_ARCH_NEMOCHONK) {
                         filter_attn = [&](uint32_t il) {
                             return il < hparams.n_layer() && !hparams.is_recr(il) && hparams.mixer_kind(il) != llama_hparams::MIX_REMOVED;
                         };
                         filter_recr = [&](uint32_t il) {
                             return il < hparams.n_layer() && hparams.is_recr(il) && hparams.mixer_kind(il) != llama_hparams::MIX_REMOVED;
                         };
+
+                        if (arch == LLM_ARCH_NEMOCHONK && hparams.indexer_head_size > 0) {
+                            // every sparse-attention layer has its own indexer and its own cache row per token
+                            filter_idx = filter_attn;
+                        }
+
+                        // the NemoChonk MTP draft context holds the MTP block alone: sparse attention with its own indexer
+                        if (arch == LLM_ARCH_NEMOCHONK && params.ctx_type == LLAMA_CONTEXT_TYPE_MTP) {
+                            filter_attn = [&](uint32_t il) { return il >= hparams.n_layer(); };
+                            filter_recr = [&](uint32_t)    { return false; };
+                            filter_idx  = hparams.indexer_head_size > 0 ? llama_memory_hybrid::layer_filter_cb(filter_attn) : nullptr;
+                        }
 
                         if (arch == LLM_ARCH_QWEN4EXP && hparams.indexer_head_size > 0) {
                             bool trunk_has_qsa = false;
@@ -6727,6 +6748,7 @@ llama_rope_type llama_model_rope_type(const llama_model * model) {
         case LLM_ARCH_RWKV7:
         case LLM_ARCH_ARWKV7:
         case LLM_ARCH_WAVTOKENIZER_DEC:
+        case LLM_ARCH_NEMOCHONK:
         case LLM_ARCH_NEMOTRON_H:
         case LLM_ARCH_NEMOTRON_H_MOE:
         case LLM_ARCH_METIS16:

@@ -1829,8 +1829,8 @@ llama_context::llama_context(const llama_model & model, llama_context_params par
             LLAMA_LOG_WARN("%s: LLAMA_KV_ROWS=1 ignored: kv_rows cannot be combined with TurboQuant/TQ K/V types (%s/%s)\n",
                     __func__, ggml_type_name(params.type_k), ggml_type_name(params.type_v));
             cparams.auto_fkvr = false;
-        } else if (model.arch == LLM_ARCH_QWEN4EXP) {
-            LLAMA_LOG_WARN("%s: LLAMA_KV_ROWS=1 ignored: kv_rows cannot be combined with QSA selected rows\n", __func__);
+        } else if (model.arch == LLM_ARCH_QWEN4EXP || model.arch == LLM_ARCH_NEMOCHONK) {
+            LLAMA_LOG_WARN("%s: LLAMA_KV_ROWS=1 ignored: kv_rows cannot be combined with selected rows (QSA / NemoChonk top-k)\n", __func__);
             cparams.auto_fkvr = false;
         } else if (kv_rows_lsa) {
             cparams.auto_fkvr = false; // warned once above
@@ -2159,6 +2159,7 @@ llama_context::llama_context(const llama_model & model, llama_context_params par
             }
             switch (model.arch) {
                 case LLM_ARCH_QWEN4EXP:
+                case LLM_ARCH_NEMOCHONK: // the top-k selection builds its own mask from the F16/F32 one
                 case LLM_ARCH_T5:
                 case LLM_ARCH_T5ENCODER:
                 case LLM_ARCH_DEEPSEEK4:
@@ -2287,7 +2288,9 @@ llama_context::llama_context(const llama_model & model, llama_context_params par
                                                 // streaming parameters. with SWA it takes the hybrid-iswa path like
                                                 // any other hybrid model, which does stream.
                                                 (model.arch != LLM_ARCH_QWEN4EXP ||
-                                                 hparams.swa_type != LLAMA_SWA_TYPE_NONE);
+                                                 hparams.swa_type != LLAMA_SWA_TYPE_NONE) &&
+                                                // NemoChonk builds llama_memory_hybrid_idx the same way
+                                                model.arch != LLM_ARCH_NEMOCHONK;
 
         const llama_kv_stream_config stream_config = {
             /*.arena_bytes         =*/kv_stream_arena_bytes,
