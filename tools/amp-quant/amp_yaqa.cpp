@@ -1275,6 +1275,15 @@ struct AmpReverseTape::Impl {
     static constexpr uint8_t CAP_NEED_VAL = 1u;
     static constexpr uint8_t CAP_NEED_AUX = 2u;
 
+    // [M5-ENC] Attention masks larger than this many elements are NOT captured, and the FLASH_ATTN_EXT backward then runs
+    // without a mask. For a sparse-attention model (NemoChonk: top-2048 of the context, selected per query) that means a dense
+    // gradient. T queries x kv_len must stay under this, or raise it with AMP_YAQA_MAX_MASK_ELEMS (4 bytes per element host RAM
+    // per sparse layer node). Default unchanged.
+    int64_t                         max_mask_elems      = [] {
+        const char * e = std::getenv("AMP_YAQA_MAX_MASK_ELEMS");
+        const long long v = e ? std::atoll(e) : 0;
+        return v > 0 ? (int64_t) v : (int64_t) 8388608;
+    }();
     double                          cb_d2h_ms           = 0.0;
     int32_t                         cap_nodes_taken     = 0;
     const CaptureProfile *          active_cap_prof     = nullptr;
@@ -1482,7 +1491,7 @@ bool AmpReverseTape::eval_callback(struct ggml_tensor * t, bool ask, void * user
             if (t->src[1]) capture_tensor_f32(t->src[1], nd.aux_f32);
             if (t->src[2]) capture_tensor_f32(t->src[2], nd.aux_f32_2);
         } else if (nd.op == GGML_OP_FLASH_ATTN_EXT && t->src[3]) {
-            if (ggml_nelements(t->src[3]) <= 8388608LL &&
+            if (ggml_nelements(t->src[3]) <= imp.max_mask_elems &&
                 (t->src[3]->type == GGML_TYPE_F32 || t->src[3]->type == GGML_TYPE_F16 || t->src[3]->type == GGML_TYPE_BF16)) {
                 capture_tensor_f32(t->src[3], nd.aux_f32);
             }

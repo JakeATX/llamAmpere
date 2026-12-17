@@ -958,7 +958,11 @@ AmpAllocResult amp_allocate_mixed_precision(
         if (opts.protect_agentic && est_target_bpw >= 3.0) {
             const bool is_gdn_proj = ((ti.role_flags & AMP_ROLE_SSM_GDN) != 0u) ||
                 (ti.layer_idx >= 0 && ssm_layers.count(ti.layer_idx) &&
-                 (ti.name.find("attn_qkv") != std::string::npos || ti.name.find("attn_gate") != std::string::npos));
+                 (ti.name.find("attn_qkv") != std::string::npos || ti.name.find("attn_gate") != std::string::npos ||
+                  // [M5-ENC] NemoChonk linear-attention layers carry their mixer as separate attn_q / attn_k / attn_v / attn_out;
+                  // in a layer that also owns ssm_* tensors every attn_* weight belongs to the recurrent mixer.
+                  ti.name.find(".attn_q.") != std::string::npos || ti.name.find(".attn_k.") != std::string::npos ||
+                  ti.name.find(".attn_v.") != std::string::npos || ti.name.find(".attn_output.") != std::string::npos));
             const bool is_moe_core_proj = has_moe_trunk && !is_routed_moe_3d &&
                 ((ti.role_flags & (AMP_ROLE_ATTN | AMP_ROLE_SHARED_EXP)) != 0u);
             if (is_gdn_proj || is_moe_core_proj) {
