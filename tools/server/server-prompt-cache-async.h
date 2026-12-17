@@ -137,8 +137,9 @@ public:
         if (stopping) {
             return false;
         }
+        const uint64_t pending = pending_bytes_locked();
         bool overshoot = false;
-        if (!accepts_locked(pending_bytes_locked(), !jobs.empty(), bytes, &overshoot)) {
+        if (!accepts_locked(pending, !jobs.empty(), bytes, &overshoot)) {
             n_rejected++;
             return false;
         }
@@ -158,7 +159,7 @@ public:
         }
         jobs.push_back(std::move(j));
         if (pending_out) {
-            *pending_out = pending_bytes_locked();
+            *pending_out = pending + bytes;
         }
         cv_work.notify_one();
         return true;

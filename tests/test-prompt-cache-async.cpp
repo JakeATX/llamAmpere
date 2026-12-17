@@ -329,11 +329,12 @@ static void test_writer_soft_cap() {
     bool over = true;
     CHECK(w.submit(fake_payload{1}, fake_meta{1}, 60, nullptr, &pend, &over));  // empty queue
     CHECK(pend == 60 && !over);
+    CHECK(!w.submit(fake_payload{9}, fake_meta{9}, 90)); // below the cap of 100, but above single_max = 80: not taken over it
     CHECK(w.submit(fake_payload{2}, fake_meta{2}, 60, nullptr, &pend, &over));  // 120 > 100 but the queue (60) is below its cap: over by one job
     CHECK(over && pend == 120);                          // the count is taken under the queue's lock
     CHECK(w.pending_bytes() == 120);
     CHECK(!w.submit(fake_payload{3}, fake_meta{3}, 1)); // 120 >= cap: now full
-    CHECK(w.n_rejected_full() == 1);
+    CHECK(w.n_rejected_full() == 2);
     g.release();
     w.drain();
 
