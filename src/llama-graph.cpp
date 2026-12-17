@@ -4276,6 +4276,7 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
                     !moe_defer_reduce && moe_weights_override == nullptr && res->get_b1_ffn_phase() == 0);
         ggml_tensor * bucket_out[2] = {};
         bool          bucket_ep2[2] = { false, false };
+        moe_ssd_skip_weights = weights;
         for (int s = 0; s < 2; ++s) {
             ggml_tensor * b_ids = llama_moe_bucket_remap_ids(ctx0, bucket.map[s], selected_experts, n_expert);
             cb(b_ids, s == 0 ? "ffn_moe_bucket_hot_ids" : "ffn_moe_bucket_cold_ids", il);
@@ -4291,6 +4292,7 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
             moe_defer_reduce = false;
             bucket_ep2[s]    = moe_last_ep2;
         }
+        moe_ssd_skip_weights = nullptr;
         auto tag_ep_partial = [&](ggml_tensor * t) {
             cb(t, "ep_partial", il);
             if (strncmp(t->name, "ep_partial", 10) != 0) {
@@ -4584,12 +4586,13 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
     }
     ggml_tensor * stream_slots = stream_ok ? build_moe_stream_slots(selected_experts, il) : nullptr;
     moe_stream_il = stream_slots ? il : -1;
+    ggml_tensor * ssd_w = weights != nullptr ? weights : moe_ssd_skip_weights;
     const bool allow_ssd_skip = moe_cache != nullptr && moe_cache->ssd_skip_enabled() &&
         !cparams.embeddings && !weight_before_ffn &&
-        n_tokens >= 1 && n_tokens <= 8 && n_outputs == n_tokens && weights != nullptr;
+        n_tokens >= 1 && n_tokens <= 8 && n_outputs == n_tokens && ssd_w != nullptr;
     const llm_graph_moe_cache_slots cache = stream_slots ? llm_graph_moe_cache_slots{ stream_slots, nullptr } :
         build_moe_cache_slots(selected_experts, up_exps, gate_exps, down_exps, gate_up_exps, can_cpu_share, il,
-                weights, allow_ssd_skip);
+                ssd_w, allow_ssd_skip);
 
     // [EP2] Uncached large-batch expert-parallel path (e.g. prompt chunks where cache.slots == nullptr):
     // mask selected_experts on GPU via the static per-card pass map (GPU 0: even, GPU 1: odd, peer = -1)

@@ -830,6 +830,14 @@ struct llama_moe_cache::impl {
     std::vector<uint8_t> ssd_drop;
     std::vector<int32_t> ssd_kept_ids;
     std::vector<std::pair<int32_t, int32_t>> ssd_dropped_slots;
+    // [B2][SSD-SKIP] Per-model-layer joint state across hot/cold bucket callbacks sharing one decode_weights tensor.
+    struct ssd_b2_layer_state {
+        const ggml_tensor *  weights_ptr = nullptr;
+        int32_t              first_il    = -1;
+        std::vector<float>   orig_weights;
+        std::vector<uint8_t> dropped_mask;
+    };
+    std::vector<ssd_b2_layer_state> ssd_b2_state;
     uint64_t ssd_skip_routes      = 0;
     uint64_t ssd_skip_cold_routes = 0;
     uint64_t ssd_skip_dropped_r   = 0;
@@ -1015,7 +1023,8 @@ struct llama_moe_cache::impl {
             n_expert_used(model.hparams.n_expert_used_max()),
             n_model_layers(model.layers.size()),
             layers(model.has_moe_bucket_splits ? model.layers.size() * 2 : model.layers.size()),
-            cpu_share(std::clamp(cpu_share, 0.0f, 1.0f)) {
+            cpu_share(std::clamp(cpu_share, 0.0f, 1.0f)),
+            ssd_b2_state(model.has_moe_bucket_splits ? model.layers.size() : 0) {
         auto cache_layer_experts = [&](size_t cil) {
             return llama_moe_cache_layer_experts_bucket(model.layers[cil % n_model_layers], cil >= n_model_layers);
         };
@@ -2658,8 +2667,16 @@ struct llama_moe_cache::impl {
             }
         }
 
+        const bool is_b2_model = !ssd_b2_state.empty() && n_model_layers > 0;
+        const size_t b2_model_il = is_b2_model ? ((size_t) il % n_model_layers) : 0;
+        bool b2_second = false;
+        if (try_ssd_skip && is_b2_model) {
+            const auto & st = ssd_b2_state[b2_model_il];
+            b2_second = (st.weights_ptr == l.decode_weights && st.first_il != il && st.orig_weights.size() == sel_ne);
+        }
+
         ids.resize(sel_ne);
-        if (try_ssd_skip) {
+        if (try_ssd_skip && !b2_second) {
             ssd_w_in.resize(sel_ne);
             ggml_backend_tensor_get_async(backend, l.decode_weights, ssd_w_in.data(), 0, sel_ne * sizeof(float));
         }
@@ -2737,11 +2754,13 @@ struct llama_moe_cache::impl {
             ssd_drop.resize(sel_ne);
             ssd_w_out.resize(sel_ne);
             const int32_t * slots = g.lru.slot_map[ci];
-            uint64_t cold_routes = 0;
+            uint64_t valid_routes = 0;
+            uint64_t cold_routes  = 0;
             for (size_t i = 0; i < sel_ne; ++i) {
                 const int32_t e = ids[i];
                 bool is_fast = true;
                 if (e >= 0 && e < g.lru.n_expert) {
+                    valid_routes++;
                     if (slots[e] < g.n_slots) {
                         is_fast = true; // VRAM hit
                     } else if (ram_tier != nullptr) {
@@ -2763,12 +2782,26 @@ struct llama_moe_cache::impl {
                 ssd_fast[i] = is_fast ? 1 : 0;
                 cold_routes += is_fast ? 0 : 1;
             }
-            ssd_skip_routes      += sel_ne;
+            ssd_skip_routes      += valid_routes;
             ssd_skip_cold_routes += cold_routes;
+            const float   * w_src      = ssd_w_in.data();
+            const uint8_t * prior_drop = nullptr;
+            if (is_b2_model) {
+                auto & st = ssd_b2_state[b2_model_il];
+                if (b2_second) {
+                    w_src      = st.orig_weights.data();
+                    prior_drop = st.dropped_mask.data();
+                } else {
+                    st.weights_ptr  = l.decode_weights;
+                    st.first_il     = il;
+                    st.orig_weights = ssd_w_in;
+                    st.dropped_mask.assign(sel_ne, 0);
+                }
+            }
             int n_dropped = llama_moe_ssd_skip_reconcile_and_weights(
-                    ids.data(), ssd_w_in.data(), ssd_fast.data(),
+                    ids.data(), w_src, ssd_fast.data(),
                     (int) n_tok, n_used, ssd_skip_budget, ssd_skip_rank_floor, ssd_skip_renorm,
-                    ssd_drop.data(), ssd_w_out.data());
+                    ssd_drop.data(), ssd_w_out.data(), prior_drop);
             if (n_dropped > 0) {
                 // Assign distinct zero slots per token for every dropped expert; un-drop if zero slots ever run out.
                 std::vector<uint64_t> tok_zero((size_t) n_tok, 0);
@@ -2819,12 +2852,14 @@ struct llama_moe_cache::impl {
                         double tot_w = 0.0, kept_w = 0.0;
                         bool tok_d = false;
                         for (int32_t k = 0; k < n_used; ++k) {
-                            tot_w += (double) ssd_w_in[base + k];
-                            if (ssd_drop[base + k]) { tok_d = true; } else { kept_w += (double) ssd_w_in[base + k]; }
+                            tot_w += (double) w_src[base + k];
+                            const bool is_d = ssd_drop[base + k] != 0 || (prior_drop != nullptr && prior_drop[base + k] != 0);
+                            if (is_d) { tok_d = true; } else { kept_w += (double) w_src[base + k]; }
                         }
                         const float sc = (tok_d && ssd_skip_renorm && kept_w > 0.0) ? (float) (tot_w / kept_w) : 1.0f;
                         for (int32_t k = 0; k < n_used; ++k) {
-                            ssd_w_out[base + k] = ssd_drop[base + k] ? 0.0f : ssd_w_in[base + k] * sc;
+                            const bool is_d = ssd_drop[base + k] != 0 || (prior_drop != nullptr && prior_drop[base + k] != 0);
+                            ssd_w_out[base + k] = is_d ? 0.0f : w_src[base + k] * sc;
                         }
                     }
                 }
@@ -2844,6 +2879,15 @@ struct llama_moe_cache::impl {
                     ssd_skip_dropped_r   += (uint64_t) n_dropped;
                     ssd_skip_dropped_e   += (uint64_t) ssd_dropped_slots.size();
                     ssd_skip_saved_bytes += (uint64_t) ssd_dropped_slots.size() * (uint64_t) tuple_bytes;
+                }
+            }
+            if (is_b2_model) {
+                auto & st = ssd_b2_state[b2_model_il];
+                if (b2_second) {
+                    st.weights_ptr = nullptr;
+                    st.first_il    = -1;
+                } else {
+                    st.dropped_mask = ssd_drop;
                 }
             }
         }
@@ -3008,9 +3052,17 @@ struct llama_moe_cache::impl {
             }
         }
 
+        const bool is_b2_model = !ssd_b2_state.empty() && n_model_layers > 0;
+        const size_t b2_model_il = is_b2_model ? ((size_t) il % n_model_layers) : 0;
+        bool b2_second = false;
+        if (try_ssd_skip && is_b2_model) {
+            const auto & st = ssd_b2_state[b2_model_il];
+            b2_second = (st.weights_ptr == l.decode_weights && st.first_il != il && st.orig_weights.size() == sel_ne);
+        }
+
         ids.resize(sel_ne);
         const auto ep2_t0 = std::chrono::steady_clock::now();
-        if (try_ssd_skip) {
+        if (try_ssd_skip && !b2_second) {
             ssd_w_in.resize(sel_ne);
             ggml_backend_tensor_get_async(backend, l.decode_weights, ssd_w_in.data(), 0, sel_ne * sizeof(float));
         }
@@ -3038,11 +3090,13 @@ struct llama_moe_cache::impl {
             ssd_fast.resize(sel_ne);
             ssd_drop.resize(sel_ne);
             ssd_w_out.resize(sel_ne);
-            uint64_t cold_routes = 0;
+            uint64_t valid_routes = 0;
+            uint64_t cold_routes  = 0;
             for (size_t i = 0; i < sel_ne; ++i) {
                 const int32_t e = ids[i];
                 bool is_fast = true;
                 if (e >= 0 && e < n_expert) {
+                    valid_routes++;
                     const int d = e & 1;
                     if (g.ep2_lru[d].slot_map[ci][e] < g.n_slots) {
                         is_fast = true; // VRAM hit on owning card d
@@ -3064,12 +3118,26 @@ struct llama_moe_cache::impl {
                 ssd_fast[i] = is_fast ? 1 : 0;
                 cold_routes += is_fast ? 0 : 1;
             }
-            ssd_skip_routes      += sel_ne;
+            ssd_skip_routes      += valid_routes;
             ssd_skip_cold_routes += cold_routes;
+            const float   * w_src      = ssd_w_in.data();
+            const uint8_t * prior_drop = nullptr;
+            if (is_b2_model) {
+                auto & st = ssd_b2_state[b2_model_il];
+                if (b2_second) {
+                    w_src      = st.orig_weights.data();
+                    prior_drop = st.dropped_mask.data();
+                } else {
+                    st.weights_ptr  = l.decode_weights;
+                    st.first_il     = il;
+                    st.orig_weights = ssd_w_in;
+                    st.dropped_mask.assign(sel_ne, 0);
+                }
+            }
             const int n_dropped = llama_moe_ssd_skip_reconcile_and_weights(
-                    ids.data(), ssd_w_in.data(), ssd_fast.data(),
+                    ids.data(), w_src, ssd_fast.data(),
                     (int) n_tok, n_used, ssd_skip_budget, ssd_skip_rank_floor, ssd_skip_renorm,
-                    ssd_drop.data(), ssd_w_out.data());
+                    ssd_drop.data(), ssd_w_out.data(), prior_drop);
             if (n_dropped > 0) {
                 did_ssd_skip = true;
                 std::vector<int32_t> dropped_uniq;
@@ -3086,6 +3154,15 @@ struct llama_moe_cache::impl {
                 ssd_skip_dropped_e   += (uint64_t) dropped_uniq.size();
                 ssd_skip_saved_bytes += (uint64_t) dropped_uniq.size() * (uint64_t) tuple_bytes;
                 ggml_backend_tensor_set_async(backend, l.decode_weights, ssd_w_out.data(), 0, sel_ne * sizeof(float));
+            }
+            if (is_b2_model) {
+                auto & st = ssd_b2_state[b2_model_il];
+                if (b2_second) {
+                    st.weights_ptr = nullptr;
+                    st.first_il    = -1;
+                } else {
+                    st.dropped_mask = ssd_drop;
+                }
             }
         }
 
