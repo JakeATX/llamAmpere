@@ -460,6 +460,22 @@ int main() {
         CHECK(has_11);
     }
 
+    // ---- the second trace (the cost-eviction re-test: 4 slots, 6 users, 2 deep + 4 shallow sessions, disk 16 GiB, RAM 6 GiB):
+    // the plain least-recently-used tier re-reads 5,458 tokens per follow-up turn in the replay, the measured LRU arm 5,457.8
+    // (LS-EVICTCOST experiment, see the handoff: a GreedyDual-Size victim re-reads 7,835..9,918, measured 9,869: it loses live
+    // shallow sessions to dead deep ones; nothing to gain, the LRU arm already finds every entry)
+    W = &W_MIX;
+    const size_t nM = sizeof(SCHED_MIX_LRU) / sizeof(SCHED_MIX_LRU[0]);
+    replay_cfg mc; mc.name = "mix_writeorder"; mc.touch = false;
+    const replay_result m_wo = run_replay(mc, SCHED_MIX_LRU, nM, root);
+    mc.name = "mix_lru"; mc.touch = true;
+    const replay_result m_lru = run_replay(mc, SCHED_MIX_LRU, nM, root);
+    printf("-- mix trace, 6 users, 4 slots, disk tier 16 GiB, RAM 6 GiB (schedule of the measured LRU arm)\n");
+    print_result("sync tier, write order", m_wo);
+    print_result("sync tier, LRU (base)", m_lru);
+    CHECK(m_wo.n_full_miss == 0 && m_lru.n_full_miss == 0);
+    CHECK(m_wo.reprocessed_followup / (W->n_rows - n_users()) > 5457.0 && m_wo.reprocessed_followup / (W->n_rows - n_users()) < 5459.0);
+
     std::error_code ec;
     fs::remove_all(root, ec);
     printf("test-prompt-cache-replay: %d passed, %d failed\n", n_pass, n_fail);

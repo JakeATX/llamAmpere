@@ -594,6 +594,41 @@ static void test_limit_with_inflight(const std::string & root) {
     CHECK(find_entry(t, make_entry(10, 100, 1).tokens) == t.entries.end());
 }
 
+// a restore (touch) of a file an in-flight write marked for removal takes the mark off: the write's commit then removes the
+// least recently used entry as it is by then, not the one that was just used (the base tier orders entries by use)
+static void test_touch_undooms(const std::string & root) {
+    const std::string dir = root + "/touch";
+    server_prompt_disk_tier t;
+    open_tier(t, dir, 3 * MiB + 600000); // three entries of ~1 MiB fit, a fourth does not
+    auto c = cfg_default();
+    c.bytes_per_s = 2.0 * MiB; // a 1 MiB write takes half a second: the write is in flight while the restore happens
+    server_prompt_disk_async a(t, c);
+
+    const entry_data e1 = make_entry(40, 100, 1 * MiB), e2 = make_entry(41, 100, 1 * MiB), e3 = make_entry(42, 100, 1 * MiB), e4 = make_entry(43, 100, 1 * MiB);
+    CHECK(spill(a, e1));
+    CHECK(spill(a, e2));
+    CHECK(spill(a, e3));
+    a.drain();
+    CHECK(t.entries.size() == 3);
+    CHECK(spill(a, e4)); // e1 (the least recently used) is marked for removal, the write is queued
+    CHECK(t.doomed.size() == 1);
+    CHECK(find_entry(t, e1.tokens) != t.entries.end()); // still there, still readable
+    auto it1 = find_entry(t, e1.tokens);
+    server_prompt_disk_record r;
+    CHECK(it1 != t.entries.end() && t.read(it1, r) && same(r, e1));
+    t.touch(it1); // restored: in use again
+    CHECK(t.doomed.empty());
+    a.drain();
+    // e2 went instead; e1 (used last) survived, the new entry is in, the limit holds
+    CHECK(find_entry(t, e1.tokens) != t.entries.end());
+    CHECK(find_entry(t, e2.tokens) == t.entries.end());
+    CHECK(find_entry(t, e3.tokens) != t.entries.end());
+    CHECK(find_entry(t, e4.tokens) != t.entries.end());
+    CHECK(t.size() <= 3 * MiB + 600000);
+    CHECK(count_files(dir, ".bin") == t.entries.size());
+    CHECK(t.doomed.empty() && t.inflight_bytes == 0);
+}
+
 // the quota under in-flight writes: the async tier keeps at least what the synchronous tier keeps (the first GPU
 // re-test lost three whole sessions to victims removed at submit time instead of at commit)
 static void test_committed_matches_sync(const std::string & root) {
@@ -905,6 +940,7 @@ int main() {
     test_eviction_race_same_key(root);
     test_limit_with_inflight(root);
     test_committed_matches_sync(root);
+    test_touch_undooms(root);
     test_queue_full_fallback(root);
     test_settle_for(root);
     test_queue_cap_sync(root);
