@@ -309,6 +309,12 @@ if (NOT WIN32 OR NOT BUILD_SHARED_LIBS)
     llama_build_and_test(test-prompt-cache-disk.cpp)
     target_include_directories(test-prompt-cache-disk PRIVATE ${PROJECT_SOURCE_DIR}/tools/server)
     target_link_libraries(test-prompt-cache-disk PRIVATE server-context)
+    llama_build_and_test(test-prompt-cache-async.cpp) # LLAMA_CACHE_DISK_ASYNC: spill writer queue, rate limit, real tier in a temp dir
+    target_include_directories(test-prompt-cache-async PRIVATE ${PROJECT_SOURCE_DIR}/tools/server)
+    target_link_libraries(test-prompt-cache-async PRIVATE server-context)
+    llama_build_and_test(test-prompt-cache-replay.cpp) # LLAMA_CACHE_DISK_ASYNC: the 6-user trace of the HOME re-test, real cache code, CPU only
+    target_include_directories(test-prompt-cache-replay PRIVATE ${PROJECT_SOURCE_DIR}/tools/server)
+    target_link_libraries(test-prompt-cache-replay PRIVATE server-context)
     llama_build_and_test(test-prefix-borrow.cpp)
     target_include_directories(test-prefix-borrow PRIVATE ${PROJECT_SOURCE_DIR}/tools/server)
     target_link_libraries(test-prefix-borrow PRIVATE server-context)
