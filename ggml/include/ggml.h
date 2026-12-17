@@ -570,6 +570,7 @@ extern "C" {
         GGML_OP_QWEN4_ATTN_GATE_MUL,
         GGML_OP_QWEN4_MTP_COMB,
         GGML_OP_DFLASH2_CONV,
+        GGML_OP_GDP_NET,
 
         GGML_OP_UNARY,
 
@@ -3155,6 +3156,41 @@ extern "C" {
     // fill them separately. Flag off (0) is the default.
     GGML_API void ggml_gated_delta_net_set_no_record(struct ggml_tensor * gdn, bool no_record);
     GGML_API bool ggml_gated_delta_net_get_no_record(const struct ggml_tensor * gdn);
+
+    // GDP linear attention (Mistral 5 Nano): R rank-1 delta-rule updates per token on one D x Dv state per head, in
+    // one op (D = key width 128, Dv = value width 64, R = 3 updates). Per head and token n of a sequence:
+    //   S <- exp(decay[h,n]) * S                 (decay only on the first update; decay is a log, <= 0)
+    //   for a in 0..R-1:  S <- S + k_a ((v_a - S^T k_a) * beta_a)^T
+    //   out = S^T q / sqrt(D)                    (q is read after the last update; only one q per token)
+    // q and k are expected L2-normalised by the caller (the op does not normalise). Same maths as running
+    // ggml_gated_delta_net R times per token on a zero-padded D x D state, without the padding (exact in real
+    // arithmetic; see tests/gdp_net_ref.py and the CPU reference in ggml-cpu/gdp-net.cpp).
+    //
+    //   q     : [D, H, N]        N = n_seqs * T tokens, sequence-major (token n = seq * T + t); rows contiguous
+    //   k     : [D, H, R, N]     update-minor within a token (the layout of the conv output split); rows contiguous
+    //   v     : [Dv, H, R, N]    same; rows contiguous
+    //   beta  : [H, R, N]        contiguous
+    //   decay : [H, N]           contiguous, log of the decay factor
+    //   state : [D, Dv, H, n_seqs]  initial state; element (i, j) at i + D*j: row j = column j of S, contiguous over the key index
+    //
+    // result [Dv*H, N + n_snap*D*n_seqs] F32: the attention rows [Dv, H, N] (index (n*H + h)*Dv + j), then n_snap
+    // state snapshots of D*Dv*H*n_seqs floats each, most recent first: slot 0 = the state after the sequence's last
+    // token, slot s = s tokens back. A sequence shorter than n_snap leaves its older slots untouched. Rollback of
+    // rejected draft tokens = keep slot s. Same convention as ggml_gated_delta_net emit_mode 0.
+    // ggml_gdp_net_set_seq_len gives each sequence its own length (<= T); tokens past it are skipped, their
+    // attention rows are zero, and slots count back from the sequence's own last token.
+    GGML_API struct ggml_tensor * ggml_gdp_net(
+            struct ggml_context * ctx,
+            struct ggml_tensor  * q,
+            struct ggml_tensor  * k,
+            struct ggml_tensor  * v,
+            struct ggml_tensor  * beta,
+            struct ggml_tensor  * decay,
+            struct ggml_tensor  * state,
+            int64_t               n_snap);
+
+    // lens: I32 [n_seqs], 0 <= lens[s] <= T = N / n_seqs. Without it every sequence has T tokens.
+    GGML_API void ggml_gdp_net_set_seq_len(struct ggml_tensor * gdp, struct ggml_tensor * lens);
 
     // TurboQuant Walsh-Hadamard Transform (O(d log d) rotation for KV cache compression)
     // Applies WHT rotation to 128-element groups along ne[0]: sign1 → butterfly → sign2 → normalize

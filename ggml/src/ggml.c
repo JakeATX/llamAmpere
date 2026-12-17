@@ -1749,6 +1749,7 @@ static const char * GGML_OP_NAME[GGML_OP_COUNT] = {
     "QWEN4_ATTN_GATE_MUL",
     "QWEN4_MTP_COMB",
     "DFLASH2_CONV",
+    "GDP_NET",
 
     "UNARY",
 
@@ -1771,7 +1772,7 @@ static const char * GGML_OP_NAME[GGML_OP_COUNT] = {
     "SIGMOID_BACK",
 };
 
-static_assert(GGML_OP_COUNT == 118, "GGML_OP_COUNT != 118");
+static_assert(GGML_OP_COUNT == 119, "GGML_OP_COUNT != 119");
 
 static const char * GGML_OP_SYMBOL[GGML_OP_COUNT] = {
     "none",
@@ -1883,6 +1884,7 @@ static const char * GGML_OP_SYMBOL[GGML_OP_COUNT] = {
     "qwen4_attn_gate_mul(cur, q_full)",
     "qwen4_mtp_comb(token, hidden)",
     "dflash2_conv(hidden, dynamic, base)",
+    "gdp_net(q, k, v, beta, decay, state)",
 
     "unary(x)",
 
@@ -1905,7 +1907,7 @@ static const char * GGML_OP_SYMBOL[GGML_OP_COUNT] = {
     "sigmoid_back(x)",
 };
 
-static_assert(GGML_OP_COUNT == 118, "GGML_OP_COUNT != 118");
+static_assert(GGML_OP_COUNT == 119, "GGML_OP_COUNT != 119");
 
 static_assert(GGML_OP_POOL_COUNT == 2, "GGML_OP_POOL_COUNT != 2");
 
@@ -9025,6 +9027,63 @@ struct ggml_tensor * ggml_dflash2_conv(
     int32_t params[5] = { (int32_t) B, n_blocks, kernel_size, group_size, side };
     ggml_set_op_params(result, params, sizeof(params));
     return result;
+}
+
+// ggml_gdp_net
+
+struct ggml_tensor * ggml_gdp_net(
+        struct ggml_context * ctx,
+        struct ggml_tensor  * q,
+        struct ggml_tensor  * k,
+        struct ggml_tensor  * v,
+        struct ggml_tensor  * beta,
+        struct ggml_tensor  * decay,
+        struct ggml_tensor  * state,
+        int64_t               n_snap) {
+    GGML_ASSERT(q && k && v && beta && decay && state);
+    GGML_ASSERT(q->type == GGML_TYPE_F32 && k->type == GGML_TYPE_F32 && v->type == GGML_TYPE_F32);
+    GGML_ASSERT(beta->type == GGML_TYPE_F32 && decay->type == GGML_TYPE_F32 && state->type == GGML_TYPE_F32);
+    GGML_ASSERT(ggml_is_contiguous_rows(q) && ggml_is_contiguous_rows(k) && ggml_is_contiguous_rows(v));
+    GGML_ASSERT(ggml_is_contiguous(beta) && ggml_is_contiguous(decay) && ggml_is_contiguous(state));
+    GGML_ASSERT(n_snap >= 1 && n_snap <= INT32_MAX);
+
+    const int64_t D  = q->ne[0];
+    const int64_t H  = q->ne[1];
+    const int64_t N  = q->ne[2];
+    const int64_t R  = k->ne[2];
+    const int64_t Dv = v->ne[0];
+    const int64_t S  = state->ne[3];
+
+    GGML_ASSERT(D > 0 && H > 0 && N > 0 && R > 0 && Dv > 0 && S > 0);
+    GGML_ASSERT(q->ne[3] == 1 && k->ne[3] == N && v->ne[3] == N);
+    GGML_ASSERT(k->ne[0] == D && k->ne[1] == H);
+    GGML_ASSERT(v->ne[1] == H && v->ne[2] == R);
+    GGML_ASSERT(beta->ne[0] == H && beta->ne[1] == R && beta->ne[2] == N && beta->ne[3] == 1);
+    GGML_ASSERT(decay->ne[0] == H && decay->ne[1] == N && decay->ne[2] == 1 && decay->ne[3] == 1);
+    GGML_ASSERT(state->ne[0] == D && state->ne[1] == Dv && state->ne[2] == H);
+    GGML_ASSERT(N % S == 0);
+
+    const int64_t ne[4] = { Dv * H, N + n_snap * D * S, 1, 1 };
+    struct ggml_tensor * result = ggml_new_tensor(ctx, GGML_TYPE_F32, 4, ne);
+
+    ggml_set_op_params_i32(result, 0, (int32_t) n_snap);
+
+    result->op     = GGML_OP_GDP_NET;
+    result->src[0] = q;
+    result->src[1] = k;
+    result->src[2] = v;
+    result->src[3] = beta;
+    result->src[4] = decay;
+    result->src[5] = state;
+
+    return result;
+}
+
+void ggml_gdp_net_set_seq_len(struct ggml_tensor * gdp, struct ggml_tensor * lens) {
+    GGML_ASSERT(gdp->op == GGML_OP_GDP_NET);
+    GGML_ASSERT(lens->type == GGML_TYPE_I32 && ggml_is_contiguous(lens));
+    GGML_ASSERT(ggml_nelements(lens) == gdp->src[5]->ne[3]);
+    gdp->src[6] = lens;
 }
 
 ////////////////////////////////////////////////////////////////////////////////

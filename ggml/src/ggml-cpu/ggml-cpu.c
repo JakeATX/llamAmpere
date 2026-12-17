@@ -26,6 +26,7 @@
 #include "tiled/tiled.h"
 #include "exl3.h"
 #include "exl3-buun.h"
+#include "gdp-net.h"
 
 #if defined(_MSC_VER) || defined(__MINGW32__)
 #include <malloc.h> // using malloc.h with MSC/MINGW
@@ -3165,6 +3166,10 @@ static void ggml_compute_forward(struct ggml_compute_params * params, struct ggm
             {
                 ggml_compute_forward_gated_delta_net(params, tensor);
             } break;
+        case GGML_OP_GDP_NET:
+            {
+                ggml_cpu_gdp_net_compute(params, tensor);
+            } break;
         case GGML_OP_TURBO_WHT:
             {
                 ggml_compute_forward_turbo_wht(params, tensor);
@@ -3434,6 +3439,7 @@ static int ggml_get_n_tasks(struct ggml_tensor * node, int n_threads) {
         case GGML_OP_COUNT_EQUAL:
         case GGML_OP_SOLVE_TRI:
         case GGML_OP_GATED_DELTA_NET:
+        case GGML_OP_GDP_NET:
         case GGML_OP_TURBO_WHT:
         case GGML_OP_SJKVARN_SEAL:
         case GGML_OP_DSV4_HC_COMB:
@@ -4250,6 +4256,10 @@ struct ggml_cplan ggml_graph_plan(
                         const int64_t state_bufs  = is_tree ? (1 + GGML_TREE1SEQ_MAX_LIVE) : (use_scratch ? 1 : 0);
                         const int64_t per_thread  = S_v + state_bufs * S_v * S_v;
                         cur = per_thread * sizeof(float) * n_tasks;
+                    } break;
+                case GGML_OP_GDP_NET:
+                    {
+                        cur = ggml_cpu_gdp_net_work_size(node, n_tasks);
                     } break;
                 case GGML_OP_TURBO_WHT:
                     {
