@@ -150,6 +150,7 @@
 #include "ggml-cuda/hc-fused.cuh"
 #include "ggml-cuda/hc-q8-exact.cuh"
 #include "ggml-cuda/gdn-gates-q4p.cuh"
+#include "ggml-cuda/gdn-gates-fast.cuh"
 #include "ggml-cuda/q4-gdn-gates-bf16.cuh"
 #include "ggml-cuda/q4-gdn-fast-commit.cuh"
 #include "ggml-cuda/q4-attn-out-prep.cuh"
@@ -13719,7 +13720,8 @@ static bool ggml_cuda_match_q4p_gdn_gates(const ggml_cgraph * cgraph, int i, int
         return false;
     }
     ggml_tensor * y = node->src[1];
-    if (y->type != GGML_TYPE_F32 || y->ne[1] < 1 || (!any_width && y->ne[1] > (is_bf16 ? 32 : 8)) ||
+    const int64_t max_t = is_bf16 ? 32 : (ggml_cuda_gdng_fast_wide_enabled() ? 32 : 8);
+    if (y->type != GGML_TYPE_F32 || y->ne[1] < 1 || (!any_width && y->ne[1] > max_t) ||
             ggml_get_op_params_i32(node, 1) != GGML_HINT_NONE ||
             ggml_cuda_bf16_det_takes(node->src[0]) || ggml_cuda_q8p_is(node->src[0])) {
         return false;
@@ -13870,12 +13872,23 @@ static int ggml_cuda_try_fuse_q4p_gdn_gates(ggml_backend_cuda_context & ctx, ggm
     const int cc        = ggml_cuda_info().devices[ctx.device].cc;
     const int warp_size = ggml_cuda_info().devices[ctx.device].warp_size;
     if (!is_bf16) {
-        if (ggml_cuda_mul_mat_route(m.mm0->src[0], m.mm0->src[1], m.mm0, cc, warp_size) != GGML_CUDA_MM_ROUTE_MMVQ) {
+        const bool allow_wide_q8 = (mode == 1) && ggml_cuda_gdng_fast_wide_enabled() && (m.y->ne[1] > 8);
+        if (m.y->ne[1] > 8 && !allow_wide_q8) {
             return -1;
         }
-        if (m.mm1 != nullptr &&
-                ggml_cuda_mul_mat_route(m.mm1->src[0], m.mm1->src[1], m.mm1, cc, warp_size) != GGML_CUDA_MM_ROUTE_MMVQ) {
+        const auto r0 = ggml_cuda_mul_mat_route(m.mm0->src[0], m.mm0->src[1], m.mm0, cc, warp_size);
+        const bool r0_ok = (r0 == GGML_CUDA_MM_ROUTE_MMVQ) ||
+                           (allow_wide_q8 && (r0 == GGML_CUDA_MM_ROUTE_MMQ || r0 == GGML_CUDA_MM_ROUTE_OTHER));
+        if (!r0_ok) {
             return -1;
+        }
+        if (m.mm1 != nullptr) {
+            const auto r1 = ggml_cuda_mul_mat_route(m.mm1->src[0], m.mm1->src[1], m.mm1, cc, warp_size);
+            const bool r1_ok = (r1 == GGML_CUDA_MM_ROUTE_MMVQ) ||
+                               (allow_wide_q8 && (r1 == GGML_CUDA_MM_ROUTE_MMQ || r1 == GGML_CUDA_MM_ROUTE_OTHER));
+            if (!r1_ok) {
+                return -1;
+            }
         }
         if (!ggml_cuda_q4p_gdn_gates_q8_can_fuse(ctx, m.w_alpha, m.w_beta, m.y)) {
             return -1;

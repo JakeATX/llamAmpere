@@ -58,6 +58,10 @@ R"ARCHJSON(
       "spec": {"type": "draft-dspark", "model": "Inkling-2-Mini-ATX-Drafter-Q8_0.gguf",
                "model_alt": ["Inkling-2-Mini-DSpark-Q8_0-fold.gguf"], "ngl": 99, "ubatch": 64,
                "type_k": "f16", "type_v": "f16", "min_gpu_mib": 23552,
+               "env": [
+                 {"env": "LLAMA_DSPARK_FRNN_DEV", "value": "1", "single_slot": true, "why": "DSpark f_rnn handoff stays on the device: 100K cold prefill +2.31% (6/6 seeds, 24ink, HOME 3090 Ti 350 W, ABBA), replies token-identical, decode flat; LLAMA_DSPARK_FRNN_DEV=0 turns it off"}
+               ],
+               "env_why": "set only while this row's drafter runs on a 24 GB-class card (min_gpu_mib) at one slot, the case that was measured; a user value, 0 included, wins. LLAMA_DSPARK_SKIP_DEAD_ROWS gives the same gain and does not stack: left off",
                "why": "24ink preset drafter; draft KV F16 explicit (DSJ opt-in measured -3.0% at 100K, 11-22 gate); small cards: drafter -12..-29% at 100K (its VRAM is expert cache)"},
       "parallel": 1,
       "env_on": [
@@ -165,7 +169,9 @@ R"ARCHJSON(
         {"env": "LLAMA_PRESET_UB_CEILING",   "why": "PRESET-CEILINGS: raise the dense presets' -ub ceiling, gate pending"},
         {"env": "LLAMA_FIT_COUNT_SCRATCH",   "why": "FIT-SCRATCH: count the writing scratch in the fit (8dense may fall under 200K), gate pending"},
         {"env": "LLAMA_LSA_COMP_DROP",       "why": "BC-LSASMALL fix A (COMP=1 only), KLD gate pending"},
-        {"env": "LLAMA_LSA_COMP_VAR",        "why": "BC-LSASMALL fix B (COMP=1 only), KLD gate pending"}
+        {"env": "LLAMA_LSA_COMP_VAR",        "why": "BC-LSASMALL fix B (COMP=1 only), KLD gate pending"},
+        {"env": "GGML_CUDA_Q8P_GDNG_KEEP",   "why": "GDNGFAST: Q8P repack leaves the GDN gate matrices plain whenever the gate kernel is on (stock repacks them unless GGML_CUDA_Q4P_GDNG is set), gate pending"},
+        {"env": "GGML_CUDA_GDNG_FAST",       "why": "GDNGFAST: multi-row Q8_0 GDN gate kernel for T up to 32 (implies GGML_CUDA_Q8P_GDNG_KEEP), gate pending"}
       ],
       "best": {
         "24g":   {"preset": "24dense", "args": "", "env": "", "file": "P76",
@@ -722,6 +728,9 @@ void common_arch_defaults_apply(const common_params & params) {
     }
     if (const json * senv = spec_env_for_run(row, params)) {
         for (const auto & e : *senv) {
+            if (e.value("single_slot", false) && params.n_parallel > 1) {
+                continue; // measured at one slot only
+            }
             const std::string name = e["env"].get<std::string>();
             if (!getenv(name.c_str())) {
                 common_set_env(name, e["value"].get<std::string>());
@@ -1046,6 +1055,9 @@ void common_arch_defaults_report(const common_params & params, const llama_model
         bool stack_killed = false;
         if (const json * senv = table_on ? spec_env_for_run(row, params, &stack_killed) : nullptr) {
             for (const auto & e : *senv) {
+                if (e.value("single_slot", false) && params.n_parallel > 1) {
+                    continue;
+                }
                 const std::string name = e["env"].get<std::string>();
                 const char * v = getenv(name.c_str());
                 if (stack_killed && !(v && e.value("value", "") == v)) {
