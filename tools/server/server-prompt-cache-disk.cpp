@@ -1293,7 +1293,10 @@ bool server_prompt_disk_tier::read(std::list<server_prompt_disk_entry>::iterator
 //
 
 server_prompt_disk_async::server_prompt_disk_async(server_prompt_disk_tier & t, const config & c) : cfg(c), tier(t) {
-    writer = std::make_unique<writer_t>([](spill_payload & p, const server_prompt_disk_tier::write_plan & plan, writer_t & w) {
+    writer = std::make_unique<writer_t>([this](spill_payload & p, const server_prompt_disk_tier::write_plan & plan, writer_t & w) {
+        if (before_write) {
+            before_write(plan);
+        }
         const std::function<void(size_t)> pace = [&w](size_t n) { w.pace(n); };
         const std::function<bool()>       stop = [&w]() { return w.aborting(); };
         return server_prompt_disk_tier::write_file(plan, p.main, p.drft, p.checkpoints, p.spec, p.lora_scales, pace, stop);

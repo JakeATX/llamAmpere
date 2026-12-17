@@ -275,6 +275,11 @@ struct server_prompt_disk_async {
 
     const config cfg;
 
+    // tests only: called on the writer thread before a queued write starts (a replay holds the write until its own clock says it is done)
+    std::function<void(const server_prompt_disk_tier::write_plan &)> before_write;
+    // tests only: called (owner thread) with the id of the queued write a load is about to wait for
+    std::function<void(uint64_t)> on_wait_pending;
+
     // spill one evicted entry (buffers are moved from `p` when queued). Same result as server_prompt_disk_tier::write:
     // true = on disk or queued, false = skipped or failed.
     bool spill(llama_tokens && tokens, int32_t loop_passes, spill_payload && p, size_t ram_budget);
@@ -295,6 +300,7 @@ struct server_prompt_disk_async {
     void shutdown();
 
     uint64_t pending_spill_bytes() const { return writer ? writer->pending_bytes() : 0; }
+    size_t   pending_spill_jobs()  const { return writer ? writer->pending_jobs() : 0; }
 
     // the owner reads synchronously: counts as a read for the writer's read priority while it lives
     class sync_read_scope {
@@ -355,6 +361,9 @@ void server_prompt_disk_async::settle_for(const Tokens & tokens_new, float f_kee
         }
     });
     if (wait_id != 0) {
+        if (on_wait_pending) {
+            on_wait_pending(wait_id);
+        }
         const int64_t t0 = ggml_time_us();
         writer->wait_expedited(wait_id); // the main loop is blocked: this job first, no rate limit
         us_wait_pending += ggml_time_us() - t0;
