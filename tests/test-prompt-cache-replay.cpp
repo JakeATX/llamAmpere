@@ -134,7 +134,6 @@ struct replay_cfg {
     const char * name  = "";
     bool async = false;     // LLAMA_CACHE_DISK_ASYNC=1: the real writer thread, held until the measured write time has passed
     double queue_mib = 0;   // 0 = the measured queue of the run (8192 MiB real); smaller = a queue that fills up
-    bool drop = false;      // LLAMA_CACHE_DISK_ASYNC_FULL=drop
     bool noblock = false;   // LLAMA_CACHE_DISK_ASYNC_FULL=soft (T20-SAVEQ: a full queue does not stall the main loop); false = off, the older rule
     bool touch = true;      // a restored disk entry moves to the recently used end (base since #210); false = write order (FIFO)
     const double * write_s = nullptr; // measured job durations (async); default 5 s
@@ -146,7 +145,7 @@ struct replay_result {
     double reprocessed_followup = 0; // sum over follow-up turns of the tokens that were not cached
     int    n_disk_hits = 0, n_ram_hits = 0, n_waited = 0;
     std::vector<std::pair<int, int>> misses;   // (user, turn)
-    uint64_t n_sync_fallback = 0, n_dropped = 0; // full-queue handling (async arms)
+    uint64_t n_sync_fallback = 0; // full-queue handling (async arms)
     uint64_t peak_extra_bytes = 0;             // peak bytes held outside the RAM cache (queued spills)
 };
 
@@ -219,7 +218,7 @@ static replay_result run_replay(const replay_cfg & rc, const sched_ev * sched, s
     common_set_env("LLAMA_CACHE_DISK_ASYNC", rc.async ? "1" : "");
     common_set_env("LLAMA_CACHE_DISK_ASYNC_QUEUE_MIB", std::to_string((uint64_t) ((rc.queue_mib > 0 ? rc.queue_mib : W->queue_mib) / 256.0)).c_str());
     common_set_env("LLAMA_CACHE_DISK_ASYNC_MBPS", "");
-    common_set_env("LLAMA_CACHE_DISK_ASYNC_FULL", rc.drop ? "drop" : rc.noblock ? "soft" : "off");
+    common_set_env("LLAMA_CACHE_DISK_ASYNC_FULL", rc.noblock ? "soft" : "off");
     const uint64_t ram_limit = scaled_mib(W->ram_mib), disk_limit = scaled_mib(W->disk_mib);
     server_prompt_cache cache((int32_t) (ram_limit / MIB), 0);
     cache.limit_size = ram_limit;
@@ -390,8 +389,7 @@ static replay_result run_replay(const replay_cfg & rc, const sched_ev * sched, s
         gate.release_all();
         cache.disk_async->drain();
         res.n_sync_fallback = cache.disk_async->n_spill_sync_fallback;
-                res.n_dropped = cache.disk_async->n_spill_dropped;
-    }
+            }
     return res;
 }
 
@@ -440,7 +438,9 @@ int main() {
     const replay_result nb_B  = run_replay(cfg_of("noblock_B_writeorder", true, false, true), SCHED_DEEP_B, nB, root);
     const replay_result nb_Al = run_replay(cfg_of("noblock_A_lru",        true, true,  true), SCHED_DEEP_A, nA, root);
     const replay_result nb_Bl = run_replay(cfg_of("noblock_B_lru",        true, true,  true), SCHED_DEEP_B, nB, root);
-    // a queue that is too small for the trace (6000 MiB real: one ~5.7 GiB entry) so the full-queue rule runs for real
+    // a queue that is too small for the trace (6144 MiB real = 24 MiB at the replay scale, exactly representable: one ~5.7 GiB entry) so the full-queue rule runs for real
+    static const double SMALL_QUEUE_MIB = 6144;
+    CHECK((uint64_t) (SMALL_QUEUE_MIB / 256.0) * 256 == (uint64_t) SMALL_QUEUE_MIB); // the value the env gets is the value printed and asserted
     replay_cfg q_old_c = cfg_of("smallq_old_A", true, false, false), q_new_c = cfg_of("smallq_noblock_A", true, false, true);
     replay_cfg q_old_cB = cfg_of("smallq_old_B", true, false, false), q_new_cB = cfg_of("smallq_noblock_B", true, false, true);
     // and a slow disk (every background write takes 90 s of the trace's clock, the measured ones 3 to 12 s)
@@ -450,16 +450,8 @@ int main() {
         c->write_s = SLOW_WRITE_S;
         c->n_write_s = 64;
     }
-    replay_cfg q_drop_cA = cfg_of("smallq_drop_A", true, false, true), q_drop_cB = cfg_of("smallq_drop_B", true, false, true);
-    for (replay_cfg * c : {&q_drop_cA, &q_drop_cB}) {
-        c->drop = true;
-        c->write_s = SLOW_WRITE_S;
-        c->n_write_s = 64;
-        c->queue_mib = 6000;
-    }
-    q_old_c.queue_mib = q_new_c.queue_mib = q_old_cB.queue_mib = q_new_cB.queue_mib = 6000;
+    q_old_c.queue_mib = q_new_c.queue_mib = q_old_cB.queue_mib = q_new_cB.queue_mib = SMALL_QUEUE_MIB;
     const replay_result q_old_A = run_replay(q_old_c, SCHED_DEEP_A, nA, root), q_new_A = run_replay(q_new_c, SCHED_DEEP_A, nA, root);
-    const replay_result q_drop_A = run_replay(q_drop_cA, SCHED_DEEP_A, nA, root), q_drop_B = run_replay(q_drop_cB, SCHED_DEEP_B, nB, root);
     const replay_result q_old_B = run_replay(q_old_cB, SCHED_DEEP_B, nB, root), q_new_B = run_replay(q_new_cB, SCHED_DEEP_B, nB, root);
     printf("-- deep trace, 6 users, 2 slots, schedule A = the sync arm's, B = the prefetch arm's (measured)\n");
     print_result("sync tier, write order, sched A", sync_A);
@@ -506,24 +498,19 @@ int main() {
     }
     // 3c. a queue that fills up: the older rule writes on the main loop, noblock queues the entry over the cap instead,
     //     finds the same entries, and its extra RAM stays under cap + one entry
-    print_result("small queue (6000 MiB), 90 s writes, older rule, sched A", q_old_A);
-    print_result("small queue (6000 MiB), 90 s writes, noblock,    sched A", q_new_A);
-    print_result("small queue (6000 MiB), 90 s writes, older rule, sched B", q_old_B);
-    print_result("small queue (6000 MiB), 90 s writes, noblock,    sched B", q_new_B);
+    print_result("small queue (6144 MiB), 90 s writes, older rule, sched A", q_old_A);
+    print_result("small queue (6144 MiB), 90 s writes, noblock,    sched A", q_new_A);
+    print_result("small queue (6144 MiB), 90 s writes, older rule, sched B", q_old_B);
+    print_result("small queue (6144 MiB), 90 s writes, noblock,    sched B", q_new_B);
     printf("small queue, main-loop sync writes: older rule A %" PRIu64 " B %" PRIu64 " | noblock A %" PRIu64 " B %" PRIu64 "\n",
            q_old_A.n_sync_fallback, q_old_B.n_sync_fallback, q_new_A.n_sync_fallback, q_new_B.n_sync_fallback);
-    print_result("small queue (6000 MiB), 90 s writes, DROP,       sched A", q_drop_A);
-    print_result("small queue (6000 MiB), 90 s writes, DROP,       sched B", q_drop_B);
-    printf("small queue, drop mode: disk copies skipped A %" PRIu64 " B %" PRIu64 ", main-loop sync writes %" PRIu64 " / %" PRIu64 "\n",
-           q_drop_A.n_dropped, q_drop_B.n_dropped, q_drop_A.n_sync_fallback, q_drop_B.n_sync_fallback);
-    CHECK(q_drop_A.n_sync_fallback == 0 && q_drop_B.n_sync_fallback == 0 && q_drop_A.n_dropped > 0); // never a stall, and every skip is counted
-    CHECK(q_drop_A.peak_extra_bytes <= scaled_mib(6000) + scaled_mib(6300));
+    printf("small queue effective: %.0f MiB real = %.0f MiB at replay scale\n", SMALL_QUEUE_MIB, (double) (uint64_t) (SMALL_QUEUE_MIB / 256.0));
     CHECK(q_old_A.n_sync_fallback + q_old_B.n_sync_fallback > 0);                      // the test does fill the queue
     CHECK(q_new_A.n_sync_fallback < q_old_A.n_sync_fallback);                          // and the new rule does not stall where the old one did
     CHECK(q_new_A.n_sync_fallback + q_new_B.n_sync_fallback < q_old_A.n_sync_fallback + q_old_B.n_sync_fallback);
     CHECK(q_new_A.n_full_miss <= q_old_A.n_full_miss && q_new_B.n_full_miss <= q_old_B.n_full_miss);
     CHECK(q_new_A.reprocessed_followup <= q_old_A.reprocessed_followup && q_new_B.reprocessed_followup <= q_old_B.reprocessed_followup);
-    CHECK(q_new_A.peak_extra_bytes <= scaled_mib(6000) + scaled_mib(6300) && q_new_B.peak_extra_bytes <= scaled_mib(6000) + scaled_mib(6300));
+    CHECK(q_new_A.peak_extra_bytes <= scaled_mib(SMALL_QUEUE_MIB) + scaled_mib(6300) && q_new_B.peak_extra_bytes <= scaled_mib(SMALL_QUEUE_MIB) + scaled_mib(6300));
     // 4. the request order of the prefetch arm (the oldest request goes behind the others) loses sessions to the disk limit with
     //    the SYNCHRONOUS tier as well: it is not an async-writer problem. The measured prefetch arm lost user 1 turn 1 and user 3 turn 3.
     CHECK(sync_B.n_full_miss >= 1);

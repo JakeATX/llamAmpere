@@ -129,7 +129,10 @@ public:
 
     // true: queued (the payload was moved from). false: queue full, stopped, or not started; payload untouched.
     // An empty queue always accepts one job, so an entry larger than the cap still goes through the thread.
-    bool submit(Payload && payload, Meta meta, uint64_t bytes, uint64_t * id_out = nullptr) {
+    // pending_out: the pending bytes right after this job was admitted (incl. it), read under the queue's lock;
+    // overshoot_out: true when the soft cap took it over the cap.
+    bool submit(Payload && payload, Meta meta, uint64_t bytes, uint64_t * id_out = nullptr, uint64_t * pending_out = nullptr,
+                bool * overshoot_out = nullptr) {
         std::lock_guard<std::mutex> lock(mu);
         if (stopping) {
             return false;
@@ -139,8 +142,8 @@ public:
             n_rejected++;
             return false;
         }
-        if (overshoot) {
-            n_overshoot_++;
+        if (overshoot_out) {
+            *overshoot_out = overshoot;
         }
         if (!thread.joinable()) {
             thread = std::thread([this]() { loop(); });
@@ -154,6 +157,9 @@ public:
             *id_out = j.id;
         }
         jobs.push_back(std::move(j));
+        if (pending_out) {
+            *pending_out = pending_bytes_locked();
+        }
         cv_work.notify_one();
         return true;
     }
@@ -163,12 +169,6 @@ public:
     // queue then holds less than cap + min(single_max, cap) bytes, and a full queue is reached later: a save that would have waited for
     // the writer goes in.
     void set_soft_overshoot(bool on) { soft_overshoot = on; }
-
-    // would a job of `bytes` be accepted right now? (the answer can change before the submit; submit() decides)
-    bool would_accept(uint64_t bytes) const {
-        std::lock_guard<std::mutex> lock(mu);
-        return !stopping && accepts_locked(pending_bytes_locked(), !jobs.empty(), bytes, nullptr);
-    }
 
     // finished jobs since the last call (in completion order)
     void poll(std::vector<result> & out) {
@@ -284,7 +284,6 @@ public:
     // counters
     uint64_t n_submitted() const { std::lock_guard<std::mutex> lock(mu); return next_id; }
     uint64_t n_rejected_full() const { std::lock_guard<std::mutex> lock(mu); return n_rejected; }
-    uint64_t n_overshoot() const { std::lock_guard<std::mutex> lock(mu); return n_overshoot_; }
 
 private:
     struct job {
@@ -395,7 +394,6 @@ private:
     std::thread             thread;
     uint64_t next_id    = 1;
     uint64_t n_rejected = 0;
-    uint64_t n_overshoot_ = 0;
     bool     soft_overshoot = false;
     bool     running  = false;
     bool     stopping = false;

@@ -2765,10 +2765,8 @@ bool server_prompt_cache::disk_open(const std::string & dir, const std::string &
                     bound_mib < 0 ? "bounded by live host RAM (fit-ram) or unlimited cache" :
                             string_format("at most %.0f MiB", bound_mib).c_str(),
                     !ac.noblock ? "policy: older rule, a full queue means a synchronous write (LLAMA_CACHE_DISK_ASYNC_FULL=off)" :
-                    ac.drop_when_full ? (fit_ram ? "policy: drop (no overshoot in fit-ram mode): a full queue skips the disk copy, counted" :
-                                                   "policy: drop: a queue below its cap takes one entry over it, a full queue skips the disk copy, counted") :
-                                        (fit_ram ? "policy: soft (no overshoot in fit-ram mode): a full queue means a synchronous write" :
-                                                   "policy: soft: a queue below its cap takes one entry over it, a full queue means a synchronous write"));
+                    fit_ram ? "policy: soft (no overshoot in fit-ram mode): a full queue means a synchronous write" :
+                              "policy: soft: a queue below its cap takes one entry over it, a full queue means a synchronous write");
         }
     }
 

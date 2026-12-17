@@ -1357,10 +1357,8 @@ bool server_prompt_disk_async::config_from_env(config & c) {
     if ((e = getenv("LLAMA_CACHE_DISK_ASYNC_FULL")) && *e) {
         if (strcmp(e, "0") == 0 || strcmp(e, "off") == 0) {
             c.noblock = false;
-        } else if (strcmp(e, "drop") == 0) {
-            c.drop_when_full = true;
         } else if (strcmp(e, "1") != 0 && strcmp(e, "on") != 0 && strcmp(e, "soft") != 0) {
-            SRV_WRN("LLAMA_CACHE_DISK_ASYNC_FULL=%s is not off | soft | drop, using soft\n", e);
+            SRV_WRN("LLAMA_CACHE_DISK_ASYNC_FULL=%s is not off | soft, using soft\n", e);
         }
     }
     return true;
@@ -1425,32 +1423,6 @@ bool server_prompt_disk_async::spill(llama_tokens && tokens, int32_t loop_passes
         return true;
     }
 
-    // drop mode (LLAMA_CACHE_DISK_ASYNC_FULL=drop): the size is known before the plan exists (the file adds a small header); when
-    // the queue would refuse it, skip the disk copy now, before any accounting is made. The payload is freed inside the timing.
-    const size_t n_tokens_new = tokens.size();
-    const auto drop = [&](uint64_t bytes) {
-        n_spill_dropped++;
-        bytes_spill_dropped += bytes;
-        if ((n_spill_dropped & (n_spill_dropped - 1)) == 0) { // 1st, 2nd, 4th, 8th ...
-            SRV_WRN("prompt cache disk tier: async write queue full, the %zu-token prompt (%.1f MiB) is NOT saved to disk "
-                    "(LLAMA_CACHE_DISK_ASYNC_FULL=drop; %" PRIu64 " dropped so far, %.1f MiB)\n",
-                    n_tokens_new, bytes / (1024.0 * 1024.0), n_spill_dropped, bytes_spill_dropped / (1024.0 * 1024.0));
-        }
-        p = spill_payload();
-        tokens = llama_tokens();
-        log_blocked("(dropped, queue full)", 0);
-    };
-    if (writer && cfg.noblock && cfg.drop_when_full) {
-        uint64_t est = (uint64_t) p.main.size() + p.drft.size() + p.spec.size() + n_tokens_new * sizeof(llama_token);
-        for (const auto & c : p.checkpoints) {
-            est += (uint64_t) c.data_tgt.size() + c.data_dft.size() + c.data_spec.size();
-        }
-        if (!writer->would_accept(est)) {
-            drop(est);
-            return false;
-        }
-    }
-
     server_prompt_disk_tier::write_plan plan;
     switch (tier.prepare_write(tokens, p.main, p.drft, p.checkpoints, p.spec, p.lora_scales, ram_budget, nullptr, loop_passes,
                                writer != nullptr, plan)) {
@@ -1466,22 +1438,19 @@ bool server_prompt_disk_async::spill(llama_tokens && tokens, int32_t loop_passes
 
     if (writer) {
         const uint64_t total = plan.total;
-        if (writer->submit(std::move(p), plan, total)) {
-            if (writer->n_overshoot() > n_overshoot_logged) {
-                n_overshoot_logged = writer->n_overshoot();
-                if ((n_overshoot_logged & (n_overshoot_logged - 1)) == 0) { // 1st, 2nd, 4th ...
-                    SRV_INF("prompt cache disk tier: async spill NOBLOCK ENGAGED: the queue was full (%.1f MiB pending incl. this %.1f MiB entry) "
-                            "and took the entry over its cap instead of a synchronous write (%" PRIu64 " so far)\n",
-                            writer->pending_bytes() / (1024.0 * 1024.0), total / (1024.0 * 1024.0), n_overshoot_logged);
+        uint64_t pending_after = 0;
+        bool     overshoot = false;
+        if (writer->submit(std::move(p), plan, total, nullptr, &pending_after, &overshoot)) {
+            if (overshoot) {
+                n_spill_overshoot++;
+                if ((n_spill_overshoot & (n_spill_overshoot - 1)) == 0) { // 1st, 2nd, 4th ...
+                    SRV_INF("prompt cache disk tier: async spill NOBLOCK ENGAGED: the queue was below its cap and took this %.1f MiB entry over it "
+                            "(%.1f MiB pending after admission) instead of a synchronous write (%" PRIu64 " so far)\n",
+                            total / (1024.0 * 1024.0), pending_after / (1024.0 * 1024.0), n_spill_overshoot);
                 }
             }
             log_blocked("queued", total);
             return true;
-        }
-        if (cfg.noblock && cfg.drop_when_full) { // the estimate was a little low: release the plan and skip
-            tier.commit_write(plan, false, 0);
-            drop(total);
-            return false;
         }
         // queue full: write here, as without the layer; the RAM the queue may hold stays bounded
         if (((n_spill_sync_fallback + 1) & n_spill_sync_fallback) == 0) { // 1st, 2nd, 4th, 8th ... fallback
@@ -1532,6 +1501,5 @@ std::string server_prompt_disk_async::summary() const {
                          "%" PRIu64 " waited for a pending write (%.1f ms)",
                          n_spill_async, bytes_spill_async / (1024.0 * 1024.0), us_spill_write / 1e6, n_spill_sync_fallback, n_spill_dup, n_spill_failed,
                          us_spill_main / 1000.0, n_spill_waited, us_wait_pending / 1000.0) +
-           (cfg.noblock ? string_format(", full-queue: %" PRIu64 " over the cap, %" PRIu64 " dropped (%.1f MiB)",
-                         writer ? writer->n_overshoot() : 0, n_spill_dropped, bytes_spill_dropped / (1024.0 * 1024.0)) : std::string());
+           (cfg.noblock ? string_format(", %" PRIu64 " queued over the cap", n_spill_overshoot) : std::string());
 }
