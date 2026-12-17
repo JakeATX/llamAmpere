@@ -1254,6 +1254,12 @@ static bool common_params_parse_ex(int argc, char ** argv, common_params_context
     params.moe_cache.parse_layer = 2;
     parse_cli_args();
 
+    if (!(2 <= params.agent_loop_warn && params.agent_loop_warn <= params.agent_loop_block && params.agent_loop_block <= 64)) {
+        throw std::invalid_argument(string_format(
+            "agent loop guard needs 2 <= --agent-loop-warn <= --agent-loop-block <= 64 (got warn %d, block %d)",
+            params.agent_loop_warn, params.agent_loop_block));
+    }
+
     if (!card_remap.empty()) {
         params.card_preset = card_remap;
     }
@@ -5506,6 +5512,32 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         [](common_params & params, int value) {
             if (value < 1) { throw std::invalid_argument("loop guard span must be positive"); }
             params.loop_guard_span = value;
+        }
+    ).set_examples({LLAMA_EXAMPLE_SERVER}));
+    add_opt(common_arg(
+        {"--agent-loop-guard"}, "off|warn|block",
+        "agent failure-loop protection on chat requests (default: off; a cycle of p calls can be seen at most 64/p times). warn: append a notice at the end of the prompt when the history shows the same tool call failing repeatedly; block: also drop such a call from a non-streaming reply. Per request: agent_loop_guard",
+        [](common_params & params, const std::string & value) {
+            if (value == "off") { params.agent_loop_mode = 0; }
+            else if (value == "warn") { params.agent_loop_mode = 1; }
+            else if (value == "block") { params.agent_loop_mode = 2; }
+            else { throw std::invalid_argument("--agent-loop-guard expects off, warn or block"); }
+        }
+    ).set_examples({LLAMA_EXAMPLE_SERVER}));
+    add_opt(common_arg(
+        {"--agent-loop-warn"}, "N",
+        string_format("failing identical tool-call attempts before the warning (default: %d, min 2)", params.agent_loop_warn),
+        [](common_params & params, int value) {
+            if (value < 2) { throw std::invalid_argument("agent loop warn must be at least 2"); }
+            params.agent_loop_warn = value;
+        }
+    ).set_examples({LLAMA_EXAMPLE_SERVER}));
+    add_opt(common_arg(
+        {"--agent-loop-block"}, "N",
+        string_format("failing identical tool-call attempts before a new identical call is blocked (default: %d)", params.agent_loop_block),
+        [](common_params & params, int value) {
+            if (value < 2) { throw std::invalid_argument("agent loop block must be at least 2"); }
+            params.agent_loop_block = value;
         }
     ).set_examples({LLAMA_EXAMPLE_SERVER}));
     add_opt(common_arg(
