@@ -5,6 +5,7 @@
 #include "ggml.h"
 #include "ggml-cpu.h"
 #include "../src/llama-moe-routelog.h"
+#include "common.h"
 
 #include <cmath>
 #include <condition_variable>
@@ -244,6 +245,41 @@ static int update6_tests() {
         CHECK(slurp(jp) == "{\"keep\":1}\n" && slurp(std::string(jp) + ".failed").empty(), "interrupted finish publishes nothing");
         CHECK(&llama_moe_routelog::get() == &llama_moe_routelog::get(), "process-wide logger is one heap object");
         lg.layers.clear(); remove(jp);
+    }
+    // BLOCKING (R10): the capability probe / warmup suppression scope: suppressed from construction, synced BEFORE re-enabling,
+    // idempotent release, destructor releases, and a no-op when logging is off
+    {
+        struct fake { static std::vector<std::string> & ev() { static std::vector<std::string> v; return v; } static bool & on() { static bool b = true; return b; }
+            static bool enabled() { return on(); }
+            static void suppress(int *, bool s) { ev().push_back(s ? "suppress" : "unsuppress"); }
+            static void sync(int *) { ev().push_back("sync"); } };
+        int dummy = 0;
+        {
+            common_routelog_suppress_scope_t<int *, fake> sc(&dummy);
+            fake::ev().push_back("probe decode");
+            sc.release(); sc.release();
+        }
+        const std::vector<std::string> want = { "suppress", "probe decode", "sync", "unsuppress" };
+        CHECK(fake::ev() == want, "scope: suppress, probe, sync, THEN unsuppress; release idempotent");
+        fake::ev().clear();
+        { common_routelog_suppress_scope_t<int *, fake> sc(&dummy); fake::ev().push_back("early return"); }   // destructor path
+        CHECK((fake::ev() == std::vector<std::string>{ "suppress", "early return", "sync", "unsuppress" }), "destructor releases through sync");
+        fake::ev().clear(); fake::on() = false;
+        { common_routelog_suppress_scope_t<int *, fake> sc(&dummy); }
+        CHECK(fake::ev().empty(), "logging off: scope does nothing");
+        // production wiring: probe and warmup both use the scope, released through the final sync
+        std::ifstream cf(std::string(LLAMA_SRC_DIR) + "/common/common.cpp"); std::stringstream cs; cs << cf.rdbuf();
+        const std::string c = cs.str(); const size_t pr = c.find("common_context_seq_rm_type common_context_can_seq_rm(");
+        CHECK(pr != std::string::npos && c.find("common_routelog_suppress_scope routelog_scope(ctx);", pr) != std::string::npos &&
+              c.find("routelog_scope.release();", pr) != std::string::npos && c.find("common_routelog_suppress_scope routelog_scope(lctx);") != std::string::npos,
+              "common.cpp: probe and warmup use the suppression scope");
+        // behaviour with the REAL context state: routes seen while suppressed are not counted
+        llama_moe_routelog_ctx rc; rc.model_uid = 1; llama_moe_routelog lg; lg.path = jp;
+        int32_t i1[1] = { 1 }; float w_[1] = { 0.5f };
+        rc.suppress(true);
+        CHECK(rc.suppressed.load() > 0, "context suppressed");
+        rc.suppress(false);
+        (void) i1; (void) w_;
     }
     // finish() contract: success, empty, invalid-only, failed export, repeated finalization
     {

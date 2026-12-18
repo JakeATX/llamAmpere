@@ -3781,12 +3781,7 @@ common_init_result_ptr common_init_from_params(common_params & params, bool mode
 
     if (params.warmup) {
         // warmup routes are not calibration traffic: this context's logging is suppressed while it warms up (only when logging is on)
-        struct routelog_warmup_scope {
-            llama_context * c;
-            explicit routelog_warmup_scope(llama_context * ctx) : c(llama_moe_routelog_enabled() ? ctx : nullptr) { if (c) llama_moe_routelog_suppress(c, true); }
-            void release() { if (c) { llama_synchronize(c); llama_moe_routelog_suppress(c, false); c = nullptr; } }
-            ~routelog_warmup_scope() { release(); }
-        } routelog_scope(lctx);   // released before the context is freed on the failure path and at the end of the block
+        common_routelog_suppress_scope routelog_scope(lctx);   // released before the context is freed on the failure path and at the end of the block
         COM_TRC("%s", "warming up the model with an empty run - please wait ... (--no-warmup to disable)\n");
 
         std::vector<llama_token> tmp;
@@ -3923,6 +3918,9 @@ common_context_seq_rm_type common_context_can_seq_rm(llama_context * ctx) {
 
     common_context_seq_rm_type res = COMMON_CONTEXT_SEQ_RM_TYPE_PART;
 
+    // the two dummy tokens are not calibration traffic: suppressed through the final sync (opt-in routed-expert log)
+    common_routelog_suppress_scope routelog_scope(ctx);
+
     llama_memory_clear(mem, true);
 
     // eval 2 tokens to check if the context is compatible
@@ -3956,6 +3954,7 @@ common_context_seq_rm_type common_context_can_seq_rm(llama_context * ctx) {
 done:
     llama_memory_clear(mem, true);
     llama_synchronize(ctx);
+    routelog_scope.release();
 
     return res;
 }

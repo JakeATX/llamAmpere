@@ -1602,6 +1602,26 @@ enum common_context_seq_rm_type {
 // note: clears the memory of the context
 common_context_seq_rm_type common_context_can_seq_rm(llama_context * ctx);
 
+// Opt-in routed-expert traffic log (LLAMA_MOE_ROUTE_LOG): any decode that is not user traffic (warmup, the seq_rm capability
+// probe) runs inside one of these scopes. The context is suppressed from construction until release() (or the destructor), which
+// waits for the context to finish (sync) BEFORE re-enabling the log, so no async route of the probe lands after the scope.
+// Only active when logging is on; idempotent release. Ops = how to talk to the context (the real one below; tests inject a fake).
+template <class Ctx, class Ops>
+struct common_routelog_suppress_scope_t {
+    Ctx c;
+    explicit common_routelog_suppress_scope_t(Ctx ctx) : c(Ops::enabled() ? ctx : nullptr) { if (c) Ops::suppress(c, true); }
+    void release() { if (c) { Ops::sync(c); Ops::suppress(c, false); c = nullptr; } }
+    ~common_routelog_suppress_scope_t() { release(); }
+    common_routelog_suppress_scope_t(const common_routelog_suppress_scope_t &) = delete;
+    common_routelog_suppress_scope_t & operator=(const common_routelog_suppress_scope_t &) = delete;
+};
+struct common_llama_routelog_ops {
+    static bool enabled() { return llama_moe_routelog_enabled(); }
+    static void suppress(llama_context * c, bool on) { llama_moe_routelog_suppress(c, on); }
+    static void sync(llama_context * c) { llama_synchronize(c); }
+};
+using common_routelog_suppress_scope = common_routelog_suppress_scope_t<llama_context *, common_llama_routelog_ops>;
+
 struct common_memory {
     llama_context * ctx_tgt = nullptr;
     llama_context * ctx_dft = nullptr;
