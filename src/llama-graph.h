@@ -281,6 +281,7 @@ public:
     bool can_reuse(const llm_graph_params & params) override { GGML_UNUSED(params); return true; }
 
     ggml_tensor * scale = nullptr; // F32 [1]
+    std::vector<int32_t> layers;   // model layers whose router got the prior in this graph
     const llama_moe_cache * moe_cache;
 };
 
@@ -2062,7 +2063,7 @@ struct llm_graph_context {
     // [B2] static 2-bucket fixed-stride hot/cold expert split (llama-moe-bucket.h); consumed by build_moe_ffn
     mutable llama_moe_bucket_split moe_bucket;
     mutable bool          moe_defer_reduce     = false;
-    mutable ggml_tensor * moe_prior_scale = nullptr; // [CACHE-PRIOR] graph-input scale shared by all layers of this graph
+    mutable llm_graph_input_cache_prior * moe_prior_inp = nullptr; // [CACHE-PRIOR] graph input (scale + attached layers) shared by all layers
     mutable ggml_tensor * moe_ssd_skip_weights = nullptr; // [B2][SSD-SKIP] router weights forwarded only to build_moe_cache_slots
     mutable bool          moe_last_ep2         = false; // true if the last deferred-reduce build_moe_ffn ran under EP2
     mutable bool          moe_b1_bypass        = false; // [B1] hot bank call inside the routing phase: compute it now

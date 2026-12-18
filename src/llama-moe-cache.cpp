@@ -976,6 +976,8 @@ struct llama_moe_cache::impl {
     bool                               prior_decode_tag = false; // GENERATION tag of the current llama_decode()
     bool                               prior_exec_on    = false; // this compute multiplies the prior by 1 (snapshot valid)
     std::vector<std::vector<uint8_t>>  prior_res_snap;   // residency consumed by this compute's router (copy of prior_bucket_res)
+    std::vector<std::vector<int32_t>>  prior_canon_members; // [canonical cil] -> cil of every visit sharing it (lazy)
+    std::vector<uint8_t>               prior_layer_on;   // [n_model_layers] this compute's graph attached the prior to the layer
     std::vector<int32_t>               prior_nz_snap;    // [n_model_layers] nonzero bonus entries the router consumed
     std::vector<std::vector<float>>    prior_host;       // [n_model_layers][n_expert] latest uploaded bonus
     std::vector<std::vector<uint8_t>>  prior_bucket_res; // [layers.size()][n_bucket] pre-step residency (0/1/2)
@@ -1116,6 +1118,19 @@ struct llama_moe_cache::impl {
         prior_dirty_all = false;
     }
 
+    // the refreshes that residency changes outside the lookup callbacks (KVTAIL, rounds, staged swaps, RAM-tier evictions)
+    // left pending: done BEFORE the execution snapshot, so the router and the accounting see the same residency
+    void cache_prior_refresh_pending() {
+        if (!prior_on || is_suspended) {
+            return;
+        }
+        const bool ram_evicted = prior_ram_bonus > 0.0f && ram_tier != nullptr &&
+                ram_tier->stats().evictions != prior_last_ram_evictions;
+        if (prior_dirty_all || ram_evicted) {
+            cache_prior_refresh_all(true);
+        }
+    }
+
     void cache_prior_snapshot() {
         prior_res_snap = prior_bucket_res;
         for (size_t mil = 0; mil < prior_host.size() && mil < prior_nz_snap.size(); ++mil) {
@@ -1139,7 +1154,8 @@ struct llama_moe_cache::impl {
         }
         // Account picks only for a compute whose router consumed the prior (scale 1), against the snapshot the router saw
         // (a B2 layer's second bucket callback must not see the first bucket's refresh).
-        if (prior_exec_on && (size_t) cil < prior_res_snap.size() && !prior_res_snap[cil].empty()) {
+        if (prior_exec_on && (size_t) model_il < prior_layer_on.size() && prior_layer_on[(size_t) model_il] != 0 &&
+                (size_t) cil < prior_res_snap.size() && !prior_res_snap[cil].empty()) {
             const auto & bres = prior_res_snap[cil];
             if (!prior_engaged_logged) {
                 const int nz = prior_nz_snap[model_il];
@@ -1164,20 +1180,33 @@ struct llama_moe_cache::impl {
                 }
             }
         }
-        // Refresh current layer PLUS any peer layers in the shared cache group whose slots were evicted.
-        cache_prior_refresh_layer(model_il, false);
-        if (!prior_upd.empty()) {
-            std::vector<int32_t> touched;
-            touched.push_back(model_il);
-            for (const auto & kv : prior_upd) {
-                const int32_t omil = (int32_t) ((size_t) lru_for_keys.key_layer(kv.first) % n_model_layers);
+        // Refresh every visit (model layer) that shares a canonical cache layer with a changed one: this layer's own
+        // canonical set (it just admitted/touched experts) and every canonical layer a plan() evicted from. A looped layer's
+        // visits share expert tensors and LRU keys but each owns a prior tensor.
+        std::vector<int32_t> touched;
+        auto refresh_canon = [&](int32_t canon_cil) {
+            if (prior_canon_members.empty()) {
+                prior_canon_members = llama_moe_cache_canon_members(canon);
+            }
+            if (canon_cil < 0 || (size_t) canon_cil >= prior_canon_members.size()) {
+                return;
+            }
+            for (int32_t c : prior_canon_members[(size_t) canon_cil]) {
+                const int32_t omil = (int32_t) ((size_t) c % n_model_layers);
                 if (std::find(touched.begin(), touched.end(), omil) == touched.end()) {
                     touched.push_back(omil);
                     cache_prior_refresh_layer(omil, false);
                 }
             }
-            prior_upd.clear();
+        };
+        touched.push_back(model_il);
+        cache_prior_refresh_layer(model_il, false);
+        refresh_canon(canon[cil]);
+        for (const auto & kv : prior_upd) {
+            const int32_t kl = lru_for_keys.key_layer(kv.first);
+            refresh_canon(kl >= 0 && (size_t) kl < canon.size() ? canon[kl] : kl);
         }
+        prior_upd.clear();
     }
     // bytes one cached expert of the host tensor t takes on a device: the whole expert, or under the split the
     // largest per-card slice of it
@@ -1620,6 +1649,7 @@ struct llama_moe_cache::impl {
             prior_b2_hot_gpu.assign(n_model_layers, 0u);
             prior_b2_cold_gpu.assign(n_model_layers, 0u);
             prior_nz_snap.assign(n_model_layers, 0);
+            prior_layer_on.assign(n_model_layers, 0u);
             prior_host.assign(n_model_layers, {});
             prior_bucket_res.assign(layers.size(), {});
             for (const group & g : groups) {
@@ -2568,6 +2598,7 @@ struct llama_moe_cache::impl {
                     stats_small.bytes += bank->nb[2];
                 }
                 n_swap++;
+                prior_dirty_all = true; // [CACHE-PRIOR] out-of-band admission: re-derive the bonuses before the next compute
             }
             g.nw_busy = n_swap;
             if (n_swap > 0) {
@@ -2628,6 +2659,7 @@ struct llama_moe_cache::impl {
     }
 
     void seed_load(const char * path) {
+        prior_dirty_all = true; // [CACHE-PRIOR]
         if (ep2) {
             LLAMA_LOG_WARN("%s: [EP2] LLAMA_MOE_CACHE_SEED skipped under EP2\n", __func__);
             return;
@@ -3839,6 +3871,7 @@ struct llama_moe_cache::impl {
                     stats_small.bytes += bank->nb[2];
                 }
                 n_swap++;
+                prior_dirty_all = true; // [CACHE-PRIOR] out-of-band admission: re-derive the bonuses before the next compute
             }
             // a backlog: the budget ran out while the next candidate would still have beaten the coldest slot
             bool backlog = false;
@@ -5423,13 +5456,7 @@ int32_t llama_moe_cache::og_prefetch_k() const {
 }
 
 void llama_moe_cache::og_prepare() {
-    if (pimpl->prior_on && !pimpl->is_suspended) {
-        const bool ram_evicted = pimpl->prior_ram_bonus > 0.0f && pimpl->ram_tier != nullptr &&
-                pimpl->ram_tier->stats().evictions != pimpl->prior_last_ram_evictions;
-        if (pimpl->prior_dirty_all || ram_evicted) {
-            pimpl->cache_prior_refresh_all(true);
-        }
-    }
+    pimpl->cache_prior_refresh_pending();
     bool any_pf = false;
     for (const auto & p : pimpl->og_devs) {
         if (p && p->prefetch_active()) {
@@ -5468,15 +5495,23 @@ ggml_tensor * llama_moe_cache::get_cache_prior_bias(int32_t model_il) const {
 
 void llama_moe_cache::cache_prior_set_decode(bool generation) const {
     pimpl->prior_decode_tag = generation;
+    std::fill(pimpl->prior_layer_on.begin(), pimpl->prior_layer_on.end(), 0u);
     pimpl->prior_exec_on    = false; // no snapshot is valid until a graph input marks this compute eligible
 }
 
-float llama_moe_cache::cache_prior_exec_begin(int64_t n_tokens) const {
+float llama_moe_cache::cache_prior_exec_begin(int64_t n_tokens, const std::vector<int32_t> & layers) const {
     impl & m = *pimpl;
     const bool on = m.prior_on && !m.is_suspended && llama_moe_cache_prior_eligible(m.prior_decode_tag, n_tokens);
     m.prior_exec_on = on;
+    std::fill(m.prior_layer_on.begin(), m.prior_layer_on.end(), 0u);
     if (on) {
+        m.cache_prior_refresh_pending();
         m.cache_prior_snapshot();
+        for (int32_t il : layers) {
+            if (il >= 0 && (size_t) il < m.prior_layer_on.size()) {
+                m.prior_layer_on[(size_t) il] = 1u;
+            }
+        }
     }
     return on ? 1.0f : 0.0f;
 }

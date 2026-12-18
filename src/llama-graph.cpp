@@ -567,7 +567,7 @@ bool llm_graph_input_pos::can_reuse(const llm_graph_params & params) {
 }
 
 void llm_graph_input_cache_prior::set_input(const llama_ubatch * ubatch) {
-    const float v = moe_cache->cache_prior_exec_begin((int64_t) ubatch->n_tokens);
+    const float v = moe_cache->cache_prior_exec_begin((int64_t) ubatch->n_tokens, layers);
     ggml_backend_tensor_set(scale, &v, 0, sizeof(float));
 }
 
@@ -4144,15 +4144,16 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
             moe_cache->cache_prior_admits(il, n_tokens, n_expert_used)) {
         ggml_tensor * prior_b = moe_cache->get_cache_prior_bias(il);
         if (prior_b != nullptr && prior_b->ne[0] == selection_probs->ne[0]) {
-            if (moe_prior_scale == nullptr) {
+            if (moe_prior_inp == nullptr) {
                 auto inp = std::make_unique<llm_graph_input_cache_prior>(moe_cache);
                 inp->scale = ggml_new_tensor_1d(ctx0, GGML_TYPE_F32, 1);
                 ggml_set_input(inp->scale);
                 cb(inp->scale, "moe_cache_prior_scale", -1);
-                moe_prior_scale = inp->scale;
+                moe_prior_inp = inp.get();
                 res->add_input(std::move(inp));
             }
-            selection_probs = llama_moe_cache_prior_apply(ctx0, selection_probs, prior_b, moe_prior_scale);
+            moe_prior_inp->layers.push_back(il); // layers that really got the prior (hash-routed layers never do)
+            selection_probs = llama_moe_cache_prior_apply(ctx0, selection_probs, prior_b, moe_prior_inp->scale);
             cb(selection_probs, "ffn_moe_probs_cache_prior", il);
         }
     }

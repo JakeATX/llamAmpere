@@ -138,7 +138,7 @@ public:
     void          cache_prior_set_decode(bool generation) const;
     // Called by the graph input before each compute: returns the scale (1/0) the router prior is multiplied by and
     // snapshots the residency the router will consume (accounting + ENGAGED use the snapshot, not later refreshes).
-    float         cache_prior_exec_begin(int64_t n_tokens) const;
+    float         cache_prior_exec_begin(int64_t n_tokens, const std::vector<int32_t> & attached_layers) const;
     // true iff every cache bucket of model layer model_il admits this batch shape (else its refresh callback never runs)
     bool          cache_prior_admits(int32_t model_il, int64_t n_tokens, int64_t n_expert_used) const;
 
@@ -168,6 +168,18 @@ static inline int32_t llama_moe_cache_resolve_layer(int32_t binding_il, int32_t 
     }
     const bool is_cold = (size_t) binding_il >= n_model_layers;
     return is_cold ? (model_il + (int32_t) n_model_layers) : model_il;
+}
+
+// Pure canonical-layer membership used by the Cache-Prior refresh (unit-tested directly): members[c] lists every cache
+// layer whose canon[] is c (a looped layer's visits share expert tensors and LRU keys, each owns a prior tensor).
+static inline std::vector<std::vector<int32_t>> llama_moe_cache_canon_members(const std::vector<int32_t> & canon) {
+    std::vector<std::vector<int32_t>> members(canon.size());
+    for (size_t c = 0; c < canon.size(); ++c) {
+        if (canon[c] >= 0 && (size_t) canon[c] < members.size()) {
+            members[(size_t) canon[c]].push_back((int32_t) c);
+        }
+    }
+    return members;
 }
 
 // Pure Cache-Prior eligibility (production: llama_moe_cache::cache_prior_exec_begin): only a GENERATION-tagged call

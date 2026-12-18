@@ -97,6 +97,17 @@ static bool kld_top10_agree() {
     return on;
 }
 
+// [CACHE-PRIOR] same rule as the cache's parse_prior_env: a finite value > 0 (an explicit 0 / empty / junk = prior OFF)
+static bool prior_env_positive(const char * name) {
+    const char * v = getenv(name);
+    if (v == nullptr || v[0] == '\0') {
+        return false;
+    }
+    char * end = nullptr;
+    const float f = strtof(v, &end);
+    return end != v && std::isfinite(f) && f > 0.0f;
+}
+
 static int integer_env(const char * name, int fallback, int minimum = 1) {
     const char * value = getenv(name);
     if (!value) return fallback;
@@ -467,7 +478,7 @@ int main(int argc, char ** argv) {
         // [CACHE-PRIOR] scored batches are teacher-forced decode steps: tag them GENERATION so the opt-in router prior
         // (LLAMA_MOE_CACHE_PRIOR_BONUS / _RAM_BONUS set) applies to them and never to the prefix. No env = no tag.
         if (score_batch > 0 && start >= first_scored &&
-                (getenv("LLAMA_MOE_CACHE_PRIOR_BONUS") != nullptr || getenv("LLAMA_MOE_CACHE_PRIOR_RAM_BONUS") != nullptr)) {
+                (prior_env_positive("LLAMA_MOE_CACHE_PRIOR_BONUS") || prior_env_positive("LLAMA_MOE_CACHE_PRIOR_RAM_BONUS"))) {
             llama_set_next_decode_phase(ctx, LLAMA_DECODE_PHASE_GENERATION);
         }
         if (llama_decode(ctx, batch) != 0) {

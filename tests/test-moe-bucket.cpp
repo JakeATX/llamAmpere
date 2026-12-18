@@ -8,6 +8,7 @@
 #include "../src/llama-moe-cache.h"
 #include "../src/llama-moe-cache-policy.h"
 
+#include <algorithm>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
@@ -963,15 +964,17 @@ static int test_cache_prior_routing(ggml_backend_t cpu) {
     // and llm_graph_input_cache_prior do. prior_vec == nullptr is the OFF path: no prior tensor, no extra node.
     // `cases` are (generation_tag, n_tokens) pairs evaluated on the SAME graph, as a reused graph is.
     struct run_case { bool gen_tag; int64_t n_tok; };
-    auto run_ggml_router = [&](const std::vector<float> * prior_vec, const std::vector<run_case> & cases,
+    auto run_ggml_router = [&](const std::vector<float> * prior_vec, int64_t rows, const std::vector<run_case> & cases,
                                std::vector<std::vector<int32_t>> & ids_all, std::vector<std::vector<float>> & w_all) -> int {
         ggml_init_params p = { 4 * 1024 * 1024, nullptr, true };
         ggml_context * ctx = ggml_init(p);
-        ggml_tensor * t_logits = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, E, 1);
+        ggml_tensor * t_logits = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, E, rows);
         ggml_tensor * t_prior  = prior_vec ? ggml_new_tensor_1d(ctx, GGML_TYPE_F32, E) : nullptr;
         ggml_tensor * t_scale  = prior_vec ? ggml_new_tensor_1d(ctx, GGML_TYPE_F32, 1) : nullptr;
         ggml_backend_buffer_t buf = ggml_backend_alloc_ctx_tensors(ctx, cpu);
-        ggml_backend_tensor_set(t_logits, logits_v.data(), 0, ggml_nbytes(t_logits));
+        for (int64_t r = 0; r < rows; ++r) { // every row routes alike (a multi-row decode / prompt tensor)
+            ggml_backend_tensor_set(t_logits, logits_v.data(), (size_t) r * (size_t) E * sizeof(float), (size_t) E * sizeof(float));
+        }
         if (prior_vec) {
             ggml_backend_tensor_set(t_prior, prior_vec->data(), 0, ggml_nbytes(t_prior));
         }
@@ -981,9 +984,9 @@ static int test_cache_prior_routing(ggml_backend_t cpu) {
         ggml_tensor * probs = ggml_sigmoid(ctx_g, t_logits);
         ggml_tensor * sel_p = prior_vec ? llama_moe_cache_prior_apply(ctx_g, probs, t_prior, t_scale) : probs;
         ggml_tensor * ids   = ggml_argsort_top_k(ctx_g, sel_p, k);
-        ggml_tensor * p3d   = ggml_reshape_3d(ctx_g, probs, 1, E, 1);
+        ggml_tensor * p3d   = ggml_reshape_3d(ctx_g, probs, 1, E, rows);
         ggml_tensor * w     = ggml_get_rows(ctx_g, p3d, ids);
-        ggml_tensor * w2d   = ggml_reshape_2d(ctx_g, w, k, 1);
+        ggml_tensor * w2d   = ggml_reshape_2d(ctx_g, w, k, rows);
         ggml_tensor * wsum  = ggml_scale_bias(ctx_g, ggml_sum_rows(ctx_g, w2d), 1.0f, 1e-20f);
         ggml_tensor * wnorm = ggml_div(ctx_g, w2d, wsum);
 
@@ -1000,8 +1003,8 @@ static int test_cache_prior_routing(ggml_backend_t cpu) {
                 ggml_backend_tensor_set(t_scale, &sc, 0, sizeof(float));
             }
             ggml_backend_graph_compute(cpu, gf);
-            ids_all[c].resize((size_t) k);
-            w_all[c].resize((size_t) k);
+            ids_all[c].resize((size_t) k * (size_t) rows);
+            w_all[c].resize((size_t) k * (size_t) rows);
             ggml_backend_tensor_get(ids,   ids_all[c].data(), 0, ids_all[c].size() * sizeof(int32_t));
             ggml_backend_tensor_get(wnorm, w_all[c].data(),   0, w_all[c].size()   * sizeof(float));
         }
@@ -1021,12 +1024,12 @@ static int test_cache_prior_routing(ggml_backend_t cpu) {
 
     std::vector<std::vector<int32_t>> ids_s, ids_z, ids_a, ids_e;
     std::vector<std::vector<float>>   w_s,   w_z,   w_a,   w_e;
-    if (run_ggml_router(nullptr,       { { true, 1 } }, ids_s, w_s) != 0) return 1;
-    if (run_ggml_router(&bonus_zero,   { { true, 1 } }, ids_z, w_z) != 0) return 1;
+    if (run_ggml_router(nullptr,       1, { { true, 1 } }, ids_s, w_s) != 0) return 1;
+    if (run_ggml_router(&bonus_zero,   1, { { true, 1 } }, ids_z, w_z) != 0) return 1;
     // ONE graph, reused across: decode, prompt continuation at a positive position (PROMPT tag, 1 row and 4 rows),
     // an oversized generation batch, and decode again (a reused graph must not keep the previous phase)
-    if (run_ggml_router(&bonus_active, { { true, 1 }, { false, 1 }, { false, 4 }, { true, 9 }, { true, 1 } }, ids_a, w_a) != 0) return 1;
-    if (run_ggml_router(&bonus_evicted, { { true, 1 } }, ids_e, w_e) != 0) return 1;
+    if (run_ggml_router(&bonus_active, 1, { { true, 1 }, { false, 1 }, { false, 1 }, { true, 1 }, { true, 1 } }, ids_a, w_a) != 0) return 1;
+    if (run_ggml_router(&bonus_evicted, 1, { { true, 1 } }, ids_e, w_e) != 0) return 1;
 
     const std::vector<int32_t> & ids_stock = ids_s[0];
     const std::vector<float>   & w_stock   = w_s[0];
@@ -1034,8 +1037,21 @@ static int test_cache_prior_routing(ggml_backend_t cpu) {
     const std::vector<float>   & w_decode   = w_a[0];
     CHECK(ids_stock == ids_z[0] && w_stock == w_z[0], "bonus=0 must be bit-identical to stock");
     CHECK(ids_stock == ids_a[1] && w_stock == w_a[1], "prompt continuation (PROMPT tag, 1 row) must stay 100% unbiased");
-    CHECK(ids_stock == ids_a[2] && w_stock == w_a[2], "prompt continuation (PROMPT tag, 4 rows) must stay 100% unbiased");
-    CHECK(ids_stock == ids_a[3] && w_stock == w_a[3], "an oversized generation batch must stay unbiased");
+    CHECK(ids_stock == ids_a[2] && w_stock == w_a[2], "a second prompt call on the same graph must stay unbiased");
+    CHECK(ids_a[3] == ids_decode && w_a[3] == w_decode, "decode between prompt calls on one graph gets the prior");
+    {
+        // real multi-row tensors (4 rows = a prompt tail with logits for every row; 9 rows = oversized generation batch)
+        std::vector<std::vector<int32_t>> i4, i9, s4, s9; std::vector<std::vector<float>> w4, w9, sw4, sw9;
+        if (run_ggml_router(nullptr,       4, { { false, 4 } }, s4, sw4) != 0) return 1;
+        if (run_ggml_router(&bonus_active, 4, { { false, 4 }, { true, 4 } }, i4, w4) != 0) return 1;
+        if (run_ggml_router(nullptr,       9, { { true, 9 } }, s9, sw9) != 0) return 1;
+        if (run_ggml_router(&bonus_active, 9, { { true, 9 } }, i9, w9) != 0) return 1;
+        const std::vector<int32_t> top_s4(s4[0].begin(), s4[0].begin() + k), top_i4p(i4[0].begin(), i4[0].begin() + k),
+                                   top_i4g(i4[1].begin(), i4[1].begin() + k);
+        CHECK(top_i4p == top_s4 && w4[0] == sw4[0], "4-row prompt call (PROMPT tag) must stay 100% unbiased");
+        CHECK(top_i4g != top_s4, "4-row GENERATION call gets the prior (selection shifts from e=13 to e=11)");
+        CHECK(i9[0] == s9[0] && w9[0] == sw9[0], "9-row generation batch is over the cap: unbiased");
+    }
     CHECK(ids_decode == ids_a[4] && w_decode == w_a[4], "decode after a prompt call on the same graph must get the prior again");
     CHECK(ids_stock[0] == 14 && ids_stock[3] == 13, "stock baseline must pick e=14 and border cold e=13");
     CHECK(ids_decode[0] == 14, "strong cold expert e=14 must be preserved under decode cache-prior");
