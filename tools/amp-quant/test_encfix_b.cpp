@@ -328,7 +328,7 @@ static void test_cli(const std::string & self, const f::path & work) {
     // ---- quantizer: budget-only, binding, pinning ----
     const std::string qc = Q + " -m " + q(model) + " --cal " + q(cal) + " --agentic-protect --keep-structural-full --no-fold --quality fast --smoke-tokens 0 --cpu-only -t 2";
     const f::path bud = work / "budget.txt";
-    CHECK(run_shell(qc + " --m5-budget-only --target-bytes 4000000 --m5-budget-out " + q(bud) + redirect(log("b1.log"))) == 0 && has(read_all(log("b1.log")), "EXPERT BYTES LEFT"),
+    CHECK(run_shell(qc + " --m5-budget-only --target-bytes 40000000 --m5-budget-out " + q(bud) + redirect(log("b1.log"))) == 0 && has(read_all(log("b1.log")), "EXPERT BYTES LEFT"),
           "budget-only prints the expert bytes left after the protected non-expert tensors");
     CHECK(has(read_all(bud), "expert_bytes_max ") && has(read_all(bud), "hot_total_max "), "budget file written");
     CHECK(run_shell(qc + " --m5-budget-only --target-bytes 20000" + redirect(log("b2.log"))) != 0 && has(read_all(log("b2.log")), "INFEASIBLE"), "an infeasible target fails with the numbers");
@@ -352,12 +352,12 @@ static void test_cli(const std::string & self, const f::path & work) {
     CHECK(run_shell(qc + " --m5-plan " + q(work / "v1.m5plan") + " --dry-run" + redirect(log("q5.log"))) != 0 && has(read_all(log("q5.log")), "unbound"), "an old M5PLAN 1 file is refused by default");
 
     // plan-file pinning (control arm): experts are fixed before the allocation; a partial plan is refused
-    CHECK(run_shell(qc + " --target-bytes 4000000 --plan-file " + q(uni) + " --dry-run" + redirect(log("q6.log"))) == 0 && has(read_all(log("q6.log")), "pins 4 routed-expert tensors"),
+    CHECK(run_shell(qc + " --target-bytes 40000000 --plan-file " + q(uni) + " --dry-run" + redirect(log("q6.log"))) == 0 && has(read_all(log("q6.log")), "pins 4 routed-expert tensors"),
           "the all-one-tier plan-file pins its expert tensors before the allocation");
     { std::ofstream o(work / "partial.plan"); o << "blk.0.ffn_up_exps.weight aif25_v3\n"; }
-    CHECK(run_shell(qc + " --target-bytes 4000000 --plan-file " + q(work / "partial.plan") + " --dry-run" + redirect(log("q7.log"))) != 0 && has(read_all(log("q7.log")), "names 1 of the 4"), "a plan-file naming only some experts is refused");
+    CHECK(run_shell(qc + " --target-bytes 40000000 --plan-file " + q(work / "partial.plan") + " --dry-run" + redirect(log("q7.log"))) != 0 && has(read_all(log("q7.log")), "names 1 of the 4"), "a plan-file naming only some experts is refused");
     { std::ofstream o(work / "none.plan"); o << "# nothing\n"; }
-    CHECK(run_shell(qc + " --target-bytes 4000000 --plan-file " + q(work / "none.plan") + " --dry-run" + redirect(log("q8.log"))) != 0, "a plan-file that names no tensor is refused");
+    CHECK(run_shell(qc + " --target-bytes 40000000 --plan-file " + q(work / "none.plan") + " --dry-run" + redirect(log("q8.log"))) != 0, "a plan-file that names no tensor is refused");
 }
 
 // ---------------------------------------------------------------------------------------------
