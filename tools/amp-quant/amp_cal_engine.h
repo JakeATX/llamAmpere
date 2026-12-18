@@ -9,6 +9,7 @@
 #include <cstdint>
 #include <functional>
 #include <string>
+#include <unordered_map>
 #include <unordered_set>
 #include <vector>
 
@@ -85,6 +86,9 @@ struct AmpCalOptions {
     double      structural_token_weight = 1.0; // >1.0 (e.g. 4.0): boost Hessian & probe weight on tool/JSON/code/<think> tokens
     double      high_entropy_weight     = 1.0; // >1.0 (e.g. 3.0): boost probe weight on high-entropy branching tokens
     double      high_entropy_nats       = 1.5; // Baseline teacher entropy threshold (nats) for high_entropy_weight
+    bool        allow_degraded_cal = false; // --allow-degraded-cal: accept repeated corpus text, a missing deep-context slice or short self-gen (loud line)
+    bool        cal_all_outputs = false;   // request an output row for every calibration token (default: only for archs whose last FFN is cropped to output rows, e.g. qwen4exp)
+    bool        allow_incomplete_routed_cal = false; // --allow-incomplete-routed-cal: write the .ampcal even if routed layers lack groups / route mass / gate mass (loud line)
     bool        verbose         = false;
     AmpProgressCb progress_cb;             // Optional live progress callback (used by interactive TUI)
 };
@@ -96,6 +100,10 @@ struct AmpCalSummary {
     uint64_t    deep_tokens_processed     = 0;
     uint64_t    deep_unique_tokens        = 0;
     uint64_t    deep_repeated_tokens      = 0;
+    uint64_t    unique_source_tokens      = 0;   // distinct corpus tokens available (self-gen + corpus)
+    uint64_t    repeated_tokens           = 0;   // calibration tokens beyond that, i.e. text fed more than once
+    uint64_t    deep_shortfall_tokens     = 0;   // deep-context tokens requested but replaced by ordinary short/medium samples
+    uint64_t    self_gen_shortfall_tokens = 0;   // --self-gen tokens requested but not generated
     uint64_t    self_gen_tokens_generated = 0;
     int32_t     ub_used                   = 0;
     int32_t     deep_ctx_achieved         = 0;
@@ -121,6 +129,45 @@ bool amp_merge_calibrations(
         const std::vector<std::string> & in_paths,
         const std::string & out_path,
         std::string * err = nullptr);
+
+// ---- routed-expert coverage (ENCFIX-A item 1) -------------------------------------------------------------------
+// One routed (3D "_exps") tensor the GGUF says exists. The calibrator must end with a group and positive route mass for each
+// of them (except MTP layers, which a trunk forward never routes, and layers outside a --cal-layer-range).
+struct AmpRoutedExpected {
+    std::string name;
+    int32_t     layer      = -1;
+    int64_t     n_experts  = 0;
+    bool        mtp        = false; // layer >= block_count - nextn_predict_layers
+};
+
+// What the calibration measured for one routed tensor (via its Hessian group). has_group=false when no group covers it.
+struct AmpRoutedStat {
+    bool     has_group   = false;
+    int64_t  n_experts   = 0;
+    uint64_t raw_total   = 0;     // sum of raw routing hits over all experts
+    bool     has_gate    = false; // gate-mass block recorded
+    uint64_t gate_events = 0;     // sum of gate hit counts (same events as raw_total when consistent) -- caller fills from its own tally
+    double   gate_sum    = 0.0;   // total of the final normalised+scaled gate weights
+    double   expected_events = 0.0; // tokens fed x experts used per token for this layer; 0 = not checked (structural pass)
+};
+
+// Enumerate every routed tensor of the model (all split shards). Fails if a shard cannot be read.
+bool amp_enumerate_routed_tensors(
+        const std::vector<std::string> & gguf_paths,
+        std::vector<AmpRoutedExpected> & out,
+        std::string * err,
+        int64_t * expert_used_count = nullptr);   // <arch>.expert_used_count of the first file (0 when absent)
+
+// Pure check, no model needed. layer_min/layer_max >= 0 restrict to a --cal-layer-range (layers outside are not required).
+// require_gate_mass: also demand a consistent gate-mass block (v4 producers always have it). Returns false with one line
+// per problem (capped) in *err. *n_mtp_skipped = routed tensors of MTP layers that were not required.
+bool amp_check_routed_coverage(
+        const std::vector<AmpRoutedExpected> & expected,
+        const std::unordered_map<std::string, AmpRoutedStat> & stat,
+        int32_t layer_min, int32_t layer_max,
+        bool require_gate_mass,
+        std::string * err,
+        size_t * n_mtp_skipped = nullptr);
 
 // Estimate safe GPU layer offload count across all visible GPUs (leaving >= headroom_gib per GPU).
 int32_t amp_estimate_auto_ngl(

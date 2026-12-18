@@ -10,7 +10,8 @@ namespace amp {
 
 static constexpr char     AMPCAL_MAGIC[8]   = { 'A', 'M', 'P', 'C', 'A', 'L', '0', '1' };
 static constexpr uint32_t AMPCAL_VERSION_V2 = 2u;          // v2: little-endian marker + per-group & meta/TOC SHA-256
-static constexpr uint32_t AMPCAL_VERSION    = 3u;          // v3: adds PLE full SHA-256 identity + raw_expert_counts separate from Kish n_eff
+static constexpr uint32_t AMPCAL_VERSION_V3 = 3u;          // v3: adds PLE full SHA-256 identity + raw_expert_counts separate from Kish n_eff
+static constexpr uint32_t AMPCAL_VERSION    = 4u;          // v4: per MoE group a gate-mass block (flag + sum and sum of squares of the final normalised+scaled router weights per expert)
 static constexpr uint32_t AMPCAL_ENDIAN_LE  = 0x01020304u; // little-endian format contract
 static constexpr int64_t  AMPCAL_MAX_K      = (1LL << 20); // 1,048,576 columns hard safety cap
 static constexpr int64_t  AMPCAL_MAX_EXPS   = (1LL << 16); // 65,536 experts hard safety cap
@@ -84,6 +85,16 @@ struct AmpProbeRecord {
     uint8_t     is_measured   = 0;
 };
 
+// Where a reconstructed per-expert Hessian slice really comes from (ENCFIX-A item 8). reconstruct_slice_* returns a usable matrix in every
+// case; this says whether it was measured or imputed, so encoders can report it instead of calling everything "full/diag Hessian".
+enum AmpSliceProv : uint32_t {
+    AMP_PROV_MEASURED  = 0, // the expert's own statistics dominate (shrinkage weight on the prior < 0.5)
+    AMP_PROV_SHRUNK    = 1, // measured but the pooled / isotropic prior carries >= half the weight (few effective samples)
+    AMP_PROV_POOLED    = 2, // zero effective samples: the pooled (cross-expert) Hessian stands in
+    AMP_PROV_ISOTROPIC = 3, // zero effective samples on an unaligned tensor (ffn_down): a constant diagonal stands in
+    AMP_PROV_COUNT     = 4,
+};
+
 struct AmpHessGroupData {
     uint32_t              group_id    = 0;
     std::string           rep_name;
@@ -96,6 +107,14 @@ struct AmpHessGroupData {
     std::vector<uint64_t> expert_counts;     // Kish effective sample counts n_eff for shrinkage & rare-damp
     std::vector<uint64_t> raw_expert_counts; // Raw unweighted routing hit counts per expert (popularity / telemetry)
     std::vector<float>    expert_triu_f32;
+    // v4: final normalised+scaled router gate weights summed per ORIGINAL expert id (same events as raw_expert_counts).
+    // has_gate_mass == 0 means the file (v2/v3) or the producer recorded none; gate_sum / gate_sq are then empty.
+    uint8_t               has_gate_mass = 0;
+    // 1 when raw_expert_counts is NOT a measurement: a v2 file (no raw vector) or a producer that gave none, so it holds the Kish n_eff
+    // copy. Preserved through load / merge / write (v4 flag byte bit 1). Usage-based ranking must refuse such groups.
+    uint8_t               raw_counts_substituted = 0;
+    std::vector<double>   gate_sum;
+    std::vector<double>   gate_sq;
 };
 
 // TOC entry allowing O(1) random-access seek + per-group SHA-256 verification.
@@ -134,6 +153,8 @@ public:
     AmpCalWriter(const AmpCalWriter &) = delete;
     AmpCalWriter & operator=(const AmpCalWriter &) = delete;
 
+    // Output layout: AMPCAL_VERSION (default) or AMPCAL_VERSION_V3 (no gate-mass block; a group carrying gate mass is then refused). Call before open().
+    void set_output_version(uint32_t v) { out_version_ = v; }
     bool open(const std::string & out_path, const AmpCalMetadata & meta_init, std::string * err = nullptr);
     bool write_hess_group(const AmpHessGroupData & g, std::string * err = nullptr);
     bool finalize(const AmpCalMetadata & meta_final, std::string * err = nullptr);
@@ -144,6 +165,7 @@ private:
     std::vector<AmpHessTocEntry> toc_;
     void *                       fp_ = nullptr; // std::ofstream*
     bool                         finalized_ = false;
+    uint32_t                     out_version_ = AMPCAL_VERSION;
 };
 
 // Hardened random-access reader: validates file bounds, endianness, meta+TOC SHA-256 on open(),
@@ -173,6 +195,9 @@ public:
             int64_t expert_idx,
             std::vector<double> & H_full_out,
             std::vector<double> & h_diag_out);
+
+    // Provenance of the slice reconstruct_slice_hess / reconstruct_slice_diag would return for this expert (same counts, same rules).
+    static AmpSliceProv slice_provenance(const AmpHessGroupData & g, int64_t expert_idx);
 
     static bool reconstruct_slice_diag(
             const AmpHessGroupData & g,

@@ -19,6 +19,7 @@
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <map>
 #include <mutex>
 #include <numeric>
 #include <set>
@@ -234,6 +235,23 @@ struct HessAccumState {
     std::vector<uint64_t> expert_counts;
     std::vector<uint64_t> raw_expert_counts;
     std::vector<double>   expert_triu_f64;
+    uint8_t               has_gate_mass = 0;   // v4: per-expert sum / sum of squares of the final router gate weights
+    std::vector<double>   gate_sum;
+    std::vector<double>   gate_sq;
+};
+
+// Router gate mass of one MoE layer, captured at the "ffn_moe_weighted-<il>" multiply (final normalised + scaled weights,
+// ORIGINAL expert ids). Shared by all projection groups of the layer.
+struct GateLayerAcc {
+    int64_t               n_expert = 0;
+    uint64_t              events   = 0;   // routed (token, slot) events captured
+    std::vector<uint64_t> hits;
+    std::vector<double>   sum;
+    std::vector<double>   sq;
+};
+struct RouteIdStash {
+    int64_t               n_used = 0, n_tok = 0, n_expert = 0;
+    std::vector<int32_t>  ids;            // [n_tok][n_used], host copy taken when the expert matmul ran
 };
 
 struct CalCallbackContext {
@@ -261,6 +279,11 @@ struct CalCallbackContext {
     std::vector<std::vector<double>>               group_expert_w_sums;  // per-group per-expert float64 weight sums when weighting_active
     std::vector<std::vector<double>>               group_expert_w2_sums; // per-group per-expert float64 weight^2 sums (for Kish n_eff)
     uint64_t                                       unmatched_weight_ops = 0;
+    std::map<int, GateLayerAcc>                    gate_layers;
+    std::map<int, RouteIdStash>                    id_stash;
+    std::set<int>                                  moe_layers_active;     // layers with at least one accumulating routed group
+    uint64_t                                       gate_unmatched = 0;    // weighted multiplies of an active layer with no / mismatching ids
+    uint64_t                                       gate_nonfinite = 0;
     int                                            n_threads = 0;
     bool                                           use_cuda  = false;
 #ifdef GGML_USE_CUDA
@@ -283,6 +306,52 @@ static bool cal_eval_callback(struct ggml_tensor * t, bool ask, void * user_data
     }
 
     // PHASE_COLLECT
+    if (t->op == GGML_OP_MUL && std::strncmp(t->name, "ffn_moe_weighted-", 17) == 0) {
+        char * end = nullptr;
+        const long il = std::strtol(t->name + 17, &end, 10);
+        if (end == t->name + 17 || (*end != '\0' && *end != ' ')) return false;
+        if (ask) return true;
+        std::lock_guard<std::mutex> lock(ctx->mu);
+        if (!ctx->moe_layers_active.count((int) il)) return true; // layer outside the calibrated range
+        auto sit = ctx->id_stash.find((int) il);
+        const ggml_tensor * wt = (t->src[1] && t->src[1]->ne[0] == 1) ? t->src[1] : ((t->src[0] && t->src[0]->ne[0] == 1) ? t->src[0] : nullptr);
+        if (sit == ctx->id_stash.end() || !wt || wt->type != GGML_TYPE_F32 || !wt->buffer ||
+            wt->ne[1] != sit->second.n_used || wt->ne[2] != sit->second.n_tok || wt->ne[3] != 1) {
+            ++ctx->gate_unmatched;
+            if (sit != ctx->id_stash.end()) ctx->id_stash.erase(sit);
+            return true;
+        }
+        RouteIdStash & st = sit->second;
+        const size_t nbw = ggml_nbytes(wt);
+        std::vector<char> wbuf(nbw);
+        ggml_backend_tensor_get(wt, wbuf.data(), 0, nbw);
+        GateLayerAcc & ga = ctx->gate_layers[(int) il];
+        if (ga.n_expert == 0) {
+            ga.n_expert = st.n_expert;
+            ga.hits.assign((size_t) st.n_expert, 0u);
+            ga.sum.assign((size_t) st.n_expert, 0.0);
+            ga.sq.assign((size_t) st.n_expert, 0.0);
+        }
+        if (ga.n_expert != st.n_expert) {
+            ++ctx->gate_unmatched;
+        } else {
+            for (int64_t tk = 0; tk < st.n_tok; ++tk) {
+                for (int64_t k = 0; k < st.n_used; ++k) {
+                    const int32_t id = st.ids[(size_t) (tk * st.n_used + k)];
+                    float wv = 0.0f;
+                    std::memcpy(&wv, wbuf.data() + (size_t) k * wt->nb[1] + (size_t) tk * wt->nb[2], sizeof(float));
+                    if (id < 0 || id >= (int32_t) ga.n_expert) continue;
+                    if (!std::isfinite(wv)) { ++ctx->gate_nonfinite; continue; }
+                    ga.hits[(size_t) id] += 1u;
+                    ga.sum[(size_t) id]  += (double) wv;
+                    ga.sq[(size_t) id]   += (double) wv * (double) wv;
+                    ga.events            += 1u;
+                }
+            }
+        }
+        ctx->id_stash.erase(sit);
+        return true;
+    }
     if (t->op != GGML_OP_MUL_MAT && t->op != GGML_OP_MUL_MAT_ID) {
         return false;
     }
@@ -470,6 +539,29 @@ static bool cal_eval_callback(struct ggml_tensor * t, bool ask, void * user_data
 
         const bool ids_is_host = ggml_backend_buffer_is_host(ids->buffer);
         const bool ids_is_dev  = !ids_is_host;
+
+        {   // keep a host copy of this layer's routed ids for the gate-mass capture at the weighted multiply
+            const int wl = amp_parse_layer_idx(wname);
+            if (wl >= 0 && g.n_experts > 1) {
+                std::vector<char> idb;
+                const char * ib = nullptr;
+                if (ids_is_dev) {
+                    idb.resize(ggml_nbytes(ids));
+                    ggml_backend_tensor_get(ids, idb.data(), 0, idb.size());
+                    ib = idb.data();
+                } else {
+                    ib = reinterpret_cast<const char *>(ids->data);
+                }
+                RouteIdStash & st = ctx->id_stash[wl];
+                st.n_used = n_top_k; st.n_tok = n_tok; st.n_expert = g.n_experts;
+                st.ids.resize((size_t) (n_top_k * n_tok));
+                for (int64_t tk = 0; tk < n_tok; ++tk) {
+                    for (int64_t k = 0; k < n_top_k; ++k) {
+                        std::memcpy(&st.ids[(size_t) (tk * n_top_k + k)], ib + (size_t) tk * ids->nb[1] + (size_t) k * ids->nb[0], sizeof(int32_t));
+                    }
+                }
+            }
+        }
 
         const bool moe_strided_ok = (src1->nb[0] == sizeof(float)) &&
                                     ((src1->nb[1] % sizeof(float)) == 0) &&
@@ -1438,6 +1530,132 @@ static llama_context * init_cal_context_dynamic_ub(
     return nullptr;
 }
 
+bool amp_enumerate_routed_tensors(
+        const std::vector<std::string> & gguf_paths,
+        std::vector<AmpRoutedExpected> & out,
+        std::string * err,
+        int64_t * expert_used_count) {
+    out.clear();
+    if (expert_used_count) *expert_used_count = 0;
+    if (gguf_paths.empty()) {
+        if (err) *err = "no GGUF path to enumerate routed tensors from";
+        return false;
+    }
+    int64_t block_count = -1, n_nextn = 0;
+    for (size_t pi = 0; pi < gguf_paths.size(); ++pi) {
+        struct ggml_context * mctx = nullptr;
+        struct gguf_init_params gp = { /*no_alloc=*/true, /*ctx=*/&mctx };
+        struct gguf_context * gf = gguf_init_from_file(gguf_paths[pi].c_str(), gp);
+        if (!gf) {
+            if (err) *err = "cannot read GGUF '" + gguf_paths[pi] + "' to enumerate routed expert tensors";
+            return false;
+        }
+        const int64_t akey = gguf_find_key(gf, "general.architecture");
+        if (akey >= 0 && gguf_get_kv_type(gf, akey) == GGUF_TYPE_STRING) {
+            const std::string arch = gguf_get_val_str(gf, akey);
+            auto read_i = [&](const std::string & k, int64_t & dst) {
+                const int64_t id = gguf_find_key(gf, k.c_str());
+                if (id < 0) return;
+                const gguf_type kt = gguf_get_kv_type(gf, id);
+                if (kt == GGUF_TYPE_UINT32) dst = (int64_t) gguf_get_val_u32(gf, id);
+                else if (kt == GGUF_TYPE_INT32) dst = (int64_t) gguf_get_val_i32(gf, id);
+                else if (kt == GGUF_TYPE_UINT16) dst = (int64_t) gguf_get_val_u16(gf, id);
+            };
+            read_i(arch + ".block_count", block_count);
+            read_i(arch + ".nextn_predict_layers", n_nextn);
+            if (expert_used_count && pi == 0) { int64_t u = 0; read_i(arch + ".expert_used_count", u); *expert_used_count = u; }
+        }
+        const int64_t nt = gguf_get_n_tensors(gf);
+        for (int64_t i = 0; i < nt; ++i) {
+            const char * nm = gguf_get_tensor_name(gf, i);
+            if (!nm) continue;
+            const std::string name = nm;
+            if (name.find("_exps") == std::string::npos) continue;
+            const struct ggml_tensor * t = mctx ? ggml_get_tensor(mctx, nm) : nullptr;
+            if (!t) {
+                gguf_free(gf);
+                if (mctx) ggml_free(mctx);
+                if (err) *err = "tensor '" + name + "' has no shape in '" + gguf_paths[pi] + "'";
+                return false;
+            }
+            if (t->ne[2] <= 1) continue; // 2D bias etc.
+            AmpRoutedExpected e;
+            e.name      = name;
+            e.layer     = amp_parse_layer_idx(name);
+            e.n_experts = t->ne[2];
+            out.push_back(std::move(e));
+        }
+        gguf_free(gf);
+        if (mctx) ggml_free(mctx);
+    }
+    if (n_nextn > 0 && block_count > 0) {
+        for (auto & e : out) e.mtp = (e.layer >= 0 && e.layer >= block_count - n_nextn);
+    }
+    std::sort(out.begin(), out.end(), [](const AmpRoutedExpected & a, const AmpRoutedExpected & b) { return a.name < b.name; });
+    out.erase(std::unique(out.begin(), out.end(), [](const AmpRoutedExpected & a, const AmpRoutedExpected & b) { return a.name == b.name; }), out.end());
+    return true;
+}
+
+bool amp_check_routed_coverage(
+        const std::vector<AmpRoutedExpected> & expected,
+        const std::unordered_map<std::string, AmpRoutedStat> & stat,
+        int32_t layer_min, int32_t layer_max,
+        bool require_gate_mass,
+        std::string * err,
+        size_t * n_mtp_skipped) {
+    const bool use_range = (layer_min >= 0 || layer_max >= 0);
+    std::string msg;
+    size_t n_bad = 0, n_req = 0, n_mtp = 0;
+    auto add = [&](const std::string & line) {
+        ++n_bad;
+        if (n_bad <= 12) msg += "  - " + line + "\n";
+    };
+    for (const auto & e : expected) {
+        if (e.mtp) { ++n_mtp; continue; }
+        if (use_range && !(e.layer >= layer_min && e.layer <= layer_max)) continue;
+        ++n_req;
+        auto it = stat.find(e.name);
+        if (it == stat.end() || !it->second.has_group) {
+            add("routed tensor '" + e.name + "' has no calibration group (never discovered or never accumulated)");
+            continue;
+        }
+        const AmpRoutedStat & st = it->second;
+        if (st.n_experts != e.n_experts) {
+            add("routed tensor '" + e.name + "': group has " + std::to_string(st.n_experts) + " experts, GGUF has " + std::to_string(e.n_experts));
+            continue;
+        }
+        if (st.raw_total == 0) {
+            add("routed tensor '" + e.name + "': zero route mass (no token was routed to any expert)");
+            continue;
+        }
+        if (st.expected_events > 0.0 && std::fabs((double) st.raw_total - st.expected_events) > 0.02 * st.expected_events) {
+            add("routed tensor '" + e.name + "': saw " + std::to_string(st.raw_total) + " routed events, tokens x top-k says " + std::to_string((long long) st.expected_events) +
+                " (a layer that sees only some of the tokens, e.g. a final FFN cropped to output rows)");
+            continue;
+        }
+        if (require_gate_mass) {
+            if (!st.has_gate) {
+                add("routed tensor '" + e.name + "': no router gate mass recorded");
+            } else if (st.gate_events != st.raw_total) {
+                add("routed tensor '" + e.name + "': gate capture saw " + std::to_string(st.gate_events) + " routed events but the Hessian side counted " + std::to_string(st.raw_total));
+            } else if (!(st.gate_sum > 0.0) || !std::isfinite(st.gate_sum)) {
+                add("routed tensor '" + e.name + "': gate mass is zero or non-finite");
+            }
+        }
+    }
+    if (n_mtp_skipped) *n_mtp_skipped = n_mtp;
+    if (n_req == 0) {
+        if (err) *err = "the GGUF lists no routed expert tensors in the calibrated layer range; nothing to calibrate";
+        return false;
+    }
+    if (n_bad) {
+        if (err) *err = std::to_string(n_bad) + " of " + std::to_string(n_req) + " required routed tensor(s) are not covered:\n" + msg +
+                        (n_bad > 12 ? "  ...\n" : "");
+        return false;
+    }
+    return true;
+}
+
 bool amp_inspect_model_sources(
         const std::string & model_path,
         const std::string & ple_path,
@@ -1821,7 +2039,7 @@ std::string amp_compute_cal_cache_hex(
         const std::array<uint8_t, 32> & model_sha,
         const AmpCalOptions & opts) {
     Sha256 s;
-    s.update_str("amp-autocal-v6");
+    s.update_str("amp-autocal-v7"); // v7: gate mass + routed coverage guard; older cached calibrations are not reused
     s.update(model_sha.data(), 32);
     if (!opts.ple_path.empty()) {
         s.update_str("ple:");
@@ -1954,6 +2172,66 @@ AmpCalSummary amp_run_calibration(const AmpCalOptions & opts) {
             return sum;
         }
     }
+    std::vector<AmpRoutedExpected> routed_expected;
+    int64_t routed_topk = 0;
+    {
+        std::string rerr;
+        if (!amp_enumerate_routed_tensors(model_src.base_split_paths, routed_expected, &rerr, &routed_topk)) {
+            sum.error_msg = rerr;
+            return sum;
+        }
+        size_t n_mtp = 0;
+        for (const auto & e : routed_expected) if (e.mtp) ++n_mtp;
+        printf("[llama-amp-cal] GGUF lists %zu routed expert tensors (%zu in MTP/nextn layers, not routed by a trunk forward and not required)\n",
+               routed_expected.size(), n_mtp);
+        fflush(stdout);
+    }
+    // Stats per routed tensor from the groups the calibrator holds; structural_only fakes route mass so only coverage is judged.
+    auto routed_stats = [&](const std::vector<HessAccumState> & groups, const AmpCalMetadata & m, bool structural_only,
+                            const std::map<int, GateLayerAcc> * gate_layers) {
+        const double exp_events = (!structural_only && routed_topk > 0) ? (double) routed_topk * (double) m.n_tokens_cal : 0.0;
+        std::unordered_map<std::string, AmpRoutedStat> out;
+        for (const auto & tr : m.topology.tensors) {
+            if (tr.name.find("_exps") == std::string::npos || tr.ne[2] <= 1) continue;
+            AmpRoutedStat st;
+            const uint32_t gid = tr.hess_group_id;
+            if (gid != UINT32_MAX && gid < groups.size() && groups[gid].kind != AMP_HESS_NONE) {
+                const auto & g = groups[gid];
+                st.has_group = true;
+                st.n_experts = g.n_experts;
+                const auto & cnt = (g.raw_expert_counts.size() == g.expert_counts.size() && !g.raw_expert_counts.empty()) ? g.raw_expert_counts : g.expert_counts;
+                for (uint64_t c : cnt) st.raw_total += c;
+                if (structural_only) st.raw_total = std::max<uint64_t>(st.raw_total, 1u);
+                st.expected_events = exp_events;
+                st.has_gate = (g.has_gate_mass != 0);
+                if (st.has_gate) {
+                    for (double v : g.gate_sum) st.gate_sum += v;
+                    uint64_t ev = st.raw_total; // reused file: the capture cannot be recounted
+                    if (gate_layers) {
+                        const auto git = gate_layers->find(tr.layer_idx);
+                        ev = (git != gate_layers->end()) ? git->second.events : 0u;
+                    }
+                    st.gate_events = ev;
+                }
+            }
+            out[tr.name] = st;
+        }
+        return out;
+    };
+    auto routed_guard = [&](bool structural_only, const std::vector<HessAccumState> & groups, const AmpCalMetadata & m,
+                            const std::map<int, GateLayerAcc> * gl, bool & fail) {
+        std::string cerr;
+        size_t n_mtp = 0;
+        const auto stats = routed_stats(groups, m, structural_only, gl);
+        if (!amp_check_routed_coverage(routed_expected, stats, opts.cal_layer_min, opts.cal_layer_max, !structural_only, &cerr, &n_mtp)) {
+            if (opts.allow_incomplete_routed_cal) {
+                printf("[llama-amp-cal] WARNING --allow-incomplete-routed-cal: writing a calibration with INCOMPLETE routed-expert coverage:\n%s", cerr.c_str());
+            } else {
+                sum.error_msg = "routed-expert coverage check failed (use --allow-incomplete-routed-cal only to knowingly override):\n" + cerr;
+                fail = true;
+            }
+        }
+    };
     const std::vector<std::string> & model_split_paths = model_src.split_paths;
     const std::unordered_set<std::string> & gguf_tensor_names = model_src.tensor_names;
     const uint64_t est_model_size_bytes = std::max<uint64_t>(meta.model_file_size, model_src.total_size_bytes);
@@ -1990,6 +2268,10 @@ AmpCalSummary amp_run_calibration(const AmpCalOptions & opts) {
         meta.arch = "unknown";
     }
     meta.n_layers = (uint32_t) std::max<int32_t>(0, llama_model_n_layer(model));
+    // Item 7: Qwen4 crops its final FFN to the rows that produce an output, so with strided outputs the last MoE layer sees ~1/16 of the
+    // calibration tokens (routing counts, gate mass, Hessians). Such archs get an output row for every token; any arch with --cal-all-outputs.
+    const bool cal_all_out = opts.cal_all_outputs || (meta.arch == "qwen4exp");
+    if (cal_all_out) { printf("[llama-amp-cal] output rows requested for EVERY calibration token (final-FFN output cropping would otherwise starve the last MoE layer)\n"); }
 
     const llama_vocab * vocab = llama_model_get_vocab(model);
     const int32_t n_threads_eff = (opts.n_threads > 0) ? opts.n_threads : std::max(1, (int) std::thread::hardware_concurrency() / 2);
@@ -2143,7 +2425,7 @@ AmpCalSummary amp_run_calibration(const AmpCalOptions & opts) {
             sum.error_msg = "--reuse-hess fingerprint mismatch against model";
             return sum;
         }
-        if ((!opts.ple_path.empty() || reuse_reader.version() >= AMPCAL_VERSION) &&
+        if ((!opts.ple_path.empty() || reuse_reader.version() >= AMPCAL_VERSION_V3) &&
             (reuse_reader.meta().ple_sha256 != meta.ple_sha256 ||
              reuse_reader.meta().ple_file_size != meta.ple_file_size)) {
             llama_model_free(model);
@@ -2171,6 +2453,9 @@ AmpCalSummary amp_run_calibration(const AmpCalOptions & opts) {
                 cb_ctx.groups[te.group_id].diag_f64          = std::move(hg.diag_f64);
                 cb_ctx.groups[te.group_id].expert_counts     = std::move(hg.expert_counts);
                 cb_ctx.groups[te.group_id].raw_expert_counts = std::move(hg.raw_expert_counts);
+                cb_ctx.groups[te.group_id].has_gate_mass     = hg.has_gate_mass;
+                cb_ctx.groups[te.group_id].gate_sum          = std::move(hg.gate_sum);
+                cb_ctx.groups[te.group_id].gate_sq           = std::move(hg.gate_sq);
             }
         }
         printf("[llama-amp-cal] Reusing exact Pass-1 Hessians from '%s' (%llu tokens, %zu groups); running Pass-2 probe only\n",
@@ -2407,6 +2692,20 @@ AmpCalSummary amp_run_calibration(const AmpCalOptions & opts) {
         }
     }
 
+    for (const auto & tr : meta.topology.tensors) {
+        const uint32_t gid = tr.hess_group_id;
+        if (gid == UINT32_MAX || gid >= cb_ctx.groups.size()) continue;
+        const auto & g = cb_ctx.groups[gid];
+        if (g.kind == AMP_HESS_NONE || g.n_experts <= 1 || tr.layer_idx < 0) continue;
+        cb_ctx.moe_layers_active.insert(tr.layer_idx);
+    }
+
+    {
+        bool fail = false;
+        routed_guard(/*structural_only=*/true, cb_ctx.groups, meta, nullptr, fail);
+        if (fail) { llama_model_free(model); return sum; }
+    }
+
     printf("[llama-amp-cal] Discovered arch='%s': %zu linear tensors -> %u unique Hessian groups "
            "| %zu PIS norms | %zu SwiGLU triplets | %zu head-norm folds (acc RAM %.2f GiB / budget %.2f GiB)\n",
            meta.arch.c_str(),
@@ -2481,7 +2780,7 @@ AmpCalSummary amp_run_calibration(const AmpCalOptions & opts) {
                 if (step_n <= 0) break;
 
                 // Stride lm_head output positions to <= 256 per ubatch so ub=4096 never blows logits VRAM!
-                const int32_t out_stride = std::max<int32_t>(1, step_n / 256);
+                const int32_t out_stride = cal_all_out ? 1 : std::max<int32_t>(1, step_n / 256);
                 cal_batch.clear();
                 std::vector<float> batch_sqrt_w, batch_out_sqrt_w;
                 double w_sum = 0.0, out_w_sum = 0.0;
@@ -2607,7 +2906,7 @@ AmpCalSummary amp_run_calibration(const AmpCalOptions & opts) {
 
                 while (pos < seq_cap) {
                     const int32_t step_n = std::min<int32_t>(deep_ub, seq_cap - pos);
-                    const int32_t out_stride = std::max<int32_t>(1, step_n / 128);
+                    const int32_t out_stride = cal_all_out ? 1 : std::max<int32_t>(1, step_n / 128);
                     deep_batch.clear();
                     std::vector<float> deep_sqrt_w, deep_out_sqrt_w;
                     double w_sum = 0.0, out_w_sum = 0.0;
@@ -2708,6 +3007,35 @@ AmpCalSummary amp_run_calibration(const AmpCalOptions & opts) {
     meta.n_tokens_cal = total_toks;
     meta.n_chunks     = chunks_done;
 
+    if (!reuse_hess) {   // item 10: a reported million tokens must be a million tokens of the evidence that was asked for
+        sum.unique_source_tokens = (uint64_t) tokens.size();
+        sum.repeated_tokens      = (total_toks > sum.unique_source_tokens) ? (total_toks - sum.unique_source_tokens) : 0u;
+        if (opts.self_gen && opts.self_gen_tokens > 0 && (int64_t) sum.self_gen_tokens_generated < opts.self_gen_tokens)
+            sum.self_gen_shortfall_tokens = (uint64_t) opts.self_gen_tokens - sum.self_gen_tokens_generated;
+        const int64_t deep_wanted = want_deep ? (int64_t) std::llround((double) opts.n_tokens * recipe.frac_deep_100k) : 0LL;
+        if (deep_wanted > 0 && (int64_t) deep_toks < deep_wanted - deep_wanted / 10)
+            sum.deep_shortfall_tokens = (uint64_t) deep_wanted - deep_toks;
+        printf("[llama-amp-cal] Evidence: %llu tokens fed from %llu unique source tokens (%llu repeated) | deep-context %llu of %lld requested | self-gen %llu of %lld requested\n",
+               (unsigned long long) total_toks, (unsigned long long) sum.unique_source_tokens, (unsigned long long) sum.repeated_tokens,
+               (unsigned long long) deep_toks, (long long) deep_wanted, (unsigned long long) sum.self_gen_tokens_generated, (long long) (opts.self_gen ? opts.self_gen_tokens : 0));
+        std::string deg;
+        if (sum.repeated_tokens > 0)
+            deg += "  - " + std::to_string((unsigned long long) sum.repeated_tokens) + " of " + std::to_string((unsigned long long) total_toks) + " calibration tokens are repeats: the corpus holds only " + std::to_string((unsigned long long) sum.unique_source_tokens) + " unique tokens\n";
+        if (sum.deep_shortfall_tokens > 0)
+            deg += "  - the deep-context slice got " + std::to_string((unsigned long long) deep_toks) + " of " + std::to_string((long long) deep_wanted) + " requested tokens (replaced by ordinary short/medium samples)\n";
+        if (sum.self_gen_shortfall_tokens > 0)
+            deg += "  - --self-gen produced " + std::to_string((unsigned long long) sum.self_gen_tokens_generated) + " of " + std::to_string((long long) opts.self_gen_tokens) + " requested tokens\n";
+        if (!deg.empty()) {
+            if (opts.allow_degraded_cal) {
+                printf("[llama-amp-cal] WARNING *** --allow-degraded-cal: calibration evidence is degraded ***\n%s", deg.c_str());
+            } else {
+                llama_model_free(model);
+                sum.error_msg = "calibration evidence is degraded (--allow-degraded-cal accepts it knowingly):\n" + deg;
+                return sum;
+            }
+        }
+    }
+
     if (cb_ctx.weighting_active && cb_ctx.unmatched_weight_ops > 0) {
         printf("[llama-amp-cal] NOTE: %llu auxiliary op(s) had non-batch row counts and used uniform weighting\n",
                (unsigned long long) cb_ctx.unmatched_weight_ops);
@@ -2788,6 +3116,22 @@ AmpCalSummary amp_run_calibration(const AmpCalOptions & opts) {
                     }
                 }
             }
+        }
+    }
+    // Router gate mass: hand each routed group the per-expert sums of its layer (same ORIGINAL expert ids, same events).
+    if (!reuse_hess) {
+        for (auto & g : cb_ctx.groups) {
+            if (g.kind == AMP_HESS_NONE || g.n_experts <= 1) continue;
+            const int32_t L = amp_parse_layer_idx(g.rep_name);
+            auto it = cb_ctx.gate_layers.find(L);
+            if (L < 0 || it == cb_ctx.gate_layers.end() || it->second.n_expert != g.n_experts) continue;
+            g.has_gate_mass = 1;
+            g.gate_sum      = it->second.sum;
+            g.gate_sq       = it->second.sq;
+        }
+        if (cb_ctx.gate_unmatched > 0 || cb_ctx.gate_nonfinite > 0) {
+            printf("[llama-amp-cal] WARNING: router gate capture: %llu weighted multiplies without matching routed ids, %llu non-finite gate weights\n",
+                   (unsigned long long) cb_ctx.gate_unmatched, (unsigned long long) cb_ctx.gate_nonfinite);
         }
     }
     } // end if (!reuse_hess)
@@ -3135,6 +3479,12 @@ AmpCalSummary amp_run_calibration(const AmpCalOptions & opts) {
 
     llama_model_free(model);
 
+    {   // item 1/5: every routed tensor needs a group, positive route mass and a consistent gate-mass block before anything is published
+        bool fail = false;
+        routed_guard(/*structural_only=*/false, cb_ctx.groups, meta, reuse_hess ? nullptr : &cb_ctx.gate_layers, fail);
+        if (fail) return sum;
+    }
+
     // ---------------------------------------------------------------------------------------------
     // Pass 3: Stream All Normalized Hessian Groups + Metadata Atomically to `.ampcal`
     // ---------------------------------------------------------------------------------------------
@@ -3185,6 +3535,9 @@ AmpCalSummary amp_run_calibration(const AmpCalOptions & opts) {
         out_g.diag_f64          = std::move(g.diag_f64);
         out_g.expert_counts     = std::move(g.expert_counts);
         out_g.raw_expert_counts = std::move(g.raw_expert_counts);
+        out_g.has_gate_mass     = g.has_gate_mass;
+        out_g.gate_sum          = std::move(g.gate_sum);
+        out_g.gate_sq           = std::move(g.gate_sq);
         if (!g.expert_triu_f64.empty()) {
             out_g.expert_triu_f32.resize(g.expert_triu_f64.size());
             for (size_t i = 0; i < g.expert_triu_f64.size(); ++i) {
@@ -3325,6 +3678,13 @@ bool amp_merge_calibrations(
         AmpHessGroupData g;
         if (!readers[ri]->load_hess_group(gid, g, &io_err)) {
             return fail("failed reading group " + std::to_string(gid) + " from '" + in_paths[ri] + "': " + io_err);
+        }
+        if (g.n_experts > 1 && g.kind != AMP_HESS_FULL_TRIU) {
+            uint64_t tot = 0;
+            for (uint64_t c : (g.raw_expert_counts.empty() ? g.expert_counts : g.raw_expert_counts)) tot += c;
+            if (tot == 0) {
+                return fail("group " + std::to_string(gid) + " ('" + g.rep_name + "') in '" + in_paths[ri] + "' has zero route mass; refusing to merge it");
+            }
         }
         if (!writer.write_hess_group(g, &io_err)) {
             return fail("failed writing group " + std::to_string(gid) + ": " + io_err);

@@ -50,6 +50,9 @@ static void print_usage(const char * prog) {
            "  --max-full-k <K>           Max K for full dense Hessian (default: 32768)\n"
            "  --moe-small-k <K>          Max K for per-expert full Hessian in MoE (default: 1024, max: 4096)\n"
            "  --max-acc-ram <GiB>        Max host RAM budget for Pass 1 accumulators (default: auto 50%% avail)\n"
+           "  --allow-degraded-cal       Accept repeated corpus text, a missing deep-context slice or short --self-gen (loud line; default: error)\n"
+           "  --cal-all-outputs          Request an output row for every calibration token (automatic for qwen4exp)\n"
+           "  --allow-incomplete-routed-cal  Write the .ampcal even if a routed layer has no group, zero route mass or no gate mass (loud line)\n"
            "  --cpu-only                 Disable CUDA and run pure CPU\n"
            "  -v, --verbose              Verbose per-chunk and per-probe logging\n"
            "  -h, --help                 Show this help\n",
@@ -147,6 +150,12 @@ int main(int argc, char ** argv) {
             opts.run_probe = true;
         } else if (a == "--no-probe") {
             opts.run_probe = false;
+        } else if (a == "--allow-degraded-cal") {
+            opts.allow_degraded_cal = true;
+        } else if (a == "--cal-all-outputs") {
+            opts.cal_all_outputs = true;
+        } else if (a == "--allow-incomplete-routed-cal") {
+            opts.allow_incomplete_routed_cal = true;
         } else if (a == "--probe-metric" && i + 1 < argc) {
             const std::string pm = argv[++i];
             if (pm == "kld") opts.probe_metric = amp::AMP_PROBE_KLD;

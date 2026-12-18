@@ -84,6 +84,14 @@ if (BUILD_TESTING)
     add_test(NAME test-amp-quant-cpu COMMAND test-amp-quant --cpu-only)
 endif()
 
+# ENCFIX-A guards (calibration coverage, gate mass, ranking evidence, ...): CPU only, separate file so sibling lanes do not collide
+add_executable(test-encfix-a test_encfix_a.cpp)
+target_link_libraries(test-encfix-a PRIVATE amp-quant-core)
+target_compile_features(test-encfix-a PRIVATE cxx_std_17)
+if (BUILD_TESTING)
+    add_test(NAME test-encfix-a COMMAND test-encfix-a)
+endif()
+
 # [M5-ENC] NemoChonk per-expert plan + native-file scan (UNCOMPILED until the coordinator arranges a build)
 add_executable(llama-m5-plan llama_m5_plan_main.cpp)
 target_link_libraries(llama-m5-plan PRIVATE amp-quant-core)
@@ -97,3 +105,4 @@ endif()
 
 # the end-to-end M5 tests run these three executables next to test-amp-quant: build them with it
 add_dependencies(test-amp-quant llama-amp-quantize llama-m5-plan llama-m5-scan)
+add_dependencies(test-encfix-a llama-m5-plan)   # ENCFIX-A: the planner CLI tests run it next to the test binary
