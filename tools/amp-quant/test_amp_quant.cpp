@@ -6870,7 +6870,7 @@ static void test_m5_encode_cli(const std::string & self_exe, bool cpu_only) {
         std::ifstream ifs(p, std::ios::binary);
         return ifs ? std::string((std::istreambuf_iterator<char>(ifs)), std::istreambuf_iterator<char>()) : std::string();
     };
-    const int64_t LAT = 256, FF = 512, E = 64, NL = 2;
+    const int64_t LAT = 256, FF = 256, E = 64, NL = 2;
     uint32_t rng = 777u;
     auto rnd = [&]() { rng = rng * 1664525u + 1013904223u; return rng >> 8; };
 
@@ -7127,13 +7127,13 @@ static void test_m5_encode_cli(const std::string & self_exe, bool cpu_only) {
                         (work / "d.log").string() + "\" 2>&1") != 0 && read_all(work / "d.log").find("does not fit") != std::string::npos, "M5 CLI: a plan for another shape is refused with the rule");
     {
         std::ofstream o(work / "badE.m5plan");
-        o << "M5PLAN 1\ntiers mx4 aif25\nshape 256 512 64\nlayer 0 32 1\nH" << std::string(31, 'C') << "\n";
+        o << "M5PLAN 1\ntiers mx4 aif25\nshape 256 256 64\nlayer 0 32 1\nH" << std::string(31, 'C') << "\n";
     }
     AMP_CHECK(run_shell(base + " -m \"" + src_ok.string() + "\" --m5-plan \"" + (work / "badE.m5plan").string() + "\" --dry-run > \"" +
                         (work / "e.log").string() + "\" 2>&1") != 0 && read_all(work / "e.log").find("shape line says") != std::string::npos, "M5 CLI: a layer with another expert count than the shape line is refused");
     {   // model metadata says 64 experts, plan declares 32 in every layer: refused against the model
         std::ofstream o(work / "badM.m5plan");
-        o << "M5PLAN 1\ntiers mx4 aif25\nshape 256 512 32\nlayer 0 32 1\nH" << std::string(31, 'C') << "\nlayer 1 32 1\nH" << std::string(31, 'C') << "\n";
+        o << "M5PLAN 1\ntiers mx4 aif25\nshape 256 256 32\nlayer 0 32 1\nH" << std::string(31, 'C') << "\nlayer 1 32 1\nH" << std::string(31, 'C') << "\n";
     }
     AMP_CHECK(run_shell(base + " -m \"" + src_ok.string() + "\" --m5-plan \"" + (work / "badM.m5plan").string() + "\" --dry-run > \"" +
                         (work / "m.log").string() + "\" 2>&1") != 0 && read_all(work / "m.log").find("expert_count") != std::string::npos, "M5 CLI: plan expert count checked against the model's expert_count");
