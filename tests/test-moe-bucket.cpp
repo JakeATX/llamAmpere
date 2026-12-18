@@ -6,6 +6,7 @@
 #include "ggml-cpu.h"
 #include "../src/llama-moe-bucket.h"
 #include "../src/llama-moe-cache.h"
+#include "../src/llama-moe-cache-policy.h"
 
 #include <cmath>
 #include <cstdint>
@@ -111,6 +112,184 @@ static int test_regex_classification() {
         }
     }
     printf("  [PASS] test_regex_classification (cold offloads, hot stays GPU-resident)\n");
+    return 0;
+}
+
+static int test_autofit_hot_exps_fallback() {
+    std::regex re_cold(common_moe_cache_tensor_override_pattern());
+    std::regex re_all(common_moe_cache_all_exps_override_pattern());
+
+    const char * hot_names[] = {
+        "blk.0.ffn_gate_exps_hot.weight",
+        "blk.7.ffn_up_exps_hot.weight",
+        "blk.15.ffn_down_exps_hot.weight",
+        "blk.3.ffn_gate_up_exps_hot.weight",
+        "blk.9.ffn_gate_chexps_hot.weight",
+    };
+    const char * cold_and_plain[] = {
+        "blk.0.ffn_gate_exps.weight",
+        "blk.0.ffn_gate_exps_cold.weight",
+        "blk.7.ffn_up_exps_cold.weight",
+        "blk.15.ffn_down_exps_cold.weight",
+        "blk.3.ffn_gate_up_exps_cold.weight",
+    };
+    const char * dense_names[] = {
+        "blk.0.ffn_gate_shexp.weight",
+        "blk.0.ffn_gate_inp.weight",
+        "blk.0.ffn_moe_bucket_perm",
+        "blk.0.attn_q.weight",
+    };
+
+    for (const char * nm : hot_names) {
+        CHECK(!std::regex_search(nm, re_cold), "cold-only pattern must leave _exps_hot. GPU-resident when it fits");
+        CHECK(std::regex_search(nm, re_all),   "all-exps fallback pattern must offload _exps_hot. when > VRAM");
+    }
+    for (const char * nm : cold_and_plain) {
+        CHECK(std::regex_search(nm, re_cold), "cold-only pattern must match plain and _exps_cold.");
+        CHECK(std::regex_search(nm, re_all),  "all-exps fallback pattern must match plain and _exps_cold.");
+    }
+    for (const char * nm : dense_names) {
+        CHECK(!std::regex_search(nm, re_cold), "cold-only pattern must never match dense/router/perm tensors");
+        CHECK(!std::regex_search(nm, re_all),  "all-exps fallback pattern must never match dense/router/perm tensors");
+    }
+
+    constexpr int64_t MiB = 1024ll * 1024ll;
+    // Small B2 MoE (e.g. 35B): _exps_hot. fits in VRAM -> keep hot on GPU
+    CHECK(!common_fit_should_offload_hot_exps(+4096 * MiB, +16384 * MiB), "must keep _exps_hot. on GPU when cold-only fits");
+    // Large B2 MoE (e.g. 552B 80/20): _exps_hot. OOMs GPU -> offload hot + cold to host RAM
+    CHECK(common_fit_should_offload_hot_exps(-100000 * MiB, +20000 * MiB), "must offload _exps_hot. when cold-only OOMs");
+    // Exact zero surplus still triggers fallback if offloading hot frees VRAM
+    CHECK(common_fit_should_offload_hot_exps(0, +12000 * MiB), "must offload _exps_hot. on 0 surplus if hot frees VRAM");
+    // Partial-layer fallback (small GPU): still offload _exps_hot. if it reduces deficit
+    CHECK(common_fit_should_offload_hot_exps(-50000 * MiB, -10000 * MiB), "must offload _exps_hot. when it reduces VRAM deficit");
+    // Unsplit model (no _exps_hot. tensors): surplus unchanged -> keep cold-only pattern
+    CHECK(!common_fit_should_offload_hot_exps(-10000 * MiB, -10000 * MiB), "must not flip on unsplit models with equal surplus");
+
+    printf("  [PASS] test_autofit_hot_exps_fallback (small B2 keeps hot on GPU; large B2 offloads hot+cold)\n");
+    return 0;
+}
+
+static int test_b2_ssd_skip_joint() {
+    // Subtest A: Multi-token (n_tok=2, n_used=8, rank_floor=4, budget=0.15) exact parity between sequential
+    // B2 Bucket 0 (hot, -1 masked) -> Bucket 1 (cold, -1 masked, prior_drop) and a single monolithic unsplit call.
+    // Includes cross-token reconciliation (expert c1 dropped on tok 0, kept on tok 1) and verifies -1 masked slots
+    // are never dropped and never cross-reconcile across tokens.
+    for (int renorm_i = 0; renorm_i < 2; ++renorm_i) {
+        const bool renorm = (renorm_i != 0);
+        const int n_tok = 2, n_used = 8, rank_floor = 4;
+        const float budget = 0.15f;
+        // Global experts: hot = {0..9}, cold = {10..19} (bucket-local cold id = global - 10).
+        // Tok 0: weights [0.30, 0.22, 0.16, 0.12, 0.08, 0.06, 0.04, 0.02]
+        //   r0=h0(fast), r1=h1(fast), r2=c0(cold miss, protected by rank_floor!), r3=h2(cold miss, protected!),
+        //   r4=c1(cold miss, 0.08 -> KEPT by tok1!), r5=h3(cold miss, 0.06 -> DROPPED in hot),
+        //   r6=c2(cold miss, 0.04 -> DROPPED in cold), r7=h4(cold miss, 0.02 -> DROPPED in hot).
+        //   Total dropped on tok 0: h4(0.02) + c2(0.04) + h3(0.06) = 0.12 <= 0.15; c1(0.08) would exceed 0.15 AND is kept on tok 1.
+        // Tok 1: weights [0.28, 0.24, 0.18, 0.11, 0.07, 0.05, 0.04, 0.03]
+        //   r0=c1(cold miss, protected -> keeps c1 alive for tok 0!), r1=h0(fast), r2=h1(fast), r3=c3(fast),
+        //   r4=h5(fast), r5=c4(cold miss, 0.05 -> DROPPED in cold), r6=h6(cold miss, 0.04 -> DROPPED in hot),
+        //   r7=c5(cold miss, 0.03 -> DROPPED in cold).
+        //   Total dropped on tok 1: c5(0.03) + h6(0.04) + c4(0.05) = 0.12 <= 0.15.
+        const int32_t ids_mono[16] = {
+            0,  1, 10,  2, 11,  3, 12,  4,
+            11, 0,  1, 13,  5, 14,  6, 15
+        };
+        const int32_t ids_hot[16] = {
+            0,  1, -1,  2, -1,  3, -1,  4,
+            -1, 0,  1, -1,  5, -1,  6, -1
+        };
+        const int32_t ids_cold[16] = {
+            -1, -1, 0, -1, 1, -1, 2, -1,
+            1,  -1, -1, 3, -1, 4, -1, 5
+        };
+        const float w_orig[16] = {
+            0.30f, 0.22f, 0.16f, 0.12f, 0.08f, 0.06f, 0.04f, 0.02f,
+            0.28f, 0.24f, 0.18f, 0.11f, 0.07f, 0.05f, 0.04f, 0.03f
+        };
+        const uint8_t fast_mono[16] = {
+            1, 1, 0, 0, 0, 0, 0, 0,
+            0, 1, 1, 1, 1, 0, 0, 0
+        };
+        // Masked -1 slots in each bucket are marked fast=1 (never dropped by the other bucket)
+        uint8_t fast_hot[16], fast_cold[16];
+        for (int i = 0; i < 16; ++i) {
+            fast_hot[i]  = (ids_hot[i]  < 0) ? 1 : fast_mono[i];
+            fast_cold[i] = (ids_cold[i] < 0) ? 1 : fast_mono[i];
+        }
+
+        uint8_t drop_mono[16] = {};
+        float   out_mono[16]  = {};
+        const int nd_mono = llama_moe_ssd_skip_reconcile_and_weights(
+                ids_mono, w_orig, fast_mono, n_tok, n_used, budget, rank_floor, renorm, drop_mono, out_mono);
+        CHECK(nd_mono == 6, "monolithic reference should drop 6 cold-SSD tail routes");
+
+        uint8_t drop_hot[16] = {}, drop_cold[16] = {};
+        float   out_hot[16]  = {}, out_both[16]  = {};
+        const int nd_hot = llama_moe_ssd_skip_reconcile_and_weights(
+                ids_hot, w_orig, fast_hot, n_tok, n_used, budget, rank_floor, renorm, drop_hot, out_hot, nullptr);
+        const int nd_cold = llama_moe_ssd_skip_reconcile_and_weights(
+                ids_cold, w_orig, fast_cold, n_tok, n_used, budget, rank_floor, renorm, drop_cold, out_both, drop_hot);
+
+        CHECK(nd_hot == 3 && nd_cold == 3, "B2 hot and cold buckets should each drop 3 routes");
+        for (int i = 0; i < 16; ++i) {
+            CHECK(!(ids_hot[i]  < 0 && drop_hot[i]),  "masked -1 hot slot must never be dropped");
+            CHECK(!(ids_cold[i] < 0 && drop_cold[i]), "masked -1 cold slot must never be dropped");
+            CHECK(!(drop_hot[i] && drop_cold[i]),     "same route must never be dropped by both buckets");
+            const uint8_t joint_d = (uint8_t) (drop_hot[i] | drop_cold[i]);
+            CHECK(joint_d == drop_mono[i], "B2 joint drop mask must match monolithic reference");
+            CHECK(std::fabs(out_both[i] - out_mono[i]) < 1e-6f, "B2 final weights must match monolithic (no double-renorm)");
+        }
+        // Verify exact weight sum when renorm=true, and unscaled kept weights when renorm=false
+        for (int t = 0; t < n_tok; ++t) {
+            double s_orig = 0.0, s_out = 0.0;
+            for (int k = 0; k < n_used; ++k) {
+                s_orig += w_orig[t * n_used + k];
+                s_out  += out_both[t * n_used + k];
+                const bool is_d = drop_hot[t * n_used + k] || drop_cold[t * n_used + k];
+                if (!renorm && !is_d) {
+                    CHECK(std::fabs(out_both[t * n_used + k] - w_orig[t * n_used + k]) < 1e-6f, "renorm=false must leave kept weights unscaled");
+                }
+            }
+            if (renorm) {
+                CHECK(std::fabs(s_out - s_orig) < 1e-5, "renorm=true must preserve total weight exactly once");
+            }
+        }
+    }
+
+    // Subtest B: Cross-bucket budget contention & rank_floor protection (1 token, n_used=8, rank_floor=4, budget=0.15).
+    // Hot drops weight 0.09; Cold has misses at 0.08 and 0.02 -> Cold may ONLY drop 0.02 (joint 0.11 <= 0.15)
+    // and MUST keep 0.08 (0.11 + 0.08 = 0.19 > 0.15), while top-4 remain protected even if cold misses.
+    {
+        const int32_t ids_hot[8]  = {  0, -1,  1, -1,  2, -1,  3, -1 };
+        const int32_t ids_cold[8] = { -1,  0, -1,  1, -1,  2, -1,  3 };
+        const float   w_orig[8]   = { 0.30f, 0.20f, 0.15f, 0.12f, 0.09f, 0.08f, 0.04f, 0.02f };
+        const uint8_t fast_hot[8]  = { 0, 1, 0, 1, 0, 1, 1, 1 }; // r0,r2 top-4 misses (protected); r4=0.09 miss; r6=0.04 fast
+        const uint8_t fast_cold[8] = { 1, 0, 1, 0, 1, 0, 1, 0 }; // r1,r3 top-4 misses (protected); r5=0.08 miss; r7=0.02 miss
+
+        uint8_t drop_hot[8] = {}, drop_cold[8] = {};
+        float   out_hot[8]  = {}, out_both[8]  = {};
+        const int nd_hot  = llama_moe_ssd_skip_reconcile_and_weights(ids_hot,  w_orig, fast_hot,  1, 8, 0.15f, 4, true, drop_hot,  out_hot,  nullptr);
+        const int nd_cold = llama_moe_ssd_skip_reconcile_and_weights(ids_cold, w_orig, fast_cold, 1, 8, 0.15f, 4, true, drop_cold, out_both, drop_hot);
+
+        CHECK(nd_hot == 1 && drop_hot[4] == 1,   "hot bucket must drop r4 (0.09) and protect top-4");
+        CHECK(nd_cold == 1 && drop_cold[7] == 1, "cold bucket must drop r7 (0.02) under remaining budget 0.06");
+        CHECK(drop_cold[5] == 0,                 "cold bucket must NOT drop r5 (0.08) because joint 0.19 > 0.15");
+        for (int r = 0; r < 4; ++r) {
+            CHECK(drop_hot[r] == 0 && drop_cold[r] == 0, "top-4 rank_floor must always be protected across both buckets");
+        }
+        CHECK(out_both[4] == 0.0f && out_both[7] == 0.0f, "both hot-dropped and cold-dropped weights must be zeroed");
+        const float expected_scale = 1.0f / (1.0f - 0.09f - 0.02f);
+        double sum_out = 0.0;
+        for (int k = 0; k < 8; ++k) {
+            sum_out += out_both[k];
+            if (k != 4 && k != 7) {
+                CHECK(std::fabs(out_both[k] - w_orig[k] * expected_scale) < 1e-5f,
+                      "kept routes must be scaled exactly once by 1 / (1 - joint_dropped_mass)");
+            }
+        }
+        CHECK(std::fabs(sum_out - 1.0) < 1e-5, "joint renormalized weights must sum to 1.0");
+    }
+
+    printf("  [PASS] test_b2_ssd_skip_joint (rank_floor, joint budget, -1 mask safety, single renorm)\n");
     return 0;
 }
 
@@ -723,6 +902,8 @@ int main() {
     if (test_perm_validation() != 0) return 1;
     if (test_cache_layer_resolution() != 0) return 1;
     if (test_regex_classification() != 0) return 1;
+    if (test_autofit_hot_exps_fallback() != 0) return 1;
+    if (test_b2_ssd_skip_joint() != 0) return 1;
 
     ggml_backend_t gpu = nullptr;
     std::string gpu_name;
