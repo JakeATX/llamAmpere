@@ -265,8 +265,8 @@ static void test_ranking_evidence() {
     CHECK(amp::amp_expert_ranking_evidence(d2, 200, ev, &why), "cutoff inside the positive experts with distinct counts passes");
     // a small positive tie is reported but tolerated; a big one is not
     std::vector<double> d3(32); for (int i = 0; i < 32; ++i) d3[(size_t) i] = 100.0 - i; d3[10] = d3[11] = d3[12] = 50.0;
-    CHECK(amp::amp_expert_ranking_evidence(d3, 11, ev, &why, 8) && ev.tie_size == 3 && ev.tie_in_hot == 1 && ev.tie_in_cold == 2, "3 tied experts across the cutoff are reported (1 hot / 2 cold) and tolerated under the limit");
-    CHECK(!amp::amp_expert_ranking_evidence(d3, 11, ev, &why, 2) && why.find("limit 2") != std::string::npos, "...but not above the limit");
+    CHECK(amp::amp_expert_ranking_evidence(d3, 30, ev, &why, 8) && ev.tie_size == 3 && ev.tie_in_hot == 1 && ev.tie_in_cold == 2, "3 tied experts across the cutoff are reported (1 hot / 2 cold) and tolerated under the limit");
+    CHECK(!amp::amp_expert_ranking_evidence(d3, 30, ev, &why, 2) && why.find("limit 2") != std::string::npos, "...but not above the limit");
     CHECK(amp::amp_expert_ranking_evidence(d3, 0, ev, &why) && amp::amp_expert_ranking_evidence(d3, 32, ev, &why), "everything on one side: nothing to rank");
     std::vector<double> bad = distinct; bad[3] = -1.0;
     CHECK(!amp::amp_expert_ranking_evidence(bad, 4, ev, &why), "negative score refused");
