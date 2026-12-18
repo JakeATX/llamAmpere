@@ -8,7 +8,8 @@
 // Scope: the PRIMARY router call of LLM_ARCH_DEEPSEEK41 only (llama_moe_routelog_hook below). Inner hot/cold bucket / bank
 // calls (moe_defer_reduce), weight overrides and other architectures (GroveMoE's two router calls, hash-routed DeepSeek V4,
 // the DSpark drafter) are not logged. One model per process: a layer seen with a different expert count aborts.
-// Warmup: common_init_from_params calls llama_moe_routelog_reset() after its warmup decode; run with --no-warmup anyway.
+// Warmup: common_init_from_params wraps its warmup decodes in llama_moe_routelog_suppress(true/false) (a process-wide counter;
+// nothing is accumulated while it is > 0, no counter is ever cleared). Run with --no-warmup anyway.
 //
 // File (JSON, written on exit and every LLAMA_MOE_ROUTE_LOG_EVERY calls, default 4000; tmp file name carries the pid, the
 // replace is atomic on POSIX and MoveFileEx on Windows):
@@ -21,8 +22,12 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <atomic>
+#include <cmath>
+#include <locale>
 #include <map>
 #include <mutex>
+#include <sstream>
 #include <string>
 #include <vector>
 
@@ -36,6 +41,7 @@
 #  include <windows.h>
 #  include <process.h>
 #else
+#  include <sys/stat.h>
 #  include <unistd.h>
 #endif
 
@@ -46,6 +52,7 @@ struct llama_moe_routelog {
         std::vector<uint64_t> hits;
         std::vector<double>   wsum;
         std::vector<double>   w2sum;
+        uint64_t              nonfinite = 0;   // routes with a non-finite weight: skipped, not counted as hits
     };
 
     std::mutex            mtx;
@@ -54,6 +61,7 @@ struct llama_moe_routelog {
     uint64_t              calls = 0;
     uint64_t              every = 4000;
     bool                  announced = false;
+    std::atomic<int>      suppressed{0};
 
     static llama_moe_routelog & get() {
         static llama_moe_routelog inst = [] { llama_moe_routelog r; r.init_from_env(); return r; }();
@@ -61,6 +69,7 @@ struct llama_moe_routelog {
     }
     llama_moe_routelog() = default;
     llama_moe_routelog(llama_moe_routelog && o) noexcept : layers(std::move(o.layers)), path(std::move(o.path)), calls(o.calls), every(o.every) {}
+    void suppress(bool on) { if (on) suppressed++; else if (suppressed > 0) suppressed--; }
     ~llama_moe_routelog() { finish(); }
 
     bool enabled() const { return !path.empty(); }
@@ -72,7 +81,7 @@ struct llama_moe_routelog {
         if (e && atoll(e) > 0) every = (uint64_t) atoll(e);
     }
 
-    // forget all counts (after warmup); keeps the file path and the engaged state
+    // test helper only (the product never clears counters)
     void reset() {
         std::lock_guard<std::mutex> lk(mtx);
         layers.clear();
@@ -82,6 +91,7 @@ struct llama_moe_routelog {
     // sel: i32 ids [n_used, n_tok] with strides (bytes); w: f32 weights [1, n_used, n_tok]. ids < 0 or >= n_expert skipped.
     void add(int il, int64_t n_expert, int64_t n_used, int64_t n_tok,
              const char * sel, size_t sel_nb0, size_t sel_nb1, const char * w, size_t w_nb1, size_t w_nb2) {
+        if (suppressed.load() > 0) return;
         std::lock_guard<std::mutex> lk(mtx);
         layer & L = layers[il];
         if (L.n_expert == 0) {
@@ -104,6 +114,7 @@ struct llama_moe_routelog {
                 memcpy(&id, sel + k * sel_nb0 + t * sel_nb1, 4);
                 memcpy(&wv, w + k * w_nb1 + t * w_nb2, 4);
                 if (id < 0 || id >= n_expert) continue;
+                if (!std::isfinite(wv)) { L.nonfinite++; continue; }
                 L.hits[(size_t) id] += 1;
                 L.wsum[(size_t) id] += wv;
                 L.w2sum[(size_t) id] += (double) wv * wv;
@@ -118,45 +129,76 @@ struct llama_moe_routelog {
         return dump_locked();
     }
 
-    // final dump + the ENGAGED line (once)
+    // final dump; ENGAGED only after a successful write + replace, else a distinct FAILED line (once)
     void finish() {
         std::lock_guard<std::mutex> lk(mtx);
         if (path.empty() || layers.empty()) return;
         const bool ok = dump_locked();
-        uint64_t tmin = ~0ull, tmax = 0, h = 0;
+        uint64_t tmin = ~0ull, tmax = 0, h = 0, nf = 0;
         for (const auto & kv : layers) {
-            tmin = std::min(tmin, kv.second.tokens); tmax = std::max(tmax, kv.second.tokens);
+            tmin = std::min(tmin, kv.second.tokens); tmax = std::max(tmax, kv.second.tokens); nf += kv.second.nonfinite;
             for (auto x : kv.second.hits) h += x;
         }
-        fprintf(stderr, "[moe-routelog] ENGAGED layers=%zu tokens/layer min=%llu max=%llu hits=%llu -> %s%s\n", layers.size(),
-                (unsigned long long) tmin, (unsigned long long) tmax, (unsigned long long) h, path.c_str(), ok ? "" : " (WRITE FAILED)");
+        if (ok) {
+            fprintf(stderr, "[moe-routelog] ENGAGED layers=%zu tokens/layer min=%llu max=%llu hits=%llu nonfinite=%llu -> %s\n", layers.size(),
+                    (unsigned long long) tmin, (unsigned long long) tmax, (unsigned long long) h, (unsigned long long) nf, path.c_str());
+        } else {
+            fprintf(stderr, "[moe-routelog] FAILED to write %s (layers=%zu hits=%llu)\n", path.c_str(), layers.size(), (unsigned long long) h);
+        }
         layers.clear();   // a second finish() (static destructor after an explicit one) prints nothing
+    }
+
+    // locale-independent number text
+    template <class T> static std::string num(T v, int prec = 9) {
+        std::ostringstream o; o.imbue(std::locale::classic()); o.precision(prec); o << v; return o.str();
+    }
+
+    // exclusive unique temp file in the destination directory; returns an open FILE* (or null) and its name
+    static FILE * open_tmp(const std::string & dest, std::string & tmp) {
+        const size_t sl = dest.find_last_of("/\\");
+        const std::string dir = sl == std::string::npos ? "." : dest.substr(0, sl);
+#ifdef _WIN32
+        for (int i = 0; i < 100; ++i) {
+            tmp = dir + "\\.routelog." + std::to_string(_getpid()) + "." + std::to_string(GetTickCount64()) + "." + std::to_string(i) + ".tmp";
+            HANDLE h = CreateFileA(tmp.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_NEW, FILE_ATTRIBUTE_NORMAL, nullptr);
+            if (h == INVALID_HANDLE_VALUE) continue;
+            const int fd = _open_osfhandle((intptr_t) h, 0);
+            if (fd < 0) { CloseHandle(h); return nullptr; }
+            return _fdopen(fd, "w");
+        }
+        return nullptr;
+#else
+        tmp = dir + "/.routelog.XXXXXX";
+        std::vector<char> b(tmp.begin(), tmp.end()); b.push_back(0);
+        const int fd = mkstemp(b.data());          // O_CREAT|O_EXCL, mode 0600
+        if (fd < 0) return nullptr;
+        fchmod(fd, 0644);
+        tmp = b.data();
+        return fdopen(fd, "w");
+#endif
     }
 
     bool dump_locked() const {
         if (path.empty() || layers.empty()) return true;
-#ifdef _WIN32
-        const long pid = (long) _getpid();
-#else
-        const long pid = (long) getpid();
-#endif
-        const std::string tmp = path + "." + std::to_string(pid) + ".tmp";
-        FILE * f = fopen(tmp.c_str(), "w");
-        if (!f) { fprintf(stderr, "[moe-routelog] cannot open %s\n", tmp.c_str()); return false; }
-        bool ok = fprintf(f, "{\"version\":1,\"layers\":{") > 0;
+        std::string tmp;
+        FILE * f = open_tmp(path, tmp);
+        if (!f) { fprintf(stderr, "[moe-routelog] cannot create a temp file next to %s\n", path.c_str()); return false; }
+        std::string out = "{\"version\":1,\"layers\":{";
         bool first = true;
         for (const auto & kv : layers) {
             const layer & L = kv.second;
-            ok &= fprintf(f, "%s\"%d\":{\"n_expert\":%lld,\"tokens\":%llu,\"hits\":[", first ? "" : ",", kv.first, (long long) L.n_expert, (unsigned long long) L.tokens) > 0;
-            for (size_t e = 0; e < L.hits.size(); ++e) ok &= fprintf(f, "%s%llu", e ? "," : "", (unsigned long long) L.hits[e]) > 0;
-            ok &= fprintf(f, "],\"wsum\":[") > 0;
-            for (size_t e = 0; e < L.wsum.size(); ++e) ok &= fprintf(f, "%s%.9g", e ? "," : "", L.wsum[e]) > 0;
-            ok &= fprintf(f, "],\"w2sum\":[") > 0;
-            for (size_t e = 0; e < L.w2sum.size(); ++e) ok &= fprintf(f, "%s%.9g", e ? "," : "", L.w2sum[e]) > 0;
-            ok &= fprintf(f, "]}") > 0;
+            out += (first ? "" : ",") + std::string("\"") + std::to_string(kv.first) + "\":{\"n_expert\":" + std::to_string(L.n_expert) +
+                   ",\"tokens\":" + std::to_string(L.tokens) + ",\"nonfinite\":" + std::to_string(L.nonfinite) + ",\"hits\":[";
+            for (size_t e = 0; e < L.hits.size(); ++e) out += (e ? "," : "") + std::to_string(L.hits[e]);
+            out += "],\"wsum\":[";
+            for (size_t e = 0; e < L.wsum.size(); ++e) out += (e ? "," : "") + num(L.wsum[e]);
+            out += "],\"w2sum\":[";
+            for (size_t e = 0; e < L.w2sum.size(); ++e) out += (e ? "," : "") + num(L.w2sum[e]);
+            out += "]}";
             first = false;
         }
-        ok &= fprintf(f, "}}\n") > 0;
+        out += "}}\n";
+        bool ok = fwrite(out.data(), 1, out.size(), f) == out.size();
         ok &= fflush(f) == 0;
         ok &= fclose(f) == 0;
         if (ok) {
@@ -195,12 +237,16 @@ static inline void llama_moe_routelog_op(ggml_tensor * dst, const ggml_tensor * 
                                   (const char *) a->data, a->nb[1], a->nb[2]);
 }
 
+// Eligibility of a build_moe_ffn call: the primary DeepSeek 4.1 router call (not an inner bucket/bank call, no weight override).
+static inline bool llama_moe_routelog_primary_call(bool is_deepseek41, bool ids_not_supplied, bool defer_reduce, bool no_weights_override) {
+    return is_deepseek41 && ids_not_supplied && !defer_reduce && no_weights_override;
+}
+
 // The ONE production hook (called from build_moe_ffn). Returns `weights` unchanged when logging is off or the call is not
-// the primary DeepSeek 4.1 router call; otherwise a pass-through custom node named "moe_routelog-<il>".
+// eligible; otherwise a pass-through custom node named "moe_routelog-<il>". (graph_reserve builds but never executes the node.)
 static inline ggml_tensor * llama_moe_routelog_hook(ggml_context * ctx0, ggml_tensor * weights, ggml_tensor * selected_experts,
-        int il, int64_t n_expert, int64_t n_expert_used, bool primary_deepseek41_call, const llama_moe_routelog & lg = llama_moe_routelog::get()) {
-    if (!lg.enabled() || !primary_deepseek41_call || il < 0 || il >= 0xFFFF || n_expert_used >= n_expert ||
-            weights->type != GGML_TYPE_F32 || weights->ne[0] != 1) {
+        int il, int64_t n_expert, bool eligible, const llama_moe_routelog & lg = llama_moe_routelog::get()) {
+    if (!lg.enabled() || !eligible || il < 0 || il >= 0xFFFF || weights->type != GGML_TYPE_F32 || weights->ne[0] != 1) {
         return weights;
     }
     ggml_tensor * out = ggml_map_custom2(ctx0, weights, selected_experts, llama_moe_routelog_op, 1, llama_moe_routelog_pack(il, n_expert));

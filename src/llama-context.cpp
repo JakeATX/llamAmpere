@@ -20843,8 +20843,8 @@ void llama_moe_cache_request_end(llama_context * ctx) {
     }
 }
 
-void llama_moe_routelog_reset(void) {
-    llama_moe_routelog::get().reset();
+void llama_moe_routelog_suppress(bool on) {
+    llama_moe_routelog::get().suppress(on);
 }
 
 void llama_synchronize(llama_context * ctx) {

@@ -1566,8 +1566,9 @@ extern "C" {
     // and is not necessary to call it explicitly in most cases
     LLAMA_API void llama_synchronize(struct llama_context * ctx);
 
-    // forget the counts of the opt-in routed-expert traffic log (LLAMA_MOE_ROUTE_LOG); called after the init warmup
-    LLAMA_API void llama_moe_routelog_reset(void);
+    // opt-in routed-expert traffic log (LLAMA_MOE_ROUTE_LOG): nothing is accumulated while the suppress counter is > 0
+    // (the init warmup decodes). Calls nest; true = +1, false = -1.
+    LLAMA_API void llama_moe_routelog_suppress(bool on);
 
     // [#250] PARSAMPLE: after llama_synchronize, hold = true makes the output readers below skip their own synchronize
     // until hold = false, so several threads may read the finished outputs of one decode at once (llama-server

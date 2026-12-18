@@ -4222,8 +4222,8 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
     }
 
     // opt-in routed-expert traffic log (LLAMA_MOE_ROUTE_LOG=path; src/llama-moe-routelog.h): primary DeepSeek 4.1 router call only
-    weights = llama_moe_routelog_hook(ctx0, weights, selected_experts, il, n_expert, n_expert_used,
-            arch == LLM_ARCH_DEEPSEEK41 && selected_experts_in == nullptr && !moe_defer_reduce && moe_weights_override == nullptr);
+    weights = llama_moe_routelog_hook(ctx0, weights, selected_experts, il, n_expert,
+            llama_moe_routelog_primary_call(arch == LLM_ARCH_DEEPSEEK41, selected_experts_in == nullptr, moe_defer_reduce, moe_weights_override == nullptr));
 
     //call early so that topk-moe can be used
     ggml_build_forward_expand(gf, weights);

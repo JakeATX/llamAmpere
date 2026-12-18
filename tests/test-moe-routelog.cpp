@@ -61,10 +61,15 @@ int main() {
 
     // production hook: off for non-primary / non-deepseek41 calls and when the logger is off, on otherwise
     llama_moe_routelog off;   // empty path = disabled
-    CHECK(llama_moe_routelog_hook(ctx, w, ids, 7, E, K, true, off) == w, "disabled logger: no node");
-    CHECK(llama_moe_routelog_hook(ctx, w, ids, 7, E, K, false) == w, "not the primary deepseek41 call: no node");
-    CHECK(llama_moe_routelog_hook(ctx, w, ids, 7, E, E, true) == w, "all-experts (reserve) call: no node");
-    ggml_tensor * out = llama_moe_routelog_hook(ctx, w, ids, 7, E, K, true);
+    CHECK(llama_moe_routelog_hook(ctx, w, ids, 7, E, true, off) == w, "disabled logger: no node");
+    CHECK(llama_moe_routelog_hook(ctx, w, ids, 7, E, false) == w, "not eligible: no node");
+    // eligibility truth table (arch is deepseek41, ids not supplied, no defer-reduce, no weight override)
+    CHECK(llama_moe_routelog_primary_call(true, true, false, true), "primary deepseek41 call is eligible");
+    CHECK(!llama_moe_routelog_primary_call(false, true, false, true), "other arch not eligible");
+    CHECK(!llama_moe_routelog_primary_call(true, false, false, true), "supplied ids (bucket/bank inner call) not eligible");
+    CHECK(!llama_moe_routelog_primary_call(true, true, true, true), "deferred-reduce call not eligible");
+    CHECK(!llama_moe_routelog_primary_call(true, true, false, false), "weight override not eligible");
+    ggml_tensor * out = llama_moe_routelog_hook(ctx, w, ids, 7, E, true);
     CHECK(out != w && out->op == GGML_OP_MAP_CUSTOM2 && strcmp(out->name, "moe_routelog-7") == 0, "primary call: custom node");
 
     ggml_cgraph * gf = ggml_new_graph(ctx);
@@ -72,11 +77,15 @@ int main() {
     CHECK(ggml_graph_compute_with_ctx(ctx, gf, 1) == GGML_STATUS_SUCCESS, "compute");
     for (int64_t i = 0; i < K * T; ++i) CHECK(((float *) out->data)[i] == w_ref[i], "weights copied through unchanged");
 
-    // a warmup-like first run, then reset(), then two counted runs
-    llama_moe_routelog::get().reset();
-    CHECK(llama_moe_routelog::get().layers.empty(), "reset forgets the counts");
+    // warmup-like runs while suppressed (nested) count nothing and clear nothing; then one more counted run
+    const uint64_t t_before = llama_moe_routelog::get().layers.at(7).tokens;
+    llama_moe_routelog::get().suppress(true); llama_moe_routelog::get().suppress(true);
+    CHECK(ggml_graph_compute_with_ctx(ctx, gf, 1) == GGML_STATUS_SUCCESS, "compute suppressed");
+    llama_moe_routelog::get().suppress(false);
+    CHECK(ggml_graph_compute_with_ctx(ctx, gf, 1) == GGML_STATUS_SUCCESS, "compute still suppressed (nested)");
+    CHECK(llama_moe_routelog::get().layers.at(7).tokens == t_before, "suppressed runs add nothing and clear nothing");
+    llama_moe_routelog::get().suppress(false);
     CHECK(ggml_graph_compute_with_ctx(ctx, gf, 1) == GGML_STATUS_SUCCESS, "compute 2");
-    CHECK(ggml_graph_compute_with_ctx(ctx, gf, 1) == GGML_STATUS_SUCCESS, "compute 3");
     std::vector<double> hits(E, 0), ws(E, 0), w2(E, 0);
     for (int rep = 0; rep < 2; ++rep) for (int64_t i = 0; i < K * T; ++i) {
         if (id_ref[i] < 0) continue;
@@ -84,7 +93,7 @@ int main() {
     }
     CHECK(llama_moe_routelog::get().dump(), "dump ok");
     std::ifstream f(path); std::stringstream ss; ss << f.rdbuf(); const std::string txt = ss.str();
-    CHECK(txt.find("\"n_expert\":8,\"tokens\":10,") != std::string::npos, "dims and tokens in the file");
+    CHECK(txt.find("\"n_expert\":8,\"tokens\":10,\"nonfinite\":0,") != std::string::npos, "dims and tokens in the file");
     const auto H = parse_arr(txt, 7, "hits"), W = parse_arr(txt, 7, "wsum"), W2 = parse_arr(txt, 7, "w2sum");
     CHECK(H.size() == (size_t) E && W.size() == (size_t) E && W2.size() == (size_t) E, "array lengths");
     double tot = 0;
@@ -101,10 +110,29 @@ int main() {
     set_env("LLAMA_MOE_ROUTE_LOG", "off");
     llama_moe_routelog z2; z2.init_from_env(); CHECK(!z2.enabled(), "off = off");
 
-    // the production source still calls the hook
-    std::ifstream g(std::string(__FILE__).substr(0, std::string(__FILE__).rfind("/tests/")) + "/src/llama-graph.cpp");
+    // a non-finite weight is skipped (not a hit) and counted; numbers are locale independent
+    {
+        llama_moe_routelog lg; lg.path = "unused";
+        int32_t id1[2] = { 1, 2 }; float w1[2] = { NAN, 0.25f };
+        lg.add(3, 8, 2, 1, (const char *) id1, 4, 8, (const char *) w1, 4, 8);
+        CHECK(lg.layers.at(3).nonfinite == 1 && lg.layers.at(3).hits[1] == 0 && lg.layers.at(3).hits[2] == 1, "nonfinite weight skipped and counted");
+        CHECK(llama_moe_routelog::num(0.25) == "0.25", "locale-independent number text");
+        lg.path.clear();
+    }
+    // a failed export must not look like success
+    {
+        llama_moe_routelog lg; lg.path = "/nonexistent-dir-xyz/routelog.json";
+        int32_t id1[1] = { 1 }; float w1[1] = { 0.5f };
+        lg.add(0, 8, 1, 1, (const char *) id1, 4, 4, (const char *) w1, 4, 4);
+        CHECK(!lg.dump(), "dump into a missing directory reports failure");
+        lg.path.clear();
+    }
+    // the production source still calls the hook with the eligibility helper (source dir supplied by CMake)
+    std::ifstream g(std::string(LLAMA_SRC_DIR) + "/src/llama-graph.cpp");
     std::stringstream gs; gs << g.rdbuf();
-    CHECK(gs.str().find("llama_moe_routelog_hook(ctx0, weights, selected_experts") != std::string::npos, "llama-graph.cpp calls the hook");
+    CHECK(gs.str().find("llama_moe_routelog_hook(ctx0, weights, selected_experts, il, n_expert,") != std::string::npos &&
+          gs.str().find("llama_moe_routelog_primary_call(arch == LLM_ARCH_DEEPSEEK41, selected_experts_in == nullptr, moe_defer_reduce, moe_weights_override == nullptr)") != std::string::npos,
+          "llama-graph.cpp calls the hook with the eligibility helper");
     ggml_free(ctx);
     remove(path);
     printf("test-moe-routelog OK\n");
