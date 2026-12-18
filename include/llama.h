@@ -1567,6 +1567,16 @@ extern "C" {
     // and is not necessary to call it explicitly in most cases
     LLAMA_API void llama_synchronize(struct llama_context * ctx);
 
+    // opt-in routed-expert traffic log (LLAMA_MOE_ROUTE_LOG): true when logging is configured
+    LLAMA_API bool llama_moe_routelog_enabled(void);
+    // the process opts in to LLAMA_MOE_ROUTE_LOG (call before any model load; only llama-perplexity does). Without it a set
+    // LLAMA_MOE_ROUTE_LOG makes llama_model_load_from_* fail with an error and nothing is ever logged or published.
+    LLAMA_API void llama_moe_routelog_allow(void);
+    // true once llama_moe_routelog_allow() was called in this process (the one and only allowlist state)
+    LLAMA_API bool llama_moe_routelog_allowed(void);
+    // nothing is logged for routes executed by THIS context while its suppress counter is > 0 (init warmup). Nests.
+    LLAMA_API void llama_moe_routelog_suppress(struct llama_context * ctx, bool on);
+
     // [#250] PARSAMPLE: after llama_synchronize, hold = true makes the output readers below skip their own synchronize
     // until hold = false, so several threads may read the finished outputs of one decode at once (llama-server
     // LLAMA_SERVER_PAR_SAMPLE). No decode may be submitted while held. Default: not held.

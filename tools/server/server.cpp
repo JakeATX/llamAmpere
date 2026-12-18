@@ -1080,6 +1080,14 @@ int llama_server(int argc, char ** argv) {
     // touch it. lifecycle is symmetric, stop_gc() runs in clean_up() before backend free
     server_stream_session_manager_start();
 
+    {   // hard refusal, before anything is loaded: the opt-in routed-expert log is offline-only (see common.h)
+        std::string routelog_msg;
+        if (common_moe_routelog_refused_for_server(routelog_msg)) {
+            fprintf(stderr, "error: %s\n", routelog_msg.c_str());
+            return 1;
+        }
+    }
+
     if (!common_params_parse(argc, argv, params, LLAMA_EXAMPLE_SERVER)) {
         return 1;
     }

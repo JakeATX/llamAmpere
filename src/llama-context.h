@@ -4,6 +4,7 @@
 #include "llama-ext.h"
 #include "llama-cparams.h"
 #include "llama-graph.h"
+#include "llama-moe-routelog.h"
 #include "llama-spec-dev-accept.h"
 #include "llama-adapter.h"
 #include "llama-impl.h"
@@ -298,6 +299,7 @@ struct llama_context {
 
     int encode(const llama_batch_ext & batch_inp);
     int decode(const llama_batch_ext & batch_inp);
+    int decode_impl(const llama_batch_ext & batch_inp);   // the decode body; decode() wraps it for the opt-in traffic log (any non-zero result)
 
     // compat version
     int encode(const llama_batch & batch_inp);
@@ -658,12 +660,14 @@ public:
     int32_t   spec_leaf_skip = 0;
     llama_pos spec_leaf_pos  = -1;
     int32_t   spec_leaf_hits = 0;
+    void      routelog_suppress(bool on) { routelog_ctx.suppress(on); }   // opt-in routed-expert traffic log (warmup)
 
 private:
     bool inkkv_dual_reserve_busy = false; // graph_reserve: INKKV v2 one- + several-sequence reserve in progress
     // Declared before moe_cache: ONEGRAPH's destructor synchronizes these backends.
     std::vector<ggml_backend_ptr> backends;
     llama_moe_cache_ptr moe_cache;
+    mutable llama_moe_routelog_ctx routelog_ctx; // opt-in routed-expert traffic log: per-context warmup suppression
     std::unique_ptr<llama_peer_experts> moe_peer; // [PEERX] GGML_PEER_EXPERTS second-card expert tier, or nullptr
 
     // decode output (2-dimensional array: [n_outputs][n_vocab])

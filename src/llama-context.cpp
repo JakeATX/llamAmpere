@@ -1,4 +1,5 @@
 #include "llama-context.h"
+#include "llama-moe-routelog.h"
 #include "llama-hydra.h"
 #include "llama-head-tiers.h"
 #include "ggml-alloc.h"
@@ -754,6 +755,7 @@ llama_context::llama_context(const llama_model & model, llama_context_params par
 
     t_start_us = model.t_start_us;
     t_load_us  = model.t_load_us;
+    routelog_ctx.model_uid = model.routelog_uid;   // opt-in traffic log: bind statistics to this model
 
     const auto & hparams = model.hparams;
 
@@ -9955,8 +9957,14 @@ build_graph:
         ggml_backend_sched_reset(sched.get());
         pp_mark(2);
         const bool cache_eval = b1_cache_collect || (cparams.moe_prefetch != 0 && !llama_moe_prefetch_async_enabled());
-        ggml_backend_sched_set_eval_callback(sched.get(), cache_eval ? b1_cache_eval : cparams.cb_eval,
-                                             cache_eval ? this : cparams.cb_eval_user_data);
+        ggml_backend_sched_eval_callback sched_cb = cache_eval ? b1_cache_eval : cparams.cb_eval;
+        void * sched_ud = cache_eval ? (void *) this : cparams.cb_eval_user_data;
+        if (sched_cb && model.arch == LLM_ARCH_DEEPSEEK41 && llama_moe_routelog_enabled()) {
+            // opt-in traffic log: a callback that cancels the split must void the session (see llama_moe_routelog_eval_trampoline)
+            routelog_ctx.inner_cb = sched_cb; routelog_ctx.inner_ud = sched_ud;
+            sched_cb = llama_moe_routelog_eval_trampoline; sched_ud = &routelog_ctx;
+        }
+        ggml_backend_sched_set_eval_callback(sched.get(), sched_cb, sched_ud);
 
         //const auto t_start_us = ggml_time_us();
 
@@ -13540,6 +13548,15 @@ void llama_context::ub_loan_end() {
 }
 
 int llama_context::decode(const llama_batch_ext & batch_inp) {
+    // opt-in traffic log: the decode is outstanding until it returns (a forced exit leaves it open); any unsuccessful result
+    // (abort between ubatches, alloc/input failure, graph failure) voids the session
+    llama_moe_routelog_decode_scope routelog_scope(routelog_ctx, model.arch == LLM_ARCH_DEEPSEEK41);
+    const int ret = decode_impl(batch_inp);
+    routelog_scope.done(ret);
+    return ret;
+}
+
+int llama_context::decode_impl(const llama_batch_ext & batch_inp) {
     const llama_ple_warm_activity_guard ple_warm_guard;
     h_nextn_dev_last_written = false;
     gdn_fold_wait(); // [FOLDAHEAD] the fold writes the checkpoint rows this decode reads
@@ -13582,7 +13599,7 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
         mtp_feedback.valid = false;
     }
     if (!memory) {
-        LLAMA_LOG_DEBUG("%s: cannot decode batches with this context (calling encode() instead)\n", __func__);
+        LLAMA_LOG_DEBUG("%s: cannot decode batches with this context (calling encode() instead)\n", "decode");
         return encode(batch_inp);
     }
 
@@ -13612,25 +13629,25 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
     ckpt_sel   = -1;
 
     if (batch_inp.tokens.empty()) {
-        LLAMA_LOG_ERROR("%s: n_tokens == 0\n", __func__);
+        LLAMA_LOG_ERROR("%s: n_tokens == 0\n", "decode");
         return -1;
     }
 
     if (batch_inp.n_embd > 0 && batch_inp.n_embd != batch_inp.n_embd_inp) {
         LLAMA_LOG_ERROR("%s: embd row width %zu does not match the decoder input %zu\n",
-                __func__, batch_inp.n_embd, batch_inp.n_embd_inp);
+                "decode", batch_inp.n_embd, batch_inp.n_embd_inp);
         return -1;
     }
 
     const bool has_embd_row = !batch_inp.tokens.empty() && batch_inp.tokens[0].embd_row >= 0;
     if (has_embd_row && !supports_embd_row()) {
-        LLAMA_LOG_ERROR("%s: this context cannot read embd rows (needs a DFlash/DSpark decoder and a layer input device buffer in ctx_other)\n", __func__);
+        LLAMA_LOG_ERROR("%s: this context cannot read embd rows (needs a DFlash/DSpark decoder and a layer input device buffer in ctx_other)\n", "decode");
         return -1;
     }
 
     const bool has_state_row = !batch_inp.tokens.empty() && batch_inp.tokens[0].state_row >= 0;
     if (has_state_row && !supports_state_row()) {
-        LLAMA_LOG_ERROR("%s: this context cannot read state rows (needs an MTP context and an h_nextn device buffer in ctx_state_src)\n", __func__);
+        LLAMA_LOG_ERROR("%s: this context cannot read state rows (needs an MTP context and an h_nextn device buffer in ctx_state_src)\n", "decode");
         return -1;
     }
 
@@ -13669,7 +13686,7 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
                     // a partially offloaded chain would leave rows unsampled and abort in the graph build
                     if (!llama_sampler_backend_rows_ready(sampler->second)) {
                         LLAMA_LOG_ERROR("%s: backend sampler '%s' requires at most one output token per sequence (seq_id %d had %d)\n",
-                                __func__, llama_sampler_name(sampler->second), seq_id, seq_output_count[seq_id]);
+                                "decode", llama_sampler_name(sampler->second), seq_id, seq_output_count[seq_id]);
                         return -1;
                     }
                 }
@@ -13680,7 +13697,7 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
     llama_hostprof::push(model.arch == LLM_ARCH_DFLASH ? "dft.prep" : "tgt.prep");
     struct hostprof_prep_pop { bool on = true; void done() { if (on) { llama_hostprof::pop(); on = false; } } ~hostprof_prep_pop() { done(); } } hostprof_prep;
     if (!balloc->init(batch_inp, vocab, output_all)) {
-        LLAMA_LOG_ERROR("%s: failed to initialize batch\n", __func__);
+        LLAMA_LOG_ERROR("%s: failed to initialize batch\n", "decode");
         return -1;
     }
 
@@ -13722,14 +13739,14 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
         if (n_outputs_all != n_tokens_all) {
             LLAMA_LOG_ERROR(
                 "%s: pooled embedding requires that all tokens are output (n_outputs_all = %d, n_tokens_all = %d)\n",
-                __func__, n_outputs_all, n_tokens_all);
+                "decode", n_outputs_all, n_tokens_all);
             return -1;
         }
     }
 
     if (n_tokens_all > cparams.n_batch) {
         LLAMA_LOG_ERROR("%s: n_tokens = %u exceeds n_batch = %u\n",
-                __func__, n_tokens_all, cparams.n_batch);
+                "decode", n_tokens_all, cparams.n_batch);
         return -1;
     }
 
@@ -13810,11 +13827,11 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
     // fork (UBLOAN): the KV must hold this call's ubatches; when it cannot grow, the ubatches stay at its size
     if (ubloan_sj && !ubloan_fit(std::min<uint32_t>(turn_ubatch, n_tokens_all), "ubatch")) {
         if (b1_ffn_scratch_active || b1_layer_scratch_active) {
-            LLAMA_LOG_ERROR("%s: [UBLOAN] the KV holds %u-row ubatches, this layer-major call needs %u\n", __func__, ubloan_cur,
+            LLAMA_LOG_ERROR("%s: [UBLOAN] the KV holds %u-row ubatches, this layer-major call needs %u\n", "decode", ubloan_cur,
                     std::min<uint32_t>(turn_ubatch, n_tokens_all));
             return -2;
         }
-        LLAMA_LOG_WARN("%s: [UBLOAN] ubatch %u -> %u rows (the KV did not grow)\n", __func__, turn_ubatch, ubloan_cur);
+        LLAMA_LOG_WARN("%s: [UBLOAN] ubatch %u -> %u rows (the KV did not grow)\n", "decode", turn_ubatch, ubloan_cur);
         turn_ubatch = ubloan_cur;
     }
 
@@ -13882,7 +13899,7 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
                 break;
             case LLAMA_MEMORY_STATUS_NO_UPDATE:
                 {
-                    LLAMA_LOG_ERROR("%s: unexpected memory context status: %d\n", __func__, mctx->get_status());
+                    LLAMA_LOG_ERROR("%s: unexpected memory context status: %d\n", "decode", mctx->get_status());
 
                     return -2;
                 }
@@ -13895,14 +13912,14 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
                         // fork (ELASTICMEM): paged elastic KV could not map the next records for this seq; do not
                         // grow other buffers or fail with -2, return 1 so the server stops only that slot.
                         LLAMA_LOG_WARN("%s: [ELASTICKV-MU] no VRAM for next records of seq %d (batch size %d)\n",
-                                __func__, elastic_kv->elastic_oom_seq(), balloc->get_n_tokens());
+                                "decode", elastic_kv->elastic_oom_seq(), balloc->get_n_tokens());
                         return 1;
                     }
                     if (!did_optimize) {
                         did_optimize = true;
 
                         if (memory_update(true)) {
-                            LLAMA_LOG_DEBUG("%s: retrying batch size %d after cache optimization\n", __func__,
+                            LLAMA_LOG_DEBUG("%s: retrying batch size %d after cache optimization\n", "decode",
                                             balloc->get_n_tokens());
 
                             continue;
@@ -13923,14 +13940,14 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
                         }
                     }
 
-                    LLAMA_LOG_WARN("%s: failed to find a memory slot for batch of size %d\n", __func__,
+                    LLAMA_LOG_WARN("%s: failed to find a memory slot for batch of size %d\n", "decode",
                                    balloc->get_n_tokens());
 
                     return 1;
                 }
             case LLAMA_MEMORY_STATUS_FAILED_COMPUTE:
                 {
-                    LLAMA_LOG_ERROR("%s: compute failed while preparing batch of size %d\n", __func__,
+                    LLAMA_LOG_ERROR("%s: compute failed while preparing batch of size %d\n", "decode",
                                     balloc->get_n_tokens());
 
                     return -2;
@@ -13944,7 +13961,7 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
     pp_dec.mark("init_batch");
     // reserve output buffer
     if (output_reserve(n_outputs_all, n_tokens_all) < n_outputs_all) {
-        LLAMA_LOG_ERROR("%s: could not reserve space for batch with %d outputs\n", __func__, n_outputs_all);
+        LLAMA_LOG_ERROR("%s: could not reserve space for batch with %d outputs\n", "decode", n_outputs_all);
         return -2;
     };
     pp_dec.mark("output_reserve");
@@ -13957,12 +13974,12 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
             llama_b1::smaller_ubatch(turn_ubatch);
         GGML_ASSERT(smaller > 0 && smaller < turn_ubatch);
         LLAMA_LOG_INFO("%s: [B1] layer scratch did not fit; retrying ubatch %u -> %u before prompt state apply\n",
-                __func__, turn_ubatch, smaller);
+                "decode", turn_ubatch, smaller);
         turn_ubatch = smaller;
         mctx.reset();
         mctx = memory->init_batch(*balloc, turn_ubatch, embd_all);
         if (!mctx || mctx->get_status() != LLAMA_MEMORY_STATUS_SUCCESS) {
-            LLAMA_LOG_ERROR("%s: [B1] cannot prepare smaller prompt ubatches\n", __func__);
+            LLAMA_LOG_ERROR("%s: [B1] cannot prepare smaller prompt ubatches\n", "decode");
             return -2;
         }
         b1_mode = b1_prepare(mctx.get(), batch_inp, n_tokens_all, n_outputs_all);
@@ -13976,7 +13993,7 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
             mctx.reset();
             mctx = memory->init_batch(*balloc, turn_ubatch, embd_all);
             if (!mctx || mctx->get_status() != LLAMA_MEMORY_STATUS_SUCCESS) {
-                LLAMA_LOG_ERROR("%s: [INKB1] cannot prepare the normal-order ubatches\n", __func__);
+                LLAMA_LOG_ERROR("%s: [INKB1] cannot prepare the normal-order ubatches\n", "decode");
                 return -2;
             }
             b1_mode = 0;
@@ -14008,7 +14025,7 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
         ple_pf_g.p = ple_pf.get();
     }
     if (b1_mode == 1) {
-        pp_dec.print(__func__);
+        pp_dec.print("decode");
     }
     if (b1_mode < 0) {
         b1_cache_counts.clear();
@@ -14023,10 +14040,10 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
             mctx = memory->init_batch(*balloc, sched_reserve_tokens, embd_all);
         }
         if (!mctx || mctx->get_status() != LLAMA_MEMORY_STATUS_SUCCESS) {
-            LLAMA_LOG_ERROR("%s: cannot prepare normal chunks after packed B1 fallback\n", __func__);
+            LLAMA_LOG_ERROR("%s: cannot prepare normal chunks after packed B1 fallback\n", "decode");
             return -2;
         }
-        LLAMA_LOG_INFO("%s: layer-sized B1 fallback uses %u-token normal chunks\n", __func__, sched_reserve_tokens);
+        LLAMA_LOG_INFO("%s: layer-sized B1 fallback uses %u-token normal chunks\n", "decode", sched_reserve_tokens);
     }
     // [PP12] a long prompt on the normal path: log chunks, expert bytes uploaded and wall time when the call ends
     struct pp_normal_log {
@@ -14072,7 +14089,7 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
         if (model.hparams.n_expert > 0 && sched_reserve_tokens > 0 && n_tokens_all > sched_reserve_tokens &&
                 !b1_cache_device_active) {
             LLAMA_LOG_WARN("%s: device expert prepare failed before a %u-row call kept at %u scratch rows; it runs on "
-                    "host experts (LLAMA_PENDING_PUBLISH=0 restores the grow)\n", __func__, n_tokens_all, sched_reserve_tokens);
+                    "host experts (LLAMA_PENDING_PUBLISH=0 restores the grow)\n", "decode", n_tokens_all, sched_reserve_tokens);
         }
     }
     llama_seq_id b1_seq      = -1;
@@ -14103,7 +14120,7 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
         // some layers and sealed groups disagree between layers; only a full clear of the sequence is exact
         const bool sj_on = llama_sj_kvarn_cache(memory.get()) && llama_sj_kvarn_cache(memory.get())->is_sj_kvarn();
         const llama_pos rm0 = sj_on ? -1 : b1_pos0;
-        LLAMA_LOG_WARN("%s: [B1] removing memory module entries for seq_id = %d, pos = [%d, +inf)\n", __func__, b1_seq, std::max<llama_pos>(0, rm0));
+        LLAMA_LOG_WARN("%s: [B1] removing memory module entries for seq_id = %d, pos = [%d, +inf)\n", "decode", b1_seq, std::max<llama_pos>(0, rm0));
         if (!memory->seq_rm(b1_seq, rm0, -1)) {
             memory->seq_rm(b1_seq, -1, -1);
         }
@@ -14277,11 +14294,11 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
                     ink_b1.normal_why = "the first one-visit graph did not fit; applies given back";
                     ink_b1_abandon(mctx.get());
                     ink_b1_unwind_.mctx = nullptr;
-                    LLAMA_LOG_WARN("%s: [INKB1] the first one-visit graph did not fit: applies given back, normal order\n", __func__);
+                    LLAMA_LOG_WARN("%s: [INKB1] the first one-visit graph did not fit: applies given back, normal order\n", "decode");
                     mctx.reset();
                     mctx = memory->init_batch(*balloc, turn_ubatch, embd_all);
                     if (!mctx || mctx->get_status() != LLAMA_MEMORY_STATUS_SUCCESS) {
-                        LLAMA_LOG_ERROR("%s: [INKB1] cannot prepare the normal-order ubatches\n", __func__);
+                        LLAMA_LOG_ERROR("%s: [INKB1] cannot prepare the normal-order ubatches\n", "decode");
                         return -2;
                     }
                     b1_mode = 0;
@@ -14406,7 +14423,7 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
                     continue;
                 }
 
-                LLAMA_LOG_WARN("%s: removing memory module entries for seq_id = %d, pos = [%d, +inf)\n", __func__, s,
+                LLAMA_LOG_WARN("%s: removing memory module entries for seq_id = %d, pos = [%d, +inf)\n", "decode", s,
                                pos_min[s]);
 
                 if (!memory->seq_rm(s, pos_min[s], -1)) {
@@ -14762,7 +14779,7 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
                     ggml_backend_sched_synchronize(sched.get());
                     const size_t begin = (const char *) embd_nextn_out - (const char *) output_file->data;
                     output_file->release(begin, (size_t) n_rows * n_embd * sizeof(float));
-                    LLAMA_LOG_DEBUG("%s: released completed MTP output offset=%zu bytes=%zu\n", __func__,
+                    LLAMA_LOG_DEBUG("%s: released completed MTP output offset=%zu bytes=%zu\n", "decode",
                             begin, (size_t) n_rows * n_embd * sizeof(float));
                 }
                 extract_all_idxs = extract_all_idxs || !masked;
@@ -14872,7 +14889,7 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
 
     if (b1_mode == 4) {
         if (b1_i != ink_b1.n_ub) {
-            LLAMA_LOG_ERROR("%s: [INKB1] cannot seek to ubatch %zu of %zu\n", __func__, b1_i, ink_b1.n_ub);
+            LLAMA_LOG_ERROR("%s: [INKB1] cannot seek to ubatch %zu of %zu\n", "decode", b1_i, ink_b1.n_ub);
             return ink_b1_fail(GGML_STATUS_FAILED);
         }
         ink_b1_end();
@@ -14884,7 +14901,7 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
         b1_kv_scratch_enabled = false; b1_lend_scratch = false;
         b1_end(false);
         LLAMA_LOG_INFO("%s: [B1] graph compute calls host wall %.3f ms (includes routing readbacks; overlaps expert copies)\n",
-                __func__, b1_compute_submit_us / 1000.0);
+                "decode", b1_compute_submit_us / 1000.0);
     }
 
     // fork (INKCACHEUX) GS8, LLAMA_MOE_CACHE_BOUNDARY=1: the step is submitted, run the cache's window work now
@@ -17140,6 +17157,7 @@ llm_graph_params llama_context::graph_params(llm_graph_result *             res,
     p.weight_remap = draft_one_card_weights.empty() ? nullptr : &draft_one_card_weights;
     p.cvec_version = cvec ? cvec->get_version() : 0;
     p.has_cb_eval  = cparams.cb_eval != nullptr;
+    p.routelog = &routelog_ctx;
     p.n_loop_passes = n_loop_passes;
     if (mtp_ingraph.active && mtp_ingraph.cur_mode != llm_mtp_ingraph_params::MODE_OFF) {
         // fork (Q4ARCH-G4): pass per-ubatch in-graph MTP mode to qwen4exp target graph
@@ -20977,6 +20995,24 @@ void llama_moe_cache_request_end(llama_context * ctx) {
     if (ctx) {
         ctx->moe_cache_request_end();
     }
+}
+
+static std::atomic<bool> g_moe_routelog_allowed{false};   // the ONLY allowlist state
+
+void llama_moe_routelog_allow(void) {
+    g_moe_routelog_allowed = true;
+}
+
+bool llama_moe_routelog_allowed(void) {
+    return g_moe_routelog_allowed.load();
+}
+
+bool llama_moe_routelog_enabled(void) {
+    return llama_moe_routelog::get().enabled();
+}
+
+void llama_moe_routelog_suppress(struct llama_context * ctx, bool on) {
+    if (ctx) ctx->routelog_suppress(on);
 }
 
 void llama_synchronize(llama_context * ctx) {
