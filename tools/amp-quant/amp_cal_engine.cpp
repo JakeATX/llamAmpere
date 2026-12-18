@@ -1104,6 +1104,12 @@ bool amp_cal_perturb_raw_tensor(
     PortableRng rng(fnv1a_64_str(cname) ^ 0xA5A55A5A12345678ULL);
 
     std::vector<float> row_f32((size_t) K);
+    // [ENCFIX-B 12] realized perturbation of a quantized tensor: the requantizer can swallow or inflate the requested noise (block scales, rounding
+    // boundaries), so measure what actually changed in decoded weight space and reject a degenerate probe instead of recording it as if it had the requested strength.
+    const bool measure_realized = !(is_f32 || is_f16 || is_bf16);
+    std::vector<float> clean_f32, back_f32;
+    if (measure_realized) { clean_f32.resize((size_t) K); back_f32.resize((size_t) K); }
+    double real_num = 0.0, real_den = 0.0;
     for (int64_t d3 = 0; d3 < D3; ++d3) {
         for (int64_t e = 0; e < E; ++e) {
             if (has_per_expert_diag) {
@@ -1124,6 +1130,7 @@ bool amp_cal_perturb_raw_tensor(
                     traits->to_float(src_r, row_f32.data(), K);
                 }
 
+                if (measure_realized) std::memcpy(clean_f32.data(), row_f32.data(), (size_t) K * sizeof(float));
                 for (int64_t b0 = 0; b0 < K; b0 += blk) {
                     const int64_t b1 = std::min(K, b0 + blk);
                     double sum2 = 0.0;
@@ -1149,8 +1156,23 @@ bool amp_cal_perturb_raw_tensor(
                     ggml_fp32_to_bf16_row_ref(row_f32.data(), reinterpret_cast<ggml_bf16_t *>(dst_r), K);
                 } else {
                     traits->from_float_ref(row_f32.data(), dst_r, K);
+                    traits->to_float(dst_r, back_f32.data(), K);
+                    for (int64_t c = 0; c < K; ++c) {
+                        const double cv = std::isfinite(clean_f32[(size_t) c]) ? (double) clean_f32[(size_t) c] : 0.0;
+                        const double dv = (double) back_f32[(size_t) c] - cv;
+                        real_num += dv * dv;
+                        real_den += cv * cv;
+                    }
                 }
             }
+        }
+    }
+    if (measure_realized && real_den > 0.0 && rel_mse > 0.0) {
+        const double realized = real_num / real_den;
+        if (!(realized >= 0.1 * rel_mse && realized <= 10.0 * rel_mse)) {
+            fprintf(stderr, "[llama-amp-cal] probe on %s rejected: the requantized weights changed by rel_mse %.3g, requested %.3g (outside 0.1x..10x): the probe strength is not what was asked for\n",
+                    tensor_name ? tensor_name : "?", realized, rel_mse);
+            return false;
         }
     }
     return true;
@@ -3012,7 +3034,7 @@ AmpCalSummary amp_run_calibration(const AmpCalOptions & opts) {
                 }
                 const size_t total_cands = cand_indices.size();
                 const size_t step = (opts.probe_max_count > 0 && total_cands > (size_t) opts.probe_max_count)
-                    ? std::max<size_t>(1, total_cands / (size_t) opts.probe_max_count)
+                    ? std::max<size_t>(1, (total_cands + (size_t) opts.probe_max_count - 1) / (size_t) opts.probe_max_count) // ceiling: 100 candidates, max 60 -> stride 2, never above the cap
                     : 1;
 
                 printf("[llama-amp-cal] Probing sensitivity (metric=%s) on %zu/%zu tensors (%zu positions, %llu p90, "
