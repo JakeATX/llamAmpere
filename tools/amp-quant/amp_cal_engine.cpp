@@ -16,6 +16,7 @@
 #include <cmath>
 #include <cstddef>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
@@ -295,7 +296,46 @@ struct CalCallbackContext {
     std::mutex                                     mu;
 };
 
+static bool cal_eval_callback_impl(struct ggml_tensor * t, bool ask, void * user_data);
+
+// AMP_CAL_TIMERS=1: split wall time into callback body vs the rest (scheduler sync, graph compute). Diagnostic only; off = zero cost beyond one static bool.
+// Buckets: 0 ask phase, 1 router gate capture, 2+AmpHessKind data phase (2 none, 3 FULL_TRIU, 4 MOE_SHARED_PLUS_DIAG, 5 MOE_PER_EXPERT_FULL, 6 DIAG_ONLY), 7 other.
+static thread_local int g_tl_kind = -1;
+struct CalTimers {
+    double   sec[8] = {};
+    uint64_t n[8]   = {};
+    std::chrono::steady_clock::time_point first{}, last{};
+    bool     any = false;
+    ~CalTimers() {
+        if (!any) return;
+        static const char * nm[8] = {"ask", "gate-capture", "no-group", "FULL_TRIU", "MOE_SHARED+DIAG", "MOE_PER_EXPERT_FULL", "DIAG_ONLY", "other"};
+        const double wall = std::chrono::duration<double>(last - first).count();
+        double cb = 0; for (double s : sec) cb += s;
+        printf("[amp-cal-timers] wall(first..last callback) %.1f s | callback body %.1f s (%.0f%%)\n", wall, cb, wall > 0 ? 100.0 * cb / wall : 0.0);
+        for (int i = 0; i < 8; ++i) {
+            if (n[i]) printf("[amp-cal-timers]   %-20s %8.1f s  n=%llu  %.1f ms/call\n", nm[i], sec[i], (unsigned long long) n[i], 1000.0 * sec[i] / (double) n[i]);
+        }
+    }
+};
+static CalTimers g_cal_timers;
+
 static bool cal_eval_callback(struct ggml_tensor * t, bool ask, void * user_data) {
+    static const bool on = std::getenv("AMP_CAL_TIMERS") != nullptr;
+    if (!on) return cal_eval_callback_impl(t, ask, user_data);
+    const auto t0 = std::chrono::steady_clock::now();
+    if (!g_cal_timers.any) { g_cal_timers.any = true; g_cal_timers.first = t0; }
+    g_tl_kind = -1;
+    const bool r = cal_eval_callback_impl(t, ask, user_data);
+    const auto t1 = std::chrono::steady_clock::now();
+    const bool gate = std::strncmp(t->name, "ffn_moe_topk-", 13) == 0 || std::strncmp(t->name, "ffn_moe_weighted-", 17) == 0;
+    const int k = ask ? 0 : gate ? 1 : (g_tl_kind >= 0 ? 2 + g_tl_kind : 7);
+    g_cal_timers.sec[k] += std::chrono::duration<double>(t1 - t0).count();
+    g_cal_timers.n[k]++;
+    g_cal_timers.last = t1;
+    return r;
+}
+
+static bool cal_eval_callback_impl(struct ggml_tensor * t, bool ask, void * user_data) {
     auto * ctx = reinterpret_cast<CalCallbackContext *>(user_data);
     if (!ctx || ctx->phase == CalCallbackContext::PHASE_OFF) return false;
 
@@ -402,6 +442,7 @@ static bool cal_eval_callback(struct ggml_tensor * t, bool ask, void * user_data
     if (ctx->had_error) return false;
 
     auto & g = ctx->groups[it->second];
+    g_tl_kind = (int) g.kind;
     const int64_t K = src1->ne[0];
     if (K != g.K) {
         return true; // Dimension mismatch (e.g. auxiliary op) -> skip safely
@@ -2353,12 +2394,17 @@ AmpCalSummary amp_run_calibration(const AmpCalOptions & opts) {
 
     const int32_t eff_ngl = (opts.n_gpu_layers >= 0)
         ? (opts.cpu_only ? 0 : opts.n_gpu_layers)
+        : (opts.cpu_moe && !opts.cpu_only) ? 99
         : amp_estimate_auto_ngl(opts.model_path, est_model_size_bytes, opts.cpu_only, opts.vram_budget_gib, headroom_gib);
     sum.ngl_used = eff_ngl;
 
     llama_model_params mparams = llama_model_default_params();
     mparams.n_gpu_layers = eff_ngl;
     mparams.load_mode    = LLAMA_LOAD_MODE_MMAP;
+    // --cpu-moe: routed expert tensors live in host memory (same pattern as llama.cpp --cpu-moe); all else follows ngl.
+    // As upstream, the extra MTP draft layer is not covered by the blanket override while it loads (loader rule), so its experts stay on the GPU.
+    static const llama_model_tensor_buft_override cpu_moe_ov[2] = { { LLM_FFN_EXPS_REGEX, ggml_backend_cpu_buffer_type() }, { nullptr, nullptr } };
+    if (opts.cpu_moe && !opts.cpu_only) { mparams.tensor_buft_overrides = cpu_moe_ov; }
 
     printf("[llama-amp-cal] Loading '%s' (%.2f GiB, splits=%zu, ngl=%d, mode=%s, mix=%s)...\n",
            opts.model_path.c_str(),
