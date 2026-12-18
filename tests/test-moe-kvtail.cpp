@@ -1,6 +1,7 @@
 // fork (ING-S1, LLAMA_MOE_KVTAIL): pure checks of the tail-slot accounting and of the slot list operations of a
 // give-back / take-again (no model, no GPU). The device is a page map: a read or write of an unmapped page fails.
 #include "../src/llama-moe-kvtail.h"
+#include "../src/llama-moe-cache.h"
 
 #include <cstdio>
 #include <cstdlib>
@@ -407,7 +408,63 @@ static void test_prearm_plan() {
     }
 }
 
+// [CACHE-PRIOR] the router prior lives in its own buffer, outside the elastic banks: no KVTAIL range may touch it, and the
+// bonus derived from residency must drop an expert whose tail slot was retired (the refresh the cache marks dirty)
+static void test_cache_prior_kvtail() {
+    const size_t page = 4096;
+    llama_moe_kvtail t;
+    t.page = page;
+    llama_moe_kvtail_group g;
+    g.n_slots = 64;
+    g.n_pad   = 9;
+    g.n_floor = 16;
+    g.n_live  = 64;
+    g.banks   = { { 0, 2500 }, { (size_t) 73*2500 + 60, 1200 } };
+    t.groups.push_back(g);
+    // the prior tensors of the old layout sat after the last bank: a page past the banks' last range
+    const size_t banks_end = g.banks[1].first + (size_t) (g.n_slots + g.n_pad)*g.banks[1].second;
+    const size_t prior_off = (banks_end + 255)/256*256;
+
+    mini_lru lru;
+    lru.init(256, g.n_slots);
+    const int32_t e_tail = 200, e_head = 7;
+    lru.put(e_head, 0);
+    lru.put(e_tail, 0);
+    // put() takes the victim: force the experts into a low and a tail slot
+    int32_t s_tail = lru.map0[e_tail];
+    auto bonus_of = [&](int32_t e) {
+        std::vector<uint8_t> res(256, 0u);
+        for (int32_t x = 0; x < 256; ++x) {
+            res[x] = lru.map0[x] != lru.empty ? 2u : 0u;
+        }
+        std::vector<float> b(256, 0.0f);
+        llama_moe_cache_prior_fill_bonus(res.data(), 256, 0.08f, 0.03f, b.data());
+        return b[e];
+    };
+    CHECK(bonus_of(e_tail) == 0.08f && bonus_of(e_head) == 0.08f);
+
+    // give back the whole tail: every range of every live set stays below the prior's offset (it is not in the elastic buffer)
+    std::vector<int32_t> out;
+    t.plan_drop(t.mapped() - t.mapped({ 16 }), out);
+    for (int32_t s = t.groups[0].n_live - 1; s >= out[0]; --s) {
+        llama_moe_kvtail_retire(lru, s);
+    }
+    t.set_live(out);
+    std::vector<size_t> off, len;
+    t.ranges(out, off, len);
+    for (size_t i = 0; i < off.size(); ++i) {
+        CHECK(off[i] + len[i] <= prior_off);
+    }
+    // an expert in a retired slot reads as not cached: a refreshed bonus must be zero, a kept one stays
+    if (s_tail >= out[0]) {
+        CHECK(bonus_of(e_tail) == 0.0f);
+    }
+    CHECK(lru.map0[e_tail] == lru.empty || lru.map0[e_tail] < out[0]);
+    CHECK(bonus_of(e_head) == (lru.map0[e_head] != lru.empty ? 0.08f : 0.0f));
+}
+
 int main() {
+    test_cache_prior_kvtail();
     test_accounting();
     test_give_back();
     test_prearm_plan();

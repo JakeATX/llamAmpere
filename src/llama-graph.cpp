@@ -566,6 +566,11 @@ bool llm_graph_input_pos::can_reuse(const llm_graph_params & params) {
     return res;
 }
 
+void llm_graph_input_cache_prior::set_input(const llama_ubatch * ubatch) {
+    const float v = moe_cache->cache_prior_exec_begin((int64_t) ubatch->n_tokens);
+    ggml_backend_tensor_set(scale, &v, 0, sizeof(float));
+}
+
 void llm_graph_input_attn_temp::set_input(const llama_ubatch * ubatch) {
     if (ubatch->pos && attn_scale) {
         const int64_t n_tokens = ubatch->n_tokens;
@@ -4129,24 +4134,25 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
     // [CACHE-PRIOR] Optional decode-only additive selection bonus for VRAM / warm RAM-tier resident experts.
     // Applied AFTER architecture-specific selection_probs construction (including GroveMoE) while leaving
     // `probs` untouched so combination weights always use the model's true unbiased scores.
-    // Gated on original ubatch dimensions + pos > 0 so cropped last-layer prefill and short prompts stay 100% unbiased.
-    if (moe_cache != nullptr && moe_cache->cache_prior_enabled() && selected_experts == nullptr) {
-        bool all_decode_pos = (ubatch.pos != nullptr && ubatch.n_tokens > 0);
-        for (uint32_t ti = 0; all_decode_pos && ti < ubatch.n_tokens; ++ti) {
-            if (ubatch.pos[ti] <= 0) {
-                all_decode_pos = false;
+    // The bias is multiplied by a graph-input scale that is 1 only for a call the caller tagged GENERATION (every row a
+    // sampled/verify token, 1..8 rows) and 0 for prompt rows, so the topology never depends on the phase (graph reuse
+    // stays valid) and prompt continuations, cropped prefill and mixed batches stay 100% unbiased. The prior is attached
+    // only when every cache bucket of this layer admits the batch shape (else no callback would refresh or account it).
+    if (moe_cache != nullptr && moe_cache->cache_prior_enabled() && selected_experts == nullptr &&
+            !cparams.embeddings && !weight_before_ffn &&
+            n_tokens >= 1 && n_tokens <= 8 && n_tokens == n_outputs &&
+            moe_cache->cache_prior_admits(il, n_tokens, n_expert_used)) {
+        ggml_tensor * prior_b = moe_cache->get_cache_prior_bias(il);
+        if (prior_b != nullptr && prior_b->ne[0] == selection_probs->ne[0]) {
+            if (moe_prior_scale == nullptr) {
+                auto inp = std::make_unique<llm_graph_input_cache_prior>(moe_cache);
+                inp->scale = ggml_new_tensor_1d(ctx0, GGML_TYPE_F32, 1);
+                ggml_set_input(inp->scale);
+                cb(inp->scale, "moe_cache_prior_scale", -1);
+                moe_prior_scale = inp->scale;
+                res->add_input(std::move(inp));
             }
-        }
-        const bool is_decode_prior = !cparams.embeddings && !weight_before_ffn &&
-                all_decode_pos &&
-                ubatch.n_tokens >= 1 && ubatch.n_tokens <= 8 &&
-                (int64_t) ubatch.n_tokens == n_tokens &&
-                (int64_t) ubatch.n_tokens == n_outputs;
-        ggml_tensor * prior_b = is_decode_prior ? moe_cache->get_cache_prior_bias(il) : nullptr;
-        const bool attached = (prior_b != nullptr && prior_b->ne[0] == selection_probs->ne[0]);
-        moe_cache->set_cache_prior_active(il, attached);
-        if (attached) {
-            selection_probs = ggml_add(ctx0, selection_probs, prior_b);
+            selection_probs = llama_moe_cache_prior_apply(ctx0, selection_probs, prior_b, moe_prior_scale);
             cb(selection_probs, "ffn_moe_probs_cache_prior", il);
         }
     }

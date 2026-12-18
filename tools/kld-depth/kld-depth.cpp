@@ -38,6 +38,7 @@
 #include "log.h"
 #include "llama.h"
 #include "kld-topk.h"
+#include "../../src/llama-ext.h"
 
 #include <algorithm>
 #include <cmath>
@@ -462,6 +463,12 @@ int main(int argc, char ** argv) {
             const bool want = (i % stride == 0) && (i + 1 < n_tokens) && score_mask[i];
             common_batch_add(batch, tokens[i], i, {0}, want);
             if (want) scored_idx.push_back(i - start);
+        }
+        // [CACHE-PRIOR] scored batches are teacher-forced decode steps: tag them GENERATION so the opt-in router prior
+        // (LLAMA_MOE_CACHE_PRIOR_BONUS / _RAM_BONUS set) applies to them and never to the prefix. No env = no tag.
+        if (score_batch > 0 && start >= first_scored &&
+                (getenv("LLAMA_MOE_CACHE_PRIOR_BONUS") != nullptr || getenv("LLAMA_MOE_CACHE_PRIOR_RAM_BONUS") != nullptr)) {
+            llama_set_next_decode_phase(ctx, LLAMA_DECODE_PHASE_GENERATION);
         }
         if (llama_decode(ctx, batch) != 0) {
             LOG_ERR("llama_decode failed at start=%d\n", start);

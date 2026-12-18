@@ -973,7 +973,10 @@ struct llama_moe_cache::impl {
     std::vector<std::vector<uint16_t>> prior_b2_perm;    // [n_model_layers] B2 perm table (empty if monolithic)
     std::vector<uint8_t>               prior_b2_hot_gpu; // [n_model_layers] true iff uncached hot bucket is permanently on GPU
     std::vector<uint8_t>               prior_b2_cold_gpu;// [n_model_layers] true iff uncached cold bucket is permanently on GPU
-    std::vector<uint8_t>               prior_graph_active; // [n_model_layers] true iff current graph attached prior_bias
+    bool                               prior_decode_tag = false; // GENERATION tag of the current llama_decode()
+    bool                               prior_exec_on    = false; // this compute multiplies the prior by 1 (snapshot valid)
+    std::vector<std::vector<uint8_t>>  prior_res_snap;   // residency consumed by this compute's router (copy of prior_bucket_res)
+    std::vector<int32_t>               prior_nz_snap;    // [n_model_layers] nonzero bonus entries the router consumed
     std::vector<std::vector<float>>    prior_host;       // [n_model_layers][n_expert] latest uploaded bonus
     std::vector<std::vector<uint8_t>>  prior_bucket_res; // [layers.size()][n_bucket] pre-step residency (0/1/2)
     std::vector<uint8_t>               prior_tmp_res;
@@ -1113,6 +1116,17 @@ struct llama_moe_cache::impl {
         prior_dirty_all = false;
     }
 
+    void cache_prior_snapshot() {
+        prior_res_snap = prior_bucket_res;
+        for (size_t mil = 0; mil < prior_host.size() && mil < prior_nz_snap.size(); ++mil) {
+            int nz = 0;
+            for (float v : prior_host[mil]) {
+                nz += v > 0.0f ? 1 : 0;
+            }
+            prior_nz_snap[mil] = nz;
+        }
+    }
+
     void cache_prior_account_and_refresh(int32_t cil, const int32_t * sel_ids, size_t n_sel, int64_t n_tok,
                                          const moe_cache_lru & lru_for_keys) {
         if (n_tok > 8) {
@@ -1123,17 +1137,12 @@ struct llama_moe_cache::impl {
         if (model_il < 0 || (size_t) model_il >= prior_bias.size() || prior_bias[model_il] == nullptr) {
             return;
         }
-        // Only account picks when the current graph actually attached prior_bias to this layer's router.
-        if ((size_t) model_il < prior_graph_active.size() && prior_graph_active[model_il] != 0 &&
-                (size_t) cil < prior_bucket_res.size() && !prior_bucket_res[cil].empty()) {
-            const auto & bres = prior_bucket_res[cil];
+        // Account picks only for a compute whose router consumed the prior (scale 1), against the snapshot the router saw
+        // (a B2 layer's second bucket callback must not see the first bucket's refresh).
+        if (prior_exec_on && (size_t) cil < prior_res_snap.size() && !prior_res_snap[cil].empty()) {
+            const auto & bres = prior_res_snap[cil];
             if (!prior_engaged_logged) {
-                int nz = 0;
-                for (float v : prior_host[model_il]) {
-                    if (v > 0.0f) {
-                        nz++;
-                    }
-                }
+                const int nz = prior_nz_snap[model_il];
                 if (nz > 0) {
                     prior_engaged_logged = true;
                     LLAMA_LOG_WARN("%s: [CACHE-PRIOR] ENGAGED at layer %d (vram_bonus=%.4f, ram_bonus=%.4f, nonzero_experts=%d/%d)\n",
@@ -1610,7 +1619,7 @@ struct llama_moe_cache::impl {
             prior_b2_perm.assign(n_model_layers, {});
             prior_b2_hot_gpu.assign(n_model_layers, 0u);
             prior_b2_cold_gpu.assign(n_model_layers, 0u);
-            prior_graph_active.assign(n_model_layers, 0u);
+            prior_nz_snap.assign(n_model_layers, 0);
             prior_host.assign(n_model_layers, {});
             prior_bucket_res.assign(layers.size(), {});
             for (const group & g : groups) {
@@ -1864,6 +1873,10 @@ struct llama_moe_cache::impl {
             if (prefetch && (tsplit || ram_tier != nullptr)) {
                 LLAMA_LOG_INFO("%s: NEXTPF (uploads ahead of the lookup) is off under %s\n", __func__,
                         ram_tier != nullptr ? "the hot-expert RAM tier" : "tensor split");
+                prefetch.reset();
+            }
+            if (prefetch && prior_on) {
+                LLAMA_LOG_WARN("%s: [NEXTPF] off: not with the Cache-Prior (its uploads change residency after the prior refresh)\n", __func__);
                 prefetch.reset();
             }
             if (prefetch && (round_on || det_on)) {
@@ -4066,6 +4079,7 @@ struct llama_moe_cache::impl {
 
     // every slot is live again in the LRU (the caller rebuilds or maps the banks whole)
     void kvtail_disarm() {
+        prior_dirty_all = true; // [CACHE-PRIOR] tail slots change residency: re-derive every layer's bonus before the next compute
         if (!kvtail.armed()) {
             return;
         }
@@ -4086,6 +4100,7 @@ struct llama_moe_cache::impl {
     // the buffer type's alignment, views skipped), and kvtail_grow() can later map slots past the refill size with no
     // refill. false: not possible here, nothing changed (the caller resizes to live_bytes).
     bool kvtail_prearm(size_t floor_bytes, size_t live_bytes_want) {
+        prior_dirty_all = true; // [CACHE-PRIOR] tail slots change residency: re-derive every layer's bonus before the next compute
         if (!kvtail_on || !kvtail_headroom || !kvtail_ok || !kvtail_ploan_ok() || og_any() || trace != nullptr || !is_suspended || is_partial ||
                 kvtail.armed() || groups.empty() || !buft_elastic || !el_first || !el_page || !el_set || !el_mapped) {
             return false;
@@ -4181,6 +4196,7 @@ struct llama_moe_cache::impl {
 
     // the slots above the counts a cache of floor_bytes would have become tail slots; false: none, or not possible here
     bool kvtail_arm(size_t floor_bytes) {
+        prior_dirty_all = true; // [CACHE-PRIOR] tail slots change residency: re-derive every layer's bonus before the next compute
         if (kvtail.armed()) {
             return true; // same banks as when it was armed (a resize disarms)
         }
@@ -4302,6 +4318,7 @@ struct llama_moe_cache::impl {
 
     // give back at least `bytes` (as far as the floor allows): returns the bytes unmapped
     size_t kvtail_drop(size_t bytes) {
+        prior_dirty_all = true; // [CACHE-PRIOR] tail slots change residency: re-derive every layer's bonus before the next compute
         device * one = kvtail.armed() && !is_suspended && bytes > 0 ? kvtail_device() : nullptr;
         if (one == nullptr) {
             return 0;
@@ -4337,6 +4354,7 @@ struct llama_moe_cache::impl {
 
     // map retired slots again within `bytes`: returns the bytes mapped (0: none fit, or the map failed and nothing changed)
     size_t kvtail_grow(size_t bytes) {
+        prior_dirty_all = true; // [CACHE-PRIOR] tail slots change residency: re-derive every layer's bonus before the next compute
         device * one = kvtail.armed() && !is_suspended ? kvtail_device() : nullptr;
         if (one == nullptr) {
             return 0;
@@ -5448,10 +5466,37 @@ ggml_tensor * llama_moe_cache::get_cache_prior_bias(int32_t model_il) const {
     return pimpl->prior_bias[(size_t) model_il];
 }
 
-void llama_moe_cache::set_cache_prior_active(int32_t model_il, bool active) const {
-    if (model_il >= 0 && (size_t) model_il < pimpl->prior_graph_active.size()) {
-        pimpl->prior_graph_active[(size_t) model_il] = active ? 1u : 0u;
+void llama_moe_cache::cache_prior_set_decode(bool generation) const {
+    pimpl->prior_decode_tag = generation;
+    pimpl->prior_exec_on    = false; // no snapshot is valid until a graph input marks this compute eligible
+}
+
+float llama_moe_cache::cache_prior_exec_begin(int64_t n_tokens) const {
+    impl & m = *pimpl;
+    const bool on = m.prior_on && !m.is_suspended && llama_moe_cache_prior_eligible(m.prior_decode_tag, n_tokens);
+    m.prior_exec_on = on;
+    if (on) {
+        m.cache_prior_snapshot();
     }
+    return on ? 1.0f : 0.0f;
+}
+
+bool llama_moe_cache::cache_prior_admits(int32_t model_il, int64_t n_tokens, int64_t n_expert_used) const {
+    const impl & m = *pimpl;
+    if (!m.prior_on || m.is_suspended || model_il < 0 || m.n_model_layers == 0) {
+        return false;
+    }
+    bool any = false;
+    for (size_t cil = (size_t) model_il; cil < m.layers.size(); cil += m.n_model_layers) {
+        if (m.layers[cil].ig < 0) {
+            continue; // uncached bucket: no callback, its residency is permanent (or cold) and was set at init
+        }
+        if (m.get_slot_map((int32_t) cil, n_tokens, n_expert_used, false) == nullptr) {
+            return false;
+        }
+        any = true;
+    }
+    return any;
 }
 
 void llama_moe_cache::set_decode_weights(int32_t il, ggml_tensor * weights) const {

@@ -133,7 +133,14 @@ public:
     // additive selection bonus [n_expert] F32 for VRAM / warm RAM-tier experts; prompt processing stays 100% unbiased.
     bool          cache_prior_enabled() const;
     ggml_tensor * get_cache_prior_bias(int32_t model_il) const;
-    void          set_cache_prior_active(int32_t model_il, bool active) const;
+    // Caller-supplied phase of the current llama_decode() (true = every row is a sampled/verify token, from the
+    // GENERATION tag); the router prior is applied only then, never to prompt rows (also not to cropped or short prompts).
+    void          cache_prior_set_decode(bool generation) const;
+    // Called by the graph input before each compute: returns the scale (1/0) the router prior is multiplied by and
+    // snapshots the residency the router will consume (accounting + ENGAGED use the snapshot, not later refreshes).
+    float         cache_prior_exec_begin(int64_t n_tokens) const;
+    // true iff every cache bucket of model layer model_il admits this batch shape (else its refresh callback never runs)
+    bool          cache_prior_admits(int32_t model_il, int64_t n_tokens, int64_t n_expert_used) const;
 
     // [EP2] DeepSeek-V4.1 expert-parallel MoE over P2P (LLAMA_DSV41_EP2=1, 2-card -sm tensor):
     // disjoint even/odd expert ownership across GPU 0 & GPU 1 with concurrent dual-GPU H2D uploads.
@@ -161,6 +168,19 @@ static inline int32_t llama_moe_cache_resolve_layer(int32_t binding_il, int32_t 
     }
     const bool is_cold = (size_t) binding_il >= n_model_layers;
     return is_cold ? (model_il + (int32_t) n_model_layers) : model_il;
+}
+
+// Pure Cache-Prior eligibility (production: llama_moe_cache::cache_prior_exec_begin): only a GENERATION-tagged call
+// of 1..8 rows. Position and output counts cannot tell a one-token prompt continuation from decode, the tag can.
+static inline bool llama_moe_cache_prior_eligible(bool generation_tag, int64_t n_tokens) {
+    return generation_tag && n_tokens >= 1 && n_tokens <= 8;
+}
+
+// Pure graph attach used by build_moe_ffn (unit-tested directly): the bias is always multiplied by a graph-input
+// scale (1 = decode, 0 = anything else), so the graph topology never depends on the phase and graph reuse is safe.
+static inline ggml_tensor * llama_moe_cache_prior_apply(
+        ggml_context * ctx, ggml_tensor * selection_probs, ggml_tensor * prior_b, ggml_tensor * scale) {
+    return ggml_add(ctx, selection_probs, ggml_mul(ctx, prior_b, scale));
 }
 
 // Pure decode-only Cache-Prior bonus builder (unit-tested directly):

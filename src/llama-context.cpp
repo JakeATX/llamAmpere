@@ -13482,10 +13482,17 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
     }
 
     decode_call_phase = tagged;
+    // [CACHE-PRIOR] the router prior is for a call the caller tagged GENERATION only (one-shot like the tag)
+    if (moe_cache) {
+        moe_cache->cache_prior_set_decode(tagged == LLAMA_DECODE_PHASE_GENERATION);
+    }
     struct moe_keep_reset {
         llama_context * ctx;
         ~moe_keep_reset() {
             ctx->decode_call_phase = LLAMA_DECODE_PHASE_UNKNOWN;
+            if (ctx->moe_cache) {
+                ctx->moe_cache->cache_prior_set_decode(false);
+            }
             // drop a trunk map so a later encode, or the next untagged call, cannot see it
             ctx->sync_moe_keep();
         }
@@ -13970,6 +13977,9 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
         // B1 is a prompt path. Its ubatches can be narrower than the 64-row keep guard,
         // so the tag is forced before any of those ubatches are computed.
         decode_call_phase = LLAMA_DECODE_PHASE_PROMPT;
+        if (moe_cache) {
+            moe_cache->cache_prior_set_decode(false);
+        }
         sync_moe_keep();
     }
     // on a failure every ubatch of the call is incomplete: drop the whole batch from the memory
