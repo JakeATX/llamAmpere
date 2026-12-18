@@ -7108,13 +7108,17 @@ static void test_m5_encode_cli(const std::string & self_exe, bool cpu_only) {
     // C0. flush accepts what refuse rejects, and the report keeps the loss
     {
         const f::path rp = work / "flush.tsv", fl = work / "flush.log";
-        AMP_CHECK(run_shell(base + " -m \"" + src_wide.string() + "\" --m5-plan \"" + plan_nv.string() + "\" --m5-nvfp4-inexact flush --m5-report \"" + rp.string() +
+        AMP_CHECK(run_shell(base + " -m \"" + src_wide.string() + "\" --m5-plan \"" + plan_nv.string() + "\" --m5-allow-shifted-nvfp4 --m5-nvfp4-inexact flush --m5-report \"" + rp.string() +
                             "\" -o \"" + (work / "flush.gguf").string() + "\" > \"" + fl.string() + "\" 2>&1") == 0, "M5 CLI: --m5-nvfp4-inexact flush completes");
         AMP_CHECK(read_all(rp).find("\tnv4\t0\t") != std::string::npos, "M5 CLI: flushed experts are listed as inexact in the report");
     }
     // C. wide spread: refused by default, accepted (and counted) with flush
     const f::path out_c = work / "c.gguf", log_c = work / "c.log";
-    AMP_CHECK(run_shell(base + " -m \"" + src_wide.string() + "\" --m5-plan \"" + plan_nv.string() + "\" -o \"" + out_c.string() +
+    // [ENCFIX-C #21] a shifted NVFP4 expert is a hard error by default (the runtime ignores the compensating scale); the inexact refusal is reached with the explicit unsafe flag
+    AMP_CHECK(run_shell(base + " -m \"" + src_wide.string() + "\" --m5-plan \"" + plan_nv.string() + "\" -o \"" + (work / "c0.gguf").string() +
+                        "\" > \"" + (work / "c0.log").string() + "\" 2>&1") != 0 &&
+              read_all(work / "c0.log").find("--m5-allow-shifted-nvfp4") != std::string::npos, "M5 CLI: a shifted NVFP4 expert is refused by default");
+    AMP_CHECK(run_shell(base + " -m \"" + src_wide.string() + "\" --m5-plan \"" + plan_nv.string() + "\" --m5-allow-shifted-nvfp4 -o \"" + out_c.string() +
                         "\" > \"" + log_c.string() + "\" 2>&1") != 0 &&
               read_all(log_c).find("does not repack to NVFP4 exactly") != std::string::npos, "M5 CLI: inexact NVFP4 repack is refused, never silent");
 

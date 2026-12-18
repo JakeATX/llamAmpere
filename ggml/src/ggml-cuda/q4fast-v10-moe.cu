@@ -48,8 +48,12 @@ bool ggml_cuda_q4_v10_aif_moeglu_enabled() {
 }
 
 bool ggml_cuda_q4_v10_b2_fuse_enabled() {
+#if defined(GGML_USE_HIP) || defined(GGML_USE_MUSA)
+    return false;   // [ASTRA 7] the HIP/MUSA add-reduce stub aborts; never enable the B2 ADD fusion there
+#else
     static const bool on = q4_v10_sub_enabled("GGML_CUDA_Q4_V10_B2_FUSE");
     return on;
+#endif
 }
 
 bool ggml_cuda_match_q4_v10_b2_remap(
@@ -1782,7 +1786,7 @@ bool ggml_cuda_q4_v10_aif_dgroup_try(
         return false;
     }
     const auto & dev = ggml_cuda_info().devices[ctx.device];
-    if (!GGML_CUDA_CC_IS_NVIDIA(dev.cc) || dev.cc < GGML_CUDA_CC_AMPERE) {
+    if (!ampere_mma_available(dev.cc)) {   // [ASTRA 6] the device bodies are compiled out below sm_80: test the highest COMPILED arch, not just the physical cc
         return false;
     }
 
@@ -1871,7 +1875,7 @@ int ggml_cuda_try_fuse_q4_v10_aif_moeglu(
         return 2;
     }
     const int cc = ggml_cuda_info().devices[ctx->device].cc;
-    if (!GGML_CUDA_CC_IS_NVIDIA(cc) || cc < GGML_CUDA_CC_AMPERE ||
+    if (!ampere_mma_available(cc) ||   // [ASTRA 6] see above
             ctx->curr_stream_no != 0 || ctx->scratch_borrowed ||
             !ctx->stream_context().concurrent_events.empty()) {
         return 0;

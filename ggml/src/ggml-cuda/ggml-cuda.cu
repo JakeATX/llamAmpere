@@ -21100,6 +21100,7 @@ static int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph 
         if (ggml_cuda_q4_v10_b2_fuse_enabled() && cuda_ctx->stream_context().concurrent_events.empty() &&
                 i + 1 < cgraph->n_nodes && node->type == GGML_TYPE_F32 && ggml_is_contiguous(node) &&
                 node->ne[3] == 1 && (node->flags & GGML_TENSOR_FLAG_OUTPUT) == 0 &&
+                node->view_src == nullptr &&   // [ASTRA 5] an in-place ADD updates its first source; the fused kernel would not
                 ggml_node_get_use_count(cgraph, i) == 1 &&
                 node->src[0] != nullptr && node->src[1] != nullptr &&
                 node->src[0]->type == GGML_TYPE_F32 && node->src[1]->type == GGML_TYPE_F32 &&

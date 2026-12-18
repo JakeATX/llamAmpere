@@ -13,6 +13,9 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <fstream>
+#include <sstream>
+#include <string>
 #include <vector>
 
 #define CHECK(cond) do { \
@@ -169,6 +172,68 @@ static void test_b2_remap_matcher_and_parity() {
     }
 
     std::printf("[PASS] test_b2_remap_matcher_and_parity\n");
+}
+
+// [ASTRA 4] a selected_experts view with a ZERO row stride (the same expert ids repeated for every token) must not match:
+// the kernel uses ids_s1 == 0 as its "flat input" sentinel and would read n_used*n_tok consecutive ids instead of repeating.
+static void test_b2_remap_zero_stride_view_rejected() {
+    const int64_t n_expert = 256, n_used = 8, n_tok = 4;   // same shape family as the matcher test above (a control must match)
+    std::vector<uint16_t> perm((size_t) n_expert);
+    uint16_t hs = 0, cs = 0;
+    for (int64_t e = 0; e < n_expert; ++e) perm[(size_t) e] = (e < 56) ? llama_moe_bucket_encode_perm(false, hs++) : llama_moe_bucket_encode_perm(true, cs++);
+    std::vector<float> hot_map, cold_map;
+    llama_moe_bucket_expand_maps(perm.data(), n_expert, hot_map, cold_map);
+    for (int zero = 0; zero <= 1; ++zero) {
+        const size_t mem = 8u << 20;
+        std::vector<uint8_t> buf(mem, 0);
+        ggml_init_params p = { mem, buf.data(), false };
+        ggml_context * ctx = ggml_init(p);
+        ggml_tensor * map_t = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, n_expert + 1);
+        std::memcpy(map_t->data, hot_map.data(), hot_map.size() * sizeof(float));
+        ggml_tensor * base = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, n_used, 1);
+        for (int64_t u = 0; u < n_used; ++u) ((int32_t *) base->data)[u] = (int32_t) (3 + 11 * u);
+        // zero == 1: broadcast row view (nb[1] = 0, 4 tokens); zero == 0: control, a normal strided view of a [n_used, n_tok] tensor
+        ggml_tensor * full = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, n_expert, n_tok);
+        for (int64_t i = 0; i < n_expert * n_tok; ++i) ((int32_t *) full->data)[i] = (int32_t) (i % n_expert);
+        ggml_tensor * sel = zero ? ggml_view_2d(ctx, base, n_used, n_tok, 0, 0) : ggml_view_2d(ctx, full, n_used, n_tok, full->nb[1], 0);
+        ggml_tensor * remapped = llama_moe_bucket_remap_ids(ctx, map_t, sel, n_expert);
+        ggml_cgraph * gf = ggml_new_graph(ctx);
+        ggml_build_forward_expand(gf, remapped);
+        int matched = 0;
+        for (int i = 0; i < gf->n_nodes; ++i) {
+            q4_v10_b2_remap_info info{};
+            if (q4_v10_match_b2_remap_graph(gf, i, info)) {
+                if (info.ids_in == sel) ++matched;   // a match that reads the (possibly strided) view directly; the inner match after the CONT reads a contiguous copy and is safe
+                i += info.node_count - 1;            // skip the matched span like the real fusion walk
+            }
+        }
+        if (zero) CHECK(sel->nb[1] == 0 && matched == 0);   // the zero-stride view is never read directly by the fused remap
+        else      CHECK(matched == 1);
+        ggml_free(ctx);
+    }
+    std::printf("[PASS] test_b2_remap_zero_stride_view_rejected\n");
+}
+
+// [ASTRA 5/6/7] guards that live in CUDA-only code and cannot be executed on a CPU build. These are SOURCE checks: they fail if the
+// guard text is removed. A GPU parity/engagement test is still required (BACKLOG); do not read these as proof of CUDA behaviour.
+static std::string read_src(const char * rel) {
+    std::string here = __FILE__;
+    const size_t k = here.find_last_of("/\\");
+    std::ifstream f(here.substr(0, k + 1) + "../ggml/src/ggml-cuda/" + rel);
+    std::stringstream ss; ss << f.rdbuf();
+    return ss.str();
+}
+static void test_cuda_source_guards() {
+    const std::string main_cu = read_src("ggml-cuda.cu"), q4 = read_src("q4fast-v10-moe.cu");
+    CHECK(!main_cu.empty() && !q4.empty());
+    const size_t add = main_cu.find("ggml_cuda_q4_v10_b2_fuse_enabled() && cuda_ctx->stream_context().concurrent_events.empty()");
+    CHECK(add != std::string::npos);
+    CHECK(main_cu.substr(add, 900).find("node->view_src == nullptr") != std::string::npos);                         // 5: in-place ADD never fused
+    const size_t fe = q4.find("bool ggml_cuda_q4_v10_b2_fuse_enabled()");
+    CHECK(fe != std::string::npos && q4.substr(fe, 400).find("GGML_USE_HIP") != std::string::npos);                  // 7: off on HIP/MUSA
+    CHECK(q4.find("GGML_CUDA_CC_AMPERE") == std::string::npos);                                                      // 6: no raw physical-cc gates left
+    CHECK(q4.find("!ampere_mma_available(dev.cc)") != std::string::npos && q4.find("!ampere_mma_available(cc) ||") != std::string::npos);
+    std::printf("[PASS] test_cuda_source_guards\n");
 }
 
 static void test_aif_moeglu_matcher() {
@@ -344,6 +409,8 @@ static void test_b2_add_reduce_parity() {
 
 int main() {
     test_b2_remap_matcher_and_parity();
+    test_b2_remap_zero_stride_view_rejected();
+    test_cuda_source_guards();
     test_aif_moeglu_matcher();
     test_ballot_dedup_partition_invariants();
     test_b2_add_reduce_parity();

@@ -191,6 +191,7 @@ static inline bool q4_v10_match_b2_remap_graph(
             if (sel && sel->type == GGML_TYPE_I32 && sel->ne[2] == 1 && sel->ne[3] == 1 &&
                     sel->ne[0] > 0 && sel->ne[0] <= INT32_MAX && sel->ne[1] > 0 &&
                     sel->nb[0] == sizeof(int32_t) && (sel->nb[1] % sizeof(int32_t)) == 0 &&
+                    (sel->nb[1] != 0 || sel->ne[1] == 1) &&   // [ASTRA 4] a zero row stride is the kernel's flat-input sentinel, never a broadcast view
                     (sel->nb[1] / sizeof(int32_t)) <= (size_t) INT32_MAX) {
                 q4_v10_b2_remap_info inner{};
                 if (q4_v10_match_b2_remap_graph(cgraph, i + 2, inner) && inner.ids_in == r1 &&

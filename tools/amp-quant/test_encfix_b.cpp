@@ -260,6 +260,29 @@ static void test_cli(const std::string & self, const f::path & work) {
           "budget-only prints the expert bytes left after the protected non-expert tensors");
     CHECK(has(read_all(bud), "expert_bytes_max ") && has(read_all(bud), "hot_total_max "), "budget file written");
     CHECK(run_shell(qc + " --m5-budget-only --target-bytes 20000" + redirect(log("b2.log"))) != 0 && has(read_all(log("b2.log")), "INFEASIBLE"), "an infeasible target fails with the numbers");
+
+    // ---- [ASTRA 1/2/3] output aliasing: nothing the encoder publishes may replace an input ----
+    {
+        std::error_code ec;
+        const f::path mcopy = work / "alias_model.gguf", mhard = work / "alias_model_hl.gguf", calsplit = work / "run.split", dumpbase = work / "run";
+        f::copy_file(model, mcopy, f::copy_options::overwrite_existing, ec);
+        f::create_hard_link(mcopy, mhard, ec);
+        f::copy_file(cal, calsplit, f::copy_options::overwrite_existing, ec);
+        const std::string before_m = read_all(mcopy), before_c = read_all(calsplit);
+        const std::string qa = Q + " -m " + q(mcopy) + " --cal " + q(cal) + " --agentic-protect --keep-structural-full --no-fold --quality fast --draft-encode --smoke-tokens 0 --cpu-only -t 2";
+        // 1: --m5-budget-out equal to the model (and a hard link to it) is refused, the model survives
+        CHECK(!before_m.empty() && run_shell(qa + " --m5-budget-only --target-bytes 40000000 --m5-budget-out " + q(mcopy) + redirect(log("al1.log"))) != 0 &&
+              has(read_all(log("al1.log")), "aliases the input") && read_all(mcopy) == before_m, "--m5-budget-out equal to the model is refused and the model is untouched");
+        CHECK(run_shell(qa + " --m5-budget-only --target-bytes 40000000 --m5-budget-out " + q(mhard) + redirect(log("al1b.log"))) != 0 &&
+              has(read_all(log("al1b.log")), "aliases the input") && read_all(mcopy) == before_m, "--m5-budget-out hard-linked to the model is refused too");
+        // 2: --dump-plan X writes the derived X.split; X.split must not be an input (here the calibration)
+        CHECK(run_shell(Q + " -m " + q(model) + " --cal " + q(calsplit) + " --bpw 4 --keep-structural-full --no-fold --quality fast --draft-encode --smoke-tokens 0 --cpu-only -t 2 --dry-run --dump-plan " +
+                        q(dumpbase) + redirect(log("al2.log"))) != 0 && has(read_all(log("al2.log")), "aliases the input") && read_all(calsplit) == before_c,
+              "--dump-plan whose derived .split manifest is the calibration is refused and the calibration is untouched");
+        // 3: --dry-run with --polish-only would still publish: refused
+        CHECK(run_shell(Q + " --dry-run --polish-only " + q(model2) + " -m " + q(mcopy) + " -o " + q(mcopy) + " --cal " + q(cal) + redirect(log("al3.log"))) != 0 &&
+              has(read_all(log("al3.log")), "cannot be combined with --polish-only") && read_all(mcopy) == before_m, "--dry-run with --polish-only is refused and the teacher is untouched");
+    }
     CHECK(run_shell(P + " --topk 1 --cal " + q(cal) + " -m " + q(model) + " --hot mx4 --cold aif25 --budget-file " + q(bud) + " --err-table " + q(scan_ok) + " --out " + q(work / "pb1.m5plan") + redirect(log("pb1.log"))) == 0,
           "a plan with no explicit budget uses the budget file");
     CHECK(run_shell(P + " --topk 1 --cal " + q(cal) + " -m " + q(model) + " --hot mx4 --cold aif25 --expert-bytes 999999999 --budget-file " + q(bud) + " --err-table " + q(scan_ok) + " --out " + q(work / "pb2.m5plan") + redirect(log("pb2.log"))) != 0 &&

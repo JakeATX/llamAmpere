@@ -1807,11 +1807,18 @@ int main(int argc, char ** argv) {
             printf("[llama-amp-quantize] NemoChonk reverse-mode policy ON (AMP_YAQA_REQUIRE_MASK=1, AMP_YAQA_M5_OPS=1) for every mode\n");
         }
     }
+    if (dry_run && !polish_only_in.empty()) {   // [ASTRA 3] --polish-only copies, polishes and publishes before the dry-run exit; there is no non-writing polish dry-run
+        fprintf(stderr, "ERROR: --dry-run cannot be combined with --polish-only (the polish-only path writes and publishes the output); drop --dry-run\n");
+        return 2;
+    }
     { // [ENCFIX-C #25] every output vs every input and vs each other, before anything is opened or replaced
         const std::string clash = amp::amp_find_path_alias(
-            { { "--out", dry_run ? std::string() : out_path }, { "--dump-plan", dump_plan_path }, { "--m5-report", m5_report_path } },
+            { { "--out", dry_run ? std::string() : out_path }, { "--dump-plan", dump_plan_path }, { "--m5-report", m5_report_path },
+              { "--m5-budget-out", m5_budget_out },                                                    // [ASTRA 1] replaced atomically in --m5-budget-only
+              { "--dump-plan (derived .split manifest)", dump_plan_path.empty() ? std::string() : dump_plan_path + ".split" } }, // [ASTRA 2] written next to --dump-plan
             { { "--model", model_path }, { "--ple", ple_path }, { "--plan-file", plan_file_path }, { "--cal", cal_path }, { "--calib-file", calib_file },
-              { "--probe-file", probe_file }, { "--yaqa", yaqa_path }, { "--polish-calib-file", polish_calib_file }, { "--m5-plan", m5_plan_path } });
+              { "--probe-file", probe_file }, { "--yaqa", yaqa_path }, { "--polish-calib-file", polish_calib_file }, { "--m5-plan", m5_plan_path },
+              { "--polish-only", polish_only_in } });
         if (!clash.empty()) { fprintf(stderr, "ERROR: %s\n", clash.c_str()); return 2; }
     }
     if (model_path.empty() || (!dry_run && out_path.empty())) {
