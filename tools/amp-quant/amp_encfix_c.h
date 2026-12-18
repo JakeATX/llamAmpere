@@ -50,3 +50,45 @@ inline AmpStepVerdict amp_step_verdict(bool requested, bool completed, bool waiv
 inline bool amp_nvfp4_shift_allowed(int shift, bool override_flag) { return shift == 0 || override_flag; }
 
 } // namespace amp
+
+// ---- items 34 / 35: resume identity ----------------------------------------------------------------------
+// A shard's config hash must bind (a) the canonical tensor name and (b) the content digest of THAT source tensor, so a shard cannot be
+// reused for another tensor (names swapped, files exchanged) or for changed weights, even with identical shapes and policies.
+// The domain tag below is the shard identity version: bumping it invalidates every older shard (the old hash had no tensor binding).
+#include "amp_portability.h"
+#include <array>
+#include <fstream>
+#include <filesystem>
+
+namespace amp {
+
+inline bool amp_source_tensor_sha256(const std::filesystem::path & file, uint64_t offset, uint64_t nbytes, std::array<uint8_t, 32> & out) {
+    std::ifstream f(file, std::ios::binary);
+    if (!f) return false;
+    f.seekg((std::streamoff) offset, std::ios::beg);
+    if (!f) return false;
+    Sha256 s;
+    std::vector<char> buf((size_t) (4u << 20));
+    uint64_t left = nbytes;
+    while (left > 0) {
+        const size_t want = (size_t) std::min<uint64_t>(left, (uint64_t) buf.size());
+        f.read(buf.data(), (std::streamsize) want);
+        if ((size_t) f.gcount() != want) return false;
+        s.update(buf.data(), want);
+        left -= want;
+    }
+    out = s.finish();
+    return true;
+}
+
+inline std::array<uint8_t, 32> amp_bind_shard_identity(const std::array<uint8_t, 32> & cfg_sha, const std::string & tensor_name,
+                                                      const std::array<uint8_t, 32> & src_tensor_sha) {
+    Sha256 s;
+    s.update_str("amp-shard-identity-v2");
+    s.update(cfg_sha.data(), 32);
+    s.update_str(tensor_name);
+    s.update(src_tensor_sha.data(), 32);
+    return s.finish();
+}
+
+} // namespace amp

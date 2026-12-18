@@ -3608,6 +3608,10 @@ int main(int argc, char ** argv) {
                 bm.m5 ? (quality_str + "|m5|" + m5_plan.tier_hot + "|" + m5_plan.tier_cold + "|" + m5_shift_str + "|" + m5_inexact_str) : quality_str,
                 enc_opts, allow_unwt,
                 bm.t_hot, bm.t_cold, bp.n_hot, bp.n_cold, bp.perm);
+            // [ENCFIX-C #35] bind the shard to THIS tensor: canonical name + content digest of its source bytes
+            std::array<uint8_t, 32> b2_src_sha{};
+            if (!amp::amp_source_tensor_sha256(fs::path(model_path), in_off, (uint64_t) raw_bytes, b2_src_sha)) return fail_write("cannot digest source tensor " + info.name);
+            const std::array<uint8_t, 32> b2_cfg_bound = amp::amp_bind_shard_identity(b2_cfg_sha, info.name, b2_src_sha);
 
             // [M5] Both groups keep source bytes (native copy / NVFP4 repack): nothing expensive to resume, so no shard is read or
             // written (a shard would copy the whole 40+ GiB of experts to disk a second time).
@@ -3615,9 +3619,9 @@ int main(int argc, char ** argv) {
             std::string m5_rows_txt;   // this tensor's report rows (also stored in the shard, replayed on resume)
             const bool m5_shard = bm.m5 && !m5_src_only;
             if (do_resume && !m5_src_only &&
-                (m5_shard ? try_load_m5_shard(b2_shard_p, bm.t_hot, bm.t_cold, K, M, E, b2_cfg_sha, encoded_hot, encoded_cold,
+                (m5_shard ? try_load_m5_shard(b2_shard_p, bm.t_hot, bm.t_cold, K, M, E, b2_cfg_bound, encoded_hot, encoded_cold,
                                               m5_scale_hot, m5_scale_cold, m5_rows_txt)
-                          : try_load_bucket_shard(b2_shard_p, bm.t_hot, bm.t_cold, K, M, E, hot_total_bytes, cold_total_bytes, b2_cfg_sha,
+                          : try_load_bucket_shard(b2_shard_p, bm.t_hot, bm.t_cold, K, M, E, hot_total_bytes, cold_total_bytes, b2_cfg_bound,
                                                   encoded_hot, encoded_cold))) {
                 if (!write_b2_payload()) {
                     return fail_write("B2 resumed GGUF write/offset mismatch on " + info.name);
@@ -3745,9 +3749,9 @@ int main(int argc, char ** argv) {
             }
 
             if (!m5_src_only &&
-                !(m5_shard ? save_m5_shard_atomic(b2_shard_p, bm.t_hot, bm.t_cold, K, M, E, b2_cfg_sha, encoded_hot, encoded_cold,
+                !(m5_shard ? save_m5_shard_atomic(b2_shard_p, bm.t_hot, bm.t_cold, K, M, E, b2_cfg_bound, encoded_hot, encoded_cold,
                                                   m5_scale_hot, m5_scale_cold, m5_rows_txt)
-                           : save_bucket_shard_atomic(b2_shard_p, bm.t_hot, bm.t_cold, K, M, E, b2_cfg_sha, encoded_hot, encoded_cold))) {
+                           : save_bucket_shard_atomic(b2_shard_p, bm.t_hot, bm.t_cold, K, M, E, b2_cfg_bound, encoded_hot, encoded_cold))) {
                 fprintf(stderr, "WARNING: failed saving B2 resume shard for '%s'\n", info.name.c_str());
             }
             if (bm.m5) {
@@ -3783,8 +3787,11 @@ int main(int argc, char ** argv) {
             use_yaqa_tensor, use_yaqa_tensor ? yaqa_reader.toc_sha256() : zero_sha,
             yaqa_damp_out, yaqa_row_blk, yaqa_keep_cal_b, moe_rare_damp_active,
             enable_fold, col_div_ptr, row_mul_ptr, quality_str, enc_opts, allow_unwt, dst_type);
+        std::array<uint8_t, 32> src_t_sha{};
+        if (!amp::amp_source_tensor_sha256(fs::path(model_path), in_off, (uint64_t) raw_bytes, src_t_sha)) return fail_write("cannot digest source tensor " + info.name);
+        const std::array<uint8_t, 32> shard_cfg_bound = amp::amp_bind_shard_identity(shard_cfg_sha, info.name, src_t_sha); // [ENCFIX-C #35]
 
-        if (do_resume && try_load_shard(shard_p, dst_type, K, M, E, expected_out_bytes, shard_cfg_sha, encoded_all)) {
+        if (do_resume && try_load_shard(shard_p, dst_type, K, M, E, expected_out_bytes, shard_cfg_bound, encoded_all)) {
             if (shard_worker_m == 0) {
                 const int64_t out_tid = gguf_find_tensor(gf_out, info.name.c_str());
                 if (out_tid < 0 || gguf_get_tensor_offset(gf_out, out_tid) != out_cursor) {
@@ -3891,7 +3898,7 @@ int main(int argc, char ** argv) {
         }
 
         // Persist config-bound integrity-checked checkpoint shard for Ctrl-C resumability!
-        if (!save_shard_atomic(shard_p, dst_type, K, M, E, shard_cfg_sha, encoded_all)) {
+        if (!save_shard_atomic(shard_p, dst_type, K, M, E, shard_cfg_bound, encoded_all)) {
             fprintf(stderr, "WARNING: failed saving resume shard for '%s'\n", info.name.c_str());
         }
 

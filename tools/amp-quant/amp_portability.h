@@ -9,7 +9,10 @@
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <cstdlib>
 #include <limits>
+#include <map>
+#include <mutex>
 #include <string>
 #include <vector>
 
@@ -385,46 +388,80 @@ inline std::string sanitize_tensor_filename(const std::string & name) {
     return out;
 }
 
-// Fast structural + sampled-payload fingerprint of a GGUF file (< 5 ms on SSD):
-// hashes file size + first 4 MiB (header + KV + tensor descriptors) + 4 spread-out 256 KiB payload samples
-// so fine-tunes of the same base model cannot collide.
+// [ENCFIX-C #34] Content-complete fingerprint of a GGUF model: SHA-256 over the byte size and EVERY byte of the file, and of every
+// further part of a split GGUF (name-NNNNN-of-MMMMM.gguf), so two same-sized files that differ in any region, or a split source whose
+// non-first part changed, never share an identity. (The old version hashed the size, the first 4 MiB and four 256 KiB samples.)
+// The result is memoised per process on (path, size, mtime); the full read costs one pass over the file.
+inline std::vector<std::filesystem::path> gguf_split_parts(const std::filesystem::path & path) {
+    std::vector<std::filesystem::path> parts;
+    const std::string fn = path.filename().string();
+    const std::string tail_pat = "-of-";
+    const size_t of = fn.rfind(tail_pat);
+    const size_t ext = fn.rfind(".gguf");
+    if (of == std::string::npos || ext == std::string::npos || of < 6 || ext != fn.size() - 5 || ext - (of + 4) != 5 || fn[of - 6] != '-') {
+        parts.push_back(path);
+        return parts;
+    }
+    const std::string total = fn.substr(of + 4, 5);
+    const std::string stem  = fn.substr(0, of - 5);
+    for (char c : total) if (c < '0' || c > '9') { parts.push_back(path); return parts; }
+    const int n = std::atoi(total.c_str());
+    if (n < 1) { parts.push_back(path); return parts; }
+    for (int i = 1; i <= n; ++i) {
+        char idx[16];
+        std::snprintf(idx, sizeof(idx), "%05d", i);
+        parts.push_back(path.parent_path() / (stem + idx + "-of-" + total + ".gguf"));
+    }
+    return parts;
+}
+
 inline bool fingerprint_gguf_header(const std::filesystem::path & path, std::array<uint8_t, 32> & out_sha256, uint64_t & out_file_size) {
+    struct Memo { std::array<uint8_t, 32> sha; uint64_t sz; std::filesystem::file_time_type mt; };
+    static std::mutex mu;
+    static std::map<std::string, Memo> memo;
+
+    const std::vector<std::filesystem::path> parts = gguf_split_parts(path);
     std::error_code ec;
-    out_file_size = (uint64_t) std::filesystem::file_size(path, ec);
-    if (ec || out_file_size < 24) return false;
-
-    std::ifstream f(path, std::ios::binary);
-    if (!f) return false;
-
-    Sha256 sha;
-    sha.update_pod(out_file_size);
-
-    const size_t head_cap = (size_t) std::min<uint64_t>(out_file_size, 4u * 1024u * 1024u);
-    std::vector<uint8_t> buf(head_cap);
-    f.read(reinterpret_cast<char *>(buf.data()), (std::streamsize) head_cap);
-    if ((size_t) f.gcount() != head_cap) return false;
-    sha.update(buf.data(), buf.size());
-
-    if (out_file_size > head_cap) {
-        const uint64_t sample_sz = std::min<uint64_t>(256ULL * 1024ULL, out_file_size - head_cap);
-        buf.resize((size_t) sample_sz);
-        const uint64_t offsets[4] = {
-            out_file_size / 4u,
-            out_file_size / 2u,
-            (out_file_size * 3u) / 4u,
-            out_file_size - sample_sz,
-        };
-        for (uint64_t off : offsets) {
-            const uint64_t clamped = std::min(off, out_file_size - sample_sz);
-            f.seekg((std::streamoff) clamped, std::ios::beg);
-            f.read(reinterpret_cast<char *>(buf.data()), (std::streamsize) sample_sz);
-            if ((uint64_t) f.gcount() != sample_sz) return false;
-            sha.update_pod(clamped);
-            sha.update(buf.data(), buf.size());
-        }
+    uint64_t total = 0;
+    for (const auto & pp : parts) {
+        const uint64_t sz = (uint64_t) std::filesystem::file_size(pp, ec);
+        if (ec) return false;
+        total += sz;
+    }
+    out_file_size = total;
+    if (parts.size() == 1 && total < 24) return false;
+    const auto mt0 = std::filesystem::last_write_time(parts.front(), ec);
+    const std::string key = path.string();
+    {
+        std::lock_guard<std::mutex> lk(mu);
+        auto it = memo.find(key);
+        if (it != memo.end() && !ec && it->second.sz == total && it->second.mt == mt0) { out_sha256 = it->second.sha; return true; }
     }
 
+    Sha256 sha;
+    sha.update_pod(total);
+    std::vector<char> buf(1u << 20);
+    for (const auto & pp : parts) {
+        std::ifstream f(pp, std::ios::binary);
+        if (!f) return false;
+        const std::string pn = pp.filename().string();
+        sha.update_pod((uint64_t) pn.size());
+        sha.update(pn.data(), pn.size());
+        uint64_t psz = (uint64_t) std::filesystem::file_size(pp, ec);
+        sha.update_pod(psz);
+        uint64_t got_total = 0;
+        while (f) {
+            f.read(buf.data(), (std::streamsize) buf.size());
+            const std::streamsize got = f.gcount();
+            if (got > 0) { sha.update(buf.data(), (size_t) got); got_total += (uint64_t) got; }
+        }
+        if (!f.eof() || got_total != psz) return false;
+    }
     out_sha256 = sha.finish();
+    if (!ec) {
+        std::lock_guard<std::mutex> lk(mu);
+        memo[key] = Memo{ out_sha256, total, mt0 };
+    }
     return true;
 }
 

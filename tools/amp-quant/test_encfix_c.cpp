@@ -2,7 +2,10 @@
 #include "amp_encfix_c.h"
 #include "amp_m5_tiers.h"
 
+#include <array>
 #include <cstdio>
+#include <filesystem>
+#include <fstream>
 #include <string>
 #include <vector>
 
@@ -54,11 +57,71 @@ static void test_nvfp4_shift() {
     printf("  [PASS] test_nvfp4_shift\n");
 }
 
+static void write_file(const std::filesystem::path & p, const std::vector<char> & b) {
+    std::ofstream o(p, std::ios::binary | std::ios::trunc);
+    o.write(b.data(), (std::streamsize) b.size());
+}
+
+static void test_full_content_fingerprint() {
+    namespace fs = std::filesystem;
+    const fs::path dir = fs::temp_directory_path() / "encfix_c_fp";
+    fs::remove_all(dir); fs::create_directories(dir);
+    std::vector<char> a((size_t) 10 << 20, 'a');
+    std::vector<char> b = a;
+    b[(size_t) 6 << 20] = 'b'; // 6 MiB: outside the first 4 MiB and all four old 256 KiB samples
+    write_file(dir / "a.gguf", a); write_file(dir / "b.gguf", b);
+    std::array<uint8_t, 32> sa{}, sb{}, sa2{}; uint64_t za = 0, zb = 0, za2 = 0;
+    CHECK(amp::fingerprint_gguf_header(dir / "a.gguf", sa, za) && amp::fingerprint_gguf_header(dir / "b.gguf", sb, zb), "fingerprints computed");
+    CHECK(za == zb && za == a.size(), "same size");
+    CHECK(sa != sb, "a one-byte change in an unsampled region changes the identity");
+    CHECK(amp::fingerprint_gguf_header(dir / "a.gguf", sa2, za2) && sa == sa2, "stable and memoised for an unchanged file");
+
+    // split GGUF: part 2 changes -> identity changes
+    std::vector<char> p1(1 << 20, 'x'), p2(1 << 20, 'y'), p2b = p2; p2b[1000] = 'z';
+    write_file(dir / "m-00001-of-00002.gguf", p1); write_file(dir / "m-00002-of-00002.gguf", p2);
+    CHECK(amp::gguf_split_parts(dir / "m-00001-of-00002.gguf").size() == 2, "split parts discovered");
+    CHECK(amp::gguf_split_parts(dir / "a.gguf").size() == 1, "plain file is one part");
+    std::array<uint8_t, 32> s1{}, s2{}; uint64_t z1 = 0, z2 = 0;
+    CHECK(amp::fingerprint_gguf_header(dir / "m-00001-of-00002.gguf", s1, z1) && z1 == (2u << 20), "split fingerprint covers both parts' bytes");
+    write_file(dir / "m-00002-of-00002.gguf", p2b);
+    CHECK(amp::fingerprint_gguf_header(dir / "m-00001-of-00002.gguf", s2, z2) && s1 != s2, "a change in a non-first split part changes the identity");
+    fs::remove(dir / "m-00002-of-00002.gguf");
+    CHECK(!amp::fingerprint_gguf_header(dir / "m-00001-of-00002.gguf", s2, z2), "a missing split part is an error");
+    fs::remove_all(dir);
+    printf("  [PASS] test_full_content_fingerprint\n");
+}
+
+static void test_shard_binding() {
+    namespace fs = std::filesystem;
+    const fs::path dir = fs::temp_directory_path() / "encfix_c_bind";
+    fs::remove_all(dir); fs::create_directories(dir);
+    std::vector<char> m(4096);
+    for (size_t i = 0; i < m.size(); ++i) m[i] = (char) (i * 7);
+    write_file(dir / "m.gguf", m);
+    std::array<uint8_t, 32> t1{}, t2{}, t1b{};
+    CHECK(amp::amp_source_tensor_sha256(dir / "m.gguf", 0, 1024, t1) && amp::amp_source_tensor_sha256(dir / "m.gguf", 1024, 1024, t2), "tensor digests");
+    CHECK(t1 != t2, "different tensor bytes -> different digests");
+    CHECK(amp::amp_source_tensor_sha256(dir / "m.gguf", 0, 1024, t1b) && t1 == t1b, "digest is stable");
+    CHECK(!amp::amp_source_tensor_sha256(dir / "m.gguf", 4000, 1024, t1b), "a read past the end is an error");
+    std::array<uint8_t, 32> cfg{}; cfg.fill(7);
+    const auto h_a = amp::amp_bind_shard_identity(cfg, "blk.3.ffn_gate_exps.weight", t1);
+    const auto h_b = amp::amp_bind_shard_identity(cfg, "blk.4.ffn_gate_exps.weight", t1);
+    const auto h_c = amp::amp_bind_shard_identity(cfg, "blk.3.ffn_gate_exps.weight", t2);
+    CHECK(h_a != h_b, "same config + weights but another tensor name -> different shard identity (swapped shard files are rejected)");
+    CHECK(h_a != h_c, "same name, changed source weights -> different shard identity");
+    CHECK(h_a == amp::amp_bind_shard_identity(cfg, "blk.3.ffn_gate_exps.weight", t1), "deterministic");
+    CHECK(h_a != cfg, "differs from the unbound config hash (older shards are never accepted)");
+    fs::remove_all(dir);
+    printf("  [PASS] test_shard_binding\n");
+}
+
 int main() {
     printf("=== test-encfix-c ===\n");
     test_mtp_inventory();
     test_step_verdict();
     test_nvfp4_shift();
+    test_full_content_fingerprint();
+    test_shard_binding();
     if (g_failures) { fprintf(stderr, "=== FAILED (%d) ===\n", g_failures); return 1; }
     printf("=== ALL TESTS PASSED ===\n");
     return 0;
