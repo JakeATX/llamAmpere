@@ -448,7 +448,7 @@ int main(int argc, char ** argv) {
     printf("  [done] m5 plan / scan / quantizer CLI guards\n");
     test_b2(argv[0], work);
     printf("  [done] B2 guards\n");
-    if (g_failures == 0) f::remove_all(work, ec); else printf("  work dir kept: %s\n", work.string().c_str());
+    if (g_failures == 0 && !std::getenv("ENCFIX_KEEP")) f::remove_all(work, ec); else printf("  work dir kept: %s\n", work.string().c_str());
     printf(g_failures == 0 ? "ALL PASS\n" : "FAILED: %d\n", g_failures);
     return g_failures == 0 ? 0 : 1;
 }

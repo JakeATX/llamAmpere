@@ -288,7 +288,9 @@ uint32_t amp_classify_tensor_role(const std::string & name, int64_t ne0, int64_t
         r |= AMP_ROLE_SSM_GDN;
     }
     const int64_t total_elems = ne0 * std::max<int64_t>(1, ne1) * std::max<int64_t>(1, ne2);
-    if (total_elems > 0 && total_elems < 2000000LL && !(r & AMP_ROLE_OUTPUT) && !(r & AMP_ROLE_EMBED)) {
+    // a routed-expert 3D tensor is never a "tiny structural" tensor: the calibrated path (topology roles) already treats it as an expert, so the no-calibration path must too
+    const bool routed_experts_3d = ne2 > 1 && has_substr(name, "_exps");
+    if (total_elems > 0 && total_elems < 2000000LL && !routed_experts_3d && !(r & AMP_ROLE_OUTPUT) && !(r & AMP_ROLE_EMBED)) {
         r |= AMP_ROLE_STRUCTURAL;
     }
     return r;
