@@ -477,7 +477,27 @@ static void test_cache_prior_canon_members() {
     CHECK(m[3].empty() && m[7].empty()); // an alias owns no members of its own
 }
 
+// [CACHE-PRIOR] uploads are deferred to the next compute's input step: marks made during a compute upload nothing,
+// the drain uploads each dirty layer once, `all` uploads every layer, and a second drain is empty
+static void test_cache_prior_deferred_drain() {
+    std::vector<uint8_t> dirty(6, 0u);
+    bool all = false;
+    std::vector<int32_t> uploaded;
+    auto up = [&](int32_t l) { uploaded.push_back(l); };
+    // during a compute: layer 0's callback evicts the expert layer 1 holds; both are marked, nothing is uploaded
+    dirty[0] = 1u; dirty[1] = 1u; dirty[1] = 1u;
+    CHECK(uploaded.empty());
+    CHECK(llama_moe_cache_prior_drain(dirty, all, up) == 2);
+    CHECK((uploaded == std::vector<int32_t>{ 0, 1 }));
+    uploaded.clear();
+    CHECK(llama_moe_cache_prior_drain(dirty, all, up) == 0 && uploaded.empty());
+    all = true; // KVTAIL / rounds / RAM eviction
+    CHECK(llama_moe_cache_prior_drain(dirty, all, up) == 6 && !all);
+    CHECK(llama_moe_cache_prior_drain(dirty, all, up) == 6 - 6 + 0);
+}
+
 int main() {
+    test_cache_prior_deferred_drain();
     test_cache_prior_kvtail();
     test_cache_prior_canon_members();
     test_accounting();

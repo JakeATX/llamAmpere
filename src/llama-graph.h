@@ -277,6 +277,10 @@ public:
 
     void set_input(const llama_ubatch * ubatch) override;
 
+    // the pending prior uploads are synchronous tensor writes (cudaStreamPerThread): the previous compute must be done,
+    // and no prior byte may change while a compute runs (the router's inputs stay equal to the accounting snapshot)
+    bool sync_before_set_inputs() const override { return true; }
+
     // the value is rewritten on every compute, so the graph is always reusable
     bool can_reuse(const llm_graph_params & params) override { GGML_UNUSED(params); return true; }
 

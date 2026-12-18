@@ -2,6 +2,7 @@
 
 #include "ggml-backend.h"
 
+#include <algorithm>
 #include <functional>
 #include <map>
 #include <memory>
@@ -180,6 +181,23 @@ static inline std::vector<std::vector<int32_t>> llama_moe_cache_canon_members(co
         }
     }
     return members;
+}
+
+// Pure deferred-upload drain (unit-tested directly): residency changes seen inside a compute only mark layers dirty; the
+// uploads run here, at the next compute's input step, so no prior byte changes while a compute runs. Calls up(layer) once
+// per dirty layer (every layer when `all`), then clears the marks. Returns the number of uploads.
+template <typename F>
+static inline int32_t llama_moe_cache_prior_drain(std::vector<uint8_t> & dirty, bool & all, F && up) {
+    int32_t n = 0;
+    for (size_t i = 0; i < dirty.size(); ++i) {
+        if (all || dirty[i] != 0) {
+            up((int32_t) i);
+            n++;
+        }
+    }
+    std::fill(dirty.begin(), dirty.end(), 0u);
+    all = false;
+    return n;
 }
 
 // Pure Cache-Prior eligibility (production: llama_moe_cache::cache_prior_exec_begin): only a GENERATION-tagged call

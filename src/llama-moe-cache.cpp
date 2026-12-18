@@ -977,6 +977,7 @@ struct llama_moe_cache::impl {
     bool                               prior_exec_on    = false; // this compute multiplies the prior by 1 (snapshot valid)
     std::vector<std::vector<uint8_t>>  prior_res_snap;   // residency consumed by this compute's router (copy of prior_bucket_res)
     std::vector<std::vector<int32_t>>  prior_canon_members; // [canonical cil] -> cil of every visit sharing it (lazy)
+    std::vector<uint8_t>               prior_layer_dirty; // [n_model_layers] residency changed in a callback: upload at the next input step
     std::vector<uint8_t>               prior_layer_on;   // [n_model_layers] this compute's graph attached the prior to the layer
     std::vector<int32_t>               prior_nz_snap;    // [n_model_layers] nonzero bonus entries the router consumed
     std::vector<std::vector<float>>    prior_host;       // [n_model_layers][n_expert] latest uploaded bonus
@@ -1126,9 +1127,15 @@ struct llama_moe_cache::impl {
         }
         const bool ram_evicted = prior_ram_bonus > 0.0f && ram_tier != nullptr &&
                 ram_tier->stats().evictions != prior_last_ram_evictions;
-        if (prior_dirty_all || ram_evicted) {
-            cache_prior_refresh_all(true);
+        prior_dirty_all = prior_dirty_all || ram_evicted;
+        if (prior_dirty_all && ram_tier != nullptr) {
+            prior_last_ram_evictions = ram_tier->stats().evictions;
         }
+        llama_moe_cache_prior_drain(prior_layer_dirty, prior_dirty_all, [&](int32_t mil) {
+            if ((size_t) mil < prior_bias.size() && prior_bias[(size_t) mil] != nullptr) {
+                cache_prior_refresh_layer(mil, true);
+            }
+        });
     }
 
     void cache_prior_snapshot() {
@@ -1195,12 +1202,12 @@ struct llama_moe_cache::impl {
                 const int32_t omil = (int32_t) ((size_t) c % n_model_layers);
                 if (std::find(touched.begin(), touched.end(), omil) == touched.end()) {
                     touched.push_back(omil);
-                    cache_prior_refresh_layer(omil, false);
+                    prior_layer_dirty[(size_t) omil] = 1u; // uploaded at the next compute's input step, never mid-compute
                 }
             }
         };
         touched.push_back(model_il);
-        cache_prior_refresh_layer(model_il, false);
+        prior_layer_dirty[(size_t) model_il] = 1u;
         refresh_canon(canon[cil]);
         for (const auto & kv : prior_upd) {
             const int32_t kl = lru_for_keys.key_layer(kv.first);
@@ -1650,6 +1657,7 @@ struct llama_moe_cache::impl {
             prior_b2_cold_gpu.assign(n_model_layers, 0u);
             prior_nz_snap.assign(n_model_layers, 0);
             prior_layer_on.assign(n_model_layers, 0u);
+            prior_layer_dirty.assign(n_model_layers, 0u);
             prior_host.assign(n_model_layers, {});
             prior_bucket_res.assign(layers.size(), {});
             for (const group & g : groups) {
