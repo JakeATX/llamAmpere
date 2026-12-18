@@ -69,6 +69,7 @@ static void print_usage(const char * prog) {
            "  --no-agentic-protect       Opt out of --agentic-protect (useful to override a preset)\n"
            "  --keep-structural-full     [M5] Router, residual mixing (hc_*), decay/beta/alpha, conv and indexer tensors stay in source precision\n"
            "  --m5-plan <file>           [M5] Per-expert hot/cold plan from llama-m5-plan (NemoChonk): every layer keeps both groups\n"
+           "  --m5-allow-shifted-nvfp4   [M5] UNSAFE: allow NVFP4 experts that need a nonzero power-of-two shift; the runtime graph does not apply the compensating scale yet, so inference is wrong (default: hard error)\n"
            "  --m5-nvfp4-shift <m>       [M5] none|pow2 (default pow2): per-expert power-of-two scale tensor for MXFP4->NVFP4 repack\n"
            "  --m5-nvfp4-inexact <m>     [M5] refuse|flush (default refuse): what to do with an expert whose MXFP4 scales do not fit NVFP4\n"
            "  --m5-report <file.tsv>     [M5] write one row per expert matrix: tier, exactness, flushed blocks, lost energy\n"
@@ -1086,6 +1087,7 @@ int main(int argc, char ** argv) {
     bool        experts_ai8h     = false; // --experts-ai8h
     bool        allow_ait3       = true;  // --no-ait3 sets false
     bool        quant_unobserved = false; // --quant-unobserved
+    bool        m5_allow_shifted = false;    // --m5-allow-shifted-nvfp4 [ENCFIX-C #21]
     bool        mtp_experts_native = false; // --mtp-experts-native [ENCFIX-C #20]
     bool        unpair_swiglu_hi = false; // --unpair-swiglu-hi
     bool        protect_agentic  = false; // --agentic-protect
@@ -1211,6 +1213,7 @@ int main(int argc, char ** argv) {
         else if (a == "--no-ait3")                                  allow_ait3       = false;
         else if (a == "--quant-unobserved")                         { quant_unobserved = true;  has_quant_unobserved = true; }
         else if (a == "--no-quant-unobserved")                      { quant_unobserved = false; has_quant_unobserved = true; }
+        else if (a == "--m5-allow-shifted-nvfp4")                   m5_allow_shifted = true;
         else if (a == "--mtp-experts-native")                       mtp_experts_native = true;
         else if (a == "--embd-q6k")                                 { embd_fmt         = "q6_k"; has_embd_fmt        = true; }
         else if (a == "--unpair-swiglu-hi")                         { unpair_swiglu_hi = true;  has_unpair_swiglu_hi = true; }
@@ -3688,6 +3691,12 @@ int main(int argc, char ** argv) {
                         if (!amp::amp_m5_mxfp4_to_nvfp4(ep, K, M, m5_shift, true, edst, rr, &rerr)) {
                             return fail_write("M5 repack of '" + info.name + "' expert " + std::to_string(e) + ": " + rerr);
                         }
+                        if (!amp::amp_nvfp4_shift_allowed(rr.shift_pow2, m5_allow_shifted)) {
+                            return fail_write("M5: '" + info.name + "' expert " + std::to_string(e) + " needs an NVFP4 scale shift of 2^" + std::to_string(rr.shift_pow2) +
+                                              ", and the runtime does not apply the compensating per-expert scale yet (review #21): the output would be numerically wrong. "
+                                              "Use the native mx4 tier for this expert, or pass --m5-allow-shifted-nvfp4 to produce a file that is KNOWN to be wrong");
+                        }
+                        if (rr.shift_pow2 != 0) fprintf(stderr, "[llama-amp-quantize] WARNING: --m5-allow-shifted-nvfp4: '%s' expert %lld shifted by 2^%d; the runtime ignores the compensating scale, this file is NOT valid for inference\n", info.name.c_str(), (long long) e, rr.shift_pow2);
                         if (!rr.exact && !m5_allow_inexact) {
                             return fail_write("M5: '" + info.name + "' expert " + std::to_string(e) + " does not repack to NVFP4 exactly (" +
                                               std::to_string(rr.n_flushed) + " blocks below the scale window, " + std::to_string(rr.n_saturated) +

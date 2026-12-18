@@ -1,8 +1,10 @@
 // [ENCFIX-C] CPU unit tests for the encoder guards in amp_encfix_c.h (review items 20, 21, 30, 34, 35, 39).
 #include "amp_encfix_c.h"
+#include "amp_m5_tiers.h"
 
 #include <cstdio>
 #include <string>
+#include <vector>
 
 static int g_failures = 0;
 #define CHECK(cond, msg) do { if (!(cond)) { fprintf(stderr, "  [FAIL] %s:%d %s\n", __FILE__, __LINE__, msg); ++g_failures; } } while (0)
@@ -36,6 +38,19 @@ static void test_nvfp4_shift() {
     CHECK(!amp::amp_nvfp4_shift_allowed(2, false), "nonzero shift refused");
     CHECK(!amp::amp_nvfp4_shift_allowed(-1, false), "negative shift refused");
     CHECK(amp::amp_nvfp4_shift_allowed(2, true), "named override allows it");
+    // real repack: all scale codes at 2^13 sit above the NVFP4 window, so the repack needs a nonzero shift -> the guard must refuse
+    const int64_t K = 64, M = 1;
+    std::vector<uint8_t> src((size_t) (K / 32) * 17, 0x11);
+    for (int b = 0; b < K / 32; ++b) src[(size_t) b * 17] = 140; // E8M0 code 140 = 2^13
+    std::vector<uint8_t> dst((size_t) (K / 64) * 36);
+    amp::AmpM5RepackReport rep; std::string err;
+    CHECK(amp::amp_m5_mxfp4_to_nvfp4(src.data(), K, M, amp::AMP_M5_SHIFT_POW2, true, dst.data(), rep, &err), "repack runs");
+    CHECK(rep.shift_pow2 != 0 && rep.needs_scale, "this input really needs a shift");
+    CHECK(!amp::amp_nvfp4_shift_allowed(rep.shift_pow2, false), "guard refuses the shifted expert");
+    for (auto & b : src) b = 0x11;
+    for (int b = 0; b < K / 32; ++b) src[(size_t) b * 17] = 127; // 2^0
+    CHECK(amp::amp_m5_mxfp4_to_nvfp4(src.data(), K, M, amp::AMP_M5_SHIFT_POW2, true, dst.data(), rep, &err) && rep.shift_pow2 == 0, "in-window expert needs no shift");
+    CHECK(amp::amp_nvfp4_shift_allowed(rep.shift_pow2, false), "guard allows the unshifted expert");
     printf("  [PASS] test_nvfp4_shift\n");
 }
 
