@@ -132,7 +132,7 @@ static void test_routed_coverage_check() {
     CHECK(amp::amp_check_routed_coverage(exp, st2, 0, 0, true, &err), "--cal-layer-range 0:0 does not require layer 1");
     st2.erase("blk.0.ffn_up_exps.weight");
     CHECK(!amp::amp_check_routed_coverage(exp, st2, 0, 0, true, &err), "...but still requires layer 0");
-    CHECK(!amp::amp_check_routed_coverage({}, st, -1, -1, true, &err), "a GGUF with no routed tensors cannot pass");
+    CHECK(amp::amp_check_routed_coverage({}, st, -1, -1, true, &err), "a dense GGUF (no routed tensors) has nothing to cover");
     CHECK(!amp::amp_check_routed_coverage(exp, st, 5, 9, true, &err), "a range that selects no routed tensor cannot pass");
     // many problems: the message is capped but the count is exact
     std::vector<amp::AmpRoutedExpected> many;

@@ -1644,8 +1644,9 @@ bool amp_check_routed_coverage(
         }
     }
     if (n_mtp_skipped) *n_mtp_skipped = n_mtp;
+    if (expected.empty()) return true;   // a dense model: nothing is routed, nothing to cover
     if (n_req == 0) {
-        if (err) *err = "the GGUF lists no routed expert tensors in the calibrated layer range; nothing to calibrate";
+        if (err) *err = "the GGUF lists routed expert tensors but none in the calibrated layer range / none outside MTP layers; nothing to calibrate";
         return false;
     }
     if (n_bad) {
