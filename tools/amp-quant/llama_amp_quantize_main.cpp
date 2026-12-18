@@ -8,6 +8,7 @@
 #include "amp_m5_tiers.h"
 #include "amp_mckp_alloc.h"
 #include "amp_portability.h"
+#include "amp_encfix_c.h"
 #include "amp_tui.h"
 #include "amp_yaqa.h"
 
@@ -31,6 +32,7 @@
 #include <string>
 #include <thread>
 #include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 namespace fs = std::filesystem;
@@ -58,6 +60,7 @@ static void print_usage(const char * prog) {
            "  --experts-ai8h             Allow AI8H (8.25 bpw) as a surplus top rung on the MoE expert MCKP ladder (never downgrades experts below AI65NL to fund AI8H)\n"
            "  --no-ait3                  Disallow <4-bit rungs (AIT3_U/AIT2_U2/AIF25_V3) so all tensors bottom out at 4-bit or higher\n"
            "  --quant-unobserved         Quantize unobserved non-lookup 2D/3D weights (e.g. MTP blk.40/64) to AI65NL (FFN/experts) / Q8_0 or AI8H (non-FFN) instead of leaving BF16\n"
+           "  --mtp-experts-native       NemoChonk/M5 only: the file has NextN/MTP routed experts that the trunk-only trace/plan do not cover; keep them as native MXFP4 verbatim (default: hard error, re-convert with --no-nextn)\n"
            "  --no-quant-unobserved      Opt out of --quant-unobserved (useful to override a preset)\n"
            "  --embd-q6k                 Quantize token_embd.weight to Q6_K (alias for --embd-fmt q6_k; falls back to Q8_0/KEEP if K%%256!=0)\n"
            "  --unpair-swiglu-hi         Allow independent ffn_gate/ffn_up bit-widths when target bpw >= 4.0 (never drops either side below 4-bit)\n"
@@ -1083,6 +1086,7 @@ int main(int argc, char ** argv) {
     bool        experts_ai8h     = false; // --experts-ai8h
     bool        allow_ait3       = true;  // --no-ait3 sets false
     bool        quant_unobserved = false; // --quant-unobserved
+    bool        mtp_experts_native = false; // --mtp-experts-native [ENCFIX-C #20]
     bool        unpair_swiglu_hi = false; // --unpair-swiglu-hi
     bool        protect_agentic  = false; // --agentic-protect
     bool        keep_routers_f32 = false; // --keep-routers-f32
@@ -1207,6 +1211,7 @@ int main(int argc, char ** argv) {
         else if (a == "--no-ait3")                                  allow_ait3       = false;
         else if (a == "--quant-unobserved")                         { quant_unobserved = true;  has_quant_unobserved = true; }
         else if (a == "--no-quant-unobserved")                      { quant_unobserved = false; has_quant_unobserved = true; }
+        else if (a == "--mtp-experts-native")                       mtp_experts_native = true;
         else if (a == "--embd-q6k")                                 { embd_fmt         = "q6_k"; has_embd_fmt        = true; }
         else if (a == "--unpair-swiglu-hi")                         { unpair_swiglu_hi = true;  has_unpair_swiglu_hi = true; }
         else if (a == "--no-unpair-swiglu-hi")                      { unpair_swiglu_hi = false; has_unpair_swiglu_hi = true; }
@@ -2215,6 +2220,33 @@ int main(int argc, char ** argv) {
         if (n.find(".ffn_gate_exps.weight") != std::string::npos || n.find(".ffn_gate_up_exps.weight") != std::string::npos) return -1;
         return 0;
     };
+    // [ENCFIX-C #20] trunk-only evidence vs a file that also holds MTP routed experts: hard error unless the named flag keeps them native.
+    std::unordered_set<std::string> m5_mtp_native;
+    if (m5_active || arch == "nemochonk") {
+        uint32_t n_nextn_g = 0;
+        const int64_t nid_g = gguf_find_key(gf_in, (arch + ".nextn_predict_layers").c_str());
+        if (nid_g >= 0) {
+            const gguf_type nt = gguf_get_kv_type(gf_in, nid_g);
+            if (nt == GGUF_TYPE_UINT32) n_nextn_g = gguf_get_val_u32(gf_in, nid_g);
+            else if (nt == GGUF_TYPE_INT32 && gguf_get_val_i32(gf_in, nid_g) > 0) n_nextn_g = (uint32_t) gguf_get_val_i32(gf_in, nid_g);
+        }
+        std::vector<std::pair<std::string, int32_t>> nm;
+        for (const auto & info : alloc_inputs) nm.emplace_back(info.name, (int32_t) info.layer_idx);
+        const std::vector<std::string> mtp_ex = amp::amp_mtp_routed_expert_tensors(nm, n_layers, n_nextn_g);
+        if (!mtp_ex.empty()) {
+            if (!mtp_experts_native) {
+                fprintf(stderr, "ERROR: %s\n", amp::amp_mtp_mismatch_message(mtp_ex, n_layers, n_nextn_g).c_str());
+                cleanup_in();
+                return 2;
+            }
+            for (const auto & n : mtp_ex) m5_mtp_native.insert(n);
+            fprintf(stderr, "[llama-amp-quantize] WARNING: --mtp-experts-native: %zu MTP routed-expert tensors are kept verbatim (native MXFP4, unobserved); the plan covers the trunk only\n", mtp_ex.size());
+        }
+    } else if (mtp_experts_native) {
+        fprintf(stderr, "ERROR: --mtp-experts-native only applies to the NemoChonk architecture (got '%s')\n", arch.c_str());
+        cleanup_in();
+        return 2;
+    }
     if (m5_active) {
         const size_t m5_align = gguf_get_alignment(gf_in);
         size_t m5_seen = 0;
@@ -2222,6 +2254,15 @@ int main(int argc, char ** argv) {
             if (info.layer_idx < 0 || info.ne[2] < 2 || info.name.find("_exps") == std::string::npos) continue;
             const int kind = m5_expert_kind(info.name);
             if (kind == 0) continue;
+            if (m5_mtp_native.count(info.name)) {
+                if (info.src_type != GGML_TYPE_MXFP4) {
+                    fprintf(stderr, "ERROR: MTP expert tensor '%s' is %s, not MXFP4: --mtp-experts-native needs the native converter output\n", info.name.c_str(), ggml_type_name(info.src_type));
+                    cleanup_in();
+                    return 2;
+                }
+                info.is_linear = false; // kept verbatim
+                continue;
+            }
             if (kind < 0) {
                 fprintf(stderr, "ERROR: '%s': NemoChonk routed experts are squared-ReLU (up + down only); a gate matrix means this is not the expected layout\n", info.name.c_str());
                 cleanup_in();
