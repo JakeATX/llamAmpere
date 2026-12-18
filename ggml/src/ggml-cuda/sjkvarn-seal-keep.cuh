@@ -6,13 +6,21 @@
 
 #include "common.cuh"
 
-// True when LLAMA_SJKVARN_SEAL_KEEP_EMU=1. Also validates LLAMA_SJKVARN_SEAL_KEEP_PCT
-// and LLAMA_SJKVARN_SEAL_KEEP_SCORE (aborts on invalid config or PCT > 0 without EMU=1).
+// True when LLAMA_SJKVARN_SEAL_KEEP_EMU=1. Validates LLAMA_SJKVARN_SEAL_KEEP_EMU and
+// LLAMA_SJKVARN_SEAL_KEEP_PCT (aborts on invalid values or PCT > 0 without EMU=1).
+// When EMU=0 and PCT=0 (default off), LLAMA_SJKVARN_SEAL_KEEP_SCORE is not parsed.
 bool ggml_cuda_sj_kvarn_seal_keep_emu_enabled();
+
+// Buffer lifecycle hooks: bind side-buffer allocations to the owning body buffer so
+// freeing, clearing, or host-writing a body buffer retires/invalidates its side buffers
+// after device synchronization without leaking VRAM or exposing stale TQ6 keys.
+void ggml_cuda_sj_kvarn_seal_keep_on_buffer_free(ggml_backend_buffer_t buffer);
+void ggml_cuda_sj_kvarn_seal_keep_on_buffer_clear(ggml_backend_buffer_t buffer);
+void ggml_cuda_sj_kvarn_seal_keep_on_tensor_write(const ggml_tensor * tensor, size_t offset, size_t size);
 
 // Called from sj_kvarn_seal_impl immediately after the 4-bit body seal when EMU=1.
 // Computes per-row K outlier scores, selects top k_keep rows per record, and stores
-// exact block_tq6_0 copies in the side buffer keyed by (ctx.device, body_ptr).
+// exact block_tq6_0 copies in the side buffer bound to (ctx.device, owner_buf, body_ptr).
 void ggml_cuda_sj_kvarn_seal_keep_on_seal(
         ggml_backend_cuda_context & ctx,
         const ggml_tensor * dst,

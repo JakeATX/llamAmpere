@@ -168,5 +168,25 @@ inline int select_top_k(const double * scores, int G, int k_keep, uint64_t & m0,
     return cnt;
 }
 
+// Phase-1 EMU does not serialize side-buffer masks/TQ6 payloads yet: restoring sealed body records
+// under positive-P EMU would silently drop substitutions or reuse stale TQ6 keys.
+inline bool should_reject_state_restore(bool emu, double pct, uint32_t n_rec) {
+    return emu && pct > 0.0 && n_rec > 0;
+}
+
+inline bool state_restore_blocked_by_env(uint32_t n_rec) {
+    if (n_rec == 0) {
+        return false;
+    }
+    bool emu = false;
+    double pct = 0.0;
+    const bool ok_emu = parse_emu(getenv("LLAMA_SJKVARN_SEAL_KEEP_EMU"), emu);
+    const bool ok_pct = parse_pct(getenv("LLAMA_SJKVARN_SEAL_KEEP_PCT"), pct);
+    if (!ok_emu || !ok_pct) {
+        return true; // fail closed on invalid env when sealed records are restored
+    }
+    return should_reject_state_restore(emu, pct, n_rec);
+}
+
 } // namespace seal_keep
 } // namespace ggml_sj_kvarn

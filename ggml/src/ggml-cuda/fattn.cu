@@ -5476,6 +5476,12 @@ void ggml_cuda_flash_attn_ext(ggml_backend_cuda_context & ctx, ggml_tensor * dst
         ggml_cuda_flash_attn_ext_mma_f16(ctx, dst);
         return;
     }
+    // Check unsupported SJ multi-stream nodes before packed-mask dispatch so packed I32
+    // masks cannot route through fattn-sjkvarn-ms fallback into single-stream slices.
+    if (dst->src[6] != nullptr && ggml_flash_attn_ext_get_sj_kvarn_streams(dst, nullptr, 0) > 0 &&
+            ggml_cuda_sj_kvarn_seal_keep_emu_enabled()) {
+        GGML_ABORT("SEALTOP5 phase-1 EMU does not support multi-stream SJ-KVaRN");
+    }
     if (ggml_cuda_fattn_mask_is_packed(dst)) {
         const int64_t n_kv = dst->src[6] ? ggml_get_op_params_i32(dst, 6) : dst->src[1]->ne[1];
         GGML_ASSERT(dst->src[3]->ne[0]*32 >= n_kv);
