@@ -1108,13 +1108,16 @@ struct llama_moe_cache::impl {
         if (!prior_on) {
             return;
         }
+        // the RAM residency generation is read BEFORE the scan: a change that completes while the layers are read stays
+        // detectable (gen != last) at the next refresh instead of being acknowledged without being uploaded
+        const uint64_t gen_before = ram_tier != nullptr ? ram_tier->stats().residency_gen : 0;
         for (size_t mil = 0; mil < prior_bias.size(); ++mil) {
             if (prior_bias[mil] != nullptr) {
                 cache_prior_refresh_layer((int32_t) mil, sync_write);
             }
         }
         if (ram_tier != nullptr) {
-            prior_last_ram_gen = ram_tier->stats().residency_gen;
+            prior_last_ram_gen = gen_before;
         }
         prior_dirty_all = false;
     }
@@ -1125,12 +1128,13 @@ struct llama_moe_cache::impl {
         if (!prior_on || is_suspended) {
             return;
         }
-        const bool ram_evicted = prior_ram_bonus > 0.0f && ram_tier != nullptr &&
-                ram_tier->stats().residency_gen != prior_last_ram_gen;
-        prior_dirty_all = prior_dirty_all || ram_evicted;
-        if (prior_dirty_all && ram_tier != nullptr) {
-            prior_last_ram_gen = ram_tier->stats().residency_gen;
+        // generation read before the scan (see refresh_all): a change during the scan is seen again next time
+        const uint64_t gen_before = ram_tier != nullptr ? ram_tier->stats().residency_gen : 0;
+        const bool ram_evicted = prior_ram_bonus > 0.0f && ram_tier != nullptr && gen_before != prior_last_ram_gen;
+        if (ram_evicted) {
+            prior_last_ram_gen = gen_before;
         }
+        prior_dirty_all = prior_dirty_all || ram_evicted;
         llama_moe_cache_prior_drain(prior_layer_dirty, prior_dirty_all, [&](int32_t mil) {
             if ((size_t) mil < prior_bias.size() && prior_bias[(size_t) mil] != nullptr) {
                 cache_prior_refresh_layer(mil, true);
@@ -5477,7 +5481,11 @@ int32_t llama_moe_cache::og_prefetch_k() const {
 }
 
 void llama_moe_cache::og_prepare() {
-    pimpl->cache_prior_refresh_pending();
+    // [CACHE-PRIOR] no refresh here: the only refresh of a compute is in the synchronized prior input step
+    // (cache_prior_exec_begin), immediately before the snapshot, so the router's bonuses and the accounting snapshot are the
+    // same bytes. KNOWN LIMITATION: a RAM-tier or KVTAIL residency change that completes after that step and before the
+    // graph runs is picked up at the NEXT compute (the router then uses slightly older bonuses than the live residency: a
+    // late or missing bonus, never a wrong expert weight).
     bool any_pf = false;
     for (const auto & p : pimpl->og_devs) {
         if (p && p->prefetch_active()) {
