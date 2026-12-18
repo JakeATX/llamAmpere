@@ -341,9 +341,10 @@ struct llama_context {
     int mtp_device_feedback_decode(llama_batch batch, bool use_previous);
     int mtp_device_feedback_decode_ext(const llama_batch_ext & batch);
     void mtp_device_feedback_set_src_row(int32_t src_row);
-    void mtp_device_feedback_stats(uint32_t * n_continue, uint32_t * n_small_upload) const {
+    void mtp_device_feedback_stats(uint32_t * n_continue, uint32_t * n_small_upload, uint32_t * n_host_extract) const {
         if (n_continue) { *n_continue = mtp_feedback.n_continue; }
         if (n_small_upload) { *n_small_upload = mtp_feedback.n_small_upload; }
+        if (n_host_extract) { *n_host_extract = mtp_feedback.n_host_extract; }
     }
     void mtp_device_feedback_capture(ggml_tensor * hidden, const llama_ubatch & ubatch);
     void mtp_device_feedback_input(llm_graph_input_embd_h & input, const llama_ubatch & ubatch);
@@ -881,6 +882,7 @@ private:
         // [GEMMA4-FB] counters read by the test hook and the one-shot ENGAGED log
         uint32_t n_continue = 0;      // continuation steps that ran from the staged row
         uint32_t n_small_upload = 0;  // step-0 uploads done by the stream-ordered small upload
+        uint32_t n_host_extract = 0;  // host hidden-row extractions (the download the staged row replaces)
         bool engaged_logged = false;
     } mtp_feedback;
     // fork (Q4ARCH-G4): LLAMA_MTP_PROMPT_INGRAPH=1: persistent 1-row device carry + per-call prompt pass state

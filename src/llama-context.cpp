@@ -8542,8 +8542,10 @@ bool llama_context::mtp_device_feedback_init() {
         }
         const llama_model * model_other = cparams.ctx_other ? llama_get_model(cparams.ctx_other) : nullptr;
         const char * cpu_ok = getenv("LLAMA_GEMMA4_DEVICE_FEEDBACK_CPU");
+        const bool cpu_dev  = model.dev_output() && ggml_backend_dev_type(model.dev_output()) == GGML_BACKEND_DEVICE_TYPE_CPU;
+        // the CPU test exception admits a CPU assistant only (never Vulkan or another accelerator)
         const bool gpu = one_dev && (strncmp(ggml_backend_dev_name(model.dev_output()), "CUDA", 4) == 0 || // only CUDA has the card-to-card row copy
-                (cpu_ok && strcmp(cpu_ok, "1") == 0));
+                (cpu_dev && cpu_ok && strcmp(cpu_ok, "1") == 0));
         // the target must sit wholly on the same device (a second GPU would be a second card), and the post-projection
         // weight must really live on that device: a tensor override can put it on the CPU, and the scheduler then runs the
         // projection (and so produces the hidden row) there
@@ -8555,7 +8557,6 @@ bool llama_context::mtp_device_feedback_init() {
         // back, and a CPU consumer would read the staged row without waiting for its copy.
         // a plain CPU buffer type reports no device: it matches only a CPU assistant (the CPU test fixture);
         // pinned host memory (CUDA_Host) names the GPU as its device, but the projection would still run on the CPU
-        const bool cpu_dev = model.dev_output() && ggml_backend_dev_type(model.dev_output()) == GGML_BACKEND_DEVICE_TYPE_CPU;
         const auto on_dev = [&](const ggml_tensor * t) {
             if (!t || !t->buffer) {
                 return false;
@@ -8807,11 +8808,12 @@ int llama_mtp_device_feedback_decode_ext(llama_context * draft, const llama_batc
     return (draft && batch) ? draft->mtp_device_feedback_decode_ext(*batch) : -4;
 }
 
-void llama_mtp_device_feedback_stats(llama_context * draft, uint32_t * n_continue, uint32_t * n_small_upload) {
-    uint32_t c = 0, u = 0;
-    if (draft) { draft->mtp_device_feedback_stats(&c, &u); }
+void llama_mtp_device_feedback_stats(llama_context * draft, uint32_t * n_continue, uint32_t * n_small_upload, uint32_t * n_host_extract) {
+    uint32_t c = 0, u = 0, x = 0;
+    if (draft) { draft->mtp_device_feedback_stats(&c, &u, &x); }
     if (n_continue) { *n_continue = c; }
     if (n_small_upload) { *n_small_upload = u; }
+    if (n_host_extract) { *n_host_extract = x; }
 }
 
 void llama_mtp_device_feedback_set_src_row(llama_context * draft, int32_t src_row) {
@@ -14682,6 +14684,7 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
                 float *        embd_nextn_out = embd_nextn.data + offset * n_embd;
 
                 GGML_ASSERT((offset + n_rows)*n_embd <= (int64_t) embd_nextn.size);
+                mtp_feedback.n_host_extract++; // test counter: one per host hidden-row extraction
                 bool staged_chain_h_dev = false;
                 if ((llama_q4p_round_enabled() || llama_q4s_win_enabled()) && cparams.mtp_chain && cparams.ctx_type == LLAMA_CONTEXT_TYPE_MTP &&
                         model.arch == LLM_ARCH_QWEN4EXP && masked && !output_file && offset == 0 &&

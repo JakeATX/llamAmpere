@@ -819,10 +819,21 @@ static void run_gemma4_device_feedback(bool cuda) {
             pos = p;
             token = token_at(p + 5 * step + seed);
             batch.embd = hidden.data();
+            uint32_t x_ref0 = 0, x_ref1 = 0, x_fb0 = 0, x_fb1 = 0;
+            llama_mtp_device_feedback_stats(reference.get(), nullptr, nullptr, &x_ref0);
             require(llama_decode(reference.get(), batch) == 0, "gemma reference helper step");
+            llama_mtp_device_feedback_stats(reference.get(), nullptr, nullptr, &x_ref1);
             const std::vector<float> expected(llama_get_logits_ith(reference.get(), 0), llama_get_logits_ith(reference.get(), 0) + n_vocab);
             batch.embd = step == 0 ? hidden.data() : poison.data();
+            llama_mtp_device_feedback_stats(feedback.get(), nullptr, nullptr, &x_fb0);
             require(llama_mtp_device_feedback_decode(feedback.get(), batch, step > 0) == 0, "gemma feedback helper step");
+            llama_mtp_device_feedback_stats(feedback.get(), nullptr, nullptr, &x_fb1);
+            if (step > 0) {
+                // the staged row replaces the host download: the reference (ordinary path) extracts the hidden row at every step,
+                // a continuation step on the feedback context must not (restoring the extraction fails here)
+                require(x_ref1 > x_ref0, "the reference decode extracts the hidden row to the host (the counter can count)");
+                require(x_fb1 == x_fb0, "a continuation step does not download the hidden row");
+            }
             const float * actual = llama_get_logits_ith(feedback.get(), 0);
             for (uint32_t k = 0; k < n_vocab; ++k) {
                 require(std::isfinite(expected[k]) && std::isfinite(actual[k]), "gemma fixture logits are finite");
@@ -884,6 +895,20 @@ static void run_gemma4_device_feedback(bool cuda) {
     require(!llama_mtp_device_feedback_init(off.get()), "gemma feedback stays off when the variable is unset");
     llama_context_ptr off2 = make_draft("true", "1");
     require(!llama_mtp_device_feedback_init(off2.get()), "gemma feedback engages only on exactly 1");
+    {
+        // an evaluation callback makes the scheduler stop at every node: the staged row has no consumer ordering then, so a
+        // context with a callback keeps the host path (the same assistant is otherwise eligible: it passes without one)
+        require(llama_mtp_device_feedback_init(make_draft("1", "1").get()), "the assistant without a callback is eligible");
+        auto cbp = dcp;
+        cbp.cb_eval = [](struct ggml_tensor *, bool, void *) { return false; };
+        cbp.cb_eval_user_data = nullptr;
+        common_set_env("LLAMA_GEMMA4_DEVICE_FEEDBACK", "1");
+        common_set_env("LLAMA_GEMMA4_DEVICE_FEEDBACK_CPU", cuda ? "0" : "1");
+        llama_context_ptr with_cb(llama_init_from_model(draft_model.get(), cbp));
+        require(with_cb != nullptr, "create Gemma assistant context with an evaluation callback");
+        llama_set_embeddings_nextn(with_cb.get(), true, true);
+        require(!llama_mtp_device_feedback_init(with_cb.get()), "an evaluation callback keeps the host path");
+    }
     if (!cuda) {
         llama_context_ptr cpu_drafter = make_draft("1", "0");
         require(!llama_mtp_device_feedback_init(cpu_drafter.get()), "a CPU-side assistant keeps the host path");
@@ -916,7 +941,7 @@ static void run_gemma4_device_feedback(bool cuda) {
     }
     {
         uint32_t n_continue = 0, n_small = 0;
-        llama_mtp_device_feedback_stats(feedback.get(), &n_continue, &n_small);
+        llama_mtp_device_feedback_stats(feedback.get(), &n_continue, &n_small, nullptr);
         require(n_continue == steps_total - rounds_total, "every continuation step (all steps but step 0 of each round) ran from the staged row");
         // CUDA mode: step 0 must have used the stream-ordered small upload, not the synchronous fallback
         require(!cuda || n_small > 0, "the stream-ordered small upload ran at step 0 (needs GGML_SCHED_UPLOAD_KERNEL unset or 1)");
@@ -984,7 +1009,7 @@ static void run_gemma4_driver_feedback() {
         require(gemma_fb_engaged == engaged0 + (arm ? 1 : 0),
                 arm ? "the on arm logs ENGAGED once, after generation ran continuation steps" : "the off arm never engages");
         uint32_t n_continue = 0;
-        llama_mtp_device_feedback_stats(ctx.dft, &n_continue, nullptr);
+        llama_mtp_device_feedback_stats(ctx.dft, &n_continue, nullptr, nullptr);
         require(arm ? n_continue > 0 : n_continue == 0, "continuation steps from the staged row ran only in the on arm");
     }
     size_t steps = 0;

@@ -126,7 +126,7 @@ LLAMA_API bool llama_mtp_device_feedback_init(struct llama_context * draft);
 LLAMA_API int llama_mtp_device_feedback_decode(struct llama_context * draft, struct llama_batch batch, bool use_previous);
 // Supply step 0 hidden row directly from ctx_state_src->h_nextn_dev[src_row] on GPU (cleared after next decode; -1 disables).
 // [GEMMA4-FB] test hook: continuation steps run from the staged row, and step-0 uploads that used the stream-ordered small upload
-LLAMA_API void llama_mtp_device_feedback_stats(struct llama_context * draft, uint32_t * n_continue, uint32_t * n_small_upload);
+LLAMA_API void llama_mtp_device_feedback_stats(struct llama_context * draft, uint32_t * n_continue, uint32_t * n_small_upload, uint32_t * n_host_extract);
 LLAMA_API void llama_mtp_device_feedback_set_src_row(struct llama_context * draft, int32_t src_row);
 // Fused catch-up + step 0 decode: batch has 1..16 tokens with embd_state_row set and only the last token marked output;
 // captures the single output hidden row into the device feedback buffer for subsequent steps (use_previous=true).
