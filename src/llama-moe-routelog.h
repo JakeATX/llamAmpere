@@ -11,6 +11,7 @@
 // Warmup: common_init_from_params wraps its warmup decodes in llama_moe_routelog_suppress(true/false) (a process-wide counter;
 // nothing is accumulated while it is > 0, no counter is ever cleared). Run with --no-warmup anyway.
 //
+// The temp file keeps mkstemp's private mode (0600) and is renamed over the destination.
 // File (JSON, written on exit and every LLAMA_MOE_ROUTE_LOG_EVERY calls, default 4000; tmp file name carries the pid, the
 // replace is atomic on POSIX and MoveFileEx on Windows):
 //   {"version":1,"layers":{"<il>":{"n_expert":E,"tokens":T,"hits":[E],"wsum":[E],"w2sum":[E]}, ...}}
@@ -39,9 +40,9 @@
 #    define NOMINMAX
 #  endif
 #  include <windows.h>
+#  include <io.h>
 #  include <process.h>
 #else
-#  include <sys/stat.h>
 #  include <unistd.h>
 #endif
 
@@ -139,7 +140,9 @@ struct llama_moe_routelog {
             tmin = std::min(tmin, kv.second.tokens); tmax = std::max(tmax, kv.second.tokens); nf += kv.second.nonfinite;
             for (auto x : kv.second.hits) h += x;
         }
-        if (ok) {
+        if (ok && h == 0) {
+            fprintf(stderr, "[moe-routelog] FAILED: no valid routes recorded (layers=%zu nonfinite=%llu) -> %s\n", layers.size(), (unsigned long long) nf, path.c_str());
+        } else if (ok) {
             fprintf(stderr, "[moe-routelog] ENGAGED layers=%zu tokens/layer min=%llu max=%llu hits=%llu nonfinite=%llu -> %s\n", layers.size(),
                     (unsigned long long) tmin, (unsigned long long) tmax, (unsigned long long) h, (unsigned long long) nf, path.c_str());
         } else {
@@ -172,7 +175,6 @@ struct llama_moe_routelog {
         std::vector<char> b(tmp.begin(), tmp.end()); b.push_back(0);
         const int fd = mkstemp(b.data());          // O_CREAT|O_EXCL, mode 0600
         if (fd < 0) return nullptr;
-        fchmod(fd, 0644);
         tmp = b.data();
         return fdopen(fd, "w");
 #endif
