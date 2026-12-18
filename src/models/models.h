@@ -3039,6 +3039,12 @@ struct llm_build_nemochonk_base : public llm_build_delta_net_base {
     ggml_tensor * build_dsa(llm_graph_input_attn_kv * inp, const llama_memory_hybrid_idx_context * mctx_hyb,
             llm_graph_input_nc_idx * inp_idx, ggml_tensor * x, ggml_tensor * q, ggml_tensor * k, ggml_tensor * v, int il);
 
+    // M5-WIRE-ATTN: sparse MQA variant of the attention read inside build_dsa (nullptr + *why = not supported, nothing added),
+    // and the shared tail (V un-rotation, output projection)
+    ggml_tensor * build_dsa_smqa(llm_graph_input_attn_kv * inp, ggml_tensor * q, ggml_tensor * K, ggml_tensor * V,
+            ggml_tensor * top_k, int64_t n_stream, int il, const char ** why);
+    ggml_tensor * finish_dsa_out(llm_graph_input_attn_kv * inp, ggml_tensor * out, ggml_tensor * V, int il);
+
     // shortcut latent MoE: the router and the latent projection read `routed` (the shortcut), the shared expert reads x
     ggml_tensor * build_latent_moe(ggml_tensor * x, ggml_tensor * routed, int il);
 
