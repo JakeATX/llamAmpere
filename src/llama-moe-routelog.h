@@ -99,13 +99,28 @@ struct llama_moe_routelog {
     bool                  announced = false;
     uint64_t              bound_uid = 0;     // model identity of the first accepted batch (0 = not bound yet)
     uint64_t              rejected  = 0;     // batches refused because they came from another model
+    int                   outstanding_at_failure = -1;
     uint64_t              failures  = 0;     // failed / aborted graph executions of unsuppressed decodes
     std::atomic<int>      outstanding{0};    // unsuppressed eligible decodes entered and not yet returned (a forced exit leaves this > 0)
 
+    // The process-wide logger is allocated once and NEVER destroyed (a worker may still touch it while another thread runs
+    // exit()); an atexit finalizer publishes (or refuses to) without destroying anything.
     static llama_moe_routelog & get() {
-        static llama_moe_routelog inst = [] { llama_moe_routelog r; r.init_from_env(); return r; }();
-        return inst;
+        static llama_moe_routelog * inst = [] {
+            llama_moe_routelog * r = new llama_moe_routelog();
+            r->init_from_env();
+            atexit([] { llama_moe_routelog::get().finish(); });
+            return r;
+        }();
+        return *inst;
     }
+    // number of logger locks held by THIS thread (an exit() from inside accumulation must not re-lock the same mutex)
+    static int & tl_locked() { static thread_local int n = 0; return n; }
+    struct scoped_lock {
+        std::unique_lock<std::mutex> lk;
+        explicit scoped_lock(std::mutex & m) : lk(m) { tl_locked()++; }
+        ~scoped_lock() { tl_locked()--; }
+    };
     llama_moe_routelog() = default;
     llama_moe_routelog(llama_moe_routelog && o) noexcept : layers(std::move(o.layers)), path(std::move(o.path)), calls(o.calls), every(o.every), bound_uid(o.bound_uid), rejected(o.rejected), failures(o.failures) {}
     ~llama_moe_routelog() { finish(); }
@@ -133,13 +148,14 @@ struct llama_moe_routelog {
         std::lock_guard<std::mutex> lk(mtx);
         if (path.empty()) return;
         if (model_uid != 0 && bound_uid != 0 && bound_uid != model_uid) return;
+        outstanding_at_failure = outstanding.load();   // test observable: a failure must be committed while its decode is still outstanding
         failures++;
     }
 
     // sel: i32 ids [n_used, n_tok] with strides (bytes); w: f32 weights [1, n_used, n_tok]. ids < 0 or >= n_expert skipped.
     void add(uint64_t model_uid, int il, int64_t n_expert, int64_t n_used, int64_t n_tok,
              const char * sel, size_t sel_nb0, size_t sel_nb1, const char * w, size_t w_nb1, size_t w_nb2) {
-        std::lock_guard<std::mutex> lk(mtx);
+        scoped_lock lk(mtx);
         if (bound_uid == 0) {
             bound_uid = model_uid;
         } else if (bound_uid != model_uid) {
@@ -191,7 +207,8 @@ struct llama_moe_routelog {
     // Returns the diagnostic line (also printed to stderr); empty when there was nothing to report.
     std::string finish() {
         // try_lock: finish() also runs from the static destructor of a forced exit() that may interrupt an accumulation holding mtx
-        std::unique_lock<std::mutex> lk(mtx, std::try_to_lock);
+        std::unique_lock<std::mutex> lk;
+        if (tl_locked() == 0) lk = std::unique_lock<std::mutex>(mtx, std::try_to_lock);   // never re-lock on the owning thread
         if (!lk.owns_lock()) {
             if (path.empty()) return "";
             fprintf(stderr, "[moe-routelog] FAILED: interrupted while accumulating, nothing published -> %s\n", path.c_str());
@@ -375,8 +392,10 @@ struct llama_moe_routelog_decode_scope {
         if (eligible && lg.enabled() && rc.suppressed.load() == 0) { lg.outstanding++; active = true; }
     }
     void done(int ret) {
-        if (active) { lg.outstanding--; active = false; }
+        // failure is committed BEFORE the decode stops being outstanding: a concurrent exit()-time finish() sees either
+        // "still outstanding" or "failure recorded", never "returned and clean"
         llama_moe_routelog_decode_result(rc, ret, eligible, lg);
+        if (active) { lg.outstanding--; active = false; }
     }
-    ~llama_moe_routelog_decode_scope() { if (active) { lg.outstanding--; lg.note_failure(rc.model_uid); } }
+    ~llama_moe_routelog_decode_scope() { if (active) { lg.note_failure(rc.model_uid); lg.outstanding--; } }
 };

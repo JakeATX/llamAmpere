@@ -7,6 +7,9 @@
 #include "../src/llama-moe-routelog.h"
 
 #include <cmath>
+#include <condition_variable>
+#include <mutex>
+#include <thread>
 #include <cstdio>
 #include <fstream>
 #include <sstream>
@@ -207,6 +210,40 @@ static int update6_tests() {
         m.add(1, 0, 8, 2, 1, (const char *) mi, 4, 8, (const char *) ws, 4, 8);
         CHECK(m.finish().find("ENGAGED") != std::string::npos, "masked (negative) id is intentional and still publishes");
         remove(jp);
+    }
+    // BLOCKING (round 9 #1): the failure is committed while the decode is still outstanding (no window where an exit-time
+    // finish() sees "returned and clean"); same for the exception-unwinding path
+    {
+        llama_moe_routelog_ctx rc; rc.model_uid = 1;
+        llama_moe_routelog lg; lg.path = jp;
+        { llama_moe_routelog_decode_scope sc(rc, true, lg); sc.done(2); }
+        CHECK(lg.failures == 1 && lg.outstanding_at_failure == 1 && lg.outstanding == 0, "done(): failure committed before the decode stops being outstanding");
+        llama_moe_routelog lg2; lg2.path = jp;
+        { llama_moe_routelog_decode_scope sc(rc, true, lg2); /* destroyed without done(): exception path */ }
+        CHECK(lg2.failures == 1 && lg2.outstanding_at_failure == 1 && lg2.outstanding == 0, "unwinding: failure committed before the decode stops being outstanding");
+    }
+    // BLOCKING (round 9 #2): finish() on a thread that already holds the logger lock (exit() from inside accumulation), or while
+    // another thread holds it, must neither deadlock nor publish; the process-wide logger is never destroyed
+    {
+        remove(jp); remove((std::string(jp) + ".failed").c_str());
+        { std::ofstream o(jp); o << "{\"keep\":1}\n"; }
+        llama_moe_routelog lg; lg.path = jp;
+        lg.add(1, 0, 8, 1, 1, (const char *) id1, 4, 4, (const char *) w1, 4, 4);
+        {
+            llama_moe_routelog::scoped_lock held(lg.mtx);                       // same thread holds the lock
+            CHECK(lg.finish().find("FAILED: interrupted") != std::string::npos, "finish under the owning thread's lock does not deadlock");
+        }
+        {
+            std::mutex gate; std::condition_variable cv; bool locked = false, release = false;
+            std::thread th([&] { std::unique_lock<std::mutex> l(lg.mtx); { std::lock_guard<std::mutex> g(gate); locked = true; } cv.notify_all();
+                                 std::unique_lock<std::mutex> g(gate); cv.wait(g, [&] { return release; }); });
+            { std::unique_lock<std::mutex> g(gate); cv.wait(g, [&] { return locked; }); }
+            CHECK(lg.finish().find("FAILED: interrupted") != std::string::npos, "finish while another thread holds the lock does not block");
+            { std::lock_guard<std::mutex> g(gate); release = true; } cv.notify_all(); th.join();
+        }
+        CHECK(slurp(jp) == "{\"keep\":1}\n" && slurp(std::string(jp) + ".failed").empty(), "interrupted finish publishes nothing");
+        CHECK(&llama_moe_routelog::get() == &llama_moe_routelog::get(), "process-wide logger is one heap object");
+        lg.layers.clear(); remove(jp);
     }
     // finish() contract: success, empty, invalid-only, failed export, repeated finalization
     {
