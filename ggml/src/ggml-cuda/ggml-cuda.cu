@@ -5694,31 +5694,6 @@ static void ggml_cuda_mul_mat(ggml_backend_cuda_context & ctx, const ggml_tensor
         return;
     }
     if (route == GGML_CUDA_MM_ROUTE_MMVF) {
-        // [M5-DRAFT] LLAMA_M5_BF16_ACT_ROUND=1 (default off): the 1-token vector kernel reads F32 activations while the N >= 2 tensor-core
-        // / cuBLAS routes round them to BF16 first, so a token row differs between decode and prefill / verify (KLD ~0.0016 on Nano).
-        // Round the single activation column to BF16 and back to F32 here (same round-to-nearest-even converters as the GEMM route).
-        static const bool bf16_act_round = [] {
-            const char * e = getenv("LLAMA_M5_BF16_ACT_ROUND");
-            return e != nullptr && atoi(e) != 0;
-        }();
-        if (bf16_act_round && src0->type == GGML_TYPE_BF16 && src1->type == GGML_TYPE_F32 && src1->ne[1] == 1 && src1->ne[2] == 1 &&
-                src1->ne[3] == 1 && src1->nb[0] == sizeof(float)) {
-            static std::atomic<bool> engaged{false};
-            if (!engaged.exchange(true)) {
-                GGML_LOG_WARN("%s: [M5-DRAFT] ENGAGED LLAMA_M5_BF16_ACT_ROUND=1: 1-token BF16 matmuls round their activations to BF16 like the N >= 2 GEMM route (first: %s)\n",
-                        __func__, src0->name);
-            }
-            const int64_t n = src1->ne[0];
-            ggml_cuda_pool_alloc<nv_bfloat16> act_bf(ctx.pool(), n);
-            ggml_cuda_pool_alloc<float>       act_f (ctx.pool(), n);
-            ggml_get_to_bf16_cuda(GGML_TYPE_F32)(src1->data, act_bf.get(), n, ctx.stream());
-            ggml_get_to_fp32_cuda(GGML_TYPE_BF16)(act_bf.get(), act_f.get(), n, ctx.stream());
-            ggml_tensor src1_r = *src1;
-            src1_r.data = act_f.get();
-            GGML_CUDA_PATH_FAM("mmvf-bf16act", "mul_mat", src0_, 1);
-            ggml_cuda_mul_mat_vec_f(ctx, src0, &src1_r, nullptr, dst);
-            return;
-        }
         if (ggml_cuda_small_gemv_try_mmvf(ctx, src0, src1, dst)) {
             GGML_CUDA_PATH_FAM("small-gemv-mmvf", "mul_mat", src0_, src1_->ne[1]*src1_->ne[2]*src1_->ne[3]);
             return;
