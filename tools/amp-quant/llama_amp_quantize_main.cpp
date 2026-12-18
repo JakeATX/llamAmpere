@@ -8,6 +8,7 @@
 #include "amp_m5_tiers.h"
 #include "amp_mckp_alloc.h"
 #include "amp_portability.h"
+#include "amp_encfix_c.h"
 #include "amp_tui.h"
 #include "amp_yaqa.h"
 
@@ -33,6 +34,7 @@
 #include <unordered_set>
 #include <thread>
 #include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 namespace fs = std::filesystem;
@@ -60,6 +62,7 @@ static void print_usage(const char * prog) {
            "  --experts-ai8h             Allow AI8H (8.25 bpw) as a surplus top rung on the MoE expert MCKP ladder (never downgrades experts below AI65NL to fund AI8H)\n"
            "  --no-ait3                  Disallow <4-bit rungs (AIT3_U/AIT2_U2/AIF25_V3) so all tensors bottom out at 4-bit or higher\n"
            "  --quant-unobserved         Quantize unobserved non-lookup 2D/3D weights (e.g. MTP blk.40/64) to AI65NL (FFN/experts) / Q8_0 or AI8H (non-FFN) instead of leaving BF16\n"
+           "  --mtp-experts-native       NemoChonk/M5 only: the file has NextN/MTP routed experts that the trunk-only trace/plan do not cover; keep them as native MXFP4 verbatim (default: hard error, re-convert with --no-nextn)\n"
            "  --no-quant-unobserved      Opt out of --quant-unobserved (useful to override a preset)\n"
            "  --embd-q6k                 Quantize token_embd.weight to Q6_K (alias for --embd-fmt q6_k; falls back to Q8_0/KEEP if K%%256!=0)\n"
            "  --unpair-swiglu-hi         Allow independent ffn_gate/ffn_up bit-widths when target bpw >= 4.0 (never drops either side below 4-bit)\n"
@@ -68,6 +71,9 @@ static void print_usage(const char * prog) {
            "  --no-agentic-protect       Opt out of --agentic-protect (useful to override a preset)\n"
            "  --keep-structural-full     [M5] Router, residual mixing (hc_*), decay/beta/alpha, conv and indexer tensors stay in source precision\n"
            "  --m5-plan <file>           [M5] Per-expert hot/cold plan from llama-m5-plan (NemoChonk): every layer keeps both groups\n"
+           "  --allow-unpolished         A requested KL polish that fails is a hard error (exit 3, no GGUF published); with this flag the unpolished output is published with a loud line\n"
+           "  --allow-unverified         A requested live smoke check that cannot load/evaluate the model is a hard error (exit 4); with this flag the output is published with a loud line\n"
+           "  --m5-allow-shifted-nvfp4   [M5] UNSAFE: allow NVFP4 experts that need a nonzero power-of-two shift; the runtime graph does not apply the compensating scale yet, so inference is wrong (default: hard error)\n"
            "  --m5-nvfp4-shift <m>       [M5] none|pow2 (default pow2): per-expert power-of-two scale tensor for MXFP4->NVFP4 repack\n"
            "  --m5-nvfp4-inexact <m>     [M5] refuse|flush (default refuse): what to do with an expert whose MXFP4 scales do not fit NVFP4\n"
            "  --m5-report <file.tsv>     [M5] write one row per expert matrix: tier, exactness, flushed blocks, lost energy\n"
@@ -1085,6 +1091,10 @@ int main(int argc, char ** argv) {
     bool        experts_ai8h     = false; // --experts-ai8h
     bool        allow_ait3       = true;  // --no-ait3 sets false
     bool        quant_unobserved = true; // Default ON: never waste GiBs leaving unobserved MTP weights in BF16 (disable via --no-quant-unobserved)
+    bool        allow_unpolished = false;    // --allow-unpolished [ENCFIX-C #30]
+    bool        allow_unverified = false;    // --allow-unverified [ENCFIX-C #39]
+    bool        m5_allow_shifted = false;    // --m5-allow-shifted-nvfp4 [ENCFIX-C #21]
+    bool        mtp_experts_native = false; // --mtp-experts-native [ENCFIX-C #20]
     bool        unpair_swiglu_hi = false; // --unpair-swiglu-hi
     bool        protect_agentic  = false; // --agentic-protect
     bool        keep_routers_f32 = false; // --keep-routers-f32
@@ -1158,6 +1168,7 @@ int main(int argc, char ** argv) {
     int64_t     kl_val_tokens = 4096;
     int32_t     kl_sps        = 4;
     int32_t     kl_seq_len    = 512;
+    bool        has_kl_seq_len = false;
     double      kl_deep_frac  = 0.0;
     int32_t     kl_deep_ctx   = 4608;
     double      kl_lr         = 0.0015;
@@ -1214,6 +1225,10 @@ int main(int argc, char ** argv) {
         else if (a == "--no-ait3")                                  allow_ait3       = false;
         else if (a == "--quant-unobserved")                         { quant_unobserved = true;  has_quant_unobserved = true; }
         else if (a == "--no-quant-unobserved")                      { quant_unobserved = false; has_quant_unobserved = true; }
+        else if (a == "--allow-unpolished")                         allow_unpolished = true;
+        else if (a == "--allow-unverified")                         allow_unverified = true;
+        else if (a == "--m5-allow-shifted-nvfp4")                   m5_allow_shifted = true;
+        else if (a == "--mtp-experts-native")                       mtp_experts_native = true;
         else if (a == "--embd-q6k")                                 { embd_fmt         = "q6_k"; has_embd_fmt        = true; }
         else if (a == "--unpair-swiglu-hi")                         { unpair_swiglu_hi = true;  has_unpair_swiglu_hi = true; }
         else if (a == "--no-unpair-swiglu-hi")                      { unpair_swiglu_hi = false; has_unpair_swiglu_hi = true; }
@@ -1400,7 +1415,7 @@ int main(int argc, char ** argv) {
         else if (a == "--kl-polish-tokens" && i + 1 < argc)         kl_tokens     = std::atoll(argv[++i]);
         else if (a == "--polish-val-tokens" && i + 1 < argc)        kl_val_tokens = std::atoll(argv[++i]);
         else if (a == "--polish-seqs-per-step" && i + 1 < argc)     kl_sps        = std::atoi(argv[++i]);
-        else if (a == "--polish-seq-len" && i + 1 < argc)           kl_seq_len    = std::atoi(argv[++i]);
+        else if (a == "--polish-seq-len" && i + 1 < argc)         { kl_seq_len    = std::atoi(argv[++i]); has_kl_seq_len = true; }
         else if (a == "--polish-deep-frac" && i + 1 < argc)         kl_deep_frac  = std::atof(argv[++i]);
         else if (a == "--polish-deep-ctx" && i + 1 < argc)          kl_deep_ctx   = std::atoi(argv[++i]);
         else if (a == "--kl-polish-lr" && i + 1 < argc)             kl_lr         = std::atof(argv[++i]);
@@ -1706,6 +1721,56 @@ int main(int argc, char ** argv) {
         }
         dry_run = true; // reads metadata only, writes nothing but --m5-budget-out
     }
+    { // [ENCFIX-C #26/#27] NemoChonk reverse-mode policy comes from the SOURCE ARCHITECTURE, not from --m5-plan (uniform arms and polish-only use --plan-file / no plan)
+        std::string peek_arch;
+        int64_t peek_ff = 0, peek_used = 0;
+        if (!model_path.empty()) {
+            gguf_init_params gp{}; gp.no_alloc = true; gp.ctx = nullptr;
+            if (gguf_context * g = gguf_init_from_file(model_path.c_str(), gp)) {
+                auto get_i = [&](const std::string & k) -> int64_t {
+                    const int64_t id = gguf_find_key(g, k.c_str());
+                    if (id < 0) return 0;
+                    switch (gguf_get_kv_type(g, id)) {
+                        case GGUF_TYPE_UINT32: return (int64_t) gguf_get_val_u32(g, id);
+                        case GGUF_TYPE_INT32:  return (int64_t) gguf_get_val_i32(g, id);
+                        case GGUF_TYPE_UINT64: return (int64_t) gguf_get_val_u64(g, id);
+                        default: return 0;
+                    }
+                };
+                const int64_t kid = gguf_find_key(g, "general.architecture");
+                if (kid >= 0 && gguf_get_kv_type(g, kid) == GGUF_TYPE_STRING) peek_arch = gguf_get_val_str(g, kid);
+                peek_ff   = get_i(peek_arch + ".expert_feed_forward_length");
+                peek_used = get_i(peek_arch + ".expert_used_count");
+                gguf_free(g);
+            }
+        }
+        if (peek_arch == "nemochonk") {
+#ifdef _WIN32
+            _putenv_s("AMP_YAQA_REQUIRE_MASK", "1");
+            _putenv_s("AMP_YAQA_M5_OPS", "1");
+#else
+            setenv("AMP_YAQA_REQUIRE_MASK", "1", 1);
+            setenv("AMP_YAQA_M5_OPS", "1", 1);
+#endif
+            const int32_t max_seq = (peek_ff > 0 && peek_used > 0) ? amp::amp_nemochonk_max_polish_seq(peek_ff, peek_used) : 256;
+            if (!has_kl_seq_len) {
+                kl_seq_len = (peek_ff > 0 && peek_used > 0) ? amp::amp_nemochonk_default_polish_seq(peek_ff, peek_used) : 256;
+                printf("[llama-amp-quantize] NemoChonk: --polish-seq-len defaults to %d (reverse-tape capture limit allows %d)\n", kl_seq_len, max_seq);
+            } else if (kl_seq_len > max_seq) {
+                fprintf(stderr, "ERROR: --polish-seq-len %d needs an expert activation of %lld x %lld x %d elements, above the reverse-tape capture limit (16,777,216); NemoChonk allows at most %d\n",
+                        kl_seq_len, (long long) peek_ff, (long long) peek_used, kl_seq_len, max_seq);
+                return 2;
+            }
+            printf("[llama-amp-quantize] NemoChonk reverse-mode policy ON (AMP_YAQA_REQUIRE_MASK=1, AMP_YAQA_M5_OPS=1) for every mode\n");
+        }
+    }
+    { // [ENCFIX-C #25] every output vs every input and vs each other, before anything is opened or replaced
+        const std::string clash = amp::amp_find_path_alias(
+            { { "--out", dry_run ? std::string() : out_path }, { "--dump-plan", dump_plan_path }, { "--m5-report", m5_report_path } },
+            { { "--model", model_path }, { "--ple", ple_path }, { "--plan-file", plan_file_path }, { "--cal", cal_path }, { "--calib-file", calib_file },
+              { "--probe-file", probe_file }, { "--yaqa", yaqa_path }, { "--polish-calib-file", polish_calib_file }, { "--m5-plan", m5_plan_path } });
+        if (!clash.empty()) { fprintf(stderr, "ERROR: %s\n", clash.c_str()); return 2; }
+    }
     if (model_path.empty() || (!dry_run && out_path.empty())) {
         fprintf(stderr, "ERROR: -m/--model and -o/--out (or --dry-run) are required\n");
         print_usage(argv[0]);
@@ -1805,6 +1870,14 @@ int main(int argc, char ** argv) {
                 fs::remove(tmp_pol_p, ec);
                 fprintf(stderr, "ERROR: %s (deleted broken polished output)\n", serr.c_str());
                 return 4;
+            }
+            if (st == SmokeStatus::LOAD_FAILED) {
+                if (amp::amp_step_verdict(true, false, allow_unverified) == amp::AMP_STEP_FAIL) {
+                    fs::remove(tmp_pol_p, ec);
+                    fprintf(stderr, "ERROR: %s; the requested verification did not complete, so the polished output is not published. Pass --allow-unverified to publish it unverified, or --no-verify to skip the check\n", serr.c_str());
+                    return 4;
+                }
+                fprintf(stderr, "WARNING: --allow-unverified: %s; publishing the polished output UNVERIFIED\n", serr.c_str());
             }
         }
         std::string rerr;
@@ -2257,6 +2330,44 @@ int main(int argc, char ** argv) {
         if (n.find(".ffn_gate_exps.weight") != std::string::npos || n.find(".ffn_gate_up_exps.weight") != std::string::npos) return -1;
         return 0;
     };
+    // [ENCFIX-C #20] trunk-only evidence vs a file that also holds MTP routed experts: hard error unless the named flag keeps them native.
+    std::unordered_set<std::string> m5_mtp_native;
+    if (m5_active || arch == "nemochonk") {
+        uint32_t n_nextn_g = 0;
+        const int64_t nid_g = gguf_find_key(gf_in, (arch + ".nextn_predict_layers").c_str());
+        if (nid_g >= 0) {
+            const gguf_type nt = gguf_get_kv_type(gf_in, nid_g);
+            if (nt == GGUF_TYPE_UINT32) n_nextn_g = gguf_get_val_u32(gf_in, nid_g);
+            else if (nt == GGUF_TYPE_INT32 && gguf_get_val_i32(gf_in, nid_g) > 0) n_nextn_g = (uint32_t) gguf_get_val_i32(gf_in, nid_g);
+        }
+        std::vector<std::pair<std::string, int32_t>> nm;
+        for (const auto & info : alloc_inputs) nm.emplace_back(info.name, (int32_t) info.layer_idx);
+        const std::vector<std::string> mtp_ex = amp::amp_mtp_routed_expert_tensors(nm, n_layers, n_nextn_g);
+        if (!mtp_ex.empty()) {
+            if (!mtp_experts_native) {
+                fprintf(stderr, "ERROR: %s\n", amp::amp_mtp_mismatch_message(mtp_ex, n_layers, n_nextn_g).c_str());
+                cleanup_in();
+                return 2;
+            }
+            for (const auto & n : mtp_ex) m5_mtp_native.insert(n);
+            fprintf(stderr, "[llama-amp-quantize] WARNING: --mtp-experts-native: %zu MTP routed-expert tensors are kept verbatim (native MXFP4, unobserved); the plan covers the trunk only\n", mtp_ex.size());
+        }
+        // kept verbatim in EVERY mode (also uniform --plan-file arms, and whatever --quant-unobserved says)
+        for (auto & info : alloc_inputs) {
+            if (!m5_mtp_native.count(info.name)) continue;
+            if (info.src_type != GGML_TYPE_MXFP4) {
+                fprintf(stderr, "ERROR: MTP expert tensor '%s' is %s, not MXFP4: --mtp-experts-native needs the native converter output\n", info.name.c_str(), ggml_type_name(info.src_type));
+                cleanup_in();
+                return 2;
+            }
+            info.is_linear = false;
+            info.observed  = false;
+        }
+    } else if (mtp_experts_native) {
+        fprintf(stderr, "ERROR: --mtp-experts-native only applies to the NemoChonk architecture (got '%s')\n", arch.c_str());
+        cleanup_in();
+        return 2;
+    }
     if (m5_active) {
         // [ENCFIX-B 23] the plan must have been made from THIS model and THIS calibration (M5PLAN 2 records both fingerprints, and a body checksum)
         const std::string mhex = amp::Sha256::to_hex(model_sha);
@@ -2286,6 +2397,15 @@ int main(int argc, char ** argv) {
             if (info.layer_idx < 0 || info.ne[2] < 2 || info.name.find("_exps") == std::string::npos) continue;
             const int kind = m5_expert_kind(info.name);
             if (kind == 0) continue;
+            if (m5_mtp_native.count(info.name)) {
+                if (info.src_type != GGML_TYPE_MXFP4) {
+                    fprintf(stderr, "ERROR: MTP expert tensor '%s' is %s, not MXFP4: --mtp-experts-native needs the native converter output\n", info.name.c_str(), ggml_type_name(info.src_type));
+                    cleanup_in();
+                    return 2;
+                }
+                info.is_linear = false; // kept verbatim
+                continue;
+            }
             if (kind < 0) {
                 fprintf(stderr, "ERROR: '%s': NemoChonk routed experts are squared-ReLU (up + down only); a gate matrix means this is not the expected layout\n", info.name.c_str());
                 cleanup_in();
@@ -4001,6 +4121,10 @@ int main(int argc, char ** argv) {
                 bm.m5 ? (quality_str + "|m5|" + m5_plan.tier_hot + "|" + m5_plan.tier_cold + "|" + m5_shift_str + "|" + m5_inexact_str) : quality_str,
                 enc_opts, allow_unwt,
                 bm.t_hot, bm.t_cold, bp.n_hot, bp.n_cold, bp.perm);
+            // [ENCFIX-C #35] bind the shard to THIS tensor: canonical name + content digest of its source bytes
+            std::array<uint8_t, 32> b2_src_sha{};
+            if (!amp::amp_source_tensor_sha256(fs::path(model_path), in_off, (uint64_t) raw_bytes, b2_src_sha)) return fail_write("cannot digest source tensor " + info.name);
+            const std::array<uint8_t, 32> b2_cfg_bound = amp::amp_bind_shard_identity(b2_cfg_sha, info.name, b2_src_sha);
 
             // [M5] Both groups keep source bytes (native copy / NVFP4 repack): nothing expensive to resume, so no shard is read or
             // written (a shard would copy the whole 40+ GiB of experts to disk a second time).
@@ -4008,9 +4132,9 @@ int main(int argc, char ** argv) {
             std::string m5_rows_txt;   // this tensor's report rows (also stored in the shard, replayed on resume)
             const bool m5_shard = bm.m5 && !m5_src_only;
             if (do_resume && !m5_src_only &&
-                (m5_shard ? try_load_m5_shard(b2_shard_p, bm.t_hot, bm.t_cold, K, M, E, b2_cfg_sha, encoded_hot, encoded_cold,
+                (m5_shard ? try_load_m5_shard(b2_shard_p, bm.t_hot, bm.t_cold, K, M, E, b2_cfg_bound, encoded_hot, encoded_cold,
                                               m5_scale_hot, m5_scale_cold, m5_rows_txt)
-                          : try_load_bucket_shard(b2_shard_p, bm.t_hot, bm.t_cold, K, M, E, hot_total_bytes, cold_total_bytes, b2_cfg_sha,
+                          : try_load_bucket_shard(b2_shard_p, bm.t_hot, bm.t_cold, K, M, E, hot_total_bytes, cold_total_bytes, b2_cfg_bound,
                                                   encoded_hot, encoded_cold))) {
                 if (!write_b2_payload()) {
                     return fail_write("B2 resumed GGUF write/offset mismatch on " + info.name);
@@ -4098,11 +4222,17 @@ int main(int argc, char ** argv) {
                         if (!amp::amp_m5_mxfp4_to_nvfp4(ep, K, M, m5_shift, true, edst, rr, &rerr)) {
                             return fail_write("M5 repack of '" + info.name + "' expert " + std::to_string(e) + ": " + rerr);
                         }
+                        if (!amp::amp_nvfp4_shift_allowed(rr.shift_pow2, m5_allow_shifted)) {
+                            return fail_write("M5: '" + info.name + "' expert " + std::to_string(e) + " needs an NVFP4 scale shift of 2^" + std::to_string(rr.shift_pow2) +
+                                              ", and the runtime does not apply the compensating per-expert scale yet (review #21): the output would be numerically wrong. "
+                                              "Use the native mx4 tier for this expert, or pass --m5-allow-shifted-nvfp4 to produce a file that is KNOWN to be wrong");
+                        }
+                        if (rr.shift_pow2 != 0) fprintf(stderr, "[llama-amp-quantize] WARNING: --m5-allow-shifted-nvfp4: '%s' expert %lld shifted by 2^%d; the runtime ignores the compensating scale, this file is NOT valid for inference\n", info.name.c_str(), (long long) e, rr.shift_pow2);
                         if (!rr.exact && !m5_allow_inexact) {
                             return fail_write("M5: '" + info.name + "' expert " + std::to_string(e) + " does not repack to NVFP4 exactly (" +
                                               std::to_string(rr.n_flushed) + " blocks below the scale window, " + std::to_string(rr.n_saturated) +
                                               " above, scale spread " + std::to_string(rr.spread) + " binades, lost energy " +
-                                              std::to_string(rr.energy_lost_rel) + "). Not re-encoding silently: put this expert in another tier, "
+                                              amp::amp_fmt_g9(rr.energy_lost_rel) + "). Not re-encoding silently: put this expert in another tier, "
                                               "or pass --m5-nvfp4-inexact flush to accept the loss (it stays in --m5-report)");
                         }
                         (rr.exact ? m5_rows_nv_exact : m5_rows_nv_inexact) += 1;
@@ -4111,7 +4241,7 @@ int main(int argc, char ** argv) {
                         m5_rows_txt += info.name + '\t' + std::to_string(info.layer_idx) + '\t' + std::to_string(e) + '\t' + grp + '\t' +
                                        std::to_string(slot) + '\t' + m5_tier->name + '\t' + (rr.exact ? "1" : "0") + '\t' + std::to_string(rr.shift_pow2) +
                                        '\t' + std::to_string(rr.spread) + '\t' + std::to_string(rr.n_flushed) + '\t' + std::to_string(rr.n_saturated) +
-                                       '\t' + std::to_string(rr.energy_lost_rel) + '\n';
+                                       '\t' + amp::amp_fmt_g9(rr.energy_lost_rel) + '\n';
                     }
                     continue;
                 }
@@ -4132,9 +4262,10 @@ int main(int argc, char ** argv) {
             }
 
             if (!m5_src_only &&
-                !(m5_shard ? save_m5_shard_atomic(b2_shard_p, bm.t_hot, bm.t_cold, K, M, E, b2_cfg_sha, encoded_hot, encoded_cold,
+                !(m5_shard ? save_m5_shard_atomic(b2_shard_p, bm.t_hot, bm.t_cold, K, M, E, b2_cfg_bound, encoded_hot, encoded_cold,
                                                   m5_scale_hot, m5_scale_cold, m5_rows_txt)
-                           : save_bucket_shard_atomic(b2_shard_p, bm.t_hot, bm.t_cold, K, M, E, b2_cfg_sha, encoded_hot, encoded_cold))) {
+                           : save_bucket_shard_atomic(b2_shard_p, bm.t_hot, bm.t_cold, K, M, E, b2_cfg_bound, encoded_hot, encoded_cold))) {
+                if (shard_worker_m > 0) return fail_write("shard worker could not save its shard for '" + info.name + "' (disk full?): a worker that cannot save has not done its work"); // [ENCFIX-C #36]
                 fprintf(stderr, "WARNING: failed saving B2 resume shard for '%s'\n", info.name.c_str());
             }
             if (bm.m5) {
@@ -4170,8 +4301,11 @@ int main(int argc, char ** argv) {
             use_yaqa_tensor, use_yaqa_tensor ? yaqa_reader.toc_sha256() : zero_sha,
             yaqa_damp_out, yaqa_row_blk, yaqa_keep_cal_b, moe_rare_damp_active,
             enable_fold, col_div_ptr, row_mul_ptr, quality_str, enc_opts, allow_unwt, dst_type);
+        std::array<uint8_t, 32> src_t_sha{};
+        if (!amp::amp_source_tensor_sha256(fs::path(model_path), in_off, (uint64_t) raw_bytes, src_t_sha)) return fail_write("cannot digest source tensor " + info.name);
+        const std::array<uint8_t, 32> shard_cfg_bound = amp::amp_bind_shard_identity(shard_cfg_sha, info.name, src_t_sha); // [ENCFIX-C #35]
 
-        if (do_resume && try_load_shard(shard_p, dst_type, K, M, E, expected_out_bytes, shard_cfg_sha, encoded_all)) {
+        if (do_resume && try_load_shard(shard_p, dst_type, K, M, E, expected_out_bytes, shard_cfg_bound, encoded_all)) {
             if (shard_worker_m == 0) {
                 const int64_t out_tid = gguf_find_tensor(gf_out, info.name.c_str());
                 if (out_tid < 0 || gguf_get_tensor_offset(gf_out, out_tid) != out_cursor) {
@@ -4278,7 +4412,8 @@ int main(int argc, char ** argv) {
         }
 
         // Persist config-bound integrity-checked checkpoint shard for Ctrl-C resumability!
-        if (!save_shard_atomic(shard_p, dst_type, K, M, E, shard_cfg_sha, encoded_all)) {
+        if (!save_shard_atomic(shard_p, dst_type, K, M, E, shard_cfg_bound, encoded_all)) {
+            if (shard_worker_m > 0) return fail_write("shard worker could not save its shard for '" + info.name + "' (disk full?): a worker that cannot save has not done its work"); // [ENCFIX-C #36]
             fprintf(stderr, "WARNING: failed saving resume shard for '%s'\n", info.name.c_str());
         }
 
@@ -4414,7 +4549,14 @@ int main(int argc, char ** argv) {
         kopts.progress_cb        = progress_cb;
         const amp::AmpKlPolishSummary ksum = amp::amp_run_kl_polish(kopts);
         if (!ksum.ok) {
-            fprintf(stderr, "WARNING: post-encode KL polish failed (%s); keeping unpolished quantized output\n",
+            if (amp::amp_step_verdict(true, false, allow_unpolished) == amp::AMP_STEP_FAIL) {
+                std::error_code ec_p;
+                fs::remove(tmp_out_path, ec_p);
+                fprintf(stderr, "ERROR: requested post-encode KL polish failed (%s); no GGUF published (work dir and shards kept for resume). Pass --allow-unpolished to publish the unpolished output instead\n",
+                        ksum.error_msg.c_str());
+                return 3;
+            }
+            fprintf(stderr, "WARNING: --allow-unpolished: post-encode KL polish FAILED (%s); publishing the UNPOLISHED quantized output\n",
                     ksum.error_msg.c_str());
         }
     }
@@ -4434,8 +4576,33 @@ int main(int argc, char ** argv) {
             return 4;
         }
         if (st == SmokeStatus::LOAD_FAILED) {
-            fprintf(stderr, "WARNING: %s (preserving quantized output '%s' — verify on target GPU)\n",
+            if (amp::amp_step_verdict(true, false, allow_unverified) == amp::AMP_STEP_FAIL) {
+                std::error_code ec_v;
+                fs::remove(tmp_out_path, ec_v);
+                fprintf(stderr, "ERROR: %s; the requested verification did not complete, so no GGUF is published. Pass --allow-unverified to publish it unverified, or --no-verify to skip the check\n", serr.c_str());
+                return 4;
+            }
+            fprintf(stderr, "WARNING: --allow-unverified: %s; publishing '%s' UNVERIFIED (verify on target GPU)\n",
                     serr.c_str(), out_path.c_str());
+        }
+    }
+
+    // [ENCFIX-C #38] the report is validated and published BEFORE the GGUF is renamed into place and before any resume data is deleted,
+    // so a failed report never leaves a production-looking GGUF without its audit record.
+    if (m5_active) {
+        // one row per expert matrix: 2 matrices per layer, E experts each
+        uint64_t m5_rows_expected = 0;
+        for (const auto & lp : m5_plan.layers) m5_rows_expected += 2u * (uint64_t) lp.n_expert;
+        if (m5_rows_written != m5_rows_expected) {
+            fprintf(stderr, "ERROR: [M5] report has %llu rows, expected %llu (2 matrices x experts x layers)\n",
+                    (unsigned long long) m5_rows_written, (unsigned long long) m5_rows_expected);
+            return 3;
+        }
+        if (m5_report.is_open()) {
+            m5_report.close();
+            if (!m5_report) { fprintf(stderr, "ERROR: writing --m5-report '%s' failed\n", m5_report_path.c_str()); return 3; }
+            if (!amp::atomic_replace_file(m5_report_tmp, fs::path(m5_report_path))) { fprintf(stderr, "ERROR: could not publish --m5-report '%s'\n", m5_report_path.c_str()); return 3; }
+            m5_report_tmp.clear();
         }
     }
 
@@ -4469,20 +4636,6 @@ int main(int argc, char ** argv) {
     }
 
     if (m5_active) {
-        if (m5_report.is_open()) {
-            m5_report.close();
-            if (!m5_report) { fprintf(stderr, "ERROR: writing --m5-report '%s' failed\n", m5_report_path.c_str()); return 3; }
-            if (!amp::atomic_replace_file(m5_report_tmp, fs::path(m5_report_path))) { fprintf(stderr, "ERROR: could not publish --m5-report '%s'\n", m5_report_path.c_str()); return 3; }
-            m5_report_tmp.clear();
-        }
-        // one row per expert matrix: 2 matrices per layer, E experts each
-        uint64_t m5_rows_expected = 0;
-        for (const auto & lp : m5_plan.layers) m5_rows_expected += 2u * (uint64_t) lp.n_expert;
-        if (m5_rows_written != m5_rows_expected) {
-            fprintf(stderr, "ERROR: [M5] report has %llu rows, expected %llu (2 matrices x experts x layers)\n",
-                    (unsigned long long) m5_rows_written, (unsigned long long) m5_rows_expected);
-            return 3;
-        }
         // Printed only now: the buckets were really processed.
         printf("[llama-amp-quantize] [M5] ENGAGED: %llu tensors encoded fresh, %llu resumed from shards | expert matrices this run: native-copied=%llu nvfp4-exact=%llu nvfp4-inexact=%llu ai-encoded=%llu | report rows %llu%s%s\n",
                (unsigned long long) m5_tensors_fresh, (unsigned long long) m5_tensors_resumed, (unsigned long long) m5_rows_native,

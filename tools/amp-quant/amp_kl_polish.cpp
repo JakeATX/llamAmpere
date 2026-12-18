@@ -1078,6 +1078,12 @@ AmpKlPolishSummary amp_run_kl_polish(const AmpKlPolishOptions & opts) {
             }
         }
     }
+    if (!opts.calib_text_path.empty() && calib_text.size() < 256) { // [ENCFIX-C #31] an explicitly supplied corpus is never silently replaced
+        sum.error_msg = "KL polish corpus '" + opts.calib_text_path + "' is unreadable or shorter than 256 bytes (" + std::to_string(calib_text.size()) +
+                        " bytes read); refusing to substitute the built-in corpus";
+        return sum;
+    }
+    printf("[kl-polish] corpus: %s (%zu bytes)\n", opts.calib_text_path.empty() ? "built-in default corpus (no text file supplied)" : opts.calib_text_path.c_str(), calib_text.size());
     if (calib_text.size() < 256) {
         const double depth_mul = (opts.deep_frac > 0.0) ? (1.0 + opts.deep_frac * (double) std::max<int32_t>(2, opts.deep_ctx / std::max<int32_t>(32, opts.seq_len))) : 1.0;
         const size_t need_b = (size_t) std::max<int64_t>(262144LL, (int64_t) ((double) (opts.train_tokens + opts.val_tokens) * 6.0 * depth_mul));
@@ -1400,6 +1406,14 @@ AmpKlPolishSummary amp_run_kl_polish(const AmpKlPolishOptions & opts) {
             if (wn.find("attn_norm") != std::string::npos) {
                 const int32_t bi = parse_blk_idx(wn);
                 if (bi >= 0 && ssm_layer_indices.count(bi) > 0) return true;
+            }
+            { // [ENCFIX-C #33] every projection of a recurrent (ssm_*) block, e.g. NemoChonk GDP attn_q/k/v/output
+                const int32_t bi = parse_blk_idx(wn);
+                if (bi >= 0 && ssm_layer_indices.count(bi) > 0 &&
+                    (wn.find(".attn_q.") != std::string::npos || wn.find(".attn_k.") != std::string::npos ||
+                     wn.find(".attn_v.") != std::string::npos || wn.find(".attn_output.") != std::string::npos)) {
+                    return true;
+                }
             }
         }
         return false;

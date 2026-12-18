@@ -106,3 +106,8 @@ endif()
 
 # the end-to-end M5 tests run these three executables next to test-amp-quant: build them with it
 add_dependencies(test-amp-quant llama-amp-quantize llama-m5-plan llama-m5-scan)
+
+# [ENCFIX-C] model-free encoder guard tests (header-only helpers in amp_encfix_c.h)
+add_executable(test-encfix-c test_encfix_c.cpp)
+target_link_libraries(test-encfix-c PRIVATE amp-quant-core)
+target_compile_features(test-encfix-c PRIVATE cxx_std_17)
