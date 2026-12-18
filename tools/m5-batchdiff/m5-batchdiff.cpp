@@ -11,6 +11,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <string>
+#include <algorithm>
 #include <vector>
 
 struct bd_state {
@@ -19,7 +20,15 @@ struct bd_state {
 
 static bool bd_cb(struct ggml_tensor * t, bool ask, void * ud) {
     const char * n = t->name;
-    const bool want = !strncmp(n, "l_out-", 6) || !strncmp(n, "ffn_moe_topk-", 13) ||
+    // M5BD_LAYER=L: also dump EVERY named tensor of layer L (names end in "-L"), in graph order, to find the first op that differs
+    static const char * el = getenv("M5BD_LAYER");
+    bool in_layer = false;
+    if (el) {
+        const std::string suf = std::string("-") + el;
+        const std::string nm = n;
+        in_layer = nm.size() > suf.size() && nm.compare(nm.size() - suf.size(), suf.size(), suf) == 0;
+    }
+    const bool want = in_layer || !strncmp(n, "l_out-", 6) || !strncmp(n, "ffn_moe_topk-", 13) ||
                       !strncmp(n, "ffn_moe_probs_biased-", 21) || !strncmp(n, "ffn_moe_logits-", 15);
     if (ask) {
         return want;
