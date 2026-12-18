@@ -52,6 +52,12 @@
 #include <string>
 #include <vector>
 
+#ifdef _WIN32
+#include <stdlib.h>
+static int setenv(const char * name, const char * value, int) { return _putenv_s(name, value); }
+static int unsetenv(const char * name) { return _putenv_s(name, ""); }
+#endif
+
 static int g_fail = 0;
 
 static void check(bool ok, const char * what) {
@@ -534,7 +540,21 @@ static void test_m5_ai8h_shortlist() {
     check(llama_m5_draft_shortlist_enabled(), "LLAMA_M5_DRAFT_SHORTLIST=1 switches it on");
     setenv("LLAMA_M5_DRAFT_SHORTLIST", "0", 1);
     check(!llama_m5_draft_shortlist_enabled(), "LLAMA_M5_DRAFT_SHORTLIST=0 is the kill value");
+    // the production eligibility decision (llama_draft_head_is_ai, called by llama_context::init_draft_vocab): a non-Qwen4 AI8H head
+    // is an AI slab head only with the switch on; Qwen4 and the v1 types are unchanged by it
+    check(!llama_draft_head_is_ai(false, GGML_TYPE_AI8H), "non-Qwen4 AI8H head: not eligible with the switch unset");
+    check(llama_draft_head_is_ai(true,  GGML_TYPE_AI8H), "Qwen4 AI8H head: eligible with the switch unset");
+    check(llama_draft_head_is_ai(false, GGML_TYPE_AI65NL), "AI65NL head: eligible with the switch unset");
+    setenv("LLAMA_M5_DRAFT_SHORTLIST", "0", 1);
+    check(!llama_draft_head_is_ai(false, GGML_TYPE_AI8H), "non-Qwen4 AI8H head: not eligible with the switch at 0");
+    setenv("LLAMA_M5_DRAFT_SHORTLIST", "1", 1);
+    check(llama_draft_head_is_ai(false, GGML_TYPE_AI8H), "non-Qwen4 AI8H head: eligible with the switch at 1");
+    check(!llama_draft_head_is_ai(false, GGML_TYPE_Q6_K), "a plain head is not an AI slab head");
     unsetenv("LLAMA_M5_DRAFT_SHORTLIST");
+    // the default compact types must fit the head width (init_draft_vocab validates them and falls back to the full head)
+    check(llama_draft_compact_type_ok(GGML_TYPE_Q6_K, 3072), "Q6_K fits K 3072");
+    check(!llama_draft_compact_type_ok(GGML_TYPE_Q6_K, 3200), "Q6_K does not fit K 3200 (AI8H takes any multiple of 128)");
+    check(llama_draft_compact_type_ok(GGML_TYPE_Q4_0, 3200), "Q4_0 fits K 3200");
 
     const int64_t K = 3072, N = 512;
     check(llama_is_ai_local_slab_type(GGML_TYPE_AI8H), "AI8H is a local slab type");

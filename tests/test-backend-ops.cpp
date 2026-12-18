@@ -31741,14 +31741,15 @@ struct test_m5_res : public test_case {
     const bool    full_mix;
     const int     nan_mode;
     const int     which;   // 0: fused and unfused in one graph (correctness); 1: only the fused op; 2: only the unfused chain (perf, and big)
-    const int     big;     // 1: stream 0 of the last token is 1e18 everywhere (finite; the squares overflow FP32; only with which = 1)
+    const int     big;     // 1: stream 0 of the last token is 1e18 everywhere (finite; the squares overflow FP32; only with which = 1);
+                           // 2: the -use_fast_math case: stream 0 = 3e38 everywhere, streams 1 and 2 zero, read weights 0.5/0.25/0.25, gamma 1
 
     ggml_tensor * t_fused   = nullptr;
     ggml_tensor * t_unfused = nullptr;
 
     std::string op_desc(ggml_tensor *) override { return "M5_RES"; }
     std::string vars() override {
-        return VARS_TO_STR8(E, T, has_up, n_read, layout, upd_view, full_mix, nan_mode) + (which ? ",which=" + std::to_string(which) : "") + (big ? ",big=1" : "");
+        return VARS_TO_STR8(E, T, has_up, n_read, layout, upd_view, full_mix, nan_mode) + (which ? ",which=" + std::to_string(which) : "") + (big ? ",big=" + std::to_string(big) : "");
     }
     bool run_whole_graph() override { return which == 0; }
     bool deterministic(ggml_backend_t) override { return true; }
@@ -31797,6 +31798,12 @@ struct test_m5_res : public test_case {
                 ggml_backend_tensor_set(t, m, 0, sizeof(m));
             } else if (name == "ws") {
                 init_tensor_uniform(t, 0.0f, 2.0f);
+            } else if (name == "rd0" && big == 2) {
+                const float r[3] = { 0.5f, 0.25f, 0.25f };
+                ggml_backend_tensor_set(t, r, 0, sizeof(r));
+            } else if (name == "g0" && big == 2) {
+                const std::vector<float> ones((size_t) ggml_nelements(t), 1.0f);
+                ggml_backend_tensor_set(t, ones.data(), 0, ones.size() * sizeof(float));
             } else if (name == "rd0" || name == "rd1") {
                 init_tensor_uniform(t, 0.05f, 0.95f);
             } else if (name == "g0" || name == "g1") {
@@ -31806,6 +31813,13 @@ struct test_m5_res : public test_case {
                 if (name == "S_base" && nan_mode == 1) {
                     const float v = NAN;
                     ggml_backend_tensor_set(t, &v, s_index(E / 3, 1, T / 2) * sizeof(float), sizeof(float));
+                } else if (name == "S_base" && big == 2) {
+                    const float z = 0.0f, v = 3e38f;
+                    for (int64_t c = 0; c < E; ++c) {
+                        ggml_backend_tensor_set(t, &v, s_index(c, 0, T - 1) * sizeof(float), sizeof(float));
+                        ggml_backend_tensor_set(t, &z, s_index(c, 1, T - 1) * sizeof(float), sizeof(float));
+                        ggml_backend_tensor_set(t, &z, s_index(c, 2, T - 1) * sizeof(float), sizeof(float));
+                    }
                 } else if (name == "S_base" && big == 1) {
                     const float v = 1e18f;
                     for (int64_t c = 0; c < E; ++c) {
@@ -45989,6 +46003,10 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     test_cases.emplace_back(new test_m5_res(3072, 1, false, 1, 0, false, false, 0, 1, 1));
     test_cases.emplace_back(new test_m5_res(3072, 3, true, 2, 0, false, false, 0, 1, 1));
     test_cases.emplace_back(new test_m5_res(3072, 70, true, 2, 0, false, false, 0, 1, 1));
+    // the reviewed -use_fast_math case (the reciprocal of the max is subnormal): stream 0 = 3e38, weights 0.5/0.25/0.25, one read, no update
+    test_cases.emplace_back(new test_m5_res(3072, 1, false, 1, 0, false, false, 0, 1, 2));
+    test_cases.emplace_back(new test_m5_res(3072, 4, false, 1, 0, false, false, 0, 1, 2));
+    test_cases.emplace_back(new test_m5_res(3072, 3, false, 2, 1, false, false, 0, 1, 2));
 
     // [M5-RES] AI8H verify group (off unless GGML_CUDA_M5_AI8H_VGROUP=1; the bit-identity and CPU checks run either way): Nano linear-attention
     // q / k / v / gate (K 3072: 3072, 9216, 4608, 1536), sparse-attention q / k / v (4096, 256, 256), widths 2..8

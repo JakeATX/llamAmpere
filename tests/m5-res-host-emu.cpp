@@ -12,6 +12,7 @@ int main() { std::puts("m5-res-host-emu: skipped (POSIX threads required)"); ret
 #else
 #include <cstdint>
 #include <cmath>
+#include <cfloat>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -29,10 +30,14 @@ static float __shfl_xor_sync(unsigned, float v, int off, int = 32) {
     g_x[tid] = v; pthread_barrier_wait(&g_wbar[wp]);
     float r = g_x[wp * 32 + (lane ^ off)]; pthread_barrier_wait(&g_wbar[wp]); return r;
 }
-static float __fmul_rn(float a, float b) { volatile float r = a * b; return r; }
-static float __fadd_rn(float a, float b) { volatile float r = a + b; return r; }
-static float __fmaf_rn(float a, float b, float c) { return std::fmaf(a, b, c); }
-static float m5_emu_rsqrtf(float x) { return 1.0f / sqrtf(x); }
+// -use_fast_math (ggml-cuda/CMakeLists.txt) flushes subnormal operands and results to zero: emulate it, so a scale that is subnormal fails here too
+static float m5_ftz(float x) { return std::fabs(x) < FLT_MIN ? std::copysign(0.0f, x) : x; }
+static float __fmul_rn(float a, float b) { volatile float r = m5_ftz(m5_ftz(a) * m5_ftz(b)); return r; }
+static float __fadd_rn(float a, float b) { volatile float r = m5_ftz(m5_ftz(a) + m5_ftz(b)); return r; }
+static float __fmaf_rn(float a, float b, float c) { return m5_ftz(std::fmaf(m5_ftz(a), m5_ftz(b), m5_ftz(c))); }
+static int   __float_as_int(float x) { int r; std::memcpy(&r, &x, 4); return r; }
+static float __int_as_float(int x) { float r; std::memcpy(&r, &x, 4); return r; }
+static float m5_emu_rsqrtf(float x) { return m5_ftz(1.0f / sqrtf(m5_ftz(x))); }
 #define rsqrtf m5_emu_rsqrtf
 #define __global__
 #define __forceinline__ inline
@@ -62,7 +67,8 @@ static void launch(const float * S, const float * U, const float * mix, const fl
 }
 
 // big: 1 = stream 0 of the last token is 1e18 (the sum of squares overflows FP32, the rms is finite) and read 1 stays normal; 2 = all
-// three streams 3e18; 3 = stream 0 is 3e38 (finite, near FLT_MAX)
+// three streams 3e18; 3 = stream 0 is 3e38 (finite, near FLT_MAX); 4 = the reviewed case: stream 0 = 3e38 everywhere, the other
+// streams zero, read weights 0.5 / 0.25 / 0.25 (1/1.5e38 is subnormal)
 struct Case { int E; int64_t T; bool has_up; int n_read; bool pr_layout; bool full_mix; int nt; int fma; int nan_mode; int big = 0; };
 
 static int run(const Case & c, std::mt19937 & rng) {
@@ -79,6 +85,7 @@ static int run(const Case & c, std::mt19937 & rng) {
     std::vector<float> g0(E), g1(E); for (auto & x : g0) x = dg(rng); for (auto & x : g1) x = dg(rng);
     if (c.big == 1 || c.big == 3) { for (int col = 0; col < E; ++col) Sl[idx(T - 1, 0, col)] = c.big == 3 ? 3e38f : 1e18f; }
     if (c.big == 2) { for (int s = 0; s < 3; ++s) for (int col = 0; col < E; ++col) Sl[idx(T - 1, s, col)] = 3e18f; }
+    if (c.big == 4) { for (int col = 0; col < E; ++col) { Sl[idx(T - 1, 0, col)] = 3e38f; Sl[idx(T - 1, 1, col)] = 0.0f; Sl[idx(T - 1, 2, col)] = 0.0f; } rd0[0] = 0.5f; rd0[1] = rd0[2] = 0.25f; }
     if (c.big == 1) { rd1[0] = 0.0f; rd1[1] = 0.4f; rd1[2] = 0.6f; }
     if (c.nan_mode == 1) Sl[idx(T - 1, 1, E / 2)] = NAN;                       // NaN in the last token only
     if (c.nan_mode == 2) { Sl[idx(0, 2, 3)] = INFINITY; mix[1 * 3 + 2] = 0.0f; mix[0 * 3 + 2] = 0.0f; } // inf x zero coefficient = NaN, as unfused
@@ -166,6 +173,9 @@ int main() {
     fails += run({ 3072, 70, true, 2, true,  false, 256, 0, 0, 2 }, rng);
     fails += run({ 3072, 2, true,  1, false, false, 1024, 0, 0, 3 }, rng);   // 3e38, near FLT_MAX
     fails += run({ 5000, 2, true,  2, false, false, 1024, 0, 0, 2 }, rng);
+    fails += run({ 3072, 1, false, 1, false, false, 1024, 0, 0, 4 }, rng);   // the reviewed -use_fast_math case
+    fails += run({ 3072, 3, false, 1, true,  false, 256, 0, 0, 4 }, rng);
+    fails += run({ 3072, 2, false, 2, false, false, 1024, 0, 0, 4 }, rng);   // second read normal
     printf("m5-res-host-emu: %s (%d failing cases)\n", fails ? "FAIL" : "OK", fails);
     return fails ? 1 : 0;
 }

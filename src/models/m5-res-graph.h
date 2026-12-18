@@ -38,10 +38,16 @@ struct llama_m5_read {
     ggml_tensor * norm;    // [n_embd] f32
 };
 
-// true if every tensor the fused op needs is F32 and present (callers fall back to the plain graph otherwise)
-static inline bool llama_m5_res_tensors_ok(const ggml_tensor * mix, const ggml_tensor * wscale, const llama_m5_read & r) {
-    const bool wr = mix == nullptr || (mix->type == GGML_TYPE_F32 && wscale != nullptr && wscale->type == GGML_TYPE_F32);
-    return wr && r.weights != nullptr && r.norm != nullptr && r.weights->type == GGML_TYPE_F32 && r.norm->type == GGML_TYPE_F32;
+// true if every tensor the fused op needs is present, F32 and of the documented shape (callers fall back to the plain graph otherwise):
+// mix ne {3,3}, write scale ne {3} (a [1,3] view is not accepted: pass the stored 1-D tensor), read weights ne {3}, norm ne {n_embd},
+// n_embd <= GGML_M5_RES_MAX_EMBD
+static inline bool llama_m5_res_tensors_ok(const ggml_tensor * mix, const ggml_tensor * wscale, const llama_m5_read & r, int64_t n_embd) {
+    auto shape = [](const ggml_tensor * t, int64_t n0, int64_t n1) {
+        return t != nullptr && t->type == GGML_TYPE_F32 && t->ne[0] == n0 && t->ne[1] == n1 && t->ne[2] == 1 && t->ne[3] == 1 &&
+               ggml_is_contiguous(t);
+    };
+    const bool wr = mix == nullptr || (shape(mix, 3, 3) && shape(wscale, 3, 1));
+    return n_embd >= 1 && n_embd <= GGML_M5_RES_MAX_EMBD && wr && shape(r.weights, 3, 1) && shape(r.norm, n_embd, 1);
 }
 
 struct llama_m5_res_fused {

@@ -4178,8 +4178,7 @@ void llama_context::init_draft_vocab(const char * path, int32_t n_hot, size_t * 
         const int force = env != nullptr && env[0] != '\0' ? atoi(env) : -1;
         is_exl3 = ggml_exl3_bits(head->type) != 0;
         const bool is_exl3_nt = ggml_type_is_exl3_nt(head->type);
-        is_ai   = head_model->arch == LLM_ARCH_QWEN4EXP ? llama_is_ai_slab_type(head->type) :
-                  (llama_is_ai_v1_slab_type(head->type) || (head->type == GGML_TYPE_AI8H && llama_m5_draft_shortlist_enabled())); // [M5-RES] AI8H heads of other archs, opt-in
+        is_ai   = llama_draft_head_is_ai(head_model->arch == LLM_ARCH_QWEN4EXP, head->type); // [M5-RES] AI8H of other archs: opt-in
         // Keep Inkling 2 Mini on v1 slab behavior; allow Qwen4 on v1/v2/AI8H slabs
         const bool full_head = llama_draft_vocab_full_head(head);
         // fork (Q4ARCH-G4): LLAMA_DRAFT_HEAD_Q4=1 builds a Q4_0 compact head when it shrinks plain or AI+ rows
@@ -4220,7 +4219,12 @@ void llama_context::init_draft_vocab(const char * path, int32_t n_hot, size_t * 
                                 "q5_K, q4_K, q4_0, iq4_xs, iq4_nl for rows of %lld", te, (long long) head->ne[0]));
                 }
             }
-            if (is_exl3 && (model.exl3_side_of(head) == nullptr || model.exl3_had128 == nullptr ||
+            if (compact_type != GGML_TYPE_COUNT && !llama_draft_compact_type_ok(compact_type, head->ne[0])) {
+                // the default type (Q6_K from an AI+ head, IQ4_XS from EXL3, Q4_0) may not fit the row width (Q6_K needs a multiple of 256)
+                LLAMA_LOG_WARN("%s: compact draft head type %s does not fit rows of %lld (head %s %s), no compact draft head, the draft scores the full head\n",
+                        __func__, ggml_type_name(compact_type), (long long) head->ne[0], ggml_get_name(head), ggml_type_name(head->type));
+                compact_type = GGML_TYPE_COUNT;
+            } else if (is_exl3 && (model.exl3_side_of(head) == nullptr || model.exl3_had128 == nullptr ||
                         head->ne[0] % 128 != 0 || head->ne[1] % 128 != 0)) {
                 LLAMA_LOG_WARN("%s: EXL3 head %s has no .suh/.svh or no exl3_had128, no compact draft head\n",
                         __func__, ggml_get_name(head));

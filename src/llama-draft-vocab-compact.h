@@ -64,6 +64,14 @@ inline bool llama_is_ai_slab_type(ggml_type t) {
            t == GGML_TYPE_AIF25_V3 || t == GGML_TYPE_AIF25_V3_128;
 }
 
+
+// The compact-draft-head eligibility of an output head type, shared by llama_context::init_draft_vocab and its test: Qwen4 takes every AI slab
+// type (v1, v2, AI8H); other architectures the v1 types, plus AI8H with LLAMA_M5_DRAFT_SHORTLIST=1.
+inline bool llama_draft_head_is_ai(bool arch_is_qwen4, ggml_type t) {
+    return arch_is_qwen4 ? llama_is_ai_slab_type(t) :
+           (llama_is_ai_v1_slab_type(t) || (t == GGML_TYPE_AI8H && llama_m5_draft_shortlist_enabled()));
+}
+
 // Self-contained 16-row slab formats: slab g lives entirely at byte offset g * llama_ai_slab_nbytes(t, K)
 // with no tensor-global side tables (excludes AIT*, which stores column scales across leading chunks).
 inline bool llama_is_ai_local_slab_type(ggml_type t) {

@@ -152,16 +152,19 @@ static __global__ void __launch_bounds__(NT) m5_res_kernel(
 
     m5_res_block2<NW, false>(ss0, ss1, s_red, s_tot);
 
-    // The fast path is the plain sum of squares. It overflows only when some |v| is above about 1e17 (a square or the sum
-    // exceeds FLT_MAX while the true rms is finite): then, block-uniformly, both reads are redone on values scaled by
-    // 1/max|v| (sum of squares of at most E numbers <= 1), which cannot overflow. s_tot is shared, so the branch is uniform.
-    const bool ovf = isinf(s_tot[0]) || (n_read > 1 && isinf(s_tot[1]));
-    float sc0 = 1.0f, sc1 = 1.0f; // multiplier applied to v before the norm scale (1 on the fast path)
-    float rs0, rs1;               // the norm scale
-    if (!ovf) {
-        rs0 = rsqrtf(s_tot[0] / (float) E + eps);
-        rs1 = rsqrtf(s_tot[1] / (float) E + eps);
-    } else {
+    // The fast path is the plain sum of squares. A read whose sum overflows (some |v| above about 1e17: a square or the sum
+    // exceeds FLT_MAX while the true rms is finite) is redone, block-uniformly, on t = v * 2^-k with k chosen so that
+    // max|t| is in [2^-30, 2^-29): squares and their sum stay normal, no reciprocal of a large number is formed (it would be
+    // subnormal, and -use_fast_math flushes subnormals to zero), and only powers of two multiply v, so t is exact. The scale
+    // is then rsqrt(mean(t^2)); eps * 2^-2k is below 2^-170, far under mean(t^2) >= 2^-73, and is dropped.
+    // The other read keeps the fast path. s_tot is shared, so every branch below is block-uniform.
+    const float rf0 = rsqrtf(s_tot[0] / (float) E + eps);
+    const float rf1 = rsqrtf(s_tot[1] / (float) E + eps);
+    const bool ov0 = isinf(s_tot[0]);
+    const bool ov1 = n_read > 1 && isinf(s_tot[1]);
+    float rs0 = rf0, rs1 = rf1;
+    float p0a = 1.0f, p0b = 1.0f, p1a = 1.0f, p1b = 1.0f; // t = (v * p_a) * p_b, powers of two (1 on the fast path)
+    if (ov0 || ov1) {
         float m0 = 0.0f, m1 = 0.0f;
 #pragma unroll
         for (int k = 0; k < K; ++k) {
@@ -169,22 +172,24 @@ static __global__ void __launch_bounds__(NT) m5_res_kernel(
             m1 = fmaxf(m1, fabsf(v1[k]));
         }
         m5_res_block2<NW, true>(m0, m1, s_red, s_tot);
-        const float mx0 = s_tot[0], mx1 = s_tot[1];
-        // an infinite input is not an overflow of finite data: keep the unfused result (scale 0)
-        sc0 = (mx0 > 0.0f && !isinf(mx0)) ? 1.0f / mx0 : 1.0f;
-        sc1 = (mx1 > 0.0f && !isinf(mx1)) ? 1.0f / mx1 : 1.0f;
+        // an infinite input is not an overflow of finite data: keep the unfused result (scale 0), unscaled
+        const bool s0 = ov0 && !isinf(s_tot[0]) && s_tot[0] > 0.0f;
+        const bool s1 = ov1 && !isinf(s_tot[1]) && s_tot[1] > 0.0f;
+        const int  k0 = s0 ? ((__float_as_int(s_tot[0]) >> 23) & 0xff) - 127 + 30 : 0;   // 2^k0 * max|t| ~ max|v|
+        const int  k1 = s1 ? ((__float_as_int(s_tot[1]) >> 23) & 0xff) - 127 + 30 : 0;
+        p0a = __int_as_float((127 - k0 / 2) << 23); p0b = __int_as_float((127 - (k0 - k0 / 2)) << 23);   // 2^-k0 in two normal halves
+        p1a = __int_as_float((127 - k1 / 2) << 23); p1b = __int_as_float((127 - (k1 - k1 / 2)) << 23);
         float q0 = 0.0f, q1 = 0.0f;
 #pragma unroll
         for (int k = 0; k < K; ++k) {
-            const float t0 = __fmul_rn(v0[k], sc0);
-            const float t1 = __fmul_rn(v1[k], sc1);
+            const float t0 = __fmul_rn(__fmul_rn(v0[k], p0a), p0b);
+            const float t1 = __fmul_rn(__fmul_rn(v1[k], p1a), p1b);
             q0 = __fadd_rn(q0, __fmul_rn(t0, t0));
             q1 = __fadd_rn(q1, __fmul_rn(t1, t1));
         }
         m5_res_block2<NW, false>(q0, q1, s_red, s_tot);
-        // mean(v^2) + eps = (mean(t^2) + eps*sc^2) / sc^2 with t = v*sc: apply rsqrt(mean(t^2) + eps*sc^2) to t
-        rs0 = isinf(mx0) ? 0.0f : rsqrtf(s_tot[0] / (float) E + eps * sc0 * sc0);
-        rs1 = isinf(mx1) ? 0.0f : rsqrtf(s_tot[1] / (float) E + eps * sc1 * sc1);
+        rs0 = s0 ? rsqrtf(s_tot[0] / (float) E) : rf0;
+        rs1 = s1 ? rsqrtf(s_tot[1] / (float) E) : rf1;
     }
 
     float * o0 = out + (int64_t) (has_up ? 3 : 0) * E;
@@ -193,9 +198,9 @@ static __global__ void __launch_bounds__(NT) m5_res_kernel(
     for (int k = 0; k < K; ++k) {
         const int c = tid + k * NT;
         if (c < E) {
-            o0[c] = __fmul_rn(__fmul_rn(rs0, __fmul_rn(v0[k], sc0)), g0[c]);
+            o0[c] = __fmul_rn(__fmul_rn(rs0, __fmul_rn(__fmul_rn(v0[k], p0a), p0b)), g0[c]);
             if (n_read > 1) {
-                o1[c] = __fmul_rn(__fmul_rn(rs1, __fmul_rn(v1[k], sc1)), g1[c]);
+                o1[c] = __fmul_rn(__fmul_rn(rs1, __fmul_rn(__fmul_rn(v1[k], p1a), p1b)), g1[c]);
             }
         }
     }
@@ -204,6 +209,7 @@ static __global__ void __launch_bounds__(NT) m5_res_kernel(
 #ifndef M5_RES_HOST_EMU
 
 static std::atomic<uint64_t> g_m5_res_launches[GGML_CUDA_MAX_DEVICES];
+static std::atomic<int>      g_m5_res_told[GGML_CUDA_MAX_DEVICES];   // one ENGAGED line per device, shared by every block-shape specialization
 
 uint64_t ggml_cuda_m5_res_launch_count(int device) {
     return device >= 0 && device < GGML_CUDA_MAX_DEVICES ? g_m5_res_launches[device].load(std::memory_order_relaxed) : 0;
@@ -257,8 +263,7 @@ static void m5_res_launch(ggml_backend_cuda_context & ctx, const ggml_tensor * d
     const int dev = ctx.device;
     if (dev >= 0 && dev < GGML_CUDA_MAX_DEVICES) {
         const uint64_t prev = g_m5_res_launches[dev].fetch_add(1, std::memory_order_relaxed);
-        static std::atomic<int> g_told[GGML_CUDA_MAX_DEVICES];
-        if (has_up && g_told[dev].exchange(1, std::memory_order_relaxed) == 0) {
+        if (has_up && g_m5_res_told[dev].exchange(1, std::memory_order_relaxed) == 0) {
             cudaStreamCaptureStatus st = cudaStreamCaptureStatusNone;
             const bool capturing = cudaStreamIsCapturing(ctx.stream(), &st) == cudaSuccess && st != cudaStreamCaptureStatusNone;
             fprintf(stderr, "[M5-RES] ENGAGED fused residual write+read on CUDA device %d: %s "
