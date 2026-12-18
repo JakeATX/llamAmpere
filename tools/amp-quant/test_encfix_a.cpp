@@ -679,11 +679,9 @@ static void test_cal_e2e_gate_mass() {
         { std::ofstream o(f_long, std::ios::binary); std::string t; for (int i = 0; t.size() < 33500; ++i) t += "alpha doc line " + std::to_string(i * 7919 % 10007) + " tokens vary\n"; o << t; }
         amp::AmpCalOptions co;
         co.model_path = f_moe.string(); co.out_path = (work / "long.ampcal").string(); co.calib_text_path = f_long.string();
-        co.n_tokens = 32768; co.chunk_size = 512; co.deep_frac = 0.10; co.deep_ctx_len = 512; co.run_probe = false; co.cpu_only = true;
-        co.cal_all_outputs = true;   // [ENC-INT] the tiny test model crops its last FFN to output rows; without this the routed-coverage guard (item 5) fires first and the repeat check is never reached
+        co.n_tokens = 32768; co.chunk_size = 512; co.cal_all_outputs = true; co.deep_frac = 0.10; co.deep_ctx_len = 512; co.run_probe = false; co.cpu_only = true;
         const auto lr = amp::amp_run_calibration(co);
-        if (lr.ok) fprintf(stderr, "  cross-pass: unexpectedly ok (repeated=%llu)\n", (unsigned long long) lr.repeated_tokens);
-        if (!lr.ok && lr.error_msg.find("repeats") == std::string::npos) fprintf(stderr, "  cross-pass: refused for another reason: %s\n", lr.error_msg.c_str());
+        fprintf(stderr, "  cross-pass: ok=%d repeated=%llu error=%s\n", (int) lr.ok, (unsigned long long) lr.repeated_tokens, lr.error_msg.c_str());
         CHECK(!lr.ok && lr.error_msg.find("repeats") != std::string::npos, "one document read by both the short and the deep pass is counted as repeated and refused in strict mode");
     }
     const auto bad = run(work / "bad.ampcal", 5, 9);
