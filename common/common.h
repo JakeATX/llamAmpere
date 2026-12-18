@@ -721,6 +721,12 @@ struct common_moe_cache_params {
     common_moe_cache_mode mode = COMMON_MOE_CACHE_MODE_AUTO;
     size_t budget_mib          = 0;
     bool mode_explicit         = false;
+    bool user_off              = false; // the user's own --moe-cache off / 0: wins over every cache size set at the same or a lower layer (config < env < CLI); the fit's internal "off" does not set it
+    int  parse_layer           = 0;     // arg parser phase while handlers run: 0 config.ini, 1 environment, 2 command line
+    int  off_layer             = -1;    // layer of the --moe-cache off that set user_off
+    int  size_layer            = -1;    // highest layer that gave the MAIN cache a size (--moe-cache-mib / -dev-mib / -slots)
+    int  draft_layer           = -1;    // highest layer that gave the DRAFT model's cache a size (--moe-cache-draft-mib); tracked apart from size_layer
+    bool user_off_draft        = false; // user_off as it applies to the draft model's cache (copied into the draft params by common_base_params_to_speculative)
     bool fit_selected          = false;
     uint32_t auto_reserve_mib  = 0;
     int32_t skip_tail          = 0; // --moe-skip-tail: 0 off, 1..9 lossy route-rank cutoff for missed experts
@@ -735,6 +741,8 @@ struct common_moe_cache_params {
 #define COMMON_CACHE_RAM_AUTO (-2)
 
 struct common_params {
+    bool feature_status_server        = false; // set by llama-server: the features block describes the prompt cache
+    bool feature_status_force_visible = false; // set by llama-cli (default log level): show the features block anyway
     std::string card_preset;
     std::string card_drafter = "auto"; // fork (INKSMALL2): *ink presets: auto (8/10/12ink off, 24ink on), on, off
     std::string card_preset_flags;
@@ -802,6 +810,8 @@ struct common_params {
     enum llama_load_mode  load_mode  = LLAMA_LOAD_MODE_AUTO; // how to load the model
 
     enum llama_lazy_mode lazy_mode = LLAMA_LAZY_MODE_AUTO; // on-demand reading of tensors marked by the arch
+    std::string repack_cache; // retain prepared host safetensors only when explicitly requested
+    std::string moe_mirror_dir; // optional second-NVMe mirror directory for cold-expert direct-I/O striping
 
 
     common_cpu_params cpuparams;
@@ -853,6 +863,11 @@ struct common_params {
     int32_t verbosity                  = 3;  // LOG_LEVEL_INFO
     int32_t control_vector_layer_start = -1; // layer range for control vector
     int32_t control_vector_layer_end   = -1; // layer range for control vector
+    enum llama_cvec_mode control_vector_mode = LLAMA_CVEC_MODE_ADD;
+    std::string decensor_spec;                  // "", "auto", "pull[:family]", "hf:repo:file", or "<path.gguf>"
+    std::string decensor_dir;                   // optional cache directory override for --decensor
+    std::string decensor_repo;                  // optional HF repo (owner/repo) for --decensor pull
+    float       decensor_strength      = 1.0f;  // linear projection strength for --decensor
     bool    offline                    = false;
 
     int32_t ppl_stride      = 0;     // stride for perplexity calculations. If left at 0, the pre-existing approach will be used.
@@ -999,6 +1014,7 @@ struct common_params {
     // server params
     int32_t loop_guard_reps     = 100; // 0 disables repetition stopping
     int32_t loop_guard_span     = 400; // stop long stretches with at least four repeats
+    std::string loop_effort_map;       // --loop-effort-map: optional reasoning_effort -> loop pass count map (e.g. default=1,low=1,medium=2,high=3)
     int32_t port                = 8080;          // server listens on this network port
     bool    reuse_port          = false;         // allow multiple sockets to bind to the same port
     int32_t timeout_read        = 3600;          // http read timeout in seconds
@@ -1476,6 +1492,10 @@ void common_sjkvarn_tail_default_apply(common_params & params);
 
 struct llama_model_params   common_model_params_to_llama  (      common_params & params);
 struct llama_context_params common_context_params_to_llama(const common_params & params);
+
+// MoE cache size after the user's explicit "--moe-cache off" (that was not overridden by a higher-layer size) is applied: SIZE_MAX (= off, no auto-size) when
+// user_off is set, else params.moe_cache_size unchanged. Used by every entry that builds a context or a drafter context.
+size_t common_moe_cache_effective_size(const common_params & params);
 // n_batch the context will get: raised to n_rs_seq + 2 when a drafter keeps recurrent-state snapshots.
 // Size output rows (n_outputs_max) from this, not from params.n_batch, or -b 1 caps verify at one row.
 int32_t common_context_n_batch(const common_params & params);
@@ -1759,8 +1779,10 @@ float common_embd_similarity_cos(const float * embd1, const float * embd2, int n
 
 struct common_control_vector_data {
     int n_embd;
+    int n_dir = 1;
+    float scale = 1.0f;
 
-    // stores data for layers [1, n_layer] where n_layer = data.size() / n_embd
+    // stores data for layers [1, n_layer] where n_layer = data.size() / (n_embd * n_dir)
     std::vector<float> data;
 };
 
@@ -1770,10 +1792,15 @@ struct common_control_vector_load_info {
     std::string fname;
 };
 
-// Load control vectors, scale each by strength, and add them together.
+// Load control vectors. In ADD mode, scales each by strength and adds them together.
+// In PROJECT / PROJECT_POS mode, accepts 1D [n_embd] or 2D [n_embd, k] direction bases
+// and concatenates multiple files as basis columns per layer (scaled linearly by scale).
 // Direction layer indices must be in [1, n_layer].
-// On error, returns {-1, empty}
-common_control_vector_data common_control_vector_load(const std::vector<common_control_vector_load_info> & load_infos, int32_t n_layer);
+// On error, returns {-1, ...}
+common_control_vector_data common_control_vector_load(
+        const std::vector<common_control_vector_load_info> & load_infos,
+        int32_t n_layer,
+        enum llama_cvec_mode mode = LLAMA_CVEC_MODE_ADD);
 
 //
 // Split utils
@@ -1791,7 +1818,9 @@ const char * const LLM_KV_SPLIT_TENSORS_COUNT = "split.tensors.count";
 // FFN offload utils
 //
 
-const char * const LLM_FFN_EXPS_REGEX = "\\.ffn_(up|down|gate|gate_up)_(ch|)exps\\.";
+// Keep _exps_hot. unmatched so always-resident GPU hot banks ([MOE-BANK] and [B2] hot buckets) stay on GPU
+// while monolithic _exps. and [B2] _exps_cold. tensors offload to CPU / [MOE-CACHE].
+const char * const LLM_FFN_EXPS_REGEX = "\\.ffn_(up|down|gate|gate_up)_(ch|)exps(_cold)?\\.";
 
 const char * const LLM_FFN_DENSE_REGEX = "\\.ffn_(up|down|gate)\\.";
 

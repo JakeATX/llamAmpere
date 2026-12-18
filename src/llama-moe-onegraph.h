@@ -37,11 +37,13 @@ struct llama_moe_og {
     static bool is_explicit();
 
     // nullptr-safe factory: returns nullptr (and logs why) if the device cannot run it
-    // pins: the host expert ranges the GPU copies from (page-locked read-only and mapped here)
+    // pins: the host expert ranges the GPU copies from (page-locked read-only and mapped here unless pre_pinned=true)
     // pf_k > 0 enables non-blocking async layer-ahead expert prefetch into bank tail slots
+    // pre_pinned: caller already registered the host ranges portably and owns their lifetime past ~llama_moe_og()
     static llama_moe_og * create(ggml_backend_t main, ggml_backend_buffer_type_t buft, int32_t n_expert, int32_t n_rows,
                                  const std::vector<std::pair<void *, size_t>> & pins, serve_fn serve, snapshot_fn snapshot,
-                                 int mode_val = llama_moe_og::mode(), int32_t pf_k = 0, int32_t pf_budget = 0);
+                                 int mode_val = llama_moe_og::mode(), int32_t pf_k = 0, int32_t pf_budget = 0,
+                                 bool pre_pinned = false);
     ~llama_moe_og();
 
     int active_mode() const { return mode_val; }

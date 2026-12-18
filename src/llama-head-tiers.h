@@ -87,7 +87,7 @@ static inline bool llama_head_tiers_gather_rows(const ggml_type * types, const i
     std::vector<uint8_t> raw;
     std::vector<float>   f((size_t) K);
     for (int t = 0; t < n_tiers; ++t) {
-        if (types[t] != ct && (ggml_get_type_traits(types[t])->to_float == nullptr)) {
+        if (types[t] != ct && (ggml_type_is_exl3_nt(types[t]) || ggml_get_type_traits(types[t])->to_float == nullptr)) {
             return false;
         }
     }

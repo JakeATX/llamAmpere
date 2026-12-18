@@ -43,6 +43,7 @@
 #include <tuple>
 #include "ait-mm.cuh"
 #include "ait-pf-do.cuh"
+#include "ait-fuse.cuh"
 #include "ai4.cuh"
 #include "convert.cuh"
 #include "ggml.h"
@@ -1119,8 +1120,6 @@ static void ait_fast_nt(ggml_backend_cuda_context & ctx, const uint8_t * W, cons
             return;
         }
     }
-    ggml_cuda_pool_alloc<int8_t> xq(ctx.pool(id), (size_t) NT * K);
-    ggml_cuda_pool_alloc<float>  sa(ctx.pool(id), (size_t) NT * S);
     const dim3 grid(nsm), block(32 * warps);
     const bool full          = plan.full;
     const char * w           = (const char *) W;
@@ -1156,6 +1155,20 @@ static void ait_fast_nt(ggml_backend_cuda_context & ctx, const uint8_t * W, cons
     float * partial = ordered && !cta ? scratch.get() : nullptr;
     unsigned int * tcnt = fuse ? (unsigned int *) (partial + slots * NT * (size_t) M) : nullptr;
     float * actq_zero = fuse ? (float *) tcnt : ordered && !cta ? nullptr : Y;
+    const bool can_pre = !use_v && !ait_kernel_exp && !neighbor4 && occ == 0 && code == 0 && full;
+    const int8_t * pre_xq = nullptr;
+    const float  * pre_sa = nullptr;
+    const bool pre_hit = can_pre && ggml_cuda_ait_fuse_lookup(ctx, X, W, actq_zero, NT, M, K, k, &pre_xq, &pre_sa);
+    ggml_cuda_pool_alloc<int8_t> xq(ctx.pool(id));
+    ggml_cuda_pool_alloc<float>  sa(ctx.pool(id));
+    const int8_t * xq_p = pre_xq;
+    const float  * sa_p = pre_sa;
+    if (!pre_hit) {
+        xq.alloc((size_t) NT * K);
+        sa.alloc((size_t) NT * S);
+        xq_p = xq.get();
+        sa_p = sa.get();
+    }
     auto finish = [&]() {
         if (ordered && !fuse && !cta) {
             CUDA_CHECK(cudaGetLastError());
@@ -1180,7 +1193,9 @@ static void ait_fast_nt(ggml_backend_cuda_context & ctx, const uint8_t * W, cons
             return;
         }
     }
-    k_ait_actq<NT><<<NT * S, 64, 0, stream>>>(X, W, xq.get(), sa.get(), actq_zero, M, K, k);
+    if (!pre_hit) {
+        k_ait_actq<NT><<<NT * S, 64, 0, stream>>>(X, W, xq.get(), sa.get(), actq_zero, M, K, k);
+    }
     if constexpr (NT == 7 || NT == 8) {
         const bool v8_eligible = (k == 3 || k == 4) && code == 0 && full && ordered &&
             !fuse && !use_v && occ == 0 && !ait_kernel_exp && !neighbor4 && warps == 12;
@@ -1188,13 +1203,13 @@ static void ait_fast_nt(ggml_backend_cuda_context & ctx, const uint8_t * W, cons
         if (v8_eligible && ggml_cuda_ait_v8_enabled()) {
             const int kern_iters = ggml_cuda_ait_v8_kern_abba_iters(stream);
             if (kern_iters > 0) {
-                ait_v8_stock_args sargs = { grid, block, cta_smem, stream, w, xq.get(), sa.get(), Y, M, K, k, partial, tcnt, v8_det };
-                if (ggml_cuda_ait_v8_kern_abba(ctx, w, xq.get(), sa.get(), Y, M, K, k, NT, partial, v8_det, kern_iters, ait_v8_launch_stock<NT>, &sargs)) {
+                ait_v8_stock_args sargs = { grid, block, cta_smem, stream, w, xq_p, sa_p, Y, M, K, k, partial, tcnt, v8_det };
+                if (ggml_cuda_ait_v8_kern_abba(ctx, w, xq_p, sa_p, Y, M, K, k, NT, partial, v8_det, kern_iters, ait_v8_launch_stock<NT>, &sargs)) {
                     finish();
                     return;
                 }
             }
-            if (ggml_cuda_ait_v8_try(ctx, w, xq.get(), sa.get(), Y, M, K, k, NT, partial, v8_det)) {
+            if (ggml_cuda_ait_v8_try(ctx, w, xq_p, sa_p, Y, M, K, k, NT, partial, v8_det)) {
                 finish();
                 return;
             }
@@ -1337,13 +1352,13 @@ static void ait_fast_nt(ggml_backend_cuda_context & ctx, const uint8_t * W, cons
         }
     } else if (full) {
         switch (k) {
-            case 2:  k_ait_mmv<2, NT, true><<<grid, block, cta_smem, stream>>>(w, xq.get(), sa.get(), Y, M, K, nullptr, 0, partial, tcnt, cta ? cta_mode : 0); break;
-            case 3:  k_ait_mmv<3, NT, true><<<grid, block, cta_smem, stream>>>(w, xq.get(), sa.get(), Y, M, K, nullptr, 0, partial, tcnt, cta ? cta_mode : 0); break;
+            case 2:  k_ait_mmv<2, NT, true><<<grid, block, cta_smem, stream>>>(w, xq_p, sa_p, Y, M, K, nullptr, 0, partial, tcnt, cta ? cta_mode : 0); break;
+            case 3:  k_ait_mmv<3, NT, true><<<grid, block, cta_smem, stream>>>(w, xq_p, sa_p, Y, M, K, nullptr, 0, partial, tcnt, cta ? cta_mode : 0); break;
             default:
                 if (neighbor4 && code == 0 && warps <= 12 && occ == 0) {
-                    k_ait_mmv<4, NT, true, 0, 0, 4, false, false, false, true><<<grid, block, cta_smem, stream>>>(w, xq.get(), sa.get(), Y, M, K, nullptr, 0, partial, tcnt, cta ? cta_mode : 0);
+                    k_ait_mmv<4, NT, true, 0, 0, 4, false, false, false, true><<<grid, block, cta_smem, stream>>>(w, xq_p, sa_p, Y, M, K, nullptr, 0, partial, tcnt, cta ? cta_mode : 0);
                 } else {
-                    k_ait_mmv<4, NT, true><<<grid, block, cta_smem, stream>>>(w, xq.get(), sa.get(), Y, M, K, nullptr, 0, partial, tcnt, cta ? cta_mode : 0);
+                    k_ait_mmv<4, NT, true><<<grid, block, cta_smem, stream>>>(w, xq_p, sa_p, Y, M, K, nullptr, 0, partial, tcnt, cta ? cta_mode : 0);
                 }
                 break;
         }
@@ -2026,18 +2041,32 @@ static bool ait_mmq(ggml_backend_cuda_context & ctx, const uint8_t * W, const fl
     }
     const int id = ggml_cuda_get_device(), S = K / 512;
     cudaStream_t stream = ctx.stream();
-    ggml_cuda_pool_alloc<int8_t> xq(ctx.pool(id), (size_t) T * K);
-    ggml_cuda_pool_alloc<float>  sa(ctx.pool(id), (size_t) T * S);
     const char * w = (const char *) W;
     // FEWPORT port 2 (GGML_CUDA_AIT_CG=1): 9..24 tokens on the column-group register kernel instead of the mid-T tile below
     const int cg_det = ait_cg_plan(T, M, K, code);
-    if (cg_det > 0) {
-        k_ait_actq_t<true><<<(unsigned) (T * S), 64, 0, stream>>>(X, W, xq.get(), sa.get(), K, k, (int) T, Y, M);
-    } else {
-        k_ait_actq_t<false><<<(unsigned) (T * S), 64, 0, stream>>>(X, W, xq.get(), sa.get(), K, k, (int) T);
+    static const int midt = ait_env_int("GGML_CUDA_AIT_MIDT_SPLIT", 1);
+    const bool use_midt_early = midt > 0 && code == 0 && T >= 9 && T <= 24;
+    const int8_t * pre_xq = nullptr;
+    const float  * pre_sa = nullptr;
+    const bool pre_hit = (cg_det >= 0 || use_midt_early) && T >= 1 && T <= 24 &&
+        ggml_cuda_ait_fuse_lookup(ctx, X, W, cg_det > 0 ? Y : nullptr, (int) T, M, K, k, &pre_xq, &pre_sa);
+    ggml_cuda_pool_alloc<int8_t> xq(ctx.pool(id));
+    ggml_cuda_pool_alloc<float>  sa(ctx.pool(id));
+    const int8_t * xq_p = pre_xq;
+    const float  * sa_p = pre_sa;
+    if (!pre_hit) {
+        xq.alloc((size_t) T * K);
+        sa.alloc((size_t) T * S);
+        xq_p = xq.get();
+        sa_p = sa.get();
+        if (cg_det > 0) {
+            k_ait_actq_t<true><<<(unsigned) (T * S), 64, 0, stream>>>(X, W, xq.get(), sa.get(), K, k, (int) T, Y, M);
+        } else {
+            k_ait_actq_t<false><<<(unsigned) (T * S), 64, 0, stream>>>(X, W, xq.get(), sa.get(), K, k, (int) T);
+        }
     }
     if (cg_det >= 0) {
-        ait_cg_run(ctx, w, xq.get(), sa.get(), Y, (int) T, M, K, k, cg_det);
+        ait_cg_run(ctx, w, xq_p, sa_p, Y, (int) T, M, K, k, cg_det);
         return true;
     }
     // GGML_CUDA_AIT_MIDT_SPLIT (default 1 = on; 0 = off): 9..64 tokens (9..32 with GGML_CUDA_AIT_MIDT_MAX_T=32) of AIT2/3/4 run on a
@@ -2045,7 +2074,6 @@ static bool ait_mmq(ggml_backend_cuda_context & ctx, const uint8_t * W, const fl
     // split over CTAs when the row tiles alone leave SMs idle (ffn_down: 20 CTAs on 82 SMs). 1 = splits from the SM count,
     // n >= 2 = n splits; both are clamped to [1, min(8, S/2)]. Differs from off by float summation order only when splits > 1;
     // repeats are bitwise equal.
-    static const int midt = ait_env_int("GGML_CUDA_AIT_MIDT_SPLIT", 1);
     // GGML_CUDA_AIT_MIDT_MAX_T (default 64, MIDT64, Jake 2026-11-14; 32 or 0 = kill switch, the old 9..32 range): upper row
     // count of the mid-T path. 33..64 rows take a token tile of 8 * ceil(T / 8) (NB 5..8, smem <= 64 KB like the 64-token
     // tile) with the same split rule, instead of the unsplit 64-token tile. 9..32 rows are unchanged (same NB, same
@@ -2066,27 +2094,27 @@ static bool ait_mmq(ggml_backend_cuda_context & ctx, const uint8_t * W, const fl
         sp = std::max(1, std::min(sp, std::min(8, S / 2)));
         const int nb = T <= 16 ? 2 : (int) ((T + 7) / 8), t = (int) T;
         switch (k * 16 + nb) {
-            case 2 * 16 + 2: ait_mmq_launch_midt<2, 2>(ctx, w, xq.get(), sa.get(), Y, M, K, t, sp, stream); break;
-            case 2 * 16 + 3: ait_mmq_launch_midt<2, 3>(ctx, w, xq.get(), sa.get(), Y, M, K, t, sp, stream); break;
-            case 2 * 16 + 4: ait_mmq_launch_midt<2, 4>(ctx, w, xq.get(), sa.get(), Y, M, K, t, sp, stream); break;
-            case 2 * 16 + 5: ait_mmq_launch_midt<2, 5>(ctx, w, xq.get(), sa.get(), Y, M, K, t, sp, stream); break;
-            case 2 * 16 + 6: ait_mmq_launch_midt<2, 6>(ctx, w, xq.get(), sa.get(), Y, M, K, t, sp, stream); break;
-            case 2 * 16 + 7: ait_mmq_launch_midt<2, 7>(ctx, w, xq.get(), sa.get(), Y, M, K, t, sp, stream); break;
-            case 2 * 16 + 8: ait_mmq_launch_midt<2, 8>(ctx, w, xq.get(), sa.get(), Y, M, K, t, sp, stream); break;
-            case 3 * 16 + 2: ait_mmq_launch_midt<3, 2>(ctx, w, xq.get(), sa.get(), Y, M, K, t, sp, stream); break;
-            case 3 * 16 + 3: ait_mmq_launch_midt<3, 3>(ctx, w, xq.get(), sa.get(), Y, M, K, t, sp, stream); break;
-            case 3 * 16 + 4: ait_mmq_launch_midt<3, 4>(ctx, w, xq.get(), sa.get(), Y, M, K, t, sp, stream); break;
-            case 3 * 16 + 5: ait_mmq_launch_midt<3, 5>(ctx, w, xq.get(), sa.get(), Y, M, K, t, sp, stream); break;
-            case 3 * 16 + 6: ait_mmq_launch_midt<3, 6>(ctx, w, xq.get(), sa.get(), Y, M, K, t, sp, stream); break;
-            case 3 * 16 + 7: ait_mmq_launch_midt<3, 7>(ctx, w, xq.get(), sa.get(), Y, M, K, t, sp, stream); break;
-            case 3 * 16 + 8: ait_mmq_launch_midt<3, 8>(ctx, w, xq.get(), sa.get(), Y, M, K, t, sp, stream); break;
-            case 4 * 16 + 2: ait_mmq_launch_midt<4, 2>(ctx, w, xq.get(), sa.get(), Y, M, K, t, sp, stream); break;
-            case 4 * 16 + 3: ait_mmq_launch_midt<4, 3>(ctx, w, xq.get(), sa.get(), Y, M, K, t, sp, stream); break;
-            case 4 * 16 + 4: ait_mmq_launch_midt<4, 4>(ctx, w, xq.get(), sa.get(), Y, M, K, t, sp, stream); break;
-            case 4 * 16 + 5: ait_mmq_launch_midt<4, 5>(ctx, w, xq.get(), sa.get(), Y, M, K, t, sp, stream); break;
-            case 4 * 16 + 6: ait_mmq_launch_midt<4, 6>(ctx, w, xq.get(), sa.get(), Y, M, K, t, sp, stream); break;
-            case 4 * 16 + 7: ait_mmq_launch_midt<4, 7>(ctx, w, xq.get(), sa.get(), Y, M, K, t, sp, stream); break;
-            default:         ait_mmq_launch_midt<4, 8>(ctx, w, xq.get(), sa.get(), Y, M, K, t, sp, stream); break;
+            case 2 * 16 + 2: ait_mmq_launch_midt<2, 2>(ctx, w, xq_p, sa_p, Y, M, K, t, sp, stream); break;
+            case 2 * 16 + 3: ait_mmq_launch_midt<2, 3>(ctx, w, xq_p, sa_p, Y, M, K, t, sp, stream); break;
+            case 2 * 16 + 4: ait_mmq_launch_midt<2, 4>(ctx, w, xq_p, sa_p, Y, M, K, t, sp, stream); break;
+            case 2 * 16 + 5: ait_mmq_launch_midt<2, 5>(ctx, w, xq_p, sa_p, Y, M, K, t, sp, stream); break;
+            case 2 * 16 + 6: ait_mmq_launch_midt<2, 6>(ctx, w, xq_p, sa_p, Y, M, K, t, sp, stream); break;
+            case 2 * 16 + 7: ait_mmq_launch_midt<2, 7>(ctx, w, xq_p, sa_p, Y, M, K, t, sp, stream); break;
+            case 2 * 16 + 8: ait_mmq_launch_midt<2, 8>(ctx, w, xq_p, sa_p, Y, M, K, t, sp, stream); break;
+            case 3 * 16 + 2: ait_mmq_launch_midt<3, 2>(ctx, w, xq_p, sa_p, Y, M, K, t, sp, stream); break;
+            case 3 * 16 + 3: ait_mmq_launch_midt<3, 3>(ctx, w, xq_p, sa_p, Y, M, K, t, sp, stream); break;
+            case 3 * 16 + 4: ait_mmq_launch_midt<3, 4>(ctx, w, xq_p, sa_p, Y, M, K, t, sp, stream); break;
+            case 3 * 16 + 5: ait_mmq_launch_midt<3, 5>(ctx, w, xq_p, sa_p, Y, M, K, t, sp, stream); break;
+            case 3 * 16 + 6: ait_mmq_launch_midt<3, 6>(ctx, w, xq_p, sa_p, Y, M, K, t, sp, stream); break;
+            case 3 * 16 + 7: ait_mmq_launch_midt<3, 7>(ctx, w, xq_p, sa_p, Y, M, K, t, sp, stream); break;
+            case 3 * 16 + 8: ait_mmq_launch_midt<3, 8>(ctx, w, xq_p, sa_p, Y, M, K, t, sp, stream); break;
+            case 4 * 16 + 2: ait_mmq_launch_midt<4, 2>(ctx, w, xq_p, sa_p, Y, M, K, t, sp, stream); break;
+            case 4 * 16 + 3: ait_mmq_launch_midt<4, 3>(ctx, w, xq_p, sa_p, Y, M, K, t, sp, stream); break;
+            case 4 * 16 + 4: ait_mmq_launch_midt<4, 4>(ctx, w, xq_p, sa_p, Y, M, K, t, sp, stream); break;
+            case 4 * 16 + 5: ait_mmq_launch_midt<4, 5>(ctx, w, xq_p, sa_p, Y, M, K, t, sp, stream); break;
+            case 4 * 16 + 6: ait_mmq_launch_midt<4, 6>(ctx, w, xq_p, sa_p, Y, M, K, t, sp, stream); break;
+            case 4 * 16 + 7: ait_mmq_launch_midt<4, 7>(ctx, w, xq_p, sa_p, Y, M, K, t, sp, stream); break;
+            default:         ait_mmq_launch_midt<4, 8>(ctx, w, xq_p, sa_p, Y, M, K, t, sp, stream); break;
         }
         CUDA_CHECK(cudaGetLastError());
         return true;
@@ -2248,12 +2276,15 @@ void ggml_cuda_mul_mat_ait(ggml_backend_cuda_context & ctx, const ggml_tensor * 
     static const bool ref   = ait_env_int("GGML_CUDA_AIT_REF", 0) != 0;
     if (const int f16 = ref ? 0 : ait_f16slab_mode(T)) {   // [U3-FP16] opt-in fp16 tensor-core slabs for prompt batches
         ait_f16slab(ctx, src0, (const float *) src1->data, (float *) dst->data, M, T, K, k, code, f16, !exact);
+        GGML_CUDA_PATH_FAM("ait-f16slab", "mul_mat", src0, T);
         return;
     }
     if (!exact && !ref && ait_fast(ctx, (const uint8_t *) src0->data, (const float *) src1->data, (float *) dst->data, T, (int) M, (int) K, k, code)) {
+        GGML_CUDA_PATH_FAM("ait-fast", "mul_mat", src0, T);
         return;
     }
     if (!exact && !ref && ait_mmq(ctx, (const uint8_t *) src0->data, (const float *) src1->data, (float *) dst->data, T, (int) M, (int) K, k, code)) {
+        GGML_CUDA_PATH_FAM("ait-mmq", "mul_mat", src0, T);
         return;
     }
     ggml_cuda_path_log(exact ? "ait-ref-exact" : "ait-ref", src0, T);   // KLM-TYPECOV (GGML_CUDA_PATH_LOG=1): reconstruct + cuBLAS Sgemm

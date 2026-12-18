@@ -382,6 +382,12 @@ extern "C" {
         // Optional donor for identical output/embedding tensors; storage remains alive with the borrower.
         const struct llama_model * tensor_borrow_from;
 
+        // Optional directory for retaining prepared host safetensors across launches (Linux only).
+        const char * repack_cache;
+
+        // Optional directory holding a mirror copy of model shard files for dual-NVMe cold-expert striping.
+        const char * moe_mirror_dir;
+
         // Keep the booleans together to avoid misalignment during copy-by-value.
         bool vocab_only;      // only load the vocabulary, no weights
         bool check_tensors;   // validate model tensor data
@@ -647,12 +653,16 @@ extern "C" {
                                    void * set_tensor_data_ud, // userdata for function
               struct llama_model_params   params);
 
-    // Load a model from a file
+    // Load a model from a file (GGUF or native safetensors model directory)
     // If the file is split into multiple parts, the file name must follow this pattern: <name>-%05d-of-%05d.gguf
     // If the split file name does not follow this pattern, use llama_model_load_from_splits
     LLAMA_API struct llama_model * llama_model_load_from_file(
                              const char * path_model,
               struct llama_model_params   params);
+
+    // Load only GGUF metadata (supports both GGUF files and native safetensors directories)
+    LLAMA_API struct gguf_context * llama_model_load_metadata(
+                             const char * path);
 
     // Load a model from an open FILE pointer
     // The GGUF is read from the current position, so it can be embedded in a larger file
@@ -772,6 +782,11 @@ extern "C" {
     LLAMA_API int32_t llama_model_n_embd_nextn (const struct llama_model * model);
     LLAMA_API int32_t llama_model_n_layer      (const struct llama_model * model);
     LLAMA_API int32_t llama_model_n_layer_nextn(const struct llama_model * model);
+
+    // Dynamic loop-adapter pass count bounds for this model (1 when no scalable loop adapter is loaded)
+    LLAMA_API int32_t llama_model_loop_passes_min    (const struct llama_model * model);
+    LLAMA_API int32_t llama_model_loop_passes_default(const struct llama_model * model);
+    LLAMA_API int32_t llama_model_loop_passes_max    (const struct llama_model * model);
     // fork (SJKVG4): the model was loaded for an SJ-KVaRN cache (sj_kvarn), and whether its -sm tensor attention is
     // head-split (false = replicated or not tensor-split); a drafter that reads its cache in place must match the layout
     LLAMA_API bool    llama_model_sj_kvarn_planned(const struct llama_model * model);
@@ -942,6 +957,13 @@ extern "C" {
             size_t n_adapters,
             float * scales);
 
+    // Control vector application mode.
+    enum llama_cvec_mode {
+        LLAMA_CVEC_MODE_ADD         = 0, // additive: x <- x + v
+        LLAMA_CVEC_MODE_PROJECT     = 1, // orthogonal projection: x <- x - scale * sum_j (x . d_j) d_j
+        LLAMA_CVEC_MODE_PROJECT_POS = 2, // positive half-space projection: x <- x - scale * sum_j max(0, x . d_j) d_j
+    };
+
     // Apply a loaded control vector to a llama_context, or if data is NULL, clear
     // the currently loaded vector.
     // n_embd should be the size of a single layer's control, and data should point
@@ -955,6 +977,29 @@ extern "C" {
                          int32_t   n_embd,
                          int32_t   il_start,
                          int32_t   il_end);
+
+    // Extended control vector setter supporting orthogonal projection modes and
+    // multi-direction bases (n_dir >= 1).
+    // data stores per-layer blocks of (n_embd * n_dir) floats starting at layer 1,
+    // laid out as n_dir contiguous direction vectors of length n_embd per layer.
+    // In projection modes, non-zero directions per layer are Gram-Schmidt orthonormalized
+    // automatically and scaled linearly by scale.
+    LLAMA_API int32_t llama_set_adapter_cvec_ex(
+            struct llama_context * ctx,
+                     const float * data,
+                          size_t   len,
+                         int32_t   n_embd,
+                         int32_t   n_dir,
+                         int32_t   il_start,
+                         int32_t   il_end,
+            enum llama_cvec_mode   mode,
+                           float   scale);
+
+    // Dynamically set or clear the graph evaluation callback on an existing context.
+    LLAMA_API void llama_set_eval_callback(
+            struct llama_context * ctx,
+            ggml_backend_sched_eval_callback cb_eval,
+            void * user_data);
 
     //
     // Memory
@@ -1506,6 +1551,12 @@ extern "C" {
 
     // Returns whether the context is currently using causal attention
     LLAMA_API bool llama_get_causal_attn(const struct llama_context * ctx);
+
+    // Override the active loop-adapter pass count for subsequent decodes on this context.
+    // Values <= 0 reset to the model default; values outside [min, max] are clamped.
+    // Returns the effective pass count now active on the context.
+    LLAMA_API int32_t llama_set_loop_passes(struct llama_context * ctx, int32_t n_passes);
+    LLAMA_API int32_t llama_get_loop_passes(const struct llama_context * ctx);
 
     // Set abort callback
     LLAMA_API void llama_set_abort_callback(struct llama_context * ctx, ggml_abort_callback abort_callback, void * abort_callback_data);

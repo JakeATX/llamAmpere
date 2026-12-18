@@ -1473,6 +1473,36 @@ static void test_fit_ram(const std::string & root) {
     CHECK(!pc);
 }
 
+static void test_loop_passes_disk(const std::string & root) {
+    const std::string dir = root + "/loop-passes";
+    server_prompt_disk_tier t = make_tier(dir, "k", 0);
+    entry_data e2 = make_entry(1, 20, 512);
+    entry_data e4 = make_entry(1, 20, 512);
+    e4.main[0] ^= 0xff;
+    // Different loop pass counts on identical token prefixes must neither dedupe nor supersede each other.
+    CHECK(t.write(e2.tokens, e2.main, e2.drft, e2.ckpts, e2.spec, {}, SIZE_MAX, nullptr, 2));
+    CHECK(t.write(e4.tokens, e4.main, e4.drft, e4.ckpts, e4.spec, {}, SIZE_MAX, nullptr, 4));
+    CHECK(t.entries.size() == 2);
+
+    // Reopen directory to exercise header scanning and verify loop_passes survives restart + checksum.
+    server_prompt_disk_tier t2 = make_tier(dir, "k", 0);
+    CHECK(t2.entries.size() == 2);
+    int n_p2 = 0, n_p4 = 0;
+    for (auto it = t2.entries.begin(); it != t2.entries.end(); ++it) {
+        server_prompt_disk_record rec;
+        CHECK(t2.read(it, rec, SIZE_MAX));
+        CHECK(rec.loop_passes == it->loop_passes);
+        if (rec.loop_passes == 2) {
+            CHECK(rec.main == e2.main);
+            n_p2++;
+        } else if (rec.loop_passes == 4) {
+            CHECK(rec.main == e4.main);
+            n_p4++;
+        }
+    }
+    CHECK(n_p2 == 1 && n_p4 == 1);
+}
+
 int main() {
     // Windows ggml_time_us() divides by the timer frequency set here; the server gets it from backend init.
     ggml_time_init();
@@ -1495,6 +1525,7 @@ int main() {
     test_ram_ckpt_keep();
     test_mtmd_text_only_spills(root);
     test_lora_scales(root);
+    test_loop_passes_disk(root);
     test_owned_spec_state(root);
     test_fit_ram(root);
     test_disk_lookup_ram(root);

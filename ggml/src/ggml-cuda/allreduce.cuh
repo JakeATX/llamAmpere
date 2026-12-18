@@ -51,6 +51,7 @@ GGML_BACKEND_API bool ggml_cuda_ar_pipeline_is_l2pf(const ggml_cuda_ar_pipeline 
 GGML_BACKEND_API bool ggml_cuda_ar_pipeline_is_fuse_norm(const ggml_cuda_ar_pipeline * pipeline);
 GGML_BACKEND_API bool ggml_cuda_ar_pipeline_is_fuse_add(const ggml_cuda_ar_pipeline * pipeline);
 GGML_BACKEND_API bool ggml_cuda_ar_pipeline_is_p2p_sized(const ggml_cuda_ar_pipeline * pipeline);
+GGML_BACKEND_API size_t ggml_cuda_ar_pipeline_p2p_min_bytes(const ggml_cuda_ar_pipeline * pipeline);
 GGML_BACKEND_API bool ggml_cuda_ar_pipeline_is_tag3(const ggml_cuda_ar_pipeline * pipeline);
 GGML_BACKEND_API size_t ggml_cuda_ar_pipeline_buf_bytes(const ggml_cuda_ar_pipeline * pipeline);
 GGML_BACKEND_API size_t ggml_cuda_ar_pipeline_copy_threshold(const ggml_cuda_ar_pipeline * pipeline);

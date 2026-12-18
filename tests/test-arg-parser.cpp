@@ -615,12 +615,50 @@ static void test(void) {
                                  COMMON_SPECULATIVE_TYPE_DRAFT_MTP_ADAPTIVE) == overrides.speculative.types.end());
             }
         }
-        for (const auto & name : {"16dense", "12dense", "10dense", "8dense"}) {
+        // 8-10 GB small-card presets still require -np 1
+        for (const auto & name : {"10dense", "8dense", "10qwen4", "8qwen4", "12ink", "10ink", "8ink"}) {
             for (int slots : {2, 3, 4, -1}) {
                 common_params invalid;
                 assert(!parse_card({"-np", std::to_string(slots), "--preset", name}, invalid));
                 assert(invalid.card_preset.empty());
             }
+        }
+        // 12-16 GB dense/qwen4 presets default to -np 1, support explicit -np 2..4 and --slot-ctx, and reject > 4 / -1
+        for (const std::string name : {"12dense", "16dense", "12qwen4", "16qwen4"}) {
+            assert(common_card_preset_supports_multiuser(name));
+            for (int bad_slots : {5, -1}) {
+                common_params invalid;
+                assert(!parse_card({"-np", std::to_string(bad_slots), "--preset", name}, invalid));
+                assert(invalid.card_preset.empty());
+            }
+            for (int slots : {2, 3, 4}) {
+                common_params multi;
+                assert(parse_card({"-np", std::to_string(slots), "--preset", name}, multi));
+                assert(multi.card_preset == name);
+                assert(multi.n_parallel == slots);
+                assert(multi.kv_unified);
+                assert(multi.gdn_replay);
+                assert(multi.card_preset_fit_target);
+                assert(multi.fit_params_target.front() == size_t(1024) * 1024 * 1024);
+                if (name == "12dense" || name == "16dense") {
+                    assert(multi.speculative.draft.attn_window == 2048);
+                }
+                // Headless keeps 500 MiB margin
+                common_params multi_hl;
+                assert(parse_card({"-np", std::to_string(slots), "--preset", name + "-headless"}, multi_hl));
+                assert(multi_hl.card_preset == name && multi_hl.card_preset_headless);
+                assert(multi_hl.n_parallel == slots && multi_hl.kv_unified && multi_hl.gdn_replay);
+                assert(multi_hl.fit_params_target.front() == size_t(500) * 1024 * 1024);
+            }
+            // --slot-ctx without explicit -np infers slot count and enables kv-unified + gdn-replay
+            common_params slot_mu;
+            assert(parse_card({"--preset", name, "--slot-ctx", "65536,65536"}, slot_mu));
+            assert(slot_mu.card_preset == name && slot_mu.n_parallel == 2 && slot_mu.kv_unified && slot_mu.gdn_replay);
+            assert(slot_mu.slot_ctx.size() == 2 && slot_mu.slot_ctx[0] == 65536 && slot_mu.slot_ctx[1] == 65536);
+            // Explicit --no-kv-unified and --no-gdn-replay still win
+            common_params explicit_off;
+            assert(parse_card({"--preset", name, "-np", "2", "--no-kv-unified"}, explicit_off));
+            assert(explicit_off.n_parallel == 2 && !explicit_off.kv_unified);
         }
         for (int slots : {2, 3, 4}) {
             common_params multi;
@@ -672,6 +710,10 @@ static void test(void) {
                 assert(p12.speculative.draft.attn_window == 2048 && p12.draft_window_ladder.empty());
                 const common_params p16 = window({"--preset", "16dense"});
                 assert(p16.speculative.draft.attn_window == 2048 && p16.draft_window_ladder.empty());
+                const common_params pq12_1 = window({"--preset", "12qwen4"});
+                assert(pq12_1.speculative.draft.attn_window == 0 && pq12_1.draft_window_ladder.empty()); // resolved in common.cpp to 16384 for qwen4exp
+                const common_params pq16_2 = window({"--preset", "16qwen4", "-np", "2"});
+                assert(pq16_2.speculative.draft.attn_window == 0 && pq16_2.draft_window_ladder.empty());
             }
             // a slot ctx above the cap gives the per-slot budget window (still larger than the old 4096: ladder kept); one slot on a
             // SJ-KVaRN trunk keeps full attention (the SJ-KVaRN draft cache takes no window)
@@ -1144,6 +1186,155 @@ static void test(void) {
             args_budget = {"binary_name", "--moe-skip-budget", value};
             common_params invalid;
             assert(!common_params_parse(args_budget.size(), list_str_to_char(args_budget).data(), invalid, LLAMA_EXAMPLE_SERVER));
+        }
+    }
+
+    {
+        // MOECACHE-OFF-IGNORED: an explicit --moe-cache off wins over every cache size at the same or a lower layer
+        // (config < env < CLI), in any order; auto/on/unset unchanged. common_set_env("") unsets (also on Windows).
+        const char * mc_env[] = {"LLAMA_ARG_MOE_CACHE", "LLAMA_ARG_MOE_CACHE_MIB", "LLAMA_MOE_CACHE_DEV_MIB",
+                                 "LLAMA_MOE_CACHE_SLOTS", "LLAMA_MOE_CACHE_DRAFT_MIB"};
+        auto clear_env = [&]() { for (const char * e : mc_env) { common_set_env(e, ""); } };
+        clear_env();
+        auto parse_mc = [&](std::vector<std::string> args, common_params & out) {
+            args.insert(args.begin(), "binary_name");
+            return common_params_parse(args.size(), list_str_to_char(args).data(), out, LLAMA_EXAMPLE_SERVER);
+        };
+        const size_t MAXS = std::numeric_limits<size_t>::max();
+        const size_t MiB4096 = 4096ull << 20;
+        {   // default: unset mode, size 0 = context auto-size (unchanged)
+            common_params p; assert(parse_mc({}, p));
+            assert(!p.moe_cache.user_off && p.moe_cache_size == 0);
+            const auto c = common_context_params_to_llama(p);
+            assert(c.moe_cache_mode == LLAMA_MOE_CACHE_MODE_UNSPECIFIED && c.moe_cache_size == 0);
+        }
+        for (const char * off : {"off", "0"}) {
+            common_params p; assert(parse_mc({"--moe-cache", off}, p));
+            assert(p.moe_cache.user_off && p.moe_cache_size == MAXS);
+            const auto c = common_context_params_to_llama(p);
+            assert(c.moe_cache_mode == LLAMA_MOE_CACHE_MODE_OFF && c.moe_cache_size == MAXS);
+            // CLI off + a CLI size, both orders: off wins (also dev-mib / slots, which build the cache)
+            for (const std::vector<std::string> & sz : std::vector<std::vector<std::string>>{
+                    {"--moe-cache-mib", "4096"}, {"--moe-cache-dev-mib", "2048"}, {"--moe-cache-slots", "64"}}) {
+                for (bool off_first : {true, false}) {
+                    std::vector<std::string> a = {"--moe-cache", off};
+                    if (off_first) { a.insert(a.end(), sz.begin(), sz.end()); } else { a.insert(a.begin(), sz.begin(), sz.end()); }
+                    common_params q; assert(parse_mc(a, q));
+                    assert(q.moe_cache.user_off && q.moe_cache_size == MAXS);
+                    assert(common_context_params_to_llama(q).moe_cache_size == MAXS);
+                    assert(common_moe_cache_effective_size(q) == MAXS);
+                    clear_env();
+                }
+            }
+            // CLI off beats a size from the environment (LLAMA_ARG_MOE_CACHE_MIB)
+            common_set_env("LLAMA_ARG_MOE_CACHE_MIB", "4096");
+            common_params q; assert(parse_mc({"--moe-cache", off}, q));
+            assert(q.moe_cache.user_off && q.moe_cache_size == MAXS);
+            clear_env();
+        }
+        {   // env off + env size: same layer, off wins
+            common_set_env("LLAMA_ARG_MOE_CACHE", "off");
+            common_set_env("LLAMA_ARG_MOE_CACHE_MIB", "4096");
+            common_params p; assert(parse_mc({}, p));
+            assert(p.moe_cache.user_off && p.moe_cache_size == MAXS);
+            clear_env();
+        }
+        {   // env off + CLI size: the CLI size wins (normal precedence), mode stays off, cache is sized as before
+            common_set_env("LLAMA_ARG_MOE_CACHE", "off");
+            common_params p; assert(parse_mc({"--moe-cache-mib", "4096"}, p));
+            assert(!p.moe_cache.user_off && p.moe_cache_size == MiB4096);
+            const auto c = common_context_params_to_llama(p);
+            assert(c.moe_cache_mode == LLAMA_MOE_CACHE_MODE_OFF && c.moe_cache_size == MiB4096);
+            common_params p2; assert(parse_mc({"--moe-cache-slots", "64"}, p2));
+            assert(!p2.moe_cache.user_off && p2.moe_cache_size != MAXS && p2.moe_cache_size > 0);
+            common_params p3; assert(parse_mc({"--moe-cache", "on", "--moe-cache-mib", "4096"}, p3));
+            assert(!p3.moe_cache.user_off && p3.moe_cache_size == MiB4096);
+            common_params p4; assert(parse_mc({}, p4)); // env off alone
+            assert(p4.moe_cache.user_off && p4.moe_cache_size == MAXS);
+            clear_env();
+        }
+        {   // env size + CLI off: CLI off wins; env size + env nothing + CLI auto: size stays
+            common_set_env("LLAMA_ARG_MOE_CACHE_MIB", "4096");
+            common_params p; assert(parse_mc({"--moe-cache", "off"}, p));
+            assert(p.moe_cache.user_off && p.moe_cache_size == MAXS);
+            common_params q; assert(parse_mc({"--moe-cache", "auto"}, q));
+            assert(!q.moe_cache.user_off && q.moe_cache_size == MiB4096);
+            clear_env();
+        }
+        for (const char * mode : {"auto", "on", "soft"}) {   // not off: sizes pass through, size 0 stays auto
+            common_params p; assert(parse_mc({"--moe-cache", mode, "--moe-cache-mib", "4096"}, p));
+            assert(!p.moe_cache.user_off && p.moe_cache_size == MiB4096);
+            common_params q; assert(parse_mc({"--moe-cache", mode}, q));
+            assert(!q.moe_cache.user_off && q.moe_cache_size == 0 && common_context_params_to_llama(q).moe_cache_size == 0);
+        }
+        {   // --moe-cache off, then auto: last one wins, user_off cleared
+            common_params p; assert(parse_mc({"--moe-cache", "off", "--moe-cache", "auto", "--moe-cache-mib", "1024"}, p));
+            assert(!p.moe_cache.user_off && p.moe_cache_size == 1024ull << 20);
+        }
+        {   // --moe-cache-mib alone (no mode): unchanged; 0 = off as before
+            common_params p; assert(parse_mc({"--moe-cache-mib", "2048"}, p));
+            assert(!p.moe_cache.user_off && p.moe_cache_size == 2048ull << 20);
+            common_params q; assert(parse_mc({"--moe-cache-mib", "0"}, q));
+            assert(!q.moe_cache.user_off && q.moe_cache_size == MAXS);
+        }
+        {   // the draft model's own cache (LLAMA_MOE_CACHE_DRAFT_MIB) is skipped under an explicit off, kept otherwise
+            common_params p; assert(parse_mc({"--moe-cache", "off", "--moe-cache-draft-mib", "512"}, p));
+            common_params n; assert(parse_mc({"--moe-cache-draft-mib", "512"}, n));
+            p.speculative.draft.mparams.path = "draft.gguf";
+            n.speculative.draft.mparams.path = "draft.gguf";
+            assert(common_context_params_to_llama(common_base_params_to_speculative(n)).moe_cache_size == 512ull << 20); // unchanged
+            assert(common_context_params_to_llama(common_base_params_to_speculative(p)).moe_cache_size == MAXS);
+            // an off from the environment does not beat a draft cache asked for on the command line
+            clear_env();
+            common_set_env("LLAMA_ARG_MOE_CACHE", "off");
+            common_params e; assert(parse_mc({"--moe-cache-draft-mib", "512"}, e));
+            assert(e.moe_cache.user_off && !e.moe_cache.user_off_draft); // main: off still applies; draft: CLI size is higher
+            e.speculative.draft.mparams.path = "draft.gguf";
+            assert(common_context_params_to_llama(common_base_params_to_speculative(e)).moe_cache_size == 512ull << 20);
+            // MINOR-A: env off + env main size + CLI draft size: the CLI draft size must not cancel the off for the MAIN cache
+            common_set_env("LLAMA_ARG_MOE_CACHE_MIB", "4096");
+            common_params f; assert(parse_mc({"--moe-cache-draft-mib", "512"}, f));
+            assert(f.moe_cache.user_off && f.moe_cache_size == MAXS && !f.moe_cache.user_off_draft);
+            assert(common_context_params_to_llama(f).moe_cache_size == MAXS);
+            f.speculative.draft.mparams.path = "draft.gguf";
+            assert(common_context_params_to_llama(common_base_params_to_speculative(f)).moe_cache_size == 512ull << 20);
+            // and the other way: env off + CLI main size + env draft size: main kept, draft off
+            clear_env();
+            common_set_env("LLAMA_ARG_MOE_CACHE", "off");
+            common_set_env("LLAMA_MOE_CACHE_DRAFT_MIB", "512"); // not a flag: no layer, off applies
+            common_params g; assert(parse_mc({"--moe-cache-mib", "4096"}, g));
+            assert(!g.moe_cache.user_off && g.moe_cache.user_off_draft && g.moe_cache_size == MiB4096);
+            g.speculative.draft.mparams.path = "draft.gguf";
+            assert(common_context_params_to_llama(common_base_params_to_speculative(g)).moe_cache_size == MAXS);
+        }
+        clear_env();
+        {   // config.ini layer (layer 0): a config off loses to an env or CLI size; a config size loses to an env or CLI off
+            namespace fs = std::filesystem;
+            const fs::path root = fs::temp_directory_path() / ("moecache_cfg_" + std::to_string((unsigned long long) std::random_device{}()));
+            fs::create_directories(root / "llama.cpp");
+#ifdef _WIN32
+            const char * cfg_env = "APPDATA";
+#else
+            const char * cfg_env = "XDG_CONFIG_HOME";
+#endif
+            const char * old_cfg = getenv(cfg_env);
+            const std::string saved_cfg = old_cfg ? old_cfg : "";
+            auto write_ini = [&](const std::string & body) { std::ofstream(root / "llama.cpp" / "config.ini") << body; };
+            common_set_env(cfg_env, root.string());
+            write_ini("moe-cache = off\n");
+            { common_params p; assert(parse_mc({}, p)); assert(p.moe_cache.user_off && p.moe_cache_size == MAXS); }
+            { common_params p; assert(parse_mc({"--moe-cache-mib", "4096"}, p)); assert(!p.moe_cache.user_off && p.moe_cache_size == MiB4096); }
+            common_set_env("LLAMA_ARG_MOE_CACHE_MIB", "4096");
+            { common_params p; assert(parse_mc({}, p)); assert(!p.moe_cache.user_off && p.moe_cache_size == MiB4096); }
+            clear_env();
+            write_ini("moe-cache-mib = 4096\n");
+            { common_params p; assert(parse_mc({}, p)); assert(!p.moe_cache.user_off && p.moe_cache_size == MiB4096); }
+            { common_params p; assert(parse_mc({"--moe-cache", "off"}, p)); assert(p.moe_cache.user_off && p.moe_cache_size == MAXS); }
+            common_set_env("LLAMA_ARG_MOE_CACHE", "off");
+            { common_params p; assert(parse_mc({}, p)); assert(p.moe_cache.user_off && p.moe_cache_size == MAXS); }
+            clear_env();
+            common_set_env(cfg_env, saved_cfg);
+            std::error_code ec; fs::remove_all(root, ec);
         }
     }
 

@@ -252,6 +252,17 @@ typedef struct {
 } block_nvfp4;
 static_assert(sizeof(block_nvfp4) == sizeof(uint8_t)*(QK_NVFP4/QK_NVFP4_SUB) + QK_NVFP4/2, "wrong nvfp4 block size/padding");
 
+// Native safetensors EXL3 (n-tile-major, spiritbuun/buun-llama-cpp, MIT License):
+// a 16x16 tile holds 256 weights in 32*K bytes; the ggml block is one 16-element row
+// segment of a tile (2*K bytes) so row sizes stay exact for any k that is a multiple of 16.
+#define QK_EXL3 16
+#define GGML_EXL3_TILE_BYTES(K) (2 * (K))
+#define GGML_EXL3_TILE_BYTES_HB(HB) (HB)
+#define QK_EXL3N 160
+#define GGML_EXL3N_ROW_BYTES(K) (2 * (1 + 10 * (K)))
+#define QK_EXL3N128 128
+#define GGML_EXL3N128_ROW_BYTES(K) (2 * (1 + 8 * (K)))
+
 #define QK5_0 32
 typedef struct {
     ggml_half d;           // delta

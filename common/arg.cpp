@@ -11,6 +11,7 @@
 #include "llama.h"
 #include "gguf.h"
 #include "log.h"
+#include "loop-passes.h"
 #include "sampling.h"
 #include "speculative.h"
 #include "spec-defaults.h"
@@ -973,6 +974,10 @@ static bool common_params_parse_ex(int argc, char ** argv, common_params_context
 
     // config file applies first, so env variables and CLI arguments override it
     common_sys_config_flags sys_flags;
+    // MOECACHE-OFF-IGNORED: start from clean layer state (a params object parsed twice must not keep the first parse's layers)
+    params.moe_cache.parse_layer = 0;
+    params.moe_cache.off_layer = params.moe_cache.size_layer = params.moe_cache.draft_layer = -1;
+    params.moe_cache.user_off = params.moe_cache.user_off_draft = false;
     common_params_apply_system_config(params, ctx_arg.ex, &sys_flags);
 
     std::unordered_map<std::string, std::pair<common_arg *, bool>> arg_to_options;
@@ -1126,6 +1131,9 @@ static bool common_params_parse_ex(int argc, char ** argv, common_params_context
                 (is_explicit("--slot-ctx") || is_explicit("--kv-unified-per-slot"))) {
                 continue;
             }
+            if (kv.first == "--parallel" && is_explicit("--slot-ctx")) {
+                continue;
+            }
             const auto & opt = *arg_to_options.at(kv.first).first;
             defaults.options[opt] = kv.second;
             params.card_preset_flags += " " + kv.first;
@@ -1141,6 +1149,7 @@ static bool common_params_parse_ex(int argc, char ** argv, common_params_context
     }
 
     // handle environment variables
+    params.moe_cache.parse_layer = 1;
     for (auto & opt : ctx_arg.options) {
         std::string value;
         if (opt.get_value_from_env(value)) {
@@ -1242,6 +1251,7 @@ static bool common_params_parse_ex(int argc, char ** argv, common_params_context
     };
 
     // parse all CLI args now, so that -hf is available below for remote preset resolution
+    params.moe_cache.parse_layer = 2;
     parse_cli_args();
 
     if (!card_remap.empty()) {
@@ -1454,6 +1464,30 @@ static bool common_params_parse_ex(int argc, char ** argv, common_params_context
         if ((!params.slot_ctx.empty() || params.kv_unified_per_slot > 0) && !params.kv_unified_set) {
             params.kv_unified = true;
         }
+        // When a card preset is launched with --slot-ctx N0,N1,... and no explicit -np, infer slot count from --slot-ctx
+        if (!params.card_preset.empty() && !params.slot_ctx.empty() && !params.n_parallel_explicit && params.n_parallel <= 0) {
+            params.n_parallel = (int32_t) params.slot_ctx.size();
+            params.n_parallel_explicit = true;
+        }
+        // Multi-user on 12-16 GB dense/qwen4 presets: keep -np 1 default unchanged, and when explicit -np 2..4
+        // (or --slot-ctx with 2..4 slots) is requested, auto-enable unified KV pool and GDN replay unless overridden.
+        const bool sc_mu_preset = (params.card_preset == "12dense" || params.card_preset == "16dense" ||
+                params.card_preset == "12qwen4" || params.card_preset == "16qwen4") && params.n_parallel > 1;
+        if (sc_mu_preset) {
+            if (!params.kv_unified_set) {
+                params.kv_unified = true;
+                params.card_preset_flags += " --kv-unified";
+            }
+            if (!params.gdn_replay_explicit) {
+                params.gdn_replay = true;
+                params.card_preset_flags += " --gdn-replay 1";
+            }
+            LOG_INF("card preset %s, %d slots: kv-unified %s, gdn-replay %s, draft window %d (fit enforces %s VRAM margin)\n",
+                    params.card_preset.c_str(), params.n_parallel,
+                    params.kv_unified ? "on" : "off", params.gdn_replay ? "on" : "off",
+                    params.speculative.draft.attn_window,
+                    params.card_preset_headless ? "headless 500 MiB" : "headed 1024 MiB");
+        }
         if (params.split_mode == LLAMA_SPLIT_MODE_REPLICA && params.replicas == 0) {
             throw std::invalid_argument("--split-mode replica cannot be combined with --replicas off");
         }
@@ -1507,10 +1541,14 @@ static bool common_params_parse_ex(int argc, char ** argv, common_params_context
         const bool off = is_off(cap_env) || is_off(lower(std::getenv("LLAMA_PRESET_MU_WIN0")));
         const bool auto_slots = ctx_arg.ex == LLAMA_EXAMPLE_SERVER && params.n_parallel < 0;
         const int  n_parallel = auto_slots ? common_params::n_parallel_auto_slots : params.n_parallel;
-        const bool small_card_budget = common_is_small_card_preset_or_gpu(params);
+        const bool small_card_lt16 = common_is_small_card_preset_or_gpu(params);
+        const bool card_16g_mu     = !small_card_lt16 && n_parallel > 1 && string_starts_with(params.card_preset, "16");
+        const bool small_card_budget = small_card_lt16 || card_16g_mu;
         const bool cap_auto = cap_env.empty() || cap_env == "on" || cap_env == "true" || cap_env == "yes";
         const int  cap = cap_auto
-                         ? common_default_draft_window_cap(n_parallel, small_card_budget)
+                         ? (card_16g_mu
+                                 ? std::max(4096, ((65536 / std::max(1, n_parallel)) / 1024) * 1024)
+                                 : common_default_draft_window_cap(n_parallel, small_card_lt16))
                          : std::max(0, std::atoi(cap_env.c_str()));
         // Dense 24 GB multi-user (24dense, np >= 2): 96K budget at 2u (49152/slot; +3.0% 3-seed win at 100K) and
         // 64K nominal at 3+u (21504 / 16384 / 8192, floor 4096; peak at 4u 50K), without affecting Qwen 4 (qwen4exp) or DSpark (24ink).
@@ -1527,10 +1565,10 @@ static bool common_params_parse_ex(int argc, char ** argv, common_params_context
                 });
         const bool sj_draft_ok = params.n_parallel == 1 && params.sj_kvarn_bits_k > 0 && params.sj_kvarn_bits_v > 0;
         // Scope: 24 GB presets and non-preset runs use the full budget ladder; small-card presets (8/10/12 GB)
-        // cap down uncapped windows (prev == 0, e.g. 8/10/12qwen4) or windows exceeding their small-card budget
-        // (64K/96K/128K/160K total) without ever raising tighter small-card preset windows (e.g. 8dense 20480, 10/12dense 2048).
+        // cap down uncapped windows (prev == 0, e.g. 8/10/12qwen4) without ever touching calibrated small-card
+        // preset windows (e.g. 8dense 20480, 10/12dense 2048) unless an explicit LLAMA_DRAFT_WINDOW_CAP=N is lower.
         const bool small_preset_cap_down = small_card_budget && !params.card_preset.empty() &&
-                (prev == 0 || (cap > 0 && prev > cap));
+                (prev == 0 || (!cap_auto && cap > 0 && prev > cap));
         const bool card_ok = params.card_preset.empty() || string_starts_with(params.card_preset, "24") ||
                 string_starts_with(params.card_preset, "16qwen4") || small_preset_cap_down;
         // fork (ELASTICMEM): keep the floor draft window for --spec-draft-window-max only when the paged MU elastic
@@ -1564,7 +1602,8 @@ static bool common_params_parse_ex(int argc, char ** argv, common_params_context
             return devs.size() == 1 && ggml_backend_dev_type(devs[0]) == GGML_BACKEND_DEVICE_TYPE_GPU;
         };
         if (!win_given("--spec-draft-window") && !(win_given("--spec-draft-window-max") && mu_pool_on && is_single_gpu()) && !off && dense_mu_cap > 0 && n_slot > 0 && mtp_head && card_ok) {
-            const int target = n_slot <= dense_mu_cap || sj_draft_ok ? 0 : dense_mu_cap;   // 0 = full attention (= the slot ctx)
+            const bool force_cap_down = small_preset_cap_down && prev > dense_mu_cap;
+            const int target = (!force_cap_down && (n_slot <= dense_mu_cap || sj_draft_ok)) ? 0 : dense_mu_cap;   // 0 = full attention (= the slot ctx)
             const int eff    = target == 0 ? n_slot : target;     // positions the target window keeps
             const int eff_prev = prev == 0 ? n_slot : std::min(prev, n_slot);
             if (target != prev && eff != eff_prev) {
@@ -1644,19 +1683,58 @@ static bool common_params_parse_ex(int argc, char ** argv, common_params_context
 
     common_dflash_w78_default(params);
 
-    // fork (INKMU2): 24ink-mu4 is the multi-user Inkling row (up to 4 slots, separate KV streams)
-    if (params.card_preset == "24ink-mu4" && (params.n_parallel < 1 || params.n_parallel > 4)) {
-        throw std::invalid_argument("24ink-mu4 sizes 4 slots (-np 1..4); for more users lower -c and drop the preset");
-    }
-    if (!params.card_preset.empty() && params.card_preset != "24dense" && params.card_preset != "24ink-mu4" && params.n_parallel != 1) {
-        throw std::invalid_argument(params.card_preset == "24ink" ? "24ink is one slot (--parallel 1); for 2 to 4 users use -np 2..4 (24ink-mu4 settings); for more, drop the preset and set -c"
-                                                                   : "small-card presets require --parallel 1 (one request at a time); multi-user support is planned");
+    // Validate per-preset multi-user bounds: 24dense (any >= 1), 24ink-mu4 and 12/16 GB dense/qwen4 (-np 1..4),
+    // smaller 8-10 GB / small ink presets (-np 1 only).
+    if (!params.card_preset.empty()) {
+        int32_t max_np = 1;
+        const bool supports_mu = common_card_preset_supports_multiuser(params.card_preset, &max_np);
+        if (!supports_mu && params.n_parallel != 1) {
+            throw std::invalid_argument(params.card_preset == "24ink"
+                    ? "24ink is one slot (--parallel 1); for 2 to 4 users use -np 2..4 (24ink-mu4 settings); for more, drop the preset and set -c"
+                    : "small-card presets require --parallel 1 (one request at a time); multi-user is supported on 12/16dense, 12/16qwen4, and 24 GB presets");
+        }
+        if (supports_mu && max_np > 0 && (params.n_parallel < 1 || params.n_parallel > max_np)) {
+            throw std::invalid_argument(params.card_preset == "24ink-mu4"
+                    ? "24ink-mu4 sizes 4 slots (-np 1..4); for more users lower -c and drop the preset"
+                    : string_format("%s supports -np 1..%d; for more users lower -c and drop the preset",
+                            params.card_preset.c_str(), max_np));
+        }
     }
     // fork (CONCFIX): a card preset runs one slot unless -np is given, so a second request waits for the first. Say so at
     // start, with the flag that gives several users, so "requests do not run at the same time" is not a silent default.
     if (ctx_arg.ex == LLAMA_EXAMPLE_SERVER && !params.card_preset.empty() && params.n_parallel == 1) {
         LOG_INF("card preset %s: 1 slot, requests run one at a time (the next waits for the current one); %s\n",
                 params.card_preset.c_str(), common_card_preset_multiuser_hint(params.card_preset).c_str());
+    }
+
+    // an explicit --moe-cache off wins over every MoE cache size given at the same or a lower layer (--moe-cache-mib N,
+    // --moe-cache-dev-mib, --moe-cache-slots, --moe-cache-draft-mib / their LLAMA_ARG_ env vars): config.ini < environment
+    // < command line, as for every other option, so a size on the command line beats an off from the environment or the
+    // config file (then the pre-existing behaviour stays: mode off for the scheduler cache, the sized cache is built).
+    // The drafter cache is skipped in common_moe_cache_effective_size (used by common_context_params_to_llama).
+    // main and draft sizes are judged apart: a lower-layer off still wins over a main size from the same or a lower layer
+    // even when a higher layer asks for a draft cache, and the other way round. Router mode: models.ini options and
+    // router command-line flags reach each child process as command-line flags (layer 2); the router's environment is inherited.
+    if (params.moe_cache.off_layer >= 0) {
+        params.moe_cache.user_off       = params.moe_cache.size_layer  <= params.moe_cache.off_layer;
+        params.moe_cache.user_off_draft = params.moe_cache.draft_layer <= params.moe_cache.off_layer;
+        if (!params.moe_cache.user_off && params.moe_cache.size_layer >= 0) {
+            LOG_INF("%s: --moe-cache off came from a lower layer than an explicit MoE cache size: the size is kept\n", __func__);
+        }
+        if (!params.moe_cache.user_off_draft) {
+            LOG_INF("%s: --moe-cache off came from a lower layer than --moe-cache-draft-mib: the draft cache is kept\n", __func__);
+        }
+        const char * draft = getenv("LLAMA_MOE_CACHE_DRAFT_MIB");
+        if (params.moe_cache.user_off) {
+            if (params.moe_cache_size != 0 && params.moe_cache_size != SIZE_MAX) {
+                LOG_WRN("%s: --moe-cache off wins over the requested MoE cache size "
+                        "(--moe-cache-mib / --moe-cache-dev-mib / --moe-cache-slots); the cache stays off\n", __func__);
+            }
+            params.moe_cache_size = SIZE_MAX;
+        }
+        if (params.moe_cache.user_off_draft && draft && atoll(draft) > 0) {
+            LOG_WRN("%s: --moe-cache off wins over --moe-cache-draft-mib %s; the draft model gets no MoE cache\n", __func__, draft);
+        }
     }
 
     if (params.moe_cache.mode == COMMON_MOE_CACHE_MODE_ON && !params.no_extra_bufts) {
@@ -4093,6 +4171,16 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         }
     ).set_env("LLAMA_ARG_LAZY_MODE"));
     add_opt(common_arg(
+        {"--repack-cache"}, "DIR",
+        "persist prepared host safetensors weights in a dedicated directory outside the model (Linux only; opt-in, may use tens of GiB)",
+        [](common_params & params, const std::string & value) {
+            if (value.empty()) {
+                throw std::invalid_argument("repack cache directory must not be empty");
+            }
+            params.repack_cache = value;
+        }
+    ));
+    add_opt(common_arg(
         {"--numa"}, "TYPE",
         "attempt optimizations that help on some NUMA systems\n"
         "- distribute: spread execution evenly over all nodes\n"
@@ -4131,7 +4219,7 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
     ).set_env("LLAMA_ARG_OVERRIDE_TENSOR"));
     add_opt(common_arg(
         {"-cmoe", "--cpu-moe"},
-        "keep all Mixture of Experts (MoE) weights in the CPU",
+        "keep Mixture of Experts (MoE) weights in the CPU (retains always-resident _exps_hot GPU buckets; use -ot to override)",
         [](common_params & params) {
             params.tensor_buft_overrides.push_back(llm_ffn_exps_cpu_override());
         }
@@ -4178,6 +4266,58 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         }
     ));
     add_opt(common_arg(
+        {"--moe-ram-mib"}, "off|auto|N",
+        "bounded hot-expert RAM tier budget in MiB for host MoE experts exceeding RAM (default: auto — engages only when host experts exceed usable RAM; off/0 disables; N sets an explicit MiB cap)",
+        [](common_params &, const std::string & value) {
+            if (value == "off" || value == "0" || value == "auto") {
+                common_set_env("LLAMA_MOE_RAM_MIB", value);
+                return;
+            }
+            char * end = nullptr;
+            errno = 0;
+            const long long mib = strtoll(value.c_str(), &end, 10);
+            if (errno != 0 || end == value.c_str() || *end != '\0' || mib <= 0 || mib > 16ll * 1024 * 1024) {
+                throw std::invalid_argument("expected off, 0, auto, or a positive MiB budget");
+            }
+            common_set_env("LLAMA_MOE_RAM_MIB", value);
+        }
+    ).set_env("LLAMA_MOE_RAM_MIB"));
+    add_opt(common_arg(
+        {"--moe-ram-headroom-mib"}, "N",
+        "RAM headroom in MiB left free when auto-sizing --moe-ram-mib (default: host RAM headroom)",
+        [](common_params &, const std::string & value) {
+            char * end = nullptr;
+            errno = 0;
+            const long long mib = strtoll(value.c_str(), &end, 10);
+            if (errno != 0 || end == value.c_str() || *end != '\0' || mib < 0 || mib > 16ll * 1024 * 1024) {
+                throw std::invalid_argument("expected a non-negative MiB value");
+            }
+            common_set_env("LLAMA_MOE_RAM_TIER_HEADROOM_MIB", value);
+        }
+    ).set_env("LLAMA_MOE_RAM_TIER_HEADROOM_MIB"));
+    add_opt(common_arg(
+        {"--moe-ram-reserve-mib"}, "N",
+        "extra page-cache reserve in MiB for non-expert host tensors (e.g. PLE table) when auto-sizing --moe-ram-mib (default: 0)",
+        [](common_params &, const std::string & value) {
+            char * end = nullptr;
+            errno = 0;
+            const long long mib = strtoll(value.c_str(), &end, 10);
+            if (errno != 0 || end == value.c_str() || *end != '\0' || mib < 0 || mib > 16ll * 1024 * 1024) {
+                throw std::invalid_argument("expected a non-negative MiB value");
+            }
+            common_set_env("LLAMA_MOE_RAM_RESERVE_MIB", value);
+        }
+    ).set_env("LLAMA_MOE_RAM_RESERVE_MIB"));
+    add_opt(common_arg(
+        {"--moe-mirror-dir"}, "DIR",
+        "directory holding a second-NVMe mirror copy of model shard files for dual-NVMe direct-I/O cold-expert striping "
+        "(shards matched by basename and exact byte size; falls back to primary-only if absent)",
+        [](common_params & params, const std::string & value) {
+            params.moe_mirror_dir = value;
+            common_set_env("LLAMA_MOE_MIRROR_DIR", value);
+        }
+    ).set_env("LLAMA_MOE_MIRROR_DIR"));
+    add_opt(common_arg(
         {"--moe-profile"}, "FILE",
         "warm the startup card hot set from measured expert usage (fn/fast profile format)",
         [](common_params &, const std::string & value) { common_set_env("GGML_MOE_CACHE_PROFILE_LOAD", value); }
@@ -4206,10 +4346,16 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         "adaptively cache the hottest CPU-resident MoE experts in spare VRAM "
         "(default: auto; auto = preserve weight repacking; on = automatic budget without weight repacking; "
         "soft = try spare VRAM first, evict experts only as needed; "
-        "off/0 = disabled; N = VRAM budget in MiB per device without weight repacking)",
+        "off/0 = disabled; N = VRAM budget in MiB per device without weight repacking). "
+        "off also disables the expert cache sizes (--moe-cache-mib, --moe-cache-dev-mib, --moe-cache-slots, --moe-cache-draft-mib) "
+        "given at the same or a lower layer (config file < environment < command line): a command-line off beats everything, "
+        "a size given on the command line beats an off from the environment or config file (main and draft sizes are judged apart). "
+        "Router mode: models.ini options and router command-line flags reach each model process as command-line flags",
         [](common_params & params, const std::string & value) {
             params.moe_cache.mode_explicit = true;
             params.moe_cache.fit_selected = false;
+            params.moe_cache.user_off = value == "off" || value == "0"; // last one wins; resolved after parsing (see below)
+            params.moe_cache.off_layer = params.moe_cache.user_off ? params.moe_cache.parse_layer : -1;
 
             if (value == "off" || value == "0") {
                 params.moe_cache.mode       = COMMON_MOE_CACHE_MODE_OFF;
@@ -4313,12 +4459,13 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
     ).set_env("LLAMA_ARG_MOE_SKIP_RANK_FLOOR"));
     add_opt(common_arg(
         {"--moe-cache-mib"}, "N",
-        "GPU cache size in MiB for the MoE experts kept in the CPU. with multiple GPUs, it is split among them like the layers (--tensor-split) (default: auto-size from free VRAM on one GPU, LLAMA_MOE_CACHE_AUTO=0 = off; 0 = off)",
+        "GPU cache size in MiB for the MoE experts kept in the CPU. with multiple GPUs, it is split among them with surplus redistribution (default: auto-size per GPU from free VRAM, LLAMA_MOE_CACHE_AUTO=0 or LLAMA_MOE_CACHE_AUTO_MULTI=0 = off; 0 = off; ignored under --moe-cache off from the same or a lower layer)",
         [](common_params & params, int value) {
             if (value < 0) {
                 throw std::invalid_argument("invalid value");
             }
             params.moe_cache_size = value == 0 ? SIZE_MAX : (size_t) value*1024*1024; // fork (INKSMALL2): explicit 0 = off, not auto
+            params.moe_cache.size_layer = std::max(params.moe_cache.size_layer, params.moe_cache.parse_layer);
         }
     ).set_env("LLAMA_ARG_MOE_CACHE_MIB"));
     add_opt(common_arg(
@@ -4354,6 +4501,7 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
                 if (params.moe_cache_size == 0 || params.moe_cache_size == SIZE_MAX) {
                     params.moe_cache_size = (size_t) std::max(1.0, total)*1024*1024; // build the cache; the list sets the sizes
                 }
+                params.moe_cache.size_layer = std::max(params.moe_cache.size_layer, params.moe_cache.parse_layer);
                 common_set_env("LLAMA_MOE_CACHE_DEV_MIB", value);
             }
         ));
@@ -4367,6 +4515,7 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
                 if (params.moe_cache_size == 0 || params.moe_cache_size == SIZE_MAX) {
                     params.moe_cache_size = 1024*1024; // build the cache; LLAMA_MOE_CACHE_SLOTS sets the slot count
                 }
+                params.moe_cache.size_layer = std::max(params.moe_cache.size_layer, params.moe_cache.parse_layer);
                 common_set_env("LLAMA_MOE_CACHE_SLOTS", std::to_string(value));
             }
         ));
@@ -4386,11 +4535,12 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         ));
         add_opt(common_arg(
             {"--moe-cache-draft-mib"}, "N",
-            "MoE cache for a separate draft model, in MiB (default: off)",
-            [](common_params &, int value) {
+            "MoE cache for a separate draft model, in MiB (default: off; --moe-cache off disables it too, see --moe-cache)",
+            [](common_params & params, int value) {
                 if (value < 0) {
                     throw std::invalid_argument("invalid value");
                 }
+                params.moe_cache.draft_layer = std::max(params.moe_cache.draft_layer, params.moe_cache.parse_layer);
                 common_set_env("LLAMA_MOE_CACHE_DRAFT_MIB", std::to_string(value));
             }
         ));
@@ -4688,6 +4838,57 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         [](common_params & params, const std::string & start, const std::string & end) {
             params.control_vector_layer_start = std::stoi(start);
             params.control_vector_layer_end = std::stoi(end);
+        }
+    ));
+    add_opt(common_arg(
+        {"--cvec-mode", "--control-vector-mode"}, "{add,project,project-pos}",
+        "control vector application mode: add (default, x <- x + v), project (orthogonal projection, x <- x - s * sum_j (x.d_j) d_j), or project-pos (positive half-space projection, x <- x - s * sum_j max(0, x.d_j) d_j)",
+        [](common_params & params, const std::string & value) {
+            if (value == "add") {
+                params.control_vector_mode = LLAMA_CVEC_MODE_ADD;
+            } else if (value == "project") {
+                params.control_vector_mode = LLAMA_CVEC_MODE_PROJECT;
+            } else if (value == "project-pos") {
+                params.control_vector_mode = LLAMA_CVEC_MODE_PROJECT_POS;
+            } else {
+                throw std::invalid_argument("control-vector-mode must be one of: add, project, project-pos");
+            }
+        }
+    ));
+    {
+        common_arg decensor_opt(
+            {"--decensor", "--auto-decensor"}, "[auto|off|pull[:FAMILY]|hf:REPO:FILE|PATH.gguf]",
+            "runtime orthogonal-projection refusal removal (default: off; bare --decensor = auto, extracts once & caches to disk)",
+            [](common_params & params, const std::string & value) {
+                if (value == "off" || value == "none" || value == "0" || value == "false") {
+                    params.decensor_spec.clear();
+                } else {
+                    params.decensor_spec = value;
+                }
+            }
+        );
+        decensor_opt.value_optional_default = "auto";
+        add_opt(decensor_opt.set_env("LLAMA_ARG_DECENSOR"));
+    }
+    add_opt(common_arg(
+        {"--decensor-dir", "--auto-decensor-dir"}, "DIR",
+        "directory for cached --decensor maps (default: platform cache dir or LLAMA_DECENSOR_CACHE)",
+        [](common_params & params, const std::string & value) {
+            params.decensor_dir = value;
+        }
+    ));
+    add_opt(common_arg(
+        {"--decensor-repo"}, "REPO",
+        "Hugging Face repo (owner/repo) for --decensor pull (default: LLAMA_DECENSOR_REPO)",
+        [](common_params & params, const std::string & value) {
+            params.decensor_repo = value;
+        }
+    ).set_env("LLAMA_DECENSOR_REPO"));
+    add_opt(common_arg(
+        {"--decensor-strength", "--auto-decensor-strength"}, "SCALE",
+        "linear projection strength for --decensor (default: 1.0)",
+        [](common_params & params, const std::string & value) {
+            params.decensor_strength = std::stof(value);
         }
     ));
     add_opt(common_arg(
@@ -5307,6 +5508,14 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
             params.loop_guard_span = value;
         }
     ).set_examples({LLAMA_EXAMPLE_SERVER}));
+    add_opt(common_arg(
+        {"--loop-effort-map"}, "SPEC",
+        "map OpenAI reasoning_effort levels to loop-adapter pass counts (comma-separated key=N, keys: default,none,off,minimal,low,medium,high,xhigh,max; e.g. default=1,low=1,medium=1,high=2,xhigh=3)",
+        [](common_params & params, const std::string & value) {
+            common_loop_effort_map::parse(value);
+            params.loop_effort_map = value;
+        }
+    ).set_examples({LLAMA_EXAMPLE_SERVER}).set_env("LLAMA_ARG_LOOP_EFFORT_MAP"));
     add_opt(common_arg(
         {"--sse-ping-interval"}, "N",
         string_format("server SSE ping interval in seconds (-1 = disabled, default: %d)", params.sse_ping_interval),
@@ -6927,10 +7136,10 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
     add_opt(common_arg({"24dense", "24dense-headless"}, "alias for --preset 24dense",
         [](common_params & params) { params.card_preset = "24dense"; }
     ).set_examples({LLAMA_EXAMPLE_SERVER, LLAMA_EXAMPLE_CLI}));
-    add_opt(common_arg({"16dense", "16dense-headless"}, "alias for --preset 16dense (one slot)",
+    add_opt(common_arg({"16dense", "16dense-headless"}, "alias for --preset 16dense (default 1 slot; supports -np 2..4)",
         [](common_params & params) { params.card_preset = "16dense"; }
     ).set_examples({LLAMA_EXAMPLE_SERVER, LLAMA_EXAMPLE_CLI}));
-    add_opt(common_arg({"12dense", "12dense-headless"}, "alias for --preset 12dense (best known/recheck before ship; one slot)",
+    add_opt(common_arg({"12dense", "12dense-headless"}, "alias for --preset 12dense (default 1 slot; supports -np 2..4)",
         [](common_params & params) { params.card_preset = "12dense"; }
     ).set_examples({LLAMA_EXAMPLE_SERVER, LLAMA_EXAMPLE_CLI}));
     add_opt(common_arg({"10dense", "10dense-headless"}, "alias for --preset 10dense (best known/recheck before ship; one slot)",
@@ -6966,10 +7175,10 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
     add_opt(common_arg({"8ink", "8ink-headless"}, "alias for --preset 8ink (Inkling 2 Mini, 8 GB card, one slot)",
         [](common_params & params) { params.card_preset = "8ink"; }
     ).set_examples({LLAMA_EXAMPLE_SERVER, LLAMA_EXAMPLE_CLI}));
-    add_opt(common_arg({"16qwen4", "16qwen4-headless"}, "alias for --preset 16qwen4 (Qwen4-35B-A3B, 16 GB card, one slot, 256K ctx)",
+    add_opt(common_arg({"16qwen4", "16qwen4-headless"}, "alias for --preset 16qwen4 (Qwen4-35B-A3B, 16 GB card, 256K ctx; default 1 slot, supports -np 2..4)",
         [](common_params & params) { params.card_preset = "16qwen4"; }
     ).set_examples({LLAMA_EXAMPLE_SERVER, LLAMA_EXAMPLE_CLI}));
-    add_opt(common_arg({"12qwen4", "12qwen4-headless"}, "alias for --preset 12qwen4 (Qwen4-35B-A3B, 12 GB card, one slot, 256K ctx)",
+    add_opt(common_arg({"12qwen4", "12qwen4-headless"}, "alias for --preset 12qwen4 (Qwen4-35B-A3B, 12 GB card, 256K ctx; default 1 slot, supports -np 2..4)",
         [](common_params & params) { params.card_preset = "12qwen4"; }
     ).set_examples({LLAMA_EXAMPLE_SERVER, LLAMA_EXAMPLE_CLI}));
     add_opt(common_arg({"10qwen4", "10qwen4-headless"}, "alias for --preset 10qwen4 (Qwen4-35B-A3B, 10 GB card, one slot, 256K ctx)",

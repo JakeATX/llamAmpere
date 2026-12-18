@@ -3243,7 +3243,23 @@ ggml_tensor * llm_graph_context::build_lora_mm(
     ggml_tensor * res = nullptr;
 
     const llama_model::exl3_side * exl3 = model_ref ? model_ref->exl3_side_of(w) : nullptr;
-    if (exl3) {
+    if (ggml_type_is_exl3_nt(w->type)) {
+        // Native safetensors EXL3 (n-tile-major): svh (F16 [N] or [N, planes]) -> src[2], suh (F16 [K] or [K, planes]) -> src[3].
+        ggml_tensor * svh = model.w_scales.get(w);
+        ggml_tensor * suh = model.w_scales.get_input(w);
+        if (w_s != nullptr && svh == nullptr) {
+            svh = w_s;
+        }
+        GGML_ASSERT(svh != nullptr && svh->type == GGML_TYPE_F16 && ggml_nelements(svh) == w->ne[1] * w->ne[2]);
+        GGML_ASSERT(suh != nullptr && suh->type == GGML_TYPE_F16 && ggml_nelements(suh) == w->ne[0] * w->ne[2]);
+        if (!ggml_is_contiguous(cur_mm)) {
+            cur_mm = ggml_cont(ctx0, cur_mm);
+        }
+        res = ggml_mul_mat(ctx0, w, cur_mm);
+        res->src[2] = svh;
+        res->src[3] = suh;
+        w_s = nullptr; // consumed inside the EXL3 matmul kernel
+    } else if (exl3) {
         // y = svh * H128( W_trellis . H128( suh * x ) )   (exllamav3 exl3.py forward, Hadamard block 128)
         // fused form: the mul_mat node carries suh/svh as src[2]/src[3] and the backend applies the scales and
         // the 128-block Hadamards itself (ggml-cuda exl3.cu, ggml-cpu mul_mat_exl3). LLAMA_EXL3_GLUE_GRAPH=1
@@ -3399,10 +3415,39 @@ ggml_tensor * llm_graph_context::build_lora_mm_id(
         GGML_ASSERT(wp != nullptr);
         w_mm = wp;
     }
-    ggml_tensor * res = slots == nullptr ?
-        ggml_mul_mat_id(ctx0, w_mm, cur_mm, ids) :
-        ggml_mul_mat_id(ctx0, !cached ? w_mm : moe_stream_il >= 0 ? moe_stream->get_experts(w, moe_stream_il) : moe_cache->get_experts(w), cur_mm, slots);
-    if (moe_route_skip && !ggml_exl3_bits(w->type) && ggml_nelements(moe_route_skip) == res->ne[1]*res->ne[2]) {
+    ggml_tensor * res = nullptr;
+    if (ggml_type_is_exl3_mixed(w->type)) {
+        ggml_tensor * svh = model.w_scales.get(w);
+        ggml_tensor * suh = model.w_scales.get_input(w);
+        GGML_ASSERT(svh != nullptr && svh->type == GGML_TYPE_F16 && svh->ne[2] == 1 && svh->ne[3] == 1);
+        GGML_ASSERT(suh != nullptr && suh->type == GGML_TYPE_F16 && suh->ne[1] == svh->ne[1] && suh->ne[2] == 1);
+        GGML_ASSERT(cur_mm->ne[0] == suh->ne[0] && ids->type == GGML_TYPE_I32);
+        GGML_ASSERT(ids->ne[1] == cur_mm->ne[2] && ids->ne[0] % cur_mm->ne[1] == 0);
+        res = ggml_new_tensor_3d(ctx0, GGML_TYPE_F32, svh->ne[0], ids->ne[0], cur_mm->ne[2]);
+        res->op     = GGML_OP_MUL_MAT_ID;
+        res->src[0] = w_mm;
+        res->src[1] = cur_mm;
+        res->src[2] = ids;
+        res->src[3] = svh;
+        res->src[4] = suh;
+        w_s  = nullptr;
+        a_ws = nullptr;
+    } else {
+        res = slots == nullptr ?
+            ggml_mul_mat_id(ctx0, w_mm, cur_mm, ids) :
+            ggml_mul_mat_id(ctx0, !cached ? w_mm : moe_stream_il >= 0 ? moe_stream->get_experts(w, moe_stream_il) : moe_cache->get_experts(w), cur_mm, slots);
+        if (ggml_type_is_exl3_nt(w->type)) {
+            ggml_tensor * svh = model.w_scales.get(w);
+            ggml_tensor * suh = model.w_scales.get_input(w);
+            GGML_ASSERT(svh != nullptr && svh->type == GGML_TYPE_F16 && svh->ne[0] == w->ne[1] && svh->ne[1] == w->ne[2]);
+            GGML_ASSERT(suh != nullptr && suh->type == GGML_TYPE_F16 && suh->ne[0] == w->ne[0] && suh->ne[1] == w->ne[2]);
+            res->src[3] = svh;
+            res->src[4] = suh;
+            w_s  = nullptr;
+            a_ws = nullptr;
+        }
+    }
+    if (moe_route_skip && !ggml_exl3_bits(w->type) && !ggml_type_is_exl3_nt(w->type) && ggml_nelements(moe_route_skip) == res->ne[1]*res->ne[2]) {
         res->src[3] = moe_route_skip; // a backend that ignores it computes those routes (their weight is zero)
     }
 
@@ -4018,7 +4063,7 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
     // so logits keeps a single consumer (preserving router fusion) and dead router ops are not emitted
     const bool skip_router = moe_defer_reduce && selected_experts_in != nullptr && !weight_before_ffn &&
             moe_weights_override == nullptr && res->get_b1_ffn_phase() == 0 && !moe_split.on() &&
-            moe_hot.hot_map == nullptr;
+            !moe_bucket.on() && moe_hot.hot_map == nullptr;
     if (!skip_router) {
 
     if (probs_in == nullptr) {
@@ -4219,6 +4264,62 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
     // the merged gate_up projection only
     if (pass_scale_gate_up && !gate_up_exps) {
         GGML_ABORT("%s: a gate_up pass scale needs merged gate_up experts (layer %d)", __func__, il);
+    }
+    // [B2] Static 2-bucket fixed-stride hot/cold expert split (llama-moe-bucket.h):
+    // Remap selected_experts -> hot_ids / cold_ids (other bucket or masked -1 gets -1, skipped with exact 0 output),
+    // run one fixed-stride MUL_MAT_ID chain per bucket, merge via ggml_add, then apply router weights + reduce.
+    // Under [EP2], mark the merged EP2 output as ep_partial so cross-GPU AllReduce sums both buckets cleanly.
+    if (moe_bucket.on()) {
+        const llama_moe_bucket_split bucket = moe_bucket;
+        moe_bucket = {};
+        GGML_ASSERT(moe_hot.hot_map == nullptr && !moe_split.on() && !weight_before_ffn &&
+                    !moe_defer_reduce && moe_weights_override == nullptr && res->get_b1_ffn_phase() == 0);
+        ggml_tensor * bucket_out[2] = {};
+        bool          bucket_ep2[2] = { false, false };
+        moe_ssd_skip_weights = weights;
+        for (int s = 0; s < 2; ++s) {
+            ggml_tensor * b_ids = llama_moe_bucket_remap_ids(ctx0, bucket.map[s], selected_experts, n_expert);
+            cb(b_ids, s == 0 ? "ffn_moe_bucket_hot_ids" : "ffn_moe_bucket_cold_ids", il);
+            const int64_t n_bucket = bucket.down[s]->ne[2];
+            moe_defer_reduce = true;
+            moe_last_ep2     = false;
+            bucket_out[s] = build_moe_ffn(cur, gate_inp,
+                    bucket.up[s], bucket.gate[s], bucket.down[s], exp_probs_b,
+                    n_bucket, n_expert_used, type_op, norm_w, w_scale, gating_op, il,
+                    nullptr, bucket.gate_up[s],
+                    bucket.up_s[s], bucket.gate_s[s], bucket.down_s[s],
+                    b_ids, post_exp_norm, post_exp_norm_eps);
+            moe_defer_reduce = false;
+            bucket_ep2[s]    = moe_last_ep2;
+        }
+        moe_ssd_skip_weights = nullptr;
+        auto tag_ep_partial = [&](ggml_tensor * t) {
+            cb(t, "ep_partial", il);
+            if (strncmp(t->name, "ep_partial", 10) != 0) {
+                if (il >= 0) {
+                    ggml_format_name(t, "ep_partial-%d", il);
+                } else {
+                    ggml_set_name(t, "ep_partial");
+                }
+            }
+        };
+        if (bucket_ep2[0] != bucket_ep2[1]) {
+            // Hybrid case (one bucket EP2-partial, other VRAM-resident): reduce each bucket first and tag ONLY the
+            // EP2 bucket as ep_partial so ggml_backend_meta never doubles a replicated bucket.
+            ggml_tensor * moe_0 = build_moe_reduce(bucket_out[0], weights, n_expert_used, il);
+            ggml_tensor * moe_1 = build_moe_reduce(bucket_out[1], weights, n_expert_used, il);
+            tag_ep_partial(bucket_ep2[0] ? moe_0 : moe_1);
+            ggml_tensor * moe_out = ggml_add(ctx0, moe_0, moe_1);
+            cb(moe_out, "ffn_moe_bucket_merged", il);
+            return moe_out;
+        }
+        ggml_tensor * experts = ggml_add(ctx0, bucket_out[0], bucket_out[1]);
+        cb(experts, "ffn_moe_bucket_merged", il);
+        ggml_tensor * moe_out = build_moe_reduce(experts, weights, n_expert_used, il);
+        if (bucket_ep2[0] && bucket_ep2[1]) {
+            tag_ep_partial(moe_out);
+        }
+        return moe_out;
     }
     // fork (EXPMIX): hot and cold expert banks (llama-expmix.h): one unweighted expert chain per bank on bank ids, each
     // route's output taken from its own bank, then the weighting and reduction below this call's (same nodes)
@@ -4485,8 +4586,63 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
     }
     ggml_tensor * stream_slots = stream_ok ? build_moe_stream_slots(selected_experts, il) : nullptr;
     moe_stream_il = stream_slots ? il : -1;
+    ggml_tensor * ssd_w = weights != nullptr ? weights : moe_ssd_skip_weights;
+    const bool allow_ssd_skip = moe_cache != nullptr && moe_cache->ssd_skip_enabled() &&
+        !cparams.embeddings && !weight_before_ffn &&
+        n_tokens >= 1 && n_tokens <= 8 && n_outputs == n_tokens && ssd_w != nullptr;
     const llm_graph_moe_cache_slots cache = stream_slots ? llm_graph_moe_cache_slots{ stream_slots, nullptr } :
-        build_moe_cache_slots(selected_experts, up_exps, gate_exps, down_exps, gate_up_exps, can_cpu_share, il);
+        build_moe_cache_slots(selected_experts, up_exps, gate_exps, down_exps, gate_up_exps, can_cpu_share, il,
+                ssd_w, allow_ssd_skip);
+
+    // [EP2] Uncached large-batch expert-parallel path (e.g. prompt chunks where cache.slots == nullptr):
+    // mask selected_experts on GPU via the static per-card pass map (GPU 0: even, GPU 1: odd, peer = -1)
+    // whenever the scheduler will offload host-weight MUL_MAT_ID to the meta backend.
+    ggml_tensor * ep2_pass_ids = nullptr;
+    if (cache.slots == nullptr && stream_slots == nullptr && moe_cache != nullptr && moe_cache->is_ep2() &&
+            cparams.op_offload && !has_exp_lora && moe_onechain_bank == nullptr && moe_route_skip == nullptr) {
+        const ggml_tensor * ref_w = down_exps ? down_exps : (gate_up_exps ? gate_up_exps : gate_exps);
+        const int32_t cache_il    = moe_cache->layer_for_experts(ref_w, il);
+        ggml_tensor * pass_map    = moe_cache->get_ep2_pass_map(cache_il);
+        ggml_backend_t meta_be    = moe_cache->backend(cache_il);
+        if (pass_map != nullptr && meta_be != nullptr) {
+            bool any_w = false;
+            bool all_supported = true;
+            for (ggml_tensor * w : { up_exps, gate_exps, down_exps, gate_up_exps }) {
+                if (w == nullptr) {
+                    continue;
+                }
+                any_w = true;
+                ggml_tensor * b = ggml_new_tensor_3d(ctx0, GGML_TYPE_F32, w->ne[0],
+                        w == down_exps ? selected_experts->ne[0] : 1, selected_experts->ne[1]);
+                ggml_tensor * mm = ggml_mul_mat_id(ctx0, w, b, selected_experts);
+                if (!ggml_backend_offload_op(meta_be, mm) || !ggml_backend_supports_op(meta_be, mm)) {
+                    all_supported = false;
+                    break;
+                }
+            }
+            if (any_w && all_supported) {
+                ggml_tensor * flat_ids = ggml_is_contiguous(selected_experts) ? selected_experts : ggml_cont(ctx0, selected_experts);
+                const int64_t n_exp_bucket = ref_w ? ref_w->ne[2] : 0;
+                if (n_exp_bucket > 0 && pass_map->ne[1] == n_exp_bucket + 1) {
+                    // [B2] Clamp negative skipped bucket routes to sentinel index n_exp_bucket (pass_map[n_exp_bucket] == -1).
+                    ggml_tensor * id_f   = ggml_cast(ctx0, flat_ids, GGML_TYPE_F32);
+                    ggml_tensor * valid  = ggml_step(ctx0, ggml_scale_bias(ctx0, id_f, 1.0f, 0.5f));
+                    ggml_tensor * inv_v  = ggml_scale_bias(ctx0, valid, -1.0f, 1.0f);
+                    ggml_tensor * safe_f = ggml_add(ctx0, ggml_mul(ctx0, id_f, valid), ggml_scale(ctx0, inv_v, (float) n_exp_bucket));
+                    flat_ids = ggml_cast(ctx0, safe_f, GGML_TYPE_I32);
+                }
+                flat_ids = ggml_reshape_1d(ctx0, flat_ids, ggml_nelements(flat_ids));
+                ggml_tensor * mapped = ggml_get_rows(ctx0, pass_map, flat_ids);
+                if (ggml_backend_supports_op(meta_be, mapped)) {
+                    ggml_backend_sched_set_tensor_backend(sched, mapped, meta_be);
+                    cb(mapped, "ffn_moe_ep2_ids_flat", il);
+                    ggml_build_forward_expand(gf, mapped);
+                    ep2_pass_ids = ggml_reshape_2d(ctx0, mapped, selected_experts->ne[0], selected_experts->ne[1]);
+                    cb(ep2_pass_ids, "ffn_moe_ep2_ids", il);
+                }
+            }
+        }
+    }
 
     cur = ggml_reshape_3d(ctx0, cur, n_embd, 1, n_tokens);
     ggml_tensor * const moe_in = cur;
@@ -4728,6 +4884,8 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
         // the whole routed part ran on the peer: the rows come back next to the rest of the layer
         experts = ggml_cont(ctx0, peer_rows);
         ggml_backend_sched_set_tensor_backend(sched, experts, moe_peer->main_backend(il));
+    } else if (ep2_pass_ids != nullptr) {
+        experts = build_experts(cur, selected_experts, ep2_pass_ids, false);
     } else {
         experts = build_experts(cur, selected_experts, cache.slots, true);
     }
@@ -4775,12 +4933,26 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
         cb(experts, "ffn_moe_post_exp_norm", il);
     }
 
+    const bool is_ep2_partial = moe_cache != nullptr && moe_cache->is_ep2() &&
+            (cache.slots != nullptr || ep2_pass_ids != nullptr);
     if (moe_defer_reduce) {
         GGML_ASSERT(!weight_before_ffn);
+        moe_last_ep2 = is_ep2_partial;
         return experts;
     }
 
-    return build_moe_reduce(experts, weight_before_ffn ? nullptr : weights, n_expert_used, il);
+    ggml_tensor * moe_out = build_moe_reduce(experts, weight_before_ffn ? nullptr : weights, n_expert_used, il);
+    if (is_ep2_partial) {
+        cb(moe_out, "ep_partial", il);
+        if (strncmp(moe_out->name, "ep_partial", 10) != 0) {
+            if (il >= 0) {
+                ggml_format_name(moe_out, "ep_partial-%d", il);
+            } else {
+                ggml_set_name(moe_out, "ep_partial");
+            }
+        }
+    }
+    return moe_out;
 }
 
 // the router weighting (weights null: applied before the FFN) and the sum over the routes of the expert outputs
@@ -4930,13 +5102,22 @@ llm_graph_moe_cache_slots llm_graph_context::build_moe_cache_slots(
          ggml_tensor * down_exps,
          ggml_tensor * gate_up_exps,
                 bool   cpu_part,
-                 int   il) const {
+                 int   il,
+         ggml_tensor * weights,
+                bool   allow_ssd_skip) const {
     if (moe_cache == nullptr) {
         return { nullptr, nullptr };
     }
+    const ggml_tensor * ref_w = down_exps ? down_exps : (gate_up_exps ? gate_up_exps : gate_exps);
+    const int32_t cache_il = moe_cache->layer_for_experts(ref_w, il);
+    if (cache_il < 0) {
+        return { nullptr, nullptr };
+    }
+    // Always update per-layer decode_weights (cleared to nullptr on prompt batches so prefill is 100% lossless).
+    moe_cache->set_decode_weights(cache_il, allow_ssd_skip ? weights : nullptr);
 
-    ggml_tensor * cpu_map  = cpu_part ? moe_cache->get_cpu_map(il, selected_experts->ne[1]) : nullptr;
-    ggml_tensor * slot_map = moe_cache->get_slot_map(il, selected_experts->ne[1], selected_experts->ne[0], cpu_map != nullptr);
+    ggml_tensor * cpu_map  = cpu_part ? moe_cache->get_cpu_map(cache_il, selected_experts->ne[1]) : nullptr;
+    ggml_tensor * slot_map = moe_cache->get_slot_map(cache_il, selected_experts->ne[1], selected_experts->ne[0], cpu_map != nullptr);
     if (slot_map == nullptr) {
         return { nullptr, nullptr };
     }
@@ -4950,38 +5131,54 @@ llm_graph_moe_cache_slots llm_graph_context::build_moe_cache_slots(
         }
         // the device of the cache must compute the matmul, else the scheduler copies the cache to another backend
         ggml_tensor * b = ggml_new_tensor_3d(ctx0, GGML_TYPE_F32, experts->ne[0], w == down_exps ? selected_experts->ne[0] : 1, selected_experts->ne[1]);
-        if (!ggml_backend_supports_op(moe_cache->backend(il), ggml_mul_mat_id(ctx0, experts, b, selected_experts))) {
+        if (!ggml_backend_supports_op(moe_cache->backend(cache_il), ggml_mul_mat_id(ctx0, experts, b, selected_experts))) {
             return { nullptr, nullptr };
         }
     }
 
-    ggml_tensor * ids = selected_experts;
-    if (!ggml_is_contiguous(ids)) {
-        ids = ggml_cont(ctx0, ids);
+    ggml_tensor * ids_2d = selected_experts;
+    if (!ggml_is_contiguous(ids_2d)) {
+        ids_2d = ggml_cont(ctx0, ids_2d);
     }
-    ids = ggml_reshape_1d(ctx0, ids, ggml_nelements(ids));
 
     // fork (ONEGRAPH, LLAMA_MOE_ONEGRAPH=1): decode lookups read a device copy of the slot maps; a host worker serves
-    // the misses, so no split starts here (nullptr when off or not applicable: the regular lookup below)
-    // Require graph-wide n_tokens <= 8 so a cropped final layer (crop_before_nextn) cannot use og_slots inside a graph
-    // whose uncropped layers ran the regular copy() path and mutated LRU state mid-graph.
+    // the misses, so no split starts here (nullptr when off or not applicable: the regular lookup below).
+    // moe-onegraph.cu handles negative/sentinel masked B2 bucket IDs directly (outputting -1 with 0 misses),
+    // so ONEGRAPH runs directly on raw 1D bucket IDs without extra sentinel-clamping graph ops.
     if (cpu_map == nullptr && n_tokens >= 1 && n_tokens <= 8 &&
             n_tokens * std::max(n_expert_used, selected_experts->ne[0]) <= GGML_MOE_OG_MAX_IDS) {
-        if (ggml_tensor * og = moe_cache->og_slots(ctx0, ids, il, selected_experts->ne[1], selected_experts->ne[0])) {
-            ggml_backend_sched_set_tensor_backend(sched, og, moe_cache->backend(il));
+        ggml_tensor * og_ids = ggml_reshape_1d(ctx0, ids_2d, ggml_nelements(ids_2d));
+        if (ggml_tensor * og = moe_cache->og_slots(ctx0, og_ids, cache_il, selected_experts->ne[1], selected_experts->ne[0])) {
+            ggml_backend_sched_set_tensor_backend(sched, og, moe_cache->backend(cache_il));
             cb(og, "ffn_moe_og_slots", il);
             ggml_build_forward_expand(gf, og);
             return { ggml_reshape_2d(ctx0, og, selected_experts->ne[0], selected_experts->ne[1]), nullptr };
         }
     }
 
+    // [B2] When slot_map carries an extra sentinel row at index n_exp (value -1) for static 2-bucket
+    // hot/cold splits, clamp negative skipped route IDs on the 2D [n_used, n_tokens] tensor BEFORE
+    // ggml_reshape_1d so llama_moe_cache::impl::copy() still sees sel->op == GGML_OP_RESHAPE with
+    // sel->src[0]->ne[0..1] == {n_used, n_tokens}.
+    const int64_t n_exp_bucket = ref_w ? ref_w->ne[2] : 0;
+    const bool is_bucket_sentinel = (n_exp_bucket > 0 && slot_map->ne[1] == n_exp_bucket + 1);
+    ggml_tensor * safe_2d = ids_2d;
+    if (is_bucket_sentinel) {
+        ggml_tensor * id_f   = ggml_cast(ctx0, ids_2d, GGML_TYPE_F32);
+        ggml_tensor * valid  = ggml_step(ctx0, ggml_scale_bias(ctx0, id_f, 1.0f, 0.5f)); // 1 if id >= 0 else 0
+        ggml_tensor * inv_v  = ggml_scale_bias(ctx0, valid, -1.0f, 1.0f);
+        ggml_tensor * safe_f = ggml_add(ctx0, ggml_mul(ctx0, id_f, valid), ggml_scale(ctx0, inv_v, (float) n_exp_bucket));
+        safe_2d = ggml_cast(ctx0, safe_f, GGML_TYPE_I32);
+    }
+    ggml_tensor * lookup_ids = ggml_reshape_1d(ctx0, safe_2d, ggml_nelements(safe_2d));
+
     // the slot map is a host weight, so the scheduler starts a new split here and copies it with the copy callback
     // the callback reads the selected experts, uploads the missing ones and updates the slot map
-    ggml_tensor * slots = ggml_get_rows(ctx0, slot_map, ids); // [1, n_expert_used*n_tokens]
-    if (!ggml_backend_supports_op(moe_cache->backend(il), slots)) {
+    ggml_tensor * slots = ggml_get_rows(ctx0, slot_map, lookup_ids); // [1, n_expert_used*n_tokens]
+    if (!ggml_backend_supports_op(moe_cache->backend(cache_il), slots)) {
         return { nullptr, nullptr };
     }
-    ggml_backend_sched_set_tensor_backend(sched, slots, moe_cache->backend(il));
+    ggml_backend_sched_set_tensor_backend(sched, slots, moe_cache->backend(cache_il));
     cb(slots, "ffn_moe_slots", il);
 
     // add the lookup now: the transform of a Hadamard-folded expert reads host weights and would start its split first
@@ -4990,7 +5187,7 @@ llm_graph_moe_cache_slots llm_graph_context::build_moe_cache_slots(
     // the misses computed from the host experts, read after the lookup has picked them
     ggml_tensor * cpu_ids = nullptr;
     if (cpu_map != nullptr) {
-        cpu_ids = ggml_get_rows(ctx0, cpu_map, ids); // [1, n_expert_used*n_tokens]
+        cpu_ids = ggml_get_rows(ctx0, cpu_map, lookup_ids); // [1, n_expert_used*n_tokens]
         cpu_ids = ggml_reshape_2d(ctx0, cpu_ids, selected_experts->ne[0], selected_experts->ne[1]);
     }
 

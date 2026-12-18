@@ -48,4 +48,5 @@ void ggml_cuda_ar_fuse_norm_launch(
     uint64_t         timeout_ns,
     uint32_t       * err_mine,
     cudaStream_t     stream,
-    const ggml_cuda_ar_sandwich_args * sw = nullptr); // non-null: sandwich-norm epilogue (allreduce-fuse-sandwich.cuh)
+    const ggml_cuda_ar_sandwich_args * sw = nullptr, // non-null: sandwich-norm epilogue (allreduce-fuse-sandwich.cuh)
+    bool             is_p2p = false);

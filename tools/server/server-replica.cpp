@@ -51,8 +51,7 @@ bool auto1_model_ok(const std::string & path, std::string & arch_out, bool * loo
     if (looped_out) {
         *looped_out = false;
     }
-    gguf_init_params gp = { /*no_alloc =*/ true, /*ctx =*/ nullptr };
-    gguf_context * g = gguf_init_from_file(path.c_str(), gp);
+    gguf_context * g = llama_model_load_metadata(path.c_str());
     if (g == nullptr) {
         return false;
     }
@@ -184,8 +183,7 @@ static bool onegpu_params_ok(const common_params & p) {
 // qwen4exp file with experts (expert_count > 0), by metadata only; arch_out gets the architecture name, n_layer_out the
 // block count (0 when absent) so a partial -ngl N can be told from "all layers"
 static bool onegpu_moe_model_ok(const std::string & path, std::string & arch_out, uint32_t * n_layer_out = nullptr) {
-    gguf_init_params gp = { /*no_alloc =*/ true, /*ctx =*/ nullptr };
-    gguf_context * g = gguf_init_from_file(path.c_str(), gp);
+    gguf_context * g = llama_model_load_metadata(path.c_str());
     if (g == nullptr) {
         return false;
     }

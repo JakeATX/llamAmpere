@@ -3,6 +3,7 @@
 #include "llama-impl.h"
 #include "llama-model.h"
 #include "llama-moe-arena.h"
+#include "llama-moe-ram-tier.h"
 
 #include <algorithm>
 #include <cerrno>
@@ -57,9 +58,18 @@ bool ink_host_is_cuda_host(const ggml_tensor * t) {
     return strstr(bname, "CUDA_Host") != nullptr;
 }
 
-// gate_up, gate, up, down: the streamer's order
+// gate_up, gate, up, down: the streamer's order (includes B2 static 2-bucket hot/cold tensors when split)
 std::vector<ggml_tensor *> ink_host_layer_experts_impl(const llama_layer & layer) {
     std::vector<ggml_tensor *> res;
+    if (layer.has_moe_bucket_split()) {
+        for (ggml_tensor * t : { layer.ffn_gate_up_exps_hot, layer.ffn_gate_exps_hot, layer.ffn_up_exps_hot, layer.ffn_down_exps_hot,
+                                 layer.ffn_gate_up_exps_cold, layer.ffn_gate_exps_cold, layer.ffn_up_exps_cold, layer.ffn_down_exps_cold }) {
+            if (t != nullptr) {
+                res.push_back(t);
+            }
+        }
+        return res;
+    }
     for (ggml_tensor * t : { layer.ffn_gate_up_exps, layer.ffn_gate_exps, layer.ffn_up_exps, layer.ffn_down_exps }) {
         if (t != nullptr) {
             res.push_back(t);
@@ -398,7 +408,7 @@ size_t llama_ink_host_layer_span(const void * ptr, ggml_backend_buffer_type_t bu
 }
 
 void llama_ink_host_prepare(const llama_model & model, ggml_backend_buffer_type_t buft_dev) {
-    if (model.ink_host_pin() || model.hparams.n_expert == 0) {
+    if (model.ink_host_pin() || model.hparams.n_expert == 0 || llama_moe_ram_tier_global() != nullptr) {
         return;
     }
     if (const auto * ink_buf = model.ink_host_buffer()) {

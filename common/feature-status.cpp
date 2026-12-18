@@ -1,4 +1,5 @@
-// fork (FEATLOG): startup feature status block + FEATURE-WHY-NOT lines (see feature-status.h)
+// fork (FEATLOG): startup feature status block + FEATURE-WHY-NOT lines (see feature-status.h); on by default,
+// LLAMA_LOG_FEATURES=0 silences it
 
 #include "feature-status.h"
 
@@ -8,6 +9,8 @@
 #include "gguf.h"
 
 #include <algorithm>
+#include <atomic>
+#include <cctype>
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
@@ -73,7 +76,22 @@ std::string top_types(const common_feature_census & c, bool expert) {
     return s.empty() ? "none" : s;
 }
 
+// a UTF-8 path from the environment: on Windows the narrow string would go through the ANSI code page
+std::filesystem::path map_path(const char * p) {
+#if defined(_WIN32)
+    return std::filesystem::u8path(p);
+#else
+    return std::filesystem::path(p);
+#endif
+}
+
 bool read_one(const std::string & path, common_feature_census & c, int & n_split) {
+    {
+        std::error_code ec;
+        if (std::filesystem::is_directory(map_path(path.c_str()), ec)) {
+            return false;
+        }
+    }
     ggml_context * meta = nullptr;
     gguf_init_params gp = { /*no_alloc =*/ true, /*ctx =*/ &meta };
     gguf_context * g = gguf_init_from_file(path.c_str(), gp);
@@ -104,6 +122,16 @@ long long env_ll(const char * name, long long def) {
 
 } // namespace
 
+bool common_feature_status_enabled() {
+    const char * v = getenv("LLAMA_LOG_FEATURES");
+    if (!v) {
+        return true;
+    }
+    std::string l = v;
+    std::transform(l.begin(), l.end(), l.begin(), [](unsigned char c) { return (char) std::tolower(c); });
+    return !(l == "0" || l == "off" || l == "false" || l == "no");
+}
+
 common_feature_census common_feature_read_census(const std::string & path) {
     common_feature_census c;
     int n_split = 1;
@@ -129,10 +157,10 @@ common_feature_census common_feature_read_census(const std::string & path) {
 }
 
 common_feature_eval common_feature_status_eval(const common_params & params, uint32_t ub, bool moe,
-                                               const common_feature_census & wc) {
+                                               const common_feature_census & wc, const common_feature_extra & ex) {
     common_feature_eval out;
     auto row = [&](const char * state, const char * name, const std::string & why) {
-        out.rows.push_back(string_format("  [%-5s] %-11s %s", state, name, why.c_str()));
+        out.rows.push_back(string_format("  [%-5s] %-12s %s", state, name, why.c_str()));
     };
     auto no_op = [&](const char * name, const std::string & why) {
         row("NO-OP", name, why);
@@ -162,7 +190,7 @@ common_feature_eval common_feature_status_eval(const common_params & params, uin
                   "tensors of those types are MoE expert matmuls, which DENSE_TC excludes", n_exp).c_str() : ""));
         } else {
             row(!wc.ok ? "SET" : mode > 0 ? "ON" : "AUTO", "DENSE_TC", string_format("%s, %s eligible dense weights, >= %lld tokens (-ub %u)%s",
-                mode > 0 ? "forced; the [DENSE_TC] start line confirms the card took it" : "probe decides, see the [DENSE_TC] line",
+                mode > 0 ? "forced; the backend start line for this switch confirms the card took it" : "probe decides, see the backend start line for this switch",
                 wc.ok ? std::to_string(n_dense).c_str() : "weights not checked:", min_tc, ub, moe ? "; MoE expert matmuls excluded" : ""));
         }
     }
@@ -178,7 +206,7 @@ common_feature_eval common_feature_status_eval(const common_params & params, uin
                 no_op("AIT_F16SLAB", "GGML_CUDA_AIT_F16SLAB_MIN_N is set but GGML_CUDA_AIT_F16SLAB is unset/0: set it to 1 "
                       "(FP32 accumulate) or 2 (FP16 accumulate)");
             } else {
-                row("OFF", "AIT_F16SLAB", "opt-in (GGML_CUDA_AIT_F16SLAB=1 FP32-acc, 2 FP16-acc)");
+                row("OFF", "AIT_F16SLAB", "opt-in (GGML_CUDA_AIT_F16SLAB=1 = FP32 accumulate, 2 = FP16 accumulate)");
             }
         } else if (mode != 1 && mode != 2) {
             no_op("AIT_F16SLAB", string_format("GGML_CUDA_AIT_F16SLAB=%s is not 1 or 2: off", e));
@@ -192,7 +220,7 @@ common_feature_eval common_feature_status_eval(const common_params & params, uin
                   top_types(wc, false).c_str()));
         } else {
             row(wc.ok ? "ON" : "SET", "AIT_F16SLAB", string_format("mode %d, %s eligible dense weights, >= %lld tokens (-ub %u); the first "
-                "launch prints AITF16SLAB ENGAGED", mode, wc.ok ? std::to_string(n_dense).c_str() : "weights not checked:", min_n, ub));
+                "real slab launch logs its own line", mode, wc.ok ? std::to_string(n_dense).c_str() : "weights not checked:", min_n, ub));
         }
     }
     // dynamic ub ladder (UBDEFAULT; same rule as the DEFPATH report)
@@ -201,8 +229,12 @@ common_feature_eval common_feature_status_eval(const common_params & params, uin
         const char * l = getenv("LLAMA_DEEPCTX_LADDER");
         const bool ubdef = !(u && u[0] == '0');
         const bool on = ubdef ? (!l || !l[0] || strcmp(l, "0") != 0) : (l && strcmp(l, "1") == 0);
-        row(on ? "ON" : "OFF", "ub ladder", string_format("-ub %u now%s", ub, on ? "; steps down when the next ub does not fit"
-            : (ubdef ? "; LLAMA_DEEPCTX_LADDER=0" : "; LLAMA_UBDEFAULT=0")));
+        if (params.embedding) { // the context runs the ladder only for generation contexts
+            row("N/A", "ub ladder", string_format("-ub %u fixed: embedding / non-generation run", ub));
+        } else {
+            row(on ? "ON" : "OFF", "ub ladder", string_format("-ub %u now%s", ub, on ? "; steps down when the next ub does not fit"
+                : (ubdef ? "; LLAMA_DEEPCTX_LADDER=0" : "; LLAMA_UBDEFAULT=0")));
+        }
     }
     // SJ-KVaRN KV cache
     if (params.sj_kvarn_bits_k > 0 || params.sj_kvarn_bits_v > 0) {
@@ -218,12 +250,44 @@ common_feature_eval common_feature_status_eval(const common_params & params, uin
     } else if (params.moe_cache.mode == COMMON_MOE_CACHE_MODE_OFF || params.moe_cache_size == SIZE_MAX) {
         row("OFF", "MoE cache", "--moe-cache off");
     } else if (params.moe_cache_size > 0) {
-        row("ON", "MoE cache", string_format("%zu MiB requested; see the [moe-cache] lines", params.moe_cache_size >> 20));
+        row("ON", "MoE cache", string_format("%zu MiB requested; see the cache summary lines", params.moe_cache_size >> 20));
     } else {
         const char * a = getenv("LLAMA_MOE_CACHE_AUTO");
         const bool off = a && strcmp(a, "0") == 0;
         row(off ? "OFF" : "AUTO", "MoE cache", off ? "LLAMA_MOE_CACHE_AUTO=0" :
-            "engages only when experts stay in host RAM; see the [moe-cache] lines");
+            "fires only when experts stay in host RAM; see the cache summary lines");
+    }
+    // card preset: which defaults it set (the --flag list the preset added; flags the user gave themselves are not in it)
+    {
+        if (params.card_preset.empty()) {
+            row("OFF", "preset", "no --preset: engine / arch-table defaults");
+        } else {
+            std::string f = params.card_preset_flags;
+            const size_t b = f.find_first_not_of(' ');
+            f = b == std::string::npos ? "" : f.substr(b);
+            row("ON", "preset", string_format("%s%s%s%s; defaults it set: %s", params.card_preset.c_str(),
+                params.card_preset_headless ? ", headless" : "", params.card_preset_kv_default ? "" : ", KV type from user",
+                params.card_preset_ctx_default ? ", ctx from preset" : ", ctx from user", f.empty() ? "none (all given explicitly)" : (f.size() > 160 ? f.substr(0, 157) + "..." : f).c_str()));
+        }
+    }
+    // prompt cache: only llama-server builds one; it sizes the RAM tier later (load_model lines), the disk tier sits on top of the RAM tier
+    {
+        if (!ex.server) {
+            row("N/A", "prompt cache", "llama-server only");
+        } else if (params.cache_ram_mib == 0) {
+            row("OFF", "prompt cache", "--cache-ram 0: no RAM tier, so no disk tier either (the disk tier needs the RAM tier)");
+        } else if (params.kv_stream_arena_mib > 0) {
+            row("OFF", "prompt cache", "block KV streaming (--kv-stream-arena-mib): its state cannot be saved, the server turns the cache off");
+        } else if (ex.decision_model && !params.cache_ram_explicit) {
+            row("OFF", "prompt cache", "decision model: off unless --cache-ram N is given");
+        } else {
+            const bool disk = params.cache_disk && params.cache_disk_mib != 0;
+            std::string ram = params.cache_ram_mib == COMMON_CACHE_RAM_AUTO ? "auto-sized from host RAM" :
+                              params.cache_ram_mib < 0 ? "half of the free host RAM" : string_format("%d MiB", params.cache_ram_mib);
+            row("ON", "prompt cache", "requested: RAM tier " + ram + "; " +
+                (!disk ? std::string("disk tier off") : params.cache_disk_mib < 0 ? std::string("disk tier unlimited") :
+                 string_format("disk tier %d MiB", params.cache_disk_mib)) + "; the server's load_model lines give the final sizes");
+        }
     }
     // MTP / draft model
     {
@@ -233,7 +297,14 @@ common_feature_eval common_feature_status_eval(const common_params & params, uin
                 types += (types.empty() ? "" : ",") + common_speculative_type_to_str(t);
             }
         }
-        row(types.empty() ? "OFF" : "ON", "MTP/draft", types.empty() ? "no drafter (--spec-type)" : types);
+        const char * fb = params.speculative.auto_qwen4_dflash2 ? " (the server may fall back to built-in MTP: see its speculative lines)" : "";
+        row(types.empty() ? "OFF" : "ON", "MTP/draft", types.empty() ? std::string("no drafter (--spec-type)") : types + fb);
+        if (!types.empty()) {
+            const auto & sp = params.sampling;
+            row(sp.spec_lossy ? "ON" : "OFF", "mode bias", sp.spec_lossy ?
+                string_format("mode-biased accept, kappa %.2f%s", sp.spec_mb_kappa, sp.spec_lossy_explicit ? " (--spec-mb-mtp)" : " (MTP/DSpark default; --no-spec-mb-mtp = exact)") :
+                std::string(sp.spec_lossy_explicit ? "exact accept (--no-spec-mb-mtp)" : "exact accept"));
+        }
     }
     // LSA (latent sparse attention): same mode parse as src/llama-lsa.cpp llama_lsa_cfg(); oracle/mass run mapless
     {
@@ -248,7 +319,7 @@ common_feature_eval common_feature_status_eval(const common_params & params, uin
             row("OFF", "LSA", "--attn-sparse none");
         } else if (!in(k_on) && !in(k_nomap)) {
             no_op("LSA", string_format("unknown LLAMA_LSA_MODE=%s: LSA stays off (lsa, lsa-pos, lsa-oracle, ...)", m));
-        } else if (map && !std::filesystem::is_regular_file(map, ec)) {
+        } else if (map && !std::filesystem::is_regular_file(map_path(map), ec)) {
             no_op("LSA", string_format("LLAMA_LSA_MAP=%s is not a readable file: LSA turns off; fix --attn-sparse-map", map));
         } else if (!map && !in(k_nomap)) {
             no_op("LSA", string_format("LLAMA_LSA_MODE=%s needs a map: give --attn-sparse-map", m));
@@ -259,39 +330,57 @@ common_feature_eval common_feature_status_eval(const common_params & params, uin
     // tensor-core rate probe (the unlock state is printed by the probe itself; dense-tc.cu runs it for values > 0)
     {
         const bool on = env_ll("GGML_CUDA_TC_RATE_PROBE", 0) > 0;
-        row(on ? "ON" : "OFF", "TC unlock", on ? "probe runs: see the [TC_RATE] line (unlocked yes/no per card)"
-            : "probe not run (GGML_CUDA_TC_RATE_PROBE=1 prints the FP16/BF16 tensor-core rate per card)");
+        row(on ? "ON" : "OFF", "TC unlock", on ? "probe runs: its result line says unlocked yes/no per card"
+            : "probe not run (opt-in env switch in ggml-cuda/dense-tc.cu prints the FP16/BF16 tensor-core rate per card)");
     }
     return out;
 }
 
 void common_feature_status_report(const common_params & params, const llama_model * model, const llama_context * ctx) {
-    static bool done = false;
-    const char * flag = getenv("LLAMA_LOG_FEATURES");
-    if (done || !flag || strcmp(flag, "1") != 0 || !model || !ctx) {
+    static std::atomic<bool> done{false};
+    if (!common_feature_status_enabled() || !model || !ctx || done.exchange(true)) {
         return;
     }
-    done = true;
 
-    const common_feature_census wc = common_feature_read_census(params.model.path);
+    // The tensor-table census is only worth a second GGUF header read when a weight-dependent switch is set.
+    const bool need_census = env_str("GGML_CUDA_DENSE_TC") || env_str("GGML_CUDA_DENSE_TC_MIN") ||
+                             env_str("GGML_CUDA_AIT_F16SLAB") || env_str("GGML_CUDA_AIT_F16SLAB_MIN_N");
+    const common_feature_census wc = need_census ? common_feature_read_census(params.model.path) : common_feature_census{};
     char buf[64] = {0};
     const std::string arch = llama_model_meta_val_str(model, "general.architecture", buf, sizeof(buf)) > 0 ? buf : "";
     const bool moe = count_if(wc, true, any_tensor) > 0 ||
                      (llama_model_meta_val_str(model, (arch + ".expert_count").c_str(), buf, sizeof(buf)) > 0 && atoi(buf) > 0);
-    const common_feature_eval ev = common_feature_status_eval(params, llama_n_ubatch(ctx), moe, wc);
+    common_feature_extra ex;
+    ex.server         = params.feature_status_server;
+    ex.decision_model = common_get_decision_type(model) != COMMON_DECISION_TYPE_NONE;
+    const common_feature_eval ev = common_feature_status_eval(params, llama_n_ubatch(ctx), moe, wc, ex);
 
-    std::string weights = "GGUF tensor tables unreadable: no weight-based verdicts";
+    std::string weights = "not read, no weight switch is set";
+    if (need_census) {
+        weights = "GGUF tensor tables unreadable: no weight-based verdicts";
+    }
     if (wc.ok) {
         weights = "dense " + top_types(wc, false);
         if (moe) {
             weights += ", experts " + top_types(wc, true);
         }
     }
-    LOG_WRN("features (LLAMA_LOG_FEATURES=1; per-arch switches: see the engaged path block; weights: %s):\n", weights.c_str());
+    // llama-cli keeps the log at error level by default; show this block (only) at warn level
+    const int saved = common_log_get_verbosity_thold();
+    const bool lift = params.feature_status_force_visible && saved < LOG_LEVEL_WARN;
+    if (lift) {
+        common_log_set_verbosity_thold(LOG_LEVEL_WARN);
+    }
+    LOG_WRN("features (LLAMA_LOG_FEATURES=0 hides this; per-arch switches: see the DEFPATH block; weights: %s):\n", weights.c_str());
     for (const auto & r : ev.rows) {
         LOG_WRN("%s\n", r.c_str());
     }
     for (const auto & w : ev.why_not) {
         LOG_WRN("%s\n", w.c_str());
+    }
+    if (lift) {
+        // no flush: the threshold is read when a line is added (the worker only filters DEBUG), and a flush would
+        // resume a log that --log-disable paused
+        common_log_set_verbosity_thold(saved);
     }
 }

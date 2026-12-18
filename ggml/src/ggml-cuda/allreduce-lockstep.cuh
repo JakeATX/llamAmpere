@@ -72,7 +72,8 @@ void ggml_cuda_ar_lockstep_grid(
     size_t chunk_elems,
     size_t wire_elem_bytes,
     int  * n_blocks_out,
-    int  * block_threads_out);
+    int  * block_threads_out,
+    bool   is_p2p = false);
 
 // Launch one lockstep chunked AllReduce kernel on `stream`.
 // Arithmetic matches ggml_cuda_ar_kernel bit-for-bit; requires no host sync.
@@ -108,4 +109,5 @@ void ggml_cuda_ar_lockstep_launch_l2pf(
     uint32_t                     * err_mine,
     const ggml_cuda_ar_l2pf_desc * pf_desc,
     int                            n_pf_blocks,
-    cudaStream_t                   stream);
+    cudaStream_t                   stream,
+    bool                           is_p2p = false);

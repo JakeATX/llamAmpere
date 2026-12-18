@@ -4,6 +4,7 @@
 
 #include "build-info.h"
 #include "common.h"
+#include "decensor.h"
 #include "arch-defaults.h"
 #include "feature-status.h"
 
@@ -1332,12 +1333,7 @@ common_decision_type common_get_decision_type(const struct llama_model * model) 
 common_gguf_info common_get_gguf_info(const std::string & fname) {
     common_gguf_info info;
 
-    struct gguf_init_params gguf_params = {
-        /* .no_alloc = */ true,
-        /* .ctx      = */ nullptr,
-    };
-
-    gguf_context_ptr gguf_ctx(gguf_init_from_file(fname.c_str(), gguf_params));
+    gguf_context_ptr gguf_ctx(llama_model_load_metadata(fname.c_str()));
     if (!gguf_ctx) {
         return info; // missing or unreadable file
     }
@@ -1442,12 +1438,17 @@ static void common_moe_cache_auto_reserve_set(const std::string & mib) {
     common_set_env("LLAMA_MOE_CACHE_AUTO_RESERVE_MIB", mib);
 }
 
+static void common_moe_cache_auto_reserve_dev_set(const std::string & dev_spec) {
+    common_set_env("LLAMA_MOE_CACHE_AUTO_RESERVE_DEV_MIB", dev_spec);
+}
+
 static const char * const g_fit_env_names[] = {
     "LLAMA_MOE_ARENA",
     "LLAMA_MOEPLACE",
     "LLAMA_ELASTIC_KV_MU_PCT",
     "LLAMA_ELASTIC_KV_KEEP_MIB",
     "LLAMA_MOE_CACHE_AUTO_RESERVE_MIB",
+    "LLAMA_MOE_CACHE_AUTO_RESERVE_DEV_MIB",
     "LLAMA_MOE_CACHE_AUTO_MMPROJ_MIB",
     "LLAMA_LSA_RESIDENT_MARGIN_MIB",
     "LLAMA_LSA_RESIDENT_MARGIN_FROM",
@@ -1560,9 +1561,10 @@ size_t common_kvgpu_auto_size_margin_bytes(size_t fit_target_bytes, uint32_t n_s
 int common_default_draft_window_cap(int n_parallel, bool small_card) {
     const int np = std::max(1, n_parallel);
     if (small_card) {
-        // Small cards (8 / 10 / 12 GB): 64K / 96K / 128K / 160K total for 1 / 2 / 3 / 4+ users,
-        // split evenly per user (65536 / 49152 / 43008 / 40960 / 163840/np), floor 4096.
-        const int total_budget = np == 1 ? 65536 : (np == 2 ? 98304 : (np == 3 ? 131072 : 163840));
+        // Small cards (< 16 GiB: 8 / 10 / 12 GB, 360-448 GB/s): 16K + 128 sinks for 1 user keeps ~96% of 64K
+        // MTP acceptance while outperforming 64K and 4K on deep decode speed and saving ~240 MiB VRAM.
+        // Multi-user keeps <= 32K total split evenly (12288 / 10240 / 8192 / 4096), floor 4096.
+        const int total_budget = np == 1 ? 16384 : (np == 2 ? 24576 : 32768);
         const int aligned = ((total_budget / np) / 1024) * 1024;
         return std::max(4096, aligned);
     }
@@ -2386,7 +2388,10 @@ static void common_apply_qwen4_mtp_draft_cap(
             COMMON_SPECULATIVE_TYPE_DRAFT_MTP) != params.speculative.types.end() ||
                            std::find(params.speculative.types.begin(), params.speculative.types.end(),
             COMMON_SPECULATIVE_TYPE_DRAFT_MTP_ADAPTIVE) != params.speculative.types.end();
-    const bool small_card_budget = common_is_small_card_preset_or_gpu(params);
+    const int np = std::max(1, params.n_parallel);
+    const bool small_card_lt16 = common_is_small_card_preset_or_gpu(params);
+    const bool card_16g_mu     = !small_card_lt16 && np > 1 && string_starts_with(params.card_preset, "16");
+    const bool small_card_budget = small_card_lt16 || card_16g_mu;
     const bool card_ok = params.card_preset.empty() || string_starts_with(params.card_preset, "24") ||
             string_starts_with(params.card_preset, "16qwen4") ||
             (small_card_budget && params.speculative.draft.attn_window == 0);
@@ -2402,7 +2407,6 @@ static void common_apply_qwen4_mtp_draft_cap(
     auto is_off = [](const std::string & v) { return v == "off" || v == "0" || v == "false" || v == "no"; };
     const std::string cap_env = lower_env("LLAMA_DRAFT_WINDOW_CAP");
     const bool cap_off = is_off(cap_env) || is_off(lower_env("LLAMA_PRESET_MU_WIN0"));
-    const int np = std::max(1, params.n_parallel);
     const uint32_t eff_ctx = cparams.n_ctx > 0 ? cparams.n_ctx : info.n_ctx_train;
     const int n_slot = eff_ctx > 0 ? (int) (eff_ctx / (params.kv_unified ? 1 : np)) : 0;
     // Apply the default drafter KV budget cap on non-DSJ MTP heads (e.g. qwen4exp at -np 1 where arg.cpp
@@ -2411,7 +2415,9 @@ static void common_apply_qwen4_mtp_draft_cap(
     if (!cap_off && !params.speculative.draft.sj_kvarn && params.speculative.draft.attn_window == 0 &&
             info.arch == "qwen4exp" && n_slot > 0) {
         const bool cap_default = cap_env.empty() || cap_env == "on" || cap_env == "true" || cap_env == "yes";
-        const int default_cap  = common_default_draft_window_cap(np, small_card_budget);
+        const int default_cap  = card_16g_mu
+                ? std::max(4096, ((65536 / np) / 1024) * 1024)
+                : common_default_draft_window_cap(np, small_card_lt16);
         const int cap = cap_default ? default_cap : std::max(0, std::atoi(cap_env.c_str()));
         if (cap > 0 && n_slot > cap) {
             params.speculative.draft.attn_window = cap;
@@ -2542,6 +2548,7 @@ void common_fit_apply(common_params & params, llama_model_params & mparams, llam
         size_t verified_free_min = 0;
         size_t verified_full_kv_past_margin = 0;
         size_t extra_device_bytes = 0;
+        std::vector<std::pair<std::string, size_t>> extra_device_bytes_by_name;
         common_fit_moe_placement moe_placement;
         const auto moe_mode = ncmoe_auto ? COMMON_FIT_MOE_AUTO :
             params.n_cpu_moe_set ? COMMON_FIT_MOE_EXPLICIT : COMMON_FIT_MOE_DEFAULT;
@@ -2552,6 +2559,7 @@ void common_fit_apply(common_params & params, llama_model_params & mparams, llam
             verified_free_min = 0;
             verified_full_kv_past_margin = 0;
             extra_device_bytes = 0;
+            extra_device_bytes_by_name.clear();
             common_fit_draft_extra_state draft_state;
             const auto * draft_extra = common_fit_build_draft_extra(params, /*force_single_parallel_dft=*/false, draft_state);
 
@@ -2561,8 +2569,10 @@ void common_fit_apply(common_params & params, llama_model_params & mparams, llam
                 params.tensor_buft_overrides.data(),
                 // fork (INKSMALL2): *ink presets cache experts in llama_moe_cache (sized after the fit from what it leaves
                 // free); the provider pool allocates nothing there, so its 1 GiB minimum must not fail the 8 GB boot fit.
-                // 24ink keeps every expert on the GPU and takes the default path.
-                string_ends_with(params.card_preset, "ink") && params.card_preset != "24ink" ? nullptr : &params.moe_cache,
+                // 24ink keeps every expert on the GPU and takes the default path. Small *qwen4 presets pass &params.moe_cache
+                // so try_partial cannot disable llama_moe_cache (fit.cpp skips the provider floor unless binding).
+                (string_ends_with(params.card_preset, "ink") && params.card_preset != "24ink")
+                    ? nullptr : &params.moe_cache,
                 fit_targets.data(),
                 params.fit_params_min_ctx,
                 draft_extra,
@@ -2570,7 +2580,7 @@ void common_fit_apply(common_params & params, llama_model_params & mparams, llam
                 &fit_margins_verified, params.card_preset_ctx_default ? cparams.n_ctx : 0, params.card_preset_fit_target,
                 &verified_free_min, draft_state.active ? &extra_device_bytes : nullptr,
                 allow_kv_share_stepdown, skip_partial_moe ? COMMON_FIT_MOE_EXPLICIT : moe_mode, &moe_placement, params.kv_gpu_tokens_explicit, params.op_offload_explicit,
-                &verified_full_kv_past_margin);
+                &verified_full_kv_past_margin, draft_state.active ? &extra_device_bytes_by_name : nullptr);
         };
         // fork (KVGPU, COORD 12-04): Qwen4 with SJ-KVaRN 4/4 QSA KV. The default --kv-gpu-tokens 32768 seals older QSA cells
         // into pinned host RAM even when the whole body fits on the card; decode attention then reads host pages in the
@@ -2820,8 +2830,23 @@ void common_fit_apply(common_params & params, llama_model_params & mparams, llam
             const size_t mib = std::max<size_t>((extra_device_bytes + (1u << 20) - 1) / (1u << 20) + pad_mib, min_mib);
             params.moe_cache.auto_reserve_mib = (uint32_t) mib;
             common_moe_cache_auto_reserve_set(std::to_string(mib));
-            COM_INF("%s at ctx %u: %zu MiB of VRAM (fit measurement) stay out of the auto-sized expert cache\n",
-                    has_draft ? "drafter" : "built-in MTP", cparams.n_ctx, mib - pad_mib);
+            if (!extra_device_bytes_by_name.empty()) {
+                std::string dev_spec;
+                for (const auto & [dname, dbytes] : extra_device_bytes_by_name) {
+                    const size_t dmib = dbytes > 0 ? ((dbytes + (1u << 20) - 1) / (1u << 20) + pad_mib) : 0;
+                    if (!dev_spec.empty()) {
+                        dev_spec += ",";
+                    }
+                    dev_spec += dname + "=" + std::to_string(dmib);
+                }
+                common_moe_cache_auto_reserve_dev_set(dev_spec);
+                COM_INF("%s at ctx %u: %zu MiB of VRAM (fit measurement; per-device: %s) stay out of the auto-sized expert cache\n",
+                        has_draft ? "drafter" : "built-in MTP", cparams.n_ctx, mib - pad_mib, dev_spec.c_str());
+            } else {
+                common_moe_cache_auto_reserve_dev_set("");
+                COM_INF("%s at ctx %u: %zu MiB of VRAM (fit measurement) stay out of the auto-sized expert cache\n",
+                        has_draft ? "drafter" : "built-in MTP", cparams.n_ctx, mib - pad_mib);
+            }
         }
         *verify_compact_fit_safe = common_fit_verify_compact_margins(fit_margins_verified, fit_targets,
             vram_floor, params.card_preset_fit_target, verified_free_min);
@@ -2836,6 +2861,10 @@ void common_fit_apply(common_params & params, llama_model_params & mparams, llam
         }
         common_fit_rethrow_if_missing_ple(fit_status, params);
         if (fit_status == COMMON_PARAMS_FIT_STATUS_ERROR) {
+            const char * fit_err = common_fit_last_error();
+            if (fit_err && std::strstr(fit_err, "LLAMA_DSV41_EP2=1") != nullptr) {
+                throw std::runtime_error(fit_err);
+            }
             throw std::runtime_error(
                 "failed to fit parameters to device memory (hard error); retry with -fit off");
         }
@@ -3220,8 +3249,9 @@ common_init_result::common_init_result(common_params & params, bool model_only) 
     const std::string pre_df2_arena   = params.speculative.auto_qwen4_dflash2 ? common_get_env("LLAMA_MOE_ARENA") : std::string{};
     const std::string pre_df2_mupct   = params.speculative.auto_qwen4_dflash2 ? common_get_env("LLAMA_ELASTIC_KV_MU_PCT") : std::string{};
     const std::string pre_df2_keep    = params.speculative.auto_qwen4_dflash2 ? common_get_env("LLAMA_ELASTIC_KV_KEEP_MIB") : std::string{};
-    const std::string pre_df2_res_env = params.speculative.auto_qwen4_dflash2 ? common_get_env("LLAMA_MOE_CACHE_AUTO_RESERVE_MIB") : std::string{};
-    const std::string pre_df2_res_g   = g_moe_cache_auto_reserve_mib;
+    const std::string pre_df2_res_env     = params.speculative.auto_qwen4_dflash2 ? common_get_env("LLAMA_MOE_CACHE_AUTO_RESERVE_MIB") : std::string{};
+    const std::string pre_df2_res_dev_env = params.speculative.auto_qwen4_dflash2 ? common_get_env("LLAMA_MOE_CACHE_AUTO_RESERVE_DEV_MIB") : std::string{};
+    const std::string pre_df2_res_g       = g_moe_cache_auto_reserve_mib;
 
     auto mparams = common_model_params_to_llama(params);
     auto cparams = common_context_params_to_llama(params);
@@ -3283,6 +3313,7 @@ common_init_result::common_init_result(common_params & params, bool model_only) 
         common_set_env("LLAMA_ELASTIC_KV_MU_PCT", pre_df2_mupct);
         common_fit_set_elastic_keep_mib(pre_df2_keep);
         common_set_env("LLAMA_MOE_CACHE_AUTO_RESERVE_MIB", pre_df2_res_env);
+        common_set_env("LLAMA_MOE_CACHE_AUTO_RESERVE_DEV_MIB", pre_df2_res_dev_env);
         g_moe_cache_auto_reserve_mib = pre_df2_res_g;
 
         common_speculative_fallback_qwen4_mtp(params);
@@ -3604,7 +3635,7 @@ common_init_result::common_init_result(common_params & params, bool model_only) 
 
     // fork DEFPATH: one WARN block, every speed lever on/off/overridden and why (LLAMA_ENGAGED_REPORT=0 hides it)
     common_arch_defaults_report(params, model, lctx);
-    // fork (FEATLOG): LLAMA_LOG_FEATURES=1 adds the feature status block + FEATURE-WHY-NOT lines (log only)
+    // fork (FEATLOG): feature status block + FEATURE-WHY-NOT lines, WARN level (log only; LLAMA_LOG_FEATURES=0 hides them)
     common_feature_status_report(params, model, lctx);
 
     set_process_priority(params.cpuparams.priority);
@@ -3680,20 +3711,43 @@ common_init_result_ptr common_init_from_params(common_params & params, bool mode
         if (params.control_vector_layer_start <= 0) params.control_vector_layer_start = 1;
         if (params.control_vector_layer_end   <= 0) params.control_vector_layer_end   = llama_model_n_layer(model);
 
-        const auto cvec = common_control_vector_load(params.control_vectors, llama_model_n_layer(model));
+        const auto cvec = common_control_vector_load(params.control_vectors, llama_model_n_layer(model), params.control_vector_mode);
         if (cvec.n_embd == -1) {
             return res;
         }
 
-        int err = llama_set_adapter_cvec(
+        int err = llama_set_adapter_cvec_ex(
                 lctx,
                 cvec.data.data(),
                 cvec.data.size(),
                 cvec.n_embd,
+                cvec.n_dir,
                 params.control_vector_layer_start,
-                params.control_vector_layer_end);
+                params.control_vector_layer_end,
+                params.control_vector_mode,
+                cvec.scale);
         if (err) {
             return res;
+        }
+        if (!params.decensor_spec.empty()) {
+            COM_WRN("%s", "decensor: explicit --control-vector supplied; skipping --decensor\n");
+        }
+    } else if (!params.decensor_spec.empty()) {
+        common_decensor_params dp;
+        dp.spec          = params.decensor_spec;
+        dp.cache_dir     = params.decensor_dir;
+        dp.hf_repo       = params.decensor_repo;
+        dp.hf_token      = params.hf_token;
+        dp.chat_template = params.chat_template;
+        dp.strength      = params.decensor_strength;
+        dp.layer_start   = params.control_vector_layer_start;
+        dp.layer_end     = params.control_vector_layer_end;
+        dp.offline       = params.offline;
+        dp.is_embedding  = params.embedding;
+        dp.restore_cb_eval = params.cb_eval;
+        dp.restore_cb_eval_user_data = params.cb_eval_user_data;
+        if (!common_decensor_apply(model, lctx, params.model.path, dp)) {
+            COM_WRN("%s", "decensor: failed to apply runtime decensoring map; continuing without it\n");
         }
     }
 
@@ -4050,7 +4104,9 @@ struct llama_model_params common_model_params_to_llama(common_params & params) {
     mparams.main_gpu        = params.main_gpu;
     mparams.split_mode      = params.split_mode;
     mparams.load_mode       = params.load_mode;
-    mparams.lazy_mode = params.lazy_mode;
+    mparams.lazy_mode       = params.lazy_mode;
+    mparams.repack_cache    = params.repack_cache.empty() ? nullptr : params.repack_cache.c_str();
+    mparams.moe_mirror_dir  = params.moe_mirror_dir.empty() ? nullptr : params.moe_mirror_dir.c_str();
     mparams.tensor_split    = params.tensor_split;
     mparams.check_tensors   = params.check_tensors;
     mparams.use_extra_bufts = !params.no_extra_bufts;
@@ -4308,7 +4364,7 @@ struct llama_context_params common_context_params_to_llama(const common_params &
     }
     cparams.moe_prefetch = params.moe_prefetch;
 
-    cparams.moe_cache_size      = params.moe_cache_size;
+    cparams.moe_cache_size      = common_moe_cache_effective_size(params);
     const bool has_mtp = std::find(params.speculative.types.begin(), params.speculative.types.end(),
         COMMON_SPECULATIVE_TYPE_DRAFT_MTP) != params.speculative.types.end() ||
                          std::find(params.speculative.types.begin(), params.speculative.types.end(),
@@ -4318,10 +4374,14 @@ struct llama_context_params common_context_params_to_llama(const common_params &
     if (params.moe_cache_size == 0 && !params.speculative.has_dft() && !has_mtp && getenv("LLAMA_MOE_CACHE_AUTO_RESERVE_MIB") &&
             common_moe_cache_auto_reserve_is_default()) {
         common_moe_cache_auto_reserve_set("0");
+        common_moe_cache_auto_reserve_dev_set("");
     }
     if (params.moe_cache_size == 0 && !params.speculative.has_dft() && has_mtp && common_moe_cache_auto_reserve_is_default()) {
         // Built-in GPU MTP weights reside on the model before context creation; reserve at least 256 MiB for
         // post-target MTP KV/idx/scratch, or any larger footprint measured by fit.
+        if (params.moe_cache.auto_reserve_mib == 0) {
+            common_moe_cache_auto_reserve_dev_set("");
+        }
         const size_t mib = std::max<size_t>(256, params.moe_cache.auto_reserve_mib);
         common_moe_cache_auto_reserve_set(std::to_string(mib));
     }
@@ -4330,6 +4390,9 @@ struct llama_context_params common_context_params_to_llama(const common_params &
         // fork (INKSMALL2): the drafter loads after the target context, so its weights + KV + compute (measured
         // 1,307-1,327 MiB for the Inkling DSpark Q8_0 fold drafter at ctx 16K-40K) stay out of the auto-sized cache
         // (fork DFIT: a fit replaces this with its measurement of the drafter at the fitted ctx, common_fit_apply)
+        if (params.moe_cache.auto_reserve_mib == 0) {
+            common_moe_cache_auto_reserve_dev_set("");
+        }
         const size_t mib = std::max<size_t>(1400, params.moe_cache.auto_reserve_mib);
         common_moe_cache_auto_reserve_set(std::to_string(mib));
     }
@@ -4338,6 +4401,10 @@ struct llama_context_params common_context_params_to_llama(const common_params &
     cparams.moe_keep_map   = params.moe_keep_map.empty() ? nullptr : params.moe_keep_map.c_str();
 
     return cparams;
+}
+
+size_t common_moe_cache_effective_size(const common_params & params) {
+    return params.moe_cache.user_off ? SIZE_MAX : params.moe_cache_size;
 }
 
 bool common_params_should_fit_device_memory(const common_params & params) {
@@ -4616,8 +4683,11 @@ float common_embd_similarity_cos(const float * embd1, const float * embd2, int n
 // Control vector utils
 //
 
-static common_control_vector_data common_control_vector_load_one(const common_control_vector_load_info & load_info, int32_t n_layer) {
-    common_control_vector_data result = { -1, {} };
+static common_control_vector_data common_control_vector_load_one(
+        const common_control_vector_load_info & load_info,
+        int32_t n_layer,
+        enum llama_cvec_mode mode) {
+    common_control_vector_data result = { -1, 1, 1.0f, {} };
 
     ggml_context * ctx = nullptr;
     struct gguf_init_params meta_gguf_params = {
@@ -4634,6 +4704,16 @@ static common_control_vector_data common_control_vector_load_one(const common_co
     if (n_tensors == 0) {
         COM_WRN("no direction tensors found in %s\n", load_info.fname.c_str());
     }
+
+    const bool is_project = (mode != LLAMA_CVEC_MODE_ADD);
+    int32_t max_layer = 0;
+    int32_t max_dir   = 1;
+    struct parsed_dir {
+        int32_t layer_idx;
+        const ggml_tensor * tensor;
+    };
+    std::vector<parsed_dir> parsed;
+    parsed.reserve(n_tensors);
 
     for (int i = 0; i < n_tensors; i++) {
         std::string name = gguf_get_tensor_name(ctx_gguf, i);
@@ -4669,29 +4749,52 @@ static common_control_vector_data common_control_vector_load_one(const common_co
             result.n_embd = -1;
             break;
         }
-        if (ggml_n_dims(tensor) != 1) {
+        const int n_dims = ggml_n_dims(tensor);
+        if (is_project) {
+            if (n_dims != 1 && n_dims != 2) {
+                COM_ERR("invalid (non-1D/2D) direction tensor shape in %s\n", load_info.fname.c_str());
+                result.n_embd = -1;
+                break;
+            }
+        } else if (n_dims != 1) {
             COM_ERR("invalid (non-1D) direction tensor shape in %s\n", load_info.fname.c_str());
             result.n_embd = -1;
             break;
         }
 
+        const int32_t t_embd = (int32_t) tensor->ne[0];
+        const int32_t t_dir  = is_project ? (int32_t) tensor->ne[1] : 1;
         if (result.n_embd == -1) {
-            result.n_embd = ggml_nelements(tensor);
-        } else if (ggml_nelements(tensor) != result.n_embd) {
+            result.n_embd = t_embd;
+        } else if (t_embd != result.n_embd) {
             COM_ERR("direction tensor in %s does not match previous dimensions\n", load_info.fname.c_str());
             result.n_embd = -1;
             break;
         }
 
-        // extend if necessary - do not store data for layer 0 (it's not used)
-        result.data.resize(std::max(result.data.size(), (size_t) result.n_embd * layer_idx), 0.0f);
+        max_layer = std::max(max_layer, layer_idx);
+        max_dir   = std::max(max_dir, t_dir);
+        parsed.push_back({ layer_idx, tensor });
+    }
 
-        const float * src = (const float *) tensor->data;
-        float * dst = result.data.data() + (size_t) result.n_embd * (layer_idx - 1);  // layer 1 at [0]
-        for (int j = 0; j < result.n_embd; j++) {
-            dst[j] += src[j] * load_info.strength;  // allows multiple directions for same layer in same file
+    if (result.n_embd != -1 && max_layer > 0) {
+        result.n_dir = is_project ? max_dir : 1;
+        result.scale = is_project ? load_info.strength : 1.0f;
+        const size_t layer_stride = (size_t) result.n_embd * (size_t) result.n_dir;
+        result.data.assign((size_t) max_layer * layer_stride, 0.0f);
+
+        for (const auto & item : parsed) {
+            const float * src = (const float *) item.tensor->data;
+            float * dst = result.data.data() + (size_t) (item.layer_idx - 1) * layer_stride;
+            if (is_project) {
+                const size_t n_copy = (size_t) result.n_embd * (size_t) item.tensor->ne[1];
+                std::memcpy(dst, src, n_copy * sizeof(float));
+            } else {
+                for (int j = 0; j < result.n_embd; j++) {
+                    dst[j] += src[j] * load_info.strength; // allows multiple directions for same layer in same file
+                }
+            }
         }
-
     }
 
     if (result.n_embd == -1) {
@@ -4705,11 +4808,15 @@ static common_control_vector_data common_control_vector_load_one(const common_co
     return result;
 }
 
-common_control_vector_data common_control_vector_load(const std::vector<common_control_vector_load_info> & load_infos, int32_t n_layer) {
-    common_control_vector_data result = { -1, {} };
+common_control_vector_data common_control_vector_load(
+        const std::vector<common_control_vector_load_info> & load_infos,
+        int32_t n_layer,
+        enum llama_cvec_mode mode) {
+    common_control_vector_data result = { -1, 1, 1.0f, {} };
+    const bool is_project = (mode != LLAMA_CVEC_MODE_ADD);
 
     for (const auto & info : load_infos) {
-        auto cur = common_control_vector_load_one(info, n_layer);
+        auto cur = common_control_vector_load_one(info, n_layer, mode);
 
         if (cur.n_embd == -1) {
             result.n_embd = -1;
@@ -4723,11 +4830,36 @@ common_control_vector_data common_control_vector_load(const std::vector<common_c
 
         if (result.n_embd == -1) {
             result = std::move(cur);
-        } else {
+        } else if (!is_project) {
             result.data.resize(std::max(result.data.size(), cur.data.size()), 0.0f);  // extend if necessary
             for (size_t i = 0; i < cur.data.size(); i++) {
                 result.data[i] += cur.data[i];
             }
+        } else {
+            if (cur.scale != result.scale) {
+                COM_WRN("control vector projection mode uses a uniform scale (%.3f); ignoring differing scale %.3f for %s\n",
+                        result.scale, cur.scale, info.fname.c_str());
+            }
+            const size_t res_stride = (size_t) result.n_embd * (size_t) result.n_dir;
+            const size_t cur_stride = (size_t) cur.n_embd * (size_t) cur.n_dir;
+            const size_t res_layers = res_stride ? result.data.size() / res_stride : 0;
+            const size_t cur_layers = cur_stride ? cur.data.size() / cur_stride : 0;
+            const size_t out_layers = std::max(res_layers, cur_layers);
+            const int32_t out_dir   = result.n_dir + cur.n_dir;
+            const size_t out_stride = (size_t) result.n_embd * (size_t) out_dir;
+
+            std::vector<float> merged(out_layers * out_stride, 0.0f);
+            for (size_t l = 0; l < out_layers; ++l) {
+                float * dst = merged.data() + l * out_stride;
+                if (l < res_layers) {
+                    std::memcpy(dst, result.data.data() + l * res_stride, res_stride * sizeof(float));
+                }
+                if (l < cur_layers) {
+                    std::memcpy(dst + res_stride, cur.data.data() + l * cur_stride, cur_stride * sizeof(float));
+                }
+            }
+            result.n_dir = out_dir;
+            result.data  = std::move(merged);
         }
     }
 

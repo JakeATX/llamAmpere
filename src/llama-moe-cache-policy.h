@@ -35,12 +35,22 @@
 //                                     window close) runs when a decode step has been submitted, while the device still
 //                                     computes its tail, instead of at the first lookup of the next step
 
+#include "llama.h"
+
 #include <chrono>
+#include <cstddef>
 #include <cstdint>
 #include <string>
 #include <vector>
 
 struct ggml_tensor;
+
+// MoE cache mode resolution at the context (params.moe_cache_size 0 = unset/auto, SIZE_MAX = explicit off). The context may
+// size the cache only when no size was given and the mode is not an explicit OFF.
+// common maps the user's --moe-cache off to OFF + SIZE_MAX, so an explicit off never reaches the auto-size.
+static inline bool llama_moe_cache_auto_allowed(size_t params_size, llama_moe_cache_mode mode) {
+    return params_size == 0 && mode != LLAMA_MOE_CACHE_MODE_OFF;
+}
 
 // "0,4-20" -> mask[n_layer]; false and err on a bad list or a layer out of range
 bool llama_moe_cache_parse_layers(const char * text, int32_t n_layer, std::vector<uint8_t> & mask, std::string & err);
@@ -153,3 +163,71 @@ struct llama_moe_split_policy {
     void window_end();
     void log_summary() const;
 };
+
+// Multi-GPU per-device MoE expert cache budget planning (issue #123).
+// Each GPU with host-resident MoE layers is sized independently from its own free VRAM minus reserve,
+// capped by its own host expert bytes plus alignment slack, so tight or asymmetric GPUs never throttle
+// or disable roomier GPUs.
+struct llama_moe_cache_dev_auto_input {
+    size_t free_bytes    = 0;
+    size_t reserve_bytes = 0;
+    size_t host_bytes    = 0;
+};
+
+std::vector<size_t> llama_moe_cache_plan_auto_budgets(
+        const std::vector<llama_moe_cache_dev_auto_input> & devs,
+        size_t min_device_bytes,
+        size_t slack_bytes);
+
+// Explicit total budget (--moe-cache-mib N) distribution across GPUs with water-filling surplus
+// redistribution: devices whose proportional share exceeds their host expert cap (or free VRAM cap
+// when known) pass their unused share to devices that still have uncached experts.
+struct llama_moe_cache_dev_explicit_input {
+    double split      = 0.0;
+    size_t host_bytes = 0;
+    size_t free_bytes = 0; // 0 = unknown / dry-run (do not cap by free VRAM)
+};
+
+std::vector<size_t> llama_moe_cache_plan_explicit_budgets(
+        const std::vector<llama_moe_cache_dev_explicit_input> & devs,
+        size_t total_budget,
+        size_t slack_bytes);
+
+// Cold-SSD low-weight MoE expert skipping (decode only; prompt processing stays 100% lossless).
+// For a single token's `n_used` routed experts:
+//   - Sorts indices by descending router weight so the top `rank_floor` (e.g. 4) are ALWAYS protected.
+//   - Considers skipping ONLY cold SSD misses (`fast[j] == 0`, i.e. not in VRAM and not in the host RAM tier)
+//     in ranks >= `rank_floor`, greedily from lowest weight upward while cumulative dropped weight share
+//     stays <= `budget` (e.g. 0.15 = bottom 15% of summed router weight).
+// Returns the number of dropped routes (`drop[j] = 1`).
+// Optional `prior_drop` (length `n_used`) marks routes already dropped by an earlier bucket on the same B2
+// split layer so the joint dropped weight share across both buckets stays <= `budget` and `rank_floor`
+// remains anchored to the original un-renormalized router weights.
+LLAMA_API int llama_moe_ssd_skip_select(
+        const float   * weights,
+        const uint8_t * fast,
+        int             n_used,
+        float           budget,
+        int             rank_floor,
+        uint8_t       * drop,
+        const uint8_t * prior_drop = nullptr);
+
+// Multi-token batch reconciliation & weight adjustment:
+//   - Runs `llama_moe_ssd_skip_select` per token.
+//   - If any expert dropped by token A is kept by another token B in the same decode batch, un-drops it for
+//     token A (zero extra SSD I/O since the expert is loaded anyway). Masked negative IDs (< 0) are ignored.
+//   - Writes `out_weights`: 0.0f for dropped routes (both `drop` and optional `prior_drop`); if `renorm` is
+//     true, rescales kept weights per token once by `total / kept` from original `weights` (zero double-renorm).
+// Returns total dropped routes remaining in `drop` across the batch.
+LLAMA_API int llama_moe_ssd_skip_reconcile_and_weights(
+        const int32_t * ids,
+        const float   * weights,
+        const uint8_t * fast,
+        int             n_tokens,
+        int             n_used,
+        float           budget,
+        int             rank_floor,
+        bool            renorm,
+        uint8_t       * drop,
+        float         * out_weights,
+        const uint8_t * prior_drop = nullptr);

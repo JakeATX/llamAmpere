@@ -1,4 +1,5 @@
 #include "getrows.cuh"
+#include "path-log.cuh"
 #include "dequantize.cuh"
 #include "convert.cuh"
 
@@ -820,9 +821,11 @@ void ggml_cuda_op_get_rows(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
     if (src0_is_mapped_host &&
             get_rows_cuda_mapped_host(src0_d, src0->type, (const int32_t *) src1->data, dst->data, dst->type,
                 ne00, nb01, nb02, nb03, ne10, ne11, ne12, nb10, nb11, nb12, nb1, nb2, nb3, stream)) {
+        GGML_CUDA_PATH_FAM("get_rows-mapped-host", "get_rows", src0, ggml_nelements(src1));   // KLM-TYPECOV (GGML_CUDA_PATH_LOG=2): embedding read from host RAM
         return;
     }
 
+    GGML_CUDA_PATH_FAM(src0_is_mapped_host ? "get_rows-mapped-host-fallback" : "get_rows", "get_rows", src0, ggml_nelements(src1));
     get_rows_cuda(src0_d, src0->type, (const int32_t *) src1->data, dst->data, dst->type,
         ne00, nb01, nb02, nb03, ne10, ne11, ne12, nb10, nb11, nb12, nb1, nb2, nb3, stream);
 }

@@ -61,6 +61,8 @@ add_library(${TARGET}
     arg.h
     arch-defaults.cpp
     arch-defaults.h
+    decensor.cpp
+    decensor.h
     feature-status.cpp
     feature-status.h
     base64.hpp
@@ -101,6 +103,7 @@ add_library(${TARGET}
     llguidance.cpp
     log.cpp
     log.h
+    loop-passes.h
     ngram-cache.cpp
     ngram-cache.h
     ngram-map.cpp

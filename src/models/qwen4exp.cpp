@@ -432,16 +432,43 @@ void llama_model_qwen4exp::load_arch_tensors(llama_model_loader & ml) {
             return;
         }
 
-        layer.ffn_gate_inp  = create_tensor(tn(LLM_TENSOR_FFN_GATE_INP,  "weight", il), { n_embd, n_expert }, flags);
-        layer.ffn_down_exps = create_tensor(tn(LLM_TENSOR_FFN_DOWN_EXPS, "weight", il), { n_ff_exp, n_embd, n_expert }, flags);
-        create_tensor_gate_up_exps(layer, il, n_embd, n_ff_exp, n_expert, flags);
+        layer.ffn_gate_inp = create_tensor(tn(LLM_TENSOR_FFN_GATE_INP, "weight", il), { n_embd, n_expert }, flags);
+        if (ml.get_tensor_meta(tn(LLM_TENSOR_FFN_EXPS_PERM, "weight", il).str().c_str())) {
+            // [B2] Static 2-bucket fixed-stride hot/cold expert split (disjoint E_hot + E_cold == n_expert)
+            const ggml_tensor * hot_dn_meta  = ml.get_tensor_meta(tn(LLM_TENSOR_FFN_DOWN_EXPS_HOT,  "weight", il).str().c_str());
+            const ggml_tensor * cold_dn_meta = ml.get_tensor_meta(tn(LLM_TENSOR_FFN_DOWN_EXPS_COLD, "weight", il).str().c_str());
+            if (!hot_dn_meta || !cold_dn_meta) {
+                throw std::runtime_error(format("qwen4exp: layer %d: ffn_exps_perm present without hot/cold down experts", il));
+            }
+            const int64_t n_hot  = hot_dn_meta->ne[2];
+            const int64_t n_cold = cold_dn_meta->ne[2];
+            if (n_hot <= 0 || n_cold <= 0 || n_hot + n_cold != n_expert) {
+                throw std::runtime_error(format("qwen4exp: layer %d: hot (%lld) + cold (%lld) != n_expert (%lld)",
+                        il, (long long) n_hot, (long long) n_cold, (long long) n_expert));
+            }
+            layer.ffn_exps_perm      = create_tensor(tn(LLM_TENSOR_FFN_EXPS_PERM,      "weight", il), { n_expert }, flags);
+            layer.ffn_down_exps_hot  = create_tensor(tn(LLM_TENSOR_FFN_DOWN_EXPS_HOT,  "weight", il), { n_ff_exp, n_embd, n_hot  }, flags);
+            layer.ffn_down_exps_cold = create_tensor(tn(LLM_TENSOR_FFN_DOWN_EXPS_COLD, "weight", il), { n_ff_exp, n_embd, n_cold }, flags);
+            if (ml.get_tensor_meta(tn(LLM_TENSOR_FFN_GATE_UP_EXPS_HOT, "weight", il).str().c_str())) {
+                layer.ffn_gate_up_exps_hot  = create_tensor(tn(LLM_TENSOR_FFN_GATE_UP_EXPS_HOT,  "weight", il), { n_embd, 2 * n_ff_exp, n_hot  }, flags);
+                layer.ffn_gate_up_exps_cold = create_tensor(tn(LLM_TENSOR_FFN_GATE_UP_EXPS_COLD, "weight", il), { n_embd, 2 * n_ff_exp, n_cold }, flags);
+            } else {
+                layer.ffn_gate_exps_hot  = create_tensor(tn(LLM_TENSOR_FFN_GATE_EXPS_HOT,  "weight", il), { n_embd, n_ff_exp, n_hot  }, flags);
+                layer.ffn_up_exps_hot    = create_tensor(tn(LLM_TENSOR_FFN_UP_EXPS_HOT,    "weight", il), { n_embd, n_ff_exp, n_hot  }, flags);
+                layer.ffn_gate_exps_cold = create_tensor(tn(LLM_TENSOR_FFN_GATE_EXPS_COLD, "weight", il), { n_embd, n_ff_exp, n_cold }, flags);
+                layer.ffn_up_exps_cold   = create_tensor(tn(LLM_TENSOR_FFN_UP_EXPS_COLD,   "weight", il), { n_embd, n_ff_exp, n_cold }, flags);
+            }
+        } else {
+            layer.ffn_down_exps = create_tensor(tn(LLM_TENSOR_FFN_DOWN_EXPS, "weight", il), { n_ff_exp, n_embd, n_expert }, flags);
+            create_tensor_gate_up_exps(layer, il, n_embd, n_ff_exp, n_expert, flags);
 
-        // optional always-resident hot-expert bank: the expert -> slot map here; the n_hot experts (own tensor type)
-        // are created by load_hot() after the whole block range, so the bank is one contiguous VRAM range that B1 can
-        // lend as a few large regions instead of one small region per layer
-        if (ml.get_tensor_meta(tn(LLM_TENSOR_FFN_DOWN_EXPS_HOT, "weight", il).str().c_str())) {
-            layer.ffn_exps_hot_map  = create_tensor(tn(LLM_TENSOR_FFN_EXPS_HOT_MAP,  "weight", il), { n_expert }, flags);
-            layer.ffn_exps_cold_map = create_tensor(tn(LLM_TENSOR_FFN_EXPS_COLD_MAP, "weight", il), { n_expert }, flags | TENSOR_NOT_REQUIRED);
+            // optional always-resident hot-expert bank: the expert -> slot map here; the n_hot experts (own tensor type)
+            // are created by load_hot() after the whole block range, so the bank is one contiguous VRAM range that B1 can
+            // lend as a few large regions instead of one small region per layer
+            if (ml.get_tensor_meta(tn(LLM_TENSOR_FFN_DOWN_EXPS_HOT, "weight", il).str().c_str())) {
+                layer.ffn_exps_hot_map  = create_tensor(tn(LLM_TENSOR_FFN_EXPS_HOT_MAP,  "weight", il), { n_expert }, flags);
+                layer.ffn_exps_cold_map = create_tensor(tn(LLM_TENSOR_FFN_EXPS_COLD_MAP, "weight", il), { n_expert }, flags | TENSOR_NOT_REQUIRED);
+            }
         }
 
         layer.ffn_gate_inp_shexp = create_tensor(tn(LLM_TENSOR_FFN_GATE_INP_SHEXP, "weight", il), { n_embd }, flags);
@@ -452,6 +479,9 @@ void llama_model_qwen4exp::load_arch_tensors(llama_model_loader & ml) {
 
     auto load_hot = [&](int il, int flags) {
         auto & layer = layers[il];
+        if (layer.has_moe_bucket_split()) {
+            return;
+        }
         const int64_t n_ff_exp = hparams.n_ff_exp() ? hparams.n_ff_exp() : n_ff / n_expert_used;
         if (const ggml_tensor * hot_meta = ml.get_tensor_meta(tn(LLM_TENSOR_FFN_DOWN_EXPS_HOT, "weight", il).str().c_str())) {
             const int64_t n_hot = hot_meta->ne[2];
@@ -477,7 +507,12 @@ void llama_model_qwen4exp::load_arch_tensors(llama_model_loader & ml) {
         load_block(il, mtp_flags);
 
         auto & nextn = layers[il].nextn;
-        nextn.eh_proj          = create_tensor(tn(LLM_TENSOR_NEXTN_EH_PROJ,          "weight", il), { 2*n_embd, n_embd }, mtp_flags);
+        nextn.eh_proj          = create_tensor(tn(LLM_TENSOR_NEXTN_EH_PROJ,          "weight", il), { 2*n_embd, n_embd }, mtp_flags | TENSOR_NOT_REQUIRED);
+        nextn.eh_proj_embd     = create_tensor(tn(LLM_TENSOR_NEXTN_EH_PROJ_EMBD,     "weight", il), { n_embd, n_embd },   mtp_flags | TENSOR_NOT_REQUIRED);
+        nextn.eh_proj_hidden   = create_tensor(tn(LLM_TENSOR_NEXTN_EH_PROJ_HIDDEN,   "weight", il), { n_embd, n_embd },   mtp_flags | TENSOR_NOT_REQUIRED);
+        if (ml.load_mtp && !nextn.eh_proj && !(nextn.eh_proj_embd && nextn.eh_proj_hidden)) {
+            throw std::runtime_error("qwen4exp MTP block needs nextn.eh_proj or nextn.eh_proj_embd + nextn.eh_proj_hidden");
+        }
         nextn.enorm            = create_tensor(tn(LLM_TENSOR_NEXTN_ENORM,            "weight", il), { n_embd }, mtp_flags);
         // RMS per hc stream of the trunk residual, so the gammas load as [n_embd, hc] like the mixer norms
         nextn.hnorm            = create_tensor(tn(LLM_TENSOR_NEXTN_HNORM,            "weight", il), { n_embd, hc }, mtp_flags | TENSOR_ALLOW_RESHAPE);
@@ -1267,6 +1302,7 @@ llama_model_qwen4exp::graph::graph(const llm_graph_params & params) :
     if (b1_ffn_phase == 3 && b1_ffn) {
         GGML_ASSERT(b1_il1 == b1_il0 + 1);
         ggml_tensor * combined = build_hc_combine(b1_carry, b1_ffn->output, b1_ffn->inject, b1_il0);
+        combined = build_cvec(combined, b1_il0);
         ggml_build_forward_expand(gf, ggml_cpy(ctx0, combined, b1_carry));
         return;
     }
@@ -1397,10 +1433,14 @@ llama_model_qwen4exp::graph::graph(const llm_graph_params & params) :
     // prelude + core pass 0, the (T-1) pass slots, then the coda.
     // Looped Qwen3.8 Flash-Next loop support ported from alesha-pro's looped-qwen4exp work (MIT), adapter: https://huggingface.co/alesha-pro/Looped-Qwen3.8-Flash-Next. Loop design: Jason Titus.
     const auto & qm = static_cast<const llama_model_qwen4exp &>(model);
-    const bool loop = qm.loop_on();
-    GGML_ASSERT(!loop || (b1_full && b1_ffn == nullptr));
+    const bool loop_loaded = qm.loop_on();
+    const int  loop_T_active = (loop_loaded && params.n_loop_passes > 0)
+        ? std::clamp<int>(params.n_loop_passes, 1, (int) qm.loop_T)
+        : (int) qm.loop_T;
+    const bool loop = loop_loaded && loop_T_active > 1;
+    GGML_ASSERT(!loop_loaded || (b1_full && b1_ffn == nullptr));
     std::vector<int> order;
-    if (!loop) {
+    if (!loop_loaded) {
         for (int il = b1_l0; il < b1_l1; ++il) {
             order.push_back(il);
         }
@@ -1409,7 +1449,7 @@ llama_model_qwen4exp::graph::graph(const llm_graph_params & params) :
         for (int il = 0; il < ce; ++il) {
             order.push_back(il);
         }
-        for (int p = 1; p < (int) qm.loop_T; ++p) {
+        for (int p = 1; p < loop_T_active; ++p) {
             for (int j = 0; j < nc; ++j) {
                 order.push_back(np + (p - 1)*nc + j);
             }
@@ -1418,7 +1458,7 @@ llama_model_qwen4exp::graph::graph(const llm_graph_params & params) :
             order.push_back(il);
         }
     }
-    const int il_last = loop ? order.back() : (int) n_layer - 1;
+    const int il_last = loop_loaded ? order.back() : (int) n_layer - 1;
     // loop state: anchor = prelude output, m_prev = the last pass output (with its per-stream norm)
     ggml_tensor * loop_anchor = nullptr, * loop_m_prev = nullptr, * loop_m_norm = nullptr;
     const float loop_eps = hparams.f_norm_rms_eps;
@@ -1449,7 +1489,7 @@ llama_model_qwen4exp::graph::graph(const llm_graph_params & params) :
         if (llama_hydra_dp_layer(model, il)) {
             // a run of data-parallel layers (GDN / QSA attention, MoE, PLE; llama-hydra.h): each card runs whole layers over the rows of
             // its own sequences. Plain K/V only (no SJ-KVaRN), no MoE cache, no MTP
-            GGML_ASSERT(!loop && b1_full && b1_first && !mtp_ig_active && "HYDRA: looped / B1 / in-graph MTP graphs are not supported");
+            GGML_ASSERT(!loop_loaded && b1_full && b1_first && !mtp_ig_active && "HYDRA: looped / B1 / in-graph MTP graphs are not supported");
             GGML_ASSERT(moe_cache == nullptr && moe_stream == nullptr && moe_route_skip == nullptr && moe_onechain_bank == nullptr && "HYDRA: the MoE cache / streamer is off in a data-parallel block");
             GGML_ASSERT((!loras || loras->empty()) && "HYDRA: LoRA is not supported in a data-parallel block");
             GGML_ASSERT(cparams.ctx_type == LLAMA_CONTEXT_TYPE_DEFAULT && "HYDRA: target context only");
@@ -1476,6 +1516,7 @@ llama_model_qwen4exp::graph::graph(const llm_graph_params & params) :
                     c = build_layer_ffn(fmix.cur, jl);
                     cb(c, "ffn_out", jl);
                     r = build_hc_combine(r, c, fmix.inject, jl);
+                    r = build_cvec(r, jl);
                     cb(r, "l_last", jl);
                     return r;
                 }, 2);
@@ -1484,7 +1525,7 @@ llama_model_qwen4exp::graph::graph(const llm_graph_params & params) :
         }
         if (loop) {
             const int cs = (int) qm.loop_start, ce = (int) qm.loop_end, nc = ce - cs, np = qm.loop_n_phys;
-            const int T = (int) qm.loop_T;
+            const int T = loop_T_active;
             loop_cur = nullptr;
             loop_combo = -1;
             if (il == cs) {
@@ -1539,7 +1580,7 @@ llama_model_qwen4exp::graph::graph(const llm_graph_params & params) :
             const char * v = getenv("LLAMA_LOOP_ANCHOR_LAYER");
             return v && *v ? atoi(v) : -1;
         }();
-        if (il == loop_anchor_layer && !loop) {
+        if (il == loop_anchor_layer && !loop_loaded) {
             cb(res_hc, "loop_anchor", il);
             ggml_set_output(res_hc);
             ggml_build_forward_expand(gf, res_hc);
@@ -1728,6 +1769,7 @@ llama_model_qwen4exp::graph::graph(const llm_graph_params & params) :
         }
 
         res_hc = build_hc_combine(res_hc, cur, ffn_mix.inject, il);
+        res_hc = build_cvec(res_hc, il);
 
         // "l_last" is the layer output name that build_cvec and imatrix look for
         cb(res_hc, "l_last", il);
@@ -1798,7 +1840,7 @@ llama_model_qwen4exp::graph::graph(const llm_graph_params & params) :
         const int il_mtp = (int) hparams.n_layer();
         const auto & mtp_layer = model.layers[il_mtp];
         ggml_tensor * tok_embd_w = mtp_layer.nextn.embed_tokens ? mtp_layer.nextn.embed_tokens : model.tok_embd;
-        GGML_ASSERT(tok_embd_w && mtp_layer.nextn.eh_proj && mtp_layer.nextn.enorm && mtp_layer.nextn.hnorm);
+        GGML_ASSERT(tok_embd_w && (mtp_layer.nextn.eh_proj || (mtp_layer.nextn.eh_proj_embd && mtp_layer.nextn.eh_proj_hidden)) && mtp_layer.nextn.enorm && mtp_layer.nextn.hnorm);
 
         ggml_tensor * h_tgt = ggml_reshape_2d(ctx0, res_hc, n_embd*hc, n_tokens);
         ggml_tensor * h_mtp = n_tokens == 1
@@ -1822,36 +1864,49 @@ llama_model_qwen4exp::graph::graph(const llm_graph_params & params) :
             const char * e = std::getenv("LLAMA_QWEN4_MTP_COMB_FUSED");
             return e == nullptr || std::strcmp(e, "0") != 0;
         }();
-        ggml_tensor * eh_input = nullptr;
-        const bool can_fuse = qwen4_mtp_comb_fused &&
-            mtp_tok->type == GGML_TYPE_F32 && h_mtp->type == GGML_TYPE_F32 &&
-            ggml_is_contiguous(mtp_tok) && ggml_is_contiguous(h_mtp) &&
-            (mtp_layer.nextn.enorm->type == GGML_TYPE_F32 || mtp_layer.nextn.enorm->type == GGML_TYPE_F16 || mtp_layer.nextn.enorm->type == GGML_TYPE_BF16) &&
-            (mtp_layer.nextn.hnorm->type == GGML_TYPE_F32 || mtp_layer.nextn.hnorm->type == GGML_TYPE_F16 || mtp_layer.nextn.hnorm->type == GGML_TYPE_BF16) &&
-            ggml_is_contiguous(mtp_layer.nextn.enorm) && ggml_is_contiguous(mtp_layer.nextn.hnorm);
-        if (can_fuse) {
-            eh_input = ggml_qwen4_mtp_comb(ctx0, mtp_tok, h_mtp, mtp_layer.nextn.enorm, mtp_layer.nextn.hnorm,
-                    nullptr, hparams.f_norm_rms_eps, (int32_t) hc);
-        } else {
+        ggml_tensor * mtp_hc = nullptr;
+        if (!mtp_layer.nextn.eh_proj) {
             ggml_tensor * hn = build_norm(ggml_reshape_3d(ctx0, h_mtp, n_embd, hc, n_tokens),
                     mtp_layer.nextn.hnorm, nullptr, LLM_NORM_RMS, il_mtp);
             ggml_tensor * en = build_norm(mtp_tok, mtp_layer.nextn.enorm, nullptr, LLM_NORM_RMS, il_mtp);
             en = ggml_repeat_4d(ctx0, ggml_reshape_3d(ctx0, en, n_embd, 1, n_tokens), n_embd, hc, n_tokens, 1);
-            eh_input = ggml_concat(ctx0, en, hn, 0);
-        }
+            ggml_tensor * e2 = ggml_reshape_2d(ctx0, ggml_cont(ctx0, en), n_embd, hc*n_tokens);
+            ggml_tensor * h2 = ggml_reshape_2d(ctx0, ggml_cont(ctx0, hn), n_embd, hc*n_tokens);
+            mtp_hc = ggml_reshape_3d(ctx0, ggml_add(ctx0,
+                    build_lora_mm(mtp_layer.nextn.eh_proj_embd, e2),
+                    build_lora_mm(mtp_layer.nextn.eh_proj_hidden, h2)), n_embd, hc, n_tokens);
+        } else {
+            ggml_tensor * eh_input = nullptr;
+            const bool can_fuse = qwen4_mtp_comb_fused &&
+                mtp_tok->type == GGML_TYPE_F32 && h_mtp->type == GGML_TYPE_F32 &&
+                ggml_is_contiguous(mtp_tok) && ggml_is_contiguous(h_mtp) &&
+                (mtp_layer.nextn.enorm->type == GGML_TYPE_F32 || mtp_layer.nextn.enorm->type == GGML_TYPE_F16 || mtp_layer.nextn.enorm->type == GGML_TYPE_BF16) &&
+                (mtp_layer.nextn.hnorm->type == GGML_TYPE_F32 || mtp_layer.nextn.hnorm->type == GGML_TYPE_F16 || mtp_layer.nextn.hnorm->type == GGML_TYPE_BF16) &&
+                ggml_is_contiguous(mtp_layer.nextn.enorm) && ggml_is_contiguous(mtp_layer.nextn.hnorm);
+            if (can_fuse) {
+                eh_input = ggml_qwen4_mtp_comb(ctx0, mtp_tok, h_mtp, mtp_layer.nextn.enorm, mtp_layer.nextn.hnorm,
+                        nullptr, hparams.f_norm_rms_eps, (int32_t) hc);
+            } else {
+                ggml_tensor * hn = build_norm(ggml_reshape_3d(ctx0, h_mtp, n_embd, hc, n_tokens),
+                        mtp_layer.nextn.hnorm, nullptr, LLM_NORM_RMS, il_mtp);
+                ggml_tensor * en = build_norm(mtp_tok, mtp_layer.nextn.enorm, nullptr, LLM_NORM_RMS, il_mtp);
+                en = ggml_repeat_4d(ctx0, ggml_reshape_3d(ctx0, en, n_embd, 1, n_tokens), n_embd, hc, n_tokens, 1);
+                eh_input = ggml_concat(ctx0, en, hn, 0);
+            }
 
-        // Match graph_mtp semantics: batch [2*n_embd, hc, T] -> [2*n_embd, hc*T] only when LLAMA_MTP_EH_BATCH=1
-        static const bool batch_eh = [] {
-            const char * value = std::getenv("LLAMA_MTP_EH_BATCH");
-            return value != nullptr && std::strcmp(value, "1") == 0;
-        }();
-        const bool eh_batched = (batch_eh || mtp_layer.nextn.eh_proj->type == GGML_TYPE_Q8_0) && n_tokens > 1 && ggml_is_contiguous(eh_input);
-        if (eh_batched) {
-            eh_input = ggml_reshape_2d(ctx0, eh_input, 2*n_embd, hc*n_tokens);
-        }
-        ggml_tensor * mtp_hc = build_lora_mm(mtp_layer.nextn.eh_proj, eh_input, mtp_layer.nextn.eh_proj_s);
-        if (eh_batched) {
-            mtp_hc = ggml_reshape_3d(ctx0, mtp_hc, n_embd, hc, n_tokens);
+            // Match graph_mtp semantics: batch [2*n_embd, hc, T] -> [2*n_embd, hc*T] only when LLAMA_MTP_EH_BATCH=1
+            static const bool batch_eh = [] {
+                const char * value = std::getenv("LLAMA_MTP_EH_BATCH");
+                return value != nullptr && std::strcmp(value, "1") == 0;
+            }();
+            const bool eh_batched = (batch_eh || mtp_layer.nextn.eh_proj->type == GGML_TYPE_Q8_0) && n_tokens > 1 && ggml_is_contiguous(eh_input);
+            if (eh_batched) {
+                eh_input = ggml_reshape_2d(ctx0, eh_input, 2*n_embd, hc*n_tokens);
+            }
+            mtp_hc = build_lora_mm(mtp_layer.nextn.eh_proj, eh_input, mtp_layer.nextn.eh_proj_s);
+            if (eh_batched) {
+                mtp_hc = ggml_reshape_3d(ctx0, mtp_hc, n_embd, hc, n_tokens);
+            }
         }
         cb(mtp_hc, "mtp_eh_proj", il_mtp);
 
@@ -2438,6 +2493,18 @@ llama_model_qwen4exp::graph_mtp::graph_mtp(const llm_graph_params & params) :
         }
 
         auto build_proj = [&](ggml_tensor * token, ggml_tensor * hidden, int64_t width) {
+            if (!layer.nextn.eh_proj) {
+                ggml_tensor * hn = build_norm(ggml_reshape_3d(ctx0, hidden, n_embd, hc, width),
+                        layer.nextn.hnorm, nullptr, LLM_NORM_RMS, il);
+                ggml_tensor * en = build_norm(token, layer.nextn.enorm, nullptr, LLM_NORM_RMS, il);
+                en = ggml_repeat_4d(ctx0, ggml_reshape_3d(ctx0, en, n_embd, 1, width), n_embd, hc, width, 1);
+                ggml_tensor * e2 = ggml_reshape_2d(ctx0, ggml_cont(ctx0, en), n_embd, hc*width);
+                ggml_tensor * h2 = ggml_reshape_2d(ctx0, ggml_cont(ctx0, hn), n_embd, hc*width);
+                ggml_tensor * out = ggml_add(ctx0,
+                        build_lora_mm(layer.nextn.eh_proj_embd, e2),
+                        build_lora_mm(layer.nextn.eh_proj_hidden, h2));
+                return ggml_reshape_3d(ctx0, out, n_embd, hc, width);
+            }
             ggml_tensor * eh_in = build_eh_input(token, hidden, width);
             const bool flat_eh = (cparams.mtp_chain_merge || layer.nextn.eh_proj->type == GGML_TYPE_Q8_0) && width > 1 && ggml_is_contiguous(eh_in);
             if (flat_eh) {
@@ -2721,27 +2788,42 @@ llama_model_qwen4exp::graph_mtp::graph_mtp(const llm_graph_params & params) :
         return;
     }
 
-    ggml_tensor * eh_input = build_eh_input(tok_embd, h, n_tokens);
-    // The original [2*n_embd, hc, n_tokens] shape dispatches a separate
-    // hc-column projection per token. Flattening the contiguous token/HC
-    // columns lets prompt catch-up reuse the same weights in a large GEMM.
-    // LLAMA_MTP_EH_BATCH=1 (kv_only catch-up) is still opt-in; a Q8_0 eh_proj always takes the flat 2D form (the planar Q8P kernel aborts on the 3D shape).
-    static const bool batch_eh = [] {
-        const char * value = std::getenv("LLAMA_MTP_EH_BATCH");
-        return value != nullptr && std::strcmp(value, "1") == 0;
-    }();
-    const bool eh_batched = ((batch_eh && kv_only) || layer.nextn.eh_proj->type == GGML_TYPE_Q8_0) && n_tokens > 1 && ggml_is_contiguous(eh_input);
-    if (eh_batched) {
-        GGML_ASSERT(ggml_is_contiguous(eh_input));
-        eh_input = ggml_reshape_2d(ctx0, eh_input, 2*n_embd, hc*n_tokens);
-        static std::atomic_flag noted = ATOMIC_FLAG_INIT;
-        if (!noted.test_and_set()) {
-            LLAMA_LOG_INFO("%s: MTP catch-up EH projection batches HC/token columns (LLAMA_MTP_EH_BATCH=1 or a Q8_0 eh_proj)\n", __func__);
+    ggml_tensor * res_hc = nullptr;
+    if (!layer.nextn.eh_proj) {
+        ggml_tensor * hn = build_norm(ggml_reshape_3d(ctx0, h, n_embd, hc, n_tokens),
+                layer.nextn.hnorm, nullptr, LLM_NORM_RMS, il);
+        cb(hn, "mtp_hnorm", il);
+        ggml_tensor * en = build_norm(tok_embd, layer.nextn.enorm, nullptr, LLM_NORM_RMS, il);
+        en = ggml_repeat_4d(ctx0, ggml_reshape_3d(ctx0, en, n_embd, 1, n_tokens), n_embd, hc, n_tokens, 1);
+        cb(en, "mtp_enorm", il);
+        ggml_tensor * e2 = ggml_reshape_2d(ctx0, ggml_cont(ctx0, en), n_embd, hc*n_tokens);
+        ggml_tensor * h2 = ggml_reshape_2d(ctx0, ggml_cont(ctx0, hn), n_embd, hc*n_tokens);
+        res_hc = ggml_reshape_3d(ctx0, ggml_add(ctx0,
+                build_lora_mm(layer.nextn.eh_proj_embd, e2),
+                build_lora_mm(layer.nextn.eh_proj_hidden, h2)), n_embd, hc, n_tokens);
+    } else {
+        ggml_tensor * eh_input = build_eh_input(tok_embd, h, n_tokens);
+        // The original [2*n_embd, hc, n_tokens] shape dispatches a separate
+        // hc-column projection per token. Flattening the contiguous token/HC
+        // columns lets prompt catch-up reuse the same weights in a large GEMM.
+        // LLAMA_MTP_EH_BATCH=1 (kv_only catch-up) is still opt-in; a Q8_0 eh_proj always takes the flat 2D form (the planar Q8P kernel aborts on the 3D shape).
+        static const bool batch_eh = [] {
+            const char * value = std::getenv("LLAMA_MTP_EH_BATCH");
+            return value != nullptr && std::strcmp(value, "1") == 0;
+        }();
+        const bool eh_batched = ((batch_eh && kv_only) || layer.nextn.eh_proj->type == GGML_TYPE_Q8_0) && n_tokens > 1 && ggml_is_contiguous(eh_input);
+        if (eh_batched) {
+            GGML_ASSERT(ggml_is_contiguous(eh_input));
+            eh_input = ggml_reshape_2d(ctx0, eh_input, 2*n_embd, hc*n_tokens);
+            static std::atomic_flag noted = ATOMIC_FLAG_INIT;
+            if (!noted.test_and_set()) {
+                LLAMA_LOG_INFO("%s: MTP catch-up EH projection batches HC/token columns (LLAMA_MTP_EH_BATCH=1 or a Q8_0 eh_proj)\n", __func__);
+            }
         }
-    }
-    ggml_tensor * res_hc = build_lora_mm(layer.nextn.eh_proj, eh_input, layer.nextn.eh_proj_s);
-    if (eh_batched) {
-        res_hc = ggml_reshape_3d(ctx0, res_hc, n_embd, hc, n_tokens);
+        res_hc = build_lora_mm(layer.nextn.eh_proj, eh_input, layer.nextn.eh_proj_s);
+        if (eh_batched) {
+            res_hc = ggml_reshape_3d(ctx0, res_hc, n_embd, hc, n_tokens);
+        }
     }
     cb(res_hc, "mtp_eh_proj", il);
 
@@ -4476,7 +4558,18 @@ ggml_tensor * llama_model_qwen4exp::graph::build_layer_ffn(ggml_tensor * cur, co
         }
     }
 
-    if (fl.ffn_exps_hot_map != nullptr) {
+    if (fl.has_moe_bucket_split()) {
+        moe_bucket.gate[0]    = fl.ffn_gate_exps_hot;
+        moe_bucket.up[0]      = fl.ffn_up_exps_hot;
+        moe_bucket.gate_up[0] = fl.ffn_gate_up_exps_hot;
+        moe_bucket.down[0]    = fl.ffn_down_exps_hot;
+        moe_bucket.gate[1]    = fl.ffn_gate_exps_cold;
+        moe_bucket.up[1]      = fl.ffn_up_exps_cold;
+        moe_bucket.gate_up[1] = fl.ffn_gate_up_exps_cold;
+        moe_bucket.down[1]    = fl.ffn_down_exps_cold;
+        moe_bucket.map[0]     = fl.ffn_exps_bucket_hot_map;
+        moe_bucket.map[1]     = fl.ffn_exps_bucket_cold_map;
+    } else if (fl.ffn_exps_hot_map != nullptr) {
         moe_hot.up       = fl.ffn_up_exps_hot;
         moe_hot.gate     = fl.ffn_gate_exps_hot;
         moe_hot.down     = fl.ffn_down_exps_hot;
@@ -4506,24 +4599,41 @@ ggml_tensor * llama_model_qwen4exp::graph::build_layer_ffn(ggml_tensor * cur, co
     const auto & qmf = static_cast<const llama_model_qwen4exp &>(model);
     ggml_tensor * exps[4] = { fl.ffn_up_exps, fl.ffn_gate_exps, fl.ffn_down_exps,
                               fl.ffn_gate_up_exps };
+    ggml_tensor ** all_exp_slots[12] = {
+        &exps[0], &exps[1], &exps[2], &exps[3],
+        &moe_bucket.up[0],      &moe_bucket.up[1],
+        &moe_bucket.gate[0],    &moe_bucket.gate[1],
+        &moe_bucket.down[0],    &moe_bucket.down[1],
+        &moe_bucket.gate_up[0], &moe_bucket.gate_up[1],
+    };
     // same questions as build_moe_cache_slots except its two supports_op checks (always true on CUDA); if those ever
     // fail, the shared leaves come back and so does the held copy
-    bool cache_serves = moe_cache && moe_cache->get_slot_map(il, cur->ne[1], n_used, false);
-    for (ggml_tensor * w : exps) {
-        cache_serves = cache_serves && (w == nullptr || moe_cache->get_experts(w) != nullptr);
+    bool cache_serves = moe_cache != nullptr;
+    for (ggml_tensor ** wp : all_exp_slots) {
+        ggml_tensor * w = *wp;
+        if (w == nullptr) {
+            continue;
+        }
+        const int32_t cil = moe_cache ? moe_cache->layer_for_experts(w, il) : il;
+        cache_serves = cache_serves && moe_cache->get_slot_map(cil, cur->ne[1], n_used, false) &&
+                       moe_cache->get_experts(w) != nullptr;
     }
     bool stream_serves = moe_stream && moe_stream->get_map(il) != nullptr &&
-        (!loras || loras->empty()) && moe_onechain_bank == nullptr && moe_route_skip == nullptr;
-    for (ggml_tensor * w : exps) {
+        (!loras || loras->empty()) && moe_onechain_bank == nullptr && moe_route_skip == nullptr &&
+        !fl.has_moe_bucket_split();
+    for (ggml_tensor ** wp : all_exp_slots) {
+        ggml_tensor * w = *wp;
         stream_serves = stream_serves && (w == nullptr || moe_stream->get_experts(w, il) != nullptr);
     }
     if (qmf.loop_phys(il) != il && !cache_serves && !stream_serves) {
-        for (const ggml_tensor * w : exps) {
+        for (ggml_tensor ** wp : all_exp_slots) {
+            const ggml_tensor * w = *wp;
             if (w != nullptr && model.hadamard_rotations.count(w) != 0) {
                 GGML_ABORT("qwen4exp loop: Hadamard-rotated experts are not supported with the looped core");
             }
         }
-        for (ggml_tensor *& w : exps) {
+        for (ggml_tensor ** wp : all_exp_slots) {
+            ggml_tensor *& w = *wp;
             if (w == nullptr || w->buffer == nullptr || !ggml_backend_buffer_is_host(w->buffer)) {
                 continue;
             }

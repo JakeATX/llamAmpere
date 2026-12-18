@@ -32,6 +32,7 @@
 #include "gguf.h"
 #include "src/llama-ext.h"
 #include "log.h"
+#include "loop-passes.h"
 #include "ngram-cache.h"
 #include "sampling.h"
 #include "reasoning-budget.h"
@@ -895,33 +896,54 @@ static server_shared_draft_device_config server_prepare_shared_draft_devices(con
         }
 
         if (weight_devices.empty()) {
-            ggml_backend_dev_t target_primary = nullptr;
-            if (params.main_gpu >= 0) {
-                if (!params.devices.empty() && (size_t) params.main_gpu < params.devices.size()) {
-                    target_primary = params.devices[params.main_gpu];
-                } else if (params.devices.empty() && (size_t) params.main_gpu < target_devices.size()) {
-                    target_primary = target_devices[params.main_gpu];
+            const bool is_dspark = std::find(types.begin(), types.end(), COMMON_SPECULATIVE_TYPE_DRAFT_DSPARK) != types.end();
+            const char * split_env = std::getenv("LLAMA_DSPARK_LAYER_SPLIT");
+            const bool allow_layer_split = split_env == nullptr || std::strcmp(split_env, "0") != 0;
+            uint64_t draft_bytes = 0;
+            if (is_dspark && params.split_mode == LLAMA_SPLIT_MODE_TENSOR && target_devices.size() > 1 &&
+                    allow_layer_split && !params.speculative.draft.mparams.path.empty()) {
+                std::error_code ec;
+                draft_bytes = std::filesystem::file_size(std::filesystem::u8path(params.speculative.draft.mparams.path), ec);
+                if (ec) {
+                    draft_bytes = 0;
                 }
             }
+            if (draft_bytes >= (2ull << 30)) {
+                // Large multi-layer DSpark (>= 2 GiB, e.g. DeepSeek-V4.1 4.6 GiB 3-layer DSpark):
+                // splitting across target GPUs under -sm layer avoids a 6 GiB single-card VRAM cliff
+                // that would starve BOTH cards' symmetric EP2 MoE expert cache.
+                weight_devices = target_devices;
+                SRV_INF("[spec] auto-splitting large DSpark drafter (%.2f GiB) across %zu GPUs (-sm layer) to preserve EP2 expert cache\n",
+                        (double) draft_bytes / (1024.0 * 1024.0 * 1024.0), weight_devices.size());
+            } else {
+                ggml_backend_dev_t target_primary = nullptr;
+                if (params.main_gpu >= 0) {
+                    if (!params.devices.empty() && (size_t) params.main_gpu < params.devices.size()) {
+                        target_primary = params.devices[params.main_gpu];
+                    } else if (params.devices.empty() && (size_t) params.main_gpu < target_devices.size()) {
+                        target_primary = target_devices[params.main_gpu];
+                    }
+                }
 
-            ggml_backend_dev_t draft_primary = nullptr;
-            size_t draft_free = 0;
-            for (ggml_backend_dev_t device : target_devices) {
-                if (target_devices.size() > 1 && device == target_primary) {
-                    continue;
+                ggml_backend_dev_t draft_primary = nullptr;
+                size_t draft_free = 0;
+                for (ggml_backend_dev_t device : target_devices) {
+                    if (target_devices.size() > 1 && device == target_primary) {
+                        continue;
+                    }
+                    size_t free = 0;
+                    size_t total = 0;
+                    ggml_backend_dev_memory(device, &free, &total);
+                    if (draft_primary == nullptr || free > draft_free) {
+                        draft_primary = device;
+                        draft_free = free;
+                    }
                 }
-                size_t free = 0;
-                size_t total = 0;
-                ggml_backend_dev_memory(device, &free, &total);
-                if (draft_primary == nullptr || free > draft_free) {
-                    draft_primary = device;
-                    draft_free = free;
-                }
+
+                GGML_ASSERT(draft_primary != nullptr);
+                weight_devices.push_back(draft_primary);
+                SRV_INF("[spec] auto-selected %s as the primary draft device\n", ggml_backend_dev_name(draft_primary));
             }
-
-            GGML_ASSERT(draft_primary != nullptr);
-            weight_devices.push_back(draft_primary);
-            SRV_INF("[spec] auto-selected %s as the primary draft device\n", ggml_backend_dev_name(draft_primary));
         }
     }
 
@@ -952,11 +974,26 @@ static server_shared_draft_device_config server_prepare_shared_draft_devices(con
             has_user_split = has_user_split || result.tensor_split[i] != 0.0f;
         }
         if (!has_user_split) {
+            std::vector<size_t> free_vec(result.n_weight_devices, 0);
             for (size_t i = 0; i < result.n_weight_devices; i++) {
                 size_t free = 0;
                 size_t total = 0;
                 ggml_backend_dev_memory(weight_devices[i], &free, &total);
+                free_vec[i] = free;
                 result.tensor_split[i] = std::max(1.0f, (float) (free / (1024 * 1024)));
+            }
+            // On asymmetric 2-GPU systems (e.g. headed GPU 0 with >= 512 MiB less free VRAM than headless GPU 1),
+            // bias a 3-layer DSpark split to 1 layer on the tighter card + 2 layers + output on the roomier card
+            // so both cards retain maximum symmetric EP2 MoE expert cache headroom.
+            if (result.n_weight_devices == 2) {
+                const size_t asym = 512ull << 20;
+                if (free_vec[0] + asym < free_vec[1]) {
+                    result.tensor_split[0] = 0.24f;
+                    result.tensor_split[1] = 0.76f;
+                } else if (free_vec[1] + asym < free_vec[0]) {
+                    result.tensor_split[0] = 0.76f;
+                    result.tensor_split[1] = 0.24f;
+                }
             }
         }
     }
@@ -1714,6 +1751,7 @@ struct server_slot {
 
     stop_type stop;
     server_loop_guard loop_guard;
+    int32_t loop_passes = 1; // active loop-adapter pass count held in this slot's KV/recurrent cache
 
     // thinking-loop guard (LLAMA_SERVER_THINK_LOOP_CLOSE): run of one repeated token inside the think block
     llama_token think_run_tok = LLAMA_TOKEN_NULL;
@@ -1755,6 +1793,7 @@ struct server_slot {
         for (const auto & la : lora) {
             prompt.lora_scales.push_back(la.scale);
         }
+        prompt.loop_passes = loop_passes;
 
         const size_t cur_size_tgt =           llama_state_seq_get_size_ext(ctx_tgt, id, LLAMA_STATE_SEQ_FLAGS_NONE);
         const size_t cur_size_dft = ctx_dft ? llama_state_seq_get_size_ext(ctx_dft, id, LLAMA_STATE_SEQ_FLAGS_NONE) : 0;
@@ -1870,9 +1909,9 @@ struct server_slot {
                 n, saved->prompt.checkpoints.size(), lcp);
     }
 
-    bool prompt_load(server_prompt_cache & prompt_cache, const server_tokens & tokens) {
+    bool prompt_load(server_prompt_cache & prompt_cache, const server_tokens & tokens, int32_t required_loop_passes = 0) {
         loop_guard = {};
-        bool res = prompt_cache.load(prompt, tokens, ctx_tgt, ctx_dft, id, spec, n_ctx_cap, &t_kv_nonempty_us, &n_prompt_prev);
+        bool res = prompt_cache.load(prompt, tokens, ctx_tgt, ctx_dft, id, spec, n_ctx_cap, &t_kv_nonempty_us, &n_prompt_prev, required_loop_passes);
         if (!res) {
             SLT_WRN(*this, "%s", "failed to load prompt from cache\n");
         }
@@ -2189,7 +2228,8 @@ struct server_slot {
 
         return task->type == other_slot.task->type
             && inp_embd.size() == other_slot.inp_embd.size()
-            && are_lora_equal(lora, other_slot.lora);
+            && are_lora_equal(lora, other_slot.lora)
+            && loop_passes == other_slot.loop_passes;
     }
 
     // returns -1 if the generation is limitless
@@ -3816,6 +3856,17 @@ private:
     uint64_t n_eval_cache_hits   = 0;
     uint64_t n_eval_cache_tokens = 0;
 
+    // dynamic loop-adapter pass scaling (Issue #182)
+    common_loop_effort_map loop_effort_map;
+    int32_t loop_passes_min     = 1;
+    int32_t loop_passes_default = 1;
+    int32_t loop_passes_max     = 1;
+
+    int32_t resolve_task_loop_passes(const task_params & tp) const {
+        return loop_effort_map.resolve(tp.loop_passes, tp.reasoning_effort,
+                loop_passes_min, loop_passes_default, loop_passes_max);
+    }
+
     server_metrics metrics;
 
     // queued prompt stats - llama_decode() is async, so the timing is only valid after a sync
@@ -4012,6 +4063,12 @@ private:
         }
         for (const auto & cv : params_base.control_vectors) {
             add("cvec", server_prompt_cache_file_identity(cv.fname) + string_format("@%g", cv.strength));
+        }
+        if (!params_base.control_vectors.empty() && params_base.control_vector_mode != LLAMA_CVEC_MODE_ADD) {
+            add("cvec_mode", std::to_string((int) params_base.control_vector_mode));
+        }
+        if (!params_base.decensor_spec.empty() && params_base.control_vectors.empty()) {
+            add("decensor", params_base.decensor_spec + string_format("@%g", params_base.decensor_strength));
         }
 
         add_kv("", params_base);
@@ -4360,8 +4417,7 @@ private:
                 char * end = nullptr;
                 std::string ws_arch;
                 if (std::strcmp(ws, "1") == 0 && !params.model.path.empty()) {
-                    struct gguf_init_params gp = { /* .no_alloc = */ true, /* .ctx = */ nullptr };
-                    gguf_context_ptr g(gguf_init_from_file(params.model.path.c_str(), gp));
+                    gguf_context_ptr g(llama_model_load_metadata(params.model.path.c_str()));
                     const int64_t id = g ? gguf_find_key(g.get(), "general.architecture") : -1;
                     if (id >= 0 && gguf_get_kv_type(g.get(), id) == GGUF_TYPE_STRING) {
                         ws_arch = gguf_get_val_str(g.get(), id);
@@ -5229,6 +5285,13 @@ private:
                     }
                 }
 
+                // Probe draft context seq_rm capability BEFORE common_speculative_init() mutates ctx_dft
+                // (attaching per-slot backend top-k samplers on -np >= 2, embeddings_nextn_masked, ctx_state_src),
+                // matching examples/speculative-simple/speculative-simple.cpp.
+                if (ctx_dft) {
+                    ctx_dft_seq_rm_type = common_context_can_seq_rm(ctx_dft);
+                }
+
                 try {
                     spec.reset(common_speculative_init(params_base.speculative, params_base.n_parallel));
                 } catch (const std::exception & e) {
@@ -5240,16 +5303,13 @@ private:
             }
         }
 
-        if (ctx_dft) {
-            ctx_dft_seq_rm_type = common_context_can_seq_rm(ctx_dft);
-        }
-
         if (spec) {
             SRV_TRC("%s", "speculative decoding context initialized\n");
         } else {
             spec_init.reset();
-            ctx_dft   = nullptr;
-            model_dft = nullptr;
+            ctx_dft             = nullptr;
+            model_dft           = nullptr;
+            ctx_dft_seq_rm_type = COMMON_CONTEXT_SEQ_RM_TYPE_NO;
         }
 
         if (!spec && params_base.speculative.has_synth()) {
@@ -5267,10 +5327,21 @@ private:
             }
         }
 
+        loop_passes_min     = llama_model_loop_passes_min(model_tgt);
+        loop_passes_default = llama_model_loop_passes_default(model_tgt);
+        loop_passes_max     = llama_model_loop_passes_max(model_tgt);
+        loop_effort_map     = common_loop_effort_map::parse(params_base.loop_effort_map);
+        if (loop_passes_max > loop_passes_min) {
+            SRV_INF("dynamic loop-adapter scaling ready: passes range %d..%d (default %d%s)\n",
+                    loop_passes_min, loop_passes_max, loop_passes_default,
+                    params_base.loop_effort_map.empty() ? "" : (", map=" + params_base.loop_effort_map).c_str());
+        }
+
         for (int i = 0; i < params_base.n_parallel; i++) {
             server_slot & slot = slots[i];
 
-            slot.id      = i;
+            slot.id          = i;
+            slot.loop_passes = loop_passes_default;
             slot.ctx_tgt = ctx_tgt;
             slot.ctx_dft = ctx_dft;
             slot.mem.init(ctx_tgt, ctx_dft);
@@ -5982,6 +6053,13 @@ private:
                     continue;
                 }
 
+                // skip slots whose cached KV/recurrent state used a different loop pass count
+                const int32_t req_loop_passes = resolve_task_loop_passes(task.params);
+                if (slot.loop_passes != req_loop_passes) {
+                    SLT_TRC(slot, " - skipping, loop_passes mismatch (%d != %d)\n", slot.loop_passes, req_loop_passes);
+                    continue;
+                }
+
                 const auto & tokens = slot.prompt.tokens;
 
                 // skip the slot if it does not contains cached tokens
@@ -6015,7 +6093,7 @@ private:
                 }
 
                 // if we are about to lose a large portion of the existing context - save it in the prompt cache
-                if (f_keep < 0.5f) {
+                if (f_keep < 0.5f || ret->loop_passes != resolve_task_loop_passes(task.params)) {
                     update_cache = true;
                 }
             }
@@ -6091,7 +6169,8 @@ private:
                 const auto * saved = ret->prompt_save(*prompt_cache, true);
                 prompt_cache->pending_tokens = prompt_cache->pending_base = nullptr;
 
-                if (!ret->prompt_load(*prompt_cache, task.tokens)) {
+                const int32_t req_loop_passes = resolve_task_loop_passes(task.params);
+                if (!ret->prompt_load(*prompt_cache, task.tokens, req_loop_passes)) {
                     ret->prompt_clear();
                 } else {
                     ret->prompt_reclaim_checkpoints(*prompt_cache, saved, task.tokens);
@@ -6106,6 +6185,9 @@ private:
                         for (size_t i = 0; i < scales.size(); ++i) {
                             ret->lora[i].scale = scales[i];
                         }
+                    }
+                    if (ret->prompt.loop_passes > 0) {
+                        ret->loop_passes = ret->prompt.loop_passes;
                     }
                 }
 
@@ -6122,7 +6204,8 @@ private:
 
             // [EVALFLAG] a stored eval prompt that covers more of this prompt than the slot can reuse
             if (eval_cache && !ret->is_processing() && task.type == SERVER_TASK_TYPE_COMPLETION && task.params.cache_prompt &&
-                    task.params.eval_cache_save_at == 0 && !task.tokens.has_mtmd && !task.is_child()) {
+                    task.params.eval_cache_save_at == 0 && !task.tokens.has_mtmd && !task.is_child() &&
+                    resolve_task_loop_passes(task.params) == loop_passes_default) {
                 eval_cache_load(*ret, task);
             }
 
@@ -6149,12 +6232,14 @@ private:
             return;
         }
 
+        const int32_t req_loop_passes = resolve_task_loop_passes(task.params);
         auto * memory = llama_get_memory(ctx_tgt);
         server_slot * donor = nullptr;
         size_t best = 0;
         for (auto & candidate : slots) {
             const size_t prefix = candidate.prompt.tokens.size();
             if (candidate.id == receiver.id || candidate.is_processing() ||
+                    candidate.loop_passes != req_loop_passes ||
                     candidate.prompt.tokens.has_mtmd || !candidate.lora.empty() || prefix <= best || prefix >= task.tokens.size() ||
                     llama_memory_seq_pos_max(memory, candidate.id) != (llama_pos) prefix - 1 ||
                     candidate.prompt.tokens.get_common_prefix(task.tokens) != prefix) {
@@ -6176,6 +6261,7 @@ private:
                 throw std::runtime_error("cannot finish live prefix copy");
             }
             receiver.prompt = std::move(prefix);
+            receiver.loop_passes = donor->loop_passes;
             receiver.live_prefix_reused = true;
             SLT_INF(receiver, "reused %zu live prefix tokens from slot %d\n", best, donor->id);
         } catch (const std::exception & err) {
@@ -6201,7 +6287,7 @@ private:
             return false;
         }
         const auto requested_lora = task.params.lora.empty() ? params_base.lora_adapters : construct_lora_list(task.params.lora);
-        if (!are_lora_equal(donor.lora, requested_lora)) {
+        if (!are_lora_equal(donor.lora, requested_lora) || donor.loop_passes != resolve_task_loop_passes(task.params)) {
             return false;
         }
         if (ctx_tgt_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_PART) {
@@ -6272,6 +6358,7 @@ private:
             return;
         }
         const auto requested_lora = task.params.lora.empty() ? params_base.lora_adapters : construct_lora_list(task.params.lora);
+        const int32_t req_loop_passes = resolve_task_loop_passes(task.params);
         const size_t have     = eval_cache_slot_reuse(receiver, task.tokens);
         const size_t min_gain = server_prefix_borrow_min_gain();
         // [CKPTASYNC] checkpoint bytes of an async save must have landed before they are read or copied
@@ -6295,6 +6382,7 @@ private:
                     (other.state != SLOT_STATE_IDLE && other.state != SLOT_STATE_GENERATING &&
                      other.state != SLOT_STATE_PROCESSING_PROMPT && !started_ok) ||
                     (other.state != SLOT_STATE_IDLE && !server_prefix_borrow_busy_donor()) ||
+                    other.loop_passes != req_loop_passes ||
                     !are_lora_equal(other.lora, requested_lora)) {
                 continue;
             }
@@ -6408,6 +6496,7 @@ private:
     // (no checkpoint carries it). Any failure leaves `receiver` empty: it reads the full prompt.
     void borrow_prompt_prefix_part(server_slot & receiver, const server_task & task) {
         const auto requested_lora = task.params.lora.empty() ? params_base.lora_adapters : construct_lora_list(task.params.lora);
+        const int32_t req_loop_passes = resolve_task_loop_passes(task.params);
         const size_t have     = eval_cache_slot_reuse(receiver, task.tokens);
         const size_t min_gain = server_prefix_borrow_min_gain();
         server_slot * donor = nullptr;
@@ -6419,6 +6508,7 @@ private:
                     (other.state != SLOT_STATE_IDLE && other.state != SLOT_STATE_GENERATING &&
                      other.state != SLOT_STATE_PROCESSING_PROMPT && !started_ok) ||
                     (other.state != SLOT_STATE_IDLE && !server_prefix_borrow_busy_donor()) ||
+                    other.loop_passes != req_loop_passes ||
                     !are_lora_equal(other.lora, requested_lora)) {
                 continue;
             }
@@ -6625,7 +6715,7 @@ private:
         const common_prompt_checkpoint * checkpoint = nullptr;
         size_t depth = 0;
         const server_prompt_cache_state * entry = prompt_cache->share_pick(task.tokens, have, server_prefix_radix_share_min(),
-                cut_anywhere, ckpt_needs_dft(), receiver.n_ctx_cap, checkpoint, depth);
+                cut_anywhere, ckpt_needs_dft(), receiver.n_ctx_cap, checkpoint, depth, resolve_task_loop_passes(task.params));
         if (entry == nullptr) {
             return;
         }
@@ -6648,17 +6738,21 @@ private:
             }
         }
         const auto requested_lora = task.params.lora.empty() ? params_base.lora_adapters : construct_lora_list(task.params.lora);
+        const int32_t req_loop_passes = resolve_task_loop_passes(task.params);
         const auto & scales = entry->prompt.lora_scales;
         bool lora_ok = scales.size() == requested_lora.size();
         for (size_t i = 0; lora_ok && i < scales.size(); ++i) {
             lora_ok = scales[i] == requested_lora[i].scale;
         }
+        const bool loop_ok = entry->prompt.loop_passes <= 0 || entry->prompt.loop_passes == req_loop_passes;
         size_t need = 0;
-        if (!lora_ok || !server_prefix_borrow_bytes(checkpoint ? checkpoint->size() : 0, sizeof(common_prompt_checkpoint) + 2 * sizeof(void *),
+        if (!lora_ok || !loop_ok || !server_prefix_borrow_bytes(checkpoint ? checkpoint->size() : 0, sizeof(common_prompt_checkpoint) + 2 * sizeof(void *),
                     entry->prompt.tokens.size(), sizeof(llama_token), need) ||
                 !prompt_cache->reserve_ram(need) || !prompt_cache->holds(entry)) {
             SLT_INF(receiver, "prefix share skipped: %s (%zu tokens in a cache entry)\n",
-                    lora_ok ? "no host RAM for the copy" : "the entry was computed with other adapter scales", depth);
+                    !lora_ok ? "the entry was computed with other adapter scales" :
+                    !loop_ok ? "the entry was computed with a different loop pass count" :
+                               "no host RAM for the copy", depth);
             return;
         }
         // [XFER] further checkpoints of the cached conversation, when asked for and when their copies fit too
@@ -6679,6 +6773,7 @@ private:
             server_prompt shared;
             shared.tokens      = entry->prompt.tokens.clone();
             shared.lora_scales = scales;
+            shared.loop_passes = entry->prompt.loop_passes > 0 ? entry->prompt.loop_passes : req_loop_passes;
             for (const auto * c : xfer) { // [XFER]
                 shared.checkpoints.push_back(*c);
             }
@@ -6696,6 +6791,7 @@ private:
             }
             receiver.prompt = std::move(shared);
             receiver.lora   = requested_lora;
+            receiver.loop_passes = receiver.prompt.loop_passes;
             // the transfer line is built before the top-up below: that may evict the entry the listed checkpoints live in
             const std::string xfer_at = xfer.empty() ? std::string() : ckpt_tokens_str(xfer);
             if (!xfer.empty()) {
@@ -6819,6 +6915,8 @@ private:
         slot.prompt.tokens = server_tokens(std::move(rec.tokens), slot.mctx != nullptr);
         slot.note_kv_state();
         slot.eval_cache_restored = true;
+        slot.loop_passes = loop_passes_default;
+        slot.prompt.loop_passes = loop_passes_default;
         slot.loop_guard = {};
         slot.prompt.checkpoints = std::move(rec.checkpoints);
         // the restored checkpoints belong to this prompt: treat them like checkpoints this task created
@@ -7041,6 +7139,23 @@ private:
             } else {
                 SLT_DBG(slot, "alora %zu activated starting at %zu\n", enabled_ids[0], alora_invocation_start);
                 slot.alora_invocation_start = alora_invocation_start;
+            }
+        }
+
+        // Resolve per-request dynamic loop-adapter pass count (Issue #182).
+        // Changing loop pass count invalidates any KV/recurrent state computed at another pass depth.
+        {
+            const int32_t req_loop_passes = resolve_task_loop_passes(task.params);
+            task.params.loop_passes = req_loop_passes;
+            if (slot.loop_passes != req_loop_passes) {
+                if (!slot.prompt.tokens.empty()) {
+                    SLT_INF(slot, "clearing slot cache for loop_passes change (%d -> %d)\n",
+                            slot.loop_passes, req_loop_passes);
+                    slot.prompt_clear();
+                    slot.n_prompt_prev = 0;
+                    slot.bump_prompt_state();
+                }
+                slot.loop_passes = req_loop_passes;
             }
         }
 
@@ -10325,6 +10440,7 @@ private:
             }
 
             llama_set_embeddings(ctx_tgt, slot_batched->need_embd());
+            llama_set_loop_passes(ctx_tgt, slot_batched->loop_passes);
         }
 
         int32_t off_next = 0;
@@ -11972,7 +12088,8 @@ private:
                     };
                     int64_t eval_cache_end = 0;
                     if (eval_cache && eval_cache->writable && slot.task->params.eval_cache_save_at > 0 &&
-                            slot.task->type == SERVER_TASK_TYPE_COMPLETION && !input_tokens.has_mtmd && slot.prompt.n_tokens() == 0) {
+                            slot.task->type == SERVER_TASK_TYPE_COMPLETION && !input_tokens.has_mtmd && slot.prompt.n_tokens() == 0 &&
+                            resolve_task_loop_passes(slot.task->params) == loop_passes_default) {
                         // Leave a logits tail and keep the cold prefill's physical batch and record boundaries.
                         const int64_t at = std::min<int64_t>(slot.task->params.eval_cache_save_at, n_task - 1);
                         eval_cache_end = sj_kvarn_ckpt_floor(at - at % n_ubatch);
@@ -12551,7 +12668,8 @@ private:
                     // cache, so a restored prompt runs the rest of its batches exactly as an uncached one. Taken
                     // before this batch's checkpoint, which the restored prompt then creates itself.
                     if (eval_cache && eval_cache->writable && slot.task->params.eval_cache_save_at > 0 && !has_mtmd &&
-                            slot.task->type == SERVER_TASK_TYPE_COMPLETION) {
+                            slot.task->type == SERVER_TASK_TYPE_COMPLETION &&
+                            resolve_task_loop_passes(slot.task->params) == loop_passes_default) {
                         const int64_t at  = std::min<int64_t>(slot.task->params.eval_cache_save_at, slot.task->n_tokens());
                         const int64_t end = slot.prompt.n_tokens();
                         if (n_tokens_start <= at && (at < end || end == slot.task->n_tokens())) {
@@ -15193,6 +15311,9 @@ server_context_meta server_context::get_meta() const {
         /* model_n_params          */ llama_model_n_params(impl->model_tgt),
         /* model_size              */ llama_model_size(impl->model_tgt),
         /* model_ftype             */ ftype_name,
+        /* loop_passes_min         */ impl->loop_passes_min,
+        /* loop_passes_default     */ impl->loop_passes_default,
+        /* loop_passes_max         */ impl->loop_passes_max,
     };
 }
 
@@ -16134,6 +16255,7 @@ static json get_res_props(const server_context_meta & meta, const common_params 
 
     task_params tparams;
     tparams.sampling = params.sampling;
+    tparams.loop_passes = meta.loop_passes_default;
     json default_generation_settings_for_props = json {
         { "params", tparams.to_json(true) },
         { "n_ctx",  meta.slot_n_ctx },
@@ -16176,6 +16298,12 @@ static json get_res_props(const server_context_meta & meta, const common_params 
 
     if (!meta.slot_n_ctx_list.empty()) {
         props["slot_n_ctx"] = meta.slot_n_ctx_list; // --slot-ctx: each slot's reserved context (n_ctx above is the max)
+    }
+
+    if (meta.loop_passes_max > meta.loop_passes_min) {
+        props["loop_passes_min"]     = meta.loop_passes_min;
+        props["loop_passes_default"] = meta.loop_passes_default;
+        props["loop_passes_max"]     = meta.loop_passes_max;
     }
 
     if (!params.server_connect_code.empty()) {

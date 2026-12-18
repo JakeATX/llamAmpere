@@ -3195,13 +3195,18 @@ void ggml_backend_sched_split_graph(ggml_backend_sched_t sched, struct ggml_cgra
                 if (src_backend_id != cur_backend_id && !ggml_backend_sched_buffer_supported(sched, src, cur_backend_id) &&
                     !(j == 0 && ggml_backend_sched_moe_device_supports(sched, node, cur_backend_id)) &&
                     !(j == 0 && ggml_backend_sched_pinned_host_get_rows_ok(sched, node, cur_backend_id, allow_pinned_input_get_rows))) {
+                    // Match monolithic _exps.weight AND [B2] static 2-bucket _exps_hot.weight / _exps_cold.weight
+                    const bool is_exps_weight =
+                            strstr(src->name, "_exps.weight") != NULL ||
+                            strstr(src->name, "_exps_hot.weight") != NULL ||
+                            strstr(src->name, "_exps_cold.weight") != NULL;
                     // create a copy of the input in the split's backend
                     if (tensor_id_copy(src_id, cur_backend_id, 0) == NULL) {
                         ggml_backend_t backend = sched->backends[cur_backend_id];
                         for (int c = 0; c < sched->n_copies; c++) {
                             struct ggml_tensor * tensor_copy = ggml_dup_tensor_layout(sched->ctx, src);
                             // fork: arena expert planes use a host stride; device copies are packed.
-                            if (sched->callback_copy && strstr(src->name, "_exps.weight") &&
+                            if (sched->callback_copy && is_exps_weight &&
                                     (ggml_is_contiguous_2(src) && src->nb[1] == ggml_row_size(src->type, src->ne[0])) && src->ne[3] == 1) {
                                 tensor_copy->nb[2] = src->nb[1] * src->ne[1];
                                 tensor_copy->nb[3] = tensor_copy->nb[2] * src->ne[2];
@@ -3220,7 +3225,7 @@ void ggml_backend_sched_split_graph(ggml_backend_sched_t sched, struct ggml_cgra
                         }
                         split->inputs[n_inputs] = src;
                     } else if (sched->callback_copy && src->buffer != NULL &&
-                               src->buffer->usage == GGML_BACKEND_BUFFER_USAGE_WEIGHTS && strstr(src->name, "_exps.weight")) {
+                               src->buffer->usage == GGML_BACKEND_BUFFER_USAGE_WEIGHTS && is_exps_weight) {
                         // fork: the copy callback uploads only the experts this split's ids select, so an expert weight
                         // that an earlier split already copied (a looped model visits one physical layer several times)
                         // must be copied again for this split; otherwise its experts are the earlier visit's set and the

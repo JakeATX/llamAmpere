@@ -1992,7 +1992,7 @@ llama_model_dflash::graph<false>::graph(const llm_graph_params & params) : llm_g
         build_dflash2_selector(*this, model, inp_tokens, dflash2_short ? draft_vocab_ids : nullptr, dflash2_lattice_only);
     } else if (model.lilicorr_pass_hidden_proj && ubatch.embd_state && n_tokens == (int64_t) hparams.dflash_block_size * ubatch.n_seqs_unq) {
         build_lilicorr_scores(*this, model, tok_embd, inp_anchor);
-    } else if (model.dspine_codebook) {
+    } else if (model.dspine_codebook && output && !ggml_type_is_exl3_nt(output->type)) {
         if (dspine_fast) {
             build_dspine_lattice_fast(*this, model, dspine_anchor_codes, output, dspine,
                     dspine_short ? draft_vocab_ids : nullptr, dspine_lattice_only);
@@ -2158,9 +2158,9 @@ llama_model_dflash::graph_dsv4::graph_dsv4(const llm_graph_params & params) :
     if (output == nullptr) {
         GGML_ASSERT(cparams.ctx_other != nullptr);
         const auto * model_other = llama_get_model(cparams.ctx_other);
-        GGML_ASSERT(model_other->output != nullptr && "DSpark decoder requires the target model's output projection");
-        output   = model_other->output;
-        output_s = model_other->output_s;
+        GGML_ASSERT((cparams.output_dev != nullptr || model_other->output != nullptr) && "DSpark decoder requires the target model's output projection");
+        output   = cparams.output_dev ? cparams.output_dev : model_other->output;
+        output_s = cparams.output_s_dev ? cparams.output_s_dev : model_other->output_s;
     }
 
     cur = build_lora_mm(output, cur, output_s);
@@ -2320,7 +2320,7 @@ llama_model_dflash::graph_dsv41::graph_dsv41(const llm_graph_params & params) :
 
             out = ggml_reshape_3d(ctx0, out, o_group_dim, n_groups, n_tokens);
             out = ggml_permute(ctx0, out, 0, 2, 1, 3);
-            ggml_tensor * oa = ggml_mul_mat(ctx0, layer.wo_a, out);
+            ggml_tensor * oa = ggml_mul_mat(ctx0, ggml_reshape_3d(ctx0, layer.wo_a, layer.wo_a->ne[0], o_lora_rank, n_groups), out);
             cb(oa, "attn_wo_a", il);
             oa = ggml_permute(ctx0, oa, 0, 2, 1, 3);
             oa = ggml_cont_2d(ctx0, oa, o_lora_rank*n_groups, n_tokens);
@@ -2387,9 +2387,9 @@ llama_model_dflash::graph_dsv41::graph_dsv41(const llm_graph_params & params) :
     if (output == nullptr) {
         GGML_ASSERT(cparams.ctx_other != nullptr);
         const auto * model_other = llama_get_model(cparams.ctx_other);
-        GGML_ASSERT(model_other->output != nullptr && "DSpark decoder requires the target model's output projection");
-        output   = model_other->output;
-        output_s = model_other->output_s;
+        GGML_ASSERT((cparams.output_dev != nullptr || model_other->output != nullptr) && "DSpark decoder requires the target model's output projection");
+        output   = cparams.output_dev ? cparams.output_dev : model_other->output;
+        output_s = cparams.output_s_dev ? cparams.output_s_dev : model_other->output_s;
     }
 
     cur = build_lora_mm(output, cur, output_s);
@@ -2593,9 +2593,9 @@ llama_model_dflash::graph_mistral_large4::graph_mistral_large4(const llm_graph_p
     if (output == nullptr) {
         GGML_ASSERT(cparams.ctx_other != nullptr);
         const auto * model_other = llama_get_model(cparams.ctx_other);
-        GGML_ASSERT(model_other->output != nullptr && "DSpark decoder requires the target model's output projection");
-        output   = model_other->output;
-        output_s = model_other->output_s;
+        GGML_ASSERT((cparams.output_dev != nullptr || model_other->output != nullptr) && "DSpark decoder requires the target model's output projection");
+        output   = cparams.output_dev ? cparams.output_dev : model_other->output;
+        output_s = cparams.output_s_dev ? cparams.output_s_dev : model_other->output_s;
     }
 
     ggml_tensor * logits = build_lora_mm(output, cur, output_s);
@@ -2956,7 +2956,7 @@ llama_model_dflash::graph_inkling2::graph_inkling2(const llm_graph_params & para
     const bool target_head_direct = !has_compact && tensor_on_cuda(target->output) &&
             ggml_is_quantized(target->output->type) &&
             ggml_ai4_rate(target->output->type) == 0 && ggml_ait_rate(target->output->type) == 0 &&
-            ggml_exl3_bits(target->output->type) == 0 &&
+            ggml_exl3_bits(target->output->type) == 0 && !ggml_type_is_exl3_nt(target->output->type) &&
             !(hadamard_rotations && hadamard_rotations->count(target->output));
     const bool use_shortlist = use_shortlist_env && ids_out && use_fold_env &&
             nb <= 8 && cur_base->ne[1] >= 1 && cur_base->ne[1] <= 8 && ggml_is_contiguous(cur_base) &&

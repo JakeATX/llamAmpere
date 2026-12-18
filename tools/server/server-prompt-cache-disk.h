@@ -43,6 +43,7 @@ struct server_prompt_disk_entry {
     std::vector<int64_t> checkpoint_n_tokens;   // n_tokens of non-empty saved checkpoints (for <25% prefix hits)
     size_t       size  = 0;       // bytes on disk
     int64_t      mtime = 0;       // last write or restore (ns since the epoch), defines the eviction order
+    int32_t      loop_passes = 0; // loop-adapter pass count active when computed (0 = default / unset)
     bool         match = false;   // key matches this server's model + KV configuration
 };
 
@@ -53,6 +54,7 @@ struct server_prompt_disk_record {
     std::vector<uint8_t>                spec;
     std::list<common_prompt_checkpoint> checkpoints;
     std::vector<float>                  lora_scales;
+    int32_t                             loop_passes = 0;
 };
 
 std::string server_prompt_cache_file_identity(const std::string & path, int split_count = 1);
@@ -144,7 +146,8 @@ struct server_prompt_disk_tier {
                const std::vector<uint8_t> & spec = {},
                const std::vector<float> & lora_scales = {},
                size_t ram_budget = SIZE_MAX,
-               const server_tokens * prompt = nullptr);
+               const server_tokens * prompt = nullptr,
+               int32_t loop_passes = 0);
 
     // read a matching entry; a file that fails to parse or to verify is deleted
     bool read(std::list<server_prompt_disk_entry>::iterator it, server_prompt_disk_record & out, size_t ram_budget = SIZE_MAX);

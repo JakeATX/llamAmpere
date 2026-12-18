@@ -3711,6 +3711,81 @@ static void test_cuda_gh233_soft_vs_explicit_ceiling(const cuda_tier_procs & p) 
     printf("    PASS: test_cuda_gh233_soft_vs_explicit_ceiling\n");
 }
 
+static void test_cuda_boot_baseline_reconcile(const cuda_tier_procs & p) {
+    printf("[B10] GH #236 boot baseline reconciliation: post-drafter dfree < 1024 MiB & no Stage 1 growth ratchet\n");
+    constexpr uint32_t n_records = 320;
+    const uint32_t heads = 2;
+    const size_t stride = ggml_sj_kvarn_rec_bytes(256, 128, 4, 4) * heads;
+    const llama_kv_tier_spec spec = llama_kv_tier_spec_qsa(heads, stride);
+
+    ggml_backend_buffer_type_t buft = p.get_buft(p.dev, &spec);
+    CHECK(buft != nullptr);
+    ggml_init_params gip = { ggml_tensor_overhead() * 8, nullptr, true };
+    ggml_context * ctx = ggml_init(gip);
+    ggml_tensor * t0 = ggml_new_tensor_1d(ctx, GGML_TYPE_I8, int64_t(n_records) * int64_t(stride));
+    ggml_tensor * t1 = ggml_new_tensor_1d(ctx, GGML_TYPE_I8, int64_t(n_records) * int64_t(stride));
+    (void) t0; (void) t1;
+    ggml_backend_buffer_t buf = ggml_backend_alloc_ctx_tensors_from_buft(ctx, buft);
+    CHECK(buf != nullptr);
+
+    // Case (a): Post-drafter free VRAM drops < 1,024 MiB before Stage 1 grows past boot_groups (128).
+    // Explicit --kv-gpu-tokens 32768 ceiling must reconcile baseline_free + hard_reserve and enter Stage 2 cleanly.
+    {
+        llama_kv_tier_runtime rt;
+        CHECK(rt.attach(p.dev, buf, spec, /*n_layers=*/2, n_records, /*initial_groups=*/128,
+                /*hot_ceiling_cells=*/32768, /*has_hot_ceiling=*/true,
+                /*floor_cells=*/8192, /*lsa_active=*/false, /*window_cells=*/4864,
+                llama_kv_tier_ceiling_kind::user_explicit));
+        CHECK(rt.get_entries()[0].boot_groups == 128);
+        CHECK(rt.get_entries()[0].synced_hard_reserve == 1024 * MiB);
+
+        rt.set_test_overrides(32768, 8192, 48 * GiB, /*ceiling_explicit=*/true, /*free_vram_override=*/1000 * MiB);
+        CHECK(rt.evaluate(int64_t(n_records) * 128, 33280, 256, 260, 1, 8192, 128, 4864));
+        CHECK(rt.any_hybrid());
+        CHECK(rt.get_entries()[0].baseline_free == 1000 * MiB);
+        CHECK(rt.get_entries()[0].synced_hard_reserve >= 320 * MiB);
+        CHECK(rt.get_entries()[0].synced_hard_reserve < 1024 * MiB);
+        CHECK(rt.reset(128));
+        CHECK(rt.get_entries()[0].boot_groups == 0);
+    }
+
+    // Case (b): Once Stage 1 grows past boot_groups (192 > 128), baseline_free & hard_reserve must freeze
+    // and never ratchet downward during further Stage 1 growth or VRAM pressure.
+    {
+        llama_kv_tier_runtime rt;
+        CHECK(rt.attach(p.dev, buf, spec, /*n_layers=*/2, n_records, /*initial_groups=*/128,
+                /*hot_ceiling_cells=*/0, /*has_hot_ceiling=*/false,
+                /*floor_cells=*/8192, /*lsa_active=*/false, /*window_cells=*/4864,
+                llama_kv_tier_ceiling_kind::auto_soft));
+        rt.set_test_overrides(0, 8192, 48 * GiB, /*ceiling_explicit=*/false, /*free_vram_override=*/3000 * MiB);
+        CHECK(rt.evaluate(int64_t(n_records) * 128, 16384, 128, 128, 1, 8192, 128, 4864));
+        CHECK(!rt.any_hybrid());
+        CHECK(rt.get_entries()[0].baseline_free == 3000 * MiB);
+        CHECK(rt.get_entries()[0].synced_hard_reserve == 1024 * MiB);
+
+        CHECK(rt.ensure_groups(192));
+        CHECK(rt.get_entries()[0].mapped_groups == 192);
+        CHECK(rt.get_entries()[0].boot_groups == 0);
+
+        rt.set_test_overrides(0, 8192, 48 * GiB, /*ceiling_explicit=*/false, /*free_vram_override=*/1600 * MiB);
+        CHECK(rt.evaluate(int64_t(n_records) * 128, 24576, 192, 192, 1, 8192, 128, 4864));
+        CHECK(!rt.any_hybrid());
+        CHECK(rt.get_entries()[0].baseline_free == 3000 * MiB);
+        CHECK(rt.get_entries()[0].synced_hard_reserve == 1024 * MiB);
+
+        rt.set_test_overrides(0, 8192, 48 * GiB, /*ceiling_explicit=*/false, /*free_vram_override=*/1150 * MiB);
+        CHECK(rt.evaluate(int64_t(n_records) * 128, 24576, 192, 192, 1, 8192, 128, 4864));
+        CHECK(rt.any_hybrid());
+        CHECK(rt.get_entries()[0].baseline_free == 3000 * MiB);
+        CHECK(rt.get_entries()[0].synced_hard_reserve == 1024 * MiB);
+        CHECK(rt.reset(128));
+    }
+
+    ggml_backend_buffer_free(buf);
+    ggml_free(ctx);
+    printf("    PASS: test_cuda_boot_baseline_reconcile\n");
+}
+
 int main() {
     test_vram_band_and_hard_caps();
     test_stage1_triggers_and_hysteresis();
@@ -3736,6 +3811,7 @@ int main() {
         test_cuda_kv_cache_state_restore(procs);
         test_cuda_chunked_64m_boundary(procs);
         test_cuda_gh233_soft_vs_explicit_ceiling(procs);
+        test_cuda_boot_baseline_reconcile(procs);
     } else if (lstat == proc_load_status::MISSING_PROCS) {
         fprintf(stderr, "FAIL: CUDA VMM device present (%s) but required kv-tier proc registrations are missing!\n",
                 procs.dev ? ggml_backend_dev_name(procs.dev) : "unknown");

@@ -332,6 +332,52 @@ void llama_kv_tier_unbind_scores(ggml_backend_device * dev, const ggml_tensor * 
     }
 }
 
+static int64_t kv_tier_sync_entry_reserve(
+        llama_kv_tier_runtime::entry & e,
+        const llama_kv_tier_config & cfg,
+        int64_t total_vram,
+        int64_t kv_cap_cells,
+        bool sync_backend,
+        int64_t * eff_span_out = nullptr) {
+    int64_t eff_res = 0, eff_span = 0;
+    llama_kv_tier_vram_band(cfg.reserve_mib << 20, 1024ll << 20, e.baseline_free,
+            total_vram, cfg.headless, &eff_res, &eff_span);
+    const bool full_gpu_e = e.explicit_full_gpu_kv ||
+            (e.has_hot_ceiling && e.hot_ceiling_explicit && kv_cap_cells > 0 && e.hot_ceiling_cells >= kv_cap_cells);
+    int64_t eff_hyst = std::max<int64_t>(0, cfg.hysteresis_mib) << 20;
+    llama_kv_tier_calibrate_triggers(eff_res, eff_hyst, e.baseline_free, full_gpu_e, &eff_res, &eff_hyst);
+    if (sync_backend && eff_res > 0) {
+        e.synced_hard_reserve = eff_res;
+        auto res_fn = reinterpret_cast<kv_tier_set_reserve_fn>(
+                kv_tier_proc(e.dev, "ggml_backend_cuda_kv_tier_set_hard_reserve"));
+        if (res_fn) {
+            res_fn(e.buf, size_t(eff_res));
+        }
+    }
+    if (eff_span_out) {
+        *eff_span_out = eff_span;
+    }
+    return eff_res;
+}
+
+static void kv_tier_reconcile_post_load_baseline(
+        llama_kv_tier_runtime::entry & e,
+        const llama_kv_tier_config & cfg,
+        int64_t dfree,
+        int64_t total_vram,
+        int64_t kv_cap_cells) {
+    // Capture post-attach allocations (compute buffers + drafter) once while Stage 1 stays at boot_groups;
+    // latch boot_groups = 0 once Stage 1 grows or leaves Stage 1 so VMM page growth never ratchets the reserve down.
+    if (e.stage != LLAMA_KV_TIER_STAGE1_FULL_VRAM || e.mapped_groups > e.boot_groups) {
+        e.boot_groups = 0;
+        return;
+    }
+    if (dfree > 0 && (e.baseline_free < 0 || dfree < e.baseline_free)) {
+        e.baseline_free = dfree;
+        kv_tier_sync_entry_reserve(e, cfg, total_vram, kv_cap_cells, /*sync_backend=*/true);
+    }
+}
+
 llama_kv_tier_runtime::~llama_kv_tier_runtime() {
     for (auto & e : entries) {
         if (e.pinned_committed > 0) {
@@ -376,6 +422,8 @@ bool llama_kv_tier_runtime::attach(
     // full alloc ran (mapped_groups > initial_groups), map/trim to exact target_init per card and fail loudly if
     // the required initial mapping could not be established!
     auto stats_fn = reinterpret_cast<kv_tier_get_stats_fn>(kv_tier_proc(dev, "ggml_backend_cuda_kv_tier_get_stats"));
+    e.stats_fn_cached = reinterpret_cast<void *>(stats_fn);
+    e.vmm_available   = llama_kv_tier_dev_vmm_available(dev);
     llama_kv_tier_stats st{};
     if (stats_fn && stats_fn(buf, &st)) {
         e.mapped_groups = st.mapped_groups;
@@ -396,6 +444,8 @@ bool llama_kv_tier_runtime::attach(
         }
     }
 
+    e.boot_groups = e.mapped_groups;
+
     size_t dfree = 0, dtotal = 0;
     ggml_backend_dev_memory(dev, &dfree, &dtotal);
     e.baseline_free = int64_t(dfree);
@@ -404,19 +454,8 @@ bool llama_kv_tier_runtime::attach(
     // R3-H2: Propagate calibrated hard VRAM reserve floor into the CUDA backend buffer itself!
     {
         const auto & cfg = llama_kv_tier_cfg();
-        int64_t eff_res = 0, eff_span = 0;
-        llama_kv_tier_vram_band(cfg.reserve_mib << 20, 1024ll << 20, e.baseline_free,
-                e.total_vram, cfg.headless, &eff_res, &eff_span);
         const int64_t kv_cap_e = int64_t(e.total_records) * int64_t(std::max<uint32_t>(1u, e.spec.record_cells));
-        const bool full_gpu_e = e.explicit_full_gpu_kv ||
-                (e.has_hot_ceiling && e.hot_ceiling_explicit && kv_cap_e > 0 && e.hot_ceiling_cells >= kv_cap_e);
-        int64_t eff_hyst = std::max<int64_t>(0, cfg.hysteresis_mib) << 20;
-        llama_kv_tier_calibrate_triggers(eff_res, eff_hyst, e.baseline_free, full_gpu_e, &eff_res, &eff_hyst);
-        auto res_fn = reinterpret_cast<kv_tier_set_reserve_fn>(
-                kv_tier_proc(dev, "ggml_backend_cuda_kv_tier_set_hard_reserve"));
-        if (res_fn && eff_res > 0) {
-            res_fn(buf, size_t(eff_res));
-        }
+        kv_tier_sync_entry_reserve(e, cfg, e.total_vram, kv_cap_e, /*sync_backend=*/true);
     }
 
     LLAMA_LOG_INFO("%s: [KV-TIER] attached Stage 1 VMM buffer (%u layers, %u/%u initial groups mapped, "
@@ -650,6 +689,14 @@ void llama_kv_tier_runtime::bind_backend(ggml_backend_device * dev, ggml_backend
 }
 
 // R5-H1: Centralized explicit hot-ceiling enforcement for EVERY Stage 1 growth path (fallback + ensure_groups).
+static bool llama_kv_tier_fast_path_enabled() {
+    static const bool on = [] {
+        const char * e = std::getenv("LLAMA_KV_TIER_FAST_PATH");
+        return e == nullptr || std::atoi(e) != 0;
+    }();
+    return on;
+}
+
 static bool kv_tier_exceeds_explicit_ceiling(const llama_kv_tier_runtime::entry & e, uint32_t groups_needed) {
     if (!e.has_hot_ceiling) {
         return false;
@@ -669,9 +716,12 @@ bool llama_kv_tier_runtime::ensure_groups(uint32_t groups_needed, ggml_backend *
         return true;
     }
     const auto & cfg = llama_kv_tier_cfg();
+    const bool fast_path = llama_kv_tier_fast_path_enabled();
     for (auto & e : entries) {
         ggml_backend * be = e.owning_be ? e.owning_be : fallback_be;
-        auto stats_fn = reinterpret_cast<kv_tier_get_stats_fn>(kv_tier_proc(e.dev, "ggml_backend_cuda_kv_tier_get_stats"));
+        auto stats_fn = e.stats_fn_cached
+                ? reinterpret_cast<kv_tier_get_stats_fn>(e.stats_fn_cached)
+                : reinterpret_cast<kv_tier_get_stats_fn>(kv_tier_proc(e.dev, "ggml_backend_cuda_kv_tier_get_stats"));
         llama_kv_tier_stats st{};
         if (stats_fn && stats_fn(e.buf, &st)) {
             e.stage         = st.stage;
@@ -682,17 +732,23 @@ bool llama_kv_tier_runtime::ensure_groups(uint32_t groups_needed, ggml_backend *
             // Stage 3: host_dev backs all total_records; always writable!
             continue;
         }
+        if (fast_path && clamped <= e.mapped_groups) {
+            // Already mapped (or in-place Stage 2): skip cudaMemGetInfo / estimate_bytes on hot path!
+            continue;
+        }
+        e.last_probe_us    = 0;
+        e.last_headroom_ok = false;
 
         size_t dfree = 0, dtotal = 0;
         ggml_backend_dev_memory(e.dev, &dfree, &dtotal);
-        int64_t eff_reserve = 0, eff_span = 0;
-        llama_kv_tier_vram_band(cfg.reserve_mib << 20, 1024ll << 20, e.baseline_free,
-                dtotal > 0 ? int64_t(dtotal) : e.total_vram, cfg.headless, &eff_reserve, &eff_span);
+        if (free_vram_override_ != INT64_MIN) {
+            dfree = size_t(std::max<int64_t>(0, free_vram_override_));
+        }
+        const int64_t total_vram_e = dtotal > 0 ? int64_t(dtotal) : e.total_vram;
         const int64_t kv_cap_e = int64_t(e.total_records) * int64_t(std::max<uint32_t>(1u, e.spec.record_cells));
-        const bool full_gpu_e = e.explicit_full_gpu_kv ||
-                (e.has_hot_ceiling && e.hot_ceiling_explicit && kv_cap_e > 0 && e.hot_ceiling_cells >= kv_cap_e);
-        int64_t eff_hyst_e = std::max<int64_t>(0, cfg.hysteresis_mib) << 20;
-        llama_kv_tier_calibrate_triggers(eff_reserve, eff_hyst_e, e.baseline_free, full_gpu_e, &eff_reserve, &eff_hyst_e);
+        kv_tier_reconcile_post_load_baseline(e, cfg, int64_t(dfree), total_vram_e, kv_cap_e);
+        const int64_t eff_reserve = kv_tier_sync_entry_reserve(
+                e, cfg, total_vram_e, kv_cap_e, /*sync_backend=*/false);
         const int64_t headroom = std::max<int64_t>(0, int64_t(dfree) - eff_reserve);
 
         auto est_fn = reinterpret_cast<kv_tier_estimate_bytes_fn>(
@@ -763,6 +819,9 @@ bool llama_kv_tier_runtime::ensure_groups(uint32_t groups_needed, ggml_backend *
                 return false;
             }
             e.mapped_groups = clamped;
+            if (e.mapped_groups > e.boot_groups) {
+                e.boot_groups = 0;
+            }
         }
     }
     return true;
@@ -777,11 +836,14 @@ bool llama_kv_tier_runtime::evaluate(
         return true;
     }
     const auto & cfg = llama_kv_tier_cfg();
+    const bool fast_path = llama_kv_tier_fast_path_enabled();
     bool all_ok = true;
 
     for (auto & e : entries) {
         ggml_backend * be = e.owning_be ? e.owning_be : fallback_be;
-        auto stats_fn = reinterpret_cast<kv_tier_get_stats_fn>(kv_tier_proc(e.dev, "ggml_backend_cuda_kv_tier_get_stats"));
+        auto stats_fn = e.stats_fn_cached
+                ? reinterpret_cast<kv_tier_get_stats_fn>(e.stats_fn_cached)
+                : reinterpret_cast<kv_tier_get_stats_fn>(kv_tier_proc(e.dev, "ggml_backend_cuda_kv_tier_get_stats"));
         if (!stats_fn) {
             continue;
         }
@@ -798,8 +860,24 @@ bool llama_kv_tier_runtime::evaluate(
             e.pinned_committed = live_pin;
         }
 
+        const uint32_t clamped_need = std::min(std::max(groups_needed, e.mapped_groups), e.total_records);
+        const int64_t  now_us       = fast_path ? ggml_time_us() : 0;
+        if (fast_path && host_avail_override_ == INT64_MIN && free_vram_override_ == INT64_MIN &&
+                e.stage == LLAMA_KV_TIER_STAGE1_FULL_VRAM &&
+                clamped_need <= e.mapped_groups &&
+                n_sealed_records == e.last_sealed_recs &&
+                !e.lsa_active &&
+                !kv_tier_exceeds_explicit_ceiling(e, clamped_need) &&
+                e.last_headroom_ok &&
+                e.last_probe_us > 0 && now_us >= e.last_probe_us && (now_us - e.last_probe_us) < 250000) {
+            continue;
+        }
+
         size_t dfree = 0, dtotal = 0;
         ggml_backend_dev_memory(e.dev, &dfree, &dtotal);
+        if (free_vram_override_ != INT64_MIN) {
+            dfree = size_t(std::max<int64_t>(0, free_vram_override_));
+        }
         // Preserve post-load steady baseline_free: do NOT ratchet baseline_free upward forever when
         // CACHELOAN / ub_fit_rows temporarily frees MoE cache or compute buffers!
         if (e.baseline_free < 0) {
@@ -808,8 +886,11 @@ bool llama_kv_tier_runtime::evaluate(
         if (dtotal > 0) {
             e.total_vram = int64_t(dtotal);
         }
+        const int64_t kv_cap_now = kv_size_cells > 0
+                ? kv_size_cells
+                : (int64_t(e.total_records) * int64_t(std::max<uint32_t>(1u, e.spec.record_cells)));
+        kv_tier_reconcile_post_load_baseline(e, cfg, int64_t(dfree), e.total_vram, kv_cap_now);
 
-        const uint32_t clamped_need = std::min(std::max(groups_needed, e.mapped_groups), e.total_records);
         const uint32_t u_per_rec    = std::max<uint32_t>(1u, e.spec.record_cells / std::max<uint32_t>(1u, e.spec.unit_cells));
         const int64_t rec_bytes_total  = int64_t(e.spec.record_stride) * int64_t(e.n_layers);
         const int64_t unit_slot_total  = int64_t(e.spec.heads_local) * int64_t(e.spec.unit_head_bytes) * int64_t(e.n_layers);
@@ -868,22 +949,14 @@ bool llama_kv_tier_runtime::evaluate(
         const int64_t prealloc_slack = (st.vmm_mapped > size_t(n_sealed_records) * size_t(rec_bytes_total))
                 ? int64_t(st.vmm_mapped - size_t(n_sealed_records) * size_t(rec_bytes_total))
                 : 0;
-        int64_t eff_res_now = 0, eff_span_now = 0;
-        llama_kv_tier_vram_band(cfg.reserve_mib << 20, 1024ll << 20, e.baseline_free,
-                e.total_vram, cfg.headless, &eff_res_now, &eff_span_now);
-        const int64_t kv_cap_now = kv_size_cells > 0
-                ? kv_size_cells
-                : (int64_t(e.total_records) * int64_t(std::max<uint32_t>(1u, e.spec.record_cells)));
-        const bool full_gpu_now = e.explicit_full_gpu_kv ||
-                (e.has_hot_ceiling && e.hot_ceiling_explicit && kv_cap_now > 0 && e.hot_ceiling_cells >= kv_cap_now);
-        int64_t eff_hyst_now = std::max<int64_t>(0, cfg.hysteresis_mib) << 20;
-        llama_kv_tier_calibrate_triggers(eff_res_now, eff_hyst_now, e.baseline_free, full_gpu_now,
-                &eff_res_now, &eff_hyst_now);
+        int64_t eff_span_now = 0;
+        const int64_t eff_res_now = kv_tier_sync_entry_reserve(
+                e, cfg, e.total_vram, kv_cap_now, /*sync_backend=*/false, &eff_span_now);
         const int64_t cur_headroom = std::max<int64_t>(0, int64_t(dfree) - eff_res_now);
 
         llama_kv_tier_step_in in;
         in.stage                     = e.stage;
-        in.vmm_available             = llama_kv_tier_dev_vmm_available(e.dev);
+        in.vmm_available             = fast_path ? e.vmm_available : llama_kv_tier_dev_vmm_available(e.dev);
         in.clear_requested           = false;
         in.headless                  = cfg.headless;
         in.free_vram_bytes           = int64_t(dfree);
@@ -1073,14 +1146,22 @@ bool llama_kv_tier_runtime::evaluate(
                     kv_tier_proc(e.dev, "ggml_backend_cuda_kv_tier_map_groups"));
             if (map_fn && map_fn(e.buf, clamped_need, be)) {
                 e.mapped_groups = clamped_need;
+                if (e.mapped_groups > e.boot_groups) {
+                    e.boot_groups = 0;
+                }
                 return true;
             }
             LLAMA_LOG_ERROR("%s: [KV-TIER] %s: Stage 1 VMM map to %u groups failed (OOM)\n", __func__, reason, clamped_need);
             return false;
         };
 
+        if (dec.action != LLAMA_KV_TIER_ACT_NONE) {
+            e.last_headroom_ok = false;
+            e.last_probe_us    = 0;
+        }
         if (dec.action == LLAMA_KV_TIER_ACT_NONE) {
             if (e.stage == LLAMA_KV_TIER_STAGE1_FULL_VRAM) {
+                e.last_headroom_ok = false;
                 // R4-H2: Reject incompatible explicit ceiling configurations BEFORE allowing any Stage 1 growth!
                 // If the ceiling itself is valid and Stage 1 already holds every required group within the ceiling
                 // (zero new VMM pages needed), warn instead of failing the batch on transient external VRAM dips.
@@ -1115,6 +1196,9 @@ bool llama_kv_tier_runtime::evaluate(
                             /*allow_soft_ceiling_override=*/dec.budget_infeasible)) {
                         all_ok = false;
                     }
+                } else if (fast_path && !dec.budget_infeasible && int64_t(dfree) > eff_res_now + eff_span_now) {
+                    e.last_probe_us    = now_us;
+                    e.last_headroom_ok = true;
                 }
             } else if (e.stage == LLAMA_KV_TIER_STAGE3_HYBRID) {
                 auto pol_fn = reinterpret_cast<kv_tier_update_policy_fn>(
@@ -1291,6 +1375,11 @@ bool llama_kv_tier_runtime::prepare_restore(
     }
     // R5-H3: First complete any pre-existing Stage 2 evacuation cleanly to Stage 3 (preserving all live peer records)!
     for (auto & e : entries) {
+        if (e.stage != LLAMA_KV_TIER_STAGE1_FULL_VRAM || e.mapped_groups > e.boot_groups) {
+            e.boot_groups = 0;
+        }
+        e.last_probe_us    = 0;
+        e.last_headroom_ok = false;
         ggml_backend * be = e.owning_be ? e.owning_be : fallback_be;
         auto stats_fn = reinterpret_cast<kv_tier_get_stats_fn>(kv_tier_proc(e.dev, "ggml_backend_cuda_kv_tier_get_stats"));
         llama_kv_tier_stats st{};
@@ -1315,6 +1404,11 @@ bool llama_kv_tier_runtime::prepare_restore(
     // If evaluate() entered Stage 2 with live_sealed_recs > 0, drain remaining D2H quanta to commit Stage 3
     // before state_read_data() begins writing the restored checkpoint body!
     for (auto & e : entries) {
+        if (e.stage != LLAMA_KV_TIER_STAGE1_FULL_VRAM || e.mapped_groups > e.boot_groups) {
+            e.boot_groups = 0;
+        }
+        e.last_probe_us    = 0;
+        e.last_headroom_ok = false;
         ggml_backend * be = e.owning_be ? e.owning_be : fallback_be;
         const uint32_t clamped = std::min(groups_needed, e.total_records);
         if (e.stage == LLAMA_KV_TIER_STAGE2_CUTOVER) {
@@ -1339,6 +1433,11 @@ bool llama_kv_tier_runtime::prepare_restore(
 bool llama_kv_tier_runtime::reset(uint32_t initial_groups, ggml_backend * fallback_be) {
     bool all_ok = true;
     for (auto & e : entries) {
+        if (e.stage != LLAMA_KV_TIER_STAGE1_FULL_VRAM || e.mapped_groups > e.boot_groups) {
+            e.boot_groups = 0;
+        }
+        e.last_probe_us    = 0;
+        e.last_headroom_ok = false;
         ggml_backend * be = e.owning_be ? e.owning_be : fallback_be;
         auto reset_fn = reinterpret_cast<kv_tier_reset_fn>(
                 kv_tier_proc(e.dev, "ggml_backend_cuda_kv_tier_reset_to_stage1"));
@@ -1360,6 +1459,8 @@ bool llama_kv_tier_runtime::reset(uint32_t initial_groups, ggml_backend * fallba
         e.stage                  = LLAMA_KV_TIER_STAGE1_FULL_VRAM;
         e.host_veto_warned       = false;
         e.soft_ceiling_relaxed   = false;
+        e.last_probe_us          = 0;
+        e.last_headroom_ok       = false;
         // R2-H6: Always query live surviving mapped_groups from backend stats (never fabricate initial_groups on failure!).
         llama_kv_tier_stats st{};
         if (stats_fn && stats_fn(e.buf, &st)) {
@@ -1379,8 +1480,9 @@ bool llama_kv_tier_runtime::reset(uint32_t initial_groups, ggml_backend * fallba
 
 void llama_kv_tier_runtime::set_test_overrides(
         int64_t ceiling_cells, int64_t floor_cells, int64_t host_avail_override,
-        bool ceiling_explicit) {
+        bool ceiling_explicit, int64_t free_vram_override) {
     host_avail_override_ = host_avail_override;
+    free_vram_override_  = free_vram_override;
     for (auto & e : entries) {
         if (ceiling_cells >= 0) {
             e.hot_ceiling_cells    = ceiling_cells;
@@ -1391,5 +1493,7 @@ void llama_kv_tier_runtime::set_test_overrides(
         if (floor_cells >= 0) {
             e.floor_cells = floor_cells;
         }
+        e.last_probe_us    = 0;
+        e.last_headroom_ok = false;
     }
 }

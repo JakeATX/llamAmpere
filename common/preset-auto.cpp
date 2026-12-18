@@ -93,8 +93,7 @@ std::string common_card_preset_auto(const std::string & model_path, const std::s
     in.model_path = model_path;
     in.table_on   = common_arch_defaults_enabled();
     {
-        struct gguf_init_params gp = { /* .no_alloc = */ true, /* .ctx = */ nullptr };
-        gguf_context_ptr g(gguf_init_from_file(model_path.c_str(), gp));
+        gguf_context_ptr g(llama_model_load_metadata(model_path.c_str()));
         auto u32 = [&](const std::string & key) -> int32_t {
             const int64_t id = g ? gguf_find_key(g.get(), key.c_str()) : -1;
             return id >= 0 && gguf_get_kv_type(g.get(), id) == GGUF_TYPE_UINT32 ? (int32_t) gguf_get_val_u32(g.get(), id) : 0;

@@ -132,15 +132,40 @@ R"ARCHJSON(
                "why": "DSpine b16 beside the model, one slot, OPT-IN (LLAMA_DSPINE_DEFAULT=1); the MTP head stays the default: on fresh private text at 100K DSpine is -2.3% vs MTP (95% CI -5.9% .. +1.2%, 0/6 seeds faster; 3090 Ti 350 W, P76, chat temp 1, 5,120 tok), short of the 'considerably faster' bar (DSPEVID 11-27)"},
       "spec_note": "built-in MTP head: spec-defaults.cpp row qwen35 (draft-mtp-adaptive); draft KV left to the resolver on purpose (DSJ + RM24H need unset -ctkd/-ctvd; 11-19 loss came from overriding them); a prompt with images runs that request without the drafter (M-RoPE gap, 0.7.5 server fix)",
       "parallel": 1,
-      "env_on": [],
-      "apply_env": [],
+      "env_on": [
+        {"env": "LLAMA_KV_TIER_FAST_PATH", "off": "0", "why": "cache VMM probe and throttle steady-state KV-tier check (default ON in code; =0 kill switch)"}
+      ],
+      "apply_env": [
+        {"env": "GGML_CUDA_AIT_V8",           "value": "1",    "why": "warp-pair cp.async SMEM ring kernel for AIT3/AIT4 at NT=7..8, bit-exact (=0 kill switch)"},
+        {"env": "GGML_CUDA_Q4P_EW",           "value": "1",    "why": "fused elementwise decode ops (=0 kill switch)"},
+        {"env": "GGML_CUDA_Q8P",              "value": "1",    "why": "fast Q8_0 decode matvec (=0 kill switch)"},
+        {"env": "GGML_CUDA_SMALLGEMV",        "value": "1",    "why": "small-dimension decode GEMV (=0 kill switch)"},
+        {"env": "GGML_CUDA_VGEMV_EXP",        "value": "1",    "why": "expanded vector GEMV (=0 kill switch)"},
+        {"env": "LLAMA_SAMPLER_RESERVE_KEEP", "value": "1",    "why": "skip scheduler reserve when sampler chain composition is unchanged, bit-exact (=0 kill switch)"},
+        {"env": "LLAMA_P35_SAMPSIG",          "value": "1",    "why": "avoid reserve when server drops GPU top-K sampler at think close, bit-exact (=0 kill switch)"},
+        {"env": "LLAMA_DRAFT_HEAD_Q4",        "value": "1",    "why": "compact Q4_0 MTP draft LM head (=0 kill switch)"},
+        {"env": "LLAMA_DRAFT_HOT_AI",         "value": "1",    "why": "live 2K prompt-hot vocab refresh on compact Q4_0 draft head (=0 kill switch)"},
+        {"env": "GGML_CUDA_MTP_DRAFT_FAST",   "value": "1",    "why": "fused Q4_0 MTP draft head + Top-K + gather kernel (=0 kill switch)"},
+        {"env": "LLAMA_NK_KV_PAD",            "value": "4096", "multi_slot_value": "1024", "small_skip": true, "why": "coarser n_kv padding step to eliminate 256-cell CUDA graph recaptures (4096 on 24 GB 1u, 1024 on 24 GB multi-slot; skipped on small cards so Q4P_MU 2048-cell auto pad stays active on 16dense -np 2..4; =0 kill switch)"},
+        {"env": "LLAMA_NK_KV_PAD_MIN",        "value": "0",    "small_skip": true, "why": "apply n_kv pad from first decode step on 24 GB cards so short chats avoid repeated graph recaptures (=4096 kill switch)"},
+        {"env": "LLAMA_Q4S_WIN",              "value": "1",    "single_slot": true, "single_card": true, "small_skip": true, "why": "zero-copy h_nextn_dev, per-width MTP CUDA graph plan slots, and skipped unused state snapshots (1-card 24 GB -np 1 only; =0 kill switch)"},
+        {"env": "LLAMA_TOPK_PLAIN",           "value": "0",    "single_slot": true, "single_card": true, "small_skip": true, "why": "keep plain no-draft decode fast under LLAMA_Q4S_WIN=1 (1-card 24 GB -np 1 only)"},
+        {"env": "LLAMA_Q4S_DQ",               "value": "1",    "single_slot": true, "single_card": true, "small_skip": true, "why": "device-side draft probability query under LLAMA_Q4S_WIN=1 (1-card 24 GB -np 1 only; =0 kill switch)"},
+        {"env": "LLAMA_MTP_DEVICE_FEEDBACK",  "value": "1",    "single_slot": true, "single_card": true, "small_skip": true, "why": "device-side MTP hidden state feedback (1-card 24 GB -np 1 only; =0 kill switch)"},
+        {"env": "LLAMA_MTP_PIPELINE",         "value": "0",    "single_slot": true, "single_card": true, "small_skip": true, "why": "keep sequential device feedback under PIPESTOP (1-card 24 GB -np 1 only)"},
+        {"env": "LLAMA_Q4S_PIPESTOP",         "value": "0.25", "single_slot": true, "single_card": true, "small_skip": true, "why": "exact keep-then-decide MTP confidence stop tuned for dense verify/draft cost ratio (1-card 24 GB -np 1 only; =0 kill switch)"},
+        {"env": "LLAMA_Q4S_PIPESTOP_SURV",    "value": "0.15", "single_slot": true, "single_card": true, "small_skip": true, "why": "cumulative survival floor for PIPESTOP (1-card 24 GB -np 1 only)"},
+        {"env": "LLAMA_Q4S_PIPESTOP_NMIN",    "value": "4",    "single_slot": true, "single_card": true, "small_skip": true, "why": "minimum kept draft tokens before early stop (1-card 24 GB -np 1 only)"},
+        {"env": "LLAMA_Q4S_PIPESTOP_NMAX",    "value": "7",    "single_slot": true, "single_card": true, "small_skip": true, "why": "allow PIPESTOP MTP draft depth up to 7 on 1-card 24 GB 1u (-np 1 only; =4 kill switch)"}
+      ],
       "watch": [
         {"env": "GGML_SJKVARN_TILE_SKIP", "why": "SJ-KVaRN tile skip: off in code; the small-card LSA presets set =1 (common/preset.cpp)"},
         {"env": "GGML_CUDA_GRAPH_SUPERSEDE", "why": "8GB-RESTORE: erase older same-row-shape CUDA graphs (1, 2 = per split), gate pending"},
         {"env": "LLAMA_PRESET_UB_CEILING",   "why": "PRESET-CEILINGS: raise the dense presets' -ub ceiling, gate pending"},
         {"env": "LLAMA_FIT_COUNT_SCRATCH",   "why": "FIT-SCRATCH: count the writing scratch in the fit (8dense may fall under 200K), gate pending"},
         {"env": "LLAMA_LSA_COMP_DROP",       "why": "BC-LSASMALL fix A (COMP=1 only), KLD gate pending"},
-        {"env": "LLAMA_LSA_COMP_VAR",        "why": "BC-LSASMALL fix B (COMP=1 only), KLD gate pending"}
+        {"env": "LLAMA_LSA_COMP_VAR",        "why": "BC-LSASMALL fix B (COMP=1 only), KLD gate pending"},
+        {"env": "GGML_CUDA_AIT_FUSE_ACT",    "why": "fused SwiGLU, Add+RMSNorm+Mul, and GDN gated-norm with AIT/AIT5 activation prep (off by default in v0.9.1 for 10/12 GB 27B byte-exactness; opt-in =1, bit-exact =2 in v0.9.2)"}
       ],
       "best": {
         "24g":   {"preset": "24dense", "args": "", "env": "", "file": "P76",
@@ -418,6 +443,9 @@ size_t common_arch_min_gpu_total_mib(const common_params & params) {
 }
 
 static const char * card_class(const common_params & params) {
+    if (!params.card_preset.empty() && !string_starts_with(params.card_preset, "24")) {
+        return "small";
+    }
     return common_arch_min_gpu_total_mib(params) >= 23552 ? "24g" : "small";
 }
 
@@ -674,8 +702,16 @@ void common_arch_defaults_apply(const common_params & params) {
         common_set_env("LLAMA_LEAN_PROMPT", lean == "on" ? "1" : "0");
         env_by_table().insert("LLAMA_LEAN_PROMPT");
     }
+    const bool is_small_card = std::strcmp(card_class(params), "small") == 0;
+    const bool is_multi_gpu  = common_arch_target_gpu_count(params) > 1;
     for (const auto & e : (*row)["apply_env"]) {
         if (e.value("single_slot", false) && params.n_parallel > 1) {
+            continue;
+        }
+        if (e.value("single_card", false) && is_multi_gpu) {
+            continue;
+        }
+        if (e.value("small_skip", false) && is_small_card) {
             continue;
         }
         const std::string name = e["env"].get<std::string>();
@@ -697,7 +733,8 @@ void common_arch_defaults_apply(const common_params & params) {
 }
 
 void common_arch_defaults_sync_spec(common_params & params) {
-    if (!common_arch_defaults_enabled() || common_arch_of_model(params.model.path) != "qwen4exp") {
+    const std::string arch = common_arch_of_model(params.model.path);
+    if (!common_arch_defaults_enabled() || (arch != "qwen4exp" && arch != "qwen35")) {
         return;
     }
     const auto & pc = common_q4s_pipestop::cfg();
@@ -975,11 +1012,21 @@ void common_arch_defaults_report(const common_params & params, const llama_model
             add(killed ? "OFF" : "ON", name, v ? v : "unset", (killed ? "kill switch set (" + src_env(name) + "); " : "") + e.value("why", ""));
             if (killed) differ.push_back(name);
         }
+        const bool is_small_card = std::strcmp(cls.c_str(), "small") == 0;
+        const bool is_multi_gpu  = common_arch_target_gpu_count(params) > 1;
         for (const auto & e : (*row)["apply_env"]) {
             const std::string name = e["env"].get<std::string>();
             const char * v = getenv(name.c_str());
             if (e.value("single_slot", false) && params.n_parallel > 1) {
                 add("N/A", name, v ? v : "unset", "single-slot only (-np > 1); " + e.value("why", ""));
+                continue;
+            }
+            if (e.value("single_card", false) && is_multi_gpu) {
+                add("N/A", name, v ? v : "unset", "single-card only (multi-GPU); " + e.value("why", ""));
+                continue;
+            }
+            if (e.value("small_skip", false) && is_small_card) {
+                add("N/A", name, v ? v : "unset", "24 GB only (skipped on small card); " + e.value("why", ""));
                 continue;
             }
             if (v && src_env(name) == "engine") { mismatch(name, "a table value"); continue; }

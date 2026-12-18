@@ -1,6 +1,6 @@
 # Linux PCIe P2P Unlock Guide for 2× RTX 3090 (and Ampere GeForce)
 
-`llamAmpere` can detect and enable single-process GPU-to-GPU Peer-to-Peer AllReduce (**`TSPLIT-P2P-1STAGE`**) when you opt in with `GGML_CUDA_AR_P2P=1` and your driver and motherboard allow verified peer memory access across two GPUs:
+`llamAmpere` can detect and enable single-process GPU-to-GPU Peer-to-Peer AllReduce (**`TSPLIT-P2P-1STAGE`**) automatically by default (`GGML_CUDA_AR_P2P=1` auto-verify; set `GGML_CUDA_AR_P2P=0` or `GGML_CUDA_P2P=0` to disable) whenever your driver, motherboard, and confirmation checks allow verified peer memory access across two GPUs:
 
 - **With P2P enabled** (NVLink or Linux P2P-unlocked PCIe): `llamAmpere` runs an active bidirectional BAR1 peer-write canary check at startup, then uses direct posted peer-push kernels (`0` PCIe reads during synchronization, `0` host `cudaEventSynchronize` waits) and direct `cudaMemcpyPeerAsync` for large tensors.
 - **Without P2P** (Windows GeForce drivers or stock Linux drivers): `llamAmpere` automatically falls back to host-staged PCIe AllReduce (`P2P_AR=OFF`).
@@ -9,7 +9,7 @@
 
 P2P is a niche feature for a few platforms. On a platform that only looks P2P-capable, peer writes can land in host RAM and silently corrupt it (we saw page-cache corruption on a 2× RTX 3090 board before its firmware settings were fixed: ACS redirect on and BAR1 not yet full-size). `llamAmpere` therefore never tries P2P unless all of these hold:
 
-1. You opt in: `GGML_CUDA_AR_P2P=1` (auto) or `3` (sized: P2P only for large prefill reductions, `GGML_CUDA_AR_P2P_MIN_BYTES`, default 1 MiB); both fall back to host-staged when a check below fails. `2` (require) is a test mode: it stops the program with the failing check named instead of falling back.
+1. P2P auto-verify is active: `GGML_CUDA_AR_P2P` unset or `1` (**default**, auto-verify) or `3` (sized: P2P only for large prefill reductions, `GGML_CUDA_AR_P2P_MIN_BYTES`, default 1 MiB); both fall back cleanly to host-staged when any check below fails (`GGML_CUDA_AR_P2P=0` or `GGML_CUDA_P2P=0` disables P2P unconditionally). `2` (require) is a test mode: it stops startup with the failing check named instead of falling back.
 2. You confirm the platform: `GGML_CUDA_P2P_CONFIRMED=1` (also `yes`/`true`/`on`) or an empty file `$XDG_CONFIG_HOME/llama/p2p-confirmed` (default `~/.config/llama/p2p-confirmed`). `GGML_CUDA_P2P_CONFIRMED=0` (or `no`/`false`/`off`) overrides the file and keeps P2P off. Do this only after you have verified, on this exact machine and boot configuration:
    - `nvidia-smi -q -d MEMORY`: **BAR1 Memory Usage, Total is at least the card's VRAM on every GPU** (e.g. 32768 MiB for a 24 GB card);
    - IOMMU in passthrough (`iommu=pt`) or off, and ACS not redirecting peer traffic between the two GPUs (see the checks below and `scripts/check-p2p.sh`);
@@ -189,9 +189,10 @@ ggml_cuda_ar_pipeline_init: P2P_AR=ON (devices 0<->1 verified (...); GGML_CUDA_A
 
 | Variable | Values | Behavior |
 |---|---|---|
-| `GGML_CUDA_AR_P2P` | `1` (opt-in; unset/`0` = off, **default**) | Auto-detect peer access + run active BAR1 canary; use 1-stage P2P + `cudaMemcpyPeerAsync` if verified, else safe host-staged fallback |
+| `GGML_CUDA_AR_P2P` | unset or `1` (**default**, auto-verify) | Auto-detect peer access + run active 64 KiB bidirectional SM+CE BAR1 canary; use 1-stage P2P + `cudaMemcpyPeerAsync` (up to `32 MiB` slices) if platform-confirmed and verified, else safe host-staged fallback (zero peer calls on unconfirmed hosts) |
 | `GGML_CUDA_AR_P2P` | `0` | Force host-staged fallback (`GGML_CUDA_P2P=0` also disables) |
 | `GGML_CUDA_AR_P2P` | `2` | Require P2P and abort startup with exact diagnostics if canary/peer check fails (selects internal AR pipeline even on Linux NCCL builds) |
+| `GGML_CUDA_AR_P2P` | `3` | Sized P2P (direct P2P only for reductions `>= GGML_CUDA_AR_P2P_MIN_BYTES`, default `1048576` B; host-staged below) |
 | `GGML_CUDA_ALLREDUCE` | unset / `internal` | On builds with NCCL enabled (`-DGGML_CUDA_NCCL=ON`), set `GGML_CUDA_ALLREDUCE=internal` to force `TSPLIT-P2P-1STAGE` & `TSPLIT-WIRE-Q8` when `GGML_CUDA_AR_P2P` is `1` |
 | `GGML_CUDA_AR_Q8` | `1` (opt-in) / unset or `0` (**default**, exact wire) | Compress large Copy-Engine AllReduce tensors (`>= GGML_CUDA_AR_Q8_THRESHOLD`, default `1048576` B wire) via 32-element `Q8_0` SoA wire (`1.88×` fewer bytes than BF16); `0` disables |
 | `GGML_CUDA_AR_Q8_ROT` | `1` (opt-in, with `GGML_CUDA_AR_Q8=1`) / unset or `0` (**default**) | Rotate every 32-element Q8 block with a fixed orthonormal sign-flipped Walsh-Hadamard before int8 + scale and rotate the sum back (spreads block outliers, lowers the int8 error); both cards stay bit-identical. A NaN/Inf zeroes its whole block |

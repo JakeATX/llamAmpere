@@ -210,6 +210,56 @@ int main() {
     expect(!common_moe_cache_plan_fit({}, one_pool, MiB, 0, 1).feasible,
             "an empty eligible device set should be rejected");
 
+    // Multi-GPU balanced dense-layer split planner tests (issue #123)
+    {
+        constexpr int64_t GiB = 1024ll * (int64_t) MiB;
+
+        const auto sym = common_moe_cache_plan_layer_split(41, { 10 * GiB, 10 * GiB });
+        expect(sym.size() == 2 && sym[0] + sym[1] == 41 && sym[0] == 21 && sym[1] == 20,
+                "symmetric 2-GPU layer split should divide layers evenly");
+
+        const auto asym = common_moe_cache_plan_layer_split(41, { 8 * GiB, 12 * GiB });
+        expect(asym.size() == 2 && asym[0] + asym[1] == 41 && asym[0] == 16 && asym[1] == 25,
+                "asymmetric 2-GPU layer split should follow spare VRAM ratio (8:12 -> 16:25)");
+
+        const auto tri = common_moe_cache_plan_layer_split(48, { 8 * GiB, 10 * GiB, 12 * GiB });
+        expect(tri.size() == 3 && tri[0] + tri[1] + tri[2] == 48 && tri[0] == 13 && tri[1] == 16 && tri[2] == 19,
+                "3-GPU heterogeneous layer split should follow spare VRAM ratio");
+
+        const auto skip_zero = common_moe_cache_plan_layer_split(40, { 0, 8 * GiB, -5 * GiB, 8 * GiB });
+        expect(skip_zero.size() == 4 && skip_zero[0] == 0 && skip_zero[1] == 20 && skip_zero[2] == 0 && skip_zero[3] == 20,
+                "zero/negative weight GPUs should receive 0 layers while active GPUs split evenly");
+
+        const auto min_one = common_moe_cache_plan_layer_split(10, { 100 * MiB, 100 * GiB });
+        expect(min_one.size() == 2 && min_one[0] == 1 && min_one[1] == 9,
+                "small positive-weight GPU should still receive at least 1 layer when total_layers >= active GPUs");
+
+        const auto fewer = common_moe_cache_plan_layer_split(1, { 8 * GiB, 12 * GiB });
+        expect(fewer.size() == 2 && fewer[0] == 0 && fewer[1] == 1,
+                "fewer layers than GPUs should assign to the roomiest GPU");
+
+        expect(common_moe_cache_plan_layer_split(40, { 0, -1 }).empty(),
+                "all non-positive weights should return empty split");
+        expect(common_moe_cache_plan_layer_split(0, { 8 * GiB, 8 * GiB }).empty(),
+                "zero total layers should return empty split");
+
+        // DeepSeek-V4.1 Layer-20 KV-source boundary snapping (L0..19 GPU0, L20..39 + output GPU1)
+        auto dsv41 = common_moe_cache_plan_layer_split(41, { 10 * GiB, 10 * GiB });
+        expect(common_moe_cache_snap_dsv41_layer_split(dsv41, 40) && dsv41[0] == 20 && dsv41[1] == 21,
+                "DeepSeek-V4.1 symmetric 2-GPU split [21, 20] should snap to [20, 21] (L0..19 / L20..39+out)");
+        expect(!common_moe_cache_snap_dsv41_layer_split(dsv41, 40),
+                "already-snapped [20, 21] split should report no change");
+
+        std::vector<uint32_t> dsv41_sparse = { 0, 21, 0, 20 };
+        expect(common_moe_cache_snap_dsv41_layer_split(dsv41_sparse, 40) &&
+                dsv41_sparse[0] == 0 && dsv41_sparse[1] == 20 && dsv41_sparse[2] == 0 && dsv41_sparse[3] == 21,
+                "DeepSeek-V4.1 snap should handle 2 active GPUs among 4 devices");
+
+        std::vector<uint32_t> other_layers = { 25, 24 };
+        expect(!common_moe_cache_snap_dsv41_layer_split(other_layers, 48) && other_layers[0] == 25,
+                "non-40-layer models should not be snapped by DeepSeek-V4.1 Layer-20 rule");
+    }
+
     if (failures != 0) {
         std::fprintf(stderr, "%d MoE cache fit tests failed\n", failures);
         return 1;

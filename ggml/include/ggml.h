@@ -329,6 +329,60 @@ extern "C" {
         // FP8 E4M3 weights/KV (upstream ggml 68d20b884 uses 43, which is our TURBO2_0 - local ID 60 here;
         // an unstamped upstream F8_E4M3 GGUF has 43 on disk and is read as this type, see gguf.cpp [TYPEMAP])
         GGML_TYPE_F8_E4M3 = 60,
+        // Native safetensors EXL3 (exllamav3) trellis-coded weights (n-tile-major 16x16 tiles,
+        // F16 svh/suh side vectors, ported from spiritbuun/buun-llama-cpp, MIT License).
+        // Slots 61..102 coexist cleanly with GGUF-native k-tile-major EXL3_2..8 (51..57).
+        GGML_TYPE_EXL3B_1 = 61,
+        GGML_TYPE_EXL3B_2 = 62,
+        GGML_TYPE_EXL3B_3 = 63,
+        GGML_TYPE_EXL3B_4 = 64,
+        GGML_TYPE_EXL3B_5 = 65,
+        GGML_TYPE_EXL3B_6 = 66,
+        GGML_TYPE_EXL3B_7 = 67,
+        GGML_TYPE_EXL3B_8 = 68,
+        // same tiles with the "mcg" codebook (exllamav3 < 0.0.x checkpoints) ...
+        GGML_TYPE_EXL3M_1 = 69,
+        GGML_TYPE_EXL3M_2 = 70,
+        GGML_TYPE_EXL3M_3 = 71,
+        GGML_TYPE_EXL3M_4 = 72,
+        GGML_TYPE_EXL3M_5 = 73,
+        GGML_TYPE_EXL3M_6 = 74,
+        GGML_TYPE_EXL3M_7 = 75,
+        GGML_TYPE_EXL3M_8 = 76,
+        // ... and the original "3inst" codebook
+        GGML_TYPE_EXL3T_1 = 77,
+        GGML_TYPE_EXL3T_2 = 78,
+        GGML_TYPE_EXL3T_3 = 79,
+        GGML_TYPE_EXL3T_4 = 80,
+        GGML_TYPE_EXL3T_5 = 81,
+        GGML_TYPE_EXL3T_6 = 82,
+        GGML_TYPE_EXL3T_7 = 83,
+        GGML_TYPE_EXL3T_8 = 84,
+        // mul1 half-integer EXL3 rates (MASK=0xAAAA): 2.5 bpw (80 B/tile), 3.5 bpw (112 B/tile)
+        GGML_TYPE_EXL3_2_5 = 85,
+        GGML_TYPE_EXL3_3_5 = 86,
+        // mixed-K mul1 EXL3 expert stack: 1D byte buffer starting with 128-byte-aligned
+        // ggml_exl3_mix_header + entries[n_expert] followed by tightly packed expert tiles
+        GGML_TYPE_EXL3_MIX = 87,
+        // exllamav3 n-gram embedding rows (exl3_ngram_trellis): 160-element rows, K bits each,
+        // fp16 row scale in word 0 (rows are independent, so the CPU can gather them)
+        GGML_TYPE_EXL3N_2 = 88,
+        GGML_TYPE_EXL3N_3 = 89,
+        GGML_TYPE_EXL3N_4 = 90,
+        GGML_TYPE_EXL3N_5 = 91,
+        GGML_TYPE_EXL3N_6 = 92,
+        GGML_TYPE_EXL3N_7 = 93,
+        GGML_TYPE_EXL3N_8 = 94,
+        // exllamav3 n-gram embedding rows for 128-wide heads (Qwen4-35B PLE)
+        GGML_TYPE_EXL3N128_2 = 95,
+        GGML_TYPE_EXL3N128_3 = 96,
+        GGML_TYPE_EXL3N128_4 = 97,
+        GGML_TYPE_EXL3N128_5 = 98,
+        GGML_TYPE_EXL3N128_6 = 99,
+        GGML_TYPE_EXL3N128_7 = 100,
+        GGML_TYPE_EXL3N128_8 = 101,
+        // OCP MX E8M0 power-of-two scale (2^(x-127)), one byte per element
+        GGML_TYPE_F8_E8M0 = 102,
         // ---- GGML_TYPE_*_TEST range (150..159): test integration branch only ----
         // Placeholder numbers for formats that are still being refined. They are NOT assigned format numbers: the final
         // numbers are decided at release, and files written with a TEST number are for tests only (they may stop loading).
@@ -729,7 +783,67 @@ extern "C" {
     // 128-K chunks that share one row-scale header: 5 (640 K) for AITk_U2, 4 (512 K) for AITk_U2_512 (k = 2/3/4), 0 for every other type
     GGML_API int      ggml_ai4v2_chunks   (enum ggml_type type);
 
-    GGML_API int     ggml_exl3_bits   (enum ggml_type type); // bits/weight for GGML_TYPE_EXL3_*, 0 otherwise
+    GGML_API int     ggml_exl3_bits   (enum ggml_type type); // bits/weight for GGUF-native k-tile-major GGML_TYPE_EXL3_2..8, 0 otherwise
+
+    // Native safetensors EXL3 (n-tile-major, mul1/mcg/3inst, fractional 2.5/3.5, EXL3_MIX, n-gram PLE)
+    // Ported from spiritbuun/buun-llama-cpp (MIT License).
+    #define GGML_EXL3_MIX_MAGIC 0x334C5845u // "EXL3"
+    struct ggml_exl3_mix_header {
+        uint32_t magic;
+        uint32_t n_expert;
+        uint32_t k;
+        uint32_t n;
+        // followed immediately by uint64_t entries[n_expert]:
+        //   entry = (byte_offset << 8) | half_bits
+        // where byte_offset is 128-byte aligned from buffer start and half_bits = 2*K.
+    };
+    static inline size_t ggml_exl3_mix_header_bytes(uint32_t n_expert) {
+        const size_t raw = sizeof(struct ggml_exl3_mix_header) + (size_t) n_expert * sizeof(uint64_t);
+        return (raw + 127u) & ~(size_t) 127u;
+    }
+    static inline bool ggml_type_is_exl3_mixed(enum ggml_type type) {
+        return type == GGML_TYPE_EXL3_MIX;
+    }
+    static inline bool ggml_type_is_exl3_nt(enum ggml_type type) {
+        return (type >= GGML_TYPE_EXL3B_1 && type <= GGML_TYPE_EXL3T_8) ||
+               type == GGML_TYPE_EXL3_2_5 || type == GGML_TYPE_EXL3_3_5 ||
+               type == GGML_TYPE_EXL3_MIX;
+    }
+    static inline int ggml_exl3_nt_half_bits(enum ggml_type type) {
+        if (type == GGML_TYPE_EXL3_2_5) return 5;
+        if (type == GGML_TYPE_EXL3_3_5) return 7;
+        return (((int) type - (int) GGML_TYPE_EXL3B_1) % 8 + 1) * 2;
+    }
+    static inline int ggml_exl3_nt_bits(enum ggml_type type) {
+        return ggml_exl3_nt_half_bits(type) / 2;
+    }
+    // 2 = mul1, 1 = mcg, 0 = 3inst
+    static inline int ggml_exl3_nt_codebook(enum ggml_type type) {
+        if (type == GGML_TYPE_EXL3_2_5 || type == GGML_TYPE_EXL3_3_5 || type == GGML_TYPE_EXL3_MIX) {
+            return 2;
+        }
+        const int family = ((int) type - (int) GGML_TYPE_EXL3B_1) / 8;
+        return family == 0 ? 2 : family == 1 ? 1 : 0;
+    }
+    static inline bool ggml_type_is_exl3_ngram(enum ggml_type type) {
+        return (type >= GGML_TYPE_EXL3N_2 && type <= GGML_TYPE_EXL3N_8) ||
+               (type >= GGML_TYPE_EXL3N128_2 && type <= GGML_TYPE_EXL3N128_8);
+    }
+    static inline int ggml_exl3_ngram_bits(enum ggml_type type) {
+        if (type >= GGML_TYPE_EXL3N128_2 && type <= GGML_TYPE_EXL3N128_8) {
+            return (int) type - (int) GGML_TYPE_EXL3N128_2 + 2;
+        }
+        return (int) type - (int) GGML_TYPE_EXL3N_2 + 2;
+    }
+    static inline enum ggml_type ggml_exl3_nt_type(int bits, int codebook) {
+        const int family = codebook == 2 ? 0 : codebook == 1 ? 1 : 2;
+        return (enum ggml_type) ((int) GGML_TYPE_EXL3B_1 + family * 8 + bits - 1);
+    }
+    static inline enum ggml_type ggml_exl3_nt_type_half_bits(int half_bits, int codebook) {
+        if (half_bits == 5) return GGML_TYPE_EXL3_2_5;
+        if (half_bits == 7) return GGML_TYPE_EXL3_3_5;
+        return ggml_exl3_nt_type(half_bits / 2, codebook);
+    }
     // EXL3 reference decode of trellis rows 16*g .. 16*g+15 of a [K, N] EXL3 tensor (bits 2..8) into y[16][K]
     // (row-major, y[col*K + k]); the rows stay in the trellis domain (suh/svh and both Hadamards not applied)
     GGML_API void    ggml_exl3_dequantize_row_group(const void * data, int64_t K, int64_t N, int bits, int64_t g, float * y);
@@ -3645,6 +3759,8 @@ extern "C" {
     GGML_API void            ggml_moe_bank_unregister(const void * weight_data);
     // true once some registered tensor has bank experts (a model with hot-bank tensors is loaded)
     GGML_API bool            ggml_moe_bank_any       (void);
+    GGML_API void            ggml_moe_bucket_split_add_ref(int delta);
+    GGML_API bool            ggml_moe_bucket_split_any(void);
     // fork AIPFIX ONEPATH: true while the CUDA expert cache's device tables carry the bank rows of every banked tensor
     // (the one path computes bank routes from them); false before the tables exist, when they were refused, or after
     GGML_API void            ggml_moe_bank_onepath_set_live(bool live);

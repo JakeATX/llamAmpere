@@ -203,6 +203,129 @@ int main() {
                "(64 KiB per missing expert)\n", ROUNDS, (unsigned long long) waited.load(), ms/ROUNDS);
     }
 
+    // 2b. [B2] masked/sentinel bucket route IDs (-1, N_EXPERT sentinel, and padded smaller-bucket tail):
+    //     both fast-hit path (need == 0) and miss-wakeup path (need == 1) MUST preserve -1 in out[t]
+    //     with ZERO spurious cache misses and exact parity with non-ONEGRAPH slot_map lookup.
+    {
+        printf("2b: start (B2 masked/sentinel routes)\n");
+        const int E_BUCKET = 32; // heterogeneous cold bucket (< N_EXPERT); [E_BUCKET..N_EXPERT) padded with -1
+        std::vector<int32_t> btable(table);
+        for (int e = 0; e < E_BUCKET; ++e) {
+            btable[(size_t) 1 * N_EXPERT + e] = slot_of(1, e);
+        }
+        for (int e = E_BUCKET; e < N_EXPERT; ++e) {
+            btable[(size_t) 1 * N_EXPERT + e] = -1; // padded tail of smaller bucket
+        }
+        ggml_backend_tensor_set(map, btable.data(), 0, ggml_nbytes(map));
+
+        // 2b-i. Fast-hit path: valid hits + (-1) + (N_EXPERT sentinel) + (E_BUCKET padded-tail sentinel)
+        ggml_context * gctx_h; auto [gf_h, out_h] = build(&gctx_h, 1, 2000);
+        ggml_gallocr_t ga_h = ggml_gallocr_new(buft);
+        CHECK(ggml_gallocr_alloc_graph(ga_h, gf_h));
+        for (int i = 0; i < N_USED * N_TOK; ++i) {
+            if (i % 4 == 0)      { host_ids[i] = -1; }          // masked other-bucket route
+            else if (i % 4 == 1) { host_ids[i] = N_EXPERT; }    // explicit sentinel == n_expert
+            else if (i % 4 == 2) { host_ids[i] = E_BUCKET; }    // padded tail entry (map_row[e] == -1)
+            else                 { host_ids[i] = (i * 5) % E_BUCKET; }
+        }
+        const uint64_t seq_before = ring->last;
+        ggml_backend_tensor_set(ids, host_ids.data(), 0, ggml_nbytes(ids));
+        CHECK(ggml_backend_graph_compute(main_b, gf_h) == GGML_STATUS_SUCCESS);
+        ggml_backend_tensor_get(out_h, got.data(), 0, ggml_nbytes(out_h));
+        ggml_moe_og_rec rec_h;
+        CHECK(ggml_moe_og_poll(ring, seq_before + 1, &rec_h) == seq_before + 1);
+        CHECK(rec_h.need == 0); // ZERO spurious cache misses!
+        for (int i = 0; i < N_USED * N_TOK; ++i) {
+            const int e = host_ids[i];
+            const int exp_slot = (e >= 0 && e < E_BUCKET) ? slot_of(1, e) : -1;
+            CHECK(got[i] == exp_slot);
+            CHECK(rec_h.ids[i] == ((e >= 0 && e < E_BUCKET) ? e : -1));
+        }
+        ggml_gallocr_free(ga_h); ggml_free(gctx_h);
+
+        // 2b-ii. Miss-wakeup path: mix of hits, misses, -1, N_EXPERT sentinel, and padded tail E_BUCKET
+        std::vector<int32_t> wtable_m(btable);
+        for (int e = 0; e < E_BUCKET; ++e) {
+            wtable_m[(size_t) 2 * N_EXPERT + e] = (e % 2 == 0) ? slot_of(2, e) : EMPTY; // even hit, odd miss
+        }
+        for (int e = E_BUCKET; e < N_EXPERT; ++e) {
+            wtable_m[(size_t) 2 * N_EXPERT + e] = -1;
+        }
+        ggml_backend_tensor_set(map, wtable_m.data(), 0, ggml_nbytes(map));
+
+        std::atomic<bool> stop_m{false};
+        std::atomic<bool> bad_worker_id{false};
+        std::atomic<uint64_t> served_m{ring->last}, waited_m{0};
+        std::thread worker_m([&] {
+            uint64_t next = ring->last + 1;
+            ggml_moe_og_rec rec;
+            while (!stop_m.load()) {
+                const uint64_t s = ggml_moe_og_poll(ring, next, &rec);
+                if (s == 0) { std::this_thread::yield(); continue; }
+                const int row = rec.layer - 100;
+                ggml_moe_og_rec * out_r = &ring->rec[s % GGML_MOE_OG_RING];
+                int nu = 0, next_slot = 40;
+                for (int i = 0; i < rec.n_ids; ++i) {
+                    const int e = rec.ids[i];
+                    if (e < 0) {
+                        continue; // masked/skipped route: ignore cleanly
+                    }
+                    if (e >= E_BUCKET) {
+                        bad_worker_id = true;
+                        continue;
+                    }
+                    int32_t & v = wtable_m[(size_t) row * N_EXPERT + e];
+                    if (v >= N_SLOTS) {
+                        v = next_slot++;
+                        out_r->upd[nu][0] = row * N_EXPERT + e;
+                        out_r->upd[nu][1] = v;
+                        nu++;
+                    }
+                }
+                if (rec.need) {
+                    out_r->n_copy = 0;
+                    out_r->n_upd  = nu;
+                    ggml_moe_og_answer(out_r, s);
+                    waited_m++;
+                }
+                served_m = s;
+                next = s + 1;
+            }
+        });
+
+        ggml_context * gctx_m; auto [gf_m, out_m] = build(&gctx_m, 2, 2000);
+        ggml_gallocr_t ga_m = ggml_gallocr_new(buft);
+        CHECK(ggml_gallocr_alloc_graph(ga_m, gf_m));
+        for (int i = 0; i < N_USED * N_TOK; ++i) {
+            if (i % 5 == 0)      { host_ids[i] = -1; }
+            else if (i % 5 == 1) { host_ids[i] = N_EXPERT; }
+            else if (i % 5 == 2) { host_ids[i] = E_BUCKET + (i % 7); }
+            else                 { host_ids[i] = (i * 3) % E_BUCKET; } // hits & misses
+        }
+        ggml_backend_tensor_set(ids, host_ids.data(), 0, ggml_nbytes(ids));
+        CHECK(ggml_backend_graph_compute(main_b, gf_m) == GGML_STATUS_SUCCESS);
+        ggml_backend_tensor_get(out_m, got.data(), 0, ggml_nbytes(out_m));
+        while (served_m.load() < ring->last) { std::this_thread::yield(); }
+        stop_m = true;
+        worker_m.join();
+        CHECK(!bad_worker_id.load());
+        CHECK(ring->error == 0);
+        CHECK(waited_m.load() == 1);
+        for (int i = 0; i < N_USED * N_TOK; ++i) {
+            const int e = host_ids[i];
+            const int exp_slot = (e >= 0 && e < E_BUCKET) ? wtable_m[(size_t) 2 * N_EXPERT + e] : -1;
+            CHECK(got[i] == exp_slot);
+            if (e < 0 || e >= E_BUCKET) {
+                CHECK(got[i] == -1);
+            } else {
+                CHECK(got[i] >= 0 && got[i] < N_SLOTS);
+            }
+        }
+        ggml_gallocr_free(ga_m); ggml_free(gctx_m);
+        ggml_backend_tensor_set(map, table.data(), 0, ggml_nbytes(map));
+        printf("ok 2b: B2 masked/sentinel routes preserved -1 on hit & miss paths (0 spurious misses)\n");
+    }
+
     // 3. a miss and no worker: timeout path
     {
         for (int e = 0; e < N_EXPERT; ++e) { table[(size_t) 3*N_EXPERT + e] = EMPTY; }

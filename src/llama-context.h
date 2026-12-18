@@ -104,6 +104,7 @@ struct llama_context {
 
     LLAMA_API const llama_model   & get_model()   const;
     LLAMA_API const llama_cparams & get_cparams() const;
+    bool is_graph_reuse_disabled() const { return graph_reuse_disable; }
 
     LLAMA_API ggml_backend_sched_t get_sched() const;
     LLAMA_API size_t moe_cache_allocated_bytes() const;
@@ -233,6 +234,8 @@ struct llama_context {
     void set_abort_callback(bool (*abort_callback)(void * data), void * abort_callback_data);
 
     void set_embeddings (bool value);
+    int32_t set_loop_passes(int32_t n_passes);
+    int32_t get_loop_passes() const;
     void set_embeddings_nextn(bool value, bool masked);
     void set_embeddings_layer_inp(uint32_t lid, bool enable);
     void set_embeddings_layer_inp_dev(bool value);
@@ -270,6 +273,18 @@ struct llama_context {
                 int32_t   n_embd,
                 int32_t   il_start,
                 int32_t   il_end);
+
+    bool set_adapter_cvec_ex(
+            const float * data,
+                 size_t   len,
+                int32_t   n_embd,
+                int32_t   n_dir,
+                int32_t   il_start,
+                int32_t   il_end,
+   enum llama_cvec_mode   mode,
+                  float   scale);
+
+    void set_eval_callback(ggml_backend_sched_eval_callback cb_eval, void * user_data);
 
     // process a single ubatch with a specific graph type
     // if memory_context is provided, it will be applied first to the context's memory
@@ -757,6 +772,9 @@ private:
     // [CPYNODE] per-context engagement state and build counts for LLAMA_GDN_STATE_DST
     mutable llm_gdn_state_dst_stats gdn_state_dst_stats;
 
+    // dynamic loop-adapter pass count override (0 = model default)
+    int32_t n_loop_passes = 0;
+
     // [#69] sampled MTP chain inputs: the packed sampling params, then one uniform per chain step
     std::vector<float> dspark_noise; // INKSPEC: fixed capacity, so the graph input pointer stays valid
     std::vector<float> mtp_chain_samp;
@@ -1131,6 +1149,7 @@ private:
     };
 
     copy_experts_info copy_experts;
+    ggml_backend_t    last_ram_stream_backend = nullptr; // persists across ubatches for ram_tier stream_base hazard guard
 
     // graph reallocations during inference where the backend assignments did not change, split by whether the
     // graph size is the same as the previously scheduled one (unexpected) or different

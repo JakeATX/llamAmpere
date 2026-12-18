@@ -43,7 +43,11 @@ static __global__ void k_moe_scatter(const char * __restrict__ ids, int n_slots,
     const int e = *(const int32_t *)(ids + (size_t)i12 * nb1 + (size_t)iex * nb0);
     // Same OOB guard as the histogram: offsets[e]/fill[e] and the derived write would be
     // out of bounds for a malformed expert index. Well-formed ids never trip this.
-    if (e < 0 || e >= n_experts) return;
+    if (e < 0 || e >= n_experts) {
+        // [EP2C] skipped route (id < 0): gather a valid sorted row; the caller zeroes the slot afterwards
+        from_sorted[slot] = 0;
+        return;
+    }
     const int pos = offsets[e] + atomicAdd(&fill[e], 1);
     to_sorted[pos]    = i12 * ne11 + (iex % ne11);  // matches host: i12*ne11 + iex%ne11
     from_sorted[slot] = pos;

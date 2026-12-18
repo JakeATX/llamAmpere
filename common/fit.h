@@ -42,6 +42,7 @@ struct common_params;
 std::vector<size_t> common_fit_vram_targets(const common_params & params, size_t floor, uint32_t n_seq_max = 1);
 size_t common_fit_preset_target(size_t total, size_t free, size_t margin);
 bool common_fit_verify_compact_margins(bool verified, const std::vector<size_t> & margins, size_t floor, bool preset_total_margin, size_t verified_free_min);
+const char * common_fit_last_error();
 
 uint64_t common_fit_eval_cache_ram_bytes(uint64_t available, bool fit);
 uint64_t common_fit_eval_cache_load_bytes(uint64_t available, bool fit, uint64_t n_tokens);
@@ -59,6 +60,8 @@ int32_t common_fit_prompt_cache_ram_mib(uint64_t total, uint64_t available,
 struct common_moe_cache_params;
 
 const char * common_moe_cache_tensor_override_pattern();
+const char * common_moe_cache_all_exps_override_pattern();
+bool         common_fit_should_offload_hot_exps(int64_t cold_only_surplus, int64_t all_exps_surplus);
 
 struct common_moe_cache_fit_device_input {
     int physical_device = -1;
@@ -102,6 +105,22 @@ common_moe_cache_fit_result common_moe_cache_plan_fit(
         size_t budget_bytes,
         int min_devices,
         size_t minimum_slab_bytes = 0);
+
+// Multi-GPU MoE expert cache fit (issue #123): distribute `total_layers` (hp_ngl + 1) across devices
+// proportionally to their positive spare-VRAM weights so every GPU owns a contiguous slice of layers
+// and pools its free VRAM into its own per-layer MoE expert cache bank. Returns empty if no device has
+// a positive weight or `total_layers == 0`.
+std::vector<uint32_t> common_moe_cache_plan_layer_split(
+        uint32_t total_layers,
+        const std::vector<int64_t> & spare_weights);
+
+// DeepSeek-V4.1 multi-GPU KV-source boundary snap: for 40-layer DeepSeek-V4.1 (L0..19 KV group 0,
+// L20..39 KV group 1 + output at slot 40 = 41 total), snap a 2-active-GPU split to [20, 21] so
+// GPU0 owns L0..19 and GPU1 owns L20..39 + output with zero cross-GPU compressed KV mirrors.
+// Returns true when `layers` was adjusted.
+bool common_moe_cache_snap_dsv41_layer_split(
+        std::vector<uint32_t> & layers,
+        uint32_t n_model_layers);
 
 enum common_params_fit_status {
     COMMON_PARAMS_FIT_STATUS_SUCCESS = 0, // found allocations that are projected to fit
@@ -215,7 +234,8 @@ common_params_fit_status common_fit_params(
              common_fit_moe_placement * moe_placement = nullptr,   // out: selected prefix, logged by the caller after any retries
                                bool   kv_gpu_tokens_explicit = false,
                                bool   op_offload_explicit = false,
-                             size_t * verified_full_kv_past_margin = nullptr);
+                             size_t * verified_full_kv_past_margin = nullptr,
+    std::vector<std::pair<std::string, size_t>> * extra_device_bytes_by_name = nullptr);
 
 // Update LLAMA_ELASTIC_KV_KEEP_MIB from fitter-adjacent code (e.g. mmproj subtraction or probe/fallback restore)
 // so a later common_fit_params() call does not mistake it for an explicit user override.

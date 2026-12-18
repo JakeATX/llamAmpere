@@ -25,6 +25,7 @@
 #include "ggml-aif25v3.h"
 #include "tiled/tiled.h"
 #include "exl3.h"
+#include "exl3-buun.h"
 
 #if defined(_MSC_VER) || defined(__MINGW32__)
 #include <malloc.h> // using malloc.h with MSC/MINGW
@@ -1953,6 +1954,10 @@ void ggml_compute_forward_mul_mat(
         ggml_compute_forward_fwht(params, dst);
         return;
     }
+    if (ggml_type_is_exl3_nt(src0->type)) {
+        ggml_cpu_exl3_nt_compute(params, dst);
+        return;
+    }
     if (ggml_exl3_bits(src0->type)) {
         if (ggml_cpu_exl3_mul_mat(params, dst)) {
             return;
@@ -2578,10 +2583,11 @@ static void ggml_compute_forward_mul_mat_id_impl(
                 }
                 const int32_t i02 = *(const int32_t *) ((const char *) ids->data + iid1*ids->nb[1] + id*ids->nb[0]);
 
-                // -1 = empty slot (upstream); mixed hot banks also use -1 for zero-weight IQ4_NL filler rows
-                assert(i02 == -1 || (i02 >= 0 && i02 < n_as));
+                // id < 0 = skipped route: -1 = empty slot (upstream); mixed hot banks also use -1 for zero-weight IQ4_NL
+                // filler rows; [EP2C] any id < 0 = computed on the other card. No weights read, the dst row is zero.
+                assert(i02 < n_as);
 
-                if (i02 == -1) {
+                if (i02 < 0) {
                     memset((char *) dst->data + id*nb1 + iid1*nb2, 0, ne0*sizeof(float));
                     continue;
                 }
@@ -2774,6 +2780,10 @@ static void ggml_compute_forward_mul_mat_id(
     }
     if (ggml_ai4_rate(dst->src[0]->type) != 0 || dst->src[0]->type == GGML_TYPE_AI8H || dst->src[0]->type == GGML_TYPE_AI65NL) {
         ggml_compute_forward_mul_mat_id_ai4(params, dst);
+        return;
+    }
+    if (ggml_type_is_exl3_nt(dst->src[0]->type)) {
+        ggml_cpu_exl3_nt_compute(params, dst);
         return;
     }
     // fork: EXL3 has no row-dot trait; indexed sides occupy src[3] and src[4].
@@ -4055,6 +4065,8 @@ struct ggml_cplan ggml_graph_plan(
                             if (ggml_cpu_ai4_avx2_use(node)) {   // opt-in GGML_CPU_AI4_AVX2=1: + rotated activations
                                 cur = ggml_cpu_ai4_avx2_work_size(node, n_tasks);
                             }
+                        } else if (ggml_type_is_exl3_nt(node->src[0]->type)) {
+                            cur = ggml_cpu_exl3_nt_work_size(node, n_tasks);
                         } else if (ggml_exl3_bits(node->src[0]->type)) {
                             // per-thread [16][K] f32 row-group scratch (ggml_compute_forward_mul_mat_exl3),
                             // plus a shared [T][K] x' when the node carries the suh/svh glue (src[2])
@@ -4074,6 +4086,10 @@ struct ggml_cplan ggml_graph_plan(
                     } break;
                 case GGML_OP_MUL_MAT_ID:
                     {
+                        if (ggml_type_is_exl3_nt(node->src[0]->type)) {
+                            cur = ggml_cpu_exl3_nt_work_size(node, n_tasks);
+                            break;
+                        }
                         if (ggml_exl3_bits(node->src[0]->type)) {
                             cur = ggml_cpu_exl3_work_size(node, n_tasks);
                             break;
@@ -4286,6 +4302,7 @@ static bool ggml_cpu_disable_fusion = false;  // initialized once in ggml_cpu_in
 
 static bool ggml_moe_cache_weight_is_eligible(const struct ggml_tensor * weight) {
     if (!weight || weight->op != GGML_OP_NONE || !weight->data ||
+        ggml_type_is_exl3_nt(weight->type) ||
         (ggml_cpu_exl3_enabled() && ggml_exl3_bits(weight->type) != 0) ||
         weight->ne[0] <= 0 || weight->ne[1] <= 0 || weight->ne[2] <= 0 ||
         weight->nb[0] != ggml_type_size(weight->type)) {

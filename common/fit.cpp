@@ -6,6 +6,7 @@
 #include "llama-cpp.h"
 #include "log.h"
 
+#include "../ggml/src/ggml-backend-impl.h"
 #include "../ggml/src/ggml-backend-moe-cache.h"
 #include "../src/llama-ext.h"
 #include "../src/llama-kv-tier.h"
@@ -292,7 +293,15 @@ int64_t common_fit_vram_margin_surplus(int64_t free_bytes, const std::vector<int
 }
 
 const char * common_moe_cache_tensor_override_pattern() {
-    return "blk\\.\\d+\\.ffn_(up|down|gate_up|gate)_(ch|)exps\\.";
+    return "blk\\.\\d+\\.ffn_(up|down|gate_up|gate)_(ch|)exps(_cold)?\\.";
+}
+
+const char * common_moe_cache_all_exps_override_pattern() {
+    return "blk\\.\\d+\\.ffn_(up|down|gate_up|gate)_(ch|)exps(_hot|_cold)?\\.";
+}
+
+bool common_fit_should_offload_hot_exps(int64_t cold_only_surplus, int64_t all_exps_surplus) {
+    return cold_only_surplus <= 0 && all_exps_surplus > cold_only_surplus;
 }
 
 common_fit_vram_layer_result common_fit_vram_layer_step(uint32_t delta, int64_t low, int64_t high, int64_t target, int64_t free_bytes) {
@@ -511,6 +520,106 @@ common_moe_cache_fit_result common_moe_cache_plan_fit(
     result.feasible = true;
     result.reason = "cache pools are feasible";
     return result;
+}
+
+std::vector<uint32_t> common_moe_cache_plan_layer_split(
+        uint32_t total_layers,
+        const std::vector<int64_t> & spare_weights) {
+    const size_t nd = spare_weights.size();
+    if (nd == 0 || total_layers == 0) {
+        return {};
+    }
+    double wsum = 0.0;
+    std::vector<size_t> active;
+    active.reserve(nd);
+    for (size_t id = 0; id < nd; ++id) {
+        if (spare_weights[id] > 0) {
+            wsum += (double) spare_weights[id];
+            active.push_back(id);
+        }
+    }
+    if (active.empty() || wsum <= 0.0) {
+        return {};
+    }
+
+    std::vector<uint32_t> layers(nd, 0);
+    std::vector<double> frac(nd, 0.0);
+    uint64_t assigned = 0;
+    for (size_t id : active) {
+        const double exact = (double) total_layers * ((double) spare_weights[id] / wsum);
+        const uint32_t base = (uint32_t) std::floor(exact);
+        layers[id] = base;
+        frac[id]   = exact - (double) base;
+        assigned  += base;
+    }
+    // Ensure every active GPU gets at least 1 layer when total_layers >= active.size(), taking from the largest floors if needed.
+    if (total_layers >= active.size()) {
+        for (size_t id : active) {
+            if (layers[id] == 0) {
+                layers[id] = 1;
+                frac[id]   = -1.0;
+                assigned++;
+            }
+        }
+        while (assigned > total_layers) {
+            size_t donor = active[0];
+            for (size_t id : active) {
+                if (layers[id] > layers[donor] || (layers[id] == layers[donor] && frac[id] < frac[donor])) {
+                    donor = id;
+                }
+            }
+            if (layers[donor] <= 1) {
+                break;
+            }
+            layers[donor]--;
+            assigned--;
+        }
+    }
+    // Distribute remaining layers by largest fractional remainder (ties broken by larger spare weight, then lower index).
+    while (assigned < total_layers) {
+        size_t best = active[0];
+        for (size_t id : active) {
+            if (frac[id] > frac[best] ||
+                (frac[id] == frac[best] && (spare_weights[id] > spare_weights[best] ||
+                                            (spare_weights[id] == spare_weights[best] && id < best)))) {
+                best = id;
+            }
+        }
+        layers[best]++;
+        frac[best] = -2.0;
+        assigned++;
+    }
+    return layers;
+}
+
+bool common_moe_cache_snap_dsv41_layer_split(
+        std::vector<uint32_t> & layers,
+        uint32_t n_model_layers) {
+    if (n_model_layers != 40 || layers.size() < 2) {
+        return false;
+    }
+    std::vector<size_t> active;
+    uint64_t sum = 0;
+    for (size_t id = 0; id < layers.size(); ++id) {
+        if (layers[id] > 0) {
+            active.push_back(id);
+            sum += layers[id];
+        }
+    }
+    // DeepSeek-V4.1 (40 layers + output = 41): L0..19 share KV group 0, L20..39 share KV group 1.
+    // Snapping the 2-GPU boundary to 20 (L0..19 on first active GPU, L20..39 + output on second)
+    // eliminates cross-GPU compressed KV mirrors without leaving either card unbalanced.
+    if (active.size() != 2 || sum != (uint64_t) n_model_layers + 1) {
+        return false;
+    }
+    const size_t g0 = active[0];
+    const size_t g1 = active[1];
+    if (layers[g0] == 20 && layers[g1] == 21) {
+        return false;
+    }
+    layers[g0] = 20;
+    layers[g1] = 21;
+    return true;
 }
 
 static common_moe_cache_fit_result common_moe_cache_evaluate_fit(
@@ -1148,7 +1257,8 @@ static void common_params_fit_impl(
         const common_fit_extra_model * extra, enum ggml_log_level log_level, bool * margins_verified, uint32_t n_ctx_preset_max,
         bool preset_total_margin, size_t * verified_free_min, size_t * extra_device_bytes, bool allow_kv_share_stepdown,
         size_t * elastic_keep_bytes, common_fit_moe_mode moe_mode, common_fit_moe_placement & moe_placement,
-        bool kv_gpu_tokens_explicit, bool op_offload_explicit, size_t * verified_full_kv_past_margin) {
+        bool kv_gpu_tokens_explicit, bool op_offload_explicit, size_t * verified_full_kv_past_margin,
+        std::vector<std::pair<std::string, size_t>> * extra_device_bytes_by_name) {
     // tensor split: every device holds a slice of every layer, so the only free variable is the context. The model is one
     // meta device whose buffers report their largest per-device slice and whose memory is that of the smallest card
     // (common_get_device_memory_data_impl), so the single-device context fit applies. LLAMA_FIT_SM_TENSOR=0: old refusal.
@@ -1206,6 +1316,7 @@ static void common_params_fit_impl(
     const bool     n_ctx_auto = cparams->n_ctx == 0 || n_ctx_preset_max != 0;
 
     dmds_t   dmds_extra;       // memory of the extra model, laid out on the devices of the main model
+    std::vector<std::pair<std::string, llama_memory_breakdown_data>> dmds_extra_phys; // per physical draft GPU breakdown
     std::vector<size_t> dmds_extra_unmapped; // unmapped Stage 1 KV-tier growth of the extra model per device
     uint32_t n_ctx_extra = 0;  // context that memory was measured at
     bool extra_complete = true;
@@ -1239,6 +1350,14 @@ static void common_params_fit_impl(
             sum += mem.model + mem.context + mem.compute;
         }
         *extra_device_bytes = sum;
+        if (extra_device_bytes_by_name && !dmds_extra_phys.empty()) {
+            extra_device_bytes_by_name->clear();
+            for (const auto & [dname, mb] : dmds_extra_phys) {
+                const common_fit_extra_memory mem = common_fit_extra_memory_at(
+                    {mb.model, mb.context, mb.compute}, n_ctx_extra, cparams->n_ctx, 0, false);
+                extra_device_bytes_by_name->emplace_back(dname, mem.model + mem.context + mem.compute);
+            }
+        }
     } };
 
     // the extra model competes for the same memory as the main model, add it to every measurement
@@ -1324,12 +1443,14 @@ static void common_params_fit_impl(
                 LOG_WRN("%s: failed to measure the memory of the extra model, fitting without it: %s\n", __func__, e.what());
                 extra_complete = false;
                 dmds_extra = dmds_t(devs.size() + 1);
+                dmds_extra_phys.clear();
                 dmds_extra_unmapped.assign(devs.size(), 0);
                 n_ctx_extra = n_ctx_measure;
                 return;
             }
 
             dmds_extra = dmds_t(devs.size() + 1);
+            dmds_extra_phys.clear();
             dmds_extra_unmapped.assign(devs.size(), 0);
             dmds_extra.back().mb = measured.back().mb;
             for (size_t je = 0; je < devs_extra.size(); je++) {
@@ -1345,6 +1466,13 @@ static void common_params_fit_impl(
                         }
                         break;
                     }
+                }
+                if (found && devs_extra[je] != nullptr && ggml_backend_dev_name(devs_extra[je]) != nullptr) {
+                    llama_memory_breakdown_data pmb = measured[je].mb;
+                    if (extra->shares_model) {
+                        pmb.model = 0;
+                    }
+                    dmds_extra_phys.emplace_back(ggml_backend_dev_name(devs_extra[je]), pmb);
                 }
                 if (!found) {
                     extra_complete = false;
@@ -1418,6 +1546,7 @@ static void common_params_fit_impl(
             }
             // Probe the drafter again against the final target placement, even at the same context size.
             dmds_extra.clear();
+            dmds_extra_phys.clear();
             dmds_extra_unmapped.clear();
             add_extra_memory(final_memory, nullptr, &final_kv_tier_unmapped);
             std::vector<int64_t> headroom;
@@ -1439,7 +1568,13 @@ static void common_params_fit_impl(
                     return;
                 }
             }
-            if (moe_cache && moe_cache->mode != COMMON_MOE_CACHE_MODE_OFF && !final_tensors.empty() &&
+            // Only enforce the ggml-cuda provider pool's reserve/minimum-slab floor when fit selected a split
+            // placement or the user explicitly demanded --moe-cache; in implicit AUTO with host-arena experts
+            // (e.g. small-card *qwen4 presets), llama_context auto-sizes llama_moe_cache post-fit cleanly.
+            const bool moe_cache_required = moe_cache &&
+                (moe_cache->fit_selected || moe_cache->mode_explicit || moe_cache->budget_mib > 0) &&
+                moe_cache->mode != COMMON_MOE_CACHE_MODE_OFF;
+            if (moe_cache_required && !final_tensors.empty() &&
                 !common_moe_cache_evaluate_fit(moe_cache, final_tensors, devs, final_memory, targets).feasible) {
                 return;
             }
@@ -1603,6 +1738,7 @@ static void common_params_fit_impl(
             }
             cparams->kv_gpu_tokens = 0;
             dmds_extra.clear();
+            dmds_extra_phys.clear();
             extra_complete = true;
             dmds_t dmds_kv0 = common_get_device_memory_data_impl(
                 paths_model, mparams, cparams, devs, hp_ngl, hp_nsk, hp_nct, hp_nex, log_level);
@@ -1641,6 +1777,7 @@ static void common_params_fit_impl(
                     common_set_env("LLAMA_MOE_ARENA", "");
                 }
                 dmds_extra.clear();
+            dmds_extra_phys.clear();
                 extra_complete = true;
                 if (last_kvfit_sig.exchange(sig, std::memory_order_relaxed) != sig) {
                     LOG_INF("%s: [Q4P_KVFIT] full SJ-KVaRN KV at ctx %" PRIu32 " does not fit on GPU with all experts "
@@ -1841,6 +1978,7 @@ static void common_params_fit_impl(
                     break;
                 }
                 dmds_extra.clear();
+            dmds_extra_phys.clear();
                 dmds_extra_unmapped.clear();
                 extra_complete = true;
                 add_extra_memory(memory, &candidate, &cand_kv_tier_unmapped);
@@ -1895,6 +2033,7 @@ static void common_params_fit_impl(
         } else {
             common_set_env("LLAMA_MOE_ARENA", "");
             dmds_extra.clear();
+            dmds_extra_phys.clear();
             extra_complete = true;
             LOG_INF("%s: MoE placement: experts do not fit on the GPU at ctx %" PRIu32 " (%" PRId64
                 " MiB left): expert arena placement kept\n", __func__, cparams->n_ctx, free_min/MiB);
@@ -2244,6 +2383,81 @@ static void common_params_fit_impl(
         throw common_params_fit_exception("was unable to fit model into system memory by reducing context, abort");
     }
     if (sm_tensor) {
+        const std::string ep2_env = common_get_env("LLAMA_DSV41_EP2");
+        const bool dsv41_ep2 = !ep2_env.empty() && std::atoi(ep2_env.c_str()) != 0 &&
+                kvfit_arch == "deepseek41" && nd == 1 && devs[0] != nullptr &&
+                ggml_backend_dev_type(devs[0]) == GGML_BACKEND_DEVICE_TYPE_META &&
+                ggml_backend_meta_device_n_devs(devs[0]) == 2;
+        if (dsv41_ep2) {
+            for (const auto & t : moe_tensors) {
+                if (!ggml_backend_meta_ep2_type_supported(t.type)) {
+                    throw std::runtime_error(
+                        std::string("LLAMA_DSV41_EP2=1 does not support expert weight type ") +
+                        ggml_type_name(t.type) + "; unset LLAMA_DSV41_EP2 and use -sm layer");
+                }
+            }
+        }
+        if (dsv41_ep2 && hp_nex > 0 && tensor_buft_overrides != nullptr &&
+                (!mparams->tensor_buft_overrides || !mparams->tensor_buft_overrides[0].pattern)) {
+            const uint32_t saved_ctx = cparams->n_ctx;
+            ggml_backend_buffer_type_t cpu_buft = ggml_backend_cpu_buffer_type();
+
+            auto probe_ep2_ctx = [&](uint32_t cand_ctx, int64_t & left_min_out) -> bool {
+                cparams->n_ctx = cand_ctx;
+                extra_complete = true;
+                dmds_t dmds_cpu_moe = common_get_device_memory_data_impl(
+                    paths_model, mparams, cparams, devs, hp_ngl, hp_nsk, hp_nct, hp_nex, log_level);
+                add_extra_memory(dmds_cpu_moe);
+                bool ok = (extra == nullptr) || extra_complete;
+                left_min_out = INT64_MAX;
+                for (size_t id = 0; id < nd; ++id) {
+                    const int64_t left = dmds_cpu_moe[id].free - int64_t(dmds_cpu_moe[id].mb.total());
+                    left_min_out = std::min(left_min_out, left);
+                    ok = ok && left >= margins[id];
+                }
+                return ok;
+            };
+
+            auto run_ep2_fit_pass = [&](const char * pattern, int64_t & left_min_out) -> bool {
+                cparams->n_ctx = saved_ctx;
+                tensor_buft_overrides[0] = {pattern, cpu_buft};
+                tensor_buft_overrides[1] = {nullptr, nullptr};
+                mparams->tensor_buft_overrides = tensor_buft_overrides;
+
+                const uint32_t want_ctx = n_ctx_auto ? n_ctx_max : saved_ctx;
+                bool fits = probe_ep2_ctx(want_ctx, left_min_out);
+                if (!fits && n_ctx_auto && n_ctx_min != UINT32_MAX && n_ctx_max > n_ctx_min_total) {
+                    const uint32_t align = std::max<uint32_t>(1, 1024u * n_streams);
+                    if (probe_ep2_ctx(n_ctx_min_total, left_min_out)) {
+                        const uint32_t best_ctx = common_fit_ctx_binary_search(
+                            n_ctx_min_total, n_ctx_max, align,
+                            [&](uint32_t cand) { int64_t lm = 0; return probe_ep2_ctx(cand, lm); },
+                            /*hi_known_fail=*/true);
+                        fits = probe_ep2_ctx(best_ctx, left_min_out);
+                    }
+                }
+                return fits;
+            };
+
+            LOG_TRC("%s: [EP2] tensor split: testing fit with routed experts in system memory:\n", __func__);
+            int64_t left_min = 0;
+            bool fits_dense = run_ep2_fit_pass(common_moe_cache_tensor_override_pattern(), left_min);
+            if (!fits_dense) {
+                LOG_TRC("%s: [EP2] tensor split: cold-only offload did not fit; retrying with hot+cold routed experts in system memory:\n", __func__);
+                fits_dense = run_ep2_fit_pass(common_moe_cache_all_exps_override_pattern(), left_min);
+            }
+            if (fits_dense) {
+                LOG_INF("%s: [EP2] tensor split fit: dense backbone + KV fit at ctx %" PRIu32 " on both cards (%" PRId64
+                    " MiB free >= %" PRId64 " MiB margin); routed experts stay in host memory for EP2 MoE cache\n",
+                    __func__, cparams->n_ctx, left_min / MiB, margins[0] / MiB);
+                if (margins_verified) { *margins_verified = true; }
+                if (verified_free_min && left_min >= 0) { *verified_free_min = (size_t) left_min; }
+                return;
+            }
+            cparams->n_ctx = saved_ctx;
+            tensor_buft_overrides[0] = {nullptr, nullptr};
+            mparams->tensor_buft_overrides = nullptr;
+        }
         throw common_params_fit_exception("tensor split: the model does not fit on every device at the minimum context; "
             "layer placement is not changed with SPLIT_MODE_TENSOR, abort");
     }
@@ -2312,6 +2526,10 @@ static void common_params_fit_impl(
     //   - for a dense model simply fill full layers, giving each device a contiguous slice of the model
     //   - for a MoE model, same as dense model but with all MoE tensors in system memory
 
+    // [B2] On static 2-bucket models, keep _exps_hot. GPU-resident whenever it fits; fall back to offloading
+    // both _exps_hot. and _exps_cold. when offloading _exps_cold. alone still exceeds device VRAM.
+    bool offload_hot_exps = false;
+
     // utility function that returns a static C string matching the tensors for a specific layer index and layer fraction:
     auto get_overflow_pattern = [&](const size_t il, const common_layer_fraction_t lf) -> const char * {
         constexpr size_t n_strings = 1000;
@@ -2341,9 +2559,16 @@ static void common_params_fit_impl(
                 return patterns[il].c_str();
             }
             case LAYER_FRACTION_MOE: {
+                if (offload_hot_exps) {
+                    static std::array<std::string, n_strings> patterns_all;
+                    if (patterns_all[il].empty()) {
+                        patterns_all[il] = "blk\\." + std::to_string(il) + "\\.ffn_(up|down|gate_up|gate)_(ch|)exps(_hot|_cold)?\\.";
+                    }
+                    return patterns_all[il].c_str();
+                }
                 static std::array<std::string, n_strings> patterns;
                 if (patterns[il].empty()) {
-                    patterns[il] = "blk\\." + std::to_string(il) + "\\.ffn_(up|down|gate_up|gate)_(ch|)exps\\.";
+                    patterns[il] = "blk\\." + std::to_string(il) + "\\.ffn_(up|down|gate_up|gate)_(ch|)exps(_cold)?\\.";
                 }
                 return patterns[il].c_str();
             }
@@ -2470,8 +2695,26 @@ static void common_params_fit_impl(
                 split[id] = layers[id];
             }
         }
+        // Match set_ngl_tensor_split_tbo(): skipped NextN layers sit right before the output layer
+        // and are counted by the model loader's n_gpu_layers; include hp_nsk so blk.0 is not left on CPU.
+        if (hp_nsk > 0 && candidate.n_gpu_layers > 0) {
+            if ((uint64_t)candidate.n_gpu_layers + hp_nsk > INT32_MAX) {
+                throw std::runtime_error("cache candidate layer count overflowed");
+            }
+            candidate.n_gpu_layers += hp_nsk;
+            if (nd > 1) {
+                size_t id_last = nd - 1;
+                while (id_last > 0 && layers[id_last] == 0) {
+                    id_last--;
+                }
+                split[id_last] += hp_nsk;
+            }
+        }
         candidate.tensor_split = split;
-        overrides[0] = {common_moe_cache_tensor_override_pattern(), ggml_backend_cpu_buffer_type()};
+        overrides[0] = {
+            offload_hot_exps ? common_moe_cache_all_exps_override_pattern() : common_moe_cache_tensor_override_pattern(),
+            ggml_backend_cpu_buffer_type()
+        };
         overrides[1] = {nullptr, nullptr};
         candidate.tensor_buft_overrides = overrides;
         candidate.use_extra_bufts = false;
@@ -2514,30 +2757,46 @@ static void common_params_fit_impl(
     dmds_t cache_memory;
     bool cache_candidate_valid = false;
     bool cache_candidate_main = false;
+    bool cache_candidate_balanced = false;
 
     int64_t global_surplus_cpu_moe = 0;
     if (hp_nex > 0) {
         ggml_backend_buffer_type_t cpu_buft = ggml_backend_cpu_buffer_type();
-        tensor_buft_overrides[0] = {common_moe_cache_tensor_override_pattern(), cpu_buft};
-        tensor_buft_overrides[1] = {nullptr, nullptr};
-        mparams->tensor_buft_overrides = tensor_buft_overrides;
+        auto probe_cpu_moe_surplus = [&](const char * pattern) -> int64_t {
+            tensor_buft_overrides[0] = {pattern, cpu_buft};
+            tensor_buft_overrides[1] = {nullptr, nullptr};
+            mparams->tensor_buft_overrides = tensor_buft_overrides;
+
+            llama_context_params cparams_cpu_moe = *cparams;
+            apply_inkling_op_offload(*mparams, cparams_cpu_moe);
+            dmds_t dmds_cpu_moe = common_get_device_memory_data_impl(
+                paths_model, mparams, &cparams_cpu_moe, devs, hp_ngl, hp_nsk, hp_nct, hp_nex, log_level);
+            add_extra_memory(dmds_cpu_moe);
+
+            int64_t surplus = 0;
+            for (size_t id = 0; id < nd; id++) {
+                if (dmds_cpu_moe[id].free < 0 || (surplus > 0 &&
+                    dmds_cpu_moe[id].free > INT64_MAX - surplus) ||
+                    dmds_cpu_moe[id].mb.total() > INT64_MAX) {
+                    throw common_params_fit_exception("device memory accounting exceeds the supported total size");
+                }
+                surplus += dmds_cpu_moe[id].free;
+                surplus = common_fit_vram_margin_surplus(surplus,
+                    {int64_t(dmds_cpu_moe[id].mb.total()), margins[id]});
+            }
+            return surplus;
+        };
 
         LOG_TRC("%s: getting device memory data with all MoE tensors moved to system memory:\n", __func__);
-        llama_context_params cparams_cpu_moe = *cparams;
-        apply_inkling_op_offload(*mparams, cparams_cpu_moe);
-        dmds_t dmds_cpu_moe = common_get_device_memory_data_impl(
-            paths_model, mparams, &cparams_cpu_moe, devs, hp_ngl, hp_nsk, hp_nct, hp_nex, log_level);
-        add_extra_memory(dmds_cpu_moe);
-
-        for (size_t id = 0; id < nd; id++) {
-            if (dmds_cpu_moe[id].free < 0 || (global_surplus_cpu_moe > 0 &&
-                dmds_cpu_moe[id].free > INT64_MAX - global_surplus_cpu_moe) ||
-                dmds_cpu_moe[id].mb.total() > INT64_MAX) {
-                throw common_params_fit_exception("device memory accounting exceeds the supported total size");
+        global_surplus_cpu_moe = probe_cpu_moe_surplus(common_moe_cache_tensor_override_pattern());
+        if (global_surplus_cpu_moe <= 0) {
+            const int64_t surplus_all = probe_cpu_moe_surplus(common_moe_cache_all_exps_override_pattern());
+            if (common_fit_should_offload_hot_exps(global_surplus_cpu_moe, surplus_all)) {
+                offload_hot_exps = true;
+                global_surplus_cpu_moe = surplus_all;
+                LOG_INF("%s: B2 2-bucket model: _exps_hot. exceeds VRAM; auto-fit will also offload _exps_hot. to host memory (surplus %" PRId64 " MiB)\n",
+                    __func__, global_surplus_cpu_moe / MiB);
             }
-            global_surplus_cpu_moe += dmds_cpu_moe[id].free;
-            global_surplus_cpu_moe = common_fit_vram_margin_surplus(global_surplus_cpu_moe,
-                {int64_t(dmds_cpu_moe[id].mb.total()), margins[id]});
         }
 
         if (global_surplus_cpu_moe > 0) {
@@ -2662,8 +2921,41 @@ static void common_params_fit_impl(
 
         const uint64_t required_layers = (uint64_t)hp_ngl + 1;
         if (assigned_layers == required_layers) {
+            // Multi-GPU (issue #123): split dense layers across GPUs proportionally to their spare VRAM so each card
+            // owns a slice of layers and pools its free VRAM into its own per-layer MoE expert cache bank.
+            // Skip for looped-core architectures (crossing cards every loop pass without P2P is much slower) or when
+            // disabled via LLAMA_MOE_CACHE_FIT_SPLIT=0.
+            const bool allow_balanced_split = nd > 1 && kvfit_arch != "inkling2_loop" &&
+                common_get_env("LLAMA_MOE_CACHE_FIT_SPLIT") != "0" && required_layers <= UINT32_MAX;
+            if (allow_balanced_split) {
+                std::vector<int64_t> spare_weights(nd, 0);
+                for (size_t id = 0; id < nd; ++id) {
+                    spare_weights[id] = std::max<int64_t>(0, dmds_full[id].free - margins[id]);
+                }
+                std::vector<uint32_t> balanced_layers = common_moe_cache_plan_layer_split((uint32_t) required_layers, spare_weights);
+                size_t active_devs = 0;
+                for (uint32_t nl : balanced_layers) {
+                    active_devs += nl > 0 ? 1 : 0;
+                }
+                if (active_devs > 1 && kvfit_arch == "deepseek41" && common_get_env("LLAMA_DSV41_FIT_SNAP") != "0") {
+                    std::vector<uint32_t> snapped_layers = balanced_layers;
+                    if (common_moe_cache_snap_dsv41_layer_split(snapped_layers, hp_ngl) &&
+                            get_cache_candidate_memory(snapped_layers, cache_memory)) {
+                        LOG_INF("%s: DeepSeek-V4.1 multi-GPU fit: snapped layer split to L0..19 / L20..39+out (zero cross-GPU KV mirrors; LLAMA_DSV41_FIT_SNAP=0 disables)\n",
+                                __func__);
+                        cache_layers = std::move(snapped_layers);
+                        cache_candidate_valid = true;
+                        cache_candidate_balanced = true;
+                    }
+                }
+                if (!cache_candidate_valid && active_devs > 1 && get_cache_candidate_memory(balanced_layers, cache_memory)) {
+                    cache_layers = std::move(balanced_layers);
+                    cache_candidate_valid = true;
+                    cache_candidate_balanced = true;
+                }
+            }
             const int main_gpu = mparams->main_gpu;
-            if (main_gpu >= 0 && main_gpu < (int)nd && required_layers <= UINT32_MAX) {
+            if (!cache_candidate_valid && main_gpu >= 0 && main_gpu < (int)nd && required_layers <= UINT32_MAX) {
                 std::vector<uint32_t> main_layers(nd, 0);
                 main_layers[main_gpu] = (uint32_t)required_layers;
                 if (get_cache_candidate_memory(main_layers, cache_memory)) {
@@ -2913,10 +3205,13 @@ static void common_params_fit_impl(
                     candidate.tensor_split = candidate_split.data();
 
                     // Per-layer overrides: evict the chosen layers' experts to CPU
+                    const char * soft_exps_regex = offload_hot_exps
+                        ? "\\.ffn_(up|down|gate|gate_up)_(ch|)exps(_hot|_cold)?\\."
+                        : LLM_FFN_EXPS_REGEX;
                     pattern_strings.clear();
                     int n_overrides = 0;
                     for (int i = 0; i < mid && n_overrides < (int)ntbo - 1; i++) {
-                        pattern_strings.push_back(llm_ffn_block_regex(order[i], LLM_FFN_EXPS_REGEX));
+                        pattern_strings.push_back(llm_ffn_block_regex(order[i], soft_exps_regex));
                         candidate_overrides[n_overrides++] = {pattern_strings.back().c_str(), ggml_backend_cpu_buffer_type()};
                     }
                     candidate_overrides[n_overrides] = {nullptr, nullptr};
@@ -2974,10 +3269,13 @@ static void common_params_fit_impl(
                     mparams->tensor_split = tensor_split;
 
                     // Generate final per-layer overrides
+                    const char * soft_exps_regex_final = offload_hot_exps
+                        ? "\\.ffn_(up|down|gate|gate_up)_(ch|)exps(_hot|_cold)?\\."
+                        : LLM_FFN_EXPS_REGEX;
                     pattern_strings.clear();
                     int n_overrides = 0;
                     for (int i = 0; i < best_n_evict && n_overrides < (int)ntbo - 1; i++) {
-                        pattern_strings.push_back(llm_ffn_block_regex(order[i], LLM_FFN_EXPS_REGEX));
+                        pattern_strings.push_back(llm_ffn_block_regex(order[i], soft_exps_regex_final));
                         tensor_buft_overrides[n_overrides++] = {pattern_strings.back().c_str(), ggml_backend_cpu_buffer_type()};
                     }
                     tensor_buft_overrides[n_overrides] = {nullptr, nullptr};
@@ -3052,7 +3350,7 @@ static void common_params_fit_impl(
                         (double)cache_fit.expert_bytes
                     : 0.0;
                 LOG_INF("%s: MoE cache fit selected %s dense placement with %" PRId64 " MiB projected cache capacity for %" PRId64 " MiB of routed expert weights (up to %.1f%% coverage)\n",
-                        __func__, cache_candidate_main ? "main-device" : "packed",
+                        __func__, cache_candidate_balanced ? "balanced multi-GPU" : (cache_candidate_main ? "main-device" : "packed"),
                         (int64_t)(cache_fit.cache_bytes / MiB), (int64_t)(cache_fit.expert_bytes / MiB), coverage);
                 for (const common_moe_cache_fit_device & device : cache_fit.devices) {
                     LOG_INF("%s: MoE cache fit CUDA%d leaves %" PRId64 " MiB after reserve; minimum complete pool set is %" PRId64 " MiB\n",
@@ -3095,6 +3393,12 @@ void common_fit_moe_placement::log() const {
     }
 }
 
+static thread_local std::string g_fit_last_error;
+
+const char * common_fit_last_error() {
+    return g_fit_last_error.c_str();
+}
+
 enum common_params_fit_status common_fit_params(
         const std::vector<std::string> & paths_model,
         llama_model_params * mparams,
@@ -3108,13 +3412,17 @@ enum common_params_fit_status common_fit_params(
         ggml_log_level log_level, bool * margins_verified, uint32_t n_ctx_preset_max, bool preset_total_margin,
         size_t * verified_free_min, size_t * extra_device_bytes, bool allow_kv_share_stepdown, common_fit_moe_mode moe_mode,
         common_fit_moe_placement * moe_placement, bool kv_gpu_tokens_explicit, bool op_offload_explicit,
-        size_t * verified_full_kv_past_margin) {
+        size_t * verified_full_kv_past_margin,
+        std::vector<std::pair<std::string, size_t>> * extra_device_bytes_by_name) {
     const int64_t t0_us = llama_time_us();
     if (margins_verified) {
         *margins_verified = false;
     }
     if (extra_device_bytes) {
         *extra_device_bytes = 0;
+    }
+    if (extra_device_bytes_by_name) {
+        extra_device_bytes_by_name->clear();
     }
     if (verified_free_min) {
         *verified_free_min = 0;
@@ -3145,16 +3453,20 @@ enum common_params_fit_status common_fit_params(
     size_t fit_keep_bytes = SIZE_MAX;
     common_fit_moe_placement placement;
     common_params_fit_status status = COMMON_PARAMS_FIT_STATUS_SUCCESS;
+    g_fit_last_error.clear();
     try {
-        common_params_fit_impl(paths_model, mparams, cparams, tensor_split, tensor_buft_overrides, moe_cache, margins, n_ctx_min, extra, log_level, margins_verified, n_ctx_preset_max, preset_total_margin, verified_free_min, extra_device_bytes, allow_kv_share_stepdown, &fit_keep_bytes, moe_mode, placement, kv_gpu_tokens_explicit, op_offload_explicit, verified_full_kv_past_margin);
+        common_params_fit_impl(paths_model, mparams, cparams, tensor_split, tensor_buft_overrides, moe_cache, margins, n_ctx_min, extra, log_level, margins_verified, n_ctx_preset_max, preset_total_margin, verified_free_min, extra_device_bytes, allow_kv_share_stepdown, &fit_keep_bytes, moe_mode, placement, kv_gpu_tokens_explicit, op_offload_explicit, verified_full_kv_past_margin, extra_device_bytes_by_name);
         LOG_TRC("%s: successfully fit params to free device memory\n", __func__);
     } catch (const common_params_fit_no_room & e) {
+        g_fit_last_error = e.what();
         LOG_ERR("%s: no placement fits in device memory: %s\n", __func__, e.what());
         status = COMMON_PARAMS_FIT_STATUS_NO_ROOM;
     } catch (const common_params_fit_exception & e) {
+        g_fit_last_error = e.what();
         LOG_WRN("%s: failed to fit params to free device memory: %s\n", __func__, e.what());
         status = COMMON_PARAMS_FIT_STATUS_FAILURE;
     } catch (const std::runtime_error & e) {
+        g_fit_last_error = e.what();
         LOG_ERR("%s: encountered an error while trying to fit params to free device memory: %s\n", __func__, e.what());
         status = COMMON_PARAMS_FIT_STATUS_ERROR;
     }
@@ -3184,6 +3496,9 @@ enum common_params_fit_status common_fit_params(
     }
     if (extra_device_bytes && status != COMMON_PARAMS_FIT_STATUS_SUCCESS) {
         *extra_device_bytes = 0;
+    }
+    if (extra_device_bytes_by_name && status != COMMON_PARAMS_FIT_STATUS_SUCCESS) {
+        extra_device_bytes_by_name->clear();
     }
     if (moe_placement) {
         *moe_placement = placement;

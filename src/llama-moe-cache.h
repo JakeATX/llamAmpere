@@ -5,6 +5,7 @@
 #include <functional>
 #include <map>
 #include <memory>
+#include <utility>
 #include <vector>
 
 struct llama_model;
@@ -16,11 +17,19 @@ public:
     // backends are all the backends of the context, each GPU gets its own cache of the given size for the layers assigned to it
     // cpu_share is the share of the misses computed on the CPU instead of uploaded
     // ploan: a prompt streamer will lend this cache (fork PLOAN: with LLAMA_INK_PLOAN=1 the banks go in a VMM buffer)
-    llama_moe_cache(const llama_model & model, bool no_alloc, const std::vector<ggml_backend_t> & backends, const std::vector<ggml_backend_buffer_type_t> & bufts, size_t size, float cpu_share, bool ploan = false, int32_t moe_prefetch = 0);
+    // dev_budgets: optional per-device byte budgets (overrides total `size` splitting when non-empty; LLAMA_MOE_CACHE_DEV_MIB / _SLOTS still win)
+    llama_moe_cache(const llama_model & model, bool no_alloc, const std::vector<ggml_backend_t> & backends, const std::vector<ggml_backend_buffer_type_t> & bufts, size_t size, float cpu_share, bool ploan = false, int32_t moe_prefetch = 0,
+                    const std::vector<std::pair<ggml_backend_dev_t, size_t>> & dev_budgets = {});
     ~llama_moe_cache();
 
     // the device that caches layer il
     ggml_backend_t backend(int32_t il) const;
+
+    // resolve the internal cache layer index for expert weight tensor w at logical model layer model_il:
+    // returns -1 if w is uncached (never aliasing onto another bucket's layer), preserves model_il on
+    // looped-layer revisits (never collapsing to canon[model_il]), and offsets by +n_model_layers for
+    // host-cached cold buckets on B2 static 2-bucket split models.
+    int32_t layer_for_experts(const ggml_tensor * w, int32_t model_il) const;
 
     // the slot map of layer il, if its experts can be read from the cache for n_tokens tokens, nullptr otherwise
     // cpu_part: the graph computes the misses in the CPU map of the layer (see get_cpu_map)
@@ -116,6 +125,16 @@ public:
     // LLAMA_MOE_CACHE_FEWROW_CPU=auto (see llama-moe-cache-policy.h); a no-op with both unset
     void   calibrate(int32_t n_threads, int32_t n_threads_batch);
 
+    // Cold-SSD low-weight expert skipping (LLAMA_MOE_SSD_SKIP_BUDGET > 0): decode only; prompt processing stays lossless.
+    bool   ssd_skip_enabled() const;
+    void   set_decode_weights(int32_t il, ggml_tensor * weights) const;
+
+    // [EP2] DeepSeek-V4.1 expert-parallel MoE over P2P (LLAMA_DSV41_EP2=1, 2-card -sm tensor):
+    // disjoint even/odd expert ownership across GPU 0 & GPU 1 with concurrent dual-GPU H2D uploads.
+    bool          is_ep2() const;
+    ggml_tensor * get_ep2_pass_map(int32_t il) const;
+    bool          ep2_copy_expert(int dev_idx, ggml_backend_t simple_be, const ggml_tensor * w, ggml_tensor * simple_dst, int64_t e);
+
 private:
     struct impl;
     std::unique_ptr<impl> pimpl;
@@ -125,3 +144,15 @@ using llama_moe_cache_ptr = std::unique_ptr<llama_moe_cache>;
 
 // fork (INKSMALL2): host expert bytes the MoE cache could hold (looped layers once); 0 = nothing to cache
 size_t llama_moe_cache_host_expert_bytes(const llama_model & model);
+
+// Pure cache-layer resolver used by llama_moe_cache::layer_for_experts() (unit-tested directly):
+//   - binding_il < 0 (tensor not cached) -> -1 (no cross-bucket aliasing)
+//   - binding_il >= 0 -> preserves model_il (including looped revisits where model_il != canon[model_il])
+//     and adds +n_model_layers iff binding_il belongs to a B2 cold bucket (>= n_model_layers).
+static inline int32_t llama_moe_cache_resolve_layer(int32_t binding_il, int32_t model_il, size_t n_model_layers) {
+    if (binding_il < 0 || model_il < 0 || (size_t) model_il >= n_model_layers) {
+        return -1;
+    }
+    const bool is_cold = (size_t) binding_il >= n_model_layers;
+    return is_cold ? (model_il + (int32_t) n_model_layers) : model_il;
+}

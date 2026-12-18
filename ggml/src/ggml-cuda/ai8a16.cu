@@ -1,6 +1,7 @@
 #include "ai8a16.cuh"
 #include "ai8-coop128.cuh"
 #include "ai8h-common.cuh"
+#include "path-log.cuh"
 #include "unary.cuh"
 #include "ggml-backend-impl.h"
 
@@ -1686,6 +1687,7 @@ void ggml_cuda_op_mul_mat_ai8h(
     const int max_t = a16_env_dense_max_t();
 
     if (N > max_t && ggml_cuda_ai8_coop128_mul_mat(ctx, src0, src1, dst)) {
+        GGML_CUDA_PATH_FAM("ai8h-coop128", "mul_mat", src0, N);   // KLM-TYPECOV
         return;
     }
 
@@ -1736,6 +1738,7 @@ void ggml_cuda_op_mul_mat_ai8h(
                     default: break;
                 }
             }
+            GGML_CUDA_PATH_FAM("ai8h-a16", "mul_mat", src0, N);   // KLM-TYPECOV
             g_ai8h_a16_fire[0].fetch_add(1, std::memory_order_relaxed);
             return;
         }
@@ -1755,6 +1758,7 @@ void ggml_cuda_op_mul_mat_ai8h(
             case 8: launch_a16_dense_T<8>(src0->data, x_rot.get(), (float *) dst->data, M, K, stream); break;
             default: break;
         }
+        GGML_CUDA_PATH_FAM("ai8h-a16", "mul_mat", src0, N);   // KLM-TYPECOV
         g_ai8h_a16_fire[0].fetch_add(1, std::memory_order_relaxed);
         return;
     }
@@ -1766,6 +1770,7 @@ void ggml_cuda_op_mul_mat_ai8h(
         (int) src1->ne[1], (int) src1->ne[2], N, s11, s12, s13, stream);
     k_ai8h_ref_dense<<<dim3((M + 127) / 128, N), 128, 0, stream>>>(
         src0->data, x_rot.get(), (float *) dst->data, M, K, N);
+    GGML_CUDA_PATH_FAM("ai8h-ref", "mul_mat", src0, N);   // KLM-TYPECOV: reference kernel (GGML_CUDA_AI8H_A16=0 or N > max_t with COOP128=0)
     g_ai8h_a16_fire[2].fetch_add(1, std::memory_order_relaxed);
 }
 
@@ -1785,6 +1790,7 @@ void ggml_cuda_op_mul_mat_id_ai8h(
     const int max_t = a16_env_id_max_t();
 
     if (n_tok > max_t && ggml_cuda_ai8_coop128_mul_mat_id(ctx, dst)) {
+        GGML_CUDA_PATH_FAM("ai8h-coop128", "mul_mat_id", src0, n_tok);   // KLM-TYPECOV
         return;
     }
 
@@ -1830,6 +1836,7 @@ void ggml_cuda_op_mul_mat_id_ai8h(
                         ids->nb[0], ids->nb[1], y_nb1_f32, y_nb2_f32);
                 }
             }
+            GGML_CUDA_PATH_FAM("ai8h-a16", "mul_mat_id", src0, n_tok);   // KLM-TYPECOV
             g_ai8h_a16_fire[1].fetch_add(1, std::memory_order_relaxed);
             return;
         }
@@ -1851,6 +1858,7 @@ void ggml_cuda_op_mul_mat_id_ai8h(
                 M, K, n_exp, n_ids, n_tok, ne11, (int64_t) src0->nb[2],
                 ids->nb[0], ids->nb[1], y_nb1_f32, y_nb2_f32);
         }
+        GGML_CUDA_PATH_FAM("ai8h-a16", "mul_mat_id", src0, n_tok);   // KLM-TYPECOV
         g_ai8h_a16_fire[1].fetch_add(1, std::memory_order_relaxed);
         return;
     }
@@ -1864,6 +1872,7 @@ void ggml_cuda_op_mul_mat_id_ai8h(
         src0->data, x_rot.get(), (const char *) ids->data, (float *) dst->data,
         M, K, n_exp, n_ids, n_tok, ne11, (int64_t) src0->nb[2],
         ids->nb[0], ids->nb[1], y_nb1_f32, y_nb2_f32);
+    GGML_CUDA_PATH_FAM("ai8h-ref", "mul_mat_id", src0, n_tok);   // KLM-TYPECOV: reference kernel (GGML_CUDA_AI8H_A16_ID=0 or n_tok > max_t with COOP128=0)
     g_ai8h_a16_fire[2].fetch_add(1, std::memory_order_relaxed);
 }
 

@@ -41,6 +41,9 @@ int llama_cli(int argc, char ** argv) {
         return 1;
     }
 
+    // FEATLOG: the default error-level log hides every WARN block; the features block alone is shown (-lv given: as set)
+    params.feature_status_force_visible = params.verbosity == LOG_LEVEL_ERROR;
+
     llama_backend_init();
     llama_numa_init(params.numa);
 

@@ -114,7 +114,7 @@ if (CUDAToolkit_FOUND)
     file(GLOB   GGML_HEADERS_CUDA "*.cuh")
     list(APPEND GGML_HEADERS_CUDA "../../include/ggml-cuda.h")
 
-    file(GLOB   GGML_SOURCES_CUDA "*.cu") # includes ai4-prefill-v2.cu, keep-warm.cu, bf16-det.cu, ait-pf-do.cu, hc-q4p.cu, hc-q8-exact.cu, hc-q8-dp4a.cu, hc-mega-q4f.cu, hc-prefill-fast.cu, ssm-conv-zerocopy.cu, q8p-glu-q4f.cu, q8p-wide.cu, gdn-gates-q4p.cu, qknr-q4p.cu, ew-q4p.cu, qsa-topk-fattn.cu, qsa-prefill-tc.cu, qsa-prefill-q8-tc.cu, moe-prefill-var.cu, q4p-mu.cu, q4p-mu-lid.cu, qsa-clock-fast.cu, q4p-round.cu, ssm-conv-tree-dilated.cu, fattn-sjkvarn-qsa-fused.cu, ai4-qwen4-fast.cu, ai4-qwen4-moeglu.cu, gdn-q4p.cu, moeg-q4p.cu, q8p.cu, kqtc-fast.cu, small-gemv.cu, vgemv-exp.cu, q4-qsa-topk-split.cu, q4-gdn-gates-bf16.cu, q4-gdn-fast-commit.cu, q4-attn-out-prep.cu, q4-fa-fixup-fast.cu, q4-qsa-gate-fuse.cu, hotcold-head.cu, mtp-draft-fast.cu, router-union.cu, dflash2-conv.cu, dflash2-sel.cu, sampler-tool-gpu.cu, pf-wave1-cache.cu, allreduce-wire-q8.cu, allreduce-p2p.cu, allreduce-mapped.cu, allreduce-l2pf.cu, allreduce-fuse-norm.cu, allreduce-tag3.cu, hc-p35.cu, p35-ai65.cu, whole-graph.cu, kv-tier-buf.cu (re-glob trigger)
+    file(GLOB   GGML_SOURCES_CUDA "*.cu") # includes ai4-prefill-v2.cu, keep-warm.cu, bf16-det.cu, ait-pf-do.cu, ait-fuse.cu, hc-q4p.cu, hc-q8-exact.cu, hc-q8-dp4a.cu, hc-mega-q4f.cu, hc-prefill-fast.cu, ssm-conv-zerocopy.cu, q8p-glu-q4f.cu, q8p-wide.cu, gdn-gates-q4p.cu, qknr-q4p.cu, ew-q4p.cu, qsa-topk-fattn.cu, qsa-prefill-tc.cu, qsa-prefill-q8-tc.cu, moe-prefill-var.cu, q4p-mu.cu, q4p-mu-lid.cu, qsa-clock-fast.cu, q4p-round.cu, ssm-conv-tree-dilated.cu, fattn-sjkvarn-qsa-fused.cu, ai4-qwen4-fast.cu, ai4-qwen4-moeglu.cu, gdn-q4p.cu, moeg-q4p.cu, q8p.cu, kqtc-fast.cu, small-gemv.cu, vgemv-exp.cu, q4-qsa-topk-split.cu, q4-gdn-gates-bf16.cu, q4-gdn-fast-commit.cu, q4-attn-out-prep.cu, q4-fa-fixup-fast.cu, q4-qsa-gate-fuse.cu, hotcold-head.cu, mtp-draft-fast.cu, router-union.cu, dflash2-conv.cu, dflash2-sel.cu, sampler-tool-gpu.cu, pf-wave1-cache.cu, allreduce-wire-q8.cu, allreduce-p2p.cu, allreduce-mapped.cu, allreduce-l2pf.cu, allreduce-fuse-norm.cu, allreduce-tag3.cu, hc-p35.cu, p35-ai65.cu, whole-graph.cu, kv-tier-buf.cu, exl3-buun.cu (re-glob trigger)
     list(APPEND GGML_SOURCES_CUDA "moe-table-model.cpp")
     list(APPEND GGML_SOURCES_CUDA "moe-cpu-split.cpp")   # fork MOEGAP: host expert pool (uses ggml-cpu kernels)
     list(APPEND GGML_SOURCES_CUDA "moe-cpu-split-dispatch.cpp" "moe-cpu-split-kernels.cpp")
@@ -312,8 +312,8 @@ endif()
 # MSVC (the AVX2 host kernels get /arch:AVX2 and their feature macros in moe-cpu-split-avx2.cpp and above; the
 # baseline split files stay at the default ISA)
 if (MSVC)
-    # ai4.cu and ai4-fuse.cu host stubs exceed the default COFF section limit (C1128); per-file so the other .cu objects stay cached
-    set_property(SOURCE ai4.cu ai4-fuse.cu APPEND PROPERTY COMPILE_OPTIONS "-Xcompiler=/bigobj")
+    # ai4.cu, ai4-fuse.cu, and exl3-buun.cu host stubs exceed the default COFF section limit (C1128); per-file so the other .cu objects stay cached
+    set_property(SOURCE ai4.cu ai4-fuse.cu exl3-buun.cu APPEND PROPERTY COMPILE_OPTIONS "-Xcompiler=/bigobj")
     # BUILDFAST: the generated ai4 launcher parts carry ~480 kernel instances each
     file(GLOB GGML_AI4_SPLIT_SRCS "${CMAKE_CURRENT_SOURCE_DIR}/ai4-split-*.cu")
     set_property(SOURCE ${GGML_AI4_SPLIT_SRCS} APPEND PROPERTY COMPILE_OPTIONS "-Xcompiler=/bigobj")

@@ -6,6 +6,7 @@
 #include "llama-impl.h"
 #include "llama-model.h"
 #include "llama-moe-nvme.h"
+#include "llama-moe-ram-tier.h"
 
 #include <algorithm>
 #include <cstdlib>
@@ -41,7 +42,7 @@ static int ink_stream_env(const char * name, int def) {
 }
 
 bool llama_ink_stream::wanted(const llama_model & model) {
-    if (ink_stream_env("LLAMA_INK_STREAM", 1) == 0) {
+    if (ink_stream_env("LLAMA_INK_STREAM", 1) == 0 || model.has_moe_bucket_splits) {
         return false;
     }
     return model.arch == LLM_ARCH_INKLING2 || model.arch == LLM_ARCH_INKLING2_LOOP || model.arch == LLM_ARCH_QWEN4EXP;
@@ -68,6 +69,9 @@ llama_ink_stream::llama_ink_stream(const llama_model & model, ggml_backend_t bac
     view_of.resize(n_layer);
     size_t n_views = 0;
     for (int il = 0; il < n_trunk; ++il) {
+        if (model.layers[il].has_moe_bucket_split()) {
+            continue; // [B2] static 2-bucket layers emit negative skipped IDs; excluded from INKSTREAM
+        }
         auto experts = llama_ink_host_layer_experts(model.layers[il]);
         if (experts.empty() || !std::all_of(experts.begin(), experts.end(), ink_stream_host_weight)) {
             continue; // resident (or no) experts: the normal path
@@ -1003,8 +1007,9 @@ void llama_ink_stream::wait_issued() {
 void llama_ink_stream::worker(int w) {
     worker_state & ws = wst[w];
     uint64_t seen = 0;
-    // fork (NVMETIER, LLAMA_MOE_NVME_TIER=1): pieces are read through the RAM tier / the model file; nullptr = memcpy
+    // fork (NVMETIER / MOE-RAM-TIER): pieces are read through the bounded RAM tier / model file; nullptr = memcpy
     llama_moe_nvme_tier * nvme = llama_moe_nvme_global();
+    llama_moe_ram_tier  * ram_tier = llama_moe_ram_tier_global();
     for (;;) {
         size_t n;
         int s;
@@ -1034,9 +1039,12 @@ void llama_ink_stream::worker(int w) {
             if (p.src_stride > 0) {
                 const char * src_ptr = p.src;
                 for (size_t o = 0; o < p.len; o += p.slice_bytes, src_ptr += p.src_stride) {
-                    memcpy(ws.data[b] + o, src_ptr, p.slice_bytes);
+                    if (ram_tier == nullptr || !ram_tier->read(src_ptr, p.slice_bytes, ws.data[b] + o)) {
+                        memcpy(ws.data[b] + o, src_ptr, p.slice_bytes);
+                    }
                 }
-            } else if (nvme == nullptr || !nvme->read(p.src, p.len, ws.data[b])) {
+            } else if ((ram_tier == nullptr || !ram_tier->read(p.src, p.len, ws.data[b])) &&
+                       (nvme == nullptr || !nvme->read(p.src, p.len, ws.data[b]))) {
                 memcpy(ws.data[b], p.src, p.len);
             }
             {
@@ -1082,7 +1090,7 @@ bool llama_ink_stream::upload_wait(const std::vector<upload> & list) {
     if (list.empty()) {
         return true;
     }
-    bool all_pinned = direct_on;
+    bool all_pinned = direct_on && llama_moe_ram_tier_global() == nullptr;
     for (size_t idx = 0; idx < list.size() && all_pinned; ++idx) {
         all_pinned = list[idx].len == 0 || llama_ink_host_pinned(list[idx].src, list[idx].len);
     }

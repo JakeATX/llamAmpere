@@ -6,6 +6,7 @@
 #include "llama-arch.h"
 #include "llama-hparams.h"
 #include "llama-mmap.h"
+#include "llama-model-source.h"
 #include "llama-moe-arena.h"
 #include "llama-d1.h"
 
@@ -48,6 +49,13 @@ struct llama_model_loader {
         size_t   offs; // tensor data offset in the original file
 
         ggml_tensor * tensor;
+
+        llama_tensor_weight(const llama_file * file, uint16_t idx, size_t offset, ggml_tensor * tensor) :
+            idx(idx), offs(offset), tensor(tensor) {
+            if (offs > file->size() || ggml_nbytes(tensor) > file->size() - offs) {
+                throw std::runtime_error(format("tensor '%s' data is not within the file bounds", tensor->name));
+            }
+        }
 
         llama_tensor_weight(const llama_file * file, uint16_t idx, const struct gguf_context * gguf_ctx, ggml_tensor * tensor) : idx(idx), tensor(tensor) {
             const int tensor_idx = gguf_find_tensor(gguf_ctx,  ggml_get_name(tensor));
@@ -148,6 +156,8 @@ struct llama_model_loader {
     } lazy;
 
     llama_files files;
+    // nullopt denotes canonical bytes to be prepared after placement.
+    std::map<ggml_tensor *, std::optional<llama_model_tensor_file_region>> source_regions;
     std::vector<std::string> d1_paths; // [D1] path of files[i] when opened by name (base file and splits)
     llama_d1_src d1_src;               // [D1] base output.weight fingerprint (LLAMA_D1_HEAD only)
     llama_ftype ftype;
@@ -164,6 +174,8 @@ struct llama_model_loader {
     struct gguf_context * metadata; // either metadata_ptr.get() or externally set
     llama_model_set_tensor_data_t set_tensor_data;
     void * set_tensor_data_ud;
+    const llama_model_tensor_source * tensor_source = nullptr;
+    int tensor_capacity = 0;
     std::vector<ggml_context_ptr> contexts;
 
     std::string arch_name;
@@ -189,10 +201,14 @@ struct llama_model_loader {
     struct ctx_key {
         ggml_backend_buffer_type_t buft;
         bool lazy;
+        bool source_mapped = false;
     };
 
     struct ctx_key_comparator {
         bool operator()(const ctx_key & lhs, const ctx_key & rhs) const {
+            if (lhs.source_mapped != rhs.source_mapped) {
+                return lhs.source_mapped < rhs.source_mapped;
+            }
             if (lhs.lazy != rhs.lazy) {
                 return lhs.lazy < rhs.lazy;
             }
@@ -217,6 +233,7 @@ struct llama_model_loader {
         struct gguf_context * metadata,
         llama_model_set_tensor_data_t set_tensor_data,
         void * set_tensor_data_ud,
+        const llama_model_tensor_source * tensor_source,
         const std::string & fname,
         std::vector<std::string> & splits, // optional, only need if the split does not follow naming scheme
         FILE * file,
@@ -268,6 +285,10 @@ struct llama_model_loader {
 
     struct ggml_tensor * get_tensor_meta(const char * name) const;
 
+    bool get_tensor_info(const char * name, ggml_type & type, std::array<int64_t, GGML_MAX_DIMS> & ne) const;
+
+    bool has_tensor_exact(const char * name) const;
+
     struct ggml_tensor * require_tensor_meta(const std::string & name) const;
 
     const struct ggml_tensor * check_tensor_dims(
@@ -295,7 +316,10 @@ struct llama_model_loader {
 
     void done_getting_tensors(bool partial = false) const;
 
-    void init_mappings(bool prefetch = true, llama_mlocks * mlock_mmaps = nullptr, bool private_dense = false, bool fit_ram = false);
+    static ggml_backend_dev_t mmap_buffer_device(ggml_backend_buffer_type_t buft);
+
+    void init_mappings(bool prefetch = true, llama_mlocks * mlock_mmaps = nullptr, bool private_dense = false, bool fit_ram = false,
+                       llama_progress_callback progress = nullptr, void * progress_data = nullptr);
 
     // byte range within a mapped file
     struct mapping_range {

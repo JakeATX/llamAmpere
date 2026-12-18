@@ -256,6 +256,8 @@ struct llama_layer_nextn {
     struct ggml_tensor * eh_proj               = nullptr;
     struct ggml_tensor * eh_proj_in_s          = nullptr;
     struct ggml_tensor * eh_proj_s             = nullptr;
+    struct ggml_tensor * eh_proj_embd          = nullptr;
+    struct ggml_tensor * eh_proj_hidden        = nullptr;
     struct ggml_tensor * embed_tokens          = nullptr;
     struct ggml_tensor * enorm                 = nullptr;
     struct ggml_tensor * hnorm                 = nullptr;
@@ -398,6 +400,16 @@ struct llama_layer {
     struct ggml_tensor * ffn_down_exps_hot = nullptr;
     struct ggml_tensor * ffn_exps_hot_map  = nullptr;
     struct ggml_tensor * ffn_exps_cold_map = nullptr;
+    // [B2] static 2-bucket fixed-stride hot/cold expert split (disjoint E_hot + E_cold == E)
+    struct ggml_tensor * ffn_gate_exps_cold       = nullptr;
+    struct ggml_tensor * ffn_up_exps_cold         = nullptr;
+    struct ggml_tensor * ffn_down_exps_cold       = nullptr;
+    struct ggml_tensor * ffn_gate_up_exps_hot     = nullptr;
+    struct ggml_tensor * ffn_gate_up_exps_cold    = nullptr;
+    struct ggml_tensor * ffn_exps_perm            = nullptr; // I16 [n_expert] from GGUF
+    struct ggml_tensor * ffn_exps_bucket_hot_map  = nullptr; // derived F32 [n_expert + 1]: hot slot or -1 (sentinel [n_expert] = -1)
+    struct ggml_tensor * ffn_exps_bucket_cold_map = nullptr; // derived F32 [n_expert + 1]: cold slot or -1 (sentinel [n_expert] = -1)
+    bool has_moe_bucket_split() const { return ffn_exps_perm != nullptr; }
     struct ggml_tensor * ffn_gate_inp_b    = nullptr;
     struct ggml_tensor * ffn_gate_exps_b   = nullptr;
     struct ggml_tensor * ffn_down_exps_b   = nullptr;
@@ -1240,6 +1252,9 @@ struct llama_model {
     int64_t t_load_us  = 0;
     int64_t t_start_us = 0;
 
+    bool has_moe_bucket_splits = false;
+    void init_moe_bucket_splits(bool no_alloc = false);
+
     explicit llama_model(const llama_model_params & params);
     virtual ~llama_model();
 
@@ -1266,6 +1281,10 @@ struct llama_model {
     uint32_t n_gpu_layers() const;
     // fork (LOOPQ): cache slots that repeat physical layers (looped core); -ngl counts physical layers, see n_gpu_layers()
     uint32_t n_layer_loop_slots = 0;
+    // Dynamic loop-adapter pass bounds (1 when no scalable loop adapter is loaded)
+    virtual uint32_t loop_passes_min() const { return 1; }
+    virtual uint32_t loop_passes_default() const { return 1; }
+    virtual uint32_t loop_passes_max() const { return 1; }
     llama_split_mode split_mode() const;
     llama_load_mode  load_mode()  const;
     bool no_alloc() const;

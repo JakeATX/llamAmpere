@@ -1,6 +1,7 @@
 #pragma once
 
 #include "llama-expmix.h"
+#include "llama-moe-bucket.h"
 #include "llama-arch.h"
 #include "llama-batch.h"
 #include "llama-hydra.h"
@@ -1499,6 +1500,11 @@ struct llm_graph_params {
     // single-card MTP drafter under -sm tensor (GGML_TS_DRAFT_ONE_CARD): model weight -> single-GPU tensor
     const std::unordered_map<const ggml_tensor *, ggml_tensor *> * weight_remap = nullptr;
     llm_mtp_ingraph_params mtp_ingraph {};
+    uint64_t cvec_version = 0;
+    bool has_cb_eval = false;
+
+    // dynamic loop-adapter pass override (0 = model default, >= 1 = explicit pass count clamped to [min, max])
+    int32_t n_loop_passes = 0;
 
 
     // return true if the "other" params would result in a graph with the same topology as with the current params
@@ -1555,6 +1561,10 @@ struct llm_graph_params {
         }
 
         if (n_outputs != other.n_outputs) {
+            return false;
+        }
+
+        if (n_loop_passes != other.n_loop_passes) {
             return false;
         }
 
@@ -1671,6 +1681,8 @@ struct llm_graph_params {
             model == other.model &&
             gtype == other.gtype &&
             cvec  == other.cvec  &&
+            cvec_version == other.cvec_version &&
+            has_cb_eval  == other.has_cb_eval  &&
             loras == other.loras &&
             cross == other.cross;
     }
@@ -2032,7 +2044,11 @@ struct llm_graph_context {
     // fork (EXPMIX): the hot/cold expert banks of the next build_moe_ffn call (set by the model, consumed by the call;
     // llama-expmix.h); the call's own expert tensors are unused (null in a split file)
     mutable llama_expmix_bank moe_split;
+    // [B2] static 2-bucket fixed-stride hot/cold expert split (llama-moe-bucket.h); consumed by build_moe_ffn
+    mutable llama_moe_bucket_split moe_bucket;
     mutable bool          moe_defer_reduce     = false;
+    mutable ggml_tensor * moe_ssd_skip_weights = nullptr; // [B2][SSD-SKIP] router weights forwarded only to build_moe_cache_slots
+    mutable bool          moe_last_ep2         = false; // true if the last deferred-reduce build_moe_ffn ran under EP2
     mutable bool          moe_b1_bypass        = false; // [B1] hot bank call inside the routing phase: compute it now
     mutable ggml_tensor * moe_route_skip       = nullptr; // per-route value >= 0: the cold MUL_MAT_IDs may skip the route
     // fork AIPFIX ONECHAIN: prompt batches of a banked layer run one expert chain; after each regular expert product
@@ -2224,7 +2240,9 @@ struct llm_graph_context {
              ggml_tensor * down_exps,
              ggml_tensor * gate_up_exps,
                     bool   cpu_part,
-                     int   il) const;
+                     int   il,
+             ggml_tensor * weights = nullptr,
+                    bool   allow_ssd_skip = false) const;
 
     //
     // inputs

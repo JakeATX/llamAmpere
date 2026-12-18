@@ -37,7 +37,7 @@ int main() {
         for (bool private_dense : { false, true }) {
             rewind(file);
             std::vector<std::string> splits;
-            llama_model_loader loader(nullptr, nullptr, nullptr, "", splits, file, LLAMA_LOAD_MODE_MMAP, false, false, false, nullptr, nullptr);
+            llama_model_loader loader(nullptr, nullptr, nullptr, nullptr, "", splits, file, LLAMA_LOAD_MODE_MMAP, false, false, false, nullptr, nullptr);
             loader.init_mappings(false, nullptr, private_dense);
             for (const auto & entry : loader.weights_map) {
                 const auto & w = entry.second;

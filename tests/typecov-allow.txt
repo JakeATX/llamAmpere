@@ -1,0 +1,16 @@
+# KLM-TYPECOV allow-list for `test-typecov run|check --allow tests/typecov-allow.txt`
+# format:  type:family[:op[:range[:tensor-regex]]]  # reason      (a reason after '#' is REQUIRED; type = ggml type name, lowercase)
+#   family  a PATHFAM family or PATHLOG sink name, or the special 'cpu' (the CUDA backend refuses the op = CPU fallback).
+#           '*' as the family is accepted only for a float type (f32 / f16 / bf16); it would otherwise silence every slow path.
+#   op      MUL_MAT | MUL_MAT_ID | GET_ROWS, any case; omitted or '*' = any
+#   range   A-B (inclusive) or A- / A+ (open end) of the number of columns / tokens; a log line is allowed only when its whole width
+#           range (an exact width in run mode, a bucket such as 2-8 or 64-511 in check mode) lies inside it
+#   tensor  optional regex searched in the tensor name (check mode on a real log; in run mode the name of the plan entry)
+# An entry turns a FAIL/WARN on that (type, slow family) into ALLOWED. Add one only with a written reason and an owner row.
+#
+# Float weights (f32 / f16 / bf16) are never a FAIL on cuBLAS (they are not dequantized): f16 / bf16 from 33 columns up are the dense tensor-core
+# GEMM (PASS); every other f32 / f16 / bf16 cuBLAS product prints as WARN so a missed mmvf / mmf route stays visible.
+#
+# Known exceptions (documented, not hidden):
+f32:cublas:MUL_MAT:2-511:rel_b|relb   # Inkling short-prefill dense rel-bias products (< 512 tokens) take cuBLAS FP32 sgemm; tracked by KLM-RELBIAS (KAILLM B1, 24ink). Only that tensor, only below the 512-token prompt width
+*:ai4-smallm-ref:MUL_MAT:1-8          # rate-2/3 AI+ weights with M <= 128 rows and <= 128/M columns deliberately run reconstruct + f32 SGEMM (activation quantization would dominate the output norm; ai4.cu). Decode / verify widths only

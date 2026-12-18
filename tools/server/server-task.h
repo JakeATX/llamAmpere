@@ -106,6 +106,10 @@ struct task_params {
     bool    loop_guard = true;
     int32_t loop_guard_reps = 100;
 
+    // dynamic loop-adapter pass scaling (Issue #182): 0 = model default or reasoning_effort map
+    int32_t     loop_passes = 0;
+    std::string reasoning_effort;
+
     int32_t n_cache_reuse = 0; // min chunk size to attempt reusing from the cache via KV shifting (0 = disabled)
 
     // eval-cache builder (--eval-cache-build): snapshot the prompt state at the start of the prompt batch that
@@ -723,10 +727,14 @@ struct server_prompt {
     // scale of each --lora adapter when this KV state was computed
     std::vector<float> lora_scales;
 
+    // loop pass count active when this KV state was computed (0 = default / unset)
+    int32_t loop_passes = 0;
+
     void clear() {
         tokens.clear();
         checkpoints.clear();
         lora_scales.clear();
+        loop_passes = 0;
     }
 
     int n_tokens() const {
@@ -738,6 +746,7 @@ struct server_prompt {
             tokens.clone(),
             checkpoints,
             lora_scales,
+            loop_passes,
         };
     }
 };
@@ -884,7 +893,7 @@ struct server_prompt_cache {
 
     // n_ctx_max > 0 (--slot-ctx): entries with more tokens than the slot's cap are never loaded
     bool load(server_prompt & prompt, const server_tokens & tokens_new, llama_context * ctx_tgt, llama_context * ctx_dft, int32_t id_slot, common_speculative * spec = nullptr, int32_t n_ctx_max = 0,
-            int64_t * t_kv_nonempty_us = nullptr, int32_t * n_prompt_prev = nullptr);
+            int64_t * t_kv_nonempty_us = nullptr, int32_t * n_prompt_prev = nullptr, int32_t required_loop_passes = 0);
 
     void update();
 
@@ -903,7 +912,8 @@ struct server_prompt_cache {
     // share_restore: write a copy of that entry's state into the slot's sequence. The entry keeps its bytes and
     // moves to the young end of the list (evicted last).
     const server_prompt_cache_state * share_pick(const server_tokens & tokens_new, size_t have, size_t min_gain, bool cut_anywhere,
-            bool need_dft, int32_t n_ctx_max, const common_prompt_checkpoint *& ckpt, size_t & depth);
+            bool need_dft, int32_t n_ctx_max, const common_prompt_checkpoint *& ckpt, size_t & depth,
+            int32_t required_loop_passes = 0);
     // pos_end > 0 [RADIX-PFX]: only the attention cells at positions < pos_end are placed (see llama_state_seq_set_data_upto)
     bool share_restore(const server_prompt_cache_state * entry, llama_context * ctx_tgt, llama_context * ctx_dft, int32_t id_slot,
             common_speculative * spec = nullptr, llama_pos pos_end = 0);

@@ -135,6 +135,25 @@ extern "C" {
             struct ggml_tensor * tensor,
             size_t index);
 
+    // [EP2C] Expert-parallel skipped routes (id < 0) are safe only on CUDA MUL_MAT_ID paths that honor id < 0.
+    static inline bool ggml_backend_meta_ep2_type_supported(enum ggml_type type) {
+        switch (type) {
+            case GGML_TYPE_AI8H:
+            case GGML_TYPE_AI65NL:
+            case GGML_TYPE_AIF25_U:
+            case GGML_TYPE_AIF25_U2:
+            case GGML_TYPE_AIF175_U2:
+            case GGML_TYPE_AIF25_U2_512:
+            case GGML_TYPE_TQ4_1S:
+            case GGML_TYPE_TQ3_1S:
+            case GGML_TYPE_NVFP4:
+            case GGML_TYPE_F16:
+                return false;
+            default:
+                return true;
+        }
+    }
+
     //
     // Backend (stream)
     //

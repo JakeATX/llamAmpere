@@ -15723,6 +15723,9 @@ struct test_mul_mat_id : public test_case {
     void reinit_perf_iter(ggml_context * ctx) override {
         init_mul_mat_id_ids(ctx, n_mats, skip);
     }
+
+    // [EP2C] the CUDA MUL_MAT_ID paths honour id < 0 (skipped route: no weight reads, dst slot = 0)
+    bool handles_skipped_ids() override { return skip; }
 };
 
 // MUL_MAT_ID with expert ids repeated within a token's row
@@ -38756,6 +38759,15 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
         test_cases.emplace_back(new test_mul_mat_id_ai4(GGML_TYPE_AIF25_V3_128, 16, 8, false, 2560, n, 640,  true,  false, 1));
     }
 
+    // [EP2C] Skipped routes (id < 0 / out-of-range) on AIF25_V3 / AIF25_V3_128 across all MoE dispatch regimes
+    // (T=1 direct, T=2..5 ballot, tile_imma, BN16..64 prefill_imma, and multi-CTA n_exp > 1024 bucketizer)
+    for (int n : {1, 2, 4, 8, 16, 64, 410, 512}) {
+        test_cases.emplace_back(new test_mul_mat_id_ai4(GGML_TYPE_AIF25_V3,     384,  6, false, 2304, n, 5120, false, false, 1));
+        test_cases.emplace_back(new test_mul_mat_id_ai4(GGML_TYPE_AIF25_V3_128, 384,  6, false, 5120, n, 2304, false, false, 1));
+    }
+    test_cases.emplace_back(new test_mul_mat_id_ai4(GGML_TYPE_AIF25_V3,     1019, 6, false, 2304, 512, 5120, false, false, 1)); // EP2 bank tile_imma regime
+    test_cases.emplace_back(new test_mul_mat_id_ai4(GGML_TYPE_AIF25_V3,     1030, 6, false, 512,  16,  512,  false, false, 1)); // n_exp > MOE_SMEM_MAX_EXP (1024)
+
     add_sj_fill_cases(test_cases, false);
     add_exl3_cpu_cases(test_cases, false);
     add_mmq_prefill_cases(test_cases, false);
@@ -41629,6 +41641,17 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
             for (bool b : {false, true}) {
                 for (int n : {1, 4, 33, 129}) {
                     test_cases.emplace_back(new test_mul_mat_id(type_a, GGML_TYPE_F32, 8, n_used, b, 512, n, 256, 0, false, true));
+                }
+            }
+        }
+    }
+    // [EP2C] skipped routes (id < 0 = computed on the other card) with the MoE shapes of the 2-card expert split:
+    // 8 of 128/256 experts, decode (1-4 tokens, MMVQ / Q8A16), the wide routed GEMV (16 tokens), prefill (64/128, MMQ)
+    for (ggml_type type_a : {GGML_TYPE_Q4_K, GGML_TYPE_Q8_0, GGML_TYPE_IQ4_XS, GGML_TYPE_NVFP4}) {
+        for (int n_mats : {128, 256}) {
+            for (bool b : {true, false}) {
+                for (int n : {1, 2, 4, 16, 64, 128}) {
+                    test_cases.emplace_back(new test_mul_mat_id(type_a, GGML_TYPE_F32, n_mats, 8, b, 512, n, 256, 0, false, true));
                 }
             }
         }

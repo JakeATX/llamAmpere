@@ -22,6 +22,7 @@
 #include "speculative-inkdepth-mu.h"
 
 #include <array>
+#include <filesystem>
 #include "speculative-copy.h"
 #include "speculative-copy-ctl.h"
 #include "speculative-copy-json.h"
@@ -3848,9 +3849,10 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
         const bool qwen_chain_on = (qwen_chain && std::strcmp(qwen_chain, "1") == 0) ||
                 (q4p_round && !(qwen_chain && std::strcmp(qwen_chain, "0") == 0));
         char arch_name[32] = {};
-        const bool is_qwen4exp =
-                llama_model_meta_val_str(llama_get_model(ctx_dft), "general.architecture", arch_name, sizeof(arch_name)) >= 0 &&
-                std::strcmp(arch_name, "qwen4exp") == 0;
+        const bool has_arch_name =
+                llama_model_meta_val_str(llama_get_model(ctx_dft), "general.architecture", arch_name, sizeof(arch_name)) >= 0;
+        const bool is_qwen4exp = has_arch_name && std::strcmp(arch_name, "qwen4exp") == 0;
+        const bool is_qwen35   = has_arch_name && std::strcmp(arch_name, "qwen35") == 0;
         chain_qwen4exp = qwen_chain_on && is_qwen4exp;
         const bool chain_enabled = common_speculative_mtp_chain_enabled(this->params) || chain_qwen4exp;
 
@@ -3893,8 +3895,9 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
                 return e != nullptr && (std::strcmp(e, "1") == 0 || std::strcmp(e, "check") == 0 || std::strcmp(e, "2") == 0);
             }();
             const int64_t tgt_n_seq_max = llama_n_seq_max(ctx_tgt);
-            const bool want_dev_h = chain_h_dev_env && is_qwen4exp && !is_mem_shared && !chain_heads && !prefill_device &&
-                    ((chain_qwen4exp && chain_graph && !handoff) || win_h_dev_on);
+            const bool want_dev_h = chain_h_dev_env && !is_mem_shared && !chain_heads && !prefill_device &&
+                    ((is_qwen4exp && ((chain_qwen4exp && chain_graph && !handoff) || win_h_dev_on)) ||
+                     (is_qwen35 && win_h_dev_on));
             const bool use_capped_h = want_dev_h && (handoff || !chain_graph);
             if (want_dev_h &&
                     (use_capped_h ? llama_set_embeddings_nextn_dev_cap(ctx_tgt, 64)
@@ -3912,8 +3915,8 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
                         dev_ring_cap    = (int32_t) std::min<int64_t>(ring_avail, 64);
                         dev_carry_valid.assign(n_seq, 0);
                         pending_h_host_valid.assign(n_seq, 1);
-                        SPC_INF("[Q4S-WIN] Qwen4exp MTP keeps target hidden states on device (zero-copy h_nextn_dev, batch_cap=%d, ring=%d rows, handoff=%d)\n",
-                                dev_carry_base, dev_ring_cap, handoff ? 1 : 0);
+                        SPC_INF("[Q4S-WIN] %s MTP keeps target hidden states on device (zero-copy h_nextn_dev, batch_cap=%d, ring=%d rows, handoff=%d)\n",
+                                is_qwen35 ? "Qwen3.5" : "Qwen4exp", dev_carry_base, dev_ring_cap, handoff ? 1 : 0);
                     } else {
                         llama_set_ctx_state_src(ctx_dft, nullptr);
                         llama_set_embeddings_nextn_dev(ctx_tgt, false);
@@ -4093,8 +4096,7 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
             pipestop_on = pc.on && !chain_heads && !same_position_draft && !is_mem_shared;
             if (pipestop_on) {
                 const int eff_nmin = std::min(pc.n_min, std::max(1, this->params.n_max));
-                const char * vg_env = std::getenv("LLAMA_SPEC_VGRAPH");
-                const int vg_on = (vg_env && *vg_env) ? (std::atoi(vg_env) != 0 ? 1 : 0) : 1;
+                const int vg_on = llama_context_vgraph_enabled(ctx_tgt) ? 1 : 0;
                 LOG_INF("[Q4S-PIPESTOP] engaged: thr=%.3f surv=%.3f mu_thr=%.3f mu_surv=%.3f n_min=%d n_max=%d pipe=%d feedback=%d chain=%d vgraph=%d\n",
                         (double) pc.thr_step, (double) pc.thr_surv, (double) pc.mu_thr_step, (double) pc.mu_thr_surv,
                         eff_nmin, this->params.n_max, (int) mtp_pipe, (int) device_feedback, (int) chain_graph, vg_on);
@@ -7992,12 +7994,7 @@ common_speculative_type common_speculative_type_from_name(const std::string & na
 }
 
 std::vector<common_speculative_type> common_speculative_types_from_gguf(const std::string & path) {
-    struct gguf_init_params gguf_params = {
-        /* .no_alloc = */ true,
-        /* .ctx      = */ nullptr,
-    };
-
-    gguf_context_ptr gguf_ctx(gguf_init_from_file(path.c_str(), gguf_params));
+    gguf_context_ptr gguf_ctx(llama_model_load_metadata(path.c_str()));
     if (!gguf_ctx) {
         return {};
     }
@@ -8377,6 +8374,54 @@ common_params common_base_params_to_speculative(const common_params & params) {
                 [](ggml_backend_dev_t d) { return d != nullptr; });
         if (n_devs == 1) {
             result.split_mode = LLAMA_SPLIT_MODE_LAYER;
+        } else if (n_devs > 1 && params.split_mode == LLAMA_SPLIT_MODE_TENSOR) {
+            const bool is_dspark = std::find(params.speculative.types.begin(), params.speculative.types.end(),
+                    COMMON_SPECULATIVE_TYPE_DRAFT_DSPARK) != params.speculative.types.end();
+            const char * split_env = std::getenv("LLAMA_DSPARK_LAYER_SPLIT");
+            const bool allow_layer_split = split_env == nullptr || std::strcmp(split_env, "0") != 0;
+            const char * env_dev = std::getenv("GGML_TS_DRAFT_ONE_CARD");
+            const bool one_card_off = env_dev != nullptr && (std::strcmp(env_dev, "off") == 0 || std::strcmp(env_dev, "-1") == 0);
+            uint64_t draft_bytes = 0;
+            if (is_dspark && allow_layer_split && !one_card_off && !params_spec.mparams.path.empty()) {
+                std::error_code ec;
+                draft_bytes = std::filesystem::file_size(std::filesystem::u8path(params_spec.mparams.path), ec);
+                if (ec) {
+                    draft_bytes = 0;
+                }
+            }
+            if (draft_bytes >= (2ull << 30)) {
+                result.split_mode = LLAMA_SPLIT_MODE_LAYER;
+                result.main_gpu   = 0;
+                bool has_user_split = false;
+                for (size_t i = 0; i < n_devs; ++i) {
+                    has_user_split = has_user_split || params.tensor_split[i] != 0.0f;
+                }
+                if (!has_user_split) {
+                    std::fill(std::begin(result.tensor_split), std::end(result.tensor_split), 0.0f);
+                    std::vector<size_t> free_vec(n_devs, 0);
+                    size_t wi = 0;
+                    for (ggml_backend_dev_t d : result.devices) {
+                        if (d == nullptr || wi >= n_devs) {
+                            break;
+                        }
+                        size_t f = 0, t = 0;
+                        ggml_backend_dev_memory(d, &f, &t);
+                        free_vec[wi] = f;
+                        result.tensor_split[wi] = std::max(1.0f, (float) (f / (1024 * 1024)));
+                        wi++;
+                    }
+                    if (n_devs == 2) {
+                        const size_t asym = 512ull << 20;
+                        if (free_vec[0] + asym < free_vec[1]) {
+                            result.tensor_split[0] = 0.24f;
+                            result.tensor_split[1] = 0.76f;
+                        } else if (free_vec[1] + asym < free_vec[0]) {
+                            result.tensor_split[0] = 0.76f;
+                            result.tensor_split[1] = 0.24f;
+                        }
+                    }
+                }
+            }
         }
 
         // fork (DRAFTPLACE): the Gemma 4 assistant reads the main model's KV cache in place. Under -sm tensor that cache
@@ -8577,6 +8622,7 @@ common_params common_base_params_to_speculative(const common_params & params) {
 
     // the MoE cache is only used by the target context (SIZE_MAX = off, no auto-size; fork INKSMALL2)
     result.moe_cache_size = SIZE_MAX;
+    result.moe_cache.user_off = params.moe_cache.user_off_draft; // the draft cache is judged on its own layers (--moe-cache-draft-mib)
     // fork (INKCACHEUX) GS1: LLAMA_MOE_CACHE_DRAFT_MIB=N (--moe-cache-draft-mib) gives a separate draft model its own N MiB
     // cache (off by default; an MTP head that shares the target's weights uses the target's cache and controls)
     if (const char * v = getenv("LLAMA_MOE_CACHE_DRAFT_MIB"); has_draft && v && atoll(v) > 0) {

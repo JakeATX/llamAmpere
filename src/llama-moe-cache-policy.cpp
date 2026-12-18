@@ -531,3 +531,234 @@ void llama_moe_split_policy::log_summary() const {
             cpu.theta[0], cpu.theta[1], cpu.theta[2], (long long) cpu.n, gpu.theta[0], gpu.theta[1], (long long) gpu.n,
             (long long) n_gpu_pcie, mode == MINIMAX ? "" : "; fraction ", mode == MINIMAX ? "" : hist.c_str());
 }
+
+std::vector<size_t> llama_moe_cache_plan_auto_budgets(
+        const std::vector<llama_moe_cache_dev_auto_input> & devs,
+        size_t min_device_bytes,
+        size_t slack_bytes) {
+    std::vector<size_t> out(devs.size(), 0);
+    for (size_t i = 0; i < devs.size(); ++i) {
+        const auto & d = devs[i];
+        if (d.host_bytes == 0 || d.free_bytes <= d.reserve_bytes) {
+            continue;
+        }
+        const size_t avail = d.free_bytes - d.reserve_bytes;
+        const size_t cap = d.host_bytes <= SIZE_MAX - slack_bytes ? d.host_bytes + slack_bytes : SIZE_MAX;
+        const size_t want = std::min(avail, cap);
+        if (want >= min_device_bytes) {
+            out[i] = want;
+        }
+    }
+    return out;
+}
+
+std::vector<size_t> llama_moe_cache_plan_explicit_budgets(
+        const std::vector<llama_moe_cache_dev_explicit_input> & devs,
+        size_t total_budget,
+        size_t slack_bytes) {
+    const size_t n = devs.size();
+    std::vector<size_t> out(n, 0);
+    if (n == 0 || total_budget == 0) {
+        return out;
+    }
+
+    std::vector<size_t> caps(n, 0);
+    std::vector<double> weights(n, 0.0);
+    double wsum = 0.0;
+    for (size_t i = 0; i < n; ++i) {
+        if (devs[i].host_bytes == 0) {
+            continue;
+        }
+        size_t cap = devs[i].host_bytes <= SIZE_MAX - slack_bytes ? devs[i].host_bytes + slack_bytes : SIZE_MAX;
+        if (devs[i].free_bytes > 0) {
+            cap = std::min(cap, devs[i].free_bytes);
+        }
+        caps[i] = cap;
+        if (cap > 0 && devs[i].split > 0.0 && std::isfinite(devs[i].split)) {
+            weights[i] = devs[i].split;
+            wsum += weights[i];
+        }
+    }
+    if (wsum <= 0.0) {
+        for (size_t i = 0; i < n; ++i) {
+            if (caps[i] > 0) {
+                weights[i] = 1.0;
+                wsum += 1.0;
+            }
+        }
+    }
+    if (wsum <= 0.0) {
+        return out;
+    }
+
+    // Water-fill proportional shares across uncapped devices; if any device saturates its cap,
+    // lock it at its cap and redistribute the remaining budget to devices that still have headroom.
+    std::vector<uint8_t> done(n, 0);
+    size_t remaining = total_budget;
+    for (size_t iter = 0; iter < n && remaining > 0; ++iter) {
+        double active_w = 0.0;
+        for (size_t i = 0; i < n; ++i) {
+            if (!done[i] && weights[i] > 0.0 && out[i] < caps[i]) {
+                active_w += weights[i];
+            }
+        }
+        if (active_w <= 0.0) {
+            break;
+        }
+        bool any_capped = false;
+        size_t capped_used = 0;
+        for (size_t i = 0; i < n; ++i) {
+            if (done[i] || weights[i] <= 0.0 || out[i] >= caps[i]) {
+                continue;
+            }
+            const size_t share = (size_t) ((double) remaining * (weights[i] / active_w));
+            const size_t room  = caps[i] - out[i];
+            if (share >= room) {
+                out[i]       = caps[i];
+                done[i]      = 1;
+                capped_used += room;
+                any_capped   = true;
+            }
+        }
+        if (any_capped) {
+            remaining = remaining > capped_used ? remaining - capped_used : 0;
+            continue;
+        }
+        for (size_t i = 0; i < n; ++i) {
+            if (done[i] || weights[i] <= 0.0 || out[i] >= caps[i]) {
+                continue;
+            }
+            const size_t share = (size_t) ((double) remaining * (weights[i] / active_w));
+            out[i] += std::min(share, caps[i] - out[i]);
+        }
+        break;
+    }
+    return out;
+}
+
+int llama_moe_ssd_skip_select(
+        const float   * weights,
+        const uint8_t * fast,
+        int             n_used,
+        float           budget,
+        int             rank_floor,
+        uint8_t       * drop,
+        const uint8_t * prior_drop) {
+    if (!weights || !fast || !drop || n_used <= 0) {
+        return 0;
+    }
+    for (int j = 0; j < n_used; ++j) {
+        drop[j] = 0;
+    }
+    if (budget <= 0.0f || rank_floor >= n_used) {
+        return 0;
+    }
+    const int floor_clamped = std::max(1, rank_floor);
+    if (floor_clamped >= n_used) {
+        return 0;
+    }
+    int order[64];
+    const int n = std::min(n_used, 64);
+    double total = 0.0;
+    double dropped_mass = 0.0;
+    for (int j = 0; j < n; ++j) {
+        order[j] = j;
+        if (weights[j] > 0.0f) {
+            total += (double) weights[j];
+            if (prior_drop && prior_drop[j]) {
+                dropped_mass += (double) weights[j];
+            }
+        }
+    }
+    if (total <= 0.0) {
+        return 0;
+    }
+    // Sort descending by original router weight (ties preserve original rank index).
+    std::sort(order, order + n, [&](int a, int b) {
+        return weights[a] != weights[b] ? weights[a] > weights[b] : a < b;
+    });
+    const double max_drop = (double) budget * total + 1e-12 * total;
+    int n_dropped = 0;
+    // Walk lowest-weight tail ranks [n-1 .. floor_clamped]; top [0 .. floor_clamped-1] are always protected.
+    for (int r = n - 1; r >= floor_clamped; --r) {
+        const int idx = order[r];
+        if (fast[idx] || (prior_drop && prior_drop[idx])) {
+            continue;
+        }
+        const double w = weights[idx] > 0.0f ? (double) weights[idx] : 0.0;
+        if (dropped_mass + w <= max_drop) {
+            drop[idx] = 1;
+            dropped_mass += w;
+            n_dropped++;
+        }
+    }
+    return n_dropped;
+}
+
+int llama_moe_ssd_skip_reconcile_and_weights(
+        const int32_t * ids,
+        const float   * weights,
+        const uint8_t * fast,
+        int             n_tokens,
+        int             n_used,
+        float           budget,
+        int             rank_floor,
+        bool            renorm,
+        uint8_t       * drop,
+        float         * out_weights,
+        const uint8_t * prior_drop) {
+    if (!ids || !weights || !fast || !drop || !out_weights || n_tokens <= 0 || n_used <= 0) {
+        return 0;
+    }
+    const int total_routes = n_tokens * n_used;
+    int n_dropped = 0;
+    for (int t = 0; t < n_tokens; ++t) {
+        n_dropped += llama_moe_ssd_skip_select(
+                weights + t * n_used,
+                fast    + t * n_used,
+                n_used, budget, rank_floor,
+                drop    + t * n_used,
+                prior_drop ? prior_drop + t * n_used : nullptr);
+    }
+    if (n_dropped > 0 && n_tokens > 1) {
+        // Multi-token decode: if any other token in the batch keeps expert e, un-drop e everywhere (zero extra SSD I/O).
+        for (int i = 0; i < total_routes; ++i) {
+            if (!drop[i]) {
+                continue;
+            }
+            const int32_t e = ids[i];
+            if (e < 0) {
+                continue;
+            }
+            for (int j = 0; j < total_routes; ++j) {
+                if (!drop[j] && ids[j] == e) {
+                    drop[i] = 0;
+                    n_dropped--;
+                    break;
+                }
+            }
+        }
+    }
+    for (int t = 0; t < n_tokens; ++t) {
+        const int base = t * n_used;
+        double total_w = 0.0;
+        double kept_w  = 0.0;
+        bool any_tok_drop = false;
+        for (int k = 0; k < n_used; ++k) {
+            const double w = (double) weights[base + k];
+            total_w += w;
+            const bool is_dropped = drop[base + k] != 0 || (prior_drop != nullptr && prior_drop[base + k] != 0);
+            if (is_dropped) {
+                any_tok_drop = true;
+            } else {
+                kept_w += w;
+            }
+        }
+        const float scale = (any_tok_drop && renorm && kept_w > 0.0) ? (float) (total_w / kept_w) : 1.0f;
+        for (int k = 0; k < n_used; ++k) {
+            const bool is_dropped = drop[base + k] != 0 || (prior_drop != nullptr && prior_drop[base + k] != 0);
+            out_weights[base + k] = is_dropped ? 0.0f : weights[base + k] * scale;
+        }
+    }
+    return n_dropped;
+}

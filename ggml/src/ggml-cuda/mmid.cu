@@ -24,6 +24,79 @@ template <int n> struct mm_ids_pow2 { static constexpr int value = 2*mm_ids_pow2
 template <>      struct mm_ids_pow2<1> { static constexpr int value = 1; };
 template <>      struct mm_ids_pow2<0> { static constexpr int value = 1; };
 
+// [EP2C] Skipped routes: an id outside [0, n_experts) (id < 0 = "computed on the other card") gets no compact column,
+// so the compact columns end at n_used_cols < n_cols = n_tokens*n_expert_used. Nothing else writes the entries past
+// that point, so fill them here: seam tiles past the last column are empty (col_low == col_high, skipped by MMQ/MMF),
+// the forward maps of the unused columns read source row 0, and in the inverse map a skipped token slot points at the
+// last compact row, which is unused. Callers zero the dst slots of skipped routes (ggml_cuda_mm_ids_zero_skipped).
+// With valid ids n_used_cols == n_cols and this writes nothing.
+static __device__ void mm_ids_fill_skipped(
+        const int32_t * __restrict__ ids, int32_t * __restrict__ ids_src1, int32_t * __restrict__ ids_dst,
+        ggml_cuda_mm_id_tile_spec * __restrict__ tile_spec, const int n_experts, const int n_tokens, const int n_expert_used,
+        const int tile_width, const int si1, const bool write_inverse, const int n_used_cols, const int tid, const int nthreads) {
+    const int n_cols = n_tokens*n_expert_used;
+    if (n_used_cols >= n_cols) {
+        return;
+    }
+    for (int c = n_used_cols + tid; c < n_cols; c += nthreads) {
+        ids_dst[c] = 0;
+        if (!write_inverse) {
+            ids_src1[c] = 0;
+        }
+    }
+    if (write_inverse) {
+        for (int s = tid; s < n_cols; s += nthreads) {
+            const int e = ids[(s / n_expert_used)*si1 + s % n_expert_used];
+            if ((unsigned) e >= (unsigned) n_experts) {
+                ids_src1[s] = n_cols - 1;
+            }
+        }
+    }
+    const int seam_lo = (n_used_cols + tile_width - 1) / tile_width;
+    const int seam_hi = (n_cols      + tile_width - 1) / tile_width;
+    for (int k = seam_lo + tid; k < seam_hi; k += nthreads) {
+        tile_spec[k] = {0, 0, 0, /*padding =*/ 0};
+    }
+}
+
+static __global__ void mm_ids_fill_skipped_kernel(
+        const int32_t * __restrict__ ids, int32_t * __restrict__ ids_src1, int32_t * __restrict__ ids_dst,
+        ggml_cuda_mm_id_tile_spec * __restrict__ tile_spec, const int32_t * __restrict__ expert_bounds, const int n_experts,
+        const int n_tokens, const int n_expert_used, const int tile_width, const int si1, const bool write_inverse) {
+    mm_ids_fill_skipped(ids, ids_src1, ids_dst, tile_spec, n_experts, n_tokens, n_expert_used, tile_width, si1, write_inverse,
+        expert_bounds[n_experts], threadIdx.x, blockDim.x);
+}
+
+// [EP2C] One warp per 32 token slots: the warp zeroes the dst row of every slot whose id is < 0.
+static __global__ void __launch_bounds__(256) mm_ids_zero_skipped(
+        const int32_t * __restrict__ ids, const int si1, const int n_slots, const int n_expert_used,
+        float * __restrict__ dst, const int64_t ne0, const int64_t s1, const int64_t s2) {
+    const int lane = threadIdx.x % 32;
+    const int s0   = (blockIdx.x*(blockDim.x/32) + threadIdx.x/32)*32;
+    const int s    = s0 + lane;
+    const bool skip = s < n_slots && ids[(s / n_expert_used)*si1 + s % n_expert_used] < 0;
+    unsigned mask = __ballot_sync(0xFFFFFFFF, skip);
+    while (mask != 0) {
+        const int ss = s0 + __ffs(mask) - 1;
+        mask &= mask - 1;
+        float * row = dst + (ss / n_expert_used)*s2 + (ss % n_expert_used)*s1;
+        for (int64_t j = lane; j < ne0; j += 32) {
+            row[j] = 0.0f;
+        }
+    }
+}
+
+void ggml_cuda_mm_ids_zero_skipped(
+        const int32_t * ids, const int si1, const int n_tokens, const int n_expert_used,
+        float * dst, const int64_t ne0, const int64_t s1, const int64_t s2, cudaStream_t stream) {
+    const int n_slots = n_tokens*n_expert_used;
+    if (n_slots <= 0) {
+        return;
+    }
+    mm_ids_zero_skipped<<<(n_slots + 255)/256, 256, 0, stream>>>(ids, si1, n_slots, n_expert_used, dst, ne0, s1, s2);
+    CUDA_CHECK(cudaGetLastError());
+}
+
 // Helper function for mul_mat_id, converts ids to a more convenient format.
 // ids_src1 describes how to permute the flattened column indices of src1 in order to get a compact src1 tensor sorted by expert.
 // ids_dst describes the same mapping but for the dst tensor.
@@ -53,7 +126,7 @@ static __global__ void mm_ids_helper(
             int iex_used = -1; // The index at which the expert is used, if any.
             for (int iex = threadIdx.x; iex < n_expert_used; iex += warp_size) {
                 const int expert_used = ids[it*si1 + iex];
-                nex_prev += expert_used < expert;
+                nex_prev += (unsigned) expert_used < (unsigned) expert; // a skipped route (id < 0) belongs to no expert
                 if (expert_used == expert) {
                     iex_used = iex;
                 }
@@ -79,7 +152,7 @@ static __global__ void mm_ids_helper(
             const int expert_used = (neu_padded == n_expert_used || iex < n_expert_used) && it < n_tokens ?
                 ids[it*si1 + iex] : INT_MAX;
             const int iex_used = expert_used == expert ? iex : -1;
-            nex_prev += expert_used < expert;
+            nex_prev += (unsigned) expert_used < (unsigned) expert; // a skipped route (id < 0) belongs to no expert
 
             // Whether the threads at this token position have used the expert:
             const int it_compact_add_self = warp_reduce_any<neu_padded>(iex_used != -1);
@@ -116,6 +189,12 @@ static __global__ void mm_ids_helper(
         } else {
             ids_src1[nex_prev + itc] = it*sis1 + iex_used % nchannels_y;
         }
+    }
+
+    // The last expert's block knows how many compact columns there are; it fills what skipped routes leave unwritten.
+    if (expert == (int) gridDim.x - 1) {
+        mm_ids_fill_skipped(ids, ids_src1, ids_dst, tile_spec, gridDim.x, n_tokens, n_expert_used, tile_width.z, si1,
+            write_inverse, nex_prev + it_compact, threadIdx.x, warp_size);
     }
 
     if (threadIdx.x != 0) {
@@ -408,6 +487,9 @@ void ggml_cuda_launch_mm_ids_helper(
             if (ok) {
                 mm_ids_bounds_to_tile_spec<<<(n_experts + 255)/256, 256, 0, stream>>>(
                     expert_bounds.get(), ts_out, n_experts, n_cols_total, tile_width_fd);
+                // [EP2C] skipped routes (id < 0): same fill as the last expert block of mm_ids_helper
+                mm_ids_fill_skipped_kernel<<<1, 256, 0, stream>>>(ids, src1_out, dst_out, ts_out, expert_bounds.get(),
+                    n_experts, n_tokens, n_expert_used, tile_width, si1, write_inverse);
             }
             return ok;
         };

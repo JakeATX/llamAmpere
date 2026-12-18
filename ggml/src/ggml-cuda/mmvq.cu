@@ -665,7 +665,7 @@ int get_mmvq_mmid_max_batch(ggml_type type, int cc) {
 }
 
 bool ggml_cuda_should_use_mmvq(enum ggml_type type, int cc, int64_t ne11) {
-    if (!ggml_is_quantized(type)) {
+    if (!ggml_is_quantized(type) || ggml_type_is_exl3_nt(type)) {
         return false;
     }
 #if !defined(GGML_USE_HIP)
@@ -1151,16 +1151,14 @@ static __device__ __forceinline__ void mul_mat_vec_q_body(
     channel_y  = ncols_dst == 1 && ids ? fastmodulo(channel_dst, nchannels_y) : channel_dst;
     sample_dst = blockIdx.z;
 
-    if constexpr (type == GGML_TYPE_IQ4_NL) {
-        // A mixed expert bank marks zero-weight filler slots with -1. Do not
-        // form a weight pointer for those slots, and overwrite reused output.
-        if (!shared_expert && ncols_dst == 1 && ids && (int32_t) channel_x == -1) {
-            for (int row = row0 + tid; row < row0 + rows_per_cuda_block && row < (int) nrows_x;
-                    row += nwarps*warp_size) {
-                dst[sample_dst*stride_sample_dst + channel_dst*stride_channel_dst + row] = 0.0f;
-            }
-            return;
+    // A skipped route (id < 0: [EP2C] computed on the other card; mixed IQ4_NL banks also mark zero-weight
+    // filler slots with -1) reads no weights and writes exact zeros, which also overwrites reused output.
+    if (!shared_expert && ncols_dst == 1 && ids && (int32_t) channel_x < 0) {
+        for (int row = row0 + tid; row < row0 + rows_per_cuda_block && row < (int) nrows_x;
+                row += nwarps*warp_size) {
+            dst[sample_dst*stride_sample_dst + channel_dst*stride_channel_dst + row] = 0.0f;
         }
+        return;
     }
 
     const uint32_t sample_x    = fastdiv(sample_dst, sample_ratio);
@@ -1795,13 +1793,12 @@ static __global__ void mul_mat_vec_q_moe(
 
     ggml_cuda_pdl_sync();
     const uint32_t channel_x = shared_expert ? 0 : ids[channel_dst + token_idx * ids_stride];
-    if constexpr (type == GGML_TYPE_IQ4_NL) {
-        if (!shared_expert && (int32_t) channel_x == -1) {
-            if (threadIdx.x < c_rows_per_block && uint32_t(row0 + threadIdx.x) < nrows_x) {
-                dst[channel_dst*stride_channel_dst + token_idx*stride_col_dst + row0 + threadIdx.x] = 0.0f;
-            }
-            return;
+    // skipped route (id < 0, see mul_mat_vec_q_body): no weight reads, exact zeros
+    if (!shared_expert && (int32_t) channel_x < 0) {
+        if (threadIdx.x < c_rows_per_block && uint32_t(row0 + threadIdx.x) < nrows_x) {
+            dst[channel_dst*stride_channel_dst + token_idx*stride_col_dst + row0 + threadIdx.x] = 0.0f;
         }
+        return;
     }
     if constexpr (route_filter) {
         // fork (missjoin hit-first): a pass computes only the routes whose expert residency matches
@@ -2928,8 +2925,14 @@ static __global__ void mul_mat_vec_q_indexed_rows(
     const int row = blockIdx.x * blockDim.y + threadIdx.y;
     ggml_cuda_pdl_sync();
     if (row >= count) { return; }
-    const void * weights = (const char *) vx + (int64_t) ids[row] * row_bytes;
     const int lane = threadIdx.x;
+    if (ids[row] < 0) { // [EP2C] skipped route: no weight reads, exact zeros
+        if (lane < ncols) {
+            dst[lane * stride_col_dst + row * dst_stride] = 0.0f;
+        }
+        return;
+    }
+    const void * weights = (const char *) vx + (int64_t) ids[row] * row_bytes;
     float sum[ncols] = {0.0f};
     for (int k = lane / (qi / vdr); k < ncols_x / qk; k += vdr * warp_size / qi) {
 #pragma unroll

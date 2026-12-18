@@ -4,6 +4,7 @@
 #include "ggml-tree1seq.h"
 #include "ggml-aif25v3.h"
 #include "exl3.h"
+#include "exl3-buun.h"
 #include "repack.h"
 #include "traits.h"
 #include "ggml-impl.h"
@@ -440,6 +441,16 @@ static bool ggml_backend_cpu_device_supports_op(ggml_backend_dev_t dev, const st
     for (const auto * src : op->src) {
         if (src && (src->type == GGML_TYPE_AIF25_U2 || src->type == GGML_TYPE_AIF175_U2 || src->type == GGML_TYPE_AIF25_U2_512)) {
             return false;
+        }
+    }
+
+    // Native safetensors EXL3 (n-tile-major): matrix executor only.
+    if (ggml_type_is_exl3_nt(op->type)) {
+        return false;
+    }
+    for (int i = 0; i < GGML_MAX_SRC; ++i) {
+        if (op->src[i] != nullptr && ggml_type_is_exl3_nt(op->src[i]->type)) {
+            return ggml_cpu_exl3_nt_supports(op);
         }
     }
 

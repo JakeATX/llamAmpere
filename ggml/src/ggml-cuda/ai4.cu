@@ -969,10 +969,12 @@ static void ai23_small_split(const uint8_t * W, const int8_t * q, const float * 
 }
 
 template <int LAY, int XSH>
-static void ai4_mm_kernels(const uint8_t * W, const int8_t * q, const float * s, float * Y, int M, int N, int K, cudaStream_t stream, int sms) {
+static void ai4_mm_kernels(const uint8_t * W, const int8_t * q, const float * s, float * Y, int M, int N, int K, cudaStream_t stream, int sms,
+                           ggml_type pft /* KLM-TYPECOV log only */) {
     if constexpr (LAY == ai4k::LAY_AIT4_U) {
         if (sms && ai4_ampere_mmv(N)) {
             ai4_ampere_width<LAY, XSH, false>(W, q, s, Y, M, N, K, ai4_ampere_bn(N), sms, stream);
+            GGML_CUDA_PATH_FAM_RAW("ai4-ampere-width", "mul_mat", pft, N, K, M, 1, nullptr);
             return;
         }
     }
@@ -983,18 +985,23 @@ static void ai4_mm_kernels(const uint8_t * W, const int8_t * q, const float * s,
             if (N <= 16) { ai23_dense_tile<16, LAY, XSH>(W, q, s, Y, M, N, K, stream, dense_tile); }
             else if (N <= 32) { ai23_dense_tile<32, LAY, XSH>(W, q, s, Y, M, N, K, stream, dense_tile); }
             else { ai23_dense_tile<64, LAY, XSH>(W, q, s, Y, M, N, K, stream, dense_tile); }
+            GGML_CUDA_PATH_FAM_RAW("ai23-dense-tile", "mul_mat", pft, N, K, M, 1, nullptr);
             return;
         }
         const bool narrow = policy.narrow != 0;
         if (sms && narrow && N > 8 && N <= 64) {
             ai4_ampere_width<LAY, XSH, false>(W, q, s, Y, M, N, K, ai4_ampere_bn(N), sms, stream);
+            GGML_CUDA_PATH_FAM_RAW("ai4-ampere-width", "mul_mat", pft, N, K, M, 1, nullptr);
             return;
         }
     }
     if (N <= 8) {
         if (ai4_mmvr_try<LAY, XSH, false>(W, q, s, Y, M, N, K, stream)) {
+            GGML_CUDA_PATH_FAM_RAW("ai4-mmvr", "mul_mat", pft, N, K, M, 1, nullptr);
             return;
         }
+        // the generic layout mmv: decode-fast / mmvr declined this (type, shape) -- for a U2 type this is the KLM-U2DEC candidate
+        GGML_CUDA_PATH_FAM_RAW("ai4-mmv-default", "mul_mat", pft, N, K, M, 1, nullptr);
         if (ai4_mmv_xsmem()) {
             ai4_mmv_warn_ignored();
             ai4k::launch_mmv<3, 3, false, LAY, XSH>(W, q, s, Y, M, M, N, K, stream);
@@ -1021,6 +1028,7 @@ static void ai4_mm_kernels(const uint8_t * W, const int8_t * q, const float * s,
         }
     } else if (ai4k::lay_v2<LAY>() && ai4_parw(N)) {
         ai4_parw_engaged(false, N, M, K);
+        GGML_CUDA_PATH_FAM_RAW("ai4-parw-gemm", "mul_mat", pft, N, K, M, 1, nullptr);
         ai23_launch_gemm<32, 3, 4, LAY, XSH>(W, q, s, Y, M, M, N, K, stream);
     } else if (N >= ai4_bn128_min()) {
         if constexpr (LAY == ai4k::LAY_AIT4_U) {
@@ -1029,6 +1037,7 @@ static void ai4_mm_kernels(const uint8_t * W, const int8_t * q, const float * s,
             static_assert(ai4k::lay_rate<LAY>() == 4, "coop128 dense reads the PLAIN activation prep");
             if (sms && ai4_coop::env_coop128_dense_enabled()) {
                 ai4_coop::dispatch_coop128_ait4(W, q, s, Y, M, M, N, K, XSH, false, ai4k::idmap{}, 0, stream);
+                GGML_CUDA_PATH_FAM_RAW("ai4-coop128-dense", "mul_mat", pft, N, K, M, 1, nullptr);
                 return;
             }
         } else if constexpr (LAY == ai4k::LAY_AIT5_U) {
@@ -1041,11 +1050,14 @@ static void ai4_mm_kernels(const uint8_t * W, const int8_t * q, const float * s,
                                               (N <= 512 || (N <= 1024 && K <= 3072)));
             if (sms && coop128_dense_shape && ai5_coop::env_coop128_dense_enabled()) {
                 ai5_coop::dispatch_coop128_ait5_dense(W, q, s, Y, M, M, N, K, XSH, stream);
+                GGML_CUDA_PATH_FAM_RAW("ai5-coop128-dense", "mul_mat", pft, N, K, M, 1, nullptr);
                 return;
             }
         }
+        GGML_CUDA_PATH_FAM_RAW("ai4-gemm128", "mul_mat", pft, N, K, M, 1, nullptr);
         ai23_launch_gemm<128, 3, 4, LAY, XSH>(W, q, s, Y, M, M, N, K, stream);
     } else {
+        GGML_CUDA_PATH_FAM_RAW("ai4-gemm64", "mul_mat", pft, N, K, M, 1, nullptr);
         ai23_launch_gemm<64, 3, 4, LAY, XSH>(W, q, s, Y, M, M, N, K, stream);
     }
 }
@@ -1651,8 +1663,10 @@ static void ai4_mul_mat_fast(ggml_backend_cuda_context & ctx, ggml_type t, const
     if (t == GGML_TYPE_AIT2P_U) {
         ai4_prep(ctx, key, X, N, K, xsh, AI4_PREP_PLAIN, qa, sa, xq_p, xs_p);
         if (N <= 8 && ggml_cuda_ai4_decode_fast_unit_try(ctx, t, W, 0, nullptr, xq_p, xs_p, Y, M, N, K, 1, 1, 1, xsh, false)) {
+            GGML_CUDA_PATH_FAM_RAW("ai4-decode-fast", "mul_mat", t, N, K, M, 1, nullptr);
             return;
         }
+        GGML_CUDA_PATH_FAM_RAW("ai2p-mm", "mul_mat", t, N, K, M, 1, nullptr);
         if (xsh) { ai2p_mm_kernels<1>(W, xq_p, xs_p, Y, M, N, K, stream); }
         else     { ai2p_mm_kernels<0>(W, xq_p, xs_p, Y, M, N, K, stream); }
         return;
@@ -1682,6 +1696,7 @@ static void ai4_mul_mat_fast(ggml_backend_cuda_context & ctx, ggml_type t, const
         const bool ok = ggml_cuda_ai4_decode_fast_unit_try(
                 ctx, t, W, 0, nullptr, xq_p, xs_p, Y, M, N, K, 1, 1, 1, xsh, false, true);
         GGML_ASSERT(ok && "ai4_fast_m30 precondition mismatch");
+        GGML_CUDA_PATH_FAM_RAW("ai4-decode-fast-m30", "mul_mat", t, N, K, M, 1, nullptr);
         return;
     }
     // This optional launch expects a scale header for every 128-column chunk.
@@ -1701,6 +1716,7 @@ static void ai4_mul_mat_fast(ggml_backend_cuda_context & ctx, ggml_type t, const
         }
         ai4k::split_k_reduce<<<((int64_t) M*N + 255)/256, 256, 0, stream>>>(partial.get(), Y, (int64_t) M*N, small_splits, ai4_l2_discard(partial.get(), (int64_t) M*N, GGML_CUDA_L2S_SPLITK_SMALL, N));
         CUDA_CHECK(cudaGetLastError());
+        GGML_CUDA_PATH_FAM_RAW("ai23-small-split", "mul_mat", t, N, K, M, 1, nullptr);
         return;
     }
     if ((rate == 2 || rate == 3) && N > 8 && N <= 64 &&
@@ -1722,6 +1738,7 @@ static void ai4_mul_mat_fast(ggml_backend_cuda_context & ctx, ggml_type t, const
             default: GGML_ABORT("unsupported AI23 split layout");
         }
         ai4k::split_k_reduce<<<((int64_t) M*N + 255)/256, 256, 0, stream>>>(partial.get(), Y, (int64_t) M*N, splits, ai4_l2_discard(partial.get(), (int64_t) M*N, GGML_CUDA_L2S_SPLITK_AI23, N));
+        GGML_CUDA_PATH_FAM_RAW("ai23-split", "mul_mat", t, N, K, M, 1, nullptr);
         return;
     }
     if (N >= 512 && ai4_ampere_sms(ctx) && ai4_prefill_v2(M, K) && t == GGML_TYPE_AIT4_U) {
@@ -1732,10 +1749,12 @@ static void ai4_mul_mat_fast(ggml_backend_cuda_context & ctx, ggml_type t, const
         } else {
             ai4k::launch_prefill_v2<ai4k::LAY_AIT4_U, 0>(W, xq_p, xs_p, decoded.get(), Y, M, M, N, K, stream);
         }
+        GGML_CUDA_PATH_FAM_RAW("ai4-prefill-v2", "mul_mat", t, N, K, M, 1, nullptr);
         return;
     }
     if (N >= 512 && !swap8 && !xperm && ai4_ampere_sms(ctx) &&
             ggml_cuda_ai4_prefill_v2_ext_try(ctx, t, W, xq_p, xs_p, Y, M, N, K, xsh, stream)) {
+        GGML_CUDA_PATH_FAM_RAW("ai4-prefill-v2-ext", "mul_mat", t, N, K, M, 1, nullptr);
         return;
     }
     // FEWPORT ports 2 and 3 (both default off): dense 9..24 tokens, H256 activations, only where the default dense policy
@@ -1759,6 +1778,7 @@ static void ai4_mul_mat_fast(ggml_backend_cuda_context & ctx, ggml_type t, const
             }
             CUDA_CHECK(cudaGetLastError());
             ai4_fewport_log(2, t, M, N, K, 1);
+            GGML_CUDA_PATH_FAM_RAW("ai4-mmv-cg", "mul_mat", t, N, K, M, 1, nullptr);
             return;
         }
         const int lay = ai4_lay_of(t);
@@ -1783,6 +1803,7 @@ static void ai4_mul_mat_fast(ggml_backend_cuda_context & ctx, ggml_type t, const
             }
             CUDA_CHECK(cudaGetLastError());
             ai4_fewport_log(3, t, M, N, K, sp);
+            GGML_CUDA_PATH_FAM_RAW("ai4-midt-u", "mul_mat", t, N, K, M, 1, nullptr);
             return;
         }
     }
@@ -1802,26 +1823,31 @@ static void ai4_mul_mat_fast(ggml_backend_cuda_context & ctx, ggml_type t, const
                 ai4k::split_k_reduce<<<((int64_t) M*N + 255)/256, 256, 0, stream>>>(out, Y, (int64_t) M*N, midt, ai4_l2_discard(out, (int64_t) M*N, GGML_CUDA_L2S_SPLITK_MIDT, N));
                 CUDA_CHECK(cudaGetLastError());
             }
+            GGML_CUDA_PATH_FAM_RAW("ai5-midt", "mul_mat", t, N, K, M, 1, nullptr);
             return;
         }
     }
     if (t == GGML_TYPE_AIT5_U && N <= 8 && !swap8 && !xperm &&
             ggml_cuda_ai5_verify_fast_try(ctx, W, xq_p, xs_p, Y, M, N, K, xsh)) {
+        GGML_CUDA_PATH_FAM_RAW("ai5-verify-fast", "mul_mat", t, N, K, M, 1, nullptr);
         return;
     }
     if (N <= 8 && !swap8 && !xperm &&
             ggml_cuda_ai4_qwen4_fast_try(ctx, t, W, xq_p, xs_p, Y, M, N, K, xsh)) {
+        GGML_CUDA_PATH_FAM_RAW("ai4-qwen4-fast", "mul_mat", t, N, K, M, 1, nullptr);
         return;
     }
     if (N <= 8 && !swap8 && !xperm &&
             ggml_cuda_ai4_decode_fast_unit_try(ctx, t, W, 0, nullptr, xq_p, xs_p, Y, M, N, K, 1, 1, 1, xsh, false)) {
+        GGML_CUDA_PATH_FAM_RAW("ai4-decode-fast", "mul_mat", t, N, K, M, 1, nullptr);
         return;
     }
+    // everything that reaches this switch runs ai4_mm_kernels, which logs its own leaf family (KLM-TYPECOV)
     switch (ai4_lay_of(t)) {
 #define AI4_MM_U(L) \
         case L: \
-            if (xsh) { ai4_mm_kernels<L, 1>(W, xq_p, xs_p, Y, M, N, K, stream, ai4_ampere_sms(ctx)); } \
-            else     { ai4_mm_kernels<L, 0>(W, xq_p, xs_p, Y, M, N, K, stream, ai4_ampere_sms(ctx)); } \
+            if (xsh) { ai4_mm_kernels<L, 1>(W, xq_p, xs_p, Y, M, N, K, stream, ai4_ampere_sms(ctx), t); } \
+            else     { ai4_mm_kernels<L, 0>(W, xq_p, xs_p, Y, M, N, K, stream, ai4_ampere_sms(ctx), t); } \
             break;
         AI4_MM_U(ai4k::LAY_AIT2_U)
         AI4_MM_U(ai4k::LAY_AIT3_U)
@@ -1894,7 +1920,7 @@ static __global__ void __launch_bounds__(256) k_ai4_zero_skipped(const char * __
 // Skipped ids only come from an expert bank; without one the zeroing launch is left out (no change to other models).
 static bool ai4_id_skip_on() {
     static const bool forced = ai4_env_int("GGML_CUDA_AI_ID_SKIP_ZERO", nullptr, 0) != 0;
-    return forced || ggml_moe_bank_any();
+    return forced || ggml_moe_bank_any() || ggml_moe_bucket_split_any();
 }
 
 static void ai4_zero_skipped(const ggml_tensor * ids, int n_used, int n_tok, int n_expert, int M, float * Y, cudaStream_t stream) {
@@ -2059,12 +2085,15 @@ void ggml_cuda_mul_mat_ai4(ggml_backend_cuda_context & ctx, const ggml_tensor * 
 
     if (ai4_fast_ok(ctx)) {
         if (src0->type == GGML_TYPE_AIT5_U && ggml_cuda_ait5a16_mul_mat(ctx, src0, src1, dst)) {
+            GGML_CUDA_PATH_FAM("ait5a16", "mul_mat", src0, T);
             return;
         }
         const int rate = ggml_ai4_rate(src0->type);
         // With very few outputs, activation quantization can dominate the output norm.
         // Keep these small products in f32 without changing the normal matrix kernels.
         if ((rate == 2 || rate == 3) && M > 0 && M <= 128 && T > 0 && T <= 128/M) {
+            // reconstruct + cuBLAS SGEMM on purpose (activation quantization would dominate the output norm): a reference path, allow-listed in tests/typecov-allow.txt
+            GGML_CUDA_PATH_FAM("ai4-smallm-ref", "mul_mat", src0, T);
             ai4_ref_gemm(ctx, src0, (const float *) src1->data, (float *) dst->data, M, T, K, false, false);
             return;
         }
@@ -2081,6 +2110,7 @@ void ggml_cuda_mul_mat_ai4(ggml_backend_cuda_context & ctx, const ggml_tensor * 
     }
 
     // pre-Ampere, or GGML_CUDA_AI4_REF=1 on a type that has kernels: original-basis reconstruct + SGEMM, same slabs
+    ggml_cuda_path_log("ai4-ref", src0, T);   // KLM-TYPECOV: this final fallback was not logged before
     ai4_ref_gemm(ctx, src0, (const float *) src1->data, (float *) dst->data, M, T, K, false, true);
 }
 
@@ -2946,6 +2976,7 @@ void ggml_cuda_mul_mat_id_ai4(ggml_backend_cuda_context & ctx, const ggml_tensor
     }
 
     if (src0->type == GGML_TYPE_AIT5_U && ggml_cuda_ait5a16_mul_mat_id(ctx, dst, y_into)) {
+        GGML_CUDA_PATH_FAM("ait5a16", "mul_mat_id", src0, n_tok);
         return;
     }
 
@@ -3094,6 +3125,7 @@ void ggml_cuda_mul_mat_id_ai4(ggml_backend_cuda_context & ctx, const ggml_tensor
             ggml_cuda_ai4_turbo_ids_try(src0->type, (const uint8_t *) src0->data, (int64_t) src0->nb[2], ids, xq, xs, y_out,
                                         M, K, n_tok, n_used, ne11, n_expert, xsh, y_into != nullptr, stream)) {
         CUDA_CHECK(cudaGetLastError());
+        GGML_CUDA_PATH_FAM("ai4-turbo-ids", "mul_mat_id", src0, n_tok);
         return;
     }
     // [INK200 T1] Ampere SM 8.0+ SpecDecode grouped expert turbo (M = 2..32; M = 1 stays untouched on mmvr).
@@ -3103,6 +3135,7 @@ void ggml_cuda_mul_mat_id_ai4(ggml_backend_cuda_context & ctx, const ggml_tensor
             ggml_cuda_ai4_exp_turbo_try(ctx, src0, ids, xq, xs, y_out, M, K, n_tok, n_used, ne11,
                                         n_expert, xsh, y_into != nullptr, ai4_id_skip_on())) {
         CUDA_CHECK(cudaGetLastError());
+        GGML_CUDA_PATH_FAM("ai4-exp-turbo", "mul_mat_id", src0, n_tok);
         return;
     }
     // AI+ decode-fast (6-rate, N <= 8, plus 2-slice AIT5_U MoE N = 9..16) for what T1 declines: N == 1, AIT5_U/AIT2P_U at N 2..8, everything when EXP_TURBO=0.
@@ -3111,6 +3144,7 @@ void ggml_cuda_mul_mat_id_ai4(ggml_backend_cuda_context & ctx, const ggml_tensor
             ggml_cuda_ai4_decode_fast_unit_try(
             ctx, src0->type, (const uint8_t *) src0->data, (int64_t) src0->nb[2], ids,
             xq, xs, y_out, M, n_tok, K, n_used, ne11, n_expert, xsh, y_into != nullptr)) {
+        GGML_CUDA_PATH_FAM("ai4-decode-fast", "mul_mat_id", src0, n_tok);
         return;
     }
 
@@ -3213,6 +3247,7 @@ void ggml_cuda_mul_mat_id_ai4(ggml_backend_cuda_context & ctx, const ggml_tensor
         default: GGML_ABORT("not an AI+ unit type");
     }
     CUDA_CHECK(cudaGetLastError());
+    GGML_CUDA_PATH_FAM("ai4-mm-id", "mul_mat_id", src0, n_tok);   // KLM-TYPECOV: the routed tile kernels (ai4_mm_id_kernels)
 }
 
 // Opt-in fused gate_up MUL_MAT_ID -> SwiGLU -> act128 epilogue (GGML_CUDA_AI4_SWIGLU_EPI=1, default off).
@@ -4811,13 +4846,16 @@ void ggml_cuda_mul_mat_aif25(ggml_backend_cuda_context & ctx, const ggml_tensor 
     // GGML_CUDA_AIF25_MMQ_CHECK). The mmq kill switches (GGML_CUDA_AIF25_MMQ=0, GGML_CUDA_AIF_RS_MMQ=0) still give mmv.
     // [K126-4] GGML_CUDA_AIF_STAGED_GEMM=1 (default off): prompt widths try the cp.async-staged GEMM first (bit-identical)
     const bool aif_async = ggml_cuda_aif_async_enabled();
-    if ((wide && ((ggml_cuda_aif_staged_gemm_enabled() && ggml_cuda_aif_staged_gemm(w->type, xsh, wd, qp, sp, y, M, K, N, stream)) ||
-                  ggml_cuda_aif25_mmq(w->type, xsh, tile, aif25_mmq_strips(), wd, qp, sp, y, M, K, N, stream))) ||
+    // KLM-TYPECOV: AIFL(x) logs the leaf family after the launch that returned true and itself returns true, so the condition's value is unchanged
+    const auto AIFL = [&](const char * fam) { GGML_CUDA_PATH_FAM(fam, "mul_mat", w, N); return true; };
+    (void) AIFL;
+    if ((wide && ((ggml_cuda_aif_staged_gemm_enabled() && ggml_cuda_aif_staged_gemm(w->type, xsh, wd, qp, sp, y, M, K, N, stream) && AIFL("aif-staged")) ||
+                  (ggml_cuda_aif25_mmq(w->type, xsh, tile, aif25_mmq_strips(), wd, qp, sp, y, M, K, N, stream) && AIFL("aif-mmq")))) ||
             (mmq_ok && aif_narrow(N) && (aif_async
-                ? ggml_cuda_aif_async_mm(w->type, xsh, (int) ((N + 7)/8), wd, qp, sp, y, M, K, N, stream)
-                : ggml_cuda_aif25_mmq_narrow(w->type, xsh, wd, qp, sp, y, M, K, N, stream))) ||
+                ? (ggml_cuda_aif_async_mm(w->type, xsh, (int) ((N + 7)/8), wd, qp, sp, y, M, K, N, stream) && AIFL("aif-async"))
+                : (ggml_cuda_aif25_mmq_narrow(w->type, xsh, wd, qp, sp, y, M, K, N, stream) && AIFL("aif-narrow")))) ||
             (aif_async && mmq_ok && N > 8 && N < aif25_mmq_min() &&
-                ggml_cuda_aif_async_mm(w->type, xsh, 1, wd, qp, sp, y, M, K, N, stream))) {
+                ggml_cuda_aif_async_mm(w->type, xsh, 1, wd, qp, sp, y, M, K, N, stream) && AIFL("aif-async"))) {
         cudaStreamCaptureStatus capture = cudaStreamCaptureStatusNone;
         if (aif25_mmq_check()) {
             CUDA_CHECK(cudaStreamIsCapturing(stream, &capture));
@@ -4852,9 +4890,12 @@ void ggml_cuda_mul_mat_aif25(ggml_backend_cuda_context & ctx, const ggml_tensor 
         return;
     }
     if (ggml_cuda_ai4_decode_fast_frac_try(ctx, w->type, xsh, wd, qp, sp, y, M, K, N)) {
+        GGML_CUDA_PATH_FAM("aif-decode-frac", "mul_mat", w, N);
         return;
     }
     const int groups = aif_mmvx_groups(w->type, M, K, N, ggml_cuda_info().devices[ctx.device].nsm);
+    // the decode mmv / mmvx kernel: the tuned path at N <= 8 (+ verify widths), a generic kernel for a prompt (the tool judges it by n)
+    GGML_CUDA_PATH_FAM(groups >= 2 ? "aif-mmvx" : "aif-mmv", "mul_mat", w, N);
     aif25_mmv_type(w->type, xsh, wd, qp, sp, y, M, K, N, stream, nullptr, groups);
     // [WREAD08] GGML_CUDA_AIF25_MMQ_CHECK=1 also checks every mmvx call bitwise against mmv (graphs off) and aborts on a difference
     if (groups >= 2 && aif25_mmq_check()) {
@@ -4961,7 +5002,10 @@ void ggml_cuda_mul_mat_id_aif_rows(ggml_backend_cuda_context & ctx, ggml_tensor 
     const dim3 gs((n_sel + 255)/256, n_out);
     k_aif_rows_mark<<<gs, 256, 0, stream>>>((const int32_t *) ids->data, ids->nb[1], n_sel, n_out, n_rows, mask.get());
     CUDA_CHECK(cudaGetLastError());
-    if (!ggml_cuda_ai4_decode_fast_frac_try(ctx, w->type, xsh, (const uint8_t *) w->data, qp, sp, y.get(), n_rows, K, n_out, mask.get())) {
+    if (ggml_cuda_ai4_decode_fast_frac_try(ctx, w->type, xsh, (const uint8_t *) w->data, qp, sp, y.get(), n_rows, K, n_out, mask.get())) {
+        GGML_CUDA_PATH_FAM("aif-decode-frac", "mul_mat_id", w, n_out);
+    } else {
+        GGML_CUDA_PATH_FAM("aif-mmv", "mul_mat_id", w, n_out);
         aif25_mmv_type(w->type, xsh, (const uint8_t *) w->data, qp, sp, y.get(), n_rows, K, n_out, stream, mask.get());
     }
     k_aif_rows_gather<<<gs, 256, 0, stream>>>(y.get(), (const int32_t *) ids->data, ids->nb[1], n_sel, n_rows,

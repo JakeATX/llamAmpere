@@ -628,8 +628,11 @@ static const std::map<llm_tensor, const char *> LLM_TENSOR_NAMES = {
     { LLM_TENSOR_FFN_DOWN_EXPS_HOT,                      "blk.%d.ffn_down_exps_hot" },
     { LLM_TENSOR_FFN_EXPS_HOT_MAP,                       "blk.%d.ffn_exps_hot_map" },
     { LLM_TENSOR_FFN_GATE_UP_EXPS_HOT,                   "blk.%d.ffn_gate_up_exps_hot" },
+    { LLM_TENSOR_FFN_GATE_EXPS_COLD,                     "blk.%d.ffn_gate_exps_cold" },
+    { LLM_TENSOR_FFN_UP_EXPS_COLD,                       "blk.%d.ffn_up_exps_cold" },
     { LLM_TENSOR_FFN_GATE_UP_EXPS_COLD,                  "blk.%d.ffn_gate_up_exps_cold" },
     { LLM_TENSOR_FFN_DOWN_EXPS_COLD,                     "blk.%d.ffn_down_exps_cold" },
+    { LLM_TENSOR_FFN_EXPS_PERM,                          "blk.%d.ffn_exps_perm" },
     { LLM_TENSOR_FFN_EXPS_COLD_SLOT,                     "blk.%d.ffn_exps_cold_slot" },
     { LLM_TENSOR_FFN_EXPS_COLD_MAP,                      "blk.%d.ffn_exps_cold_map" },
     { LLM_TENSOR_FFN_UP_EXPS,                            "blk.%d.ffn_up_exps" },
@@ -923,6 +926,8 @@ static const std::map<llm_tensor, const char *> LLM_TENSOR_NAMES = {
     { LLM_TENSOR_NEXTN_PROJ_PRE,                         "nextn.pre_projection" },
     { LLM_TENSOR_NEXTN_PROJ_POST,                        "nextn.post_projection" },
     { LLM_TENSOR_NEXTN_EH_PROJ,                          "blk.%d.nextn.eh_proj" },
+    { LLM_TENSOR_NEXTN_EH_PROJ_EMBD,                     "blk.%d.nextn.eh_proj_embd" },
+    { LLM_TENSOR_NEXTN_EH_PROJ_HIDDEN,                   "blk.%d.nextn.eh_proj_hidden" },
     { LLM_TENSOR_NEXTN_EMBED_TOKENS,                     "blk.%d.nextn.embed_tokens" },
     { LLM_TENSOR_NEXTN_ENORM,                            "blk.%d.nextn.enorm" },
     { LLM_TENSOR_NEXTN_HNORM,                            "blk.%d.nextn.hnorm" },
@@ -1397,8 +1402,11 @@ static const std::map<llm_tensor, llm_tensor_info> LLM_TENSOR_INFOS = {
     {LLM_TENSOR_FFN_DOWN_EXPS_HOT,          {LLM_TENSOR_LAYER_REPEATING, GGML_OP_MUL_MAT_ID}},
     {LLM_TENSOR_FFN_EXPS_HOT_MAP,           {LLM_TENSOR_LAYER_REPEATING, GGML_OP_GET_ROWS}},
     {LLM_TENSOR_FFN_GATE_UP_EXPS_HOT,       {LLM_TENSOR_LAYER_REPEATING, GGML_OP_MUL_MAT_ID}},
+    {LLM_TENSOR_FFN_GATE_EXPS_COLD,         {LLM_TENSOR_LAYER_REPEATING, GGML_OP_MUL_MAT_ID}},
+    {LLM_TENSOR_FFN_UP_EXPS_COLD,           {LLM_TENSOR_LAYER_REPEATING, GGML_OP_MUL_MAT_ID}},
     {LLM_TENSOR_FFN_GATE_UP_EXPS_COLD,      {LLM_TENSOR_LAYER_REPEATING, GGML_OP_MUL_MAT_ID}},
     {LLM_TENSOR_FFN_DOWN_EXPS_COLD,         {LLM_TENSOR_LAYER_REPEATING, GGML_OP_MUL_MAT_ID}},
+    {LLM_TENSOR_FFN_EXPS_PERM,              {LLM_TENSOR_LAYER_REPEATING, GGML_OP_GET_ROWS}},
     {LLM_TENSOR_FFN_EXPS_COLD_SLOT,         {LLM_TENSOR_LAYER_REPEATING, GGML_OP_GET_ROWS}},
     {LLM_TENSOR_FFN_EXPS_COLD_MAP,          {LLM_TENSOR_LAYER_REPEATING, GGML_OP_GET_ROWS}},
     {LLM_TENSOR_FFN_GATE_EXPS,              {LLM_TENSOR_LAYER_REPEATING, GGML_OP_MUL_MAT_ID}},
@@ -1474,6 +1482,8 @@ static const std::map<llm_tensor, llm_tensor_info> LLM_TENSOR_INFOS = {
     // last nextn_predict_layers blocks carry them. Classify as LAYER_REPEATING so
     // the model loader doesn't fault on the block index.
     {LLM_TENSOR_NEXTN_EH_PROJ,              {LLM_TENSOR_LAYER_REPEATING, GGML_OP_MUL_MAT}},
+    {LLM_TENSOR_NEXTN_EH_PROJ_EMBD,         {LLM_TENSOR_LAYER_REPEATING, GGML_OP_MUL_MAT}},
+    {LLM_TENSOR_NEXTN_EH_PROJ_HIDDEN,       {LLM_TENSOR_LAYER_REPEATING, GGML_OP_MUL_MAT}},
     {LLM_TENSOR_NEXTN_EMBED_TOKENS,         {LLM_TENSOR_LAYER_REPEATING, GGML_OP_GET_ROWS}},
     {LLM_TENSOR_NEXTN_ENORM,                {LLM_TENSOR_LAYER_REPEATING, GGML_OP_MUL}},
     {LLM_TENSOR_NEXTN_HNORM,                {LLM_TENSOR_LAYER_REPEATING, GGML_OP_MUL}},
@@ -1819,6 +1829,12 @@ bool llm_arch_supports_mixed_batch(const llm_arch & arch) {
 // [INKTSPLIT] LLAMA_INK_TSPLIT=1 (default off): Inkling 2 under -sm tensor. Unset or 0 keeps the refusal below.
 bool llm_ink_tsplit_on() {
     static const bool on = [] { const char * e = getenv("LLAMA_INK_TSPLIT"); return e && atoi(e) != 0; }();
+    return on;
+}
+
+// [EP2] LLAMA_DSV41_EP2=1 (default off): DeepSeek-V4.1 expert-parallel MoE over P2P under -sm tensor.
+bool llm_dsv41_ep2_on() {
+    static const bool on = [] { const char * e = getenv("LLAMA_DSV41_EP2"); return e && atoi(e) != 0; }();
     return on;
 }
 

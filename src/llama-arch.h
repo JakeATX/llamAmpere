@@ -679,8 +679,11 @@ enum llm_tensor {
     LLM_TENSOR_FFN_DOWN_EXPS_HOT,
     LLM_TENSOR_FFN_EXPS_HOT_MAP,  // F32 [n_expert]: hot slot of each expert, -1 if not hot
     LLM_TENSOR_FFN_GATE_UP_EXPS_HOT, // fork (EXPMIX)
+    LLM_TENSOR_FFN_GATE_EXPS_COLD,   // [B2] static 2-bucket fixed-stride cold experts
+    LLM_TENSOR_FFN_UP_EXPS_COLD,     // [B2] static 2-bucket fixed-stride cold experts
     LLM_TENSOR_FFN_GATE_UP_EXPS_COLD,
     LLM_TENSOR_FFN_DOWN_EXPS_COLD,
+    LLM_TENSOR_FFN_EXPS_PERM,        // [B2] I16 [n_expert]: u16 bit15=is_cold, bits0..14=slot
     LLM_TENSOR_FFN_EXPS_COLD_SLOT, // F32 [n_expert]: slot in the cold bank, -1 if hot (EXPMIX)
     LLM_TENSOR_FFN_EXPS_COLD_MAP, // F32 [n_expert]: expert id used on the cold bank (hot experts -> a cold stand-in)
     LLM_TENSOR_FFN_DOWN_SHEXP,
@@ -1021,6 +1024,8 @@ enum llm_tensor {
     LLM_TENSOR_NEXTN_PROJ_PRE,
     LLM_TENSOR_NEXTN_PROJ_POST,
     LLM_TENSOR_NEXTN_EH_PROJ,
+    LLM_TENSOR_NEXTN_EH_PROJ_EMBD,   // EXL3 MTP head: fc split per input with separate output scales
+    LLM_TENSOR_NEXTN_EH_PROJ_HIDDEN,
     LLM_TENSOR_NEXTN_EMBED_TOKENS,
     LLM_TENSOR_NEXTN_ENORM,
     LLM_TENSOR_NEXTN_HNORM,
@@ -1182,6 +1187,7 @@ bool llm_arch_is_hybrid         (const llm_arch & arch);
 bool llm_arch_is_diffusion      (const llm_arch & arch);
 bool llm_arch_supports_sm_tensor(const llm_arch & arch);
 bool llm_ink_tsplit_on(); // [INKTSPLIT] LLAMA_INK_TSPLIT=1
+bool llm_dsv41_ep2_on();  // [EP2] LLAMA_DSV41_EP2=1 (DeepSeek-V4.1 expert-parallel over P2P)
 bool llm_arch_supports_rs_rollback(const llm_arch & arch);
 bool llm_arch_supports_mixed_batch(const llm_arch & arch);
 bool llm_arch_mmid_down_bf16(const llm_arch & arch);

@@ -57,6 +57,7 @@ static __device__ __forceinline__ float ggml_cuda_ar_tag3_bf16_round(float x) {
 // 0..2 tail words when count % 6 != 0. Both GPUs launch identical geometry
 // (GGML_CUDA_AR_TAG3_BLOCKS x GGML_CUDA_AR_TAG3_THREADS) so per-(slot, bid)
 // counters stay in exact lockstep across eager calls and CUDA graph replays.
+template <bool P2P_SPIN>
 static __global__ void __launch_bounds__(GGML_CUDA_AR_TAG3_THREADS) ggml_cuda_ar_tag3_bf16_kernel(
         const float    * sendbuf,
         float          * recvbuf,
@@ -115,6 +116,7 @@ static __global__ void __launch_bounds__(GGML_CUDA_AR_TAG3_THREADS) ggml_cuda_ar
     const uint64_t t0 = timeout_ns != 0 ? ggml_cuda_ar_wall_ns() : 0;
     for (int i = gtid; i < n_full_pair; i += gnt) {
         uint64_t w0 = 0, w1 = 0;
+        int spins = 0;
         for (;;) {
             asm volatile("ld.volatile.global.v2.u64 {%0, %1}, [%2];"
                          : "=l"(w0), "=l"(w1) : "l"(stage_in + 2 * i) : "memory");
@@ -125,7 +127,17 @@ static __global__ void __launch_bounds__(GGML_CUDA_AR_TAG3_THREADS) ggml_cuda_ar
                 s_timed_out = 1;
                 return;
             }
-            __nanosleep(64);
+            if constexpr (P2P_SPIN) {
+                // Local VRAM poll (zero PCIe traffic): tight-spin first 128 polls to cut wake latency.
+                if (spins >= 128) {
+                    __nanosleep(spins < 256 ? 32u : 128u);
+                }
+            } else {
+                __nanosleep(64);
+            }
+            if (spins < 512) {
+                ++spins;
+            }
         }
         const int base = 6 * i;
         recvbuf[base + 0] = ggml_cuda_ar_fadd_rn(ggml_cuda_ar_tag3_bf16_round(sendbuf[base + 0]), ggml_cuda_ar_tag3_unpack_f32(w0, 0));
@@ -138,6 +150,7 @@ static __global__ void __launch_bounds__(GGML_CUDA_AR_TAG3_THREADS) ggml_cuda_ar
     if (tail_owner) {
         for (int k = 2 * n_full_pair; k < n_words; ++k) {
             uint64_t w = 0;
+            int spins = 0;
             for (;;) {
                 asm volatile("ld.volatile.global.u64 %0, [%1];" : "=l"(w) : "l"(stage_in + k) : "memory");
                 if ((w & tag_mask) == tag_shifted) {
@@ -147,7 +160,16 @@ static __global__ void __launch_bounds__(GGML_CUDA_AR_TAG3_THREADS) ggml_cuda_ar
                     s_timed_out = 1;
                     return;
                 }
-                __nanosleep(64);
+                if constexpr (P2P_SPIN) {
+                    if (spins >= 128) {
+                        __nanosleep(spins < 256 ? 32u : 128u);
+                    }
+                } else {
+                    __nanosleep(64);
+                }
+                if (spins < 512) {
+                    ++spins;
+                }
             }
             const int e = 3 * k;
             recvbuf[e] = ggml_cuda_ar_fadd_rn(ggml_cuda_ar_tag3_bf16_round(sendbuf[e]), ggml_cuda_ar_tag3_unpack_f32(w, 0));
@@ -170,7 +192,7 @@ static __global__ void __launch_bounds__(GGML_CUDA_AR_TAG3_THREADS) ggml_cuda_ar
 // and its own per-(slot, row) counter. Pushes tagged 16-byte word pairs, immediately polls peer
 // words into shared memory s_peer[] with zero arrival flag or system fence, then runs the exact
 // scalar rms_norm_f32<block_size, 1, false> reduction order for bit-exact parity.
-template <int block_size, bool sandwich>
+template <int block_size, bool sandwich, bool P2P_SPIN>
 static __global__ void __launch_bounds__(block_size) ggml_cuda_ar_fuse_norm_tag3_kernel(
         const float    *                p_own,
         const float    *                x_res,
@@ -245,6 +267,7 @@ static __global__ void __launch_bounds__(block_size) ggml_cuda_ar_fuse_norm_tag3
     const uint64_t t0 = timeout_ns != 0 ? ggml_cuda_ar_wall_ns() : 0;
     for (int i = tid; i < n_full_pair; i += block_size) {
         uint64_t w0 = 0, w1 = 0;
+        int spins = 0;
         for (;;) {
             asm volatile("ld.volatile.global.v2.u64 {%0, %1}, [%2];"
                          : "=l"(w0), "=l"(w1) : "l"(row_in + 2 * i) : "memory");
@@ -255,7 +278,16 @@ static __global__ void __launch_bounds__(block_size) ggml_cuda_ar_fuse_norm_tag3
                 s_timed_out = 1;
                 break;
             }
-            __nanosleep(64);
+            if constexpr (P2P_SPIN) {
+                if (spins >= 128) {
+                    __nanosleep(spins < 256 ? 32u : 128u);
+                }
+            } else {
+                __nanosleep(64);
+            }
+            if (spins < 512) {
+                ++spins;
+            }
         }
         if (s_timed_out) {
             break;
@@ -271,6 +303,7 @@ static __global__ void __launch_bounds__(block_size) ggml_cuda_ar_fuse_norm_tag3
     if (tid == 0 && !s_timed_out) {
         for (int k = 2 * n_full_pair; k < n_words; ++k) {
             uint64_t w = 0;
+            int spins = 0;
             for (;;) {
                 asm volatile("ld.volatile.global.u64 %0, [%1];" : "=l"(w) : "l"(row_in + k) : "memory");
                 if ((w & tag_mask) == tag_shifted) {
@@ -280,7 +313,16 @@ static __global__ void __launch_bounds__(block_size) ggml_cuda_ar_fuse_norm_tag3
                     s_timed_out = 1;
                     break;
                 }
-                __nanosleep(64);
+                if constexpr (P2P_SPIN) {
+                    if (spins >= 128) {
+                        __nanosleep(spins < 256 ? 32u : 128u);
+                    }
+                } else {
+                    __nanosleep(64);
+                }
+                if (spins < 512) {
+                    ++spins;
+                }
             }
             if (s_timed_out) {
                 break;
@@ -347,10 +389,16 @@ void ggml_cuda_ar_tag3_bf16_launch(
         uint32_t       * dev_counter_mine,
         uint64_t         timeout_ns,
         uint32_t       * err_mine,
-        cudaStream_t     stream) {
+        cudaStream_t     stream,
+        bool             is_p2p) {
     GGML_ASSERT(count > 0 && static_cast<size_t>(count) <= GGML_CUDA_AR_TAG3_MAX_CHUNK_ELEMS);
-    ggml_cuda_ar_tag3_bf16_kernel<<<dim3(GGML_CUDA_AR_TAG3_BLOCKS), dim3(GGML_CUDA_AR_TAG3_THREADS), 0, stream>>>(
-        sendbuf, recvbuf, stage_out, stage_in, count, dev_counter_mine, timeout_ns, err_mine);
+    if (is_p2p) {
+        ggml_cuda_ar_tag3_bf16_kernel<true><<<dim3(GGML_CUDA_AR_TAG3_BLOCKS), dim3(GGML_CUDA_AR_TAG3_THREADS), 0, stream>>>(
+            sendbuf, recvbuf, stage_out, stage_in, count, dev_counter_mine, timeout_ns, err_mine);
+    } else {
+        ggml_cuda_ar_tag3_bf16_kernel<false><<<dim3(GGML_CUDA_AR_TAG3_BLOCKS), dim3(GGML_CUDA_AR_TAG3_THREADS), 0, stream>>>(
+            sendbuf, recvbuf, stage_out, stage_in, count, dev_counter_mine, timeout_ns, err_mine);
+    }
     CUDA_CHECK(cudaGetLastError());
 }
 
@@ -369,20 +417,29 @@ void ggml_cuda_ar_fuse_norm_tag3_launch(
         uint64_t         timeout_ns,
         uint32_t       * err_mine,
         cudaStream_t     stream,
-        const ggml_cuda_ar_sandwich_args * sw) {
+        const ggml_cuda_ar_sandwich_args * sw,
+        bool             is_p2p) {
     GGML_ASSERT(ncols > 0 && ncols <= GGML_CUDA_AR_FUSE_NORM_MAX_COLS);
     GGML_ASSERT(nrows > 0 && nrows <= GGML_CUDA_AR_LOCKSTEP_MAX_BLOCKS);
 
     const size_t smem_bytes = ggml_cuda_ar_fuse_norm_row_stride(ncols) * sizeof(nv_bfloat16);
     const ggml_cuda_ar_sandwich_args sw_val = sw != nullptr ? *sw : ggml_cuda_ar_sandwich_args{};
-#define GGML_CUDA_AR_FN_TAG3_LAUNCH(BS, SW)                                                     \
-    ggml_cuda_ar_fuse_norm_tag3_kernel<BS, SW><<<dim3(nrows), dim3(BS), smem_bytes, stream>>>( \
-        p_own, x_res, res_dst, gamma, norm_dst, stage_out, stage_in,                           \
+#define GGML_CUDA_AR_FN_TAG3_LAUNCH(BS, SW, P2P)                                                     \
+    ggml_cuda_ar_fuse_norm_tag3_kernel<BS, SW, P2P><<<dim3(nrows), dim3(BS), smem_bytes, stream>>>( \
+        p_own, x_res, res_dst, gamma, norm_dst, stage_out, stage_in,                                 \
         ncols, eps, dev_counter_mine, timeout_ns, err_mine, sw_val)
     if (ncols < 1024) {
-        if (sw != nullptr) { GGML_CUDA_AR_FN_TAG3_LAUNCH(256, true); } else { GGML_CUDA_AR_FN_TAG3_LAUNCH(256, false); }
+        if (sw != nullptr) {
+            if (is_p2p) { GGML_CUDA_AR_FN_TAG3_LAUNCH(256, true, true); } else { GGML_CUDA_AR_FN_TAG3_LAUNCH(256, true, false); }
+        } else {
+            if (is_p2p) { GGML_CUDA_AR_FN_TAG3_LAUNCH(256, false, true); } else { GGML_CUDA_AR_FN_TAG3_LAUNCH(256, false, false); }
+        }
     } else {
-        if (sw != nullptr) { GGML_CUDA_AR_FN_TAG3_LAUNCH(1024, true); } else { GGML_CUDA_AR_FN_TAG3_LAUNCH(1024, false); }
+        if (sw != nullptr) {
+            if (is_p2p) { GGML_CUDA_AR_FN_TAG3_LAUNCH(1024, true, true); } else { GGML_CUDA_AR_FN_TAG3_LAUNCH(1024, true, false); }
+        } else {
+            if (is_p2p) { GGML_CUDA_AR_FN_TAG3_LAUNCH(1024, false, true); } else { GGML_CUDA_AR_FN_TAG3_LAUNCH(1024, false, false); }
+        }
     }
 #undef GGML_CUDA_AR_FN_TAG3_LAUNCH
     CUDA_CHECK(cudaGetLastError());
@@ -392,14 +449,14 @@ void ggml_cuda_ar_fuse_norm_tag3_launch(
 
 void ggml_cuda_ar_tag3_bf16_launch(
         const float *, float *, uint64_t *, const uint64_t *, int,
-        uint32_t *, uint64_t, uint32_t *, cudaStream_t) {
+        uint32_t *, uint64_t, uint32_t *, cudaStream_t, bool) {
     GGML_ABORT("allreduce-tag3: unsupported on HIP/MUSA");
 }
 
 void ggml_cuda_ar_fuse_norm_tag3_launch(
         const float *, const float *, float *, const float *, float *,
         uint64_t *, const uint64_t *, int, int, float,
-        uint32_t *, uint64_t, uint32_t *, cudaStream_t, const ggml_cuda_ar_sandwich_args *) {
+        uint32_t *, uint64_t, uint32_t *, cudaStream_t, const ggml_cuda_ar_sandwich_args *, bool) {
     GGML_ABORT("allreduce-tag3: unsupported on HIP/MUSA");
 }
 
