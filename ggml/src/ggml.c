@@ -8500,10 +8500,6 @@ bool ggml_sparse_mqa_is_sj_kvarn(const struct ggml_tensor * a) {
     return a->op == GGML_OP_SPARSE_MQA && a->src[5] != NULL;
 }
 
-bool ggml_sparse_mqa_dims_ok(int64_t topk, int64_t n_tokens, int64_t n_streams) {
-    return ggml_smqa_dims_ok_impl(topk, n_tokens, n_streams);
-}
-
 bool ggml_sparse_mqa_valid(const struct ggml_tensor * op) {
     return ggml_smqa_valid_impl(op, false); // the CPU reference's requirements; CUDA adds its own (ggml_sparse_mqa_cuda_ok)
 }

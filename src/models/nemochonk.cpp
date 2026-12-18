@@ -1,4 +1,5 @@
 #include "models.h"
+#include "../../ggml/src/ggml-sparse-mqa.h" // ggml_smqa_dims_ok_impl: the op's size limits, shared with the validator
 #include "llama-memory-hybrid-idx.h"
 #include "llama-memory-recurrent.h"
 
@@ -501,7 +502,7 @@ ggml_tensor * llm_build_nemochonk_base::build_dsa_smqa(
     if (q->ne[0] != 256 || q->ne[1] != 16 || K->ne[0] != 256 || K->ne[1] != 1 || V->ne[1] != 1 || K->ne[3] != 1) {
                                                             *why = "head layout is not 16 x 256 with one K/V head"; return nullptr; }
     if (!cparams.causal_attn)                             { *why = "non-causal attention (the op always applies the causal bound)"; return nullptr; }
-    if (!ggml_sparse_mqa_dims_ok(top_k->ne[0], n_tokens, 1)) { *why = "top-k or token count outside the op limits (top-k <= 4096, tokens <= 65535, scratch)"; return nullptr; }
+    if (!ggml_smqa_dims_ok_impl(top_k->ne[0], n_tokens, 1)) { *why = "top-k or token count outside the op limits (top-k <= 4096, tokens <= 65535, scratch)"; return nullptr; }
     // The gather graph reserves about 0.7 GB more compute buffer than the masked pass at every ubatch size (measured: compute buffer
     // 1,644 MiB at ub 128 and 1,680 MiB at ub 512 against 869 and 1,019 MiB plain; cause not found), which does not fit a 24 GB card
     // beside the Nano weights. Multi-token (prefill) gather is therefore opt-in: LLAMA_M5_SMQA=2. Decode and draft rounds (<= 8 tokens) gather with 1.
