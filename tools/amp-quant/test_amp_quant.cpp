@@ -7213,12 +7213,14 @@ static void test_m5_alloc_switch_off_unchanged() {
 // ENCQUAL: encode provenance metadata + release check, cross-precision .ampcal acceptance, QSA fused-op type gate.
 static void write_tiny_gguf(const fs::path & path, const std::string & arch, uint32_t n_layer,
                             const std::vector<std::pair<std::string, std::pair<ggml_type, std::vector<int64_t>>>> & tensors,
-                            const amp::AmpEncodeProvenance * prov) {
+                            const amp::AmpEncodeProvenance * prov, uint32_t nextn = 0, size_t pad_bytes = 0) {
     ggml_init_params ip = { 4u << 20, nullptr, false };
     ggml_context * ctx = ggml_init(ip);
     gguf_context * g = gguf_init_empty();
     gguf_set_val_str(g, "general.architecture", arch.c_str());
     gguf_set_val_u32(g, (arch + ".block_count").c_str(), n_layer);
+    if (nextn) gguf_set_val_u32(g, (arch + ".nextn_predict_layers").c_str(), nextn);
+    if (pad_bytes) gguf_set_val_str(g, "tokenizer.ggml.padding_test", std::string(pad_bytes, 'x').c_str()); // large metadata BEFORE the provenance keys
     if (prov) amp::amp_provenance_write(g, *prov);
     for (const auto & t : tensors) {
         const auto & ne = t.second.second;
@@ -7233,9 +7235,9 @@ static void write_tiny_gguf(const fs::path & path, const std::string & arch, uin
 }
 
 static void test_encode_quality_path(const char * self_exe) {
-    const fs::path dir = fs::temp_directory_path() / "test_amp_quant_encqual";
+    static int seq = 0;
+    const fs::path dir = fs::temp_directory_path() / ("test_amp_quant_encqual_" + std::to_string((long long) std::chrono::steady_clock::now().time_since_epoch().count()) + "_" + std::to_string(seq++) + "_" + std::to_string(std::hash<std::thread::id>()(std::this_thread::get_id()) % 100000));
     std::error_code ec;
-    fs::remove_all(dir, ec);
     fs::create_directories(dir);
 
     // 1. provenance: a draft / fast / no-yaqa / pending-polish file is refused, only the full path passes
@@ -7270,6 +7272,20 @@ static void test_encode_quality_path(const char * self_exe) {
         AMP_CHECK(!amp::amp_check_release_file(f.string(), &why), "a file with no provenance keys is never a release file");
     }
 
+    {   // header larger than 8 MiB before the provenance keys, and non-canonical flag values
+        amp::AmpEncodeProvenance pend = full; pend.polish = amp::AMP_POLISH_STATE_PENDING;
+        const fs::path f = dir / "prov_bigheader.gguf";
+        write_tiny_gguf(f, "qwen4exp", 2, { {"blk.0.w", {GGML_TYPE_F32, {8, 4}}} }, &pend, 0, 9u << 20);
+        std::string why;
+        AMP_CHECK(amp::amp_provenance_finalize(f.string(), full, &why) && amp::amp_check_release_file(f.string(), &why), "provenance patch works with >8 MiB of metadata before the keys");
+        AMP_CHECK(amp::amp_patch_gguf_u32(f.string(), amp::AMP_PROV_YAQA, 2u) && !amp::amp_check_release_file(f.string(), &why) && why.find("non-canonical") != std::string::npos,
+                  "yaqa=2 is not a valid release flag");
+        AMP_CHECK(amp::amp_provenance_update_polish((dir / "prov_missing.gguf").string(), amp::AMP_POLISH_STATE_APPLIED) == 0, "polish update on a file with no keys reports absent (0)");
+        AMP_CHECK(amp::amp_provenance_update_polish(f.string(), amp::AMP_POLISH_STATE_APPLIED) == -1, "polish update on malformed provenance (yaqa=2) reports error (-1), never publishes");
+        AMP_CHECK(amp::amp_provenance_update_polish((dir / "prov_ultra.gguf").string(), amp::AMP_POLISH_STATE_REVERTED) == 1 &&
+                  !amp::amp_check_release_file((dir / "prov_ultra.gguf").string(), &why), "polish update to reverted drops release eligibility");
+    }
+
     // 2. cross-precision .ampcal: Q8_0-calibrated cal accepted for the exact BF16 source, real mismatches rejected
     auto mk_meta = [](ggml_type ty, int64_t k, const std::string & arch, uint32_t nl) {
         amp::AmpCalMetadata m;
@@ -7301,6 +7317,24 @@ static void test_encode_quality_path(const char * self_exe) {
     }
     AMP_CHECK(!amp::amp_cal_accepts_cross_precision(mk_meta(GGML_TYPE_BF16, 64, "qwen4exp", 2), bf.string(), "", &note, &err),
               "identical types but different fingerprint (other contents) rejected");
+    {   // MTP model: block_count 3 = 2 trunk + 1 nextn; the cal records the trunk count (2)
+        const fs::path mtp = dir / "mtp_bf16.gguf";
+        write_tiny_gguf(mtp, "qwen4exp", 3, bf16_model, nullptr, 1u);
+        AMP_CHECK(amp::amp_cal_accepts_cross_precision(mk_meta(GGML_TYPE_Q8_0, 64, "qwen4exp", 2), mtp.string(), "", &note, &err),
+                  "MTP model (block_count 3, nextn 1) matches a cal that recorded 2 trunk layers");
+        AMP_CHECK(!amp::amp_cal_accepts_cross_precision(mk_meta(GGML_TYPE_Q8_0, 64, "qwen4exp", 3), mtp.string(), "", &note, &err),
+                  "cal with the raw block count (3) does not match the trunk count");
+    }
+    AMP_CHECK(!amp::amp_cal_accepts_cross_precision(mk_meta(GGML_TYPE_Q8_0, 64, "", 2), bf.string(), "", &note, &err), "missing cal architecture rejected (no skipped comparison)");
+    AMP_CHECK(!amp::amp_cal_accepts_cross_precision(mk_meta(GGML_TYPE_Q8_0, 64, "qwen4exp", 0), bf.string(), "", &note, &err), "missing cal layer count rejected");
+    {
+        const fs::path f16 = dir / "f16.gguf";
+        write_tiny_gguf(f16, "qwen4exp", 2, { {"blk.0.attn_q.weight", {GGML_TYPE_F16, {64, 64}}}, {"blk.1.attn_q.weight", {GGML_TYPE_F16, {64, 64}}} }, nullptr);
+        AMP_CHECK(!amp::amp_cal_accepts_cross_precision(mk_meta(GGML_TYPE_F32, 64, "qwen4exp", 2), f16.string(), "", &note, &err) && err.find("not lower precision") != std::string::npos,
+                  "F32 cal against F16 weights is not a lower-precision cal: rejected");
+        AMP_CHECK(!amp::amp_cal_accepts_cross_precision(mk_meta(GGML_TYPE_BF16, 64, "qwen4exp", 2), f16.string(), "", &note, &err), "BF16 cal against F16 weights rejected");
+        AMP_CHECK(amp::amp_cal_accepts_cross_precision(mk_meta(GGML_TYPE_Q8_0, 64, "qwen4exp", 2), f16.string(), "", &note, &err), "Q8_0 cal against F16 weights accepted");
+    }
     const fs::path q8 = dir / "q8.gguf";
     write_tiny_gguf(q8, "qwen4exp", 2, { {"blk.0.attn_q.weight", {GGML_TYPE_Q8_0, {64, 64}}}, {"blk.1.attn_q.weight", {GGML_TYPE_Q8_0, {64, 64}}} }, nullptr);
     AMP_CHECK(!amp::amp_cal_accepts_cross_precision(mk_meta(GGML_TYPE_BF16, 64, "qwen4exp", 2), q8.string(), "", &note, &err) &&
@@ -7327,6 +7361,9 @@ static void test_encode_quality_path(const char * self_exe) {
         std::ifstream lf(lg); std::string txt((std::istreambuf_iterator<char>(lf)), std::istreambuf_iterator<char>());
         AMP_CHECK(txt.find("not a full-quality production encode") != std::string::npos && txt.find("--draft-encode") != std::string::npos,
                   "refusal names the missing stages and the --draft-encode escape");
+        const std::string plan_o = (dir / "plan.txt").string();
+        AMP_CHECK(std::system((qb + " -m \"" + bf.string() + "\" -o \"" + out + "\" --bpw 4 --quality fast --no-cal --allow-unweighted --dump-plan \"" + plan_o + "\" > \"" + lg + "\" 2>&1").c_str()) != 0 &&
+                  !fs::exists(out) && !fs::exists(plan_o), "--dump-plan with -o does not bypass the production guard");
         AMP_CHECK(std::system((qb + " --check-release \"" + (dir / "prov_full.gguf").string() + "\" > \"" + lg + "\" 2>&1").c_str()) == 0, "--check-release exits 0 on a full-quality file");
         AMP_CHECK(std::system((qb + " --check-release \"" + (dir / "prov_fast.gguf").string() + "\" > \"" + lg + "\" 2>&1").c_str()) != 0, "--check-release refuses a fast file");
         AMP_CHECK(std::system((qb + " --check-release \"" + (dir / "prov_draft.gguf").string() + "\" > \"" + lg + "\" 2>&1").c_str()) != 0, "--check-release refuses a draft file");
@@ -7344,7 +7381,12 @@ int main(int argc, char ** argv) {
 
     printf("=== test-amp-quant (mode=%s) ===\n", cpu_only ? "cpu-only" : "cpu+cuda");
     if (const char * only = std::getenv("AMP_TEST_ONLY")) { // run one named group (fast loop for lane work)
-        if (std::string(only) == "encqual") { test_encode_quality_path(argv[0]); printf("=== ENCQUAL TESTS PASSED ===\n"); return 0; }
+        if (std::string(only) == "encqual") {
+            test_encode_quality_path(argv[0]);
+            if (g_failures != 0) { fprintf(stderr, "=== ENCQUAL FAILED (%d failures) ===\n", g_failures); return 1; }
+            printf("=== ENCQUAL TESTS PASSED ===\n");
+            return 0;
+        }
     }
     test_sha256();
     test_default_corpus();

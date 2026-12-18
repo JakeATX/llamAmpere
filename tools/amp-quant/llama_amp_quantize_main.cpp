@@ -152,6 +152,7 @@ static void print_usage(const char * prog) {
            "  --polish-guard-kl          Opt-in: require validation full-vocab KL <= baseline in early-stop/revert guard\n"
            "\nEncoder & safety options:\n"
            "  --draft-encode             Mark the output a DRAFT (required for --quality fast, --no-yaqa, no YAQA, no KL polish or no --cal; draft files are never release-eligible)\n"
+           "  --allow-cross-precision-cal Accept a .ampcal built from a lower-precision copy (e.g. Q8_0) of the SAME model for exact BF16/F16/F32 weights; you vouch it is the same model (the cal has no content hash of the exact weights)\n"
            "  --check-release <file.gguf> Verify a finished GGUF records quality standard/ultra + YAQA on + KL polish applied + not draft; exit 0 only then\n"
            "  --quality <fast|standard|ultra> fast: 1-pass; standard: 2-pass+MM+auto-blk8 (default); ultra: always blk8 LDLQ\n"
            "  --psp / --no-psp           Enable/disable full-tile Per-Survivor Processing (PSP) intra-tile feedback in AITk Viterbi (default: ON)\n"
@@ -1181,6 +1182,7 @@ int main(int argc, char ** argv) {
     int32_t     smoke_gen     = 0;
     bool        dry_run       = false;
     bool        draft_encode  = false;
+    bool        allow_cross_prec_cal = false;
     bool        no_yaqa_flag  = false;
     std::string check_release_path;
     int32_t     ngl           = -1;
@@ -1340,6 +1342,7 @@ int main(int argc, char ** argv) {
         else if (a == "--yaqa")                                     enable_yaqa   = true;
         else if (a == "--no-yaqa")                                  { enable_yaqa = false; no_yaqa_flag = true; yaqa_path.clear(); }
         else if (a == "--draft-encode")                             draft_encode  = true;
+        else if (a == "--allow-cross-precision-cal")                allow_cross_prec_cal = true;
         else if (a == "--check-release" && i + 1 < argc)            check_release_path = argv[++i];
         else if (a == "--yaqa-file" && i + 1 < argc)                { yaqa_path = argv[++i]; enable_yaqa = true; }
         else if (a == "--yaqa-level" && i + 1 < argc) {
@@ -1712,7 +1715,7 @@ int main(int argc, char ** argv) {
     }
     // Production encodes run the full-quality path or fail: never a silent fast / no-YAQA / no-polish / no-cal fallback.
     // A file that needs any of those is a draft and must say so with --draft-encode (recorded in its metadata).
-    if (!draft_encode && !dry_run && dump_plan_path.empty() && polish_only_in.empty() && shard_worker_m == 0 && !out_path.empty()) {
+    if (!draft_encode && !dry_run && polish_only_in.empty() && shard_worker_m == 0 && !out_path.empty()) {
         std::string miss;
         if (quality_str == "fast")           miss += " --quality fast;";
         if (no_yaqa_flag)                    miss += " --no-yaqa;";
@@ -1802,7 +1805,13 @@ int main(int argc, char ** argv) {
                 return 4;
             }
         }
-        if (!amp::amp_provenance_update_polish(tmp_pol_p.string(), ksum.applied ? amp::AMP_POLISH_STATE_APPLIED : amp::AMP_POLISH_STATE_REVERTED)) {
+        const int pu = amp::amp_provenance_update_polish(tmp_pol_p.string(), ksum.applied ? amp::AMP_POLISH_STATE_APPLIED : amp::AMP_POLISH_STATE_REVERTED);
+        if (pu < 0) {
+            fs::remove(tmp_pol_p, ec);
+            fprintf(stderr, "ERROR: --polish-only: the input has encode provenance keys that are malformed or could not be updated; not publishing a file with stale release metadata\n");
+            return 4;
+        }
+        if (pu == 0) {
             fprintf(stderr, "WARNING: --polish-only input has no encode provenance keys; the polished file is not release-eligible\n");
         }
         std::string rerr;
@@ -2065,7 +2074,10 @@ int main(int argc, char ** argv) {
             if (!allow_partial_cal &&
                 (cal_reader.meta().model_sha256 != model_sha || cal_reader.meta().model_file_size != model_file_size)) {
                 std::string xnote, xerr;
-                if (!amp::amp_cal_accepts_cross_precision(cal_reader.meta(), model_path, ple_path, &xnote, &xerr)) {
+                if (!allow_cross_prec_cal) {
+                    xerr = "cross-precision reuse needs explicit --allow-cross-precision-cal (the cal carries no content hash of the exact weights)";
+                }
+                if (!allow_cross_prec_cal || !amp::amp_cal_accepts_cross_precision(cal_reader.meta(), model_path, ple_path, &xnote, &xerr)) {
                     fprintf(stderr, "ERROR: calibration file '%s' was built for a different GGUF model (fingerprint mismatch: %s)\n",
                             eff_cal_path.c_str(), xerr.c_str());
                     cleanup_in();
@@ -2094,6 +2106,7 @@ int main(int argc, char ** argv) {
     // 2B. Optional Native C++/CUDA YAQA Kronecker Fisher Factor Collection (--yaqa)
     amp::AmpYaqaReader yaqa_reader;
     bool have_yaqa = false;
+    uint64_t yaqa_tensors_used = 0; // tensors whose encode actually consumed a YAQA factor (also counts resumed shards)
     if (enable_yaqa && have_cal && !dry_run) {
         if (!yaqa_path.empty()) {
             // Explicit --yaqa-file always opens regardless of --no-resume (mirrors --cal).
@@ -2126,6 +2139,7 @@ int main(int argc, char ** argv) {
             yopts.model_path      = model_path;
             yopts.ple_path        = ple_path;
             yopts.cal_path        = final_cal_path;
+            yopts.allow_cross_precision_cal = allow_cross_prec_cal;
             yopts.out_path        = auto_yaqa_p.string();
             yopts.calib_text_path = calib_file;
             yopts.level           = yaqa_level;
@@ -3588,6 +3602,7 @@ int main(int argc, char ** argv) {
             };
             const bool b2_any_v3 = ai4_v3_is_v3_type(bm.t_hot) || ai4_v3_is_v3_type(bm.t_cold);
             const bool b2_use_yaqa = (have_yaqa && b2_any_v3 && yaqa_reader.has_tensor(info.name));
+            if (b2_use_yaqa) ++yaqa_tensors_used;
             const bool b2_moe_rare = (E > 1 && b2_any_v3 && moe_rare_damp);
             const fs::path b2_shard_p = shard_dir / (amp::sanitize_tensor_filename(info.name) + ".b2shard");
             const std::vector<float> * col_div_b2 = has_col_div ? &fold_plan.col_div_by_tensor.at(info.name) : nullptr;
@@ -3764,6 +3779,7 @@ int main(int argc, char ** argv) {
         const std::vector<float> * row_mul_ptr = has_row_mul ? &fold_plan.row_mul_by_tensor.at(info.name) : nullptr;
         const std::array<uint8_t, 32> zero_sha{};
         const bool use_yaqa_tensor = (have_yaqa && is_v3 && yaqa_reader.has_tensor(info.name));
+        if (use_yaqa_tensor) ++yaqa_tensors_used;
         const bool moe_rare_damp_active = (E > 1 && is_v3 && moe_rare_damp);
         const std::array<uint8_t, 32> shard_cfg_sha = compute_shard_config_sha256(
             model_sha, have_cal, have_cal ? cal_reader.meta_toc_sha256() : zero_sha,
@@ -3974,6 +3990,14 @@ int main(int argc, char ** argv) {
     }
 
     // 7B. Optional Post-Encode Whole-Model Polishing (0 extra bytes, strict val guard!)
+    // YAQA counts as used only if at least one tensor consumed a factor (opening a factor file is not enough).
+    amp::AmpEncodeProvenance final_prov;
+    final_prov.quality = quality_str;
+    final_prov.yaqa    = have_yaqa && yaqa_tensors_used > 0;
+    final_prov.draft   = draft_encode;
+    final_prov.polish  = amp::AMP_POLISH_STATE_OFF;
+    printf("[llama-amp-quantize] YAQA factors consumed by %llu tensor(s)%s\n", (unsigned long long) yaqa_tensors_used,
+           (have_yaqa && yaqa_tensors_used == 0) ? " - YAQA recorded as NOT applied (file not release-eligible)" : "");
     if (enable_kl_pol) {
         amp::AmpKlPolishOptions kopts;
         kopts.teacher_model_path = model_path;
@@ -4013,10 +4037,7 @@ int main(int argc, char ** argv) {
         kopts.verbose            = verbose;
         kopts.progress_cb        = progress_cb;
         const amp::AmpKlPolishSummary ksum = amp::amp_run_kl_polish(kopts);
-        amp::AmpEncodeProvenance prov;
-        prov.quality = quality_str;
-        prov.yaqa    = have_yaqa;
-        prov.draft   = draft_encode;
+        amp::AmpEncodeProvenance & prov = final_prov;
         prov.polish  = !ksum.ok ? amp::AMP_POLISH_STATE_FAILED : (ksum.applied ? amp::AMP_POLISH_STATE_APPLIED : amp::AMP_POLISH_STATE_REVERTED);
         if (!ksum.ok) {
             if (!draft_encode) {
@@ -4036,6 +4057,14 @@ int main(int argc, char ** argv) {
             std::error_code ec;
             fs::remove(tmp_out_path, ec);
             fprintf(stderr, "ERROR: cannot record polish result in the output metadata (%s); deleted temporary output\n", perr.c_str());
+            return 4;
+        }
+    } else {
+        std::string perr;
+        if (!amp::amp_provenance_finalize(tmp_out_path, final_prov, &perr)) {
+            std::error_code ec;
+            fs::remove(tmp_out_path, ec);
+            fprintf(stderr, "ERROR: cannot record encode provenance in the output metadata (%s); deleted temporary output\n", perr.c_str());
             return 4;
         }
     }

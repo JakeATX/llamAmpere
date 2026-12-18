@@ -4814,6 +4814,10 @@ AmpYaqaSummary amp_run_yaqa_collection(const AmpYaqaOptions & opts) {
     }
     if (model_sha != cal.meta().model_sha256 || model_sz != cal.meta().model_file_size) {
         std::string xnote, xerr;
+        if (!opts.allow_cross_precision_cal) {
+            sum.error_msg = "YAQA .ampcal fingerprint mismatch with input model (cross-precision reuse needs explicit --allow-cross-precision-cal)";
+            return sum;
+        }
         if (!amp_cal_accepts_cross_precision(cal.meta(), opts.model_path, opts.ple_path, &xnote, &xerr)) {
             sum.error_msg = "YAQA .ampcal fingerprint mismatch with input model (" + xerr + ")";
             return sum;

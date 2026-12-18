@@ -52,38 +52,64 @@ inline void amp_provenance_write(struct gguf_context * g, const AmpEncodeProvena
     gguf_set_val_u32(g, AMP_PROV_RELEASE, amp_provenance_release_ok(p) ? 1u : 0u);
 }
 
-// Overwrite one existing u32 KV value in place (same bytes, no resize). Finds "<u64 len><key><u32 type=4><u32 value>" in the
-// first 'scan_bytes' of the file.
+// Walk the GGUF KV table (no size limit, no byte search) and return the file offset of the u32 value of 'key'.
+// Returns 1 found, 0 key absent, -1 malformed / wrong type / io error.
+inline int amp_gguf_find_u32_offset(std::ifstream & f, const char * key, uint64_t & off_out) {
+    auto rd = [&](void * p, size_t n) { f.read(reinterpret_cast<char *>(p), (std::streamsize) n); return (size_t) f.gcount() == n; };
+    char magic[4]; uint32_t ver = 0; uint64_t n_tensors = 0, n_kv = 0;
+    f.seekg(0, std::ios::beg);
+    if (!rd(magic, 4) || std::memcmp(magic, "GGUF", 4) != 0 || !rd(&ver, 4) || ver < 2 || !rd(&n_tensors, 8) || !rd(&n_kv, 8)) return -1;
+    auto scalar_size = [](uint32_t t) -> int {
+        switch (t) { case 0: case 1: case 7: return 1; case 2: case 3: return 2; case 4: case 5: case 6: return 4; case 10: case 11: case 12: return 8; default: return 0; }
+    };
+    auto skip_str = [&]() { uint64_t n = 0; if (!rd(&n, 8) || n > (1ull << 40)) return false; f.seekg((std::streamoff) n, std::ios::cur); return (bool) f; };
+    const std::string want(key);
+    for (uint64_t i = 0; i < n_kv; ++i) {
+        uint64_t kl = 0;
+        if (!rd(&kl, 8) || kl > 65536) return -1;
+        std::string k(kl, '\0');
+        if (kl && !rd(&k[0], kl)) return -1;
+        uint32_t t = 0;
+        if (!rd(&t, 4)) return -1;
+        if (k == want) {
+            if (t != 4u) return -1;
+            off_out = (uint64_t) f.tellg();
+            return 1;
+        }
+        if (t == 8u) { if (!skip_str()) return -1; }
+        else if (t == 9u) {
+            uint32_t et = 0; uint64_t cnt = 0;
+            if (!rd(&et, 4) || !rd(&cnt, 8)) return -1;
+            if (et == 8u) { for (uint64_t c = 0; c < cnt; ++c) if (!skip_str()) return -1; }
+            else { const int sz = scalar_size(et); if (sz == 0 || et == 9u) return -1; f.seekg((std::streamoff) ((uint64_t) sz * cnt), std::ios::cur); if (!f) return -1; }
+        } else {
+            const int sz = scalar_size(t);
+            if (sz == 0) return -1;
+            f.seekg(sz, std::ios::cur);
+            if (!f) return -1;
+        }
+    }
+    return 0;
+}
+
+// Overwrite one existing u32 KV value in place (same bytes, no resize), located by walking the KV table.
 inline bool amp_patch_gguf_u32(const std::string & path, const char * key, uint32_t value, std::string * err = nullptr) {
     std::fstream f(path, std::ios::in | std::ios::out | std::ios::binary);
     if (!f) { if (err) *err = "cannot open " + path; return false; }
-    const size_t scan = 8u * 1024u * 1024u;
-    std::vector<char> buf(scan);
-    f.read(buf.data(), (std::streamsize) scan);
-    const size_t got = (size_t) f.gcount();
-    f.clear();
-    const size_t kl = std::strlen(key);
-    std::string needle(8, '\0');
-    const uint64_t kl64 = kl;
-    std::memcpy(&needle[0], &kl64, 8);
-    needle += key;
-    const uint32_t ty = 4u; // GGUF_TYPE_UINT32
-    needle.append(reinterpret_cast<const char *>(&ty), 4);
-    for (size_t i = 0; i + needle.size() + 4 <= got; ++i) {
-        if (std::memcmp(buf.data() + i, needle.data(), needle.size()) == 0) {
-            f.seekp((std::streamoff) (i + needle.size()), std::ios::beg);
-            f.write(reinterpret_cast<const char *>(&value), 4);
-            f.flush();
-            if (!f) { if (err) *err = "write failed"; return false; }
-            return true;
-        }
-    }
-    if (err) *err = std::string("provenance key not found in header: ") + key;
-    return false;
+    std::ifstream rf(path, std::ios::binary);
+    uint64_t off = 0;
+    const int r = amp_gguf_find_u32_offset(rf, key, off);
+    if (r != 1) { if (err) *err = std::string(r == 0 ? "provenance key not found in header: " : "malformed GGUF or non-u32 provenance key: ") + key; return false; }
+    f.seekp((std::streamoff) off, std::ios::beg);
+    f.write(reinterpret_cast<const char *>(&value), 4);
+    f.flush();
+    if (!f) { if (err) *err = "write failed"; return false; }
+    return true;
 }
 
 inline bool amp_provenance_finalize(const std::string & path, const AmpEncodeProvenance & p, std::string * err = nullptr) {
-    return amp_patch_gguf_u32(path, AMP_PROV_POLISH, p.polish, err) &&
+    return amp_patch_gguf_u32(path, AMP_PROV_YAQA, p.yaqa ? 1u : 0u, err) &&
+           amp_patch_gguf_u32(path, AMP_PROV_POLISH, p.polish, err) &&
            amp_patch_gguf_u32(path, AMP_PROV_RELEASE, amp_provenance_release_ok(p) ? 1u : 0u, err);
 }
 
@@ -106,7 +132,8 @@ inline bool amp_check_release_file(const std::string & path, std::string * why) 
     else p.quality = gguf_get_val_str(g, qid);
     u32(AMP_PROV_YAQA, y); u32(AMP_PROV_POLISH, p.polish); u32(AMP_PROV_DRAFT, d); u32(AMP_PROV_RELEASE, rel);
     gguf_free(g);
-    p.yaqa = y != 0; p.draft = d != 0;
+    if (ok && (y > 1u || d > 1u || rel > 1u || p.polish > AMP_POLISH_STATE_REVERTED)) { w += "non-canonical flag value; "; ok = false; }
+    p.yaqa = y == 1u; p.draft = d == 1u;
     if (ok) {
         std::string w2;
         ok = amp_provenance_release_ok(p, &w2);
@@ -118,23 +145,33 @@ inline bool amp_check_release_file(const std::string & path, std::string * why) 
 }
 
 // --polish-only on an existing file: record the new polish state and recompute eligibility from the file's other keys.
-// A file with no provenance keys (older encode) is left alone and stays non-release.
-inline bool amp_provenance_update_polish(const std::string & path, uint32_t polish_state) {
+// Returns 1 updated, 0 no provenance keys at all (older encode: stays non-release), -1 provenance present but malformed or the
+// update failed (caller must not publish).
+inline int amp_provenance_update_polish(const std::string & path, uint32_t polish_state) {
     struct gguf_init_params gp = { true, nullptr };
     struct gguf_context * g = gguf_init_from_file(path.c_str(), gp);
-    if (!g) return false;
+    if (!g) return -1;
+    const char * keys[] = { AMP_PROV_QUALITY, AMP_PROV_YAQA, AMP_PROV_POLISH, AMP_PROV_DRAFT, AMP_PROV_RELEASE };
+    int n_have = 0;
+    for (const char * k : keys) if (gguf_find_key(g, k) >= 0) ++n_have;
+    if (n_have == 0) { gguf_free(g); return 0; }
     AmpEncodeProvenance p;
-    const int64_t qid = gguf_find_key(g, AMP_PROV_QUALITY), yid = gguf_find_key(g, AMP_PROV_YAQA), did = gguf_find_key(g, AMP_PROV_DRAFT);
-    const bool have = qid >= 0 && yid >= 0 && did >= 0 && gguf_find_key(g, AMP_PROV_POLISH) >= 0 && gguf_find_key(g, AMP_PROV_RELEASE) >= 0;
-    if (have) {
-        p.quality = gguf_get_val_str(g, qid);
-        p.yaqa    = gguf_get_val_u32(g, yid) != 0;
-        p.draft   = gguf_get_val_u32(g, did) != 0;
+    bool ok = n_have == 5;
+    if (ok) {
+        const int64_t qid = gguf_find_key(g, AMP_PROV_QUALITY), yid = gguf_find_key(g, AMP_PROV_YAQA), did = gguf_find_key(g, AMP_PROV_DRAFT);
+        ok = gguf_get_kv_type(g, qid) == GGUF_TYPE_STRING && gguf_get_kv_type(g, yid) == GGUF_TYPE_UINT32 && gguf_get_kv_type(g, did) == GGUF_TYPE_UINT32 &&
+             gguf_get_kv_type(g, gguf_find_key(g, AMP_PROV_POLISH)) == GGUF_TYPE_UINT32 && gguf_get_kv_type(g, gguf_find_key(g, AMP_PROV_RELEASE)) == GGUF_TYPE_UINT32;
+        if (ok) {
+            p.quality = gguf_get_val_str(g, qid);
+            const uint32_t y = gguf_get_val_u32(g, yid), d = gguf_get_val_u32(g, did);
+            ok = y <= 1u && d <= 1u;
+            p.yaqa = y == 1u; p.draft = d == 1u;
+        }
     }
     gguf_free(g);
-    if (!have) return false;
+    if (!ok) return -1;
     p.polish = polish_state;
-    return amp_provenance_finalize(path, p);
+    return amp_provenance_finalize(path, p) ? 1 : -1;
 }
 
 } // namespace amp

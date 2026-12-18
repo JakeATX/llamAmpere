@@ -1563,6 +1563,7 @@ bool amp_cal_accepts_cross_precision(
     std::unordered_map<std::string, Shape> have;
     std::string arch;
     int64_t block_count = -1;
+    int64_t nextn = 0;
     for (const auto & lp : src.split_paths) {
         struct ggml_context * mctx = nullptr;
         struct gguf_init_params gp = { true, &mctx };
@@ -1573,6 +1574,8 @@ bool amp_cal_accepts_cross_precision(
             arch = gguf_get_val_str(g, aid);
             const int64_t bid = gguf_find_key(g, (arch + ".block_count").c_str());
             if (bid >= 0) block_count = (int64_t) gguf_get_val_u32(g, bid);
+            const int64_t nid = gguf_find_key(g, (arch + ".nextn_predict_layers").c_str());
+            if (nid >= 0) nextn = (int64_t) gguf_get_val_u32(g, nid);
         }
         for (struct ggml_tensor * t = ggml_get_first_tensor(mctx); t; t = ggml_get_next_tensor(mctx, t)) {
             Shape sh;
@@ -1583,13 +1586,19 @@ bool amp_cal_accepts_cross_precision(
         gguf_free(g);
         ggml_free(mctx);
     }
-    if (!meta.arch.empty() && meta.arch != "unknown" && !arch.empty() && meta.arch != arch) {
-        return fail("architecture differs (cal '" + meta.arch + "', model '" + arch + "')");
-    }
-    if (block_count >= 0 && meta.n_layers != 0 && (int64_t) meta.n_layers != block_count) {
-        return fail("layer count differs (cal " + std::to_string(meta.n_layers) + ", model " + std::to_string(block_count) + ")");
+    // Identity metadata must be present on both sides: a missing field must not skip the comparison.
+    if (meta.arch.empty() || meta.arch == "unknown" || arch.empty()) return fail("architecture missing in the cal or the model; cannot verify the same model");
+    if (meta.arch != arch) return fail("architecture differs (cal '" + meta.arch + "', model '" + arch + "')");
+    if (meta.n_layers == 0 || block_count < 0) return fail("layer count missing in the cal or the model; cannot verify the same model");
+    // the cal records llama_model_n_layer() = block_count - nextn_predict_layers (MTP blocks are not trunk layers)
+    const int64_t trunk_layers = block_count - nextn;
+    if ((int64_t) meta.n_layers != trunk_layers) {
+        return fail("layer count differs (cal " + std::to_string(meta.n_layers) + ", model trunk " + std::to_string(trunk_layers) +
+                    " = block_count " + std::to_string(block_count) + " - nextn " + std::to_string(nextn) + ")");
     }
     auto exact = [](ggml_type t) { return t == GGML_TYPE_F32 || t == GGML_TYPE_F16 || t == GGML_TYPE_BF16; };
+    // precision rank: quantized 1 < 16-bit 2 < F32 3. Only a strictly lower-precision cal against an exact target is a documented change.
+    auto rank = [&](ggml_type t) { return t == GGML_TYPE_F32 ? 3 : (t == GGML_TYPE_F16 || t == GGML_TYPE_BF16) ? 2 : 1; };
     size_t n_diff = 0;
     std::string from_ty, to_ty;
     for (const auto & tr : meta.topology.tensors) {
@@ -1601,6 +1610,10 @@ bool amp_cal_accepts_cross_precision(
         if ((int32_t) it->second.type != tr.ggml_type) {
             if (!exact(it->second.type)) {
                 return fail("tensor '" + tr.name + "' type differs and the model tensor is not exact (BF16/F16/F32); only a lossless-source model may differ in precision");
+            }
+            if (rank((ggml_type) tr.ggml_type) >= rank(it->second.type)) {
+                return fail("tensor '" + tr.name + "' cal type is not lower precision than the model tensor (" +
+                            ggml_type_name((ggml_type) tr.ggml_type) + " vs " + ggml_type_name(it->second.type) + ")");
             }
             if (n_diff == 0) {
                 from_ty = ggml_type_name((ggml_type) tr.ggml_type);
