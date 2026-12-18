@@ -967,7 +967,7 @@ struct llama_moe_cache::impl {
     bool     prior_engaged_logged = false;
     bool     prior_dirty_all  = false;
     int32_t  prior_n_expert   = 0;
-    uint64_t prior_last_ram_evictions = 0;
+    uint64_t prior_last_ram_gen = 0;
     std::vector<ggml_tensor *>         prior_bias;       // [n_model_layers] F32 [n_expert] on device
     std::vector<int32_t>               prior_dev_id;     // [n_model_layers] owning device index (-1 if none)
     std::vector<std::vector<uint16_t>> prior_b2_perm;    // [n_model_layers] B2 perm table (empty if monolithic)
@@ -1114,7 +1114,7 @@ struct llama_moe_cache::impl {
             }
         }
         if (ram_tier != nullptr) {
-            prior_last_ram_evictions = ram_tier->stats().evictions;
+            prior_last_ram_gen = ram_tier->stats().residency_gen;
         }
         prior_dirty_all = false;
     }
@@ -1126,10 +1126,10 @@ struct llama_moe_cache::impl {
             return;
         }
         const bool ram_evicted = prior_ram_bonus > 0.0f && ram_tier != nullptr &&
-                ram_tier->stats().evictions != prior_last_ram_evictions;
+                ram_tier->stats().residency_gen != prior_last_ram_gen;
         prior_dirty_all = prior_dirty_all || ram_evicted;
         if (prior_dirty_all && ram_tier != nullptr) {
-            prior_last_ram_evictions = ram_tier->stats().evictions;
+            prior_last_ram_gen = ram_tier->stats().residency_gen;
         }
         llama_moe_cache_prior_drain(prior_layer_dirty, prior_dirty_all, [&](int32_t mil) {
             if ((size_t) mil < prior_bias.size() && prior_bias[(size_t) mil] != nullptr) {

@@ -405,8 +405,13 @@ int main() {
             batch.emplace_back(host_a + (size_t) e * stride_a, stride_a);
             hints.push_back(e < 4 ? 1 : 0);
         }
+        const uint64_t gen0 = tier.stats().residency_gen;
         auto ptrs = tier.stream_batch(batch, &hints, 4);
         CHECK(ptrs.size() == (size_t) n_exp);
+        // [CACHE-PRIOR] the prefill bypass admitted 4 experts into UNUSED slots with zero evictions: the residency
+        // generation must still move, or the router prior of the next tagged decode would miss the new warm experts
+        CHECK(tier.stats().evictions == 0);
+        CHECK(tier.stats().residency_gen > gen0);
         for (int e = 0; e < n_exp; ++e) {
             CHECK(ptrs[e] != nullptr);
             CHECK(memcmp(ptrs[e], file_a((size_t) e * stride_a), stride_a) == 0);
@@ -424,15 +429,19 @@ int main() {
         // Fill remaining 2 decode slots (experts 4, 5) via ensure_many, then re-run full prefill stream_batch:
         // ZERO evictions must occur and experts 0..5 must ALL stay resident!
         tier.epoch();
+        const uint64_t gen_pre = tier.stats().residency_gen;
         tier.ensure_many({
             { host_a + 4 * stride_a, stride_a },
             { host_a + 5 * stride_a, stride_a },
         });
+        CHECK(tier.stats().residency_gen > gen_pre);
         CHECK(tier.resident(host_a, 4));
         CHECK(tier.resident(host_a, 5));
         const uint64_t ev_before = tier.stats().evictions;
+        const uint64_t gen_before = tier.stats().residency_gen;
         tier.epoch();
         ptrs = tier.stream_batch(batch, &hints, 4);
+        CHECK(tier.stats().residency_gen == gen_before); // nothing admitted or evicted: the generation stays
         for (int e = 0; e < n_exp; ++e) {
             CHECK(ptrs[e] != nullptr);
             CHECK(memcmp(ptrs[e], file_a((size_t) e * stride_a), stride_a) == 0);
