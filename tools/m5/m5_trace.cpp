@@ -30,7 +30,9 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <filesystem>
 #include <fstream>
+#include <random>
 #include <map>
 #include <set>
 #include <string>
@@ -152,15 +154,15 @@ bool expected_routed_layers(const std::string & path, std::set<int> & layers, in
     return true;
 }
 
-// 64-bit FNV-1a of a file (sequence checksum recorded in meta.txt)
+// 64-bit FNV-1a of a file (sequence checksum recorded in the manifest)
 bool file_fnv64(const std::string & path, uint64_t & h) {
     std::ifstream f(path, std::ios::binary);
     if (!f) return false;
-    h = 1469598103934665603ull;
+    h = M5_FNV64_BASIS;
     std::vector<char> buf(1 << 20);
     while (f) {
         f.read(buf.data(), (std::streamsize) buf.size());
-        for (std::streamsize i = 0; i < f.gcount(); ++i) { h ^= (unsigned char) buf[(size_t) i]; h *= 1099511628211ull; }
+        h = m5_fnv64_update(h, buf.data(), (size_t) f.gcount());
     }
     return true;
 }
@@ -224,7 +226,17 @@ int main(int argc, char ** argv) {
     }
 
     const std::string prefix = env_out;
-    std::ofstream seq(prefix + ".seq.tmp", std::ios::binary | std::ios::trunc);
+    // One writer per output prefix (exclusive lock file, removed at exit) and unique temp names, so two traces can never mix temporaries.
+    static std::string g_lock_path;
+    g_lock_path = prefix + ".lock";
+    {
+        FILE * lf = std::fopen(g_lock_path.c_str(), "wx");
+        if (!lf) { fprintf(stderr, "another trace owns the prefix '%s' (lock file %s exists; delete it if that run died)\n", prefix.c_str(), g_lock_path.c_str()); return 1; }
+        std::fclose(lf);
+        std::atexit([] { std::remove(g_lock_path.c_str()); });
+    }
+    const std::string tsfx = ".tmp." + std::to_string(std::random_device{}());
+    std::ofstream seq(prefix + ".seq" + tsfx, std::ios::binary | std::ios::trunc);
     if (!seq) { fprintf(stderr, "cannot write %s.seq (does the directory exist?)\n", prefix.c_str()); return 1; }
     bool header_done = false;
     std::vector<M5GateTally> cnt_all, cnt_dec; // [layer in sorted order] hits + gate mass per expert
@@ -340,16 +352,16 @@ int main(int argc, char ** argv) {
             if (cnt_all[oi].nonfinite || cnt_all[oi].out_of_range) { fprintf(stderr, "ERROR: layer %d: %llu non-finite gate weights, %llu out-of-range expert ids\n", sorted_ids[oi], (unsigned long long) cnt_all[oi].nonfinite, (unsigned long long) cnt_all[oi].out_of_range); ++n_bad; }
             if (!(cnt_all[oi].total_sum() > 0.0)) { fprintf(stderr, "ERROR: layer %d: zero gate mass\n", sorted_ids[oi]); ++n_bad; }
         }
-        if (n_bad) { fprintf(stderr, "trace REFUSED (%d problems); nothing was published, %s.seq.tmp left for inspection\n", n_bad, prefix.c_str()); return 3; }
+        if (n_bad) { fprintf(stderr, "trace REFUSED (%d problems); nothing was published, %s.seq%s left for inspection\n", n_bad, prefix.c_str()); return 3; }
     }
 
     uint64_t seq_fnv = 0;
-    if (!file_fnv64(prefix + ".seq.tmp", seq_fnv)) { fprintf(stderr, "cannot checksum %s.seq.tmp\n", prefix.c_str()); return 3; }
+    if (!file_fnv64(prefix + ".seq" + tsfx, seq_fnv)) { fprintf(stderr, "cannot checksum %s.seq%s\n", prefix.c_str(), tsfx.c_str()); return 3; }
     uint64_t model_bytes = 0;
     { std::ifstream mf(params.model.path, std::ios::binary | std::ios::ate); if (mf) model_bytes = (uint64_t) mf.tellg(); }
     auto write_counts = [&](const std::string & path, const std::vector<M5GateTally> & c, const char * phase, uint64_t n_tok) {
-        std::ofstream o(path + ".tmp", std::ios::trunc);
-        if (!o) { fprintf(stderr, "cannot write %s.tmp\n", path.c_str()); std::exit(3); }
+        std::ofstream o(path + tsfx, std::ios::trunc);
+        if (!o) { fprintf(stderr, "cannot write %s%s\n", path.c_str(), tsfx.c_str()); std::exit(3); }
         o << "# m5trace counts v2 phase " << phase << " tokens " << n_tok << " topk " << tr.n_used << " experts " << n_expert << " layers " << c.size() << "\n";
         o << "# layer\texpert\tcount\tgate_sum\tgate_sq   (gate = final normalised+scaled router weight, original expert ids)\n";
         char b[64];
@@ -359,22 +371,37 @@ int main(int argc, char ** argv) {
             o << b;
         }
         o.flush();
-        if (!o) { fprintf(stderr, "write to %s.tmp failed\n", path.c_str()); std::exit(3); }
+        if (!o) { fprintf(stderr, "write to %s%s failed\n", path.c_str(), tsfx.c_str()); std::exit(3); }
     };
     write_counts(prefix + ".counts_all.tsv", cnt_all, "all", n_prefill + n_decode);
     write_counts(prefix + ".counts_decode.tsv", cnt_dec, "decode", n_decode);
     if (n_decode == 0) fprintf(stderr, "WARNING: no decode tokens were traced (counts_decode.tsv is all zero)\n");
     {
-        std::ofstream meta(prefix + ".meta.txt.tmp", std::ios::trunc);
+        std::ofstream meta(prefix + ".meta.txt" + tsfx, std::ios::trunc);
         meta << "layers " << sorted_ids.size() << "\nexperts " << n_expert << "\nused_per_token " << tr.n_used << "\nprompts " << prompts.size()
              << "\nprefill_tokens " << n_prefill << "\ndecode_tokens " << n_decode << "\ntemp " << temp << "\nseed " << seed
              << "\nmodel_path " << params.model.path << "\nmodel_bytes " << model_bytes << "\nseq_fnv64 " << seq_fnv << "\n";
         meta.flush();
-        if (!meta) { fprintf(stderr, "cannot write %s.meta.txt.tmp\n", prefix.c_str()); return 3; }
+        if (!meta) { fprintf(stderr, "cannot write %s.meta.txt%s\n", prefix.c_str(), tsfx.c_str()); return 3; }
     }
-    for (const char * ext : { ".counts_all.tsv", ".counts_decode.tsv", ".meta.txt", ".seq" }) {
-        const std::string fin = prefix + ext, tmp = fin + ".tmp";
-        if (std::rename(tmp.c_str(), fin.c_str()) != 0) { fprintf(stderr, "cannot publish %s\n", fin.c_str()); return 3; }
+    {   // publish: the manifest is removed first and written LAST, so a failure part-way leaves no manifest rather than new counts next to an old sequence
+        namespace fsx = std::filesystem;
+        std::error_code ec;
+        fsx::remove(prefix + ".manifest", ec);
+        std::string manifest = "m5trace-manifest 1\n";
+        for (const char * ext : { ".counts_all.tsv", ".counts_decode.tsv", ".meta.txt", ".seq" }) {
+            const std::string fin = prefix + ext, tmp = fin + tsfx;
+            uint64_t fh = 0;
+            if (!file_fnv64(tmp, fh)) { fprintf(stderr, "cannot checksum %s\n", tmp.c_str()); return 3; }
+            const auto sz = fsx::file_size(tmp, ec);
+            manifest += std::string(ext).substr(1) + " " + std::to_string((unsigned long long) sz) + " " + std::to_string((unsigned long long) fh) + "\n";
+            fsx::rename(tmp, fin, ec);   // replaces an existing file on POSIX and Windows
+            if (ec) { fprintf(stderr, "cannot publish %s: %s\n", fin.c_str(), ec.message().c_str()); return 3; }
+        }
+        const std::string mtmp = prefix + ".manifest" + tsfx;
+        { std::ofstream mo(mtmp, std::ios::trunc); mo << manifest; mo.flush(); if (!mo) { fprintf(stderr, "cannot write the manifest\n"); return 3; } }
+        fsx::rename(mtmp, prefix + ".manifest", ec);
+        if (ec) { fprintf(stderr, "cannot publish the manifest: %s\n", ec.message().c_str()); return 3; }
     }
     fprintf(stderr, "wrote %s.{seq,counts_all.tsv,counts_decode.tsv,meta.txt}: %zu layers, %llu prefill + %llu decode tokens\n", prefix.c_str(), sorted_ids.size(),
             (unsigned long long) n_prefill, (unsigned long long) n_decode);

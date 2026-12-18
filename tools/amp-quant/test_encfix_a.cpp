@@ -27,6 +27,11 @@
 
 namespace fs = std::filesystem;
 static int g_failures = 0;
+// Unique per run: two jobs sharing a temp directory never touch each other's fixtures.
+static fs::path uniq_dir(const char * tag) {
+    std::random_device rd;
+    return fs::temp_directory_path() / (std::string(tag) + "_" + std::to_string(rd()) + "_" + std::to_string(rd()));
+}
 #define CHECK(cond, msg) do { if (!(cond)) { fprintf(stderr, "FAIL [%s:%d]: %s\n", __FILE__, __LINE__, msg); ++g_failures; } } while (0)
 
 // ---------------------------------------------------------------------------------------------------------------------
@@ -48,7 +53,7 @@ static amp::AmpHessGroupData mk_group(uint32_t gid, const std::string & name, am
 }
 
 static void test_ampcal_v4_gate_mass() {
-    const fs::path dir = fs::temp_directory_path() / "encfix_a_ampcal";
+    const fs::path dir = uniq_dir("encfix_a_ampcal");
     fs::create_directories(dir);
     amp::AmpCalMetadata meta;
     meta.arch = "qwen3moe"; meta.model_file_size = 1; meta.n_tokens_cal = 10; meta.n_layers = 1;
@@ -145,7 +150,7 @@ static void test_routed_coverage_check() {
 }
 
 static void test_enumerate_routed_tensors() {
-    const fs::path dir = fs::temp_directory_path() / "encfix_a_enum";
+    const fs::path dir = uniq_dir("encfix_a_enum");
     fs::create_directories(dir);
     const fs::path path = dir / "tiny.gguf";
     {
@@ -200,7 +205,7 @@ static void test_m5_gate_tally() {
 // Items 6 + 8: raw-count availability flag, slice provenance
 // ---------------------------------------------------------------------------------------------------------------------
 static void test_raw_flag_and_provenance() {
-    const fs::path dir = fs::temp_directory_path() / "encfix_a_raw";
+    const fs::path dir = uniq_dir("encfix_a_raw");
     fs::create_directories(dir);
     amp::AmpCalMetadata meta; meta.arch = "qwen3moe"; meta.model_file_size = 1; meta.n_tokens_cal = 10; meta.n_layers = 1;
     const fs::path p = dir / "r.ampcal", p2 = dir / "r2.ampcal";
@@ -295,7 +300,7 @@ static void test_m5_plan_cli(const std::string & self_exe) {
 #endif
     CHECK(fs::exists(planner), "test-encfix-a needs llama-m5-plan next to it (a green run must mean it ran)");
     if (!fs::exists(planner)) return;
-    const fs::path dir = fs::temp_directory_path() / "encfix_a_plancli";
+    const fs::path dir = uniq_dir("encfix_a_plancli");
     fs::create_directories(dir);
     const int E = 512, L = 2;
     auto write_counts = [&](const fs::path & p, std::vector<double> (*gen)(int, int), const char * header, int skip_expert, bool dup) {
@@ -344,6 +349,20 @@ static void test_m5_plan_cli(const std::string & self_exe) {
     CHECK(run_shell(plan_cmd(c_few, out, "", log)) != 0 && read_all(log).find("INSUFFICIENT") != std::string::npos && !fs::exists(out), "5 positive experts of 512: zero-hit experts straddle the cutoff -> no plan written");
     CHECK(run_shell(plan_cmd(c_few, out, "--allow-low-confidence-ranking", log)) == 0 && fs::exists(out) && read_all(log).find("LOW CONFIDENCE RANKING") != std::string::npos, "...--allow-low-confidence-ranking writes it with a loud line");
     fs::remove(out);
+    {   // 9: impossible routing evidence
+        auto write_hdr = [&](const fs::path & p, const std::string & hdr, double first_count) {
+            std::ofstream o(p);
+            o << hdr << "\n";
+            for (int l = 0; l < L; ++l) for (int e = 0; e < E; ++e) o << l << '\t' << e << '\t' << (e == 0 ? first_count : (e == 1 ? 50.0 : 0.0)) << '\n';
+        };
+        const fs::path c_big = dir / "big.tsv", c_frac = dir / "frac.tsv";
+        write_hdr(c_big, "# m5trace counts v2 phase all tokens 100 topk 2 experts 512 layers 2", 150.0);   // total 200 = 100 x 2, but one expert cannot be picked 150 times in 100 tokens
+        CHECK(run_shell(plan_cmd(c_big, out, "", log)) != 0 && read_all(log).find("at most once per token") != std::string::npos && !fs::exists(out), "an expert with more hits than tokens is impossible and refused");
+        { std::ofstream o(c_frac); o << "# m5trace counts v2 phase all tokens 100 topk 1 experts 512 layers 1\n"; for (int e = 0; e < E; ++e) o << 0 << '\t' << e << '\t' << (e == 0 ? "1.5" : "0") << '\n'; }
+        CHECK(run_shell(plan_cmd(c_frac, out, "", log)) != 0 && !fs::exists(out), "fractional counts are refused");
+        CHECK(run_shell(plan_cmd(c_ok, out, "--tokens 7", log)) != 0 && read_all(log).find("disagrees with the counts header") != std::string::npos, "--tokens contradicting the header is refused");
+        CHECK(run_shell(plan_cmd(c_nohdr, out, "--topk 600 --tokens 1000000", log)) != 0 && read_all(log).find("exceeds") != std::string::npos, "top-k above the expert count is refused");
+    }
     // header-less counts with explicit --topk 1 --tokens N pass
     {
         double tot = 0.0; for (double x : distinct(0, E)) tot += x;
@@ -359,11 +378,14 @@ static void test_m5_plan_cli(const std::string & self_exe) {
 // ---------------------------------------------------------------------------------------------------------------------
 static void test_m5_missing_expert_hessian_cli(const std::string & self_exe) {
     fs::path q_exe = fs::path(self_exe).parent_path() / "llama-amp-quantize";
+#if defined(_WIN32)
+    q_exe += ".exe";
+#endif
     CHECK(fs::exists(q_exe), "item 2 test needs llama-amp-quantize next to the test binary");
     if (!fs::exists(q_exe)) return;
-    const fs::path work = fs::temp_directory_path() / "encfix_a_item2";
+    const fs::path work = uniq_dir("encfix_a_item2");
     fs::remove_all(work); fs::create_directories(work);
-    const int64_t LAT = 256, FF = 512, E = 64;
+    const int64_t LAT = 256, FF = 512, E = 32;
     uint32_t rng = 777u;
     auto rnd = [&]() { rng = rng * 1664525u + 1013904223u; return rng >> 8; };
     const fs::path src = work / "src.gguf";
@@ -399,7 +421,7 @@ static void test_m5_missing_expert_hessian_cli(const std::string & self_exe) {
     {
         amp::AmpM5Plan pl; pl.tier_hot = "mx4"; pl.tier_cold = "aif25";
         amp::AmpM5LayerPlan lp; lp.layer_idx = 0; lp.n_expert = E; lp.is_hot.assign((size_t) E, 0);
-        for (int64_t e = 0; e < E; ++e) lp.is_hot[(size_t) e] = (e < 24);
+        for (int64_t e = 0; e < E; ++e) lp.is_hot[(size_t) e] = (e < 8);
         std::string err;
         CHECK(amp::amp_m5_build_perm(lp.is_hot, lp.perm, &lp.n_hot, &lp.n_cold, &err), "plan perm");
         pl.layers.push_back(std::move(lp));
@@ -424,10 +446,55 @@ static void test_m5_missing_expert_hessian_cli(const std::string & self_exe) {
     const fs::path l1 = work / "l1.log", l2 = work / "l2.log";
     const int rc1 = run_shell(cmd + " -o \"" + (work / "o1.gguf").string() + "\" > \"" + l1.string() + "\" 2>&1");
     CHECK(rc1 != 0 && read_all(l1).find("missing Hessian") != std::string::npos, "planned AIF25 cold experts without a calibration group are refused (no silent unweighted encode)");
-    const int rc2 = run_shell(cmd + " --allow-unweighted --dry-run > \"" + l2.string() + "\" 2>&1");
-    CHECK(rc2 == 0, "--allow-unweighted is the explicit override and passes preflight");
+    const fs::path o2 = work / "o2.gguf";
+    const int rc2 = run_shell(cmd + " --allow-unweighted -o \"" + o2.string() + "\" > \"" + l2.string() + "\" 2>&1");
+    CHECK(rc2 == 0 && fs::exists(o2) && read_all(l2).find("WITHOUT a Hessian") != std::string::npos,
+          "--allow-unweighted is the explicit override: a real encode runs and prints the unweighted-slice warning");
     fs::remove_all(work);
     printf("  [PASS] test_m5_missing_expert_hessian_cli\n");
+}
+
+// ---------------------------------------------------------------------------------------------------------------------
+// Review blockers: expert-id map helpers (1, 3, 7), cache key (2), FNV known answer (12)
+// ---------------------------------------------------------------------------------------------------------------------
+static void test_review_blockers_pure() {
+    std::string err;
+    // 7: a singleton subset of a 64-expert group needs a map; identity needs none
+    CHECK(amp::amp_expert_map_required(1, 64) && amp::amp_expert_map_required(77, 384) && !amp::amp_expert_map_required(64, 64) && !amp::amp_expert_map_required(1, 1),
+          "map required whenever the tensor's expert count differs from the group's, singleton included");
+    CHECK(amp::amp_validate_expert_map({ 7 }, 1, 64, &err), "singleton map to original expert 7 is valid");
+    CHECK(!amp::amp_validate_expert_map({ 64 }, 1, 64, &err) && !amp::amp_validate_expert_map({ 1, 1 }, 2, 8, &err) && !amp::amp_validate_expert_map({ 1 }, 2, 8, &err),
+          "out-of-range, repeated and wrong-length maps are refused");
+    // 3: the reviewer's permuted example: raw counts [100,70,20,10], local order reversed, 50% hot
+    const std::vector<uint64_t> counts = { 100, 70, 20, 10 };
+    const std::vector<int64_t> rev = { 3, 2, 1, 0 };
+    std::vector<double> sc;
+    CHECK(amp::amp_gather_expert_scores(counts, &rev, 4, sc, &err) && sc == std::vector<double>({ 10, 20, 70, 100 }), "scores are read through the map (local expert 0 = original 3)");
+    amp::AmpRankEvidence ev;
+    CHECK(amp::amp_expert_ranking_evidence(sc, 2, ev, &err) && ev.tie_size == 0, "ranking the mapped scores is well defined");
+    std::vector<int64_t> order = { 0, 1, 2, 3 };
+    std::stable_sort(order.begin(), order.end(), [&](int64_t a, int64_t b) { return sc[(size_t) a] > sc[(size_t) b]; });
+    CHECK(order[0] == 3 && order[1] == 2, "hot experts are local 3 and 2 (original 0 and 1), not local 0 and 1");
+    const std::vector<int64_t> sub = { 3, 0 };
+    CHECK(amp::amp_gather_expert_scores(counts, &sub, 2, sc, &err) && sc == std::vector<double>({ 10, 100 }), "a subset with fewer experts than the group is gathered by original id");
+    CHECK(!amp::amp_gather_expert_scores(counts, nullptr, 2, sc, &err) && err.find("needs --expert-id-map") != std::string::npos, "a subset without a map is refused");
+    // 1: maps are part of the shard hashes
+    std::map<int, std::vector<int64_t>> a, b; a[0] = { 0, 1 }; b[0] = { 1, 0 };
+    CHECK(amp::amp_expert_map_canon(a) != amp::amp_expert_map_canon(b) && amp::amp_expert_map_canon(a) == amp::amp_expert_map_canon(a) && amp::amp_expert_map_canon({}).empty(),
+          "canonical map text differs for different maps, is stable, and is empty without a map");
+    // 2: the automatic-calibration cache key covers every guard override
+    std::array<uint8_t, 32> sha{}; sha[0] = 7;
+    amp::AmpCalOptions o0; o0.n_tokens = 1000;
+    const std::string k0 = amp::amp_compute_cal_cache_hex(sha, o0);
+    auto key_with = [&](auto f) { amp::AmpCalOptions o = o0; f(o); return amp::amp_compute_cal_cache_hex(sha, o); };
+    CHECK(!k0.empty() && k0 == amp::amp_compute_cal_cache_hex(sha, o0), "cache key is stable");
+    CHECK(key_with([](amp::AmpCalOptions & o) { o.allow_degraded_cal = true; }) != k0, "--allow-degraded-cal changes the cache key (a degraded cal cannot satisfy a strict rerun)");
+    CHECK(key_with([](amp::AmpCalOptions & o) { o.allow_incomplete_routed_cal = true; }) != k0, "--allow-incomplete-routed-cal changes the cache key");
+    CHECK(key_with([](amp::AmpCalOptions & o) { o.cal_all_outputs = true; }) != k0, "--cal-all-outputs changes the cache key");
+    // 12: FNV-1a known answers
+    CHECK(m5_fnv64_update(M5_FNV64_BASIS, "", 0) == 14695981039346656037ull, "FNV-1a of the empty string is the offset basis");
+    CHECK(m5_fnv64_update(M5_FNV64_BASIS, "a", 1) == 0xaf63dc4c8601ec8cull && m5_fnv64_update(M5_FNV64_BASIS, "foobar", 6) == 0x85944171f73967e8ull, "FNV-1a known answers (a, foobar)");
+    printf("  [PASS] test_review_blockers_pure\n");
 }
 
 // ---------------------------------------------------------------------------------------------------------------------
@@ -435,7 +502,7 @@ static void test_m5_missing_expert_hessian_cli(const std::string & self_exe) {
 // Hessian-side route counts, and the file refuses to be written when a layer range selects nothing.
 // ---------------------------------------------------------------------------------------------------------------------
 static void test_cal_e2e_gate_mass() {
-    const fs::path work = fs::temp_directory_path() / "encfix_a_e2e";
+    const fs::path work = uniq_dir("encfix_a_e2e");
     fs::create_directories(work);
     const int64_t D = 1024, M_q = 2048, M_kv = 128, FF = 1024, E = 4, V = 260;
     const fs::path f_moe = work / "tiny_moe.gguf", f_txt = work / "tiny_cal.txt";
@@ -548,7 +615,7 @@ static void test_cal_e2e_gate_mass() {
         const auto rep = run_big(work / "rep.ampcal", false);
         CHECK(!rep.ok && rep.error_msg.find("repeats") != std::string::npos && !fs::exists(work / "rep.ampcal"), "repeated corpus text is refused and nothing is published");
         const auto rep_ok = run_big(work / "rep_ok.ampcal", true);
-        CHECK(rep_ok.ok && rep_ok.repeated_tokens > 0 && rep_ok.unique_source_tokens > 0, "--allow-degraded-cal accepts it and the summary records the repeats");
+        CHECK(rep_ok.ok && rep_ok.repeated_tokens >= 4000 && rep_ok.unique_source_tokens > 0, "--allow-degraded-cal accepts it and the summary records the repeats");
     }
     const auto bad = run(work / "bad.ampcal", 5, 9);
     CHECK(!bad.ok && bad.error_msg.find("routed") != std::string::npos, "a layer range that selects no routed layer refuses to write");
@@ -563,6 +630,7 @@ int main(int, char ** argv) {
     test_routed_coverage_check();
     test_enumerate_routed_tensors();
     test_m5_gate_tally();
+    test_review_blockers_pure();
     test_raw_flag_and_provenance();
     test_ranking_evidence();
     test_m5_plan_cli(argv[0]);

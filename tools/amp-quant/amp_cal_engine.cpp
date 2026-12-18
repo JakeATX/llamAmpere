@@ -281,6 +281,7 @@ struct CalCallbackContext {
     uint64_t                                       unmatched_weight_ops = 0;
     std::map<int, GateLayerAcc>                    gate_layers;
     std::map<int, RouteIdStash>                    id_stash;
+    std::map<int, int64_t>                         layer_n_expert;
     std::set<int>                                  moe_layers_active;     // layers with at least one accumulating routed group
     uint64_t                                       gate_unmatched = 0;    // weighted multiplies of an active layer with no / mismatching ids
     uint64_t                                       gate_nonfinite = 0;
@@ -306,6 +307,26 @@ static bool cal_eval_callback(struct ggml_tensor * t, bool ask, void * user_data
     }
 
     // PHASE_COLLECT
+    // Router ids are taken where the router produces them ("ffn_moe_topk-<il>"), which is before BOTH weighting orders: the weights are applied after
+    // the expert FFN in most archs but before it in llama4, so stashing at the expert matmul would pair weights with the wrong (or stale) ids.
+    if (std::strncmp(t->name, "ffn_moe_topk-", 13) == 0) {
+        char * tend = nullptr;
+        const long til = std::strtol(t->name + 13, &tend, 10);
+        if (tend == t->name + 13 || (*tend != '\0' && *tend != ' ')) return false;
+        if (!ctx->moe_layers_active.count((int) til)) return false;
+        if (ask) return true;
+        if (t->type != GGML_TYPE_I32 || !t->buffer || t->ne[0] <= 0 || t->ne[1] <= 0 || t->ne[2] != 1 || t->ne[3] != 1) return true;
+        std::lock_guard<std::mutex> lock(ctx->mu);
+        std::vector<char> idb(ggml_nbytes(t));
+        ggml_backend_tensor_get(t, idb.data(), 0, idb.size());
+        RouteIdStash & st = ctx->id_stash[(int) til];   // overwritten by every batch: a stale entry can never survive into the next one
+        st.n_used = t->ne[0]; st.n_tok = t->ne[1]; st.n_expert = ctx->layer_n_expert[(int) til];
+        st.ids.resize((size_t) (st.n_used * st.n_tok));
+        for (int64_t tk = 0; tk < st.n_tok; ++tk)
+            for (int64_t k = 0; k < st.n_used; ++k)
+                std::memcpy(&st.ids[(size_t) (tk * st.n_used + k)], idb.data() + (size_t) tk * t->nb[1] + (size_t) k * t->nb[0], sizeof(int32_t));
+        return true;
+    }
     if (t->op == GGML_OP_MUL && std::strncmp(t->name, "ffn_moe_weighted-", 17) == 0) {
         char * end = nullptr;
         const long il = std::strtol(t->name + 17, &end, 10);
@@ -539,29 +560,6 @@ static bool cal_eval_callback(struct ggml_tensor * t, bool ask, void * user_data
 
         const bool ids_is_host = ggml_backend_buffer_is_host(ids->buffer);
         const bool ids_is_dev  = !ids_is_host;
-
-        {   // keep a host copy of this layer's routed ids for the gate-mass capture at the weighted multiply
-            const int wl = amp_parse_layer_idx(wname);
-            if (wl >= 0 && g.n_experts > 1) {
-                std::vector<char> idb;
-                const char * ib = nullptr;
-                if (ids_is_dev) {
-                    idb.resize(ggml_nbytes(ids));
-                    ggml_backend_tensor_get(ids, idb.data(), 0, idb.size());
-                    ib = idb.data();
-                } else {
-                    ib = reinterpret_cast<const char *>(ids->data);
-                }
-                RouteIdStash & st = ctx->id_stash[wl];
-                st.n_used = n_top_k; st.n_tok = n_tok; st.n_expert = g.n_experts;
-                st.ids.resize((size_t) (n_top_k * n_tok));
-                for (int64_t tk = 0; tk < n_tok; ++tk) {
-                    for (int64_t k = 0; k < n_top_k; ++k) {
-                        std::memcpy(&st.ids[(size_t) (tk * n_top_k + k)], ib + (size_t) tk * ids->nb[1] + (size_t) k * ids->nb[0], sizeof(int32_t));
-                    }
-                }
-            }
-        }
 
         const bool moe_strided_ok = (src1->nb[0] == sizeof(float)) &&
                                     ((src1->nb[1] % sizeof(float)) == 0) &&
@@ -2040,7 +2038,7 @@ std::string amp_compute_cal_cache_hex(
         const std::array<uint8_t, 32> & model_sha,
         const AmpCalOptions & opts) {
     Sha256 s;
-    s.update_str("amp-autocal-v7"); // v7: gate mass + routed coverage guard; older cached calibrations are not reused
+    s.update_str("amp-autocal-v8"); // v8: the guard overrides are part of the key (a degraded cal must not satisfy a strict rerun); v7: gate mass + routed coverage guard; older cached calibrations are not reused
     s.update(model_sha.data(), 32);
     if (!opts.ple_path.empty()) {
         s.update_str("ple:");
@@ -2080,7 +2078,8 @@ std::string amp_compute_cal_cache_hex(
     s.update_pod(opts.n_tokens);
     s.update_pod(opts.chunk_size);
     const uint8_t bflags = (opts.run_probe ? 1u : 0u) | (opts.compact_cal ? 2u : 0u) |
-                           (opts.legacy_mix ? 4u : 0u) | (opts.self_gen ? 8u : 0u);
+                           (opts.legacy_mix ? 4u : 0u) | (opts.self_gen ? 8u : 0u) |
+                           (opts.allow_degraded_cal ? 16u : 0u) | (opts.allow_incomplete_routed_cal ? 32u : 0u) | (opts.cal_all_outputs ? 64u : 0u);
     s.update_pod(bflags);
     const uint32_t pm = (uint32_t) opts.probe_metric;
     s.update_pod(pm);
@@ -2705,6 +2704,7 @@ AmpCalSummary amp_run_calibration(const AmpCalOptions & opts) {
         const auto & g = cb_ctx.groups[gid];
         if (g.kind == AMP_HESS_NONE || g.n_experts <= 1 || tr.layer_idx < 0) continue;
         cb_ctx.moe_layers_active.insert(tr.layer_idx);
+        cb_ctx.layer_n_expert[tr.layer_idx] = g.n_experts;
     }
 
     {
@@ -2740,6 +2740,8 @@ AmpCalSummary amp_run_calibration(const AmpCalOptions & opts) {
 
     // 1A: Short & Medium Multi-Domain Documents (dynamic ub=4096, SJ-KVaRN 4/4 KV, strided output logits)
     std::vector<size_t> short_doc_offs(short_docs.size(), 0u);
+    std::vector<uint64_t> short_doc_fed(short_docs.size(), 0u);   // tokens fed from each short doc so far (item 10: actual reuse, not pool size)
+    uint64_t short_repeated_toks = 0;
     size_t short_doc_idx = 0;
     auto run_short_pass = [&](int64_t stop_total_toks, const char * phase_label) -> bool {
         if ((int64_t) total_toks >= stop_total_toks || short_docs.empty()) return true;
@@ -2848,6 +2850,12 @@ AmpCalSummary amp_run_calibration(const AmpCalOptions & opts) {
                     short_doc_offs[cur_d] = (seq_start_off + (size_t) pos) % doc.size();
                 }
                 total_toks      += (uint64_t) step_n;
+                {   // anything fed beyond one full pass over this document is a repeat
+                    const uint64_t f0 = short_doc_fed[cur_d], f1 = f0 + (uint64_t) step_n;
+                    const uint64_t len = (uint64_t) doc.size();
+                    short_repeated_toks += f1 - std::max<uint64_t>(f0, std::min<uint64_t>(f1, len)) ;
+                    short_doc_fed[cur_d] = f1;
+                }
                 ++chunks_done;
 
                 if (chunks_done == 1 && !opts.allow_incomplete_routed_cal) {
@@ -3034,7 +3042,7 @@ AmpCalSummary amp_run_calibration(const AmpCalOptions & opts) {
 
     if (!reuse_hess) {   // item 10: a reported million tokens must be a million tokens of the evidence that was asked for
         sum.unique_source_tokens = unique_pool_tokens;
-        sum.repeated_tokens      = (total_toks > sum.unique_source_tokens) ? (total_toks - sum.unique_source_tokens) : 0u;
+        sum.repeated_tokens      = short_repeated_toks + sum.deep_repeated_tokens;   // documents shared between the short and deep pools are not double-counted as repeats (documented gap)
         if (opts.self_gen && opts.self_gen_tokens > 0 && (int64_t) sum.self_gen_tokens_generated < opts.self_gen_tokens)
             sum.self_gen_shortfall_tokens = (uint64_t) opts.self_gen_tokens - sum.self_gen_tokens_generated;
         const int64_t deep_wanted = want_deep ? (int64_t) std::llround((double) opts.n_tokens * recipe.frac_deep_100k) : 0LL;

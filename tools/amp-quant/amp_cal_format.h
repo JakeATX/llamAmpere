@@ -2,6 +2,7 @@
 
 #include <array>
 #include <cstdint>
+#include <map>
 #include <string>
 #include <unordered_map>
 #include <vector>
@@ -222,6 +223,16 @@ inline bool amp_is_unaligned_moe_name(const std::string & name) {
            name.find(".down_exps.")   != std::string::npos ||
            name.find(".w2_exps.")     != std::string::npos;
 }
+
+// ---- --expert-id-map helpers (ENCFIX-A item 9) -------------------------------------------------------------------
+// ids[i] = ORIGINAL expert id of local expert i of a subset / permuted routed tensor; n_group = experts of the calibration group.
+bool amp_validate_expert_map(const std::vector<int64_t> & ids, int64_t e_local, int64_t n_group, std::string * err);
+// A routed tensor whose expert count differs from its calibration group's (a singleton subset included) cannot use its local index as the original id.
+inline bool amp_expert_map_required(int64_t e_local, int64_t n_group) { return n_group > 1 && e_local != n_group; }
+// Canonical text of all maps (part of the shard config hashes: a different map never resumes old shards).
+std::string amp_expert_map_canon(const std::map<int, std::vector<int64_t>> & maps);
+// Popularity of each local expert, read through the map (identity when map == nullptr). Fails on an out-of-range id or a size mismatch.
+bool amp_gather_expert_scores(const std::vector<uint64_t> & counts, const std::vector<int64_t> * map, int64_t e_local, std::vector<double> & out, std::string * err);
 
 uint32_t amp_classify_tensor_role(const std::string & name, int64_t ne0, int64_t ne1, int64_t ne2);
 int32_t  amp_parse_layer_idx(const std::string & name);

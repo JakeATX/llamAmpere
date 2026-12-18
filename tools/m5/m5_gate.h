@@ -6,6 +6,7 @@
 
 #include <cmath>
 #include <cstdint>
+#include <cstddef>
 #include <vector>
 
 struct M5GateTally {
@@ -37,3 +38,11 @@ struct M5GateTally {
     }
     double total_sum() const { double t = 0.0; for (double v : sum) t += v; return t; }
 };
+
+// 64-bit FNV-1a (offset basis 14695981039346656037, prime 1099511628211); known answer: fnv64("a") = 0xaf63dc4c8601ec8c.
+inline uint64_t m5_fnv64_update(uint64_t h, const void * data, size_t n) {
+    const unsigned char * p = static_cast<const unsigned char *>(data);
+    for (size_t i = 0; i < n; ++i) { h ^= p[i]; h *= 1099511628211ull; }
+    return h;
+}
+static constexpr uint64_t M5_FNV64_BASIS = 14695981039346656037ull;

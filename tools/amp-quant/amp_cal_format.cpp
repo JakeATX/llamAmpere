@@ -1185,6 +1185,44 @@ bool AmpCalReader::reconstruct_slice_diag(
     return false;
 }
 
+bool amp_validate_expert_map(const std::vector<int64_t> & ids, int64_t e_local, int64_t n_group, std::string * err) {
+    if ((int64_t) ids.size() != e_local) {
+        if (err) *err = "--expert-id-map has " + std::to_string(ids.size()) + " ids for a tensor with " + std::to_string(e_local) + " experts";
+        return false;
+    }
+    std::vector<uint8_t> seen((size_t) std::max<int64_t>(0, n_group), 0u);
+    for (int64_t id : ids) {
+        if (id < 0 || id >= n_group || seen[(size_t) id]) {
+            if (err) *err = "--expert-id-map id " + std::to_string(id) + " is out of range [0, " + std::to_string(n_group) + ") or repeated";
+            return false;
+        }
+        seen[(size_t) id] = 1u;
+    }
+    return true;
+}
+
+std::string amp_expert_map_canon(const std::map<int, std::vector<int64_t>> & maps) {
+    std::string o;
+    for (const auto & kv : maps) {
+        o += std::to_string(kv.first) + ":";
+        for (int64_t v : kv.second) o += std::to_string(v) + ",";
+        o += ";";
+    }
+    return o;
+}
+
+bool amp_gather_expert_scores(const std::vector<uint64_t> & counts, const std::vector<int64_t> * map, int64_t e_local, std::vector<double> & out, std::string * err) {
+    out.assign((size_t) std::max<int64_t>(0, e_local), 0.0);
+    if (!map) {
+        if ((int64_t) counts.size() != e_local) { if (err) *err = "calibration has " + std::to_string(counts.size()) + " experts, the tensor " + std::to_string(e_local) + " (needs --expert-id-map)"; return false; }
+        for (int64_t e = 0; e < e_local; ++e) out[(size_t) e] = (double) counts[(size_t) e];
+        return true;
+    }
+    if (!amp_validate_expert_map(*map, e_local, (int64_t) counts.size(), err)) return false;
+    for (int64_t e = 0; e < e_local; ++e) out[(size_t) e] = (double) counts[(size_t) (*map)[(size_t) e]];
+    return true;
+}
+
 AmpSliceProv AmpCalReader::slice_provenance(const AmpHessGroupData & g, int64_t expert_idx) {
     if (g.kind == AMP_HESS_FULL_TRIU || g.n_experts <= 1) return AMP_PROV_MEASURED;
     const bool valid = (expert_idx >= 0 && expert_idx < g.n_experts);

@@ -173,7 +173,7 @@ int main(int argc, char ** argv) {
             }
             std::istringstream ss(line);
             long long l, e; double c;
-            if (!(ss >> l >> e >> c) || e < 0 || e >= a.n_expert || !std::isfinite(c) || c < 0.0) { fprintf(stderr, "ERROR: bad counts line '%s'\n", line.c_str()); return 2; }
+            if (!(ss >> l >> e >> c) || e < 0 || e >= a.n_expert || !std::isfinite(c) || c < 0.0 || c != std::floor(c)) { fprintf(stderr, "ERROR: bad counts line '%s'\n", line.c_str()); return 2; }
             auto & v = usage[(int) l];
             auto & sn = seen[(int) l];
             if (v.empty()) { v.assign((size_t) a.n_expert, 0.0); sn.assign((size_t) a.n_expert, 0); }
@@ -188,7 +188,13 @@ int main(int argc, char ** argv) {
         }
         if (h_experts && h_experts != a.n_expert) { fprintf(stderr, "ERROR: --counts header says %lld experts, --experts is %lld\n", (long long) h_experts, (long long) a.n_expert); return 2; }
         if (h_layers && h_layers != (int64_t) usage.size()) { fprintf(stderr, "ERROR: --counts header says %lld layers, the file has rows for %zu\n", (long long) h_layers, usage.size()); return 2; }
+        if (a.tokens > 0 && h_tokens > 0 && a.tokens != h_tokens) { fprintf(stderr, "ERROR: --tokens %lld disagrees with the counts header (%lld)\n", (long long) a.tokens, (long long) h_tokens); return 2; }
         const int64_t tk = a.topk > 0 ? a.topk : h_topk, tn = a.tokens > 0 ? a.tokens : h_tokens;
+        if (tk > 0 && tk > a.n_expert) { fprintf(stderr, "ERROR: top-k %lld exceeds the %lld experts per layer\n", (long long) tk, (long long) a.n_expert); return 2; }
+        if (tn > 0) {   // an expert is selected at most once per token
+            for (const auto & kv : usage) for (size_t e = 0; e < kv.second.size(); ++e)
+                if (kv.second[e] > (double) tn) { fprintf(stderr, "ERROR: layer %d expert %zu has %.0f hits but only %lld tokens were routed (an expert is picked at most once per token)\n", kv.first, e, kv.second[e], (long long) tn); return 2; }
+        }
         if (a.topk > 0 && h_topk > 0 && a.topk != h_topk) { fprintf(stderr, "ERROR: --topk %lld disagrees with the counts header (%lld)\n", (long long) a.topk, (long long) h_topk); return 2; }
         if (tk > 0 && tn > 0) { expected_events = (double) tk * (double) tn; events_src = "counts header / flags: tokens " + std::to_string((long long) tn) + " x top-k " + std::to_string((long long) tk); }
     }
@@ -196,6 +202,7 @@ int main(int argc, char ** argv) {
     std::map<int, double> sens;
     if (!a.cal.empty()) {
         if (!cal.open(a.cal, &err)) { fprintf(stderr, "ERROR: --cal: %s\n", err.c_str()); return 2; }
+        if (a.topk > a.n_expert) { fprintf(stderr, "ERROR: --topk %lld exceeds the %lld experts per layer\n", (long long) a.topk, (long long) a.n_expert); return 2; }
         if (a.counts.empty() && a.topk > 0 && cal.meta().n_tokens_cal > 0) {
             expected_events = (double) a.topk * (double) cal.meta().n_tokens_cal;
             events_src = ".ampcal tokens " + std::to_string((unsigned long long) cal.meta().n_tokens_cal) + " x top-k " + std::to_string((long long) a.topk);
