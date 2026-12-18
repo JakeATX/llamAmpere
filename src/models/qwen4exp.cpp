@@ -337,6 +337,15 @@ void llama_model_qwen4exp::load_arch_tensors(llama_model_loader & ml) {
                                                 ple_name.c_str(), ple_w->tensor->ne[1], ple_rows));
             }
             ple_rows = ple_w->tensor->ne[1];
+        } else {
+            // a safetensors directory has no GGUF weight, but its n-gram shards are padded the same way
+            // (summed shard rows exceed the head ranges): follow the source table, or the shape check
+            // refuses the model ("dimension 1 is 160003584, expected 160003086", issue #242)
+            ggml_type ple_type = GGML_TYPE_COUNT;
+            std::array<int64_t, GGML_MAX_DIMS> ple_ne{};
+            if (ml.get_tensor_info(ple_name.c_str(), ple_type, ple_ne) && ple_ne[1] > ple_rows) {
+                ple_rows = ple_ne[1];
+            }
         }
 
         per_layer_tok_embd = create_tensor(tn(LLM_TENSOR_PER_LAYER_TOKEN_EMBD, "weight"),
