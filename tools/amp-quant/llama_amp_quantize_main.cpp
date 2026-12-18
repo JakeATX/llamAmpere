@@ -2469,7 +2469,7 @@ int main(int argc, char ** argv) {
         const uint64_t exp_room     = best_res.external_fixed_bytes + (best_res.budget_bytes - hdr - best_res.fixed_bytes - best_res.min_alloc_bytes);
         const uint64_t cold_all     = (uint64_t) blayers.size() * (uint64_t) b_E * amp::amp_m5_tier_expert_bytes(bc, bs);
         const uint64_t d_bytes      = amp::amp_m5_tier_expert_bytes(bh, bs) - amp::amp_m5_tier_expert_bytes(bc, bs);
-        const int64_t hot_total     = exp_room > cold_all ? (int64_t) ((exp_room - cold_all) / d_bytes) : 0;
+        const int64_t hot_total     = std::min<int64_t>((int64_t) blayers.size() * b_E, exp_room > cold_all ? (int64_t) ((exp_room - cold_all) / d_bytes) : 0); // capped at every expert hot
         const int64_t hot_stepped   = (hot_total / ((int64_t) blayers.size() * b_step)) * ((int64_t) blayers.size() * b_step);
         printf("[llama-amp-quantize] M5 budget: non-expert fixed tensors %.3f GiB | allocatable non-expert tensors at their protection floors %.3f GiB | header %.3f GiB\n",
                (double) nonexp_fixed / GiB, (double) best_res.min_alloc_bytes / GiB, (double) hdr / GiB);

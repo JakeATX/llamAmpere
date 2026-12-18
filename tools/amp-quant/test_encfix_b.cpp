@@ -281,42 +281,42 @@ static void test_cli(const std::string & self, const f::path & work) {
     CHECK(run_shell(common + " --counts " + q(counts_miss) + " --out " + q(work / "p3.m5plan") + redirect(log("p3.log"))) != 0 && has(read_all(log("p3.log")), "does not cover"),
           "counts missing a MoE layer is refused (no mixing with calibration counts)");
     CHECK(run_shell(common + " --counts " + q(counts_dup) + " --out " + q(work / "p4.m5plan") + redirect(log("p4.log"))) != 0 && has(read_all(log("p4.log")), "twice"), "duplicate counts rows are refused, not summed");
-    CHECK(run_shell(P + " --cal " + q(cal_partial) + " --hot mx4 --cold aif25 --expert-bits 4.25 --err-table " + q(scan_ok) + " --out " + q(work / "p5.m5plan") + redirect(log("p5.log"))) != 0 &&
+    CHECK(run_shell(P + " --cal " + q(cal_partial) + " -m " + q(model) + " --hot mx4 --cold aif25 --expert-bits 4.25 --err-table " + q(scan_ok) + " --out " + q(work / "p5.m5plan") + redirect(log("p5.log"))) != 0 &&
           has(read_all(log("p5.log")), "lack a measured probe"), "a layer with a missing down probe is refused");
-    CHECK(run_shell(P + " --cal " + q(cal_noprobe) + " --hot mx4 --cold aif25 --expert-bits 4.25 --err-table " + q(scan_ok) + " --out " + q(work / "p6.m5plan") + redirect(log("p6.log"))) != 0,
+    CHECK(run_shell(P + " --cal " + q(cal_noprobe) + " -m " + q(model) + " --hot mx4 --cold aif25 --expert-bits 4.25 --err-table " + q(scan_ok) + " --out " + q(work / "p6.m5plan") + redirect(log("p6.log"))) != 0,
           "a calibration without any probe is refused (no silent flat sensitivity)");
-    CHECK(run_shell(P + " --cal " + q(cal_noprobe) + " --no-sens --hot mx4 --cold aif25 --expert-bits 4.25 --err-table " + q(scan_ok) + " --out " + q(work / "p7.m5plan") + redirect(log("p7.log"))) == 0 &&
+    CHECK(run_shell(P + " --cal " + q(cal_noprobe) + " -m " + q(model) + " --no-sens --hot mx4 --cold aif25 --expert-bits 4.25 --err-table " + q(scan_ok) + " --out " + q(work / "p7.m5plan") + redirect(log("p7.log"))) == 0 &&
           has(read_all(log("p7.log")), "WARNING: --no-sens"), "--no-sens is the explicit, loud way to plan on flat sensitivity");
     CHECK(run_shell(P + " --cal " + q(cal_other) + " -m " + q(model) + " --hot mx4 --cold aif25 --expert-bits 4.25 --err-table " + q(scan_ok) + " --out " + q(work / "p8.m5plan") + redirect(log("p8.log"))) != 0 &&
           has(read_all(log("p8.log")), "wrong model"), "a calibration of another model is refused against --model");
     // error table: none / wrong model / missing rows
-    CHECK(run_shell(P + " --cal " + q(cal) + " --hot mx4 --cold aif25 --expert-bits 4.25 --out " + q(work / "e1.m5plan") + redirect(log("e1.log"))) != 0 && has(read_all(log("e1.log")), "no --err-table"),
+    CHECK(run_shell(P + " --cal " + q(cal) + " -m " + q(model) + " --hot mx4 --cold aif25 --expert-bits 4.25 --out " + q(work / "e1.m5plan") + redirect(log("e1.log"))) != 0 && has(read_all(log("e1.log")), "no --err-table"),
           "a non-native tier without an error table is refused (no power-law default)");
-    CHECK(run_shell(P + " --cal " + q(cal) + " --hot mx4 --cold aif25 --expert-bits 4.25 --err-synthetic-fallback --out " + q(work / "e2.m5plan") + redirect(log("e2.log"))) == 0, "--err-synthetic-fallback is the explicit override");
+    CHECK(run_shell(P + " --cal " + q(cal) + " -m " + q(model) + " --hot mx4 --cold aif25 --expert-bits 4.25 --err-synthetic-fallback --out " + q(work / "e2.m5plan") + redirect(log("e2.log"))) == 0, "--err-synthetic-fallback is the explicit override");
     {   // drop every row of layer 1 expert 5 (up and down)
         std::ifstream in(scan_ok); std::ofstream o(work / "err_gap.tsv"); std::string line;
         while (std::getline(in, line)) { if (line.rfind("1\t5\t", 0) == 0) continue; o << line << "\n"; }
     }
-    CHECK(run_shell(P + " --cal " + q(cal) + " --hot mx4 --cold aif25 --expert-bits 4.25 --err-table " + q(work / "err_gap.tsv") + " --out " + q(work / "e3.m5plan") + redirect(log("e3.log"))) != 0 &&
+    CHECK(run_shell(P + " --cal " + q(cal) + " -m " + q(model) + " --hot mx4 --cold aif25 --expert-bits 4.25 --err-table " + q(work / "err_gap.tsv") + " --out " + q(work / "e3.m5plan") + redirect(log("e3.log"))) != 0 &&
           has(read_all(log("e3.log")), "incomplete"), "an error table with a missing expert is refused");
     {   // duplicate an up row
         std::ifstream in(scan_ok); std::ofstream o(work / "err_dup.tsv"); std::string line, first;
         while (std::getline(in, line)) { o << line << "\n"; if (first.empty() && line.rfind("0\t0\taif25\t", 0) == 0) { first = line; o << line << "\n"; } }
     }
-    CHECK(run_shell(P + " --cal " + q(cal) + " --hot mx4 --cold aif25 --expert-bits 4.25 --err-table " + q(work / "err_dup.tsv") + " --out " + q(work / "e4.m5plan") + redirect(log("e4.log"))) != 0,
+    CHECK(run_shell(P + " --cal " + q(cal) + " -m " + q(model) + " --hot mx4 --cold aif25 --expert-bits 4.25 --err-table " + q(work / "err_dup.tsv") + " --out " + q(work / "e4.m5plan") + redirect(log("e4.log"))) != 0,
           "an error table with a duplicated up row is refused");
     {   // table from another model
         std::string t = read_all(scan_ok); const size_t p0 = t.find("# model_fingerprint ");
         if (p0 != std::string::npos) t.replace(p0 + 20, 8, "deadbeef");
         std::ofstream o(work / "err_other.tsv", std::ios::binary); o << t;
     }
-    CHECK(run_shell(P + " --cal " + q(cal) + " --hot mx4 --cold aif25 --expert-bits 4.25 --err-table " + q(work / "err_other.tsv") + " --out " + q(work / "e5.m5plan") + redirect(log("e5.log"))) != 0 &&
+    CHECK(run_shell(P + " --cal " + q(cal) + " -m " + q(model) + " --hot mx4 --cold aif25 --expert-bits 4.25 --err-table " + q(work / "err_other.tsv") + " --out " + q(work / "e5.m5plan") + redirect(log("e5.log"))) != 0 &&
           has(read_all(log("e5.log")), "not bound"), "an error table made from another model is refused");
     {   // native mx4 rows in the table are ignored (error stays 0)
         std::ofstream o(work / "err_mx.tsv", std::ios::binary); o << read_all(scan_ok);
         for (int l = 0; l < NL; ++l) for (int e = 0; e < NE; ++e) { o << l << "\t" << e << "\tmx4\t0.9\tup\t-\t-\t-\t-\t-\t-\n"; o << l << "\t" << e << "\tmx4\t0.9\tdown\t-\t-\t-\t-\t-\t-\n"; }
     }
-    CHECK(run_shell(P + " --cal " + q(cal) + " --hot mx4 --cold aif25 --expert-bits 4.25 --err-table " + q(work / "err_mx.tsv") + " --out " + q(work / "e6.m5plan") + redirect(log("e6.log"))) == 0,
+    CHECK(run_shell(P + " --cal " + q(cal) + " -m " + q(model) + " --hot mx4 --cold aif25 --expert-bits 4.25 --err-table " + q(work / "err_mx.tsv") + " --out " + q(work / "e6.m5plan") + redirect(log("e6.log"))) == 0,
           "rows for the native tier do not break the plan (they are ignored)");
 
     // ---- uniform arm: inventory from the model ----
@@ -332,9 +332,9 @@ static void test_cli(const std::string & self, const f::path & work) {
           "budget-only prints the expert bytes left after the protected non-expert tensors");
     CHECK(has(read_all(bud), "expert_bytes_max ") && has(read_all(bud), "hot_total_max "), "budget file written");
     CHECK(run_shell(qc + " --m5-budget-only --target-bytes 20000" + redirect(log("b2.log"))) != 0 && has(read_all(log("b2.log")), "INFEASIBLE"), "an infeasible target fails with the numbers");
-    CHECK(run_shell(P + " --cal " + q(cal) + " --hot mx4 --cold aif25 --budget-file " + q(bud) + " --err-table " + q(scan_ok) + " --out " + q(work / "pb1.m5plan") + redirect(log("pb1.log"))) == 0,
+    CHECK(run_shell(P + " --cal " + q(cal) + " -m " + q(model) + " --hot mx4 --cold aif25 --budget-file " + q(bud) + " --err-table " + q(scan_ok) + " --out " + q(work / "pb1.m5plan") + redirect(log("pb1.log"))) == 0,
           "a plan with no explicit budget uses the budget file");
-    CHECK(run_shell(P + " --cal " + q(cal) + " --hot mx4 --cold aif25 --expert-bytes 999999999 --budget-file " + q(bud) + " --err-table " + q(scan_ok) + " --out " + q(work / "pb2.m5plan") + redirect(log("pb2.log"))) != 0 &&
+    CHECK(run_shell(P + " --cal " + q(cal) + " -m " + q(model) + " --hot mx4 --cold aif25 --expert-bytes 999999999 --budget-file " + q(bud) + " --err-table " + q(scan_ok) + " --out " + q(work / "pb2.m5plan") + redirect(log("pb2.log"))) != 0 &&
           has(read_all(log("pb2.log")), "INFEASIBLE") && has(read_all(log("pb2.log")), "shortfall"), "a request above the budget file fails with the shortfall");
 
     // plan binding at the encoder
@@ -426,7 +426,7 @@ static void test_b2(const std::string & self, const f::path & work) {
     CHECK(run_shell(base + " --no-ait3 --moe-bucket-hot-type aif35_v3 --moe-bucket-cold-type ait2_u2_512" + redirect(work / "r4.log")) != 0 && has(read_all(work / "r4.log"), "--no-ait3"), "B2 refuses formats that --no-ait3 excluded");
     const f::path dump = work / "dump.plan";
     CHECK(run_shell(base + " --moe-bucket-hot-type aif35_v3 --moe-bucket-cold-type ait2_u2_512 --dump-plan " + q(dump) + redirect(work / "r5.log")) == 0 && f::exists(f::path(dump.string() + ".split")) &&
-          has(read_all(f::path(dump.string() + ".split")), "layer 0 n_expert 8 n_hot 2 n_cold 6") && has(read_all(f::path(dump.string() + ".split")), "hot blk.0.ffn_gate_up_exps_hot.weight AIF35_V3"),
+          has(read_all(f::path(dump.string() + ".split")), "layer 0 n_expert 8 n_hot 2 n_cold 6") && has(read_all(f::path(dump.string() + ".split")), "hot blk.0.ffn_gate_up_exps_hot.weight aif35_v3"),
           "--dump-plan also writes the final resolved split manifest (membership and actual types)");
     CHECK(run_shell(Q + " -m " + q(src_noexp) + " --no-cal --allow-unweighted --bpw 4 --quality fast --smoke-tokens 0 --no-fold --cpu-only -t 2 --dry-run --moe-bucket-split 0.25" + redirect(work / "r6.log")) != 0 &&
           has(read_all(work / "r6.log"), "nothing would be split"), "B2 on a model with no routed experts to split fails instead of succeeding empty");

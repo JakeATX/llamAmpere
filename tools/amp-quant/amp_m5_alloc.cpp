@@ -258,6 +258,7 @@ bool amp_m5_plan_verify_bytes(const AmpM5Plan & plan, uint64_t bytes_hot, uint64
     if (bytes_cold == 0 || bytes_hot <= bytes_cold)
         return fail("plan tiers '" + plan.tier_hot + "' / '" + plan.tier_cold + "': the hot tier (" + std::to_string(bytes_hot) +
                     " B per expert) must be larger than the cold tier (" + std::to_string(bytes_cold) + " B per expert); hot and cold look swapped");
+    if (plan.version == 1) return true; // an old plan records no bytes; it is refused as unbound elsewhere unless explicitly allowed
     uint64_t sum = 0;
     for (const auto & lp : plan.layers) sum += (uint64_t) lp.n_hot * bytes_hot + (uint64_t) lp.n_cold * bytes_cold;
     if (plan.bytes != sum)
