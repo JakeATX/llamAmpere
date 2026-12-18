@@ -67,7 +67,7 @@ struct AmpAllocOptions {
     double      expert_kld_weight  = 1000.0; // with always_on_ai8h (and !experts_ai8h): routed-expert sensitivity multiplier so always-on tensors trim AI8H->AI65NL before calibrated experts drop below AI65NL
     bool        always_on_ai8h     = false; // Fixed AI8H (8.25 bpw) for structural/MTP non-FFN linears; calibrated non-FFN linears (attn, ssm_out, output, latent/routed proj) choose AI65NL vs AI8H; bulk FFN (MoE _exps and dense ffn_{gate,up,down}) stays on main ladder.
     bool        experts_ai8h       = false; // Allow AI8H (8.25 bpw) as a top rung on the MoE expert MCKP ladder (uses true sensitivity weight 1.0)
-    bool        quant_unobserved   = false; // Quantize unobserved non-lookup 2D/3D weights (e.g. MTP layer) to AI65NL (FFN/experts) / Q8_0 or AI8H (non-FFN) instead of leaving BF16
+    bool        quant_unobserved   = true;  // Default ON: quantize unobserved non-lookup 2D/3D weights (e.g. MTP layer) to AI65NL (FFN/experts) / Q8_0 or AI8H (non-FFN) instead of wasting BF16 bytes
     bool        protect_agentic    = false; // Umbrella compounding-drift protection: implies keep_routers_f32, keep_indexers_bf16, keep_hc_shexp_q8, and protects recurrent/GDN projections >= 6.5 bpw (at >= 4.0 bpw)
     bool        keep_routers_f32   = false; // Keep MoE routers (ffn_gate_inp) in unquantized source precision (F32/BF16) instead of Q8_0
     bool        keep_indexers_bf16 = false; // Keep sparse/Lightning indexers (index_*/indexer.*) in unquantized source precision (BF16/F16/F32)
@@ -81,11 +81,27 @@ struct AmpAllocOptions {
     uint32_t    n_head_kv          = 0;
     uint32_t    head_dim           = 128;
     uint64_t    kv_cache_bytes_exact = 0;  // >0: exact per-layer hybrid/SWA/MLA KV cache bytes from GGUF metadata
+    bool        moe_bucket_auto      = false; // Joint per-layer 2-bucket search inside MCKP (evaluates unsplit + 2-bucket choices)
+    std::unordered_map<int32_t, std::vector<double>> moe_layer_expert_scores; // Optional per-layer expert energy/routing scores
+};
+
+// [B2] Static 2-bucket fixed-stride hot/cold expert split plan for one MoE layer.
+struct AmpMoeBucketPlan {
+    int32_t               layer_idx   = -1;
+    int64_t               n_expert    = 0;
+    int64_t               n_hot       = 0;
+    int64_t               n_cold      = 0;
+    ggml_type             t_hot       = GGML_TYPE_COUNT;
+    ggml_type             t_cold      = GGML_TYPE_COUNT;
+    std::vector<uint16_t> perm; // bit15=is_cold (0=hot, 1=cold), bits0..14=local slot
+    // Optional per-tensor resolved (t_hot, t_cold) for layers with mismatched K_gate vs K_down divisibility
+    std::unordered_map<std::string, std::pair<ggml_type, ggml_type>> per_tensor_types;
 };
 
 struct AmpAllocResult {
     bool                                        ok = false;
     std::unordered_map<std::string, ggml_type>  target_types;
+    std::unordered_map<int32_t, AmpMoeBucketPlan> auto_bucket_plans; // Populated for layers split by --moe-bucket-auto
     uint64_t                                    fixed_bytes     = 0;
     uint64_t                                    alloc_bytes     = 0;
     uint64_t                                    total_bytes     = 0;
@@ -133,17 +149,6 @@ AmpAllocResult amp_allocate_mixed_precision(
         const std::vector<AmpProbeRecord> * probes_opt,
         const AmpAllocOptions & opts,
         const AmpYaqaReader * yaqa_opt = nullptr);
-
-// [B2] Static 2-bucket fixed-stride hot/cold expert split plan for one MoE layer.
-struct AmpMoeBucketPlan {
-    int32_t               layer_idx   = -1;
-    int64_t               n_expert    = 0;
-    int64_t               n_hot       = 0;
-    int64_t               n_cold      = 0;
-    ggml_type             t_hot       = GGML_TYPE_COUNT;
-    ggml_type             t_cold      = GGML_TYPE_COUNT;
-    std::vector<uint16_t> perm; // bit15=is_cold (0=hot, 1=cold), bits0..14=local slot
-};
 
 // Partition E experts into static fixed-stride hot (top hot_frac by score) and cold buckets,
 // returning a verified bijective u16 perm[E] preserving ascending expert order within each bucket.

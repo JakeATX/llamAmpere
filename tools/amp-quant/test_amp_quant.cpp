@@ -6565,32 +6565,7 @@ static void test_v10_unified_integration_seams(const std::string & self_exe, boo
             ggml_free(bctx);
         }
 
-        // 3A. [P0-I1] B1 --dump-plan -> --plan-file round-trip with 3D AIT*_U2_512 + reject 640-K U2 even under --force-plan
-        const fs::path b1_plan = work / "b1_plan.txt";
-        const fs::path b1_log  = work / "b1_plan.log";
-        const int rc_dump = run_shell("\"" + q_exe.string() + "\" -m \"" + moe_src.string() +
-                                      "\" --bpw 4.3 --no-cal --allow-unweighted --dry-run --dump-plan \"" +
-                                      b1_plan.string() + "\" > \"" + b1_log.string() + "\" 2>&1");
-        const std::string plan_txt = read_all(b1_plan);
-        AMP_CHECK(rc_dump == 0 && plan_txt.find("u2_512") != std::string::npos,
-                  "P0-I1: B1 auto-allocates U2_512 on 3D MoE K=512 and dumps plan");
-
-        const int rc_reload = run_shell("\"" + q_exe.string() + "\" -m \"" + moe_src.string() +
-                                        "\" --bpw 4.3 --no-cal --allow-unweighted --dry-run --plan-file \"" +
-                                        b1_plan.string() + "\" > \"" + b1_log.string() + "\" 2>&1");
-        AMP_CHECK(rc_reload == 0, "P0-I1: --plan-file reloads dumped 3D U2_512 plan cleanly");
-
-        const fs::path bad_u2_plan = work / "bad_u2_640.txt";
-        {
-            std::ofstream ofs(bad_u2_plan);
-            ofs << "blk.0.ffn_down_exps.weight AIT3_U2\n";
-        }
-        const int rc_bad_u2 = run_shell("\"" + q_exe.string() + "\" -m \"" + moe_src.string() +
-                                        "\" --bpw 3.1 --no-cal --allow-unweighted --dry-run --force-plan --plan-file \"" +
-                                        bad_u2_plan.string() + "\" > \"" + b1_log.string() + "\" 2>&1");
-        AMP_CHECK(rc_bad_u2 != 0, "P0-I1: 640-K AIT3_U2 on 3D MoE rejected even with --force-plan");
-
-        // 3B. [P1-13 + P0-I3 + P1-14] Build .ampcal v3 with diverged raw vs Kish counts + B2 encode + --target-bytes guard
+        // Build .ampcal v3 with diverged raw vs Kish counts (shared by 3A B1 plan round-trip and 3B B2 tests)
         const fs::path cal_v3 = work / "b2_raw_vs_kish.ampcal";
         {
             std::array<uint8_t, 32> msha{};
@@ -6630,6 +6605,33 @@ static void test_v10_unified_integration_seams(const std::string & self_exe, boo
                       w.write_hess_group(make_dg(1, tr1.name), &cerr) &&
                       w.finalize(meta, &cerr), "Seam3: write v3 .ampcal with separate raw/Kish counts");
         }
+
+        // 3A. [P0-I1] B1 --dump-plan -> --plan-file round-trip with 3D AIT*_U2_512 + reject 640-K U2 even under --force-plan
+        const fs::path b1_plan = work / "b1_plan.txt";
+        const fs::path b1_log  = work / "b1_plan.log";
+        const int rc_dump = run_shell("\"" + q_exe.string() + "\" -m \"" + moe_src.string() +
+                                      "\" --cal \"" + cal_v3.string() + "\" --bpw 4.05 --dry-run --dump-plan \"" +
+                                      b1_plan.string() + "\" > \"" + b1_log.string() + "\" 2>&1");
+        const std::string plan_txt = read_all(b1_plan);
+        AMP_CHECK(rc_dump == 0 && plan_txt.find("u2_512") != std::string::npos,
+                  "P0-I1: B1 auto-allocates U2_512 on 3D MoE K=512 and dumps plan");
+
+        const int rc_reload = run_shell("\"" + q_exe.string() + "\" -m \"" + moe_src.string() +
+                                        "\" --cal \"" + cal_v3.string() + "\" --bpw 4.05 --dry-run --plan-file \"" +
+                                        b1_plan.string() + "\" > \"" + b1_log.string() + "\" 2>&1");
+        AMP_CHECK(rc_reload == 0, "P0-I1: --plan-file reloads dumped 3D U2_512 plan cleanly");
+
+        const fs::path bad_u2_plan = work / "bad_u2_640.txt";
+        {
+            std::ofstream ofs(bad_u2_plan);
+            ofs << "blk.0.ffn_down_exps.weight AIT3_U2\n";
+        }
+        const int rc_bad_u2 = run_shell("\"" + q_exe.string() + "\" -m \"" + moe_src.string() +
+                                        "\" --cal \"" + cal_v3.string() + "\" --bpw 3.1 --dry-run --force-plan --plan-file \"" +
+                                        bad_u2_plan.string() + "\" > \"" + b1_log.string() + "\" 2>&1");
+        AMP_CHECK(rc_bad_u2 != 0, "P0-I1: 640-K AIT3_U2 on 3D MoE rejected even with --force-plan");
+
+        // 3B. [P1-13 + P0-I3 + P1-14] B2 encode with raw routing counts + AMPB2S03 resume + --target-bytes guard
 
         const fs::path b2_out  = work / "b2_raw_ranked.gguf";
         const fs::path b2_out2 = work / "b2_raw_ranked_resumed.gguf";
@@ -7209,6 +7211,263 @@ static void test_m5_alloc_switch_off_unchanged() {
     printf("  [PASS] test_m5_alloc_switch_off_unchanged\n");
 }
 
+static void test_probe_winsorized_outlier_cap() {
+    // 200 positions: 0..119 easy (0.01..0.05), 120..197 hard 60th-99th pct (0.10..0.25),
+    // 198 = 0.25, 199 = extreme outlier spike (0.5% < 1% of tokens).
+    std::vector<double> vals_clean(200, 0.0), vals_spike(200, 0.0), weights(200, 1.0);
+    std::vector<float>  p_top(200, 0.95f);
+    std::vector<uint8_t> same_top(200, 1u);
+    for (int i = 0; i < 120; ++i) {
+        const double v = 0.01 + 0.04 * ((double) i / 119.0);
+        vals_clean[i] = vals_spike[i] = v;
+        weights[i] = 1.0;
+    }
+    for (int i = 120; i < 199; ++i) {
+        const double v = 0.10 + 0.15 * ((double) (i - 120) / 78.0);
+        vals_clean[i] = vals_spike[i] = v;
+        weights[i] = 2.0; // Higher weight on hard 60th-99th percentile tokens
+    }
+    vals_clean[199] = 0.25;
+    vals_spike[199] = 12.0; // Extreme 5.0+ outlier spike on 0.5% of tokens
+    weights[199]    = 1.0;
+    same_top[199]   = 0u;
+
+    const double raw_clean = amp::amp_weighted_winsorized_mean(vals_clean, weights, 1.0);
+    const double raw_spike = amp::amp_weighted_winsorized_mean(vals_spike, weights, 1.0);
+    const double win_clean = amp::amp_weighted_winsorized_mean(vals_clean, weights, 0.99);
+    const double win_spike = amp::amp_weighted_winsorized_mean(vals_spike, weights, 0.99);
+
+    AMP_CHECK(raw_spike - raw_clean > 0.035, "UpgradeA: single 12.0 spike visibly hijacks untrimmed raw weighted mean");
+    AMP_CHECK(std::fabs(win_spike - win_clean) < 1e-12,
+              "UpgradeA: 99th-pct Winsorized weighted mean is invariant to <1% extreme outlier spike");
+
+    // Verify full sensitivity is preserved on hard 60th-99th percentile tokens
+    std::vector<double> vals_harder = vals_spike;
+    for (int i = 150; i < 195; ++i) vals_harder[i] += 0.05;
+    const double win_harder = amp::amp_weighted_winsorized_mean(vals_harder, weights, 0.99);
+    AMP_CHECK(win_harder > win_spike + 0.015,
+              "UpgradeA: 99th-pct Winsorized weighted mean preserves full weight on hard 60th-99th pct tokens");
+
+    // Verify edge guards: non-finite cap_quantile and non-finite weights
+    const double win_nan_q = amp::amp_weighted_winsorized_mean(vals_spike, weights, std::numeric_limits<double>::quiet_NaN());
+    AMP_CHECK(std::fabs(win_nan_q - win_spike) < 1e-12, "UpgradeA: NaN cap_quantile safely defaults to 0.99");
+    std::vector<double> big_w(2, std::numeric_limits<double>::max());
+    std::vector<double> big_v = { 1.0, 2.0 };
+    AMP_CHECK(amp::amp_weighted_winsorized_mean(big_v, big_w, 0.99) == 0.0,
+              "UpgradeA: non-finite total_w safely returns 0.0");
+
+    // Verify diagnostics record raw mean, median, trim1%, and p90 flip rate
+    const auto diag = amp::amp_compute_kld_diag(vals_spike, p_top, same_top);
+    AMP_CHECK(diag.mean_kld > diag.trim1_kld + 0.04 && diag.median_kld > 0.02 && diag.median_kld < 0.06 &&
+              diag.n_p90 == 200u && diag.n_p90_flips == 1u,
+              "UpgradeA: diagnostics retain raw mean, median, trim1%, and p>=0.90 flips");
+    printf("  [PASS] test_probe_winsorized_outlier_cap (raw=%.4f->%.4f vs win99=%.4f->%.4f, med=%.4f)\n",
+           raw_clean, raw_spike, win_clean, win_spike, diag.median_kld);
+}
+
+static void test_mckp_joint_moe_bucket_auto(const char * argv0) {
+    // 4-layer 3D MoE (E=20, K=512, M=1024 -> 10.5M elems/tensor):
+    //   Layer 0: high sensitivity, FLAT expert scores -> should stay unsplit or high precision
+    //   Layer 1: medium sensitivity, FLAT expert scores -> should stay unsplit
+    //   Layer 2: low sensitivity, HEAVILY SKEWED (top 20% = 4 experts carry 92% routing) -> heavy donor split
+    //   Layer 3: medium-low sensitivity, MODERATELY SKEWED (top 40% = 8 experts carry 85%) -> moderate split
+    std::vector<amp::AmpAllocTensorInfo> tensors;
+    std::vector<amp::AmpProbeRecord> probes;
+    auto add_moe_layer = [&](int32_t l, double sens) {
+        for (const char * suf : { "ffn_gate_exps.weight", "ffn_up_exps.weight", "ffn_down_exps.weight" }) {
+            amp::AmpAllocTensorInfo ti;
+            ti.name       = "blk." + std::to_string(l) + "." + suf;
+            ti.src_type   = GGML_TYPE_BF16;
+            ti.ne[0]      = 512;
+            ti.ne[1]      = 1024;
+            ti.ne[2]      = 20;
+            ti.ne[3]      = 1;
+            ti.layer_idx  = l;
+            ti.role_flags = amp::AMP_ROLE_MOE_EXPERT | amp::AMP_ROLE_FFN;
+            ti.is_linear  = true;
+            ti.is_moe_3d  = true;
+            ti.observed   = true;
+            tensors.push_back(ti);
+
+            amp::AmpProbeRecord pr;
+            pr.tensor_name   = ti.name;
+            pr.probe_rel_mse = 0.015;
+            pr.delta_kld     = sens;
+            pr.layer_idx     = l;
+            pr.is_measured   = 1u;
+            probes.push_back(pr);
+        }
+    };
+    add_moe_layer(2, 0.080); // Layer 2: high sensitivity, FLAT
+    add_moe_layer(3, 0.030); // Layer 3: medium sensitivity, FLAT
+    add_moe_layer(4, 0.008); // Layer 4: low sensitivity, HEAVILY SKEWED
+    add_moe_layer(5, 0.015); // Layer 5: medium-low sensitivity, MODERATELY SKEWED
+
+    // Budget ~3.35 bpw across 4 * 3 * 512 * 1024 * 20 = 125,829,120 params -> ~52.7 MiB + 16 MiB header reserve
+    const uint64_t total_params = 4ULL * 3ULL * 512ULL * 1024ULL * 20ULL;
+    const uint64_t target_bytes = (uint64_t) ((double) total_params * 3.35 / 8.0) + 16ULL * 1024ULL * 1024ULL;
+
+    amp::AmpAllocOptions opts;
+    opts.target_total_bytes = target_bytes;
+    opts.n_layers_total     = 12;
+    opts.protect_early_moe  = false;
+
+    // 1. Baseline unsplit MCKP
+    const auto res_unsplit = amp::amp_allocate_mixed_precision(tensors, nullptr, &probes, opts);
+    AMP_CHECK(res_unsplit.ok && res_unsplit.total_bytes <= res_unsplit.budget_bytes,
+              "UpgradeB: unsplit baseline MCKP succeeds within target_bytes");
+
+    // 2. Joint per-layer 2-bucket MCKP (--moe-bucket-auto)
+    opts.moe_bucket_auto = true;
+    opts.moe_layer_expert_scores[2] = std::vector<double>(20, 100.0); // Flat
+    opts.moe_layer_expert_scores[3] = std::vector<double>(20, 100.0); // Flat
+    {
+        std::vector<double> s4(20, 50.0);
+        for (int e = 0; e < 4; ++e) s4[e] = 2300.0; // Top 20% carry 92% of traffic
+        opts.moe_layer_expert_scores[4] = std::move(s4);
+    }
+    {
+        std::vector<double> s5(20, 80.0);
+        for (int e = 0; e < 8; ++e) s5[e] = 680.0; // Top 40% carry 85% of traffic
+        opts.moe_layer_expert_scores[5] = std::move(s5);
+    }
+
+    const auto res_auto = amp::amp_allocate_mixed_precision(tensors, nullptr, &probes, opts);
+    AMP_CHECK(res_auto.ok, "UpgradeB: --moe-bucket-auto MCKP succeeds");
+    AMP_CHECK(res_auto.total_bytes <= res_auto.budget_bytes,
+              "UpgradeB: --moe-bucket-auto strictly respects --target-bytes");
+    AMP_CHECK(res_auto.est_total_kld < res_unsplit.est_total_kld,
+              "UpgradeB: joint 2-bucket search strictly lowers estimated KLD vs unsplit at equal byte budget");
+    AMP_CHECK(res_auto.auto_bucket_plans.count(4) == 1u,
+              "UpgradeB: heavily skewed low-sensitivity layer 4 is selected for 2-bucket donor split");
+    if (res_auto.auto_bucket_plans.count(4) == 1u) {
+        const auto & bp4 = res_auto.auto_bucket_plans.at(4);
+        AMP_CHECK(bp4.n_hot <= 8 && amp::amp_format_eff_bpw(bp4.t_cold) < amp::amp_format_eff_bpw(bp4.t_hot),
+                  "UpgradeB: layer 4 chooses tight hot donor split (n_hot<=40%, cold<hot)");
+    }
+    // High-sensitivity flat layer 2 should get higher effective bpw than skewed low-sensitivity layer 4
+    auto eff_layer_bpw = [&](int32_t l) -> double {
+        if (res_auto.auto_bucket_plans.count(l)) {
+            const auto & bp = res_auto.auto_bucket_plans.at(l);
+            return ((double) bp.n_hot * amp::amp_format_eff_bpw(bp.t_hot) +
+                    (double) bp.n_cold * amp::amp_format_eff_bpw(bp.t_cold)) / (double) bp.n_expert;
+        }
+        const std::string key = "blk." + std::to_string(l) + ".ffn_gate_exps.weight";
+        auto it = res_auto.target_types.find(key);
+        return (it != res_auto.target_types.end()) ? amp::amp_format_eff_bpw(it->second) : 0.0;
+    };
+    AMP_CHECK(eff_layer_bpw(2) > eff_layer_bpw(4) + 0.15,
+              "UpgradeB: sensitive flat layer 2 receives strictly higher effective precision than skewed donor layer 4");
+
+    // 3. [P0 #1 + P0 #2 + P1 #5] Mismatched K_gate=2048 (%512==0) vs K_down=768 (%512!=0) + unobserved MTP layer
+    {
+        std::vector<amp::AmpAllocTensorInfo> mm_tensors;
+        std::vector<amp::AmpProbeRecord> mm_probes;
+        auto add_mm_layer = [&](int32_t l, double sens, bool observed, uint32_t extra_role) {
+            struct Spec { const char * suf; int64_t K; int64_t M; };
+            const Spec specs[3] = {
+                { "ffn_gate_exps.weight", 2048, 768 },
+                { "ffn_up_exps.weight",   2048, 768 },
+                { "ffn_down_exps.weight",  768, 2048 },
+            };
+            for (const auto & sp : specs) {
+                amp::AmpAllocTensorInfo ti;
+                ti.name       = "blk." + std::to_string(l) + "." + sp.suf;
+                ti.src_type   = GGML_TYPE_BF16;
+                ti.ne[0] = sp.K; ti.ne[1] = sp.M; ti.ne[2] = 20; ti.ne[3] = 1;
+                ti.layer_idx  = l;
+                ti.role_flags = amp::AMP_ROLE_MOE_EXPERT | amp::AMP_ROLE_FFN | extra_role;
+                ti.is_linear  = true;
+                ti.is_moe_3d  = true;
+                ti.observed   = observed;
+                mm_tensors.push_back(ti);
+                if (observed) {
+                    amp::AmpProbeRecord pr;
+                    pr.tensor_name = ti.name; pr.probe_rel_mse = 0.015; pr.delta_kld = sens; pr.layer_idx = l; pr.is_measured = 1u;
+                    mm_probes.push_back(pr);
+                }
+            }
+        };
+        add_mm_layer(2, 0.080, true, 0u);                  // High-sens flat
+        add_mm_layer(3, 0.025, true, 0u);                  // Medium-low-sens heavily skewed (K_gate=2048, K_down=768)
+        add_mm_layer(4, 0.010, false, amp::AMP_ROLE_MTP);  // Unobserved MTP layer -> must NOT be split
+
+        // [Allocator Fix] Verify default quant_unobserved=true (MTP not left in BF16) + hard >=4-bit attention floor even at 2.8 bpw
+        amp::AmpAllocTensorInfo attn_ti;
+        attn_ti.name       = "blk.35.attn_q.weight";
+        attn_ti.src_type   = GGML_TYPE_BF16;
+        attn_ti.ne[0] = 2048; attn_ti.ne[1] = 2048; attn_ti.ne[2] = 1; attn_ti.ne[3] = 1;
+        attn_ti.layer_idx  = 35;
+        attn_ti.role_flags = amp::AMP_ROLE_ATTN;
+        attn_ti.is_linear  = true;
+        attn_ti.is_moe_3d  = false;
+        attn_ti.observed   = true;
+        mm_tensors.push_back(attn_ti);
+        amp::AmpProbeRecord attn_pr;
+        attn_pr.tensor_name = attn_ti.name; attn_pr.probe_rel_mse = 0.015; attn_pr.delta_kld = 0.0001; attn_pr.layer_idx = 35; attn_pr.is_measured = 1u;
+        mm_probes.push_back(attn_pr);
+
+        amp::AmpAllocOptions mm_opts;
+        mm_opts.target_bpw        = 2.80;
+        mm_opts.n_layers_total    = 40;
+        mm_opts.protect_early_moe = false;
+        mm_opts.moe_bucket_auto   = true;
+        // Note: mm_opts.quant_unobserved intentionally left at default (true)!
+        mm_opts.moe_layer_expert_scores[2] = std::vector<double>(20, 100.0);
+        {
+            std::vector<double> s3(20, 40.0);
+            for (int e = 0; e < 4; ++e) s3[e] = 2400.0;
+            mm_opts.moe_layer_expert_scores[3] = std::move(s3);
+        }
+        const auto mm_res = amp::amp_allocate_mixed_precision(mm_tensors, nullptr, &mm_probes, mm_opts);
+        AMP_CHECK(mm_res.ok, "UpgradeB P0#1: mismatched K_gate=2048 / K_down=768 allocation succeeds");
+        AMP_CHECK(mm_res.target_types.count("blk.4.ffn_gate_exps.weight") &&
+                  mm_res.target_types.at("blk.4.ffn_gate_exps.weight") != GGML_TYPE_BF16,
+                  "AllocatorFix: unobserved MTP MoE tensor is quantized by default (not left in BF16)");
+        AMP_CHECK(mm_res.target_types.count("blk.35.attn_q.weight") &&
+                  amp::amp_format_eff_bpw(mm_res.target_types.at("blk.35.attn_q.weight")) >= 4.0,
+                  "AllocatorFix: attention projection enforces hard >=4-bit floor even at 2.8 bpw");
+        AMP_CHECK(mm_res.auto_bucket_plans.count(3) == 1u,
+                  "UpgradeB P0#1: skewed mismatched K_gate=2048/K_down=768 layer retains 2-bucket split candidates");
+        if (mm_res.auto_bucket_plans.count(3) == 1u) {
+            const auto & bp3 = mm_res.auto_bucket_plans.at(3);
+            const auto & ptg = bp3.per_tensor_types.at("blk.3.ffn_gate_exps.weight");
+            const auto & ptd = bp3.per_tensor_types.at("blk.3.ffn_down_exps.weight");
+            AMP_CHECK(amp::amp_is_type_compatible_for_shape(ptg.first, 2048, 768, 20) &&
+                      amp::amp_is_type_compatible_for_shape(ptg.second, 2048, 768, 20) &&
+                      amp::amp_is_type_compatible_for_shape(ptd.first, 768, 2048, 20) &&
+                      amp::amp_is_type_compatible_for_shape(ptd.second, 768, 2048, 20),
+                      "UpgradeB P0#1: per-tensor resolved hot/cold types are shape-compatible for both K=2048 and K=768");
+        }
+        AMP_CHECK(mm_res.auto_bucket_plans.count(4) == 0u,
+                  "UpgradeB P1#5: unobserved MTP MoE layer is left unsplit");
+    }
+
+    // 4. [P0 #3] CLI mutual-exclusion checks (--moe-bucket-auto vs --moe-bucket-split / --plan-file / --moe-bucket-{hot,cold}-type)
+    const fs::path bin_dir = fs::absolute(fs::path(argv0)).parent_path();
+#ifdef _WIN32
+    const fs::path q_exe   = bin_dir / "llama-amp-quantize.exe";
+    const char * null_red  = " >NUL 2>&1";
+#else
+    const fs::path q_exe   = bin_dir / "llama-amp-quantize";
+    const char * null_red  = " >/dev/null 2>&1";
+#endif
+    if (fs::exists(q_exe)) {
+        const std::string base = "\"" + q_exe.string() + "\" -m /nonexistent.gguf --moe-bucket-auto ";
+        AMP_CHECK(std::system((base + "--moe-bucket-split 0.25 --dry-run" + null_red).c_str()) != 0,
+                  "UpgradeB P0#3: CLI rejects --moe-bucket-auto + --moe-bucket-split");
+        AMP_CHECK(std::system((base + "--plan-file /tmp/x.plan --dry-run" + null_red).c_str()) != 0,
+                  "UpgradeB P0#3: CLI rejects --moe-bucket-auto + --plan-file");
+        AMP_CHECK(std::system((base + "--moe-bucket-hot-type aif35_v3 --dry-run" + null_red).c_str()) != 0,
+                  "UpgradeB P0#3: CLI rejects --moe-bucket-auto + --moe-bucket-hot-type");
+        AMP_CHECK(std::system((base + "--moe-bucket-cold-type ait3_u2_512 --dry-run" + null_red).c_str()) != 0,
+                  "UpgradeB P0#3: CLI rejects --moe-bucket-auto + --moe-bucket-cold-type");
+    }
+    printf("  [PASS] test_mckp_joint_moe_bucket_auto (unsplit_kld=%.5f -> auto_kld=%.5f, split_layers=%zu, L2_bpw=%.2f > L4_bpw=%.2f)\n",
+           res_unsplit.est_total_kld, res_auto.est_total_kld, res_auto.auto_bucket_plans.size(),
+           eff_layer_bpw(2), eff_layer_bpw(4));
+}
+
 int main(int argc, char ** argv) {
     bool cpu_only = false;
     for (int i = 1; i < argc; ++i) {
@@ -7246,6 +7505,8 @@ int main(int argc, char ** argv) {
     test_m5_tiers_repack_and_alloc();
     test_m5_alloc_switch_off_unchanged();
     test_m5_encode_cli(argv[0], cpu_only);
+    test_probe_winsorized_outlier_cap();
+    test_mckp_joint_moe_bucket_auto(argv[0]);
 
     if (g_failures == 0) {
         printf("=== ALL TESTS PASSED ===\n");

@@ -36,6 +36,7 @@ static void print_usage(const char * prog) {
            "  -t, --threads <N>          CPU threads (default: auto)\n"
            "  --probe / --no-probe       Run fast forward-only sensitivity probe (default: ON)\n"
            "  --probe-metric <m>         Probe objective: kld (default), ear50, ear100, sampler-ear, kl-p999\n"
+           "  --probe-raw-mean           Use untrimmed raw weighted mean in Pass-2 probe (default: 99th-pct Winsorized)\n"
            "  --sampler-top-k <N>        Runtime sampler top-k for sampler-ear probe (default: 20)\n"
            "  --sampler-temp <float>     Runtime sampler temperature (default: 1.0)\n"
            "  --sampler-top-p <float>    Runtime sampler top-p (default: 0.95)\n"
@@ -147,6 +148,8 @@ int main(int argc, char ** argv) {
             opts.run_probe = true;
         } else if (a == "--no-probe") {
             opts.run_probe = false;
+        } else if (a == "--probe-raw-mean") {
+            opts.probe_raw_mean = true;
         } else if (a == "--probe-metric" && i + 1 < argc) {
             const std::string pm = argv[++i];
             if (pm == "kld") opts.probe_metric = amp::AMP_PROBE_KLD;
