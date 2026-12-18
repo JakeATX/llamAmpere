@@ -441,14 +441,14 @@ ggml_tensor * llm_build_nemochonk_base::build_dsa(
         if (out != nullptr) {
             static std::atomic<int> n_eng{-1};
             if (llama_log_once(n_eng)) {
-                LLAMA_LOG_INFO("%s: [M5-WIRE-ATTN] ENGAGED LLAMA_M5_SMQA=1: sparse MQA reads the top-%lld rows of the SJ-KVaRN cache (layer %d, K %s, %lld tokens, cache rows %lld; logged once)\n",
+                LLAMA_LOG_WARN("%s: [M5-WIRE-ATTN] ENGAGED LLAMA_M5_SMQA=1: sparse MQA reads the top-%lld rows of the SJ-KVaRN cache (layer %d, K %s, %lld tokens, cache rows %lld; logged once)\n",
                         __func__, (long long) n_top_k, il, ggml_type_name(K->type), (long long) n_tokens, (long long) K->ne[2]);
             }
             return finish_dsa_out(inp, out, V, il);
         }
         static std::atomic<int> n_fb{-1};
         if (llama_log_once(n_fb)) {
-            LLAMA_LOG_INFO("%s: [M5-WIRE-ATTN] NOT ENGAGED, plain masked attention: %s (layer %d, first occurrence, logged once)\n",
+            LLAMA_LOG_WARN("%s: [M5-WIRE-ATTN] NOT ENGAGED, plain masked attention: %s (layer %d, first occurrence, logged once)\n",
                     __func__, why ? why : "unsupported shape", il);
         }
     }
@@ -570,7 +570,7 @@ ggml_tensor * llm_build_nemochonk_base::build_gdp(llm_graph_input_rs * inp, ggml
         {
             static std::atomic<int> n_eng{-1};
             if (llama_log_once(n_eng)) {
-                LLAMA_LOG_INFO("%s: [M5-WIRE-ATTN] ENGAGED LLAMA_M5_GDP_FUSED=1: ggml_gdp_net linear attention (layer %d, %lld tokens, %lld seqs, n_snap %lld; logged once)\n",
+                LLAMA_LOG_WARN("%s: [M5-WIRE-ATTN] ENGAGED LLAMA_M5_GDP_FUSED=1: ggml_gdp_net linear attention (layer %d, %lld tokens, %lld seqs, n_snap %lld; logged once)\n",
                         __func__, il, (long long) n_tokens, (long long) s, (long long) n_written);
             }
         }
