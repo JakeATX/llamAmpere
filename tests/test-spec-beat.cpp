@@ -1579,6 +1579,12 @@ int main(int argc, char ** argv) {
     test_model_mtp_default();
     test_arch_file_drafter();
     test_frnn_drafter_identity();
+    // T20-FIXES round 5: per-row owners (multi-sequence injection) forbid the direct device lookup and the discard shortcut
+    assert(common_frnn_dev_direct_ok(true, 4, 0));
+    assert(!common_frnn_dev_direct_ok(true, 4, 4));   // two sequences injected at the same positions: flush by sequence
+    assert(!common_frnn_dev_direct_ok(false, 4, 0));
+    assert(!common_frnn_dev_direct_ok(true, 0, 0));
+    puts("frnn direct device shortcut refused for multi-sequence pending rows: PASS");
     test_qwen4_dflash2_default();
     test_qwen4_kvgpu_auto_size();
     test_qwen35_arch_defaults_scope();
