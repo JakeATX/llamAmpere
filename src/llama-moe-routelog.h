@@ -11,6 +11,10 @@
 // Warmup: common_init_from_params wraps its warmup decodes in llama_moe_routelog_suppress(ctx, true/false): a counter owned by
 // THAT context and reached by the custom op through its userdata, so another context's real traffic is never dropped.
 // Nothing is ever cleared. Run with --no-warmup anyway.
+// Model identity: every llama_model gets a unique id (llama_moe_routelog_next_uid); the logger binds to the id of the first
+// unsuppressed routed batch and REFUSES batches from any other model (counted in "rejected", never added to the statistics);
+// the final line is then FAILED. A failed or aborted graph execution of an unsuppressed decode also makes the final line FAILED
+// (the callback commits per node, so the counts of a failed decode cannot be trusted).
 //
 // The temp file keeps mkstemp's private mode (0600) and is renamed over the destination.
 // File (JSON, written on exit and every LLAMA_MOE_ROUTE_LOG_EVERY calls, default 4000; tmp file name carries the pid, the
@@ -45,11 +49,17 @@
 #  include <unistd.h>
 #endif
 
+static inline uint64_t llama_moe_routelog_next_uid() {
+    static std::atomic<uint64_t> n{0};
+    return ++n;
+}
+
 // llama.cpp-side state of ONE context: the suppression counter (warmup decodes of THIS context) and the stable per-(layer,
 // expert count) node records that the custom op receives as userdata. Owned by llama_context (outlives its graphs).
 struct llama_moe_routelog_ctx {
     struct node { llama_moe_routelog_ctx * owner; int il; int64_t n_expert; };
     std::atomic<int> suppressed{0};
+    uint64_t         model_uid = 0;     // identity of the model this context runs (llama_model::routelog_uid)
     std::mutex       mtx;
     std::map<std::pair<int, int64_t>, std::unique_ptr<node>> nodes;
     node * get(int il, int64_t n_expert) {
@@ -77,13 +87,16 @@ struct llama_moe_routelog {
     uint64_t              calls = 0;
     uint64_t              every = 4000;
     bool                  announced = false;
+    uint64_t              bound_uid = 0;     // model identity of the first accepted batch (0 = not bound yet)
+    uint64_t              rejected  = 0;     // batches refused because they came from another model
+    uint64_t              failures  = 0;     // failed / aborted graph executions of unsuppressed decodes
 
     static llama_moe_routelog & get() {
         static llama_moe_routelog inst = [] { llama_moe_routelog r; r.init_from_env(); return r; }();
         return inst;
     }
     llama_moe_routelog() = default;
-    llama_moe_routelog(llama_moe_routelog && o) noexcept : layers(std::move(o.layers)), path(std::move(o.path)), calls(o.calls), every(o.every) {}
+    llama_moe_routelog(llama_moe_routelog && o) noexcept : layers(std::move(o.layers)), path(std::move(o.path)), calls(o.calls), every(o.every), bound_uid(o.bound_uid), rejected(o.rejected), failures(o.failures) {}
     ~llama_moe_routelog() { finish(); }
 
     bool enabled() const { return !path.empty(); }
@@ -100,12 +113,29 @@ struct llama_moe_routelog {
         std::lock_guard<std::mutex> lk(mtx);
         layers.clear();
         calls = 0;
+        bound_uid = rejected = failures = 0;
+    }
+
+    // a graph execution of an unsuppressed decode failed or was aborted: this session can no longer report success
+    void note_failure() {
+        std::lock_guard<std::mutex> lk(mtx);
+        if (path.empty()) return;
+        failures++;
     }
 
     // sel: i32 ids [n_used, n_tok] with strides (bytes); w: f32 weights [1, n_used, n_tok]. ids < 0 or >= n_expert skipped.
-    void add(int il, int64_t n_expert, int64_t n_used, int64_t n_tok,
+    void add(uint64_t model_uid, int il, int64_t n_expert, int64_t n_used, int64_t n_tok,
              const char * sel, size_t sel_nb0, size_t sel_nb1, const char * w, size_t w_nb1, size_t w_nb2) {
         std::lock_guard<std::mutex> lk(mtx);
+        if (bound_uid == 0) {
+            bound_uid = model_uid;
+        } else if (bound_uid != model_uid) {
+            if (rejected++ == 0) {
+                fprintf(stderr, "[moe-routelog] REFUSED: batch from model #%llu but the log is bound to model #%llu: one model per log\n",
+                        (unsigned long long) model_uid, (unsigned long long) bound_uid);
+            }
+            return;   // never contaminate the statistics of the bound model
+        }
         layer & L = layers[il];
         if (L.n_expert == 0) {
             L.n_expert = n_expert;
@@ -142,25 +172,36 @@ struct llama_moe_routelog {
         return dump_locked();
     }
 
-    // final dump; ENGAGED only after a successful write + replace, else a distinct FAILED line (once)
-    void finish() {
+    // final dump; ENGAGED only after a successful write + replace of a clean session, else a distinct FAILED line (once).
+    // Returns the diagnostic line (also printed to stderr); empty when there was nothing to report.
+    std::string finish() {
         std::lock_guard<std::mutex> lk(mtx);
-        if (path.empty() || layers.empty()) return;
-        const bool ok = dump_locked();
+        if (path.empty() || (layers.empty() && rejected == 0 && failures == 0)) return "";
+        const bool ok = layers.empty() ? true : dump_locked();
         uint64_t tmin = ~0ull, tmax = 0, h = 0, nf = 0;
         for (const auto & kv : layers) {
             tmin = std::min(tmin, kv.second.tokens); tmax = std::max(tmax, kv.second.tokens); nf += kv.second.nonfinite;
             for (auto x : kv.second.hits) h += x;
         }
-        if (ok && h == 0) {
-            fprintf(stderr, "[moe-routelog] FAILED: no valid routes recorded (layers=%zu nonfinite=%llu) -> %s\n", layers.size(), (unsigned long long) nf, path.c_str());
+        char b[512];
+        if (failures > 0) {
+            snprintf(b, sizeof b, "[moe-routelog] FAILED: %llu graph execution(s) failed or aborted, counts untrusted (layers=%zu hits=%llu) -> %s",
+                     (unsigned long long) failures, layers.size(), (unsigned long long) h, path.c_str());
+        } else if (rejected > 0) {
+            snprintf(b, sizeof b, "[moe-routelog] FAILED: %llu batch(es) from a second model refused (layers=%zu hits=%llu) -> %s",
+                     (unsigned long long) rejected, layers.size(), (unsigned long long) h, path.c_str());
+        } else if (ok && h == 0) {
+            snprintf(b, sizeof b, "[moe-routelog] FAILED: no valid routes recorded (layers=%zu nonfinite=%llu) -> %s", layers.size(), (unsigned long long) nf, path.c_str());
         } else if (ok) {
-            fprintf(stderr, "[moe-routelog] ENGAGED layers=%zu tokens/layer min=%llu max=%llu hits=%llu nonfinite=%llu -> %s\n", layers.size(),
-                    (unsigned long long) tmin, (unsigned long long) tmax, (unsigned long long) h, (unsigned long long) nf, path.c_str());
+            snprintf(b, sizeof b, "[moe-routelog] ENGAGED layers=%zu tokens/layer min=%llu max=%llu hits=%llu nonfinite=%llu -> %s", layers.size(),
+                     (unsigned long long) tmin, (unsigned long long) tmax, (unsigned long long) h, (unsigned long long) nf, path.c_str());
         } else {
-            fprintf(stderr, "[moe-routelog] FAILED to write %s (layers=%zu hits=%llu)\n", path.c_str(), layers.size(), (unsigned long long) h);
+            snprintf(b, sizeof b, "[moe-routelog] FAILED to write %s (layers=%zu hits=%llu)", path.c_str(), layers.size(), (unsigned long long) h);
         }
+        fprintf(stderr, "%s\n", b);
         layers.clear();   // a second finish() (static destructor after an explicit one) prints nothing
+        rejected = failures = 0;
+        return b;
     }
 
     // locale-independent number text
@@ -178,7 +219,7 @@ struct llama_moe_routelog {
             int fd = -1;
             if (_sopen_s(&fd, tmp.c_str(), _O_CREAT | _O_EXCL | _O_WRONLY | _O_BINARY, _SH_DENYRW, _S_IREAD | _S_IWRITE) != 0) continue;   // exclusive create
             FILE * f = _fdopen(fd, "wb");
-            if (!f) _close(fd);
+            if (!f) { _close(fd); remove(tmp.c_str()); }
             return f;
         }
         return nullptr;
@@ -188,7 +229,9 @@ struct llama_moe_routelog {
         const int fd = mkstemp(b.data());          // O_CREAT|O_EXCL, mode 0600
         if (fd < 0) return nullptr;
         tmp = b.data();
-        return fdopen(fd, "w");
+        FILE * f = fdopen(fd, "w");
+        if (!f) { close(fd); unlink(tmp.c_str()); }
+        return f;
 #endif
     }
 
@@ -239,7 +282,7 @@ static inline void llama_moe_routelog_op(ggml_tensor * dst, const ggml_tensor * 
         for (int64_t k = 0; k < n_used; ++k)
             memcpy((char *) dst->data + k * dst->nb[1] + t * dst->nb[2], (const char *) a->data + k * a->nb[1] + t * a->nb[2], 4);
     if (nd->owner->suppressed.load() > 0) return;   // this context is warming up
-    llama_moe_routelog::get().add(nd->il, nd->n_expert, n_used, n_tok, (const char *) b->data, b->nb[0], b->nb[1],
+    llama_moe_routelog::get().add(nd->owner->model_uid, nd->il, nd->n_expert, n_used, n_tok, (const char *) b->data, b->nb[0], b->nb[1],
                                   (const char *) a->data, a->nb[1], a->nb[2]);
 }
 
@@ -258,4 +301,9 @@ static inline ggml_tensor * llama_moe_routelog_hook(ggml_context * ctx0, ggml_te
     ggml_tensor * out = ggml_map_custom2(ctx0, weights, selected_experts, llama_moe_routelog_op, 1, rc->get(il, n_expert));
     ggml_format_name(out, "moe_routelog-%d", il);
     return out;
+}
+
+// Called by llama_context when a graph execution fails or aborts: only an unsuppressed decode of a logging run invalidates it.
+static inline void llama_moe_routelog_graph_failed(llama_moe_routelog_ctx & rc, llama_moe_routelog & lg = llama_moe_routelog::get()) {
+    if (lg.enabled() && rc.suppressed.load() == 0) lg.note_failure();
 }

@@ -1,4 +1,5 @@
 #include "llama-model.h"
+#include "llama-moe-routelog.h"
 #include "llama-ink-headloan.h"
 #include "llama-ink-host.h"
 #include "llama-ink-stream.h"
@@ -2546,6 +2547,7 @@ static void llama_head2_release(const ggml_tensor * output);
 static void llama_hotcold_head_release(const ggml_tensor * output);
 
 llama_model::llama_model(const llama_model_params & params) : params(params), pimpl(std::make_shared<impl>()) {
+    routelog_uid = llama_moe_routelog_next_uid();
     if (params.tensor_borrow_from) {
         pimpl->tensor_donor = params.tensor_borrow_from->pimpl;
     }

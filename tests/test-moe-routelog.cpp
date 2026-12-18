@@ -37,6 +37,80 @@ static std::vector<double> parse_arr(const std::string & txt, int il, const char
     return v;
 }
 
+static std::string slurp(const std::string & p) { std::ifstream f(p); std::stringstream ss; ss << f.rdbuf(); return ss.str(); }
+
+static int update6_tests() {
+    int32_t id1[1] = { 1 }; float w1[1] = { 0.5f };
+    const char * jp = "test-moe-routelog-u6.json";
+    // BLOCKING 1: a second model must not contaminate the statistics (fails before the fix: both were accepted)
+    {
+        remove(jp);
+        llama_moe_routelog lg; lg.path = jp;
+        lg.add(1, 0, 8, 1, 1, (const char *) id1, 4, 4, (const char *) w1, 4, 4);   // model 1
+        lg.add(2, 0, 8, 1, 1, (const char *) id1, 4, 4, (const char *) w1, 4, 4);   // model 2: refused
+        lg.add(2, 1, 8, 1, 1, (const char *) id1, 4, 4, (const char *) w1, 4, 4);   // model 2 other layer: refused
+        CHECK(lg.layers.size() == 1 && lg.layers.at(0).tokens == 1 && lg.layers.at(0).hits[1] == 1, "second model adds nothing");
+        CHECK(lg.rejected == 2, "refused batches counted");
+        const std::string l = lg.finish();
+        CHECK(l.find("FAILED") != std::string::npos && l.find("ENGAGED") == std::string::npos, "two models: FAILED, never ENGAGED");
+        remove(jp);
+    }
+    // two contexts of the SAME model still log together; the model uid is unique per model
+    {
+        const uint64_t a = llama_moe_routelog_next_uid(), b = llama_moe_routelog_next_uid();
+        CHECK(a != 0 && a != b, "unique model ids");
+        llama_moe_routelog lg; lg.path = jp;
+        lg.add(a, 0, 8, 1, 1, (const char *) id1, 4, 4, (const char *) w1, 4, 4);
+        lg.add(a, 0, 8, 1, 1, (const char *) id1, 4, 4, (const char *) w1, 4, 4);
+        CHECK(lg.layers.at(0).tokens == 2 && lg.rejected == 0, "same model accepted");
+        CHECK(lg.finish().find("ENGAGED") != std::string::npos, "single model: ENGAGED");
+        remove(jp);
+    }
+    // BLOCKING 2: failed graph execution => FAILED, not ENGAGED (fails before the fix: no failure state existed)
+    {
+        llama_moe_routelog lg; lg.path = jp;
+        llama_moe_routelog_ctx rc; rc.model_uid = 1;
+        lg.add(1, 0, 8, 1, 1, (const char *) id1, 4, 4, (const char *) w1, 4, 4);
+        rc.suppress(true); llama_moe_routelog_graph_failed(rc, lg); rc.suppress(false);   // warmup failure: ignored here
+        CHECK(lg.failures == 0, "suppressed (warmup) failure is not a session failure");
+        llama_moe_routelog_graph_failed(rc, lg);
+        CHECK(lg.failures == 1, "failed decode recorded");
+        const std::string l = lg.finish();
+        CHECK(l.find("FAILED") != std::string::npos && l.find("ENGAGED") == std::string::npos, "failed decode: FAILED, never ENGAGED");
+        remove(jp);
+        llama_moe_routelog off; llama_moe_routelog_graph_failed(rc, off); CHECK(off.failures == 0, "logging off: nothing recorded");
+    }
+    // finish() contract: success, empty, invalid-only, failed export, repeated finalization
+    {
+        llama_moe_routelog lg; lg.path = jp;
+        CHECK(lg.finish().empty(), "nothing recorded: no line");
+        int32_t bad[1] = { -1 };
+        lg.add(1, 0, 8, 1, 1, (const char *) bad, 4, 4, (const char *) w1, 4, 4);
+        CHECK(lg.finish().find("FAILED: no valid routes") != std::string::npos, "invalid-only: FAILED no valid routes");
+        remove(jp);
+        lg.add(1, 0, 8, 1, 1, (const char *) id1, 4, 4, (const char *) w1, 4, 4);
+        const std::string l = lg.finish();
+        CHECK(l.find("ENGAGED layers=1 ") != std::string::npos && l.find("hits=1 ") != std::string::npos, "success line");
+        CHECK(slurp(jp).find("\"hits\":[0,1,0") != std::string::npos, "success: file written");
+        CHECK(lg.finish().empty(), "repeated finalization prints nothing");
+        remove(jp);
+        llama_moe_routelog lb; lb.path = "/nonexistent-dir-xyz/r.json";
+        lb.add(1, 0, 8, 1, 1, (const char *) id1, 4, 4, (const char *) w1, 4, 4);
+        CHECK(lb.finish().find("FAILED to write") != std::string::npos, "failed export: FAILED to write");
+    }
+    // switch OFF adds no node even for an eligible call
+    {
+        ggml_init_params ip = { 1u << 20, nullptr, false };
+        ggml_context * c = ggml_init(ip);
+        ggml_tensor * ids = ggml_new_tensor_2d(c, GGML_TYPE_I32, 2, 2);
+        ggml_tensor * w = ggml_new_tensor_3d(c, GGML_TYPE_F32, 1, 2, 2);
+        llama_moe_routelog_ctx rc; llama_moe_routelog off;
+        CHECK(llama_moe_routelog_hook(c, w, ids, 1, 8, true, &rc, off) == w, "OFF: same tensor, no graph node");
+        ggml_free(c);
+    }
+    return 0;
+}
+
 int main() {
     const int64_t E = 8, K = 3, T = 5;
     const char * path = "test-moe-routelog.json";
@@ -59,7 +133,8 @@ int main() {
         id_ref[t * K + k] = id; w_ref[t * K + k] = wv;
     }
 
-    llama_moe_routelog_ctx rcA, rcB;   // two contexts
+    llama_moe_routelog_ctx rcA, rcB;   // two contexts of ONE model
+    rcA.model_uid = rcB.model_uid = 1;
     int extra_reps = 0;
     // production hook: off for non-primary / non-deepseek41 calls and when the logger is off, on otherwise
     llama_moe_routelog off;   // empty path = disabled
@@ -123,7 +198,7 @@ int main() {
     {
         llama_moe_routelog lg; lg.path = "unused";
         int32_t id1[2] = { 1, 2 }; float w1[2] = { NAN, 0.25f };
-        lg.add(3, 8, 2, 1, (const char *) id1, 4, 8, (const char *) w1, 4, 8);
+        lg.add(1, 3, 8, 2, 1, (const char *) id1, 4, 8, (const char *) w1, 4, 8);
         CHECK(lg.layers.at(3).nonfinite == 1 && lg.layers.at(3).hits[1] == 0 && lg.layers.at(3).hits[2] == 1, "nonfinite weight skipped and counted");
         CHECK(llama_moe_routelog::num(0.25) == "0.25", "locale-independent number text");
         lg.path.clear();
@@ -132,7 +207,7 @@ int main() {
     {
         llama_moe_routelog lg; lg.path = "/nonexistent-dir-xyz/routelog.json";
         int32_t id1[1] = { 1 }; float w1[1] = { 0.5f };
-        lg.add(0, 8, 1, 1, (const char *) id1, 4, 4, (const char *) w1, 4, 4);
+        lg.add(1, 0, 8, 1, 1, (const char *) id1, 4, 4, (const char *) w1, 4, 4);
         CHECK(!lg.dump(), "dump into a missing directory reports failure");
         lg.path.clear();
     }
@@ -142,7 +217,19 @@ int main() {
     CHECK(gs.str().find("llama_moe_routelog_hook(ctx0, weights, selected_experts, il, n_expert,") != std::string::npos &&
           gs.str().find("llama_moe_routelog_primary_call(arch == LLM_ARCH_DEEPSEEK41, selected_experts_in == nullptr, moe_defer_reduce, moe_weights_override == nullptr)") != std::string::npos,
           "llama-graph.cpp calls the hook with the eligibility helper");
+    {
+        std::ifstream h(std::string(LLAMA_SRC_DIR) + "/src/llama-context.cpp");
+        std::stringstream hs; hs << h.rdbuf();
+        CHECK(hs.str().find("p.routelog = &routelog_ctx;") != std::string::npos &&
+              hs.str().find("llama_moe_routelog_graph_failed(routelog_ctx);") != std::string::npos &&
+              hs.str().find("routelog_ctx.model_uid = model.routelog_uid;") != std::string::npos, "llama-context.cpp wires ctx, failure and model id");
+        CHECK(gs.str().find("weights = llama_moe_routelog_hook(") != std::string::npos, "hook return value is used");
+    }
     ggml_free(ctx);
+    // new tests (UPDATE 6)
+    if (int r = update6_tests()) return r;
+    f.close(); g.close();
+    llama_moe_routelog::get().finish();   // finalize BEFORE remove: the singleton destructor must not recreate the file
     remove(path);
     printf("test-moe-routelog OK\n");
     return 0;

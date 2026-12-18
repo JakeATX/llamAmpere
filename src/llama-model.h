@@ -969,6 +969,8 @@ struct llama_model {
 
     std::string name = "n/a";
 
+    uint64_t routelog_uid = 0;   // unique model identity for the opt-in routed-expert traffic log (llama-moe-routelog.h)
+
     llama_hparams hparams = {};
     llama_vocab   vocab;
 

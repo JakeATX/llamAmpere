@@ -755,6 +755,7 @@ llama_context::llama_context(const llama_model & model, llama_context_params par
 
     t_start_us = model.t_start_us;
     t_load_us  = model.t_load_us;
+    routelog_ctx.model_uid = model.routelog_uid;   // opt-in traffic log: bind statistics to this model
 
     const auto & hparams = model.hparams;
 
@@ -10169,6 +10170,7 @@ build_graph:
     }
     if (status != GGML_STATUS_SUCCESS) {
         LLAMA_LOG_ERROR("%s: failed to compute graph, compute status: %d\n", __func__, status);
+        llama_moe_routelog_graph_failed(routelog_ctx);   // opt-in traffic log: counts of a failed decode are untrusted
         ret = status;
         return nullptr;
     }
