@@ -33,6 +33,12 @@ static inline bool llama_m5_res_fused_enabled() {
     return on;
 }
 
+// A read of a multi-token batch is a view into the op result (row stride = (3 + n_read) * n_embd floats). Consumers that reshape it
+// or copy it row after row (NextN hidden states, device extraction) need contiguous rows: one copy, only when the view is strided.
+static inline ggml_tensor * llama_m5_res_rows(ggml_context * ctx, ggml_tensor * t) {
+    return t == nullptr || ggml_is_contiguous(t) ? t : ggml_cont(ctx, t);
+}
+
 struct llama_m5_read {
     ggml_tensor * weights; // [3] f32: sigmoid(read_logit)
     ggml_tensor * norm;    // [n_embd] f32
