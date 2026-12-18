@@ -70,6 +70,13 @@ static inline bool llama_m5_moe_neg_id_ok(ggml_type t) {
            t == GGML_TYPE_AIT2_U || t == GGML_TYPE_AIT3_U || t == GGML_TYPE_AIT4_U;
 }
 
+// the REDUCE node needs an F32 contiguous norm of exactly n elements; the plain build_norm casts any other type, so a layer whose
+// norm is F16/BF16 (or a view) must keep the plain graph
+static inline bool llama_m5_moe_norm_ok(const ggml_tensor * norm_w, int64_t n) {
+    return norm_w != nullptr && norm_w->type == GGML_TYPE_F32 && ggml_is_contiguous(norm_w) && ggml_nelements(norm_w) == n &&
+           norm_w->ne[0] == n;
+}
+
 static constexpr int64_t LLAMA_M5_MOE_MAX_ROUTES = 1024; // = M5_MAX_ROUTES in m5-moe-kern.cuh
 
 static inline bool llama_m5_moe_mat_ok(const ggml_tensor * w) {

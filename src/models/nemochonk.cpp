@@ -602,7 +602,7 @@ llama_model_nemochonk::graph::graph(const llm_graph_params & params) :
         static std::atomic<int> logged{-1};
         if (llama_log_once(logged)) {
             LLAMA_LOG_INFO("%s: [M5-RES] LLAMA_M5_RES_FUSED=1: %s\n", __func__,
-                    m5_res_ok ? "graph uses the fused residual nodes (the ENGAGED line follows from the CUDA op)" :
+                    m5_res_ok ? "graph built with the fused residual nodes (the CUDA op prints its own execution line)" :
                                 "a stream tensor or the embedding is not F32 of the expected shape (or a LoRA is attached): plain graph");
         }
     }
@@ -616,6 +616,8 @@ llama_model_nemochonk::graph::graph(const llm_graph_params & params) :
             const llama_m5_read a = attn_read(0);
             const llama_m5_read b = sc_read(0);
             res_s.read(a, model.layers[0].hc_moe_read ? &b : nullptr, &xa, &xs);
+            xa = llama_m5_res_rows(ctx0, xa);
+            xs = llama_m5_res_rows(ctx0, xs);
         }
         for (int il = 0; il < n_layer; ++il) {
             const auto & l = model.layers[il];
@@ -648,8 +650,12 @@ llama_model_nemochonk::graph::graph(const llm_graph_params & params) :
             ggml_tensor * rf = nullptr;
             ggml_tensor * unused = nullptr;
             next_reads(cur, l.hc_attn_mix, l.hc_attn_write, l.ffn_norm != nullptr, l.ffn_norm ? &rf : &xa, l.ffn_norm ? &unused : &xs);
+            if (!l.ffn_norm) {
+                xa = llama_m5_res_rows(ctx0, xa);
+                xs = llama_m5_res_rows(ctx0, xs);
+            }
             if (l.ffn_norm) {
-                cur = rf;
+                cur = llama_m5_res_rows(ctx0, rf);
                 if (shortcut) {
                     cur = build_latent_moe(cur, shortcut, il);
                 } else {
@@ -661,6 +667,8 @@ llama_model_nemochonk::graph::graph(const llm_graph_params & params) :
                             LLM_FFN_RELU_SQR, LLM_FFN_PAR, il);
                 }
                 next_reads(cur, l.hc_ffn_mix, l.hc_ffn_write, false, &xa, &xs);
+                xa = llama_m5_res_rows(ctx0, xa);
+                xs = llama_m5_res_rows(ctx0, xs);
             }
             cb(res_s.streams, "l_out", il);
         }

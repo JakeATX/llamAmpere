@@ -4292,7 +4292,7 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
             moe_onechain_bank == nullptr && moe_route_skip == nullptr && res->get_b1_ffn_phase() == 0 &&
             (loras == nullptr || loras->empty()) && (!hadamard_rotations || hadamard_rotations->empty()) &&
             !up_exps_s && !down_exps_s && !up_exps_b && !down_exps_b && !pass_scale_gate_up && !pass_scale_down &&
-            type_op == LLM_FFN_RELU_SQR && cur->type == GGML_TYPE_F32 && weights != nullptr &&
+            type_op == LLM_FFN_RELU_SQR && cur->type == GGML_TYPE_F32 && llama_m5_moe_norm_ok(req.norm_w, cur->ne[0]) && weights != nullptr &&
             weights->type == GGML_TYPE_F32 && ggml_is_contiguous(weights) &&
             selected_experts->type == GGML_TYPE_I32 && post_exp_norm == nullptr;
         ggml_tensor * out = nullptr;
@@ -4315,7 +4315,7 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
             m5_moe.done = true;
             cb(out, "ffn_moe_out", il);
             if (llama_log_once(logged)) {
-                LLAMA_LOG_INFO("%s: [M5-MOE] graph wired the fused expert nodes (first: layer %d, tokens %lld); the ENGAGED line follows from the CUDA op\n",
+                LLAMA_LOG_INFO("%s: [M5-MOE] graph built with the fused expert nodes (first: layer %d, tokens %lld); the CUDA op prints its own execution line\n",
                         __func__, il, (long long) n_tokens);
             }
             return out;
