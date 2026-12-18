@@ -595,6 +595,8 @@ extern "C" {
 
         GGML_OP_SPARSE_MQA, // appended last: existing op ids (sent as numbers over RPC) do not move
 
+        GGML_OP_M5_RES, // [M5-RES] Mistral 5 Nano three-stream residual: write of one sublayer + read and RMS norm of the next
+
         GGML_OP_COUNT,
     };
 
@@ -3546,6 +3548,43 @@ extern "C" {
             int32_t               kernel_size,
             int32_t               group_size,
             int32_t               side);
+
+#define GGML_M5_RES_MAX_EMBD 8192 // widest n_embd the fused op accepts (Nano 3072)
+
+    // [M5-RES] Mistral 5 Nano (NemoChonk) three-stream residual, fused: the WRITE of one sublayer and the READ + RMS norm of
+    // the next one (up to two reads: the attention read and the shortcut-MoE read) in one op.
+    //
+    //   S' [s]  = sum_i mix[s, i]*S[i] + wscale[s]*u            (write; mix is the 3x3 retention matrix, in the GGUF diagonal)
+    //   xn_j    = rms_norm(sum_s rd_j[s]*S'[s]) * gamma_j        (read j = 0, 1; RMS over n_embd, eps)
+    //
+    // streams: F32 [n_embd, 3, n_tokens]; any element strides (a stream-innermost [3, n_embd*n_tokens] tensor passes as the
+    //          permuted view with nb = {12, 4, 12*n_embd}); the stream index is the second dimension
+    // update:  F32 [n_embd, n_tokens] with nb[0] == 4, or NULL = read only (S' = S, nothing is written back)
+    // mix:     F32 [3, 3] (ne exactly {3, 3, 1, 1}), mix[o*3 + i] = coefficient of input stream i in output stream o (ggml ne = {3 in, 3 out}); NULL if update is NULL
+    // wscale:  F32 [3] (ne {3, 1, 1, 1}); NULL if update is NULL
+    // rd0, rd1: F32 [3] read weights; gamma0, gamma1: F32 [n_embd] norm weights. rd1 and gamma1 are NULL or both set.
+    //
+    // result: F32 [n_embd, 3*(update != NULL) + n_read, n_tokens], contiguous. With an update, slots 0..2 are the new
+    // streams S' and slots 3.. the normalized reads; without one, only the reads. Use ggml_m5_res_streams / ggml_m5_res_read.
+    // No accumulation order is promised beyond sequential float adds (stream 0, 1, 2); the sum of squares is a block reduction.
+    GGML_API struct ggml_tensor * ggml_m5_res(
+            struct ggml_context * ctx,
+            struct ggml_tensor  * streams,
+            struct ggml_tensor  * update,
+            struct ggml_tensor  * mix,
+            struct ggml_tensor  * wscale,
+            struct ggml_tensor  * rd0,
+            struct ggml_tensor  * gamma0,
+            struct ggml_tensor  * rd1,
+            struct ggml_tensor  * gamma1,
+            float                 eps);
+
+    // views of a ggml_m5_res result: the new streams [n_embd, 3, n_tokens] and read j as [n_embd, n_tokens]
+    GGML_API struct ggml_tensor * ggml_m5_res_streams(struct ggml_context * ctx, struct ggml_tensor * res);
+    GGML_API struct ggml_tensor * ggml_m5_res_read   (struct ggml_context * ctx, struct ggml_tensor * res, int j);
+
+    // true if op is a well-formed GGML_OP_M5_RES (types, shapes, strides, sizes); the CPU and CUDA supports_op use it
+    GGML_API bool ggml_m5_res_valid(const struct ggml_tensor * op);
 
     // custom operators
 

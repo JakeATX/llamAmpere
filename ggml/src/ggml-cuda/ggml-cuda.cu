@@ -97,6 +97,8 @@
 #include "ggml-cuda/qwen4-mtp-comb.cuh"
 #include "ggml-cuda/dflash2-conv.cuh"
 #include "ggml-cuda/gdp-net.cuh"
+#include "ggml-cuda/m5-res.cuh"
+#include "ggml-cuda/ai8-coop128.cuh"
 #include "ggml-cuda/mean.cuh"
 #include "ggml-cuda/tsembd.cuh"
 #include "ggml-cuda/topk-moe.cuh"
@@ -6594,6 +6596,9 @@ static bool ggml_cuda_compute_forward(ggml_backend_cuda_context & ctx, struct gg
         case GGML_OP_GDP_NET:
             ggml_cuda_gdp_net(ctx, dst);
             break;
+        case GGML_OP_M5_RES:
+            ggml_cuda_m5_res(ctx, dst);
+            break;
         case GGML_OP_LSA_PREFETCH:
             ggml_cuda_lsa_prefetch(ctx, dst); // no-op unless the body has record-page slots
             break;
@@ -7537,6 +7542,7 @@ static bool ggml_cuda_borrowed_plan(ggml_backend_cuda_context & ctx, const ggml_
             case GGML_OP_QWEN4_ATTN_GATE_MUL:
             case GGML_OP_QWEN4_MTP_COMB:
             case GGML_OP_DFLASH2_CONV:
+            case GGML_OP_M5_RES:
                 break;
             case GGML_OP_DSV4_HC_UP:
                 // hc-q8-exact.cu: optional Q8_0 epilogue allocates per-stream arrival counters from ctx.pool().
@@ -15087,7 +15093,11 @@ static int ggml_cuda_try_ai8h_group(ggml_backend_cuda_context & ctx, ggml_cgraph
         return 0;
     }
     const ggml_tensor * src1 = a->src[1];
-    if (src1->ne[1] != 1 || src1->ne[2] != 1 || src1->ne[3] != 1 || !ggml_is_contiguous(src1) ||
+    // [M5-RES] 2..8 tokens: the verify group (one shared activation quantize), off unless GGML_CUDA_M5_AI8H_VGROUP=1
+    const bool vgroup = src1->ne[1] >= 2 && src1->ne[1] <= 8 && ggml_cuda_m5_ai8h_vgroup_enabled();
+    if ((src1->ne[1] != 1 && !vgroup) || src1->ne[2] != 1 || src1->ne[3] != 1 ||
+            !(ggml_is_contiguous(src1) || (vgroup && src1->nb[0] == sizeof(float) && src1->nb[1] % sizeof(float) == 0 &&
+                    src1->nb[1] >= (size_t) src1->ne[0] * sizeof(float))) ||
             (a->flags & GGML_TENSOR_FLAG_COMPUTE) == 0) {
         return 0;
     }
@@ -15120,7 +15130,7 @@ static int ggml_cuda_try_ai8h_group(ggml_backend_cuda_context & ctx, ggml_cgraph
             }
         }
     }
-    return ggml_cuda_ai8a16_group(ctx, dsts, n) ? (n - 1) : 0;
+    return (vgroup ? ggml_cuda_ai8_coop128_group(ctx, dsts, n) : ggml_cuda_ai8a16_group(ctx, dsts, n)) ? (n - 1) : 0;
 }
 
 static bool ink_perm_is(const ggml_tensor * p, int a0, int a1, int a2, int a3) {
@@ -27323,6 +27333,8 @@ static bool ggml_backend_cuda_device_supports_op(ggml_backend_dev_t dev, const g
             return ggml_cuda_dflash2_conv_supported(op);
         case GGML_OP_GDP_NET:
             return ggml_cuda_gdp_net_supported(op);
+        case GGML_OP_M5_RES:
+            return ggml_cuda_m5_res_supported(op);
         case GGML_OP_LSA_PREFETCH:
             return true;
         case GGML_OP_MOE_OG_SLOTS:
@@ -27501,6 +27513,9 @@ int64_t ggml_backend_cuda_fusion_count(ggml_backend_t backend, const char * name
     const ggml_backend_cuda_context * ctx = (const ggml_backend_cuda_context *) backend->context;
     if (strcmp(name, "autofuse") == 0) {
         return ctx->fusion_stats.autofuse;
+    }
+    if (strcmp(name, "m5_ai8h_vgroup") == 0) {   // [M5-RES] AI8H verify groups launched by THIS backend context
+        return ctx->fusion_stats.m5_ai8h_vgroup;
     }
     if (strcmp(name, "elem_chain") == 0) {
         return ctx->fusion_stats.elem_chain;

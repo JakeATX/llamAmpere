@@ -6,6 +6,7 @@
 #include "exl3.h"
 #include "exl3-buun.h"
 #include "gdp-net.h"
+#include "m5-res.h"
 #include "repack.h"
 #include "traits.h"
 #include "ggml-impl.h"
@@ -523,6 +524,8 @@ static bool ggml_backend_cpu_device_supports_op(ggml_backend_dev_t dev, const st
                    op->src[2]->type == GGML_TYPE_F32 && op->type == GGML_TYPE_F32 &&
                    ggml_is_contiguous(op->src[0]) && ggml_is_contiguous(op->src[1]) &&
                    ggml_is_contiguous(op->src[2]) && ggml_is_contiguous(op);
+        case GGML_OP_M5_RES:
+            return ggml_cpu_m5_res_supports(op);
         case GGML_OP_MUL_MAT:
             if (ggml_is_aif25_v3(src0->type)) {
                 const int span = ggml_aif25_v3_span(src0->type);

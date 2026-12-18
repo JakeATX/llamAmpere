@@ -1774,9 +1774,11 @@ static const char * GGML_OP_NAME[GGML_OP_COUNT] = {
     "GDP_NET",
 
     "SPARSE_MQA",
+
+    "M5_RES",
 };
 
-static_assert(GGML_OP_COUNT == 120, "GGML_OP_COUNT != 120");
+static_assert(GGML_OP_COUNT == 121, "GGML_OP_COUNT != 121");
 
 static const char * GGML_OP_SYMBOL[GGML_OP_COUNT] = {
     "none",
@@ -1912,9 +1914,11 @@ static const char * GGML_OP_SYMBOL[GGML_OP_COUNT] = {
     "gdp_net(q, k, v, beta, decay, state)",
 
     "sparse_mqa(q, k, v, indices, desc, body)",
+
+    "m5_res(streams, update, mix, wscale, rd0, gamma0)",
 };
 
-static_assert(GGML_OP_COUNT == 120, "GGML_OP_COUNT != 120");
+static_assert(GGML_OP_COUNT == 121, "GGML_OP_COUNT != 121");
 
 static_assert(GGML_OP_POOL_COUNT == 2, "GGML_OP_POOL_COUNT != 2");
 
@@ -9307,6 +9311,137 @@ void ggml_gdp_net_set_seq_len(struct ggml_tensor * gdp, struct ggml_tensor * len
     GGML_ASSERT(lens->type == GGML_TYPE_I32 && ggml_is_contiguous(lens));
     GGML_ASSERT(ggml_nelements(lens) == gdp->src[5]->ne[3]);
     gdp->src[6] = lens;
+}
+
+// ggml_m5_res ([M5-RES])
+
+// F32, contiguous, ne = {n0, n1, 1, 1} exactly (the documented shape), 4-byte aligned data and view offset
+static bool m5_res_f32_shape(const struct ggml_tensor * t, int64_t n0, int64_t n1) {
+    return t != NULL && t->type == GGML_TYPE_F32 && ggml_is_contiguous(t) &&
+           t->ne[0] == n0 && t->ne[1] == n1 && t->ne[2] == 1 && t->ne[3] == 1 &&
+           (t->data == NULL || (uintptr_t) t->data % sizeof(float) == 0) &&
+           (t->view_src == NULL || t->view_offs % sizeof(float) == 0);
+}
+
+// shared by the constructor and ggml_m5_res_valid; the shape of the result is derived from the sources
+static bool m5_res_check(
+        const struct ggml_tensor * streams, const struct ggml_tensor * update, const struct ggml_tensor * mix,
+        const struct ggml_tensor * wscale, const struct ggml_tensor * rd0, const struct ggml_tensor * gamma0,
+        const struct ggml_tensor * rd1, const struct ggml_tensor * gamma1, float eps, int64_t out_ne[3]) {
+    if (streams == NULL || streams->type != GGML_TYPE_F32 || !(eps >= 0.0f)) {
+        return false;
+    }
+    const int64_t E = streams->ne[0];
+    const int64_t T = streams->ne[2];
+    if (E < 1 || E > GGML_M5_RES_MAX_EMBD || streams->ne[1] != 3 || T < 1 || T > INT32_MAX || streams->ne[3] != 1) {
+        return false;
+    }
+    for (int i = 0; i < 3; ++i) {
+        if (streams->nb[i] % sizeof(float) != 0) {
+            return false;
+        }
+    }
+    if (streams->data != NULL && (uintptr_t) streams->data % sizeof(float) != 0) {
+        return false;
+    }
+    if (streams->view_src != NULL && streams->view_offs % sizeof(float) != 0) {
+        return false;
+    }
+    const bool has_update = update != NULL;
+    if (has_update) {
+        if (update->type != GGML_TYPE_F32 || update->ne[0] != E || update->ne[1] != T || update->ne[2] != 1 || update->ne[3] != 1 ||
+            update->nb[0] != sizeof(float) || update->nb[1] % sizeof(float) != 0 ||
+            (update->data != NULL && (uintptr_t) update->data % sizeof(float) != 0) ||
+            (update->view_src != NULL && update->view_offs % sizeof(float) != 0)) {
+            return false;
+        }
+        if (!m5_res_f32_shape(mix, 3, 3) || !m5_res_f32_shape(wscale, 3, 1)) {
+            return false;
+        }
+    } else if (mix != NULL || wscale != NULL) {
+        return false;
+    }
+    if (!m5_res_f32_shape(rd0, 3, 1) || !m5_res_f32_shape(gamma0, E, 1)) {
+        return false;
+    }
+    if ((rd1 == NULL) != (gamma1 == NULL)) {
+        return false;
+    }
+    int64_t n_read = 1;
+    if (rd1 != NULL) {
+        if (!m5_res_f32_shape(rd1, 3, 1) || !m5_res_f32_shape(gamma1, E, 1)) {
+            return false;
+        }
+        n_read = 2;
+    }
+    out_ne[0] = E;
+    out_ne[1] = (has_update ? 3 : 0) + n_read;
+    out_ne[2] = T;
+    return true;
+}
+
+struct ggml_tensor * ggml_m5_res(
+        struct ggml_context * ctx,
+        struct ggml_tensor  * streams,
+        struct ggml_tensor  * update,
+        struct ggml_tensor  * mix,
+        struct ggml_tensor  * wscale,
+        struct ggml_tensor  * rd0,
+        struct ggml_tensor  * gamma0,
+        struct ggml_tensor  * rd1,
+        struct ggml_tensor  * gamma1,
+        float                 eps) {
+    int64_t ne[3];
+    GGML_ASSERT(m5_res_check(streams, update, mix, wscale, rd0, gamma0, rd1, gamma1, eps, ne));
+
+    struct ggml_tensor * result = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, ne[0], ne[1], ne[2]);
+
+    result->op     = GGML_OP_M5_RES;
+    result->src[0] = streams;
+    result->src[1] = update;
+    result->src[2] = mix;
+    result->src[3] = wscale;
+    result->src[4] = rd0;
+    result->src[5] = gamma0;
+    result->src[6] = rd1;
+    result->src[7] = gamma1;
+
+    int32_t params[3] = { 0, rd1 != NULL ? 2 : 1, update != NULL ? 1 : 0 };
+    memcpy(params + 0, &eps, sizeof(float));
+    ggml_set_op_params(result, params, sizeof(params));
+    return result;
+}
+
+bool ggml_m5_res_valid(const struct ggml_tensor * op) {
+    if (op == NULL || op->op != GGML_OP_M5_RES || op->type != GGML_TYPE_F32 || !ggml_is_contiguous(op)) {
+        return false;
+    }
+    float eps;
+    memcpy(&eps, op->op_params, sizeof(float));
+    int64_t ne[3];
+    if (!m5_res_check(op->src[0], op->src[1], op->src[2], op->src[3], op->src[4], op->src[5], op->src[6], op->src[7], eps, ne)) {
+        return false;
+    }
+    for (int i = 8; i < GGML_MAX_SRC; ++i) {
+        if (op->src[i] != NULL) {
+            return false;
+        }
+    }
+    const int32_t n_read = ggml_get_op_params_i32(op, 1);
+    const int32_t has_up = ggml_get_op_params_i32(op, 2);
+    return op->ne[0] == ne[0] && op->ne[1] == ne[1] && op->ne[2] == ne[2] && op->ne[3] == 1 &&
+           n_read == (op->src[6] != NULL ? 2 : 1) && has_up == (op->src[1] != NULL ? 1 : 0);
+}
+
+struct ggml_tensor * ggml_m5_res_streams(struct ggml_context * ctx, struct ggml_tensor * res) {
+    GGML_ASSERT(res->op == GGML_OP_M5_RES && ggml_get_op_params_i32(res, 2) == 1);
+    return ggml_view_3d(ctx, res, res->ne[0], 3, res->ne[2], res->nb[1], res->nb[2], 0);
+}
+
+struct ggml_tensor * ggml_m5_res_read(struct ggml_context * ctx, struct ggml_tensor * res, int j) {
+    GGML_ASSERT(res->op == GGML_OP_M5_RES && j >= 0 && j < ggml_get_op_params_i32(res, 1));
+    const int slot = (ggml_get_op_params_i32(res, 2) == 1 ? 3 : 0) + j;
+    return ggml_view_2d(ctx, res, res->ne[0], res->ne[2], res->nb[2], (size_t) slot*res->nb[1]);
 }
 
 ////////////////////////////////////////////////////////////////////////////////

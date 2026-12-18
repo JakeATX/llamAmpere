@@ -25,6 +25,7 @@
 #include "ggml-inksj.h"
 #include "ggml-inksjd128.h"
 #include "ggml-ai4-decode.h"
+#include "ggml-ai8h.h"
 #include "nmse-masked-inf.h"
 #include "../ggml/src/ggml-impl.h"
 #include "../ggml/src/ggml-ai4.h"
@@ -32222,6 +32223,375 @@ struct test_qwen4_mtp_comb : public test_case {
     }
 };
 
+// [M5-RES] AI8H weights from random slabs through the real quantizer (the CPU backend dequantizes them for the reference)
+static void init_tensor_ai8h_random(ggml_tensor * t) {
+    GGML_ASSERT(t->type == GGML_TYPE_AI8H && ggml_is_contiguous(t) && t->ne[0] % 128 == 0 && t->ne[1] % 16 == 0);
+    const int64_t K = t->ne[0], M = t->ne[1];
+    const size_t  sb = ggml_ai8h_slab_nbytes(K);
+    GGML_ASSERT(sb * (size_t) (M / 16) == ggml_nbytes(t));
+    std::mt19937 rng(4242 + (unsigned) M);
+    std::normal_distribution<float> nd(0.0f, 0.1f);
+    std::vector<uint8_t> buf(ggml_nbytes(t));
+    std::vector<float> slab((size_t) 16 * K);
+    for (int64_t g = 0; g < M / 16; ++g) {
+        for (float & v : slab) { v = nd(rng); }
+        GGML_ASSERT(ggml_ai8h_quantize_slab(slab.data(), K, buf.data() + (size_t) g * sb, sb));
+    }
+    ggml_backend_tensor_set(t, buf.data(), 0, buf.size());
+}
+
+// [M5-RES] AI8H verify group: 2..8 AI8H matmuls (Nano linear-attention q/k/v/gate, sparse q/k/v) that read ONE activation tensor of N
+// tokens, vs the same matmuls reading N separate bitwise copies of it (never grouped). Must be BIT-IDENTICAL on the same backend and
+// within tolerance of the CPU reference. The group can only fuse when its MUL_MATs are consecutive in the graph, so the grouped products
+// are concatenated RIGHT-NESTED, as test_inkgroup does (the depth-first expansion then emits the matmuls first, with no view between);
+// the separate-copy reference is built independently and concatenated to it last. With GGML_CUDA_M5_AI8H_VGROUP=1 and an eligible
+// configuration the context's "m5_ai8h_vgroup" counter must advance; in every other configuration it must NOT.
+// from_res: the activation is the normal fused-residual read view (ggml_m5_res_read: a row stride of (3 + reads) * n_embd floats).
+struct test_m5_ai8h_vgroup : public test_case {
+    const int64_t N;
+    const int64_t K;
+    const std::vector<int64_t> Ms;
+    const bool from_res;
+
+    ggml_tensor * t_grp = nullptr;
+    ggml_tensor * t_sep = nullptr;
+
+    std::string op_desc(ggml_tensor *) override { return "M5_AI8H_VGROUP"; }
+    std::string vars() override {
+        std::string s = VARS_TO_STR3(N, K, from_res) + ",Ms=";
+        for (size_t i = 0; i < Ms.size(); ++i) { s += (i ? "/" : "") + std::to_string(Ms[i]); }
+        return s;
+    }
+    bool run_whole_graph() override { return true; }
+    double max_nmse_err() override { return 5e-3; }
+    size_t max_tensors() override { return 128; }
+
+    static bool env_on(const char * name, bool def) {
+        const char * e = getenv(name);
+        return e != nullptr && e[0] != '\0' ? atoi(e) != 0 : def;
+    }
+    // every switch the production path reads (ggml_cuda_try_ai8h_group, ggml_cuda_ai8_coop128_group, the dense max-T rule of ai8a16.cu)
+    bool eligible() const {
+        int max_t = 1;
+        for (const char * name : { "GGML_CUDA_AI8H_A16_DENSE_MAXT", "GGML_CUDA_AI8H_A16_MAXT" }) {
+            const char * e = getenv(name);
+            if (e != nullptr && e[0] != '\0') {
+                max_t = std::min(8, std::max(1, atoi(e)));
+                break;
+            }
+        }
+        return env_on("GGML_CUDA_M5_AI8H_VGROUP", false) && env_on("GGML_CUDA_AI8H_GROUP", true) &&
+               env_on("GGML_CUDA_AI8H_COOP128", true) && !env_on("GGML_CUDA_DISABLE_FUSION", false) &&
+               N >= 2 && N <= 8 && N > max_t;
+    }
+    const char * required_fusion() override  { return eligible() ? "m5_ai8h_vgroup" : nullptr; }
+    const char * forbidden_fusion() override { return eligible() ? nullptr : "m5_ai8h_vgroup"; }
+
+    test_m5_ai8h_vgroup(int64_t N, int64_t K, std::vector<int64_t> Ms, bool from_res = false)
+        : N(N), K(K), Ms(std::move(Ms)), from_res(from_res) {}
+
+    void initialize_tensors(ggml_context * ctx) override {
+        for (ggml_tensor * t = ggml_get_first_tensor(ctx); t != nullptr; t = ggml_get_next_tensor(ctx, t)) {
+            if (t->type == GGML_TYPE_AI8H) {
+                init_tensor_ai8h_random(t);
+                continue;
+            }
+            if (t->op != GGML_OP_NONE) {
+                continue;
+            }
+            const std::string name = ggml_get_name(t);
+            if (name == "mix") {
+                const float m[9] = { 0.99f, 0, 0, 0, 0.97f, 0, 0, 0, 0.95f };
+                ggml_backend_tensor_set(t, m, 0, sizeof(m));
+            } else if (name == "ws") {
+                init_tensor_uniform(t, 0.0f, 2.0f);
+            } else if (name == "rd0") {
+                init_tensor_uniform(t, 0.05f, 0.95f);
+            } else if (name == "g0") {
+                init_tensor_uniform(t, 0.5f, 1.5f);
+            } else {
+                init_tensor_uniform(t, -1.0f, 1.0f);
+            }
+        }
+    }
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        ggml_tensor * x = nullptr;
+        if (from_res) {
+            // n_embd = K; two reads, so the read view's row stride is 5 * K floats
+            ggml_tensor * S   = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, K, 3, N);
+            ggml_tensor * U   = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, K, N);
+            ggml_tensor * mix = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 3, 3);
+            ggml_tensor * ws  = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, 3);
+            ggml_tensor * rd0 = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, 3);
+            ggml_tensor * g0  = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, K);
+            ggml_tensor * rd1 = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, 3);
+            ggml_tensor * g1  = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, K);
+            ggml_set_name(S, "S_base"); ggml_set_name(U, "U_base"); ggml_set_name(mix, "mix"); ggml_set_name(ws, "ws");
+            ggml_set_name(rd0, "rd0"); ggml_set_name(g0, "g0"); ggml_set_name(rd1, "rd1"); ggml_set_name(g1, "g1");
+            ggml_tensor * res = ggml_m5_res(ctx, S, U, mix, ws, rd0, g0, rd1, g1, 1e-5f);
+            x = ggml_m5_res_read(ctx, res, 0);
+        } else {
+            x = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, K, N);
+            ggml_set_name(x, "x");
+        }
+        std::vector<ggml_tensor *> w;
+        for (size_t i = 0; i < Ms.size(); ++i) {
+            w.push_back(ggml_new_tensor_2d(ctx, GGML_TYPE_AI8H, K, Ms[i]));
+            ggml_set_name(w.back(), ("w" + std::to_string(i)).c_str());
+        }
+        // grouped side: consecutive MUL_MATs on the one tensor x, products concatenated right-nested
+        std::vector<ggml_tensor *> yg;
+        for (size_t i = 0; i < Ms.size(); ++i) {
+            yg.push_back(ggml_mul_mat(ctx, w[i], x));
+        }
+        t_grp = yg.back();
+        for (int i = (int) yg.size() - 2; i >= 0; --i) {
+            t_grp = ggml_concat(ctx, yg[i], t_grp, 0);
+        }
+        // separate side, built independently: each matmul reads its own exact copy of x, so the pointers differ and nothing groups
+        std::vector<ggml_tensor *> ys;
+        for (size_t i = 0; i < Ms.size(); ++i) {
+            ys.push_back(ggml_mul_mat(ctx, w[i], ggml_cont(ctx, x)));
+        }
+        t_sep = ys.back();
+        for (int i = (int) ys.size() - 2; i >= 0; --i) {
+            t_sep = ggml_concat(ctx, ys[i], t_sep, 0);
+        }
+        ggml_set_output(t_grp);
+        ggml_set_output(t_sep);
+        return ggml_concat(ctx, t_grp, t_sep, 0);
+    }
+
+    bool verify_backend_result(ggml_backend_t backend) override {
+        GGML_UNUSED(backend);
+        const std::vector<float> a = tensor_to_float(t_grp);
+        const std::vector<float> b = tensor_to_float(t_sep);
+        if (a.size() != b.size() || memcmp(a.data(), b.data(), a.size() * sizeof(float)) != 0) {
+            printf("[M5_AI8H_VGROUP] the grouped products are not bit-identical to the separate launches ");
+            return false;
+        }
+        return true;
+    }
+};
+
+// [M5-RES] GGML_OP_M5_RES (Mistral 5 Nano three-stream residual): write of one sublayer + up to two reads with RMS norm, vs the
+// unfused graph written from the reference (mul_mat on the stream-innermost [3, n_embd*T] layout, add, mul_mat read, rms_norm, mul).
+// layout 0: contiguous [E,3,T]; 1: the reference's stream-innermost tensor seen through a permuted view (nb = {12, 4, 12E});
+// 2: a padded [E+16,3,T] parent (row and token strides larger than E) at a 3-float offset. upd_view: the update is a padded view too.
+// nan_mode 1: one NaN stream element in the middle token (only that token may turn NaN); 2: an inf stream element met by exact
+// zero off-diagonal mix coefficients (0 * inf = NaN, as in the unfused mul_mat).
+struct test_m5_res : public test_case {
+    const int64_t E;
+    const int64_t T;
+    const bool    has_up;
+    const int     n_read;
+    const int     layout;
+    const bool    upd_view;
+    const bool    full_mix;
+    const int     nan_mode;
+    const int     which;   // 0: fused and unfused in one graph (correctness); 1: only the fused op; 2: only the unfused chain (perf, and big)
+    const int     big;     // 1: stream 0 of the last token is 1e18 everywhere (finite; the squares overflow FP32; only with which = 1);
+                           // 2: the -use_fast_math case: stream 0 = 3e38 everywhere, streams 1 and 2 zero, read weights 0.5/0.25/0.25, gamma 1
+
+    ggml_tensor * t_fused   = nullptr;
+    ggml_tensor * t_unfused = nullptr;
+
+    std::string op_desc(ggml_tensor *) override { return "M5_RES"; }
+    std::string vars() override {
+        return VARS_TO_STR8(E, T, has_up, n_read, layout, upd_view, full_mix, nan_mode) + (which ? ",which=" + std::to_string(which) : "") + (big ? ",big=" + std::to_string(big) : "");
+    }
+    bool run_whole_graph() override { return which == 0; }
+    bool deterministic(ggml_backend_t) override { return true; }
+    bool allow_nonfinite_compare() override { return nan_mode != 0; }
+    double max_nmse_err() override { return 1e-9; }
+
+    test_m5_res(int64_t E = 3072, int64_t T = 1, bool has_up = true, int n_read = 2, int layout = 0, bool upd_view = false,
+                bool full_mix = false, int nan_mode = 0, int which = 0, int big = 0)
+        : E(E), T(T), has_up(has_up), n_read(n_read), layout(layout), upd_view(upd_view), full_mix(full_mix), nan_mode(nan_mode),
+          which(which), big(big) {}
+
+    // NaN positions must agree, infinities must agree in sign, finite elements are compared by NMSE
+    double err(const float * a, const float * b, size_t n) override {
+        std::vector<float> fa, fb;
+        for (size_t i = 0; i < n; ++i) {
+            if (std::isnan(a[i]) != std::isnan(b[i]) || std::isinf(a[i]) != std::isinf(b[i]) ||
+                    (std::isinf(a[i]) && std::signbit(a[i]) != std::signbit(b[i]))) {
+                return 1e9;
+            }
+            if (std::isfinite(a[i])) { fa.push_back(a[i]); fb.push_back(b[i]); }
+        }
+        return fa.empty() ? 0.0 : nmse(fa.data(), fb.data(), fa.size());
+    }
+
+    // element (c, s, t) of the streams parent buffer
+    size_t s_index(int64_t c, int64_t s, int64_t t) const {
+        switch (layout) {
+            case 1:  return (size_t) (s + 3 * (c + E * t));
+            case 2:  return (size_t) (3 + (E + 16) * (s + 3 * t) + c);
+            default: return (size_t) (c + E * (s + 3 * t));
+        }
+    }
+
+    void initialize_tensors(ggml_context * ctx) override {
+        for (ggml_tensor * t = ggml_get_first_tensor(ctx); t != nullptr; t = ggml_get_next_tensor(ctx, t)) {
+            if (t->op != GGML_OP_NONE) {
+                continue;
+            }
+            const std::string name = ggml_get_name(t);
+            if (name == "mix") {
+                float m[9] = {0, 0, 0, 0, 0, 0, 0, 0, 0};
+                std::mt19937 rng(77);
+                std::uniform_real_distribution<float> d(0.9f, 0.999f), o(-0.1f, 0.1f);
+                for (int i = 0; i < 3; ++i) { m[i * 3 + i] = d(rng); }
+                if (full_mix) { for (int i = 0; i < 9; ++i) { if (i % 4 != 0) { m[i] = o(rng); } } }
+                ggml_backend_tensor_set(t, m, 0, sizeof(m));
+            } else if (name == "ws") {
+                init_tensor_uniform(t, 0.0f, 2.0f);
+            } else if (name == "rd0" && big == 2) {
+                const float r[3] = { 0.5f, 0.25f, 0.25f };
+                ggml_backend_tensor_set(t, r, 0, sizeof(r));
+            } else if (name == "g0" && big == 2) {
+                const std::vector<float> ones((size_t) ggml_nelements(t), 1.0f);
+                ggml_backend_tensor_set(t, ones.data(), 0, ones.size() * sizeof(float));
+            } else if (name == "rd0" || name == "rd1") {
+                init_tensor_uniform(t, 0.05f, 0.95f);
+            } else if (name == "g0" || name == "g1") {
+                init_tensor_uniform(t, 0.5f, 1.5f);
+            } else {
+                init_tensor_uniform(t, -1.5f, 1.5f);
+                if (name == "S_base" && nan_mode == 1) {
+                    const float v = NAN;
+                    ggml_backend_tensor_set(t, &v, s_index(E / 3, 1, T / 2) * sizeof(float), sizeof(float));
+                } else if (name == "S_base" && big == 2) {
+                    const float z = 0.0f, v = 3e38f;
+                    for (int64_t c = 0; c < E; ++c) {
+                        ggml_backend_tensor_set(t, &v, s_index(c, 0, T - 1) * sizeof(float), sizeof(float));
+                        ggml_backend_tensor_set(t, &z, s_index(c, 1, T - 1) * sizeof(float), sizeof(float));
+                        ggml_backend_tensor_set(t, &z, s_index(c, 2, T - 1) * sizeof(float), sizeof(float));
+                    }
+                } else if (name == "S_base" && big == 1) {
+                    const float v = 1e18f;
+                    for (int64_t c = 0; c < E; ++c) {
+                        ggml_backend_tensor_set(t, &v, s_index(c, 0, T - 1) * sizeof(float), sizeof(float));
+                    }
+                } else if (name == "S_base" && nan_mode == 2) {
+                    const float v = INFINITY;
+                    ggml_backend_tensor_set(t, &v, s_index(E / 3, 2, T - 1) * sizeof(float), sizeof(float));
+                }
+            }
+        }
+    }
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        const float eps = 1e-5f;
+        ggml_tensor * S = nullptr;
+        if (layout == 1) {
+            ggml_tensor * base = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 3, E * T);
+            ggml_set_name(base, "S_base");
+            S = ggml_permute(ctx, ggml_reshape_3d(ctx, base, 3, E, T), 1, 0, 2, 3);
+        } else if (layout == 2) {
+            ggml_tensor * base = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, E + 16, 3, T);
+            ggml_set_name(base, "S_base");
+            S = ggml_view_3d(ctx, base, E, 3, T, base->nb[1], base->nb[2], 3 * sizeof(float));
+        } else {
+            S = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, E, 3, T);
+            ggml_set_name(S, "S_base");
+        }
+        ggml_tensor * U = nullptr, * mix = nullptr, * ws = nullptr;
+        if (has_up) {
+            if (upd_view) {
+                ggml_tensor * ub = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, E + 8, T);
+                ggml_set_name(ub, "U_base");
+                U = ggml_view_2d(ctx, ub, E, T, ub->nb[1], 4 * sizeof(float));
+            } else {
+                U = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, E, T);
+                ggml_set_name(U, "U_base");
+            }
+            mix = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 3, 3);
+            ws  = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, 3);
+            ggml_set_name(mix, "mix");
+            ggml_set_name(ws, "ws");
+        }
+        ggml_tensor * rd0 = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, 3);
+        ggml_tensor * g0  = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, E);
+        ggml_tensor * rd1 = n_read > 1 ? ggml_new_tensor_1d(ctx, GGML_TYPE_F32, 3) : nullptr;
+        ggml_tensor * g1  = n_read > 1 ? ggml_new_tensor_1d(ctx, GGML_TYPE_F32, E) : nullptr;
+        ggml_set_name(rd0, "rd0");
+        ggml_set_name(g0, "g0");
+        if (rd1) { ggml_set_name(rd1, "rd1"); ggml_set_name(g1, "g1"); }
+
+        t_fused = ggml_m5_res(ctx, S, U, mix, ws, rd0, g0, rd1, g1, eps);
+        if (which == 1) {
+            ggml_set_output(t_fused);
+            return t_fused;
+        }
+
+        // the unfused reference graph, on the stream-innermost layout [3, E*T]
+        ggml_tensor * sp = ggml_reshape_2d(ctx, ggml_cont(ctx, ggml_permute(ctx, S, 1, 0, 2, 3)), 3, E * T);
+        if (has_up) {
+            ggml_tensor * u2 = ggml_reshape_2d(ctx, ggml_cont(ctx, U), 1, E * T);
+            ggml_tensor * w2 = ggml_reshape_2d(ctx, ws, 1, 3);
+            sp = ggml_add(ctx, ggml_mul_mat(ctx, mix, sp), ggml_mul_mat(ctx, w2, u2));
+        }
+        std::vector<ggml_tensor *> parts;
+        if (has_up) {
+            parts.push_back(ggml_cont(ctx, ggml_permute(ctx, ggml_reshape_3d(ctx, sp, 3, E, T), 1, 0, 2, 3)));
+        }
+        for (int j = 0; j < n_read; ++j) {
+            ggml_tensor * sum = ggml_mul_mat(ctx, j ? rd1 : rd0, sp);
+            ggml_tensor * xn  = ggml_mul(ctx, ggml_rms_norm(ctx, ggml_reshape_2d(ctx, sum, E, T), eps), j ? g1 : g0);
+            parts.push_back(ggml_reshape_3d(ctx, xn, E, 1, T));
+        }
+        t_unfused = parts[0];
+        for (size_t i = 1; i < parts.size(); ++i) {
+            t_unfused = ggml_concat(ctx, t_unfused, parts[i], 1);
+        }
+
+        if (which == 2) {
+            ggml_set_output(t_unfused);
+            return t_unfused; // includes the permute+cont that brings the result into the fused layout
+        }
+        ggml_set_output(t_fused);
+        ggml_set_output(t_unfused);
+        ggml_tensor * f1 = ggml_reshape_1d(ctx, ggml_cont(ctx, t_fused),   ggml_nelements(t_fused));
+        ggml_tensor * u1 = ggml_reshape_1d(ctx, ggml_cont(ctx, t_unfused), ggml_nelements(t_unfused));
+        return ggml_concat(ctx, f1, u1, 0);
+    }
+
+    bool verify_backend_result(ggml_backend_t backend) override {
+        GGML_UNUSED(backend);
+        if (which != 0) {
+            return true; // single-implementation graphs: the framework's CPU comparison is the check
+        }
+        const std::vector<float> ff = tensor_to_float(t_fused);
+        const std::vector<float> fu = tensor_to_float(t_unfused);
+        if (ff.size() != fu.size()) {
+            printf("[M5_RES] fused/unfused size mismatch ");
+            return false;
+        }
+        const double e = err(ff.data(), fu.data(), ff.size());
+        if (e > max_nmse_err()) {
+            printf("[M5_RES] fused vs unfused ERR = %.9f > %.9f ", e, max_nmse_err());
+            return false;
+        }
+        if (nan_mode == 1) {
+            // tokens are independent: every token except the poisoned middle one must be finite
+            const int64_t nslot = (has_up ? 3 : 0) + n_read;
+            for (int64_t t = 0; t < T; ++t) {
+                for (int64_t i = 0; i < nslot * E; ++i) {
+                    const bool bad = !std::isfinite(ff[(size_t) (t * nslot * E + i)]);
+                    if (bad && t != T / 2) {
+                        printf("[M5_RES] NaN leaked into token %lld ", (long long) t);
+                        return false;
+                    }
+                }
+            }
+        }
+        return true;
+    }
+};
+
 // Merged w_down_inject (view_2d slice into dsv4_hc_down + dsv4_hc_up + dsv4_hc_post) vs unfused mul_mat(w_down_inject, xn)
 struct test_dsv4_hc_w_down_inject : public test_case {
     const int64_t   n_embd;
@@ -46277,6 +46647,53 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     test_cases.emplace_back(new test_qwen4_mtp_comb(2560, 4, 3, GGML_TYPE_BF16, true, true, false));
     test_cases.emplace_back(new test_qwen4_mtp_comb(256,  4, 2, GGML_TYPE_F16,  true, true, true));
 
+    // [M5-RES] Mistral 5 Nano three-stream residual: batches 1-8 (decode and draft verification), large batches, several
+    // sequences (T = 4 sequences x 3 tokens, 2 x 8), strided views, one and two reads, read-only, NaN and inf inputs
+    for (int64_t nt = 1; nt <= 8; ++nt) {
+        test_cases.emplace_back(new test_m5_res(3072, nt, true, 2));
+        test_cases.emplace_back(new test_m5_res(3072, nt, true, 1, 1));
+    }
+    for (int64_t nt : { 12, 16, 64, 65, 257, 2048 }) {
+        test_cases.emplace_back(new test_m5_res(3072, nt, true, 2, 0, false, true));
+        test_cases.emplace_back(new test_m5_res(3072, nt, true, 1, 2, true));
+    }
+    for (int layout : { 1, 2 }) {
+        for (int64_t nt : { 1, 3, 70 }) {
+            test_cases.emplace_back(new test_m5_res(3072, nt, true, 2, layout, layout == 2));
+            test_cases.emplace_back(new test_m5_res(3072, nt, false, 2, layout));
+        }
+    }
+    for (int64_t ne : { 31, 3000, 4096, 5000, 8192 }) {
+        test_cases.emplace_back(new test_m5_res(ne, 3, true, 2));
+        test_cases.emplace_back(new test_m5_res(ne, 70, true, 1, 2));
+    }
+    test_cases.emplace_back(new test_m5_res(3072, 1, false, 1));
+    test_cases.emplace_back(new test_m5_res(3072, 5, false, 2));
+    test_cases.emplace_back(new test_m5_res(3072, 5, true, 2, 0, false, true, 1));  // NaN in the middle token only
+    test_cases.emplace_back(new test_m5_res(3072, 70, true, 2, 2, true, true, 1));
+    test_cases.emplace_back(new test_m5_res(3072, 4, true, 2, 0, false, false, 2)); // inf x zero coefficient = NaN, like the unfused chain
+    // finite inputs whose squares overflow FP32 (stream 0 of the last token = 1e18): the fused op alone, against the CPU backend
+    // (the unfused ggml CUDA rms_norm overflows to zero here, so it is not a reference), one and two reads, two token counts
+    test_cases.emplace_back(new test_m5_res(3072, 1, false, 1, 0, false, false, 0, 1, 1));
+    test_cases.emplace_back(new test_m5_res(3072, 3, true, 2, 0, false, false, 0, 1, 1));
+    test_cases.emplace_back(new test_m5_res(3072, 70, true, 2, 0, false, false, 0, 1, 1));
+    // the reviewed -use_fast_math case (the reciprocal of the max is subnormal): stream 0 = 3e38, weights 0.5/0.25/0.25, one read, no update
+    test_cases.emplace_back(new test_m5_res(3072, 1, false, 1, 0, false, false, 0, 1, 2));
+    test_cases.emplace_back(new test_m5_res(3072, 4, false, 1, 0, false, false, 0, 1, 2));
+    test_cases.emplace_back(new test_m5_res(3072, 3, false, 2, 1, false, false, 0, 1, 2));
+
+    // [M5-RES] AI8H verify group (off unless GGML_CUDA_M5_AI8H_VGROUP=1; the bit-identity and CPU checks run either way): Nano linear-attention
+    // q / k / v / gate (K 3072: 3072, 9216, 4608, 1536), sparse-attention q / k / v (4096, 256, 256), widths 2..8
+    for (int64_t nt = 2; nt <= 8; ++nt) {
+        test_cases.emplace_back(new test_m5_ai8h_vgroup(nt, 3072, { 3072, 9216, 4608, 1536 }));
+    }
+    test_cases.emplace_back(new test_m5_ai8h_vgroup(4, 3072, { 4096, 256, 256 }));
+    test_cases.emplace_back(new test_m5_ai8h_vgroup(3, 768, { 3072, 4096 }));
+    test_cases.emplace_back(new test_m5_ai8h_vgroup(8, 12288, { 3072, 3072 }));
+    for (int64_t nt : { 2, 4, 8 }) {   // fed by the fused residual's read view (row stride 5 * K floats)
+        test_cases.emplace_back(new test_m5_ai8h_vgroup(nt, 3072, { 3072, 9216, 4608, 1536 }, true));
+    }
+
     // [QWEN4-DAY0] Upstream w_down_inject sliced via view_2d in dsv4_hc_down + dsv4_hc_up
     for (ggml_type wt : { GGML_TYPE_BF16, GGML_TYPE_Q8_0 }) {
         for (int64_t nt : { 1, 5 }) {
@@ -47414,6 +47831,11 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_perf() {
         test_cases.emplace_back(new sm(1, 4, 64, 2000, 256, 2048, GGML_TYPE_F16, false, sm::SC_RANDOM));
         test_cases.emplace_back(new sm(512, 1, 64, 500, 256, 2048, GGML_TYPE_F16, false, sm::SC_RANDOM));
         return test_cases;
+    }
+    // [M5-RES] fused three-stream residual, Nano width: decode, draft verification, prefill ubatch (perf: which=1 is the fused op alone, which=2 the unfused chain alone; GGML_CUDA_M5_RES_FMA unset)
+    for (int64_t nt : { 1, 4, 8, 512 }) {   // the fused op alone, then the equivalent unfused chain alone: compare the two rows
+        test_cases.emplace_back(new test_m5_res(3072, nt, true, 2, 0, false, false, 0, 1));
+        test_cases.emplace_back(new test_m5_res(3072, nt, true, 2, 0, false, false, 0, 2));
     }
     // SJKV-FILL profile cases (SJKVFILL_PROF27=1; perf mode): the 27B 2-card verify attention per card (native 256-wide, 12 q
     // heads, 2 KV heads, GQA 6), widths 4 and 8, sealed body 24 / 40 / 128 / 780 records (3.7K / 5.8K / 17K / 100K positions with
