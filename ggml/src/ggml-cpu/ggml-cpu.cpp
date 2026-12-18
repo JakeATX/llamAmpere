@@ -5,6 +5,7 @@
 #include "ggml-aif25v3.h"
 #include "exl3.h"
 #include "exl3-buun.h"
+#include "gdp-net.h"
 #include "repack.h"
 #include "traits.h"
 #include "ggml-impl.h"
@@ -630,6 +631,8 @@ static bool ggml_backend_cpu_device_supports_op(ggml_backend_dev_t dev, const st
             return ggml_ssm_conv_tree_parent_valid(op);
         case GGML_OP_GATED_DELTA_NET:
             return ggml_gated_delta_net_tree_parent_valid(op);
+        case GGML_OP_GDP_NET:
+            return ggml_cpu_gdp_net_supports(op);
         case GGML_OP_ADD:
         case GGML_OP_SUB:
         case GGML_OP_MUL:
