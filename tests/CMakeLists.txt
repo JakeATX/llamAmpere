@@ -976,9 +976,9 @@ llama_build_and_test(test-fit-extra.cpp)
 llama_build_and_test(test-nv-p0.cpp)
 llama_build_and_test(test-moe-bank.cpp)
 llama_build_and_test(test-moe-bucket.cpp)
-llama_build_and_test(test-moe-routelog.cpp)   # LLAMA_MOE_ROUTE_LOG traffic log op (CPU)
 llama_build_and_test(test-moe-ai-rows.cpp)   # fork AIPFIX D2: host AI+ slab kernel vs reference
 if (NOT GGML_BACKEND_DL AND GGML_CPU)
+    llama_build_and_test(test-moe-routelog.cpp)   # LLAMA_MOE_ROUTE_LOG traffic log hook + op (needs the CPU backend)
     llama_build_and_test(test-ai4-avx2.cpp test-ai4-avx2-levels.cpp)   # opt-in GGML_CPU_AI4_AVX2=1 AI+ unit CPU path vs the reference path
     if (NOT MSVC AND CMAKE_SYSTEM_PROCESSOR MATCHES "x86_64|AMD64|amd64|i[3-6]86")
         # only this helper TU; the test calls it after a runtime AVX2 + FMA check

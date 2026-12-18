@@ -3856,6 +3856,7 @@ common_init_result_ptr common_init_from_params(common_params & params, bool mode
         llama_memory_clear(llama_get_memory(lctx), true);
         llama_synchronize(lctx);
         llama_perf_context_reset(lctx);
+        llama_moe_routelog_reset();   // warmup routes are not calibration traffic
 
         // reset samplers to reset RNG state after warmup to the seeded state
         res->reset_samplers();

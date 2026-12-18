@@ -1,4 +1,5 @@
 #include "llama-context.h"
+#include "llama-moe-routelog.h"
 #include "llama-hydra.h"
 #include "llama-head-tiers.h"
 #include "ggml-alloc.h"
@@ -20840,6 +20841,10 @@ void llama_moe_cache_request_end(llama_context * ctx) {
     if (ctx) {
         ctx->moe_cache_request_end();
     }
+}
+
+void llama_moe_routelog_reset(void) {
+    llama_moe_routelog::get().reset();
 }
 
 void llama_synchronize(llama_context * ctx) {
