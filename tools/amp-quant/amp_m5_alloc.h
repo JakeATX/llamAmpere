@@ -128,4 +128,68 @@ inline bool amp_expert_scores_rank(const std::vector<double> & v, int64_t n_expe
     return true;
 }
 
+// ---- ranking evidence (ENCFIX-A item 3) -------------------------------------------------------------------------
+// amp_expert_scores_rank() only rejects vectors that cannot rank AT ALL. A vector with a few positive counts and 300 zeros ranks
+// the 5 touched experts on evidence and lets expert ID decide the rest. This asks the question that matters for a given cutoff:
+// are experts that are tied (equal score) split across the hot/cold boundary, so that ID order picks which ones go cold?
+struct AmpRankEvidence {
+    int64_t n_expert    = 0;
+    int64_t n_hot       = 0;     // experts on the hot side of the cutoff
+    int64_t n_zero      = 0;     // experts with zero hits
+    double  events      = 0.0;   // sum of the scores (routed events when the scores are raw counts)
+    int64_t tie_size    = 0;     // size of the equal-score population that has members on BOTH sides of the cutoff (0 = none)
+    int64_t tie_in_hot  = 0;     // of those, how many land hot
+    int64_t tie_in_cold = 0;     // ... and cold, chosen by expert ID alone
+    double  tie_score   = 0.0;
+};
+
+// Hot = the n_hot highest scores, ties broken by lower expert ID (the order every split in this tree uses).
+// Returns false when the evidence is insufficient: the tied population across the cutoff has zero score (no evidence at all about
+// those experts) or is larger than max_tie. ev is always filled when the vector is well formed (right size, finite, non-negative).
+inline bool amp_expert_ranking_evidence(const std::vector<double> & v, int64_t n_hot, AmpRankEvidence & ev, std::string * why = nullptr, int64_t max_tie = 8) {
+    ev = AmpRankEvidence{};
+    auto fail = [&](const std::string & m) { if (why) *why = m; return false; };
+    const int64_t E = (int64_t) v.size();
+    ev.n_expert = E; ev.n_hot = n_hot;
+    for (double x : v) {
+        if (!std::isfinite(x) || x < 0.0) return fail("non-finite or negative score");
+        ev.events += x;
+        if (x == 0.0) ++ev.n_zero;
+    }
+    if (n_hot <= 0 || n_hot >= E) return true; // everything on one side: nothing to rank
+    std::vector<int64_t> idx((size_t) E);
+    for (int64_t i = 0; i < E; ++i) idx[(size_t) i] = i;
+    // stable by (score desc, id asc)
+    for (int64_t i = 1; i < E; ++i) {
+        const int64_t k = idx[(size_t) i]; int64_t j = i - 1;
+        while (j >= 0 && (v[(size_t) idx[(size_t) j]] < v[(size_t) k])) { idx[(size_t) (j + 1)] = idx[(size_t) j]; --j; }
+        idx[(size_t) (j + 1)] = k;
+    }
+    const double s_last_hot = v[(size_t) idx[(size_t) (n_hot - 1)]], s_first_cold = v[(size_t) idx[(size_t) n_hot]];
+    if (s_last_hot != s_first_cold) return true;
+    ev.tie_score = s_last_hot;
+    for (int64_t r = 0; r < E; ++r) {
+        if (v[(size_t) idx[(size_t) r]] != ev.tie_score) continue;
+        ++ev.tie_size;
+        if (r < n_hot) ++ev.tie_in_hot; else ++ev.tie_in_cold;
+    }
+    if (ev.tie_score == 0.0)
+        return fail(std::to_string((long long) ev.tie_size) + " experts have zero hits and straddle the hot/cold cutoff (" + std::to_string((long long) ev.tie_in_hot) +
+                    " would go hot, " + std::to_string((long long) ev.tie_in_cold) + " cold) purely by expert ID: no evidence ranks them");
+    if (ev.tie_size > max_tie)
+        return fail(std::to_string((long long) ev.tie_size) + " experts tie at " + std::to_string(ev.tie_score) + " hits across the hot/cold cutoff (" + std::to_string((long long) ev.tie_in_hot) +
+                    " hot / " + std::to_string((long long) ev.tie_in_cold) + " cold by expert ID); limit " + std::to_string((long long) max_tie));
+    return true;
+}
+
+// Total routed events must be tokens x top-k (within tol, a fraction). expected <= 0 means "not known" and is itself a failure.
+inline bool amp_routed_events_match(double events, double expected, double tol, std::string * why = nullptr) {
+    if (!(expected > 0.0)) { if (why) *why = "expected routed events (tokens x top-k) not known"; return false; }
+    if (std::fabs(events - expected) > tol * expected) {
+        if (why) *why = "routed events " + std::to_string((long long) events) + " vs tokens x top-k " + std::to_string((long long) expected) + " (tolerance " + std::to_string(tol) + ")";
+        return false;
+    }
+    return true;
+}
+
 } // namespace amp

@@ -4816,7 +4816,7 @@ AmpYaqaSummary amp_run_yaqa_collection(const AmpYaqaOptions & opts) {
         sum.error_msg = "YAQA .ampcal fingerprint mismatch with input model";
         return sum;
     }
-    if ((!opts.ple_path.empty() || cal.version() >= AMPCAL_VERSION) &&
+    if ((!opts.ple_path.empty() || cal.version() >= AMPCAL_VERSION_V3) &&
         (ple_sha != cal.meta().ple_sha256 || ple_sz != cal.meta().ple_file_size)) {
         sum.error_msg = "YAQA .ampcal external PLE fingerprint mismatch (recalibrate with current --ple)";
         return sum;

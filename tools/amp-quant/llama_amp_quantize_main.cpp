@@ -29,6 +29,7 @@
 #include <fstream>
 #include <map>
 #include <set>
+#include <sstream>
 #include <string>
 #include <sstream>
 #include <unordered_set>
@@ -91,6 +92,11 @@ static void print_usage(const char * prog) {
            "  --dump-plan <path>         Write resolved <tensor_name> <ggml_type> plan to file (works with --dry-run)\n"
            "  --plan-file <path>         Override target tensor types from <tensor_name> <ggml_type> plan file\n"
            "  --force-plan               Allow --plan-file overrides to bypass protected-tensor, min-bpw floor, and budget checks\n"
+           "  --cal-all-outputs          Automatic calibration requests an output row for every token (needed when a final FFN is cropped to output rows; automatic for qwen4exp)\n"
+           "  --allow-degraded-cal       Automatic calibration may repeat corpus text / skip the deep-context slice / fall short of --self-gen (loud line)\n"
+           "  --allow-incomplete-routed-cal  Automatic calibration may write a .ampcal with routed layers lacking groups / route mass / gate mass (loud line)\n"
+           "  --allow-low-confidence-ranking  B2 split: accept thin ranking evidence (equal-score experts across the hot/cold cutoff, routed events != tokens x top-k) with a loud warning\n"
+           "  --expert-id-map <file>     Per layer (or '*'): 'layer id0 id1 ...' = original expert id of each local expert of a subset/permuted GGUF; required when --cal has more experts than the tensor\n"
            "  --allow-partial-cal        Allow matching --cal by tensor name/shape on a partial/per-layer input GGUF\n"
            "\nCalibration options:\n"
            "  --cal <file.ampcal>        Reuse precomputed .ampcal calibration file (skips auto-calibration)\n"
@@ -344,6 +350,8 @@ struct ShardHeader {
     uint8_t  payload_sha256[32];
 };
 
+static std::string g_expert_map_canon;   // ENCFIX-A: canonical --expert-id-map text, mixed into shard config hashes
+
 static std::array<uint8_t, 32> compute_shard_config_sha256(
         const std::array<uint8_t, 32> & model_sha,
         bool have_cal,
@@ -362,7 +370,8 @@ static std::array<uint8_t, 32> compute_shard_config_sha256(
         bool allow_unwt,
         ggml_type dst_type) {
     amp::Sha256 s;
-    s.update_str("amp-quant-shard-v5");
+    s.update_str("amp-quant-shard-v6");
+    s.update_str(g_expert_map_canon);
     s.update(model_sha.data(), 32);
     const uint8_t flags = (have_cal ? 1u : 0u) | (enable_fold ? 2u : 0u) | (allow_unwt ? 4u : 0u) |
                           (enc_opts.hess_scale ? 8u : 0u) | (enc_opts.verify_cpu ? 16u : 0u) | (have_yaqa ? 32u : 0u) |
@@ -414,7 +423,8 @@ static std::array<uint8_t, 32> compute_bucket_shard_config_sha256(
         int64_t n_cold,
         const std::vector<uint16_t> & perm) {
     amp::Sha256 s;
-    s.update_str("amp-quant-b2shard-v5");
+    s.update_str("amp-quant-b2shard-v6");
+    s.update_str(g_expert_map_canon);
     s.update(model_sha.data(), 32);
     const uint8_t flags = (have_cal ? 1u : 0u) | (enable_fold ? 2u : 0u) | (allow_unwt ? 4u : 0u) |
                           (enc_opts.hess_scale ? 8u : 0u) | (enc_opts.verify_cpu ? 16u : 0u) | (have_yaqa ? 32u : 0u) |
@@ -1125,6 +1135,9 @@ int main(int argc, char ** argv) {
     std::string plan_file_path;
     bool        force_plan        = false;
     bool        allow_partial_cal = false;
+    bool        allow_incomplete_routed_cal = false;
+    bool        allow_degraded_cal = false;
+    bool        cal_all_outputs = false;
     int64_t     cal_tokens    = 1048576;
     bool        has_cal_tokens = false;
     bool        has_cal_tier   = false;
@@ -1147,6 +1160,8 @@ int main(int argc, char ** argv) {
     bool        no_cal        = false;
     bool        allow_unwt    = false;
     bool        allow_unranked_experts = false; // [B2/M5] explicit override: encode a bucket split without per-expert scores
+    std::string expert_id_map_path;                 // [ENCFIX-A item 9] --expert-id-map: original expert ids of a subset / permuted expert tensor
+    bool        allow_low_conf_rank = false;    // [ENCFIX-A item 3] explicit override: hot/cold ranking evidence is thin (ties across the cutoff, event total off)
     bool        enable_yaqa   = false;
     amp::AmpYaqaLevel  yaqa_level  = amp::AMP_YAQA_TOKEN;
     amp::AmpYaqaTarget yaqa_target = amp::AMP_YAQA_TARGET_FULL;
@@ -1283,6 +1298,9 @@ int main(int argc, char ** argv) {
         else if (a == "--plan-file" && i + 1 < argc)                plan_file_path = argv[++i];
         else if (a == "--force-plan")                               force_plan = true;
         else if (a == "--allow-partial-cal")                        allow_partial_cal = true;
+        else if (a == "--allow-incomplete-routed-cal")              allow_incomplete_routed_cal = true;
+        else if (a == "--allow-degraded-cal")                       allow_degraded_cal = true;
+        else if (a == "--cal-all-outputs")                          cal_all_outputs = true;
         else if (a == "--cal" && i + 1 < argc)                      cal_path      = argv[++i];
         else if ((a == "-f" || a == "--calib-file") && i + 1 < argc) calib_file   = argv[++i];
         else if (a == "--probe-file" && i + 1 < argc)               probe_file    = argv[++i];
@@ -1358,6 +1376,8 @@ int main(int argc, char ** argv) {
         else if (a == "--no-cal")                                   no_cal        = true;
         else if (a == "--allow-unweighted")                         allow_unwt    = true;
         else if (a == "--allow-unranked-experts")                   allow_unranked_experts = true;
+        else if (a == "--allow-low-confidence-ranking")             allow_low_conf_rank = true;
+        else if (a == "--expert-id-map" && i + 1 < argc)            expert_id_map_path = argv[++i];
         else if (a == "--yaqa")                                     enable_yaqa   = true;
         else if (a == "--no-yaqa")                                  { enable_yaqa = false; yaqa_path.clear(); }
         else if (a == "--yaqa-file" && i + 1 < argc)                { yaqa_path = argv[++i]; enable_yaqa = true; }
@@ -1933,6 +1953,27 @@ int main(int argc, char ** argv) {
             arch = gguf_get_val_str(gf_in, kid);
         }
     }
+    // [ENCFIX-A item 9] local expert index -> original expert index for every per-expert calibration signal of the CURRENT tensor
+    std::map<int, std::vector<int64_t>> expert_id_maps;
+    if (!expert_id_map_path.empty()) {
+        std::ifstream mf(expert_id_map_path);
+        if (!mf) { fprintf(stderr, "ERROR: cannot read --expert-id-map '%s'\n", expert_id_map_path.c_str()); cleanup_in(); return 2; }
+        std::string line;
+        while (std::getline(mf, line)) {
+            if (line.empty() || line[0] == '#') continue;
+            std::istringstream ls(line);
+            std::string lay; ls >> lay;
+            int key = -1;
+            if (lay != "*") { char * endp = nullptr; const long lv = std::strtol(lay.c_str(), &endp, 10); if (endp == lay.c_str() || *endp) { fprintf(stderr, "ERROR: bad --expert-id-map line '%s'\n", line.c_str()); cleanup_in(); return 2; } key = (int) lv; }
+            std::vector<int64_t> ids; long long v;
+            while (ls >> v) ids.push_back((int64_t) v);
+            if (ids.empty() || expert_id_maps.count(key)) { fprintf(stderr, "ERROR: --expert-id-map line for layer '%s' is empty or repeated\n", lay.c_str()); cleanup_in(); return 2; }
+            expert_id_maps[key] = std::move(ids);
+        }
+        if (expert_id_maps.empty()) { fprintf(stderr, "ERROR: --expert-id-map '%s' has no lines\n", expert_id_map_path.c_str()); cleanup_in(); return 2; }
+        printf("[llama-amp-quantize] --expert-id-map: %zu layer line(s); local experts are looked up in the calibration by ORIGINAL id\n", expert_id_maps.size());
+        g_expert_map_canon = amp::amp_expert_map_canon(expert_id_maps);   // canonical contents: part of both shard config hashes
+    }
     if ((m5_active || m5_budget_only) && arch != "nemochonk") {
         fprintf(stderr, "ERROR: --m5-plan is only for the NemoChonk architecture (general.architecture = 'nemochonk'); got '%s'\n", arch.c_str());
         cleanup_in();
@@ -2078,6 +2119,9 @@ int main(int argc, char ** argv) {
             copts.high_entropy_weight     = cal_entropy_w;
             copts.high_entropy_nats       = cal_entropy_nats;
             copts.verbose                 = verbose;
+            copts.allow_incomplete_routed_cal = allow_incomplete_routed_cal;
+            copts.allow_degraded_cal      = allow_degraded_cal;
+            copts.cal_all_outputs         = cal_all_outputs;
             copts.progress_cb             = progress_cb;
 
             const std::string want_cfg_hex = amp::amp_compute_cal_cache_hex(model_sha, copts);
@@ -2096,7 +2140,7 @@ int main(int argc, char ** argv) {
             const bool auto_ple_ok = (cal_reader.meta().ple_sha256 == ple_sha && cal_reader.meta().ple_file_size == ple_file_size);
             if (!want_cfg_hex.empty() && do_resume && cfg_matches && fs::exists(auto_cal_path) && cal_reader.open(eff_cal_path, &rerr) &&
                 cal_reader.meta().model_sha256 == model_sha && cal_reader.meta().model_file_size == model_file_size &&
-                (!ple_path.empty() ? auto_ple_ok : (cal_reader.version() < amp::AMPCAL_VERSION || auto_ple_ok))) {
+                (!ple_path.empty() ? auto_ple_ok : (cal_reader.version() < amp::AMPCAL_VERSION_V3 || auto_ple_ok))) {
                 printf("[llama-amp-quantize] Reusing existing calibration '%s' (%llu tokens, %zu probes)\n",
                        eff_cal_path.c_str(), (unsigned long long) cal_reader.meta().n_tokens_cal,
                        cal_reader.meta().probes.size());
@@ -2146,7 +2190,7 @@ int main(int argc, char ** argv) {
                 return 2;
             }
             if (!allow_partial_cal &&
-                (!ple_path.empty() || cal_reader.version() >= amp::AMPCAL_VERSION) &&
+                (!ple_path.empty() || cal_reader.version() >= amp::AMPCAL_VERSION_V3) &&
                 (cal_reader.meta().ple_sha256 != ple_sha || cal_reader.meta().ple_file_size != ple_file_size)) {
                 fprintf(stderr, "ERROR: calibration file '%s' has a different external --ple fingerprint (recalibrate with current --ple)\n",
                         eff_cal_path.c_str());
@@ -2716,6 +2760,8 @@ int main(int argc, char ** argv) {
                (double) alloc.min_alloc_bytes / 1073741824.0, ((double) alloc.budget_bytes - (double) alloc.total_bytes - 16.0 * 1048576.0) / 1073741824.0);
     }
 
+    // [ENCFIX-A item 2] tensors that must be Hessian-weighted: explicit --plan-file V3 overrides, M5-planned and B2-split experts
+    std::unordered_set<std::string> weighted_required_names;
     if (!plan_file_path.empty()) {
         std::ifstream pifs(plan_file_path);
         if (!pifs) {
@@ -2879,6 +2925,7 @@ int main(int argc, char ** argv) {
                 if (req_dt != dt) ++n_changed;
                 dt = req_dt;
                 alloc.target_types[info.name] = dt;
+                if (ai4_v3_is_v3_type(req_dt)) weighted_required_names.insert(info.name);   // asked for by name: no silent unweighted encode
                 ++n_applied;
             }
             alloc.format_counts[ggml_type_name(dt)]++;
@@ -3066,10 +3113,11 @@ int main(int argc, char ** argv) {
         std::unordered_map<int32_t, LayerFfnPreflight> layer_preflight;
         std::unordered_map<int32_t, std::vector<double>> layer_scores;
         std::unordered_map<int32_t, std::string> layer_scores_src; // tensor whose group supplied the ranking counts
+        std::unordered_map<int32_t, double> layer_event_total;
         for (const auto & info : alloc_inputs) {
             if (!info.is_moe_3d || info.layer_idx < 0 || info.ne[2] < 2) continue;
             // [P1 #5] Skip unobserved / MTP MoE layers in explicit B2 planning & missing-score guard.
-            if (!info.observed || (info.role_flags & amp::AMP_ROLE_MTP) != 0u) continue;
+            if ((!info.observed && !m5_active) || (info.role_flags & amp::AMP_ROLE_MTP) != 0u) continue;   // [M5] a plan names its experts even when the .ampcal has no group for them: the weighted-encode guard (missing Hessian) must see them, not skip them
             if (!m5_active && alloc.fixed_tensors.count(info.name) != 0u) continue; // [M5] the plan fixes its expert tensors on purpose; they must still be split
             std::string hn, cn, pn;
             if (!amp::amp_bucket_split_tensor_names(info.name, hn, cn, pn)) continue;
@@ -3125,11 +3173,18 @@ int main(int argc, char ** argv) {
                 const uint32_t gid2 = cal_reader.find_group_for_tensor(info.name);
                 if (gid2 != UINT32_MAX) {
                     amp::AmpHessGroupData hg2;
-                    if (cal_reader.load_hess_group(gid2, hg2) && hg2.n_experts == info.ne[2]) {
+                    auto mit2 = expert_id_maps.find(info.layer_idx);
+                    if (mit2 == expert_id_maps.end()) mit2 = expert_id_maps.find(-1);
+                    const bool has_map2 = (mit2 != expert_id_maps.end());
+                    if (cal_reader.load_hess_group(gid2, hg2) && (hg2.n_experts == info.ne[2] || (has_map2 && (int64_t) mit2->second.size() == info.ne[2]))) {
+                        // [ENC-INT] the ranking scores were gathered through --expert-id-map (ENCFIX-A 9); compare the same gathered view
                         const auto & pc2 = !hg2.raw_expert_counts.empty() ? hg2.raw_expert_counts : hg2.expert_counts;
                         const auto & ls  = layer_scores[info.layer_idx];
-                        bool same = (int64_t) pc2.size() == info.ne[2];
-                        for (int64_t e = 0; same && e < info.ne[2]; ++e) same = (double) pc2[(size_t) e] == ls[(size_t) e];
+                        std::vector<double> sc2; std::string gerr2;
+                        bool same = (int64_t) pc2.size() == hg2.n_experts &&
+                                    amp::amp_gather_expert_scores(pc2, has_map2 ? &mit2->second : nullptr, info.ne[2], sc2, &gerr2) &&
+                                    sc2.size() == ls.size();
+                        for (size_t e = 0; same && e < ls.size(); ++e) same = sc2[e] == ls[e];
                         if (!same) {
                             fprintf(stderr, "ERROR: B2 layer %d: the routing counts of '%s' differ from those of '%s' used for the hot ranking; the calibration groups of one layer disagree on how often each expert was routed (mixed or partial calibration)\n",
                                     info.layer_idx, info.name.c_str(), layer_scores_src[info.layer_idx].c_str());
@@ -3140,23 +3195,35 @@ int main(int argc, char ** argv) {
                 }
             }
             // [P1-13] Use RAW routing counts (stored separately from Kish n_eff in .ampcal v3) for B2 hot-expert popularity ranking!
-            if (have_cal && layer_scores.count(info.layer_idx) == 0) {
+            if (have_cal && !m5_active && layer_scores.count(info.layer_idx) == 0) {   // M5 takes membership from the plan, never from popularity
                 const uint32_t gid = cal_reader.find_group_for_tensor(info.name);
                 if (gid != UINT32_MAX) {
                     amp::AmpHessGroupData hg;
-                    if (cal_reader.load_hess_group(gid, hg) && hg.n_experts == info.ne[2]) {
+                    auto mit = expert_id_maps.find(info.layer_idx);
+                    if (mit == expert_id_maps.end()) mit = expert_id_maps.find(-1);
+                    const bool has_map = (mit != expert_id_maps.end());
+                    if (cal_reader.load_hess_group(gid, hg) && (hg.n_experts == info.ne[2] || (has_map && (int64_t) mit->second.size() == info.ne[2]))) {
+                        if (hg.raw_counts_substituted) {
+                            if (!allow_low_conf_rank) {
+                                fprintf(stderr, "ERROR: B2 layer %d: the .ampcal has no measured raw routing counts (only Kish n_eff copies); hot/cold ranking from it is not routing popularity. Recalibrate, or pass --allow-low-confidence-ranking.\n", info.layer_idx);
+                                cleanup_in();
+                                return 2;
+                            }
+                            fprintf(stderr, "WARNING: *** LOW CONFIDENCE RANKING *** layer %d ranked by Kish n_eff copies, not raw routing counts; --allow-low-confidence-ranking given\n", info.layer_idx);
+                        }
                         const auto & pop_counts = !hg.raw_expert_counts.empty() ? hg.raw_expert_counts : hg.expert_counts;
-                        if ((int64_t) pop_counts.size() == info.ne[2]) {
-                            std::vector<double> sc((size_t) info.ne[2], 0.0);
-                            double sum_sc = 0.0;
-                            for (int64_t e = 0; e < info.ne[2]; ++e) {
-                                sc[(size_t) e] = (double) pop_counts[(size_t) e];
-                                if (std::isfinite(sc[(size_t) e]) && sc[(size_t) e] > 0.0) sum_sc += sc[(size_t) e];
+                        if ((int64_t) pop_counts.size() == hg.n_experts) {
+                            double full_total = 0.0;
+                            for (uint64_t c : pop_counts) full_total += (double) c;
+                            layer_event_total[info.layer_idx] = full_total;   // events of the WHOLE calibrated layer, before any subset is taken
+                            std::vector<double> sc; std::string gerr;
+                            if (!amp::amp_gather_expert_scores(pop_counts, has_map ? &mit->second : nullptr, info.ne[2], sc, &gerr)) {
+                                fprintf(stderr, "ERROR: B2 layer %d: %s\n", info.layer_idx, gerr.c_str());
+                                cleanup_in();
+                                return 2;
                             }
-                            if (sum_sc > 0.0) {
-                                layer_scores[info.layer_idx] = std::move(sc);
-                                layer_scores_src[info.layer_idx] = info.name;
-                            }
+                            layer_scores[info.layer_idx] = std::move(sc);
+                            layer_scores_src[info.layer_idx] = info.name;
                         }
                     }
                 }
@@ -3199,7 +3266,7 @@ int main(int argc, char ** argv) {
         int64_t total_bytes_delta = 0;
         for (const auto & info : alloc_inputs) {
             if (!info.is_moe_3d || info.layer_idx < 0 || info.ne[2] < 2 ||
-                !info.observed || (info.role_flags & amp::AMP_ROLE_MTP) != 0u ||
+                (!info.observed && !m5_active) || (info.role_flags & amp::AMP_ROLE_MTP) != 0u ||
                 (!m5_active && alloc.fixed_tensors.count(info.name) != 0u)) {
                 if (!emitted_names.insert(info.name).second) {
                     fprintf(stderr, "ERROR: duplicate output tensor name '%s'\n", info.name.c_str());
@@ -3251,6 +3318,34 @@ int main(int argc, char ** argv) {
                     fprintf(stderr, "ERROR: B2 bucket plan failed on layer %d: %s\n", info.layer_idx, berr.c_str());
                     cleanup_in();
                     return 2;
+                }
+                {   // [ENCFIX-A item 3] is the evidence enough at THIS cutoff? equal-score experts straddling it would be split by expert ID
+                    std::string ewhy;
+                    amp::AmpRankEvidence ev;
+                    bool ev_ok = amp::amp_expert_ranking_evidence(sc, bp.n_hot, ev, &ewhy);
+                    if (ev_ok && !allow_unranked_experts) {
+                        int64_t topk = 0;
+                        const int64_t uk = gguf_find_key(gf_in, (arch + ".expert_used_count").c_str());
+                        if (uk >= 0) {
+                            switch (gguf_get_kv_type(gf_in, uk)) {
+                                case GGUF_TYPE_UINT32: topk = (int64_t) gguf_get_val_u32(gf_in, uk); break;
+                                case GGUF_TYPE_INT32:  topk = (int64_t) gguf_get_val_i32(gf_in, uk); break;
+                                case GGUF_TYPE_UINT16: topk = (int64_t) gguf_get_val_u16(gf_in, uk); break;
+                                default: break;
+                            }
+                        }
+                        ev_ok = amp::amp_routed_events_match(layer_event_total.count(info.layer_idx) ? layer_event_total[info.layer_idx] : ev.events, (double) topk * (double) cal_reader.meta().n_tokens_cal, 0.01, &ewhy);
+                    }
+                    printf("[llama-amp-quantize] B2 layer %d ranking evidence: %lld zero-hit experts, %lld tied across the hot/cold cutoff (%lld hot / %lld cold by ID), %.0f routed events%s%s\n",
+                           info.layer_idx, (long long) ev.n_zero, (long long) ev.tie_size, (long long) ev.tie_in_hot, (long long) ev.tie_in_cold, ev.events, ev_ok ? "" : "  INSUFFICIENT: ", ev_ok ? "" : ewhy.c_str());
+                    if (!ev_ok && !allow_unranked_experts) {
+                        if (!allow_low_conf_rank) {
+                            fprintf(stderr, "ERROR: B2 bucket split on layer %d: insufficient ranking evidence (%s). Calibrate more tokens; --allow-low-confidence-ranking overrides.\n", info.layer_idx, ewhy.c_str());
+                            cleanup_in();
+                            return 2;
+                        }
+                        fprintf(stderr, "WARNING: *** LOW CONFIDENCE RANKING *** layer %d: %s; --allow-low-confidence-ranking given\n", info.layer_idx, ewhy.c_str());
+                    }
                 }
                 bucket_plans_by_layer[info.layer_idx] = std::move(bp);
             }
@@ -3657,10 +3752,16 @@ int main(int argc, char ** argv) {
     uint32_t cached_gid = UINT32_MAX;
     amp::AmpHessGroupData cached_hess;
     uint64_t n_slices_full_h = 0, n_slices_diag_h = 0, n_slices_unwt = 0;
+    uint64_t n_slice_prov[amp::AMP_PROV_COUNT] = { 0, 0, 0, 0 };   // [ENCFIX-A item 8] measured / shrunk / pooled / isotropic (per-expert slices that had a Hessian)
 
-    auto load_group_hess = [&](const std::string & tname, int64_t K_dim, bool require_v3_hess, bool observed,
+    // [ENCFIX-A item 2] Tensors the plan / bucket split selected for Hessian-weighted encoding. Not being in the calibration topology
+    // ("observed == false") exempts a tensor only when nobody asked for it to be weighted (e.g. an unobserved MTP block under
+    // --quant-unobserved); a planned expert tensor whose group is missing is an error unless --allow-unweighted.
+    const std::vector<int64_t> * cur_expert_map = nullptr;   // map of the CURRENT tensor (set by load_group_hess)
+    auto load_group_hess = [&](const std::string & tname, int64_t K_dim, int64_t E_tensor, bool require_v3_hess, bool observed,
                                bool & has_group_h_out, std::string & err_out) -> bool {
         has_group_h_out = false;
+        cur_expert_map = nullptr;
         const uint32_t gid = have_cal ? cal_reader.find_group_for_tensor(tname) : UINT32_MAX;
         if (gid != UINT32_MAX) {
             if (gid != cached_gid) {
@@ -3672,6 +3773,22 @@ int main(int argc, char ** argv) {
                 cached_gid = gid;
             }
             has_group_h_out = (cached_hess.K == K_dim);
+            if (has_group_h_out && cached_hess.n_experts > 1) {   // any routed tensor, singleton subsets included
+                // The group's expert axis is the ORIGINAL model's. A tensor with another expert count (or an explicitly permuted one)
+                // must say which original expert each local expert is, or local expert 0 would silently get original expert 0's Hessian.
+                const int lay = amp::amp_parse_layer_idx(tname);
+                auto mit = expert_id_maps.find(lay);
+                if (mit == expert_id_maps.end()) mit = expert_id_maps.find(-1);
+                if (mit != expert_id_maps.end()) {
+                    const auto & ids = mit->second;
+                    if (!amp::amp_validate_expert_map(ids, E_tensor, cached_hess.n_experts, &err_out)) { err_out += " (tensor '" + tname + "')"; return false; }
+                    cur_expert_map = &ids;
+                } else if (amp::amp_expert_map_required(E_tensor, cached_hess.n_experts)) {
+                    err_out = "calibration group for '" + tname + "' has " + std::to_string(cached_hess.n_experts) + " experts but the tensor has " + std::to_string(E_tensor) +
+                              ": matching by name and shape would give local expert i the Hessian of ORIGINAL expert i. Pass --expert-id-map with the original expert id of each local expert";
+                    return false;
+                }
+            }
         }
         if (require_v3_hess && have_cal && !has_group_h_out && !allow_unwt && observed) {
             err_out = "missing Hessian in .ampcal for '" + tname +
@@ -3715,16 +3832,17 @@ int main(int argc, char ** argv) {
             return false;
         }
         const bool slice_is_v3 = ai4_v3_is_v3_type(slice_dst_type);
+        const int64_t he = cur_expert_map ? (*cur_expert_map)[(size_t) e] : e; // original expert id for every calibration lookup
         std::vector<double> H_full, h_diag;
         if (has_group_h) {
             const bool h_ok = amp::AmpCalReader::reconstruct_slice_hess(
-                cached_hess, (E_total > 1 ? e : -1), H_full, h_diag);
+                cached_hess, ((E_total > 1 || cur_expert_map) ? he : -1), H_full, h_diag);
             if (!h_ok) {
                 H_full.clear();
                 h_diag.clear();
                 // Strict finite positive-energy diagonal recovery ONLY when exact expert index is in bounds & observed.
-                const bool diag_e_valid = (E_total > 1) ? (e >= 0 && e < cached_hess.n_experts) : (cached_hess.n_experts >= 1);
-                const int64_t diag_e = (E_total > 1) ? e : 0;
+                const bool diag_e_valid = (E_total > 1 || cur_expert_map) ? (he >= 0 && he < cached_hess.n_experts) : (cached_hess.n_experts >= 1);
+                const int64_t diag_e = (E_total > 1 || cur_expert_map) ? he : 0;
                 const bool obs_ok = cached_hess.expert_counts.empty() ||
                                     (diag_e_valid && (size_t) diag_e < cached_hess.expert_counts.size() && cached_hess.expert_counts[(size_t) diag_e] > 0);
                 if (diag_e_valid && obs_ok && (size_t) (diag_e + 1) * (size_t) K_dim <= cached_hess.diag_f64.size()) {
@@ -3742,7 +3860,7 @@ int main(int argc, char ** argv) {
                 if (!h_diag.empty()) {
                     fprintf(stderr, "WARNING: non-finite full Hessian on '%s' slice %lld; falling back to diagonal-only\n",
                             sinfo.name.c_str(), (long long) e);
-                } else if (slice_is_v3 && !allow_unwt && sinfo.observed) {
+                } else if (slice_is_v3 && !allow_unwt && (sinfo.observed || weighted_required_names.count(sinfo.name))) {
                     err_out = "missing/zero-energy/corrupt Hessian on '" + sinfo.name + "' slice " + std::to_string(e) +
                               " (refusing silent unweighted fallback; pass --allow-unweighted to override)";
                     return false;
@@ -3764,6 +3882,7 @@ int main(int argc, char ** argv) {
         if (!H_full.empty())      ++n_slices_full_h;
         else if (!h_diag.empty()) ++n_slices_diag_h;
         else                      ++n_slices_unwt;
+        if (has_group_h && (!H_full.empty() || !h_diag.empty())) ++n_slice_prov[amp::AmpCalReader::slice_provenance(cached_hess, (E_total > 1 || cur_expert_map) ? he : -1)];
 
         // Build per-row diag(H_out) weights for 3D MoE experts (indexed by original expert `e`) and wide 2D diag-A tensors.
         std::vector<float> yaqa_row_w;
@@ -3859,8 +3978,8 @@ int main(int argc, char ** argv) {
                     if (med > 0.0 && (mx / med) <= 500.0) init_d = 0.025;
                 }
             }
-            if (E_total > 1 && has_group_h && (size_t) e < cached_hess.expert_counts.size()) {
-                const double adapted = amp::amp_moe_expert_init_damp(init_d, cached_hess.expert_counts[(size_t) e], K_dim, moe_rare_damp);
+            if (amp::amp_moe_damp_applies(E_total, cur_expert_map != nullptr) && has_group_h && (size_t) he < cached_hess.expert_counts.size()) {
+                const double adapted = amp::amp_moe_expert_init_damp(init_d, cached_hess.expert_counts[(size_t) he], K_dim, moe_rare_damp);
                 if (adapted > init_d + 1e-12) {
                     init_d = adapted;
                     is_rare_adapted = true;
@@ -4108,7 +4227,7 @@ int main(int argc, char ** argv) {
             };
             const bool b2_any_v3 = ai4_v3_is_v3_type(bm.t_hot) || ai4_v3_is_v3_type(bm.t_cold);
             const bool b2_use_yaqa = (have_yaqa && b2_any_v3 && yaqa_reader.has_tensor(info.name));
-            const bool b2_moe_rare = (E > 1 && b2_any_v3 && moe_rare_damp);
+            const bool b2_moe_rare = (amp::amp_moe_damp_applies(E, cur_expert_map != nullptr) && b2_any_v3 && moe_rare_damp);   // a mapped singleton is damped too
             const fs::path b2_shard_p = shard_dir / (amp::sanitize_tensor_filename(info.name) + ".b2shard");
             const std::vector<float> * col_div_b2 = has_col_div ? &fold_plan.col_div_by_tensor.at(info.name) : nullptr;
             const std::vector<float> * row_mul_b2 = has_row_mul ? &fold_plan.row_mul_by_tensor.at(info.name) : nullptr;
@@ -4131,6 +4250,13 @@ int main(int argc, char ** argv) {
             const bool m5_src_only = bm.m5 && (m5_hot.native || m5_hot.repack) && (m5_cold.native || m5_cold.repack);
             std::string m5_rows_txt;   // this tensor's report rows (also stored in the shard, replayed on resume)
             const bool m5_shard = bm.m5 && !m5_src_only;
+            // [ENCFIX-A] resolve + validate the calibration group and --expert-id-map BEFORE any shard lookup, so a resumed shard can never skip them
+            bool has_group_h = false;
+            std::string herr;
+            if (!m5_src_only) weighted_required_names.insert(info.name);
+            if (!m5_src_only && !load_group_hess(info.name, K, E, b2_any_v3, info.observed || weighted_required_names.count(info.name) != 0, has_group_h, herr)) {
+                return fail_write(herr);
+            }
             if (do_resume && !m5_src_only &&
                 (m5_shard ? try_load_m5_shard(b2_shard_p, bm.t_hot, bm.t_cold, K, M, E, b2_cfg_bound, encoded_hot, encoded_cold,
                                               m5_scale_hot, m5_scale_cold, m5_rows_txt)
@@ -4164,12 +4290,7 @@ int main(int argc, char ** argv) {
             fin.read(reinterpret_cast<char *>(raw_in.data()), (std::streamsize) raw_bytes);
             if (!fin || (size_t) fin.gcount() != raw_bytes) return fail_write("short read on " + info.name);
 
-            bool has_group_h = false;
-            std::string herr;
             // [M5] when both groups keep source bytes (native / NVFP4 repack) no Hessian is read: it would be 1 GiB+ of unused data per tensor.
-            if (!m5_src_only && !load_group_hess(info.name, K, b2_any_v3, info.observed, has_group_h, herr)) {
-                return fail_write(herr);
-            }
 
             amp::AmpYaqaFactor yf;
             bool have_yf = false;
@@ -4179,6 +4300,7 @@ int main(int argc, char ** argv) {
             double built_row_damp = -1.0;
             if (b2_use_yaqa) {
                 std::string yerr;
+                if (cur_expert_map) return fail_write("--expert-id-map cannot be combined with YAQA factors (they are indexed by local expert): '" + info.name + "'");
                 if (!yaqa_reader.load_factor(info.name, yf, &yerr)) {
                     return fail_write("failed loading YAQA factor for B2 '" + info.name + "': " + yerr);
                 }
@@ -4295,7 +4417,11 @@ int main(int argc, char ** argv) {
         const std::vector<float> * row_mul_ptr = has_row_mul ? &fold_plan.row_mul_by_tensor.at(info.name) : nullptr;
         const std::array<uint8_t, 32> zero_sha{};
         const bool use_yaqa_tensor = (have_yaqa && is_v3 && yaqa_reader.has_tensor(info.name));
-        const bool moe_rare_damp_active = (E > 1 && is_v3 && moe_rare_damp);
+        {   // [ENCFIX-A] resolve the calibration group + --expert-id-map first: the shard hash below depends on it, and a shard must never skip its validation
+            bool g_ok = false; std::string g_err;
+            if (!load_group_hess(info.name, K, E, is_v3, info.observed || weighted_required_names.count(info.name) != 0, g_ok, g_err)) return fail_write(g_err);
+        }
+        const bool moe_rare_damp_active = (amp::amp_moe_damp_applies(E, cur_expert_map != nullptr) && is_v3 && moe_rare_damp);
         const std::array<uint8_t, 32> shard_cfg_sha = compute_shard_config_sha256(
             model_sha, have_cal, have_cal ? cal_reader.meta_toc_sha256() : zero_sha,
             use_yaqa_tensor, use_yaqa_tensor ? yaqa_reader.toc_sha256() : zero_sha,
@@ -4334,7 +4460,7 @@ int main(int argc, char ** argv) {
         bool has_group_h = false;
         {
             std::string herr;
-            if (!load_group_hess(info.name, K, is_v3, info.observed, has_group_h, herr)) {
+            if (!load_group_hess(info.name, K, E, is_v3, info.observed || weighted_required_names.count(info.name) != 0, has_group_h, herr)) {
                 return fail_write(herr);
             }
         }
@@ -4358,6 +4484,7 @@ int main(int argc, char ** argv) {
         const ai4_v3_row_hess_plan * yaqa_row_ptr = nullptr;
         if (use_yaqa_tensor) {
             std::string yerr;
+            if (cur_expert_map) return fail_write("--expert-id-map cannot be combined with YAQA factors (they are indexed by local expert): '" + info.name + "'");
             if (!yaqa_reader.load_factor(info.name, yf, &yerr)) {
                 return fail_write("failed loading YAQA factor for '" + info.name + "': " + yerr);
             }
@@ -4643,6 +4770,16 @@ int main(int argc, char ** argv) {
                (unsigned long long) m5_rows_written, m5_report_path.empty() ? "" : " -> ", m5_report_path.c_str());
     }
     const double elapsed = std::chrono::duration<double>(std::chrono::steady_clock::now() - t_start).count();
+    printf("[llama-amp-quantize] Hessian provenance of the weighted slices: measured=%llu shrunk(few samples)=%llu pooled(0 samples)=%llu isotropic(0 samples, unaligned)=%llu | unweighted=%llu\n",
+           (unsigned long long) n_slice_prov[amp::AMP_PROV_MEASURED], (unsigned long long) n_slice_prov[amp::AMP_PROV_SHRUNK],
+           (unsigned long long) n_slice_prov[amp::AMP_PROV_POOLED], (unsigned long long) n_slice_prov[amp::AMP_PROV_ISOTROPIC], (unsigned long long) n_slices_unwt);
+    if (n_slice_prov[amp::AMP_PROV_POOLED] + n_slice_prov[amp::AMP_PROV_ISOTROPIC] > 0) {
+        printf("[llama-amp-quantize] NOTE: %llu expert slice(s) had zero calibration samples; their \"Hessian\" is imputed (pooled / constant), not measured\n",
+               (unsigned long long) (n_slice_prov[amp::AMP_PROV_POOLED] + n_slice_prov[amp::AMP_PROV_ISOTROPIC]));
+    }
+    if (n_slices_unwt > 0 && allow_unwt) {
+        fprintf(stderr, "[llama-amp-quantize] WARNING *** --allow-unweighted: %llu slice(s) were encoded WITHOUT a Hessian ***\n", (unsigned long long) n_slices_unwt);
+    }
     printf("[llama-amp-quantize] DONE in %.1f s | encoded=%u resumed=%u copied=%u | slices(fullH=%llu diagH=%llu unwt=%llu) | %.2f GiB -> %s\n",
            elapsed, n_encoded, n_resumed, n_copied,
            (unsigned long long) n_slices_full_h, (unsigned long long) n_slices_diag_h, (unsigned long long) n_slices_unwt,

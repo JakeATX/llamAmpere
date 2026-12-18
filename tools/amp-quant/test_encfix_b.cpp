@@ -11,6 +11,7 @@
 #include "amp_m5_tiers.h"
 #include "amp_mckp_alloc.h"
 #include "amp_portability.h"
+#include "test_encfix_fixture.h"
 
 #include "ggml.h"
 #include "gguf.h"
@@ -147,82 +148,9 @@ static const int64_t LAT = 256, FF = 512, NE = 64, NL = 2;
 static uint32_t g_rng = 4242u;
 static uint32_t rnd() { g_rng = g_rng * 1664525u + 1013904223u; return g_rng >> 8; }
 
-static void make_native(const f::path & out, int salt) {
-    struct ggml_init_params ip = { 96u * 1024u * 1024u, nullptr, false };
-    struct ggml_context * c = ggml_init(ip);
-    struct gguf_context * g = gguf_init_empty();
-    gguf_set_val_str(g, "general.architecture", "nemochonk");
-    gguf_set_val_u32(g, "nemochonk.block_count", (uint32_t) NL);
-    gguf_set_val_u32(g, "nemochonk.attention.head_count_kv", 1u);
-    gguf_set_val_u32(g, "nemochonk.attention.key_length", 256u);
-    gguf_set_val_u32(g, "nemochonk.expert_count", (uint32_t) NE);
-    auto f32 = [&](const char * name, int64_t k, int64_t m) {
-        ggml_tensor * t = (m == 1) ? ggml_new_tensor_1d(c, GGML_TYPE_F32, k) : ggml_new_tensor_2d(c, GGML_TYPE_F32, k, m);
-        ggml_set_name(t, name);
-        float * d = (float *) t->data;
-        for (int64_t i = 0; i < ggml_nelements(t); ++i) d[i] = (m == 1) ? 1.0f : ((float) (rnd() % 2001) - 1000.0f) * 1e-4f;
-        gguf_add_tensor(g, t);
-    };
-    f32("token_embd.weight", LAT, 64);
-    f32("output_norm.weight", LAT, 1);
-    f32("output.weight", LAT, 64);
-    for (int64_t l = 0; l < NL; ++l) {
-        f32(("blk." + std::to_string(l) + ".attn_norm.weight").c_str(), LAT, 1);
-        for (int kind = 1; kind <= 2; ++kind) {
-            const int64_t K = kind == 1 ? LAT : FF, M = kind == 1 ? FF : LAT;
-            ggml_tensor * t = ggml_new_tensor_3d(c, GGML_TYPE_MXFP4, K, M, NE);
-            ggml_set_name(t, ("blk." + std::to_string(l) + (kind == 1 ? ".ffn_up_exps.weight" : ".ffn_down_exps.weight")).c_str());
-            uint8_t * d = (uint8_t *) t->data;
-            const size_t nblk = ggml_nbytes(t) / 17u;
-            for (size_t b = 0; b < nblk; ++b) {
-                d[b * 17] = (uint8_t) (121 + (int) (rnd() % 8u));
-                for (int j = 1; j <= 16; ++j) d[b * 17 + j] = (uint8_t) ((rnd() + (uint32_t) salt) & 0xFF);
-            }
-            gguf_add_tensor(g, t);
-        }
-    }
-    gguf_write_to_file(g, out.string().c_str(), false);
-    gguf_free(g);
-    ggml_free(c);
-}
-
-struct CalOpts { bool probes_all = true; bool drop_down_probe_l1 = false; bool skip_group_l1 = false; };
-
-// Calibration for the native fixture: topology (up + down per layer), a skewed raw-count group per tensor, probes.
-static bool make_cal(const f::path & out, const f::path & model, const CalOpts & co) {
-    std::array<uint8_t, 32> msha{}; uint64_t msz = 0;
-    if (!amp::fingerprint_gguf_header(model, msha, msz)) return false;
-    amp::AmpCalMetadata meta;
-    meta.arch = "nemochonk"; meta.model_file_size = msz; meta.model_sha256 = msha; meta.n_tokens_cal = 1000; meta.n_chunks = 1; meta.n_layers = (uint32_t) NL;
-    uint32_t gid = 0;
-    std::vector<amp::AmpHessGroupData> groups;
-    for (int64_t l = 0; l < NL; ++l) {
-        for (int kind = 1; kind <= 2; ++kind) {
-            amp::AmpTensorRecord tr;
-            tr.name = "blk." + std::to_string(l) + (kind == 1 ? ".ffn_up_exps.weight" : ".ffn_down_exps.weight");
-            tr.ne[0] = kind == 1 ? LAT : FF; tr.ne[1] = kind == 1 ? FF : LAT; tr.ne[2] = NE; tr.ne[3] = 1;
-            tr.layer_idx = (int32_t) l; tr.hess_group_id = gid; tr.role_flags = amp::AMP_ROLE_MOE_EXPERT | amp::AMP_ROLE_FFN; tr.is_moe_3d = 1;
-            meta.topology.tensors.push_back(tr);
-            if (!(co.skip_group_l1 && l == 1)) {
-                amp::AmpHessGroupData g;
-                g.group_id = gid; g.rep_name = tr.name; g.K = tr.ne[0]; g.n_experts = NE; g.kind = amp::AMP_HESS_DIAG_ONLY; g.shared_ntok = 512.0;
-                g.diag_f64.assign((size_t) NE * (size_t) g.K, 1.5);
-                g.expert_counts.resize((size_t) NE); g.raw_expert_counts.resize((size_t) NE);
-                for (int64_t e = 0; e < NE; ++e) { g.raw_expert_counts[(size_t) e] = (uint64_t) (1000 / (1 + ((e * 7 + l * 3) % NE))); g.expert_counts[(size_t) e] = g.raw_expert_counts[(size_t) e] / 2 + 1; }
-                groups.push_back(std::move(g));
-            }
-            if (co.probes_all && !(co.drop_down_probe_l1 && l == 1 && kind == 2)) {
-                amp::AmpProbeRecord pr; pr.tensor_name = tr.name; pr.probe_rel_mse = 0.01; pr.delta_kld = 0.001 * (double) (l + 1) * (double) kind; pr.probe_tokens = 100; pr.layer_idx = (int32_t) l; pr.is_measured = 1;
-                meta.probes.push_back(pr);
-            }
-            ++gid;
-        }
-    }
-    amp::AmpCalWriter w; std::string err;
-    if (!w.open(out.string(), meta, &err)) return false;
-    for (const auto & g : groups) if (!w.write_hess_group(g, &err)) return false;
-    return w.finalize(meta, &err);
-}
+static void make_native(const f::path & out, int salt) { fx_make_native(out, salt, LAT, FF, NE, NL); }
+// n_tokens_cal 4716 = the routed events per layer of the raw counts below, with --topk 1
+static bool make_cal(const f::path & out, const f::path & model, const CalOpts & co) { return fx_make_cal(out, model, co, LAT, FF, NE, NL, 4716u); }
 
 static void write_counts(const f::path & p, bool skip_layer1, bool dup) {
     std::ofstream o(p);
@@ -271,52 +199,52 @@ static void test_cli(const std::string & self, const f::path & work) {
     // ---- plan: evidence ----
     const f::path counts_ok = work / "counts_ok.tsv", counts_miss = work / "counts_miss.tsv", counts_dup = work / "counts_dup.tsv";
     write_counts(counts_ok, false, false); write_counts(counts_miss, true, false); write_counts(counts_dup, false, true);
-    const std::string common = P + " --cal " + q(cal) + " -m " + q(model) + " --hot mx4 --cold aif25 --expert-bits 4.25 --err-table " + q(scan_ok);
+    const std::string common = P + " --topk 1 --cal " + q(cal) + " -m " + q(model) + " --hot mx4 --cold aif25 --expert-bits 4.25 --topk 1 --err-table " + q(scan_ok); // [ENC-INT] ENCFIX-A: the routed-event total must be vouched for (tokens x top-k)
     const f::path plan = work / "ok.m5plan";
     CHECK(run_shell(common + " --out " + q(plan) + redirect(log("p1.log"))) == 0, "plan from complete evidence succeeds");
     amp::AmpM5Plan pl; std::string err;
     CHECK(amp::amp_m5_read_plan(plan.string(), pl, nullptr, nullptr, &err) && pl.version == 2 && pl.body_checked && !pl.ev_model.empty() && !pl.ev_cal.empty() && !pl.ev_err.empty(),
           "the plan is bound to model, calibration and error table");
-    CHECK(run_shell(common + " --counts " + q(counts_ok) + " --out " + q(work / "p2.m5plan") + redirect(log("p2.log"))) == 0, "plan with a complete counts file succeeds");
-    CHECK(run_shell(common + " --counts " + q(counts_miss) + " --out " + q(work / "p3.m5plan") + redirect(log("p3.log"))) != 0 && has(read_all(log("p3.log")), "does not cover"),
+    CHECK(run_shell(common + " --counts " + q(counts_ok) + " --tokens 4716 --out " + q(work / "p2.m5plan") + redirect(log("p2.log"))) == 0, "plan with a complete counts file succeeds");
+    CHECK(run_shell(common + " --counts " + q(counts_miss) + " --tokens 4716 --out " + q(work / "p3.m5plan") + redirect(log("p3.log"))) != 0 && has(read_all(log("p3.log")), "does not cover"),
           "counts missing a MoE layer is refused (no mixing with calibration counts)");
-    CHECK(run_shell(common + " --counts " + q(counts_dup) + " --out " + q(work / "p4.m5plan") + redirect(log("p4.log"))) != 0 && has(read_all(log("p4.log")), "twice"), "duplicate counts rows are refused, not summed");
-    CHECK(run_shell(P + " --cal " + q(cal_partial) + " -m " + q(model) + " --hot mx4 --cold aif25 --expert-bits 4.25 --err-table " + q(scan_ok) + " --out " + q(work / "p5.m5plan") + redirect(log("p5.log"))) != 0 &&
+    CHECK(run_shell(common + " --counts " + q(counts_dup) + " --tokens 4716 --out " + q(work / "p4.m5plan") + redirect(log("p4.log"))) != 0 && has(read_all(log("p4.log")), "more than one row"), "duplicate counts rows are refused, not summed");
+    CHECK(run_shell(P + " --topk 1 --cal " + q(cal_partial) + " -m " + q(model) + " --hot mx4 --cold aif25 --expert-bits 4.25 --err-table " + q(scan_ok) + " --out " + q(work / "p5.m5plan") + redirect(log("p5.log"))) != 0 &&
           has(read_all(log("p5.log")), "lack a measured probe"), "a layer with a missing down probe is refused");
-    CHECK(run_shell(P + " --cal " + q(cal_noprobe) + " -m " + q(model) + " --hot mx4 --cold aif25 --expert-bits 4.25 --err-table " + q(scan_ok) + " --out " + q(work / "p6.m5plan") + redirect(log("p6.log"))) != 0,
+    CHECK(run_shell(P + " --topk 1 --cal " + q(cal_noprobe) + " -m " + q(model) + " --hot mx4 --cold aif25 --expert-bits 4.25 --err-table " + q(scan_ok) + " --out " + q(work / "p6.m5plan") + redirect(log("p6.log"))) != 0,
           "a calibration without any probe is refused (no silent flat sensitivity)");
-    CHECK(run_shell(P + " --cal " + q(cal_noprobe) + " -m " + q(model) + " --no-sens --hot mx4 --cold aif25 --expert-bits 4.25 --err-table " + q(scan_ok) + " --out " + q(work / "p7.m5plan") + redirect(log("p7.log"))) == 0 &&
+    CHECK(run_shell(P + " --topk 1 --cal " + q(cal_noprobe) + " -m " + q(model) + " --no-sens --hot mx4 --cold aif25 --expert-bits 4.25 --err-table " + q(scan_ok) + " --out " + q(work / "p7.m5plan") + redirect(log("p7.log"))) == 0 &&
           has(read_all(log("p7.log")), "WARNING: --no-sens"), "--no-sens is the explicit, loud way to plan on flat sensitivity");
-    CHECK(run_shell(P + " --cal " + q(cal_other) + " -m " + q(model) + " --hot mx4 --cold aif25 --expert-bits 4.25 --err-table " + q(scan_ok) + " --out " + q(work / "p8.m5plan") + redirect(log("p8.log"))) != 0 &&
+    CHECK(run_shell(P + " --topk 1 --cal " + q(cal_other) + " -m " + q(model) + " --hot mx4 --cold aif25 --expert-bits 4.25 --err-table " + q(scan_ok) + " --out " + q(work / "p8.m5plan") + redirect(log("p8.log"))) != 0 &&
           has(read_all(log("p8.log")), "wrong model"), "a calibration of another model is refused against --model");
     // error table: none / wrong model / missing rows
-    CHECK(run_shell(P + " --cal " + q(cal) + " -m " + q(model) + " --hot mx4 --cold aif25 --expert-bits 4.25 --out " + q(work / "e1.m5plan") + redirect(log("e1.log"))) != 0 && has(read_all(log("e1.log")), "no --err-table"),
+    CHECK(run_shell(P + " --topk 1 --cal " + q(cal) + " -m " + q(model) + " --hot mx4 --cold aif25 --expert-bits 4.25 --out " + q(work / "e1.m5plan") + redirect(log("e1.log"))) != 0 && has(read_all(log("e1.log")), "no --err-table"),
           "a non-native tier without an error table is refused (no power-law default)");
-    CHECK(run_shell(P + " --cal " + q(cal) + " -m " + q(model) + " --hot mx4 --cold aif25 --expert-bits 4.25 --err-synthetic-fallback --out " + q(work / "e2.m5plan") + redirect(log("e2.log"))) == 0, "--err-synthetic-fallback is the explicit override");
+    CHECK(run_shell(P + " --topk 1 --cal " + q(cal) + " -m " + q(model) + " --hot mx4 --cold aif25 --expert-bits 4.25 --err-synthetic-fallback --out " + q(work / "e2.m5plan") + redirect(log("e2.log"))) == 0, "--err-synthetic-fallback is the explicit override");
     {   // drop every row of layer 1 expert 5 (up and down)
         std::ifstream in(scan_ok); std::ofstream o(work / "err_gap.tsv"); std::string line;
         while (std::getline(in, line)) { if (line.rfind("1\t5\t", 0) == 0) continue; o << line << "\n"; }
     }
-    CHECK(run_shell(P + " --cal " + q(cal) + " -m " + q(model) + " --hot mx4 --cold aif25 --expert-bits 4.25 --err-table " + q(work / "err_gap.tsv") + " --out " + q(work / "e3.m5plan") + redirect(log("e3.log"))) != 0 &&
+    CHECK(run_shell(P + " --topk 1 --cal " + q(cal) + " -m " + q(model) + " --hot mx4 --cold aif25 --expert-bits 4.25 --err-table " + q(work / "err_gap.tsv") + " --out " + q(work / "e3.m5plan") + redirect(log("e3.log"))) != 0 &&
           has(read_all(log("e3.log")), "incomplete"), "an error table with a missing expert is refused");
     {   // duplicate an up row
         std::ifstream in(scan_ok); std::ofstream o(work / "err_dup.tsv"); std::string line, first;
         while (std::getline(in, line)) { o << line << "\n"; if (first.empty() && line.rfind("0\t0\taif25\t", 0) == 0) { first = line; o << line << "\n"; } }
     }
-    CHECK(run_shell(P + " --cal " + q(cal) + " -m " + q(model) + " --hot mx4 --cold aif25 --expert-bits 4.25 --err-table " + q(work / "err_dup.tsv") + " --out " + q(work / "e4.m5plan") + redirect(log("e4.log"))) != 0,
+    CHECK(run_shell(P + " --topk 1 --cal " + q(cal) + " -m " + q(model) + " --hot mx4 --cold aif25 --expert-bits 4.25 --err-table " + q(work / "err_dup.tsv") + " --out " + q(work / "e4.m5plan") + redirect(log("e4.log"))) != 0,
           "an error table with a duplicated up row is refused");
     {   // table from another model
         std::string t = read_all(scan_ok); const size_t p0 = t.find("# model_fingerprint ");
         if (p0 != std::string::npos) t.replace(p0 + 20, 8, "deadbeef");
         std::ofstream o(work / "err_other.tsv", std::ios::binary); o << t;
     }
-    CHECK(run_shell(P + " --cal " + q(cal) + " -m " + q(model) + " --hot mx4 --cold aif25 --expert-bits 4.25 --err-table " + q(work / "err_other.tsv") + " --out " + q(work / "e5.m5plan") + redirect(log("e5.log"))) != 0 &&
+    CHECK(run_shell(P + " --topk 1 --cal " + q(cal) + " -m " + q(model) + " --hot mx4 --cold aif25 --expert-bits 4.25 --err-table " + q(work / "err_other.tsv") + " --out " + q(work / "e5.m5plan") + redirect(log("e5.log"))) != 0 &&
           has(read_all(log("e5.log")), "not bound"), "an error table made from another model is refused");
     {   // native mx4 rows in the table are ignored (error stays 0)
         std::ofstream o(work / "err_mx.tsv", std::ios::binary); o << read_all(scan_ok);
         for (int l = 0; l < NL; ++l) for (int e = 0; e < NE; ++e) { o << l << "\t" << e << "\tmx4\t0.9\tup\t-\t-\t-\t-\t-\t-\n"; o << l << "\t" << e << "\tmx4\t0.9\tdown\t-\t-\t-\t-\t-\t-\n"; }
     }
-    CHECK(run_shell(P + " --cal " + q(cal) + " -m " + q(model) + " --hot mx4 --cold aif25 --expert-bits 4.25 --err-table " + q(work / "err_mx.tsv") + " --out " + q(work / "e6.m5plan") + redirect(log("e6.log"))) == 0,
+    CHECK(run_shell(P + " --topk 1 --cal " + q(cal) + " -m " + q(model) + " --hot mx4 --cold aif25 --expert-bits 4.25 --err-table " + q(work / "err_mx.tsv") + " --out " + q(work / "e6.m5plan") + redirect(log("e6.log"))) == 0,
           "rows for the native tier do not break the plan (they are ignored)");
 
     // ---- uniform arm: inventory from the model ----
@@ -332,9 +260,9 @@ static void test_cli(const std::string & self, const f::path & work) {
           "budget-only prints the expert bytes left after the protected non-expert tensors");
     CHECK(has(read_all(bud), "expert_bytes_max ") && has(read_all(bud), "hot_total_max "), "budget file written");
     CHECK(run_shell(qc + " --m5-budget-only --target-bytes 20000" + redirect(log("b2.log"))) != 0 && has(read_all(log("b2.log")), "INFEASIBLE"), "an infeasible target fails with the numbers");
-    CHECK(run_shell(P + " --cal " + q(cal) + " -m " + q(model) + " --hot mx4 --cold aif25 --budget-file " + q(bud) + " --err-table " + q(scan_ok) + " --out " + q(work / "pb1.m5plan") + redirect(log("pb1.log"))) == 0,
+    CHECK(run_shell(P + " --topk 1 --cal " + q(cal) + " -m " + q(model) + " --hot mx4 --cold aif25 --budget-file " + q(bud) + " --err-table " + q(scan_ok) + " --out " + q(work / "pb1.m5plan") + redirect(log("pb1.log"))) == 0,
           "a plan with no explicit budget uses the budget file");
-    CHECK(run_shell(P + " --cal " + q(cal) + " -m " + q(model) + " --hot mx4 --cold aif25 --expert-bytes 999999999 --budget-file " + q(bud) + " --err-table " + q(scan_ok) + " --out " + q(work / "pb2.m5plan") + redirect(log("pb2.log"))) != 0 &&
+    CHECK(run_shell(P + " --topk 1 --cal " + q(cal) + " -m " + q(model) + " --hot mx4 --cold aif25 --expert-bytes 999999999 --budget-file " + q(bud) + " --err-table " + q(scan_ok) + " --out " + q(work / "pb2.m5plan") + redirect(log("pb2.log"))) != 0 &&
           has(read_all(log("pb2.log")), "INFEASIBLE") && has(read_all(log("pb2.log")), "shortfall"), "a request above the budget file fails with the shortfall");
 
     // plan binding at the encoder
@@ -383,6 +311,7 @@ static void test_b2(const std::string & self, const f::path & work) {
         struct gguf_context * g = gguf_init_empty();
         gguf_set_val_str(g, "general.architecture", "qwen4exp");
         gguf_set_val_u32(g, "qwen4exp.block_count", 1u);
+        gguf_set_val_u32(g, "qwen4exp.expert_used_count", 1u);
         gguf_set_val_u32(g, "qwen4exp.attention.head_count_kv", 4u);
         gguf_set_val_u32(g, "qwen4exp.attention.key_length", 128u);
         gguf_add_tensor(g, mk("token_embd.weight", 512, 64, 1));
@@ -402,7 +331,7 @@ static void test_b2(const std::string & self, const f::path & work) {
     {   // calibration with distinct raw counts for the two projections' groups: B2 must refuse a layer whose groups disagree
         std::array<uint8_t, 32> msha{}; uint64_t msz = 0;
         amp::fingerprint_gguf_header(src, msha, msz);
-        amp::AmpCalMetadata meta; meta.arch = "qwen4exp"; meta.model_file_size = msz; meta.model_sha256 = msha; meta.n_tokens_cal = 512; meta.n_chunks = 1; meta.n_layers = 1;
+        amp::AmpCalMetadata meta; meta.arch = "qwen4exp"; meta.model_file_size = msz; meta.model_sha256 = msha; meta.n_tokens_cal = 1290; meta.n_chunks = 1; meta.n_layers = 1; // [ENC-INT] 1290 = routed events per layer of the raw counts below, with top-k 1 (ENCFIX-A evidence rule)
         amp::AmpTensorRecord t0, t1;
         t0.name = "blk.0.ffn_gate_up_exps.weight"; t0.ne[0] = 512; t0.ne[1] = 128; t0.ne[2] = 8; t0.layer_idx = 0; t0.hess_group_id = 0; t0.role_flags = amp::AMP_ROLE_MOE_EXPERT | amp::AMP_ROLE_FFN; t0.is_moe_3d = 1;
         t1.name = "blk.0.ffn_down_exps.weight";    t1.ne[0] = 512; t1.ne[1] = 64;  t1.ne[2] = 8; t1.layer_idx = 0; t1.hess_group_id = 1; t1.role_flags = amp::AMP_ROLE_MOE_EXPERT | amp::AMP_ROLE_FFN; t1.is_moe_3d = 1;

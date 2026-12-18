@@ -6552,6 +6552,7 @@ static void test_v10_unified_integration_seams(const std::string & self_exe, boo
             struct gguf_context * mgf = gguf_init_empty();
             gguf_set_val_str(mgf, "general.architecture", "qwen4exp");
             gguf_set_val_u32(mgf, "qwen4exp.block_count", 1u);
+            gguf_set_val_u32(mgf, "qwen4exp.expert_used_count", 2u); // [ENCFIX-A item 3] B2 checks routed events == tokens x top-k
             gguf_set_val_u32(mgf, "qwen4exp.attention.head_count_kv", 4u);
             gguf_set_val_u32(mgf, "qwen4exp.attention.key_length", 128u);
             gguf_add_tensor(mgf, make_2d("token_embd.weight", 512, 64));
@@ -6595,7 +6596,7 @@ static void test_v10_unified_integration_seams(const std::string & self_exe, boo
                 g.shared_ntok = 512.0;
                 g.diag_f64.assign(8u * 512u, 2.0);
                 g.expert_counts     = { 95, 85, 50, 50, 50, 50,  20,  25 }; // Kish n_eff
-                g.raw_expert_counts = { 100, 90, 50, 50, 50, 50, 500, 400 }; // Raw routing counts
+                g.raw_expert_counts = { 100, 90, 40, 40, 40, 40, 350, 324 }; // Raw routing counts; total 1024 = 512 tokens x top-2
                 return g;
             };
             amp::AmpCalWriter w;
