@@ -200,6 +200,14 @@ static inline int32_t llama_moe_cache_prior_drain(std::vector<uint8_t> & dirty, 
     return n;
 }
 
+// Pure attach predicate shared by build_moe_ffn (unit-tested directly): the prior may only bias a router whose experts the
+// cache really serves. experts_bound: the call's expert tensors resolve to a cache layer (the same lookup
+// build_moe_cache_slots() does); extra_branch: a second expert branch fed by the same router logits (GroveMoE adjugate
+// experts), which the cache never binds and whose selection must stay unbiased; admits: every bucket admits the batch shape.
+static inline bool llama_moe_cache_prior_attach_ok(bool experts_bound, bool extra_branch, bool admits) {
+    return experts_bound && !extra_branch && admits;
+}
+
 // Pure Cache-Prior eligibility (production: llama_moe_cache::cache_prior_exec_begin): only a GENERATION-tagged call
 // of 1..8 rows. Position and output counts cannot tell a one-token prompt continuation from decode, the tag can.
 static inline bool llama_moe_cache_prior_eligible(bool generation_tag, int64_t n_tokens) {

@@ -4141,7 +4141,21 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
     if (moe_cache != nullptr && moe_cache->cache_prior_enabled() && selected_experts == nullptr &&
             !cparams.embeddings && !weight_before_ffn &&
             n_tokens >= 1 && n_tokens <= 8 && n_tokens == n_outputs &&
-            moe_cache->cache_prior_admits(il, n_tokens, n_expert_used)) {
+            llama_moe_cache_prior_attach_ok(
+                // the same binding lookup as build_moe_cache_slots(); a B2 router sees its experts through the two buckets
+                [&]() {
+                    auto bound = [&](ggml_tensor * dn, ggml_tensor * gu, ggml_tensor * gt) {
+                        const ggml_tensor * rw = dn ? dn : (gu ? gu : gt);
+                        return moe_cache->layer_for_experts(rw, il) >= 0;
+                    };
+                    if (moe_bucket.on()) {
+                        return bound(moe_bucket.down[0], moe_bucket.gate_up[0], moe_bucket.gate[0]) ||
+                               bound(moe_bucket.down[1], moe_bucket.gate_up[1], moe_bucket.gate[1]);
+                    }
+                    return bound(down_exps, gate_up_exps, gate_exps);
+                }(),
+                arch == LLM_ARCH_GROVEMOE && n_expert != hparams.n_expert,
+                moe_cache->cache_prior_admits(il, n_tokens, n_expert_used))) {
         ggml_tensor * prior_b = moe_cache->get_cache_prior_bias(il);
         if (prior_b != nullptr && prior_b->ne[0] == selection_probs->ne[0]) {
             if (moe_prior_inp == nullptr) {

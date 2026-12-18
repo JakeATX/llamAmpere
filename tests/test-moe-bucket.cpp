@@ -1016,6 +1016,21 @@ static int test_cache_prior_routing(ggml_backend_t cpu) {
         return 0;
     };
 
+    // attach contract of the production predicate (build_moe_ffn passes the real binding lookup, arch and cache admission):
+    // the GroveMoE adjugate branch (unbound chunk experts, same router logits) and any unbound router never get the prior
+    CHECK(llama_moe_cache_prior_attach_ok(true,  false, true),  "a bound, admitted router gets the prior");
+    CHECK(!llama_moe_cache_prior_attach_ok(false, false, true), "a router whose experts the cache does not bind stays unbiased");
+    CHECK(!llama_moe_cache_prior_attach_ok(true,  true,  true), "GroveMoE adjugate branch stays unbiased");
+    CHECK(!llama_moe_cache_prior_attach_ok(true,  false, false), "a batch shape the cache rejects stays unbiased");
+    {
+        // an unattached router is the stock graph: same selection and weights as the OFF path
+        std::vector<std::vector<int32_t>> i_off, i_unb; std::vector<std::vector<float>> w_off, w_unb;
+        if (run_ggml_router(nullptr, 1, { { true, 1 } }, i_off, w_off) != 0) return 1;
+        const bool attach = llama_moe_cache_prior_attach_ok(false, true, true); // adjugate: not attached
+        if (run_ggml_router(attach ? &bonus_active : nullptr, 1, { { true, 1 } }, i_unb, w_unb) != 0) return 1;
+        CHECK(i_off[0] == i_unb[0] && w_off[0] == w_unb[0], "an unattached (adjugate) router routes exactly as with the prior OFF");
+    }
+
     // eligibility contract of the production predicate
     CHECK(!llama_moe_cache_prior_eligible(false, 1),  "an untagged/PROMPT one-token call (cropped prefill, prompt continuation) is unbiased");
     CHECK(!llama_moe_cache_prior_eligible(false, 4),  "an untagged/PROMPT four-row call with logits for every row is unbiased");

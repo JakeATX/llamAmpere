@@ -97,17 +97,6 @@ static bool kld_top10_agree() {
     return on;
 }
 
-// [CACHE-PRIOR] same rule as the cache's parse_prior_env: a finite value > 0 (an explicit 0 / empty / junk = prior OFF)
-static bool prior_env_positive(const char * name) {
-    const char * v = getenv(name);
-    if (v == nullptr || v[0] == '\0') {
-        return false;
-    }
-    char * end = nullptr;
-    const float f = strtof(v, &end);
-    return end != v && std::isfinite(f) && f > 0.0f;
-}
-
 static int integer_env(const char * name, int fallback, int minimum = 1) {
     const char * value = getenv(name);
     if (!value) return fallback;
@@ -460,6 +449,12 @@ int main(int argc, char ** argv) {
         LOG_INF("KLD_SCORE_BATCH=%d: prefix of %d tokens at -b %d, then batches of %d\n", score_batch, first_scored, n_batch, score_batch);
     }
 
+    const bool decode_tag = integer_env("KLD_DECODE_TAG", 0, 0) == 1;
+    if (decode_tag) {
+        LOG_INF("KLD_DECODE_TAG=1: scored batches are tagged GENERATION (use the same setting in every arm)\n");
+    } else if (getenv("LLAMA_MOE_CACHE_PRIOR_BONUS") != nullptr || getenv("LLAMA_MOE_CACHE_PRIOR_RAM_BONUS") != nullptr) {
+        LOG_WRN("Cache-Prior env set but KLD_DECODE_TAG is not 1: scored batches are untagged, the prior never applies here\n");
+    }
     for (int start = 0, end = 0; start < n_tokens; start = end) {
         if (score_batch > 0 && start >= first_scored) {
             end = std::min(n_tokens, start + score_batch);
@@ -475,10 +470,10 @@ int main(int argc, char ** argv) {
             common_batch_add(batch, tokens[i], i, {0}, want);
             if (want) scored_idx.push_back(i - start);
         }
-        // [CACHE-PRIOR] scored batches are teacher-forced decode steps: tag them GENERATION so the opt-in router prior
-        // (LLAMA_MOE_CACHE_PRIOR_BONUS / _RAM_BONUS set) applies to them and never to the prefix. No env = no tag.
-        if (score_batch > 0 && start >= first_scored &&
-                (prior_env_positive("LLAMA_MOE_CACHE_PRIOR_BONUS") || prior_env_positive("LLAMA_MOE_CACHE_PRIOR_RAM_BONUS"))) {
+        // KLD_DECODE_TAG=1: scored batches are teacher-forced decode steps, tagged GENERATION (the prefix never is). The tag
+        // does not depend on any Cache-Prior env: set it identically for baseline and candidate arms, because GENERATION
+        // also arms other decode-only features (the lossy --moe-keep-map trunk keep) and the arms must differ only in the prior.
+        if (score_batch > 0 && start >= first_scored && decode_tag) {
             llama_set_next_decode_phase(ctx, LLAMA_DECODE_PHASE_GENERATION);
         }
         if (llama_decode(ctx, batch) != 0) {
