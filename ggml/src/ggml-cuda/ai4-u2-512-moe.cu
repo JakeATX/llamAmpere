@@ -2,6 +2,7 @@
 // Zero edits to common.cuh; minimal dispatch hooks in ai4.cu.
 #include "ai4-u2-512-moe.cuh"
 #include "ai4-kern.cuh"
+#include "q4fast-v10-moe.cuh"
 #include "ggml-impl.h"
 
 #include <atomic>
@@ -461,6 +462,10 @@ bool ggml_cuda_ai4_u2_512_decode_id_try(
         float                     * y_out,
         int M, int K, int n_tok, int n_used, int ne11, int n_expert,
         bool has_y_into) {
+    if (ggml_cuda_q4_v10_u2_512_dgroup_try(
+            ctx, src0, ids, xq, xs, y_out, M, K, n_tok, n_used, ne11, n_expert, has_y_into)) {
+        return true;
+    }
     if (!ai4_u2_512_moe::decode_enabled()) {
         return false;
     }

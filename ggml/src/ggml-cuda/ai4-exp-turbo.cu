@@ -4,6 +4,7 @@
 #include "ai4-exp-dgroup.cuh"
 #include "ai4-qwen4-fast.cuh"
 #include "ai4-kern.cuh"
+#include "q4fast-v10-moe.cuh"
 #include "mu-groups.cuh"
 
 #include <algorithm>
@@ -787,6 +788,14 @@ bool ggml_cuda_ai4_exp_turbo_mu_groups(
         const int ne11, const int n_expert) {
     if (!ai4_exp_turbo::turbo_enabled() || n_tok <= 8 || n_tok > ai4_exp_turbo::turbo_max_n()) {
         return false;
+    }
+    const bool is_u2_512 = ggml_cuda_q4_v10_u2_dgroup_enabled() &&
+        (t == GGML_TYPE_AIT4_U2_512 || t == GGML_TYPE_AIT3_U2_512 || t == GGML_TYPE_AIT2_U2_512) &&
+        K == 512 && M > 0 && (M % 64) == 0 && n_used > 0 && (n_used & (n_used - 1)) == 0 &&
+        (int64_t) n_used * n_tok <= 256 && n_expert > 0 && (ne11 == n_used || ne11 == 1);
+    if (is_u2_512) {
+        const auto & dev = ggml_cuda_info().devices[ctx.device];
+        return GGML_CUDA_CC_IS_NVIDIA(dev.cc) && ampere_mma_available(dev.cc);
     }
     if (t != GGML_TYPE_AIT4_U && t != GGML_TYPE_AIT3_U && t != GGML_TYPE_AIT2_U) {
         return false;
