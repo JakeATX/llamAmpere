@@ -38,6 +38,12 @@ struct Args {
     uint64_t expert_bytes = 0;
     int hot_step = 32, min_hot = 32, min_cold = 32;
     bool no_sens = false;
+    // ranking evidence (ENCFIX-A item 3)
+    int64_t topk = 0;               // experts used per token; with --tokens (or a counts header, or the .ampcal token count) gives the expected routed events
+    int64_t tokens = 0;             // tokens behind a header-less --counts file
+    double  events_tol = 0.01;      // allowed relative gap between routed events and tokens x top-k
+    int64_t max_cutoff_tie = 8;     // largest equal-score population allowed across the hot/cold cutoff
+    bool    allow_low_conf = false; // --allow-low-confidence-ranking
 };
 
 void usage() {
@@ -45,6 +51,8 @@ void usage() {
            "   or, for the all-one-tier control arm only: --uniform-tier aif25 --uniform-plan-out file   (no --out, no budget, no split)\n"
            "              (--expert-bits 3.26 | --expert-bytes N) [--err-table scan.tsv] [--hot-step 32] [--min-hot 32] [--min-cold 32]\n"
            "              [--latent 768 --ff 4096 --experts 512] [--no-sens] [--uniform-plan-out f --uniform-tier aif25]\n"
+           "evidence:     --topk K (experts used per token; required with --cal, with a header-less --counts, and to check a trace header)  --tokens N (header-less --counts)\n"
+           "              [--events-tol 0.01] [--max-cutoff-tie 8] [--allow-low-confidence-ranking]   counts must have exactly one row per expert per layer\n"
            "tiers: %s\n", amp::amp_m5_tier_names().c_str());
 }
 
@@ -54,6 +62,7 @@ bool parse(int argc, char ** argv, Args & a) {
         auto nx = [&]() -> const char * { return (i + 1 < argc) ? argv[++i] : nullptr; };
         const char * v = nullptr;
         if (k == "--no-sens") { a.no_sens = true; continue; }
+        if (k == "--allow-low-confidence-ranking") { a.allow_low_conf = true; continue; }
         if (!(v = nx())) return false;
         if      (k == "--cal")                a.cal = v;
         else if (k == "--counts")             a.counts = v;
@@ -71,6 +80,10 @@ bool parse(int argc, char ** argv, Args & a) {
         else if (k == "--hot-step")           a.hot_step = std::atoi(v);
         else if (k == "--min-hot")            a.min_hot = std::atoi(v);
         else if (k == "--min-cold")           a.min_cold = std::atoi(v);
+        else if (k == "--topk")               a.topk = std::atoll(v);
+        else if (k == "--tokens")             a.tokens = std::atoll(v);
+        else if (k == "--events-tol")         a.events_tol = std::atof(v);
+        else if (k == "--max-cutoff-tie")     a.max_cutoff_tie = std::atoll(v);
         else return false;
     }
     // --out (split plan) needs a budget; --uniform-plan-out alone (the all-one-tier control) needs neither a budget nor a split
@@ -136,24 +149,57 @@ int main(int argc, char ** argv) {
 
     // ---- usage counts per layer ---------------------------------------------------------------------------
     std::map<int, std::vector<double>> usage;
+    double expected_events = 0.0;                   // tokens x top-k per layer, 0 = not known
+    std::string events_src = "not known";
     if (!a.counts.empty()) {
         std::ifstream f(a.counts);
         if (!f) { fprintf(stderr, "ERROR: cannot read --counts '%s'\n", a.counts.c_str()); return 2; }
         std::string line;
+        std::map<int, std::vector<uint8_t>> seen;   // exactly one explicit row per (layer, expert)
+        int64_t h_tokens = 0, h_topk = 0, h_experts = 0, h_layers = 0;
         while (std::getline(f, line)) {
-            if (line.empty() || line[0] == '#') continue;
+            if (line.empty()) continue;
+            if (line[0] == '#') {                   // "# m5trace counts v2 phase all tokens N topk K experts E layers L"
+                std::istringstream hs(line.substr(1));
+                std::string w;
+                while (hs >> w) {
+                    long long x = 0;
+                    if (w == "tokens" && (hs >> x)) h_tokens = x;
+                    else if (w == "topk" && (hs >> x)) h_topk = x;
+                    else if (w == "experts" && (hs >> x)) h_experts = x;
+                    else if (w == "layers" && (hs >> x)) h_layers = x;
+                }
+                continue;
+            }
             std::istringstream ss(line);
             long long l, e; double c;
-            if (!(ss >> l >> e >> c) || e < 0 || e >= a.n_expert) { fprintf(stderr, "ERROR: bad counts line '%s'\n", line.c_str()); return 2; }
+            if (!(ss >> l >> e >> c) || e < 0 || e >= a.n_expert || !std::isfinite(c) || c < 0.0) { fprintf(stderr, "ERROR: bad counts line '%s'\n", line.c_str()); return 2; }
             auto & v = usage[(int) l];
-            if (v.empty()) v.assign((size_t) a.n_expert, 0.0);
-            v[(size_t) e] += c;
+            auto & sn = seen[(int) l];
+            if (v.empty()) { v.assign((size_t) a.n_expert, 0.0); sn.assign((size_t) a.n_expert, 0); }
+            if (sn[(size_t) e]) { fprintf(stderr, "ERROR: --counts has more than one row for layer %lld expert %lld; exactly one count per expert is required (duplicates are not summed)\n", l, e); return 2; }
+            sn[(size_t) e] = 1;
+            v[(size_t) e] = c;
         }
+        for (const auto & kv : seen) {
+            int64_t missing = 0, first = -1;
+            for (int64_t e = 0; e < a.n_expert; ++e) if (!kv.second[(size_t) e]) { ++missing; if (first < 0) first = e; }
+            if (missing) { fprintf(stderr, "ERROR: --counts layer %d has no row for %lld of %lld experts (first missing: expert %lld); a missing expert is not a zero count\n", kv.first, (long long) missing, (long long) a.n_expert, (long long) first); return 2; }
+        }
+        if (h_experts && h_experts != a.n_expert) { fprintf(stderr, "ERROR: --counts header says %lld experts, --experts is %lld\n", (long long) h_experts, (long long) a.n_expert); return 2; }
+        if (h_layers && h_layers != (int64_t) usage.size()) { fprintf(stderr, "ERROR: --counts header says %lld layers, the file has rows for %zu\n", (long long) h_layers, usage.size()); return 2; }
+        const int64_t tk = a.topk > 0 ? a.topk : h_topk, tn = a.tokens > 0 ? a.tokens : h_tokens;
+        if (a.topk > 0 && h_topk > 0 && a.topk != h_topk) { fprintf(stderr, "ERROR: --topk %lld disagrees with the counts header (%lld)\n", (long long) a.topk, (long long) h_topk); return 2; }
+        if (tk > 0 && tn > 0) { expected_events = (double) tk * (double) tn; events_src = "counts header / flags: tokens " + std::to_string((long long) tn) + " x top-k " + std::to_string((long long) tk); }
     }
     amp::AmpCalReader cal;
     std::map<int, double> sens;
     if (!a.cal.empty()) {
         if (!cal.open(a.cal, &err)) { fprintf(stderr, "ERROR: --cal: %s\n", err.c_str()); return 2; }
+        if (a.counts.empty() && a.topk > 0 && cal.meta().n_tokens_cal > 0) {
+            expected_events = (double) a.topk * (double) cal.meta().n_tokens_cal;
+            events_src = ".ampcal tokens " + std::to_string((unsigned long long) cal.meta().n_tokens_cal) + " x top-k " + std::to_string((long long) a.topk);
+        }
         for (const auto & tr : cal.meta().topology.tensors) {
             if (tr.name.find(".ffn_up_exps.weight") == std::string::npos || tr.layer_idx < 0) continue;
             if (usage.count(tr.layer_idx) == 0) {
@@ -162,6 +208,11 @@ int main(int argc, char ** argv) {
                 if (gid == UINT32_MAX || !cal.load_hess_group(gid, hg, &err) || hg.n_experts != a.n_expert) {
                     fprintf(stderr, "ERROR: no per-expert group for %s in the .ampcal (%s)\n", tr.name.c_str(), err.c_str());
                     return 2;
+                }
+                if (hg.raw_counts_substituted) {
+                    fprintf(stderr, "%s '%s': this .ampcal (v%u) has no measured raw routing counts, only Kish n_eff copies; usage ranking from it is not routing popularity%s\n",
+                            a.allow_low_conf ? "WARNING *** LOW CONFIDENCE RANKING ***" : "ERROR:", tr.name.c_str(), (unsigned) cal.version(), a.allow_low_conf ? "" : " (recalibrate, or --allow-low-confidence-ranking)");
+                    if (!a.allow_low_conf) return 2;
                 }
                 const auto & cnt = !hg.raw_expert_counts.empty() ? hg.raw_expert_counts : hg.expert_counts;
                 std::vector<double> v((size_t) a.n_expert, 0.0);
@@ -195,6 +246,23 @@ int main(int argc, char ** argv) {
             fprintf(stderr, "ERROR: %d layer(s) have absent or flat usage; a plan from it would rank experts by ID order. Recalibrate / re-trace (no override).\n", n_bad);
             return 2;
         }
+    }
+    {   // total routed events per layer must be tokens x top-k; without a known expectation the counts cannot be vouched for
+        int n_ev_bad = 0;
+        for (const auto & kv : usage) {
+            if (a.out.empty()) break; // uniform control plan only: no ranking happens, nothing to vouch for
+            double tot = 0.0; for (double x : kv.second) tot += x;
+            std::string why;
+            if (!amp::amp_routed_events_match(tot, expected_events, a.events_tol, &why)) {
+                ++n_ev_bad;
+                fprintf(stderr, "%s layer %d: %s (%s)\n", a.allow_low_conf ? "WARNING *** LOW CONFIDENCE RANKING ***" : "ERROR:", kv.first, why.c_str(), events_src.c_str());
+            }
+        }
+        if (n_ev_bad && !a.allow_low_conf) {
+            fprintf(stderr, "ERROR: %d layer(s) have routed-event totals that do not match tokens x top-k (give --topk and the token count, or fix the trace; --allow-low-confidence-ranking overrides)\n", n_ev_bad);
+            return 2;
+        }
+        if (!n_ev_bad && !a.out.empty()) printf("[llama-m5-plan] routed events per layer match tokens x top-k (%s, tolerance %.3g)\n", events_src.c_str(), a.events_tol);
     }
     double sens_mean = 0.0; int n_s = 0;
     for (auto & kv : sens) { sens_mean += kv.second; ++n_s; }
@@ -263,6 +331,27 @@ int main(int argc, char ** argv) {
     amp::AmpM5Plan plan, whole;
     if (!amp::amp_m5_plan_experts(layers, opt, plan, &err)) { fprintf(stderr, "ERROR: %s\n", err.c_str()); return 2; }
     plan.tier_hot = t_hot.name; plan.tier_cold = t_cold.name;
+    {   // evidence at the cutoff the planner actually chose: do equal-score experts straddle it? (ID order would then pick the cold ones)
+        int n_tie_bad = 0;
+        for (size_t i = 0; i < layers.size(); ++i) {
+            std::vector<double> gain((size_t) a.n_expert);
+            for (int64_t e = 0; e < a.n_expert; ++e)
+                gain[(size_t) e] = layers[i].usage[(size_t) e] * layers[i].sens * (layers[i].err_cold[(size_t) e] - layers[i].err_hot[(size_t) e]);
+            for (double & x : gain) if (x < 0.0) x = 0.0;
+            amp::AmpRankEvidence ev; std::string why;
+            const bool ok = amp::amp_expert_ranking_evidence(gain, plan.layers[i].n_hot, ev, &why, a.max_cutoff_tie);
+            printf("[llama-m5-plan] cutoff layer %2d: hot %lld, zero-hit experts %lld, ties across the cutoff %lld (%lld hot / %lld cold by ID)%s%s\n", layers[i].layer_idx,
+                   (long long) plan.layers[i].n_hot, (long long) ev.n_zero, (long long) ev.tie_size, (long long) ev.tie_in_hot, (long long) ev.tie_in_cold, ok ? "" : "  INSUFFICIENT: ", ok ? "" : why.c_str());
+            if (!ok) ++n_tie_bad;
+        }
+        if (n_tie_bad) {
+            if (!a.allow_low_conf) {
+                fprintf(stderr, "ERROR: %d layer(s) have too little evidence at the hot/cold cutoff (the split would follow expert-ID order). Calibrate/trace more tokens. No plan written; --allow-low-confidence-ranking overrides.\n", n_tie_bad);
+                return 2;
+            }
+            fprintf(stderr, "WARNING *** LOW CONFIDENCE RANKING *** %d layer(s): hot/cold membership among tied experts is decided by expert ID; --allow-low-confidence-ranking given\n", n_tie_bad);
+        }
+    }
     const bool have_whole = amp::amp_m5_plan_whole_layer(layers, opt, whole, nullptr);
     if (!amp::amp_m5_write_plan(a.out, plan, a.latent, a.ff, &err)) { fprintf(stderr, "ERROR: %s\n", err.c_str()); return 2; }
 

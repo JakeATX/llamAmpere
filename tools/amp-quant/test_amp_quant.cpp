@@ -6552,6 +6552,7 @@ static void test_v10_unified_integration_seams(const std::string & self_exe, boo
             struct gguf_context * mgf = gguf_init_empty();
             gguf_set_val_str(mgf, "general.architecture", "qwen4exp");
             gguf_set_val_u32(mgf, "qwen4exp.block_count", 1u);
+            gguf_set_val_u32(mgf, "qwen4exp.expert_used_count", 2u); // [ENCFIX-A item 3] B2 checks routed events == tokens x top-k
             gguf_set_val_u32(mgf, "qwen4exp.attention.head_count_kv", 4u);
             gguf_set_val_u32(mgf, "qwen4exp.attention.key_length", 128u);
             gguf_add_tensor(mgf, make_2d("token_embd.weight", 512, 64));
@@ -6620,7 +6621,7 @@ static void test_v10_unified_integration_seams(const std::string & self_exe, boo
                 g.shared_ntok = 512.0;
                 g.diag_f64.assign(8u * 512u, 2.0);
                 g.expert_counts     = { 95, 85, 50, 50, 50, 50,  20,  25 }; // Kish n_eff
-                g.raw_expert_counts = { 100, 90, 50, 50, 50, 50, 500, 400 }; // Raw routing counts
+                g.raw_expert_counts = { 100, 90, 40, 40, 40, 40, 350, 324 }; // Raw routing counts; total 1024 = 512 tokens x top-2
                 return g;
             };
             amp::AmpCalWriter w;
@@ -7135,6 +7136,36 @@ static void test_m5_encode_cli(const std::string & self_exe, bool cpu_only) {
         AMP_CHECK(run_shell(base + " -m \"" + src_str.string() + "\" --m5-plan \"" + plan_mx.string() + "\" --dry-run > \"" + (work / "s.log").string() + "\" 2>&1") != 0 &&
                   read_all(work / "s.log").find("not a scalar integer") != std::string::npos, "M5 CLI: a string expert_count is refused with a diagnostic");
         AMP_CHECK(run_shell(base + " -m \"" + src_i32.string() + "\" --m5-plan \"" + plan_mx.string() + "\" --dry-run > \"" + (work / "i.log").string() + "\" 2>&1") == 0, "M5 CLI: an INT32 expert_count is read correctly");
+    }
+    // [ENCFIX-A item 2] A real calibration that has NO routed-expert groups must not turn the planned AIF25 cold experts into unweighted
+    // encodes: the tensors are "unobserved" (absent from the topology), but the plan asked for weighted encoding.
+    {
+        const f::path cal_noexp = work / "noexp.ampcal";
+        {
+            std::array<uint8_t, 32> msha{};
+            uint64_t msz = 0;
+            AMP_CHECK(amp::fingerprint_gguf_header(src_ok.string(), msha, msz), "ENCFIX-A item 2: fingerprint src_ok");
+            amp::AmpCalMetadata meta;
+            meta.arch = "nemochonk"; meta.model_file_size = msz; meta.model_sha256 = msha; meta.n_tokens_cal = 1024; meta.n_chunks = 1; meta.n_layers = (uint32_t) NL;
+            amp::AmpTensorRecord tr;
+            tr.name = "output.weight"; tr.ne[0] = LAT; tr.ne[1] = 64; tr.ne[2] = 1; tr.ne[3] = 1; tr.layer_idx = -1; tr.hess_group_id = 0;
+            tr.role_flags = amp::AMP_ROLE_OUTPUT;
+            meta.topology.tensors = { tr };
+            amp::AmpHessGroupData g;
+            g.group_id = 0; g.rep_name = tr.name; g.K = LAT; g.n_experts = 1; g.kind = amp::AMP_HESS_FULL_TRIU; g.shared_ntok = 1024.0;
+            g.shared_triu_f32.assign((size_t) (LAT * (LAT + 1) / 2), 0.0f);
+            for (int64_t r = 0, pos = 0; r < LAT; ++r) { g.shared_triu_f32[(size_t) pos] = 1.0f; pos += LAT - r; }
+            g.diag_f64.assign((size_t) LAT, 1.0);
+            amp::AmpCalWriter w; std::string cerr;
+            AMP_CHECK(w.open(cal_noexp.string(), meta, &cerr) && w.write_hess_group(g, &cerr) && w.finalize(meta, &cerr), "ENCFIX-A item 2: write an .ampcal without expert groups");
+        }
+        const std::string cal_cmd = "\"" + q_exe.string() + "\" --cal \"" + cal_noexp.string() + "\" --no-fold --quality fast --smoke-tokens 0 --bpw 4 --keep-structural-full" +
+                                    std::string(cpu_only ? " --cpu-only -t 4" : "") + " -m \"" + src_ok.string() + "\" --m5-plan \"" + plan_mx.string() + "\"";
+        const f::path o_nw = work / "noexp_w.gguf", l_nw = work / "noexp_w.log", o_uw = work / "noexp_uw.gguf", l_uw = work / "noexp_uw.log";
+        const int rc_nw = run_shell(cal_cmd + " -o \"" + o_nw.string() + "\" > \"" + l_nw.string() + "\" 2>&1");
+        AMP_CHECK(rc_nw != 0 && read_all(l_nw).find("missing Hessian") != std::string::npos, "ENCFIX-A item 2: planned AIF25 cold experts without a calibration group are refused (no silent unweighted encode)");
+        const int rc_uw = run_shell(cal_cmd + " --allow-unweighted -o \"" + o_uw.string() + "\" > \"" + l_uw.string() + "\" 2>&1");
+        AMP_CHECK(rc_uw == 0, "ENCFIX-A item 2: --allow-unweighted is the explicit override and still works");
     }
     // E. the all-one-tier control plan from the handoff's exact command shape (no --out, no budget, no split)
     {
