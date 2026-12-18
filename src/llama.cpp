@@ -1,4 +1,5 @@
 #include "llama.h"
+#include "llama-moe-routelog.h"
 
 #include "llama-ext.h"
 #include "llama-impl.h"
@@ -415,6 +416,13 @@ static struct llama_model * llama_model_load_from_file_impl(
         std::vector<std::string> & splits,
         FILE * file,
         struct llama_model_params params) {
+    {   // opt-in routed-expert log: only an allowlisted process (llama-perplexity) may have LLAMA_MOE_ROUTE_LOG set
+        std::string routelog_msg;
+        if (llama_moe_routelog_refusal(routelog_msg)) {
+            LLAMA_LOG_ERROR("%s: %s\n", __func__, routelog_msg.c_str());
+            return nullptr;
+        }
+    }
     {
         int n_sources_defined = 0;
         if (metadata != nullptr) {

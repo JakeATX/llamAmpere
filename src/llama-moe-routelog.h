@@ -26,6 +26,7 @@
 
 #include "ggml.h"
 #include "ggml-backend.h"
+#include "llama.h"
 
 #include <cstdint>
 #include <cstdio>
@@ -51,6 +52,22 @@
 #else
 #  include <unistd.h>
 #endif
+
+// Process-wide opt-in: LLAMA_MOE_ROUTE_LOG is honoured ONLY when the process called llama_moe_routelog_allow() (the dedicated
+// llama-perplexity main() does, before any model load). Everywhere else a set variable is a hard refusal (model load returns
+// null with an error), so no other tool (cli, server, bench, ...) can ever publish a calibration log. The allowlist state lives
+// in exactly ONE place: llama_moe_routelog_allow()/llama_moe_routelog_allowed(), defined in libllama (llama-context.cpp).
+static inline bool llama_moe_routelog_env_requested() {
+    const char * p = getenv("LLAMA_MOE_ROUTE_LOG");
+    return p && *p && strcmp(p, "0") != 0 && strcmp(p, "off") != 0;
+}
+// true (and msg filled) when the environment asks for the log but this process did not opt in
+static inline bool llama_moe_routelog_refusal(std::string & msg, bool allowed = llama_moe_routelog_allowed()) {
+    if (allowed || !llama_moe_routelog_env_requested()) return false;
+    msg = std::string("LLAMA_MOE_ROUTE_LOG is set (") + getenv("LLAMA_MOE_ROUTE_LOG") + ") but this program is not allowed to write a routed-expert calibration log "
+          "(only llama-perplexity is); refusing to load the model so nothing is published. Unset LLAMA_MOE_ROUTE_LOG.";
+    return true;
+}
 
 static inline uint64_t llama_moe_routelog_next_uid() {
     static std::atomic<uint64_t> n{0};
@@ -125,7 +142,8 @@ struct llama_moe_routelog {
     llama_moe_routelog(llama_moe_routelog && o) noexcept : layers(std::move(o.layers)), path(std::move(o.path)), calls(o.calls), every(o.every), bound_uid(o.bound_uid), rejected(o.rejected), failures(o.failures) {}
     ~llama_moe_routelog() { finish(); }
 
-    bool enabled() const { return !path.empty(); }
+    // on only when configured AND the process opted in (the single library-side flag)
+    bool enabled() const { return !path.empty() && llama_moe_routelog_allowed(); }
 
     void init_from_env() {
         const char * p = getenv("LLAMA_MOE_ROUTE_LOG");

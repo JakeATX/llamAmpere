@@ -296,6 +296,25 @@ static int update6_tests() {
         CHECK(r != std::string::npos && pp != std::string::npos && r < pp && sv.find("return 1;", r) < pp, "server main refuses before parsing / loading and returns non-zero");
         set_env("LLAMA_MOE_ROUTE_LOG", "off");
     }
+    // R12 scope (rest): not-allowlisted refusal text via the shared helper, hook adds no node when off, and the wiring
+    {
+        set_env("LLAMA_MOE_ROUTE_LOG", "/tmp/should-not-be-written.json");
+        std::string msg;
+        CHECK(llama_moe_routelog_refusal(msg, /*allowed=*/false) && msg.find("refusing to load the model") != std::string::npos, "refusal helper (allowed=false)");
+        msg.clear();
+        CHECK(!llama_moe_routelog_refusal(msg), "this process is allowlisted: no refusal");
+        set_env("LLAMA_MOE_ROUTE_LOG", "off");
+        auto slurp2 = [](const std::string & f) { std::ifstream i(f); std::stringstream x; x << i.rdbuf(); return x.str(); };
+        const std::string ll = slurp2(std::string(LLAMA_SRC_DIR) + "/src/llama.cpp"), pm = slurp2(std::string(LLAMA_SRC_DIR) + "/tools/perplexity/main.cpp");
+        const size_t fi = ll.find("static struct llama_model * llama_model_load_from_file_impl("), rf = ll.find("llama_moe_routelog_refusal(routelog_msg)", fi);
+        CHECK(fi != std::string::npos && rf != std::string::npos && rf - fi < 800 && ll.find("return nullptr;", rf) - rf < 300, "llama_model_load_from_file_impl refuses first");
+        CHECK(pm.find("llama_moe_routelog_allow();") != std::string::npos && pm.find("llama_moe_routelog_allow();") < pm.find("return llama_perplexity("), "perplexity main() opts in before loading");
+#ifndef _WIN32
+        size_t n_allow = 0; std::string cmd = "grep -rl 'llama_moe_routelog_allow()' " + std::string(LLAMA_SRC_DIR) + "/tools " + std::string(LLAMA_SRC_DIR) + "/common 2>/dev/null";
+        FILE * pf = popen(cmd.c_str(), "r"); char line[1024]; while (pf && fgets(line, sizeof line, pf)) n_allow++; if (pf) pclose(pf);
+        CHECK(n_allow == 1, "exactly one tool (perplexity main.cpp) opts in");
+#endif
+    }
     // finish() contract: success, empty, invalid-only, failed export, repeated finalization
     {
         llama_moe_routelog lg; lg.path = jp;
@@ -328,6 +347,34 @@ static int update6_tests() {
 }
 
 int main() {
+    // PHASE 1, BEFORE the process opts in (simulated cli / bench / embedded server): a set LLAMA_MOE_ROUTE_LOG is refused by the
+    // REAL library model loader, the logger stays off and nothing is published
+    {
+        const char * ghost = "test-moe-routelog.json";   // same name the later tests use (the logger singleton may be shared with libllama)
+        remove(ghost);
+        set_env("LLAMA_MOE_ROUTE_LOG", ghost);
+        static std::string captured;
+        llama_log_set([](ggml_log_level, const char * t, void *) { captured += t; }, nullptr);
+        CHECK(!llama_moe_routelog_allowed(), "library: process has not opted in");
+        llama_backend_init();
+        llama_model_params mp = llama_model_default_params();
+        CHECK(llama_model_load_from_file("/nonexistent/model.gguf", mp) == nullptr, "load fails");
+        CHECK(captured.find("not allowed to write a routed-expert calibration log") != std::string::npos, "NOT allowlisted: the library loader REFUSES with the clear message");
+        llama_moe_routelog na; na.init_from_env();
+        CHECK(!na.enabled() && llama_moe_routelog_enabled() == false, "NOT allowlisted: logger off (local and library copies)");
+        CHECK(na.finish().empty() && !std::ifstream(ghost).good(), "NOT allowlisted: nothing published");
+        // PHASE 2: the allow() call path (as llama-perplexity main() does) flips the library state: no refusal, logger on
+        llama_moe_routelog_allow();
+        CHECK(llama_moe_routelog_allowed(), "library: opted in after llama_moe_routelog_allow()");
+        captured.clear();
+        CHECK(llama_model_load_from_file("/nonexistent/model.gguf", mp) == nullptr, "load still fails (missing file)");
+        CHECK(captured.find("not allowed to write") == std::string::npos, "allowlisted: the loader does NOT refuse (fails later on the missing file)");
+        llama_moe_routelog al; al.init_from_env();
+        CHECK(al.enabled() && al.path == ghost, "allowlisted: logger enabled from the env");
+        llama_log_set(nullptr, nullptr);
+        set_env("LLAMA_MOE_ROUTE_LOG", "off");
+        remove(ghost);
+    }
     const int64_t E = 8, K = 3, T = 5;
     const char * path = "test-moe-routelog.json";
     remove(path);

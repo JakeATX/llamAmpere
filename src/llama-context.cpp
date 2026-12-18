@@ -20860,6 +20860,16 @@ void llama_moe_cache_request_end(llama_context * ctx) {
     }
 }
 
+static std::atomic<bool> g_moe_routelog_allowed{false};   // the ONLY allowlist state
+
+void llama_moe_routelog_allow(void) {
+    g_moe_routelog_allowed = true;
+}
+
+bool llama_moe_routelog_allowed(void) {
+    return g_moe_routelog_allowed.load();
+}
+
 bool llama_moe_routelog_enabled(void) {
     return llama_moe_routelog::get().enabled();
 }
