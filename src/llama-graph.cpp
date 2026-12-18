@@ -4283,11 +4283,14 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
         const auto dev = [](const ggml_tensor * w) {
             return w != nullptr && w->buffer != nullptr && !ggml_backend_buffer_is_host(w->buffer);
         };
-        const bool plain_ok = !moe_bucket.on() ? (dev(up_exps) && dev(down_exps)) :
+        const ggml_tensor * m5_w1[2] = { up_exps, down_exps };
+        const ggml_tensor * m5_w4[4] = { moe_bucket.up[0], moe_bucket.down[0], moe_bucket.up[1], moe_bucket.down[1] };
+        const bool plain_ok = !moe_bucket.on() ? (dev(up_exps) && dev(down_exps) && llama_m5_moe_same_cuda_buft(m5_w1, 2)) :
             (dev(moe_bucket.up[0]) && dev(moe_bucket.down[0]) && dev(moe_bucket.up[1]) && dev(moe_bucket.down[1]) &&
              !moe_bucket.gate[0] && !moe_bucket.gate[1] && !moe_bucket.gate_up[0] && !moe_bucket.gate_up[1] &&
-             !moe_bucket.up_s[0] && !moe_bucket.up_s[1] && !moe_bucket.down_s[0] && !moe_bucket.down_s[1] && !moe_bucket.gate_s[0] && !moe_bucket.gate_s[1]);
-        const bool ok = llama_m5_moe_fused_enabled() && plain_ok && !gate_exps && !gate_up_exps && !weight_before_ffn &&
+             !moe_bucket.up_s[0] && !moe_bucket.up_s[1] && !moe_bucket.down_s[0] && !moe_bucket.down_s[1] && !moe_bucket.gate_s[0] && !moe_bucket.gate_s[1] &&
+             llama_m5_moe_same_cuda_buft(m5_w4, 4));
+        const bool ok = llama_m5_moe_fused_enabled() && plain_ok && model.split_mode() != LLAMA_SPLIT_MODE_TENSOR && llama_m5_eps_ok(req.eps) && !gate_exps && !gate_up_exps && !weight_before_ffn &&
             !moe_defer_reduce && !skip_router && moe_hot.hot_map == nullptr && !moe_split.on() &&
             moe_onechain_bank == nullptr && moe_route_skip == nullptr && res->get_b1_ffn_phase() == 0 &&
             (loras == nullptr || loras->empty()) && (!hadamard_rotations || hadamard_rotations->empty()) &&

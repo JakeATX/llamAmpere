@@ -63,14 +63,17 @@ int main() {
     ggml_cgraph * gf = ggml_new_graph(ctx);
     ggml_build_forward_expand(gf, rows);
     ggml_build_forward_expand(gf, ref);
-    ggml_graph_compute_with_ctx(ctx, gf, 2);
+    CHECK(ggml_graph_compute_with_ctx(ctx, gf, 2) == GGML_STATUS_SUCCESS);
 
     // the NextN host extraction copies consecutive rows of a contiguous tensor: emulate exactly that
     std::vector<float> got(E * T), want(E * T);
     memcpy(got.data(), rows->data, got.size() * sizeof(float));
     memcpy(want.data(), ref->data, want.size() * sizeof(float));
     double worst = 0;
-    for (size_t i = 0; i < got.size(); ++i) { worst = std::max(worst, (double) std::fabs(got[i] - want[i])); }
+    for (size_t i = 0; i < got.size(); ++i) {
+        CHECK(std::isfinite(got[i]) && std::isfinite(want[i])); // a NaN must fail, not be skipped by max()
+        worst = std::max(worst, (double) std::fabs(got[i] - want[i]));
+    }
     printf("rows copied one after the other vs plain reads: max abs diff %.3g\n", worst);
     CHECK(worst < 1e-4);
     // the strided view read as consecutive bytes (the bug) must differ for rows >= 1: the test has teeth
@@ -94,6 +97,14 @@ int main() {
     CHECK(!llama_m5_moe_norm_ok(nullptr, 768));
     CHECK(llama_m5_moe_norm_ok(nvw, 768));                // a contiguous F32 view of the right width is fine
     CHECK(!llama_m5_moe_norm_ok(nstr, 768));              // two rows
+
+    // eps validator (the constructors assert; the loader rejects bad metadata): finite and non-negative only
+    CHECK(llama_m5_eps_ok(0.0f) && llama_m5_eps_ok(1e-5f));
+    CHECK(!llama_m5_eps_ok(-1.0f) && !llama_m5_eps_ok(NAN) && !llama_m5_eps_ok(INFINITY));
+    // buffer types: a tensor without a buffer, or a CPU buffer, is never a fused-expert candidate
+    const ggml_tensor * hosts[2] = { n32, n32 };
+    CHECK(!llama_m5_moe_same_cuda_buft(hosts, 2));
+    CHECK(!llama_m5_moe_same_cuda_buft(hosts, 0));
 
     ggml_free(ctx);
     if (failures) { fprintf(stderr, "test-m5-wire: %d failure(s)\n", failures); return 1; }

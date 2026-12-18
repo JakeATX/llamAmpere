@@ -35,7 +35,9 @@
 #include "ggml.h"
 #include "ggml-backend.h"
 
+#include <cmath>
 #include <cstdlib>
+#include <cstring>
 #include <vector>
 
 #include "llama-moe-bucket.h"
@@ -75,6 +77,29 @@ static inline bool llama_m5_moe_neg_id_ok(ggml_type t) {
 static inline bool llama_m5_moe_norm_ok(const ggml_tensor * norm_w, int64_t n) {
     return norm_w != nullptr && norm_w->type == GGML_TYPE_F32 && ggml_is_contiguous(norm_w) && ggml_nelements(norm_w) == n &&
            norm_w->ne[0] == n;
+}
+
+// RMS epsilon of the fused ops: the constructors assert finite and non-negative (the plain build_norm does not)
+static inline bool llama_m5_eps_ok(float eps) {
+    return std::isfinite(eps) && eps >= 0.0f;
+}
+
+// every expert tensor of a fused group sits in a CUDA buffer type and all of them in the same one (one device): the CUDA op
+// rejects sources of another device, and a CPU fallback would copy whole expert stacks
+static inline bool llama_m5_moe_same_cuda_buft(const ggml_tensor * const * w, int n) {
+    ggml_backend_buffer_type_t b0 = nullptr;
+    for (int i = 0; i < n; ++i) {
+        if (w[i] == nullptr || w[i]->buffer == nullptr) {
+            return false;
+        }
+        ggml_backend_buffer_type_t b = ggml_backend_buffer_get_type(w[i]->buffer);
+        const char * nm = b ? ggml_backend_buft_name(b) : nullptr;
+        if (b == nullptr || nm == nullptr || strncmp(nm, "CUDA", 4) != 0 || (b0 != nullptr && b != b0)) {
+            return false;
+        }
+        b0 = b;
+    }
+    return n > 0;
 }
 
 static constexpr int64_t LLAMA_M5_MOE_MAX_ROUTES = 1024; // = M5_MAX_ROUTES in m5-moe-kern.cuh

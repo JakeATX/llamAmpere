@@ -39,6 +39,9 @@ public:
 
 void llama_model_nemochonk::load_arch_hparams(llama_model_loader & ml) {
     ml.get_key(LLM_KV_ATTENTION_LAYERNORM_RMS_EPS,  hparams.f_norm_rms_eps);
+    if (!llama_m5_eps_ok(hparams.f_norm_rms_eps)) {
+        throw std::runtime_error("nemochonk: attention.layer_norm_rms_epsilon must be finite and >= 0");
+    }
     ml.get_key(LLM_KV_ATTENTION_LAYERNORM_EPS,      hparams.f_norm_eps);
     ml.get_key(LLM_KV_ATTENTION_INDEXER_HEAD_COUNT, hparams.indexer_n_head);
     ml.get_key(LLM_KV_ATTENTION_INDEXER_KEY_LENGTH, hparams.indexer_head_size);
@@ -580,7 +583,7 @@ llama_model_nemochonk::graph::graph(const llm_graph_params & params) :
     // [M5-WIRE-MOE] fused residual (LLAMA_M5_RES_FUSED=1, lane M5-RES): every write and the read(s) that follow it are one
     // GGML_OP_M5_RES node (73 launches per token instead of about 520). Used only when every stream tensor of every layer is
     // F32 of the documented shape, no LoRA is attached and the embedding is F32; else the plain loop below runs unchanged.
-    bool m5_res_ok = llama_m5_res_fused_enabled() && n_stream == 3 && x->type == GGML_TYPE_F32 && ggml_is_contiguous(x) &&
+    bool m5_res_ok = llama_m5_res_fused_enabled() && model.split_mode() != LLAMA_SPLIT_MODE_TENSOR && llama_m5_eps_ok(hparams.f_norm_rms_eps) && n_stream == 3 && x->type == GGML_TYPE_F32 && ggml_is_contiguous(x) &&
         (loras == nullptr || loras->empty()) && n_layer > 0 &&
         model.hc_head_read != nullptr && model.output_norm != nullptr;
     if (m5_res_ok) {
