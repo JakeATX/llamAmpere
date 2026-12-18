@@ -28,9 +28,15 @@ static bool bd_cb(struct ggml_tensor * t, bool ask, void * ud) {
         return true;
     }
     auto * st = (bd_state *) ud;
-    const size_t nb = ggml_nbytes(t);
+    // copy row by row: selection ids are views of a wider argsort result (non-contiguous)
+    const size_t row = (size_t) t->ne[0] * ggml_type_size(t->type) / ggml_blck_size(t->type);
+    const size_t nb  = row * t->ne[1] * t->ne[2] * t->ne[3];
     std::vector<char> buf(nb);
-    ggml_backend_tensor_get(t, buf.data(), 0, nb);
+    size_t o = 0;
+    for (int64_t i3 = 0; i3 < t->ne[3]; i3++) for (int64_t i2 = 0; i2 < t->ne[2]; i2++) for (int64_t i1 = 0; i1 < t->ne[1]; i1++) {
+        ggml_backend_tensor_get(t, buf.data() + o, i3*t->nb[3] + i2*t->nb[2] + i1*t->nb[1], row);
+        o += row;
+    }
     char name[64] = {0};
     snprintf(name, sizeof(name), "%s", n);
     int32_t hdr[6] = { (int32_t) t->type, (int32_t) t->ne[0], (int32_t) t->ne[1], (int32_t) t->ne[2], (int32_t) t->ne[3], (int32_t) nb };
