@@ -863,6 +863,20 @@ int main() {
             cfg = llama_lsa_cfg_from_env();
             CHECK(cfg.mode == llama_lsa_config::ORACLE);
         }
+#if !defined(_WIN32)
+        // (g) T20-FIXES round 4: a map path that is a FIFO with no writer at LOAD time (the config probe may have seen a regular
+        // file just before). The real loader must refuse it, not block in gguf_init_from_file.
+        {
+            const std::string fifo = (tdir / "load-fifo.gguf").u8string();
+            CHECK(mkfifo(fifo.c_str(), 0600) == 0);
+            alarm(10); // a hang becomes SIGALRM = a failed test
+            const bool ok = llama_lsa_test_load_map(fifo.c_str());
+            alarm(0);
+            CHECK(!ok);
+            unlink(fifo.c_str());
+            CHECK(!llama_lsa_test_load_map(map_absent.c_str())); // a missing file is a plain failure too
+        }
+#endif
         // clean up only what this test made (never recursive)
         fs::remove(tdir / "present.gguf", tec);
         fs::remove(tdir / "a-directory.gguf", tec);

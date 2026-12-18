@@ -79,6 +79,29 @@ static std::string lsa_env_str(const char * name) {
     return v ? std::string(v) : std::string();
 }
 
+// Opens the LSA map for reading, or returns nullptr when it is not a regular file. Used by the config probe AND the real load
+// (lsa_load_host): a FIFO / device / named pipe with no writer blocks a plain open forever. POSIX: non-blocking open, then fstat on
+// the opened descriptor (no replace-after-check race). Windows keeps the UTF-8 aware ggml_fopen (no POSIX FIFOs).
+static FILE * lsa_open_map_file(const char * path) {
+#if !defined(_WIN32)
+    const int fd = open(path, O_RDONLY | O_NONBLOCK);
+    if (fd < 0) {
+        return nullptr;
+    }
+    struct stat st;
+    FILE * f = nullptr;
+    if (fstat(fd, &st) == 0 && S_ISREG(st.st_mode)) {
+        f = fdopen(fd, "rb");
+    }
+    if (!f) {
+        close(fd);
+    }
+    return f;
+#else
+    return ggml_fopen(path, "rb");
+#endif
+}
+
 llama_lsa_config llama_lsa_cfg_from_env() {
         llama_lsa_config c;
         const std::string mode = lsa_env_str("LLAMA_LSA_MODE");
@@ -292,23 +315,7 @@ llama_lsa_config llama_lsa_cfg_from_env() {
             // open for reading with the loader's own UTF-8 aware call, read one byte: covers a missing file, a directory
             // and a file the server account cannot read (a malformed but readable file still goes to the loader)
             bool readable = false;
-            FILE * f = nullptr;
-#if !defined(_WIN32)
-            // a FIFO with no writer blocks a plain open forever: open non-blocking and accept regular files only,
-            // checked on the opened descriptor (no replace-after-check race)
-            {
-                const int fd = open(c.map_path.c_str(), O_RDONLY | O_NONBLOCK);
-                if (fd >= 0) {
-                    struct stat st;
-                    if (fstat(fd, &st) == 0 && S_ISREG(st.st_mode)) {
-                        f = fdopen(fd, "rb");
-                    }
-                    if (!f) { close(fd); }
-                }
-            }
-#else
-            f = ggml_fopen(c.map_path.c_str(), "rb");
-#endif
+            FILE * f = lsa_open_map_file(c.map_path.c_str());
             if (f) {
                 char b1;
                 const size_t n = fread(&b1, 1, 1, f);
@@ -1138,7 +1145,13 @@ lsa_host_map & lsa_map() {
 
 bool lsa_load_host(lsa_host_map & m, const std::string & path) {
     gguf_init_params params = { /*.no_alloc =*/ false, /*.ctx =*/ &m.host_ctx };
-    m.gguf = gguf_init_from_file(path.c_str(), params);
+    // the checked, already open regular file goes to the GGUF reader (never the pathname again: a FIFO swapped in after the config
+    // probe would block gguf_init_from_file forever); gguf_init_from_file_ptr leaves the stream to us
+    FILE * mf = lsa_open_map_file(path.c_str());
+    m.gguf = mf ? gguf_init_from_file_ptr(mf, params) : nullptr;
+    if (mf) {
+        fclose(mf);
+    }
     if (!m.gguf) {
         LLAMA_LOG_ERROR("%s: cannot read LSA map %s, LSA stays off\n", __func__, path.c_str());
         return false;
@@ -1166,6 +1179,12 @@ bool lsa_load_host(lsa_host_map & m, const std::string & path) {
 }
 
 } // namespace
+
+// test hook: load a map through the production loader into a throwaway host map (the process-wide map and config are untouched)
+bool llama_lsa_test_load_map(const char * path) {
+    lsa_host_map m;
+    return lsa_load_host(m, path);
+}
 
 static std::array<uint8_t, SHA256_DIGEST_SIZE> lsa_map_identity() {
     const auto & cfg = llama_lsa_cfg();
