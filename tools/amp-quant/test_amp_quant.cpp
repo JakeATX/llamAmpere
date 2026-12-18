@@ -7343,6 +7343,9 @@ int main(int argc, char ** argv) {
     }
 
     printf("=== test-amp-quant (mode=%s) ===\n", cpu_only ? "cpu-only" : "cpu+cuda");
+    if (const char * only = std::getenv("AMP_TEST_ONLY")) { // run one named group (fast loop for lane work)
+        if (std::string(only) == "encqual") { test_encode_quality_path(argv[0]); printf("=== ENCQUAL TESTS PASSED ===\n"); return 0; }
+    }
     test_sha256();
     test_default_corpus();
     test_ampcal_roundtrip_and_moe_shrinkage();
