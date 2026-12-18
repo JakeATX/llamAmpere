@@ -2375,6 +2375,7 @@ AmpCalSummary amp_run_calibration(const AmpCalOptions & opts) {
             return sum;
         }
     }
+    const uint64_t unique_pool_tokens = (uint64_t) tokens.size();   // item 10: before the pool is cycled up to the target below
     const int64_t min_needed = opts.n_tokens + ((opts.run_probe && opts.probe_text_path.empty()) ? opts.probe_tokens : 0);
     if ((int64_t) tokens.size() < min_needed) {
         const std::vector<llama_token> base_toks = tokens;
@@ -3031,7 +3032,7 @@ AmpCalSummary amp_run_calibration(const AmpCalOptions & opts) {
     meta.n_chunks     = chunks_done;
 
     if (!reuse_hess) {   // item 10: a reported million tokens must be a million tokens of the evidence that was asked for
-        sum.unique_source_tokens = (uint64_t) tokens.size();
+        sum.unique_source_tokens = unique_pool_tokens;
         sum.repeated_tokens      = (total_toks > sum.unique_source_tokens) ? (total_toks - sum.unique_source_tokens) : 0u;
         if (opts.self_gen && opts.self_gen_tokens > 0 && (int64_t) sum.self_gen_tokens_generated < opts.self_gen_tokens)
             sum.self_gen_shortfall_tokens = (uint64_t) opts.self_gen_tokens - sum.self_gen_tokens_generated;
