@@ -23,6 +23,7 @@
 // UNCOMPILED beyond `g++ -fsyntax-only` until the coordinator arranges a build. A Python mirror of this
 // exact algorithm is in tools/m5/m5_plan_ref.py and is what the checked numbers come from.
 
+#include <cmath>
 #include <cstdint>
 #include <string>
 #include <vector>
@@ -94,5 +95,23 @@ bool amp_m5_read_plan(const std::string & path, AmpM5Plan & plan, int64_t * late
 // Build the B2 perm from an is_hot vector (ascending expert order inside each group).
 bool amp_m5_build_perm(const std::vector<uint8_t> & is_hot, std::vector<uint16_t> & perm,
                        int64_t * n_hot, int64_t * n_cold, std::string * err);
+
+
+// Per-expert usage / score vectors must RANK the experts. Missing (wrong size), non-finite, negative, all-zero or all-equal vectors
+// cannot, and a planner that gets one silently falls back to expert-ID order (the DeepSeek B2 cold bucket = experts 307..383 bug).
+// Returns true when the vector can rank; otherwise false and *why says how. Shared by the B2 preflight and llama-m5-plan.
+inline bool amp_expert_scores_rank(const std::vector<double> & v, int64_t n_expert, std::string * why = nullptr) {
+    auto fail = [&](const char * m) { if (why) *why = m; return false; };
+    if (n_expert < 2 || (int64_t) v.size() != n_expert) return fail("missing (no per-expert scores of the right length)");
+    double mn = v[0], mx = v[0];
+    for (double x : v) {
+        if (!std::isfinite(x) || x < 0.0) return fail("non-finite or negative");
+        if (x < mn) mn = x;
+        if (x > mx) mx = x;
+    }
+    if (mx <= 0.0) return fail("all zero");
+    if (mx == mn) return fail("flat (all experts equal)");
+    return true;
+}
 
 } // namespace amp

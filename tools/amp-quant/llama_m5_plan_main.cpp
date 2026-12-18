@@ -178,6 +178,24 @@ int main(int argc, char ** argv) {
         }
     }
     if (usage.empty()) { fprintf(stderr, "ERROR: no MoE layers found\n"); return 2; }
+    {
+        // usage must rank the experts in every layer; per-layer stats are printed either way (zero-hit experts, share of hits per quartile of experts by rank is in the plan lines)
+        int n_bad = 0;
+        for (const auto & kv : usage) {
+            std::string why;
+            const auto & v = kv.second;
+            long long zero = 0; double tot = 0.0;
+            for (double x : v) { if (x == 0.0) ++zero; tot += x; }
+            const bool ok = amp::amp_expert_scores_rank(v, a.n_expert, &why);
+            printf("[llama-m5-plan] usage layer %2d: %lld of %lld experts with zero hits, %.0f routed hits%s%s\n", kv.first, zero, (long long) a.n_expert, tot,
+                   ok ? "" : "  UNUSABLE: ", ok ? "" : why.c_str());
+            if (!ok) ++n_bad;
+        }
+        if (n_bad) {
+            fprintf(stderr, "ERROR: %d layer(s) have absent or flat usage; a plan from it would rank experts by ID order. Recalibrate / re-trace (no override).\n", n_bad);
+            return 2;
+        }
+    }
     double sens_mean = 0.0; int n_s = 0;
     for (auto & kv : sens) { sens_mean += kv.second; ++n_s; }
     sens_mean = n_s ? sens_mean / n_s : 1.0;
@@ -263,8 +281,8 @@ int main(int argc, char ** argv) {
         double mh = 0.0, ma = 0.0;
         for (int64_t e = 0; e < a.n_expert; ++e) { ma += layers[i].usage[(size_t) e]; if (plan.layers[i].is_hot[(size_t) e]) mh += layers[i].usage[(size_t) e]; }
         mass_hot += mh; mass_all += ma;
-        printf("  layer %2d  hot %3lld / %lld  (%.1f%% of routed tokens land in the hot group)  sens %.3f\n", layers[i].layer_idx,
-               (long long) plan.layers[i].n_hot, (long long) a.n_expert, ma > 0 ? 100.0 * mh / ma : 0.0, layers[i].sens);
+        printf("  layer %2d  hot %3lld / %lld  (%.1f%% of routed tokens land in the hot group, %.1f%% in the cold set)  sens %.3f\n", layers[i].layer_idx,
+               (long long) plan.layers[i].n_hot, (long long) a.n_expert, ma > 0 ? 100.0 * mh / ma : 0.0, ma > 0 ? 100.0 * (ma - mh) / ma : 0.0, layers[i].sens);
     }
     printf("[llama-m5-plan] hot group takes %.1f%% of all routed expert uses with %.1f%% of the experts\n",
            mass_all > 0 ? 100.0 * mass_hot / mass_all : 0.0, 100.0 * (double) plan.n_hot_total / (double) n_experts_total);

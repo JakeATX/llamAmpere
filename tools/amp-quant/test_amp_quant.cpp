@@ -554,6 +554,17 @@ static void test_mckp_allocator_guardrails() {
 
     // [B2] Verify static 2-bucket fixed-stride hot/cold expert split planner + bijection + naming
     {
+        {
+            std::string why;
+            std::vector<double> good(8, 1.0); good[3] = 9.0;
+            AMP_CHECK(amp::amp_expert_scores_rank(good, 8, &why), "rank: varied scores rank");
+            AMP_CHECK(!amp::amp_expert_scores_rank({}, 8, &why) && why.find("missing") != std::string::npos, "rank: absent scores refused");
+            AMP_CHECK(!amp::amp_expert_scores_rank(std::vector<double>(8, 0.0), 8, &why) && why == "all zero", "rank: all-zero refused");
+            AMP_CHECK(!amp::amp_expert_scores_rank(std::vector<double>(8, 5.0), 8, &why) && why.find("flat") != std::string::npos, "rank: flat refused");
+            std::vector<double> nan_v = good; nan_v[2] = std::nan("");
+            AMP_CHECK(!amp::amp_expert_scores_rank(nan_v, 8, &why), "rank: NaN refused");
+            AMP_CHECK(!amp::amp_expert_scores_rank(good, 9, &why), "rank: wrong length refused");
+        }
         std::vector<double> scores(256, 1.0);
         for (int i = 0; i < 64; ++i) scores[(size_t) (i * 4)] = 100.0 + (double) i;
         amp::AmpMoeBucketPlan bp;

@@ -112,6 +112,7 @@ static void print_usage(const char * prog) {
            "  --vram-budget <GiB>        Optional VRAM cap per GPU during auto-ngl\n"
            "  --allow-unweighted         Permit encoding without a calibration file (--no-cal)\n"
            "  --no-cal                   Skip calibration entirely (requires --allow-unweighted)\n"
+           "  --allow-unranked-experts   Let a hot/cold bucket split proceed with NO per-expert scores (expert-ID order, loud line). --allow-unweighted does NOT imply this\n"
            "\nWhole-model optimization options:\n"
            "  --yaqa / --no-yaqa         Enable/disable native C++/CUDA YAQA Kronecker Fisher + Two-Sided Wavefront LDLQ\n"
            "  --yaqa-file <file.ampyaqa> Reuse precomputed .ampyaqa Kronecker Fisher factors\n"
@@ -1130,6 +1131,7 @@ int main(int argc, char ** argv) {
     double      vram_budget   = 0.0;
     bool        no_cal        = false;
     bool        allow_unwt    = false;
+    bool        allow_unranked_experts = false; // [B2/M5] explicit override: encode a bucket split without per-expert scores
     bool        enable_yaqa   = false;
     amp::AmpYaqaLevel  yaqa_level  = amp::AMP_YAQA_TOKEN;
     amp::AmpYaqaTarget yaqa_target = amp::AMP_YAQA_TARGET_FULL;
@@ -1328,6 +1330,7 @@ int main(int argc, char ** argv) {
         else if (a == "--vram-budget" && i + 1 < argc)              vram_budget   = std::atof(argv[++i]);
         else if (a == "--no-cal")                                   no_cal        = true;
         else if (a == "--allow-unweighted")                         allow_unwt    = true;
+        else if (a == "--allow-unranked-experts")                   allow_unranked_experts = true;
         else if (a == "--yaqa")                                     enable_yaqa   = true;
         else if (a == "--no-yaqa")                                  { enable_yaqa = false; yaqa_path.clear(); }
         else if (a == "--yaqa-file" && i + 1 < argc)                { yaqa_path = argv[++i]; enable_yaqa = true; }
@@ -2727,6 +2730,20 @@ int main(int argc, char ** argv) {
                 std::string berr;
                 const std::vector<double> empty_scores;
                 const auto & sc = layer_scores.count(info.layer_idx) ? layer_scores[info.layer_idx] : empty_scores;
+                {
+                    std::string why;
+                    if (!amp::amp_expert_scores_rank(sc, info.ne[2], &why)) {
+                        if (!allow_unranked_experts) {
+                            fprintf(stderr, "ERROR: B2 bucket split on layer %d has no usable per-expert scores (%s). Refusing to fall back to expert-ID order "
+                                            "(hot = lowest numbers, cold = highest numbers, by number not importance). Recalibrate with routed-expert groups; "
+                                            "--allow-unweighted does not override this, only --allow-unranked-experts does.\n", info.layer_idx, why.c_str());
+                            cleanup_in();
+                            return 2;
+                        }
+                        fprintf(stderr, "WARNING: *** UNRANKED EXPERTS *** layer %d: %s; --allow-unranked-experts given, hot/cold split by expert ID ORDER, not importance. "
+                                        "This is a quality bug unless you meant it.\n", info.layer_idx, why.c_str());
+                    }
+                }
                 if (!amp::amp_plan_moe_2bucket_split(info.layer_idx, info.ne[2], sc, moe_bucket_split,
                                                      GGML_TYPE_COUNT, GGML_TYPE_COUNT, bp, &berr)) {
                     fprintf(stderr, "ERROR: B2 bucket plan failed on layer %d: %s\n", info.layer_idx, berr.c_str());
