@@ -167,8 +167,9 @@ struct PhaseClock {
     void lap(int ph) { if (!g_syrk_t.on) return; auto n = std::chrono::steady_clock::now(); g_syrk_t.sec[ph] += std::chrono::duration<double>(n - t).count(); t = n; }
 };
 
-// AMP_CAL_SYRK=gemm: compute the full KxK Gram matrix with cublasSgemm (fp32, no TF32) instead of cublasSsyrk (A/B for the Ssyrk cost). Same lower-triangle layout.
-static bool amp_use_gemm_gram() { static const bool v = [] { const char * e = std::getenv("AMP_CAL_SYRK"); return e && std::strcmp(e, "gemm") == 0; }(); return v; }
+// Gram kernel for the Hessian tiles: cublasSgemm (fp32, no TF32) by default. cublasSsyrk (AMP_CAL_SYRK=syrk) was measured ~14x slower per call
+// (100.9 vs 7.3 ms, K=3072) and gave up to 2.7% error on the 3x3 hc_*_mix groups vs a host fp64 reference (Sgemm: 4.8e-6); groups with K>16 agree to <=2.5e-6.
+static bool amp_use_gemm_gram() { static const bool v = [] { const char * e = std::getenv("AMP_CAL_SYRK"); return !(e && std::strcmp(e, "syrk") == 0); }(); return v; }
 static cublasStatus_t amp_gram_lower(cublasHandle_t h, int m, int n, const float * a, int lda, float * c, int ldc, float beta) {
     const float alpha = 1.0f;
     if (amp_use_gemm_gram()) {
