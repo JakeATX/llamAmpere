@@ -1,4 +1,5 @@
 #include "fattn-sjkvarn-prefill512.cuh"
+#include "sjkvarn-seal-keep.cuh"
 #include "fattn-sjkvarn-rows.cuh"
 #include "fattn-sjkvarn-qsa-fused.cuh"
 #include "qsa-topk-fattn.cuh"
@@ -4951,8 +4952,10 @@ size_t ggml_cuda_flash_attn_ext_get_alloc_size(int device, const ggml_tensor * d
     const size_t size_bounded = bounded.offset + bounded.reserve;
     // SJ-KVaRN 4/4 prefill expand (fattn-sjkvarn-prefill.cu): its f16 K/V scratch lives behind dst in the compute buffer
     // (0 when the expand does not apply); the bounded plan above never applies to SJ-KVaRN ops.
-    const size_t size_sj_kvarn   = dst->src[6] != nullptr ? std::max(ggml_cuda_flash_attn_ext_sj_kvarn_prefill_alloc_size(device, dst),
-                                   ggml_cuda_flash_attn_ext_sj_pf512_alloc_size(device, dst)) : 0; // [SJPF512] D 512 expand
+    const size_t size_sj_kvarn   = dst->src[6] != nullptr ? std::max({
+                                       ggml_cuda_flash_attn_ext_sj_kvarn_prefill_alloc_size(device, dst),
+                                       ggml_cuda_flash_attn_ext_sj_pf512_alloc_size(device, dst),
+                                       ggml_cuda_flash_attn_ext_sj_kvarn_seal_keep_emu_alloc_size(device, dst)}) : 0; // [SJPF512] D 512 expand / [SEALTOP5] EMU
     const size_t size         = std::max(size_sj_kvarn, fused && ggml_cuda_fattn_alloc_route() ? size_fused :
                                 bounded.heads > 0 ? size_bounded : size_generic);
 
@@ -4980,7 +4983,7 @@ static bool ggml_cuda_fattn_sj_kvarn_rot_in_kernel(ggml_backend_cuda_context & c
     const ggml_tensor * Q = dst->src[0];
     // GGML_SJKVARN_FUSED_ROT_SEPARATE=1: every path takes the separate passes (A/B of the in-kernel rotation)
     static const bool separate = getenv("GGML_SJKVARN_FUSED_ROT_SEPARATE") != nullptr && atoi(getenv("GGML_SJKVARN_FUSED_ROT_SEPARATE")) != 0;
-    if (separate || !ggml_cuda_fattn_sj_kvarn_rot_q_aligned(Q) || ggml_get_op_params_i32(dst, 7) == GGML_TYPE_TURBO4_0) {
+    if (separate || ggml_cuda_sj_kvarn_seal_keep_emu_enabled() || !ggml_cuda_fattn_sj_kvarn_rot_q_aligned(Q) || ggml_get_op_params_i32(dst, 7) == GGML_TYPE_TURBO4_0) {
         return false;
     }
     if (ggml_cuda_fattn_sj_kvarn_is_lowbits(dst)) {
@@ -5434,6 +5437,9 @@ void ggml_cuda_flash_attn_ext(ggml_backend_cuda_context & ctx, ggml_tensor * dst
     }
     // kv_rows (src[9]; upstream src[5]): SJ-KVaRN 4/4 routes to fattn-sjkvarn-rows; plain/quantized routes via fused/vec/mma_f16.
     if (ggml_flash_attn_ext_get_kv_rows(dst) != nullptr) {
+        if (dst->src[6] != nullptr && ggml_cuda_sj_kvarn_seal_keep_emu_enabled()) {
+            GGML_ABORT("SEALTOP5 phase-1 EMU does not support kv_rows SJ-KVaRN nodes");
+        }
         if (ggml_cuda_q4_sjqsa_fused_try(ctx, dst)) {
             return;
         }
@@ -5470,6 +5476,12 @@ void ggml_cuda_flash_attn_ext(ggml_backend_cuda_context & ctx, ggml_tensor * dst
         ggml_cuda_flash_attn_ext_mma_f16(ctx, dst);
         return;
     }
+    // Check unsupported SJ multi-stream nodes before packed-mask dispatch so packed I32
+    // masks cannot route through fattn-sjkvarn-ms fallback into single-stream slices.
+    if (dst->src[6] != nullptr && ggml_flash_attn_ext_get_sj_kvarn_streams(dst, nullptr, 0) > 0 &&
+            ggml_cuda_sj_kvarn_seal_keep_emu_enabled()) {
+        GGML_ABORT("SEALTOP5 phase-1 EMU does not support multi-stream SJ-KVaRN");
+    }
     if (ggml_cuda_fattn_mask_is_packed(dst)) {
         const int64_t n_kv = dst->src[6] ? ggml_get_op_params_i32(dst, 6) : dst->src[1]->ne[1];
         GGML_ASSERT(dst->src[3]->ne[0]*32 >= n_kv);
@@ -5493,7 +5505,11 @@ void ggml_cuda_flash_attn_ext(ggml_backend_cuda_context & ctx, ggml_tensor * dst
 
     // SJ-KVaRN region-aware attention (sink/ring f16 rows + sealed 4-bit body records): dedicated MMA path.
     if (dst->src[6] != nullptr) {
+        const bool seal_keep_emu = ggml_cuda_sj_kvarn_seal_keep_emu_enabled();
         if (ggml_flash_attn_ext_get_sj_kvarn_streams(dst, nullptr, 0) > 0) {
+            if (seal_keep_emu) {
+                GGML_ABORT("SEALTOP5 phase-1 EMU does not support multi-stream SJ-KVaRN");
+            }
             if (ggml_cuda_fattn_sj_kvarn_ms_try(ctx, dst)) {
                 return;
             }
@@ -5503,18 +5519,18 @@ void ggml_cuda_flash_attn_ext(ggml_backend_cuda_context & ctx, ggml_tensor * dst
             ggml_cuda_fattn_sj_kvarn_ms_fallback(ctx, dst, ggml_cuda_flash_attn_ext);
             return;
         }
-        if (ggml_cuda_ink_sj_d128_try(ctx, dst)) { // [INKPREFILL] packed D128 heads at D 128 (inksjd128.cu, GGML_CUDA_INK_SJ_D128=0 off)
+        if (!seal_keep_emu && ggml_cuda_ink_sj_d128_try(ctx, dst)) { // [INKPREFILL] packed D128 heads at D 128 (inksjd128.cu, GGML_CUDA_INK_SJ_D128=0 off)
             return;
         }
         // INKKV (ggml-inksj.h): pair-packed Inkling prefill at D 128 (un-rotated Q in, un-rotated output out); runs where
         // the INKPREFILL D128 path above declines the node
-        if (ggml_cuda_flash_attn_ext_sj_kvarn_inksj_prefill(ctx, dst)) {
+        if (!seal_keep_emu && ggml_cuda_flash_attn_ext_sj_kvarn_inksj_prefill(ctx, dst)) {
             return;
         }
         // [WSTABLEFIX] GGML_CUDA_WSTABLE bit 16 (off by default): width-stable far attention before the 9..64-row
         // branches below and before the separate-pass rotation split, so a fused-rotation node (INKKV v2 far node, with
         // its LSE output) runs as the <= 8-row decode launches a narrow verify runs; returns false at once with the flag off
-        if (ggml_cuda_wstable_farattn_try(ctx, dst, ggml_cuda_fattn_sj_kvarn_rot_in_kernel)) {
+        if (!seal_keep_emu && ggml_cuda_wstable_farattn_try(ctx, dst, ggml_cuda_fattn_sj_kvarn_rot_in_kernel)) {
             return;
         }
         if (ggml_cuda_fattn_sj_kvarn_rot(dst) && !ggml_cuda_fattn_sj_kvarn_rot_in_kernel(ctx, dst)) {
@@ -5532,10 +5548,16 @@ void ggml_cuda_flash_attn_ext(ggml_backend_cuda_context & ctx, ggml_tensor * dst
         ggml_cuda_qsa_clock_prepare(ctx, dst);
         // 4/4 token-axis trellis4 body (I16 under an explicit nonzero GGML_SJKVARN_TRELLIS_TOKENS; the low-bit token-axis default does not apply to 4/4): the low-bit tile loader
         if (ggml_get_op_params_i32(dst,5) != ((4 << 8) | 4) || (ggml_get_op_params_i32(dst,7) == GGML_TYPE_I16 && ggml_sj_kvarn::trellis3::tokens4())) {
+            if (seal_keep_emu) {
+                GGML_ABORT("SEALTOP5 phase-1 EMU supports 4/4 scalar SJ-KVaRN bodies only");
+            }
             ggml_cuda_lsa_page_prepare(ctx, dst); // LLAMA_LSA_RESIDENT record pages only (no-op otherwise)
             ggml_cuda_fattn_sj_kvarn_q5g6_refuse(dst, "the low-bit kernels");
             ggml_cuda_flash_attn_sj_kvarn_lowbits(ctx,dst);
             ggml_cuda_lsa_page_ahead(ctx, dst); // GGML_CUDA_LSA_STAGE_AHEAD (no-op unless record pages + stage)
+            return;
+        }
+        if (seal_keep_emu && ggml_cuda_flash_attn_ext_sj_kvarn_seal_keep_emu(ctx, dst)) {
             return;
         }
         if (ggml_cuda_fattn_sj_kvarn_q5g6_set() && !ggml_cuda_flash_attn_ext_sj_kvarn_direct_supported(dst)) {
