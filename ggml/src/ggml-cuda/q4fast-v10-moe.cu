@@ -1679,7 +1679,41 @@ static __global__ void k_q4_v10_b2_add_combine_f32(
     dst[token * s_dst + col] = __fadd_rn(sum, gated);
 }
 
+// Probe kernel: compiled for every arch in the build, so the image the runtime picks for it is the image the real kernels get.
+static __global__ void k_q4_v10_arch_probe(int * p) {
+    if (p) { *p = 0; }
+}
+
 } // namespace q4_v10
+
+// [ASTRA FIX7] True when the executable image selected for THIS device carries the sm_80+ kernel bodies. Cached per device; the first query
+// must not happen during graph capture (then the fused path declines for that capture and asks again later). A device that fails is reported once.
+static bool q4_v10_exec_image_ok(ggml_backend_cuda_context & ctx) {
+    static std::atomic<int> state[GGML_CUDA_MAX_DEVICES];   // 0 unknown, 1 ok, 2 not usable
+    const int device = ctx.device;
+    const int st = state[device].load(std::memory_order_acquire);
+    if (st != 0) {
+        return st == 1;
+    }
+    const int cc = ggml_cuda_info().devices[device].cc;
+    if (!GGML_CUDA_CC_IS_NVIDIA(cc) || !ampere_mma_available(cc)) {
+        state[device].store(2, std::memory_order_release);
+        return false;
+    }
+    cudaStreamCaptureStatus cap = cudaStreamCaptureStatusNone;
+    if (cudaStreamIsCapturing(ctx.stream(), &cap) != cudaSuccess || cap != cudaStreamCaptureStatusNone) {
+        return false;
+    }
+    ggml_cuda_set_device(device);
+    cudaFuncAttributes attr{};
+    const bool ok = cudaFuncGetAttributes(&attr, (const void *) q4_v10::k_q4_v10_arch_probe) == cudaSuccess && q4_v10_image_ptx_ok(attr.ptxVersion);
+    state[device].store(ok ? 1 : 2, std::memory_order_release);
+    if (!ok) {
+        fprintf(stderr, "[q4_v10] device %d: the selected kernel image is compiled from PTX %d (< 80); the V10 AIF/U2 MoE paths are disabled on this device (build with an sm_80+ target for it)\n",
+                device, (int) attr.ptxVersion);
+    }
+    return ok;
+}
 
 // =================================================================================================
 // Public Dispatch Entry Points
@@ -1712,8 +1746,7 @@ bool ggml_cuda_q4_v10_u2_512_dgroup_try(
             (ids->nb[1] / sizeof(int32_t)) > (size_t) INT32_MAX) {
         return false;
     }
-    const auto & dev = ggml_cuda_info().devices[ctx.device];
-    if (!GGML_CUDA_CC_IS_NVIDIA(dev.cc) || !ampere_mma_available(dev.cc)) {
+    if (!q4_v10_exec_image_ok(ctx)) {   // [ASTRA FIX7] executable-image arch, not just the physical cc / highest compiled arch
         return false;
     }
     const int ids_s1 = (int) (ids->nb[1] / (int64_t) sizeof(int32_t));
@@ -1785,8 +1818,7 @@ bool ggml_cuda_q4_v10_aif_dgroup_try(
             (ids->nb[1] / sizeof(int32_t)) > (size_t) INT32_MAX) {
         return false;
     }
-    const auto & dev = ggml_cuda_info().devices[ctx.device];
-    if (!ampere_mma_available(dev.cc)) {   // [ASTRA 6] the device bodies are compiled out below sm_80: test the highest COMPILED arch, not just the physical cc
+    if (!q4_v10_exec_image_ok(ctx)) {   // [ASTRA 6 / FIX7] the device bodies are compiled out below sm_80: test the image the runtime selected for this device
         return false;
     }
 
@@ -1874,8 +1906,7 @@ int ggml_cuda_try_fuse_q4_v10_aif_moeglu(
     if (ctx == nullptr) {
         return 2;
     }
-    const int cc = ggml_cuda_info().devices[ctx->device].cc;
-    if (!ampere_mma_available(cc) ||   // [ASTRA 6] see above
+    if (!q4_v10_exec_image_ok(*ctx) ||   // [ASTRA 6 / FIX7] see above
             ctx->curr_stream_no != 0 || ctx->scratch_borrowed ||
             !ctx->stream_context().concurrent_events.empty()) {
         return 0;

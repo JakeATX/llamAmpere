@@ -342,3 +342,8 @@ static inline bool q4_v10_match_b2_remap_graph(
 
     return false;
 }
+
+// [ASTRA FIX7] The AIF / U2 device bodies exist only in images compiled from compute_80 or newer PTX/SASS (below that the bodies are empty).
+// cudaFuncAttributes::ptxVersion is the virtual architecture of the image the runtime actually selected for the device: native sm_80 SASS on an
+// A100/3090 reports 80/86, an sm_80 cubin cannot run on sm_90 so a 75-virtual build is JIT-compiled from 75 and reports 75 there.
+inline bool q4_v10_image_ptx_ok(int ptx_version) { return ptx_version >= 80; }

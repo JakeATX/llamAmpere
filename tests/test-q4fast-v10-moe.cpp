@@ -232,8 +232,23 @@ static void test_cuda_source_guards() {
     const size_t fe = q4.find("bool ggml_cuda_q4_v10_b2_fuse_enabled()");
     CHECK(fe != std::string::npos && q4.substr(fe, 400).find("GGML_USE_HIP") != std::string::npos);                  // 7: off on HIP/MUSA
     CHECK(q4.find("GGML_CUDA_CC_AMPERE") == std::string::npos);                                                      // 6: no raw physical-cc gates left
-    CHECK(q4.find("!ampere_mma_available(dev.cc)") != std::string::npos && q4.find("!ampere_mma_available(cc) ||") != std::string::npos);
+    // all three dispatch predicates (U2, AIF dgroup, AIF moeglu) gate on the executable image, not on the physical cc or highest compiled arch
+    size_t n_img = 0; for (size_t pos = 0; (pos = q4.find("q4_v10_exec_image_ok(", pos)) != std::string::npos; pos += 10) ++n_img;
+    CHECK(n_img >= 4);   // the definition + three call sites
+    CHECK(q4.find("ptxVersion") != std::string::npos);
     std::printf("[PASS] test_cuda_source_guards\n");
+}
+
+// [ASTRA FIX7] the executable-image predicate: the image the runtime selected must come from PTX/SASS >= 80. A 75-virtual;80-real build on an sm_90
+// device selects the JIT-compiled 75 image (an sm_80 cubin cannot run there): that must be refused; native sm_80/86 SASS and a compute_80+ PTX image pass.
+static void test_exec_image_predicate() {
+    CHECK(!q4_v10_image_ptx_ok(75));   // 75-virtual image JIT-compiled on an sm_90 device: the AIF bodies are empty there
+    CHECK(!q4_v10_image_ptx_ok(70));
+    CHECK(!q4_v10_image_ptx_ok(0));
+    CHECK(q4_v10_image_ptx_ok(80));    // A100 native sm_80
+    CHECK(q4_v10_image_ptx_ok(86));    // 3090 / A40 native sm_86 (or 80 cubin run on 86 reports 80)
+    CHECK(q4_v10_image_ptx_ok(90));    // compute_90 image
+    std::printf("[PASS] test_exec_image_predicate\n");
 }
 
 static void test_aif_moeglu_matcher() {
@@ -410,6 +425,7 @@ static void test_b2_add_reduce_parity() {
 int main() {
     test_b2_remap_matcher_and_parity();
     test_b2_remap_zero_stride_view_rejected();
+    test_exec_image_predicate();
     test_cuda_source_guards();
     test_aif_moeglu_matcher();
     test_ballot_dedup_partition_invariants();
