@@ -1,5 +1,6 @@
 #include "../ggml/src/ggml-backend-meta-shard.h" // [TSPVOCAB]
 #include "llama-graph.h"
+#include "llama-moe-routelog.h"
 #include "../common/host-prof.h"
 #include "ggml-fa-mask.h"
 #include "ggml-inkrel.h"
@@ -4218,6 +4219,14 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
         weights = ggml_map_custom2(ctx0, weights, selected_experts, moe_skipmass_cpu, 1, nullptr);
         // fork: explicit graph output keeps adjusted weights alive until the final expert sum.
         ggml_format_name(weights, "moe_skipmass-%d", il);
+    }
+
+    // opt-in routed-expert traffic log (LLAMA_MOE_ROUTE_LOG=path): hits + routing-weight sums per layer and expert.
+    // Original ids only (selected_experts_in == nullptr excludes the inner hot/cold bucket calls); warmup (all experts) skipped.
+    if (llama_moe_routelog_enabled() && selected_experts_in == nullptr && il >= 0 && il < 0xFFFF &&
+            n_expert_used < n_expert && weights->type == GGML_TYPE_F32 && weights->ne[0] == 1) {
+        weights = ggml_map_custom2(ctx0, weights, selected_experts, llama_moe_routelog_op, 1, llama_moe_routelog_pack(il, n_expert));
+        ggml_format_name(weights, "moe_routelog-%d", il);
     }
 
     //call early so that topk-moe can be used
