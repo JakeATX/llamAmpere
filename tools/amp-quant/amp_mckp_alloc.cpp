@@ -579,6 +579,7 @@ AmpAllocResult amp_allocate_mixed_precision(
     // Partition tensors into FIXED (guardrail-locked) vs ALLOCATABLE (MCKP items).
     std::vector<bool> is_fixed(tensors.size(), false);
     uint64_t fixed_bytes = 0;
+    uint64_t ext_fixed_bytes = 0; // [M5] part of fixed_bytes owned by the caller's expert plan
     double   alloc_param_count = 0.0;
 
     for (size_t i = 0; i < tensors.size(); ++i) {
@@ -597,6 +598,7 @@ AmpAllocResult amp_allocate_mixed_precision(
             res.target_types[ti.name] = ti.src_type;
             is_fixed[i] = true;
             fixed_bytes += ti.external_fixed_bytes;
+            ext_fixed_bytes += ti.external_fixed_bytes;
             continue;
         }
 
@@ -745,7 +747,8 @@ AmpAllocResult amp_allocate_mixed_precision(
             const uint64_t req_b = fixed_bytes + hdr_headroom;
             res.error_msg = "infeasible budget: fixed tensors + header require " + fmt_mib(req_b) +
                             " > total weight budget " + fmt_mib(total_budget) +
-                            " (shortfall " + fmt_mib(req_b - total_budget) + ")";
+                            " (shortfall " + fmt_mib(req_b - total_budget) + "; of the fixed bytes " + fmt_mib(ext_fixed_bytes) +
+                            " are the planned routed experts and " + fmt_mib(fixed_bytes - ext_fixed_bytes) + " are other fixed tensors)";
             return res;
         }
         alloc_budget = total_budget - fixed_bytes - hdr_headroom;
@@ -1448,9 +1451,14 @@ AmpAllocResult amp_allocate_mixed_precision(
         const uint64_t hdr_headroom = 16ULL * 1024ULL * 1024ULL;
         res.error_msg = "infeasible --target-vram / byte budget: minimum guarded quantization requires " +
                         fmt_mib(fixed_bytes + min_bytes + hdr_headroom) + " > budget " + fmt_mib(total_budget) +
-                        " (shortfall " + fmt_mib(shortfall) + "; reduce --ctx or increase --target-vram)";
+                        " (shortfall " + fmt_mib(shortfall) + "; reduce --ctx or increase --target-vram) | breakdown: routed experts (planned) " +
+                        fmt_mib(ext_fixed_bytes) + ", other fixed tensors " + fmt_mib(fixed_bytes - ext_fixed_bytes) +
+                        ", allocatable tensors at their protection floors " + fmt_mib(min_bytes) + ", header " + fmt_mib(hdr_headroom);
+        res.fixed_bytes = fixed_bytes; res.external_fixed_bytes = ext_fixed_bytes; res.min_alloc_bytes = min_bytes;
+        res.max_alloc_bytes = max_bytes; res.budget_bytes = total_budget;
         return res;
     }
+    res.external_fixed_bytes = ext_fixed_bytes; res.min_alloc_bytes = min_bytes; res.max_alloc_bytes = max_bytes;
 
     if (alloc_budget <= min_bytes) {
         for (auto & it : items) it.chosen = 0;

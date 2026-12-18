@@ -105,6 +105,9 @@ struct AmpAllocResult {
     uint64_t                                    fixed_bytes     = 0;
     uint64_t                                    alloc_bytes     = 0;
     uint64_t                                    total_bytes     = 0;
+    uint64_t                                    external_fixed_bytes = 0; // [M5] expert bytes the caller pinned (part of fixed_bytes)
+    uint64_t                                    min_alloc_bytes = 0; // allocatable tensors at their protection floors
+    uint64_t                                    max_alloc_bytes = 0; // allocatable tensors at the top rung
     uint64_t                                    budget_bytes    = 0;
     double                                      effective_bpw     = 0.0;
     double                                      est_total_kld     = 0.0;

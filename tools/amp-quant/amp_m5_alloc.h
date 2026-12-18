@@ -68,6 +68,14 @@ struct AmpM5Plan {
     double                      loss      = 0.0;
     int64_t                     n_hot_total = 0;
     int64_t                     n_cold_total = 0;
+    // [ENCFIX-B 23] evidence the plan was made from (M5PLAN 2). Empty strings = an old unbound plan (version 1).
+    int                         version     = 0;
+    std::string                 ev_model;    // model fingerprint (hex) the calibration was taken from
+    std::string                 ev_cal;      // .ampcal metadata+TOC sha256 (hex): binds every Hessian group checksum
+    std::string                 ev_counts;   // usage counts file sha256 ("none" when the counts came from the .ampcal)
+    std::string                 ev_err;      // error table sha256 ("none" = synthetic power law, only with the explicit fallback flag)
+    std::string                 ev_policy;   // free text: hot step, min hot/cold, budget source (covered by the body checksum)
+    bool                        body_checked = false; // the body checksum line was present and matched
 };
 
 // The planner. Returns false with a plain message if the budget cannot hold even the minimum groups
@@ -89,8 +97,14 @@ double amp_m5_plan_loss(const std::vector<AmpM5LayerInput> & layers, const AmpM5
 //   shape <latent> <ff> <n_expert>
 //   layer <idx> <n_expert> <n_hot>
 //   H/C string of length n_expert
+// Version 2 adds: model / cal / counts / err / policy lines and a final "check <sha256 of every line before it>" line, so a hand-edited plan
+// (swapped tier names, flipped H/C) is refused. Version 1 files still read (version = 1, no evidence).
 bool amp_m5_write_plan(const std::string & path, const AmpM5Plan & plan, int64_t latent, int64_t ff, std::string * err);
 bool amp_m5_read_plan(const std::string & path, AmpM5Plan & plan, int64_t * latent, int64_t * ff, std::string * err);
+
+// Recompute the byte total of a plan from the per-expert tier bytes and check the tier order (hot must be larger than cold) and that the
+// recorded payload matches. Returns false with the numbers when the recorded fields do not agree with the layers.
+bool amp_m5_plan_verify_bytes(const AmpM5Plan & plan, uint64_t bytes_hot, uint64_t bytes_cold, std::string * err);
 
 // Build the B2 perm from an is_hot vector (ascending expert order inside each group).
 bool amp_m5_build_perm(const std::vector<uint8_t> & is_hot, std::vector<uint16_t> & perm,

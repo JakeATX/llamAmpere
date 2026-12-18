@@ -8,6 +8,7 @@
 #include <cstdlib>
 #include <fstream>
 #include <filesystem>
+#include <iterator>
 #include <sstream>
 
 namespace fs = std::filesystem;
@@ -252,19 +253,46 @@ bool amp_m5_plan_whole_layer(const std::vector<AmpM5LayerInput> & layers, const 
 // plan file
 // -------------------------------------------------------------------------------------------------
 
+bool amp_m5_plan_verify_bytes(const AmpM5Plan & plan, uint64_t bytes_hot, uint64_t bytes_cold, std::string * err) {
+    auto fail = [&](const std::string & m) { if (err) *err = m; return false; };
+    if (bytes_cold == 0 || bytes_hot <= bytes_cold)
+        return fail("plan tiers '" + plan.tier_hot + "' / '" + plan.tier_cold + "': the hot tier (" + std::to_string(bytes_hot) +
+                    " B per expert) must be larger than the cold tier (" + std::to_string(bytes_cold) + " B per expert); hot and cold look swapped");
+    if (plan.version == 1) return true; // an old plan records no bytes; it is refused as unbound elsewhere unless explicitly allowed
+    uint64_t sum = 0;
+    for (const auto & lp : plan.layers) sum += (uint64_t) lp.n_hot * bytes_hot + (uint64_t) lp.n_cold * bytes_cold;
+    if (plan.bytes != sum)
+        return fail("plan records " + std::to_string(plan.bytes) + " expert bytes but its layers and tiers add up to " + std::to_string(sum));
+    if (plan.budget < plan.bytes)
+        return fail("plan budget " + std::to_string(plan.budget) + " B is below its own payload " + std::to_string(plan.bytes) + " B");
+    return true;
+}
+
 bool amp_m5_write_plan(const std::string & path, const AmpM5Plan & plan, int64_t latent, int64_t ff, std::string * err) {
     const fs::path tmp = amp::make_unique_tmp_path(fs::path(path));
     std::ofstream f(tmp, std::ios::trunc);
     if (!f) { if (err) *err = "cannot open " + tmp.string() + " for writing"; return false; }
-    f << "M5PLAN 1\n";
-    f << "tiers " << plan.tier_hot << " " << plan.tier_cold << "\n";
-    f << "shape " << latent << " " << ff << " " << (plan.layers.empty() ? 0 : plan.layers[0].n_expert) << "\n";
-    f << "budget " << plan.budget << " bytes " << plan.bytes << "\n";
+    std::ostringstream body;
+    body << "M5PLAN 2\n";
+    body << "tiers " << plan.tier_hot << " " << plan.tier_cold << "\n";
+    body << "shape " << latent << " " << ff << " " << (plan.layers.empty() ? 0 : plan.layers[0].n_expert) << "\n";
+    body << "budget " << plan.budget << " bytes " << plan.bytes << "\n";
+    body << "model " << (plan.ev_model.empty() ? "none" : plan.ev_model) << "\n";
+    body << "cal " << (plan.ev_cal.empty() ? "none" : plan.ev_cal) << "\n";
+    body << "counts " << (plan.ev_counts.empty() ? "none" : plan.ev_counts) << "\n";
+    body << "err " << (plan.ev_err.empty() ? "none" : plan.ev_err) << "\n";
+    body << "policy " << (plan.ev_policy.empty() ? "none" : plan.ev_policy) << "\n";
     for (const auto & lp : plan.layers) {
-        f << "layer " << lp.layer_idx << " " << lp.n_expert << " " << lp.n_hot << "\n";
+        body << "layer " << lp.layer_idx << " " << lp.n_expert << " " << lp.n_hot << "\n";
         std::string s((size_t) lp.n_expert, 'C');
         for (int64_t e = 0; e < lp.n_expert; ++e) if (lp.is_hot[(size_t) e]) s[(size_t) e] = 'H';
-        f << s << "\n";
+        body << s << "\n";
+    }
+    {
+        const std::string b = body.str();
+        amp::Sha256 h;
+        h.update(b.data(), b.size());
+        f << b << "check " << amp::Sha256::to_hex(h.finish()) << "\n";
     }
     f.close();
     if (!f) { std::error_code ec; fs::remove(tmp, ec); if (err) *err = "write failed for " + tmp.string(); return false; }
@@ -274,11 +302,26 @@ bool amp_m5_write_plan(const std::string & path, const AmpM5Plan & plan, int64_t
 
 bool amp_m5_read_plan(const std::string & path, AmpM5Plan & plan, int64_t * latent, int64_t * ff, std::string * err) {
     auto fail = [&](const std::string & m) { if (err) *err = "m5 plan file " + path + ": " + m; return false; };
-    std::ifstream f(path);
-    if (!f) return fail("cannot open");
+    std::ifstream raw(path, std::ios::binary);
+    if (!raw) return fail("cannot open");
+    const std::string all((std::istreambuf_iterator<char>(raw)), std::istreambuf_iterator<char>());
+    std::istringstream f(all);
     std::string line;
-    if (!std::getline(f, line) || line != "M5PLAN 1") return fail("missing 'M5PLAN 1' header");
+    if (!std::getline(f, line) || (line != "M5PLAN 1" && line != "M5PLAN 2")) return fail("missing 'M5PLAN 1' or 'M5PLAN 2' header");
+    const int version = (line == "M5PLAN 2") ? 2 : 1;
     plan = {};
+    plan.version = version;
+    if (version == 2) {
+        // the last line is "check <sha256 of everything before it>": a hand edit (swapped tier names, flipped H/C) breaks it
+        const size_t cpos = all.rfind("check ");
+        if (cpos == std::string::npos || (cpos != 0 && all[cpos - 1] != '\n')) return fail("version 2 plan has no 'check' line (truncated or edited)");
+        amp::Sha256 h;
+        h.update(all.data(), cpos);
+        std::string want = all.substr(cpos + 6);
+        while (!want.empty() && (want.back() == '\n' || want.back() == '\r' || want.back() == ' ')) want.pop_back();
+        if (want != amp::Sha256::to_hex(h.finish())) return fail("body checksum mismatch: the plan was edited after it was written");
+        plan.body_checked = true;
+    }
     int64_t lat = 0, ffd = 0, ne = 0;
     bool have_shape = false;
     while (std::getline(f, line)) {
@@ -293,6 +336,15 @@ bool amp_m5_read_plan(const std::string & path, AmpM5Plan & plan, int64_t * late
             if (lat <= 0 || ffd <= 0 || ne < 2 || ne > 32767) return fail("'shape' needs positive latent and ff and 2..32767 experts");
         } else if (key == "budget") {
             std::string kw; ss >> plan.budget >> kw >> plan.bytes;
+        } else if (key == "model" || key == "cal" || key == "counts" || key == "err") {
+            std::string v; ss >> v;
+            if (v == "none") v.clear();
+            (key == "model" ? plan.ev_model : key == "cal" ? plan.ev_cal : key == "counts" ? plan.ev_counts : plan.ev_err) = v;
+        } else if (key == "policy") {
+            std::getline(ss, plan.ev_policy);
+            if (!plan.ev_policy.empty() && plan.ev_policy[0] == ' ') plan.ev_policy.erase(0, 1);
+        } else if (key == "check") {
+            // verified above
         } else if (key == "layer") {
             AmpM5LayerPlan lp;
             int64_t declared_hot = 0;

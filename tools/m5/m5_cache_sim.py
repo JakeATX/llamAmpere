@@ -10,8 +10,11 @@ Cache models (all count bytes, because hot and cold experts have different sizes
           served are not evicted by it. This is the simple model of the runtime's recency cache.
   oracle  the best STATIC selection (pin experts, never replace), exact for two expert sizes. It bounds every static
           cache; a recency policy can in principle beat it, so it is a reference line, not an upper bound on lru.
-  b2      the cache as built today: llama_moe_cache_layer_experts caches ONE bucket per layer (the cold one)
-          and the hot bucket must be fully resident. Reported as 'n/a' when the hot bytes alone exceed the cache.
+  live    the integrated runtime (src/llama-moe-cache.cpp, llama_moe_cache_layer_experts_bucket): hot AND cold buckets of a layer are
+          both cacheable when both are in host RAM, each bucket its own cache group. Modelled as one byte-counting LRU over both buckets
+          (same as 'lru'); the runtime's zero slots / staging / per-class details are not modelled.
+  b2-legacy  HYPOTHETICAL baseline from the old B2 design: only the cold bucket is cached and the hot bucket must be fully resident.
+          Reported as 'n/a' when the hot bytes alone exceed the cache. It is NOT what the integrated branch does; use 'live' for that.
 Real runtime numbers (CRF classes, zero slots, staging) will differ a little; this ranks configurations and
 sizes, it does not replace a run through the normal runtime.
 
@@ -36,14 +39,24 @@ def read_seq(path, max_tokens=0, include_prefill=False):
     with open(path, "rb") as f:
         if f.read(8) != b"M5TRACE1":
             raise SystemExit("not an M5 trace file: %s" % path)
-        n_layers, n_used, n_expert = struct.unpack("<III", f.read(12))
-        layers = list(struct.unpack("<%dI" % n_layers, f.read(4 * n_layers)))
+        hdr = f.read(12)
+        if len(hdr) < 12:
+            raise SystemExit("truncated trace header: %s" % path)
+        n_layers, n_used, n_expert = struct.unpack("<III", hdr)
+        if not (0 < n_layers <= 4096 and 0 < n_used <= 1024 and 0 < n_expert <= 65535):
+            raise SystemExit("implausible trace header (layers %d, used %d, experts %d): %s" % (n_layers, n_used, n_expert, path))
+        lb = f.read(4 * n_layers)
+        if len(lb) < 4 * n_layers:
+            raise SystemExit("truncated trace layer table: %s" % path)
+        layers = list(struct.unpack("<%dI" % n_layers, lb))
         rec = 4 + 2 * n_layers * n_used
         out = []
         while True:
             b = f.read(rec)
-            if len(b) < rec:
+            if len(b) == 0:
                 break
+            if len(b) < rec:
+                raise SystemExit("truncated trace: a partial record (%d of %d bytes) at the end of %s; the trace is incomplete, re-run llama-m5-trace" % (len(b), rec, path))
             phase = b[0]
             if phase == 0 and not include_prefill:
                 continue
@@ -51,6 +64,8 @@ def read_seq(path, max_tokens=0, include_prefill=False):
             out.append(ids)
             if max_tokens and len(out) >= max_tokens:
                 break
+    if not out:
+        raise SystemExit("the trace %s has no decode tokens to simulate (use --include-prefill for a prefill-only trace)" % path)
     return dict(layers=layers, n_used=n_used, n_expert=n_expert, tokens=out)
 
 
@@ -66,7 +81,15 @@ def read_plan(path):
             tiers = (p[1], p[2])
         elif p and p[0] == "layer":
             layer, n = int(p[1]), int(p[2])
-            hot[layer] = [c == "H" for c in lines[i + 1][:n]]
+            if i + 1 >= len(lines):
+                raise SystemExit("plan %s: layer %d has no membership line (truncated)" % (path, layer))
+            m = lines[i + 1].strip()
+            if len(m) != n or set(m) - set("HC"):
+                raise SystemExit("plan %s: layer %d membership must be exactly %d characters of H/C (got %d, bad chars %r)" %
+                                 (path, layer, n, len(m), sorted(set(m) - set("HC"))))
+            if layer in hot:
+                raise SystemExit("plan %s lists layer %d twice" % (path, layer))
+            hot[layer] = [c == "H" for c in m]
             i += 1
         i += 1
     return tiers, hot
@@ -219,15 +242,17 @@ def run(tr, configs, sizes_gib, policies, bw_gbs, plan_for):
         for g in sizes_gib:
             cap = g * GIB
             for pol in policies:
-                if pol == "lru":
+                if pol in ("lru", "live"):
                     h, m, mb = sim_lru(tr, size, cap)
                 elif pol == "oracle":
                     h, m, mb = sim_oracle(tr, size, cap, counts)
-                elif pol == "b2":
+                elif pol == "b2-legacy":
                     if hot_total > cap:
                         rows.append((name, avg_bits, g, pol, None, None, None)); continue
                     h, m, mb = sim_lru(tr, size, cap - hot_total, keys_filter=lambda li, e, ih=is_hot: not ih[li][e])
                     h += sum(1 for ids in tr["tokens"] for li in range(len(size)) for k in range(tr["n_used"]) if is_hot[li][ids[li * tr["n_used"] + k]])
+                elif pol == "b2":
+                    raise SystemExit("policy 'b2' was renamed: 'live' models the integrated runtime (hot and cold both cached), 'b2-legacy' is the old hypothetical hot-resident baseline")
                 else:
                     raise SystemExit("unknown policy " + pol)
                 tot = h + m
@@ -280,7 +305,7 @@ def selftest():
         pass
     cfg = {"A": ("mx4", "aif25", 0.4), "B": ("aif25", "aif25", 0.0)}
     tot_gib = n_l * E * expert_bytes("mx4") / GIB
-    rows, _ = run(tr, cfg, [0.0, tot_gib * 0.25, tot_gib * 0.5, tot_gib * 2], ["lru", "oracle", "b2"], 25.0, {})
+    rows, _ = run(tr, cfg, [0.0, tot_gib * 0.25, tot_gib * 0.5, tot_gib * 2], ["lru", "oracle", "b2-legacy", "live"], 25.0, {})
     d = {(r[0], r[2], r[3]): r for r in rows}
     sizes = sorted({r[2] for r in rows})
     for pol in ("lru", "oracle"):
@@ -289,7 +314,29 @@ def selftest():
         assert hr[-1] > 0.95, "cache bigger than the model must hit after warm-up: %s" % hr
     assert d[("A", sizes[2], "oracle")][4] >= d[("A", sizes[2], "lru")][4] - 0.02, "static oracle should be near or above lru on a skewed trace"
     assert d[("B", sizes[1], "lru")][4] >= d[("A", sizes[1], "lru")][4], "smaller experts (all 2.56 bit) fit more of them in the same bytes"
-    assert d[("A", sizes[0], "b2")][4] is None and d[("A", sizes[3], "b2")][4] is not None, "b2 is n/a when hot bytes exceed the cache"
+    assert d[("A", sizes[0], "b2-legacy")][4] is None and d[("A", sizes[3], "b2-legacy")][4] is not None, "b2-legacy is n/a when hot bytes exceed the cache"
+    assert d[("A", sizes[1], "live")][4] == d[("A", sizes[1], "lru")][4], "live caches both buckets, like lru"
+    try:
+        run(tr, cfg, [1.0], ["b2"], 25.0, {})
+        raise AssertionError("the old policy name b2 must be refused")
+    except SystemExit:
+        pass
+    bad = os.path.join(tempfile.mkdtemp(), "bad.seq")
+    with open(path, "rb") as fi, open(bad, "wb") as fo:
+        fo.write(fi.read()[:-3])                           # truncated last record
+    try:
+        read_seq(bad)
+        raise AssertionError("a truncated trace must be refused")
+    except SystemExit:
+        pass
+    badplan = os.path.join(tempfile.mkdtemp(), "bad.m5plan")
+    with open(badplan, "w") as fo:
+        fo.write("M5PLAN 2\ntiers mx4 aif25\nlayer 1 4 2\nHHXC\n")
+    try:
+        read_plan(badplan)
+        raise AssertionError("a membership string with a bad character must be refused")
+    except SystemExit:
+        pass
     # reviewer case: a big expert used 10x, two small ones used 9x each, room for exactly the two small ones: optimum = 18 hits
     tr2 = dict(layers=[0], n_used=1, n_expert=3, tokens=[(0,)] * 10 + [(1,)] * 9 + [(2,)] * 9)
     sz2 = [[3.0, 1.0, 1.0]]
@@ -305,7 +352,7 @@ def main():
     ap.add_argument("--seq")
     ap.add_argument("--cache-gib", default="4.6,6,14,17")
     ap.add_argument("--config", action="append", default=[], help='"name=hot_tier,cold_tier,hot_fraction[,plan_file]"')
-    ap.add_argument("--policies", default="lru,oracle")
+    ap.add_argument("--policies", default="live,oracle")
     ap.add_argument("--max-tokens", type=int, default=20000)
     ap.add_argument("--include-prefill", action="store_true")
     ap.add_argument("--bw-gbs", type=float, default=25.0)
