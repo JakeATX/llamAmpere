@@ -3022,6 +3022,7 @@ llm_graph_context::llm_graph_context(const llm_graph_params & params) :
     draft_vocab_compact    (params.draft_vocab_compact),
     draft_vocab_compact_src(params.draft_vocab_compact_src),
     draft_vocab_warned(params.draft_vocab_warned),
+    routelog         (params.routelog),
     is_reserve       (params.is_reserve),
     mtp_chain_samp   (params.mtp_chain_samp),
     b1_il0           (params.b1_il0),
@@ -4223,7 +4224,7 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
 
     // opt-in routed-expert traffic log (LLAMA_MOE_ROUTE_LOG=path; src/llama-moe-routelog.h): primary DeepSeek 4.1 router call only
     weights = llama_moe_routelog_hook(ctx0, weights, selected_experts, il, n_expert,
-            llama_moe_routelog_primary_call(arch == LLM_ARCH_DEEPSEEK41, selected_experts_in == nullptr, moe_defer_reduce, moe_weights_override == nullptr));
+            llama_moe_routelog_primary_call(arch == LLM_ARCH_DEEPSEEK41, selected_experts_in == nullptr, moe_defer_reduce, moe_weights_override == nullptr), routelog);
 
     //call early so that topk-moe can be used
     ggml_build_forward_expand(gf, weights);

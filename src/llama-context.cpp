@@ -17004,6 +17004,7 @@ llm_graph_params llama_context::graph_params(llm_graph_result *             res,
     p.weight_remap = draft_one_card_weights.empty() ? nullptr : &draft_one_card_weights;
     p.cvec_version = cvec ? cvec->get_version() : 0;
     p.has_cb_eval  = cparams.cb_eval != nullptr;
+    p.routelog = &routelog_ctx;
     p.n_loop_passes = n_loop_passes;
     if (mtp_ingraph.active && mtp_ingraph.cur_mode != llm_mtp_ingraph_params::MODE_OFF) {
         // fork (Q4ARCH-G4): pass per-ubatch in-graph MTP mode to qwen4exp target graph
@@ -20843,8 +20844,12 @@ void llama_moe_cache_request_end(llama_context * ctx) {
     }
 }
 
-void llama_moe_routelog_suppress(bool on) {
-    llama_moe_routelog::get().suppress(on);
+bool llama_moe_routelog_enabled(void) {
+    return llama_moe_routelog::get().enabled();
+}
+
+void llama_moe_routelog_suppress(struct llama_context * ctx, bool on) {
+    if (ctx) ctx->routelog_suppress(on);
 }
 
 void llama_synchronize(llama_context * ctx) {

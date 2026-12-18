@@ -59,17 +59,19 @@ int main() {
         id_ref[t * K + k] = id; w_ref[t * K + k] = wv;
     }
 
+    llama_moe_routelog_ctx rcA, rcB;   // two contexts
+    int extra_reps = 0;
     // production hook: off for non-primary / non-deepseek41 calls and when the logger is off, on otherwise
     llama_moe_routelog off;   // empty path = disabled
-    CHECK(llama_moe_routelog_hook(ctx, w, ids, 7, E, true, off) == w, "disabled logger: no node");
-    CHECK(llama_moe_routelog_hook(ctx, w, ids, 7, E, false) == w, "not eligible: no node");
+    CHECK(llama_moe_routelog_hook(ctx, w, ids, 7, E, true, &rcA, off) == w, "disabled logger: no node");
+    CHECK(llama_moe_routelog_hook(ctx, w, ids, 7, E, false, &rcA) == w, "not eligible: no node");
     // eligibility truth table (arch is deepseek41, ids not supplied, no defer-reduce, no weight override)
     CHECK(llama_moe_routelog_primary_call(true, true, false, true), "primary deepseek41 call is eligible");
     CHECK(!llama_moe_routelog_primary_call(false, true, false, true), "other arch not eligible");
     CHECK(!llama_moe_routelog_primary_call(true, false, false, true), "supplied ids (bucket/bank inner call) not eligible");
     CHECK(!llama_moe_routelog_primary_call(true, true, true, true), "deferred-reduce call not eligible");
     CHECK(!llama_moe_routelog_primary_call(true, true, false, false), "weight override not eligible");
-    ggml_tensor * out = llama_moe_routelog_hook(ctx, w, ids, 7, E, true);
+    ggml_tensor * out = llama_moe_routelog_hook(ctx, w, ids, 7, E, true, &rcA);
     CHECK(out != w && out->op == GGML_OP_MAP_CUSTOM2 && strcmp(out->name, "moe_routelog-7") == 0, "primary call: custom node");
 
     ggml_cgraph * gf = ggml_new_graph(ctx);
@@ -77,23 +79,30 @@ int main() {
     CHECK(ggml_graph_compute_with_ctx(ctx, gf, 1) == GGML_STATUS_SUCCESS, "compute");
     for (int64_t i = 0; i < K * T; ++i) CHECK(((float *) out->data)[i] == w_ref[i], "weights copied through unchanged");
 
-    // warmup-like runs while suppressed (nested) count nothing and clear nothing; then one more counted run
+    // suppression is per context: B warming up does not drop A's routes; A suppressed (nested) counts nothing and clears nothing
     const uint64_t t_before = llama_moe_routelog::get().layers.at(7).tokens;
-    llama_moe_routelog::get().suppress(true); llama_moe_routelog::get().suppress(true);
+    rcB.suppress(true);
+    CHECK(ggml_graph_compute_with_ctx(ctx, gf, 1) == GGML_STATUS_SUCCESS, "compute while ANOTHER context warms up");
+    CHECK(llama_moe_routelog::get().layers.at(7).tokens == t_before + T, "other context's warmup does not drop this context's routes");
+    rcB.suppress(false);
+    // account for that extra counted run in the expected totals below
+    extra_reps = 1;
+    const uint64_t t_before2 = llama_moe_routelog::get().layers.at(7).tokens;
+    rcA.suppress(true); rcA.suppress(true);
     CHECK(ggml_graph_compute_with_ctx(ctx, gf, 1) == GGML_STATUS_SUCCESS, "compute suppressed");
-    llama_moe_routelog::get().suppress(false);
+    rcA.suppress(false);
     CHECK(ggml_graph_compute_with_ctx(ctx, gf, 1) == GGML_STATUS_SUCCESS, "compute still suppressed (nested)");
-    CHECK(llama_moe_routelog::get().layers.at(7).tokens == t_before, "suppressed runs add nothing and clear nothing");
-    llama_moe_routelog::get().suppress(false);
+    CHECK(llama_moe_routelog::get().layers.at(7).tokens == t_before2, "suppressed runs add nothing and clear nothing");
+    rcA.suppress(false);
     CHECK(ggml_graph_compute_with_ctx(ctx, gf, 1) == GGML_STATUS_SUCCESS, "compute 2");
     std::vector<double> hits(E, 0), ws(E, 0), w2(E, 0);
-    for (int rep = 0; rep < 2; ++rep) for (int64_t i = 0; i < K * T; ++i) {
+    for (int rep = 0; rep < 2 + extra_reps; ++rep) for (int64_t i = 0; i < K * T; ++i) {
         if (id_ref[i] < 0) continue;
         hits[id_ref[i]] += 1; ws[id_ref[i]] += w_ref[i]; w2[id_ref[i]] += (double) w_ref[i] * w_ref[i];
     }
     CHECK(llama_moe_routelog::get().dump(), "dump ok");
     std::ifstream f(path); std::stringstream ss; ss << f.rdbuf(); const std::string txt = ss.str();
-    CHECK(txt.find("\"n_expert\":8,\"tokens\":10,\"nonfinite\":0,") != std::string::npos, "dims and tokens in the file");
+    CHECK(txt.find("\"n_expert\":8,\"tokens\":15,\"nonfinite\":0,") != std::string::npos, "dims and tokens in the file");
     const auto H = parse_arr(txt, 7, "hits"), W = parse_arr(txt, 7, "wsum"), W2 = parse_arr(txt, 7, "w2sum");
     CHECK(H.size() == (size_t) E && W.size() == (size_t) E && W2.size() == (size_t) E, "array lengths");
     double tot = 0;
@@ -102,7 +111,7 @@ int main() {
         CHECK(std::fabs(W[e] - ws[e]) < 1e-6 && std::fabs(W2[e] - w2[e]) < 1e-6, "serialized weight sums");
         tot += H[e];
     }
-    CHECK(tot == 2.0 * (K * T - 1), "total hits excludes the masked route");
+    CHECK(tot == (2.0 + extra_reps) * (K * T - 1), "total hits excludes the masked route");
 
     // "0" and "off" switch the log off
     set_env("LLAMA_MOE_ROUTE_LOG", "0");

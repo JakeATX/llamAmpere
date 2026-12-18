@@ -3780,11 +3780,13 @@ common_init_result_ptr common_init_from_params(common_params & params, bool mode
     }
 
     if (params.warmup) {
-        // warmup routes are not calibration traffic: nothing is logged while this scope lives (covers every early return)
+        // warmup routes are not calibration traffic: this context's logging is suppressed while it warms up (only when logging is on)
         struct routelog_warmup_scope {
-            routelog_warmup_scope() { llama_moe_routelog_suppress(true); }
-            ~routelog_warmup_scope() { llama_moe_routelog_suppress(false); }
-        } routelog_scope;   // every exit path synchronizes (llama_synchronize) before this scope ends
+            llama_context * c;
+            explicit routelog_warmup_scope(llama_context * ctx) : c(llama_moe_routelog_enabled() ? ctx : nullptr) { if (c) llama_moe_routelog_suppress(c, true); }
+            void release() { if (c) { llama_synchronize(c); llama_moe_routelog_suppress(c, false); c = nullptr; } }
+            ~routelog_warmup_scope() { release(); }
+        } routelog_scope(lctx);   // released before the context is freed on the failure path and at the end of the block
         COM_TRC("%s", "warming up the model with an empty run - please wait ... (--no-warmup to disable)\n");
 
         std::vector<llama_token> tmp;
@@ -3855,12 +3857,13 @@ common_init_result_ptr common_init_from_params(common_params & params, bool mode
             }
         }
         if (!warmup_ok) {
-            llama_synchronize(lctx);   // finish the warmup work before the logger is un-suppressed
+            routelog_scope.release();   // no-op unless logging is on
             res->free_context();
             return res;
         }
         llama_memory_clear(llama_get_memory(lctx), true);
         llama_synchronize(lctx);
+        routelog_scope.release();
         llama_perf_context_reset(lctx);
 
         // reset samplers to reset RNG state after warmup to the seeded state

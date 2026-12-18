@@ -22,6 +22,7 @@
 #include <tuple>
 
 struct ggml_cgraph;
+struct llama_moe_routelog_ctx;
 struct ggml_context;
 struct ggml_tensor;
 
@@ -1686,6 +1687,8 @@ struct llm_graph_params {
             loras == other.loras &&
             cross == other.cross;
     }
+    // opt-in routed-expert traffic log state of the owning context (llama-moe-routelog.h), or nullptr
+    llama_moe_routelog_ctx * routelog = nullptr;
 };
 
 
@@ -1926,6 +1929,7 @@ struct llm_graph_context {
     ggml_tensor       * draft_vocab_compact;     // see llm_graph_params
     const ggml_tensor * draft_vocab_compact_src; // see llm_graph_params
     std::atomic<uint32_t> * draft_vocab_warned; // see llm_graph_params
+    llama_moe_routelog_ctx * routelog;          // see llm_graph_params
     const bool is_reserve; // see llm_graph_params
     const std::vector<float> * mtp_chain_samp; // see llm_graph_params
     const int32_t       b1_il0;   // see llm_graph_params
