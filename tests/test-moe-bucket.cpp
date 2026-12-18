@@ -896,122 +896,140 @@ static int test_quantized_bucket_equivalence(ggml_backend_t backend, const char 
     return 0;
 }
 
-// Verify [CACHE-PRIOR] decode-only router prior biasing:
-//   (a) bonus=0 is bit-identical to stock routing + unbiased normalized weights,
-//   (b) prefill (n_tokens > 8) is 100% untouched,
-//   (c) decode shifts weak border cold misses toward VRAM/RAM-resident experts while preserving
-//       strong uncached experts and using true unbiased scores for combination weights,
-//   (d) works identically on both monolithic and B2 + EP2 (even/odd dual-GPU + permanent hot bucket) maps.
-static int test_cache_prior_routing() {
+// Verify [CACHE-PRIOR] decode-only router prior biasing using real ggml graph execution on CPU:
+//   (a) bonus=0 graph is bit-identical to stock graph (IDs + unbiased normalized weights),
+//   (b) cropped prefill (ubatch_n_tokens=64, cur_n_tokens=1) and pos=0 prompt stay 100% unbiased,
+//   (c) decode (ubatch_n_tokens=1, pos>0) with B2 perm + EP2 even/odd residency shifts weak border
+//       cold miss e=13 -> VRAM-resident e=11 while preserving strong uncached e=14 and true unbiased weights,
+//   (d) evicting e=11 from EP2 GPU1 invalidates prior_bias and reverts routing to e=13,
+//   (e) uncached host-backed B2 bucket (not permanently on GPU) gets 0.0f bonus (never falsely VRAM-resident).
+static int test_cache_prior_routing(ggml_backend_t cpu) {
     const int64_t E = 16;
     const int32_t k = 4;
 
-    // Construct a B2 + EP2 residency layout:
-    //   hot bucket (8 experts, permanently VRAM-resident -> res=2)
-    //   cold bucket (8 experts, EP2 even/odd: cold slots 0,3 in VRAM -> res=2; slots 1,4 in RAM -> res=1; rest cold SSD -> res=0)
+    // B2 permutation: hot bucket [0..7] (permanent GPU), cold bucket [8..15] (EP2 even/odd cached)
     std::vector<uint16_t> perm((size_t) E);
-    std::vector<uint8_t>  res_b2((size_t) E, 0u);
     uint16_t hs = 0, cs = 0;
     for (int64_t e = 0; e < E; ++e) {
         const bool is_cold = (e >= 8);
-        const uint16_t slot = is_cold ? cs++ : hs++;
-        perm[(size_t) e] = llama_moe_bucket_encode_perm(is_cold, slot);
-        if (!is_cold) {
-            res_b2[(size_t) e] = 2u; // permanent VRAM hot bucket
-        } else if (slot == 0 || slot == 3) {
-            res_b2[(size_t) e] = 2u; // EP2 GPU0 (even 0) / GPU1 (odd 3) VRAM cache hit
-        } else if (slot == 1 || slot == 4) {
-            res_b2[(size_t) e] = 1u; // warm Host RAM-tier hit
-        } else {
-            res_b2[(size_t) e] = 0u; // cold SSD
-        }
+        perm[(size_t) e] = llama_moe_bucket_encode_perm(is_cold, is_cold ? cs++ : hs++);
     }
 
-    // (a) bonus=0 produces exact all-zero vector
-    std::vector<float> bonus_zero((size_t) E, 99.0f);
-    llama_moe_cache_prior_fill_bonus(res_b2.data(), E, 0.0f, 0.0f, bonus_zero.data());
-    for (int64_t e = 0; e < E; ++e) {
-        CHECK(bonus_zero[(size_t) e] == 0.0f, "bonus=0 must produce exact 0.0f for every expert");
-    }
-
-    // Fill VRAM (+0.08) and RAM (+0.03) bonuses
-    std::vector<float> bonus((size_t) E, 0.0f);
-    llama_moe_cache_prior_fill_bonus(res_b2.data(), E, 0.08f, 0.03f, bonus.data());
-    for (int64_t e = 0; e < E; ++e) {
-        const float exp_b = (res_b2[(size_t) e] == 2u) ? 0.08f : (res_b2[(size_t) e] == 1u ? 0.03f : 0.0f);
-        CHECK(bonus[(size_t) e] == exp_b, "residency tier must map to exact VRAM/RAM/cold bonus");
-    }
-
-    // Helper: sigmoid + exp_probs_b + optional prior -> top-k selection, weights from UNBIASED probs normalized
-    auto route_token = [&](const std::vector<float> & probs, const std::vector<float> & exp_b,
-                           const std::vector<float> * prior_b, int64_t n_tok_batch,
-                           std::vector<int32_t> & ids_out, std::vector<float> & w_out) {
-        const bool apply_prior = (prior_b != nullptr && n_tok_batch >= 1 && n_tok_batch <= 8);
-        std::vector<int32_t> order((size_t) E);
-        for (int64_t e = 0; e < E; ++e) order[(size_t) e] = (int32_t) e;
-        auto sel_score = [&](int32_t e) {
-            return probs[(size_t) e] + exp_b[(size_t) e] + (apply_prior ? (*prior_b)[(size_t) e] : 0.0f);
-        };
-        std::stable_sort(order.begin(), order.end(), [&](int32_t a, int32_t b) {
-            return sel_score(a) > sel_score(b);
-        });
-        ids_out.assign(order.begin(), order.begin() + k);
-        w_out.resize((size_t) k);
-        float wsum = 0.0f;
-        for (int32_t j = 0; j < k; ++j) {
-            w_out[(size_t) j] = probs[(size_t) ids_out[(size_t) j]]; // ALWAYS unbiased probs
-            wsum += w_out[(size_t) j];
+    // Build logical residency from B2 perm + EP2 card0/card1 slot residency + permanent GPU flag
+    auto build_b2_ep2_bonus = [&](bool hot_perm_gpu, uint32_t ep2_c0_mask, uint32_t ep2_c1_mask, uint32_t ram_mask,
+                                  float vram_b, float ram_b, std::vector<float> & out_bonus) {
+        std::vector<uint8_t> res((size_t) E, 0u);
+        for (int64_t e = 0; e < E; ++e) {
+            const bool is_cold  = llama_moe_bucket_is_cold(perm[(size_t) e]);
+            const uint16_t slot = llama_moe_bucket_slot(perm[(size_t) e]);
+            if (!is_cold) {
+                res[(size_t) e] = hot_perm_gpu ? 2u : 0u;
+            } else {
+                const bool in_vram = ((slot & 1u) == 0u) ? ((ep2_c0_mask >> slot) & 1u) : ((ep2_c1_mask >> slot) & 1u);
+                const bool in_ram  = ((ram_mask >> slot) & 1u) != 0u;
+                res[(size_t) e] = in_vram ? 2u : (in_ram ? 1u : 0u);
+            }
         }
-        for (int32_t j = 0; j < k; ++j) {
-            w_out[(size_t) j] /= (wsum + 1e-20f);
-        }
+        out_bonus.assign((size_t) E, 0.0f);
+        llama_moe_cache_prior_fill_bonus(res.data(), E, vram_b, ram_b, out_bonus.data());
     };
 
-    // Unbiased probabilities:
-    //   e=14 (cold SSD): 0.90 (STRONG uncached expert — must NEVER be displaced!)
-    //   e=0  (VRAM hot): 0.60
-    //   e=8  (VRAM EP2 GPU0): 0.55
-    //   e=13 (cold SSD): 0.42 (borderline cold miss)
-    //   e=11 (VRAM EP2 GPU1): 0.39 (just 0.03 behind e=13 -> +0.08 VRAM bonus flips it to 0.47 > 0.42!)
-    //   e=9  (RAM tier):      0.38 (+0.03 -> 0.41 < 0.42)
-    std::vector<float> probs((size_t) E, 0.05f);
-    std::vector<float> exp_b((size_t) E, 0.0f);
-    probs[14] = 0.90f;
-    probs[0]  = 0.60f;
-    probs[8]  = 0.55f;
-    probs[13] = 0.42f;
-    probs[11] = 0.39f;
-    probs[9]  = 0.38f;
-
-    std::vector<int32_t> ids_stock, ids_zero, ids_prefill, ids_decode;
-    std::vector<float>   w_stock,   w_zero,   w_prefill,   w_decode;
-
-    route_token(probs, exp_b, nullptr,     /*n_tok=*/ 1,  ids_stock,   w_stock);
-    route_token(probs, exp_b, &bonus_zero, /*n_tok=*/ 1,  ids_zero,    w_zero);
-    route_token(probs, exp_b, &bonus,      /*n_tok=*/ 64, ids_prefill, w_prefill);
-    route_token(probs, exp_b, &bonus,      /*n_tok=*/ 1,  ids_decode,  w_decode);
-
-    // (a) bonus=0 bit-identical to stock
-    CHECK(ids_stock == ids_zero && w_stock == w_zero, "bonus=0 must be bit-identical to stock routing and weights");
-    // (b) prefill (n_tokens > 8) 100% untouched
-    CHECK(ids_stock == ids_prefill && w_stock == w_prefill, "prefill (n_tokens > 8) must remain 100% unbiased");
-    // (c) decode preserves strong uncached expert e=14 and shifts weak border cold miss e=13 -> VRAM resident e=11
-    CHECK(ids_stock[0] == 14 && ids_stock[3] == 13, "stock baseline must pick strong cold e=14 and border cold e=13");
-    CHECK(ids_decode[0] == 14, "strong uncached expert e=14 must be preserved under decode cache-prior");
-    const bool picked_11 = std::find(ids_decode.begin(), ids_decode.end(), 11) != ids_decode.end();
-    const bool picked_13 = std::find(ids_decode.begin(), ids_decode.end(), 13) != ids_decode.end();
-    CHECK(picked_11 && !picked_13, "decode cache-prior must shift weak border cold miss e=13 to VRAM-resident e=11");
-    // Unbiased weight verification: weights must equal probs[id] / sum(probs[ids_decode]) (NOT probs + bonus!)
-    const float expected_sum = probs[14] + probs[0] + probs[8] + probs[11];
-    float w_tot = 0.0f;
-    for (int32_t j = 0; j < k; ++j) {
-        const float want = probs[(size_t) ids_decode[(size_t) j]] / expected_sum;
-        CHECK(std::fabs(w_decode[(size_t) j] - want) < 1e-6f, "combination weights must use true unbiased router probs");
-        w_tot += w_decode[(size_t) j];
+    // (e) Uncached host-backed hot bucket (hot_perm_gpu=false) must NOT get VRAM bonus
+    std::vector<float> bonus_host_hot;
+    build_b2_ep2_bonus(/*hot_perm_gpu=*/false, 0u, 0u, 0u, 0.08f, 0.03f, bonus_host_hot);
+    for (int64_t e = 0; e < 8; ++e) {
+        CHECK(bonus_host_hot[(size_t) e] == 0.0f, "uncached host-backed B2 bucket must not receive VRAM bonus");
     }
-    CHECK(std::fabs(w_tot - 1.0f) < 1e-6f, "normalized unbiased weights must sum to 1.0");
 
-    printf("  [PASS] test_cache_prior_routing (zero-bonus exact, prefill unbiased, decode border shift + unbiased weights, B2+EP2)\n");
+    // Active EP2 residency: cold slot 0 (e=8) on GPU0, cold slot 3 (e=11) on GPU1, cold slot 1 (e=9) in RAM
+    std::vector<float> bonus_zero, bonus_active, bonus_evicted;
+    build_b2_ep2_bonus(true, (1u << 0), (1u << 3), (1u << 1), 0.0f,  0.0f,  bonus_zero);
+    build_b2_ep2_bonus(true, (1u << 0), (1u << 3), (1u << 1), 0.08f, 0.03f, bonus_active);
+    build_b2_ep2_bonus(true, (1u << 0), 0u,        (1u << 1), 0.08f, 0.03f, bonus_evicted); // e=11 evicted from GPU1!
+
+    // Router logits producing sigmoid probs: e=14 (0.90, strong cold), e=0 (0.60, hot), e=8 (0.55, EP2 GPU0),
+    // e=13 (0.42, border cold), e=11 (0.39, EP2 GPU1 -> +0.08 => 0.47 > 0.42), e=9 (0.38, RAM -> +0.03 => 0.41 < 0.42)
+    auto inv_sigmoid = [](float p) { return std::log(p / (1.0f - p)); };
+    std::vector<float> logits_v((size_t) E, inv_sigmoid(0.05f));
+    logits_v[14] = inv_sigmoid(0.90f);
+    logits_v[0]  = inv_sigmoid(0.60f);
+    logits_v[8]  = inv_sigmoid(0.55f);
+    logits_v[13] = inv_sigmoid(0.42f);
+    logits_v[11] = inv_sigmoid(0.39f);
+    logits_v[9]  = inv_sigmoid(0.38f);
+
+    // Execute real ggml router graph (mirrors build_moe_ffn: sigmoid -> optional prior add -> argsort_top_k -> unbiased get_rows -> norm)
+    auto run_ggml_router = [&](const std::vector<float> * prior_vec, int64_t ubatch_n_tok, int64_t cur_n_tok, int32_t pos0,
+                               std::vector<int32_t> & ids_out, std::vector<float> & w_out) -> int {
+        const bool attach = (prior_vec != nullptr && pos0 > 0 &&
+                             ubatch_n_tok >= 1 && ubatch_n_tok <= 8 && ubatch_n_tok == cur_n_tok);
+        ggml_init_params p = { 4 * 1024 * 1024, nullptr, true };
+        ggml_context * ctx = ggml_init(p);
+        ggml_tensor * t_logits = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, E, 1);
+        ggml_tensor * t_prior  = attach ? ggml_new_tensor_1d(ctx, GGML_TYPE_F32, E) : nullptr;
+        ggml_backend_buffer_t buf = ggml_backend_alloc_ctx_tensors(ctx, cpu);
+        ggml_backend_tensor_set(t_logits, logits_v.data(), 0, ggml_nbytes(t_logits));
+        if (attach) {
+            ggml_backend_tensor_set(t_prior, prior_vec->data(), 0, ggml_nbytes(t_prior));
+        }
+
+        ggml_context * ctx_g = ggml_init(p);
+        ggml_cgraph * gf = ggml_new_graph(ctx_g);
+        ggml_tensor * probs = ggml_sigmoid(ctx_g, t_logits);
+        ggml_tensor * sel_p = attach ? ggml_add(ctx_g, probs, t_prior) : probs;
+        ggml_tensor * ids   = ggml_argsort_top_k(ctx_g, sel_p, k);
+        ggml_tensor * p3d   = ggml_reshape_3d(ctx_g, probs, 1, E, 1);
+        ggml_tensor * w     = ggml_get_rows(ctx_g, p3d, ids);
+        ggml_tensor * w2d   = ggml_reshape_2d(ctx_g, w, k, 1);
+        ggml_tensor * wsum  = ggml_scale_bias(ctx_g, ggml_sum_rows(ctx_g, w2d), 1.0f, 1e-20f);
+        ggml_tensor * wnorm = ggml_div(ctx_g, w2d, wsum);
+
+        ggml_build_forward_expand(gf, ids);
+        ggml_build_forward_expand(gf, wnorm);
+        ggml_gallocr_t allocr = ggml_gallocr_new(ggml_backend_get_default_buffer_type(cpu));
+        CHECK(ggml_gallocr_alloc_graph(allocr, gf), "alloc cache-prior router graph");
+        ggml_backend_graph_compute(cpu, gf);
+
+        ids_out.resize((size_t) k);
+        w_out.resize((size_t) k);
+        ggml_backend_tensor_get(ids,   ids_out.data(), 0, ids_out.size() * sizeof(int32_t));
+        ggml_backend_tensor_get(wnorm, w_out.data(),   0, w_out.size()   * sizeof(float));
+
+        ggml_gallocr_free(allocr);
+        ggml_free(ctx_g);
+        ggml_backend_buffer_free(buf);
+        ggml_free(ctx);
+        return 0;
+    };
+
+    std::vector<int32_t> ids_stock, ids_zero, ids_cropped_pp, ids_pos0, ids_decode, ids_evicted;
+    std::vector<float>   w_stock,   w_zero,   w_cropped_pp,   w_pos0,   w_decode,   w_evicted;
+
+    if (run_ggml_router(nullptr,        1,  1, 5, ids_stock,      w_stock)      != 0) return 1;
+    if (run_ggml_router(&bonus_zero,    1,  1, 5, ids_zero,       w_zero)       != 0) return 1;
+    if (run_ggml_router(&bonus_active, 64,  1, 5, ids_cropped_pp, w_cropped_pp) != 0) return 1;
+    if (run_ggml_router(&bonus_active,  1,  1, 0, ids_pos0,       w_pos0)       != 0) return 1;
+    if (run_ggml_router(&bonus_active,  1,  1, 5, ids_decode,     w_decode)     != 0) return 1;
+    if (run_ggml_router(&bonus_evicted, 1,  1, 5, ids_evicted,    w_evicted)    != 0) return 1;
+
+    CHECK(ids_stock == ids_zero && w_stock == w_zero, "bonus=0 must be bit-identical to stock");
+    CHECK(ids_stock == ids_cropped_pp && w_stock == w_cropped_pp, "cropped prefill (ubatch=64, cur=1) must stay 100% unbiased");
+    CHECK(ids_stock == ids_pos0 && w_stock == w_pos0, "pos=0 prompt must stay 100% unbiased");
+    CHECK(ids_stock[0] == 14 && ids_stock[3] == 13, "stock baseline must pick e=14 and border cold e=13");
+    CHECK(ids_decode[0] == 14, "strong cold expert e=14 must be preserved under decode cache-prior");
+    CHECK(std::find(ids_decode.begin(), ids_decode.end(), 11) != ids_decode.end() &&
+          std::find(ids_decode.begin(), ids_decode.end(), 13) == ids_decode.end(),
+          "decode cache-prior must shift weak border cold miss e=13 to EP2 GPU1 VRAM-resident e=11");
+    // Unbiased weight verification (from true sigmoid probs, NOT probs + prior)
+    const float exp_sum = 0.90f + 0.60f + 0.55f + 0.39f;
+    for (int32_t j = 0; j < k; ++j) {
+        const float p_true = 1.0f / (1.0f + std::exp(-logits_v[(size_t) ids_decode[(size_t) j]]));
+        CHECK(std::fabs(w_decode[(size_t) j] - p_true / exp_sum) < 1e-5f, "combination weights must use true unbiased probs");
+    }
+    // Eviction invalidation: after e=11 is evicted from GPU1, routing reverts to stock (e=13)
+    CHECK(ids_evicted == ids_stock && w_evicted == w_stock, "evicting e=11 must invalidate prior and revert routing to stock");
+
+    printf("  [PASS] test_cache_prior_routing (real ggml graph: zero-bonus, cropped-pp/pos0 unbiased, B2+EP2 shift, unbiased weights, eviction revert)\n");
     return 0;
 }
 
@@ -1023,7 +1041,6 @@ int main() {
     if (test_regex_classification() != 0) return 1;
     if (test_autofit_hot_exps_fallback() != 0) return 1;
     if (test_b2_ssd_skip_joint() != 0) return 1;
-    if (test_cache_prior_routing() != 0) return 1;
 
     ggml_backend_t gpu = nullptr;
     std::string gpu_name;
@@ -1053,6 +1070,7 @@ int main() {
 
     ggml_backend_t cpu = ggml_backend_cpu_init();
     int rc = run_all_for(cpu, "CPU");
+    if (rc == 0) rc = test_cache_prior_routing(cpu);
     ggml_backend_free(cpu);
     if (rc != 0) {
         if (gpu) ggml_backend_free(gpu);

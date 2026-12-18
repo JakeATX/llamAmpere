@@ -133,6 +133,7 @@ public:
     // additive selection bonus [n_expert] F32 for VRAM / warm RAM-tier experts; prompt processing stays 100% unbiased.
     bool          cache_prior_enabled() const;
     ggml_tensor * get_cache_prior_bias(int32_t model_il) const;
+    void          set_cache_prior_active(int32_t model_il, bool active) const;
 
     // [EP2] DeepSeek-V4.1 expert-parallel MoE over P2P (LLAMA_DSV41_EP2=1, 2-card -sm tensor):
     // disjoint even/odd expert ownership across GPU 0 & GPU 1 with concurrent dual-GPU H2D uploads.
