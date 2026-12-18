@@ -20,6 +20,11 @@ static bool nc_smqa_requested() {
     return e != nullptr && e[0] != '\0' && strcmp(e, "0") != 0;
 }
 
+static bool nc_smqa_prefill_requested() {
+    const char * e = getenv("LLAMA_M5_SMQA");
+    return e != nullptr && strcmp(e, "2") == 0;
+}
+
 // the rows of the indexer cache that this ubatch writes. The attention cache of an SJ-KVaRN context addresses its ring by
 // its own row numbers, so the indexer cache has its own index input (same as qwen4exp's k-pool store)
 class llm_graph_input_nc_idx : public llm_graph_input_i {
@@ -497,6 +502,10 @@ ggml_tensor * llm_build_nemochonk_base::build_dsa_smqa(
                                                             *why = "head layout is not 16 x 256 with one K/V head"; return nullptr; }
     if (!cparams.causal_attn)                             { *why = "non-causal attention (the op always applies the causal bound)"; return nullptr; }
     if (!ggml_sparse_mqa_dims_ok(top_k->ne[0], n_tokens, 1)) { *why = "top-k or token count outside the op limits (top-k <= 4096, tokens <= 65535, scratch)"; return nullptr; }
+    // The gather graph reserves about 0.7 GB more compute buffer than the masked pass at every ubatch size (measured: compute buffer
+    // 1,644 MiB at ub 128 and 1,680 MiB at ub 512 against 869 and 1,019 MiB plain; cause not found), which does not fit a 24 GB card
+    // beside the Nano weights. Multi-token (prefill) gather is therefore opt-in: LLAMA_M5_SMQA=2. Decode and draft rounds (<= 8 tokens) gather with 1.
+    if (n_tokens > 8 && !nc_smqa_prefill_requested()) { *why = "prefill gather is opt-in (LLAMA_M5_SMQA=2): larger compute buffer"; return nullptr; }
     if (!ggml_sparse_mqa_prefer_gather((int64_t) mctx_cur->get_n_kv(), n_tokens, top_k->ne[0])) {
                                                             *why = "masked tiled pass preferred at this depth (GGML_SMQA_XOVER)"; return nullptr; }
     if (p.desc == nullptr || p.desc->ne[1] != 1 || mctx_cur->tree1seq_live(&ubatch)) { *why = "descriptor/tree mask"; return nullptr; }
