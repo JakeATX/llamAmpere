@@ -2204,8 +2204,13 @@ AmpCalSummary amp_run_calibration(const AmpCalOptions & opts) {
                 if (structural_only) st.raw_total = std::max<uint64_t>(st.raw_total, 1u);
                 st.expected_events = exp_events;
                 st.has_gate = (g.has_gate_mass != 0);
-                if (st.has_gate) {
+                if (!st.has_gate && gate_layers && gate_layers->count(tr.layer_idx)) {   // live accumulation (not yet handed to the groups)
+                    st.has_gate = true;
+                    for (double v : gate_layers->at(tr.layer_idx).sum) st.gate_sum += v;
+                } else if (st.has_gate) {
                     for (double v : g.gate_sum) st.gate_sum += v;
+                }
+                if (st.has_gate) {
                     uint64_t ev = st.raw_total; // reused file: the capture cannot be recounted
                     if (gate_layers) {
                         const auto git = gate_layers->find(tr.layer_idx);
