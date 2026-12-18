@@ -69,6 +69,8 @@ static void print_usage(const char * prog) {
            "  --no-agentic-protect       Opt out of --agentic-protect (useful to override a preset)\n"
            "  --keep-structural-full     [M5] Router, residual mixing (hc_*), decay/beta/alpha, conv and indexer tensors stay in source precision\n"
            "  --m5-plan <file>           [M5] Per-expert hot/cold plan from llama-m5-plan (NemoChonk): every layer keeps both groups\n"
+           "  --allow-unpolished         A requested KL polish that fails is a hard error (exit 3, no GGUF published); with this flag the unpolished output is published with a loud line\n"
+           "  --allow-unverified         A requested live smoke check that cannot load/evaluate the model is a hard error (exit 4); with this flag the output is published with a loud line\n"
            "  --m5-allow-shifted-nvfp4   [M5] UNSAFE: allow NVFP4 experts that need a nonzero power-of-two shift; the runtime graph does not apply the compensating scale yet, so inference is wrong (default: hard error)\n"
            "  --m5-nvfp4-shift <m>       [M5] none|pow2 (default pow2): per-expert power-of-two scale tensor for MXFP4->NVFP4 repack\n"
            "  --m5-nvfp4-inexact <m>     [M5] refuse|flush (default refuse): what to do with an expert whose MXFP4 scales do not fit NVFP4\n"
@@ -1087,6 +1089,8 @@ int main(int argc, char ** argv) {
     bool        experts_ai8h     = false; // --experts-ai8h
     bool        allow_ait3       = true;  // --no-ait3 sets false
     bool        quant_unobserved = false; // --quant-unobserved
+    bool        allow_unpolished = false;    // --allow-unpolished [ENCFIX-C #30]
+    bool        allow_unverified = false;    // --allow-unverified [ENCFIX-C #39]
     bool        m5_allow_shifted = false;    // --m5-allow-shifted-nvfp4 [ENCFIX-C #21]
     bool        mtp_experts_native = false; // --mtp-experts-native [ENCFIX-C #20]
     bool        unpair_swiglu_hi = false; // --unpair-swiglu-hi
@@ -1213,6 +1217,8 @@ int main(int argc, char ** argv) {
         else if (a == "--no-ait3")                                  allow_ait3       = false;
         else if (a == "--quant-unobserved")                         { quant_unobserved = true;  has_quant_unobserved = true; }
         else if (a == "--no-quant-unobserved")                      { quant_unobserved = false; has_quant_unobserved = true; }
+        else if (a == "--allow-unpolished")                         allow_unpolished = true;
+        else if (a == "--allow-unverified")                         allow_unverified = true;
         else if (a == "--m5-allow-shifted-nvfp4")                   m5_allow_shifted = true;
         else if (a == "--mtp-experts-native")                       mtp_experts_native = true;
         else if (a == "--embd-q6k")                                 { embd_fmt         = "q6_k"; has_embd_fmt        = true; }
@@ -1772,6 +1778,14 @@ int main(int argc, char ** argv) {
                 fs::remove(tmp_pol_p, ec);
                 fprintf(stderr, "ERROR: %s (deleted broken polished output)\n", serr.c_str());
                 return 4;
+            }
+            if (st == SmokeStatus::LOAD_FAILED) {
+                if (amp::amp_step_verdict(true, false, allow_unverified) == amp::AMP_STEP_FAIL) {
+                    fs::remove(tmp_pol_p, ec);
+                    fprintf(stderr, "ERROR: %s; the requested verification did not complete, so the polished output is not published. Pass --allow-unverified to publish it unverified, or --no-verify to skip the check\n", serr.c_str());
+                    return 4;
+                }
+                fprintf(stderr, "WARNING: --allow-unverified: %s; publishing the polished output UNVERIFIED\n", serr.c_str());
             }
         }
         std::string rerr;
@@ -4013,7 +4027,14 @@ int main(int argc, char ** argv) {
         kopts.progress_cb        = progress_cb;
         const amp::AmpKlPolishSummary ksum = amp::amp_run_kl_polish(kopts);
         if (!ksum.ok) {
-            fprintf(stderr, "WARNING: post-encode KL polish failed (%s); keeping unpolished quantized output\n",
+            if (amp::amp_step_verdict(true, false, allow_unpolished) == amp::AMP_STEP_FAIL) {
+                std::error_code ec_p;
+                fs::remove(tmp_out_path, ec_p);
+                fprintf(stderr, "ERROR: requested post-encode KL polish failed (%s); no GGUF published (work dir and shards kept for resume). Pass --allow-unpolished to publish the unpolished output instead\n",
+                        ksum.error_msg.c_str());
+                return 3;
+            }
+            fprintf(stderr, "WARNING: --allow-unpolished: post-encode KL polish FAILED (%s); publishing the UNPOLISHED quantized output\n",
                     ksum.error_msg.c_str());
         }
     }
@@ -4033,7 +4054,13 @@ int main(int argc, char ** argv) {
             return 4;
         }
         if (st == SmokeStatus::LOAD_FAILED) {
-            fprintf(stderr, "WARNING: %s (preserving quantized output '%s' — verify on target GPU)\n",
+            if (amp::amp_step_verdict(true, false, allow_unverified) == amp::AMP_STEP_FAIL) {
+                std::error_code ec_v;
+                fs::remove(tmp_out_path, ec_v);
+                fprintf(stderr, "ERROR: %s; the requested verification did not complete, so no GGUF is published. Pass --allow-unverified to publish it unverified, or --no-verify to skip the check\n", serr.c_str());
+                return 4;
+            }
+            fprintf(stderr, "WARNING: --allow-unverified: %s; publishing '%s' UNVERIFIED (verify on target GPU)\n",
                     serr.c_str(), out_path.c_str());
         }
     }
