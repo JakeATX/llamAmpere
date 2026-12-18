@@ -29,6 +29,8 @@
 #include <map>
 #include <set>
 #include <string>
+#include <sstream>
+#include <unordered_set>
 #include <thread>
 #include <unordered_map>
 #include <vector>
@@ -72,7 +74,7 @@ static void print_usage(const char * prog) {
            "  --keep-routers-f32         Keep MoE router gates in source F32/BF16 precision (never quantize to Q8_0)\n"
            "  --keep-indexers-bf16       Keep sparse/Lightning indexer weights in source BF16/F16/F32 precision\n"
            "  --keep-hc-shexp-q8         Keep Qwen-4 hc_* and _shexp weights in Q8_0 fast path under --always-on-ai8h\n"
-           "  --protect-early-moe        Enforce >=4-bit early-layer floor on blk.0..7 3D routed MoE experts even at <=3.7 bpw (default: OFF)\n"
+           "  --protect-early-moe        Apply the early-layer floor to blk.0..7 3D routed MoE experts: >=4-bit at an effective target >= 3.2 bpw; below 3.2 bpw only blk.0 is held (3-bit) (default: OFF)\n"
            "  --no-protect-early-moe     Exempt blk.0..7 3D routed MoE experts from early >=4-bit floor at <=3.7 bpw (default)\n"
            "  --ple <path>               Optional external PLE/shard GGUF loaded across cal, YAQA, KL polish, and smoke check\n"
            "  --target-vram <size>       Auto-fit budget for GPU VRAM (e.g. 24g, 12g, 10g, 8g, or MiB)\n"
@@ -1088,6 +1090,9 @@ int main(int argc, char ** argv) {
     bool        keep_routers_f32 = false; // --keep-routers-f32
     bool        keep_structural_full = false; // --keep-structural-full [M5]
     std::string m5_plan_path;                 // --m5-plan [M5]
+    bool        allow_unbound_m5_plan = false; // --allow-unbound-m5-plan: accept an M5PLAN 1 file or one made from another model / calibration (loud)
+    bool        m5_budget_only = false;       // --m5-budget-only [M5]: pin the protected non-expert formats, report the expert bytes left, exit
+    std::string m5_budget_hot = "mx4", m5_budget_cold = "aif25", m5_budget_out; // --m5-budget-hot/-cold/-out
     std::string m5_shift_str   = "pow2";      // --m5-nvfp4-shift
     std::string m5_inexact_str = "refuse";    // --m5-nvfp4-inexact
     std::string m5_report_path;               // --m5-report
@@ -1215,6 +1220,11 @@ int main(int argc, char ** argv) {
         else if (a == "--keep-routers-f32")                         keep_routers_f32 = true;
         else if (a == "--keep-structural-full")                     keep_structural_full = true;
         else if (a == "--m5-plan" && i + 1 < argc)                  m5_plan_path = argv[++i];
+        else if (a == "--m5-budget-only")                           m5_budget_only = true;
+        else if (a == "--allow-unbound-m5-plan")                    allow_unbound_m5_plan = true;
+        else if (a == "--m5-budget-hot" && i + 1 < argc)            m5_budget_hot = argv[++i];
+        else if (a == "--m5-budget-cold" && i + 1 < argc)           m5_budget_cold = argv[++i];
+        else if (a == "--m5-budget-out" && i + 1 < argc)            m5_budget_out = argv[++i];
         else if (a == "--m5-nvfp4-shift" && i + 1 < argc)           m5_shift_str = argv[++i];
         else if (a == "--m5-nvfp4-inexact" && i + 1 < argc)         m5_inexact_str = argv[++i];
         else if (a == "--m5-report" && i + 1 < argc)                m5_report_path = argv[++i];
@@ -1600,6 +1610,10 @@ int main(int argc, char ** argv) {
             fprintf(stderr, "ERROR: %s\n", m5err.c_str());
             return 2;
         }
+        if (!amp::amp_m5_plan_verify_bytes(m5_plan, amp::amp_m5_tier_expert_bytes(m5_hot, m5_shape), amp::amp_m5_tier_expert_bytes(m5_cold, m5_shape), &m5err)) {
+            fprintf(stderr, "ERROR: --m5-plan '%s': %s\n", m5_plan_path.c_str(), m5err.c_str());
+            return 2;
+        }
         for (size_t i = 0; i < m5_plan.layers.size(); ++i) {
             if (!m5_layer_pos.emplace(m5_plan.layers[i].layer_idx, i).second) {
                 fprintf(stderr, "ERROR: --m5-plan lists layer %d twice\n", (int) m5_plan.layers[i].layer_idx);
@@ -1664,6 +1678,13 @@ int main(int argc, char ** argv) {
                 return 2;
             }
         }
+    }
+    if (m5_budget_only) {
+        if (!m5_plan_path.empty() || target_bytes == 0) {
+            fprintf(stderr, "ERROR: --m5-budget-only needs --target-bytes and no --m5-plan (it computes the expert budget the plan must fit)\n");
+            return 2;
+        }
+        dry_run = true; // reads metadata only, writes nothing but --m5-budget-out
     }
     if (model_path.empty() || (!dry_run && out_path.empty())) {
         fprintf(stderr, "ERROR: -m/--model and -o/--out (or --dry-run) are required\n");
@@ -1819,7 +1840,7 @@ int main(int argc, char ** argv) {
             arch = gguf_get_val_str(gf_in, kid);
         }
     }
-    if (m5_active && arch != "nemochonk") {
+    if ((m5_active || m5_budget_only) && arch != "nemochonk") {
         fprintf(stderr, "ERROR: --m5-plan is only for the NemoChonk architecture (general.architecture = 'nemochonk'); got '%s'\n", arch.c_str());
         cleanup_in();
         return 2;
@@ -2216,6 +2237,28 @@ int main(int argc, char ** argv) {
         return 0;
     };
     if (m5_active) {
+        // [ENCFIX-B 23] the plan must have been made from THIS model and THIS calibration (M5PLAN 2 records both fingerprints, and a body checksum)
+        const std::string mhex = amp::Sha256::to_hex(model_sha);
+        std::string why;
+        if (m5_plan.version < 2) why = "it is an old unbound M5PLAN 1 file";
+        else if (m5_plan.ev_model != mhex) why = "it was made from model fingerprint " + (m5_plan.ev_model.empty() ? std::string("none") : m5_plan.ev_model) + ", this model is " + mhex;
+        else if (!have_cal) why = "it is bound to a calibration but no --cal is loaded here";
+        else if (m5_plan.ev_cal != amp::Sha256::to_hex(cal_reader.meta_toc_sha256()))
+            why = "it was made from calibration " + m5_plan.ev_cal + ", this one is " + amp::Sha256::to_hex(cal_reader.meta_toc_sha256());
+        if (!why.empty()) {
+            if (!allow_unbound_m5_plan) {
+                fprintf(stderr, "ERROR: --m5-plan '%s' is not bound to this model/calibration: %s. Re-run llama-m5-plan with the current --cal (or pass --allow-unbound-m5-plan to accept it, loudly)\n", m5_plan_path.c_str(), why.c_str());
+                cleanup_in();
+                return 2;
+            }
+            printf("[llama-amp-quantize] WARNING: --allow-unbound-m5-plan: accepting a plan that is not bound to this model/calibration (%s)\n", why.c_str());
+        } else {
+            printf("[llama-amp-quantize] [M5] plan bound to this model %s and calibration %s (counts %s, err table %s, policy: %s)\n", mhex.substr(0, 12).c_str(),
+                   m5_plan.ev_cal.substr(0, 12).c_str(), m5_plan.ev_counts.empty() ? "none" : m5_plan.ev_counts.substr(0, 12).c_str(),
+                   m5_plan.ev_err.empty() ? "none" : m5_plan.ev_err.substr(0, 12).c_str(), m5_plan.ev_policy.c_str());
+        }
+    }
+    if (m5_active) {
         const size_t m5_align = gguf_get_alignment(gf_in);
         size_t m5_seen = 0;
         for (auto & info : alloc_inputs) {
@@ -2268,9 +2311,55 @@ int main(int argc, char ** argv) {
         }
     }
 
+    // [ENCFIX-B 16] A --plan-file that names routed-expert tensors (the all-one-tier control arm) fixes those tensors BEFORE the allocator runs, exactly like
+    // --m5-plan does, so the remaining budget is spent on the non-expert tensors with the same protection policy as the split arms. Previously the allocator
+    // optimised a complete allocation first and the plan-file replaced the experts afterwards (different floors, unused or missing bytes).
+    auto amp_ieq = [](const char * x, const char * y) {
+        while (*x && *y) { if (std::tolower((unsigned char) *x) != std::tolower((unsigned char) *y)) return false; ++x; ++y; }
+        return *x == *y;
+    };
+    std::unordered_set<std::string> plan_pinned;
+    if (!plan_file_path.empty() && arch == "nemochonk") {
+        std::ifstream pre(plan_file_path);
+        std::unordered_map<std::string, ggml_type> named;
+        std::string pl;
+        while (pre && std::getline(pre, pl)) {
+            const size_t h = pl.find('#'); if (h != std::string::npos) pl.resize(h);
+            std::istringstream ls(pl); std::string tn, ty;
+            if (!(ls >> tn >> ty)) continue;
+            ggml_type dt = GGML_TYPE_COUNT;
+            for (int ti = 0; ti < (int) GGML_TYPE_COUNT && dt == GGML_TYPE_COUNT; ++ti) {
+                const char * nm = ggml_type_name((ggml_type) ti);
+                if (nm && amp_ieq(nm, ty.c_str())) dt = (ggml_type) ti;
+            }
+            if (dt != GGML_TYPE_COUNT) named[tn] = dt;
+        }
+        const size_t pf_align = gguf_get_alignment(gf_in);
+        size_t n_routed = 0, n_named = 0;
+        for (auto & info : alloc_inputs) {
+            if (info.layer_idx < 0 || info.ne[2] < 2 || info.name.find("_exps") == std::string::npos || m5_expert_kind(info.name) <= 0) continue;
+            ++n_routed;
+            const auto it = named.find(info.name);
+            if (it == named.end()) continue;
+            const size_t nb = amp::amp_exact_tensor_nbytes(it->second, info.ne[0], info.ne[1], info.ne[2]);
+            if (nb == 0) continue; // the override loop below reports the incompatibility with the tensor name
+            info.external_fixed_bytes = (uint64_t) GGML_PAD(nb, pf_align);
+            info.is_linear = true;
+            plan_pinned.insert(info.name);
+            ++n_named;
+        }
+        if (n_named > 0 && n_named != n_routed) {
+            fprintf(stderr, "ERROR: --plan-file names %zu of the %zu routed-expert tensors: the unnamed ones would keep an allocator-chosen format and the arms would differ in more than the expert tier. Name every ffn_up_exps / ffn_down_exps tensor (llama-m5-plan --uniform-plan-out does)\n",
+                    n_named, n_routed);
+            cleanup_in();
+            return 2;
+        }
+        if (n_named > 0) printf("[llama-amp-quantize] --plan-file pins %zu routed-expert tensors before the allocation (their bytes come off the budget first)\n", n_named);
+    }
+
     amp::AmpAllocOptions aopts;
     aopts.keep_structural_full = keep_structural_full;
-    aopts.m5_nemochonk         = m5_active;
+    aopts.m5_nemochonk         = m5_active || m5_budget_only;
     aopts.target_bpw           = target_bpw;
     aopts.vram_target_mib      = vram_mib;
     aopts.target_ctx           = target_ctx;
@@ -2318,6 +2407,94 @@ int main(int argc, char ** argv) {
                (double) kv_prof.kv_cache_bytes / (1024.0 * 1024.0 * 1024.0));
     }
 
+    if (m5_budget_only) {
+        // [ENCFIX-B 15] The Nano budget is decided by the protected NON-expert tensors, not by the expert recipe: pin them at their
+        // protection floors (6.5-bit always-used weights, q8_0 token_embd, source-precision routers/structural) and find how many
+        // expert bytes are left. The largest uniform hot count per layer is found by running the real allocator (binary search),
+        // so padding, perm and every floor are counted exactly as the encode will count them.
+        amp::AmpM5Tier bh, bc; std::string berr;
+        amp::AmpM5ExpertShape bs;
+        std::set<int32_t> blayers;
+        for (const auto & info : alloc_inputs) {
+            if (info.layer_idx >= 0 && info.ne[2] >= 2 && info.name.find(".ffn_up_exps.weight") != std::string::npos) {
+                if (blayers.empty()) { bs.latent = info.ne[0]; bs.ff = info.ne[1]; bs.n_expert = info.ne[2]; }
+                blayers.insert(info.layer_idx);
+            }
+        }
+        if (blayers.empty() || !amp::amp_m5_find_tier(m5_budget_hot, bh, &berr) || !amp::amp_m5_find_tier(m5_budget_cold, bc, &berr) ||
+            !amp::amp_m5_validate_tier(bh, bs, &berr) || !amp::amp_m5_validate_tier(bc, bs, &berr)) {
+            fprintf(stderr, "ERROR: --m5-budget-only: %s\n", blayers.empty() ? "no routed expert tensors found" : berr.c_str());
+            cleanup_in();
+            return 2;
+        }
+        const size_t b_align = gguf_get_alignment(gf_in);
+        const int64_t b_step = 32, b_E = bs.n_expert, b_max_steps = (b_E - 32) / b_step;
+        auto b_apply = [&](int64_t n_hot) {
+            for (auto & info : alloc_inputs) {
+                const int kind = m5_expert_kind(info.name);
+                if (info.layer_idx < 0 || info.ne[2] < 2 || kind <= 0) continue;
+                const ggml_type th = (kind == 1) ? bh.t_up : bh.t_down, tc = (kind == 1) ? bc.t_up : bc.t_down;
+                uint64_t ext = (uint64_t) GGML_PAD(amp::amp_exact_tensor_nbytes(th, info.ne[0], info.ne[1], n_hot), b_align) +
+                               (uint64_t) GGML_PAD(amp::amp_exact_tensor_nbytes(tc, info.ne[0], info.ne[1], b_E - n_hot), b_align);
+                if (kind == 1) ext += (uint64_t) GGML_PAD((size_t) b_E * sizeof(uint16_t), b_align);
+                if (bh.repack) ext += (uint64_t) GGML_PAD((size_t) n_hot * sizeof(float), b_align);
+                if (bc.repack) ext += (uint64_t) GGML_PAD((size_t) (b_E - n_hot) * sizeof(float), b_align);
+                info.external_fixed_bytes = ext;
+                info.is_linear = true;
+            }
+        };
+        const double GiB = 1024.0 * 1024.0 * 1024.0;
+        int64_t lo = 1, hi = b_max_steps, best = 0;
+        amp::AmpAllocResult best_res, last_res;
+        while (lo <= hi) {
+            const int64_t mid = (lo + hi) / 2;
+            b_apply(mid * b_step);
+            last_res = amp::amp_allocate_mixed_precision(alloc_inputs, have_cal ? &cal_reader.meta().topology : nullptr,
+                                                         have_cal ? &cal_reader.meta().probes : nullptr, aopts, have_yaqa ? &yaqa_reader : nullptr);
+            if (last_res.ok) { best = mid; best_res = last_res; lo = mid + 1; } else { hi = mid - 1; }
+        }
+        printf("[llama-amp-quantize] M5 budget: target %.3f GiB (%llu B), hot=%s cold=%s, %zu MoE layers x %lld experts\n", (double) target_bytes / GiB,
+               (unsigned long long) target_bytes, bh.name.c_str(), bc.name.c_str(), blayers.size(), (long long) b_E);
+        if (best == 0) {
+            b_apply(b_step);
+            amp::AmpAllocResult r1 = amp::amp_allocate_mixed_precision(alloc_inputs, have_cal ? &cal_reader.meta().topology : nullptr,
+                                                         have_cal ? &cal_reader.meta().probes : nullptr, aopts, have_yaqa ? &yaqa_reader : nullptr);
+            fprintf(stderr, "ERROR: INFEASIBLE: with the protected non-expert tensors pinned, not even %lld hot experts per layer fit: %s\n",
+                    (long long) b_step, r1.error_msg.c_str());
+            cleanup_in();
+            return 2;
+        }
+        const uint64_t hdr = 16ULL * 1024ULL * 1024ULL;
+        const uint64_t nonexp_fixed = best_res.fixed_bytes - best_res.external_fixed_bytes;
+        const uint64_t exp_room     = best_res.external_fixed_bytes + (best_res.budget_bytes - hdr - best_res.fixed_bytes - best_res.min_alloc_bytes);
+        const uint64_t cold_all     = (uint64_t) blayers.size() * (uint64_t) b_E * amp::amp_m5_tier_expert_bytes(bc, bs);
+        const uint64_t d_bytes      = amp::amp_m5_tier_expert_bytes(bh, bs) - amp::amp_m5_tier_expert_bytes(bc, bs);
+        const int64_t hot_total     = exp_room > cold_all ? (int64_t) ((exp_room - cold_all) / d_bytes) : 0;
+        const int64_t hot_stepped   = (hot_total / ((int64_t) blayers.size() * b_step)) * ((int64_t) blayers.size() * b_step);
+        printf("[llama-amp-quantize] M5 budget: non-expert fixed tensors %.3f GiB | allocatable non-expert tensors at their protection floors %.3f GiB | header %.3f GiB\n",
+               (double) nonexp_fixed / GiB, (double) best_res.min_alloc_bytes / GiB, (double) hdr / GiB);
+        printf("[llama-amp-quantize] M5 budget: EXPERT BYTES LEFT %.3f GiB (%llu B) = %.4f bits/expert weight | all-cold floor %.3f GiB | hot experts that fit: %lld (%.1f%% of %lld; %lld per layer on average; %lld at whole %lld-expert steps per layer)\n",
+               (double) exp_room / GiB, (unsigned long long) exp_room,
+               8.0 * (double) exp_room / (2.0 * (double) bs.latent * (double) bs.ff * (double) blayers.size() * (double) b_E),
+               (double) cold_all / GiB, (long long) hot_total, 100.0 * (double) hot_total / ((double) blayers.size() * (double) b_E),
+               (long long) b_E, (long long) (hot_total / (int64_t) blayers.size()), (long long) hot_stepped, (long long) b_step);
+        printf("[llama-amp-quantize] M5 budget: pass --expert-bytes <= %llu to llama-m5-plan (or --budget-file %s)\n",
+               (unsigned long long) exp_room, m5_budget_out.empty() ? "<this report>" : m5_budget_out.c_str());
+        if (!m5_budget_out.empty()) {
+            const fs::path tmp = amp::make_unique_tmp_path(fs::path(m5_budget_out));
+            {
+                std::ofstream o(tmp, std::ios::trunc);
+                o << "M5BUDGET 1\ntarget_bytes " << target_bytes << "\nexpert_bytes_max " << exp_room << "\nnonexpert_fixed_bytes " << nonexp_fixed
+                  << "\nnonexpert_floor_bytes " << best_res.min_alloc_bytes << "\nhot_total_max " << hot_total << "\nmoe_layers " << blayers.size()
+                  << "\nn_expert " << b_E << "\nhot " << bh.name << "\ncold " << bc.name << "\n";
+                if (!o) { fprintf(stderr, "ERROR: cannot write %s\n", tmp.string().c_str()); cleanup_in(); return 2; }
+            }
+            if (!amp::atomic_replace_file(tmp, fs::path(m5_budget_out))) { fprintf(stderr, "ERROR: cannot replace %s\n", m5_budget_out.c_str()); cleanup_in(); return 2; }
+        }
+        cleanup_in();
+        return 0;
+    }
+
     amp::AmpAllocResult alloc = amp::amp_allocate_mixed_precision(
         alloc_inputs,
         have_cal ? &cal_reader.meta().topology : nullptr,
@@ -2328,6 +2505,12 @@ int main(int argc, char ** argv) {
         fprintf(stderr, "ERROR: mixed-precision allocation failed: %s\n", alloc.error_msg.c_str());
         cleanup_in();
         return 2;
+    }
+    if (m5_active && alloc.explicit_budget) {
+        printf("[llama-amp-quantize] M5 budget: target %.3f GiB = routed experts (plan) %.3f GiB + other fixed %.3f GiB + allocated non-expert %.3f GiB (floors %.3f GiB) + header 0.016 GiB; slack %.3f GiB\n",
+               (double) alloc.budget_bytes / 1073741824.0, (double) alloc.external_fixed_bytes / 1073741824.0,
+               (double) (alloc.fixed_bytes - alloc.external_fixed_bytes) / 1073741824.0, (double) alloc.alloc_bytes / 1073741824.0,
+               (double) alloc.min_alloc_bytes / 1073741824.0, ((double) alloc.budget_bytes - (double) alloc.total_bytes - 16.0 * 1048576.0) / 1073741824.0);
     }
 
     if (!plan_file_path.empty()) {
@@ -2416,6 +2599,11 @@ int main(int argc, char ** argv) {
         }
         uint32_t n_applied = 0;
         uint32_t n_changed = 0;
+        if (overrides.empty() && !allow_partial_cal) {
+            fprintf(stderr, "ERROR: --plan-file '%s' names no tensor of this model (empty or all lines skipped): a plan that changes nothing is not accepted\n", plan_file_path.c_str());
+            cleanup_in();
+            return 2;
+        }
         alloc.format_counts.clear();
         alloc.total_bytes = 0;
         uint64_t plan_alloc_bytes = 0;
@@ -2469,7 +2657,7 @@ int main(int argc, char ** argv) {
                 }
                 if (!force_plan && req_dt != dt) {
                     const bool is_embed = (info.role_flags & amp::AMP_ROLE_EMBED) != 0u;
-                    if (!is_embed && alloc.fixed_tensors.count(info.name)) {
+                    if (!is_embed && alloc.fixed_tensors.count(info.name) && !plan_pinned.count(info.name)) {
                         fprintf(stderr, "ERROR: --plan-file cannot override protected/fixed tensor '%s' (%s -> %s; pass --force-plan to override)\n",
                                 info.name.c_str(), ggml_type_name(dt), ggml_type_name(req_dt));
                         cleanup_in();
@@ -2611,6 +2799,7 @@ int main(int argc, char ** argv) {
         };
         std::unordered_map<int32_t, LayerFfnPreflight> layer_preflight;
         std::unordered_map<int32_t, std::vector<double>> layer_scores;
+        std::unordered_map<int32_t, std::string> layer_scores_src; // tensor whose group supplied the ranking counts
         for (const auto & info : alloc_inputs) {
             if (!info.is_moe_3d || info.layer_idx < 0 || info.ne[2] < 2) continue;
             std::string hn, cn, pn;
@@ -2662,6 +2851,25 @@ int main(int argc, char ** argv) {
                 cleanup_in();
                 return 2;
             }
+            // [ENCFIX-B 18] every projection group of a layer must carry the same raw routing counts as the group used for ranking
+            if (have_cal && layer_scores.count(info.layer_idx) != 0 && layer_scores_src.count(info.layer_idx) && layer_scores_src[info.layer_idx] != info.name) {
+                const uint32_t gid2 = cal_reader.find_group_for_tensor(info.name);
+                if (gid2 != UINT32_MAX) {
+                    amp::AmpHessGroupData hg2;
+                    if (cal_reader.load_hess_group(gid2, hg2) && hg2.n_experts == info.ne[2]) {
+                        const auto & pc2 = !hg2.raw_expert_counts.empty() ? hg2.raw_expert_counts : hg2.expert_counts;
+                        const auto & ls  = layer_scores[info.layer_idx];
+                        bool same = (int64_t) pc2.size() == info.ne[2];
+                        for (int64_t e = 0; same && e < info.ne[2]; ++e) same = (double) pc2[(size_t) e] == ls[(size_t) e];
+                        if (!same) {
+                            fprintf(stderr, "ERROR: B2 layer %d: the routing counts of '%s' differ from those of '%s' used for the hot ranking; the calibration groups of one layer disagree on how often each expert was routed (mixed or partial calibration)\n",
+                                    info.layer_idx, info.name.c_str(), layer_scores_src[info.layer_idx].c_str());
+                            cleanup_in();
+                            return 2;
+                        }
+                    }
+                }
+            }
             // [P1-13] Use RAW routing counts (stored separately from Kish n_eff in .ampcal v3) for B2 hot-expert popularity ranking!
             if (have_cal && layer_scores.count(info.layer_idx) == 0) {
                 const uint32_t gid = cal_reader.find_group_for_tensor(info.name);
@@ -2675,6 +2883,7 @@ int main(int argc, char ** argv) {
                                 sc[(size_t) e] = (double) pop_counts[(size_t) e];
                             }
                             layer_scores[info.layer_idx] = std::move(sc);
+                            layer_scores_src[info.layer_idx] = info.name;
                         }
                     }
                 }
@@ -2775,6 +2984,30 @@ int main(int argc, char ** argv) {
             bm.t_hot     = amp::amp_resolve_compatible_type(req_hot,  info.ne[0], info.ne[1], info.ne[2], info.src_type);
             bm.t_cold    = amp::amp_resolve_compatible_type(req_cold, info.ne[0], info.ne[1], info.ne[2], info.src_type);
             bm.emit_perm = perm_emitted.insert(info.layer_idx).second;
+            {
+                // [ENCFIX-B 17/19] the final pair is checked against what the user asked for and against the user's own policy flags
+                auto fail_b2 = [&](const std::string & m) { fprintf(stderr, "ERROR: B2 '%s': %s\n", info.name.c_str(), m.c_str()); cleanup_in(); return 2; };
+                if (moe_bucket_hot_override != GGML_TYPE_COUNT && bm.t_hot != moe_bucket_hot_override)
+                    return fail_b2(std::string("--moe-bucket-hot-type ") + ggml_type_name(moe_bucket_hot_override) + " does not fit this tensor [" + std::to_string(info.ne[0]) + " x " + std::to_string(info.ne[1]) +
+                                   "] and would be silently re-typed to " + ggml_type_name(bm.t_hot) + "; choose a type that fits");
+                if (moe_bucket_cold_override != GGML_TYPE_COUNT && bm.t_cold != moe_bucket_cold_override)
+                    return fail_b2(std::string("--moe-bucket-cold-type ") + ggml_type_name(moe_bucket_cold_override) + " does not fit this tensor [" + std::to_string(info.ne[0]) + " x " + std::to_string(info.ne[1]) +
+                                   "] and would be silently re-typed to " + ggml_type_name(bm.t_cold) + "; choose a type that fits");
+                if (bm.t_hot == bm.t_cold)
+                    return fail_b2(std::string("hot and cold resolve to the same type ") + ggml_type_name(bm.t_hot) + " (base " + ggml_type_name(base_dt) + " has no distinct step up/down, or the overrides coincide): the split would buy nothing");
+                if (amp::amp_format_eff_bpw(bm.t_hot) + 1e-6 < amp::amp_format_eff_bpw(bm.t_cold))
+                    return fail_b2(std::string("reversed precision: hot ") + ggml_type_name(bm.t_hot) + " (" + std::to_string(amp::amp_format_eff_bpw(bm.t_hot)) + " bpw) is lower than cold " +
+                                   ggml_type_name(bm.t_cold) + " (" + std::to_string(amp::amp_format_eff_bpw(bm.t_cold)) + " bpw)");
+                if (!allow_ait3) {
+                    for (ggml_type ft : { bm.t_hot, bm.t_cold }) {
+                        if (ft == GGML_TYPE_AIT2_U2_512 || ft == GGML_TYPE_AIT2_U || ft == GGML_TYPE_AIF25_V3 || ft == GGML_TYPE_AIF25_V3_128 ||
+                            ft == GGML_TYPE_AIT3_U2_512 || ft == GGML_TYPE_AIT3_U || ft == GGML_TYPE_AIF35_V3 || ft == GGML_TYPE_AIF35_V3_128)
+                            return fail_b2(std::string("--no-ait3 excludes <4-bit rungs but the split resolved to ") + ggml_type_name(ft));
+                    }
+                }
+                if (preserve_fp4 && (info.src_type == GGML_TYPE_NVFP4 || info.src_type == GGML_TYPE_MXFP4) && (bm.t_hot != info.src_type && bm.t_cold != info.src_type))
+                    return fail_b2(std::string("--preserve-nvfp4 keeps native FP4 experts verbatim but the split re-encodes both buckets (") + ggml_type_name(bm.t_hot) + " / " + ggml_type_name(bm.t_cold) + ")");
+            }
             }
             if (!emitted_names.insert(bm.hot_name).second ||
                 !emitted_names.insert(bm.cold_name).second ||
@@ -2809,6 +3042,44 @@ int main(int argc, char ** argv) {
 
             n_extra_bucket_tensors += 2 + (bm.emit_perm ? 1 : 0) + (bm.scale_hot_name.empty() ? 0 : 1) + (bm.scale_cold_name.empty() ? 0 : 1);
             bucket_meta_by_tensor[info.name] = std::move(bm);
+        }
+        if (bucket_plans_by_layer.empty()) {
+            fprintf(stderr, "ERROR: a bucket split was requested (%s) but this model has no routed-expert tensors it can split (already bucketed, or an unsupported expert layout); nothing would be split. Refusing to report success\n",
+                    m5_active ? "--m5-plan" : "--moe-bucket-split");
+            cleanup_in();
+            return 2;
+        }
+        if (!dump_plan_path.empty()) {
+            // [ENCFIX-B 24] --dump-plan above is written before the split; this companion file is the FINAL resolved manifest (membership, actual types)
+            const fs::path mp = fs::path(dump_plan_path + ".split");
+            const fs::path mtmp = amp::make_unique_tmp_path(mp);
+            bool mok = true;
+            {
+                std::ofstream mo(mtmp, std::ios::trunc);
+                mo << "# resolved bucket split (after planning): layer lines give hot/cold membership by original expert id (H hot, C cold) and slot permutation; tensor lines give the final types\n";
+                mo << "# policy: " << (m5_active ? "m5-plan " + m5_plan_path : "moe-bucket-split " + std::to_string(moe_bucket_split)) << " nvfp4_shift=" << m5_shift_str << " inexact=" << m5_inexact_str << " no_ait3=" << (allow_ait3 ? 0 : 1) << "\n";
+                std::set<int32_t> ls_;
+                for (const auto & kv : bucket_plans_by_layer) ls_.insert(kv.first);
+                for (int32_t li : ls_) {
+                    const auto & bp = bucket_plans_by_layer.at(li);
+                    std::string hc((size_t) bp.n_expert, 'H');
+                    for (int64_t e = 0; e < bp.n_expert && (size_t) e < bp.perm.size(); ++e) if (bp.perm[(size_t) e] & 0x8000u) hc[(size_t) e] = 'C';
+                    mo << "layer " << li << " n_expert " << bp.n_expert << " n_hot " << bp.n_hot << " n_cold " << bp.n_cold << " " << hc << "\n";
+                }
+                for (const auto & info : alloc_inputs) {
+                    auto bit = bucket_meta_by_tensor.find(info.name);
+                    if (bit == bucket_meta_by_tensor.end()) continue;
+                    mo << "tensor " << info.name << " hot " << bit->second.hot_name << " " << ggml_type_name(bit->second.t_hot) << " cold " << bit->second.cold_name << " " << ggml_type_name(bit->second.t_cold) << "\n";
+                }
+                mok = (bool) mo;
+            }
+            if (!mok || !amp::atomic_replace_file(mtmp, mp)) {
+                std::error_code mec; fs::remove(mtmp, mec);
+                fprintf(stderr, "ERROR: cannot write the resolved split manifest '%s'\n", mp.string().c_str());
+                cleanup_in();
+                return 2;
+            }
+            printf("[llama-amp-quantize] Wrote the resolved split manifest to '%s'\n", mp.string().c_str());
         }
         if (n_extra_bucket_tensors > 0) {
             final_total_bytes = (uint64_t) std::max<int64_t>(0, (int64_t) final_total_bytes + total_bytes_delta);
