@@ -10170,7 +10170,6 @@ build_graph:
     }
     if (status != GGML_STATUS_SUCCESS) {
         LLAMA_LOG_ERROR("%s: failed to compute graph, compute status: %d\n", __func__, status);
-        llama_moe_routelog_graph_failed(routelog_ctx);   // opt-in traffic log: counts of a failed decode are untrusted
         ret = status;
         return nullptr;
     }
@@ -13438,6 +13437,12 @@ void llama_context::ub_loan_end() {
 }
 
 int llama_context::decode(const llama_batch_ext & batch_inp) {
+    const int ret = decode_impl(batch_inp);
+    llama_moe_routelog_decode_result(routelog_ctx, ret);   // opt-in traffic log: any unsuccessful decode (abort between ubatches, alloc/input failure, graph failure) voids the session
+    return ret;
+}
+
+int llama_context::decode_impl(const llama_batch_ext & batch_inp) {
     const llama_ple_warm_activity_guard ple_warm_guard;
     h_nextn_dev_last_written = false;
     gdn_fold_wait(); // [FOLDAHEAD] the fold writes the checkpoint rows this decode reads

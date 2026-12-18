@@ -17,6 +17,8 @@
 // (the callback commits per node, so the counts of a failed decode cannot be trusted).
 //
 // The temp file keeps mkstemp's private mode (0600) and is renamed over the destination.
+// Files: <path> is written ONLY by a clean finish ("status":"complete"); periodic snapshots go to <path>.partial ("partial"); a
+// session that failed (aborted/failed decode, second model) writes <path>.failed ("failed") and never replaces <path>.
 // File (JSON, written on exit and every LLAMA_MOE_ROUTE_LOG_EVERY calls, default 4000; tmp file name carries the pid, the
 // replace is std::filesystem::rename, which replaces an existing file on POSIX and Windows):
 //   {"version":1,"layers":{"<il>":{"n_expert":E,"tokens":T,"hits":[E],"wsum":[E],"w2sum":[E]}, ...}}
@@ -164,12 +166,13 @@ struct llama_moe_routelog {
             }
         }
         L.tokens += (uint64_t) n_tok;
-        if (++calls % every == 0) dump_locked();
+        if (++calls % every == 0) dump_locked(path + ".partial", "partial");   // periodic snapshots never touch the destination
     }
 
+    // test helper: write a snapshot to the destination path itself
     bool dump() {
         std::lock_guard<std::mutex> lk(mtx);
-        return dump_locked();
+        return dump_locked(path, "snapshot");
     }
 
     // final dump; ENGAGED only after a successful write + replace of a clean session, else a distinct FAILED line (once).
@@ -177,7 +180,9 @@ struct llama_moe_routelog {
     std::string finish() {
         std::lock_guard<std::mutex> lk(mtx);
         if (path.empty() || (layers.empty() && rejected == 0 && failures == 0)) return "";
-        const bool ok = layers.empty() ? true : dump_locked();
+        // a clean session publishes the destination ("complete"); a failed one writes <path>.failed and leaves the destination alone
+        const bool clean = failures == 0 && rejected == 0;
+        const bool ok = layers.empty() ? true : (clean ? dump_locked(path, "complete") : dump_locked(path + ".failed", "failed"));
         uint64_t tmin = ~0ull, tmax = 0, h = 0, nf = 0;
         for (const auto & kv : layers) {
             tmin = std::min(tmin, kv.second.tokens); tmax = std::max(tmax, kv.second.tokens); nf += kv.second.nonfinite;
@@ -235,12 +240,12 @@ struct llama_moe_routelog {
 #endif
     }
 
-    bool dump_locked() const {
+    bool dump_locked(const std::string & dest, const char * status) const {
         if (path.empty() || layers.empty()) return true;
         std::string tmp;
-        FILE * f = open_tmp(path, tmp);
-        if (!f) { fprintf(stderr, "[moe-routelog] cannot create a temp file next to %s\n", path.c_str()); return false; }
-        std::string out = "{\"version\":1,\"layers\":{";
+        FILE * f = open_tmp(dest, tmp);
+        if (!f) { fprintf(stderr, "[moe-routelog] cannot create a temp file next to %s\n", dest.c_str()); return false; }
+        std::string out = std::string("{\"version\":1,\"status\":\"") + status + "\",\"layers\":{";
         bool first = true;
         for (const auto & kv : layers) {
             const layer & L = kv.second;
@@ -260,11 +265,11 @@ struct llama_moe_routelog {
         ok &= fclose(f) == 0;
         if (ok) {
             std::error_code ec;
-            std::filesystem::rename(tmp, path, ec);   // replaces an existing destination on POSIX and Windows
+            std::filesystem::rename(tmp, dest, ec);   // replaces an existing destination on POSIX and Windows
             ok = !ec;
         }
         if (!ok) {
-            fprintf(stderr, "[moe-routelog] writing %s failed\n", path.c_str());
+            fprintf(stderr, "[moe-routelog] writing %s failed\n", dest.c_str());
             remove(tmp.c_str());
         }
         return ok;
@@ -306,4 +311,14 @@ static inline ggml_tensor * llama_moe_routelog_hook(ggml_context * ctx0, ggml_te
 // Called by llama_context when a graph execution fails or aborts: only an unsuppressed decode of a logging run invalidates it.
 static inline void llama_moe_routelog_graph_failed(llama_moe_routelog_ctx & rc, llama_moe_routelog & lg = llama_moe_routelog::get()) {
     if (lg.enabled() && rc.suppressed.load() == 0) lg.note_failure();
+}
+
+// Outer decode boundary (llama_context::decode): ret == 0 is the only success. Any other result (2 = aborted, also between
+// ubatches; -2 alloc failure; -3 input/compute failure; 1 = no KV slot, conservative) means this decode may have committed
+// part of its routes, so the session can no longer report success. Warmup (suppressed) decodes are ignored.
+static inline bool llama_moe_routelog_decode_result(llama_moe_routelog_ctx & rc, int ret, llama_moe_routelog & lg = llama_moe_routelog::get()) {
+    if (ret == 0) return false;
+    if (!lg.enabled() || rc.suppressed.load() != 0) return false;
+    lg.note_failure();
+    return true;
 }

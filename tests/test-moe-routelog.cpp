@@ -53,7 +53,7 @@ static int update6_tests() {
         CHECK(lg.rejected == 2, "refused batches counted");
         const std::string l = lg.finish();
         CHECK(l.find("FAILED") != std::string::npos && l.find("ENGAGED") == std::string::npos, "two models: FAILED, never ENGAGED");
-        remove(jp);
+        remove(jp); remove((std::string(jp) + ".failed").c_str());
     }
     // two contexts of the SAME model still log together; the model uid is unique per model
     {
@@ -66,19 +66,43 @@ static int update6_tests() {
         CHECK(lg.finish().find("ENGAGED") != std::string::npos, "single model: ENGAGED");
         remove(jp);
     }
-    // BLOCKING 2: failed graph execution => FAILED, not ENGAGED (fails before the fix: no failure state existed)
+    // BLOCKING (round 6): the production decode-result helper decides which return codes void the session; an abort
+    // between ubatches (decode returns 2 after a good first ubatch) must make the final line FAILED
     {
         llama_moe_routelog lg; lg.path = jp;
         llama_moe_routelog_ctx rc; rc.model_uid = 1;
-        lg.add(1, 0, 8, 1, 1, (const char *) id1, 4, 4, (const char *) w1, 4, 4);
-        rc.suppress(true); llama_moe_routelog_graph_failed(rc, lg); rc.suppress(false);   // warmup failure: ignored here
-        CHECK(lg.failures == 0, "suppressed (warmup) failure is not a session failure");
-        llama_moe_routelog_graph_failed(rc, lg);
-        CHECK(lg.failures == 1, "failed decode recorded");
+        lg.add(1, 0, 8, 1, 1, (const char *) id1, 4, 4, (const char *) w1, 4, 4);     // first ubatch committed
+        CHECK(!llama_moe_routelog_decode_result(rc, 0, lg) && lg.failures == 0, "success is not a failure");
+        for (int r : { 2, 1, -1, -2, -3 }) CHECK(llama_moe_routelog_decode_result(rc, r, lg), "non-zero decode result is a failure");
+        CHECK(lg.failures == 5, "each unsuccessful decode counted");
+        rc.suppress(true); const bool w = llama_moe_routelog_decode_result(rc, 2, lg); rc.suppress(false);
+        CHECK(!w && lg.failures == 5, "failed warmup decode (suppressed) ignored");
+        remove(jp); remove((std::string(jp) + ".failed").c_str());
         const std::string l = lg.finish();
-        CHECK(l.find("FAILED") != std::string::npos && l.find("ENGAGED") == std::string::npos, "failed decode: FAILED, never ENGAGED");
+        CHECK(l.find("FAILED") != std::string::npos && l.find("ENGAGED") == std::string::npos, "aborted decode: FAILED, never ENGAGED");
+        CHECK(slurp(jp).empty(), "failed session does not publish the destination");
+        const std::string fj = slurp(std::string(jp) + ".failed");
+        CHECK(fj.find("\"status\":\"failed\"") != std::string::npos, "failed session writes <path>.failed with status failed");
+        remove((std::string(jp) + ".failed").c_str());
+        llama_moe_routelog off; llama_moe_routelog_ctx rc2; CHECK(!llama_moe_routelog_decode_result(rc2, 2, off) && off.failures == 0, "logging off: nothing recorded");
+    }
+    // a valid destination from an earlier run survives a failed session; periodic snapshots go to .partial; clean finish = complete
+    {
         remove(jp);
-        llama_moe_routelog off; llama_moe_routelog_graph_failed(rc, off); CHECK(off.failures == 0, "logging off: nothing recorded");
+        { std::ofstream o(jp); o << "{\"keep\":1}\n"; }
+        llama_moe_routelog lg; lg.path = jp; lg.every = 1;
+        lg.add(1, 0, 8, 1, 1, (const char *) id1, 4, 4, (const char *) w1, 4, 4);     // triggers a periodic dump
+        CHECK(slurp(jp) == "{\"keep\":1}\n", "periodic snapshot leaves the destination alone");
+        CHECK(slurp(std::string(jp) + ".partial").find("\"status\":\"partial\"") != std::string::npos, "periodic snapshot is .partial");
+        llama_moe_routelog_ctx rc; rc.model_uid = 1; llama_moe_routelog_decode_result(rc, 2, lg);
+        lg.finish();
+        CHECK(slurp(jp) == "{\"keep\":1}\n", "failed session leaves the earlier destination untouched");
+        remove(jp); remove((std::string(jp) + ".partial").c_str()); remove((std::string(jp) + ".failed").c_str());
+        llama_moe_routelog ok; ok.path = jp;
+        ok.add(1, 0, 8, 1, 1, (const char *) id1, 4, 4, (const char *) w1, 4, 4);
+        ok.finish();
+        CHECK(slurp(jp).find("\"status\":\"complete\"") != std::string::npos, "clean finish publishes status complete");
+        remove(jp);
     }
     // finish() contract: success, empty, invalid-only, failed export, repeated finalization
     {
@@ -221,7 +245,8 @@ int main() {
         std::ifstream h(std::string(LLAMA_SRC_DIR) + "/src/llama-context.cpp");
         std::stringstream hs; hs << h.rdbuf();
         CHECK(hs.str().find("p.routelog = &routelog_ctx;") != std::string::npos &&
-              hs.str().find("llama_moe_routelog_graph_failed(routelog_ctx);") != std::string::npos &&
+              hs.str().find("llama_moe_routelog_decode_result(routelog_ctx, ret);") != std::string::npos &&
+              hs.str().find("int llama_context::decode_impl(const llama_batch_ext & batch_inp) {") != std::string::npos &&
               hs.str().find("routelog_ctx.model_uid = model.routelog_uid;") != std::string::npos, "llama-context.cpp wires ctx, failure and model id");
         CHECK(gs.str().find("weights = llama_moe_routelog_hook(") != std::string::npos, "hook return value is used");
     }

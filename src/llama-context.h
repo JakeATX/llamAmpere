@@ -299,6 +299,7 @@ struct llama_context {
 
     int encode(const llama_batch_ext & batch_inp);
     int decode(const llama_batch_ext & batch_inp);
+    int decode_impl(const llama_batch_ext & batch_inp);   // the decode body; decode() wraps it for the opt-in traffic log (any non-zero result)
 
     // compat version
     int encode(const llama_batch & batch_inp);
