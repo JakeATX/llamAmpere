@@ -145,6 +145,12 @@ static void test_nemochonk_polish_seq() {
     printf("  [PASS] test_nemochonk_polish_seq\n");
 }
 
+static void test_report_precision() {
+    CHECK(amp::amp_fmt_g9(3e-9) != "0.000000" && std::stod(amp::amp_fmt_g9(3e-9)) > 0.0, "a tiny nonzero lost energy stays nonzero in the report");
+    CHECK(amp::amp_fmt_g9(0.0) == "0", "zero stays zero");
+    printf("  [PASS] test_report_precision\n");
+}
+
 int main() {
     printf("=== test-encfix-c ===\n");
     test_mtp_inventory();
@@ -154,6 +160,7 @@ int main() {
     test_shard_binding();
     test_path_alias();
     test_nemochonk_polish_seq();
+    test_report_precision();
     if (g_failures) { fprintf(stderr, "=== FAILED (%d) ===\n", g_failures); return 1; }
     printf("=== ALL TESTS PASSED ===\n");
     return 0;

@@ -1401,6 +1401,14 @@ AmpKlPolishSummary amp_run_kl_polish(const AmpKlPolishOptions & opts) {
                 const int32_t bi = parse_blk_idx(wn);
                 if (bi >= 0 && ssm_layer_indices.count(bi) > 0) return true;
             }
+            { // [ENCFIX-C #33] every projection of a recurrent (ssm_*) block, e.g. NemoChonk GDP attn_q/k/v/output
+                const int32_t bi = parse_blk_idx(wn);
+                if (bi >= 0 && ssm_layer_indices.count(bi) > 0 &&
+                    (wn.find(".attn_q.") != std::string::npos || wn.find(".attn_k.") != std::string::npos ||
+                     wn.find(".attn_v.") != std::string::npos || wn.find(".attn_output.") != std::string::npos)) {
+                    return true;
+                }
+            }
         }
         return false;
     };

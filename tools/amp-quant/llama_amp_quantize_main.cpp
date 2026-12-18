@@ -3770,7 +3770,7 @@ int main(int argc, char ** argv) {
                             return fail_write("M5: '" + info.name + "' expert " + std::to_string(e) + " does not repack to NVFP4 exactly (" +
                                               std::to_string(rr.n_flushed) + " blocks below the scale window, " + std::to_string(rr.n_saturated) +
                                               " above, scale spread " + std::to_string(rr.spread) + " binades, lost energy " +
-                                              std::to_string(rr.energy_lost_rel) + "). Not re-encoding silently: put this expert in another tier, "
+                                              amp::amp_fmt_g9(rr.energy_lost_rel) + "). Not re-encoding silently: put this expert in another tier, "
                                               "or pass --m5-nvfp4-inexact flush to accept the loss (it stays in --m5-report)");
                         }
                         (rr.exact ? m5_rows_nv_exact : m5_rows_nv_inexact) += 1;
@@ -3779,7 +3779,7 @@ int main(int argc, char ** argv) {
                         m5_rows_txt += info.name + '\t' + std::to_string(info.layer_idx) + '\t' + std::to_string(e) + '\t' + grp + '\t' +
                                        std::to_string(slot) + '\t' + m5_tier->name + '\t' + (rr.exact ? "1" : "0") + '\t' + std::to_string(rr.shift_pow2) +
                                        '\t' + std::to_string(rr.spread) + '\t' + std::to_string(rr.n_flushed) + '\t' + std::to_string(rr.n_saturated) +
-                                       '\t' + std::to_string(rr.energy_lost_rel) + '\n';
+                                       '\t' + amp::amp_fmt_g9(rr.energy_lost_rel) + '\n';
                     }
                     continue;
                 }
@@ -3803,6 +3803,7 @@ int main(int argc, char ** argv) {
                 !(m5_shard ? save_m5_shard_atomic(b2_shard_p, bm.t_hot, bm.t_cold, K, M, E, b2_cfg_bound, encoded_hot, encoded_cold,
                                                   m5_scale_hot, m5_scale_cold, m5_rows_txt)
                            : save_bucket_shard_atomic(b2_shard_p, bm.t_hot, bm.t_cold, K, M, E, b2_cfg_bound, encoded_hot, encoded_cold))) {
+                if (shard_worker_m > 0) return fail_write("shard worker could not save its shard for '" + info.name + "' (disk full?): a worker that cannot save has not done its work"); // [ENCFIX-C #36]
                 fprintf(stderr, "WARNING: failed saving B2 resume shard for '%s'\n", info.name.c_str());
             }
             if (bm.m5) {
@@ -3950,6 +3951,7 @@ int main(int argc, char ** argv) {
 
         // Persist config-bound integrity-checked checkpoint shard for Ctrl-C resumability!
         if (!save_shard_atomic(shard_p, dst_type, K, M, E, shard_cfg_bound, encoded_all)) {
+            if (shard_worker_m > 0) return fail_write("shard worker could not save its shard for '" + info.name + "' (disk full?): a worker that cannot save has not done its work"); // [ENCFIX-C #36]
             fprintf(stderr, "WARNING: failed saving resume shard for '%s'\n", info.name.c_str());
         }
 
@@ -4123,6 +4125,25 @@ int main(int argc, char ** argv) {
         }
     }
 
+    // [ENCFIX-C #38] the report is validated and published BEFORE the GGUF is renamed into place and before any resume data is deleted,
+    // so a failed report never leaves a production-looking GGUF without its audit record.
+    if (m5_active) {
+        // one row per expert matrix: 2 matrices per layer, E experts each
+        uint64_t m5_rows_expected = 0;
+        for (const auto & lp : m5_plan.layers) m5_rows_expected += 2u * (uint64_t) lp.n_expert;
+        if (m5_rows_written != m5_rows_expected) {
+            fprintf(stderr, "ERROR: [M5] report has %llu rows, expected %llu (2 matrices x experts x layers)\n",
+                    (unsigned long long) m5_rows_written, (unsigned long long) m5_rows_expected);
+            return 3;
+        }
+        if (m5_report.is_open()) {
+            m5_report.close();
+            if (!m5_report) { fprintf(stderr, "ERROR: writing --m5-report '%s' failed\n", m5_report_path.c_str()); return 3; }
+            if (!amp::atomic_replace_file(m5_report_tmp, fs::path(m5_report_path))) { fprintf(stderr, "ERROR: could not publish --m5-report '%s'\n", m5_report_path.c_str()); return 3; }
+            m5_report_tmp.clear();
+        }
+    }
+
     // 9. Atomic Final Rename & Safe Cleanup (Blocker #5: NEVER delete user's --work-dir or auto.ampcal unless --clean-cal!)
     std::string rerr;
     if (!amp::atomic_replace_file(tmp_out_path, out_path, &rerr)) {
@@ -4153,20 +4174,6 @@ int main(int argc, char ** argv) {
     }
 
     if (m5_active) {
-        if (m5_report.is_open()) {
-            m5_report.close();
-            if (!m5_report) { fprintf(stderr, "ERROR: writing --m5-report '%s' failed\n", m5_report_path.c_str()); return 3; }
-            if (!amp::atomic_replace_file(m5_report_tmp, fs::path(m5_report_path))) { fprintf(stderr, "ERROR: could not publish --m5-report '%s'\n", m5_report_path.c_str()); return 3; }
-            m5_report_tmp.clear();
-        }
-        // one row per expert matrix: 2 matrices per layer, E experts each
-        uint64_t m5_rows_expected = 0;
-        for (const auto & lp : m5_plan.layers) m5_rows_expected += 2u * (uint64_t) lp.n_expert;
-        if (m5_rows_written != m5_rows_expected) {
-            fprintf(stderr, "ERROR: [M5] report has %llu rows, expected %llu (2 matrices x experts x layers)\n",
-                    (unsigned long long) m5_rows_written, (unsigned long long) m5_rows_expected);
-            return 3;
-        }
         // Printed only now: the buckets were really processed.
         printf("[llama-amp-quantize] [M5] ENGAGED: %llu tensors encoded fresh, %llu resumed from shards | expert matrices this run: native-copied=%llu nvfp4-exact=%llu nvfp4-inexact=%llu ai-encoded=%llu | report rows %llu%s%s\n",
                (unsigned long long) m5_tensors_fresh, (unsigned long long) m5_tensors_resumed, (unsigned long long) m5_rows_native,

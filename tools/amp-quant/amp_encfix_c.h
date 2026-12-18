@@ -6,6 +6,7 @@
 
 #include <algorithm>
 #include <cstdint>
+#include <cstdio>
 #include <string>
 #include <utility>
 #include <vector>
@@ -140,3 +141,8 @@ inline int32_t amp_nemochonk_default_polish_seq(int64_t ff, int64_t n_used) {
     return std::min<int32_t>(256, amp_nemochonk_max_polish_seq(ff, n_used));
 }
 } // namespace amp
+
+// ---- item 45: report numbers keep their significant digits (std::to_string renders 3e-9 as 0.000000) ---------------
+namespace amp {
+inline std::string amp_fmt_g9(double v) { char b[40]; std::snprintf(b, sizeof(b), "%.9g", v); return b; }
+}
