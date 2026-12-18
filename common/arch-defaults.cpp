@@ -185,6 +185,30 @@ R"ARCHJSON(
 )ARCHJSON",
 R"ARCHJSON(
     {
+      "name": "Mistral 5 NemoChonk (Nano, Flash)",
+      "arch": ["nemochonk"],
+      "ub": {"ladder": true, "ceiling_24g": 2048, "needs_ctx": false, "batch_24g": 0,
+             "why": "M5-PORT: generic ladder, ceiling 2048 because the plain-op indexer scores ub x cells; no sweep yet"},
+      "lean_prompt": {"24g": "auto", "small": "auto",
+             "why": "auto = the engine's free-MiB rule (no NemoChonk sweep yet)"},
+      "kv": {"type_k": "sjkvarn4", "type_v": "sjkvarn4", "why": "Jake 12-17: KV is SJ-KVaRN 4/4 on every NemoChonk target (indexer keys Q8_0 in code)"},
+      "spec": null,
+      "spec_note": "built-in MTP head on by default: spec-defaults.cpp row nemochonk (draft-mtp-adaptive, n-max 3 = the model's MTP depth). NO speed gate yet: row and values are COORD-taichi's 12-17 instruction, gate before release",
+      "parallel": 1,
+      "env_on": [],
+      "apply_env": [
+        {"env": "GGML_CUDA_TOPK_TIE_KEY", "value": "1", "why": "tie-stable large-k selector: the top-2048 token selection of the sparse-attention layers must not flip on ties between runs (=0 kill switch)"}
+      ],
+      "watch": [],
+      "best": {
+        "24g": null,
+        "small": null
+      },
+      "best_note": "no NemoChonk gate has run: first gate = M5-PORT handoff GPU plan"
+    },
+)ARCHJSON",
+R"ARCHJSON(
+    {
       "name": "Qwen3.8 Flash-Next",
       "arch": ["qwen35moe"],
       "ub": {"ladder": true, "ceiling_24g": 4096, "needs_ctx": false, "batch_24g": 0,

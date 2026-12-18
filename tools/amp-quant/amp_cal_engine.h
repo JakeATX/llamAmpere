@@ -1,55 +1,212 @@
 #pragma once
 
 #include "amp_cal_format.h"
+#include "amp_default_calib.h"
 
+#include "llama.h"
+
+#include <array>
 #include <cstdint>
+#include <functional>
 #include <string>
+#include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 namespace amp {
 
+struct AmpModelSource {
+    std::vector<std::string>        split_paths;
+    std::vector<std::string>        base_split_paths;    // Primary/split student/base GGUF files (excludes external --ple)
+    std::unordered_set<std::string> tensor_names;
+    std::unordered_set<std::string> ple_exclusive_names; // Tensors only present in external --ple GGUF (read-only)
+    uint64_t                        total_size_bytes = 0;
+};
+
+// Inspect a primary GGUF path, any split shards (`split.count > 1`), and optional external PLE GGUF.
+// When `skip_ple_if_present_in_base` is true, appends `ple_path` only if its tensors are absent from base splits.
+bool amp_inspect_model_sources(
+        const std::string & model_path,
+        const std::string & ple_path,
+        AmpModelSource & out,
+        std::string * err = nullptr,
+        bool skip_ple_if_present_in_base = false);
+
+// A .ampcal built from one precision of a model (e.g. Q8_0) is valid for encoding another precision of the same model
+// (e.g. exact BF16 weights): the file fingerprint differs by construction. Accepts only when the architecture and layer
+// count match, every tensor in the cal topology exists in the target with identical shape, and wherever the tensor type
+// differs the TARGET is exact (F32/F16/BF16). Anything else (different shapes, missing tensors, target quantized while the
+// cal type differs) is a real mismatch and is rejected with a reason in *err. *note describes the accepted precision change.
+bool amp_cal_accepts_cross_precision(
+        const AmpCalMetadata & meta,
+        const std::string & model_path,
+        const std::string & ple_path,
+        std::string * note,
+        std::string * err);
+
+llama_model * amp_load_model_with_sources(
+        const AmpModelSource & src,
+        const llama_model_params & mparams);
+
+using AmpProgressCb = std::function<void(const std::string & stage, double fraction, const std::string & detail)>;
+
+enum AmpProbeMetric : uint32_t {
+    AMP_PROBE_KLD         = 0, // Default: exact full-vocabulary KLD
+    AMP_PROBE_EAR50       = 1, // Variance-additive (1 - EAR@50)^2 over reference top-50
+    AMP_PROBE_EAR100      = 2, // Variance-additive (1 - EAR@100)^2 over reference top-100
+    AMP_PROBE_SAMPLER_EAR = 3, // Variance-additive (1 - EAR_sampler)^2 with independent runtime sampler
+    AMP_PROBE_KL_P999     = 4, // Smooth tail-lumped KL over teacher top tokens covering 99.9% probability mass
+};
+
 struct AmpCalOptions {
     std::string model_path;
+    std::string ple_path;               // Optional external PLE/shard GGUF loaded via llama_model_load_from_splits
     std::string out_path;
-    std::string calib_text_path;     // Empty -> use built-in multi-domain calibration corpus
-    int64_t     n_tokens        = 32768; // Total calibration tokens (default 32K = 64 x 512)
-    int32_t     chunk_size      = 512;   // Tokens per forward chunk
-    int32_t     n_gpu_layers    = -1;    // -1 = auto-fit leaving >= 2.5 GiB VRAM headroom
-    int32_t     n_threads       = 0;     // 0 = auto CPU threads
-    bool        cpu_only        = false; // Force pure CPU (zero CUDA init)
-    bool        compact_cal     = false; // Store diagonal-only Hessians (tiny disk footprint)
-    int64_t     max_full_k      = 32768; // Max K for dense full H (above falls back to diag)
-    int64_t     moe_small_k_cap = 1024;  // Max K for per-expert full H in MoE MUL_MAT_ID
-    double      max_acc_ram_gib = 0.0;   // Host RAM budget for Pass 1 accumulators (0 = auto 50% avail RAM, [4, 32] GiB)
-    bool        run_probe       = true;  // Run fast forward-only single-tensor KLD sensitivity probe
-    int64_t     probe_tokens    = 2048;  // Probe sequence tokens (e.g. 8 x 256)
-    int32_t     probe_chunk     = 256;   // Tokens per probe chunk
-    int32_t     probe_stride    = 4;     // Score every N-th position in probe
-    double      probe_rel_mse   = 0.015; // Reference noise level (~3.5-bit) for sensitivity probe
-    int32_t     probe_max_count = 0;     // 0 = probe all eligible tensors; >0 = stride-sample and interpolate
+    std::string reuse_hess_path;        // Optional existing .ampcal: skip Pass 1 and reuse exact Hessians/topology, re-running Pass 2 probe only!
+    std::string calib_text_path;        // Empty -> use built-in 40/25/20/15 + 10% @ 100K multi-domain corpus
+    std::string probe_text_path;        // Optional dedicated multi-domain text file for Pass-2 sensitivity probe
+    int32_t     cal_layer_min   = -1;   // >=0: accumulate only layers [cal_layer_min, cal_layer_max] (+ non-layer tensors when cal_layer_min == 0)
+    int32_t     cal_layer_max   = -1;
+    int64_t     n_tokens        = 1048576; // Default 1M tokens (40/25/20/15 mix + 10% @ 100K depth)
+    int32_t     chunk_size      = 4096;    // Dynamic ub ceiling (auto-steps 4096 -> 2048 -> 1024 -> 512)
+    int32_t     n_gpu_layers    = -1;      // -1 = auto-fit leaving safe VRAM headroom
+    double      vram_budget_gib = 0.0;     // >0 = cap usable VRAM per GPU during auto-ngl
+    int32_t     n_threads       = 0;       // 0 = auto CPU threads
+    bool        cpu_only        = false;   // Force pure CPU (zero CUDA init)
+    bool        compact_cal     = false;   // Store diagonal-only Hessians (tiny disk footprint)
+    int64_t     max_full_k      = 32768;   // Max K for dense full H (above falls back to diag)
+    int64_t     moe_small_k_cap = 1024;    // Max K for per-expert full H in MoE MUL_MAT_ID
+    double      max_acc_ram_gib = 0.0;     // Host RAM budget for Pass 1 accumulators (0 = auto 50% avail RAM, [4, 32] GiB)
+    bool        legacy_mix      = false;   // True -> legacy 25/25/25/25 short-chunk calibration control
+    double      deep_frac       = 0.10;    // Share of tokens run at genuine continuous deep context (default 10%)
+    int32_t     deep_ctx_len    = 100000;  // Target continuous deep-context depth (clamped to n_ctx_train)
+    bool        self_gen            = false;   // Generate on-policy tokens directly from target model and blend in
+    int64_t     self_gen_tokens     = 8192;    // On-policy tokens to self-generate when self_gen == true
+    std::string self_gen_out_path;             // Optional cache file for self-generated text
+    bool        self_gen_allow_reuse = true;   // Allow reusing existing self_gen_out_path cache when >= self_gen_tokens
+    bool           run_probe       = true;    // Run fast forward-only single-tensor sensitivity probe
+    AmpProbeMetric probe_metric    = AMP_PROBE_KLD; // Default OFF for EAR: exact full-vocab KLD
+    int32_t        sampler_top_k   = 20;      // Runtime sampler top_k for AMP_PROBE_SAMPLER_EAR
+    double         sampler_temp    = 1.0;     // Runtime sampler temperature for AMP_PROBE_SAMPLER_EAR
+    double         sampler_top_p   = 0.95;    // Runtime sampler top_p for AMP_PROBE_SAMPLER_EAR
+    double         sampler_min_p   = 0.0;     // Runtime sampler min_p for AMP_PROBE_SAMPLER_EAR
+    int64_t        probe_tokens    = 4096;    // Probe sequence tokens (e.g. 16 x 256 across domains)
+    int32_t     probe_chunk     = 256;     // Tokens per probe chunk
+    int32_t     probe_stride    = 4;       // Score every N-th position in probe
+    double      probe_rel_mse   = 0.015;   // Reference noise level (~3.5-bit) for sensitivity probe
+    int32_t     probe_max_count = 0;       // 0 = probe all eligible tensors; >0 = stride-sample and interpolate
+    double      structural_token_weight = 1.0; // >1.0 (e.g. 4.0): boost Hessian & probe weight on tool/JSON/code/<think> tokens
+    double      high_entropy_weight     = 1.0; // >1.0 (e.g. 3.0): boost probe weight on high-entropy branching tokens
+    double      high_entropy_nats       = 1.5; // Baseline teacher entropy threshold (nats) for high_entropy_weight
+    bool        probe_raw_mean          = false; // Default false: 99th-percentile Winsorized weighted mean in Pass-2 probe; true: untrimmed raw weighted mean
+    bool        allow_degraded_cal = false; // --allow-degraded-cal: accept repeated corpus text, a missing deep-context slice or short self-gen (loud line)
+    bool        cal_all_outputs = false;   // request an output row for every calibration token (default: only for archs whose last FFN is cropped to output rows, e.g. qwen4exp)
+    bool        allow_incomplete_routed_cal = false; // --allow-incomplete-routed-cal: write the .ampcal even if routed layers lack groups / route mass / gate mass (loud line)
     bool        verbose         = false;
+    AmpProgressCb progress_cb;             // Optional live progress callback (used by interactive TUI)
 };
 
 struct AmpCalSummary {
-    bool        ok              = false;
+    bool        ok                        = false;
     std::string arch;
-    uint64_t    tokens_processed = 0;
-    uint32_t    n_tensors       = 0;
-    uint32_t    n_hess_groups   = 0;
-    uint32_t    n_pis_groups    = 0;
-    uint32_t    n_swiglu_trips  = 0;
-    uint32_t    n_head_folds    = 0;
-    uint32_t    n_probes        = 0;
-    double      elapsed_sec     = 0.0;
+    uint64_t    tokens_processed          = 0;
+    uint64_t    deep_tokens_processed     = 0;
+    uint64_t    deep_unique_tokens        = 0;
+    uint64_t    deep_repeated_tokens      = 0;
+    uint64_t    unique_source_tokens      = 0;   // distinct corpus tokens available (self-gen + corpus)
+    uint64_t    repeated_tokens           = 0;   // calibration tokens beyond that, i.e. text fed more than once
+    uint64_t    deep_shortfall_tokens     = 0;   // deep-context tokens requested but replaced by ordinary short/medium samples
+    uint64_t    self_gen_shortfall_tokens = 0;   // --self-gen tokens requested but not generated
+    uint64_t    self_gen_tokens_generated = 0;
+    int32_t     ub_used                   = 0;
+    int32_t     deep_ctx_achieved         = 0;
+    int32_t     ngl_used                  = 0;
+    double      cal_tokens_per_sec        = 0.0;
+    uint32_t    n_tensors                 = 0;
+    uint32_t    n_hess_groups             = 0;
+    uint32_t    n_pis_groups              = 0;
+    uint32_t    n_swiglu_trips            = 0;
+    uint32_t    n_head_folds              = 0;
+    uint32_t    n_probes                  = 0;
+    double      elapsed_sec               = 0.0;
     std::string error_msg;
 };
 
-// Runs full native C++/CUDA calibration + graph discovery + optional forward sensitivity probing,
+// Runs full native C++/CUDA calibration + graph discovery + optional self-gen + optional forward sensitivity probing,
 // writing an atomic indexed `.ampcal` file to `opts.out_path`.
 AmpCalSummary amp_run_calibration(const AmpCalOptions & opts);
 
-// Estimate safe GPU layer offload count across all visible GPUs (leaving >= 2.5 GiB headroom per GPU).
-int32_t amp_estimate_auto_ngl(const std::string & model_path, uint64_t model_file_size, bool cpu_only);
+// Merges two or more disjoint layer-range `.ampcal` files built for the exact same model and token count
+// into one complete, verified `.ampcal` file (fails on fingerprint/topology/token mismatch, overlap, or missing groups).
+bool amp_merge_calibrations(
+        const std::vector<std::string> & in_paths,
+        const std::string & out_path,
+        std::string * err = nullptr);
+
+// ---- routed-expert coverage (ENCFIX-A item 1) -------------------------------------------------------------------
+// One routed (3D "_exps") tensor the GGUF says exists. The calibrator must end with a group and positive route mass for each
+// of them (except MTP layers, which a trunk forward never routes, and layers outside a --cal-layer-range).
+struct AmpRoutedExpected {
+    std::string name;
+    int32_t     layer      = -1;
+    int64_t     n_experts  = 0;
+    bool        mtp        = false; // layer >= block_count - nextn_predict_layers
+};
+
+// What the calibration measured for one routed tensor (via its Hessian group). has_group=false when no group covers it.
+struct AmpRoutedStat {
+    bool     has_group   = false;
+    int64_t  n_experts   = 0;
+    uint64_t raw_total   = 0;     // sum of raw routing hits over all experts
+    bool     has_gate    = false; // gate-mass block recorded
+    uint64_t gate_events = 0;     // sum of gate hit counts (same events as raw_total when consistent) -- caller fills from its own tally
+    double   gate_sum    = 0.0;   // total of the final normalised+scaled gate weights
+    double   expected_events = 0.0; // tokens fed x experts used per token for this layer; 0 = not checked (structural pass)
+};
+
+// Enumerate every routed tensor of the model (all split shards). Fails if a shard cannot be read.
+bool amp_enumerate_routed_tensors(
+        const std::vector<std::string> & gguf_paths,
+        std::vector<AmpRoutedExpected> & out,
+        std::string * err,
+        int64_t * expert_used_count = nullptr);   // <arch>.expert_used_count of the first file (0 when absent)
+
+// Pure check, no model needed. layer_min/layer_max >= 0 restrict to a --cal-layer-range (layers outside are not required).
+// require_gate_mass: also demand a consistent gate-mass block (v4 producers always have it). Returns false with one line
+// per problem (capped) in *err. *n_mtp_skipped = routed tensors of MTP layers that were not required.
+bool amp_check_routed_coverage(
+        const std::vector<AmpRoutedExpected> & expected,
+        const std::unordered_map<std::string, AmpRoutedStat> & stat,
+        int32_t layer_min, int32_t layer_max,
+        bool require_gate_mass,
+        std::string * err,
+        size_t * n_mtp_skipped = nullptr);
+
+// Estimate safe GPU layer offload count across all visible GPUs (leaving >= headroom_gib per GPU).
+int32_t amp_estimate_auto_ngl(
+        const std::string & model_path,
+        uint64_t model_file_size,
+        bool cpu_only,
+        double vram_budget_gib = 0.0,
+        double headroom_gib = 2.5);
+
+// Returns true for ANY ggml weight type that supports exact FP32 dequantization + re-quantization
+// during calibration & sensitivity probing (F32, F16, BF16, Q8_0, NVFP4, MXFP4, etc.).
+bool amp_type_is_calibratable_weight(int32_t ggml_type_id);
+
+// Deterministic block-RMS Gaussian weight perturbation helper for any calibratable ggml weight type
+// (F32, F16, BF16, Q8_0, NVFP4, MXFP4, etc.). Exposed for both sensitivity probing and unit tests.
+bool amp_cal_perturb_raw_tensor(
+        int32_t ggml_type_id,
+        const char * tensor_name,
+        int64_t K,
+        int64_t M,
+        int64_t E,
+        int64_t D3,
+        const std::vector<uint8_t> & clean_bytes,
+        const std::vector<double> * h_diag_opt,
+        double rel_mse,
+        std::vector<uint8_t> & noisy_out);
 
 // Gather an arbitrarily strided/permuted F32 tensor [K=ne0, ne1, ne2, ne3] with byte strides nb[0..3]
 // into a contiguous row-major [ne1 * ne2 * ne3, K] float buffer for exact SYRK accumulation.
@@ -65,5 +222,127 @@ bool amp_cal_gather_strided_f32(
         size_t nb2,
         size_t nb3,
         std::vector<float> & out_contig);
+
+// Format multi-turn calibration messages using a chat template (`llama_chat_apply_template`),
+// falling back to `fallback_text` if the template is absent/empty or fails to render.
+std::string amp_format_chat_template(
+        const char * tmpl,
+        const std::vector<AmpChatTurn> & turns,
+        bool add_generation_prompt,
+        const std::string & fallback_text,
+        bool * out_used_template = nullptr);
+
+// Tokenize a structured calibration segment using the model's real chat template + `parse_special=true`,
+// handling single-BOS vs template-emitted BOS sinks cleanly without duplicate BOS tokens.
+std::vector<llama_token> amp_tokenize_calib_segment(
+        const llama_vocab * vocab,
+        const char * chat_tmpl,
+        const AmpCalibSegment & seg,
+        bool * out_used_template = nullptr);
+
+// Classify whether a decoded token piece is a decision/structural boundary token
+// (tool-call / XML / thinking tags, chat delimiters, JSON/code syntax delimiters, diff/control keywords).
+bool amp_classify_structural_token_piece(const std::string & piece);
+
+// Compute per-token Hessian/probe weights (1.0f for normal tokens, clamped structural_weight for structural tokens).
+std::vector<float> amp_compute_token_weights(
+        const std::vector<std::string> & pieces,
+        double structural_weight);
+
+struct AmpRoutingSample {
+    std::string          layer_name; // canonical MUL_MAT_ID weight/op name
+    int32_t              top_k = 0;
+    std::vector<int32_t> expert_ids; // [n_tok * top_k]
+};
+
+struct AmpAgenticGateMetrics {
+    double   kld                    = -1.0;
+    double   top1_agreement         = -1.0; // [0, 1]
+    double   routing_agreement      = -1.0; // [0, 1] mean top-k MoE expert set overlap vs reference
+    uint64_t routing_tokens_checked = 0;
+    uint32_t routing_layers_checked = 0;
+    double   length_ratio           = -1.0; // student_gen_tokens / ref_gen_tokens (>1.0 = inflation)
+    uint32_t student_gen_tokens     = 0;
+    uint32_t ref_gen_tokens         = 0;
+};
+
+// Compute exact mean top-k expert-routing set overlap (|S_ref cap S_cand| / top_k) across matched MoE layers & tokens.
+// Returns -1.0 if no matched MoE samples exist.
+double amp_compute_routing_agreement(
+        const std::vector<AmpRoutingSample> & ref_samples,
+        const std::vector<AmpRoutingSample> & cand_samples,
+        uint64_t * out_tokens_checked = nullptr,
+        uint32_t * out_layers_checked = nullptr);
+
+struct AmpProbeDiagMetrics {
+    double   mean_kld      = 0.0;
+    double   median_kld    = 0.0; // 50th-percentile KLD across scored positions
+    double   trim1_kld     = 0.0; // Mean of smallest 99% of KLD values (excludes top 1% tail spikes)
+    double   flip_p90_rate = 0.0; // Confident argmax flip fraction among positions with base_p_top >= 0.90
+    uint64_t n_positions   = 0;
+    uint64_t n_trimmed     = 0;
+    uint64_t n_p90         = 0;
+    uint64_t n_p90_flips   = 0;
+};
+
+// Compute mean KLD, median KLD, 1%-upper-trimmed KLD, and confident (base_p_top >= 0.90) argmax flip rate.
+AmpProbeDiagMetrics amp_compute_kld_diag(
+        const std::vector<double> & klds,
+        const std::vector<float> & base_p_top,
+        const std::vector<uint8_t> & same_top);
+
+// Compute outlier-capped (Winsorized) weighted mean: values above the weighted cap_quantile (default 0.99)
+// are clamped to that quantile while retaining full weight on all values <= cap_quantile.
+double amp_weighted_winsorized_mean(
+        const std::vector<double> & vals,
+        const std::vector<double> & weights,
+        double cap_quantile = 0.99);
+
+// Compute output-length inflation ratio (student_tokens / ref_tokens); returns -1.0 if ref_tokens == 0.
+double amp_compute_length_inflation_ratio(uint32_t student_tokens, uint32_t ref_tokens);
+
+struct AmpCalibDocSplit {
+    std::string text;
+    std::string trailing_control; // Recognized control delimiter preserved across document boundaries (e.g. "<|endoftext|>")
+};
+
+// Split a calibration corpus string into cohesive documents using `<|endoftext|>`, `\n\n\n`,
+// or paragraph chunking fallback when a custom file has few explicit document markers.
+std::vector<std::string> amp_split_calib_text_docs(const std::string & text);
+std::vector<AmpCalibDocSplit> amp_split_calib_text_docs_with_delims(const std::string & text);
+
+// Tokenize split calibration documents with `parse_special=true` while preserving recognized trailing control markers.
+void amp_tokenize_calib_docs_preserving_controls(
+        const llama_vocab * vocab,
+        const std::vector<AmpCalibDocSplit> & splits,
+        std::vector<std::vector<llama_token>> & docs_out,
+        std::vector<llama_token> & flat_tokens_out);
+
+// Pack distinct documents into continuous sequences of length <= seq_cap without repeating any document
+// inside a single context window (joins distinct docs using `sep_tok` unless already terminated by control token).
+std::vector<std::vector<llama_token>> amp_pack_deep_context_sequences(
+        const std::vector<std::vector<llama_token>> & docs,
+        size_t seq_cap,
+        llama_token sep_tok = -1,
+        const std::function<bool(llama_token)> & is_control_fn = nullptr,
+        size_t max_seqs = 0);
+
+// Plan Pass-2 probe scored positions across chunks enforcing a hard global quota <= max_pos_budget (<= 512).
+struct AmpProbeSchedule {
+    std::vector<size_t>               chunk_starts;
+    std::vector<std::vector<int32_t>> chunk_positions;
+    int64_t                           total_positions = 0;
+};
+AmpProbeSchedule amp_plan_probe_schedule(
+        const std::vector<size_t> & candidate_chunk_starts,
+        int32_t chunk_len,
+        size_t pool_end_off,
+        int32_t min_stride,
+        int64_t max_pos_budget);
+
+// Compute SHA-256 config fingerprint for cached automatic calibration (.ampcal.cfg).
+std::string amp_compute_cal_cache_hex(
+        const std::array<uint8_t, 32> & model_sha,
+        const AmpCalOptions & opts);
 
 } // namespace amp

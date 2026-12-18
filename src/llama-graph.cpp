@@ -3697,6 +3697,14 @@ llm_graph_qkv llm_graph_context::build_qkv(
 }
 
 
+// squared-ReLU input with the optional tanh clamp of NemoChonk: relu(limit*tanh(x/limit)); limit <= 0 is plain relu
+static ggml_tensor * build_relu_clamp(ggml_context * ctx, ggml_tensor * x, float limit) {
+    if (limit > 0) {
+        x = ggml_scale(ctx, ggml_tanh(ctx, ggml_scale(ctx, x, 1.0f/limit)), limit);
+    }
+    return ggml_relu(ctx, x);
+}
+
 ggml_tensor * llm_graph_context::build_ffn(
          ggml_tensor * cur,
          ggml_tensor * up,
@@ -3864,7 +3872,7 @@ ggml_tensor * llm_graph_context::build_ffn(
             } break;
         case LLM_FFN_RELU_SQR:
             {
-                cur = ggml_relu(ctx0, cur);
+                cur = build_relu_clamp(ctx0, cur, hparams.relu_clamp);
                 cb(cur, "ffn_relu", il);
 
                 cur = ggml_sqr(ctx0, cur);
@@ -4111,7 +4119,7 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
     // leave probs unbiased as it's later used to get expert weights
     ggml_tensor * selection_probs = probs;
     if (exp_probs_b != nullptr) {
-        selection_probs = ggml_add(ctx0, probs, exp_probs_b);
+        selection_probs = ggml_add(ctx0, hparams.router_bias_on_logits ? logits : probs, exp_probs_b);
         cb(selection_probs, "ffn_moe_probs_biased", il);
     }
 
@@ -4795,7 +4803,7 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
                     // TODO: add support for gated squared relu
                     GGML_ABORT("fatal error: gated squared relu not implemented");
                 } else {
-                    cur = ggml_relu(ctx0, cur);
+                    cur = build_relu_clamp(ctx0, cur, hparams.relu_clamp);
                     cur = ggml_sqr(ctx0, cur);
                     cb(cur, "ffn_moe_relu_sqr", il);
                 } break;
@@ -5045,6 +5053,7 @@ ggml_tensor * llm_graph_context::build_moe_stream_slots(ggml_tensor * selected_e
         ids = ggml_cont(ctx0, ids);
     }
     ids = ggml_reshape_1d(ctx0, ids, ggml_nelements(ids));
+
     // the map is a host weight: the scheduler splits here and its copy callback makes the compute stream wait for the slot
     ggml_tensor * slots = ggml_get_rows(ctx0, map, ids); // [1, n_expert_used*n_tokens], equal to ids
     if (!ggml_backend_supports_op(moe_stream->backend(), slots)) {
@@ -14185,6 +14194,16 @@ ggml_tensor * llm_graph_context::build_draft_vocab_compact(
     ggml_tensor * logits = ggml_mul_mat(ctx0, draft_vocab_compact, x); // [n_sel, n]
     if (head_s) {
         logits = ggml_mul(ctx0, logits, head_s);
+    }
+    // [M5-RES] the one ENGAGED line of the AI8H shortlist head: a real (non-reserve) draft graph is scoring the shortlist rows
+    if (head_w->type == GGML_TYPE_AI8H && llama_m5_draft_shortlist_enabled() && !is_reserve) {
+        static std::atomic<int> told{-1};
+        if (llama_log_once(told)) {
+            LLAMA_LOG_WARN("%s: [M5-RES] ENGAGED draft shortlist head (draft graph built, once per process): the draft graph scores %lld of %lld output rows (%s rows decoded from the %s head, "
+                    "%.1f of %.1f MiB read per draft step); verification still reads the full head\n", __func__,
+                    (long long) n_sel, (long long) head_w->ne[1], ggml_type_name(draft_vocab_compact->type), ggml_type_name(head_w->type),
+                    ggml_nbytes(draft_vocab_compact) / 1048576.0, ggml_nbytes(head_w) / 1048576.0);
+        }
     }
     return logits;
 }

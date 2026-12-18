@@ -853,6 +853,9 @@ struct mtmd_image_f32 {
         buf = new_buf;
     }
 
+    // cv2.INTER_CUBIC on float32 pixels (mtmd-image.cpp), values in [0, 1] before normalization
+    void resize_bicubic_opencv(const mtmd_image_u8 & img, mtmd_image_size size);
+
     void from_u8(const mtmd_image_u8 & img) {
         auto size = img.get_size();
         nx_ = size.width;

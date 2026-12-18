@@ -16,13 +16,13 @@ static void print_usage(const char * prog) {
            "       [--in-dtype f32|bf16] [--hess <f64_KxK.bin>] [--hess-triu <f32_triu.bin>]\n"
            "       [--imatrix-diag <f32_or_f64_K.bin>] [--pis <f32_K.bin>]\n"
            "       [--ldlq-mode auto|blk128|blk8|auto_blk8|mm|sub16|sub32] [--mm-iters <n>] [--refine-passes <1|2>]\n"
-           "       [--no-hess-scale] [--damp <float>] [--no-auto-damp] [--cos-guard <float>]\n"
+           "       [--psp | --no-psp] [--no-hess-scale] [--damp <float>] [--no-auto-damp] [--cos-guard <float>]\n"
            "       [--gdn-name <gguf_tensor_name>] [--cpu-only] [--no-verify] [--min-cos <float>]\n"
            "  %s --bench [--M <rows>] [--K <cols>] [--iters <n>]\n"
            "  %s --parity-check [--M <rows>] [--K <cols>]\n"
            "\n"
            "Formats: ait2_u, ait3_u, ait4_u, ait5_u, ait2_u2, ait3_u2, ait4_u2,\n"
-           "         ait2_u2_512, ait3_u2_512, ait4_u2_512, aif25_v3, aif25_v3_128, ai65nl, q8_0, q6_k\n",
+           "         ait2_u2_512, ait3_u2_512, ait4_u2_512, aif25_v3, aif25_v3_128, aif35_v3, aif35_v3_128, ai65nl, q8_0, q6_k\n",
            prog, prog, prog);
 }
 
@@ -123,6 +123,8 @@ int main(int argc, char ** argv) {
         else if (a == "--ldlq-mode" && i + 1 < argc)     mode_str = argv[++i];
         else if (a == "--mm-iters" && i + 1 < argc)      opts.mm_iters = atoi(argv[++i]);
         else if (a == "--refine-passes" && i + 1 < argc) opts.refine_passes = atoi(argv[++i]);
+        else if (a == "--psp")                           opts.use_psp = true;
+        else if (a == "--no-psp")                        opts.use_psp = false;
         else if (a == "--no-hess-scale")                 opts.hess_scale = false;
         else if (a == "--M" && i + 1 < argc)             M = atoll(argv[++i]);
         else if (a == "--K" && i + 1 < argc)             K = atoll(argv[++i]);
@@ -146,10 +148,6 @@ int main(int argc, char ** argv) {
                 mode_str.c_str());
         return 1;
     }
-#ifndef GGML_USE_CUDA
-    GGML_UNUSED(iters);
-    GGML_UNUSED(cpu_only);
-#endif
 
     if (bench_mode) {
 #ifdef GGML_USE_CUDA
@@ -172,7 +170,8 @@ int main(int argc, char ** argv) {
             W[i] = (((float) (x & 0xFFFFu) / 32768.0f) - 1.0f) * 0.08f;
         }
         const ggml_type fmts[] = {
-            GGML_TYPE_AIF25_V3, GGML_TYPE_AIF25_V3_128, GGML_TYPE_AIT4_U, GGML_TYPE_AIT4_U2, GGML_TYPE_AIT4_U2_512, GGML_TYPE_AIT5_U, GGML_TYPE_AI65NL,
+            GGML_TYPE_AIF25_V3, GGML_TYPE_AIF25_V3_128, GGML_TYPE_AIF35_V3, GGML_TYPE_AIF35_V3_128,
+            GGML_TYPE_AIT4_U, GGML_TYPE_AIT4_U2, GGML_TYPE_AIT4_U2_512, GGML_TYPE_AIT5_U, GGML_TYPE_AI65NL,
         };
         int failures = 0;
         for (ggml_type t : fmts) {
@@ -205,8 +204,8 @@ int main(int argc, char ** argv) {
                 std::vector<ggml_type> types;
             };
             const std::vector<parity_suite> suites = {
-                { 1280, 640, { GGML_TYPE_AIT2_U2, GGML_TYPE_AIT3_U2, GGML_TYPE_AIT4_U2, GGML_TYPE_AIT3_U, GGML_TYPE_AIT4_U, GGML_TYPE_AIT5_U, GGML_TYPE_AI65NL, GGML_TYPE_AIF25_V3_128 } },
-                { 1024, 512, { GGML_TYPE_AIT2_U2_512, GGML_TYPE_AIT3_U2_512, GGML_TYPE_AIT4_U2_512, GGML_TYPE_AIF25_V3 } },
+                { 1280, 640, { GGML_TYPE_AIT2_U2, GGML_TYPE_AIT3_U2, GGML_TYPE_AIT4_U2, GGML_TYPE_AIT3_U, GGML_TYPE_AIT4_U, GGML_TYPE_AIT5_U, GGML_TYPE_AI65NL, GGML_TYPE_AIF25_V3_128, GGML_TYPE_AIF35_V3_128 } },
+                { 1024, 512, { GGML_TYPE_AIT2_U2_512, GGML_TYPE_AIT3_U2_512, GGML_TYPE_AIT4_U2_512, GGML_TYPE_AIF25_V3, GGML_TYPE_AIF35_V3 } },
             };
             for (const auto & su : suites) {
                 const int64_t Kp = su.K_p;
@@ -274,22 +273,23 @@ int main(int argc, char ** argv) {
                                 ggml_type_name(t), (long long) Kp, max_u_diff, max_g8_diff, max_s_rel);
                         ++failures;
                     }
-                    struct mode_cfg { const char * tag; ai4_v3_ldlq_mode md; int mm; };
+                    struct mode_cfg { const char * tag; ai4_v3_ldlq_mode md; int mm; bool psp; };
                     std::vector<mode_cfg> cfgs;
                     if (ai4_v3_is_aitk_type(t)) {
                         cfgs = {
-                            { "blk128",    AI4_V3_LDLQ_BLK128,    0 },
-                            { "blk8",      AI4_V3_LDLQ_BLK8,      0 },
-                            { "auto_blk8", AI4_V3_LDLQ_AUTO_BLK8, 2 },
-                            { "auto+mm",   AI4_V3_LDLQ_AUTO,      2 },
+                            { "blk128",    AI4_V3_LDLQ_BLK128,    0, false },
+                            { "blk8-nopsp",AI4_V3_LDLQ_BLK8,      0, false },
+                            { "blk8-psp",  AI4_V3_LDLQ_BLK8,      0, true  },
+                            { "auto_blk8", AI4_V3_LDLQ_AUTO_BLK8, 2, true  },
+                            { "auto+mm",   AI4_V3_LDLQ_AUTO,      2, true  },
                         };
                     } else {
-                        cfgs = { { "auto+mm", AI4_V3_LDLQ_AUTO, 2 } };
+                        cfgs = { { "auto+mm", AI4_V3_LDLQ_AUTO, 2, true } };
                     }
                     double hdb_blk128_g = -1e9;
                     for (const auto & mc : cfgs) {
                         ai4_v3_encode_opts o;
-                        o.ldlq_mode = mc.md; o.mm_iters = mc.mm; o.refine_passes = 2; o.hess_scale = true;
+                        o.ldlq_mode = mc.md; o.mm_iters = mc.mm; o.refine_passes = 2; o.hess_scale = true; o.use_psp = mc.psp;
                         std::vector<uint8_t> c_buf(nb), g_buf(nb), g_buf2(nb), g_cp_buf(nb);
                         float ms = 0.0f, ms2 = 0.0f, ms_cp = 0.0f;
                         if (!ai4_v3_cpu_encode_tensor_ex(t, Wp.data(), M_p, Kp, &plan, nullptr, o, c_buf.data(), nb) ||
@@ -336,7 +336,7 @@ int main(int argc, char ** argv) {
             if (b + 137 < K) h_diag[(size_t) (b + 137)] = 400.0;
             if (b + 219 < K) h_diag[(size_t) (b + 219)] = 180.0;
         }
-        for (ggml_type t : { GGML_TYPE_AIF25_V3, GGML_TYPE_AIF25_V3_128 }) {
+        for (ggml_type t : { GGML_TYPE_AIF25_V3, GGML_TYPE_AIF25_V3_128, GGML_TYPE_AIF35_V3, GGML_TYPE_AIF35_V3_128 }) {
             const size_t nb = ai4_v3_tensor_nbytes(t, M, K);
             if (nb == 0) continue;
             ai4_v3_hess_plan plan;
@@ -374,6 +374,9 @@ int main(int argc, char ** argv) {
     ggml_type type = ai4_v3_parse_type(fmt_str.c_str());
     if (type == GGML_TYPE_AIF25_V3 && (K % 256) != 0 && (K % 128) == 0) {
         type = GGML_TYPE_AIF25_V3_128;
+    }
+    if (type == GGML_TYPE_AIF35_V3 && (K % 256) != 0 && (K % 128) == 0) {
+        type = GGML_TYPE_AIF35_V3_128;
     }
     if (type == GGML_TYPE_COUNT) {
         fprintf(stderr, "ERROR: unsupported format '%s'\n", fmt_str.c_str());
