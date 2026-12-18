@@ -96,7 +96,7 @@ static void test_shard_binding() {
     const fs::path dir = fs::temp_directory_path() / "encfix_c_bind";
     fs::remove_all(dir); fs::create_directories(dir);
     std::vector<char> m(4096);
-    for (size_t i = 0; i < m.size(); ++i) m[i] = (char) (i * 7);
+    for (size_t i = 0; i < m.size(); ++i) m[i] = (char) ((i * 7) ^ (i >> 8) ^ (i / 3));
     write_file(dir / "m.gguf", m);
     std::array<uint8_t, 32> t1{}, t2{}, t1b{};
     CHECK(amp::amp_source_tensor_sha256(dir / "m.gguf", 0, 1024, t1) && amp::amp_source_tensor_sha256(dir / "m.gguf", 1024, 1024, t2), "tensor digests");

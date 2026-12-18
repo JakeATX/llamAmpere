@@ -416,7 +416,7 @@ inline std::vector<std::filesystem::path> gguf_split_parts(const std::filesystem
 }
 
 inline bool fingerprint_gguf_header(const std::filesystem::path & path, std::array<uint8_t, 32> & out_sha256, uint64_t & out_file_size) {
-    struct Memo { std::array<uint8_t, 32> sha; uint64_t sz; std::filesystem::file_time_type mt; };
+    struct Memo { std::array<uint8_t, 32> sha; uint64_t sz; std::string mt; };
     static std::mutex mu;
     static std::map<std::string, Memo> memo;
 
@@ -430,12 +430,17 @@ inline bool fingerprint_gguf_header(const std::filesystem::path & path, std::arr
     }
     out_file_size = total;
     if (parts.size() == 1 && total < 24) return false;
-    const auto mt0 = std::filesystem::last_write_time(parts.front(), ec);
+    std::string mt0; // every part's mtime: a change in a non-first part must miss the memo
+    for (const auto & pp : parts) {
+        const auto mt = std::filesystem::last_write_time(pp, ec);
+        if (ec) return false;
+        mt0 += std::to_string((long long) mt.time_since_epoch().count()) + ";";
+    }
     const std::string key = path.string();
     {
         std::lock_guard<std::mutex> lk(mu);
         auto it = memo.find(key);
-        if (it != memo.end() && !ec && it->second.sz == total && it->second.mt == mt0) { out_sha256 = it->second.sha; return true; }
+        if (it != memo.end() && it->second.sz == total && it->second.mt == mt0) { out_sha256 = it->second.sha; return true; }
     }
 
     Sha256 sha;
@@ -458,7 +463,7 @@ inline bool fingerprint_gguf_header(const std::filesystem::path & path, std::arr
         if (!f.eof() || got_total != psz) return false;
     }
     out_sha256 = sha.finish();
-    if (!ec) {
+    {
         std::lock_guard<std::mutex> lk(mu);
         memo[key] = Memo{ out_sha256, total, mt0 };
     }
