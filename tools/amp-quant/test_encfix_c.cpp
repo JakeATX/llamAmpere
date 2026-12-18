@@ -135,6 +135,16 @@ static void test_path_alias() {
     printf("  [PASS] test_path_alias\n");
 }
 
+static void test_nemochonk_polish_seq() {
+    CHECK(amp::amp_nemochonk_max_polish_seq(4096, 10) == 409, "Nano: 16,777,216 / (4096 x 10) = 409 tokens");
+    CHECK(4096LL * 10 * 512 > 16777216LL, "the old 512 default really overflows the capture limit");
+    CHECK(amp::amp_nemochonk_default_polish_seq(4096, 10) == 256, "Nano default is 256");
+    CHECK(amp::amp_nemochonk_max_polish_seq(7168, 10) == 234, "Flash-size experts allow fewer tokens");
+    CHECK(amp::amp_nemochonk_default_polish_seq(7168, 10) == 234, "default is lowered when 256 does not fit");
+    CHECK(amp::amp_nemochonk_max_polish_seq(0, 10) == 0, "unknown layout -> 0");
+    printf("  [PASS] test_nemochonk_polish_seq\n");
+}
+
 int main() {
     printf("=== test-encfix-c ===\n");
     test_mtp_inventory();
@@ -143,6 +153,7 @@ int main() {
     test_full_content_fingerprint();
     test_shard_binding();
     test_path_alias();
+    test_nemochonk_polish_seq();
     if (g_failures) { fprintf(stderr, "=== FAILED (%d) ===\n", g_failures); return 1; }
     printf("=== ALL TESTS PASSED ===\n");
     return 0;

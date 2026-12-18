@@ -1163,6 +1163,7 @@ int main(int argc, char ** argv) {
     int64_t     kl_val_tokens = 4096;
     int32_t     kl_sps        = 4;
     int32_t     kl_seq_len    = 512;
+    bool        has_kl_seq_len = false;
     double      kl_deep_frac  = 0.0;
     int32_t     kl_deep_ctx   = 4608;
     double      kl_lr         = 0.0015;
@@ -1402,7 +1403,7 @@ int main(int argc, char ** argv) {
         else if (a == "--kl-polish-tokens" && i + 1 < argc)         kl_tokens     = std::atoll(argv[++i]);
         else if (a == "--polish-val-tokens" && i + 1 < argc)        kl_val_tokens = std::atoll(argv[++i]);
         else if (a == "--polish-seqs-per-step" && i + 1 < argc)     kl_sps        = std::atoi(argv[++i]);
-        else if (a == "--polish-seq-len" && i + 1 < argc)           kl_seq_len    = std::atoi(argv[++i]);
+        else if (a == "--polish-seq-len" && i + 1 < argc)         { kl_seq_len    = std::atoi(argv[++i]); has_kl_seq_len = true; }
         else if (a == "--polish-deep-frac" && i + 1 < argc)         kl_deep_frac  = std::atof(argv[++i]);
         else if (a == "--polish-deep-ctx" && i + 1 < argc)          kl_deep_ctx   = std::atoi(argv[++i]);
         else if (a == "--kl-polish-lr" && i + 1 < argc)             kl_lr         = std::atof(argv[++i]);
@@ -1677,6 +1678,49 @@ int main(int argc, char ** argv) {
                 fprintf(stderr, "ERROR: --m5-report '%s' cannot alias an input or another output file ('%s')\n", m5_report_path.c_str(), o->c_str());
                 return 2;
             }
+        }
+    }
+    { // [ENCFIX-C #26/#27] NemoChonk reverse-mode policy comes from the SOURCE ARCHITECTURE, not from --m5-plan (uniform arms and polish-only use --plan-file / no plan)
+        std::string peek_arch;
+        int64_t peek_ff = 0, peek_used = 0;
+        if (!model_path.empty()) {
+            gguf_init_params gp{}; gp.no_alloc = true; gp.ctx = nullptr;
+            if (gguf_context * g = gguf_init_from_file(model_path.c_str(), gp)) {
+                auto get_i = [&](const std::string & k) -> int64_t {
+                    const int64_t id = gguf_find_key(g, k.c_str());
+                    if (id < 0) return 0;
+                    switch (gguf_get_kv_type(g, id)) {
+                        case GGUF_TYPE_UINT32: return (int64_t) gguf_get_val_u32(g, id);
+                        case GGUF_TYPE_INT32:  return (int64_t) gguf_get_val_i32(g, id);
+                        case GGUF_TYPE_UINT64: return (int64_t) gguf_get_val_u64(g, id);
+                        default: return 0;
+                    }
+                };
+                const int64_t kid = gguf_find_key(g, "general.architecture");
+                if (kid >= 0 && gguf_get_kv_type(g, kid) == GGUF_TYPE_STRING) peek_arch = gguf_get_val_str(g, kid);
+                peek_ff   = get_i(peek_arch + ".expert_feed_forward_length");
+                peek_used = get_i(peek_arch + ".expert_used_count");
+                gguf_free(g);
+            }
+        }
+        if (peek_arch == "nemochonk") {
+#ifdef _WIN32
+            _putenv_s("AMP_YAQA_REQUIRE_MASK", "1");
+            _putenv_s("AMP_YAQA_M5_OPS", "1");
+#else
+            setenv("AMP_YAQA_REQUIRE_MASK", "1", 1);
+            setenv("AMP_YAQA_M5_OPS", "1", 1);
+#endif
+            const int32_t max_seq = (peek_ff > 0 && peek_used > 0) ? amp::amp_nemochonk_max_polish_seq(peek_ff, peek_used) : 256;
+            if (!has_kl_seq_len) {
+                kl_seq_len = (peek_ff > 0 && peek_used > 0) ? amp::amp_nemochonk_default_polish_seq(peek_ff, peek_used) : 256;
+                printf("[llama-amp-quantize] NemoChonk: --polish-seq-len defaults to %d (reverse-tape capture limit allows %d)\n", kl_seq_len, max_seq);
+            } else if (kl_seq_len > max_seq) {
+                fprintf(stderr, "ERROR: --polish-seq-len %d needs an expert activation of %lld x %lld x %d elements, above the reverse-tape capture limit (16,777,216); NemoChonk allows at most %d\n",
+                        kl_seq_len, (long long) peek_ff, (long long) peek_used, kl_seq_len, max_seq);
+                return 2;
+            }
+            printf("[llama-amp-quantize] NemoChonk reverse-mode policy ON (AMP_YAQA_REQUIRE_MASK=1, AMP_YAQA_M5_OPS=1) for every mode\n");
         }
     }
     { // [ENCFIX-C #25] every output vs every input and vs each other, before anything is opened or replaced
