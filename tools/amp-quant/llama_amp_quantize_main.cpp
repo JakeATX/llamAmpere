@@ -4,6 +4,7 @@
 #include "amp_default_calib.h"
 #include "amp_fold.h"
 #include "amp_kl_polish.h"
+#include "amp_encode_provenance.h"
 #include "amp_m5_alloc.h"
 #include "amp_m5_tiers.h"
 #include "amp_mckp_alloc.h"
@@ -164,6 +165,9 @@ static void print_usage(const char * prog) {
            "  --polish-freeze-output-norm Opt-in: freeze final output_norm.weight during polishing\n"
            "  --polish-guard-kl          Opt-in: require validation full-vocab KL <= baseline in early-stop/revert guard\n"
            "\nEncoder & safety options:\n"
+           "  --draft-encode             Mark the output a DRAFT (required for --quality fast, --no-yaqa, no YAQA, no KL polish or no --cal; draft files are never release-eligible)\n"
+           "  --allow-cross-precision-cal Accept a .ampcal built from a lower-precision copy (e.g. Q8_0) of the SAME model for exact BF16/F16/F32 weights; you vouch it is the same model (the cal has no content hash of the exact weights)\n"
+           "  --check-release <file.gguf> Verify a finished GGUF records quality standard/ultra + YAQA on + KL polish applied + not draft; exit 0 only then\n"
            "  --quality <fast|standard|ultra> fast: 1-pass; standard: 2-pass+MM+auto-blk8 (default); ultra: always blk8 LDLQ\n"
            "  --psp / --no-psp           Enable/disable full-tile Per-Survivor Processing (PSP) intra-tile feedback in AITk Viterbi (default: ON)\n"
            "  --no-fold                  Disable on-the-fly algebraic norm/SwiGLU folding\n"
@@ -1210,6 +1214,10 @@ int main(int argc, char ** argv) {
     int32_t     smoke_toks    = 64;
     int32_t     smoke_gen     = 0;
     bool        dry_run       = false;
+    bool        draft_encode  = false;
+    bool        allow_cross_prec_cal = false;
+    bool        no_yaqa_flag  = false;
+    std::string check_release_path;
     int32_t     ngl           = -1;
     int32_t     n_threads     = 0;
     bool        cpu_only      = false;
@@ -1379,7 +1387,10 @@ int main(int argc, char ** argv) {
         else if (a == "--allow-low-confidence-ranking")             allow_low_conf_rank = true;
         else if (a == "--expert-id-map" && i + 1 < argc)            expert_id_map_path = argv[++i];
         else if (a == "--yaqa")                                     enable_yaqa   = true;
-        else if (a == "--no-yaqa")                                  { enable_yaqa = false; yaqa_path.clear(); }
+        else if (a == "--no-yaqa")                                  { enable_yaqa = false; no_yaqa_flag = true; yaqa_path.clear(); }
+        else if (a == "--draft-encode")                             draft_encode  = true;
+        else if (a == "--allow-cross-precision-cal")                allow_cross_prec_cal = true;
+        else if (a == "--check-release" && i + 1 < argc)            check_release_path = argv[++i];
         else if (a == "--yaqa-file" && i + 1 < argc)                { yaqa_path = argv[++i]; enable_yaqa = true; }
         else if (a == "--yaqa-level" && i + 1 < argc) {
             const std::string lv = argv[++i];
@@ -1494,6 +1505,17 @@ int main(int argc, char ** argv) {
         }
     }
 
+    if (!check_release_path.empty()) {
+        std::string why;
+        if (amp::amp_check_release_file(check_release_path, &why)) {
+            printf("[llama-amp-quantize] RELEASE-OK: '%s' records a full-quality encode (quality standard/ultra, YAQA on, KL polish applied, not draft)\n",
+                   check_release_path.c_str());
+            return 0;
+        }
+        fprintf(stderr, "RELEASE-REFUSED: '%s' is not a full-quality encode: %s\n", check_release_path.c_str(), why.c_str());
+        return 6;
+    }
+
     if (cal_tier == "moe4m" || cal_tier == "flagship") {
         if (!has_cal_tokens)  cal_tokens  = 4194304;
         if (!has_yaqa_tokens) yaqa_tokens = 1048576;
@@ -1585,6 +1607,7 @@ int main(int argc, char ** argv) {
         enable_kl_pol = tcfg.enable_kl_polish;
         preserve_fp4  = tcfg.preserve_fp4;
         quality_str   = tcfg.quality;
+        if (quality_str == "fast" || !enable_yaqa || !enable_kl_pol) draft_encode = true; // the wizard chose a reduced path: say so in the file
         ngl           = tcfg.ngl;
         cpu_only      = tcfg.cpu_only;
     }
@@ -1816,6 +1839,22 @@ int main(int argc, char ** argv) {
         fprintf(stderr, "ERROR: --quality must be 'fast', 'standard', or 'ultra' (got '%s')\n", quality_str.c_str());
         return 2;
     }
+    // Production encodes run the full-quality path or fail: never a silent fast / no-YAQA / no-polish / no-cal fallback.
+    // A file that needs any of those is a draft and must say so with --draft-encode (recorded in its metadata).
+    if (!draft_encode && !dry_run && polish_only_in.empty() && shard_worker_m == 0 && !out_path.empty()) {
+        std::string miss;
+        if (quality_str == "fast")           miss += " --quality fast;";
+        if (no_yaqa_flag)                    miss += " --no-yaqa;";
+        if (!enable_yaqa && !no_yaqa_flag)   miss += " YAQA not enabled (pass --yaqa);";
+        if (!enable_kl_pol)                  miss += " KL polish not enabled (pass --kl-polish);";
+        if (no_cal)                          miss += " --no-cal;";
+        if (!miss.empty()) {
+            fprintf(stderr, "ERROR: this is not a full-quality production encode:%s\n"
+                            "       Run with --yaqa --kl-polish --quality standard|ultra and a calibration, or pass --draft-encode to produce a draft file\n"
+                            "       (a draft is marked in the GGUF and can never pass --check-release).\n", miss.c_str());
+            return 2;
+        }
+    }
     if (embd_fmt != "q8_0" && embd_fmt != "q6_k" && embd_fmt != "keep") {
         fprintf(stderr, "ERROR: --embd-fmt must be 'q8_0', 'q6_k', or 'keep' (got '%s')\n", embd_fmt.c_str());
         return 2;
@@ -1899,6 +1938,15 @@ int main(int argc, char ** argv) {
                 }
                 fprintf(stderr, "WARNING: --allow-unverified: %s; publishing the polished output UNVERIFIED\n", serr.c_str());
             }
+        }
+        const int pu = amp::amp_provenance_update_polish(tmp_pol_p.string(), ksum.applied ? amp::AMP_POLISH_STATE_APPLIED : amp::AMP_POLISH_STATE_REVERTED, draft_encode);
+        if (pu < 0) {
+            fs::remove(tmp_pol_p, ec);
+            fprintf(stderr, "ERROR: --polish-only: the input has encode provenance keys that are malformed or could not be updated; not publishing a file with stale release metadata\n");
+            return 4;
+        }
+        if (pu == 0) {
+            fprintf(stderr, "WARNING: --polish-only input has no encode provenance keys; the polished file is not release-eligible\n");
         }
         std::string rerr;
         if (!amp::atomic_replace_file(tmp_pol_p, fs::path(out_path), &rerr)) {
@@ -2184,10 +2232,17 @@ int main(int argc, char ** argv) {
             }
             if (!allow_partial_cal &&
                 (cal_reader.meta().model_sha256 != model_sha || cal_reader.meta().model_file_size != model_file_size)) {
-                fprintf(stderr, "ERROR: calibration file '%s' was built for a different GGUF model (fingerprint mismatch)\n",
-                        eff_cal_path.c_str());
-                cleanup_in();
-                return 2;
+                std::string xnote, xerr;
+                if (!allow_cross_prec_cal) {
+                    xerr = "cross-precision reuse needs explicit --allow-cross-precision-cal (the cal carries no content hash of the exact weights)";
+                }
+                if (!allow_cross_prec_cal || !amp::amp_cal_accepts_cross_precision(cal_reader.meta(), model_path, ple_path, &xnote, &xerr)) {
+                    fprintf(stderr, "ERROR: calibration file '%s' was built for a different GGUF model (fingerprint mismatch: %s)\n",
+                            eff_cal_path.c_str(), xerr.c_str());
+                    cleanup_in();
+                    return 2;
+                }
+                printf("[llama-amp-quantize] calibration '%s' accepted across precisions: %s\n", eff_cal_path.c_str(), xnote.c_str());
             }
             if (!allow_partial_cal &&
                 (!ple_path.empty() || cal_reader.version() >= amp::AMPCAL_VERSION_V3) &&
@@ -2210,6 +2265,7 @@ int main(int argc, char ** argv) {
     // 2B. Optional Native C++/CUDA YAQA Kronecker Fisher Factor Collection (--yaqa)
     amp::AmpYaqaReader yaqa_reader;
     bool have_yaqa = false;
+    uint64_t yaqa_tensors_used = 0; // tensors whose encode actually consumed a YAQA factor (also counts resumed shards)
     if (enable_yaqa && have_cal && !dry_run) {
         if (!yaqa_path.empty()) {
             // Explicit --yaqa-file always opens regardless of --no-resume (mirrors --cal).
@@ -2242,6 +2298,7 @@ int main(int argc, char ** argv) {
             yopts.model_path      = model_path;
             yopts.ple_path        = ple_path;
             yopts.cal_path        = final_cal_path;
+            yopts.allow_cross_precision_cal = allow_cross_prec_cal;
             yopts.out_path        = auto_yaqa_p.string();
             yopts.calib_text_path = calib_file;
             yopts.level           = yaqa_level;
@@ -3582,6 +3639,14 @@ int main(int argc, char ** argv) {
         gguf_set_val_u32(gf_out, "general.alignment", (uint32_t) align_out);
     }
     gguf_set_val_u32(gf_out, "general.quantization_version", GGML_QNT_VERSION);
+    {
+        amp::AmpEncodeProvenance prov;
+        prov.quality = quality_str;
+        prov.yaqa    = have_yaqa;
+        prov.polish  = enable_kl_pol ? amp::AMP_POLISH_STATE_PENDING : amp::AMP_POLISH_STATE_OFF;
+        prov.draft   = draft_encode;
+        amp::amp_provenance_write(gf_out, prov);
+    }
     gguf_remove_key(gf_out, "split.no");
     gguf_remove_key(gf_out, "split.count");
     gguf_remove_key(gf_out, "split.tensors.count");
@@ -3800,6 +3865,10 @@ int main(int argc, char ** argv) {
 
     // [P0-I3] Shared expert-slice preparation & encoding routine used by BOTH ordinary and B2 paths.
     // Always indexes calibration Hessians, folds, YAQA [M] row_w, and adaptive rare-expert damping by original expert index `e`.
+    uint64_t yaqa_slices_applied = 0; // slices whose SUCCESSFUL encode rung actually used a YAQA row plan / row weights / B factor
+    auto yaqa_marker_touch = [](const fs::path & shard) { std::ofstream(shard.string() + ".yaqa", std::ios::trunc).put('1'); };
+    auto yaqa_marker_clear = [](const fs::path & shard) { std::error_code ec; fs::remove(shard.string() + ".yaqa", ec); };
+    auto yaqa_marker_has   = [](const fs::path & shard) { std::error_code ec; return fs::exists(shard.string() + ".yaqa", ec); };
     auto prepare_and_encode_slice = [&](
             const amp::AmpAllocTensorInfo & sinfo,
             const ggml_tensor * st,
@@ -3868,11 +3937,13 @@ int main(int argc, char ** argv) {
             }
         }
 
+        bool yaqa_b_used = false;
         if (have_yf && !yf.B_triu_f32.empty() && !amp::amp_is_unaligned_moe_name(sinfo.name) &&
             ((E_total == 1 && (!yaqa_keep_cal_b || H_full.empty())) ||
              (E_total > 1 && H_full.empty() && h_diag.empty()))) {
             std::vector<double> B_full;
             if (amp::AmpCalReader::unpack_triu_to_f64(yf.B_triu_f32.data(), K_dim, B_full)) {
+                yaqa_b_used = true;
                 H_full = std::move(B_full);
                 h_diag.resize((size_t) K_dim);
                 for (int64_t c = 0; c < K_dim; ++c) h_diag[(size_t) c] = std::max(0.0, H_full[(size_t) c * (size_t) K_dim + (size_t) c]);
@@ -4006,6 +4077,7 @@ int main(int argc, char ** argv) {
         }
 
         bool slice_ok = false;
+        bool rung_yaqa = false;
         size_t used_rung = 0;
         ai4_v3_verify_stats vstat;
         for (size_t di = 0; di < damp_ladder.size(); ++di) {
@@ -4058,6 +4130,7 @@ int main(int argc, char ** argv) {
             o.min_cos   = floor_cos;
             o.row_w     = (damp_ladder[di].use_rw && !yaqa_row_w.empty()) ? yaqa_row_w.data() : nullptr;
             o.row_w_len = o.row_w ? M_dim : 0;
+            rung_yaqa = (cur_row_ptr != nullptr) || (o.row_w != nullptr) || yaqa_b_used;
 
             bool enc_ok = false;
 #ifdef GGML_USE_CUDA
@@ -4092,6 +4165,7 @@ int main(int argc, char ** argv) {
             }
         }
 
+        if (slice_ok && rung_yaqa) ++yaqa_slices_applied;
         if (!slice_ok) {
             err_out = "encode/verification failed on '" + sinfo.name + "' slice " + std::to_string(e) +
                       " (min_cos=" + std::to_string(vstat.min_cos) + ", NaNs=" + std::to_string(vstat.nan_count) + ")";
@@ -4266,6 +4340,7 @@ int main(int argc, char ** argv) {
                     return fail_write("B2 resumed GGUF write/offset mismatch on " + info.name);
                 }
                 ++n_resumed;
+                if (b2_use_yaqa && yaqa_marker_has(b2_shard_p)) ++yaqa_tensors_used; // resumed: counted only with evidence from the run that encoded it
                 if (m5_shard) {
                     ++m5_tensors_resumed;
                     m5_rows_written += (uint64_t) std::count(m5_rows_txt.begin(), m5_rows_txt.end(), '\n');
@@ -4311,6 +4386,8 @@ int main(int argc, char ** argv) {
             }
 
             double b2_sum_sqnr = 0.0, b2_min_cos = 1.0;
+            const uint64_t y0_b2 = yaqa_slices_applied;
+            yaqa_marker_clear(b2_shard_p);
             uint64_t b2_esc = 0, b2_rare = 0;
             size_t b2_max_rung = 0;
             const size_t slice_in_bytes = (size_t) M * ggml_row_size(t->type, K);
@@ -4390,6 +4467,10 @@ int main(int argc, char ** argv) {
                 if (shard_worker_m > 0) return fail_write("shard worker could not save its shard for '" + info.name + "' (disk full?): a worker that cannot save has not done its work"); // [ENCFIX-C #36]
                 fprintf(stderr, "WARNING: failed saving B2 resume shard for '%s'\n", info.name.c_str());
             }
+            if (yaqa_slices_applied > y0_b2) {
+                ++yaqa_tensors_used;
+                if (!m5_src_only) yaqa_marker_touch(b2_shard_p);
+            }
             if (bm.m5) {
                 ++m5_tensors_fresh;
                 m5_rows_written += (uint64_t) std::count(m5_rows_txt.begin(), m5_rows_txt.end(), '\n');
@@ -4443,6 +4524,7 @@ int main(int argc, char ** argv) {
                 out_cursor += encoded_all.size() + pad;
             }
             ++n_resumed;
+            if (use_yaqa_tensor && yaqa_marker_has(shard_p)) ++yaqa_tensors_used;
             if (verbose) {
                 printf("  [RESUME] %-42s [%5lld x %5lld x %3lld] -> %s\n",
                        info.name.c_str(), (long long) K, (long long) M, (long long) E, ggml_type_name(dst_type));
@@ -4470,6 +4552,8 @@ int main(int argc, char ** argv) {
         encoded_all.resize(expected_out_bytes);
 
         double sum_sqnr = 0.0;
+        const uint64_t y0_std = yaqa_slices_applied;
+        yaqa_marker_clear(shard_p);
         double min_cos_all = 1.0;
         uint64_t tensor_escalated = 0;
         uint64_t tensor_rare_adapted = 0;
@@ -4542,6 +4626,11 @@ int main(int argc, char ** argv) {
         if (!save_shard_atomic(shard_p, dst_type, K, M, E, shard_cfg_bound, encoded_all)) {
             if (shard_worker_m > 0) return fail_write("shard worker could not save its shard for '" + info.name + "' (disk full?): a worker that cannot save has not done its work"); // [ENCFIX-C #36]
             fprintf(stderr, "WARNING: failed saving resume shard for '%s'\n", info.name.c_str());
+        }
+
+        if (yaqa_slices_applied > y0_std) {
+            ++yaqa_tensors_used;
+            yaqa_marker_touch(shard_p);
         }
 
         if (shard_worker_m == 0) {
@@ -4636,6 +4725,14 @@ int main(int argc, char ** argv) {
     }
 
     // 7B. Optional Post-Encode Whole-Model Polishing (0 extra bytes, strict val guard!)
+    // YAQA counts as used only if at least one tensor consumed a factor (opening a factor file is not enough).
+    amp::AmpEncodeProvenance final_prov;
+    final_prov.quality = quality_str;
+    final_prov.yaqa    = have_yaqa && yaqa_tensors_used > 0;
+    final_prov.draft   = draft_encode;
+    final_prov.polish  = amp::AMP_POLISH_STATE_OFF;
+    printf("[llama-amp-quantize] YAQA factors consumed by %llu tensor(s)%s\n", (unsigned long long) yaqa_tensors_used,
+           (have_yaqa && yaqa_tensors_used == 0) ? " - YAQA recorded as NOT applied (file not release-eligible)" : "");
     if (enable_kl_pol) {
         amp::AmpKlPolishOptions kopts;
         kopts.teacher_model_path = model_path;
@@ -4675,16 +4772,35 @@ int main(int argc, char ** argv) {
         kopts.verbose            = verbose;
         kopts.progress_cb        = progress_cb;
         const amp::AmpKlPolishSummary ksum = amp::amp_run_kl_polish(kopts);
+        amp::AmpEncodeProvenance & prov = final_prov;
+        prov.polish  = !ksum.ok ? amp::AMP_POLISH_STATE_FAILED : (ksum.applied ? amp::AMP_POLISH_STATE_APPLIED : amp::AMP_POLISH_STATE_REVERTED);
         if (!ksum.ok) {
-            if (amp::amp_step_verdict(true, false, allow_unpolished) == amp::AMP_STEP_FAIL) {
+            if (!draft_encode && amp::amp_step_verdict(true, false, allow_unpolished) == amp::AMP_STEP_FAIL) {   // [ENC-INT] ENCQUAL: --draft-encode is the other explicit opt-out; the output is then marked draft + polish FAILED
                 std::error_code ec_p;
                 fs::remove(tmp_out_path, ec_p);
-                fprintf(stderr, "ERROR: requested post-encode KL polish failed (%s); no GGUF published (work dir and shards kept for resume). Pass --allow-unpolished to publish the unpolished output instead\n",
+                fprintf(stderr, "ERROR: requested post-encode KL polish failed (%s); no GGUF published (work dir and shards kept for resume). Pass --allow-unpolished (or --draft-encode for a draft) to publish the unpolished output instead\n",
                         ksum.error_msg.c_str());
                 return 3;
             }
             fprintf(stderr, "WARNING: --allow-unpolished: post-encode KL polish FAILED (%s); publishing the UNPOLISHED quantized output\n",
                     ksum.error_msg.c_str());
+        } else if (!ksum.applied && !draft_encode) {
+            fprintf(stderr, "WARNING: KL polish ran but the validation guard rejected it; output keeps unpolished bytes and is NOT release-eligible (polish state 4)\n");
+        }
+        std::string perr;
+        if (!amp::amp_provenance_finalize(tmp_out_path, prov, &perr)) {
+            std::error_code ec;
+            fs::remove(tmp_out_path, ec);
+            fprintf(stderr, "ERROR: cannot record polish result in the output metadata (%s); deleted temporary output\n", perr.c_str());
+            return 4;
+        }
+    } else {
+        std::string perr;
+        if (!amp::amp_provenance_finalize(tmp_out_path, final_prov, &perr)) {
+            std::error_code ec;
+            fs::remove(tmp_out_path, ec);
+            fprintf(stderr, "ERROR: cannot record encode provenance in the output metadata (%s); deleted temporary output\n", perr.c_str());
+            return 4;
         }
     }
 

@@ -276,6 +276,7 @@ struct AmpYaqaOptions {
     double        vram_budget_gib = 0.0;
     int32_t       n_threads       = 0;
     bool          cpu_only        = false;
+    bool          allow_cross_precision_cal = false; // --allow-cross-precision-cal: accept a lower-precision .ampcal of the same model
     bool          keep_cal_b      = true;  // Keep .ampcal B fixed -> exact 1-pass closed-form A* (A-only .ampyaqa)
     bool          enable_gdn_grad = true;  // Exact GDN + SSM_CONV reverse-mode backward (false = legacy drop)
     bool          strict_tape     = true;  // Fail cleanly on dropped non-zero grads or missing active-layer coverage

@@ -9009,6 +9009,10 @@ struct ggml_tensor * ggml_top_k_rows_packed_counts(
     return ggml_view_3d(ctx, packed, n_grp1, top_k->ne[2], top_k->ne[3], s1, s2, off);
 }
 
+bool ggml_qsa_pool_update_types_ok(enum ggml_type raw, enum ggml_type pooled) {
+    return (raw == GGML_TYPE_F16 || raw == GGML_TYPE_Q8_0) && (pooled == GGML_TYPE_F16 || pooled == GGML_TYPE_Q8_0);
+}
+
 struct ggml_tensor * ggml_qsa_pool_update(
         struct ggml_context * ctx,
         struct ggml_tensor  * pooled,

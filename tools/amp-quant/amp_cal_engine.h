@@ -32,6 +32,18 @@ bool amp_inspect_model_sources(
         std::string * err = nullptr,
         bool skip_ple_if_present_in_base = false);
 
+// A .ampcal built from one precision of a model (e.g. Q8_0) is valid for encoding another precision of the same model
+// (e.g. exact BF16 weights): the file fingerprint differs by construction. Accepts only when the architecture and layer
+// count match, every tensor in the cal topology exists in the target with identical shape, and wherever the tensor type
+// differs the TARGET is exact (F32/F16/BF16). Anything else (different shapes, missing tensors, target quantized while the
+// cal type differs) is a real mismatch and is rejected with a reason in *err. *note describes the accepted precision change.
+bool amp_cal_accepts_cross_precision(
+        const AmpCalMetadata & meta,
+        const std::string & model_path,
+        const std::string & ple_path,
+        std::string * note,
+        std::string * err);
+
 llama_model * amp_load_model_with_sources(
         const AmpModelSource & src,
         const llama_model_params & mparams);

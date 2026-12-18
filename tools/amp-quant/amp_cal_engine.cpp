@@ -1787,6 +1787,93 @@ bool amp_inspect_model_sources(
     return true;
 }
 
+bool amp_cal_accepts_cross_precision(
+        const AmpCalMetadata & meta,
+        const std::string & model_path,
+        const std::string & ple_path,
+        std::string * note,
+        std::string * err) {
+    auto fail = [&](const std::string & m) { if (err) *err = m; return false; };
+    if (meta.topology.tensors.empty()) return fail("cal has no tensor topology to compare");
+    AmpModelSource src;
+    std::string serr;
+    if (!amp_inspect_model_sources(model_path, ple_path, src, &serr, false)) return fail("cannot inspect model: " + serr);
+    struct Shape { int64_t ne[4]; ggml_type type; };
+    std::unordered_map<std::string, Shape> have;
+    std::string arch;
+    int64_t block_count = -1;
+    int64_t nextn = 0;
+    for (const auto & lp : src.split_paths) {
+        struct ggml_context * mctx = nullptr;
+        struct gguf_init_params gp = { true, &mctx };
+        struct gguf_context * g = gguf_init_from_file(lp.c_str(), gp);
+        if (!g) return fail("cannot read GGUF " + lp);
+        const int64_t aid = gguf_find_key(g, "general.architecture");
+        if (aid >= 0 && arch.empty()) {
+            arch = gguf_get_val_str(g, aid);
+            const int64_t bid = gguf_find_key(g, (arch + ".block_count").c_str());
+            if (bid >= 0) block_count = (int64_t) gguf_get_val_u32(g, bid);
+            const int64_t nid = gguf_find_key(g, (arch + ".nextn_predict_layers").c_str());
+            if (nid >= 0) nextn = (int64_t) gguf_get_val_u32(g, nid);
+        }
+        for (struct ggml_tensor * t = ggml_get_first_tensor(mctx); t; t = ggml_get_next_tensor(mctx, t)) {
+            Shape sh;
+            for (int d = 0; d < 4; ++d) sh.ne[d] = t->ne[d];
+            sh.type = t->type;
+            have[ggml_get_name(t)] = sh;
+        }
+        gguf_free(g);
+        ggml_free(mctx);
+    }
+    // Identity metadata must be present on both sides: a missing field must not skip the comparison.
+    if (meta.arch.empty() || meta.arch == "unknown" || arch.empty()) return fail("architecture missing in the cal or the model; cannot verify the same model");
+    if (meta.arch != arch) return fail("architecture differs (cal '" + meta.arch + "', model '" + arch + "')");
+    if (meta.n_layers == 0 || block_count < 0) return fail("layer count missing in the cal or the model; cannot verify the same model");
+    // the cal records llama_model_n_layer() = block_count - nextn_predict_layers (MTP blocks are not trunk layers)
+    const int64_t trunk_layers = block_count - nextn;
+    if ((int64_t) meta.n_layers != trunk_layers) {
+        return fail("layer count differs (cal " + std::to_string(meta.n_layers) + ", model trunk " + std::to_string(trunk_layers) +
+                    " = block_count " + std::to_string(block_count) + " - nextn " + std::to_string(nextn) + ")");
+    }
+    auto exact = [](ggml_type t) { return t == GGML_TYPE_F32 || t == GGML_TYPE_F16 || t == GGML_TYPE_BF16; };
+    // precision rank: quantized 1 < 16-bit 2 < F32 3. Only a strictly lower-precision cal against an exact target is a documented change.
+    auto rank = [&](ggml_type t) { return t == GGML_TYPE_F32 ? 3 : (t == GGML_TYPE_F16 || t == GGML_TYPE_BF16) ? 2 : 1; };
+    size_t n_diff = 0;
+    std::string from_ty, to_ty;
+    for (const auto & tr : meta.topology.tensors) {
+        auto it = have.find(tr.name);
+        if (it == have.end()) return fail("cal tensor '" + tr.name + "' is not in the model");
+        for (int d = 0; d < 4; ++d) {
+            if (tr.ne[d] != it->second.ne[d]) return fail("tensor '" + tr.name + "' shape differs from the cal");
+        }
+        if ((int32_t) it->second.type != tr.ggml_type) {
+            if (!exact(it->second.type)) {
+                return fail("tensor '" + tr.name + "' type differs and the model tensor is not exact (BF16/F16/F32); only a lossless-source model may differ in precision");
+            }
+            // the serialized type is untrusted: only a real float or quantized type may be a calibration source
+            if (tr.ggml_type < 0 || tr.ggml_type >= (int32_t) GGML_TYPE_COUNT ||
+                !(exact((ggml_type) tr.ggml_type) || ggml_is_quantized((ggml_type) tr.ggml_type))) {
+                return fail("cal tensor '" + tr.name + "' has an invalid or non-weight type id " + std::to_string((long long) tr.ggml_type));
+            }
+            if (rank((ggml_type) tr.ggml_type) >= rank(it->second.type)) {
+                return fail("tensor '" + tr.name + "' cal type is not lower precision than the model tensor (" +
+                            ggml_type_name((ggml_type) tr.ggml_type) + " vs " + ggml_type_name(it->second.type) + ")");
+            }
+            if (n_diff == 0) {
+                from_ty = ggml_type_name((ggml_type) tr.ggml_type);
+                to_ty   = ggml_type_name(it->second.type);
+            }
+            ++n_diff;
+        }
+    }
+    if (n_diff == 0) return fail("fingerprint differs but every tensor type and shape matches: file contents differ (a different model or fine-tune); recalibrate");
+    if (note) {
+        *note = std::to_string(n_diff) + " of " + std::to_string(meta.topology.tensors.size()) + " tensors calibrated at lower precision (e.g. " +
+                from_ty + ") than the exact encode source (e.g. " + to_ty + "); shapes, names, arch and layer count identical";
+    }
+    return true;
+}
+
 llama_model * amp_load_model_with_sources(
         const AmpModelSource & src,
         const llama_model_params & mparams) {

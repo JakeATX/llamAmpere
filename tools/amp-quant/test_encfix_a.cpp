@@ -467,7 +467,7 @@ static void test_m5_missing_expert_hessian_cli(const std::string & self_exe) {
         amp::AmpCalWriter w; std::string cerr;
         CHECK(w.open(cal.string(), meta, &cerr) && w.write_hess_group(g, &cerr) && w.finalize(meta, &cerr), "write .ampcal without expert groups");
     }
-    const std::string cmd = "\"" + q_exe.string() + "\" --cal \"" + cal.string() + "\" --no-fold --quality fast --smoke-tokens 0 --bpw 4 --keep-structural-full --cpu-only -t 4 -m \"" +
+    const std::string cmd = "\"" + q_exe.string() + "\" --cal \"" + cal.string() + "\" --no-fold --quality fast --draft-encode --smoke-tokens 0 --bpw 4 --keep-structural-full --cpu-only -t 4 -m \"" +
                             src.string() + "\" --m5-plan \"" + plan.string() + "\" --allow-unbound-m5-plan";   // [ENC-INT] hand-made plan: not bound to this calibration (ENCFIX-B plan binding)
     const fs::path l1 = work / "l1.log", l2 = work / "l2.log";
     const int rc1 = run_shell(cmd + " -o \"" + (work / "o1.gguf").string() + "\" > \"" + l1.string() + "\" 2>&1");
@@ -481,7 +481,7 @@ static void test_m5_missing_expert_hessian_cli(const std::string & self_exe) {
     {   // R2-3: an explicit ordinary --plan-file that names aif25_v3 for experts is also a request for weighted encoding
         const fs::path pf = work / "ordinary.plan", l3 = work / "l3.log";
         { std::ofstream o(pf); o << "blk.0.ffn_up_exps.weight aif25_v3\nblk.0.ffn_down_exps.weight aif25_v3\n"; }
-        const std::string cmd2 = "\"" + q_exe.string() + "\" --cal \"" + cal.string() + "\" --no-fold --quality fast --smoke-tokens 0 --bpw 4 --keep-structural-full --cpu-only -t 4 -m \"" +
+        const std::string cmd2 = "\"" + q_exe.string() + "\" --cal \"" + cal.string() + "\" --no-fold --quality fast --draft-encode --smoke-tokens 0 --bpw 4 --keep-structural-full --cpu-only -t 4 -m \"" +
                                  src.string() + "\" --plan-file \"" + pf.string() + "\" --force-plan -o \"" + (work / "o3.gguf").string() + "\" > \"" + l3.string() + "\" 2>&1";
         CHECK(run_shell(cmd2) != 0 && read_all(l3).find("missing Hessian") != std::string::npos, "an explicit ordinary plan naming aif25_v3 for an expert without a calibration group is refused, not encoded unweighted");
     }
