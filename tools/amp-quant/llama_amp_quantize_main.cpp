@@ -83,6 +83,7 @@ static void print_usage(const char * prog) {
            "  --dump-plan <path>         Write resolved <tensor_name> <ggml_type> plan to file (works with --dry-run)\n"
            "  --plan-file <path>         Override target tensor types from <tensor_name> <ggml_type> plan file\n"
            "  --force-plan               Allow --plan-file overrides to bypass protected-tensor, min-bpw floor, and budget checks\n"
+           "  --cal-all-outputs          Automatic calibration requests an output row for every token (needed when a final FFN is cropped to output rows; automatic for qwen4exp)\n"
            "  --allow-degraded-cal       Automatic calibration may repeat corpus text / skip the deep-context slice / fall short of --self-gen (loud line)\n"
            "  --allow-incomplete-routed-cal  Automatic calibration may write a .ampcal with routed layers lacking groups / route mass / gate mass (loud line)\n"
            "  --allow-low-confidence-ranking  B2 split: accept thin ranking evidence (equal-score experts across the hot/cold cutoff, routed events != tokens x top-k) with a loud warning\n"
@@ -1116,6 +1117,7 @@ int main(int argc, char ** argv) {
     bool        allow_partial_cal = false;
     bool        allow_incomplete_routed_cal = false;
     bool        allow_degraded_cal = false;
+    bool        cal_all_outputs = false;
     int64_t     cal_tokens    = 1048576;
     bool        has_cal_tokens = false;
     bool        has_cal_tier   = false;
@@ -1266,6 +1268,7 @@ int main(int argc, char ** argv) {
         else if (a == "--allow-partial-cal")                        allow_partial_cal = true;
         else if (a == "--allow-incomplete-routed-cal")              allow_incomplete_routed_cal = true;
         else if (a == "--allow-degraded-cal")                       allow_degraded_cal = true;
+        else if (a == "--cal-all-outputs")                          cal_all_outputs = true;
         else if (a == "--cal" && i + 1 < argc)                      cal_path      = argv[++i];
         else if ((a == "-f" || a == "--calib-file") && i + 1 < argc) calib_file   = argv[++i];
         else if (a == "--probe-file" && i + 1 < argc)               probe_file    = argv[++i];
@@ -1977,6 +1980,7 @@ int main(int argc, char ** argv) {
             copts.verbose                 = verbose;
             copts.allow_incomplete_routed_cal = allow_incomplete_routed_cal;
             copts.allow_degraded_cal      = allow_degraded_cal;
+            copts.cal_all_outputs         = cal_all_outputs;
             copts.progress_cb             = progress_cb;
 
             const std::string want_cfg_hex = amp::amp_compute_cal_cache_hex(model_sha, copts);

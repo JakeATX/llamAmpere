@@ -2843,6 +2843,24 @@ AmpCalSummary amp_run_calibration(const AmpCalOptions & opts) {
                 total_toks      += (uint64_t) step_n;
                 ++chunks_done;
 
+                if (chunks_done == 1 && !opts.allow_incomplete_routed_cal) {
+                    // Fail after the FIRST chunk, not after hours: every routed layer must already show tokens x top-k events and a consistent gate
+                    // capture. A layer whose final FFN is cropped to the output rows shows a fraction of that (fix: --cal-all-outputs).
+                    AmpCalMetadata m1 = meta;
+                    m1.n_tokens_cal = total_toks;
+                    std::string e1; size_t n_mtp1 = 0;
+                    const auto st1 = routed_stats(cb_ctx.groups, m1, /*structural_only=*/false, &cb_ctx.gate_layers);
+                    if (!amp_check_routed_coverage(routed_expected, st1, opts.cal_layer_min, opts.cal_layer_max, true, &e1, &n_mtp1)) {
+                        sum.error_msg = "routed-expert coverage is already wrong after the first calibration chunk (" + std::to_string((unsigned long long) total_toks) +
+                                        " tokens); not spending the full run on it. If the failing layers saw only part of the tokens, rerun with --cal-all-outputs. "
+                                        "--allow-incomplete-routed-cal overrides:\n" + e1;
+                        llama_free(lctx_cal);
+                        llama_model_free(model);
+                        return false;
+                    }
+                    printf("[llama-amp-cal] first-chunk check OK: every routed layer saw tokens x top-k routed events and the gate capture agrees\n");
+                }
+
                 if (opts.progress_cb) {
                     const double frac = std::min(1.0, (double) total_toks / (double) std::max<int64_t>(1, opts.n_tokens));
                     opts.progress_cb("calibrate", frac, std::to_string(total_toks) + "/" + std::to_string(opts.n_tokens) + " tok (ub=" + std::to_string(eff_ub) + ")");
