@@ -81,9 +81,9 @@ A green run means the cases that ran passed, not that your change was exercised.
 
 ### Git workflow
 
-- Remotes: `origin` = TheTom/llama-cpp-turboquant (this repo); the fork remote tracks the upstream TurboQuant fork (same repo, two names); add `upstream` = ggml-org/llama.cpp when syncing
-- Main branches: `feature/turboquant-kv-cache` tracks the upstream TurboQuant fork
-- Upstream master is always fully contained in the tree (verified by rebase parity audits; git log is the record of the last sync point)
+- Remotes: `origin` = JakeATX/llamAmpere (this repo); add `upstream` = ggml-org/llama.cpp when syncing. The TurboQuant base (TheTom/llama-cpp-turboquant) is included up to the commit named in CREDITS.md
+- Main branch: `main`. Releases reach `main` through a release PR from a `release/v*` or `ci/rc-*` branch (for example #197 for v0.9, #213 for v0.9.0.2)
+- ggml-org syncs are merge commits (for example f2c961bdd, llama.cpp b12274); git log is the record of the last sync point
 
 ### Known pitfalls (each caused a real bug once - check these first on regressions)
 
