@@ -4813,8 +4813,12 @@ AmpYaqaSummary amp_run_yaqa_collection(const AmpYaqaOptions & opts) {
         return sum;
     }
     if (model_sha != cal.meta().model_sha256 || model_sz != cal.meta().model_file_size) {
-        sum.error_msg = "YAQA .ampcal fingerprint mismatch with input model";
-        return sum;
+        std::string xnote, xerr;
+        if (!amp_cal_accepts_cross_precision(cal.meta(), opts.model_path, opts.ple_path, &xnote, &xerr)) {
+            sum.error_msg = "YAQA .ampcal fingerprint mismatch with input model (" + xerr + ")";
+            return sum;
+        }
+        std::fprintf(stderr, "[yaqa] .ampcal accepted across precisions: %s\n", xnote.c_str());
     }
     if ((!opts.ple_path.empty() || cal.version() >= AMPCAL_VERSION) &&
         (ple_sha != cal.meta().ple_sha256 || ple_sz != cal.meta().ple_file_size)) {

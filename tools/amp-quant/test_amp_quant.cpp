@@ -3,6 +3,7 @@
 #include "amp_cal_engine.h"
 #include "amp_cal_format.h"
 #include "amp_default_calib.h"
+#include "amp_encode_provenance.h"
 #include "amp_fold.h"
 #include "amp_graph_inspect.h"
 #include "amp_kl_polish.h"
@@ -1635,7 +1636,7 @@ static void test_quantize_e2e_cli(const std::string & self_exe, bool cpu_only) {
     // Run 1: full encode + keep checkpoint shards
     const std::string base_cmd = "\"" + q_exe.string() + "\" -m \"" + src_gguf.string() + "\" -o \"" + out_gguf.string() +
                                  "\" --work-dir \"" + user_work.string() +
-                                 "\" --bpw 4.0 --no-cal --allow-unweighted --quality fast --smoke-tokens 0" +
+                                 "\" --bpw 4.0 --no-cal --allow-unweighted --quality fast --draft-encode --smoke-tokens 0" +
                                  (cpu_only ? " --cpu-only -t 16" : "");
     const int rc1 = run_shell(base_cmd + " --keep-work > \"" + log1.string() + "\" 2>&1");
     AMP_CHECK(rc1 == 0, "llama-amp-quantize Run 1 exited 0");
@@ -1684,7 +1685,7 @@ static void test_quantize_e2e_cli(const std::string & self_exe, bool cpu_only) {
     {
         const fs::path ref_out = tmp_dir / "ref_out.gguf", par_out = tmp_dir / "par_out.gguf";
         const fs::path w_ref = tmp_dir / "w_ref", w_par = tmp_dir / "w_par";
-        const std::string common = " --bpw 4.0 --no-cal --allow-unweighted --quality fast --smoke-tokens 0" + std::string(cpu_only ? " --cpu-only -t 16" : "");
+        const std::string common = " --bpw 4.0 --no-cal --allow-unweighted --quality fast --draft-encode --smoke-tokens 0" + std::string(cpu_only ? " --cpu-only -t 16" : "");
         const std::string qb = "\"" + q_exe.string() + "\" -m \"" + src_gguf.string() + "\"";
         const int rr = run_shell(qb + " -o \"" + ref_out.string() + "\" --work-dir \"" + w_ref.string() + "\"" + common + " > \"" + (tmp_dir / "ref.log").string() + "\" 2>&1");
         const fs::path w_a = tmp_dir / "w_a", w_b = tmp_dir / "w_b";
@@ -2004,7 +2005,7 @@ static void test_mixed_nvfp4_q8_bf16_calibration_and_quant(const std::string & s
         ggml_free(mctx);
 
         const std::string cmd = "\"" + q_exe.string() + "\" -m \"" + src_gguf.string() + "\" -o \"" + out_gguf.string() +
-                                "\" --bpw 3.0 --no-cal --allow-unweighted --quality fast --smoke-tokens 0" +
+                                "\" --bpw 3.0 --no-cal --allow-unweighted --quality fast --draft-encode --smoke-tokens 0" +
                                 (cpu_only ? " --cpu-only -t 8" : "") + " > \"" + (tmp_dir / "mix.log").string() + "\" 2>&1";
         const int rc = std::system(cmd.c_str());
         AMP_CHECK(rc == 0 && fs::exists(out_gguf), "e2e mixed BF16+Q8+NVFP4 quantization succeeded");
@@ -6071,7 +6072,7 @@ static void test_sprint1_p0_p1_p2_remediations(const std::string & self_exe) {
                 const fs::path f_stud = work / "student.gguf";
                 const std::string qcmd = "\"" + q_exe.string() + "\" -m \"" + f_moe_a.string() + "\" -o \"" + f_stud.string() +
                     "\" --bpw 6.5 --always-on-ai8h --plan-file \"" + f_plan_moe.string() +
-                    "\" --force-plan --no-cal --allow-unweighted --quality fast --smoke-tokens 0 -t 16 --cpu-only --no-verify > \"" +
+                    "\" --force-plan --no-cal --allow-unweighted --quality fast --draft-encode --smoke-tokens 0 -t 16 --cpu-only --no-verify > \"" +
                     (work / "qstud.log").string() + "\" 2>&1";
                 AMP_CHECK(std::system(qcmd.c_str()) == 0 && fs::exists(f_stud), "quantized student tiny_moe_a ok");
 
@@ -6236,7 +6237,7 @@ static void test_sprint1_p0_p1_p2_remediations(const std::string & self_exe) {
             if (fs::exists(q_exe)) {
                 const fs::path f_stud_ple = work / "student_ple.gguf";
                 const std::string qcmd = "\"" + q_exe.string() + "\" -m \"" + f_gemma_ple.string() + "\" -o \"" + f_stud_ple.string() +
-                    "\" --bpw 6.5 --always-on-ai8h --no-cal --allow-unweighted --quality fast --smoke-tokens 0 -t 16 --cpu-only --no-verify > \"" +
+                    "\" --bpw 6.5 --always-on-ai8h --no-cal --allow-unweighted --quality fast --draft-encode --smoke-tokens 0 -t 16 --cpu-only --no-verify > \"" +
                     (work / "qstud_ple.log").string() + "\" 2>&1";
                 AMP_CHECK(std::system(qcmd.c_str()) == 0 && fs::exists(f_stud_ple), "quantized student_ple ok");
 
@@ -6637,7 +6638,7 @@ static void test_v10_unified_integration_seams(const std::string & self_exe, boo
         const fs::path b2_log  = work / "b2_run.log";
         const std::string b2_cmd = "\"" + q_exe.string() + "\" -m \"" + moe_src.string() +
                                    "\" --cal \"" + cal_v3.string() + "\" --work-dir \"" + b2_work.string() +
-                                   "\" --bpw 3.5 --quality fast --smoke-tokens 0 --no-fold "
+                                   "\" --bpw 3.5 --quality fast --draft-encode --smoke-tokens 0 --no-fold "
                                    "--moe-bucket-split 0.25 --moe-bucket-hot-type aif35_v3 --moe-bucket-cold-type ait2_u2_512" +
                                    (cpu_only ? " --cpu-only -t 4" : "");
         AMP_CHECK(run_shell(b2_cmd + " --keep-work -o \"" + b2_out.string() + "\" > \"" + b2_log.string() + "\" 2>&1") == 0,
@@ -6936,7 +6937,7 @@ static void test_m5_encode_cli(const std::string & self_exe, bool cpu_only) {
     const f::path plan_mx = work / "mx.m5plan", plan_nv = work / "nv.m5plan";
     AMP_CHECK(write_plan(plan_mx, "mx4") && write_plan(plan_nv, "nv4"), "write test plans");
 
-    const std::string base = "\"" + q_exe.string() + "\" --no-cal --allow-unweighted --no-fold --quality fast --smoke-tokens 0 --bpw 4 --keep-structural-full" +
+    const std::string base = "\"" + q_exe.string() + "\" --no-cal --allow-unweighted --no-fold --quality fast --draft-encode --smoke-tokens 0 --bpw 4 --keep-structural-full" +
                              std::string(cpu_only ? " --cpu-only -t 4" : "");
     // A. native hot tier: bytes of every hot expert equal the source bytes; hot count differs per layer
     const f::path out_a = work / "a.gguf", rep_a = work / "a.tsv", log_a = work / "a.log";
@@ -7209,6 +7210,132 @@ static void test_m5_alloc_switch_off_unchanged() {
     printf("  [PASS] test_m5_alloc_switch_off_unchanged\n");
 }
 
+// ENCQUAL: encode provenance metadata + release check, cross-precision .ampcal acceptance, QSA fused-op type gate.
+static void write_tiny_gguf(const fs::path & path, const std::string & arch, uint32_t n_layer,
+                            const std::vector<std::pair<std::string, std::pair<ggml_type, std::vector<int64_t>>>> & tensors,
+                            const amp::AmpEncodeProvenance * prov) {
+    ggml_init_params ip = { 4u << 20, nullptr, false };
+    ggml_context * ctx = ggml_init(ip);
+    gguf_context * g = gguf_init_empty();
+    gguf_set_val_str(g, "general.architecture", arch.c_str());
+    gguf_set_val_u32(g, (arch + ".block_count").c_str(), n_layer);
+    if (prov) amp::amp_provenance_write(g, *prov);
+    for (const auto & t : tensors) {
+        const auto & ne = t.second.second;
+        ggml_tensor * x = ne.size() == 1 ? ggml_new_tensor_1d(ctx, t.second.first, ne[0]) : ggml_new_tensor_2d(ctx, t.second.first, ne[0], ne[1]);
+        ggml_set_name(x, t.first.c_str());
+        std::memset(x->data, 0, ggml_nbytes(x));
+        gguf_add_tensor(g, x);
+    }
+    AMP_CHECK(gguf_write_to_file(g, path.string().c_str(), false), "write tiny gguf");
+    gguf_free(g);
+    ggml_free(ctx);
+}
+
+static void test_encode_quality_path(const char * self_exe) {
+    const fs::path dir = fs::temp_directory_path() / "test_amp_quant_encqual";
+    std::error_code ec;
+    fs::remove_all(dir, ec);
+    fs::create_directories(dir);
+
+    // 1. provenance: a draft / fast / no-yaqa / pending-polish file is refused, only the full path passes
+    struct Case { const char * name; amp::AmpEncodeProvenance p; bool ok; };
+    amp::AmpEncodeProvenance full; full.quality = "standard"; full.yaqa = true; full.polish = amp::AMP_POLISH_STATE_APPLIED;
+    amp::AmpEncodeProvenance fast = full; fast.quality = "fast";
+    amp::AmpEncodeProvenance noy = full; noy.yaqa = false;
+    amp::AmpEncodeProvenance nop = full; nop.polish = amp::AMP_POLISH_STATE_OFF;
+    amp::AmpEncodeProvenance rev = full; rev.polish = amp::AMP_POLISH_STATE_REVERTED;
+    amp::AmpEncodeProvenance dra = full; dra.draft = true;
+    amp::AmpEncodeProvenance ult = full; ult.quality = "ultra";
+    const Case cases[] = { {"full", full, true}, {"ultra", ult, true}, {"fast", fast, false}, {"no-yaqa", noy, false},
+                           {"no-polish", nop, false}, {"polish-reverted", rev, false}, {"draft", dra, false} };
+    for (const Case & c : cases) {
+        amp::AmpEncodeProvenance pending = c.p; pending.polish = amp::AMP_POLISH_STATE_PENDING;
+        const fs::path f = dir / (std::string("prov_") + c.name + ".gguf");
+        write_tiny_gguf(f, "qwen4exp", 2, { {"blk.0.w", {GGML_TYPE_F32, {8, 4}}} }, &pending);
+        std::string why;
+        AMP_CHECK(!amp::amp_check_release_file(f.string(), &why), (std::string("pending polish never passes: ") + c.name).c_str());
+        AMP_CHECK(amp::amp_provenance_finalize(f.string(), c.p), "finalize patches polish + release flag in place");
+        const bool got = amp::amp_check_release_file(f.string(), &why);
+        AMP_CHECK(got == c.ok, (std::string("release check verdict: ") + c.name + " (" + why + ")").c_str());
+        gguf_init_params gp = { true, nullptr };
+        gguf_context * g = gguf_init_from_file(f.string().c_str(), gp);
+        AMP_CHECK(g != nullptr, "patched file still loads");
+        if (g) gguf_free(g);
+    }
+    {
+        const fs::path f = dir / "prov_missing.gguf";
+        write_tiny_gguf(f, "qwen4exp", 2, { {"blk.0.w", {GGML_TYPE_F32, {8, 4}}} }, nullptr);
+        std::string why;
+        AMP_CHECK(!amp::amp_check_release_file(f.string(), &why), "a file with no provenance keys is never a release file");
+    }
+
+    // 2. cross-precision .ampcal: Q8_0-calibrated cal accepted for the exact BF16 source, real mismatches rejected
+    auto mk_meta = [](ggml_type ty, int64_t k, const std::string & arch, uint32_t nl) {
+        amp::AmpCalMetadata m;
+        m.arch = arch; m.n_layers = nl;
+        amp::AmpTensorRecord a; a.name = "blk.0.attn_q.weight"; a.ne[0] = k; a.ne[1] = 64; a.ggml_type = (int32_t) ty;
+        amp::AmpTensorRecord b; b.name = "blk.1.attn_q.weight"; b.ne[0] = k; b.ne[1] = 64; b.ggml_type = (int32_t) ty;
+        m.topology.tensors = { a, b };
+        return m;
+    };
+    const std::vector<std::pair<std::string, std::pair<ggml_type, std::vector<int64_t>>>> bf16_model = {
+        {"blk.0.attn_q.weight", {GGML_TYPE_BF16, {64, 64}}}, {"blk.1.attn_q.weight", {GGML_TYPE_BF16, {64, 64}}} };
+    const fs::path bf = dir / "bf16.gguf";
+    write_tiny_gguf(bf, "qwen4exp", 2, bf16_model, nullptr);
+    std::string note, err;
+    AMP_CHECK(amp::amp_cal_accepts_cross_precision(mk_meta(GGML_TYPE_Q8_0, 64, "qwen4exp", 2), bf.string(), "", &note, &err),
+              "Q8_0-calibrated cal accepted for exact BF16 source of the same model");
+    AMP_CHECK(note.find("q8_0") != std::string::npos, "accepted note names the precision difference");
+    AMP_CHECK(!amp::amp_cal_accepts_cross_precision(mk_meta(GGML_TYPE_Q8_0, 32, "qwen4exp", 2), bf.string(), "", &note, &err) &&
+              err.find("shape") != std::string::npos, "shape mismatch rejected");
+    AMP_CHECK(!amp::amp_cal_accepts_cross_precision(mk_meta(GGML_TYPE_Q8_0, 64, "other", 2), bf.string(), "", &note, &err) &&
+              err.find("architecture") != std::string::npos, "architecture mismatch rejected");
+    AMP_CHECK(!amp::amp_cal_accepts_cross_precision(mk_meta(GGML_TYPE_Q8_0, 64, "qwen4exp", 3), bf.string(), "", &note, &err) &&
+              err.find("layer count") != std::string::npos, "layer-count mismatch rejected");
+    {
+        amp::AmpCalMetadata m = mk_meta(GGML_TYPE_Q8_0, 64, "qwen4exp", 2);
+        m.topology.tensors[1].name = "blk.9.attn_q.weight";
+        AMP_CHECK(!amp::amp_cal_accepts_cross_precision(m, bf.string(), "", &note, &err) && err.find("not in the model") != std::string::npos,
+                  "missing tensor rejected");
+    }
+    AMP_CHECK(!amp::amp_cal_accepts_cross_precision(mk_meta(GGML_TYPE_BF16, 64, "qwen4exp", 2), bf.string(), "", &note, &err),
+              "identical types but different fingerprint (other contents) rejected");
+    const fs::path q8 = dir / "q8.gguf";
+    write_tiny_gguf(q8, "qwen4exp", 2, { {"blk.0.attn_q.weight", {GGML_TYPE_Q8_0, {64, 64}}}, {"blk.1.attn_q.weight", {GGML_TYPE_Q8_0, {64, 64}}} }, nullptr);
+    AMP_CHECK(!amp::amp_cal_accepts_cross_precision(mk_meta(GGML_TYPE_BF16, 64, "qwen4exp", 2), q8.string(), "", &note, &err) &&
+              err.find("not exact") != std::string::npos, "BF16-calibrated cal for a quantized target is not a safe precision change");
+
+    // 3. QSA fused pool update: only F16 / Q8_0 key history; the F32 cache of the KL polish takes the unfused graph
+    AMP_CHECK(ggml_qsa_pool_update_types_ok(GGML_TYPE_F16, GGML_TYPE_F16) && ggml_qsa_pool_update_types_ok(GGML_TYPE_F16, GGML_TYPE_Q8_0) &&
+              ggml_qsa_pool_update_types_ok(GGML_TYPE_Q8_0, GGML_TYPE_Q8_0), "fused pool update accepts F16 / Q8_0");
+    AMP_CHECK(!ggml_qsa_pool_update_types_ok(GGML_TYPE_F32, GGML_TYPE_F32) && !ggml_qsa_pool_update_types_ok(GGML_TYPE_F32, GGML_TYPE_Q8_0) &&
+              !ggml_qsa_pool_update_types_ok(GGML_TYPE_F16, GGML_TYPE_F32), "F32 history/pool is refused by the type gate, not by an assert");
+
+    // 4. CLI: a non-draft encode that asks for the fast path is refused before any work; --check-release exit codes
+    {
+        fs::path q_exe = fs::path(self_exe).parent_path() / "llama-amp-quantize";
+#if defined(_WIN32)
+        q_exe = fs::path(self_exe).parent_path() / "llama-amp-quantize.exe";
+#endif
+        AMP_CHECK(fs::exists(q_exe), "test_encode_quality_path needs llama-amp-quantize next to the test binary");
+        const std::string qb = "\"" + q_exe.string() + "\"";
+        const std::string out = (dir / "out.gguf").string();
+        const std::string lg = (dir / "cli.txt").string();
+        AMP_CHECK(std::system((qb + " -m \"" + bf.string() + "\" -o \"" + out + "\" --no-cal --allow-unweighted --quality fast > \"" + lg + "\" 2>&1").c_str()) != 0 &&
+                  !fs::exists(out), "non-draft fast/no-cal encode is refused and writes nothing");
+        std::ifstream lf(lg); std::string txt((std::istreambuf_iterator<char>(lf)), std::istreambuf_iterator<char>());
+        AMP_CHECK(txt.find("not a full-quality production encode") != std::string::npos && txt.find("--draft-encode") != std::string::npos,
+                  "refusal names the missing stages and the --draft-encode escape");
+        AMP_CHECK(std::system((qb + " --check-release \"" + (dir / "prov_full.gguf").string() + "\" > \"" + lg + "\" 2>&1").c_str()) == 0, "--check-release exits 0 on a full-quality file");
+        AMP_CHECK(std::system((qb + " --check-release \"" + (dir / "prov_fast.gguf").string() + "\" > \"" + lg + "\" 2>&1").c_str()) != 0, "--check-release refuses a fast file");
+        AMP_CHECK(std::system((qb + " --check-release \"" + (dir / "prov_draft.gguf").string() + "\" > \"" + lg + "\" 2>&1").c_str()) != 0, "--check-release refuses a draft file");
+    }
+
+    fs::remove_all(dir, ec);
+    printf("  [PASS] test_encode_quality_path\n");
+}
+
 int main(int argc, char ** argv) {
     bool cpu_only = false;
     for (int i = 1; i < argc; ++i) {
@@ -7245,6 +7372,7 @@ int main(int argc, char ** argv) {
     test_v10_unified_integration_seams(argv[0], cpu_only);
     test_m5_tiers_repack_and_alloc();
     test_m5_alloc_switch_off_unchanged();
+    test_encode_quality_path(argv[0]);
     test_m5_encode_cli(argv[0], cpu_only);
 
     if (g_failures == 0) {
