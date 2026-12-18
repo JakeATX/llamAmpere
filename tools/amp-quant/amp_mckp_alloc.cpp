@@ -5,6 +5,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstdlib>
 #include <cstdio>
 #include <cstring>
 #include <set>
@@ -1554,8 +1555,9 @@ AmpAllocResult amp_allocate_mixed_precision(
             const std::vector<double> & sc = (sit != opts.moe_layer_expert_scores.end()) ? sit->second : empty_scores;
             AmpMoeBucketPlan bp;
             std::string berr;
+            AmpMoeSplitOrder split_order; split_order.allow_positional = opts.allow_positional_split;
             if (!amp_plan_moe_2bucket_split(ch.bucket_layer_idx, E, sc, ch.bucket_hot_frac,
-                                            ch.bucket_t_hot, ch.bucket_t_cold, bp, &berr)) {
+                                            ch.bucket_t_hot, ch.bucket_t_cold, bp, &berr, &split_order)) {
                 res.error_msg = "auto 2-bucket plan failed on layer " + std::to_string(ch.bucket_layer_idx) + ": " + berr;
                 return res;
             }
@@ -1599,7 +1601,8 @@ bool amp_plan_moe_2bucket_split(
         ggml_type                   t_hot,
         ggml_type                   t_cold,
         AmpMoeBucketPlan          & out_plan,
-        std::string               * err_out) {
+        std::string               * err_out,
+        const AmpMoeSplitOrder    * order) {
     auto fail = [&](const std::string & msg) {
         if (err_out) *err_out = msg;
         return false;
@@ -1607,30 +1610,57 @@ bool amp_plan_moe_2bucket_split(
     if (n_expert < 2 || n_expert > 32767) {
         return fail("n_expert must be in [2, 32767] for 2-bucket u16 split");
     }
-    if (!std::isfinite(hot_frac) || hot_frac <= 0.0 || hot_frac >= 1.0) {
-        return fail("hot_frac must be strictly inside (0, 1)");
+    int64_t n_hot = 0;
+    std::vector<uint8_t> is_hot((size_t) n_expert, 0u);
+    std::string source;
+    if (order && order->pick) {
+        // explicit pick: unique in-range ids; the pick fixes the bucket sizes
+        std::vector<uint8_t> in_pick((size_t) n_expert, 0u);
+        for (int64_t e : *order->pick) {
+            if (e < 0 || e >= n_expert) return fail("--moe-pick lists expert " + std::to_string(e) + " but the layer has " + std::to_string(n_expert) + " experts");
+            if (in_pick[(size_t) e]) return fail("--moe-pick lists expert " + std::to_string(e) + " twice");
+            in_pick[(size_t) e] = 1u;
+        }
+        for (int64_t e = 0; e < n_expert; ++e) is_hot[(size_t) e] = order->pick_is_hot ? in_pick[(size_t) e] : (uint8_t) (in_pick[(size_t) e] ? 0u : 1u);
+        for (int64_t e = 0; e < n_expert; ++e) n_hot += is_hot[(size_t) e];
+        if (n_hot < 1 || n_hot > n_expert - 1) return fail("--moe-pick leaves an empty hot or cold bucket");
+        source = "pick file";
+    } else {
+        if (!std::isfinite(hot_frac) || hot_frac <= 0.0 || hot_frac >= 1.0) {
+            return fail("hot_frac must be strictly inside (0, 1)");
+        }
+        n_hot = (int64_t) std::llround(hot_frac * (double) n_expert);
+        n_hot = std::max<int64_t>(1, std::min<int64_t>(n_expert - 1, n_hot));
+        // usable scores: one per expert, all finite, and not all equal (an all-equal vector ranks nothing)
+        bool usable = (int64_t) expert_scores.size() == n_expert;
+        if (usable) {
+            double mn = expert_scores[0], mx = expert_scores[0];
+            for (double x : expert_scores) {
+                if (!std::isfinite(x)) { usable = false; break; }
+                mn = std::min(mn, x); mx = std::max(mx, x);
+            }
+            if (usable && !(mx > mn)) usable = false;
+        }
+        if (!usable && !(order && order->allow_positional)) {
+            return fail("layer " + std::to_string(layer_idx) + ": no usable per-expert scores (" + std::to_string(expert_scores.size()) + " given for " + std::to_string(n_expert) +
+                        " experts, or flat/non-finite): the hot/cold split would follow expert-ID order. Provide per-expert routing counts in the calibration, an explicit --moe-pick file, or pass --allow-positional-split");
+        }
+        std::vector<int64_t> order_ids((size_t) n_expert);
+        for (int64_t e = 0; e < n_expert; ++e) order_ids[(size_t) e] = e;
+        if (usable) {
+            std::stable_sort(order_ids.begin(), order_ids.end(), [&](int64_t a, int64_t b) {
+                const double sa = expert_scores[(size_t) a], sb = expert_scores[(size_t) b];
+                if (sa != sb) return sa > sb;
+                return a < b;
+            });
+            source = "routed-count scores";
+        } else {
+            source = "POSITIONAL (expert-ID order, --allow-positional-split)";
+        }
+        for (int64_t i = 0; i < n_hot; ++i) is_hot[(size_t) order_ids[(size_t) i]] = 1u;
     }
-    int64_t n_hot = (int64_t) std::llround(hot_frac * (double) n_expert);
-    n_hot = std::max<int64_t>(1, std::min<int64_t>(n_expert - 1, n_hot));
     const int64_t n_cold = n_expert - n_hot;
 
-    std::vector<int64_t> order((size_t) n_expert);
-    for (int64_t e = 0; e < n_expert; ++e) order[(size_t) e] = e;
-
-    const bool has_scores = (int64_t) expert_scores.size() == n_expert;
-    if (has_scores) {
-        std::stable_sort(order.begin(), order.end(), [&](int64_t a, int64_t b) {
-            const double sa = std::isfinite(expert_scores[(size_t) a]) ? expert_scores[(size_t) a] : -1e30;
-            const double sb = std::isfinite(expert_scores[(size_t) b]) ? expert_scores[(size_t) b] : -1e30;
-            if (sa != sb) return sa > sb;
-            return a < b;
-        });
-    }
-
-    std::vector<uint8_t> is_hot((size_t) n_expert, 0u);
-    for (int64_t i = 0; i < n_hot; ++i) {
-        is_hot[(size_t) order[(size_t) i]] = 1u;
-    }
 
     out_plan = {};
     out_plan.layer_idx = layer_idx;
@@ -1639,6 +1669,7 @@ bool amp_plan_moe_2bucket_split(
     out_plan.n_cold    = n_cold;
     out_plan.t_hot     = t_hot;
     out_plan.t_cold    = t_cold;
+    out_plan.order_source = source;
     out_plan.perm.resize((size_t) n_expert, 0u);
 
     uint16_t hot_slot  = 0;
@@ -1675,6 +1706,71 @@ bool amp_bucket_split_tensor_names(
         return false;
     }
     perm_name = orig_name.substr(0, blk_dot) + ".ffn_exps_perm.weight";
+    return true;
+}
+
+} // namespace amp
+
+
+namespace amp {
+// ---- --moe-pick parser ---------------------------------------------------------------------------------------------
+bool amp_parse_moe_pick(const std::string & text, AmpMoePick & out, std::string * err_out) {
+    out = AmpMoePick{};
+    auto fail = [&](const std::string & m) { if (err_out) *err_out = "--moe-pick: " + m; return false; };
+    size_t i = 0;
+    auto ws = [&]() { while (i < text.size() && (text[i] == ' ' || text[i] == '\n' || text[i] == '\t' || text[i] == '\r')) ++i; };
+    auto expect = [&](char c) { ws(); if (i < text.size() && text[i] == c) { ++i; return true; } return false; };
+    auto str = [&](std::string & s) {
+        ws(); if (i >= text.size() || text[i] != '"') return false;
+        ++i; s.clear();
+        while (i < text.size() && text[i] != '"') s += text[i++];
+        if (i >= text.size()) return false;
+        ++i; return true;
+    };
+    auto num = [&](int64_t & v) {
+        ws(); size_t b = i; if (i < text.size() && text[i] == '-') ++i;
+        while (i < text.size() && text[i] >= '0' && text[i] <= '9') ++i;
+        if (i == b || (i == b + 1 && text[b] == '-')) return false;
+        v = std::strtoll(text.substr(b, i - b).c_str(), nullptr, 10); return true;
+    };
+    if (!expect('{')) return fail("expected '{' at the top level");
+    std::string top;
+    if (!str(top) || (top != "hot" && top != "cold")) return fail("the top-level key must be \"hot\" or \"cold\" (the listed experts are that bucket)");
+    out.is_hot = (top == "hot");
+    if (!expect(':') || !expect('{')) return fail("expected {\"<layer>\": [ids], ...} after \"" + top + "\"");
+    ws();
+    if (i < text.size() && text[i] == '}') { ++i; }
+    else {
+        for (;;) {
+            std::string lk;
+            if (!str(lk)) return fail("expected a layer number string");
+            char * endp = nullptr; const long lv = std::strtol(lk.c_str(), &endp, 10);
+            if (lk.empty() || (endp && *endp) || lv < 0) return fail("bad layer key '" + lk + "'");
+            if (out.layers.count((int32_t) lv)) return fail("layer " + lk + " listed twice");
+            if (!expect(':') || !expect('[')) return fail("expected [ids] for layer " + lk);
+            std::vector<int64_t> ids;
+            ws();
+            if (i < text.size() && text[i] == ']') { ++i; }
+            else {
+                for (;;) {
+                    int64_t v;
+                    if (!num(v)) return fail("expected an expert id in layer " + lk);
+                    ids.push_back(v);
+                    if (expect(',')) continue;
+                    if (expect(']')) break;
+                    return fail("expected ',' or ']' in layer " + lk);
+                }
+            }
+            out.layers[(int32_t) lv] = std::move(ids);
+            if (expect(',')) continue;
+            if (expect('}')) break;
+            return fail("expected ',' or '}' after layer " + lk);
+        }
+    }
+    if (!expect('}')) return fail("expected the closing '}'");
+    ws();
+    if (i != text.size()) return fail("trailing text after the object");
+    if (out.layers.empty()) return fail("no layers listed");
     return true;
 }
 

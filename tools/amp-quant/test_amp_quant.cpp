@@ -7223,6 +7223,50 @@ static void test_m5_alloc_switch_off_unchanged() {
     printf("  [PASS] test_m5_alloc_switch_off_unchanged\n");
 }
 
+// DSEXP40: a 2-bucket split with no per-expert scores silently ordered the buckets by expert ID (the shipped DeepSeek cold bucket was experts
+// 307..383 in every layer). The ordering source must be explicit: scores, a pick, or --allow-positional-split.
+static void test_moe_split_order_source() {
+    const int64_t E = 16;
+    amp::AmpMoeBucketPlan bp; std::string err;
+    const std::vector<double> none;
+    std::vector<double> flat((size_t) E, 3.0), scores((size_t) E);
+    for (int64_t e = 0; e < E; ++e) scores[(size_t) e] = (double) ((e * 5) % 16);   // a permutation: expert 3 has the top score 15
+    auto hot_ids = [&](const amp::AmpMoeBucketPlan & p) { std::vector<int64_t> h; for (int64_t e = 0; e < E; ++e) if (!(p.perm[(size_t) e] & 0x8000u)) h.push_back(e); return h; };
+
+    AMP_CHECK(!amp::amp_plan_moe_2bucket_split(0, E, none, 0.25, GGML_TYPE_COUNT, GGML_TYPE_COUNT, bp, &err) && err.find("no usable per-expert scores") != std::string::npos,
+              "split without scores is refused (no silent expert-ID order)");
+    AMP_CHECK(!amp::amp_plan_moe_2bucket_split(0, E, flat, 0.25, GGML_TYPE_COUNT, GGML_TYPE_COUNT, bp, &err) && err.find("flat") != std::string::npos, "flat scores are refused too");
+    AMP_CHECK(amp::amp_plan_moe_2bucket_split(0, E, scores, 0.25, GGML_TYPE_COUNT, GGML_TYPE_COUNT, bp, &err) && bp.order_source == "routed-count scores" && bp.n_hot == 4 &&
+              !(bp.perm[3] & 0x8000u), "scores order the buckets and the source says so");
+    // pick (hot set): used as given, it fixes the bucket sizes (3 hot here, not 4)
+    const std::vector<int64_t> pick_hot = { 14, 2, 9 };
+    amp::AmpMoeSplitOrder o; o.pick = &pick_hot;
+    AMP_CHECK(amp::amp_plan_moe_2bucket_split(0, E, none, 0.25, GGML_TYPE_COUNT, GGML_TYPE_COUNT, bp, &err, &o) && bp.order_source == "pick file" && bp.n_hot == 3 &&
+              hot_ids(bp) == std::vector<int64_t>({ 2, 9, 14 }), "a hot pick is used as given (no scores needed)");
+    // pick (cold set)
+    const std::vector<int64_t> pick_cold = { 0, 1 };
+    o.pick = &pick_cold; o.pick_is_hot = false;
+    AMP_CHECK(amp::amp_plan_moe_2bucket_split(0, E, none, 0.25, GGML_TYPE_COUNT, GGML_TYPE_COUNT, bp, &err, &o) && bp.n_cold == 2 && (bp.perm[0] & 0x8000u) && (bp.perm[1] & 0x8000u) && !(bp.perm[2] & 0x8000u),
+              "a cold pick is the cold bucket");
+    const std::vector<int64_t> pick_bad = { 2, 2 };
+    o.pick = &pick_bad; o.pick_is_hot = true;
+    AMP_CHECK(!amp::amp_plan_moe_2bucket_split(0, E, none, 0.25, GGML_TYPE_COUNT, GGML_TYPE_COUNT, bp, &err, &o) && err.find("twice") != std::string::npos, "a pick with a repeated expert is refused");
+    const std::vector<int64_t> pick_oor = { 99 };
+    o.pick = &pick_oor;
+    AMP_CHECK(!amp::amp_plan_moe_2bucket_split(0, E, none, 0.25, GGML_TYPE_COUNT, GGML_TYPE_COUNT, bp, &err, &o), "a pick naming an expert outside the layer is refused");
+    // explicit positional flag: identity order, recorded as POSITIONAL
+    amp::AmpMoeSplitOrder op; op.allow_positional = true;
+    AMP_CHECK(amp::amp_plan_moe_2bucket_split(0, E, none, 0.25, GGML_TYPE_COUNT, GGML_TYPE_COUNT, bp, &err, &op) && bp.order_source.find("POSITIONAL") != std::string::npos &&
+              hot_ids(bp) == std::vector<int64_t>({ 0, 1, 2, 3 }), "--allow-positional-split gives expert-ID order, labelled POSITIONAL");
+    // parser
+    amp::AmpMoePick mp;
+    AMP_CHECK(amp::amp_parse_moe_pick("{ \"hot\": { \"0\": [1, 2], \"5\": [] } }", mp, &err) && mp.is_hot && mp.layers.size() == 2 && mp.layers.at(0).size() == 2, "pick file parses");
+    AMP_CHECK(amp::amp_parse_moe_pick("{\"cold\": {\"3\": [7]}}", mp, &err) && !mp.is_hot && mp.layers.at(3)[0] == 7, "a cold pick file parses");
+    AMP_CHECK(!amp::amp_parse_moe_pick("{\"layers\": {\"0\": [1]}}", mp, &err) && !amp::amp_parse_moe_pick("{\"hot\": {\"0\": [1,]}}", mp, &err) &&
+              !amp::amp_parse_moe_pick("{\"hot\": {\"0\": [1], \"0\": [2]}}", mp, &err) && !amp::amp_parse_moe_pick("{\"hot\": {}}", mp, &err), "malformed pick files are refused");
+    printf("  [PASS] test_moe_split_order_source\n");
+}
+
 static void test_probe_winsorized_outlier_cap() {
     // 200 positions: 0..119 easy (0.01..0.05), 120..197 hard 60th-99th pct (0.10..0.25),
     // 198 = 0.25, 199 = extreme outlier spike (0.5% < 1% of tokens).
@@ -7425,7 +7469,11 @@ static void test_mckp_joint_moe_bucket_auto(const char * argv0) {
         mm_opts.protect_early_moe = false;
         mm_opts.moe_bucket_auto   = true;
         // Note: mm_opts.quant_unobserved intentionally left at default (true)!
-        mm_opts.moe_layer_expert_scores[2] = std::vector<double>(20, 100.0);
+        {   // [ENC-INT / DSEXP40] a perfectly flat score vector ranks nothing (it would split by expert ID) and is refused; keep the layer near-flat but ordered
+            std::vector<double> s2(20, 100.0);
+            for (int e = 0; e < 20; ++e) s2[(size_t) e] += 0.001 * (double) e;
+            mm_opts.moe_layer_expert_scores[2] = std::move(s2);
+        }
         {
             std::vector<double> s3(20, 40.0);
             for (int e = 0; e < 4; ++e) s3[e] = 2400.0;
@@ -7710,6 +7758,7 @@ int main(int argc, char ** argv) {
         return g_failures == 0 ? 0 : 1;
     }
     if (const char * only = std::getenv("AMP_TEST_ONLY")) { // run one named group (fast loop for lane work)
+        if (std::string(only) == "splitorder") { test_moe_split_order_source(); return g_failures != 0 ? 1 : 0; }
         if (std::string(only) == "seams") { test_v10_unified_integration_seams(argv[0], cpu_only); return g_failures != 0 ? 1 : 0; }
         if (std::string(only) == "encqual") {
             test_encode_quality_path(argv[0]);
@@ -7750,6 +7799,7 @@ int main(int argc, char ** argv) {
     test_m5_plain_encode_threads();
     test_encode_quality_path(argv[0]);
     test_m5_encode_cli(argv[0], cpu_only);
+    test_moe_split_order_source();
     test_probe_winsorized_outlier_cap();
     test_mckp_joint_moe_bucket_auto(argv[0]);
 

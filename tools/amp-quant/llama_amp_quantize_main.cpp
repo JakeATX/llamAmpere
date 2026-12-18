@@ -127,6 +127,8 @@ static void print_usage(const char * prog) {
            "  --vram-budget <GiB>        Optional VRAM cap per GPU during auto-ngl\n"
            "  --allow-unweighted         Permit encoding without a calibration file (--no-cal)\n"
            "  --no-cal                   Skip calibration entirely (requires --allow-unweighted)\n"
+           "  --moe-pick <json>          B2 split from an explicit pick: {\"hot\": {\"<layer>\": [expert ids]}} or {\"cold\": {...}}; the pick fixes the bucket sizes. Needs --moe-bucket-split (layers not listed use the calibration scores)\n"
+           "  --allow-positional-split   Same as --allow-unranked-experts: split by expert-ID order when no scores/pick exist (WARN)\n"
            "  --allow-unranked-experts   Let a hot/cold bucket split proceed with NO per-expert scores (expert-ID order, loud line). --allow-unweighted does NOT imply this\n"
            "\nWhole-model optimization options:\n"
            "  --yaqa / --no-yaqa         Enable/disable native C++/CUDA YAQA Kronecker Fisher + Two-Sided Wavefront LDLQ\n"
@@ -1165,6 +1167,8 @@ int main(int argc, char ** argv) {
     bool        allow_unwt    = false;
     bool        allow_unranked_experts = false; // [B2/M5] explicit override: encode a bucket split without per-expert scores
     std::string expert_id_map_path;                 // [ENCFIX-A item 9] --expert-id-map: original expert ids of a subset / permuted expert tensor
+    std::string moe_pick_path;                      // --moe-pick <json>: explicit hot (or cold) expert sets per layer
+    amp::AmpMoePick moe_pick;
     bool        allow_low_conf_rank = false;    // [ENCFIX-A item 3] explicit override: hot/cold ranking evidence is thin (ties across the cutoff, event total off)
     bool        enable_yaqa   = false;
     amp::AmpYaqaLevel  yaqa_level  = amp::AMP_YAQA_TOKEN;
@@ -1384,6 +1388,8 @@ int main(int argc, char ** argv) {
         else if (a == "--no-cal")                                   no_cal        = true;
         else if (a == "--allow-unweighted")                         allow_unwt    = true;
         else if (a == "--allow-unranked-experts")                   allow_unranked_experts = true;
+        else if (a == "--allow-positional-split")                   allow_unranked_experts = true; // same switch: expert-ID order is allowed, loudly
+        else if (a == "--moe-pick" && i + 1 < argc)                 moe_pick_path = argv[++i];
         else if (a == "--allow-low-confidence-ranking")             allow_low_conf_rank = true;
         else if (a == "--expert-id-map" && i + 1 < argc)            expert_id_map_path = argv[++i];
         else if (a == "--yaqa")                                     enable_yaqa   = true;
@@ -1620,6 +1626,16 @@ int main(int argc, char ** argv) {
     if (moe_bucket_auto && moe_bucket_split > 0.0) {
         fprintf(stderr, "ERROR: --moe-bucket-auto cannot be combined with explicit --moe-bucket-split\n");
         return 2;
+    }
+    if (!moe_pick_path.empty()) {
+        if (moe_bucket_auto) { fprintf(stderr, "ERROR: --moe-pick cannot be combined with --moe-bucket-auto (the allocator chooses its own hot count)\n"); return 2; }
+        if (!(moe_bucket_split > 0.0)) { fprintf(stderr, "ERROR: --moe-pick needs --moe-bucket-split (the byte plan needs a nominal hot fraction)\n"); return 2; }
+        std::ifstream pf(moe_pick_path, std::ios::binary);
+        if (!pf) { fprintf(stderr, "ERROR: cannot read --moe-pick '%s'\n", moe_pick_path.c_str()); return 2; }
+        std::stringstream pss; pss << pf.rdbuf();
+        std::string perr_pick;
+        if (!amp::amp_parse_moe_pick(pss.str(), moe_pick, &perr_pick)) { fprintf(stderr, "ERROR: %s\n", perr_pick.c_str()); return 2; }
+        printf("[llama-amp-quantize] --moe-pick: %zu layer(s), the listed experts are the %s bucket\n", moe_pick.layers.size(), moe_pick.is_hot ? "HOT" : "COLD");
     }
     if (moe_bucket_auto && !plan_file_path.empty()) {
         fprintf(stderr, "ERROR: --moe-bucket-auto cannot be combined with --plan-file\n");
@@ -2649,6 +2665,7 @@ int main(int argc, char ** argv) {
     aopts.head_dim             = head_dim;
     aopts.kv_cache_bytes_exact = kv_prof.kv_cache_bytes;
     aopts.moe_bucket_auto      = moe_bucket_auto;
+    aopts.allow_positional_split = allow_unranked_experts;
     if (moe_bucket_auto) {
         std::set<int32_t> auto_moe_layers;
         for (const auto & info : alloc_inputs) {
@@ -3082,6 +3099,7 @@ int main(int argc, char ** argv) {
         }
         std::unordered_set<int32_t> perm_emitted;
         bucket_plans_by_layer = alloc.auto_bucket_plans;
+        for (const auto & kv : bucket_plans_by_layer) printf("[llama-amp-quantize] [B2] layer %d: hot/cold buckets ordered by %s (%lld hot / %lld cold)\n", kv.first, kv.second.order_source.c_str(), (long long) kv.second.n_hot, (long long) kv.second.n_cold);
         for (const auto & info : alloc_inputs) {
             if (!info.is_moe_3d || info.layer_idx < 0 || info.ne[2] < 2) continue;
             if (!info.observed || (info.role_flags & amp::AMP_ROLE_MTP) != 0u) continue;
@@ -3297,7 +3315,7 @@ int main(int argc, char ** argv) {
         size_t n_b2_missing_scores = 0;
         int32_t first_b2_missing = -1;
         for (const auto & kv : layer_preflight) {
-            if (layer_scores.count(kv.first) == 0) {
+            if (layer_scores.count(kv.first) == 0 && moe_pick.layers.count(kv.first) == 0) {
                 if (first_b2_missing < 0) first_b2_missing = kv.first;
                 ++n_b2_missing_scores;
             }
@@ -3364,7 +3382,12 @@ int main(int argc, char ** argv) {
                 std::string berr;
                 const std::vector<double> empty_scores;
                 const auto & sc = layer_scores.count(info.layer_idx) ? layer_scores[info.layer_idx] : empty_scores;
-                {
+                const auto pick_it = moe_pick.layers.find(info.layer_idx);
+                const bool have_pick = (pick_it != moe_pick.layers.end());
+                amp::AmpMoeSplitOrder split_order;
+                split_order.allow_positional = allow_unranked_experts;
+                if (have_pick) { split_order.pick = &pick_it->second; split_order.pick_is_hot = moe_pick.is_hot; }
+                if (!have_pick) {
                     std::string why;
                     if (!amp::amp_expert_scores_rank(sc, info.ne[2], &why)) {
                         if (!allow_unranked_experts) {
@@ -3379,12 +3402,13 @@ int main(int argc, char ** argv) {
                     }
                 }
                 if (!amp::amp_plan_moe_2bucket_split(info.layer_idx, info.ne[2], sc, moe_bucket_split,
-                                                     GGML_TYPE_COUNT, GGML_TYPE_COUNT, bp, &berr)) {
+                                                     GGML_TYPE_COUNT, GGML_TYPE_COUNT, bp, &berr, &split_order)) {
                     fprintf(stderr, "ERROR: B2 bucket plan failed on layer %d: %s\n", info.layer_idx, berr.c_str());
                     cleanup_in();
                     return 2;
                 }
-                {   // [ENCFIX-A item 3] is the evidence enough at THIS cutoff? equal-score experts straddling it would be split by expert ID
+                printf("[llama-amp-quantize] [B2] layer %d: hot/cold buckets ordered by %s (%lld hot / %lld cold)\n", info.layer_idx, bp.order_source.c_str(), (long long) bp.n_hot, (long long) bp.n_cold);
+                if (!have_pick) {   // [ENCFIX-A item 3] is the evidence enough at THIS cutoff? equal-score experts straddling it would be split by expert ID
                     std::string ewhy;
                     amp::AmpRankEvidence ev;
                     bool ev_ok = amp::amp_expert_ranking_evidence(sc, bp.n_hot, ev, &ewhy);

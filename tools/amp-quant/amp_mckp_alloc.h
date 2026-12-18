@@ -5,6 +5,7 @@
 #include "gguf.h"
 
 #include <cstdint>
+#include <map>
 #include <string>
 #include <unordered_map>
 #include <unordered_set>
@@ -83,6 +84,7 @@ struct AmpAllocOptions {
     uint64_t    kv_cache_bytes_exact = 0;  // >0: exact per-layer hybrid/SWA/MLA KV cache bytes from GGUF metadata
     bool        moe_bucket_auto      = false; // Joint per-layer 2-bucket search inside MCKP (evaluates unsplit + 2-bucket choices)
     std::unordered_map<int32_t, std::vector<double>> moe_layer_expert_scores; // Optional per-layer expert energy/routing scores
+    bool        allow_positional_split = false; // an importance-ordered split with no usable per-expert scores falls back to expert-ID order ONLY when true (loud)
 };
 
 // [B2] Static 2-bucket fixed-stride hot/cold expert split plan for one MoE layer.
@@ -96,6 +98,7 @@ struct AmpMoeBucketPlan {
     std::vector<uint16_t> perm; // bit15=is_cold (0=hot, 1=cold), bits0..14=local slot
     // Optional per-tensor resolved (t_hot, t_cold) for layers with mismatched K_gate vs K_down divisibility
     std::unordered_map<std::string, std::pair<ggml_type, ggml_type>> per_tensor_types;
+    std::string           order_source;   // what ordered the buckets: "routed-count scores", "pick file" or "POSITIONAL (expert-ID order)"
 };
 
 struct AmpAllocResult {
@@ -155,6 +158,14 @@ AmpAllocResult amp_allocate_mixed_precision(
 
 // Partition E experts into static fixed-stride hot (top hot_frac by score) and cold buckets,
 // returning a verified bijective u16 perm[E] preserving ascending expert order within each bucket.
+// The ordering must come from somewhere explicit: one score per expert (not flat / not non-finite), or an explicit pick (the listed experts are the
+// HOT set, or the COLD set when pick_is_hot is false; the pick fixes the bucket sizes), or allow_positional (expert-ID order, recorded as POSITIONAL).
+// Anything else is an error: expert-ID order is never a silent fallback (DeepSeek v10 shipped a cold bucket of experts 307..383 that way).
+struct AmpMoeSplitOrder {
+    const std::vector<int64_t> * pick = nullptr;
+    bool                         pick_is_hot      = true;
+    bool                         allow_positional = false;
+};
 bool amp_plan_moe_2bucket_split(
         int32_t                     layer_idx,
         int64_t                     n_expert,
@@ -163,7 +174,15 @@ bool amp_plan_moe_2bucket_split(
         ggml_type                   t_hot,
         ggml_type                   t_cold,
         AmpMoeBucketPlan          & out_plan,
-        std::string               * err_out = nullptr);
+        std::string               * err_out = nullptr,
+        const AmpMoeSplitOrder    * order = nullptr);
+
+// --moe-pick file: {"hot": {"<layer>": [expert ids], ...}} or {"cold": {...}}. Dependency-free parser for exactly that shape.
+struct AmpMoePick {
+    bool                                    is_hot = true;
+    std::map<int32_t, std::vector<int64_t>> layers;
+};
+bool amp_parse_moe_pick(const std::string & text, AmpMoePick & out, std::string * err_out = nullptr);
 
 // Derive B2 GGUF tensor names for a 3D MoE tensor (e.g. "blk.0.ffn_down_exps.weight" ->
 // "blk.0.ffn_down_exps_hot.weight", "blk.0.ffn_down_exps_cold.weight", "blk.0.ffn_exps_perm.weight").

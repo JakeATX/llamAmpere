@@ -407,6 +407,20 @@ static void test_b2(const std::string & self, const f::path & work) {
           has(read_all(work / "r6.log"), "nothing would be split"), "B2 on a model with no routed experts to split fails instead of succeeding empty");
     CHECK(run_shell(Q + " -m " + q(src) + " --cal " + q(work / "b2_disagree.ampcal") + " --bpw 3.5 --quality fast --smoke-tokens 0 --no-fold --cpu-only -t 2 --dry-run --moe-bucket-split 0.25 --moe-bucket-hot-type aif35_v3 --moe-bucket-cold-type ait2_u2_512" + redirect(work / "r7.log")) != 0 &&
           has(read_all(work / "r7.log"), "differ from those of"), "B2 refuses a layer whose calibration groups disagree on the routing counts");
+    // ---- DSEXP40: the bucket ordering source must be explicit (scores, a pick file, or --allow-positional-split) ----
+    {
+        const std::string nocal = Q + " -m " + q(src) + " --no-cal --allow-unweighted --bpw 4 --quality fast --draft-encode --smoke-tokens 0 --no-fold --cpu-only -t 2 --dry-run --moe-bucket-split 0.25 --moe-bucket-hot-type aif35_v3 --moe-bucket-cold-type ait2_u2_512";
+        CHECK(run_shell(nocal + redirect(work / "po1.log")) != 0 && has(read_all(work / "po1.log"), "requires per-expert calibration scores"), "a 2-bucket split with no scores is refused");
+        const f::path pickf = work / "pick.json", pickbad = work / "pick_bad.json";
+        { std::ofstream o(pickf); o << "{\"hot\": {\"0\": [5, 1]}}"; }
+        { std::ofstream o(pickbad); o << "{\"layers\": {\"0\": [5, 1]}}"; }
+        CHECK(run_shell(nocal + " --moe-pick " + q(pickf) + redirect(work / "po2.log")) == 0 && has(read_all(work / "po2.log"), "ordered by pick file (2 hot / 6 cold)"),
+              "--moe-pick supplies the ordering: the split runs without scores and logs its source");
+        CHECK(run_shell(nocal + " --moe-pick " + q(pickbad) + redirect(work / "po3.log")) != 0 && has(read_all(work / "po3.log"), "--moe-pick"), "a malformed pick file is refused");
+        CHECK(run_shell(nocal + " --allow-positional-split" + redirect(work / "po4.log")) == 0 && has(read_all(work / "po4.log"), "POSITIONAL") && has(read_all(work / "po4.log"), "UNRANKED EXPERTS"),
+              "--allow-positional-split is identity order, labelled POSITIONAL, with a WARN");
+        CHECK(run_shell(nocal + " --moe-pick " + q(pickf) + " --moe-bucket-auto" + redirect(work / "po5.log")) != 0, "--moe-pick cannot be combined with --moe-bucket-auto");
+    }
 }
 
 int main(int argc, char ** argv) {
