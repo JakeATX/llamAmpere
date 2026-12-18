@@ -7472,13 +7472,48 @@ static void test_mckp_joint_moe_bucket_auto(const char * argv0) {
            eff_layer_bpw(2), eff_layer_bpw(4));
 }
 
+// M5HANG regression: the plain (no Hessian plan) CPU encode path ignored opts.n_threads, so an M5
+// cold-expert encode ran one AIF25_V3 slab (~0.19 s) at a time and `llama-amp-quantize --m5-plan`
+// looked hung for ~20 min on the tiny test model (and for hours on Mistral 5 Nano).
+// Fails on the old code (no speed-up; also guarded by timeout in CI), passes with the pool.
+static void test_m5_plain_encode_threads() {
+    const int64_t M = 128, K = 256;                     // 8 slabs
+    std::vector<float> W((size_t) (M * K));
+    uint32_t r = 4242u;
+    for (auto & v : W) { r = r * 1664525u + 1013904223u; v = ((float) ((r >> 8) % 2001u) - 1000.0f) * 1e-4f; }
+    const size_t nb = ai4_v3_tensor_nbytes(GGML_TYPE_AIF25_V3, M, K);
+    std::vector<uint8_t> d1(nb), d4(nb);
+    ai4_v3_encode_opts o1, o4;
+    o1.n_threads = 1; o4.n_threads = 4;
+    auto run = [&](const ai4_v3_encode_opts & o, std::vector<uint8_t> & d) {
+        const auto t0 = std::chrono::steady_clock::now();
+        const bool ok = ai4_v3_cpu_encode_tensor_ex(GGML_TYPE_AIF25_V3, W.data(), M, K, nullptr, nullptr, o, d.data(), nb);
+        AMP_CHECK(ok, "plain AIF25_V3 encode ok");
+        return std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+    };
+    const double t1 = run(o1, d1);
+    const double t4 = run(o4, d4);
+    printf("    plain encode 8 slabs: 1 thread %.2fs, 4 threads %.2fs\n", t1, t4);
+    AMP_CHECK(d1 == d4, "threaded plain encode is byte-identical to single-thread");
+    if (std::thread::hardware_concurrency() >= 4) {
+        AMP_CHECK(t4 < 0.6 * t1, "plain encode honours n_threads (4 threads at least 1.7x faster)");
+    }
+    printf("  [PASS] test_m5_plain_encode_threads\n");
+}
+
 int main(int argc, char ** argv) {
-    bool cpu_only = false;
+    bool cpu_only = false, only_m5_cli = false;
     for (int i = 1; i < argc; ++i) {
         if (std::string(argv[i]) == "--cpu-only") cpu_only = true;
+        if (std::string(argv[i]) == "--only-m5-encode-cli") only_m5_cli = true;
     }
 
     printf("=== test-amp-quant (mode=%s) ===\n", cpu_only ? "cpu-only" : "cpu+cuda");
+    if (only_m5_cli) { // fast single-test entry (hang regression: run under `timeout`)
+        test_m5_plain_encode_threads();
+        test_m5_encode_cli(argv[0], cpu_only);
+        return g_failures == 0 ? 0 : 1;
+    }
     test_sha256();
     test_default_corpus();
     test_ampcal_roundtrip_and_moe_shrinkage();
@@ -7508,6 +7543,7 @@ int main(int argc, char ** argv) {
     test_v10_unified_integration_seams(argv[0], cpu_only);
     test_m5_tiers_repack_and_alloc();
     test_m5_alloc_switch_off_unchanged();
+    test_m5_plain_encode_threads();
     test_m5_encode_cli(argv[0], cpu_only);
     test_probe_winsorized_outlier_cap();
     test_mckp_joint_moe_bucket_auto(argv[0]);

@@ -13,6 +13,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <atomic>
 #include <thread>
 #if defined(_WIN32)
 #define strcasecmp _stricmp
@@ -3262,25 +3263,41 @@ bool ai4_v3_cpu_encode_tensor_ex(
     if (!plan && !ai4_v3_is_aitk_type(type)) {
         const size_t sb = ggml_ai4_slab_nbytes(type, K);
         const int64_t n_slabs = M / 16;
-        std::vector<float> slab_buf((size_t) 16 * (size_t) K);
-        for (int64_t g = 0; g < n_slabs; ++g) {
-            const float * wslab = W + (size_t) g * 16u * (size_t) K;
-            const float * use_w = wslab;
-            if (pis) {
-                for (int r = 0; r < 16; ++r)
-                    for (int64_t c = 0; c < K; ++c)
-                        slab_buf[(size_t) r * (size_t) K + (size_t) c] = wslab[(size_t) r * (size_t) K + (size_t) c] * pis_inv[(size_t) c];
-                use_w = slab_buf.data();
+        // Slabs are independent (the per-slab encoders keep no shared state), so they run on a
+        // thread pool: before this the plain path ignored opts.n_threads and a 512-row expert
+        // slice of AIF25_V3 took ~6 s single-threaded (M5HANG: Nano encode looked hung).
+        const int hw_t = std::max(1, (int) std::thread::hardware_concurrency());
+        const int nt = (int) std::max<int64_t>(1, std::min<int64_t>(n_slabs, (opts.n_threads > 0) ? std::min(opts.n_threads, hw_t) : std::min(8, hw_t)));
+        std::atomic<int64_t> next_slab{0};
+        std::atomic<bool> all_ok{true};
+        auto worker = [&]() {
+            std::vector<float> slab_buf;
+            if (pis) slab_buf.resize((size_t) 16 * (size_t) K);
+            for (;;) {
+                const int64_t g = next_slab.fetch_add(1);
+                if (g >= n_slabs || !all_ok.load()) return;
+                const float * wslab = W + (size_t) g * 16u * (size_t) K;
+                const float * use_w = wslab;
+                if (pis) {
+                    for (int r = 0; r < 16; ++r)
+                        for (int64_t c = 0; c < K; ++c)
+                            slab_buf[(size_t) r * (size_t) K + (size_t) c] = wslab[(size_t) r * (size_t) K + (size_t) c] * pis_inv[(size_t) c];
+                    use_w = slab_buf.data();
+                }
+                uint8_t * dslab = dst + (size_t) g * sb;
+                bool ok = false;
+                if (ggml_is_aif25_v3(type))            ok = ggml_aif25_v3_quantize_slab(type, use_w, K, dslab, sb);
+                else if (ggml_is_aif35_v3(type))       ok = ggml_aif35_v3_quantize_slab(type, use_w, K, dslab, sb);
+                else if (type == GGML_TYPE_AI65NL)     ok = ggml_ai65nl_quantize_slab(use_w, K, dslab, sb);
+                else if (type == GGML_TYPE_AI8H)       ok = ggml_ai8h_quantize_slab(use_w, K, dslab, sb);
+                if (!ok) { all_ok.store(false); return; }
             }
-            uint8_t * dslab = dst + (size_t) g * sb;
-            bool ok = false;
-            if (ggml_is_aif25_v3(type))            ok = ggml_aif25_v3_quantize_slab(type, use_w, K, dslab, sb);
-            else if (ggml_is_aif35_v3(type))       ok = ggml_aif35_v3_quantize_slab(type, use_w, K, dslab, sb);
-            else if (type == GGML_TYPE_AI65NL)     ok = ggml_ai65nl_quantize_slab(use_w, K, dslab, sb);
-            else if (type == GGML_TYPE_AI8H)       ok = ggml_ai8h_quantize_slab(use_w, K, dslab, sb);
-            if (!ok) return false;
-        }
-        return true;
+        };
+        std::vector<std::thread> pool;
+        for (int t = 1; t < nt; ++t) pool.emplace_back(worker);
+        worker();
+        for (auto & th : pool) th.join();
+        return all_ok.load();
     }
 
     std::vector<float> W_rot((size_t) M * (size_t) K);
