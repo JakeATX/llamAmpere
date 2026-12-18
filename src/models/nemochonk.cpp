@@ -590,7 +590,12 @@ llama_model_nemochonk::graph::graph(const llm_graph_params & params) :
                 moe_cache->og_prefetch_active()) {
             logits_early = build_lora_mm(l.ffn_gate_inp, shortcut);
             cb(logits_early, "ffn_moe_logits", il);
-            if (ggml_tensor * pf_node = moe_cache->og_prefetch(ctx0, logits_early, il)) {
+            // rank the experts the way the router selects them (gate, then the selection bias), not by the raw logits
+            ggml_tensor * pf_scores = logits_early;
+            if (l.ffn_exp_probs_b) {
+                pf_scores = ggml_add(ctx0, hparams.router_bias_on_logits ? logits_early : ggml_sigmoid(ctx0, logits_early), l.ffn_exp_probs_b);
+            }
+            if (ggml_tensor * pf_node = moe_cache->og_prefetch(ctx0, pf_scores, il)) {
                 ggml_backend_sched_set_tensor_backend(sched, pf_node, moe_cache->backend(il));
                 cb(pf_node, "ffn_moe_nanopf", il);
                 ggml_build_forward_expand(gf, pf_node);
