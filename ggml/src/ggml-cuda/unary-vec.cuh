@@ -11,6 +11,8 @@
 #include "common.cuh"
 #include "convert.cuh"
 
+#include <climits>
+#include <cstdint>
 #include <cstdlib>
 #include <cstring>
 
