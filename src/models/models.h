@@ -112,6 +112,29 @@ struct llm_build_delta_net_base : public llm_graph_context {
             ggml_tensor *        b,
             ggml_tensor *        s,
             int                  il);
+
+    // [M5-PORT] delta-product recurrence for NemoChonk: every token is n_upd chained updates of the state, so q/k/v/g/b carry
+    // n_upd * n_seq_tokens steps (token-major) and the rollback snapshots are per TOKEN, not per step. Returns the output of
+    // every step: (S_v, H_v, n_steps, n_seqs). No replay ring, no tree path: the snapshot layout only.
+    ggml_tensor * build_recurrent_attn_upd(
+            llm_graph_input_rs * inp,
+            ggml_tensor *        ssm_states_all,
+            ggml_tensor *        q,
+            ggml_tensor *        k,
+            ggml_tensor *        v,
+            ggml_tensor *        g,
+            ggml_tensor *        b,
+            ggml_tensor *        s,
+            int                  il,
+            int64_t              n_upd);
+
+    // write the per-token snapshots snaps (D, n_seqs, n_written), group 0 = the head, into the rollback layout of the cache
+    void write_state_snapshots(
+            llm_graph_input_rs * inp,
+            ggml_tensor *        ssm_states_all,
+            ggml_tensor *        snaps,
+            int64_t              n_seq_tokens,
+            int                  il);
 };
 
 struct llm_build_lfm_base : public llm_graph_context {
@@ -2994,6 +3017,46 @@ struct llama_model_clef : public llama_model_qwen35 {
         ggml_tensor * build_head_ffn (ggml_tensor * cur, const head_layer & layer);
 
         const llama_model_clef & model;
+    };
+
+    std::unique_ptr<llm_graph_context> build_arch_graph(const llm_graph_params & params) const override;
+};
+
+// Mistral 5 NemoChonk (Nano 95B-A7B, Flash 422B-A24B). Ported by hand from the upstream NemoChonk pull requests (MIT).
+// Hybrid of delta-product linear attention (three Householder updates per token, 128 x 64 state per head), sparse attention
+// with one shared 256-wide K/V head and an exact top-k lightning indexer, three residual streams read and written by
+// per-layer scalars, and a shortcut latent MoE with a clamped squared ReLU. See /mnt/data/surge/handoffs/M5-PORT.md.
+class llm_graph_input_nc_idx;
+
+struct llm_build_nemochonk_base : public llm_build_delta_net_base {
+    llm_build_nemochonk_base(const llm_graph_params & params);
+
+    // sparse attention layer: indexer scores every cached token, the top-k cells stay visible; below top-k cells it is plain
+    // attention. x is the normed layer input, q/k/v are the [256, heads, n_tokens] projections.
+    ggml_tensor * build_dsa(llm_graph_input_attn_kv * inp, const llama_memory_hybrid_idx_context * mctx_hyb,
+            llm_graph_input_nc_idx * inp_idx, ggml_tensor * x, ggml_tensor * q, ggml_tensor * k, ggml_tensor * v, int il);
+
+    // shortcut latent MoE: the router and the latent projection read `routed` (the shortcut), the shared expert reads x
+    ggml_tensor * build_latent_moe(ggml_tensor * x, ggml_tensor * routed, int il);
+
+    // linear attention with n_upd updates per token (see delta-net-base.cpp: build_recurrent_attn_upd)
+    ggml_tensor * build_gdp(llm_graph_input_rs * inp, ggml_tensor * x, int il);
+
+    llm_graph_input_nc_idx * build_inp_nc_idx(const llama_memory_hybrid_idx_context * mctx_hyb);
+};
+
+struct llama_model_nemochonk : public llama_model_base {
+    llama_model_nemochonk(const struct llama_model_params & params) : llama_model_base(params) {}
+    void load_arch_hparams(llama_model_loader & ml) override;
+    void load_arch_tensors(llama_model_loader & ml) override;
+
+    struct graph : public llm_build_nemochonk_base {
+        graph(const llm_graph_params & params);
+    };
+
+    // MTP draft head: [enorm(e) ; hnorm(h)] -> eh_proj, then one sparse attention and one expert block on a single stream
+    struct graph_mtp : public llm_build_nemochonk_base {
+        graph_mtp(const llm_graph_params & params);
     };
 
     std::unique_ptr<llm_graph_context> build_arch_graph(const llm_graph_params & params) const override;

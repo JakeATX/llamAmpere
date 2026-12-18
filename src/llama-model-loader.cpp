@@ -2253,6 +2253,20 @@ void llama_model_loader::skip_weight_sidecars(const LLM_TN_IMPL & tn) {
     }
 }
 
+// [M5-PORT] The expert offload patterns (--cpu-moe, --n-cpu-moe, --fit, draft overrides) deliberately skip `_exps_hot.` so that the
+// always-resident hot banks of other models stay on the card. NemoChonk's hot group is a bucket (up to ~40% of every layer) that must
+// offload and cache exactly like its `_cold` partner, so for this arch alone a hot tensor is matched by its cold name. Decided per
+// model here, where the architecture is known: no shared state, and every override list (numbered, draft, fit) follows it.
+static std::string nc_override_match_name(llm_arch arch, const std::string & name) {
+    if (arch == LLM_ARCH_NEMOCHONK) {
+        const size_t pos = name.find("_exps_hot.");
+        if (pos != std::string::npos) {
+            return name.substr(0, pos) + "_exps_cold." + name.substr(pos + 10);
+        }
+    }
+    return name;
+}
+
 struct ggml_tensor * llama_model_loader::create_tensor(
         const llama_hparams & hparams, const buft_list_t * buft_list_cpu, const buft_list_t * buft_list_input, const buft_list_t * buft_list_output,
         const buft_list_t * buft_list_layer, const LLM_TN_IMPL & tn, const std::initializer_list<int64_t> & ne, int flags) {
@@ -2471,7 +2485,7 @@ struct ggml_tensor * llama_model_loader::create_tensor(
                     }
                 }
                 std::regex pattern(overrides->pattern);
-                if (std::regex_search(tensor_name, pattern)) {
+                if (std::regex_search(nc_override_match_name(llm_kv.arch, tensor_name), pattern)) {
                     if (overrides->buft == ggml_backend_cpu_buffer_type()) {
                         // when overriding to a CPU buffer, consider the extra buffer types
                         // (#201) ... unless this layer otherwise lives on a GPU: the scheduler then op-offloads large
@@ -2566,7 +2580,7 @@ struct ggml_tensor * llama_model_loader::create_tensor(
         const std::string tensor_name = tn.str();
         for (const auto * overrides = tensor_buft_overrides; overrides->pattern != nullptr; ++overrides) {
             std::regex pattern(overrides->pattern);
-            if (std::regex_search(tensor_name, pattern)) {
+            if (std::regex_search(nc_override_match_name(llm_kv.arch, tensor_name), pattern)) {
                 return overrides->buft != ggml_backend_cpu_buffer_type();
             }
         }

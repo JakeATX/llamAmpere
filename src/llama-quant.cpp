@@ -389,6 +389,16 @@ static bool tensor_allows_quantization(const llama_model_quantize_params * param
         quantize &= name.find("hc_")            == std::string::npos;
     }
 
+    // nemochonk: the stream read/write/mix tables (3 wide, a 3 x 3 matrix) and the stream head read steer every layer, the indexer
+    // picks the top-k cells (keep its projections accurate like kimi-k31), the latent router bias is tiny. M5-PORT: the encoder lane
+    // sets the real bit budgets, this only keeps the structural tensors at their stored type.
+    if (arch == LLM_ARCH_NEMOCHONK) {
+        quantize &= name.find("hc_")              == std::string::npos;
+        quantize &= name.find("indexer.attn_q_b") == std::string::npos;
+        quantize &= name.find("indexer.attn_k")   == std::string::npos;
+        quantize &= name.find("indexer.proj")     == std::string::npos;
+    }
+
     // kimi-k31: the indexer picks the top-k cells, so keep its projections accurate
     if (arch == LLM_ARCH_KIMI_K31) {
         quantize &= name.find("indexer.attn_q_b") == std::string::npos;

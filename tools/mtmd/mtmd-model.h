@@ -51,12 +51,14 @@ enum patch_merge_type {
 
 // the low bits select the algo, Pillow-compatible (matching PIL.Image.resize output)
 // RESIZE_ALGO_FLAG_TORCH matches torchvision's antialiased resize of uint8 images on the CPU (int16 weights), bilinear and bicubic only
+// RESIZE_ALGO_FLAG_OPENCV is cv2.INTER_CUBIC on float32 pixels (bicubic only): no antialiasing, no rounding or clipping to uint8
 enum resize_algo {
     RESIZE_ALGO_BILINEAR,
     RESIZE_ALGO_BICUBIC,
     RESIZE_ALGO_LANCZOS,
 
-    RESIZE_ALGO_FLAG_TORCH = 1 << 8,
+    RESIZE_ALGO_FLAG_TORCH  = 1 << 8,
+    RESIZE_ALGO_FLAG_OPENCV = 1 << 9,
 };
 
 // Padding style for img_tool::resize

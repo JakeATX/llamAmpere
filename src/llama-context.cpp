@@ -827,6 +827,11 @@ llama_context::llama_context(const llama_model & model, llama_context_params par
         cparams.n_rs_seq = 0;
     }
     cparams.gdn_replay = params.gdn_replay;
+    if (cparams.gdn_replay && model.arch == LLM_ARCH_NEMOCHONK) {
+        // three chained updates per token have no ingredient ring: the memory keeps per-token snapshots (n_embd_s_ingredient() == 0)
+        LLAMA_LOG_WARN("%s: --gdn-replay is not available for NemoChonk, using snapshot rollback\n", __func__);
+        cparams.gdn_replay = false;
+    }
     // tensor split: the GDN replay storage (cache_s2_l state/checkpoint pair, cache_ingr_l ingredient ring) has no split
     // rules yet, so it is placed mirrored and the replay graph cannot be split (gated_delta_net state assert with -np > 1).
     // Fall back to the widened snapshot state (cache_s_l, split by heads). LLAMA_SM_TENSOR_GDN_REPLAY=1 keeps replay on.
@@ -1829,8 +1834,8 @@ llama_context::llama_context(const llama_model & model, llama_context_params par
             LLAMA_LOG_WARN("%s: LLAMA_KV_ROWS=1 ignored: kv_rows cannot be combined with TurboQuant/TQ K/V types (%s/%s)\n",
                     __func__, ggml_type_name(params.type_k), ggml_type_name(params.type_v));
             cparams.auto_fkvr = false;
-        } else if (model.arch == LLM_ARCH_QWEN4EXP) {
-            LLAMA_LOG_WARN("%s: LLAMA_KV_ROWS=1 ignored: kv_rows cannot be combined with QSA selected rows\n", __func__);
+        } else if (model.arch == LLM_ARCH_QWEN4EXP || model.arch == LLM_ARCH_NEMOCHONK) {
+            LLAMA_LOG_WARN("%s: LLAMA_KV_ROWS=1 ignored: kv_rows cannot be combined with selected rows (QSA / NemoChonk top-k)\n", __func__);
             cparams.auto_fkvr = false;
         } else if (kv_rows_lsa) {
             cparams.auto_fkvr = false; // warned once above
@@ -2159,6 +2164,7 @@ llama_context::llama_context(const llama_model & model, llama_context_params par
             }
             switch (model.arch) {
                 case LLM_ARCH_QWEN4EXP:
+                case LLM_ARCH_NEMOCHONK: // the top-k selection builds its own mask from the F16/F32 one
                 case LLM_ARCH_T5:
                 case LLM_ARCH_T5ENCODER:
                 case LLM_ARCH_DEEPSEEK4:
@@ -2287,7 +2293,9 @@ llama_context::llama_context(const llama_model & model, llama_context_params par
                                                 // streaming parameters. with SWA it takes the hybrid-iswa path like
                                                 // any other hybrid model, which does stream.
                                                 (model.arch != LLM_ARCH_QWEN4EXP ||
-                                                 hparams.swa_type != LLAMA_SWA_TYPE_NONE);
+                                                 hparams.swa_type != LLAMA_SWA_TYPE_NONE) &&
+                                                // NemoChonk builds llama_memory_hybrid_idx the same way
+                                                model.arch != LLM_ARCH_NEMOCHONK;
 
         const llama_kv_stream_config stream_config = {
             /*.arena_bytes         =*/kv_stream_arena_bytes,
@@ -15291,6 +15299,23 @@ uint32_t llama_context::graph_max_nodes(uint32_t n_tokens) const {
         model.arch == LLM_ARCH_INKLING2 ||
         model.arch == LLM_ARCH_INKLING2_LOOP) {
         res = std::max<uint32_t>(n_tokens * 40, 32u * model.n_tensors());
+    } else if (model.arch == LLM_ARCH_NEMOCHONK) {
+        // [M5-PORT] sized from the shape, not from the tensor count: the plain (padded) linear attention builds a chunked
+        // delta-net of 3 updates per token (64-step chunks, ~48 nodes per chunk) plus one chained call per kept rollback
+        // token, and the plain-op indexer scorer (heads the fused CUDA op does not take, Flash: 8) builds ~16 nodes per tile
+        // of query tokens, the tile count following n_tokens * heads * cells (llama_nc_indexer_tile, shared with the graph).
+        const auto & hp = model.hparams;
+        const uint32_t K       = cparams.n_rs_seq + 1;
+        const uint32_t chunks  = (n_tokens*std::max<uint32_t>(1u, hp.ssm_householder_count) + 63u)/64u;
+        const uint64_t n_cells = std::max<uint32_t>(cparams.n_ctx_seq, 1u);
+        const int64_t  tile    = llama_nc_indexer_tile(std::max<int64_t>(1, n_tokens), hp.indexer_n_head, (int64_t) n_cells, 1);
+        const uint64_t tiles   = llama_nc_indexer_fused_ok(hp.indexer_head_size, hp.indexer_n_head) ? 1u : (n_tokens + tile - 1)/tile;
+        uint64_t nodes = 0;
+        for (uint32_t il = 0; il < hp.n_layer_all; ++il) {
+            nodes += 400; // streams, norms, MoE / FFN, projections, MTP-less trunk glue
+            nodes += hp.is_recr(il) ? 120u + 48ull*(chunks + 2u*K) : 200u + 16ull*tiles;
+        }
+        res = (uint32_t) std::min<uint64_t>(UINT32_MAX/2, std::max<uint64_t>(std::max<uint64_t>(nodes, 32ull*model.n_tensors()), 1024ull));
     } else if (model.arch == LLM_ARCH_DFLASH && model.hparams.dflash_selector_rank > 0) {
         // DFlash2's convolutions and selector are shape work rather than matmuls,
         // so they cost ~8.6 nodes per tensor against ~5.9 for a plain DFlash draft
