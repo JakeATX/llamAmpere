@@ -3499,6 +3499,131 @@ static void test_issue230_headless_and_explicit_full_gpu_kv() {
     printf("    PASS: test_issue230_headless_and_explicit_full_gpu_kv\n");
 }
 
+static void test_setenv(const char * k, const char * v) {
+#ifdef _WIN32
+    _putenv_s(k, v);
+#else
+    setenv(k, v, 1);
+#endif
+}
+
+static void test_gh237_eager_floor() {
+    printf("[A10] GH #237: eager resident host floor == Stage 2 floor, Stage 2 veto path (16 GB GPU + 32 GB host)\n");
+
+    // 1. One floor rule for the eager pinned-master paths and Stage 2 (was a hard-coded 5 GiB in the eager path).
+    {
+        int src = -1;
+        CHECK(llama_kv_resident_host_floor_bytes(32 * GiB, -1, &src) == 2048 * MiB && src == 0);
+        CHECK(llama_kv_resident_host_floor_bytes(24 * GiB, -1)       == 1536 * MiB);
+        CHECK(llama_kv_resident_host_floor_bytes(64 * GiB, -1)       == 5120 * MiB); // 24 GB+ big hosts unchanged
+        CHECK(llama_kv_resident_host_floor_bytes(89 * GiB, -1)       == 5120 * MiB);
+        CHECK(llama_kv_resident_host_floor_bytes(-1, -1)             == 5120 * MiB); // unknown RAM stays conservative
+        CHECK(llama_kv_resident_host_floor_bytes(32 * GiB, 3000, &src) == 3000 * MiB && src == 1); // env override
+        CHECK(llama_kv_resident_host_floor_bytes(32 * GiB, 100)      == 1024 * MiB);               // clamp to >= 1 GiB
+        for (int64_t g : {16, 24, 32, 47, 64}) {
+            CHECK(llama_kv_resident_host_floor_bytes(g * GiB, -1) == llama_kv_tier_default_host_floor_mib(g * GiB) * MiB);
+        }
+    }
+
+    // 2. Production admission (the function the cache constructor calls for QSA, LSA explicit and LSA auto picks):
+    //    scaled floor + process-wide reservation. Fails if the production floor goes back to a fixed 5 GiB or the
+    //    reservation is dropped.
+    {
+        const char * te0 = std::getenv("LLAMA_TEST_HOST_TOTAL_MIB");
+        const bool had_te = te0 && te0[0];
+        const std::string te_saved = had_te ? te0 : "";
+        const char * fe = std::getenv("LLAMA_KV_TIER_HOST_FLOOR_MIB");
+        if (!fe || !fe[0]) {
+            test_setenv("LLAMA_TEST_HOST_TOTAL_MIB", "32768");
+            CHECK(llama_kv_resident_host_floor_now() == 2048 * MiB);
+            const int64_t avail = 8842 * MiB, layer = 546 * MiB;
+            {
+                llama_kv_resident_host_guard ctx_a;
+                for (int l = 0; l < 10; ++l) { // the issue's 10 layers: the 7th used to fail on the 5 GiB floor
+                    CHECK(llama_kv_resident_host_admit(layer, ctx_a, avail));
+                }
+                CHECK(ctx_a.reserved == 10 * layer);
+                llama_kv_resident_host_guard ctx_b; // a second context built at the same time sees A's reservation
+                CHECK(!llama_kv_resident_host_admit(5458 * MiB, ctx_b, avail));
+                CHECK(ctx_b.reserved == 0);
+            }
+            llama_kv_resident_host_guard ctx_c; // A released on scope exit
+            CHECK(llama_kv_resident_host_admit(5458 * MiB, ctx_c, avail));
+            CHECK(!llama_kv_resident_host_admit(1 * MiB, ctx_c, 6188 * MiB)); // drifted host: refused
+
+            llama_kv_resident_host_release(ctx_c.reserved, ctx_c);
+            CHECK(ctx_c.reserved == 0);
+
+            // LSA auto: two picks of 5,458 MiB against one 8,842 MiB budget (two contexts, or two cards of one context)
+            {
+                llama_kv_resident_host_guard pick1, pick2;
+                CHECK( llama_kv_resident_host_admit(5458 * MiB, pick1, avail));
+                CHECK(!llama_kv_resident_host_admit(5458 * MiB, pick2, avail)); // refused -> that body stays on the card
+                llama_kv_resident_host_release(5458 * MiB, pick1);               // multi-GPU wrap failure path gives it back
+                CHECK(pick1.reserved == 0);
+                CHECK( llama_kv_resident_host_admit(5458 * MiB, pick2, avail));
+            }
+
+            // unknown host RAM does not refuse (old behaviour) but the bytes are still counted for later admissions
+            {
+                llama_kv_resident_host_guard u;
+                CHECK(llama_kv_resident_host_admit(4096 * MiB, u, -1));
+                CHECK(u.reserved == 4096 * MiB);
+                llama_kv_resident_host_guard v;
+                CHECK(!llama_kv_resident_host_admit(4096 * MiB, v, 8192 * MiB)); // 8192 - 4096 (u) - 4096 < floor
+            }
+        }
+        // concurrent admissions: measure + compare + reserve are one critical section, so with 6,000 MiB of room
+        // only one of N racing 5,458 MiB requests can win, whatever the timing
+        if (!fe || !fe[0]) {
+            std::atomic<int> won{0};
+            std::vector<llama_kv_resident_host_guard> gs(8);
+            std::vector<std::thread> th;
+            for (size_t i = 0; i < gs.size(); ++i) {
+                th.emplace_back([&, i] { if (llama_kv_resident_host_admit(5458 * MiB, gs[i], 8842 * MiB)) { won++; } });
+            }
+            for (auto & t : th) { t.join(); }
+            CHECK(won.load() == 1);
+        }
+        test_setenv("LLAMA_TEST_HOST_TOTAL_MIB", had_te ? te_saved.c_str() : ""); // empty = unset (env_i64 ignores empty)
+    }
+
+    // 3. Veto path: mid-session host avail 6,188 MiB, 5,458 MiB pin, 2,046 MiB floor -> Stage 2 vetoed (the dead end
+    //    a later Stage 2 pin can hit); the same step passes with a clean-boot 8,842 MiB.
+    {
+        llama_kv_tier_step_in in = make_base_in(16384, 1200, 1048576, /*headless=*/false);
+        in.unit_cells                = 4;
+        in.record_cells              = 128;
+        in.total_records             = 8159;
+        in.n_sealed_records          = 5000;
+        in.next_needed_records       = 5004;
+        in.record_bytes_total        = 10 * 2 * int64_t(ggml_sj_kvarn_rec_bytes(256, 128, 4, 4));
+        in.unit_slot_bytes_total     = 10 * 2 * 1048;
+        in.fixed_meta_bytes_total    = 10 * in.total_records * (2 * 1536 + 32 * 16);
+        in.vmm_page_rounding_bytes   = 10 * 2 * MiB;
+        in.cutover_peak_extra_bytes  = in.fixed_meta_bytes_total;
+        in.vmm_mapped_bytes          = 1000 * MiB;
+        in.sinks_cells               = 128;
+        in.window_cells              = 4864;
+        in.keep_floor_cells          = 8192;
+        in.keep_cur_cells            = 2048;
+        in.hot_ceiling_cells         = 27776;
+        in.has_hot_ceiling           = true;
+        in.hot_ceiling_explicit      = false;
+        in.host_floor_bytes          = 2046 * MiB;
+        in.host_avail_bytes          = 6188 * MiB;
+        in.exact_pinned_host_bytes   = 5458 * MiB;
+        auto drifted = llama_kv_tier_step(in);
+        CHECK(drifted.action == LLAMA_KV_TIER_ACT_HOST_RAM_VETO);
+        CHECK(drifted.host_ram_vetoed);
+        in.host_avail_bytes = 8842 * MiB;
+        auto clean = llama_kv_tier_step(in);
+        CHECK(clean.action != LLAMA_KV_TIER_ACT_HOST_RAM_VETO);
+    }
+
+    printf("    PASS: test_gh237_eager_floor\n");
+}
+
 static void test_gh233_win_ram_floor_and_soft_ceiling() {
     printf("[A9] GH #233: Windows mmap WorkingSet RAM avail, 32 GB scaled floor, auto-needed gate, and soft vs explicit ceiling\n");
 
@@ -3796,6 +3921,7 @@ int main() {
     test_ub_headroom_and_stage1_priority();
     test_issue230_headless_and_explicit_full_gpu_kv();
     test_gh233_win_ram_floor_and_soft_ceiling();
+    test_gh237_eager_floor();
     test_bugbash_auto_engage_windows_and_debounce();
 
     cuda_tier_procs procs{};

@@ -638,9 +638,21 @@ llama_kv_cache::llama_kv_cache(
         return it->second.get();
     };
 
-    // Shared 5 GiB host RAM floor across ALL resident KV paths (explicit QSA, explicit LSA, and LSA auto)
-    constexpr int64_t resident_host_floor = 5ll << 30;
+    // Shared host RAM floor across ALL resident KV paths (explicit QSA, explicit LSA, and LSA auto). GH #237: same rule
+    // as the Dynamic Tiered KV Stage 2 floor (5 GiB on >= 44 GiB hosts, scaled down to 2 GiB on 32 GiB / 1.5 GiB on
+    // 16-24 GiB; LLAMA_KV_TIER_HOST_FLOOR_MIB overrides) instead of a hard-coded 5 GiB.
+    const int64_t resident_host_floor = llama_kv_resident_host_floor_now();
+    if (!no_alloc) {
+        static std::atomic<int> resident_floor_logged{-1};
+        if (llama_log_once(resident_floor_logged)) {
+            LLAMA_LOG_INFO("%s: resident host RAM floor %lld MiB (%s; host RAM total %.0f MiB)\n", __func__,
+                    (long long) (resident_host_floor >> 20),
+                    llama_kv_tier_cfg().host_floor_env ? "env LLAMA_KV_TIER_HOST_FLOOR_MIB" : "scaled to total host RAM",
+                    llama_kv_tier_host_mem_total() / (1024.0 * 1024.0));
+        }
+    }
     int64_t resident_host_planned = 0;
+    llama_kv_resident_host_guard resident_host_guard; // reserves every pinned master below until construction ends
     auto read_host_mem_avail = []() -> int64_t {
         return llama_kv_tier_host_mem_available();
     };
@@ -2205,7 +2217,7 @@ llama_kv_cache::llama_kv_cache(
                 const int64_t qsa_pinned_bytes = (int64_t) sj_kvarn_n_groups * (int64_t) rb * (int64_t) sum_card_hkv;
                 if (!no_alloc) {
                     const int64_t host_avail = read_host_mem_avail();
-                    if (host_avail >= 0 && host_avail - resident_host_planned - qsa_pinned_bytes < resident_host_floor) {
+                    if (!llama_kv_resident_host_admit(qsa_pinned_bytes, resident_host_guard)) {
                         throw std::runtime_error(format(
                             "--kv-gpu-tokens pinned host master needs %.0f MiB (%.0f MiB already planned) with %.0f MiB host RAM available "
                             "(must keep %.0f MiB free); lower context or use --kv-gpu-tokens 0",
@@ -2389,7 +2401,7 @@ llama_kv_cache::llama_kv_cache(
                             bool host_floor_ok = true;
                             if (!no_alloc) {
                                 const int64_t host_avail = read_host_mem_avail();
-                                if (host_avail >= 0 && host_avail - resident_host_planned - layer_pinned_bytes < resident_host_floor) {
+                                if (!llama_kv_resident_host_admit(layer_pinned_bytes, resident_host_guard)) {
                                     host_floor_ok = false;
                                     static std::atomic<int> host_floor_warned{-1};
                                     if (llama_log_once(host_floor_warned)) {
@@ -2840,6 +2852,7 @@ llama_kv_cache::llama_kv_cache(
             auto * dev_bytes = reinterpret_cast<dev_bytes_fn>(ggml_backend_reg_get_proc_address(
                 ggml_backend_dev_backend_reg(sdev), "ggml_backend_cuda_qsa_resident_device_bytes"));
             llama_lsa_resident_fit_in in;
+            in.host_floor = resident_host_floor;
             int64_t per_rec = 0, fixed_layer = 0;
             if (dev_bytes) {
                 // Probe 1 and 2 slots using a slice-sized tensor matching card d's local stride * n_groups
@@ -2961,6 +2974,12 @@ llama_kv_cache::llama_kv_cache(
             if (r.on && groups >= sj_kvarn_n_groups) {
                 res_buft = nullptr; // every record would have a slot: plain card body is the same bytes, no host master
             }
+            if (res_buft && !in.dry_run && !llama_kv_resident_host_admit(in.body_bytes, resident_host_guard)) {
+                // another context (or an earlier pick) already holds the host RAM this master would need: keep the body on the card
+                LLAMA_LOG_WARN("%s: LLAMA_LSA_RESIDENT=auto %s: pinned host master %.0f MiB refused by the shared host RAM admission; body stays on the card\n",
+                    __func__, ggml_backend_dev_name(sdev), in.body_bytes/MiB);
+                res_buft = nullptr;
+            }
             if (res_buft && in.dry_run && key.page) {
                 if (in.stage_all && r.stage_records > 0) {
                     out_dryrun_stage_bytes = (size_t) r.stage_records * (size_t) in.stage_rec_bytes;
@@ -3063,6 +3082,7 @@ llama_kv_cache::llama_kv_cache(
                     LLAMA_LOG_WARN("%s: LLAMA_LSA_RESIDENT=auto %s: failed to wrap per-card resident buffer types; bodies stay on the card\n",
                         __func__, ggml_backend_dev_name(dev));
                     lsa_auto_host_used -= group_host_added;
+                    llama_kv_resident_host_release(group_host_added, resident_host_guard);
                     meta_ok = false;
                 }
             }
