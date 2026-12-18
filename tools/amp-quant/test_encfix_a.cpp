@@ -3,6 +3,8 @@
 #include "amp_cal_engine.h"
 #include "amp_cal_format.h"
 #include "amp_m5_alloc.h"
+#include "amp_m5_tiers.h"
+#include "amp_portability.h"
 #include "../m5/m5_gate.h"
 
 #include "common.h"
@@ -11,6 +13,7 @@
 #include "gguf.h"
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <cstdlib>
 #include <iterator>
@@ -351,6 +354,83 @@ static void test_m5_plan_cli(const std::string & self_exe) {
 }
 
 // ---------------------------------------------------------------------------------------------------------------------
+// Item 2 end to end through llama-amp-quantize: a real .ampcal WITHOUT routed-expert groups must not turn planned AIF25 cold experts into
+// unweighted encodes (they are "unobserved" = absent from the topology, but the M5 plan asked for weighted encoding).
+// ---------------------------------------------------------------------------------------------------------------------
+static void test_m5_missing_expert_hessian_cli(const std::string & self_exe) {
+    fs::path q_exe = fs::path(self_exe).parent_path() / "llama-amp-quantize";
+    CHECK(fs::exists(q_exe), "item 2 test needs llama-amp-quantize next to the test binary");
+    if (!fs::exists(q_exe)) return;
+    const fs::path work = fs::temp_directory_path() / "encfix_a_item2";
+    fs::remove_all(work); fs::create_directories(work);
+    const int64_t LAT = 256, FF = 512, E = 64;
+    uint32_t rng = 777u;
+    auto rnd = [&]() { rng = rng * 1664525u + 1013904223u; return rng >> 8; };
+    const fs::path src = work / "src.gguf";
+    {
+        ggml_init_params ip = { 96u * 1024u * 1024u, nullptr, false };
+        ggml_context * c = ggml_init(ip);
+        gguf_context * g = gguf_init_empty();
+        gguf_set_val_str(g, "general.architecture", "nemochonk");
+        gguf_set_val_u32(g, "nemochonk.block_count", 1u);
+        gguf_set_val_u32(g, "nemochonk.attention.head_count_kv", 1u);
+        gguf_set_val_u32(g, "nemochonk.attention.key_length", 256u);
+        gguf_set_val_u32(g, "nemochonk.expert_count", (uint32_t) E);
+        auto f32 = [&](const char * name, int64_t k, int64_t m) {
+            ggml_tensor * t = (m == 1) ? ggml_new_tensor_1d(c, GGML_TYPE_F32, k) : ggml_new_tensor_2d(c, GGML_TYPE_F32, k, m);
+            ggml_set_name(t, name);
+            float * d = (float *) t->data;
+            for (int64_t i = 0; i < ggml_nelements(t); ++i) d[i] = (m == 1) ? 1.0f : ((float) (rnd() % 2001) - 1000.0f) * 1e-4f;
+            gguf_add_tensor(g, t);
+        };
+        f32("token_embd.weight", LAT, 64); f32("output_norm.weight", LAT, 1); f32("output.weight", LAT, 64); f32("blk.0.attn_norm.weight", LAT, 1);
+        for (int kind = 1; kind <= 2; ++kind) {
+            const int64_t K = kind == 1 ? LAT : FF, M = kind == 1 ? FF : LAT;
+            ggml_tensor * t = ggml_new_tensor_3d(c, GGML_TYPE_MXFP4, K, M, E);
+            ggml_set_name(t, kind == 1 ? "blk.0.ffn_up_exps.weight" : "blk.0.ffn_down_exps.weight");
+            uint8_t * d = (uint8_t *) t->data;
+            for (size_t b = 0; b < ggml_nbytes(t) / 17u; ++b) { d[b * 17] = (uint8_t) (121 + rnd() % 8u); for (int j = 1; j <= 16; ++j) d[b * 17 + j] = (uint8_t) (rnd() & 0xFF); }
+            gguf_add_tensor(g, t);
+        }
+        gguf_write_to_file(g, src.string().c_str(), false);
+        gguf_free(g); ggml_free(c);
+    }
+    const fs::path plan = work / "mx.m5plan";
+    {
+        amp::AmpM5Plan pl; pl.tier_hot = "mx4"; pl.tier_cold = "aif25";
+        amp::AmpM5LayerPlan lp; lp.layer_idx = 0; lp.n_expert = E; lp.is_hot.assign((size_t) E, 0);
+        for (int64_t e = 0; e < E; ++e) lp.is_hot[(size_t) e] = (e < 24);
+        std::string err;
+        CHECK(amp::amp_m5_build_perm(lp.is_hot, lp.perm, &lp.n_hot, &lp.n_cold, &err), "plan perm");
+        pl.layers.push_back(std::move(lp));
+        CHECK(amp::amp_m5_write_plan(plan.string(), pl, LAT, FF, &err), "write plan");
+    }
+    const fs::path cal = work / "noexp.ampcal";
+    {
+        std::array<uint8_t, 32> msha{}; uint64_t msz = 0;
+        CHECK(amp::fingerprint_gguf_header(src.string(), msha, msz), "fingerprint");
+        amp::AmpCalMetadata meta; meta.arch = "nemochonk"; meta.model_file_size = msz; meta.model_sha256 = msha; meta.n_tokens_cal = 1024; meta.n_chunks = 1; meta.n_layers = 1;
+        amp::AmpTensorRecord tr; tr.name = "output.weight"; tr.ne[0] = LAT; tr.ne[1] = 64; tr.layer_idx = -1; tr.hess_group_id = 0; tr.role_flags = amp::AMP_ROLE_OUTPUT;
+        meta.topology.tensors = { tr };
+        amp::AmpHessGroupData g; g.group_id = 0; g.rep_name = tr.name; g.K = LAT; g.n_experts = 1; g.kind = amp::AMP_HESS_FULL_TRIU; g.shared_ntok = 1024.0;
+        g.shared_triu_f32.assign((size_t) (LAT * (LAT + 1) / 2), 0.0f);
+        for (int64_t r = 0, pos = 0; r < LAT; ++r) { g.shared_triu_f32[(size_t) pos] = 1.0f; pos += LAT - r; }
+        g.diag_f64.assign((size_t) LAT, 1.0);
+        amp::AmpCalWriter w; std::string cerr;
+        CHECK(w.open(cal.string(), meta, &cerr) && w.write_hess_group(g, &cerr) && w.finalize(meta, &cerr), "write .ampcal without expert groups");
+    }
+    const std::string cmd = "\"" + q_exe.string() + "\" --cal \"" + cal.string() + "\" --no-fold --quality fast --smoke-tokens 0 --bpw 4 --keep-structural-full --cpu-only -t 4 -m \"" +
+                            src.string() + "\" --m5-plan \"" + plan.string() + "\"";
+    const fs::path l1 = work / "l1.log", l2 = work / "l2.log";
+    const int rc1 = run_shell(cmd + " -o \"" + (work / "o1.gguf").string() + "\" > \"" + l1.string() + "\" 2>&1");
+    CHECK(rc1 != 0 && read_all(l1).find("missing Hessian") != std::string::npos, "planned AIF25 cold experts without a calibration group are refused (no silent unweighted encode)");
+    const int rc2 = run_shell(cmd + " --allow-unweighted --dry-run > \"" + l2.string() + "\" 2>&1");
+    CHECK(rc2 == 0, "--allow-unweighted is the explicit override and passes preflight");
+    fs::remove_all(work);
+    printf("  [PASS] test_m5_missing_expert_hessian_cli\n");
+}
+
+// ---------------------------------------------------------------------------------------------------------------------
 // Items 1 + 5 end to end on a tiny qwen3moe (4 experts, 2 used): the calibrator records gate mass, it is consistent with the
 // Hessian-side route counts, and the file refuses to be written when a layer range selects nothing.
 // ---------------------------------------------------------------------------------------------------------------------
@@ -486,6 +566,7 @@ int main(int, char ** argv) {
     test_raw_flag_and_provenance();
     test_ranking_evidence();
     test_m5_plan_cli(argv[0]);
+    test_m5_missing_expert_hessian_cli(argv[0]);
     test_cal_e2e_gate_mass();
     if (g_failures == 0) { printf("=== ALL ENCFIX-A TESTS PASSED ===\n"); return 0; }
     fprintf(stderr, "=== FAILED (%d failures) ===\n", g_failures);

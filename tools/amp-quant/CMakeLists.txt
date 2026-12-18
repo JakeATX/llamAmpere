@@ -105,4 +105,4 @@ endif()
 
 # the end-to-end M5 tests run these three executables next to test-amp-quant: build them with it
 add_dependencies(test-amp-quant llama-amp-quantize llama-m5-plan llama-m5-scan)
-add_dependencies(test-encfix-a llama-m5-plan)   # ENCFIX-A: the planner CLI tests run it next to the test binary
+add_dependencies(test-encfix-a llama-m5-plan llama-amp-quantize)   # ENCFIX-A: the planner CLI tests run it next to the test binary
