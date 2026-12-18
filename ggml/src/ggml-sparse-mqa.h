@@ -75,7 +75,7 @@ static inline bool ggml_smqa_valid_impl(const struct ggml_tensor * op, bool vec)
         return false;
     }
     const int64_t T = q->ne[2], ns = q->ne[3], topk = idx->ne[0];
-    if (T < 1 || ns < 1 || T > 65535 || ns > 65535 || topk < 1 || topk > 4096) {
+    if (!ggml_smqa_dims_ok_impl(topk, T, ns)) { // T, ns, top-k limits and the ns*T*P scratch cap: one shared definition
         return false;
     }
     if (k->ne[1] != v->ne[1] || k->ne[3] != ns || v->ne[3] != ns) {
@@ -98,14 +98,6 @@ static inline bool ggml_smqa_valid_impl(const struct ggml_tensor * op, bool vec)
     const size_t a_q = vec ? 16 : 4, a_kv = vec ? 16 : 2;
     if (!ggml_smqa_view_ok(q, a_q) || !ggml_smqa_view_ok(k, a_kv) || !ggml_smqa_view_ok(v, a_kv) ||
             !ggml_smqa_view_ok(idx, 4) || !ggml_smqa_view_ok(desc, 4)) {
-        return false;
-    }
-    // scratch: ns*T*P sorted picks (P = next power of two >= topk) in 64-bit
-    int64_t P = 2;
-    while (P < topk) {
-        P <<= 1;
-    }
-    if (ns*T > (((int64_t) 1) << 28)/P) {
         return false;
     }
     if (body == NULL) {

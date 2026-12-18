@@ -322,6 +322,15 @@ static int run_validators() {
     f += check("dims: 65535 tokens x top-k 4096 fits the scratch cap", ggml_smqa_dims_ok_impl(4096, 65535, 1), true);
     f += check("dims: 65535 tokens x 65535 streams over the scratch cap rejected", ggml_smqa_dims_ok_impl(2048, 65535, 65535), false);
     f += check("dims: 0 tokens rejected", ggml_smqa_dims_ok_impl(2048, 0, 1), false);
+    // the real validator uses the same limits as the graph builder (ggml_smqa_dims_ok_impl): boundary cases through both
+    { Node n(GGML_TYPE_F16); n.idx.ne[0] = 4097;
+      f += check("validator: top-k 4097 rejected", ggml_smqa_valid_impl(&n.op, false), false);
+      f += check("  builder predicate agrees", ggml_smqa_dims_ok_impl(n.idx.ne[0], n.q.ne[2], n.q.ne[3]), false); }
+    { Node n(GGML_TYPE_F16); n.idx.ne[0] = 4096;
+      f += check("validator: top-k 4096 same verdict as the builder predicate", ggml_smqa_valid_impl(&n.op, false) == ggml_smqa_dims_ok_impl(4096, 1, 1), true); }
+    { Node n(GGML_TYPE_F16); n.q.ne[2] = 65536; n.idx.ne[1] = 65536; n.op.ne[2] = 65536;
+      f += check("validator: 65536 tokens rejected", ggml_smqa_valid_impl(&n.op, false), false);
+      f += check("  builder predicate agrees", ggml_smqa_dims_ok_impl(n.idx.ne[0], 65536, 1), false); }
     { Node n(GGML_TYPE_F16);  f += check("F16 cache, scalar body 4/4 G=128: CPU valid", ggml_smqa_valid_impl(&n.op, false), true);
                               f += check("  CUDA ok", ggml_sparse_mqa_cuda_ok(&n.op), true); }
     { Node n(GGML_TYPE_TQ6_0, 300, 0, false); // review 2.2: 196-byte rows are not 16-byte aligned

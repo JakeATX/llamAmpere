@@ -447,8 +447,8 @@ ggml_tensor * llm_build_nemochonk_base::build_dsa(
         if (out != nullptr) {
             static std::atomic<int> n_eng{-1};
             if (llama_log_once(n_eng)) {
-                LLAMA_LOG_WARN("%s: [M5-WIRE-ATTN] graph SELECTED sparse MQA (LLAMA_M5_SMQA=1; chosen at graph build, not proof of a run): reads the top-%lld rows of the SJ-KVaRN cache (layer %d, K %s, %lld tokens, cache rows %lld; logged once)\n",
-                        __func__, (long long) n_top_k, il, ggml_type_name(K->type), (long long) n_tokens, (long long) K->ne[2]);
+                LLAMA_LOG_WARN("%s: [M5-WIRE-ATTN] graph SELECTED sparse MQA (LLAMA_M5_SMQA=%s; chosen at graph build, not proof of a run): reads the top-%lld rows of the SJ-KVaRN cache (layer %d, K %s, %lld tokens, cache rows %lld; logged once)\n",
+                        __func__, nc_smqa_prefill_requested() ? "2" : "1", (long long) n_top_k, il, ggml_type_name(K->type), (long long) n_tokens, (long long) K->ne[2]);
             }
             return finish_dsa_out(inp, out, V, il);
         }
@@ -501,6 +501,9 @@ ggml_tensor * llm_build_nemochonk_base::build_dsa_smqa(
     if (V->type != K->type)                               { *why = "K and V ring types differ"; return nullptr; }
     if (q->ne[0] != 256 || q->ne[1] != 16 || K->ne[0] != 256 || K->ne[1] != 1 || V->ne[1] != 1 || K->ne[3] != 1) {
                                                             *why = "head layout is not 16 x 256 with one K/V head"; return nullptr; }
+    // tiered KV (--kv-tier): the body may sit in hybrid storage whose evicted records need the tier's device-map lookup; the sparse
+    // kernel reads the body pointer directly. Refuse for the whole tier-enabled lifetime so a captured graph cannot turn unsafe.
+    if (mctx_cur->kv_tier_on())                           { *why = "tiered KV storage (--kv-tier) is on"; return nullptr; }
     if (!cparams.causal_attn)                             { *why = "non-causal attention (the op always applies the causal bound)"; return nullptr; }
     if (!ggml_smqa_dims_ok_impl(top_k->ne[0], n_tokens, 1)) { *why = "top-k or token count outside the op limits (top-k <= 4096, tokens <= 65535, scratch)"; return nullptr; }
     // The gather graph reserves about 0.7 GB more compute buffer than the masked pass at every ubatch size (measured: compute buffer
