@@ -25,6 +25,7 @@
 // On exit one line is printed:  [moe-routelog] ENGAGED layers=L tokens/layer min=a max=b hits=H -> path
 
 #include "ggml.h"
+#include "ggml-backend.h"
 
 #include <cstdint>
 #include <cstdio>
@@ -58,7 +59,13 @@ static inline uint64_t llama_moe_routelog_next_uid() {
 
 // llama.cpp-side state of ONE context: the suppression counter (warmup decodes of THIS context) and the stable per-(layer,
 // expert count) node records that the custom op receives as userdata. Owned by llama_context (outlives its graphs).
+struct llama_moe_routelog;
 struct llama_moe_routelog_ctx {
+    // evaluation callback the context was asked to run (user cb_eval / b1 cache cb) while the log wraps it: a false answer
+    // after a node cancels the rest of the split without an error status, so it must void the session
+    ggml_backend_sched_eval_callback inner_cb = nullptr;
+    void *                           inner_ud = nullptr;
+    llama_moe_routelog *             lg       = nullptr;   // null = the process-wide logger (tests inject their own)
     struct node { llama_moe_routelog_ctx * owner; int il; int64_t n_expert; };
     std::atomic<int> suppressed{0};
     uint64_t         model_uid = 0;     // identity of the model this context runs (llama_model::routelog_uid)
@@ -119,9 +126,11 @@ struct llama_moe_routelog {
     }
 
     // a graph execution of an unsuppressed decode failed or was aborted: this session can no longer report success
-    void note_failure() {
+    // model_uid != 0 and already bound to ANOTHER model: that model cannot contribute routes, its failures are not ours
+    void note_failure(uint64_t model_uid = 0) {
         std::lock_guard<std::mutex> lk(mtx);
         if (path.empty()) return;
+        if (model_uid != 0 && bound_uid != 0 && bound_uid != model_uid) return;
         failures++;
     }
 
@@ -181,13 +190,14 @@ struct llama_moe_routelog {
         std::lock_guard<std::mutex> lk(mtx);
         if (path.empty() || (layers.empty() && rejected == 0 && failures == 0)) return "";
         // a clean session publishes the destination ("complete"); a failed one writes <path>.failed and leaves the destination alone
-        const bool clean = failures == 0 && rejected == 0;
-        const bool ok = layers.empty() ? true : (clean ? dump_locked(path, "complete") : dump_locked(path + ".failed", "failed"));
         uint64_t tmin = ~0ull, tmax = 0, h = 0, nf = 0;
         for (const auto & kv : layers) {
             tmin = std::min(tmin, kv.second.tokens); tmax = std::max(tmax, kv.second.tokens); nf += kv.second.nonfinite;
             for (auto x : kv.second.hits) h += x;
         }
+        // totals FIRST: only a session with valid routes, no non-finite weight, no failure and no second model may publish
+        const bool clean = failures == 0 && rejected == 0 && nf == 0 && h > 0;
+        const bool ok = layers.empty() ? true : (clean ? dump_locked(path, "complete") : dump_locked(path + ".failed", "failed"));
         char b[512];
         if (failures > 0) {
             snprintf(b, sizeof b, "[moe-routelog] FAILED: %llu graph execution(s) failed or aborted, counts untrusted (layers=%zu hits=%llu) -> %s",
@@ -195,6 +205,9 @@ struct llama_moe_routelog {
         } else if (rejected > 0) {
             snprintf(b, sizeof b, "[moe-routelog] FAILED: %llu batch(es) from a second model refused (layers=%zu hits=%llu) -> %s",
                      (unsigned long long) rejected, layers.size(), (unsigned long long) h, path.c_str());
+        } else if (nf > 0) {
+            snprintf(b, sizeof b, "[moe-routelog] FAILED: %llu route(s) with a non-finite weight were dropped, statistics incomplete (layers=%zu hits=%llu) -> %s",
+                     (unsigned long long) nf, layers.size(), (unsigned long long) h, path.c_str());
         } else if (ok && h == 0) {
             snprintf(b, sizeof b, "[moe-routelog] FAILED: no valid routes recorded (layers=%zu nonfinite=%llu) -> %s", layers.size(), (unsigned long long) nf, path.c_str());
         } else if (ok) {
@@ -310,15 +323,28 @@ static inline ggml_tensor * llama_moe_routelog_hook(ggml_context * ctx0, ggml_te
 
 // Called by llama_context when a graph execution fails or aborts: only an unsuppressed decode of a logging run invalidates it.
 static inline void llama_moe_routelog_graph_failed(llama_moe_routelog_ctx & rc, llama_moe_routelog & lg = llama_moe_routelog::get()) {
-    if (lg.enabled() && rc.suppressed.load() == 0) lg.note_failure();
+    if (lg.enabled() && rc.suppressed.load() == 0) lg.note_failure(rc.model_uid);
+}
+
+// Evaluation-callback wrapper (installed by llama_context only when logging is on and a callback is set; ud = the context's
+// llama_moe_routelog_ctx): forwards to the real callback; a false answer to an observation cancels the rest of the split
+// with GGML_STATUS_SUCCESS, so the decode looks successful although routes of later layers never ran -> void the session.
+static inline bool llama_moe_routelog_eval_trampoline(struct ggml_tensor * t, bool ask, void * ud) {
+    llama_moe_routelog_ctx * rc = (llama_moe_routelog_ctx *) ud;
+    if (!rc->inner_cb) return ask ? false : true;
+    const bool r = rc->inner_cb(t, ask, rc->inner_ud);
+    if (!ask && !r) llama_moe_routelog_graph_failed(*rc, rc->lg ? *rc->lg : llama_moe_routelog::get());
+    return r;
 }
 
 // Outer decode boundary (llama_context::decode): ret == 0 is the only success. Any other result (2 = aborted, also between
 // ubatches; -2 alloc failure; -3 input/compute failure; 1 = no KV slot, conservative) means this decode may have committed
 // part of its routes, so the session can no longer report success. Warmup (suppressed) decodes are ignored.
-static inline bool llama_moe_routelog_decode_result(llama_moe_routelog_ctx & rc, int ret, llama_moe_routelog & lg = llama_moe_routelog::get()) {
-    if (ret == 0) return false;
+// `eligible_model` = the context's model is one the log can record (DeepSeek 4.1): an unrelated model sharing the process cannot
+// void the calibration of the eligible one.
+static inline bool llama_moe_routelog_decode_result(llama_moe_routelog_ctx & rc, int ret, bool eligible_model, llama_moe_routelog & lg = llama_moe_routelog::get()) {
+    if (ret == 0 || !eligible_model) return false;
     if (!lg.enabled() || rc.suppressed.load() != 0) return false;
-    lg.note_failure();
+    lg.note_failure(rc.model_uid);
     return true;
 }

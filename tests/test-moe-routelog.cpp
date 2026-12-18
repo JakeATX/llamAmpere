@@ -72,10 +72,10 @@ static int update6_tests() {
         llama_moe_routelog lg; lg.path = jp;
         llama_moe_routelog_ctx rc; rc.model_uid = 1;
         lg.add(1, 0, 8, 1, 1, (const char *) id1, 4, 4, (const char *) w1, 4, 4);     // first ubatch committed
-        CHECK(!llama_moe_routelog_decode_result(rc, 0, lg) && lg.failures == 0, "success is not a failure");
-        for (int r : { 2, 1, -1, -2, -3 }) CHECK(llama_moe_routelog_decode_result(rc, r, lg), "non-zero decode result is a failure");
+        CHECK(!llama_moe_routelog_decode_result(rc, 0, true, lg) && lg.failures == 0, "success is not a failure");
+        for (int r : { 2, 1, -1, -2, -3 }) CHECK(llama_moe_routelog_decode_result(rc, r, true, lg), "non-zero decode result is a failure");
         CHECK(lg.failures == 5, "each unsuccessful decode counted");
-        rc.suppress(true); const bool w = llama_moe_routelog_decode_result(rc, 2, lg); rc.suppress(false);
+        rc.suppress(true); const bool w = llama_moe_routelog_decode_result(rc, 2, true, lg); rc.suppress(false);
         CHECK(!w && lg.failures == 5, "failed warmup decode (suppressed) ignored");
         remove(jp); remove((std::string(jp) + ".failed").c_str());
         const std::string l = lg.finish();
@@ -84,7 +84,7 @@ static int update6_tests() {
         const std::string fj = slurp(std::string(jp) + ".failed");
         CHECK(fj.find("\"status\":\"failed\"") != std::string::npos, "failed session writes <path>.failed with status failed");
         remove((std::string(jp) + ".failed").c_str());
-        llama_moe_routelog off; llama_moe_routelog_ctx rc2; CHECK(!llama_moe_routelog_decode_result(rc2, 2, off) && off.failures == 0, "logging off: nothing recorded");
+        llama_moe_routelog off; llama_moe_routelog_ctx rc2; CHECK(!llama_moe_routelog_decode_result(rc2, 2, true, off) && off.failures == 0, "logging off: nothing recorded");
     }
     // a valid destination from an earlier run survives a failed session; periodic snapshots go to .partial; clean finish = complete
     {
@@ -94,7 +94,7 @@ static int update6_tests() {
         lg.add(1, 0, 8, 1, 1, (const char *) id1, 4, 4, (const char *) w1, 4, 4);     // triggers a periodic dump
         CHECK(slurp(jp) == "{\"keep\":1}\n", "periodic snapshot leaves the destination alone");
         CHECK(slurp(std::string(jp) + ".partial").find("\"status\":\"partial\"") != std::string::npos, "periodic snapshot is .partial");
-        llama_moe_routelog_ctx rc; rc.model_uid = 1; llama_moe_routelog_decode_result(rc, 2, lg);
+        llama_moe_routelog_ctx rc; rc.model_uid = 1; llama_moe_routelog_decode_result(rc, 2, true, lg);
         lg.finish();
         CHECK(slurp(jp) == "{\"keep\":1}\n", "failed session leaves the earlier destination untouched");
         remove(jp); remove((std::string(jp) + ".partial").c_str()); remove((std::string(jp) + ".failed").c_str());
@@ -103,6 +103,62 @@ static int update6_tests() {
         ok.finish();
         CHECK(slurp(jp).find("\"status\":\"complete\"") != std::string::npos, "clean finish publishes status complete");
         remove(jp);
+    }
+    // BLOCKING (round 7a): an invalid-only / non-finite-only / mixed non-finite session must not replace a valid destination
+    for (int kind = 0; kind < 3; ++kind) {
+        remove(jp); remove((std::string(jp) + ".failed").c_str());
+        { std::ofstream o(jp); o << "{\"keep\":1}\n"; }
+        llama_moe_routelog lg; lg.path = jp;
+        int32_t ids[2] = { kind == 0 ? -1 : 1, kind == 0 ? -1 : 2 }; float ws[2] = { kind == 1 ? NAN : 0.25f, kind == 1 ? NAN : (kind == 2 ? NAN : 0.5f) };
+        lg.add(1, 0, 8, 2, 1, (const char *) ids, 4, 8, (const char *) ws, 4, 8);
+        const std::string l = lg.finish();
+        CHECK(l.find("FAILED") != std::string::npos && l.find("ENGAGED") == std::string::npos, "invalid / non-finite session: FAILED");
+        CHECK(slurp(jp) == "{\"keep\":1}\n", "invalid / non-finite session keeps the earlier destination");
+        CHECK(slurp(std::string(jp) + ".failed").find("\"status\":\"failed\"") != std::string::npos, "...and writes .failed");
+        remove(jp); remove((std::string(jp) + ".failed").c_str());
+    }
+    // round 7d: a failed decode of an UNRELATED model neither voids nor is recorded against the calibrated model
+    {
+        llama_moe_routelog lg; lg.path = jp;
+        llama_moe_routelog_ctx rcA, rcB; rcA.model_uid = 1; rcB.model_uid = 2;
+        lg.add(1, 0, 8, 1, 1, (const char *) id1, 4, 4, (const char *) w1, 4, 4);
+        CHECK(!llama_moe_routelog_decode_result(rcB, -1, false, lg) && lg.failures == 0, "ineligible architecture ignored");
+        llama_moe_routelog_decode_result(rcB, -1, true, lg);
+        CHECK(lg.failures == 0, "failure of another model than the bound one ignored");
+        llama_moe_routelog_decode_result(rcA, -1, true, lg);
+        CHECK(lg.failures == 1, "failure of the bound model counted");
+        lg.finish(); remove(jp); remove((std::string(jp) + ".failed").c_str());
+    }
+    // BLOCKING (round 7b): a REAL scheduler run where the evaluation callback cancels after layer 0's routelog node
+    // (the scheduler then returns SUCCESS with later nodes unexecuted)
+    {
+        struct cancel { static bool cb(ggml_tensor * t, bool ask, void *) {
+            const bool mine = strcmp(t->name, "moe_routelog-0") == 0;
+            return ask ? mine : false;   // observe layer 0's node, then cancel
+        } };
+        ggml_backend_t cpu = ggml_backend_cpu_init();
+        ggml_init_params gp = { 1u << 20, nullptr, true };
+        ggml_context * c = ggml_init(gp);
+        ggml_tensor * ids = ggml_new_tensor_2d(c, GGML_TYPE_I32, 2, 1);
+        ggml_tensor * w = ggml_new_tensor_3d(c, GGML_TYPE_F32, 1, 2, 1);
+        ggml_set_input(ids); ggml_set_input(w);
+        llama_moe_routelog lg; lg.path = jp;
+        llama_moe_routelog_ctx rc; rc.model_uid = 1; rc.lg = &lg;
+        ggml_tensor * o0 = llama_moe_routelog_hook(c, w, ids, 0, 8, true, &rc, lg);
+        ggml_tensor * o1 = llama_moe_routelog_hook(c, o0, ids, 1, 8, true, &rc, lg);
+        ggml_tensor * o2 = ggml_scale(c, o1, 1.0f);
+        ggml_cgraph * gf = ggml_new_graph(c); ggml_build_forward_expand(gf, o2);
+        ggml_backend_sched_t sc = ggml_backend_sched_new(&cpu, nullptr, 1, 64, false, false);
+        rc.inner_cb = cancel::cb; rc.inner_ud = nullptr;
+        ggml_backend_sched_set_eval_callback(sc, llama_moe_routelog_eval_trampoline, &rc);
+        CHECK(ggml_backend_sched_alloc_graph(sc, gf), "sched alloc");
+        int32_t iv[2] = { 1, 2 }; float wv[2] = { 0.25f, 0.5f };
+        ggml_backend_tensor_set(ids, iv, 0, sizeof iv); ggml_backend_tensor_set(w, wv, 0, sizeof wv);
+        CHECK(ggml_backend_sched_graph_compute(sc, gf) == GGML_STATUS_SUCCESS, "cancelled split still reports SUCCESS");
+        // the log layer table is keyed per layer through hook nodes? the nodes use the process logger: see the failure on lg
+        CHECK(lg.failures == 1, "callback cancellation voids the session");
+        ggml_backend_sched_free(sc); ggml_free(c); ggml_backend_free(cpu);
+        remove(jp); remove((std::string(jp) + ".failed").c_str());
     }
     // finish() contract: success, empty, invalid-only, failed export, repeated finalization
     {
@@ -245,7 +301,7 @@ int main() {
         std::ifstream h(std::string(LLAMA_SRC_DIR) + "/src/llama-context.cpp");
         std::stringstream hs; hs << h.rdbuf();
         CHECK(hs.str().find("p.routelog = &routelog_ctx;") != std::string::npos &&
-              hs.str().find("llama_moe_routelog_decode_result(routelog_ctx, ret);") != std::string::npos &&
+              hs.str().find("llama_moe_routelog_decode_result(routelog_ctx, ret, model.arch == LLM_ARCH_DEEPSEEK41);") != std::string::npos &&
               hs.str().find("int llama_context::decode_impl(const llama_batch_ext & batch_inp) {") != std::string::npos &&
               hs.str().find("routelog_ctx.model_uid = model.routelog_uid;") != std::string::npos, "llama-context.cpp wires ctx, failure and model id");
         CHECK(gs.str().find("weights = llama_moe_routelog_hook(") != std::string::npos, "hook return value is used");
