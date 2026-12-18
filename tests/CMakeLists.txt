@@ -992,6 +992,7 @@ llama_build_and_test(test-fit-extra.cpp)
 llama_build_and_test(test-nv-p0.cpp)
 llama_build_and_test(test-moe-bank.cpp)
 llama_build_and_test(test-moe-bucket.cpp)
+llama_build_and_test(test-q4fast-v10-moe.cpp)
 llama_build_and_test(test-moe-ai-rows.cpp)   # fork AIPFIX D2: host AI+ slab kernel vs reference
 if (NOT GGML_BACKEND_DL AND GGML_CPU)
     llama_build_and_test(test-ai4-avx2.cpp test-ai4-avx2-levels.cpp)   # opt-in GGML_CPU_AI4_AVX2=1 AI+ unit CPU path vs the reference path

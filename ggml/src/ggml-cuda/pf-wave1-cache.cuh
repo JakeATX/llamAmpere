@@ -45,6 +45,7 @@ enum ggml_cuda_pf_act_kind : int {
     GGML_CUDA_PF_ACT_AI4         = 2, // ai4_quantize_variant (dense + MoE ne11==1, contiguous F32)
     GGML_CUDA_PF_ACT_AI65_S128   = 3, // launch_ai65nl_act_s128 (contiguous F32)
     GGML_CUDA_PF_ACT_MMQ_SCATTER = 4, // quantize_scatter_mmq_q8_1_cuda (MoE dedup_bcast gate/up)
+    GGML_CUDA_PF_ACT_AIF_V3      = 5, // k_aif35v3_prep_q8_1 / k_aif25v3_prep_q8_1 (prefill gate/up reuse)
 };
 
 // Lookup or reserve a persistent activation cache slot for the current graph epoch and stream.

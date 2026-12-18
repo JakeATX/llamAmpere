@@ -191,6 +191,7 @@
 #include "ggml-cuda/ait5a16.cuh"
 #include "ggml-cuda/ai4-swiglu-epi.cuh"
 #include "ggml-cuda/ai4-qwen4-moeglu.cuh"
+#include "ggml-cuda/q4fast-v10-moe.cuh"
 #include "ggml-cuda/moe-prefill-var.cuh"
 #include "ggml-cuda/vgemv-exp.cuh"
 #include "ggml-cuda/ait-mm.cuh"
@@ -20871,6 +20872,22 @@ static int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph 
         }
     }
 
+    if (node->op == GGML_OP_MUL_MAT_ID && ggml_cuda_q4_v10_aif_moeglu_enabled() &&
+            !ggml_cuda_moe_cache_device_supports(node, cuda_ctx->device) &&
+            (i + 1 >= cgraph->n_nodes || !ggml_cuda_moe_cache_device_supports(cgraph->nodes[i + 1], cuda_ctx->device))) {
+        const auto is_local = +[](const ggml_backend_cuda_context & c, const ggml_tensor * t) -> bool {
+            if (t == nullptr || t->buffer == nullptr || !ggml_backend_buffer_is_cuda(t->buffer)) {
+                return false;
+            }
+            const auto * bctx = static_cast<const ggml_backend_cuda_buffer_context *>(t->buffer->context);
+            return bctx != nullptr && bctx->device == c.device;
+        };
+        const int n_v10_mg = ggml_cuda_try_fuse_q4_v10_aif_moeglu(cuda_ctx, cgraph, i, is_local);
+        if (n_v10_mg > 0) {
+            return n_v10_mg;
+        }
+    }
+
     if (node->op == GGML_OP_MUL_MAT_ID && ggml_cuda_moe_prefill_var_enabled() &&
             !ggml_cuda_moe_cache_device_supports(node, cuda_ctx->device) &&
             (i + 1 >= cgraph->n_nodes || !ggml_cuda_moe_cache_device_supports(cgraph->nodes[i + 1], cuda_ctx->device))) {
@@ -21044,6 +21061,20 @@ static int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph 
         }
     }
 
+    if ((node->op == GGML_OP_CONT || node->op == GGML_OP_CPY || node->op == GGML_OP_GET_ROWS) && ggml_cuda_q4_v10_b2_fuse_enabled()) {
+        const auto is_local = +[](const ggml_backend_cuda_context & c, const ggml_tensor * t) -> bool {
+            if (t == nullptr || t->buffer == nullptr || !ggml_backend_buffer_is_cuda(t->buffer)) {
+                return false;
+            }
+            const auto * bctx = static_cast<const ggml_backend_cuda_buffer_context *>(t->buffer->context);
+            return bctx != nullptr && bctx->device == c.device;
+        };
+        const int n_b2_rm = ggml_cuda_try_fuse_q4_v10_b2_remap(cuda_ctx, cgraph, i, is_local);
+        if (n_b2_rm > 0) {
+            return n_b2_rm;
+        }
+    }
+
     if (node->op == GGML_OP_MUL) {
         ggml_cuda_moe_weighted_reduction_match match;
         if (ggml_cuda_match_moe_weighted_reduction(cgraph, i, match)) {
@@ -21066,6 +21097,63 @@ static int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph 
     }
 
     if (node->op == GGML_OP_ADD) {
+        if (ggml_cuda_q4_v10_b2_fuse_enabled() && cuda_ctx->stream_context().concurrent_events.empty() &&
+                i + 1 < cgraph->n_nodes && node->type == GGML_TYPE_F32 && ggml_is_contiguous(node) &&
+                node->ne[3] == 1 && (node->flags & GGML_TENSOR_FLAG_OUTPUT) == 0 &&
+                ggml_node_get_use_count(cgraph, i) == 1 &&
+                node->src[0] != nullptr && node->src[1] != nullptr &&
+                node->src[0]->type == GGML_TYPE_F32 && node->src[1]->type == GGML_TYPE_F32 &&
+                ggml_is_contiguous(node->src[0]) && ggml_is_contiguous(node->src[1]) &&
+                ggml_are_same_shape(node->src[0], node) && ggml_are_same_shape(node->src[1], node)) {
+            ggml_cuda_moe_weighted_reduction_match match;
+            if (ggml_cuda_match_moe_weighted_reduction(cgraph, i + 1, match) &&
+                    match.experts == node && match.expert_scale == nullptr && match.bank_ids == nullptr) {
+                bool ext_read = false;
+                for (int j = i + 1 + match.node_count; j < cgraph->n_nodes; ++j) {
+                    const ggml_tensor * nd = cgraph->nodes[j];
+                    for (int s = 0; s < GGML_MAX_SRC; ++s) {
+                        if (nd->src[s] == node) {
+                            ext_read = true;
+                            break;
+                        }
+                    }
+                    if (ext_read) break;
+                }
+                const auto is_local_t = [&](const ggml_tensor * t) {
+                    return t != nullptr && t->buffer != nullptr && ggml_backend_buffer_is_cuda(t->buffer) &&
+                        static_cast<const ggml_backend_cuda_buffer_context *>(t->buffer->context)->device == cuda_ctx->device;
+                };
+                const auto overlaps_t = [](const ggml_tensor * a, const ggml_tensor * b) {
+                    const char * ap = (const char *) a->data, * bp = (const char *) b->data;
+                    return ap < bp + ggml_nbytes(b) && bp < ap + ggml_nbytes(a);
+                };
+                const ggml_tensor * hot  = node->src[0];
+                const ggml_tensor * cold = node->src[1];
+                if (!ext_read && is_local_t(hot) && is_local_t(cold) && is_local_t(match.weights)) {
+                    ggml_cuda_moe_combine_match cm;
+                    if (ggml_cuda_match_moe_combine(cgraph, i + match.node_count, cm) &&
+                            is_local_t(cm.add) && is_local_t(cm.gate_mm) && is_local_t(cm.shexp) &&
+                            !overlaps_t(cm.gate_mm, hot) && !overlaps_t(cm.gate_mm, cold) &&
+                            !overlaps_t(cm.gate_mm, match.weights) && !overlaps_t(cm.gate_mm, cm.shexp) &&
+                            !overlaps_t(cm.add, cm.gate_mm) && !overlaps_t(cm.add, hot) &&
+                            !overlaps_t(cm.add, cold) && !overlaps_t(cm.add, match.weights) &&
+                            (!overlaps_t(cm.add, cm.shexp) ||
+                             (cm.add->data == cm.shexp->data && cm.add->nb[1] == cm.shexp->nb[1]))) {
+                        if (!ggml_cuda_compute_forward(*cuda_ctx, cm.gate_mm)) {
+                            GGML_ABORT("q4_v10 b2 add combine: gate logit matmul failed");
+                        }
+                        ggml_cuda_op_q4_v10_b2_add_reduce(*cuda_ctx, hot, cold, match.weights, cm.add, cm.gate_mm, cm.shexp);
+                        return cm.add_idx - i;
+                    }
+                    const int out_idx = i + match.node_count;
+                    if (is_local_t(match.dst) &&
+                            ggml_cuda_check_fusion_memory_ranges(cgraph, i, 1 + match.node_count, &out_idx, 1)) {
+                        ggml_cuda_op_q4_v10_b2_add_reduce(*cuda_ctx, hot, cold, match.weights, match.dst);
+                        return match.node_count;
+                    }
+                }
+            }
+        }
         const int n_prefill = ggml_cuda_try_fuse_prefill_norm(cuda_ctx, cgraph, i, look_graph, look_skip_begin, look_skip_end);
         if (n_prefill > 0) {
             return n_prefill;
@@ -25659,6 +25747,33 @@ static void ggml_backend_cuda_graph_optimize(ggml_backend_t backend, ggml_cgraph
         }
     }
 
+    if (!disable_fusion && ggml_cuda_q4_v10_aif_moeglu_enabled()) {
+        for (int i = 0; i < cgraph->n_nodes; ++i) {
+            const int n = ggml_cuda_try_fuse_q4_v10_aif_moeglu(nullptr, cgraph, i);
+            if (n > 0) {
+                ggml_tensor * n0  = cgraph->nodes[i];
+                ggml_tensor * n1  = cgraph->nodes[i + 1];
+                ggml_tensor * out = cgraph->nodes[i + n];
+                params->add_alloc_dep(params->user_data, n0->src[0], out);
+                params->add_alloc_dep(params->user_data, n1->src[0], out);
+                params->add_alloc_dep(params->user_data, n0->src[1], out);
+                params->add_alloc_dep(params->user_data, n0->src[2], out);
+                i += n;
+            }
+        }
+    }
+
+    if (!disable_fusion && ggml_cuda_q4_v10_b2_fuse_enabled()) {
+        for (int i = 0; i < cgraph->n_nodes; ++i) {
+            q4_v10_b2_remap_match rm;
+            if (ggml_cuda_match_q4_v10_b2_remap(cgraph, i, rm)) {
+                params->add_alloc_dep(params->user_data, const_cast<ggml_tensor *>(rm.ids_in),  rm.dst);
+                params->add_alloc_dep(params->user_data, const_cast<ggml_tensor *>(rm.map_f32), rm.dst);
+                i += rm.node_count - 1;
+            }
+        }
+    }
+
     if (!disable_fusion && ggml_cuda_moe_prefill_var_enabled()) {
         for (int i = 0; i < cgraph->n_nodes; ++i) {
             const int n = ggml_cuda_try_fuse_moe_prefill_var_gu(nullptr, cgraph, i);
@@ -25872,6 +25987,31 @@ static void ggml_backend_cuda_graph_optimize(ggml_backend_t backend, ggml_cgraph
                         ggml_cuda_get_mul_mat_id_scale(cgraph->nodes[i + 6], cgraph->nodes[i + 7], cgraph->nodes[i + 8], up_scale, cgraph->nodes[i + 5])) {
                     add_alloc_deps(i, i + 10);
                     i += 10;
+                    continue;
+                }
+            }
+
+            if (ggml_cuda_q4_v10_b2_fuse_enabled() && cgraph->nodes[i]->op == GGML_OP_ADD &&
+                    i + 1 < cgraph->n_nodes && cgraph->nodes[i]->src[0] != nullptr && cgraph->nodes[i]->src[1] != nullptr) {
+                ggml_cuda_moe_weighted_reduction_match b2m;
+                if (ggml_cuda_match_moe_weighted_reduction(cgraph, i + 1, b2m) &&
+                        b2m.experts == cgraph->nodes[i] && b2m.expert_scale == nullptr && b2m.bank_ids == nullptr) {
+                    params->add_alloc_dep(params->user_data, cgraph->nodes[i], b2m.dst);
+                    params->add_alloc_dep(params->user_data, cgraph->nodes[i]->src[0], b2m.dst);
+                    params->add_alloc_dep(params->user_data, cgraph->nodes[i]->src[1], b2m.dst);
+                    params->add_alloc_dep(params->user_data, const_cast<ggml_tensor *>(b2m.weights), b2m.dst);
+                    ggml_cuda_moe_combine_match combine;
+                    if (ggml_cuda_match_moe_combine(cgraph, i + b2m.node_count, combine)) {
+                        for (const ggml_tensor * t : { (const ggml_tensor *) cgraph->nodes[i],
+                                                       (const ggml_tensor *) cgraph->nodes[i]->src[0],
+                                                       (const ggml_tensor *) cgraph->nodes[i]->src[1],
+                                                       b2m.weights, (const ggml_tensor *) combine.gate_mm }) {
+                            if (t != nullptr) {
+                                params->add_alloc_dep(params->user_data, const_cast<ggml_tensor *>(t), combine.add);
+                            }
+                        }
+                    }
+                    i += b2m.node_count;
                     continue;
                 }
             }
