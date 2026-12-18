@@ -2045,7 +2045,7 @@ static int test_nemochonk_forced_reject(const size_t seed, const float stdev) {
 #else
         setenv("LLAMA_M5_GDN_PLAIN", plain, 1);
 #endif
-        for (uint32_t k : { 1u, 3u, 5u }) {
+        for (uint32_t k : { 1u, 2u, 3u }) {
             gguf_context_ptr gguf_ctx = get_gguf_ctx(arch, true);
             llama_model_ptr model = get_model(gguf_ctx.get(), nullptr, seed, stdev, {});
             llama_context_params cp = llama_context_default_params();
