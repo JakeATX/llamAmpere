@@ -1679,6 +1679,13 @@ int main(int argc, char ** argv) {
             }
         }
     }
+    { // [ENCFIX-C #25] every output vs every input and vs each other, before anything is opened or replaced
+        const std::string clash = amp::amp_find_path_alias(
+            { { "--out", dry_run ? std::string() : out_path }, { "--dump-plan", dump_plan_path }, { "--m5-report", m5_report_path } },
+            { { "--model", model_path }, { "--ple", ple_path }, { "--plan-file", plan_file_path }, { "--cal", cal_path }, { "--calib-file", calib_file },
+              { "--probe-file", probe_file }, { "--yaqa", yaqa_path }, { "--polish-calib-file", polish_calib_file }, { "--m5-plan", m5_plan_path } });
+        if (!clash.empty()) { fprintf(stderr, "ERROR: %s\n", clash.c_str()); return 2; }
+    }
     if (model_path.empty() || (!dry_run && out_path.empty())) {
         fprintf(stderr, "ERROR: -m/--model and -o/--out (or --dry-run) are required\n");
         print_usage(argv[0]);

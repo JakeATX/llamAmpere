@@ -92,3 +92,36 @@ inline std::array<uint8_t, 32> amp_bind_shard_identity(const std::array<uint8_t,
 }
 
 } // namespace amp
+
+// ---- item 25: output path aliases -----------------------------------------------------------------------
+// One central check for every output the encoder creates or replaces against every input it reads and against each other.
+// Equivalent filesystem paths (symlinks, ..) and hard links (same inode) count as aliases. Empty paths are ignored.
+namespace amp {
+
+struct AmpPathRole { std::string label; std::string path; };
+
+inline bool amp_paths_alias(const std::string & a, const std::string & b) {
+    namespace fs = std::filesystem;
+    if (a.empty() || b.empty()) return false;
+    std::error_code e1, e2, e3;
+    const fs::path pa = fs::weakly_canonical(fs::path(a), e1);
+    const fs::path pb = fs::weakly_canonical(fs::path(b), e2);
+    if (!e1 && !e2 && pa == pb) return true;
+    if (fs::exists(a, e1) && fs::exists(b, e2) && fs::equivalent(a, b, e3)) return true;
+    return fs::path(a).lexically_normal() == fs::path(b).lexically_normal();
+}
+
+// Returns a message naming the first clash, or "" when there is none.
+inline std::string amp_find_path_alias(const std::vector<AmpPathRole> & outputs, const std::vector<AmpPathRole> & inputs) {
+    for (size_t i = 0; i < outputs.size(); ++i) {
+        for (const auto & in : inputs) {
+            if (amp_paths_alias(outputs[i].path, in.path)) return outputs[i].label + " '" + outputs[i].path + "' aliases the input " + in.label + " '" + in.path + "'";
+        }
+        for (size_t j = i + 1; j < outputs.size(); ++j) {
+            if (amp_paths_alias(outputs[i].path, outputs[j].path)) return outputs[i].label + " '" + outputs[i].path + "' aliases the output " + outputs[j].label + " '" + outputs[j].path + "'";
+        }
+    }
+    return std::string();
+}
+
+} // namespace amp

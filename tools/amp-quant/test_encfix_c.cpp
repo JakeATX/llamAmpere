@@ -115,6 +115,26 @@ static void test_shard_binding() {
     printf("  [PASS] test_shard_binding\n");
 }
 
+static void test_path_alias() {
+    namespace fs = std::filesystem;
+    const fs::path dir = fs::temp_directory_path() / "encfix_c_alias";
+    fs::remove_all(dir); fs::create_directories(dir / "sub");
+    write_file(dir / "plan.txt", std::vector<char>(8, 'p'));
+    fs::create_hard_link(dir / "plan.txt", dir / "plan_hl.txt");
+    fs::create_symlink(dir / "plan.txt", dir / "plan_sl.txt");
+    using R = amp::AmpPathRole;
+    const std::string pl = (dir / "plan.txt").string();
+    CHECK(!amp::amp_find_path_alias({ { "--dump-plan", pl } }, { { "--m5-plan", pl } }).empty(), "dump-plan == m5-plan is refused (the review's trigger)");
+    CHECK(!amp::amp_find_path_alias({ { "--dump-plan", (dir / "plan_hl.txt").string() } }, { { "--m5-plan", pl } }).empty(), "hard link is an alias");
+    CHECK(!amp::amp_find_path_alias({ { "--dump-plan", (dir / "plan_sl.txt").string() } }, { { "--m5-plan", pl } }).empty(), "symlink is an alias");
+    CHECK(!amp::amp_find_path_alias({ { "--out", (dir / "sub" / ".." / "plan.txt").string() } }, { { "--m5-plan", pl } }).empty(), "dotdot path is an alias");
+    CHECK(!amp::amp_find_path_alias({ { "--out", (dir / "o.gguf").string() }, { "--m5-report", (dir / "o.gguf").string() } }, {}).empty(), "two outputs on one path");
+    CHECK(amp::amp_find_path_alias({ { "--out", (dir / "o.gguf").string() }, { "--dump-plan", "" } }, { { "--model", pl }, { "--ple", "" } }).empty(), "distinct paths and empty paths pass");
+    (void) sizeof(R);
+    fs::remove_all(dir);
+    printf("  [PASS] test_path_alias\n");
+}
+
 int main() {
     printf("=== test-encfix-c ===\n");
     test_mtp_inventory();
@@ -122,6 +142,7 @@ int main() {
     test_nvfp4_shift();
     test_full_content_fingerprint();
     test_shard_binding();
+    test_path_alias();
     if (g_failures) { fprintf(stderr, "=== FAILED (%d) ===\n", g_failures); return 1; }
     printf("=== ALL TESTS PASSED ===\n");
     return 0;
