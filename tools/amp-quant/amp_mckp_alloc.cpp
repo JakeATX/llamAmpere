@@ -962,6 +962,10 @@ AmpAllocResult amp_allocate_mixed_precision(
                 fl = std::max(fl, (est_target_bpw >= 4.0) ? 6.5 : 5.0);
             }
         }
+        // Guardrail 5d: Never crush attention or recurrent/GDN projections below 4-bit (tiny byte cost, high KLD sensitivity).
+        if (!is_routed_moe_3d && (ti.role_flags & (AMP_ROLE_ATTN | AMP_ROLE_SSM_GDN)) != 0u) {
+            fl = std::max(fl, 4.0);
+        }
         // When --unpair-swiglu-hi is active (>= 4.0 bpw), never let either unpaired SwiGLU side drop below 4-bit.
         if (unpair_hi_active &&
             (paired_partner.count(idx) ||

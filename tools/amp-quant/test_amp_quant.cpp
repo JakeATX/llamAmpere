@@ -6711,12 +6711,27 @@ static void test_mckp_joint_moe_bucket_auto(const char * argv0) {
         add_mm_layer(3, 0.025, true, 0u);                  // Medium-low-sens heavily skewed (K_gate=2048, K_down=768)
         add_mm_layer(4, 0.010, false, amp::AMP_ROLE_MTP);  // Unobserved MTP layer -> must NOT be split
 
+        // [Allocator Fix] Verify default quant_unobserved=true (MTP not left in BF16) + hard >=4-bit attention floor even at 2.8 bpw
+        amp::AmpAllocTensorInfo attn_ti;
+        attn_ti.name       = "blk.35.attn_q.weight";
+        attn_ti.src_type   = GGML_TYPE_BF16;
+        attn_ti.ne[0] = 2048; attn_ti.ne[1] = 2048; attn_ti.ne[2] = 1; attn_ti.ne[3] = 1;
+        attn_ti.layer_idx  = 35;
+        attn_ti.role_flags = amp::AMP_ROLE_ATTN;
+        attn_ti.is_linear  = true;
+        attn_ti.is_moe_3d  = false;
+        attn_ti.observed   = true;
+        mm_tensors.push_back(attn_ti);
+        amp::AmpProbeRecord attn_pr;
+        attn_pr.tensor_name = attn_ti.name; attn_pr.probe_rel_mse = 0.015; attn_pr.delta_kld = 0.0001; attn_pr.layer_idx = 35; attn_pr.is_measured = 1u;
+        mm_probes.push_back(attn_pr);
+
         amp::AmpAllocOptions mm_opts;
-        mm_opts.target_bpw        = 3.25;
-        mm_opts.n_layers_total    = 12;
+        mm_opts.target_bpw        = 2.80;
+        mm_opts.n_layers_total    = 40;
         mm_opts.protect_early_moe = false;
-        mm_opts.quant_unobserved  = true;
         mm_opts.moe_bucket_auto   = true;
+        // Note: mm_opts.quant_unobserved intentionally left at default (true)!
         mm_opts.moe_layer_expert_scores[2] = std::vector<double>(20, 100.0);
         {
             std::vector<double> s3(20, 40.0);
@@ -6725,6 +6740,12 @@ static void test_mckp_joint_moe_bucket_auto(const char * argv0) {
         }
         const auto mm_res = amp::amp_allocate_mixed_precision(mm_tensors, nullptr, &mm_probes, mm_opts);
         AMP_CHECK(mm_res.ok, "UpgradeB P0#1: mismatched K_gate=2048 / K_down=768 allocation succeeds");
+        AMP_CHECK(mm_res.target_types.count("blk.4.ffn_gate_exps.weight") &&
+                  mm_res.target_types.at("blk.4.ffn_gate_exps.weight") != GGML_TYPE_BF16,
+                  "AllocatorFix: unobserved MTP MoE tensor is quantized by default (not left in BF16)");
+        AMP_CHECK(mm_res.target_types.count("blk.35.attn_q.weight") &&
+                  amp::amp_format_eff_bpw(mm_res.target_types.at("blk.35.attn_q.weight")) >= 4.0,
+                  "AllocatorFix: attention projection enforces hard >=4-bit floor even at 2.8 bpw");
         AMP_CHECK(mm_res.auto_bucket_plans.count(3) == 1u,
                   "UpgradeB P0#1: skewed mismatched K_gate=2048/K_down=768 layer retains 2-bucket split candidates");
         if (mm_res.auto_bucket_plans.count(3) == 1u) {

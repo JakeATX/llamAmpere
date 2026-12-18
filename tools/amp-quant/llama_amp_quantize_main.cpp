@@ -991,7 +991,7 @@ int main(int argc, char ** argv) {
     bool        always_on_ai8h   = false; // --always-on-ai8h
     bool        experts_ai8h     = false; // --experts-ai8h
     bool        allow_ait3       = true;  // --no-ait3 sets false
-    bool        quant_unobserved = false; // --quant-unobserved
+    bool        quant_unobserved = true; // Default ON: never waste GiBs leaving unobserved MTP weights in BF16 (disable via --no-quant-unobserved)
     bool        unpair_swiglu_hi = false; // --unpair-swiglu-hi
     bool        protect_agentic  = false; // --agentic-protect
     bool        keep_routers_f32 = false; // --keep-routers-f32

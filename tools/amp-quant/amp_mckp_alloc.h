@@ -65,7 +65,7 @@ struct AmpAllocOptions {
     double      expert_kld_weight  = 1000.0; // with always_on_ai8h (and !experts_ai8h): routed-expert sensitivity multiplier so always-on tensors trim AI8H->AI65NL before calibrated experts drop below AI65NL
     bool        always_on_ai8h     = false; // Fixed AI8H (8.25 bpw) for structural/MTP non-FFN linears; calibrated non-FFN linears (attn, ssm_out, output, latent/routed proj) choose AI65NL vs AI8H; bulk FFN (MoE _exps and dense ffn_{gate,up,down}) stays on main ladder.
     bool        experts_ai8h       = false; // Allow AI8H (8.25 bpw) as a top rung on the MoE expert MCKP ladder (uses true sensitivity weight 1.0)
-    bool        quant_unobserved   = false; // Quantize unobserved non-lookup 2D/3D weights (e.g. MTP layer) to AI65NL (FFN/experts) / Q8_0 or AI8H (non-FFN) instead of leaving BF16
+    bool        quant_unobserved   = true;  // Default ON: quantize unobserved non-lookup 2D/3D weights (e.g. MTP layer) to AI65NL (FFN/experts) / Q8_0 or AI8H (non-FFN) instead of wasting BF16 bytes
     bool        protect_agentic    = false; // Umbrella compounding-drift protection: implies keep_routers_f32, keep_indexers_bf16, keep_hc_shexp_q8, and protects recurrent/GDN projections >= 6.5 bpw (at >= 4.0 bpw)
     bool        keep_routers_f32   = false; // Keep MoE routers (ffn_gate_inp) in unquantized source precision (F32/BF16) instead of Q8_0
     bool        keep_indexers_bf16 = false; // Keep sparse/Lightning indexers (index_*/indexer.*) in unquantized source precision (BF16/F16/F32)
