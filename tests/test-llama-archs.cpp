@@ -2032,6 +2032,79 @@ static int test_nemochonk_rollback(const size_t seed, const float stdev) {
     return n_fail;
 }
 
+// [M5-DRAFT] forced reject, as the server does it: the verify batch is [last accepted token, k drafted tokens]; all k drafts are
+// rejected (seq_rm from the first draft on, the batch's first row stays). Then the real continuation is decoded and compared with a
+// control that never drafted (prefix + the accepted token in one batch). A wrong recurrent / conv state gives a large nmse; pure
+// batch-shape rounding gives about 1e-13 (the rolled path and the control run different batch shapes, so bit-exact is not expected).
+static int test_nemochonk_forced_reject(const size_t seed, const float stdev) {
+    const llm_arch arch = LLM_ARCH_NEMOCHONK;
+    int n_fail = 0;
+    for (const char * plain : { "0", "1" }) {
+#ifdef _WIN32
+        _putenv_s("LLAMA_M5_GDN_PLAIN", plain);
+#else
+        setenv("LLAMA_M5_GDN_PLAIN", plain, 1);
+#endif
+        for (uint32_t k : { 1u, 2u, 3u }) {
+            gguf_context_ptr gguf_ctx = get_gguf_ctx(arch, true);
+            llama_model_ptr model = get_model(gguf_ctx.get(), nullptr, seed, stdev, {});
+            llama_context_params cp = llama_context_default_params();
+            cp.n_ctx = 0; cp.n_threads = 4; cp.n_threads_batch = 4; cp.n_ubatch = 64; cp.n_rs_seq = 3;
+            llama_context_ptr lctx(llama_init_from_model(model.get(), cp));
+            if (!lctx) {
+                throw std::runtime_error("failed to create llama context");
+            }
+            const uint32_t n_vocab = llama_vocab_n_tokens(llama_model_get_vocab(model.get()));
+            std::vector<llama_token> pre, draft, real;
+            for (uint32_t i = 0; i < 8; i++) { pre.push_back((llama_token) ((5*i + 1) % n_vocab)); }
+            for (uint32_t i = 0; i < k + 1; i++) { draft.push_back((llama_token) ((13*i + 2) % n_vocab)); }
+            for (uint32_t i = 0; i < 4; i++) { real.push_back((llama_token) ((17*i + 9) % n_vocab)); }
+            auto decode = [&](const std::vector<llama_token> & toks, llama_pos p0, std::vector<float> * out) {
+                common_batch batch(lctx.get());
+                for (size_t i = 0; i < toks.size(); i++) {
+                    batch.add(toks[i], p0 + (llama_pos) i, 0, true);
+                }
+                if (llama_process(lctx.get(), LLAMA_PROCESS_TYPE_DECODE, batch.get())) {
+                    throw std::runtime_error("failed to decode batch");
+                }
+                if (out) {
+                    for (size_t i = 0; i < toks.size(); i++) {
+                        const float * l = llama_get_logits_ith(lctx.get(), (int32_t) i);
+                        out->insert(out->end(), l, l + n_vocab);
+                    }
+                }
+            };
+            llama_memory_t mem = llama_get_memory(lctx.get());
+            llama_memory_clear(mem, true);
+            decode(pre, 0, nullptr);
+            decode(draft, (llama_pos) pre.size(), nullptr);
+            const bool rm_ok = llama_memory_seq_rm(mem, 0, (llama_pos) pre.size() + 1, -1);
+            std::vector<float> rolled;
+            decode(real, (llama_pos) pre.size() + 1, &rolled);
+            llama_memory_clear(mem, true);
+            std::vector<llama_token> acc = pre;
+            acc.push_back(draft[0]);
+            decode(acc, 0, nullptr);
+            std::vector<float> ctrl;
+            decode(real, (llama_pos) acc.size(), &ctrl);
+            double maxd = 0.0;
+            for (size_t i = 0; i < std::min(rolled.size(), ctrl.size()); i++) {
+                maxd = std::max(maxd, (double) std::fabs(rolled[i] - ctrl[i]));
+            }
+            const bool ok = rm_ok && rolled.size() == ctrl.size() && nmse(ctrl, rolled) <= 1e-10;
+            printf("nemochonk forced reject (k=%u drafted, all rejected), plain gdn %s: seq_rm %s, max|logit diff| %.3e, nmse %.2e %s\n",
+                    k, plain, rm_ok ? "ok" : "REFUSED", maxd, nmse(ctrl, rolled), ok ? "OK" : "FAIL");
+            n_fail += !ok;
+        }
+    }
+#ifdef _WIN32
+    _putenv_s("LLAMA_M5_GDN_PLAIN", "0");
+#else
+    unsetenv("LLAMA_M5_GDN_PLAIN");
+#endif
+    return n_fail;
+}
+
 // [M5-PORT] NemoChonk MTP block (a third layer: sparse attention + expert FFN on one stream), trunk + draft contexts. The draft
 // context decodes (token i+1, trunk hidden state i) for a run of positions in ONE batch and one position per batch; the two
 // must agree, which exercises the draft graph, its own attention + indexer cache and the sparse selection (top-k 8).
@@ -2221,6 +2294,7 @@ int main(int argc, char ** argv) {
         if (arch_matches(arch_filter, LLM_ARCH_NEMOCHONK)) {
             rc |= test_nemochonk_multiseq(seed, stdev) != 0;
             rc |= test_nemochonk_rollback(seed, stdev) != 0;
+            rc |= test_nemochonk_forced_reject(seed, stdev) != 0;
             rc |= test_nemochonk_mtp(seed, stdev) != 0;
         }
         return rc;

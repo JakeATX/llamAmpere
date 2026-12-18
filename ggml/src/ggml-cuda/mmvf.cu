@@ -723,6 +723,29 @@ void ggml_cuda_mul_mat_vec_f(ggml_backend_cuda_context & ctx, const ggml_tensor 
     const enum ggml_prec prec = fast_fp16_available(cc) && !(fusion && fusion->gate) ? ggml_prec_get_acc(dst) : GGML_PREC_F32;
 
     const float   * src1_d =       (const float   *) src1->data;
+
+    // [M5-DRAFT] LLAMA_M5_BF16_ACT_ROUND=1 (default off): this vector kernel reads F32 activations, while the N >= 2 tensor-core / cuBLAS
+    // routes round them to BF16 first, so a token row differs between decode and prefill / verify (KLD ~0.0017 on Nano). Round the single
+    // activation column to BF16 and back with the same round-to-nearest-even converters the GEMM route uses. Done here so every caller
+    // (plain, fused, any route) gets it.
+    static const bool bf16_act_round = [] {
+        const char * e = getenv("LLAMA_M5_BF16_ACT_ROUND");
+        return e != nullptr && atoi(e) != 0;
+    }();
+    ggml_cuda_pool_alloc<nv_bfloat16> m5_act_bf(ctx.pool());
+    ggml_cuda_pool_alloc<float>       m5_act_f (ctx.pool());
+    if (bf16_act_round && src0->type == GGML_TYPE_BF16 && !ids && ne11 == 1 && ne12 == 1 && ne13 == 1 && nb10 == sizeof(float)) {
+        static std::atomic<bool> engaged{false};
+        if (!engaged.exchange(true)) {
+            GGML_LOG_WARN("%s: [M5-DRAFT] ENGAGED LLAMA_M5_BF16_ACT_ROUND=1: 1-token BF16 matmuls round their activations to BF16 like the N >= 2 GEMM route (first: %s)\n",
+                    __func__, src0->name);
+        }
+        m5_act_bf.alloc(ne10);
+        m5_act_f.alloc(ne10);
+        ggml_get_to_bf16_cuda(GGML_TYPE_F32)(src1_d, m5_act_bf.get(), ne10, ctx.stream());
+        ggml_get_to_fp32_cuda(GGML_TYPE_BF16)(m5_act_bf.get(), m5_act_f.get(), ne10, ctx.stream());
+        src1_d = m5_act_f.get();
+    }
     const int32_t *  ids_d = ids ? (const int32_t *)  ids->data : nullptr;
     float         *  dst_d =       (float         *)  dst->data;
 

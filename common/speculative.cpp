@@ -9017,6 +9017,15 @@ common_speculative_init_result::common_speculative_init_result(
         }
 
         pimpl->context.reset(ctx_dft);
+
+        // [M5-DRAFT] NemoChonk: the model's own MTP block (last block of the target file; no extra drafter file, no training)
+        char arch_name[64] = {0};
+        if (llama_model_meta_val_str(model_tgt, "general.architecture", arch_name, sizeof(arch_name)) > 0 &&
+                std::strcmp(arch_name, "nemochonk") == 0) {
+            LOG_INF("%s: [M5-DRAFT] ENGAGED NemoChonk MTP drafter: the target's own MTP block (blk.%d), %d MTP layer(s), reuses the target output head; "
+                    "acceptance is logged per request ('draft acceptance' line) and in the [spec-tpm] end line\n",
+                    __func__, (int) llama_model_n_layer(model_tgt), (int) llama_model_n_layer_nextn(model_tgt));
+        }
     }
 }
 
