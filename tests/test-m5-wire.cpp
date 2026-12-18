@@ -9,6 +9,7 @@
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <random>
 #include <vector>
 
@@ -22,7 +23,7 @@ static void fill(ggml_tensor * t, std::mt19937 & g, float lo, float hi) {
     std::uniform_real_distribution<float> d(lo, hi);
     std::vector<float> v(ggml_nelements(t));
     for (auto & x : v) { x = d(g); }
-    ggml_backend_tensor_set(t, v.data(), 0, v.size() * sizeof(float));
+    memcpy(t->data, v.data(), v.size() * sizeof(float));
 }
 
 int main() {
@@ -66,15 +67,15 @@ int main() {
 
     // the NextN host extraction copies consecutive rows of a contiguous tensor: emulate exactly that
     std::vector<float> got(E * T), want(E * T);
-    ggml_backend_tensor_get(rows, got.data(), 0, got.size() * sizeof(float));
-    ggml_backend_tensor_get(ref,  want.data(), 0, want.size() * sizeof(float));
+    memcpy(got.data(), rows->data, got.size() * sizeof(float));
+    memcpy(want.data(), ref->data, want.size() * sizeof(float));
     double worst = 0;
     for (size_t i = 0; i < got.size(); ++i) { worst = std::max(worst, (double) std::fabs(got[i] - want[i])); }
     printf("rows copied one after the other vs plain reads: max abs diff %.3g\n", worst);
     CHECK(worst < 1e-4);
     // the strided view read as consecutive bytes (the bug) must differ for rows >= 1: the test has teeth
     std::vector<float> raw(E * T);
-    ggml_backend_tensor_get(r0, raw.data(), 0, raw.size() * sizeof(float)); // reads the first E*T floats of the parent
+    memcpy(raw.data(), r0->data, raw.size() * sizeof(float)); // reads the first E*T floats of the parent
     double bad = 0;
     for (int64_t i = E; i < E * T; ++i) { bad = std::max(bad, (double) std::fabs(raw[i] - want[i])); }
     CHECK(bad > 1e-2);
