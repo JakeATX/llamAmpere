@@ -129,6 +129,11 @@ public:
     bool   ssd_skip_enabled() const;
     void   set_decode_weights(int32_t il, ggml_tensor * weights) const;
 
+    // Decode-only Cache-Prior router bonus (LLAMA_MOE_CACHE_PRIOR_BONUS / _RAM_BONUS > 0, default OFF):
+    // additive selection bonus [n_expert] F32 for VRAM / warm RAM-tier experts; prompt processing stays 100% unbiased.
+    bool          cache_prior_enabled() const;
+    ggml_tensor * get_cache_prior_bias(int32_t model_il) const;
+
     // [EP2] DeepSeek-V4.1 expert-parallel MoE over P2P (LLAMA_DSV41_EP2=1, 2-card -sm tensor):
     // disjoint even/odd expert ownership across GPU 0 & GPU 1 with concurrent dual-GPU H2D uploads.
     bool          is_ep2() const;
@@ -155,4 +160,19 @@ static inline int32_t llama_moe_cache_resolve_layer(int32_t binding_il, int32_t 
     }
     const bool is_cold = (size_t) binding_il >= n_model_layers;
     return is_cold ? (model_il + (int32_t) n_model_layers) : model_il;
+}
+
+// Pure decode-only Cache-Prior bonus builder (unit-tested directly):
+// residency[e]: 0 = cold SSD (+0.0f), 1 = warm RAM tier (+ram_bonus), 2 = VRAM cache (+vram_bonus).
+static inline void llama_moe_cache_prior_fill_bonus(
+        const uint8_t * residency, int64_t n_expert, float vram_bonus, float ram_bonus, float * out_bonus) {
+    if (residency == nullptr || out_bonus == nullptr || n_expert <= 0) {
+        return;
+    }
+    const float vb = vram_bonus > 0.0f ? vram_bonus : 0.0f;
+    const float rb = ram_bonus  > 0.0f ? ram_bonus  : 0.0f;
+    for (int64_t e = 0; e < n_expert; ++e) {
+        const uint8_t r = residency[e];
+        out_bonus[e] = (r >= 2u) ? vb : (r == 1u ? rb : 0.0f);
+    }
 }

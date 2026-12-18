@@ -4115,6 +4115,19 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
         cb(selection_probs, "ffn_moe_probs_biased", il);
     }
 
+    // [CACHE-PRIOR] Optional decode-only additive selection bonus for VRAM / warm RAM-tier resident experts.
+    // Prompt processing (n_tokens > 8 or n_outputs != n_tokens) and embeddings stay 100% unbiased;
+    // `probs` remains untouched so combination weights always use the model's true unbiased scores.
+    if (moe_cache != nullptr && moe_cache->cache_prior_enabled() && selected_experts == nullptr &&
+            !cparams.embeddings && !weight_before_ffn &&
+            n_tokens >= 1 && n_tokens <= 8 && n_outputs == n_tokens) {
+        ggml_tensor * prior_b = moe_cache->get_cache_prior_bias(il);
+        if (prior_b != nullptr && prior_b->ne[0] == selection_probs->ne[0]) {
+            selection_probs = ggml_add(ctx0, selection_probs, prior_b);
+            cb(selection_probs, "ffn_moe_probs_cache_prior", il);
+        }
+    }
+
     // llama4 doesn't have exp_probs_b, and sigmoid is only used after top_k
     // see: https://github.com/meta-llama/llama-models/blob/699a02993512fb36936b1b0741e13c06790bcf98/models/llama4/moe.py#L183-L198
     if (arch == LLM_ARCH_LLAMA4) {
