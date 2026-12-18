@@ -478,6 +478,8 @@ static bool ggml_backend_cpu_device_supports_op(ggml_backend_dev_t dev, const st
     }
 
     switch (op->op) {
+        case GGML_OP_SPARSE_MQA:
+            return ggml_sparse_mqa_valid(op); // e.g. a TQ6_0 cache with strides CUDA cannot load is fine here
         case GGML_OP_FLASH_ATTN_EXT:
             // Q is read as F32 (a BF16 Q is not supported yet)
             return op->src[0]->type == GGML_TYPE_F32 && (!ggml_flash_attn_ext_has_bias(op) || ggml_flash_attn_ext_bias_is_indexed(op));

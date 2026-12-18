@@ -27953,6 +27953,301 @@ struct test_diag : public test_case {
 };
 
 // GGML_OP_LIGHTNING_INDEXER
+// GGML_OP_SPARSE_MQA (lane M5-ATTN): attention over the picked rows of an SJ-KVaRN 4/4 cache, 16 query heads of 256 over
+// one shared K/V head. CPU reference against the backend (CUDA: sparse-mqa.cu). Layout as in test_flash_attn_ext_sj_kvarn:
+// S sink positions, n_groups sealed records of G = 128 tokens (random payload bytes, plausible fp16 metadata), n_ring exact
+// positions after the body; several streams share one paged record pool (desc TABLE = 1).
+// UNCOMPILED when written (the lane has no build): run `test-backend-ops -o SPARSE_MQA` first.
+struct test_sparse_mqa : public test_case {
+    enum scenario {
+        SC_RANDOM,  // topk distinct random positions below the query's bound, shuffled (top-k returns them unordered)
+        SC_FEW,     // a handful of valid picks, -1 padding, plus picks at or beyond the bound that must be ignored
+        SC_ALL,     // every visible position picked (short context: nothing to select), shuffled, -1 padding
+        SC_TAIL,    // picks only in the sink and in the ring (rows that are not sealed yet)
+        SC_TIES,    // q = 0: all scores tie exactly; the result is the mean of V over the picks, in any pick order
+        SC_CAUSAL,  // prefill: picks drawn from the whole context, the ones past each query's bound must be ignored
+        SC_EMPTY,   // no valid pick for some queries: zeros
+    };
+
+    const int64_t T;        // query tokens per stream
+    const int64_t ns;       // streams (> 1: paged pool, per-stream lengths)
+    const int64_t S;        // sink positions
+    const int64_t n_groups; // sealed records per stream (0: no body, tail only)
+    const int64_t n_ring;   // exact positions after the body (<= cap)
+    const int64_t topk;
+    const ggml_type ring_type;
+    const bool f16_sink;
+    const scenario sc;
+    const int64_t G   = 128;
+    const int64_t D   = 256;
+    const int64_t H   = 16;
+    const int64_t cap;
+
+    test_sparse_mqa(int64_t T, int64_t ns, int64_t S, int64_t n_groups, int64_t n_ring, int64_t topk,
+            ggml_type ring_type, bool f16_sink, scenario sc)
+        : T(T), ns(ns), S(S), n_groups(n_groups), n_ring(n_ring), topk(topk), ring_type(ring_type), f16_sink(f16_sink),
+          sc(sc), cap(std::max<int64_t>(n_ring, 64)) {}
+
+    int64_t B() const { return S + n_groups*G; }
+    int64_t N_s(int64_t s) const { return B() + n_ring - 37*s; }  // stream s is shorter by 37 ring positions
+    int64_t n_rec_pool() const { return ns*std::max<int64_t>(n_groups, 1) + 2; }
+    int64_t desc_n() const { return GGML_SJKVARN_DESC_N_ENTRIES + std::max<int64_t>(n_groups, 1); }
+    int64_t rec_bytes() const { return (int64_t) ggml_sj_kvarn_rec_bytes((int32_t) D, (int32_t) G, 4, 4); }
+
+    std::string vars() override {
+        return VARS_TO_STR9(T, ns, S, n_groups, n_ring, topk, ring_type, f16_sink, sc);
+    }
+
+    double max_nmse_err() override { return 1e-6; }
+
+    // Every sparse attention case must actually run on the tested backend: a backend that declines the op is a failure here,
+    // not a skip (otherwise `-o SPARSE_MQA` could pass with every attention kernel unsupported).
+    test_status_t eval(ggml_backend_t backend1, ggml_backend_t backend2, const char * op_names_filter, printer * output_printer) override {
+        const test_status_t status = test_case::eval(backend1, backend2, op_names_filter, output_printer);
+        if (status == test_status_t::NOT_SUPPORTED &&
+                ggml_backend_dev_type(ggml_backend_get_device(backend1)) != GGML_BACKEND_DEVICE_TYPE_CPU) {
+            printf("  SPARSE_MQA(%s): declined by %s, every sparse attention case must run on the tested backend\n",
+                    vars().c_str(), ggml_backend_name(backend1));
+            return test_status_t::FAIL;
+        }
+        return status;
+    }
+
+    uint64_t op_flops(ggml_tensor * t) override {
+        GGML_UNUSED(t);
+        return (uint64_t) (4*H*D*topk*T*ns);
+    }
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        ggml_tensor * q = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, D, H, T, ns);
+        ggml_set_name(q, "q");
+
+        auto make_ring = [&](const char * name) {
+            const size_t row_bytes = ggml_row_size(ring_type, D);
+            int64_t rows = S + cap + (f16_sink ? (S*D*2 + row_bytes - 1)/row_bytes : 0);
+            while ((rows*row_bytes) % 256 != 0) { // llama_kv_cache pads the stream stride to 256 bytes
+                rows++;
+            }
+            ggml_tensor * storage = ggml_new_tensor_2d(ctx, ring_type, D, rows*ns);
+            ggml_set_name(storage, name);
+            return ggml_view_4d(ctx, storage, D, rows, 1, ns, row_bytes, row_bytes, rows*row_bytes, 0);
+        };
+        ggml_tensor * k = make_ring("k_storage");
+        ggml_tensor * v = make_ring("v_storage");
+
+        ggml_tensor * idx = ggml_new_tensor_4d(ctx, GGML_TYPE_I32, topk, T, 1, ns);
+        ggml_set_name(idx, "idx");
+        ggml_tensor * desc = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, desc_n(), ns);
+        ggml_set_name(desc, "desc");
+
+        ggml_tensor * out = ggml_sparse_mqa(ctx, q, k, v, idx, desc, 1.0f/sqrtf((float) D));
+        if (n_groups > 0) {
+            ggml_tensor * body = ggml_new_tensor_1d(ctx, GGML_TYPE_I8, rec_bytes()*n_rec_pool());
+            ggml_set_name(body, "body");
+            ggml_sparse_mqa_set_sj_kvarn(out, body, 4, 4, (int32_t) G);
+        }
+        ggml_set_name(out, "out");
+        return out;
+    }
+
+    void initialize_tensors(ggml_context * ctx) override {
+        std::mt19937 rng(4321);
+        auto uni = [&](float lo, float hi) { return lo + (hi - lo) * (float) (rng() / 4294967296.0); };
+        for (ggml_tensor * t = ggml_get_first_tensor(ctx); t != NULL; t = ggml_get_next_tensor(ctx, t)) {
+            if (t->view_src != nullptr) {
+                continue;
+            }
+            if (strcmp(t->name, "q") == 0) {
+                std::vector<float> values(ggml_nelements(t), 0.0f);
+                if (sc != SC_TIES) {
+                    for (auto & x : values) { x = uni(-1.0f, 1.0f); }
+                }
+                ggml_backend_tensor_set(t, values.data(), 0, values.size()*sizeof(float));
+            } else if (strcmp(t->name, "k_storage") == 0 || strcmp(t->name, "v_storage") == 0) {
+                std::vector<float> values(ggml_nelements(t));
+                for (auto & x : values) { x = uni(-1.0f, 1.0f); }
+                std::vector<uint8_t> bytes(ggml_nbytes(t));
+                ggml_quantize_chunk(ring_type, values.data(), bytes.data(), 0, t->ne[1], t->ne[0], nullptr);
+                if (f16_sink) {
+                    const int64_t rows = t->ne[1] / ns;
+                    for (int64_t s = 0; s < ns; ++s) {
+                        auto * sink = (ggml_fp16_t *) (bytes.data() + (s*rows + S + cap)*t->nb[1]);
+                        for (int64_t i = 0; i < S*D; ++i) { sink[i] = ggml_fp32_to_fp16(uni(-1.0f, 1.0f)); }
+                    }
+                }
+                ggml_backend_tensor_set(t, bytes.data(), 0, bytes.size());
+            } else if (strcmp(t->name, "desc") == 0) {
+                // pool records handed out in a scrambled order: stream s group g -> record perm[s*n_groups + g]
+                std::vector<int32_t> perm(n_rec_pool());
+                for (size_t i = 0; i < perm.size(); ++i) { perm[i] = (int32_t) i; }
+                std::shuffle(perm.begin(), perm.end(), std::mt19937(77));
+                std::vector<int32_t> dd((size_t) desc_n()*ns, 0);
+                for (int64_t s = 0; s < ns; ++s) {
+                    int32_t * d = dd.data() + s*desc_n();
+                    d[GGML_SJKVARN_DESC_S] = (int32_t) S; d[GGML_SJKVARN_DESC_CAP] = (int32_t) cap; d[GGML_SJKVARN_DESC_B] = (int32_t) B();
+                    d[GGML_SJKVARN_DESC_N] = (int32_t) N_s(s); d[GGML_SJKVARN_DESC_QPOS0] = (int32_t) (N_s(s) - T);
+                    d[GGML_SJKVARN_DESC_G] = (int32_t) G; d[GGML_SJKVARN_DESC_D] = (int32_t) D;
+                    d[GGML_SJKVARN_DESC_RECBYTES] = (int32_t) rec_bytes(); d[GGML_SJKVARN_DESC_HKV] = 1;
+                    d[GGML_SJKVARN_DESC_BODY_TYPE] = 0;
+                    d[GGML_SJKVARN_DESC_TYPE_K] = ring_type; d[GGML_SJKVARN_DESC_TYPE_V] = ring_type;
+                    d[GGML_SJKVARN_DESC_SINK_TYPE] = f16_sink ? GGML_TYPE_F16 : 0;
+                    d[GGML_SJKVARN_DESC_TABLE] = 1;
+                    for (int64_t g = 0; g < n_groups; ++g) {
+                        d[GGML_SJKVARN_DESC_N_ENTRIES + g] = perm[s*n_groups + g];
+                    }
+                }
+                ggml_backend_tensor_set(t, dd.data(), 0, dd.size()*sizeof(int32_t));
+            } else if (strcmp(t->name, "body") == 0) {
+                // layout per ggml_sj_kvarn::make_layout (D = 256, G = 128, 4/4): payloads then fp16 metadata
+                const size_t k_row = D*4/8, v_row = D*4/8;
+                const size_t v_payload = k_row*G, k_scale = v_payload + v_row*G, k_zero = k_scale + 2*D, k_tok = k_zero + 2*D;
+                const size_t v_ch = k_tok + 2*G, v_scale = v_ch + 2*D, v_zero = v_scale + 2*G;
+                GGML_ASSERT((int64_t) (v_zero + 2*G) == rec_bytes());
+                std::vector<uint8_t> buf((size_t) rec_bytes()*n_rec_pool());
+                auto put = [&](uint8_t * rec, size_t off, float x) { ggml_fp16_t h = ggml_fp32_to_fp16(x); memcpy(rec + off, &h, 2); };
+                for (int64_t r = 0; r < n_rec_pool(); ++r) {
+                    uint8_t * rec = buf.data() + r*rec_bytes();
+                    for (size_t i = 0; i < k_scale; ++i) { rec[i] = (uint8_t) (rng() & 0xFF); }
+                    for (int64_t d = 0; d < D; ++d) {
+                        put(rec, k_scale + 2*d, uni(0.02f, 0.08f));
+                        put(rec, k_zero  + 2*d, uni(-0.6f, -0.2f));
+                        put(rec, v_ch    + 2*d, uni(0.5f, 1.5f));
+                    }
+                    for (int64_t t2 = 0; t2 < G; ++t2) {
+                        put(rec, k_tok   + 2*t2, uni(0.5f, 1.5f));
+                        put(rec, v_scale + 2*t2, uni(0.02f, 0.08f));
+                        put(rec, v_zero  + 2*t2, uni(-0.6f, -0.2f));
+                    }
+                }
+                ggml_backend_tensor_set(t, buf.data(), 0, buf.size());
+            } else if (strcmp(t->name, "idx") == 0) {
+                std::vector<int32_t> picks((size_t) topk*T*ns, -1);
+                for (int64_t s = 0; s < ns; ++s) {
+                    const int64_t N = N_s(s);
+                    for (int64_t t2 = 0; t2 < T; ++t2) {
+                        int32_t * row = picks.data() + (s*T + t2)*topk;
+                        const int64_t lim = N - T + t2 + 1; // positions below lim are visible to this query
+                        std::vector<int32_t> pool;
+                        auto add_range = [&](int64_t lo, int64_t hi) { for (int64_t p = lo; p < hi; ++p) { pool.push_back((int32_t) p); } };
+                        size_t n = 0;
+                        switch (sc) {
+                            case SC_RANDOM: case SC_TIES: add_range(0, lim); n = std::min<size_t>(topk, pool.size()); break;
+                            case SC_ALL:    add_range(0, lim); n = std::min<size_t>(topk, pool.size()); break;
+                            case SC_TAIL:   add_range(0, std::min(S, lim)); add_range(B(), lim); n = std::min<size_t>(topk, pool.size()); break;
+                            case SC_FEW:    add_range(0, lim); n = std::min<size_t>(37, pool.size()); break;
+                            case SC_CAUSAL: add_range(0, N); n = std::min<size_t>(topk, pool.size()); break;  // some are past the bound
+                            case SC_EMPTY:  add_range(0, lim); n = (t2 % 2 == 0) ? 0 : std::min<size_t>(5, pool.size()); break;
+                        }
+                        if (sc != SC_ALL) {
+                            std::shuffle(pool.begin(), pool.end(), rng);
+                        }
+                        for (size_t i = 0; i < n; ++i) { row[i] = pool[i]; }
+                        if (sc == SC_FEW || sc == SC_EMPTY) { // picks the top-k of a masked row returns: at or past the bound
+                            for (size_t i = n; i < std::min<size_t>(n + 5, topk) && lim + (int64_t) (i - n) < N; ++i) {
+                                row[i] = (int32_t) (lim + (int64_t) (i - n));
+                            }
+                        }
+                        std::shuffle(row, row + topk, rng); // top-k order is arbitrary
+                    }
+                }
+                ggml_backend_tensor_set(t, picks.data(), 0, picks.size()*sizeof(int32_t));
+            } else {
+                init_tensor_uniform(t);
+            }
+        }
+    }
+};
+
+// Tied scores in the selector (ggml_sparse_mqa_select: tiled lightning indexer + top-k). Keys repeat in blocks of 5, so the
+// k-th score is tied with others, and top-k may return any of the tied keys. The output is tie independent: per query the
+// SUM of the picked scores, and the number of DISTINCT picked positions (a one-hot scatter into a zero row, then a row sum;
+// must equal topk). The inputs are controlled so that both backends score identically: q holds integers with a +-127
+// entry in every head (the INT8 query quantisation is exact), weights are small integers, keys are Q8_0 of multiples of
+// 0.25. The node name is SPARSE_MQA_SELECT (run it with `-o SPARSE_MQA_SELECT`; `-o SPARSE_MQA` is the attention op only); run_whole_graph compares the final node only.
+struct test_sparse_mqa_select_ties : public test_case {
+    const int64_t kv, T, ns, topk;
+
+    test_sparse_mqa_select_ties(int64_t kv, int64_t T, int64_t ns, int64_t topk) : kv(kv), T(T), ns(ns), topk(topk) {}
+
+    std::string vars() override { return std::string("select_ties,") + VARS_TO_STR4(kv, T, ns, topk); }
+    std::string op_desc(ggml_tensor * t) override { GGML_UNUSED(t); return "SPARSE_MQA_SELECT"; } // own name: -o SPARSE_MQA is the attention op only
+    bool run_whole_graph() override { return true; }
+    double max_nmse_err() override { return 1e-9; }
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        ggml_tensor * q = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, 128, 4, T, ns);
+        ggml_set_name(q, "q");
+        ggml_tensor * k = ggml_new_tensor_4d(ctx, GGML_TYPE_Q8_0, 128, 1, kv, ns);
+        ggml_set_name(k, "k");
+        ggml_tensor * w = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, 4, T, 1, ns);
+        ggml_set_name(w, "w");
+        ggml_tensor * m = ggml_new_tensor_4d(ctx, GGML_TYPE_I32, 2, T, 1, ns);
+        ggml_set_name(m, "m");
+        // two tiles (small max_score_bytes) so that the tiling path is exercised too
+        ggml_tensor * picks = ggml_sparse_mqa_select(ctx, q, k, w, m, (int32_t) topk, (size_t) (sizeof(float)*kv*ns*((T + 1)/2)));
+        ggml_tensor * scores = ggml_lightning_indexer(ctx, q, k, w, m);
+        ggml_tensor * rows3  = ggml_reshape_3d(ctx, scores, 1, kv, T*ns);
+        ggml_tensor * picks2 = ggml_reshape_2d(ctx, picks, topk, T*ns);
+        ggml_tensor * sel    = ggml_get_rows(ctx, rows3, picks2);                       // [1, topk, T*ns]
+        ggml_tensor * sums   = ggml_sum_rows(ctx, ggml_reshape_2d(ctx, sel, topk, T*ns)); // [1, T*ns]
+        // distinct picks: scatter ones into a zero row per query, then add up the row
+        ggml_tensor * zero   = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, 1, kv, T*ns);
+        ggml_set_name(zero, "zero");
+        ggml_tensor * ones   = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, 1, topk, T*ns);
+        ggml_set_name(ones, "ones");
+        ggml_tensor * hit    = ggml_set_rows(ctx, zero, ones, picks2);
+        ggml_tensor * count  = ggml_sum_rows(ctx, ggml_reshape_2d(ctx, hit, kv, T*ns));  // [1, T*ns], must be topk
+        ggml_tensor * out    = ggml_concat(ctx, sums, count, 0);                          // [2, T*ns]
+        ggml_set_name(out, "out");
+        return out;
+    }
+
+    void initialize_tensors(ggml_context * ctx) override {
+        std::mt19937 rng(99);
+        for (ggml_tensor * t = ggml_get_first_tensor(ctx); t != NULL; t = ggml_get_next_tensor(ctx, t)) {
+            if (t->view_src != nullptr) {
+                continue;
+            }
+            if (strcmp(t->name, "q") == 0) {
+                std::vector<float> values(ggml_nelements(t));
+                const int64_t D = t->ne[0];
+                for (int64_t i = 0; i < (int64_t) values.size(); ++i) { values[i] = (float) ((int) (rng() % 9) - 4); }
+                for (int64_t r = 0; r < (int64_t) values.size()/D; ++r) { values[r*D] = 127.0f; } // every head vector holds 127
+                ggml_backend_tensor_set(t, values.data(), 0, values.size()*sizeof(float));
+            } else if (strcmp(t->name, "w") == 0) {
+                std::vector<float> values(ggml_nelements(t));
+                for (auto & x : values) { x = (float) ((int) (rng() % 5) - 2); }
+                ggml_backend_tensor_set(t, values.data(), 0, values.size()*sizeof(float));
+            } else if (strcmp(t->name, "k") == 0) {
+                // blocks of 5 equal keys (equal Q8_0 rows -> exactly equal scores), values from a small set
+                const int64_t D = t->ne[0];
+                const int64_t n_rows = t->ne[2]*t->ne[3];
+                std::vector<float> values((size_t) n_rows*D);
+                std::vector<float> base(D);
+                for (int64_t r = 0; r < n_rows; ++r) {
+                    if (r % 5 == 0) { for (auto & x : base) { x = (float) ((int) (rng() % 5) - 2)*0.25f; } }
+                    for (int64_t d = 0; d < D; ++d) { values[r*D + d] = base[d]; }
+                }
+                std::vector<uint8_t> bytes(ggml_nbytes(t));
+                ggml_quantize_chunk(GGML_TYPE_Q8_0, values.data(), bytes.data(), 0, n_rows, D, nullptr);
+                ggml_backend_tensor_set(t, bytes.data(), 0, bytes.size());
+            } else if (strcmp(t->name, "m") == 0) {
+                std::vector<int32_t> range((size_t) 2*T*ns);
+                for (int64_t i = 0; i < T*ns; ++i) { range[2*i] = 0; range[2*i + 1] = (int32_t) kv; } // all keys visible
+                ggml_backend_tensor_set(t, range.data(), 0, range.size()*sizeof(int32_t));
+            } else if (strcmp(t->name, "zero") == 0) {
+                std::vector<float> values(ggml_nelements(t), 0.0f);
+                ggml_backend_tensor_set(t, values.data(), 0, values.size()*sizeof(float));
+            } else if (strcmp(t->name, "ones") == 0) {
+                std::vector<float> values(ggml_nelements(t), 1.0f);
+                ggml_backend_tensor_set(t, values.data(), 0, values.size()*sizeof(float));
+            } else {
+                init_tensor_uniform(t);
+            }
+        }
+    }
+};
+
 struct test_lightning_indexer : public test_case {
     const int64_t hsk; // indexer K head size
     const int64_t nh; // num indexer heads
@@ -45710,6 +46005,29 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     test_cases.emplace_back(new test_falcon(2));
 #endif
 
+    // sparse_mqa (M5-ATTN): fewer picks than topk, exactly topk, far more context than topk, several streams on one paged pool,
+    // tail rows (sink and ring only), tied scores, prefill with picks past each query's causal bound, empty queries, no body
+    {
+        using sm = test_sparse_mqa;
+        for (ggml_type rt : { GGML_TYPE_F16, GGML_TYPE_Q8_0 }) {
+            test_cases.emplace_back(new sm(1, 1, 4, 1, 100, 2048, rt, false, sm::SC_ALL));       // 232 positions < topk: all picked
+            test_cases.emplace_back(new sm(1, 1, 0, 15, 128, 2048, rt, false, sm::SC_RANDOM));   // N = 2048 = topk: all picked, no padding
+            test_cases.emplace_back(new sm(1, 1, 8, 40, 200, 2048, rt, false, sm::SC_RANDOM));   // far more than topk
+            test_cases.emplace_back(new sm(3, 1, 8, 40, 200, 2048, rt, true,  sm::SC_RANDOM));   // verify width 3, F16 sink rows
+            test_cases.emplace_back(new sm(8, 1, 8, 24, 200, 512,  rt, false, sm::SC_RANDOM));   // draft width 8
+            test_cases.emplace_back(new sm(1, 3, 8, 24, 200, 1024, rt, true,  sm::SC_RANDOM));   // 3 streams, shared pool, other lengths
+            test_cases.emplace_back(new sm(2, 4, 8, 12, 150, 256,  rt, false, sm::SC_RANDOM));   // 4 users
+            test_cases.emplace_back(new sm(1, 1, 16, 4, 300, 256,  rt, true,  sm::SC_TAIL));     // sink and ring rows only
+            test_cases.emplace_back(new sm(1, 1, 8, 24, 200, 1024, rt, false, sm::SC_TIES));     // exactly tied scores
+            test_cases.emplace_back(new sm(33, 1, 8, 24, 200, 512, rt, true,  sm::SC_CAUSAL));   // prefill, picks past the bound ignored
+            test_cases.emplace_back(new sm(4, 2, 8, 6, 100, 128,   rt, false, sm::SC_FEW));      // few valid picks, -1 padding
+            test_cases.emplace_back(new sm(4, 1, 8, 6, 100, 128,   rt, false, sm::SC_EMPTY));    // no valid pick: zeros
+            test_cases.emplace_back(new sm(5, 1, 0, 0, 300, 256,   rt, false, sm::SC_RANDOM));   // no body: a plain exact cache
+        }
+        test_cases.emplace_back(new test_sparse_mqa_select_ties(3001, 9, 1, 2048));
+        test_cases.emplace_back(new test_sparse_mqa_select_ties(2500, 5, 2, 256));
+    }
+
     // lightning_indexer
     // Ragged key/query tiles, including a partial final swizzle group and broadcast masks.
     for (int64_t kv : { 385, 2177 }) {
@@ -47083,6 +47401,20 @@ static void add_inkdense_cases(std::vector<std::unique_ptr<test_case>> & tc) {
 
 static std::vector<std::unique_ptr<test_case>> make_test_cases_perf() {
     std::vector<std::unique_ptr<test_case>> test_cases;
+    // SMQA_PERF=1 (perf mode): GGML_OP_SPARSE_MQA at ~256K and ~1M sealed positions (2000 / 8000 records of 128 tokens), top 2048,
+    // decode widths 1 and 4, four users on one pool, and a 512-token prefill batch at 64K. M5-ATTN: time these against the masked
+    // flash attention path of the same context for the gather-versus-masked crossover (GGML_SMQA_XOVER).
+    if (getenv("SMQA_PERF") && atoi(getenv("SMQA_PERF")) != 0) {
+        using sm = test_sparse_mqa;
+        for (int64_t ng : { 2000, 8000 }) {
+            for (int64_t T : { 1, 4 }) {
+                test_cases.emplace_back(new sm(T, 1, 64, ng, 256, 2048, GGML_TYPE_F16, false, sm::SC_RANDOM));
+            }
+        }
+        test_cases.emplace_back(new sm(1, 4, 64, 2000, 256, 2048, GGML_TYPE_F16, false, sm::SC_RANDOM));
+        test_cases.emplace_back(new sm(512, 1, 64, 500, 256, 2048, GGML_TYPE_F16, false, sm::SC_RANDOM));
+        return test_cases;
+    }
     // SJKV-FILL profile cases (SJKVFILL_PROF27=1; perf mode): the 27B 2-card verify attention per card (native 256-wide, 12 q
     // heads, 2 KV heads, GQA 6), widths 4 and 8, sealed body 24 / 40 / 128 / 780 records (3.7K / 5.8K / 17K / 100K positions with
     // ring 512 and 128 sinks). Run with GGML_SJKVARN_FAST_FILL unset and =1 (and other split knobs) to compare.

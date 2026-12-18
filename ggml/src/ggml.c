@@ -4,6 +4,7 @@
 #include "ggml-version.h"
 #include "ggml-backend.h"
 #include "ggml-impl.h"
+#include "ggml-sparse-mqa.h"
 #include "ggml-threading.h"
 #include "ggml-cpu.h"
 #include "ggml.h"
@@ -1771,9 +1772,11 @@ static const char * GGML_OP_NAME[GGML_OP_COUNT] = {
     "SIGMOID_BACK",
 
     "GDP_NET",
+
+    "SPARSE_MQA",
 };
 
-static_assert(GGML_OP_COUNT == 119, "GGML_OP_COUNT != 119");
+static_assert(GGML_OP_COUNT == 120, "GGML_OP_COUNT != 120");
 
 static const char * GGML_OP_SYMBOL[GGML_OP_COUNT] = {
     "none",
@@ -1907,9 +1910,11 @@ static const char * GGML_OP_SYMBOL[GGML_OP_COUNT] = {
     "sigmoid_back(x)",
 
     "gdp_net(q, k, v, beta, decay, state)",
+
+    "sparse_mqa(q, k, v, indices, desc, body)",
 };
 
-static_assert(GGML_OP_COUNT == 119, "GGML_OP_COUNT != 119");
+static_assert(GGML_OP_COUNT == 120, "GGML_OP_COUNT != 120");
 
 static_assert(GGML_OP_POOL_COUNT == 2, "GGML_OP_POOL_COUNT != 2");
 
@@ -8405,6 +8410,131 @@ struct ggml_tensor * ggml_lightning_indexer(
     result->src[3] = mask;
 
     return result;
+}
+
+// ggml_sparse_mqa
+
+struct ggml_tensor * ggml_sparse_mqa(
+        struct ggml_context * ctx,
+        struct ggml_tensor  * q,
+        struct ggml_tensor  * k,
+        struct ggml_tensor  * v,
+        struct ggml_tensor  * indices,
+        struct ggml_tensor  * desc,
+        float                 scale) {
+    GGML_ASSERT(q->type == GGML_TYPE_F32);
+    GGML_ASSERT(k->type == GGML_TYPE_F16 || k->type == GGML_TYPE_Q8_0 || k->type == GGML_TYPE_TQ6_0);
+    GGML_ASSERT(v->type == k->type);
+    GGML_ASSERT(indices->type == GGML_TYPE_I32 && desc->type == GGML_TYPE_I32);
+    GGML_ASSERT(q->ne[0] == k->ne[0] && k->ne[0] == v->ne[0]);   // one head size for q, k and v
+    GGML_ASSERT(k->ne[2] == 1 && v->ne[2] == 1);                  // ONE shared key/value head
+    GGML_ASSERT(k->ne[1] == v->ne[1] && k->ne[3] == v->ne[3]);
+    GGML_ASSERT(q->ne[3] == k->ne[3]);                            // streams
+    GGML_ASSERT(indices->ne[1] == q->ne[2] && indices->ne[2] == 1 && indices->ne[3] == q->ne[3]);
+    GGML_ASSERT(desc->ne[1] == q->ne[3] && desc->ne[0] >= GGML_SJKVARN_DESC_N_ENTRIES);
+    GGML_ASSERT(q->nb[0] == sizeof(float));
+
+    int64_t ne[4] = { q->ne[0], q->ne[1], q->ne[2], q->ne[3] };
+    struct ggml_tensor * result = ggml_new_tensor(ctx, GGML_TYPE_F32, 4, ne);
+
+    ggml_set_op_params_f32(result, 0, scale);
+    ggml_set_op_params_i32(result, 1, 0);   // bits_k << 8 | bits_v, 0 = no sealed body
+    ggml_set_op_params_i32(result, 2, 0);   // flags, reserved
+    ggml_set_op_params_i32(result, 3, 0);   // body format (body->op_params[7] at set time)
+    ggml_set_op_params_i32(result, 4, 0);   // tokens per record G
+
+    result->op     = GGML_OP_SPARSE_MQA;
+    result->src[0] = q;
+    result->src[1] = k;
+    result->src[2] = v;
+    result->src[3] = indices;
+    result->src[4] = desc;
+    result->src[5] = NULL;                  // body
+
+    return result;
+}
+
+void ggml_sparse_mqa_set_sj_kvarn(
+        struct ggml_tensor * a,
+        struct ggml_tensor * body,
+        int32_t              bits_k,
+        int32_t              bits_v,
+        int32_t              group) {
+    GGML_ASSERT(a->op == GGML_OP_SPARSE_MQA);
+    GGML_ASSERT(body->type == GGML_TYPE_I8);
+    GGML_ASSERT(bits_k >= 2 && bits_k <= 8 && bits_v >= 2 && bits_v <= 8);
+    GGML_ASSERT(group > 0 && group % 8 == 0);
+    a->src[5] = body;
+    a->op_params[1] = (bits_k << 8) | bits_v;
+    a->op_params[3] = body->op_params[7]; // body format as the cache set it: 0 = scalar SJ-KVaRN, GGML_TYPE_I16 = trellis, ...
+    a->op_params[4] = group;
+}
+
+bool ggml_sparse_mqa_is_sj_kvarn(const struct ggml_tensor * a) {
+    return a->op == GGML_OP_SPARSE_MQA && a->src[5] != NULL;
+}
+
+bool ggml_sparse_mqa_valid(const struct ggml_tensor * op) {
+    return ggml_smqa_valid_impl(op, false); // the CPU reference's requirements; CUDA adds its own (ggml_sparse_mqa_cuda_ok)
+}
+
+struct ggml_tensor * ggml_sparse_mqa_select(
+        struct ggml_context * ctx,
+        struct ggml_tensor  * q,
+        struct ggml_tensor  * k,
+        struct ggml_tensor  * weights,
+        struct ggml_tensor  * mask,
+        int32_t               topk,
+        size_t                max_score_bytes) {
+    GGML_ASSERT(topk > 0 && k->ne[2] >= topk); // at or below topk keys nothing is selected: use plain attention
+    if (max_score_bytes == 0) {
+        max_score_bytes = (size_t) 512 << 20;
+    }
+    // a tile is at least one token: its F32 scores over all streams are 4*n_kv*ns bytes, a smaller budget cannot be honoured
+    GGML_ASSERT(max_score_bytes >= sizeof(float)*(size_t) k->ne[2]*(size_t) q->ne[3]);
+    const int64_t T = q->ne[2];
+    // F32 scores of one tile are [n_kv, tile, 1, ns]
+    int64_t tile = (int64_t) (max_score_bytes / (sizeof(float) * (size_t) k->ne[2] * (size_t) q->ne[3]));
+    tile = tile < 1 ? 1 : tile > T ? T : tile;
+
+    struct ggml_tensor * out = NULL;
+    for (int64_t t0 = 0; t0 < T; t0 += tile) {
+        const int64_t n = t0 + tile <= T ? tile : T - t0;
+        struct ggml_tensor * q_t = n == T ? q : ggml_view_4d(ctx, q, q->ne[0], q->ne[1], n, q->ne[3],
+                q->nb[1], q->nb[2], q->nb[3], t0*q->nb[2]);
+        struct ggml_tensor * w_t = n == T ? weights : ggml_view_4d(ctx, weights, weights->ne[0], n, weights->ne[2], weights->ne[3],
+                weights->nb[1], weights->nb[2], weights->nb[3], t0*weights->nb[1]);
+        struct ggml_tensor * m_t = n == T ? mask : ggml_view_4d(ctx, mask, mask->ne[0], n, mask->ne[2], mask->ne[3],
+                mask->nb[1], mask->nb[2], mask->nb[3], t0*mask->nb[1]);
+        struct ggml_tensor * scores = ggml_lightning_indexer(ctx, q_t, k, w_t, m_t);
+        struct ggml_tensor * picks  = ggml_top_k(ctx, scores, topk);
+        out = out ? ggml_concat(ctx, out, picks, 1) : picks;
+    }
+    return out;
+}
+
+bool ggml_sparse_mqa_prefer_gather(int64_t depth, int64_t n_tokens, int64_t topk) {
+    if (depth <= topk) {
+        return false; // at or below topk every key is picked: dense flash attention, whatever the setting says
+    }
+    // read on every call (a getenv and a strtoll: negligible next to a graph build), so there is no shared state to race on
+    int64_t xover = 8192; // estimate, see the M5-ATTN handoff
+    const char * e = getenv("GGML_SMQA_XOVER");
+    if (e != NULL && *e != '\0') {
+        char * end = NULL;
+        const long long parsed = strtoll(e, &end, 10);
+        if (end != e) {
+            xover = (int64_t) parsed;
+        }
+    }
+    if (xover == 0) {
+        return true;
+    }
+    if (xover < 0) {
+        return false;
+    }
+    // a single token or a few draft tokens read the picks directly at any depth above topk
+    return n_tokens <= 8 || depth >= xover;
 }
 
 // ggml_dsv4_hc_comb
