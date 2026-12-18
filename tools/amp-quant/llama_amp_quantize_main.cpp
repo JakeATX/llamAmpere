@@ -2310,6 +2310,17 @@ int main(int argc, char ** argv) {
             for (const auto & n : mtp_ex) m5_mtp_native.insert(n);
             fprintf(stderr, "[llama-amp-quantize] WARNING: --mtp-experts-native: %zu MTP routed-expert tensors are kept verbatim (native MXFP4, unobserved); the plan covers the trunk only\n", mtp_ex.size());
         }
+        // kept verbatim in EVERY mode (also uniform --plan-file arms, and whatever --quant-unobserved says)
+        for (auto & info : alloc_inputs) {
+            if (!m5_mtp_native.count(info.name)) continue;
+            if (info.src_type != GGML_TYPE_MXFP4) {
+                fprintf(stderr, "ERROR: MTP expert tensor '%s' is %s, not MXFP4: --mtp-experts-native needs the native converter output\n", info.name.c_str(), ggml_type_name(info.src_type));
+                cleanup_in();
+                return 2;
+            }
+            info.is_linear = false;
+            info.observed  = false;
+        }
     } else if (mtp_experts_native) {
         fprintf(stderr, "ERROR: --mtp-experts-native only applies to the NemoChonk architecture (got '%s')\n", arch.c_str());
         cleanup_in();
