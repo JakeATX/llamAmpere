@@ -13443,8 +13443,11 @@ void llama_context::ub_loan_end() {
 }
 
 int llama_context::decode(const llama_batch_ext & batch_inp) {
+    // opt-in traffic log: the decode is outstanding until it returns (a forced exit leaves it open); any unsuccessful result
+    // (abort between ubatches, alloc/input failure, graph failure) voids the session
+    llama_moe_routelog_decode_scope routelog_scope(routelog_ctx, model.arch == LLM_ARCH_DEEPSEEK41);
     const int ret = decode_impl(batch_inp);
-    llama_moe_routelog_decode_result(routelog_ctx, ret, model.arch == LLM_ARCH_DEEPSEEK41);   // opt-in traffic log: any unsuccessful decode (abort between ubatches, alloc/input failure, graph failure) voids the session
+    routelog_scope.done(ret);
     return ret;
 }
 

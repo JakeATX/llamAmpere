@@ -160,6 +160,54 @@ static int update6_tests() {
         ggml_backend_sched_free(sc); ggml_free(c); ggml_backend_free(cpu);
         remove(jp); remove((std::string(jp) + ".failed").c_str());
     }
+    // BLOCKING (round 8 #1): a decode that never returns (forced exit) leaves it outstanding; the final report must not publish
+    {
+        remove(jp); remove((std::string(jp) + ".failed").c_str());
+        { std::ofstream o(jp); o << "{\"keep\":1}\n"; }
+        llama_moe_routelog lg; lg.path = jp;
+        llama_moe_routelog_ctx rc; rc.model_uid = 1;
+        {
+            llama_moe_routelog_decode_scope sc(rc, true, lg);
+            CHECK(lg.outstanding == 1, "decode outstanding from entry");
+            lg.add(1, 0, 8, 1, 1, (const char *) id1, 4, 4, (const char *) w1, 4, 4);   // routes committed, decode never returns
+            const std::string l = lg.finish();                                               // what the static destructor does on exit()
+            CHECK(l.find("FAILED") != std::string::npos && l.find("ENGAGED") == std::string::npos, "interrupted decode: FAILED, never ENGAGED");
+            CHECK(slurp(jp) == "{\"keep\":1}\n", "interrupted decode keeps the earlier destination");
+            sc.active = false; lg.outstanding = 0;   // test only: the scope would otherwise record an exception-path failure
+        }
+        remove(jp); remove((std::string(jp) + ".failed").c_str());
+        // normal path: scope done(0) -> not outstanding -> publishes; warmup (suppressed) decodes and ineligible models never count
+        llama_moe_routelog ok; ok.path = jp;
+        { llama_moe_routelog_decode_scope sc(rc, true, ok); ok.add(1, 0, 8, 1, 1, (const char *) id1, 4, 4, (const char *) w1, 4, 4); sc.done(0); }
+        CHECK(ok.outstanding == 0 && ok.finish().find("ENGAGED") != std::string::npos, "returned decode publishes");
+        remove(jp);
+        rc.suppress(true); { llama_moe_routelog_decode_scope sc(rc, true, ok); CHECK(ok.outstanding == 0, "suppressed decode not outstanding"); } rc.suppress(false);
+        { llama_moe_routelog_decode_scope sc(rc, false, ok); CHECK(ok.outstanding == 0, "ineligible model not outstanding"); }
+        llama_moe_routelog off; { llama_moe_routelog_decode_scope sc(rc, true, off); CHECK(off.outstanding == 0, "logging off: not outstanding"); }
+        // an unsuccessful return through the scope voids the session
+        llama_moe_routelog bad; bad.path = jp;
+        { llama_moe_routelog_decode_scope sc(rc, true, bad); bad.add(1, 0, 8, 1, 1, (const char *) id1, 4, 4, (const char *) w1, 4, 4); sc.done(2); }
+        CHECK(bad.failures == 1 && bad.outstanding == 0, "aborted return through the scope counted");
+        bad.finish(); remove(jp); remove((std::string(jp) + ".failed").c_str());
+    }
+    // BLOCKING (round 8 #2): an id >= n_expert must fail the session, a negative (masked) id must not
+    {
+        remove(jp); remove((std::string(jp) + ".failed").c_str());
+        { std::ofstream o(jp); o << "{\"keep\":1}\n"; }
+        llama_moe_routelog lg; lg.path = jp;
+        int32_t ids[2] = { 1, 8 }; float ws[2] = { 0.25f, 0.75f };
+        lg.add(1, 0, 8, 2, 1, (const char *) ids, 4, 8, (const char *) ws, 4, 8);
+        CHECK(lg.layers.at(0).badid == 1 && lg.layers.at(0).hits[1] == 1, "out-of-range id counted separately");
+        const std::string l = lg.finish();
+        CHECK(l.find("FAILED") != std::string::npos && l.find("ENGAGED") == std::string::npos, "out-of-range id: FAILED");
+        CHECK(slurp(jp) == "{\"keep\":1}\n", "out-of-range id keeps the earlier destination");
+        remove(jp); remove((std::string(jp) + ".failed").c_str());
+        llama_moe_routelog m; m.path = jp;
+        int32_t mi[2] = { 1, -1 };
+        m.add(1, 0, 8, 2, 1, (const char *) mi, 4, 8, (const char *) ws, 4, 8);
+        CHECK(m.finish().find("ENGAGED") != std::string::npos, "masked (negative) id is intentional and still publishes");
+        remove(jp);
+    }
     // finish() contract: success, empty, invalid-only, failed export, repeated finalization
     {
         llama_moe_routelog lg; lg.path = jp;
@@ -301,7 +349,7 @@ int main() {
         std::ifstream h(std::string(LLAMA_SRC_DIR) + "/src/llama-context.cpp");
         std::stringstream hs; hs << h.rdbuf();
         CHECK(hs.str().find("p.routelog = &routelog_ctx;") != std::string::npos &&
-              hs.str().find("llama_moe_routelog_decode_result(routelog_ctx, ret, model.arch == LLM_ARCH_DEEPSEEK41);") != std::string::npos &&
+              hs.str().find("llama_moe_routelog_decode_scope routelog_scope(routelog_ctx, model.arch == LLM_ARCH_DEEPSEEK41);") != std::string::npos &&
               hs.str().find("int llama_context::decode_impl(const llama_batch_ext & batch_inp) {") != std::string::npos &&
               hs.str().find("routelog_ctx.model_uid = model.routelog_uid;") != std::string::npos, "llama-context.cpp wires ctx, failure and model id");
         CHECK(gs.str().find("weights = llama_moe_routelog_hook(") != std::string::npos, "hook return value is used");

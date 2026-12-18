@@ -88,6 +88,7 @@ struct llama_moe_routelog {
         std::vector<double>   wsum;
         std::vector<double>   w2sum;
         uint64_t              nonfinite = 0;   // routes with a non-finite weight: skipped, not counted as hits
+        uint64_t              badid     = 0;   // routes with an id >= n_expert (a router never produces one): skipped, fails the session
     };
 
     std::mutex            mtx;
@@ -99,6 +100,7 @@ struct llama_moe_routelog {
     uint64_t              bound_uid = 0;     // model identity of the first accepted batch (0 = not bound yet)
     uint64_t              rejected  = 0;     // batches refused because they came from another model
     uint64_t              failures  = 0;     // failed / aborted graph executions of unsuppressed decodes
+    std::atomic<int>      outstanding{0};    // unsuppressed eligible decodes entered and not yet returned (a forced exit leaves this > 0)
 
     static llama_moe_routelog & get() {
         static llama_moe_routelog inst = [] { llama_moe_routelog r; r.init_from_env(); return r; }();
@@ -167,7 +169,8 @@ struct llama_moe_routelog {
                 int32_t id; float wv;
                 memcpy(&id, sel + k * sel_nb0 + t * sel_nb1, 4);
                 memcpy(&wv, w + k * w_nb1 + t * w_nb2, 4);
-                if (id < 0 || id >= n_expert) continue;
+                if (id < 0) continue;                       // masked route (intentional)
+                if (id >= n_expert) { L.badid++; continue; }
                 if (!std::isfinite(wv)) { L.nonfinite++; continue; }
                 L.hits[(size_t) id] += 1;
                 L.wsum[(size_t) id] += wv;
@@ -187,19 +190,32 @@ struct llama_moe_routelog {
     // final dump; ENGAGED only after a successful write + replace of a clean session, else a distinct FAILED line (once).
     // Returns the diagnostic line (also printed to stderr); empty when there was nothing to report.
     std::string finish() {
-        std::lock_guard<std::mutex> lk(mtx);
-        if (path.empty() || (layers.empty() && rejected == 0 && failures == 0)) return "";
+        // try_lock: finish() also runs from the static destructor of a forced exit() that may interrupt an accumulation holding mtx
+        std::unique_lock<std::mutex> lk(mtx, std::try_to_lock);
+        if (!lk.owns_lock()) {
+            if (path.empty()) return "";
+            fprintf(stderr, "[moe-routelog] FAILED: interrupted while accumulating, nothing published -> %s\n", path.c_str());
+            return "[moe-routelog] FAILED: interrupted";
+        }
+        if (path.empty() || (layers.empty() && rejected == 0 && failures == 0 && outstanding.load() == 0)) return "";
         // a clean session publishes the destination ("complete"); a failed one writes <path>.failed and leaves the destination alone
-        uint64_t tmin = ~0ull, tmax = 0, h = 0, nf = 0;
+        uint64_t tmin = ~0ull, tmax = 0, h = 0, nf = 0, bad = 0;
+        const int inflight = outstanding.load();
         for (const auto & kv : layers) {
-            tmin = std::min(tmin, kv.second.tokens); tmax = std::max(tmax, kv.second.tokens); nf += kv.second.nonfinite;
+            tmin = std::min(tmin, kv.second.tokens); tmax = std::max(tmax, kv.second.tokens); nf += kv.second.nonfinite; bad += kv.second.badid;
             for (auto x : kv.second.hits) h += x;
         }
         // totals FIRST: only a session with valid routes, no non-finite weight, no failure and no second model may publish
-        const bool clean = failures == 0 && rejected == 0 && nf == 0 && h > 0;
+        const bool clean = failures == 0 && rejected == 0 && nf == 0 && bad == 0 && inflight == 0 && h > 0;
         const bool ok = layers.empty() ? true : (clean ? dump_locked(path, "complete") : dump_locked(path + ".failed", "failed"));
         char b[512];
-        if (failures > 0) {
+        if (inflight > 0) {
+            snprintf(b, sizeof b, "[moe-routelog] FAILED: %d decode(s) still in flight (interrupted / forced exit), statistics incomplete (layers=%zu hits=%llu) -> %s",
+                     inflight, layers.size(), (unsigned long long) h, path.c_str());
+        } else if (bad > 0) {
+            snprintf(b, sizeof b, "[moe-routelog] FAILED: %llu route(s) with an expert id >= n_expert dropped, statistics incomplete (layers=%zu hits=%llu) -> %s",
+                     (unsigned long long) bad, layers.size(), (unsigned long long) h, path.c_str());
+        } else if (failures > 0) {
             snprintf(b, sizeof b, "[moe-routelog] FAILED: %llu graph execution(s) failed or aborted, counts untrusted (layers=%zu hits=%llu) -> %s",
                      (unsigned long long) failures, layers.size(), (unsigned long long) h, path.c_str());
         } else if (rejected > 0) {
@@ -263,7 +279,7 @@ struct llama_moe_routelog {
         for (const auto & kv : layers) {
             const layer & L = kv.second;
             out += (first ? "" : ",") + std::string("\"") + std::to_string(kv.first) + "\":{\"n_expert\":" + std::to_string(L.n_expert) +
-                   ",\"tokens\":" + std::to_string(L.tokens) + ",\"nonfinite\":" + std::to_string(L.nonfinite) + ",\"hits\":[";
+                   ",\"tokens\":" + std::to_string(L.tokens) + ",\"nonfinite\":" + std::to_string(L.nonfinite) + ",\"badid\":" + std::to_string(L.badid) + ",\"hits\":[";
             for (size_t e = 0; e < L.hits.size(); ++e) out += (e ? "," : "") + std::to_string(L.hits[e]);
             out += "],\"wsum\":[";
             for (size_t e = 0; e < L.wsum.size(); ++e) out += (e ? "," : "") + num(L.wsum[e]);
@@ -348,3 +364,19 @@ static inline bool llama_moe_routelog_decode_result(llama_moe_routelog_ctx & rc,
     lg.note_failure(rc.model_uid);
     return true;
 }
+
+// RAII scope of one llama_context::decode() call: counts the decode as outstanding from entry until done(ret) (or the destructor
+// on an exception). A forced exit() from inside the decode never reaches done(), so the logger's final report sees outstanding > 0
+// and refuses to publish the partial calibration.
+struct llama_moe_routelog_decode_scope {
+    llama_moe_routelog_ctx & rc; bool eligible; llama_moe_routelog & lg; bool active = false;
+    llama_moe_routelog_decode_scope(llama_moe_routelog_ctx & rc_, bool eligible_, llama_moe_routelog & lg_ = llama_moe_routelog::get())
+        : rc(rc_), eligible(eligible_), lg(lg_) {
+        if (eligible && lg.enabled() && rc.suppressed.load() == 0) { lg.outstanding++; active = true; }
+    }
+    void done(int ret) {
+        if (active) { lg.outstanding--; active = false; }
+        llama_moe_routelog_decode_result(rc, ret, eligible, lg);
+    }
+    ~llama_moe_routelog_decode_scope() { if (active) { lg.outstanding--; lg.note_failure(rc.model_uid); } }
+};
