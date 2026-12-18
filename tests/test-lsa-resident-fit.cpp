@@ -11,6 +11,7 @@
 #include <cstdio>
 #include <filesystem>
 #if !defined(_WIN32)
+#include <sys/stat.h>
 #include <unistd.h>
 #include <cstdlib>
 #endif
@@ -751,11 +752,11 @@ int main() {
         // no own directory = stop here: nothing below may write to or remove the shared temp directory
         if (tec) { fprintf(stderr, "FAIL: no temp directory\n"); return 1; }
         {
-            std::string tmpl = (tdir / "lsa-fit-test-XXXXXX").string();
 #if defined(_WIN32)
             tdir = tdir / ("lsa-fit-test-" + std::to_string((unsigned long long) std::chrono::steady_clock::now().time_since_epoch().count()));
             if (!fs::create_directory(tdir, tec) && !tec) { tec = std::make_error_code(std::errc::file_exists); }
 #else
+            const std::string tmpl = (tdir / "lsa-fit-test-XXXXXX").string();
             std::vector<char> buf(tmpl.begin(), tmpl.end()); buf.push_back('\0');
             if (mkdtemp(buf.data()) == nullptr) { tec = std::make_error_code(std::errc::io_error); } else { tdir = buf.data(); }
 #endif
@@ -837,6 +838,19 @@ int main() {
             set_env_var("LLAMA_LSA_MAP", map_as_dir.c_str()); // a directory cannot be read as a map either
             cfg = llama_lsa_cfg_from_env();
             CHECK(cfg.mode == llama_lsa_config::OFF && cfg.missing_map == map_as_dir);
+#if !defined(_WIN32)
+            // a FIFO with no writer used to block startup in fopen forever; alarm turns a hang into a test failure
+            {
+                const std::string fifo = (tdir / "a-fifo.gguf").u8string();
+                CHECK(mkfifo(fifo.c_str(), 0600) == 0);
+                set_env_var("LLAMA_LSA_MAP", fifo.c_str());
+                alarm(10);
+                cfg = llama_lsa_cfg_from_env();
+                alarm(0);
+                CHECK(cfg.mode == llama_lsa_config::OFF && cfg.missing_map == fifo);
+                unlink(fifo.c_str());
+            }
+#endif
             set_env_var("LLAMA_LSA_MAP", map_absent.c_str());
             set_env_var("LLAMA_LSA_J3", nullptr);
             set_env_var("LLAMA_LSA_MULTI", nullptr);

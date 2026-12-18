@@ -9,6 +9,11 @@
 #include "gguf.h"
 
 #include <array>
+#if !defined(_WIN32)
+#include <fcntl.h>
+#include <sys/stat.h>
+#include <unistd.h>
+#endif
 extern "C" {
 #include "../vendor/hash/sha256/sha256.h"
 }
@@ -287,7 +292,24 @@ llama_lsa_config llama_lsa_cfg_from_env() {
             // open for reading with the loader's own UTF-8 aware call, read one byte: covers a missing file, a directory
             // and a file the server account cannot read (a malformed but readable file still goes to the loader)
             bool readable = false;
-            if (FILE * f = ggml_fopen(c.map_path.c_str(), "rb")) {
+            FILE * f = nullptr;
+#if !defined(_WIN32)
+            // a FIFO with no writer blocks a plain open forever: open non-blocking and accept regular files only,
+            // checked on the opened descriptor (no replace-after-check race)
+            {
+                const int fd = open(c.map_path.c_str(), O_RDONLY | O_NONBLOCK);
+                if (fd >= 0) {
+                    struct stat st;
+                    if (fstat(fd, &st) == 0 && S_ISREG(st.st_mode)) {
+                        f = fdopen(fd, "rb");
+                    }
+                    if (!f) { close(fd); }
+                }
+            }
+#else
+            f = ggml_fopen(c.map_path.c_str(), "rb");
+#endif
+            if (f) {
                 char b1;
                 const size_t n = fread(&b1, 1, 1, f);
                 readable = n == 1 || (feof(f) && !ferror(f));
