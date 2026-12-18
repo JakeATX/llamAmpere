@@ -1,5 +1,8 @@
 #pragma once
 
+// fused linear attention op is in ggml (M5-GDP merged); still selected at run time by LLAMA_M5_GDP_FUSED (default 0)
+#define LLAMA_M5_HAVE_GDP_NET 1
+
 #include "llama-model.h"
 #include "llama-graph.h"
 #include "llama-model-loader.h"
