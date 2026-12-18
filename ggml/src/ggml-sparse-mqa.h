@@ -38,6 +38,19 @@ static inline bool ggml_smqa_rows_ok(const struct ggml_tensor * t, int64_t ns) {
     return ns == 1 || t->nb[3] >= span;
 }
 
+// the size limits of the op, shared with the graph builder so it can fall back before it makes an invalid node:
+// T and ns <= 65535, topk in [1, 4096], ns*T*P <= 2^28 (P = next power of two >= topk, at least 2)
+static inline bool ggml_smqa_dims_ok_impl(int64_t topk, int64_t T, int64_t ns) {
+    if (T < 1 || ns < 1 || T > 65535 || ns > 65535 || topk < 1 || topk > 4096) {
+        return false;
+    }
+    int64_t P = 2;
+    while (P < topk) {
+        P <<= 1;
+    }
+    return ns*T <= (((int64_t) 1) << 28)/P;
+}
+
 static inline bool ggml_smqa_valid_impl(const struct ggml_tensor * op, bool vec) {
     if (op == NULL || op->op != GGML_OP_SPARSE_MQA) {
         return false;

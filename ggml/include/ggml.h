@@ -3334,6 +3334,10 @@ extern "C" {
     // (ggml-sparse-mqa.h, ggml_sparse_mqa_cuda_ok).
     GGML_API bool ggml_sparse_mqa_valid(const struct ggml_tensor * op);
 
+    // The size limits alone (topk in [1, 4096], tokens and streams <= 65535, ns*T*next_pow2(topk) <= 2^28), so a graph builder
+    // can fall back to masked attention before it builds an op the validator would reject.
+    GGML_API bool ggml_sparse_mqa_dims_ok(int64_t topk, int64_t n_tokens, int64_t n_streams);
+
     // Top-k selection for ggml_sparse_mqa, built from ggml_lightning_indexer (Q8_0 keys [128, 1, n_kv, ns] on CUDA take
     // the INT8 tensor-core scorer for >= 8 tokens and the DP4A scorer below that) + ggml_top_k. mask is the range mask of
     // ggml_lightning_indexer (I32 [2, T, 1, ns] = [0, causal bound)). The T tokens are scored in tiles so that a tile's

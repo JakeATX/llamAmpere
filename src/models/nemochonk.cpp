@@ -441,7 +441,7 @@ ggml_tensor * llm_build_nemochonk_base::build_dsa(
         if (out != nullptr) {
             static std::atomic<int> n_eng{-1};
             if (llama_log_once(n_eng)) {
-                LLAMA_LOG_WARN("%s: [M5-WIRE-ATTN] ENGAGED LLAMA_M5_SMQA=1: sparse MQA reads the top-%lld rows of the SJ-KVaRN cache (layer %d, K %s, %lld tokens, cache rows %lld; logged once)\n",
+                LLAMA_LOG_WARN("%s: [M5-WIRE-ATTN] graph SELECTED sparse MQA (LLAMA_M5_SMQA=1; chosen at graph build, not proof of a run): reads the top-%lld rows of the SJ-KVaRN cache (layer %d, K %s, %lld tokens, cache rows %lld; logged once)\n",
                         __func__, (long long) n_top_k, il, ggml_type_name(K->type), (long long) n_tokens, (long long) K->ne[2]);
             }
             return finish_dsa_out(inp, out, V, il);
@@ -495,6 +495,8 @@ ggml_tensor * llm_build_nemochonk_base::build_dsa_smqa(
     if (V->type != K->type)                               { *why = "K and V ring types differ"; return nullptr; }
     if (q->ne[0] != 256 || q->ne[1] != 16 || K->ne[0] != 256 || K->ne[1] != 1 || V->ne[1] != 1 || K->ne[3] != 1) {
                                                             *why = "head layout is not 16 x 256 with one K/V head"; return nullptr; }
+    if (!cparams.causal_attn)                             { *why = "non-causal attention (the op always applies the causal bound)"; return nullptr; }
+    if (!ggml_sparse_mqa_dims_ok(top_k->ne[0], n_tokens, 1)) { *why = "top-k or token count outside the op limits (top-k <= 4096, tokens <= 65535, scratch)"; return nullptr; }
     if (!ggml_sparse_mqa_prefer_gather((int64_t) mctx_cur->get_n_kv(), n_tokens, top_k->ne[0])) {
                                                             *why = "masked tiled pass preferred at this depth (GGML_SMQA_XOVER)"; return nullptr; }
     if (p.desc == nullptr || p.desc->ne[1] != 1 || mctx_cur->tree1seq_live(&ubatch)) { *why = "descriptor/tree mask"; return nullptr; }
@@ -570,7 +572,7 @@ ggml_tensor * llm_build_nemochonk_base::build_gdp(llm_graph_input_rs * inp, ggml
         {
             static std::atomic<int> n_eng{-1};
             if (llama_log_once(n_eng)) {
-                LLAMA_LOG_WARN("%s: [M5-WIRE-ATTN] ENGAGED LLAMA_M5_GDP_FUSED=1: ggml_gdp_net linear attention (layer %d, %lld tokens, %lld seqs, n_snap %lld; logged once)\n",
+                LLAMA_LOG_WARN("%s: [M5-WIRE-ATTN] graph SELECTED LLAMA_M5_GDP_FUSED=1 (chosen at graph build; the M5-GDP kernel line shows the launch): ggml_gdp_net linear attention (layer %d, %lld tokens, %lld seqs, n_snap %lld; logged once)\n",
                         __func__, il, (long long) n_tokens, (long long) s, (long long) n_written);
             }
         }

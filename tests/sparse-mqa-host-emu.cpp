@@ -313,6 +313,15 @@ static int check(const char * what, bool got, bool want) {
 }
 static int run_validators() {
     int f = 0;
+    // graph-builder size limits (shared with the validator; the NemoChonk graph falls back to masked attention on these)
+    f += check("dims: top-k 2048, 1 token, 1 stream ok", ggml_smqa_dims_ok_impl(2048, 1, 1), true);
+    f += check("dims: top-k 4096 ok", ggml_smqa_dims_ok_impl(4096, 512, 1), true);
+    f += check("dims: top-k 4097 rejected", ggml_smqa_dims_ok_impl(4097, 1, 1), false);
+    f += check("dims: top-k 0 rejected", ggml_smqa_dims_ok_impl(0, 1, 1), false);
+    f += check("dims: 65536 tokens rejected", ggml_smqa_dims_ok_impl(2048, 65536, 1), false);
+    f += check("dims: 65535 tokens x top-k 4096 fits the scratch cap", ggml_smqa_dims_ok_impl(4096, 65535, 1), true);
+    f += check("dims: 65535 tokens x 65535 streams over the scratch cap rejected", ggml_smqa_dims_ok_impl(2048, 65535, 65535), false);
+    f += check("dims: 0 tokens rejected", ggml_smqa_dims_ok_impl(2048, 0, 1), false);
     { Node n(GGML_TYPE_F16);  f += check("F16 cache, scalar body 4/4 G=128: CPU valid", ggml_smqa_valid_impl(&n.op, false), true);
                               f += check("  CUDA ok", ggml_sparse_mqa_cuda_ok(&n.op), true); }
     { Node n(GGML_TYPE_TQ6_0, 300, 0, false); // review 2.2: 196-byte rows are not 16-byte aligned
