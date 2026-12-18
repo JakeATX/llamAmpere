@@ -1,6 +1,6 @@
 // [M5-DRAFT] diagnostic: decode the first N prompt tokens in batches of M5BD_B tokens and dump, per layer, the layer output (l_out),
 // the router selection scores and the selected expert ids for every position, so a batch-1 run and a batch-4 run of the SAME tokens
-// can be compared layer by layer (examples/m5-batchdiff/cmp.py). Not part of any product path.
+// can be compared layer by layer (tools/m5-batchdiff/cmp.py). Not part of any product path.
 #include "arg.h"
 #include "common.h"
 #include "log.h"
