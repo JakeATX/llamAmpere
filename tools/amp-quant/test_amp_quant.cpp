@@ -6567,6 +6567,14 @@ static void test_probe_winsorized_outlier_cap() {
     AMP_CHECK(win_harder > win_spike + 0.015,
               "UpgradeA: 99th-pct Winsorized weighted mean preserves full weight on hard 60th-99th pct tokens");
 
+    // Verify edge guards: non-finite cap_quantile and non-finite weights
+    const double win_nan_q = amp::amp_weighted_winsorized_mean(vals_spike, weights, std::numeric_limits<double>::quiet_NaN());
+    AMP_CHECK(std::fabs(win_nan_q - win_spike) < 1e-12, "UpgradeA: NaN cap_quantile safely defaults to 0.99");
+    std::vector<double> big_w(2, std::numeric_limits<double>::max());
+    std::vector<double> big_v = { 1.0, 2.0 };
+    AMP_CHECK(amp::amp_weighted_winsorized_mean(big_v, big_w, 0.99) == 0.0,
+              "UpgradeA: non-finite total_w safely returns 0.0");
+
     // Verify diagnostics record raw mean, median, trim1%, and p90 flip rate
     const auto diag = amp::amp_compute_kld_diag(vals_spike, p_top, same_top);
     AMP_CHECK(diag.mean_kld > diag.trim1_kld + 0.04 && diag.median_kld > 0.02 && diag.median_kld < 0.06 &&
@@ -6670,13 +6678,88 @@ static void test_mckp_joint_moe_bucket_auto(const char * argv0) {
     AMP_CHECK(eff_layer_bpw(2) > eff_layer_bpw(4) + 0.15,
               "UpgradeB: sensitive flat layer 2 receives strictly higher effective precision than skewed donor layer 4");
 
-    // 3. CLI mutual-exclusion check (--moe-bucket-auto cannot combine with --moe-bucket-split)
+    // 3. [P0 #1 + P0 #2 + P1 #5] Mismatched K_gate=2048 (%512==0) vs K_down=768 (%512!=0) + unobserved MTP layer
+    {
+        std::vector<amp::AmpAllocTensorInfo> mm_tensors;
+        std::vector<amp::AmpProbeRecord> mm_probes;
+        auto add_mm_layer = [&](int32_t l, double sens, bool observed, uint32_t extra_role) {
+            struct Spec { const char * suf; int64_t K; int64_t M; };
+            const Spec specs[3] = {
+                { "ffn_gate_exps.weight", 2048, 768 },
+                { "ffn_up_exps.weight",   2048, 768 },
+                { "ffn_down_exps.weight",  768, 2048 },
+            };
+            for (const auto & sp : specs) {
+                amp::AmpAllocTensorInfo ti;
+                ti.name       = "blk." + std::to_string(l) + "." + sp.suf;
+                ti.src_type   = GGML_TYPE_BF16;
+                ti.ne[0] = sp.K; ti.ne[1] = sp.M; ti.ne[2] = 20; ti.ne[3] = 1;
+                ti.layer_idx  = l;
+                ti.role_flags = amp::AMP_ROLE_MOE_EXPERT | amp::AMP_ROLE_FFN | extra_role;
+                ti.is_linear  = true;
+                ti.is_moe_3d  = true;
+                ti.observed   = observed;
+                mm_tensors.push_back(ti);
+                if (observed) {
+                    amp::AmpProbeRecord pr;
+                    pr.tensor_name = ti.name; pr.probe_rel_mse = 0.015; pr.delta_kld = sens; pr.layer_idx = l; pr.is_measured = 1u;
+                    mm_probes.push_back(pr);
+                }
+            }
+        };
+        add_mm_layer(2, 0.080, true, 0u);                  // High-sens flat
+        add_mm_layer(3, 0.025, true, 0u);                  // Medium-low-sens heavily skewed (K_gate=2048, K_down=768)
+        add_mm_layer(4, 0.010, false, amp::AMP_ROLE_MTP);  // Unobserved MTP layer -> must NOT be split
+
+        amp::AmpAllocOptions mm_opts;
+        mm_opts.target_bpw        = 3.25;
+        mm_opts.n_layers_total    = 12;
+        mm_opts.protect_early_moe = false;
+        mm_opts.quant_unobserved  = true;
+        mm_opts.moe_bucket_auto   = true;
+        mm_opts.moe_layer_expert_scores[2] = std::vector<double>(20, 100.0);
+        {
+            std::vector<double> s3(20, 40.0);
+            for (int e = 0; e < 4; ++e) s3[e] = 2400.0;
+            mm_opts.moe_layer_expert_scores[3] = std::move(s3);
+        }
+        const auto mm_res = amp::amp_allocate_mixed_precision(mm_tensors, nullptr, &mm_probes, mm_opts);
+        AMP_CHECK(mm_res.ok, "UpgradeB P0#1: mismatched K_gate=2048 / K_down=768 allocation succeeds");
+        AMP_CHECK(mm_res.auto_bucket_plans.count(3) == 1u,
+                  "UpgradeB P0#1: skewed mismatched K_gate=2048/K_down=768 layer retains 2-bucket split candidates");
+        if (mm_res.auto_bucket_plans.count(3) == 1u) {
+            const auto & bp3 = mm_res.auto_bucket_plans.at(3);
+            const auto & ptg = bp3.per_tensor_types.at("blk.3.ffn_gate_exps.weight");
+            const auto & ptd = bp3.per_tensor_types.at("blk.3.ffn_down_exps.weight");
+            AMP_CHECK(amp::amp_is_type_compatible_for_shape(ptg.first, 2048, 768, 20) &&
+                      amp::amp_is_type_compatible_for_shape(ptg.second, 2048, 768, 20) &&
+                      amp::amp_is_type_compatible_for_shape(ptd.first, 768, 2048, 20) &&
+                      amp::amp_is_type_compatible_for_shape(ptd.second, 768, 2048, 20),
+                      "UpgradeB P0#1: per-tensor resolved hot/cold types are shape-compatible for both K=2048 and K=768");
+        }
+        AMP_CHECK(mm_res.auto_bucket_plans.count(4) == 0u,
+                  "UpgradeB P1#5: unobserved MTP MoE layer is left unsplit");
+    }
+
+    // 4. [P0 #3] CLI mutual-exclusion checks (--moe-bucket-auto vs --moe-bucket-split / --plan-file / --moe-bucket-{hot,cold}-type)
     const fs::path bin_dir = fs::absolute(fs::path(argv0)).parent_path();
+#ifdef _WIN32
+    const fs::path q_exe   = bin_dir / "llama-amp-quantize.exe";
+    const char * null_red  = " >NUL 2>&1";
+#else
     const fs::path q_exe   = bin_dir / "llama-amp-quantize";
+    const char * null_red  = " >/dev/null 2>&1";
+#endif
     if (fs::exists(q_exe)) {
-        const std::string cmd = "\"" + q_exe.string() + "\" -m /nonexistent.gguf --moe-bucket-auto --moe-bucket-split 0.25 --dry-run >/dev/null 2>&1";
-        const int rc_conflict = std::system(cmd.c_str());
-        AMP_CHECK(rc_conflict != 0, "UpgradeB: CLI rejects conflicting --moe-bucket-auto + --moe-bucket-split");
+        const std::string base = "\"" + q_exe.string() + "\" -m /nonexistent.gguf --moe-bucket-auto ";
+        AMP_CHECK(std::system((base + "--moe-bucket-split 0.25 --dry-run" + null_red).c_str()) != 0,
+                  "UpgradeB P0#3: CLI rejects --moe-bucket-auto + --moe-bucket-split");
+        AMP_CHECK(std::system((base + "--plan-file /tmp/x.plan --dry-run" + null_red).c_str()) != 0,
+                  "UpgradeB P0#3: CLI rejects --moe-bucket-auto + --plan-file");
+        AMP_CHECK(std::system((base + "--moe-bucket-hot-type aif35_v3 --dry-run" + null_red).c_str()) != 0,
+                  "UpgradeB P0#3: CLI rejects --moe-bucket-auto + --moe-bucket-hot-type");
+        AMP_CHECK(std::system((base + "--moe-bucket-cold-type ait3_u2_512 --dry-run" + null_red).c_str()) != 0,
+                  "UpgradeB P0#3: CLI rejects --moe-bucket-auto + --moe-bucket-cold-type");
     }
     printf("  [PASS] test_mckp_joint_moe_bucket_auto (unsplit_kld=%.5f -> auto_kld=%.5f, split_layers=%zu, L2_bpw=%.2f > L4_bpw=%.2f)\n",
            res_unsplit.est_total_kld, res_auto.est_total_kld, res_auto.auto_bucket_plans.size(),

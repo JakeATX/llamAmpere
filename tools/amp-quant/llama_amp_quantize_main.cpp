@@ -1448,6 +1448,14 @@ int main(int argc, char ** argv) {
         fprintf(stderr, "ERROR: --moe-bucket-auto cannot be combined with explicit --moe-bucket-split\n");
         return 2;
     }
+    if (moe_bucket_auto && !plan_file_path.empty()) {
+        fprintf(stderr, "ERROR: --moe-bucket-auto cannot be combined with --plan-file\n");
+        return 2;
+    }
+    if (moe_bucket_auto && (!moe_bucket_hot_str.empty() || !moe_bucket_cold_str.empty())) {
+        fprintf(stderr, "ERROR: --moe-bucket-auto cannot be combined with --moe-bucket-hot-type or --moe-bucket-cold-type\n");
+        return 2;
+    }
     if ((moe_bucket_split > 0.0 || moe_bucket_auto) && shard_worker_m > 0) {
         fprintf(stderr, "ERROR: --moe-bucket-split / --moe-bucket-auto cannot be combined with --shard-worker parallel worker sharding\n");
         return 2;
@@ -2030,6 +2038,8 @@ int main(int argc, char ** argv) {
         std::set<int32_t> auto_moe_layers;
         for (const auto & info : alloc_inputs) {
             if (!info.is_moe_3d || info.layer_idx < 0 || info.ne[2] < 2) continue;
+            // [P1 #5] Skip unobserved / MTP MoE layers (leave unsplit so valid calibrated models never abort on MTP).
+            if (!info.observed || (info.role_flags & amp::AMP_ROLE_MTP) != 0u) continue;
             std::string hn, cn, pn;
             if (!amp::amp_bucket_split_tensor_names(info.name, hn, cn, pn)) continue;
             auto_moe_layers.insert(info.layer_idx);
@@ -2335,6 +2345,8 @@ int main(int argc, char ** argv) {
         bucket_plans_by_layer = alloc.auto_bucket_plans;
         for (const auto & info : alloc_inputs) {
             if (!info.is_moe_3d || info.layer_idx < 0 || info.ne[2] < 2) continue;
+            if (!info.observed || (info.role_flags & amp::AMP_ROLE_MTP) != 0u) continue;
+            if (alloc.fixed_tensors.count(info.name) != 0u) continue;
             auto bpit = bucket_plans_by_layer.find(info.layer_idx);
             if (bpit == bucket_plans_by_layer.end()) continue;
             std::string hn, cn, pn;
@@ -2345,8 +2357,14 @@ int main(int argc, char ** argv) {
             bm.hot_name  = hn;
             bm.cold_name = cn;
             bm.perm_name = pn;
-            bm.t_hot     = bp.t_hot;
-            bm.t_cold    = bp.t_cold;
+            auto ptt = bp.per_tensor_types.find(info.name);
+            if (ptt != bp.per_tensor_types.end()) {
+                bm.t_hot  = ptt->second.first;
+                bm.t_cold = ptt->second.second;
+            } else {
+                bm.t_hot  = amp::amp_resolve_compatible_type(bp.t_hot,  info.ne[0], info.ne[1], info.ne[2], info.src_type);
+                bm.t_cold = amp::amp_resolve_compatible_type(bp.t_cold, info.ne[0], info.ne[1], info.ne[2], info.src_type);
+            }
             bm.emit_perm = perm_emitted.insert(info.layer_idx).second;
             if (!emitted_names.insert(bm.hot_name).second ||
                 !emitted_names.insert(bm.cold_name).second ||
@@ -2404,6 +2422,9 @@ int main(int argc, char ** argv) {
         std::unordered_map<int32_t, std::vector<double>> layer_scores;
         for (const auto & info : alloc_inputs) {
             if (!info.is_moe_3d || info.layer_idx < 0 || info.ne[2] < 2) continue;
+            // [P1 #5] Skip unobserved / MTP MoE layers in explicit B2 planning & missing-score guard.
+            if (!info.observed || (info.role_flags & amp::AMP_ROLE_MTP) != 0u) continue;
+            if (alloc.fixed_tensors.count(info.name) != 0u) continue;
             std::string hn, cn, pn;
             if (!amp::amp_bucket_split_tensor_names(info.name, hn, cn, pn)) continue;
             auto & pf = layer_preflight[info.layer_idx];
@@ -2510,7 +2531,9 @@ int main(int argc, char ** argv) {
         int64_t alloc_bytes_delta = 0;
         int64_t total_bytes_delta = 0;
         for (const auto & info : alloc_inputs) {
-            if (!info.is_moe_3d || info.layer_idx < 0 || info.ne[2] < 2) {
+            if (!info.is_moe_3d || info.layer_idx < 0 || info.ne[2] < 2 ||
+                !info.observed || (info.role_flags & amp::AMP_ROLE_MTP) != 0u ||
+                alloc.fixed_tensors.count(info.name) != 0u) {
                 if (!emitted_names.insert(info.name).second) {
                     fprintf(stderr, "ERROR: duplicate output tensor name '%s'\n", info.name.c_str());
                     cleanup_in();

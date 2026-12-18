@@ -90,6 +90,8 @@ struct AmpMoeBucketPlan {
     ggml_type             t_hot       = GGML_TYPE_COUNT;
     ggml_type             t_cold      = GGML_TYPE_COUNT;
     std::vector<uint16_t> perm; // bit15=is_cold (0=hot, 1=cold), bits0..14=local slot
+    // Optional per-tensor resolved (t_hot, t_cold) for layers with mismatched K_gate vs K_down divisibility
+    std::unordered_map<std::string, std::pair<ggml_type, ggml_type>> per_tensor_types;
 };
 
 struct AmpAllocResult {

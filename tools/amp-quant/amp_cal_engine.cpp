@@ -1821,7 +1821,7 @@ std::string amp_compute_cal_cache_hex(
         const std::array<uint8_t, 32> & model_sha,
         const AmpCalOptions & opts) {
     Sha256 s;
-    s.update_str("amp-autocal-v6");
+    s.update_str("amp-autocal-v7");
     s.update(model_sha.data(), 32);
     if (!opts.ple_path.empty()) {
         s.update_str("ple:");
@@ -1861,7 +1861,8 @@ std::string amp_compute_cal_cache_hex(
     s.update_pod(opts.n_tokens);
     s.update_pod(opts.chunk_size);
     const uint8_t bflags = (opts.run_probe ? 1u : 0u) | (opts.compact_cal ? 2u : 0u) |
-                           (opts.legacy_mix ? 4u : 0u) | (opts.self_gen ? 8u : 0u);
+                           (opts.legacy_mix ? 4u : 0u) | (opts.self_gen ? 8u : 0u) |
+                           (opts.probe_raw_mean ? 16u : 0u);
     s.update_pod(bflags);
     const uint32_t pm = (uint32_t) opts.probe_metric;
     s.update_pod(pm);
@@ -3588,7 +3589,8 @@ double amp_weighted_winsorized_mean(
             total_w += weights[i];
         }
     }
-    if (vw.empty() || total_w <= 0.0) return 0.0;
+    if (vw.empty() || !std::isfinite(total_w) || total_w <= 0.0) return 0.0;
+    if (!std::isfinite(cap_quantile)) cap_quantile = 0.99;
     if (cap_quantile >= 1.0 || vw.size() < 2u) {
         double s = 0.0;
         for (const auto & p : vw) s += p.first * p.second;

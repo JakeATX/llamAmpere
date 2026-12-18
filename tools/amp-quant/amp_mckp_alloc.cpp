@@ -86,15 +86,17 @@ static double fallback_role_sensitivity(const AmpAllocTensorInfo & ti, uint32_t 
 }
 
 struct MckpChoice {
-    std::vector<ggml_type> types; // 1 type for single tensor, 2 matched types for paired SwiGLU
-    uint64_t               bytes            = 0;
-    double                 kld              = 0.0;
-    double                 bpw              = 0.0;
-    bool                   is_bucket_split  = false;
-    int32_t                bucket_layer_idx = -1;
-    double                 bucket_hot_frac  = 0.0;
-    ggml_type              bucket_t_hot     = GGML_TYPE_COUNT;
-    ggml_type              bucket_t_cold    = GGML_TYPE_COUNT;
+    std::vector<ggml_type> types; // 1 type for single tensor, 2 matched types for paired SwiGLU, per-tensor t_hot for B2
+    std::vector<ggml_type> bucket_types_cold; // per-tensor t_cold when is_bucket_split is true
+    uint64_t               bytes               = 0; // Budget bytes (includes vram_overhead_bytes when vram_target_mib > 0)
+    uint64_t               vram_overhead_bytes = 0; // Runtime split map bytes (excluded from GGUF file total_bytes)
+    double                 kld                 = 0.0;
+    double                 bpw                 = 0.0;
+    bool                   is_bucket_split     = false;
+    int32_t                bucket_layer_idx    = -1;
+    double                 bucket_hot_frac     = 0.0;
+    ggml_type              bucket_t_hot        = GGML_TYPE_COUNT;
+    ggml_type              bucket_t_cold       = GGML_TYPE_COUNT;
 };
 
 struct MckpItem {
@@ -980,6 +982,58 @@ AmpAllocResult amp_allocate_mixed_precision(
             res.fixed_tensors.insert(tensors[i].name);
         }
     }
+    // [P0 #2 + P1 #5] Pre-validate complete, non-fixed, observed non-MTP B2 FFN layouts before building MCKP items.
+    std::unordered_set<int32_t> valid_auto_bucket_layers;
+    if (opts.moe_bucket_auto) {
+        struct AutoB2LayerCheck {
+            int64_t n_exp   = -1;
+            int64_t k_in    = -1;
+            int64_t m_ffn   = -1;
+            int     n_gate  = 0;
+            int     n_up    = 0;
+            int     n_gu    = 0;
+            int     n_down  = 0;
+            bool    bad     = false;
+        };
+        std::unordered_map<int32_t, AutoB2LayerCheck> checks;
+        for (size_t i = 0; i < tensors.size(); ++i) {
+            const auto & ti = tensors[i];
+            if (!ti.is_moe_3d || ti.layer_idx < 0 || ti.ne[2] < 2) continue;
+            std::string hn, cn, pn;
+            if (!amp_bucket_split_tensor_names(ti.name, hn, cn, pn)) continue;
+            auto & ck = checks[ti.layer_idx];
+            if (is_fixed[i] || !ti.observed || (ti.role_flags & AMP_ROLE_MTP) != 0u) {
+                ck.bad = true;
+                continue;
+            }
+            if (ck.n_exp < 0) ck.n_exp = ti.ne[2];
+            else if (ck.n_exp != ti.ne[2]) ck.bad = true;
+            if (ti.name.find(".ffn_gate_up_exps.weight") != std::string::npos) {
+                ++ck.n_gu;
+            } else if (ti.name.find(".ffn_gate_exps.weight") != std::string::npos) {
+                ++ck.n_gate;
+                if (ck.k_in >= 0 && (ck.k_in != ti.ne[0] || ck.m_ffn != ti.ne[1])) ck.bad = true;
+                ck.k_in = ti.ne[0]; ck.m_ffn = ti.ne[1];
+            } else if (ti.name.find(".ffn_up_exps.weight") != std::string::npos) {
+                ++ck.n_up;
+                if (ck.k_in >= 0 && (ck.k_in != ti.ne[0] || ck.m_ffn != ti.ne[1])) ck.bad = true;
+                ck.k_in = ti.ne[0]; ck.m_ffn = ti.ne[1];
+            } else if (ti.name.find(".ffn_down_exps.weight") != std::string::npos) {
+                ++ck.n_down;
+            } else {
+                ck.bad = true;
+            }
+        }
+        for (const auto & kv : checks) {
+            const auto & ck = kv.second;
+            const bool sep_ok = (ck.n_gate == 1 && ck.n_up == 1 && ck.n_gu == 0 && ck.n_down == 1);
+            const bool mrg_ok = (ck.n_gate == 0 && ck.n_up == 0 && ck.n_gu == 1 && ck.n_down == 1);
+            if (!ck.bad && (sep_ok || mrg_ok)) {
+                valid_auto_bucket_layers.insert(kv.first);
+            }
+        }
+    }
+
     for (size_t i = 0; i < tensors.size(); ++i) {
         if (is_fixed[i] || visited_idx.count(i)) continue;
 
@@ -987,10 +1041,11 @@ AmpAllocResult amp_allocate_mixed_precision(
         item.tensor_indices.push_back(i);
         visited_idx.insert(i);
 
-        // Under --moe-bucket-auto, group all splittable 3D MoE tensors of the same layer into one MCKP item
+        // Under --moe-bucket-auto, group all splittable 3D MoE tensors of a validated layer into one MCKP item
         // so the layer shares a single consistent perm[E] and (t_hot, t_cold, hot_frac) or unsplit decision.
         bool is_auto_bucket_layer = false;
-        if (opts.moe_bucket_auto && tensors[i].is_moe_3d && tensors[i].layer_idx >= 0 && tensors[i].ne[2] >= 2) {
+        if (opts.moe_bucket_auto && tensors[i].is_moe_3d &&
+            valid_auto_bucket_layers.count(tensors[i].layer_idx) != 0u) {
             std::string hn0, cn0, pn0;
             if (amp_bucket_split_tensor_names(tensors[i].name, hn0, cn0, pn0)) {
                 is_auto_bucket_layer = true;
@@ -1102,25 +1157,27 @@ AmpAllocResult amp_allocate_mixed_precision(
         if (is_auto_bucket_layer) {
             const int32_t layer_idx = tensors[item.tensor_indices[0]].layer_idx;
             const int64_t E = tensors[item.tensor_indices[0]].ne[2];
-            // Collect distinct compatible 3D rungs from ladder_used (ascending by bpw).
+            // [P0 #1] Collect nominal ladder rungs whose per-tensor resolved formats are all 3D-compatible
+            // (allows mismatched K_gate vs K_down divisibility, e.g. K_gate=2048 -> AIT3_U2_512 & K_down=768 -> AIT3_U).
             std::vector<ggml_type> compat_rungs;
             for (ggml_type req : ladder_used) {
                 if (amp_format_eff_bpw(req) + 1e-6 < eff_floor_bpw) continue;
                 if (has_native_quant_src && amp_format_eff_bpw(req) > max_src_bpw + 1e-6) continue;
                 bool all_ok = true;
-                ggml_type resolved0 = GGML_TYPE_COUNT;
                 for (size_t idx : item.tensor_indices) {
                     const auto & ti = tensors[idx];
                     const int64_t K = ti.ne[0], M = std::max<int64_t>(1, ti.ne[1]);
                     ggml_type rt = amp_resolve_compatible_type(req, K, M, E, ti.src_type);
-                    if (!amp_is_type_compatible_for_shape(rt, K, M, E)) { all_ok = false; break; }
-                    if (resolved0 == GGML_TYPE_COUNT) resolved0 = rt;
-                    else if (rt != resolved0) { all_ok = false; break; }
-                }
-                if (all_ok && resolved0 != GGML_TYPE_COUNT) {
-                    if (std::find(compat_rungs.begin(), compat_rungs.end(), resolved0) == compat_rungs.end()) {
-                        compat_rungs.push_back(resolved0);
+                    if (ggml_is_quantized(ti.src_type) && amp_format_eff_bpw(rt) > amp_format_eff_bpw(ti.src_type) + 1e-6) {
+                        rt = ti.src_type;
                     }
+                    if (!amp_is_type_compatible_for_shape(rt, K, M, E) || amp_exact_tensor_nbytes(rt, K, M, E) == 0) {
+                        all_ok = false;
+                        break;
+                    }
+                }
+                if (all_ok && std::find(compat_rungs.begin(), compat_rungs.end(), req) == compat_rungs.end()) {
+                    compat_rungs.push_back(req);
                 }
             }
             std::sort(compat_rungs.begin(), compat_rungs.end(), [](ggml_type a, ggml_type b) {
@@ -1157,12 +1214,13 @@ AmpAllocResult amp_allocate_mixed_precision(
             }
 
             const uint64_t perm_bytes = align32((uint64_t) E * sizeof(uint16_t));
+            const uint64_t vram_map_overhead = (opts.vram_target_mib > 0) ? ((uint64_t) E * 2u * sizeof(float)) : 0u;
             static const double kHotFracs[] = { 0.20, 0.40, 0.60, 0.80 };
             for (size_t ic = 0; ic + 1 < compat_rungs.size(); ++ic) {
-                const ggml_type t_cold = compat_rungs[ic];
+                const ggml_type req_cold = compat_rungs[ic];
                 for (size_t ih = ic + 1; ih < std::min(compat_rungs.size(), ic + 3u); ++ih) {
-                    const ggml_type t_hot = compat_rungs[ih];
-                    if (amp_format_eff_bpw(t_hot) - amp_format_eff_bpw(t_cold) > 2.1) continue;
+                    const ggml_type req_hot = compat_rungs[ih];
+                    if (amp_format_eff_bpw(req_hot) - amp_format_eff_bpw(req_cold) > 2.1) continue;
                     for (double hf : kHotFracs) {
                         int64_t n_hot = (int64_t) std::llround(hf * (double) E);
                         n_hot = std::max<int64_t>(1, std::min<int64_t>(E - 1, n_hot));
@@ -1171,34 +1229,43 @@ AmpAllocResult amp_allocate_mixed_precision(
                         const double e_cold = 1.0 - e_hot;
 
                         MckpChoice ch;
-                        ch.is_bucket_split  = true;
-                        ch.bucket_layer_idx = layer_idx;
-                        ch.bucket_hot_frac  = hf;
-                        ch.bucket_t_hot     = t_hot;
-                        ch.bucket_t_cold    = t_cold;
-                        ch.bytes            = perm_bytes;
+                        ch.is_bucket_split     = true;
+                        ch.bucket_layer_idx    = layer_idx;
+                        ch.bucket_hot_frac     = hf;
+                        ch.bucket_t_hot        = req_hot;
+                        ch.bucket_t_cold       = req_cold;
+                        ch.vram_overhead_bytes = vram_map_overhead;
+                        ch.bytes               = perm_bytes + vram_map_overhead;
                         bool ok_ch = true;
+                        bool any_distinct = false;
                         double bpw_num = 0.0, bpw_den = 0.0;
-                        const double b_hot  = amp_format_eff_bpw(t_hot);
-                        const double b_cold = amp_format_eff_bpw(t_cold);
                         for (size_t idx : item.tensor_indices) {
                             const auto & ti = tensors[idx];
                             const int64_t K = ti.ne[0], M = std::max<int64_t>(1, ti.ne[1]);
-                            const size_t nb_h = amp_exact_tensor_nbytes(t_hot,  K, M, n_hot);
-                            const size_t nb_c = amp_exact_tensor_nbytes(t_cold, K, M, n_cold);
+                            ggml_type th = amp_resolve_compatible_type(req_hot,  K, M, E, ti.src_type);
+                            ggml_type tc = amp_resolve_compatible_type(req_cold, K, M, E, ti.src_type);
+                            if (ggml_is_quantized(ti.src_type)) {
+                                if (amp_format_eff_bpw(th) > amp_format_eff_bpw(ti.src_type) + 1e-6) th = ti.src_type;
+                                if (amp_format_eff_bpw(tc) > amp_format_eff_bpw(ti.src_type) + 1e-6) tc = ti.src_type;
+                            }
+                            if (amp_format_eff_bpw(th) + 1e-6 < amp_format_eff_bpw(tc)) { ok_ch = false; break; }
+                            if (th != tc) any_distinct = true;
+                            const size_t nb_h = amp_exact_tensor_nbytes(th, K, M, n_hot);
+                            const size_t nb_c = amp_exact_tensor_nbytes(tc, K, M, n_cold);
                             if (nb_h == 0 || nb_c == 0) { ok_ch = false; break; }
-                            ch.types.push_back(t_hot);
+                            ch.types.push_back(th);
+                            ch.bucket_types_cold.push_back(tc);
                             ch.bytes += align32((uint64_t) nb_h) + align32((uint64_t) nb_c);
-                            const double loss_h = tensor_choice_kld(ti, t_hot);
-                            const double loss_c = tensor_choice_kld(ti, t_cold);
+                            const double loss_h = tensor_choice_kld(ti, th);
+                            const double loss_c = tensor_choice_kld(ti, tc);
                             ch.kld += (e_hot * loss_h + e_cold * loss_c) * (weight_experts ? opts.expert_kld_weight : 1.0);
                             const double p_h = (double) K * (double) M * (double) n_hot;
                             const double p_c = (double) K * (double) M * (double) n_cold;
-                            bpw_num += b_hot * p_h + b_cold * p_c;
+                            bpw_num += amp_format_eff_bpw(th) * p_h + amp_format_eff_bpw(tc) * p_c;
                             bpw_den += p_h + p_c;
                         }
-                        if (!ok_ch) continue;
-                        ch.bpw = (bpw_den > 0.0) ? (bpw_num / bpw_den) : (e_hot * b_hot + e_cold * b_cold);
+                        if (!ok_ch || !any_distinct) continue;
+                        ch.bpw = (bpw_den > 0.0) ? (bpw_num / bpw_den) : amp_format_eff_bpw(req_hot);
                         raw_choices.push_back(std::move(ch));
                     }
                 }
@@ -1430,7 +1497,7 @@ AmpAllocResult amp_allocate_mixed_precision(
     double   est_kld = 0.0;
     for (const auto & it : items) {
         const auto & ch = it.choices[it.chosen];
-        alloc_used += ch.bytes;
+        alloc_used += (ch.bytes >= ch.vram_overhead_bytes) ? (ch.bytes - ch.vram_overhead_bytes) : ch.bytes;
         est_kld    += ch.kld;
         if (ch.is_bucket_split && !it.tensor_indices.empty()) {
             const int64_t E = tensors[it.tensor_indices[0]].ne[2];
@@ -1444,13 +1511,16 @@ AmpAllocResult amp_allocate_mixed_precision(
                 res.error_msg = "auto 2-bucket plan failed on layer " + std::to_string(ch.bucket_layer_idx) + ": " + berr;
                 return res;
             }
-            res.auto_bucket_plans[ch.bucket_layer_idx] = std::move(bp);
             for (size_t k = 0; k < it.tensor_indices.size(); ++k) {
                 const auto & ti = tensors[it.tensor_indices[k]];
-                res.target_types[ti.name] = ch.bucket_t_hot;
-                res.format_counts[ggml_type_name(ch.bucket_t_hot)]  += 1u;
-                res.format_counts[ggml_type_name(ch.bucket_t_cold)] += 1u;
+                const ggml_type th = ch.types[k];
+                const ggml_type tc = (k < ch.bucket_types_cold.size()) ? ch.bucket_types_cold[k] : ch.bucket_t_cold;
+                bp.per_tensor_types[ti.name] = { th, tc };
+                res.target_types[ti.name] = th;
+                res.format_counts[ggml_type_name(th)] += 1u;
+                res.format_counts[ggml_type_name(tc)] += 1u;
             }
+            res.auto_bucket_plans[ch.bucket_layer_idx] = std::move(bp);
         } else {
             for (size_t k = 0; k < it.tensor_indices.size(); ++k) {
                 const auto & ti = tensors[it.tensor_indices[k]];
