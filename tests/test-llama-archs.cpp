@@ -2032,9 +2032,10 @@ static int test_nemochonk_rollback(const size_t seed, const float stdev) {
     return n_fail;
 }
 
-// [M5-DRAFT] forced reject: decode a prefix, decode k drafted tokens, reject ALL of them (seq_rm back to the prefix end), then decode
-// the real continuation, and compare bit for bit with a control that never drafted (prefix, then the continuation, same batch
-// shapes). If the recurrent (delta-net) state and conv state are restored exactly, every logit is identical (max |diff| == 0).
+// [M5-DRAFT] forced reject, as the server does it: the verify batch is [last accepted token, k drafted tokens]; all k drafts are
+// rejected (seq_rm from the first draft on, the batch's first row stays). Then the real continuation is decoded and compared with a
+// control that never drafted (prefix + the accepted token in one batch). A wrong recurrent / conv state gives a large nmse; pure
+// batch-shape rounding gives about 1e-13 (the rolled path and the control run different batch shapes, so bit-exact is not expected).
 static int test_nemochonk_forced_reject(const size_t seed, const float stdev) {
     const llm_arch arch = LLM_ARCH_NEMOCHONK;
     int n_fail = 0;
@@ -2056,7 +2057,7 @@ static int test_nemochonk_forced_reject(const size_t seed, const float stdev) {
             const uint32_t n_vocab = llama_vocab_n_tokens(llama_model_get_vocab(model.get()));
             std::vector<llama_token> pre, draft, real;
             for (uint32_t i = 0; i < 8; i++) { pre.push_back((llama_token) ((5*i + 1) % n_vocab)); }
-            for (uint32_t i = 0; i < k; i++) { draft.push_back((llama_token) ((13*i + 2) % n_vocab)); }
+            for (uint32_t i = 0; i < k + 1; i++) { draft.push_back((llama_token) ((13*i + 2) % n_vocab)); }
             for (uint32_t i = 0; i < 4; i++) { real.push_back((llama_token) ((17*i + 9) % n_vocab)); }
             auto decode = [&](const std::vector<llama_token> & toks, llama_pos p0, std::vector<float> * out) {
                 common_batch batch(lctx.get());
@@ -2077,20 +2078,22 @@ static int test_nemochonk_forced_reject(const size_t seed, const float stdev) {
             llama_memory_clear(mem, true);
             decode(pre, 0, nullptr);
             decode(draft, (llama_pos) pre.size(), nullptr);
-            const bool rm_ok = llama_memory_seq_rm(mem, 0, (llama_pos) pre.size(), -1);
+            const bool rm_ok = llama_memory_seq_rm(mem, 0, (llama_pos) pre.size() + 1, -1);
             std::vector<float> rolled;
-            decode(real, (llama_pos) pre.size(), &rolled);
+            decode(real, (llama_pos) pre.size() + 1, &rolled);
             llama_memory_clear(mem, true);
-            decode(pre, 0, nullptr);
+            std::vector<llama_token> acc = pre;
+            acc.push_back(draft[0]);
+            decode(acc, 0, nullptr);
             std::vector<float> ctrl;
-            decode(real, (llama_pos) pre.size(), &ctrl);
+            decode(real, (llama_pos) acc.size(), &ctrl);
             double maxd = 0.0;
             for (size_t i = 0; i < std::min(rolled.size(), ctrl.size()); i++) {
                 maxd = std::max(maxd, (double) std::fabs(rolled[i] - ctrl[i]));
             }
-            const bool ok = rm_ok && rolled.size() == ctrl.size() && maxd == 0.0;
+            const bool ok = rm_ok && rolled.size() == ctrl.size() && nmse(ctrl, rolled) <= 1e-10;
             printf("nemochonk forced reject (k=%u drafted, all rejected), plain gdn %s: seq_rm %s, max|logit diff| %.3e, nmse %.2e %s\n",
-                    k, plain, rm_ok ? "ok" : "REFUSED", maxd, nmse(ctrl, rolled), ok ? "BIT-EXACT" : "FAIL");
+                    k, plain, rm_ok ? "ok" : "REFUSED", maxd, nmse(ctrl, rolled), ok ? "OK" : "FAIL");
             n_fail += !ok;
         }
     }
