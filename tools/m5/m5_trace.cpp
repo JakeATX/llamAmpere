@@ -388,13 +388,13 @@ int main(int argc, char ** argv) {
         namespace fsx = std::filesystem;
         std::error_code ec;
         fsx::remove(prefix + ".manifest", ec);
+        if (fsx::exists(prefix + ".manifest")) { fprintf(stderr, "cannot remove the old manifest %s.manifest (%s); refusing to publish over it\n", prefix.c_str(), ec.message().c_str()); return 3; }
         std::string manifest = "m5trace-manifest 1\n";
         for (const char * ext : { ".counts_all.tsv", ".counts_decode.tsv", ".meta.txt", ".seq" }) {
             const std::string fin = prefix + ext, tmp = fin + tsfx;
-            uint64_t fh = 0;
-            if (!file_fnv64(tmp, fh)) { fprintf(stderr, "cannot checksum %s\n", tmp.c_str()); return 3; }
-            const auto sz = fsx::file_size(tmp, ec);
-            manifest += std::string(ext).substr(1) + " " + std::to_string((unsigned long long) sz) + " " + std::to_string((unsigned long long) fh) + "\n";
+            const std::string ml = m5_manifest_line(std::string(ext).substr(1), tmp);
+            if (ml.empty()) { fprintf(stderr, "cannot checksum %s\n", tmp.c_str()); return 3; }
+            manifest += ml;
             fsx::rename(tmp, fin, ec);   // replaces an existing file on POSIX and Windows
             if (ec) { fprintf(stderr, "cannot publish %s: %s\n", fin.c_str(), ec.message().c_str()); return 3; }
         }

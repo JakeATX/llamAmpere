@@ -7,6 +7,10 @@
 #include <cmath>
 #include <cstdint>
 #include <cstddef>
+#include <filesystem>
+#include <fstream>
+#include <sstream>
+#include <string>
 #include <vector>
 
 struct M5GateTally {
@@ -46,3 +50,44 @@ inline uint64_t m5_fnv64_update(uint64_t h, const void * data, size_t n) {
     return h;
 }
 static constexpr uint64_t M5_FNV64_BASIS = 14695981039346656037ull;
+
+// ---- trace generation manifest (ENCFIX-A) ---------------------------------------------------------------------------------
+// <prefix>.manifest lists "<name> <size> <fnv64>" for counts_all.tsv, counts_decode.tsv, meta.txt and seq. llama-m5-trace removes it before it
+// replaces any of the four files and writes it LAST, so a reader that verifies it can never combine files of two different traces.
+inline bool m5_file_size_fnv(const std::string & path, uint64_t & size, uint64_t & h) {
+    std::ifstream f(path, std::ios::binary);
+    if (!f) return false;
+    h = M5_FNV64_BASIS; size = 0;
+    std::string buf(1 << 20, '\0');
+    while (f) {
+        f.read(&buf[0], (std::streamsize) buf.size());
+        const size_t n = (size_t) f.gcount();
+        h = m5_fnv64_update(h, buf.data(), n); size += n;
+    }
+    return true;
+}
+inline std::string m5_manifest_line(const std::string & name, const std::string & path) {
+    uint64_t sz = 0, h = 0;
+    if (!m5_file_size_fnv(path, sz, h)) return std::string();
+    return name + " " + std::to_string((unsigned long long) sz) + " " + std::to_string((unsigned long long) h) + "\n";
+}
+// Verifies the four files next to <prefix> against <prefix>.manifest. err says what is missing or differs.
+inline bool m5_verify_manifest(const std::string & prefix, std::string * err) {
+    auto fail = [&](const std::string & m) { if (err) *err = m; return false; };
+    std::ifstream mf(prefix + ".manifest");
+    if (!mf) return fail("no " + prefix + ".manifest: the trace is incomplete, being rewritten, or predates manifests; re-run llama-m5-trace");
+    std::string line; std::getline(mf, line);
+    if (line != "m5trace-manifest 1") return fail("unknown manifest header '" + line + "'");
+    int n_seen = 0;
+    while (std::getline(mf, line)) {
+        std::istringstream ls(line);
+        std::string name; unsigned long long sz = 0, h = 0;
+        if (!(ls >> name >> sz >> h)) return fail("bad manifest line '" + line + "'");
+        uint64_t asz = 0, ah = 0;
+        if (!m5_file_size_fnv(prefix + "." + name, asz, ah)) return fail("manifest lists " + name + " but " + prefix + "." + name + " cannot be read");
+        if (asz != sz || ah != h) return fail(prefix + "." + name + " does not match the manifest (files from different trace runs, or a run was interrupted)");
+        ++n_seen;
+    }
+    if (n_seen != 4) return fail("manifest lists " + std::to_string(n_seen) + " files, expected 4");
+    return true;
+}

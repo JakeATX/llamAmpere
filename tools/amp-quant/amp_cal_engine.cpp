@@ -2294,6 +2294,7 @@ AmpCalSummary amp_run_calibration(const AmpCalOptions & opts) {
     std::vector<std::vector<llama_token>> short_docs;
     std::vector<std::vector<llama_token>> deep_docs;
     std::vector<llama_token> tokens; // Flat pool used for discovery & disjoint probe slice
+    bool pools_share_source = false;   // item 10: the short and deep pools were built from the same source tokens (copy / packing), so both passes read the same text
 
     for (auto & sg : self_gen_seqs) {
         if (sg.size() >= 32) {
@@ -2325,9 +2326,11 @@ AmpCalSummary amp_run_calibration(const AmpCalOptions & opts) {
             const llama_token eos_sep = llama_vocab_eos(vocab);
             auto is_ctrl_fn = [&](llama_token tk) { return llama_vocab_is_control(vocab, tk); };
             deep_docs = amp_pack_deep_context_sequences(short_docs, target_len, eos_sep, is_ctrl_fn, 8u);
+            pools_share_source = true;
         }
         if (short_docs.empty() && !deep_docs.empty()) {
             short_docs = deep_docs;
+            pools_share_source = true;
         }
         if ((int64_t) tokens.size() < 64) {
             llama_model_free(model);
@@ -3042,7 +3045,10 @@ AmpCalSummary amp_run_calibration(const AmpCalOptions & opts) {
 
     if (!reuse_hess) {   // item 10: a reported million tokens must be a million tokens of the evidence that was asked for
         sum.unique_source_tokens = unique_pool_tokens;
-        sum.repeated_tokens      = short_repeated_toks + sum.deep_repeated_tokens;   // documents shared between the short and deep pools are not double-counted as repeats (documented gap)
+        const uint64_t short_fed_total = (total_toks > deep_toks) ? (total_toks - deep_toks) : 0u;
+        // Both passes start at the beginning of the same source: whatever the deep pass reads was already read by the short pass.
+        const uint64_t cross_pass = pools_share_source ? std::min<uint64_t>(short_fed_total, deep_toks) : 0u;
+        sum.repeated_tokens      = short_repeated_toks + sum.deep_repeated_tokens + cross_pass;
         if (opts.self_gen && opts.self_gen_tokens > 0 && (int64_t) sum.self_gen_tokens_generated < opts.self_gen_tokens)
             sum.self_gen_shortfall_tokens = (uint64_t) opts.self_gen_tokens - sum.self_gen_tokens_generated;
         const int64_t deep_wanted = want_deep ? (int64_t) std::llround((double) opts.n_tokens * recipe.frac_deep_100k) : 0LL;

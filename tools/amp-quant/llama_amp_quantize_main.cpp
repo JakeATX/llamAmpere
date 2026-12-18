@@ -2374,6 +2374,8 @@ int main(int argc, char ** argv) {
         return 2;
     }
 
+    // [ENCFIX-A item 2] tensors that must be Hessian-weighted: explicit --plan-file V3 overrides, M5-planned and B2-split experts
+    std::unordered_set<std::string> weighted_required_names;
     if (!plan_file_path.empty()) {
         std::ifstream pifs(plan_file_path);
         if (!pifs) {
@@ -2532,6 +2534,7 @@ int main(int argc, char ** argv) {
                 if (req_dt != dt) ++n_changed;
                 dt = req_dt;
                 alloc.target_types[info.name] = dt;
+                if (ai4_v3_is_v3_type(req_dt)) weighted_required_names.insert(info.name);   // asked for by name: no silent unweighted encode
                 ++n_applied;
             }
             alloc.format_counts[ggml_type_name(dt)]++;
@@ -3180,7 +3183,6 @@ int main(int argc, char ** argv) {
     // [ENCFIX-A item 2] Tensors the plan / bucket split selected for Hessian-weighted encoding. Not being in the calibration topology
     // ("observed == false") exempts a tensor only when nobody asked for it to be weighted (e.g. an unobserved MTP block under
     // --quant-unobserved); a planned expert tensor whose group is missing is an error unless --allow-unweighted.
-    std::unordered_set<std::string> weighted_required_names;
     const std::vector<int64_t> * cur_expert_map = nullptr;   // map of the CURRENT tensor (set by load_group_hess)
     auto load_group_hess = [&](const std::string & tname, int64_t K_dim, int64_t E_tensor, bool require_v3_hess, bool observed,
                                bool & has_group_h_out, std::string & err_out) -> bool {
@@ -3402,7 +3404,7 @@ int main(int argc, char ** argv) {
                     if (med > 0.0 && (mx / med) <= 500.0) init_d = 0.025;
                 }
             }
-            if ((E_total > 1 || cur_expert_map) && has_group_h && (size_t) he < cached_hess.expert_counts.size()) {
+            if (amp::amp_moe_damp_applies(E_total, cur_expert_map != nullptr) && has_group_h && (size_t) he < cached_hess.expert_counts.size()) {
                 const double adapted = amp::amp_moe_expert_init_damp(init_d, cached_hess.expert_counts[(size_t) he], K_dim, moe_rare_damp);
                 if (adapted > init_d + 1e-12) {
                     init_d = adapted;
@@ -3651,7 +3653,7 @@ int main(int argc, char ** argv) {
             };
             const bool b2_any_v3 = ai4_v3_is_v3_type(bm.t_hot) || ai4_v3_is_v3_type(bm.t_cold);
             const bool b2_use_yaqa = (have_yaqa && b2_any_v3 && yaqa_reader.has_tensor(info.name));
-            const bool b2_moe_rare = (E > 1 && b2_any_v3 && moe_rare_damp);
+            const bool b2_moe_rare = (amp::amp_moe_damp_applies(E, cur_expert_map != nullptr) && b2_any_v3 && moe_rare_damp);   // a mapped singleton is damped too
             const fs::path b2_shard_p = shard_dir / (amp::sanitize_tensor_filename(info.name) + ".b2shard");
             const std::vector<float> * col_div_b2 = has_col_div ? &fold_plan.col_div_by_tensor.at(info.name) : nullptr;
             const std::vector<float> * row_mul_b2 = has_row_mul ? &fold_plan.row_mul_by_tensor.at(info.name) : nullptr;
@@ -3830,17 +3832,17 @@ int main(int argc, char ** argv) {
         const std::vector<float> * row_mul_ptr = has_row_mul ? &fold_plan.row_mul_by_tensor.at(info.name) : nullptr;
         const std::array<uint8_t, 32> zero_sha{};
         const bool use_yaqa_tensor = (have_yaqa && is_v3 && yaqa_reader.has_tensor(info.name));
-        const bool moe_rare_damp_active = (E > 1 && is_v3 && moe_rare_damp);
+        {   // [ENCFIX-A] resolve the calibration group + --expert-id-map first: the shard hash below depends on it, and a shard must never skip its validation
+            bool g_ok = false; std::string g_err;
+            if (!load_group_hess(info.name, K, E, is_v3, info.observed || weighted_required_names.count(info.name) != 0, g_ok, g_err)) return fail_write(g_err);
+        }
+        const bool moe_rare_damp_active = (amp::amp_moe_damp_applies(E, cur_expert_map != nullptr) && is_v3 && moe_rare_damp);
         const std::array<uint8_t, 32> shard_cfg_sha = compute_shard_config_sha256(
             model_sha, have_cal, have_cal ? cal_reader.meta_toc_sha256() : zero_sha,
             use_yaqa_tensor, use_yaqa_tensor ? yaqa_reader.toc_sha256() : zero_sha,
             yaqa_damp_out, yaqa_row_blk, yaqa_keep_cal_b, moe_rare_damp_active,
             enable_fold, col_div_ptr, row_mul_ptr, quality_str, enc_opts, allow_unwt, dst_type);
 
-        {   // [ENCFIX-A] validate the calibration group / --expert-id-map before a shard can short-circuit it
-            bool g_ok = false; std::string g_err;
-            if (!load_group_hess(info.name, K, E, is_v3, info.observed, g_ok, g_err)) return fail_write(g_err);
-        }
         if (do_resume && try_load_shard(shard_p, dst_type, K, M, E, expected_out_bytes, shard_cfg_sha, encoded_all)) {
             if (shard_worker_m == 0) {
                 const int64_t out_tid = gguf_find_tensor(gf_out, info.name.c_str());
@@ -3870,7 +3872,7 @@ int main(int argc, char ** argv) {
         bool has_group_h = false;
         {
             std::string herr;
-            if (!load_group_hess(info.name, K, E, is_v3, info.observed, has_group_h, herr)) {
+            if (!load_group_hess(info.name, K, E, is_v3, info.observed || weighted_required_names.count(info.name) != 0, has_group_h, herr)) {
                 return fail_write(herr);
             }
         }

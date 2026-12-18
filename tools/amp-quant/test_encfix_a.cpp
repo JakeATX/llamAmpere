@@ -363,6 +363,20 @@ static void test_m5_plan_cli(const std::string & self_exe) {
         CHECK(run_shell(plan_cmd(c_ok, out, "--tokens 7", log)) != 0 && read_all(log).find("disagrees with the counts header") != std::string::npos, "--tokens contradicting the header is refused");
         CHECK(run_shell(plan_cmd(c_nohdr, out, "--topk 600 --tokens 1000000", log)) != 0 && read_all(log).find("exceeds") != std::string::npos, "top-k above the expert count is refused");
     }
+    {   // R2-2 at the consumer: a trace-named counts file needs a matching manifest
+        const fs::path td = dir / "tr"; fs::create_directories(td);
+        const std::string pre = (td / "run").string();
+        fs::copy_file(c_ok, pre + ".counts_all.tsv", fs::copy_options::overwrite_existing);
+        for (const char * ext : { ".counts_decode.tsv", ".meta.txt", ".seq" }) std::ofstream(pre + ext) << "x";
+        CHECK(run_shell(plan_cmd(pre + ".counts_all.tsv", out, "", log)) != 0 && read_all(log).find("manifest") != std::string::npos && !fs::exists(out), "llama-m5-plan refuses trace counts that have no manifest");
+        std::string m = "m5trace-manifest 1\n";
+        for (const char * ext : { ".counts_all.tsv", ".counts_decode.tsv", ".meta.txt", ".seq" }) m += m5_manifest_line(std::string(ext).substr(1), pre + ext);
+        std::ofstream(pre + ".manifest") << m;
+        CHECK(run_shell(plan_cmd(pre + ".counts_all.tsv", out, "", log)) == 0 && fs::exists(out), "...and accepts it once the manifest matches");
+        fs::remove(out);
+        std::ofstream(pre + ".seq") << "other run";
+        CHECK(run_shell(plan_cmd(pre + ".counts_all.tsv", out, "", log)) != 0 && read_all(log).find("does not match") != std::string::npos, "...and refuses again when the sequence belongs to another run");
+    }
     // header-less counts with explicit --topk 1 --tokens N pass
     {
         double tot = 0.0; for (double x : distinct(0, E)) tot += x;
@@ -450,6 +464,13 @@ static void test_m5_missing_expert_hessian_cli(const std::string & self_exe) {
     const int rc2 = run_shell(cmd + " --allow-unweighted -o \"" + o2.string() + "\" > \"" + l2.string() + "\" 2>&1");
     CHECK(rc2 == 0 && fs::exists(o2) && read_all(l2).find("WITHOUT a Hessian") != std::string::npos,
           "--allow-unweighted is the explicit override: a real encode runs and prints the unweighted-slice warning");
+    {   // R2-3: an explicit ordinary --plan-file that names aif25_v3 for experts is also a request for weighted encoding
+        const fs::path pf = work / "ordinary.plan", l3 = work / "l3.log";
+        { std::ofstream o(pf); o << "blk.0.ffn_up_exps.weight aif25_v3\nblk.0.ffn_down_exps.weight aif25_v3\n"; }
+        const std::string cmd2 = "\"" + q_exe.string() + "\" --cal \"" + cal.string() + "\" --no-fold --quality fast --smoke-tokens 0 --bpw 4 --keep-structural-full --cpu-only -t 4 -m \"" +
+                                 src.string() + "\" --plan-file \"" + pf.string() + "\" --force-plan -o \"" + (work / "o3.gguf").string() + "\" > \"" + l3.string() + "\" 2>&1";
+        CHECK(run_shell(cmd2) != 0 && read_all(l3).find("missing Hessian") != std::string::npos, "an explicit ordinary plan naming aif25_v3 for an expert without a calibration group is refused, not encoded unweighted");
+    }
     fs::remove_all(work);
     printf("  [PASS] test_m5_missing_expert_hessian_cli\n");
 }
@@ -491,6 +512,28 @@ static void test_review_blockers_pure() {
     CHECK(key_with([](amp::AmpCalOptions & o) { o.allow_degraded_cal = true; }) != k0, "--allow-degraded-cal changes the cache key (a degraded cal cannot satisfy a strict rerun)");
     CHECK(key_with([](amp::AmpCalOptions & o) { o.allow_incomplete_routed_cal = true; }) != k0, "--allow-incomplete-routed-cal changes the cache key");
     CHECK(key_with([](amp::AmpCalOptions & o) { o.cal_all_outputs = true; }) != k0, "--cal-all-outputs changes the cache key");
+    // R2-1: the damping predicate (shard hash and slice code share it) covers mapped singletons
+    CHECK(amp::amp_moe_damp_applies(8, false) && amp::amp_moe_damp_applies(1, true) && !amp::amp_moe_damp_applies(1, false), "rare damping (and so its shard-hash bit) applies to a mapped singleton");
+    // R2-2: trace generation manifest
+    {
+        const fs::path d = uniq_dir("encfix_a_manifest"); fs::create_directories(d);
+        const std::string pre = (d / "t").string();
+        auto put = [&](const char * ext, const char * txt) { std::ofstream(pre + ext) << txt; };
+        auto write_manifest = [&]() {
+            std::string m = "m5trace-manifest 1\n";
+            for (const char * ext : { ".counts_all.tsv", ".counts_decode.tsv", ".meta.txt", ".seq" }) m += m5_manifest_line(std::string(ext).substr(1), pre + ext);
+            std::ofstream(pre + ".manifest") << m;
+        };
+        put(".counts_all.tsv", "a"); put(".counts_decode.tsv", "b"); put(".meta.txt", "c"); put(".seq", "d");
+        CHECK(!m5_verify_manifest(pre, &err) && err.find("no ") != std::string::npos, "without a manifest a trace is refused");
+        write_manifest();
+        CHECK(m5_verify_manifest(pre, &err), "files matching the manifest verify");
+        put(".counts_all.tsv", "NEW");   // a second run replaced one file and was interrupted
+        CHECK(!m5_verify_manifest(pre, &err) && err.find("does not match") != std::string::npos, "new counts next to an old sequence/manifest are refused");
+        fs::remove(pre + ".manifest");
+        CHECK(!m5_verify_manifest(pre, &err), "the manifest is gone while a run is publishing: readers refuse");
+        fs::remove_all(d);
+    }
     // 12: FNV-1a known answers
     CHECK(m5_fnv64_update(M5_FNV64_BASIS, "", 0) == 14695981039346656037ull, "FNV-1a of the empty string is the offset basis");
     CHECK(m5_fnv64_update(M5_FNV64_BASIS, "a", 1) == 0xaf63dc4c8601ec8cull && m5_fnv64_update(M5_FNV64_BASIS, "foobar", 6) == 0x85944171f73967e8ull, "FNV-1a known answers (a, foobar)");
@@ -616,6 +659,16 @@ static void test_cal_e2e_gate_mass() {
         CHECK(!rep.ok && rep.error_msg.find("repeats") != std::string::npos && !fs::exists(work / "rep.ampcal"), "repeated corpus text is refused and nothing is published");
         const auto rep_ok = run_big(work / "rep_ok.ampcal", true);
         CHECK(rep_ok.ok && rep_ok.repeated_tokens >= 4000 && rep_ok.unique_source_tokens > 0, "--allow-degraded-cal accepts it and the summary records the repeats");
+    }
+    {   // R2-4: ONE long document feeds both the short and the deep pass; the deep pass re-reads what the short pass already used
+        const fs::path f_long = work / "long.txt";
+        { std::ofstream o(f_long, std::ios::binary); std::string t; for (int i = 0; t.size() < 33500; ++i) t += "alpha doc line " + std::to_string(i * 7919 % 10007) + " tokens vary\n"; o << t; }
+        amp::AmpCalOptions co;
+        co.model_path = f_moe.string(); co.out_path = (work / "long.ampcal").string(); co.calib_text_path = f_long.string();
+        co.n_tokens = 32768; co.chunk_size = 512; co.deep_frac = 0.10; co.deep_ctx_len = 512; co.run_probe = false; co.cpu_only = true;
+        const auto lr = amp::amp_run_calibration(co);
+        if (lr.ok) fprintf(stderr, "  cross-pass: unexpectedly ok (repeated=%llu)\n", (unsigned long long) lr.repeated_tokens);
+        CHECK(!lr.ok && lr.error_msg.find("repeats") != std::string::npos, "one document read by both the short and the deep pass is counted as repeated and refused in strict mode");
     }
     const auto bad = run(work / "bad.ampcal", 5, 9);
     CHECK(!bad.ok && bad.error_msg.find("routed") != std::string::npos, "a layer range that selects no routed layer refuses to write");

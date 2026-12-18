@@ -13,6 +13,7 @@
 #include "amp_m5_alloc.h"
 #include "amp_m5_tiers.h"
 #include "amp_portability.h"
+#include "../m5/m5_gate.h"
 
 #include <algorithm>
 #include <cmath>
@@ -152,6 +153,13 @@ int main(int argc, char ** argv) {
     double expected_events = 0.0;                   // tokens x top-k per layer, 0 = not known
     std::string events_src = "not known";
     if (!a.counts.empty()) {
+        for (const char * suf : { ".counts_all.tsv", ".counts_decode.tsv" }) {   // llama-m5-trace output: it must come from ONE committed generation
+            const std::string sfx = suf;
+            if (a.counts.size() > sfx.size() && a.counts.compare(a.counts.size() - sfx.size(), sfx.size(), sfx) == 0) {
+                std::string merr;
+                if (!m5_verify_manifest(a.counts.substr(0, a.counts.size() - sfx.size()), &merr)) { fprintf(stderr, "ERROR: --counts trace check: %s\n", merr.c_str()); return 2; }
+            }
+        }
         std::ifstream f(a.counts);
         if (!f) { fprintf(stderr, "ERROR: cannot read --counts '%s'\n", a.counts.c_str()); return 2; }
         std::string line;

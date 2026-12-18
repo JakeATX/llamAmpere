@@ -229,6 +229,8 @@ inline bool amp_is_unaligned_moe_name(const std::string & name) {
 bool amp_validate_expert_map(const std::vector<int64_t> & ids, int64_t e_local, int64_t n_group, std::string * err);
 // A routed tensor whose expert count differs from its calibration group's (a singleton subset included) cannot use its local index as the original id.
 inline bool amp_expert_map_required(int64_t e_local, int64_t n_group) { return n_group > 1 && e_local != n_group; }
+// Adaptive rare-expert damping applies to every routed expert, a mapped singleton subset included; the shard hash must use the same predicate.
+inline bool amp_moe_damp_applies(int64_t e_tensor, bool has_expert_map) { return e_tensor > 1 || has_expert_map; }
 // Canonical text of all maps (part of the shard config hashes: a different map never resumes old shards).
 std::string amp_expert_map_canon(const std::map<int, std::vector<int64_t>> & maps);
 // Popularity of each local expert, read through the map (identity when map == nullptr). Fails on an out-of-range id or a size mismatch.
