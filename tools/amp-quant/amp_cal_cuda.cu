@@ -633,17 +633,23 @@ bool AmpCalCudaCtx::accumulate_moe_small_k_full(
         }
 
         double * e_dst = expert_triu_acc_f64 + (size_t) e * n_tri;
-        size_t pos = 0;
-        for (int64_t r = 0; r < K; ++r) {
-            const float * src_col = h_tile_pinned_ + (size_t) r * (size_t) K + (size_t) r;
-            const int64_t len = K - r;
-            for (int64_t k = 0; k < len; ++k) {
-                const double v = (double) src_col[k];
-                e_dst[pos + (size_t) k] += v;
-                pooled_triu_acc_f64[pos + (size_t) k] += v;
+        const int nt = host_acc_threads((int64_t) n_tri, K);
+        run_parallel_host(nt, [&](int tid, int nthreads) {
+            const int64_t r0 = tri_row_bound(tid, nthreads, K);
+            const int64_t r1 = tri_row_bound(tid + 1, nthreads, K);
+            // Offset in upper triangle for row r0: r0*K - r0*(r0-1)/2
+            size_t pos = (r0 > 0) ? ((size_t) r0 * (size_t) K - (size_t) r0 * (size_t) (r0 - 1) / 2u) : 0u;
+            for (int64_t r = r0; r < r1; ++r) {
+                const float * src_col = h_tile_pinned_ + (size_t) r * (size_t) K + (size_t) r;
+                const int64_t len = K - r;
+                for (int64_t k = 0; k < len; ++k) {
+                    const double v = (double) src_col[k];
+                    e_dst[pos + (size_t) k] += v;
+                    pooled_triu_acc_f64[pos + (size_t) k] += v;
+                }
+                pos += (size_t) len;
             }
-            pos += (size_t) len;
-        }
+        });
     }
 
     return true;

@@ -23,6 +23,8 @@
 #include "ggml-ai8h.h"
 #include "aif25v3-avx2.h"
 #include "ggml-aif25v3.h"
+#include "aif35v3-avx2.h"
+#include "ggml-aif35v3.h"
 #include "tiled/tiled.h"
 #include "exl3.h"
 #include "exl3-buun.h"
@@ -454,6 +456,18 @@ static const struct ggml_type_traits_cpu type_traits_cpu[GGML_TYPE_COUNT] = {
     [GGML_TYPE_AIF25_V3_128] = {
         .from_float               = NULL,
         .vec_dot                  = NULL, // whole-slab AVX2 VPMADDUBSW / scalar path (aif25v3-avx2.cpp)
+        .vec_dot_type             = GGML_TYPE_F32,
+        .nrows                    = 1,
+    },
+    [GGML_TYPE_AIF35_V3] = {
+        .from_float               = NULL,
+        .vec_dot                  = NULL, // whole-slab AVX2 VPMADDUBSW / scalar path (aif35v3-avx2.cpp)
+        .vec_dot_type             = GGML_TYPE_F32,
+        .nrows                    = 1,
+    },
+    [GGML_TYPE_AIF35_V3_128] = {
+        .from_float               = NULL,
+        .vec_dot                  = NULL, // whole-slab AVX2 VPMADDUBSW / scalar path (aif35v3-avx2.cpp)
         .vec_dot_type             = GGML_TYPE_F32,
         .nrows                    = 1,
     },
@@ -1978,6 +1992,10 @@ void ggml_compute_forward_mul_mat(
         ggml_cpu_aif25v3_mul_mat(params, dst);
         return;
     }
+    if (ggml_is_aif35_v3(src0->type)) {
+        ggml_cpu_aif35v3_mul_mat(params, dst);
+        return;
+    }
     if (ggml_ai4_rate(src0->type) != 0 || src0->type == GGML_TYPE_AI8H || src0->type == GGML_TYPE_AI65NL) {
         ggml_compute_forward_mul_mat_ai4(params, dst);
         return;
@@ -2779,6 +2797,10 @@ static void ggml_compute_forward_mul_mat_id(
               struct ggml_tensor * dst) {
     if (ggml_is_aif25_v3(dst->src[0]->type)) {
         ggml_cpu_aif25v3_mul_mat_id(params, dst);
+        return;
+    }
+    if (ggml_is_aif35_v3(dst->src[0]->type)) {
+        ggml_cpu_aif35v3_mul_mat_id(params, dst);
         return;
     }
     if (ggml_ai4_rate(dst->src[0]->type) != 0 || dst->src[0]->type == GGML_TYPE_AI8H || dst->src[0]->type == GGML_TYPE_AI65NL) {
@@ -4083,6 +4105,10 @@ struct ggml_cplan ggml_graph_plan(
                             cur = ggml_cpu_aif25v3_work_size(node, n_tasks);
                             break;
                         }
+                        if (ggml_is_aif35_v3(node->src[0]->type)) {
+                            cur = ggml_cpu_aif35v3_work_size(node, n_tasks);
+                            break;
+                        }
                         if (ggml_ai4_rate(node->src[0]->type) != 0 || node->src[0]->type == GGML_TYPE_AI8H || node->src[0]->type == GGML_TYPE_AI65NL) {
                             cur = (size_t) n_tasks * 16 * node->src[0]->ne[0] * sizeof(float);
                             if (ggml_cpu_ai4_avx2_use(node)) {   // opt-in GGML_CPU_AI4_AVX2=1: + rotated activations
@@ -4120,6 +4146,10 @@ struct ggml_cplan ggml_graph_plan(
                         cur = 0;
                         if (ggml_is_aif25_v3(node->src[0]->type)) {
                             cur = ggml_cpu_aif25v3_work_size(node, n_tasks);
+                            break;
+                        }
+                        if (ggml_is_aif35_v3(node->src[0]->type)) {
+                            cur = ggml_cpu_aif35v3_work_size(node, n_tasks);
                             break;
                         }
                         if (ggml_ai4_rate(node->src[0]->type) != 0 || node->src[0]->type == GGML_TYPE_AI8H || node->src[0]->type == GGML_TYPE_AI65NL) {

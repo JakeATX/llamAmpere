@@ -5053,6 +5053,7 @@ ggml_tensor * llm_graph_context::build_moe_stream_slots(ggml_tensor * selected_e
         ids = ggml_cont(ctx0, ids);
     }
     ids = ggml_reshape_1d(ctx0, ids, ggml_nelements(ids));
+
     // the map is a host weight: the scheduler splits here and its copy callback makes the compute stream wait for the slot
     ggml_tensor * slots = ggml_get_rows(ctx0, map, ids); // [1, n_expert_used*n_tokens], equal to ids
     if (!ggml_backend_supports_op(moe_stream->backend(), slots)) {

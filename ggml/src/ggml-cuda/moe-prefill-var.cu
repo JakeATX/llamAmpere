@@ -610,7 +610,9 @@ static __global__ void __launch_bounds__(256, BN == 32 ? 2 : 1) k_ai4_var_gate_u
         const int                    K,
         const int                    tile_id_base,
         const var_idmap              idm) {
-    static_assert(LAY == ai4k::LAY_AIT3_U || LAY == ai4k::LAY_AIT4_U, "AIT3_U or AIT4_U");
+    static_assert(LAY == ai4k::LAY_AIT3_U || LAY == ai4k::LAY_AIT4_U ||
+                  LAY == ai4k::LAY_AIT2_U2_512 || LAY == ai4k::LAY_AIT3_U2_512 || LAY == ai4k::LAY_AIT4_U2_512,
+                  "AIT3/4_U or AIT2/3/4_U2_512");
     static_assert(BN == 128 || BN == 64 || BN == 32, "BN in {128, 64, 32}");
     static_assert(BUCKET >= 1 && BUCKET <= 3, "BUCKET 1=128, 2=64, 3=32");
 
@@ -896,7 +898,9 @@ static __global__ void __launch_bounds__(256, BN == 128 ? 1 : 2) k_ai4_var_down_
         const int                    M,
         const int                    K,
         const var_idmap              idm) {
-    static_assert(LAY == ai4k::LAY_AIT3_U || LAY == ai4k::LAY_AIT4_U, "AIT3_U or AIT4_U");
+    static_assert(LAY == ai4k::LAY_AIT3_U || LAY == ai4k::LAY_AIT4_U ||
+                  LAY == ai4k::LAY_AIT2_U2_512 || LAY == ai4k::LAY_AIT3_U2_512 || LAY == ai4k::LAY_AIT4_U2_512,
+                  "AIT3/4_U or AIT2/3/4_U2_512");
     static_assert(BN == 128 || BN == 64 || BN == 32, "BN in {128, 64, 32}");
     static_assert(BUCKET >= 1 && BUCKET <= 3, "BUCKET 1=128, 2=64, 3=32");
 
@@ -1776,7 +1780,9 @@ int ggml_cuda_try_fuse_moe_prefill_var_gu(
     if (w_gate->type != w_up->type) {
         return 0;
     }
-    const bool is_ai4   = (w_gate->type == GGML_TYPE_AIT4_U || w_gate->type == GGML_TYPE_AIT3_U) && mpv_ai4_enabled();
+    const bool is_ai4   = (w_gate->type == GGML_TYPE_AIT4_U || w_gate->type == GGML_TYPE_AIT3_U ||
+                           w_gate->type == GGML_TYPE_AIT4_U2_512 || w_gate->type == GGML_TYPE_AIT3_U2_512 ||
+                           w_gate->type == GGML_TYPE_AIT2_U2_512) && mpv_ai4_enabled();
     const bool is_iq4xs = (w_gate->type == GGML_TYPE_IQ4_XS) && mpv_mmq_enabled();
     if (!is_ai4 && !is_iq4xs) {
         return 0;
@@ -1795,7 +1801,9 @@ int ggml_cuda_try_fuse_moe_prefill_var_gu(
         n_expert <= 0 || n_expert > moe_pf_var::MAX_EXPERTS || n_used <= 0 || n_used > 64) {
         return 0;
     }
-    if (K <= 0 || K > INT32_MAX || (K % 256) != 0 || F < 256 || F > INT32_MAX || (F % 256) != 0) {
+    if (K <= 0 || K > INT32_MAX || (K % 256) != 0 ||
+        (ggml_ai4v2_rate(w_gate->type) != 0 && (K % 512) != 0) ||
+        F < 256 || F > INT32_MAX || (F % 256) != 0) {
         return 0;
     }
     if (x->type != GGML_TYPE_F32 || !ggml_is_contiguous(x) ||
@@ -1941,9 +1949,18 @@ int ggml_cuda_try_fuse_moe_prefill_var_gu(
         if (w_gate->type == GGML_TYPE_AIT4_U) {
             if (fuse_h256) dispatch_lay(std::integral_constant<int, ai4k::LAY_AIT4_U>{}, std::true_type{});
             else           dispatch_lay(std::integral_constant<int, ai4k::LAY_AIT4_U>{}, std::false_type{});
-        } else {
+        } else if (w_gate->type == GGML_TYPE_AIT3_U) {
             if (fuse_h256) dispatch_lay(std::integral_constant<int, ai4k::LAY_AIT3_U>{}, std::true_type{});
             else           dispatch_lay(std::integral_constant<int, ai4k::LAY_AIT3_U>{}, std::false_type{});
+        } else if (w_gate->type == GGML_TYPE_AIT4_U2_512) {
+            if (fuse_h256) dispatch_lay(std::integral_constant<int, ai4k::LAY_AIT4_U2_512>{}, std::true_type{});
+            else           dispatch_lay(std::integral_constant<int, ai4k::LAY_AIT4_U2_512>{}, std::false_type{});
+        } else if (w_gate->type == GGML_TYPE_AIT3_U2_512) {
+            if (fuse_h256) dispatch_lay(std::integral_constant<int, ai4k::LAY_AIT3_U2_512>{}, std::true_type{});
+            else           dispatch_lay(std::integral_constant<int, ai4k::LAY_AIT3_U2_512>{}, std::false_type{});
+        } else {
+            if (fuse_h256) dispatch_lay(std::integral_constant<int, ai4k::LAY_AIT2_U2_512>{}, std::true_type{});
+            else           dispatch_lay(std::integral_constant<int, ai4k::LAY_AIT2_U2_512>{}, std::false_type{});
         }
         CUDA_CHECK(cudaGetLastError());
 
@@ -2044,7 +2061,9 @@ bool ggml_cuda_try_moe_prefill_var_id(
     if (!w || !x || !ids) {
         return false;
     }
-    const bool is_ai4 = (w->type == GGML_TYPE_AIT4_U || w->type == GGML_TYPE_AIT3_U) && mpv_ai4_enabled();
+    const bool is_ai4 = (w->type == GGML_TYPE_AIT4_U || w->type == GGML_TYPE_AIT3_U ||
+                         w->type == GGML_TYPE_AIT4_U2_512 || w->type == GGML_TYPE_AIT3_U2_512 ||
+                         w->type == GGML_TYPE_AIT2_U2_512) && mpv_ai4_enabled();
     const bool is_q4k = (w->type == GGML_TYPE_Q4_K) && mpv_mmq_enabled();
     if (!is_ai4 && !is_q4k) {
         return false;
@@ -2074,7 +2093,9 @@ bool ggml_cuda_try_moe_prefill_var_id(
         (ne11 != 1 && ne11 != n_used)) {
         return false;
     }
-    if (K <= 0 || K > INT32_MAX || (K % 256) != 0 || M < 128 || M > INT32_MAX || (M % 128) != 0) {
+    if (K <= 0 || K > INT32_MAX || (K % 256) != 0 ||
+        (ggml_ai4v2_rate(w->type) != 0 && (K % 512) != 0) ||
+        M < 128 || M > INT32_MAX || (M % 128) != 0) {
         return false;
     }
     if (x->type != GGML_TYPE_F32 || !ggml_is_contiguous(x) ||
@@ -2153,8 +2174,14 @@ bool ggml_cuda_try_moe_prefill_var_id(
         };
         if (w->type == GGML_TYPE_AIT4_U) {
             dispatch_dn(std::integral_constant<int, ai4k::LAY_AIT4_U>{});
-        } else {
+        } else if (w->type == GGML_TYPE_AIT3_U) {
             dispatch_dn(std::integral_constant<int, ai4k::LAY_AIT3_U>{});
+        } else if (w->type == GGML_TYPE_AIT4_U2_512) {
+            dispatch_dn(std::integral_constant<int, ai4k::LAY_AIT4_U2_512>{});
+        } else if (w->type == GGML_TYPE_AIT3_U2_512) {
+            dispatch_dn(std::integral_constant<int, ai4k::LAY_AIT3_U2_512>{});
+        } else {
+            dispatch_dn(std::integral_constant<int, ai4k::LAY_AIT2_U2_512>{});
         }
         CUDA_CHECK(cudaGetLastError());
 

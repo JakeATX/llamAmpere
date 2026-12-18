@@ -127,8 +127,10 @@
 #include "ggml-cuda/gffn-p9.cuh"
 #include "ggml-cuda/nk-pf-mm.cuh"
 #include "ggml-cuda/aif25v3.cuh"
+#include "ggml-cuda/aif35v3.cuh"
 #include "ggml-cuda/ai5-verify-fast.cuh"
 #include "ggml-aif25v3.h"
+#include "ggml-aif35v3.h"
 #include "ggml-cuda/nvfp4moe.cuh"
 #include "ggml-cuda/nvfp4-planar.cuh"
 #include "ggml-cuda/nvfp4moe-split.cuh"
@@ -2459,7 +2461,7 @@ static size_t ggml_backend_cuda_buffer_type_get_alloc_size_for_device(
 
     // Fractional row-scale and AI8H slab kernels read complete slabs, with no generic row padding.
     if (ggml_is_quantized(tensor->type) && tensor->type != GGML_TYPE_AIF25_U2 && tensor->type != GGML_TYPE_AIF175_U2 &&
-        tensor->type != GGML_TYPE_AIF25_U2_512 && !ggml_is_aif25_v3(tensor->type) && tensor->type != GGML_TYPE_AI8H && tensor->type != GGML_TYPE_AI65NL) {
+        tensor->type != GGML_TYPE_AIF25_U2_512 && !ggml_is_aif25_v3(tensor->type) && !ggml_is_aif35_v3(tensor->type) && tensor->type != GGML_TYPE_AI8H && tensor->type != GGML_TYPE_AI65NL) {
         if (ne0 % MATRIX_ROW_PADDING != 0) {
             GGML_ASSERT(tensor->nb[0] == ggml_element_size(tensor));
             size += ggml_row_size(tensor->type, MATRIX_ROW_PADDING - ne0 % MATRIX_ROW_PADDING);
@@ -4280,7 +4282,7 @@ static size_t ggml_backend_cuda_host_weights_buffer_type_get_alignment(ggml_back
 static size_t ggml_backend_cuda_host_weights_buffer_type_get_alloc_size(ggml_backend_buffer_type_t buft, const ggml_tensor * tensor) {
     size_t size = ggml_nbytes(tensor);
     if (ggml_is_quantized(tensor->type) && tensor->type != GGML_TYPE_AIF25_U2 && tensor->type != GGML_TYPE_AIF175_U2 &&
-        tensor->type != GGML_TYPE_AIF25_U2_512 && !ggml_is_aif25_v3(tensor->type) &&
+        tensor->type != GGML_TYPE_AIF25_U2_512 && !ggml_is_aif25_v3(tensor->type) && !ggml_is_aif35_v3(tensor->type) &&
         tensor->type != GGML_TYPE_AI65NL && tensor->ne[0] % MATRIX_ROW_PADDING != 0) {
         size += ggml_row_size(tensor->type, MATRIX_ROW_PADDING - tensor->ne[0] % MATRIX_ROW_PADDING);
     }
@@ -4840,7 +4842,8 @@ static bool ggml_cuda_should_fuse_mul_mat(const ggml_tensor * ffn_up,
     if (ffn_up->src[0]->type == GGML_TYPE_Q8_CR ||
             ffn_up->src[0]->type == GGML_TYPE_Q5_CR ||
             ffn_up->src[0]->type == GGML_TYPE_Q6_CR ||
-            ffn_up->src[0]->type == GGML_TYPE_AI8H) {
+            ffn_up->src[0]->type == GGML_TYPE_AI8H ||
+            ggml_is_aif35_v3(ffn_up->src[0]->type)) {
         return false;
     }
     if (ffn_up->src[0]->type == GGML_TYPE_AI65NL && (!is_mul_mat || has_bias || has_scale)) {
@@ -4923,6 +4926,7 @@ static bool ggml_cuda_should_fuse_mul_mat_vec_q(const ggml_tensor * tensor, bool
                              src0->type != GGML_TYPE_Q5_CR &&
                              src0->type != GGML_TYPE_Q6_CR &&
                              !ggml_is_aif25_v3(src0->type) &&
+                             !ggml_is_aif35_v3(src0->type) &&
                              src0->type != GGML_TYPE_AI65NL &&
                              src1->type == GGML_TYPE_F32 &&
                              dst->type == GGML_TYPE_F32 && src1->ne[1] <= MMVQ_MAX_BATCH_SIZE;
@@ -5622,6 +5626,12 @@ static void ggml_cuda_mul_mat(ggml_backend_cuda_context & ctx, const ggml_tensor
         return;
     }
 
+    if (ggml_is_aif35_v3(src0->type)) {
+        GGML_CUDA_PATH_FAM("aif35-v3", "mul_mat", src0_, src1_->ne[1]*src1_->ne[2]*src1_->ne[3]);
+        ggml_cuda_op_mul_mat_aif35_v3(ctx, src0, src1, dst);
+        return;
+    }
+
     if (src0->type == GGML_TYPE_AIF25_U || src0->type == GGML_TYPE_AIF25_U2 || src0->type == GGML_TYPE_AIF175_U2 || src0->type == GGML_TYPE_AIF25_U2_512) {
         GGML_CUDA_PATH_FAM("aif25:entry", "mul_mat", src0_, src1_->ne[1]*src1_->ne[2]*src1_->ne[3]);
         ggml_cuda_mul_mat_aif25(ctx, src0, src1, dst);
@@ -5924,6 +5934,9 @@ static bool ggml_cuda_mul_mat_id_needs_sync(const ggml_tensor * dst, const int c
     if (ggml_is_aif25_v3(src0->type)) {
         return ggml_cuda_aif25_v3_id_needs_sync(cc, src0->type);
     }
+    if (ggml_is_aif35_v3(src0->type)) {
+        return ggml_cuda_aif35_v3_id_needs_sync(cc, src0->type);
+    }
     if (src0->type == GGML_TYPE_AI65NL) {
         return ggml_cuda_ai65nl_id_needs_sync(cc, dst);
     }
@@ -6053,6 +6066,11 @@ static void ggml_cuda_mul_mat_id(ggml_backend_cuda_context & ctx, ggml_tensor * 
         // AIF25_V3 supports skipped route id < 0 across all MoE dispatch paths (aif25v3.cu + moe-cache.cu).
         GGML_CUDA_PATH_FAM("aif25-v3", "mul_mat_id", src0, ne2);
         ggml_cuda_op_mul_mat_id_aif25_v3(ctx, dst);
+        return;
+    }
+    if (ggml_is_aif35_v3(src0->type)) {
+        GGML_CUDA_PATH_FAM("aif35-v3", "mul_mat_id", src0, ne2);
+        ggml_cuda_op_mul_mat_id_aif35_v3(ctx, dst);
         return;
     }
     if (src0->type == GGML_TYPE_AI65NL) {
@@ -12996,7 +13014,7 @@ static ggml_type ggml_cuda_add_rms_q8_consumer_type(const ggml_backend_cuda_cont
         }
         const ggml_tensor * w = node->src[0];
         const bool rotated = w->type == GGML_TYPE_Q8_CR || w->type == GGML_TYPE_Q5_CR || w->type == GGML_TYPE_Q6_CR ||
-                ggml_is_aif25_v3(w->type) || w->type == GGML_TYPE_AI8H || w->type == GGML_TYPE_AI65NL;
+                ggml_is_aif25_v3(w->type) || ggml_is_aif35_v3(w->type) || w->type == GGML_TYPE_AI8H || w->type == GGML_TYPE_AI65NL;
         if (rotated || w->buffer == nullptr || ggml_exl3_bits(w->type) != 0 || ggml_cuda_is_exl3(w->type) || ggml_ai4_rate(w->type) != 0 || ggml_ait_rate(w->type) != 0 || (w->type == GGML_TYPE_AIF25_U || w->type == GGML_TYPE_AIF25_U2 || w->type == GGML_TYPE_AIF175_U2 || w->type == GGML_TYPE_AIF25_U2_512) ||
                 ggml_get_op_params_i32(node, 1) == GGML_HINT_SRC0_IS_HADAMARD ||
                 ggml_cuda_mul_mat_route(w, act, node, cc, warp_size) != GGML_CUDA_MM_ROUTE_MMVQ) {
@@ -14208,7 +14226,7 @@ static bool ggml_cuda_try_hc_up_q8(ggml_backend_cuda_context & ctx, ggml_cgraph 
         if (node->op == GGML_OP_MUL_MAT && node->src[1] == dst) {
             const ggml_tensor * w = node->src[0];
             const bool rotated = w->type == GGML_TYPE_Q8_CR || w->type == GGML_TYPE_Q5_CR || w->type == GGML_TYPE_Q6_CR ||
-                    ggml_is_aif25_v3(w->type) || w->type == GGML_TYPE_AI8H || w->type == GGML_TYPE_AI65NL;
+                    ggml_is_aif25_v3(w->type) || ggml_is_aif35_v3(w->type) || w->type == GGML_TYPE_AI8H || w->type == GGML_TYPE_AI65NL;
             if (rotated || w->buffer == nullptr || ggml_exl3_bits(w->type) != 0 || ggml_cuda_is_exl3(w->type) || ggml_ai4_rate(w->type) != 0 ||
                     ggml_get_op_params_i32(node, 1) == GGML_HINT_SRC0_IS_HADAMARD ||
                     ggml_cuda_mul_mat_route(w, dst, node, cc, warp_size) != GGML_CUDA_MM_ROUTE_MMVQ) {
@@ -23097,7 +23115,7 @@ static bool ggml_cuda_side_node_uses_cublas(const ggml_backend_cuda_context * ct
     if (ggml_exl3_bits(src0->type) != 0 || ggml_cuda_is_exl3(src0->type) || src0->type == GGML_TYPE_F8_E4M3) {
         return true;
     }
-    if (ggml_is_aif25_v3(src0->type) ||
+    if (ggml_is_aif25_v3(src0->type) || ggml_is_aif35_v3(src0->type) ||
             src0->type == GGML_TYPE_AIF25_U || src0->type == GGML_TYPE_AIF25_U2 ||
             src0->type == GGML_TYPE_AIF175_U2 || src0->type == GGML_TYPE_AIF25_U2_512 ||
             src0->type == GGML_TYPE_AI8H) {
@@ -26799,6 +26817,10 @@ static bool ggml_backend_cuda_device_supports_op(ggml_backend_dev_t dev, const g
                 if (ggml_is_aif25_v3(a->type)) {
                     const int cc = ggml_cuda_info().devices[dev_ctx->device].cc;
                     return ggml_cuda_aif25_v3_supported(op, cc);
+                }
+                if (ggml_is_aif35_v3(a->type)) {
+                    const int cc = ggml_cuda_info().devices[dev_ctx->device].cc;
+                    return ggml_cuda_aif35_v3_supported(op, cc);
                 }
                 if (a->type == GGML_TYPE_AIF25_U || a->type == GGML_TYPE_AIF25_U2 || a->type == GGML_TYPE_AIF175_U2 || a->type == GGML_TYPE_AIF25_U2_512) {
                     const int cc = ggml_cuda_info().devices[dev_ctx->device].cc;

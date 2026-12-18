@@ -1458,6 +1458,9 @@ struct ggml_backend_meta_split_state llama_meta_device_get_split_state(const str
         if (type == GGML_TYPE_AIF25_V3 || type == GGML_TYPE_AIF25_V3_128) {
             return axis == 1 ? 16 : (type == GGML_TYPE_AIF25_V3 ? 256 : 128);
         }
+        if (type == GGML_TYPE_AIF35_V3 || type == GGML_TYPE_AIF35_V3_128) {
+            return axis == 1 ? 16 : (type == GGML_TYPE_AIF35_V3 ? 256 : 128);
+        }
         // rotated 8-bit formats: a K slice must hold whole rotation blocks.
         //   AI8H: 16-row slabs on M; on K the rotation is H256 when K % 256 == 0, else H128, chosen from the slice's own K
         //   (same rule as the AI4 branch below), so a K slice must keep K % 256 == 0, and an H128 tensor stays whole.

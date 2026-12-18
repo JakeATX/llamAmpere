@@ -1195,7 +1195,8 @@ ggml_tensor * llama_model_inkling2::graph::project_lm_head(ggml_tensor * cur) {
         // 16-row slab formats (AIT*_U, AIF25_U, AIT*_U2, AIF*_U2, AI6.5NL, AIF25_V3, and upcoming AI8H) require row counts aligned to 16
         if (ggml_ai4_is_unit(head->type) || head->type == GGML_TYPE_AIF25_U || ggml_ai4v2_rate(head->type) > 0 ||
                 head->type == GGML_TYPE_AIF25_U2 || head->type == GGML_TYPE_AIF175_U2 || head->type == GGML_TYPE_AIF25_U2_512 ||
-                head->type == GGML_TYPE_AI65NL || head->type == GGML_TYPE_AIF25_V3 || head->type == GGML_TYPE_AIF25_V3_128) {
+                head->type == GGML_TYPE_AI65NL || head->type == GGML_TYPE_AIF25_V3 || head->type == GGML_TYPE_AIF25_V3_128 ||
+                head->type == GGML_TYPE_AIF35_V3 || head->type == GGML_TYPE_AIF35_V3_128) {
             n_rows = std::min<int64_t>(head->ne[1], GGML_PAD(n_rows, 16));
         }
         if (n_rows < head->ne[1]) {

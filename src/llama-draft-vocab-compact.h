@@ -61,7 +61,8 @@ inline bool llama_is_ai_slab_type(ggml_type t) {
     return llama_is_ai_v1_slab_type(t) || ggml_ai4v2_rate(t) != 0 ||
            llama_draft_vocab_aif_head(t) ||
            t == GGML_TYPE_AI8H ||
-           t == GGML_TYPE_AIF25_V3 || t == GGML_TYPE_AIF25_V3_128;
+           t == GGML_TYPE_AIF25_V3 || t == GGML_TYPE_AIF25_V3_128 ||
+           t == GGML_TYPE_AIF35_V3 || t == GGML_TYPE_AIF35_V3_128;
 }
 
 
