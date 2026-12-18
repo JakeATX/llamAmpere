@@ -1031,6 +1031,30 @@ static int test_cache_prior_routing(ggml_backend_t cpu) {
         CHECK(i_off[0] == i_unb[0] && w_off[0] == w_unb[0], "an unattached (adjugate) router routes exactly as with the prior OFF");
     }
 
+    // permanent residency of an uncached B2 bucket: every projection must be on a device
+    CHECK(!llama_moe_cache_prior_all_resident({}), "a bucket with no projections is not resident");
+    CHECK(!llama_moe_cache_prior_all_resident({ 0u, 0u, 1u }), "down on GPU but gate/up on host (separate layout) is not resident");
+    CHECK(!llama_moe_cache_prior_all_resident({ 0u, 1u }),     "down on GPU but merged gate_up on host is not resident");
+    CHECK(!llama_moe_cache_prior_all_resident({ 1u, 1u, 0u }), "gate/up on GPU but down on host is not resident");
+    CHECK(llama_moe_cache_prior_all_resident({ 1u, 1u, 1u }),  "separate gate + up + down all on GPU is resident");
+    CHECK(llama_moe_cache_prior_all_resident({ 1u, 1u }),      "merged gate_up + down all on GPU is resident");
+    {
+        // a 9-token GENERATION call at n_ubatch=4 splits 4+4+1: the call gate (n_tokens_all) rejects it for every microbatch,
+        // while an 8-token call at n_ubatch=4 (4+4) and a 3-token call keep the prior for every microbatch
+        auto scales = [](bool gen, int64_t n_all, int64_t n_ub) {
+            std::vector<int> sc;
+            for (int64_t done = 0; done < n_all; done += n_ub) {
+                const int64_t n = std::min<int64_t>(n_ub, n_all - done);
+                sc.push_back(llama_moe_cache_prior_call_ok(gen, n_all) && llama_moe_cache_prior_eligible(gen, n) ? 1 : 0);
+            }
+            return sc;
+        };
+        CHECK((scales(true, 9, 4) == std::vector<int>{ 0, 0, 0 }), "9-token GENERATION call at -ub 4 is unbiased in every microbatch");
+        CHECK((scales(true, 8, 4) == std::vector<int>{ 1, 1 }),    "8-token GENERATION call at -ub 4 gets the prior in every microbatch");
+        CHECK((scales(true, 3, 4) == std::vector<int>{ 1 }),       "3-token GENERATION call gets the prior");
+        CHECK((scales(false, 3, 4) == std::vector<int>{ 0 }),      "a prompt call never does");
+    }
+
     // eligibility contract of the production predicate
     CHECK(!llama_moe_cache_prior_eligible(false, 1),  "an untagged/PROMPT one-token call (cropped prefill, prompt continuation) is unbiased");
     CHECK(!llama_moe_cache_prior_eligible(false, 4),  "an untagged/PROMPT four-row call with logits for every row is unbiased");

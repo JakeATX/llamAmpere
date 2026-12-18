@@ -1682,8 +1682,21 @@ struct llama_moe_cache::impl {
                     return w != nullptr && w->buffer != nullptr &&
                            !ggml_backend_buft_is_host(ggml_backend_buffer_get_type(w->buffer));
                 };
-                prior_b2_hot_gpu[mil]  = tensor_on_gpu(model.layers[mil].ffn_down_exps_hot)  ? 1u : 0u;
-                prior_b2_cold_gpu[mil] = tensor_on_gpu(model.layers[mil].ffn_down_exps_cold) ? 1u : 0u;
+                // every participating projection must be device-resident (merged gate_up, or gate + up, and down)
+                const llama_layer & ly = model.layers[mil];
+                auto bucket_flags = [&](std::initializer_list<const ggml_tensor *> ts) {
+                    std::vector<uint8_t> f;
+                    for (const ggml_tensor * t : ts) {
+                        if (t != nullptr) {
+                            f.push_back(tensor_on_gpu(t) ? 1u : 0u);
+                        }
+                    }
+                    return f;
+                };
+                prior_b2_hot_gpu[mil]  = llama_moe_cache_prior_all_resident(bucket_flags(
+                        { ly.ffn_gate_up_exps_hot, ly.ffn_gate_exps_hot, ly.ffn_up_exps_hot, ly.ffn_down_exps_hot })) ? 1u : 0u;
+                prior_b2_cold_gpu[mil] = llama_moe_cache_prior_all_resident(bucket_flags(
+                        { ly.ffn_gate_up_exps_cold, ly.ffn_gate_exps_cold, ly.ffn_up_exps_cold, ly.ffn_down_exps_cold })) ? 1u : 0u;
             }
         }
 

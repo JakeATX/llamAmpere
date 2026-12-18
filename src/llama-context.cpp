@@ -13581,6 +13581,10 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
 
     const uint32_t n_tokens_all  = balloc->get_n_tokens();
     const uint32_t n_outputs_all = balloc->get_n_outputs();
+    // [CACHE-PRIOR] the 1..8 row limit is a property of the whole call, not of its microbatches
+    if (moe_cache) {
+        moe_cache->cache_prior_set_decode(llama_moe_cache_prior_call_ok(tagged == LLAMA_DECODE_PHASE_GENERATION, (int64_t) n_tokens_all));
+    }
 
     // [PLEPF] start reading the PLE pages of a prompt call; stopped when the call returns
     ple_pf_init();

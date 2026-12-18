@@ -208,6 +208,27 @@ static inline bool llama_moe_cache_prior_attach_ok(bool experts_bound, bool extr
     return experts_bound && !extra_branch && admits;
 }
 
+// Pure permanent-residency rule for an uncached B2 bucket (unit-tested directly): one flag per participating projection
+// (merged gate_up or separate gate + up, and down; 1 = the tensor sits in a device buffer). The bucket earns the VRAM bonus
+// only if it has projections and every one is device-resident (a mixed placement still needs host transfers).
+static inline bool llama_moe_cache_prior_all_resident(const std::vector<uint8_t> & proj_on_device) {
+    if (proj_on_device.empty()) {
+        return false;
+    }
+    for (uint8_t f : proj_on_device) {
+        if (f == 0) {
+            return false;
+        }
+    }
+    return true;
+}
+
+// Pure call-level Cache-Prior gate (unit-tested directly): the 1..8 row limit is on the WHOLE tagged llama_decode call
+// (n_tokens_all), not on the microbatches it is split into, so -ub never changes which calls get the prior.
+static inline bool llama_moe_cache_prior_call_ok(bool generation_tag, int64_t n_tokens_all) {
+    return generation_tag && n_tokens_all >= 1 && n_tokens_all <= 8;
+}
+
 // Pure Cache-Prior eligibility (production: llama_moe_cache::cache_prior_exec_begin): only a GENERATION-tagged call
 // of 1..8 rows. Position and output counts cannot tell a one-token prompt continuation from decode, the tag can.
 static inline bool llama_moe_cache_prior_eligible(bool generation_tag, int64_t n_tokens) {
