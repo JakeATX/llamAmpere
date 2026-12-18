@@ -6675,9 +6675,9 @@ static void test_v10_unified_integration_seams(const std::string & self_exe, boo
         // [P1-14] Verify explicit --target-bytes hard-rejects B2 post-split overrun!
         const int rc_tb = run_shell("\"" + q_exe.string() + "\" -m \"" + moe_src.string() +
                                     "\" --cal \"" + cal_v3.string() + "\" --target-bytes 16900000 --dry-run "
-                                    "--moe-bucket-split 0.50 --moe-bucket-hot-type ai65nl --moe-bucket-cold-type ai65nl > \"" +
+                                    "--moe-bucket-split 0.50 --moe-bucket-hot-type ai65nl --moe-bucket-cold-type ait5_u > \"" + // [ENCFIX-B] hot and cold must differ now; hot ai65nl 6.6 bpw / cold ait5_u 5.1 bpw still overruns
                                     b2_log.string() + "\" 2>&1");
-        AMP_CHECK(rc_tb != 0, "P1-14: explicit --target-bytes hard-rejects B2 post-split byte budget overrun");
+        AMP_CHECK(rc_tb != 0 && read_all(b2_log).find("exceeds explicit --target-bytes") != std::string::npos, "P1-14: explicit --target-bytes hard-rejects B2 post-split byte budget overrun");
     }
 
     fs::remove_all(work, ec);
@@ -6936,7 +6936,7 @@ static void test_m5_encode_cli(const std::string & self_exe, bool cpu_only) {
     const f::path plan_mx = work / "mx.m5plan", plan_nv = work / "nv.m5plan";
     AMP_CHECK(write_plan(plan_mx, "mx4") && write_plan(plan_nv, "nv4"), "write test plans");
 
-    const std::string base = "\"" + q_exe.string() + "\" --no-cal --allow-unweighted --no-fold --quality fast --smoke-tokens 0 --bpw 4 --keep-structural-full" +
+    const std::string base = "\"" + q_exe.string() + "\" --no-cal --allow-unweighted --no-fold --quality fast --smoke-tokens 0 --bpw 4 --keep-structural-full --allow-unbound-m5-plan" + // [ENCFIX-B] these hand-written plans carry no evidence; binding is tested in test-encfix-b
                              std::string(cpu_only ? " --cpu-only -t 4" : "");
     // A. native hot tier: bytes of every hot expert equal the source bytes; hot count differs per layer
     const f::path out_a = work / "a.gguf", rep_a = work / "a.tsv", log_a = work / "a.log";
@@ -7141,17 +7141,13 @@ static void test_m5_encode_cli(const std::string & self_exe, bool cpu_only) {
         const f::path planner = m5_sibling_exe(self_exe, "llama-m5-plan");
         AMP_CHECK(f::exists(planner), "test_m5_encode_cli needs llama-m5-plan next to the test binary (a green run must mean it ran)");
         if (f::exists(planner)) {
-            const f::path counts = work / "counts.tsv", uni = work / "uniform.plan", ul = work / "uni.log";
-            {
-                std::ofstream o(counts);
-                for (int l = 0; l < 2; ++l) for (int e = 0; e < 512; ++e) o << l << '\t' << e << '\t' << (1000 / (e + 1)) << '\n';
-            }
-            AMP_CHECK(run_shell("\"" + planner.string() + "\" --counts \"" + counts.string() + "\" --hot mx4 --cold aif25 --expert-bits 2.5625 --uniform-plan-out \"" + uni.string() +
+            const f::path uni = work / "uniform.plan", ul = work / "uni.log"; // [ENCFIX-B] the layer inventory comes from the model, not from a usage file
+            AMP_CHECK(run_shell("\"" + planner.string() + "\" -m \"" + src_ok.string() + "\" --hot mx4 --cold aif25 --uniform-plan-out \"" + uni.string() +
                                 "\" --uniform-tier aif25 > \"" + ul.string() + "\" 2>&1") == 0, "M5 plan CLI: the all-aif25 control plan is generated (Nano shape, budget = all cold)");
             const std::string ut = read_all(uni);
             AMP_CHECK(ut.find("blk.0.ffn_up_exps.weight aif25_v3") != std::string::npos && ut.find("blk.1.ffn_down_exps.weight aif25_v3") != std::string::npos, "M5 plan CLI: uniform plan-file lists every expert tensor");
             // the NVFP4 control arm cannot be expressed as a plain plan-file: refused
-            AMP_CHECK(run_shell("\"" + planner.string() + "\" --counts \"" + counts.string() + "\" --uniform-plan-out \"" + (work / "nv.plan").string() +
+            AMP_CHECK(run_shell("\"" + planner.string() + "\" -m \"" + src_ok.string() + "\" --uniform-plan-out \"" + (work / "nv.plan").string() +
                                 "\" --uniform-tier nv4 > \"" + (work / "nv.log").string() + "\" 2>&1") != 0 &&
                       read_all(work / "nv.log").find("repack") != std::string::npos, "M5 plan CLI: a uniform nv4 control arm is refused");
         }
