@@ -6931,6 +6931,13 @@ static void test_m5_encode_cli(const std::string & self_exe, bool cpu_only) {
             plan.layers.push_back(std::move(lp));
         }
         std::string err;
+        { // [ENCFIX-B] the plan records and the loader recomputes its payload bytes
+            amp::AmpM5ExpertShape sh; sh.latent = LAT; sh.ff = FF; sh.n_expert = E;
+            amp::AmpM5Tier th, tc;
+            if (!amp::amp_m5_find_tier(plan.tier_hot, th, &err) || !amp::amp_m5_find_tier(plan.tier_cold, tc, &err)) return false;
+            for (const auto & lp : plan.layers) plan.bytes += (uint64_t) lp.n_hot * amp::amp_m5_tier_expert_bytes(th, sh) + (uint64_t) lp.n_cold * amp::amp_m5_tier_expert_bytes(tc, sh);
+            plan.budget = plan.bytes;
+        }
         return amp::amp_m5_write_plan(out.string(), plan, LAT, FF, &err);
     };
     const f::path plan_mx = work / "mx.m5plan", plan_nv = work / "nv.m5plan";
