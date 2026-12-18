@@ -1,4 +1,5 @@
 #include "llama-moe-cache.h"
+#include "llama-moe-bucket.h"
 #include "llama-ext.h"
 #include "llama-moe-kvtail.h"
 #include "llama-moe-cache-policy.h"
@@ -542,6 +543,12 @@ struct llama_moe_cache::impl {
         size_t buf_size = 0;
         bool elastic = false; // fork (PLOAN): buf is a VMM buffer whose pages can be unmapped
 
+        // [CACHE-PRIOR] persistent non-elastic context/buffer for [n_expert] F32 router prior tensors
+        // (kept separate from ctx/buf so resize(), suspend()/resume(), and KVTAIL can never invalidate or unmap them)
+        ggml_context_ptr prior_ctx;
+        ggml_backend_buffer_ptr prior_buf;
+        size_t prior_buf_size = 0;
+
         // per-device ONEGRAPH worker scratch (each GPU worker accesses only its own device's layers)
         std::vector<int32_t> og_ids;
         std::vector<moe_cache_lru::fill> og_fills, og_cpu;
@@ -951,6 +958,267 @@ struct llama_moe_cache::impl {
     double   ep2_sync_s  = 0.0;
     double   ep2_ram_s   = 0.0;
     double   ep2_h2d_s   = 0.0;
+
+    // [CACHE-PRIOR] Decode-only additive router selection bonus for VRAM / warm Host RAM-tier experts (default OFF).
+    // Device tensors [n_expert] F32 live in each device's persistent prior_buf (1 KiB/layer; immune to resize/KVTAIL).
+    float    prior_vram_bonus = 0.0f;
+    float    prior_ram_bonus  = 0.0f;
+    bool     prior_on         = false;
+    bool     prior_engaged_logged = false;
+    bool     prior_dirty_all  = false;
+    int32_t  prior_n_expert   = 0;
+    uint64_t prior_last_ram_gen = 0;
+    std::vector<ggml_tensor *>         prior_bias;       // [n_model_layers] F32 [n_expert] on device
+    std::vector<int32_t>               prior_dev_id;     // [n_model_layers] owning device index (-1 if none)
+    std::vector<std::vector<uint16_t>> prior_b2_perm;    // [n_model_layers] B2 perm table (empty if monolithic)
+    std::vector<uint8_t>               prior_b2_hot_gpu; // [n_model_layers] true iff uncached hot bucket is permanently on GPU
+    std::vector<uint8_t>               prior_b2_cold_gpu;// [n_model_layers] true iff uncached cold bucket is permanently on GPU
+    bool                               prior_decode_tag = false; // GENERATION tag of the current llama_decode()
+    bool                               prior_exec_on    = false; // this compute multiplies the prior by 1 (snapshot valid)
+    std::vector<std::vector<uint8_t>>  prior_res_snap;   // residency consumed by this compute's router (copy of prior_bucket_res)
+    std::vector<std::vector<int32_t>>  prior_canon_members; // [canonical cil] -> cil of every visit sharing it (lazy)
+    std::vector<uint8_t>               prior_layer_dirty; // [n_model_layers] residency changed in a callback: upload at the next input step
+    std::vector<uint8_t>               prior_layer_on;   // [n_model_layers] this compute's graph attached the prior to the layer
+    std::vector<int32_t>               prior_nz_snap;    // [n_model_layers] nonzero bonus entries the router consumed
+    std::vector<std::vector<float>>    prior_host;       // [n_model_layers][n_expert] latest uploaded bonus
+    std::vector<std::vector<uint8_t>>  prior_bucket_res; // [layers.size()][n_bucket] pre-step residency (0/1/2)
+    std::vector<uint8_t>               prior_tmp_res;
+    std::vector<std::pair<int32_t, int32_t>> prior_upd;
+    uint64_t prior_total_picks = 0;
+    uint64_t prior_vram_picks  = 0;
+    uint64_t prior_ram_picks   = 0;
+    uint64_t prior_cold_picks  = 0;
+
+    static float parse_prior_env(const char * name) {
+        const char * v = getenv(name);
+        if (v == nullptr || v[0] == '\0') {
+            return 0.0f;
+        }
+        char * end = nullptr;
+        const float f = strtof(v, &end);
+        if (end == v || !std::isfinite(f) || f <= 0.0f) {
+            return 0.0f;
+        }
+        return std::min(f, 10.0f);
+    }
+
+    uint8_t cache_prior_bucket_residency(int32_t cil, int32_t b_slot, bool is_b2_cold) const {
+        const size_t mil = (size_t) cil % n_model_layers;
+        if (cil < 0 || cil >= (int32_t) layers.size() || layers[cil].ig < 0) {
+            // Uncached bucket: ONLY treat as VRAM-resident if we explicitly verified non-host GPU residency at init.
+            const bool perm_gpu = is_b2_cold
+                ? (mil < prior_b2_cold_gpu.size() && prior_b2_cold_gpu[mil] != 0)
+                : (mil < prior_b2_hot_gpu.size()  && prior_b2_hot_gpu[mil]  != 0);
+            return perm_gpu ? 2u : 0u;
+        }
+        const int32_t ci = canon[cil];
+        const layer & l  = layers[cil];
+        const group & g  = groups[l.ig];
+        const int32_t ne = ep2 ? g.ep2_lru[0].n_expert : g.lru.n_expert;
+        if (b_slot < 0 || b_slot >= ne) {
+            return 0u;
+        }
+        const bool in_vram = ep2
+            ? (g.ep2_lru[b_slot & 1].slot_map[ci][b_slot] < g.n_slots)
+            : (g.lru.slot_map[ci][b_slot] < g.n_slots);
+        if (in_vram) {
+            return 2u;
+        }
+        if (prior_ram_bonus > 0.0f && ram_tier != nullptr) {
+            bool any_managed = false;
+            for (size_t ip = 0; ip < l.experts.size(); ++ip) {
+                const ggml_tensor * w = l.experts[ip];
+                const size_t expert_size = g.banks[ip]->nb[2];
+                const uint8_t * host_p = (const uint8_t *) w->data + (size_t) b_slot * w->nb[2];
+                if (!ram_tier->contains(host_p, expert_size)) {
+                    continue;
+                }
+                any_managed = true;
+                if (ram_tier->lookup_resident(host_p, expert_size) == nullptr) {
+                    return 0u;
+                }
+            }
+            if (any_managed) {
+                return 1u;
+            }
+        }
+        return 0u;
+    }
+
+    void cache_prior_refresh_layer(int32_t model_il, bool sync_write) {
+        if (!prior_on || model_il < 0 || (size_t) model_il >= prior_bias.size() || prior_bias[model_il] == nullptr) {
+            return;
+        }
+        const int32_t did = prior_dev_id[model_il];
+        if (did < 0 || (size_t) did >= devices.size() || !devices[did].prior_buf) {
+            return;
+        }
+        ggml_backend_t backend = devices[did].backend;
+        prior_tmp_res.assign((size_t) prior_n_expert, 0u);
+        const auto & perm = prior_b2_perm[model_il];
+        if (!perm.empty()) {
+            const int32_t hot_cil  = model_il;
+            const int32_t cold_cil = model_il + (int32_t) n_model_layers;
+            for (int32_t e = 0; e < prior_n_expert; ++e) {
+                const bool is_cold  = llama_moe_bucket_is_cold(perm[(size_t) e]);
+                const int32_t bslot = (int32_t) llama_moe_bucket_slot(perm[(size_t) e]);
+                const int32_t tcil  = is_cold ? cold_cil : hot_cil;
+                const uint8_t r     = cache_prior_bucket_residency(tcil, bslot, is_cold);
+                prior_tmp_res[(size_t) e] = r;
+                if ((size_t) tcil < prior_bucket_res.size() && (size_t) bslot < prior_bucket_res[tcil].size()) {
+                    prior_bucket_res[tcil][(size_t) bslot] = r;
+                }
+            }
+        } else {
+            for (int32_t e = 0; e < prior_n_expert; ++e) {
+                const uint8_t r = cache_prior_bucket_residency(model_il, e, false);
+                prior_tmp_res[(size_t) e] = r;
+                if ((size_t) model_il < prior_bucket_res.size() && (size_t) e < prior_bucket_res[model_il].size()) {
+                    prior_bucket_res[model_il][(size_t) e] = r;
+                }
+            }
+        }
+        auto & hbuf = prior_host[model_il];
+        llama_moe_cache_prior_fill_bonus(prior_tmp_res.data(), prior_n_expert, prior_vram_bonus, prior_ram_bonus, hbuf.data());
+        const size_t nbytes = hbuf.size() * sizeof(float);
+        if (sync_write) {
+            if (ep2) {
+                for (int d = 0; d < 2; ++d) {
+                    ggml_tensor * st = ggml_backend_meta_mirrored_simple_tensor(backend, prior_bias[model_il], (size_t) d);
+                    GGML_ASSERT(st != nullptr);
+                    ggml_backend_tensor_set(st, hbuf.data(), 0, nbytes);
+                }
+            } else {
+                ggml_backend_tensor_set(prior_bias[model_il], hbuf.data(), 0, nbytes);
+            }
+        } else {
+            if (ep2) {
+                for (int d = 0; d < 2; ++d) {
+                    ggml_tensor * st = ggml_backend_meta_mirrored_simple_tensor(backend, prior_bias[model_il], (size_t) d);
+                    GGML_ASSERT(st != nullptr);
+                    ggml_backend_tensor_set_async(ep2_backends[d], st, hbuf.data(), 0, nbytes);
+                }
+            } else {
+                ggml_backend_tensor_set_async(backend, prior_bias[model_il], hbuf.data(), 0, nbytes);
+            }
+        }
+    }
+
+    void cache_prior_refresh_all(bool sync_write) {
+        if (!prior_on) {
+            return;
+        }
+        // the RAM residency generation is read BEFORE the scan: a change that completes while the layers are read stays
+        // detectable (gen != last) at the next refresh instead of being acknowledged without being uploaded
+        const uint64_t gen_before = ram_tier != nullptr ? ram_tier->stats().residency_gen : 0;
+        for (size_t mil = 0; mil < prior_bias.size(); ++mil) {
+            if (prior_bias[mil] != nullptr) {
+                cache_prior_refresh_layer((int32_t) mil, sync_write);
+            }
+        }
+        if (ram_tier != nullptr) {
+            prior_last_ram_gen = gen_before;
+        }
+        prior_dirty_all = false;
+    }
+
+    // the refreshes that residency changes outside the lookup callbacks (KVTAIL, rounds, staged swaps, RAM-tier evictions)
+    // left pending: done BEFORE the execution snapshot, so the router and the accounting see the same residency
+    void cache_prior_refresh_pending() {
+        if (!prior_on || is_suspended) {
+            return;
+        }
+        // generation read before the scan (see refresh_all): a change during the scan is seen again next time
+        const uint64_t gen_before = ram_tier != nullptr ? ram_tier->stats().residency_gen : 0;
+        const bool ram_evicted = prior_ram_bonus > 0.0f && ram_tier != nullptr && gen_before != prior_last_ram_gen;
+        if (ram_evicted) {
+            prior_last_ram_gen = gen_before;
+        }
+        prior_dirty_all = prior_dirty_all || ram_evicted;
+        llama_moe_cache_prior_drain(prior_layer_dirty, prior_dirty_all, [&](int32_t mil) {
+            if ((size_t) mil < prior_bias.size() && prior_bias[(size_t) mil] != nullptr) {
+                cache_prior_refresh_layer(mil, true);
+            }
+        });
+    }
+
+    void cache_prior_snapshot() {
+        prior_res_snap = prior_bucket_res;
+        for (size_t mil = 0; mil < prior_host.size() && mil < prior_nz_snap.size(); ++mil) {
+            int nz = 0;
+            for (float v : prior_host[mil]) {
+                nz += v > 0.0f ? 1 : 0;
+            }
+            prior_nz_snap[mil] = nz;
+        }
+    }
+
+    void cache_prior_account_and_refresh(int32_t cil, const int32_t * sel_ids, size_t n_sel, int64_t n_tok,
+                                         const moe_cache_lru & lru_for_keys) {
+        if (n_tok > 8) {
+            prior_dirty_all = true;
+            return;
+        }
+        const int32_t model_il = (int32_t) ((size_t) cil % n_model_layers);
+        if (model_il < 0 || (size_t) model_il >= prior_bias.size() || prior_bias[model_il] == nullptr) {
+            return;
+        }
+        // Account picks only for a compute whose router consumed the prior (scale 1), against the snapshot the router saw
+        // (a B2 layer's second bucket callback must not see the first bucket's refresh).
+        if (prior_exec_on && (size_t) model_il < prior_layer_on.size() && prior_layer_on[(size_t) model_il] != 0 &&
+                (size_t) cil < prior_res_snap.size() && !prior_res_snap[cil].empty()) {
+            const auto & bres = prior_res_snap[cil];
+            if (!prior_engaged_logged) {
+                const int nz = prior_nz_snap[model_il];
+                if (nz > 0) {
+                    prior_engaged_logged = true;
+                    LLAMA_LOG_WARN("%s: [CACHE-PRIOR] ENGAGED at layer %d (vram_bonus=%.4f, ram_bonus=%.4f, nonzero_experts=%d/%d)\n",
+                            __func__, model_il, prior_vram_bonus, prior_ram_bonus, nz, prior_n_expert);
+                }
+            }
+            for (size_t i = 0; i < n_sel; ++i) {
+                const int32_t e = sel_ids[i];
+                if (e < 0 || (size_t) e >= bres.size()) {
+                    continue;
+                }
+                prior_total_picks++;
+                if (bres[(size_t) e] >= 2u) {
+                    prior_vram_picks++;
+                } else if (bres[(size_t) e] == 1u) {
+                    prior_ram_picks++;
+                } else {
+                    prior_cold_picks++;
+                }
+            }
+        }
+        // Refresh every visit (model layer) that shares a canonical cache layer with a changed one: this layer's own
+        // canonical set (it just admitted/touched experts) and every canonical layer a plan() evicted from. A looped layer's
+        // visits share expert tensors and LRU keys but each owns a prior tensor.
+        std::vector<int32_t> touched;
+        auto refresh_canon = [&](int32_t canon_cil) {
+            if (prior_canon_members.empty()) {
+                prior_canon_members = llama_moe_cache_canon_members(canon);
+            }
+            if (canon_cil < 0 || (size_t) canon_cil >= prior_canon_members.size()) {
+                return;
+            }
+            for (int32_t c : prior_canon_members[(size_t) canon_cil]) {
+                const int32_t omil = (int32_t) ((size_t) c % n_model_layers);
+                if (std::find(touched.begin(), touched.end(), omil) == touched.end()) {
+                    touched.push_back(omil);
+                    prior_layer_dirty[(size_t) omil] = 1u; // uploaded at the next compute's input step, never mid-compute
+                }
+            }
+        };
+        touched.push_back(model_il);
+        prior_layer_dirty[(size_t) model_il] = 1u;
+        refresh_canon(canon[cil]);
+        for (const auto & kv : prior_upd) {
+            const int32_t kl = lru_for_keys.key_layer(kv.first);
+            refresh_canon(kl >= 0 && (size_t) kl < canon.size() ? canon[kl] : kl);
+        }
+        prior_upd.clear();
+    }
     // bytes one cached expert of the host tensor t takes on a device: the whole expert, or under the split the
     // largest per-card slice of it
     size_t dev_expert_bytes(const llama_model & model, const ggml_tensor * t) const {
@@ -1205,6 +1473,21 @@ struct llama_moe_cache::impl {
         cpu_tier_on = !tsplit && ((cpu_share > 0.0f && !det_on) || round_on || fewrow_r > 0);
         n_zero = (cpu_tier_on || (!tsplit && ssd_skip_budget > 0.0f))
             ? std::min<int32_t>(n_expert_used, 64) : 0; // merge: cache + prompt + ssd-skip zero-slot users
+        prior_vram_bonus = parse_prior_env("LLAMA_MOE_CACHE_PRIOR_BONUS");
+        prior_ram_bonus  = parse_prior_env("LLAMA_MOE_CACHE_PRIOR_RAM_BONUS");
+        if (prior_ram_bonus > 0.0f && ram_tier == nullptr) {
+            if (!no_alloc) {
+                LLAMA_LOG_WARN("%s: [CACHE-PRIOR] LLAMA_MOE_CACHE_PRIOR_RAM_BONUS=%.4f ignored: RAM tier inactive\n",
+                        __func__, prior_ram_bonus);
+            }
+            prior_ram_bonus = 0.0f;
+        }
+        prior_n_expert = (int32_t) model.hparams.n_expert;
+        prior_on       = (prior_vram_bonus > 0.0f || prior_ram_bonus > 0.0f) && prior_n_expert > 0 && (!tsplit || ep2);
+        if (prior_on && !no_alloc) {
+            LLAMA_LOG_WARN("%s: [CACHE-PRIOR] decode-only router prior configured: vram_bonus=%.4f ram_bonus=%.4f (prompt processing 100%% unbiased)\n",
+                    __func__, prior_vram_bonus, prior_ram_bonus);
+        }
         if (ssd_skip_budget > 0.0f && !no_alloc) {
             LLAMA_LOG_WARN("%s: [SSD-SKIP] cold-SSD low-weight expert skipping ON (decode only): rank_floor=%d budget=%.2f renorm=%d (%s; prompt processing 100%% lossless)\n",
                     __func__, ssd_skip_rank_floor, ssd_skip_budget, (int) ssd_skip_renorm,
@@ -1369,6 +1652,57 @@ struct llama_moe_cache::impl {
         if (n_tensors_host == 0) {
             throw std::runtime_error("MoE cache is too small to hold the experts of one token");
         }
+        std::vector<size_t> n_prior_tensors(devices.size(), 0);
+        if (prior_on) {
+            prior_bias.assign(n_model_layers, nullptr);
+            prior_dev_id.assign(n_model_layers, -1);
+            prior_b2_perm.assign(n_model_layers, {});
+            prior_b2_hot_gpu.assign(n_model_layers, 0u);
+            prior_b2_cold_gpu.assign(n_model_layers, 0u);
+            prior_nz_snap.assign(n_model_layers, 0);
+            prior_layer_on.assign(n_model_layers, 0u);
+            prior_layer_dirty.assign(n_model_layers, 0u);
+            prior_host.assign(n_model_layers, {});
+            prior_bucket_res.assign(layers.size(), {});
+            for (const group & g : groups) {
+                if (g.n_slots == 0) {
+                    continue;
+                }
+                const int32_t ne = (int32_t) g.ref[0]->ne[2];
+                for (int32_t cil : g.layers) {
+                    prior_bucket_res[(size_t) cil].assign((size_t) ne, 0u);
+                    const size_t mil = (size_t) cil % n_model_layers;
+                    if (prior_dev_id[mil] < 0) {
+                        prior_dev_id[mil] = g.id;
+                        n_prior_tensors[g.id] += 1;
+                    }
+                }
+            }
+            for (size_t mil = 0; mil < n_model_layers; ++mil) {
+                if (!model.layers[mil].has_moe_bucket_split()) {
+                    continue;
+                }
+                auto tensor_on_gpu = [](const ggml_tensor * w) {
+                    return w != nullptr && w->buffer != nullptr &&
+                           !ggml_backend_buft_is_host(ggml_backend_buffer_get_type(w->buffer));
+                };
+                // every participating projection must be device-resident (merged gate_up, or gate + up, and down)
+                const llama_layer & ly = model.layers[mil];
+                auto bucket_flags = [&](std::initializer_list<const ggml_tensor *> ts) {
+                    std::vector<uint8_t> f;
+                    for (const ggml_tensor * t : ts) {
+                        if (t != nullptr) {
+                            f.push_back(tensor_on_gpu(t) ? 1u : 0u);
+                        }
+                    }
+                    return f;
+                };
+                prior_b2_hot_gpu[mil]  = llama_moe_cache_prior_all_resident(bucket_flags(
+                        { ly.ffn_gate_up_exps_hot, ly.ffn_gate_exps_hot, ly.ffn_up_exps_hot, ly.ffn_down_exps_hot })) ? 1u : 0u;
+                prior_b2_cold_gpu[mil] = llama_moe_cache_prior_all_resident(bucket_flags(
+                        { ly.ffn_gate_up_exps_cold, ly.ffn_gate_exps_cold, ly.ffn_up_exps_cold, ly.ffn_down_exps_cold })) ? 1u : 0u;
+            }
+        }
 
         auto init_ctx = [](size_t n_tensors) {
             ggml_init_params params = {
@@ -1385,6 +1719,9 @@ struct llama_moe_cache::impl {
         for (size_t id = 0; id < devices.size(); ++id) {
             if (n_tensors[id] > 0) {
                 devices[id].ctx = init_ctx(n_tensors[id]);
+            }
+            if (n_prior_tensors[id] > 0) {
+                devices[id].prior_ctx = init_ctx(n_prior_tensors[id]);
             }
         }
         ctx_host  = init_ctx(n_tensors_host);
@@ -1463,6 +1800,33 @@ struct llama_moe_cache::impl {
                 }
             }
             devices[g.id].buf_size += alloc_size(g, g.n_slots);
+        }
+        if (prior_on) {
+            for (size_t mil = 0; mil < n_model_layers; ++mil) {
+                if (prior_dev_id[mil] < 0) {
+                    continue;
+                }
+                const int32_t did = prior_dev_id[mil];
+                ggml_context * pctx = devices[did].prior_ctx.get();
+                prior_bias[mil] = ggml_new_tensor_1d(pctx, GGML_TYPE_F32, prior_n_expert);
+                ggml_format_name(prior_bias[mil], "moe_cache.prior_bias-%zu", mil);
+                prior_host[mil].assign((size_t) prior_n_expert, 0.0f);
+                if (!no_alloc && model.layers[mil].has_moe_bucket_split() && model.layers[mil].ffn_exps_perm != nullptr) {
+                    prior_b2_perm[mil].resize((size_t) prior_n_expert);
+                    ggml_backend_tensor_get(model.layers[mil].ffn_exps_perm, prior_b2_perm[mil].data(), 0,
+                            (size_t) prior_n_expert * sizeof(uint16_t));
+                }
+            }
+            for (device & d : devices) {
+                if (!d.prior_ctx) {
+                    continue;
+                }
+                d.prior_buf = llama_memory_bufs::alloc_buf(d.prior_ctx.get(), d.buft, no_alloc, "MoE cache prior");
+                if (!no_alloc) {
+                    ggml_backend_buffer_clear(d.prior_buf.get(), 0);
+                    d.prior_buf_size = ggml_backend_buffer_get_size(d.prior_buf.get());
+                }
+            }
         }
 
         for (size_t il = 0; stage_on && il < layers.size() && stage_first_il < 0; ++il) {
@@ -1566,6 +1930,10 @@ struct llama_moe_cache::impl {
                         ram_tier != nullptr ? "the hot-expert RAM tier" : "tensor split");
                 prefetch.reset();
             }
+            if (prefetch && prior_on) {
+                LLAMA_LOG_WARN("%s: [NEXTPF] off: not with the Cache-Prior (its uploads change residency after the prior refresh)\n", __func__);
+                prefetch.reset();
+            }
             if (prefetch && (round_on || det_on)) {
                 LLAMA_LOG_WARN("%s: [NEXTPF] off: not with LLAMA_MOE_CACHE_ROUND / LLAMA_MOE_CACHE_DET\n", __func__);
                 prefetch.reset();
@@ -1618,6 +1986,9 @@ struct llama_moe_cache::impl {
                 }
             }
         }
+        if (prior_on && !no_alloc) {
+            cache_prior_refresh_all(true);
+        }
         og_init(model, no_alloc);
     }
 
@@ -1626,6 +1997,9 @@ struct llama_moe_cache::impl {
     // On multi-GPU (issue #123): each active GPU gets its own llama_moe_og worker, ring, and device map while
     // sharing one portable page-locked host expert registration table (kill switch: LLAMA_MOE_ONEGRAPH_MULTI=0).
     void og_init(const llama_model & model, bool no_alloc) {
+        if (prior_on) {
+            return; // [CACHE-PRIOR] keep host-callback copy() active so prior_bias refreshes after every decode step
+        }
         const bool explicit_og = llama_moe_og::is_explicit();
         const int want_og = llama_moe_og::mode(model.arch == LLM_ARCH_QWEN4EXP && !kvtail_ok);
         if (want_og == 0) {
@@ -2249,6 +2623,7 @@ struct llama_moe_cache::impl {
                     stats_small.bytes += bank->nb[2];
                 }
                 n_swap++;
+                prior_dirty_all = true; // [CACHE-PRIOR] out-of-band admission: re-derive the bonuses before the next compute
             }
             g.nw_busy = n_swap;
             if (n_swap > 0) {
@@ -2309,6 +2684,7 @@ struct llama_moe_cache::impl {
     }
 
     void seed_load(const char * path) {
+        prior_dirty_all = true; // [CACHE-PRIOR]
         if (ep2) {
             LLAMA_LOG_WARN("%s: [EP2] LLAMA_MOE_CACHE_SEED skipped under EP2\n", __func__);
             return;
@@ -2894,7 +3270,8 @@ struct llama_moe_cache::impl {
 
         if (did_ssd_skip) {
             auto no_cpu = [](size_t) { return (size_t) 0; };
-            if (!g.lru.plan(ci, ssd_kept_ids.data(), ssd_kept_ids.size(), n_tok, (int32_t) ssd_kept_ids.size(), 0, no_cpu, fills, cpu, n_hit, ci == il, 0)) {
+            prior_upd.clear();
+            if (!g.lru.plan(ci, ssd_kept_ids.data(), ssd_kept_ids.size(), n_tok, (int32_t) ssd_kept_ids.size(), 0, no_cpu, fills, cpu, n_hit, ci == il, 0, prior_on ? &prior_upd : nullptr)) {
                 GGML_ABORT("the MoE cache is too small for the experts selected in layer %d", il);
             }
             for (const auto & [e, zslot] : ssd_dropped_slots) {
@@ -2902,7 +3279,8 @@ struct llama_moe_cache::impl {
             }
             ggml_backend_tensor_set_async(backend, l.decode_weights, ssd_w_out.data(), 0, sel_ne * sizeof(float));
         } else {
-            if (!g.lru.plan(ci, ids.data(), ids.size(), sel->src[0]->ne[1], n_used, n_zero, n_cpu, fills, cpu, n_hit, ci == il, few_rows)) {
+            prior_upd.clear();
+            if (!g.lru.plan(ci, ids.data(), ids.size(), sel->src[0]->ne[1], n_used, n_zero, n_cpu, fills, cpu, n_hit, ci == il, few_rows, prior_on ? &prior_upd : nullptr)) {
                 GGML_ABORT("the MoE cache is too small for the experts selected in layer %d", il);
             }
         }
@@ -3021,6 +3399,9 @@ struct llama_moe_cache::impl {
 
         // the next copy synchronizes the backend before it changes the slot map again
         ggml_backend_tensor_set_async(backend, dst, g.lru.slot_map[ci], 0, ggml_nbytes(l.slot_map));
+        if (prior_on) {
+            cache_prior_account_and_refresh(il, ids.data(), ids.size(), n_tok, g.lru);
+        }
 
         if (pf_decode) {
             prefetch_next(il, ci, g);
@@ -3181,6 +3562,7 @@ struct llama_moe_cache::impl {
         auto no_cpu = [](size_t) { return (size_t) 0; };
         size_t n_hit_tot = 0;
         size_t n_miss_tot = 0;
+        prior_upd.clear();
         for (int d = 0; d < 2; ++d) {
             ep2_fills[d].clear();
             ep2_cpu[d].clear();
@@ -3189,7 +3571,7 @@ struct llama_moe_cache::impl {
             }
             size_t n_hit_d = 0;
             if (!g.ep2_lru[d].plan(ci, ep2_ids[d].data(), ep2_ids[d].size(), n_tok,
-                    (int32_t) ep2_ids[d].size(), 0, no_cpu, ep2_fills[d], ep2_cpu[d], n_hit_d, ci == il, 0)) {
+                    (int32_t) ep2_ids[d].size(), 0, no_cpu, ep2_fills[d], ep2_cpu[d], n_hit_d, ci == il, 0, prior_on ? &prior_upd : nullptr)) {
                 GGML_ABORT("[EP2] MoE cache on card %d is too small for the experts selected in layer %d", d, il);
             }
             n_hit_tot  += n_hit_d;
@@ -3290,6 +3672,9 @@ struct llama_moe_cache::impl {
         st.misses += n_miss_tot;
         st.bytes  += bytes;
         ggml_h2d_budget_demand(bytes);
+        if (prior_on) {
+            cache_prior_account_and_refresh(il, ids.data(), ids.size(), n_tok, g.ep2_lru[0]);
+        }
 
         if (!ep2_logged) {
             ep2_logged = true;
@@ -3511,6 +3896,7 @@ struct llama_moe_cache::impl {
                     stats_small.bytes += bank->nb[2];
                 }
                 n_swap++;
+                prior_dirty_all = true; // [CACHE-PRIOR] out-of-band admission: re-derive the bonuses before the next compute
             }
             // a backlog: the budget ran out while the next candidate would still have beaten the coldest slot
             bool backlog = false;
@@ -3751,6 +4137,7 @@ struct llama_moe_cache::impl {
 
     // every slot is live again in the LRU (the caller rebuilds or maps the banks whole)
     void kvtail_disarm() {
+        prior_dirty_all = true; // [CACHE-PRIOR] tail slots change residency: re-derive every layer's bonus before the next compute
         if (!kvtail.armed()) {
             return;
         }
@@ -3771,6 +4158,7 @@ struct llama_moe_cache::impl {
     // the buffer type's alignment, views skipped), and kvtail_grow() can later map slots past the refill size with no
     // refill. false: not possible here, nothing changed (the caller resizes to live_bytes).
     bool kvtail_prearm(size_t floor_bytes, size_t live_bytes_want) {
+        prior_dirty_all = true; // [CACHE-PRIOR] tail slots change residency: re-derive every layer's bonus before the next compute
         if (!kvtail_on || !kvtail_headroom || !kvtail_ok || !kvtail_ploan_ok() || og_any() || trace != nullptr || !is_suspended || is_partial ||
                 kvtail.armed() || groups.empty() || !buft_elastic || !el_first || !el_page || !el_set || !el_mapped) {
             return false;
@@ -3866,6 +4254,7 @@ struct llama_moe_cache::impl {
 
     // the slots above the counts a cache of floor_bytes would have become tail slots; false: none, or not possible here
     bool kvtail_arm(size_t floor_bytes) {
+        prior_dirty_all = true; // [CACHE-PRIOR] tail slots change residency: re-derive every layer's bonus before the next compute
         if (kvtail.armed()) {
             return true; // same banks as when it was armed (a resize disarms)
         }
@@ -3987,6 +4376,7 @@ struct llama_moe_cache::impl {
 
     // give back at least `bytes` (as far as the floor allows): returns the bytes unmapped
     size_t kvtail_drop(size_t bytes) {
+        prior_dirty_all = true; // [CACHE-PRIOR] tail slots change residency: re-derive every layer's bonus before the next compute
         device * one = kvtail.armed() && !is_suspended && bytes > 0 ? kvtail_device() : nullptr;
         if (one == nullptr) {
             return 0;
@@ -4022,6 +4412,7 @@ struct llama_moe_cache::impl {
 
     // map retired slots again within `bytes`: returns the bytes mapped (0: none fit, or the map failed and nothing changed)
     size_t kvtail_grow(size_t bytes) {
+        prior_dirty_all = true; // [CACHE-PRIOR] tail slots change residency: re-derive every layer's bonus before the next compute
         device * one = kvtail.armed() && !is_suspended ? kvtail_device() : nullptr;
         if (one == nullptr) {
             return 0;
@@ -4497,6 +4888,9 @@ struct llama_moe_cache::impl {
         }
         is_suspended = false;
         is_partial   = false;
+        if (prior_on) {
+            cache_prior_refresh_all(true);
+        }
         og_pf_refresh(true);
         return true;
     }
@@ -4594,6 +4988,15 @@ struct llama_moe_cache::impl {
                     (unsigned long long) ssd_skip_dropped_e,
                     ssd_skip_saved_bytes / 1048576.0,
                     ssd_skip_rank_floor, ssd_skip_budget, (int) ssd_skip_renorm);
+        }
+        if (prior_on && prior_total_picks > 0) {
+            const double tot = (double) prior_total_picks;
+            LLAMA_LOG_WARN("llama_moe_cache: [CACHE-PRIOR] decode picks=%llu (vram_prior=%llu [%.1f%%], ram_prior=%llu [%.1f%%], cold=%llu [%.1f%%]) vram_bonus=%.4f ram_bonus=%.4f\n",
+                    (unsigned long long) prior_total_picks,
+                    (unsigned long long) prior_vram_picks, 100.0 * (double) prior_vram_picks / tot,
+                    (unsigned long long) prior_ram_picks,  100.0 * (double) prior_ram_picks  / tot,
+                    (unsigned long long) prior_cold_picks, 100.0 * (double) prior_cold_picks / tot,
+                    prior_vram_bonus, prior_ram_bonus);
         }
     }
 
@@ -5078,6 +5481,11 @@ int32_t llama_moe_cache::og_prefetch_k() const {
 }
 
 void llama_moe_cache::og_prepare() {
+    // [CACHE-PRIOR] no refresh here: the only refresh of a compute is in the synchronized prior input step
+    // (cache_prior_exec_begin), immediately before the snapshot, so the router's bonuses and the accounting snapshot are the
+    // same bytes. KNOWN LIMITATION: a RAM-tier or KVTAIL residency change that completes after that step and before the
+    // graph runs is picked up at the NEXT compute (the router then uses slightly older bonuses than the live residency: a
+    // late or missing bonus, never a wrong expert weight).
     bool any_pf = false;
     for (const auto & p : pimpl->og_devs) {
         if (p && p->prefetch_active()) {
@@ -5101,6 +5509,58 @@ void llama_moe_cache::calibrate(int32_t n_threads, int32_t n_threads_batch) {
 
 bool llama_moe_cache::ssd_skip_enabled() const {
     return pimpl->ssd_skip_budget > 0.0f;
+}
+
+bool llama_moe_cache::cache_prior_enabled() const {
+    return pimpl->prior_on;
+}
+
+ggml_tensor * llama_moe_cache::get_cache_prior_bias(int32_t model_il) const {
+    if (!pimpl->prior_on || pimpl->is_suspended || model_il < 0 || (size_t) model_il >= pimpl->prior_bias.size()) {
+        return nullptr;
+    }
+    return pimpl->prior_bias[(size_t) model_il];
+}
+
+void llama_moe_cache::cache_prior_set_decode(bool generation) const {
+    pimpl->prior_decode_tag = generation;
+    std::fill(pimpl->prior_layer_on.begin(), pimpl->prior_layer_on.end(), 0u);
+    pimpl->prior_exec_on    = false; // no snapshot is valid until a graph input marks this compute eligible
+}
+
+float llama_moe_cache::cache_prior_exec_begin(int64_t n_tokens, const std::vector<int32_t> & layers) const {
+    impl & m = *pimpl;
+    const bool on = m.prior_on && !m.is_suspended && llama_moe_cache_prior_eligible(m.prior_decode_tag, n_tokens);
+    m.prior_exec_on = on;
+    std::fill(m.prior_layer_on.begin(), m.prior_layer_on.end(), 0u);
+    if (on) {
+        m.cache_prior_refresh_pending();
+        m.cache_prior_snapshot();
+        for (int32_t il : layers) {
+            if (il >= 0 && (size_t) il < m.prior_layer_on.size()) {
+                m.prior_layer_on[(size_t) il] = 1u;
+            }
+        }
+    }
+    return on ? 1.0f : 0.0f;
+}
+
+bool llama_moe_cache::cache_prior_admits(int32_t model_il, int64_t n_tokens, int64_t n_expert_used) const {
+    const impl & m = *pimpl;
+    if (!m.prior_on || m.is_suspended || model_il < 0 || m.n_model_layers == 0) {
+        return false;
+    }
+    bool any = false;
+    for (size_t cil = (size_t) model_il; cil < m.layers.size(); cil += m.n_model_layers) {
+        if (m.layers[cil].ig < 0) {
+            continue; // uncached bucket: no callback, its residency is permanent (or cold) and was set at init
+        }
+        if (m.get_slot_map((int32_t) cil, n_tokens, n_expert_used, false) == nullptr) {
+            return false;
+        }
+        any = true;
+    }
+    return any;
 }
 
 void llama_moe_cache::set_decode_weights(int32_t il, ggml_tensor * weights) const {
@@ -5127,6 +5587,9 @@ size_t llama_moe_cache::allocated_bytes() const {
         if (d.buf) {
             bytes += d.elastic ? pimpl->el_mapped(d.buf.get()) : ggml_backend_buffer_get_size(d.buf.get());
         }
+        if (d.prior_buf) {
+            bytes += ggml_backend_buffer_get_size(d.prior_buf.get());
+        }
     }
     return bytes;
 }
@@ -5138,6 +5601,9 @@ std::map<ggml_backend_buffer_type_t, size_t> llama_moe_cache::memory_breakdown()
             // fork (ING-S1c item 1): a HEADROOM bank buffer is reserved at the cap: report the mapped bytes
             const bool head = pimpl->kvtail_headroom && pimpl->kvtail.armed() && d.elastic && pimpl->el_mapped;
             res[ggml_backend_buffer_get_type(d.buf.get())] += head ? pimpl->el_mapped(d.buf.get()) : d.buf_size;
+        }
+        if (d.prior_buf) {
+            res[ggml_backend_buffer_get_type(d.prior_buf.get())] += d.prior_buf_size;
         }
     }
     if (pimpl->buf_host) {

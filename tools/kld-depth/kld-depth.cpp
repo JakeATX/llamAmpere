@@ -43,6 +43,7 @@
 #include "log.h"
 #include "llama.h"
 #include "kld-topk.h"
+#include "../../src/llama-ext.h"
 
 #include <algorithm>
 #include <cmath>
@@ -577,6 +578,20 @@ int main(int argc, char ** argv) {
         LOG_INF("KLD_SCORE_BATCH=%d: prefix of %d tokens at -b %d, then batches of %d\n", score_batch, first_scored, n_batch, score_batch);
     }
 
+    const bool decode_tag = integer_env("KLD_DECODE_TAG", 0, 0) == 1;
+    if (decode_tag && score_batch <= 0) {
+        LOG_ERR("KLD_DECODE_TAG=1 needs KLD_SCORE_BATCH > 0 (only the scored-region batches are tagged): refusing to run an untagged measurement\n");
+        return 1;
+    }
+    if (decode_tag && score_batch > 8) {
+        LOG_WRN("KLD_SCORE_BATCH=%d > 8: the Cache-Prior only applies to calls of 1..8 rows, these tagged batches will not get it\n", score_batch);
+    }
+    int n_tagged = 0, n_tagged_eligible = 0;
+    if (decode_tag) {
+        LOG_INF("KLD_DECODE_TAG=1: scored batches are tagged GENERATION (use the same setting in every arm)\n");
+    } else if (getenv("LLAMA_MOE_CACHE_PRIOR_BONUS") != nullptr || getenv("LLAMA_MOE_CACHE_PRIOR_RAM_BONUS") != nullptr) {
+        LOG_WRN("Cache-Prior env set but KLD_DECODE_TAG is not 1: scored batches are untagged, the prior never applies here\n");
+    }
     for (int start = 0, end = 0; start < n_tokens; start = end) {
         if (score_batch > 0 && start >= first_scored) {
             end = std::min(n_tokens, start + score_batch);
@@ -589,8 +604,21 @@ int main(int argc, char ** argv) {
         std::vector<int> scored_idx;   // index within the batch
         for (int i = start; i < end; ++i) {
             const bool want = (i % stride == 0) && (i + 1 < n_tokens) && score_mask[i];
-            common_batch_add(batch, tokens[i], i, {0}, want);
+            // a tagged scored batch requests logits for EVERY row (the router needs n_tokens == n_outputs to take the prior);
+            // only the masked rows are scored
+            const bool tagged_batch = decode_tag && score_batch > 0 && start >= first_scored;
+            common_batch_add(batch, tokens[i], i, {0}, want || tagged_batch);
             if (want) scored_idx.push_back(i - start);
+        }
+        // KLD_DECODE_TAG=1: scored batches are teacher-forced decode steps, tagged GENERATION (the prefix never is). The tag
+        // does not depend on any Cache-Prior env: set it identically for baseline and candidate arms, because GENERATION
+        // also arms other decode-only features (the lossy --moe-keep-map trunk keep) and the arms must differ only in the prior.
+        if (score_batch > 0 && start >= first_scored && decode_tag) {
+            llama_set_next_decode_phase(ctx, LLAMA_DECODE_PHASE_GENERATION);
+            n_tagged++;
+            if (end - start <= 8) {
+                n_tagged_eligible++;
+            }
         }
         if (llama_decode(ctx, batch) != 0) {
             LOG_ERR("llama_decode failed at start=%d\n", start);
@@ -803,5 +831,9 @@ int main(int argc, char ** argv) {
     llama_batch_free(batch);
     llama_perf_context_print(ctx);
     llama_backend_free();
+    if (decode_tag) {
+        LOG_INF("KLD_DECODE_TAG: %d scored batches tagged GENERATION, %d of them 1..8 rows (prior-eligible); a prior arm with 0 here measured nothing\n",
+                n_tagged, n_tagged_eligible);
+    }
     return 0;
 }

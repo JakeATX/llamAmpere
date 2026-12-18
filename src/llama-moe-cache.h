@@ -2,6 +2,7 @@
 
 #include "ggml-backend.h"
 
+#include <algorithm>
 #include <functional>
 #include <map>
 #include <memory>
@@ -129,6 +130,19 @@ public:
     bool   ssd_skip_enabled() const;
     void   set_decode_weights(int32_t il, ggml_tensor * weights) const;
 
+    // Decode-only Cache-Prior router bonus (LLAMA_MOE_CACHE_PRIOR_BONUS / _RAM_BONUS > 0, default OFF):
+    // additive selection bonus [n_expert] F32 for VRAM / warm RAM-tier experts; prompt processing stays 100% unbiased.
+    bool          cache_prior_enabled() const;
+    ggml_tensor * get_cache_prior_bias(int32_t model_il) const;
+    // Caller-supplied phase of the current llama_decode() (true = every row is a sampled/verify token, from the
+    // GENERATION tag); the router prior is applied only then, never to prompt rows (also not to cropped or short prompts).
+    void          cache_prior_set_decode(bool generation) const;
+    // Called by the graph input before each compute: returns the scale (1/0) the router prior is multiplied by and
+    // snapshots the residency the router will consume (accounting + ENGAGED use the snapshot, not later refreshes).
+    float         cache_prior_exec_begin(int64_t n_tokens, const std::vector<int32_t> & attached_layers) const;
+    // true iff every cache bucket of model layer model_il admits this batch shape (else its refresh callback never runs)
+    bool          cache_prior_admits(int32_t model_il, int64_t n_tokens, int64_t n_expert_used) const;
+
     // [EP2] DeepSeek-V4.1 expert-parallel MoE over P2P (LLAMA_DSV41_EP2=1, 2-card -sm tensor):
     // disjoint even/odd expert ownership across GPU 0 & GPU 1 with concurrent dual-GPU H2D uploads.
     bool          is_ep2() const;
@@ -155,4 +169,90 @@ static inline int32_t llama_moe_cache_resolve_layer(int32_t binding_il, int32_t 
     }
     const bool is_cold = (size_t) binding_il >= n_model_layers;
     return is_cold ? (model_il + (int32_t) n_model_layers) : model_il;
+}
+
+// Pure canonical-layer membership used by the Cache-Prior refresh (unit-tested directly): members[c] lists every cache
+// layer whose canon[] is c (a looped layer's visits share expert tensors and LRU keys, each owns a prior tensor).
+static inline std::vector<std::vector<int32_t>> llama_moe_cache_canon_members(const std::vector<int32_t> & canon) {
+    std::vector<std::vector<int32_t>> members(canon.size());
+    for (size_t c = 0; c < canon.size(); ++c) {
+        if (canon[c] >= 0 && (size_t) canon[c] < members.size()) {
+            members[(size_t) canon[c]].push_back((int32_t) c);
+        }
+    }
+    return members;
+}
+
+// Pure deferred-upload drain (unit-tested directly): residency changes seen inside a compute only mark layers dirty; the
+// uploads run here, at the next compute's input step, so no prior byte changes while a compute runs. Calls up(layer) once
+// per dirty layer (every layer when `all`), then clears the marks. Returns the number of uploads.
+template <typename F>
+static inline int32_t llama_moe_cache_prior_drain(std::vector<uint8_t> & dirty, bool & all, F && up) {
+    int32_t n = 0;
+    for (size_t i = 0; i < dirty.size(); ++i) {
+        if (all || dirty[i] != 0) {
+            up((int32_t) i);
+            n++;
+        }
+    }
+    std::fill(dirty.begin(), dirty.end(), 0u);
+    all = false;
+    return n;
+}
+
+// Pure attach predicate shared by build_moe_ffn (unit-tested directly): the prior may only bias a router whose experts the
+// cache really serves. experts_bound: the call's expert tensors resolve to a cache layer (the same lookup
+// build_moe_cache_slots() does); extra_branch: a second expert branch fed by the same router logits (GroveMoE adjugate
+// experts), which the cache never binds and whose selection must stay unbiased; admits: every bucket admits the batch shape.
+static inline bool llama_moe_cache_prior_attach_ok(bool experts_bound, bool extra_branch, bool admits) {
+    return experts_bound && !extra_branch && admits;
+}
+
+// Pure permanent-residency rule for an uncached B2 bucket (unit-tested directly): one flag per participating projection
+// (merged gate_up or separate gate + up, and down; 1 = the tensor sits in a device buffer). The bucket earns the VRAM bonus
+// only if it has projections and every one is device-resident (a mixed placement still needs host transfers).
+static inline bool llama_moe_cache_prior_all_resident(const std::vector<uint8_t> & proj_on_device) {
+    if (proj_on_device.empty()) {
+        return false;
+    }
+    for (uint8_t f : proj_on_device) {
+        if (f == 0) {
+            return false;
+        }
+    }
+    return true;
+}
+
+// Pure call-level Cache-Prior gate (unit-tested directly): the 1..8 row limit is on the WHOLE tagged llama_decode call
+// (n_tokens_all), not on the microbatches it is split into, so -ub never changes which calls get the prior.
+static inline bool llama_moe_cache_prior_call_ok(bool generation_tag, int64_t n_tokens_all) {
+    return generation_tag && n_tokens_all >= 1 && n_tokens_all <= 8;
+}
+
+// Pure Cache-Prior eligibility (production: llama_moe_cache::cache_prior_exec_begin): only a GENERATION-tagged call
+// of 1..8 rows. Position and output counts cannot tell a one-token prompt continuation from decode, the tag can.
+static inline bool llama_moe_cache_prior_eligible(bool generation_tag, int64_t n_tokens) {
+    return generation_tag && n_tokens >= 1 && n_tokens <= 8;
+}
+
+// Pure graph attach used by build_moe_ffn (unit-tested directly): the bias is always multiplied by a graph-input
+// scale (1 = decode, 0 = anything else), so the graph topology never depends on the phase and graph reuse is safe.
+static inline ggml_tensor * llama_moe_cache_prior_apply(
+        ggml_context * ctx, ggml_tensor * selection_probs, ggml_tensor * prior_b, ggml_tensor * scale) {
+    return ggml_add(ctx, selection_probs, ggml_mul(ctx, prior_b, scale));
+}
+
+// Pure decode-only Cache-Prior bonus builder (unit-tested directly):
+// residency[e]: 0 = cold SSD (+0.0f), 1 = warm RAM tier (+ram_bonus), 2 = VRAM cache (+vram_bonus).
+static inline void llama_moe_cache_prior_fill_bonus(
+        const uint8_t * residency, int64_t n_expert, float vram_bonus, float ram_bonus, float * out_bonus) {
+    if (residency == nullptr || out_bonus == nullptr || n_expert <= 0) {
+        return;
+    }
+    const float vb = vram_bonus > 0.0f ? vram_bonus : 0.0f;
+    const float rb = ram_bonus  > 0.0f ? ram_bonus  : 0.0f;
+    for (int64_t e = 0; e < n_expert; ++e) {
+        const uint8_t r = residency[e];
+        out_bonus[e] = (r >= 2u) ? vb : (r == 1u ? rb : 0.0f);
+    }
 }

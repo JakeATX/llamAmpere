@@ -79,6 +79,7 @@ struct llama_moe_ram_stats {
     uint64_t hits         = 0; // single-expert ensure/read hits served from the bounded RAM pool
     uint64_t misses       = 0; // cold misses loaded from file into the bounded RAM pool
     uint64_t evictions    = 0; // CLOCK victims replaced in the bounded RAM pool
+    uint64_t residency_gen = 0; // bumped on every completed residency change (admission, load done, eviction, release)
     uint64_t bypasses     = 0; // misses when every pool slot was actively pinned/in-epoch (never overflows budget)
     uint64_t bytes_read   = 0; // aligned bytes read from storage
     uint64_t direct_reads = 0; // bytes streamed directly from file via read() without polluting the pool

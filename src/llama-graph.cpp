@@ -567,6 +567,11 @@ bool llm_graph_input_pos::can_reuse(const llm_graph_params & params) {
     return res;
 }
 
+void llm_graph_input_cache_prior::set_input(const llama_ubatch * ubatch) {
+    const float v = moe_cache->cache_prior_exec_begin((int64_t) ubatch->n_tokens, layers);
+    ggml_backend_tensor_set(scale, &v, 0, sizeof(float));
+}
+
 void llm_graph_input_attn_temp::set_input(const llama_ubatch * ubatch) {
     if (ubatch->pos && attn_scale) {
         const int64_t n_tokens = ubatch->n_tokens;
@@ -4133,6 +4138,47 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
     if (arch == LLM_ARCH_GROVEMOE) {
         selection_probs = ggml_sigmoid(ctx0, logits); // [n_expert, n_tokens]
         cb(selection_probs, "ffn_moe_probs_biased", il);
+    }
+
+    // [CACHE-PRIOR] Optional decode-only additive selection bonus for VRAM / warm RAM-tier resident experts.
+    // Applied AFTER architecture-specific selection_probs construction (including GroveMoE) while leaving
+    // `probs` untouched so combination weights always use the model's true unbiased scores.
+    // The bias is multiplied by a graph-input scale that is 1 only for a call the caller tagged GENERATION (every row a
+    // sampled/verify token, 1..8 rows) and 0 for prompt rows, so the topology never depends on the phase (graph reuse
+    // stays valid) and prompt continuations, cropped prefill and mixed batches stay 100% unbiased. The prior is attached
+    // only when every cache bucket of this layer admits the batch shape (else no callback would refresh or account it).
+    if (moe_cache != nullptr && moe_cache->cache_prior_enabled() && selected_experts == nullptr &&
+            !cparams.embeddings && !weight_before_ffn &&
+            n_tokens >= 1 && n_tokens <= 8 && n_tokens == n_outputs &&
+            llama_moe_cache_prior_attach_ok(
+                // the same binding lookup as build_moe_cache_slots(); a B2 router sees its experts through the two buckets
+                [&]() {
+                    auto bound = [&](ggml_tensor * dn, ggml_tensor * gu, ggml_tensor * gt) {
+                        const ggml_tensor * rw = dn ? dn : (gu ? gu : gt);
+                        return moe_cache->layer_for_experts(rw, il) >= 0;
+                    };
+                    if (moe_bucket.on()) {
+                        return bound(moe_bucket.down[0], moe_bucket.gate_up[0], moe_bucket.gate[0]) ||
+                               bound(moe_bucket.down[1], moe_bucket.gate_up[1], moe_bucket.gate[1]);
+                    }
+                    return bound(down_exps, gate_up_exps, gate_exps);
+                }(),
+                arch == LLM_ARCH_GROVEMOE && n_expert != hparams.n_expert,
+                moe_cache->cache_prior_admits(il, n_tokens, n_expert_used))) {
+        ggml_tensor * prior_b = moe_cache->get_cache_prior_bias(il);
+        if (prior_b != nullptr && prior_b->ne[0] == selection_probs->ne[0]) {
+            if (moe_prior_inp == nullptr) {
+                auto inp = std::make_unique<llm_graph_input_cache_prior>(moe_cache);
+                inp->scale = ggml_new_tensor_1d(ctx0, GGML_TYPE_F32, 1);
+                ggml_set_input(inp->scale);
+                cb(inp->scale, "moe_cache_prior_scale", -1);
+                moe_prior_inp = inp.get();
+                res->add_input(std::move(inp));
+            }
+            moe_prior_inp->layers.push_back(il); // layers that really got the prior (hash-routed layers never do)
+            selection_probs = llama_moe_cache_prior_apply(ctx0, selection_probs, prior_b, moe_prior_inp->scale);
+            cb(selection_probs, "ffn_moe_probs_cache_prior", il);
+        }
     }
 
     // select top n_group_used expert groups

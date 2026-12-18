@@ -986,6 +986,7 @@ struct llama_moe_ram_tier::impl {
             entries[(size_t) vic_id].slot = -1;
             sl.entry_id = -1;
             st.evictions++;
+            st.residency_gen++; // [CACHE-PRIOR] any residency change (admit, load done, evict)
             return (int32_t) s;
         }
         return -1;
@@ -1026,6 +1027,7 @@ struct llama_moe_ram_tier::impl {
             for (const load_job & lj : load) {
                 entries[(size_t) lj.entry_id].loading = false;
                 pools[lj.pool_idx].slots[(size_t) lj.slot].loading = false;
+                st.residency_gen++; // [CACHE-PRIOR] any residency change (admit, load done, evict)
             }
             st.bytes_read += nread.load();
             st.fallbacks  += nfail.load();
@@ -1086,6 +1088,7 @@ struct llama_moe_ram_tier::impl {
                     en.loading  = true;
                     regions[en.region].used_slots++;
                     st.misses++;
+                    st.residency_gen++; // [CACHE-PRIOR] any residency change (admit, load done, evict)
                     load.push_back({ id, r.pool_idx, s });
                 }
             }
@@ -1474,6 +1477,7 @@ size_t llama_moe_ram_tier::prefill_ranked(const std::vector<std::pair<int32_t, i
                 sl.loading  = true;
                 P.entries[(size_t) id].slot    = s;
                 P.entries[(size_t) id].loading = true;
+                P.st.residency_gen++; // [CACHE-PRIOR] any residency change (admit, load done, evict)
                 P.regions[P.entries[(size_t) id].region].used_slots++;
                 load.push_back({ id, pi, s });
             }
@@ -1508,6 +1512,7 @@ void llama_moe_ram_tier::remove(const void * owner) {
                 }
                 P.entries[(size_t) id].slot    = -1;
                 P.entries[(size_t) id].loading = false;
+                P.st.residency_gen++; // [CACHE-PRIOR] any residency change (admit, load done, evict)
             }
         }
         r.used_slots = 0;
@@ -1713,6 +1718,7 @@ std::vector<const void *> llama_moe_ram_tier::stream_batch(
                 en.slot     = s;
                 en.loading  = true;
                 P.st.misses++;
+                P.st.residency_gen++; // [CACHE-PRIOR] any residency change (admit, load done, evict)
                 pool_loads.push_back({ id, r->pool_idx, s });
                 newly_admitted[id] = { r->pool_idx, s };
                 out[i] = p.slot_ptr(s) + inner_off;
@@ -1784,6 +1790,7 @@ std::vector<const void *> llama_moe_ram_tier::stream_batch(
             for (const auto & lj : pool_loads) {
                 P.entries[(size_t) lj.entry_id].loading = false;
                 P.pools[lj.pool_idx].slots[(size_t) lj.slot].loading = false;
+                P.st.residency_gen++; // [CACHE-PRIOR] any residency change (admit, load done, evict)
             }
             P.st.bytes_read   += nread.load();
             P.st.direct_reads += stream_bytes;

@@ -269,6 +269,26 @@ public:
     const llama_rope_section_order rope_section_order = LLAMA_ROPE_SECTION_ORDER_TYXZ;
 };
 
+// [CACHE-PRIOR] scalar F32 [1] multiplied into the router prior: 1 for a GENERATION-tagged decode, else 0
+class llm_graph_input_cache_prior : public llm_graph_input_i {
+public:
+    explicit llm_graph_input_cache_prior(const llama_moe_cache * moe_cache) : moe_cache(moe_cache) {}
+    virtual ~llm_graph_input_cache_prior() = default;
+
+    void set_input(const llama_ubatch * ubatch) override;
+
+    // the pending prior uploads are synchronous tensor writes (cudaStreamPerThread): the previous compute must be done,
+    // and no prior byte may change while a compute runs (the router's inputs stay equal to the accounting snapshot)
+    bool sync_before_set_inputs() const override { return true; }
+
+    // the value is rewritten on every compute, so the graph is always reusable
+    bool can_reuse(const llm_graph_params & params) override { GGML_UNUSED(params); return true; }
+
+    ggml_tensor * scale = nullptr; // F32 [1]
+    std::vector<int32_t> layers;   // model layers whose router got the prior in this graph
+    const llama_moe_cache * moe_cache;
+};
+
 // temperature tuning, used by llama4
 class llm_graph_input_attn_temp : public llm_graph_input_i {
 public:
@@ -2057,6 +2077,7 @@ struct llm_graph_context {
     };
     mutable m5_moe_req m5_moe;
     mutable bool          moe_defer_reduce     = false;
+    mutable llm_graph_input_cache_prior * moe_prior_inp = nullptr; // [CACHE-PRIOR] graph input (scale + attached layers) shared by all layers
     mutable ggml_tensor * moe_ssd_skip_weights = nullptr; // [B2][SSD-SKIP] router weights forwarded only to build_moe_cache_slots
     mutable bool          moe_last_ep2         = false; // true if the last deferred-reduce build_moe_ffn ran under EP2
     mutable bool          moe_b1_bypass        = false; // [B1] hot bank call inside the routing phase: compute it now
