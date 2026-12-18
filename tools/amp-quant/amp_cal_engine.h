@@ -85,6 +85,7 @@ struct AmpCalOptions {
     double      structural_token_weight = 1.0; // >1.0 (e.g. 4.0): boost Hessian & probe weight on tool/JSON/code/<think> tokens
     double      high_entropy_weight     = 1.0; // >1.0 (e.g. 3.0): boost probe weight on high-entropy branching tokens
     double      high_entropy_nats       = 1.5; // Baseline teacher entropy threshold (nats) for high_entropy_weight
+    bool        probe_raw_mean          = false; // Default false: 99th-percentile Winsorized weighted mean in Pass-2 probe; true: untrimmed raw weighted mean
     bool        verbose         = false;
     AmpProgressCb progress_cb;             // Optional live progress callback (used by interactive TUI)
 };
@@ -216,6 +217,7 @@ double amp_compute_routing_agreement(
 
 struct AmpProbeDiagMetrics {
     double   mean_kld      = 0.0;
+    double   median_kld    = 0.0; // 50th-percentile KLD across scored positions
     double   trim1_kld     = 0.0; // Mean of smallest 99% of KLD values (excludes top 1% tail spikes)
     double   flip_p90_rate = 0.0; // Confident argmax flip fraction among positions with base_p_top >= 0.90
     uint64_t n_positions   = 0;
@@ -224,11 +226,18 @@ struct AmpProbeDiagMetrics {
     uint64_t n_p90_flips   = 0;
 };
 
-// Compute mean KLD, 1%-upper-trimmed KLD, and confident (base_p_top >= 0.90) argmax flip rate.
+// Compute mean KLD, median KLD, 1%-upper-trimmed KLD, and confident (base_p_top >= 0.90) argmax flip rate.
 AmpProbeDiagMetrics amp_compute_kld_diag(
         const std::vector<double> & klds,
         const std::vector<float> & base_p_top,
         const std::vector<uint8_t> & same_top);
+
+// Compute outlier-capped (Winsorized) weighted mean: values above the weighted cap_quantile (default 0.99)
+// are clamped to that quantile while retaining full weight on all values <= cap_quantile.
+double amp_weighted_winsorized_mean(
+        const std::vector<double> & vals,
+        const std::vector<double> & weights,
+        double cap_quantile = 0.99);
 
 // Compute output-length inflation ratio (student_tokens / ref_tokens); returns -1.0 if ref_tokens == 0.
 double amp_compute_length_inflation_ratio(uint32_t student_tokens, uint32_t ref_tokens);

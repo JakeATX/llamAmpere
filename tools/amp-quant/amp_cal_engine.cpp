@@ -2896,10 +2896,14 @@ AmpCalSummary amp_run_calibration(const AmpCalOptions & opts) {
                 double kld_sum = 0.0;
                 double w_sum   = 0.0;
                 std::vector<double>  pos_klds;
+                std::vector<double>  pos_weights;
                 std::vector<float>   pos_p_top;
                 std::vector<uint8_t> pos_same_top;
-                if (diag_out && refs_in) {
+                if ((kld_out || diag_out) && refs_in) {
                     pos_klds.reserve(refs_in->size());
+                    pos_weights.reserve(refs_in->size());
+                }
+                if (diag_out && refs_in) {
                     pos_p_top.reserve(refs_in->size());
                     pos_same_top.reserve(refs_in->size());
                 }
@@ -2954,8 +2958,11 @@ AmpCalSummary amp_run_calibration(const AmpCalOptions & opts) {
                                                                   diag_out ? &q_top : nullptr);
                             kld_sum += pw * mval;
                             w_sum   += pw;
-                            if (diag_out) {
+                            if (kld_out || diag_out) {
                                 pos_klds.push_back(mval);
+                                pos_weights.push_back(pw);
+                            }
+                            if (diag_out) {
                                 pos_p_top.push_back((*refs_in)[ref_idx].base_p_top);
                                 pos_same_top.push_back(q_top == (*refs_in)[ref_idx].base_top ? 1u : 0u);
                             }
@@ -2964,7 +2971,11 @@ AmpCalSummary amp_run_calibration(const AmpCalOptions & opts) {
                     }
                 }
                 if (kld_out) {
-                    *kld_out = (w_sum > 0.0) ? (kld_sum / w_sum) : 0.0;
+                    if (opts.probe_raw_mean || opts.probe_metric == AMP_PROBE_KL_P999) {
+                        *kld_out = (w_sum > 0.0) ? (kld_sum / w_sum) : 0.0;
+                    } else {
+                        *kld_out = amp_weighted_winsorized_mean(pos_klds, pos_weights, 0.99);
+                    }
                 }
                 if (diag_out && refs_in) {
                     *diag_out = amp_compute_kld_diag(pos_klds, pos_p_top, pos_same_top);
@@ -3105,9 +3116,9 @@ AmpCalSummary amp_run_calibration(const AmpCalOptions & opts) {
                             char p90_buf[32];
                             if (pdiag.n_p90 > 0) std::snprintf(p90_buf, sizeof(p90_buf), "%.2f%%", 100.0 * pdiag.flip_p90_rate);
                             else std::snprintf(p90_buf, sizeof(p90_buf), "N/A");
-                            printf("[llama-amp-cal]   probe %zu: %-38s %s_delta=%.6f trim1=%.6f flip_p90=%s (%llu/%llu)\n",
+                            printf("[llama-amp-cal]   probe %zu: %-38s %s_delta=%.6f raw=%.6f med=%.6f trim1=%.6f flip_p90=%s (%llu/%llu)\n",
                                    done_probes, tr.name.c_str(), probe_metric_name(opts.probe_metric), eff_kld,
-                                   pdiag.trim1_kld, p90_buf,
+                                   pdiag.mean_kld, pdiag.median_kld, pdiag.trim1_kld, p90_buf,
                                    (unsigned long long) pdiag.n_p90_flips, (unsigned long long) pdiag.n_p90);
                             fflush(stdout);
                         }
@@ -3548,6 +3559,10 @@ AmpProbeDiagMetrics amp_compute_kld_diag(
     if (!finite_klds.empty()) {
         std::sort(finite_klds.begin(), finite_klds.end());
         out.mean_kld = sum / (double) finite_klds.size();
+        const size_t mid = finite_klds.size() / 2u;
+        out.median_kld = (finite_klds.size() % 2u == 1u)
+            ? finite_klds[mid]
+            : 0.5 * (finite_klds[mid - 1u] + finite_klds[mid]);
         const size_t trim_drop = finite_klds.size() / 100u;
         const size_t keep = std::max<size_t>(1u, finite_klds.size() - trim_drop);
         double tsum = 0.0;
@@ -3556,6 +3571,46 @@ AmpProbeDiagMetrics amp_compute_kld_diag(
         out.n_trimmed = (uint64_t) (finite_klds.size() - keep);
     }
     return out;
+}
+
+double amp_weighted_winsorized_mean(
+        const std::vector<double> & vals,
+        const std::vector<double> & weights,
+        double cap_quantile) {
+    const size_t n = std::min(vals.size(), weights.size());
+    if (n == 0u) return 0.0;
+    std::vector<std::pair<double, double>> vw;
+    vw.reserve(n);
+    double total_w = 0.0;
+    for (size_t i = 0; i < n; ++i) {
+        if (std::isfinite(vals[i]) && std::isfinite(weights[i]) && weights[i] > 0.0) {
+            vw.emplace_back(vals[i], weights[i]);
+            total_w += weights[i];
+        }
+    }
+    if (vw.empty() || total_w <= 0.0) return 0.0;
+    if (cap_quantile >= 1.0 || vw.size() < 2u) {
+        double s = 0.0;
+        for (const auto & p : vw) s += p.first * p.second;
+        return s / total_w;
+    }
+    std::sort(vw.begin(), vw.end(), [](const auto & a, const auto & b) { return a.first < b.first; });
+    const double q = std::clamp(cap_quantile, 0.0, 1.0);
+    const double target_w = q * total_w;
+    double cum_w = 0.0;
+    double cap_val = vw.back().first;
+    for (const auto & p : vw) {
+        cum_w += p.second;
+        if (cum_w >= target_w) {
+            cap_val = p.first;
+            break;
+        }
+    }
+    double wsum = 0.0;
+    for (const auto & p : vw) {
+        wsum += std::min(p.first, cap_val) * p.second;
+    }
+    return wsum / total_w;
 }
 
 } // namespace amp

@@ -1069,6 +1069,8 @@ int main(int argc, char ** argv) {
     bool        enable_fold   = true;
     bool        use_psp       = true;
     double      moe_bucket_split = 0.0; // [B2] >0 in (0,1): static 2-bucket hot/cold split fraction
+    bool        moe_bucket_auto  = false; // [B2] Joint per-layer 2-bucket search inside MCKP optimizer
+    bool        probe_raw_mean   = false; // [Probe] Use untrimmed raw weighted mean in auto-cal Pass-2 probe
     std::string moe_bucket_hot_str;
     std::string moe_bucket_cold_str;
     bool        do_resume     = true;
@@ -1331,6 +1333,8 @@ int main(int argc, char ** argv) {
                 return 2;
             }
         }
+        else if (a == "--moe-bucket-auto")                          moe_bucket_auto = true;
+        else if (a == "--probe-raw-mean")                           probe_raw_mean = true;
         else if (a == "--moe-bucket-hot-type" && i + 1 < argc)      moe_bucket_hot_str = argv[++i];
         else if (a == "--moe-bucket-cold-type" && i + 1 < argc)     moe_bucket_cold_str = argv[++i];
         else {
@@ -1440,8 +1444,12 @@ int main(int argc, char ** argv) {
         fprintf(stderr, "ERROR: --moe-bucket-split must be 0 or strictly inside (0, 1) (got %g)\n", moe_bucket_split);
         return 2;
     }
-    if (moe_bucket_split > 0.0 && shard_worker_m > 0) {
-        fprintf(stderr, "ERROR: --moe-bucket-split cannot be combined with --shard-worker parallel worker sharding\n");
+    if (moe_bucket_auto && moe_bucket_split > 0.0) {
+        fprintf(stderr, "ERROR: --moe-bucket-auto cannot be combined with explicit --moe-bucket-split\n");
+        return 2;
+    }
+    if ((moe_bucket_split > 0.0 || moe_bucket_auto) && shard_worker_m > 0) {
+        fprintf(stderr, "ERROR: --moe-bucket-split / --moe-bucket-auto cannot be combined with --shard-worker parallel worker sharding\n");
         return 2;
     }
     ggml_type moe_bucket_hot_override  = GGML_TYPE_COUNT;
@@ -1641,8 +1649,8 @@ int main(int argc, char ** argv) {
             arch = gguf_get_val_str(gf_in, kid);
         }
     }
-    if (moe_bucket_split > 0.0 && arch != "qwen4exp" && arch != "deepseek41") {
-        fprintf(stderr, "ERROR: --moe-bucket-split is currently supported only for architectures with static 2-bucket runtime loaders (qwen4exp, deepseek41); got '%s'\n",
+    if ((moe_bucket_split > 0.0 || moe_bucket_auto) && arch != "qwen4exp" && arch != "deepseek41") {
+        fprintf(stderr, "ERROR: --moe-bucket-split / --moe-bucket-auto is currently supported only for architectures with static 2-bucket runtime loaders (qwen4exp, deepseek41); got '%s'\n",
                 arch.c_str());
         cleanup_in();
         return 2;
@@ -1724,6 +1732,7 @@ int main(int argc, char ** argv) {
             copts.max_acc_ram_gib         = max_acc_ram;
             copts.run_probe               = cal_probe;
             copts.probe_metric            = probe_metric;
+            copts.probe_raw_mean          = probe_raw_mean;
             copts.sampler_top_k           = sampler_top_k;
             copts.sampler_temp            = sampler_temp;
             copts.sampler_top_p           = sampler_top_p;
@@ -2016,6 +2025,52 @@ int main(int argc, char ** argv) {
     aopts.n_head_kv            = n_head_kv;
     aopts.head_dim             = head_dim;
     aopts.kv_cache_bytes_exact = kv_prof.kv_cache_bytes;
+    aopts.moe_bucket_auto      = moe_bucket_auto;
+    if (moe_bucket_auto) {
+        std::set<int32_t> auto_moe_layers;
+        for (const auto & info : alloc_inputs) {
+            if (!info.is_moe_3d || info.layer_idx < 0 || info.ne[2] < 2) continue;
+            std::string hn, cn, pn;
+            if (!amp::amp_bucket_split_tensor_names(info.name, hn, cn, pn)) continue;
+            auto_moe_layers.insert(info.layer_idx);
+            if (!have_cal || aopts.moe_layer_expert_scores.count(info.layer_idx) != 0) continue;
+            const uint32_t gid = cal_reader.find_group_for_tensor(info.name);
+            if (gid == UINT32_MAX) continue;
+            amp::AmpHessGroupData hg;
+            if (cal_reader.load_hess_group(gid, hg) && hg.n_experts == info.ne[2]) {
+                const auto & pop_counts = !hg.raw_expert_counts.empty() ? hg.raw_expert_counts : hg.expert_counts;
+                if ((int64_t) pop_counts.size() == info.ne[2]) {
+                    std::vector<double> sc((size_t) info.ne[2], 0.0);
+                    double sum_sc = 0.0;
+                    for (int64_t e = 0; e < info.ne[2]; ++e) {
+                        sc[(size_t) e] = (double) pop_counts[(size_t) e];
+                        if (std::isfinite(sc[(size_t) e]) && sc[(size_t) e] > 0.0) sum_sc += sc[(size_t) e];
+                    }
+                    if (sum_sc > 0.0) {
+                        aopts.moe_layer_expert_scores[info.layer_idx] = std::move(sc);
+                    }
+                }
+            }
+        }
+        size_t n_missing_scores = 0;
+        int32_t first_missing = -1;
+        for (int32_t l : auto_moe_layers) {
+            if (aopts.moe_layer_expert_scores.count(l) == 0) {
+                if (first_missing < 0) first_missing = l;
+                ++n_missing_scores;
+            }
+        }
+        if (n_missing_scores > 0) {
+            if (!allow_unwt) {
+                fprintf(stderr, "ERROR: --moe-bucket-auto requires per-expert calibration scores on all MoE layers; missing routed-expert counts on %zu/%zu layer(s) (first=blk.%d). Refusing silent fallback to raw expert ID order (recalibrate with routed experts or pass --allow-unweighted explicitly).\n",
+                        n_missing_scores, auto_moe_layers.size(), first_missing);
+                cleanup_in();
+                return 2;
+            }
+            fprintf(stderr, "WARNING: --moe-bucket-auto missing routed-expert scores on %zu/%zu layer(s) (first=blk.%d); proceeding with uniform fallback due to --allow-unweighted\n",
+                    n_missing_scores, auto_moe_layers.size(), first_missing);
+        }
+    }
 
     if (vram_mib > 0) {
         printf("[llama-amp-quantize] KV profile (%u ctx): %u/%u attn layers (%u full, %u SWA, %u recurrent) -> %.2f GiB SJ-KVaRN 4/4\n",
@@ -2269,7 +2324,44 @@ int main(int argc, char ** argv) {
     auto     final_format_counts       = alloc.format_counts;
     double   final_effective_bpw       = alloc.effective_bpw;
 
-    if (moe_bucket_split > 0.0) {
+    if (moe_bucket_auto && !alloc.auto_bucket_plans.empty()) {
+        std::unordered_set<std::string> emitted_names;
+        for (const auto & info : alloc_inputs) {
+            if (alloc.auto_bucket_plans.count(info.layer_idx) == 0 || !info.is_moe_3d || info.ne[2] < 2) {
+                emitted_names.insert(info.name);
+            }
+        }
+        std::unordered_set<int32_t> perm_emitted;
+        bucket_plans_by_layer = alloc.auto_bucket_plans;
+        for (const auto & info : alloc_inputs) {
+            if (!info.is_moe_3d || info.layer_idx < 0 || info.ne[2] < 2) continue;
+            auto bpit = bucket_plans_by_layer.find(info.layer_idx);
+            if (bpit == bucket_plans_by_layer.end()) continue;
+            std::string hn, cn, pn;
+            if (!amp::amp_bucket_split_tensor_names(info.name, hn, cn, pn)) continue;
+            const auto & bp = bpit->second;
+            BucketTensorMeta bm;
+            bm.layer_idx = info.layer_idx;
+            bm.hot_name  = hn;
+            bm.cold_name = cn;
+            bm.perm_name = pn;
+            bm.t_hot     = bp.t_hot;
+            bm.t_cold    = bp.t_cold;
+            bm.emit_perm = perm_emitted.insert(info.layer_idx).second;
+            if (!emitted_names.insert(bm.hot_name).second ||
+                !emitted_names.insert(bm.cold_name).second ||
+                (bm.emit_perm && !emitted_names.insert(bm.perm_name).second)) {
+                fprintf(stderr, "ERROR: B2 auto duplicate emitted tensor name for '%s'\n", info.name.c_str());
+                cleanup_in();
+                return 2;
+            }
+            if (bm.emit_perm) {
+                split_vram_overhead_bytes += (uint64_t) bp.n_expert * 2u * sizeof(float);
+            }
+            n_extra_bucket_tensors += 2 + (bm.emit_perm ? 1 : 0);
+            bucket_meta_by_tensor[info.name] = std::move(bm);
+        }
+    } else if (moe_bucket_split > 0.0) {
         auto step_up_type = [](ggml_type t) -> ggml_type {
             switch (t) {
                 case GGML_TYPE_AIT2_U2_512:  return GGML_TYPE_AIT3_U2_512;
@@ -2370,14 +2462,36 @@ int main(int argc, char ** argv) {
                         const auto & pop_counts = !hg.raw_expert_counts.empty() ? hg.raw_expert_counts : hg.expert_counts;
                         if ((int64_t) pop_counts.size() == info.ne[2]) {
                             std::vector<double> sc((size_t) info.ne[2], 0.0);
+                            double sum_sc = 0.0;
                             for (int64_t e = 0; e < info.ne[2]; ++e) {
                                 sc[(size_t) e] = (double) pop_counts[(size_t) e];
+                                if (std::isfinite(sc[(size_t) e]) && sc[(size_t) e] > 0.0) sum_sc += sc[(size_t) e];
                             }
-                            layer_scores[info.layer_idx] = std::move(sc);
+                            if (sum_sc > 0.0) {
+                                layer_scores[info.layer_idx] = std::move(sc);
+                            }
                         }
                     }
                 }
             }
+        }
+        size_t n_b2_missing_scores = 0;
+        int32_t first_b2_missing = -1;
+        for (const auto & kv : layer_preflight) {
+            if (layer_scores.count(kv.first) == 0) {
+                if (first_b2_missing < 0) first_b2_missing = kv.first;
+                ++n_b2_missing_scores;
+            }
+        }
+        if (n_b2_missing_scores > 0) {
+            if (!allow_unwt) {
+                fprintf(stderr, "ERROR: --moe-bucket-split requires per-expert calibration scores on all MoE layers; missing routed-expert counts on %zu/%zu layer(s) (first=blk.%d). Refusing silent fallback to raw expert ID order 0..E-1 (recalibrate with routed experts or pass --allow-unweighted explicitly).\n",
+                        n_b2_missing_scores, layer_preflight.size(), first_b2_missing);
+                cleanup_in();
+                return 2;
+            }
+            fprintf(stderr, "WARNING: --moe-bucket-split missing routed-expert scores on %zu/%zu layer(s) (first=blk.%d); falling back to raw expert ID order 0..E-1 due to --allow-unweighted\n",
+                    n_b2_missing_scores, layer_preflight.size(), first_b2_missing);
         }
         for (const auto & kv : layer_preflight) {
             const auto & pf = kv.second;
@@ -2482,8 +2596,13 @@ int main(int argc, char ** argv) {
            (double) final_total_bytes / (1024.0 * 1024.0 * 1024.0),
            (double) alloc.budget_bytes / (1024.0 * 1024.0 * 1024.0));
     if (!bucket_plans_by_layer.empty()) {
-        printf("[llama-amp-quantize] [B2] Static 2-bucket split active on %zu MoE layers (hot_frac=%.2f, +%llu B runtime maps)\n",
-               bucket_plans_by_layer.size(), moe_bucket_split, (unsigned long long) split_vram_overhead_bytes);
+        if (moe_bucket_auto) {
+            printf("[llama-amp-quantize] [B2] Joint MCKP --moe-bucket-auto split active on %zu MoE layers (+%llu B runtime maps)\n",
+                   bucket_plans_by_layer.size(), (unsigned long long) split_vram_overhead_bytes);
+        } else {
+            printf("[llama-amp-quantize] [B2] Static 2-bucket split active on %zu MoE layers (hot_frac=%.2f, +%llu B runtime maps)\n",
+                   bucket_plans_by_layer.size(), moe_bucket_split, (unsigned long long) split_vram_overhead_bytes);
+        }
     }
     printf("[llama-amp-quantize] Format mix:");
     for (const auto & kv : final_format_counts) {

@@ -77,11 +77,25 @@ struct AmpAllocOptions {
     uint32_t    n_head_kv          = 0;
     uint32_t    head_dim           = 128;
     uint64_t    kv_cache_bytes_exact = 0;  // >0: exact per-layer hybrid/SWA/MLA KV cache bytes from GGUF metadata
+    bool        moe_bucket_auto      = false; // Joint per-layer 2-bucket search inside MCKP (evaluates unsplit + 2-bucket choices)
+    std::unordered_map<int32_t, std::vector<double>> moe_layer_expert_scores; // Optional per-layer expert energy/routing scores
+};
+
+// [B2] Static 2-bucket fixed-stride hot/cold expert split plan for one MoE layer.
+struct AmpMoeBucketPlan {
+    int32_t               layer_idx   = -1;
+    int64_t               n_expert    = 0;
+    int64_t               n_hot       = 0;
+    int64_t               n_cold      = 0;
+    ggml_type             t_hot       = GGML_TYPE_COUNT;
+    ggml_type             t_cold      = GGML_TYPE_COUNT;
+    std::vector<uint16_t> perm; // bit15=is_cold (0=hot, 1=cold), bits0..14=local slot
 };
 
 struct AmpAllocResult {
     bool                                        ok = false;
     std::unordered_map<std::string, ggml_type>  target_types;
+    std::unordered_map<int32_t, AmpMoeBucketPlan> auto_bucket_plans; // Populated for layers split by --moe-bucket-auto
     uint64_t                                    fixed_bytes     = 0;
     uint64_t                                    alloc_bytes     = 0;
     uint64_t                                    total_bytes     = 0;
@@ -129,17 +143,6 @@ AmpAllocResult amp_allocate_mixed_precision(
         const std::vector<AmpProbeRecord> * probes_opt,
         const AmpAllocOptions & opts,
         const AmpYaqaReader * yaqa_opt = nullptr);
-
-// [B2] Static 2-bucket fixed-stride hot/cold expert split plan for one MoE layer.
-struct AmpMoeBucketPlan {
-    int32_t               layer_idx   = -1;
-    int64_t               n_expert    = 0;
-    int64_t               n_hot       = 0;
-    int64_t               n_cold      = 0;
-    ggml_type             t_hot       = GGML_TYPE_COUNT;
-    ggml_type             t_cold      = GGML_TYPE_COUNT;
-    std::vector<uint16_t> perm; // bit15=is_cold (0=hot, 1=cold), bits0..14=local slot
-};
 
 // Partition E experts into static fixed-stride hot (top hot_frac by score) and cold buckets,
 // returning a verified bijective u16 perm[E] preserving ascending expert order within each bucket.
