@@ -52,6 +52,7 @@
 #include <limits>
 #include <random>
 #include <stdexcept>
+#include <set>
 #include <string>
 #include <thread>
 #include <vector>
@@ -69,6 +70,8 @@ static size_t half_vocab_maps = 0;
 static size_t half_vocab_compact_heads = 0;
 static size_t pool_store_fills = 0;
 static size_t graph_reservations = 0;
+static size_t gemma_fb_engaged = 0, gemma_fb_ready = 0;
+static bool force_no_flash_attn = false; // the Gemma fixture only: see run_gemma4_device_feedback
 
 static void require(bool condition, const char * message) {
     if (!condition) {
@@ -193,7 +196,8 @@ struct model_geometry {
     std::vector<uint32_t> rope_sections = {64, 64, 64, 64};
 };
 
-static llama_model * make_model(bool no_alloc = false, const model_geometry & g = {}, llm_arch arch = LLM_ARCH_QWEN35, ggml_backend_dev_t device = nullptr) {
+static llama_model * make_model(bool no_alloc = false, const model_geometry & g = {}, llm_arch arch = LLM_ARCH_QWEN35, ggml_backend_dev_t device = nullptr,
+        const llama_model_tensor_buft_override * overrides = nullptr) {
     gguf_context * meta = gguf_init_empty();
     test_kv_writer ms(arch, meta); // the saver no longer takes (arch, ctx)
     ms.add_kv(LLM_KV_GENERAL_ARCHITECTURE, llm_arch_name(arch));
@@ -252,6 +256,7 @@ static llama_model * make_model(bool no_alloc = false, const model_geometry & g 
     mp.devices = devices;
     mp.load_mtp = true;
     mp.no_alloc = no_alloc;
+    mp.tensor_buft_overrides = overrides;
     bool fold_ssm_a = g.fold_ssm_a;
     llama_model * model = llama_model_init_from_user(meta, tensor_data, &fold_ssm_a, mp);
     gguf_free(meta);
@@ -289,7 +294,7 @@ struct contexts {
         cp.n_rs_seq = tail_chunks ? 8 : 4;
         cp.n_threads = cp.n_threads_batch = 2;
         cp.offload_kqv = model->n_devices() > 0;
-        cp.flash_attn_type = LLAMA_FLASH_ATTN_TYPE_ENABLED;
+        cp.flash_attn_type = force_no_flash_attn ? LLAMA_FLASH_ATTN_TYPE_DISABLED : LLAMA_FLASH_ATTN_TYPE_ENABLED;
         cp.type_k = config.k;
         cp.type_v = config.v;
         if (config.sj_k) {
@@ -722,6 +727,300 @@ static void run_device_feedback(bool cuda) {
     restore(resumed, cached, 0);
     require_schedule(generate(resumed, 0, feedback_pos, 3, 3), expected, "feedback resumes from CPU sidecar without device carry state");
     printf("PASS Qwen4exp %s sequential feedback: bit-identical logits, poisoned host continuation, repeated rounds, state restore, target sidecar, position guards\n", cuda ? "GPU" : "CPU");
+}
+
+// LLAMA_GEMMA4_DEVICE_FEEDBACK=1: the Gemma 4 assistant keeps its own hidden row on the card between the draft steps of a
+// round (all steps at one position). Compared against the ordinary host route on a second assistant context over the
+// same target: bit-identical logits with the host continuation rows poisoned, across rounds with partial accepts, a
+// target rollback and a plain decode in between; the fall-back cases must refuse (-4) or not engage.
+static void run_gemma4_device_feedback(bool cuda) {
+    struct env_guard {
+        std::string fb = common_get_env("LLAMA_GEMMA4_DEVICE_FEEDBACK");
+        std::string cpu = common_get_env("LLAMA_GEMMA4_DEVICE_FEEDBACK_CPU");
+        ~env_guard() {
+            common_set_env("LLAMA_GEMMA4_DEVICE_FEEDBACK", fb);
+            common_set_env("LLAMA_GEMMA4_DEVICE_FEEDBACK_CPU", cpu);
+        }
+    } guard;
+    auto * device = cuda ? ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_GPU) : nullptr;
+    require(!cuda || device, "gemma feedback GPU backend is available");
+    require(!cuda || std::strncmp(ggml_backend_dev_name(device), "CUDA", 4) == 0, "gemma feedback test device is CUDA");
+    model_geometry g;
+    g.layers = 2;
+    g.head_dim = g.rope_dim = 128;
+    llama_model_ptr target_model(make_model(false, g, LLM_ARCH_GEMMA4, device));
+    g.embd = 128;
+    llama_model_ptr draft_model(make_model(false, g, LLM_ARCH_GEMMA4_ASSISTANT, device));
+    auto cp = llama_context_default_params();
+    cp.n_ctx = 512;
+    cp.n_batch = cp.n_ubatch = 32;
+    cp.n_seq_max = 1;
+    cp.n_threads = cp.n_threads_batch = 2;
+    cp.offload_kqv = target_model->n_devices() > 0;
+    // the CPU flash-attention kernel reads an unset base mask on this tiny fixture and returns NaN (logits compare equal
+    // as NaN bits), so the fixture runs the plain attention path; the feedback route does not touch attention
+    cp.flash_attn_type = LLAMA_FLASH_ATTN_TYPE_DISABLED;
+    llama_context_ptr target(llama_init_from_model(target_model.get(), cp));
+    require(target != nullptr, "create Gemma target context");
+    auto dcp = cp;
+    dcp.ctx_other = target.get();
+    dcp.ctx_type = LLAMA_CONTEXT_TYPE_MTP;
+    // the test-only CPU exception is never set in CUDA mode: there the assistant must really sit on the GPU
+    auto make_draft = [&](const char * env, const char * cpu_env) {
+        common_set_env("LLAMA_GEMMA4_DEVICE_FEEDBACK", env);
+        common_set_env("LLAMA_GEMMA4_DEVICE_FEEDBACK_CPU", cuda ? "0" : cpu_env);
+        llama_context_ptr ctx(llama_init_from_model(draft_model.get(), dcp));
+        require(ctx != nullptr, "create Gemma assistant context");
+        llama_set_embeddings_nextn(ctx.get(), true, /*masked*/ true);
+        return ctx;
+    };
+    llama_context_ptr reference = make_draft("0", "1");
+    require(!llama_mtp_device_feedback_init(reference.get()), "gemma feedback is opt-in");
+    llama_context_ptr feedback = make_draft("1", "1");
+    require(llama_mtp_device_feedback_init(feedback.get()), "Gemma assistant backend supports feedback");
+    require(llama_set_sampler(reference.get(), 0, nullptr) && llama_set_sampler(feedback.get(), 0, nullptr),
+            "detach backend samplers for full-vocabulary gemma feedback comparison");
+
+    auto decode_target = [&](llama_pos from, llama_pos to) {
+        llama_tokens tokens;
+        for (llama_pos pos = from; pos < to; ++pos) {
+            tokens.push_back(token_at(pos));
+        }
+        common_batch batch(target.get());
+        for (size_t i = 0; i < tokens.size(); ++i) {
+            batch.add(tokens[i], from + (llama_pos) i, 0, i + 1 == tokens.size());
+        }
+        require(llama_process(target.get(), LLAMA_PROCESS_TYPE_DECODE, batch.get()) == 0, "Gemma target decode");
+        // the production driver synchronizes the target when it copies the verify row to the host; the fixture must too,
+        // so both assistant contexts read finished KV
+        llama_synchronize(target.get());
+    };
+    decode_target(0, 8);
+
+    const size_t width = llama_model_n_embd_nextn(draft_model.get());
+    std::vector<float> hidden(width), poison(width, 1000.0f);
+    llama_token token = 0;
+    llama_pos pos = 0;
+    int32_t n_seq_id = 1;
+    llama_seq_id seq = 0;
+    llama_seq_id * seq_id = &seq;
+    int8_t output = 1;
+    llama_batch batch = { 1, &token, hidden.data(), &pos, &n_seq_id, &seq_id, &output };
+    require(llama_mtp_device_feedback_decode(feedback.get(), batch, true) == -4, "gemma feedback rejects an unseeded previous row");
+
+    size_t steps_total = 0, differing = 0, rounds_total = 0;
+    // one round: n_steps draft steps at position p, step 0 fed from the host, later steps from the card
+    auto round = [&](llama_pos p, int n_steps, int seed) {
+        ++rounds_total;
+        for (size_t j = 0; j < width; ++j) {
+            hidden[j] = float((int) ((j + seed) % 17) - 8) / 17.0f;
+        }
+        for (int step = 0; step < n_steps; ++step) {
+            pos = p;
+            token = token_at(p + 5 * step + seed);
+            batch.embd = hidden.data();
+            uint32_t x_ref0 = 0, x_ref1 = 0, x_fb0 = 0, x_fb1 = 0;
+            llama_mtp_device_feedback_stats(reference.get(), nullptr, nullptr, &x_ref0);
+            require(llama_decode(reference.get(), batch) == 0, "gemma reference helper step");
+            llama_mtp_device_feedback_stats(reference.get(), nullptr, nullptr, &x_ref1);
+            const std::vector<float> expected(llama_get_logits_ith(reference.get(), 0), llama_get_logits_ith(reference.get(), 0) + n_vocab);
+            batch.embd = step == 0 ? hidden.data() : poison.data();
+            llama_mtp_device_feedback_stats(feedback.get(), nullptr, nullptr, &x_fb0);
+            require(llama_mtp_device_feedback_decode(feedback.get(), batch, step > 0) == 0, "gemma feedback helper step");
+            llama_mtp_device_feedback_stats(feedback.get(), nullptr, nullptr, &x_fb1);
+            if (step > 0) {
+                // the staged row replaces the host download: the reference (ordinary path) extracts the hidden row at every step,
+                // a continuation step on the feedback context must not (restoring the extraction fails here)
+                require(x_ref1 > x_ref0, "the reference decode extracts the hidden row to the host (the counter can count)");
+                require(x_fb1 == x_fb0, "a continuation step does not download the hidden row");
+            }
+            const float * actual = llama_get_logits_ith(feedback.get(), 0);
+            for (uint32_t k = 0; k < n_vocab; ++k) {
+                require(std::isfinite(expected[k]) && std::isfinite(actual[k]), "gemma fixture logits are finite");
+            }
+            require(std::memcmp(expected.data(), actual, n_vocab * sizeof(float)) == 0,
+                    "gemma feedback logits are bit-identical with poisoned host continuation rows");
+            if (step > 0) {
+                // control: the poisoned row fed through the ordinary route must differ, so the comparison can tell
+                batch.embd = poison.data();
+                require(llama_decode(reference.get(), batch) == 0, "gemma poisoned control step");
+                differing += std::memcmp(expected.data(), llama_get_logits_ith(reference.get(), 0), n_vocab * sizeof(float)) != 0;
+                // restore the reference's own last output row (the control overwrote it)
+                batch.embd = hidden.data();
+                require(llama_decode(reference.get(), batch) == 0, "gemma reference helper step (re-run)");
+            }
+            const float * next = llama_get_embeddings_nextn_ith(reference.get(), 0);
+            std::copy(next, next + width, hidden.begin());
+            ++steps_total;
+            // the position guard: the previous row belongs to this position only
+            pos = p + 1;
+            batch.embd = poison.data();
+            require(llama_mtp_device_feedback_decode(feedback.get(), batch, true) == -4,
+                    "gemma feedback refuses a different position");
+            pos = p;
+        }
+    };
+    round(8, 4, 0);
+    require(differing > 0, "the poisoned control differs from the real continuation");
+    round(8, 4, 3);                       // the same position again (everything rejected)
+    decode_target(8, 11);                 // partial accept: three tokens accepted
+    round(11, 3, 5);
+    decode_target(11, 12);
+    round(12, 1, 7);                      // a round that stops after one step
+    round(12, 5, 11);
+    {
+        // rollback: the target drops two accepted tokens and re-decodes different ones
+        llama_synchronize(target.get());
+        require(llama_memory_seq_rm(llama_get_memory(target.get()), 0, 10, -1), "Gemma target rollback");
+        llama_tokens tokens = { token_at(40), token_at(41) };
+        common_batch rb(target.get());
+        for (size_t i = 0; i < tokens.size(); ++i) {
+            rb.add(tokens[i], 10 + (llama_pos) i, 0, i + 1 == tokens.size());
+        }
+        require(llama_process(target.get(), LLAMA_PROCESS_TYPE_DECODE, rb.get()) == 0, "Gemma target re-decode");
+        llama_synchronize(target.get());
+    }
+    round(12, 4, 13);
+    {
+        // a plain decode in between ends the stage: the next continuation step is refused, a fresh step 0 works again
+        for (size_t j = 0; j < width; ++j) { hidden[j] = float((int) (j % 5) - 2) / 5.0f; }
+        pos = 12; token = token_at(3); batch.embd = hidden.data();
+        require(llama_mtp_device_feedback_decode(feedback.get(), batch, false) == 0, "gemma step 0 before the plain decode");
+        require(llama_decode(feedback.get(), batch) == 0, "gemma plain decode on the feedback context");
+        require(llama_mtp_device_feedback_decode(feedback.get(), batch, true) == -4, "a plain decode clears the staged row");
+        require(llama_mtp_device_feedback_decode(feedback.get(), batch, false) == 0, "gemma step 0 after the plain decode");
+    }
+    // fall-back cases last: extra assistant contexts on this target are created and dropped only after the comparison
+    llama_context_ptr off = make_draft("", "1");
+    require(!llama_mtp_device_feedback_init(off.get()), "gemma feedback stays off when the variable is unset");
+    llama_context_ptr off2 = make_draft("true", "1");
+    require(!llama_mtp_device_feedback_init(off2.get()), "gemma feedback engages only on exactly 1");
+    {
+        // an evaluation callback makes the scheduler stop at every node: the staged row has no consumer ordering then, so a
+        // context with a callback keeps the host path (the same assistant is otherwise eligible: it passes without one)
+        require(llama_mtp_device_feedback_init(make_draft("1", "1").get()), "the assistant without a callback is eligible");
+        auto cbp = dcp;
+        cbp.cb_eval = [](struct ggml_tensor *, bool, void *) { return false; };
+        cbp.cb_eval_user_data = nullptr;
+        common_set_env("LLAMA_GEMMA4_DEVICE_FEEDBACK", "1");
+        common_set_env("LLAMA_GEMMA4_DEVICE_FEEDBACK_CPU", cuda ? "0" : "1");
+        llama_context_ptr with_cb(llama_init_from_model(draft_model.get(), cbp));
+        require(with_cb != nullptr, "create Gemma assistant context with an evaluation callback");
+        llama_set_embeddings_nextn(with_cb.get(), true, true);
+        require(!llama_mtp_device_feedback_init(with_cb.get()), "an evaluation callback keeps the host path");
+    }
+    if (!cuda) {
+        llama_context_ptr cpu_drafter = make_draft("1", "0");
+        require(!llama_mtp_device_feedback_init(cpu_drafter.get()), "a CPU-side assistant keeps the host path");
+    }
+    {
+        auto cp2 = dcp;
+        cp2.n_seq_max = 2;
+        cp2.n_ctx = 1024;
+        common_set_env("LLAMA_GEMMA4_DEVICE_FEEDBACK", "1");
+        common_set_env("LLAMA_GEMMA4_DEVICE_FEEDBACK_CPU", cuda ? "0" : "1");
+        auto cpt = cp;
+        cpt.n_seq_max = 2;
+        cpt.n_ctx = 1024;
+        llama_context_ptr target2(llama_init_from_model(target_model.get(), cpt));
+        require(target2 != nullptr, "create two-slot Gemma target context");
+        cp2.ctx_other = target2.get();
+        llama_context_ptr multi(llama_init_from_model(draft_model.get(), cp2));
+        require(multi != nullptr, "create two-slot Gemma assistant context");
+        llama_set_embeddings_nextn(multi.get(), true, true);
+        require(!llama_mtp_device_feedback_init(multi.get()), "two users keep the host path");
+        cp2.n_seq_max = 1; // one-slot assistant on the same two-slot target: only the target-side check can refuse it
+        cp2.n_ctx     = 512;
+        llama_context_ptr single(llama_init_from_model(draft_model.get(), cp2));
+        if (single) { // creating it may already be refused
+            llama_set_embeddings_nextn(single.get(), true, true);
+            require(!llama_mtp_device_feedback_init(single.get()), "a two-slot target keeps the host path");
+        } else {
+            printf("NOTE: a one-slot assistant on a two-slot target cannot be created\n");
+        }
+    }
+    {
+        uint32_t n_continue = 0, n_small = 0;
+        llama_mtp_device_feedback_stats(feedback.get(), &n_continue, &n_small, nullptr);
+        require(n_continue == steps_total - rounds_total, "every continuation step (all steps but step 0 of each round) ran from the staged row");
+        // CUDA mode: step 0 must have used the stream-ordered small upload, not the synchronous fallback
+        require(!cuda || n_small > 0, "the stream-ordered small upload ran at step 0 (needs GGML_SCHED_UPLOAD_KERNEL unset or 1)");
+    }
+    if (cuda) {
+        // a post-projection weight overridden onto the CPU must keep the host path (the scheduler would run it there)
+        // pinned host memory names the GPU as its device, but the projection still runs on the CPU
+        for (ggml_backend_buffer_type_t cpu_buft : { ggml_backend_dev_buffer_type(ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_CPU)),
+                                                     ggml_backend_dev_host_buffer_type(device) }) {
+        require(cpu_buft != nullptr, "host buffer type is available");
+        for (const char * name : { "nextn\\.post_projection", "nextn\\.pre_projection" }) {
+        const llama_model_tensor_buft_override overrides[] = { { name, cpu_buft }, { nullptr, nullptr } };
+        model_geometry g2;
+        g2.layers = 2;
+        g2.head_dim = g2.rope_dim = 128;
+        g2.embd = 128;
+        llama_model_ptr cpu_proj_model(make_model(false, g2, LLM_ARCH_GEMMA4_ASSISTANT, device, overrides));
+        common_set_env("LLAMA_GEMMA4_DEVICE_FEEDBACK", "1");
+        common_set_env("LLAMA_GEMMA4_DEVICE_FEEDBACK_CPU", "0");
+        llama_context_ptr cpu_proj(llama_init_from_model(cpu_proj_model.get(), dcp));
+        require(cpu_proj != nullptr, "create assistant context with a CPU post-projection");
+        llama_set_embeddings_nextn(cpu_proj.get(), true, true);
+        require(!llama_mtp_device_feedback_init(cpu_proj.get()), "a CPU-overridden projection keeps the host path");
+        }
+        }
+    }
+    printf("PASS Gemma4 assistant %s device feedback: %zu draft steps bit-identical (poisoned host rows, %zu control steps differ), "
+           "partial accepts, rollback, short rounds, off/opt-in/CPU/two-user fall-backs, stage cleared by a plain decode\n",
+           cuda ? "GPU" : "CPU", steps_total, differing);
+}
+
+// The same switch through the real draft driver (common_speculative, same-position drafting): one run with the variable
+// off, one with it on, over the same prompt and the same accept schedule (full accepts, a one-token partial accept and a
+// target/draft rollback every seventh round). The proposals must be identical.
+static void run_gemma4_driver_feedback() {
+    struct env_guard {
+        std::string fb = common_get_env("LLAMA_GEMMA4_DEVICE_FEEDBACK");
+        std::string cpu = common_get_env("LLAMA_GEMMA4_DEVICE_FEEDBACK_CPU");
+        ~env_guard() {
+            common_set_env("LLAMA_GEMMA4_DEVICE_FEEDBACK", fb);
+            common_set_env("LLAMA_GEMMA4_DEVICE_FEEDBACK_CPU", cpu);
+            force_no_flash_attn = false;
+        }
+    } guard;
+    force_no_flash_attn = true;
+    model_geometry g;
+    g.layers = 2;
+    g.head_dim = g.rope_dim = 128;
+    llama_model_ptr target_model(make_model(false, g, LLM_ARCH_GEMMA4));
+    g.embd = 128;
+    llama_model_ptr draft_model(make_model(false, g, LLM_ARCH_GEMMA4_ASSISTANT));
+    const cache_config config { "gemma feedback driver", GGML_TYPE_F16, GGML_TYPE_F16 };
+    schedule expected, actual;
+    const size_t engaged0 = gemma_fb_engaged, ready0 = gemma_fb_ready;
+    for (int arm = 0; arm < 2; ++arm) {
+        common_set_env("LLAMA_GEMMA4_DEVICE_FEEDBACK", arm ? "1" : "0");
+        common_set_env("LLAMA_GEMMA4_DEVICE_FEEDBACK_CPU", "1");
+        contexts ctx(target_model.get(), config, 32, COMMON_SPECULATIVE_TYPE_DRAFT_MTP, 32, 1, 512, draft_model.get(),
+                nullptr, true, nullptr, nullptr, 5);
+        require(gemma_fb_ready == ready0 + (arm ? 1 : 0), arm ? "the on arm logs one READY line at init" : "the off arm is never ready");
+        require(gemma_fb_engaged == engaged0, "no ENGAGED line before a continuation step has run");
+        prefill(ctx, 0, 8, 0);
+        llama_pos pos = 8;
+        (arm ? actual : expected) = generate(ctx, 0, pos, 0, 15);
+        require(gemma_fb_engaged == engaged0 + (arm ? 1 : 0),
+                arm ? "the on arm logs ENGAGED once, after generation ran continuation steps" : "the off arm never engages");
+        uint32_t n_continue = 0;
+        llama_mtp_device_feedback_stats(ctx.dft, &n_continue, nullptr, nullptr);
+        require(arm ? n_continue > 0 : n_continue == 0, "continuation steps from the staged row ran only in the on arm");
+    }
+    size_t steps = 0;
+    for (size_t w : expected.widths) { steps += w; }
+    require(steps > expected.widths.size(), "the rounds draft more than one token, so feedback steps run");
+    require_schedule(actual, expected, "device feedback proposes the same draft tokens through the driver");
+    std::set<llama_token> distinct;
+    for (const auto & round : expected.tokens) { distinct.insert(round.begin(), round.end()); }
+    require(distinct.size() >= 3, "the draft tokens vary, so an identical schedule is not a constant");
+    printf("PASS Gemma4 assistant CPU driver feedback: %zu rounds, %zu draft tokens identical with the switch on and off "
+           "(partial accepts + rollback), one READY line at init, one ENGAGED line after the first continuation step\n", expected.widths.size(), steps);
 }
 
 // [RTPORT] LLAMA_MTP_PIPELINE: a guess step queued before its token is known must give the same logits as the
@@ -5049,6 +5348,8 @@ int main(int argc, char ** argv) {
         if (std::strstr(text, "draft vocabulary shortlist: 16 of 32 tokens ") != nullptr) { ++half_vocab_maps; }
         if (std::strstr(text, "compact draft head: type f32, n_sel 16,") != nullptr) { ++half_vocab_compact_heads; }
         if (std::strstr(text, "MTP pool store-only inputs validated (") != nullptr) { ++pool_store_fills; }
+        if (std::strstr(text, "[GEMMA4-FB] ENGAGED") != nullptr) { ++gemma_fb_engaged; }
+        if (std::strstr(text, "[GEMMA4-FB] READY") != nullptr) { ++gemma_fb_ready; }
         if (std::strstr(text, "pinned borrowed host ") != nullptr) { ++borrowed_host_pins; }
         if (std::strstr(text, "cannot pin borrowed host tensor ") != nullptr) { ++borrowed_host_pin_failures; }
         if (std::strstr(text, "MTP context will share the target context's compute buffers") != nullptr) {
@@ -5070,6 +5371,7 @@ int main(int argc, char ** argv) {
     const bool pin_host = argc == 2 && (std::strcmp(argv[1], "--host-pin-only") == 0 || std::strcmp(argv[1], "--host-pin-cuda-only") == 0);
     const bool cuda_sharing = argc == 2 && (std::strcmp(argv[1], "--cuda-sharing-only") == 0 || std::strcmp(argv[1], "--host-pin-cuda-only") == 0);
     const bool feedback_cuda = argc == 2 && std::strcmp(argv[1], "--device-feedback-cuda-only") == 0;
+    const bool gemma_feedback_cuda = argc == 2 && std::strcmp(argv[1], "--gemma4-feedback-cuda-only") == 0;
     const bool pipe_cuda = argc == 2 && std::strcmp(argv[1], "--pipe-cuda-only") == 0;
     if (pipe_cuda) { common_set_env("GGML_SCHED_UPLOAD_KERNEL", "1"); }
     const bool chain_cuda = argc == 2 && std::strcmp(argv[1], "--qwen4exp-chain-cuda-only") == 0;
@@ -5085,7 +5387,7 @@ int main(int argc, char ** argv) {
     const bool defer_math_cuda = argc == 3 && std::strcmp(argv[1], "--bookkeep-defer-math-cuda") == 0;
     const bool chain_merge = argc == 2 && (std::strcmp(argv[1], "--chain-merge-only") == 0 || std::strcmp(argv[1], "--chain-merge-cuda-only") == 0);
     const bool chain_merge_cuda = chain_merge && std::strcmp(argv[1], "--chain-merge-cuda-only") == 0;
-    if (cuda_sharing || feedback_cuda || pipe_cuda || chain_cuda || compact_cuda || full_head_cuda || pool_store_cuda || pool_cuda ||
+    if (cuda_sharing || feedback_cuda || gemma_feedback_cuda || pipe_cuda || chain_cuda || compact_cuda || full_head_cuda || pool_store_cuda || pool_cuda ||
             defer_math_cuda || indexer_layout_cuda || selfcommit_cuda || compact_pool_cuda || idx_ring_cuda || chain_merge_cuda) { ggml_backend_load_all(); }
     llama_backend_init();
     int failed = 0;
@@ -5185,6 +5487,17 @@ int main(int argc, char ** argv) {
         }
         if (pipe_cuda) {
             run_mtp_pipe();
+            llama_backend_free();
+            return 0;
+        }
+        if (argc == 2 && std::strcmp(argv[1], "--gemma4-driver-only") == 0) {
+            run_gemma4_driver_feedback();
+            llama_backend_free();
+            return 0;
+        }
+        if (gemma_feedback_cuda || (argc == 2 && std::strcmp(argv[1], "--gemma4-feedback-only") == 0)) {
+            run_gemma4_device_feedback(gemma_feedback_cuda);
+            if (!gemma_feedback_cuda) { run_gemma4_driver_feedback(); }
             llama_backend_free();
             return 0;
         }
