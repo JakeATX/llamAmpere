@@ -31,3 +31,14 @@ void ggml_cuda_frows_mul_mat(ggml_backend_cuda_context & ctx, const ggml_tensor 
 
 extern int64_t ggml_cuda_frows_count; // launches, for test-backend-ops' required-kernel check
 extern int64_t ggml_cuda_frows_bf16_f32_order_count;
+
+// [MMVF-SKINNY] GGML_CUDA_MMVF_SKINNY=1 (default off): F16 / BF16 weights of at most 64 rows at 9..16 columns that neither
+// mul_mat_vec_f (limit 8 columns) nor mul_mat_f (needs a multiple of 32 rows) take, e.g. the 24 x 2304 sink projection at a
+// 9..16-token verify batch; they otherwise fall to a cuBLAS GEMM with a conversion pass on each side. The product runs as two
+// launches of the row kernel above on halves of the columns (each 4..8 wide), one block per row; the sums are the row
+// kernel's own (f32, exact weight widening), identical to what a single wider launch would produce column by column.
+bool ggml_cuda_skinny_wants(const ggml_tensor * src0, const ggml_tensor * src1, const ggml_tensor * dst, int cc, int warp_size);
+
+void ggml_cuda_skinny_mul_mat(ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1, ggml_tensor * dst);
+
+extern int64_t ggml_cuda_skinny_count;
