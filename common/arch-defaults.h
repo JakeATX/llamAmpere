@@ -35,6 +35,12 @@ std::string common_arch_of_model(const std::string & path);
 // test hook: pretend the GPUs have this much total memory (MiB) for the spec env gate; (size_t) -1 = real devices
 void common_arch_test_set_gpu_mib(size_t mib);
 
+// DSpark FRNN device handoff: may the draft read its anchor f_rnn row straight from the device rows (and may a new injection
+// of the same single sequence discard them)? Only while the pending rows are ONE sequence's: when a multi-sequence injection
+// recorded per-row owners (n_row_seqs > 0) the device lookup (scalar pending sequence, position search) could pick another
+// sequence's row, so those rows take the sequence-aware flush (T20-FIXES round 5).
+bool common_frnn_dev_direct_ok(bool pending_valid, size_t n_rows, size_t n_row_seqs);
+
 // smallest total memory (MiB) of the GPUs this run uses (params.devices, else all GPU devices); 0 = no GPU
 size_t common_arch_min_gpu_total_mib(const common_params & params);
 

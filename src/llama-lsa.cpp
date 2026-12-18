@@ -9,7 +9,16 @@
 #include "gguf.h"
 
 #include <array>
-#if !defined(_WIN32)
+#if defined(_WIN32)
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <windows.h>
+#include <io.h>
+#else
 #include <fcntl.h>
 #include <sys/stat.h>
 #include <unistd.h>
@@ -81,7 +90,7 @@ static std::string lsa_env_str(const char * name) {
 
 // Opens the LSA map for reading, or returns nullptr when it is not a regular file. Used by the config probe AND the real load
 // (lsa_load_host): a FIFO / device / named pipe with no writer blocks a plain open forever. POSIX: non-blocking open, then fstat on
-// the opened descriptor (no replace-after-check race). Windows keeps the UTF-8 aware ggml_fopen (no POSIX FIFOs).
+// the opened descriptor (no replace-after-check race). Windows: UTF-8 aware ggml_fopen, then GetFileType must say FILE_TYPE_DISK.
 static FILE * lsa_open_map_file(const char * path) {
 #if !defined(_WIN32)
     const int fd = open(path, O_RDONLY | O_NONBLOCK);
@@ -98,7 +107,16 @@ static FILE * lsa_open_map_file(const char * path) {
     }
     return f;
 #else
-    return ggml_fopen(path, "rb");
+    FILE * f = ggml_fopen(path, "rb");
+    if (f) {
+        // a named pipe whose server never writes would block the first fread: only disk files are maps (checked on the open handle)
+        const HANDLE h = (HANDLE) _get_osfhandle(_fileno(f));
+        if (h == INVALID_HANDLE_VALUE || GetFileType(h) != FILE_TYPE_DISK) {
+            fclose(f);
+            f = nullptr;
+        }
+    }
+    return f;
 #endif
 }
 

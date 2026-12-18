@@ -14,6 +14,9 @@
 #include <sys/stat.h>
 #include <unistd.h>
 #include <cstdlib>
+#else
+#define NOMINMAX
+#include <windows.h>
 #endif
 #include <system_error>
 #include <cstdlib>
@@ -863,6 +866,19 @@ int main() {
             cfg = llama_lsa_cfg_from_env();
             CHECK(cfg.mode == llama_lsa_config::ORACLE);
         }
+#if defined(_WIN32)
+        // (g-win) T20-FIXES round 5: a named pipe whose server accepts the client but never writes must not block the loader.
+        // NOT compiled or run here (no Windows box).
+        {
+            const char * pipe_name = "\\\\.\\pipe\\lsa-fit-test-pipe";
+            HANDLE srv = CreateNamedPipeA(pipe_name, PIPE_ACCESS_INBOUND, PIPE_TYPE_BYTE | PIPE_WAIT, 1, 4096, 4096, 0, nullptr);
+            CHECK(srv != INVALID_HANDLE_VALUE);
+            if (srv != INVALID_HANDLE_VALUE) {
+                CHECK(!llama_lsa_test_load_map(pipe_name));
+                CloseHandle(srv);
+            }
+        }
+#endif
 #if !defined(_WIN32)
         // (g) T20-FIXES round 4: a map path that is a FIFO with no writer at LOAD time (the config probe may have seen a regular
         // file just before). The real loader must refuse it, not block in gguf_init_from_file.
