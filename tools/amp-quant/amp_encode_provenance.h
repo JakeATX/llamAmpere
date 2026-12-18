@@ -7,6 +7,8 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <algorithm>
+#include <filesystem>
 #include <fstream>
 #include <string>
 #include <vector>
@@ -121,6 +123,14 @@ inline bool amp_check_release_file(const std::string & path, std::string * why) 
     AmpEncodeProvenance p;
     bool ok = true;
     std::string w;
+    {   // the file must really contain its tensor data: the no_alloc reader does not check the payload against the file length
+        std::error_code fec;
+        const uint64_t fsz = (uint64_t) std::filesystem::file_size(path, fec);
+        const int64_t nt = gguf_get_n_tensors(g);
+        uint64_t end = (uint64_t) gguf_get_data_offset(g);
+        for (int64_t i = 0; i < nt; ++i) end = std::max<uint64_t>(end, (uint64_t) gguf_get_data_offset(g) + gguf_get_tensor_offset(g, i) + gguf_get_tensor_size(g, i));
+        if (fec || nt <= 0 || fsz < end) { w += "truncated or empty model (no tensor data); "; ok = false; }
+    }
     auto u32 = [&](const char * k, uint32_t & out) {
         const int64_t id = gguf_find_key(g, k);
         if (id < 0 || gguf_get_kv_type(g, id) != GGUF_TYPE_UINT32) { w += std::string("missing ") + k + "; "; ok = false; return; }
@@ -147,7 +157,7 @@ inline bool amp_check_release_file(const std::string & path, std::string * why) 
 // --polish-only on an existing file: record the new polish state and recompute eligibility from the file's other keys.
 // Returns 1 updated, 0 no provenance keys at all (older encode: stays non-release), -1 provenance present but malformed or the
 // update failed (caller must not publish).
-inline int amp_provenance_update_polish(const std::string & path, uint32_t polish_state) {
+inline int amp_provenance_update_polish(const std::string & path, uint32_t polish_state, bool requested_draft = false) {
     struct gguf_init_params gp = { true, nullptr };
     struct gguf_context * g = gguf_init_from_file(path.c_str(), gp);
     if (!g) return -1;
@@ -171,6 +181,8 @@ inline int amp_provenance_update_polish(const std::string & path, uint32_t polis
     gguf_free(g);
     if (!ok) return -1;
     p.polish = polish_state;
+    p.draft  = p.draft || requested_draft; // an explicit --draft-encode can never produce a release-eligible file
+    if (requested_draft && !amp_patch_gguf_u32(path, AMP_PROV_DRAFT, 1u)) return -1;
     return amp_provenance_finalize(path, p) ? 1 : -1;
 }
 

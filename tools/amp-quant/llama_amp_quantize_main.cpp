@@ -1805,7 +1805,7 @@ int main(int argc, char ** argv) {
                 return 4;
             }
         }
-        const int pu = amp::amp_provenance_update_polish(tmp_pol_p.string(), ksum.applied ? amp::AMP_POLISH_STATE_APPLIED : amp::AMP_POLISH_STATE_REVERTED);
+        const int pu = amp::amp_provenance_update_polish(tmp_pol_p.string(), ksum.applied ? amp::AMP_POLISH_STATE_APPLIED : amp::AMP_POLISH_STATE_REVERTED, draft_encode);
         if (pu < 0) {
             fs::remove(tmp_pol_p, ec);
             fprintf(stderr, "ERROR: --polish-only: the input has encode provenance keys that are malformed or could not be updated; not publishing a file with stale release metadata\n");
@@ -3177,6 +3177,10 @@ int main(int argc, char ** argv) {
 
     // [P0-I3] Shared expert-slice preparation & encoding routine used by BOTH ordinary and B2 paths.
     // Always indexes calibration Hessians, folds, YAQA [M] row_w, and adaptive rare-expert damping by original expert index `e`.
+    uint64_t yaqa_slices_applied = 0; // slices whose SUCCESSFUL encode rung actually used a YAQA row plan / row weights / B factor
+    auto yaqa_marker_touch = [](const fs::path & shard) { std::ofstream(shard.string() + ".yaqa", std::ios::trunc).put('1'); };
+    auto yaqa_marker_clear = [](const fs::path & shard) { std::error_code ec; fs::remove(shard.string() + ".yaqa", ec); };
+    auto yaqa_marker_has   = [](const fs::path & shard) { std::error_code ec; return fs::exists(shard.string() + ".yaqa", ec); };
     auto prepare_and_encode_slice = [&](
             const amp::AmpAllocTensorInfo & sinfo,
             const ggml_tensor * st,
@@ -3244,11 +3248,13 @@ int main(int argc, char ** argv) {
             }
         }
 
+        bool yaqa_b_used = false;
         if (have_yf && !yf.B_triu_f32.empty() && !amp::amp_is_unaligned_moe_name(sinfo.name) &&
             ((E_total == 1 && (!yaqa_keep_cal_b || H_full.empty())) ||
              (E_total > 1 && H_full.empty() && h_diag.empty()))) {
             std::vector<double> B_full;
             if (amp::AmpCalReader::unpack_triu_to_f64(yf.B_triu_f32.data(), K_dim, B_full)) {
+                yaqa_b_used = true;
                 H_full = std::move(B_full);
                 h_diag.resize((size_t) K_dim);
                 for (int64_t c = 0; c < K_dim; ++c) h_diag[(size_t) c] = std::max(0.0, H_full[(size_t) c * (size_t) K_dim + (size_t) c]);
@@ -3381,6 +3387,7 @@ int main(int argc, char ** argv) {
         }
 
         bool slice_ok = false;
+        bool rung_yaqa = false;
         size_t used_rung = 0;
         ai4_v3_verify_stats vstat;
         for (size_t di = 0; di < damp_ladder.size(); ++di) {
@@ -3433,6 +3440,7 @@ int main(int argc, char ** argv) {
             o.min_cos   = floor_cos;
             o.row_w     = (damp_ladder[di].use_rw && !yaqa_row_w.empty()) ? yaqa_row_w.data() : nullptr;
             o.row_w_len = o.row_w ? M_dim : 0;
+            rung_yaqa = (cur_row_ptr != nullptr) || (o.row_w != nullptr) || yaqa_b_used;
 
             bool enc_ok = false;
 #ifdef GGML_USE_CUDA
@@ -3467,6 +3475,7 @@ int main(int argc, char ** argv) {
             }
         }
 
+        if (slice_ok && rung_yaqa) ++yaqa_slices_applied;
         if (!slice_ok) {
             err_out = "encode/verification failed on '" + sinfo.name + "' slice " + std::to_string(e) +
                       " (min_cos=" + std::to_string(vstat.min_cos) + ", NaNs=" + std::to_string(vstat.nan_count) + ")";
@@ -3602,7 +3611,6 @@ int main(int argc, char ** argv) {
             };
             const bool b2_any_v3 = ai4_v3_is_v3_type(bm.t_hot) || ai4_v3_is_v3_type(bm.t_cold);
             const bool b2_use_yaqa = (have_yaqa && b2_any_v3 && yaqa_reader.has_tensor(info.name));
-            if (b2_use_yaqa) ++yaqa_tensors_used;
             const bool b2_moe_rare = (E > 1 && b2_any_v3 && moe_rare_damp);
             const fs::path b2_shard_p = shard_dir / (amp::sanitize_tensor_filename(info.name) + ".b2shard");
             const std::vector<float> * col_div_b2 = has_col_div ? &fold_plan.col_div_by_tensor.at(info.name) : nullptr;
@@ -3631,6 +3639,7 @@ int main(int argc, char ** argv) {
                     return fail_write("B2 resumed GGUF write/offset mismatch on " + info.name);
                 }
                 ++n_resumed;
+                if (b2_use_yaqa && yaqa_marker_has(b2_shard_p)) ++yaqa_tensors_used; // resumed: counted only with evidence from the run that encoded it
                 if (m5_shard) {
                     ++m5_tensors_resumed;
                     m5_rows_written += (uint64_t) std::count(m5_rows_txt.begin(), m5_rows_txt.end(), '\n');
@@ -3680,6 +3689,8 @@ int main(int argc, char ** argv) {
             }
 
             double b2_sum_sqnr = 0.0, b2_min_cos = 1.0;
+            const uint64_t y0_b2 = yaqa_slices_applied;
+            yaqa_marker_clear(b2_shard_p);
             uint64_t b2_esc = 0, b2_rare = 0;
             size_t b2_max_rung = 0;
             const size_t slice_in_bytes = (size_t) M * ggml_row_size(t->type, K);
@@ -3752,6 +3763,10 @@ int main(int argc, char ** argv) {
                            : save_bucket_shard_atomic(b2_shard_p, bm.t_hot, bm.t_cold, K, M, E, b2_cfg_sha, encoded_hot, encoded_cold))) {
                 fprintf(stderr, "WARNING: failed saving B2 resume shard for '%s'\n", info.name.c_str());
             }
+            if (yaqa_slices_applied > y0_b2) {
+                ++yaqa_tensors_used;
+                if (!m5_src_only) yaqa_marker_touch(b2_shard_p);
+            }
             if (bm.m5) {
                 ++m5_tensors_fresh;
                 m5_rows_written += (uint64_t) std::count(m5_rows_txt.begin(), m5_rows_txt.end(), '\n');
@@ -3779,7 +3794,6 @@ int main(int argc, char ** argv) {
         const std::vector<float> * row_mul_ptr = has_row_mul ? &fold_plan.row_mul_by_tensor.at(info.name) : nullptr;
         const std::array<uint8_t, 32> zero_sha{};
         const bool use_yaqa_tensor = (have_yaqa && is_v3 && yaqa_reader.has_tensor(info.name));
-        if (use_yaqa_tensor) ++yaqa_tensors_used;
         const bool moe_rare_damp_active = (E > 1 && is_v3 && moe_rare_damp);
         const std::array<uint8_t, 32> shard_cfg_sha = compute_shard_config_sha256(
             model_sha, have_cal, have_cal ? cal_reader.meta_toc_sha256() : zero_sha,
@@ -3799,6 +3813,7 @@ int main(int argc, char ** argv) {
                 out_cursor += encoded_all.size() + pad;
             }
             ++n_resumed;
+            if (use_yaqa_tensor && yaqa_marker_has(shard_p)) ++yaqa_tensors_used;
             if (verbose) {
                 printf("  [RESUME] %-42s [%5lld x %5lld x %3lld] -> %s\n",
                        info.name.c_str(), (long long) K, (long long) M, (long long) E, ggml_type_name(dst_type));
@@ -3826,6 +3841,8 @@ int main(int argc, char ** argv) {
         encoded_all.resize(expected_out_bytes);
 
         double sum_sqnr = 0.0;
+        const uint64_t y0_std = yaqa_slices_applied;
+        yaqa_marker_clear(shard_p);
         double min_cos_all = 1.0;
         uint64_t tensor_escalated = 0;
         uint64_t tensor_rare_adapted = 0;
@@ -3896,6 +3913,11 @@ int main(int argc, char ** argv) {
         // Persist config-bound integrity-checked checkpoint shard for Ctrl-C resumability!
         if (!save_shard_atomic(shard_p, dst_type, K, M, E, shard_cfg_sha, encoded_all)) {
             fprintf(stderr, "WARNING: failed saving resume shard for '%s'\n", info.name.c_str());
+        }
+
+        if (yaqa_slices_applied > y0_std) {
+            ++yaqa_tensors_used;
+            yaqa_marker_touch(shard_p);
         }
 
         if (shard_worker_m == 0) {

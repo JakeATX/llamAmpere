@@ -6643,6 +6643,8 @@ static void test_v10_unified_integration_seams(const std::string & self_exe, boo
                                    (cpu_only ? " --cpu-only -t 4" : "");
         AMP_CHECK(run_shell(b2_cmd + " --keep-work -o \"" + b2_out.string() + "\" > \"" + b2_log.string() + "\" 2>&1") == 0,
                   "Seam3: B2 encode with AIF35_V3 hot + AIT2_U2_512 cold + v3 .ampcal exits 0");
+        AMP_CHECK(read_all(b2_log).find("YAQA factors consumed by 0 tensor(s)") != std::string::npos,
+                  "ENCQUAL: an encode without YAQA factors reports 0 YAQA tensors (negative control for the applied counter)");
 
         // Verify perm[6] and perm[7] are HOT (bit 15 == 0), while perm[0] and perm[1] are COLD (bit 15 != 0)!
         {
@@ -7286,6 +7288,20 @@ static void test_encode_quality_path(const char * self_exe) {
                   !amp::amp_check_release_file((dir / "prov_ultra.gguf").string(), &why), "polish update to reverted drops release eligibility");
     }
 
+    {   // explicit --draft-encode on --polish-only can never yield a release-eligible file; truncated model is refused
+        std::string why;
+        const fs::path f = dir / "prov_polonly.gguf";
+        write_tiny_gguf(f, "qwen4exp", 2, { {"blk.0.w", {GGML_TYPE_F32, {8, 4}}} }, &full);
+        AMP_CHECK(amp::amp_check_release_file(f.string(), &why), "control: untouched full-quality file is release-eligible");
+        AMP_CHECK(amp::amp_provenance_update_polish(f.string(), amp::AMP_POLISH_STATE_APPLIED, true) == 1 && !amp::amp_check_release_file(f.string(), &why) &&
+                  why.find("draft") != std::string::npos, "--draft-encode --polish-only marks the file draft: not release-eligible");
+        const fs::path tr = dir / "prov_trunc.gguf";
+        write_tiny_gguf(tr, "qwen4exp", 2, { {"blk.0.w", {GGML_TYPE_F32, {8, 4}}} }, &full);
+        AMP_CHECK(amp::amp_check_release_file(tr.string(), &why), "control: untruncated file passes");
+        fs::resize_file(tr, fs::file_size(tr) - 64);
+        AMP_CHECK(!amp::amp_check_release_file(tr.string(), &why) && why.find("truncated") != std::string::npos, "release check refuses a truncated model");
+    }
+
     // 2. cross-precision .ampcal: Q8_0-calibrated cal accepted for the exact BF16 source, real mismatches rejected
     auto mk_meta = [](ggml_type ty, int64_t k, const std::string & arch, uint32_t nl) {
         amp::AmpCalMetadata m;
@@ -7314,6 +7330,16 @@ static void test_encode_quality_path(const char * self_exe) {
         m.topology.tensors[1].name = "blk.9.attn_q.weight";
         AMP_CHECK(!amp::amp_cal_accepts_cross_precision(m, bf.string(), "", &note, &err) && err.find("not in the model") != std::string::npos,
                   "missing tensor rejected");
+    }
+    {   // invalid serialized types must be rejected before any ggml table lookup
+        const fs::path f16b = dir / "f16b.gguf";
+        write_tiny_gguf(f16b, "qwen4exp", 2, { {"blk.0.attn_q.weight", {GGML_TYPE_F16, {64, 64}}}, {"blk.1.attn_q.weight", {GGML_TYPE_F16, {64, 64}}} }, nullptr);
+        for (int32_t bad : { 999, -1, (int32_t) GGML_TYPE_COUNT, (int32_t) GGML_TYPE_I32 }) {
+            amp::AmpCalMetadata m = mk_meta(GGML_TYPE_Q8_0, 64, "qwen4exp", 2);
+            m.topology.tensors[0].ggml_type = bad;
+            AMP_CHECK(!amp::amp_cal_accepts_cross_precision(m, f16b.string(), "", &note, &err) && err.find("invalid or non-weight") != std::string::npos,
+                      ("cal tensor type " + std::to_string(bad) + " rejected without crashing").c_str());
+        }
     }
     AMP_CHECK(!amp::amp_cal_accepts_cross_precision(mk_meta(GGML_TYPE_BF16, 64, "qwen4exp", 2), bf.string(), "", &note, &err),
               "identical types but different fingerprint (other contents) rejected");
@@ -7381,6 +7407,7 @@ int main(int argc, char ** argv) {
 
     printf("=== test-amp-quant (mode=%s) ===\n", cpu_only ? "cpu-only" : "cpu+cuda");
     if (const char * only = std::getenv("AMP_TEST_ONLY")) { // run one named group (fast loop for lane work)
+        if (std::string(only) == "seams") { test_v10_unified_integration_seams(argv[0], cpu_only); return g_failures != 0 ? 1 : 0; }
         if (std::string(only) == "encqual") {
             test_encode_quality_path(argv[0]);
             if (g_failures != 0) { fprintf(stderr, "=== ENCQUAL FAILED (%d failures) ===\n", g_failures); return 1; }

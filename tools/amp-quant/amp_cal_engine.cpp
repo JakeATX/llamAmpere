@@ -1611,6 +1611,11 @@ bool amp_cal_accepts_cross_precision(
             if (!exact(it->second.type)) {
                 return fail("tensor '" + tr.name + "' type differs and the model tensor is not exact (BF16/F16/F32); only a lossless-source model may differ in precision");
             }
+            // the serialized type is untrusted: only a real float or quantized type may be a calibration source
+            if (tr.ggml_type < 0 || tr.ggml_type >= (int32_t) GGML_TYPE_COUNT ||
+                !(exact((ggml_type) tr.ggml_type) || ggml_is_quantized((ggml_type) tr.ggml_type))) {
+                return fail("cal tensor '" + tr.name + "' has an invalid or non-weight type id " + std::to_string((long long) tr.ggml_type));
+            }
             if (rank((ggml_type) tr.ggml_type) >= rank(it->second.type)) {
                 return fail("tensor '" + tr.name + "' cal type is not lower precision than the model tensor (" +
                             ggml_type_name((ggml_type) tr.ggml_type) + " vs " + ggml_type_name(it->second.type) + ")");
