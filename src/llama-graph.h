@@ -2046,6 +2046,16 @@ struct llm_graph_context {
     mutable llama_expmix_bank moe_split;
     // [B2] static 2-bucket fixed-stride hot/cold expert split (llama-moe-bucket.h); consumed by build_moe_ffn
     mutable llama_moe_bucket_split moe_bucket;
+    // [M5-WIRE-MOE] one-shot request of the next build_moe_ffn call (set by the NemoChonk latent MoE, consumed by the call):
+    // build the routed experts + weighting + latent RMS norm with the fused M5_MOE nodes (llama-m5-moe.h) when every
+    // condition holds. `done` is set when the fused nodes applied the norm (the caller then skips its own).
+    struct m5_moe_req {
+        ggml_tensor * norm_w = nullptr;
+        float         eps    = 0.0f;
+        float         limit  = 0.0f;
+        bool          done   = false;
+    };
+    mutable m5_moe_req m5_moe;
     mutable bool          moe_defer_reduce     = false;
     mutable bool          moe_last_ep2         = false; // true if the last deferred-reduce build_moe_ffn ran under EP2
     mutable bool          moe_b1_bypass        = false; // [B1] hot bank call inside the routing phase: compute it now

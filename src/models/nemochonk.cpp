@@ -1,6 +1,8 @@
 #include "models.h"
 #include "llama-memory-hybrid-idx.h"
 #include "llama-memory-recurrent.h"
+#include "llama-m5-moe.h"
+#include "m5-res-graph.h"
 
 // Mistral 5 NemoChonk. Ported by hand from the upstream NemoChonk pull requests (MIT; Xuan Son Nguyen, Theophile Lafargue)
 // and adapted to this tree: the sparse attention path follows qwen4exp's store / SJ-KVaRN / attention sequence, the MoE
@@ -293,6 +295,14 @@ ggml_tensor * llm_build_nemochonk_base::build_latent_moe(ggml_tensor * x, ggml_t
         moe_bucket.map[1]  = l.ffn_exps_bucket_cold_map;
     }
 
+    // [M5-WIRE-MOE] ask build_moe_ffn for the fused routed experts + weighting + latent norm (LLAMA_M5_MOE_FUSED=1); it answers
+    // through m5_moe.done and leaves everything else (cache, host experts, banks, prefill batches) to the plain chain
+    if (llama_m5_moe_fused_enabled()) {
+        m5_moe.norm_w = l.ffn_routed_norm;
+        m5_moe.eps    = hparams.f_norm_rms_eps;
+        m5_moe.limit  = hparams.relu_clamp;
+        m5_moe.done   = false;
+    }
     latent = build_moe_ffn(latent,
             l.ffn_gate_inp,
             l.ffn_up_exps,
@@ -304,7 +314,11 @@ ggml_tensor * llm_build_nemochonk_base::build_latent_moe(ggml_tensor * x, ggml_t
             hparams.expert_weights_scale,
             (llama_expert_gating_func_type) hparams.expert_gating_func,
             il, logits);
-    latent = build_norm(latent, l.ffn_routed_norm, nullptr, LLM_NORM_RMS, il);
+    const bool m5_moe_done = m5_moe.done;
+    m5_moe = {};
+    if (!m5_moe_done) {
+        latent = build_norm(latent, l.ffn_routed_norm, nullptr, LLM_NORM_RMS, il);
+    }
 
     auto * shared = build_ffn(x,
             l.ffn_up_shexp,   nullptr, nullptr,
@@ -563,6 +577,95 @@ llama_model_nemochonk::graph::graph(const llm_graph_params & params) :
         streams = ggml_add(ctx0, build_lora_mm(mix, streams), build_lora_mm(w, u));
     };
 
+    // [M5-WIRE-MOE] fused residual (LLAMA_M5_RES_FUSED=1, lane M5-RES): every write and the read(s) that follow it are one
+    // GGML_OP_M5_RES node (73 launches per token instead of about 520). Used only when every stream tensor of every layer is
+    // F32 of the documented shape, no LoRA is attached and the embedding is F32; else the plain loop below runs unchanged.
+    bool m5_res_ok = llama_m5_res_fused_enabled() && n_stream == 3 && x->type == GGML_TYPE_F32 && ggml_is_contiguous(x) &&
+        (loras == nullptr || loras->empty()) && n_layer > 0 &&
+        model.hc_head_read != nullptr && model.output_norm != nullptr;
+    if (m5_res_ok) {
+        llama_m5_read hd = { model.hc_head_read, model.output_norm };
+        m5_res_ok = llama_m5_res_tensors_ok(nullptr, nullptr, hd, n_embd);
+        for (int il = 0; m5_res_ok && il < n_layer; ++il) {
+            const auto & l = model.layers[il];
+            llama_m5_read a = { l.hc_attn_read, l.attn_norm };
+            m5_res_ok = llama_m5_res_tensors_ok(l.hc_attn_mix, l.hc_attn_write, a, n_embd);
+            if (m5_res_ok && l.hc_moe_read) {
+                llama_m5_read sc = { l.hc_moe_read, l.ffn_pre_exp_norm };
+                m5_res_ok = llama_m5_res_tensors_ok(nullptr, nullptr, sc, n_embd);
+            }
+            if (m5_res_ok && l.ffn_norm) {
+                llama_m5_read f = { l.hc_ffn_read, l.ffn_norm };
+                m5_res_ok = llama_m5_res_tensors_ok(l.hc_ffn_mix, l.hc_ffn_write, f, n_embd);
+            }
+        }
+        static std::atomic<int> logged{-1};
+        if (llama_log_once(logged)) {
+            LLAMA_LOG_INFO("%s: [M5-RES] LLAMA_M5_RES_FUSED=1: %s\n", __func__,
+                    m5_res_ok ? "graph uses the fused residual nodes (the ENGAGED line follows from the CUDA op)" :
+                                "a stream tensor or the embedding is not F32 of the expected shape (or a LoRA is attached): plain graph");
+        }
+    }
+    if (m5_res_ok) {
+        llama_m5_res_fused res_s(ctx0, x, hparams.f_norm_rms_eps);
+        auto attn_read = [&](int il) { return llama_m5_read{ model.layers[il].hc_attn_read, model.layers[il].attn_norm }; };
+        auto sc_read   = [&](int il) { return llama_m5_read{ model.layers[il].hc_moe_read,  model.layers[il].ffn_pre_exp_norm }; };
+        ggml_tensor * xa = nullptr;
+        ggml_tensor * xs = nullptr;
+        {
+            const llama_m5_read a = attn_read(0);
+            const llama_m5_read b = sc_read(0);
+            res_s.read(a, model.layers[0].hc_moe_read ? &b : nullptr, &xa, &xs);
+        }
+        for (int il = 0; il < n_layer; ++il) {
+            const auto & l = model.layers[il];
+            auto * cur      = xa;
+            auto * shortcut = xs;
+            cb(cur, "attn_norm", il);
+            ggml_build_forward_expand(gf, cur);
+            if (hparams.is_recr(il)) {
+                cur = build_gdp(inp->get_recr(), cur, il);
+            } else {
+                auto * q = ggml_reshape_3d(ctx0, build_lora_mm(l.wq, cur), n_embd_head_k, n_head, n_tokens);
+                auto * k = ggml_reshape_3d(ctx0, build_lora_mm(l.wk, cur), n_embd_head_k, hparams.n_head_kv(il), n_tokens);
+                auto * v = ggml_reshape_3d(ctx0, build_lora_mm(l.wv, cur), n_embd_head_v, hparams.n_head_kv(il), n_tokens);
+                cur = build_dsa(inp->get_attn(), mctx_hyb, inp_idx, cur, q, k, v, il);
+            }
+            // the read(s) that follow a write: the FFN read after the attention write, else the next block's reads (or the head)
+            auto next_reads = [&](ggml_tensor * u, ggml_tensor * mix, ggml_tensor * wsc, bool ffn_follows, ggml_tensor ** r0, ggml_tensor ** r1) {
+                if (ffn_follows) {
+                    res_s.write_read(mix, wsc, u, { l.hc_ffn_read, l.ffn_norm }, nullptr, r0, nullptr);
+                    *r1 = nullptr;
+                } else if (il + 1 < n_layer) {
+                    const llama_m5_read a = attn_read(il + 1);
+                    const llama_m5_read b = sc_read(il + 1);
+                    res_s.write_read(mix, wsc, u, a, model.layers[il + 1].hc_moe_read ? &b : nullptr, r0, r1);
+                } else {
+                    res_s.write_read(mix, wsc, u, { model.hc_head_read, model.output_norm }, nullptr, r0, nullptr);
+                    *r1 = nullptr;
+                }
+            };
+            ggml_tensor * rf = nullptr;
+            ggml_tensor * unused = nullptr;
+            next_reads(cur, l.hc_attn_mix, l.hc_attn_write, l.ffn_norm != nullptr, l.ffn_norm ? &rf : &xa, l.ffn_norm ? &unused : &xs);
+            if (l.ffn_norm) {
+                cur = rf;
+                if (shortcut) {
+                    cur = build_latent_moe(cur, shortcut, il);
+                } else {
+                    cur = build_ffn(cur,
+                            l.ffn_up,   nullptr, nullptr,
+                            nullptr,    nullptr, nullptr,
+                            l.ffn_down, nullptr, nullptr,
+                            nullptr,
+                            LLM_FFN_RELU_SQR, LLM_FFN_PAR, il);
+                }
+                next_reads(cur, l.hc_ffn_mix, l.hc_ffn_write, false, &xa, &xs);
+            }
+            cb(res_s.streams, "l_out", il);
+        }
+        x = xa; // the last write read {hc_head_read, output_norm}: the head input
+    } else {
     for (int il = 0; il < n_layer; ++il) {
         const auto & l = model.layers[il];
         auto * cur      = read(l.hc_attn_read, l.attn_norm, il);
@@ -596,6 +699,7 @@ llama_model_nemochonk::graph::graph(const llm_graph_params & params) :
         cb(streams, "l_out", il);
     }
     x = read(model.hc_head_read, model.output_norm, -1);
+    }
 
     // the MTP head reads the normed output of every token
     if (crop_before_nextn(ids)) {

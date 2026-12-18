@@ -22,6 +22,7 @@
 #include "llama-ink-stream.h"
 #include "llama-peer-experts.h"
 #include "llama-pass-scale.h"
+#include "llama-m5-moe.h"
 #include "llama-batch.h"
 #include "llama-cparams.h"
 #include "llama-sampler.h"
@@ -4272,6 +4273,57 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
     // the merged gate_up projection only
     if (pass_scale_gate_up && !gate_up_exps) {
         GGML_ABORT("%s: a gate_up pass scale needs merged gate_up experts (layer %d)", __func__, il);
+    }
+    // [M5-WIRE-MOE] fused Nano routed experts (LLAMA_M5_MOE_FUSED=1, lane M5-MOE): up + clamped squared ReLU + down for every
+    // route, weighting, sum and the latent RMS norm in the M5_MOE nodes. Only for device-resident experts of a plain or B2
+    // hot/cold layer; anything else (cache, host experts, banks, LoRA, other batches) keeps the plain chain below.
+    if (m5_moe.norm_w != nullptr) {
+        const m5_moe_req req = m5_moe;
+        m5_moe = {};
+        const auto dev = [](const ggml_tensor * w) {
+            return w != nullptr && w->buffer != nullptr && !ggml_backend_buffer_is_host(w->buffer);
+        };
+        const bool plain_ok = !moe_bucket.on() ? (dev(up_exps) && dev(down_exps)) :
+            (dev(moe_bucket.up[0]) && dev(moe_bucket.down[0]) && dev(moe_bucket.up[1]) && dev(moe_bucket.down[1]) &&
+             !moe_bucket.gate[0] && !moe_bucket.gate[1] && !moe_bucket.gate_up[0] && !moe_bucket.gate_up[1] &&
+             !moe_bucket.up_s[0] && !moe_bucket.up_s[1] && !moe_bucket.down_s[0] && !moe_bucket.down_s[1] && !moe_bucket.gate_s[0] && !moe_bucket.gate_s[1]);
+        const bool ok = llama_m5_moe_fused_enabled() && plain_ok && !gate_exps && !gate_up_exps && !weight_before_ffn &&
+            !moe_defer_reduce && !skip_router && moe_hot.hot_map == nullptr && !moe_split.on() &&
+            moe_onechain_bank == nullptr && moe_route_skip == nullptr && res->get_b1_ffn_phase() == 0 &&
+            (loras == nullptr || loras->empty()) && (!hadamard_rotations || hadamard_rotations->empty()) &&
+            !up_exps_s && !down_exps_s && !up_exps_b && !down_exps_b && !pass_scale_gate_up && !pass_scale_down &&
+            type_op == LLM_FFN_RELU_SQR && cur->type == GGML_TYPE_F32 && weights != nullptr &&
+            weights->type == GGML_TYPE_F32 && ggml_is_contiguous(weights) &&
+            selected_experts->type == GGML_TYPE_I32 && post_exp_norm == nullptr;
+        ggml_tensor * out = nullptr;
+        if (ok) {
+            if (moe_bucket.on()) {
+                out = llama_m5_moe_build_split(ctx0, cur, moe_bucket, selected_experts, n_expert, weights,
+                        req.norm_w, req.eps, req.limit);
+            } else {
+                llama_m5_moe_group g;
+                g.ids    = selected_experts;
+                g.up     = up_exps;
+                g.down   = down_exps;
+                g.masked = false; // one group, router ids, no cache: no id is negative
+                out = llama_m5_moe_build(ctx0, cur, &g, 1, weights, req.norm_w, req.eps, req.limit);
+            }
+        }
+        static std::atomic<int> logged{-1};
+        if (out != nullptr) {
+            moe_bucket = {};
+            m5_moe.done = true;
+            cb(out, "ffn_moe_out", il);
+            if (llama_log_once(logged)) {
+                LLAMA_LOG_INFO("%s: [M5-MOE] graph wired the fused expert nodes (first: layer %d, tokens %lld); the ENGAGED line follows from the CUDA op\n",
+                        __func__, il, (long long) n_tokens);
+            }
+            return out;
+        }
+        static std::atomic<int> warned{-1};
+        if (llama_m5_moe_fused_enabled() && llama_log_once(warned)) {
+            LLAMA_LOG_INFO("%s: [M5-MOE] fused path not used for layer %d (host experts, cache, bank or unsupported shape): plain graph\n", __func__, il);
+        }
     }
     // [B2] Static 2-bucket fixed-stride hot/cold expert split (llama-moe-bucket.h):
     // Remap selected_experts -> hot_ids / cold_ids (other bucket or masked -1 gets -1, skipped with exact 0 output),
