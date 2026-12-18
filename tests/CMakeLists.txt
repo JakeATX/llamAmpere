@@ -828,7 +828,7 @@ if (NOT GGML_BACKEND_DL AND GGML_CPU) # the tests call ggml_graph_compute_with_c
     target_include_directories(test-m5-moe PRIVATE ${PROJECT_SOURCE_DIR}/src)
     # the OFF side in its own process: LLAMA_M5_MOE_FUSED unset must build no M5_MOE node at all
     add_test(NAME test-m5-moe-off COMMAND $<TARGET_FILE:test-m5-moe> --off)
-    if (NOT WIN32 AND NOT MSVC)
+    if (NOT WIN32 AND NOT MSVC AND NOT APPLE) # needs pthread_barrier_t (POSIX, absent on macOS)
         llama_build_and_test(test-m5-moe-host-emu.cpp LINK Threads::Threads) # [M5-MOE] the kernel body on host threads, no GPU
         target_include_directories(test-m5-moe-host-emu PRIVATE ${PROJECT_SOURCE_DIR}/ggml/src/ggml-cuda)
     endif()

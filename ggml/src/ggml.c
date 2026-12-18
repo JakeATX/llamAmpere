@@ -9038,6 +9038,90 @@ int32_t ggml_m5_moe_mode(const struct ggml_tensor * t) {
     return ggml_get_op_params_i32(t, 0);
 }
 
+// the one validator of GGML_OP_M5_MOE nodes, see ggml.h; never reads a source it has not checked for NULL
+static bool ggml_m5_moe_pos(const struct ggml_tensor * t) {
+    return t->ne[0] > 0 && t->ne[1] > 0 && t->ne[2] > 0 && t->ne[3] > 0;
+}
+
+static bool ggml_m5_moe_valid_group(const struct ggml_tensor * x, const struct ggml_tensor * const * g) {
+    const struct ggml_tensor * ids = g[0], * map = g[1], * up = g[2], * dn = g[3], * rs = g[4];
+    if (!ids || !up || !dn || !ggml_m5_moe_pos(ids) || !ggml_m5_moe_pos(up) || !ggml_m5_moe_pos(dn)) {
+        return false;
+    }
+    if (ids->type != GGML_TYPE_I32 || ids->ne[2] != 1 || ids->ne[3] != 1 || ids->nb[0] != sizeof(int32_t) ||
+            ids->nb[1] < (size_t) ids->ne[0] * sizeof(int32_t) || ids->ne[1] != x->ne[1]) {
+        return false;
+    }
+    if (up->ne[3] != 1 || dn->ne[3] != 1 || up->ne[0] != x->ne[0] || dn->ne[1] != x->ne[0] || up->ne[1] != dn->ne[0] || up->ne[2] != dn->ne[2]) {
+        return false;
+    }
+    for (int i = 0; i < 2; ++i) {   // rows dense in the type, experts at least one matrix apart (extents of every read)
+        const struct ggml_tensor * w = i == 0 ? up : dn;
+        if (w->nb[0] != ggml_type_size(w->type) || w->ne[0] % ggml_blck_size(w->type) != 0 ||
+                w->nb[1] != ggml_row_size(w->type, w->ne[0]) || w->nb[2] < w->nb[1] * (size_t) w->ne[1]) {
+            return false;
+        }
+    }
+    if (map && (map->type != GGML_TYPE_F32 || !ggml_is_contiguous(map) || !ggml_m5_moe_pos(map) || map->ne[0] < 2 || map->ne[1] != 1 || map->ne[2] != 1 || map->ne[3] != 1)) {
+        return false;
+    }
+    if (rs && (rs->type != GGML_TYPE_F32 || !ggml_is_contiguous(rs) || rs->ne[0] != ids->ne[0] || rs->ne[1] != ids->ne[1] || rs->ne[2] != 2 || rs->ne[3] != 1)) {
+        return false;
+    }
+    return true;
+}
+
+bool ggml_m5_moe_valid(const struct ggml_tensor * t) {
+    if (!t || t->op != GGML_OP_M5_MOE || t->type != GGML_TYPE_F32 || !ggml_m5_moe_pos(t)) {
+        return false;
+    }
+    const int32_t mode = ggml_get_op_params_i32(t, 0);
+    const float f1 = ggml_get_op_params_f32(t, 1), f2 = ggml_get_op_params_f32(t, 2);
+    switch (mode) {
+        case GGML_M5_MOE_ACT: {
+            const struct ggml_tensor * a = t->src[0];
+            return a && a->type == GGML_TYPE_F32 && ggml_is_contiguous(a) && ggml_are_same_shape(a, t) && ggml_is_contiguous(t) &&
+                   f1 > 0.0f && f1 < INFINITY;
+        }
+        case GGML_M5_MOE_REDUCE: {
+            const struct ggml_tensor * y0 = t->src[0], * wts = t->src[1], * nw = t->src[2], * y1 = t->src[3];
+            if (!y0 || !wts || y0->type != GGML_TYPE_F32 || wts->type != GGML_TYPE_F32 || !ggml_m5_moe_pos(y0) || y0->ne[3] != 1 ||
+                    !ggml_is_contiguous(y0) || !ggml_is_contiguous(wts) || ggml_nelements(wts) != y0->ne[1] * y0->ne[2]) {
+                return false;
+            }
+            if (y1 && (y1->type != GGML_TYPE_F32 || !ggml_are_same_shape(y0, y1) || !ggml_is_contiguous(y1))) {
+                return false;
+            }
+            if (nw && (nw->type != GGML_TYPE_F32 || !ggml_is_contiguous(nw) || ggml_nelements(nw) != y0->ne[0] || !(f2 >= 0.0f && f2 < INFINITY))) {
+                return false;
+            }
+            return t->ne[0] == y0->ne[0] && t->ne[1] == y0->ne[2] && t->ne[2] == 1 && t->ne[3] == 1 && ggml_is_contiguous(t);
+        }
+        case GGML_M5_MOE_EXPERTS: {
+            const struct ggml_tensor * x = t->src[0];
+            if (!x || x->type != GGML_TYPE_F32 || !ggml_m5_moe_pos(x) || !ggml_is_contiguous(x) || x->ne[2] != 1 || x->ne[3] != 1 ||
+                    !(f1 > 0.0f && f1 < INFINITY) || !ggml_is_contiguous(t)) {
+                return false;
+            }
+            if (!ggml_m5_moe_valid_group(x, (const struct ggml_tensor * const *) &t->src[1])) {
+                return false;
+            }
+            const bool two = t->src[6] != NULL;
+            if (two) {
+                if (!ggml_m5_moe_valid_group(x, (const struct ggml_tensor * const *) &t->src[6]) ||
+                        t->src[6]->ne[0] != t->src[1]->ne[0] || t->src[8]->ne[1] != t->src[3]->ne[1]) {
+                    return false;
+                }
+            } else if (t->src[7] || t->src[8] || t->src[9] || t->src[10]) {
+                return false;
+            }
+            return t->ne[0] == x->ne[0] && t->ne[1] == t->src[1]->ne[0] && t->ne[2] == x->ne[1] && t->ne[3] == 1;
+        }
+        default:
+            return false;
+    }
+}
+
 static void ggml_m5_moe_check_group(const struct ggml_tensor * x, const struct ggml_m5_moe_group * g) {
     GGML_ASSERT(g && g->ids && g->up && g->down);
     GGML_ASSERT(g->ids->type == GGML_TYPE_I32 && g->ids->ne[2] == 1 && g->ids->ne[3] == 1 && g->ids->nb[0] == sizeof(int32_t));
@@ -9086,6 +9170,7 @@ struct ggml_tensor * ggml_m5_moe_experts(
             result->src[5 + 5*i] = gs[i]->rs;
         }
     }
+    GGML_ASSERT(ggml_m5_moe_valid(result));
     return result;
 }
 
@@ -9101,6 +9186,7 @@ struct ggml_tensor * ggml_m5_moe_act(
 
     result->op     = GGML_OP_M5_MOE;
     result->src[0] = a;
+    GGML_ASSERT(ggml_m5_moe_valid(result));
     return result;
 }
 
@@ -9133,6 +9219,7 @@ struct ggml_tensor * ggml_m5_moe_reduce(
     result->src[1] = wts;
     result->src[2] = norm_w;
     result->src[3] = y1;
+    GGML_ASSERT(ggml_m5_moe_valid(result));
     return result;
 }
 

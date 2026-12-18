@@ -3490,6 +3490,10 @@ extern "C" {
 
     GGML_API int32_t ggml_m5_moe_mode(const struct ggml_tensor * t);
 
+    // The one per-mode validator (sources present, types, dims > 0, layout, extents, destination shape). The constructors assert it
+    // and every backend's supports_op calls it first: a graph that arrives without the constructors (RPC deserialisation) is checked too.
+    GGML_API bool ggml_m5_moe_valid(const struct ggml_tensor * t);
+
     // custom operators
 
     typedef void (*ggml_custom1_op_t)(struct ggml_tensor * dst , const struct ggml_tensor * a, int ith, int nth, void * userdata);

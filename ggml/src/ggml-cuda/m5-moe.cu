@@ -193,8 +193,8 @@ static bool m5_group_ok(const ggml_tensor * x, const ggml_tensor * const * s, co
 }
 
 bool ggml_cuda_m5_moe_supported(const ggml_tensor * op, int cc) {
-    if (!GGML_CUDA_CC_IS_NVIDIA(cc) || cc < GGML_CUDA_CC_AMPERE || op->type != GGML_TYPE_F32) {
-        return false;
+    if (!GGML_CUDA_CC_IS_NVIDIA(cc) || cc < GGML_CUDA_CC_AMPERE || !ggml_m5_moe_valid(op)) {
+        return false;            // shared validator first (sources, types, dims > 0, extents, dst shape; RPC graphs skip the constructors)
     }
     switch (ggml_m5_moe_mode(op)) {
         case GGML_M5_MOE_ACT:

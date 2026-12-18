@@ -50,10 +50,10 @@ static bool m5_mat_ok(const ggml_tensor * w) {
 static int64_t m5_max(int64_t a, int64_t b) { return a > b ? a : b; }
 
 bool ggml_cpu_m5_moe_supports(const ggml_tensor * dst) {
-    const int32_t mode = ggml_m5_moe_mode(dst);
-    if (dst->type != GGML_TYPE_F32) {
+    if (!ggml_m5_moe_valid(dst)) { // shared validator: also covers graphs that did not come through the constructors (RPC)
         return false;
     }
+    const int32_t mode = ggml_m5_moe_mode(dst);
     if (mode == GGML_M5_MOE_ACT) {
         return dst->src[0] != nullptr && dst->src[0]->type == GGML_TYPE_F32 && ggml_is_contiguous(dst->src[0]);
     }

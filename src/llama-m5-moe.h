@@ -98,7 +98,8 @@ static inline bool llama_m5_moe_group_fusable(const llama_m5_moe_group & g, int6
     }
     const int64_t K1 = g.up->ne[0];
     const int64_t F  = g.up->ne[1];
-    return type_ok(g.up->type) && type_ok(g.down->type) && llama_m5_moe_mat_ok(g.up) && llama_m5_moe_mat_ok(g.down) &&
+    return K1 > 0 && F > 0 && g.up->ne[2] > 0 && g.ids->ne[0] > 0 && g.ids->ne[1] > 0 && // zero-size: nothing to launch
+           type_ok(g.up->type) && type_ok(g.down->type) && llama_m5_moe_mat_ok(g.up) && llama_m5_moe_mat_ok(g.down) &&
            g.down->ne[0] == F && g.down->ne[1] == K1 && g.down->ne[2] == g.up->ne[2] &&
            K1 % 64 == 0 && K1 <= 1536 && F % 64 == 0 && F <= 4096;
 }
@@ -110,6 +111,15 @@ static inline ggml_tensor * llama_m5_moe_build(
         ggml_tensor * weights, ggml_tensor * norm_w, float eps, float limit) {
     if (!llama_m5_moe_fused_enabled() || n_groups < 1 || n_groups > 2) {
         return nullptr;
+    }
+    // nothing is dereferenced before it is known to exist: a missing piece means "not built", the caller keeps its plain path
+    if (x == nullptr || groups == nullptr || weights == nullptr) {
+        return nullptr;
+    }
+    for (int i = 0; i < n_groups; ++i) {
+        if (groups[i].ids == nullptr || groups[i].up == nullptr || groups[i].down == nullptr) {
+            return nullptr;
+        }
     }
     const int64_t K1 = x->ne[0];
     const int64_t T  = x->ne[1];

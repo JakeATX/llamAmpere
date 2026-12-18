@@ -9,9 +9,10 @@
 // activation rounding. y is pre-filled with NaN: any route the kernel fails to write fails the test.
 // What it cannot prove: CUDA memory-model behaviour (x86 TSO is stronger), warp scheduling, performance. The stock
 // vec_dot_mxfp4_q8_1 / vec_dot_nvfp4_q8_1 are re-implemented here from their source (tests/m5_moe_ref.py checks that mapping).
-#if defined(_MSC_VER) || defined(_WIN32)
+#if defined(_MSC_VER) || defined(_WIN32) || defined(__APPLE__) || !defined(__FLT16_MAX__)
+// needs pthread barriers (absent on macOS / Windows) and a compiler with _Float16
 #include <cstdio>
-int main() { std::puts("test-m5-moe-host-emu: skipped (POSIX threads required)"); return 0; }
+int main() { std::puts("test-m5-moe-host-emu: skipped (POSIX barriers and _Float16 required)"); return 0; }
 #else
 #include <algorithm>
 #include <cmath>

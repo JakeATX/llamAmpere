@@ -51,7 +51,7 @@ struct m5_params {
 struct m5_smem {
     int item, status, code, n, cur;
     int list[M5_FC];
-    unsigned char raw[M5_SMEM_BYTES] __attribute__((aligned(16)));
+    alignas(16) unsigned char raw[M5_SMEM_BYTES];
 };
 
 // ------------------------------------------------------------------------------------------------ formats
