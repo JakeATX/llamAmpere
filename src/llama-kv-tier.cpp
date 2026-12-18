@@ -1302,9 +1302,15 @@ bool llama_kv_tier_runtime::evaluate(
             if (!e.host_veto_warned) {
                 e.host_veto_warned = true;
                 LLAMA_LOG_WARN("%s: [KV-TIER] %s\n", __func__, dec.why.c_str());
-                LLAMA_LOG_WARN("%s: [KV-TIER] if host RAM stays this low, Stage 1 can only grow to the VRAM cap, so context may stop "
-                        "growing there (not at --ctx-size); the cutover is retried when RAM recovers. Options: free host RAM, lower "
-                        "LLAMA_KV_TIER_HOST_FLOOR_MIB, or start with --kv-tier off while host RAM is free\n", __func__);
+                if (llama_kv_tier_host_mem_available() < 0) {
+                    LLAMA_LOG_WARN("%s: [KV-TIER] host RAM availability cannot be read, so the cold-tier cutover is refused and Stage 1 can only "
+                            "grow to the VRAM cap (not --ctx-size). Freeing RAM or lowering LLAMA_KV_TIER_HOST_FLOOR_MIB does not help while "
+                            "the probe is unavailable: restore the memory probe (/proc/meminfo on Linux) or start with --kv-tier off\n", __func__);
+                } else {
+                    LLAMA_LOG_WARN("%s: [KV-TIER] if host RAM stays this low, Stage 1 can only grow to the VRAM cap, so context may stop "
+                            "growing there (not at --ctx-size); the cutover is retried when RAM recovers. Options: free host RAM, lower "
+                            "LLAMA_KV_TIER_HOST_FLOOR_MIB, or start with --kv-tier off while host RAM is free\n", __func__);
+                }
             }
             // R2-H1 + GH #233: Allow Stage 1 growth within the hard VRAM cap headroom
             // (relaxing an auto/default soft ceiling, while preserving explicit --kv-gpu-tokens caps)!

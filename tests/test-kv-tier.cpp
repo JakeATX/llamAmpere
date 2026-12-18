@@ -3618,7 +3618,8 @@ static void test_gh237_eager_floor() {
         CHECK(drifted.host_ram_vetoed);
         in.host_avail_bytes = 8842 * MiB;
         auto clean = llama_kv_tier_step(in);
-        CHECK(clean.action != LLAMA_KV_TIER_ACT_HOST_RAM_VETO);
+        CHECK(clean.action == LLAMA_KV_TIER_ACT_BEGIN_CUTOVER);
+        CHECK(clean.planned_pinned_bytes == in.exact_pinned_host_bytes);
     }
 
     printf("    PASS: test_gh237_eager_floor\n");
