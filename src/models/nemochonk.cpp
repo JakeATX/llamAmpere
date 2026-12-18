@@ -1,6 +1,7 @@
 #include "models.h"
 #include "llama-memory-hybrid-idx.h"
 #include "llama-memory-recurrent.h"
+#include "llama-moe-cache.h"
 
 // Mistral 5 NemoChonk. Ported by hand from the upstream NemoChonk pull requests (MIT; Xuan Son Nguyen, Theophile Lafargue)
 // and adapted to this tree: the sparse attention path follows qwen4exp's store / SJ-KVaRN / attention sequence, the MoE
@@ -276,11 +277,19 @@ llm_graph_input_nc_idx * llm_build_nemochonk_base::build_inp_nc_idx(const llama_
 
 // shortcut latent MoE. The router and the latent projection read `routed`; the shared expert reads x. The routed experts run
 // in the 768-wide latent space; their weighted sum is normed in that space and projected back up before it joins the shared one.
+// fork (NANOPF): the router logits of the layer being built when the layer loop already built them for the router-first prefetch
+// (consumed and cleared by build_latent_moe, so a graph never reuses another graph's tensor). Graphs are built on one thread.
+static thread_local ggml_tensor * nanopf_logits = nullptr;
+
 ggml_tensor * llm_build_nemochonk_base::build_latent_moe(ggml_tensor * x, ggml_tensor * routed, int il) {
     const auto & l = model.layers[il];
 
-    auto * logits = build_lora_mm(l.ffn_gate_inp, routed);
-    cb(logits, "ffn_moe_logits", il);
+    ggml_tensor * logits = nanopf_logits;
+    nanopf_logits = nullptr;
+    if (logits == nullptr) {
+        logits = build_lora_mm(l.ffn_gate_inp, routed);
+        cb(logits, "ffn_moe_logits", il);
+    }
     auto * latent = build_lora_mm(l.ffn_latent_down, routed);
 
     // [B2] hot/cold expert groups of the layer: the hot group is a fixed-stride bucket beside the cold one
@@ -570,6 +579,23 @@ llama_model_nemochonk::graph::graph(const llm_graph_params & params) :
         auto * shortcut = l.hc_moe_read ? read(l.hc_moe_read, l.ffn_pre_exp_norm, il) : nullptr;
         cb(cur, "attn_norm", il);
         ggml_build_forward_expand(gf, cur);
+        // fork (NANOPF): router-first expert prefetch. The router reads the shortcut, which is the residual stream as the
+        // previous layer left it, so its logits are exact before this layer's attention starts. The prefetch node picks the
+        // experts of this layer that are not in the VRAM cache and queues their upload on the cache's copy stream, which then
+        // runs while the attention and the shared expert compute; the lookup of the layer finds them already resident.
+        // Needs LLAMA_MOE_ONEGRAPH=1 and --moe-prefetch 1 (both off by default); a no-op for prompts (> 8 rows).
+        ggml_tensor * logits_early = nullptr;
+        if (shortcut && l.ffn_gate_inp && moe_cache != nullptr && cparams.moe_prefetch != 0 && !cparams.cb_eval &&
+                n_tokens > 0 && n_tokens <= 8 && cparams.ctx_type == LLAMA_CONTEXT_TYPE_DEFAULT &&
+                moe_cache->og_prefetch_active()) {
+            logits_early = build_lora_mm(l.ffn_gate_inp, shortcut);
+            cb(logits_early, "ffn_moe_logits", il);
+            if (ggml_tensor * pf_node = moe_cache->og_prefetch(ctx0, logits_early, il)) {
+                ggml_backend_sched_set_tensor_backend(sched, pf_node, moe_cache->backend(il));
+                cb(pf_node, "ffn_moe_nanopf", il);
+                ggml_build_forward_expand(gf, pf_node);
+            }
+        }
         if (hparams.is_recr(il)) {
             cur = build_gdp(inp->get_recr(), cur, il);
         } else {
@@ -582,6 +608,7 @@ llama_model_nemochonk::graph::graph(const llm_graph_params & params) :
         if (l.ffn_norm) {
             cur = read(l.hc_ffn_read, l.ffn_norm, il);
             if (shortcut) {
+                nanopf_logits = logits_early;
                 cur = build_latent_moe(cur, shortcut, il);
             } else {
                 cur = build_ffn(cur,
