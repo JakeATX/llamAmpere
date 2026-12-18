@@ -2727,6 +2727,7 @@ int main(int argc, char ** argv) {
         amp::AmpM5ExpertShape bs;
         std::set<int32_t> blayers;
         for (const auto & info : alloc_inputs) {
+            if (m5_mtp_native.count(info.name)) continue;   // [ENC-INT] --mtp-experts-native: the MTP block is not planned; its native bytes stay fixed (counted below as non-expert fixed)
             if (info.layer_idx >= 0 && info.ne[2] >= 2 && info.name.find(".ffn_up_exps.weight") != std::string::npos) {
                 if (blayers.empty()) { bs.latent = info.ne[0]; bs.ff = info.ne[1]; bs.n_expert = info.ne[2]; }
                 blayers.insert(info.layer_idx);
@@ -2743,7 +2744,7 @@ int main(int argc, char ** argv) {
         auto b_apply = [&](int64_t n_hot) {
             for (auto & info : alloc_inputs) {
                 const int kind = m5_expert_kind(info.name);
-                if (info.layer_idx < 0 || info.ne[2] < 2 || kind <= 0) continue;
+                if (info.layer_idx < 0 || info.ne[2] < 2 || kind <= 0 || m5_mtp_native.count(info.name)) continue;   // MTP native experts stay fixed KEEP bytes
                 const ggml_type th = (kind == 1) ? bh.t_up : bh.t_down, tc = (kind == 1) ? bc.t_up : bc.t_down;
                 uint64_t ext = (uint64_t) GGML_PAD(amp::amp_exact_tensor_nbytes(th, info.ne[0], info.ne[1], n_hot), b_align) +
                                (uint64_t) GGML_PAD(amp::amp_exact_tensor_nbytes(tc, info.ne[0], info.ne[1], b_E - n_hot), b_align);

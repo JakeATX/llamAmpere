@@ -23,6 +23,7 @@
 #include <filesystem>
 #include <fstream>
 #include <random>
+#include <sstream>
 #include <string>
 #include <vector>
 
@@ -260,6 +261,28 @@ static void test_cli(const std::string & self, const f::path & work) {
           "budget-only prints the expert bytes left after the protected non-expert tensors");
     CHECK(has(read_all(bud), "expert_bytes_max ") && has(read_all(bud), "hot_total_max "), "budget file written");
     CHECK(run_shell(qc + " --m5-budget-only --target-bytes 20000" + redirect(log("b2.log"))) != 0 && has(read_all(log("b2.log")), "INFEASIBLE"), "an infeasible target fails with the numbers");
+
+    // ---- --mtp-experts-native: the MTP block's native expert bytes are FIXED, the budget and the layer count cover the trunk only ----
+    {
+        const f::path mtp_model = work / "native_mtp.gguf", mtp_cal = work / "native_mtp.ampcal", bud_mtp = work / "budget_mtp.txt";
+        fx_make_native(mtp_model, 0, LAT, FF, NE, NL, 1);
+        CHECK(make_cal(mtp_cal, mtp_model, {}), "write the calibration of the MTP fixture (trunk layers only)");
+        const std::string qm = Q + " -m " + q(mtp_model) + " --cal " + q(mtp_cal) + " --agentic-protect --keep-structural-full --no-fold --quality fast --draft-encode --smoke-tokens 0 --cpu-only -t 2 --m5-budget-only --target-bytes 60000000";
+        const f::path bud_plain60 = work / "budget_plain60.txt";   // the plain (trunk-only) model at the SAME target
+        CHECK(run_shell(qc + " --m5-budget-only --target-bytes 60000000 --m5-budget-out " + q(bud_plain60) + redirect(log("mt00.log"))) == 0, "plain budget at the MTP test target");
+        CHECK(run_shell(qm + redirect(log("mt0.log"))) != 0 && has(read_all(log("mt0.log")), "NextN/MTP"), "an MTP block with routed experts is refused without --mtp-experts-native");
+        CHECK(run_shell(qm + " --mtp-experts-native --m5-budget-out " + q(bud_mtp) + redirect(log("mt1.log"))) == 0 && has(read_all(log("mt1.log")), "EXPERT BYTES LEFT"), "budget-only with --mtp-experts-native succeeds");
+        auto field = [&](const f::path & fp, const std::string & key) -> long long {
+            std::istringstream is(read_all(fp)); std::string k; long long v;
+            while (is >> k) { if (k == key && (is >> v)) return v; }
+            return -1;
+        };
+        // same target, same trunk: the MTP block (2 tensors of NE x LAT x FF MXFP4 = 17 bytes per 32 weights) must cost exactly its native bytes
+        const long long mtp_bytes = 2LL * (long long) (NE * LAT * FF / 32 * 17);
+        const long long left_plain = field(bud_plain60, "expert_bytes_max"), left_mtp = field(bud_mtp, "expert_bytes_max");
+        CHECK(left_plain > 0 && left_mtp > 0 && left_plain - left_mtp == mtp_bytes, "budget left drops by exactly the MTP block's native expert bytes");
+        CHECK(field(bud_mtp, "moe_layers") == NL && field(bud_plain60, "moe_layers") == NL, "the MTP block is not counted as a planned MoE layer");
+    }
 
     // ---- [ASTRA 1/2/3] output aliasing: nothing the encoder publishes may replace an input ----
     {

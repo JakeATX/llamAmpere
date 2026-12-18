@@ -12,12 +12,13 @@
 namespace fx_fs = std::filesystem;
 static uint32_t g_fx_rng = 4242u;
 static inline uint32_t fx_rnd() { g_fx_rng = g_fx_rng * 1664525u + 1013904223u; return g_fx_rng >> 8; }
-static inline void fx_make_native(const fx_fs::path & out, int salt, int64_t LAT, int64_t FF, int64_t NE, int64_t NL) {
+static inline void fx_make_native(const fx_fs::path & out, int salt, int64_t LAT, int64_t FF, int64_t NE, int64_t NL, int64_t n_mtp = 0) {   // n_mtp trailing NextN blocks (routed experts only), counted in block_count
     struct ggml_init_params ip = { 96u * 1024u * 1024u, nullptr, false };
     struct ggml_context * c = ggml_init(ip);
     struct gguf_context * g = gguf_init_empty();
     gguf_set_val_str(g, "general.architecture", "nemochonk");
-    gguf_set_val_u32(g, "nemochonk.block_count", (uint32_t) NL);
+    gguf_set_val_u32(g, "nemochonk.block_count", (uint32_t) (NL + n_mtp));
+    if (n_mtp > 0) gguf_set_val_u32(g, "nemochonk.nextn_predict_layers", (uint32_t) n_mtp);
     gguf_set_val_u32(g, "nemochonk.attention.head_count_kv", 1u);
     gguf_set_val_u32(g, "nemochonk.attention.key_length", 256u);
     gguf_set_val_u32(g, "nemochonk.expert_count", (uint32_t) NE);
@@ -31,7 +32,8 @@ static inline void fx_make_native(const fx_fs::path & out, int salt, int64_t LAT
     f32("token_embd.weight", LAT, 64);
     f32("output_norm.weight", LAT, 1);
     f32("output.weight", LAT, 64);
-    for (int64_t l = 0; l < NL; ++l) {
+    for (int64_t l = 0; l < NL + n_mtp; ++l) {
+        if (l >= NL) { /* MTP block: routed experts only */ } else
         f32(("blk." + std::to_string(l) + ".attn_norm.weight").c_str(), LAT, 1);
         for (int kind = 1; kind <= 2; ++kind) {
             const int64_t K = kind == 1 ? LAT : FF, M = kind == 1 ? FF : LAT;
