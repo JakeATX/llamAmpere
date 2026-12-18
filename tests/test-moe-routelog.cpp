@@ -281,6 +281,21 @@ static int update6_tests() {
         rc.suppress(false);
         (void) i1; (void) w_;
     }
+    // R11: llama-server refuses LLAMA_MOE_ROUTE_LOG outright (offline tool); unset / empty / "0" / "off" start normally
+    {
+        std::string msg;
+        set_env("LLAMA_MOE_ROUTE_LOG", "/tmp/should-not-matter.json");
+        CHECK(common_moe_routelog_refused_for_server(msg) && msg.find("llama-server refuses it") != std::string::npos && msg.find("Nothing was loaded or published") != std::string::npos,
+              "server + LLAMA_MOE_ROUTE_LOG=path -> refuse with a clear message");
+        for (const char * off : { "", "0", "off" }) {
+            set_env("LLAMA_MOE_ROUTE_LOG", off); msg.clear();
+            CHECK(!common_moe_routelog_refused_for_server(msg) && msg.empty(), "off values do not refuse the server");
+        }
+        std::ifstream sf(std::string(LLAMA_SRC_DIR) + "/tools/server/server.cpp"); std::stringstream ss2; ss2 << sf.rdbuf(); const std::string sv = ss2.str();
+        const size_t r = sv.find("common_moe_routelog_refused_for_server("), pp = sv.find("common_params_parse(argc, argv, params, LLAMA_EXAMPLE_SERVER)");
+        CHECK(r != std::string::npos && pp != std::string::npos && r < pp && sv.find("return 1;", r) < pp, "server main refuses before parsing / loading and returns non-zero");
+        set_env("LLAMA_MOE_ROUTE_LOG", "off");
+    }
     // finish() contract: success, empty, invalid-only, failed export, repeated finalization
     {
         llama_moe_routelog lg; lg.path = jp;

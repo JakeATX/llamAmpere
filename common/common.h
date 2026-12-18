@@ -1622,6 +1622,17 @@ struct common_llama_routelog_ops {
 };
 using common_routelog_suppress_scope = common_routelog_suppress_scope_t<llama_context *, common_llama_routelog_ops>;
 
+// LLAMA_MOE_ROUTE_LOG is an OFFLINE calibration tool fed by llama-perplexity / the CLI tools. llama-server refuses it: startup
+// diagnostics, probes and mixed live traffic would count as calibration traffic. Returns true (and fills `msg`) when the
+// environment asks for the log (set, non-empty, not "0" / "off") so the server must exit before loading anything.
+static inline bool common_moe_routelog_refused_for_server(std::string & msg) {
+    const char * p = getenv("LLAMA_MOE_ROUTE_LOG");
+    if (!p || !*p || std::string(p) == "0" || std::string(p) == "off") return false;
+    msg = std::string("LLAMA_MOE_ROUTE_LOG is set (") + p + "): the routed-expert traffic log is an offline calibration tool for llama-perplexity "
+          "and the CLI tools; llama-server refuses it (startup probes and live traffic would be counted). Unset LLAMA_MOE_ROUTE_LOG to start the server. Nothing was loaded or published.";
+    return true;
+}
+
 struct common_memory {
     llama_context * ctx_tgt = nullptr;
     llama_context * ctx_dft = nullptr;
