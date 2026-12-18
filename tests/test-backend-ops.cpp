@@ -15998,6 +15998,195 @@ static void init_mul_mat_id_tensors(ggml_context * ctx, int n_mats, bool skip = 
     init_mul_mat_id_ids(ctx, n_mats, skip);
 }
 
+// GGML_OP_M5_MOE (Mistral 5 Nano routed experts, M5-MOE): EXPERTS followed by REDUCE. Group 0 / group 1 are the hot / cold
+// bucket of a layer: the router row of every token is a random draw of n_used distinct experts from the union of both
+// buckets. maps = false: split into two bucket-local id tensors (-1 for the other bucket's routes); maps = true: one tensor of
+// logical ids and the two F32 bucket maps of llama-moe-bucket.h (id -> slot or -1, sentinel at the end), resolved in the op.
+// skip also clears the last route of every other token in both groups. The CUDA kernel quantises activations to Q8_1 twice (x
+// and the 4096-vector), the CPU reference is plain F32 on dequantised weights, so the tolerance is the Q8_1 noise, not a
+// rounding-order one.
+struct test_m5_moe : public test_case {
+    const ggml_type type_up0, type_dn0, type_up1, type_dn1; // type_up1 == GGML_TYPE_COUNT: one group only
+    const int n_e0, n_e1, n_used, n_tok;
+    const int64_t K1, F;
+    const bool skip, scaled, norm, maps;
+    const int amp; // amplitude of x: large values drive the pre-activation past the tanh clamp (limit 16)
+
+    std::string vars() override {
+        auto tn = [](ggml_type t) { return t == GGML_TYPE_COUNT ? std::string("none") : std::string(ggml_type_name(t)); }; // no group: not a type
+        return "type_up0=" + tn(type_up0) + ",type_dn0=" + tn(type_dn0) + ",type_up1=" + tn(type_up1) + ",type_dn1=" + tn(type_dn1) + "," +
+               VARS_TO_STR11(n_e0, n_e1, n_used, n_tok, K1, F, skip, scaled, norm, maps, amp);
+    }
+
+    double max_nmse_err() override { return 2e-3; }
+    bool handles_skipped_ids() override { return true; }
+
+    uint64_t op_flops(ggml_tensor * t) override {
+        GGML_UNUSED(t);
+        return 4 * K1 * F * n_used * n_tok;
+    }
+
+    test_m5_moe(ggml_type type_up0, ggml_type type_dn0, ggml_type type_up1, ggml_type type_dn1,
+            int n_e0, int n_e1, int n_used, int n_tok, int64_t K1 = 768, int64_t F = 4096,
+            bool skip = false, bool scaled = false, bool norm = true, int amp = 1, bool maps = false)
+        : type_up0(type_up0), type_dn0(type_dn0), type_up1(type_up1), type_dn1(type_dn1), n_e0(n_e0), n_e1(n_e1),
+            n_used(n_used), n_tok(n_tok), K1(K1), F(F), skip(skip), scaled(scaled), norm(norm), maps(maps), amp(amp) {
+        GGML_ASSERT(n_used <= n_e0 + n_e1);
+        GGML_ASSERT(!maps || type_up1 != GGML_TYPE_COUNT);
+    }
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        ggml_tensor * x = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, K1, n_tok);
+        ggml_set_name(x, "x");
+        const bool two = type_up1 != GGML_TYPE_COUNT;
+        const ggml_type tu[2] = { type_up0, type_up1 };
+        const ggml_type td[2] = { type_dn0, type_dn1 };
+        const int       ne[2] = { n_e0, n_e1 };
+        ggml_tensor * ids_shared = nullptr;
+        if (maps) {
+            ids_shared = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, n_used, n_tok);
+            ggml_set_name(ids_shared, "ids");
+        }
+        ggml_m5_moe_group g[2] = {};
+        for (int i = 0; i < (two ? 2 : 1); ++i) {
+            g[i].ids = ids_shared ? ids_shared : ggml_new_tensor_2d(ctx, GGML_TYPE_I32, n_used, n_tok);
+            if (!ids_shared) {
+                ggml_format_name(g[i].ids, "ids%d", i);
+            } else {
+                g[i].map = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, n_e0 + n_e1 + 1);
+                ggml_format_name(g[i].map, "map%d", i);
+            }
+            g[i].up = ggml_new_tensor_3d(ctx, tu[i], K1, F, ne[i]);
+            ggml_format_name(g[i].up, "up%d", i);
+            g[i].down = ggml_new_tensor_3d(ctx, td[i], F, K1, ne[i]);
+            ggml_format_name(g[i].down, "dn%d", i);
+            if (scaled) {
+                g[i].rs = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, n_used, n_tok, 2);
+                ggml_format_name(g[i].rs, "rs%d", i);
+            }
+        }
+        ggml_tensor * y = ggml_m5_moe_experts(ctx, x, &g[0], two ? &g[1] : nullptr, 16.0f);
+        ggml_set_name(y, "y");
+        ggml_tensor * w = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, 1, n_used, n_tok);
+        ggml_set_name(w, "w");
+        ggml_tensor * nw = nullptr;
+        if (norm) {
+            nw = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, K1);
+            ggml_set_name(nw, "nw");
+        }
+        ggml_tensor * out = ggml_m5_moe_reduce(ctx, y, nullptr, w, nw, 1e-5f);
+        ggml_set_name(out, "out");
+        return out;
+    }
+
+    void initialize_tensors(ggml_context * ctx) override {
+        std::mt19937 rng(20261217);
+        for (ggml_tensor * t = ggml_get_first_tensor(ctx); t != nullptr; t = ggml_get_next_tensor(ctx, t)) {
+            const std::string name = ggml_get_name(t);
+            if (name.rfind("ids", 0) == 0 || name.rfind("map", 0) == 0) {
+                continue;
+            } else if (name == "x") {
+                init_tensor_uniform(t, -(float) amp, (float) amp);
+            } else if (name == "w") {
+                init_tensor_uniform(t, 0.1f, 0.6f);
+            } else if (name.rfind("rs", 0) == 0) {
+                init_tensor_uniform(t, 0.5f, 2.0f);
+            } else if (name == "nw") {
+                init_tensor_uniform(t, 0.5f, 1.5f);
+            } else if (t->type != GGML_TYPE_I32) {
+                init_tensor_uniform(t);
+            }
+        }
+        const int n_all = n_e0 + n_e1;
+        std::vector<std::vector<int32_t>> data(2, std::vector<int32_t>((size_t) n_used * n_tok, -1));
+        std::vector<int32_t> logical((size_t) n_used * n_tok, -1);
+        for (int t = 0; t < n_tok; ++t) {
+            std::vector<int> pool(n_all);
+            for (int i = 0; i < n_all; ++i) { pool[i] = i; }
+            std::shuffle(pool.begin(), pool.end(), rng);
+            for (int r = 0; r < n_used; ++r) {
+                const int e = pool[r];
+                if (skip && r == n_used - 1 && t % 2 == 0) {
+                    continue; // owned by no group
+                }
+                logical[(size_t) t * n_used + r] = e;
+                if (e < n_e0) { data[0][(size_t) t * n_used + r] = e; } else { data[1][(size_t) t * n_used + r] = e - n_e0; }
+            }
+        }
+        for (ggml_tensor * t = ggml_get_first_tensor(ctx); t != nullptr; t = ggml_get_next_tensor(ctx, t)) {
+            const std::string name = ggml_get_name(t);
+            if (name == "ids0" || name == "ids1") {
+                ggml_backend_tensor_set(t, data[name == "ids1" ? 1 : 0].data(), 0, ggml_nbytes(t));
+            } else if (name == "ids") {
+                ggml_backend_tensor_set(t, logical.data(), 0, ggml_nbytes(t));
+            } else if (name == "map0" || name == "map1") {
+                const int which = name == "map1" ? 1 : 0;
+                std::vector<float> m(n_all + 1, -1.0f); // sentinel entry n_all stays -1
+                for (int e = 0; e < n_all; ++e) {
+                    if ((e < n_e0) == (which == 0)) { m[e] = (float) (which == 0 ? e : e - n_e0); }
+                }
+                ggml_backend_tensor_set(t, m.data(), 0, ggml_nbytes(t));
+            }
+        }
+    }
+};
+
+// GGML_OP_M5_MOE mode ACT: relu(limit * tanh(x / limit))^2, amplitude chosen so the clamp is reached
+struct test_m5_moe_act : public test_case {
+    const std::array<int64_t, 4> ne;
+    const int amp;
+
+    std::string vars() override { return VARS_TO_STR2(ne, amp); }
+
+    test_m5_moe_act(std::array<int64_t, 4> ne = { 4096, 10, 3, 1 }, int amp = 48) : ne(ne), amp(amp) {}
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        ggml_tensor * a = ggml_new_tensor(ctx, GGML_TYPE_F32, 4, ne.data());
+        ggml_set_name(a, "a");
+        ggml_tensor * out = ggml_m5_moe_act(ctx, a, 16.0f);
+        ggml_set_name(out, "out");
+        return out;
+    }
+
+    void initialize_tensors(ggml_context * ctx) override {
+        for (ggml_tensor * t = ggml_get_first_tensor(ctx); t != nullptr; t = ggml_get_next_tensor(ctx, t)) {
+            init_tensor_uniform(t, -(float) amp, (float) amp);
+        }
+    }
+};
+
+// GGML_OP_M5_MOE mode REDUCE: weighted sum of the route outputs of one or two groups, optional rms norm
+struct test_m5_moe_reduce : public test_case {
+    const int64_t K1;
+    const int n_used, n_tok;
+    const bool two, norm;
+
+    std::string vars() override { return VARS_TO_STR5(K1, n_used, n_tok, two, norm); }
+
+    test_m5_moe_reduce(int64_t K1 = 768, int n_used = 10, int n_tok = 3, bool two = false, bool norm = true)
+        : K1(K1), n_used(n_used), n_tok(n_tok), two(two), norm(norm) {}
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        ggml_tensor * y0 = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, K1, n_used, n_tok);
+        ggml_set_name(y0, "y0");
+        ggml_tensor * y1 = nullptr;
+        if (two) {
+            y1 = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, K1, n_used, n_tok);
+            ggml_set_name(y1, "y1");
+        }
+        ggml_tensor * w = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, 1, n_used, n_tok);
+        ggml_set_name(w, "w");
+        ggml_tensor * nw = norm ? ggml_new_tensor_1d(ctx, GGML_TYPE_F32, K1) : nullptr;
+        if (nw) {
+            ggml_set_name(nw, "nw");
+        }
+        ggml_tensor * out = ggml_m5_moe_reduce(ctx, y0, y1, w, nw, 1e-5f);
+        ggml_set_name(out, "out");
+        return out;
+    }
+};
+
+
 // GGML_OP_MUL_MAT_ID
 struct test_mul_mat_id : public test_case {
     const ggml_type type_a;
@@ -42524,6 +42713,39 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
         }
     }
 
+    // GGML_OP_M5_MOE (Mistral 5 Nano): 768 -> 4096 -> 768 experts, 10 routes. One group (hot only / cold only), two groups, repeated
+    // experts across tokens (few experts, many tokens), skipped routes, per-route scales, clamp reached (large x), no norm.
+    // CUDA runs MXFP4 (NVFP4 with LLAMA_M5_MOE_NVFP4=1); other types are CPU-reference only (CUDA: not supported). Every CUDA configuration must show
+    // an '[M5-MOE] ENGAGED fused Nano expert kernel' line in the log (else the EXPERTS cases were all unsupported and the sweep proved nothing).
+    for (int n_tok : {1, 3, 8}) {
+        test_cases.emplace_back(new test_m5_moe(GGML_TYPE_MXFP4, GGML_TYPE_MXFP4, GGML_TYPE_COUNT, GGML_TYPE_COUNT, 32, 0, 10, n_tok));
+        test_cases.emplace_back(new test_m5_moe(GGML_TYPE_MXFP4, GGML_TYPE_MXFP4, GGML_TYPE_MXFP4, GGML_TYPE_MXFP4, 24, 24, 10, n_tok, 768, 4096, true));
+    }
+    test_cases.emplace_back(new test_m5_moe(GGML_TYPE_MXFP4, GGML_TYPE_MXFP4, GGML_TYPE_COUNT, GGML_TYPE_COUNT, 12, 0, 10, 6, 768, 4096, false, false, true, 1)); // repeated experts
+    test_cases.emplace_back(new test_m5_moe(GGML_TYPE_MXFP4, GGML_TYPE_MXFP4, GGML_TYPE_COUNT, GGML_TYPE_COUNT, 16, 0, 10, 2, 768, 4096, false, false, true, 8)); // clamp reached
+    test_cases.emplace_back(new test_m5_moe(GGML_TYPE_MXFP4, GGML_TYPE_MXFP4, GGML_TYPE_MXFP4, GGML_TYPE_MXFP4, 16, 16, 10, 4, 768, 4096, false, true));      // per-route scales
+    test_cases.emplace_back(new test_m5_moe(GGML_TYPE_MXFP4, GGML_TYPE_MXFP4, GGML_TYPE_COUNT, GGML_TYPE_COUNT, 16, 0, 10, 2, 768, 4096, false, false, false)); // no norm
+    test_cases.emplace_back(new test_m5_moe(GGML_TYPE_NVFP4, GGML_TYPE_NVFP4, GGML_TYPE_COUNT, GGML_TYPE_COUNT, 24, 0, 10, 3));
+    test_cases.emplace_back(new test_m5_moe(GGML_TYPE_MXFP4, GGML_TYPE_MXFP4, GGML_TYPE_NVFP4, GGML_TYPE_NVFP4, 24, 24, 10, 4, 768, 4096, true));     // mixed formats, one launch
+    // 24 routes on ONE expert (the follower passes: 6 x 4), and 40 on one expert
+    for (int n_tok : {24, 40}) {
+        test_cases.emplace_back(new test_m5_moe(GGML_TYPE_MXFP4, GGML_TYPE_MXFP4, GGML_TYPE_COUNT, GGML_TYPE_COUNT, 1, 0, 1, n_tok));
+    }
+    for (int n_tok : {1, 5}) {
+        test_cases.emplace_back(new test_m5_moe(GGML_TYPE_MXFP4, GGML_TYPE_MXFP4, GGML_TYPE_MXFP4, GGML_TYPE_MXFP4, 20, 28, 10, n_tok, 768, 4096, true, true, true, 2, true)); // bucket maps in the op
+    }
+    test_cases.emplace_back(new test_m5_moe(GGML_TYPE_Q8_0, GGML_TYPE_Q8_0, GGML_TYPE_COUNT, GGML_TYPE_COUNT, 8, 0, 4, 3, 256, 512));                  // CPU reference only
+    test_cases.emplace_back(new test_m5_moe(GGML_TYPE_MXFP4, GGML_TYPE_MXFP4, GGML_TYPE_COUNT, GGML_TYPE_COUNT, 24, 0, 10, 12));                       // 120 routes
+    for (std::array<int64_t, 4> ne : { std::array<int64_t, 4>{ 4096, 10, 1, 1 }, { 4096, 10, 40, 1 }, { 4093, 7, 3, 1 } }) {
+        test_cases.emplace_back(new test_m5_moe_act(ne));
+    }
+    for (int n_tok : {1, 5, 40}) {
+        for (bool two : {false, true}) {
+            for (bool norm : {false, true}) {
+                test_cases.emplace_back(new test_m5_moe_reduce(768, 10, n_tok, two, norm));
+            }
+        }
+    }
     // gpt-oss issue with Vulkan mmq_id
     test_cases.emplace_back(new test_mul_mat_id(GGML_TYPE_MXFP4, GGML_TYPE_F32, 32, 2, false, 2880, 32, 2880));
     // more than 256 experts (hoisted row-id path): 512 as in Qwen3.8-Flash-Next,

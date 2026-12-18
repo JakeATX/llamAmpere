@@ -20,9 +20,10 @@ extern "C" {
 // 120 (M5-GDP): + GGML_OP_GDP_NET, appended last (before COUNT): existing op ids are unchanged, so an older peer that does not use
 // the new op still interoperates; a peer that sends it to an older server is rejected by the server's op-count check.
 // 121 (M5-RES): + GGML_OP_M5_RES (after GDP_NET, SPARSE_MQA).
+// 122 (M5-MOE): + GGML_OP_M5_MOE, last.
 // 119 (UPSYNC09): upstream catch-up to a48159cd9: RPC supports_op cache (protocol-visible op layout unchanged).
-// M5 ops appended before COUNT, in order: GDP_NET, SPARSE_MQA, M5_RES (+ M5_MOE next): count 122.
-static_assert(GGML_OP_COUNT == 121, "GGML_OP_COUNT has changed - update RPC_PROTO_PATCH_VERSION");
+// M5 ops appended before COUNT, in order: GDP_NET, SPARSE_MQA, M5_RES, M5_MOE: count 122.
+static_assert(GGML_OP_COUNT == 122, "GGML_OP_COUNT has changed - update RPC_PROTO_PATCH_VERSION");
 #endif
 
 #define GGML_RPC_MAX_SERVERS       16

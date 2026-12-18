@@ -99,6 +99,7 @@
 #include "ggml-cuda/gdp-net.cuh"
 #include "ggml-cuda/m5-res.cuh"
 #include "ggml-cuda/ai8-coop128.cuh"
+#include "ggml-cuda/m5-moe.cuh"
 #include "ggml-cuda/mean.cuh"
 #include "ggml-cuda/tsembd.cuh"
 #include "ggml-cuda/topk-moe.cuh"
@@ -6598,6 +6599,9 @@ static bool ggml_cuda_compute_forward(ggml_backend_cuda_context & ctx, struct gg
             break;
         case GGML_OP_M5_RES:
             ggml_cuda_m5_res(ctx, dst);
+            break;
+        case GGML_OP_M5_MOE:
+            ggml_cuda_m5_moe(ctx, dst);
             break;
         case GGML_OP_LSA_PREFETCH:
             ggml_cuda_lsa_prefetch(ctx, dst); // no-op unless the body has record-page slots
@@ -27335,6 +27339,8 @@ static bool ggml_backend_cuda_device_supports_op(ggml_backend_dev_t dev, const g
             return ggml_cuda_gdp_net_supported(op);
         case GGML_OP_M5_RES:
             return ggml_cuda_m5_res_supported(op);
+        case GGML_OP_M5_MOE:
+            return ggml_cuda_m5_moe_supported(op, ggml_cuda_info().devices[dev_ctx->device].cc);
         case GGML_OP_LSA_PREFETCH:
             return true;
         case GGML_OP_MOE_OG_SLOTS:
