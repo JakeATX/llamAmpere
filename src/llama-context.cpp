@@ -2917,7 +2917,7 @@ llama_context::llama_context(const llama_model & model, llama_context_params par
                                        std::max(0.0, std::min(free_mib - reserve0, (double) host_bytes / (1024.0 * 1024.0) + 64.0)));
                     }
                     static const bool test_nocache = [] { const char * e = getenv("LLAMA_NANO_TEST_FORCE_NOCACHE"); return e && e[0] && atoi(e) == 1; }(); // test hook for the mmap fallback
-                    if (want_mib >= 256.0 && !test_nocache) {
+                    if (want_mib >= 256.0 && !(test_nocache && model.nano_og_auto)) { // the hook only acts on the anonymous Nano attempt
                         cparams.moe_cache_size = (size_t) want_mib * 1024 * 1024;
                         LLAMA_LOG_WARN("%s: MoE cache auto-size %.0f MiB (free %.0f MiB - reserve %.0f MiB [ctx %u, ub %u, extra %.0f]; "
                                        "host experts %.0f MiB; --moe-cache-mib N sets it, LLAMA_MOE_CACHE_AUTO=0 turns it off)\n", __func__,

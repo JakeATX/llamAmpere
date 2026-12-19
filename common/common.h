@@ -953,7 +953,6 @@ struct common_params {
     ggml_type cache_type_s = GGML_TYPE_F32; // recurrent (gated delta-net) state cache data type
 
     size_t moe_cache_size      = 0;     // GPU cache size in bytes for the MoE experts kept in the CPU, split among the GPUs like the layers
-    bool   nano_anon_off = false;      // fork (NANODEF): no anonymous (pinned) load for the Nano auto default: set by the mmap fallback after an anonymous load ended without an expert cache
     float  moe_cache_cpu_share = 0.0f;  // share of the MoE cache misses computed on the CPU instead of uploaded
 
     int32_t     moe_draft_keep = -1; // --spec-moe-keep: MTP draft leaves out non-resident experts at route rank >= N (lossless)
@@ -1465,7 +1464,8 @@ common_gguf_info common_get_gguf_info(const std::string & fname);
 
 // note: defines the model, context, samplers, ets. lifetimes
 struct common_init_result {
-    common_init_result(common_params & params, bool model_only = false);
+    common_init_result(common_params & params, bool model_only = false, bool nano_anon_off = false); // nano_anon_off: retry-local (the mmap fallback), never stored in params
+    bool nano_anon_no_cache = false; // fork (NANODEF): the Nano model was loaded anonymously but its context has no ONEGRAPH cache: init stopped right after the context, the caller reloads with mmap
     ~common_init_result();
 
     llama_model * model();
