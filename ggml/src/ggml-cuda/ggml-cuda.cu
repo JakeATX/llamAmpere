@@ -10622,6 +10622,10 @@ static bool ggml_cuda_should_fuse_rms_norm_mul_rope(const ggml_tensor * rms_norm
         if (!multi || (mode != GGML_ROPE_TYPE_MROPE && mode != GGML_ROPE_TYPE_IMROPE)) {
             return false;
         }
+        // The last pair iteration still increments its signed column index by twice the block size.
+        if (rope->ne[0] > INT_MAX - 2*1024) {
+            return false;
+        }
         if (set_rows != nullptr) {
             // The fused store consumes one packed index for every token, even if the view selects fewer rows.
             const ggml_tensor * view = set_rows->src[0];
