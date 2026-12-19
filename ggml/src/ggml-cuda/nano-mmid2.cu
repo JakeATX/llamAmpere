@@ -2061,6 +2061,7 @@ k_nano_aif25_large_t1(
 
                     if (has1) {
                         float2 ds2, ds3;
+                        __syncwarp(); // finish transposed reads before overwriting s_xq_warp
                         nano_aif_inline_wht_q8<256>(x_row + (int64_t) sp1 * 256, s_xq_warp, ds2, ds3, lane);
 
                         nano_cp_async_wait<0>();
@@ -2124,6 +2125,9 @@ k_nano_aif25_large_t1(
                     const uint32_t off = (uint32_t) (k_idx & 1) * SB;
                     const uint32_t nxt = (uint32_t) ((k_idx ^ 1) & 1) * SB;
                     float2 ds0, ds_unused;
+                    if (k_idx > 0) {
+                        __syncwarp();
+                    }
                     nano_aif_inline_wht_q8<128>(x_row + (int64_t) sp_i * 128, s_xq_warp, ds0, ds_unused, lane);
 
                     nano_cp_async_wait<0>();
@@ -2439,6 +2443,7 @@ k_nano_aif25_large_tn(
                         s_sp0[warp][1][n0][g + 8] = o1[2]; s_sp0[warp][1][n1][g + 8] = o1[3];
                     }
                     if (has1) {
+                        __syncwarp(); // lane 0 will reuse s_ds for the next span
                         run_span256(sp1, false, 0, o2, o3);
                     }
                 }

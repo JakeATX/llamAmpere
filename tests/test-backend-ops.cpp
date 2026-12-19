@@ -17306,6 +17306,12 @@ static void add_nano_mmid2_cases(std::vector<std::unique_ptr<test_case>> & cases
         cases.emplace_back(new test_nano_mmid2(GGML_TYPE_AIF25_V3_128, 64, 10, true,  256, n,  768));
         cases.emplace_back(new test_nano_mmid2(GGML_TYPE_AIF25_V3_128, 64, 10, false, 256, n, 4096));
     }
+    // Racecheck repeated per-warp activation and scale reuse across spans and route passes.
+    for (ggml_type t : { GGML_TYPE_AIF25_V3, GGML_TYPE_AIF25_V3_128 }) {
+        for (int64_t n : { 1, 4 }) {
+            cases.emplace_back(new test_nano_mmid2(t, 32, 10, false, 48, n, 4096, 0, false, false, true));
+        }
+    }
     // 3. Non-primary K sizes and partial/odd M shapes
     for (int64_t n : { 1, 4, 8 }) {
         cases.emplace_back(new test_nano_mmid2(GGML_TYPE_MXFP4, 32, 6, true, 30, n, 512)); // even non-mult-32 M, general small-K
