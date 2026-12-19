@@ -60,6 +60,8 @@ int main() {
 
         set_env_var("LLAMA_NANO_EXACT_PF", "1");
         CHECK(llama_moe_og_exact_enabled());
+        CHECK(!llama_moe_og_exact_proj_enabled());
+        set_env_var("LLAMA_NANO_EXACT_PF_PROJ", "1");
         CHECK(llama_moe_og_exact_proj_enabled());
         CHECK(!llama_moe_og_exact_verify_enabled()); // S1: MUST remain OFF by default for plain decode!
 

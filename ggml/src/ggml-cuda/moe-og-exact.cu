@@ -41,8 +41,7 @@
 //   - High-priority copy stream + cudaGraphInstantiateFlagUseNodePriority ensures copy CTAs launch
 //     immediately at the start of attention instead of queueing behind mixer waves on CUDA graph replay.
 //
-//   - Projection-level pipelining (Section 7.3, default ON under LLAMA_NANO_EXACT_PF=1, kill switch
-//     LLAMA_NANO_EXACT_PF_PROJ=0): when EXACT_BEGIN receives down_bank as src[3], the copy phase splits
+//   - Projection-level pipelining (LLAMA_NANO_EXACT_PF_PROJ=1): when EXACT_BEGIN receives down_bank as src[3], the copy phase splits
 //     into phase 0 (up/gate slices -> ev_up_done) and phase 1 (down slices -> ev_done). WAIT_UP joins
 //     ev_up_done so MUL_MAT_ID(up_exps) + relu_clamp + sqr (~55-70 us) run concurrently while down slices
 //     finish copying, then WAIT_DOWN joins ev_done immediately before MUL_MAT_ID(down_exps). Every

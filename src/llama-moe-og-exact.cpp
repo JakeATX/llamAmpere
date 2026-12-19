@@ -19,7 +19,7 @@ bool llama_moe_og_exact_proj_enabled() {
         return false;
     }
     const char * e = getenv("LLAMA_NANO_EXACT_PF_PROJ");
-    return e == nullptr || e[0] == '\0' || atoi(e) != 0;
+    return e != nullptr && e[0] != '\0' && atoi(e) != 0;
 }
 
 bool llama_moe_og_exact_verify_enabled() {

@@ -31,8 +31,7 @@
 // Env gate: LLAMA_NANO_EXACT_PF=1 (default OFF). Requires LLAMA_MOE_ONEGRAPH=1 (or NANOOG auto ONEGRAPH).
 bool llama_moe_og_exact_enabled();
 
-// Projection-level pipelining (Review Section 7.3): default ON when LLAMA_NANO_EXACT_PF=1,
-// kill switch LLAMA_NANO_EXACT_PF_PROJ=0 for A/B comparison against whole-expert join.
+// Projection-level pipelining requires LLAMA_NANO_EXACT_PF_PROJ=1 and the master gate.
 bool llama_moe_og_exact_proj_enabled();
 
 // Verify-aware admission for MTP verify batches (Review Section 9, B5/S1/S2):
