@@ -357,10 +357,67 @@ static void test_env_and_prompt_cache_isolation() {
     fs::remove_all(tmp_dir, ec);
 }
 
+// BLOCKER 4: positive per-op permission for shared output head weights (insufficient alone;
+// survives arbitrary LoRA / output-scale wrapper depth without any depth-limited skip walk).
+static void test_shared_head_positive_permission() {
+    ggml_init_params p = { ggml_tensor_overhead() * 128, nullptr, true };
+    ggml_context_ptr ctx(ggml_init(p));
+    NANO_CHECK(ctx != nullptr);
+    if (!ctx) {
+        return;
+    }
+
+    ggml_tensor * w_unmarked = ggml_new_tensor_2d(ctx.get(), GGML_TYPE_Q8_0, 3072, 4096);
+    ggml_tensor * w_trunk    = ggml_new_tensor_2d(ctx.get(), GGML_TYPE_Q8_0, 3072, 4096);
+    ggml_tensor * w_head     = ggml_new_tensor_2d(ctx.get(), GGML_TYPE_Q8_0, 3072, 4096);
+    ggml_tensor * w_both     = ggml_new_tensor_2d(ctx.get(), GGML_TYPE_Q8_0, 3072, 4096);
+    ggml_set_nano_q8mv_weight(w_trunk);
+    ggml_set_nano_q8mv_head_weight(w_head);
+    ggml_set_nano_q8mv_weight(w_both);
+    ggml_set_nano_q8mv_head_weight(w_both);
+
+    ggml_tensor * w_head_view = ggml_view_2d(ctx.get(), w_head, 3072, 2048, w_head->nb[1], 0);
+    ggml_tensor * x           = ggml_new_tensor_2d(ctx.get(), GGML_TYPE_F32, 3072, 1);
+
+    ggml_tensor * mm_unmarked = ggml_mul_mat(ctx.get(), w_unmarked, x);
+    ggml_tensor * mm_trunk    = ggml_mul_mat(ctx.get(), w_trunk, x);
+    ggml_tensor * mm_head_no  = ggml_mul_mat(ctx.get(), w_head, x);
+    ggml_tensor * mm_head_yes = ggml_mul_mat(ctx.get(), w_head, x);
+    ggml_tensor * mm_both_no  = ggml_mul_mat(ctx.get(), w_both, x);
+    ggml_tensor * mm_view_no  = ggml_mul_mat(ctx.get(), w_head_view, x);
+    ggml_tensor * mm_view_yes = ggml_mul_mat(ctx.get(), w_head_view, x);
+    ggml_set_nano_q8mv_allow(mm_head_yes);
+    ggml_set_nano_q8mv_allow(mm_view_yes);
+
+    NANO_CHECK(!ggml_nano_q8mv_op_allowed(w_unmarked, mm_unmarked));
+    NANO_CHECK( ggml_nano_q8mv_op_allowed(w_trunk,    mm_trunk));
+    NANO_CHECK( ggml_nano_q8mv_op_allowed(w_trunk,    nullptr));
+    // Shared head marker alone is insufficient (even if WEIGHT flag is also set or via a view).
+    NANO_CHECK(!ggml_nano_q8mv_op_allowed(w_head,      nullptr));
+    NANO_CHECK(!ggml_nano_q8mv_op_allowed(w_head,      mm_head_no));
+    NANO_CHECK( ggml_nano_q8mv_op_allowed(w_head,      mm_head_yes));
+    NANO_CHECK(!ggml_nano_q8mv_op_allowed(w_both,      mm_both_no));
+    NANO_CHECK(!ggml_nano_q8mv_op_allowed(w_head_view, mm_view_no));
+    NANO_CHECK( ggml_nano_q8mv_op_allowed(w_head_view, mm_view_yes));
+
+    // Stamping ALLOW on a non-MUL_MAT node must be a no-op; wrapping mm_head_yes in scale + 24
+    // LoRA ADD layers preserves ALLOW directly on mm_head_yes with zero wrapper-depth limit.
+    ggml_tensor * wrapped = ggml_scale(ctx.get(), mm_head_yes, 0.5f);
+    ggml_set_nano_q8mv_allow(wrapped);
+    NANO_CHECK(!ggml_is_nano_q8mv_allow(wrapped));
+    ggml_tensor * delta = ggml_new_tensor_2d(ctx.get(), GGML_TYPE_F32, 4096, 1);
+    for (int d = 0; d < 24; ++d) {
+        wrapped = ggml_add(ctx.get(), wrapped, delta);
+    }
+    NANO_CHECK(ggml_nano_q8mv_op_allowed(w_head, mm_head_yes));
+    NANO_CHECK(!ggml_nano_q8mv_op_allowed(w_head, wrapped));
+}
+
 int main() {
     test_normq_gallocr_alias_repro();
     test_q8p_envelope_invariants();
     test_env_and_prompt_cache_isolation();
+    test_shared_head_positive_permission();
 
     if (g_fail > 0) {
         std::fprintf(stderr, "test-nano-q8mv-cpu: %d passed, %d FAILED\n", g_pass, g_fail);

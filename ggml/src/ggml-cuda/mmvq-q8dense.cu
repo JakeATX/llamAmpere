@@ -141,11 +141,11 @@ bool ggml_cuda_q8dense_device_ok_id(int device) {
 #endif
 }
 
-bool ggml_cuda_q8dense_weight_ok(const ggml_tensor * w) {
+bool ggml_cuda_q8dense_weight_ok(const ggml_tensor * w, const ggml_tensor * mm) {
     if (w == nullptr || w->type != GGML_TYPE_Q8_0) {
         return false;
     }
-    if (!ggml_is_nano_q8mv_weight(w)) {
+    if (!ggml_nano_q8mv_op_allowed(w, mm)) {
         return false;
     }
     if (ggml_cuda_q8p_touches(w)) {
@@ -962,7 +962,7 @@ static bool q8d_ranges_overlap(const ggml_tensor * a, const ggml_tensor * b) {
 }
 
 static bool q8d_src1_dst_ok(const ggml_tensor * src0, const ggml_tensor * src1, const ggml_tensor * dst) {
-    if (src1 == nullptr || dst == nullptr || ggml_is_nano_q8mv_skip(dst)) {
+    if (src1 == nullptr || dst == nullptr) {
         return false;
     }
     if (ggml_cuda_q8p_touches(src1) || ggml_cuda_q8p_touches(dst)) {
@@ -997,7 +997,7 @@ bool ggml_cuda_q8dense_mul_mat(
     if ((!force_enable && !ggml_cuda_q8dense_enabled()) || !ggml_cuda_q8dense_device_ok_id(ctx.device)) {
         return false;
     }
-    if (!ggml_cuda_q8dense_weight_ok(src0) || !q8d_src1_dst_ok(src0, src1, dst)) {
+    if (!ggml_cuda_q8dense_weight_ok(src0, dst) || !q8d_src1_dst_ok(src0, src1, dst)) {
         return false;
     }
     if (src0->data == nullptr || src1->data == nullptr || dst->data == nullptr ||
@@ -1061,7 +1061,7 @@ bool ggml_cuda_q8dense_group(
     if (n == 1) {
         const ggml_tensor * w = dsts[0]->src[0];
         const ggml_tensor * x = dsts[0]->src[1];
-        if (!ggml_cuda_q8dense_weight_ok(w) || !q8d_src1_dst_ok(w, x, dsts[0])) {
+        if (!ggml_cuda_q8dense_weight_ok(w, dsts[0]) || !q8d_src1_dst_ok(w, x, dsts[0])) {
             return false;
         }
         if (check_only) {
@@ -1078,7 +1078,7 @@ bool ggml_cuda_q8dense_group(
         }
         const ggml_tensor * w = dsts[k]->src[0];
         const ggml_tensor * x = dsts[k]->src[1];
-        if (!ggml_cuda_q8dense_weight_ok(w) || w->ne[0] != K || !q8d_src1_dst_ok(w, x, dsts[k])) {
+        if (!ggml_cuda_q8dense_weight_ok(w, dsts[k]) || w->ne[0] != K || !q8d_src1_dst_ok(w, x, dsts[k])) {
             return false;
         }
         if (!check_only && (w->data == nullptr || x->data == nullptr || dsts[k]->data == nullptr)) {
@@ -1134,7 +1134,6 @@ bool ggml_cuda_q8dense_concat3(
         return false;
     }
     if (src1 == nullptr || dst == nullptr ||
-            ggml_is_nano_q8mv_skip(dst) ||
             ggml_cuda_q8p_touches(src1) || ggml_cuda_q8p_touches(dst) ||
             src1->type != GGML_TYPE_F32 || dst->type != GGML_TYPE_F32 ||
             src1->ne[1] != 1 || src1->ne[2] != 1 || src1->ne[3] != 1 ||

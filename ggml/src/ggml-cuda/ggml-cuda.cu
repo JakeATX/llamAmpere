@@ -16688,7 +16688,7 @@ static int ggml_cuda_try_fuse_nano_q8mv_group(ggml_backend_cuda_context * ctx, g
             return false;
         }
         const ggml_tensor * w = mm->src[0];
-        if (!ggml_cuda_q8dense_weight_ok(w) || ggml_is_nano_q8mv_skip(mm) ||
+        if (!ggml_cuda_q8dense_weight_ok(w, mm) ||
                 ggml_cuda_q8p_touches(expected_x) || ggml_cuda_q8p_touches(mm)) {
             return false;
         }
@@ -16722,7 +16722,9 @@ static int ggml_cuda_try_fuse_nano_q8mv_group(ggml_backend_cuda_context * ctx, g
         ggml_tensor * mm2 = cgraph->nodes[i + 3];
         ggml_tensor * c2  = cgraph->nodes[i + 4];
         if (mm_ok(mm1, x) && mm_ok(mm2, x) &&
-                !ggml_is_nano_q8mv_skip(c2) &&
+                !ggml_is_nano_q8mv_head_weight(mm0->src[0]) &&
+                !ggml_is_nano_q8mv_head_weight(mm1->src[0]) &&
+                !ggml_is_nano_q8mv_head_weight(mm2->src[0]) &&
                 !ggml_cuda_q8p_touches(c2) &&
                 c1->src[0] == mm0 && c1->src[1] == mm1 && ggml_get_op_params_i32(c1, 0) == 0 &&
                 c2->src[0] == c1  && c2->src[1] == mm2 && ggml_get_op_params_i32(c2, 0) == 0 &&

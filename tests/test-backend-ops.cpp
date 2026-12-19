@@ -14000,7 +14000,7 @@ static void add_q8tc_sk_cases(std::vector<std::unique_ptr<test_case>> & cases, b
 typedef int64_t (*nano_q8mv_cnt_fn)(ggml_backend_t, const char *);
 
 static bool nano_q8mv_env_on() {
-    return ggml_nano_q8mv_parse_env(getenv("LLAMA_NANO_Q8MV"));
+    return ggml_nano_q8mv_active_from_env(getenv("LLAMA_NANO_Q8MV"), getenv("GGML_CUDA_Q8P"));
 }
 
 static bool nano_q8mv_splitk_env_on() {
@@ -14173,6 +14173,7 @@ struct test_nano_q8mv : public test_mul_mat {
     const bool   force_compute_buf;
     const bool   expect_engage;
     const char * tag;
+    const bool   set_draft_role;
 
     ggml_tensor * w_tensor = nullptr;
     int           round    = 0;
@@ -14182,11 +14183,12 @@ struct test_nano_q8mv : public test_mul_mat {
     test_nano_q8mv(int64_t m, int64_t k, const char * req_counter = "nano_q8mv_single",
             ggml_type type_a = GGML_TYPE_Q8_0, int64_t n = 1, int64_t k_v = 0, size_t offset_a = 0,
             bool mark_nano = true, bool force_compute_buf = false, bool expect_engage = true,
-            const char * tag = "pos")
+            const char * tag = "pos", bool set_draft_role = false)
         : test_mul_mat(type_a, GGML_TYPE_F32, m, n, k, {1, 1}, {1, 1},
                 {0, 1, 2, 3}, k_v, 1, false, 0, 0, offset_a, /*weights=*/true),
           req_counter(req_counter), mark_nano(mark_nano),
-          force_compute_buf(force_compute_buf), expect_engage(expect_engage), tag(tag) {}
+          force_compute_buf(force_compute_buf), expect_engage(expect_engage), tag(tag),
+          set_draft_role(set_draft_role) {}
 
     std::string op_desc(ggml_tensor * t) override {
         GGML_UNUSED(t);
@@ -14213,6 +14215,9 @@ struct test_nano_q8mv : public test_mul_mat {
         ggml_tensor * out = test_mul_mat::build_graph(ctx, ctx_weights);
         if (out != nullptr && out->src[0] != nullptr) {
             w_tensor = out->src[0];
+            if (set_draft_role) {
+                ggml_set_weight_role(w_tensor, GGML_WEIGHT_ROLE_FFN, true);
+            }
             if (mark_nano) {
                 ggml_set_nano_q8mv_weight(w_tensor);
                 if (w_tensor->view_src != nullptr) {
@@ -14872,20 +14877,25 @@ struct test_nano_q8mv_neg_q8p_view : public test_case {
 struct test_nano_q8mv_concat3 : public test_case {
     const int64_t m0, m1, m2, k;
     const bool    mark_nano;
+    const bool    mark_as_head;
 
     ggml_tensor *          out_t = nullptr;
     int                    round = 0;
     nano_q8mv_route_counts r1_before;
 
-    test_nano_q8mv_concat3(int64_t m0, int64_t m1, int64_t m2, int64_t k, bool mark_nano = true)
-        : m0(m0), m1(m1), m2(m2), k(k), mark_nano(mark_nano) {}
+    test_nano_q8mv_concat3(int64_t m0, int64_t m1, int64_t m2, int64_t k,
+            bool mark_nano = true, bool mark_as_head = false)
+        : m0(m0), m1(m1), m2(m2), k(k), mark_nano(mark_nano), mark_as_head(mark_as_head) {}
+
+    bool expect_engage() const { return mark_nano && !mark_as_head; }
 
     std::string op_desc(ggml_tensor * t) override {
         GGML_UNUSED(t);
         return "NANO_Q8MV";
     }
     std::string vars() override {
-        return std::string("kind=") + (mark_nano ? "concat3," : "neg_unmarked_concat3,") + VARS_TO_STR4(m0, m1, m2, k);
+        const char * ktag = mark_as_head ? "neg_head_concat3," : (mark_nano ? "concat3," : "neg_unmarked_concat3,");
+        return std::string("kind=") + ktag + VARS_TO_STR4(m0, m1, m2, k);
     }
     double max_nmse_err() override { return 5e-4; }
     size_t max_tensors() override { return 32; }
@@ -14898,10 +14908,10 @@ struct test_nano_q8mv_concat3 : public test_case {
         return false;
     }
     const char * required_fusion() override {
-        return (mark_nano && nano_q8mv_env_on()) ? "nano_q8mv_concat3" : nullptr;
+        return (expect_engage() && nano_q8mv_env_on()) ? "nano_q8mv_concat3" : nullptr;
     }
     const char * forbidden_fusion() override {
-        return (!mark_nano || !nano_q8mv_env_on()) ? "nano_q8mv_any" : nullptr;
+        return (!expect_engage() || !nano_q8mv_env_on()) ? "nano_q8mv_any" : nullptr;
     }
 
     ggml_tensor * build_graph(ggml_context * ctx) override {
@@ -14914,7 +14924,11 @@ struct test_nano_q8mv_concat3 : public test_case {
         ggml_tensor * w0 = ggml_new_tensor_2d(ctx_weights, GGML_TYPE_Q8_0, k, m0);
         ggml_tensor * w1 = ggml_new_tensor_2d(ctx_weights, GGML_TYPE_Q8_0, k, m1);
         ggml_tensor * w2 = ggml_new_tensor_2d(ctx_weights, GGML_TYPE_Q8_0, k, m2);
-        if (mark_nano) {
+        if (mark_as_head) {
+            ggml_set_nano_q8mv_head_weight(w0);
+            ggml_set_nano_q8mv_head_weight(w1);
+            ggml_set_nano_q8mv_head_weight(w2);
+        } else if (mark_nano) {
             ggml_set_nano_q8mv_weight(w0);
             ggml_set_nano_q8mv_weight(w1);
             ggml_set_nano_q8mv_weight(w2);
@@ -14954,7 +14968,7 @@ struct test_nano_q8mv_concat3 : public test_case {
             return false;
         }
         const nano_q8mv_route_counts r1_delta = nano_q8mv_route_counts::diff(r1_after, r1_before);
-        if (mark_nano && nano_q8mv_env_on()) {
+        if (expect_engage() && nano_q8mv_env_on()) {
             if (!nano_q8mv_fusion_disabled()) {
                 if (r1_delta.v[2] <= 0) {
                     printf("[NANO_Q8MV:concat3] nano_q8mv_concat3 did not advance ");
@@ -14974,20 +14988,21 @@ struct test_nano_q8mv_concat3 : public test_case {
 
 struct test_nano_q8mv_group_views : public test_case {
     const int64_t m0, m1, m2, k;
+    const bool    mark_nano;
 
     ggml_tensor *          out_t = nullptr;
     int                    round = 0;
     nano_q8mv_route_counts r1_before;
 
-    test_nano_q8mv_group_views(int64_t m0, int64_t m1, int64_t m2, int64_t k)
-        : m0(m0), m1(m1), m2(m2), k(k) {}
+    test_nano_q8mv_group_views(int64_t m0, int64_t m1, int64_t m2, int64_t k, bool mark_nano = true)
+        : m0(m0), m1(m1), m2(m2), k(k), mark_nano(mark_nano) {}
 
     std::string op_desc(ggml_tensor * t) override {
         GGML_UNUSED(t);
         return "NANO_Q8MV";
     }
     std::string vars() override {
-        return "kind=group_views," + VARS_TO_STR4(m0, m1, m2, k);
+        return std::string("kind=") + (mark_nano ? "group_views," : "neg_unmarked_group_views,") + VARS_TO_STR4(m0, m1, m2, k);
     }
     double max_nmse_err() override { return 5e-4; }
     size_t max_tensors() override { return 48; }
@@ -14998,10 +15013,10 @@ struct test_nano_q8mv_group_views : public test_case {
         return false;
     }
     const char * required_fusion() override {
-        return nano_q8mv_env_on() ? "nano_q8mv_group" : nullptr;
+        return (mark_nano && nano_q8mv_env_on()) ? "nano_q8mv_group" : nullptr;
     }
     const char * forbidden_fusion() override {
-        return nano_q8mv_env_on() ? nullptr : "nano_q8mv_any";
+        return (!mark_nano || !nano_q8mv_env_on()) ? "nano_q8mv_any" : nullptr;
     }
 
     ggml_tensor * build_graph(ggml_context * ctx) override {
@@ -15014,9 +15029,11 @@ struct test_nano_q8mv_group_views : public test_case {
         ggml_tensor * w0 = ggml_new_tensor_2d(ctx_weights, GGML_TYPE_Q8_0, k, m0);
         ggml_tensor * w1 = ggml_new_tensor_2d(ctx_weights, GGML_TYPE_Q8_0, k, m1);
         ggml_tensor * w2 = ggml_new_tensor_2d(ctx_weights, GGML_TYPE_Q8_0, k, m2);
-        ggml_set_nano_q8mv_weight(w0);
-        ggml_set_nano_q8mv_weight(w1);
-        ggml_set_nano_q8mv_weight(w2);
+        if (mark_nano) {
+            ggml_set_nano_q8mv_weight(w0);
+            ggml_set_nano_q8mv_weight(w1);
+            ggml_set_nano_q8mv_weight(w2);
+        }
         ggml_tensor * x  = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, k, 1);
 
         // Matches sparse-attention graph shape: MUL_MAT -> RESHAPE -> MUL_MAT -> RESHAPE -> MUL_MAT -> RESHAPE
@@ -15059,7 +15076,7 @@ struct test_nano_q8mv_group_views : public test_case {
             return false;
         }
         const nano_q8mv_route_counts r1_delta = nano_q8mv_route_counts::diff(r1_after, r1_before);
-        if (nano_q8mv_env_on()) {
+        if (mark_nano && nano_q8mv_env_on()) {
             if (!nano_q8mv_fusion_disabled()) {
                 if (r1_delta.v[1] <= 0) {
                     printf("[NANO_Q8MV:group_views] nano_q8mv_group did not advance ");
@@ -15970,6 +15987,171 @@ struct test_nano_q8mv_concurrent : public test_case {
     }
 };
 
+// BLOCKER 4 regression: reuse the EXACT SAME shared marked output head weight (GGML_WEIGHT_FLAG_NANO_Q8MV_HEAD)
+// across (1) Nano trunk T=1 (positive ALLOW stamped on MUL_MAT before output scale + 24 LoRA-like ADD wrappers),
+// (2) cropped wider evaluation (n_tokens=3 -> GET_ROWS -> 1-col MUL_MAT without ALLOW),
+// (3) MTP output projection (without ALLOW), and
+// (4) an unmarked 1-row draft graph borrowing model_other->output (DFlash pattern, without ALLOW).
+struct test_nano_q8mv_shared_head : public test_case {
+    const int64_t m, k;
+    ggml_tensor * w_head = nullptr;
+    int           round  = 0;
+    int64_t       single_before = -1;
+    int64_t       any_before    = -1;
+
+    test_nano_q8mv_shared_head(int64_t m, int64_t k) : m(m), k(k) {}
+
+    std::string op_desc(ggml_tensor * t) override {
+        GGML_UNUSED(t);
+        return "NANO_Q8MV";
+    }
+    std::string vars() override {
+        return "kind=shared_head_allow_matrix," + VARS_TO_STR2(m, k);
+    }
+    double max_nmse_err() override { return 5e-4; }
+    size_t max_tensors() override { return 96; }
+    bool run_whole_graph() override { return true; }
+    bool use_weight_context() override { return true; }
+    const char * forbidden_fusion() override {
+        return nano_q8mv_env_on() ? nullptr : "nano_q8mv_any";
+    }
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        return build_graph(ctx, ctx);
+    }
+
+    ggml_tensor * build_graph(ggml_context * ctx, ggml_context * ctx_weights) override {
+        round = 0;
+        // Case 1 (outer graph verified against CPU): Nano trunk T=1 with positive ALLOW stamped on
+        // the output MUL_MAT BEFORE output scale and 24 LoRA-like ADD wrappers (exceeding old depth 16).
+        w_head = ggml_new_tensor_2d(ctx_weights, GGML_TYPE_Q8_0, k, m);
+        ggml_set_nano_q8mv_head_weight(w_head);
+        ggml_tensor * x = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, k, 1);
+        ggml_tensor * mm = ggml_mul_mat(ctx, w_head, x);
+        ggml_set_nano_q8mv_allow(mm);
+        ggml_tensor * out = ggml_scale(ctx, mm, 0.75f);
+        ggml_tensor * delta = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, m, 1);
+        for (int w = 0; w < 24; ++w) {
+            out = ggml_add(ctx, out, delta);
+        }
+        return out;
+    }
+
+    void initialize_tensors(ggml_context * ctx) override {
+        for (ggml_tensor * t = ggml_get_first_tensor(ctx); t != nullptr; t = ggml_get_next_tensor(ctx, t)) {
+            if (t->op == GGML_OP_NONE) {
+                init_tensor_uniform(t);
+            }
+        }
+    }
+
+    void before_backend_eval(ggml_backend_t backend) override {
+        ++round;
+        if (round == 1 && nano_q8mv_is_cuda(backend)) {
+            nano_q8mv_cnt_fn fc = nano_q8mv_counter(backend);
+            single_before = fc ? fc(backend, "nano_q8mv_single") : -1;
+            any_before    = fc ? fc(backend, "nano_q8mv_any")    : -1;
+        }
+    }
+
+    bool verify_backend_result(ggml_backend_t backend) override {
+        if (!nano_q8mv_is_cuda(backend) || round != 1 || w_head == nullptr) {
+            return true;
+        }
+        nano_q8mv_cnt_fn fc = nano_q8mv_counter(backend);
+        ggml_backend_reg_t reg = ggml_backend_dev_backend_reg(ggml_backend_get_device(backend));
+        using wok_fn = bool (*)(const ggml_tensor *);
+        auto weight_ok = reg ? (wok_fn) ggml_backend_reg_get_proc_address(reg, "ggml_backend_cuda_q8dense_weight_ok_test") : nullptr;
+        if (!fc || !weight_ok) {
+            printf("[NANO_Q8MV:shared_head] missing counter/weight_ok procs ");
+            return false;
+        }
+
+        // Verify Case 1 (trunk T=1 with positive ALLOW under 24 wrappers) engaged iff flag on.
+        const int64_t single_after = fc(backend, "nano_q8mv_single");
+        const int64_t any_after    = fc(backend, "nano_q8mv_any");
+        if (nano_q8mv_env_on()) {
+            if (single_before < 0 || single_after <= single_before) {
+                printf("[NANO_Q8MV:shared_head] trunk T=1 allowed head did not engage (%lld -> %lld) ",
+                       (long long) single_before, (long long) single_after);
+                return false;
+            }
+        } else if (any_before < 0 || any_after != any_before) {
+            printf("[NANO_Q8MV:shared_head] unexpected engagement with flag off (%lld -> %lld) ",
+                   (long long) any_before, (long long) any_after);
+            return false;
+        }
+
+        // Shared head weight marker alone (without an ALLOW-stamped MUL_MAT node) must be rejected.
+        if (weight_ok(w_head)) {
+            printf("[NANO_Q8MV:shared_head] shared head marker alone bypassed weight_ok ");
+            return false;
+        }
+
+        std::vector<float> h_x1((size_t) k, 0.125f);
+        std::vector<float> h_x3((size_t) (k * 3), 0.125f);
+
+        auto run_no_engage = [&](const char * label, bool cropped_wider, bool scale_wrap) -> bool {
+            ggml_init_params gp = { ggml_tensor_overhead() * 24 + ggml_graph_overhead_custom(24, false), nullptr, true };
+            ggml_context_ptr gctx(ggml_init(gp));
+            GGML_ASSERT(gctx);
+            ggml_tensor * x_in = nullptr;
+            ggml_tensor * ids  = nullptr;
+            ggml_tensor * x_mm = nullptr;
+            if (cropped_wider) {
+                x_in = ::ggml_new_tensor_2d(gctx.get(), GGML_TYPE_F32, k, 3);
+                ids  = ::ggml_new_tensor_1d(gctx.get(), GGML_TYPE_I32, 1);
+                x_mm = ggml_get_rows(gctx.get(), x_in, ids);
+            } else {
+                x_in = ::ggml_new_tensor_2d(gctx.get(), GGML_TYPE_F32, k, 1);
+                x_mm = x_in;
+            }
+            ggml_tensor * out = ggml_mul_mat(gctx.get(), w_head, x_mm); // NO ALLOW flag
+            if (scale_wrap) {
+                out = ggml_scale(gctx.get(), out, 0.5f);
+            }
+            ggml_cgraph * cg = ggml_new_graph_custom(gctx.get(), 24, false);
+            ggml_build_forward_expand(cg, out);
+            ggml_backend_buffer_ptr cbuf(ggml_backend_alloc_ctx_tensors(gctx.get(), backend));
+            if (!cbuf) {
+                printf("[NANO_Q8MV:shared_head:%s] alloc failed ", label);
+                return false;
+            }
+            if (cropped_wider) {
+                ggml_backend_tensor_set(x_in, h_x3.data(), 0, h_x3.size() * sizeof(float));
+                const int32_t last_idx = 2;
+                ggml_backend_tensor_set(ids, &last_idx, 0, sizeof(last_idx));
+            } else {
+                ggml_backend_tensor_set(x_in, h_x1.data(), 0, h_x1.size() * sizeof(float));
+            }
+            const int64_t a0 = fc(backend, "nano_q8mv_any");
+            const ggml_status st = ggml_backend_graph_compute(backend, cg);
+            ggml_backend_synchronize(backend);
+            const int64_t a1 = fc(backend, "nano_q8mv_any");
+            if (st != GGML_STATUS_SUCCESS || a1 != a0) {
+                printf("[NANO_Q8MV:shared_head:%s] reused head engaged without ALLOW (st=%d any %lld->%lld) ",
+                       label, (int) st, (long long) a0, (long long) a1);
+                return false;
+            }
+            return true;
+        };
+
+        // Case 2: cropped wider evaluation (n_tokens=3 -> GET_ROWS -> 1-col MUL_MAT, no ALLOW).
+        if (!run_no_engage("cropped_wider", /*cropped_wider=*/true, /*scale_wrap=*/false)) {
+            return false;
+        }
+        // Case 3: MTP projection (1-col MUL_MAT + scale, no ALLOW).
+        if (!run_no_engage("mtp_head", /*cropped_wider=*/false, /*scale_wrap=*/true)) {
+            return false;
+        }
+        // Case 4: unmarked 1-row draft graph borrowing w_head (DFlash pattern, no ALLOW).
+        if (!run_no_engage("draft_borrowed_head", /*cropped_wider=*/false, /*scale_wrap=*/false)) {
+            return false;
+        }
+        return true;
+    }
+};
+
 static void add_nano_q8mv_cases(std::vector<std::unique_ptr<test_case>> & cases, bool perf) {
     if (perf) {
         for (const auto & mk : std::vector<std::array<int64_t, 2>>{
@@ -16017,6 +16199,11 @@ static void add_nano_q8mv_cases(std::vector<std::unique_ptr<test_case>> & cases,
     // Negative dispatch / fallback cases (must NEVER engage even with LLAMA_NANO_Q8MV=1).
     cases.emplace_back(new test_nano_q8mv(3072, 3072, nullptr, GGML_TYPE_Q8_0, 1, 0, 0,
         /*mark_nano=*/false, /*force_compute_buf=*/false, /*expect_engage=*/false, "neg_unmarked_arch"));
+    cases.emplace_back(new test_nano_q8mv(4096, 4096, nullptr, GGML_TYPE_Q8_0, 1, 0, 0,
+        /*mark_nano=*/false, /*force_compute_buf=*/false, /*expect_engage=*/false, "neg_flash_unmarked"));
+    cases.emplace_back(new test_nano_q8mv(2048, 2048, nullptr, GGML_TYPE_Q8_0, 1, 0, 0,
+        /*mark_nano=*/false, /*force_compute_buf=*/false, /*expect_engage=*/false, "neg_draft_unmarked",
+        /*set_draft_role=*/true));
     cases.emplace_back(new test_nano_q8mv(3072, 3072, nullptr, GGML_TYPE_Q8_0, 1, 0, 0,
         /*mark_nano=*/true,  /*force_compute_buf=*/true,  /*expect_engage=*/false, "neg_compute_buf"));
     cases.emplace_back(new test_nano_q8mv(3072, 3072, nullptr, GGML_TYPE_Q8_0, 2, 0, 0,
@@ -16032,7 +16219,10 @@ static void add_nano_q8mv_cases(std::vector<std::unique_ptr<test_case>> & cases,
     cases.emplace_back(new test_nano_q8mv_neg_align(1024, 3072, /*misalign_weight=*/true));
     cases.emplace_back(new test_nano_q8mv_neg_align(1024, 3072, /*misalign_weight=*/false));
     cases.emplace_back(new test_nano_q8mv_concat3(512, 768, 256, 3072, /*mark_nano=*/false));
+    cases.emplace_back(new test_nano_q8mv_concat3(512, 768, 256, 3072, /*mark_nano=*/true, /*mark_as_head=*/true));
+    cases.emplace_back(new test_nano_q8mv_group_views(512, 128, 128, 768, /*mark_nano=*/false));
     cases.emplace_back(new test_nano_q8mv_normq(1024, 3072, 1, /*mark_nano=*/false));
+    cases.emplace_back(new test_nano_q8mv_shared_head(4096, 3072));
     cases.emplace_back(new test_nano_q8mv_neg_q8p_view(128, 3072));
 
     // Dedicated CUDA graph capture/replay + intervening graph + byte-exact comparison,

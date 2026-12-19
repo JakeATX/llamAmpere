@@ -1,5 +1,6 @@
 #include "../ggml/src/ggml-backend-meta-shard.h" // [TSPVOCAB]
 #include "llama-graph.h"
+#include "ggml-nano-q8mv.h"
 #include "../common/host-prof.h"
 #include "ggml-fa-mask.h"
 #include "ggml-inkrel.h"
@@ -3197,7 +3198,8 @@ ggml_tensor * llm_graph_context::auto_weight_scale(const ggml_tensor * w, bool i
 ggml_tensor * llm_graph_context::build_lora_mm(
           ggml_tensor * w,
           ggml_tensor * cur,
-          ggml_tensor * w_s) const {
+          ggml_tensor * w_s,
+                 bool   allow_nano_q8mv_head) const {
     if (w_s == nullptr) {
         w_s = auto_weight_scale(w, false); // [UPSYNC] input_scale is not applied (see below)
     }
@@ -3283,6 +3285,10 @@ ggml_tensor * llm_graph_context::build_lora_mm(
         }
     } else {
         res = ggml_mul_mat(ctx0, w, cur_mm);
+    }
+
+    if (allow_nano_q8mv_head) {
+        ggml_set_nano_q8mv_allow(res);
     }
 
     if (prec_policy) {

@@ -2100,7 +2100,8 @@ struct llm_graph_context {
     ggml_tensor * build_lora_mm(
               ggml_tensor * w,
               ggml_tensor * cur,
-              ggml_tensor * w_s = nullptr) const;
+              ggml_tensor * w_s = nullptr,
+                     bool   allow_nano_q8mv_head = false) const;
 
     // HOTWORD-ROWS: with LLAMA_HEAD_HOTWORD loaded, overwrite the hot tokens' logits [n_vocab, n_tokens] with the Q8_0
     // hot rows times embd (the head input before any folded transform); otherwise returns logits unchanged

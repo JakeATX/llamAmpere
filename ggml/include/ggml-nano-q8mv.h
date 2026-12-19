@@ -14,14 +14,19 @@
 extern "C" {
 #endif
 
-// Opt-in marker on ggml_tensor::flags (bit 23; bits 0..4 are GGML_TENSOR_FLAG_*,
-// bit 22 is GGML_OP_FLAG_NANO_Q8MV_SKIP, bits 24..28 are GGML_WEIGHT_ROLE_*,
-// bits 29..30 are CUDA Q8P flags).
-// Set by NemoChonk Nano model loading (only when LLAMA_NANO_Q8MV is active) on
-// eligible trunk Q8_0 dense weight tensors so LLAMA_NANO_Q8MV=1 never intercepts
-// Flash, unrelated architectures, MTP layers, or compute-buffer tensors.
-#define GGML_OP_FLAG_NANO_Q8MV_SKIP (1 << 22)
-#define GGML_WEIGHT_FLAG_NANO_Q8MV  (1 << 23)
+// Opt-in markers on ggml_tensor::flags (bits 0..4 are GGML_TENSOR_FLAG_*, bits 24..28 are
+// GGML_WEIGHT_ROLE_*, bits 29..30 are CUDA Q8P flags):
+//   bit 21: GGML_WEIGHT_FLAG_NANO_Q8MV_HEAD  - shared Nano output head weight (insufficient alone;
+//                                              dispatch requires GGML_OP_FLAG_NANO_Q8MV_ALLOW on the
+//                                              actual MUL_MAT node so MTP, cropped wider eval, and
+//                                              borrowed draft graphs like DFlash can never opt in).
+//   bit 22: GGML_OP_FLAG_NANO_Q8MV_ALLOW     - positive per-op permission stamped directly on the
+//                                              trunk T=1 output MUL_MAT before output scale / LoRA.
+//   bit 23: GGML_WEIGHT_FLAG_NANO_Q8MV       - Nano trunk interior Q8_0 dense weight marker.
+// Set only by NemoChonk Nano loading when LLAMA_NANO_Q8MV is active (and Q8P is inactive).
+#define GGML_WEIGHT_FLAG_NANO_Q8MV_HEAD (1 << 21)
+#define GGML_OP_FLAG_NANO_Q8MV_ALLOW    (1 << 22)
+#define GGML_WEIGHT_FLAG_NANO_Q8MV      (1 << 23)
 
 static inline void ggml_set_nano_q8mv_weight(struct ggml_tensor * t) {
     if (t != NULL) {
@@ -39,24 +44,42 @@ static inline bool ggml_is_nano_q8mv_weight(const struct ggml_tensor * t) {
     return false;
 }
 
-// Per-node opt-out marker set on MUL_MAT ops that must stay on the baseline path
-// (e.g. last-logit-only output projection after GET_ROWS on n_tokens > 1 graphs,
-// or MTP draft-head output projections sharing model.output). Walks src[0] past
-// output scale / LoRA wrappers to reach the underlying GGML_OP_MUL_MAT node.
-static inline void ggml_set_nano_q8mv_skip(struct ggml_tensor * t) {
-    int depth = 0;
-    while (t != NULL && depth < 16) {
-        if (t->op == GGML_OP_MUL_MAT) {
-            t->flags |= GGML_OP_FLAG_NANO_Q8MV_SKIP;
-            return;
-        }
-        t = t->src[0];
-        ++depth;
+static inline void ggml_set_nano_q8mv_head_weight(struct ggml_tensor * t) {
+    if (t != NULL) {
+        t->flags |= GGML_WEIGHT_FLAG_NANO_Q8MV_HEAD;
     }
 }
 
-static inline bool ggml_is_nano_q8mv_skip(const struct ggml_tensor * t) {
-    return t != NULL && (t->flags & GGML_OP_FLAG_NANO_Q8MV_SKIP) != 0;
+static inline bool ggml_is_nano_q8mv_head_weight(const struct ggml_tensor * t) {
+    while (t != NULL) {
+        if ((t->flags & GGML_WEIGHT_FLAG_NANO_Q8MV_HEAD) != 0) {
+            return true;
+        }
+        t = t->view_src;
+    }
+    return false;
+}
+
+static inline void ggml_set_nano_q8mv_allow(struct ggml_tensor * mm) {
+    if (mm != NULL && mm->op == GGML_OP_MUL_MAT) {
+        mm->flags |= GGML_OP_FLAG_NANO_Q8MV_ALLOW;
+    }
+}
+
+static inline bool ggml_is_nano_q8mv_allow(const struct ggml_tensor * mm) {
+    return mm != NULL && (mm->flags & GGML_OP_FLAG_NANO_Q8MV_ALLOW) != 0;
+}
+
+// Positive dispatch check: shared head weights require explicit per-node ALLOW on the actual
+// MUL_MAT node; interior trunk weights only require GGML_WEIGHT_FLAG_NANO_Q8MV.
+static inline bool ggml_nano_q8mv_op_allowed(const struct ggml_tensor * w, const struct ggml_tensor * mm) {
+    if (w == NULL) {
+        return false;
+    }
+    if (ggml_is_nano_q8mv_head_weight(w)) {
+        return mm != NULL && mm->op == GGML_OP_MUL_MAT && ggml_is_nano_q8mv_allow(mm);
+    }
+    return ggml_is_nano_q8mv_weight(w);
 }
 
 // Normalized boolean environment flag parser shared by the CUDA dispatch, server

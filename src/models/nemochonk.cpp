@@ -161,11 +161,17 @@ void llama_model_nemochonk::load_arch_tensors(llama_model_loader & ml) {
             ggml_set_nano_q8mv_weight(t);
         }
     };
+    auto mark_q8mv_head = [&](ggml_tensor * t) {
+        if (mark_q8mv_on && t != nullptr && t->type == GGML_TYPE_Q8_0 &&
+                t->ne[0] >= 256 && (t->ne[0] % 256) == 0 && t->ne[2] == 1 && t->ne[3] == 1) {
+            ggml_set_nano_q8mv_head_weight(t);
+        }
+    };
 
     // the input embedding is a GET_ROWS tensor: it stays in host RAM unless a preset moves it (8-bit in shipped files)
     tok_embd     = create_tensor(tn(LLM_TENSOR_TOKEN_EMBD,   "weight"), {n_embd, n_vocab}, 0);
     output       = create_tensor(tn(LLM_TENSOR_OUTPUT,       "weight"), {n_embd, n_vocab}, 0);
-    mark_q8mv(output);
+    mark_q8mv_head(output);
     output_norm  = create_tensor(tn(LLM_TENSOR_OUTPUT_NORM,  "weight"), {n_embd}, trunk_flags);
     hc_head_read = create_tensor(tn(LLM_TENSOR_HC_HEAD_READ, "weight"), {n_stream}, trunk_flags);
 
@@ -689,10 +695,8 @@ llama_model_nemochonk::graph::graph(const llm_graph_params & params) :
     }
     cb(x, "result_norm", -1);
     res->t_embd = x;
-    res->t_logits = build_lora_mm(model.output, x, model.output_s);
-    if (n_tokens != 1 && ggml_nano_q8mv_active_from_env(getenv("LLAMA_NANO_Q8MV"), getenv("GGML_CUDA_Q8P"))) {
-        ggml_set_nano_q8mv_skip(res->t_logits);
-    }
+    const bool allow_q8mv_head = n_tokens == 1 && ggml_is_nano_q8mv_head_weight(model.output);
+    res->t_logits = build_lora_mm(model.output, x, model.output_s, allow_q8mv_head);
     cb(res->t_logits, "result_output", -1);
 }
 
@@ -769,8 +773,5 @@ llama_model_nemochonk::graph_mtp::graph_mtp(const llm_graph_params & params) :
     res->t_embd = cur;
 
     res->t_logits = build_lora_mm(model.output, cur, model.output_s);
-    if (ggml_nano_q8mv_active_from_env(getenv("LLAMA_NANO_Q8MV"), getenv("GGML_CUDA_Q8P"))) {
-        ggml_set_nano_q8mv_skip(res->t_logits);
-    }
     cb(res->t_logits, "result_output", -1);
 }

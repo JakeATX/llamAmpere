@@ -13,7 +13,7 @@
 bool ggml_cuda_q8dense_enabled();
 bool ggml_cuda_q8dense_splitk_enabled();
 bool ggml_cuda_q8dense_device_ok_id(int device);
-bool ggml_cuda_q8dense_weight_ok(const ggml_tensor * w);
+bool ggml_cuda_q8dense_weight_ok(const ggml_tensor * w, const ggml_tensor * mm = nullptr);
 
 // Single batch-1 MUL_MAT: dst = src0 (Q8_0, [K, M]) x src1 (F32, [K, 1]).
 // Returns false (launching nothing) when disabled or ineligible.
