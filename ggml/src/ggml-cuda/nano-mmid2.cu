@@ -19,10 +19,6 @@
 
 namespace {
 
-static std::atomic<uint64_t> g_nano_mmid2_fires[NANO_MMID2_NUM_FIRES] = {
-    {0}, {0}, {0}, {0}, {0}, {0}, {0}, {0}
-};
-static std::atomic<int>      g_nano_mmid2_force{0}; // 0 = env, 1 = force on, -1 = force off
 static std::atomic<uint32_t> g_nano_mmid2_logged_mask{0};
 
 static bool nano_mmid2_env_master() {
@@ -61,9 +57,8 @@ static nano_mmid2_desc nano_mmid2_make_desc(const ggml_tensor * dst) {
     return nano_mmid2_desc_from_tensor(dst, w_is_host);
 }
 
-static nano_mmid2_policy nano_mmid2_current_policy(int cc) {
+static nano_mmid2_policy nano_mmid2_current_policy(int cc, int force) {
     const int mxfp4_max_tok = std::min<int>(NANO_MMID2_MAX_TOK, get_mmvq_mmid_max_batch(GGML_TYPE_MXFP4, cc));
-    const int force = g_nano_mmid2_force.load(std::memory_order_relaxed);
     if (force > 0) {
         return { true, true, nano_mmid2_aif25_global_on(), mxfp4_max_tok };
     }
@@ -2637,32 +2632,14 @@ static bool nano_mmid2_launch_aif25_large(
 
 } // namespace
 
-bool ggml_cuda_nano_mmid2_enabled(void) {
-    const int force = g_nano_mmid2_force.load(std::memory_order_relaxed);
-    if (force != 0) {
-        return force > 0;
-    }
-    return nano_mmid2_env_master();
-}
-
-bool ggml_cuda_nano_mmid2_supported(const ggml_tensor * dst, int cc) {
-    if (!ggml_cuda_nano_mmid2_enabled()) {
-        return false;
-    }
-    if (!nano_mmid2_device_supported(cc)) {
-        return false;
-    }
-    const nano_mmid2_desc d = nano_mmid2_make_desc(dst);
-    return nano_mmid2_classify(d, nano_mmid2_current_policy(cc), /*require_nonnull_data=*/false) != NANO_MMID2_ROUTE_NONE;
-}
-
 bool ggml_cuda_nano_mmid2_try(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
 #if defined(GGML_USE_HIP) || defined(GGML_USE_MUSA)
     (void) ctx;
     (void) dst;
     return false;
 #else
-    if (!ggml_cuda_nano_mmid2_enabled()) {
+    const int force = ctx.nano_mmid2_force;
+    if (force < 0 || (force == 0 && !nano_mmid2_env_master())) {
         return false;
     }
     const int cc = ggml_cuda_info().devices[ctx.device].cc;
@@ -2670,7 +2647,7 @@ bool ggml_cuda_nano_mmid2_try(ggml_backend_cuda_context & ctx, ggml_tensor * dst
         return false;
     }
     const nano_mmid2_desc d = nano_mmid2_make_desc(dst);
-    const nano_mmid2_route route = nano_mmid2_classify(d, nano_mmid2_current_policy(cc), /*require_nonnull_data=*/true);
+    const nano_mmid2_route route = nano_mmid2_classify(d, nano_mmid2_current_policy(cc, force), /*require_nonnull_data=*/true);
     if (route == NANO_MMID2_ROUTE_NONE) {
         return false;
     }
@@ -2713,7 +2690,8 @@ bool ggml_cuda_nano_mmid2_try(ggml_backend_cuda_context & ctx, ggml_tensor * dst
     }
     if (launched) {
         const int idx = (int) route - 1;
-        g_nano_mmid2_fires[idx].fetch_add(1, std::memory_order_relaxed);
+        static_assert(sizeof(ctx.nano_mmid2_fires) == NANO_MMID2_NUM_FIRES * sizeof(uint64_t));
+        ++ctx.nano_mmid2_fires[idx];
         nano_mmid2_log_once(ctx.device, src0, (int) ids->ne[0], (int) ids->ne[1]);
     }
     return launched;
@@ -2730,28 +2708,34 @@ bool ggml_cuda_nano_mmid2_capable(ggml_backend_t backend) {
     return nano_mmid2_device_supported(ggml_cuda_info().devices[ctx->device].cc);
 }
 
-uint64_t ggml_cuda_nano_mmid2_fire_count(int which) {
+uint64_t ggml_cuda_nano_mmid2_fire_count(ggml_backend_t backend, int which) {
+    GGML_ASSERT(backend && ggml_backend_is_cuda(backend));
+    auto * ctx = static_cast<ggml_backend_cuda_context *>(backend->context);
     if (which == -1) {
         uint64_t sum = 0;
         for (int i = 0; i < NANO_MMID2_NUM_FIRES; ++i) {
-            sum += g_nano_mmid2_fires[i].load(std::memory_order_relaxed);
+            sum += ctx->nano_mmid2_fires[i];
         }
         return sum;
     }
     if (which < 0 || which >= NANO_MMID2_NUM_FIRES) {
         return 0;
     }
-    return g_nano_mmid2_fires[which].load(std::memory_order_relaxed);
+    return ctx->nano_mmid2_fires[which];
 }
 
-void ggml_cuda_nano_mmid2_reset_fire_count(void) {
+void ggml_cuda_nano_mmid2_reset_fire_count(ggml_backend_t backend) {
+    GGML_ASSERT(backend && ggml_backend_is_cuda(backend));
+    auto * ctx = static_cast<ggml_backend_cuda_context *>(backend->context);
     for (int i = 0; i < NANO_MMID2_NUM_FIRES; ++i) {
-        g_nano_mmid2_fires[i].store(0, std::memory_order_relaxed);
+        ctx->nano_mmid2_fires[i] = 0;
     }
 }
 
-void ggml_cuda_nano_mmid2_set_force(int mode) {
-    g_nano_mmid2_force.store(mode, std::memory_order_relaxed);
+void ggml_cuda_nano_mmid2_set_force(ggml_backend_t backend, int mode) {
+    GGML_ASSERT(backend && ggml_backend_is_cuda(backend));
+    auto * ctx = static_cast<ggml_backend_cuda_context *>(backend->context);
+    ctx->nano_mmid2_force = mode;
 }
 
 } // extern "C"

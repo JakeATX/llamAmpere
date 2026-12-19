@@ -5926,10 +5926,6 @@ static bool ggml_cuda_mul_mat_id_needs_sync(const ggml_tensor * dst, const int c
         return true;
     }
 
-    if (ggml_cuda_nano_mmid2_supported(dst, cc)) {
-        return false;
-    }
-
     if (ggml_cuda_is_exl3(src0->type)) {
         return !ggml_cuda_exl3_mul_mat_id_fast(dst);
     }

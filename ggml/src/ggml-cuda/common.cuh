@@ -1731,6 +1731,10 @@ struct ggml_cuda_conv_ring_args {
 };
 
 struct ggml_backend_cuda_context {
+    // fork: routed test controls and host launches belong to one backend, including during capture.
+    int nano_mmid2_force = 0;
+    uint64_t nano_mmid2_fires[8] = {};
+
     int device;
     std::string name;
     cudaEvent_t copy_event = nullptr;

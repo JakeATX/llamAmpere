@@ -17029,10 +17029,10 @@ struct test_nano_mmid2 : public test_mul_mat_id {
         if (!reg) {
             return;
         }
-        typedef void (*reset_fn_t)(void);
+        typedef void (*reset_fn_t)(ggml_backend_t);
         reset_fn_t reset_fn = (reset_fn_t) ggml_backend_reg_get_proc_address(reg, "ggml_cuda_nano_mmid2_reset_fire_count");
         if (reset_fn) {
-            reset_fn();
+            reset_fn(backend);
         }
     }
 
@@ -17046,9 +17046,9 @@ struct test_nano_mmid2 : public test_mul_mat_id {
         }
         typedef bool (*capable_fn_t)(ggml_backend_t);
         auto capable_fn = (capable_fn_t) ggml_backend_reg_get_proc_address(reg, "ggml_cuda_nano_mmid2_capable");
-        typedef uint64_t (*fire_fn_t)(int);
-        typedef void     (*reset_fn_t)(void);
-        typedef void     (*force_fn_t)(int);
+        typedef uint64_t (*fire_fn_t)(ggml_backend_t, int);
+        typedef void     (*reset_fn_t)(ggml_backend_t);
+        typedef void     (*force_fn_t)(ggml_backend_t, int);
         fire_fn_t  fire_fn  = (fire_fn_t)  ggml_backend_reg_get_proc_address(reg, "ggml_cuda_nano_mmid2_fire_count");
         reset_fn_t reset_fn = (reset_fn_t) ggml_backend_reg_get_proc_address(reg, "ggml_cuda_nano_mmid2_reset_fire_count");
         force_fn_t force_fn = (force_fn_t) ggml_backend_reg_get_proc_address(reg, "ggml_cuda_nano_mmid2_set_force");
@@ -17073,8 +17073,8 @@ struct test_nano_mmid2 : public test_mul_mat_id {
         const bool aif_disabled = is_aif && !env_bool("GGML_CUDA_AIF25_V3", true);
 
         // 1. Check the env-driven initial evaluation just completed by eval().
-        const uint64_t env_total = fire_fn(-1);
-        const uint64_t env_exp   = (expected_fire_idx >= 0) ? fire_fn(expected_fire_idx) : 0;
+        const uint64_t env_total = fire_fn(backend, -1);
+        const uint64_t env_exp   = (expected_fire_idx >= 0) ? fire_fn(backend, expected_fire_idx) : 0;
         const bool expect_env_fire = capable && (expected_fire_idx >= 0) && env_master && env_sub && !aif_disabled;
         if (expect_env_fire) {
             if (env_exp < 1 || env_total != env_exp) {
@@ -17092,8 +17092,9 @@ struct test_nano_mmid2 : public test_mul_mat_id {
         // 2. In-process stock (force=-1) vs NANO_MMID2 (force=+1) A/B + CUDA graph replay check.
         struct force_guard {
             force_fn_t fn;
-            ~force_guard() { fn(0); }
-        } guard { force_fn };
+            ggml_backend_t backend;
+            ~force_guard() { fn(backend, 0); }
+        } guard { force_fn, backend };
 
         static std::atomic<uint64_t> seq{0};
         const size_t nb = ggml_nbytes(out_tensor);
@@ -17122,31 +17123,38 @@ struct test_nano_mmid2 : public test_mul_mat_id {
         ggml_graph_add_node(gf_on,  &node_on);
 
         // Stock run (force = -1)
-        force_fn(-1);
-        reset_fn();
+        force_fn(backend, -1);
+        reset_fn(backend);
         ggml_backend_tensor_set(out_tensor, poison.data(), 0, nb);
         if (ggml_backend_graph_compute(backend, gf_off) != GGML_STATUS_SUCCESS) {
             printf("[NANO_MMID2] stock graph_compute failed ");
             return false;
         }
         ggml_backend_synchronize(backend);
-        if (fire_fn(-1) != 0) {
-            printf("[NANO_MMID2] fired under force=-1: total=%llu ", (unsigned long long) fire_fn(-1));
+        if (fire_fn(backend, -1) != 0) {
+            printf("[NANO_MMID2] fired under force=-1: total=%llu ", (unsigned long long) fire_fn(backend, -1));
             return false;
         }
         ggml_backend_tensor_get(out_tensor, out_off.data(), 0, nb);
 
-        // NANO_MMID2 run (force = +1)
-        force_fn(1);
-        reset_fn();
+        force_fn(backend, 1);
+        reset_fn(backend);
+        ggml_backend_ptr peer;
+        if (capable && type_a == GGML_TYPE_MXFP4 && n_mats == 512 && n == 1 && b) {
+            peer.reset(ggml_backend_dev_init(ggml_backend_get_device(backend), nullptr));
+            if (!peer) {
+                return false;
+            }
+            force_fn(peer.get(), -1);
+        }
         ggml_backend_tensor_set(out_tensor, poison.data(), 0, nb);
         if (ggml_backend_graph_compute(backend, gf_on) != GGML_STATUS_SUCCESS) {
             printf("[NANO_MMID2] nano_mmid2 graph_compute failed ");
             return false;
         }
         ggml_backend_synchronize(backend);
-        const uint64_t on_total = fire_fn(-1);
-        const uint64_t on_exp   = (expected_fire_idx >= 0) ? fire_fn(expected_fire_idx) : 0;
+        const uint64_t on_total = fire_fn(backend, -1);
+        const uint64_t on_exp   = (expected_fire_idx >= 0) ? fire_fn(backend, expected_fire_idx) : 0;
         ggml_backend_tensor_get(out_tensor, out_on.data(), 0, nb);
         if (!capable || expected_fire_idx < 0 || aif_disabled) {
             if (on_total != 0) {
@@ -17168,8 +17176,8 @@ struct test_nano_mmid2 : public test_mul_mat_id {
                 ggml_backend_tensor_set(x_t, x_tiny.data(), 0, x_nb);
 
                 std::vector<uint8_t> u_off(nb), u_on(nb);
-                force_fn(-1);
-                reset_fn();
+                force_fn(backend, -1);
+                reset_fn(backend);
                 ggml_backend_tensor_set(out_tensor, poison.data(), 0, nb);
                 if (ggml_backend_graph_compute(backend, gf_off) != GGML_STATUS_SUCCESS) {
                     ggml_backend_tensor_set(x_t, x_orig.data(), 0, x_nb);
@@ -17179,8 +17187,8 @@ struct test_nano_mmid2 : public test_mul_mat_id {
                 ggml_backend_synchronize(backend);
                 ggml_backend_tensor_get(out_tensor, u_off.data(), 0, nb);
 
-                force_fn(1);
-                reset_fn();
+                force_fn(backend, 1);
+                reset_fn(backend);
                 ggml_backend_tensor_set(out_tensor, poison.data(), 0, nb);
                 if (ggml_backend_graph_compute(backend, gf_on) != GGML_STATUS_SUCCESS) {
                     ggml_backend_tensor_set(x_t, x_orig.data(), 0, x_nb);
@@ -17188,7 +17196,7 @@ struct test_nano_mmid2 : public test_mul_mat_id {
                     return false;
                 }
                 ggml_backend_synchronize(backend);
-                const uint64_t u_fires = fire_fn(-1);
+                const uint64_t u_fires = fire_fn(backend, -1);
                 ggml_backend_tensor_get(out_tensor, u_on.data(), 0, nb);
                 ggml_backend_tensor_set(x_t, x_orig.data(), 0, x_nb);
 
@@ -17220,6 +17228,21 @@ struct test_nano_mmid2 : public test_mul_mat_id {
             printf("[NANO_MMID2] expected single fire on idx=%d, got idx=%llu total=%llu ",
                    expected_fire_idx, (unsigned long long) on_exp, (unsigned long long) on_total);
             return false;
+        }
+
+        if (peer) {
+            reset_fn(peer.get());
+            ggml_backend_tensor_set(out_tensor, poison.data(), 0, nb);
+            if (ggml_backend_graph_compute(peer.get(), gf_off) != GGML_STATUS_SUCCESS ||
+                    fire_fn(peer.get(), -1) != 0 || fire_fn(backend, -1) != 1) {
+                printf("[NANO_MMID2] backend override or counter leaked across contexts ");
+                return false;
+            }
+            ggml_backend_tensor_get(out_tensor, out_replay.data(), 0, nb);
+            if (out_replay != out_off) {
+                return false;
+            }
+            peer.reset();
         }
 
         // Verify finiteness + exact 0.0f on skipped routes

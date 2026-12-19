@@ -10,8 +10,6 @@
 
 // Opt-in high-bandwidth Ampere (sm_80+) routed-expert MUL_MAT_ID kernels for MXFP4 and AIF25_V3 / AIF25_V3_128.
 // Controlled by LLAMA_NANO_MMID2=1 (default OFF; flag-off path is 100% byte-identical to stock).
-bool ggml_cuda_nano_mmid2_enabled(void);
-bool ggml_cuda_nano_mmid2_supported(const ggml_tensor * dst, int cc);
 bool ggml_cuda_nano_mmid2_try(ggml_backend_cuda_context & ctx, ggml_tensor * dst);
 #endif
 
@@ -28,10 +26,10 @@ bool ggml_cuda_nano_mmid2_try(ggml_backend_cuda_context & ctx, ggml_tensor * dst
 extern "C" {
 #endif
 GGML_BACKEND_API bool     ggml_cuda_nano_mmid2_capable(ggml_backend_t backend);
-GGML_BACKEND_API uint64_t ggml_cuda_nano_mmid2_fire_count(int which);
-GGML_BACKEND_API void     ggml_cuda_nano_mmid2_reset_fire_count(void);
+GGML_BACKEND_API uint64_t ggml_cuda_nano_mmid2_fire_count(ggml_backend_t backend, int which);
+GGML_BACKEND_API void     ggml_cuda_nano_mmid2_reset_fire_count(ggml_backend_t backend);
 // Test-only override: mode 0 = use env (default), 1 = force ON, -1 = force OFF.
-GGML_BACKEND_API void     ggml_cuda_nano_mmid2_set_force(int mode);
+GGML_BACKEND_API void     ggml_cuda_nano_mmid2_set_force(ggml_backend_t backend, int mode);
 #ifdef __cplusplus
 }
 #endif
