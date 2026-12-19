@@ -445,7 +445,8 @@ bool ggml_cpu_exl3_nt_supports(const ggml_tensor * dst) {
             mids->ne[2] != 1 || mids->ne[3] != 1 || x->ne[2] != mids->ne[1] ||
             x->ne[1] < 1 || mids->ne[0] % x->ne[1] != 0 ||
             dst->ne[0] % had_size || dst->ne[1] != mids->ne[0] || dst->ne[2] != mids->ne[1] || dst->ne[3] != 1) return false;
-        if (!svh || !suh) return true; // loader placement probe: scale/sign tensors not attached yet
+        if (!svh && !suh) return true; // loader placement probe: scale/sign tensors not attached yet
+        if (!svh || !suh) return false;
         return auxiliary_shape(svh, svh->ne[0], svh->ne[1]) && auxiliary_shape(suh, x->ne[0], suh->ne[1]) &&
             svh->ne[0] % had_size == 0 && svh->ne[1] == suh->ne[1] && dst->ne[0] == svh->ne[0];
     }
@@ -453,10 +454,12 @@ bool ggml_cpu_exl3_nt_supports(const ggml_tensor * dst) {
         const auto * ids = dst->src[2];
         if (!ids || ids->type != GGML_TYPE_I32 || ids->nb[0] != sizeof(int32_t) ||
             ids->ne[2] != 1 || ids->ne[3] != 1 || x->ne[2] != ids->ne[1] ||
-            x->ne[1] < 1 || ids->ne[0] % x->ne[1] != 0) return false;
-    } else if (x->ne[2] != w->ne[2]) {
+            x->ne[1] < 1 || ids->ne[0] % x->ne[1] != 0 ||
+            dst->ne[1] != ids->ne[0] || dst->ne[2] != ids->ne[1]) return false;
+    } else if (x->ne[2] != w->ne[2] || dst->ne[1] != x->ne[1] || dst->ne[2] != x->ne[2]) {
         return false;
     }
+    if (dst->ne[0] != w->ne[1] || dst->ne[3] != 1) return false;
     // Loader placement probes precede attachment of the scale/sign tensors.
     return (!svh && !suh) || (auxiliary_shape(svh, w->ne[1], w->ne[2]) &&
                                auxiliary_shape(suh, w->ne[0], w->ne[2]));
@@ -512,11 +515,11 @@ void ggml_cpu_exl3_nt_compute(const ggml_compute_params * params, ggml_tensor * 
         uint64_t entry;
         std::memcpy(&entry, mix_entries + expert, sizeof(entry));
         const int k2 = int(entry & 0xffu);
-        const size_t offset = size_t(entry >> 8), span = size_t(n/16)*size_t(k/16)*16*size_t(k2);
+        const uint64_t offset = entry >> 8, span = uint64_t(n/16)*uint64_t(k/16)*16*uint64_t(k2);
         GGML_ASSERT(k2 >= 1 && k2 <= 16 && dot_kernels[cb][k2-1] && offset % 128 == 0 &&
                     offset >= ggml_exl3_mix_header_bytes(n_expert) &&
-                    offset <= size_t(w->ne[0]) && span <= size_t(w->ne[0]) - offset);
-        return expert_dot{dot_kernels[cb][k2-1], static_cast<const uint8_t *>(w->data) + offset};
+                    offset <= uint64_t(w->ne[0]) && span <= uint64_t(w->ne[0]) - offset);
+        return expert_dot{dot_kernels[cb][k2-1], static_cast<const uint8_t *>(w->data) + size_t(offset)};
     };
     const int64_t shared = shared_rows(dst);
     float * transformed = static_cast<float *>(params->wdata);

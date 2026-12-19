@@ -145,6 +145,11 @@ static bool run_mixblob(ggml_backend_t backend, int tokens, int lanes, int k, in
     svh->ne[0]--;
     GGML_ASSERT(!ggml_backend_supports_op(backend, y));
     svh->ne[0]++;
+    y->src[4] = nullptr; // exactly one of the scale / sign tensors attached
+    GGML_ASSERT(!ggml_backend_supports_op(backend, y));
+    y->src[4] = suh; y->src[3] = nullptr;
+    GGML_ASSERT(!ggml_backend_supports_op(backend, y));
+    y->src[3] = svh;
     {   // undersized outputs must be declined, with and without the scale/sign tensors attached
         auto * bad_a = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, n, 1, tokens);
         auto * bad_b = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, n, topk, tokens > 1 ? 1 : 2);
@@ -370,6 +375,15 @@ static bool run(ggml_backend_t backend, int bits, int cb, bool grouped, int toke
         w->ne[0] -= 16;
         GGML_ASSERT(!ggml_backend_supports_op(backend, y));
         w->ne[0] += 16;
+        // undersized destinations must be declined (the executor writes n * rows floats)
+        for (int d = 0; d < 3; ++d) {
+            const int64_t shrink = d == 0 ? 128 : 1;
+            if (y->ne[d] <= shrink) continue;
+            y->ne[d] -= shrink;
+            GGML_ASSERT(!ggml_backend_supports_op(backend, y));
+            y->ne[d] += shrink;
+        }
+        GGML_ASSERT(ggml_backend_supports_op(backend, y));
     }
     auto * buffer = ggml_backend_alloc_ctx_tensors(ctx, backend);
     GGML_ASSERT(buffer);
