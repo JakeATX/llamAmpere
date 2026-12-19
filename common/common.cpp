@@ -3442,7 +3442,8 @@ common_init_result::common_init_result(common_params & params, bool model_only) 
             const bool explicit_size = cparams.moe_cache_size != 0 && cparams.moe_cache_size != SIZE_MAX;
             const bool auto_cache = cparams.moe_cache_size == 0 && cparams.moe_cache_mode != LLAMA_MOE_CACHE_MODE_OFF &&
                     !(auto_env && strcmp(auto_env, "0") == 0);
-            const bool incompatible = env_set("LLAMA_MOE_CACHE_TRACE") || env_on("LLAMA_MOE_CACHE_ROUND") || env_on("LLAMA_MOE_CACHE_FEWROW_CPU") ||
+            const bool layers_filtered = env_set("LLAMA_MOE_CACHE_LAYERS"); // a layer list may select no expert layer at all: the 45 GiB would be spent for nothing
+            const bool incompatible = layers_filtered || env_set("LLAMA_MOE_CACHE_TRACE") || env_on("LLAMA_MOE_CACHE_ROUND") || env_on("LLAMA_MOE_CACHE_FEWROW_CPU") ||
                     (ssd && ssd[0] && atof(ssd) > 0.0) || env_on("GGML_CUDA_NO_PINNED") || cparams.moe_cache_cpu_share > 0.0f;
             mparams.moe_cache_expected = !model_only && (explicit_size || auto_cache) && !incompatible;
         }
