@@ -1072,7 +1072,10 @@ endif()
 # fork ONEGRAPH (#101): doorbell handshake of ggml_moe_og_slots vs a host worker (not a ctest: needs a GPU)
 if (TARGET ggml-cuda)
     llama_build(test-moe-onegraph.cpp)
-    llama_build(test-moe-og-exact.cpp)
+    if (NOT WIN32 OR NOT BUILD_SHARED_LIBS)
+        llama_build(test-moe-og-exact.cpp)
+        target_include_directories(test-moe-og-exact PRIVATE ${PROJECT_SOURCE_DIR}/src)
+    endif()
 endif()
 
 # libmtmd

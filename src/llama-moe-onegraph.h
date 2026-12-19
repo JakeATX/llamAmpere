@@ -75,6 +75,10 @@ struct llama_moe_og {
                               uint64_t reconciled_slots = 0, uint64_t reconciled_bytes = 0);
     void record_verify_unsupported(int32_t reason);
     bool has_error() const { return ring != nullptr && ggml_moe_og_load_acq(&ring->error) != 0; }
+    bool get_exact_stats(ggml_moe_og_exact_stats & out) const;
+    llama_moe_og_verify_stats get_verify_stats();
+    ggml_tensor * dev_map() const { return map; }
+    ggml_tensor * dev_ctrl() const { return ctrl; }
 
     // the lookup node of layer visit `layer` (map row `row`) for ids [n_ids]
     ggml_tensor * slots(ggml_context * ctx, ggml_tensor * ids, int32_t row, int32_t layer, int32_t n_slots, int32_t n_used) const;

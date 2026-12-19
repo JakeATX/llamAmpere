@@ -1,422 +1,64 @@
-// Exact router-first overlapped MoE miss copy (LLAMA_NANO_EXACT_PF=1) GPU verification test.
-// Compares the unified two-phase overlapped path (EXACT_BEGIN + concurrent compute + EXACT_WAIT)
-// against the existing synchronous ONEGRAPH path (GGML_MOE_OG_MODE_SLOTS) on the first GPU:
-//   1. All-hits N=1 top-10 parity (50 rounds): exact slot parity, 0 misses, 0 copied bytes.
-//   2. Mixed hits/misses N=1 top-10 with LRU eviction & concurrent matmul compute (200 rounds,
-//      CUDA graph capture & replay): exact slot, map, and bank-byte parity vs legacy ONEGRAPH;
-//      verifies exact_hits == misses, copied_experts == misses, copied_bytes == misses * EB, still_missing == 0.
-//   3. Multi-layer 4-layer single-graph chain with shared bank & cross-layer evictions (80 replays):
-//      verifies bank-slot consumer reads exact bytes before layer L+1 can evict them (0 race/corruption).
-//   4. Non-16B-aligned copy size parity (4,099 B/expert).
-//   5. Timeout safety (no hang, in-range slots, ring->error & still_missing set) and unjoined BEGIN safety.
-//   6. Projection-level pipelining (Section 7.3, 100 rounds): separate up_bank & down_bank, WAIT_UP ->
-//      up consumer + concurrent matmul -> WAIT_DOWN -> down consumer; verifies bit-exact up & down rows,
-//      0 duplicate/skipped bytes (copied_bytes == misses * (EB_UP + EB_DN)), up_ready+up_waited == miss_layers.
-//   7. Verify-aware MTP multi-row admission (Section 9, 3-row x top-10 = 30 IDs, CUDA graph replay):
-//      verifies guaranteed row-0 & multi-row reused misses enter permanent map, single-row speculative-only
-//      misses copy into temporary staging slots [n_slots, n_slots + n_vstage) with ZERO permanent eviction
-//      or map mutation, passive speculative hits do not reorder LRU, clock advances by 1 (not 3), and all
-//      30 rows read bit-exact weights from the unified bank.
-// Exits 0 with SKIP if no GPU is available.
+// Production GPU verification suite for exact router-first overlapped MoE miss copy (LLAMA_NANO_EXACT_PF=1).
+// Uses ONLY production builders (llama_moe_og_exact_build_*), production host worker (llama_moe_og),
+// production ClassLRU planner/reconciliation (moe_cache_lru), and production scheduler splits (ggml_backend_sched)
+// against an independent accepted-only reference.
+//
+// Requires an actual CUDA GPU (fails non-zero if unavailable; NEVER silently skips).
+//
+// Coverage:
+//   1. Blocker #8 bidirectional protocol handshake (proto_info_v2, host_alias_v2 rejection matrix) +
+//      Should-Fix #2 backend supports_op negative validation (64B ctrl, strided map, OOB row, alignment, divisibility, mode).
+//   2. Production N=1 whole-expert overlap vs legacy demand ONEGRAPH (200 rounds, captured replay proof via
+//      candidate-only ggml_cuda_graph_replay_count, PROFILE=0 zero arrival-marker check + PROFILE=1 timing check).
+//   3. Multi-layer 4-layer single-graph chain with pooled evictions & 5x ring wrap (320 records, captured replay).
+//   4. Projection-level pipelining (WAIT_UP -> up consumer + concurrent compute -> WAIT_DOWN -> down consumer,
+//      100 rounds, captured replay, PROFILE=1) + non-16B-aligned tail copy parity (4,099 B/expert).
+//   5. Blocker #4 forced scheduler splits across BOTH Split Point A (BEGIN..WAIT_UP) and Split Point B
+//      (WAIT_UP..WAIT_DOWN) using real {CUDA, CPU} ggml_backend_sched (eager + repeated replays).
+//   6. Blocker #3 GPU fault-injection & timeout safety with race-free RAII fault_worker_guard:
+//      up-only, duplicate up, truncated down, wrong slot, verify missing down, and 50 ms timeout.
+//   7. Blocker #7 production acceptance-aware MTP verify parity on GPU vs independent accepted-only reference:
+//      Astra A-vs-B victim test, widths 2..6 with 30 & 50 staging slots, 0/partial/full acceptance, duplicate routes,
+//      GPU bank byte parity, dev_map parity, and positive captured replay count.
+//   8. Two independent CUDA contexts on one GPU (B4/S4 context isolation & clean teardown).
 
 #include "ggml.h"
 #include "ggml-alloc.h"
 #include "ggml-backend.h"
 #include "ggml-moe-onegraph.h"
+#include "llama-moe-cache-lru.h"
+#include "llama-moe-og-exact.h"
+#include "llama-moe-onegraph.h"
 
+#include <algorithm>
 #include <atomic>
 #include <chrono>
+#include <cmath>
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
-#include <list>
+#include <functional>
+#include <memory>
 #include <thread>
-#include <unordered_map>
 #include <vector>
 
 #define CHECK(c) do { if (!(c)) { fprintf(stderr, "FAIL %s:%d: %s\n", __FILE__, __LINE__, #c); return 1; } } while (0)
 
-static constexpr int N_EXPERT = 512;
-static constexpr int N_ROWS   = 4;
-static constexpr int N_SLOTS  = 128; // 25% of 512 experts per row (or pooled across 4 rows in test 3)
-static constexpr int N_USED   = 10;  // Nano top-10
-static constexpr int EMPTY    = N_SLOTS;
-
-// Local node builder matching llama_moe_og_exact_build_{begin,wait} (avoids private libllama symbols on Windows DLL).
-static ggml_tensor * make_exact_node(
-        ggml_context * ctx,
-        ggml_tensor  * src0,
-        ggml_tensor  * map,
-        ggml_tensor  * ctrl,
-        void         * ring_dev,
-        int32_t        row,
-        int32_t        layer,
-        int32_t        n_slots,
-        int32_t        n_used,
-        int32_t        timeout_ms,
-        int32_t        op_mode,
-        ggml_tensor  * src3 = nullptr) {
-    ggml_tensor * node = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, ggml_nelements(src0));
-    int32_t op_p[8] = { row, layer, n_slots, n_used, timeout_ms, op_mode, 0, 0 };
-    const int64_t ring_i = (int64_t) (intptr_t) ring_dev;
-    memcpy(op_p + 6, &ring_i, sizeof(ring_i));
-    memcpy(node->op_params, op_p, sizeof(op_p));
-    node->op     = GGML_OP_MOE_OG_SLOTS;
-    node->src[0] = src0;
-    node->src[1] = map;
-    node->src[2] = ctrl;
-    node->src[3] = src3;
-    return node;
-}
-
-static ggml_tensor * make_exact_begin(
-        ggml_context * ctx, ggml_tensor * ids, ggml_tensor * map, ggml_tensor * ctrl,
-        void * ring_dev, int32_t row, int32_t layer, int32_t n_slots, int32_t n_used, int32_t timeout_ms,
-        ggml_tensor * down_bank = nullptr, ggml_tensor * up_bank = nullptr, bool proj_pipe = false) {
-    ggml_tensor * node = make_exact_node(ctx, ids, map, ctrl, ring_dev, row, layer, n_slots, n_used, timeout_ms, GGML_MOE_OG_MODE_EXACT_BEGIN, down_bank);
-    node->src[4] = up_bank;
-    const int32_t flags = proj_pipe ? GGML_MOE_OG_EXACT_FLAG_PROJ_PIPE : 0;
-    memcpy((int32_t *) node->op_params + 8, &flags, sizeof(flags));
-    return node;
-}
-
-static ggml_tensor * make_exact_wait(
-        ggml_context * ctx, ggml_tensor * begin_slots, ggml_tensor * map, ggml_tensor * ctrl,
-        void * ring_dev, int32_t row, int32_t layer, int32_t n_slots, int32_t n_used, int32_t timeout_ms,
-        ggml_tensor * ids_keep = nullptr) {
-    return make_exact_node(ctx, begin_slots, map, ctrl, ring_dev, row, layer, n_slots, n_used, timeout_ms, GGML_MOE_OG_MODE_EXACT_WAIT, ids_keep);
-}
-
-static ggml_tensor * make_exact_wait_up(
-        ggml_context * ctx, ggml_tensor * begin_slots, ggml_tensor * map, ggml_tensor * ctrl,
-        void * ring_dev, int32_t row, int32_t layer, int32_t n_slots, int32_t n_used, int32_t timeout_ms,
-        ggml_tensor * ids_keep = nullptr) {
-    return make_exact_node(ctx, begin_slots, map, ctrl, ring_dev, row, layer, n_slots, n_used, timeout_ms, GGML_MOE_OG_MODE_EXACT_WAIT_UP, ids_keep);
-}
-
-static ggml_tensor * make_exact_wait_down(
-        ggml_context * ctx, ggml_tensor * up_slots, ggml_tensor * map, ggml_tensor * ctrl,
-        void * ring_dev, int32_t row, int32_t layer, int32_t n_slots, int32_t n_used, int32_t timeout_ms) {
-    return make_exact_node(ctx, up_slots, map, ctrl, ring_dev, row, layer, n_slots, n_used, timeout_ms, GGML_MOE_OG_MODE_EXACT_WAIT_DOWN);
-}
-
-static ggml_tensor * make_exact_verify(
-        ggml_context * ctx, ggml_tensor * ids, ggml_tensor * map, ggml_tensor * ctrl,
-        void * ring_dev, int32_t row, int32_t layer, int32_t n_slots, int32_t n_used, int32_t timeout_ms,
-        ggml_tensor * down_bank = nullptr, ggml_tensor * up_bank = nullptr) {
-    ggml_tensor * node = make_exact_node(ctx, ids, map, ctrl, ring_dev, row, layer, n_slots, n_used, timeout_ms, GGML_MOE_OG_MODE_EXACT_VERIFY, down_bank);
-    node->src[4] = up_bank;
-    const int32_t guar = 1;
-    memcpy((int32_t *) node->op_params + 8, &guar, sizeof(guar));
-    return node;
-}
-
-// Deterministic simple pooled LRU matching ONEGRAPH host worker behavior (distinct keys in upd[]).
-struct simple_lru {
-    int n_rows   = 0;
-    int n_expert = 0;
-    int n_slots  = 0;
-    std::vector<int32_t> map;    // [n_rows * n_expert]
-    std::vector<int32_t> key_of; // [n_slots]
-    std::list<int32_t>   order;  // front = LRU, back = MRU
-    std::vector<std::list<int32_t>::iterator> pos;
-
-    void init(int rows, int experts, int slots) {
-        n_rows   = rows;
-        n_expert = experts;
-        n_slots  = slots;
-        map.assign((size_t) rows * experts, slots);
-        key_of.assign(slots, -1);
-        order.clear();
-        pos.resize(slots);
-        for (int s = 0; s < slots; ++s) {
-            order.push_back(s);
-            pos[s] = std::prev(order.end());
-        }
+static void set_env_var(const char * k, const char * v) {
+#if defined(_WIN32)
+    _putenv_s(k, v ? v : "");
+#else
+    if (v) {
+        setenv(k, v, 1);
+    } else {
+        unsetenv(k);
     }
+#endif
+}
 
-    void touch(int s) {
-        order.erase(pos[s]);
-        order.push_back(s);
-        pos[s] = std::prev(order.end());
-    }
-
-    // Plans one lookup; writes upd[] (deduped by key) and copy[] into out.
-    void serve(const ggml_moe_og_rec & rec,
-               ggml_moe_og_rec * out,
-               const uint8_t * host_dev_base,
-               uint8_t * bank_dev_base,
-               size_t expert_bytes) {
-        std::vector<int32_t> uniq;
-        std::vector<uint8_t> seen(n_expert, 0);
-        for (int i = 0; i < rec.n_ids; ++i) {
-            const int e = rec.ids[i];
-            if (e >= 0 && e < n_expert && !seen[e]) {
-                seen[e] = 1;
-                uniq.push_back(e);
-            }
-        }
-        std::vector<int32_t> misses;
-        for (int e : uniq) {
-            const int key = rec.row * n_expert + e;
-            const int s = map[key];
-            if (s < n_slots) {
-                touch(s);
-            } else {
-                misses.push_back(e);
-            }
-        }
-        std::unordered_map<int32_t, int32_t> upds;
-        int nc = 0;
-        for (int e : misses) {
-            int victim = -1;
-            for (int cand : order) {
-                const int k = key_of[cand];
-                if (k < 0 || (k / n_expert) != rec.row || !seen[k % n_expert]) {
-                    victim = cand;
-                    break;
-                }
-            }
-            GGML_ASSERT(victim >= 0);
-            if (key_of[victim] >= 0) {
-                const int old_k = key_of[victim];
-                map[old_k]  = n_slots;
-                upds[old_k] = n_slots;
-            }
-            const int key = rec.row * n_expert + e;
-            key_of[victim] = key;
-            map[key]       = victim;
-            upds[key]      = victim;
-            touch(victim);
-            out->copy[nc].src   = (uint64_t) (uintptr_t) (host_dev_base + (size_t) (rec.row * n_expert + e) * expert_bytes);
-            out->copy[nc].dst   = (uint64_t) (uintptr_t) (bank_dev_base + (size_t) victim * expert_bytes);
-            out->copy[nc].bytes = (uint64_t) expert_bytes;
-            nc++;
-        }
-        int nu = 0;
-        for (const auto & kv : upds) {
-            out->upd[nu][0] = kv.first;
-            out->upd[nu][1] = kv.second;
-            nu++;
-        }
-        out->n_copy = nc;
-        out->n_upd  = nu;
-    }
-
-    // Two-projection variant matching og_serve() order: all up copies first, then all down copies.
-    void serve_two_proj(const ggml_moe_og_rec & rec,
-                        ggml_moe_og_rec * out,
-                        const uint8_t * host_up_dev,
-                        uint8_t * bank_up_dev,
-                        size_t up_bytes,
-                        const uint8_t * host_dn_dev,
-                        uint8_t * bank_dn_dev,
-                        size_t dn_bytes) {
-        std::vector<int32_t> uniq;
-        std::vector<uint8_t> seen(n_expert, 0);
-        for (int i = 0; i < rec.n_ids; ++i) {
-            const int e = rec.ids[i];
-            if (e >= 0 && e < n_expert && !seen[e]) {
-                seen[e] = 1;
-                uniq.push_back(e);
-            }
-        }
-        std::vector<int32_t> misses;
-        for (int e : uniq) {
-            const int key = rec.row * n_expert + e;
-            const int s = map[key];
-            if (s < n_slots) {
-                touch(s);
-            } else {
-                misses.push_back(e);
-            }
-        }
-        std::unordered_map<int32_t, int32_t> upds;
-        std::vector<std::pair<int32_t, int32_t>> fills;
-        fills.reserve(misses.size());
-        for (int e : misses) {
-            int victim = -1;
-            for (int cand : order) {
-                const int k = key_of[cand];
-                if (k < 0 || (k / n_expert) != rec.row || !seen[k % n_expert]) {
-                    victim = cand;
-                    break;
-                }
-            }
-            GGML_ASSERT(victim >= 0);
-            if (key_of[victim] >= 0) {
-                const int old_k = key_of[victim];
-                map[old_k]  = n_slots;
-                upds[old_k] = n_slots;
-            }
-            const int key = rec.row * n_expert + e;
-            key_of[victim] = key;
-            map[key]       = victim;
-            upds[key]      = victim;
-            touch(victim);
-            fills.emplace_back(e, victim);
-        }
-        int nc = 0;
-        for (const auto & fv : fills) {
-            out->copy[nc].src   = (uint64_t) (uintptr_t) (host_up_dev + (size_t) (rec.row * n_expert + fv.first) * up_bytes);
-            out->copy[nc].dst   = (uint64_t) (uintptr_t) (bank_up_dev + (size_t) fv.second * up_bytes);
-            out->copy[nc].bytes = (uint64_t) up_bytes;
-            nc++;
-        }
-        for (const auto & fv : fills) {
-            out->copy[nc].src   = (uint64_t) (uintptr_t) (host_dn_dev + (size_t) (rec.row * n_expert + fv.first) * dn_bytes);
-            out->copy[nc].dst   = (uint64_t) (uintptr_t) (bank_dn_dev + (size_t) fv.second * dn_bytes);
-            out->copy[nc].bytes = (uint64_t) dn_bytes;
-            nc++;
-        }
-        int nu = 0;
-        for (const auto & kv : upds) {
-            out->upd[nu][0] = kv.first;
-            out->upd[nu][1] = kv.second;
-            nu++;
-        }
-        out->n_copy = nc;
-        out->n_upd  = nu;
-    }
-
-    // Verify-aware multi-row MTP admission planner matching moe_cache_lru::plan_verify() (Section 9).
-    struct verify_counts {
-        uint64_t lookups        = 0;
-        uint64_t clock          = 0;
-        uint64_t hits_touch     = 0;
-        uint64_t hits_passive   = 0;
-        uint64_t admit_row0     = 0;
-        uint64_t admit_reuse    = 0;
-        uint64_t staged_spec    = 0;
-        uint64_t stage_overflow = 0;
-    };
-
-    void serve_verify(const ggml_moe_og_rec & rec,
-                      ggml_moe_og_rec * out,
-                      ggml_moe_og_rec_ext * out_ext,
-                      int32_t n_vstage,
-                      const uint8_t * host_dev_base,
-                      uint8_t * bank_dev_base,
-                      size_t expert_bytes,
-                      verify_counts & vc) {
-        struct ent { int32_t e; int32_t first_row; int32_t row_count; uint64_t mask; };
-        std::vector<ent> entries;
-        std::vector<uint8_t> seen(n_expert, 0);
-        for (int i = 0; i < rec.n_ids; ++i) {
-            const int e = rec.ids[i];
-            if (e < 0 || e >= n_expert) { continue; }
-            const int r = i / rec.n_used;
-            const uint64_t bit = r < 64 ? (1ULL << r) : 0ULL;
-            int idx = -1;
-            for (int j = 0; j < (int) entries.size(); ++j) {
-                if (entries[j].e == e) { idx = j; break; }
-            }
-            if (idx < 0) {
-                seen[e] = 1;
-                entries.push_back({ e, r, 1, bit });
-            } else {
-                if (r < entries[idx].first_row) { entries[idx].first_row = r; }
-                if (bit && (entries[idx].mask & bit) == 0ULL) {
-                    entries[idx].mask |= bit;
-                    entries[idx].row_count++;
-                }
-            }
-        }
-        std::vector<int32_t> perm_misses, spec_misses;
-        for (const auto & x : entries) {
-            const int key = rec.row * n_expert + x.e;
-            const int s = map[key];
-            if (s < n_slots) {
-                if (x.first_row == 0 || x.row_count >= 2) {
-                    touch(s);
-                    vc.hits_touch++;
-                } else {
-                    vc.hits_passive++;
-                }
-            } else if (x.first_row == 0) {
-                perm_misses.push_back(x.e);
-                vc.admit_row0++;
-            } else if (x.row_count >= 2) {
-                perm_misses.push_back(x.e);
-                vc.admit_reuse++;
-            } else {
-                spec_misses.push_back(x.e);
-            }
-        }
-        if ((int32_t) spec_misses.size() > n_vstage) {
-            for (size_t i = (size_t) n_vstage; i < spec_misses.size(); ++i) {
-                perm_misses.push_back(spec_misses[i]);
-                vc.stage_overflow++;
-            }
-            spec_misses.resize((size_t) n_vstage);
-        }
-        std::unordered_map<int32_t, int32_t> upds;
-        int nc = 0;
-        for (int e : perm_misses) {
-            int victim = -1;
-            for (int cand : order) {
-                const int k = key_of[cand];
-                if (k < 0 || (k / n_expert) != rec.row || !seen[k % n_expert]) {
-                    victim = cand;
-                    break;
-                }
-            }
-            GGML_ASSERT(victim >= 0);
-            if (key_of[victim] >= 0) {
-                const int old_k = key_of[victim];
-                map[old_k]  = n_slots;
-                upds[old_k] = n_slots;
-            }
-            const int key = rec.row * n_expert + e;
-            key_of[victim] = key;
-            map[key]       = victim;
-            upds[key]      = victim;
-            touch(victim);
-            out->copy[nc].src   = (uint64_t) (uintptr_t) (host_dev_base + (size_t) (rec.row * n_expert + e) * expert_bytes);
-            out->copy[nc].dst   = (uint64_t) (uintptr_t) (bank_dev_base + (size_t) victim * expert_bytes);
-            out->copy[nc].bytes = (uint64_t) expert_bytes;
-            nc++;
-        }
-        std::unordered_map<int32_t, int32_t> staged_slot;
-        int32_t n_staged = 0;
-        for (int e : spec_misses) {
-            const int32_t vs = n_slots + n_staged++;
-            staged_slot[e] = vs;
-            vc.staged_spec++;
-            out->copy[nc].src   = (uint64_t) (uintptr_t) (host_dev_base + (size_t) (rec.row * n_expert + e) * expert_bytes);
-            out->copy[nc].dst   = (uint64_t) (uintptr_t) (bank_dev_base + (size_t) vs * expert_bytes);
-            out->copy[nc].bytes = (uint64_t) expert_bytes;
-            nc++;
-        }
-        int nu = 0;
-        for (const auto & kv : upds) {
-            out->upd[nu][0] = kv.first;
-            out->upd[nu][1] = kv.second;
-            nu++;
-        }
-        if (out_ext) {
-            out_ext->has_out_slots = nc > 0 ? 1 : 0;
-            if (out_ext->has_out_slots) {
-                for (int i = 0; i < rec.n_ids; ++i) {
-                    const int e = rec.ids[i];
-                    if (e < 0 || e >= n_expert) {
-                        out_ext->out_slots[i] = -1;
-                    } else {
-                        const auto it = staged_slot.find(e);
-                        out_ext->out_slots[i] = (it != staged_slot.end()) ? it->second : map[rec.row * n_expert + e];
-                    }
-                }
-            }
-        }
-        out->n_copy = nc;
-        out->n_upd  = nu;
-        vc.lookups++;
-        vc.clock += 1;
-    }
-};
-
-// Deterministic zipf-like top-10 distinct expert generator (yields ~70-85% hit rate on 25% cache).
-static void make_top10(int round, int row, int32_t * dst) {
+// Deterministic zipf-like top-10 distinct expert generator (~70-85% hit rate on 25% cache).
+static void make_top10(int round, int row, int n_expert, int n_used, int32_t * dst) {
     uint64_t h = (uint64_t) (round + 1) * 0x9e3779b97f4a7c15ULL ^ ((uint64_t) (row + 7) * 0xbf58476d1ce4e5b9ULL);
     auto next_u32 = [&]() -> uint32_t {
         h ^= h >> 30; h *= 0xbf58476d1ce4e5b9ULL;
@@ -424,893 +66,1423 @@ static void make_top10(int round, int row, int32_t * dst) {
         h ^= h >> 31;
         return (uint32_t) h;
     };
-    int n = 0;
-    while (n < N_USED) {
+    int k = 0;
+    while (k < n_used) {
         const uint32_t r = next_u32();
-        // 75% hot pool [0..111], 25% full space [0..511] -> realistic ~1.5-2.5 misses/layer
-        const int32_t e = (r % 4 != 0) ? (int32_t) (next_u32() % 112) : (int32_t) (next_u32() % N_EXPERT);
+        int e = (r % 100u < 75u) ? (int) (r % (uint32_t) std::min(96, n_expert)) : (int) (r % (uint32_t) n_expert);
         bool dup = false;
-        for (int j = 0; j < n; ++j) {
+        for (int j = 0; j < k; ++j) {
             if (dst[j] == e) { dup = true; break; }
         }
         if (!dup) {
-            dst[n++] = e;
+            dst[k++] = e;
         }
     }
 }
 
+static float expert_val(int proj, int row, int e, int d) {
+    return (float) ((proj + 1) * 100000 + row * 10000 + e * 13 + (d % 97)) * 0.01f;
+}
+
+// Race-free RAII worker guard for low-level GPU fault-injection tests:
+// snapshots next0 = ring->last + 1 BEFORE launching std::thread, bounds all completion waits, and always joins.
+struct fault_worker_guard {
+    std::atomic<bool>     stop{false};
+    std::atomic<uint64_t> served{0};
+    std::thread           th;
+
+    template <typename Fn>
+    fault_worker_guard(ggml_moe_og_ring * ring, ggml_moe_og_exact_ext * ext, Fn fn) {
+        const uint64_t last0 = ggml_moe_og_load_acq(&ring->last);
+        const uint64_t next0 = last0 + 1ULL;
+        served.store(last0, std::memory_order_release);
+        th = std::thread([this, ring, ext, next0, fn = std::move(fn)]() mutable {
+            uint64_t next = next0;
+            ggml_moe_og_rec rec = {};
+            ggml_moe_og_rec_ext rec_ext = {};
+            while (!stop.load(std::memory_order_acquire)) {
+                const uint64_t s = ggml_moe_og_poll_ext(ring, ext, next, &rec, &rec_ext);
+                if (s == 0) {
+                    std::this_thread::yield();
+                    continue;
+                }
+                ggml_moe_og_rec     * out     = &ring->rec[s % GGML_MOE_OG_RING];
+                ggml_moe_og_rec_ext * out_ext = ext ? &ext->rec[s % GGML_MOE_OG_RING] : nullptr;
+                fn(s, rec, rec_ext, out, out_ext);
+                if (rec.need) {
+                    ggml_moe_og_answer(out, s);
+                }
+                served.store(s, std::memory_order_release);
+                next = s + 1ULL;
+            }
+        });
+    }
+
+    bool wait_served(uint64_t target, int timeout_ms = 5000) const {
+        const auto t0 = std::chrono::steady_clock::now();
+        while (served.load(std::memory_order_acquire) < target) {
+            if (std::chrono::duration_cast<std::chrono::milliseconds>(
+                    std::chrono::steady_clock::now() - t0).count() > timeout_ms) {
+                return false;
+            }
+            std::this_thread::yield();
+        }
+        return true;
+    }
+
+    void join() {
+        stop.store(true, std::memory_order_release);
+        if (th.joinable()) {
+            th.join();
+        }
+    }
+
+    ~fault_worker_guard() { join(); }
+};
+
+// Production cache + llama_moe_og harness (REAL moe_cache_lru + REAL llama_moe_og worker + REAL layer_geoms).
+struct prod_cache_harness {
+    struct verify_step_rec {
+        int32_t ci           = -1;
+        int32_t n_rows       = 0;
+        int32_t n_guaranteed = 1;
+        int32_t n_used       = 0;
+        int32_t ids[GGML_MOE_OG_MAX_IDS] = {};
+    };
+
+    int32_t n_rows   = 0;
+    int32_t n_expert = 0;
+    int32_t n_slots  = 0;
+    int32_t n_vstage = 0;
+    int32_t n_proj   = 0;
+    size_t  eb[2]    = {};
+
+    moe_cache_lru                     lru;
+    std::vector<std::vector<int32_t>> slot_maps;
+    moe_cache_lru::policy_snapshot    verify_pre_snap;
+    std::vector<verify_step_rec>      pending_steps;
+
+    ggml_backend_buffer_t buf_host[2]  = {};
+    uint8_t             * host_ptr[2]  = {};
+    ggml_context        * ctx_banks    = nullptr;
+    ggml_backend_buffer_t buf_banks    = nullptr;
+    ggml_tensor         * banks[2]     = {}; // [0] = down_bank, [1] = up_bank (optional)
+    std::unique_ptr<llama_moe_og> og;
+
+    bool init(ggml_backend_t be, ggml_backend_buffer_type_t buft, ggml_backend_buffer_type_t host_buft,
+              int32_t rows, int32_t experts, int32_t slots, int32_t vstage,
+              int32_t projs, const int32_t * dims_f32, const size_t * raw_bytes_override,
+              bool enable_exact_pf) {
+        n_rows   = rows;
+        n_expert = experts;
+        n_slots  = slots;
+        n_vstage = vstage;
+        n_proj   = projs;
+
+        lru.init(n_rows, n_expert, n_slots);
+        slot_maps.assign(n_rows, std::vector<int32_t>(n_expert, lru.empty));
+        for (int32_t r = 0; r < n_rows; ++r) {
+            lru.slot_map[r] = slot_maps[r].data();
+        }
+
+        ggml_init_params bp = { 8 * ggml_tensor_overhead(), nullptr, true };
+        ctx_banks = ggml_init(bp);
+        if (!ctx_banks) {
+            return false;
+        }
+        std::vector<std::pair<void *, size_t>> pins;
+        for (int32_t p = 0; p < n_proj; ++p) {
+            if (raw_bytes_override && raw_bytes_override[p] > 0) {
+                eb[p] = raw_bytes_override[p];
+                banks[p] = ggml_new_tensor_2d(ctx_banks, GGML_TYPE_I8, (int64_t) eb[p], n_slots + n_vstage);
+            } else {
+                eb[p] = (size_t) dims_f32[p] * sizeof(float);
+                banks[p] = ggml_new_tensor_2d(ctx_banks, GGML_TYPE_F32, dims_f32[p], n_slots + n_vstage);
+            }
+            const size_t hbytes = (size_t) n_rows * (size_t) n_expert * eb[p];
+            buf_host[p] = ggml_backend_buft_alloc_buffer(host_buft, hbytes);
+            if (!buf_host[p]) {
+                return false;
+            }
+            host_ptr[p] = (uint8_t *) ggml_backend_buffer_get_base(buf_host[p]);
+            if (raw_bytes_override && raw_bytes_override[p] > 0) {
+                for (int32_t r = 0; r < n_rows; ++r) {
+                    for (int32_t e = 0; e < n_expert; ++e) {
+                        uint8_t * dst = host_ptr[p] + ((size_t) r * n_expert + e) * eb[p];
+                        for (size_t b = 0; b < eb[p]; ++b) {
+                            dst[b] = (uint8_t) ((p * 53 + r * 29 + e * 37 + b * 17 + 7) & 0xffu);
+                        }
+                    }
+                }
+            } else {
+                auto * hf = (float *) host_ptr[p];
+                for (int32_t r = 0; r < n_rows; ++r) {
+                    for (int32_t e = 0; e < n_expert; ++e) {
+                        for (int32_t d = 0; d < dims_f32[p]; ++d) {
+                            hf[((size_t) r * n_expert + e) * dims_f32[p] + d] = expert_val(p, r, e, d);
+                        }
+                    }
+                }
+            }
+            pins.emplace_back(host_ptr[p], hbytes);
+        }
+
+        buf_banks = ggml_backend_alloc_ctx_tensors_from_buft(ctx_banks, buft);
+        if (!buf_banks) {
+            return false;
+        }
+        ggml_backend_buffer_clear(buf_banks, 0);
+
+        auto serve_cb = [this](const ggml_moe_og_rec & rec, std::vector<ggml_moe_og_copy> & copies,
+                               std::vector<std::pair<int32_t, int32_t>> & upd) -> int {
+            std::vector<moe_cache_lru::fill> fills, cpu;
+            size_t n_hit = 0;
+            auto no_cpu = [](size_t) { return (size_t) 0; };
+            const int64_t n_tok = rec.n_used > 0 ? rec.n_ids / rec.n_used : 1;
+            if (!lru.plan(rec.row, rec.ids, (size_t) rec.n_ids, n_tok, rec.n_used, 0, no_cpu,
+                          fills, cpu, n_hit, /*advance=*/true, 0, &upd)) {
+                return 0;
+            }
+            for (int32_t p = 0; p < n_proj; ++p) {
+                const uint8_t * hrow = host_ptr[p] + (size_t) rec.row * n_expert * eb[p];
+                const uint8_t * bptr = (const uint8_t *) banks[p]->data;
+                for (size_t i = 0; i < fills.size();) {
+                    size_t n = 1;
+                    while (i + n < fills.size() &&
+                            fills[i + n].expert == fills[i].expert + (int32_t) n &&
+                            fills[i + n].slot == fills[i].slot + (int32_t) n) {
+                        n++;
+                    }
+                    copies.push_back({
+                        (uint64_t) (uintptr_t) (hrow + (size_t) fills[i].expert * eb[p]),
+                        (uint64_t) (uintptr_t) (bptr + (size_t) fills[i].slot   * eb[p]),
+                        (uint64_t) (n * eb[p]),
+                    });
+                    i += n;
+                }
+            }
+            return fills.empty() ? 0 : 1;
+        };
+
+        auto snap_cb = [this](int32_t * table) {
+            for (int32_t r = 0; r < n_rows; ++r) {
+                memcpy(table + (size_t) r * n_expert, slot_maps[r].data(), (size_t) n_expert * sizeof(int32_t));
+            }
+        };
+
+        og.reset(llama_moe_og::create(be, buft, n_expert, n_rows, pins, serve_cb, snap_cb,
+                /*mode_val=*/1, /*pf_k=*/0, /*pf_budget=*/0, /*pre_pinned=*/true, enable_exact_pf));
+        if (!og) {
+            return false;
+        }
+        if (enable_exact_pf && !og->exact_pf_active()) {
+            return false;
+        }
+
+        std::vector<llama_moe_og_layer_geom> geoms(n_rows);
+        for (int32_t r = 0; r < n_rows; ++r) {
+            geoms[r].n_proj = n_proj;
+            for (int32_t p = 0; p < n_proj; ++p) {
+                geoms[r].proj[p].bank_base   = (uint64_t) (uintptr_t) banks[p]->data;
+                geoms[r].proj[p].bank_stride = (uint64_t) eb[p];
+                geoms[r].proj[p].max_slots   = n_slots + n_vstage;
+                geoms[r].proj[p].host_base   = (uint64_t) (uintptr_t) (host_ptr[p] + (size_t) r * n_expert * eb[p]);
+                geoms[r].proj[p].host_stride = (uint64_t) eb[p];
+                geoms[r].proj[p].host_bytes  = (uint64_t) ((size_t) n_expert * eb[p]);
+                geoms[r].proj[p].is_down     = (p == 0);
+            }
+        }
+        og->set_layer_geoms(std::move(geoms), true);
+
+        if (enable_exact_pf && n_vstage > 0) {
+            og->set_verify_serve(n_vstage,
+                [this](const ggml_moe_og_rec & rec, int32_t n_guaranteed,
+                       std::vector<ggml_moe_og_copy> & copies,
+                       std::vector<std::pair<int32_t, int32_t>> & upd,
+                       int32_t * out_slots, int32_t & has_out_slots,
+                       llama_moe_og_verify_stats * vstats) -> int {
+                    has_out_slots = 0;
+                    const bool had_snap = verify_pre_snap.valid;
+                    if (!had_snap) {
+                        lru.save_policy_snapshot(verify_pre_snap);
+                    }
+                    std::vector<moe_cache_lru::fill> fills;
+                    size_t n_hit = 0;
+                    const int32_t nrows_b = rec.n_used > 0 ? rec.n_ids / rec.n_used : 1;
+                    const int32_t n_guar  = n_guaranteed > 0 ? std::min(n_guaranteed, nrows_b) : 1;
+                    if (!lru.plan_verify(rec.row, rec.ids, rec.n_ids, rec.n_used, n_guar, n_vstage,
+                                         fills, out_slots, n_hit, &upd, vstats)) {
+                        if (!had_snap) {
+                            verify_pre_snap.valid = false;
+                        }
+                        return 0;
+                    }
+                    verify_step_rec sr;
+                    sr.ci           = rec.row;
+                    sr.n_rows       = nrows_b;
+                    sr.n_guaranteed = n_guar;
+                    sr.n_used       = rec.n_used;
+                    memcpy(sr.ids, rec.ids, (size_t) rec.n_ids * sizeof(int32_t));
+                    pending_steps.push_back(sr);
+
+                    size_t cbytes = 0;
+                    for (int32_t p = 0; p < n_proj; ++p) {
+                        const uint8_t * hrow = host_ptr[p] + (size_t) rec.row * n_expert * eb[p];
+                        const uint8_t * bptr = (const uint8_t *) banks[p]->data;
+                        for (size_t i = 0; i < fills.size();) {
+                            size_t n = 1;
+                            while (i + n < fills.size() &&
+                                    fills[i + n].expert == fills[i].expert + (int32_t) n &&
+                                    fills[i + n].slot == fills[i].slot + (int32_t) n) {
+                                n++;
+                            }
+                            copies.push_back({
+                                (uint64_t) (uintptr_t) (hrow + (size_t) fills[i].expert * eb[p]),
+                                (uint64_t) (uintptr_t) (bptr + (size_t) fills[i].slot   * eb[p]),
+                                (uint64_t) (n * eb[p]),
+                            });
+                            cbytes += n * eb[p];
+                            i += n;
+                        }
+                    }
+                    if (vstats) {
+                        vstats->copied_bytes += (uint64_t) cbytes;
+                    }
+                    if (!fills.empty()) {
+                        has_out_slots = 1;
+                        return 1;
+                    }
+                    return 0;
+                });
+        }
+        return true;
+    }
+
+    // Production accepted-only verify commit + GPU bank materialization + dev_map reconciliation (Blocker #7).
+    void commit_verify(int32_t n_accepted_rows) {
+        og->quiesce();
+        std::lock_guard<std::mutex> lock(og->mu);
+        if (verify_pre_snap.valid) {
+            std::vector<moe_cache_lru::verify_replay_step> steps;
+            steps.reserve(pending_steps.size());
+            for (const auto & sr : pending_steps) {
+                steps.push_back({ sr.ci, true, sr.n_rows, sr.n_guaranteed, sr.n_used, sr.ids });
+            }
+            std::vector<moe_cache_lru::bank_reconcile_op> ops;
+            bool map_changed = false;
+            lru.reconcile_verify_commit(verify_pre_snap, steps.data(), steps.size(), n_accepted_rows, ops, map_changed);
+            verify_pre_snap.valid = false;
+            for (const auto & op : ops) {
+                for (int32_t p = 0; p < n_proj; ++p) {
+                    const uint8_t * src = host_ptr[p] + ((size_t) op.il * n_expert + op.expert) * eb[p];
+                    ggml_backend_tensor_set(banks[p], src, (size_t) op.slot * eb[p], eb[p]);
+                }
+            }
+            if (map_changed) {
+                og->mark_dirty();
+            }
+        }
+        pending_steps.clear();
+    }
+
+    void teardown() {
+        og.reset();
+        if (buf_banks)   { ggml_backend_buffer_free(buf_banks); buf_banks = nullptr; }
+        if (ctx_banks)   { ggml_free(ctx_banks); ctx_banks = nullptr; }
+        for (int p = 0; p < 2; ++p) {
+            if (buf_host[p]) { ggml_backend_buffer_free(buf_host[p]); buf_host[p] = nullptr; }
+            host_ptr[p] = nullptr;
+            banks[p]    = nullptr;
+        }
+    }
+
+    ~prod_cache_harness() { teardown(); }
+};
+
+static bool check_lru_equal(const moe_cache_lru & a, const moe_cache_lru & b,
+                            const std::vector<std::vector<int32_t>> & sma,
+                            const std::vector<std::vector<int32_t>> & smb) {
+    if (!a.verify_invariants() || !b.verify_invariants()) { return false; }
+    if (a.n_filled != b.n_filled || a.key_of != b.key_of || a.prev != b.prev ||
+            a.next != b.next || a.list_of != b.list_of || a.clock != b.clock ||
+            a.last_use != b.last_use || sma != smb) {
+        return false;
+    }
+    for (int c = 0; c < moe_cache_lru::n_class; ++c) {
+        if (a.head[c] != b.head[c] || a.tail[c] != b.tail[c]) {
+            return false;
+        }
+    }
+    if (a.crf.size() != b.crf.size()) { return false; }
+    for (size_t i = 0; i < a.crf.size(); ++i) {
+        if (std::fabs(a.crf[i] - b.crf[i]) > 1e-6f) {
+            return false;
+        }
+    }
+    return true;
+}
+
 int main() {
     setvbuf(stdout, nullptr, _IONBF, 0);
+    set_env_var("LLAMA_NANO_EXACT_PF_PROFILE", "0");
+
     ggml_backend_load_all();
     ggml_backend_dev_t dev = ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_GPU);
     if (!dev) {
-        printf("SKIP: no GPU\n");
-        return 0;
+        fprintf(stderr, "FAIL: CUDA GPU required for test-moe-og-exact (no silent SKIP)\n");
+        return 1;
     }
     ggml_backend_t main_b = ggml_backend_dev_init(dev, nullptr);
-    CHECK(main_b);
+    CHECK(main_b != nullptr);
     ggml_backend_buffer_type_t buft      = ggml_backend_dev_buffer_type(dev);
     ggml_backend_buffer_type_t host_buft = ggml_backend_dev_host_buffer_type(dev);
-    CHECK(host_buft);
+    CHECK(buft != nullptr && host_buft != nullptr);
 
     ggml_backend_reg_t reg = ggml_backend_dev_backend_reg(dev);
+    CHECK(reg != nullptr);
     auto host_alias = (void * (*)(ggml_backend_t, void *, size_t))
         ggml_backend_reg_get_proc_address(reg, "ggml_backend_cuda_moe_og_host_alias");
     auto host_alias_v2 = (void * (*)(ggml_backend_t, void *, size_t, uint32_t, size_t, size_t, size_t, size_t))
         ggml_backend_reg_get_proc_address(reg, "ggml_backend_cuda_moe_og_host_alias_v2");
     auto v2_unbind = (void (*)(void *))
         ggml_backend_reg_get_proc_address(reg, "ggml_backend_cuda_moe_og_v2_unbind");
+    auto proto_info_v2 = (void (*)(uint32_t *, size_t *, size_t *, size_t *, size_t *, size_t *))
+        ggml_backend_reg_get_proc_address(reg, "ggml_backend_cuda_moe_og_proto_info_v2");
     auto exact_sync = (void (*)(ggml_backend_t))
         ggml_backend_reg_get_proc_address(reg, "ggml_backend_cuda_moe_og_exact_sync");
-    CHECK(host_alias_v2 && v2_unbind);
-    auto to_dev = [&](void * p, size_t sz) -> void * {
-        if (!host_alias) { return p; }
-        void * d = host_alias(main_b, p, sz);
-        return d ? d : p;
-    };
-
-    // Allocate pinned rings, exact sidecar ext, and exact stats for candidate & reference paths.
-    ggml_backend_buffer_t buf_ring_ref = ggml_backend_buft_alloc_buffer(host_buft, sizeof(ggml_moe_og_ring));
-    ggml_backend_buffer_t buf_ring_ex  = ggml_backend_buft_alloc_buffer(host_buft, sizeof(ggml_moe_og_ring));
-    ggml_backend_buffer_t buf_ext_ex   = ggml_backend_buft_alloc_buffer(host_buft, sizeof(ggml_moe_og_exact_ext));
-    ggml_backend_buffer_t buf_stats    = ggml_backend_buft_alloc_buffer(host_buft, sizeof(ggml_moe_og_exact_stats));
-    CHECK(buf_ring_ref && buf_ring_ex && buf_ext_ex && buf_stats);
-    auto * ring_ref   = (ggml_moe_og_ring *) ggml_backend_buffer_get_base(buf_ring_ref);
-    auto * ring_ex    = (ggml_moe_og_ring *) ggml_backend_buffer_get_base(buf_ring_ex);
-    auto * ext_ex     = (ggml_moe_og_exact_ext *) ggml_backend_buffer_get_base(buf_ext_ex);
-    auto * stats_host = (ggml_moe_og_exact_stats *) ggml_backend_buffer_get_base(buf_stats);
-    auto * ring_ref_d = (ggml_moe_og_ring *) to_dev(ring_ref, sizeof(ggml_moe_og_ring));
-    auto * ring_ex_d  = (ggml_moe_og_ring *) host_alias_v2(main_b, ring_ex, sizeof(ggml_moe_og_ring),
-            GGML_MOE_OG_PROTO_VERSION, sizeof(ggml_moe_og_rec), sizeof(ggml_moe_og_ring),
-            sizeof(ggml_moe_og_exact_ext), GGML_MOE_OG_CTRL_BYTES_EXACT);
-    CHECK(ring_ex_d != nullptr);
-    void * ext_dev    = to_dev(ext_ex, sizeof(ggml_moe_og_exact_ext));
-    void * stats_dev  = to_dev(stats_host, sizeof(ggml_moe_og_exact_stats));
-    memset(ring_ref,   0, sizeof(*ring_ref));
-    memset(ring_ex,    0, sizeof(*ring_ex));
-    memset(ext_ex,     0, sizeof(*ext_ex));
-    memset(stats_host, 0, sizeof(*stats_host));
-    ext_ex->proto_tag        = GGML_MOE_OG_PROTO_TAG_V2;
-    ring_ex->proto_tag       = GGML_MOE_OG_PROTO_TAG_V2;
-    ring_ex->exact_ext_ptr   = (uint64_t) (uintptr_t) ext_dev;
-    ring_ex->exact_stats_ptr = (uint64_t) (uintptr_t) stats_dev;
-
-    // Persistent device tensors: map_ref, ctrl_ref, map_ex, ctrl_ex, ids, plus small compute weights for overlap window.
-    ggml_init_params pp = { 16 * ggml_tensor_overhead(), nullptr, true };
-    ggml_context * ctx_w = ggml_init(pp);
-    ggml_tensor * map_ref  = ggml_new_tensor_2d(ctx_w, GGML_TYPE_I32, N_EXPERT, N_ROWS);
-    ggml_tensor * ctrl_ref = ggml_new_tensor_1d(ctx_w, GGML_TYPE_I32, GGML_MOE_OG_CTRL_BYTES / 4);
-    ggml_tensor * map_ex   = ggml_new_tensor_2d(ctx_w, GGML_TYPE_I32, N_EXPERT, N_ROWS);
-    ggml_tensor * ctrl_ex  = ggml_new_tensor_1d(ctx_w, GGML_TYPE_I32, GGML_MOE_OG_CTRL_BYTES_EXACT / 4);
-    ggml_tensor * ids_t    = ggml_new_tensor_1d(ctx_w, GGML_TYPE_I32, N_USED);
-    // Dummy compute matrix [1024, 1024] x [1024, 1] to create a real concurrent compute window between BEGIN and WAIT
-    ggml_tensor * comp_w     = ggml_new_tensor_2d(ctx_w, GGML_TYPE_F32, 1024, 1024);
-    ggml_tensor * comp_x     = ggml_new_tensor_2d(ctx_w, GGML_TYPE_F32, 1024, 1);
-    ggml_tensor * dummy_bank = ggml_new_tensor_2d(ctx_w, GGML_TYPE_F32, 64, N_SLOTS);
-    ggml_backend_buffer_t buf_w = ggml_backend_alloc_ctx_tensors_from_buft(ctx_w, buft);
-    CHECK(buf_w);
-    ggml_backend_buffer_clear(buf_w, 0);
-    {
-        std::vector<float> ones(1024 * 1024, 0.001f);
-        ggml_backend_tensor_set(comp_w, ones.data(), 0, ggml_nbytes(comp_w));
-        std::vector<float> xv(1024, 1.0f);
-        ggml_backend_tensor_set(comp_x, xv.data(), 0, ggml_nbytes(comp_x));
+    auto replay_count = (uint64_t (*)())
+        ggml_backend_reg_get_proc_address(reg, "ggml_cuda_graph_replay_count");
+    if (!host_alias || !host_alias_v2 || !v2_unbind || !proto_info_v2 || !exact_sync || !replay_count) {
+        fprintf(stderr, "FAIL: CUDA backend missing ONEGRAPH v2 / exact-PF / graph replay symbols\n");
+        ggml_backend_free(main_b);
+        return 1;
     }
 
-    // -------------------------------------------------------------------------
-    // 1. All-hits N=1 top-10 parity (50 rounds)
-    // -------------------------------------------------------------------------
+    // -----------------------------------------------------------------------------------------------
+    // Test 1: Blocker #8 bidirectional protocol handshake + Should-Fix #2 backend supports_op checks
+    // -----------------------------------------------------------------------------------------------
     {
-        printf("1: all-hits parity vs legacy ONEGRAPH\n");
-        std::vector<int32_t> tbl((size_t) N_EXPERT * N_ROWS);
-        for (int r = 0; r < N_ROWS; ++r) {
-            for (int e = 0; e < N_EXPERT; ++e) {
-                tbl[(size_t) r * N_EXPERT + e] = (e * 7 + r * 3) % N_SLOTS;
-            }
-        }
-        ggml_backend_tensor_set(map_ref, tbl.data(), 0, ggml_nbytes(map_ref));
-        ggml_backend_tensor_set(map_ex,  tbl.data(), 0, ggml_nbytes(map_ex));
+        printf("1: Blocker #8 protocol handshake & Should-Fix #2 supports_op negative checks\n");
+        uint32_t be_ver = 0;
+        size_t be_rec = 0, be_ring = 0, be_ext = 0, be_cleg = 0, be_cex = 0;
+        proto_info_v2(&be_ver, &be_rec, &be_ring, &be_ext, &be_cleg, &be_cex);
+        CHECK(be_ver == GGML_MOE_OG_PROTO_VERSION);
+        CHECK(be_rec == 6960 && be_ring == 445504 && be_ext == 17472 && be_cleg == 64 && be_cex == 128);
 
-        ggml_init_params gp = { 32 * ggml_tensor_overhead() + 2 * ggml_graph_overhead(), nullptr, true };
+        ggml_backend_buffer_t b_ring = ggml_backend_buft_alloc_buffer(host_buft, sizeof(ggml_moe_og_ring));
+        CHECK(b_ring != nullptr);
+        auto * h_ring = (ggml_moe_og_ring *) ggml_backend_buffer_get_base(b_ring);
+        memset(h_ring, 0, sizeof(*h_ring));
+        // Reject mismatched version, Turn-2 rec/ring sizes, missing ext, 64B exact ctrl, truncated size
+        CHECK(host_alias_v2(main_b, h_ring, sizeof(*h_ring), 1, 6960, 445504, 17472, 128) == nullptr);
+        CHECK(host_alias_v2(main_b, h_ring, sizeof(*h_ring), 2, 7232, 462912, 17472, 128) == nullptr);
+        CHECK(host_alias_v2(main_b, h_ring, sizeof(*h_ring), 2, 6960, 445504, 0,     128) == nullptr);
+        CHECK(host_alias_v2(main_b, h_ring, sizeof(*h_ring), 2, 6960, 445504, 17472, 64)  == nullptr);
+        CHECK(host_alias_v2(main_b, h_ring, sizeof(*h_ring) - 8, 2, 6960, 445504, 17472, 128) == nullptr);
+        void * d_ring = host_alias_v2(main_b, h_ring, sizeof(*h_ring), 2, 6960, 445504, 17472, 128);
+        CHECK(d_ring != nullptr);
+
+        // Backend supports_op negative validation
+        ggml_init_params gp = { 48 * ggml_tensor_overhead(), nullptr, true };
         ggml_context * gctx = ggml_init(gp);
-        ggml_tensor * out_ref = ggml_moe_og_slots(gctx, ids_t, map_ref, ctrl_ref, ring_ref_d, 1, 1, N_SLOTS, N_USED, 2000);
-        ggml_set_output(out_ref);
-        ggml_cgraph * gf_ref  = ggml_new_graph(gctx);
-        ggml_build_forward_expand(gf_ref, out_ref);
+        CHECK(gctx != nullptr);
+        ggml_tensor * ids_ok   = ggml_new_tensor_1d(gctx, GGML_TYPE_I32, 10);
+        ggml_tensor * ids_bad  = ggml_new_tensor_1d(gctx, GGML_TYPE_I32, 11);
+        ggml_tensor * vids_ok  = ggml_new_tensor_1d(gctx, GGML_TYPE_I32, 20);
+        ggml_tensor * map_ok   = ggml_new_tensor_2d(gctx, GGML_TYPE_I32, 128, 4);
+        ggml_tensor * map_str  = ggml_view_2d(gctx, map_ok, 64, 4, map_ok->nb[1], 0);
+        ggml_tensor * ctrl_64  = ggml_new_tensor_1d(gctx, GGML_TYPE_I32, GGML_MOE_OG_CTRL_BYTES / 4);
+        ggml_tensor * ctrl_128 = ggml_new_tensor_1d(gctx, GGML_TYPE_I32, GGML_MOE_OG_CTRL_BYTES_EXACT / 4);
+        ggml_tensor * bank_ok  = ggml_new_tensor_2d(gctx, GGML_TYPE_F32, 32, 64);
 
-        ggml_tensor * beg_ex  = make_exact_begin(gctx, ids_t, map_ex, ctrl_ex, ring_ex_d, 1, 1, N_SLOTS, N_USED, 2000, dummy_bank);
-        ggml_tensor * mid     = ggml_mul_mat(gctx, comp_w, comp_x);
-        ggml_tensor * out_ex  = make_exact_wait(gctx, beg_ex, map_ex, ctrl_ex, ring_ex_d, 1, 1, N_SLOTS, N_USED, 2000);
-        ggml_set_output(out_ex);
-        ggml_cgraph * gf_ex   = ggml_new_graph(gctx);
-        ggml_build_forward_expand(gf_ex, beg_ex);
-        ggml_build_forward_expand(gf_ex, mid);
-        ggml_build_forward_expand(gf_ex, out_ex);
+        ggml_tensor * ok_node = llama_moe_og_exact_build_begin(gctx, ids_ok, map_ok, ctrl_128, d_ring, 0, 0, 64, 10, 5000, bank_ok);
+        CHECK(ok_node && ggml_backend_dev_supports_op(dev, ok_node));
 
-        ggml_gallocr_t ga_ref = ggml_gallocr_new(buft);
-        ggml_gallocr_t ga_ex  = ggml_gallocr_new(buft);
-        CHECK(ggml_gallocr_alloc_graph(ga_ref, gf_ref));
-        CHECK(ggml_gallocr_alloc_graph(ga_ex,  gf_ex));
+        // Mutate copies to hit every negative check inside ggml_cuda_moe_og_supported()
+        ggml_tensor * bad_ctrl64 = llama_moe_og_exact_build_begin(gctx, ids_ok, map_ok, ctrl_128, d_ring, 0, 0, 64, 10, 5000, bank_ok);
+        bad_ctrl64->src[2] = ctrl_64;
+        CHECK(!ggml_backend_dev_supports_op(dev, bad_ctrl64));
 
-        int32_t h_ids[N_USED], got_ref[N_USED], got_ex[N_USED];
-        for (int round = 0; round < 50; ++round) {
-            make_top10(round, 1, h_ids);
-            ggml_backend_tensor_set(ids_t, h_ids, 0, sizeof(h_ids));
-            CHECK(ggml_backend_graph_compute(main_b, gf_ref) == GGML_STATUS_SUCCESS);
-            ggml_backend_tensor_get(out_ref, got_ref, 0, sizeof(got_ref));
-            CHECK(ggml_backend_graph_compute(main_b, gf_ex) == GGML_STATUS_SUCCESS);
-            ggml_backend_tensor_get(out_ex, got_ex, 0, sizeof(got_ex));
-            CHECK(memcmp(got_ref, got_ex, sizeof(got_ref)) == 0);
-        }
-        ggml_backend_synchronize(main_b);
-        if (exact_sync) { exact_sync(main_b); }
-        CHECK(ring_ref->error == 0 && ring_ex->error == 0);
-        CHECK(stats_host->layers_begun == 50);
-        CHECK(stats_host->layers_all_hit == 50);
-        CHECK(stats_host->layers_with_miss == 0);
-        CHECK(stats_host->cache_hits == 50 * N_USED);
-        CHECK(stats_host->misses == 0 && stats_host->exact_hits == 0 && stats_host->still_missing == 0);
-        CHECK(stats_host->copied_experts == 0 && stats_host->copied_bytes == 0 && stats_host->errors == 0);
+        ggml_tensor * bad_map = llama_moe_og_exact_build_begin(gctx, ids_ok, map_ok, ctrl_128, d_ring, 0, 0, 64, 10, 5000, bank_ok);
+        bad_map->src[1] = map_str;
+        CHECK(!ggml_backend_dev_supports_op(dev, bad_map));
 
-        ggml_gallocr_free(ga_ref);
-        ggml_gallocr_free(ga_ex);
+        ggml_tensor * bad_row = llama_moe_og_exact_build_begin(gctx, ids_ok, map_ok, ctrl_128, d_ring, 0, 0, 64, 10, 5000, bank_ok);
+        ((int32_t *) bad_row->op_params)[0] = 4;
+        CHECK(!ggml_backend_dev_supports_op(dev, bad_row));
+
+        ggml_tensor * bad_div = llama_moe_og_exact_build_begin(gctx, ids_ok, map_ok, ctrl_128, d_ring, 0, 0, 64, 10, 5000, bank_ok);
+        bad_div->src[0] = ids_bad;
+        CHECK(!ggml_backend_dev_supports_op(dev, bad_div));
+
+        ggml_tensor * bad_mode = llama_moe_og_exact_build_begin(gctx, ids_ok, map_ok, ctrl_128, d_ring, 0, 0, 64, 10, 5000, bank_ok);
+        ((int32_t *) bad_mode->op_params)[5] = 77;
+        CHECK(!ggml_backend_dev_supports_op(dev, bad_mode));
+
+        ggml_tensor * bad_ver = llama_moe_og_exact_build_verify(gctx, vids_ok, map_ok, ctrl_128, d_ring, 0, 0, 64, 10, 5000, 1, bank_ok);
+        CHECK(bad_ver && ggml_backend_dev_supports_op(dev, bad_ver));
+        ((int32_t *) bad_ver->op_params)[8] = 2; // n_guaranteed == n_rows -> reject
+        CHECK(!ggml_backend_dev_supports_op(dev, bad_ver));
+
         ggml_free(gctx);
-        printf("ok 1: 50 all-hit N=1 top-10 rounds identical, 0 copied bytes\n");
+        v2_unbind(d_ring);
+        ggml_backend_buffer_free(b_ring);
+        printf("ok 1: protocol v2 handshake & backend supports_op negative validation passed\n");
     }
 
-    // -------------------------------------------------------------------------
-    // 2. Mixed hits & misses N=1 top-10 (200 rounds, CUDA graph replay + concurrent compute)
-    // -------------------------------------------------------------------------
+    // -----------------------------------------------------------------------------------------------
+    // Test 2: Production N=1 Whole-Expert Overlap vs Legacy Demand ONEGRAPH (200 rounds, captured)
+    //         Verifies candidate-only positive CUDA graph replay counts, PROFILE=0 vs PROFILE=1.
+    // -----------------------------------------------------------------------------------------------
     {
-        printf("2: mixed hits/misses parity vs legacy ONEGRAPH (200 rounds, concurrent compute)\n");
-        const int ROUNDS = 200;
-        const size_t EB = 64 * 1024; // 64 KiB per expert (16B aligned)
-        ggml_backend_buffer_t buf_host = ggml_backend_buft_alloc_buffer(host_buft, EB * N_ROWS * N_EXPERT);
-        CHECK(buf_host);
-        uint8_t * hx = (uint8_t *) ggml_backend_buffer_get_base(buf_host);
-        uint8_t * hx_dev = (uint8_t *) to_dev(hx, EB * N_ROWS * N_EXPERT);
-        for (size_t i = 0; i < EB * N_ROWS * N_EXPERT; ++i) {
-            hx[i] = (uint8_t) ((i / EB) * 31u + (i & 0xffu) * 13u + 7u);
+        printf("2: Production N=1 whole-expert overlap vs legacy demand (200 rounds, PROFILE=0 & PROFILE=1)\n");
+        constexpr int32_t T_ROWS = 4, T_EXP = 512, T_SLOTS = 128, T_USED = 10, DIM = 1024;
+        const int32_t dims[1] = { DIM };
+        prod_cache_harness h_ref, h_ex;
+        CHECK(h_ref.init(main_b, buft, host_buft, T_ROWS, T_EXP, T_SLOTS, 0, 1, dims, nullptr, /*exact=*/false));
+        CHECK(h_ex.init( main_b, buft, host_buft, T_ROWS, T_EXP, T_SLOTS, 0, 1, dims, nullptr, /*exact=*/true));
+
+        ggml_init_params wp = { 16 * ggml_tensor_overhead(), nullptr, true };
+        ggml_context * ctx_w = ggml_init(wp);
+        ggml_tensor * ids_t  = ggml_new_tensor_1d(ctx_w, GGML_TYPE_I32, T_USED);
+        ggml_tensor * comp_w = ggml_new_tensor_2d(ctx_w, GGML_TYPE_F32, 1024, 1024);
+        ggml_tensor * comp_x = ggml_new_tensor_2d(ctx_w, GGML_TYPE_F32, 1024, 1);
+        ggml_backend_buffer_t buf_w = ggml_backend_alloc_ctx_tensors_from_buft(ctx_w, buft);
+        CHECK(buf_w != nullptr);
+        {
+            std::vector<float> cw(1024 * 1024, 0.001f), cx(1024, 1.0f);
+            ggml_backend_tensor_set(comp_w, cw.data(), 0, ggml_nbytes(comp_w));
+            ggml_backend_tensor_set(comp_x, cx.data(), 0, ggml_nbytes(comp_x));
         }
 
-        ggml_init_params bp = { 4 * ggml_tensor_overhead(), nullptr, true };
-        ggml_context * ctx_b = ggml_init(bp);
-        ggml_tensor * bank_ref = ggml_new_tensor_2d(ctx_b, GGML_TYPE_I8, (int64_t) EB, N_SLOTS);
-        ggml_tensor * bank_ex  = ggml_new_tensor_2d(ctx_b, GGML_TYPE_I8, (int64_t) EB, N_SLOTS);
-        ggml_backend_buffer_t buf_b = ggml_backend_alloc_ctx_tensors_from_buft(ctx_b, buft);
-        CHECK(buf_b);
-        ggml_backend_buffer_clear(buf_b, 0);
-
-        simple_lru lru_ref, lru_ex;
-        lru_ref.init(N_ROWS, N_EXPERT, N_SLOTS);
-        lru_ex.init(N_ROWS, N_EXPERT, N_SLOTS);
-        ggml_backend_tensor_set(map_ref, lru_ref.map.data(), 0, ggml_nbytes(map_ref));
-        ggml_backend_tensor_set(map_ex,  lru_ex.map.data(),  0, ggml_nbytes(map_ex));
-        memset(stats_host, 0, sizeof(*stats_host));
-
-        std::atomic<bool> stop_ref{false}, stop_ex{false};
-        std::atomic<uint64_t> served_ref{ring_ref->last}, served_ex{ring_ex->last};
-        std::thread worker_ref([&] {
-            uint64_t next = ring_ref->last + 1;
-            ggml_moe_og_rec rec;
-            while (!stop_ref.load()) {
-                const uint64_t s = ggml_moe_og_poll(ring_ref, next, &rec);
-                if (s == 0) { std::this_thread::yield(); continue; }
-                ggml_moe_og_rec * out = &ring_ref->rec[s % GGML_MOE_OG_RING];
-                lru_ref.serve(rec, out, hx_dev, (uint8_t *) bank_ref->data, EB);
-                if (rec.need) { ggml_moe_og_answer(out, s); }
-                served_ref.store(s, std::memory_order_release);
-                next = s + 1;
-            }
-        });
-        std::thread worker_ex([&] {
-            uint64_t next = ring_ex->last + 1;
-            ggml_moe_og_rec rec;
-            while (!stop_ex.load()) {
-                const uint64_t s = ggml_moe_og_poll(ring_ex, next, &rec);
-                if (s == 0) { std::this_thread::yield(); continue; }
-                ggml_moe_og_rec * out = &ring_ex->rec[s % GGML_MOE_OG_RING];
-                lru_ex.serve(rec, out, hx_dev, (uint8_t *) bank_ex->data, EB);
-                if (rec.need) { ggml_moe_og_answer(out, s); }
-                served_ex.store(s, std::memory_order_release);
-                next = s + 1;
-            }
-        });
-
-        ggml_init_params gp = { 48 * ggml_tensor_overhead() + 2 * ggml_graph_overhead(), nullptr, true };
-        ggml_context * gctx = ggml_init(gp);
-        ggml_tensor * out_ref = ggml_moe_og_slots(gctx, ids_t, map_ref, ctrl_ref, ring_ref_d, 2, 2, N_SLOTS, N_USED, 5000);
-        ggml_set_output(out_ref);
-        ggml_cgraph * gf_ref  = ggml_new_graph(gctx);
-        ggml_build_forward_expand(gf_ref, out_ref);
-
-        // Use a graph-allocated intermediate copy of ids (ggml_dup) to verify src[3] = ids_keep
-        // prevents ggml_gallocr from reusing the IDs buffer during concurrent mixer matmuls.
-        ggml_tensor * ids_tmp = ggml_dup(gctx, ids_t);
-        ggml_tensor * beg_ex = make_exact_begin(gctx, ids_tmp, map_ex, ctrl_ex, ring_ex_d, 2, 2, N_SLOTS, N_USED, 5000, bank_ex);
-        // Simulate mixer + shared expert compute window between BEGIN and WAIT
-        ggml_tensor * c0 = ggml_mul_mat(gctx, comp_w, comp_x);
-        ggml_tensor * c1 = ggml_mul_mat(gctx, comp_w, c0);
-        ggml_tensor * c2 = ggml_mul_mat(gctx, comp_w, c1);
-        ggml_tensor * out_ex = make_exact_wait(gctx, beg_ex, map_ex, ctrl_ex, ring_ex_d, 2, 2, N_SLOTS, N_USED, 5000, ids_tmp);
-        ggml_set_output(out_ex);
-        ggml_cgraph * gf_ex = ggml_new_graph(gctx);
-        ggml_build_forward_expand(gf_ex, beg_ex);
-        ggml_build_forward_expand(gf_ex, c2);
-        ggml_build_forward_expand(gf_ex, out_ex);
-
-        ggml_gallocr_t ga_ref = ggml_gallocr_new(buft);
-        ggml_gallocr_t ga_ex  = ggml_gallocr_new(buft);
-        CHECK(ggml_gallocr_alloc_graph(ga_ref, gf_ref));
-        CHECK(ggml_gallocr_alloc_graph(ga_ex,  gf_ex));
-
-        int32_t h_ids[N_USED], got_ref[N_USED], got_ex[N_USED];
-        std::vector<uint8_t> b_ref(EB * N_SLOTS), b_ex(EB * N_SLOTS);
-        std::vector<int32_t> dm_ref((size_t) N_EXPERT * N_ROWS), dm_ex((size_t) N_EXPERT * N_ROWS);
-
-        for (int round = 0; round < ROUNDS; ++round) {
-            make_top10(round, 2, h_ids);
-            ggml_backend_tensor_set(ids_t, h_ids, 0, sizeof(h_ids));
-            CHECK(ggml_backend_graph_compute(main_b, gf_ref) == GGML_STATUS_SUCCESS);
-            ggml_backend_tensor_get(out_ref, got_ref, 0, sizeof(got_ref));
-
-            CHECK(ggml_backend_graph_compute(main_b, gf_ex) == GGML_STATUS_SUCCESS);
-            ggml_backend_tensor_get(out_ex, got_ex, 0, sizeof(got_ex));
-
-            if (ring_ref->error != 0 || ring_ex->error != 0 || memcmp(got_ref, got_ex, sizeof(got_ref)) != 0) {
-                fprintf(stderr, "FAIL round %d: err_ref=%llu err_ex=%llu slot mismatch\n",
-                        round, (unsigned long long) ring_ref->error, (unsigned long long) ring_ex->error);
-                stop_ref = true; stop_ex = true; worker_ref.join(); worker_ex.join();
-                return 1;
-            }
-            // Spot-check bank bytes every 20 rounds and on the last round
-            if (round % 20 == 19 || round == ROUNDS - 1) {
-                ggml_backend_tensor_get(bank_ref, b_ref.data(), 0, b_ref.size());
-                ggml_backend_tensor_get(bank_ex,  b_ex.data(),  0, b_ex.size());
-                for (int k = 0; k < N_USED; ++k) {
-                    const int s = got_ex[k];
-                    const int e = h_ids[k];
-                    CHECK(s >= 0 && s < N_SLOTS);
-                    CHECK(memcmp(b_ex.data() + (size_t) s * EB, hx + (size_t) (2 * N_EXPERT + e) * EB, EB) == 0);
-                    CHECK(memcmp(b_ex.data() + (size_t) s * EB, b_ref.data() + (size_t) s * EB, EB) == 0);
-                }
-            }
-        }
-        ggml_backend_synchronize(main_b);
-        if (exact_sync) { exact_sync(main_b); }
-        while (served_ref.load() < ring_ref->last || served_ex.load() < ring_ex->last) { std::this_thread::yield(); }
-        stop_ref = true; stop_ex = true;
-        worker_ref.join(); worker_ex.join();
-
-        ggml_backend_tensor_get(map_ref, dm_ref.data(), 0, ggml_nbytes(map_ref));
-        ggml_backend_tensor_get(map_ex,  dm_ex.data(),  0, ggml_nbytes(map_ex));
-        CHECK(memcmp(dm_ref.data(), dm_ex.data(), ggml_nbytes(map_ref)) == 0);
-
-        CHECK(ring_ref->error == 0 && ring_ex->error == 0);
-        CHECK(stats_host->layers_begun == (uint64_t) ROUNDS);
-        CHECK(stats_host->cache_hits + stats_host->misses == (uint64_t) ROUNDS * N_USED);
-        CHECK(stats_host->misses > 0);
-        CHECK(stats_host->exact_hits == stats_host->misses);
-        CHECK(stats_host->copied_experts == stats_host->misses);
-        CHECK(stats_host->copied_bytes == stats_host->misses * EB);
-        CHECK(stats_host->still_missing == 0);
-        CHECK(stats_host->errors == 0);
-        CHECK(stats_host->ready_before_wait + stats_host->waited_layers == stats_host->layers_with_miss);
-        printf("  stats: layers=%llu hits=%llu misses=%llu exact_hits=%llu still_missing=%llu copied=%llu bytes=%llu ready_no_wait=%llu waited=%llu\n",
-               (unsigned long long) stats_host->layers_begun,
-               (unsigned long long) stats_host->cache_hits,
-               (unsigned long long) stats_host->misses,
-               (unsigned long long) stats_host->exact_hits,
-               (unsigned long long) stats_host->still_missing,
-               (unsigned long long) stats_host->copied_experts,
-               (unsigned long long) stats_host->copied_bytes,
-               (unsigned long long) stats_host->ready_before_wait,
-               (unsigned long long) stats_host->waited_layers);
-
-        ggml_gallocr_free(ga_ref); ggml_gallocr_free(ga_ex); ggml_free(gctx);
-        ggml_backend_buffer_free(buf_b); ggml_free(ctx_b); ggml_backend_buffer_free(buf_host);
-        printf("ok 2: %d mixed rounds bit-exact vs legacy ONEGRAPH, exact_hits=%llu/%llu, copied_bytes==misses*EB, still_missing=0\n",
-               ROUNDS, (unsigned long long) stats_host->exact_hits, (unsigned long long) stats_host->misses);
-    }
-
-    // -------------------------------------------------------------------------
-    // 3. Multi-layer 4-layer chain inside ONE graph with shared bank & cross-layer eviction check
-    // -------------------------------------------------------------------------
-    {
-        printf("3: 4-layer single-graph chain with shared bank & GPU consumer (80 replays)\n");
-        const int ROUNDS = 80;
-        const int DIM    = 256; // floats per expert row (1024 B/expert, 16B aligned)
-        const size_t EB  = DIM * sizeof(float);
-        const int SMALL_SLOTS = 24; // tight pooled bank across 4 layers -> heavy cross-layer evictions every step!
-
-        ggml_backend_buffer_t buf_host = ggml_backend_buft_alloc_buffer(host_buft, EB * N_ROWS * N_EXPERT);
-        CHECK(buf_host);
-        float * hxf = (float *) ggml_backend_buffer_get_base(buf_host);
-        uint8_t * hx_dev = (uint8_t *) to_dev(hxf, EB * N_ROWS * N_EXPERT);
-        for (int r = 0; r < N_ROWS; ++r) {
-            for (int e = 0; e < N_EXPERT; ++e) {
-                const float base = (float) (r * 1000 + e) * 0.25f;
-                for (int d = 0; d < DIM; ++d) {
-                    hxf[((size_t) r * N_EXPERT + e) * DIM + d] = base + (float) d * 0.001f;
-                }
-            }
+        // Precompute all 200 rounds of top-10 IDs so reference and candidate run in separate clean replay phases
+        constexpr int ROUNDS = 200;
+        std::vector<std::vector<int32_t>> round_ids(ROUNDS, std::vector<int32_t>(T_USED));
+        for (int r = 0; r < ROUNDS; ++r) {
+            make_top10(r, 2, T_EXP, T_USED, round_ids[r].data());
         }
 
-        ggml_init_params bp = { 16 * ggml_tensor_overhead(), nullptr, true };
-        ggml_context * ctx_b = ggml_init(bp);
-        ggml_tensor * bank_f = ggml_new_tensor_2d(ctx_b, GGML_TYPE_F32, DIM, SMALL_SLOTS);
-        ggml_tensor * ids_l[N_ROWS];
-        for (int r = 0; r < N_ROWS; ++r) {
-            ids_l[r] = ggml_new_tensor_1d(ctx_b, GGML_TYPE_I32, N_USED);
-        }
-        ggml_backend_buffer_t buf_b = ggml_backend_alloc_ctx_tensors_from_buft(ctx_b, buft);
-        CHECK(buf_b);
-        ggml_backend_buffer_clear(buf_b, 0);
-
-        simple_lru lru;
-        lru.init(N_ROWS, N_EXPERT, SMALL_SLOTS);
-        ggml_backend_tensor_set(map_ex, lru.map.data(), 0, ggml_nbytes(map_ex));
-        memset(stats_host, 0, sizeof(*stats_host));
-
-        std::atomic<bool> stop{false};
-        std::atomic<uint64_t> served{ring_ex->last};
-        std::thread worker([&] {
-            uint64_t next = ring_ex->last + 1;
-            ggml_moe_og_rec rec;
-            while (!stop.load()) {
-                const uint64_t s = ggml_moe_og_poll(ring_ex, next, &rec);
-                if (s == 0) { std::this_thread::yield(); continue; }
-                ggml_moe_og_rec * out = &ring_ex->rec[s % GGML_MOE_OG_RING];
-                lru.serve(rec, out, hx_dev, (uint8_t *) bank_f->data, EB);
-                if (rec.need) { ggml_moe_og_answer(out, s); }
-                served.store(s, std::memory_order_release);
-                next = s + 1;
+        std::vector<std::vector<int32_t>> ref_slots_all(ROUNDS, std::vector<int32_t>(T_USED));
+        std::vector<std::vector<float>>   ref_rows_all(ROUNDS, std::vector<float>((size_t) T_USED * DIM));
+        {
+            ggml_init_params gp = { 16 * ggml_tensor_overhead() + ggml_graph_overhead(), nullptr, true };
+            ggml_context * gctx = ggml_init(gp);
+            ggml_tensor * sl   = h_ref.og->slots(gctx, ids_t, 2, 2, T_SLOTS, T_USED);
+            ggml_tensor * rows = ggml_get_rows(gctx, h_ref.banks[0], sl);
+            ggml_set_output(sl);
+            ggml_set_output(rows);
+            ggml_cgraph * gf = ggml_new_graph(gctx);
+            ggml_build_forward_expand(gf, sl);
+            ggml_build_forward_expand(gf, rows);
+            ggml_gallocr_t ga = ggml_gallocr_new(buft);
+            CHECK(ggml_gallocr_alloc_graph(ga, gf));
+            for (int r = 0; r < ROUNDS; ++r) {
+                ggml_backend_tensor_set(ids_t, round_ids[r].data(), 0, ggml_nbytes(ids_t));
+                h_ref.og->prepare();
+                CHECK(ggml_backend_graph_compute(main_b, gf) == GGML_STATUS_SUCCESS);
+                ggml_backend_tensor_get(sl,   ref_slots_all[r].data(), 0, ggml_nbytes(sl));
+                ggml_backend_tensor_get(rows, ref_rows_all[r].data(),  0, ggml_nbytes(rows));
             }
-        });
+            h_ref.og->quiesce();
+            h_ref.og->check_result();
+            ggml_gallocr_free(ga);
+            ggml_free(gctx);
+        }
 
-        ggml_init_params gp = { 128 * ggml_tensor_overhead() + ggml_graph_overhead(), nullptr, true };
-        ggml_context * gctx = ggml_init(gp);
-        ggml_cgraph * gf = ggml_new_graph(gctx);
-        ggml_tensor * layer_out[N_ROWS] = {};
-        for (int r = 0; r < N_ROWS; ++r) {
-            ggml_tensor * ids_tmp = ggml_dup(gctx, ids_l[r]);
-            ggml_tensor * beg = make_exact_begin(gctx, ids_tmp, map_ex, ctrl_ex, ring_ex_d, r, r, SMALL_SLOTS, N_USED, 5000, bank_f);
+        // Candidate Phase A: rounds 0..99 with PROFILE=0 (no arrival markers, candidate-only replay count!)
+        set_env_var("LLAMA_NANO_EXACT_PF_PROFILE", "0");
+        uint64_t cand_replays_p0 = 0;
+        ggml_moe_og_exact_stats st_p0 = {};
+        {
+            ggml_init_params gp = { 24 * ggml_tensor_overhead() + ggml_graph_overhead(), nullptr, true };
+            ggml_context * gctx = ggml_init(gp);
+            ggml_tensor * beg  = h_ex.og->exact_begin(gctx, ids_t, 2, 2, T_SLOTS, T_USED, h_ex.banks[0]);
+            ggml_tensor * mm   = ggml_mul_mat(gctx, comp_w, comp_x);
+            ggml_tensor * wait = h_ex.og->exact_wait(gctx, beg, 2, 2, T_SLOTS, T_USED, ids_t);
+            ggml_tensor * rows = ggml_get_rows(gctx, h_ex.banks[0], wait);
+            ggml_set_output(mm);
+            ggml_set_output(wait);
+            ggml_set_output(rows);
+            ggml_cgraph * gf = ggml_new_graph(gctx);
             ggml_build_forward_expand(gf, beg);
-            // Concurrent compute window
-            ggml_tensor * work = ggml_mul_mat(gctx, comp_w, comp_x);
-            ggml_build_forward_expand(gf, work);
-            ggml_tensor * w = make_exact_wait(gctx, beg, map_ex, ctrl_ex, ring_ex_d, r, r, SMALL_SLOTS, N_USED, 5000, ids_tmp);
-            ggml_build_forward_expand(gf, w);
-            // GPU consumer reading the bank slots of layer r BEFORE layer r+1's BEGIN can evict them!
-            ggml_tensor * gathered = ggml_get_rows(gctx, bank_f, w);
-            ggml_set_output(gathered);
-            ggml_build_forward_expand(gf, gathered);
-            layer_out[r] = gathered;
-        }
+            ggml_build_forward_expand(gf, mm);
+            ggml_build_forward_expand(gf, wait);
+            ggml_build_forward_expand(gf, rows);
+            ggml_gallocr_t ga = ggml_gallocr_new(buft);
+            CHECK(ggml_gallocr_alloc_graph(ga, gf));
 
-        ggml_gallocr_t ga = ggml_gallocr_new(buft);
-        CHECK(ggml_gallocr_alloc_graph(ga, gf));
-
-        int32_t h_ids[N_ROWS][N_USED];
-        std::vector<float> got(DIM * N_USED);
-        for (int round = 0; round < ROUNDS; ++round) {
-            for (int r = 0; r < N_ROWS; ++r) {
-                make_top10(round * 4 + r, r, h_ids[r]);
-                ggml_backend_tensor_set(ids_l[r], h_ids[r], 0, sizeof(h_ids[r]));
+            std::vector<int32_t> got_s(T_USED);
+            std::vector<float>   got_r((size_t) T_USED * DIM);
+            const uint64_t rep0 = replay_count();
+            for (int r = 0; r < 100; ++r) {
+                ggml_backend_tensor_set(ids_t, round_ids[r].data(), 0, ggml_nbytes(ids_t));
+                h_ex.og->prepare();
+                CHECK(ggml_backend_graph_compute(main_b, gf) == GGML_STATUS_SUCCESS);
+                ggml_backend_tensor_get(wait, got_s.data(), 0, ggml_nbytes(wait));
+                ggml_backend_tensor_get(rows, got_r.data(), 0, ggml_nbytes(rows));
+                CHECK(got_s == ref_slots_all[r]);
+                CHECK(memcmp(got_r.data(), ref_rows_all[r].data(), got_r.size() * sizeof(float)) == 0);
             }
-            CHECK(ggml_backend_graph_compute(main_b, gf) == GGML_STATUS_SUCCESS);
-            for (int r = 0; r < N_ROWS; ++r) {
-                ggml_backend_tensor_get(layer_out[r], got.data(), 0, got.size() * sizeof(float));
-                for (int k = 0; k < N_USED; ++k) {
-                    const float * ref_p = hxf + ((size_t) r * N_EXPERT + h_ids[r][k]) * DIM;
-                    if (memcmp(got.data() + (size_t) k * DIM, ref_p, EB) != 0) {
-                        fprintf(stderr, "FAIL multi-layer round %d layer %d k %d expert %d: eviction hazard / wrong bytes!\n",
-                                round, r, k, h_ids[r][k]);
-                        stop = true; worker.join();
-                        return 1;
-                    }
-                }
-            }
+            cand_replays_p0 = replay_count() - rep0;
+            h_ex.og->quiesce();
+            h_ex.og->check_result();
+            CHECK(h_ex.og->get_exact_stats(st_p0));
+            ggml_gallocr_free(ga);
+            ggml_free(gctx);
         }
-        ggml_backend_synchronize(main_b);
-        if (exact_sync) { exact_sync(main_b); }
-        while (served.load() < ring_ex->last) { std::this_thread::yield(); }
-        stop = true; worker.join();
+        CHECK(cand_replays_p0 > 0);
+        CHECK(st_p0.layers_begun == 100 && st_p0.misses > 0);
+        CHECK(st_p0.exact_hits == st_p0.misses && st_p0.copied_experts == st_p0.misses);
+        CHECK(st_p0.copied_bytes == st_p0.misses * h_ex.eb[0]);
+        CHECK(st_p0.still_missing == 0 && st_p0.errors == 0);
+        // PROFILE=0 must record ZERO timing/arrival markers!
+        CHECK(st_p0.ready_before_wait == 0 && st_p0.waited_layers == 0 && st_p0.overlap_window_ns == 0 && st_p0.wait_stall_ns == 0);
 
-        CHECK(ring_ex->error == 0);
-        CHECK(stats_host->layers_begun == (uint64_t) ROUNDS * N_ROWS);
-        CHECK(stats_host->exact_hits == stats_host->misses);
-        CHECK(stats_host->copied_experts == stats_host->misses);
-        CHECK(stats_host->copied_bytes == stats_host->misses * EB);
-        CHECK(stats_host->still_missing == 0 && stats_host->errors == 0);
+        // Candidate Phase B: rounds 100..199 with PROFILE=1 (fresh graph capture -> arrival markers enabled!)
+        set_env_var("LLAMA_NANO_EXACT_PF_PROFILE", "1");
+        uint64_t cand_replays_p1 = 0;
+        ggml_moe_og_exact_stats st_p1 = {};
+        {
+            ggml_init_params gp = { 24 * ggml_tensor_overhead() + ggml_graph_overhead(), nullptr, true };
+            ggml_context * gctx = ggml_init(gp);
+            ggml_tensor * beg  = h_ex.og->exact_begin(gctx, ids_t, 2, 2, T_SLOTS, T_USED, h_ex.banks[0]);
+            ggml_tensor * mm   = ggml_mul_mat(gctx, comp_w, comp_x);
+            ggml_tensor * wait = h_ex.og->exact_wait(gctx, beg, 2, 2, T_SLOTS, T_USED, ids_t);
+            ggml_tensor * rows = ggml_get_rows(gctx, h_ex.banks[0], wait);
+            ggml_set_output(mm);
+            ggml_set_output(wait);
+            ggml_set_output(rows);
+            ggml_cgraph * gf = ggml_new_graph(gctx);
+            ggml_build_forward_expand(gf, beg);
+            ggml_build_forward_expand(gf, mm);
+            ggml_build_forward_expand(gf, wait);
+            ggml_build_forward_expand(gf, rows);
+            ggml_gallocr_t ga = ggml_gallocr_new(buft);
+            CHECK(ggml_gallocr_alloc_graph(ga, gf));
 
-        ggml_gallocr_free(ga); ggml_free(gctx);
-        ggml_backend_buffer_free(buf_b); ggml_free(ctx_b); ggml_backend_buffer_free(buf_host);
-        printf("ok 3: %d x %d-layer single-graph replays passed with 0 eviction hazards, exact_hits=%llu/%llu\n",
-               ROUNDS, N_ROWS, (unsigned long long) stats_host->exact_hits, (unsigned long long) stats_host->misses);
+            std::vector<int32_t> got_s(T_USED);
+            std::vector<float>   got_r((size_t) T_USED * DIM);
+            const uint64_t rep0 = replay_count();
+            for (int r = 100; r < ROUNDS; ++r) {
+                ggml_backend_tensor_set(ids_t, round_ids[r].data(), 0, ggml_nbytes(ids_t));
+                h_ex.og->prepare();
+                CHECK(ggml_backend_graph_compute(main_b, gf) == GGML_STATUS_SUCCESS);
+                ggml_backend_tensor_get(wait, got_s.data(), 0, ggml_nbytes(wait));
+                ggml_backend_tensor_get(rows, got_r.data(), 0, ggml_nbytes(rows));
+                CHECK(got_s == ref_slots_all[r]);
+                CHECK(memcmp(got_r.data(), ref_rows_all[r].data(), got_r.size() * sizeof(float)) == 0);
+            }
+            cand_replays_p1 = replay_count() - rep0;
+            h_ex.og->quiesce();
+            h_ex.og->check_result();
+            CHECK(h_ex.og->get_exact_stats(st_p1));
+            ggml_gallocr_free(ga);
+            ggml_free(gctx);
+        }
+        set_env_var("LLAMA_NANO_EXACT_PF_PROFILE", "0");
+
+        CHECK(cand_replays_p1 > 0);
+        CHECK(st_p1.layers_begun == ROUNDS && st_p1.exact_hits == st_p1.misses && st_p1.copied_experts == st_p1.misses);
+        CHECK(st_p1.copied_bytes == st_p1.misses * h_ex.eb[0] && st_p1.still_missing == 0 && st_p1.errors == 0);
+        const uint64_t p1_miss_layers = st_p1.layers_with_miss - st_p0.layers_with_miss;
+        CHECK(st_p1.ready_before_wait + st_p1.waited_layers == p1_miss_layers);
+        CHECK(st_p1.overlap_window_ns > 0);
+
+        // Full map & GPU bank byte parity after 200 rounds
+        std::vector<int32_t> dm_ref((size_t) T_ROWS * T_EXP), dm_ex((size_t) T_ROWS * T_EXP);
+        ggml_backend_tensor_get(h_ref.og->dev_map(), dm_ref.data(), 0, ggml_nbytes(h_ref.og->dev_map()));
+        ggml_backend_tensor_get(h_ex.og->dev_map(),  dm_ex.data(),  0, ggml_nbytes(h_ex.og->dev_map()));
+        CHECK(dm_ref == dm_ex);
+        std::vector<uint8_t> b_ref(ggml_nbytes(h_ref.banks[0])), b_ex(ggml_nbytes(h_ex.banks[0]));
+        ggml_backend_tensor_get(h_ref.banks[0], b_ref.data(), 0, b_ref.size());
+        ggml_backend_tensor_get(h_ex.banks[0],  b_ex.data(),  0, b_ex.size());
+        CHECK(b_ref == b_ex);
+
+        ggml_backend_buffer_free(buf_w);
+        ggml_free(ctx_w);
+        printf("ok 2: 200 production rounds bit-exact (replays p0=%llu p1=%llu, misses=%llu, PROFILE=0/1 verified)\n",
+               (unsigned long long) cand_replays_p0, (unsigned long long) cand_replays_p1,
+               (unsigned long long) st_p1.misses);
     }
 
-    // -------------------------------------------------------------------------
-    // 4. Non-16B-aligned copy size (4,099 bytes/expert)
-    // -------------------------------------------------------------------------
+    // -----------------------------------------------------------------------------------------------
+    // Test 3: Multi-layer 4-layer chain with pooled evictions & 5x ring wrap (320 records, captured)
+    // -----------------------------------------------------------------------------------------------
     {
-        printf("4: non-16B-aligned copy fallback check\n");
-        const size_t EB = 4099;
-        ggml_backend_buffer_t buf_host = ggml_backend_buft_alloc_buffer(host_buft, EB * N_EXPERT);
-        CHECK(buf_host);
-        uint8_t * hx = (uint8_t *) ggml_backend_buffer_get_base(buf_host);
-        uint8_t * hx_dev = (uint8_t *) to_dev(hx, EB * N_EXPERT);
-        for (size_t i = 0; i < EB * N_EXPERT; ++i) { hx[i] = (uint8_t) ((i * 19u + 3u) & 0xffu); }
+        printf("3: Multi-layer 4-layer chain with pooled evictions & ring wrap (80x4 = 320 records)\n");
+        constexpr int32_t T_ROWS = 4, T_EXP = 256, SMALL_SLOTS = 32, T_USED = 10, DIM = 256;
+        const int32_t dims[1] = { DIM };
+        prod_cache_harness h;
+        CHECK(h.init(main_b, buft, host_buft, T_ROWS, T_EXP, SMALL_SLOTS, 0, 1, dims, nullptr, /*exact=*/true));
 
-        ggml_init_params bp = { 2 * ggml_tensor_overhead(), nullptr, true };
-        ggml_context * ctx_b = ggml_init(bp);
-        ggml_tensor * bank = ggml_new_tensor_2d(ctx_b, GGML_TYPE_I8, (int64_t) EB, N_SLOTS);
-        ggml_backend_buffer_t buf_b = ggml_backend_alloc_ctx_tensors_from_buft(ctx_b, buft);
-        CHECK(buf_b);
-        ggml_backend_buffer_clear(buf_b, 0);
+        ggml_init_params ip = { 4 * ggml_tensor_overhead(), nullptr, true };
+        ggml_context * ctx_i = ggml_init(ip);
+        ggml_tensor * ids_4 = ggml_new_tensor_2d(ctx_i, GGML_TYPE_I32, T_USED, T_ROWS);
+        ggml_backend_buffer_t buf_i = ggml_backend_alloc_ctx_tensors_from_buft(ctx_i, buft);
+        CHECK(buf_i != nullptr);
 
-        simple_lru lru;
-        lru.init(N_ROWS, N_EXPERT, N_SLOTS);
-        ggml_backend_tensor_set(map_ex, lru.map.data(), 0, ggml_nbytes(map_ex));
-        memset(stats_host, 0, sizeof(*stats_host));
-
-        std::atomic<bool> stop{false};
-        std::atomic<uint64_t> served{ring_ex->last};
-        std::thread worker([&] {
-            uint64_t next = ring_ex->last + 1;
-            ggml_moe_og_rec rec;
-            while (!stop.load()) {
-                const uint64_t s = ggml_moe_og_poll(ring_ex, next, &rec);
-                if (s == 0) { std::this_thread::yield(); continue; }
-                ggml_moe_og_rec * out = &ring_ex->rec[s % GGML_MOE_OG_RING];
-                lru.serve(rec, out, hx_dev, (uint8_t *) bank->data, EB);
-                if (rec.need) { ggml_moe_og_answer(out, s); }
-                served.store(s, std::memory_order_release);
-                next = s + 1;
-            }
-        });
-
-        ggml_init_params gp = { 16 * ggml_tensor_overhead() + ggml_graph_overhead(), nullptr, true };
+        ggml_init_params gp = { 64 * ggml_tensor_overhead() + ggml_graph_overhead(), nullptr, true };
         ggml_context * gctx = ggml_init(gp);
-        ggml_tensor * beg = make_exact_begin(gctx, ids_t, map_ex, ctrl_ex, ring_ex_d, 0, 0, N_SLOTS, N_USED, 5000, bank);
-        ggml_tensor * w   = make_exact_wait(gctx, beg, map_ex, ctrl_ex, ring_ex_d, 0, 0, N_SLOTS, N_USED, 5000);
-        ggml_cgraph * gf  = ggml_new_graph(gctx);
-        ggml_build_forward_expand(gf, beg);
-        ggml_build_forward_expand(gf, w);
-        ggml_gallocr_t ga = ggml_gallocr_new(buft);
-        CHECK(ggml_gallocr_alloc_graph(ga, gf));
 
-        int32_t h_ids[N_USED], got_s[N_USED];
-        make_top10(11, 0, h_ids);
-        ggml_backend_tensor_set(ids_t, h_ids, 0, sizeof(h_ids));
-        CHECK(ggml_backend_graph_compute(main_b, gf) == GGML_STATUS_SUCCESS);
-        ggml_backend_tensor_get(w, got_s, 0, sizeof(got_s));
-        ggml_backend_synchronize(main_b);
-        if (exact_sync) { exact_sync(main_b); }
-        while (served.load() < ring_ex->last) { std::this_thread::yield(); }
-        stop = true; worker.join();
-
-        std::vector<uint8_t> bank_h(EB * N_SLOTS);
-        ggml_backend_tensor_get(bank, bank_h.data(), 0, bank_h.size());
-        for (int k = 0; k < N_USED; ++k) {
-            CHECK(got_s[k] >= 0 && got_s[k] < N_SLOTS);
-            CHECK(memcmp(bank_h.data() + (size_t) got_s[k] * EB, hx + (size_t) h_ids[k] * EB, EB) == 0);
-        }
-        CHECK(stats_host->copied_bytes == (uint64_t) N_USED * EB && stats_host->still_missing == 0);
-
-        ggml_gallocr_free(ga); ggml_free(gctx);
-        ggml_backend_buffer_free(buf_b); ggml_free(ctx_b); ggml_backend_buffer_free(buf_host);
-        printf("ok 4: non-16B-aligned (%zu B) exact copy verified byte-for-byte\n", EB);
-    }
-
-    // -------------------------------------------------------------------------
-    // 5. Timeout safety & unjoined BEGIN (graph_end) safety
-    // -------------------------------------------------------------------------
-    {
-        printf("5: timeout & unjoined-BEGIN safety check\n");
-        std::vector<int32_t> empty_row(N_EXPERT, EMPTY);
-        ggml_backend_tensor_set(map_ex, empty_row.data(), (size_t) 3 * N_EXPERT * sizeof(int32_t), N_EXPERT * sizeof(int32_t));
-        memset(stats_host, 0, sizeof(*stats_host));
-        ring_ex->error = 0;
-
-        ggml_init_params gp = { 16 * ggml_tensor_overhead() + 2 * ggml_graph_overhead(), nullptr, true };
-        ggml_context * gctx = ggml_init(gp);
-        ggml_tensor * beg = make_exact_begin(gctx, ids_t, map_ex, ctrl_ex, ring_ex_d, 3, 3, N_SLOTS, N_USED, 50, dummy_bank);
-        ggml_tensor * w   = make_exact_wait(gctx, beg, map_ex, ctrl_ex, ring_ex_d, 3, 3, N_SLOTS, N_USED, 50);
-        ggml_cgraph * gf  = ggml_new_graph(gctx);
-        ggml_build_forward_expand(gf, beg);
-        ggml_build_forward_expand(gf, w);
-        ggml_gallocr_t ga = ggml_gallocr_new(buft);
-        CHECK(ggml_gallocr_alloc_graph(ga, gf));
-
-        int32_t h_ids[N_USED], got_s[N_USED];
-        make_top10(99, 3, h_ids);
-        ggml_backend_tensor_set(ids_t, h_ids, 0, sizeof(h_ids));
-        const auto t0 = std::chrono::steady_clock::now();
-        CHECK(ggml_backend_graph_compute(main_b, gf) == GGML_STATUS_SUCCESS);
-        ggml_backend_tensor_get(w, got_s, 0, sizeof(got_s));
-        const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
-        CHECK(ring_ex->error == ring_ex->last && ring_ex->error != 0);
-        CHECK(stats_host->errors == 1 && stats_host->still_missing == N_USED && stats_host->exact_hits == 0);
-        for (int k = 0; k < N_USED; ++k) {
-            CHECK(got_s[k] >= 0 && got_s[k] < N_SLOTS);
-        }
-        CHECK(ms >= 45.0 && ms < 2000.0);
-
-        // Unjoined BEGIN graph (all hits on row 0): verifies ggml_cuda_moe_og_exact_graph_end joins cleanly.
-        std::vector<int32_t> hit_row(N_EXPERT);
-        for (int e = 0; e < N_EXPERT; ++e) { hit_row[e] = e % N_SLOTS; }
-        ggml_backend_tensor_set(map_ex, hit_row.data(), 0, N_EXPERT * sizeof(int32_t));
-        ggml_tensor * beg_only = make_exact_begin(gctx, ids_t, map_ex, ctrl_ex, ring_ex_d, 0, 0, N_SLOTS, N_USED, 500, dummy_bank);
-        ggml_cgraph * gf_only  = ggml_new_graph(gctx);
-        ggml_build_forward_expand(gf_only, beg_only);
-        ggml_gallocr_t ga_only = ggml_gallocr_new(buft);
-        CHECK(ggml_gallocr_alloc_graph(ga_only, gf_only));
-        for (int r = 0; r < 5; ++r) {
-            CHECK(ggml_backend_graph_compute(main_b, gf_only) == GGML_STATUS_SUCCESS);
-        }
-        ggml_backend_synchronize(main_b);
-        if (exact_sync) { exact_sync(main_b); }
-
-        ggml_gallocr_free(ga_only); ggml_gallocr_free(ga); ggml_free(gctx);
-        printf("ok 5: timeout after %.1f ms (still_missing=%llu, slots in range) & unjoined-BEGIN graph_end clean\n",
-               ms, (unsigned long long) stats_host->still_missing);
-    }
-
-    // -------------------------------------------------------------------------
-    // 6. Projection-level pipelining (Section 7.3): WAIT_UP before up consumer, WAIT_DOWN before down consumer
-    // -------------------------------------------------------------------------
-    {
-        printf("6: projection-level pipelining (WAIT_UP -> up_exps -> WAIT_DOWN -> down_exps, 100 rounds)\n");
-        const int ROUNDS  = 100;
-        const int DIM_UP  = 4096; // 16 KiB per expert up slice (16B aligned)
-        const int DIM_DN  = 4096; // 16 KiB per expert down slice (16B aligned)
-        const size_t EB_UP = DIM_UP * sizeof(float);
-        const size_t EB_DN = DIM_DN * sizeof(float);
-
-        ggml_backend_buffer_t buf_h_up = ggml_backend_buft_alloc_buffer(host_buft, EB_UP * N_EXPERT);
-        ggml_backend_buffer_t buf_h_dn = ggml_backend_buft_alloc_buffer(host_buft, EB_DN * N_EXPERT);
-        CHECK(buf_h_up && buf_h_dn);
-        float * hx_up = (float *) ggml_backend_buffer_get_base(buf_h_up);
-        float * hx_dn = (float *) ggml_backend_buffer_get_base(buf_h_dn);
-        uint8_t * hx_up_dev = (uint8_t *) to_dev(hx_up, EB_UP * N_EXPERT);
-        uint8_t * hx_dn_dev = (uint8_t *) to_dev(hx_dn, EB_DN * N_EXPERT);
-        for (int e = 0; e < N_EXPERT; ++e) {
-            const float bu = (float) (e + 1) * 0.5f;
-            const float bd = (float) (e + 1) * -0.25f;
-            for (int d = 0; d < DIM_UP; ++d) {
-                hx_up[(size_t) e * DIM_UP + d] = bu + (float) (d & 63) * 0.001f;
-            }
-            for (int d = 0; d < DIM_DN; ++d) {
-                hx_dn[(size_t) e * DIM_DN + d] = bd - (float) (d & 63) * 0.002f;
-            }
-        }
-
-        ggml_init_params bp = { 8 * ggml_tensor_overhead(), nullptr, true };
-        ggml_context * ctx_b = ggml_init(bp);
-        ggml_tensor * up_bank = ggml_new_tensor_2d(ctx_b, GGML_TYPE_F32, DIM_UP, N_SLOTS);
-        ggml_tensor * dn_bank = ggml_new_tensor_2d(ctx_b, GGML_TYPE_F32, DIM_DN, N_SLOTS);
-        ggml_backend_buffer_t buf_b = ggml_backend_alloc_ctx_tensors_from_buft(ctx_b, buft);
-        CHECK(buf_b);
-        ggml_backend_buffer_clear(buf_b, 0);
-
-        simple_lru lru;
-        lru.init(N_ROWS, N_EXPERT, N_SLOTS);
-        ggml_backend_tensor_set(map_ex, lru.map.data(), 0, ggml_nbytes(map_ex));
-        memset(stats_host, 0, sizeof(*stats_host));
-        ring_ex->error = 0;
-
-        std::atomic<bool> stop{false};
-        std::atomic<uint64_t> served{ring_ex->last};
-        std::thread worker([&] {
-            uint64_t next = ring_ex->last + 1;
-            ggml_moe_og_rec rec;
-            while (!stop.load()) {
-                const uint64_t s = ggml_moe_og_poll(ring_ex, next, &rec);
-                if (s == 0) { std::this_thread::yield(); continue; }
-                ggml_moe_og_rec * out = &ring_ex->rec[s % GGML_MOE_OG_RING];
-                lru.serve_two_proj(rec, out,
-                        hx_up_dev, (uint8_t *) up_bank->data, EB_UP,
-                        hx_dn_dev, (uint8_t *) dn_bank->data, EB_DN);
-                if (rec.need) { ggml_moe_og_answer(out, s); }
-                served.store(s, std::memory_order_release);
-                next = s + 1;
-            }
-        });
-
-        ggml_init_params gp = { 48 * ggml_tensor_overhead() + ggml_graph_overhead(), nullptr, true };
-        ggml_context * gctx = ggml_init(gp);
-        ggml_tensor * ids_tmp = ggml_dup(gctx, ids_t);
-        ggml_tensor * beg     = make_exact_begin(gctx, ids_tmp, map_ex, ctrl_ex, ring_ex_d, 0, 0, N_SLOTS, N_USED, 5000, dn_bank, up_bank, /*proj_pipe=*/true);
-        ggml_tensor * c0      = ggml_mul_mat(gctx, comp_w, comp_x);
-        ggml_tensor * w_up    = make_exact_wait_up(gctx, beg, map_ex, ctrl_ex, ring_ex_d, 0, 0, N_SLOTS, N_USED, 5000, ids_tmp);
-        ggml_tensor * up_rows = ggml_get_rows(gctx, up_bank, w_up);
-        ggml_tensor * c1      = ggml_mul_mat(gctx, comp_w, c0);
-        ggml_tensor * w_dn    = make_exact_wait_down(gctx, w_up, map_ex, ctrl_ex, ring_ex_d, 0, 0, N_SLOTS, N_USED, 5000);
-        ggml_tensor * dn_rows = ggml_get_rows(gctx, dn_bank, w_dn);
-        ggml_set_output(w_up);
-        ggml_set_output(up_rows);
-        ggml_set_output(w_dn);
-        ggml_set_output(dn_rows);
+        ggml_tensor * row_out[T_ROWS];
         ggml_cgraph * gf = ggml_new_graph(gctx);
-        ggml_build_forward_expand(gf, beg);
-        ggml_build_forward_expand(gf, c0);
-        ggml_build_forward_expand(gf, w_up);
-        ggml_build_forward_expand(gf, up_rows);
-        ggml_build_forward_expand(gf, c1);
-        ggml_build_forward_expand(gf, w_dn);
-        ggml_build_forward_expand(gf, dn_rows);
-
+        for (int r = 0; r < T_ROWS; ++r) {
+            ggml_tensor * ir = ggml_view_1d(gctx, ids_4, T_USED, (size_t) r * T_USED * sizeof(int32_t));
+            ggml_tensor * beg = h.og->exact_begin(gctx, ir, r, r, SMALL_SLOTS, T_USED, h.banks[0]);
+            ggml_tensor * w   = h.og->exact_wait(gctx, beg, r, r, SMALL_SLOTS, T_USED, ir);
+            row_out[r] = ggml_get_rows(gctx, h.banks[0], w);
+            ggml_set_output(row_out[r]);
+            ggml_build_forward_expand(gf, beg);
+            ggml_build_forward_expand(gf, row_out[r]);
+        }
         ggml_gallocr_t ga = ggml_gallocr_new(buft);
         CHECK(ggml_gallocr_alloc_graph(ga, gf));
 
-        int32_t h_ids[N_USED], got_wu[N_USED], got_wd[N_USED];
-        std::vector<float> got_up(DIM_UP * N_USED), got_dn(DIM_DN * N_USED);
-        for (int round = 0; round < ROUNDS; ++round) {
-            make_top10(round + 500, 0, h_ids);
-            ggml_backend_tensor_set(ids_t, h_ids, 0, sizeof(h_ids));
-            CHECK(ggml_backend_graph_compute(main_b, gf) == GGML_STATUS_SUCCESS);
-            ggml_backend_tensor_get(w_up, got_wu, 0, sizeof(got_wu));
-            ggml_backend_tensor_get(w_dn, got_wd, 0, sizeof(got_wd));
-            ggml_backend_tensor_get(up_rows, got_up.data(), 0, got_up.size() * sizeof(float));
-            ggml_backend_tensor_get(dn_rows, got_dn.data(), 0, got_dn.size() * sizeof(float));
-            if (memcmp(got_wu, got_wd, sizeof(got_wu)) != 0) {
-                fprintf(stderr, "FAIL test 6 round %d: WAIT_UP and WAIT_DOWN slot mismatch\n", round);
-                stop = true; worker.join();
-                return 1;
+        std::vector<int32_t> h_ids(T_ROWS * T_USED);
+        std::vector<float> got((size_t) T_USED * DIM);
+        const uint64_t rep0 = replay_count();
+        for (int round = 0; round < 80; ++round) {
+            for (int r = 0; r < T_ROWS; ++r) {
+                make_top10(round + 500, r, T_EXP, T_USED, h_ids.data() + r * T_USED);
             }
-            for (int k = 0; k < N_USED; ++k) {
-                const int e = h_ids[k];
-                if (memcmp(got_up.data() + (size_t) k * DIM_UP, hx_up + (size_t) e * DIM_UP, EB_UP) != 0 ||
-                    memcmp(got_dn.data() + (size_t) k * DIM_DN, hx_dn + (size_t) e * DIM_DN, EB_DN) != 0) {
-                    fprintf(stderr, "FAIL test 6 round %d k %d expert %d: projection slice corruption!\n", round, k, e);
-                    stop = true; worker.join();
-                    return 1;
+            ggml_backend_tensor_set(ids_4, h_ids.data(), 0, ggml_nbytes(ids_4));
+            h.og->prepare();
+            CHECK(ggml_backend_graph_compute(main_b, gf) == GGML_STATUS_SUCCESS);
+            for (int r = 0; r < T_ROWS; ++r) {
+                ggml_backend_tensor_get(row_out[r], got.data(), 0, ggml_nbytes(row_out[r]));
+                for (int k = 0; k < T_USED; ++k) {
+                    const int e = h_ids[r * T_USED + k];
+                    const float * exp_p = (const float *) h.host_ptr[0] + ((size_t) r * T_EXP + e) * DIM;
+                    CHECK(memcmp(got.data() + (size_t) k * DIM, exp_p, (size_t) DIM * sizeof(float)) == 0);
                 }
             }
         }
-        ggml_backend_synchronize(main_b);
-        if (exact_sync) { exact_sync(main_b); }
-        while (served.load() < ring_ex->last) { std::this_thread::yield(); }
-        stop = true; worker.join();
+        const uint64_t cand_replays = replay_count() - rep0;
+        h.og->quiesce();
+        h.og->check_result();
+        ggml_moe_og_exact_stats st = {};
+        CHECK(h.og->get_exact_stats(st));
+        CHECK(cand_replays > 0);
+        CHECK(st.layers_begun == 320 && st.misses > 0);
+        CHECK(st.exact_hits == st.misses && st.copied_experts == st.misses);
+        CHECK(st.copied_bytes == st.misses * h.eb[0] && st.still_missing == 0 && st.errors == 0);
 
-        CHECK(ring_ex->error == 0);
-        CHECK(stats_host->layers_begun == (uint64_t) ROUNDS);
-        CHECK(stats_host->misses > 0);
-        CHECK(stats_host->exact_hits == stats_host->misses);
-        CHECK(stats_host->copied_experts == stats_host->misses);
-        CHECK(stats_host->copied_bytes == stats_host->misses * (EB_UP + EB_DN));
-        CHECK(stats_host->still_missing == 0 && stats_host->errors == 0);
-        CHECK(stats_host->up_ready_before_wait + stats_host->up_waited_layers == stats_host->layers_with_miss);
-        CHECK(stats_host->ready_before_wait + stats_host->waited_layers == stats_host->layers_with_miss);
-        printf("  stats: misses=%llu exact_hits=%llu copied_bytes=%llu up_ready=%llu/%llu full_ready=%llu/%llu\n",
-               (unsigned long long) stats_host->misses,
-               (unsigned long long) stats_host->exact_hits,
-               (unsigned long long) stats_host->copied_bytes,
-               (unsigned long long) stats_host->up_ready_before_wait,
-               (unsigned long long) stats_host->layers_with_miss,
-               (unsigned long long) stats_host->ready_before_wait,
-               (unsigned long long) stats_host->layers_with_miss);
-
-        ggml_gallocr_free(ga); ggml_free(gctx);
-        ggml_backend_buffer_free(buf_b); ggml_free(ctx_b);
-        ggml_backend_buffer_free(buf_h_up); ggml_backend_buffer_free(buf_h_dn);
-        printf("ok 6: %d projection-pipelined rounds bit-exact (0 duplicate/skipped bytes, up_ready=%llu/%llu)\n",
-               ROUNDS, (unsigned long long) stats_host->up_ready_before_wait, (unsigned long long) stats_host->layers_with_miss);
+        ggml_gallocr_free(ga);
+        ggml_free(gctx);
+        ggml_backend_buffer_free(buf_i);
+        ggml_free(ctx_i);
+        printf("ok 3: 4-layer pooled chain & 5x ring wrap passed (replays=%llu, misses=%llu)\n",
+               (unsigned long long) cand_replays, (unsigned long long) st.misses);
     }
 
-    // -------------------------------------------------------------------------
-    // 7. Verify-aware MTP multi-row admission (Section 9): 3-row x top-10 = 30 IDs
-    // -------------------------------------------------------------------------
+    // -----------------------------------------------------------------------------------------------
+    // Test 4: Projection-level pipelining (WAIT_UP -> up consumer + matmul -> WAIT_DOWN -> down consumer)
+    //         + non-16B-aligned tail copy parity (4,099 B/expert)
+    // -----------------------------------------------------------------------------------------------
     {
-        printf("7: verify-aware MTP multi-row admission (3 rows x top-10, temporary staging, 0 spec eviction)\n");
-        const int V_ROWS    = 3;
-        const int V_NIDS    = V_ROWS * N_USED; // 30 IDs (<= 64)
-        const int V_SLOTS   = 32;              // permanent cache slots
-        const int V_STAGE   = 24;              // temporary staging slots [32..55]
-        const int DIM       = 1024;            // 4 KiB/expert (16B aligned)
-        const size_t EB     = DIM * sizeof(float);
+        printf("4: Projection-level pipelining (100 rounds, PROFILE=1) & 4,099 B non-16B tail copy\n");
+        set_env_var("LLAMA_NANO_EXACT_PF_PROFILE", "1");
+        constexpr int32_t T_ROWS = 2, T_EXP = 256, T_SLOTS = 64, T_USED = 10, DIM_DN = 1024, DIM_UP = 1024;
+        const int32_t dims[2] = { DIM_DN, DIM_UP };
+        prod_cache_harness h;
+        CHECK(h.init(main_b, buft, host_buft, T_ROWS, T_EXP, T_SLOTS, 0, 2, dims, nullptr, /*exact=*/true));
 
-        ggml_backend_buffer_t buf_host = ggml_backend_buft_alloc_buffer(host_buft, EB * N_EXPERT);
-        CHECK(buf_host);
-        float * hxf = (float *) ggml_backend_buffer_get_base(buf_host);
-        uint8_t * hx_dev = (uint8_t *) to_dev(hxf, EB * N_EXPERT);
-        for (int e = 0; e < N_EXPERT; ++e) {
-            const float base = (float) (e + 1) * 0.125f;
-            for (int d = 0; d < DIM; ++d) {
-                hxf[(size_t) e * DIM + d] = base + (float) (d & 31) * 0.003f;
-            }
+        ggml_init_params ip = { 8 * ggml_tensor_overhead(), nullptr, true };
+        ggml_context * ctx_i = ggml_init(ip);
+        ggml_tensor * ids_t  = ggml_new_tensor_1d(ctx_i, GGML_TYPE_I32, T_USED);
+        ggml_tensor * comp_w = ggml_new_tensor_2d(ctx_i, GGML_TYPE_F32, 512, 512);
+        ggml_tensor * comp_x = ggml_new_tensor_2d(ctx_i, GGML_TYPE_F32, 512, 1);
+        ggml_backend_buffer_t buf_i = ggml_backend_alloc_ctx_tensors_from_buft(ctx_i, buft);
+        CHECK(buf_i != nullptr);
+        {
+            std::vector<float> cw(512 * 512, 0.001f), cx(512, 1.0f);
+            ggml_backend_tensor_set(comp_w, cw.data(), 0, ggml_nbytes(comp_w));
+            ggml_backend_tensor_set(comp_x, cx.data(), 0, ggml_nbytes(comp_x));
         }
-
-        ggml_init_params bp = { 8 * ggml_tensor_overhead(), nullptr, true };
-        ggml_context * ctx_b = ggml_init(bp);
-        // Unified bank with permanent slots [0..V_SLOTS) + temporary staging slots [V_SLOTS..V_SLOTS+V_STAGE)
-        ggml_tensor * v_bank = ggml_new_tensor_2d(ctx_b, GGML_TYPE_F32, DIM, V_SLOTS + V_STAGE);
-        ggml_tensor * v_ids  = ggml_new_tensor_1d(ctx_b, GGML_TYPE_I32, V_NIDS);
-        ggml_backend_buffer_t buf_b = ggml_backend_alloc_ctx_tensors_from_buft(ctx_b, buft);
-        CHECK(buf_b);
-        ggml_backend_buffer_clear(buf_b, 0);
-
-        simple_lru lru;
-        lru.init(N_ROWS, N_EXPERT, V_SLOTS);
-        // Pre-populate permanent slots 0..V_SLOTS-1 with experts 0..V_SLOTS-1 on row 0
-        for (int s = 0; s < V_SLOTS; ++s) {
-            lru.key_of[s] = s;
-            lru.map[s]    = s;
-            ggml_backend_tensor_set(v_bank, hxf + (size_t) s * DIM, (size_t) s * EB, EB);
-        }
-        ggml_backend_tensor_set(map_ex, lru.map.data(), 0, ggml_nbytes(map_ex));
-        ring_ex->error      = 0;
-        ext_ex->vstage_slots = (uint64_t) V_STAGE;
-
-        simple_lru::verify_counts vc;
-        std::atomic<bool> stop{false};
-        std::atomic<uint64_t> served{ring_ex->last};
-        std::atomic<bool> bad_flags{false};
-        std::thread worker([&] {
-            uint64_t next = ring_ex->last + 1;
-            ggml_moe_og_rec rec;
-            ggml_moe_og_rec_ext rec_ext;
-            while (!stop.load()) {
-                const uint64_t s = ggml_moe_og_poll_ext(ring_ex, ext_ex, next, &rec, &rec_ext);
-                if (s == 0) { std::this_thread::yield(); continue; }
-                if ((rec_ext.flags & GGML_MOE_OG_REC_VERIFY) == 0) {
-                    bad_flags.store(true);
-                }
-                ggml_moe_og_rec     * out     = &ring_ex->rec[s % GGML_MOE_OG_RING];
-                ggml_moe_og_rec_ext * out_ext = &ext_ex->rec[s % GGML_MOE_OG_RING];
-                lru.serve_verify(rec, out, out_ext, V_STAGE, hx_dev, (uint8_t *) v_bank->data, EB, vc);
-                if (rec.need) { ggml_moe_og_answer(out, s); }
-                served.store(s, std::memory_order_release);
-                next = s + 1;
-            }
-        });
 
         ggml_init_params gp = { 32 * ggml_tensor_overhead() + ggml_graph_overhead(), nullptr, true };
         ggml_context * gctx = ggml_init(gp);
-        ggml_tensor * v_slots = make_exact_verify(gctx, v_ids, map_ex, ctrl_ex, ring_ex_d, 0, 0, V_SLOTS, N_USED, 5000, v_bank);
-        ggml_tensor * v_rows  = ggml_get_rows(gctx, v_bank, v_slots);
-        ggml_set_output(v_slots);
-        ggml_set_output(v_rows);
+
+        ggml_tensor * beg     = h.og->exact_begin(gctx, ids_t, 0, 0, T_SLOTS, T_USED, h.banks[0], h.banks[1], nullptr, /*proj_pipe=*/true);
+        ggml_tensor * mm1     = ggml_mul_mat(gctx, comp_w, comp_x);
+        ggml_tensor * wup     = h.og->exact_wait_up(gctx, beg, 0, 0, T_SLOTS, T_USED, ids_t);
+        ggml_tensor * up_rows = ggml_get_rows(gctx, h.banks[1], wup);
+        ggml_tensor * mm2     = ggml_mul_mat(gctx, comp_w, comp_x);
+        ggml_tensor * wdn     = h.og->exact_wait_down(gctx, wup, 0, 0, T_SLOTS, T_USED);
+        ggml_tensor * dn_rows = ggml_get_rows(gctx, h.banks[0], wdn);
+        ggml_set_output(mm1); ggml_set_output(mm2); ggml_set_output(up_rows); ggml_set_output(dn_rows);
         ggml_cgraph * gf = ggml_new_graph(gctx);
-        ggml_build_forward_expand(gf, v_slots);
-        ggml_build_forward_expand(gf, v_rows);
+        ggml_build_forward_expand(gf, beg);
+        ggml_build_forward_expand(gf, mm1);
+        ggml_build_forward_expand(gf, up_rows);
+        ggml_build_forward_expand(gf, mm2);
+        ggml_build_forward_expand(gf, dn_rows);
         ggml_gallocr_t ga = ggml_gallocr_new(buft);
         CHECK(ggml_gallocr_alloc_graph(ga, gf));
 
-        std::vector<int32_t> dm_before((size_t) N_EXPERT * N_ROWS), dm_after((size_t) N_EXPERT * N_ROWS);
-        std::vector<float> got_rows((size_t) V_NIDS * DIM);
-        int32_t h_vids[V_NIDS], got_s[V_NIDS];
-
-        // 7a: Row 0 all hits (0..9); Row 1 has 5 passive hits (10..14) + 5 spec-only misses (100..104);
-        //     Row 2 has 5 passive hits (15..19) + 5 spec-only misses (200..204).
-        //     Must produce ZERO permanent evictions and ZERO device map mutations!
-        ggml_backend_tensor_get(map_ex, dm_before.data(), 0, ggml_nbytes(map_ex));
-        for (int k = 0; k < N_USED; ++k) { h_vids[k] = k; }
-        for (int k = 0; k < 5; ++k) {
-            h_vids[10 + k] = 10 + k;
-            h_vids[15 + k] = 100 + k;
-            h_vids[20 + k] = 15 + k;
-            h_vids[25 + k] = 200 + k;
-        }
-        ggml_backend_tensor_set(v_ids, h_vids, 0, sizeof(h_vids));
-        CHECK(ggml_backend_graph_compute(main_b, gf) == GGML_STATUS_SUCCESS);
-        ggml_backend_tensor_get(v_slots, got_s, 0, sizeof(got_s));
-        ggml_backend_tensor_get(v_rows, got_rows.data(), 0, got_rows.size() * sizeof(float));
-        ggml_backend_tensor_get(map_ex, dm_after.data(), 0, ggml_nbytes(map_ex));
-        CHECK(memcmp(dm_before.data(), dm_after.data(), ggml_nbytes(map_ex)) == 0);
-        for (int i = 0; i < V_NIDS; ++i) {
-            const int e = h_vids[i];
-            if (e >= 100) {
-                CHECK(got_s[i] >= V_SLOTS && got_s[i] < V_SLOTS + V_STAGE);
-            } else {
-                CHECK(got_s[i] >= 0 && got_s[i] < V_SLOTS);
-            }
-            CHECK(memcmp(got_rows.data() + (size_t) i * DIM, hxf + (size_t) e * DIM, EB) == 0);
-        }
-        // Passive hits 10..19 must NOT have been touched in LRU order (slot 10 stays at front after 0..9 moved to back)
-        while (served.load(std::memory_order_acquire) < ring_ex->last) { std::this_thread::yield(); }
-        CHECK(lru.order.front() == 10);
-        CHECK(vc.staged_spec == 10 && vc.admit_row0 == 0 && vc.admit_reuse == 0 && vc.hits_passive == 10 && vc.clock == 1);
-
-        // 7b: 40 mixed rounds: guaranteed row-0 misses + multi-row reused spec misses + single-row spec misses
-        for (int round = 0; round < 40; ++round) {
-            const int r0_miss  = 300 + round * 2;     // guaranteed row-0 miss -> permanent admission
-            const int reuse_m  = 300 + round * 2 + 1; // reused in row 1 & row 2 -> permanent admission
-            const int spec1_m  = 400 + (round % 40);  // row-1-only spec miss -> staged
-            const int spec2_m  = 450 + (round % 40);  // row-2-only spec miss -> staged
-            // Row 0: 8 hits (0..7) + 2 misses (r0_miss, and 8)
-            for (int k = 0; k < 9; ++k) { h_vids[k] = k; }
-            h_vids[9] = r0_miss;
-            // Row 1: 8 hits + reuse_m + spec1_m
-            for (int k = 0; k < 8; ++k) { h_vids[10 + k] = k; }
-            h_vids[18] = reuse_m;
-            h_vids[19] = spec1_m;
-            // Row 2: 8 hits + reuse_m + spec2_m
-            for (int k = 0; k < 8; ++k) { h_vids[20 + k] = k; }
-            h_vids[28] = reuse_m;
-            h_vids[29] = spec2_m;
-
-            ggml_backend_tensor_set(v_ids, h_vids, 0, sizeof(h_vids));
+        std::vector<int32_t> h_ids(T_USED);
+        std::vector<float> got_u((size_t) T_USED * DIM_UP), got_d((size_t) T_USED * DIM_DN);
+        const uint64_t rep0 = replay_count();
+        for (int round = 0; round < 100; ++round) {
+            make_top10(round + 900, 0, T_EXP, T_USED, h_ids.data());
+            ggml_backend_tensor_set(ids_t, h_ids.data(), 0, ggml_nbytes(ids_t));
+            h.og->prepare();
             CHECK(ggml_backend_graph_compute(main_b, gf) == GGML_STATUS_SUCCESS);
-            ggml_backend_tensor_get(v_slots, got_s, 0, sizeof(got_s));
-            ggml_backend_tensor_get(v_rows, got_rows.data(), 0, got_rows.size() * sizeof(float));
+            ggml_backend_tensor_get(up_rows, got_u.data(), 0, ggml_nbytes(up_rows));
+            ggml_backend_tensor_get(dn_rows, got_d.data(), 0, ggml_nbytes(dn_rows));
+            for (int k = 0; k < T_USED; ++k) {
+                const int e = h_ids[k];
+                const float * exp_u = (const float *) h.host_ptr[1] + (size_t) e * DIM_UP;
+                const float * exp_d = (const float *) h.host_ptr[0] + (size_t) e * DIM_DN;
+                CHECK(memcmp(got_u.data() + (size_t) k * DIM_UP, exp_u, (size_t) DIM_UP * sizeof(float)) == 0);
+                CHECK(memcmp(got_d.data() + (size_t) k * DIM_DN, exp_d, (size_t) DIM_DN * sizeof(float)) == 0);
+            }
+        }
+        const uint64_t cand_replays = replay_count() - rep0;
+        h.og->quiesce();
+        h.og->check_result();
+        ggml_moe_og_exact_stats st = {};
+        CHECK(h.og->get_exact_stats(st));
+        CHECK(cand_replays > 0);
+        CHECK(st.layers_begun == 100 && st.misses > 0);
+        CHECK(st.exact_hits == st.misses && st.copied_experts == st.misses);
+        CHECK(st.copied_bytes == st.misses * (h.eb[0] + h.eb[1]));
+        CHECK(st.up_ready_before_wait + st.up_waited_layers == st.layers_with_miss);
+        CHECK(st.ready_before_wait    + st.waited_layers    == st.layers_with_miss);
+        CHECK(st.still_missing == 0 && st.errors == 0);
+        set_env_var("LLAMA_NANO_EXACT_PF_PROFILE", "0");
+        ggml_gallocr_free(ga);
+        ggml_free(gctx);
+        ggml_backend_buffer_free(buf_i);
+        ggml_free(ctx_i);
 
-            // Row-0 miss & multi-row reused miss must receive permanent slots < V_SLOTS (and reused gets SAME slot)
-            CHECK(got_s[9] >= 0 && got_s[9] < V_SLOTS);
-            CHECK(got_s[18] >= 0 && got_s[18] < V_SLOTS && got_s[18] == got_s[28]);
-            // Single-row spec-only misses must receive distinct temporary staging slots >= V_SLOTS
-            CHECK(got_s[19] >= V_SLOTS && got_s[19] < V_SLOTS + V_STAGE);
-            CHECK(got_s[29] >= V_SLOTS && got_s[29] < V_SLOTS + V_STAGE && got_s[19] != got_s[29]);
-            for (int i = 0; i < V_NIDS; ++i) {
-                const int e = h_vids[i];
-                if (memcmp(got_rows.data() + (size_t) i * DIM, hxf + (size_t) e * DIM, EB) != 0) {
-                    fprintf(stderr, "FAIL test 7b round %d pos %d expert %d slot %d: wrong bytes!\n",
-                            round, i, e, got_s[i]);
-                    stop = true; worker.join();
-                    return 1;
+        // 4b: Non-16B-aligned copy size (4,099 B/expert) byte-exact check
+        {
+            const size_t odd_eb[1] = { 4099 };
+            prod_cache_harness h_odd;
+            CHECK(h_odd.init(main_b, buft, host_buft, 1, 64, 16, 0, 1, nullptr, odd_eb, /*exact=*/true));
+            ggml_init_params oip = { 4 * ggml_tensor_overhead(), nullptr, true };
+            ggml_context * octx_i = ggml_init(oip);
+            ggml_tensor * oids = ggml_new_tensor_1d(octx_i, GGML_TYPE_I32, 4);
+            ggml_backend_buffer_t obuf = ggml_backend_alloc_ctx_tensors_from_buft(octx_i, buft);
+            CHECK(obuf != nullptr);
+            ggml_init_params ogp = { 16 * ggml_tensor_overhead() + ggml_graph_overhead(), nullptr, true };
+            ggml_context * octx = ggml_init(ogp);
+            ggml_tensor * obeg = h_odd.og->exact_begin(octx, oids, 0, 0, 16, 4, h_odd.banks[0]);
+            ggml_tensor * ow   = h_odd.og->exact_wait(octx, obeg, 0, 0, 16, 4, oids);
+            ggml_set_output(ow);
+            ggml_cgraph * ogf = ggml_new_graph(octx);
+            ggml_build_forward_expand(ogf, obeg);
+            ggml_build_forward_expand(ogf, ow);
+            ggml_gallocr_t oga = ggml_gallocr_new(buft);
+            CHECK(ggml_gallocr_alloc_graph(oga, ogf));
+            std::vector<uint8_t> bank_got(ggml_nbytes(h_odd.banks[0]));
+            int32_t h_oids[4], got_s[4];
+            for (int r = 0; r < 12; ++r) {
+                for (int k = 0; k < 4; ++k) { h_oids[k] = (r * 4 + k) % 64; }
+                ggml_backend_tensor_set(oids, h_oids, 0, sizeof(h_oids));
+                h_odd.og->prepare();
+                CHECK(ggml_backend_graph_compute(main_b, ogf) == GGML_STATUS_SUCCESS);
+                ggml_backend_tensor_get(ow, got_s, 0, sizeof(got_s));
+                ggml_backend_tensor_get(h_odd.banks[0], bank_got.data(), 0, bank_got.size());
+                for (int k = 0; k < 4; ++k) {
+                    CHECK(got_s[k] >= 0 && got_s[k] < 16);
+                    CHECK(memcmp(bank_got.data() + (size_t) got_s[k] * 4099,
+                                 h_odd.host_ptr[0] + (size_t) h_oids[k] * 4099, 4099) == 0);
                 }
             }
+            h_odd.og->quiesce();
+            h_odd.og->check_result();
+            ggml_gallocr_free(oga);
+            ggml_free(octx);
+            ggml_backend_buffer_free(obuf);
+            ggml_free(octx_i);
         }
-
-        // 7c: All-hit verify round (rec.need == 0 fast path)
-        for (int i = 0; i < V_NIDS; ++i) { h_vids[i] = i % 8; }
-        ggml_backend_tensor_set(v_ids, h_vids, 0, sizeof(h_vids));
-        CHECK(ggml_backend_graph_compute(main_b, gf) == GGML_STATUS_SUCCESS);
-        ggml_backend_tensor_get(v_rows, got_rows.data(), 0, got_rows.size() * sizeof(float));
-        for (int i = 0; i < V_NIDS; ++i) {
-            CHECK(memcmp(got_rows.data() + (size_t) i * DIM, hxf + (size_t) (i % 8) * DIM, EB) == 0);
-        }
-
-        ggml_backend_synchronize(main_b);
-        while (served.load() < ring_ex->last) { std::this_thread::yield(); }
-        stop = true; worker.join();
-
-        ggml_backend_tensor_get(map_ex, dm_after.data(), 0, ggml_nbytes(map_ex));
-        CHECK(!bad_flags.load());
-        CHECK(ring_ex->error == 0);
-        CHECK(memcmp(dm_after.data(), lru.map.data(), ggml_nbytes(map_ex)) == 0);
-        // Single-row spec-only experts 100..104, 200..204, 400..489 must NEVER have entered permanent map!
-        for (int e = 400; e < 490; ++e) {
-            CHECK(dm_after[e] == V_SLOTS);
-        }
-        CHECK(vc.lookups == 42 && vc.clock == 42);
-        CHECK(vc.admit_row0 == 40 && vc.admit_reuse == 40 && vc.staged_spec == 90 && vc.stage_overflow == 0);
-        ext_ex->vstage_slots = 0;
-
-        ggml_gallocr_free(ga); ggml_free(gctx);
-        ggml_backend_buffer_free(buf_b); ggml_free(ctx_b); ggml_backend_buffer_free(buf_host);
-        printf("ok 7: 42 verify rounds bit-exact (admit_row0=%llu admit_reuse=%llu staged_spec=%llu overflow=0, 0 spec evictions, clock=42)\n",
-               (unsigned long long) vc.admit_row0, (unsigned long long) vc.admit_reuse, (unsigned long long) vc.staged_spec);
+        printf("ok 4: proj-pipe (replays=%llu, up_ready=%llu/%llu) & 4,099 B tail copy passed\n",
+               (unsigned long long) cand_replays,
+               (unsigned long long) st.up_ready_before_wait, (unsigned long long) st.layers_with_miss);
     }
 
-    v2_unbind(ring_ex_d);
-    ggml_backend_buffer_free(buf_w);
-    ggml_backend_buffer_free(buf_stats);
-    ggml_backend_buffer_free(buf_ext_ex);
-    ggml_backend_buffer_free(buf_ring_ex);
-    ggml_backend_buffer_free(buf_ring_ref);
-    ggml_free(ctx_w);
+    // -----------------------------------------------------------------------------------------------
+    // Test 5: Blocker #4 forced scheduler splits (Split Point A & Split Point B) via {CUDA, CPU} sched
+    // -----------------------------------------------------------------------------------------------
+    {
+        printf("5: Blocker #4 forced scheduler splits across Split Point A (BEGIN..WAIT_UP) & B (WAIT_UP..WAIT_DOWN)\n");
+        ggml_backend_dev_t cpu_dev = ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_CPU);
+        CHECK(cpu_dev != nullptr);
+        ggml_backend_t cpu_b = ggml_backend_dev_init(cpu_dev, nullptr);
+        CHECK(cpu_b != nullptr);
+        ggml_backend_buffer_type_t cpu_buft = ggml_backend_dev_buffer_type(cpu_dev);
+
+        constexpr int32_t T_ROWS = 1, T_EXP = 128, T_SLOTS = 32, T_USED = 10, DIM = 256;
+        const int32_t dims[2] = { DIM, DIM };
+        prod_cache_harness h;
+        CHECK(h.init(main_b, buft, host_buft, T_ROWS, T_EXP, T_SLOTS, 0, 2, dims, nullptr, /*exact=*/true));
+
+        ggml_backend_t backends[2] = { main_b, cpu_b };
+        ggml_backend_buffer_type_t bufts[2] = { buft, cpu_buft };
+        ggml_backend_sched_t sched = ggml_backend_sched_new(backends, bufts, 2, 1024, false, true);
+        CHECK(sched != nullptr);
+
+        ggml_init_params ip = { 4 * ggml_tensor_overhead(), nullptr, true };
+        ggml_context * ctx_in = ggml_init(ip);
+        ggml_context * ctx_cm = ggml_init(ip);
+        ggml_tensor * ids_t   = ggml_new_tensor_1d(ctx_in, GGML_TYPE_I32, T_USED);
+        ggml_tensor * mid_in  = ggml_new_tensor_1d(ctx_cm, GGML_TYPE_F32, 16);
+        ggml_backend_buffer_t buf_in = ggml_backend_alloc_ctx_tensors_from_buft(ctx_in, buft);
+        ggml_backend_buffer_t buf_cm = ggml_backend_alloc_ctx_tensors_from_buft(ctx_cm, cpu_buft);
+        CHECK(buf_in != nullptr && buf_cm != nullptr);
+        std::vector<float> mid_vals(16, 2.0f);
+        ggml_backend_tensor_set(mid_in, mid_vals.data(), 0, ggml_nbytes(mid_in));
+
+        ggml_init_params gp = { 32 * ggml_tensor_overhead() + ggml_graph_overhead(), nullptr, true };
+        ggml_context * gctx = ggml_init(gp);
+
+        ggml_tensor * beg     = h.og->exact_begin(gctx, ids_t, 0, 0, T_SLOTS, T_USED, h.banks[0], h.banks[1], nullptr, /*proj_pipe=*/true);
+        ggml_tensor * cpu_mid = ggml_scale(gctx, mid_in, 3.0f); // Split Point A: CPU op between BEGIN and WAIT_UP
+        ggml_tensor * wup     = h.og->exact_wait_up(gctx, beg, 0, 0, T_SLOTS, T_USED, ids_t);
+        ggml_tensor * up_rows = ggml_get_rows(gctx, h.banks[1], wup);
+        ggml_tensor * cpu_act = ggml_scale(gctx, mid_in, 5.0f); // Split Point B: CPU op between WAIT_UP and WAIT_DOWN
+        ggml_tensor * wdn     = h.og->exact_wait_down(gctx, wup, 0, 0, T_SLOTS, T_USED);
+        ggml_tensor * dn_rows = ggml_get_rows(gctx, h.banks[0], wdn);
+        ggml_set_output(cpu_mid); ggml_set_output(cpu_act); ggml_set_output(up_rows); ggml_set_output(dn_rows);
+
+        ggml_cgraph * gf = ggml_new_graph(gctx);
+        ggml_build_forward_expand(gf, beg);
+        ggml_build_forward_expand(gf, cpu_mid);
+        ggml_build_forward_expand(gf, up_rows);
+        ggml_build_forward_expand(gf, cpu_act);
+        ggml_build_forward_expand(gf, dn_rows);
+
+        ggml_backend_sched_reset(sched);
+        ggml_backend_sched_set_tensor_backend(sched, beg,     main_b);
+        ggml_backend_sched_set_tensor_backend(sched, cpu_mid, cpu_b);
+        ggml_backend_sched_set_tensor_backend(sched, wup,     main_b);
+        ggml_backend_sched_set_tensor_backend(sched, up_rows, main_b);
+        ggml_backend_sched_set_tensor_backend(sched, cpu_act, cpu_b);
+        ggml_backend_sched_set_tensor_backend(sched, wdn,     main_b);
+        ggml_backend_sched_set_tensor_backend(sched, dn_rows, main_b);
+        CHECK(ggml_backend_sched_alloc_graph(sched, gf));
+
+        const int n_splits = ggml_backend_sched_get_n_splits(sched);
+        CHECK(n_splits >= 3);
+        // Verify Blocker #4 automatically lowered all 3 nodes to SYNC_LOWERED
+        CHECK((((const int32_t *) beg->op_params)[8] & GGML_MOE_OG_EXACT_FLAG_SYNC_LOWERED) != 0);
+        CHECK((((const int32_t *) wup->op_params)[8] & GGML_MOE_OG_EXACT_FLAG_SYNC_LOWERED) != 0);
+        CHECK((((const int32_t *) wdn->op_params)[8] & GGML_MOE_OG_EXACT_FLAG_SYNC_LOWERED) != 0);
+
+        std::vector<int32_t> h_ids(T_USED);
+        std::vector<float> got_u((size_t) T_USED * DIM), got_d((size_t) T_USED * DIM);
+        for (int r = 0; r < 20; ++r) {
+            make_top10(r + 1200, 0, T_EXP, T_USED, h_ids.data());
+            ggml_backend_tensor_set(ids_t, h_ids.data(), 0, ggml_nbytes(ids_t));
+            h.og->prepare();
+            CHECK(ggml_backend_sched_graph_compute(sched, gf) == GGML_STATUS_SUCCESS);
+            ggml_backend_tensor_get(up_rows, got_u.data(), 0, ggml_nbytes(up_rows));
+            ggml_backend_tensor_get(dn_rows, got_d.data(), 0, ggml_nbytes(dn_rows));
+            for (int k = 0; k < T_USED; ++k) {
+                const int e = h_ids[k];
+                CHECK(memcmp(got_u.data() + (size_t) k * DIM, (const float *) h.host_ptr[1] + (size_t) e * DIM, (size_t) DIM * sizeof(float)) == 0);
+                CHECK(memcmp(got_d.data() + (size_t) k * DIM, (const float *) h.host_ptr[0] + (size_t) e * DIM, (size_t) DIM * sizeof(float)) == 0);
+            }
+        }
+        h.og->quiesce();
+        h.og->check_result();
+        ggml_moe_og_exact_stats st = {};
+        CHECK(h.og->get_exact_stats(st));
+        CHECK(st.layers_begun == 20 && st.exact_hits == st.misses && st.copied_experts == st.misses && st.errors == 0);
+
+        ggml_backend_sched_free(sched);
+        ggml_free(gctx);
+        ggml_backend_buffer_free(buf_in);
+        ggml_backend_buffer_free(buf_cm);
+        ggml_free(ctx_in);
+        ggml_free(ctx_cm);
+        h.teardown();
+        ggml_backend_free(cpu_b);
+        printf("ok 5: Blocker #4 forced scheduler splits (n_splits=%d, 20 rounds) passed\n", n_splits);
+    }
+
+    // -----------------------------------------------------------------------------------------------
+    // Test 6: Blocker #3 GPU fault-injection & timeout safety (race-free RAII fault_worker_guard)
+    // -----------------------------------------------------------------------------------------------
+    {
+        printf("6: Blocker #3 GPU fault-injection (up-only, dup-up, trunc-dn, wrong-slot, verify-no-dn) & timeout\n");
+        constexpr int32_t F_EXP = 64, F_SLOTS = 16, F_VSTAGE = 8, F_USED = 4, F_DIM = 64;
+        constexpr size_t  F_EB  = (size_t) F_DIM * sizeof(float);
+
+        ggml_backend_buffer_t b_ring = ggml_backend_buft_alloc_buffer(host_buft, sizeof(ggml_moe_og_ring));
+        ggml_backend_buffer_t b_ext  = ggml_backend_buft_alloc_buffer(host_buft, sizeof(ggml_moe_og_exact_ext));
+        ggml_backend_buffer_t b_src  = ggml_backend_buft_alloc_buffer(host_buft, 2 * (size_t) F_EXP * F_EB);
+        CHECK(b_ring && b_ext && b_src);
+        auto * f_ring = (ggml_moe_og_ring *) ggml_backend_buffer_get_base(b_ring);
+        auto * f_ext  = (ggml_moe_og_exact_ext *) ggml_backend_buffer_get_base(b_ext);
+        uint8_t * f_src = (uint8_t *) ggml_backend_buffer_get_base(b_src);
+        memset(f_ring, 0, sizeof(*f_ring));
+        memset(f_ext,  0, sizeof(*f_ext));
+        memset(f_src,  0x5a, 2 * (size_t) F_EXP * F_EB);
+
+        auto * f_ring_d = (ggml_moe_og_ring *) host_alias_v2(main_b, f_ring, sizeof(*f_ring),
+                GGML_MOE_OG_PROTO_VERSION, sizeof(ggml_moe_og_rec), sizeof(ggml_moe_og_ring),
+                sizeof(ggml_moe_og_exact_ext), GGML_MOE_OG_CTRL_BYTES_EXACT);
+        void * f_ext_d = host_alias(main_b, f_ext, sizeof(*f_ext));
+        uint8_t * f_src_d = (uint8_t *) host_alias(main_b, f_src, 2 * (size_t) F_EXP * F_EB);
+        CHECK(f_ring_d && f_ext_d && f_src_d);
+
+        ggml_init_params fp = { 16 * ggml_tensor_overhead(), nullptr, true };
+        ggml_context * fctx = ggml_init(fp);
+        ggml_tensor * fmap   = ggml_new_tensor_2d(fctx, GGML_TYPE_I32, F_EXP, 1);
+        ggml_tensor * fctrl  = ggml_new_tensor_1d(fctx, GGML_TYPE_I32, GGML_MOE_OG_CTRL_BYTES_EXACT / 4);
+        ggml_tensor * fstats = ggml_new_tensor_1d(fctx, GGML_TYPE_I8,  (int64_t) sizeof(ggml_moe_og_exact_stats));
+        ggml_tensor * fids   = ggml_new_tensor_1d(fctx, GGML_TYPE_I32, F_USED);
+        ggml_tensor * fvids  = ggml_new_tensor_1d(fctx, GGML_TYPE_I32, F_USED * 2);
+        ggml_tensor * fdn    = ggml_new_tensor_2d(fctx, GGML_TYPE_F32, F_DIM, F_SLOTS + F_VSTAGE);
+        ggml_tensor * fup    = ggml_new_tensor_2d(fctx, GGML_TYPE_F32, F_DIM, F_SLOTS + F_VSTAGE);
+        ggml_backend_buffer_t fbuf = ggml_backend_alloc_ctx_tensors_from_buft(fctx, buft);
+        CHECK(fbuf != nullptr);
+        ggml_backend_buffer_clear(fbuf, 0);
+
+        f_ext->proto_tag        = GGML_MOE_OG_PROTO_TAG_V2;
+        f_ext->vstage_slots     = F_VSTAGE;
+        f_ring->proto_tag       = GGML_MOE_OG_PROTO_TAG_V2;
+        f_ring->exact_ext_ptr   = (uint64_t) (uintptr_t) f_ext_d;
+        f_ring->exact_stats_ptr = (uint64_t) (uintptr_t) fstats->data;
+
+        const uint64_t up_src0 = (uint64_t) (uintptr_t) f_src_d;
+        const uint64_t dn_src0 = (uint64_t) (uintptr_t) (f_src_d + (size_t) F_EXP * F_EB);
+        const uint64_t up_dst  = (uint64_t) (uintptr_t) fup->data;
+        const uint64_t dn_dst  = (uint64_t) (uintptr_t) fdn->data;
+
+        // Faults 0..3: EXACT_BEGIN + WAIT_UP + WAIT_DOWN (0=up-only, 1=dup-up, 2=trunc-dn, 3=wrong-slot)
+        for (int fault = 0; fault < 4; ++fault) {
+            std::vector<int32_t> init_map(F_EXP, F_SLOTS);
+            init_map[0] = 0; init_map[1] = 1; init_map[2] = 2; // experts 0,1,2 resident; expert 7 misses!
+            ggml_backend_tensor_set(fmap, init_map.data(), 0, ggml_nbytes(fmap));
+            ggml_moe_og_exact_stats zero_st = {};
+            ggml_backend_tensor_set(fstats, &zero_st, 0, sizeof(zero_st));
+            const int32_t qids[F_USED] = { 0, 1, 2, 7 };
+            ggml_backend_tensor_set(fids, qids, 0, sizeof(qids));
+            f_ring->error = 0;
+
+            fault_worker_guard wg(f_ring, f_ext, [&](uint64_t, const ggml_moe_og_rec &, const ggml_moe_og_rec_ext &,
+                                                     ggml_moe_og_rec * out, ggml_moe_og_rec_ext *) {
+                out->upd[0][0] = 7;
+                out->upd[0][1] = 3; // assign miss expert 7 -> slot 3
+                out->n_upd = 1;
+                if (fault == 0) { // up-only (0 down bytes)
+                    out->copy[0] = { up_src0 + 7 * F_EB, up_dst + 3 * F_EB, F_EB };
+                    out->n_copy = 1;
+                } else if (fault == 1) { // duplicate up descriptor (same total bytes, 0 down)
+                    out->copy[0] = { up_src0 + 7 * F_EB, up_dst + 3 * F_EB, F_EB };
+                    out->copy[1] = { up_src0 + 7 * F_EB, up_dst + 3 * F_EB, F_EB };
+                    out->n_copy = 2;
+                } else if (fault == 2) { // truncated down descriptor
+                    out->copy[0] = { up_src0 + 7 * F_EB, up_dst + 3 * F_EB, F_EB };
+                    out->copy[1] = { dn_src0 + 7 * F_EB, dn_dst + 3 * F_EB, F_EB / 2 };
+                    out->n_copy = 2;
+                } else { // wrong slot (slot 4 instead of planned slot 3)
+                    out->copy[0] = { up_src0 + 7 * F_EB, up_dst + 3 * F_EB, F_EB };
+                    out->copy[1] = { dn_src0 + 7 * F_EB, dn_dst + 4 * F_EB, F_EB };
+                    out->n_copy = 2;
+                }
+            });
+
+            ggml_init_params gp = { 16 * ggml_tensor_overhead() + ggml_graph_overhead(), nullptr, true };
+            ggml_context * gctx = ggml_init(gp);
+            ggml_tensor * beg = llama_moe_og_exact_build_begin(gctx, fids, fmap, fctrl, f_ring_d, 0, 0, F_SLOTS, F_USED, 2000, fdn, fup, nullptr, true);
+            ggml_tensor * wup = llama_moe_og_exact_build_wait_up(gctx, beg, fmap, fctrl, f_ring_d, 0, 0, F_SLOTS, F_USED, 2000, fids);
+            ggml_tensor * wdn = llama_moe_og_exact_build_wait_down(gctx, wup, fmap, fctrl, f_ring_d, 0, 0, F_SLOTS, F_USED, 2000);
+            ggml_set_output(wdn);
+            ggml_cgraph * gf = ggml_new_graph(gctx);
+            ggml_build_forward_expand(gf, beg);
+            ggml_build_forward_expand(gf, wup);
+            ggml_build_forward_expand(gf, wdn);
+            ggml_gallocr_t ga = ggml_gallocr_new(buft);
+            CHECK(ggml_gallocr_alloc_graph(ga, gf));
+            CHECK(ggml_backend_graph_compute(main_b, gf) == GGML_STATUS_SUCCESS);
+            ggml_backend_synchronize(main_b);
+            exact_sync(main_b);
+            CHECK(wg.wait_served(ggml_moe_og_load_acq(&f_ring->last), 5000));
+            wg.join();
+
+            uint64_t cw[16] = {};
+            ggml_backend_tensor_get(fctrl, cw, 0, sizeof(cw));
+            std::vector<int32_t> after_map(F_EXP);
+            ggml_backend_tensor_get(fmap, after_map.data(), 0, ggml_nbytes(fmap));
+            ggml_moe_og_exact_stats st = {};
+            ggml_backend_tensor_get(fstats, &st, 0, sizeof(st));
+
+            CHECK(ggml_moe_og_load_acq(&f_ring->error) != 0);
+            CHECK(cw[2] == 2ULL);
+            CHECK(after_map[7] == F_SLOTS); // map_base NOT mutated on rejected descriptors!
+            CHECK(st.exact_hits == 0 && st.still_missing > 0 && st.errors > 0);
+            ggml_gallocr_free(ga);
+            ggml_free(gctx);
+        }
+
+        // Fault 4: EXACT_VERIFY missing down descriptor -> rejected BEFORE mutating map_base
+        {
+            std::vector<int32_t> init_map(F_EXP, F_SLOTS);
+            init_map[0] = 0; init_map[1] = 1; init_map[2] = 2; init_map[3] = 3;
+            ggml_backend_tensor_set(fmap, init_map.data(), 0, ggml_nbytes(fmap));
+            const int32_t vq[F_USED * 2] = { 0, 1, 2, 9,   0, 1, 2, 12 }; // 9 guar miss, 12 spec miss
+            ggml_backend_tensor_set(fvids, vq, 0, sizeof(vq));
+            f_ring->error = 0;
+
+            fault_worker_guard wg(f_ring, f_ext, [&](uint64_t, const ggml_moe_og_rec &, const ggml_moe_og_rec_ext &,
+                                                     ggml_moe_og_rec * out, ggml_moe_og_rec_ext * out_ext) {
+                out->upd[0][0] = 9; out->upd[0][1] = 4;
+                out->n_upd = 1;
+                // Only provide up copies for 9 & 12 (missing down copies!)
+                out->copy[0] = { up_src0 + 9  * F_EB, up_dst + 4 * F_EB, F_EB };
+                out->copy[1] = { up_src0 + 12 * F_EB, up_dst + (size_t) F_SLOTS * F_EB, F_EB };
+                out->n_copy = 2;
+                out_ext->has_out_slots = 1;
+                const int32_t os[8] = { 0, 1, 2, 4,  0, 1, 2, F_SLOTS };
+                memcpy(out_ext->out_slots, os, sizeof(os));
+            });
+
+            ggml_init_params gp = { 16 * ggml_tensor_overhead() + ggml_graph_overhead(), nullptr, true };
+            ggml_context * gctx = ggml_init(gp);
+            ggml_tensor * ver = llama_moe_og_exact_build_verify(gctx, fvids, fmap, fctrl, f_ring_d, 0, 0, F_SLOTS, F_USED, 2000, 1, fdn, fup);
+            ggml_set_output(ver);
+            ggml_cgraph * gf = ggml_new_graph(gctx);
+            ggml_build_forward_expand(gf, ver);
+            ggml_gallocr_t ga = ggml_gallocr_new(buft);
+            CHECK(ggml_gallocr_alloc_graph(ga, gf));
+            CHECK(ggml_backend_graph_compute(main_b, gf) == GGML_STATUS_SUCCESS);
+            ggml_backend_synchronize(main_b);
+            CHECK(wg.wait_served(ggml_moe_og_load_acq(&f_ring->last), 5000));
+            wg.join();
+
+            std::vector<int32_t> after_map(F_EXP);
+            ggml_backend_tensor_get(fmap, after_map.data(), 0, ggml_nbytes(fmap));
+            CHECK(ggml_moe_og_load_acq(&f_ring->error) != 0);
+            CHECK(after_map[9] == F_SLOTS); // map_base untouched!
+            ggml_gallocr_free(ga);
+            ggml_free(gctx);
+        }
+
+        // Fault 5: 50 ms timeout with NO worker -> no hang, in-range slots, ring->error & still_missing set
+        {
+            std::vector<int32_t> init_map(F_EXP, F_SLOTS);
+            ggml_backend_tensor_set(fmap, init_map.data(), 0, ggml_nbytes(fmap));
+            ggml_moe_og_exact_stats zero_st = {};
+            ggml_backend_tensor_set(fstats, &zero_st, 0, sizeof(zero_st));
+            const int32_t qids[F_USED] = { 1, 2, 3, 4 };
+            ggml_backend_tensor_set(fids, qids, 0, sizeof(qids));
+            f_ring->error = 0;
+
+            ggml_init_params gp = { 16 * ggml_tensor_overhead() + ggml_graph_overhead(), nullptr, true };
+            ggml_context * gctx = ggml_init(gp);
+            ggml_tensor * beg = llama_moe_og_exact_build_begin(gctx, fids, fmap, fctrl, f_ring_d, 0, 0, F_SLOTS, F_USED, 50, fdn);
+            ggml_tensor * w   = llama_moe_og_exact_build_wait(gctx, beg, fmap, fctrl, f_ring_d, 0, 0, F_SLOTS, F_USED, 50, fids);
+            ggml_set_output(w);
+            ggml_cgraph * gf = ggml_new_graph(gctx);
+            ggml_build_forward_expand(gf, beg);
+            ggml_build_forward_expand(gf, w);
+            ggml_gallocr_t ga = ggml_gallocr_new(buft);
+            CHECK(ggml_gallocr_alloc_graph(ga, gf));
+            CHECK(ggml_backend_graph_compute(main_b, gf) == GGML_STATUS_SUCCESS);
+            ggml_backend_synchronize(main_b);
+            exact_sync(main_b);
+
+            int32_t got_s[F_USED] = {};
+            ggml_backend_tensor_get(w, got_s, 0, sizeof(got_s));
+            for (int k = 0; k < F_USED; ++k) {
+                CHECK(got_s[k] >= 0 && got_s[k] < F_SLOTS);
+            }
+            ggml_moe_og_exact_stats st = {};
+            ggml_backend_tensor_get(fstats, &st, 0, sizeof(st));
+            CHECK(ggml_moe_og_load_acq(&f_ring->error) != 0);
+            CHECK(st.still_missing == F_USED && st.errors > 0 && st.exact_hits == 0);
+            ggml_gallocr_free(ga);
+            ggml_free(gctx);
+        }
+
+        v2_unbind(f_ring_d);
+        ggml_backend_buffer_free(fbuf);
+        ggml_free(fctx);
+        ggml_backend_buffer_free(b_src);
+        ggml_backend_buffer_free(b_ext);
+        ggml_backend_buffer_free(b_ring);
+        printf("ok 6: all 5 Blocker #3 GPU fault injections + 50 ms timeout rejected cleanly with zero map corruption\n");
+    }
+
+    // -----------------------------------------------------------------------------------------------
+    // Test 7: Blocker #7 production acceptance-aware MTP verify parity on GPU vs independent reference
+    //         (Astra A-vs-B victim, widths 2..6 with 30 & 50 staging slots, 0/partial/full acceptance,
+    //          duplicate routes, captured replay count, GPU bank bytes & dev_map parity)
+    // -----------------------------------------------------------------------------------------------
+    {
+        printf("7: Blocker #7 production MTP verify parity on GPU (A-vs-B victim, widths 2..6, 30 & 50 stages)\n");
+
+        // 7a: Astra's A-vs-B victim test on GPU (4 permanent slots, 4 staging slots)
+        {
+            constexpr int32_t V_EXP = 32, V_SLOTS = 4, V_VSTAGE = 4, V_USED = 2, V_DIM = 128;
+            const int32_t dims[1] = { V_DIM };
+            prod_cache_harness h;
+            CHECK(h.init(main_b, buft, host_buft, 1, V_EXP, V_SLOTS, V_VSTAGE, 1, dims, nullptr, /*exact=*/true));
+
+            moe_cache_lru ref_lru;
+            ref_lru.init(1, V_EXP, V_SLOTS);
+            std::vector<std::vector<int32_t>> ref_sm(1, std::vector<int32_t>(V_EXP, ref_lru.empty));
+            ref_lru.slot_map[0] = ref_sm[0].data();
+            std::vector<moe_cache_lru::fill> rf, rc;
+            size_t rh = 0;
+            auto no_cpu = [](size_t) { return (size_t) 0; };
+
+            // Warm both GPU cache and independent reference identically: {0,1}, {2,3}, {3,2} -> A=0 oldest, B=1 next
+            const int32_t warms[3][2] = { {0, 1}, {2, 3}, {3, 2} };
+            ggml_init_params ip = { 4 * ggml_tensor_overhead(), nullptr, true };
+            ggml_context * ctx_i = ggml_init(ip);
+            ggml_tensor * ids1 = ggml_new_tensor_1d(ctx_i, GGML_TYPE_I32, V_USED);
+            ggml_tensor * ids2 = ggml_new_tensor_1d(ctx_i, GGML_TYPE_I32, V_USED * 2);
+            ggml_backend_buffer_t bi = ggml_backend_alloc_ctx_tensors_from_buft(ctx_i, buft);
+            CHECK(bi != nullptr);
+
+            ggml_init_params gp = { 24 * ggml_tensor_overhead() + 2 * ggml_graph_overhead(), nullptr, true };
+            ggml_context * gctx = ggml_init(gp);
+
+            ggml_tensor * s1 = h.og->slots(gctx, ids1, 0, 0, V_SLOTS, V_USED);
+            ggml_set_output(s1);
+            ggml_cgraph * gf1 = ggml_new_graph(gctx);
+            ggml_build_forward_expand(gf1, s1);
+            ggml_gallocr_t ga1 = ggml_gallocr_new(buft);
+            CHECK(ggml_gallocr_alloc_graph(ga1, gf1));
+            for (int w = 0; w < 3; ++w) {
+                ggml_backend_tensor_set(ids1, warms[w], 0, sizeof(warms[w]));
+                h.og->prepare();
+                CHECK(ggml_backend_graph_compute(main_b, gf1) == GGML_STATUS_SUCCESS);
+                CHECK(ref_lru.plan(0, warms[w], V_USED, 1, V_USED, 0, no_cpu, rf, rc, rh, true));
+            }
+            h.og->quiesce();
+            const int32_t slot_A = ref_sm[0][0];
+            const int32_t slot_B = ref_sm[0][1];
+
+            // Verify batch: row 0 (guaranteed) = [X=10, C=2], row 1 (rejected) = [A=0, D=3]
+            ggml_tensor * vs   = h.og->exact_verify(gctx, ids2, 0, 0, V_SLOTS, V_USED, /*n_guaranteed=*/1, h.banks[0]);
+            ggml_tensor * vrow = ggml_get_rows(gctx, h.banks[0], vs);
+            ggml_set_output(vs); ggml_set_output(vrow);
+            ggml_cgraph * gf2 = ggml_new_graph(gctx);
+            ggml_build_forward_expand(gf2, vs);
+            ggml_build_forward_expand(gf2, vrow);
+            ggml_gallocr_t ga2 = ggml_gallocr_new(buft);
+            CHECK(ggml_gallocr_alloc_graph(ga2, gf2));
+
+            const int32_t vids[4] = { 10, 2,  0, 3 };
+            ggml_backend_tensor_set(ids2, vids, 0, sizeof(vids));
+            h.og->prepare();
+            CHECK(ggml_backend_graph_compute(main_b, gf2) == GGML_STATUS_SUCCESS);
+            // Both row 0 and row 1 must read exact weights during verify execution!
+            std::vector<float> got_r(4 * V_DIM);
+            ggml_backend_tensor_get(vrow, got_r.data(), 0, ggml_nbytes(vrow));
+            for (int k = 0; k < 4; ++k) {
+                CHECK(memcmp(got_r.data() + (size_t) k * V_DIM,
+                             (const float *) h.host_ptr[0] + (size_t) vids[k] * V_DIM,
+                             (size_t) V_DIM * sizeof(float)) == 0);
+            }
+
+            // Commit ONLY row 0 -> accepted-only demand MUST evict A (NOT B), materialize X=10 in slot_A, and reconcile dev_map!
+            h.commit_verify(/*n_accepted_rows=*/1);
+            h.og->prepare();
+            CHECK(ref_lru.plan(0, vids, V_USED, 1, V_USED, 0, no_cpu, rf, rc, rh, true));
+            CHECK(check_lru_equal(h.lru, ref_lru, h.slot_maps, ref_sm));
+            CHECK(ref_sm[0][0] == ref_lru.empty && ref_sm[0][1] == slot_B && ref_sm[0][10] == slot_A);
+
+            std::vector<int32_t> dm(V_EXP);
+            ggml_backend_tensor_get(h.og->dev_map(), dm.data(), 0, ggml_nbytes(h.og->dev_map()));
+            CHECK(dm == ref_sm[0]);
+            std::vector<float> bank_got((size_t) (V_SLOTS + V_VSTAGE) * V_DIM);
+            ggml_backend_tensor_get(h.banks[0], bank_got.data(), 0, ggml_nbytes(h.banks[0]));
+            for (int32_t s = 0; s < V_SLOTS; ++s) {
+                const int32_t k = ref_lru.key_of[s];
+                CHECK(k >= 0);
+                CHECK(memcmp(bank_got.data() + (size_t) s * V_DIM,
+                             (const float *) h.host_ptr[0] + (size_t) ref_lru.key_expert(k) * V_DIM,
+                             (size_t) V_DIM * sizeof(float)) == 0);
+            }
+            ggml_gallocr_free(ga2); ggml_gallocr_free(ga1);
+            ggml_free(gctx);
+            ggml_backend_buffer_free(bi);
+            ggml_free(ctx_i);
+        }
+
+        // 7b: Multi-width GPU stress (widths 2..4 with vstage=30 & widths 5..6 with vstage=50, captured replay)
+        for (int cfg = 0; cfg < 2; ++cfg) {
+            const int32_t V_VSTAGE = (cfg == 0) ? 30 : 50;
+            const int32_t W_MIN    = (cfg == 0) ? 2 : 5;
+            const int32_t W_MAX    = (cfg == 0) ? 4 : 6;
+            constexpr int32_t V_EXP = 256, V_SLOTS = 48, V_USED = 10, V_DIM = 128;
+            const int32_t dims[1] = { V_DIM };
+
+            prod_cache_harness h;
+            CHECK(h.init(main_b, buft, host_buft, 1, V_EXP, V_SLOTS, V_VSTAGE, 1, dims, nullptr, /*exact=*/true));
+            moe_cache_lru ref_lru;
+            ref_lru.init(1, V_EXP, V_SLOTS);
+            std::vector<std::vector<int32_t>> ref_sm(1, std::vector<int32_t>(V_EXP, ref_lru.empty));
+            ref_lru.slot_map[0] = ref_sm[0].data();
+            auto no_cpu = [](size_t) { return (size_t) 0; };
+
+            uint64_t verify_replays = 0;
+            uint32_t rng = 0x77112233u ^ (uint32_t) (cfg * 99991);
+            auto next_u32 = [&]() {
+                rng ^= rng << 13; rng ^= rng >> 17; rng ^= rng << 5;
+                return rng;
+            };
+
+            for (int width = W_MIN; width <= W_MAX; ++width) {
+                const int n_ids = width * V_USED;
+                const int n_rounds = (width == W_MAX) ? 12 : 4;
+                ggml_init_params ip = { 4 * ggml_tensor_overhead(), nullptr, true };
+                ggml_context * ctx_i = ggml_init(ip);
+                ggml_tensor * vids_t = ggml_new_tensor_1d(ctx_i, GGML_TYPE_I32, n_ids);
+                ggml_backend_buffer_t bi = ggml_backend_alloc_ctx_tensors_from_buft(ctx_i, buft);
+                CHECK(bi != nullptr);
+
+                ggml_init_params gp = { 24 * ggml_tensor_overhead() + ggml_graph_overhead(), nullptr, true };
+                ggml_context * gctx = ggml_init(gp);
+
+                ggml_tensor * vs   = h.og->exact_verify(gctx, vids_t, 0, 0, V_SLOTS, V_USED, /*n_guaranteed=*/1, h.banks[0]);
+                ggml_tensor * vrow = ggml_get_rows(gctx, h.banks[0], vs);
+                ggml_set_output(vs); ggml_set_output(vrow);
+                ggml_cgraph * gf = ggml_new_graph(gctx);
+                ggml_build_forward_expand(gf, vs);
+                ggml_build_forward_expand(gf, vrow);
+                ggml_gallocr_t ga = ggml_gallocr_new(buft);
+                CHECK(ggml_gallocr_alloc_graph(ga, gf));
+
+                std::vector<int32_t> h_vids(n_ids);
+                std::vector<float>   got_r((size_t) n_ids * V_DIM);
+                std::vector<int32_t> dm(V_EXP);
+                std::vector<float>   bank_got((size_t) (V_SLOTS + V_VSTAGE) * V_DIM);
+
+                const uint64_t rep0 = replay_count();
+                for (int r = 0; r < n_rounds; ++r) {
+                    for (int row = 0; row < width; ++row) {
+                        for (int k = 0; k < V_USED; ++k) {
+                            h_vids[row * V_USED + k] = (int32_t) (next_u32() % (uint32_t) V_EXP);
+                        }
+                    }
+                    // Inject an explicit duplicate expert inside row 0 on even rounds
+                    if ((r & 1) == 0) {
+                        h_vids[1] = h_vids[0];
+                    }
+                    ggml_backend_tensor_set(vids_t, h_vids.data(), 0, ggml_nbytes(vids_t));
+                    h.og->prepare();
+                    CHECK(ggml_backend_graph_compute(main_b, gf) == GGML_STATUS_SUCCESS);
+                    ggml_backend_tensor_get(vrow, got_r.data(), 0, ggml_nbytes(vrow));
+                    for (int i = 0; i < n_ids; ++i) {
+                        CHECK(memcmp(got_r.data() + (size_t) i * V_DIM,
+                                     (const float *) h.host_ptr[0] + (size_t) h_vids[i] * V_DIM,
+                                     (size_t) V_DIM * sizeof(float)) == 0);
+                    }
+
+                    const int32_t n_acc = (r % 4 == 0) ? 0 : (r % 4 == 1) ? 1 : (r % 4 == 2) ? width : std::min(width, 2);
+                    h.commit_verify(n_acc);
+                    h.og->prepare();
+                    h.og->check_result();
+
+                    std::vector<moe_cache_lru::fill> rf, rc;
+                    size_t rh = 0;
+                    for (int a = 0; a < n_acc; ++a) {
+                        CHECK(ref_lru.plan(0, h_vids.data() + a * V_USED, V_USED, 1, V_USED, 0, no_cpu, rf, rc, rh, true));
+                    }
+                    CHECK(check_lru_equal(h.lru, ref_lru, h.slot_maps, ref_sm));
+                    ggml_backend_tensor_get(h.og->dev_map(), dm.data(), 0, ggml_nbytes(h.og->dev_map()));
+                    CHECK(dm == ref_sm[0]);
+                    ggml_backend_tensor_get(h.banks[0], bank_got.data(), 0, ggml_nbytes(h.banks[0]));
+                    for (int32_t s = 0; s < V_SLOTS; ++s) {
+                        const int32_t k = ref_lru.key_of[s];
+                        if (k >= 0) {
+                            CHECK(memcmp(bank_got.data() + (size_t) s * V_DIM,
+                                         (const float *) h.host_ptr[0] + (size_t) ref_lru.key_expert(k) * V_DIM,
+                                         (size_t) V_DIM * sizeof(float)) == 0);
+                        }
+                    }
+                }
+                verify_replays += (replay_count() - rep0);
+                ggml_gallocr_free(ga);
+                ggml_free(gctx);
+                ggml_backend_buffer_free(bi);
+                ggml_free(ctx_i);
+            }
+            CHECK(verify_replays > 0);
+        }
+        printf("ok 7: Blocker #7 GPU MTP verify (A-vs-B victim, widths 2..6 @ 30/50 stages, 0/partial/full acc, bank+map parity) passed\n");
+    }
+
+    // -----------------------------------------------------------------------------------------------
+    // Test 8: Two independent CUDA contexts on the same GPU (B4/S4 isolation & clean teardown)
+    // -----------------------------------------------------------------------------------------------
+    {
+        printf("8: Two independent CUDA contexts on the same GPU (B4/S4 isolation)\n");
+        ggml_backend_t second_b = ggml_backend_dev_init(dev, nullptr);
+        CHECK(second_b != nullptr);
+        constexpr int32_t T_EXP = 64, T_SLOTS = 16, T_USED = 4, DIM = 128;
+        const int32_t dims[1] = { DIM };
+        prod_cache_harness ha, hb;
+        CHECK(ha.init(main_b,   buft, host_buft, 1, T_EXP, T_SLOTS, 0, 1, dims, nullptr, /*exact=*/true));
+        CHECK(hb.init(second_b, buft, host_buft, 1, T_EXP, T_SLOTS, 0, 1, dims, nullptr, /*exact=*/true));
+
+        ggml_init_params ip = { 4 * ggml_tensor_overhead(), nullptr, true };
+        ggml_context * ctx_i = ggml_init(ip);
+        ggml_tensor * ia = ggml_new_tensor_1d(ctx_i, GGML_TYPE_I32, T_USED);
+        ggml_tensor * ib = ggml_new_tensor_1d(ctx_i, GGML_TYPE_I32, T_USED);
+        ggml_backend_buffer_t bi = ggml_backend_alloc_ctx_tensors_from_buft(ctx_i, buft);
+        CHECK(bi != nullptr);
+
+        ggml_init_params gp = { 32 * ggml_tensor_overhead() + 2 * ggml_graph_overhead(), nullptr, true };
+        ggml_context * gctx = ggml_init(gp);
+
+        ggml_tensor * ba = ha.og->exact_begin(gctx, ia, 0, 0, T_SLOTS, T_USED, ha.banks[0]);
+        ggml_tensor * wa = ha.og->exact_wait(gctx, ba, 0, 0, T_SLOTS, T_USED, ia);
+        ggml_tensor * ra = ggml_get_rows(gctx, ha.banks[0], wa);
+        ggml_set_output(ra);
+        ggml_cgraph * gfa = ggml_new_graph(gctx);
+        ggml_build_forward_expand(gfa, ba); ggml_build_forward_expand(gfa, ra);
+
+        ggml_tensor * bb = hb.og->exact_begin(gctx, ib, 0, 0, T_SLOTS, T_USED, hb.banks[0]);
+        ggml_tensor * wb = hb.og->exact_wait(gctx, bb, 0, 0, T_SLOTS, T_USED, ib);
+        ggml_tensor * rb = ggml_get_rows(gctx, hb.banks[0], wb);
+        ggml_set_output(rb);
+        ggml_cgraph * gfb = ggml_new_graph(gctx);
+        ggml_build_forward_expand(gfb, bb); ggml_build_forward_expand(gfb, rb);
+
+        ggml_gallocr_t gaa = ggml_gallocr_new(buft);
+        ggml_gallocr_t gab = ggml_gallocr_new(buft);
+        CHECK(ggml_gallocr_alloc_graph(gaa, gfa));
+        CHECK(ggml_gallocr_alloc_graph(gab, gfb));
+
+        std::vector<float> got_a((size_t) T_USED * DIM), got_b((size_t) T_USED * DIM);
+        for (int r = 0; r < 16; ++r) {
+            const int32_t qa[4] = { (r * 4) % T_EXP, (r * 4 + 1) % T_EXP, (r * 4 + 2) % T_EXP, (r * 4 + 3) % T_EXP };
+            const int32_t qb[4] = { (r * 3 + 5) % T_EXP, (r * 3 + 6) % T_EXP, (r * 3 + 7) % T_EXP, (r * 3 + 8) % T_EXP };
+            ggml_backend_tensor_set(ia, qa, 0, sizeof(qa));
+            ggml_backend_tensor_set(ib, qb, 0, sizeof(qb));
+            ha.og->prepare();
+            hb.og->prepare();
+            CHECK(ggml_backend_graph_compute(main_b,   gfa) == GGML_STATUS_SUCCESS);
+            CHECK(ggml_backend_graph_compute(second_b, gfb) == GGML_STATUS_SUCCESS);
+            ggml_backend_tensor_get(ra, got_a.data(), 0, ggml_nbytes(ra));
+            ggml_backend_tensor_get(rb, got_b.data(), 0, ggml_nbytes(rb));
+            for (int k = 0; k < 4; ++k) {
+                CHECK(memcmp(got_a.data() + (size_t) k * DIM, (const float *) ha.host_ptr[0] + (size_t) qa[k] * DIM, (size_t) DIM * sizeof(float)) == 0);
+                CHECK(memcmp(got_b.data() + (size_t) k * DIM, (const float *) hb.host_ptr[0] + (size_t) qb[k] * DIM, (size_t) DIM * sizeof(float)) == 0);
+            }
+        }
+        ha.og->quiesce(); ha.og->check_result();
+        hb.og->quiesce(); hb.og->check_result();
+        ggml_gallocr_free(gab); ggml_gallocr_free(gaa);
+        ggml_free(gctx);
+        ggml_backend_buffer_free(bi);
+        ggml_free(ctx_i);
+        hb.teardown();
+        ha.teardown();
+        ggml_backend_free(second_b);
+        printf("ok 8: two independent CUDA contexts on one GPU isolated & torn down cleanly\n");
+    }
+
     ggml_backend_free(main_b);
     printf("PASS test-moe-og-exact\n");
     return 0;

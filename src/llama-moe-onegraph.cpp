@@ -458,6 +458,26 @@ void llama_moe_og::record_verify_unsupported(int32_t reason) {
     }
 }
 
+bool llama_moe_og::get_exact_stats(ggml_moe_og_exact_stats & out) const {
+    if (exact_stats_dev == nullptr || exact_stats_dev->data == nullptr || buf_dev == nullptr) {
+        return false;
+    }
+    if (main_backend != nullptr) {
+        ggml_backend_synchronize(main_backend);
+        if (exact_sync) {
+            exact_sync(main_backend);
+        }
+    }
+    memset(&out, 0, sizeof(out));
+    ggml_backend_tensor_get(exact_stats_dev, &out, 0, sizeof(out));
+    return true;
+}
+
+llama_moe_og_verify_stats llama_moe_og::get_verify_stats() {
+    std::lock_guard<std::mutex> lock(mu);
+    return verify_stats;
+}
+
 ggml_tensor * llama_moe_og::exact_verify(ggml_context * ctx, ggml_tensor * ids, int32_t row, int32_t layer, int32_t n_slots, int32_t n_used, int32_t n_guaranteed,
         ggml_tensor * down_bank, ggml_tensor * up_bank, ggml_tensor * gate_bank) const {
     if (!exact_verify_active()) {
