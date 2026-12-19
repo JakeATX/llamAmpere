@@ -27395,6 +27395,14 @@ static int64_t get_op_batch_size(const ggml_tensor * op) {
 static bool ggml_backend_cuda_device_offload_op(ggml_backend_dev_t dev, const ggml_tensor * op) {
     ggml_backend_cuda_device_context * dev_ctx = (ggml_backend_cuda_device_context *) dev->context;
 
+    // An EXL3_MIX blob is one opaque byte tensor (ne[2] == 1), so the per-expert upload of a
+    // host-resident bank cannot copy it expert by expert: its experts run on the CPU executor.
+    if (op->op == GGML_OP_MUL_MAT_ID && op->src[0] != nullptr && ggml_cuda_is_exl3_mixed(op->src[0]->type) &&
+            op->src[0]->buffer != nullptr && ggml_backend_buffer_is_host(op->src[0]->buffer) &&
+            !ggml_backend_buft_is_cuda_host(op->src[0]->buffer->buft)) {
+        return false;
+    }
+
     return get_op_batch_size(op) >= dev_ctx->op_offload_min_batch_size;
 }
 

@@ -440,12 +440,14 @@ bool ggml_cpu_exl3_nt_supports(const ggml_tensor * dst) {
     const auto * suh = dst->src[grouped ? 4 : 3];
     if (mixed) {
         // dst = [n, n_expert_used, tokens]; svh [n, n_expert], suh [k, n_expert]
-        if (!svh || !suh) return dst->ne[0] % had_size == 0 && !dst->src[3] && !dst->src[4];
+        const auto * mids = dst->src[2];
+        if (!mids || mids->type != GGML_TYPE_I32 || mids->nb[0] != sizeof(int32_t) ||
+            mids->ne[2] != 1 || mids->ne[3] != 1 || x->ne[2] != mids->ne[1] ||
+            x->ne[1] < 1 || mids->ne[0] % x->ne[1] != 0 ||
+            dst->ne[0] % had_size || dst->ne[1] != mids->ne[0] || dst->ne[2] != mids->ne[1] || dst->ne[3] != 1) return false;
+        if (!svh || !suh) return true; // loader placement probe: scale/sign tensors not attached yet
         return auxiliary_shape(svh, svh->ne[0], svh->ne[1]) && auxiliary_shape(suh, x->ne[0], suh->ne[1]) &&
-            svh->ne[0] % had_size == 0 && svh->ne[1] == suh->ne[1] && dst->ne[0] == svh->ne[0] &&
-            dst->src[2] && dst->src[2]->type == GGML_TYPE_I32 && dst->src[2]->nb[0] == sizeof(int32_t) &&
-            dst->src[2]->ne[2] == 1 && dst->src[2]->ne[3] == 1 && x->ne[2] == dst->src[2]->ne[1] &&
-            x->ne[1] >= 1 && dst->src[2]->ne[0] % x->ne[1] == 0;
+            svh->ne[0] % had_size == 0 && svh->ne[1] == suh->ne[1] && dst->ne[0] == svh->ne[0];
     }
     if (grouped) {
         const auto * ids = dst->src[2];
@@ -510,9 +512,11 @@ void ggml_cpu_exl3_nt_compute(const ggml_compute_params * params, ggml_tensor * 
         uint64_t entry;
         std::memcpy(&entry, mix_entries + expert, sizeof(entry));
         const int k2 = int(entry & 0xffu);
-        GGML_ASSERT(k2 >= 1 && k2 <= 16 && dot_kernels[cb][k2-1] &&
-                    (entry >> 8) + size_t(n/16)*size_t(k/16)*16*k2 <= size_t(w->ne[0]));
-        return expert_dot{dot_kernels[cb][k2-1], static_cast<const uint8_t *>(w->data) + (entry >> 8)};
+        const size_t offset = size_t(entry >> 8), span = size_t(n/16)*size_t(k/16)*16*size_t(k2);
+        GGML_ASSERT(k2 >= 1 && k2 <= 16 && dot_kernels[cb][k2-1] && offset % 128 == 0 &&
+                    offset >= ggml_exl3_mix_header_bytes(n_expert) &&
+                    offset <= size_t(w->ne[0]) && span <= size_t(w->ne[0]) - offset);
+        return expert_dot{dot_kernels[cb][k2-1], static_cast<const uint8_t *>(w->data) + offset};
     };
     const int64_t shared = shared_rows(dst);
     float * transformed = static_cast<float *>(params->wdata);

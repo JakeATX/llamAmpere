@@ -58,16 +58,21 @@ static void had(float * x, int n) {
 // into out[col*stride + row]. Element t's 16-bit window ends (t+1)*k2/2 bits
 // into the stream for even k2; for odd k2 (K = 2.5, 3.5) the elements are paired
 // and a pair spans k2 bits, an even element ending floor(k2/2) bits into its pair.
-static void decode_tile_k2(const unsigned char * tile, int k2, int cb, float * out, int stride) {
+static unsigned tile_window(const unsigned char * tile, int k2, int t) {
     const int total = 128*k2;
+    unsigned window = 0;
+    const int end = (t/2)*k2 + (t%2 ? k2 : k2/2) + total;
+    for (int b = 0; b < 16; ++b) {
+        const int p = (end-1-b) % total;
+        const int bit = (p/32)*32 + 31-p%32;
+        window |= unsigned((tile[bit/8] >> (bit%8)) & 1) << b;
+    }
+    return window;
+}
+
+static void decode_tile_k2(const unsigned char * tile, int k2, int cb, float * out, int stride) {
     for (int t = 0; t < 256; ++t) {
-        unsigned window = 0;
-        const int end = (t/2)*k2 + (t%2 ? k2 : k2/2) + total;
-        for (int b = 0; b < 16; ++b) {
-            const int p = (end-1-b) % total;
-            const int bit = (p/32)*32 + 31-p%32;
-            window |= unsigned((tile[bit/8] >> (bit%8)) & 1) << b;
-        }
+        const unsigned window = tile_window(tile, k2, t);
         const int lane = t/8, j = t%8;
         const int row = (lane%4)*2 + j%2 + ((j&2) ? 8 : 0);
         const int col = lane/4 + ((j&4) ? 8 : 0);
@@ -75,6 +80,28 @@ static void decode_tile_k2(const unsigned char * tile, int k2, int cb, float * o
     }
 }
 
+// Literal port of the GPU kernel's half-integer window extraction (ext4w_half in
+// ggml-cuda/exl3-gemv-int8.cuh: two adjacent words, one funnel shift, four windows
+// at fixed offsets) as a second derivation of the K = 2.5 / 3.5 layout.
+static bool check_half_windows_vs_gpu_extract(int k2) {
+    unsigned rng = 99u + k2;
+    std::vector<unsigned char> tile(16*k2);
+    for (auto & b : tile) { rng = rng*1664525u+1013904223u; b = rng >> 24; }
+    const unsigned * ptr = reinterpret_cast<const unsigned *>(tile.data());
+    const int KA = k2/2, KB = KA+1, NW = 4*k2, R = 32*NW;
+    for (int t = 0; t < 256; t += 4) {
+        const int b0 = R + (t >> 1)*k2 + KA - 16;
+        const int b2 = R + (t >> 1)*k2 + 2*k2;
+        const int i0 = b0/32, i2 = (b2-1)/32, s2 = (i2+1)*32 - b2;
+        const unsigned a = ptr[i0 >= NW ? i0-NW : i0], b = ptr[i2 >= NW ? i2-NW : i2];
+        // words are little-endian in the stream: byte-swap-free on this host
+        const unsigned long long cat = ((unsigned long long) a << 32) | b; // funnel: (a:b) >> s2, low 32 bits
+        const unsigned p = unsigned(cat >> s2);
+        const unsigned w[4] = {(p >> (KB+KA+KB)) & 0xffffu, (p >> (KB+KA)) & 0xffffu, (p >> KB) & 0xffffu, p & 0xffffu};
+        for (int i = 0; i < 4; ++i) if (w[i] != tile_window(tile.data(), k2, t+i)) return false;
+    }
+    return true;
+}
 static void decode_tile(const unsigned char * tile, int bits, int cb, float * out, int stride) {
     decode_tile_k2(tile, 2*bits, cb, out, stride);
 }
@@ -118,6 +145,18 @@ static bool run_mixblob(ggml_backend_t backend, int tokens, int lanes, int k, in
     svh->ne[0]--;
     GGML_ASSERT(!ggml_backend_supports_op(backend, y));
     svh->ne[0]++;
+    {   // undersized outputs must be declined, with and without the scale/sign tensors attached
+        auto * bad_a = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, n, 1, tokens);
+        auto * bad_b = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, n, topk, tokens > 1 ? 1 : 2);
+        for (auto * bad : {bad_a, bad_b}) {
+            for (int attach = 0; attach < 2; ++attach) {
+                bad->op = GGML_OP_MUL_MAT_ID;
+                bad->src[0] = blob; bad->src[1] = x; bad->src[2] = ids;
+                bad->src[3] = attach ? svh : nullptr; bad->src[4] = attach ? suh : nullptr;
+                GGML_ASSERT(!ggml_backend_supports_op(backend, bad));
+            }
+        }
+    }
     auto * buffer = ggml_backend_alloc_ctx_tensors(ctx, backend);
     GGML_ASSERT(buffer);
     unsigned rng = 7654321;
@@ -137,7 +176,7 @@ static bool run_mixblob(ggml_backend_t backend, int tokens, int lanes, int k, in
             decode_tile_k2(packed.data() + (entries[e] >> 8) + size_t(nt*(k/16)+kt)*16*widths[e], widths[e], 2,
                            dense.data() + size_t(e*n+nt*16)*k + kt*16, k);
     std::vector<int32_t> routes(topk*tokens);
-    for (size_t i = 0; i < routes.size(); ++i) routes[i] = int((i*5 + i/topk) % experts);
+    for (size_t i = 0; i < routes.size(); ++i) routes[i] = int((i*3 + i/topk) % experts); // 3 coprime to 8: every entry (all widths) is routed
     ggml_backend_tensor_set(blob, packed.data(), 0, packed.size());
     ggml_backend_tensor_set(x, input.data(), 0, ggml_nbytes(x));
     ggml_backend_tensor_set(suh, signs.data(), 0, ggml_nbytes(suh));
@@ -486,6 +525,9 @@ int main(int argc, char ** argv) {
     }
     // K = 2.5 / 3.5 (half-bit) experts and EXL3_MIX blobs: the refusal behind issue 242
     for (int k2 : {5, 7}) {
+        const bool same = check_half_windows_vs_gpu_extract(k2);
+        printf("k2=%d windows match the GPU extraction: %s\n", k2, same ? "PASS" : "FAIL");
+        ok &= same;
         ok &= run(backend, 0, 2, false, 1, 1, false, 256, 384, -1, false, false, k2);
         ok &= run(backend, 0, 2, false, 8, 1, false, 256, 384, -1, false, false, k2);
         ok &= run(backend, 0, 2, true, 2, 3, false, 256, 384, -1, false, false, k2);
