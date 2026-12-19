@@ -92,6 +92,7 @@ struct llama_context {
     // and host work as synchronize(), but async d1 rows (LLAMA_D1_FUSED=1) are not drained here: the per-row wait is
     // d1->on_read_row(). Writers and full-buffer readers keep synchronize(). Same as synchronize() when no rows are async.
     void synchronize_read();
+    void og_check_result(); // fork (ONEGRAPH): abort if a lookup of the synchronized work timed out (no-op without ONEGRAPH)
     void synchronize_impl(bool drain_d1);
 
     // [#250] PARSAMPLE: set by llama_synchronize_hold after a full synchronize; synchronize() is a no-op while it is set
@@ -1334,6 +1335,7 @@ private:
     int64_t b1_pp_inputs_us = 0;
     int64_t b1_pp_submit_us = 0;
     static bool b1_cache_eval(ggml_tensor * tensor, bool ask, void * user_data);
+    static bool og_checked_eval(ggml_tensor * tensor, bool ask, void * user_data); // fork (ONEGRAPH B1)
     struct b1_warm_job;
     bool b1_cache_warm_prepare(b1_warm_job & job);
     void b1_cache_profile_load();

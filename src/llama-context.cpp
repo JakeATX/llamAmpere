@@ -7729,6 +7729,9 @@ bool llama_context::get_h_nextn_rows(int64_t row0, int64_t n_rows, float * out) 
     }
     if (ev_h_nextn_written_recorded) {
         ggml_backend_event_synchronize(ev_h_nextn_written.get());
+        if (moe_cache) {
+            moe_cache->og_check_result(); // ONEGRAPH B2: the event path skips synchronize(): check before the hidden states are read
+        }
     } else {
         synchronize();
     }
@@ -9517,6 +9520,22 @@ bool llama_context::set_adapter_cvec_ex(
     return res;
 }
 
+// fork (ONEGRAPH, B1): the scheduler hands a computed tensor (the logits) to the user callback as soon as its backend is synchronized, inside
+// the graph execution, before the context's result-boundary check: check the ONEGRAPH error first, then forward.
+bool llama_context::og_checked_eval(ggml_tensor * t, bool ask, void * ud) {
+    auto * ctx = (llama_context *) ud;
+    if (!ask) {
+        ctx->og_check_result();
+    }
+    return ctx->cparams.cb_eval ? ctx->cparams.cb_eval(t, ask, ctx->cparams.cb_eval_user_data) : false;
+}
+
+void llama_context::og_check_result() {
+    if (moe_cache) {
+        moe_cache->og_check_result();
+    }
+}
+
 void llama_context::set_eval_callback(ggml_backend_sched_eval_callback cb_eval, void * user_data) {
     cparams.cb_eval           = cb_eval;
     cparams.cb_eval_user_data = user_data;
@@ -9871,8 +9890,9 @@ build_graph:
         ggml_backend_sched_reset(sched.get());
         pp_mark(2);
         const bool cache_eval = b1_cache_collect || (cparams.moe_prefetch != 0 && !llama_moe_prefetch_async_enabled());
-        ggml_backend_sched_set_eval_callback(sched.get(), cache_eval ? b1_cache_eval : cparams.cb_eval,
-                                             cache_eval ? this : cparams.cb_eval_user_data);
+        const bool og_cb = !cache_eval && cparams.cb_eval && moe_cache && moe_cache->og_enabled();
+        ggml_backend_sched_set_eval_callback(sched.get(), cache_eval ? b1_cache_eval : og_cb ? llama_context::og_checked_eval : cparams.cb_eval,
+                                             (cache_eval || og_cb) ? (void *) this : cparams.cb_eval_user_data);
 
         //const auto t_start_us = ggml_time_us();
 
@@ -14131,11 +14151,17 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
         if (state_src && state_src != this) {
             state_backend = backend_from_dev(state_src->h_nextn_dev_dev);
             if (state_src->ev_h_nextn_written_recorded) {
-                if (state_backend && (!compute_is_shared() || llama_q4p_round_enabled() || llama_q4s_win_enabled()) &&
+                // ONEGRAPH B2: the producer's lookups must be checked on the host before another context consumes its hidden states:
+                // a device-side event wait would hide a timeout, so synchronize (checked) when the producer runs ONEGRAPH
+                const bool src_og = state_src->moe_cache && state_src->moe_cache->og_enabled();
+                if (!src_og && state_backend && (!compute_is_shared() || llama_q4p_round_enabled() || llama_q4s_win_enabled()) &&
                         std::strncmp(ggml_backend_name(state_backend), "CUDA", 4) == 0) {
                     ggml_backend_event_wait(state_backend, state_src->ev_h_nextn_written.get());
                 } else {
                     ggml_backend_event_synchronize(state_src->ev_h_nextn_written.get());
+                    if (src_og) {
+                        state_src->moe_cache->og_check_result();
+                    }
                 }
             } else {
                 state_src->synchronize();
@@ -16513,6 +16539,9 @@ bool llama_context::b1_cache_eval(ggml_tensor * tensor, bool ask, void * user_da
     }
     if (ctx.b1_cache_user_node == tensor) {
         ctx.b1_cache_user_node = nullptr;
+        if (ctx.moe_cache) {
+            ctx.moe_cache->og_check_result(); // ONEGRAPH B1: no readable tensor leaves before the lookup error is checked
+        }
         return ctx.cparams.cb_eval(tensor, false, ctx.cparams.cb_eval_user_data);
     }
     return true;
@@ -18847,6 +18876,9 @@ void llama_context::ckpt_async_finish() {
     for (auto & c : ckpt_async) {
         if (c.pending) {
             ggml_backend_event_synchronize(c.ev); // its copies only, so a pipelined MTP step keeps running
+            if (moe_cache) {
+                moe_cache->og_check_result(); // ONEGRAPH B3: the recurrent state of a step with a timed-out lookup must not reach the caller
+            }
             memcpy(c.dst, ggml_backend_buffer_get_base(c.buf), c.size);
             c.pending = false;
         }
@@ -21682,6 +21714,8 @@ float * llama_get_logits_ith(llama_context * ctx, int32_t i) {
     // [SPLITOVL] after a windowed verify decode, wait only for the window that holds row i
     if (!ctx->split_overlap_wait_row(i)) {
         ctx->synchronize_read(); // [EXACTHEAD] reader
+    } else {
+        ctx->og_check_result(); // ONEGRAPH B2: the forced overlap mode reads rows without synchronize_read()
     }
 
     float * res = nullptr;

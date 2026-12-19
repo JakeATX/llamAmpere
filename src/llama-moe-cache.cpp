@@ -1325,6 +1325,7 @@ struct llama_moe_cache::impl {
             const int32_t n_expert  = g.ref[0]->ne[2];
             const size_t  budget    = d.host_bytes > 0 ? (size_t) ((double) d.budget * g.host_bytes / d.host_bytes) : 0;
             const int32_t max_slots = ep2 ? g.n_canon * ((n_expert + 1) / 2) : g.n_canon * n_expert;
+            size_t grow_lim = budget; // the byte budget the demand slots grow into (S3: reserved prefetch slots must not eat the minimum)
             if (ux.slots > 0) {
                 g.n_slots = std::min(ux.slots, max_slots); // fork (INKCACHEUX) GS1: slot-count form
                 if (alloc_size(g, g.n_slots) > budget) {
@@ -1334,11 +1335,22 @@ struct llama_moe_cache::impl {
                 }
             } else if (const double mib = ux.dev_budget_mib(g.id); mib >= 0.0) {
                 const size_t b = (size_t) (mib*1024.0*1024.0*g.host_bytes/d.host_bytes); // GS1: MiB per GPU
+                grow_lim = b;
                 while (g.n_slots < max_slots && alloc_size(g, g.n_slots + 1) <= b) {
                     g.n_slots++;
                 }
             } else {
                 while (g.n_slots < max_slots && alloc_size(g, g.n_slots + 1) <= budget) {
+                    g.n_slots++;
+                }
+            }
+            if (g.n_slots < n_expert_used && n_pf > 0 && ux.slots <= 0) {
+                // the optional prefetch tail slots took the bytes the experts of one token need: drop the prefetch, size again
+                LLAMA_LOG_WARN("%s: [ONEGRAPH-PF] off: reserving %d prefetch slots per group left %d demand slots (< %d experts per token)\n",
+                        __func__, n_pf, g.n_slots, n_expert_used);
+                n_pf = 0; og_pf_k = 0; og_pf_budget = 0;
+                g.n_slots = 0;
+                while (g.n_slots < max_slots && alloc_size(g, g.n_slots + 1) <= grow_lim) {
                     g.n_slots++;
                 }
             }
@@ -2312,29 +2324,36 @@ struct llama_moe_cache::impl {
     bool warm_conflict = false; // MCS1 seed and MCH1 heat both requested
 
     // the slot map and the slot owners agree both ways, for every group: slot s holds key k <=> slot_map[layer(k)][expert(k)] == s.
-    // Returns the number of broken entries (0 = consistent). Aborts when abort_on_bad (init-time checks: a broken map would make a demand
-    // for one expert read another expert's bytes, silently).
+    // Returns the number of broken entries (0 = consistent); slot_invariant_check aborts on any (a broken map would make a demand
+    // for one expert read another expert's bytes, silently). Not checked here: list membership / links, bank bytes, the device snapshot.
     size_t slot_invariant_bad(const group & g) const {
         const moe_cache_lru & lru = g.lru;
         size_t bad = 0;
-        const int32_t n_s = std::min<int32_t>((int32_t) lru.key_of.size(), g.n_slots);
+        if ((int32_t) lru.key_of.size() != lru.n_slots) { bad++; } // exact owner-vector length
+        const int32_t n_s = std::min<int32_t>((int32_t) lru.key_of.size(), lru.n_slots);
+        int32_t n_owned = 0;
         for (int32_t s = 0; s < n_s; ++s) {
             const int32_t key = lru.key_of[s];
             if (key < 0) {
                 continue;
             }
+            n_owned++;
             const int32_t il = lru.key_layer(key);
             if (il >= (int32_t) lru.slot_map.size() || lru.slot_map[il] == nullptr || lru.slot_map[il][lru.key_expert(key)] != s) {
                 bad++;
             }
         }
+        if (n_owned != lru.n_filled) { bad++; } // the filled count is the owner count
         for (int32_t il : g.layers) {
-            if (canon[il] != il || il >= (int32_t) lru.slot_map.size() || lru.slot_map[il] == nullptr) {
+            if (canon[il] != il) {
                 continue;
             }
+            if (il >= (int32_t) lru.slot_map.size() || lru.slot_map[il] == nullptr) { bad++; continue; } // the canonical map must exist
             for (int32_t e = 0; e < lru.n_expert; ++e) {
                 const int32_t s = lru.slot_map[il][e];
-                if (s >= 0 && s < n_s && lru.key_of[s] != lru.make_key(il, e)) {
+                if (s == lru.empty) { continue; } // the only valid "not cached" value
+                // a cached expert is in [0, n_slots) and owns the slot; anything else (-1 is the GPU's masked-route value) is corrupt
+                if (s < 0 || s >= n_s || lru.key_of[s] != lru.make_key(il, e)) {
                     bad++;
                 }
             }
@@ -4593,6 +4612,12 @@ struct llama_moe_cache::impl {
         if (const char * h = getenv("LLAMA_MOE_CACHE_HEAT"); !h || !h[0] || groups.empty() || warm_conflict) {
             return;
         }
+        for (const group & g : groups) {
+            if (g.lru.n_filled > 0) { // another warm start already placed experts: never mix two (slots would be handed out twice)
+                LLAMA_LOG_WARN("%s: [HEAT] the cache is already populated: LLAMA_MOE_CACHE_HEAT ignored\n", __func__);
+                return;
+            }
+        }
         if (ep2) {
             LLAMA_LOG_WARN("%s: [EP2] LLAMA_MOE_CACHE_HEAT skipped under EP2\n", __func__);
             return;
@@ -5063,6 +5088,15 @@ int32_t llama_moe_cache::og_prefetch_k() const {
         }
     }
     return 0;
+}
+
+bool llama_moe_cache::og_enabled() const {
+    for (const auto & p : pimpl->og_devs) {
+        if (p) {
+            return true;
+        }
+    }
+    return false;
 }
 
 void llama_moe_cache::og_check_result() {

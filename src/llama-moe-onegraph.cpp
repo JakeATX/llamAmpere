@@ -403,6 +403,19 @@ void llama_moe_og::check_result() {
     if (!ring) {
         return;
     }
+    // S2: the GPU finishing does not mean the host worker has consumed every published record (all-hit records let the GPU go on):
+    // wait for the worker's watermark first, so a protocol error it detects is in ring->error before it is read (no backend sync here)
+    {
+        const int64_t t0 = og_now_us();
+        while (processed.load(std::memory_order_acquire) < ggml_moe_og_load_acq(&ring->last)) {
+            active_until_us = og_now_us() + 20000;
+            cv.notify_one();
+            if (og_now_us() - t0 > (int64_t) timeout_ms*1000) {
+                GGML_ABORT("[ONEGRAPH] host worker stalled at a result boundary");
+            }
+            std::this_thread::yield();
+        }
+    }
     const uint64_t err = ggml_moe_og_load_acq(&ring->error);
     if (err != 0) {
         report_error(err);
@@ -465,7 +478,10 @@ void llama_moe_og::run() {
     }();
     static const uint64_t fault_stall_seq = [] {
         const char * e = getenv("LLAMA_MOE_ONEGRAPH_FAULT_STALL");
-        return e && e[0] ? (uint64_t) strtoull(e, nullptr, 10) : 0ull;
+        if (!e || !e[0]) { return 0ull; }
+        char * end = nullptr;
+        const unsigned long long v = strtoull(e, &end, 10);
+        return (end != e && *end == '\0' && e[0] != '-') ? (uint64_t) v : 0ull; // a complete positive decimal only
     }();
     uint64_t next = 1;
     ggml_moe_og_rec rec = {};

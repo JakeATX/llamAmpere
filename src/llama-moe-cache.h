@@ -121,6 +121,7 @@ public:
     int32_t       og_prefetch_k() const;
     void          og_prepare();
     void          og_check_result(); // fork (ONEGRAPH): abort on a timed-out lookup before results are read
+    bool          og_enabled() const; // fork (ONEGRAPH): a ONEGRAPH worker is live on any device
 
     // fork (SPLITCAL): boot timings of the CPU expert path and an upload for LLAMA_MOE_CACHE_SPLIT_CAL and
     // LLAMA_MOE_CACHE_FEWROW_CPU=auto (see llama-moe-cache-policy.h); a no-op with both unset
