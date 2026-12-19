@@ -2856,6 +2856,14 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
                 wp.temp   = temp;
                 wp.p_min  = params.p_min;
                 wp.sample = sample;
+                {
+                    // GLIM15-F: best-path greedy walk (default off)
+                    static const bool g15_select = [] {
+                        const char * e = getenv("LLAMA_G15_DRAFT_SELECT");
+                        return e != nullptr && atoi(e) != 0;
+                    }();
+                    wp.viterbi = g15_select && is_dflash2;
+                }
                 // [AUDIT3 F1] LLAMA_DSPINE_NUCLEUS=1 (default off unless DFlash 2 auto-default): cut q with the request's top_k / top_p / min_p
                 if (sample && dspine_nucleus && dp.sampling) {
                     wp.f_top_k = dp.sampling->top_k;

@@ -176,6 +176,11 @@ struct common_lattice_walk_params {
     const common_lattice_cost  * cost  = nullptr;
     const common_lattice_calib * calib = nullptr;
     int32_t l_min = 0;      // never plan fewer drafts than this
+
+    // LLAMA_G15_DRAFT_SELECT=1 (default off): greedy walks take the maximum joint-probability path over the lattice
+    // (Viterbi on per-predecessor log-softmax) instead of the per-row argmax chain. Ignored (exact old walk) when
+    // sampling, planning, filtering with p_min or collecting tree candidates.
+    bool viterbi = false;
 };
 
 // softmax(scores / temp) probability of the argmax, and the argmax
@@ -209,6 +214,58 @@ static inline void common_lattice_walk(const float * lattice, size_t stride, int
     std::vector<float>   probs;
     std::vector<int32_t> sorted_idx;
     std::vector<float>   a;      // planner: acceptance predictions for positions 1..n_pos (0-based)
+
+    // Selector-chain idea from the Muse Glimmer 1.5 sm_86 engine (alesha-pro, MIT): score each position's candidates
+    // given the predecessor candidate and walk the chain. That engine takes the per-row argmax; with the full k x k
+    // lattice at hand this takes the best whole path (still one proposal, so verification stays exact).
+    if (wp.viterbi && !wp.sample && !plan && !cand_out && wp.p_min <= 0.0f && n_pos >= 1 && top_k >= 1) {
+        const size_t K = (size_t) top_k;
+        std::vector<float>   dp(K), dp2(K);
+        std::vector<int32_t> back((size_t) n_pos * K, 0);
+        std::vector<float>   lsm(K);
+        auto log_softmax_row = [&](const float * sc) {
+            const float mx = *std::max_element(sc, sc + K);
+            float sum = 0.0f;
+            for (size_t k = 0; k < K; ++k) {
+                sum += std::exp((sc[k] - mx) / temp);
+            }
+            const float lz = std::log(sum);
+            for (size_t k = 0; k < K; ++k) {
+                lsm[k] = (sc[k] - mx) / temp - lz;
+            }
+        };
+        {
+            log_softmax_row(lattice + stride + K); // row 1: predecessor 0 holds the anchor's scores
+            for (size_t k = 0; k < K; ++k) {
+                dp[k] = lsm[k];
+            }
+        }
+        for (int32_t i = 2; i <= n_pos; ++i) {
+            const float * scores = lattice + (size_t) i * stride + K;
+            std::fill(dp2.begin(), dp2.end(), -INFINITY);
+            for (size_t j = 0; j < K; ++j) {
+                log_softmax_row(scores + j * K);
+                for (size_t k = 0; k < K; ++k) {
+                    const float v = dp[j] + lsm[k];
+                    if (v > dp2[k]) { // first maximum wins ties, as the argmax chain does
+                        dp2[k] = v;
+                        back[(size_t) (i - 1) * K + k] = (int32_t) j;
+                    }
+                }
+            }
+            dp.swap(dp2);
+        }
+        int32_t cur = (int32_t) std::distance(dp.begin(), std::max_element(dp.begin(), dp.end()));
+        std::vector<int32_t> path((size_t) n_pos);
+        for (int32_t i = n_pos; i >= 1; --i) {
+            path[(size_t) i - 1] = cur;
+            cur = back[(size_t) (i - 1) * K + (size_t) cur];
+        }
+        for (int32_t i = 1; i <= n_pos; ++i) {
+            out.push_back((llama_token) (lattice + (size_t) i * stride)[path[(size_t) i - 1]]);
+        }
+        return;
+    }
 
     if (plan) {
         a.assign(n_pos, 0.0f);
