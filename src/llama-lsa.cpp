@@ -2230,13 +2230,13 @@ void llama_lsa_set_mean_inputs(ggml_tensor * u_blk, ggml_tensor * u_rblk, ggml_t
         // change) and every block from p0 on is gathered from rows decoded from here on. This is the server's
         // rollback to a context checkpoint (multi-turn prompt reuse), which sits at a batch start.
         const int64_t lo  = std::max<int64_t>(s.ring_hi - n_ring, s.ring_lo);
-        const bool    far = (p0/B)*B < lo;
+        const bool    far_rewind = (p0/B)*B < lo;
         if (p0 == 0) {
             s.ring_lo = 0;
-        } else if (far && p0 % B == 0 && p0 <= s.ring_hi && seq >= 0 && seq == s.ring_seq) {
+        } else if (far_rewind && p0 % B == 0 && p0 <= s.ring_hi && seq >= 0 && seq == s.ring_seq) {
             // same sequence only: the means and the ring are one set per K cache tensor, shared by all its sequences
             s.ring_lo = p0; // ring rows for positions below p0 are stale from now on
-        } else if (far || p0 > s.ring_hi) {
+        } else if (far_rewind || p0 > s.ring_hi) {
             bool was_on = false;
             for (auto & en : lsa_means()) {
                 was_on = was_on || en.second.built != UINT64_MAX;
