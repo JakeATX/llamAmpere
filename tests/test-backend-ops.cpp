@@ -32909,11 +32909,6 @@ struct test_nano_hc_tail : public test_case {
         return e != nullptr && atoi(e) != 0;
     }
 
-    static bool fast_recapture_on() {
-        const char * e = getenv("GGML_CUDA_GRAPH_FAST_RECAPTURE");
-        return e == nullptr || atoi(e) != 0;
-    }
-
     typedef void (*inject_fail_fn)(ggml_backend_t, int);
     static inject_fail_fn get_inject_fail(ggml_backend_t backend) {
         ggml_backend_reg_t reg = ggml_backend_dev_backend_reg(ggml_backend_get_device(backend));
@@ -34500,7 +34495,7 @@ struct test_nano_hc_tail : public test_case {
             std::vector<uint32_t> fb(n_out), ub(n_out);
             auto run_valid_phase = [&](const char * tag, int64_t ew, int64_t en, bool req_cap) -> bool {
                 int64_t ph_caps = 0, ph_reps = 0;
-                for (int r = 0; r < 4; ++r) {
+                for (int r = 0; r < warmup_calls_env() + 2; ++r) {
                     fill_t(S, d); fill_t(U, d);
                     const nano_counters b = read_counters(backend, fc);
                     if (ggml_backend_graph_compute(backend, gf) != GGML_STATUS_SUCCESS) {
@@ -34509,6 +34504,9 @@ struct test_nano_hc_tail : public test_case {
                     }
                     const nano_counters a = read_counters(backend, fc);
                     if (!check_round_counters(b, a, ew, en, tag, r)) {
+                        return false;
+                    }
+                    if (req_cap && ph_caps == 0 && a.rep != b.rep) {
                         return false;
                     }
                     ph_caps += a.cap - b.cap;
@@ -34537,59 +34535,41 @@ struct test_nano_hc_tail : public test_case {
             set_marked(true);
             bool ok = run_valid_phase("marked_1", exp_w, exp_n, true);
 
-            // Phase 2: flip provenance marked -> unmarked and fail the recapture attempt
-            if (ok) {
-                set_marked(false);
-                if (use_tree_gdn) {
-                    if (graphs_active(backend) && env_on() && !fast_recapture_on()) {
-                        // FAST_RECAPTURE=0 runs one eager call after provenance change before capturing on the next call.
-                        fill_t(S, d); fill_t(U, d);
-                        const nano_counters b = read_counters(backend, fc);
-                        if (ggml_backend_graph_compute(backend, gf) != GGML_STATUS_SUCCESS) {
-                            printf("[NANO_HC_TAIL] fail_recap(tree_eager_pre) failed unexpectedly ");
-                            ok = false;
-                        } else {
-                            const nano_counters a = read_counters(backend, fc);
-                            ok = check_round_counters(b, a, 0, 0, "tree_eager_pre", 0);
-                        }
-                    }
-                    if (ok) {
-                        fill_t(S, d); fill_t(U, d);
-                        gdn_par->ne[0] = 3; // > n_tokens=2 -> triggers real tree-GDN refusal (graph_failed=true)
-                        const ggml_status st = ggml_backend_graph_compute(backend, gf);
-                        gdn_par->ne[0] = 2;
-                        if (st != GGML_STATUS_FAILED) {
-                            printf("[NANO_HC_TAIL] fail_recap(tree_gdn) expected GGML_STATUS_FAILED, got %d ", (int) st);
-                            ok = false;
-                        }
-                    }
-                } else if (graphs_active(backend) && env_on()) {
-                    if (get_inject_fail(backend) == nullptr) {
-                        printf("[NANO_HC_TAIL] CUDA backend missing ggml_backend_cuda_nano_hc_tail_test_inject_fail ");
-                        ok = false;
-                    } else {
-                        if (!fast_recapture_on()) {
-                            fill_t(S, d); fill_t(U, d);
-                            const nano_counters b = read_counters(backend, fc);
-                            if (ggml_backend_graph_compute(backend, gf) != GGML_STATUS_SUCCESS) {
-                                printf("[NANO_HC_TAIL] fail_recap(inj_eager_pre) failed unexpectedly ");
-                                ok = false;
-                            } else {
-                                const nano_counters a = read_counters(backend, fc);
-                                ok = check_round_counters(b, a, 0, 0, "inj_eager_pre", 0);
-                            }
-                        }
-                        if (ok) {
-                            fill_t(S, d); fill_t(U, d);
-                            scoped_inject_fail inj(backend, 4); // identical node_props capture failure
-                            const ggml_status st = ggml_backend_graph_compute(backend, gf);
-                            if (st != GGML_STATUS_FAILED) {
-                                printf("[NANO_HC_TAIL] fail_recap(inject4) expected GGML_STATUS_FAILED, got %d ", (int) st);
-                                ok = false;
-                            }
-                        }
-                    }
+            const bool require_failure = graphs_active(backend) && env_on();
+            const int64_t failures = fc(backend, "cuda_graph_capture_failures");
+            if (ok && use_tree_gdn && require_failure) {
+                // Two successive identity changes force warmup on the second change, even with fast recapture.
+                g0->flags &= ~GGML_TENSOR_FLAG_NANO_HC_TAIL;
+                const nano_counters before = read_counters(backend, fc);
+                ok = ggml_backend_graph_compute(backend, gf) == GGML_STATUS_SUCCESS &&
+                     check_round_counters(before, read_counters(backend, fc), exp_w, 0, "tree_partial", 0);
+            }
+            set_marked(false);
+            if (ok && use_tree_gdn) {
+                for (int i = 1; ok && require_failure && i < warmup_calls_env(); ++i) {
+                    const nano_counters before = read_counters(backend, fc);
+                    ok = ggml_backend_graph_compute(backend, gf) == GGML_STATUS_SUCCESS;
+                    const nano_counters after = read_counters(backend, fc);
+                    ok = ok && after.cap == before.cap && after.rep == before.rep &&
+                         check_round_counters(before, after, 0, 0, "tree_eager", i);
                 }
+                if (ok) {
+                    // Keep the UID fixed so the invalid parent is first observed in the actual dispatch.
+                    gdn_par->ne[0] = 3;
+                    ok = ggml_backend_graph_compute(backend, gf) == GGML_STATUS_FAILED;
+                    gdn_par->ne[0] = 2;
+                }
+            } else if (ok && require_failure) {
+                scoped_inject_fail inj(backend, 4);
+                ggml_status status = GGML_STATUS_SUCCESS;
+                for (int i = 0; i < warmup_calls_env() && status == GGML_STATUS_SUCCESS; ++i) {
+                    status = ggml_backend_graph_compute(backend, gf);
+                }
+                ok = status == GGML_STATUS_FAILED;
+            }
+            if (require_failure && fc(backend, "cuda_graph_capture_failures") != failures + 1) {
+                printf("[NANO_HC_TAIL] expected an actual failed recapture (variant=%d) ", variant);
+                ok = false;
             }
 
             // Phase 3: retry with unmarked provenance & valid tree (NO reset) -> MUST NOT replay stale marked exec!
