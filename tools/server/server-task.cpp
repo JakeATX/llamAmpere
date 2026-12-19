@@ -2060,6 +2060,12 @@ bool server_prompt_cache::restore(server_prompt_cache_state & state, llama_conte
         return pos_end > 0 ? llama_state_seq_set_data_upto(ctx, data.data(), data.size(), seq, 0, pos_end)
                            : llama_state_seq_set_data_ext(ctx, data.data(), data.size(), seq, 0);
     };
+    if (state.data.main.empty()) {
+        // GH #245: an entry without target state bytes can restore nothing, but an empty read "succeeds" with 0 == 0 bytes
+        // (after logging "unexpectedly reached end of buffer") and left the slot with cached tokens and an empty KV
+        SRV_WRN("%s", "failed to restore state: the cache entry holds no target state\n");
+        return false;
+    }
     if (!common_speculative_restore_state(spec, id_slot, state.data.spec)) {
         SRV_WRN("%s", "failed to restore speculative prompt state\n");
         return false;
@@ -2076,10 +2082,6 @@ bool server_prompt_cache::restore(server_prompt_cache_state & state, llama_conte
         }
         if (pos_end > 0 && llama_memory_seq_pos_max(llama_get_memory(ctx_tgt), id_slot) >= pos_end) {
             pos_end = 0; // [RADIX-PFX] the target restored whole: restore the drafter whole too
-        }
-
-        if (!keep) {
-            recycle(data);
         }
     }
 
@@ -2104,6 +2106,8 @@ bool server_prompt_cache::restore(server_prompt_cache_state & state, llama_conte
     }
 
     if (!keep) {
+        // only now that the whole entry restored: a failure above must leave the buffers intact (GH #245)
+        recycle(state.data.main);
         state.data.spec.clear();
     }
     return true;
@@ -2409,6 +2413,7 @@ bool server_prompt_cache::load(server_prompt & prompt, const server_tokens & tok
         // (that chat's own cache stays whole), taking only the checkpoints inside the common prefix
         const int64_t t_start = ggml_time_us();
         if (!restore(*it_best, ctx_tgt, ctx_dft, id_slot, spec, /*keep=*/ true)) {
+            states.erase(it_best); // GH #245: see the plain RAM restore below
             return false;
         }
         prompt.tokens = it_best->prompt.tokens.clone();
@@ -2433,6 +2438,8 @@ bool server_prompt_cache::load(server_prompt & prompt, const server_tokens & tok
         const size_t  n_bytes = it_best->size(); // restore() may release the state buffers
 
         if (!restore(*it_best, ctx_tgt, ctx_dft, id_slot, spec)) {
+            // GH #245: a failed restore may have consumed part of the entry; never offer it to the next request
+            states.erase(it_best);
             return false;
         }
 

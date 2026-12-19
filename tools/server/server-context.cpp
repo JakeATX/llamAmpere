@@ -10051,9 +10051,6 @@ private:
         for (auto & slot : slots) {
             if (slot.is_processing()) {
                 send_error(slot, reason, ERROR_TYPE_SERVER);
-                // GH #245 (upstream ggml-org/llama.cpp#33727): the aborted decode left the KV unusable, so the next
-                // request must not reuse the slot's cached tokens
-                slot.prompt_clear();
                 slot.release();
             }
         }
@@ -11491,16 +11488,9 @@ private:
                                     // other request: drop the slot's cached state and read the prompt from token 0 instead.
                                     SLT_ERR(slot, "n_past = %d, slot.prompt.tokens.size() = %d, seq_id = %d, pos_min = %d: KV memory is empty, dropping the cached prompt and re-reading it from token 0\n", n_past, (int) slot.prompt.tokens.size(), slot.id, pos_min);
                                     slot.prompt_clear();
-                                    if (slot.ctx_dft) {
-                                        llama_memory_seq_rm(llama_get_memory(slot.ctx_dft), slot.id, -1, -1);
-                                    }
                                     n_past   = 0;
                                     pos_next = 0;
-                                }
-                            }
-
-                            if (n_past > 0 && n_past <= slot.prompt.n_tokens()) {
-                                const auto pos_min = llama_memory_seq_pos_min(llama_get_memory(ctx_tgt), slot.id);
+                                } else {
 
                                 // when the prompt prefix does not match, print the tokens around the mismatch
                                 // this is useful for debugging prompt caching
@@ -11679,6 +11669,7 @@ private:
                                         pos_next = 0;
                                         n_past = 0;
                                     }
+                                }
                                 }
                             }
 
