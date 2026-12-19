@@ -25,17 +25,17 @@ static int g_fail = 0;
 
 static int32_t host_gumbel(const float * x, int64_t n, int32_t k0, int32_t k1) {
     float best = -INFINITY;
-    int32_t arg = 0;
+    int32_t arg = -1;
     for (int64_t g = 0; g * 4 < n; ++g) {
         const ggml_gumbel_u4 u = ggml_gumbel_philox((uint32_t) g, (uint32_t) k0, (uint32_t) k1);
         for (int l = 0; l < 4 && g * 4 + l < n; ++l) {
             const float v = x[g * 4 + l];
             if (!(v == v)) continue;
             const float s = v + ggml_gumbel_noise(u.v[l]);
-            if (s > best) { best = s; arg = (int32_t) (g * 4 + l); }
+            if (s > best || (arg < 0 && s == best)) { best = s; arg = (int32_t) (g * 4 + l); }
         }
     }
-    return arg;
+    return arg < 0 ? 0 : arg;
 }
 
 static bool run_graph(ggml_backend_t backend, int64_t n, int64_t rows, bool gumbel, const std::vector<float> & logits,

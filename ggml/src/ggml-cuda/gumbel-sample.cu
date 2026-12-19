@@ -178,7 +178,9 @@ bool ggml_cuda_gumbel_sample_supported(const ggml_tensor * op) {
     const ggml_tensor * k = op->src[1];
     return a && k && a->type == GGML_TYPE_F32 && k->type == GGML_TYPE_I32 &&
            ggml_is_contiguous(a) && ggml_is_contiguous(k) && ggml_is_contiguous(op) &&
-           a->ne[0] < INT32_MAX && a->ne[1] < 65536;
+           a->ne[0] > 0 && a->ne[0] < INT32_MAX && a->ne[1] > 0 && a->ne[1] < 65536 && a->ne[2] == 1 && a->ne[3] == 1 &&
+           k->ne[0] == 2 && k->ne[1] == a->ne[1] && k->ne[2] == 1 && k->ne[3] == 1 &&
+           op->ne[0] == 1 && op->ne[1] == a->ne[1] && op->ne[2] == 1 && op->ne[3] == 1;
 }
 
 void ggml_cuda_gumbel_sample(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {

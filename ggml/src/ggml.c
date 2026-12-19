@@ -9214,7 +9214,7 @@ struct ggml_tensor * ggml_gumbel_sample(
     GGML_ASSERT(logits && keys);
     GGML_ASSERT(logits->type == GGML_TYPE_F32 && keys->type == GGML_TYPE_I32);
     GGML_ASSERT(ggml_is_contiguous(logits) && ggml_is_contiguous(keys));
-    GGML_ASSERT(logits->ne[2] == 1 && logits->ne[3] == 1);
+    GGML_ASSERT(logits->ne[2] == 1 && logits->ne[3] == 1 && logits->ne[0] > 0 && logits->ne[1] > 0);
     GGML_ASSERT(keys->ne[0] == 2 && keys->ne[1] == logits->ne[1] && keys->ne[2] == 1 && keys->ne[3] == 1);
 
     struct ggml_tensor * result = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, 1, logits->ne[1]);

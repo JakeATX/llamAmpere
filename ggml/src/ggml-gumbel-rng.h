@@ -46,6 +46,9 @@ GGML_GUMBEL_HD float ggml_gumbel_unit(uint32_t bits) {
     return ((float) (bits >> 9) + 0.5f) * (1.0f / 8388608.0f);
 }
 
+// double-precision logs: nvcc's fast-math lowers logf() to lg2.approx (error ~2^-22), which near u = 1 is larger than
+// -log(u) itself (2^-24), so the inner log could be zero, negative or wrong. A double log is exact enough there and the
+// same on the host and the device.
 GGML_GUMBEL_HD float ggml_gumbel_noise(uint32_t bits) {
-    return -logf(-logf(ggml_gumbel_unit(bits)));
+    return (float) -log(-log((double) ggml_gumbel_unit(bits)));
 }

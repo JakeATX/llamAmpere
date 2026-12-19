@@ -1484,7 +1484,8 @@ static void llama_sampler_dist_backend_apply(
             ggml_set_name(gtok, "dist_sampled_token");
         }
         data->sampled = ggml_reshape_1d(ctx, gtok, n_rows);
-        // probs stay a lazy soft_max node: only computed when a consumer asks for the distribution
+        // probs: the graph builder still consumes data->probs on the single-row path, so that soft_max runs as before; the gain
+        // here is the sampling chain (cumsum, step, sum_rows, clamp, scale, cast), not the soft_max
         struct ggml_tensor * gprobs = ggml_soft_max(ctx, logits);
         ggml_set_name(gprobs, "dist_probs");
         data->probs = gprobs;
