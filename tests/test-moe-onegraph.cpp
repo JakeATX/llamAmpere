@@ -22,9 +22,9 @@
 
 static constexpr int N_EXPERT = 128;
 static constexpr int N_ROWS   = 4;
-static constexpr int N_SLOTS  = 80;  // >= 64: a lookup never reuses a slot
-static constexpr int N_USED   = 8;
-static constexpr int N_TOK    = 8;   // 64 ids: the widest record
+static constexpr int N_SLOTS  = 80;  // >= 80: a lookup never reuses a slot
+static constexpr int N_USED   = 10;
+static constexpr int N_TOK    = 8;   // 80 ids: the widest record
 static constexpr int EMPTY    = N_SLOTS;
 
 static int slot_of(int row, int e) { return (e*7 + row*3) % N_SLOTS; }
@@ -114,20 +114,22 @@ int main() {
     }
 
     // 2. Poison the banks before each pair. Both gathers must see the uploads inside the graph.
-    for (int mode : { 0, 1, 2 }) {
+    for (int mode : { 0, 1, 2, 3 }) {
         const bool early = mode != 0;
         const bool shared = mode == 2;
         constexpr int rounds = 40;
-        constexpr int n_ids = N_USED*N_TOK;
+        const int used = early ? N_USED : 8;
+        const int rows = mode == 3 ? 7 : N_TOK;
+        const int n_ids = used*rows;
         constexpr size_t bytes = 64*1024;
-        constexpr size_t span = n_ids*bytes;
+        const size_t span = n_ids*bytes;
         constexpr int counts[] = { 0, 1, 63, 64, 65, 127, 128, 192 };
         auto copies = [&](int round, int b) {
             const int n = counts[(round + b) % 8];
             return shared && b && !n ? 1 : n;
         };
-        auto base = [](int round, int b) { return (round*13 + b*23) % (N_EXPERT - n_ids + 1); };
-        auto slot = [](int round, int i) { return (i*17 + round*7) % n_ids; };
+        auto base = [=](int round, int b) { return (round*13 + b*23) % (N_EXPERT - n_ids + 1); };
+        auto slot = [=](int round, int i) { return (i*17 + round*7) % n_ids; };
 
         const size_t host_bytes = 2*N_EXPERT*bytes;
         auto buf_host = ggml_backend_buft_alloc_buffer(host_buft, host_bytes);
@@ -154,7 +156,7 @@ int main() {
         ggml_tensor * lookup[2] = {};
         ggml_tensor * read[2] = {};
         auto publish = [&](int b, bool async) {
-            lookup[b] = ggml_moe_og_slots(gctx, input[b], map, ctrl, ring_dev, b, 100 + b, N_SLOTS, N_USED, 2000);
+            lookup[b] = ggml_moe_og_slots(gctx, input[b], map, ctrl, ring_dev, b, 100 + b, N_SLOTS, used, 2000);
             if (async) {
                 lookup[b]->op_params[5] = GGML_MOE_OG_EARLY;
             }
@@ -162,7 +164,7 @@ int main() {
             ggml_build_forward_expand(gf, lookup[b]);
         };
         auto consume = [&](int b) {
-            auto * slots = ggml_reshape_2d(gctx, lookup[b], N_USED, N_TOK);
+            auto * slots = ggml_reshape_2d(gctx, lookup[b], used, rows);
             if (lookup[b]->op_params[5] == GGML_MOE_OG_EARLY) {
                 slots->src[1] = input[b];
             }
@@ -198,7 +200,7 @@ int main() {
                 if (!s) { std::this_thread::yield(); continue; }
                 const int round = int((next - first)/2);
                 const int b = int((next - first)%2);
-                if (s != next || rec.row != b || rec.layer != 100 + b || rec.need != 1 || rec.n_ids != n_ids || rec.n_used != N_USED) {
+                if (s != next || rec.row != b || rec.layer != 100 + b || rec.need != 1 || rec.n_ids != n_ids || rec.n_used != used) {
                     bad = true;
                     return;
                 }

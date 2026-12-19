@@ -42941,7 +42941,7 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     for (int rows : { 1, 2, 4 }) {
         test_cases.emplace_back(new test_mtp_head_confidence(rows));
     }
-    for (int rows : { 2, 3, 4, 6 }) {
+    for (int rows = 1; rows <= 8; ++rows) {
         test_cases.emplace_back(new test_moe_og_routes(rows, false));
         test_cases.emplace_back(new test_moe_og_routes(rows, true));
     }

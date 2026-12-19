@@ -617,7 +617,7 @@ llama_model_nemochonk::graph::graph(const llm_graph_params & params) :
             }
         };
         if (shortcut && l.ffn_norm && moe_cache && moe_cache->og_early_demand() && !cparams.cb_eval &&
-                !moe_stream && n_tokens > 0 && n_tokens <= 8 && n_tokens*hparams.n_expert_used(il) <= GGML_MOE_OG_MAX_IDS &&
+                !moe_stream && n_tokens > 0 && n_tokens <= 8 && n_tokens*hparams.n_expert_used(il) <= moe_cache->og_id_limit() &&
                 cparams.ctx_type == LLAMA_CONTEXT_TYPE_DEFAULT) {
             // The shared expert reads cur after attention. The router and routed projections only need shortcut.
             moe_overlap = [&] {

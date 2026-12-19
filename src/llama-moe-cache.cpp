@@ -992,6 +992,7 @@ struct llama_moe_cache::impl {
     int32_t og_n_expert = 0;
     bool    og_early = false;
     bool    og_verify = false;
+    int32_t og_id_limit = GGML_MOE_OG_MAX_IDS;
     int32_t verify_width = 0;
     std::vector<llama_moe_verify_routes> verify_routes;
     int32_t og_pf_k = 0;
@@ -1252,6 +1253,9 @@ struct llama_moe_cache::impl {
         const char * early = getenv("LLAMA_NANO_EARLY_DEMAND");
         og_early = moe_prefetch != 0 && model.arch == LLM_ARCH_NEMOCHONK && early && strcmp(early, "1") == 0 &&
                 devices.size() == 1 && ram_tier == nullptr;
+        if (og_early || og_verify) {
+            og_id_limit = GGML_MOE_OG_RECORD_IDS;
+        }
         if (!og_early && moe_prefetch != 0 && !no_alloc && !tsplit && devices.size() == 1 && !kvtail_ok &&
                 n_zero == 0 && !round_on && !stage_on && fewrow_r == 0 && !trace_requested &&
                 ram_tier == nullptr &&
@@ -1737,7 +1741,7 @@ struct llama_moe_cache::impl {
                 }
                 max_tuple_dev[dev_id] = std::max(max_tuple_dev[dev_id], tuple_bytes);
             }
-            const size_t max_og_exp = std::min<size_t>((size_t) GGML_MOE_OG_MAX_IDS, (size_t) og_n_expert);
+            const size_t max_og_exp = std::min<size_t>((size_t) og_id_limit, (size_t) og_n_expert);
             for (int32_t id : active_ids) {
                 const size_t need_stage = max_tuple_dev[id] > 0
                     ? ((max_og_exp * (max_tuple_dev[id] + 256) + 4095) & ~(size_t) 4095)
@@ -1838,7 +1842,7 @@ struct llama_moe_cache::impl {
                 [this, id](int32_t * table) { og_snapshot(id, table); },
                 want_og, og_pf_k, og_pf_budget, /*pre_pinned=*/false));
             if (og_early && og_devs[id] && want_og == 1) {
-                LLAMA_LOG_INFO("%s: [ONEGRAPH] exact early demand enabled (up to %d routes per bank)\n", __func__, GGML_MOE_OG_MAX_IDS);
+                LLAMA_LOG_INFO("%s: [ONEGRAPH] exact early demand enabled (up to %d routes per bank)\n", __func__, og_id_limit);
             }
             if (og_devs[id] && og_devs[id]->prefetch_active()) {
                 og_pf_refresh(true);
@@ -1961,7 +1965,7 @@ struct llama_moe_cache::impl {
                  std::vector<std::pair<int32_t, int32_t>> & upd) {
         const int32_t il = rec.layer;
         if (is_suspended || il < 0 || il >= (int32_t) layers.size() || layers[il].ig < 0 || rec.n_used <= 0 ||
-                rec.n_ids <= 0 || rec.n_ids > GGML_MOE_OG_MAX_IDS || rec.n_ids % rec.n_used != 0) {
+                rec.n_ids <= 0 || rec.n_ids > og_id_limit || rec.n_ids % rec.n_used != 0) {
             return 0;
         }
         const int32_t ci = canon[il];
@@ -2090,12 +2094,13 @@ struct llama_moe_cache::impl {
 
     ggml_tensor * og_slots(ggml_context * ctx, ggml_tensor * ids, int32_t il, int64_t n_tokens, int64_t n_used) const {
         if (is_suspended || il < 0 || il >= (int32_t) layers.size() || layers[il].ig < 0 || n_tokens < 1 || n_tokens > 8 ||
-                n_tokens*n_used > GGML_MOE_OG_MAX_IDS || n_tokens*n_expert_used > GGML_MOE_OG_MAX_IDS || ggml_nelements(ids) != n_tokens*n_used) {
+                n_tokens*n_used > og_id_limit || n_tokens*n_expert_used > og_id_limit || ggml_nelements(ids) != n_tokens*n_used) {
             return nullptr;
         }
         const group & g = groups[layers[il].ig];
         llama_moe_og * dev_og = og_for_dev(g.id);
-        if (!dev_og || dev_og->active_mode() != 1) {
+        if (!dev_og || dev_og->active_mode() != 1 ||
+                (ggml_nelements(ids) > GGML_MOE_OG_MAX_IDS && g.ref.size()*ggml_nelements(ids) > GGML_MOE_OG_MAX_COPY)) {
             return nullptr;
         }
         return g.n_slots > 0 ? dev_og->slots(ctx, ids, canon[il], il, g.n_slots, (int32_t) n_used) : nullptr;
@@ -5200,6 +5205,10 @@ ggml_tensor * llama_moe_cache::og_slots(ggml_context * ctx, ggml_tensor * ids, i
 
 ggml_tensor * llama_moe_cache::og_prefetch(ggml_context * ctx, ggml_tensor * pred_ids, int32_t tgt_il) const {
     return pimpl->og_prefetch(ctx, pred_ids, tgt_il);
+}
+
+int32_t llama_moe_cache::og_id_limit() const {
+    return pimpl->og_id_limit;
 }
 
 bool llama_moe_cache::og_early_demand() const {

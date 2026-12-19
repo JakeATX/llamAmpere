@@ -66,7 +66,7 @@ static __device__ __forceinline__ unsigned long long og_now_ns() {
     return t;
 }
 
-// kernel 1: one block of GGML_MOE_OG_MAX_IDS threads
+// kernel 1: one block with at least one thread per route
 static __global__ void k_moe_og_publish(const int32_t * __restrict__ ids, int n_ids, int n_used, const int32_t * map_row,
         int row, int n_expert, int n_slots, unsigned long long * ctrl, ggml_moe_og_ring * ring, int layer,
         int32_t * __restrict__ out, unsigned long long timeout_ns) {
@@ -491,7 +491,7 @@ bool ggml_cuda_moe_og_supported(const ggml_tensor * op) {
     if (op_mode == 1 && ids->type == GGML_TYPE_F32) {
         return ids->ne[0] == map->ne[0] && ids->ne[0] <= 512 && ids->ne[1] >= 1 && ids->ne[1] <= 8 && ids->ne[2] == 1 && ids->ne[3] == 1;
     }
-    return ids->type == GGML_TYPE_I32 && ggml_nelements(ids) <= GGML_MOE_OG_MAX_IDS;
+    return ids->type == GGML_TYPE_I32 && ggml_nelements(ids) <= (op_mode == 1 ? GGML_MOE_OG_MAX_IDS : GGML_MOE_OG_RECORD_IDS);
 }
 
 static std::mutex og_pf_start_mutex;
@@ -684,7 +684,8 @@ void ggml_cuda_moe_og_slots(ggml_backend_cuda_context & ctx, ggml_tensor * dst) 
     const unsigned long long timeout_ns = (unsigned long long) (timeout_ms > 0 ? timeout_ms : 10000) * 1000000ULL;
 
     int32_t * map_base = (int32_t *) map->data;
-    k_moe_og_publish<<<1, GGML_MOE_OG_MAX_IDS, 0, ctx.stream()>>>((const int32_t *) ids->data, n_ids, n_used, map_row, row, n_expert,
+    const int threads = n_ids > GGML_MOE_OG_MAX_IDS ? GGML_MOE_OG_RECORD_IDS : GGML_MOE_OG_MAX_IDS;
+    k_moe_og_publish<<<1, threads, 0, ctx.stream()>>>((const int32_t *) ids->data, n_ids, n_used, map_row, row, n_expert,
         n_slots, (unsigned long long *) ctrl->data, ring, layer, (int32_t *) dst->data, timeout_ns);
     CUDA_CHECK(cudaGetLastError());
     if (op_mode == GGML_MOE_OG_EARLY) {

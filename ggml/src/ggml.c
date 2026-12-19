@@ -9,6 +9,7 @@
 #include "ggml-cpu.h"
 #include "ggml.h"
 #include "ggml-inkrel.h"
+#include "ggml-moe-onegraph.h"
 
 // FIXME: required here for quantization functions
 #include "ggml-quants.h"
@@ -6693,7 +6694,7 @@ struct ggml_tensor * ggml_moe_og_slots(
         int                   n_slots,
         int                   n_used,
         int                   timeout_ms) {
-    GGML_ASSERT(ids->type == GGML_TYPE_I32 && ggml_is_contiguous(ids) && ggml_nelements(ids) <= 64);
+    GGML_ASSERT(ids->type == GGML_TYPE_I32 && ggml_is_contiguous(ids) && ggml_nelements(ids) <= GGML_MOE_OG_RECORD_IDS);
     GGML_ASSERT(map->type == GGML_TYPE_I32 && ggml_is_contiguous(map) && row >= 0 && row < map->ne[1]);
     GGML_ASSERT(ggml_nbytes(ctrl) >= 64 && ring != NULL && n_slots > 0 && n_used > 0);
 

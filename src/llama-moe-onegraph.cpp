@@ -505,9 +505,9 @@ void llama_moe_og::run() {
                 std::lock_guard<std::mutex> lock(mu);
                 copies.clear();
                 raw_upd.clear();
-                int32_t pre_slots[GGML_MOE_OG_MAX_IDS] = {};
+                int32_t pre_slots[GGML_MOE_OG_RECORD_IDS] = {};
                 const bool have_row = rec.row >= 0 && rec.row < n_rows;
-                const int32_t n_id_save = std::max<int32_t>(0, std::min<int32_t>(rec.n_ids, GGML_MOE_OG_MAX_IDS));
+                const int32_t n_id_save = std::max<int32_t>(0, std::min<int32_t>(rec.n_ids, GGML_MOE_OG_RECORD_IDS));
                 for (int32_t i = 0; i < n_id_save; ++i) {
                     const int32_t e = rec.ids[i];
                     pre_slots[i] = (have_row && e >= 0 && e < n_expert) ? table[(size_t) rec.row * n_expert + e] : -1;

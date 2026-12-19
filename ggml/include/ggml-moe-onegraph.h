@@ -30,7 +30,8 @@ extern "C" {
 
 #define GGML_MOE_OG_EARLY   2    // slots mode with a delayed reshape that also keeps the route IDs live
 #define GGML_MOE_OG_RING    64   // records in the ring
-#define GGML_MOE_OG_MAX_IDS 64   // ids per record: 8 rows x 8 experts (decode and verify widths)
+#define GGML_MOE_OG_MAX_IDS 64   // regular lookup and prefetch limit
+#define GGML_MOE_OG_RECORD_IDS 80 // fork: Nano verify, 8 rows x 10 routes with two expert tensors
 #define GGML_MOE_OG_MAX_COPY 192 // copies per record: 64 experts x 3 expert tensors
 #define GGML_MOE_OG_MAX_UPD 256  // slot map changes per record: a fill and an eviction per expert
 
@@ -104,7 +105,7 @@ struct ggml_moe_og_rec {
     int32_t  need;      // 1 = the GPU found a miss and waits for done == seq
     int32_t  row;       // slot map row (canonical layer index)
     int32_t  n_slots;   // cached slots for this layer group
-    int32_t  ids[GGML_MOE_OG_MAX_IDS];
+    int32_t  ids[GGML_MOE_OG_RECORD_IDS];
     // response (host), valid once done == seq
     uint64_t done;
     int32_t  n_copy;
@@ -203,7 +204,7 @@ static inline uint64_t ggml_moe_og_poll(const volatile struct ggml_moe_og_ring *
         out->need    = rec->need;
         out->row     = rec->row;
         out->n_slots = rec->n_slots;
-        const int n = out->n_ids < 0 ? 0 : out->n_ids > GGML_MOE_OG_MAX_IDS ? GGML_MOE_OG_MAX_IDS : out->n_ids;
+        const int n = out->n_ids < 0 ? 0 : out->n_ids > GGML_MOE_OG_RECORD_IDS ? GGML_MOE_OG_RECORD_IDS : out->n_ids;
         for (int i = 0; i < n; ++i) {
             out->ids[i] = rec->ids[i];
         }

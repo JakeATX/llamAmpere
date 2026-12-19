@@ -5193,7 +5193,7 @@ llm_graph_moe_cache_slots llm_graph_context::build_moe_cache_slots(
     // moe-onegraph.cu handles negative/sentinel masked B2 bucket IDs directly (outputting -1 with 0 misses),
     // so ONEGRAPH runs directly on raw 1D bucket IDs without extra sentinel-clamping graph ops.
     if (cpu_map == nullptr && n_tokens >= 1 && n_tokens <= 8 &&
-            n_tokens * std::max(n_expert_used, selected_experts->ne[0]) <= GGML_MOE_OG_MAX_IDS) {
+            n_tokens * std::max(n_expert_used, selected_experts->ne[0]) <= moe_cache->og_id_limit()) {
         ggml_tensor * og_ids = ggml_reshape_1d(ctx0, ids_2d, ggml_nelements(ids_2d));
         if (ggml_tensor * og = moe_cache->og_slots(ctx0, og_ids, cache_il, selected_experts->ne[1], selected_experts->ne[0])) {
             ggml_backend_sched_set_tensor_backend(sched, og, moe_cache->backend(cache_il));
