@@ -1487,6 +1487,9 @@ private:
 
 using common_init_result_ptr = std::unique_ptr<common_init_result>;
 
+// NOTE (Nano auto default): with the default expert placement a failed LoRA / context / warmup step can return a live result whose model sits in
+// anonymous memory and whose context is null (the server rejects that and exits). Consumers that only need the model (metadata, tokenizer, tools
+// without a context) must pass model_only = true: it never takes the anonymous load.
 common_init_result_ptr common_init_from_params(common_params & params, bool model_only = false);
 
 // SJTAIL: Gemma 4 SJ-KVaRN tail default (q8_0, sink inherits); every path that turns common_params into a context calls it

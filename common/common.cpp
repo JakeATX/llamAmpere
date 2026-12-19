@@ -3447,9 +3447,22 @@ common_init_result::common_init_result(common_params & params, bool model_only, 
                     (ssd && ssd[0] && atof(ssd) > 0.0) || env_on("GGML_CUDA_NO_PINNED") || cparams.moe_cache_cpu_share > 0.0f;
             // an obviously undersized explicit budget would throw in the cache constructor after the 45 GiB were spent: decline (>= 64 slots, >= 1 GiB).
             // Resolved in the constructor's precedence order: slots, then device MiB, then the total bytes (a --moe-cache-slots run leaves a 1 MiB placeholder size).
-            auto env_f = [](const char * n) { const char * e = getenv(n); return (e && e[0]) ? atof(e) : -1.0; };
-            const double dev_mib = env_f("LLAMA_MOE_CACHE_DEV_MIB"), slots = env_f("LLAMA_MOE_CACHE_SLOTS");
-            const bool undersized = slots >= 0.0 ? slots < 64.0 : dev_mib >= 0.0 ? dev_mib < 1024.0 : (explicit_size && cparams.moe_cache_size < ((size_t) 1 << 30));
+            // the cache's own parsing (src/llama-moe-cache-policy.cpp from_env): slots = max(0, atoi), a valid positive count wins over the device MiB list;
+            // the list must parse completely (finite, >= 0, comma separated) or it is ignored and the byte size applies
+            const char * slots_env = getenv("LLAMA_MOE_CACHE_SLOTS");
+            const int    slots_n   = (slots_env && slots_env[0]) ? std::max(0, atoi(slots_env)) : 0;
+            double dev_min = -1.0;
+            if (const char * dm = getenv("LLAMA_MOE_CACHE_DEV_MIB"); dm && dm[0] && slots_n <= 0) {
+                bool ok = true; double mn = 1e300;
+                for (const char * q = dm; *q && ok; ) {
+                    char * e = nullptr; const double v = strtod(q, &e);
+                    if (e == q || !(v >= 0.0) || v > 1e300) { ok = false; break; }
+                    mn = std::min(mn, v); q = e;
+                    if (*q == ',') { ++q; if (!*q) { ok = false; } } else if (*q) { ok = false; }
+                }
+                if (ok) { dev_min = mn; }
+            }
+            const bool undersized = slots_n > 0 ? slots_n < 64 : dev_min >= 0.0 ? dev_min < 1024.0 : (explicit_size && cparams.moe_cache_size < ((size_t) 1 << 30));
             // a user-set reserve / provider override makes the auto size unpredictable (the reserve common itself writes for MTP / a drafter is fine)
             const bool unpredictable = !common_moe_cache_auto_reserve_is_default() || env_set("GGML_CUDA_MOE_CACHE_MODE");
             mparams.moe_cache_expected = !model_only && !nano_anon_off && (explicit_size || auto_cache) && !incompatible && !undersized && !unpredictable;
