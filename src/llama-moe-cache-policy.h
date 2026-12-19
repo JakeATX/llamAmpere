@@ -52,6 +52,9 @@ static inline bool llama_moe_cache_auto_allowed(size_t params_size, llama_moe_ca
     return params_size == 0 && mode != LLAMA_MOE_CACHE_MODE_OFF;
 }
 
+// fork (PFPRIOR): blank lines and comments have count zero.
+bool llama_moe_cache_parse_prior(const std::string & line, int32_t & il, int32_t & expert, double & count);
+
 // "0,4-20" -> mask[n_layer]; false and err on a bad list or a layer out of range
 bool llama_moe_cache_parse_layers(const char * text, int32_t n_layer, std::vector<uint8_t> & mask, std::string & err);
 // "a,b,c" MiB -> values; false on a bad list

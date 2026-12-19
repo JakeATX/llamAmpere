@@ -22,6 +22,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <fstream>
 #include <memory>
 #include <set>
 #include <mutex>
@@ -2421,7 +2422,7 @@ struct llama_moe_cache::impl {
             LLAMA_LOG_WARN("%s: [PFPRIOR] cache prior off with CPU miss computation or SSD skipping\n", __func__);
             return;
         }
-        FILE * f = fopen(path, "r");
+        std::ifstream f(path);
         if (!f) {
             LLAMA_LOG_WARN("%s: [PFPRIOR] cannot read the prior %s: off\n", __func__, path);
             return;
@@ -2465,32 +2466,27 @@ struct llama_moe_cache::impl {
                 }
             }
         }
-        // per group: (count, key) of the cached canonical rows
-        std::vector<std::vector<std::pair<double, int32_t>>> cand(groups.size());
+        std::vector<std::unordered_map<int32_t, double>> cand(groups.size());
         size_t n_lines = 0, n_used = 0, n_bad = 0, n_skip = 0;
-        char line[256];
-        while (fgets(line, sizeof(line), f)) {
-            if (line[0] == '#' || line[0] == '\n' || line[0] == 0) {
-                continue;
-            }
+        std::string line;
+        while (std::getline(f, line)) {
             n_lines++;
-            long long il = -1, e = -1;
-            double c = 0.0;
-            if (sscanf(line, "%lld %lld %lf", &il, &e, &c) != 3 || il < 0 || (size_t) il >= n_model_layers || e < 0 || e >= n_route ||
-                    !std::isfinite(c) || c < 0.0) {
+            int32_t il, e;
+            double c;
+            if (!llama_moe_cache_parse_prior(line, il, e, c) || (size_t) il >= n_model_layers || e >= n_route) {
                 n_bad++;
                 continue;
             }
             if (!(c > 0.0)) {
                 continue;
             }
-            int32_t cil = (int32_t) il;
-            int32_t loc = (int32_t) e;
+            int32_t cil = il;
+            int32_t loc = e;
             if (model.layers[il].has_moe_bucket_split()) {
                 const bool cold_ok = !bmap[1][il].empty() && bmap[1][il][e] >= 0.0f;
                 const bool hot_ok  = !bmap[0][il].empty() && bmap[0][il][e] >= 0.0f;
                 if (cold_ok) {
-                    cil = (int32_t) (il + (long long) n_model_layers);
+                    cil += (int32_t) n_model_layers;
                     loc = (int32_t) bmap[1][il][e];
                 } else if (hot_ok) {
                     loc = (int32_t) bmap[0][il][e];
@@ -2499,8 +2495,8 @@ struct llama_moe_cache::impl {
                     continue;
                 }
             }
-            if (cil < 0 || cil >= (int32_t) layers.size() || layers[cil].ig < 0 || canon[cil] != cil) {
-                n_skip++; // not cached (on the GPU, or a looped revisit)
+            if (cil < 0 || cil >= (int32_t) layers.size() || layers[cil].ig < 0) {
+                n_skip++;
                 continue;
             }
             group & g = groups[layers[cil].ig];
@@ -2508,11 +2504,15 @@ struct llama_moe_cache::impl {
                 n_skip++;
                 continue;
             }
-            cand[layers[cil].ig].push_back({ c, g.lru.make_key(cil, loc) });
+            // Resolve the visit's router id before accumulating counts on its shared physical key.
+            double & total = cand[layers[cil].ig][g.lru.make_key(canon[cil], loc)];
+            total += c;
+            if (!std::isfinite(total)) {
+                n_bad++;
+            }
             n_used++;
         }
-        fclose(f);
-        if (n_bad > 0 || n_used == 0) {
+        if (f.bad() || !f.eof() || n_bad > 0 || n_used == 0) {
             LLAMA_LOG_WARN("%s: [PFPRIOR] %s: %zu bad lines, %zu usable of %zu: prior off\n", __func__, path, n_bad, n_used, n_lines);
             return;
         }
@@ -2523,15 +2523,10 @@ struct llama_moe_cache::impl {
             if (g.n_slots <= 0 || v.empty()) {
                 continue;
             }
-            // one key may appear twice (duplicate lines): sum, then rank by count, ties by key
-            std::sort(v.begin(), v.end(), [](const auto & a, const auto & b) { return a.second < b.second; });
             std::vector<std::pair<double, int32_t>> u;
+            u.reserve(v.size());
             for (const auto & p : v) {
-                if (!u.empty() && u.back().second == p.second) {
-                    u.back().first += p.first;
-                } else {
-                    u.push_back(p);
-                }
+                u.emplace_back(p.second, p.first);
             }
             std::sort(u.begin(), u.end(), [](const auto & a, const auto & b) {
                 return a.first != b.first ? a.first > b.first : a.second < b.second;
