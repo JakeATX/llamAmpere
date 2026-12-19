@@ -1830,7 +1830,7 @@ struct test_case {
             }
 
             if ((t1->op == GGML_OP_FLASH_ATTN_EXT || t1->op == GGML_OP_CONCAT || t1->op == GGML_OP_MUL_MAT_ID || ud->tc->dump_hash() ||
-                    getenv("GGML_TEST_DUMP_HASH_ALL")) && // _ALL: every op (flag-on vs flag-off bit-identity runs, e.g. GGML_CUDA_UNARY_VEC)
+                    (getenv("GGML_TEST_DUMP_HASH_ALL") && atoi(getenv("GGML_TEST_DUMP_HASH_ALL")) != 0)) && // _ALL: every op (flag-on vs flag-off bit-identity runs, e.g. GGML_CUDA_UNARY_VEC)
                     getenv("GGML_TEST_DUMP_HASH")) { // CONCAT: multi-stream SJ-KVaRN cases
                 // raw backend1 output bytes (FNV-1a 64) for bit-identity checks between two builds
                 std::vector<uint8_t> raw(ggml_nbytes(t1));
