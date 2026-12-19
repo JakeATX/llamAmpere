@@ -293,6 +293,7 @@ struct simple_lru {
 
     void serve_verify(const ggml_moe_og_rec & rec,
                       ggml_moe_og_rec * out,
+                      ggml_moe_og_rec_ext * out_ext,
                       int32_t n_vstage,
                       const uint8_t * host_dev_base,
                       uint8_t * bank_dev_base,
@@ -393,15 +394,17 @@ struct simple_lru {
             out->upd[nu][1] = kv.second;
             nu++;
         }
-        out->has_out_slots = nc > 0 ? 1 : 0;
-        if (out->has_out_slots) {
-            for (int i = 0; i < rec.n_ids; ++i) {
-                const int e = rec.ids[i];
-                if (e < 0 || e >= n_expert) {
-                    out->out_slots[i] = -1;
-                } else {
-                    const auto it = staged_slot.find(e);
-                    out->out_slots[i] = (it != staged_slot.end()) ? it->second : map[rec.row * n_expert + e];
+        if (out_ext) {
+            out_ext->has_out_slots = nc > 0 ? 1 : 0;
+            if (out_ext->has_out_slots) {
+                for (int i = 0; i < rec.n_ids; ++i) {
+                    const int e = rec.ids[i];
+                    if (e < 0 || e >= n_expert) {
+                        out_ext->out_slots[i] = -1;
+                    } else {
+                        const auto it = staged_slot.find(e);
+                        out_ext->out_slots[i] = (it != staged_slot.end()) ? it->second : map[rec.row * n_expert + e];
+                    }
                 }
             }
         }
@@ -453,28 +456,43 @@ int main() {
     ggml_backend_reg_t reg = ggml_backend_dev_backend_reg(dev);
     auto host_alias = (void * (*)(ggml_backend_t, void *, size_t))
         ggml_backend_reg_get_proc_address(reg, "ggml_backend_cuda_moe_og_host_alias");
+    auto host_alias_v2 = (void * (*)(ggml_backend_t, void *, size_t, uint32_t, size_t, size_t, size_t, size_t))
+        ggml_backend_reg_get_proc_address(reg, "ggml_backend_cuda_moe_og_host_alias_v2");
+    auto v2_unbind = (void (*)(void *))
+        ggml_backend_reg_get_proc_address(reg, "ggml_backend_cuda_moe_og_v2_unbind");
     auto exact_sync = (void (*)(ggml_backend_t))
         ggml_backend_reg_get_proc_address(reg, "ggml_backend_cuda_moe_og_exact_sync");
+    CHECK(host_alias_v2 && v2_unbind);
     auto to_dev = [&](void * p, size_t sz) -> void * {
         if (!host_alias) { return p; }
         void * d = host_alias(main_b, p, sz);
         return d ? d : p;
     };
 
-    // Allocate pinned rings and exact stats for candidate & reference paths.
+    // Allocate pinned rings, exact sidecar ext, and exact stats for candidate & reference paths.
     ggml_backend_buffer_t buf_ring_ref = ggml_backend_buft_alloc_buffer(host_buft, sizeof(ggml_moe_og_ring));
     ggml_backend_buffer_t buf_ring_ex  = ggml_backend_buft_alloc_buffer(host_buft, sizeof(ggml_moe_og_ring));
+    ggml_backend_buffer_t buf_ext_ex   = ggml_backend_buft_alloc_buffer(host_buft, sizeof(ggml_moe_og_exact_ext));
     ggml_backend_buffer_t buf_stats    = ggml_backend_buft_alloc_buffer(host_buft, sizeof(ggml_moe_og_exact_stats));
-    CHECK(buf_ring_ref && buf_ring_ex && buf_stats);
+    CHECK(buf_ring_ref && buf_ring_ex && buf_ext_ex && buf_stats);
     auto * ring_ref   = (ggml_moe_og_ring *) ggml_backend_buffer_get_base(buf_ring_ref);
     auto * ring_ex    = (ggml_moe_og_ring *) ggml_backend_buffer_get_base(buf_ring_ex);
+    auto * ext_ex     = (ggml_moe_og_exact_ext *) ggml_backend_buffer_get_base(buf_ext_ex);
     auto * stats_host = (ggml_moe_og_exact_stats *) ggml_backend_buffer_get_base(buf_stats);
     auto * ring_ref_d = (ggml_moe_og_ring *) to_dev(ring_ref, sizeof(ggml_moe_og_ring));
-    auto * ring_ex_d  = (ggml_moe_og_ring *) to_dev(ring_ex, sizeof(ggml_moe_og_ring));
+    auto * ring_ex_d  = (ggml_moe_og_ring *) host_alias_v2(main_b, ring_ex, sizeof(ggml_moe_og_ring),
+            GGML_MOE_OG_PROTO_VERSION, sizeof(ggml_moe_og_rec), sizeof(ggml_moe_og_ring),
+            sizeof(ggml_moe_og_exact_ext), GGML_MOE_OG_CTRL_BYTES_EXACT);
+    CHECK(ring_ex_d != nullptr);
+    void * ext_dev    = to_dev(ext_ex, sizeof(ggml_moe_og_exact_ext));
     void * stats_dev  = to_dev(stats_host, sizeof(ggml_moe_og_exact_stats));
     memset(ring_ref,   0, sizeof(*ring_ref));
     memset(ring_ex,    0, sizeof(*ring_ex));
+    memset(ext_ex,     0, sizeof(*ext_ex));
     memset(stats_host, 0, sizeof(*stats_host));
+    ext_ex->proto_tag        = GGML_MOE_OG_PROTO_TAG_V2;
+    ring_ex->proto_tag       = GGML_MOE_OG_PROTO_TAG_V2;
+    ring_ex->exact_ext_ptr   = (uint64_t) (uintptr_t) ext_dev;
     ring_ex->exact_stats_ptr = (uint64_t) (uintptr_t) stats_dev;
 
     // Persistent device tensors: map_ref, ctrl_ref, map_ex, ctrl_ex, ids, plus small compute weights for overlap window.
@@ -483,7 +501,7 @@ int main() {
     ggml_tensor * map_ref  = ggml_new_tensor_2d(ctx_w, GGML_TYPE_I32, N_EXPERT, N_ROWS);
     ggml_tensor * ctrl_ref = ggml_new_tensor_1d(ctx_w, GGML_TYPE_I32, GGML_MOE_OG_CTRL_BYTES / 4);
     ggml_tensor * map_ex   = ggml_new_tensor_2d(ctx_w, GGML_TYPE_I32, N_EXPERT, N_ROWS);
-    ggml_tensor * ctrl_ex  = ggml_new_tensor_1d(ctx_w, GGML_TYPE_I32, GGML_MOE_OG_CTRL_BYTES / 4);
+    ggml_tensor * ctrl_ex  = ggml_new_tensor_1d(ctx_w, GGML_TYPE_I32, GGML_MOE_OG_CTRL_BYTES_EXACT / 4);
     ggml_tensor * ids_t    = ggml_new_tensor_1d(ctx_w, GGML_TYPE_I32, N_USED);
     // Dummy compute matrix [1024, 1024] x [1024, 1] to create a real concurrent compute window between BEGIN and WAIT
     ggml_tensor * comp_w     = ggml_new_tensor_2d(ctx_w, GGML_TYPE_F32, 1024, 1024);
@@ -1142,8 +1160,8 @@ int main() {
             ggml_backend_tensor_set(v_bank, hxf + (size_t) s * DIM, (size_t) s * EB, EB);
         }
         ggml_backend_tensor_set(map_ex, lru.map.data(), 0, ggml_nbytes(map_ex));
-        ring_ex->error        = 0;
-        ring_ex->vstage_slots = (uint64_t) V_STAGE;
+        ring_ex->error      = 0;
+        ext_ex->vstage_slots = (uint64_t) V_STAGE;
 
         simple_lru::verify_counts vc;
         std::atomic<bool> stop{false};
@@ -1152,14 +1170,16 @@ int main() {
         std::thread worker([&] {
             uint64_t next = ring_ex->last + 1;
             ggml_moe_og_rec rec;
+            ggml_moe_og_rec_ext rec_ext;
             while (!stop.load()) {
-                const uint64_t s = ggml_moe_og_poll(ring_ex, next, &rec);
+                const uint64_t s = ggml_moe_og_poll_ext(ring_ex, ext_ex, next, &rec, &rec_ext);
                 if (s == 0) { std::this_thread::yield(); continue; }
-                if ((rec.flags & GGML_MOE_OG_REC_VERIFY) == 0) {
+                if ((rec_ext.flags & GGML_MOE_OG_REC_VERIFY) == 0) {
                     bad_flags.store(true);
                 }
-                ggml_moe_og_rec * out = &ring_ex->rec[s % GGML_MOE_OG_RING];
-                lru.serve_verify(rec, out, V_STAGE, hx_dev, (uint8_t *) v_bank->data, EB, vc);
+                ggml_moe_og_rec     * out     = &ring_ex->rec[s % GGML_MOE_OG_RING];
+                ggml_moe_og_rec_ext * out_ext = &ext_ex->rec[s % GGML_MOE_OG_RING];
+                lru.serve_verify(rec, out, out_ext, V_STAGE, hx_dev, (uint8_t *) v_bank->data, EB, vc);
                 if (rec.need) { ggml_moe_og_answer(out, s); }
                 served.store(s, std::memory_order_release);
                 next = s + 1;
@@ -1276,7 +1296,7 @@ int main() {
         }
         CHECK(vc.lookups == 42 && vc.clock == 42);
         CHECK(vc.admit_row0 == 40 && vc.admit_reuse == 40 && vc.staged_spec == 90 && vc.stage_overflow == 0);
-        ring_ex->vstage_slots = 0;
+        ext_ex->vstage_slots = 0;
 
         ggml_gallocr_free(ga); ggml_free(gctx);
         ggml_backend_buffer_free(buf_b); ggml_free(ctx_b); ggml_backend_buffer_free(buf_host);
@@ -1284,8 +1304,10 @@ int main() {
                (unsigned long long) vc.admit_row0, (unsigned long long) vc.admit_reuse, (unsigned long long) vc.staged_spec);
     }
 
+    v2_unbind(ring_ex_d);
     ggml_backend_buffer_free(buf_w);
     ggml_backend_buffer_free(buf_stats);
+    ggml_backend_buffer_free(buf_ext_ex);
     ggml_backend_buffer_free(buf_ring_ex);
     ggml_backend_buffer_free(buf_ring_ref);
     ggml_free(ctx_w);

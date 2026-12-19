@@ -19,10 +19,12 @@
 #include "llama-moe-cache-lru.h"
 
 #include <cmath>
+#include <cstddef>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <limits>
+#include <memory>
 #include <vector>
 
 #define CHECK(c) do { if (!(c)) { fprintf(stderr, "FAIL %s:%d: %s\n", __FILE__, __LINE__, #c); return 1; } } while (0)
@@ -153,7 +155,7 @@ int main() {
         ggml_tensor * ids       = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, 10);
         ggml_tensor * vids      = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, 30);
         ggml_tensor * map       = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, 512, 4);
-        ggml_tensor * ctrl      = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, GGML_MOE_OG_CTRL_BYTES / 4);
+        ggml_tensor * ctrl      = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, GGML_MOE_OG_CTRL_BYTES_EXACT / 4);
         ggml_tensor * down_bank = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, 64, 1, 128);
         ggml_tensor * up_bank   = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, 64, 1, 128);
         void * fake_ring        = (void *) (uintptr_t) 0x12345678ULL;
@@ -507,7 +509,7 @@ int main() {
         CHECK(ctx);
         ggml_tensor * ids       = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, 10);
         ggml_tensor * map       = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, 512, 4);
-        ggml_tensor * ctrl      = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, GGML_MOE_OG_CTRL_BYTES / 4);
+        ggml_tensor * ctrl      = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, GGML_MOE_OG_CTRL_BYTES_EXACT / 4);
         ggml_tensor * down_bank = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, 64, 1, 128);
         ggml_tensor * up_bank   = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, 64, 1, 128);
         ggml_tensor * dummy     = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, 16);
@@ -948,6 +950,79 @@ int main() {
             }
         }
         printf("ok 10: Blocker #7 accepted-only verify replay, A-vs-B victim, commit(0) rollback, full acceptance & 20-round bank parity verified\n");
+    }
+
+    // 11. Blocker #8: bidirectional ONEGRAPH wire-layout & protocol compatibility check
+    {
+        // 11a. Exact legacy wire ABI invariants (byte-identical to base a7ae48a9d for modes 0..1)
+        CHECK(sizeof(ggml_moe_og_rec)          == 6960);
+        CHECK(offsetof(ggml_moe_og_rec, done)  == 288);
+        CHECK(sizeof(ggml_moe_og_ring)         == 445504);
+        CHECK(GGML_MOE_OG_CTRL_BYTES           == 64);
+        CHECK(GGML_MOE_OG_CTRL_BYTES_EXACT     == 128);
+        CHECK(sizeof(ggml_moe_og_rec_ext)      == 272);
+        CHECK(sizeof(ggml_moe_og_exact_ext)    == 17472);
+
+        // 11b. Sequence 1 and record 62 live strictly inside the 445,504 B base allocation (no OOB past ring)
+        auto ring = std::make_unique<ggml_moe_og_ring>();
+        auto ext  = std::make_unique<ggml_moe_og_exact_ext>();
+        memset(ring.get(), 0, sizeof(*ring));
+        memset(ext.get(),  0, sizeof(*ext));
+        const uintptr_t ring_base = (uintptr_t) ring.get();
+        const uintptr_t rec1_off  = (uintptr_t) &ring->rec[1]  - ring_base;
+        const uintptr_t rec62_off = (uintptr_t) &ring->rec[62] - ring_base;
+        CHECK(rec1_off  == 64ULL + 1ULL  * 6960ULL);
+        CHECK(rec62_off == 64ULL + 62ULL * 6960ULL);
+        CHECK(rec62_off + sizeof(ggml_moe_og_rec) <= 445504ULL);
+
+        // 11c. Legacy poll (old libllama / C-off with ext == nullptr) and v2 poll (ext != nullptr) on seq 1 and seq 62
+        ring->rec[1].layer   = 3;
+        ring->rec[1].n_ids   = 4;
+        ring->rec[1].n_used  = 4;
+        ring->rec[1].need    = 1;
+        ring->rec[1].row     = 1;
+        ring->rec[1].n_slots = 64;
+        ring->rec[1].ids[0]  = 11;
+        ring->rec[1].ids[1]  = 22;
+        ring->rec[1].ids[2]  = 33;
+        ring->rec[1].ids[3]  = 44;
+        ring->rec[1].seq     = 1;
+        ring->last           = 1;
+
+        ggml_moe_og_rec out_rec = {};
+        ggml_moe_og_rec_ext out_ext = {};
+        CHECK(ggml_moe_og_poll(ring.get(), 1, &out_rec) == 1);
+        CHECK(out_rec.layer == 3 && out_rec.n_ids == 4 && out_rec.ids[3] == 44);
+        CHECK(ggml_moe_og_poll_ext(ring.get(), nullptr, 1, &out_rec, &out_ext) == 1);
+        CHECK(out_ext.flags == 0 && out_ext.n_guaranteed == 0);
+
+        ext->proto_tag           = GGML_MOE_OG_PROTO_TAG_V2;
+        ext->vstage_slots        = 30;
+        ring->rec[62].layer      = 7;
+        ring->rec[62].n_ids      = 8;
+        ring->rec[62].n_used     = 4;
+        ring->rec[62].need       = 1;
+        ring->rec[62].row        = 2;
+        ring->rec[62].n_slots    = 64;
+        ring->rec[62].ids[7]     = 55;
+        ext->rec[62].flags        = GGML_MOE_OG_REC_VERIFY;
+        ext->rec[62].n_guaranteed = 2;
+        ring->rec[62].seq        = 62;
+        ring->last               = 62;
+        CHECK(ggml_moe_og_poll_ext(ring.get(), ext.get(), 62, &out_rec, &out_ext) == 62);
+        CHECK(out_rec.layer == 7 && out_rec.ids[7] == 55);
+        CHECK(out_ext.flags == GGML_MOE_OG_REC_VERIFY && out_ext.n_guaranteed == 2);
+
+        // 11d. Bidirectional compatibility validator matrix:
+        // Exact v2 match passes; ANY mismatch (old Turn-2 7232/462912, 64B exact ctrl, wrong version, missing ext) rejects!
+        CHECK( ggml_moe_og_proto_v2_compatible(GGML_MOE_OG_PROTO_VERSION, 6960, 445504, 17472, 64, 128) == 1);
+        CHECK( ggml_moe_og_proto_v2_compatible(1,                         6960, 445504, 17472, 64, 128) == 0); // old version
+        CHECK( ggml_moe_og_proto_v2_compatible(GGML_MOE_OG_PROTO_VERSION, 7232, 462912, 17472, 64, 128) == 0); // mismatched Turn-2 rec/ring
+        CHECK( ggml_moe_og_proto_v2_compatible(GGML_MOE_OG_PROTO_VERSION, 6960, 445504, 0,     64, 128) == 0); // missing ext
+        CHECK( ggml_moe_og_proto_v2_compatible(GGML_MOE_OG_PROTO_VERSION, 6960, 445504, 17472, 64,  64) == 0); // 64 B exact ctrl rejected
+        CHECK( ggml_moe_og_proto_v2_compatible(GGML_MOE_OG_PROTO_VERSION, 6960, 445504, 17472, 128, 128) == 0); // altered legacy ctrl rejected
+
+        printf("ok 11: Blocker #8 bidirectional ONEGRAPH wire layout (6960/288/445504/64) & v2 handshake verified\n");
     }
 
     printf("PASS test-moe-og-exact-policy\n");

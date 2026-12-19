@@ -155,10 +155,14 @@ static __global__ void k_moe_og_publish(const int32_t * __restrict__ ids, int n_
         rec->n_ids   = n_ids;
         rec->n_used  = n_used;
         rec->need    = miss ? 1 : 0;
-        rec->row          = row;
-        rec->n_slots      = n_slots;
-        rec->flags        = 0;
-        rec->n_guaranteed = 0;
+        rec->row     = row;
+        rec->n_slots = n_slots;
+        if (ring->exact_ext_ptr != 0ULL) {
+            ggml_moe_og_exact_ext * ext = (ggml_moe_og_exact_ext *) (uintptr_t) ring->exact_ext_ptr;
+            const unsigned long long rslot = seq % GGML_MOE_OG_RING;
+            ext->rec[rslot].flags        = 0;
+            ext->rec[rslot].n_guaranteed = 0;
+        }
     }
     __syncthreads();
     const unsigned long long seq = s_seq;
@@ -460,27 +464,42 @@ static __global__ void k_moe_og_apply(const int32_t * __restrict__ ids, int n_id
 }
 
 bool ggml_cuda_moe_og_supported(const ggml_tensor * op) {
-    const ggml_tensor * ids = op->src[0];
-    const ggml_tensor * map = op->src[1];
-    if (!ids || !map || !op->src[2] || map->type != GGML_TYPE_I32 || !ggml_is_contiguous(ids) || op->type != GGML_TYPE_I32) {
+    const ggml_tensor * ids  = op->src[0];
+    const ggml_tensor * map  = op->src[1];
+    const ggml_tensor * ctrl = op->src[2];
+    if (!ids || !map || !ctrl || map->type != GGML_TYPE_I32 || !ggml_is_contiguous(ids) || op->type != GGML_TYPE_I32) {
         return false;
     }
     const int op_mode = ((const int32_t *) op->op_params)[5];
-    if (op_mode == 1 && ids->type == GGML_TYPE_F32) {
-        return ids->ne[0] == map->ne[0] && ids->ne[0] <= 512 && ids->ne[1] >= 1 && ids->ne[1] <= 8 && ids->ne[2] == 1 && ids->ne[3] == 1;
+    if (op_mode == GGML_MOE_OG_MODE_SLOTS) {
+        return ggml_nbytes(ctrl) >= GGML_MOE_OG_CTRL_BYTES &&
+               ids->type == GGML_TYPE_I32 && ggml_nelements(ids) <= GGML_MOE_OG_MAX_IDS;
+    }
+    if (op_mode == GGML_MOE_OG_MODE_PF_SUBMIT) {
+        if (ggml_nbytes(ctrl) < GGML_MOE_OG_CTRL_BYTES) {
+            return false;
+        }
+        if (ids->type == GGML_TYPE_F32) {
+            return ids->ne[0] == map->ne[0] && ids->ne[0] <= 512 && ids->ne[1] >= 1 && ids->ne[1] <= 8 && ids->ne[2] == 1 && ids->ne[3] == 1;
+        }
+        return ids->type == GGML_TYPE_I32 && ggml_nelements(ids) <= GGML_MOE_OG_MAX_IDS;
     }
     if (op_mode == GGML_MOE_OG_MODE_EXACT_BEGIN || op_mode == GGML_MOE_OG_MODE_EXACT_WAIT ||
             op_mode == GGML_MOE_OG_MODE_EXACT_WAIT_UP || op_mode == GGML_MOE_OG_MODE_EXACT_WAIT_DOWN ||
             op_mode == GGML_MOE_OG_MODE_EXACT_VERIFY) {
-        return ids->type == GGML_TYPE_I32 && ggml_nelements(ids) >= 1 && ggml_nelements(ids) <= GGML_MOE_OG_MAX_IDS &&
+        return ggml_nbytes(ctrl) >= GGML_MOE_OG_CTRL_BYTES_EXACT &&
+               ids->type == GGML_TYPE_I32 && ggml_nelements(ids) >= 1 && ggml_nelements(ids) <= GGML_MOE_OG_MAX_IDS &&
                ggml_nelements(op) == ggml_nelements(ids);
     }
-    return ids->type == GGML_TYPE_I32 && ggml_nelements(ids) <= GGML_MOE_OG_MAX_IDS;
+    return false;
 }
 
 static std::mutex og_pf_start_mutex;
 static std::mutex og_pf_host_mutex;
 static std::map<uintptr_t, ggml_moe_og_pf_ring *> og_pf_hosts;
+
+static std::mutex og_v2_ring_mutex;
+static std::map<uintptr_t, ggml_moe_og_ring *> og_v2_rings; // ring_dev -> validated v2 host ring
 
 void ggml_backend_cuda_moe_og_pf_bind(void * ring_dev, void * pf_host) {
     if (ring_dev == nullptr) {
@@ -500,6 +519,54 @@ void ggml_backend_cuda_moe_og_proto_info(uint32_t * version, size_t * rec_size, 
     if (rec_size)   { *rec_size   = sizeof(ggml_moe_og_rec); }
     if (ring_size)  { *ring_size  = sizeof(ggml_moe_og_ring); }
     if (ctrl_bytes) { *ctrl_bytes = GGML_MOE_OG_CTRL_BYTES; }
+}
+
+void ggml_backend_cuda_moe_og_proto_info_v2(uint32_t * version, size_t * rec_size, size_t * ring_size,
+        size_t * ext_size, size_t * ctrl_bytes_legacy, size_t * ctrl_bytes_exact) {
+    if (version)           { *version           = GGML_MOE_OG_PROTO_VERSION; }
+    if (rec_size)          { *rec_size          = sizeof(ggml_moe_og_rec); }
+    if (ring_size)         { *ring_size         = sizeof(ggml_moe_og_ring); }
+    if (ext_size)          { *ext_size          = sizeof(ggml_moe_og_exact_ext); }
+    if (ctrl_bytes_legacy) { *ctrl_bytes_legacy = GGML_MOE_OG_CTRL_BYTES; }
+    if (ctrl_bytes_exact)  { *ctrl_bytes_exact  = GGML_MOE_OG_CTRL_BYTES_EXACT; }
+}
+
+static ggml_moe_og_ring * og_v2_ring_lookup(const ggml_moe_og_ring * ring_dev) {
+    if (ring_dev == nullptr) {
+        return nullptr;
+    }
+    std::lock_guard<std::mutex> lock(og_v2_ring_mutex);
+    const auto it = og_v2_rings.find((uintptr_t) ring_dev);
+    return it != og_v2_rings.end() ? it->second : nullptr;
+}
+
+void * ggml_backend_cuda_moe_og_host_alias_v2(ggml_backend_t backend, void * ptr, size_t size,
+        uint32_t proto_ver, size_t rec_size, size_t ring_size, size_t ext_size, size_t ctrl_bytes_exact) {
+    if (!ggml_moe_og_proto_v2_compatible(proto_ver, rec_size, ring_size, ext_size, GGML_MOE_OG_CTRL_BYTES, ctrl_bytes_exact) ||
+            size != sizeof(ggml_moe_og_ring)) {
+        GGML_LOG_WARN("%s: [ONEGRAPH] rejected incompatible v2 protocol handshake "
+                "(caller v%u rec=%zu ring=%zu ext=%zu ctrl=%zu size=%zu; backend v%u rec=%zu ring=%zu ext=%zu ctrl=%zu)\n",
+                __func__,
+                (unsigned) proto_ver, rec_size, ring_size, ext_size, ctrl_bytes_exact, size,
+                (unsigned) GGML_MOE_OG_PROTO_VERSION, sizeof(ggml_moe_og_rec), sizeof(ggml_moe_og_ring),
+                sizeof(ggml_moe_og_exact_ext), (size_t) GGML_MOE_OG_CTRL_BYTES_EXACT);
+        return nullptr;
+    }
+    void * dev_ptr = ggml_backend_cuda_moe_og_host_alias(backend, ptr, size);
+    if (dev_ptr == nullptr) {
+        return nullptr;
+    }
+    std::lock_guard<std::mutex> lock(og_v2_ring_mutex);
+    og_v2_rings[(uintptr_t) dev_ptr] = (ggml_moe_og_ring *) ptr;
+    return dev_ptr;
+}
+
+void ggml_backend_cuda_moe_og_v2_unbind(void * ring_dev) {
+    if (ring_dev == nullptr) {
+        return;
+    }
+    std::lock_guard<std::mutex> lock(og_v2_ring_mutex);
+    og_v2_rings.erase((uintptr_t) ring_dev);
 }
 
 static ggml_moe_og_pf_ring * og_pf_lookup(const ggml_moe_og_ring * ring_dev) {
@@ -657,23 +724,36 @@ void ggml_cuda_moe_og_slots(ggml_backend_cuda_context & ctx, ggml_tensor * dst) 
     const int n_expert = (int) map->ne[0];
     const int32_t * map_row = (const int32_t *) ((const char *) map->data + (size_t) row * map->nb[1]);
 
-    if (op_mode == GGML_MOE_OG_MODE_EXACT_BEGIN) {
-        ggml_cuda_moe_og_exact_begin(ctx, dst);
-        return;
-    }
-    if (op_mode == GGML_MOE_OG_MODE_EXACT_WAIT) {
-        ggml_cuda_moe_og_exact_wait(ctx, dst);
-        return;
-    }
-    if (op_mode == GGML_MOE_OG_MODE_EXACT_WAIT_UP) {
-        ggml_cuda_moe_og_exact_wait_up(ctx, dst);
-        return;
-    }
-    if (op_mode == GGML_MOE_OG_MODE_EXACT_WAIT_DOWN) {
-        ggml_cuda_moe_og_exact_wait_down(ctx, dst);
-        return;
-    }
-    if (op_mode == GGML_MOE_OG_MODE_EXACT_VERIFY) {
+    if (op_mode == GGML_MOE_OG_MODE_EXACT_BEGIN || op_mode == GGML_MOE_OG_MODE_EXACT_WAIT ||
+            op_mode == GGML_MOE_OG_MODE_EXACT_WAIT_UP || op_mode == GGML_MOE_OG_MODE_EXACT_WAIT_DOWN ||
+            op_mode == GGML_MOE_OG_MODE_EXACT_VERIFY) {
+        // Blocker #8: pre-launch bidirectional protocol gate — reject any ring not registered via host_alias_v2,
+        // any mismatched protocol tag, any undersized ctrl buffer, or missing exact_ext in verify mode.
+        const ggml_moe_og_ring * host_ring = og_v2_ring_lookup(ring);
+        if (host_ring == nullptr || ggml_nbytes(ctrl) < GGML_MOE_OG_CTRL_BYTES_EXACT ||
+                host_ring->proto_tag != GGML_MOE_OG_PROTO_TAG_V2 ||
+                (op_mode == GGML_MOE_OG_MODE_EXACT_VERIFY && host_ring->exact_ext_ptr == 0ULL)) {
+            GGML_ABORT("[ONEGRAPH] rejected incompatible exact-PF mode %d before launch (v2_ring=%d ctrl_bytes=%zu proto_tag=0x%llx ext=0x%llx)",
+                    op_mode, host_ring != nullptr ? 1 : 0, (size_t) ggml_nbytes(ctrl),
+                    host_ring != nullptr ? (unsigned long long) host_ring->proto_tag : 0ULL,
+                    host_ring != nullptr ? (unsigned long long) host_ring->exact_ext_ptr : 0ULL);
+        }
+        if (op_mode == GGML_MOE_OG_MODE_EXACT_BEGIN) {
+            ggml_cuda_moe_og_exact_begin(ctx, dst);
+            return;
+        }
+        if (op_mode == GGML_MOE_OG_MODE_EXACT_WAIT) {
+            ggml_cuda_moe_og_exact_wait(ctx, dst);
+            return;
+        }
+        if (op_mode == GGML_MOE_OG_MODE_EXACT_WAIT_UP) {
+            ggml_cuda_moe_og_exact_wait_up(ctx, dst);
+            return;
+        }
+        if (op_mode == GGML_MOE_OG_MODE_EXACT_WAIT_DOWN) {
+            ggml_cuda_moe_og_exact_wait_down(ctx, dst);
+            return;
+        }
         ggml_cuda_moe_og_exact_verify(ctx, dst);
         return;
     }

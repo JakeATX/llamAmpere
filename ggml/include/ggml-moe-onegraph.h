@@ -18,6 +18,7 @@
 //      before the next step.
 // No host synchronization of the compute stream is needed, so the decode graph keeps no split at the lookup.
 
+#include <stddef.h>
 #include <stdint.h>
 
 #if defined(_MSC_VER) && !defined(__clang__)
@@ -28,7 +29,8 @@
 extern "C" {
 #endif
 
-#define GGML_MOE_OG_PROTO_VERSION 2 // S5: bump whenever rec/ring/ctrl ABI changes; verified at ONEGRAPH init
+#define GGML_MOE_OG_PROTO_VERSION    2 // S5/B8: bump whenever rec/ring/ext/ctrl ABI changes; verified bidirectionally at init
+#define GGML_MOE_OG_PROTO_TAG_V2     0x4f47455856320002ULL // written into ring->proto_tag & ext->proto_tag when exact-PF v2 is active
 #define GGML_MOE_OG_RING    64   // records in the ring
 #define GGML_MOE_OG_MAX_IDS 64   // ids per record: 8 rows x 8 experts (decode and verify widths)
 #define GGML_MOE_OG_MAX_COPY 192 // copies per record: 64 experts x 3 expert tensors
@@ -43,7 +45,7 @@ extern "C" {
 #define GGML_MOE_OG_MODE_EXACT_WAIT_DOWN 5 // projection-pipelined (7.3): join ev_done before down MUL_MAT_ID
 #define GGML_MOE_OG_MODE_EXACT_VERIFY    6 // verify-aware MTP multi-row lookup + temporary staging (Section 9)
 
-// ggml_moe_og_rec.flags bits
+// ggml_moe_og_rec_ext.flags bits
 #define GGML_MOE_OG_REC_VERIFY 1 // verify-aware admission: host may return temporary staging slots in out_slots[]
 
 // op_params[8] flag bits for EXACT_BEGIN / EXACT_WAIT / EXACT_WAIT_UP / EXACT_WAIT_DOWN
@@ -136,7 +138,9 @@ struct ggml_moe_og_copy {
     uint64_t bytes;
 };
 
-// one doorbell record (written by the GPU, read by the host worker)
+// one doorbell record (written by the GPU, read by the host worker).
+// Blocker #8: layout MUST remain byte-identical to legacy ONEGRAPH wire ABI (sizeof == 6960, offsetof(done) == 288)
+// so old libllama + new backend and new libllama (C-off) + old backend interoperate safely without OOB accesses.
 struct ggml_moe_og_rec {
     uint64_t seq;       // published last; 0 = never written
     int32_t  layer;     // layer visit the record belongs to (the op's layer parameter)
@@ -146,36 +150,77 @@ struct ggml_moe_og_rec {
     int32_t  row;       // slot map row (canonical layer index)
     int32_t  n_slots;   // cached slots for this layer group
     int32_t  ids[GGML_MOE_OG_MAX_IDS];
-    int32_t  flags;        // GGML_MOE_OG_REC_* request flags (0 for legacy/N=1)
-    int32_t  n_guaranteed; // B5/S2: guaranteed committed prefix rows [0..n_guaranteed) for verify batches
     // response (host), valid once done == seq
     uint64_t done;
     int32_t  n_copy;
     int32_t  n_upd;
     struct ggml_moe_og_copy copy[GGML_MOE_OG_MAX_COPY];
     int32_t  upd[GGML_MOE_OG_MAX_UPD][2]; // {map index row*n_expert + expert, new slot}
-    int32_t  has_out_slots;               // 1 = GPU reads resolved slots directly from out_slots[] (allows vstage >= n_slots)
-    int32_t  pad_resp;
+};
+
+// Optional exact-PF / verify sidecar extension (allocated ONLY when exact-PF v2 is enabled via host_alias_v2).
+// Kept out-of-line from ggml_moe_og_rec so base record stride (6,960 B) and ring size (445,504 B) never change.
+struct ggml_moe_og_rec_ext {
+    int32_t  flags;         // GGML_MOE_OG_REC_* request flags (0 for N=1 / legacy)
+    int32_t  n_guaranteed;  // B5/S2: guaranteed committed prefix rows [0..n_guaranteed) for verify batches
+    int32_t  has_out_slots; // response (host): 1 = GPU reads resolved slots from out_slots[] (allows vstage >= n_slots)
+    int32_t  pad0;
     int32_t  out_slots[GGML_MOE_OG_MAX_IDS];
 };
 
+struct ggml_moe_og_exact_ext {
+    uint64_t proto_tag;    // GGML_MOE_OG_PROTO_TAG_V2
+    uint64_t vstage_slots; // temporary verify staging slots above n_slots (0 = verify off)
+    uint64_t pad[6];
+    struct ggml_moe_og_rec_ext rec[GGML_MOE_OG_RING];
+};
+
 struct ggml_moe_og_ring {
-    uint64_t error;     // first sequence number that timed out (GPU) or broke the protocol (host); 0 = none
-    uint64_t last;      // last sequence number the GPU published
+    uint64_t error;           // first sequence number that timed out (GPU) or broke the protocol (host); 0 = none
+    uint64_t last;            // last sequence number the GPU published
     uint64_t pf_ring_ptr;     // optional ggml_moe_og_pf_ring * for async layer-ahead prefetch (0 = off)
-    uint64_t exact_stats_ptr; // optional device alias of ggml_moe_og_exact_stats (0 = off)
-    uint64_t vstage_slots;    // temporary verify staging slots above n_slots (0 = off)
-    uint64_t pad[3];
+    uint64_t exact_stats_ptr; // optional device ptr to ggml_moe_og_exact_stats (0 in legacy / old libllama)
+    uint64_t exact_ext_ptr;   // optional device alias of ggml_moe_og_exact_ext (0 in legacy / old libllama)
+    uint64_t proto_tag;       // GGML_MOE_OG_PROTO_TAG_V2 when registered via host_alias_v2 (0 in legacy / old libllama)
+    uint64_t pad[2];
     struct ggml_moe_og_rec rec[GGML_MOE_OG_RING];
 };
 
-// ctrl tensor (device memory, at least GGML_MOE_OG_CTRL_BYTES), u64 words written by the GPU:
-//   [0] sequence counter, [1] current lookup seq, [2] state (0 all hits, 1 served miss, 2 error/timeout),
-//   [3] legacy PF seq, [4] legacy PF stamp / exact-PF t_up_done, [5] exact-PF t_begin, [6] exact-PF t_copy/t_cpdone,
-//   [7] exact-PF (n_misses_u | cta_done<<32), [8] exact-PF pre-clamp unresolved count,
-//   [9] exact-PF t_arrive_up, [10] exact-PF t_arrive_dn, [11] exact-PF copied_descs_layer, [12] exact-PF copied_bytes_layer,
-//   [13] exact-PF (up_covered_experts | dn_covered_experts<<32), [14] exact-PF exp_up_bytes, [15] exact-PF exp_dn_bytes
-#define GGML_MOE_OG_CTRL_BYTES 128
+// ctrl tensor (device memory):
+//   Legacy modes 0..1 require at least GGML_MOE_OG_CTRL_BYTES (64 B = 8 x u64):
+//     [0] sequence counter, [1] current lookup seq, [2] state (0 all hits, 1 served miss, 2 error/timeout),
+//     [3] legacy PF seq, [4] legacy PF stamp
+//   Exact-PF modes 2..6 require at least GGML_MOE_OG_CTRL_BYTES_EXACT (128 B = 16 x u64):
+//     [4] exact-PF t_up_done, [5] t_begin, [6] t_copy/t_cpdone, [7] (n_misses_u | cta_done<<32),
+//     [8] pre-clamp unresolved count, [9] t_arrive_up, [10] t_arrive_dn, [11] copied_descs_layer,
+//     [12] copied_bytes_layer, [13] (up_covered_experts | dn_covered_experts<<32), [14] exp_up_bytes, [15] exp_dn_bytes
+#define GGML_MOE_OG_CTRL_BYTES       64
+#define GGML_MOE_OG_CTRL_BYTES_EXACT 128
+
+#if defined(__cplusplus)
+static_assert(sizeof(struct ggml_moe_og_rec)       == 6960,   "ggml_moe_og_rec must preserve legacy 6960 B wire stride");
+static_assert(offsetof(struct ggml_moe_og_rec, done) == 288,  "ggml_moe_og_rec::done must stay at legacy offset 288 B");
+static_assert(sizeof(struct ggml_moe_og_ring)      == 445504, "ggml_moe_og_ring must preserve legacy 445504 B wire size");
+static_assert(sizeof(struct ggml_moe_og_rec_ext)   == 272,    "ggml_moe_og_rec_ext ABI size check");
+static_assert(sizeof(struct ggml_moe_og_exact_ext) == 17472,  "ggml_moe_og_exact_ext ABI size check");
+static_assert(GGML_MOE_OG_CTRL_BYTES               == 64,     "legacy ctrl size must remain 64 B");
+static_assert(GGML_MOE_OG_CTRL_BYTES_EXACT         == 128,    "exact-PF ctrl size must be 128 B");
+#endif
+
+static inline int ggml_moe_og_proto_v2_compatible(
+        uint32_t version,
+        size_t   rec_size,
+        size_t   ring_size,
+        size_t   ext_size,
+        size_t   ctrl_bytes_legacy,
+        size_t   ctrl_bytes_exact) {
+    return version           == GGML_MOE_OG_PROTO_VERSION &&
+           rec_size          == sizeof(struct ggml_moe_og_rec) &&
+           ring_size         == sizeof(struct ggml_moe_og_ring) &&
+           ext_size          == sizeof(struct ggml_moe_og_exact_ext) &&
+           ctrl_bytes_legacy == GGML_MOE_OG_CTRL_BYTES &&
+           ctrl_bytes_exact  == GGML_MOE_OG_CTRL_BYTES_EXACT;
+}
 
 // Host-side atomics on the ring words: release store, acquire load, acquire fence, and set-if-zero (seq_cst).
 #if defined(_MSC_VER) && !defined(__clang__)
@@ -253,9 +298,55 @@ static inline uint64_t ggml_moe_og_poll(const volatile struct ggml_moe_og_ring *
         out->n_used  = rec->n_used;
         out->need    = rec->need;
         out->row     = rec->row;
-        out->n_slots      = rec->n_slots;
-        out->flags        = rec->flags;
-        out->n_guaranteed = rec->n_guaranteed;
+        out->n_slots = rec->n_slots;
+        const int n = out->n_ids < 0 ? 0 : out->n_ids > GGML_MOE_OG_MAX_IDS ? GGML_MOE_OG_MAX_IDS : out->n_ids;
+        for (int i = 0; i < n; ++i) {
+            out->ids[i] = rec->ids[i];
+        }
+        ggml_moe_og_fence_acq();
+        if (ggml_moe_og_load_acq(&rec->seq) == s) {
+            out->seq = s;
+            return s;
+        }
+    }
+    return 0;
+}
+
+// Host side: seqlock poll reading base record plus optional exact-PF extension sidecar (if ext != NULL).
+static inline uint64_t ggml_moe_og_poll_ext(
+        const volatile struct ggml_moe_og_ring      * ring,
+        const volatile struct ggml_moe_og_exact_ext * ext,
+        uint64_t                                      next,
+        struct ggml_moe_og_rec                      * out,
+        struct ggml_moe_og_rec_ext                  * out_ext) {
+    const volatile struct ggml_moe_og_rec * rec = &ring->rec[next % GGML_MOE_OG_RING];
+    for (int tries = 0; tries < 4; ++tries) {
+        const uint64_t s = ggml_moe_og_load_acq(&rec->seq);
+        if (s < next) {
+            const uint64_t last = ggml_moe_og_load_acq(&ring->last);
+            if (last >= next + GGML_MOE_OG_RING) {
+                next = last;
+                rec  = &ring->rec[next % GGML_MOE_OG_RING];
+                continue;
+            }
+            return 0;
+        }
+        out->layer   = rec->layer;
+        out->n_ids   = rec->n_ids;
+        out->n_used  = rec->n_used;
+        out->need    = rec->need;
+        out->row     = rec->row;
+        out->n_slots = rec->n_slots;
+        if (out_ext != NULL) {
+            if (ext != NULL) {
+                const volatile struct ggml_moe_og_rec_ext * er = &ext->rec[s % GGML_MOE_OG_RING];
+                out_ext->flags        = er->flags;
+                out_ext->n_guaranteed = er->n_guaranteed;
+            } else {
+                out_ext->flags        = 0;
+                out_ext->n_guaranteed = 0;
+            }
+        }
         const int n = out->n_ids < 0 ? 0 : out->n_ids > GGML_MOE_OG_MAX_IDS ? GGML_MOE_OG_MAX_IDS : out->n_ids;
         for (int i = 0; i < n; ++i) {
             out->ids[i] = rec->ids[i];

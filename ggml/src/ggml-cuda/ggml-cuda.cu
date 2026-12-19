@@ -28467,6 +28467,12 @@ static void * ggml_backend_cuda_reg_get_proc_address(ggml_backend_reg_t reg, con
     if (strcmp(name, "ggml_backend_cuda_moe_og_host_alias") == 0) {
         return (void *) ggml_backend_cuda_moe_og_host_alias;
     }
+    if (strcmp(name, "ggml_backend_cuda_moe_og_host_alias_v2") == 0) {
+        return (void *) ggml_backend_cuda_moe_og_host_alias_v2;
+    }
+    if (strcmp(name, "ggml_backend_cuda_moe_og_v2_unbind") == 0) {
+        return (void *) ggml_backend_cuda_moe_og_v2_unbind;
+    }
     if (strcmp(name, "ggml_backend_cuda_moe_og_pf_bind") == 0) {
         return (void *) ggml_backend_cuda_moe_og_pf_bind;
     }
@@ -28475,6 +28481,9 @@ static void * ggml_backend_cuda_reg_get_proc_address(ggml_backend_reg_t reg, con
     }
     if (strcmp(name, "ggml_backend_cuda_moe_og_proto_info") == 0) {
         return (void *) ggml_backend_cuda_moe_og_proto_info;
+    }
+    if (strcmp(name, "ggml_backend_cuda_moe_og_proto_info_v2") == 0) {
+        return (void *) ggml_backend_cuda_moe_og_proto_info_v2;
     }
     if (strcmp(name, "ggml_backend_unregister_host_buffer") == 0) {
         return (void *)ggml_backend_cuda_unregister_host_buffer;

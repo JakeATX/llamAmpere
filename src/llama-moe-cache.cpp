@@ -1465,11 +1465,12 @@ struct llama_moe_cache::impl {
                         __func__, og_pf_k, og_pf_budget, GGML_MOE_OG_PF_SETS, n_pf);
             } else if (og_devs[id] && og_devs[id]->exact_pf_active() && n_vstage > 0 && og_pf_k == 0 && n_pf >= n_vstage) {
                 og_devs[id]->set_verify_serve(n_vstage,
-                    [this, id](const ggml_moe_og_rec & rec, std::vector<ggml_moe_og_copy> & copies,
+                    [this, id](const ggml_moe_og_rec & rec, int32_t n_guaranteed,
+                               std::vector<ggml_moe_og_copy> & copies,
                                std::vector<std::pair<int32_t, int32_t>> & upd,
                                int32_t * out_slots, int32_t & has_out_slots,
                                llama_moe_og_verify_stats * vstats) {
-                        return og_serve_verify(id, rec, copies, upd, out_slots, has_out_slots, vstats);
+                        return og_serve_verify(id, rec, n_guaranteed, copies, upd, out_slots, has_out_slots, vstats);
                     });
                 LLAMA_LOG_WARN("%s: [NANO-EXACT-PF-VERIFY] on: verify-aware MTP admission active (%d temporary staging slots/group, kill switch LLAMA_NANO_EXACT_PF_VERIFY=0)\n",
                         __func__, n_vstage);
@@ -1745,7 +1746,8 @@ struct llama_moe_cache::impl {
     // fork (NANO-EXACT-PF Section 9): verify-aware MTP multi-row serve callback (2..6 rows on Nano).
     // Preserves raw rec.ids[0..rec.n_ids-1] row structure, stages single-row speculative-only misses in
     // [g.n_slots, g.n_slots + n_vstage) without mutating slot_map, and emits resolved out_slots[].
-    int og_serve_verify(int32_t dev_id, const ggml_moe_og_rec & rec, std::vector<ggml_moe_og_copy> & copies,
+    int og_serve_verify(int32_t dev_id, const ggml_moe_og_rec & rec, int32_t n_guaranteed,
+                        std::vector<ggml_moe_og_copy> & copies,
                         std::vector<std::pair<int32_t, int32_t>> & upd,
                         int32_t * out_slots, int32_t & has_out_slots,
                         llama_moe_og_verify_stats * vstats) {
@@ -1764,7 +1766,7 @@ struct llama_moe_cache::impl {
         device & dev = devices[dev_id];
         size_t n_hit = 0;
         const int32_t n_rows = rec.n_ids / rec.n_used;
-        const int32_t n_guar = rec.n_guaranteed > 0 ? std::min(rec.n_guaranteed, n_rows) : 1;
+        const int32_t n_guar = n_guaranteed > 0 ? std::min(n_guaranteed, n_rows) : 1;
         // Blocker #7: snapshot permanent policy state once per group before the first verify layer of the round.
         const bool had_snap = g.verify_pre_snap.valid;
         if (!had_snap) {

@@ -35,7 +35,8 @@ struct llama_moe_og {
                                               std::vector<std::pair<int32_t, int32_t>> & upd)>;
     // verify_serve_fn (Section 9): verify-aware MTP multi-row planner under mu; may populate out_slots[] with
     // temporary staging slots [n_slots, n_slots + vstage_slots) without mutating slot maps.
-    using verify_serve_fn = std::function<int(const ggml_moe_og_rec & rec, std::vector<ggml_moe_og_copy> & copies,
+    using verify_serve_fn = std::function<int(const ggml_moe_og_rec & rec, int32_t n_guaranteed,
+                                              std::vector<ggml_moe_og_copy> & copies,
                                               std::vector<std::pair<int32_t, int32_t>> & upd,
                                               int32_t * out_slots, int32_t & has_out_slots,
                                               llama_moe_og_verify_stats * vstats)>;
@@ -121,6 +122,7 @@ private:
     ggml_backend_t main_backend = nullptr;
     void (*unpin)(void *) = nullptr;
     void (*pf_bind)(void *, void *) = nullptr;
+    void (*v2_unbind)(void *) = nullptr;
     void (*exact_sync)(ggml_backend_t) = nullptr;
     std::vector<void *> pinned; // release tokens; each token releases exactly one registration
     std::vector<og_alias> aliases; // sorted, immutable after create: the host worker maps copy sources
@@ -129,6 +131,7 @@ private:
     ggml_backend_buffer_t buf_ring        = nullptr;
     ggml_backend_buffer_t buf_pf_ring     = nullptr;
     ggml_backend_buffer_t buf_exact_stats = nullptr;
+    ggml_backend_buffer_t buf_exact_ext   = nullptr;
     ggml_tensor * map      = nullptr; // I32 [n_expert, n_rows]
     ggml_tensor * ctrl     = nullptr; // ggml-moe-onegraph.h ctrl words
     ggml_tensor * pf_tags  = nullptr; // I64 [GGML_MOE_OG_PF_SETS * GGML_MOE_OG_PF_MAX_K]
@@ -137,6 +140,7 @@ private:
     ggml_moe_og_ring        * ring_dev    = nullptr; // device address of the ring (may differ from ring on WDDM)
     ggml_moe_og_pf_ring     * pf_ring     = nullptr;
     ggml_moe_og_exact_stats * exact_stats = nullptr;
+    ggml_moe_og_exact_ext   * exact_ext   = nullptr;
     bool exact_pf_on = false;
     int32_t vstage_slots = 0;
     int32_t n_expert = 0, n_rows = 0, mode_val = 0;

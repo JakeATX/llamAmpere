@@ -69,6 +69,10 @@ llama_moe_og * llama_moe_og::create(ggml_backend_t main, ggml_backend_buffer_typ
     og->unpin = (void (*)(void *)) ggml_backend_reg_get_proc_address(reg, "ggml_backend_cuda_moe_og_unpin_token");
     auto host_alias = (void * (*)(ggml_backend_t, void *, size_t)) ggml_backend_reg_get_proc_address(reg,
             "ggml_backend_cuda_moe_og_host_alias");
+    auto host_alias_v2 = (void * (*)(ggml_backend_t, void *, size_t, uint32_t, size_t, size_t, size_t, size_t))
+            ggml_backend_reg_get_proc_address(reg, "ggml_backend_cuda_moe_og_host_alias_v2");
+    og->v2_unbind = (void (*)(void *)) ggml_backend_reg_get_proc_address(reg,
+            "ggml_backend_cuda_moe_og_v2_unbind");
     og->pf_bind = (void (*)(void *, void *)) ggml_backend_reg_get_proc_address(reg,
             "ggml_backend_cuda_moe_og_pf_bind");
     og->exact_sync = (void (*)(ggml_backend_t)) ggml_backend_reg_get_proc_address(reg,
@@ -120,24 +124,50 @@ llama_moe_og * llama_moe_og::create(ggml_backend_t main, ggml_backend_buffer_typ
         return og.release();
     }
 
-    // S5: verify libllama and CUDA backend share the exact same ONEGRAPH protocol version and struct layout.
+    // S5/Blocker #8: bidirectional protocol compatibility check.
+    //   - Legacy mode (C-off) preserves exact base wire ABI (rec=6960, done@288, ring=445504, ctrl=64) so old/new
+    //     libraries interoperate safely on modes 0..1 while still rejecting any mismatched proto_info if exported.
+    //   - Exact-PF v2 (C-on) REQUIRES proto_info_v2 + host_alias_v2 + v2_unbind and exact ABI agreement on both sides.
     {
-        auto proto_info = (void (*)(uint32_t *, size_t *, size_t *, size_t *))
+        auto proto_info_v2 = (void (*)(uint32_t *, size_t *, size_t *, size_t *, size_t *, size_t *))
+            ggml_backend_reg_get_proc_address(reg, "ggml_backend_cuda_moe_og_proto_info_v2");
+        auto proto_info_v1 = (void (*)(uint32_t *, size_t *, size_t *, size_t *))
             ggml_backend_reg_get_proc_address(reg, "ggml_backend_cuda_moe_og_proto_info");
-        if (!proto_info) {
-            LLAMA_LOG_WARN("%s: [ONEGRAPH] off: backend is missing ONEGRAPH protocol version handshake (mixed old/new binaries; expected proto v%u)\n",
+        if (proto_info_v2) {
+            uint32_t be_ver = 0;
+            size_t be_rec = 0, be_ring = 0, be_ext = 0, be_ctrl_leg = 0, be_ctrl_ex = 0;
+            proto_info_v2(&be_ver, &be_rec, &be_ring, &be_ext, &be_ctrl_leg, &be_ctrl_ex);
+            const bool base_ok = (be_rec == sizeof(ggml_moe_og_rec) &&
+                                  be_ring == sizeof(ggml_moe_og_ring) &&
+                                  be_ctrl_leg == GGML_MOE_OG_CTRL_BYTES);
+            const bool v2_ok   = ggml_moe_og_proto_v2_compatible(be_ver, be_rec, be_ring, be_ext, be_ctrl_leg, be_ctrl_ex) != 0;
+            if (!base_ok || (enable_exact_pf && !v2_ok)) {
+                LLAMA_LOG_WARN("%s: [ONEGRAPH] off: protocol mismatch between libllama (v%u, rec=%zu, ring=%zu, ext=%zu, ctrl=%zu/%zu) "
+                        "and CUDA backend (v%u, rec=%zu, ring=%zu, ext=%zu, ctrl=%zu/%zu)\n",
+                        __func__,
+                        (unsigned) GGML_MOE_OG_PROTO_VERSION, sizeof(ggml_moe_og_rec), sizeof(ggml_moe_og_ring),
+                        sizeof(ggml_moe_og_exact_ext), (size_t) GGML_MOE_OG_CTRL_BYTES, (size_t) GGML_MOE_OG_CTRL_BYTES_EXACT,
+                        (unsigned) be_ver, be_rec, be_ring, be_ext, be_ctrl_leg, be_ctrl_ex);
+                return nullptr;
+            }
+        } else if (enable_exact_pf) {
+            LLAMA_LOG_WARN("%s: [ONEGRAPH] off: backend is missing ONEGRAPH v2 protocol handshake (mixed old/new binaries; expected proto v%u)\n",
                     __func__, (unsigned) GGML_MOE_OG_PROTO_VERSION);
             return nullptr;
+        } else if (proto_info_v1) {
+            uint32_t be_ver = 0;
+            size_t be_rec = 0, be_ring = 0, be_ctrl = 0;
+            proto_info_v1(&be_ver, &be_rec, &be_ring, &be_ctrl);
+            if (be_rec != sizeof(ggml_moe_og_rec) || be_ring != sizeof(ggml_moe_og_ring) || be_ctrl != GGML_MOE_OG_CTRL_BYTES) {
+                LLAMA_LOG_WARN("%s: [ONEGRAPH] off: legacy protocol layout mismatch between libllama (rec=%zu, ring=%zu, ctrl=%zu) "
+                        "and CUDA backend (v%u, rec=%zu, ring=%zu, ctrl=%zu)\n",
+                        __func__, sizeof(ggml_moe_og_rec), sizeof(ggml_moe_og_ring), (size_t) GGML_MOE_OG_CTRL_BYTES,
+                        (unsigned) be_ver, be_rec, be_ring, be_ctrl);
+                return nullptr;
+            }
         }
-        uint32_t be_ver = 0;
-        size_t be_rec = 0, be_ring = 0, be_ctrl = 0;
-        proto_info(&be_ver, &be_rec, &be_ring, &be_ctrl);
-        if (be_ver != GGML_MOE_OG_PROTO_VERSION || be_rec != sizeof(ggml_moe_og_rec) ||
-                be_ring != sizeof(ggml_moe_og_ring) || be_ctrl != GGML_MOE_OG_CTRL_BYTES) {
-            LLAMA_LOG_WARN("%s: [ONEGRAPH] off: protocol mismatch between libllama (v%u, rec=%zu, ring=%zu, ctrl=%zu) and CUDA backend (v%u, rec=%zu, ring=%zu, ctrl=%zu)\n",
-                    __func__,
-                    (unsigned) GGML_MOE_OG_PROTO_VERSION, sizeof(ggml_moe_og_rec), sizeof(ggml_moe_og_ring), (size_t) GGML_MOE_OG_CTRL_BYTES,
-                    (unsigned) be_ver, be_rec, be_ring, be_ctrl);
+        if (enable_exact_pf && (!host_alias_v2 || !og->v2_unbind)) {
+            LLAMA_LOG_WARN("%s: [ONEGRAPH] off: backend is missing versioned v2 ring registration entry point\n", __func__);
             return nullptr;
         }
     }
@@ -158,9 +188,16 @@ llama_moe_og * llama_moe_og::create(ggml_backend_t main, ggml_backend_buffer_typ
     og->ring = (ggml_moe_og_ring *) ggml_backend_buffer_get_base(og->buf_ring);
     memset(og->ring, 0, sizeof(ggml_moe_og_ring));
     {
-        void * ring_dev = host_alias(main, og->ring, sizeof(ggml_moe_og_ring));
+        void * ring_dev = nullptr;
+        if (enable_exact_pf && mode_val == 1) {
+            ring_dev = host_alias_v2(main, og->ring, sizeof(ggml_moe_og_ring),
+                    GGML_MOE_OG_PROTO_VERSION, sizeof(ggml_moe_og_rec), sizeof(ggml_moe_og_ring),
+                    sizeof(ggml_moe_og_exact_ext), GGML_MOE_OG_CTRL_BYTES_EXACT);
+        } else {
+            ring_dev = host_alias(main, og->ring, sizeof(ggml_moe_og_ring));
+        }
         if (ring_dev == nullptr) {
-            LLAMA_LOG_WARN("%s: [ONEGRAPH] off: the ring has no device address\n", __func__);
+            LLAMA_LOG_WARN("%s: [ONEGRAPH] off: the ring has no device address (or failed v2 protocol registration)\n", __func__);
             return nullptr;
         }
         og->ring_dev = (ggml_moe_og_ring *) ring_dev;
@@ -169,28 +206,49 @@ llama_moe_og * llama_moe_og::create(ggml_backend_t main, ggml_backend_buffer_typ
     }
 
     if (enable_exact_pf && mode_val == 1) {
+        og->buf_exact_ext   = ggml_backend_buft_alloc_buffer(host_buft, sizeof(ggml_moe_og_exact_ext));
         og->buf_exact_stats = ggml_backend_buft_alloc_buffer(host_buft, sizeof(ggml_moe_og_exact_stats));
-        if (og->buf_exact_stats && ggml_backend_buffer_get_type(og->buf_exact_stats) == host_buft) {
+        if (og->buf_exact_ext && ggml_backend_buffer_get_type(og->buf_exact_ext) == host_buft &&
+                og->buf_exact_stats && ggml_backend_buffer_get_type(og->buf_exact_stats) == host_buft) {
+            auto * ext_host   = (ggml_moe_og_exact_ext *)   ggml_backend_buffer_get_base(og->buf_exact_ext);
             auto * stats_host = (ggml_moe_og_exact_stats *) ggml_backend_buffer_get_base(og->buf_exact_stats);
+            void * ext_dev    = host_alias(main, ext_host,   sizeof(ggml_moe_og_exact_ext));
             void * stats_dev  = host_alias(main, stats_host, sizeof(ggml_moe_og_exact_stats));
-            if (stats_dev != nullptr) {
+            if (ext_dev != nullptr && stats_dev != nullptr) {
+                memset(ext_host,   0, sizeof(ggml_moe_og_exact_ext));
                 memset(stats_host, 0, sizeof(ggml_moe_og_exact_stats));
-                og->exact_stats = stats_host;
+                ext_host->proto_tag       = GGML_MOE_OG_PROTO_TAG_V2;
+                og->exact_ext             = ext_host;
+                og->exact_stats           = stats_host;
+                og->ring->proto_tag       = GGML_MOE_OG_PROTO_TAG_V2;
+                og->ring->exact_ext_ptr   = (uint64_t) (uintptr_t) ext_dev;
                 og->ring->exact_stats_ptr = (uint64_t) (uintptr_t) stats_dev;
                 og->exact_pf_on = true;
                 LLAMA_LOG_WARN("%s: [NANO-EXACT-PF] on: exact router-first overlapped miss copy (N=1, unified demand+prefetch, proj_pipe=%d, copy_blocks=%d, zero tail slots)\n",
                         __func__, llama_moe_og_exact_proj_enabled() ? 1 : 0, llama_moe_og_exact_blocks());
             } else {
+                ggml_backend_buffer_free(og->buf_exact_ext);
+                og->buf_exact_ext = nullptr;
                 ggml_backend_buffer_free(og->buf_exact_stats);
                 og->buf_exact_stats = nullptr;
-                LLAMA_LOG_WARN("%s: [NANO-EXACT-PF] off: stats buffer has no device address\n", __func__);
+                if (og->v2_unbind && og->ring_dev) {
+                    og->v2_unbind(og->ring_dev);
+                }
+                LLAMA_LOG_WARN("%s: [NANO-EXACT-PF] off: exact sidecar/stats buffer has no device address\n", __func__);
             }
         } else {
+            if (og->buf_exact_ext) {
+                ggml_backend_buffer_free(og->buf_exact_ext);
+                og->buf_exact_ext = nullptr;
+            }
             if (og->buf_exact_stats) {
                 ggml_backend_buffer_free(og->buf_exact_stats);
                 og->buf_exact_stats = nullptr;
             }
-            LLAMA_LOG_WARN("%s: [NANO-EXACT-PF] off: no pinned host memory for stats\n", __func__);
+            if (og->v2_unbind && og->ring_dev) {
+                og->v2_unbind(og->ring_dev);
+            }
+            LLAMA_LOG_WARN("%s: [NANO-EXACT-PF] off: no pinned host memory for exact sidecar/stats\n", __func__);
         }
     }
 
@@ -224,10 +282,11 @@ llama_moe_og * llama_moe_og::create(ggml_backend_t main, ggml_backend_buffer_typ
     }
 
     const size_t n_dev_tensors = og->pf_ring ? 4 : 2;
+    const int64_t ctrl_bytes = og->exact_pf_on ? GGML_MOE_OG_CTRL_BYTES_EXACT : GGML_MOE_OG_CTRL_BYTES;
     ggml_init_params params = { n_dev_tensors * ggml_tensor_overhead(), nullptr, true };
     og->ctx_dev = ggml_init(params);
     og->map  = ggml_new_tensor_2d(og->ctx_dev, GGML_TYPE_I32, n_expert, n_rows);
-    og->ctrl = ggml_new_tensor_1d(og->ctx_dev, GGML_TYPE_I32, GGML_MOE_OG_CTRL_BYTES / 4);
+    og->ctrl = ggml_new_tensor_1d(og->ctx_dev, GGML_TYPE_I32, ctrl_bytes / 4);
     ggml_set_name(og->map,  "moe_og.map");
     ggml_set_name(og->ctrl, "moe_og.ctrl");
     if (og->pf_ring) {
@@ -295,6 +354,9 @@ llama_moe_og::~llama_moe_og() {
     if (pf_bind && ring_dev) {
         pf_bind(ring_dev, nullptr);
     }
+    if (v2_unbind && ring_dev) {
+        v2_unbind(ring_dev);
+    }
     if (worker.joinable()) {
         stop = true;
         cv.notify_all();
@@ -311,6 +373,7 @@ llama_moe_og::~llama_moe_og() {
     if (buf_dev)         { ggml_backend_buffer_free(buf_dev); }
     if (buf_pf_ring)     { ggml_backend_buffer_free(buf_pf_ring); }
     if (buf_exact_stats) { ggml_backend_buffer_free(buf_exact_stats); }
+    if (buf_exact_ext)   { ggml_backend_buffer_free(buf_exact_ext); }
     if (buf_ring)        { ggml_backend_buffer_free(buf_ring); }
     if (ctx_dev)         { ggml_free(ctx_dev); }
 }
@@ -353,8 +416,8 @@ void llama_moe_og::set_verify_serve(int32_t n_vstage, verify_serve_fn fn) {
     std::lock_guard<std::mutex> lock(mu);
     vstage_slots = n_vstage > 0 ? n_vstage : 0;
     verify_serve = std::move(fn);
-    if (ring != nullptr) {
-        ring->vstage_slots = (uint64_t) vstage_slots;
+    if (exact_ext != nullptr) {
+        exact_ext->vstage_slots = (uint64_t) vstage_slots;
     }
 }
 
@@ -643,14 +706,16 @@ void llama_moe_og::run() {
     uint64_t next = 1;
     uint32_t idle_spins = 0;
     ggml_moe_og_rec rec = {};
+    ggml_moe_og_rec_ext rec_ext = {};
     while (!stop.load(std::memory_order_relaxed)) {
-        const uint64_t s = ggml_moe_og_poll(ring, next, &rec);
+        const uint64_t s = ggml_moe_og_poll_ext(ring, exact_ext, next, &rec, &rec_ext);
         if (s != 0) {
             idle_spins = 0;
             if (s != next) {
                 n_lag++;
             }
-            ggml_moe_og_rec * out = &ring->rec[s % GGML_MOE_OG_RING];
+            ggml_moe_og_rec     * out     = &ring->rec[s % GGML_MOE_OG_RING];
+            ggml_moe_og_rec_ext * out_ext = exact_ext != nullptr ? &exact_ext->rec[s % GGML_MOE_OG_RING] : nullptr;
             int changed = 0;
             bool bad = false;
             int32_t has_out_slots = 0;
@@ -666,8 +731,8 @@ void llama_moe_og::run() {
                     const int32_t e = rec.ids[i];
                     pre_slots[i] = (have_row && e >= 0 && e < n_expert) ? table[(size_t) rec.row * n_expert + e] : -1;
                 }
-                if ((rec.flags & GGML_MOE_OG_REC_VERIFY) != 0 && verify_serve) {
-                    changed = verify_serve(rec, copies, raw_upd, out_slots_buf, has_out_slots, &verify_stats);
+                if ((rec_ext.flags & GGML_MOE_OG_REC_VERIFY) != 0 && verify_serve) {
+                    changed = verify_serve(rec, rec_ext.n_guaranteed, copies, raw_upd, out_slots_buf, has_out_slots, &verify_stats);
                 } else {
                     changed = serve(rec, copies, raw_upd);
                 }
@@ -739,7 +804,7 @@ void llama_moe_og::run() {
                 // On a real miss (rec.need != 0): copies must be non-empty, every active route must resolve to an
                 // owned permanent slot or a uniquely owned temporary staging slot (verify mode), never an empty sentinel.
                 if (rec.need && !bad) {
-                    const bool is_verify = (rec.flags & GGML_MOE_OG_REC_VERIFY) != 0;
+                    const bool is_verify = (rec_ext.flags & GGML_MOE_OG_REC_VERIFY) != 0;
                     if (!changed || copies.empty() || !have_row || (is_verify && !has_out_slots)) {
                         bad = true;
                         reason |= 64;
@@ -880,10 +945,12 @@ void llama_moe_og::run() {
                     out->upd[i][0] = upd[i].first;
                     out->upd[i][1] = upd[i].second;
                 }
-                out->has_out_slots = (!bad && has_out_slots) ? 1 : 0;
-                if (out->has_out_slots) {
-                    for (int32_t i = 0; i < n_id_save; ++i) {
-                        out->out_slots[i] = out_slots_buf[i];
+                if (out_ext != nullptr) {
+                    out_ext->has_out_slots = (!bad && has_out_slots) ? 1 : 0;
+                    if (out_ext->has_out_slots) {
+                        for (int32_t i = 0; i < n_id_save; ++i) {
+                            out_ext->out_slots[i] = out_slots_buf[i];
+                        }
                     }
                 }
                 out->n_copy = (int32_t) nc;

@@ -391,14 +391,18 @@ static __global__ void k_moe_og_exact_plan(
         ggml_moe_og_rec * rec = &ring->rec[seq % GGML_MOE_OG_RING];
         *(volatile unsigned long long *) &rec->seq = 0ULL;
         __threadfence_system();
-        rec->layer        = layer;
-        rec->n_ids        = n_ids;
-        rec->n_used       = n_used;
-        rec->need         = miss;
-        rec->row          = row;
-        rec->n_slots      = n_slots;
-        rec->flags        = 0;
-        rec->n_guaranteed = 0;
+        rec->layer   = layer;
+        rec->n_ids   = n_ids;
+        rec->n_used  = n_used;
+        rec->need    = miss;
+        rec->row     = row;
+        rec->n_slots = n_slots;
+        if (ring->exact_ext_ptr != 0ULL) {
+            ggml_moe_og_exact_ext * ext = (ggml_moe_og_exact_ext *) (uintptr_t) ring->exact_ext_ptr;
+            const unsigned long long rslot = seq % GGML_MOE_OG_RING;
+            ext->rec[rslot].flags        = 0;
+            ext->rec[rslot].n_guaranteed = 0;
+        }
     }
     __syncthreads();
 
@@ -1417,7 +1421,7 @@ void ggml_cuda_moe_og_exact_wait_down(ggml_backend_cuda_context & ctx, ggml_tens
 //   - Protects every active expert across all rows
 //   - Permanently admits guaranteed row-0 misses and multi-row reused misses via ClassLRU
 //   - Stages single-row speculative-only misses into temporary tail slots [n_slots, n_slots + vstage_slots)
-//     with ZERO permanent eviction and ZERO map mutation, returning resolved slots in rec->out_slots[].
+//     with ZERO permanent eviction and ZERO map mutation, returning resolved slots in ext->rec[].out_slots[].
 // Because layer L's MUL_MAT_ID completes on ctx.stream() before layer L+1 starts, temporary staging
 // slots are released deterministically after their last reader inside CUDA graph capture.
 
@@ -1481,12 +1485,16 @@ static __global__ void k_moe_og_exact_verify_publish(
         const unsigned long long seq = ctrl[0] + 1ULL;
         ctrl[0] = seq;
         ctrl[1] = seq;
+        ggml_moe_og_exact_ext * ext = (ggml_moe_og_exact_ext *) (uintptr_t) ring->exact_ext_ptr;
+        const bool ext_ok = (ext != nullptr &&
+                ring->proto_tag == GGML_MOE_OG_PROTO_TAG_V2 &&
+                ext->proto_tag  == GGML_MOE_OG_PROTO_TAG_V2);
         s_seq          = seq;
         s_state        = 0ULL;
         s_n_upd        = 0;
         s_n_copy_rx    = 0;
         s_has_out      = 0;
-        s_max_slot     = n_slots + (int) ring->vstage_slots;
+        s_max_slot     = n_slots + (ext_ok ? (int) ext->vstage_slots : 0);
         s_cov_ok       = 0;
         s_plan_ok      = 0;
         s_exp_up_bytes = 0ULL;
@@ -1495,14 +1503,22 @@ static __global__ void k_moe_og_exact_verify_publish(
         ggml_moe_og_rec * rec = &ring->rec[seq % GGML_MOE_OG_RING];
         *(volatile unsigned long long *) &rec->seq = 0ULL;
         __threadfence_system();
-        rec->layer        = layer;
-        rec->n_ids        = n_ids;
-        rec->n_used       = n_used;
-        rec->need         = miss;
-        rec->row          = row;
-        rec->n_slots      = n_slots;
-        rec->flags        = GGML_MOE_OG_REC_VERIFY;
-        rec->n_guaranteed = n_guaranteed;
+        rec->layer   = layer;
+        rec->n_ids   = n_ids;
+        rec->n_used  = n_used;
+        rec->need    = miss;
+        rec->row     = row;
+        rec->n_slots = n_slots;
+        if (ext_ok) {
+            const unsigned long long rslot = seq % GGML_MOE_OG_RING;
+            ext->rec[rslot].flags        = GGML_MOE_OG_REC_VERIFY;
+            ext->rec[rslot].n_guaranteed = n_guaranteed;
+        } else {
+            if (*(volatile unsigned long long *) &ring->error == 0ULL) {
+                *(volatile unsigned long long *) &ring->error = seq;
+            }
+            __threadfence_system();
+        }
     }
     __syncthreads();
 
@@ -1520,8 +1536,12 @@ static __global__ void k_moe_og_exact_verify_publish(
         *(volatile unsigned long long *) &ring->last = seq;
         __threadfence_system();
 
-        unsigned long long state = 0ULL;
-        if (miss) {
+        const ggml_moe_og_exact_ext * ext = (const ggml_moe_og_exact_ext *) (uintptr_t) ring->exact_ext_ptr;
+        const bool ext_ok = (ext != nullptr &&
+                ring->proto_tag == GGML_MOE_OG_PROTO_TAG_V2 &&
+                ext->proto_tag  == GGML_MOE_OG_PROTO_TAG_V2);
+        unsigned long long state = ext_ok ? 0ULL : 2ULL;
+        if (miss && ext_ok) {
             state = 1ULL;
             const unsigned long long t0 = exact_now_ns();
             while (exact_ld_acquire_sys_u64((const unsigned long long *) &rec->done) != seq) {
@@ -1543,7 +1563,9 @@ static __global__ void k_moe_og_exact_verify_publish(
             s_state     = state;
             s_n_upd     = state == 1ULL ? max(0, min(exact_ld_relaxed_sys_i32(&rec->n_upd),  GGML_MOE_OG_MAX_UPD))  : 0;
             s_n_copy_rx = state == 1ULL ? max(0, min(exact_ld_relaxed_sys_i32(&rec->n_copy), GGML_MOE_OG_MAX_COPY)) : 0;
-            s_has_out   = state == 1ULL ? exact_ld_relaxed_sys_i32(&rec->has_out_slots) : 0;
+            s_has_out   = state == 1ULL ? exact_ld_relaxed_sys_i32(&ext->rec[seq % GGML_MOE_OG_RING].has_out_slots) : 0;
+        } else if (!ext_ok) {
+            s_state = 2ULL;
         }
         ctrl[2] = state;
     }
@@ -1575,7 +1597,8 @@ static __global__ void k_moe_og_exact_verify_publish(
             }
         }
         if (s_has_out != 0 && t < n_ids) {
-            s_out[t] = exact_ld_relaxed_sys_i32(&rec->out_slots[t]);
+            const ggml_moe_og_exact_ext * ext = (const ggml_moe_og_exact_ext *) (uintptr_t) ring->exact_ext_ptr;
+            s_out[t] = exact_ld_relaxed_sys_i32(&ext->rec[seq % GGML_MOE_OG_RING].out_slots[t]);
         }
         __syncthreads();
         for (int u = t; u < n_upd; u += blockDim.x) {
