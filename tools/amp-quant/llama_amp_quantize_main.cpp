@@ -3276,18 +3276,7 @@ int main(int argc, char ** argv) {
             damp_ladder.push_back({ -1.0, yaqa_row_ptr ? yaqa_damp_out : -1.0, have_rw });
             if (yaqa_row_ptr || have_rw) damp_ladder.push_back({ -1.0, -1.0, false });
         } else {
-            double init_d = 0.05;
-            if (!h_diag.empty()) {
-                std::vector<double> pos;
-                pos.reserve((size_t) K_dim);
-                for (double v : h_diag) if (std::isfinite(v) && v > 0.0) pos.push_back(v);
-                if (!pos.empty()) {
-                    std::nth_element(pos.begin(), pos.begin() + pos.size() / 2, pos.end());
-                    const double med = pos[pos.size() / 2];
-                    const double mx  = *std::max_element(pos.begin(), pos.end());
-                    if (med > 0.0 && (mx / med) <= 500.0) init_d = 0.025;
-                }
-            }
+            double init_d = amp::amp_initial_damp(h_diag);
             if (E_total > 1 && has_group_h && (size_t) e < cached_hess.expert_counts.size()) {
                 const double adapted = amp::amp_moe_expert_init_damp(init_d, cached_hess.expert_counts[(size_t) e], K_dim, moe_rare_damp);
                 if (adapted > init_d + 1e-12) {

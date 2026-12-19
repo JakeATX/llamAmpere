@@ -201,6 +201,7 @@ inline bool amp_is_unaligned_moe_name(const std::string & name) {
 uint32_t amp_classify_tensor_role(const std::string & name, int64_t ne0, int64_t ne1, int64_t ne2);
 int32_t  amp_parse_layer_idx(const std::string & name);
 
+double   amp_initial_damp(const std::vector<double> & h_diag);
 // Adaptive initial Tikhonov damping for under-sampled MoE experts (returns base_init_d when disabled or well-sampled).
 double   amp_moe_expert_init_damp(double base_init_d, uint64_t expert_count, int64_t K, bool enable_rare_damp);
 

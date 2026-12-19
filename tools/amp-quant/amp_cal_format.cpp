@@ -1302,6 +1302,17 @@ bool AmpCalReader::reconstruct_slice_hess(
     return false;
 }
 
+double amp_initial_damp(const std::vector<double> & h_diag) {
+    std::vector<double> pos;
+    pos.reserve(h_diag.size());
+    for (double v : h_diag) if (std::isfinite(v) && v > 0.0) pos.push_back(v);
+    if (pos.empty()) return 0.05;
+    std::nth_element(pos.begin(), pos.begin() + pos.size() / 2, pos.end());
+    const double med = pos[pos.size() / 2];
+    const double mx  = *std::max_element(pos.begin(), pos.end());
+    return mx / med <= 500.0 ? 0.025 : 0.05;
+}
+
 double amp_moe_expert_init_damp(double base_init_d, uint64_t expert_count, int64_t K, bool enable_rare_damp) {
     if (!enable_rare_damp || !std::isfinite(base_init_d) || K <= 0 || expert_count >= (uint64_t) K) {
         return base_init_d;

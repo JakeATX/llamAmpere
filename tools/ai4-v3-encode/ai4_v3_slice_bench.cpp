@@ -4,12 +4,13 @@
 // slice with ai4_v3_cuda_encode_tensor_ex() exactly the way llama-amp-quantize does (plan -> encode -> CPU verify), writes the
 // concatenated encoded bytes to --out (compare with sha256sum) and prints per-stage wall time.
 //
-// The Hessian is generated here from a seed (no calibration file needed):
+// Without --cal the Hessian is generated from a seed:
 //   full : H = Dh * (sum_i s_i u_i u_i^T + eps I) * Dh   (low-rank decaying spectrum, log-normal channel energies, a few outliers)
 //   diag : the diagonal of that same H
 //   none : unweighted (no plan)
 // A fixed seed gives the same H for old and new binaries, so the output bytes are comparable.
 #include "ai4_v3_encode.h"
+#include "../amp-quant/amp_cal_format.h"
 
 #include "ggml.h"
 #include "gguf.h"
@@ -73,6 +74,7 @@ static void make_hessian(int64_t K, uint64_t seed, std::vector<double> & H, std:
 }
 
 int main(int argc, char ** argv) {
+    std::string cal_path;
     std::string gguf_path, tensor, fmt = "ait3_u", mode_s = "auto", hess_s = "full", out_path, slices_s = "0";
     double damp = 0.05;
     uint64_t seed = 1234;
@@ -81,6 +83,7 @@ int main(int argc, char ** argv) {
         const std::string a = argv[i];
         auto next = [&]() -> std::string { return (i + 1 < argc) ? std::string(argv[++i]) : std::string(); };
         if (a == "--gguf") gguf_path = next();
+        else if (a == "--cal") cal_path = next();
         else if (a == "--tensor") tensor = next();
         else if (a == "--fmt") fmt = next();
         else if (a == "--slices") slices_s = next();
@@ -95,7 +98,7 @@ int main(int argc, char ** argv) {
         else { fprintf(stderr, "unknown arg %s\n", a.c_str()); return 2; }
     }
     if (gguf_path.empty() || tensor.empty()) {
-        fprintf(stderr, "usage: %s --gguf F --tensor NAME --fmt ait3_u --slices 0,1 [--mode auto|blk8|auto_blk8] [--hess full|diag|none] "
+        fprintf(stderr, "usage: %s --gguf F --tensor NAME --fmt ait3_u --slices 0,1 [--mode auto|blk8|auto_blk8|mm|sub16] [--cal FILE | --hess full|diag|none] "
                         "[--seed N] [--damp D] [--verify 0|1] [--warmup 0|1] [--reps N] [--out FILE]\n", argv[0]);
         return 2;
     }
@@ -106,11 +109,12 @@ int main(int argc, char ** argv) {
     else if (mode_s == "blk8") o.ldlq_mode = AI4_V3_LDLQ_BLK8;
     else if (mode_s == "auto_blk8") o.ldlq_mode = AI4_V3_LDLQ_AUTO_BLK8;
     else if (mode_s == "mm") o.ldlq_mode = AI4_V3_LDLQ_MM_VITERBI;
+    else if (mode_s == "sub16") o.ldlq_mode = AI4_V3_LDLQ_SUBBLK16;
     else { fprintf(stderr, "bad mode\n"); return 2; }
     o.hess_scale = true;
     o.refine_passes = 2;
     o.mm_iters = 2;
-    o.n_threads = 8;
+    o.n_threads = 4;
 
     struct ggml_context * ctx = nullptr;
     gguf_init_params gp = { /*no_alloc=*/true, &ctx };
@@ -127,11 +131,21 @@ int main(int argc, char ** argv) {
     if (!tr || !tr->to_float) { fprintf(stderr, "no to_float for source type\n"); return 2; }
     const size_t enc_bytes = ai4_v3_tensor_nbytes(type, M, K);
     const int rb = ai4_v3_rot_size(type, K);
-    printf("tensor %s K=%lld M=%lld E=%lld src=%s fmt=%s mode=%s hess=%s rb=%d enc_bytes/slice=%zu\n", tensor.c_str(), (long long) K,
+    if (!cal_path.empty()) hess_s = "cal";
+    printf("tid=%lld shard56=%lld tensor %s K=%lld M=%lld E=%lld src=%s fmt=%s mode=%s hess=%s rb=%d enc_bytes/slice=%zu\n", (long long) tid, (long long) (tid % 56), tensor.c_str(), (long long) K,
            (long long) M, (long long) E, ggml_type_name(t->type), fmt.c_str(), mode_s.c_str(), hess_s.c_str(), rb, enc_bytes);
 
     std::vector<double> H, hd;
-    if (hess_s != "none") {
+    amp::AmpHessGroupData group;
+    if (!cal_path.empty()) {
+        amp::AmpCalReader reader;
+        std::string err;
+        if (!reader.open(cal_path, &err) || !reader.load_hess_group(reader.find_group_for_tensor(tensor), group, &err) ||
+            group.K != K || group.n_experts != E) {
+            fprintf(stderr, "missing or incompatible calibration for %s %s\n", tensor.c_str(), err.c_str());
+            return 2;
+        }
+    } else if (hess_s != "none") {
         auto t0 = clk::now();
         make_hessian(K, seed, H, hd);
         printf("hessian synthetic seed=%llu gen_ms=%.0f\n", (unsigned long long) seed, ms_since(t0));
@@ -139,13 +153,18 @@ int main(int argc, char ** argv) {
     }
 
     const std::vector<int> slices = parse_list(slices_s);
+    if (slices.empty() || reps < 1 || enc_bytes == 0) return 2;
+    for (int e : slices) if (e < 0 || e >= E) return 2;
     std::ifstream fin(gguf_path, std::ios::binary);
     if (!fin) return 2;
     std::vector<uint8_t> raw(slice_bytes);
     std::vector<float> W((size_t) M * (size_t) K);
     std::vector<uint8_t> enc(enc_bytes);
     std::ofstream fout;
-    if (!out_path.empty()) fout.open(out_path, std::ios::binary | std::ios::trunc);
+    if (!out_path.empty()) {
+        fout.open(out_path, std::ios::binary | std::ios::trunc);
+        if (!fout) return 2;
+    }
 
     double sum_load = 0, sum_plan = 0, sum_enc = 0, sum_gpu = 0, sum_ver = 0;
     int n_run = 0;
@@ -167,11 +186,22 @@ int main(int argc, char ** argv) {
         ai4_v3_hess_plan plan;
         const ai4_v3_hess_plan * plan_ptr = nullptr;
         if (hess_s != "none") {
+            if (!cal_path.empty()) {
+                if (!amp::AmpCalReader::reconstruct_slice_hess(group, E > 1 ? e : -1, H, hd)) return 3;
+                damp = amp::amp_initial_damp(hd);
+                if (E > 1 && (size_t) e < group.expert_counts.size()) {
+                    damp = amp::amp_moe_expert_init_damp(damp, group.expert_counts[e], K, true);
+                }
+            }
             bool ok;
-            if (hess_s == "full") ok = ai4_v3_build_hess_plan_gpu_fp64(H.data(), K, rb, type, damp, nullptr, plan);
-            else                  ok = ai4_v3_build_hess_plan_diag_fp64(hd.data(), K, rb, type, damp, nullptr, plan);
+            if (!H.empty()) ok = ai4_v3_build_hess_plan_gpu_fp64(H.data(), K, rb, type, damp, nullptr, plan);
+            else            ok = ai4_v3_build_hess_plan_diag_fp64(hd.data(), K, rb, type, damp, nullptr, plan);
             if (!ok) { fprintf(stderr, "plan build failed\n"); return 3; }
             plan_ptr = &plan;
+            if (type == GGML_TYPE_AIF25_V3) {
+                const auto sub = std::count_if(plan.intra_gain_db.begin(), plan.intra_gain_db.end(), [](float g) { return g > 0.45f; });
+                printf("slice %d damp=%.6f auto_sub16=%lld/%zu\n", e, damp, (long long) sub, plan.intra_gain_db.size());
+            }
         }
         const double t_plan = ms_since(t1);
 
@@ -192,7 +222,7 @@ int main(int argc, char ** argv) {
             cosmin = vs.min_cos;
             sqnr = vs.sqnr_db;
         }
-        if (write_out && fout.is_open()) fout.write(reinterpret_cast<const char *>(enc.data()), (std::streamsize) enc.size());
+        if (write_out && fout.is_open() && !fout.write(reinterpret_cast<const char *>(enc.data()), (std::streamsize) enc.size()).flush()) return 2;
         printf("%s slice %d load=%.1f plan=%.1f enc=%.1f (gpu_events=%.1f) verify=%.1f ms  min_cos=%.4f sqnr=%.2f dB\n",
                is_warm ? "warm" : "run ", e, t_load, t_plan, t_enc, (double) gpu_ms, t_ver, cosmin, sqnr);
         if (!is_warm) { sum_load += t_load; sum_plan += t_plan; sum_enc += t_enc; sum_gpu += gpu_ms; sum_ver += t_ver; ++n_run; }
