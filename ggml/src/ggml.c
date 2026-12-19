@@ -1804,9 +1804,11 @@ static const char * GGML_OP_NAME[GGML_OP_COUNT] = {
     "M5_RES",
 
     "M5_MOE",
+
+    "GUMBEL_SAMPLE",
 };
 
-static_assert(GGML_OP_COUNT == 122, "GGML_OP_COUNT != 122");
+static_assert(GGML_OP_COUNT == 123, "GGML_OP_COUNT != 123");
 
 static const char * GGML_OP_SYMBOL[GGML_OP_COUNT] = {
     "none",
@@ -1946,9 +1948,11 @@ static const char * GGML_OP_SYMBOL[GGML_OP_COUNT] = {
     "m5_res(streams, update, mix, wscale, rd0, gamma0)",
 
     "m5_moe(x, ids, up, down)",
+
+    "gumbel_sample(logits, keys)",
 };
 
-static_assert(GGML_OP_COUNT == 122, "GGML_OP_COUNT != 122");
+static_assert(GGML_OP_COUNT == 123, "GGML_OP_COUNT != 123");
 
 static_assert(GGML_OP_POOL_COUNT == 2, "GGML_OP_POOL_COUNT != 2");
 
@@ -9200,6 +9204,23 @@ struct ggml_tensor * ggml_qwen4_mtp_comb(
     int32_t params[2] = { 0, hc };
     memcpy(params + 0, &eps, sizeof(float));
     ggml_set_op_params(result, params, sizeof(params));
+    return result;
+}
+
+struct ggml_tensor * ggml_gumbel_sample(
+        struct ggml_context * ctx,
+        struct ggml_tensor  * logits,
+        struct ggml_tensor  * keys) {
+    GGML_ASSERT(logits && keys);
+    GGML_ASSERT(logits->type == GGML_TYPE_F32 && keys->type == GGML_TYPE_I32);
+    GGML_ASSERT(ggml_is_contiguous(logits) && ggml_is_contiguous(keys));
+    GGML_ASSERT(logits->ne[2] == 1 && logits->ne[3] == 1);
+    GGML_ASSERT(keys->ne[0] == 2 && keys->ne[1] == logits->ne[1] && keys->ne[2] == 1 && keys->ne[3] == 1);
+
+    struct ggml_tensor * result = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, 1, logits->ne[1]);
+    result->op     = GGML_OP_GUMBEL_SAMPLE;
+    result->src[0] = logits;
+    result->src[1] = keys;
     return result;
 }
 

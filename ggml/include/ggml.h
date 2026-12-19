@@ -606,6 +606,8 @@ extern "C" {
 
         GGML_OP_M5_MOE, // appended last: no existing opcode moves (RPC); GDP / ATTN / RES do the same, renumbered at merge
 
+        GGML_OP_GUMBEL_SAMPLE, // [SAMPLER-SPLIT-GUMBEL] categorical sample per row via Gumbel-max, appended last (RPC ids do not move)
+
         GGML_OP_COUNT,
     };
 
@@ -3653,6 +3655,15 @@ extern "C" {
             int64_t               n_res,
             int32_t               n_group,
             bool                  emit_bits);
+
+    // Sample one index per row from softmax(logits): argmax_i (logits[i, r] + Gumbel(key[r], i)) with counter-based noise
+    // (Philox4x32-10 keyed by keys[0..1, r], see ggml-gumbel-rng.h; CPU and CUDA draw identical noise).
+    // logits: F32 [n, rows] contiguous; keys: I32 [2, rows] contiguous; result: I32 [1, rows]. NaN logits never win.
+    // Exact in distribution (Gumbel-max trick), not the same token as the inverse-CDF sampler for the same random number.
+    GGML_API struct ggml_tensor * ggml_gumbel_sample(
+            struct ggml_context * ctx,
+            struct ggml_tensor  * logits,
+            struct ggml_tensor  * keys);
 
     GGML_API struct ggml_tensor * ggml_top_k_rows_packed_rows(
             struct ggml_context * ctx,

@@ -9,6 +9,7 @@
 #include "gdp-net.h"
 #include "m5-res.h"
 #include "m5-moe.h"
+#include "gumbel-sample.h"
 #include "repack.h"
 #include "traits.h"
 #include "ggml-impl.h"
@@ -522,6 +523,8 @@ static bool ggml_backend_cpu_device_supports_op(ggml_backend_dev_t dev, const st
                    (op->src[4] == nullptr || op->src[4]->type == GGML_TYPE_F32);
         case GGML_OP_M5_MOE:
             return ggml_cpu_m5_moe_supports(op);
+        case GGML_OP_GUMBEL_SAMPLE:
+            return ggml_cpu_gumbel_sample_supports(op);
         case GGML_OP_DFLASH2_CONV:
             return op->src[0] != nullptr && op->src[1] != nullptr && op->src[2] != nullptr &&
                    op->src[0]->type == GGML_TYPE_F32 && op->src[1]->type == GGML_TYPE_F32 &&

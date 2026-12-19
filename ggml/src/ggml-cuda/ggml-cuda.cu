@@ -105,6 +105,7 @@
 #include "ggml-cuda/qwen4-gate-mul.cuh"
 #include "ggml-cuda/qwen4-mtp-comb.cuh"
 #include "ggml-cuda/dflash2-conv.cuh"
+#include "ggml-cuda/gumbel-sample.cuh"
 #include "ggml-cuda/gdp-net.cuh"
 #include "ggml-cuda/gpu-mask.cuh"
 #include "ggml-cuda/mtp-draft-ahead.cuh"
@@ -6735,6 +6736,9 @@ static bool ggml_cuda_compute_forward(ggml_backend_cuda_context & ctx, struct gg
             break;
         case GGML_OP_M5_MOE:
             ggml_cuda_m5_moe(ctx, dst);
+            break;
+        case GGML_OP_GUMBEL_SAMPLE:
+            ggml_cuda_gumbel_sample(ctx, dst);
             break;
         case GGML_OP_LSA_PREFETCH:
             ggml_cuda_lsa_prefetch(ctx, dst); // no-op unless the body has record-page slots
@@ -28455,6 +28459,8 @@ static bool ggml_backend_cuda_device_supports_op(ggml_backend_dev_t dev, const g
             return ggml_cuda_m5_res_supported(op);
         case GGML_OP_M5_MOE:
             return ggml_cuda_m5_moe_supported(op, ggml_cuda_info().devices[dev_ctx->device].cc);
+        case GGML_OP_GUMBEL_SAMPLE:
+            return ggml_cuda_gumbel_sample_supported(op);
         case GGML_OP_LSA_PREFETCH:
             return true;
         case GGML_OP_MOE_OG_SLOTS:

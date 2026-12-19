@@ -4,6 +4,7 @@
 #include "argmax.cuh"
 #include "common.cuh"
 #include "sum.cuh"
+#include "gumbel-sample.cuh"
 
 static __global__ void argmax_f32(const float * __restrict__ x, int32_t * __restrict__ dst, const int64_t ncols) {
     const int64_t row = blockIdx.x;
@@ -79,6 +80,10 @@ void ggml_cuda_argmax(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
 
     const float * src0_d = (const float *) src0->data;
     int32_t     * dst_d  = (int32_t     *) dst->data;
+
+    if (ggml_cuda_argmax_split(ctx, dst)) { // LLAMA_SAMPLER_GUMBEL_GPU=1: split-CTA argmax for long rows
+        return;
+    }
 
     cudaStream_t stream = ctx.stream();
 

@@ -1285,14 +1285,17 @@ struct llama_sampler_dist : public llama_sampler_backend {
     ggml_tensor * inp_uniform;
     int64_t       n_rows = 1;
 
+    // [SAMPLER-SPLIT-GUMBEL] LLAMA_SAMPLER_GUMBEL_GPU=1: input of the Gumbel graph, I32 [2, n_rows], one 64-bit key per row
+    ggml_tensor * inp_keys = nullptr;
+
     struct graph_inp {
         ggml_tensor * inp_uniform = nullptr;
+        ggml_tensor * inp_keys    = nullptr;
         int64_t       n_rows      = 1;
         uint64_t      stamp       = 0;
     };
     std::unordered_map<const ggml_cgraph *, graph_inp> graph_inps = {};
     uint64_t graph_inp_clock = 0;
-
     void copy_state(const llama_sampler_dist & src) {
         // note: inp_uniform and backend_transactional belong to the current sampling graph
         seed_cur                  = src.seed_cur;
@@ -1432,6 +1435,17 @@ static bool llama_sampler_dist_backend_init(
     return res;
 }
 
+// LLAMA_SAMPLER_GUMBEL_GPU (default off): sample with one fused Gumbel-max op (+ split-CTA argmax for greedy) instead of the
+// soft_max / cumsum / step / sum_rows chain. Exact in distribution, not the same token as the inverse-CDF path for one
+// random number, so the output is not same-seed identical to the flag-off graph.
+static bool llama_sampler_gumbel_gpu() {
+    static const bool on = [] {
+        const char * v = getenv("LLAMA_SAMPLER_GUMBEL_GPU");
+        return v != nullptr && *v != '\0' && strcmp(v, "0") != 0;
+    }();
+    return on;
+}
+
 static void llama_sampler_dist_backend_apply(
         struct llama_sampler      * smpl,
         struct ggml_context       * ctx,
@@ -1442,14 +1456,49 @@ static void llama_sampler_dist_backend_apply(
     struct ggml_tensor * logits = llama_sampler_backend_rows_2d(ctx, data->logits); // [n, n_rows]
     const int64_t n_rows = logits->ne[1];
 
+    sctx->n_rows = n_rows;
+
+    if (llama_sampler_gumbel_gpu()) {
+        ggml_tensor * inp_keys = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, 2, n_rows);
+        ggml_set_name (inp_keys, "gumbel_keys");
+        ggml_set_input(inp_keys);
+        sctx->inp_uniform = nullptr;
+        sctx->inp_keys    = inp_keys;
+        if (gf != nullptr) {
+            llama_sampler_graph_inp_put(sctx->graph_inps, gf, { nullptr, inp_keys, n_rows, 0 }, sctx->graph_inp_clock);
+        }
+
+        struct ggml_tensor * lg = logits;
+        if (lg->type != GGML_TYPE_F32) {
+            lg = ggml_cast(ctx, lg, GGML_TYPE_F32);
+        }
+        if (!ggml_is_contiguous(lg)) {
+            lg = ggml_cont(ctx, lg);
+        }
+        struct ggml_tensor * gidx = ggml_gumbel_sample(ctx, lg, inp_keys); // [1, n_rows] I32
+        ggml_set_name(gidx, "dist_index_i32");
+
+        struct ggml_tensor * gtok = gidx;
+        if (data->candidates != nullptr) {
+            gtok = llama_sampler_backend_gather_rows(ctx, data->candidates, gidx);
+            ggml_set_name(gtok, "dist_sampled_token");
+        }
+        data->sampled = ggml_reshape_1d(ctx, gtok, n_rows);
+        // probs stay a lazy soft_max node: only computed when a consumer asks for the distribution
+        struct ggml_tensor * gprobs = ggml_soft_max(ctx, logits);
+        ggml_set_name(gprobs, "dist_probs");
+        data->probs = gprobs;
+        return;
+    }
+
     ggml_tensor * inp_uniform = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 1, n_rows);
     ggml_set_name (inp_uniform, "uniform");
     ggml_set_input(inp_uniform);
 
-    sctx->n_rows      = n_rows;
+    sctx->inp_keys    = nullptr;
     sctx->inp_uniform = inp_uniform;
     if (gf != nullptr) {
-        llama_sampler_graph_inp_put(sctx->graph_inps, gf, { inp_uniform, n_rows, 0 }, sctx->graph_inp_clock);
+        llama_sampler_graph_inp_put(sctx->graph_inps, gf, { inp_uniform, nullptr, n_rows, 0 }, sctx->graph_inp_clock);
     }
 
     struct ggml_tensor * probs = ggml_soft_max(ctx, logits);
@@ -1500,16 +1549,44 @@ static void llama_sampler_dist_backend_set_input(struct llama_sampler * smpl) {
     auto * sctx = (llama_sampler_dist *) smpl->ctx;
 
     ggml_tensor * inp_uniform = sctx->inp_uniform;
+    ggml_tensor * inp_keys    = sctx->inp_keys;
     int64_t       n_rows      = sctx->n_rows;
     if (g_sampler_active_gf != nullptr) {
         auto it = sctx->graph_inps.find(g_sampler_active_gf);
         GGML_ASSERT(it != sctx->graph_inps.end());
         it->second.stamp = ++sctx->graph_inp_clock;
         inp_uniform      = it->second.inp_uniform;
+        inp_keys         = it->second.inp_keys;
         n_rows           = it->second.n_rows;
     }
 
-    GGML_ASSERT(inp_uniform != nullptr);
+    GGML_ASSERT(inp_uniform != nullptr || inp_keys != nullptr);
+
+    if (inp_keys != nullptr) {
+        // one draw per output row, exactly as the inverse-CDF path (the draw accounting of transactional multi-output
+        // sampling is unchanged); the 53 random bits of the draw are spread into a 64-bit Philox key
+        GGML_ASSERT(ggml_nelements(inp_keys) == 2 * n_rows);
+        std::uniform_real_distribution<double> kdist(0.0f, 1.0f);
+        auto & krng = sctx->backend_transactional ? sctx->rng_backend : sctx->rng;
+        std::vector<int32_t> keys(2 * (size_t) n_rows);
+        for (int64_t i = 0; i < n_rows; ++i) {
+            const double d = kdist(krng);
+            uint64_t z;
+            memcpy(&z, &d, sizeof(z));
+            z += 0x9E3779B97F4A7C15ull;             // splitmix64 finalizer: decorrelate the bits of the double
+            z = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9ull;
+            z = (z ^ (z >> 27)) * 0x94D049BB133111EBull;
+            z =  z ^ (z >> 31);
+            keys[2 * i + 0] = (int32_t) (uint32_t) z;
+            keys[2 * i + 1] = (int32_t) (uint32_t) (z >> 32);
+            if (sctx->backend_transactional) {
+                ++sctx->n_backend_draws_generated;
+            }
+        }
+        ggml_backend_tensor_set(inp_keys, keys.data(), 0, keys.size() * sizeof(int32_t));
+        return;
+    }
+
     GGML_ASSERT(ggml_nelements(inp_uniform) == n_rows);
 
     // We sample in double precision and cast to float to match rnd numbers of
@@ -1538,8 +1615,10 @@ static void llama_sampler_dist_backend_reset(struct llama_sampler * smpl) {
     if (g_sampler_active_gf != nullptr) {
         const auto it = sctx->graph_inps.find(g_sampler_active_gf);
         if (it != sctx->graph_inps.end()) {
-            if (sctx->inp_uniform == it->second.inp_uniform) {
+            if ((sctx->inp_uniform != nullptr && sctx->inp_uniform == it->second.inp_uniform) ||
+                (sctx->inp_keys    != nullptr && sctx->inp_keys    == it->second.inp_keys)) {
                 sctx->inp_uniform = nullptr;
+                sctx->inp_keys    = nullptr;
                 sctx->n_rows      = 1;
             }
             sctx->graph_inps.erase(it);
@@ -1548,6 +1627,7 @@ static void llama_sampler_dist_backend_reset(struct llama_sampler * smpl) {
     }
     sctx->graph_inps.clear();
     sctx->inp_uniform = nullptr;
+    sctx->inp_keys    = nullptr;
     sctx->n_rows      = 1;
 }
 

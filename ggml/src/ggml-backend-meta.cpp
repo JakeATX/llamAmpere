@@ -1950,6 +1950,7 @@ static struct ggml_backend_meta_split_state ggml_backend_meta_get_split_state(
             case GGML_OP_QWEN4_MTP_COMB:
             case GGML_OP_DFLASH2_CONV:
             case GGML_OP_M5_RES:
+            case GGML_OP_GUMBEL_SAMPLE:
             case GGML_OP_LSA_BLOCK_SELECT:
             case GGML_OP_LSA_UNIT_LSE: {
                 // depth mix / loop gate read the replicated stream; LSA_UNIT_LSE and LSA_BLOCK_SELECT read the

@@ -32,6 +32,7 @@
 #include "gdp-net.h"
 #include "m5-res.h"
 #include "m5-moe.h"
+#include "gumbel-sample.h"
 
 #if defined(_MSC_VER) || defined(__MINGW32__)
 #include <malloc.h> // using malloc.h with MSC/MINGW
@@ -3296,6 +3297,10 @@ static void ggml_compute_forward(struct ggml_compute_params * params, struct ggm
             {
                 ggml_cpu_m5_moe_compute(params, tensor);
             } break;
+        case GGML_OP_GUMBEL_SAMPLE:
+            {
+                ggml_cpu_gumbel_sample_compute(params, tensor);
+            } break;
         case GGML_OP_LSA_PREFETCH:
             {
                 // slot-map hint for a GPU record-page body: nothing to do on the CPU
@@ -3507,6 +3512,7 @@ static int ggml_get_n_tasks(struct ggml_tensor * node, int n_threads) {
         case GGML_OP_DFLASH2_CONV:
         case GGML_OP_M5_RES:
         case GGML_OP_M5_MOE:
+        case GGML_OP_GUMBEL_SAMPLE:
             {
                 n_tasks = n_threads;
             } break;
