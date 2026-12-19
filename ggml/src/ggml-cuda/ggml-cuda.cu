@@ -20525,6 +20525,22 @@ static int ggml_cuda_try_fuse_inkglue(ggml_backend_cuda_context * ctx, ggml_cgra
     return ggml_cuda_try_fuse_kvstore(ctx, cgraph, i);
 }
 
+static bool ggml_cuda_nano_is_local(const ggml_backend_cuda_context & c, const ggml_tensor * t) {
+    if (t == nullptr || t->data == nullptr) {
+        return false;
+    }
+    while (t->view_src != nullptr) {
+        t = t->view_src;
+    }
+    if (t->buffer == nullptr || !ggml_backend_buft_is_cuda(t->buffer->buft)) {
+        return false;
+    }
+    ggml_backend_dev_t dev = c.backend_dev != nullptr
+        ? c.backend_dev
+        : ggml_backend_reg_dev_get(ggml_backend_cuda_reg(), c.device);
+    return t->buffer->buft->device == dev;
+}
+
 static int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph, int i,
                               const ggml_cgraph * look_graph = nullptr,
                               int look_skip_begin = -1, int look_skip_end = -1) {
@@ -21968,19 +21984,7 @@ static int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph 
     // [NANO-CLIMB Unit B] Opt-in bit-exact N=1 hyper-connection write+add (LLAMA_NANO_FUSE_TAIL=1).
     if (node->op == GGML_OP_MUL_MAT && cuda_ctx->stream_context().concurrent_events.empty() &&
             ggml_cuda_nano_hc_tail_enabled()) {
-        const auto is_local = +[](const ggml_backend_cuda_context & c, const ggml_tensor * t) -> bool {
-            if (t == nullptr || t->data == nullptr) {
-                return false;
-            }
-            while (t->view_src != nullptr) {
-                t = t->view_src;
-            }
-            if (t->buffer == nullptr || !ggml_backend_buft_is_cuda(t->buffer->buft)) {
-                return false;
-            }
-            return t->buffer->buft->device == ggml_backend_reg_dev_get(ggml_backend_cuda_reg(), c.device);
-        };
-        const int n_nano_wa = ggml_cuda_try_nano_hc_write_add(*cuda_ctx, cgraph, i, is_local);
+        const int n_nano_wa = ggml_cuda_try_nano_hc_write_add(*cuda_ctx, cgraph, i, ggml_cuda_nano_is_local);
         if (n_nano_wa >= 0) {
             return n_nano_wa;
         }
@@ -22100,19 +22104,7 @@ static int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph 
     // [NANO-CLIMB Unit B] Opt-in bit-exact N=1 paired RMSNorm+mul (LLAMA_NANO_FUSE_TAIL=1).
     if (node->op == GGML_OP_RMS_NORM && cuda_ctx->stream_context().concurrent_events.empty() &&
             ggml_cuda_nano_hc_tail_enabled()) {
-        const auto is_local = +[](const ggml_backend_cuda_context & c, const ggml_tensor * t) -> bool {
-            if (t == nullptr || t->data == nullptr) {
-                return false;
-            }
-            while (t->view_src != nullptr) {
-                t = t->view_src;
-            }
-            if (t->buffer == nullptr || !ggml_backend_buft_is_cuda(t->buffer->buft)) {
-                return false;
-            }
-            return t->buffer->buft->device == ggml_backend_reg_dev_get(ggml_backend_cuda_reg(), c.device);
-        };
-        const int n_nano_dn = ggml_cuda_try_nano_dual_rms_norm(*cuda_ctx, cgraph, i, is_local);
+        const int n_nano_dn = ggml_cuda_try_nano_dual_rms_norm(*cuda_ctx, cgraph, i, ggml_cuda_nano_is_local);
         if (n_nano_dn >= 0) {
             return n_nano_dn;
         }
@@ -29480,10 +29472,13 @@ ggml_backend_t ggml_backend_cuda_init(int device) {
     }
 #endif
 
+    ggml_backend_dev_t dev = ggml_backend_reg_dev_get(ggml_backend_cuda_reg(), device);
+    ctx->backend_dev = dev;
+
     ggml_backend_t cuda_backend = new ggml_backend {
         /* .guid    = */ ggml_backend_cuda_guid(),
         /* .iface   = */ ggml_backend_cuda_interface,
-        /* .device  = */ ggml_backend_reg_dev_get(ggml_backend_cuda_reg(), device),
+        /* .device  = */ dev,
         /* .context = */ ctx,
     };
 
