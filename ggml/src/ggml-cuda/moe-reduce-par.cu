@@ -2,7 +2,6 @@
 
 #include <atomic>
 #include <climits>
-#include <vector>
 
 #define MOE_REDUCE_PAR_KP       16 // products per output: K <= 16, padded with +0 lanes as in the 32-lane butterfly
 #define MOE_REDUCE_PAR_BLOCK    64
@@ -84,7 +83,7 @@ int ggml_cuda_match_moe_reduce_par(const ggml_cgraph * cgraph, const int i, cons
         return 0;
     }
     const int n = has_add ? 6 : 5;
-    if (i + n > cgraph->n_nodes) {
+    if (cgraph->n_nodes - i < n) {
         return 0;
     }
     const ggml_tensor * mul  = cgraph->nodes[i + n - 5];
@@ -96,11 +95,12 @@ int ggml_cuda_match_moe_reduce_par(const ggml_cgraph * cgraph, const int i, cons
             out->op != GGML_OP_RESHAPE) {
         return 0;
     }
-    if (!mrp_f32_contig(mul) || mul->ne[3] != 1) {
+    if (mul->view_src || !mrp_f32_contig(mul) || mul->ne[3] != 1) {
         return 0;
     }
     const int64_t E = mul->ne[0], K = mul->ne[1], T = mul->ne[2];
-    if (E % 4 != 0 || E / 4 > INT_MAX || K < 2 || K > MOE_REDUCE_PAR_KP || T < 1 || T > MOE_REDUCE_PAR_MAX_ROWS) {
+    if (E <= 0 || E % 4 != 0 || K < 2 || K > MOE_REDUCE_PAR_KP || T < 1 || T > MOE_REDUCE_PAR_MAX_ROWS ||
+            E > INT_MAX / (K*T)) {
         return 0;
     }
     // MUL(experts, w) with w [1, K, T] broadcast over the channels (either operand order: the product commutes)
@@ -122,7 +122,7 @@ int ggml_cuda_match_moe_reduce_par(const ggml_cgraph * cgraph, const int i, cons
     const ggml_tensor * a = experts;
     const ggml_tensor * b = nullptr;
     if (has_add) {
-        if (experts != first || !mrp_f32_contig(first->src[0]) || !mrp_f32_contig(first->src[1]) ||
+        if (first->view_src || experts != first || !mrp_f32_contig(first->src[0]) || !mrp_f32_contig(first->src[1]) ||
                 !ggml_are_same_shape(first->src[0], first) || !ggml_are_same_shape(first->src[1], first) ||
                 !ggml_are_same_shape(first, mul)) {
             return 0;
@@ -135,28 +135,28 @@ int ggml_cuda_match_moe_reduce_par(const ggml_cgraph * cgraph, const int i, cons
             return 0;
         }
     }
-    if (perm->src[0] != mul || cont->src[0] != perm || sum->src[0] != cont || out->src[0] != sum ||
+    if (perm->src[0] != mul || perm->view_src != mul || perm->view_offs != 0 || perm->data != mul->data ||
+            perm->type != GGML_TYPE_F32 || perm->ne[0] != K || perm->ne[1] != E || perm->ne[2] != T || perm->ne[3] != 1 ||
+            perm->nb[0] != mul->nb[1] || perm->nb[1] != mul->nb[0] || perm->nb[2] != mul->nb[2] ||
+            cont->src[0] != perm || cont->view_src || cont->ne[3] != 1 || sum->src[0] != cont || sum->view_src ||
+            out->src[0] != sum || out->data != sum->data ||
             !mrp_f32_contig(cont) || !mrp_f32_contig(sum) || cont->ne[0] != K || cont->ne[1] != E || cont->ne[2] != T ||
             sum->ne[0] != 1 || sum->ne[1] != E || sum->ne[2] != T || sum->ne[3] != 1 ||
             out->type != GGML_TYPE_F32 || out->view_src != sum || out->view_offs != 0 || !ggml_is_contiguous(out) ||
-            ggml_nelements(out) != E*T) {
+            out->ne[0] != E || out->ne[1] != T || out->ne[2] != 1 || out->ne[3] != 1) {
         return 0;
     }
     // sum_rows_f32_cuda takes its 32-thread branch (whose order the kernel repeats) only for nrows / nsm >= 2
     if (nsm <= 0 || (E*T) / nsm < 2) {
         return 0;
     }
-    if (!mrp_aligned(a) || (b && !mrp_aligned(b)) || !mrp_aligned(sum)) {
+    if (!mrp_aligned(a) || (b && !mrp_aligned(b)) || !mrp_aligned(sum) || !w->data || (uintptr_t) w->data % sizeof(float)) {
         return 0;
     }
-    std::vector<ggml_op> ops;
-    if (has_add) {
-        ops.push_back(GGML_OP_ADD);
-    }
-    ops.insert(ops.end(), { GGML_OP_MUL, GGML_OP_PERMUTE, GGML_OP_CONT, GGML_OP_SUM_ROWS, GGML_OP_RESHAPE });
+    const ggml_op ops[] = { GGML_OP_ADD, GGML_OP_MUL, GGML_OP_PERMUTE, GGML_OP_CONT, GGML_OP_SUM_ROWS, GGML_OP_RESHAPE };
     // set_output(RESHAPE) also exposes its SUM_ROWS storage; the fused write produces both aliases
     const int outputs[2] = { i + n - 2, i + n - 1 };
-    if (!ggml_can_fuse_subgraph(cgraph, i, n, ops.data(), outputs, 2)) {
+    if (!ggml_can_fuse_subgraph(cgraph, i, n, ops + (has_add ? 0 : 1), outputs, 2)) {
         return 0;
     }
     m.a       = a;

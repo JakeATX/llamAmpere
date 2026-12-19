@@ -13,11 +13,15 @@
 // block (one product per lane, xor butterfly), so the output bits equal the unfused nodes'. The graph side
 // (llama-graph.cpp build_moe_reduce) adds the sum nodes right after the MUL under the same switch, so they are adjacent.
 static inline bool ggml_cuda_moe_reduce_par_on() {
+#if defined(GGML_USE_HIP) || defined(GGML_USE_MUSA)
+    return false;
+#else
     static const bool on = [] {
         const char * e = getenv("GGML_CUDA_MOE_REDUCE_PAR");
         return e && atoi(e) != 0;
     }();
     return on;
+#endif
 }
 
 struct ggml_cuda_moe_reduce_par_match {

@@ -20580,7 +20580,8 @@ static int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph 
         const int n_mrp = ggml_cuda_match_moe_reduce_par(cgraph, i, ggml_cuda_info().devices[cuda_ctx->device].nsm, mrp);
         if (n_mrp > 0) {
             const int outs[2] = { i + n_mrp - 2, i + n_mrp - 1 };
-            if (ggml_cuda_check_fusion_memory_ranges(cgraph, i, n_mrp, outs, 2)) {
+            if (!ink_overlap(mrp.dst, mrp.a) && (!mrp.b || !ink_overlap(mrp.dst, mrp.b)) && !ink_overlap(mrp.dst, mrp.weights) &&
+                    ggml_cuda_check_fusion_memory_ranges(cgraph, i, n_mrp, outs, 2)) {
                 ggml_cuda_op_moe_reduce_par(*cuda_ctx, mrp);
                 return n_mrp - 1;
             }
