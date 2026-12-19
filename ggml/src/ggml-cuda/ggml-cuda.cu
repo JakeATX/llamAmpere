@@ -1921,6 +1921,9 @@ ggml_backend_cuda_context::~ggml_backend_cuda_context() {
     ggml_cuda_aux_events_free_ctx(this);
     ggml_cuda_set_device(device);
 
+    if (router_f32_done) {
+        CUDA_CHECK(cudaFree(router_f32_done));
+    }
     for (int * ptr : exl3_int8_counter_storage) {
         if (ptr != nullptr) {
             CUDA_CHECK(cudaFree(ptr));
@@ -20449,7 +20452,7 @@ static int ggml_cuda_try_fuse_relmerge(ggml_backend_cuda_context * ctx, ggml_cgr
     return last - i;
 }
 
-static int g_ink_fire[13] = {};
+static std::atomic<int> g_ink_fire[13] = {};
 
 // ctx == nullptr: plan only (graph_optimize, tensors not allocated yet): match, launch nothing
 static int ggml_cuda_try_fuse_inkglue(ggml_backend_cuda_context * ctx, ggml_cgraph * cgraph, int i) {
@@ -20511,7 +20514,9 @@ static int ggml_cuda_try_fuse_inkglue(ggml_backend_cuda_context * ctx, ggml_cgra
     for (int k = 0; k < 13; ++k) {
         const int n = fns[k](ctx, cgraph, i);
         if (n > 0) {
-            g_ink_fire[k] += ctx != nullptr;
+            if (ctx) {
+                g_ink_fire[k].fetch_add(1, std::memory_order_relaxed);
+            }
             return n;
         }
     }
@@ -23911,8 +23916,8 @@ static bool ggml_cuda_graph_evaluate_and_capture(
         if (dump_path && cgraph->n_nodes >= 1500 && n_stat < 64) {
             n_stat++;
             GGML_LOG_INFO("INKGLUE fired (eval-time, cumulative): situ %d wsum %d clip %d rel %d conv %d mixnorm %d mmg %d lgm %d normq %d prep %d wconv %d router %d nvfp4moe %d situq %d/%d (taken/made) dyn %d mixq %d; nodes %d\n",
-                    g_ink_fire[3], g_ink_fire[4], g_ink_fire[5], g_ink_fire[6], g_ink_fire[7], g_ink_fire[8], g_ink_fire[9],
-                    g_ink_fire[10], g_ink_fire[11], g_ink_fire[2], g_ink_fire[1], g_ink_fire[12], g_ink_fire[0], ggml_cuda_ink_situq_count(1),
+                    g_ink_fire[3].load(), g_ink_fire[4].load(), g_ink_fire[5].load(), g_ink_fire[6].load(), g_ink_fire[7].load(), g_ink_fire[8].load(), g_ink_fire[9].load(),
+                    g_ink_fire[10].load(), g_ink_fire[11].load(), g_ink_fire[2].load(), g_ink_fire[1].load(), g_ink_fire[12].load(), g_ink_fire[0].load(), ggml_cuda_ink_situq_count(1),
                     ggml_cuda_ink_situq_count(0), g_ink_fire_dyn.load(), g_ink_fire_mixq, cgraph->n_nodes);
         }
         if (dump_path && !dumped.load(std::memory_order_relaxed) && cgraph->n_nodes >= 1500) {
@@ -29379,6 +29384,13 @@ ggml_backend_t ggml_backend_cuda_init(int device) {
         int low, high;
         CUDA_CHECK(cudaDeviceGetStreamPriorityRange(&low, &high));
         CUDA_CHECK(cudaStreamCreateWithPriority(&ctx->streams[device][0], cudaStreamNonBlocking, high));
+    }
+    if (ggml_cuda_router_f32_on()) {
+        std::unique_lock<std::mutex> lock(ggml_cuda_lock);
+        ggml_cuda_lock_cv.wait(lock, [] { return ggml_cuda_lock_counter.load(std::memory_order_relaxed) == 0; });
+        ggml_cuda_set_device(device);
+        CUDA_CHECK(cudaMalloc(&ctx->router_f32_done, sizeof(unsigned int)));
+        CUDA_CHECK(cudaMemsetAsync(ctx->router_f32_done, 0, sizeof(unsigned int), ctx->stream()));
     }
 #endif
 

@@ -2286,6 +2286,9 @@ struct ggml_backend_cuda_context {
         return pool(device);
     }
 
+    // fork: captured router launches on stream zero retain this address until context teardown.
+    unsigned int * router_f32_done = nullptr;
+
     // Native safetensors EXL3 reductions can overlap across backend contexts and streams.
     int * exl3_int8_counter_storage[GGML_CUDA_MAX_STREAMS] = {};
     bool  exl3_int8_counter_init[GGML_CUDA_MAX_STREAMS]    = {};

@@ -24,7 +24,7 @@ static inline bool ggml_cuda_router_f32_on() {
 bool ggml_cuda_router_f32_supported(const ggml_tensor * w, const ggml_tensor * y, int n_expert_used, int n_rows, int cc,
                                     int warp_size);
 
-// as ggml_cuda_op_router_t (fuse-routert.cuh); returns false (launches nothing) when no counter slot is free
+// as ggml_cuda_op_router_t (fuse-routert.cuh); returns false (launches nothing) without a counter on the main stream
 bool ggml_cuda_op_router_f32(ggml_backend_cuda_context &     ctx,
                              const ggml_tensor *             w,
                              const ggml_tensor *             y,
