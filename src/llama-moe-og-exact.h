@@ -31,8 +31,9 @@ bool llama_moe_og_exact_enabled();
 // kill switch LLAMA_NANO_EXACT_PF_PROJ=0 for A/B comparison against whole-expert join.
 bool llama_moe_og_exact_proj_enabled();
 
-// Verify-aware admission for MTP verify batches (Review Section 9): default ON when LLAMA_NANO_EXACT_PF=1,
-// kill switch LLAMA_NANO_EXACT_PF_VERIFY=0. Flag-off unless LLAMA_NANO_EXACT_PF=1.
+// Verify-aware admission for MTP verify batches (Review Section 9, B5/S1/S2):
+// Default OFF even when LLAMA_NANO_EXACT_PF=1 (S1: zero VRAM staging tax on plain decode).
+// Opt in explicitly with LLAMA_NANO_EXACT_PF=1 LLAMA_NANO_EXACT_PF_VERIFY=1.
 bool llama_moe_og_exact_verify_enabled();
 
 // Temporary verify staging slot count per layer group: LLAMA_NANO_EXACT_PF_VSTAGE (default 30, clamped [0, 64]).
@@ -119,10 +120,11 @@ ggml_tensor * llama_moe_og_exact_build_wait_down(
         int32_t        n_used,
         int32_t        timeout_ms);
 
-// Build EXACT_VERIFY node (op_mode == 6, Section 9): verify-aware MTP multi-row lookup (2..6 rows on Nano).
-// Publishes all raw route IDs with GGML_MOE_OG_REC_VERIFY so the host planner admits guaranteed row-0 and
-// multi-row reused misses permanently while routing single-row speculative-only misses to temporary staging slots
-// [n_slots, n_slots + n_vstage) without evicting permanent experts or distorting ClassLRU stats.
+// Build EXACT_VERIFY node (op_mode == 6, Section 9, B5/S2): acceptance-aware MTP verify lookup.
+// Publishes all raw route IDs with GGML_MOE_OG_REC_VERIFY and explicit n_guaranteed committed prefix rows
+// (op_params[8]) so the host planner admits ONLY guaranteed-row misses permanently, stages ALL
+// speculative-only misses into temporary tail slots [n_slots, n_slots + n_vstage) with ZERO permanent
+// eviction, and defers permanent CRF/LRU/clock accounting to llama_moe_verify_commit(n_accepted_rows).
 ggml_tensor * llama_moe_og_exact_build_verify(
         ggml_context * ctx,
         ggml_tensor  * ids,
@@ -133,15 +135,15 @@ ggml_tensor * llama_moe_og_exact_build_verify(
         int32_t        layer,
         int32_t        n_slots,
         int32_t        n_used,
-        int32_t        timeout_ms);
+        int32_t        timeout_ms,
+        int32_t        n_guaranteed = 1);
 
-// Per-expert verify admission classification (Section 9.4).
+// Per-expert verify execution classification (B5: separates execution residency from permanent learning).
 enum llama_moe_og_verify_action : uint8_t {
-    LLAMA_MOE_OG_VA_HIT_TOUCH   = 0, // resident hit on row 0 or >=2 rows: protect + touch CRF/LRU
-    LLAMA_MOE_OG_VA_HIT_PASSIVE = 1, // resident hit on 1 speculative row only: protect, no CRF/LRU touch
-    LLAMA_MOE_OG_VA_ADMIT_ROW0  = 2, // non-resident on guaranteed row 0: permanent ClassLRU admission
-    LLAMA_MOE_OG_VA_ADMIT_REUSE = 3, // non-resident reused across >=2 speculative rows: permanent admission
-    LLAMA_MOE_OG_VA_STAGE_SPEC  = 4, // non-resident on 1 speculative row only: temporary staging slot
+    LLAMA_MOE_OG_VA_HIT_GUAR   = 0, // resident hit on guaranteed row [0..n_guaranteed): protect; CRF/LRU at commit
+    LLAMA_MOE_OG_VA_HIT_SPEC   = 1, // resident hit on speculative rows only: protect; CRF/LRU ONLY if row accepted
+    LLAMA_MOE_OG_VA_ADMIT_GUAR = 2, // non-resident miss on guaranteed row: permanent ClassLRU admission; CRF at commit
+    LLAMA_MOE_OG_VA_STAGE_SPEC = 3, // non-resident miss on speculative rows only (any reuse): temporary staging slot ONLY
 };
 
 struct llama_moe_og_verify_entry {
@@ -153,7 +155,9 @@ struct llama_moe_og_verify_entry {
 };
 
 // Pure classifier for MTP verify batches (n_ids = n_tokens * n_used): preserves exact row_mask,
-// row_count, first_row, and residency without mutating cache state. Returns unique active expert count.
+// row_count, first_row, and residency without mutating cache state. Speculative-only routes
+// (first_row >= n_guaranteed) are NEVER permanently admitted during verify (even if reused across
+// multiple speculative rows). Returns unique active expert count.
 int32_t llama_moe_og_verify_classify(
         const int32_t             * ids,
         int32_t                     n_ids,
@@ -161,20 +165,23 @@ int32_t llama_moe_og_verify_classify(
         int32_t                     n_expert,
         const int32_t             * slot_map_row,
         int32_t                     n_slots,
+        int32_t                     n_guaranteed,
         llama_moe_og_verify_entry * out_entries,
         int32_t                     max_entries);
 
-// Host counters for verify-aware admission (printed at exit under [NANO-EXACT-PF-VERIFY]).
+// Host counters for acceptance-aware verify admission (printed at exit under [NANO-EXACT-PF-VERIFY]).
 struct llama_moe_og_verify_stats {
-    uint64_t lookups        = 0;
-    uint64_t total_rows     = 0;
-    uint64_t hits_touch     = 0;
-    uint64_t hits_passive   = 0;
-    uint64_t admit_row0     = 0;
-    uint64_t admit_reuse    = 0;
-    uint64_t staged_spec    = 0;
-    uint64_t stage_overflow = 0;
-    uint64_t copied_bytes   = 0;
+    uint64_t lookups          = 0;
+    uint64_t total_rows       = 0;
+    uint64_t committed_rounds = 0;
+    uint64_t committed_rows   = 0;
+    uint64_t rejected_rows    = 0;
+    uint64_t hits_guar        = 0;
+    uint64_t hits_spec        = 0;
+    uint64_t admit_guar       = 0;
+    uint64_t staged_spec      = 0;
+    uint64_t stage_overflow   = 0;
+    uint64_t copied_bytes     = 0;
 };
 
 // Print exit summary of exact-PF counters (layers, cache hits, misses, exact_hits, still_missing,

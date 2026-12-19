@@ -9562,6 +9562,7 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch &     ubatch
     // own, untagged ubatch: the leaf is stored like any other row). Not armed (always, unless llama_spec_leaf_set
     // was called): the reference below is the caller's ubatch
     llama_ubatch ubatch_leaf;
+    bool use_ubatch_copy = false;
     if (spec_leaf_skip > 0 && !b1_cur.active && mctx != nullptr && ubatch_in.n_seqs == 1 && ubatch_in.n_pos == 1 &&
             ubatch_in.token != nullptr && !ubatch_in.is_mixed() &&
             llama_spec_leaf_layout::valid((int32_t) ubatch_in.n_tokens, spec_leaf_skip) &&
@@ -9569,8 +9570,28 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch &     ubatch
         ubatch_leaf = ubatch_in;
         ubatch_leaf.leaf_skip = spec_leaf_skip;
         spec_leaf_hits++;
+        use_ubatch_copy = true;
     }
-    const llama_ubatch & ubatch = ubatch_leaf.leaf_skip > 0 ? ubatch_leaf : ubatch_in;
+    // fork (NANO-EXACT-PF B5/S2): attach explicit speculative verify metadata ONLY when armed by
+    // llama_moe_verify_begin() for this exact single-sequence ubatch (one-shot auto-disarm).
+    if (moe_verify_guaranteed > 0) {
+        const bool match_verify = !b1_cur.active && mctx != nullptr &&
+                ubatch_in.n_seqs == 1 && ubatch_in.n_seqs_unq == 1 &&
+                ubatch_in.seq_id_unq != nullptr && ubatch_in.seq_id_unq[0] == moe_verify_seq_id &&
+                !ubatch_in.is_mixed() && (int32_t) ubatch_in.n_tokens == moe_verify_n_total &&
+                moe_verify_guaranteed >= 1 && moe_verify_guaranteed < (int32_t) ubatch_in.n_tokens;
+        if (match_verify) {
+            if (!use_ubatch_copy) {
+                ubatch_leaf = ubatch_in;
+                use_ubatch_copy = true;
+            }
+            ubatch_leaf.verify_guaranteed = moe_verify_guaranteed;
+        }
+        moe_verify_seq_id     = -1;
+        moe_verify_guaranteed = 0;
+        moe_verify_n_total    = 0;
+    }
+    const llama_ubatch & ubatch = use_ubatch_copy ? ubatch_leaf : ubatch_in;
     // [MU-GROUPS] GGML_CUDA_MU_GROUPS=1 / GGML_CUDA_MU_GROUPS_DRAFT=1 (default off): tell the CUDA backend how many equal-length sequences this ubatch
     // holds (their rows are contiguous per sequence), so a 9..32-row op is cut into one row group per sequence
     {
@@ -20748,6 +20769,44 @@ bool llama_tree1seq_commit(llama_context * ctx, llama_seq_id seq, const int32_t 
         return hyb->tree1seq_commit(ctx, seq, path_cols, n);
     }
     return false;
+}
+
+void llama_context::moe_verify_begin(llama_seq_id seq_id, int32_t n_guaranteed, int32_t n_total) {
+    if (moe_cache) {
+        moe_cache->og_exact_verify_commit(-1); // auto-commit only guaranteed prefix of any unclosed round
+    }
+    if (n_guaranteed >= 1 && n_total > n_guaranteed) {
+        moe_verify_seq_id     = seq_id;
+        moe_verify_guaranteed = n_guaranteed;
+        moe_verify_n_total    = n_total;
+    } else {
+        moe_verify_seq_id     = -1;
+        moe_verify_guaranteed = 0;
+        moe_verify_n_total    = 0;
+    }
+}
+
+void llama_context::moe_verify_commit(llama_seq_id seq_id, int32_t n_accepted_rows) {
+    if (moe_verify_seq_id == seq_id) {
+        moe_verify_seq_id     = -1;
+        moe_verify_guaranteed = 0;
+        moe_verify_n_total    = 0;
+    }
+    if (moe_cache) {
+        moe_cache->og_exact_verify_commit(n_accepted_rows);
+    }
+}
+
+void llama_moe_verify_begin(struct llama_context * ctx, llama_seq_id seq_id, int32_t n_guaranteed, int32_t n_total) {
+    if (ctx) {
+        ctx->moe_verify_begin(seq_id, n_guaranteed, n_total);
+    }
+}
+
+void llama_moe_verify_commit(struct llama_context * ctx, llama_seq_id seq_id, int32_t n_accepted_rows) {
+    if (ctx) {
+        ctx->moe_verify_commit(seq_id, n_accepted_rows);
+    }
 }
 
 int32_t llama_gdn_fold_ahead(llama_context * ctx, const llama_seq_id * seqs, int32_t n_seqs) {

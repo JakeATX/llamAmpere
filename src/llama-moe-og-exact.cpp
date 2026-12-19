@@ -24,8 +24,9 @@ bool llama_moe_og_exact_verify_enabled() {
     if (!llama_moe_og_exact_enabled()) {
         return false;
     }
+    // S1: default OFF even when LLAMA_NANO_EXACT_PF=1 so plain decode reserves 0 staging slots (0 MiB VRAM tax).
     const char * e = getenv("LLAMA_NANO_EXACT_PF_VERIFY");
-    return e == nullptr || e[0] == '\0' || atoi(e) != 0;
+    return e != nullptr && e[0] != '\0' && atoi(e) != 0;
 }
 
 int32_t llama_moe_og_exact_vstage_slots() {
@@ -153,9 +154,15 @@ ggml_tensor * llama_moe_og_exact_build_verify(
         int32_t        layer,
         int32_t        n_slots,
         int32_t        n_used,
-        int32_t        timeout_ms) {
-    return build_exact_node(ctx, ids, map, ctrl, ring_dev, row, layer, n_slots, n_used, timeout_ms,
+        int32_t        timeout_ms,
+        int32_t        n_guaranteed) {
+    ggml_tensor * node = build_exact_node(ctx, ids, map, ctrl, ring_dev, row, layer, n_slots, n_used, timeout_ms,
             GGML_MOE_OG_MODE_EXACT_VERIFY);
+    if (node != nullptr) {
+        const int32_t guar = n_guaranteed > 0 ? n_guaranteed : 1;
+        memcpy((int32_t *) node->op_params + 8, &guar, sizeof(guar));
+    }
+    return node;
 }
 
 int32_t llama_moe_og_verify_classify(
@@ -165,11 +172,13 @@ int32_t llama_moe_og_verify_classify(
         int32_t                     n_expert,
         const int32_t             * slot_map_row,
         int32_t                     n_slots,
+        int32_t                     n_guaranteed,
         llama_moe_og_verify_entry * out_entries,
         int32_t                     max_entries) {
     if (!ids || !out_entries || n_ids <= 0 || n_used <= 0 || n_expert <= 0 || max_entries <= 0) {
         return 0;
     }
+    const int32_t guar = n_guaranteed > 0 ? n_guaranteed : 1;
     int32_t n_uniq = 0;
     for (int32_t i = 0; i < n_ids; ++i) {
         const int32_t e = ids[i];
@@ -208,15 +217,13 @@ int32_t llama_moe_og_verify_classify(
     for (int32_t j = 0; j < n_uniq; ++j) {
         llama_moe_og_verify_entry & ent = out_entries[j];
         const bool resident = slot_map_row != nullptr && slot_map_row[ent.expert] >= 0 && slot_map_row[ent.expert] < n_slots;
+        const bool guaranteed = ent.first_row < guar;
         if (resident) {
-            ent.action = (ent.first_row == 0 || ent.row_count >= 2)
-                ? LLAMA_MOE_OG_VA_HIT_TOUCH
-                : LLAMA_MOE_OG_VA_HIT_PASSIVE;
-        } else if (ent.first_row == 0) {
-            ent.action = LLAMA_MOE_OG_VA_ADMIT_ROW0;
-        } else if (ent.row_count >= 2) {
-            ent.action = LLAMA_MOE_OG_VA_ADMIT_REUSE;
+            ent.action = guaranteed ? LLAMA_MOE_OG_VA_HIT_GUAR : LLAMA_MOE_OG_VA_HIT_SPEC;
+        } else if (guaranteed) {
+            ent.action = LLAMA_MOE_OG_VA_ADMIT_GUAR;
         } else {
+            // B5: speculative-only misses (even if reused across speculative rows) NEVER permanently admit during verify.
             ent.action = LLAMA_MOE_OG_VA_STAGE_SPEC;
         }
     }
@@ -289,27 +296,30 @@ void llama_moe_og_verify_log_summary(const llama_moe_og_verify_stats & stats) {
     if (stats.lookups == 0) {
         return;
     }
-    const uint64_t total_hits   = stats.hits_touch + stats.hits_passive;
-    const uint64_t total_misses = stats.admit_row0 + stats.admit_reuse + stats.staged_spec + stats.stage_overflow;
+    const uint64_t total_hits   = stats.hits_guar + stats.hits_spec;
+    const uint64_t total_misses = stats.admit_guar + stats.staged_spec + stats.stage_overflow;
     const uint64_t total_uniq   = total_hits + total_misses;
     const double   hit_pct      = total_uniq ? 100.0 * (double) total_hits / (double) total_uniq : 0.0;
     const double   staged_pct   = total_misses ? 100.0 * (double) stats.staged_spec / (double) total_misses : 0.0;
     const double   avg_rows     = (double) stats.total_rows / (double) stats.lookups;
     const double   mib          = (double) stats.copied_bytes / 1048576.0;
     LLAMA_LOG_WARN("llama_moe_og_exact: [NANO-EXACT-PF-VERIFY] lookups=%llu avg_rows=%.2f "
-            "uniq_hits=%llu/%llu (%.2f%%, touch=%llu passive=%llu) "
-            "misses=%llu (admit_row0=%llu admit_reuse=%llu staged_spec=%llu [%.1f%%] overflow=%llu) "
+            "commits=%llu (accepted_rows=%llu rejected_rows=%llu) "
+            "uniq_hits=%llu/%llu (%.2f%%, guar=%llu spec=%llu) "
+            "misses=%llu (admit_guar=%llu staged_spec=%llu [%.1f%%] overflow=%llu) "
             "copied_bytes=%llu (%.1f MiB)\n",
             (unsigned long long) stats.lookups,
             avg_rows,
+            (unsigned long long) stats.committed_rounds,
+            (unsigned long long) stats.committed_rows,
+            (unsigned long long) stats.rejected_rows,
             (unsigned long long) total_hits,
             (unsigned long long) total_uniq,
             hit_pct,
-            (unsigned long long) stats.hits_touch,
-            (unsigned long long) stats.hits_passive,
+            (unsigned long long) stats.hits_guar,
+            (unsigned long long) stats.hits_spec,
             (unsigned long long) total_misses,
-            (unsigned long long) stats.admit_row0,
-            (unsigned long long) stats.admit_reuse,
+            (unsigned long long) stats.admit_guar,
             (unsigned long long) stats.staged_spec,
             staged_pct,
             (unsigned long long) stats.stage_overflow,

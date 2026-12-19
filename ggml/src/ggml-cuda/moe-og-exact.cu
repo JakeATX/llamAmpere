@@ -207,10 +207,11 @@ static __global__ void k_moe_og_exact_plan(
         rec->layer   = layer;
         rec->n_ids   = n_ids;
         rec->n_used  = n_used;
-        rec->need    = miss;
-        rec->row     = row;
-        rec->n_slots = n_slots;
-        rec->flags   = 0;
+        rec->need         = miss;
+        rec->row          = row;
+        rec->n_slots      = n_slots;
+        rec->flags        = 0;
+        rec->n_guaranteed = 0;
     }
     __syncthreads();
 
@@ -1018,6 +1019,7 @@ static __global__ void k_moe_og_exact_verify_publish(
         const int32_t * __restrict__ ids,
         int n_ids,
         int n_used,
+        int n_guaranteed,
         const int32_t * __restrict__ map_base,
         int row,
         int n_expert,
@@ -1051,9 +1053,10 @@ static __global__ void k_moe_og_exact_verify_publish(
         rec->n_ids   = n_ids;
         rec->n_used  = n_used;
         rec->need    = miss ? 1 : 0;
-        rec->row     = row;
-        rec->n_slots = n_slots;
-        rec->flags   = GGML_MOE_OG_REC_VERIFY;
+        rec->row          = row;
+        rec->n_slots      = n_slots;
+        rec->flags        = GGML_MOE_OG_REC_VERIFY;
+        rec->n_guaranteed = n_guaranteed;
     }
     __syncthreads();
 
@@ -1265,11 +1268,12 @@ void ggml_cuda_moe_og_exact_verify(ggml_backend_cuda_context & ctx, ggml_tensor 
     ggml_tensor       * ctrl = dst->src[2];
 
     const int32_t * p = (const int32_t *) dst->op_params;
-    const int row        = p[0];
-    const int layer      = p[1];
-    const int n_slots    = p[2];
-    const int n_used     = p[3];
-    const int timeout_ms = p[4];
+    const int row          = p[0];
+    const int layer        = p[1];
+    const int n_slots      = p[2];
+    const int n_used       = p[3];
+    const int timeout_ms   = p[4];
+    const int n_guaranteed = p[8] > 0 ? p[8] : 1;
     int64_t ring_i = 0;
     memcpy(&ring_i, p + 6, sizeof(ring_i));
     auto * ring = (ggml_moe_og_ring *) (intptr_t) ring_i;
@@ -1294,6 +1298,7 @@ void ggml_cuda_moe_og_exact_verify(ggml_backend_cuda_context & ctx, ggml_tensor 
             (const int32_t *) ids->data,
             n_ids,
             n_used,
+            n_guaranteed,
             (const int32_t *) map->data,
             row,
             n_expert,

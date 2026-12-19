@@ -334,11 +334,18 @@ void llama_moe_og::set_verify_serve(int32_t n_vstage, verify_serve_fn fn) {
     }
 }
 
-ggml_tensor * llama_moe_og::exact_verify(ggml_context * ctx, ggml_tensor * ids, int32_t row, int32_t layer, int32_t n_slots, int32_t n_used) const {
+void llama_moe_og::record_verify_commit(uint64_t rounds, uint64_t accepted_rows, uint64_t rejected_rows) {
+    // Caller already holds mu via og_hold(false).
+    verify_stats.committed_rounds += rounds;
+    verify_stats.committed_rows   += accepted_rows;
+    verify_stats.rejected_rows    += rejected_rows;
+}
+
+ggml_tensor * llama_moe_og::exact_verify(ggml_context * ctx, ggml_tensor * ids, int32_t row, int32_t layer, int32_t n_slots, int32_t n_used, int32_t n_guaranteed) const {
     if (!exact_verify_active()) {
         return nullptr;
     }
-    return llama_moe_og_exact_build_verify(ctx, ids, map, ctrl, ring_dev, row, layer, n_slots, n_used, timeout_ms);
+    return llama_moe_og_exact_build_verify(ctx, ids, map, ctrl, ring_dev, row, layer, n_slots, n_used, timeout_ms, n_guaranteed);
 }
 
 ggml_tensor * llama_moe_og::prefetch(ggml_context * ctx, ggml_tensor * pred_ids, int32_t tgt_row, int32_t tgt_layer, int32_t n_slots) const {

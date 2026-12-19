@@ -409,12 +409,16 @@ struct moe_cache_lru {
         return true;
     }
 
-    // fork (NANO-EXACT-PF Section 9): verify-aware multi-row MTP admission planner (zero heap allocs).
-    // Protects every active expert across all rows, admits guaranteed row-0 misses and multi-row reused misses
-    // permanently via ClassLRU, stages single-row speculative-only misses into [n_slots, n_slots + n_vstage)
-    // without mutating slot_map/key_of/CRF, and advances clock by 1 (not n_tokens).
-    bool plan_verify(int32_t il, const int32_t * ids, int32_t n_ids, int32_t n_used, int32_t n_vstage,
-            std::vector<fill> & fills, int32_t * out_slots, size_t & n_hit, bool advance,
+    // fork (NANO-EXACT-PF B5, Section 9): acceptance-aware verify execution planner (zero heap allocs).
+    // Separates execution residency from permanent learning:
+    //   - Protects every active expert across all rows [0..n_rows) from eviction during verify.
+    //   - Admits ONLY guaranteed-row misses [0..n_guaranteed) permanently via ClassLRU.
+    //   - Stages ALL speculative-only misses (even if reused across speculative rows) in [n_slots, n_slots + n_vstage)
+    //     with ZERO permanent eviction and ZERO slot_map/key_of mutation; refuses overflow instead of polluting cache.
+    //   - Defers ALL permanent CRF, LRU recency promotion, and clock advancement to commit_verify_rows() once
+    //     acceptance width is actually known (rejected rows never touch CRF, LRU, or clock).
+    bool plan_verify(int32_t il, const int32_t * ids, int32_t n_ids, int32_t n_used, int32_t n_guaranteed,
+            int32_t n_vstage, std::vector<fill> & fills, int32_t * out_slots, size_t & n_hit,
             std::vector<std::pair<int32_t, int32_t>> * upd, llama_moe_og_verify_stats * vstats) {
         fills.clear();
         n_hit = 0;
@@ -427,7 +431,7 @@ struct moe_cache_lru {
         int32_t * slots = slot_map[il];
         llama_moe_og_verify_entry entries[GGML_MOE_OG_MAX_IDS];
         const int32_t n_uniq = llama_moe_og_verify_classify(
-                ids, n_ids, n_used, n_expert, slots, n_slots, entries, GGML_MOE_OG_MAX_IDS);
+                ids, n_ids, n_used, n_expert, slots, n_slots, n_guaranteed, entries, GGML_MOE_OG_MAX_IDS);
 
         for (int32_t i = 0; i < n_uniq; ++i) {
             seen[entries[i].expert] = seen_gen;
@@ -440,28 +444,19 @@ struct moe_cache_lru {
 
         for (int32_t i = 0; i < n_uniq; ++i) {
             const llama_moe_og_verify_entry & ent = entries[i];
-            const int32_t e   = ent.expert;
-            const int32_t key = make_key(il, e);
+            const int32_t e = ent.expert;
             switch (ent.action) {
-                case LLAMA_MOE_OG_VA_HIT_TOUCH:
-                    use(il, key);
-                    move(slots[e], class_of(key));
+                case LLAMA_MOE_OG_VA_HIT_GUAR:
                     n_hit++;
-                    if (vstats) { vstats->hits_touch++; }
+                    if (vstats) { vstats->hits_guar++; }
                     break;
-                case LLAMA_MOE_OG_VA_HIT_PASSIVE:
+                case LLAMA_MOE_OG_VA_HIT_SPEC:
                     n_hit++;
-                    if (vstats) { vstats->hits_passive++; }
+                    if (vstats) { vstats->hits_spec++; }
                     break;
-                case LLAMA_MOE_OG_VA_ADMIT_ROW0:
-                    use(il, key);
+                case LLAMA_MOE_OG_VA_ADMIT_GUAR:
                     perm_misses[n_perm++] = e;
-                    if (vstats) { vstats->admit_row0++; }
-                    break;
-                case LLAMA_MOE_OG_VA_ADMIT_REUSE:
-                    use(il, key);
-                    perm_misses[n_perm++] = e;
-                    if (vstats) { vstats->admit_reuse++; }
+                    if (vstats) { vstats->admit_guar++; }
                     break;
                 case LLAMA_MOE_OG_VA_STAGE_SPEC:
                     spec_misses[n_spec++] = e;
@@ -469,15 +464,10 @@ struct moe_cache_lru {
             }
         }
 
+        // B5: NEVER silently promote speculative-only misses into permanent cache slots on staging overflow.
         if (n_spec > n_vstage) {
-            const int32_t keep = n_vstage > 0 ? n_vstage : 0;
-            for (int32_t i = keep; i < n_spec; ++i) {
-                const int32_t e = spec_misses[i];
-                use(il, make_key(il, e));
-                perm_misses[n_perm++] = e;
-                if (vstats) { vstats->stage_overflow++; }
-            }
-            n_spec = keep;
+            if (vstats) { vstats->stage_overflow += (uint64_t) (n_spec - n_vstage); }
+            return false;
         }
 
         if (n_hit + (size_t) n_perm > (size_t) (n_slots - n_dead)) {
@@ -545,10 +535,39 @@ struct moe_cache_lru {
             vstats->lookups++;
             vstats->total_rows += (uint64_t) (n_used > 0 ? n_ids / n_used : 1);
         }
-        if (advance) {
-            clock[il] += 1;
-        }
         return true;
+    }
+
+    // fork (NANO-EXACT-PF B5): replay ONLY accepted verify rows [0..n_accepted_rows) into CRF, LRU recency,
+    // and layer clock (1 per accepted row). Rejected rows [n_accepted_rows..n_rows) leave zero trace.
+    // Does not modify slot_map or key_of (device map stays synchronized with zero re-upload).
+    void commit_verify_rows(int32_t il, const int32_t * ids, int32_t n_used, int32_t n_accepted_rows, bool advance) {
+        if (il < 0 || il >= (int32_t) slot_map.size() || slot_map[il] == nullptr || n_used <= 0 || n_accepted_rows <= 0) {
+            return;
+        }
+        int32_t * slots = slot_map[il];
+        for (int32_t r = 0; r < n_accepted_rows; ++r) {
+            if (++seen_gen == 0) {
+                std::fill(seen.begin(), seen.end(), 0);
+                seen_gen = 1;
+            }
+            const int32_t base = r * n_used;
+            for (int32_t j = 0; j < n_used; ++j) {
+                const int32_t e = ids[base + j];
+                if (e < 0 || e >= n_expert || seen[e] == seen_gen) {
+                    continue;
+                }
+                seen[e] = seen_gen;
+                const int32_t key = make_key(il, e);
+                use(il, key);
+                if (slots[e] >= 0 && slots[e] < n_slots) {
+                    move(slots[e], class_of(key));
+                }
+            }
+            if (advance) {
+                clock[il] += 1;
+            }
+        }
     }
 };
 
@@ -1113,7 +1132,18 @@ struct llama_moe_cache::impl {
     int32_t og_pf_k = 0;
     int32_t og_pf_budget = 0;
     int32_t n_pf = 0; // ping-pong async prefetch slots appended to each bank when ONEGRAPH prefetch is active
-    int32_t n_vstage = 0; // fork (NANO-EXACT-PF Section 9): temporary verify staging slots (shares bank tail when og_pf_k == 0)
+    int32_t n_vstage = 0; // fork (NANO-EXACT-PF B5/S1): temporary verify staging slots (0 unless LLAMA_NANO_EXACT_PF_VERIFY=1)
+    struct verify_tx_layer {
+        int32_t ig           = -1;
+        int32_t ci           = -1;
+        bool    advance      = true;
+        int32_t n_rows       = 0;
+        int32_t n_guaranteed = 1;
+        int32_t n_used       = 0;
+        int32_t ids[GGML_MOE_OG_MAX_IDS] = {};
+    };
+    std::vector<verify_tx_layer> pending_verify_tx; // protected by og->mu
+    std::atomic<bool>            has_pending_verify_tx{false};
     bool    og_pf_paused = false;
     std::mutex stats_mu; // protects stats_small / stats_large across per-device ONEGRAPH workers
     // Multi-GPU ONEGRAPH shared portable host-expert pins (declared before og_devs so pins outlive every worker)
@@ -2217,9 +2247,22 @@ struct llama_moe_cache::impl {
         }
         device & dev = devices[dev_id];
         size_t n_hit = 0;
-        if (!g.lru.plan_verify(ci, rec.ids, rec.n_ids, rec.n_used, n_vstage, dev.og_fills, out_slots, n_hit, ci == il, &upd, vstats)) {
-            GGML_ABORT("the MoE cache is too small for the verify experts selected in layer %d", il);
+        const int32_t n_rows = rec.n_ids / rec.n_used;
+        const int32_t n_guar = rec.n_guaranteed > 0 ? std::min(rec.n_guaranteed, n_rows) : 1;
+        if (!g.lru.plan_verify(ci, rec.ids, rec.n_ids, rec.n_used, n_guar, n_vstage, dev.og_fills, out_slots, n_hit, &upd, vstats)) {
+            return 0; // B2/B5: caller rejects unsatisfied miss (sticky ring->error) instead of silent cache pollution
         }
+        // B5: record per-row selections for acceptance-aware commit_verify_rows() once sampling decides accepted width.
+        verify_tx_layer tx;
+        tx.ig           = l.ig;
+        tx.ci           = ci;
+        tx.advance      = (ci == il);
+        tx.n_rows       = n_rows;
+        tx.n_guaranteed = n_guar;
+        tx.n_used       = rec.n_used;
+        memcpy(tx.ids, rec.ids, (size_t) rec.n_ids * sizeof(int32_t));
+        pending_verify_tx.push_back(tx);
+        has_pending_verify_tx.store(true, std::memory_order_release);
         if (g.lru.n_expert != og_n_expert) {
             for (auto & u : upd) {
                 const int32_t u_il = g.lru.key_layer(u.first);
@@ -2433,15 +2476,71 @@ struct llama_moe_cache::impl {
         return dev_og != nullptr && dev_og->exact_verify_active();
     }
 
-    ggml_tensor * og_exact_verify(ggml_context * ctx, ggml_tensor * ids, int32_t il, int64_t n_tokens, int64_t n_used) const {
+    int32_t og_exact_vstage_slots() const {
+        return (og_pf_k == 0 && n_pf >= n_vstage) ? n_vstage : 0;
+    }
+
+    ggml_tensor * og_exact_verify(ggml_context * ctx, ggml_tensor * ids, int32_t il, int64_t n_tokens, int64_t n_used, int32_t n_guaranteed = 1) const {
         if (!og_exact_verify_active(il) || n_tokens < 2 || n_tokens > 8 || n_used < 1 ||
+                n_guaranteed < 1 || n_guaranteed >= n_tokens ||
+                (n_tokens - n_guaranteed) * n_used > og_exact_vstage_slots() ||
                 n_tokens * n_used > GGML_MOE_OG_MAX_IDS || n_tokens * n_expert_used > GGML_MOE_OG_MAX_IDS ||
                 ids == nullptr || ggml_nelements(ids) != n_tokens * n_used) {
             return nullptr;
         }
         const group & g = groups[layers[il].ig];
         llama_moe_og * dev_og = og_for_dev(g.id);
-        return dev_og->exact_verify(ctx, ids, canon[il], il, g.n_slots, (int32_t) n_used);
+        return dev_og->exact_verify(ctx, ids, canon[il], il, g.n_slots, (int32_t) n_used, n_guaranteed);
+    }
+
+    // B5: apply permanent CRF, LRU recency, and clock updates ONLY for the accepted verify rows [0..k_acc).
+    // n_accepted_rows < 0 commits ONLY each layer's guaranteed prefix (safe auto-commit fallback if caller skipped commit).
+    void og_exact_verify_commit(int32_t n_accepted_rows) {
+        if (!has_pending_verify_tx.load(std::memory_order_acquire)) {
+            return;
+        }
+        const og_guard og_lock = og_hold(false);
+        if (pending_verify_tx.empty()) {
+            has_pending_verify_tx.store(false, std::memory_order_release);
+            return;
+        }
+        bool any_err = false;
+        for (const auto & p : og_devs) {
+            if (p && p->has_error()) {
+                any_err = true;
+                break;
+            }
+        }
+        if (!any_err) {
+            uint64_t sum_acc = 0;
+            uint64_t sum_rej = 0;
+            const size_t n_layers_tx = pending_verify_tx.size();
+            for (const auto & tx : pending_verify_tx) {
+                if (tx.ig < 0 || tx.ig >= (int32_t) groups.size()) {
+                    continue;
+                }
+                group & g = groups[tx.ig];
+                if (g.n_slots == 0) {
+                    continue;
+                }
+                const int32_t k_acc = n_accepted_rows < 0
+                    ? std::min(tx.n_guaranteed, tx.n_rows)
+                    : std::clamp(n_accepted_rows, 0, tx.n_rows);
+                g.lru.commit_verify_rows(tx.ci, tx.ids, tx.n_used, k_acc, tx.advance);
+                sum_acc += (uint64_t) k_acc;
+                sum_rej += (uint64_t) (tx.n_rows - k_acc);
+            }
+            for (auto & p : og_devs) {
+                if (p && p->exact_verify_active()) {
+                    p->record_verify_commit(1ULL,
+                            sum_acc / (uint64_t) std::max<size_t>(1, n_layers_tx),
+                            sum_rej / (uint64_t) std::max<size_t>(1, n_layers_tx));
+                    break;
+                }
+            }
+        }
+        pending_verify_tx.clear();
+        has_pending_verify_tx.store(false, std::memory_order_release);
     }
 
     // fork (ONEGRAPH): the regular paths change the maps or the banks only with the worker(s) idle and their uploads done
@@ -4058,6 +4157,7 @@ struct llama_moe_cache::impl {
     }
 
     size_t suspend() {
+        og_exact_verify_commit(-1);
         if (ploan_on && is_suspended && !is_partial) { // port: PLOAN only, off = the cand base's path
             return 0;
         }
@@ -5494,8 +5594,16 @@ bool llama_moe_cache::og_exact_verify_active(int32_t il) const {
     return pimpl->og_exact_verify_active(il);
 }
 
-ggml_tensor * llama_moe_cache::og_exact_verify(ggml_context * ctx, ggml_tensor * ids, int32_t il, int64_t n_tokens, int64_t n_expert_used) const {
-    return pimpl->og_exact_verify(ctx, ids, il, n_tokens, n_expert_used);
+int32_t llama_moe_cache::og_exact_vstage_slots() const {
+    return pimpl->og_exact_vstage_slots();
+}
+
+ggml_tensor * llama_moe_cache::og_exact_verify(ggml_context * ctx, ggml_tensor * ids, int32_t il, int64_t n_tokens, int64_t n_expert_used, int32_t n_guaranteed) const {
+    return pimpl->og_exact_verify(ctx, ids, il, n_tokens, n_expert_used, n_guaranteed);
+}
+
+void llama_moe_cache::og_exact_verify_commit(int32_t n_accepted_rows) {
+    pimpl->og_exact_verify_commit(n_accepted_rows);
 }
 
 bool llama_moe_cache::og_enabled() const {
@@ -5515,6 +5623,8 @@ void llama_moe_cache::og_check_result() {
     }
 }
 void llama_moe_cache::og_prepare() {
+    // B5: auto-commit ONLY the guaranteed prefix of any prior verify round whose caller skipped llama_moe_verify_commit().
+    pimpl->og_exact_verify_commit(-1);
     bool any_pf = false;
     for (const auto & p : pimpl->og_devs) {
         if (p && p->prefetch_active()) {

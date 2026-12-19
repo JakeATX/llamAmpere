@@ -127,7 +127,9 @@ public:
     ggml_tensor * og_exact_wait_up(ggml_context * ctx, ggml_tensor * begin_slots, int32_t il, int64_t n_tokens, int64_t n_expert_used, ggml_tensor * ids_keep = nullptr) const;
     ggml_tensor * og_exact_wait_down(ggml_context * ctx, ggml_tensor * up_slots, int32_t il, int64_t n_tokens, int64_t n_expert_used) const;
     bool          og_exact_verify_active(int32_t il) const;
-    ggml_tensor * og_exact_verify(ggml_context * ctx, ggml_tensor * ids, int32_t il, int64_t n_tokens, int64_t n_expert_used) const;
+    int32_t       og_exact_vstage_slots() const;
+    ggml_tensor * og_exact_verify(ggml_context * ctx, ggml_tensor * ids, int32_t il, int64_t n_tokens, int64_t n_expert_used, int32_t n_guaranteed = 1) const;
+    void          og_exact_verify_commit(int32_t n_accepted_rows);
     void          og_prepare();
     void          og_check_result(); // fork (ONEGRAPH): abort on a timed-out lookup before results are read
     bool          og_enabled() const; // fork (ONEGRAPH): a ONEGRAPH worker is live on any device

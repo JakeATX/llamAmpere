@@ -2044,6 +2044,7 @@ struct server_slot {
         n_sent_text    = 0;
 
         if (can_speculate()) {
+            llama_moe_verify_commit(ctx_tgt, id, 0);
             spec_draft.clear();
             spec_draft_q.clear();
             spec_i_batch.clear();
@@ -2454,6 +2455,10 @@ struct server_slot {
 
             // UZU-1T: every extra path repeats the pending prefix and the anchor on its own sequence (equal length,
             // so the verify stays one ubatch), then its own tokens
+            if (spec_i_batch[0] == leaf_batch_beg && !spec_draft.empty() && spec_tree1_b0 < 0 && !spec_leaf_armed && spec_tree.empty()) {
+                // fork (NANO-EXACT-PF B5/S2): explicit verify metadata (row 0 guaranteed, rows 1..n_draft speculative)
+                llama_moe_verify_begin(ctx_tgt, id, 1, 1 + (int32_t) spec_draft.size());
+            }
             for (auto & p : spec_tree) {
                 llama_pos pos = tree_pos_pre;
                 for (auto token : tree_prefix) {
@@ -14733,6 +14738,7 @@ private:
             SLT_DBG(slot, "add accepted tokens: sampled=%d, ids.size=%zu, n_draft=%zu\n", slot.sampled, ids.size(), n_draft);
 
             slot.mem.seq_rm(slot.id, slot.prompt.tokens.pos_next(), -1);
+            llama_moe_verify_commit(ctx_tgt, slot.id, 1 + (int32_t) n_accepted);
             if (llama_memory_seq_pos_max(llama_get_memory(ctx_tgt), slot.id) + 1 == slot.prompt.tokens.pos_next()) {
                 slot.sj_kvarn_accepted_end = slot.prompt.tokens.pos_next();
             }

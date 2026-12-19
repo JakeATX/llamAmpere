@@ -741,6 +741,13 @@ extern "C" {
     // disarms; returns how many ubatches ran with the leaf since llama_spec_leaf_set (the caller expects exactly 1,
     // anything else means the leaf row was decoded as a plain chain row and must not be used)
     LLAMA_API int32_t  llama_spec_leaf_end(struct llama_context * ctx);
+    // fork (NANO-EXACT-PF B5/S2): explicit speculative verify transaction hooks for the MoE expert cache.
+    // llama_moe_verify_begin marks the next single-sequence ubatch of seq_id with n_total rows and n_guaranteed
+    // committed prefix rows as speculative verification (one-shot, auto-disarms on use).
+    // llama_moe_verify_commit applies permanent CRF/LRU/clock updates ONLY for the n_accepted_rows actually
+    // committed (0..n_total), keeping rejected draft rows out of permanent replacement statistics.
+    LLAMA_API void     llama_moe_verify_begin (struct llama_context * ctx, llama_seq_id seq_id, int32_t n_guaranteed, int32_t n_total);
+    LLAMA_API void     llama_moe_verify_commit(struct llama_context * ctx, llama_seq_id seq_id, int32_t n_accepted_rows);
     // [FOLDAHEAD] LLAMA_GDN_FOLD_AHEAD=1 only (a no-op returning 0 otherwise, or without --gdn-replay): fold the
     // accepted prefix of each listed seq's pending GDN replay into its checkpoint, launched asynchronously on a
     // separate (lowest-priority) stream of the GPU that holds the recurrent rows, so it overlaps what the caller runs

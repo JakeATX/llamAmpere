@@ -109,6 +109,11 @@ struct llama_ubatch {
     // TREELITE-b (llama-spec-leaf.h): > 0 = the last row is a tree leaf that does not see the leaf_skip rows before
     // it. Only llama_context::process_ubatch sets it, on its own copy of the ubatch (llama_spec_leaf_set); 0 = a chain
     int32_t leaf_skip = 0;
+
+    // fork (NANO-EXACT-PF B5/S2): explicit speculative verify metadata set ONLY by llama_moe_verify_begin().
+    // 0 = ordinary batch (short prompt / multi-seq / plain decode); >= 1 = guaranteed committed prefix rows
+    // [0..verify_guaranteed) with rows [verify_guaranteed..n_tokens) speculative until llama_moe_verify_commit().
+    int32_t verify_guaranteed = 0;
 };
 
 // crash if a mixed ubatch reaches code that expects only tokens or only embd

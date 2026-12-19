@@ -655,6 +655,13 @@ public:
     llama_pos spec_leaf_pos  = -1;
     int32_t   spec_leaf_hits = 0;
 
+    // fork (NANO-EXACT-PF B5/S2): one-shot armed speculative verify metadata for next matching ubatch
+    llama_seq_id moe_verify_seq_id     = -1;
+    int32_t      moe_verify_guaranteed = 0;
+    int32_t      moe_verify_n_total    = 0;
+    void moe_verify_begin(llama_seq_id seq_id, int32_t n_guaranteed, int32_t n_total);
+    void moe_verify_commit(llama_seq_id seq_id, int32_t n_accepted_rows);
+
 private:
     bool inkkv_dual_reserve_busy = false; // graph_reserve: INKKV v2 one- + several-sequence reserve in progress
     // Declared before moe_cache: ONEGRAPH's destructor synchronizes these backends.

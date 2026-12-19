@@ -155,9 +155,10 @@ static __global__ void k_moe_og_publish(const int32_t * __restrict__ ids, int n_
         rec->n_ids   = n_ids;
         rec->n_used  = n_used;
         rec->need    = miss ? 1 : 0;
-        rec->row     = row;
-        rec->n_slots = n_slots;
-        rec->flags   = 0;
+        rec->row          = row;
+        rec->n_slots      = n_slots;
+        rec->flags        = 0;
+        rec->n_guaranteed = 0;
     }
     __syncthreads();
     const unsigned long long seq = s_seq;

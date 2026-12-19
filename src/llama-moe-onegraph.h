@@ -67,6 +67,8 @@ struct llama_moe_og {
 
     // Configure verify-aware MTP multi-row admission callback and staging slot budget (Section 9).
     void set_verify_serve(int32_t n_vstage, verify_serve_fn fn);
+    void record_verify_commit(uint64_t rounds, uint64_t accepted_rows, uint64_t rejected_rows);
+    bool has_error() const { return ring != nullptr && ggml_moe_og_load_acq(&ring->error) != 0; }
 
     // the lookup node of layer visit `layer` (map row `row`) for ids [n_ids]
     ggml_tensor * slots(ggml_context * ctx, ggml_tensor * ids, int32_t row, int32_t layer, int32_t n_slots, int32_t n_used) const;
@@ -77,7 +79,7 @@ struct llama_moe_og {
     ggml_tensor * exact_wait(ggml_context * ctx, ggml_tensor * begin_slots, int32_t row, int32_t layer, int32_t n_slots, int32_t n_used, ggml_tensor * ids_keep = nullptr) const;
     ggml_tensor * exact_wait_up(ggml_context * ctx, ggml_tensor * begin_slots, int32_t row, int32_t layer, int32_t n_slots, int32_t n_used, ggml_tensor * ids_keep = nullptr) const;
     ggml_tensor * exact_wait_down(ggml_context * ctx, ggml_tensor * up_slots, int32_t row, int32_t layer, int32_t n_slots, int32_t n_used) const;
-    ggml_tensor * exact_verify(ggml_context * ctx, ggml_tensor * ids, int32_t row, int32_t layer, int32_t n_slots, int32_t n_used) const;
+    ggml_tensor * exact_verify(ggml_context * ctx, ggml_tensor * ids, int32_t row, int32_t layer, int32_t n_slots, int32_t n_used, int32_t n_guaranteed = 1) const;
 
     // pause/resume the async prefetch copy-stream worker around bank suspend/resize/resume
     void pf_pause();

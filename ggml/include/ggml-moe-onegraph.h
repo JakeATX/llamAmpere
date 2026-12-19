@@ -141,8 +141,8 @@ struct ggml_moe_og_rec {
     int32_t  row;       // slot map row (canonical layer index)
     int32_t  n_slots;   // cached slots for this layer group
     int32_t  ids[GGML_MOE_OG_MAX_IDS];
-    int32_t  flags;     // GGML_MOE_OG_REC_* request flags (0 for legacy/N=1)
-    int32_t  pad_req;
+    int32_t  flags;        // GGML_MOE_OG_REC_* request flags (0 for legacy/N=1)
+    int32_t  n_guaranteed; // B5/S2: guaranteed committed prefix rows [0..n_guaranteed) for verify batches
     // response (host), valid once done == seq
     uint64_t done;
     int32_t  n_copy;
@@ -247,8 +247,9 @@ static inline uint64_t ggml_moe_og_poll(const volatile struct ggml_moe_og_ring *
         out->n_used  = rec->n_used;
         out->need    = rec->need;
         out->row     = rec->row;
-        out->n_slots = rec->n_slots;
-        out->flags   = rec->flags;
+        out->n_slots      = rec->n_slots;
+        out->flags        = rec->flags;
+        out->n_guaranteed = rec->n_guaranteed;
         const int n = out->n_ids < 0 ? 0 : out->n_ids > GGML_MOE_OG_MAX_IDS ? GGML_MOE_OG_MAX_IDS : out->n_ids;
         for (int i = 0; i < n; ++i) {
             out->ids[i] = rec->ids[i];
