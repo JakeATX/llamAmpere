@@ -17691,9 +17691,9 @@ static int ggml_cuda_try_fuse_ink_router(ggml_backend_cuda_context * ctx, ggml_c
                 return 0;
             }
         }
-        // SMALLGEMV takes precedence within the MMVF route.
+        // The small GEMV and joint gate paths can replace MMVF at K=2048.
         static const bool small_gemv = ggml_cuda_env_flag("GGML_CUDA_SMALLGEMV");
-        if (small_gemv && w->ne[0] == 2048 && n_rows <= 4) {
+        if (w->ne[0] == 2048 && n_rows <= 4 && (small_gemv || ggml_cuda_routergate_enabled())) {
             return 0;
         }
         if (ctx) {
