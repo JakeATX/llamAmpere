@@ -17090,19 +17090,21 @@ struct test_nano_q8mv_graph_opt : public test_case {
 
         const int64_t K = 3072;
         const int64_t M = 1024;
-        ggml_init_params wp = { ggml_tensor_overhead() * 8, nullptr, true };
+        ggml_init_params wp = { ggml_tensor_overhead() * 12, nullptr, true };
         ggml_context_ptr wctx(ggml_init(wp));
         ggml_tensor * w0 = ::ggml_new_tensor_2d(wctx.get(), GGML_TYPE_Q8_0, K, M);
         ggml_tensor * w1 = ::ggml_new_tensor_2d(wctx.get(), GGML_TYPE_Q8_0, K, M);
+        ggml_tensor * w2 = ::ggml_new_tensor_2d(wctx.get(), GGML_TYPE_Q8_0, K, M);
         ggml_set_nano_q8mv_weight(w0);
         ggml_set_nano_q8mv_weight(w1);
+        ggml_set_nano_q8mv_weight(w2);
         ggml_backend_buffer_ptr wbuf(ggml_backend_alloc_ctx_tensors(wctx.get(), be_opt.get()));
         if (!wbuf) {
             printf("[NANO_Q8MV:graph_opt] weight alloc failed ");
             return false;
         }
         ggml_backend_buffer_set_usage(wbuf.get(), GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
-        auto fill_q8 = [&](ggml_tensor * wt, uint32_t seed) {
+        auto fill_q8 = [&](ggml_tensor * wt, uint32_t seed) -> std::vector<uint8_t> {
             std::mt19937 rng(seed);
             std::uniform_real_distribution<float> dist(-0.5f, 0.5f);
             std::vector<float> tmp((size_t) ggml_nelements(wt));
@@ -17110,9 +17112,11 @@ struct test_nano_q8mv_graph_opt : public test_case {
             std::vector<uint8_t> qb(ggml_nbytes(wt));
             ggml_quantize_chunk(GGML_TYPE_Q8_0, tmp.data(), qb.data(), 0, wt->ne[1], wt->ne[0], nullptr);
             ggml_backend_tensor_set(wt, qb.data(), 0, qb.size());
+            return qb;
         };
-        fill_q8(w0, 0x8101u);
-        fill_q8(w1, 0x8102u);
+        const std::vector<uint8_t> h_w0 = fill_q8(w0, 0x8101u);
+        const std::vector<uint8_t> h_w1 = fill_q8(w1, 0x8102u);
+        const std::vector<uint8_t> h_w2 = fill_q8(w2, 0x8103u);
 
         ggml_init_params ip = { ggml_tensor_overhead() * 8, nullptr, true };
         ggml_context_ptr ictx(ggml_init(ip));
@@ -17128,6 +17132,62 @@ struct test_nano_q8mv_graph_opt : public test_case {
         ggml_backend_tensor_set(x, hx.data(), 0, hx.size() * sizeof(float));
         ggml_backend_tensor_set(g, hg.data(), 0, hg.size() * sizeof(float));
 
+        // Exact CPU FP32 reference for rms_norm(x)*g and Q8_0 mat-vec products.
+        std::vector<float> h_xn((size_t) K);
+        {
+            double ss = 0.0;
+            for (int64_t j = 0; j < K; ++j) { ss += (double) hx[(size_t) j] * (double) hx[(size_t) j]; }
+            const double inv_rms = 1.0 / sqrt(ss / (double) K + 1e-5);
+            for (int64_t j = 0; j < K; ++j) { h_xn[(size_t) j] = (float) ((double) hx[(size_t) j] * inv_rms * (double) hg[(size_t) j]); }
+        }
+        auto cpu_q8_mv = [&](const std::vector<uint8_t> & hw) -> std::vector<float> {
+            std::vector<float> out((size_t) M, 0.0f);
+            const int64_t qk  = ggml_blck_size(GGML_TYPE_Q8_0);
+            const size_t  bsz = ggml_type_size(GGML_TYPE_Q8_0);
+            const size_t  rb  = ggml_row_size(GGML_TYPE_Q8_0, K);
+            const int64_t nb  = K / qk;
+            for (int64_t r = 0; r < M; ++r) {
+                const uint8_t * rp = hw.data() + (size_t) r * rb;
+                double acc = 0.0;
+                for (int64_t b = 0; b < nb; ++b) {
+                    const uint8_t * bp = rp + (size_t) b * bsz;
+                    ggml_fp16_t hd;
+                    memcpy(&hd, bp, sizeof(hd));
+                    const double d = (double) ggml_fp16_to_fp32(hd);
+                    const int8_t * qs = (const int8_t *) (bp + sizeof(hd));
+                    double bs = 0.0;
+                    for (int64_t q = 0; q < qk; ++q) {
+                        bs += (double) qs[q] * (double) h_xn[(size_t) (b * qk + q)];
+                    }
+                    acc += d * bs;
+                }
+                out[(size_t) r] = (float) acc;
+            }
+            return out;
+        };
+        const std::vector<float> ref_y0 = cpu_q8_mv(h_w0);
+        const std::vector<float> ref_y1 = cpu_q8_mv(h_w1);
+        const std::vector<float> ref_y2 = cpu_q8_mv(h_w2);
+        auto check_out_nmse = [](const std::vector<float> & ref, const std::vector<float> & got,
+                                 double limit, const char * lbl) -> bool {
+            double sse = 0.0, sref = 0.0;
+            for (size_t i = 0; i < ref.size(); ++i) {
+                if (!std::isfinite(got[i])) {
+                    printf("[NANO_Q8MV:graph_opt:%s] non-finite output at %zu ", lbl, i);
+                    return false;
+                }
+                const double d = (double) got[i] - (double) ref[i];
+                sse  += d * d;
+                sref += (double) ref[i] * (double) ref[i];
+            }
+            const double nmse = sref > 0.0 ? sse / sref : sse;
+            if (nmse > limit) {
+                printf("[NANO_Q8MV:graph_opt:%s] NMSE %.6g > %.6g ", lbl, nmse, limit);
+                return false;
+            }
+            return true;
+        };
+
         ggml_backend_t backends[2] = { be_opt.get(), be_cpu.get() };
         ggml_backend_sched_t sched = ggml_backend_sched_new(backends, nullptr, 2, 64, false, true);
         if (!sched) {
@@ -17140,6 +17200,7 @@ struct test_nano_q8mv_graph_opt : public test_case {
             ggml_init_params gp = { ggml_tensor_overhead() * 16 + ggml_graph_overhead_custom(16, false), nullptr, true };
             ggml_context_ptr gctx(ggml_init(gp));
             ggml_tensor * xn  = ggml_mul(gctx.get(), ggml_rms_norm(gctx.get(), x, 1e-5f), g);
+            ggml_set_name(xn, "attn_norm-0");
             ggml_tensor * out = ggml_mul_mat(gctx.get(), w0, xn);
             ggml_set_output(out);
             ggml_cgraph * cg = ggml_new_graph_custom(gctx.get(), 16, false);
@@ -17179,6 +17240,12 @@ struct test_nano_q8mv_graph_opt : public test_case {
                 printf("[NANO_Q8MV:graph_opt] linear sched compute failed ");
                 return false;
             }
+            std::vector<float> got_lin((size_t) M);
+            ggml_backend_tensor_get(out, got_lin.data(), 0, got_lin.size() * sizeof(float));
+            if (!check_out_nmse(ref_y0, got_lin, 5e-4, "linear")) {
+                ggml_backend_sched_free(sched);
+                return false;
+            }
             const nano_q8mv_route_counts d = nano_q8mv_route_counts::diff(c1, c0);
             if (env_st.active && dev_ok) {
                 if (env_st.nq_eff && d.v[6] <= 0) {
@@ -17199,18 +17266,36 @@ struct test_nano_q8mv_graph_opt : public test_case {
             }
         }
 
-        // Case 2: Parallel branching graph (two independent MUL_MAT branches from xn joining at ADD ->
-        // graph_optimize emits real concurrent_events under GRAPH_OPT=1 + graphs enabled, suppressing INKGLUE).
+        // Case 2: Parallel 3-branch QKV-style graph from a named "attn_norm-0" root:
+        //   - Exactly 3 outgoing MUL_MAT branches scheduled before the first join (satisfies GRAPH_OPT
+        //     min_fan_out == max_fan_out == 3, strstr(name, "attn_norm"), and join_idx - fork_idx - 1 == 3).
+        //   - Joined via GGML_OP_MUL (not ADD/GLU), keeping ink_normq and nano_q8mv_group eligible when
+        //     GRAPH_OPT does not emit concurrent_events.
         {
-            ggml_init_params gp = { ggml_tensor_overhead() * 24 + ggml_graph_overhead_custom(24, false), nullptr, true };
+            ggml_init_params gp = { ggml_tensor_overhead() * 32 + ggml_graph_overhead_custom(32, false), nullptr, true };
             ggml_context_ptr gctx(ggml_init(gp));
-            ggml_tensor * xn  = ggml_mul(gctx.get(), ggml_rms_norm(gctx.get(), x, 1e-5f), g);
-            ggml_tensor * y0  = ggml_mul_mat(gctx.get(), w0, xn);
-            ggml_tensor * y1  = ggml_mul_mat(gctx.get(), w1, xn);
-            ggml_tensor * out = ggml_add(gctx.get(), y0, y1);
+            ggml_tensor * norm = ggml_rms_norm(gctx.get(), x, 1e-5f);
+            ggml_tensor * xn   = ggml_mul(gctx.get(), norm, g);
+            ggml_set_name(xn, "attn_norm-0");
+            ggml_tensor * y0   = ggml_mul_mat(gctx.get(), w0, xn);
+            ggml_tensor * y1   = ggml_mul_mat(gctx.get(), w1, xn);
+            ggml_tensor * y2   = ggml_mul_mat(gctx.get(), w2, xn);
+            ggml_tensor * m01  = ggml_mul(gctx.get(), y0, y1);
+            ggml_tensor * out  = ggml_mul(gctx.get(), m01, y2);
             ggml_set_output(out);
-            ggml_cgraph * cg = ggml_new_graph_custom(gctx.get(), 24, false);
+            ggml_cgraph * cg = ggml_new_graph_custom(gctx.get(), 32, false);
+            // Expand all 3 projections before the first join so cg->nodes is [norm, xn, y0, y1, y2, m01, out].
+            ggml_build_forward_expand(cg, y0);
+            ggml_build_forward_expand(cg, y1);
+            ggml_build_forward_expand(cg, y2);
             ggml_build_forward_expand(cg, out);
+            if (cg->n_nodes != 7 || cg->nodes[0] != norm || cg->nodes[1] != xn ||
+                    cg->nodes[2] != y0 || cg->nodes[3] != y1 || cg->nodes[4] != y2 ||
+                    cg->nodes[5] != m01 || cg->nodes[6] != out) {
+                ggml_backend_sched_free(sched);
+                printf("[NANO_Q8MV:graph_opt] unexpected 3-branch node schedule (n=%d) ", cg->n_nodes);
+                return false;
+            }
             ggml_backend_sched_reset(sched);
             if (!ggml_backend_sched_alloc_graph(sched, cg)) {
                 ggml_backend_sched_free(sched);
@@ -17225,7 +17310,7 @@ struct test_nano_q8mv_graph_opt : public test_case {
             }
             if (env_st.gopt_eff && graphs_compiled && !conc_par) {
                 ggml_backend_sched_free(sched);
-                printf("[NANO_Q8MV:graph_opt] branching graph under GRAPH_OPT=1 did not emit concurrent_events ");
+                printf("[NANO_Q8MV:graph_opt] 3-branch attn_norm graph under GRAPH_OPT=1 did not emit concurrent_events ");
                 return false;
             }
             nano_q8mv_route_counts c0, c1;
@@ -17246,30 +17331,52 @@ struct test_nano_q8mv_graph_opt : public test_case {
                 printf("[NANO_Q8MV:graph_opt] parallel sched compute failed ");
                 return false;
             }
+            bool conc_after = false;
+            if (!nano_q8mv_get_concurrent_events(be_opt.get(), conc_after)) {
+                ggml_backend_sched_free(sched);
+                printf("[NANO_Q8MV:graph_opt] missing post-compute concurrent_events proc ");
+                return false;
+            }
+            if (conc_par && !conc_after) {
+                ggml_backend_sched_free(sched);
+                printf("[NANO_Q8MV:graph_opt] concurrent_events was invalidated during compute ");
+                return false;
+            }
+            std::vector<float> got_par((size_t) M), ref_par((size_t) M);
+            ggml_backend_tensor_get(out, got_par.data(), 0, got_par.size() * sizeof(float));
+            for (size_t idx = 0; idx < ref_par.size(); ++idx) {
+                ref_par[idx] = (float) ((double) ref_y0[idx] * (double) ref_y1[idx] * (double) ref_y2[idx]);
+            }
+            if (!check_out_nmse(ref_par, got_par, 5e-3, "parallel_3branch")) {
+                ggml_backend_sched_free(sched);
+                return false;
+            }
             const nano_q8mv_route_counts d = nano_q8mv_route_counts::diff(c1, c0);
             if (env_st.active && dev_ok) {
                 if (conc_par) {
-                    if (d.v[6] != 0 || d.v[1] != 0 || d.v[0] < 2) {
+                    if (d.v[6] != 0 || d.v[1] != 0 || d.v[2] != 0 || d.v[0] < 3) {
                         ggml_backend_sched_free(sched);
-                        printf("[NANO_Q8MV:graph_opt] concurrent_events graph route mismatch (nq=%lld grp=%lld single=%lld) ",
-                               (long long) d.v[6], (long long) d.v[1], (long long) d.v[0]);
+                        printf("[NANO_Q8MV:graph_opt] concurrent_events graph route mismatch (nq=%lld grp=%lld c3=%lld single=%lld) ",
+                               (long long) d.v[6], (long long) d.v[1], (long long) d.v[2], (long long) d.v[0]);
                         return false;
                     }
                 } else if (env_st.nq_eff) {
                     if (d.v[6] <= 0) {
                         ggml_backend_sched_free(sched);
-                        printf("[NANO_Q8MV:graph_opt] non-concurrent parallel graph did not run nano_q8mv_normq ");
+                        printf("[NANO_Q8MV:graph_opt] non-concurrent 3-branch graph did not run nano_q8mv_normq ");
                         return false;
                     }
                 } else if (env_st.fuse_on) {
-                    if (d.v[1] <= 0) {
+                    if (d.v[6] != 0 || d.v[1] <= 0) {
                         ggml_backend_sched_free(sched);
-                        printf("[NANO_Q8MV:graph_opt] non-concurrent parallel graph did not run nano_q8mv_group with normq off ");
+                        printf("[NANO_Q8MV:graph_opt] non-concurrent 3-branch graph did not run nano_q8mv_group with normq off (nq=%lld grp=%lld) ",
+                               (long long) d.v[6], (long long) d.v[1]);
                         return false;
                     }
-                } else if (d.v[0] < 2) {
+                } else if (d.v[6] != 0 || d.v[1] != 0 || d.v[0] < 3) {
                     ggml_backend_sched_free(sched);
-                    printf("[NANO_Q8MV:graph_opt] unfused parallel graph did not run nano_q8mv_single>=2 ");
+                    printf("[NANO_Q8MV:graph_opt] unfused 3-branch graph did not run nano_q8mv_single>=3 (nq=%lld grp=%lld single=%lld) ",
+                           (long long) d.v[6], (long long) d.v[1], (long long) d.v[0]);
                     return false;
                 }
             } else if (d.v[7] != 0) {

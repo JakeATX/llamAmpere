@@ -1138,6 +1138,66 @@ static void test_shouldfix5_alignment_and_compiled_arch_contract() {
     NANO_CHECK( ggml_nano_q8mv_arch_ok(860, 860, 32));
 }
 
+// Pure-CPU topology verification for the GRAPH_OPT 3-branch regression:
+// verifies exact node schedule [RMS_NORM, MUL("attn_norm-0"), MUL_MAT x3, MUL, MUL],
+// fan-out == 3 on attn_norm-0, join_idx - fork_idx - 1 == 3, and non-ADD/non-GLU immediate consumer
+// so both GRAPH_OPT concurrent streams and NORMQ / grouped fallback fusions match.
+static void test_graph_opt_three_branch_topology() {
+    ggml_init_params p = { ggml_tensor_overhead() * 32 + ggml_graph_overhead_custom(32, false), nullptr, true };
+    ggml_context_ptr ctx(ggml_init(p));
+    NANO_CHECK(ctx != nullptr);
+    if (!ctx) {
+        return;
+    }
+
+    ggml_tensor * w0   = ggml_new_tensor_2d(ctx.get(), GGML_TYPE_Q8_0, 3072, 1024);
+    ggml_tensor * w1   = ggml_new_tensor_2d(ctx.get(), GGML_TYPE_Q8_0, 3072, 1024);
+    ggml_tensor * w2   = ggml_new_tensor_2d(ctx.get(), GGML_TYPE_Q8_0, 3072, 1024);
+    ggml_tensor * x    = ggml_new_tensor_2d(ctx.get(), GGML_TYPE_F32,  3072, 1);
+    ggml_tensor * g    = ggml_new_tensor_1d(ctx.get(), GGML_TYPE_F32,  3072);
+    ggml_tensor * norm = ggml_rms_norm(ctx.get(), x, 1e-5f);
+    ggml_tensor * xn   = ggml_mul(ctx.get(), norm, g);
+    ggml_set_name(xn, "attn_norm-0");
+    ggml_tensor * y0   = ggml_mul_mat(ctx.get(), w0, xn);
+    ggml_tensor * y1   = ggml_mul_mat(ctx.get(), w1, xn);
+    ggml_tensor * y2   = ggml_mul_mat(ctx.get(), w2, xn);
+    ggml_tensor * m01  = ggml_mul(ctx.get(), y0, y1);
+    ggml_tensor * out  = ggml_mul(ctx.get(), m01, y2);
+
+    ggml_cgraph * cg = ggml_new_graph_custom(ctx.get(), 32, false);
+    ggml_build_forward_expand(cg, y0);
+    ggml_build_forward_expand(cg, y1);
+    ggml_build_forward_expand(cg, y2);
+    ggml_build_forward_expand(cg, out);
+
+    NANO_CHECK(ggml_graph_n_nodes(cg) == 7);
+    if (ggml_graph_n_nodes(cg) != 7) {
+        return;
+    }
+    NANO_CHECK(ggml_graph_node(cg, 0) == norm && ggml_graph_node(cg, 0)->op == GGML_OP_RMS_NORM);
+    NANO_CHECK(ggml_graph_node(cg, 1) == xn   && std::strstr(xn->name, "attn_norm") != nullptr);
+    NANO_CHECK(ggml_graph_node(cg, 2) == y0   && ggml_graph_node(cg, 2)->op == GGML_OP_MUL_MAT);
+    NANO_CHECK(ggml_graph_node(cg, 3) == y1   && ggml_graph_node(cg, 3)->op == GGML_OP_MUL_MAT);
+    NANO_CHECK(ggml_graph_node(cg, 4) == y2   && ggml_graph_node(cg, 4)->op == GGML_OP_MUL_MAT);
+    NANO_CHECK(ggml_graph_node(cg, 5) == m01  && m01->op == GGML_OP_MUL && m01->op != GGML_OP_ADD && m01->op != GGML_OP_GLU);
+    NANO_CHECK(ggml_graph_node(cg, 6) == out  && out->op == GGML_OP_MUL);
+
+    int fan_out_xn = 0;
+    for (int i = 0; i < ggml_graph_n_nodes(cg); ++i) {
+        ggml_tensor * n = ggml_graph_node(cg, i);
+        if (ggml_nrows(n) <= 1) {
+            for (int s = 0; s < GGML_MAX_SRC; ++s) {
+                if (n->src[s] == xn) {
+                    ++fan_out_xn;
+                }
+            }
+        }
+    }
+    NANO_CHECK(fan_out_xn == 3);
+    // fork_idx=1, join_idx=5 -> 5 - 1 - 1 == 3 == total branch nodes.
+    NANO_CHECK(5 - 1 - 1 == fan_out_xn);
+}
+
 int main() {
     ggml_backend_load_all();
     if (getenv("NANO_Q8MV_PC_CHILD_ROLE") != nullptr) {
@@ -1155,6 +1215,7 @@ int main() {
     test_activation_quant_non_bit_identity();
     test_blocker6_three_way_rounding_discriminator();
     test_shouldfix5_alignment_and_compiled_arch_contract();
+    test_graph_opt_three_branch_topology();
 
     if (g_fail > 0) {
         std::fprintf(stderr, "test-nano-q8mv-cpu: %d passed, %d FAILED\n", g_pass, g_fail);
