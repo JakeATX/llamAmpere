@@ -50757,6 +50757,10 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
 
                 for (bool swapped : {false, true}) {
                     test_cases.emplace_back(new test_glu((ggml_glu_op) op, type, { 128, 2, 2, 2 }, v, swapped));
+                    // [UNARY-VEC] widths at the vector (4 / 8 elements) and block (256 vectors) boundaries, odd row counts
+                    for (int64_t w : {7, 8, 9, 2047, 2048, 2049}) {
+                        test_cases.emplace_back(new test_glu((ggml_glu_op) op, type, { w * 2, 3, 1, 1 }, v, swapped));
+                    }
                     test_cases.emplace_back(new test_glu((ggml_glu_op) op, type, { 5, 7, 11, 13 }, v, swapped));
                 }
 

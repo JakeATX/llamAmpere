@@ -1,6 +1,7 @@
 #pragma once
 
-// [UNARY-VEC] 16-byte vector variants of the contiguous unary kernels and of the gated (GLU) kernels of unary.cu
+// [UNARY-VEC] 16-byte vector variants of the contiguous unary kernels (flattened element count, any contiguous shape) and of the
+// gated (GLU) kernels (whole rows) of unary.cu
 // (GGML_CUDA_UNARY_VEC=1, default off). The scalar kernels move one element per thread and the gated one runs a 64-bit
 // division and modulo per element to find its row; here a thread owns V = 16 / sizeof(T) consecutive elements of one row,
 // the row is the grid's y coordinate, and loads and stores are single 16-byte accesses. Each element still goes through the

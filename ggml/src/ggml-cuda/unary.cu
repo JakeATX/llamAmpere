@@ -178,6 +178,8 @@ void ggml_cuda_op_unary(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
     GGML_ASSERT(src0->type == GGML_TYPE_F32 || src0->type == GGML_TYPE_F16 || src0->type == GGML_TYPE_BF16);
     GGML_ASSERT(src0->type == dst->type);
 
+    GGML_ASSERT(ggml_nelements(src0) <= INT_MAX); // the kernels count elements in int
+
     if (ggml_is_contiguous(src0)) {
         if (src0->type == GGML_TYPE_F16) {
             unary_cuda<op>((const half *)src0_d, (half *)dst_d, ggml_nelements(src0), stream);
@@ -731,6 +733,7 @@ static void ggml_cuda_op_unary_mul_impl(ggml_backend_cuda_context & ctx, ggml_te
     GGML_ASSERT(unary_src->type == GGML_TYPE_F32 || unary_src->type == GGML_TYPE_F16 || unary_src->type == GGML_TYPE_BF16);
     GGML_ASSERT(unary_src->type == other_src->type);
     GGML_ASSERT(unary_src->type == mul_node->type);
+    GGML_ASSERT(ggml_is_contiguous(mul_node));
 
     cudaStream_t stream = ctx.stream();
 
@@ -780,6 +783,7 @@ void ggml_cuda_op_relu_sqr(ggml_backend_cuda_context & ctx, ggml_tensor * relu_n
     GGML_ASSERT(src->type == GGML_TYPE_F32 || src->type == GGML_TYPE_F16);
     GGML_ASSERT(src->type == sqr_node->type);
 
+    GGML_ASSERT(ggml_nelements(src) <= INT_MAX); // the kernels count elements in int
     const int k = ggml_nelements(src);
     if (src->type == GGML_TYPE_F16) {
         unary_cuda<op_relu_sqr>((const half *)src->data, (half *)sqr_node->data, k, stream);

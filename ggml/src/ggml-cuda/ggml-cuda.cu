@@ -12459,7 +12459,8 @@ static bool ggml_cuda_can_fuse(const struct ggml_cgraph *                cgraph,
         if (other->type != unary->type) {
             return false;
         }
-        if (!ggml_is_contiguous_1(other) || !ggml_is_contiguous_1(unary->src[0]) || !ggml_are_same_shape(other, unary)) {
+        if (!ggml_is_contiguous_1(other) || !ggml_is_contiguous_1(unary->src[0]) || !ggml_are_same_shape(other, unary) ||
+            !ggml_is_contiguous(mul)) { // the kernels write the output packed (row * ne0): a padded in-place MUL output is not theirs
             return false;
         }
 
