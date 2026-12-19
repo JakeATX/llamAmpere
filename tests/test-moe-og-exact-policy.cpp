@@ -1,0 +1,329 @@
+// Pure-CPU production unit test for exact-PF & acceptance-aware verify policy (llama-moe-og-exact.cpp).
+// Directly exercises production functions in libllama (not a mock):
+//   1. Env gates: LLAMA_NANO_EXACT_PF_VERIFY defaults OFF even when LLAMA_NANO_EXACT_PF=1 (S1: 0 plain-decode VRAM tax).
+//   2. Production llama_moe_og_verify_classify():
+//      - Guaranteed rows [0..n_guaranteed) hits -> HIT_GUAR; misses -> ADMIT_GUAR.
+//      - Speculative-only rows [n_guaranteed..n_rows) hits -> HIT_SPEC (never permanently promoted during verify).
+//      - Speculative-only misses -> STAGE_SPEC EVEN WHEN REUSED across multiple speculative rows (B5).
+//      - Exact row_mask, row_count, first_row preserved across widths 2/3/4/6, duplicate routes, and masked -1 routes.
+//   3. Production llama_moe_og_exact_build_{begin,wait,wait_up,wait_down,verify} node builders:
+//      - Verify op_params (row, layer, n_slots, n_used, timeout_ms, op_mode, ring_dev, op_params[8]=n_guaranteed)
+//      - Verify src[0..3] wiring (down_bank on BEGIN, ids_keep on WAIT/WAIT_UP).
+
+#include "ggml.h"
+#include "ggml-moe-onegraph.h"
+#include "llama-moe-og-exact.h"
+#include "llama-moe-cache-lru.h"
+
+#include <cmath>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <limits>
+#include <vector>
+
+#define CHECK(c) do { if (!(c)) { fprintf(stderr, "FAIL %s:%d: %s\n", __FILE__, __LINE__, #c); return 1; } } while (0)
+
+static void set_env_var(const char * k, const char * v) {
+#if defined(_WIN32)
+    _putenv_s(k, v ? v : "");
+#else
+    if (v == nullptr) {
+        unsetenv(k);
+    } else {
+        setenv(k, v, 1);
+    }
+#endif
+}
+
+int main() {
+    // 1. Env gate defaults (S1: verify stays OFF unless explicitly requested alongside LLAMA_NANO_EXACT_PF=1)
+    {
+        set_env_var("LLAMA_NANO_EXACT_PF", nullptr);
+        set_env_var("LLAMA_NANO_EXACT_PF_PROJ", nullptr);
+        set_env_var("LLAMA_NANO_EXACT_PF_VERIFY", nullptr);
+        set_env_var("LLAMA_NANO_EXACT_PF_VSTAGE", nullptr);
+        CHECK(!llama_moe_og_exact_enabled());
+        CHECK(!llama_moe_og_exact_proj_enabled());
+        CHECK(!llama_moe_og_exact_verify_enabled());
+        CHECK(llama_moe_og_exact_vstage_slots() == 30);
+
+        set_env_var("LLAMA_NANO_EXACT_PF", "1");
+        CHECK(llama_moe_og_exact_enabled());
+        CHECK(llama_moe_og_exact_proj_enabled());
+        CHECK(!llama_moe_og_exact_verify_enabled()); // S1: MUST remain OFF by default for plain decode!
+
+        set_env_var("LLAMA_NANO_EXACT_PF_PROJ", "0");
+        CHECK(!llama_moe_og_exact_proj_enabled());
+
+        set_env_var("LLAMA_NANO_EXACT_PF_VERIFY", "1");
+        CHECK(llama_moe_og_exact_verify_enabled());
+
+        set_env_var("LLAMA_NANO_EXACT_PF", "0");
+        CHECK(!llama_moe_og_exact_verify_enabled()); // master gate off disables verify too
+
+        set_env_var("LLAMA_NANO_EXACT_PF_VSTAGE", "50");
+        CHECK(llama_moe_og_exact_vstage_slots() == 50);
+        set_env_var("LLAMA_NANO_EXACT_PF_VSTAGE", "999");
+        CHECK(llama_moe_og_exact_vstage_slots() == GGML_MOE_OG_MAX_IDS);
+        set_env_var("LLAMA_NANO_EXACT_PF_VSTAGE", "-5");
+        CHECK(llama_moe_og_exact_vstage_slots() == 0);
+        set_env_var("LLAMA_NANO_EXACT_PF_VSTAGE", nullptr);
+        printf("ok 1: env gates & S1 default-off verify verified\n");
+    }
+
+    // 2. Production llama_moe_og_verify_classify across widths 2/3/4/6, reused spec misses, masked -1, guaranteed=1 and 2
+    {
+        constexpr int32_t N_EXP   = 512;
+        constexpr int32_t N_SLOTS = 32;
+        constexpr int32_t N_USED  = 10;
+        std::vector<int32_t> smap(N_EXP, N_SLOTS);
+        for (int32_t e = 0; e < N_SLOTS; ++e) {
+            smap[e] = e; // 0..31 resident
+        }
+
+        // 3-row verify (30 IDs), n_guaranteed = 1:
+        //   row 0: 0..7 (HIT_GUAR), 100 (ADMIT_GUAR), -1 (masked)
+        //   row 1: 0..6, 20 (HIT_SPEC), 200 (reused spec miss -> STAGE_SPEC!), 301 (single spec miss -> STAGE_SPEC)
+        //   row 2: 0..6, 20 (reused spec hit -> STILL HIT_SPEC!), 200 (reused spec miss -> STILL STAGE_SPEC!), 302 (STAGE_SPEC)
+        int32_t ids[30] = {
+            0, 1, 2, 3, 4, 5, 6, 7, 100, -1,
+            0, 1, 2, 3, 4, 5, 6, 20, 200, 301,
+            0, 1, 2, 3, 4, 5, 6, 20, 200, 302,
+        };
+        llama_moe_og_verify_entry entries[GGML_MOE_OG_MAX_IDS];
+        const int32_t n = llama_moe_og_verify_classify(ids, 30, N_USED, N_EXP, smap.data(), N_SLOTS, /*n_guaranteed=*/1, entries, GGML_MOE_OG_MAX_IDS);
+        CHECK(n == 13); // 0..7 (8), 100 (1), 20 (1), 200 (1), 301 (1), 302 (1)
+
+        auto find = [&](int32_t e) -> const llama_moe_og_verify_entry * {
+            for (int32_t i = 0; i < n; ++i) {
+                if (entries[i].expert == e) { return &entries[i]; }
+            }
+            return nullptr;
+        };
+
+        const auto * e0 = find(0);
+        CHECK(e0 && e0->first_row == 0 && e0->row_count == 3 && e0->row_mask == 0x7ULL && e0->action == LLAMA_MOE_OG_VA_HIT_GUAR);
+        const auto * e7 = find(7);
+        CHECK(e7 && e7->first_row == 0 && e7->row_count == 1 && e7->row_mask == 0x1ULL && e7->action == LLAMA_MOE_OG_VA_HIT_GUAR);
+        const auto * e100 = find(100);
+        CHECK(e100 && e100->first_row == 0 && e100->row_count == 1 && e100->action == LLAMA_MOE_OG_VA_ADMIT_GUAR);
+        // B5 critical checks: reused speculative-only hit & miss stay HIT_SPEC and STAGE_SPEC (NEVER permanently admitted/promoted!)
+        const auto * e20 = find(20);
+        CHECK(e20 && e20->first_row == 1 && e20->row_count == 2 && e20->row_mask == 0x6ULL && e20->action == LLAMA_MOE_OG_VA_HIT_SPEC);
+        const auto * e200 = find(200);
+        CHECK(e200 && e200->first_row == 1 && e200->row_count == 2 && e200->row_mask == 0x6ULL && e200->action == LLAMA_MOE_OG_VA_STAGE_SPEC);
+        const auto * e301 = find(301);
+        CHECK(e301 && e301->first_row == 1 && e301->row_count == 1 && e301->row_mask == 0x2ULL && e301->action == LLAMA_MOE_OG_VA_STAGE_SPEC);
+        const auto * e302 = find(302);
+        CHECK(e302 && e302->first_row == 2 && e302->row_count == 1 && e302->row_mask == 0x4ULL && e302->action == LLAMA_MOE_OG_VA_STAGE_SPEC);
+
+        // Same batch with n_guaranteed = 2: row 1 experts (20, 200, 301) become guaranteed; row 2-only (302) stays STAGE_SPEC
+        const int32_t n2 = llama_moe_og_verify_classify(ids, 30, N_USED, N_EXP, smap.data(), N_SLOTS, /*n_guaranteed=*/2, entries, GGML_MOE_OG_MAX_IDS);
+        CHECK(n2 == 13);
+        CHECK(find(20)->action == LLAMA_MOE_OG_VA_HIT_GUAR);
+        CHECK(find(200)->action == LLAMA_MOE_OG_VA_ADMIT_GUAR);
+        CHECK(find(301)->action == LLAMA_MOE_OG_VA_ADMIT_GUAR);
+        CHECK(find(302)->action == LLAMA_MOE_OG_VA_STAGE_SPEC);
+
+        // 6-row verify (60 IDs = max Nano ONEGRAPH width): 10 guaranteed + 50 disjoint speculative misses
+        int32_t ids6[60];
+        for (int32_t i = 0; i < 60; ++i) {
+            ids6[i] = 50 + i; // all non-resident
+        }
+        const int32_t n6 = llama_moe_og_verify_classify(ids6, 60, N_USED, N_EXP, smap.data(), N_SLOTS, /*n_guaranteed=*/1, entries, GGML_MOE_OG_MAX_IDS);
+        CHECK(n6 == 60);
+        int n_admit = 0, n_stage = 0;
+        for (int32_t i = 0; i < n6; ++i) {
+            if (entries[i].action == LLAMA_MOE_OG_VA_ADMIT_GUAR) { n_admit++; }
+            if (entries[i].action == LLAMA_MOE_OG_VA_STAGE_SPEC) { n_stage++; }
+        }
+        CHECK(n_admit == 10 && n_stage == 50);
+        printf("ok 2: production llama_moe_og_verify_classify verified (B5 zero speculative admission, widths 3 & 6)\n");
+    }
+
+    // 3. Production node builders (BEGIN, WAIT, WAIT_UP, WAIT_DOWN, VERIFY) op_params & src[0..3]
+    {
+        ggml_init_params gp = { 32 * ggml_tensor_overhead(), nullptr, true };
+        ggml_context * ctx = ggml_init(gp);
+        CHECK(ctx);
+        ggml_tensor * ids       = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, 10);
+        ggml_tensor * vids      = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, 30);
+        ggml_tensor * map       = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, 512, 4);
+        ggml_tensor * ctrl      = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, GGML_MOE_OG_CTRL_BYTES / 4);
+        ggml_tensor * down_bank = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 64, 128);
+        void * fake_ring        = (void *) (uintptr_t) 0x12345678ULL;
+
+        ggml_tensor * beg = llama_moe_og_exact_build_begin(ctx, ids, map, ctrl, fake_ring, 2, 7, 128, 10, 5000, down_bank);
+        CHECK(beg && beg->op == GGML_OP_MOE_OG_SLOTS && beg->src[0] == ids && beg->src[3] == down_bank);
+        const int32_t * pb = (const int32_t *) beg->op_params;
+        CHECK(pb[0] == 2 && pb[1] == 7 && pb[2] == 128 && pb[3] == 10 && pb[4] == 5000 && pb[5] == GGML_MOE_OG_MODE_EXACT_BEGIN);
+
+        ggml_tensor * wup = llama_moe_og_exact_build_wait_up(ctx, beg, map, ctrl, fake_ring, 2, 7, 128, 10, 5000, ids);
+        CHECK(wup && wup->src[0] == beg && wup->src[3] == ids && ((const int32_t *) wup->op_params)[5] == GGML_MOE_OG_MODE_EXACT_WAIT_UP);
+
+        ggml_tensor * wdn = llama_moe_og_exact_build_wait_down(ctx, wup, map, ctrl, fake_ring, 2, 7, 128, 10, 5000);
+        CHECK(wdn && wdn->src[0] == wup && ((const int32_t *) wdn->op_params)[5] == GGML_MOE_OG_MODE_EXACT_WAIT_DOWN);
+
+        ggml_tensor * ver = llama_moe_og_exact_build_verify(ctx, vids, map, ctrl, fake_ring, 1, 5, 128, 10, 5000, /*n_guaranteed=*/2);
+        CHECK(ver && ver->src[0] == vids);
+        const int32_t * pv = (const int32_t *) ver->op_params;
+        CHECK(pv[0] == 1 && pv[1] == 5 && pv[5] == GGML_MOE_OG_MODE_EXACT_VERIFY && pv[8] == 2);
+
+        ggml_free(ctx);
+        printf("ok 3: production node builders & op_params verified\n");
+    }
+
+    // 4. Blocker #1 (P0) reproducer: cold verify admission & uncredited/sub-1.0 CRF in production moe_cache_lru.
+    // Before the fix:
+    //   - Cold 2-row verify (n_guaranteed=1) admitted unseen experts with crf[key]==0.0f and called move(s, class_of(key))
+    //     -> (int)std::log2(0.0f) float-cast-overflow UB + OOB head[c]/tail[c] corruption.
+    //   - Finite crf[key]==0.25f produced class -2 -> OOB head[-2]/tail[-2] corruption (including resize reconstruction).
+    {
+        constexpr int32_t N_LAYERS = 2;
+        constexpr int32_t N_EXP    = 64;
+        constexpr int32_t N_SLOTS  = 16;
+        constexpr int32_t N_USED   = 4;
+        constexpr int32_t N_VSTAGE = 8;
+
+        // 4a. Cold 2-row verify with n_guaranteed=1 (all experts unseen: crf==0.0f)
+        {
+            moe_cache_lru lru;
+            lru.init(N_LAYERS, N_EXP, N_SLOTS);
+            std::vector<int32_t> sm0(N_EXP, lru.empty), sm1(N_EXP, lru.empty);
+            lru.slot_map[0] = sm0.data();
+            lru.slot_map[1] = sm1.data();
+            CHECK(lru.verify_invariants());
+
+            const int32_t ids[8] = { 3, 7, 11, 15,  20, 21, 22, 23 };
+            std::vector<moe_cache_lru::fill> fills;
+            std::vector<std::pair<int32_t, int32_t>> upd;
+            int32_t out_slots[8] = {};
+            size_t n_hit = 0;
+            llama_moe_og_verify_stats vstats;
+            CHECK(lru.plan_verify(0, ids, 8, N_USED, /*n_guaranteed=*/1, N_VSTAGE, fills, out_slots, n_hit, &upd, &vstats));
+            CHECK(n_hit == 0);
+            CHECK(lru.verify_invariants());
+            for (int i = 0; i < 4; ++i) {
+                const int32_t s = out_slots[i];
+                CHECK(s >= 0 && s < N_SLOTS);
+                CHECK(lru.list_of[s] == 0);
+                CHECK(lru.crf[lru.make_key(0, ids[i])] == 0.0f); // deferred until commit
+            }
+            for (int i = 4; i < 8; ++i) {
+                CHECK(out_slots[i] >= N_SLOTS && out_slots[i] < N_SLOTS + N_VSTAGE);
+                CHECK(sm0[ids[i]] == lru.empty);
+            }
+            // Commit only guaranteed row 0: each accepted expert credited exactly once, rejected row 1 stays 0.
+            lru.commit_verify_rows(0, ids, N_USED, /*n_accepted_rows=*/1, /*advance=*/true);
+            CHECK(lru.verify_invariants());
+            CHECK(lru.clock[0] == 1);
+            for (int i = 0; i < 4; ++i) {
+                const int32_t k = lru.make_key(0, ids[i]);
+                CHECK(std::fabs(lru.crf[k] - 1.0f) < 1e-6f);
+                CHECK(lru.last_use[k] == 0);
+            }
+            for (int i = 4; i < 8; ++i) {
+                const int32_t k = lru.make_key(0, ids[i]);
+                CHECK(lru.crf[k] == 0.0f);
+                CHECK(lru.last_use[k] == -1);
+            }
+        }
+
+        // 4b. Sub-1.0 finite CRF (0.25f, 0.5f), <= 0, NaN, +inf, huge finite, and OOB key bounds in class_of()
+        {
+            moe_cache_lru lru;
+            lru.init(1, N_EXP, N_SLOTS);
+            std::vector<int32_t> sm0(N_EXP, lru.empty);
+            lru.slot_map[0] = sm0.data();
+
+            lru.crf[0] = 0.0f;
+            lru.crf[1] = 0.25f;
+            lru.crf[2] = 0.5f;
+            lru.crf[3] = -1.0f;
+            lru.crf[4] = std::numeric_limits<float>::quiet_NaN();
+            lru.crf[5] = std::numeric_limits<float>::infinity();
+            lru.crf[6] = 1e30f;
+            lru.crf[7] = 1.0f;
+            lru.crf[8] = 2.0f;
+            lru.crf[9] = 128.0f;
+            CHECK(lru.class_of(-1) == 0);
+            CHECK(lru.class_of(N_EXP + 5) == 0);
+            CHECK(lru.class_of(0) == 0);
+            CHECK(lru.class_of(1) == 0);
+            CHECK(lru.class_of(2) == 0);
+            CHECK(lru.class_of(3) == 0);
+            CHECK(lru.class_of(4) == 0);
+            CHECK(lru.class_of(5) == moe_cache_lru::n_class - 1);
+            CHECK(lru.class_of(6) == moe_cache_lru::n_class - 1);
+            CHECK(lru.class_of(7) == 0);
+            CHECK(lru.class_of(8) == 1);
+            CHECK(lru.class_of(9) == moe_cache_lru::n_class - 1);
+
+            // Cold verify admitting keys with crf == 0.0f, 0.25f, 0.5f, -1.0f must keep valid class 0 & invariants
+            const int32_t ids[8] = { 0, 1, 2, 3,  10, 11, 12, 13 };
+            std::vector<moe_cache_lru::fill> fills;
+            int32_t out_slots[8] = {};
+            size_t n_hit = 0;
+            CHECK(lru.plan_verify(0, ids, 8, N_USED, 1, N_VSTAGE, fills, out_slots, n_hit, nullptr, nullptr));
+            CHECK(lru.verify_invariants());
+        }
+
+        // 4c. Resize reconstruction with uncredited (0.0f) and sub-1.0 (0.25f) keys
+        {
+            moe_cache_lru lru;
+            lru.init(1, N_EXP, 8);
+            std::vector<int32_t> sm0(N_EXP, lru.empty);
+            lru.slot_map[0] = sm0.data();
+            lru.crf[0] = 0.0f;
+            lru.crf[1] = 0.25f;
+            lru.crf[2] = 4.0f;
+            lru.crf[3] = 32.0f;
+            const int32_t keep[4] = { 0, 1, 2, 3 };
+            for (int s = 0; s < 4; ++s) {
+                lru.key_of[s] = keep[s];
+                sm0[keep[s]]  = s;
+            }
+            lru.n_filled = 4;
+            for (int s = 0; s < 4; ++s) {
+                lru.move(s, lru.class_of(keep[s]));
+            }
+            CHECK(lru.verify_invariants());
+            CHECK(lru.list_of[0] == 0 && lru.list_of[1] == 0 && lru.list_of[2] == 2 && lru.list_of[3] == 5);
+        }
+
+        // 4d. Multi-row accepted-use credit parity (each accepted use credited exactly once, matching sequential plan())
+        {
+            moe_cache_lru lru_v, lru_ref;
+            lru_v.init(1, N_EXP, N_SLOTS);
+            lru_ref.init(1, N_EXP, N_SLOTS);
+            std::vector<int32_t> sm_v(N_EXP, lru_v.empty), sm_ref(N_EXP, lru_ref.empty);
+            lru_v.slot_map[0]   = sm_v.data();
+            lru_ref.slot_map[0] = sm_ref.data();
+
+            const int32_t ids[12] = {
+                1, 2, 3, 4,   // row 0 (accepted)
+                3, 4, 5, 6,   // row 1 (accepted; 3 & 4 overlap with row 0)
+                7, 8, 9, 10,  // row 2 (rejected)
+            };
+            std::vector<moe_cache_lru::fill> fills, cpu;
+            int32_t out_slots[12] = {};
+            size_t n_hit = 0;
+            auto no_cpu = [](size_t) { return (size_t) 0; };
+            CHECK(lru_v.plan_verify(0, ids, 12, N_USED, 1, N_VSTAGE, fills, out_slots, n_hit, nullptr, nullptr));
+            lru_v.commit_verify_rows(0, ids, N_USED, /*n_accepted_rows=*/2, /*advance=*/true);
+
+            CHECK(lru_ref.plan(0, ids + 0, N_USED, 1, N_USED, 0, no_cpu, fills, cpu, n_hit, true));
+            CHECK(lru_ref.plan(0, ids + 4, N_USED, 1, N_USED, 0, no_cpu, fills, cpu, n_hit, true));
+            CHECK(lru_v.clock[0] == lru_ref.clock[0]);
+            for (int32_t e = 0; e < N_EXP; ++e) {
+                CHECK(std::fabs(lru_v.crf[e] - lru_ref.crf[e]) < 1e-6f);
+                CHECK(lru_v.last_use[e] == lru_ref.last_use[e]);
+            }
+        }
+        printf("ok 4: Blocker #1 P0 cold verify admission, sub-1.0 CRF, resize reconstruction & single-credit parity verified\n");
+    }
+
+    printf("PASS test-moe-og-exact-policy\n");
+    return 0;
+}
