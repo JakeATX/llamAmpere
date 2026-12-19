@@ -112,6 +112,10 @@ struct ai4_v3_hess_plan {
     std::vector<float> H_rot_full;
 };
 
+#ifdef AI4_V3_TEST
+void ai4_v3_test_aif25_reference(const float * y, float scale, const ai4_v3_hess_plan & plan, uint32_t * words, float * q);
+#endif
+
 // Output-space row Hessian plan for Two-Sided Wavefront LDLQ (YAQA Kronecker Fisher).
 // Factorizes damped H_O [M, M] = U_O * S_O * U_O^T where U_O is upper block-unit-triangular at block size br (multiple of 16).
 struct ai4_v3_row_hess_plan {

@@ -1,4 +1,5 @@
 #include "ai4_v3_encode.h"
+#include "aif25-survivor.h"
 
 #include "ggml-ai4-decode.h"
 #include "ggml-aif25v3.h"
@@ -1173,7 +1174,173 @@ static void test_h256_joint_schur_refit_and_verifier() {
     }
 }
 
+// Emulate the CUDA butterfly order, history buffers and transposed backpointers without initializing CUDA.
+static int emulate_aif25_chunk(const float * y, float scale, const ai4_v3_hess_plan & plan, uint32_t * words, float * q) {
+    memset(words, 0, 40);
+    if (scale <= 0.0f) {
+        memset(q, 0, 128 * sizeof(float));
+        return 0;
+    }
+    const float * d = plan.D_tile8.data();
+    const bool full = aif25_needs_full_history(d);
+    float target[128];
+    for (int p = 0; p < 64; ++p) {
+        const int cp = ggml_aif25_v3_pair_to_colpair(p);
+        target[2 * p] = y[2 * cp];
+        target[2 * p + 1] = y[2 * cp + 1];
+    }
+
+    constexpr float inf = 1e30f;
+    float scores[2][2048];
+    uint16_t history[2][3 * 2112];
+    uint8_t arg[64][2048];
+    uint16_t st[64];
+    int ring = -1;
+    for (int pass = 0; pass < 2; ++pass) {
+        for (int t = 0; t < 2048; ++t) scores[0][t] = pass && t != ring ? inf : 0.0f;
+        int best = 0;
+        float cost = inf;
+        const int first = pass ? 0 : 63 - AIF25_V3_ROLL;
+        for (int s = 0; s < 64; ++s) {
+            const int p = (s + (pass ? 0 : AIF25_V3_ROLL)) & 63;
+            const int m = p & 3;
+            const float * u = plan.U_tile8.empty() ? nullptr : plan.U_tile8.data() + (p / 4) * 64;
+            bool psp = false;
+            if (u) {
+                for (int i = 0; i < 64; ++i) psp |= i % 8 > i / 8 && std::fabs(u[i]) > 0.05f;
+            }
+            const float * prev = scores[s & 1];
+            const uint16_t * cur = history[s & 1];
+            uint16_t * next = history[1 - (s & 1)];
+            for (int g = 0; g < 64; ++g) {
+                if (pass && s == 63 && g != (ring & 63)) continue;
+                bool skip = aif25_can_prune(full, ring, s);
+                for (int l = 0; l < 32 && skip; ++l) skip = prev[g * 32 + l] == inf;
+                float a[32][2];
+                for (int l = 0; l < 32 && !skip; ++l) {
+                    const int pred = g * 32 + l;
+                    a[l][0] = target[2 * p];
+                    a[l][1] = target[2 * p + 1];
+                    for (int k = 0; psp && s && k < m; ++k) {
+                        const int src = !full && prev[pred] == inf ? 0 : pred;
+                        const uint32_t state = full ? aif25_history_state<true>(cur, src, 0, m, k)
+                                                    : aif25_history_state<false>(cur, src, cur[aif25_pad(pred)], m, k);
+                        uint8_t level[2];
+                        ggml_aif25_v3_decode_state_u8(state, &level[0], &level[1]);
+                        for (int j = 0; j < 2; ++j) {
+                            const int i = 2 * k + j;
+                            const float e = target[2 * (p - m) + i] - (level[j] - 22.5f) * scale;
+                            for (int b = 0; b < 2; ++b) a[l][b] = std::fma(e, u[i * 8 + 2 * m + b], a[l][b]);
+                        }
+                    }
+                }
+                for (int lane = 0; lane < 32; ++lane) {
+                    const int t = lane * 64 + g;
+                    if (pass && s == 63 && t != ring) continue;
+                    float bc = inf;
+                    int lo = 0;
+                    for (int l = 0; l < 32 && !skip; ++l) {
+                        uint8_t x, z;
+                        ggml_aif25_v3_decode_state_u8(t * 32 + l, &x, &z);
+                        const float v = (x - 22.5f) * scale;
+                        const float e0 = v - a[l][0];
+                        const float intra = psp ? (target[2 * p] - v) * u[2 * m * 8 + 2 * m + 1] : 0.0f;
+                        const float e1 = (z - 22.5f) * scale - (a[l][1] + intra);
+                        const float c0 = psp ? d[2 * p] * (e0 * e0) : d[2 * p] * e0 * e0;
+                        const float c1 = psp ? d[2 * p + 1] * (e1 * e1) : d[2 * p + 1] * e1 * e1;
+                        const float c = prev[g * 32 + l] + c0 + c1;
+                        if (c < bc) { bc = c; lo = l; }
+                    }
+                    if (s == 63) {
+                        const int state = t * 32 + lo;
+                        if (bc < cost || (bc == cost && state < best)) { best = state; cost = bc; }
+                        continue;
+                    }
+                    scores[1 - (s & 1)][t] = bc;
+                    if (s >= first) arg[s + 1][g * 32 + lane] = (uint8_t) lo;
+                    if (psp && m < 3) {
+                        if (full) {
+                            aif25_save_full_history(next, cur, m, t, lo, bc < inf);
+                        } else {
+                            const uint32_t prefix = m ? cur[aif25_pad(g * 32 + lo)] : 0;
+                            next[aif25_pad(t)] = aif25_compact_history(cur, m, lo, prefix, bc < inf);
+                        }
+                    }
+                }
+            }
+        }
+        for (int s = 63; s >= first; --s) {
+            st[s] = (uint16_t) best;
+            const int t = best & 2047;
+            if (s > first) best = t * 32 + arg[s][(t & 63) * 32 + (t >> 6)];
+        }
+        if (!pass) ring = st[first] >> 5;
+    }
+    for (int p = 0; p < 64; ++p) {
+        for (int b = 0; b < 5; ++b) {
+            const int bit = (5 * p + 11 + b) % 320;
+            words[bit / 32] |= ((st[p] >> (11 + b)) & 1u) << (bit % 32);
+        }
+        uint8_t x, z;
+        ggml_aif25_v3_decode_state_u8(st[p], &x, &z);
+        const int cp = ggml_aif25_v3_pair_to_colpair(p);
+        q[2 * cp] = x - 22.5f;
+        q[2 * cp + 1] = z - 22.5f;
+    }
+    return ring;
+}
+
+static void test_aif25_survivors() {
+    printf("[test-v3-encoder-cpu] AIF25 CUDA survivor emulation (10 words and 128 decoded values per case)...\n");
+    ai4_v3_hess_plan plan;
+    float y[128];
+    for (float & v : y) v = -7.604f;
+    auto check = [&](const char * name, float scale, bool full, int seam = -1) {
+        uint32_t ref[10], words[10];
+        float expected[128], q[128];
+        CHECK(aif25_needs_full_history(plan.D_tile8.data()) == full, "%s dispatch", name);
+        ai4_v3_test_aif25_reference(y, scale, plan, ref, expected);
+        const int ring = emulate_aif25_chunk(y, scale, plan, words, q);
+        if (seam >= 0) CHECK(ring == seam, "%s seam %d vs %d", name, ring, seam);
+        CHECK(memcmp(words, ref, sizeof(words)) == 0, "%s packed words (first %08x vs %08x)", name, words[0], ref[0]);
+        CHECK(memcmp(q, expected, sizeof(q)) == 0, "%s decoded values", name);
+        printf("  %s seam=%d first=%08x\n", name, ring, words[0]);
+        return words[0];
+    };
+    plan.D_tile8.assign(128, 1.0f);
+    plan.D_tile8[0] = 0x1p108f;
+    plan.D_tile8[2] = -0x1p100f;
+    CHECK(check("sentinel recovery", 1.0f, true, 992) == 0x000133e0u, "review counterexample");
+    plan.U_tile8.assign(16 * 64, 0.0f);
+    plan.U_tile8[2] = 0.5f;
+    check("PSP no winner", 1.0f, true);
+    plan.D_tile8.assign(128, 1.0f);
+    plan.D_tile8[10] = 0x1p108f;
+    plan.D_tile8[12] = -0x1p100f;
+    plan.U_tile8[64 + 4] = 0.5f;
+    check("PSP no winner with prefix", 1.0f, true);
+    check("zero scale", 0.0f, true);
+    plan.D_tile8.assign(128, 0.0f);
+    CHECK(check("ties", 1.0f, false, 0) == 0, "lowest state must win");
+    plan.D_tile8.assign(128, 1.0f);
+    plan.U_tile8.assign(16 * 64, 0.0f);
+    for (int i = 0; i < 128; ++i) y[i] = (i * 53 % 101 - 50) * 0.125f;
+    for (int t = 0; t < 16; ++t) {
+        plan.U_tile8[t * 64 + 2] = t % 2 ? 0.05f : 0.25f;
+        plan.U_tile8[t * 64 + 7] = t % 2 ? 0.0f : -0.125f;
+    }
+    check("mixed PSP", 0.5f, false);
+    plan.D_tile8[127] = -1.0f;
+    check("mixed PSP negative tail", 0.5f, true);
+    plan.D_tile8[127] = 1.0f;
+    y[0] = std::numeric_limits<float>::quiet_NaN();
+    check("NaN", 1.0f, false);
+    y[0] = std::numeric_limits<float>::infinity();
+    check("infinity", 1.0f, false);
+}
+
 int main() {
+    test_aif25_survivors();
     test_all_4_formats_roundtrip();
     test_diag_imatrix_intra_block_ldlq();
     test_full_hess_ldlq_gain();

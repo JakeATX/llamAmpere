@@ -1520,6 +1520,22 @@ static void cpu_aif25_encode_chunk128(
     }
 }
 
+#ifdef AI4_V3_TEST
+void ai4_v3_test_aif25_reference(const float * y, float scale, const ai4_v3_hess_plan & plan, uint32_t * words, float * q) {
+    if (scale <= 0.0f) {
+        memset(words, 0, 40);
+        memset(q, 0, 128 * sizeof(float));
+        return;
+    }
+    cpu_aif25_ws ws;
+    uint16_t st[64];
+    ai4_v3_encode_opts opts;
+    opts.ldlq_mode = AI4_V3_LDLQ_BLK128;
+    cpu_aif25_encode_chunk128(ws, y, scale, &plan, 0, opts, st, q);
+    cpu_aif25_pack_10w(st, (uint8_t *) words);
+}
+#endif
+
 // =================================================================================================
 // Pure-CPU Windowed / MM-Viterbi Helpers for AIF35_V3 (7-bit/pair, 512 tails x 128 branches, IH4-4b)
 // =================================================================================================

@@ -1,0 +1,52 @@
+#pragma once
+
+#include <cstdint>
+
+static inline bool aif25_needs_full_history(const float * diag) {
+    if (diag) {
+        for (int i = 0; i < 128; ++i) {
+            if (diag[i] < 0.0f) return true;
+        }
+    }
+    return false;
+}
+
+#ifdef __CUDACC__
+#define AIF25_INLINE __host__ __device__ __forceinline__
+#else
+#define AIF25_INLINE inline
+#endif
+
+static AIF25_INLINE int aif25_pad(int idx) { return idx + (idx >> 5); }
+
+static AIF25_INLINE bool aif25_can_prune(bool full, int start, int step) {
+    return !full && start >= 0 && step < 2;
+}
+
+// A negative cost can revive a 1e30f survivor. Its history need not overlap the destination bits.
+static AIF25_INLINE void aif25_save_full_history(
+        uint16_t * next, const uint16_t * cur, int m, int t, int lo, bool won) {
+    const int state = won ? (t << 5) | lo : 0;
+    const int pred = state & 2047;
+    for (int k = 0; k < m; ++k) {
+        next[2112 * k + aif25_pad(t)] = cur[2112 * k + aif25_pad(pred)];
+    }
+    next[2112 * m + aif25_pad(t)] = (uint16_t) state;
+}
+
+// With nonnegative costs a no-winner state cannot recover. Its prefix comes from predecessor zero.
+static AIF25_INLINE uint16_t aif25_compact_history(const uint16_t * cur, int m, int lo, uint32_t prefix, bool won) {
+    if (!won) return m ? cur[0] >> 5 : 0;
+    return (uint16_t) ((lo << 10) | (prefix >> 5));
+}
+
+template <bool FULL>
+static AIF25_INLINE uint32_t aif25_history_state(
+        const uint16_t * cur, int pred, uint32_t suffix, int m, int k) {
+    if (FULL) return cur[2112 * k + aif25_pad(pred)];
+    // Three overlapping 16-bit states need only three 5-bit suffixes in addition to pred.
+    const uint32_t path = ((uint32_t) pred << 15) | suffix;
+    return (path >> (5 * (3 - m + k))) & 65535u;
+}
+
+#undef AIF25_INLINE

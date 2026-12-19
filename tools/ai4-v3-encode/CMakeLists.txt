@@ -14,6 +14,7 @@ target_include_directories(test-v3-encoder-cpu PRIVATE
     ${PROJECT_SOURCE_DIR}/ggml/src
 )
 target_compile_features(test-v3-encoder-cpu PRIVATE cxx_std_17)
+target_compile_definitions(test-v3-encoder-cpu PRIVATE AI4_V3_TEST)
 
 set(AI4_V3_ENC_SRCS
     ai4_v3_encode_cli.cpp
