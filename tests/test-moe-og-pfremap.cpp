@@ -18,8 +18,8 @@
 
 #define CHECK(c) do { if (!(c)) { fprintf(stderr, "FAIL %s:%d: %s\n", __FILE__, __LINE__, #c); return 1; } } while (0)
 
-static constexpr int N_ROUTE  = 160; // router width (scores)
-static constexpr int N_EXPERT = 112; // bank map width (the widest bank)
+static constexpr int N_ROUTE  = 512; // router width (scores)
+static constexpr int N_EXPERT = 384; // bank map width (the widest bank)
 static constexpr int N_ROWS   = 4;   // row 0: no remap (identity, N_EXPERT wide scores); rows 1/2: hot/cold banks; row 3: hot again
 static constexpr int N_SLOTS  = 40;
 
@@ -83,7 +83,7 @@ int main() {
     std::vector<int> perm(N_ROUTE);
     for (int i = 0; i < N_ROUTE; ++i) { perm[i] = i; }
     std::shuffle(perm.begin(), perm.end(), rng);
-    const int n_hot = N_ROUTE - N_EXPERT; // 48 hot, 112 cold
+    const int n_hot = N_ROUTE - N_EXPERT; // 128 hot, 384 cold
     std::vector<int32_t> h_remap((size_t) N_ROUTE*N_ROWS, -1), h_map((size_t) N_EXPERT*N_ROWS, -1);
     for (int i = 0; i < N_ROUTE; ++i) {
         const int e = perm[i];
@@ -234,10 +234,24 @@ int main() {
         node->src[0] = sc_w;
         node->src[1] = map;
         node->src[2] = ctrl;
-        CHECK(!ggml_backend_supports_op(main_b, node)); // 160-wide scores, 112-wide map, no table
+        CHECK(!ggml_backend_supports_op(main_b, node)); // 512-wide scores, 384-wide map, no table
         node->src[0] = sc_n;
         node->src[3] = remap;
-        CHECK(!ggml_backend_supports_op(main_b, node)); // table 160 wide, scores 112 wide
+        CHECK(!ggml_backend_supports_op(main_b, node)); // table 512 wide, scores 384 wide
+        node->src[0] = sc_w;
+        CHECK(ggml_backend_supports_op(main_b, node));
+        for (int index : { 0, 1 }) {
+            for (int bad : { -1, N_ROWS }) {
+                memcpy((char *) node->op_params + index * sizeof(int32_t), &bad, sizeof(bad));
+                CHECK(!ggml_backend_supports_op(main_b, node));
+            }
+            memcpy(node->op_params, op_p, sizeof(op_p));
+        }
+        node->src[3] = ggml_view_2d(gctx, remap, N_ROUTE, N_ROWS - 1, remap->nb[1], 0);
+        CHECK(!ggml_backend_supports_op(main_b, node));
+        node->src[3] = remap;
+        node->src[2] = ids; // too small for the control words
+        CHECK(!ggml_backend_supports_op(main_b, node));
         ggml_free(gctx);
     }
 

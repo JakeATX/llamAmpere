@@ -270,7 +270,7 @@ ggml_tensor * llama_moe_og::slots(ggml_context * ctx, ggml_tensor * ids, int32_t
 
 ggml_tensor * llama_moe_og::prefetch(ggml_context * ctx, ggml_tensor * pred_ids, int32_t tgt_row, int32_t tgt_layer, int32_t n_slots) const {
     if (!pf_ring || !ring_dev || pf_k_val <= 0 || !pred_ids || !ggml_is_contiguous(pred_ids) ||
-            tgt_row < 0 || tgt_row >= n_rows || tgt_layer < 0 || tgt_layer >= GGML_MOE_OG_PF_MAX_LAYERS || n_slots <= 0) {
+            tgt_row < 0 || tgt_row >= n_rows || tgt_layer < 0 || tgt_layer >= n_rows || tgt_layer >= GGML_MOE_OG_PF_MAX_LAYERS || n_slots <= 0) {
         return nullptr;
     }
     // PFPRIOR: a row of a split hot/cold bank takes router scores (n_route wide) through the remap table only
@@ -280,7 +280,7 @@ ggml_tensor * llama_moe_og::prefetch(ggml_context * ctx, ggml_tensor * pred_ids,
         return nullptr;
     }
     const bool is_f32_scores = pred_ids->type == GGML_TYPE_F32 &&
-            (use_remap || pred_ids->ne[0] == map->ne[0]) && pred_ids->ne[0] <= 512 && pred_ids->ne[1] >= 1 && pred_ids->ne[1] <= 8 &&
+            map->ne[0] <= INT16_MAX + 1 && pred_ids->ne[0] > 0 && (use_remap || pred_ids->ne[0] == map->ne[0]) && pred_ids->ne[0] <= 512 && pred_ids->ne[1] >= 1 && pred_ids->ne[1] <= 8 &&
             pred_ids->ne[2] == 1 && pred_ids->ne[3] == 1;
     const bool is_i32_ids = !row_remap && pred_ids->type == GGML_TYPE_I32 && ggml_nelements(pred_ids) <= GGML_MOE_OG_MAX_IDS;
     if (!is_f32_scores && !is_i32_ids) {

@@ -471,9 +471,19 @@ bool ggml_cuda_moe_og_supported(const ggml_tensor * op) {
     if (!ids || !map || !op->src[2] || map->type != GGML_TYPE_I32 || !ggml_is_contiguous(ids) || op->type != GGML_TYPE_I32) {
         return false;
     }
-    const int op_mode = ((const int32_t *) op->op_params)[5];
-    if (op_mode == 1 && ids->type == GGML_TYPE_F32) {
-        const ggml_tensor * remap = op->src[3];
+    const int32_t * p = (const int32_t *) op->op_params;
+    const ggml_tensor * remap = op->src[3];
+    if (remap && (p[5] != 1 || ids->type != GGML_TYPE_F32)) {
+        return false;
+    }
+    if (p[5] == 1 && ids->type == GGML_TYPE_F32) {
+        const ggml_tensor * ctrl = op->src[2];
+        if (map->ne[0] < 1 || map->ne[0] > INT16_MAX + 1 || map->ne[1] > GGML_MOE_OG_PF_MAX_LAYERS ||
+                map->ne[2] != 1 || map->ne[3] != 1 || !ggml_is_contiguous(map) || p[0] < 0 || p[0] >= map->ne[1] ||
+                p[1] < 0 || p[1] >= map->ne[1] || p[2] <= 0 || p[3] < 1 || p[3] > GGML_MOE_OG_PF_MAX_K ||
+                ctrl->type != GGML_TYPE_I32 || !ggml_is_contiguous(ctrl) || ggml_nbytes(ctrl) < GGML_MOE_OG_CTRL_BYTES) {
+            return false;
+        }
         if (remap != nullptr) {
             // PFPRIOR: router scores wider/narrower than the bank map, remapped per map row
             if (remap->type != GGML_TYPE_I32 || !ggml_is_contiguous(remap) || remap->ne[0] != ids->ne[0] || remap->ne[1] != map->ne[1] ||
@@ -483,7 +493,7 @@ bool ggml_cuda_moe_og_supported(const ggml_tensor * op) {
         } else if (ids->ne[0] != map->ne[0]) {
             return false;
         }
-        return ids->ne[0] <= 512 && ids->ne[1] >= 1 && ids->ne[1] <= 8 && ids->ne[2] == 1 && ids->ne[3] == 1;
+        return ids->ne[0] >= 1 && ids->ne[0] <= 512 && ids->ne[1] >= 1 && ids->ne[1] <= 8 && ids->ne[2] == 1 && ids->ne[3] == 1;
     }
     return ids->type == GGML_TYPE_I32 && ggml_nelements(ids) <= GGML_MOE_OG_MAX_IDS;
 }
