@@ -111,7 +111,7 @@ struct llama_ubatch {
     int32_t leaf_skip = 0;
 
     // fork (NANO-EXACT-PF B5/S2/Blocker #6): explicit verify / checkpoint-replay metadata set ONLY by
-    // llama_moe_verify_begin_v2[_ex](). 0 = ordinary batch; >= 1 = guaranteed newly accepted rows
+    // llama_moe_verify_begin_v2() or llama_moe_verify_begin_ex(). 0 = ordinary batch; >= 1 = guaranteed newly accepted rows
     // [verify_skip_prefix .. verify_skip_prefix + verify_guaranteed), with [0..verify_skip_prefix)
     // already-accounted replay prefix (never credited) and rows after speculative until commit.
     int32_t verify_guaranteed  = 0;

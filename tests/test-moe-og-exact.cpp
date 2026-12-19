@@ -1941,12 +1941,12 @@ int main() {
             int pos = 1;
             int64_t expected_clock = 1;
             uint64_t visits = 0, replay_visits = 0, rows = 0;
-            for (int width : { 2, 3, 4 }) {
+            for (int width : { 2, 2, 3, 4 }) {
                 std::vector<uint8_t> checkpoint(llama_state_seq_get_size(ctx, 0));
                 CHECK(!checkpoint.empty());
                 CHECK(llama_state_seq_get_data(ctx, checkpoint.data(), checkpoint.size(), 0) == checkpoint.size());
                 const std::vector<llama_token> batch(toks.begin() + pos, toks.begin() + pos + width);
-                const int skip = width == 2 ? 1 : width == 4 ? 2 : 0;
+                const int skip = width == 2 && pos == 1 ? 1 : width == 4 ? 2 : 0;
                 // Cancel, restore, accept a prefix, restore and replay the complete batch.
                 for (int pass = 0; pass < 3; ++pass) {
                     if (pass > 0) {
@@ -1987,6 +1987,44 @@ int main() {
             llama_free(ctx);
         }
 
+        set_env_var("LLAMA_MOE_CACHE_SLOTS", "64");
+        for (int width : { 5, 6, 7, 8 }) {
+            const std::vector<llama_token> batch(toks.begin(), toks.begin() + width);
+            for (int stages : { 0, 30, 50 }) {
+                set_env_var("LLAMA_NANO_EXACT_PF", stages ? "1" : "0");
+                set_env_var("LLAMA_NANO_EXACT_PF_VERIFY", stages ? "1" : "0");
+                set_env_var("LLAMA_NANO_EXACT_PF_VSTAGE", stages == 50 ? "50" : "30");
+                llama_context_params cp = llama_context_default_params();
+                cp.n_ctx = cfg.n_ctx;
+                cp.n_batch = cp.n_ubatch = 16;
+                cp.moe_prefetch = 0;
+                cp.moe_cache_size = 8u * 1024u * 1024u;
+                llama_context * ctx = llama_init_from_model(model, cp);
+                CHECK(ctx && ctx->get_moe_cache());
+                const uint64_t token = llama_moe_verify_begin_v2(ctx, 0, 1, width);
+                CHECK((token != 0) == (stages != 0));
+                std::vector<float> logits;
+                CHECK(nemochonk_fixture_decode_batch(ctx, batch, 0, 0, cfg.n_vocab, logits));
+                if (stages == 0) {
+                    reference = std::move(logits);
+                } else {
+                    CHECK(identical(reference, logits));
+                    const bool eligible = width <= 6 && stages == 50;
+                    CHECK(llama_moe_verify_commit_v2(ctx, 0, token, width) == eligible);
+                    llama_moe_og_stats st;
+                    CHECK(ctx->get_moe_cache()->og_stats(1, st) && st.slots == 64);
+                    CHECK(st.verify.lookups == (uint64_t) eligible);
+                    CHECK(st.verify.unsupported_width == (uint64_t) (width > 6));
+                    CHECK(st.verify.unsupported_vstage == (uint64_t) (width <= 6 && stages == 30));
+                    CHECK(!st.verify.unsupported_other && !st.verify.unsupported_graph && !st.verify.stage_overflow);
+                    CHECK(st.clock == width && st.verify.committed_rows == (eligible ? (uint64_t) width : 0));
+                }
+                llama_free(ctx);
+            }
+        }
+
+        set_env_var("LLAMA_MOE_CACHE_SLOTS", "40");
+        set_env_var("LLAMA_NANO_EXACT_PF_VSTAGE", "30");
         for (int accept_b : { 0, 2 }) {
             llama_context_params cp = llama_context_default_params();
             cp.n_ctx = cfg.n_ctx;
