@@ -722,6 +722,15 @@ int main() {
 
     if (test_perm_validation() != 0) return 1;
     if (test_cache_layer_resolution() != 0) return 1;
+    {
+        ggml_tensor banks[2] = {}, hot = {}, cold = {};
+        hot.view_src = cold.view_src = &banks[0];
+        CHECK(llama_moe_bucket_shared_bank(&hot, &cold), "views of one bank must serialize");
+        CHECK(llama_moe_bucket_shared_bank(&banks[0], &cold), "a bank aliases its own view");
+        cold.view_src = &banks[1];
+        CHECK(!llama_moe_bucket_shared_bank(&hot, &cold), "distinct banks may overlap");
+        CHECK(!llama_moe_bucket_shared_bank(&hot, nullptr), "uncached bucket");
+    }
     if (test_regex_classification() != 0) return 1;
 
     ggml_backend_t gpu = nullptr;

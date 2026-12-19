@@ -4280,17 +4280,15 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
     // fork: use the actual top-k and the same bank-specific capacity and backend checks as a late lookup.
     ggml_tensor * early_ids[2] = {};
     ggml_tensor * early_slots[2] = {};
+    bool shared_bank = false;
     if (moe_overlap) {
         if (moe_bucket.on()) {
+            shared_bank = llama_moe_bucket_shared_bank(moe_cache->get_experts(moe_bucket.down[0]),
+                                                       moe_cache->get_experts(moe_bucket.down[1]));
             for (int s = 0; s < 2; ++s) {
                 early_ids[s] = llama_moe_bucket_remap_ids(ctx0, moe_bucket.map[s], selected_experts, n_expert);
-                // Identical layouts can share one physical bank. A second plan could evict the first before use.
-                if (s == 1 && early_slots[0]) {
-                    const auto * hot  = moe_cache->get_experts(moe_bucket.down[0]);
-                    const auto * cold = moe_cache->get_experts(moe_bucket.down[1]);
-                    if (hot && cold && hot->view_src == cold->view_src) {
-                        continue;
-                    }
+                if (s == 1 && shared_bank) {
+                    continue;
                 }
                 early_slots[s] = build_moe_cache_slots(early_ids[s], moe_bucket.up[s], moe_bucket.gate[s],
                         moe_bucket.down[s], moe_bucket.gate_up[s], false, il, nullptr, false, true).slots;
@@ -4334,6 +4332,10 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
                     b_ids, post_exp_norm, post_exp_norm_eps);
             moe_defer_reduce = false;
             bucket_ep2[s]    = moe_last_ep2;
+            if (s == 0 && shared_bank) {
+                // fork: finish the deferred hot products before a late cold lookup can reuse their slots.
+                ggml_build_forward_expand(gf, bucket_out[0]);
+            }
         }
         auto tag_ep_partial = [&](ggml_tensor * t) {
             cb(t, "ep_partial", il);
