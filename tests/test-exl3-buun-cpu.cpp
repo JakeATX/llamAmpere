@@ -54,12 +54,17 @@ static void had(float * x, int n) {
                 }
 }
 
-// Decodes one 16x16 trellis tile into out[col*stride + row].
-static void decode_tile(const unsigned char * tile, int bits, int cb, float * out, int stride) {
+// Decodes one 16x16 trellis tile of k2 = 2*K half-bits per weight (16*k2 bytes)
+// into out[col*stride + row]. Element t's 16-bit window ends (t+1)*k2/2 bits
+// into the stream for even k2; for odd k2 (K = 2.5, 3.5) the elements are paired
+// and a pair spans k2 bits, an even element ending floor(k2/2) bits into its pair.
+static void decode_tile_k2(const unsigned char * tile, int k2, int cb, float * out, int stride) {
+    const int total = 128*k2;
     for (int t = 0; t < 256; ++t) {
         unsigned window = 0;
+        const int end = (t/2)*k2 + (t%2 ? k2 : k2/2) + total;
         for (int b = 0; b < 16; ++b) {
-            const int p = ((t+257)*bits-1-b) % (256*bits);
+            const int p = (end-1-b) % total;
             const int bit = (p/32)*32 + 31-p%32;
             window |= unsigned((tile[bit/8] >> (bit%8)) & 1) << b;
         }
@@ -68,6 +73,113 @@ static void decode_tile(const unsigned char * tile, int bits, int cb, float * ou
         const int col = lane/4 + ((j&4) ? 8 : 0);
         out[col*stride + row] = codebook(window, cb);
     }
+}
+
+static void decode_tile(const unsigned char * tile, int bits, int cb, float * out, int stride) {
+    decode_tile_k2(tile, 2*bits, cb, out, stride);
+}
+
+// EXL3_MIX blob: header + per-expert (offset << 8 | k2) entries, each expert's
+// tile stream 128-byte aligned, widths mixed in one tensor (CPU executor == oracle).
+static bool run_mixblob(ggml_backend_t backend, int tokens, int lanes, int k, int n) {
+    constexpr float norm = 0.088388347648f;
+    const std::vector<int> widths{5, 4, 7, 2, 6, 5, 16, 8}; // half-bits, incl. K = 2.5 / 3.5
+    const int experts = int(widths.size()), topk = 3;
+    std::vector<uint64_t> entries(experts);
+    size_t bytes = ggml_exl3_mix_header_bytes(experts);
+    for (int e = 0; e < experts; ++e) {
+        entries[e] = (uint64_t(bytes) << 8) | uint64_t(widths[e]);
+        bytes = (bytes + size_t(n/16)*(k/16)*16*widths[e] + 127) & ~size_t(127);
+    }
+    auto * ctx = ggml_init({4*1024*1024, nullptr, true});
+    auto * blob = ggml_new_tensor_1d(ctx, GGML_TYPE_EXL3_MIX, bytes);
+    auto * x = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, k, lanes, tokens);
+    auto * ids = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, topk, tokens);
+    auto * suh = ggml_new_tensor_2d(ctx, GGML_TYPE_F16, k, experts);
+    auto * svh = ggml_new_tensor_2d(ctx, GGML_TYPE_F16, n, experts);
+    auto * y = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, n, topk, tokens);
+    y->op = GGML_OP_MUL_MAT_ID;
+    y->src[0] = blob; y->src[1] = x; y->src[2] = ids;
+    auto * graph = ggml_new_graph(ctx);
+    ggml_build_forward_expand(graph, y);
+    // loader placement probe: no scale/sign tensors attached yet
+    y->src[3] = y->src[4] = nullptr;
+    if (!ggml_backend_supports_op(backend, y)) {
+        printf("mixblob probe refused: FAIL\n");
+        ggml_free(ctx);
+        return false;
+    }
+    y->src[3] = svh; y->src[4] = suh;
+    if (!ggml_backend_supports_op(backend, y)) {
+        printf("mixblob refused: FAIL\n");
+        ggml_free(ctx);
+        return false;
+    }
+    svh->ne[0]--;
+    GGML_ASSERT(!ggml_backend_supports_op(backend, y));
+    svh->ne[0]++;
+    auto * buffer = ggml_backend_alloc_ctx_tensors(ctx, backend);
+    GGML_ASSERT(buffer);
+    unsigned rng = 7654321;
+    auto next = [&]() { rng = rng*1664525u+1013904223u; return rng; };
+    std::vector<unsigned char> packed(bytes);
+    for (auto & v : packed) v = next() >> 24;
+    ggml_exl3_mix_header head{GGML_EXL3_MIX_MAGIC, uint32_t(experts), uint32_t(k), uint32_t(n)};
+    std::memcpy(packed.data(), &head, sizeof(head));
+    std::memcpy(packed.data() + sizeof(head), entries.data(), entries.size()*sizeof(uint64_t));
+    std::vector<ggml_fp16_t> signs(k*experts), scales(n*experts);
+    for (int i = 0; i < k*experts; ++i) signs[i] = ggml_fp32_to_fp16((i+i/k)%3 ? 1 : -1);
+    for (int i = 0; i < n*experts; ++i) scales[i] = ggml_fp32_to_fp16(((i+i/n)%7 ? 1 : -1)*0.125f);
+    std::vector<float> input(ggml_nelements(x)), dense(size_t(experts)*n*k);
+    for (auto & v : input) v = float(next() >> 8)/16777216.0f - 0.5f;
+    for (int e = 0; e < experts; ++e)
+        for (int nt = 0; nt < n/16; ++nt) for (int kt = 0; kt < k/16; ++kt)
+            decode_tile_k2(packed.data() + (entries[e] >> 8) + size_t(nt*(k/16)+kt)*16*widths[e], widths[e], 2,
+                           dense.data() + size_t(e*n+nt*16)*k + kt*16, k);
+    std::vector<int32_t> routes(topk*tokens);
+    for (size_t i = 0; i < routes.size(); ++i) routes[i] = int((i*5 + i/topk) % experts);
+    ggml_backend_tensor_set(blob, packed.data(), 0, packed.size());
+    ggml_backend_tensor_set(x, input.data(), 0, ggml_nbytes(x));
+    ggml_backend_tensor_set(suh, signs.data(), 0, ggml_nbytes(suh));
+    ggml_backend_tensor_set(svh, scales.data(), 0, ggml_nbytes(svh));
+    ggml_backend_tensor_set(ids, routes.data(), 0, ggml_nbytes(ids));
+    std::vector<float> ref(ggml_nelements(y)), actual(ref.size()), first, xr(k);
+    for (int t = 0; t < tokens; ++t) for (int slot = 0; slot < topk; ++slot) {
+        const int e = routes[t*topk+slot];
+        for (int i = 0; i < k; ++i) xr[i] = input[(t*lanes+slot%lanes)*k+i]*half_bits(signs[e*k+i]);
+        had(xr.data(), k);
+        for (auto & v : xr) v = half_round(v*norm);
+        float * out = ref.data() + (t*topk+slot)*n;
+        for (int c = 0; c < n; ++c) {
+            double sum = 0;
+            for (int i = 0; i < k; ++i) sum += double(xr[i])*dense[size_t(e*n+c)*k+i];
+            out[c] = float(sum);
+        }
+        had(out, n);
+        for (int c = 0; c < n; ++c) out[c] *= norm*half_bits(scales[e*n+c]);
+    }
+    bool ok = true;
+    double worst = 0;
+    for (int threads : {1, 4, 8}) {
+        ggml_backend_cpu_set_n_threads(backend, threads);
+        GGML_ASSERT(ggml_backend_graph_compute(backend, graph) == GGML_STATUS_SUCCESS);
+        ggml_backend_tensor_get(y, actual.data(), 0, ggml_nbytes(y));
+        if (first.empty()) first = actual;
+        else ok &= std::memcmp(first.data(), actual.data(), ggml_nbytes(y)) == 0;
+        double err2 = 0, ref2 = 0;
+        for (size_t i = 0; i < ref.size(); ++i) {
+            ok &= std::isfinite(actual[i]);
+            const double d = actual[i]-ref[i];
+            err2 += d*d;
+            ref2 += double(ref[i])*ref[i];
+        }
+        worst = std::max(worst, std::sqrt(err2/std::max(ref2, 1e-30)));
+    }
+    ok &= worst < 2e-5;
+    printf("mixblob tokens=%d lanes=%d k=%d n=%d rel_l2=%.9g %s\n", tokens, lanes, k, n, worst, ok ? "PASS" : "FAIL");
+    ggml_backend_buffer_free(buffer);
+    ggml_free(ctx);
+    return ok;
 }
 
 // Mixed banks keep each expert's trellis unchanged. Exercise non-contiguous
@@ -166,13 +278,14 @@ static bool run_mixed(ggml_backend_t backend, int tokens, int lanes) {
 }
 
 static bool run(ggml_backend_t backend, int bits, int cb, bool grouped, int tokens, int lanes, bool windowed = false,
-                int k = 256, int n = 384, int overlap = -1, bool automatic = false, bool head = false) {
+                int k = 256, int n = 384, int overlap = -1, bool automatic = false, bool head = false, int half = 0) {
+    const int k2 = half ? half : 2*bits; // half-bits per weight: 5 / 7 are K = 2.5 / 3.5
     constexpr float norm = 0.088388347648f;
     // The cache's existing pool policy requires at least 64 expert entries.
     const int experts = grouped ? 3 : 1;
     const int topk = grouped ? 3 : 1;
     auto * ctx = ggml_init({4*1024*1024, nullptr, true});
-    auto * w = ggml_new_tensor_3d(ctx, ggml_exl3_nt_type(bits, cb), k, n, experts);
+    auto * w = ggml_new_tensor_3d(ctx, ggml_exl3_nt_type_half_bits(k2, cb), k, n, experts);
     const int input_stride = k + (gpu_executor && !grouped ? 0 : 16);
     auto * backing = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, input_stride, lanes, tokens);
     auto * x = ggml_view_3d(ctx, backing, k, lanes, tokens, backing->nb[1], backing->nb[2], 0);
@@ -241,8 +354,8 @@ static bool run(ggml_backend_t backend, int bits, int cb, bool grouped, int toke
     // Only the first two experts are routed; no need to decode unused entries.
     for (int e = 0; e < std::min(experts, 3); ++e)
         for (int nt = 0; nt < n/16; ++nt) for (int kt = 0; kt < k/16; ++kt) {
-            const size_t base = e*w->nb[2] + size_t(nt*(k/16)+kt)*32*bits;
-            decode_tile(packed.data() + base, bits, cb, weights.data() + size_t(e*n+nt*16)*k + kt*16, k);
+            const size_t base = e*w->nb[2] + size_t(nt*(k/16)+kt)*16*k2;
+            decode_tile_k2(packed.data() + base, k2, cb, weights.data() + size_t(e*n+nt*16)*k + kt*16, k);
         }
     std::vector<float> ref(ggml_nelements(y)), xr(k), actual(ref.size()), first;
     for (int token = 0; token < tokens; ++token) for (int slot = 0; slot < topk; ++slot) {
@@ -285,8 +398,8 @@ static bool run(ggml_backend_t backend, int bits, int cb, bool grouped, int toke
     ok &= worst < (quantized_activations ? 1e-2 : 2e-5);
     (void) overlap;
     (void) automatic;
-    printf("bits=%d cb=%d grouped=%d tokens=%d lanes=%d window=%d rel_l2=%.9g %s\n",
-           bits, cb, grouped, tokens, lanes, windowed, worst, ok ? "PASS" : "FAIL");
+    printf("k2=%d cb=%d grouped=%d tokens=%d lanes=%d window=%d rel_l2=%.9g %s\n",
+           k2, cb, grouped, tokens, lanes, windowed, worst, ok ? "PASS" : "FAIL");
     std::fflush(stdout);
     ggml_backend_buffer_free(buffer);
     ggml_free(ctx);
@@ -370,6 +483,16 @@ int main(int argc, char ** argv) {
         // Wide short batches select BM128; exercise both ragged edges.
         ok &= run(backend, 4, 2, false, 65, 1, false, 128, 8192);
         ok &= run(backend, 4, 2, false, 127, 1, false, 128, 8192);
+    }
+    // K = 2.5 / 3.5 (half-bit) experts and EXL3_MIX blobs: the refusal behind issue 242
+    for (int k2 : {5, 7}) {
+        ok &= run(backend, 0, 2, false, 1, 1, false, 256, 384, -1, false, false, k2);
+        ok &= run(backend, 0, 2, false, 8, 1, false, 256, 384, -1, false, false, k2);
+        ok &= run(backend, 0, 2, true, 2, 3, false, 256, 384, -1, false, false, k2);
+        ok &= run(backend, 0, 2, true, 27, 3, false, 256, 384, -1, false, false, k2);
+    }
+    if (!gpu_executor) {
+        for (int tokens : {1, 7, 700}) for (int lanes : {1, 3}) ok &= run_mixblob(backend, tokens, lanes, 256, 384);
     }
     ok &= run(backend, 2, 2, true, 21, 1);
     ok &= run(backend, 2, 2, true, 22, 3);

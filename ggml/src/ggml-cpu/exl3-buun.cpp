@@ -78,13 +78,20 @@ void had128(float * x) {
 
 // EXL3 advances MSB-first within little-endian words. Each weight uses the
 // trailing 16-bit state of a circular 16x16 tile, including for bits=1.
-template<int bits>
+// k2 = 2*K is the width in half-bits (2*bits, or 5 / 7 for K = 2.5 / 3.5): a
+// tile is 16*k2 bytes and element t's window ends after (t+1)*k2/2 bits; for odd
+// k2 the end of an even element rounds down, so every pair of elements spans k2 bits.
+constexpr int window_end(int k2, int element) {
+    return (element >> 1)*k2 + ((element & 1) ? k2 : k2/2);
+}
+
+template<int K2>
 uint16_t window(const uint8_t * tile, int element) {
-    const int pos = ((element+1)*bits + 256*bits - 16) % (256*bits);
+    const int pos = (window_end(K2, element) + 128*K2 - 16) % (128*K2);
     const int word = pos/32;
     uint32_t a, b;
     std::memcpy(&a, tile + 4*word, sizeof(a));
-    std::memcpy(&b, tile + 4*((word+1) % (8*bits)), sizeof(b));
+    std::memcpy(&b, tile + 4*((word+1) % (4*K2)), sizeof(b));
     return uint16_t(((uint64_t(a) << 32) | b) >> (48-pos%32));
 }
 
@@ -95,17 +102,17 @@ constexpr int tile_element(int r, int c) {
 
 // Window locations depend only on bit width and the 16x16 tile permutation:
 // state = (word a >> ar | word a << al | word b >> br) & 0xffff.
-template<int bits>
+template<int K2>
 struct window_indices {
     int a[16][16], b[16][16], ar[16][16], al[16][16], br[16][16];
     // Double-shift form: state = low 16 bits of (word a : word low) >> shift.
     int low[16][16], shift[16][16];
     constexpr window_indices() : a{}, b{}, ar{}, al{}, br{}, low{}, shift{} {
         for (int r = 0; r < 16; ++r) for (int c = 0; c < 16; ++c) {
-            const int pos = ((tile_element(r, c)+1)*bits + 256*bits - 16) % (256*bits);
+            const int pos = (window_end(K2, tile_element(r, c)) + 128*K2 - 16) % (128*K2);
             const int offset = pos%32;
             a[r][c] = pos/32;
-            b[r][c] = (pos/32+1)%(8*bits);
+            b[r][c] = (pos/32+1)%(4*K2);
             ar[r][c] = offset <= 16 ? 16-offset : 32;
             al[r][c] = offset > 16 ? offset-16 : 32;
             br[r][c] = offset > 16 ? 48-offset : 32;
@@ -117,9 +124,9 @@ struct window_indices {
 
 #if defined(__AVX2__) && defined(__FMA__)
 // Eight output columns at a time, retaining the scalar K accumulation order.
-template<int bits>
+template<int K2>
 void dot_tile(const uint8_t * tile, const float * x, const float * lut, float * sum) {
-    static constexpr window_indices<bits> index;
+    static constexpr window_indices<K2> index;
     auto load = [](const int * p) { return _mm256_loadu_si256(reinterpret_cast<const __m256i *>(p)); };
     for (int h = 0; h < 2; ++h) {
         __m256 acc = _mm256_loadu_ps(sum+8*h);
@@ -137,11 +144,11 @@ void dot_tile(const uint8_t * tile, const float * x, const float * lut, float * 
     }
 }
 #else
-template<int bits>
+template<int K2>
 void dot_tile(const uint8_t * tile, const float * x, const float * lut, float * sum) {
     for (int c = 0; c < 16; ++c) {
         float part = sum[c];
-        for (int r = 0; r < 16; ++r) part = std::fma(lut[window<bits>(tile, tile_element(r, c))], x[r], part);
+        for (int r = 0; r < 16; ++r) part = std::fma(lut[window<K2>(tile, tile_element(r, c))], x[r], part);
         sum[c] = part;
     }
 }
@@ -177,15 +184,15 @@ __m512 codebook16(__m512i state) {
 // Each decoded tile row feeds nx activation rows routed to the same expert.
 // All sixteen columns per row: tiles of up to 4 bits hold at most 32 words,
 // so two registers and a permute replace the word gathers.
-template<int bits, int cb, int nx>
+template<int K2, int cb, int nx>
 void dot_tiles16(const uint8_t * weights, const float * const * x, int64_t k, int64_t col0, float * sum) {
-    static constexpr window_indices<bits> index;
-    constexpr int words = 8*bits;
+    static constexpr window_indices<K2> index;
+    constexpr int words = 4*K2;
     for (int col = 0; col < had_size; col += 16) {
         __m512 acc[nx];
         for (int j = 0; j < nx; ++j) acc[j] = _mm512_loadu_ps(sum + j*had_size + col);
         for (int64_t kt = 0; kt < k/16; ++kt) {
-            const auto * p = reinterpret_cast<const int *>(weights + (((col0+col)/16)*(k/16)+kt)*32*bits);
+            const auto * p = reinterpret_cast<const int *>(weights + (((col0+col)/16)*(k/16)+kt)*16*K2);
             const __m512i lo = _mm512_maskz_loadu_epi32(__mmask16(words >= 16 ? 0xffff : (1u << words) - 1), p);
             const __m512i hi = _mm512_maskz_loadu_epi32(__mmask16(words > 16 ? (1u << (words-16)) - 1 : 0), p + 16);
             for (int r = 0; r < 16; ++r) {
@@ -209,17 +216,17 @@ void dot_tiles16(const uint8_t * weights, const float * const * x, int64_t k, in
 #endif
 
 // x holds nx activation rows for one expert; sum holds nx*had_size outputs.
-template<int bits, int cb>
+template<int K2, int cb>
 void dot128(const uint8_t * weights, const float * const * x, int nx, const float * lut,
             int64_t k, int64_t col0, float * sum) {
 #if defined(__AVX512F__) && defined(__AVX512BW__) && defined(__F16C__)
-    if constexpr (bits <= 4) {
+    if constexpr (K2 <= 8) {
         for (int j = 0; j < nx; j += tile_rows) {
             switch (nx - j) {
-                case 1:  dot_tiles16<bits, cb, 1>(weights, x+j, k, col0, sum + j*had_size); break;
-                case 2:  dot_tiles16<bits, cb, 2>(weights, x+j, k, col0, sum + j*had_size); break;
-                case 3:  dot_tiles16<bits, cb, 3>(weights, x+j, k, col0, sum + j*had_size); break;
-                default: dot_tiles16<bits, cb, 4>(weights, x+j, k, col0, sum + j*had_size); break;
+                case 1:  dot_tiles16<K2, cb, 1>(weights, x+j, k, col0, sum + j*had_size); break;
+                case 2:  dot_tiles16<K2, cb, 2>(weights, x+j, k, col0, sum + j*had_size); break;
+                case 3:  dot_tiles16<K2, cb, 3>(weights, x+j, k, col0, sum + j*had_size); break;
+                default: dot_tiles16<K2, cb, 4>(weights, x+j, k, col0, sum + j*had_size); break;
             }
         }
         return;
@@ -229,16 +236,17 @@ void dot128(const uint8_t * weights, const float * const * x, int nx, const floa
         float * out = sum + j*had_size;
         for (int col = 0; col < had_size; col += 16)
             for (int64_t kt = 0; kt < k/16; ++kt)
-                dot_tile<bits>(weights + (((col0+col)/16)*(k/16)+kt)*32*bits, x[j]+kt*16, lut, out+col);
+                dot_tile<K2>(weights + (((col0+col)/16)*(k/16)+kt)*16*K2, x[j]+kt*16, lut, out+col);
     }
 }
 
 // Resolve bit width and codebook once per operation so circular-window
 // extraction does not perform integer division for every decoded weight.
 using dot_fn = void (*)(const uint8_t *, const float * const *, int, const float *, int64_t, int64_t, float *);
+// indexed by k2-1 (half-bits): k2 = 2..16 even are 1..8 bit weights, 5 and 7 are K = 2.5 and 3.5
 template<int cb>
-constexpr dot_fn dot_row[] = {dot128<1, cb>, dot128<2, cb>, dot128<3, cb>, dot128<4, cb>,
-                              dot128<5, cb>, dot128<6, cb>, dot128<7, cb>, dot128<8, cb>};
+constexpr dot_fn dot_row[] = {nullptr, dot128<2, cb>, nullptr, dot128<4, cb>, dot128<5, cb>, dot128<6, cb>, dot128<7, cb>, dot128<8, cb>,
+                              nullptr, dot128<10, cb>, nullptr, dot128<12, cb>, nullptr, dot128<14, cb>, nullptr, dot128<16, cb>};
 constexpr const dot_fn * dot_kernels[] = {dot_row<0>, dot_row<1>, dot_row<2>};
 
 #if defined(__AVX512F__) && defined(__AVX512BW__) && defined(__AVX512VNNI__) && defined(__AVX512VBMI__)
@@ -416,15 +424,29 @@ bool ggml_cpu_exl3_nt_supports(const ggml_tensor * dst) {
     if (dst->op != GGML_OP_MUL_MAT && dst->op != GGML_OP_MUL_MAT_ID) return false;
     const auto * w = dst->src[0];
     const auto * x = dst->src[1];
-    if (!w || !x || !ggml_type_is_exl3_nt(w->type) || ggml_type_is_exl3_mixed(w->type) ||
-        (ggml_exl3_nt_half_bits(w->type) & 1) || w->ne[0] % had_size || w->ne[1] % had_size ||
-        !ggml_is_contiguous(w) || w->ne[3] != 1 || x->type != GGML_TYPE_F32 ||
-        x->nb[0] != sizeof(float) || x->ne[0] != w->ne[0] || x->ne[3] != 1 ||
+    if (!w || !x || !ggml_type_is_exl3_nt(w->type)) return false;
+    // EXL3_MIX is a packed byte blob (header + per-expert trellis streams) of
+    // grouped experts only; its k and n come from the sign and scale tensors.
+    const bool mixed = ggml_type_is_exl3_mixed(w->type);
+    if (mixed && dst->op != GGML_OP_MUL_MAT_ID) return false;
+    if (!ggml_is_contiguous(w) || w->ne[3] != 1 || x->type != GGML_TYPE_F32 ||
+        x->nb[0] != sizeof(float) || x->ne[0] % had_size || x->ne[3] != 1 ||
         dst->type != GGML_TYPE_F32 || !ggml_is_contiguous(dst)) return false;
+    if (mixed ? (w->ne[1] != 1 || w->ne[2] != 1 || w->ne[0] < int64_t(ggml_exl3_mix_header_bytes(1))) :
+                (x->ne[0] != w->ne[0] || w->ne[0] % had_size || w->ne[1] % had_size)) return false;
 
     const bool grouped = dst->op == GGML_OP_MUL_MAT_ID;
     const auto * svh = dst->src[grouped ? 3 : 2];
     const auto * suh = dst->src[grouped ? 4 : 3];
+    if (mixed) {
+        // dst = [n, n_expert_used, tokens]; svh [n, n_expert], suh [k, n_expert]
+        if (!svh || !suh) return dst->ne[0] % had_size == 0 && !dst->src[3] && !dst->src[4];
+        return auxiliary_shape(svh, svh->ne[0], svh->ne[1]) && auxiliary_shape(suh, x->ne[0], suh->ne[1]) &&
+            svh->ne[0] % had_size == 0 && svh->ne[1] == suh->ne[1] && dst->ne[0] == svh->ne[0] &&
+            dst->src[2] && dst->src[2]->type == GGML_TYPE_I32 && dst->src[2]->nb[0] == sizeof(int32_t) &&
+            dst->src[2]->ne[2] == 1 && dst->src[2]->ne[3] == 1 && x->ne[2] == dst->src[2]->ne[1] &&
+            x->ne[1] >= 1 && dst->src[2]->ne[0] % x->ne[1] == 0;
+    }
     if (grouped) {
         const auto * ids = dst->src[2];
         if (!ids || ids->type != GGML_TYPE_I32 || ids->nb[0] != sizeof(int32_t) ||
@@ -441,14 +463,14 @@ bool ggml_cpu_exl3_nt_supports(const ggml_tensor * dst) {
 size_t ggml_cpu_exl3_nt_work_size(const ggml_tensor * dst, int threads) {
     // Small batches share one transformed activation per row. Larger batches
     // keep one per worker; packed weights stay packed in both cases.
-    const auto * w = dst->src[0];
-    const size_t rows = cache_rows(dst);
     const auto * x = dst->src[1];
+    const size_t k_in = x->ne[0]; // equals w->ne[0]; EXL3_MIX blobs carry no k of their own
+    const size_t rows = cache_rows(dst);
     const size_t all_rows = dst->op == GGML_OP_MUL_MAT_ID ? ggml_nelements(dst->src[2]) : x->ne[1]*x->ne[2];
     const size_t transforms = shared_rows(dst) ? shared_rows(dst) : size_t(threads)*tile_rows;
-    return transforms * size_t(w->ne[0]) * sizeof(float) +
+    return transforms * k_in * sizeof(float) +
         (shared_rows(dst) ? 0 : 2*(all_rows+1)*sizeof(int64_t)) +
-        (rows ? GGML_PAD(sizeof(cache_state), 64) + rows*w->ne[1]*sizeof(float) : 0);
+        (rows ? GGML_PAD(sizeof(cache_state), 64) + rows*dst->ne[0]*sizeof(float) : 0);
 }
 
 void ggml_cpu_exl3_nt_compute(const ggml_compute_params * params, ggml_tensor * dst) {
@@ -461,13 +483,37 @@ void ggml_cpu_exl3_nt_compute(const ggml_compute_params * params, ggml_tensor * 
     const auto * svh = dst->src[grouped ? 3 : 2];
     const auto * suh = dst->src[grouped ? 4 : 3];
     GGML_ASSERT(svh && suh);
-    const int64_t k = w->ne[0], n = w->ne[1];
+    const bool mixed = ggml_type_is_exl3_mixed(w->type);
+    const int64_t k = x->ne[0], n = mixed ? svh->ne[0] : w->ne[1];
     const int64_t topk = grouped ? ids->ne[0] : 1;
     const int64_t tokens = grouped ? ids->ne[1] : x->ne[1]*x->ne[2];
-    const int bits = ggml_exl3_nt_bits(w->type);
-    const int cb = ggml_exl3_nt_codebook(w->type);
-    const auto dot = dot_kernels[cb][bits-1];
+    // Every expert of a plain tensor shares one width; an EXL3_MIX blob names
+    // each expert's half-bit width and byte offset in its header (mul1 only).
+    const int n_expert = mixed ? int(suh->ne[1]) : int(w->ne[2]);
+    const uint64_t * mix_entries = nullptr;
+    if (mixed) {
+        ggml_exl3_mix_header head;
+        std::memcpy(&head, w->data, sizeof(head));
+        GGML_ASSERT(head.magic == GGML_EXL3_MIX_MAGIC && int64_t(head.k) == k && int64_t(head.n) == n &&
+                    int(head.n_expert) == n_expert &&
+                    size_t(w->ne[0]) >= ggml_exl3_mix_header_bytes(head.n_expert));
+        mix_entries = reinterpret_cast<const uint64_t *>(static_cast<const char *>(w->data) + sizeof(head));
+    }
+    const int cb = mixed ? 2 : ggml_exl3_nt_codebook(w->type);
     const float * lut = codebook(cb);
+    struct expert_dot { dot_fn fn; const uint8_t * data; };
+    auto dot_of = [&](int32_t expert) {
+        if (!mixed) {
+            return expert_dot{dot_kernels[cb][ggml_exl3_nt_half_bits(w->type)-1],
+                              static_cast<const uint8_t *>(w->data) + expert*w->nb[2]};
+        }
+        uint64_t entry;
+        std::memcpy(&entry, mix_entries + expert, sizeof(entry));
+        const int k2 = int(entry & 0xffu);
+        GGML_ASSERT(k2 >= 1 && k2 <= 16 && dot_kernels[cb][k2-1] &&
+                    (entry >> 8) + size_t(n/16)*size_t(k/16)*16*k2 <= size_t(w->ne[0]));
+        return expert_dot{dot_kernels[cb][k2-1], static_cast<const uint8_t *>(w->data) + (entry >> 8)};
+    };
     const int64_t shared = shared_rows(dst);
     float * transformed = static_cast<float *>(params->wdata);
     const int64_t n_rows = tokens*topk;
@@ -481,7 +527,7 @@ void ggml_cpu_exl3_nt_compute(const ggml_compute_params * params, ggml_tensor * 
             std::memcpy(&expert, static_cast<const char *>(ids->data) +
                 (row/topk)*ids->nb[1] + (row%topk)*ids->nb[0], sizeof(expert));
             expert = ggml_mmid_expert_index(expert, ggml_mmid_window_lo(dst), ggml_mmid_window_n_local(dst));
-            GGML_ASSERT(expert >= -1 && expert < w->ne[2]);
+            GGML_ASSERT(expert >= -1 && expert < n_expert);
         }
         return expert;
     };
@@ -580,7 +626,8 @@ void ggml_cpu_exl3_nt_compute(const ggml_compute_params * params, ggml_tensor * 
                 const float * acts[tile_rows];
                 for (int j = 0; j < nx; ++j) acts[j] = transformed + rows[j]*k;
                 float sums[tile_rows*had_size] = {};
-                dot(static_cast<const uint8_t *>(w->data) + expert*w->nb[2], acts, nx, lut, k, col0, sums);
+                const auto ed = dot_of(expert);
+                ed.fn(ed.data, acts, nx, lut, k, col0, sums);
                 for (int j = 0; j < nx; ++j) finish(rows[j], col0, sums + j*had_size);
             }
             return;
@@ -602,9 +649,10 @@ void ggml_cpu_exl3_nt_compute(const ggml_compute_params * params, ggml_tensor * 
                 prepare(rows[j], xh + j*k);
                 acts[j] = xh + j*k;
             }
+            const auto ed = dot_of(expert);
             for (int64_t col0 = 0; col0 < n; col0 += had_size) {
                 float sums[tile_rows*had_size] = {};
-                dot(static_cast<const uint8_t *>(w->data) + expert*w->nb[2], acts, nx, lut, k, col0, sums);
+                ed.fn(ed.data, acts, nx, lut, k, col0, sums);
                 for (int j = 0; j < nx; ++j) finish(rows[j], col0, sums + j*had_size);
             }
         }
