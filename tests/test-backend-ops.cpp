@@ -32811,6 +32811,9 @@ struct test_nano_hc_tail : public test_case {
     //   13 = native blk.36.hc_attn_write[0]=2.0 * subnormal 2^-127 + (+0.0) FTZ probe vs cuBLAS+add
     //   14 = subnormal boundary sweep (min normal, max/mid/min subnormal, +/-) vs cuBLAS+add
     //   15 = signed-zero matrix (w in {-2,+2,-0} x u in {+0,-0,+1,-1} x pm in {+0,-0}) vs cuBLAS+add
+    //   16 = unmarked weights (negative provenance: unrelated / Flash graphs must NOT engage)
+    //   17 = draft-role weights (GGML_WEIGHT_ROLE_DRAFT set: draft models must NOT engage)
+    //   18 = partially marked dual_norm (g0 marked, g1 unmarked -> must NOT engage)
     const int     variant;
     const int     which;   // 0: fused + unfused byte-exact correctness; 1: fused perf; 2: unfused perf
     const int     steps;   // >1: chained perf graph (72 write_add or 28 dual_rms_norm)
@@ -32874,7 +32877,7 @@ struct test_nano_hc_tail : public test_case {
         if (T != 1 || E < 4 || (E % 4) != 0) {
             return 0;
         }
-        if (variant == 2 || variant == 3 || variant == 5) {
+        if (variant == 2 || variant == 3 || variant == 5 || variant == 16 || variant == 17) {
             return 0;
         }
         return (int64_t) steps;
@@ -32885,6 +32888,9 @@ struct test_nano_hc_tail : public test_case {
             return 0;
         }
         if (T != 1 || E < 1024) {
+            return 0;
+        }
+        if (variant == 16 || variant == 17 || variant == 18) {
             return 0;
         }
         return (int64_t) steps;
@@ -33126,6 +33132,9 @@ struct test_nano_hc_tail : public test_case {
                 ggml_tensor * U  = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, E, 1);
                 ggml_tensor * ws = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, 3);
                 ggml_set_name(sp, "S_base"); ggml_set_name(U, "U_base"); ggml_set_name(ws, "ws");
+                if (which == 1) {
+                    ggml_set_nano_hc_tail(ws);
+                }
                 ggml_tensor * w2 = ggml_reshape_2d(ctx, ws, 1, 3);
                 ggml_tensor * u2 = ggml_reshape_2d(ctx, U, 1, E);
                 ggml_tensor * cur = sp;
@@ -33146,6 +33155,8 @@ struct test_nano_hc_tail : public test_case {
                 ggml_set_name(x0, "x0"); ggml_set_name(x1, "x1");
                 ggml_set_name(g0, "g0"); ggml_set_name(g1, "g1");
                 if (which == 1) {
+                    ggml_set_nano_hc_tail(g0);
+                    ggml_set_nano_hc_tail(g1);
                     ggml_tensor * c0 = x0;
                     ggml_tensor * c1 = x1;
                     for (int s = 0; s < steps; ++s) {
@@ -33173,6 +33184,12 @@ struct test_nano_hc_tail : public test_case {
         if (kind == 0) {
             ggml_tensor * ws = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, 3);
             ggml_set_name(ws, "ws");
+            if (variant != 16) {
+                ggml_set_nano_hc_tail(ws);
+            }
+            if (variant == 17) {
+                ggml_set_weight_role(ws, GGML_WEIGHT_ROLE_NONE, /*draft=*/true);
+            }
 
             ggml_tensor * U = nullptr;
             if (variant == 2) {
@@ -33237,11 +33254,15 @@ struct test_nano_hc_tail : public test_case {
 
             ggml_tensor * g0 = nullptr;
             ggml_tensor * g1 = nullptr;
+            ggml_tensor * g0_root = nullptr;
+            ggml_tensor * g1_root = nullptr;
             if (variant == 4) {
                 ggml_tensor * g0_base = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, E + 4);
                 ggml_tensor * g1_base = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, E + 4);
                 ggml_set_name(g0_base, "g0_base");
                 ggml_set_name(g1_base, "g1_base");
+                g0_root = g0_base;
+                g1_root = g1_base;
                 g0 = ggml_view_1d(ctx, g0_base, E, sizeof(float));
                 g1 = ggml_view_1d(ctx, g1_base, E, sizeof(float));
             } else {
@@ -33249,6 +33270,18 @@ struct test_nano_hc_tail : public test_case {
                 g1 = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, E);
                 ggml_set_name(g0, "g0");
                 ggml_set_name(g1, "g1");
+                g0_root = g0;
+                g1_root = g1;
+            }
+            if (variant != 16) {
+                ggml_set_nano_hc_tail(g0_root);
+                if (variant != 18) {
+                    ggml_set_nano_hc_tail(g1_root);
+                }
+            }
+            if (variant == 17) {
+                ggml_set_weight_role(g0_root, GGML_WEIGHT_ROLE_NONE, /*draft=*/true);
+                ggml_set_weight_role(g1_root, GGML_WEIGHT_ROLE_NONE, /*draft=*/true);
             }
 
             // Fused arm: strictly consecutive {RMS_NORM_0, MUL_0, RMS_NORM_1, MUL_1} + dim=1 concat.
@@ -33289,6 +33322,18 @@ struct test_nano_hc_tail : public test_case {
         ggml_set_name(mix, "mix");  ggml_set_name(ws, "ws");
         ggml_set_name(rd0, "rd0");  ggml_set_name(rd1, "rd1");
         ggml_set_name(g0, "g0");    ggml_set_name(g1, "g1");
+        if (variant != 16) {
+            ggml_set_nano_hc_tail(ws);
+            ggml_set_nano_hc_tail(g0);
+            if (variant != 18) {
+                ggml_set_nano_hc_tail(g1);
+            }
+        }
+        if (variant == 17) {
+            ggml_set_weight_role(ws, GGML_WEIGHT_ROLE_NONE, /*draft=*/true);
+            ggml_set_weight_role(g0, GGML_WEIGHT_ROLE_NONE, /*draft=*/true);
+            ggml_set_weight_role(g1, GGML_WEIGHT_ROLE_NONE, /*draft=*/true);
+        }
 
         // Fused arm: exact nemochonk.cpp node schedule for LLAMA_NANO_FUSE_TAIL=1
         ggml_tensor * p_mix_f = ggml_mul_mat(ctx, mix, S);
@@ -47641,6 +47686,17 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     test_cases.emplace_back(new test_nano_hc_tail(2, 3072, 1, 1));           // real layer-0 counterexample end-to-end
     test_cases.emplace_back(new test_nano_hc_tail(2, 3072, 1, 0, 0, 1, 4));  // full boundary 4x CUDA-graph replay
     test_cases.emplace_back(new test_nano_hc_tail(2, 3072, 3, 0));           // full boundary T=3 fallback (both == 0)
+    // 6. Negative provenance cases (10: unmarked graphs, Flash widths, draft-role models, partial mark -> MUST NOT engage)
+    test_cases.emplace_back(new test_nano_hc_tail(0, 3072, 1, 16));          // unmarked E=3072 write_add
+    test_cases.emplace_back(new test_nano_hc_tail(1, 3072, 1, 16));          // unmarked E=3072 dual_rms_norm
+    test_cases.emplace_back(new test_nano_hc_tail(2, 3072, 1, 16));          // unmarked E=3072 boundary
+    test_cases.emplace_back(new test_nano_hc_tail(0, 4096, 1, 16));          // unmarked Flash-width write_add
+    test_cases.emplace_back(new test_nano_hc_tail(1, 4096, 1, 16));          // unmarked Flash-width dual_rms_norm
+    test_cases.emplace_back(new test_nano_hc_tail(0, 5120, 1, 16));          // unmarked Flash-width write_add
+    test_cases.emplace_back(new test_nano_hc_tail(1, 5120, 1, 16));          // unmarked Flash-width dual_rms_norm
+    test_cases.emplace_back(new test_nano_hc_tail(0, 3072, 1, 17));          // draft-role write_add (rejected even if flagged)
+    test_cases.emplace_back(new test_nano_hc_tail(1, 3072, 1, 17));          // draft-role dual_rms_norm (rejected even if flagged)
+    test_cases.emplace_back(new test_nano_hc_tail(1, 3072, 1, 18));          // partially marked dual_rms_norm (g1 unmarked)
 
     // [M5-RES] AI8H verify group (off unless GGML_CUDA_M5_AI8H_VGROUP=1; the bit-identity and CPU checks run either way): Nano linear-attention
     // q / k / v / gate (K 3072: 3072, 9216, 4608, 1536), sparse-attention q / k / v (4096, 256, 256), widths 2..8

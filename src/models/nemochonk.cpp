@@ -45,6 +45,16 @@ static bool nc_fuse_tail_enabled() {
     return on;
 }
 
+// Distinguish NemoChonk Nano 95B-A7B from Flash (which shares arch nemochonk with 8 indexer heads and larger width).
+static bool nc_is_nano_variant(const llama_hparams & hparams) {
+    return hparams.n_embd == 3072 &&
+           hparams.n_layer() == 40 &&
+           hparams.dsv4_hc_mult == 3 &&
+           hparams.indexer_n_head == 4 &&
+           hparams.n_expert == 512 &&
+           hparams.moe_latent_size == 768;
+}
+
 // the rows of the indexer cache that this ubatch writes. The attention cache of an SJ-KVaRN context addresses its ring by
 // its own row numbers, so the indexer cache has its own index input (same as qwen4exp's k-pool store)
 class llm_graph_input_nc_idx : public llm_graph_input_i {
@@ -166,6 +176,9 @@ void llama_model_nemochonk::load_arch_tensors(llama_model_loader & ml) {
     const int mtp_flags   = nf.mtp;
 
     const int64_t n_stream = hparams.dsv4_hc_mult;
+    // Mark only eligible NemoChonk Nano trunk weights and only when LLAMA_NANO_FUSE_TAIL=1 is active
+    // so flag-off builds keep literal tensor-metadata identity and Flash/MTP never match.
+    const bool mark_nano_tail = nc_fuse_tail_enabled() && nc_is_nano_variant(hparams);
 
     // the input embedding is a GET_ROWS tensor: it stays in host RAM unless a preset moves it (8-bit in shipped files)
     tok_embd     = create_tensor(tn(LLM_TENSOR_TOKEN_EMBD,   "weight"), {n_embd, n_vocab}, 0);
@@ -185,6 +198,9 @@ void llama_model_nemochonk::load_arch_tensors(llama_model_loader & ml) {
             l.hc_attn_read  = create_tensor(tn(LLM_TENSOR_HC_ATTN_READ,  "weight", i), {n_stream}, flags);
             l.hc_attn_write = create_tensor(tn(LLM_TENSOR_HC_ATTN_WRITE, "weight", i), {n_stream}, flags);
             l.hc_attn_mix   = create_tensor(tn(LLM_TENSOR_HC_ATTN_MIX,   "weight", i), {n_stream, n_stream}, flags);
+            if (mark_nano_tail) {
+                ggml_set_nano_hc_tail(l.hc_attn_write);
+            }
         } else {
             l.nextn.eh_proj          = create_tensor(tn(LLM_TENSOR_NEXTN_EH_PROJ,          "weight", i), {2*n_embd, n_embd}, flags);
             l.nextn.enorm            = create_tensor(tn(LLM_TENSOR_NEXTN_ENORM,            "weight", i), {n_embd}, flags);
@@ -237,6 +253,9 @@ void llama_model_nemochonk::load_arch_tensors(llama_model_loader & ml) {
             l.hc_ffn_read  = create_tensor(tn(LLM_TENSOR_HC_FFN_READ,  "weight", i), {n_stream}, flags);
             l.hc_ffn_write = create_tensor(tn(LLM_TENSOR_HC_FFN_WRITE, "weight", i), {n_stream}, flags);
             l.hc_ffn_mix   = create_tensor(tn(LLM_TENSOR_HC_FFN_MIX,   "weight", i), {n_stream, n_stream}, flags);
+            if (mark_nano_tail) {
+                ggml_set_nano_hc_tail(l.hc_ffn_write);
+            }
         }
 
         if (!hparams.n_ff_exp(i)) {
@@ -253,6 +272,10 @@ void llama_model_nemochonk::load_arch_tensors(llama_model_loader & ml) {
         }
         // the MTP head of Flash has no shortcut: its routed experts read the same input as the shared one
         l.ffn_pre_exp_norm = create_tensor(tn(LLM_TENSOR_FFN_PRE_EXP_NORM, "weight", i), {n_embd}, flags | (is_mtp ? TENSOR_NOT_REQUIRED : 0));
+        if (!is_mtp && mark_nano_tail) {
+            ggml_set_nano_hc_tail(l.attn_norm);
+            ggml_set_nano_hc_tail(l.ffn_pre_exp_norm);
+        }
         l.ffn_gate_inp     = create_tensor(tn(LLM_TENSOR_FFN_GATE_INP,     "weight", i), {n_embd, n_expert}, flags);
         l.ffn_exp_probs_b  = create_tensor(tn(LLM_TENSOR_FFN_EXP_PROBS_B,  "bias",   i), {n_expert}, flags);
         l.ffn_latent_down  = create_tensor(tn(LLM_TENSOR_FFN_LATENT_DOWN,  "weight", i), {n_embd, d}, flags);
@@ -594,7 +617,7 @@ llama_model_nemochonk::graph::graph(const llm_graph_params & params) :
     // pre-attention/shortcut reads before both RMSNorms so {RMS_NORM_0, MUL_0, RMS_NORM_1, MUL_1} are strictly
     // adjacent for the bit-exact 2-CTA dual RMSNorm kernel; residual write+add fuses directly on the unchanged
     // {MUL_MAT(w, u), ADD} pattern. Flag-off and N > 1 keep the exact unmodified plain graph.
-    const bool fuse_tail_n1 = nc_fuse_tail_enabled() && n_tokens == 1;
+    const bool fuse_tail_n1 = nc_fuse_tail_enabled() && nc_is_nano_variant(hparams) && n_tokens == 1;
     if (fuse_tail_n1 && !is_reserve) {
         static std::atomic<int> logged{-1};
         if (llama_log_once(logged)) {

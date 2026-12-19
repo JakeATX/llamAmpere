@@ -137,6 +137,23 @@ static bool nano_hc_is_local_cuda(const ggml_backend_cuda_context & ctx, const g
            ggml_backend_buffer_get_type(t->buffer) == ggml_backend_cuda_buffer_type(ctx.device);
 }
 
+static bool nano_hc_weight_marked(const ggml_tensor * t) {
+    if (t == nullptr) {
+        return false;
+    }
+    const ggml_tensor * root = t;
+    while (root->view_src != nullptr) {
+        root = root->view_src;
+    }
+    if (root->op != GGML_OP_NONE) {
+        return false;
+    }
+    if (ggml_weight_role_is_draft(root) || ggml_weight_role_is_draft(t)) {
+        return false;
+    }
+    return ggml_is_nano_hc_tail(t);
+}
+
 static bool nano_hc_ranges_overlap(const ggml_tensor * a, const ggml_tensor * b) {
     const uintptr_t a0 = reinterpret_cast<uintptr_t>(a->data);
     const uintptr_t a1 = a0 + ggml_nbytes(a);
@@ -304,6 +321,9 @@ int ggml_cuda_try_nano_hc_write_add(ggml_backend_cuda_context & ctx, const ggml_
     if (w == nullptr || u == nullptr || mm->src[2] != nullptr) {
         return -1;
     }
+    if (!nano_hc_weight_marked(w)) {
+        return -1;
+    }
     if (w->type != GGML_TYPE_F32 || u->type != GGML_TYPE_F32 ||
             mm->type != GGML_TYPE_F32 || add->type != GGML_TYPE_F32) {
         return -1;
@@ -453,6 +473,9 @@ int ggml_cuda_try_nano_dual_rms_norm(ggml_backend_cuda_context & ctx, const ggml
     }
 
     if (g0 == nullptr || g1 == nullptr) {
+        return -1;
+    }
+    if (!nano_hc_weight_marked(g0) || !nano_hc_weight_marked(g1)) {
         return -1;
     }
 

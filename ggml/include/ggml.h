@@ -1003,6 +1003,25 @@ extern "C" {
     }
     GGML_API void ggml_set_loss(struct ggml_tensor * tensor);
 
+    // [NANO-CLIMB Unit B] Provenance marker (bit 20 of tensor->flags) set by the NemoChonk Nano loader
+    // only when LLAMA_NANO_FUSE_TAIL=1 is active, gating the N=1 hyper-connection write_add and dual_rms_norm
+    // CUDA matchers to verified Nano trunk weights (excludes Flash, MTP/draft models, and unmarked graphs).
+#define GGML_TENSOR_FLAG_NANO_HC_TAIL (1 << 20)
+    static inline void ggml_set_nano_hc_tail(struct ggml_tensor * t) {
+        if (t != NULL) {
+            t->flags |= GGML_TENSOR_FLAG_NANO_HC_TAIL;
+        }
+    }
+    static inline bool ggml_is_nano_hc_tail(const struct ggml_tensor * t) {
+        while (t != NULL) {
+            if ((t->flags & GGML_TENSOR_FLAG_NANO_HC_TAIL) != 0) {
+                return true;
+            }
+            t = t->view_src;
+        }
+        return false;
+    }
+
     //
     // operations on tensors with backpropagation
     //
