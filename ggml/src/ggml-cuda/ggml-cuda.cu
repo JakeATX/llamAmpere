@@ -13675,6 +13675,10 @@ static void * ggml_cuda_g15_claim_q8(ggml_backend_cuda_context & ctx, const ggml
                                      const ggml_tensor * act, ggml_type & q8_type, const ggml_cgraph * look_graph,
                                      const int look_skip_begin, const int look_skip_end) {
     q8_type = GGML_TYPE_COUNT;
+    // the consumer must be the very next node: the q8 cache has no content version, so no write may sit in between
+    if (i_act + 1 >= cgraph->n_nodes || cgraph->nodes[i_act + 1]->op != GGML_OP_MUL_MAT || cgraph->nodes[i_act + 1]->src[1] != act) {
+        return nullptr;
+    }
     const ggml_type consumer = ggml_cuda_add_rms_q8_consumer_type(ctx, look_graph ? look_graph : cgraph, i_act,
                                                                   look_skip_begin, look_skip_end);
     if (consumer == GGML_TYPE_COUNT) {
@@ -13706,9 +13710,8 @@ static int ggml_cuda_try_g15_sandwich(ggml_backend_cuda_context & ctx, ggml_cgra
     ggml_type q8_type = GGML_TYPE_COUNT;
     void * q8 = ggml_cuda_g15_claim_q8(ctx, cgraph, i + 4, n[4], q8_type, look_graph, look_skip_begin, look_skip_end);
     ggml_cuda_g15_sandwich(ctx, n[0], n[1], n[2], n[3], n[4], q8, q8_type);
-    static bool logged = false;
-    if (!logged) {
-        logged = true;
+    static std::atomic_flag logged = ATOMIC_FLAG_INIT;
+    if (!logged.test_and_set()) {
         GGML_LOG_INFO("%s: G15 sandwich norm fusion on (q8 %s)\n", __func__, q8 ? "yes" : "no");
     }
     return 4;
@@ -13716,7 +13719,7 @@ static int ggml_cuda_try_g15_sandwich(ggml_backend_cuda_context & ctx, ggml_cgra
 
 // GLU(SWIGLU, split) at node i that also writes the q8_1 activation of its first MMVQ consumer (the down projection).
 static bool ggml_cuda_try_g15_glu(ggml_backend_cuda_context & ctx, ggml_cgraph * cgraph, const int i,
-                                  const ggml_cgraph * look_graph = nullptr) {
+                                  const ggml_cgraph * look_graph, const int look_skip_begin, const int look_skip_end) {
     if (!ggml_cuda_g15_fuse_on() || ggml_cuda_ai_fuse_act_enabled()) {
         return false;
     }
@@ -13726,7 +13729,7 @@ static bool ggml_cuda_try_g15_glu(ggml_backend_cuda_context & ctx, ggml_cgraph *
         return false;
     }
     ggml_type q8_type = GGML_TYPE_COUNT;
-    void * q8 = ggml_cuda_g15_claim_q8(ctx, cgraph, i, glu, q8_type, look_graph, -1, -1);
+    void * q8 = ggml_cuda_g15_claim_q8(ctx, cgraph, i, glu, q8_type, look_graph, look_skip_begin, look_skip_end);
     if (q8 == nullptr) {
         return false;   // no q8_1 consumer: the unfused GLU kernel is as good
     }
@@ -25502,7 +25505,10 @@ static bool ggml_cuda_graph_evaluate_and_capture(
                 }
                 // [G15FUSE] GLU that also writes its MMVQ consumer's q8_1 activation (LLAMA_G15_FUSE=1)
                 if (!ok && node->op == GGML_OP_GLU && !head2_nofuse && !ggml_cuda_fusion_disabled() && !is_concurrent_event_active) {
-                    ok = ggml_cuda_try_g15_glu(*cuda_ctx, &fusion_graph, i, gdn_look ? cgraph : nullptr);
+                    ok = ggml_cuda_try_g15_glu(*cuda_ctx, &fusion_graph, i,
+                            gdn_look ? cgraph : nullptr,
+                            gdn_look ? shexp_runs[shexp_next].begin : -1,
+                            gdn_look ? shexp_runs[shexp_next].end   : -1);
                 }
                 // [Q4_ATTN_OUT_PREP] Fused 1-warp TURBO_WHT(plain256) + QWEN4_ATTN_GATE_MUL(256) + AI65 S128 prep
                 int aop_skip = 0;

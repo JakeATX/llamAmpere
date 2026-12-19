@@ -1,9 +1,27 @@
-// Technique and code adapted from alesha-pro (MIT), Muse Glimmer 1.5 sm_86 engine.
-// (residual add + norm + int8 quant of norm_quant_sm86.cu; gated activation + quant of its activate kernel.)
-// Copyright (c) alesha-pro. Permission is hereby granted, free of charge, to any person obtaining a copy of this
-// software and associated documentation files, to deal in the software without restriction, subject to the MIT
-// License conditions: the above copyright notice and this permission notice shall be included in all copies or
-// substantial portions of the software. THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND.
+// Technique and code adapted from alesha-pro (MIT), Muse Glimmer 1.5 sm_86 engine
+// (residual add + norm + int8 quant of norm_quant_sm86.cu; gated activation + quant of its activate kernel).
+//
+// MIT License
+//
+// Copyright (c) 2026 alesha-pro
+//
+// Permission is hereby granted, free of charge, to any person obtaining a copy
+// of this software and associated documentation files (the "Software"), to deal
+// in the Software without restriction, including without limitation the rights
+// to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+// copies of the Software, and to permit persons to whom the Software is
+// furnished to do so, subject to the following conditions:
+//
+// The above copyright notice and this permission notice shall be included in all
+// copies or substantial portions of the Software.
+//
+// THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+// IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+// FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+// AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+// LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+// OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+// SOFTWARE.
 
 #include "g15-fuse.cuh"
 #include "unary.cuh"
@@ -18,12 +36,14 @@ static __global__ void g15_sandwich_f32(const float * x, const float * post, con
                                         const int ncols, const int ncols_padded, const float eps1, const float eps2) {
     constexpr int block_size = 1024;
     static_assert(block_size % QK8_1 == 0, "q8_1 blocks must not straddle warps");
+    ggml_cuda_pdl_lc();
     const int64_t row = blockIdx.x;
     const int     tid = threadIdx.x;
     x += row*ncols; res += row*ncols; sum += row*ncols; dst += row*ncols;
 
     extern __shared__ float s_sum[];
     float tmp = 0.0f;
+    ggml_cuda_pdl_sync();
     for (int col = tid; col < ncols; col += block_size) {
         const float xi = x[col];
         tmp += xi * xi;
@@ -91,7 +111,16 @@ bool ggml_cuda_g15_sandwich_ok(const ggml_tensor * n0, const ggml_tensor * n1, c
     const ggml_tensor * post = n1->src[0] == n0 ? n1->src[1] : n1->src[0];
     const ggml_tensor * res  = n2->src[0] == n1 ? n2->src[1] : n2->src[0];
     const ggml_tensor * gam  = n4->src[0] == n3 ? n4->src[1] : n4->src[0];
-    if (vec || x == nullptr || post == nullptr || res == nullptr || gam == nullptr) {
+    if (vec || x == nullptr || post == nullptr || res == nullptr || gam == nullptr || n2->src[0] == n2->src[1]) {
+        return false;
+    }
+    // every external operand must be a materialized tensor outside the chain (no ADD(n1,n1), ADD(n1,n0), MUL(n3,n3), ...)
+    for (const ggml_tensor * t : { x, post, res, gam }) {
+        if (t == n0 || t == n1 || t == n2 || t == n3 || t == n4) {
+            return false;
+        }
+    }
+    if (n0->src[0] != x) {
         return false;
     }
     for (const ggml_tensor * t : { x, post, res, gam, n2, n4 }) {
@@ -100,7 +129,7 @@ bool ggml_cuda_g15_sandwich_ok(const ggml_tensor * n0, const ggml_tensor * n1, c
         }
     }
     const int64_t nc = n2->ne[0];
-    if (nc < 1024 || nc > INT_MAX || ggml_nrows(n2) > INT_MAX || !ggml_are_same_shape(x, n2) || !ggml_are_same_shape(res, n2) ||
+    if (nc < 1024 || nc > (1 << 24) || ggml_nrows(n2) > (1 << 24) || !ggml_are_same_shape(x, n2) || !ggml_are_same_shape(res, n2) ||
             !ggml_are_same_shape(n4, n2) || post->ne[0] != nc || ggml_nrows(post) != 1 || gam->ne[0] != nc || ggml_nrows(gam) != 1 ||
             n0->ne[2] != 1 || n0->ne[3] != 1) {
         return false;
@@ -145,11 +174,13 @@ template <int mode, int q8_mode>
 static __global__ void g15_ew_q8_f32(const float * a, const float * b, float * dst, block_q8_1 * q8,
                                      const int ncols, const int ncols_padded) {
     constexpr int block_size = 256;
+    ggml_cuda_pdl_lc();
     const int64_t row  = blockIdx.x;
     const int     tid  = threadIdx.x;
     const int     lane = tid % QK8_1;
     a += row*ncols; b += row*ncols; dst += row*ncols;
     block_q8_1 * y = q8 + row*(ncols_padded/QK8_1);
+    ggml_cuda_pdl_sync();
     for (int col = tid; col - lane < ncols_padded; col += block_size) {
         float xi = 0.0f;
         if (col < ncols) {
@@ -182,7 +213,7 @@ bool ggml_cuda_g15_ew_ok(const ggml_tensor * a, const ggml_tensor * b, const ggm
             return false;
         }
     }
-    if (!ggml_are_same_shape(a, b) || !ggml_are_same_shape(a, out) || a->ne[0] > INT_MAX || ggml_nrows(a) > INT_MAX) {
+    if (a == out || b == out || !ggml_are_same_shape(a, b) || !ggml_are_same_shape(a, out) || a->ne[0] > (1 << 24) || ggml_nrows(a) > (1 << 24)) {
         return false;
     }
     // each element is read then written by one thread: out may alias an input exactly, nothing partially
