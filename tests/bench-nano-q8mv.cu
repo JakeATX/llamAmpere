@@ -1,11 +1,14 @@
-// L2-flushed SM86 micro-benchmark & parity verifier for NANO-CLIMB unit A (mmvq-q8dense, LLAMA_NANO_Q8MV=1).
-// Compares achieved DRAM GB/s and accuracy across every NemoChonk Nano Q8_0 dense shape (N=1):
-//   - mmvq_q8   : existing ggml_cuda_op_mul_mat_vec_q + quantize_row_q8_1_cuda (with and without quant launch)
-//   - q8a16     : current default k_q8a16<1, 2, 1> (f32 activations, 16-bit unaligned weight loads)
-//   - q8dense   : new mmvq-q8dense (16B LDG.128.NA.EF + SMEM q8_1 + dp4a + per-shape split-K / persistent)
-//   - grouped   : fused linear Q+K+V (3072+9216+4608 x 3072) and sparse Q+V+K (4096+256+256 x 3072) vs 3 launches
-//
-// Runs in ~10-20 s on RTX 3090 / 3090 Ti (fits easily inside a <= 10 min GPU slot).
+// L2-flushed SM86 micro-benchmark & sanity verifier for NANO-CLIMB unit A (mmvq-q8dense, LLAMA_NANO_Q8MV=1).
+// Compares achieved DRAM GB/s against the existing Q8A16 baseline (which already avoids separate
+// activation quantization and runs on the same Q8-dense GGUF) and legacy mmvq_q8 across Nano shapes (N=1):
+//   - mmvq_q8   : legacy ggml_cuda_op_mul_mat_vec_q + quantize_row_q8_1_cuda (with and without quant launch)
+//   - q8a16     : current default k_q8a16<1, 2, 1> (f32 activations, no separate quantize launch)
+//   - q8dense   : new mmvq-q8dense (16B LDG.128.NA.EF + per-CTA SMEM q8_1 + dp4a + cta_sk / persistent)
+//   - grouped   : linear Q+K+V (3072+9216+4608 x 3072) and sparse Q+V+K (4096+256+256 x 3072) vs 3 launches
+// Note: NMSE <= 5e-4 here is only a micro-benchmark sanity check; model quality requires same-file
+// forced-token (-b 1 -ub 1) KLD qualification against LLAMA_NANO_Q8MV=0.
+// Full-model gains also require measuring real route distribution (incl. NORMQ vs concat3), occupancy,
+// shared-memory transactions, and barrier stalls on GPU.
 
 #include "ggml.h"
 #include "ggml-backend.h"
@@ -147,6 +150,7 @@ static err_stats compare_f32(const std::vector<float> & ref, const std::vector<f
         }
     }
     const double nmse = (sum_ref2 > 0.0) ? (sum_err2 / sum_ref2) : sum_err2;
+    // Micro-benchmark sanity bound only; model KLD qualification is a separate same-file GPU gate.
     const bool ok = ref_nf == 0 && got_nf == 0 && std::isfinite(nmse) && std::isfinite(max_abs) && nmse <= 5e-4;
     return { nmse, max_abs, ref_nf, got_nf, ok };
 }

@@ -9,6 +9,7 @@
 #include "ggml-nano-q8mv.h"
 #include "server-prompt-cache-disk.h"
 
+#include <cmath>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -461,6 +462,25 @@ static void test_sm_derived_route_expectations() {
     NANO_CHECK(eq(ggml_nano_q8mv_expected_single_route(262144, 3072, 64, true), "nano_q8mv_persistent"));
 }
 
+// BLOCKER 5 / SHOULD-FIX 5 documentation guard: verify exact int8 activation quantization rounding
+// difference vs Q8A16 FP32 activations (bit identity is ruled out by construction; same-file KLD is required).
+static void test_activation_quant_non_bit_identity() {
+    // 32-element activation block: x[0] = 1.0f, x[1] = 1/512, others 0; weight scale = 1, w[1] = 1, others 0.
+    // Q8A16 (FP32 activation) yields 1/512 = 0.001953125; int8 activation quantization rounds 127/512 -> 0.
+    const float x0 = 1.0f;
+    const float x1 = 1.0f / 512.0f;
+    const float m  = std::fmax(std::fabs(x0), std::fabs(x1));
+    const float dx = m * (1.0f / 127.0f);
+    const float inv_dx = 127.0f / m;
+    const int   q1 = (int) std::nearbyintf(x1 * inv_dx);
+    const float q8a16_dot = x1 * 1.0f;
+    const float q8mv_dot  = (float) q1 * dx;
+    NANO_CHECK(q1 == 0);
+    NANO_CHECK(q8a16_dot == 0.001953125f);
+    NANO_CHECK(q8mv_dot == 0.0f);
+    NANO_CHECK(q8mv_dot != q8a16_dot);
+}
+
 int main() {
     test_normq_gallocr_alias_repro();
     test_q8p_envelope_invariants();
@@ -468,6 +488,7 @@ int main() {
     test_shared_head_positive_permission();
     test_compiled_arch_guard();
     test_sm_derived_route_expectations();
+    test_activation_quant_non_bit_identity();
 
     if (g_fail > 0) {
         std::fprintf(stderr, "test-nano-q8mv-cpu: %d passed, %d FAILED\n", g_pass, g_fail);

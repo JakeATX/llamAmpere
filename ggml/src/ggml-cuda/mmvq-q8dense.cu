@@ -37,13 +37,19 @@
 //    (Note: output.weight in the actual Nano GGUF is 262,144 x 3,072, not 248,320 x 3,072;
 //     token_embd.weight is also 262,144 x 3,072 but used via GET_ROWS, not MUL_MAT.)
 //
-//    BF16 vs Q8_0 byte reduction:
-//      BF16 dense = 4,378.46 * (64/34) = 8,241.81 MB/tok -> 9.01 ms at 915 GB/s (HOME 3090 Ti).
-//      Q8_0 dense = 4,378.46 MB/tok (-46.88% bytes):
-//        - RTX 3090 (936 GB/s, 82 SMs):    roofline = 4.68 ms/tok; at 90% BW (842 GB/s) = 5.20 ms/tok.
-//        - RTX 3090 Ti (1008 GB/s, 84 SMs): roofline = 4.34 ms/tok; at 90% BW (907 GB/s) = 4.83 ms/tok.
-//      At 90% BW this saves ~4.18 ms/tok GPU kernel time vs BF16, plus sibling Q+K+V+2concat fusion
-//      eliminates 128 linear-attn launches/tok (4 per layer x 32) and up to 16 sparse-attn launches/tok.
+//    Baseline framing vs Q8A16 on the Q8-dense GGUF:
+//      - The BF16 -> Q8_0 weight-byte reduction (8,241.81 MB -> 4,378.46 MB, -46.88%) is already banked
+//        by the Q8-dense GGUF itself on the existing Q8A16 baseline; this kernel does not add that saving.
+//      - Q8A16 also reads f32 activations directly with no separate quantize_row_q8_1_cuda launch (avoiding
+//        separate activation quantization is only vs legacy mmvq, not vs Q8A16).
+//      - Theoretical pure-DRAM lower bound on 4,378.46 MB/tok:
+//          * RTX 3090 (936 GB/s, 82 SMs):    4.68 ms/tok roofline
+//          * RTX 3090 Ti (1008 GB/s, 84 SMs): 4.34 ms/tok roofline
+//      - Incremental opportunity over Q8A16 comes from 16B LDG.128.NA.EF + dp4a bandwidth efficiency,
+//        small-M / persistent occupancy, and sibling projection launch reductions. Note that ink_normq
+//        matches at the preceding RMS_NORM and can consume Q/K before concat3 runs, so actual route
+//        distribution, achieved occupancy, shared-memory transactions, and barrier stalls must be
+//        measured on the real Nano graph and in bench-nano-q8mv.
 //
 // 2. Why dp4a + 16-Byte Vector Loads (Not Tensor-Core mma.m16n8k32) at N=1
 //    - Arithmetic intensity at N=1: 2*M*K ops / (M*K*34/32 bytes) = 1.882 ops/byte.
@@ -54,16 +60,18 @@
 //      1 full 32-lane LDG.128.L1::no_allocate.L2::evict_first (512 B) + 1 2-lane LDG.128 tail (32 B),
 //      unpacks all 16 blocks + 16 fp16 scales in registers using only 6 __shfl_sync + 4 __byte_perm
 //      (0 SMEM for weights, 0 bank conflicts), and executes 4 __dp4a + 1 fmaf against SMEM-staged q8_1.
-//    - Total compute per 544 B/warp is ~22 instructions (<12% of SM issue capacity) -> pure DRAM roofline.
+//    - This quantizes f32 activations to int8 per 32 elements with fp32 scales (NOT bit-identical to
+//      Q8A16's f32 activations); model quality must be qualified by same-file forced-token KLD.
 //
-// 3. Activation Staging & Occupancy / Spill Budget
-//    - Each CTA quantizes its K-slice of f32 src1 ONCE into dynamic shared memory as (uint4 s_xq, float s_xd),
-//      36 bytes per 32 elements (K=3072 -> 3,456 B; K=4096 -> 4,608 B; tiled at <=128 blocks = 4,608 B max).
-//    - Because weight loads use L1::no_allocate, f32 src1 stays hot in each SM's 80+ KB L1 cache across CTAs,
-//      saving ~200 separate quantize_row_q8_1_cuda launches/tok (~0.8-1.2 ms launch overhead).
+// 3. Activation Staging, Requantization Cost & Occupancy / Spill Budget
+//    - Each non-persistent CTA requantizes its K-slice of f32 src1 into dynamic shared memory as
+//      (uint4 s_xq, float s_xd), 36 bytes per 32 elements (K=3072 -> 3,456 B; K=4096 -> 4,608 B;
+//      tiled at <=128 blocks = 4,608 B max), paying __syncthreads() per tile. Only the persistent head
+//      (PERSISTENT=true) amortizes activation quantization across multiple row tiles per CTA.
+//    - Weight loads use L1::no_allocate to keep f32 src1 resident in L1 across CTAs.
 //    - __launch_bounds__(32*NW, min_blocks) targets >=32 warps/SM (64 regs/thread ceiling, 0 spills) for
 //      non-persistent kernels and 10 CTAs/SM (<=48 regs/thread on sm_86, 0 spills, packed 1-reg lane cfg)
-//      for the persistent output head (audit via -Xptxas -v).
+//      for the persistent output head (must be confirmed against production sm_86 ptxas/cuobjdump).
 //    - Per-shape launch policy (all zero-atomic, zero device-global counters, CUDA-graph & multi-stream safe):
 //        * Small M (< 24*nsm: 256, 768, 1536): single-launch intra-CTA multi-warp split-K (k_q8dense_cta_sk:
 //          8 warps/row for M<=384 -> 25 w/SM; 4 warps/row for M<=1024 -> 37.5 w/SM; 2 warps/row -> 37.5 w/SM;
@@ -518,6 +526,8 @@ static __global__ void k_q8dense_single(const q8d_group_args a, const int nb, co
             acc[r] = 0.0f;
         }
 
+        // Non-persistent path: each CTA requantizes its K-tile of f32 src1 into SMEM and synchronizes
+        // per tile (only PERSISTENT=true amortizes activation quantization across row tiles).
         for (int kb0 = 0; kb0 < nb; kb0 += Q8DENSE_TILE_NB) {
             const int tile_nb = (nb - kb0) < Q8DENSE_TILE_NB ? (nb - kb0) : Q8DENSE_TILE_NB;
             q8d_stage_x_smem<NW>(a.x[k] + (int64_t) kb0 * QK8_0, s_xq, s_xd, tile_nb, tid);
