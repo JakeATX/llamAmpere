@@ -14,6 +14,7 @@
 #include "convert.cuh"
 #include "unary.cuh"
 
+#include <atomic>
 #include <climits>
 #include <cstdint>
 #include <cstdlib>
@@ -27,6 +28,10 @@ static bool ggml_cuda_unary_vec_on() {
     }();
     return on;
 }
+
+// launches, for test-backend-ops' required-kernel checks (fusion_count names "unary_vec" / "unary_gated_vec")
+inline std::atomic<int64_t> g_unary_vec_count{0};
+inline std::atomic<int64_t> g_unary_gated_vec_count{0};
 
 template <typename T> struct unary_vec_n {
     static_assert(sizeof(T) <= 16 && 16 % sizeof(T) == 0 && std::is_trivially_copyable<T>::value, "16-byte vectors of T");
@@ -102,6 +107,7 @@ static void unary_cuda_vec(const T * x, T * dst, const int64_t k, cudaStream_t s
     const unsigned num_blocks = ((unsigned) k_vec + (CUDA_NEG_BLOCK_SIZE - 1)) / CUDA_NEG_BLOCK_SIZE;
     const ggml_cuda_kernel_launch_params launch_params = ggml_cuda_kernel_launch_params((dim3)num_blocks, CUDA_NEG_BLOCK_SIZE, 0, stream);
     ggml_cuda_kernel_launch(unary_op_kernel_vec<op, T>, launch_params, x, dst, k_vec);
+    ++g_unary_vec_count;
 }
 
 template <typename T>
@@ -118,4 +124,5 @@ static void unary_gated_cuda_vec(const T * x, const T * g, T * dst, const int64_
     const dim3 grid(((unsigned) n_vec + (CUDA_GLU_BLOCK_SIZE - 1)) / CUDA_GLU_BLOCK_SIZE, (unsigned) (k / n), 1);
     const ggml_cuda_kernel_launch_params launch_params = ggml_cuda_kernel_launch_params(grid, CUDA_GLU_BLOCK_SIZE, 0, stream);
     ggml_cuda_kernel_launch(unary_gated_op_kernel_vec<op, T>, launch_params, x, g, dst, n_vec, n, o0, o1);
+    ++g_unary_gated_vec_count;
 }

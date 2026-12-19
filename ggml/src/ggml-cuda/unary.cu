@@ -134,7 +134,7 @@ static void unary_cuda(const T * x, T * dst, const int k, cudaStream_t stream) {
         unary_cuda_vec<op>(x, dst, k, stream);
         return;
     }
-    const int num_blocks = (k + CUDA_NEG_BLOCK_SIZE - 1) / CUDA_NEG_BLOCK_SIZE;
+    const unsigned num_blocks = ((unsigned) k + (CUDA_NEG_BLOCK_SIZE - 1)) / CUDA_NEG_BLOCK_SIZE; // unsigned: k near INT_MAX must not overflow
     const ggml_cuda_kernel_launch_params launch_params = ggml_cuda_kernel_launch_params((dim3)num_blocks, CUDA_NEG_BLOCK_SIZE, 0, stream);
     ggml_cuda_kernel_launch(unary_op_kernel<op, T>, launch_params, x, dst, k);
 }
@@ -162,7 +162,7 @@ static __global__ void unary_op_kernel_strided(const T * x, T * dst, const int k
 
 template <float (*op)(float), typename T>
 static void unary_cuda_strided(const T * x, T * dst, const int k,const int64_t ne00,const int64_t ne01,const int64_t ne02,const size_t nb00,const size_t nb01,const size_t nb02,const size_t nb03, cudaStream_t stream) {
-    const int num_blocks = (k + CUDA_NEG_BLOCK_SIZE - 1) / CUDA_NEG_BLOCK_SIZE;
+    const unsigned num_blocks = ((unsigned) k + (CUDA_NEG_BLOCK_SIZE - 1)) / CUDA_NEG_BLOCK_SIZE; // unsigned: k near INT_MAX must not overflow
     const ggml_cuda_kernel_launch_params launch_params = ggml_cuda_kernel_launch_params((dim3)num_blocks, CUDA_NEG_BLOCK_SIZE, 0, stream);
     ggml_cuda_kernel_launch(unary_op_kernel_strided<op, T>, launch_params, x, dst, k, ne00,ne01,ne02,nb00,nb01,nb02,nb03);
 }
@@ -790,4 +790,8 @@ void ggml_cuda_op_relu_sqr(ggml_backend_cuda_context & ctx, ggml_tensor * relu_n
     } else {
         unary_cuda<op_relu_sqr>((const float *)src->data, (float *)sqr_node->data, k, stream);
     }
+}
+
+int64_t ggml_cuda_unary_vec_launches(bool gated) {
+    return gated ? g_unary_gated_vec_count.load() : g_unary_vec_count.load();
 }

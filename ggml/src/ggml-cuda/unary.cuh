@@ -140,3 +140,6 @@ __device__ __forceinline__ float ggml_cuda_op_glu_single(ggml_glu_op op, float g
             return up * gate;
     }
 }
+
+// [UNARY-VEC] vector-kernel launch counters (unary.cu), for test-backend-ops
+int64_t ggml_cuda_unary_vec_launches(bool gated);

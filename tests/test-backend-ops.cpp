@@ -3133,6 +3133,25 @@ struct test_glu : public test_case {
     }
 };
 
+// [UNARY-VEC] fused unary + MUL whose MUL output is an in-place view with a padded row stride (the fused kernels write rows
+// packed, so this fusion must decline): every row of y is checked against the CPU, padding included in the base tensor.
+struct test_unary_mul_inplace_padded : public test_case {
+    const ggml_type type;
+    const int64_t n, rows;
+    test_unary_mul_inplace_padded(ggml_type type, int64_t n, int64_t rows) : type(type), n(n), rows(rows) {}
+    std::string op_desc(ggml_tensor *) override { return "SILU_MUL_INPLACE_PADDED"; }
+    std::string vars() override { return VARS_TO_STR3(type, n, rows); }
+    bool run_whole_graph() override { return true; }
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        ggml_tensor * base = ggml_new_tensor_2d(ctx, type, 2*n, rows);
+        ggml_tensor * b    = ggml_view_2d(ctx, base, n, rows, base->nb[1], 0);
+        ggml_tensor * a    = ggml_new_tensor_2d(ctx, type, n, rows);
+        ggml_tensor * y    = ggml_mul_inplace(ctx, b, ggml_silu(ctx, a));
+        ggml_set_name(y, "out");
+        return y;
+    }
+};
+
 struct test_glu_split : public test_case {
     const ggml_glu_op op;
     const ggml_type type;
@@ -50765,6 +50784,10 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
                 }
 
                 test_cases.emplace_back(new test_glu_split((ggml_glu_op) op, type, { 128, 2, 2, 2 }, v));
+                if (op == 0 && !v) { // once per type: the padded in-place MUL regression
+                    test_cases.emplace_back(new test_unary_mul_inplace_padded(type, 128, 3));
+                    test_cases.emplace_back(new test_unary_mul_inplace_padded(type, 100, 5));
+                }
                 test_cases.emplace_back(new test_glu_split((ggml_glu_op) op, type, { 5, 7, 11, 13 }, v));
             }
         }

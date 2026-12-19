@@ -28884,6 +28884,12 @@ int64_t ggml_backend_cuda_fusion_count(ggml_backend_t backend, const char * name
     if (strcmp(name, "gdn_state_read") == 0) {
         return ctx->fusion_stats.gdn_state_read;
     }
+    if (strcmp(name, "unary_vec") == 0) {
+        return ggml_cuda_unary_vec_launches(false);
+    }
+    if (strcmp(name, "unary_gated_vec") == 0) {
+        return ggml_cuda_unary_vec_launches(true);
+    }
     if (strcmp(name, "frows") == 0) {
         return ggml_cuda_frows_count;
     }
