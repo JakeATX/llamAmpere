@@ -775,7 +775,12 @@ bool ggml_cuda_nano_hc_tail_consume_capture_fail(ggml_backend_cuda_context & ctx
 #ifdef USE_CUDA_GRAPH
 namespace {
 
-static uint64_t nano_hc_tail_event_plan_sig(const ggml_backend_cuda_context & ctx) {
+static uint64_t nano_hc_tail_event_plan_sig(const ggml_backend_cuda_context & ctx, uint32_t watch_bits) {
+    // Provenance bit 1 marks ws or g0, bit 5 marks g1. Keep watching unmarked weights for later changes,
+    // but leave event-driven recapture alone on graphs with no Nano weights.
+    if ((watch_bits & ((1u << 1) | (1u << 5))) == 0) {
+        return 0ULL;
+    }
     const auto & evs = ctx.stream_context().concurrent_events;
     if (evs.empty()) {
         return 0ULL;
@@ -873,14 +878,16 @@ static ggml_cuda_graph::nano_hc_tail_identity nano_hc_tail_build_identity(
     if (cgraph == nullptr) {
         return id;
     }
-    id.n_nodes   = cgraph->n_nodes;
-    id.event_sig = nano_hc_tail_event_plan_sig(ctx);
+    id.n_nodes = cgraph->n_nodes;
+    uint32_t watch_bits = 0;
     for (int i = 0; i < cgraph->n_nodes; ++i) {
         uint32_t state = 0;
         if (nano_hc_tail_node_watch_state(cgraph, i, state)) {
             id.watch.push_back({ i, state });
+            watch_bits |= state;
         }
     }
+    id.event_sig = nano_hc_tail_event_plan_sig(ctx, watch_bits);
     id.valid = true;
     return id;
 }
@@ -896,10 +903,7 @@ bool ggml_cuda_nano_hc_tail_captured_matches(const ggml_backend_cuda_context & c
     if (graph->nano_hc_tail_captured.n_nodes != cgraph->n_nodes) {
         return false;
     }
-    const uint64_t ev_sig = nano_hc_tail_event_plan_sig(ctx);
-    if (ev_sig == 2ULL || ev_sig != graph->nano_hc_tail_captured.event_sig) {
-        return false;
-    }
+    uint32_t watch_bits = 0;
     for (const auto & e : graph->nano_hc_tail_captured.watch) {
         if (e.node_idx < 0 || e.node_idx >= cgraph->n_nodes) {
             return false;
@@ -908,8 +912,10 @@ bool ggml_cuda_nano_hc_tail_captured_matches(const ggml_backend_cuda_context & c
         if (!nano_hc_tail_node_watch_state(cgraph, e.node_idx, cur_state) || cur_state != e.state) {
             return false;
         }
+        watch_bits |= cur_state;
     }
-    return true;
+    const uint64_t ev_sig = nano_hc_tail_event_plan_sig(ctx, watch_bits);
+    return ev_sig != 2ULL && ev_sig == graph->nano_hc_tail_captured.event_sig;
 }
 
 bool ggml_cuda_nano_hc_tail_update_identity(const ggml_backend_cuda_context & ctx,
