@@ -2045,7 +2045,7 @@ struct server_slot {
         n_sent_text    = 0;
 
         if (spec_verify_token != 0) {
-            llama_moe_verify_commit(ctx_tgt, id, spec_verify_token, 0);
+            llama_moe_verify_commit_v2(ctx_tgt, id, spec_verify_token, 0);
             spec_verify_token = 0;
         }
         if (can_speculate()) {
@@ -14126,7 +14126,7 @@ private:
 
             slot.i_batch = -1;
             if (slot.spec_verify_token != 0) {
-                llama_moe_verify_commit(ctx_tgt, slot.id, slot.spec_verify_token, 1);
+                llama_moe_verify_commit_v2(ctx_tgt, slot.id, slot.spec_verify_token, 1);
                 slot.spec_verify_token = 0;
             }
 
@@ -14582,7 +14582,7 @@ private:
 
                         // Blocker #5/#6: explicitly cancel the rolled-back verify round by its generation token
                         if (slot.spec_verify_token != 0) {
-                            llama_moe_verify_commit(ctx_tgt, slot.id, slot.spec_verify_token, 0);
+                            llama_moe_verify_commit_v2(ctx_tgt, slot.id, slot.spec_verify_token, 0);
                             slot.spec_verify_token = 0;
                         }
 
@@ -14767,7 +14767,7 @@ private:
 
             slot.mem.seq_rm(slot.id, slot.prompt.tokens.pos_next(), -1);
             if (slot.spec_verify_token != 0) {
-                llama_moe_verify_commit(ctx_tgt, slot.id, slot.spec_verify_token, 1 + (int32_t) n_accepted);
+                llama_moe_verify_commit_v2(ctx_tgt, slot.id, slot.spec_verify_token, 1 + (int32_t) n_accepted);
                 slot.spec_verify_token = 0;
             }
             if (llama_memory_seq_pos_max(llama_get_memory(ctx_tgt), slot.id) + 1 == slot.prompt.tokens.pos_next()) {

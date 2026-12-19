@@ -613,8 +613,9 @@ int main() {
         CHECK(!llama_moe_og_exact_enabled());
         CHECK(!llama_moe_og_exact_verify_enabled());
         // Public C API hooks must be completely inert on null/disabled context (returning 0 / false)
-        CHECK(llama_moe_verify_begin(nullptr, 0, 1, 4) == 0);
-        CHECK(!llama_moe_verify_commit(nullptr, 0, 1, 2));
+        CHECK(llama_moe_verify_begin_v2(nullptr, 0, 1, 4) == 0);
+        bool (*commit_v2)(llama_context *, llama_seq_id, uint64_t, int32_t) = llama_moe_verify_commit_v2;
+        CHECK(!commit_v2(nullptr, 0, 1, 2));
 
         // Should-Fix #2 + Blocker #2: verify ACTUAL production src/models/nemochonk.cpp graph construction
         // order and native GGML_TYPE_MXFP4 decode logits on a real in-memory 2-layer LLM_ARCH_NEMOCHONK model

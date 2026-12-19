@@ -20973,7 +20973,7 @@ bool llama_context::moe_verify_commit(llama_seq_id seq_id, uint64_t token, int32
     return moe_cache->og_exact_verify_commit(sub.seq_id, sub.token, n_accepted_rows);
 }
 
-uint64_t llama_moe_verify_begin(struct llama_context * ctx, llama_seq_id seq_id, int32_t n_guaranteed, int32_t n_total) {
+uint64_t llama_moe_verify_begin_v2(struct llama_context * ctx, llama_seq_id seq_id, int32_t n_guaranteed, int32_t n_total) {
     return ctx ? ctx->moe_verify_begin(seq_id, n_guaranteed, n_total) : 0;
 }
 
@@ -20981,7 +20981,7 @@ uint64_t llama_moe_verify_begin_ex(struct llama_context * ctx, llama_seq_id seq_
     return ctx ? ctx->moe_verify_begin_ex(seq_id, n_skip_prefix, n_guaranteed, n_total, is_replay) : 0;
 }
 
-bool llama_moe_verify_commit(struct llama_context * ctx, llama_seq_id seq_id, uint64_t token, int32_t n_accepted_rows) {
+bool llama_moe_verify_commit_v2(struct llama_context * ctx, llama_seq_id seq_id, uint64_t token, int32_t n_accepted_rows) {
     return ctx ? ctx->moe_verify_commit(seq_id, token, n_accepted_rows) : false;
 }
 

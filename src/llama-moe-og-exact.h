@@ -147,7 +147,7 @@ ggml_tensor * llama_moe_og_exact_build_wait_down(
 // Publishes all raw route IDs with GGML_MOE_OG_REC_VERIFY and explicit n_guaranteed committed prefix rows
 // (op_params[8]) so the host planner admits ONLY guaranteed-row misses permanently, stages ALL
 // speculative-only misses into temporary tail slots [n_slots, n_slots + n_vstage) with ZERO permanent
-// eviction, and defers permanent CRF/LRU/clock accounting to llama_moe_verify_commit(n_accepted_rows).
+// eviction, and defers permanent CRF/LRU/clock accounting to llama_moe_verify_commit_v2(n_accepted_rows).
 ggml_tensor * llama_moe_og_exact_build_verify(
         ggml_context * ctx,
         ggml_tensor  * ids,

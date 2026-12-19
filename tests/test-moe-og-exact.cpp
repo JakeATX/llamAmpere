@@ -1799,7 +1799,7 @@ int main() {
     // -----------------------------------------------------------------------------------------------
     // Test 9: Should-Fix #2 real production llama_moe_cache + native GGML_TYPE_MXFP4 MUL_MAT_ID
     //         integration fixture (2-layer LLM_ARCH_NEMOCHONK, C-off vs whole-expert vs proj-pipe
-    //         vs real llama_moe_verify_begin/commit with actual GPU host->bank ONEGRAPH evictions)
+    //         vs real llama_moe_verify_begin_v2/commit with actual GPU host->bank ONEGRAPH evictions)
     // -----------------------------------------------------------------------------------------------
     {
         printf("9: Should-Fix #2 production llama_moe_cache + native MXFP4 MUL_MAT_ID integration fixture\n");
@@ -1955,12 +1955,12 @@ int main() {
                     const bool replay = pass == 2;
                     const int accepted = replay ? width - skip : pass == 1 ? skip : 0;
                     const uint64_t token = replay ? llama_moe_verify_begin_ex(ctx, 0, skip, width - skip, width, true)
-                                                  : llama_moe_verify_begin(ctx, 0, 1, width);
+                                                  : llama_moe_verify_begin_v2(ctx, 0, 1, width);
                     CHECK((token != 0) == enabled);
                     CHECK(nemochonk_fixture_decode_batch(ctx, batch, pos, 0, cfg.n_vocab, logits));
                     all.insert(all.end(), logits.begin(), logits.end());
                     if (enabled) {
-                        CHECK(llama_moe_verify_commit(ctx, 0, token, accepted));
+                        CHECK(llama_moe_verify_commit_v2(ctx, 0, token, accepted));
                         ++visits;
                         replay_visits += replay;
                         rows += width;
@@ -1996,12 +1996,12 @@ int main() {
             llama_context * ctx = llama_init_from_model(model, cp);
             CHECK(ctx && ctx->get_moe_cache());
             std::vector<float> logits;
-            const uint64_t a = llama_moe_verify_begin(ctx, 0, 1, 2);
+            const uint64_t a = llama_moe_verify_begin_v2(ctx, 0, 1, 2);
             CHECK(a && nemochonk_fixture_decode_batch(ctx, { toks[0], toks[1] }, 0, 0, cfg.n_vocab, logits));
-            const uint64_t b = llama_moe_verify_begin(ctx, 1, 1, 2);
+            const uint64_t b = llama_moe_verify_begin_v2(ctx, 1, 1, 2);
             CHECK(b && nemochonk_fixture_decode_batch(ctx, { toks[2], toks[3] }, 0, 1, cfg.n_vocab, logits));
-            CHECK(llama_moe_verify_commit(ctx, 0, a, 2));
-            CHECK(llama_moe_verify_commit(ctx, 1, b, accept_b));
+            CHECK(llama_moe_verify_commit_v2(ctx, 0, a, 2));
+            CHECK(llama_moe_verify_commit_v2(ctx, 1, b, accept_b));
             llama_moe_og_stats st;
             CHECK(ctx->get_moe_cache()->og_stats(1, st) && st.clock == 2 + accept_b && st.verify.lookups == 2);
 
@@ -2019,8 +2019,8 @@ int main() {
             }
             CHECK(llama_process(ctx, LLAMA_PROCESS_TYPE_DECODE, mixed) == 0);
             llama_batch_ext_free(mixed);
-            CHECK(llama_moe_verify_commit(ctx, 0, tokens[0], 1));
-            CHECK(llama_moe_verify_commit(ctx, 1, tokens[1], 1));
+            CHECK(llama_moe_verify_commit_v2(ctx, 0, tokens[0], 1));
+            CHECK(llama_moe_verify_commit_v2(ctx, 1, tokens[1], 1));
             CHECK(ctx->get_moe_cache()->og_stats(1, st) && st.clock == 4 + accept_b);
             CHECK(st.verify.unsupported_other > 0 && st.verify.lookups == 2);
             llama_free(ctx);
@@ -2038,7 +2038,7 @@ int main() {
             CHECK(ctx && ctx->get_moe_cache());
             auto * cache = ctx->get_moe_cache();
             const size_t size = cache->size();
-            const uint64_t token = llama_moe_verify_begin(ctx, 0, 1, 2);
+            const uint64_t token = llama_moe_verify_begin_v2(ctx, 0, 1, 2);
             std::vector<float> logits;
             CHECK(token && nemochonk_fixture_decode_batch(ctx, { toks[0], toks[1] }, 0, 0, cfg.n_vocab, logits));
             CHECK(cache->verify_tracker().submitted.active);
@@ -2053,12 +2053,12 @@ int main() {
                 CHECK(cache->resize(size));
             }
             CHECK(cache->resume());
-            CHECK(!llama_moe_verify_commit(ctx, 0, token, 2));
-            const uint64_t fresh = llama_moe_verify_begin(ctx, 0, 1, 2);
+            CHECK(!llama_moe_verify_commit_v2(ctx, 0, token, 2));
+            const uint64_t fresh = llama_moe_verify_begin_v2(ctx, 0, 1, 2);
             CHECK(fresh > token);
             cache->suspend();
             CHECK(cache->verify_tracker().armed_by_seq.empty() && cache->resume());
-            CHECK(!llama_moe_verify_commit(ctx, 0, fresh, 0));
+            CHECK(!llama_moe_verify_commit_v2(ctx, 0, fresh, 0));
             llama_free(ctx);
         }
 
@@ -2085,11 +2085,11 @@ int main() {
                     0, 0, cfg.n_vocab, logits));
             llama_moe_og_stats stats;
             CHECK(ctx->get_moe_cache()->og_stats(1, stats) && stats.clock == 0);
-            CHECK(llama_moe_verify_commit(ctx, 0, token, count - skip));
+            CHECK(llama_moe_verify_commit_v2(ctx, 0, token, count - skip));
             CHECK(ctx->get_moe_cache()->og_stats(1, stats));
             CHECK(stats.clock == count - skip && stats.verify.committed_rows == (uint64_t) (count - skip));
             CHECK(stats.verify.lookups == 0 && stats.verify.unsupported_other > 0 && stats.filled > 0);
-            CHECK(!llama_moe_verify_commit(ctx, 0, token, count - skip));
+            CHECK(!llama_moe_verify_commit_v2(ctx, 0, token, count - skip));
             llama_free(ctx);
         }
         set_env_var("LLAMA_MOE_CACHE_SLOTS", nullptr);
