@@ -83,6 +83,52 @@ struct nano_mmid2_policy {
     bool aif25_master_on;
 };
 
+static inline nano_mmid2_desc nano_mmid2_desc_from_tensor(const ggml_tensor * dst, bool w_is_host) {
+    nano_mmid2_desc d = {};
+    if (dst == nullptr || dst->op != GGML_OP_MUL_MAT_ID) {
+        return d;
+    }
+    const ggml_tensor * src0 = dst->src[0];
+    const ggml_tensor * src1 = dst->src[1];
+    const ggml_tensor * ids  = dst->src[2];
+    if (src0 == nullptr || src1 == nullptr || ids == nullptr) {
+        return d;
+    }
+    d.wtype     = src0->type;
+    d.xtype     = src1->type;
+    d.ytype     = dst->type;
+    d.itype     = ids->type;
+    d.K         = src0->ne[0];
+    d.M         = src0->ne[1];
+    d.n_exp     = src0->ne[2];
+    d.ne03      = src0->ne[3];
+    d.ne10      = src1->ne[0];
+    d.ne11      = src1->ne[1];
+    d.ne12      = src1->ne[2];
+    d.ne13      = src1->ne[3];
+    d.n_ids     = ids->ne[0];
+    d.n_tok     = ids->ne[1];
+    d.ne0       = dst->ne[0];
+    d.ne1       = dst->ne[1];
+    d.ne2       = dst->ne[2];
+    d.ne3       = dst->ne[3];
+    d.w_nb0     = src0->nb[0];
+    d.w_nb1     = src0->nb[1];
+    d.w_nb2     = src0->nb[2];
+    d.x_nb0     = src1->nb[0];
+    d.x_nb1     = src1->nb[1];
+    d.x_nb2     = src1->nb[2];
+    d.y_nb0     = dst->nb[0];
+    d.y_nb1     = dst->nb[1];
+    d.y_nb2     = dst->nb[2];
+    d.i_nb0     = ids->nb[0];
+    d.i_nb1     = ids->nb[1];
+    d.w_addr    = reinterpret_cast<uintptr_t>(src0->data);
+    d.w_is_host = w_is_host;
+    d.has_src3  = (dst->src[3] != nullptr);
+    return d;
+}
+
 static inline bool nano_mmid2_parse_bool_env(const char * val, bool def_val) {
     if (val == nullptr || val[0] == '\0') {
         return def_val;
@@ -166,9 +212,13 @@ static inline enum nano_mmid2_route nano_mmid2_classify(
             return NANO_MMID2_ROUTE_NONE;
         }
         const size_t span_b = (span == 256) ? AIF25_V3_SPAN256_BYTES : AIF25_V3_SPAN128_BYTES;
-        const size_t row_b  = ((size_t) (d.K / span) * span_b) / AIF25_V3_SLAB_ROWS;
+        const size_t type_b = ggml_type_size(d.wtype);
+        if (type_b * AIF25_V3_SLAB_ROWS != span_b) {
+            return NANO_MMID2_ROUTE_NONE;
+        }
+        const size_t row_b  = (size_t) (d.K / span) * type_b; // == ((K / span) * span_b) / 16
         const size_t exp_b  = row_b * (size_t) d.M;
-        if (d.w_nb0 != span_b || d.w_nb1 != row_b || d.w_nb2 < exp_b) {
+        if (d.w_nb0 != type_b || d.w_nb1 != row_b || d.w_nb2 < exp_b) {
             return NANO_MMID2_ROUTE_NONE;
         }
         const int64_t nch = d.K / AIF25_V3_CHUNK_K;

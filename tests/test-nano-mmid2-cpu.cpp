@@ -189,9 +189,9 @@ static nano_mmid2_desc make_valid_desc(ggml_type wt, int64_t K, int64_t M, int64
         d.w_nb2 = d.w_nb1 * (size_t) M;
     } else {
         const int span = ggml_aif25_v3_span(wt);
-        const size_t sb = (span == 256) ? AIF25_V3_SPAN256_BYTES : AIF25_V3_SPAN128_BYTES;
-        d.w_nb0 = sb;
-        d.w_nb1 = ((size_t) (K / span) * sb) / 16;
+        const size_t tb = ggml_type_size(wt); // 82 for AIF25_V3, 42 for AIF25_V3_128
+        d.w_nb0 = tb;
+        d.w_nb1 = (size_t) (K / span) * tb;
         d.w_nb2 = d.w_nb1 * (size_t) M;
     }
     d.x_nb0 = sizeof(float);
@@ -255,6 +255,61 @@ static int test_classifier_contract() {
         CHECK(nano_mmid2_classify(d, all_on, true) == NANO_MMID2_ROUTE_NONE, "src3 rejected");
         d.has_src3 = false; d.w_nb2 += 16 * d.w_nb1; d.i_nb1 = 16 * sizeof(int32_t);
         CHECK(nano_mmid2_classify(d, all_on, true) == NANO_MMID2_ROUTE_MXFP4_SMALL_T1, "strided view + strided ids ok");
+    }
+    return 0;
+}
+
+// =================================================================================================
+// 3b. Real GGML tensor metadata classifier test (proves real as->nb[0] == 82 / 42 engages AIF25)
+// =================================================================================================
+static int test_classifier_real_ggml_tensors() {
+    const nano_mmid2_policy all_on = { true, true, true };
+    struct tc {
+        ggml_type wt;
+        int64_t   K, M, n_exp, n_ids, n_tok;
+        bool      bcast_x;
+        size_t    exp_nb0;
+        nano_mmid2_route exp_route;
+    };
+    const tc cases[] = {
+        { GGML_TYPE_MXFP4,        768, 4096, 512, 10, 1, true,  17, NANO_MMID2_ROUTE_MXFP4_SMALL_T1 },
+        { GGML_TYPE_MXFP4,       4096,  768, 512, 10, 4, false, 17, NANO_MMID2_ROUTE_MXFP4_LARGE_TN },
+        { GGML_TYPE_AIF25_V3,     768, 4096, 512, 10, 1, true,  82, NANO_MMID2_ROUTE_AIF25_SMALL_T1 },
+        { GGML_TYPE_AIF25_V3,     768, 4096, 512, 10, 4, true,  82, NANO_MMID2_ROUTE_AIF25_SMALL_TN },
+        { GGML_TYPE_AIF25_V3,    4096,  768, 512, 10, 1, false, 82, NANO_MMID2_ROUTE_AIF25_LARGE_T1 },
+        { GGML_TYPE_AIF25_V3,    4096,  768, 512, 10, 4, false, 82, NANO_MMID2_ROUTE_AIF25_LARGE_TN },
+        { GGML_TYPE_AIF25_V3_128, 768,  256,  64, 10, 1, true,  42, NANO_MMID2_ROUTE_AIF25_SMALL_T1 },
+        { GGML_TYPE_AIF25_V3_128, 768,  256,  64, 10, 4, true,  42, NANO_MMID2_ROUTE_AIF25_SMALL_TN },
+        { GGML_TYPE_AIF25_V3_128,4096,  256,  64, 10, 1, false, 42, NANO_MMID2_ROUTE_AIF25_LARGE_T1 },
+        { GGML_TYPE_AIF25_V3_128,4096,  256,  64, 10, 4, false, 42, NANO_MMID2_ROUTE_AIF25_LARGE_TN },
+    };
+
+    for (const auto & c : cases) {
+        ggml_init_params p = { ggml_tensor_overhead() * 16, nullptr, true };
+        ggml_context * ctx = ggml_init(p);
+        CHECK(ctx != nullptr, "ggml_init failed");
+        ggml_tensor * as  = ggml_new_tensor_3d(ctx, c.wt, c.K, c.M, c.n_exp);
+        ggml_tensor * b   = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, c.K, c.bcast_x ? 1 : c.n_ids, c.n_tok);
+        ggml_tensor * ids = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, c.n_ids, c.n_tok);
+        ggml_tensor * out = ggml_mul_mat_id(ctx, as, b, ids);
+
+        CHECK(as->nb[0] == c.exp_nb0, "real GGML nb[0] mismatch for %s: got %zu exp %zu",
+              ggml_type_name(c.wt), as->nb[0], c.exp_nb0);
+        nano_mmid2_desc d = nano_mmid2_desc_from_tensor(out, false);
+        d.w_addr = 0x10000u; // non-null aligned device pointer stand-in
+        const auto got = nano_mmid2_classify(d, all_on, true);
+        CHECK(got == c.exp_route,
+              "real GGML tensor classify failed for %s K=%lld M=%lld N=%lld nb0=%zu: got %d exp %d",
+              ggml_type_name(c.wt), (long long) c.K, (long long) c.M, (long long) c.n_tok,
+              as->nb[0], (int) got, (int) c.exp_route);
+
+        if (ggml_is_aif25_v3(c.wt)) {
+            // Bogus slab-size nb[0] (1312 or 672) must be rejected
+            d.w_nb0 = (c.wt == GGML_TYPE_AIF25_V3) ? AIF25_V3_SPAN256_BYTES : AIF25_V3_SPAN128_BYTES;
+            CHECK(nano_mmid2_classify(d, all_on, true) == NANO_MMID2_ROUTE_NONE,
+                  "bogus slab-size w_nb0=%zu must be rejected for %s", d.w_nb0, ggml_type_name(c.wt));
+        }
+        ggml_free(ctx);
     }
     return 0;
 }
@@ -976,6 +1031,7 @@ int main() {
     if (test_mxfp4_decoder_exhaustive() != 0) return 1;
     if (test_mxfp4_extract_exhaustive() != 0) return 1;
     if (test_classifier_contract() != 0) return 1;
+    if (test_classifier_real_ggml_tensors() != 0) return 1;
     if (test_mxfp4_bit_exact_emulation() != 0) return 1;
     if (test_aif25_bit_exact_emulation() != 0) return 1;
     if (test_real_cpu_backend_graphs() != 0) return 1;
