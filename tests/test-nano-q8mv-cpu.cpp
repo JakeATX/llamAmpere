@@ -5,6 +5,7 @@
 #include "ggml-alloc.h"
 #include "ggml-backend.h"
 #include "ggml-cpp.h"
+#include "ggml-impl.h"
 #include "ggml-nano-q8mv.h"
 #include "server-prompt-cache-disk.h"
 
@@ -568,11 +569,53 @@ static void test_blocker1_planar_q8p_bf16_det_counterexample() {
     NANO_CHECK( ggml_bf16_det_q8_weight_allowed(3, w_plain, st_plain));
 }
 
+// BLOCKER 2 (Astra round 5): generic linear ggml_can_fuse() fails on {MUL_MAT, MUL_MAT, GLU}
+// because mu does not consume mg; the production matcher uses ggml_can_fuse_subgraph() with
+// output {start + 2}, which accepts the branching GLU topology.
+static void test_blocker2_glu_branching_subgraph_matcher() {
+    ggml_init_params p = { ggml_tensor_overhead() * 32 + ggml_graph_overhead_custom(16, false), nullptr, true };
+    ggml_context_ptr ctx(ggml_init(p));
+    NANO_CHECK(ctx != nullptr);
+    if (!ctx) {
+        return;
+    }
+
+    ggml_tensor * w_gate = ggml_new_tensor_2d(ctx.get(), GGML_TYPE_Q8_0, 3072, 64);
+    ggml_tensor * w_up   = ggml_new_tensor_2d(ctx.get(), GGML_TYPE_Q8_0, 3072, 64);
+    ggml_tensor * x      = ggml_new_tensor_2d(ctx.get(), GGML_TYPE_F32,  3072, 1);
+    ggml_tensor * mg     = ggml_mul_mat(ctx.get(), w_gate, x);
+    ggml_tensor * mu     = ggml_mul_mat(ctx.get(), w_up,   x);
+    ggml_tensor * glu    = ggml_swiglu_split(ctx.get(), mg, mu);
+
+    ggml_cgraph * cg = ggml_new_graph_custom(ctx.get(), 16, false);
+    ggml_build_forward_expand(cg, glu);
+
+    int start = -1;
+    for (int idx = 0; idx < ggml_graph_n_nodes(cg); ++idx) {
+        if (ggml_graph_node(cg, idx)->op == GGML_OP_MUL_MAT) {
+            start = idx;
+            break;
+        }
+    }
+    NANO_CHECK(start >= 0 && start + 2 < ggml_graph_n_nodes(cg));
+    if (start < 0 || start + 2 >= ggml_graph_n_nodes(cg)) {
+        return;
+    }
+    NANO_CHECK(ggml_graph_node(cg, start + 0) == mg);
+    NANO_CHECK(ggml_graph_node(cg, start + 1) == mu);
+    NANO_CHECK(ggml_graph_node(cg, start + 2) == glu);
+
+    // Linear chain matcher rejects branching {MUL_MAT, MUL_MAT, GLU}; subgraph matcher accepts it.
+    NANO_CHECK(!ggml_can_fuse(cg, start, { GGML_OP_MUL_MAT, GGML_OP_MUL_MAT, GGML_OP_GLU }));
+    NANO_CHECK( ggml_can_fuse_subgraph(cg, start, { GGML_OP_MUL_MAT, GGML_OP_MUL_MAT, GGML_OP_GLU }, { start + 2 }));
+}
+
 int main() {
     ggml_backend_load_all();
     test_normq_gallocr_alias_repro();
     test_q8p_envelope_invariants();
     test_blocker1_planar_q8p_bf16_det_counterexample();
+    test_blocker2_glu_branching_subgraph_matcher();
     test_env_and_prompt_cache_isolation();
     test_shared_head_positive_permission();
     test_compiled_arch_guard();

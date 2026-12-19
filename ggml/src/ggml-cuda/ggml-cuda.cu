@@ -28846,7 +28846,7 @@ static void * ggml_backend_cuda_reg_get_proc_address(ggml_backend_reg_t reg, con
                 }
             }
             if (node_idx + 2 < cgraph->n_nodes &&
-                    ggml_can_fuse(cgraph, node_idx, { GGML_OP_MUL_MAT, GGML_OP_MUL_MAT, GGML_OP_GLU })) {
+                    ggml_cuda_can_fuse(cgraph, node_idx, { GGML_OP_MUL_MAT, GGML_OP_MUL_MAT, GGML_OP_GLU }, {})) {
                 ggml_tensor * glu  = cgraph->nodes[node_idx + 2];
                 ggml_tensor * gate = glu->src[0];
                 ggml_tensor * up   = glu->src[1];
