@@ -275,22 +275,27 @@ static __global__ void k_moe_og_pf_submit(const int32_t * __restrict__ pred_ids,
     __threadfence_system();
 }
 
-// Non-blocking GPU prefetch submitter reading raw F32 router scores [n_expert, n_tokens] directly
+// Non-blocking GPU prefetch submitter reading raw F32 router scores [n_scores, n_tokens] directly
 // (eliminates transpose + cont + pool_2d + argsort_top_k + cont graph ops; exact up to 512 experts).
-static __global__ void k_moe_og_pf_submit_f32(const float * __restrict__ scores, int n_tokens, const int32_t * map_row,
-        int n_expert, int n_slots, unsigned long long * ctrl, ggml_moe_og_ring * ring, int tgt_layer, int k_pf) {
+// remap_row == nullptr: router ids are the map's expert ids (n_scores == n_expert).
+// remap_row != nullptr (PFPRIOR, split hot/cold banks): remap_row[router id] = this bank's local expert id or -1 (the
+// expert is in the other bank); the top-k is taken over all router scores, then only this bank's experts are kept.
+static __global__ void k_moe_og_pf_submit_f32(const float * __restrict__ scores, int n_scores, int n_tokens, const int32_t * map_row,
+        const int32_t * __restrict__ remap_row, int n_expert, int n_slots, unsigned long long * ctrl, ggml_moe_og_ring * ring,
+        int tgt_layer, int k_pf) {
     __shared__ float   s_val[512];
-    __shared__ uint8_t s_cold[512];
+    __shared__ int16_t s_cold[512]; // local expert id of a non-resident expert of this bank, else -1
     const int t = threadIdx.x;
-    const int n_scan = min(n_expert, 512);
+    const int n_scan = min(n_scores, 512);
     for (int e = t; e < n_scan; e += blockDim.x) {
         float v = scores[e];
         for (int r = 1; r < n_tokens; ++r) {
-            const float vr = scores[r * n_expert + e];
+            const float vr = scores[r * n_scores + e];
             if (vr > v) { v = vr; }
         }
         s_val[e]  = v;
-        s_cold[e] = og_ld_volatile_i32(map_row + e) >= n_slots ? 1 : 0;
+        const int loc = remap_row ? remap_row[e] : e;
+        s_cold[e] = (loc >= 0 && loc < n_expert && og_ld_volatile_i32(map_row + loc) >= n_slots) ? (int16_t) loc : (int16_t) -1;
     }
     __syncthreads();
 
@@ -327,8 +332,8 @@ static __global__ void k_moe_og_pf_submit_f32(const float * __restrict__ scores,
         if (mi < 0) {
             break;
         }
-        if (s_cold[mi]) {
-            uniq[n_cold++] = mi;
+        if (s_cold[mi] >= 0) {
+            uniq[n_cold++] = s_cold[mi];
         }
         s_val[mi] = -1e30f;
     }
@@ -464,7 +469,17 @@ bool ggml_cuda_moe_og_supported(const ggml_tensor * op) {
     }
     const int op_mode = ((const int32_t *) op->op_params)[5];
     if (op_mode == 1 && ids->type == GGML_TYPE_F32) {
-        return ids->ne[0] == map->ne[0] && ids->ne[0] <= 512 && ids->ne[1] >= 1 && ids->ne[1] <= 8 && ids->ne[2] == 1 && ids->ne[3] == 1;
+        const ggml_tensor * remap = op->src[3];
+        if (remap != nullptr) {
+            // PFPRIOR: router scores wider/narrower than the bank map, remapped per map row
+            if (remap->type != GGML_TYPE_I32 || !ggml_is_contiguous(remap) || remap->ne[0] != ids->ne[0] || remap->ne[1] != map->ne[1] ||
+                    remap->ne[2] != 1 || remap->ne[3] != 1) {
+                return false;
+            }
+        } else if (ids->ne[0] != map->ne[0]) {
+            return false;
+        }
+        return ids->ne[0] <= 512 && ids->ne[1] >= 1 && ids->ne[1] <= 8 && ids->ne[2] == 1 && ids->ne[3] == 1;
     }
     return ids->type == GGML_TYPE_I32 && ggml_nelements(ids) <= GGML_MOE_OG_MAX_IDS;
 }
@@ -645,8 +660,10 @@ void ggml_cuda_moe_og_slots(ggml_backend_cuda_context & ctx, ggml_tensor * dst) 
         ggml_moe_og_pf_ring * pf = og_pf_lookup(ring);
         if (pf && ggml_moe_og_load_acq(&pf->enabled) != 0 && og_pf_ensure_started(ctx.device, pf)) {
             if (ids->type == GGML_TYPE_F32) {
-                k_moe_og_pf_submit_f32<<<1, 256, 0, ctx.stream()>>>((const float *) ids->data, (int) ids->ne[1], map_row, n_expert,
-                    n_slots, (unsigned long long *) ctrl->data, ring, layer, n_used);
+                const ggml_tensor * remap = dst->src[3];
+                const int32_t * remap_row = remap ? (const int32_t *) ((const char *) remap->data + (size_t) row * remap->nb[1]) : nullptr;
+                k_moe_og_pf_submit_f32<<<1, 256, 0, ctx.stream()>>>((const float *) ids->data, (int) ids->ne[0], (int) ids->ne[1], map_row,
+                    remap_row, n_expert, n_slots, (unsigned long long *) ctrl->data, ring, layer, n_used);
             } else {
                 k_moe_og_pf_submit<<<1, 32, 0, ctx.stream()>>>((const int32_t *) ids->data, n_ids, map_row, n_expert,
                     n_slots, (unsigned long long *) ctrl->data, ring, layer, n_used);

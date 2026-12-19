@@ -253,6 +253,11 @@ llama_moe_og::~llama_moe_og() {
     for (void * p : pinned) {
         unpin(p);
     }
+    if (pf_remap != nullptr) {
+        pf_log_counters("final");
+    }
+    if (buf_remap)   { ggml_backend_buffer_free(buf_remap); }
+    if (ctx_remap)   { ggml_free(ctx_remap); }
     if (buf_dev)     { ggml_backend_buffer_free(buf_dev); }
     if (buf_pf_ring) { ggml_backend_buffer_free(buf_pf_ring); }
     if (buf_ring)    { ggml_backend_buffer_free(buf_ring); }
@@ -268,12 +273,23 @@ ggml_tensor * llama_moe_og::prefetch(ggml_context * ctx, ggml_tensor * pred_ids,
             tgt_row < 0 || tgt_row >= n_rows || tgt_layer < 0 || tgt_layer >= GGML_MOE_OG_PF_MAX_LAYERS || n_slots <= 0) {
         return nullptr;
     }
+    // PFPRIOR: a row of a split hot/cold bank takes router scores (n_route wide) through the remap table only
+    const bool row_remap = tgt_row < (int32_t) pf_needs_remap.size() && pf_needs_remap[tgt_row] != 0;
+    const bool use_remap = row_remap && pf_remap != nullptr && pred_ids->type == GGML_TYPE_F32 && pred_ids->ne[0] == pf_remap->ne[0];
+    if (row_remap && !use_remap) {
+        return nullptr;
+    }
     const bool is_f32_scores = pred_ids->type == GGML_TYPE_F32 &&
-            pred_ids->ne[0] == map->ne[0] && pred_ids->ne[0] <= 512 && pred_ids->ne[1] >= 1 && pred_ids->ne[1] <= 8 &&
+            (use_remap || pred_ids->ne[0] == map->ne[0]) && pred_ids->ne[0] <= 512 && pred_ids->ne[1] >= 1 && pred_ids->ne[1] <= 8 &&
             pred_ids->ne[2] == 1 && pred_ids->ne[3] == 1;
-    const bool is_i32_ids = pred_ids->type == GGML_TYPE_I32 && ggml_nelements(pred_ids) <= GGML_MOE_OG_MAX_IDS;
+    const bool is_i32_ids = !row_remap && pred_ids->type == GGML_TYPE_I32 && ggml_nelements(pred_ids) <= GGML_MOE_OG_MAX_IDS;
     if (!is_f32_scores && !is_i32_ids) {
         return nullptr;
+    }
+    if (use_remap && !pf_remap_logged.exchange(true)) {
+        LLAMA_LOG_WARN("llama_moe_og: [PFPRIOR] prefetch ENGAGED on split hot/cold banks: router scores %lld wide -> bank map %lld wide "
+                "through the remap table (first: map row %d, layer %d, %lld rows, k=%d)\n", (long long) pred_ids->ne[0],
+                (long long) map->ne[0], tgt_row, tgt_layer, (long long) pred_ids->ne[1], pf_k_val);
     }
     ggml_tensor * node = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, 1);
     int32_t op_p[8] = { tgt_row, tgt_layer, n_slots, pf_k_val, timeout_ms, 1, 0, 0 };
@@ -284,7 +300,57 @@ ggml_tensor * llama_moe_og::prefetch(ggml_context * ctx, ggml_tensor * pred_ids,
     node->src[0] = pred_ids;
     node->src[1] = map;
     node->src[2] = ctrl;
+    node->src[3] = use_remap ? pf_remap : nullptr;
     return node;
+}
+
+bool llama_moe_og::set_pf_remap(ggml_backend_buffer_type_t buft, int32_t n_route, const std::vector<int32_t> & table,
+        const std::vector<uint8_t> & needs_remap) {
+    if (!pf_ring || pf_remap != nullptr || n_route <= 0 || n_route > 512 || (int64_t) table.size() != (int64_t) n_route * n_rows ||
+            (int32_t) needs_remap.size() != n_rows) {
+        return false;
+    }
+    for (int32_t v : table) {
+        if (v < -1 || v >= n_expert) {
+            LLAMA_LOG_WARN("llama_moe_og: [PFPRIOR] remap table has an id out of range (%d, bank map %d wide): prefetch stays off on split banks\n",
+                    v, n_expert);
+            return false;
+        }
+    }
+    ggml_init_params params = { ggml_tensor_overhead(), nullptr, true };
+    ctx_remap = ggml_init(params);
+    if (!ctx_remap) {
+        return false;
+    }
+    ggml_tensor * t = ggml_new_tensor_2d(ctx_remap, GGML_TYPE_I32, n_route, n_rows);
+    ggml_set_name(t, "moe_og.pf_remap");
+    buf_remap = ggml_backend_alloc_ctx_tensors_from_buft(ctx_remap, buft);
+    if (!buf_remap) {
+        ggml_free(ctx_remap);
+        ctx_remap = nullptr;
+        return false;
+    }
+    ggml_backend_buffer_set_usage(buf_remap, GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
+    ggml_backend_tensor_set(t, table.data(), 0, ggml_nbytes(t));
+    pf_needs_remap = needs_remap;
+    pf_remap = t;
+    return true;
+}
+
+void llama_moe_og::pf_log_counters(const char * where) const {
+    if (!pf_ring) {
+        return;
+    }
+    const uint64_t sub    = pf_ring->stat_submitted;
+    const uint64_t copied = pf_ring->stat_copied_experts;
+    const uint64_t hits   = pf_ring->stat_hits;
+    const uint64_t dmiss  = pf_ring->stat_demand_misses;
+    const uint64_t late   = pf_ring->stat_aborted_late;
+    LLAMA_LOG_WARN("llama_moe_og: [PFPRIOR] %s: prefetch submitted=%llu copied_experts=%llu (%.1f MiB) pf_hits=%llu "
+            "demand_misses=%llu (hits %.1f%% of non-resident routes) wasted_copies=%llu aborted_late=%llu errors=%llu\n", where,
+            (unsigned long long) sub, (unsigned long long) copied, (double) pf_ring->stat_copied_bytes / 1048576.0,
+            (unsigned long long) hits, (unsigned long long) dmiss, hits + dmiss ? 100.0 * (double) hits / (double) (hits + dmiss) : 0.0,
+            (unsigned long long) (copied > hits ? copied - hits : 0), (unsigned long long) late, (unsigned long long) pf_ring->stat_errors);
 }
 
 void llama_moe_og::pf_pause() {
@@ -655,6 +721,9 @@ void llama_moe_og::run() {
             if (++n_records % 65536 == 0) {
                 LLAMA_LOG_WARN("llama_moe_og: [ONEGRAPH] %llu lookups served, %llu waited for a miss, %llu reader lags\n",
                         (unsigned long long) n_records.load(), (unsigned long long) n_waits.load(), (unsigned long long) n_lag.load());
+                if (pf_remap != nullptr) {
+                    pf_log_counters("periodic");
+                }
             }
             next = s + 1;
             active_until_us = og_now_us() + 20000;

@@ -61,6 +61,14 @@ struct llama_moe_og {
     // non-blocking async layer-ahead prefetch submit node for predicted experts of `tgt_layer` (map row `tgt_row`)
     ggml_tensor * prefetch(ggml_context * ctx, ggml_tensor * pred_ids, int32_t tgt_row, int32_t tgt_layer, int32_t n_slots) const;
 
+    // PFPRIOR: router-id -> bank-local expert id table for split hot/cold banks, I32 [n_route, n_rows] (-1 = not in this
+    // row's bank). needs_remap[row] = 1: prefetch() on that row always goes through the table (router scores are n_route wide,
+    // the map is n_expert wide). Without a table, prefetch() needs scores exactly n_expert wide (the old rule). false = no table.
+    bool set_pf_remap(ggml_backend_buffer_type_t buft, int32_t n_route, const std::vector<int32_t> & table,
+                      const std::vector<uint8_t> & needs_remap);
+    // PFPRIOR: one line with the prefetch counters (submitted, copied, hits, demand misses, wasted copies)
+    void pf_log_counters(const char * where) const;
+
     // pause/resume the async prefetch copy-stream worker around bank suspend/resize/resume
     void pf_pause();
     void pf_set_layers(const std::vector<ggml_moe_og_pf_layer> & layers, bool enable);
@@ -104,6 +112,11 @@ private:
     ggml_tensor * ctrl     = nullptr; // ggml-moe-onegraph.h ctrl words
     ggml_tensor * pf_tags  = nullptr; // I64 [GGML_MOE_OG_PF_SETS * GGML_MOE_OG_PF_MAX_K]
     ggml_tensor * pf_stamp = nullptr; // I64 [GGML_MOE_OG_PF_MAX_LAYERS]
+    ggml_context * ctx_remap = nullptr;          // PFPRIOR
+    ggml_backend_buffer_t buf_remap = nullptr;   // PFPRIOR
+    ggml_tensor * pf_remap = nullptr;            // PFPRIOR: I32 [n_route, n_rows]
+    std::vector<uint8_t> pf_needs_remap;         // PFPRIOR: [n_rows]
+    mutable std::atomic<bool> pf_remap_logged{false};
     ggml_moe_og_ring    * ring     = nullptr;
     ggml_moe_og_ring    * ring_dev = nullptr; // device address of the ring (may differ from ring on WDDM)
     ggml_moe_og_pf_ring * pf_ring  = nullptr;

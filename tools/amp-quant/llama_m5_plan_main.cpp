@@ -31,7 +31,7 @@ namespace fs = std::filesystem;
 namespace {
 
 struct Args {
-    std::string cal, counts, err_table, out, uniform_out, uniform_tier;
+    std::string cal, counts, err_table, out, uniform_out, uniform_tier, counts_out;
     std::string hot = "mx4", cold = "aif25";
     int64_t latent = 768, ff = 4096, n_expert = 512;
     double  expert_bits = 0.0;
@@ -45,6 +45,7 @@ void usage() {
            "   or, for the all-one-tier control arm only: --uniform-tier aif25 --uniform-plan-out file   (no --out, no budget, no split)\n"
            "              (--expert-bits 3.26 | --expert-bytes N) [--err-table scan.tsv] [--hot-step 32] [--min-hot 32] [--min-cold 32]\n"
            "              [--latent 768 --ff 4096 --experts 512] [--no-sens] [--uniform-plan-out f --uniform-tier aif25]\n"
+           "   or, to dump the routing counts only: --cal model.ampcal --counts-out counts.tsv\n"
            "tiers: %s\n", amp::amp_m5_tier_names().c_str());
 }
 
@@ -57,6 +58,7 @@ bool parse(int argc, char ** argv, Args & a) {
         if (!(v = nx())) return false;
         if      (k == "--cal")                a.cal = v;
         else if (k == "--counts")             a.counts = v;
+        else if (k == "--counts-out")         a.counts_out = v;
         else if (k == "--err-table")          a.err_table = v;
         else if (k == "--out")                a.out = v;
         else if (k == "--hot")                a.hot = v;
@@ -75,6 +77,9 @@ bool parse(int argc, char ** argv, Args & a) {
     }
     // --out (split plan) needs a budget; --uniform-plan-out alone (the all-one-tier control) needs neither a budget nor a split
     const bool want_split = !a.out.empty();
+    if (!a.counts_out.empty() && a.out.empty() && a.uniform_out.empty()) {
+        return !a.cal.empty() || !a.counts.empty(); // dump the routing counts only
+    }
     return (want_split || !a.uniform_out.empty()) && (!a.cal.empty() || !a.counts.empty()) &&
            (!want_split || a.expert_bits > 0.0 || a.expert_bytes > 0) && (a.uniform_out.empty() || !a.uniform_tier.empty());
 }
@@ -178,6 +183,23 @@ int main(int argc, char ** argv) {
         }
     }
     if (usage.empty()) { fprintf(stderr, "ERROR: no MoE layers found\n"); return 2; }
+    if (!a.counts_out.empty()) {
+        // "<layer> <expert> <count>" per line, the --counts format (and LLAMA_MOE_CACHE_PRIOR's)
+        const std::string tmp = a.counts_out + ".tmp";
+        FILE * fo = fopen(tmp.c_str(), "w");
+        if (!fo) { fprintf(stderr, "ERROR: cannot write --counts-out '%s'\n", tmp.c_str()); return 2; }
+        fprintf(fo, "# layer expert count (routing counts, %s)\n", !a.cal.empty() ? a.cal.c_str() : a.counts.c_str());
+        size_t n = 0;
+        for (const auto & kv : usage) {
+            for (size_t e = 0; e < kv.second.size(); ++e) {
+                fprintf(fo, "%d %zu %.0f\n", kv.first, e, kv.second[e]);
+                ++n;
+            }
+        }
+        if (fclose(fo) != 0 || std::rename(tmp.c_str(), a.counts_out.c_str()) != 0) { fprintf(stderr, "ERROR: cannot finish '%s'\n", a.counts_out.c_str()); return 2; }
+        printf("[llama-m5-plan] wrote %zu routing counts of %zu layers to %s\n", n, usage.size(), a.counts_out.c_str());
+        if (a.out.empty() && a.uniform_out.empty()) return 0;
+    }
     {
         // usage must rank the experts in every layer; per-layer stats are printed either way (zero-hit experts, share of hits per quartile of experts by rank is in the plan lines)
         int n_bad = 0;

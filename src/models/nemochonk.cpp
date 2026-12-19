@@ -596,7 +596,26 @@ llama_model_nemochonk::graph::graph(const llm_graph_params & params) :
             if (l.ffn_exp_probs_b) {
                 pf_scores = ggml_add(ctx0, hparams.router_bias_on_logits ? logits_early : ggml_sigmoid(ctx0, logits_early), l.ffn_exp_probs_b);
             }
-            if (ggml_tensor * pf_node = moe_cache->og_prefetch(ctx0, pf_scores, il)) {
+            if (l.has_moe_bucket_split()) {
+                // PFPRIOR: hot/cold banks are two cache rows with their own local expert ids; one prefetch per bank, the
+                // router ids mapped by the cache (cold first: a hot prefetch that would share the cold one's tail slots is skipped)
+                const int32_t il_cold = moe_cache->layer_for_experts(l.ffn_down_exps_cold, il);
+                const int32_t il_hot  = moe_cache->layer_for_experts(l.ffn_down_exps_hot,  il);
+                if (il_cold >= 0) {
+                    if (ggml_tensor * pf_node = moe_cache->og_prefetch(ctx0, pf_scores, il_cold)) {
+                        ggml_backend_sched_set_tensor_backend(sched, pf_node, moe_cache->backend(il_cold));
+                        cb(pf_node, "ffn_moe_nanopf_cold", il);
+                        ggml_build_forward_expand(gf, pf_node);
+                    }
+                }
+                if (il_hot >= 0 && il_hot != il_cold && !(il_cold >= 0 && moe_cache->og_prefetch_shares_tail(il_hot, il_cold))) {
+                    if (ggml_tensor * pf_node = moe_cache->og_prefetch(ctx0, pf_scores, il_hot)) {
+                        ggml_backend_sched_set_tensor_backend(sched, pf_node, moe_cache->backend(il_hot));
+                        cb(pf_node, "ffn_moe_nanopf_hot", il);
+                        ggml_build_forward_expand(gf, pf_node);
+                    }
+                }
+            } else if (ggml_tensor * pf_node = moe_cache->og_prefetch(ctx0, pf_scores, il)) {
                 ggml_backend_sched_set_tensor_backend(sched, pf_node, moe_cache->backend(il));
                 cb(pf_node, "ffn_moe_nanopf", il);
                 ggml_build_forward_expand(gf, pf_node);
