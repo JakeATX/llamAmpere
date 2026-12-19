@@ -16939,8 +16939,21 @@ struct test_nano_mmid2 : public test_mul_mat_id {
 
     bool handles_skipped_ids() override { return skip; }
 
+    double err(const float * lhs, const float * rhs, size_t count) override {
+        if (all_skipped) {
+            return memcmp(lhs, rhs, count * sizeof(float)) == 0 ? 0.0 : 1.0;
+        }
+        const double error = nmse(lhs, rhs, count);
+        return std::isfinite(error) ? error : 1.0;
+    }
+
     ggml_tensor * build_graph(ggml_context * ctx) override {
         out_tensor = test_mul_mat_id::build_graph(ctx);
+        if (mode == MODE_TEST) {
+            // Distinguish a fresh environment dispatch even if the harness reuses a previous graph's addresses.
+            static std::atomic<uint64_t> seq{0};
+            ggml_format_name(out_tensor, "nm2_env_%" PRIu64, seq.fetch_add(1, std::memory_order_relaxed));
+        }
         if (bank == layout::cache) {
             ggml_set_name(out_tensor->src[0], b ? "moe_cache.blk.0.ffn_up_exps.weight" : "moe_cache.blk.0.ffn_down_exps.weight");
         } else if (bank == layout::bucket) {
@@ -17066,7 +17079,9 @@ struct test_nano_mmid2 : public test_mul_mat_id {
         fire_fn_t  fire_fn  = (fire_fn_t)  ggml_backend_reg_get_proc_address(reg, "ggml_cuda_nano_mmid2_fire_count");
         reset_fn_t reset_fn = (reset_fn_t) ggml_backend_reg_get_proc_address(reg, "ggml_cuda_nano_mmid2_reset_fire_count");
         force_fn_t force_fn = (force_fn_t) ggml_backend_reg_get_proc_address(reg, "ggml_cuda_nano_mmid2_set_force");
-        if (!capable_fn || !fire_fn || !reset_fn || !force_fn) {
+        using count_fn_t = int64_t (*)(ggml_backend_t, const char *);
+        auto count_fn = (count_fn_t) ggml_backend_reg_get_proc_address(reg, "ggml_backend_cuda_fusion_count");
+        if (!capable_fn || !fire_fn || !reset_fn || !force_fn || !count_fn) {
             printf("[NANO_MMID2] missing CUDA test procedures ");
             return false;
         }
@@ -17110,10 +17125,11 @@ struct test_nano_mmid2 : public test_mul_mat_id {
             ~force_guard() { fn(backend, 0); }
         } guard { force_fn, backend };
 
-        static std::atomic<uint64_t> seq{0};
         const size_t nb = ggml_nbytes(out_tensor);
-        std::vector<uint8_t> poison(nb, 0xA5);
-        std::vector<uint8_t> out_off(nb), out_on(nb), out_replay(nb);
+        const size_t n_el = nb / sizeof(float);
+        std::vector<uint8_t> poison(nb, 0xff);
+        std::vector<float> out_off(n_el), out_on(n_el), out_replay(n_el);
+        ggml_backend_tensor_get(out_tensor, out_replay.data(), 0, nb);
 
         // Two distinct single-node graphs with unique tensor names so CUDA graph capture never aliases off vs on.
         ggml_init_params gp = { ggml_tensor_overhead() * 4 + ggml_graph_overhead_custom(4, false) * 2, nullptr, true };
@@ -17124,12 +17140,8 @@ struct test_nano_mmid2 : public test_mul_mat_id {
         }
         ggml_tensor node_off = *out_tensor;
         ggml_tensor node_on  = *out_tensor;
-        char name_off[GGML_MAX_NAME], name_on[GGML_MAX_NAME];
-        const uint64_t id_seq = seq.fetch_add(1, std::memory_order_relaxed);
-        snprintf(name_off, sizeof(name_off), "nm2_off_%llu", (unsigned long long) id_seq);
-        snprintf(name_on,  sizeof(name_on),  "nm2_on_%llu",  (unsigned long long) id_seq);
-        ggml_set_name(&node_off, name_off);
-        ggml_set_name(&node_on,  name_on);
+        ggml_format_name(&node_off, "off_%s", out_tensor->name);
+        ggml_format_name(&node_on, "on_%s", out_tensor->name);
 
         ggml_cgraph * gf_off = ggml_new_graph_custom(gctx.get(), 4, false);
         ggml_cgraph * gf_on  = ggml_new_graph_custom(gctx.get(), 4, false);
@@ -17151,7 +17163,12 @@ struct test_nano_mmid2 : public test_mul_mat_id {
         }
         ggml_backend_tensor_get(out_tensor, out_off.data(), 0, nb);
 
-        force_fn(backend, bank == layout::fixture ? 2 : 1);
+        if (memcmp(out_off.data(), out_replay.data(), nb) != 0) {
+            printf("[NANO_MMID2] environment result differs from stock ");
+            return false;
+        }
+        const int force_on = bank == layout::fixture ? 2 : 1;
+        force_fn(backend, force_on);
         reset_fn(backend);
         ggml_backend_ptr peer;
         if (capable && type_a == GGML_TYPE_MXFP4 && n_mats == 512 && n == 1 && b) {
@@ -17170,77 +17187,10 @@ struct test_nano_mmid2 : public test_mul_mat_id {
         const uint64_t on_total = fire_fn(backend, -1);
         const uint64_t on_exp   = (expected_fire_idx >= 0) ? fire_fn(backend, expected_fire_idx) : 0;
         ggml_backend_tensor_get(out_tensor, out_on.data(), 0, nb);
-        if (!capable || expected_fire_idx < 0 || aif_disabled) {
-            if (on_total != 0) {
-                printf("[NANO_MMID2] guard bypass under force=+1: total=%llu ", (unsigned long long) on_total);
-                return false;
-            }
-            if (memcmp(out_on.data(), out_off.data(), nb) != 0) {
-                printf("[NANO_MMID2] fallback case NOT byte-identical between force=-1 and force=+1 ");
-                return false;
-            }
-            // For the MXFP4 N=8 scale-underflow regression, also verify pure amax=2^-20 input stays
-            // zero-fire, byte-identical to stock MMQ, and produces nonzero FP32 D4 output (unlike FP16 q8_1).
-            if (capable && scale_underflow && out_tensor->src[1] != nullptr) {
-                ggml_tensor * x_t = out_tensor->src[1];
-                const size_t x_nb = ggml_nbytes(x_t);
-                std::vector<float> x_orig(x_nb / sizeof(float));
-                ggml_backend_tensor_get(x_t, x_orig.data(), 0, x_nb);
-                std::vector<float> x_tiny(x_orig.size(), std::ldexp(1.0f, -20));
-                ggml_backend_tensor_set(x_t, x_tiny.data(), 0, x_nb);
-
-                std::vector<uint8_t> u_off(nb), u_on(nb);
-                force_fn(backend, -1);
-                reset_fn(backend);
-                ggml_backend_tensor_set(out_tensor, poison.data(), 0, nb);
-                if (ggml_backend_graph_compute(backend, gf_off) != GGML_STATUS_SUCCESS) {
-                    ggml_backend_tensor_set(x_t, x_orig.data(), 0, x_nb);
-                    printf("[NANO_MMID2] scale_underflow stock compute failed ");
-                    return false;
-                }
-                ggml_backend_synchronize(backend);
-                ggml_backend_tensor_get(out_tensor, u_off.data(), 0, nb);
-
-                force_fn(backend, bank == layout::fixture ? 2 : 1);
-                reset_fn(backend);
-                ggml_backend_tensor_set(out_tensor, poison.data(), 0, nb);
-                if (ggml_backend_graph_compute(backend, gf_on) != GGML_STATUS_SUCCESS) {
-                    ggml_backend_tensor_set(x_t, x_orig.data(), 0, x_nb);
-                    printf("[NANO_MMID2] scale_underflow force-on compute failed ");
-                    return false;
-                }
-                ggml_backend_synchronize(backend);
-                const uint64_t u_fires = fire_fn(backend, -1);
-                ggml_backend_tensor_get(out_tensor, u_on.data(), 0, nb);
-                ggml_backend_tensor_set(x_t, x_orig.data(), 0, x_nb);
-
-                if (u_fires != 0) {
-                    printf("[NANO_MMID2] scale_underflow unexpected fire: %llu ", (unsigned long long) u_fires);
-                    return false;
-                }
-                if (memcmp(u_on.data(), u_off.data(), nb) != 0) {
-                    printf("[NANO_MMID2] scale_underflow NOT byte-identical to stock MMQ ");
-                    return false;
-                }
-                const float * fu = reinterpret_cast<const float *>(u_on.data());
-                float max_u = 0.0f;
-                for (size_t i = 0; i < nb / sizeof(float); ++i) {
-                    if (!std::isfinite(fu[i])) {
-                        printf("[NANO_MMID2] scale_underflow non-finite output at %zu ", i);
-                        return false;
-                    }
-                    max_u = std::max(max_u, std::fabs(fu[i]));
-                }
-                if (!(max_u > 0.0f)) {
-                    printf("[NANO_MMID2] scale_underflow flushed to zero (FP32 MMQ scale not preserved) ");
-                    return false;
-                }
-            }
-            return true;
-        }
-        if (on_exp != 1 || on_total != 1) {
-            printf("[NANO_MMID2] expected single fire on idx=%d, got idx=%llu total=%llu ",
-                   expected_fire_idx, (unsigned long long) on_exp, (unsigned long long) on_total);
+        const bool engage = capable && expected_fire_idx >= 0 && !aif_disabled;
+        if (on_total != (engage ? 1u : 0u) || on_exp != on_total) {
+            printf("[NANO_MMID2] expected %d launches on idx=%d, got idx=%llu total=%llu ",
+                   (int) engage, expected_fire_idx, (unsigned long long) on_exp, (unsigned long long) on_total);
             return false;
         }
 
@@ -17253,16 +17203,15 @@ struct test_nano_mmid2 : public test_mul_mat_id {
                 return false;
             }
             ggml_backend_tensor_get(out_tensor, out_replay.data(), 0, nb);
-            if (out_replay != out_off) {
+            if (memcmp(out_replay.data(), out_off.data(), nb) != 0) {
                 return false;
             }
             peer.reset();
         }
 
         // Verify finiteness + exact 0.0f on skipped routes
-        const float * f_off = reinterpret_cast<const float *>(out_off.data());
-        const float * f_on  = reinterpret_cast<const float *>(out_on.data());
-        const size_t  n_el  = nb / sizeof(float);
+        const float * f_off = out_off.data();
+        const float * f_on  = out_on.data();
         for (size_t i = 0; i < n_el; ++i) {
             if (!std::isfinite(f_on[i])) {
                 printf("[NANO_MMID2] non-finite output at %zu: %f ", i, f_on[i]);
@@ -17291,8 +17240,6 @@ struct test_nano_mmid2 : public test_mul_mat_id {
             }
         }
 
-        // Exact 0-ULP bit-for-bit check vs stock for every enabled shape (no silent NMSE relaxation).
-        // MXFP4 N=8 falls back to stock MMQ above (expected_fire_idx == -1), and AIF25 avg_tok > 6.0 falls back above.
         if (memcmp(out_on.data(), out_off.data(), nb) != 0) {
             size_t first_idx = 0;
             uint32_t b_off = 0, b_on = 0;
@@ -17320,22 +17267,87 @@ struct test_nano_mmid2 : public test_mul_mat_id {
             return false;
         }
 
-        // 3. CUDA graph capture (call 2) + replay (call 3) with output poison before replay.
-        if (ggml_backend_graph_compute(backend, gf_on) != GGML_STATUS_SUCCESS) {
-            printf("[NANO_MMID2] capture pass graph_compute failed ");
-            return false;
+        if (!capable) {
+            return true;
         }
-        ggml_backend_synchronize(backend);
+
+        const char * disabled = getenv("GGML_CUDA_DISABLE_GRAPHS");
+        const bool graphs = backend_has_feature(backend, "USE_GRAPHS") && !(disabled && *disabled && strcmp(disabled, "0") != 0);
+        const bool require_replay = graphs || env_bool("GGML_TEST_REQUIRE_GRAPH_REPLAY", false);
+        const char * warmup = getenv("GGML_CUDA_GRAPH_WARMUP");
+        const int calls = warmup ? std::max(2, atoi(warmup)) : 2;
+        for (int i = 1; i < calls; ++i) {
+            ggml_backend_tensor_set(out_tensor, poison.data(), 0, nb);
+            if (ggml_backend_graph_compute(backend, gf_on) != GGML_STATUS_SUCCESS) {
+                return false;
+            }
+            ggml_backend_tensor_get(out_tensor, out_replay.data(), 0, nb);
+            if (memcmp(out_off.data(), out_replay.data(), nb) != 0) {
+                printf("[NANO_MMID2] warmup/capture differs from stock ");
+                return false;
+            }
+        }
+
+        // Rotate only the active columns so padded views keep their stride and every expert is initialized.
+        ggml_tensor * ids = out_tensor->src[2];
+        ggml_tensor * x = out_tensor->src[1];
+        std::vector<int32_t> row(n_used);
+        for (int64_t token = 0; token < n; ++token) {
+            const size_t offset = token * ids->nb[1];
+            ggml_backend_tensor_get(ids, row.data(), offset, row.size() * sizeof(int32_t));
+            if (all_skipped) {
+                std::fill(row.begin(), row.end(), -2);
+            } else {
+                std::rotate(row.begin(), row.begin() + 1, row.end());
+            }
+            ggml_backend_tensor_set(ids, row.data(), offset, row.size() * sizeof(int32_t));
+        }
+        std::vector<float> changed(ggml_nelements(x));
+        ggml_backend_tensor_get(x, changed.data(), 0, ggml_nbytes(x));
+        for (float & value : changed) {
+            value = scale_underflow ? std::ldexp(1.0f, -20) : -0.5f * value;
+        }
+        ggml_backend_tensor_set(x, changed.data(), 0, ggml_nbytes(x));
+
+        force_fn(backend, -1);
+        reset_fn(backend);
         ggml_backend_tensor_set(out_tensor, poison.data(), 0, nb);
-        if (ggml_backend_graph_compute(backend, gf_on) != GGML_STATUS_SUCCESS) {
-            printf("[NANO_MMID2] replay pass graph_compute failed ");
+        if (ggml_backend_graph_compute(backend, gf_off) != GGML_STATUS_SUCCESS || fire_fn(backend, -1) != 0) {
             return false;
         }
-        ggml_backend_synchronize(backend);
-        ggml_backend_tensor_get(out_tensor, out_replay.data(), 0, nb);
-        if (memcmp(out_replay.data(), out_on.data(), nb) != 0) {
-            printf("[NANO_MMID2] CUDA graph replay mismatch vs eager run ");
+        ggml_backend_tensor_get(out_tensor, out_off.data(), 0, nb);
+        bool nonzero = false;
+        for (float value : out_off) {
+            if (!std::isfinite(value)) {
+                return false;
+            }
+            nonzero |= value != 0.0f;
+        }
+        if ((!all_skipped && memcmp(out_off.data(), out_on.data(), nb) == 0) || (scale_underflow && !nonzero)) {
+            printf("[NANO_MMID2] unchanged reference or flushed MMQ scale ");
             return false;
+        }
+
+        force_fn(backend, force_on);
+        ggml_backend_tensor_set(out_tensor, poison.data(), 0, nb);
+        const int64_t before = count_fn(backend, "cuda_graph_replays");
+        if (before < 0 || ggml_backend_graph_compute(backend, gf_on) != GGML_STATUS_SUCCESS) {
+            return false;
+        }
+        const int64_t replays = count_fn(backend, "cuda_graph_replays") - before;
+        if ((require_replay && replays != 1) || (!graphs && replays != 0) ||
+                fire_fn(backend, -1) != (engage && !replays ? 1u : 0u)) {
+            printf("[NANO_MMID2] unexpected replay or launch count (replays=%lld) ", (long long) replays);
+            return false;
+        }
+        ggml_backend_tensor_get(out_tensor, out_replay.data(), 0, nb);
+        if (memcmp(out_replay.data(), out_off.data(), nb) != 0) {
+            printf("[NANO_MMID2] changed-input result differs from fresh stock ");
+            return false;
+        }
+        if (getenv("GGML_TEST_DUMP_HASH")) {
+            printf("NM2CHECK env=%llu forced=%llu idx=%d replay=%lld %s\n", (unsigned long long) env_total,
+                   (unsigned long long) on_total, expected_fire_idx, (long long) replays, vars().c_str());
         }
 
         return true;
