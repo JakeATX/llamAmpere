@@ -1600,6 +1600,7 @@ struct server_slot {
         spec_leaf       = common_spec_tree_leaf();
     }
     bool spec_is_replay = false;
+    uint64_t spec_verify_token = 0; // Blocker #5: explicit MoE verify transaction generation token (0 = none)
     int32_t spec_n_draft_req = 0; // this round's requested draft depth (adaptive / cost pick); 0 = none set
     bool spec_round_kb  = false; // copy mode: this wide round keeps its pre-round state plane on the card (no checkpoint)
     common_sampler_ptr spec_smpl_after_verify;
@@ -2044,6 +2045,7 @@ struct server_slot {
         stopping_word  = "";
         n_sent_text    = 0;
 
+        settle_moe_verify(0);
         if (can_speculate()) {
             spec_draft.clear();
             spec_draft_q.clear();
@@ -2310,6 +2312,16 @@ struct server_slot {
         }
     }
 
+    void settle_moe_verify(int32_t accepted) {
+        const uint64_t token = std::exchange(spec_verify_token, uint64_t(0));
+        if (token && !llama_moe_verify_commit_v2(ctx_tgt, id, token, accepted) && accepted > 0) {
+            SLT_WRN(*this, "MoE cache rejected verification token %llu for %d accepted rows\n",
+                    (unsigned long long) token, accepted);
+            // An incomplete split batch can still own an arm.
+            llama_moe_verify_commit_v2(ctx_tgt, id, token, 0);
+        }
+    }
+
     // add sampled token of this slot to the batch, optionally add the speculative draft tokens if any
     void handle_last_sampled_token(server_batch & batch) {
         bool add_ok = true;
@@ -2333,6 +2345,7 @@ struct server_slot {
             if (!spec_replay_prefix.empty() && ctx_dft) {
                 llama_memory_seq_rm(llama_get_memory(ctx_dft), id, prompt.tokens.pos_next(), -1);
             }
+            const int32_t n_replay_pfx = (int32_t) spec_replay_prefix.size();
             for (auto token : spec_replay_prefix) {
                 add_ok &= batch.add(this->id, token, prompt.tokens.pos_next(), false, false);
                 prompt.tokens.push_back(token);
@@ -2359,6 +2372,10 @@ struct server_slot {
                 }
             } else {
                 add_ok &= batch.add(id, sampled, prompt.tokens.pos_next(), true, false);
+                if (n_replay_pfx > 0) {
+                    // Blocker #6: skip already-accounted replay prefix rows [0..n_replay_pfx); credit ONLY the 1 new row
+                    spec_verify_token = llama_moe_verify_begin_ex(ctx_tgt, id, n_replay_pfx, 1, n_replay_pfx + 1, /*is_replay=*/true);
+                }
             }
 
             SLT_DBG(*this, "slot decode token, id=%d, n_ctx = %d, n_tokens = %d, truncated = %d\n",
@@ -2374,6 +2391,7 @@ struct server_slot {
             // the checkpoint and this round, in the same pass as the replayed draft and without output rows
             const llama_tokens tree_prefix = spec_tree.empty() ? llama_tokens() : spec_replay_prefix;
             const llama_pos    tree_pos_pre = prompt.tokens.pos_next();
+            const int32_t      n_replay_pfx = (int32_t) spec_replay_prefix.size();
             for (size_t i = 0; i < spec_replay_prefix.size(); ++i) {
                 const llama_token token = spec_replay_prefix[i];
                 // TREELITE-b check: the token a leaf row verified last round gets an output row for the comparison
@@ -2455,6 +2473,18 @@ struct server_slot {
 
             // UZU-1T: every extra path repeats the pending prefix and the anchor on its own sequence (equal length,
             // so the verify stays one ubatch), then its own tokens
+            if (spec_i_batch[0] == leaf_batch_beg + n_replay_pfx && spec_tree1_b0 < 0 && !spec_leaf_armed && spec_tree.empty()) {
+                // fork (NANO-EXACT-PF B5/S2/Blocker #5/#6): explicit verify / checkpoint-replay metadata carrying
+                // generation token and already-accounted replay prefix count (inert when verify is off).
+                const int32_t n_new_rows = 1 + (int32_t) spec_draft.size();
+                if (spec_is_replay) {
+                    if (n_replay_pfx > 0 || n_new_rows >= 2) {
+                        spec_verify_token = llama_moe_verify_begin_ex(ctx_tgt, id, n_replay_pfx, n_new_rows, n_replay_pfx + n_new_rows, /*is_replay=*/true);
+                    }
+                } else if (!spec_draft.empty()) {
+                    spec_verify_token = llama_moe_verify_begin_ex(ctx_tgt, id, n_replay_pfx, 1, n_replay_pfx + n_new_rows, /*is_replay=*/false);
+                }
+            }
             for (auto & p : spec_tree) {
                 llama_pos pos = tree_pos_pre;
                 for (auto token : tree_prefix) {
@@ -14132,6 +14162,7 @@ private:
             }
 
             slot.i_batch = -1;
+            slot.settle_moe_verify(1);
 
             if (server_sampled_logit_bad(slot.smpl.get(), slot.stats.n_gen + 1)) {
                 nan_guard_abort(slot);
@@ -14586,6 +14617,9 @@ private:
                         slot.spec_restore_rounds += 1;
                         slot.spec_restore_us     += (uint64_t) (ggml_time_us() - t_restore0);
 
+                        // Blocker #5/#6: explicitly cancel the rolled-back verify round by its generation token
+                        slot.settle_moe_verify(0);
+
                         return;
                     }
                 }
@@ -14766,6 +14800,7 @@ private:
             SLT_DBG(slot, "add accepted tokens: sampled=%d, ids.size=%zu, n_draft=%zu\n", slot.sampled, ids.size(), n_draft);
 
             slot.mem.seq_rm(slot.id, slot.prompt.tokens.pos_next(), -1);
+            slot.settle_moe_verify(1 + (int32_t) n_accepted);
             if (llama_memory_seq_pos_max(llama_get_memory(ctx_tgt), slot.id) + 1 == slot.prompt.tokens.pos_next()) {
                 slot.sj_kvarn_accepted_end = slot.prompt.tokens.pos_next();
             }

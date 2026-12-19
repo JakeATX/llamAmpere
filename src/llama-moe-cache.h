@@ -12,6 +12,9 @@
 #include <vector>
 
 struct llama_model;
+struct llama_moe_verify_armed;
+struct llama_moe_verify_tx_tracker;
+struct llama_moe_og_stats;
 
 // keeps recently and repeatedly used experts of host-resident MoE layers in a device buffer
 // each layer has a slot map in host memory: when the scheduler copies it to the device, the copy callback uploads the missing experts
@@ -130,6 +133,30 @@ public:
     bool          og_nano_enabled() const;
     bool          og_early_demand() const;
     int32_t       og_prefetch_k() const;
+    // fork (NANO-EXACT-PF, LLAMA_NANO_EXACT_PF=1): exact router-first overlapped miss copy (N=1, unified demand+prefetch)
+    bool          og_exact_active(int32_t il) const;
+    bool          og_exact_supports_layer(int32_t il, const ggml_tensor * up, const ggml_tensor * down, int64_t n_expert_used) const;
+    ggml_tensor * og_exact_begin(ggml_context * ctx, ggml_tensor * ids, int32_t il, int64_t n_tokens, int64_t n_expert_used, bool proj_pipe = false) const;
+    ggml_tensor * og_exact_wait(ggml_context * ctx, ggml_tensor * begin_slots, int32_t il, int64_t n_tokens, int64_t n_expert_used, ggml_tensor * ids_keep = nullptr) const;
+    ggml_tensor * og_exact_wait_up(ggml_context * ctx, ggml_tensor * begin_slots, int32_t il, int64_t n_tokens, int64_t n_expert_used, ggml_tensor * ids_keep = nullptr) const;
+    ggml_tensor * og_exact_wait_down(ggml_context * ctx, ggml_tensor * up_slots, int32_t il, int64_t n_tokens, int64_t n_expert_used) const;
+    bool          og_exact_verify_enabled() const;
+    bool          og_exact_verify_active(int32_t il) const;
+    bool          og_exact_verify_preflight(int32_t n_tokens, int32_t n_skip_prefix, int32_t n_guaranteed,
+            int32_t n_used_max, bool is_replay, int32_t & out_reject_reason) const;
+    int32_t       og_exact_vstage_slots() const;
+    int32_t       og_exact_min_live_slots() const;
+    ggml_tensor * og_exact_verify(ggml_context * ctx, ggml_tensor * ids, int32_t il, int64_t n_tokens, int64_t n_expert_used,
+            int32_t n_guaranteed = 1, int32_t n_skip_prefix = 0, bool is_replay = false) const;
+    void          og_exact_verify_submit(int32_t seq_id, uint64_t token, int32_t n_guaranteed, int32_t n_total,
+            int32_t n_skip_prefix = 0, bool is_replay = false);
+    bool          og_exact_verify_collect(int32_t seq_id, llama_moe_verify_armed & arm);
+    void          og_exact_verify_detach(int32_t seq_id, uint64_t token);
+    llama_moe_verify_tx_tracker & verify_tracker();
+    void          og_exact_verify_cancel_all();
+    bool          og_stats(int32_t il, llama_moe_og_stats & out);
+    bool          og_exact_verify_commit(int32_t seq_id, uint64_t token, int32_t n_accepted_rows);
+    void          og_exact_verify_note_unsupported(int32_t reason, int32_t n_tokens, int32_t n_guaranteed, int32_t n_used);
     void          og_prepare();
     void          og_check_result(); // fork (ONEGRAPH): abort on a timed-out lookup before results are read
     bool          og_enabled() const; // fork (ONEGRAPH): a ONEGRAPH worker is live on any device

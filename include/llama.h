@@ -742,6 +742,20 @@ extern "C" {
     // disarms; returns how many ubatches ran with the leaf since llama_spec_leaf_set (the caller expects exactly 1,
     // anything else means the leaf row was decoded as a plain chain row and must not be used)
     LLAMA_API int32_t  llama_spec_leaf_end(struct llama_context * ctx);
+    // Token-based verification uses distinct symbols from the old tokenless ABI. Rebuild callers with this header.
+    // Begin returns zero when disabled or ineligible. Commit requires the owning sequence and token.
+    // Accepted rows exclude any previously credited replay prefix. Zero cancels the transaction.
+    LLAMA_API uint64_t llama_moe_verify_begin_v2 (struct llama_context * ctx, llama_seq_id seq_id, int32_t n_guaranteed, int32_t n_total);
+    // Blocker #6: extended arm carrying already-accounted replay prefix rows [0..n_skip_prefix) and replay mode
+    // so checkpoint-restored accepted rows commit sequentially one-by-one without double-crediting prefix rows.
+    LLAMA_API uint64_t llama_moe_verify_begin_ex(
+            struct llama_context * ctx,
+            llama_seq_id           seq_id,
+            int32_t                n_skip_prefix,
+            int32_t                n_guaranteed,
+            int32_t                n_total,
+            bool                   is_replay);
+    LLAMA_API bool     llama_moe_verify_commit_v2(struct llama_context * ctx, llama_seq_id seq_id, uint64_t token, int32_t n_accepted_rows);
     // [FOLDAHEAD] LLAMA_GDN_FOLD_AHEAD=1 only (a no-op returning 0 otherwise, or without --gdn-replay): fold the
     // accepted prefix of each listed seq's pending GDN replay into its checkpoint, launched asynchronously on a
     // separate (lowest-priority) stream of the GPU that holds the recurrent rows, so it overlaps what the caller runs

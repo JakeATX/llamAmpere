@@ -1489,6 +1489,11 @@ struct llm_graph_params {
     // fork AIPFIX ONEPATH: ggml_moe_bank_onepath_live() when the params were taken; a graph built either way is only
     // reused while it holds (the one path drops the bank graph)
     bool moe_onepath_live = false;
+    // fork (NANO-EXACT-PF B5/Blocker #5/#6): effective single-sequence verify / replay metadata
+    // (0 = ordinary demand; >= 1 = EXACT_VERIFY with op_params[8]=prefix, op_params[9]=skip|(replay<<16)).
+    int32_t moe_verify_prefix      = 0;
+    int32_t moe_verify_skip_prefix = 0;
+    bool    moe_verify_is_replay   = false;
 
     // true for a graph built only to reserve compute buffers (llama_context::graph_reserve): its output rows are
     // placeholders and may sit on sequences that have no backend sampler (none is attached yet at context creation)
@@ -1518,6 +1523,7 @@ struct llm_graph_params {
             ubatch.n_seqs       == other.ubatch.n_seqs &&
             ubatch.n_seqs_unq   == other.ubatch.n_seqs_unq &&
             ubatch.leaf_skip    == other.ubatch.leaf_skip && // TREELITE-b: the leaf's conv window is baked into the graph
+            ubatch.verify_guaranteed == other.ubatch.verify_guaranteed && // Blocker #5: verify prefix baked into EXACT_VERIFY op_params[8]
             ubatch.is_mixed()   == other.ubatch.is_mixed() &&
             (
                 (!ubatch.token && !other.ubatch.token) ||
@@ -1623,6 +1629,13 @@ struct llm_graph_params {
             return false;
         }
 
+        if (ubatch.verify_collect_ids != other.ubatch.verify_collect_ids ||
+                moe_verify_prefix != other.moe_verify_prefix ||
+                moe_verify_skip_prefix != other.moe_verify_skip_prefix ||
+                moe_verify_is_replay != other.moe_verify_is_replay) {
+            return false;
+        }
+
         if (moe_stream != other.moe_stream) {
             return false;
         }
@@ -1712,6 +1725,9 @@ public:
     const llm_b1_ffn * get_b1_ffn() const { return params.b1_ffn; }
     int get_b1_ffn_phase() const { return params.b1_ffn_phase; }
     bool get_moe_onepath_live() const { return params.moe_onepath_live; }
+    int32_t get_moe_verify_prefix()      const { return params.moe_verify_prefix; }
+    int32_t get_moe_verify_skip_prefix() const { return params.moe_verify_skip_prefix; }
+    bool    get_moe_verify_is_replay()   const { return params.moe_verify_is_replay; }
 
     void reset();
 
@@ -1787,6 +1803,10 @@ public:
     std::vector<llm_graph_input_ptr> inputs;
     bool mtp_device_input = false; // fork: device-input and host-input allocations cannot share a graph
     bool mtp_mixed_kvonly = false; // [MTPKVC] this graph ran the mixed catch-up K/V-only + output-only MTP path
+    std::vector<std::pair<int32_t, ggml_tensor *>> moe_verify_routes;
+    bool    moe_verify_emitted         = false; // Blocker #6: true iff this graph emitted at least one EXACT_VERIFY node
+    int32_t moe_verify_emitted_layers  = 0;     // Should-Fix #1: routed layers that emitted EXACT_VERIFY
+    int32_t moe_verify_fallback_layers = 0;     // Should-Fix #1: routed layers that fell back despite verify prefix > 0
     int64_t mtp_mixed_catchup = 0;
     int64_t mtp_mixed_outputs = 0;
 
@@ -2039,6 +2059,12 @@ struct llm_graph_context {
     };
     mutable moe_hot_bank  moe_hot;
     mutable ggml_tensor * moe_weights_override = nullptr;
+    // fork (NANO-EXACT-PF, LLAMA_NANO_EXACT_PF=1): pre-computed exact router weights and pending exact-PF begin node
+    mutable ggml_tensor * moe_early_weights         = nullptr;
+    mutable ggml_tensor * moe_og_exact_pending      = nullptr;
+    mutable ggml_tensor * moe_og_exact_ids_1d       = nullptr; // pinned into EXACT_WAIT[_UP] src[3] for ggml_gallocr lifetime safety
+    mutable ggml_tensor * moe_og_exact_wait_down    = nullptr; // Section 7.3: up_slots_1d pending down-projection join
+    mutable int32_t       moe_og_exact_wait_down_il = -1;
     // fork (LOOPSCALE): per-pass expert output row scales of the next build_moe_ffn call ([m, n_expert] planes, set by
     // the model, consumed by the call): gate_up rows before the activation, down rows before the router weights
     mutable ggml_tensor * moe_pass_scale_gate_up = nullptr;

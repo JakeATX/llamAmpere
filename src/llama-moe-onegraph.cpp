@@ -1,5 +1,6 @@
 // fork (ONEGRAPH, backlog #101): see llama-moe-onegraph.h
 #include "llama-moe-onegraph.h"
+#include "llama-moe-og-exact.h"
 
 #include "llama-impl.h"
 
@@ -45,7 +46,7 @@ bool llama_moe_og::is_explicit() {
 
 llama_moe_og * llama_moe_og::create(ggml_backend_t main, ggml_backend_buffer_type_t buft, int32_t n_expert, int32_t n_rows,
                                     const std::vector<std::pair<void *, size_t>> & pins, serve_fn serve, snapshot_fn snapshot,
-                                    int mode_val, int32_t pf_k, int32_t pf_budget, bool pre_pinned) {
+                                    int mode_val, int32_t pf_k, int32_t pf_budget, bool pre_pinned, bool enable_exact_pf) {
     if (!main || (mode_val != 1 && mode_val != 2)) {
         return nullptr;
     }
@@ -71,8 +72,14 @@ llama_moe_og * llama_moe_og::create(ggml_backend_t main, ggml_backend_buffer_typ
     og->unpin = (void (*)(void *)) ggml_backend_reg_get_proc_address(reg, "ggml_backend_cuda_moe_og_unpin_token");
     auto host_alias = (void * (*)(ggml_backend_t, void *, size_t)) ggml_backend_reg_get_proc_address(reg,
             "ggml_backend_cuda_moe_og_host_alias");
+    auto host_alias_v2 = (void * (*)(ggml_backend_t, void *, size_t, uint32_t, size_t, size_t, size_t, size_t))
+            ggml_backend_reg_get_proc_address(reg, "ggml_backend_cuda_moe_og_host_alias_v2");
+    og->v2_unbind = (void (*)(void *)) ggml_backend_reg_get_proc_address(reg,
+            "ggml_backend_cuda_moe_og_v2_unbind");
     og->pf_bind = (void (*)(void *, void *)) ggml_backend_reg_get_proc_address(reg,
             "ggml_backend_cuda_moe_og_pf_bind");
+    og->exact_sync = (void (*)(ggml_backend_t)) ggml_backend_reg_get_proc_address(reg,
+            "ggml_backend_cuda_moe_og_exact_sync");
     if ((!pre_pinned && (!pin || !og->unpin)) || ((mode_val == 1 || pre_pinned) && !host_alias)) {
         LLAMA_LOG_WARN("%s: [ONEGRAPH] off: the backend cannot register host memory\n", __func__);
         return nullptr;
@@ -120,6 +127,54 @@ llama_moe_og * llama_moe_og::create(ggml_backend_t main, ggml_backend_buffer_typ
         return og.release();
     }
 
+    // S5/Blocker #8: bidirectional protocol compatibility check.
+    //   - Legacy mode (C-off) preserves exact base wire ABI (rec=6960, done@288, ring=445504, ctrl=64) so old/new
+    //     libraries interoperate safely on modes 0..1 while still rejecting any mismatched proto_info if exported.
+    //   - Exact-PF v2 (C-on) REQUIRES proto_info_v2 + host_alias_v2 + v2_unbind and exact ABI agreement on both sides.
+    {
+        auto proto_info_v2 = (void (*)(uint32_t *, size_t *, size_t *, size_t *, size_t *, size_t *))
+            ggml_backend_reg_get_proc_address(reg, "ggml_backend_cuda_moe_og_proto_info_v2");
+        auto proto_info_v1 = (void (*)(uint32_t *, size_t *, size_t *, size_t *))
+            ggml_backend_reg_get_proc_address(reg, "ggml_backend_cuda_moe_og_proto_info");
+        if (proto_info_v2) {
+            uint32_t be_ver = 0;
+            size_t be_rec = 0, be_ring = 0, be_ext = 0, be_ctrl_leg = 0, be_ctrl_ex = 0;
+            proto_info_v2(&be_ver, &be_rec, &be_ring, &be_ext, &be_ctrl_leg, &be_ctrl_ex);
+            const bool base_ok = (be_rec == sizeof(ggml_moe_og_rec) &&
+                                  be_ring == sizeof(ggml_moe_og_ring) &&
+                                  be_ctrl_leg == GGML_MOE_OG_CTRL_BYTES);
+            const bool v2_ok   = ggml_moe_og_proto_v2_compatible(be_ver, be_rec, be_ring, be_ext, be_ctrl_leg, be_ctrl_ex) != 0;
+            if (!base_ok || (enable_exact_pf && !v2_ok)) {
+                LLAMA_LOG_WARN("%s: [ONEGRAPH] off: protocol mismatch between libllama (v%u, rec=%zu, ring=%zu, ext=%zu, ctrl=%zu/%zu) "
+                        "and CUDA backend (v%u, rec=%zu, ring=%zu, ext=%zu, ctrl=%zu/%zu)\n",
+                        __func__,
+                        (unsigned) GGML_MOE_OG_PROTO_VERSION, sizeof(ggml_moe_og_rec), sizeof(ggml_moe_og_ring),
+                        sizeof(ggml_moe_og_exact_ext), (size_t) GGML_MOE_OG_CTRL_BYTES, (size_t) GGML_MOE_OG_CTRL_BYTES_EXACT,
+                        (unsigned) be_ver, be_rec, be_ring, be_ext, be_ctrl_leg, be_ctrl_ex);
+                return nullptr;
+            }
+        } else if (enable_exact_pf) {
+            LLAMA_LOG_WARN("%s: [ONEGRAPH] off: backend is missing ONEGRAPH v2 protocol handshake (mixed old/new binaries; expected proto v%u)\n",
+                    __func__, (unsigned) GGML_MOE_OG_PROTO_VERSION);
+            return nullptr;
+        } else if (proto_info_v1) {
+            uint32_t be_ver = 0;
+            size_t be_rec = 0, be_ring = 0, be_ctrl = 0;
+            proto_info_v1(&be_ver, &be_rec, &be_ring, &be_ctrl);
+            if (be_rec != sizeof(ggml_moe_og_rec) || be_ring != sizeof(ggml_moe_og_ring) || be_ctrl != GGML_MOE_OG_CTRL_BYTES) {
+                LLAMA_LOG_WARN("%s: [ONEGRAPH] off: legacy protocol layout mismatch between libllama (rec=%zu, ring=%zu, ctrl=%zu) "
+                        "and CUDA backend (v%u, rec=%zu, ring=%zu, ctrl=%zu)\n",
+                        __func__, sizeof(ggml_moe_og_rec), sizeof(ggml_moe_og_ring), (size_t) GGML_MOE_OG_CTRL_BYTES,
+                        (unsigned) be_ver, be_rec, be_ring, be_ctrl);
+                return nullptr;
+            }
+        }
+        if (enable_exact_pf && (!host_alias_v2 || !og->v2_unbind)) {
+            LLAMA_LOG_WARN("%s: [ONEGRAPH] off: backend is missing versioned v2 ring registration entry point\n", __func__);
+            return nullptr;
+        }
+    }
+
     ggml_backend_buffer_type_t host_buft = ggml_backend_dev_host_buffer_type(dev);
     if (!host_buft) {
         LLAMA_LOG_WARN("%s: [ONEGRAPH] off: the device has no pinned host buffer type\n", __func__);
@@ -136,9 +191,16 @@ llama_moe_og * llama_moe_og::create(ggml_backend_t main, ggml_backend_buffer_typ
     og->ring = (ggml_moe_og_ring *) ggml_backend_buffer_get_base(og->buf_ring);
     memset(og->ring, 0, sizeof(ggml_moe_og_ring));
     {
-        void * ring_dev = host_alias(main, og->ring, sizeof(ggml_moe_og_ring));
+        void * ring_dev = nullptr;
+        if (enable_exact_pf && mode_val == 1) {
+            ring_dev = host_alias_v2(main, og->ring, sizeof(ggml_moe_og_ring),
+                    GGML_MOE_OG_PROTO_VERSION, sizeof(ggml_moe_og_rec), sizeof(ggml_moe_og_ring),
+                    sizeof(ggml_moe_og_exact_ext), GGML_MOE_OG_CTRL_BYTES_EXACT);
+        } else {
+            ring_dev = host_alias(main, og->ring, sizeof(ggml_moe_og_ring));
+        }
         if (ring_dev == nullptr) {
-            LLAMA_LOG_WARN("%s: [ONEGRAPH] off: the ring has no device address\n", __func__);
+            LLAMA_LOG_WARN("%s: [ONEGRAPH] off: the ring has no device address (or failed v2 protocol registration)\n", __func__);
             return nullptr;
         }
         og->ring_dev = (ggml_moe_og_ring *) ring_dev;
@@ -146,7 +208,42 @@ llama_moe_og * llama_moe_og::create(ggml_backend_t main, ggml_backend_buffer_typ
                 ring_dev == (void *) og->ring ? "same address" : "mapped alias");
     }
 
-    if (pf_k > 0 && n_rows <= GGML_MOE_OG_PF_MAX_LAYERS) {
+    if (enable_exact_pf && mode_val == 1) {
+        og->buf_exact_ext = ggml_backend_buft_alloc_buffer(host_buft, sizeof(ggml_moe_og_exact_ext));
+        if (og->buf_exact_ext && ggml_backend_buffer_get_type(og->buf_exact_ext) == host_buft) {
+            auto * ext_host = (ggml_moe_og_exact_ext *) ggml_backend_buffer_get_base(og->buf_exact_ext);
+            void * ext_dev  = host_alias(main, ext_host, sizeof(ggml_moe_og_exact_ext));
+            if (ext_dev != nullptr) {
+                memset(ext_host, 0, sizeof(ggml_moe_og_exact_ext));
+                ext_host->proto_tag     = GGML_MOE_OG_PROTO_TAG_V2;
+                og->exact_ext           = ext_host;
+                og->ring->proto_tag     = GGML_MOE_OG_PROTO_TAG_V2;
+                og->ring->exact_ext_ptr = (uint64_t) (uintptr_t) ext_dev;
+                og->exact_pf_on = true;
+                LLAMA_LOG_WARN("%s: [NANO-EXACT-PF] on: exact router-first overlapped miss copy (N=1, unified demand+prefetch, proj_pipe=%d, copy_blocks=%d, profile=%d, zero tail slots)\n",
+                        __func__, llama_moe_og_exact_proj_enabled() ? 1 : 0, llama_moe_og_exact_blocks(),
+                        llama_moe_og_exact_profile_enabled() ? 1 : 0);
+            } else {
+                ggml_backend_buffer_free(og->buf_exact_ext);
+                og->buf_exact_ext = nullptr;
+                if (og->v2_unbind && og->ring_dev) {
+                    og->v2_unbind(og->ring_dev);
+                }
+                LLAMA_LOG_WARN("%s: [NANO-EXACT-PF] off: exact sidecar buffer has no device address\n", __func__);
+            }
+        } else {
+            if (og->buf_exact_ext) {
+                ggml_backend_buffer_free(og->buf_exact_ext);
+                og->buf_exact_ext = nullptr;
+            }
+            if (og->v2_unbind && og->ring_dev) {
+                og->v2_unbind(og->ring_dev);
+            }
+            LLAMA_LOG_WARN("%s: [NANO-EXACT-PF] off: no pinned host memory for exact sidecar\n", __func__);
+        }
+    }
+
+    if (!og->exact_pf_on && pf_k > 0 && n_rows <= GGML_MOE_OG_PF_MAX_LAYERS) {
         og->buf_pf_ring = ggml_backend_buft_alloc_buffer(host_buft, sizeof(ggml_moe_og_pf_ring));
         if (og->buf_pf_ring && ggml_backend_buffer_get_type(og->buf_pf_ring) == host_buft) {
             auto * pf_host = (ggml_moe_og_pf_ring *) ggml_backend_buffer_get_base(og->buf_pf_ring);
@@ -175,13 +272,18 @@ llama_moe_og * llama_moe_og::create(ggml_backend_t main, ggml_backend_buffer_typ
         }
     }
 
-    const size_t n_dev_tensors = og->pf_ring ? 4 : 2;
+    const size_t n_dev_tensors = og->pf_ring ? 4 : (og->exact_pf_on ? 3 : 2);
+    const int64_t ctrl_bytes = og->exact_pf_on ? GGML_MOE_OG_CTRL_BYTES_EXACT : GGML_MOE_OG_CTRL_BYTES;
     ggml_init_params params = { n_dev_tensors * ggml_tensor_overhead(), nullptr, true };
     og->ctx_dev = ggml_init(params);
     og->map  = ggml_new_tensor_2d(og->ctx_dev, GGML_TYPE_I32, n_expert, n_rows);
-    og->ctrl = ggml_new_tensor_1d(og->ctx_dev, GGML_TYPE_I32, GGML_MOE_OG_CTRL_BYTES / 4);
+    og->ctrl = ggml_new_tensor_1d(og->ctx_dev, GGML_TYPE_I32, ctrl_bytes / 4);
     ggml_set_name(og->map,  "moe_og.map");
     ggml_set_name(og->ctrl, "moe_og.ctrl");
+    if (og->exact_pf_on) {
+        og->exact_stats_dev = ggml_new_tensor_1d(og->ctx_dev, GGML_TYPE_I8, (int64_t) sizeof(ggml_moe_og_exact_stats));
+        ggml_set_name(og->exact_stats_dev, "moe_og.exact_stats");
+    }
     if (og->pf_ring) {
         og->pf_tags  = ggml_new_tensor_1d(og->ctx_dev, GGML_TYPE_I64, (int64_t) GGML_MOE_OG_PF_SETS * GGML_MOE_OG_PF_MAX_K);
         og->pf_stamp = ggml_new_tensor_1d(og->ctx_dev, GGML_TYPE_I64, (int64_t) GGML_MOE_OG_PF_MAX_LAYERS);
@@ -195,6 +297,10 @@ llama_moe_og * llama_moe_og::create(ggml_backend_t main, ggml_backend_buffer_typ
     }
     ggml_backend_buffer_clear(og->buf_dev, 0);
     ggml_backend_buffer_set_usage(og->buf_dev, GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
+    if (og->exact_pf_on && og->exact_stats_dev && og->exact_stats_dev->data) {
+        // Should-Fix #3: stats live in GPU VRAM (zero per-layer PCIe traffic / system fences); read back once at teardown.
+        og->ring->exact_stats_ptr = (uint64_t) (uintptr_t) og->exact_stats_dev->data;
+    }
     if (og->pf_ring && og->pf_tags && og->pf_stamp) {
         ggml_moe_og_store_rel(&og->pf_ring->d_tags_ptr,  (uint64_t) (uintptr_t) og->pf_tags->data);
         ggml_moe_og_store_rel(&og->pf_ring->d_stamp_ptr, (uint64_t) (uintptr_t) og->pf_stamp->data);
@@ -211,6 +317,14 @@ llama_moe_og * llama_moe_og::create(ggml_backend_t main, ggml_backend_buffer_typ
 llama_moe_og::~llama_moe_og() {
     if (main_backend) {
         ggml_backend_synchronize(main_backend);
+        if (exact_sync) {
+            exact_sync(main_backend);
+        }
+    }
+    if (exact_stats_dev != nullptr && exact_stats_dev->data != nullptr && buf_dev != nullptr) {
+        ggml_moe_og_exact_stats st = {};
+        ggml_backend_tensor_get(exact_stats_dev, &st, 0, sizeof(st));
+        llama_moe_og_exact_log_summary(&st);
     }
     if (pf_ring) {
         ggml_moe_og_store_rel(&pf_ring->enabled, 0);
@@ -241,11 +355,15 @@ llama_moe_og::~llama_moe_og() {
     if (pf_bind && ring_dev) {
         pf_bind(ring_dev, nullptr);
     }
+    if (v2_unbind && ring_dev) {
+        v2_unbind(ring_dev);
+    }
     if (worker.joinable()) {
         stop = true;
         cv.notify_all();
         worker.join();
     }
+    llama_moe_og_verify_log_summary(verify_stats);
     if (n_records.load() > 0) {
         LLAMA_LOG_INFO("llama_moe_og: [ONEGRAPH] %llu lookups served, %llu released a waiting GPU, %llu reader lags\n",
                 (unsigned long long) n_records.load(), (unsigned long long) n_waits.load(), (unsigned long long) n_lag.load());
@@ -253,14 +371,187 @@ llama_moe_og::~llama_moe_og() {
     for (void * p : pinned) {
         unpin(p);
     }
-    if (buf_dev)     { ggml_backend_buffer_free(buf_dev); }
-    if (buf_pf_ring) { ggml_backend_buffer_free(buf_pf_ring); }
-    if (buf_ring)    { ggml_backend_buffer_free(buf_ring); }
-    if (ctx_dev)     { ggml_free(ctx_dev); }
+    if (buf_dev)       { ggml_backend_buffer_free(buf_dev); }
+    if (buf_pf_ring)   { ggml_backend_buffer_free(buf_pf_ring); }
+    if (buf_exact_ext) { ggml_backend_buffer_free(buf_exact_ext); }
+    if (buf_ring)      { ggml_backend_buffer_free(buf_ring); }
+    if (ctx_dev)         { ggml_free(ctx_dev); }
 }
 
 ggml_tensor * llama_moe_og::slots(ggml_context * ctx, ggml_tensor * ids, int32_t row, int32_t layer, int32_t n_slots, int32_t n_used) const {
     return ggml_moe_og_slots(ctx, ids, map, ctrl, ring_dev, row, layer, n_slots, n_used, timeout_ms);
+}
+
+ggml_tensor * llama_moe_og::exact_begin(ggml_context * ctx, ggml_tensor * ids, int32_t row, int32_t layer, int32_t n_slots, int32_t n_used,
+        ggml_tensor * down_bank, ggml_tensor * up_bank, ggml_tensor * gate_bank, bool proj_pipe) const {
+    if (!exact_pf_active()) {
+        return nullptr;
+    }
+    return llama_moe_og_exact_build_begin(ctx, ids, map, ctrl, ring_dev, row, layer, n_slots, n_used, timeout_ms,
+            down_bank, up_bank, gate_bank, proj_pipe);
+}
+
+ggml_tensor * llama_moe_og::exact_wait(ggml_context * ctx, ggml_tensor * begin_slots, int32_t row, int32_t layer, int32_t n_slots, int32_t n_used, ggml_tensor * ids_keep) const {
+    if (!exact_pf_active()) {
+        return nullptr;
+    }
+    return llama_moe_og_exact_build_wait(ctx, begin_slots, map, ctrl, ring_dev, row, layer, n_slots, n_used, timeout_ms, ids_keep);
+}
+
+ggml_tensor * llama_moe_og::exact_wait_up(ggml_context * ctx, ggml_tensor * begin_slots, int32_t row, int32_t layer, int32_t n_slots, int32_t n_used, ggml_tensor * ids_keep) const {
+    if (!exact_pf_active()) {
+        return nullptr;
+    }
+    return llama_moe_og_exact_build_wait_up(ctx, begin_slots, map, ctrl, ring_dev, row, layer, n_slots, n_used, timeout_ms, ids_keep);
+}
+
+ggml_tensor * llama_moe_og::exact_wait_down(ggml_context * ctx, ggml_tensor * up_slots, int32_t row, int32_t layer, int32_t n_slots, int32_t n_used) const {
+    if (!exact_pf_active()) {
+        return nullptr;
+    }
+    return llama_moe_og_exact_build_wait_down(ctx, up_slots, map, ctrl, ring_dev, row, layer, n_slots, n_used, timeout_ms);
+}
+
+void llama_moe_og::set_verify_serve(int32_t n_vstage, verify_serve_fn fn) {
+    std::lock_guard<std::mutex> lock(mu);
+    vstage_slots = n_vstage > 0 ? n_vstage : 0;
+    verify_serve = std::move(fn);
+    if (exact_ext != nullptr) {
+        exact_ext->vstage_slots = (uint64_t) vstage_slots;
+    }
+}
+
+void llama_moe_og::set_ram_src_resolver(ram_src_fn fn) {
+    std::lock_guard<std::mutex> lock(mu);
+    ram_src_resolver = std::move(fn);
+}
+
+void llama_moe_og::set_layer_geoms(std::vector<llama_moe_og_layer_geom> geoms, bool lock_mu) {
+    for (auto & lg : geoms) {
+        for (int32_t p = 0; p < lg.n_proj && p < LLAMA_MOE_OG_EXACT_MAX_BANKS; ++p) {
+            auto & pr = lg.proj[p];
+            if (pr.ram_tier) {
+                pr.host_base          = 0ULL;
+                pr.host_alias_invalid = false;
+                continue;
+            }
+            if (pr.host_base != 0ULL && pr.host_stride > 0ULL && pr.host_bytes > 0ULL) {
+                void * dev_h = map_alias(pr.host_base, pr.host_bytes);
+                if (dev_h != nullptr) {
+                    pr.host_base          = (uint64_t) (uintptr_t) dev_h;
+                    pr.host_alias_invalid = false;
+                } else {
+                    pr.host_base          = 0ULL;
+                    pr.host_alias_invalid = true; // Blocker #2: fail closed, never silently skip source check
+                }
+            } else {
+                pr.host_base          = 0ULL;
+                pr.host_alias_invalid = true;
+            }
+        }
+    }
+    auto publish_meta = [&]() {
+        layer_geoms = std::move(geoms);
+        if (exact_ext != nullptr) {
+            memset(exact_ext->layers, 0, sizeof(exact_ext->layers));
+            const size_t n_lim = std::min<size_t>(layer_geoms.size(), GGML_MOE_OG_PF_MAX_LAYERS);
+            for (size_t il = 0; il < n_lim; ++il) {
+                const llama_moe_og_layer_geom & lg = layer_geoms[il];
+                if (lg.n_proj <= 0) {
+                    continue;
+                }
+                ggml_moe_og_exact_layer_meta & dm = exact_ext->layers[il];
+                dm.group_row_mask[0] = lg.group_row_mask[0];
+                dm.group_row_mask[1] = lg.group_row_mask[1];
+                int32_t next_non_down = 1;
+                for (int32_t p = 0; p < lg.n_proj && p < LLAMA_MOE_OG_EXACT_MAX_BANKS; ++p) {
+                    const llama_moe_og_proj_geom & pr = lg.proj[p];
+                    int32_t k = pr.bank_slot_idx;
+                    if (k < 0 || k >= 3) {
+                        if (pr.is_down && dm.src_mode[0] == GGML_MOE_OG_EXACT_SRC_NONE) {
+                            k = 0;
+                        } else if (next_non_down < 3) {
+                            k = next_non_down++;
+                        } else {
+                            continue;
+                        }
+                    }
+                    if (pr.ram_tier) {
+                        dm.host_base[k]   = 0ULL;
+                        dm.host_stride[k] = 0ULL;
+                        dm.src_mode[k]    = GGML_MOE_OG_EXACT_SRC_RAM;
+                    } else if (!pr.host_alias_invalid && pr.host_base != 0ULL && pr.host_stride != 0ULL) {
+                        dm.host_base[k]   = pr.host_base;
+                        dm.host_stride[k] = pr.host_stride;
+                        dm.src_mode[k]    = GGML_MOE_OG_EXACT_SRC_DIRECT;
+                    } else {
+                        dm.host_base[k]   = 0ULL;
+                        dm.host_stride[k] = 0ULL;
+                        dm.src_mode[k]    = GGML_MOE_OG_EXACT_SRC_NONE;
+                    }
+                }
+            }
+        }
+    };
+    if (lock_mu) {
+        std::lock_guard<std::mutex> lock(mu);
+        publish_meta();
+    } else {
+        publish_meta();
+    }
+}
+
+void llama_moe_og::record_verify_commit(uint64_t rounds, uint64_t accepted_rows, uint64_t rejected_rows,
+                                        uint64_t reconciled_slots, uint64_t reconciled_bytes) {
+    // Caller already holds mu via og_hold(...).
+    verify_stats.committed_rounds += rounds;
+    verify_stats.committed_rows   += accepted_rows;
+    verify_stats.rejected_rows    += rejected_rows;
+    verify_stats.reconciled_slots += reconciled_slots;
+    verify_stats.reconciled_bytes += reconciled_bytes;
+}
+
+void llama_moe_og::record_verify_unsupported(int32_t reason) {
+    std::lock_guard<std::mutex> lock(mu);
+    if (reason == LLAMA_MOE_VR_WIDTH) {
+        verify_stats.unsupported_width++;
+    } else if (reason == LLAMA_MOE_VR_VSTAGE) {
+        verify_stats.unsupported_vstage++;
+    } else if (reason == LLAMA_MOE_VR_GRAPH) {
+        verify_stats.unsupported_graph++;
+    } else if (reason != LLAMA_MOE_VR_NONE) {
+        verify_stats.unsupported_other++;
+    }
+}
+
+bool llama_moe_og::get_exact_stats(ggml_moe_og_exact_stats & out) const {
+    if (exact_stats_dev == nullptr || exact_stats_dev->data == nullptr || buf_dev == nullptr) {
+        return false;
+    }
+    if (main_backend != nullptr) {
+        ggml_backend_synchronize(main_backend);
+        if (exact_sync) {
+            exact_sync(main_backend);
+        }
+    }
+    memset(&out, 0, sizeof(out));
+    ggml_backend_tensor_get(exact_stats_dev, &out, 0, sizeof(out));
+    return true;
+}
+
+llama_moe_og_verify_stats llama_moe_og::get_verify_stats() {
+    std::lock_guard<std::mutex> lock(mu);
+    return verify_stats;
+}
+
+ggml_tensor * llama_moe_og::exact_verify(ggml_context * ctx, ggml_tensor * ids, int32_t row, int32_t layer, int32_t n_slots, int32_t n_used, int32_t n_guaranteed,
+        ggml_tensor * down_bank, ggml_tensor * up_bank, ggml_tensor * gate_bank,
+        int32_t n_skip_prefix, bool is_replay) const {
+    if (!exact_verify_active()) {
+        return nullptr;
+    }
+    return llama_moe_og_exact_build_verify(ctx, ids, map, ctrl, ring_dev, row, layer, n_slots, n_used, timeout_ms, n_guaranteed,
+            down_bank, up_bank, gate_bank, n_skip_prefix, is_replay);
 }
 
 ggml_tensor * llama_moe_og::prefetch(ggml_context * ctx, ggml_tensor * pred_ids, int32_t tgt_row, int32_t tgt_layer, int32_t n_slots) const {
@@ -332,6 +623,9 @@ void llama_moe_og::pf_set_layers(const std::vector<ggml_moe_og_pf_layer> & layer
 
 void llama_moe_og::report_error(uint64_t err) {
         ggml_backend_synchronize(main_backend);
+        if (exact_sync) {
+            exact_sync(main_backend);
+        }
         uint64_t ctrl_w[3] = {};
         if (ctrl) {
             ggml_backend_tensor_get(ctrl, ctrl_w, 0, sizeof(ctrl_w));
@@ -453,6 +747,9 @@ void llama_moe_og::quiesce() {
         return;
     }
     ggml_backend_synchronize(main_backend);
+    if (exact_sync) {
+        exact_sync(main_backend);
+    }
     const int64_t t0 = og_now_us();
     while (processed.load(std::memory_order_acquire) < ggml_moe_og_load_acq(&ring->last)) {
         active_until_us = og_now_us() + 20000;
@@ -491,28 +788,44 @@ void llama_moe_og::run() {
         return (end != e && *end == '\0' && e[0] != '-') ? (uint64_t) v : 0ull; // a complete positive decimal only
     }();
     uint64_t next = 1;
+    uint32_t idle_spins = 0;
     ggml_moe_og_rec rec = {};
+    ggml_moe_og_rec_ext rec_ext = {};
     while (!stop.load(std::memory_order_relaxed)) {
-        const uint64_t s = ggml_moe_og_poll(ring, next, &rec);
+        const uint64_t s = ggml_moe_og_poll_ext(ring, exact_ext, next, &rec, &rec_ext);
         if (s != 0) {
+            idle_spins = 0;
             if (s != next) {
                 n_lag++;
             }
-            ggml_moe_og_rec * out = &ring->rec[s % GGML_MOE_OG_RING];
+            ggml_moe_og_rec     * out     = &ring->rec[s % GGML_MOE_OG_RING];
+            ggml_moe_og_rec_ext * out_ext = exact_ext != nullptr ? &exact_ext->rec[s % GGML_MOE_OG_RING] : nullptr;
             int changed = 0;
             bool bad = false;
+            int32_t has_out_slots = 0;
+            int32_t out_slots_buf[GGML_MOE_OG_MAX_IDS] = {};
+            const int32_t n_id_save = std::max<int32_t>(0, std::min<int32_t>(rec.n_ids, GGML_MOE_OG_RECORD_IDS));
             {
                 std::lock_guard<std::mutex> lock(mu);
+                ++n_visits;
                 copies.clear();
                 raw_upd.clear();
                 int32_t pre_slots[GGML_MOE_OG_RECORD_IDS] = {};
                 const bool have_row = rec.row >= 0 && rec.row < n_rows;
-                const int32_t n_id_save = std::max<int32_t>(0, std::min<int32_t>(rec.n_ids, GGML_MOE_OG_RECORD_IDS));
                 for (int32_t i = 0; i < n_id_save; ++i) {
                     const int32_t e = rec.ids[i];
                     pre_slots[i] = (have_row && e >= 0 && e < n_expert) ? table[(size_t) rec.row * n_expert + e] : -1;
                 }
-                changed = serve(rec, copies, raw_upd);
+                if ((rec_ext.flags & GGML_MOE_OG_REC_VERIFY) != 0 && verify_serve) {
+                    cur_serve_exact = false;
+                    const bool rec_is_replay = (rec_ext.flags & GGML_MOE_OG_REC_REPLAY) != 0;
+                    changed = verify_serve(rec, rec_ext.n_guaranteed, rec_ext.n_skip_prefix, rec_is_replay,
+                            copies, raw_upd, out_slots_buf, has_out_slots, &verify_stats);
+                } else {
+                    cur_serve_exact = exact_pf_on && ((rec_ext.flags & GGML_MOE_OG_REC_EXACT) != 0);
+                    changed = serve(rec, copies, raw_upd);
+                    cur_serve_exact = false;
+                }
                 upd.clear();
                 int32_t reason = 0;
                 int32_t bad_k = -1, bad_v = 0;
@@ -538,44 +851,121 @@ void llama_moe_og::run() {
                     bad = true;
                     reason |= 32;
                 }
-                if (changed && mapped) {
-                    for (const auto & u : raw_upd) {
-                        const int32_t k = u.first;
-                        const int32_t v = u.second;
-                        if (k < 0 || (size_t) k >= table.size()) {
-                            bad = true;
-                            reason |= 1;
-                            bad_k = k;
-                            bad_v = v;
-                            break;
-                        }
-                        bool dup = false;
-                        for (auto & prev : upd) {
-                            if (prev.first == k) {
-                                prev.second = v;
-                                dup = true;
-                                break;
-                            }
-                        }
-                        if (!dup) {
-                            upd.emplace_back(k, v);
-                        }
-                    }
-                    if (!bad) {
-                        size_t out_n = 0;
-                        for (size_t i = 0; i < upd.size(); ++i) {
-                            const int32_t k = upd[i].first;
-                            if (table[k] != upd[i].second) {
-                                table[k] = upd[i].second;
-                                upd[out_n++] = upd[i];
-                            }
-                        }
-                        upd.resize(out_n);
-                    }
-                }
                 if (changed && !rec.need) {
                     bad = true;
                     reason |= 2;
+                }
+                const bool exact_record = exact_pf_on && (rec_ext.flags & (GGML_MOE_OG_REC_EXACT | GGML_MOE_OG_REC_VERIFY));
+                if (!bad && exact_record) {
+                    const bool is_verify = (rec_ext.flags & GGML_MOE_OG_REC_VERIFY) != 0;
+                    const llama_moe_og_layer_geom * lg_ptr =
+                            (rec.layer >= 0 && rec.layer < (int32_t) layer_geoms.size() && layer_geoms[rec.layer].n_proj > 0)
+                            ? &layer_geoms[rec.layer] : nullptr;
+                    llama_moe_og_expected_fill ram_fills[GGML_MOE_OG_MAX_IDS];
+                    int32_t n_ram_fills = 0;
+                    if (rec.need && lg_ptr != nullptr && have_row) {
+                        bool any_ram = false;
+                        for (int32_t p = 0; p < lg_ptr->n_proj; ++p) {
+                            if (lg_ptr->proj[p].ram_tier) { any_ram = true; break; }
+                        }
+                        if (any_ram) {
+                            for (int32_t i = 0; i < n_id_save && !bad; ++i) {
+                                const int32_t e = rec.ids[i];
+                                if (e < 0 || e >= n_expert || pre_slots[i] < 0 || pre_slots[i] < rec.n_slots) {
+                                    continue;
+                                }
+                                bool dup_e = false;
+                                for (int32_t j = 0; j < n_ram_fills; ++j) {
+                                    if (ram_fills[j].expert == e) { dup_e = true; break; }
+                                }
+                                if (dup_e) { continue; }
+                                int32_t dst_s = -1;
+                                if (is_verify && has_out_slots) {
+                                    dst_s = i < GGML_MOE_OG_MAX_IDS ? out_slots_buf[i] : -1;
+                                } else {
+                                    const int32_t my_key = rec.row * n_expert + e;
+                                    for (const auto & u : raw_upd) {
+                                        if (u.first == my_key) { dst_s = u.second; break; }
+                                    }
+                                }
+                                llama_moe_og_expected_fill rf;
+                                rf.expert = e;
+                                rf.slot   = dst_s;
+                                for (int32_t p = 0; p < lg_ptr->n_proj; ++p) {
+                                    if (!lg_ptr->proj[p].ram_tier) { continue; }
+                                    if (!ram_src_resolver) {
+                                        bad = true; reason |= 128; break;
+                                    }
+                                    const void * hsrc = ram_src_resolver(rec.layer, p, e, (size_t) lg_ptr->proj[p].bank_stride);
+                                    void * dsrc = hsrc ? map_alias((uint64_t) (uintptr_t) hsrc, lg_ptr->proj[p].bank_stride) : nullptr;
+                                    if (!dsrc) {
+                                        bad = true; reason |= 128; break;
+                                    }
+                                    const int k = lg_ptr->proj[p].bank_slot_idx;
+                                    if (k < 0 || k >= 3 || n_ram_fills >= GGML_MOE_OG_MAX_IDS) {
+                                        bad = true; reason |= 128; break;
+                                    }
+                                    rf.expected_src[p] = (uint64_t) (uintptr_t) dsrc;
+                                    exact_ext->ram[s % GGML_MOE_OG_RING].src[n_ram_fills][k] = rf.expected_src[p];
+                                }
+                                if (!bad && n_ram_fills < GGML_MOE_OG_MAX_IDS) {
+                                    ram_fills[n_ram_fills++] = rf;
+                                }
+                            }
+                        }
+                    }
+                    if (!bad) {
+                        if (rec.need && !changed) {
+                            bad = true;
+                            reason |= 64;
+                        } else {
+                            int32_t v_reason = 0, v_bk = -1, v_bv = 0;
+                            if (!llama_moe_og_validate_response(
+                                    rec, is_verify, vstage_slots, n_expert, n_rows, table.data(), lg_ptr,
+                                    raw_upd.data(), raw_upd.size(), has_out_slots, out_slots_buf,
+                                    copies.data(), copies.size(),
+                                    n_ram_fills > 0 ? ram_fills : nullptr, n_ram_fills,
+                                    v_reason, v_bk, v_bv)) {
+                                bad = true;
+                                reason |= v_reason;
+                                bad_k = v_bk;
+                                bad_v = v_bv;
+                            } else if (n_ram_fills > 0) {
+                                exact_ext->ram[s % GGML_MOE_OG_RING].seq = s;
+                            }
+                        }
+                    }
+                }
+                if (!bad && changed && mapped) {
+                    for (const auto & u : raw_upd) {
+                        if (u.first < 0 || (size_t) u.first >= table.size()) {
+                            bad = true;
+                            reason |= 1;
+                            bad_k = u.first;
+                            bad_v = u.second;
+                            break;
+                        }
+                        // Legacy records coalesce repeated writes to the same map key.
+                        if (!exact_record) {
+                            auto it = std::find_if(upd.begin(), upd.end(), [&](const auto & prev) { return prev.first == u.first; });
+                            if (it != upd.end()) {
+                                it->second = u.second;
+                                continue;
+                            }
+                        }
+                        upd.push_back(u);
+                    }
+                    if (!bad) {
+                        size_t count = 0;
+                        for (const auto & u : upd) {
+                            if (table[u.first] != u.second) {
+                                n_evictions += table[u.first] < rec.n_slots && u.second >= rec.n_slots;
+                                table[u.first] = u.second;
+                                upd[count++] = u;
+                            }
+                        }
+                        upd.resize(count);
+                    }
                 }
                 if (copies.size() > GGML_MOE_OG_MAX_COPY) {
                     bad = true;
@@ -641,6 +1031,14 @@ void llama_moe_og::run() {
                     out->upd[i][0] = upd[i].first;
                     out->upd[i][1] = upd[i].second;
                 }
+                if (out_ext != nullptr) {
+                    out_ext->has_out_slots = (!bad && has_out_slots) ? 1 : 0;
+                    if (out_ext->has_out_slots) {
+                        for (int32_t i = 0; i < std::min<int32_t>(n_id_save, GGML_MOE_OG_MAX_IDS); ++i) {
+                            out_ext->out_slots[i] = out_slots_buf[i];
+                        }
+                    }
+                }
                 out->n_copy = (int32_t) nc;
                 out->n_upd  = (int32_t) nu;
                 // test only (LLAMA_MOE_ONEGRAPH_FAULT_STALL=<seq>): never answer the lookup with that sequence number, so the GPU times out
@@ -661,9 +1059,15 @@ void llama_moe_og::run() {
             continue;
         }
         if (og_now_us() < active_until_us.load(std::memory_order_relaxed)) {
-            std::this_thread::yield();
+            if (exact_pf_on && (++idle_spins & 63u) != 0u) {
+                // Finding G: user-space pause avoids per-poll sched_yield() syscall jitter (~2-5 us response).
+                llama_moe_og_exact_cpu_pause();
+            } else {
+                std::this_thread::yield();
+            }
             continue;
         }
+        idle_spins = 0;
         std::unique_lock<std::mutex> lk(cv_mu);
         cv.wait_for(lk, std::chrono::milliseconds(1));
     }

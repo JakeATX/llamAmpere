@@ -12,6 +12,8 @@
 #include "llama-moe-nvme.h"
 #include "llama-moe-ram-tier.h"
 #include "llama-moe-onegraph.h"
+#include "llama-moe-og-exact.h"
+#include "llama-moe-cache-lru.h"
 #include "ggml-h2d-budget.h"
 #include "../ggml/src/ggml-backend-impl.h" // [EP2] ggml_backend_is_meta, ggml_backend_meta_simple_backend, ggml_backend_meta_mirrored_simple_tensor
 
@@ -31,415 +33,6 @@
 #include <vector>
 
 namespace {
-
-// ClassLRU: one LRU list per frequency class, over the experts of a group of layers
-// slot_map[il][e] is the slot of expert e of layer il, n_slots or later if not cached, the host slot map tensor
-// CRF (combined recency and frequency) = uses of an expert, decayed with a half-life of N tokens, retained across evictions
-// class = floor(log2(CRF)), at most n_class - 1; each slot is in the LRU list of the class, as of its last use
-// victim: an empty slot, or the least recently used slot of each list not in the current plan() with the max age/2^class
-struct moe_cache_lru {
-    static constexpr int   n_class  = 8; // floor(log2(1/(1 - 2^(-1/crf_half_life)))) = 7, class of CRF_max for half-life of 128
-    static constexpr float crf_half_life = 128.0f; // tokens
-
-    int32_t n_expert = 0;
-    int32_t n_slots  = 0;
-    int32_t empty    = 0; // slot of the experts that are not cached
-
-    // [n_layer] data of the slot maps, the experts at slot n_slots or later are not cached
-    // the experts computed on the CPU read zero slots after the cached ones on the device
-    std::vector<int32_t *> slot_map;
-    std::vector<int32_t>   key_of;   // [n_slots] key of the expert in the slot, -1 if empty
-
-    // one LRU list per class, the head is the least recently used end
-    std::vector<int32_t> prev;    // [n_slots] -1 at the ends
-    std::vector<int32_t> next;    // [n_slots]
-    int32_t head[n_class];
-    int32_t tail[n_class];
-    std::vector<int8_t>  list_of; // [n_slots] class list of the slot
-    int32_t n_filled = 0;         // slots that hold an expert
-    int32_t n_dead   = 0;         // fork (ING-S1, LLAMA_MOE_KVTAIL): retired slots (in no list, list_of -1); 0 unless armed
-
-    std::vector<float>   crf;      // [n_layer*n_expert]
-    std::vector<int64_t> last_use; // [n_layer*n_expert] layer clock at the last use, -1 if not used
-    std::vector<int64_t> clock;    // [n_layer] tokens seen by the layer (as added by plan() for each ubatch)
-
-    std::vector<uint32_t> seen; // [n_expert] seen[e] == seen_gen if expert e is selected by the current plan()
-    uint32_t seen_gen = 0;
-    std::vector<int32_t> uniq;  // the distinct selected experts
-    std::vector<int32_t> misses;
-    std::vector<uint64_t> token_zero; // [n_tokens] zero slots used by each token
-
-    // fork (INKMISS, R3 staged admission; LLAMA_MOE_CACHE_ROUND=1, off by default). Once the cache is full, a miss of a
-    // decode ubatch is uploaded into one of n_stage staging slots (after the zero slots) and computed from there, unless
-    // it is admitted: its CRF beats the decayed CRF of its victim by admit_margin, and the window's admission budget is
-    // not spent. A staged expert does not enter the LRU and evicts nothing. admit_budget < 0: no admission control.
-    int32_t n_stage      = 0;
-    int32_t stage_base   = 0;     // first staging slot (n_slots + n_zero)
-    float   admit_margin = 0.0f;  // S2-SWAP-POLICY pair swaps (LLAMA_MOE_CACHE_PAIR): hysteresis between candidate and victim
-    int32_t admit_budget = -1;
-    bool    declined_budget = false; // a miss beat its victim but was staged because the budget was spent
-    std::vector<int32_t> declined;   // their keys (S2-NOWAIT promotes them in the background)
-    // fork (INKMISS, S2-NOWAIT): busy[s] == busy_gen: slot s is being written on the copy stream, it is never a victim
-    std::vector<uint32_t> busy;
-    uint32_t busy_gen = 0;
-
-    void init(int32_t n_layer, int32_t n_expert, int32_t n_slots) {
-        GGML_ASSERT(n_class == (int) std::log2(1.0f/(1.0f - std::exp2(-1.0f/crf_half_life))) + 1);
-        this->n_expert = n_expert;
-        this->n_slots  = n_slots;
-        this->empty    = n_slots;
-        this->n_dead   = 0;
-        slot_map.assign(n_layer, nullptr);
-        key_of.assign(n_slots, -1);
-        prev.resize(n_slots);
-        next.resize(n_slots);
-        for (int32_t s = 0; s < n_slots; ++s) {
-            prev[s] = s - 1;
-            next[s] = s + 1 < n_slots ? s + 1 : -1;
-        }
-        for (int c = 0; c < n_class; ++c) {
-            head[c] = -1;
-            tail[c] = -1;
-        }
-        head[0] = 0;
-        tail[0] = n_slots - 1;
-        list_of.assign(n_slots, 0);
-        crf.assign((size_t) n_layer*n_expert, 0.0f);
-        last_use.assign((size_t) n_layer*n_expert, -1);
-        clock.assign(n_layer, 0);
-        seen.assign(n_expert, 0);
-    }
-
-    // Unconfirmed fills go to the victim end once the free slots have been used.
-    void move(int32_t s, int c, bool cold = false) {
-        const int from = list_of[s];
-        if (from == c && s == (cold ? head[from] : tail[from])) {
-            return;
-        }
-        if (prev[s] >= 0) {
-            next[prev[s]] = next[s];
-        } else {
-            head[from] = next[s];
-        }
-        if (next[s] >= 0) {
-            prev[next[s]] = prev[s];
-        } else {
-            tail[from] = prev[s];
-        }
-
-        if (cold) {
-            prev[s] = -1;
-            next[s] = head[c];
-            if (head[c] >= 0) {
-                prev[head[c]] = s;
-            } else {
-                tail[c] = s;
-            }
-            head[c] = s;
-            list_of[s] = c;
-            return;
-        }
-        prev[s] = tail[c];
-        next[s] = -1;
-        if (tail[c] >= 0) {
-            next[tail[c]] = s;
-        } else {
-            head[c] = s;
-        }
-        tail[c] = s;
-        list_of[s] = c;
-    }
-
-    // key = index of an expert of a layer in crf and last_use
-    int32_t make_key(int32_t il, int32_t e) const { return il*n_expert + e; }
-    int32_t key_layer (int32_t key) const { return key / n_expert; }
-    int32_t key_expert(int32_t key) const { return key % n_expert; }
-
-    // fork: a rejected fill can stay resident without ever receiving a use().
-    int class_of(int32_t key) const {
-        return std::min(n_class - 1, (int) std::log2(std::max(1.0f, crf[key])));
-    }
-
-    // the CRF of a key, decayed by the time since its last use
-    float decayed_crf(int32_t il, int32_t key) const {
-        return crf[key]*std::exp2(-(clock[il] - last_use[key])/crf_half_life);
-    }
-
-    // an unused key gets 1 because crf[key] is 0 prior to first use
-    void use(int32_t il, int32_t key) {
-        crf[key]      = decayed_crf(il, key) + 1.0f;
-        last_use[key] = clock[il];
-    }
-
-    // the experts selected by this plan() must not be evicted, nor the slots this plan() filled already
-    bool is_selected(int32_t il, int32_t key) const {
-        if (key < 0) {
-            return false; // unused slot
-        }
-        if (key_layer(key) != il) {
-            return false; // seen is per expert index, an expert of another layer can have the same index
-        }
-        return seen[key_expert(key)] == seen_gen;
-    }
-
-    bool is_busy(int32_t s) const {
-        return busy_gen != 0 && busy[s] == busy_gen;
-    }
-
-    // the least recently used slot of list c that this plan() does not select, -1 if none
-    int32_t candidate(int c, int32_t il) const {
-        for (int32_t s = head[c]; s >= 0; s = next[s]) {
-            if (!is_selected(il, key_of[s]) && !is_busy(s)) {
-                return s;
-            }
-        }
-        return -1;
-    }
-
-    int32_t victim(int32_t il) const {
-        int32_t res = -1;
-        double res_score = -1.0;
-        for (int c = 0; c < n_class; ++c) {
-            const int32_t s = candidate(c, il);
-            if (s < 0) {
-                continue;
-            }
-            const int32_t key = key_of[s];
-            if (key < 0) {
-                return s; // unused slot
-            }
-            const int64_t age   = clock[key_layer(key)] - last_use[key];
-            const double  score = std::ldexp((double) age, -c); // age/2^class
-            if (score > res_score) {
-                res       = s;
-                res_score = score;
-            }
-        }
-        if (res < 0) {
-            GGML_ABORT("no MoE cache victim");
-        }
-        return res;
-    }
-
-    // fork (R4, NEXTPF): victim() that also skips the slots for which keep(s) is true; -1 if every slot is kept
-    template <typename K>
-    int32_t victim_keep(int32_t il, K && keep) const {
-        int32_t res = -1;
-        double res_score = -1.0;
-        for (int c = 0; c < n_class; ++c) {
-            for (int32_t s = head[c]; s >= 0; s = next[s]) {
-                if (is_selected(il, key_of[s]) || keep(s)) {
-                    continue;
-                }
-                const int32_t key = key_of[s];
-                if (key < 0) {
-                    return s;
-                }
-                const double score = std::ldexp((double) (clock[key_layer(key)] - last_use[key]), -c);
-                if (score > res_score) {
-                    res       = s;
-                    res_score = score;
-                }
-                break; // the least recently used candidate of the list, as candidate()
-            }
-        }
-        return res;
-    }
-
-    struct fill {
-        int32_t expert;
-        int32_t slot;
-    };
-
-    // give a slot to each expert selected by ids (n_tokens tokens) in layer il
-    // n_cpu(n) of the n misses are left to the CPU and read a zero slot on the device, they are not cached
-    // a zero slot is used at most once per token, a miss that does not get one is cached instead
-    // returns false if the ids select more distinct experts than there are slots
-    // few_rows > 0 (fork SURGE-PROMPT, LLAMA_MOE_CACHE_FEWROW_CPU): instead of n_cpu, the misses that this ubatch routes to
-    // at most few_rows tokens are left to the CPU (lowest CRF first if the zero slots run out); the others are uploaded
-    std::vector<int32_t> miss_rows; // [n_expert] tokens routed to each expert, only with few_rows > 0
-    template <typename F>
-    bool plan(int32_t il, const int32_t * ids, size_t n_ids, int64_t n_tokens, int32_t n_used, int32_t n_zero, F && n_cpu,
-            std::vector<fill> & fills, std::vector<fill> & cpu, size_t & n_hit, bool advance = true, int32_t few_rows = 0,
-            std::vector<std::pair<int32_t, int32_t>> * upd = nullptr, const int32_t * deferred = nullptr) {
-        fills.clear();
-        cpu.clear();
-        n_hit = 0;
-
-        if (++seen_gen == 0) {
-            std::fill(seen.begin(), seen.end(), 0);
-            seen_gen = 1;
-        }
-        uniq.clear();
-        for (size_t i = 0; i < n_ids; ++i) {
-            // [B2] Skipped routes (< 0 or sentinel == n_expert) belong to the other bucket and do not touch cache slots.
-            if (ids[i] < 0 || ids[i] >= n_expert) {
-                continue;
-            }
-            if (seen[ids[i]] != seen_gen) {
-                seen[ids[i]] = seen_gen;
-                uniq.push_back(ids[i]);
-            }
-        }
-        if (uniq.size() > (size_t) (n_slots - n_dead)) {
-            return false;
-        }
-
-        int32_t * slots = slot_map[il];
-
-        // Protect the entire union from eviction during the lookup, but only promote confirmed rows.
-        auto confirmed = [&](int32_t e) {
-            if (!deferred) {
-                return true;
-            }
-            for (int64_t i = 0; i < n_tokens; ++i) {
-                const int32_t * row = ids + i*n_used;
-                if (deferred[i] < 0 && std::find(row, row + n_used, e) != row + n_used) {
-                    return true;
-                }
-            }
-            return false;
-        };
-        misses.clear();
-        for (int32_t e : uniq) {
-            const int32_t key = make_key(il, e);
-            if (confirmed(e)) {
-                use(il, key);
-                if (slots[e] < n_slots) {
-                    move(slots[e], class_of(key));
-                }
-            }
-            if (slots[e] < n_slots) {
-                n_hit++;
-            } else {
-                misses.push_back(e);
-            }
-        }
-
-        // the misses with the lowest CRF are left to the CPU, a miss that keeps being used gains CRF and enters the cache
-        // all misses are used at the same clock, so their CRF compare without decay
-        size_t n_c = 0;
-        if (few_rows > 0) {
-            miss_rows.assign(n_expert, 0);
-            for (size_t i = 0; i < n_ids; ++i) {
-                if (ids[i] >= 0 && ids[i] < n_expert) {
-                    miss_rows[ids[i]]++;
-                }
-            }
-            for (int32_t e : misses) {
-                n_c += miss_rows[e] <= few_rows ? 1 : 0;
-            }
-        } else {
-            n_c = std::min(n_cpu(misses.size()), misses.size());
-        }
-        if (n_c > 0) {
-            std::sort(misses.begin(), misses.end(), [&](int32_t a, int32_t b) {
-                if (few_rows > 0) {
-                    const bool few_a = miss_rows[a] <= few_rows;
-                    const bool few_b = miss_rows[b] <= few_rows;
-                    if (few_a != few_b) {
-                        return few_a; // the few-row misses first: only they go to the CPU
-                    }
-                }
-                const float crf_a = crf[make_key(il, a)];
-                const float crf_b = crf[make_key(il, b)];
-                return crf_a != crf_b ? crf_a < crf_b : a < b;
-            });
-            GGML_ASSERT((size_t) n_tokens*n_used == n_ids);
-            token_zero.assign(n_tokens, 0);
-            size_t n_keep = n_c;
-            for (size_t i = 0; i < n_keep; ) {
-                const int32_t e = misses[i];
-                uint64_t used = 0;
-                for (int64_t it = 0; it < n_tokens; ++it) {
-                    for (int32_t k = 0; k < n_used; ++k) {
-                        if (ids[it*n_used + k] == e) {
-                            used |= token_zero[it];
-                        }
-                    }
-                }
-                int32_t z = 0;
-                while (z < 64 && (used >> z & 1)) {
-                    z++;
-                }
-                if (z >= n_zero) {
-                    std::swap(misses[i], misses[--n_keep]);
-                    continue;
-                }
-                for (int64_t it = 0; it < n_tokens; ++it) {
-                    for (int32_t k = 0; k < n_used; ++k) {
-                        if (ids[it*n_used + k] == e) {
-                            token_zero[it] |= 1ull << z;
-                        }
-                    }
-                }
-                slots[e] = n_slots + z;
-                cpu.push_back({ e, n_slots + z });
-                if (upd) {
-                    upd->emplace_back(make_key(il, e), n_slots + z);
-                }
-                i++;
-            }
-            misses.erase(misses.begin(), misses.begin() + n_keep);
-        }
-
-        // fill the misses in expert order: victim() takes unused slots, and slots filled by one plan(), in list order,
-        // so consecutive experts often get consecutive slots and one upload
-        std::sort(misses.begin(), misses.end());
-        int32_t n_staged = 0;
-        for (int32_t e : misses) {
-            const int32_t s = victim(il);
-            if (admit_budget >= 0 && n_filled == n_slots - n_dead) {
-                // fork (INKMISS, R3): admit, or stage while staging slots last
-                const int32_t key = make_key(il, e);
-                const int32_t old = key_of[s];
-                const bool better = old < 0 || crf[key] > decayed_crf(key_layer(old), old) + admit_margin;
-                const bool admit  = better && admit_budget > 0;
-                if (!admit && n_staged < n_stage) {
-                    if (better) {
-                        declined_budget = true;
-                        declined.push_back(key);
-                    }
-                    slots[e] = stage_base + n_staged;
-                    fills.push_back({ e, stage_base + n_staged });
-                    if (upd) {
-                        upd->emplace_back(make_key(il, e), stage_base + n_staged);
-                    }
-                    n_staged++;
-                    continue;
-                }
-                if (admit) {
-                    admit_budget--;
-                }
-            }
-            if (key_of[s] >= 0) {
-                const int32_t old_k = key_of[s];
-                slot_map[key_layer(old_k)][key_expert(old_k)] = empty;
-                if (upd) {
-                    upd->emplace_back(old_k, empty);
-                }
-            } else {
-                n_filled++;
-            }
-            const int32_t key = make_key(il, e);
-            key_of[s] = key;
-            slots[e]  = s;
-            if (confirmed(e)) {
-                move(s, class_of(key));
-            } else {
-                move(s, 0, n_filled == n_slots - n_dead);
-            }
-            fills.push_back({ e, s });
-            if (upd) {
-                upd->emplace_back(key, s);
-            }
-        }
-        if (advance) {
-            clock[il] += deferred ? std::count(deferred, deferred + n_tokens, -1) : n_tokens; // fork (INKOFFLOAD): a looped layer's later visits do not age the clock again
-        }
-        return true;
-    }
-};
 
 // gate, up, down or gate_up, down (for B2 static 2-bucket split layers, hot_bucket vs cold_bucket
 // are resolved independently so models with both buckets on host — e.g. 552B 80/20 EP2 — cache both).
@@ -579,6 +172,14 @@ struct llama_moe_cache::impl {
         std::vector<moe_cache_lru::fill> og_fills, og_cpu;
         void * og_ram_stage       = nullptr; // pinned ONEGRAPH staging buffer (only when tiny ram_tier has <64 slots/pool)
         size_t og_ram_stage_bytes = 0;
+        struct ram_stage_tag {
+            const void * ptr    = nullptr;
+            int32_t      layer  = -1;
+            int32_t      proj   = -1;
+            int32_t      expert = -1;
+            size_t       bytes  = 0;
+        };
+        std::vector<ram_stage_tag> og_ram_stage_tags;
     };
 
     // layers of the same device with the same expert tensor layout share the banks and the LRU of a group
@@ -593,6 +194,7 @@ struct llama_moe_cache::impl {
         int32_t n_slots = 0;
         int32_t nw_busy = 0;
         moe_cache_lru lru;
+        moe_cache_lru::policy_snapshot verify_pre_snap; // Blocker #7: pre-round policy snapshot for accepted-only verify reconciliation
         // [EP2] per-card disjoint LRUs (GPU 0: even experts, GPU 1: odd experts) & static uncached pass map
         moe_cache_lru ep2_lru[2];
         std::vector<std::vector<int32_t>> ep2_slot_maps[2];
@@ -638,6 +240,7 @@ struct llama_moe_cache::impl {
 
     int32_t n_expert_used;
     size_t  n_model_layers = 0;
+    size_t  n_target_layers = 0;
 
     stats stats_small; // up to 8 tokens per ubatch
     stats stats_large;
@@ -1010,6 +613,39 @@ struct llama_moe_cache::impl {
     int32_t og_pf_k = 0;
     int32_t og_pf_budget = 0;
     int32_t n_pf = 0; // ping-pong async prefetch slots appended to each bank when ONEGRAPH prefetch is active
+    int32_t n_vstage = 0; // fork (NANO-EXACT-PF B5/S1): temporary verify staging slots (0 unless LLAMA_NANO_EXACT_PF_VERIFY=1)
+    llama_moe_verify_tx_tracker verify_tx;
+    struct verify_tx_layer {
+        uint64_t             tx_gen        = 0;
+        int32_t              il            = -1;
+        int32_t              ig            = -1;
+        int32_t              ci            = -1;
+        bool                 advance       = true;
+        bool                 is_replay     = false;
+        int32_t              n_rows        = 0;
+        int32_t              n_skip_prefix = 0; // Blocker #6: leading already-accounted replay prefix rows
+        int32_t              n_guaranteed  = 1;
+        int32_t              n_used        = 0;
+        int32_t              ids[GGML_MOE_OG_MAX_IDS] = {};
+        std::vector<int32_t> ids_vec;           // non-empty for wide copy-mode replay batches (> 64 IDs)
+    };
+    struct detached_verify_tx {
+        int32_t                      seq_id = -1;
+        uint64_t                     token  = 0;
+        std::vector<verify_tx_layer> layers;
+    };
+    std::vector<verify_tx_layer>                 pending_verify_tx; // protected by og->mu
+    std::unordered_map<uint64_t, detached_verify_tx> detached_verify_txs; // Blocker #5: detached before intervening graph (0 inferred credit)
+    std::atomic<bool>                            has_pending_verify_tx{false};
+    std::atomic<bool>                            has_detached_verify_tx{false};
+    std::atomic<bool>                            submitted_verify_active{false};
+    int32_t                                      submitted_verify_seq_id      = -1;
+    uint64_t                                     submitted_verify_gen         = 0;
+    int32_t                                      submitted_verify_skip_prefix = 0;
+    int32_t                                      submitted_verify_rows        = 0;
+    int32_t                                      submitted_verify_guaranteed  = 0;
+    bool                                         submitted_verify_is_replay   = false;
+    std::atomic<uint32_t>        verify_unsup_logged{0};
     bool    og_pf_paused = false;
     std::mutex stats_mu; // protects stats_small / stats_large across per-device ONEGRAPH workers
     // Multi-GPU ONEGRAPH shared portable host-expert pins (declared before og_devs so pins outlive every worker)
@@ -1058,6 +694,7 @@ struct llama_moe_cache::impl {
          const std::vector<std::pair<ggml_backend_dev_t, size_t>> & dev_budgets) :
             n_expert_used(model.hparams.n_expert_used_max()),
             n_model_layers(model.layers.size()),
+            n_target_layers(model.hparams.n_layer()),
             layers(model.has_moe_bucket_splits ? model.layers.size() * 2 : model.layers.size()),
             cpu_share(std::clamp(cpu_share, 0.0f, 1.0f)) {
         auto cache_layer_experts = [&](size_t cil) {
@@ -1268,9 +905,11 @@ struct llama_moe_cache::impl {
         if (og_early || og_verify) {
             og_id_limit = GGML_MOE_OG_RECORD_IDS;
         }
+        const bool exact_placement = llama_moe_og_exact_placement_ok(devices.size(), model.split_mode() == LLAMA_SPLIT_MODE_TENSOR, model.has_moe_bucket_splits, layers.size());
         if (!og_early && moe_prefetch != 0 && !no_alloc && !tsplit && devices.size() == 1 && !kvtail_ok &&
                 n_zero == 0 && !round_on && !stage_on && fewrow_r == 0 && !trace_requested &&
                 ram_tier == nullptr &&
+                !(model.arch == LLM_ARCH_NEMOCHONK && llama_moe_og_exact_enabled() && exact_placement) &&
                 layers.size() <= GGML_MOE_OG_PF_MAX_LAYERS &&
                 llama_moe_og::mode((model.arch == LLM_ARCH_QWEN4EXP && !kvtail_ok) || (model.arch == LLM_ARCH_NEMOCHONK && model.nano_og_auto)) == 1) {
             const char * kv = getenv("LLAMA_MOE_PREFETCH_K");
@@ -1278,6 +917,13 @@ struct llama_moe_cache::impl {
             og_pf_k = (kv && kv[0]) ? std::clamp(atoi(kv), 1, GGML_MOE_OG_PF_MAX_K) : 8;
             og_pf_budget = (bv && bv[0]) ? std::clamp(atoi(bv), 1, og_pf_k) : std::min<int32_t>(2, og_pf_k);
             n_pf = GGML_MOE_OG_PF_SETS * og_pf_budget;
+        }
+        if (og_pf_k == 0 && !no_alloc && !tsplit && devices.size() == 1 && !kvtail_ok &&
+                n_zero == 0 && !round_on && !stage_on && fewrow_r == 0 && !trace_requested &&
+                model.arch == LLM_ARCH_NEMOCHONK && llama_moe_og_exact_verify_enabled() && exact_placement &&
+                llama_moe_og::mode(model.nano_og_auto) == 1) {
+            n_vstage = llama_moe_og_exact_vstage_slots();
+            n_pf = n_vstage; // share bank tail-slot allocation (legacy ONEGRAPH-PF is off when exact-PF is on)
         }
         auto alloc_size = [&](const group & g, int32_t n_slots) {
             const size_t alignment = ggml_backend_buft_get_alignment(devices[g.id].buft);
@@ -1398,10 +1044,10 @@ struct llama_moe_cache::impl {
                 }
             }
             if (g.n_slots < n_expert_used && n_pf > 0 && ux.slots <= 0) {
-                // the optional prefetch tail slots took the bytes the experts of one token need: drop the prefetch, size again
-                LLAMA_LOG_WARN("%s: [ONEGRAPH-PF] off: reserving %d prefetch slots per group left %d demand slots (< %d experts per token)\n",
-                        __func__, n_pf, g.n_slots, n_expert_used);
-                n_pf = 0; og_pf_k = 0; og_pf_budget = 0;
+                // the optional prefetch/verify tail slots took the bytes the experts of one token need: drop them, size again
+                LLAMA_LOG_WARN("%s: %s off: reserving %d tail slots per group left %d demand slots (< %d experts per token)\n",
+                        __func__, n_vstage > 0 ? "[NANO-EXACT-PF-VERIFY]" : "[ONEGRAPH-PF]", n_pf, g.n_slots, n_expert_used);
+                n_pf = 0; og_pf_k = 0; og_pf_budget = 0; n_vstage = 0;
                 g.n_slots = 0;
                 while (g.n_slots < max_slots && alloc_size(g, g.n_slots + 1) <= grow_lim) {
                     g.n_slots++;
@@ -1693,18 +1339,26 @@ struct llama_moe_cache::impl {
         const bool explicit_og = llama_moe_og::is_explicit();
         // NANOOG: per model; the loader chose the anonymous load for this Nano, so a decline below is logged (explicit_og logs)
         const bool nano_auto = model.arch == LLM_ARCH_NEMOCHONK && model.nano_og_auto;
+        const bool want_exact_pf = model.arch == LLM_ARCH_NEMOCHONK && llama_moe_og_exact_enabled() &&
+                llama_moe_og_exact_placement_ok(devices.size(), model.split_mode() == LLAMA_SPLIT_MODE_TENSOR, model.has_moe_bucket_splits, layers.size());
         const int want_og = llama_moe_og::mode((model.arch == LLM_ARCH_QWEN4EXP && !kvtail_ok) || nano_auto);
         if (want_og == 0) {
+            if (want_exact_pf && !no_alloc) {
+                LLAMA_LOG_WARN("%s: [NANO-EXACT-PF] off: requires LLAMA_MOE_ONEGRAPH=1\n", __func__);
+            }
             return;
         }
+        if (want_exact_pf && want_og != 1 && !no_alloc) {
+            LLAMA_LOG_WARN("%s: [NANO-EXACT-PF] off: requires LLAMA_MOE_ONEGRAPH=1 (got mode %d)\n", __func__, want_og);
+        }
         if (tsplit) {
-            if ((explicit_og || nano_auto) && !no_alloc) {
+            if ((explicit_og || nano_auto || want_exact_pf) && !no_alloc) {
                 LLAMA_LOG_INFO("%s: [INKTSPLIT] ONEGRAPH is off under tensor split: lookups go through the host slot table\n", __func__);
             }
             return;
         }
         if (no_alloc || kvtail_ok || n_zero > 0 || round_on || stage_on || fewrow_r > 0 || trace != nullptr) {
-            if ((explicit_og || nano_auto) && !no_alloc) {
+            if ((explicit_og || nano_auto || want_exact_pf) && !no_alloc) {
                 LLAMA_LOG_WARN("%s: [ONEGRAPH] off: needs no CPU share, KVTAIL, round/staged admission, few-row tier or trace\n", __func__);
             }
             return;
@@ -1796,7 +1450,7 @@ struct llama_moe_cache::impl {
                     continue;
                 }
                 for (const ggml_tensor * w : l.experts) {
-                    const size_t span = w->ne[2] > 0 ? (size_t) (w->ne[2] - 1) * (size_t) w->nb[2] + (size_t) w->nb[1] * (size_t) w->ne[1] : 0;
+                    const size_t span = llama_moe_og_tensor_span(w);
                     if (span > 0 && seen.insert(w->data).second) {
                         if (ram_tier == nullptr || !ram_tier->contains(w->data, span)) {
                             pins.push_back({ w->buffer, w->data, span });
@@ -1848,11 +1502,12 @@ struct llama_moe_cache::impl {
         if (active_ids.size() == 1) {
             const int32_t id = active_ids[0];
             auto merged = collect_merged_pins(-1);
+            const bool exact_pf_arg = want_exact_pf && want_og == 1;
             og_devs[id].reset(llama_moe_og::create(devices[id].backend, devices[id].buft, og_n_expert, (int32_t) layers.size(), merged,
                 [this, id](const ggml_moe_og_rec & rec, std::vector<ggml_moe_og_copy> & copies,
                            std::vector<std::pair<int32_t, int32_t>> & upd) { return og_serve(id, rec, copies, upd); },
                 [this, id](int32_t * table) { og_snapshot(id, table); },
-                want_og, og_pf_k, og_pf_budget, /*pre_pinned=*/false));
+                want_og, exact_pf_arg ? 0 : og_pf_k, exact_pf_arg ? 0 : og_pf_budget, /*pre_pinned=*/false, exact_pf_arg));
             if (og_early && og_devs[id] && want_og == 1) {
                 LLAMA_LOG_INFO("%s: [ONEGRAPH] exact early demand enabled (up to %d routes per bank)\n", __func__, og_id_limit);
             }
@@ -1860,9 +1515,29 @@ struct llama_moe_cache::impl {
                 og_pf_refresh(true);
                 LLAMA_LOG_WARN("%s: [ONEGRAPH-PF] async layer-ahead expert prefetch on: k=%d budget=%d sets=%d (%d bank tail slots/group)\n",
                         __func__, og_pf_k, og_pf_budget, GGML_MOE_OG_PF_SETS, n_pf);
+            } else if (og_devs[id] && og_devs[id]->exact_pf_active() && n_vstage > 0 && og_pf_k == 0 && n_pf >= n_vstage) {
+                og_devs[id]->set_verify_serve(n_vstage,
+                    [this, id](const ggml_moe_og_rec & rec, int32_t n_guaranteed,
+                               int32_t n_skip_prefix, bool is_replay,
+                               std::vector<ggml_moe_og_copy> & copies,
+                               std::vector<std::pair<int32_t, int32_t>> & upd,
+                               int32_t * out_slots, int32_t & has_out_slots,
+                               llama_moe_og_verify_stats * vstats) {
+                        return og_serve_verify(id, rec, n_guaranteed, n_skip_prefix, is_replay,
+                                copies, upd, out_slots, has_out_slots, vstats);
+                    });
+                LLAMA_LOG_WARN("%s: [NANO-EXACT-PF-VERIFY] on: verify-aware MTP admission active (%d temporary staging slots/group, kill switch LLAMA_NANO_EXACT_PF_VERIFY=0)\n",
+                        __func__, n_vstage);
             } else if (!og_devs[id]) {
                 og_ram_stage_clear();
             }
+            if (og_devs[id] && ram_tier != nullptr) {
+                og_devs[id]->set_ram_src_resolver(
+                    [this, id](int32_t il, int32_t ip, int32_t expert, size_t bytes) -> const void * {
+                        return og_resolve_ram_src(id, il, ip, expert, bytes);
+                    });
+            }
+            og_refresh_layer_geoms(/*lock_mu=*/true);
             return;
         }
 
@@ -1911,6 +1586,12 @@ struct llama_moe_cache::impl {
                 all_ok = false;
                 break;
             }
+            if (ram_tier != nullptr) {
+                og_devs[id]->set_ram_src_resolver(
+                    [this, id](int32_t il, int32_t ip, int32_t expert, size_t bytes) -> const void * {
+                        return og_resolve_ram_src(id, il, ip, expert, bytes);
+                    });
+            }
         }
         if (!all_ok) {
             LLAMA_LOG_WARN("%s: [ONEGRAPH] multi-GPU init failed on a device: falling back to host slot tables\n", __func__);
@@ -1919,8 +1600,101 @@ struct llama_moe_cache::impl {
             og_ram_stage_clear();
             return;
         }
+        og_refresh_layer_geoms(/*lock_mu=*/true);
         LLAMA_LOG_WARN("%s: [ONEGRAPH] multi-GPU on: per-device GPU-anchored lookups active on %zu devices (LLAMA_MOE_ONEGRAPH_MULTI=0 disables)\n",
                 __func__, active_ids.size());
+    }
+
+    const void * og_resolve_ram_src(int32_t dev_id, int32_t il, int32_t ip, int32_t expert, size_t bytes) const {
+        if (ram_tier == nullptr || dev_id < 0 || dev_id >= (int32_t) devices.size() ||
+                il < 0 || il >= (int32_t) layers.size() || layers[il].ig < 0) {
+            return nullptr;
+        }
+        const layer & l = layers[il];
+        if (ip < 0 || (size_t) ip >= l.experts.size()) {
+            return nullptr;
+        }
+        const ggml_tensor * w = l.experts[ip];
+        if (!w || !w->data || expert < 0 || expert >= w->ne[2]) {
+            return nullptr;
+        }
+        const uint8_t * host_p = (const uint8_t *) w->data + (size_t) expert * w->nb[2];
+        if (const void * res = ram_tier->lookup_resident(host_p, bytes)) {
+            return res;
+        }
+        const device & dev = devices[dev_id];
+        for (const auto & tag : dev.og_ram_stage_tags) {
+            if (tag.layer == il && tag.proj == ip && tag.expert == expert && tag.bytes == bytes) {
+                return tag.ptr;
+            }
+        }
+        if (!ram_tier->contains(host_p, bytes)) {
+            return host_p;
+        }
+        return nullptr;
+    }
+
+    void og_refresh_layer_geoms(bool lock_mu) {
+        for (size_t id = 0; id < og_devs.size(); ++id) {
+            llama_moe_og * dev_og = og_devs[id].get();
+            if (!dev_og || dev_og->active_mode() != 1) {
+                continue;
+            }
+            std::vector<llama_moe_og_layer_geom> geoms(layers.size());
+            for (size_t il = 0; il < layers.size(); ++il) {
+                const layer & l = layers[il];
+                if (l.ig < 0 || is_suspended) {
+                    continue;
+                }
+                const group & g = groups[l.ig];
+                if (g.id != (int32_t) id || g.n_slots <= 0 || g.banks.size() != l.experts.size() ||
+                        l.experts.empty() || l.experts.size() > (size_t) LLAMA_MOE_OG_EXACT_MAX_BANKS) {
+                    continue;
+                }
+                llama_moe_og_layer_geom lg;
+                for (int32_t gl : g.layers) {
+                    if (gl >= 0 && gl < (int32_t) canon.size() && canon[gl] == gl) {
+                        lg.group_rows.push_back(gl);
+                        if (gl < GGML_MOE_OG_PF_MAX_LAYERS) {
+                            lg.group_row_mask[gl >> 6] |= (1ULL << (gl & 63));
+                        }
+                    }
+                }
+                bool ok = true;
+                bool have_down = false;
+                int32_t next_non_down = 1;
+                for (size_t ip = 0; ip < l.experts.size(); ++ip) {
+                    const ggml_tensor * w = l.experts[ip];
+                    const ggml_tensor * b = g.banks[ip];
+                    if (!w || !b || !b->data || b->nb[2] == 0 || b->ne[2] < g.n_slots) {
+                        ok = false;
+                        break;
+                    }
+                    llama_moe_og_proj_geom & pr = lg.proj[lg.n_proj++];
+                    pr.bank_base   = (uint64_t) (uintptr_t) b->data;
+                    pr.bank_stride = (uint64_t) b->nb[2];
+                    pr.max_slots   = (int32_t) b->ne[2];
+                    const bool is_dn = (strstr(w->name, "down_exps") != nullptr) || (ip + 1 == l.experts.size() && !have_down);
+                    pr.is_down = is_dn;
+                    if (is_dn && !have_down) {
+                        pr.bank_slot_idx = 0;
+                        have_down = true;
+                    } else if (next_non_down < LLAMA_MOE_OG_EXACT_MAX_BANKS) {
+                        pr.bank_slot_idx = next_non_down++;
+                    }
+                    pr.ram_tier = (ram_tier != nullptr);
+                    if (!pr.ram_tier && w->data != nullptr && w->nb[2] > 0) {
+                        pr.host_base   = (uint64_t) (uintptr_t) w->data;
+                        pr.host_stride = (uint64_t) w->nb[2];
+                        pr.host_bytes  = (uint64_t) llama_moe_og_tensor_span(w);
+                    }
+                }
+                if (ok && lg.n_proj > 0) {
+                    geoms[il] = lg;
+                }
+            }
+            dev_og->set_layer_geoms(std::move(geoms), lock_mu);
+        }
     }
 
     void og_pf_refresh(bool enable) {
@@ -2014,6 +1788,13 @@ struct llama_moe_cache::impl {
         auto no_cpu = [](size_t) { return (size_t) 0; };
         const int64_t plan_tok = dev.og_ids.size() == (size_t) rec.n_ids ? (rec.n_ids / rec.n_used) : 1;
         const int32_t plan_used = dev.og_ids.size() == (size_t) rec.n_ids ? rec.n_used : (int32_t) dev.og_ids.size();
+        // Fallback routes come from graph outputs. Undo ordinary execution residency before crediting accepted rows.
+        const bool replay_capture = submitted_verify_active.load(std::memory_order_relaxed) &&
+                submitted_verify_gen == 0 && dev.og_ids.size() == (size_t) rec.n_ids &&
+                rec.n_ids > 0 && rec.n_ids <= GGML_MOE_OG_MAX_IDS && (rec.n_ids % rec.n_used) == 0;
+        if (replay_capture && !g.verify_pre_snap.valid) {
+            g.lru.save_policy_snapshot(g.verify_pre_snap);
+        }
         if (!g.lru.plan(ci, dev.og_ids.data(), dev.og_ids.size(), plan_tok, plan_used, n_zero, no_cpu, dev.og_fills, dev.og_cpu, n_hit, ci == il, 0, &upd, verify ? verify_rows.data() : nullptr)) {
             GGML_ABORT("the MoE cache is too small for the experts selected in layer %d", il);
         }
@@ -2026,6 +1807,7 @@ struct llama_moe_cache::impl {
             }
         }
         size_t bytes = 0;
+        dev.og_ram_stage_tags.clear();
         if (ram_tier != nullptr && !dev.og_fills.empty()) {
             // GPU is spinning waiting on rec.need == 1, so every prior og_serve copy has 100% completed.
             ram_tier->epoch();
@@ -2053,6 +1835,7 @@ struct llama_moe_cache::impl {
                                 uint8_t * dst_s = (uint8_t *) dev.og_ram_stage + stage_off;
                                 if (ram_tier->read(host_p, expert_size, dst_s)) {
                                     src = dst_s;
+                                    dev.og_ram_stage_tags.push_back({ dst_s, il, (int32_t) ip, f.expert, expert_size });
                                     stage_off += (expert_size + 63u) & ~(size_t) 63u;
                                 }
                             }
@@ -2090,9 +1873,157 @@ struct llama_moe_cache::impl {
             st.hits   += n_hit;
             st.misses += dev.og_fills.size();
             st.bytes  += bytes;
+            const llama_moe_og * dev_og = og_for_dev(dev_id);
+            const bool exact_exec = dev_og != nullptr && dev_og->exact_pf_active() && dev_og->in_exact_serve();
+            if (!replay_capture && heat.on() && llama_moe_og_should_observe_heat(exact_exec, plan_tok)) {
+                heat.observe(ci, dev.og_ids.data(), dev.og_ids.size());
+                heat.add_rows(ci, plan_tok);
+            }
         }
         ggml_h2d_budget_demand(bytes); // HOSTKV08-INK: no-op unless GGML_H2D_BUDGET_MIB is set
         return dev.og_fills.empty() ? 0 : 1;
+    }
+
+    // fork (NANO-EXACT-PF Section 9): verify-aware MTP multi-row serve callback (2..6 rows on Nano).
+    // Preserves raw rec.ids[0..rec.n_ids-1] row structure, stages single-row speculative-only misses in
+    // [g.n_slots, g.n_slots + n_vstage) without mutating slot_map, and emits resolved out_slots[].
+    int og_serve_verify(int32_t dev_id, const ggml_moe_og_rec & rec, int32_t n_guaranteed,
+                        int32_t n_skip_prefix, bool is_replay,
+                        std::vector<ggml_moe_og_copy> & copies,
+                        std::vector<std::pair<int32_t, int32_t>> & upd,
+                        int32_t * out_slots, int32_t & has_out_slots,
+                        llama_moe_og_verify_stats * vstats) {
+        has_out_slots = 0;
+        const int32_t il = rec.layer;
+        if (is_suspended || il < 0 || il >= (int32_t) layers.size() || layers[il].ig < 0 || rec.n_used <= 0 ||
+                rec.n_ids <= 0 || rec.n_ids > GGML_MOE_OG_MAX_IDS || rec.n_ids % rec.n_used != 0) {
+            return 0;
+        }
+        const int32_t ci = canon[il];
+        layer & l = layers[il];
+        group & g = groups[l.ig];
+        if (g.n_slots == 0 || g.id != dev_id) {
+            return 0;
+        }
+        device & dev = devices[dev_id];
+        size_t n_hit = 0;
+        const int32_t n_rows = rec.n_ids / rec.n_used;
+        const int32_t n_skip = std::clamp(n_skip_prefix, 0, n_rows);
+        const int32_t n_guar = n_guaranteed > 0 ? std::min(n_guaranteed, n_rows - n_skip) : 1;
+        // Blocker #7: snapshot permanent policy state once per group before the first verify/replay layer of the round.
+        const bool had_snap = g.verify_pre_snap.valid;
+        if (!had_snap) {
+            g.lru.save_policy_snapshot(g.verify_pre_snap);
+        }
+        if (!g.lru.plan_verify(ci, rec.ids, rec.n_ids, rec.n_used, n_guar, n_vstage, dev.og_fills, out_slots, n_hit,
+                &upd, vstats, n_skip, is_replay)) {
+            if (!had_snap) {
+                g.verify_pre_snap.valid = false;
+            }
+            return 0; // B2/B5: caller rejects unsatisfied miss (sticky ring->error) instead of silent cache pollution
+        }
+        if (is_replay && vstats) {
+            ++vstats->replay_lookups;
+        }
+        // B5 + Blocker #6: record per-row selections stamped with the submitted round generation & skip prefix.
+        verify_tx_layer tx;
+        tx.tx_gen        = submitted_verify_gen;
+        tx.il            = il;
+        tx.ig            = l.ig;
+        tx.ci            = ci;
+        tx.advance       = (ci == il);
+        tx.is_replay     = is_replay;
+        tx.n_rows        = n_rows;
+        tx.n_skip_prefix = n_skip;
+        tx.n_guaranteed  = n_guar;
+        tx.n_used        = rec.n_used;
+        memcpy(tx.ids, rec.ids, (size_t) rec.n_ids * sizeof(int32_t));
+        pending_verify_tx.push_back(std::move(tx));
+        has_pending_verify_tx.store(true, std::memory_order_release);
+        if (g.lru.n_expert != og_n_expert) {
+            for (auto & u : upd) {
+                const int32_t u_il = g.lru.key_layer(u.first);
+                const int32_t u_e  = g.lru.key_expert(u.first);
+                u.first = u_il * og_n_expert + u_e;
+            }
+        }
+        size_t bytes = 0;
+        dev.og_ram_stage_tags.clear();
+        if (ram_tier != nullptr && !dev.og_fills.empty()) {
+            ram_tier->epoch();
+            std::vector<std::pair<const void *, size_t>> want;
+            want.reserve(l.experts.size() * dev.og_fills.size());
+            for (size_t ip = 0; ip < l.experts.size(); ++ip) {
+                const ggml_tensor * w = l.experts[ip];
+                const size_t expert_size = g.banks[ip]->nb[2];
+                for (const auto & f : dev.og_fills) {
+                    want.emplace_back((const uint8_t *) w->data + (size_t) f.expert * w->nb[2], expert_size);
+                }
+            }
+            ram_tier->ensure_many(want);
+            size_t stage_off = 0;
+            for (size_t ip = 0; ip < l.experts.size(); ++ip) {
+                const ggml_tensor * w    = l.experts[ip];
+                ggml_tensor       * bank = g.banks[ip];
+                const size_t expert_size = bank->nb[2];
+                for (const auto & f : dev.og_fills) {
+                    const uint8_t * host_p = (const uint8_t *) w->data + (size_t) f.expert * w->nb[2];
+                    const void * src = ram_tier->lookup_resident(host_p, expert_size);
+                    if (src == nullptr) {
+                        if (ram_tier->contains(host_p, expert_size)) {
+                            if (dev.og_ram_stage != nullptr && stage_off + expert_size <= dev.og_ram_stage_bytes) {
+                                uint8_t * dst_s = (uint8_t *) dev.og_ram_stage + stage_off;
+                                if (ram_tier->read(host_p, expert_size, dst_s)) {
+                                    src = dst_s;
+                                    dev.og_ram_stage_tags.push_back({ dst_s, il, (int32_t) ip, f.expert, expert_size });
+                                    stage_off += (expert_size + 63u) & ~(size_t) 63u;
+                                }
+                            }
+                        } else {
+                            src = host_p;
+                        }
+                    }
+                    copies.push_back({ (uint64_t) (uintptr_t) src,
+                                       (uint64_t) (uintptr_t) ((uint8_t *) bank->data + (size_t) f.slot * expert_size),
+                                       (uint64_t) expert_size });
+                    bytes += expert_size;
+                }
+            }
+        } else {
+            for (size_t ip = 0; ip < l.experts.size(); ++ip) {
+                const ggml_tensor * w    = l.experts[ip];
+                ggml_tensor       * bank = g.banks[ip];
+                const size_t expert_size = bank->nb[2];
+                for (size_t i = 0; i < dev.og_fills.size();) {
+                    size_t n = 1;
+                    while (w->nb[2] == expert_size && i + n < dev.og_fills.size() &&
+                            dev.og_fills[i + n].expert == dev.og_fills[i].expert + (int32_t) n &&
+                            dev.og_fills[i + n].slot == dev.og_fills[i].slot + (int32_t) n) {
+                        n++;
+                    }
+                    copies.push_back({ (uint64_t) (uintptr_t) ((const uint8_t *) w->data + dev.og_fills[i].expert * w->nb[2]),
+                                       (uint64_t) (uintptr_t) ((uint8_t *) bank->data + dev.og_fills[i].slot * expert_size),
+                                       (uint64_t) (n * expert_size) });
+                    bytes += n * expert_size;
+                    i += n;
+                }
+            }
+        }
+        if (vstats != nullptr) {
+            vstats->copied_bytes += (uint64_t) bytes;
+        }
+        {
+            std::lock_guard<std::mutex> slk(stats_mu);
+            stats_small.hits   += n_hit;
+            stats_small.misses += dev.og_fills.size();
+            stats_small.bytes  += bytes;
+        }
+        ggml_h2d_budget_demand(bytes);
+        if (!dev.og_fills.empty()) {
+            has_out_slots = 1;
+            return 1;
+        }
+        return 0;
     }
 
     // fork (ONEGRAPH): the slot maps of the canonical layers owned by dev_id (looped visits read their canonical row)
@@ -2137,6 +2068,843 @@ struct llama_moe_cache::impl {
             return nullptr;
         }
         return g.n_slots > 0 ? dev_og->prefetch(ctx, pred_ids, canon[tgt_il], tgt_il, g.n_slots) : nullptr;
+    }
+
+    bool og_exact_active(int32_t il) const {
+        if (is_suspended || !ggml_moe_og_exact_layer_fits(layers.size(), il) || il >= (int32_t) layers.size() || layers[il].ig < 0) {
+            return false;
+        }
+        const group & g = groups[layers[il].ig];
+        llama_moe_og * dev_og = og_for_dev(g.id);
+        return g.n_slots > 0 && dev_og != nullptr && dev_og->exact_pf_active();
+    }
+
+    bool og_exact_layer_banks(int32_t il, ggml_tensor * & down_bank, ggml_tensor * & up_bank, ggml_tensor * & gate_bank) const {
+        down_bank = nullptr;
+        up_bank   = nullptr;
+        gate_bank = nullptr;
+        if (il < 0 || il >= (int32_t) layers.size() || layers[il].ig < 0) {
+            return false;
+        }
+        const layer & l = layers[il];
+        const group & g = groups[l.ig];
+        if (g.banks.size() != l.experts.size() || g.banks.empty() || g.banks.size() > (size_t) LLAMA_MOE_OG_EXACT_MAX_BANKS) {
+            return false;
+        }
+        for (size_t ip = 0; ip < l.experts.size(); ++ip) {
+            ggml_tensor * w = l.experts[ip];
+            ggml_tensor * b = g.banks[ip];
+            if (!w || !b) {
+                return false;
+            }
+            const bool is_dn = (strstr(w->name, "down_exps") != nullptr) || (ip + 1 == l.experts.size() && down_bank == nullptr);
+            if (is_dn && down_bank == nullptr) {
+                down_bank = b;
+            } else if (up_bank == nullptr) {
+                up_bank = b;
+            } else if (gate_bank == nullptr) {
+                gate_bank = b;
+            } else {
+                return false;
+            }
+        }
+        return down_bank != nullptr;
+    }
+
+    bool og_exact_supports_layer(int32_t il, const ggml_tensor * up, const ggml_tensor * down, int64_t n_used) const {
+        if (!og_exact_active(il) || up == nullptr || down == nullptr || n_used < 1 || n_used > GGML_MOE_OG_MAX_IDS ||
+                n_expert_used > GGML_MOE_OG_MAX_IDS) {
+            return false;
+        }
+        ggml_tensor * down_b = nullptr, * up_b = nullptr, * gate_b = nullptr;
+        if (!og_exact_layer_banks(il, down_b, up_b, gate_b)) {
+            return false;
+        }
+        if (llama_moe_og_exact_proj_enabled() && up_b == nullptr && gate_b == nullptr) {
+            return false;
+        }
+        if (get_cpu_map(il, 1) != nullptr || get_slot_map(il, 1, n_used, false) == nullptr) {
+            return false;
+        }
+        ggml_backend_t be = backend(il);
+        if (be == nullptr) {
+            return false;
+        }
+        ggml_tensor * up_c   = get_experts(up);
+        ggml_tensor * down_c = get_experts(down);
+        if (up_c == nullptr || down_c == nullptr) {
+            return false;
+        }
+        const ggml_init_params params = { 8 * ggml_tensor_overhead(), nullptr, true };
+        ggml_context_ptr probe_ctx(ggml_init(params));
+        if (!probe_ctx) {
+            return false;
+        }
+        ggml_tensor * probe_ids = ggml_new_tensor_2d(probe_ctx.get(), GGML_TYPE_I32, n_used, 1);
+        ggml_tensor * b_up      = ggml_new_tensor_3d(probe_ctx.get(), GGML_TYPE_F32, up_c->ne[0],   1,      1);
+        ggml_tensor * b_down    = ggml_new_tensor_3d(probe_ctx.get(), GGML_TYPE_F32, down_c->ne[0], n_used, 1);
+        return ggml_backend_supports_op(be, ggml_mul_mat_id(probe_ctx.get(), up_c,   b_up,   probe_ids)) &&
+               ggml_backend_supports_op(be, ggml_mul_mat_id(probe_ctx.get(), down_c, b_down, probe_ids));
+    }
+
+    ggml_tensor * og_exact_begin(ggml_context * ctx, ggml_tensor * ids, int32_t il, int64_t n_tokens, int64_t n_used, bool proj_pipe = false) const {
+        if (!og_exact_active(il) || n_tokens != 1 || n_used < 1 || n_used > GGML_MOE_OG_MAX_IDS ||
+                n_expert_used > GGML_MOE_OG_MAX_IDS || ids == nullptr || ggml_nelements(ids) != n_used) {
+            return nullptr;
+        }
+        ggml_tensor * down_b = nullptr, * up_b = nullptr, * gate_b = nullptr;
+        if (!og_exact_layer_banks(il, down_b, up_b, gate_b)) {
+            return nullptr;
+        }
+        const group & g = groups[layers[il].ig];
+        llama_moe_og * dev_og = og_for_dev(g.id);
+        return dev_og->exact_begin(ctx, ids, canon[il], il, g.n_slots, (int32_t) n_used, down_b, up_b, gate_b, proj_pipe);
+    }
+
+    ggml_tensor * og_exact_wait(ggml_context * ctx, ggml_tensor * begin_slots, int32_t il, int64_t n_tokens, int64_t n_used, ggml_tensor * ids_keep = nullptr) const {
+        if (!og_exact_active(il) || n_tokens != 1 || n_used < 1 || n_used > GGML_MOE_OG_MAX_IDS ||
+                n_expert_used > GGML_MOE_OG_MAX_IDS || begin_slots == nullptr || ggml_nelements(begin_slots) != n_used) {
+            return nullptr;
+        }
+        const group & g = groups[layers[il].ig];
+        llama_moe_og * dev_og = og_for_dev(g.id);
+        return dev_og->exact_wait(ctx, begin_slots, canon[il], il, g.n_slots, (int32_t) n_used, ids_keep);
+    }
+
+    ggml_tensor * og_exact_wait_up(ggml_context * ctx, ggml_tensor * begin_slots, int32_t il, int64_t n_tokens, int64_t n_used, ggml_tensor * ids_keep = nullptr) const {
+        if (!og_exact_active(il) || n_tokens != 1 || n_used < 1 || n_used > GGML_MOE_OG_MAX_IDS ||
+                n_expert_used > GGML_MOE_OG_MAX_IDS || begin_slots == nullptr || ggml_nelements(begin_slots) != n_used) {
+            return nullptr;
+        }
+        const group & g = groups[layers[il].ig];
+        llama_moe_og * dev_og = og_for_dev(g.id);
+        return dev_og->exact_wait_up(ctx, begin_slots, canon[il], il, g.n_slots, (int32_t) n_used, ids_keep);
+    }
+
+    ggml_tensor * og_exact_wait_down(ggml_context * ctx, ggml_tensor * up_slots, int32_t il, int64_t n_tokens, int64_t n_used) const {
+        if (!og_exact_active(il) || n_tokens != 1 || n_used < 1 || n_used > GGML_MOE_OG_MAX_IDS ||
+                n_expert_used > GGML_MOE_OG_MAX_IDS || up_slots == nullptr || ggml_nelements(up_slots) != n_used) {
+            return nullptr;
+        }
+        const group & g = groups[layers[il].ig];
+        llama_moe_og * dev_og = og_for_dev(g.id);
+        return dev_og->exact_wait_down(ctx, up_slots, canon[il], il, g.n_slots, (int32_t) n_used);
+    }
+
+    bool og_exact_verify_enabled() const {
+        if (is_suspended || n_vstage <= 0 || og_pf_k != 0 || n_pf < n_vstage || !llama_moe_og_exact_verify_enabled()) {
+            return false;
+        }
+        for (const auto & p : og_devs) {
+            if (p && p->exact_verify_active()) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    bool og_exact_verify_active(int32_t il) const {
+        if (!og_exact_active(il) || n_vstage <= 0 || og_pf_k != 0 || n_pf < n_vstage) {
+            return false;
+        }
+        const group & g = groups[layers[il].ig];
+        llama_moe_og * dev_og = og_for_dev(g.id);
+        return dev_og != nullptr && dev_og->exact_verify_active();
+    }
+
+    // Should-Fix #1: preflight ALL cached routed layers against the exact constraints enforced by
+    // get_slot_map() and build_moe_cache_slots() before binding verify metadata to a ubatch.
+    bool og_exact_verify_preflight(
+            int32_t   n_tokens,
+            int32_t   n_skip_prefix,
+            int32_t   n_guaranteed,
+            int32_t   n_used_max,
+            bool      is_replay,
+            int32_t & out_reject_reason) const {
+        out_reject_reason = LLAMA_MOE_VR_NONE;
+        const bool shape_ok = n_tokens >= 2 && n_tokens <= 8 && n_used_max >= 1 &&
+                n_skip_prefix >= 0 && n_skip_prefix <= GGML_MOE_OG_VERIFY_META_SKIP_MASK &&
+                ggml_moe_og_verify_shape_valid(n_tokens, n_guaranteed,
+                        ggml_moe_og_verify_pack_meta(n_skip_prefix, is_replay ? 1 : 0)) != 0;
+        if (!og_exact_verify_enabled() || !shape_ok) {
+            out_reject_reason = LLAMA_MOE_VR_OTHER;
+            return false;
+        }
+        const int64_t total_ids = (int64_t) n_tokens * std::max<int64_t>(n_expert_used, n_used_max);
+        if (total_ids > GGML_MOE_OG_MAX_IDS) {
+            out_reject_reason = LLAMA_MOE_VR_WIDTH;
+            return false;
+        }
+        const int32_t vstage = og_exact_vstage_slots();
+        if (!is_replay && (int64_t) (n_tokens - n_guaranteed) * n_used_max > vstage) {
+            out_reject_reason = LLAMA_MOE_VR_VSTAGE;
+            return false;
+        }
+        int32_t n_routed = 0;
+        for (int32_t il = 0; il < (int32_t) n_target_layers; ++il) {
+            const layer & l = layers[il];
+            if (l.ig < 0 || groups[l.ig].n_slots == 0) {
+                continue;
+            }
+            n_routed++;
+            if (!og_exact_verify_active(il) || get_cpu_map(il, n_tokens) != nullptr) {
+                out_reject_reason = LLAMA_MOE_VR_OTHER;
+                return false;
+            }
+            const group & g = groups[l.ig];
+            const int32_t n_cap      = kvtail.armed() ? kvtail.groups[l.ig].n_floor : g.n_slots;
+            const int32_t live_slots = g.n_slots - g.lru.n_dead;
+            const int64_t ep_lim     = l.slot_map ? (ep2 ? (l.slot_map->ne[1] + 1) / 2 : l.slot_map->ne[1]) : 0;
+            if (!llama_moe_og_verify_layer_fits(n_tokens, n_used_max, ep_lim, max_batch, n_cap, live_slots, vstage, is_replay) ||
+                    get_slot_map(il, n_tokens, n_used_max, false) == nullptr) {
+                out_reject_reason = LLAMA_MOE_VR_OTHER;
+                return false;
+            }
+            ggml_tensor * down_b = nullptr, * up_b = nullptr, * gate_b = nullptr;
+            if (!og_exact_layer_banks(il, down_b, up_b, gate_b)) {
+                out_reject_reason = LLAMA_MOE_VR_GRAPH;
+                return false;
+            }
+            ggml_backend_t be = backend(il);
+            if (be == nullptr) {
+                out_reject_reason = LLAMA_MOE_VR_GRAPH;
+                return false;
+            }
+            const ggml_init_params p = { (6 + 2 * l.experts.size()) * ggml_tensor_overhead(), nullptr, true };
+            ggml_context_ptr probe_ctx(ggml_init(p));
+            if (!probe_ctx) {
+                out_reject_reason = LLAMA_MOE_VR_GRAPH;
+                return false;
+            }
+            ggml_tensor * probe_ids    = ggml_new_tensor_2d(probe_ctx.get(), GGML_TYPE_I32, n_used_max, n_tokens);
+            ggml_tensor * probe_ids_1d = ggml_reshape_1d(probe_ctx.get(), probe_ids, ggml_nelements(probe_ids));
+            ggml_tensor * probe_ogv    = og_exact_verify(probe_ctx.get(), probe_ids_1d, il, n_tokens, n_used_max,
+                    n_guaranteed, n_skip_prefix, is_replay);
+            std::vector<ggml_tensor *> cached_exps;
+            std::vector<uint8_t>       exp_is_dn;
+            cached_exps.reserve(l.experts.size());
+            exp_is_dn.reserve(l.experts.size());
+            for (const ggml_tensor * w : l.experts) {
+                ggml_tensor * experts = get_experts(w);
+                if (experts == nullptr) {
+                    out_reject_reason = LLAMA_MOE_VR_GRAPH;
+                    return false;
+                }
+                cached_exps.push_back(experts);
+                exp_is_dn.push_back(strstr(w->name, "down_exps") != nullptr ? 1u : 0u);
+            }
+            if (!llama_moe_og_exact_preflight_layer_ops(
+                    be, probe_ctx.get(), probe_ogv, probe_ids,
+                    cached_exps.data(), exp_is_dn.data(), cached_exps.size())) {
+                out_reject_reason = LLAMA_MOE_VR_GRAPH;
+                return false;
+            }
+        }
+        if (n_routed <= 0) {
+            out_reject_reason = LLAMA_MOE_VR_OTHER;
+            return false;
+        }
+        return true;
+    }
+
+    int32_t og_exact_vstage_slots() const {
+        return (og_pf_k == 0 && n_pf >= n_vstage) ? n_vstage : 0;
+    }
+
+    int32_t og_exact_min_live_slots() const {
+        int32_t res = -1;
+        for (const group & g : groups) {
+            if (g.n_slots <= 0) {
+                continue;
+            }
+            const int32_t live = g.n_slots - g.lru.n_dead;
+            if (res < 0 || live < res) {
+                res = live;
+            }
+        }
+        return res;
+    }
+
+    void og_exact_verify_note_unsupported(int32_t reason, int32_t n_tokens, int32_t n_guaranteed, int32_t n_used) {
+        if (reason == LLAMA_MOE_VR_NONE) {
+            return;
+        }
+        for (auto & p : og_devs) {
+            if (p && p->exact_verify_active()) {
+                p->record_verify_unsupported(reason);
+                break;
+            }
+        }
+        const uint32_t bit = 1u << (uint32_t) (reason & 7);
+        if ((verify_unsup_logged.fetch_or(bit, std::memory_order_relaxed) & bit) == 0u) {
+            if (reason == LLAMA_MOE_VR_WIDTH) {
+                LLAMA_LOG_WARN("llama_moe_cache: [NANO-EXACT-PF-VERIFY] verification fallback, verify width=%d x top-%d=%d exceeds %d-ID ONEGRAPH limit\n",
+                        n_tokens, n_used, n_tokens * n_used, GGML_MOE_OG_MAX_IDS);
+            } else if (reason == LLAMA_MOE_VR_VSTAGE) {
+                LLAMA_LOG_WARN("llama_moe_cache: [NANO-EXACT-PF-VERIFY] verification fallback, verify width=%d (guaranteed=%d, worst-case spec=%d > vstage=%d, raise LLAMA_NANO_EXACT_PF_VSTAGE to cover)\n",
+                        n_tokens, n_guaranteed, (n_tokens - n_guaranteed) * n_used, og_exact_vstage_slots());
+            } else if (reason == LLAMA_MOE_VR_GRAPH) {
+                LLAMA_LOG_WARN("llama_moe_cache: [NANO-EXACT-PF-VERIFY] verification fallback, graph construction fell back on one or more routed layers (width=%d, guaranteed=%d)\n",
+                        n_tokens, n_guaranteed);
+            } else {
+                LLAMA_LOG_WARN("llama_moe_cache: [NANO-EXACT-PF-VERIFY] verification fallback, unsupported verify batch shape/mode/capacity (width=%d, guaranteed=%d)\n",
+                        n_tokens, n_guaranteed);
+            }
+        }
+    }
+
+    // Blocker #6: bind submitted verify/replay owner & generation synchronously BEFORE graph_compute_async so an early
+    // async commit always synchronizes and drains the worker before checking pending_verify_tx.
+    void og_exact_verify_submit(int32_t seq_id, uint64_t gen, int32_t n_guaranteed, int32_t n_total,
+                                int32_t n_skip_prefix = 0, bool is_replay = false) {
+        std::vector<std::unique_lock<std::mutex>> locks;
+        for (const auto & p : og_devs) {
+            if (p && p->active_mode() == 1) {
+                // Generation zero borrows ordinary records. Drain older all-hit requests before opening its snapshot.
+                if (gen == 0) {
+                    p->quiesce();
+                }
+                locks.emplace_back(p->mu);
+            }
+        }
+        submitted_verify_rows        = n_total;
+        submitted_verify_guaranteed  = n_guaranteed;
+        submitted_verify_seq_id      = seq_id;
+        submitted_verify_gen         = gen;
+        submitted_verify_skip_prefix = std::max<int32_t>(0, n_skip_prefix);
+        submitted_verify_is_replay   = is_replay;
+        submitted_verify_active.store(true, std::memory_order_release);
+    }
+
+    ggml_tensor * og_exact_verify(ggml_context * ctx, ggml_tensor * ids, int32_t il, int64_t n_tokens, int64_t n_used,
+                                  int32_t n_guaranteed = 1, int32_t n_skip_prefix = 0, bool is_replay = false) const {
+        const bool shape_ok = n_tokens >= 2 && n_tokens <= 8 && n_used >= 1 &&
+                n_skip_prefix >= 0 && n_skip_prefix <= GGML_MOE_OG_VERIFY_META_SKIP_MASK &&
+                ggml_moe_og_verify_shape_valid(n_tokens, n_guaranteed,
+                        ggml_moe_og_verify_pack_meta(n_skip_prefix, is_replay ? 1 : 0)) != 0;
+        if (!og_exact_verify_active(il) || !shape_ok ||
+                (!is_replay && (n_tokens - n_guaranteed) * n_used > og_exact_vstage_slots()) ||
+                n_tokens * n_used > GGML_MOE_OG_MAX_IDS || n_tokens * n_expert_used > GGML_MOE_OG_MAX_IDS ||
+                ids == nullptr || ggml_nelements(ids) != n_tokens * n_used) {
+            return nullptr;
+        }
+        ggml_tensor * down_b = nullptr, * up_b = nullptr, * gate_b = nullptr;
+        if (!og_exact_layer_banks(il, down_b, up_b, gate_b)) {
+            return nullptr;
+        }
+        const group & g = groups[layers[il].ig];
+        llama_moe_og * dev_og = og_for_dev(g.id);
+        return dev_og->exact_verify(ctx, ids, canon[il], il, g.n_slots, (int32_t) n_used, n_guaranteed,
+                down_b, up_b, gate_b, n_skip_prefix, is_replay);
+    }
+
+    void og_exact_verify_upload_ops(
+            group                                              & g,
+            const std::vector<moe_cache_lru::bank_reconcile_op> & ops,
+            uint64_t                                           & reconciled_slots,
+            uint64_t                                           & reconciled_bytes) {
+        if (ops.empty() || is_suspended || g.id < 0 || g.id >= (int32_t) devices.size() || devices[g.id].buf == nullptr) {
+            return;
+        }
+        if (ram_tier != nullptr) {
+            ram_tier->epoch();
+            std::vector<std::pair<const void *, size_t>> want;
+            want.reserve(ops.size() * g.banks.size());
+            for (const auto & op : ops) {
+                const layer & l = layers[op.il];
+                for (size_t ip = 0; ip < l.experts.size() && ip < g.banks.size(); ++ip) {
+                    const ggml_tensor * w = l.experts[ip];
+                    want.emplace_back((const uint8_t *) w->data + (size_t) op.expert * w->nb[2], (size_t) g.banks[ip]->nb[2]);
+                }
+            }
+            ram_tier->ensure_many(want);
+            for (const auto & op : ops) {
+                const layer & l = layers[op.il];
+                for (size_t ip = 0; ip < l.experts.size() && ip < g.banks.size(); ++ip) {
+                    ggml_tensor * bank = g.banks[ip];
+                    if (bank != nullptr && bank->data != nullptr) {
+                        ram_tier_upload_expert(nullptr, bank, l.experts[ip], op.expert, op.slot, false);
+                        reconciled_bytes += (uint64_t) bank->nb[2];
+                    }
+                }
+                reconciled_slots++;
+            }
+            ram_tier->epoch();
+        } else if (nvme != nullptr) {
+            for (const auto & op : ops) {
+                const layer & l = layers[op.il];
+                for (size_t ip = 0; ip < l.experts.size() && ip < g.banks.size(); ++ip) {
+                    ggml_tensor * bank = g.banks[ip];
+                    if (bank != nullptr && bank->data != nullptr) {
+                        nvme_refill.push_back({ l.experts[ip], bank, op.expert, op.slot });
+                        nvme_refill_bytes += bank->nb[2];
+                        reconciled_bytes  += (uint64_t) bank->nb[2];
+                    }
+                }
+                reconciled_slots++;
+                if (nvme_refill_bytes >= nvme_refill_batch) {
+                    nvme_refill_flush();
+                }
+            }
+            nvme_refill_flush();
+        } else {
+            for (size_t i = 0; i < ops.size();) {
+                size_t n = 1;
+                while (i + n < ops.size() &&
+                        ops[i + n].il == ops[i].il &&
+                        ops[i + n].expert == ops[i].expert + (int32_t) n &&
+                        ops[i + n].slot == ops[i].slot + (int32_t) n) {
+                    n++;
+                }
+                const layer & l = layers[ops[i].il];
+                for (size_t ip = 0; ip < l.experts.size() && ip < g.banks.size(); ++ip) {
+                    const ggml_tensor * w    = l.experts[ip];
+                    ggml_tensor       * bank = g.banks[ip];
+                    if (bank == nullptr || bank->data == nullptr) {
+                        continue;
+                    }
+                    const size_t expert_size = bank->nb[2];
+                    if (w->nb[2] == expert_size) {
+                        ggml_backend_tensor_set(bank,
+                                (const uint8_t *) w->data + (size_t) ops[i].expert * w->nb[2],
+                                (size_t) ops[i].slot * expert_size,
+                                n * expert_size);
+                    } else {
+                        for (size_t k = 0; k < n; ++k) {
+                            ggml_backend_tensor_set(bank,
+                                    (const uint8_t *) w->data + (size_t) (ops[i].expert + (int32_t) k) * w->nb[2],
+                                    (size_t) (ops[i].slot + (int32_t) k) * expert_size,
+                                    expert_size);
+                        }
+                    }
+                    reconciled_bytes += (uint64_t) (n * expert_size);
+                }
+                reconciled_slots += (uint64_t) n;
+                i += n;
+            }
+        }
+    }
+
+    bool og_exact_verify_collect(int32_t seq_id, llama_moe_verify_armed & arm) {
+        if (arm.collected != arm.n_total || arm.routes.empty() || is_suspended) {
+            return false;
+        }
+        const og_guard lock = og_hold(false);
+        detached_verify_tx tx;
+        tx.seq_id = seq_id;
+        tx.token = arm.token;
+        std::vector<bool> seen(layers.size());
+        for (auto & route : arm.routes) {
+            const int32_t il = route.layer;
+            if (il < 0 || il >= (int32_t) n_target_layers || seen[il] || layers[il].ig < 0 ||
+                    route.used < 1 || route.ids.size() != (size_t) arm.n_total * route.used) {
+                return false;
+            }
+            seen[il] = true;
+            const auto & g = groups[layers[il].ig];
+            if (route.used > g.n_slots - g.lru.n_dead) {
+                return false;
+            }
+            for (int32_t id : route.ids) {
+                if (id < 0 || id >= g.lru.n_expert) {
+                    return false;
+                }
+            }
+            tx.layers.emplace_back();
+            auto & step = tx.layers.back();
+            step.tx_gen = arm.token;
+            step.il = il;
+            step.ig = layers[il].ig;
+            step.ci = canon[il];
+            step.advance = step.ci == il;
+            step.n_rows = arm.n_total;
+            step.n_skip_prefix = arm.n_skip_prefix;
+            step.n_guaranteed = arm.n_guaranteed;
+            step.n_used = route.used;
+            step.ids_vec = std::move(route.ids);
+        }
+        for (size_t il = 0; il < n_target_layers; ++il) {
+            if (layers[il].ig >= 0 && groups[layers[il].ig].n_slots > 0 && !seen[il]) {
+                return false;
+            }
+        }
+        if (!detached_verify_txs.emplace(arm.token, std::move(tx)).second) {
+            return false;
+        }
+        has_detached_verify_tx.store(true, std::memory_order_release);
+        return true;
+    }
+
+    bool verify_submission_complete() const {
+        if (!submitted_verify_gen || pending_verify_tx.empty()) {
+            return false;
+        }
+        std::vector<bool> seen(n_target_layers);
+        for (const auto & tx : pending_verify_tx) {
+            if (tx.tx_gen != submitted_verify_gen || tx.il < 0 || (size_t) tx.il >= n_target_layers || seen[tx.il] ||
+                    tx.n_rows != submitted_verify_rows || tx.n_guaranteed != submitted_verify_guaranteed ||
+                    tx.n_skip_prefix != submitted_verify_skip_prefix || tx.is_replay != submitted_verify_is_replay) {
+                return false;
+            }
+            seen[tx.il] = true;
+        }
+        for (size_t il = 0; il < n_target_layers; ++il) {
+            if (layers[il].ig >= 0 && groups[layers[il].ig].n_slots > 0 && !seen[il]) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    // Blocker #5: detach any active submitted verify round before an intervening graph runs.
+    // NEVER infers acceptance: rolls back any temporary execution-slot borrows back to verify_pre_snap
+    // (0 ops in pure-staging rounds) and preserves recorded route rows keyed by token for explicit caller commit/cancel.
+    void og_exact_verify_detach(int32_t seq_id, uint64_t token) {
+        if (!submitted_verify_active.load(std::memory_order_acquire) &&
+                !has_pending_verify_tx.load(std::memory_order_acquire)) {
+            return;
+        }
+        const og_guard og_lock = og_hold(false);
+        if (token != 0) {
+            if (!submitted_verify_active.load(std::memory_order_relaxed) ||
+                    submitted_verify_seq_id != seq_id || submitted_verify_gen != token) {
+                return;
+            }
+        } else if (!submitted_verify_active.load(std::memory_order_relaxed) && pending_verify_tx.empty()) {
+            return;
+        }
+        const bool complete = verify_submission_complete();
+        const int32_t  det_seq = submitted_verify_seq_id;
+        const uint64_t det_tok = submitted_verify_gen;
+        submitted_verify_seq_id      = -1;
+        submitted_verify_gen         = 0;
+        submitted_verify_skip_prefix = 0;
+        submitted_verify_is_replay   = false;
+        submitted_verify_active.store(false, std::memory_order_release);
+
+        bool any_err = false;
+        for (const auto & p : og_devs) {
+            if (p && p->has_error()) {
+                any_err = true;
+                break;
+            }
+        }
+        std::vector<moe_cache_lru::bank_reconcile_op> ops;
+        uint64_t dummy_slots = 0, dummy_bytes = 0;
+        for (size_t ig = 0; ig < groups.size(); ++ig) {
+            group & g = groups[ig];
+            if (!g.verify_pre_snap.valid) {
+                continue;
+            }
+            const std::vector<int32_t> pre_keys = g.lru.key_of;
+            bool map_changed = false;
+            g.lru.rollback_verify_to_snapshot(g.verify_pre_snap, ops, map_changed);
+            g.verify_pre_snap.valid = false;
+            if (is_suspended) {
+                if (is_partial && ig < keep_n.size()) {
+                    llama_moe_og_invalidate_kept_prefix(keep_n[ig], pre_keys.data(), g.lru.key_of.data(), g.n_slots);
+                }
+            } else if (!any_err) {
+                og_exact_verify_upload_ops(g, ops, dummy_slots, dummy_bytes);
+            }
+            if (map_changed) {
+                if (llama_moe_og * dev_og = og_for_dev(g.id)) {
+                    dev_og->mark_dirty();
+                }
+            }
+        }
+        if (!any_err && complete) {
+            detached_verify_txs.emplace(det_tok, detached_verify_tx{ det_seq, det_tok, std::move(pending_verify_tx) });
+            has_detached_verify_tx.store(true, std::memory_order_release);
+        }
+        pending_verify_tx.clear();
+        has_pending_verify_tx.store(false, std::memory_order_release);
+    }
+
+    // Blocker #7: explicitly cancel ALL active and detached verify transactions BEFORE suspension, partial-loan
+    // retained-range selection, or bank resize. Rolls back & physically materializes any borrowed permanent slots
+    // while banks are still active/unsuspended (or shrinks keep_n if already partially suspended).
+    void og_exact_verify_cancel_all() {
+        verify_tx.cancel_all();
+        if (!submitted_verify_active.load(std::memory_order_acquire) &&
+                !has_pending_verify_tx.load(std::memory_order_acquire) &&
+                !has_detached_verify_tx.load(std::memory_order_acquire)) {
+            return;
+        }
+        const og_guard og_lock = og_hold(false);
+        submitted_verify_seq_id      = -1;
+        submitted_verify_gen         = 0;
+        submitted_verify_skip_prefix = 0;
+        submitted_verify_is_replay   = false;
+        submitted_verify_active.store(false, std::memory_order_release);
+
+        bool any_err = false;
+        for (const auto & p : og_devs) {
+            if (p && p->has_error()) { any_err = true; break; }
+        }
+        std::vector<moe_cache_lru::bank_reconcile_op> ops;
+        uint64_t dummy_slots = 0, dummy_bytes = 0;
+        for (size_t ig = 0; ig < groups.size(); ++ig) {
+            group & g = groups[ig];
+            if (!g.verify_pre_snap.valid) {
+                continue;
+            }
+            const std::vector<int32_t> pre_keys = g.lru.key_of;
+            bool map_changed = false;
+            g.lru.rollback_verify_to_snapshot(g.verify_pre_snap, ops, map_changed);
+            g.verify_pre_snap.valid = false;
+            if (is_suspended) {
+                if (is_partial && ig < keep_n.size()) {
+                    llama_moe_og_invalidate_kept_prefix(keep_n[ig], pre_keys.data(), g.lru.key_of.data(), g.n_slots);
+                }
+            } else if (!any_err) {
+                og_exact_verify_upload_ops(g, ops, dummy_slots, dummy_bytes);
+            }
+            if (map_changed) {
+                if (llama_moe_og * dev_og = og_for_dev(g.id)) {
+                    dev_og->mark_dirty();
+                }
+            }
+        }
+        pending_verify_tx.clear();
+        has_pending_verify_tx.store(false, std::memory_order_release);
+        detached_verify_txs.clear();
+        has_detached_verify_tx.store(false, std::memory_order_release);
+    }
+
+    // B5 + Blocker #5/#6: drain submitted GPU work and host worker via og_hold BEFORE checking empty,
+    // require explicit (seq_id, token) ownership (rejecting stale/unrelated tokens without disturbing other owners),
+    // and apply permanent updates ONLY for n_accepted_rows >= 0 (NEVER inferring acceptance).
+    bool og_exact_verify_commit(int32_t seq_id, uint64_t token, int32_t n_accepted_rows) {
+        if (token == 0 || n_accepted_rows < 0) {
+            return false;
+        }
+        if (!submitted_verify_active.load(std::memory_order_acquire) &&
+                !has_pending_verify_tx.load(std::memory_order_acquire) &&
+                !has_detached_verify_tx.load(std::memory_order_acquire)) {
+            return false;
+        }
+        // Always quiesce GPU & drain host worker watermark BEFORE checking active/detached tx tables.
+        const og_guard og_lock = og_hold(false);
+        const bool is_active = submitted_verify_active.load(std::memory_order_relaxed) &&
+                submitted_verify_seq_id == seq_id && submitted_verify_gen == token;
+        if (!is_active) {
+            const auto dit = detached_verify_txs.find(token);
+            if (dit == detached_verify_txs.end() || dit->second.seq_id != seq_id) {
+                return false; // unrelated sequence or stale generation token: leave all other owners untouched
+            }
+            detached_verify_tx dtx = std::move(dit->second);
+            detached_verify_txs.erase(dit);
+            has_detached_verify_tx.store(!detached_verify_txs.empty(), std::memory_order_release);
+
+            if (n_accepted_rows == 0 || dtx.layers.empty()) {
+                return n_accepted_rows == 0; // explicit cancel after intervening graph: ZERO credit, ZERO mutation
+            }
+            bool any_err = false;
+            for (const auto & p : og_devs) {
+                if (p && p->has_error()) { any_err = true; break; }
+            }
+            if (any_err) {
+                return false;
+            }
+            uint64_t sum_acc = 0, sum_rej = 0, reconciled_slots = 0, reconciled_bytes = 0;
+            size_t n_layers_tx = 0;
+            std::vector<std::vector<moe_cache_lru::verify_replay_step>> group_steps(groups.size());
+            for (const auto & tx : dtx.layers) {
+                if (tx.ig < 0 || tx.ig >= (int32_t) groups.size() || groups[tx.ig].n_slots == 0) {
+                    continue;
+                }
+                const int32_t pfx   = std::clamp(tx.n_skip_prefix, 0, tx.n_rows);
+                const int32_t avail = tx.n_rows - pfx;
+                const int32_t k_acc = std::clamp(n_accepted_rows, 0, avail);
+                moe_cache_lru::verify_replay_step st;
+                st.ci            = tx.ci;
+                st.advance       = tx.advance;
+                st.n_rows        = tx.n_rows;
+                st.n_guaranteed  = tx.n_guaranteed;
+                st.n_used        = tx.n_used;
+                st.ids           = tx.ids_vec.empty() ? tx.ids : tx.ids_vec.data();
+                st.n_skip_prefix = pfx;
+                group_steps[tx.ig].push_back(st);
+                sum_acc += (uint64_t) k_acc;
+                sum_rej += (uint64_t) (avail - k_acc);
+                n_layers_tx++;
+            }
+            std::vector<moe_cache_lru::bank_reconcile_op> ops;
+            for (size_t ig = 0; ig < groups.size(); ++ig) {
+                group & g = groups[ig];
+                if (group_steps[ig].empty()) {
+                    continue;
+                }
+                const std::vector<int32_t> pre_keys = g.lru.key_of;
+                bool map_changed = false;
+                g.lru.reconcile_verify_commit_detached(
+                        group_steps[ig].data(),
+                        group_steps[ig].size(),
+                        n_accepted_rows,
+                        ops,
+                        map_changed);
+                if (is_suspended) {
+                    if (is_partial && ig < keep_n.size()) {
+                        // Blocker #7: invalidate any retained prefix slot whose ownership changed without materialization
+                        llama_moe_og_invalidate_kept_prefix(keep_n[ig], pre_keys.data(), g.lru.key_of.data(), g.n_slots);
+                    }
+                } else {
+                    og_exact_verify_upload_ops(g, ops, reconciled_slots, reconciled_bytes);
+                }
+                if (map_changed) {
+                    if (llama_moe_og * dev_og = og_for_dev(g.id)) {
+                        dev_og->mark_dirty();
+                    }
+                }
+                if (heat.on()) {
+                    std::lock_guard<std::mutex> slk(stats_mu);
+                    for (const auto & st : group_steps[ig]) {
+                        const int32_t pfx   = std::clamp(st.n_skip_prefix, 0, st.n_rows);
+                        const int32_t k_acc = std::clamp(n_accepted_rows, 0, st.n_rows - pfx);
+                        if (k_acc > 0 && st.ids != nullptr && st.n_used > 0) {
+                            heat.observe(st.ci, st.ids + (size_t) pfx * (size_t) st.n_used, (size_t) k_acc * (size_t) st.n_used);
+                            heat.add_rows(st.ci, k_acc);
+                        }
+                    }
+                }
+            }
+            if (n_layers_tx > 0) {
+                for (auto & p : og_devs) {
+                    if (p && p->exact_verify_active()) {
+                        p->record_verify_commit(1ULL,
+                                sum_acc / (uint64_t) n_layers_tx,
+                                sum_rej / (uint64_t) n_layers_tx,
+                                reconciled_slots,
+                                reconciled_bytes);
+                        break;
+                    }
+                }
+            }
+            return n_layers_tx > 0;
+        }
+
+        const bool complete = verify_submission_complete();
+        const uint64_t commit_gen = submitted_verify_gen;
+        submitted_verify_seq_id      = -1;
+        submitted_verify_gen         = 0;
+        submitted_verify_skip_prefix = 0;
+        submitted_verify_is_replay   = false;
+        submitted_verify_active.store(false, std::memory_order_release);
+        if (pending_verify_tx.empty()) {
+            for (group & g : groups) {
+                g.verify_pre_snap.valid = false;
+            }
+            has_pending_verify_tx.store(false, std::memory_order_release);
+            return false;
+        }
+        bool any_err = false;
+        for (const auto & p : og_devs) {
+            if (p && p->has_error()) {
+                any_err = true;
+                break;
+            }
+        }
+        if (!complete) {
+            n_accepted_rows = 0;
+        }
+        if (!any_err) {
+            uint64_t sum_acc          = 0;
+            uint64_t sum_rej          = 0;
+            uint64_t reconciled_slots = 0;
+            uint64_t reconciled_bytes = 0;
+            size_t   n_layers_tx      = 0;
+
+            std::vector<std::vector<moe_cache_lru::verify_replay_step>> group_steps(groups.size());
+            for (const auto & tx : pending_verify_tx) {
+                if (commit_gen != 0 && tx.tx_gen != commit_gen) {
+                    continue;
+                }
+                if (tx.ig < 0 || tx.ig >= (int32_t) groups.size()) {
+                    continue;
+                }
+                if (groups[tx.ig].n_slots == 0) {
+                    continue;
+                }
+                const int32_t pfx   = std::clamp(tx.n_skip_prefix, 0, tx.n_rows);
+                const int32_t avail = tx.n_rows - pfx;
+                const int32_t k_acc = std::clamp(n_accepted_rows, 0, avail);
+                moe_cache_lru::verify_replay_step st;
+                st.ci            = tx.ci;
+                st.advance       = tx.advance;
+                st.n_rows        = tx.n_rows;
+                st.n_guaranteed  = tx.n_guaranteed;
+                st.n_used        = tx.n_used;
+                st.ids           = tx.ids_vec.empty() ? tx.ids : tx.ids_vec.data();
+                st.n_skip_prefix = pfx;
+                group_steps[tx.ig].push_back(st);
+                sum_acc += (uint64_t) k_acc;
+                sum_rej += (uint64_t) (avail - k_acc);
+                n_layers_tx++;
+            }
+
+            std::vector<moe_cache_lru::bank_reconcile_op> ops;
+            for (size_t ig = 0; ig < groups.size(); ++ig) {
+                group & g = groups[ig];
+                if (!g.verify_pre_snap.valid) {
+                    continue;
+                }
+                const std::vector<int32_t> pre_keys = g.lru.key_of;
+                bool map_changed = false;
+                g.lru.reconcile_verify_commit(
+                        g.verify_pre_snap,
+                        group_steps[ig].data(),
+                        group_steps[ig].size(),
+                        n_accepted_rows,
+                        ops,
+                        map_changed);
+                g.verify_pre_snap.valid = false;
+
+                if (is_suspended) {
+                    if (is_partial && ig < keep_n.size()) {
+                        // Blocker #7: invalidate any retained prefix slot whose ownership changed without materialization
+                        llama_moe_og_invalidate_kept_prefix(keep_n[ig], pre_keys.data(), g.lru.key_of.data(), g.n_slots);
+                    }
+                } else {
+                    og_exact_verify_upload_ops(g, ops, reconciled_slots, reconciled_bytes);
+                }
+                if (map_changed) {
+                    if (llama_moe_og * dev_og = og_for_dev(g.id)) {
+                        dev_og->mark_dirty();
+                    }
+                }
+                if (heat.on() && !group_steps[ig].empty()) {
+                    std::lock_guard<std::mutex> slk(stats_mu);
+                    for (const auto & st : group_steps[ig]) {
+                        const int32_t pfx   = std::clamp(st.n_skip_prefix, 0, st.n_rows);
+                        const int32_t k_acc = std::clamp(n_accepted_rows, 0, st.n_rows - pfx);
+                        if (k_acc > 0 && st.ids != nullptr && st.n_used > 0) {
+                            heat.observe(st.ci, st.ids + (size_t) pfx * (size_t) st.n_used, (size_t) k_acc * (size_t) st.n_used);
+                            heat.add_rows(st.ci, k_acc);
+                        }
+                    }
+                }
+            }
+            if (n_layers_tx > 0) {
+                for (auto & p : og_devs) {
+                    if (p && p->exact_verify_active()) {
+                        p->record_verify_commit(1ULL,
+                                sum_acc / (uint64_t) n_layers_tx,
+                                sum_rej / (uint64_t) n_layers_tx,
+                                reconciled_slots,
+                                reconciled_bytes);
+                        break;
+                    }
+                }
+            }
+        } else {
+            for (group & g : groups) {
+                g.verify_pre_snap.valid = false;
+            }
+        }
+        pending_verify_tx.clear();
+        has_pending_verify_tx.store(false, std::memory_order_release);
+        return complete && !any_err;
     }
 
     // fork (ONEGRAPH): the regular paths change the maps or the banks only with the worker(s) idle and their uploads done
@@ -2589,6 +3357,7 @@ struct llama_moe_cache::impl {
         log_stats();
         split.log_summary();
         if (heat.on()) {
+            std::lock_guard<std::mutex> slk(stats_mu);
             heat.save();
         }
         if (trace != nullptr) {
@@ -2993,6 +3762,13 @@ struct llama_moe_cache::impl {
             }
         }
 
+        // Fallback graph outputs retain the routes independently of this temporary execution plan.
+        const bool copy_replay_capture = g.n_slots > 0 &&
+                submitted_verify_active.load(std::memory_order_acquire) && submitted_verify_gen == 0 &&
+                n_tok > 0 && n_used > 0 && ids.size() == (size_t) n_tok * (size_t) n_used;
+        if (copy_replay_capture && !g.verify_pre_snap.valid) {
+            g.lru.save_policy_snapshot(g.verify_pre_snap);
+        }
         if (did_ssd_skip) {
             auto no_cpu = [](size_t) { return (size_t) 0; };
             if (!g.lru.plan(ci, ssd_kept_ids.data(), ssd_kept_ids.size(), n_tok, (int32_t) ssd_kept_ids.size(), 0, no_cpu, fills, cpu, n_hit, ci == il, 0)) {
@@ -3035,7 +3811,8 @@ struct llama_moe_cache::impl {
         if (split_on) {
             split.record(cpu.size(), fills.size());
         }
-        if (heat.on() && sel->src[0]->ne[1] <= 8) {
+        if (!copy_replay_capture && heat.on() && sel->src[0]->ne[1] <= 8) {
+            std::lock_guard<std::mutex> slk(stats_mu);
             heat.observe(ci, ids.data(), ids.size()); // fork (INKCACHEUX) GS4: decode rows only
             heat.add_rows(ci, sel->src[0]->ne[1]);
         }
@@ -3488,7 +4265,7 @@ struct llama_moe_cache::impl {
             const int32_t key = lru.make_key(cn, e);
             lru.key_of[s] = key;
             slots[e]      = s;
-            lru.move(s, lru.crf[key] >= 1.0f ? lru.class_of(key) : 0);
+            lru.move(s, lru.class_of(key));
             pf_fills.push_back({ e, s });
             pf_experts.push_back(e);
         }
@@ -3667,6 +4444,8 @@ struct llama_moe_cache::impl {
     }
 
     size_t suspend_keep(size_t keep_bytes) {
+        // Blocker #7: cancel & materialize any rolled-back verify borrows BEFORE selecting retained ranges!
+        og_exact_verify_cancel_all();
         device * one = nullptr;
         int n_dev = 0;
         for (device & d : devices) {
@@ -3754,6 +4533,8 @@ struct llama_moe_cache::impl {
     }
 
     size_t suspend() {
+        // Blocker #7: explicitly cancel any outstanding verify transactions before full suspension.
+        og_exact_verify_cancel_all();
         if (ploan_on && is_suspended && !is_partial) { // port: PLOAN only, off = the cand base's path
             return 0;
         }
@@ -4023,7 +4804,7 @@ struct llama_moe_cache::impl {
             const int32_t e  = lru.key_expert(key);
             lru.key_of[v] = key;
             lru.slot_map[il][e] = v;
-            lru.move(v, std::max(0, lru.class_of(key)));
+            lru.move(v, lru.class_of(key));
             lru.key_of[s] = -1; // the old slot is unused now; the caller retires it
             lru.n_filled--;
             const layer & l = layers[il];
@@ -4175,6 +4956,8 @@ struct llama_moe_cache::impl {
             return false;
         }
         nowait_drain();
+        // Blocker #7: clear any pending/detached verify transactions before rebuilding bank slots.
+        og_exact_verify_cancel_all();
         const og_guard og_lock = og_hold(true); // fork (ONEGRAPH): no-op unless on
         int32_t n_dev = 0;
         for (const device & d : devices) {
@@ -4263,6 +5046,7 @@ struct llama_moe_cache::impl {
                 }
             }
             g.n_slots = want[ig];
+            g.verify_pre_snap.valid = false;
             init_stage(g); // fork (INKMISS): the staging slots follow the new slot count
             if (round_on) {
                 round_cand[ig].clear(); // the candidates' slot state was rebuilt
@@ -4498,6 +5282,7 @@ struct llama_moe_cache::impl {
             is_suspended = false;
             is_partial   = false;
             og_pf_refresh(true);
+            og_refresh_layer_geoms(/*lock_mu=*/false);
             return true;
         }
         for (size_t ig = 0; ig < groups.size(); ++ig) {
@@ -4567,6 +5352,7 @@ struct llama_moe_cache::impl {
         is_suspended = false;
         is_partial   = false;
         og_pf_refresh(true);
+        og_refresh_layer_geoms(/*lock_mu=*/false);
         return true;
     }
 
@@ -5313,6 +6099,109 @@ int32_t llama_moe_cache::og_prefetch_k() const {
     return 0;
 }
 
+bool llama_moe_cache::og_exact_active(int32_t il) const {
+    return pimpl->og_exact_active(il);
+}
+
+bool llama_moe_cache::og_exact_supports_layer(int32_t il, const ggml_tensor * up, const ggml_tensor * down, int64_t n_expert_used) const {
+    return pimpl->og_exact_supports_layer(il, up, down, n_expert_used);
+}
+
+ggml_tensor * llama_moe_cache::og_exact_begin(ggml_context * ctx, ggml_tensor * ids, int32_t il, int64_t n_tokens, int64_t n_expert_used, bool proj_pipe) const {
+    return pimpl->og_exact_begin(ctx, ids, il, n_tokens, n_expert_used, proj_pipe);
+}
+
+ggml_tensor * llama_moe_cache::og_exact_wait(ggml_context * ctx, ggml_tensor * begin_slots, int32_t il, int64_t n_tokens, int64_t n_expert_used, ggml_tensor * ids_keep) const {
+    return pimpl->og_exact_wait(ctx, begin_slots, il, n_tokens, n_expert_used, ids_keep);
+}
+
+ggml_tensor * llama_moe_cache::og_exact_wait_up(ggml_context * ctx, ggml_tensor * begin_slots, int32_t il, int64_t n_tokens, int64_t n_expert_used, ggml_tensor * ids_keep) const {
+    return pimpl->og_exact_wait_up(ctx, begin_slots, il, n_tokens, n_expert_used, ids_keep);
+}
+
+ggml_tensor * llama_moe_cache::og_exact_wait_down(ggml_context * ctx, ggml_tensor * up_slots, int32_t il, int64_t n_tokens, int64_t n_expert_used) const {
+    return pimpl->og_exact_wait_down(ctx, up_slots, il, n_tokens, n_expert_used);
+}
+
+bool llama_moe_cache::og_exact_verify_enabled() const {
+    return pimpl->og_exact_verify_enabled();
+}
+
+bool llama_moe_cache::og_exact_verify_active(int32_t il) const {
+    return pimpl->og_exact_verify_active(il);
+}
+
+bool llama_moe_cache::og_exact_verify_preflight(int32_t n_tokens, int32_t n_skip_prefix, int32_t n_guaranteed,
+        int32_t n_used_max, bool is_replay, int32_t & out_reject_reason) const {
+    return pimpl->og_exact_verify_preflight(n_tokens, n_skip_prefix, n_guaranteed, n_used_max, is_replay, out_reject_reason);
+}
+
+int32_t llama_moe_cache::og_exact_vstage_slots() const {
+    return pimpl->og_exact_vstage_slots();
+}
+
+int32_t llama_moe_cache::og_exact_min_live_slots() const {
+    return pimpl->og_exact_min_live_slots();
+}
+
+ggml_tensor * llama_moe_cache::og_exact_verify(ggml_context * ctx, ggml_tensor * ids, int32_t il, int64_t n_tokens, int64_t n_expert_used,
+        int32_t n_guaranteed, int32_t n_skip_prefix, bool is_replay) const {
+    return pimpl->og_exact_verify(ctx, ids, il, n_tokens, n_expert_used, n_guaranteed, n_skip_prefix, is_replay);
+}
+
+void llama_moe_cache::og_exact_verify_submit(int32_t seq_id, uint64_t token, int32_t n_guaranteed, int32_t n_total,
+        int32_t n_skip_prefix, bool is_replay) {
+    pimpl->og_exact_verify_submit(seq_id, token, n_guaranteed, n_total, n_skip_prefix, is_replay);
+}
+
+bool llama_moe_cache::og_stats(int32_t il, llama_moe_og_stats & out) {
+    out = {};
+    if (il < 0 || il >= (int32_t) pimpl->layers.size() || pimpl->layers[il].ig < 0) {
+        return false;
+    }
+    auto & g = pimpl->groups[pimpl->layers[il].ig];
+    auto * og = pimpl->og_for_dev(g.id);
+    if (!og || !g.n_slots) {
+        return false;
+    }
+    og->quiesce();
+    out.verify = og->get_verify_stats();
+    og->get_exact_stats(out.exact);
+    std::lock_guard<std::mutex> lock(og->mu);
+    out.slots = g.n_slots;
+    out.clock = g.lru.clock[pimpl->canon[il]];
+    out.filled = g.lru.n_filled;
+    out.visits = og->n_visits;
+    out.evictions = og->n_evictions;
+    std::lock_guard<std::mutex> stats_lock(pimpl->stats_mu);
+    out.misses = pimpl->stats_small.misses;
+    return true;
+}
+
+bool llama_moe_cache::og_exact_verify_collect(int32_t seq_id, llama_moe_verify_armed & arm) {
+    return pimpl->og_exact_verify_collect(seq_id, arm);
+}
+
+void llama_moe_cache::og_exact_verify_detach(int32_t seq_id, uint64_t token) {
+    pimpl->og_exact_verify_detach(seq_id, token);
+}
+
+llama_moe_verify_tx_tracker & llama_moe_cache::verify_tracker() {
+    return pimpl->verify_tx;
+}
+
+void llama_moe_cache::og_exact_verify_cancel_all() {
+    pimpl->og_exact_verify_cancel_all();
+}
+
+bool llama_moe_cache::og_exact_verify_commit(int32_t seq_id, uint64_t token, int32_t n_accepted_rows) {
+    return pimpl->og_exact_verify_commit(seq_id, token, n_accepted_rows);
+}
+
+void llama_moe_cache::og_exact_verify_note_unsupported(int32_t reason, int32_t n_tokens, int32_t n_guaranteed, int32_t n_used) {
+    pimpl->og_exact_verify_note_unsupported(reason, n_tokens, n_guaranteed, n_used);
+}
+
 bool llama_moe_cache::og_enabled() const {
     for (const auto & p : pimpl->og_devs) {
         if (p && p->active_mode() == 1) { // pin-only (=2) keeps the regular lookups: nothing to check or wait for
@@ -5329,8 +6218,10 @@ void llama_moe_cache::og_check_result() {
         }
     }
 }
-
 void llama_moe_cache::og_prepare() {
+    // Blocker #5: NEVER infer acceptance from another graph starting; detach any active unclosed verify round
+    // (rolling back temporary execution-slot borrows with 0 credit) while preserving route rows for explicit commit.
+    pimpl->og_exact_verify_detach(-1, 0);
     bool any_pf = false;
     for (const auto & p : pimpl->og_devs) {
         if (p && p->prefetch_active()) {

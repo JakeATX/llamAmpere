@@ -10,6 +10,7 @@
 #include "llama-memory.h"
 #include "llama-mtp-vocab.h"
 #include "llama-moe-cache.h"
+#include "llama-moe-og-exact.h"
 #include "llama-peer-experts.h"
 #include "llama-d1.h"
 
@@ -298,7 +299,8 @@ struct llama_context {
                 const llama_ubatch & ubatch,
                     llm_graph_type   gtype,
             llama_memory_context_i * mctx,
-                       ggml_status & ret);
+                       ggml_status & ret,
+                              bool   allow_moe_verify = false);
 
     int encode(const llama_batch_ext & batch_inp);
     int decode(const llama_batch_ext & batch_inp);
@@ -658,6 +660,13 @@ public:
     int32_t   spec_leaf_skip = 0;
     llama_pos spec_leaf_pos  = -1;
     int32_t   spec_leaf_hits = 0;
+
+    // fork (NANO-EXACT-PF B5/S2/Blocker #5/#6): per-sequence armed verify metadata and submitted/detached owners
+    llama_moe_cache * get_moe_cache() const { return moe_cache.get(); }
+    bool     moe_verify_collect(const llama_ubatch & ubatch, const llm_graph_result & res);
+    uint64_t moe_verify_begin(llama_seq_id seq_id, int32_t n_guaranteed, int32_t n_total);
+    uint64_t moe_verify_begin_ex(llama_seq_id seq_id, int32_t n_skip_prefix, int32_t n_guaranteed, int32_t n_total, bool is_replay);
+    bool     moe_verify_commit(llama_seq_id seq_id, uint64_t token, int32_t n_accepted_rows);
 
 private:
     bool inkkv_dual_reserve_busy = false; // graph_reserve: INKKV v2 one- + several-sequence reserve in progress

@@ -2716,6 +2716,10 @@ void llm_graph_result::reset() {
     t_embd_pooled = nullptr;
     t_h_nextn     = nullptr;
     t_logits_ids  = nullptr;
+    moe_verify_routes.clear();
+    moe_verify_emitted         = false;
+    moe_verify_emitted_layers  = 0;
+    moe_verify_fallback_layers = 0;
 
     t_layer_inp.resize(LLAMA_MAX_LAYERS + 1);
     std::fill(t_layer_inp.begin(), t_layer_inp.end(), nullptr);
@@ -4091,9 +4095,18 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
 
     // fork (EXPMIX): deferred-reduce bank calls already have bank ids and skip the router/weights chain
     // so logits keeps a single consumer (preserving router fusion) and dead router ops are not emitted
-    const bool skip_router = moe_defer_reduce && selected_experts_in != nullptr && !weight_before_ffn &&
+    // fork (NANO-EXACT-PF): router-first exact prefetch pre-computes selected_experts_in + moe_early_weights
+    ggml_tensor * early_weights = moe_early_weights;
+    moe_early_weights = nullptr;
+    const bool use_early_router = early_weights != nullptr && selected_experts_in != nullptr && !weight_before_ffn &&
             moe_weights_override == nullptr && res->get_b1_ffn_phase() == 0 && !moe_split.on() &&
             !moe_bucket.on() && moe_hot.hot_map == nullptr;
+    if (use_early_router) {
+        weights = early_weights;
+    }
+    const bool skip_router = use_early_router || (moe_defer_reduce && selected_experts_in != nullptr && !weight_before_ffn &&
+            moe_weights_override == nullptr && res->get_b1_ffn_phase() == 0 && !moe_split.on() &&
+            !moe_bucket.on() && moe_hot.hot_map == nullptr);
     if (!skip_router) {
 
     if (probs_in == nullptr) {
@@ -4880,6 +4893,23 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
             cur = amax_src1.res;
         }
 
+        // fork (NANO-EXACT-PF Section 7.3, S3): once WAIT_UP is emitted, WAIT_DOWN handoff is mandatory
+        // so down_exps can never execute before ev_done.
+        ggml_tensor * mm_ids_down = mm_ids;
+        if (cached && moe_og_exact_wait_down != nullptr) {
+            ggml_tensor * up_slots_1d = moe_og_exact_wait_down;
+            const int32_t w_cache_il  = moe_og_exact_wait_down_il;
+            moe_og_exact_wait_down    = nullptr;
+            moe_og_exact_wait_down_il = -1;
+            ggml_build_forward_expand(gf, cur);
+            ggml_tensor * ogw_dn = moe_cache->og_exact_wait_down(ctx0, up_slots_1d, w_cache_il, selected_experts->ne[1], selected_experts->ne[0]);
+            GGML_ASSERT(ogw_dn != nullptr && "[NANO-EXACT-PF] S3: WAIT_DOWN construction failed after WAIT_UP was emitted");
+            ggml_backend_sched_set_tensor_backend(sched, ogw_dn, moe_cache->backend(w_cache_il));
+            cb(ogw_dn, "ffn_moe_og_exact_wait_down", il);
+            ggml_build_forward_expand(gf, ogw_dn);
+            mm_ids_down = ggml_reshape_2d(ctx0, ogw_dn, selected_experts->ne[0], selected_experts->ne[1]);
+        }
+
         // fork: direct path by default (CUDA-first). Metal-only L2 rescale when needed
         // (see llm_sched_needs_moe_f16_act_guard). Mathematically identity on Metal;
         // keeps f16 MUL_MAT_ID acts under 65504. Not combined with the upstream amax rescale.
@@ -4889,10 +4919,10 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
             ggml_tensor * col_l2 = ggml_sqrt(ctx0, ggml_sum_rows(ctx0, ggml_sqr(ctx0, cur))); // [1, n_expert_used, n_tokens]
             col_l2 = ggml_clamp(ctx0, col_l2, 1e-8f, 1e30f); // guard empty columns against div-by-zero
             ggml_tensor * cur_s = ggml_div(ctx0, ggml_scale(ctx0, cur, f16_safe), col_l2);
-            experts = build_lora_mm_id(down_exps, cur_s, ids, down_exps_s, mm_ids, cached); // [n_embd, n_expert_used, n_tokens]
+            experts = build_lora_mm_id(down_exps, cur_s, ids, down_exps_s, mm_ids_down, cached); // [n_embd, n_expert_used, n_tokens]
             experts = ggml_scale(ctx0, ggml_mul(ctx0, experts, col_l2), 1.0f/f16_safe);
         } else {
-            experts = build_lora_mm_id(down_exps, cur, ids, down_exps_s, mm_ids, cached); // [n_embd, n_expert_used, n_tokens]
+            experts = build_lora_mm_id(down_exps, cur, ids, down_exps_s, mm_ids_down, cached); // [n_embd, n_expert_used, n_tokens]
         }
         //ggml_prec_set_src(experts, GGML_PREC_BF16, 1); // (see TODO above)
         cb(experts, "ffn_moe_down", il);
@@ -5180,10 +5210,22 @@ llm_graph_moe_cache_slots llm_graph_context::build_moe_cache_slots(
     }
     // Always update per-layer decode_weights (cleared to nullptr on prompt batches so prefill is 100% lossless).
     moe_cache->set_decode_weights(cache_il, allow_ssd_skip ? weights : nullptr);
+    const bool want_verify = res->get_moe_verify_prefix() > 0;
+
+    // fork: fallback replay also needs the routes of layers without a slot map.
+    if (ubatch.verify_collect_ids) {
+        ggml_tensor * routes = ggml_cont(ctx0, selected_experts);
+        ggml_set_output(routes);
+        ggml_build_forward_expand(gf, routes);
+        res->moe_verify_routes.emplace_back(cache_il, routes);
+    }
 
     ggml_tensor * cpu_map  = cpu_part ? moe_cache->get_cpu_map(cache_il, selected_experts->ne[1]) : nullptr;
     ggml_tensor * slot_map = moe_cache->get_slot_map(cache_il, selected_experts->ne[1], selected_experts->ne[0], cpu_map != nullptr);
     if (slot_map == nullptr) {
+        if (want_verify) {
+            res->moe_verify_fallback_layers++;
+        }
         return { nullptr, nullptr };
     }
     for (ggml_tensor * w : { up_exps, gate_exps, down_exps, gate_up_exps }) {
@@ -5192,11 +5234,17 @@ llm_graph_moe_cache_slots llm_graph_context::build_moe_cache_slots(
         }
         ggml_tensor * experts = moe_cache->get_experts(w);
         if (experts == nullptr) {
+            if (want_verify) {
+                res->moe_verify_fallback_layers++;
+            }
             return { nullptr, nullptr };
         }
         // the device of the cache must compute the matmul, else the scheduler copies the cache to another backend
         ggml_tensor * b = ggml_new_tensor_3d(ctx0, GGML_TYPE_F32, experts->ne[0], w == down_exps ? selected_experts->ne[0] : 1, selected_experts->ne[1]);
         if (!ggml_backend_supports_op(moe_cache->backend(cache_il), ggml_mul_mat_id(ctx0, experts, b, selected_experts))) {
+            if (want_verify) {
+                res->moe_verify_fallback_layers++;
+            }
             return { nullptr, nullptr };
         }
     }
@@ -5206,6 +5254,38 @@ llm_graph_moe_cache_slots llm_graph_context::build_moe_cache_slots(
         ids_2d = ggml_cont(ctx0, ids_2d);
     }
 
+    // fork (NANO-EXACT-PF, LLAMA_NANO_EXACT_PF=1, S3): once EXACT_BEGIN has been emitted before attention,
+    // joining its copy stream is MANDATORY -- never silently fall through to ordinary demand resolution.
+    // When BEGIN carries down_bank in src[3] (Section 7.3 projection pipelining), emit WAIT_UP here so
+    // up_exps + activation overlap with down_exps copies, and hand off WAIT_DOWN to build_experts before down_exps.
+    ggml_tensor * exact_begin  = moe_og_exact_pending;
+    ggml_tensor * exact_ids_1d = moe_og_exact_ids_1d;
+    moe_og_exact_pending      = nullptr;
+    moe_og_exact_ids_1d       = nullptr;
+    moe_og_exact_wait_down    = nullptr;
+    moe_og_exact_wait_down_il = -1;
+    if (exact_begin != nullptr) {
+        GGML_ASSERT(cpu_map == nullptr && n_tokens == 1 && selected_experts->ne[0] <= GGML_MOE_OG_MAX_IDS &&
+                "[NANO-EXACT-PF] S3: mismatched graph state after EXACT_BEGIN was emitted");
+        const bool proj_pipe = (exact_begin->op_params[8] & GGML_MOE_OG_EXACT_FLAG_PROJ_PIPE) != 0;
+        if (proj_pipe) {
+            ggml_tensor * ogw_up = moe_cache->og_exact_wait_up(ctx0, exact_begin, cache_il, selected_experts->ne[1], selected_experts->ne[0], exact_ids_1d);
+            GGML_ASSERT(ogw_up != nullptr && "[NANO-EXACT-PF] S3: WAIT_UP construction failed after EXACT_BEGIN was emitted");
+            ggml_backend_sched_set_tensor_backend(sched, ogw_up, moe_cache->backend(cache_il));
+            cb(ogw_up, "ffn_moe_og_exact_wait_up", il);
+            ggml_build_forward_expand(gf, ogw_up);
+            moe_og_exact_wait_down    = ogw_up;
+            moe_og_exact_wait_down_il = cache_il;
+            return { ggml_reshape_2d(ctx0, ogw_up, selected_experts->ne[0], selected_experts->ne[1]), nullptr };
+        }
+        ggml_tensor * ogw = moe_cache->og_exact_wait(ctx0, exact_begin, cache_il, selected_experts->ne[1], selected_experts->ne[0], exact_ids_1d);
+        GGML_ASSERT(ogw != nullptr && "[NANO-EXACT-PF] S3: WAIT construction failed after EXACT_BEGIN was emitted");
+        ggml_backend_sched_set_tensor_backend(sched, ogw, moe_cache->backend(cache_il));
+        cb(ogw, "ffn_moe_og_exact_wait", il);
+        ggml_build_forward_expand(gf, ogw);
+        return { ggml_reshape_2d(ctx0, ogw, selected_experts->ne[0], selected_experts->ne[1]), nullptr };
+    }
+
     // fork (ONEGRAPH, LLAMA_MOE_ONEGRAPH=1): decode lookups read a device copy of the slot maps; a host worker serves
     // the misses, so no split starts here (nullptr when off or not applicable: the regular lookup below).
     // moe-onegraph.cu handles negative/sentinel masked B2 bucket IDs directly (outputting -1 with 0 misses),
@@ -5213,6 +5293,31 @@ llm_graph_moe_cache_slots llm_graph_context::build_moe_cache_slots(
     if (cpu_map == nullptr && n_tokens >= 1 && n_tokens <= 8 &&
             n_tokens * std::max(n_expert_used, selected_experts->ne[0]) <= moe_cache->og_id_limit()) {
         ggml_tensor * og_ids = ggml_reshape_1d(ctx0, ids_2d, ggml_nelements(ids_2d));
+        // fork (NANO-EXACT-PF B5/S1/S2/Blocker #5/#6): acceptance-aware verify & checkpoint-replay path uses
+        // normalized metadata from llm_graph_params (matching allow_reuse() verbatim; 0 when disabled/ineligible).
+        const int32_t v_guar   = res->get_moe_verify_prefix();
+        const int32_t v_skip   = res->get_moe_verify_skip_prefix();
+        const bool    v_replay = res->get_moe_verify_is_replay();
+        const bool v_shape_ok = v_skip >= 0 && v_skip <= GGML_MOE_OG_VERIFY_META_SKIP_MASK &&
+                ggml_moe_og_verify_shape_valid(n_tokens, v_guar,
+                        ggml_moe_og_verify_pack_meta(v_skip, v_replay ? 1 : 0)) != 0;
+        const int64_t n_spec_max = (v_shape_ok && !v_replay)
+            ? (n_tokens - v_guar) * selected_experts->ne[0] : 0;
+        if (v_shape_ok && ubatch.n_seqs_unq == 1 &&
+                n_spec_max <= moe_cache->og_exact_vstage_slots() &&
+                moe_cache->og_exact_verify_active(cache_il)) {
+            if (ggml_tensor * ogv = moe_cache->og_exact_verify(ctx0, og_ids, cache_il, selected_experts->ne[1], selected_experts->ne[0], v_guar, v_skip, v_replay)) {
+                ggml_backend_sched_set_tensor_backend(sched, ogv, moe_cache->backend(cache_il));
+                cb(ogv, "ffn_moe_og_exact_verify", il);
+                ggml_build_forward_expand(gf, ogv);
+                res->moe_verify_emitted = true;
+                res->moe_verify_emitted_layers++;
+                return { ggml_reshape_2d(ctx0, ogv, selected_experts->ne[0], selected_experts->ne[1]), nullptr };
+            }
+        }
+        if (want_verify) {
+            res->moe_verify_fallback_layers++;
+        }
         if (ggml_tensor * og = moe_cache->og_slots(ctx0, og_ids, cache_il, selected_experts->ne[1], selected_experts->ne[0])) {
             ggml_backend_sched_set_tensor_backend(sched, og, moe_cache->backend(cache_il));
             cb(og, "ffn_moe_og_slots", il);
@@ -5225,6 +5330,8 @@ llm_graph_moe_cache_slots llm_graph_context::build_moe_cache_slots(
             }
             return { slots, nullptr };
         }
+    } else if (want_verify) {
+        res->moe_verify_fallback_layers++;
     }
 
     if (early_only) {

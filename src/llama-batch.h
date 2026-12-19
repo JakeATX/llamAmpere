@@ -109,6 +109,15 @@ struct llama_ubatch {
     // TREELITE-b (llama-spec-leaf.h): > 0 = the last row is a tree leaf that does not see the leaf_skip rows before
     // it. Only llama_context::process_ubatch sets it, on its own copy of the ubatch (llama_spec_leaf_set); 0 = a chain
     int32_t leaf_skip = 0;
+
+    // fork (NANO-EXACT-PF B5/S2/Blocker #6): explicit verify / checkpoint-replay metadata set ONLY by
+    // llama_moe_verify_begin_v2() or llama_moe_verify_begin_ex(). 0 = ordinary batch; >= 1 = guaranteed newly accepted rows
+    // [verify_skip_prefix .. verify_skip_prefix + verify_guaranteed), with [0..verify_skip_prefix)
+    // already-accounted replay prefix (never credited) and rows after speculative until commit.
+    int32_t verify_guaranteed  = 0;
+    int32_t verify_skip_prefix = 0;
+    bool    verify_is_replay   = false;
+    bool    verify_collect_ids = false;
 };
 
 // crash if a mixed ubatch reaches code that expects only tokens or only embd

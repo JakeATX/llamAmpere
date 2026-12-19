@@ -51,6 +51,7 @@ struct llama_context::b1_warm_job {
 #include "llama-mtp-chain-sample.h"
 #include "llama-moe-cache.h"
 #include "llama-moe-cache-policy.h"
+#include "llama-moe-og-exact.h"
 #include "llama-ink-stream.h"
 #include "llama-ub-step.h"
 #include "llama-smallfit.h"
@@ -737,6 +738,7 @@ static llama_memory_recurrent * llama_fold_mem_recr(llama_memory_i * mem) {
 
 llama_context::llama_context(const llama_model & model, llama_context_params params) :
     model(model),
+    cparams(),
     cvec(std::make_unique<llama_adapter_cvec>()),
     loras(std::make_unique<llama_adapter_loras>()),
     // MTP uses the embd input for the hidden state
@@ -9594,7 +9596,8 @@ static bool pp_phase_on() {
 llm_graph_result * llama_context::process_ubatch(const llama_ubatch &     ubatch_in,
                                                  llm_graph_type           gtype,
                                                  llama_memory_context_i * mctx,
-                                                 ggml_status &            ret) {
+                                                 ggml_status &            ret,
+                                                 bool                     allow_moe_verify) {
     LLAMA_HOSTPROF_SCOPE(model.arch == LLM_ARCH_DFLASH ? "dft.ubatch" : "tgt.ubatch");
     auto * bookkeep_perf = llama_bookkeep_context_bucket(cparams.ctx_type);
     llama_bookkeep_stage_timer bookkeep_stage(bookkeep_perf ? &bookkeep_perf->memory_init_layout_host_us : nullptr);
@@ -9602,6 +9605,7 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch &     ubatch
     // own, untagged ubatch: the leaf is stored like any other row). Not armed (always, unless llama_spec_leaf_set
     // was called): the reference below is the caller's ubatch
     llama_ubatch ubatch_leaf;
+    bool use_ubatch_copy = false;
     if (spec_leaf_skip > 0 && !b1_cur.active && mctx != nullptr && ubatch_in.n_seqs == 1 && ubatch_in.n_pos == 1 &&
             ubatch_in.token != nullptr && !ubatch_in.is_mixed() &&
             llama_spec_leaf_layout::valid((int32_t) ubatch_in.n_tokens, spec_leaf_skip) &&
@@ -9609,8 +9613,63 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch &     ubatch
         ubatch_leaf = ubatch_in;
         ubatch_leaf.leaf_skip = spec_leaf_skip;
         spec_leaf_hits++;
+        use_ubatch_copy = true;
     }
-    const llama_ubatch & ubatch = ubatch_leaf.leaf_skip > 0 ? ubatch_leaf : ubatch_in;
+    // fork (NANO-EXACT-PF B5/S2/Blocker #5/#6/Should-Fix #1): bind verification strictly to a complete single-ubatch,
+    // single-sequence decode after preflighting every cached routed layer against get_slot_map()/max_batch/banks.
+    llama_moe_verify_submitted verify_pending_this_ubatch;
+    if (moe_cache != nullptr && moe_cache->og_exact_verify_enabled() && !moe_cache->verify_tracker().armed_by_seq.empty()) {
+        int32_t reject_reason = LLAMA_MOE_VR_NONE;
+        const bool single_seq = (ubatch_in.n_seqs == 1 && ubatch_in.n_seqs_unq == 1);
+        const bool eligible_base = !b1_cur.active && mctx != nullptr && !ubatch_in.is_mixed();
+        const int32_t n_used_max = (int32_t) model.hparams.n_expert_used_max();
+        bool    cache_preflight_ok     = true;
+        int32_t cache_preflight_reason = LLAMA_MOE_VR_NONE;
+        int32_t armed_guar             = 1;
+        if (allow_moe_verify && single_seq && eligible_base && ubatch_in.seq_id_unq != nullptr) {
+            const auto ait = moe_cache->verify_tracker().armed_by_seq.find(ubatch_in.seq_id_unq[0]);
+            if (ait != moe_cache->verify_tracker().armed_by_seq.end()) {
+                armed_guar = ait->second.n_guaranteed;
+                cache_preflight_ok = moe_cache->og_exact_verify_preflight(
+                        (int32_t) ubatch_in.n_tokens,
+                        ait->second.n_skip_prefix,
+                        ait->second.n_guaranteed,
+                        n_used_max,
+                        ait->second.is_replay,
+                        cache_preflight_reason);
+            }
+        }
+        bool collect = false;
+        const int32_t eff_vguar = moe_cache->verify_tracker().bind_ubatch(
+                allow_moe_verify,
+                single_seq,
+                ubatch_in.seq_id_unq,
+                (int32_t) ubatch_in.n_seqs_unq,
+                (int32_t) ubatch_in.n_tokens,
+                eligible_base,
+                n_used_max,
+                moe_cache->og_exact_vstage_slots(),
+                moe_cache->og_exact_min_live_slots(),
+                verify_pending_this_ubatch,
+                reject_reason,
+                cache_preflight_ok,
+                cache_preflight_reason,
+                &collect);
+        if (collect || eff_vguar > 0) {
+            if (!use_ubatch_copy) {
+                ubatch_leaf = ubatch_in;
+                use_ubatch_copy = true;
+            }
+            ubatch_leaf.verify_collect_ids = collect;
+            ubatch_leaf.verify_guaranteed  = eff_vguar;
+            ubatch_leaf.verify_skip_prefix = verify_pending_this_ubatch.n_skip_prefix;
+            ubatch_leaf.verify_is_replay   = verify_pending_this_ubatch.is_replay;
+        }
+        if (reject_reason != LLAMA_MOE_VR_NONE) {
+            moe_cache->og_exact_verify_note_unsupported(reject_reason, (int32_t) ubatch_in.n_tokens, armed_guar, n_used_max);
+        }
+    }
+    const llama_ubatch & ubatch = use_ubatch_copy ? ubatch_leaf : ubatch_in;
     // [MU-GROUPS] GGML_CUDA_MU_GROUPS=1 / GGML_CUDA_MU_GROUPS_DRAFT=1 (default off): tell the CUDA backend how many equal-length sequences this ubatch
     // holds (their rows are contiguous per sequence), so a 9..32-row op is cut into one row group per sequence
     {
@@ -10242,12 +10301,42 @@ build_graph:
                     (long long) llama_host_lite1_rows(), ubatch.n_tokens);
         }
     }
+    if (verify_pending_this_ubatch.active) {
+        const bool graph_fallback = !res->moe_verify_emitted || res->moe_verify_fallback_layers > 0;
+        if (graph_fallback) {
+            moe_cache->og_exact_verify_note_unsupported(LLAMA_MOE_VR_GRAPH, ubatch.n_tokens,
+                    verify_pending_this_ubatch.n_guaranteed, model.hparams.n_expert_used_max());
+            ret = GGML_STATUS_FAILED;
+            return nullptr;
+        }
+        moe_cache->verify_tracker().pending_submit = verify_pending_this_ubatch;
+    } else if (ubatch.verify_collect_ids) {
+        // Generation zero borrows the normal execution slots without taking ownership of any sequence.
+        moe_cache->verify_tracker().pending_submit = { true, -1, 0, 0, 1, (int32_t) ubatch.n_tokens, true };
+    }
     const auto status = graph_compute(res->get_gf(), ubatch.n_tokens > 1, cpu_lite);
+    if (verify_pending_this_ubatch.active || ubatch.verify_collect_ids) {
+        moe_cache->verify_tracker().pending_submit = {};
+    }
+    if (ubatch.verify_collect_ids) {
+        // fork: drain the route outputs without clearing sched_sync_pending before decode queues logits and NextN copies.
+        ggml_backend_sched_synchronize(sched.get());
+        moe_cache->og_check_result();
+        moe_cache->og_exact_verify_detach(-1, 0);
+        if (status == GGML_STATUS_SUCCESS && !moe_verify_collect(ubatch, *res)) {
+            LLAMA_LOG_ERROR("%s: incomplete expert routes for verification fallback\n", __func__);
+            ret = GGML_STATUS_FAILED;
+            return nullptr;
+        }
+    }
     bookkeep_stage.next(nullptr);
     if (b1_cur.active) {
         b1_pp_submit_us += ggml_time_us() - pp_submit_t0;
     }
     if (status != GGML_STATUS_SUCCESS) {
+        if (verify_pending_this_ubatch.active) {
+            moe_verify_commit(verify_pending_this_ubatch.seq_id, verify_pending_this_ubatch.token, 0);
+        }
         LLAMA_LOG_ERROR("%s: failed to compute graph, compute status: %d\n", __func__, status);
         ret = status;
         return nullptr;
@@ -14329,9 +14418,10 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
         if (moe_cache && ubatch.data) {
             moe_cache->verify_batch(ubatch.data->batch_idxs);
         }
+        const bool single_ubatch_decode = (b1_mode == 0 && n_tokens_prev == 0 && ubatch.n_tokens == n_tokens_all);
         const int64_t t_compute0 = b1_mode == 1 ? ggml_time_us() : 0;
         const auto * res = (ubatch_abort || mtp_ig_prep_fail) ? nullptr :
-                process_ubatch(ubatch, ctx_type_to_graph_type(cparams.ctx_type), mctx.get(), status);
+                process_ubatch(ubatch, ctx_type_to_graph_type(cparams.ctx_type), mctx.get(), status, single_ubatch_decode);
         if (b1_mode == 1) {
             const int64_t compute_us = ggml_time_us() - t_compute0;
             b1_compute_submit_us += compute_us;
@@ -17122,6 +17212,17 @@ llm_graph_params llama_context::graph_params(llm_graph_result *             res,
     p.draft_vocab_backend = draft_vocab.ids ? draft_vocab_tsplit_backend : nullptr;
     p.mtp_tok_row = mtp_pipe.active;
     p.moe_onepath_live = ggml_moe_bank_onepath_live();
+    p.moe_verify_prefix = llama_moe_og_effective_verify_prefix(
+            moe_cache != nullptr && moe_cache->og_exact_verify_enabled(),
+            ubatch.verify_guaranteed,
+            (int32_t) ubatch.n_tokens,
+            (int32_t) ubatch.n_seqs_unq,
+            (int32_t) model.hparams.n_expert_used_max(),
+            moe_cache != nullptr ? moe_cache->og_exact_vstage_slots() : 0,
+            ubatch.verify_skip_prefix,
+            ubatch.verify_is_replay);
+    p.moe_verify_skip_prefix = p.moe_verify_prefix > 0 ? ubatch.verify_skip_prefix : 0;
+    p.moe_verify_is_replay   = p.moe_verify_prefix > 0 && ubatch.verify_is_replay;
     p.gdn_state_dst = &gdn_state_dst_stats;
     p.weight_remap = draft_one_card_weights.empty() ? nullptr : &draft_one_card_weights;
     p.cvec_version = cvec ? cvec->get_version() : 0;
@@ -17276,7 +17377,23 @@ ggml_status llama_context::graph_compute(ggml_cgraph * gf, bool batched, bool cp
 
     copy_experts.reset();
     if (moe_cache) {
+        llama_moe_verify_submitted det_sub;
+        if (moe_cache->verify_tracker().detach_submitted_for_intervening_graph(det_sub)) {
+            if (sched_sync_pending) {
+                synchronize();
+            }
+            moe_cache->og_exact_verify_detach(det_sub.seq_id, det_sub.token);
+        }
         moe_cache->og_prepare(); // fork (ONEGRAPH): no-op unless LLAMA_MOE_ONEGRAPH=1
+        if (moe_cache->verify_tracker().pending_submit.active) {
+            const llama_moe_verify_submitted sub = moe_cache->verify_tracker().pending_submit;
+            moe_cache->verify_tracker().pending_submit = {};
+            moe_cache->og_exact_verify_submit(sub.seq_id, sub.token, sub.n_guaranteed, sub.n_total,
+                    sub.n_skip_prefix, sub.is_replay);
+            if (sub.token != 0) {
+                moe_cache->verify_tracker().mark_submitted(sub);
+            }
+        }
     }
     ggml_h2d_budget_round(); // HOSTKV08-INK: no-op unless GGML_H2D_BUDGET_MIB is set
 
@@ -20804,6 +20921,119 @@ bool llama_tree1seq_commit(llama_context * ctx, llama_seq_id seq, const int32_t 
         return hyb->tree1seq_commit(ctx, seq, path_cols, n);
     }
     return false;
+}
+
+// fork: collect the original router decisions after ordinary execution, including uncached large batches.
+bool llama_context::moe_verify_collect(const llama_ubatch & ubatch, const llm_graph_result & res) {
+    std::vector<llama_moe_verify_routes> batch;
+    for (const auto & entry : res.moe_verify_routes) {
+        const auto * t = entry.second;
+        if (t->type != GGML_TYPE_I32 || !ggml_is_contiguous(t) || ggml_nrows(t) != ubatch.n_tokens) {
+            return false;
+        }
+        batch.push_back({ entry.first, (int32_t) t->ne[0], {} });
+        auto & ids = batch.back().ids;
+        ids.resize(ggml_nelements(t));
+        ggml_backend_tensor_get(t, ids.data(), 0, ids.size() * sizeof(int32_t));
+    }
+    auto & tracker = moe_cache->verify_tracker();
+    std::map<int32_t, std::vector<int32_t>> rows_by_owner;
+    for (uint32_t r = 0; r < ubatch.n_tokens; ++r) {
+        int32_t owner;
+        if (!tracker.collection_owner(ubatch.seq_id[r], ubatch.n_seq_id[r], owner)) {
+            return false;
+        }
+        rows_by_owner[owner].push_back(r);
+    }
+    for (const auto & [seq, rows] : rows_by_owner) {
+        auto it = tracker.armed_by_seq.find(seq);
+        const bool demand = it == tracker.armed_by_seq.end();
+        llama_moe_verify_armed ordinary;
+        if (demand) {
+            ordinary.token = tracker.next_token++;
+            ordinary.n_total = ordinary.n_guaranteed = (int32_t) rows.size();
+        }
+        auto & arm = demand ? ordinary : it->second;
+        if (!arm.append(batch, rows)) {
+            return false;
+        }
+        if (arm.collected < arm.n_total) {
+            continue;
+        }
+        if (!moe_cache->og_exact_verify_collect(seq, arm)) {
+            return false;
+        }
+        if (demand) {
+            if (!moe_cache->og_exact_verify_commit(seq, arm.token, arm.n_total)) {
+                return false;
+            }
+        } else {
+            tracker.detached_by_token[arm.token] = { true, seq, arm.token, arm.n_skip_prefix,
+                    arm.n_guaranteed, arm.n_total, arm.is_replay };
+            tracker.armed_by_seq.erase(it);
+        }
+    }
+    return !batch.empty();
+}
+
+uint64_t llama_context::moe_verify_begin_ex(llama_seq_id seq_id, int32_t n_skip_prefix, int32_t n_guaranteed, int32_t n_total, bool is_replay) {
+    // Blocker #2: verify/replay hooks MUST be completely inert unless verify is explicitly active.
+    if (!moe_cache || !moe_cache->og_exact_verify_enabled()) {
+        return 0;
+    }
+    // Blocker #5/#6: arming seq_id returns a fresh monotonic token and never overwrites other sequences.
+    // Any uncommitted prior transaction leaked by this SAME seq_id is explicitly cancelled (0 acceptance, NEVER -1).
+    std::vector<llama_moe_verify_submitted> leaked;
+    const uint64_t tok = moe_cache->verify_tracker().arm_ex(seq_id, n_skip_prefix, n_guaranteed, n_total, is_replay, &leaked);
+    if (!leaked.empty()) {
+        if (sched_sync_pending) {
+            synchronize();
+        }
+        for (const auto & prev : leaked) {
+            moe_cache->og_exact_verify_commit(prev.seq_id, prev.token, 0);
+        }
+    }
+    return tok;
+}
+
+uint64_t llama_context::moe_verify_begin(llama_seq_id seq_id, int32_t n_guaranteed, int32_t n_total) {
+    return moe_verify_begin_ex(seq_id, 0, n_guaranteed, n_total, false);
+}
+
+bool llama_context::moe_verify_commit(llama_seq_id seq_id, uint64_t token, int32_t n_accepted_rows) {
+    // Blocker #2: verify hooks MUST be completely inert unless verify is explicitly active.
+    if (!moe_cache || !moe_cache->og_exact_verify_enabled() || token == 0 || n_accepted_rows < 0) {
+        return false;
+    }
+    // Blocker #5/#6: require exact (seq_id, token) match; reject stale/unrelated tokens without disturbing other owners.
+    llama_moe_verify_submitted sub;
+    llama_moe_verify_submitted rollback;
+    if (!moe_cache->verify_tracker().prepare_commit(seq_id, token, n_accepted_rows, sub, rollback)) {
+        return false;
+    }
+    if (!sub.active) {
+        return n_accepted_rows == 0; // no complete submission to credit
+    }
+    // Synchronize submitted GPU work before draining worker & committing so async commits never return early.
+    if (sched_sync_pending) {
+        synchronize();
+    }
+    if (rollback.active) {
+        moe_cache->og_exact_verify_detach(rollback.seq_id, rollback.token);
+    }
+    return moe_cache->og_exact_verify_commit(sub.seq_id, sub.token, n_accepted_rows);
+}
+
+uint64_t llama_moe_verify_begin_v2(struct llama_context * ctx, llama_seq_id seq_id, int32_t n_guaranteed, int32_t n_total) {
+    return ctx ? ctx->moe_verify_begin(seq_id, n_guaranteed, n_total) : 0;
+}
+
+uint64_t llama_moe_verify_begin_ex(struct llama_context * ctx, llama_seq_id seq_id, int32_t n_skip_prefix, int32_t n_guaranteed, int32_t n_total, bool is_replay) {
+    return ctx ? ctx->moe_verify_begin_ex(seq_id, n_skip_prefix, n_guaranteed, n_total, is_replay) : 0;
+}
+
+bool llama_moe_verify_commit_v2(struct llama_context * ctx, llama_seq_id seq_id, uint64_t token, int32_t n_accepted_rows) {
+    return ctx ? ctx->moe_verify_commit(seq_id, token, n_accepted_rows) : false;
 }
 
 int32_t llama_gdn_fold_ahead(llama_context * ctx, const llama_seq_id * seqs, int32_t n_seqs) {

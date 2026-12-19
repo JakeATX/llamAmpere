@@ -219,6 +219,7 @@
 #include "ggml-cuda/hotcold-head.cuh"
 #include "ggml-cuda/moe-onegraph.cuh"
 #include "ggml-moe-onegraph.h"
+#include "ggml-cuda/moe-og-exact.cuh"
 #include "ggml-cuda/elastic-buf.cuh"
 #include "ggml-cuda/prefill-glue.cuh"
 #include "ggml-cuda/dspine-ops.cuh"
@@ -1896,6 +1897,7 @@ ggml_backend_cuda_context::~ggml_backend_cuda_context() {
     ggml_cuda_prefill_glue_free(this);
     ggml_cuda_moe_prefill_var_free(this);
     ggml_cuda_q8_cache_side_free(this);
+    ggml_cuda_moe_og_exact_free(this);
     ggml_cuda_exl3_ctx_free(this);
     ggml_cuda_routergate_ctx_free(this);
     ggml_cuda_router_union_ctx_free(this);
@@ -8732,7 +8734,7 @@ static bool ggml_cuda_graph_update_required(ggml_backend_cuda_context * cuda_ctx
     return res;
 }
 
-static void ggml_cuda_graph_instantiate_exec(cudaGraphExec_t * instance, cudaGraph_t cuda_graph) {
+static void ggml_cuda_graph_instantiate_exec(cudaGraphExec_t * instance, cudaGraph_t cuda_graph, bool use_exact_prio = false) {
 #if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA) && CUDART_VERSION >= 11070
     // fork MOEGAP: GGML_CUDA_GRAPH_NODE_PRIORITY=1 (default off) keeps the priority each kernel was captured
     // with. Without it a replayed graph runs every node at one priority, so the hit-first expert copies (captured
@@ -8742,11 +8744,12 @@ static void ggml_cuda_graph_instantiate_exec(cudaGraphExec_t * instance, cudaGra
         const char * v = std::getenv("GGML_CUDA_GRAPH_NODE_PRIORITY");
         return v && std::strcmp(v, "1") == 0;
     }();
-    if (node_prio || ggml_cuda_moe_table_prefetch_enabled()) {
+    if (node_prio || ggml_cuda_moe_table_prefetch_enabled() || use_exact_prio) {
         CUDA_CHECK(cudaGraphInstantiateWithFlags(instance, cuda_graph, cudaGraphInstantiateFlagUseNodePriority));
         return;
     }
 #else
+    GGML_UNUSED(use_exact_prio);
     if (ggml_cuda_moe_table_prefetch_enabled()) {
         GGML_ABORT("GGML_MOE_TABLE_PREFETCH requires CUDA >= 11.7 for captured node priorities");
     }
@@ -8754,8 +8757,8 @@ static void ggml_cuda_graph_instantiate_exec(cudaGraphExec_t * instance, cudaGra
     CUDA_CHECK(cudaGraphInstantiate(instance, cuda_graph, NULL, NULL, 0));
 }
 
-static void ggml_cuda_graph_instantiate_impl(ggml_cuda_graph * graph) {
-    ggml_cuda_graph_instantiate_exec(&graph->instance, graph->graph);
+static void ggml_cuda_graph_instantiate_impl(ggml_cuda_graph * graph, bool use_exact_prio = false) {
+    ggml_cuda_graph_instantiate_exec(&graph->instance, graph->graph, use_exact_prio);
 }
 
 // [HOSTGAP08] GGML_CUDA_GRAPH_LOG=1 also logs the device memory each instantiate takes (cudaMemGetInfo before/after,
@@ -8765,10 +8768,12 @@ static void ggml_cuda_graph_instantiate(
         ggml_cuda_graph * graph,
         const ggml_backend_cuda_context * cuda_ctx = nullptr,
         uint64_t graph_key = 0) {
+    const bool use_exact_prio = ggml_cuda_moe_og_exact_ctx_has_graph(cuda_ctx) ||
+            ggml_cuda_moe_og_exact_graph_key_has_prio(cuda_ctx, graph_key);
     const bool log_on  = ggml_cuda_graph_log_on();
     const bool measure = cuda_ctx != nullptr && ggml_cuda_graph_mem_should_measure(cuda_ctx, graph_key);
     if (!log_on && !measure) {
-        ggml_cuda_graph_instantiate_impl(graph);
+        ggml_cuda_graph_instantiate_impl(graph, use_exact_prio);
         return;
     }
     size_t free0 = 0, free1 = 0, total = 0;
@@ -8776,7 +8781,7 @@ static void ggml_cuda_graph_instantiate(
     if (!got0) {
         (void) cudaGetLastError();
     }
-    ggml_cuda_graph_instantiate_impl(graph);
+    ggml_cuda_graph_instantiate_impl(graph, use_exact_prio);
     const bool got1 = got0 && cudaMemGetInfo(&free1, &total) == cudaSuccess;
     if (got0 && !got1) {
         (void) cudaGetLastError();
@@ -8828,7 +8833,7 @@ static void ggml_cuda_graph_update_executable(ggml_backend_cuda_context * cuda_c
         (void)cudaGetLastError();
         CUDA_CHECK(cudaGraphExecDestroy(graph->instance));
         graph->instance = nullptr;
-        ggml_cuda_graph_instantiate(graph);
+        ggml_cuda_graph_instantiate(graph, cuda_ctx, graph_key);
     } else {
         GGML_ASSERT(stat == cudaSuccess);
     }
@@ -9301,10 +9306,12 @@ static void ggml_cuda_graph_share_detach(ggml_cuda_graph * graph) {
 // update the shared executable to this graph's parameters (graph->instance then points at it). An executable a failed
 // update destroyed is re-created here from this graph's own capture. When the update fails, the executable is destroyed
 // (its contents are unknown, as upstream treats a failed update; the next holder re-creates it) and false is returned.
-static bool ggml_cuda_graph_share_update(ggml_cuda_graph * graph) {
+static bool ggml_cuda_graph_share_update(const ggml_backend_cuda_context * cuda_ctx, ggml_cuda_graph * graph, uint64_t graph_key) {
     ggml_cuda_graph_shared_exec * sx = graph->share.get();
     if (sx->exec == nullptr) {
-        ggml_cuda_graph_instantiate_exec(&sx->exec, graph->graph);
+        const bool use_exact_prio = ggml_cuda_moe_og_exact_ctx_has_graph(cuda_ctx) ||
+                ggml_cuda_moe_og_exact_graph_key_has_prio(cuda_ctx, graph_key);
+        ggml_cuda_graph_instantiate_exec(&sx->exec, graph->graph, use_exact_prio);
         sx->loaded_id   = graph->share_id;
         graph->instance = sx->exec;
         g_graph_share_stats.recreated++;
@@ -9335,7 +9342,7 @@ static bool ggml_cuda_graph_share_update(ggml_cuda_graph * graph) {
 
 // before a launch without a capture: make the shared executable hold this graph's parameters; when that fails the graph
 // gets a private executable
-static void ggml_cuda_graph_share_load(ggml_cuda_graph * graph, uint64_t graph_key) {
+static void ggml_cuda_graph_share_load(const ggml_backend_cuda_context * cuda_ctx, ggml_cuda_graph * graph, uint64_t graph_key) {
     if (!graph->share) {
         return;
     }
@@ -9343,12 +9350,12 @@ static void ggml_cuda_graph_share_load(ggml_cuda_graph * graph, uint64_t graph_k
         graph->instance = graph->share->exec; // another holder may have re-created it
         return;
     }
-    if (ggml_cuda_graph_share_update(graph)) {
+    if (ggml_cuda_graph_share_update(cuda_ctx, graph, graph_key)) {
         return;
     }
     const uint64_t cls = graph->share_class;
     ggml_cuda_graph_share_detach(graph);
-    ggml_cuda_graph_instantiate(graph);
+    ggml_cuda_graph_instantiate(graph, cuda_ctx, graph_key);
     g_graph_share_stats.fallback++;
     ggml_cuda_graph_share_log("update failed, private executable for", graph_key, cls);
 }
@@ -9357,15 +9364,24 @@ static void ggml_cuda_graph_share_load(ggml_cuda_graph * graph, uint64_t graph_k
 // else join the executable of the graph's topology class, or start one
 static void ggml_cuda_graph_share_bind(ggml_backend_cuda_context * cuda_ctx, ggml_cuda_graph * graph, uint64_t graph_key) {
     static std::atomic<uint64_t> next_id{1};
-    if (graph->share && ggml_cuda_graph_share_update(graph)) {
+    const bool use_exact_prio = ggml_cuda_moe_og_exact_ctx_has_graph(cuda_ctx);
+    ggml_cuda_moe_og_exact_mark_graph_key(cuda_ctx, graph_key, use_exact_prio);
+    if (graph->share && ggml_cuda_graph_share_update(cuda_ctx, graph, graph_key)) {
         return;
     }
     ggml_cuda_graph_share_detach(graph);
     graph->share_id = next_id++;
-    const uint64_t cls = ggml_cuda_graph_topology_class(graph->graph);
+    uint64_t cls = ggml_cuda_graph_topology_class(graph->graph);
     if (cls == 0) {
         ggml_cuda_graph_instantiate(graph, cuda_ctx, graph_key);
         return;
+    }
+    if (use_exact_prio) {
+        // Keep priority-flagged exact-PF executables partitioned from non-priority shared executables.
+        cls ^= 0x9e3779b97f4a7c15ULL;
+        if (cls == 0) {
+            cls = 1;
+        }
     }
     std::weak_ptr<ggml_cuda_graph_shared_exec> & slot = cuda_ctx->graph_share[cls];
     if (auto sx = slot.lock()) {
@@ -9374,11 +9390,11 @@ static void ggml_cuda_graph_share_bind(ggml_backend_cuda_context * cuda_ctx, ggm
         graph->share_class = cls;
         g_graph_share_stats.attach++;
         ggml_cuda_graph_share_log("attach", graph_key, cls);
-        if (ggml_cuda_graph_share_update(graph)) {
+        if (ggml_cuda_graph_share_update(cuda_ctx, graph, graph_key)) {
             cuda_ctx->fusion_stats.cuda_graph_share_attaches++;
         } else {
             ggml_cuda_graph_share_detach(graph);   // same class but the update failed: private executable
-            ggml_cuda_graph_instantiate(graph);
+            ggml_cuda_graph_instantiate(graph, cuda_ctx, graph_key);
             g_graph_share_stats.fallback++;
             ggml_cuda_graph_share_log("update failed, private executable for", graph_key, cls);
         }
@@ -9458,7 +9474,7 @@ static void ggml_cuda_graph_chunk_launch(ggml_backend_cuda_context * cuda_ctx, g
     GGML_ASSERT(k <= graph->chunk_tail.size());
     if (k == graph->chunk_tail.size()) {
         graph->chunk_tail.push_back(nullptr);
-        ggml_cuda_graph_instantiate_exec(&graph->chunk_tail[k], cuda_graph);
+        ggml_cuda_graph_instantiate_exec(&graph->chunk_tail[k], cuda_graph, ggml_cuda_moe_og_exact_ctx_has_graph(cuda_ctx));
     } else {
 #if CUDART_VERSION >= 12000
         cudaGraphExecUpdateResultInfo result_info;
@@ -9472,7 +9488,7 @@ static void ggml_cuda_graph_chunk_launch(ggml_backend_cuda_context * cuda_ctx, g
             (void) cudaGetLastError();
             CUDA_CHECK(cudaGraphExecDestroy(graph->chunk_tail[k]));
             graph->chunk_tail[k] = nullptr;
-            ggml_cuda_graph_instantiate_exec(&graph->chunk_tail[k], cuda_graph);
+            ggml_cuda_graph_instantiate_exec(&graph->chunk_tail[k], cuda_graph, ggml_cuda_moe_og_exact_ctx_has_graph(cuda_ctx));
         } else {
             GGML_ASSERT(stat == cudaSuccess);
         }
@@ -23766,6 +23782,8 @@ static void ggml_cuda_shexp_side_events_ensure(const ggml_backend_cuda_context *
 
 static std::atomic<size_t> g_cuda_aux_last_runs{0};
 static std::atomic<uint64_t> g_cuda_graph_replays{0};
+static thread_local bool g_track_og_replays = false;
+static thread_local uint64_t g_og_replays[GGML_MOE_OG_MODE_EXACT_VERIFY + 1] = {};
 #if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
 static thread_local bool g_cuda_test_aux_global_capture = false;
 #endif
@@ -24620,7 +24638,7 @@ static bool ggml_cuda_graph_evaluate_and_capture(
             if (fchunk_on && use_cuda_graph && cuda_graph_update_required && chunk_graph != nullptr) {
                 fchunk_env_ok = stream_ctx.concurrent_events.empty() && !should_launch_concurrent_events &&
                     kv_stream_runtimes.empty() && !ggml_cuda_moe_table_prefetch_enabled() &&
-                    !ggml_cuda_lsa_j3_graphs() &&
+                    !ggml_cuda_lsa_j3_graphs() && !ggml_cuda_moe_og_exact_ctx_has_graph(cuda_ctx) &&
                     ggml_cuda_moe_cache_device_capture_generation(cuda_ctx->device) == 0 &&
                     cuda_ctx->curr_stream_no == 0;
                 fchunk_active = fchunk_env_ok && chunk_graph->chunk_state == 2;
@@ -24647,7 +24665,8 @@ static bool ggml_cuda_graph_evaluate_and_capture(
                 }
 #ifdef USE_CUDA_GRAPH
                 if (((i >= chunk_next && i + 32 <= cgraph->n_nodes) || (lsa_cut && ggml_cuda_lsa_ahead_cut_at(cgraph, i))) &&
-                        demand_join == INT_MAX && !is_concurrent_event_active && shexp_state == 0 && cuda_ctx->curr_stream_no == 0) {
+                        demand_join == INT_MAX && !is_concurrent_event_active && shexp_state == 0 && cuda_ctx->curr_stream_no == 0 &&
+                        !ggml_cuda_moe_og_exact_pending(*cuda_ctx)) {
                     const int cut = ggml_cuda_graph_capture_cut_ok(cuda_ctx->stream());
                     if (cut < 0) {
                         chunk_graph->chunk_state = -1;  // a side stream is open here: this graph stays whole from now on
@@ -25193,6 +25212,7 @@ static bool ggml_cuda_graph_evaluate_and_capture(
             host_block.end("conv_ring_finish", nullptr);
             host_block.begin();
             ggml_cuda_moe_cache_hf_graph_end(*cuda_ctx);
+            ggml_cuda_moe_og_exact_graph_end(*cuda_ctx);
             host_block.end("moe_cache_hf_graph_end", nullptr);
 #if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
             if (ggml_cuda_moe_table_prefetch_enabled()) {
@@ -25330,13 +25350,15 @@ static bool ggml_cuda_graph_evaluate_and_capture(
                 if (graph->instance == nullptr || cuda_graph_update_required) {
                     ggml_cuda_graph_share_bind(cuda_ctx, graph, graph_key);
                 } else {
-                    ggml_cuda_graph_share_load(graph, graph_key);
+                    ggml_cuda_graph_share_load(cuda_ctx, graph, graph_key);
                 }
             } else {
                 if (graph->instance == nullptr) { // Create executable graph from captured graph.
+                    ggml_cuda_moe_og_exact_mark_graph_key(cuda_ctx, graph_key, ggml_cuda_moe_og_exact_ctx_has_graph(cuda_ctx));
                     ggml_cuda_graph_instantiate(graph, cuda_ctx, graph_key);
                 }
                 if (cuda_graph_update_required) { // Update graph executable
+                    ggml_cuda_moe_og_exact_mark_graph_key(cuda_ctx, graph_key, ggml_cuda_moe_og_exact_ctx_has_graph(cuda_ctx));
                     ggml_cuda_graph_update_executable(cuda_ctx, graph_key);
                 }
             }
@@ -25387,6 +25409,17 @@ static bool ggml_cuda_graph_evaluate_and_capture(
                 cuda_ctx->fusion_stats.nano_hc_tail_replay_invalid++;
             }
             g_cuda_graph_replays.fetch_add(1, std::memory_order_relaxed);
+            if (g_track_og_replays) {
+                for (int i = 0; i < cgraph->n_nodes; ++i) {
+                    const ggml_tensor * node = cgraph->nodes[i];
+                    if (node->op == GGML_OP_MOE_OG_SLOTS && (node->flags & GGML_TENSOR_FLAG_COMPUTE)) {
+                        const int mode = node->op_params[5];
+                        if (mode >= GGML_MOE_OG_MODE_EXACT_BEGIN && mode <= GGML_MOE_OG_MODE_EXACT_VERIFY) {
+                            ++g_og_replays[mode];
+                        }
+                    }
+                }
+            }
         }
         ggml_cuda_moe_cache_device_graph_record(cuda_ctx->device, cuda_graph_update_required, cgraph);
 #else
@@ -25856,8 +25889,9 @@ static enum ggml_status ggml_backend_cuda_graph_compute(ggml_backend_t backend, 
     ggml_cuda_aux_stream_prepare(*cuda_ctx, cgraph, !use_cuda_graph || cuda_graph_update_required, aux_runs);
 
     if (use_cuda_graph && cuda_graph_update_required) {
-        // Pre-allocate and zero persistent EXL3 int8 counters outside capture.
+        // Pre-allocate and zero persistent EXL3 int8 counters and per-context exact-PF stream/events outside capture.
         ggml_cuda_exl3_prepare_capture(*cuda_ctx, cgraph);
+        ggml_cuda_moe_og_exact_prepare_capture(*cuda_ctx, cgraph);
         // Start CUDA graph capture
         {
             std::lock_guard<std::mutex> lock(ggml_cuda_lock);
@@ -28950,6 +28984,12 @@ static void * ggml_backend_cuda_reg_get_proc_address(ggml_backend_reg_t reg, con
     if (strcmp(name, "ggml_cuda_dflash2_sel_fire_count") == 0) {
         return (void *) ggml_cuda_dflash2_sel_fire_count;
     }
+    if (strcmp(name, "ggml_cuda_moe_og_replay_count") == 0) {
+        return (void *) +[](int mode) -> uint64_t {
+            g_track_og_replays = true;
+            return mode >= 0 && mode <= GGML_MOE_OG_MODE_EXACT_VERIFY ? g_og_replays[mode] : 0;
+        };
+    }
     if (strcmp(name, "ggml_cuda_graph_replay_count") == 0) {
         return (void *) +[]() -> uint64_t {
             return g_cuda_graph_replays.load(std::memory_order_relaxed);
@@ -29086,8 +29126,23 @@ static void * ggml_backend_cuda_reg_get_proc_address(ggml_backend_reg_t reg, con
     if (strcmp(name, "ggml_backend_cuda_moe_og_host_alias") == 0) {
         return (void *) ggml_backend_cuda_moe_og_host_alias;
     }
+    if (strcmp(name, "ggml_backend_cuda_moe_og_host_alias_v2") == 0) {
+        return (void *) ggml_backend_cuda_moe_og_host_alias_v2;
+    }
+    if (strcmp(name, "ggml_backend_cuda_moe_og_v2_unbind") == 0) {
+        return (void *) ggml_backend_cuda_moe_og_v2_unbind;
+    }
     if (strcmp(name, "ggml_backend_cuda_moe_og_pf_bind") == 0) {
         return (void *) ggml_backend_cuda_moe_og_pf_bind;
+    }
+    if (strcmp(name, "ggml_backend_cuda_moe_og_exact_sync") == 0) {
+        return (void *) ggml_backend_cuda_moe_og_exact_sync;
+    }
+    if (strcmp(name, "ggml_backend_cuda_moe_og_proto_info") == 0) {
+        return (void *) ggml_backend_cuda_moe_og_proto_info;
+    }
+    if (strcmp(name, "ggml_backend_cuda_moe_og_proto_info_v2") == 0) {
+        return (void *) ggml_backend_cuda_moe_og_proto_info_v2;
     }
     if (strcmp(name, "ggml_backend_unregister_host_buffer") == 0) {
         return (void *)ggml_backend_cuda_unregister_host_buffer;
