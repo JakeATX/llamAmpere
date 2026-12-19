@@ -469,10 +469,15 @@ static bool nano_hc_match_dual_rms_norm(const ggml_cgraph *   cgraph,
 } // namespace
 
 bool ggml_cuda_nano_hc_tail_enabled() {
+#if defined(GGML_USE_HIP) || defined(GGML_USE_MUSA)
+    // The K=1 rounding sequence and graph kernel inspection are CUDA-specific.
+    return false;
+#else
     static const bool on = [] {
         return nano_hc_parse_flag(getenv("LLAMA_NANO_FUSE_TAIL"));
     }();
     return on;
+#endif
 }
 
 void ggml_cuda_nano_hc_tail_add_alloc_deps(const ggml_cgraph * cgraph,
