@@ -46,9 +46,11 @@ GGML_GUMBEL_HD float ggml_gumbel_unit(uint32_t bits) {
     return ((float) (bits >> 9) + 0.5f) * (1.0f / 8388608.0f);
 }
 
-// double-precision logs: nvcc's fast-math lowers logf() to lg2.approx (error ~2^-22), which near u = 1 is larger than
-// -log(u) itself (2^-24), so the inner log could be zero, negative or wrong. A double log is exact enough there and the
-// same on the host and the device.
+// -log(u) near u = 1 must be accurate: nvcc's fast-math lowers logf() to lg2.approx (abs error ~2^-22), larger than
+// -log(u) itself (down to 2^-24) there. So the inner term is -log1p(-w) with w = 1 - u, which is exact in a float
+// (u = (k + 0.5) / 2^23) and positive; log1pf is not touched by fast-math. The outer logf only needs ~1e-6 absolute
+// error on a noise value of order 1, so the fast intrinsic is fine, and no FP64 pipe (1/64 rate on GeForce) is used.
 GGML_GUMBEL_HD float ggml_gumbel_noise(uint32_t bits) {
-    return (float) -log(-log((double) ggml_gumbel_unit(bits)));
+    const float w = 1.0f - ggml_gumbel_unit(bits); // in [2^-24, 1 - 2^-24], exact
+    return -logf(-log1pf(-w));
 }

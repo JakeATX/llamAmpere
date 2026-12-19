@@ -27,14 +27,14 @@ static int g_fail = 0;
 #define CHECK(c, ...) do { if (!(c)) { std::fprintf(stderr, "FAIL %s:%d ", __FILE__, __LINE__); std::fprintf(stderr, __VA_ARGS__); std::fprintf(stderr, "\n"); g_fail++; } } while (0)
 
 static int32_t host_gumbel(const float * x, int64_t n, int32_t k0, int32_t k1) {
-    float best = -INFINITY;
+    double best = -INFINITY;
     int32_t arg = -1;
     for (int64_t g = 0; g * 4 < n; ++g) {
         const ggml_gumbel_u4 u = ggml_gumbel_philox((uint32_t) g, (uint32_t) k0, (uint32_t) k1);
         for (int l = 0; l < 4 && g * 4 + l < n; ++l) {
             const float v = x[g * 4 + l];
             if (!(v == v)) continue;
-            const float s = v + ggml_gumbel_noise(u.v[l]);
+            const double s = (double) v + (double) ggml_gumbel_noise(u.v[l]);
             if (s > best || (arg < 0 && s == best)) { best = s; arg = (int32_t) (g * 4 + l); }
         }
     }
@@ -148,6 +148,22 @@ static void test_chi2(ggml_backend_t b, const char * name, int64_t n, int64_t ro
     CHECK(std::fabs(zs) < 5.0, "[%s] chi-square off: chi2 %.1f df %d z %.2f", name, chi2, df, zs);
 }
 
+// logits far from zero must not wipe the noise (the review case: two equal logits of 1e8 must split 50/50)
+static void test_large_logits(ggml_backend_t b, const char * name, float lv) {
+    const int64_t rows = 2000;
+    std::vector<float> lg((size_t) (2 * rows), lv);
+    std::mt19937 rng(99);
+    long zero = 0, total = 0;
+    for (int it = 0; it < 5; ++it) {
+        std::vector<int32_t> keys((size_t) rows * 2), out;
+        for (int32_t & k : keys) k = (int32_t) rng();
+        if (!run_graph(b, 2, rows, true, lg, keys, out)) return;
+        for (int32_t v : out) { zero += v == 0; total++; }
+    }
+    const double f = (double) zero / (double) total;
+    CHECK(std::fabs(f - 0.5) < 0.03, "[%s] logits %g: P(index 0) = %.3f, want 0.5", name, (double) lv, f);
+}
+
 static void test_argmax(ggml_backend_t b, const char * name, int64_t n, int64_t rows, uint32_t seed, bool ties) {
     std::mt19937 rng(seed);
     std::uniform_real_distribution<float> ud(-10.0f, 10.0f);
@@ -220,6 +236,9 @@ int main() {
         test_chi2(b, names[i], 50, 400, 100, 1.5f, 11);
         test_chi2(b, names[i], 3000, 200, 150, 2.0f, 12);
         test_chi2(b, names[i], 248320, 16, 100, 2.5f, 13);
+        test_large_logits(b, names[i], 1e8f);
+        test_large_logits(b, names[i], -1e8f);
+        test_large_logits(b, names[i], 0.0f);
         test_argmax(b, names[i], 32, 1, 21, false);
         test_argmax(b, names[i], 16383, 4, 22, true);
         test_argmax(b, names[i], 16384, 4, 23, true);

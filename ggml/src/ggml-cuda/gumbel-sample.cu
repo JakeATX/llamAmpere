@@ -13,11 +13,12 @@ constexpr int GS_THREADS = 256;
 constexpr int GS_MIN_CHUNK = 1024;
 
 struct gs_part {
-    float v;
-    int   idx;
+    double v;
+    int    idx;
 };
 
-__device__ __forceinline__ bool gs_better(float v, int i, float bv, int bi) {
+// scores are kept in double: logit + noise must not lose the noise when |logit| is large (a float step at 1e8 is 8)
+__device__ __forceinline__ bool gs_better(double v, int i, double bv, int bi) {
     return v > bv || (v == bv && i < bi);
 }
 
@@ -37,8 +38,8 @@ static __global__ void k_split_a(const float * __restrict__ x, const int32_t * _
         k1 = (uint32_t) keys[2 * row + 1];
     }
 
-    float bv = -INFINITY;
-    int   bi = 0x7fffffff;
+    double bv = -INFINITY;
+    int    bi = 0x7fffffff;
 
     // chunk is a multiple of 4, so beg is too: a group of 4 consecutive elements shares one Philox block
     for (int64_t g = beg / 4 + threadIdx.x; g * 4 < end; g += GS_THREADS) {
@@ -52,12 +53,13 @@ static __global__ void k_split_a(const float * __restrict__ x, const int32_t * _
             if (i >= end) {
                 break;
             }
-            float v = xr[i];
-            if (!(v == v)) {
+            const float x0 = xr[i];
+            if (!(x0 == x0)) {
                 continue;
             }
+            double v = (double) x0;
             if (GUMBEL) {
-                v += ggml_gumbel_noise(u.v[l]);
+                v += (double) ggml_gumbel_noise(u.v[l]);
             }
             if (gs_better(v, (int) i, bv, bi)) {
                 bv = v;
@@ -68,14 +70,14 @@ static __global__ void k_split_a(const float * __restrict__ x, const int32_t * _
 
 #pragma unroll
     for (int off = 16; off > 0; off >>= 1) {
-        const float ov = __shfl_xor_sync(0xFFFFFFFFu, bv, off);
-        const int   oi = __shfl_xor_sync(0xFFFFFFFFu, bi, off);
+        const double ov = __shfl_xor_sync(0xFFFFFFFFu, bv, off);
+        const int    oi = __shfl_xor_sync(0xFFFFFFFFu, bi, off);
         if (gs_better(ov, oi, bv, bi)) {
             bv = ov;
             bi = oi;
         }
     }
-    __shared__ float sv[GS_THREADS / 32];
+    __shared__ double sv[GS_THREADS / 32];
     __shared__ int   si[GS_THREADS / 32];
     const int lane = threadIdx.x & 31;
     const int warp = threadIdx.x >> 5;
@@ -89,8 +91,8 @@ static __global__ void k_split_a(const float * __restrict__ x, const int32_t * _
         bi = lane < GS_THREADS / 32 ? si[lane] : 0x7fffffff;
 #pragma unroll
         for (int off = 4; off > 0; off >>= 1) {
-            const float ov = __shfl_xor_sync(0xFFFFFFFFu, bv, off);
-            const int   oi = __shfl_xor_sync(0xFFFFFFFFu, bi, off);
+            const double ov = __shfl_xor_sync(0xFFFFFFFFu, bv, off);
+            const int    oi = __shfl_xor_sync(0xFFFFFFFFu, bi, off);
             if (gs_better(ov, oi, bv, bi)) {
                 bv = ov;
                 bi = oi;
@@ -104,8 +106,8 @@ static __global__ void k_split_a(const float * __restrict__ x, const int32_t * _
 
 static __global__ void k_split_b(const gs_part * __restrict__ part, int32_t * __restrict__ dst, const int splits, const int64_t n) {
     const int row = blockIdx.x;
-    float bv = -INFINITY;
-    int   bi = 0x7fffffff;
+    double bv = -INFINITY;
+    int    bi = 0x7fffffff;
     for (int s = threadIdx.x; s < splits; s += blockDim.x) {
         const gs_part p = part[(int64_t) row * splits + s];
         if (gs_better(p.v, p.idx, bv, bi)) {
@@ -115,14 +117,14 @@ static __global__ void k_split_b(const gs_part * __restrict__ part, int32_t * __
     }
 #pragma unroll
     for (int off = 16; off > 0; off >>= 1) {
-        const float ov = __shfl_xor_sync(0xFFFFFFFFu, bv, off);
-        const int   oi = __shfl_xor_sync(0xFFFFFFFFu, bi, off);
+        const double ov = __shfl_xor_sync(0xFFFFFFFFu, bv, off);
+        const int    oi = __shfl_xor_sync(0xFFFFFFFFu, bi, off);
         if (gs_better(ov, oi, bv, bi)) {
             bv = ov;
             bi = oi;
         }
     }
-    __shared__ float sv[32];
+    __shared__ double sv[32];
     __shared__ int   si[32];
     const int lane = threadIdx.x & 31;
     const int warp = threadIdx.x >> 5;
@@ -137,8 +139,8 @@ static __global__ void k_split_b(const gs_part * __restrict__ part, int32_t * __
         bi = lane < nw ? si[lane] : 0x7fffffff;
 #pragma unroll
         for (int off = 16; off > 0; off >>= 1) {
-            const float ov = __shfl_xor_sync(0xFFFFFFFFu, bv, off);
-            const int   oi = __shfl_xor_sync(0xFFFFFFFFu, bi, off);
+            const double ov = __shfl_xor_sync(0xFFFFFFFFu, bv, off);
+            const int    oi = __shfl_xor_sync(0xFFFFFFFFu, bi, off);
             if (gs_better(ov, oi, bv, bi)) {
                 bv = ov;
                 bi = oi;

@@ -3658,7 +3658,7 @@ extern "C" {
 
     // Sample one index per row from softmax(logits): argmax_i (logits[i, r] + Gumbel(key[r], i)) with counter-based noise
     // (Philox4x32-10 keyed by keys[0..1, r], see ggml-gumbel-rng.h; CPU and CUDA draw identical noise).
-    // logits: F32 [n, rows] contiguous; keys: I32 [2, rows] contiguous; result: I32 [1, rows]. NaN logits never win. Logits are used as they come (no row-max shift): fine for |logit| up to ~1e4, where the float step is still far below the noise scale.
+    // logits: F32 [n, rows] contiguous; keys: I32 [2, rows] contiguous; result: I32 [1, rows]. NaN logits never win. Scores are formed in double, so large |logit| keeps its noise; ties go to the lowest index.
     // Exact in distribution (Gumbel-max trick), not the same token as the inverse-CDF sampler for the same random number.
     GGML_API struct ggml_tensor * ggml_gumbel_sample(
             struct ggml_context * ctx,

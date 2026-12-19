@@ -25,7 +25,7 @@ void ggml_cpu_gumbel_sample_compute(const struct ggml_compute_params * params, s
     for (int64_t r = ith; r < rows; r += nth) {
         const float *   x = (const float *) ((const char *) logits->data + r * logits->nb[1]);
         const int32_t * k = (const int32_t *) ((const char *) keys->data + r * keys->nb[1]);
-        float   best = -INFINITY;
+        double  best = -INFINITY;
         int32_t arg  = -1;
         for (int64_t g = 0; g * 4 < n; ++g) {
             const struct ggml_gumbel_u4 u = ggml_gumbel_philox((uint32_t) g, (uint32_t) k[0], (uint32_t) k[1]);
@@ -34,7 +34,7 @@ void ggml_cpu_gumbel_sample_compute(const struct ggml_compute_params * params, s
                 if (!(v == v)) {
                     continue; // NaN logits never win
                 }
-                const float s = v + ggml_gumbel_noise(u.v[l]);
+                const double s = (double) v + (double) ggml_gumbel_noise(u.v[l]);
                 if (s > best || (arg < 0 && s == best)) { // an all -inf row still picks its first non-NaN index, like the CUDA kernel
                     best = s;
                     arg  = (int32_t) (g * 4 + l);
