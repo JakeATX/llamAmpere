@@ -124,33 +124,15 @@ k_router_f32(const float * w_ptr, const float * y_ptr, float * logits, float * w
 #endif // defined(GGML_USE_HIP) || defined(GGML_USE_MUSA)
 }
 
-// mmvf.cu launch_mul_mat_vec_f_cuda: the block size it picks for ncols
-static int64_t router_f32_mmvf_block_size(const int64_t ncols, const int warp_size, const int cc) {
-    int64_t block_size_best = warp_size;
-    int64_t niter_best      = (ncols + 2*warp_size - 1) / (2*warp_size);
-    int64_t max_block_size  = 256;
-    if (cc > GGML_CUDA_CC_OFFSET_AMD && cc < GGML_CUDA_CC_RDNA1) {
-        max_block_size = 128;
-    }
-    for (int64_t block_size = 2*warp_size; block_size <= max_block_size; block_size += warp_size) {
-        const int64_t niter = (ncols + 2*block_size - 1) / (2*block_size);
-        if (niter < niter_best) {
-            niter_best      = niter;
-            block_size_best = block_size;
-        }
-    }
-    return block_size_best;
-}
-
-bool ggml_cuda_router_f32_supported(const ggml_tensor * w, const ggml_tensor * y, const int n_expert_used, const int n_rows,
-                                    const int cc, const int warp_size) {
+bool ggml_cuda_router_f32_supported(const ggml_tensor * w, const ggml_tensor * y, const int64_t n_expert_used,
+                                    const int64_t n_rows, const int warp_size) {
 #if defined(GGML_USE_HIP) || defined(GGML_USE_MUSA)
-    GGML_UNUSED_VARS(w, y, n_expert_used, n_rows, cc, warp_size);
+    GGML_UNUSED_VARS(w, y, n_expert_used, n_rows, warp_size);
     return false;
 #else
     const int64_t ncols    = w->ne[0];
     const int64_t n_expert = w->ne[1];
-    if (!GGML_CUDA_CC_IS_NVIDIA(cc) || warp_size != WARP_SIZE || w->type != GGML_TYPE_F32 || y->type != GGML_TYPE_F32) {
+    if (warp_size != WARP_SIZE || w->type != GGML_TYPE_F32 || y->type != GGML_TYPE_F32) {
         return false;
     }
     if (n_expert != 256 && n_expert != 512) {
@@ -159,10 +141,14 @@ bool ggml_cuda_router_f32_supported(const ggml_tensor * w, const ggml_tensor * y
     if (n_rows < 1 || n_rows > ROUTER_F32_MAX_ROWS || n_expert_used < 1 || n_expert_used > WARP_SIZE) {
         return false;
     }
-    if (ncols % 2 != 0 || ncols > INT_MAX || y->ne[0] != ncols) {
+    if (ncols <= 0 || ncols % 2 != 0 || ncols > INT_MAX / n_rows || y->ne[0] != ncols || y->nb[1] % sizeof(float2) != 0) {
         return false;
     }
-    return router_f32_mmvf_block_size(ncols, warp_size, cc) == ROUTER_F32_BLOCK;
+    // launch_mul_mat_vec_f_cuda keeps the first block size with the fewest iterations.
+    // The iteration count decreases monotonically, so 256 must strictly beat 224.
+    const int64_t step = 2*ROUTER_F32_BLOCK;
+    const int64_t prev = 2*(ROUTER_F32_BLOCK - warp_size);
+    return (ncols + step - 1)/step < (ncols + prev - 1)/prev;
 #endif
 }
 

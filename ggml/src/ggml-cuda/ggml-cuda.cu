@@ -17668,6 +17668,50 @@ static int ggml_cuda_try_fuse_ink_router(ggml_backend_cuda_context * ctx, ggml_c
     }
     ggml_tensor * weights = cgraph->nodes[out_nodes[1]];
 
+    if (f32w) {
+        const ggml_tensor * probs = cgraph->nodes[i + 2];
+        const ggml_tensor * sort  = ids->src[0];
+        const int64_t ne = mm->ne[0];
+        if (!ggml_cuda_router_f32_supported(w, y, weights->ne[1], n_rows, warp_size) ||
+                mm->ne[1] != n_rows || mm->ne[2] != 1 || mm->ne[3] != 1 || mm->view_src ||
+                gating->type != GGML_TYPE_F32 || !ggml_are_same_layout(gating, mm) ||
+                probs->ne[0] != 1 || probs->ne[1] != ne || probs->ne[2] != n_rows || probs->ne[3] != 1 ||
+                probs->view_src != gating || probs->view_offs != 0 || !ggml_is_contiguous(probs) ||
+                !sort || sort->type != GGML_TYPE_I32 || !ggml_are_same_shape(sort, mm) || !ggml_is_contiguous(sort) ||
+                ggml_get_op_params_i32(sort, 0) != GGML_SORT_ORDER_DESC || ids->view_src != sort || ids->view_offs != 0 ||
+                ids->ne[2] != 1 || ids->ne[3] != 1 || ids->nb[0] != sizeof(int32_t) || ids->nb[1] != (size_t) ne*sizeof(int32_t) ||
+                (bias && (bias->ne[0] != ne || !ggml_is_vector(bias))) || (args.prob_bias && !bias) ||
+                (scale && ggml_get_op_params_f32(scale, 1) != 0.0f) ||
+                (clamp && !args.norm_eps && ggml_get_op_params_f32(clamp, 1) != INFINITY)) {
+            return 0;
+        }
+        if (clamp) {
+            const ggml_tensor * flat = clamp->src[0]->src[0];
+            if (flat->ne[0] != weights->ne[1] || flat->ne[1] != n_rows || flat->ne[2] != 1 || flat->ne[3] != 1) {
+                return 0;
+            }
+        }
+        // SMALLGEMV takes precedence within the MMVF route.
+        static const bool small_gemv = ggml_cuda_env_flag("GGML_CUDA_SMALLGEMV");
+        if (small_gemv && w->ne[0] == 2048 && n_rows <= 4) {
+            return 0;
+        }
+        if (ctx) {
+            // The generic range check skips leaves. Only the logits may overlap the outputs.
+            for (const ggml_tensor * t : { w, y, bias }) {
+                if (t && (!t->data || (uintptr_t) t->data % (t == bias ? sizeof(float) : sizeof(float2)) ||
+                        ink_overlap(mm, t) || ink_overlap(ids, t) || ink_overlap(weights, t))) {
+                    return 0;
+                }
+            }
+            for (const ggml_tensor * t : { mm, ids, weights }) {
+                if (!t->data || (uintptr_t) t->data % sizeof(float)) {
+                    return 0;
+                }
+            }
+        }
+    }
+
     if (!ggml_can_fuse_subgraph(cgraph, i, ops.size(), ops.data(), out_nodes, 2) ||
             !ggml_cuda_should_use_topk_moe(gating, mm, weights, ids)) {
         return 0;
@@ -17676,8 +17720,7 @@ static int ggml_cuda_try_fuse_ink_router(ggml_backend_cuda_context * ctx, ggml_c
             weights->ne[0] != 1 || weights->ne[2] != n_rows || weights->ne[3] != 1 || ids->ne[0] != weights->ne[1] ||
             ids->ne[1] != n_rows ||
             ids->nb[1] / ggml_type_size(ids->type) != (size_t) mm->ne[0] ||
-            !(f32w ? ggml_cuda_router_f32_supported(w, y, (int) weights->ne[1], (int) n_rows, cc, warp_size)
-                   : ggml_cuda_inkrouter_supported(w, y, (int) weights->ne[1], cc, warp_size))) {
+            (!f32w && !ggml_cuda_inkrouter_supported(w, y, (int) weights->ne[1], cc, warp_size))) {
         return 0;
     }
     if (bias && (bias->type != GGML_TYPE_F32 || !ggml_is_contiguous(bias) || ggml_nelements(bias) != mm->ne[0])) {
