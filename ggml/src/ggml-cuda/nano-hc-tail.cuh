@@ -2,9 +2,17 @@
 
 #include "common.cuh"
 
-// [NANO-CLIMB Unit B] N=1 Ampere (sm_86) fused wide-residual hyper-connection write + read(s) + RMSNorm.
-// Gated by LLAMA_NANO_FUSE_TAIL=1 (default OFF). Handles N=1 (T=1) GGML_OP_M5_RES nodes when inputs and
-// output are 16-byte aligned and E-innermost contiguous; falls back to ggml_cuda_m5_res otherwise.
-bool    ggml_cuda_nano_hc_tail_enabled(void);
-bool    ggml_cuda_nano_hc_tail_try(ggml_backend_cuda_context & ctx, ggml_tensor * dst);
+// [NANO-CLIMB Unit B] Opt-in bit-exact N=1 hyper-connection tail fusions for
+// NemoChonk Nano (env LLAMA_NANO_FUSE_TAIL=1, default OFF):
+//   1. nano_hc_write_add_f32     : MUL_MAT(w[1,3], u[1,E]) + ADD(p_mix[3,E], p_wu[3,E])
+//   2. nano_dual_rms_norm_mul_f32: paired RMS_NORM_0+MUL_0 + RMS_NORM_1+MUL_1 (2 CTAs x 1024)
+using ggml_cuda_nano_is_local_fn = bool (*)(const ggml_backend_cuda_context &, const ggml_tensor *);
+
+bool    ggml_cuda_nano_hc_tail_enabled();
+int     ggml_cuda_try_nano_hc_write_add(ggml_backend_cuda_context & ctx, const ggml_cgraph * cgraph, int i,
+                                        ggml_cuda_nano_is_local_fn is_local);
+int     ggml_cuda_try_nano_dual_rms_norm(ggml_backend_cuda_context & ctx, const ggml_cgraph * cgraph, int i,
+                                         ggml_cuda_nano_is_local_fn is_local);
 int64_t ggml_cuda_nano_hc_tail_launch_count(int device);
+int64_t ggml_cuda_nano_hc_write_add_launch_count(int device);
+int64_t ggml_cuda_nano_dual_rms_norm_launch_count(int device);

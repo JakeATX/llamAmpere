@@ -1,659 +1,530 @@
-// [NANO-CLIMB Unit B] Fused N=1 Ampere (sm_86) hyper-connection residual write + read(s) + RMSNorm.
+// [NANO-CLIMB Unit B] Bit-exact N=1 hyper-connection residual + RMSNorm tail fusions
+// for Mistral 5 NemoChonk Nano (E = 3072, 3 residual streams, 40 trunk layers:
+// 72 residual writes + 101 reads + 101 RMSNorms, including 28 MoE pre-attention/shortcut
+// read pairs). Opt-in via LLAMA_NANO_FUSE_TAIL=1 (default OFF). Strict N == 1 only.
 //
-// =================================================================================================
-// TARGET CHAIN & BYTE / TIME MATH (NemoChonk Nano 95B-A7B, E = 3072, N = 1 decode, RTX 3090 / 3090 Ti)
-// =================================================================================================
+// ============================================================================
+// BIT-EXACT AUDIT OF THE UNFUSED GRAPH (why K=3 cuBLAS SGEMMs stay unfused)
+// ============================================================================
+// In ggml/src/ggml-cuda/ggml-cuda.cu (ggml_cuda_mul_mat_route + ggml_cuda_op_mul_mat_cublas),
+// the three F32 residual matmuls per sublayer boundary have ne11 = E = 3072 > MMVF_MAX_BATCH_SIZE
+// and ne00 in {1, 3} (fails mmvf/mmf divisibility), so all three route to cublasSgemm():
+//   1. hc_*_mix   [3, 3] x [3, 3072] -> closed-source ampere_sgemm_32x128_tn  (K = 3, 72x/tok)
+//   2. hc_*_read  [3, 1] x [3, 3072] -> closed-source ampere_sgemm_128x32_tn  (K = 3, 101x/tok)
+//   3. hc_*_write [1, 3] x [1, 3072] -> closed-source cublas gemv             (K = 1, 72x/tok)
 //
-// Why this chain (from HOME 3090 Ti 4K plain-decode nsys profile, 471 tokens, 14.7 ms/tok GPU kernels):
-//   Every sublayer boundary of NemoChonk Nano's 40 trunk blocks (72 writes + 101 reads per token:
-//   40 attention reads, 28 MoE shortcut reads, 32 FFN reads, 1 output-head read) runs the plain-op
-//   3-stream hyper-connection graph in src/models/nemochonk.cpp:
-//     write (72/tok):  mul_mat(hc_*_mix [3,3], S [3,E])           -> ampere_sgemm_32x128_tn  (1.4%, 0.206 ms/tok)
-//                    + mul_mat(hc_*_write [1,3], u [1,E])         -> cublas gemv             (0.7%, 0.103 ms/tok)
-//                    + add(mix*S, w*u)                            -> k_bin_bcast<add>        (0.8%, 0.118 ms/tok)
-//     read  (101/tok): mul_mat(hc_*_read [3], S [3,E])            -> ampere_sgemm_128x32_tn  (3.2%, 0.465 ms/tok)
-//                    + rms_norm(sum [E]) * gamma [E]              -> rms_norm_f32<1024>      (2.1%, 0.317 ms/tok)
-//     init  (1/tok):   repeat(x -> S [3,E])                       -> k_bin_bcast<repeat>     (~0.002 ms/tok)
+// Because K = 3 cuBLAS SGEMM internal accumulation order (FFMA pairing, tile heuristics across
+// toolkit versions) cannot be guaranteed bit-identical in a custom kernel without risking 1-ULP
+// divergence, hc_*_mix and hc_*_read stay on the existing cuBLAS mul_mat path.
 //
-//   Total BEFORE: 419 launches/token, 1.21 ms/token GPU kernel time (8.2% of ALL 14.7 ms/tok GPU time,
-//                 representing >70% of the ~1.7 ms small-op tail).
-//   Total AFTER:   74 launches/token (1 repeat + 1 initial read + 72 write+read boundaries)
-//                 = -345 launches/token eliminated (82.3% reduction in residual launches).
+// The two pieces that CAN be fused with 0-ULP / bit-identical FP32 arithmetic are:
 //
-// Byte math per boundary at E = 3072 (F32, 12,288 B per vector):
-//   Unfused 2-read boundary (28 MoE boundaries/tok, 7 launches):
-//     mix*S (73.8 KB) + w*u (49.2 KB) + add (110.6 KB) + 2x read (98.3 KB) + 2x rms_norm (73.7 KB)
-//     = 405.6 KB moved across 7 launches.
-//   Unfused 1-read boundary (44 boundaries/tok, 5 launches):
-//     = 319.6 KB moved across 5 launches.
-//   Whole-token unfused residual traffic: ~25.5 MB.
+//   (A) nano_hc_write_add_f32 (72x/token):
+//       Fuses MUL_MAT(w[1,3], u[1,E]) + ADD(p_mix[3,E], p_wu[3,E]).
+//       Because K = 1, w[o] * u[c] is a single IEEE FP32 product with zero summation-order
+//       ambiguity. We preserve the exact product-rounding boundary using explicit __fmul_rn
+//       followed by __fadd_rn (NEVER FMA contraction; preserves e.g. real layer-0 counterexample
+//       0.9004905223846436 + 0.01882517896592617 * 0.5078125 = 0x3f68f90c, never 0x3f68f90d).
+//       Unit-stride coalesced 16-byte float4 loads on p_mix and 16-byte float4 stores on dst.
 //
-//   Fused 2-read boundary (1 launch):
-//     Read once:  S[0..2] (36,864 B) + U (12,288 B) + g0 (12,288 B) + g1 (12,288 B) + coeffs (72 B) = 73.8 KB.
-//     Write once: S'[0..2] (36,864 B) + o0 (12,288 B) + o1 (12,288 B)                               = 61.4 KB.
-//     Total = 135.2 KB (3.0x fewer bytes than unfused; 110.6 KB for 1-read, 2.9x fewer).
-//   Whole-token fused residual traffic: ~8.7 MB (-16.8 MB), all working vectors hot in 6 MB L2 cache.
+//   (B) nano_dual_rms_norm_mul_f32 (28x/token on MoE layers):
+//       Fuses paired {RMS_NORM_0, MUL_0, RMS_NORM_1, MUL_1} (attn_norm + ffn_pre_exp_norm)
+//       into a single 2-CTA x 1024-thread launch running concurrently on 2 SMs.
+//       Reproduces norm.cu:199-215 line for line: 1024-thread strided sum of squares
+//       (for col = tid; col < ncols; col += 1024), block_reduce<SUM, 1024>, tmp / ncols,
+//       rsqrtf(mean + eps), scale * xc[col] * mulc[col], and identical overflow semantics
+//       (zero scale on sum overflow, NO overflow rescue branch). Disabled if
+//       GGML_CUDA_RMS_NORM_VEC=1 (which switches norm.cu to float4 reduction order).
 //
-// Time math (RTX 3090 sm_86, 936 GB/s DRAM, ~220 GB/s single-SM L1/L2 port; HOME 3090 Ti 1008 GB/s):
-//   - Transfer on 1 Ampere SM from L2: 135.2 KB / 220 GB/s = 0.61 us (0.50 us for 1-read).
-//   - Compute + 1 BAR.SYNC + overlapped g0/g1 prefetch: ~0.15 us.
-//   - CUDA-graph launch/drain floor: ~1.0-1.5 us -> ~1.8-2.4 us/launch total (vs ~5.5-7.47 us in m5-res.cu).
-//   - 73 fused launches x ~2.1 us = ~0.15-0.18 ms/tok -> ~1.03-1.06 ms/tok GPU kernel time saved.
-//   - Eliminating 345 launch boundaries/tok inside CUDA-graphed ONEGRAPH decode saves an additional
-//     ~0.2-0.5 ms/tok of inter-launch gaps -> ~1.2-1.5 ms/tok total expected decode savings.
+// ============================================================================
+// BYTE / LAUNCH / TIME MATH (N = 1, E = 3072, F32, RTX 3090 936 GB/s / 3090 Ti 1008 GB/s)
+// ============================================================================
+// Measured baseline (nsys, HOME 3090 Ti, 4K plain decode, 471 tokens):
+//   - hc_*_write (cublas gemv):       72 x 1.4 us = 0.103 ms/tok,  48 KB/op  (3.46 MB/tok)
+//   - mix*S + w*u (k_bin_bcast<add>): 72 x 1.6 us = 0.118 ms/tok, 108 KB/op  (7.78 MB/tok)
+//   - MoE dual rms_norm_f32<1024>:    56 x 3.2 us = 0.179 ms/tok,  36 KB/op  (2.02 MB/tok)
+//   - Remaining hc_*_read (101), hc_*_mix (72), non-MoE rms_norm (45), init repeat (1): unchanged
+//   Total residual+norm tail BEFORE: 419 launches/token.
 //
-// Design choices (and why this avoids m5-res.cu / M5-WIRE-MOE's issues):
-//   1. Strict N=1 only: falls back to plain graph for N > 1 (never produces multi-token strided read views
-//      that broke MTP NextN extraction and forced strided scalar convert_unary in M5-WIRE-MOE).
-//   2. 16-byte float4 vector loads/stores (LDG.E.128 / STG.E.128) on every vector read and write (no scalar
-//      element loops, no runtime stride multiply, no runtime fma/has_up/n_read branches inside inner loop).
-//   3. Exact E=3072 specialization: 1 CTA of 768 threads (24 warps = 1 float4/thread, zero loop, zero
-//      bounds checks), uniform-cache (__ldg) scalar coefficient loads, single-barrier block reduction
-//      (every warp butterfly-reduces the 24 warp partials in parallel: 1 __syncthreads() total on fast path),
-//      and norm weight g0/g1 float4 loads issued BEFORE the barrier so fetch latency overlaps reduction.
-//   4. Tensor cores are intentionally not used: the projections are 3x3 and 1x3 scalar stream mixes
-//      (~0.2 FLOP/byte, strictly L2/launch-latency bound, below 16x8 MMA minimum tile sizes).
-//   5. Spill budget: __launch_bounds__(768, 1) grants 80 regs/thread on sm_86; live set across the single
-//      barrier is v0 (4) + w0 (4) + [v1 (4) + w1 (4)] + ~16 scalars/ptrs = ~32-40 regs/thread (target 0 spill).
-//      General E % 4 == 0 (E <= 8192) kernel uses __launch_bounds__(512, 1) (128 regs/thread ceiling, K = 4)
-//      with ~48 regs/thread peak (target 0 spill). Verify with -Xptxas -v at build.
-//   6. Zero dynamic scratch, zero memset, zero host sync: 100% CUDA-graph (ONEGRAPH) safe.
-//   7. Overflow-safe cold path under -use_fast_math: power-of-two half-scaling via __fmul_rn (prevents
-//      -use_fast_math from reassociating pa*pb into a flushed subnormal), isolated in a cold branch so the
-//      fast path pays zero extra multiplies or live scale registers.
+// With LLAMA_NANO_FUSE_TAIL=1:
+//   - nano_hc_write_add_f32 (72x):    72 x ~1.5 us = ~0.108 ms/tok (est), 84 KB/op (6.05 MB/tok)
+//     Traffic per write: 156 KB -> 84 KB (-46%, -5.18 MB/tok); 9 CTAs x 256 thr, 0 smem, 0 barriers.
+//     Saves 72 launches/tok and ~0.10-0.12 ms/tok GPU.
+//   - nano_dual_rms_norm_mul_f32 (28x): 28 x ~3.3 us = ~0.092 ms/tok (est), 72 KB/op (2.02 MB/tok)
+//     Runs both independent 1024-thread norms in parallel across 2 SMs in one launch.
+//     Saves 28 launches/tok and ~0.08-0.09 ms/tok GPU.
+//   Total residual+norm tail AFTER: 319 launches/token (-100 launches/token).
+//   Estimated decode savings (N=1 ONEGRAPH):
+//     - GPU kernel time : ~0.18-0.21 ms/token
+//     - Graph gap time  : ~0.05-0.15 ms/token (100 fewer launch boundaries)
+//     - Total           : ~0.23-0.36 ms/token (~1.1-1.7% native ONEGRAPH, ~1.5-2.4% Q8 dense)
+//     - Arithmetic delta: 0 ULP / byte-identical to unfused CUDA graph.
 //
-// Gate: LLAMA_NANO_FUSE_TAIL=1 (default OFF).
+// CUDA-graph (ONEGRAPH) safety: zero scratch allocation, zero memset, zero host sync.
+// Tensor cores: intentionally unused (K=1 elementwise scale+add and 1-row RMSNorm are
+// launch-latency / L2-bandwidth bound, below 16x8 MMA minimum tile dimensions).
+// Register / spill target (-Xptxas -v):
+//   - nano_hc_write_add_f32      : ~16 regs/thr, 0 bytes spill
+//   - nano_dual_rms_norm_mul_f32 : ~22 regs/thr, 0 bytes spill
+//
+// UNCOMPILED HERE (writer/harness split: harness compiles via buildslot with -Xptxas -v).
 
 #include "nano-hc-tail.cuh"
 
 #include <atomic>
+#include <climits>
 #include <cstdint>
-#include <cstdio>
 #include <cstdlib>
 #include <cstring>
 
-#if defined(GGML_USE_HIP) || defined(GGML_USE_MUSA)
-
-bool ggml_cuda_nano_hc_tail_enabled(void) {
-    return false;
-}
-
-bool ggml_cuda_nano_hc_tail_try(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
-    GGML_UNUSED_VARS(ctx, dst);
-    return false;
-}
-
-int64_t ggml_cuda_nano_hc_tail_launch_count(int device) {
-    GGML_UNUSED(device);
-    return 0;
-}
-
-#else // NVIDIA CUDA
-
 namespace {
 
-std::atomic<int64_t> g_nano_hc_tail_launches[GGML_CUDA_MAX_DEVICES];
-std::atomic<int>     g_nano_hc_tail_told[GGML_CUDA_MAX_DEVICES];
+static std::atomic<int64_t> g_nano_write_add_launches[GGML_CUDA_MAX_DEVICES];
+static std::atomic<int64_t> g_nano_dual_norm_launches[GGML_CUDA_MAX_DEVICES];
+static std::atomic<bool>    g_nano_tail_logged[GGML_CUDA_MAX_DEVICES];
 
-__device__ __forceinline__ float nano_warp_sum(float v) {
-#pragma unroll
-    for (int off = 16; off > 0; off >>= 1) {
-        v += __shfl_xor_sync(0xffffffffu, v, off, 32);
+static bool nano_hc_parse_flag(const char * e) {
+    if (e == nullptr || e[0] == '\0') {
+        return false;
     }
-    return v;
-}
-
-__device__ __forceinline__ float nano_warp_max(float v) {
-#pragma unroll
-    for (int off = 16; off > 0; off >>= 1) {
-        v = fmaxf(v, __shfl_xor_sync(0xffffffffu, v, off, 32));
+    char * end = nullptr;
+    const long v = strtol(e, &end, 10);
+    if (end != e && *end == '\0') {
+        return v != 0;
     }
-    return v;
-}
-
-// Single-barrier block-wide reduction for 1 or 2 values (NW <= 32 warps).
-// Every thread in the CTA receives the identical reduced result in tot0 (and tot1 if N_READ > 1).
-// Callers reusing s_red in a subsequent call (cold overflow path only) must execute __syncthreads() first.
-template <int NW, int N_READ, bool IS_MAX>
-__device__ __forceinline__ void nano_block_reduce(
-        float a0, float a1,
-        float (*s_red)[NW],
-        float & tot0, float & tot1) {
-    static_assert(NW >= 1 && NW <= 32, "NW must fit in one warp");
-    const int lane = threadIdx.x & 31;
-    const int wid  = threadIdx.x >> 5;
-
-    a0 = IS_MAX ? nano_warp_max(a0) : nano_warp_sum(a0);
-    if constexpr (N_READ > 1) {
-        a1 = IS_MAX ? nano_warp_max(a1) : nano_warp_sum(a1);
-    } else {
-        (void) a1;
-    }
-
-    if (lane == 0) {
-        s_red[0][wid] = a0;
-        if constexpr (N_READ > 1) {
-            s_red[1][wid] = a1;
-        }
-    }
-    __syncthreads();
-
-    const float r0 = (lane < NW) ? s_red[0][lane] : 0.0f;
-    tot0 = IS_MAX ? nano_warp_max(r0) : nano_warp_sum(r0);
-    if constexpr (N_READ > 1) {
-        const float r1 = (lane < NW) ? s_red[1][lane] : 0.0f;
-        tot1 = IS_MAX ? nano_warp_max(r1) : nano_warp_sum(r1);
-    } else {
-        tot1 = 0.0f;
-    }
-}
-
-// All three coefficients are always multiplied (never skip off-diagonal zeros), preserving 0 * inf = NaN
-// identically to the unfused mul_mat path. fmaf compiles to IEEE fma.rn.f32 even under -use_fast_math.
-__device__ __forceinline__ float4 nano_dot3_v4(
-        const float a0, const float a1, const float a2,
-        const float4 x0, const float4 x1, const float4 x2) {
-    float4 r;
-    r.x = fmaf(a2, x2.x, fmaf(a1, x1.x, a0 * x0.x));
-    r.y = fmaf(a2, x2.y, fmaf(a1, x1.y, a0 * x0.y));
-    r.z = fmaf(a2, x2.z, fmaf(a1, x1.z, a0 * x0.z));
-    r.w = fmaf(a2, x2.w, fmaf(a1, x1.w, a0 * x0.w));
-    return r;
-}
-
-__device__ __forceinline__ float4 nano_dot3_add_v4(
-        const float a0, const float a1, const float a2, const float aw,
-        const float4 x0, const float4 x1, const float4 x2, const float4 u) {
-    float4 r;
-    r.x = fmaf(aw, u.x, fmaf(a2, x2.x, fmaf(a1, x1.x, a0 * x0.x)));
-    r.y = fmaf(aw, u.y, fmaf(a2, x2.y, fmaf(a1, x1.y, a0 * x0.y)));
-    r.z = fmaf(aw, u.z, fmaf(a2, x2.z, fmaf(a1, x1.z, a0 * x0.z)));
-    r.w = fmaf(aw, u.w, fmaf(a2, x2.w, fmaf(a1, x1.w, a0 * x0.w)));
-    return r;
-}
-
-__device__ __forceinline__ float nano_sumsq_v4(const float4 v, float acc) {
-    acc = fmaf(v.x, v.x, acc);
-    acc = fmaf(v.y, v.y, acc);
-    acc = fmaf(v.z, v.z, acc);
-    acc = fmaf(v.w, v.w, acc);
-    return acc;
-}
-
-__device__ __forceinline__ float nano_maxabs_v4(const float4 v, float cur) {
-    cur = fmaxf(cur, fabsf(v.x));
-    cur = fmaxf(cur, fabsf(v.y));
-    cur = fmaxf(cur, fabsf(v.z));
-    cur = fmaxf(cur, fabsf(v.w));
-    return cur;
-}
-
-// Multiply by two normal power-of-two halves in strict left-to-right order (__fmul_rn prevents -use_fast_math
-// from reassociating pa*pb into a subnormal flushed to zero). Cold overflow path only.
-__device__ __forceinline__ float4 nano_scale2_v4(const float4 v, const float pa, const float pb) {
-    float4 r;
-    r.x = __fmul_rn(__fmul_rn(v.x, pa), pb);
-    r.y = __fmul_rn(__fmul_rn(v.y, pa), pb);
-    r.z = __fmul_rn(__fmul_rn(v.z, pa), pb);
-    r.w = __fmul_rn(__fmul_rn(v.w, pa), pb);
-    return r;
-}
-
-__device__ __forceinline__ float4 nano_norm_mul_v4(const float4 v, const float rs, const float4 g) {
-    float4 r;
-    r.x = (v.x * rs) * g.x;
-    r.y = (v.y * rs) * g.y;
-    r.z = (v.z * rs) * g.z;
-    r.w = (v.w * rs) * g.w;
-    return r;
-}
-
-// =================================================================================================
-// Specialized N=1, E=3072 kernel: 1 CTA x 768 threads (24 warps), exactly 1 float4 per thread.
-// Zero loop, zero bounds checks, 1 __syncthreads() on fast path, g0/g1 loads overlapped with barrier.
-// =================================================================================================
-template <bool HAS_UP, int N_READ>
-__global__ void __launch_bounds__(768, 1) nano_hc_tail_exact3072(
-        const float4 * __restrict__ S,
-        const int64_t               sS1_v4,
-        const float4 * __restrict__ U,
-        const float  * __restrict__ mix,
-        const float  * __restrict__ ws,
-        const float  * __restrict__ rd0,
-        const float4 * __restrict__ g0,
-        const float  * __restrict__ rd1,
-        const float4 * __restrict__ g1,
-        float4       * __restrict__ dst,
-        const float eps) {
-    constexpr int NVEC = 768; // 3072 / 4
-    constexpr int NW   = 24;  // 768 / 32
-    constexpr float INV_E = 1.0f / 3072.0f;
-
-    __shared__ float s_red[2][NW];
-
-    const int tid = threadIdx.x;
-
-    // 16-byte LDG.E.128 loads. When sS1_v4 == 0 (zero-stride broadcast view), skip the two redundant loads.
-    const float4 s0 = S[tid];
-    const float4 s1 = (sS1_v4 == 0) ? s0 : S[sS1_v4 + tid];
-    const float4 s2 = (sS1_v4 == 0) ? s0 : S[2 * sS1_v4 + tid];
-
-    float4 n0, n1, n2;
-    if constexpr (HAS_UP) {
-        const float4 u = U[tid];
-        const float m00 = __ldg(mix + 0), m01 = __ldg(mix + 1), m02 = __ldg(mix + 2);
-        const float m10 = __ldg(mix + 3), m11 = __ldg(mix + 4), m12 = __ldg(mix + 5);
-        const float m20 = __ldg(mix + 6), m21 = __ldg(mix + 7), m22 = __ldg(mix + 8);
-        const float w0s = __ldg(ws + 0),  w1s = __ldg(ws + 1),  w2s = __ldg(ws + 2);
-
-        n0 = nano_dot3_add_v4(m00, m01, m02, w0s, s0, s1, s2, u);
-        n1 = nano_dot3_add_v4(m10, m11, m12, w1s, s0, s1, s2, u);
-        n2 = nano_dot3_add_v4(m20, m21, m22, w2s, s0, s1, s2, u);
-
-        dst[0 * NVEC + tid] = n0;
-        dst[1 * NVEC + tid] = n1;
-        dst[2 * NVEC + tid] = n2;
-    } else {
-        (void) U; (void) mix; (void) ws;
-        n0 = s0;
-        n1 = s1;
-        n2 = s2;
-    }
-
-    const float a00 = __ldg(rd0 + 0), a01 = __ldg(rd0 + 1), a02 = __ldg(rd0 + 2);
-    const float4 v0 = nano_dot3_v4(a00, a01, a02, n0, n1, n2);
-    const float ss0 = nano_sumsq_v4(v0, 0.0f);
-
-    // Issue g0 (and g1) 16-byte loads BEFORE the reduction barrier so fetch latency overlaps BAR.SYNC.
-    const float4 w0 = g0[tid];
-
-    float4 v1 = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
-    float4 w1 = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
-    float  ss1 = 0.0f;
-    if constexpr (N_READ > 1) {
-        const float a10 = __ldg(rd1 + 0), a11 = __ldg(rd1 + 1), a12 = __ldg(rd1 + 2);
-        v1  = nano_dot3_v4(a10, a11, a12, n0, n1, n2);
-        ss1 = nano_sumsq_v4(v1, 0.0f);
-        w1  = g1[tid];
-    } else {
-        (void) rd1; (void) g1;
-    }
-
-    float tot0 = 0.0f, tot1 = 0.0f;
-    nano_block_reduce<NW, N_READ, false>(ss0, ss1, s_red, tot0, tot1);
-
-    const float rf0 = rsqrtf(fmaf(tot0, INV_E, eps));
-    const bool  ov0 = isinf(tot0);
-    float rf1 = 0.0f;
-    bool  ov1 = false;
-    if constexpr (N_READ > 1) {
-        rf1 = rsqrtf(fmaf(tot1, INV_E, eps));
-        ov1 = isinf(tot1);
-    }
-
-    float4 * __restrict__ o0 = dst + (HAS_UP ? 3 : 0) * NVEC;
-
-    if (!(ov0 || ov1)) {
-        o0[tid] = nano_norm_mul_v4(v0, rf0, w0);
-        if constexpr (N_READ > 1) {
-            float4 * __restrict__ o1 = o0 + NVEC;
-            o1[tid] = nano_norm_mul_v4(v1, rf1, w1);
-        }
-        return;
-    }
-
-    // Cold overflow path: finite values whose squares overflow FP32 (e.g., 1e18, 3e38).
-    // Block-uniform because tot0/tot1 are identical on every thread.
-    __syncthreads();
-    const float m0 = nano_maxabs_v4(v0, 0.0f);
-    float m1 = 0.0f;
-    if constexpr (N_READ > 1) {
-        m1 = nano_maxabs_v4(v1, 0.0f);
-    }
-    float max0 = 0.0f, max1 = 0.0f;
-    nano_block_reduce<NW, N_READ, true>(m0, m1, s_red, max0, max1);
-    __syncthreads();
-
-    const bool  s0_ok = ov0 && !isinf(max0) && max0 > 0.0f;
-    const int   k0    = s0_ok ? ((__float_as_int(max0) >> 23) & 0xff) - 127 + 30 : 0;
-    const float p0a   = __int_as_float((127 - k0 / 2) << 23);
-    const float p0b   = __int_as_float((127 - (k0 - k0 / 2)) << 23);
-    const float4 t0   = nano_scale2_v4(v0, p0a, p0b);
-    const float  q0   = nano_sumsq_v4(t0, 0.0f);
-
-    bool   s1_ok = false;
-    float4 t1    = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
-    float  q1    = 0.0f;
-    if constexpr (N_READ > 1) {
-        s1_ok = ov1 && !isinf(max1) && max1 > 0.0f;
-        const int   k1  = s1_ok ? ((__float_as_int(max1) >> 23) & 0xff) - 127 + 30 : 0;
-        const float p1a = __int_as_float((127 - k1 / 2) << 23);
-        const float p1b = __int_as_float((127 - (k1 - k1 / 2)) << 23);
-        t1 = nano_scale2_v4(v1, p1a, p1b);
-        q1 = nano_sumsq_v4(t1, 0.0f);
-    } else {
-        (void) s1_ok; (void) t1; (void) w1; (void) rf1;
-    }
-
-    float sq0 = 0.0f, sq1 = 0.0f;
-    nano_block_reduce<NW, N_READ, false>(q0, q1, s_red, sq0, sq1);
-
-    const float rs0 = s0_ok ? rsqrtf(sq0 * INV_E) : rf0;
-    o0[tid] = nano_norm_mul_v4(t0, rs0, w0);
-    if constexpr (N_READ > 1) {
-        const float rs1 = s1_ok ? rsqrtf(sq1 * INV_E) : rf1;
-        float4 * __restrict__ o1 = o0 + NVEC;
-        o1[tid] = nano_norm_mul_v4(t1, rs1, w1);
-    }
-}
-
-// =================================================================================================
-// General N=1, E % 4 == 0 (E <= 8192) vectorized kernel: 1 CTA x 512 threads (16 warps), up to
-// K = 4 float4 per thread (covers 512 * 4 * 4 = 8192). __launch_bounds__(512, 1) grants 128 regs/thr.
-// =================================================================================================
-template <int NT, int K, bool HAS_UP, int N_READ>
-__global__ void __launch_bounds__(NT, 1) nano_hc_tail_vec4(
-        const float4 * __restrict__ S,
-        const int64_t               sS1_v4,
-        const float4 * __restrict__ U,
-        const float  * __restrict__ mix,
-        const float  * __restrict__ ws,
-        const float  * __restrict__ rd0,
-        const float4 * __restrict__ g0,
-        const float  * __restrict__ rd1,
-        const float4 * __restrict__ g1,
-        float4       * __restrict__ dst,
-        const int n_vec,
-        const float inv_E,
-        const float eps) {
-    static_assert(NT % 32 == 0 && NT <= 1024, "bad NT");
-    constexpr int NW = NT / 32;
-
-    __shared__ float s_red[2][NW];
-
-    const int tid = threadIdx.x;
-
-    float m[9] = { 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f };
-    float w[3] = { 0.0f, 0.0f, 0.0f };
-    if constexpr (HAS_UP) {
-#pragma unroll
-        for (int i = 0; i < 9; ++i) { m[i] = __ldg(mix + i); }
-#pragma unroll
-        for (int i = 0; i < 3; ++i) { w[i] = __ldg(ws + i); }
-    } else {
-        (void) U; (void) mix; (void) ws; (void) m; (void) w;
-    }
-    const float a00 = __ldg(rd0 + 0), a01 = __ldg(rd0 + 1), a02 = __ldg(rd0 + 2);
-    float a1[3] = { 0.0f, 0.0f, 0.0f };
-    if constexpr (N_READ > 1) {
-        a1[0] = __ldg(rd1 + 0); a1[1] = __ldg(rd1 + 1); a1[2] = __ldg(rd1 + 2);
-    } else {
-        (void) rd1; (void) g1; (void) a1;
-    }
-
-    float4 v0[K];
-    float4 v1[N_READ > 1 ? K : 1];
-    float ss0 = 0.0f;
-    float ss1 = 0.0f;
-
-#pragma unroll
-    for (int k = 0; k < K; ++k) {
-        const int i = tid + k * NT;
-        if (i < n_vec) {
-            const float4 s0 = S[i];
-            const float4 s1 = (sS1_v4 == 0) ? s0 : S[sS1_v4 + i];
-            const float4 s2 = (sS1_v4 == 0) ? s0 : S[2 * sS1_v4 + i];
-
-            float4 n0, n1, n2;
-            if constexpr (HAS_UP) {
-                const float4 u = U[i];
-                n0 = nano_dot3_add_v4(m[0], m[1], m[2], w[0], s0, s1, s2, u);
-                n1 = nano_dot3_add_v4(m[3], m[4], m[5], w[1], s0, s1, s2, u);
-                n2 = nano_dot3_add_v4(m[6], m[7], m[8], w[2], s0, s1, s2, u);
-
-                dst[0 * n_vec + i] = n0;
-                dst[1 * n_vec + i] = n1;
-                dst[2 * n_vec + i] = n2;
-            } else {
-                n0 = s0;
-                n1 = s1;
-                n2 = s2;
+    auto eq_ci = [](const char * a, const char * b) -> bool {
+        while (*a != '\0' && *b != '\0') {
+            const char ca = (*a >= 'A' && *a <= 'Z') ? (char) (*a - 'A' + 'a') : *a;
+            if (ca != *b) {
+                return false;
             }
-
-            v0[k] = nano_dot3_v4(a00, a01, a02, n0, n1, n2);
-            ss0   = nano_sumsq_v4(v0[k], ss0);
-            if constexpr (N_READ > 1) {
-                v1[k] = nano_dot3_v4(a1[0], a1[1], a1[2], n0, n1, n2);
-                ss1   = nano_sumsq_v4(v1[k], ss1);
-            }
-        } else {
-            v0[k] = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
-            if constexpr (N_READ > 1) {
-                v1[k] = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
-            }
+            ++a;
+            ++b;
         }
-    }
-    if constexpr (N_READ == 1) {
-        (void) v1;
-    }
-
-    float tot0 = 0.0f, tot1 = 0.0f;
-    nano_block_reduce<NW, N_READ, false>(ss0, ss1, s_red, tot0, tot1);
-
-    const float rf0 = rsqrtf(fmaf(tot0, inv_E, eps));
-    const bool  ov0 = isinf(tot0);
-    float rf1 = 0.0f;
-    bool  ov1 = false;
-    if constexpr (N_READ > 1) {
-        rf1 = rsqrtf(fmaf(tot1, inv_E, eps));
-        ov1 = isinf(tot1);
-    }
-
-    float4 * __restrict__ o0 = dst + (HAS_UP ? 3 : 0) * n_vec;
-
-    if (!(ov0 || ov1)) {
-#pragma unroll
-        for (int k = 0; k < K; ++k) {
-            const int i = tid + k * NT;
-            if (i < n_vec) {
-                o0[i] = nano_norm_mul_v4(v0[k], rf0, g0[i]);
-                if constexpr (N_READ > 1) {
-                    float4 * __restrict__ o1 = o0 + n_vec;
-                    o1[i] = nano_norm_mul_v4(v1[k], rf1, g1[i]);
-                }
-            }
-        }
-        return;
-    }
-
-    // Cold overflow path.
-    __syncthreads();
-    float m0 = 0.0f, m1 = 0.0f;
-#pragma unroll
-    for (int k = 0; k < K; ++k) {
-        m0 = nano_maxabs_v4(v0[k], m0);
-        if constexpr (N_READ > 1) {
-            m1 = nano_maxabs_v4(v1[k], m1);
-        }
-    }
-    float max0 = 0.0f, max1 = 0.0f;
-    nano_block_reduce<NW, N_READ, true>(m0, m1, s_red, max0, max1);
-    __syncthreads();
-
-    const bool  s0_ok = ov0 && !isinf(max0) && max0 > 0.0f;
-    const int   k0    = s0_ok ? ((__float_as_int(max0) >> 23) & 0xff) - 127 + 30 : 0;
-    const float p0a   = __int_as_float((127 - k0 / 2) << 23);
-    const float p0b   = __int_as_float((127 - (k0 - k0 / 2)) << 23);
-
-    bool  s1_ok = false;
-    float p1a = 1.0f, p1b = 1.0f;
-    if constexpr (N_READ > 1) {
-        s1_ok = ov1 && !isinf(max1) && max1 > 0.0f;
-        const int k1 = s1_ok ? ((__float_as_int(max1) >> 23) & 0xff) - 127 + 30 : 0;
-        p1a = __int_as_float((127 - k1 / 2) << 23);
-        p1b = __int_as_float((127 - (k1 - k1 / 2)) << 23);
-    } else {
-        (void) s1_ok; (void) p1a; (void) p1b; (void) rf1;
-    }
-
-    float q0 = 0.0f, q1 = 0.0f;
-#pragma unroll
-    for (int k = 0; k < K; ++k) {
-        v0[k] = nano_scale2_v4(v0[k], p0a, p0b);
-        q0    = nano_sumsq_v4(v0[k], q0);
-        if constexpr (N_READ > 1) {
-            v1[k] = nano_scale2_v4(v1[k], p1a, p1b);
-            q1    = nano_sumsq_v4(v1[k], q1);
-        }
-    }
-
-    float sq0 = 0.0f, sq1 = 0.0f;
-    nano_block_reduce<NW, N_READ, false>(q0, q1, s_red, sq0, sq1);
-
-    const float rs0 = s0_ok ? rsqrtf(sq0 * inv_E) : rf0;
-    float rs1 = 0.0f;
-    if constexpr (N_READ > 1) {
-        rs1 = s1_ok ? rsqrtf(sq1 * inv_E) : rf1;
-    } else {
-        (void) rs1;
-    }
-
-#pragma unroll
-    for (int k = 0; k < K; ++k) {
-        const int i = tid + k * NT;
-        if (i < n_vec) {
-            o0[i] = nano_norm_mul_v4(v0[k], rs0, g0[i]);
-            if constexpr (N_READ > 1) {
-                float4 * __restrict__ o1 = o0 + n_vec;
-                o1[i] = nano_norm_mul_v4(v1[k], rs1, g1[i]);
-            }
-        }
-    }
+        return *a == '\0' && *b == '\0';
+    };
+    return eq_ci(e, "true") || eq_ci(e, "yes") || eq_ci(e, "on");
 }
 
-template <bool HAS_UP, int N_READ>
-void nano_hc_tail_launch(
-        ggml_backend_cuda_context & ctx,
-        const float4 * S, const int64_t sS1_v4,
-        const float4 * U,
-        const float  * mix, const float  * ws,
-        const float  * rd0, const float4 * g0,
-        const float  * rd1, const float4 * g1,
-        float4 * dst,
-        const int E,
-        const float eps) {
-    cudaStream_t stream = ctx.stream();
-    if (E == 3072) {
-        nano_hc_tail_exact3072<HAS_UP, N_READ><<<1, 768, 0, stream>>>(
-            S, sS1_v4, U, mix, ws, rd0, g0, rd1, g1, dst, eps);
-    } else {
-        const int n_vec = E >> 2;
-        const float inv_E = 1.0f / (float) E;
-        nano_hc_tail_vec4<512, 4, HAS_UP, N_READ><<<1, 512, 0, stream>>>(
-            S, sS1_v4, U, mix, ws, rd0, g0, rd1, g1, dst, n_vec, inv_E, eps);
-    }
-    CUDA_CHECK(cudaGetLastError());
-}
-
-} // namespace
-
-bool ggml_cuda_nano_hc_tail_enabled(void) {
+static bool nano_hc_rms_norm_vec_enabled() {
+    // Matches norm.cu:829 (GGML_CUDA_RMS_NORM_VEC=1 switches norm.cu to float4 reduction order).
     static const bool on = [] {
-        const char * e = std::getenv("LLAMA_NANO_FUSE_TAIL");
-        return e != nullptr && e[0] != '\0' && std::atoi(e) != 0;
+        const char * e = getenv("GGML_CUDA_RMS_NORM_VEC");
+        return e != nullptr && atoi(e) != 0;
     }();
     return on;
 }
 
-int64_t ggml_cuda_nano_hc_tail_launch_count(int device) {
-    return device >= 0 && device < GGML_CUDA_MAX_DEVICES
-        ? g_nano_hc_tail_launches[device].load(std::memory_order_relaxed)
-        : 0;
+static bool nano_hc_is_local_cuda(const ggml_backend_cuda_context & ctx, const ggml_tensor * t,
+                                  ggml_cuda_nano_is_local_fn is_local) {
+    if (t == nullptr || t->data == nullptr) {
+        return false;
+    }
+    if (is_local != nullptr) {
+        return is_local(ctx, t);
+    }
+    while (t->view_src != nullptr) {
+        t = t->view_src;
+    }
+    return t->buffer != nullptr &&
+           ggml_backend_buffer_get_type(t->buffer) == ggml_backend_cuda_buffer_type(ctx.device);
 }
 
-bool ggml_cuda_nano_hc_tail_try(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
-    if (!ggml_cuda_nano_hc_tail_enabled() || !ggml_m5_res_valid(dst)) {
-        return false;
+static bool nano_hc_ranges_overlap(const ggml_tensor * a, const ggml_tensor * b) {
+    const uintptr_t a0 = reinterpret_cast<uintptr_t>(a->data);
+    const uintptr_t a1 = a0 + ggml_nbytes(a);
+    const uintptr_t b0 = reinterpret_cast<uintptr_t>(b->data);
+    const uintptr_t b1 = b0 + ggml_nbytes(b);
+    return a0 < b1 && b0 < a1;
+}
+
+// ============================================================================
+// Kernel 1: nano_hc_write_add_f32
+// ============================================================================
+// Fuses p_wu[o, c] = w[o] * u[c] (K=1 MUL_MAT) + dst[o, c] = p_mix[o, c] + p_wu[o, c]
+// for 3 residual streams (stream-innermost layout [3, E], E % 4 == 0, N == 1).
+//
+// Thread idx owns float4 #idx of dst/p_mix (total n_vec4 = 3 * (E / 4)):
+//   Let g = idx / 3 (group of 4 channels c0 = 4*g), r = idx - 3*g in {0, 1, 2}.
+//   Flat float offset is 4*idx = 12*g + 4*r, covering 4 consecutive (stream, channel) pairs:
+//     r == 0: (w0, u[4g+0]), (w1, u[4g+0]), (w2, u[4g+0]), (w0, u[4g+1])
+//     r == 1: (w1, u[4g+1]), (w2, u[4g+1]), (w0, u[4g+2]), (w1, u[4g+2])
+//     r == 2: (w2, u[4g+2]), (w0, u[4g+3]), (w1, u[4g+3]), (w2, u[4g+3])
+//
+// Memory: 100% unit-stride coalesced LDG.E.128 on p_mix and STG.E.128 on dst.
+// p_mix and dst are NOT marked __restrict__ so exact in-place dst == p_mix is UB-free.
+// Rounding: explicit __fmul_rn followed by __fadd_rn (zero FMA contraction).
+static __global__ void __launch_bounds__(256) nano_hc_write_add_f32(
+        const float * __restrict__ w,
+        const float * __restrict__ u,
+        const float *              p_mix,
+        float *                    dst,
+        const uint32_t             n_vec4) {
+    const uint32_t idx = (uint32_t) blockIdx.x * 256u + (uint32_t) threadIdx.x;
+    if (idx >= n_vec4) {
+        return;
     }
 
-    const ggml_tensor * S = dst->src[0];
-    const int64_t E = S->ne[0];
-    const int64_t T = S->ne[2];
-    if (T != 1 || E < 4 || E > GGML_M5_RES_MAX_EMBD || (E & 3) != 0) {
-        return false; // N=1 only, float4-divisible E only; fall back to ggml_cuda_m5_res otherwise
+    const float w0 = w[0];
+    const float w1 = w[1];
+    const float w2 = w[2];
+
+    const uint32_t g  = idx / 3u;
+    const uint32_t r  = idx - 3u * g;
+    const uint32_t c  = 4u * g + r;
+    const float    ua = u[c];
+    const float    ub = u[c + 1u];
+
+    const float wx = (r == 0u) ? w0 : ((r == 1u) ? w1 : w2);
+    const float wy = (r == 0u) ? w1 : ((r == 1u) ? w2 : w0);
+    const float wz = (r == 0u) ? w2 : ((r == 1u) ? w0 : w1);
+    const float ww = wx;
+
+    const float ux = ua;
+    const float uy = (r == 2u) ? ub : ua;
+    const float uz = (r == 0u) ? ua : ub;
+    const float uw = ub;
+
+    const float4 pm = reinterpret_cast<const float4 *>(p_mix)[idx];
+
+    float4 out;
+    out.x = __fadd_rn(pm.x, __fmul_rn(wx, ux));
+    out.y = __fadd_rn(pm.y, __fmul_rn(wy, uy));
+    out.z = __fadd_rn(pm.z, __fmul_rn(wz, uz));
+    out.w = __fadd_rn(pm.w, __fmul_rn(ww, uw));
+
+    reinterpret_cast<float4 *>(dst)[idx] = out;
+}
+
+// ============================================================================
+// Kernel 2: nano_dual_rms_norm_mul_f32
+// ============================================================================
+// Exact reproduction of norm.cu rms_norm_f32<1024, 1, false, true, false, false>
+// for two independent 1-row F32 RMSNorm+mul operations launched in one 2-CTA grid:
+//   CTA 0 -> (x0, g0, ncols0, eps0) -> dst0
+//   CTA 1 -> (x1, g1, ncols1, eps1) -> dst1
+// Matches norm.cu:199-215 line-for-line: 1024-thread strided sum of squares,
+// block_reduce<SUM, 1024>, tmp / ncols, rsqrtf(mean + eps), scale * xc[col] * mulc[col],
+// and zero-scale overflow behavior (no overflow rescue branch).
+static __global__ void __launch_bounds__(1024) nano_dual_rms_norm_mul_f32(
+        const float * x0,   const float * g0,   float * dst0,
+        const int     ncols0, const float eps0,
+        const float * x1,   const float * g1,   float * dst1,
+        const int     ncols1, const float eps1) {
+    ggml_cuda_pdl_lc();
+    const int tid = threadIdx.x;
+    extern __shared__ float s_sum[];
+    ggml_cuda_pdl_sync();
+
+    const float * xc    = (blockIdx.x == 0) ? x0     : x1;
+    const float * mulc  = (blockIdx.x == 0) ? g0     : g1;
+    float *       dstc  = (blockIdx.x == 0) ? dst0   : dst1;
+    const int     ncols = (blockIdx.x == 0) ? ncols0 : ncols1;
+    const float   eps   = (blockIdx.x == 0) ? eps0   : eps1;
+
+    float tmp = 0.0f;
+
+    for (int col = tid; col < ncols; col += 1024) {
+        const float xi = xc[col];
+        tmp += xi * xi;
     }
 
-    // Require E-innermost layout with 16-byte aligned stream stride (covers nb[1] == 0 broadcast,
-    // contiguous nb[1] == 4*E, and 16-byte padded views).
-    if (S->nb[0] != sizeof(float) || (S->nb[1] & 15) != 0) {
-        return false;
+    tmp = block_reduce<block_reduce_method::SUM, 1024>(tmp, s_sum);
+
+    const float mean  = tmp / ncols;
+    const float scale = rsqrtf(mean + eps);
+
+    for (int col = tid; col < ncols; col += 1024) {
+        dstc[col] = scale * xc[col] * mulc[col];
+    }
+}
+
+static void nano_hc_log_engaged_once(int dev) {
+    if (dev >= 0 && dev < GGML_CUDA_MAX_DEVICES &&
+            !g_nano_tail_logged[dev].exchange(true, std::memory_order_relaxed)) {
+        GGML_LOG_INFO("ggml_cuda_nano_hc_tail: [NANO-TAIL] ENGAGED bit-exact N=1 hyper-connection "
+                      "tail fusions on CUDA%d (LLAMA_NANO_FUSE_TAIL=1; write_add + dual_rms_norm; "
+                      "CUDA graph capture safe)\n", dev);
+    }
+}
+
+} // namespace
+
+bool ggml_cuda_nano_hc_tail_enabled() {
+    static const bool on = [] {
+        return nano_hc_parse_flag(getenv("LLAMA_NANO_FUSE_TAIL"));
+    }();
+    return on;
+}
+
+int ggml_cuda_try_nano_hc_write_add(ggml_backend_cuda_context & ctx, const ggml_cgraph * cgraph, int i,
+                                    ggml_cuda_nano_is_local_fn is_local) {
+    if (!ggml_cuda_nano_hc_tail_enabled()) {
+        return -1;
+    }
+    if (i + 1 >= cgraph->n_nodes) {
+        return -1;
     }
 
-    const int n_read = ggml_get_op_params_i32(dst, 1);
-    const int has_up = ggml_get_op_params_i32(dst, 2);
-    if ((n_read != 1 && n_read != 2) || (has_up != 0 && has_up != 1)) {
-        return false;
+    const ggml_tensor * mm  = cgraph->nodes[i];
+    ggml_tensor *       add = cgraph->nodes[i + 1];
+    if (mm->op != GGML_OP_MUL_MAT || add->op != GGML_OP_ADD) {
+        return -1;
     }
 
-    const ggml_tensor * U   = has_up ? dst->src[1] : nullptr;
-    const ggml_tensor * mix = has_up ? dst->src[2] : nullptr;
-    const ggml_tensor * ws  = has_up ? dst->src[3] : nullptr;
-    const ggml_tensor * rd0 = dst->src[4];
-    const ggml_tensor * g0  = dst->src[5];
-    const ggml_tensor * rd1 = n_read > 1 ? dst->src[6] : nullptr;
-    const ggml_tensor * g1  = n_read > 1 ? dst->src[7] : nullptr;
-
-    // Verify 16-byte alignment for every float4-accessed tensor.
-    if (((uintptr_t) S->data & 15) != 0 ||
-        ((uintptr_t) dst->data & 15) != 0 ||
-        ((uintptr_t) g0->data & 15) != 0 ||
-        (has_up && ((uintptr_t) U->data & 15) != 0) ||
-        (n_read > 1 && ((uintptr_t) g1->data & 15) != 0)) {
-        return false;
+    // Fast structural reject before calling ggml_can_fuse_subgraph.
+    const ggml_tensor * w = mm->src[0];
+    const ggml_tensor * u = mm->src[1];
+    if (w == nullptr || u == nullptr || mm->src[2] != nullptr) {
+        return -1;
+    }
+    if (w->type != GGML_TYPE_F32 || u->type != GGML_TYPE_F32 ||
+            mm->type != GGML_TYPE_F32 || add->type != GGML_TYPE_F32) {
+        return -1;
+    }
+    if (w->ne[0] != 1 || w->ne[1] != 3 || w->ne[2] != 1 || w->ne[3] != 1) {
+        return -1;
+    }
+    if (u->ne[0] != 1 || u->ne[1] < 4 || (u->ne[1] % 4) != 0 || u->ne[2] != 1 || u->ne[3] != 1) {
+        return -1;
+    }
+    if (ggml_get_op_params_i32(mm, 1) != GGML_HINT_NONE) {
+        return -1;
     }
 
-    float eps = 0.0f;
-    memcpy(&eps, dst->op_params, sizeof(float));
+    // Strict N == 1 gate: nemochonk.cpp emits u = reshape_2d(update[E, n_tokens], 1, E * n_tokens).
+    // Reject any multi-token (n_tokens > 1) or non-reshaped tensor so prefill / MTP verify fall back.
+    const int64_t E = u->ne[1];
+    if (u->op != GGML_OP_RESHAPE || u->src[0] == nullptr ||
+            u->src[0]->ne[0] != E || u->src[0]->ne[1] != 1 ||
+            u->src[0]->ne[2] != 1 || u->src[0]->ne[3] != 1) {
+        return -1;
+    }
 
-    const float4 * S_v4   = (const float4 *) S->data;
-    const int64_t  sS1_v4 = (int64_t) (S->nb[1] >> 4);
-    const float4 * U_v4   = has_up ? (const float4 *) U->data : nullptr;
-    const float  * mix_p  = has_up ? (const float *) mix->data : nullptr;
-    const float  * ws_p   = has_up ? (const float *) ws->data : nullptr;
-    const float  * rd0_p  = (const float *) rd0->data;
-    const float4 * g0_v4  = (const float4 *) g0->data;
-    const float  * rd1_p  = n_read > 1 ? (const float *) rd1->data : nullptr;
-    const float4 * g1_v4  = n_read > 1 ? (const float4 *) g1->data : nullptr;
-    float4       * dst_v4 = (float4 *) dst->data;
-
-    if (has_up) {
-        if (n_read == 1) {
-            nano_hc_tail_launch<true, 1>(ctx, S_v4, sS1_v4, U_v4, mix_p, ws_p, rd0_p, g0_v4, rd1_p, g1_v4, dst_v4, (int) E, eps);
-        } else {
-            nano_hc_tail_launch<true, 2>(ctx, S_v4, sS1_v4, U_v4, mix_p, ws_p, rd0_p, g0_v4, rd1_p, g1_v4, dst_v4, (int) E, eps);
-        }
+    // Verify ADD consumes mm as exactly one operand and p_mix as the other.
+    const ggml_tensor * p_mix = nullptr;
+    if (add->src[0] == mm && add->src[1] != mm) {
+        p_mix = add->src[1];
+    } else if (add->src[1] == mm && add->src[0] != mm) {
+        p_mix = add->src[0];
     } else {
-        if (n_read == 1) {
-            nano_hc_tail_launch<false, 1>(ctx, S_v4, sS1_v4, U_v4, mix_p, ws_p, rd0_p, g0_v4, rd1_p, g1_v4, dst_v4, (int) E, eps);
-        } else {
-            nano_hc_tail_launch<false, 2>(ctx, S_v4, sS1_v4, U_v4, mix_p, ws_p, rd0_p, g0_v4, rd1_p, g1_v4, dst_v4, (int) E, eps);
-        }
+        return -1;
+    }
+    if (p_mix == nullptr || p_mix->type != GGML_TYPE_F32) {
+        return -1;
+    }
+    if (!ggml_are_same_shape(p_mix, mm) || !ggml_are_same_shape(add, mm)) {
+        return -1;
+    }
+    if (!ggml_is_contiguous(w) || !ggml_is_contiguous(u) ||
+            !ggml_is_contiguous(p_mix) || !ggml_is_contiguous(add)) {
+        return -1;
     }
 
-    const int dev = ctx.device;
-    if (dev >= 0 && dev < GGML_CUDA_MAX_DEVICES) {
-        g_nano_hc_tail_launches[dev].fetch_add(1, std::memory_order_relaxed);
-        if (has_up && g_nano_hc_tail_told[dev].exchange(1, std::memory_order_relaxed) == 0) {
-            cudaStreamCaptureStatus st = cudaStreamCaptureStatusNone;
-            const bool capturing = cudaStreamIsCapturing(ctx.stream(), &st) == cudaSuccess && st != cudaStreamCaptureStatusNone;
-            fprintf(stderr, "[NANO-TAIL] ENGAGED fused N=1 hyper-connection residual+norm (LLAMA_NANO_FUSE_TAIL=1) "
-                            "on CUDA device %d: %s (E=%d reads=%d block=%d vec4=16B)\n",
-                    dev, capturing ? "recorded into CUDA graph capture" : "launch accepted",
-                    (int) E, n_read, E == 3072 ? 768 : 512);
-        }
+    if (!ggml_can_fuse_subgraph(cgraph, i, { GGML_OP_MUL_MAT, GGML_OP_ADD }, { i + 1 })) {
+        return -1;
     }
 
-    return true;
+    if (!nano_hc_is_local_cuda(ctx, w, is_local) || !nano_hc_is_local_cuda(ctx, u, is_local) ||
+            !nano_hc_is_local_cuda(ctx, p_mix, is_local) || !nano_hc_is_local_cuda(ctx, add, is_local)) {
+        return -1;
+    }
+
+    // 16-byte alignment required for float4 loads/stores on p_mix/add and clean guard on u.
+    if (((reinterpret_cast<uintptr_t>(p_mix->data) |
+          reinterpret_cast<uintptr_t>(add->data)   |
+          reinterpret_cast<uintptr_t>(u->data)) & 15u) != 0u) {
+        return -1;
+    }
+    if ((reinterpret_cast<uintptr_t>(w->data) & 3u) != 0u) {
+        return -1;
+    }
+
+    // Memory safety: add may alias p_mix only at the exact same address (1:1 elementwise),
+    // and must never overlap w or u.
+    if (nano_hc_ranges_overlap(add, w) || nano_hc_ranges_overlap(add, u)) {
+        return -1;
+    }
+    if (add->data != p_mix->data && nano_hc_ranges_overlap(add, p_mix)) {
+        return -1;
+    }
+
+    // Checked 64-bit grid sizing (keeps uint32_t indexing in the kernel overflow-free).
+    const int64_t n_vec4 = (E / 4) * 3;
+    if (n_vec4 <= 0 || n_vec4 > (int64_t) 0x3fffffffLL) {
+        return -1;
+    }
+    const int64_t grid_x = (n_vec4 + 255) / 256;
+    if (grid_x <= 0 || grid_x > (int64_t) INT_MAX) {
+        return -1;
+    }
+
+    nano_hc_write_add_f32<<<dim3((unsigned int) grid_x, 1, 1), dim3(256, 1, 1), 0, ctx.stream()>>>(
+            (const float *) w->data,
+            (const float *) u->data,
+            (const float *) p_mix->data,
+            (float *)       add->data,
+            (uint32_t)      n_vec4);
+    CUDA_CHECK(cudaGetLastError());
+
+    if (ctx.device >= 0 && ctx.device < GGML_CUDA_MAX_DEVICES) {
+        g_nano_write_add_launches[ctx.device].fetch_add(1, std::memory_order_relaxed);
+    }
+    nano_hc_log_engaged_once(ctx.device);
+    return 1;
 }
 
-#endif // NVIDIA CUDA
+int ggml_cuda_try_nano_dual_rms_norm(ggml_backend_cuda_context & ctx, const ggml_cgraph * cgraph, int i,
+                                     ggml_cuda_nano_is_local_fn is_local) {
+    if (!ggml_cuda_nano_hc_tail_enabled() || nano_hc_rms_norm_vec_enabled()) {
+        return -1;
+    }
+    if (i + 3 >= cgraph->n_nodes) {
+        return -1;
+    }
+
+    const ggml_tensor * norm0 = cgraph->nodes[i];
+    ggml_tensor *       mul0  = cgraph->nodes[i + 1];
+    const ggml_tensor * norm1 = cgraph->nodes[i + 2];
+    ggml_tensor *       mul1  = cgraph->nodes[i + 3];
+    if (norm0->op != GGML_OP_RMS_NORM || mul0->op != GGML_OP_MUL ||
+            norm1->op != GGML_OP_RMS_NORM || mul1->op != GGML_OP_MUL) {
+        return -1;
+    }
+
+    // Preserve longer trailing fusions on the second norm pair (ROPE, ADD, BF16 cast).
+    if (i + 4 < cgraph->n_nodes) {
+        const ggml_tensor * next = cgraph->nodes[i + 4];
+        if ((next->src[0] == mul1 || next->src[1] == mul1) &&
+                (next->op == GGML_OP_ROPE || next->op == GGML_OP_ADD ||
+                 (next->op == GGML_OP_CPY && next->type == GGML_TYPE_BF16))) {
+            return -1;
+        }
+    }
+
+    const ggml_tensor * x0 = norm0->src[0];
+    const ggml_tensor * x1 = norm1->src[0];
+    if (x0 == nullptr || x1 == nullptr) {
+        return -1;
+    }
+
+    const ggml_tensor * g0 = nullptr;
+    if (mul0->src[0] == norm0 && mul0->src[1] != norm0) {
+        g0 = mul0->src[1];
+    } else if (mul0->src[1] == norm0 && mul0->src[0] != norm0) {
+        g0 = mul0->src[0];
+    } else {
+        return -1;
+    }
+
+    const ggml_tensor * g1 = nullptr;
+    if (mul1->src[0] == norm1 && mul1->src[1] != norm1) {
+        g1 = mul1->src[1];
+    } else if (mul1->src[1] == norm1 && mul1->src[0] != norm1) {
+        g1 = mul1->src[0];
+    } else {
+        return -1;
+    }
+
+    if (g0 == nullptr || g1 == nullptr) {
+        return -1;
+    }
+
+    // Both CTAs execute concurrently, so pair 1 must not depend on pair 0.
+    if (x1 == norm0 || x1 == mul0 || g1 == norm0 || g1 == mul0) {
+        return -1;
+    }
+
+    // All F32, strict N == 1, ncols >= 1024 (matches norm.cu rms_norm_f32<1024>), 1D contiguous weights.
+    if (x0->type != GGML_TYPE_F32 || g0->type != GGML_TYPE_F32 ||
+            norm0->type != GGML_TYPE_F32 || mul0->type != GGML_TYPE_F32 ||
+            x1->type != GGML_TYPE_F32 || g1->type != GGML_TYPE_F32 ||
+            norm1->type != GGML_TYPE_F32 || mul1->type != GGML_TYPE_F32) {
+        return -1;
+    }
+    if (x0->ne[0] < 1024 || x0->ne[0] > (int64_t) INT_MAX ||
+            x1->ne[0] < 1024 || x1->ne[0] > (int64_t) INT_MAX) {
+        return -1;
+    }
+    if (x0->ne[1] != 1 || x0->ne[2] != 1 || x0->ne[3] != 1 ||
+            x1->ne[1] != 1 || x1->ne[2] != 1 || x1->ne[3] != 1) {
+        return -1;
+    }
+    if (!ggml_are_same_shape(norm0, x0) || !ggml_are_same_shape(mul0, x0) ||
+            !ggml_are_same_shape(norm1, x1) || !ggml_are_same_shape(mul1, x1)) {
+        return -1;
+    }
+    if (g0->ne[0] != x0->ne[0] || g0->ne[1] != 1 || g0->ne[2] != 1 || g0->ne[3] != 1 ||
+            g1->ne[0] != x1->ne[0] || g1->ne[1] != 1 || g1->ne[2] != 1 || g1->ne[3] != 1) {
+        return -1;
+    }
+    if (!ggml_is_contiguous(x0) || !ggml_is_contiguous(g0) || !ggml_is_contiguous(mul0) ||
+            !ggml_is_contiguous(x1) || !ggml_is_contiguous(g1) || !ggml_is_contiguous(mul1)) {
+        return -1;
+    }
+
+    float eps0 = 0.0f;
+    float eps1 = 0.0f;
+    memcpy(&eps0, norm0->op_params, sizeof(float));
+    memcpy(&eps1, norm1->op_params, sizeof(float));
+    if (!(eps0 >= 0.0f) || !(eps1 >= 0.0f)) {
+        return -1;
+    }
+
+    if (!ggml_can_fuse_subgraph(cgraph, i,
+            { GGML_OP_RMS_NORM, GGML_OP_MUL, GGML_OP_RMS_NORM, GGML_OP_MUL },
+            { i + 1, i + 3 })) {
+        return -1;
+    }
+
+    if (!nano_hc_is_local_cuda(ctx, x0, is_local) || !nano_hc_is_local_cuda(ctx, g0, is_local) ||
+            !nano_hc_is_local_cuda(ctx, mul0, is_local) ||
+            !nano_hc_is_local_cuda(ctx, x1, is_local) || !nano_hc_is_local_cuda(ctx, g1, is_local) ||
+            !nano_hc_is_local_cuda(ctx, mul1, is_local)) {
+        return -1;
+    }
+
+    // Outputs must be disjoint from each other and from all four input buffers.
+    if (nano_hc_ranges_overlap(mul0, mul1) ||
+            nano_hc_ranges_overlap(mul0, x0) || nano_hc_ranges_overlap(mul0, g0) ||
+            nano_hc_ranges_overlap(mul0, x1) || nano_hc_ranges_overlap(mul0, g1) ||
+            nano_hc_ranges_overlap(mul1, x0) || nano_hc_ranges_overlap(mul1, g0) ||
+            nano_hc_ranges_overlap(mul1, x1) || nano_hc_ranges_overlap(mul1, g1)) {
+        return -1;
+    }
+
+    const ggml_cuda_kernel_launch_params launch_params = {
+        dim3(2, 1, 1),
+        dim3(1024, 1, 1),
+        32 * sizeof(float),
+        ctx.stream()
+    };
+    ggml_cuda_kernel_launch(nano_dual_rms_norm_mul_f32, launch_params,
+            (const float *) x0->data, (const float *) g0->data, (float *) mul0->data, (int) x0->ne[0], eps0,
+            (const float *) x1->data, (const float *) g1->data, (float *) mul1->data, (int) x1->ne[0], eps1);
+
+    if (ctx.device >= 0 && ctx.device < GGML_CUDA_MAX_DEVICES) {
+        g_nano_dual_norm_launches[ctx.device].fetch_add(1, std::memory_order_relaxed);
+    }
+    nano_hc_log_engaged_once(ctx.device);
+    return 3;
+}
+
+int64_t ggml_cuda_nano_hc_write_add_launch_count(int device) {
+    if (device < 0 || device >= GGML_CUDA_MAX_DEVICES) {
+        return 0;
+    }
+    return g_nano_write_add_launches[device].load(std::memory_order_relaxed);
+}
+
+int64_t ggml_cuda_nano_dual_rms_norm_launch_count(int device) {
+    if (device < 0 || device >= GGML_CUDA_MAX_DEVICES) {
+        return 0;
+    }
+    return g_nano_dual_norm_launches[device].load(std::memory_order_relaxed);
+}
+
+int64_t ggml_cuda_nano_hc_tail_launch_count(int device) {
+    return ggml_cuda_nano_hc_write_add_launch_count(device) +
+           ggml_cuda_nano_dual_rms_norm_launch_count(device);
+}

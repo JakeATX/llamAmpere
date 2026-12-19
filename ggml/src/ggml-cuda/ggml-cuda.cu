@@ -6617,9 +6617,7 @@ static bool ggml_cuda_compute_forward(ggml_backend_cuda_context & ctx, struct gg
             ggml_cuda_gdp_net(ctx, dst);
             break;
         case GGML_OP_M5_RES:
-            if (!ggml_cuda_nano_hc_tail_try(ctx, dst)) {
-                ggml_cuda_m5_res(ctx, dst);
-            }
+            ggml_cuda_m5_res(ctx, dst);
             break;
         case GGML_OP_M5_MOE:
             ggml_cuda_m5_moe(ctx, dst);
@@ -21949,6 +21947,26 @@ static int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph 
         return fused_node_count - 1;
     }
 
+    // [NANO-CLIMB Unit B] Opt-in bit-exact N=1 hyper-connection write+add (LLAMA_NANO_FUSE_TAIL=1).
+    if (node->op == GGML_OP_MUL_MAT && ggml_cuda_nano_hc_tail_enabled()) {
+        const auto is_local = +[](const ggml_backend_cuda_context & c, const ggml_tensor * t) -> bool {
+            if (t == nullptr || t->data == nullptr) {
+                return false;
+            }
+            while (t->view_src != nullptr) {
+                t = t->view_src;
+            }
+            if (t->buffer == nullptr || !ggml_backend_buft_is_cuda(t->buffer->buft)) {
+                return false;
+            }
+            return t->buffer->buft->device == ggml_backend_reg_dev_get(ggml_backend_cuda_reg(), c.device);
+        };
+        const int n_nano_wa = ggml_cuda_try_nano_hc_write_add(*cuda_ctx, cgraph, i, is_local);
+        if (n_nano_wa >= 0) {
+            return n_nano_wa;
+        }
+    }
+
     // mul_mat + add
     for (ggml_op op : { GGML_OP_MUL_MAT, GGML_OP_MUL_MAT_ID }) {
         const ggml_op bias_op = op == GGML_OP_MUL_MAT ? GGML_OP_ADD : GGML_OP_ADD_ID;
@@ -22057,6 +22075,26 @@ static int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph 
         const int n_gdn = ggml_cuda_try_gdn_norm_gate_ait(*cuda_ctx, cgraph, i, look_graph, look_skip_begin, look_skip_end);
         if (n_gdn > 0) {
             return n_gdn;
+        }
+    }
+
+    // [NANO-CLIMB Unit B] Opt-in bit-exact N=1 paired RMSNorm+mul (LLAMA_NANO_FUSE_TAIL=1).
+    if (node->op == GGML_OP_RMS_NORM && ggml_cuda_nano_hc_tail_enabled()) {
+        const auto is_local = +[](const ggml_backend_cuda_context & c, const ggml_tensor * t) -> bool {
+            if (t == nullptr || t->data == nullptr) {
+                return false;
+            }
+            while (t->view_src != nullptr) {
+                t = t->view_src;
+            }
+            if (t->buffer == nullptr || !ggml_backend_buft_is_cuda(t->buffer->buft)) {
+                return false;
+            }
+            return t->buffer->buft->device == ggml_backend_reg_dev_get(ggml_backend_cuda_reg(), c.device);
+        };
+        const int n_nano_dn = ggml_cuda_try_nano_dual_rms_norm(*cuda_ctx, cgraph, i, is_local);
+        if (n_nano_dn >= 0) {
+            return n_nano_dn;
         }
     }
 
@@ -27548,8 +27586,14 @@ int64_t ggml_backend_cuda_fusion_count(ggml_backend_t backend, const char * name
     if (strcmp(name, "m5_ai8h_vgroup") == 0) {   // [M5-RES] AI8H verify groups launched by THIS backend context
         return ctx->fusion_stats.m5_ai8h_vgroup;
     }
-    if (strcmp(name, "nano_hc_tail") == 0) {     // [NANO-CLIMB Unit B] N=1 fused hyper-connection residual+norm launches
+    if (strcmp(name, "nano_hc_tail") == 0) {     // [NANO-CLIMB Unit B] N=1 bit-exact hyper-connection tail launches (write_add + dual_rms_norm)
         return ggml_cuda_nano_hc_tail_launch_count(ctx->device);
+    }
+    if (strcmp(name, "nano_hc_write_add") == 0) {
+        return ggml_cuda_nano_hc_write_add_launch_count(ctx->device);
+    }
+    if (strcmp(name, "nano_dual_rms_norm") == 0) {
+        return ggml_cuda_nano_dual_rms_norm_launch_count(ctx->device);
     }
     if (strcmp(name, "elem_chain") == 0) {
         return ctx->fusion_stats.elem_chain;
