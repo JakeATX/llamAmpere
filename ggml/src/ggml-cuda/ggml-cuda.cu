@@ -5402,7 +5402,7 @@ static int ggml_cuda_mmq_few_mode() {
 
 static bool ggml_cuda_mmq_few_draft_scoped() {
     const int mode = ggml_cuda_mmq_few_mode();
-    return mode == 3 || mode == 4;
+    return mode == 3 || mode == 4 || g15_verify_mma_on(); // [G15 VERIFY-MMA] needs the draft tag to stay off draft graphs
 }
 
 static int ggml_cuda_mmq_exact_mode() {
@@ -5427,13 +5427,11 @@ static bool ggml_cuda_mmq_few_takes(const ggml_tensor * src0, const ggml_tensor 
     if (ggml_cuda_q8p_is_planar(src0)) {
         return false;
     }
-    int mode = ggml_cuda_mmq_few_mode();
+    const int mode = ggml_cuda_mmq_few_mode();
     if (mode == 0) {
-        // [G15 VERIFY-MMA] opt-in: mode 1 behaviour for Q4_K / IQ4_XS on sm_86 only
-        if (!g15_verify_mma_applies(src0->type, cc)) {
-            return false;
-        }
-        mode = 1;
+        // [G15 VERIFY-MMA] opt-in, target graphs only, 2..16 plain columns; explicit few-row / exact modes always win
+        return g15_verify_mma_applies(src0->type, cc) && !g_cuda_graph_is_draft && ggml_cuda_mmq_exact_mode() == 0 &&
+            ggml_cuda_should_use_mmq_few_g15(src0, src1, cc, g15_verify_mma_min_override());
     }
     if (mode == 4) {
         return g_cuda_graph_is_draft &&

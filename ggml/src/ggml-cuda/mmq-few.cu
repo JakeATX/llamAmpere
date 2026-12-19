@@ -118,7 +118,8 @@ static __device__ __forceinline__ float2 mmq_few_get_d(const mmq_few_y_frag & yf
 
 static __device__ __forceinline__ float2 mmq_few_get_sum(const mmq_few_y_frag & yf, const int s) {
     const half2 * ds = (const half2 *) &yf.ds[s/2];
-    return make_float2(__high2float(ds[2*(s % 2) + 0]), __high2float(ds[2*(s % 2) + 1]));
+    // the quantizer stores the sum scaled by 2^-4 (exact power of two) so that block sums up to ~1e6 stay finite in half
+    return make_float2(16.0f*__high2float(ds[2*(s % 2) + 0]), 16.0f*__high2float(ds[2*(s % 2) + 1]));
 }
 
 // C.x[0], C.x[1]: row g, columns 2t and 2t+1. C.x[2], C.x[3]: row g+8.
@@ -832,9 +833,6 @@ static int ggml_cuda_mmq_few_min_ncols(const ggml_type type, const int cc, const
     if (cc == GGML_CUDA_CC_DGX_SPARK) { // tuned on DGX Spark GB10
         return type == GGML_TYPE_IQ4_XS || type == GGML_TYPE_IQ4_NL ? 8 : 2;
     }
-    if (g15_verify_mma_applies(type, cc) && g15_verify_mma_min_override() != 0) { // [G15 VERIFY-MMA] sweep knob
-        return g15_verify_mma_min_override();
-    }
     switch (type) { // all GPUs except DGX Spark, tuned on RTX 5090
         case GGML_TYPE_Q3_K:   return 3;
         case GGML_TYPE_Q5_K:   return 3;
@@ -854,9 +852,8 @@ size_t ggml_cuda_mmq_few_pool_bytes(const ggml_tensor * src0, const ggml_tensor 
     return size_t(src1->ne[2]*src1->ne[3]*nunits*ncg*MMQ_FEW_Q8_1_INT4) * sizeof(int4);
 }
 
-bool ggml_cuda_should_use_mmq_few(const ggml_tensor * src0, const ggml_tensor * src1, const int cc) {
-    const int min_ncols = ggml_cuda_mmq_few_min_ncols(src0->type, cc, src0->ne[0]);
-    if (min_ncols == 0 || src1->ne[1] < min_ncols || src1->ne[1] > MMQ_FEW_MAX_NCG*MMQ_FEW_NCOLS) {
+static bool mmq_few_shape_ok(const ggml_tensor * src0, const ggml_tensor * src1, const int cc, const int min_ncols, const int max_ncols) {
+    if (min_ncols == 0 || src1->ne[1] < min_ncols || src1->ne[1] > max_ncols) {
         return false;
     }
     // the row must hold a whole number of ring stages of the launched kernel
@@ -871,7 +868,25 @@ bool ggml_cuda_should_use_mmq_few(const ggml_tensor * src0, const ggml_tensor * 
     return ggml_cuda_is_aligned(src0, x_alignment) && ggml_cuda_is_aligned(src1, 16);
 }
 
+bool ggml_cuda_should_use_mmq_few(const ggml_tensor * src0, const ggml_tensor * src1, const int cc) {
+    return mmq_few_shape_ok(src0, src1, cc, ggml_cuda_mmq_few_min_ncols(src0->type, cc, src0->ne[0]), MMQ_FEW_MAX_NCG*MMQ_FEW_NCOLS);
+}
+
+// [G15 VERIFY-MMA] own eligibility: 2..16 columns, plain 2D, own minimum (type table unless overridden), nothing else shared
+bool ggml_cuda_should_use_mmq_few_g15(const ggml_tensor * src0, const ggml_tensor * src1, const int cc, const int min_override) {
+    if (src0->ne[2] != 1 || src0->ne[3] != 1 || src1->ne[2] != 1 || src1->ne[3] != 1 || src1->ne[1] > 16) {
+        return false;
+    }
+    const int min_ncols = ggml_cuda_mmq_few_min_ncols(src0->type, cc, src0->ne[0]);
+    return mmq_few_shape_ok(src0, src1, cc, min_ncols == 0 ? 0 : (min_override != 0 ? min_override : min_ncols), 16);
+}
+
 #else // !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+
+bool ggml_cuda_should_use_mmq_few_g15(const ggml_tensor * src0, const ggml_tensor * src1, const int cc, const int min_override) {
+    GGML_UNUSED_VARS(src0, src1, cc, min_override);
+    return false;
+}
 
 void ggml_cuda_mul_mat_q_few(ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1, ggml_tensor * dst) {
     GGML_UNUSED_VARS(ctx, src0, src1, dst);
