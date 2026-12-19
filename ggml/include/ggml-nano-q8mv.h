@@ -604,10 +604,12 @@ static inline struct ggml_nano_q8mv_effective_state ggml_nano_q8mv_eval_env(
     }
     const bool raw_ia   = ggml_nano_q8mv_eq1_env(in->q8tc_ia);
     const bool raw_pipe = ggml_nano_q8mv_eq1_env(in->q8tc_pipe);
-    st.q8tc_ia        = st.q8tc_mode == 2 && raw_ia;
+    // Preserve raw Q8TC_IA whenever Q8TC is enabled (mode 1 or 2): raw ggml_cuda_q8tc_ia()
+    // disables Q8TC split-K (q8tc-sk.cu:92) and Q8TC-W32 (q8tc.cu:248) even in mode 1.
+    st.q8tc_ia        = st.q8tc_mode != 0 && raw_ia;
     st.q8tc_pipe      = st.q8tc_mode != 0 && raw_pipe;
     st.q8tc_db        = st.q8tc_mode != 0 ? ggml_nano_q8mv_q8tc_db_env(in->q8tc_db) : 0;
-    st.q8tc_db_ia     = st.q8tc_mode == 2 && st.q8tc_db != 0 && st.q8tc_ia && ggml_nano_q8mv_atoi_def_off(in->q8tc_db_ia);
+    st.q8tc_db_ia     = st.q8tc_mode == 2 && st.q8tc_db != 0 && raw_ia && ggml_nano_q8mv_atoi_def_off(in->q8tc_db_ia);
     st.q8tc_db_head   = st.q8tc_mode != 0 && st.q8tc_db != 0 && ggml_nano_q8mv_atoi_def_off(in->q8tc_db_head);
     st.q8tc_sk        = st.q8tc_mode != 0 && ggml_nano_q8mv_eq1_env(in->q8tc_sk);
     st.q8tc_mu        = st.q8tc_mode != 0 && ggml_nano_q8mv_eq1_env(in->q8tc_mu);
@@ -697,6 +699,47 @@ static inline int ggml_nano_q8mv_occ_decode(int raw) {
 
 static inline bool ggml_nano_q8mv_occ_is_measured(int raw) {
     return raw > 0;
+}
+
+// Mirrors q8tc-sk.cu:88-131 split-K eligibility for single-matrix Q8TC launches
+// (proving raw Q8TC_IA disables split-K even when Q8TC mode == 1).
+static inline int ggml_nano_q8mv_q8tc_sk_splits(
+        const struct ggml_nano_q8mv_effective_state * st,
+        int T,
+        int64_t m,
+        int64_t k,
+        int nsm) {
+    if (st == NULL || st->q8tc_mode == 0 || !st->q8tc_sk || st->q8tc_db != 0 ||
+            st->q8tc_ia || st->q8tc_pipe || T < st->q8tc_mint || T > 8) {
+        return 0;
+    }
+    if (k <= 0 || (k % 32) != 0 || m < 1 || m > 16384 || nsm < 1) {
+        return 0;
+    }
+    const int nb = (int) (k / 32);
+    if (nb < 8 || (nb % 8) != 0) {
+        return 0;
+    }
+    const int nch = nb / 8;
+    const int ntiles = (int) ((m + 15) / 16);
+    const int target_ctas = 4 * nsm;
+    if (ntiles >= target_ctas || nch < 6) {
+        return 0;
+    }
+    int nsplits = (target_ctas + ntiles - 1) / ntiles;
+    const int max_s = (nch / 3) < 8 ? (nch / 3) : 8;
+    if (nsplits > max_s) {
+        nsplits = max_s;
+    }
+    if (nsplits > 2 && nch / nsplits < 6 && (nch % (nsplits - 1) == 0) && ((nch / (nsplits - 1)) % 3 == 0)) {
+        --nsplits;
+    }
+    if (nsplits < 2) {
+        return 0;
+    }
+    const int min_ch = nch / nsplits;
+    const int nw = (min_ch > 9) ? 6 : 3;
+    return min_ch >= nw ? nsplits : 0;
 }
 
 // Mirrors mmvq-q8dense.cu single-matrix route selection so tests derive small-M expectations

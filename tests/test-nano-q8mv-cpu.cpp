@@ -334,9 +334,12 @@ static std::string build_real_server_cache_key(
         int32_t n_batch_tgt,
         int32_t n_ubatch_dft,
         const std::string & device_sig,
-        const std::string & placement_sig = "") {
+        const std::string & placement_sig = "",
+        bool nano_key_only = false) {
     std::string k = "fmt=llamampere-prompt-cache;model=nano-q8dense;ctx=4096;kv=sjkvarn44;";
-    k += server_prompt_cache_routing_key(params.moe_cache);
+    if (!nano_key_only) {
+        k += server_prompt_cache_routing_key(params.moe_cache);
+    }
     k += server_prompt_cache_nano_q8mv_key(
         params, n_ubatch_tgt, n_batch_tgt, n_ubatch_dft,
         nullptr, nullptr, device_sig, placement_sig);
@@ -389,7 +392,10 @@ static int run_prompt_cache_child() {
     }
     const std::string dev_sig = dev ? std::string(dev) : std::string("CUDA0(cc=860,comp=860,sm=82,ws=32,ok=1,cg=1)");
     const std::string place_sig = pl_s ? std::string(pl_s) : std::string();
-    const std::string key = build_real_server_cache_key(params, params.n_ubatch, params.n_batch, 0, dev_sig, place_sig);
+    const char * key_only_s = getenv("NANO_Q8MV_PC_CHILD_KEY_ONLY");
+    const bool nano_key_only = key_only_s != nullptr && std::strcmp(key_only_s, "1") == 0;
+    const std::string key = build_real_server_cache_key(
+        params, params.n_ubatch, params.n_batch, 0, dev_sig, place_sig, nano_key_only);
 
     auto mock_space = [](const std::string &, uint64_t & cap, uint64_t & avail) -> bool {
         cap   = 100ull * 1024ull * 1024ull * 1024ull;
@@ -631,10 +637,33 @@ static void test_env_and_prompt_cache_isolation() {
         NANO_CHECK(build_eff_key_str(mmgv0)      != eff_a_def);
         NANO_CHECK(build_eff_key_str(nqv0)       != eff_a_def);
 
-        // GGML_CUDA_Q8TC_M1 and GGML_CUDA_Q8TC_IA are ignored when GGML_CUDA_Q8TC=1.
-        ggml_nano_q8mv_env_inputs q8tc1_a = a_def; q8tc1_a.q8tc = "1";
-        ggml_nano_q8mv_env_inputs q8tc1_b = q8tc1_a; q8tc1_b.q8tc_m1 = "q"; q8tc1_b.q8tc_ia = "1";
-        NANO_CHECK(build_eff_key_str(q8tc1_a) == build_eff_key_str(q8tc1_b));
+        // GGML_CUDA_Q8TC_M1 is ignored when GGML_CUDA_Q8TC=1, but raw GGML_CUDA_Q8TC_IA MUST NOT
+        // be dropped in mode 1 because raw Q8TC_IA disables Q8TC split-K (q8tc-sk.cu:92) and
+        // Q8TC-W32 (q8tc.cu:248) even when Q8TC=1.
+        ggml_nano_q8mv_env_inputs q8tc1_a  = a_def;   q8tc1_a.q8tc  = "1";
+        ggml_nano_q8mv_env_inputs q8tc1_m1 = q8tc1_a; q8tc1_m1.q8tc_m1 = "q";
+        NANO_CHECK(build_eff_key_str(q8tc1_a) == build_eff_key_str(q8tc1_m1));
+
+        // P1-1 counterexample: N=4, Q8A16=1 Q8TC=1 Q8TC_MINT=4 Q8TC_SK=1 Q8TC_DB=0 Q8TC_PIPE=0,
+        // toggle Q8TC_IA=0/1 -> Split-K vs ordinary Q8TC on 4096x3072 must produce distinct keys.
+        ggml_nano_q8mv_env_inputs sk_ia0 = a_def;
+        sk_ia0.q8p       = "0";
+        sk_ia0.q8a16     = "1";
+        sk_ia0.q8tc      = "1";
+        sk_ia0.q8tc_mint = "4";
+        sk_ia0.q8tc_sk   = "1";
+        sk_ia0.q8tc_db   = "0";
+        sk_ia0.q8tc_pipe = "0";
+        sk_ia0.q8tc_ia   = "0";
+        ggml_nano_q8mv_env_inputs sk_ia1 = sk_ia0;
+        sk_ia1.q8tc_ia   = "1";
+        const ggml_nano_q8mv_effective_state st_sk0 = ggml_nano_q8mv_eval_env(&sk_ia0);
+        const ggml_nano_q8mv_effective_state st_sk1 = ggml_nano_q8mv_eval_env(&sk_ia1);
+        NANO_CHECK(ggml_nano_q8mv_q8tc_sk_splits(&st_sk0, 4, 4096, 3072, 82) == 2);
+        NANO_CHECK(ggml_nano_q8mv_q8tc_sk_splits(&st_sk0, 4, 4096, 3072, 84) == 2);
+        NANO_CHECK(ggml_nano_q8mv_q8tc_sk_splits(&st_sk1, 4, 4096, 3072, 82) == 0);
+        NANO_CHECK(ggml_nano_q8mv_q8tc_sk_splits(&st_sk1, 4, 4096, 3072, 84) == 0);
+        NANO_CHECK(build_eff_key_str(sk_ia0) != build_eff_key_str(sk_ia1));
     }
 
     // Null/unallocated model placement digest must fail closed (-1).
@@ -679,7 +708,8 @@ static void test_env_and_prompt_cache_isolation() {
         "GGML_CUDA_NK_DENSE_TC_MAX_ROWS", "GGML_CUDA_NK_DENSE_TC_MINT",
         "GGML_CUDA_NK_DENSE_TC_HEAD_PATH", "GGML_CUDA_WSTABLE",
         "LLAMA_UBDEFAULT", "LLAMA_DEEPCTX_LADDER",
-        "NANO_Q8MV_PC_CHILD_TSPLIT", "NANO_Q8MV_PC_CHILD_OT", "NANO_Q8MV_PC_CHILD_PLACE"
+        "NANO_Q8MV_PC_CHILD_TSPLIT", "NANO_Q8MV_PC_CHILD_OT", "NANO_Q8MV_PC_CHILD_PLACE",
+        "NANO_Q8MV_PC_CHILD_KEY_ONLY"
     };
     auto run_child = [&](const char * role, const char * expect, int ub, const char * dev_sig, int ngl,
                          const std::vector<env_kv> & envs) -> bool {
@@ -865,6 +895,49 @@ static void test_env_and_prompt_cache_isolation() {
         {"LLAMA_NANO_Q8MV", "1"}, {"GGML_CUDA_Q8P", "0"}, {"GGML_CUDA_Q8A16", "1"},
         {"GGML_CUDA_Q8TC", "2"}, {"GGML_CUDA_Q8TC_MINT", "4"}, {"GGML_CUDA_Q8TC_M1", "0"}, {"GGML_CUDA_Q8TC_IA", "1"}
     }));
+
+    // Dir 5b (P1-1): N=4 Mode-1 Q8TC_SK=1 with Q8TC_IA=0 vs 1 in BOTH cross-process restart directions
+    // (tested both with full server key and with nano_q8mv_key alone so routing_key cannot mask collisions).
+    for (const char * ko : { "0", "1" }) {
+        fs::remove_all(tmp_dir, ec);
+        NANO_CHECK(run_child("write", nullptr, 4, dev_3090_82, 99, {
+            {"NANO_Q8MV_PC_CHILD_KEY_ONLY", ko},
+            {"LLAMA_NANO_Q8MV", "1"}, {"GGML_CUDA_Q8P", "0"}, {"GGML_CUDA_Q8A16", "1"},
+            {"GGML_CUDA_Q8TC", "1"}, {"GGML_CUDA_Q8TC_MINT", "4"}, {"GGML_CUDA_Q8TC_SK", "1"},
+            {"GGML_CUDA_Q8TC_DB", "0"}, {"GGML_CUDA_Q8TC_PIPE", "0"}, {"GGML_CUDA_Q8TC_IA", "0"}
+        }));
+        NANO_CHECK(run_child("read", "hit", 4, dev_3090_82, 99, {
+            {"NANO_Q8MV_PC_CHILD_KEY_ONLY", ko},
+            {"LLAMA_NANO_Q8MV", "1"}, {"GGML_CUDA_Q8P", "0"}, {"GGML_CUDA_Q8A16", "1"},
+            {"GGML_CUDA_Q8TC", "1"}, {"GGML_CUDA_Q8TC_MINT", "4"}, {"GGML_CUDA_Q8TC_SK", "1"},
+            {"GGML_CUDA_Q8TC_DB", "0"}, {"GGML_CUDA_Q8TC_PIPE", "0"}, {"GGML_CUDA_Q8TC_IA", "0"}
+        }));
+        NANO_CHECK(run_child("read", "miss", 4, dev_3090_82, 99, {
+            {"NANO_Q8MV_PC_CHILD_KEY_ONLY", ko},
+            {"LLAMA_NANO_Q8MV", "1"}, {"GGML_CUDA_Q8P", "0"}, {"GGML_CUDA_Q8A16", "1"},
+            {"GGML_CUDA_Q8TC", "1"}, {"GGML_CUDA_Q8TC_MINT", "4"}, {"GGML_CUDA_Q8TC_SK", "1"},
+            {"GGML_CUDA_Q8TC_DB", "0"}, {"GGML_CUDA_Q8TC_PIPE", "0"}, {"GGML_CUDA_Q8TC_IA", "1"}
+        }));
+        fs::remove_all(tmp_dir, ec);
+        NANO_CHECK(run_child("write", nullptr, 4, dev_3090_82, 99, {
+            {"NANO_Q8MV_PC_CHILD_KEY_ONLY", ko},
+            {"LLAMA_NANO_Q8MV", "1"}, {"GGML_CUDA_Q8P", "0"}, {"GGML_CUDA_Q8A16", "1"},
+            {"GGML_CUDA_Q8TC", "1"}, {"GGML_CUDA_Q8TC_MINT", "4"}, {"GGML_CUDA_Q8TC_SK", "1"},
+            {"GGML_CUDA_Q8TC_DB", "0"}, {"GGML_CUDA_Q8TC_PIPE", "0"}, {"GGML_CUDA_Q8TC_IA", "1"}
+        }));
+        NANO_CHECK(run_child("read", "hit", 4, dev_3090_82, 99, {
+            {"NANO_Q8MV_PC_CHILD_KEY_ONLY", ko},
+            {"LLAMA_NANO_Q8MV", "1"}, {"GGML_CUDA_Q8P", "0"}, {"GGML_CUDA_Q8A16", "1"},
+            {"GGML_CUDA_Q8TC", "1"}, {"GGML_CUDA_Q8TC_MINT", "4"}, {"GGML_CUDA_Q8TC_SK", "1"},
+            {"GGML_CUDA_Q8TC_DB", "0"}, {"GGML_CUDA_Q8TC_PIPE", "0"}, {"GGML_CUDA_Q8TC_IA", "1"}
+        }));
+        NANO_CHECK(run_child("read", "miss", 4, dev_3090_82, 99, {
+            {"NANO_Q8MV_PC_CHILD_KEY_ONLY", ko},
+            {"LLAMA_NANO_Q8MV", "1"}, {"GGML_CUDA_Q8P", "0"}, {"GGML_CUDA_Q8A16", "1"},
+            {"GGML_CUDA_Q8TC", "1"}, {"GGML_CUDA_Q8TC_MINT", "4"}, {"GGML_CUDA_Q8TC_SK", "1"},
+            {"GGML_CUDA_Q8TC_DB", "0"}, {"GGML_CUDA_Q8TC_PIPE", "0"}, {"GGML_CUDA_Q8TC_IA", "0"}
+        }));
+    }
 
     // Dir 6: Lossless tensor_split precision (1,1 vs 1.000001,1), tensor_buft_overrides (-ot),
     // and resolved placement digest differences MUST MISS across restart.
