@@ -11,6 +11,7 @@
 #include "ggml-backend.h"
 #include "ggml-cpp.h"
 
+#include <cctype>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
@@ -20,16 +21,30 @@
 #include <string>
 #include <vector>
 
+static std::string lower_nospace(std::string s) {
+    std::string o;
+    for (char c : s) if (c != ' ' && c != '\t') o += (char) std::tolower((unsigned char) c);
+    return o;
+}
+// comma list, case-insensitive, spaces ignored; unset/empty = everything
 static bool env_has(const char * var, const std::string & item) {
     const char * v = std::getenv(var);
     if (!v || !*v) return true;
-    std::string s = std::string(",") + v + ",";
-    return s.find("," + item + ",") != std::string::npos;
+    std::string s = "," + lower_nospace(v) + ",";
+    return s.find("," + lower_nospace(item) + ",") != std::string::npos;
 }
-static int env_int(const char * var, int d) {
+static int env_int(const char * var, int d, int lo, int hi) {
     const char * v = std::getenv(var);
-    return v && *v ? std::atoi(v) : d;
+    if (!v || !*v) return d;
+    char * end = nullptr;
+    const long x = std::strtol(v, &end, 10);
+    if (end == v || *end != '\0' || x < lo || x > hi) {
+        std::fprintf(stderr, "test-n-invariance: %s=%s is not an integer in [%d, %d]\n", var, v, lo, hi);
+        std::exit(2);
+    }
+    return (int) x;
 }
+static int g_errors = 0; // probes that could not run after the N = 1 reference did (alloc or compute failure): never silent
 
 struct run_result { bool ok = false; std::vector<float> out; };
 
@@ -46,7 +61,7 @@ static run_result run_mul_mat(ggml_backend_t be, ggml_type t, int K, int M, int 
     if (!ggml_backend_supports_op(be, to)) return r;
     ggml_build_forward_expand(gf, to);
     ggml_backend_buffer_ptr bw { ggml_backend_alloc_ctx_tensors(ctx.get(), be) };
-    if (!bw) return r;
+    if (!bw) { g_errors++; return r; }
     // quantize on the host, upload
     std::vector<uint8_t> wq(ggml_nbytes(tw));
     if (t == GGML_TYPE_F32) {
@@ -60,7 +75,8 @@ static run_result run_mul_mat(ggml_backend_t be, ggml_type t, int K, int M, int 
     }
     ggml_backend_tensor_set(tw, wq.data(), 0, wq.size());
     ggml_backend_tensor_set(ta, act.data(), 0, act.size() * sizeof(float));
-    if (ggml_backend_graph_compute(be, gf) != GGML_STATUS_SUCCESS) return r;
+    if (ggml_backend_graph_compute(be, gf) != GGML_STATUS_SUCCESS) { ggml_backend_synchronize(be); g_errors++; return r; }
+    ggml_backend_synchronize(be);
     r.out.resize((size_t) M * N);
     ggml_backend_tensor_get(to, r.out.data(), 0, r.out.size() * sizeof(float));
     r.ok = true;
@@ -83,7 +99,7 @@ static run_result run_fa(ggml_backend_t be, int D, int H, int Hkv, int KV, int N
     if (!ggml_backend_supports_op(be, to)) return r;
     ggml_build_forward_expand(gf, to);
     ggml_backend_buffer_ptr bw { ggml_backend_alloc_ctx_tensors(ctx.get(), be) };
-    if (!bw) return r;
+    if (!bw) { g_errors++; return r; }
     std::vector<ggml_fp16_t> k16(kk.size()), v16(vv.size()), m16((size_t) KV * padq);
     ggml_fp32_to_fp16_row(kk.data(), k16.data(), (int64_t) kk.size());
     ggml_fp32_to_fp16_row(vv.data(), v16.data(), (int64_t) vv.size());
@@ -92,7 +108,8 @@ static run_result run_fa(ggml_backend_t be, int D, int H, int Hkv, int KV, int N
     ggml_backend_tensor_set(tk, k16.data(), 0, k16.size() * sizeof(ggml_fp16_t));
     ggml_backend_tensor_set(tv, v16.data(), 0, v16.size() * sizeof(ggml_fp16_t));
     ggml_backend_tensor_set(tm, m16.data(), 0, m16.size() * sizeof(ggml_fp16_t));
-    if (ggml_backend_graph_compute(be, gf) != GGML_STATUS_SUCCESS) return r;
+    if (ggml_backend_graph_compute(be, gf) != GGML_STATUS_SUCCESS) { ggml_backend_synchronize(be); g_errors++; return r; }
+    ggml_backend_synchronize(be);
     r.out.resize((size_t) ggml_nelements(to));
     ggml_backend_tensor_get(to, r.out.data(), 0, r.out.size() * sizeof(float));
     r.ok = true;
@@ -107,13 +124,21 @@ static bool bits_equal(float a, float b) {
 }
 
 int main(int argc, char ** argv) {
-    const bool strict = argc > 1 && std::strcmp(argv[1], "--strict") == 0;
-    const int K = env_int("NINV_K", 5120), M = env_int("NINV_M", 2048), KV = env_int("NINV_KV", 4096);
+    bool strict = false;
+    for (int i = 1; i < argc; ++i) {
+        if (std::strcmp(argv[i], "--strict") == 0) strict = true;
+        else { std::fprintf(stderr, "usage: test-n-invariance [--strict]  (env NINV_OPS NINV_TYPES NINV_M NINV_K NINV_KV)\n"); return 2; }
+    }
+    const int K = env_int("NINV_K", 5120, 256, 65536), M = env_int("NINV_M", 2048, 1, 262144), KV = env_int("NINV_KV", 4096, 64, 1 << 20);
+    if (K % 256 != 0) { std::fprintf(stderr, "NINV_K must be a multiple of 256 (k-quant block)\n"); return 2; }
     ggml_backend_load_all();
     std::vector<ggml_backend_t> bes;
     std::vector<std::string> names;
-    if (auto * b = ggml_backend_init_by_type(GGML_BACKEND_DEVICE_TYPE_CPU, nullptr)) { bes.push_back(b); names.push_back("CPU"); }
-    if (auto * b = ggml_backend_init_by_type(GGML_BACKEND_DEVICE_TYPE_GPU, nullptr)) { bes.push_back(b); names.push_back(ggml_backend_name(b)); }
+    for (size_t d = 0; d < ggml_backend_dev_count(); ++d) { // every device, not only the first of each type
+        ggml_backend_dev_t dev = ggml_backend_dev_get(d);
+        if (ggml_backend_dev_type(dev) == GGML_BACKEND_DEVICE_TYPE_ACCEL) continue;
+        if (auto * b = ggml_backend_dev_init(dev, nullptr)) { bes.push_back(b); names.push_back(ggml_backend_dev_name(dev)); }
+    }
 
     std::mt19937 rng(20261218);
     std::normal_distribution<float> nd(0.0f, 1.0f);
@@ -201,6 +226,7 @@ int main(int argc, char ** argv) {
         }
     }
     for (auto * b : bes) ggml_backend_free(b);
-    std::printf("test-n-invariance: %d probe(s), %d diverge%s\n", n_probed, n_diverge, strict ? " (strict)" : " (report only)");
-    return strict && n_diverge ? 1 : 0;
+    std::printf("test-n-invariance: %d probe(s), %d diverge, %d could not run%s\n", n_probed, n_diverge, g_errors, strict ? " (strict)" : " (report only)");
+    if (strict && (n_diverge || g_errors || n_probed == 0)) return 1; // a probe that did not run is not a pass
+    return 0;
 }
