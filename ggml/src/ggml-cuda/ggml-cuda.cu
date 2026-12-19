@@ -14490,14 +14490,14 @@ static int ggml_cuda_try_fuse_q4p_gdn_gates(ggml_backend_cuda_context & ctx, ggm
         const bool allow_wide_mmf = (mode == 1) && (m.y->ne[1] > 8);
         const auto r0 = ggml_cuda_mul_mat_route(m.mm0->src[0], m.mm0->src[1], m.mm0, cc, warp_size);
         const bool r0_ok = (r0 == GGML_CUDA_MM_ROUTE_FROWS && ggml_cuda_frows_bf16_native_128(ggml_get_op_params_i32(m.mm0, 0))) ||
-                           (allow_wide_mmf && (r0 == GGML_CUDA_MM_ROUTE_MMF || r0 == GGML_CUDA_MM_ROUTE_OTHER));
+                           (allow_wide_mmf && (r0 == GGML_CUDA_MM_ROUTE_MMF || r0 == GGML_CUDA_MM_ROUTE_SKINNY || r0 == GGML_CUDA_MM_ROUTE_OTHER));
         if (!r0_ok) {
             return -1;
         }
         if (m.mm1 != nullptr) {
             const auto r1 = ggml_cuda_mul_mat_route(m.mm1->src[0], m.mm1->src[1], m.mm1, cc, warp_size);
             const bool r1_ok = (r1 == GGML_CUDA_MM_ROUTE_FROWS && ggml_cuda_frows_bf16_native_128(ggml_get_op_params_i32(m.mm1, 0))) ||
-                               (allow_wide_mmf && (r1 == GGML_CUDA_MM_ROUTE_MMF || r1 == GGML_CUDA_MM_ROUTE_OTHER));
+                               (allow_wide_mmf && (r1 == GGML_CUDA_MM_ROUTE_MMF || r1 == GGML_CUDA_MM_ROUTE_SKINNY || r1 == GGML_CUDA_MM_ROUTE_OTHER));
             if (!r1_ok) {
                 return -1;
             }
@@ -28900,7 +28900,7 @@ int64_t ggml_backend_cuda_fusion_count(ggml_backend_t backend, const char * name
         return ggml_cuda_unary_vec_launches(true);
     }
     if (strcmp(name, "skinny") == 0) {
-        return ggml_cuda_skinny_count;
+        return ggml_cuda_skinny_count.load();
     }
     if (strcmp(name, "frows") == 0) {
         return ggml_cuda_frows_count;

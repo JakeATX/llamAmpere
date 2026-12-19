@@ -19484,17 +19484,30 @@ struct test_mul_mat_frows : public test_mul_mat {
 // [MMVF-SKINNY] narrow F16/BF16 weights at 9..16 columns (GGML_TEST_SKINNY=1 adds the cases). GGML_TEST_SKINNY_REQUIRE=1 fails a
 // case when GGML_CUDA_MMVF_SKINNY=1 is set but the skinny route did not run (it declines multiples of 32 rows: mul_mat_f takes those).
 struct test_mul_mat_skinny : public test_mul_mat {
-    test_mul_mat_skinny(ggml_type type, int64_t m, int64_t n, int64_t k)
-        : test_mul_mat(type, GGML_TYPE_F32, m, n, k, {1, 1}, {1, 1}) {}
+    test_mul_mat_skinny(ggml_type type, int64_t m, int64_t n, int64_t k, int64_t k_v = 0)
+        : test_mul_mat(type, GGML_TYPE_F32, m, n, k, {1, 1}, {1, 1}, {0, 1, 2, 3}, k_v) {}
 
     std::string vars() override {
         return test_mul_mat::vars() + ",skinny=1";
     }
 
+    // the route takes <= 64 rows at 9..16 columns that mul_mat_f declines (rows % 32 != 0 or k % 64 != 0 for 2-byte types)
+    bool engages() const {
+        return m <= 64 && n >= 9 && n <= 16 && (m % 32 != 0 || k % 64 != 0) && k % 8 == 0;
+    }
+
     const char * required_fusion() override {
         const char * on      = getenv("GGML_CUDA_MMVF_SKINNY");
         const char * require = getenv("GGML_TEST_SKINNY_REQUIRE");
-        return on != nullptr && atoi(on) != 0 && require != nullptr && atoi(require) != 0 && n >= 9 && n <= 16 && m % 32 != 0 ? "skinny" : nullptr;
+        return on != nullptr && atoi(on) != 0 && require != nullptr && atoi(require) != 0 && engages() ? "skinny" : nullptr;
+    }
+
+    // flag off, or a shape the route must decline: it must not run
+    const char * forbidden_fusion() override {
+        const char * on = getenv("GGML_CUDA_MMVF_SKINNY");
+        const char * require = getenv("GGML_TEST_SKINNY_REQUIRE");
+        const bool flag = on != nullptr && atoi(on) != 0;
+        return require != nullptr && atoi(require) != 0 && (!flag || !engages()) ? "skinny" : nullptr;
     }
 };
 
@@ -19566,16 +19579,23 @@ struct test_frows_bf16_f32_order : public test_case {
 };
 
 static void add_frows_cases(std::vector<std::unique_ptr<test_case>> & cases, bool perf) {
-    if (getenv("GGML_TEST_SKINNY") != nullptr) {
+    if (getenv("GGML_TEST_SKINNY") != nullptr && atoi(getenv("GGML_TEST_SKINNY")) != 0) {
         // Inkling sink projection 24 x 2304, a 33-row and 1-row weight, 63 rows (partial block), K 264 (idle threads in the last step), K 8
         const std::vector<std::pair<int64_t, int64_t>> shapes = perf ?
             std::vector<std::pair<int64_t, int64_t>>{ {24, 2304}, {32, 2304} } :
-            std::vector<std::pair<int64_t, int64_t>>{ {24, 2304}, {32, 2304}, {33, 2304}, {1, 2304}, {63, 264}, {7, 8}, {24, 2560} };
+            std::vector<std::pair<int64_t, int64_t>>{ {24, 2304}, {32, 2304}, {33, 2304}, {1, 2304}, {63, 264}, {7, 8}, {24, 2560}, {64, 2304}, {65, 2304}, {32, 264} };
         for (ggml_type type : { GGML_TYPE_BF16, GGML_TYPE_F16 }) {
             for (const auto & mk : shapes) {
                 for (int64_t n = perf ? 12 : 9; n <= (perf ? 12 : 16); ++n) {
                     cases.emplace_back(new test_mul_mat_skinny(type, mk.first, n, mk.second));
                 }
+                if (!perf) {
+                    cases.emplace_back(new test_mul_mat_skinny(type, mk.first, 8, mk.second));  // below the route: mmvf
+                    cases.emplace_back(new test_mul_mat_skinny(type, mk.first, 17, mk.second)); // above it
+                }
+            }
+            if (!perf) {
+                cases.emplace_back(new test_mul_mat_skinny(type, 24, 12, 2304, 2560)); // strided weight rows (k_v > k)
             }
         }
     }

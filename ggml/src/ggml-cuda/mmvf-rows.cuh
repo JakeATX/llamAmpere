@@ -1,5 +1,7 @@
 #pragma once
 
+#include <atomic>
+
 #include "common.cuh"
 
 // [FROWS] Float-weight row kernel for narrow F32 / F16 / BF16 weights at 2..8 columns (GGML_CUDA_FROWS=1, default off).
@@ -37,8 +39,9 @@ extern int64_t ggml_cuda_frows_bf16_f32_order_count;
 // 9..16-token verify batch; they otherwise fall to a cuBLAS GEMM with a conversion pass on each side. The product runs as two
 // launches of the row kernel above on halves of the columns (each 4..8 wide), one block per row; the sums are the row
 // kernel's own (f32, exact weight widening), identical to what a single wider launch would produce column by column.
+// GGML_CUDA_MMVF_SKINNY_R=1|2|4|8 rows per block (default 1: a 24-row weight is 24 blocks). Independent of GGML_CUDA_FROWS_*.
 bool ggml_cuda_skinny_wants(const ggml_tensor * src0, const ggml_tensor * src1, const ggml_tensor * dst, int cc, int warp_size);
 
 void ggml_cuda_skinny_mul_mat(ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1, ggml_tensor * dst);
 
-extern int64_t ggml_cuda_skinny_count;
+extern std::atomic<int64_t> ggml_cuda_skinny_count;

@@ -3,11 +3,13 @@
 #include "mmf.cuh"
 #include "mmvf.cuh"
 
+#include <atomic>
+
 #include <cstdlib>
 
 int64_t ggml_cuda_frows_count = 0;
 int64_t ggml_cuda_frows_bf16_f32_order_count = 0;
-int64_t ggml_cuda_skinny_count = 0;
+std::atomic<int64_t> ggml_cuda_skinny_count{0};
 
 namespace {
 
@@ -406,12 +408,16 @@ bool ggml_cuda_skinny_wants(const ggml_tensor * src0, const ggml_tensor * src1, 
 }
 
 void ggml_cuda_skinny_mul_mat(ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1, ggml_tensor * dst) {
-    const frows_cfg & cfg = frows_get_cfg();
     const int64_t nrows = src0->ne[1];
     const int     n     = (int) src1->ne[1];
-    // one row per block unless forced: 24 rows are 24 blocks, not 6
-    const int     rows  = cfg.rows > 0 ? cfg.rows : 1;
-    const int     nt    = cfg.nt > 0 ? cfg.nt : 128;
+    // one row per block unless GGML_CUDA_MMVF_SKINNY_R = 2|4|8 (own knob: GGML_CUDA_FROWS_R tunes the 2..8-column route):
+    // 24 rows are 24 blocks, not 6
+    static const int rows = [] {
+        const char * e = getenv("GGML_CUDA_MMVF_SKINNY_R");
+        const int v = e ? atoi(e) : 1;
+        return (v == 2 || v == 4 || v == 8) ? v : 1;
+    }();
+    const int     nt    = 128;
     const int64_t stride_row     = src0->nb[1] / ggml_type_size(src0->type);
     const int64_t stride_col_y   = src1->nb[1] / sizeof(float);
     const int64_t stride_col_dst = dst->nb[1]  / sizeof(float);
