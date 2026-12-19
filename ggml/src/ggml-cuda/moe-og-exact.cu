@@ -797,7 +797,8 @@ static __global__ void k_moe_og_exact_finish_up(
         int n_slots,
         const unsigned long long * __restrict__ ctrl,
         ggml_moe_og_ring * ring,
-        int32_t * __restrict__ up_slots) {
+        int32_t * __restrict__ up_slots,
+        int is_sync_lowered) {
     const int t = threadIdx.x;
     if (t < n_ids) {
         int s = begin_slots[t];
@@ -816,7 +817,7 @@ static __global__ void k_moe_og_exact_finish_up(
             __threadfence_system();
         }
         ggml_moe_og_exact_stats * st = (ggml_moe_og_exact_stats *) (uintptr_t) ring->exact_stats_ptr;
-        if (st != nullptr && up_ok) {
+        if (st != nullptr && up_ok && is_sync_lowered == 0) {
             const unsigned long long t_join_up   = exact_now_ns();
             const unsigned long long t_up_done   = ctrl[4];
             const unsigned long long t_arrive_up = ctrl[9];
@@ -835,7 +836,7 @@ static __global__ void k_moe_og_exact_finish_up(
 
 // Kernel 3 (on main compute stream, immediately after cudaStreamWaitEvent(ev_done)):
 //   - Copies final resolved slots from begin_slots -> wait_slots (40 B for top-10)
-//   - Preserves B2 pre-clamp unresolved count (ctrl[8]) and requires physical copy coverage (ctrl[11]/ctrl[12])
+//   - Preserves B2 pre-clamp unresolved count (ctrl[8]) and requires physical copy coverage (ctrl[11..15])
 //     before crediting exact_hits; publishes sticky ring->error on any inconsistency.
 //   - Records true pre-wait arrival readiness (ctrl[10] vs ctrl[6]), overlap_window_ns, and wait_stall_ns (S6).
 __launch_bounds__(GGML_MOE_OG_MAX_IDS, 4)
@@ -845,7 +846,8 @@ static __global__ void k_moe_og_exact_finish(
         int n_slots,
         const unsigned long long * __restrict__ ctrl,
         ggml_moe_og_ring * ring,
-        int32_t * __restrict__ wait_slots) {
+        int32_t * __restrict__ wait_slots,
+        int is_sync_lowered) {
     const int t = threadIdx.x;
     int bad = 0;
     if (t < n_ids) {
@@ -880,7 +882,7 @@ static __global__ void k_moe_og_exact_finish(
         }
         ggml_moe_og_exact_stats * st = (ggml_moe_og_exact_stats *) (uintptr_t) ring->exact_stats_ptr;
         if (st != nullptr) {
-            if (t_arrive_dn >= t_begin) {
+            if (is_sync_lowered == 0 && t_arrive_dn >= t_begin) {
                 st->overlap_window_ns += (uint64_t) (t_arrive_dn - t_begin);
             }
             if (failed) {
@@ -891,12 +893,14 @@ static __global__ void k_moe_og_exact_finish(
                 }
             } else if (state == 1ULL) {
                 st->exact_hits += (uint64_t) n_miss_l;
-                if (t_arrive_dn >= t_cpdone) {
-                    st->ready_before_wait += 1ULL;
-                } else {
-                    st->waited_layers += 1ULL;
-                    if (t_join > t_arrive_dn) {
-                        st->wait_stall_ns += (uint64_t) (t_join - t_arrive_dn);
+                if (is_sync_lowered == 0) {
+                    if (t_arrive_dn >= t_cpdone) {
+                        st->ready_before_wait += 1ULL;
+                    } else {
+                        st->waited_layers += 1ULL;
+                        if (t_join > t_arrive_dn) {
+                            st->wait_stall_ns += (uint64_t) (t_join - t_arrive_dn);
+                        }
                     }
                 }
             }
@@ -1010,9 +1014,11 @@ static bool exact_cgraph_has_begin(const ggml_cgraph * cgraph) {
     }
     for (int i = 0; i < cgraph->n_nodes; ++i) {
         const ggml_tensor * node = cgraph->nodes[i];
-        if (node != nullptr && node->op == GGML_OP_MOE_OG_SLOTS &&
-                ((const int32_t *) node->op_params)[5] == GGML_MOE_OG_MODE_EXACT_BEGIN) {
-            return true;
+        if (node != nullptr && node->op == GGML_OP_MOE_OG_SLOTS) {
+            const int32_t * p = (const int32_t *) node->op_params;
+            if (p[5] == GGML_MOE_OG_MODE_EXACT_BEGIN && (p[8] & GGML_MOE_OG_EXACT_FLAG_SYNC_LOWERED) == 0) {
+                return true;
+            }
         }
     }
     return false;
@@ -1183,7 +1189,8 @@ void ggml_cuda_moe_og_exact_begin(ggml_backend_cuda_context & ctx, ggml_tensor *
     const int n_slots    = p[2];
     const int n_used     = p[3];
     const int timeout_ms = p[4];
-    const bool proj_pipe = (p[8] & GGML_MOE_OG_EXACT_FLAG_PROJ_PIPE) != 0;
+    const bool sync_lowered = (p[8] & GGML_MOE_OG_EXACT_FLAG_SYNC_LOWERED) != 0;
+    const bool proj_pipe    = !sync_lowered && ((p[8] & GGML_MOE_OG_EXACT_FLAG_PROJ_PIPE) != 0);
     int64_t ring_i = 0;
     memcpy(&ring_i, p + 6, sizeof(ring_i));
     auto * ring = (ggml_moe_og_ring *) (intptr_t) ring_i;
@@ -1195,6 +1202,45 @@ void ggml_cuda_moe_og_exact_begin(ggml_backend_cuda_context & ctx, ggml_tensor *
 
     moe_og_exact_banks banks = {};
     GGML_ASSERT(exact_extract_banks(dst, n_slots, proj_pipe, banks));
+
+    // Blocker #4: when the scheduler split this overlap interval across backend graphs (or callback_eval),
+    // execute whole-expert lookup + copy synchronously on ctx.stream() with zero pending copy-stream state
+    // so subsequent split graphs and captured replays never depend on lost host pending tokens.
+    if (sync_lowered) {
+        if (moe_og_exact_ctx_state * st_prev = exact_find_state(&ctx)) {
+            if (st_prev->pending && st_prev->ev_done != nullptr) {
+                CUDA_CHECK(cudaStreamWaitEvent(ctx.stream(), st_prev->ev_done, 0));
+                st_prev->pending       = false;
+                st_prev->up_pending    = false;
+                st_prev->pending_row   = -1;
+                st_prev->pending_layer = -1;
+                st_prev->pending_begin = nullptr;
+            }
+        }
+        k_moe_og_exact_plan<<<1, GGML_MOE_OG_MAX_IDS, 0, ctx.stream()>>>(
+                (const int32_t *) ids->data,
+                n_ids,
+                n_used,
+                (int32_t *) map->data,
+                row,
+                n_rows,
+                n_expert,
+                n_slots,
+                (unsigned long long *) ctrl->data,
+                ring,
+                layer,
+                (int32_t *) dst->data,
+                timeout_ns,
+                banks,
+                /*proj_pipe=*/0);
+        CUDA_CHECK(cudaGetLastError());
+
+        const int n_blocks = exact_copy_blocks();
+        k_moe_og_exact_copy<<<n_blocks, 128, 0, ctx.stream()>>>(
+                (unsigned long long *) ctrl->data, ring, 0ULL, 0ULL, -1);
+        CUDA_CHECK(cudaGetLastError());
+        return;
+    }
 
     moe_og_exact_ctx_state * st = nullptr;
     {
@@ -1283,26 +1329,29 @@ void ggml_cuda_moe_og_exact_wait(ggml_backend_cuda_context & ctx, ggml_tensor * 
     const int row     = p[0];
     const int layer   = p[1];
     const int n_slots = p[2];
+    const bool sync_lowered = (p[8] & GGML_MOE_OG_EXACT_FLAG_SYNC_LOWERED) != 0;
     int64_t ring_i = 0;
     memcpy(&ring_i, p + 6, sizeof(ring_i));
     auto * ring = (ggml_moe_og_ring *) (intptr_t) ring_i;
 
     const int n_ids = (int) ggml_nelements(begin_slots);
 
-    // S6: record true main-stream arrival timestamp BEFORE waiting on ev_done.
-    k_moe_og_exact_mark_arrive<<<1, 1, 0, ctx.stream()>>>((unsigned long long *) ctrl->data + 10);
-    CUDA_CHECK(cudaGetLastError());
+    if (!sync_lowered) {
+        // S6: record true main-stream arrival timestamp BEFORE waiting on ev_done.
+        k_moe_og_exact_mark_arrive<<<1, 1, 0, ctx.stream()>>>((unsigned long long *) ctrl->data + 10);
+        CUDA_CHECK(cudaGetLastError());
 
-    // B4: require matching open BEGIN (or WAIT_UP) on THIS context -- never silently skip a lost join.
-    moe_og_exact_ctx_state * st = exact_find_state(&ctx);
-    GGML_ASSERT(st != nullptr && st->pending && !st->up_pending && st->ev_done != nullptr &&
-                st->pending_begin == begin_slots && st->pending_row == row && st->pending_layer == layer);
-    CUDA_CHECK(cudaStreamWaitEvent(ctx.stream(), st->ev_done, 0));
-    st->pending       = false;
-    st->up_pending    = false;
-    st->pending_row   = -1;
-    st->pending_layer = -1;
-    st->pending_begin = nullptr;
+        // B4: require matching open BEGIN (or WAIT_UP) on THIS context -- never silently skip a lost join.
+        moe_og_exact_ctx_state * st = exact_find_state(&ctx);
+        GGML_ASSERT(st != nullptr && st->pending && !st->up_pending && st->ev_done != nullptr &&
+                    st->pending_begin == begin_slots && st->pending_row == row && st->pending_layer == layer);
+        CUDA_CHECK(cudaStreamWaitEvent(ctx.stream(), st->ev_done, 0));
+        st->pending       = false;
+        st->up_pending    = false;
+        st->pending_row   = -1;
+        st->pending_layer = -1;
+        st->pending_begin = nullptr;
+    }
 
     k_moe_og_exact_finish<<<1, GGML_MOE_OG_MAX_IDS, 0, ctx.stream()>>>(
             (const int32_t *) begin_slots->data,
@@ -1310,7 +1359,8 @@ void ggml_cuda_moe_og_exact_wait(ggml_backend_cuda_context & ctx, ggml_tensor * 
             n_slots,
             (const unsigned long long *) ctrl->data,
             ring,
-            (int32_t *) dst->data);
+            (int32_t *) dst->data,
+            sync_lowered ? 1 : 0);
     CUDA_CHECK(cudaGetLastError());
 }
 
@@ -1322,23 +1372,26 @@ void ggml_cuda_moe_og_exact_wait_up(ggml_backend_cuda_context & ctx, ggml_tensor
     const int row     = p[0];
     const int layer   = p[1];
     const int n_slots = p[2];
+    const bool sync_lowered = (p[8] & GGML_MOE_OG_EXACT_FLAG_SYNC_LOWERED) != 0;
     int64_t ring_i = 0;
     memcpy(&ring_i, p + 6, sizeof(ring_i));
     auto * ring = (ggml_moe_og_ring *) (intptr_t) ring_i;
 
     const int n_ids = (int) ggml_nelements(begin_slots);
 
-    // S6: record true main-stream arrival timestamp BEFORE waiting on ev_up_done.
-    k_moe_og_exact_mark_arrive<<<1, 1, 0, ctx.stream()>>>((unsigned long long *) ctrl->data + 9);
-    CUDA_CHECK(cudaGetLastError());
+    if (!sync_lowered) {
+        // S6: record true main-stream arrival timestamp BEFORE waiting on ev_up_done.
+        k_moe_og_exact_mark_arrive<<<1, 1, 0, ctx.stream()>>>((unsigned long long *) ctrl->data + 9);
+        CUDA_CHECK(cudaGetLastError());
 
-    // B4: require matching open pipelined BEGIN on THIS context; advance pending_begin to dst for WAIT_DOWN.
-    moe_og_exact_ctx_state * st = exact_find_state(&ctx);
-    GGML_ASSERT(st != nullptr && st->pending && st->up_pending && st->ev_up_done != nullptr &&
-                st->pending_begin == begin_slots && st->pending_row == row && st->pending_layer == layer);
-    CUDA_CHECK(cudaStreamWaitEvent(ctx.stream(), st->ev_up_done, 0));
-    st->up_pending    = false;
-    st->pending_begin = dst;
+        // B4: require matching open pipelined BEGIN on THIS context; advance pending_begin to dst for WAIT_DOWN.
+        moe_og_exact_ctx_state * st = exact_find_state(&ctx);
+        GGML_ASSERT(st != nullptr && st->pending && st->up_pending && st->ev_up_done != nullptr &&
+                    st->pending_begin == begin_slots && st->pending_row == row && st->pending_layer == layer);
+        CUDA_CHECK(cudaStreamWaitEvent(ctx.stream(), st->ev_up_done, 0));
+        st->up_pending    = false;
+        st->pending_begin = dst;
+    }
 
     k_moe_og_exact_finish_up<<<1, GGML_MOE_OG_MAX_IDS, 0, ctx.stream()>>>(
             (const int32_t *) begin_slots->data,
@@ -1346,7 +1399,8 @@ void ggml_cuda_moe_og_exact_wait_up(ggml_backend_cuda_context & ctx, ggml_tensor
             n_slots,
             (const unsigned long long *) ctrl->data,
             ring,
-            (int32_t *) dst->data);
+            (int32_t *) dst->data,
+            sync_lowered ? 1 : 0);
     CUDA_CHECK(cudaGetLastError());
 }
 

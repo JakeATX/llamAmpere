@@ -47,7 +47,8 @@ extern "C" {
 #define GGML_MOE_OG_REC_VERIFY 1 // verify-aware admission: host may return temporary staging slots in out_slots[]
 
 // op_params[8] flag bits for EXACT_BEGIN / EXACT_WAIT / EXACT_WAIT_UP / EXACT_WAIT_DOWN
-#define GGML_MOE_OG_EXACT_FLAG_PROJ_PIPE 1 // projection-level pipelining (up/gate -> ev_up_done, down -> ev_done)
+#define GGML_MOE_OG_EXACT_FLAG_PROJ_PIPE    1 // projection-level pipelining (up/gate -> ev_up_done, down -> ev_done)
+#define GGML_MOE_OG_EXACT_FLAG_SYNC_LOWERED 2 // Blocker #4: interval crossed a scheduler split -> synchronous main-stream execution
 
 // Counters for exact router-first overlapped miss copy (LLAMA_NANO_EXACT_PF=1), stored in pinned mapped host memory.
 // All fields are written by a single serialized GPU thread per layer visit (strictly ordered by ev_fork / ev_up_done / ev_done).

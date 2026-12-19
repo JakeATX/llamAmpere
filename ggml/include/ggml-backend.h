@@ -425,6 +425,9 @@ extern "C" {
 
     // Split graph without allocating it
     GGML_API void                 ggml_backend_sched_split_graph(ggml_backend_sched_t sched, struct ggml_cgraph * graph);
+    // fork (NANO-EXACT-PF B4): lower any exact-PF BEGIN..WAIT/WAIT_UP..WAIT_DOWN interval that crosses a scheduler
+    // split (or callback_eval) to synchronous main-stream execution before allocation and CUDA graph capture.
+    GGML_API int                  ggml_backend_sched_lower_moe_exact_splits(struct ggml_cgraph * graph, const int * split_starts, const int * split_ends, int n_splits, bool force_sync);
 
     // Allocate and compute graph on the backend scheduler
     GGML_API bool                 ggml_backend_sched_alloc_graph(ggml_backend_sched_t sched, struct ggml_cgraph * graph); // returns success

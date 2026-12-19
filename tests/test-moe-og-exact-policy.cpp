@@ -11,6 +11,7 @@
 //      - Verify src[0..3] wiring (down_bank on BEGIN, ids_keep on WAIT/WAIT_UP).
 
 #include "ggml.h"
+#include "ggml-backend.h"
 #include "ggml-moe-onegraph.h"
 #include "llama.h"
 #include "llama-moe-og-exact.h"
@@ -445,6 +446,94 @@ int main() {
         CHECK(idx_cur >= 0 && idx_pf > idx_cur);
         ggml_free(ctx);
         printf("ok 6: Blocker #2 flag-off inert verify hooks & base graph-order invariant verified\n");
+    }
+
+    // 7. Blocker #4: scheduler split lowering across BOTH split points (BEGIN..WAIT/WAIT_UP and WAIT_UP..WAIT_DOWN)
+    {
+        ggml_init_params gp = { 64 * ggml_tensor_overhead() + 2 * ggml_graph_overhead(), nullptr, true };
+        ggml_context * ctx = ggml_init(gp);
+        CHECK(ctx);
+        ggml_tensor * ids       = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, 10);
+        ggml_tensor * map       = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, 512, 4);
+        ggml_tensor * ctrl      = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, GGML_MOE_OG_CTRL_BYTES / 4);
+        ggml_tensor * down_bank = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, 64, 1, 128);
+        ggml_tensor * up_bank   = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, 64, 1, 128);
+        ggml_tensor * dummy     = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, 16);
+        void * fake_ring        = (void *) (uintptr_t) 0x12345678ULL;
+
+        // 7a. Pipelined interval: BEGIN -> mixer_op -> WAIT_UP -> act_op -> WAIT_DOWN
+        ggml_tensor * beg   = llama_moe_og_exact_build_begin(ctx, ids, map, ctrl, fake_ring, 0, 0, 128, 10, 5000, down_bank, up_bank, nullptr, /*proj_pipe=*/true);
+        ggml_tensor * mixer = ggml_sigmoid(ctx, dummy);
+        ggml_tensor * wup   = llama_moe_og_exact_build_wait_up(ctx, beg, map, ctrl, fake_ring, 0, 0, 128, 10, 5000, ids);
+        ggml_tensor * act   = ggml_relu(ctx, mixer);
+        ggml_tensor * wdn   = llama_moe_og_exact_build_wait_down(ctx, wup, map, ctrl, fake_ring, 0, 0, 128, 10, 5000);
+        ggml_cgraph * gf    = ggml_new_graph(ctx);
+        ggml_build_forward_expand(gf, beg);
+        ggml_build_forward_expand(gf, mixer);
+        ggml_build_forward_expand(gf, wup);
+        ggml_build_forward_expand(gf, act);
+        ggml_build_forward_expand(gf, wdn);
+
+        int i_beg = -1, i_mix = -1, i_wup = -1, i_act = -1, i_wdn = -1;
+        for (int i = 0; i < gf->n_nodes; ++i) {
+            if (gf->nodes[i] == beg)   { i_beg = i; }
+            if (gf->nodes[i] == mixer) { i_mix = i; }
+            if (gf->nodes[i] == wup)   { i_wup = i; }
+            if (gf->nodes[i] == act)   { i_act = i; }
+            if (gf->nodes[i] == wdn)   { i_wdn = i; }
+        }
+        CHECK(i_beg >= 0 && i_beg < i_mix && i_mix < i_wup && i_wup < i_act && i_act < i_wdn);
+        auto is_sync = [](const ggml_tensor * t) {
+            return (((const int32_t *) t->op_params)[8] & GGML_MOE_OG_EXACT_FLAG_SYNC_LOWERED) != 0;
+        };
+
+        // Single split [0, n_nodes): overlap preserved (0 lowered)
+        const int s1_b[1] = { 0 };
+        const int s1_e[1] = { gf->n_nodes };
+        CHECK(ggml_backend_sched_lower_moe_exact_splits(gf, s1_b, s1_e, 1, false) == 0);
+        CHECK(!is_sync(beg) && !is_sync(wup) && !is_sync(wdn));
+
+        // Split Point A: split between BEGIN and WAIT_UP (mixer on another backend) -> ALL 3 lowered!
+        const int sa_b[3] = { 0, i_mix, i_wup };
+        const int sa_e[3] = { i_mix, i_wup, gf->n_nodes };
+        CHECK(ggml_backend_sched_lower_moe_exact_splits(gf, sa_b, sa_e, 3, false) == 1);
+        CHECK(is_sync(beg) && is_sync(wup) && is_sync(wdn));
+
+        // Re-split back to single split -> SYNC_LOWERED cleared cleanly!
+        CHECK(ggml_backend_sched_lower_moe_exact_splits(gf, s1_b, s1_e, 1, false) == 0);
+        CHECK(!is_sync(beg) && !is_sync(wup) && !is_sync(wdn));
+
+        // Split Point B: split between WAIT_UP and WAIT_DOWN (act on another backend) -> ALL 3 lowered!
+        const int sb_b[3] = { 0, i_act, i_wdn };
+        const int sb_e[3] = { i_act, i_wdn, gf->n_nodes };
+        CHECK(ggml_backend_sched_lower_moe_exact_splits(gf, sb_b, sb_e, 3, false) == 1);
+        CHECK(is_sync(beg) && is_sync(wup) && is_sync(wdn));
+
+        // callback_eval forces lowering even in single split
+        CHECK(ggml_backend_sched_lower_moe_exact_splits(gf, s1_b, s1_e, 1, /*force_sync=*/true) == 1);
+        CHECK(is_sync(beg) && is_sync(wup) && is_sync(wdn));
+
+        // 7b. Whole-expert interval split between BEGIN and WAIT -> both lowered
+        ggml_tensor * beg2 = llama_moe_og_exact_build_begin(ctx, ids, map, ctrl, fake_ring, 1, 1, 128, 10, 5000, down_bank, up_bank, nullptr, /*proj_pipe=*/false);
+        ggml_tensor * m2   = ggml_sigmoid(ctx, dummy);
+        ggml_tensor * w2   = llama_moe_og_exact_build_wait(ctx, beg2, map, ctrl, fake_ring, 1, 1, 128, 10, 5000, ids);
+        ggml_cgraph * gf2  = ggml_new_graph(ctx);
+        ggml_build_forward_expand(gf2, beg2);
+        ggml_build_forward_expand(gf2, m2);
+        ggml_build_forward_expand(gf2, w2);
+        int i_b2 = -1, i_m2 = -1, i_w2 = -1;
+        for (int i = 0; i < gf2->n_nodes; ++i) {
+            if (gf2->nodes[i] == beg2) { i_b2 = i; }
+            if (gf2->nodes[i] == m2)   { i_m2 = i; }
+            if (gf2->nodes[i] == w2)   { i_w2 = i; }
+        }
+        const int s2_b[3] = { 0, i_m2, i_w2 };
+        const int s2_e[3] = { i_m2, i_w2, gf2->n_nodes };
+        CHECK(ggml_backend_sched_lower_moe_exact_splits(gf2, s2_b, s2_e, 3, false) == 1);
+        CHECK(is_sync(beg2) && is_sync(w2));
+
+        ggml_free(ctx);
+        printf("ok 7: Blocker #4 scheduler split lowering verified across both split points & callback_eval\n");
     }
 
     printf("PASS test-moe-og-exact-policy\n");
