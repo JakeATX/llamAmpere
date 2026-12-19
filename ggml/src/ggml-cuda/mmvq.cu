@@ -4018,10 +4018,23 @@ void ggml_cuda_mul_mat_vec_q(
         return;
     }
 
-    const bool q8p_src0 = ggml_cuda_q8p_is_planar(src0);
-    const bool q8p_gate = fusion && fusion->gate && ggml_cuda_q8p_is_planar(fusion->gate);
-    const bool q8p_sh   = fusion && ((fusion->shared_up && ggml_cuda_q8p_is_planar(fusion->shared_up)) ||
-                                     (fusion->shared_gate && ggml_cuda_q8p_is_planar(fusion->shared_gate)));
+    bool q8p_src0 = false;
+    bool q8p_gate = false;
+    bool q8p_sh   = false;
+    if (ggml_cuda_q8p_active()) {
+        const ggml_cuda_q8p_state st_src0 = ggml_cuda_q8p_classify(src0);
+        const ggml_cuda_q8p_state st_gate = (fusion && fusion->gate) ? ggml_cuda_q8p_classify(fusion->gate) : GGML_CUDA_Q8P_NONE;
+        const ggml_cuda_q8p_state st_su   = (fusion && fusion->shared_up) ? ggml_cuda_q8p_classify(fusion->shared_up) : GGML_CUDA_Q8P_NONE;
+        const ggml_cuda_q8p_state st_sg   = (fusion && fusion->shared_gate) ? ggml_cuda_q8p_classify(fusion->shared_gate) : GGML_CUDA_Q8P_NONE;
+        if (st_src0 == GGML_CUDA_Q8P_INCOMPAT || st_gate == GGML_CUDA_Q8P_INCOMPAT ||
+                st_su == GGML_CUDA_Q8P_INCOMPAT || st_sg == GGML_CUDA_Q8P_INCOMPAT ||
+                ggml_cuda_q8p_touches(src1) || ggml_cuda_q8p_touches(dst)) {
+            GGML_ABORT("q8p: incompatible view of planar Q8_0 tensor reached MMVQ ('%s')", src0->name);
+        }
+        q8p_src0 = st_src0 == GGML_CUDA_Q8P_PLANAR;
+        q8p_gate = st_gate == GGML_CUDA_Q8P_PLANAR;
+        q8p_sh   = st_su == GGML_CUDA_Q8P_PLANAR || st_sg == GGML_CUDA_Q8P_PLANAR;
+    }
     if (q8p_src0 || q8p_gate || q8p_sh) {
         const bool q8p_fused_ok = fusion != nullptr && !q8p_sh && !ids && !convrot &&
             src0->type == GGML_TYPE_Q8_0 && ne11 == 1 && ne02 == 1 && ne03 == 1 &&

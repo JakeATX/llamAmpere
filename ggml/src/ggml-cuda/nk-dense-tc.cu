@@ -1126,7 +1126,8 @@ bool ggml_cuda_nk_dense_tc_mul_mat(
     if ((!force_enable && !ggml_cuda_nk_dense_tc_enabled()) || !nk_dense_tc_device_ok(ctx)) {
         return false;
     }
-    if (!src0 || !src1 || !dst || ggml_cuda_q8p_is_planar(src0)) {
+    if (!src0 || !src1 || !dst ||
+            ggml_cuda_q8p_touches(src0) || ggml_cuda_q8p_touches(src1) || ggml_cuda_q8p_touches(dst)) {
         return false;
     }
     const int64_t ne10 = src0->ne[0];
@@ -1210,7 +1211,8 @@ bool ggml_cuda_nk_dense_tc_group(
         return false;
     }
     for (int k = 0; k < n; ++k) {
-        if (!dsts[k] || ggml_cuda_q8p_is_planar(dsts[k]->src[0]) ||
+        if (!dsts[k] || ggml_cuda_q8p_touches(dsts[k]->src[0]) ||
+                ggml_cuda_q8p_touches(dsts[k]->src[1]) || ggml_cuda_q8p_touches(dsts[k]) ||
                 !nk_dense_tc_member_ok(dsts[k]->src[0], dsts[k]->src[1], dsts[k], ne10, T, min_rows, max_rows)) {
             return false;
         }

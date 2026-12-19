@@ -4910,10 +4910,31 @@ static bool ggml_cuda_should_fuse_mul_mat_vec_f(const ggml_tensor * tensor, cons
     return use_mul_mat_vec_f;
 }
 
-static bool ggml_cuda_should_fuse_mul_mat_vec_q(const ggml_tensor * tensor, bool allow_batch_glu = false) {
+static bool ggml_cuda_should_fuse_mul_mat_vec_q(
+        const ggml_tensor * tensor,
+        bool                allow_batch_glu = false,
+        const ggml_tensor * gate_mm         = nullptr,
+        const ggml_tensor * extra_out       = nullptr,
+        const ggml_tensor * extra_bias      = nullptr) {
     ggml_tensor *       src0 = tensor->src[0];
     ggml_tensor *       src1 = tensor->src[1];
     const ggml_tensor * dst  = tensor;
+
+    // Reject incompatible views of planar Q8_0 tensors (and any planar src1/dst/bias) before direct fused MMVQ
+    // dispatch so they fall through to ggml_cuda_mul_mat / ggml_cuda_mul_mat_id's incompatible-view abort.
+    if (ggml_cuda_q8p_active()) {
+        if (ggml_cuda_q8p_is_incompat(src0) || ggml_cuda_q8p_touches(src1) || ggml_cuda_q8p_touches(dst)) {
+            return false;
+        }
+        if (gate_mm != nullptr && (ggml_cuda_q8p_is_incompat(gate_mm->src[0]) ||
+                ggml_cuda_q8p_touches(gate_mm->src[1]) || ggml_cuda_q8p_touches(gate_mm))) {
+            return false;
+        }
+        if ((extra_out != nullptr && ggml_cuda_q8p_touches(extra_out)) ||
+                (extra_bias != nullptr && ggml_cuda_q8p_touches(extra_bias))) {
+            return false;
+        }
+    }
 
     const bool bad_padding_clear = ggml_backend_buffer_get_usage(src0->buffer) == GGML_BACKEND_BUFFER_USAGE_COMPUTE &&
                                    ggml_nbytes(src0) != ggml_backend_buffer_get_alloc_size(src0->buffer, src0) &&
@@ -5013,7 +5034,10 @@ static bool ggml_cuda_match_shared_expert(const ggml_cgraph * graph, int routed_
         return false;
     }
     if (shared_weight->op != GGML_OP_NONE || shared_gate->src[0]->op != GGML_OP_NONE ||
-            ggml_cuda_q8p_is_planar(shared_weight) || ggml_cuda_q8p_is_planar(shared_gate->src[0]) ||
+            ggml_cuda_q8p_touches(shared_weight) || ggml_cuda_q8p_touches(shared_gate->src[0]) ||
+            ggml_cuda_q8p_touches(weight) || ggml_cuda_q8p_touches(gate->src[0]) ||
+            ggml_cuda_q8p_touches(input) || ggml_cuda_q8p_touches(shared_up->src[1]) ||
+            ggml_cuda_q8p_touches(routed) || ggml_cuda_q8p_touches(shared) ||
             ggml_get_glu_op(routed) != ggml_get_glu_op(shared) ||
             ggml_get_op_params_f32(routed, 3) != ggml_get_op_params_f32(shared, 3)) {
         return false;
@@ -5112,9 +5136,16 @@ static bool ggml_cuda_should_fuse_mul_mat_q(const ggml_tensor * up, const ggml_t
     };
     const int device = ggml_cuda_get_device();
     if (!ggml_cuda_mul_mat_q_fusion_matches(up, gate, glu, device, up_scale, gate_scale) ||
-            bad_padding_clear(up->src[0]) || bad_padding_clear(gate->src[0]) ||
-            ggml_cuda_q8p_is_planar(up->src[0]) != ggml_cuda_q8p_is_planar(gate->src[0])) {
+            bad_padding_clear(up->src[0]) || bad_padding_clear(gate->src[0])) {
         return false;
+    }
+    if (ggml_cuda_q8p_active()) {
+        const ggml_cuda_q8p_state st_up   = ggml_cuda_q8p_classify(up->src[0]);
+        const ggml_cuda_q8p_state st_gate = ggml_cuda_q8p_classify(gate->src[0]);
+        if (st_up == GGML_CUDA_Q8P_INCOMPAT || st_gate == GGML_CUDA_Q8P_INCOMPAT || st_up != st_gate ||
+                ggml_cuda_q8p_touches(up->src[1]) || ggml_cuda_q8p_touches(glu)) {
+            return false;
+        }
     }
 
     // The batch size checks are done here, not in ggml_cuda_mul_mat_q_fusion_matches.
@@ -21167,7 +21198,7 @@ static int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph 
 
     if (node->op == GGML_OP_MUL_MAT_ID && cuda_ctx->stream_context().concurrent_events.empty() &&
             ggml_cuda_match_shared_expert(cgraph, i, i + 3) &&
-            ggml_cuda_should_fuse_mul_mat_vec_q(cgraph->nodes[i + 2]->src[1])) {
+            ggml_cuda_should_fuse_mul_mat_vec_q(cgraph->nodes[i + 2]->src[1], false, cgraph->nodes[i + 2]->src[0], cgraph->nodes[i + 2])) {
         const int outputs[] = { i + 2, i + 5 };
         if (ggml_cuda_check_fusion_memory_ranges(cgraph, i, 6, outputs, 2)) {
             ggml_tensor * routed = cgraph->nodes[i + 2];
@@ -21613,7 +21644,8 @@ static int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph 
                     break;
                 }
 
-                if (ggml_cuda_should_fuse_mul_mat_vec_q(up_n)) {
+                if (ggml_cuda_should_fuse_mul_mat_vec_q(up_n, false, gate_n, cgraph->nodes[glu_idx], up_bias) &&
+                        (gate_bias == nullptr || !ggml_cuda_q8p_touches(gate_bias))) {
                     cuda_ctx->fusion_stats.mul_mat_glu++;
                     ggml_cuda_mul_mat_vec_q(*cuda_ctx, src0, src1, ids, cgraph->nodes[glu_idx], &fusion_data);
                     fused_mul_mat_vec = true;
@@ -21725,7 +21757,8 @@ static int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph 
                     break;
                 }
 
-                if (ggml_cuda_should_fuse_mul_mat_vec_q(up_n)) {
+                if (ggml_cuda_should_fuse_mul_mat_vec_q(up_n, false, gate_n, cgraph->nodes[glu_idx], up_bias) &&
+                        (gate_bias == nullptr || !ggml_cuda_q8p_touches(gate_bias))) {
                     cuda_ctx->fusion_stats.mul_mat_glu++;
                     ggml_cuda_mul_mat_vec_q(*cuda_ctx, src0, src1, ids, cgraph->nodes[glu_idx], &fusion_data);
                     fused_mul_mat_vec = true;
@@ -21811,7 +21844,8 @@ static int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph 
                 }
             }
 
-            if (ggml_cuda_should_fuse_mul_mat_vec_q(up_n)) {
+            if (ggml_cuda_should_fuse_mul_mat_vec_q(up_n, false, gate_n, glu, up_bias_tensor) &&
+                    !ggml_cuda_q8p_touches(gate_bias_tensor)) {
                 ggml_cuda_mm_fusion_args_host fusion_data{};
                 fusion_data.gate      = gate_n->src[0];
                 fusion_data.x_bias    = up_bias_tensor;
@@ -21867,7 +21901,7 @@ static int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph 
                 }
             }
 
-            if (ggml_cuda_should_fuse_mul_mat_vec_q(up, true)) {
+            if (ggml_cuda_should_fuse_mul_mat_vec_q(up, true, gate, glu)) {
                 ggml_cuda_mm_fusion_args_host fusion_data{};
                 fusion_data.gate      = gate->src[0];
                 fusion_data.glu_op    = ggml_get_glu_op(glu);
@@ -22077,7 +22111,7 @@ static int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph 
                 }
             }
 
-            if (ggml_cuda_should_fuse_mul_mat_vec_q(mm_node)) {
+            if (ggml_cuda_should_fuse_mul_mat_vec_q(mm_node, false, nullptr, out_node, bias)) {
                 // this site also fuses a scale with no bias; only count an actual ADD epilogue
                 if (bias != nullptr) {
                     cuda_ctx->fusion_stats.mul_mat_bias++;
@@ -22156,7 +22190,7 @@ static int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph 
             break;
         }
 
-        if (ggml_cuda_should_fuse_mul_mat_vec_q(mm_node)) {
+        if (ggml_cuda_should_fuse_mul_mat_vec_q(mm_node, false, nullptr, bias_node, bias_tensor)) {
             cuda_ctx->fusion_stats.mul_mat_bias++;
             ggml_cuda_mul_mat_vec_q(*cuda_ctx, src0, src1, ids, bias_node, &fusion_data);
             fused_mul_mat_vec = true;
@@ -28754,6 +28788,9 @@ static void * ggml_backend_cuda_reg_get_proc_address(ggml_backend_reg_t reg, con
                 if (ggml_cuda_mul_mat_vec_q_group_pre(*cuda_ctx, mms, n_mm, nullptr)) {
                     mask |= (1u << 4);
                 }
+                if (ggml_cuda_nk_dense_tc_group(*cuda_ctx, mms, n_mm, /*check_only=*/true)) {
+                    mask |= (1u << 9);
+                }
                 for (int k = 0; k < n_mm; ++k) {
                     const ggml_tensor * w = mms[k]->src[0];
                     if (ggml_cuda_q8dense_weight_ok(w)) {
@@ -28762,6 +28799,28 @@ static void * ggml_backend_cuda_reg_get_proc_address(ggml_backend_reg_t reg, con
                     if (ggml_cuda_q8p_is_incompat(w)) {
                         mask |= (1u << 6);
                     }
+                }
+            }
+            if (node_idx + 1 < cgraph->n_nodes &&
+                    ggml_can_fuse(cgraph, node_idx, { GGML_OP_MUL_MAT, GGML_OP_ADD })) {
+                ggml_tensor * mm_node   = cgraph->nodes[node_idx];
+                ggml_tensor * bias_node = cgraph->nodes[node_idx + 1];
+                ggml_tensor * bias_t    = bias_node->src[0] == mm_node ? bias_node->src[1]
+                                        : bias_node->src[1] == mm_node ? bias_node->src[0] : nullptr;
+                if (bias_t != nullptr && ggml_are_same_shape(bias_node->src[0], bias_node->src[1]) &&
+                        ggml_cuda_should_fuse_mul_mat_vec_q(mm_node, false, nullptr, bias_node, bias_t)) {
+                    mask |= (1u << 7);
+                }
+            }
+            if (node_idx + 2 < cgraph->n_nodes &&
+                    ggml_can_fuse(cgraph, node_idx, { GGML_OP_MUL_MAT, GGML_OP_MUL_MAT, GGML_OP_GLU })) {
+                ggml_tensor * glu  = cgraph->nodes[node_idx + 2];
+                ggml_tensor * gate = glu->src[0];
+                ggml_tensor * up   = glu->src[1];
+                if (((gate == cgraph->nodes[node_idx] && up == cgraph->nodes[node_idx + 1]) ||
+                        (gate == cgraph->nodes[node_idx + 1] && up == cgraph->nodes[node_idx])) &&
+                        ggml_cuda_should_fuse_mul_mat_vec_q(up, true, gate, glu)) {
+                    mask |= (1u << 8);
                 }
             }
             return mask;
