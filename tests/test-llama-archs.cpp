@@ -190,6 +190,7 @@ static void usage(char ** argv) {
     LOG("  -v <N>                   Set log verbosity level\n");
     LOG("  -b, --backend <backend>  Run only on the given backend device\n");
     LOG("  --kv-shift               Check K-shift against a decode at the shifted positions (CPU only)\n");
+    LOG("  --b1                     Check the layer-major prompt order (LLAMA_B1) against the normal one (CPU only)\n");
     LOG("  -h, --help               Show this help message\n\n");
     LOG("Examples:\n");
     LOG("  %s\n", argv[0]);
@@ -2639,6 +2640,179 @@ static int test_nemochonk_idx_prefill_threshold(const size_t seed, const float s
     return ok ? 0 : 1;
 }
 
+// [B1] the layer-major prompt order (LLAMA_B1) against the normal one on the CPU: every ubatch applied first, then
+// each layer range over all ubatches (llama_b1_reference_decode). The expert streaming of llama_b1 needs a GPU and is
+// not run here; what is checked is what the order changes: the layer-range graphs, the hidden state and side rows
+// handed between ranges, and the memory's per-ubatch views (masks, window ring, compressor state). The prompt is
+// longer than the window cache ring (later ubatches reuse the cells of earlier ones), with odd ubatch boundaries (ratio-2
+// blocks split between ubatches), then single-token steps decode from the memory the prompt left
+static int test_b1_layer_major(const std::string & arch_filter, const size_t seed, const float stdev, const int verbosity) {
+    struct user_data_t {
+        struct {
+            ggml_log_callback callback;
+            void * user_data;
+        } log_old;
+
+        int verbosity;
+
+        user_data_t(int verbosity) : verbosity(verbosity) {
+            llama_log_get(&log_old.callback, &log_old.user_data);
+        }
+    };
+    user_data_t ud(verbosity);
+
+    llama_log_set([](ggml_log_level level, const char * text, void * user_data) {
+        const user_data_t * ud = (const user_data_t *) user_data;
+        int verbosity = common_log_get_verbosity(level);
+        if (verbosity <= ud->verbosity) {
+            ud->log_old.callback(level, text, ud->log_old.user_data);
+        }
+    }, &ud);
+
+    const uint32_t n_prompt = 333; // the window ring holds 256 cells (n_swa + n_ubatch, padded)
+    const uint32_t n_probe  = 3;
+    const uint32_t n_ubatch = 13;
+
+    size_t n_tests  = 0;
+    size_t n_failed = 0;
+    for (const llm_arch arch : { LLM_ARCH_DEEPSEEK41, LLM_ARCH_QWEN4EXP }) {
+        if (!arch_matches(arch_filter, arch)) {
+            continue;
+        }
+        gguf_context_ptr gguf_ctx = get_gguf_ctx(arch, true);
+        // a top-k and a candidate count below the compressed rows of the prompt, so that the selections matter
+        gguf_set_val_u32(gguf_ctx.get(), llama_arch_kv_name(arch, LLM_KV_ATTENTION_INDEXER_TOP_K).c_str(), 8);
+        gguf_set_val_u32(gguf_ctx.get(), llama_arch_kv_name(arch, LLM_KV_ATTENTION_INDEXER_CANDIDATE_TOP_K_BLOCKS).c_str(), 3);
+        llama_model_ptr model = get_model(gguf_ctx.get(), nullptr, seed, stdev, {});
+        const uint32_t n_vocab = llama_vocab_n_tokens(llama_model_get_vocab(model.get()));
+        const int32_t  n_layer = llama_model_n_layer(model.get());
+        const std::vector<llama_token> tokens = get_tokens(n_prompt + n_probe, n_vocab, seed);
+
+        std::vector<std::vector<int32_t>> splits = { {} };
+        std::vector<int32_t> each;
+        for (int32_t il = 1; il < n_layer; ++il) {
+            each.push_back(il);
+        }
+        splits.push_back(each);
+        if (arch == LLM_ARCH_DEEPSEEK41) {
+            splits.push_back({ 3 });    // the second range reuses a top-k and the KV of layer 2
+            splits.push_back({ 1, 5 }); // the candidate source and its consumer in one range
+        }
+
+        for (const bool fa : { false, true }) {
+            if (!fa && arch == LLM_ARCH_QWEN4EXP) {
+                continue; // its sparse attention needs flash attention
+            }
+            llama_context_params ctx_params = llama_context_default_params();
+            ctx_params.n_ctx           = 1024;
+            ctx_params.n_batch         = 1024;
+            ctx_params.swa_full        = false;
+            ctx_params.n_ubatch        = n_ubatch;
+            ctx_params.n_threads       = 4;
+            ctx_params.n_threads_batch = 4;
+            ctx_params.flash_attn_type = fa ? LLAMA_FLASH_ATTN_TYPE_ENABLED : LLAMA_FLASH_ATTN_TYPE_DISABLED;
+
+            // the normal order, then the single-token steps
+            auto run = [&](const std::vector<int32_t> * ranges, std::vector<float> & out) -> int {
+                llama_context_ptr lctx(llama_init_from_model(model.get(), ctx_params));
+                if (!lctx) {
+                    return -100;
+                }
+                out.clear();
+                llama_batch_ext_ptr batch(llama_batch_ext_init(lctx.get()));
+                for (uint32_t i = 0; i < n_prompt; ++i) {
+                    const int32_t idx = llama_batch_ext_add_token(batch.get(), 0, tokens[i]);
+                    const llama_pos pos[4] = { (llama_pos) i, (llama_pos) i, (llama_pos) i, 0 };
+                    llama_batch_ext_set_pos(batch.get(), idx, pos);
+                    llama_batch_ext_set_output_logits(batch.get(), idx, true);
+                }
+                if (ranges) {
+                    const int ret = llama_b1_reference_decode(lctx.get(), batch.get(), *ranges, out);
+                    if (ret != 0) {
+                        return ret;
+                    }
+                } else {
+                    const int ret = llama_process(lctx.get(), LLAMA_PROCESS_TYPE_DECODE, batch.get());
+                    if (ret != 0) {
+                        return ret;
+                    }
+                    for (uint32_t i = 0; i < n_prompt; ++i) {
+                        const float * l = llama_get_logits_ith(lctx.get(), i);
+                        out.insert(out.end(), l, l + n_vocab);
+                    }
+                }
+                for (uint32_t i = n_prompt; i < n_prompt + n_probe; ++i) {
+                    llama_batch_ext_clear(batch.get());
+                    const int32_t idx = llama_batch_ext_add_token(batch.get(), 0, tokens[i]);
+                    const llama_pos pos[4] = { (llama_pos) i, (llama_pos) i, (llama_pos) i, 0 };
+                    llama_batch_ext_set_pos(batch.get(), idx, pos);
+                    llama_batch_ext_set_output_logits(batch.get(), idx, true);
+                    const int ret = llama_process(lctx.get(), LLAMA_PROCESS_TYPE_DECODE, batch.get());
+                    if (ret != 0) {
+                        return ret;
+                    }
+                    const float * l = llama_get_logits_ith(lctx.get(), 0);
+                    out.insert(out.end(), l, l + n_vocab);
+                }
+                return 0;
+            };
+
+            ud.verbosity = verbosity;
+            std::vector<float> ref;
+            const int ret_ref = run(nullptr, ref);
+            if (ret_ref != 0) {
+                LOG("%s FA=%d: the normal decode failed (%d)\n", llama_arch_name(arch), fa, ret_ref);
+                n_tests++;
+                n_failed++;
+                continue;
+            }
+            for (const auto & ranges : splits) {
+                std::string name;
+                for (int32_t e : ranges) {
+                    name += (name.empty() ? "" : ",") + std::to_string(e);
+                }
+                std::vector<float> got;
+                const int ret = run(&ranges, got);
+                n_tests++;
+                if (ret != 0 || got.size() != ref.size()) {
+                    n_failed++;
+                    LOG("%s FA=%d ranges [%s]: \033[1;31mERROR\033[0m (%d, %zu of %zu logits)\n", llama_arch_name(arch), fa,
+                            name.c_str(), ret, got.size(), ref.size());
+                    continue;
+                }
+                // same ops on the same rows: the CPU result is expected to be bit-identical
+                double max_diff = 0.0;
+                size_t first_bad = SIZE_MAX;
+                for (size_t i = 0; i < ref.size(); ++i) {
+                    const double d = std::fabs((double) ref[i] - (double) got[i]);
+                    if (!(d <= max_diff)) {
+                        max_diff = std::isnan(d) ? INFINITY : d;
+                    }
+                    if (first_bad == SIZE_MAX && !(d == 0.0)) {
+                        first_bad = i;
+                    }
+                }
+                const bool ok = first_bad == SIZE_MAX;
+                n_failed += !ok;
+                LOG("%s FA=%d ranges [%s]: prompt + %u steps, max |diff| %.3e, nmse %.3e%s%s\n", llama_arch_name(arch), fa,
+                        name.c_str(), n_probe, max_diff, nmse(ref, got), ok ? " \033[1;32mOK\033[0m" : " \033[1;31mFAIL\033[0m",
+                        ok ? "" : (" (first at row " + std::to_string(first_bad / n_vocab) + ")").c_str());
+            }
+        }
+    }
+
+    if (n_tests == 0) {
+        LOG("Summary: no tests executed\n");
+    } else if (n_failed == 0) {
+        LOG("Summary: all %zu test(s) passed\n", n_tests);
+    } else {
+        LOG("Summary: %zu test(s) executed, %zu failed\n", n_tests, n_failed);
+    }
+
+    llama_log_set(ud.log_old.callback, ud.log_old.user_data);
+    return n_failed == 0 ? 0 : 1;
+}
+
 int main(int argc, char ** argv) {
     // init the logger at max verbosity. filter with a custom callback respecting the user-configure verbosity
     common_log_set_verbosity_thold(LOG_LEVEL_DEBUG);
@@ -2653,6 +2827,7 @@ int main(int argc, char ** argv) {
     std::string out;
     const char * target_backend = nullptr;
     bool kv_shift = false;
+    bool b1_check = false;
 
     int verbosity = LOG_LEVEL_ERROR;
 
@@ -2722,6 +2897,8 @@ int main(int argc, char ** argv) {
             }
         } else if (strcmp(argv[i], "--kv-shift") == 0) {
             kv_shift = true;
+        } else if (strcmp(argv[i], "--b1") == 0) {
+            b1_check = true;
         } else {
             LOG_ERR("%s: unknown argument: %s\n", __func__, argv[i]);
             usage(argv);
@@ -2742,6 +2919,9 @@ int main(int argc, char ** argv) {
         }
         if (kv_shift) {
             return test_kv_shift(arch_filter, seed, stdev, verbosity);
+        }
+        if (b1_check) {
+            return test_b1_layer_major(arch_filter, seed, stdev, verbosity);
         }
         int rc = test_backends(arch_filter, seed, stdev, verbosity, target_backend);
         if (arch_matches(arch_filter, LLM_ARCH_NEMOCHONK)) {

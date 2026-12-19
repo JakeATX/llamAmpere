@@ -463,6 +463,9 @@ set_tests_properties(test-generate-models PROPERTIES
     FIXTURES_SETUP generate-models
 )
 
+# [B1] layer-major prompt order (LLAMA_B1) against the normal one on random DeepSeek-V4.1 and Qwen4 models (CPU)
+llama_test(test-llama-archs NAME test-b1-layer-major LABEL "main behavior" ARGS --b1 -s 1)
+
 # FMTBEAT-DIET encode tool on the generated inkling2 model (tools/inkling-diet; needs the tools tree)
 if (LLAMA_BUILD_TOOLS AND LLAMA_BUILD_COMMON AND NOT EMSCRIPTEN)
     add_custom_target(test-inkling-diet DEPENDS llama-inkling-diet test-llama-archs)
