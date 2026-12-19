@@ -6515,12 +6515,18 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
     ).set_spec().set_examples({LLAMA_EXAMPLE_SPECULATIVE, LLAMA_EXAMPLE_SERVER, LLAMA_EXAMPLE_CLI}).set_env("LLAMA_ARG_SPEC_DRAFT_P_SPLIT"));
     add_opt(common_arg(
         {"--spec-draft-p-min", "--draft-p-min"}, "P",
-        string_format("minimum speculative decoding probability (greedy) (default: %.2f)", (double)params.speculative.draft.p_min),
+        string_format("stop before a draft below this probability (Nano MTP uses full-vocabulary top-1, 0 disables, default: %.2f)", (double)params.speculative.draft.p_min),
         [](common_params & params, const std::string & value) {
-            params.speculative.draft.p_min = std::stof(value);
+            size_t end = 0;
+            const float p = std::stof(value, &end);
+            if (end != value.size() || !(p >= 0.0f && p <= 1.0f)) {
+                throw std::invalid_argument("spec-draft-p-min must be in [0, 1]");
+            }
+            params.speculative.draft.p_min = p;
             params.speculative.user_set |= COMMON_PARAMS_SPECULATIVE_USER_DRAFT_P_MIN;
         }
-    ).set_spec().set_examples({LLAMA_EXAMPLE_SPECULATIVE, LLAMA_EXAMPLE_SERVER, LLAMA_EXAMPLE_CLI}).set_env("LLAMA_ARG_SPEC_DRAFT_P_MIN"));
+    ).set_spec().set_examples({LLAMA_EXAMPLE_SPECULATIVE, LLAMA_EXAMPLE_SERVER, LLAMA_EXAMPLE_CLI}).set_env(
+            std::getenv("LLAMA_SPEC_DRAFT_P_MIN") ? "LLAMA_SPEC_DRAFT_P_MIN" : "LLAMA_ARG_SPEC_DRAFT_P_MIN"));
     add_opt(common_arg(
         {"--spec-grammar-forced"},
         "with a grammar (JSON schema, tool calls): cut each speculative draft at the first token the grammar rejects, "

@@ -3335,6 +3335,7 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
     // token is sampled from it and the candidate distribution is recorded for the verifier
     bool pq_enabled = false;
     bool pq_backend_warned = false;
+    bool head_confidence = false;
     std::vector<common_sampler_ptr>          q_smpls;
     std::vector<common_params_sampling>      q_params; // the target params each q_smpls entry was built from
 
@@ -3860,6 +3861,8 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
                 llama_model_meta_val_str(llama_get_model(ctx_dft), "general.architecture", arch_name, sizeof(arch_name)) >= 0;
         const bool is_qwen4exp = has_arch_name && std::strcmp(arch_name, "qwen4exp") == 0;
         const bool is_qwen35   = has_arch_name && std::strcmp(arch_name, "qwen35") == 0;
+        head_confidence = this->params.p_min > 0.0f && has_arch_name && std::strcmp(arch_name, "nemochonk") == 0;
+        llama_mtp_set_confidence(ctx_dft, head_confidence);
         chain_qwen4exp = qwen_chain_on && is_qwen4exp;
         const bool chain_enabled = common_speculative_mtp_chain_enabled(this->params) || chain_qwen4exp;
 
@@ -3869,7 +3872,7 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
         is_mem_shared = llama_get_ctx_other(ctx_dft) == ctx_tgt;
         same_position_draft = is_mem_shared && llama_model_uses_shared_position_draft(llama_get_model(ctx_dft));
         chain_heads   = n_mtp_layers > 1 && !is_mem_shared;
-        chain_graph   = !is_mem_shared && !chain_heads && chain_enabled &&
+        chain_graph   = !head_confidence && !is_mem_shared && !chain_heads && chain_enabled &&
                 (!chain_qwen4exp || (n_seq == 1 && this->params.n_max > 0 && this->params.n_max <= LLAMA_MTP_QWEN4EXP_CHAIN_MAX)) &&
                 llama_model_supports_mtp_chain(llama_get_model(ctx_dft));
 
@@ -3992,7 +3995,7 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
             }
         }
 
-        batch_draft = common_speculative_mtp_batch_draft_enabled() &&
+        batch_draft = !head_confidence && common_speculative_mtp_batch_draft_enabled() &&
                 n_seq > 1 && !is_mem_shared && !chain_heads && !chain_qwen4exp &&
                 llama_supports_mtp_batch_draft(ctx_dft);
         if (batch_draft) {
@@ -6427,6 +6430,11 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
                 // When step i + 1 was pre-queued on the pipeline, ctx_dft->output_ids was refreshed for that
                 // 1-token batch (output_ids[0] == 0), while output slot 0 still holds step i's single output row.
                 const int32_t sample_idx = pipe_queued ? 0 : i_last[seq_id];
+                if (head_confidence && llama_mtp_get_confidence(ctx_dft, sample_idx) < params.p_min) {
+                    drafting[seq_id] = false;
+                    n_drafting--;
+                    continue;
+                }
                 llama_token id = common_sampler_sample(smpl, ctx_dft, sample_idx, true);
                 const float * h_row = device_feedback ? nullptr : llama_get_embeddings_nextn_ith(ctx_dft, sample_idx);
 
@@ -6453,9 +6461,7 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
                     id = cur_p->data[0].id;
                 }
 
-                // only collect very high-confidence draft tokens (p/q: the top candidate's probability under
-                // the request-matched distribution is the same confidence measure)
-                if (cur_p->data[0].p < params.p_min) {
+                if (!head_confidence && cur_p->data[0].p < params.p_min) {
                     drafting[seq_id] = false;
                     n_drafting--;
 

@@ -16179,6 +16179,20 @@ struct test_m5_moe_act : public test_case {
     }
 };
 
+struct test_mtp_head_confidence : public test_case {
+    int rows;
+    explicit test_mtp_head_confidence(int rows) : rows(rows) {}
+    std::string op_desc(ggml_tensor *) override { return "MTP_HEAD_CONFIDENCE"; }
+    std::string vars() override { return VARS_TO_STR1(rows); }
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        auto * logits = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 131072, rows);
+        auto * probs = ggml_reshape_3d(ctx, ggml_soft_max(ctx, logits), 1, logits->ne[0], rows);
+        auto * best = ggml_reshape_2d(ctx, ggml_argmax(ctx, logits), 1, rows);
+        return ggml_get_rows(ctx, probs, best);
+    }
+};
+
 // fork: exact ONEGRAPH inputs for both banks, including a repeated row and a global router wider than either bank.
 struct test_moe_og_routes : public test_case {
     int rows;
@@ -42819,6 +42833,9 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
 
     for (int seqs : { 1, 2 }) {
         test_cases.emplace_back(new test_gdn_ring_final(seqs));
+    }
+    for (int rows : { 1, 2, 4 }) {
+        test_cases.emplace_back(new test_mtp_head_confidence(rows));
     }
     for (int rows : { 2, 3, 4, 6 }) {
         test_cases.emplace_back(new test_moe_og_routes(rows, false));

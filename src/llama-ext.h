@@ -318,6 +318,10 @@ LLAMA_API std::vector<ggml_backend_buffer_t> llama_memory_get_buffers(const llam
 // Useful for testing purposes.
 LLAMA_API void llama_model_set_attn_rot(struct llama_model * model, bool value);
 
+// fork: full-vocabulary confidence for sequential Nano MTP drafting.
+LLAMA_API void  llama_mtp_set_confidence(struct llama_context * ctx, bool enabled);
+LLAMA_API float llama_mtp_get_confidence(struct llama_context * ctx, int32_t idx);
+
 // llama_set_embeddings_nextn, llama_set_nextn_layer_offset: declared in llama.h since the v1.0 merge
 
 LLAMA_API bool llama_model_supports_mtp_chain(const struct llama_model * model);

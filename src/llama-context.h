@@ -163,6 +163,8 @@ struct llama_context {
 
     float * get_embeddings_nextn();
     float * get_embeddings_nextn_ith(int32_t i);
+    void set_mtp_confidence(bool enabled);
+    float get_mtp_confidence(int32_t i);
     bool copy_embeddings_nextn(float * dst, int32_t first, int32_t count);
     bool release_embeddings_nextn(int32_t first, int32_t count);
 
@@ -666,6 +668,7 @@ private:
 
     // decode output (2-dimensional array: [n_outputs][n_vocab])
     buffer_view<float> logits = {nullptr, 0};
+    buffer_view<float> mtp_confidence = {nullptr, 0};
 
     // opt-in LoopCD-Logits reference output buffer (empty when disabled)
     std::vector<float>   logits_ref;

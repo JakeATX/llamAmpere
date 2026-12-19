@@ -2708,6 +2708,7 @@ void llm_graph_result::reset() {
     t_inp_tokens  = nullptr;
     t_inp_embd    = nullptr;
     t_logits      = nullptr;
+    t_mtp_conf    = nullptr;
     t_logits_ref  = nullptr;
     t_embd        = nullptr;
     t_embd_pooled = nullptr;
@@ -2855,6 +2856,9 @@ void llm_graph_result::set_outputs(const llm_graph_params & params) {
     }
     if (t_logits != nullptr && !logits_internal) {
         ggml_set_output(t_logits);
+    }
+    if (t_mtp_conf != nullptr) {
+        ggml_set_output(t_mtp_conf);
     }
     if (t_logits_ref != nullptr) {
         ggml_set_output(t_logits_ref);
@@ -13721,6 +13725,15 @@ void llm_graph_context::build_logits() const {
     // the models declare t_logits without expanding it, so the LM head is computed only when it is expanded here
     if (res->t_logits != nullptr) {
         ggml_build_forward_expand(gf, res->t_logits);
+        if (cparams.mtp_confidence && n_outputs > 0) {
+            // fork: measure the unfiltered head before any top-k, temperature or request-specific sampling.
+            auto * logits = res->t_logits;
+            GGML_ASSERT(logits->ne[0] == model.vocab.n_tokens() && logits->ne[1] == n_outputs);
+            auto * probs = ggml_reshape_3d(ctx0, ggml_soft_max(ctx0, logits), 1, logits->ne[0], n_outputs);
+            auto * best = ggml_reshape_2d(ctx0, ggml_argmax(ctx0, logits), 1, n_outputs);
+            res->t_mtp_conf = ggml_get_rows(ctx0, probs, best);
+            ggml_build_forward_expand(gf, res->t_mtp_conf);
+        }
     }
     if (res->t_logits_ref != nullptr) {
         ggml_build_forward_expand(gf, res->t_logits_ref);
@@ -14116,7 +14129,7 @@ void llm_graph_context::build_sampling() const {
             ggml_backend_sched_set_tensor_backend(sched, ggml_graph_node(gf, i), backend_sampler);
         }
     }
-    res->logits_internal = all_topk && any_topk && logit_row_idx > 0 && logit_row_idx == res->t_logits->ne[1];
+    res->logits_internal = !cparams.mtp_confidence && all_topk && any_topk && logit_row_idx > 0 && logit_row_idx == res->t_logits->ne[1];
 
     // TODO: Call llama_sampler_accept_ggml after all samplers have been applied.
     /*
