@@ -845,7 +845,8 @@ bool ggml_cuda_q8dense_mul_mat(
     q8d_log_engaged_once(ctx.device, nsm);
 
     // Split-K uses per-device static counters, so restrict it to stream 0.
-    const bool allow_sk = (ctx.curr_stream_no == 0);
+    // A1 (review): split-K partials come from ctx.pool(); the borrowed MTP scratch plan does not budget them, so never split-K there.
+    const bool allow_sk = (ctx.curr_stream_no == 0) && !ctx.scratch_borrowed;
     const q8d_sk_plan sk = q8d_choose_splitk(nrows, nb, nsm, allow_sk);
 
     if (sk.split_k > 1) {
