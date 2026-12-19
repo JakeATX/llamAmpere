@@ -20,6 +20,7 @@
 #include "unicode.h"
 
 #include <algorithm>
+#include <cerrno>
 #include <atomic>
 #include <cctype>
 #include <cinttypes>
@@ -3122,6 +3123,16 @@ common_init_result::common_init_result(common_params & params, bool model_only) 
     }
     // fork (NANODEF): the Nano ub policy (ceiling 1024 with host experts) is decided after the model is loaded and placed (it needs the Nano test and
     // the real host expert bytes); here only the facts that must be read before the ub is touched
+    // LLAMA_UB_CEILING for Nano: a complete positive decimal (clamped); 0 / empty / garbage / trailing junk / negative = unset
+    auto nano_ub_env = []() -> int32_t {
+        const char * e = getenv("LLAMA_UB_CEILING");
+        if (!e || !e[0]) { return 0; }
+        char * end = nullptr;
+        errno = 0;
+        const long v = strtol(e, &end, 10);
+        if (errno != 0 || end == e || *end != '\0' || v <= 0) { return 0; }
+        return (int32_t) std::max(64L, std::min(65536L, v));
+    };
     const char * nano_ladder_env = getenv("LLAMA_DEEPCTX_LADDER");
     const char * nano_ubdef_env  = getenv("LLAMA_UBDEFAULT");
     const bool nano_ub_policy_ok = params.n_ubatch_auto && params.ub_auto && !ub_fixed_env && common_arch_defaults_enabled() &&
@@ -3231,7 +3242,9 @@ common_init_result::common_init_result(common_params & params, bool model_only) 
         }
         // -b on a 24 GB card: the table's batch_24g (Inkling 2048: INKCOMP F262 -ub 1024 -b 2048), else the UBDEFAULT rule
         const int32_t batch_24g = common_arch_defaults_enabled() ? common_arch_batch_24g(ub_arch) : 0;
-        if (const char * e = getenv("LLAMA_UB_CEILING"); e && e[0]) {
+        if (ub_arch == "nemochonk") { // Nano / Flash: one checked parse (garbage / 0 / negative = unset, no 64-row surprise); other archs keep the old rule
+            if (const int32_t v = nano_ub_env(); v > 0) { ceiling = v; }
+        } else if (const char * e = getenv("LLAMA_UB_CEILING"); e && e[0]) {
             ceiling = std::max(64, std::min(65536, atoi(e)));
         }
         const char * stream_env = getenv("LLAMA_INK_STREAM");
@@ -3418,8 +3431,17 @@ common_init_result::common_init_result(common_params & params, bool model_only) 
                 }
             }
         } arena_scope(force_moe_arena_off && !params.fit_params);
-        mparams.moe_cache_expected = !(params.moe_cache.mode == COMMON_MOE_CACHE_MODE_OFF || params.moe_cache_size == SIZE_MAX); // final (after the fit)
+        // the cache decision of THIS load, after the fit (explicit size wins over mode off, as the context does; SIZE_MAX = off; auto needs the mode and the env on)
+        {
+            const char * auto_env = getenv("LLAMA_MOE_CACHE_AUTO");
+            const char * trace_env = getenv("LLAMA_MOE_CACHE_TRACE");
+            const bool explicit_size = params.moe_cache_size != 0 && params.moe_cache_size != SIZE_MAX;
+            const bool auto_cache = params.moe_cache_size == 0 && params.moe_cache.mode != COMMON_MOE_CACHE_MODE_OFF && !(auto_env && auto_env[0] && atoi(auto_env) == 0);
+            const bool trace_on = trace_env && trace_env[0]; // a cache trace makes ONEGRAPH decline after the load
+            llama_model_load_hint_moe_cache((explicit_size || auto_cache) && !trace_on ? 1 : 0);
+        }
         model = common_model_load(params.model.get_paths(), mparams);
+        llama_model_load_hint_moe_cache(-1);
     }
     fit_env_lock.unlock();
     if (model == NULL) {
@@ -3574,17 +3596,22 @@ common_init_result::common_init_result(common_params & params, bool model_only) 
         // (1.9 MiB per row above 512): ceiling 1024 hands ~1.9 GiB to the cache (32K plain 48.3 -> 50.4 tok/s, prefill unchanged). A positive
         // LLAMA_UB_CEILING wins in either direction (lowering only here; raising is the table's job), LLAMA_NANO_UB_DEFAULT=0 and explicit -ub keep theirs.
         const char * nub = getenv("LLAMA_NANO_UB_DEFAULT");
-        const char * uc  = getenv("LLAMA_UB_CEILING");
-        const int uc_v   = (uc && uc[0]) ? atoi(uc) : 0;
+        const bool nano_off = nub && nub[0] && atoi(nub) == 0; // exact rollback: the whole Nano post-load adjustment is off, ceilings included
+        const int32_t uc_v = nano_ub_env();
         int32_t target = 0;
-        if (uc_v > 0) {
-            target = std::max(64, std::min(65536, uc_v));
-        } else if (!(nub && nub[0] && atoi(nub) == 0)) {
-            target = 1024;
+        if (!nano_off) {
+            target = uc_v > 0 ? uc_v : 1024;
         }
         if (target > 0 && target < (int32_t) params.n_ubatch) {
             params.n_ubatch  = target;
             cparams.n_ubatch = std::min<uint32_t>(cparams.n_ubatch, (uint32_t) target);
+            params.n_ubatch_cap_src = uc_v > 0 ? "LLAMA_UB_CEILING" : "Nano host experts";
+            if (!params.card_preset.empty()) {
+                for (const char * from : {" --ubatch-size 2048", " --ubatch-size 1024"}) {
+                    const size_t pos = params.card_preset_flags.find(from);
+                    if (pos != std::string::npos) { params.card_preset_flags.replace(pos, strlen(from), " --ubatch-size " + std::to_string(target)); }
+                }
+            }
             LOG_INF("%s: [NANOUB] Nano with host experts: dynamic ub ceiling %d (%s); LLAMA_NANO_UB_DEFAULT=0 restores the table\n", __func__,
                     target, uc_v > 0 ? "LLAMA_UB_CEILING" : "more VRAM for the expert cache");
         }

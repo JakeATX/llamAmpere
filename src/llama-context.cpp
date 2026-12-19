@@ -2913,7 +2913,7 @@ llama_context::llama_context(const llama_model & model, llama_context_params par
                                        total_mib - sf.margin_mib, total_mib, sf.margin_mib, llama_smallfit_keep_mib(sf), sf.guard_mib,
                                        total_mib - free_mib, reserve, 900.0 + (double) cparams.n_ctx * 2.0 / 1024.0,
                                        std::max(0.0, (double) (ink_rows_cap ? 512u : cparams.n_ubatch) - 512.0) * 1.9, swa_extra, extra,
-                                       sf_extra, sf.boot_slack_mib, reserve0 - reserve0_formula, std::max(0.0, want_mib),
+                                       std::max(sf_extra, fit_extra), sf.boot_slack_mib, reserve0 - reserve0_formula, std::max(0.0, want_mib),
                                        std::max(0.0, std::min(free_mib - reserve0, (double) host_bytes / (1024.0 * 1024.0) + 64.0)));
                     }
                     if (want_mib >= 256.0) {

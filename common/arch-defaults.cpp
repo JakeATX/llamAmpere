@@ -972,11 +972,13 @@ void common_arch_defaults_report(const common_params & params, const llama_model
         if (cls != "24g") {
             add("N/A", "ub ceiling (24 GB)", v, "card below 23,552 MiB: preset/-ub value");
         } else {
+            // NANODEF: the recommendation comes from model identity + placement + policy eligibility, not from the observed ub
             const llama_model * rm = llama_get_model(ctx);
             const char * nub_env = getenv("LLAMA_NANO_UB_DEFAULT");
-            const bool nano_ub = llama_model_is_nano(rm) && llama_model_host_expert_bytes(rm) > 0 && ub == 1024 && !(nub_env && nub_env[0] && atoi(nub_env) == 0); // NANODEF: the Nano default with host experts
-            const bool same = ((int32_t) ub == best || nano_ub) && (best_b == 0 || (int32_t) nb == best_b);
-            const std::string why = string_format("best -ub %d%s%s (%s)", nano_ub ? 1024 : best, best_b ? string_format(" -b %d", best_b).c_str() : "",
+            const bool nano_rec = llama_model_is_nano(rm) && llama_model_host_expert_bytes(rm) > 0 && !(nub_env && nub_env[0] && atoi(nub_env) == 0);
+            const int32_t best_eff = nano_rec ? 1024 : best;
+            const bool same = (int32_t) ub == best_eff && (best_b == 0 || (int32_t) nb == best_b);
+            const std::string why = string_format("best -ub %d%s%s (%s)", best_eff, best_b ? string_format(" -b %d", best_b).c_str() : "",
                     needs_ctx ? ", needs -c" : "", !params.n_ubatch_auto ? "-ub/-b or preset given" :
                     params.n_ubatch_cap_src.empty() ? "auto" : ("cap from " + params.n_ubatch_cap_src).c_str());
             add(same ? "ON" : (params.n_ubatch_auto && params.n_ubatch_cap_src.empty() ? "OFF" : "OVERRIDE"),

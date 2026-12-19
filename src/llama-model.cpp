@@ -3261,6 +3261,11 @@ static ink_host_load prepare_ink_host_load(const llama_model & model, llama_mode
     return load;
 }
 
+// fork (NANODEF): the expert cache decision of the load about to run (1 = the cache will be built, 0 = it will not, -1 = unknown). One-shot, per thread:
+// set by the caller right before the load and cleared right after, so no other load (drafter, bench, examples) inherits it; no public struct change.
+static thread_local int g_moe_cache_hint = -1;
+void llama_model_load_hint_moe_cache(int expected) { g_moe_cache_hint = expected; }
+
 bool llama_model_base::load_tensors(llama_model_loader & ml) {
     const auto & split_mode   = params.split_mode;
     const bool use_mlock      = params.load_mode == LLAMA_LOAD_MODE_MLOCK || params.load_mode == LLAMA_LOAD_MODE_MMAP_MLOCK;
@@ -3300,7 +3305,7 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
         else if (devices.size() != 1)             { skip = "more than one device (use one card or -sm none)"; }
         else if (ggml_backend_dev_type(devices[0].dev) != GGML_BACKEND_DEVICE_TYPE_GPU ||
                  strcmp(ggml_backend_reg_name(ggml_backend_dev_backend_reg(devices[0].dev)), "CUDA") != 0) { skip = "the device is not a CUDA GPU (ONEGRAPH page-locks through CUDA)"; }
-        else if (!params.moe_cache_expected) { skip = "the expert cache is off (--moe-cache off / fit / size off)"; }
+        else if (g_moe_cache_hint != 1) { skip = g_moe_cache_hint == 0 ? "the expert cache is off (--moe-cache off / fit / size off / cache trace)" : "the caller gave no expert cache decision (only the server path pins)"; }
         else if (const char * ca = getenv("LLAMA_MOE_CACHE_AUTO"); ca && ca[0] && atoi(ca) == 0) { skip = "the expert cache is off (LLAMA_MOE_CACHE_AUTO=0 / --moe-cache off)"; }
         if (skip) {
             if (!ml.no_alloc) {
@@ -6725,7 +6730,6 @@ llama_model_params llama_model_default_params() {
         /*.use_extra_bufts             =*/ true,
         /*.no_host                     =*/ false,
         /*.no_alloc                    =*/ false,
-        /*.moe_cache_expected          =*/ true,
         /*.load_mtp                    =*/ false,
         /*.fit_ram                     =*/ false,
         /*.fit_ram_full_arena          =*/ false,
