@@ -34299,7 +34299,7 @@ struct test_nano_hc_tail : public test_case {
         if (variant == 7) {
             return verify_shared_retry(backend, fc);
         }
-        if (variant == 2) {
+        if (variant == 2 || variant == 8) {
             struct shape_arm {
                 ggml_context *        ctx   = nullptr;
                 ggml_backend_buffer_t buf   = nullptr;
@@ -34313,9 +34313,13 @@ struct test_nano_hc_tail : public test_case {
                     if (ctx != nullptr) { ggml_free(ctx); }
                 }
             };
-            auto build_shape = [&](shape_arm & a, int64_t tok, uint32_t seed) -> bool {
+            auto build_shape = [&](shape_arm & a, int64_t tok, uint32_t seed, ggml_backend_sched_t sched) -> bool {
                 ggml_init_params p = { ggml_tensor_overhead() * 96 + ggml_graph_overhead_custom(128, false), NULL, true };
-                a.ctx = ggml_init(p);
+                if (a.ctx) {
+                    ggml_reset(a.ctx);
+                } else {
+                    a.ctx = ggml_init(p);
+                }
                 if (a.ctx == nullptr) { return false; }
                 a.gf = ggml_new_graph_custom(a.ctx, 128, false);
                 a.S   = ggml_new_tensor_2d(a.ctx, GGML_TYPE_F32, 3, E * tok);
@@ -34356,8 +34360,19 @@ struct test_nano_hc_tail : public test_case {
                 ggml_set_output(a.out_u);
                 ggml_build_forward_expand(a.gf, ggml_concat(a.ctx, a.out_f, a.out_u, 0));
 
-                a.buf = ggml_backend_alloc_ctx_tensors(a.ctx, backend);
-                if (a.buf == nullptr) { return false; }
+                if (sched) {
+                    for (int i = 0; i < a.gf->n_leafs; ++i) {
+                        ggml_set_input(a.gf->leafs[i]);
+                        ggml_backend_sched_set_tensor_backend(sched, a.gf->leafs[i], backend);
+                    }
+                    for (int i = 0; i < a.gf->n_nodes; ++i) {
+                        ggml_backend_sched_set_tensor_backend(sched, a.gf->nodes[i], backend);
+                    }
+                    if (!ggml_backend_sched_alloc_graph(sched, a.gf)) { return false; }
+                } else {
+                    a.buf = ggml_backend_alloc_ctx_tensors(a.ctx, backend);
+                    if (a.buf == nullptr) { return false; }
+                }
 
                 std::mt19937 gen(seed);
                 std::uniform_real_distribution<float> d(-1.1f, 1.1f), dg(0.5f, 1.5f), dr(0.05f, 0.95f);
@@ -34372,8 +34387,59 @@ struct test_nano_hc_tail : public test_case {
                 fill_t(ws, d); fill_t(rd0, dr); fill_t(rd1, dr); fill_t(g0, dg); fill_t(g1, dg);
                 return true;
             };
+            if (variant == 8) {
+                ggml_backend_ptr cpu(ggml_backend_init_by_type(GGML_BACKEND_DEVICE_TYPE_CPU, nullptr));
+                if (!cpu) { return false; }
+                ggml_backend_t backends[] = { backend, cpu.get() };
+                shape_arm arm;
+                int reservations = 0;
+                ggml_backend_sched_ptr sched(ggml_backend_sched_new(backends, nullptr, 2, 128, false, true));
+                if (!sched) { return false; }
+                ggml_backend_sched_set_realloc_callback(sched.get(),
+                    [](ggml_backend_sched_t, ggml_cgraph *, bool, bool, void * p) { ++*static_cast<int *>(p); }, &reservations);
+                uint32_t seed = 6100;
+                int64_t captures[5] = {}, replays[5] = {};
+                std::vector<uint32_t> previous[5];
+                for (int r = 0; r < warmup_calls_env() + 2; ++r) {
+                    for (int tok : { 1, 2, 1, 3, 1, 4, 1 }) {
+                        ggml_backend_sched_reset(sched.get());
+                        if (!build_shape(arm, tok, ++seed, sched.get())) { return false; }
+                        const nano_counters before = read_counters(backend, fc);
+                        if (ggml_backend_sched_graph_compute(sched.get(), arm.gf) != GGML_STATUS_SUCCESS) {
+                            return false;
+                        }
+                        const nano_counters after = read_counters(backend, fc);
+                        if (!check_round_counters(before, after, tok == 1 ? exp_w : 0, tok == 1 ? exp_n : 0, "mtp_width", tok)) {
+                            return false;
+                        }
+                        captures[tok] += after.cap - before.cap;
+                        replays[tok] += after.rep - before.rep;
+                        if (qual_log_on()) {
+                            printf("\n[NANO_HC_TAIL MTP] round=%d T=%d reserves=%d epoch=%llu bytes=%zu captures=%lld replays=%lld",
+                                   r, tok, reservations, (unsigned long long) ggml_backend_sched_get_alloc_epoch(sched.get()),
+                                   ggml_backend_sched_get_buffer_size(sched.get(), backend),
+                                   (long long) (after.cap - before.cap), (long long) (after.rep - before.rep));
+                        }
+                        std::vector<uint32_t> f(ggml_nelements(arm.out_f)), u(f.size());
+                        ggml_backend_tensor_get(arm.out_f, f.data(), 0, ggml_nbytes(arm.out_f));
+                        ggml_backend_tensor_get(arm.out_u, u.data(), 0, ggml_nbytes(arm.out_u));
+                        if (f != u || previous[tok] == f) {
+                            printf("[NANO_HC_TAIL] MTP width %d stale or incorrect output round=%d ", tok, r);
+                            return false;
+                        }
+                        previous[tok] = std::move(f);
+                    }
+                }
+                for (int tok = 1; tok <= 4 && graphs_active(backend); ++tok) {
+                    if (!captures[tok] || !replays[tok]) {
+                        printf("[NANO_HC_TAIL] MTP width %d missing capture or replay ", tok);
+                        return false;
+                    }
+                }
+                return true;
+            }
             shape_arm arm_elig, arm_fall;
-            if (!build_shape(arm_elig, 1, 5101u) || !build_shape(arm_fall, 3, 5202u)) {
+            if (!build_shape(arm_elig, 1, 5101u, nullptr) || !build_shape(arm_fall, 3, 5202u, nullptr)) {
                 printf("[NANO_HC_TAIL] warm alternating build failed ");
                 return false;
             }
@@ -50270,6 +50336,7 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     test_cases.emplace_back(new test_nano_hc_tail(5, 3072, 1, 3));           // nested-view (root->mid->leaf) independent ws/g0/g1, cgraph->uid == 0
     test_cases.emplace_back(new test_nano_hc_tail(5, 3072, 1, 4));           // nested-view (root->mid->leaf) independent ws/g0/g1, cgraph->uid != 0
     test_cases.emplace_back(new test_nano_hc_tail(5, 3072, 1, 5));           // failed recapture (real tree-GDN refusal) + retry, cgraph->uid != 0
+    test_cases.emplace_back(new test_nano_hc_tail(5, 3072, 1, 8));           // one scheduler and graph arena across decode and verification widths
     test_cases.emplace_back(new test_nano_hc_tail(5, 3072, 1, 7));           // same-class peer retains the old executable across failure
     test_cases.emplace_back(new test_nano_hc_tail(5, 3072, 1, 6));           // failed recapture (identical node_props inject) + retry, cgraph->uid == 0
     // 10. Warm serial -> valid concurrent fork -> serial transitions (NO reset; verifies positive fork/join activity & SF2 graphs-OFF behavior)
