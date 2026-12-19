@@ -89,7 +89,9 @@ onegraph)
     if grep -q 'PATHFAM fam=nano-mmid2 .*type=mxfp4 .* nx=8 ' "$out/on.log"; then exit 1; fi
     ;;
 perf)
-    export GGML_TEST_AIV2_PERF=nano_mmid
+    # Repeated nodes share one input pointer. Charge stock for preparing each independent activation.
+    export GGML_TEST_AIV2_PERF=nano_mmid GGML_CUDA_AI_PREP_CACHE=0
+    unset TBO_PERF_COLD_MIB
     for block in {1..5}; do
         step=0
         for flag in 0 1 1 0; do
@@ -97,6 +99,9 @@ perf)
             LLAMA_NANO_MMID2="$flag" "$bin/test-backend-ops" perf -b CUDA0 -o MUL_MAT_ID > "$file.log" 2> "$file.err"
             grep -o 'NM2ROUTES.*' "$file.err" | sort > "$file.routes"
             test "$(wc -l < "$file.routes")" -eq 32
+            test "$(grep -Ec 'MUL_MAT_ID\(.* [1-9][0-9]* runs - +[0-9]+[.][0-9]+ us/run' "$file.log")" -eq 32
+            test "$(grep -c '^NM2PERF ' "$file.err")" -eq 32
+            test "$(awk '/^NM2PERF engaged=1 / { n++ } END { print n+0 }' "$file.err")" -eq "$((30 * flag))"
             cmp "$out/1-1-0.routes" "$file.routes"
         done
     done

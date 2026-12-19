@@ -17075,6 +17075,33 @@ struct test_nano_mmid2 : public test_mul_mat_id {
         init_mul_mat_id_ids(ctx, n_mats, false);
     }
 
+    bool eval_perf(ggml_backend_t backend, const char * filter, printer * output) override {
+        if (!getenv("GGML_TEST_NANO_MMID2_EXPECT")) {
+            return test_case::eval_perf(backend, filter, output);
+        }
+        ggml_backend_reg_t reg = ggml_backend_dev_backend_reg(ggml_backend_get_device(backend));
+        using capable_fn_t = bool (*)(ggml_backend_t);
+        using fire_fn_t = uint64_t (*)(ggml_backend_t, int);
+        auto capable = (capable_fn_t) ggml_backend_reg_get_proc_address(reg, "ggml_cuda_nano_mmid2_capable");
+        auto fires = (fire_fn_t) ggml_backend_reg_get_proc_address(reg, "ggml_cuda_nano_mmid2_fire_count");
+        if (!capable || !capable(backend) || !fires) {
+            return false;
+        }
+        before_backend_eval(backend);
+        if (!test_case::eval_perf(backend, filter, output)) {
+            return false;
+        }
+        // The first launch warms up a single node. Require evidence from the repeated graph too.
+        const uint64_t total = fires(backend, -1);
+        const char * master = getenv("LLAMA_NANO_MMID2");
+        const bool engage = master && atoi(master) != 0 && expected_fire_idx >= 0;
+        if (engage ? (total <= 1 || total != fires(backend, expected_fire_idx)) : total != 0) {
+            return false;
+        }
+        fprintf(stderr, "NM2PERF engaged=%d %s\n", (int) engage, vars().c_str());
+        return true;
+    }
+
     void before_backend_eval(ggml_backend_t backend) override {
         ggml_backend_reg_t reg = ggml_backend_dev_backend_reg(ggml_backend_get_device(backend));
         if (!reg) {
