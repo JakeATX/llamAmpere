@@ -46,7 +46,8 @@ static ggml_tensor * make_exact_node(
         int32_t        n_slots,
         int32_t        n_used,
         int32_t        timeout_ms,
-        int32_t        op_mode) {
+        int32_t        op_mode,
+        ggml_tensor  * src3 = nullptr) {
     ggml_tensor * node = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, ggml_nelements(src0));
     int32_t op_p[8] = { row, layer, n_slots, n_used, timeout_ms, op_mode, 0, 0 };
     const int64_t ring_i = (int64_t) (intptr_t) ring_dev;
@@ -56,19 +57,22 @@ static ggml_tensor * make_exact_node(
     node->src[0] = src0;
     node->src[1] = map;
     node->src[2] = ctrl;
+    node->src[3] = src3;
     return node;
 }
 
 static ggml_tensor * make_exact_begin(
         ggml_context * ctx, ggml_tensor * ids, ggml_tensor * map, ggml_tensor * ctrl,
-        void * ring_dev, int32_t row, int32_t layer, int32_t n_slots, int32_t n_used, int32_t timeout_ms) {
-    return make_exact_node(ctx, ids, map, ctrl, ring_dev, row, layer, n_slots, n_used, timeout_ms, GGML_MOE_OG_MODE_EXACT_BEGIN);
+        void * ring_dev, int32_t row, int32_t layer, int32_t n_slots, int32_t n_used, int32_t timeout_ms,
+        ggml_tensor * down_bank = nullptr) {
+    return make_exact_node(ctx, ids, map, ctrl, ring_dev, row, layer, n_slots, n_used, timeout_ms, GGML_MOE_OG_MODE_EXACT_BEGIN, down_bank);
 }
 
 static ggml_tensor * make_exact_wait(
         ggml_context * ctx, ggml_tensor * begin_slots, ggml_tensor * map, ggml_tensor * ctrl,
-        void * ring_dev, int32_t row, int32_t layer, int32_t n_slots, int32_t n_used, int32_t timeout_ms) {
-    return make_exact_node(ctx, begin_slots, map, ctrl, ring_dev, row, layer, n_slots, n_used, timeout_ms, GGML_MOE_OG_MODE_EXACT_WAIT);
+        void * ring_dev, int32_t row, int32_t layer, int32_t n_slots, int32_t n_used, int32_t timeout_ms,
+        ggml_tensor * ids_keep = nullptr) {
+    return make_exact_node(ctx, begin_slots, map, ctrl, ring_dev, row, layer, n_slots, n_used, timeout_ms, GGML_MOE_OG_MODE_EXACT_WAIT, ids_keep);
 }
 
 // Deterministic simple pooled LRU matching ONEGRAPH host worker behavior (distinct keys in upd[]).
@@ -377,12 +381,15 @@ int main() {
         ggml_cgraph * gf_ref  = ggml_new_graph(gctx);
         ggml_build_forward_expand(gf_ref, out_ref);
 
-        ggml_tensor * beg_ex = make_exact_begin(gctx, ids_t, map_ex, ctrl_ex, ring_ex_d, 2, 2, N_SLOTS, N_USED, 5000);
+        // Use a graph-allocated intermediate copy of ids (ggml_dup) to verify src[3] = ids_keep
+        // prevents ggml_gallocr from reusing the IDs buffer during concurrent mixer matmuls.
+        ggml_tensor * ids_tmp = ggml_dup(gctx, ids_t);
+        ggml_tensor * beg_ex = make_exact_begin(gctx, ids_tmp, map_ex, ctrl_ex, ring_ex_d, 2, 2, N_SLOTS, N_USED, 5000);
         // Simulate mixer + shared expert compute window between BEGIN and WAIT
         ggml_tensor * c0 = ggml_mul_mat(gctx, comp_w, comp_x);
         ggml_tensor * c1 = ggml_mul_mat(gctx, comp_w, c0);
         ggml_tensor * c2 = ggml_mul_mat(gctx, comp_w, c1);
-        ggml_tensor * out_ex = make_exact_wait(gctx, beg_ex, map_ex, ctrl_ex, ring_ex_d, 2, 2, N_SLOTS, N_USED, 5000);
+        ggml_tensor * out_ex = make_exact_wait(gctx, beg_ex, map_ex, ctrl_ex, ring_ex_d, 2, 2, N_SLOTS, N_USED, 5000, ids_tmp);
         ggml_set_output(out_ex);
         ggml_cgraph * gf_ex = ggml_new_graph(gctx);
         ggml_build_forward_expand(gf_ex, beg_ex);
@@ -523,12 +530,13 @@ int main() {
         ggml_cgraph * gf = ggml_new_graph(gctx);
         ggml_tensor * layer_out[N_ROWS] = {};
         for (int r = 0; r < N_ROWS; ++r) {
-            ggml_tensor * beg = make_exact_begin(gctx, ids_l[r], map_ex, ctrl_ex, ring_ex_d, r, r, SMALL_SLOTS, N_USED, 5000);
+            ggml_tensor * ids_tmp = ggml_dup(gctx, ids_l[r]);
+            ggml_tensor * beg = make_exact_begin(gctx, ids_tmp, map_ex, ctrl_ex, ring_ex_d, r, r, SMALL_SLOTS, N_USED, 5000);
             ggml_build_forward_expand(gf, beg);
             // Concurrent compute window
             ggml_tensor * work = ggml_mul_mat(gctx, comp_w, comp_x);
             ggml_build_forward_expand(gf, work);
-            ggml_tensor * w = make_exact_wait(gctx, beg, map_ex, ctrl_ex, ring_ex_d, r, r, SMALL_SLOTS, N_USED, 5000);
+            ggml_tensor * w = make_exact_wait(gctx, beg, map_ex, ctrl_ex, ring_ex_d, r, r, SMALL_SLOTS, N_USED, 5000, ids_tmp);
             ggml_build_forward_expand(gf, w);
             // GPU consumer reading the bank slots of layer r BEFORE layer r+1's BEGIN can evict them!
             ggml_tensor * gathered = ggml_get_rows(gctx, bank_f, w);

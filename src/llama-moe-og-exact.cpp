@@ -32,7 +32,8 @@ static ggml_tensor * build_exact_node(
         int32_t        n_slots,
         int32_t        n_used,
         int32_t        timeout_ms,
-        int32_t        op_mode) {
+        int32_t        op_mode,
+        ggml_tensor  * src3 = nullptr) {
     if (!ctx || !src0 || !map || !ctrl || !ring_dev || !ggml_is_contiguous(src0) ||
             src0->type != GGML_TYPE_I32 || n_slots <= 0 || n_used <= 0) {
         return nullptr;
@@ -50,6 +51,7 @@ static ggml_tensor * build_exact_node(
     node->src[0] = src0;
     node->src[1] = map;
     node->src[2] = ctrl;
+    node->src[3] = src3;
     return node;
 }
 
@@ -78,9 +80,10 @@ ggml_tensor * llama_moe_og_exact_build_wait(
         int32_t        layer,
         int32_t        n_slots,
         int32_t        n_used,
-        int32_t        timeout_ms) {
+        int32_t        timeout_ms,
+        ggml_tensor  * ids_keep) {
     return build_exact_node(ctx, begin_slots, map, ctrl, ring_dev, row, layer, n_slots, n_used, timeout_ms,
-            GGML_MOE_OG_MODE_EXACT_WAIT);
+            GGML_MOE_OG_MODE_EXACT_WAIT, ids_keep);
 }
 
 void llama_moe_og_exact_log_summary(const ggml_moe_og_exact_stats * stats) {

@@ -47,8 +47,10 @@
 //      are never still read by layer L-1.
 //   2. At most one layer is active on copy stream at any instant; map, ctrl, and ring have zero races.
 //   3. ev_done is strictly after exact_plan(L) and exact_copy(L), so MUL_MAT_ID(L) sees all weights & slots.
-//   4. Host worker executes the exact same ClassLRU policy with zero CUDA calls (no driver-lock deadlock).
-//   5. Every miss is copied once into its permanent cache slot: copied_bytes == misses * expert_bytes.
+//   4. EXACT_WAIT pins both begin_slots (src[0]) and router top-k ids (src[3]) live in ggml_gallocr across
+//      attn_norm + mixer + shared_expert so graph scratch cannot overwrite ids while exact_plan reads them.
+//   5. Host worker executes the exact same ClassLRU policy with zero CUDA calls (no driver-lock deadlock).
+//   6. Every miss is copied once into its permanent cache slot: copied_bytes == misses * expert_bytes.
 
 #include "moe-og-exact.cuh"
 #include "ggml-backend-impl.h"
@@ -360,7 +362,7 @@ static __global__ void k_moe_og_exact_copy(
             ctrl[6] = t_done;
             ggml_moe_og_exact_stats * st = (ggml_moe_og_exact_stats *) (uintptr_t) ring->exact_stats_ptr;
             if (st != nullptr) {
-                const uint32_t n_miss_l = (uint32_t) (ctrl[7] & 0xffffffffULL);
+                const uint32_t n_miss_l = (uint32_t) (exact_ld_volatile_u64(ctrl + 7) & 0xffffffffULL);
                 if (total_bytes > 0ULL) {
                     st->copied_experts += (uint64_t) n_miss_l;
                     st->copied_bytes   += (uint64_t) total_bytes;

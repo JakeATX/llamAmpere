@@ -286,6 +286,7 @@ static thread_local ggml_tensor * nanopf_logits = nullptr;
 // nemochonk::graph::graph (before attention) to build_latent_moe (after attention). Consumed and cleared once per layer.
 struct nanopf_exact_handoff {
     ggml_tensor * ids     = nullptr;
+    ggml_tensor * ids_1d  = nullptr;
     ggml_tensor * weights = nullptr;
     ggml_tensor * begin   = nullptr;
 };
@@ -313,6 +314,7 @@ ggml_tensor * llm_build_nemochonk_base::build_latent_moe(ggml_tensor * x, ggml_t
 
         moe_early_weights    = ex.weights;
         moe_og_exact_pending = ex.begin;
+        moe_og_exact_ids_1d  = ex.ids_1d;
         latent = build_moe_ffn(latent,
                 l.ffn_gate_inp,
                 l.ffn_up_exps,
@@ -326,7 +328,7 @@ ggml_tensor * llm_build_nemochonk_base::build_latent_moe(ggml_tensor * x, ggml_t
                 il, /*probs_in=*/nullptr,
                 /*gate_up_exps=*/nullptr, /*up_exps_s=*/nullptr, /*gate_exps_s=*/nullptr, /*down_exps_s=*/nullptr,
                 /*selected_experts_in=*/ex.ids);
-        GGML_ASSERT(moe_early_weights == nullptr && moe_og_exact_pending == nullptr);
+        GGML_ASSERT(moe_early_weights == nullptr && moe_og_exact_pending == nullptr && moe_og_exact_ids_1d == nullptr);
         latent = build_norm(latent, l.ffn_routed_norm, nullptr, LLM_NORM_RMS, il);
         return ggml_add(ctx0, shared, build_lora_mm(l.ffn_latent_up, latent));
     }
@@ -621,16 +623,11 @@ llama_model_nemochonk::graph::graph(const llm_graph_params & params) :
 
     for (int il = 0; il < n_layer; ++il) {
         const auto & l = model.layers[il];
-        auto * cur      = read(l.hc_attn_read, l.attn_norm, il);
         // the shortcut reads the streams before the attention update of this layer
         auto * shortcut = l.hc_moe_read ? read(l.hc_moe_read, l.ffn_pre_exp_norm, il) : nullptr;
-        cb(cur, "attn_norm", il);
-        ggml_build_forward_expand(gf, cur);
         // fork (NANO-EXACT-PF, LLAMA_NANO_EXACT_PF=1, default off, N=1 only, requires LLAMA_MOE_ONEGRAPH=1):
-        // Exact router-first unified miss copy. Runs the exact router (preserving inkrouter/topk-moe fusion) on the
-        // pre-attention shortcut, then launches EXACT_BEGIN on a dedicated high-priority copy stream so ONLY
-        // non-resident experts are planned via ClassLRU and copied into permanent cache slots while mixer + shared
-        // expert run on the main stream; build_latent_moe joins the copy stream immediately before routed MUL_MAT_ID.
+        // Exact router-first unified miss copy. Emitted BEFORE attn_norm expansion so hc_attn_read + attn_norm
+        // also execute inside the copy overlap window (~15 us/layer earlier fork). Flag-off graph order is unchanged.
         nanopf_exact = {};
         nanopf_exact_handoff exact_early;
         ggml_tensor * logits_early = nullptr;
@@ -700,11 +697,15 @@ llama_model_nemochonk::graph::graph(const llm_graph_params & params) :
                     cb(begin_node, "ffn_moe_og_exact_begin", il);
                     ggml_build_forward_expand(gf, begin_node);
                     exact_early.ids     = sel_e;
+                    exact_early.ids_1d  = og_ids_1d;
                     exact_early.weights = weights_e;
                     exact_early.begin   = begin_node;
                 }
             }
         }
+        auto * cur = read(l.hc_attn_read, l.attn_norm, il);
+        cb(cur, "attn_norm", il);
+        ggml_build_forward_expand(gf, cur);
         // fork (NANOPF): legacy router-first expert prefetch (only when LLAMA_NANO_EXACT_PF is off).
         if (exact_early.begin == nullptr && shortcut && l.ffn_gate_inp && moe_cache != nullptr && cparams.moe_prefetch != 0 && !cparams.cb_eval &&
                 n_tokens > 0 && n_tokens <= 8 && cparams.ctx_type == LLAMA_CONTEXT_TYPE_DEFAULT &&

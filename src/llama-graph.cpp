@@ -5158,11 +5158,13 @@ llm_graph_moe_cache_slots llm_graph_context::build_moe_cache_slots(
 
     // fork (NANO-EXACT-PF, LLAMA_NANO_EXACT_PF=1): if exact router-first BEGIN ran before attention,
     // join its high-priority copy stream here and emit the verified slot vector directly (no duplicate demand copy).
-    ggml_tensor * exact_begin = moe_og_exact_pending;
+    ggml_tensor * exact_begin  = moe_og_exact_pending;
+    ggml_tensor * exact_ids_1d = moe_og_exact_ids_1d;
     moe_og_exact_pending = nullptr;
+    moe_og_exact_ids_1d  = nullptr;
     if (exact_begin != nullptr && cpu_map == nullptr && n_tokens == 1 &&
             selected_experts->ne[0] <= GGML_MOE_OG_MAX_IDS) {
-        if (ggml_tensor * ogw = moe_cache->og_exact_wait(ctx0, exact_begin, cache_il, selected_experts->ne[1], selected_experts->ne[0])) {
+        if (ggml_tensor * ogw = moe_cache->og_exact_wait(ctx0, exact_begin, cache_il, selected_experts->ne[1], selected_experts->ne[0], exact_ids_1d)) {
             ggml_backend_sched_set_tensor_backend(sched, ogw, moe_cache->backend(cache_il));
             cb(ogw, "ffn_moe_og_exact_wait", il);
             ggml_build_forward_expand(gf, ogw);

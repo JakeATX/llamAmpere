@@ -65,7 +65,7 @@ struct llama_moe_og {
     ggml_tensor * prefetch(ggml_context * ctx, ggml_tensor * pred_ids, int32_t tgt_row, int32_t tgt_layer, int32_t n_slots) const;
     // exact router-first overlapped miss copy (LLAMA_NANO_EXACT_PF=1): two-phase BEGIN (before mixer) and WAIT (before MUL_MAT_ID)
     ggml_tensor * exact_begin(ggml_context * ctx, ggml_tensor * ids, int32_t row, int32_t layer, int32_t n_slots, int32_t n_used) const;
-    ggml_tensor * exact_wait(ggml_context * ctx, ggml_tensor * begin_slots, int32_t row, int32_t layer, int32_t n_slots, int32_t n_used) const;
+    ggml_tensor * exact_wait(ggml_context * ctx, ggml_tensor * begin_slots, int32_t row, int32_t layer, int32_t n_slots, int32_t n_used, ggml_tensor * ids_keep = nullptr) const;
 
     // pause/resume the async prefetch copy-stream worker around bank suspend/resize/resume
     void pf_pause();

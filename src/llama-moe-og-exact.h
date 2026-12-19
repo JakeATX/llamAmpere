@@ -20,12 +20,27 @@
 #include "ggml-moe-onegraph.h"
 
 #include <cstdint>
+#if defined(_MSC_VER) && (defined(_M_IX86) || defined(_M_X64))
+#include <intrin.h>
+#endif
 
 // Env gate: LLAMA_NANO_EXACT_PF=1 (default OFF). Requires LLAMA_MOE_ONEGRAPH=1 (or NANOOG auto ONEGRAPH).
 bool llama_moe_og_exact_enabled();
 
 // Optional copy CTA count override: LLAMA_NANO_EXACT_PF_BLOCKS (default 16, clamped to [1, 64]).
 int32_t llama_moe_og_exact_blocks();
+
+// Low-latency user-space spin pause for the ONEGRAPH host worker during active decode windows
+// (avoids per-iteration sched_yield() syscall jitter identified in adversarial review Finding G).
+static inline void llama_moe_og_exact_cpu_pause() {
+#if defined(_MSC_VER) && (defined(_M_IX86) || defined(_M_X64))
+    _mm_pause();
+#elif defined(__x86_64__) || defined(__i386__)
+    __builtin_ia32_pause();
+#elif defined(__aarch64__) || defined(_M_ARM64)
+    asm volatile("yield" ::: "memory");
+#endif
+}
 
 // Build EXACT_BEGIN node (op_mode == 2): runs right after exact router top-k before attention.
 // Forks high-priority copy stream, plans via host ClassLRU, copies ONLY non-resident experts into
@@ -45,6 +60,8 @@ ggml_tensor * llama_moe_og_exact_build_begin(
 // Build EXACT_WAIT node (op_mode == 3): runs right before routed MUL_MAT_ID (after mixer + shared expert).
 // Waits on ev_done on the compute stream, verifies slots < n_slots, updates exact-PF counters,
 // and emits final slot vector [n_ids].
+// `ids_keep` (optional, attached as src[3]) pins the router top-k IDs tensor alive in ggml_gallocr
+// across the entire overlap window so mixer/shared scratch can never overwrite it while the copy stream reads it.
 ggml_tensor * llama_moe_og_exact_build_wait(
         ggml_context * ctx,
         ggml_tensor  * begin_slots,
@@ -55,7 +72,8 @@ ggml_tensor * llama_moe_og_exact_build_wait(
         int32_t        layer,
         int32_t        n_slots,
         int32_t        n_used,
-        int32_t        timeout_ms);
+        int32_t        timeout_ms,
+        ggml_tensor  * ids_keep = nullptr);
 
 // Print exit summary of exact-PF counters (layers, cache hits, misses, exact_hits, still_missing,
 // copied_experts, copied_bytes, overlap ratio, average window / plan / copy durations, errors).

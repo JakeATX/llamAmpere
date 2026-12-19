@@ -307,11 +307,11 @@ ggml_tensor * llama_moe_og::exact_begin(ggml_context * ctx, ggml_tensor * ids, i
     return llama_moe_og_exact_build_begin(ctx, ids, map, ctrl, ring_dev, row, layer, n_slots, n_used, timeout_ms);
 }
 
-ggml_tensor * llama_moe_og::exact_wait(ggml_context * ctx, ggml_tensor * begin_slots, int32_t row, int32_t layer, int32_t n_slots, int32_t n_used) const {
+ggml_tensor * llama_moe_og::exact_wait(ggml_context * ctx, ggml_tensor * begin_slots, int32_t row, int32_t layer, int32_t n_slots, int32_t n_used, ggml_tensor * ids_keep) const {
     if (!exact_pf_active()) {
         return nullptr;
     }
-    return llama_moe_og_exact_build_wait(ctx, begin_slots, map, ctrl, ring_dev, row, layer, n_slots, n_used, timeout_ms);
+    return llama_moe_og_exact_build_wait(ctx, begin_slots, map, ctrl, ring_dev, row, layer, n_slots, n_used, timeout_ms, ids_keep);
 }
 
 ggml_tensor * llama_moe_og::prefetch(ggml_context * ctx, ggml_tensor * pred_ids, int32_t tgt_row, int32_t tgt_layer, int32_t n_slots) const {
@@ -505,10 +505,12 @@ void llama_moe_og::run() {
         return e != nullptr && atoi(e) != 0;
     }();
     uint64_t next = 1;
+    uint32_t idle_spins = 0;
     ggml_moe_og_rec rec = {};
     while (!stop.load(std::memory_order_relaxed)) {
         const uint64_t s = ggml_moe_og_poll(ring, next, &rec);
         if (s != 0) {
+            idle_spins = 0;
             if (s != next) {
                 n_lag++;
             }
@@ -670,9 +672,15 @@ void llama_moe_og::run() {
             continue;
         }
         if (og_now_us() < active_until_us.load(std::memory_order_relaxed)) {
-            std::this_thread::yield();
+            if (exact_pf_on && (++idle_spins & 63u) != 0u) {
+                // Finding G: user-space pause avoids per-poll sched_yield() syscall jitter (~2-5 us response).
+                llama_moe_og_exact_cpu_pause();
+            } else {
+                std::this_thread::yield();
+            }
             continue;
         }
+        idle_spins = 0;
         std::unique_lock<std::mutex> lk(cv_mu);
         cv.wait_for(lk, std::chrono::milliseconds(1));
     }
