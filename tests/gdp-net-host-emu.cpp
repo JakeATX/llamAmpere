@@ -93,6 +93,98 @@ static double ref_and_compare(const std::vector<float> & q, const std::vector<fl
     return std::max(num / std::max(den, 1e-30), snum / std::max(sden, 1e-30));
 }
 
+// Literal F32 transcription of ggml-cuda/gated_delta_net.cu (non-TC exact path: gated_delta_net_cuda / ilp / r16 / khshare)
+// with the same 4-rows-per-lane accumulation order and 16,8,4,2,1 xor-butterfly reduction. Sequential gdp_net_cuda
+// (RANK3=false) must match every single output and snapshot bit (0 differing uint32 words).
+static int compare_bit_exact_vs_gdn(const std::vector<float> & q, const std::vector<float> & k, const std::vector<float> & v,
+        const std::vector<float> & beta, const std::vector<float> & decay, const std::vector<float> & st,
+        const std::vector<int32_t> * lens, const std::vector<float> & dst,
+        int64_t H, int64_t N, int64_t T, int64_t S, int n_snap) {
+    const int D = 128, DV = 64, R = 3, RPL = D / 32;
+    const float scale = 1.0f / sqrtf((float) D);
+    const float * snaps = dst.data() + DV * H * N;
+    const int64_t ss = (int64_t) D * DV * H * S;
+    int diffs = 0;
+    auto eq_bits = [&](float a, float b) {
+        uint32_t ua, ub;
+        memcpy(&ua, &a, sizeof(ua));
+        memcpy(&ub, &b, sizeof(ub));
+        if (ua != ub) { ++diffs; }
+    };
+    auto butterfly = [](float lane_vals[32]) {
+        for (int off = 16; off > 0; off >>= 1) {
+            float tmp[32];
+            for (int l = 0; l < 32; ++l) {
+                tmp[l] = lane_vals[l] + lane_vals[l ^ off];
+            }
+            for (int l = 0; l < 32; ++l) {
+                lane_vals[l] = tmp[l];
+            }
+        }
+    };
+    for (int64_t seq = 0; seq < S; ++seq) for (int64_t h = 0; h < H; ++h) {
+        const int64_t len = lens ? (*lens)[seq] : T;
+        const int64_t head = seq * H + h;
+        std::vector<float> s(st.begin() + head * D * DV, st.begin() + (head + 1) * D * DV);
+        for (int64_t t = 0; t < len; ++t) {
+            const int64_t n = seq * T + t;
+            const float * qn = &q[(n * H + h) * D];
+            const float dg = expf(decay[n * H + h]);
+            float attn_out[DV];
+            for (int j = 0; j < DV; ++j) {
+                float * col = &s[j * D];
+                for (int a = 0; a < R; ++a) {
+                    const float * ka = &k[((n * R + a) * H + h) * D];
+                    const float va = v[((n * R + a) * H + h) * DV + j];
+                    const float ba = beta[(n * R + a) * H + h];
+                    const float g_val = (a == 0) ? dg : expf(0.0f);
+                    float kv[32];
+                    for (int l = 0; l < 32; ++l) {
+                        float acc = 0.0f;
+                        for (int r = 0; r < RPL; ++r) {
+                            acc += col[r * 32 + l] * ka[r * 32 + l];
+                        }
+                        kv[l] = acc;
+                    }
+                    butterfly(kv);
+                    const float delta = (va - g_val * kv[0]) * ba;
+                    for (int l = 0; l < 32; ++l) {
+                        for (int r = 0; r < RPL; ++r) {
+                            const int idx = r * 32 + l;
+                            col[idx] = g_val * col[idx] + ka[idx] * delta;
+                        }
+                    }
+                }
+                float ap[32];
+                for (int l = 0; l < 32; ++l) {
+                    float acc = 0.0f;
+                    for (int r = 0; r < RPL; ++r) {
+                        acc += col[r * 32 + l] * qn[r * 32 + l];
+                    }
+                    ap[l] = acc;
+                }
+                butterfly(ap);
+                attn_out[j] = ap[0] * scale;
+            }
+            for (int j = 0; j < DV; ++j) {
+                eq_bits(dst[(n * H + h) * DV + j], attn_out[j]);
+            }
+            const int64_t slot = len - 1 - t;
+            if (slot < n_snap) {
+                for (int x = 0; x < D * DV; ++x) {
+                    eq_bits(snaps[slot * ss + head * D * DV + x], s[x]);
+                }
+            }
+        }
+        if (len == 0) {
+            for (int x = 0; x < D * DV; ++x) {
+                eq_bits(snaps[head * D * DV + x], s[x]);
+            }
+        }
+    }
+    return diffs;
+}
+
 template <int NW, int NC, int TILE, bool RANK3>
 static bool run(const char * name, int64_t T, int64_t S, int64_t H, int n_snap, std::vector<int32_t> lens_v, std::mt19937 & rng) {
     const int D = 128, DV = 64, R = 3; const int64_t N = T * S;
@@ -108,8 +200,9 @@ static bool run(const char * name, int64_t T, int64_t S, int64_t H, int n_snap, 
     const std::vector<int32_t> * lens = lens_v.empty() ? nullptr : &lens_v;
     launch<NW, NC, TILE, RANK3>(q, k, v, beta, decay, st, lens, dst, H, N, T, S, n_snap);
     int bad = 0; const double e = ref_and_compare(q, k, v, beta, decay, st, lens, dst, H, N, T, S, n_snap, bad);
-    const bool ok = std::isfinite(e) && e < 1e-9 && bad == 0;   // float vs double reference: nmse ~ 1e-13
-    printf("%s %-26s T=%2ld S=%ld H=%ld snap=%d lens=%s nmse=%.2e bad=%d\n", ok ? "PASS" : "FAIL", name, (long) T, (long) S, (long) H, n_snap, lens ? "yes" : "no", e, bad);
+    const int bit_diffs = RANK3 ? 0 : compare_bit_exact_vs_gdn(q, k, v, beta, decay, st, lens, dst, H, N, T, S, n_snap);
+    const bool ok = std::isfinite(e) && e < 1e-9 && bad == 0 && bit_diffs == 0;   // float vs double reference: nmse ~ 1e-13; sequential must be bit-exact vs GDN
+    printf("%s %-26s T=%2ld S=%ld H=%ld snap=%d lens=%s nmse=%.2e bad=%d bit_diffs=%d\n", ok ? "PASS" : "FAIL", name, (long) T, (long) S, (long) H, n_snap, lens ? "yes" : "no", e, bad, bit_diffs);
     return ok;
 }
 

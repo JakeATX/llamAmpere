@@ -45,5 +45,19 @@ int main(void) {
     { struct ggml_tensor * bigb = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, H*R*N + 8);
       struct ggml_tensor * bv = ggml_view_3d(ctx, bigb, H,R,N, H*4, H*R*4, 2); struct ggml_tensor * keep = op->src[3];
       op->src[3] = bv; CHECK(!ggml_gdp_net_valid(op)); op->src[3] = ggml_view_3d(ctx, bigb, H,R,N, H*4, H*R*4, 4); CHECK(ggml_gdp_net_valid(op)); op->src[3] = keep; }
+    /* nested view_src chain with misaligned inner offset and NULL data, plus cycle guard */
+    { struct ggml_tensor * root = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, H*R*N + 8);
+      struct ggml_tensor inner = *op->src[3]; inner.data = NULL; inner.view_src = root; inner.view_offs = 2;
+      struct ggml_tensor outer = *op->src[3]; outer.data = NULL; outer.view_src = &inner; outer.view_offs = 4;
+      struct ggml_tensor * keep = op->src[3]; op->src[3] = &outer; CHECK(!ggml_gdp_net_valid(op));
+      inner.view_offs = 0; CHECK(ggml_gdp_net_valid(op));
+      inner.view_src = &outer; CHECK(!ggml_gdp_net_valid(op));
+      op->src[3] = keep; }
+    /* misaligned lens */
+    { struct ggml_tensor * lbig = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, S + 4);
+      struct ggml_tensor * lv = ggml_view_1d(ctx, lbig, S, 2);
+      op->src[6] = lv; CHECK(!ggml_gdp_net_valid(op));
+      op->src[6] = ggml_view_1d(ctx, lbig, S, 4); CHECK(ggml_gdp_net_valid(op));
+      op->src[6] = NULL; }
     printf(fails ? "FAILED\n" : "ALL PASS\n"); return fails;
 }

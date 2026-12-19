@@ -175,6 +175,9 @@ void llama_model_nemochonk::load_arch_hparams(llama_model_loader & ml) {
     // recurrent cache rows, so it is made here and not per graph
     hparams.ssm_gdp_fused = nc_gdp_fused_requested();
     if (hparams.ssm_gdp_fused) {
+        if (split_mode() == LLAMA_SPLIT_MODE_TENSOR) {
+            throw std::runtime_error("LLAMA_M5_GDP_FUSED=1 does not support -sm tensor (layer split only)");
+        }
 #ifdef LLAMA_M5_HAVE_GDP_NET
         LLAMA_LOG_INFO("%s: [M5-PORT] LLAMA_M5_GDP_FUSED=1: fused gdp_net linear attention, recurrent state %u x %u x %u per layer\n",
                 __func__, hparams.ssm_d_state, hparams.ssm_d_inner/hparams.ssm_n_group, hparams.ssm_n_group);
@@ -669,6 +672,8 @@ ggml_tensor * llm_build_nemochonk_base::build_gdp(llm_graph_input_rs * inp, ggml
         // fused op (lane M5-GDP, handoffs/M5-GDP.md section 0): q [d,h,n], k [d,h,r,n], v [v,h,r,n] (no pad), beta [h,r,n],
         // decay [h,n] (log factor, no pad), state [d,v,h,n_seqs]. Result [v*h, n + n_snap*d*n_seqs]: the n attention rows,
         // then n_snap state snapshots, most recent first, counted in TOKENS.
+        // Sequential arithmetic (default) matches the unfused exact F32 CUDA kernel order (GGML_CUDA_GDN_CHUNKED=0);
+        // with default GGML_CUDA_GDN_CHUNKED=1 the unfused path switches to FP16 chunked tensor-core MMA at t >= 22.
         // the memory decides how many groups this ubatch writes: min(t, K), or fewer under the ring layout / LLAMA_RS_KEEP_BASE
         // (inp->n_written, the number of destination rows of rs_wr per sequence), as build_recurrent_attn_upd does
         const int64_t K = (int64_t) cparams.n_rs_seq + 1;

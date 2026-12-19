@@ -13,8 +13,12 @@
 //   prefill T > 8      TILE 16, 4 warps x 4 columns (state stays in registers for the entire run)
 //
 // Two arithmetic variants:
-//   rank3 = 0 (default)  the updates in the reference order, one butterfly reduction per update: the same operations as
-//                        the CPU reference (ggml-cpu/gdp-net.cpp) up to the lane summation order.
+//   rank3 = 0 (default)  the updates in the exact unfused CUDA kernel order (ggml-cuda/gated_delta_net.cu:
+//                        gated_delta_net_cuda / ilp / r16 / khshare): dot product on the un-decayed state,
+//                        g_val = exp(decay) on update 0 and 1.0f on updates 1..R-1, delta = (v - g_val * kv) * b,
+//                        s = g_val * s + k * delta. This matches LLAMA_M5_GDP_FUSED=0 with GGML_CUDA_GDN_CHUNKED=0
+//                        (note: with default GGML_CUDA_GDN_CHUNKED=1, the unfused padded path switches to the FP16
+//                        chunked tensor-core kernel once 3*T >= 64, i.e. T >= 22, which is not bit-identical to F32).
 //   rank3 = 1            GGML_CUDA_GDP_RANK3=1: one rank-3 update. All dot products of the token (S^T k_a, S^T q and the
 //                        k_a.k_b / k_a.q Gram terms) are reduced together from the OLD state, then
 //                          u_a = beta_a (v_a - d S^T k_a - sum_{b<a} (k_b.k_a) u_b),  S' = d S + sum_a k_a u_a^T,
@@ -188,20 +192,15 @@ gdp_net_cuda(const float *   __restrict__ q,
             float attn_c[NC];
 
             if constexpr (!RANK3) {
-                // decay once, then the three updates in order; the output reads the state after the last one
-#pragma unroll
-                for (int c = 0; c < NC; ++c) {
-#pragma unroll
-                    for (int r = 0; r < RPL; ++r) {
-                        s[c][r] *= dg;
-                    }
-                }
+                // fold decay into delta and the state update to match ggml-cuda/gated_delta_net.cu
+                // (gated_delta_net_cuda / ilp / r16 / khshare): g_val = exp(decay) on update 0, 1.0f on updates 1..R-1
 #pragma unroll
                 for (int c = 0; c < NC; ++c) {
                     attn_c[c] = 0.0f;
                 }
 #pragma unroll
                 for (int a = 0; a < R; ++a) {
+                    const float g_val = (a == 0) ? dg : 1.0f;
                     float kv[NC];
 #pragma unroll
                     for (int c = 0; c < NC; ++c) {
@@ -215,10 +214,10 @@ gdp_net_cuda(const float *   __restrict__ q,
                     const float b = s_b[tt * R + a];
 #pragma unroll
                     for (int c = 0; c < NC; ++c) {
-                        const float delta = (s_v[(tt * R + a) * COLS + w * NC + c] - kv[c]) * b;
+                        const float delta = (s_v[(tt * R + a) * COLS + w * NC + c] - g_val * kv[c]) * b;
 #pragma unroll
                         for (int r = 0; r < RPL; ++r) {
-                            s[c][r] = s[c][r] + kr[a][r] * delta;
+                            s[c][r] = g_val * s[c][r] + kr[a][r] * delta;
                             if (a == R - 1) {
                                 attn_c[c] += s[c][r] * qr[r];
                             }
@@ -316,14 +315,20 @@ static bool gdp_rank3_env() {
     return on;
 }
 
-// per device and arithmetic: launch calls accepted (eager enqueues and graph captures; a submission count, not execution)
-static std::atomic<uint64_t> g_gdp_launches[GGML_CUDA_MAX_DEVICES][2];
+// per device and arithmetic: launch calls accepted, kept separate for eager enqueues, graph captures, and unknown capture state
+// (submission counts only, not proof of execution)
+static std::atomic<uint64_t> g_gdp_eager[GGML_CUDA_MAX_DEVICES][2];
+static std::atomic<uint64_t> g_gdp_captures[GGML_CUDA_MAX_DEVICES][2];
+static std::atomic<uint64_t> g_gdp_cap_unknown[GGML_CUDA_MAX_DEVICES][2];
 
 uint64_t ggml_cuda_gdp_net_dispatch_count(int device, bool rank3) {
     if (device < 0 || device >= GGML_CUDA_MAX_DEVICES) {
         return 0;
     }
-    return g_gdp_launches[device][rank3 ? 1 : 0].load(std::memory_order_relaxed);
+    const int idx = rank3 ? 1 : 0;
+    return g_gdp_eager[device][idx].load(std::memory_order_relaxed) +
+           g_gdp_captures[device][idx].load(std::memory_order_relaxed) +
+           g_gdp_cap_unknown[device][idx].load(std::memory_order_relaxed);
 }
 
 bool ggml_cuda_gdp_net_supported(const ggml_tensor * op) {
@@ -369,22 +374,33 @@ static void gdp_launch(ggml_backend_cuda_context & ctx, const ggml_tensor * dst,
         1.0f / sqrtf((float) GDP_D));
     CUDA_CHECK(cudaGetLastError());
 
-    // after the launch call was accepted: count it (eager enqueues AND captures; the counter is a submission count, it
-    // does not prove execution), and print once per device and arithmetic. Capture into a CUDA graph is reported
-    // separately: the kernel is not enqueued for execution by that call.
+    // after the launch call was accepted: count eager enqueues, graph captures, and unknown capture-status queries
+    // separately (submission counts only, not proof of execution), and print once per device, arithmetic and mode.
     const int dev = ctx.device;
     if (dev >= 0 && dev < GGML_CUDA_MAX_DEVICES) {
         cudaStreamCaptureStatus cap = cudaStreamCaptureStatusNone;
-        const bool capturing = cudaStreamIsCapturing(ctx.stream(), &cap) == cudaSuccess && cap != cudaStreamCaptureStatusNone;
-        const uint64_t prev = g_gdp_launches[dev][RANK3 ? 1 : 0].fetch_add(1, std::memory_order_relaxed);
-        static std::atomic<uint32_t> printed[GGML_CUDA_MAX_DEVICES]; // bit 0/1: eager line, bit 2/3: capture line, per arithmetic
-        const uint32_t bit = 1u << ((capturing ? 2 : 0) + (RANK3 ? 1 : 0));
-        GGML_UNUSED(prev);
-        if ((printed[dev].fetch_or(bit, std::memory_order_relaxed) & bit) == 0) {
-            if (capturing) {
+        const cudaError_t cap_err = cudaStreamIsCapturing(ctx.stream(), &cap);
+        const int idx = RANK3 ? 1 : 0;
+        static std::atomic<uint32_t> printed[GGML_CUDA_MAX_DEVICES]; // bits 0/1: eager, 2/3: capture, 4/5: unknown
+        if (cap_err != cudaSuccess) {
+            cudaGetLastError();
+            g_gdp_cap_unknown[dev][idx].fetch_add(1, std::memory_order_relaxed);
+            const uint32_t bit = 1u << (4 + idx);
+            if ((printed[dev].fetch_or(bit, std::memory_order_relaxed) & bit) == 0) {
+                fprintf(stderr, "[M5-GDP] gdp_net CUDA: launch accepted on device %d (capture status unknown: %s): path=%s arithmetic=%s\n",
+                        dev, cudaGetErrorString(cap_err), path, RANK3 ? "rank3" : "sequential");
+            }
+        } else if (cap != cudaStreamCaptureStatusNone) {
+            g_gdp_captures[dev][idx].fetch_add(1, std::memory_order_relaxed);
+            const uint32_t bit = 1u << (2 + idx);
+            if ((printed[dev].fetch_or(bit, std::memory_order_relaxed) & bit) == 0) {
                 fprintf(stderr, "[M5-GDP] gdp_net CUDA: kernel captured into a CUDA graph on device %d (not yet executed): path=%s arithmetic=%s\n",
                         dev, path, RANK3 ? "rank3" : "sequential");
-            } else {
+            }
+        } else {
+            g_gdp_eager[dev][idx].fetch_add(1, std::memory_order_relaxed);
+            const uint32_t bit = 1u << idx;
+            if ((printed[dev].fetch_or(bit, std::memory_order_relaxed) & bit) == 0) {
                 fprintf(stderr, "[M5-GDP] fused gdp_net CUDA engaged on device %d: kernel enqueued, path=%s arithmetic=%s "
                                 "(GGML_CUDA_GDP_RANK3=1 selects the one-pass rank-3 arithmetic, off by default)\n",
                         dev, path, RANK3 ? "rank3" : "sequential");

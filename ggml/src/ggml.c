@@ -9198,12 +9198,22 @@ static bool gdp_mul(int64_t a, int64_t b, int64_t * r) {
     return true;
 }
 
-// the view offset and a present data pointer are multiples of `a` bytes
+// the view offset chain and every present data pointer are multiples of `a` bytes
 static bool gdp_aligned(const struct ggml_tensor * t, size_t a) {
-    if (t->view_src != NULL && t->view_offs % a != 0) {
-        return false;
+    const struct ggml_tensor * cur = t;
+    for (int depth = 0; cur != NULL; ++depth) {
+        if (depth >= 64) {
+            return false;
+        }
+        if (cur->view_src != NULL && cur->view_offs % a != 0) {
+            return false;
+        }
+        if (cur->data != NULL && (uintptr_t) cur->data % a != 0) {
+            return false;
+        }
+        cur = cur->view_src;
     }
-    return t->data == NULL || (uintptr_t) t->data % a == 0;
+    return true;
 }
 
 // q, k, v: rows of floats, strides and the view offset multiples of the element size
@@ -9331,7 +9341,7 @@ struct ggml_tensor * ggml_gdp_net(
 
 void ggml_gdp_net_set_seq_len(struct ggml_tensor * gdp, struct ggml_tensor * lens) {
     GGML_ASSERT(gdp->op == GGML_OP_GDP_NET);
-    GGML_ASSERT(lens->type == GGML_TYPE_I32 && ggml_is_contiguous(lens));
+    GGML_ASSERT(lens->type == GGML_TYPE_I32 && ggml_is_contiguous(lens) && gdp_aligned(lens, sizeof(int32_t)));
     GGML_ASSERT(ggml_nelements(lens) == gdp->src[5]->ne[3]);
     gdp->src[6] = lens;
 }

@@ -10090,18 +10090,19 @@ struct test_gdp_net : public test_case {
 
     bool verify_backend_result(ggml_backend_t backend) override {
         gdp_count_t f = gdp_counter(backend);
+        ggml_backend_reg_t reg = ggml_backend_dev_backend_reg(ggml_backend_get_device(backend));
+        const bool is_cuda = reg != nullptr && strncmp(ggml_backend_reg_name(reg), "CUDA", 4) == 0;
         // the last round of a replay case: a graph replay must have happened when the run is told to require one
         if (eval_rounds == graph_replays() && graph_replays() > 1) {
             const char * req = getenv("GGML_TEST_REQUIRE_GRAPH_REPLAY");
             fusion_count_fn fc = fusion_counter(backend);
-            if (req != nullptr && atoi(req) != 0 && fc != nullptr && fc(backend, "cuda_graph_replays") <= replays_before) {
-                printf("[GDP_NET] no CUDA graph replay happened in %d rounds ", eval_rounds);
+            if (req != nullptr && atoi(req) != 0 && is_cuda && (fc == nullptr || fc(backend, "cuda_graph_replays") <= replays_before)) {
+                printf("[GDP_NET] no CUDA graph replay happened in %d rounds%s ", eval_rounds,
+                       fc == nullptr ? " (missing ggml_backend_cuda_fusion_count)" : "");
                 return false;
             }
         }
         // a CUDA backend that can run GDP_NET must expose the dispatch counter: its absence fails, it never skips
-        ggml_backend_reg_t reg = ggml_backend_dev_backend_reg(ggml_backend_get_device(backend));
-        const bool is_cuda = reg != nullptr && strncmp(ggml_backend_reg_name(reg), "CUDA", 4) == 0;
         if (uses_gdp() && is_cuda && eval_rounds == 1 && f == nullptr) {
             printf("[GDP_NET] CUDA backend has no ggml_backend_cuda_gdp_dispatch_count: cannot tell which arithmetic ran ");
             return false;

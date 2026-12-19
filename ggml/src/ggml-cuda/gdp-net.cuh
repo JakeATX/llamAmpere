@@ -7,6 +7,7 @@
 bool ggml_cuda_gdp_net_supported(const ggml_tensor * op);
 void ggml_cuda_gdp_net(ggml_backend_cuda_context & ctx, ggml_tensor * dst);
 
-// number of launch calls (eager or graph-captured) of the sequential (rank3 = false) or rank-3 (true) arithmetic on a device (test hook,
-// reached through the backend proc address ggml_backend_cuda_gdp_dispatch_count)
+// number of launch calls (eager + graph-captured + unknown capture status, tracked separately internally) of the
+// sequential (rank3 = false) or rank-3 (true) arithmetic on a device (test hook, reached through the backend proc
+// address ggml_backend_cuda_gdp_dispatch_count)
 uint64_t ggml_cuda_gdp_net_dispatch_count(int device, bool rank3);
