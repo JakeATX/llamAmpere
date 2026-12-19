@@ -694,7 +694,6 @@ static __global__ void __launch_bounds__(32) k_v3_rot_fwht(
 // =================================================================================================
 struct v3_aif25_smem {
     float    mscr[2][2112];
-    uint16_t history[2][2112];
     float    em0[48];
     float    em1[48];
     float    tgt[128];
@@ -826,7 +825,7 @@ template <bool PSP>
 static __device__ __forceinline__ void aif25_score(
         const v3_aif25_smem & S, const aif25_edges * edges, float score,
         float a0, float a1, float wc0, float wc1, float & best_c, int & best_lo) {
-#pragma unroll 1
+#pragma unroll 2
     for (int base = 0; base < 32; base += 8) {
         const aif25_edges pack = edges[(base / 8) * 2048];
 #pragma unroll
@@ -849,10 +848,11 @@ static __device__ __forceinline__ void aif25_score(
     }
 }
 
-static __device__ void aif25_viterbi_window_device(
+static __device__ __forceinline__ void aif25_viterbi_window_device(
         v3_aif25_smem & S, uint8_t * arg_cta, const aif25_edges * edges, float d_scale,
         int p_lo, int p_end, int st_in, int st_out, bool write_to_win,
-        const float * __restrict__ U_tile8, const float * __restrict__ D_tile8) {
+        const float * __restrict__ U_tile8, const float * __restrict__ D_tile8,
+        uint16_t * history_buf = nullptr) {
     const int tid  = threadIdx.x;
     const int lane = tid & 31;
     const int warp = tid >> 5;
@@ -870,6 +870,7 @@ static __device__ void aif25_viterbi_window_device(
     const int first = st_in < 0 ? 63 - AIF25_V3_ROLL : 0;
     float bv = INF;
     int   bs = 0;
+#pragma unroll 1
     for (int s = 0; s < L; ++s) {
         const int p = (p_lo + s) & 63;
         const int m = p & 3;
@@ -888,15 +889,15 @@ static __device__ void aif25_viterbi_window_device(
             // With a fixed start only 1 then 32 groups are reachable. Preserve the sentinel for the following step.
             if (st_in >= 0 && s < 2 && __all_sync(0xffffffffu, score == INF)) {
                 S.mscr[nxt][aif25_pad(t)] = INF;
-                if (S.tile_has_psp) S.history[nxt][aif25_pad(t)] = 0;
+                if (history_buf && S.tile_has_psp) history_buf[nxt * 2112 + aif25_pad(t)] = 0;
                 arg_step[pred] = 0;
                 continue;
             }
             float best_c = INF;
             int best_lo = 0;
-            if (S.tile_has_psp) {
+            if (history_buf && S.tile_has_psp) {
                 // Windows start on a tile boundary except for the seam search, which starts at the last pair of a tile.
-                const uint32_t history = s && m ? S.history[cur][aif25_pad(pred)] : 0;
+                const uint32_t history = s && m ? history_buf[cur * 2112 + aif25_pad(pred)] : 0;
                 float a0, a1;
                 if (s == 0) {
                     a0 = S.tgt[2 * p];
@@ -907,7 +908,7 @@ static __device__ void aif25_viterbi_window_device(
                 aif25_score<true>(S, edges + pred, score, a0, a1, S.d8_cur[2 * m], S.d8_cur[2 * m + 1], best_c, best_lo);
                 if (!last && m < 3) {
                     const uint32_t prefix = __shfl_sync(0xffffffffu, history, best_lo);
-                    S.history[nxt][aif25_pad(t)] = (uint16_t) ((best_lo << 10) | (prefix >> 5));
+                    history_buf[nxt * 2112 + aif25_pad(t)] = (uint16_t) ((best_lo << 10) | (prefix >> 5));
                 }
             } else {
                 aif25_score<false>(S, edges + pred, score, 0, 0, 1, 1, best_c, best_lo);
@@ -1070,7 +1071,8 @@ static __global__ void __launch_bounds__(256, 3) k_v3_aif25_encode_span_fast(
 }
 
 // Per-128-chunk persistent Hessian-LDLQ kernel (supports unbroken circular ring, sub-block 16/32 LDLQ, and intra-tile PSP!)
-static __global__ void __launch_bounds__(256, 3) k_v3_aif25_encode_chunk128(
+template <bool WEIGHTED>
+static __global__ void __launch_bounds__(256, WEIGHTED ? 3 : 4) k_v3_aif25_encode_chunk128(
         const float * __restrict__ Y_src,     // [M, stride_y]
         int64_t stride_y, int64_t col_off_y,
         const float * __restrict__ d_row,     // [M] fixed FP32 scale for this span
@@ -1082,6 +1084,12 @@ static __global__ void __launch_bounds__(256, 3) k_v3_aif25_encode_chunk128(
         uint8_t * __restrict__ arg_ws, const aif25_edges * __restrict__ edges,
         int64_t M, int sub_blk_w, const uint8_t * reuse = nullptr) {
     __shared__ v3_aif25_smem S;
+    __shared__ uint16_t history[WEIGHTED ? 2 * 2112 : 1];
+    if (!WEIGHTED) {
+        G_sub = nullptr;
+        U_tile8 = nullptr;
+        D_tile8 = nullptr;
+    }
     const int tid = threadIdx.x;
     uint8_t * arg_cta = arg_ws + (size_t) blockIdx.x * 64u * 2048u;
 
@@ -1109,7 +1117,7 @@ static __global__ void __launch_bounds__(256, 3) k_v3_aif25_encode_chunk128(
 
         // Pass 1: find ring seam
         aif25_viterbi_window_device(S, arg_cta, edges, d_cur, AIF25_V3_ROLL, AIF25_V3_ROLL + 64, -1, -1, false,
-                                    U_tile8, D_tile8);
+                                    U_tile8, D_tile8, WEIGHTED ? history : nullptr);
         const int ring = S.start_state;
 
         if (G_sub && (sub_blk_w == 16 || sub_blk_w == 32)) {
@@ -1123,7 +1131,7 @@ static __global__ void __launch_bounds__(256, 3) k_v3_aif25_encode_chunk128(
                 const int p_end = min(64, p_hi + 16);
                 const int s_out = (p_end == 64) ? ring : -1;
                 aif25_viterbi_window_device(S, arg_cta, edges, d_cur, p_lo, p_end, cur_in, s_out, true,
-                                            U_tile8, D_tile8);
+                                            U_tile8, D_tile8, WEIGHTED ? history : nullptr);
                 if (tid < spb) {
                     const uint16_t stv = S.win_st[tid];
                     S.st[p_lo + tid] = stv;
@@ -1147,7 +1155,7 @@ static __global__ void __launch_bounds__(256, 3) k_v3_aif25_encode_chunk128(
             }
         } else {
             aif25_viterbi_window_device(S, arg_cta, edges, d_cur, 0, 64, ring, ring, false,
-                                        U_tile8, D_tile8);
+                                        U_tile8, D_tile8, WEIGHTED ? history : nullptr);
         }
 
         if (tid < 10) {
@@ -3755,7 +3763,7 @@ static int gpu_encode_impl(
                                 : ((sbw == 0 && d_Dtile8) ? (d_Dtile8 + (size_t) ch * 16u * 8u)
                                 : ((sbw == 16 && d_Dtile8_blk16) ? (d_Dtile8_blk16 + (size_t) ch * 16u * 8u) : nullptr));
 
-                            k_v3_aif25_encode_chunk128<<<max_ctas, 256>>>(
+                            k_v3_aif25_encode_chunk128<true><<<max_ctas, 256>>>(
                                 d_Y, K, ch * 128, d_drow, d_Gsub, d_Ut_ch, d_Dt_ch, d_qbest, d_w10best,
                                 d_arg, d_edges, M_cur, sbw);
                             V3_CU_CHECK(cudaGetLastError());
@@ -3782,7 +3790,7 @@ static int gpu_encode_impl(
                                     const float cap = (it == 0) ? (inv_lam / 0.85f) : 0.0f;
                                     uint8_t * reuse = it > 0 ? d_reuse : nullptr;
                                     k_v3_mm_make_target<<<(unsigned) M_cur, 128>>>(d_qbest, d_drow, d_Gbest, d_SG, d_Z, inv_lam, cap, M_cur, reuse);
-                                    k_v3_aif25_encode_chunk128<<<max_ctas, 256>>>(
+                                    k_v3_aif25_encode_chunk128<false><<<max_ctas, 256>>>(
                                         d_Z, 128, 0, d_drow, nullptr, nullptr, nullptr, d_qcand, d_w10cand,
                                         d_arg, d_edges, M_cur, 0, reuse);
                                     k_v3_compute_chunk_err<<<(unsigned) M_cur, 128>>>(d_Y, K, ch * 128, d_qcand, d_drow, d_Ecand, M_cur, 1.0f);
