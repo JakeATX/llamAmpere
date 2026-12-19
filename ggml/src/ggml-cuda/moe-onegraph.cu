@@ -157,6 +157,7 @@ static __global__ void k_moe_og_publish(const int32_t * __restrict__ ids, int n_
         rec->need    = miss ? 1 : 0;
         rec->row     = row;
         rec->n_slots = n_slots;
+        rec->flags   = 0;
     }
     __syncthreads();
     const unsigned long long seq = s_seq;
@@ -468,7 +469,8 @@ bool ggml_cuda_moe_og_supported(const ggml_tensor * op) {
         return ids->ne[0] == map->ne[0] && ids->ne[0] <= 512 && ids->ne[1] >= 1 && ids->ne[1] <= 8 && ids->ne[2] == 1 && ids->ne[3] == 1;
     }
     if (op_mode == GGML_MOE_OG_MODE_EXACT_BEGIN || op_mode == GGML_MOE_OG_MODE_EXACT_WAIT ||
-            op_mode == GGML_MOE_OG_MODE_EXACT_WAIT_UP || op_mode == GGML_MOE_OG_MODE_EXACT_WAIT_DOWN) {
+            op_mode == GGML_MOE_OG_MODE_EXACT_WAIT_UP || op_mode == GGML_MOE_OG_MODE_EXACT_WAIT_DOWN ||
+            op_mode == GGML_MOE_OG_MODE_EXACT_VERIFY) {
         return ids->type == GGML_TYPE_I32 && ggml_nelements(ids) >= 1 && ggml_nelements(ids) <= GGML_MOE_OG_MAX_IDS &&
                ggml_nelements(op) == ggml_nelements(ids);
     }
@@ -661,6 +663,10 @@ void ggml_cuda_moe_og_slots(ggml_backend_cuda_context & ctx, ggml_tensor * dst) 
     }
     if (op_mode == GGML_MOE_OG_MODE_EXACT_WAIT_DOWN) {
         ggml_cuda_moe_og_exact_wait_down(ctx, dst);
+        return;
+    }
+    if (op_mode == GGML_MOE_OG_MODE_EXACT_VERIFY) {
+        ggml_cuda_moe_og_exact_verify(ctx, dst);
         return;
     }
 

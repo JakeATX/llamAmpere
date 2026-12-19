@@ -179,6 +179,7 @@ static __global__ void k_moe_og_exact_plan(
         rec->need    = miss;
         rec->row     = row;
         rec->n_slots = n_slots;
+        rec->flags   = 0;
     }
     __syncthreads();
 
@@ -779,4 +780,292 @@ void ggml_cuda_moe_og_exact_wait_up(ggml_backend_cuda_context & ctx, ggml_tensor
 void ggml_cuda_moe_og_exact_wait_down(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
     // Joins ev_done (phase 1 down slices complete) and runs final verification + counter update.
     ggml_cuda_moe_og_exact_wait(ctx, dst);
+}
+
+// ===================================================================================================
+// Verify-Aware MTP Multi-Row Lookup & Temporary Staging (Review Section 9, op_mode == 6)
+// ===================================================================================================
+// Runs synchronously on ctx.stream() for multi-row verify batches (2..6 rows on Nano, n_ids <= 64).
+// Publishes all raw route IDs with GGML_MOE_OG_REC_VERIFY so the host planner:
+//   - Protects every active expert across all rows
+//   - Permanently admits guaranteed row-0 misses and multi-row reused misses via ClassLRU
+//   - Stages single-row speculative-only misses into temporary tail slots [n_slots, n_slots + vstage_slots)
+//     with ZERO permanent eviction and ZERO map mutation, returning resolved slots in rec->out_slots[].
+// Because layer L's MUL_MAT_ID completes on ctx.stream() before layer L+1 starts, temporary staging
+// slots are released deterministically after their last reader inside CUDA graph capture.
+
+__launch_bounds__(GGML_MOE_OG_MAX_IDS, 4)
+static __global__ void k_moe_og_exact_verify_publish(
+        const int32_t * __restrict__ ids,
+        int n_ids,
+        int n_used,
+        const int32_t * __restrict__ map_base,
+        int row,
+        int n_expert,
+        int n_slots,
+        unsigned long long * ctrl,
+        ggml_moe_og_ring * ring,
+        int layer,
+        int32_t * __restrict__ out,
+        unsigned long long timeout_ns) {
+    __shared__ unsigned long long s_seq;
+
+    const int t = threadIdx.x;
+    const int32_t * map_row = map_base + (size_t) row * n_expert;
+
+    const int e = t < n_ids ? ids[t] : -1;
+    const bool valid = e >= 0 && e < n_expert;
+    const int slot0 = valid ? exact_ld_volatile_i32((const int *) (map_row + e)) : -1;
+    const bool active = valid && slot0 >= 0;
+    const int miss = __syncthreads_or(active && slot0 >= n_slots);
+
+    if (t == 0) {
+        const unsigned long long seq = ctrl[0] + 1ULL;
+        ctrl[0] = seq;
+        ctrl[1] = seq;
+        s_seq   = seq;
+
+        ggml_moe_og_rec * rec = &ring->rec[seq % GGML_MOE_OG_RING];
+        *(volatile unsigned long long *) &rec->seq = 0ULL;
+        __threadfence_system();
+        rec->layer   = layer;
+        rec->n_ids   = n_ids;
+        rec->n_used  = n_used;
+        rec->need    = miss ? 1 : 0;
+        rec->row     = row;
+        rec->n_slots = n_slots;
+        rec->flags   = GGML_MOE_OG_REC_VERIFY;
+    }
+    __syncthreads();
+
+    const unsigned long long seq = s_seq;
+    if (t < n_ids) {
+        // Preserve ALL raw IDs verbatim (never mask hits to -1) so row_mask / row_count are exact.
+        ring->rec[seq % GGML_MOE_OG_RING].ids[t] = active ? e : -1;
+    }
+    __threadfence_system();
+    __syncthreads();
+
+    if (t == 0) {
+        ggml_moe_og_rec * rec = &ring->rec[seq % GGML_MOE_OG_RING];
+        *(volatile unsigned long long *) &rec->seq   = seq;
+        *(volatile unsigned long long *) &ring->last = seq;
+        __threadfence_system();
+
+        unsigned long long state = 0ULL;
+        if (miss) {
+            state = 1ULL;
+            const unsigned long long t0 = exact_now_ns();
+            while (exact_ld_volatile_u64((const unsigned long long *) &rec->done) != seq) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 700 && !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+                __nanosleep(256);
+#endif
+                if (timeout_ns > 0ULL && exact_now_ns() - t0 > timeout_ns) {
+                    if (*(volatile unsigned long long *) &ring->error == 0ULL) {
+                        *(volatile unsigned long long *) &ring->error = seq;
+                    }
+                    __threadfence_system();
+                    state = 2ULL;
+                    break;
+                }
+            }
+            __threadfence_system();
+        }
+        ctrl[2] = state;
+    }
+
+    if (!miss && t < n_ids) {
+        out[t] = active ? slot0 : -1;
+    }
+}
+
+__launch_bounds__(128, 4)
+static __global__ void k_moe_og_exact_verify_apply(
+        const int32_t * __restrict__ ids,
+        int n_ids,
+        int32_t * map_base,
+        int row,
+        int n_expert,
+        int n_slots,
+        const unsigned long long * __restrict__ ctrl,
+        ggml_moe_og_ring * ring,
+        int32_t * __restrict__ out) {
+    __shared__ unsigned long long s_copy[GGML_MOE_OG_MAX_COPY * 3];
+    __shared__ int s_upd[GGML_MOE_OG_MAX_UPD * 2];
+    __shared__ int s_out[GGML_MOE_OG_MAX_IDS];
+    __shared__ int s_n_copy;
+    __shared__ int s_n_upd;
+    __shared__ int s_has_out;
+    __shared__ int s_max_slot;
+
+    const unsigned long long state = ctrl[2];
+    if (state == 0ULL) {
+        return; // all hits already emitted by k_moe_og_exact_verify_publish
+    }
+
+    const unsigned long long seq = ctrl[1];
+    const ggml_moe_og_rec * rec = &ring->rec[seq % GGML_MOE_OG_RING];
+    const int t = threadIdx.x;
+
+    if (state == 1ULL) {
+        if (t == 0) {
+            s_n_copy   = max(0, min(rec->n_copy, GGML_MOE_OG_MAX_COPY));
+            s_n_upd    = max(0, min(rec->n_upd,  GGML_MOE_OG_MAX_UPD));
+            s_has_out  = rec->has_out_slots;
+            s_max_slot = n_slots + (int) ring->vstage_slots;
+        }
+        __syncthreads();
+
+        const int n_copy = s_n_copy;
+        const unsigned long long * c64 = (const unsigned long long *) rec->copy;
+        for (int i = t; i < n_copy * 3; i += blockDim.x) {
+            s_copy[i] = c64[i];
+        }
+        if (blockIdx.x == 0) {
+            const int n_upd = s_n_upd;
+            const int * u32 = (const int *) rec->upd;
+            for (int i = t; i < n_upd * 2; i += blockDim.x) {
+                s_upd[i] = u32[i];
+            }
+            if (s_has_out != 0 && t < n_ids) {
+                s_out[t] = rec->out_slots[t];
+            }
+        }
+        __syncthreads();
+
+        const size_t step = (size_t) gridDim.x * blockDim.x;
+        const size_t i0   = (size_t) blockIdx.x * blockDim.x + t;
+        for (int c = 0; c < n_copy; ++c) {
+            const char * src   = (const char *) (uintptr_t) s_copy[3 * c + 0];
+            char       * dst   = (char *)       (uintptr_t) s_copy[3 * c + 1];
+            const size_t bytes = (size_t)                   s_copy[3 * c + 2];
+            if ((((uintptr_t) src | (uintptr_t) dst | bytes) & 15u) == 0u) {
+                const int4 * __restrict__ s4 = (const int4 *) src;
+                int4       * __restrict__ d4 = (int4 *)       dst;
+                const size_t n16 = bytes >> 4;
+                size_t i = i0;
+                for (; n16 > 3 * step && i < n16 - 3 * step; i += 4 * step) {
+                    const int4 v0 = exact_ldcs_i4(s4 + i);
+                    const int4 v1 = exact_ldcs_i4(s4 + i + step);
+                    const int4 v2 = exact_ldcs_i4(s4 + i + 2 * step);
+                    const int4 v3 = exact_ldcs_i4(s4 + i + 3 * step);
+                    d4[i]            = v0;
+                    d4[i + step]     = v1;
+                    d4[i + 2 * step] = v2;
+                    d4[i + 3 * step] = v3;
+                }
+                for (; n16 > step && i < n16 - step; i += 2 * step) {
+                    const int4 v0 = exact_ldcs_i4(s4 + i);
+                    const int4 v1 = exact_ldcs_i4(s4 + i + step);
+                    d4[i]        = v0;
+                    d4[i + step] = v1;
+                }
+                for (; i < n16; i += step) {
+                    d4[i] = exact_ldcs_i4(s4 + i);
+                }
+            } else {
+                for (size_t i = i0; i < bytes; i += step) {
+                    dst[i] = src[i];
+                }
+            }
+        }
+
+        if (blockIdx.x == 0) {
+            const int n_upd = s_n_upd;
+            for (int u = t; u < n_upd; u += blockDim.x) {
+                map_base[s_upd[2 * u]] = s_upd[2 * u + 1]; // permanent admissions/evictions only
+            }
+            __syncthreads();
+            if (t < n_ids) {
+                if (s_has_out != 0) {
+                    int slot = s_out[t];
+                    if (slot >= s_max_slot) {
+                        slot = 0;
+                    }
+                    out[t] = slot;
+                } else {
+                    const int e = ids[t];
+                    int slot = -1;
+                    if (e >= 0 && e < n_expert) {
+                        slot = map_base[(size_t) row * n_expert + e];
+                        if (slot >= n_slots) {
+                            slot = 0;
+                        }
+                    }
+                    out[t] = slot;
+                }
+            }
+        }
+        return;
+    }
+
+    // state == 2ULL (timeout): emit safe in-range fallback slots; ring->error aborts at result boundary.
+    if (blockIdx.x == 0 && t < n_ids) {
+        const int e = ids[t];
+        int slot = -1;
+        if (e >= 0 && e < n_expert) {
+            slot = map_base[(size_t) row * n_expert + e];
+            if (slot >= n_slots) {
+                slot = 0;
+            }
+        }
+        out[t] = slot;
+    }
+}
+
+void ggml_cuda_moe_og_exact_verify(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
+    const ggml_tensor * ids  = dst->src[0];
+    ggml_tensor       * map  = dst->src[1];
+    ggml_tensor       * ctrl = dst->src[2];
+
+    const int32_t * p = (const int32_t *) dst->op_params;
+    const int row        = p[0];
+    const int layer      = p[1];
+    const int n_slots    = p[2];
+    const int n_used     = p[3];
+    const int timeout_ms = p[4];
+    int64_t ring_i = 0;
+    memcpy(&ring_i, p + 6, sizeof(ring_i));
+    auto * ring = (ggml_moe_og_ring *) (intptr_t) ring_i;
+
+    const int n_ids    = (int) ggml_nelements(ids);
+    const int n_expert = (int) map->ne[0];
+    const unsigned long long timeout_ns = (unsigned long long) (timeout_ms > 0 ? timeout_ms : 10000) * 1000000ULL;
+
+    // Defense-in-depth: join any stray pending exact-PF copy stream before mutating map/bank.
+    if (ctx.device >= 0 && ctx.device < GGML_CUDA_MAX_DEVICES) {
+        moe_og_exact_dev_state & st = g_exact_dev[ctx.device];
+        if (st.pending && st.ev_done != nullptr) {
+            CUDA_CHECK(cudaStreamWaitEvent(ctx.stream(), st.ev_done, 0));
+            st.pending    = false;
+            st.up_pending = false;
+        }
+    }
+
+    k_moe_og_exact_verify_publish<<<1, GGML_MOE_OG_MAX_IDS, 0, ctx.stream()>>>(
+            (const int32_t *) ids->data,
+            n_ids,
+            n_used,
+            (const int32_t *) map->data,
+            row,
+            n_expert,
+            n_slots,
+            (unsigned long long *) ctrl->data,
+            ring,
+            layer,
+            (int32_t *) dst->data,
+            timeout_ns);
+    CUDA_CHECK(cudaGetLastError());
+
+    k_moe_og_exact_verify_apply<<<32, 128, 0, ctx.stream()>>>(
+            (const int32_t *) ids->data,
+            n_ids,
+            (int32_t *) map->data,
+            row,
+            n_expert,
+            n_slots,
+            (const unsigned long long *) ctrl->data,
+            ring,
+            (int32_t *) dst->data);
+    CUDA_CHECK(cudaGetLastError());
 }

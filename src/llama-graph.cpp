@@ -5210,6 +5210,17 @@ llm_graph_moe_cache_slots llm_graph_context::build_moe_cache_slots(
     if (cpu_map == nullptr && n_tokens >= 1 && n_tokens <= 8 &&
             n_tokens * std::max(n_expert_used, selected_experts->ne[0]) <= GGML_MOE_OG_MAX_IDS) {
         ggml_tensor * og_ids = ggml_reshape_1d(ctx0, ids_2d, ggml_nelements(ids_2d));
+        // fork (NANO-EXACT-PF Section 9): multi-row verify batches (2..6 rows on Nano) route through
+        // verify-aware admission so speculative-only misses use temporary staging slots without evicting
+        // permanent experts or distorting ClassLRU frequency/clock statistics.
+        if (n_tokens >= 2 && moe_cache->og_exact_verify_active(cache_il)) {
+            if (ggml_tensor * ogv = moe_cache->og_exact_verify(ctx0, og_ids, cache_il, selected_experts->ne[1], selected_experts->ne[0])) {
+                ggml_backend_sched_set_tensor_backend(sched, ogv, moe_cache->backend(cache_il));
+                cb(ogv, "ffn_moe_og_exact_verify", il);
+                ggml_build_forward_expand(gf, ogv);
+                return { ggml_reshape_2d(ctx0, ogv, selected_experts->ne[0], selected_experts->ne[1]), nullptr };
+            }
+        }
         if (ggml_tensor * og = moe_cache->og_slots(ctx0, og_ids, cache_il, selected_experts->ne[1], selected_experts->ne[0])) {
             ggml_backend_sched_set_tensor_backend(sched, og, moe_cache->backend(cache_il));
             cb(og, "ffn_moe_og_slots", il);

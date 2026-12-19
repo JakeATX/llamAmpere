@@ -20,6 +20,23 @@ bool llama_moe_og_exact_proj_enabled() {
     return e == nullptr || e[0] == '\0' || atoi(e) != 0;
 }
 
+bool llama_moe_og_exact_verify_enabled() {
+    if (!llama_moe_og_exact_enabled()) {
+        return false;
+    }
+    const char * e = getenv("LLAMA_NANO_EXACT_PF_VERIFY");
+    return e == nullptr || e[0] == '\0' || atoi(e) != 0;
+}
+
+int32_t llama_moe_og_exact_vstage_slots() {
+    const char * e = getenv("LLAMA_NANO_EXACT_PF_VSTAGE");
+    if (!e || !e[0]) {
+        return 30;
+    }
+    const int32_t v = (int32_t) atoi(e);
+    return v < 0 ? 0 : (v > GGML_MOE_OG_MAX_IDS ? GGML_MOE_OG_MAX_IDS : v);
+}
+
 int32_t llama_moe_og_exact_blocks() {
     const char * e = getenv("LLAMA_NANO_EXACT_PF_BLOCKS");
     if (!e || !e[0]) {
@@ -126,6 +143,86 @@ ggml_tensor * llama_moe_og_exact_build_wait_down(
             GGML_MOE_OG_MODE_EXACT_WAIT_DOWN);
 }
 
+ggml_tensor * llama_moe_og_exact_build_verify(
+        ggml_context * ctx,
+        ggml_tensor  * ids,
+        ggml_tensor  * map,
+        ggml_tensor  * ctrl,
+        void         * ring_dev,
+        int32_t        row,
+        int32_t        layer,
+        int32_t        n_slots,
+        int32_t        n_used,
+        int32_t        timeout_ms) {
+    return build_exact_node(ctx, ids, map, ctrl, ring_dev, row, layer, n_slots, n_used, timeout_ms,
+            GGML_MOE_OG_MODE_EXACT_VERIFY);
+}
+
+int32_t llama_moe_og_verify_classify(
+        const int32_t             * ids,
+        int32_t                     n_ids,
+        int32_t                     n_used,
+        int32_t                     n_expert,
+        const int32_t             * slot_map_row,
+        int32_t                     n_slots,
+        llama_moe_og_verify_entry * out_entries,
+        int32_t                     max_entries) {
+    if (!ids || !out_entries || n_ids <= 0 || n_used <= 0 || n_expert <= 0 || max_entries <= 0) {
+        return 0;
+    }
+    int32_t n_uniq = 0;
+    for (int32_t i = 0; i < n_ids; ++i) {
+        const int32_t e = ids[i];
+        if (e < 0 || e >= n_expert) {
+            continue;
+        }
+        const int32_t r = i / n_used;
+        const uint64_t rbit = r < 64 ? (1ULL << r) : 0ULL;
+        int32_t idx = -1;
+        for (int32_t j = 0; j < n_uniq; ++j) {
+            if (out_entries[j].expert == e) {
+                idx = j;
+                break;
+            }
+        }
+        if (idx < 0) {
+            if (n_uniq >= max_entries) {
+                continue;
+            }
+            idx = n_uniq++;
+            out_entries[idx].expert    = e;
+            out_entries[idx].first_row = r;
+            out_entries[idx].row_count = 1;
+            out_entries[idx].row_mask  = rbit;
+            out_entries[idx].action    = LLAMA_MOE_OG_VA_STAGE_SPEC;
+        } else {
+            if (r < out_entries[idx].first_row) {
+                out_entries[idx].first_row = r;
+            }
+            if (rbit != 0ULL && (out_entries[idx].row_mask & rbit) == 0ULL) {
+                out_entries[idx].row_mask  |= rbit;
+                out_entries[idx].row_count += 1;
+            }
+        }
+    }
+    for (int32_t j = 0; j < n_uniq; ++j) {
+        llama_moe_og_verify_entry & ent = out_entries[j];
+        const bool resident = slot_map_row != nullptr && slot_map_row[ent.expert] >= 0 && slot_map_row[ent.expert] < n_slots;
+        if (resident) {
+            ent.action = (ent.first_row == 0 || ent.row_count >= 2)
+                ? LLAMA_MOE_OG_VA_HIT_TOUCH
+                : LLAMA_MOE_OG_VA_HIT_PASSIVE;
+        } else if (ent.first_row == 0) {
+            ent.action = LLAMA_MOE_OG_VA_ADMIT_ROW0;
+        } else if (ent.row_count >= 2) {
+            ent.action = LLAMA_MOE_OG_VA_ADMIT_REUSE;
+        } else {
+            ent.action = LLAMA_MOE_OG_VA_STAGE_SPEC;
+        }
+    }
+    return n_uniq;
+}
+
 void llama_moe_og_exact_log_summary(const ggml_moe_og_exact_stats * stats) {
     if (stats == nullptr) {
         return;
@@ -181,4 +278,36 @@ void llama_moe_og_exact_log_summary(const ggml_moe_og_exact_stats * stats) {
             avg_copy_us,
             eff_gbps,
             (unsigned long long) stats->errors);
+}
+
+void llama_moe_og_verify_log_summary(const llama_moe_og_verify_stats & stats) {
+    if (stats.lookups == 0) {
+        return;
+    }
+    const uint64_t total_hits   = stats.hits_touch + stats.hits_passive;
+    const uint64_t total_misses = stats.admit_row0 + stats.admit_reuse + stats.staged_spec + stats.stage_overflow;
+    const uint64_t total_uniq   = total_hits + total_misses;
+    const double   hit_pct      = total_uniq ? 100.0 * (double) total_hits / (double) total_uniq : 0.0;
+    const double   staged_pct   = total_misses ? 100.0 * (double) stats.staged_spec / (double) total_misses : 0.0;
+    const double   avg_rows     = (double) stats.total_rows / (double) stats.lookups;
+    const double   mib          = (double) stats.copied_bytes / 1048576.0;
+    LLAMA_LOG_WARN("llama_moe_og_exact: [NANO-EXACT-PF-VERIFY] lookups=%llu avg_rows=%.2f "
+            "uniq_hits=%llu/%llu (%.2f%%, touch=%llu passive=%llu) "
+            "misses=%llu (admit_row0=%llu admit_reuse=%llu staged_spec=%llu [%.1f%%] overflow=%llu) "
+            "copied_bytes=%llu (%.1f MiB)\n",
+            (unsigned long long) stats.lookups,
+            avg_rows,
+            (unsigned long long) total_hits,
+            (unsigned long long) total_uniq,
+            hit_pct,
+            (unsigned long long) stats.hits_touch,
+            (unsigned long long) stats.hits_passive,
+            (unsigned long long) total_misses,
+            (unsigned long long) stats.admit_row0,
+            (unsigned long long) stats.admit_reuse,
+            (unsigned long long) stats.staged_spec,
+            staged_pct,
+            (unsigned long long) stats.stage_overflow,
+            (unsigned long long) stats.copied_bytes,
+            mib);
 }

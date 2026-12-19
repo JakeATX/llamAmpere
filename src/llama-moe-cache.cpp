@@ -408,6 +408,148 @@ struct moe_cache_lru {
         }
         return true;
     }
+
+    // fork (NANO-EXACT-PF Section 9): verify-aware multi-row MTP admission planner (zero heap allocs).
+    // Protects every active expert across all rows, admits guaranteed row-0 misses and multi-row reused misses
+    // permanently via ClassLRU, stages single-row speculative-only misses into [n_slots, n_slots + n_vstage)
+    // without mutating slot_map/key_of/CRF, and advances clock by 1 (not n_tokens).
+    bool plan_verify(int32_t il, const int32_t * ids, int32_t n_ids, int32_t n_used, int32_t n_vstage,
+            std::vector<fill> & fills, int32_t * out_slots, size_t & n_hit, bool advance,
+            std::vector<std::pair<int32_t, int32_t>> * upd, llama_moe_og_verify_stats * vstats) {
+        fills.clear();
+        n_hit = 0;
+
+        if (++seen_gen == 0) {
+            std::fill(seen.begin(), seen.end(), 0);
+            seen_gen = 1;
+        }
+
+        int32_t * slots = slot_map[il];
+        llama_moe_og_verify_entry entries[GGML_MOE_OG_MAX_IDS];
+        const int32_t n_uniq = llama_moe_og_verify_classify(
+                ids, n_ids, n_used, n_expert, slots, n_slots, entries, GGML_MOE_OG_MAX_IDS);
+
+        for (int32_t i = 0; i < n_uniq; ++i) {
+            seen[entries[i].expert] = seen_gen;
+        }
+
+        int32_t perm_misses[GGML_MOE_OG_MAX_IDS];
+        int32_t spec_misses[GGML_MOE_OG_MAX_IDS];
+        int32_t n_perm = 0;
+        int32_t n_spec = 0;
+
+        for (int32_t i = 0; i < n_uniq; ++i) {
+            const llama_moe_og_verify_entry & ent = entries[i];
+            const int32_t e   = ent.expert;
+            const int32_t key = make_key(il, e);
+            switch (ent.action) {
+                case LLAMA_MOE_OG_VA_HIT_TOUCH:
+                    use(il, key);
+                    move(slots[e], class_of(key));
+                    n_hit++;
+                    if (vstats) { vstats->hits_touch++; }
+                    break;
+                case LLAMA_MOE_OG_VA_HIT_PASSIVE:
+                    n_hit++;
+                    if (vstats) { vstats->hits_passive++; }
+                    break;
+                case LLAMA_MOE_OG_VA_ADMIT_ROW0:
+                    use(il, key);
+                    perm_misses[n_perm++] = e;
+                    if (vstats) { vstats->admit_row0++; }
+                    break;
+                case LLAMA_MOE_OG_VA_ADMIT_REUSE:
+                    use(il, key);
+                    perm_misses[n_perm++] = e;
+                    if (vstats) { vstats->admit_reuse++; }
+                    break;
+                case LLAMA_MOE_OG_VA_STAGE_SPEC:
+                    spec_misses[n_spec++] = e;
+                    break;
+            }
+        }
+
+        if (n_spec > n_vstage) {
+            const int32_t keep = n_vstage > 0 ? n_vstage : 0;
+            for (int32_t i = keep; i < n_spec; ++i) {
+                const int32_t e = spec_misses[i];
+                use(il, make_key(il, e));
+                perm_misses[n_perm++] = e;
+                if (vstats) { vstats->stage_overflow++; }
+            }
+            n_spec = keep;
+        }
+
+        if (n_hit + (size_t) n_perm > (size_t) (n_slots - n_dead)) {
+            return false;
+        }
+
+        std::sort(perm_misses, perm_misses + n_perm);
+        for (int32_t i = 0; i < n_perm; ++i) {
+            const int32_t e = perm_misses[i];
+            const int32_t s = victim(il);
+            if (key_of[s] >= 0) {
+                const int32_t old_k = key_of[s];
+                slot_map[key_layer(old_k)][key_expert(old_k)] = empty;
+                if (upd) {
+                    upd->emplace_back(old_k, empty);
+                }
+            } else {
+                n_filled++;
+            }
+            const int32_t key = make_key(il, e);
+            key_of[s] = key;
+            slots[e]  = s;
+            move(s, class_of(key));
+            fills.push_back({ e, s });
+            if (upd) {
+                upd->emplace_back(key, s);
+            }
+        }
+
+        std::sort(spec_misses, spec_misses + n_spec);
+        int32_t staged_exp[GGML_MOE_OG_MAX_IDS];
+        int32_t staged_slt[GGML_MOE_OG_MAX_IDS];
+        int32_t n_staged = 0;
+        for (int32_t i = 0; i < n_spec; ++i) {
+            const int32_t e  = spec_misses[i];
+            const int32_t vs = n_slots + n_staged;
+            staged_exp[n_staged] = e;
+            staged_slt[n_staged] = vs;
+            n_staged++;
+            fills.push_back({ e, vs });
+            if (vstats) { vstats->staged_spec++; }
+        }
+
+        if (out_slots != nullptr) {
+            for (int32_t i = 0; i < n_ids; ++i) {
+                const int32_t e = ids[i];
+                if (e < 0 || e >= n_expert) {
+                    out_slots[i] = -1;
+                    continue;
+                }
+                int32_t s = slots[e];
+                if (s >= n_slots) {
+                    for (int32_t j = 0; j < n_staged; ++j) {
+                        if (staged_exp[j] == e) {
+                            s = staged_slt[j];
+                            break;
+                        }
+                    }
+                }
+                out_slots[i] = s;
+            }
+        }
+
+        if (vstats) {
+            vstats->lookups++;
+            vstats->total_rows += (uint64_t) (n_used > 0 ? n_ids / n_used : 1);
+        }
+        if (advance) {
+            clock[il] += 1;
+        }
+        return true;
+    }
 };
 
 // gate, up, down or gate_up, down (for B2 static 2-bucket split layers, hot_bucket vs cold_bucket
@@ -971,6 +1113,7 @@ struct llama_moe_cache::impl {
     int32_t og_pf_k = 0;
     int32_t og_pf_budget = 0;
     int32_t n_pf = 0; // ping-pong async prefetch slots appended to each bank when ONEGRAPH prefetch is active
+    int32_t n_vstage = 0; // fork (NANO-EXACT-PF Section 9): temporary verify staging slots (shares bank tail when og_pf_k == 0)
     bool    og_pf_paused = false;
     std::mutex stats_mu; // protects stats_small / stats_large across per-device ONEGRAPH workers
     // Multi-GPU ONEGRAPH shared portable host-expert pins (declared before og_devs so pins outlive every worker)
@@ -1227,6 +1370,13 @@ struct llama_moe_cache::impl {
             og_pf_k = (kv && kv[0]) ? std::clamp(atoi(kv), 1, GGML_MOE_OG_PF_MAX_K) : 8;
             og_pf_budget = (bv && bv[0]) ? std::clamp(atoi(bv), 1, og_pf_k) : std::min<int32_t>(2, og_pf_k);
             n_pf = GGML_MOE_OG_PF_SETS * og_pf_budget;
+        }
+        if (og_pf_k == 0 && !no_alloc && !tsplit && devices.size() == 1 && !kvtail_ok &&
+                n_zero == 0 && !round_on && !stage_on && fewrow_r == 0 && !trace_requested &&
+                model.arch == LLM_ARCH_NEMOCHONK && llama_moe_og_exact_verify_enabled() &&
+                llama_moe_og::mode(llama_moe_og_nano_auto_on()) == 1) {
+            n_vstage = llama_moe_og_exact_vstage_slots();
+            n_pf = n_vstage; // share bank tail-slot allocation (legacy ONEGRAPH-PF is off when exact-PF is on)
         }
         auto alloc_size = [&](const group & g, int32_t n_slots) {
             const size_t alignment = ggml_backend_buft_get_alignment(devices[g.id].buft);
@@ -1794,6 +1944,16 @@ struct llama_moe_cache::impl {
                 og_pf_refresh(true);
                 LLAMA_LOG_WARN("%s: [ONEGRAPH-PF] async layer-ahead expert prefetch on: k=%d budget=%d sets=%d (%d bank tail slots/group)\n",
                         __func__, og_pf_k, og_pf_budget, GGML_MOE_OG_PF_SETS, n_pf);
+            } else if (og_devs[id] && og_devs[id]->exact_pf_active() && n_vstage > 0 && og_pf_k == 0 && n_pf >= n_vstage) {
+                og_devs[id]->set_verify_serve(n_vstage,
+                    [this, id](const ggml_moe_og_rec & rec, std::vector<ggml_moe_og_copy> & copies,
+                               std::vector<std::pair<int32_t, int32_t>> & upd,
+                               int32_t * out_slots, int32_t & has_out_slots,
+                               llama_moe_og_verify_stats * vstats) {
+                        return og_serve_verify(id, rec, copies, upd, out_slots, has_out_slots, vstats);
+                    });
+                LLAMA_LOG_WARN("%s: [NANO-EXACT-PF-VERIFY] on: verify-aware MTP admission active (%d temporary staging slots/group, kill switch LLAMA_NANO_EXACT_PF_VERIFY=0)\n",
+                        __func__, n_vstage);
             } else if (!og_devs[id]) {
                 og_ram_stage_clear();
             }
@@ -2016,6 +2176,114 @@ struct llama_moe_cache::impl {
         return dev.og_fills.empty() ? 0 : 1;
     }
 
+    // fork (NANO-EXACT-PF Section 9): verify-aware MTP multi-row serve callback (2..6 rows on Nano).
+    // Preserves raw rec.ids[0..rec.n_ids-1] row structure, stages single-row speculative-only misses in
+    // [g.n_slots, g.n_slots + n_vstage) without mutating slot_map, and emits resolved out_slots[].
+    int og_serve_verify(int32_t dev_id, const ggml_moe_og_rec & rec, std::vector<ggml_moe_og_copy> & copies,
+                        std::vector<std::pair<int32_t, int32_t>> & upd,
+                        int32_t * out_slots, int32_t & has_out_slots,
+                        llama_moe_og_verify_stats * vstats) {
+        has_out_slots = 0;
+        const int32_t il = rec.layer;
+        if (is_suspended || il < 0 || il >= (int32_t) layers.size() || layers[il].ig < 0 || rec.n_used <= 0 ||
+                rec.n_ids <= 0 || rec.n_ids > GGML_MOE_OG_MAX_IDS || rec.n_ids % rec.n_used != 0) {
+            return 0;
+        }
+        const int32_t ci = canon[il];
+        layer & l = layers[il];
+        group & g = groups[l.ig];
+        if (g.n_slots == 0 || g.id != dev_id) {
+            return 0;
+        }
+        device & dev = devices[dev_id];
+        size_t n_hit = 0;
+        if (!g.lru.plan_verify(ci, rec.ids, rec.n_ids, rec.n_used, n_vstage, dev.og_fills, out_slots, n_hit, ci == il, &upd, vstats)) {
+            GGML_ABORT("the MoE cache is too small for the verify experts selected in layer %d", il);
+        }
+        if (g.lru.n_expert != og_n_expert) {
+            for (auto & u : upd) {
+                const int32_t u_il = g.lru.key_layer(u.first);
+                const int32_t u_e  = g.lru.key_expert(u.first);
+                u.first = u_il * og_n_expert + u_e;
+            }
+        }
+        size_t bytes = 0;
+        if (ram_tier != nullptr && !dev.og_fills.empty()) {
+            ram_tier->epoch();
+            std::vector<std::pair<const void *, size_t>> want;
+            want.reserve(l.experts.size() * dev.og_fills.size());
+            for (size_t ip = 0; ip < l.experts.size(); ++ip) {
+                const ggml_tensor * w = l.experts[ip];
+                const size_t expert_size = g.banks[ip]->nb[2];
+                for (const auto & f : dev.og_fills) {
+                    want.emplace_back((const uint8_t *) w->data + (size_t) f.expert * w->nb[2], expert_size);
+                }
+            }
+            ram_tier->ensure_many(want);
+            size_t stage_off = 0;
+            for (size_t ip = 0; ip < l.experts.size(); ++ip) {
+                const ggml_tensor * w    = l.experts[ip];
+                ggml_tensor       * bank = g.banks[ip];
+                const size_t expert_size = bank->nb[2];
+                for (const auto & f : dev.og_fills) {
+                    const uint8_t * host_p = (const uint8_t *) w->data + (size_t) f.expert * w->nb[2];
+                    const void * src = ram_tier->lookup_resident(host_p, expert_size);
+                    if (src == nullptr) {
+                        if (ram_tier->contains(host_p, expert_size)) {
+                            if (dev.og_ram_stage != nullptr && stage_off + expert_size <= dev.og_ram_stage_bytes) {
+                                uint8_t * dst_s = (uint8_t *) dev.og_ram_stage + stage_off;
+                                if (ram_tier->read(host_p, expert_size, dst_s)) {
+                                    src = dst_s;
+                                    stage_off += (expert_size + 63u) & ~(size_t) 63u;
+                                }
+                            }
+                        } else {
+                            src = host_p;
+                        }
+                    }
+                    copies.push_back({ (uint64_t) (uintptr_t) src,
+                                       (uint64_t) (uintptr_t) ((uint8_t *) bank->data + (size_t) f.slot * expert_size),
+                                       (uint64_t) expert_size });
+                    bytes += expert_size;
+                }
+            }
+        } else {
+            for (size_t ip = 0; ip < l.experts.size(); ++ip) {
+                const ggml_tensor * w    = l.experts[ip];
+                ggml_tensor       * bank = g.banks[ip];
+                const size_t expert_size = bank->nb[2];
+                for (size_t i = 0; i < dev.og_fills.size();) {
+                    size_t n = 1;
+                    while (w->nb[2] == expert_size && i + n < dev.og_fills.size() &&
+                            dev.og_fills[i + n].expert == dev.og_fills[i].expert + (int32_t) n &&
+                            dev.og_fills[i + n].slot == dev.og_fills[i].slot + (int32_t) n) {
+                        n++;
+                    }
+                    copies.push_back({ (uint64_t) (uintptr_t) ((const uint8_t *) w->data + dev.og_fills[i].expert * w->nb[2]),
+                                       (uint64_t) (uintptr_t) ((uint8_t *) bank->data + dev.og_fills[i].slot * expert_size),
+                                       (uint64_t) (n * expert_size) });
+                    bytes += n * expert_size;
+                    i += n;
+                }
+            }
+        }
+        if (vstats != nullptr) {
+            vstats->copied_bytes += (uint64_t) bytes;
+        }
+        {
+            std::lock_guard<std::mutex> slk(stats_mu);
+            stats_small.hits   += n_hit;
+            stats_small.misses += dev.og_fills.size();
+            stats_small.bytes  += bytes;
+        }
+        ggml_h2d_budget_demand(bytes);
+        if (!dev.og_fills.empty()) {
+            has_out_slots = 1;
+            return 1;
+        }
+        return 0;
+    }
+
     // fork (ONEGRAPH): the slot maps of the canonical layers owned by dev_id (looped visits read their canonical row)
     void og_snapshot(int32_t dev_id, int32_t * table) const {
         for (const group & g : groups) {
@@ -2134,6 +2402,26 @@ struct llama_moe_cache::impl {
         const group & g = groups[layers[il].ig];
         llama_moe_og * dev_og = og_for_dev(g.id);
         return dev_og->exact_wait_down(ctx, up_slots, canon[il], il, g.n_slots, (int32_t) n_used);
+    }
+
+    bool og_exact_verify_active(int32_t il) const {
+        if (!og_exact_active(il) || n_vstage <= 0 || og_pf_k != 0 || n_pf < n_vstage) {
+            return false;
+        }
+        const group & g = groups[layers[il].ig];
+        llama_moe_og * dev_og = og_for_dev(g.id);
+        return dev_og != nullptr && dev_og->exact_verify_active();
+    }
+
+    ggml_tensor * og_exact_verify(ggml_context * ctx, ggml_tensor * ids, int32_t il, int64_t n_tokens, int64_t n_used) const {
+        if (!og_exact_verify_active(il) || n_tokens < 2 || n_tokens > 8 || n_used < 1 ||
+                n_tokens * n_used > GGML_MOE_OG_MAX_IDS || n_tokens * n_expert_used > GGML_MOE_OG_MAX_IDS ||
+                ids == nullptr || ggml_nelements(ids) != n_tokens * n_used) {
+            return nullptr;
+        }
+        const group & g = groups[layers[il].ig];
+        llama_moe_og * dev_og = og_for_dev(g.id);
+        return dev_og->exact_verify(ctx, ids, canon[il], il, g.n_slots, (int32_t) n_used);
     }
 
     // fork (ONEGRAPH): the regular paths change the maps or the banks only with the worker(s) idle and their uploads done
@@ -5111,6 +5399,14 @@ ggml_tensor * llama_moe_cache::og_exact_wait_up(ggml_context * ctx, ggml_tensor 
 
 ggml_tensor * llama_moe_cache::og_exact_wait_down(ggml_context * ctx, ggml_tensor * up_slots, int32_t il, int64_t n_tokens, int64_t n_expert_used) const {
     return pimpl->og_exact_wait_down(ctx, up_slots, il, n_tokens, n_expert_used);
+}
+
+bool llama_moe_cache::og_exact_verify_active(int32_t il) const {
+    return pimpl->og_exact_verify_active(il);
+}
+
+ggml_tensor * llama_moe_cache::og_exact_verify(ggml_context * ctx, ggml_tensor * ids, int32_t il, int64_t n_tokens, int64_t n_expert_used) const {
+    return pimpl->og_exact_verify(ctx, ids, il, n_tokens, n_expert_used);
 }
 
 void llama_moe_cache::og_prepare() {

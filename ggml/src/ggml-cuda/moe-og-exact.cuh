@@ -15,6 +15,7 @@ void ggml_cuda_moe_og_exact_begin(ggml_backend_cuda_context & ctx, ggml_tensor *
 void ggml_cuda_moe_og_exact_wait(ggml_backend_cuda_context & ctx, ggml_tensor * dst);
 void ggml_cuda_moe_og_exact_wait_up(ggml_backend_cuda_context & ctx, ggml_tensor * dst);
 void ggml_cuda_moe_og_exact_wait_down(ggml_backend_cuda_context & ctx, ggml_tensor * dst);
+void ggml_cuda_moe_og_exact_verify(ggml_backend_cuda_context & ctx, ggml_tensor * dst);
 
 // Pre-create per-device high-priority copy stream and fork/done events BEFORE cudaStreamBeginCapture.
 void ggml_cuda_moe_og_exact_reserve(int device);

@@ -40,6 +40,10 @@ extern "C" {
 #define GGML_MOE_OG_MODE_EXACT_WAIT      3 // exact router-first miss copy: join whole-expert ev_done & emit slots
 #define GGML_MOE_OG_MODE_EXACT_WAIT_UP   4 // projection-pipelined (7.3): join ev_up_done before up/gate MUL_MAT_ID
 #define GGML_MOE_OG_MODE_EXACT_WAIT_DOWN 5 // projection-pipelined (7.3): join ev_done before down MUL_MAT_ID
+#define GGML_MOE_OG_MODE_EXACT_VERIFY    6 // verify-aware MTP multi-row lookup + temporary staging (Section 9)
+
+// ggml_moe_og_rec.flags bits
+#define GGML_MOE_OG_REC_VERIFY 1 // verify-aware admission: host may return temporary staging slots in out_slots[]
 
 // Counters for exact router-first overlapped miss copy (LLAMA_NANO_EXACT_PF=1), stored in pinned mapped host memory.
 // All fields are written by a single serialized GPU thread per layer visit (strictly ordered by ev_fork / ev_up_done / ev_done).
@@ -135,12 +139,17 @@ struct ggml_moe_og_rec {
     int32_t  row;       // slot map row (canonical layer index)
     int32_t  n_slots;   // cached slots for this layer group
     int32_t  ids[GGML_MOE_OG_MAX_IDS];
+    int32_t  flags;     // GGML_MOE_OG_REC_* request flags (0 for legacy/N=1)
+    int32_t  pad_req;
     // response (host), valid once done == seq
     uint64_t done;
     int32_t  n_copy;
     int32_t  n_upd;
     struct ggml_moe_og_copy copy[GGML_MOE_OG_MAX_COPY];
     int32_t  upd[GGML_MOE_OG_MAX_UPD][2]; // {map index row*n_expert + expert, new slot}
+    int32_t  has_out_slots;               // 1 = GPU reads resolved slots directly from out_slots[] (allows vstage >= n_slots)
+    int32_t  pad_resp;
+    int32_t  out_slots[GGML_MOE_OG_MAX_IDS];
 };
 
 struct ggml_moe_og_ring {
@@ -148,7 +157,8 @@ struct ggml_moe_og_ring {
     uint64_t last;      // last sequence number the GPU published
     uint64_t pf_ring_ptr;     // optional ggml_moe_og_pf_ring * for async layer-ahead prefetch (0 = off)
     uint64_t exact_stats_ptr; // optional device alias of ggml_moe_og_exact_stats (0 = off)
-    uint64_t pad[4];
+    uint64_t vstage_slots;    // temporary verify staging slots above n_slots (0 = off)
+    uint64_t pad[3];
     struct ggml_moe_og_rec rec[GGML_MOE_OG_RING];
 };
 
@@ -234,6 +244,7 @@ static inline uint64_t ggml_moe_og_poll(const volatile struct ggml_moe_og_ring *
         out->need    = rec->need;
         out->row     = rec->row;
         out->n_slots = rec->n_slots;
+        out->flags   = rec->flags;
         const int n = out->n_ids < 0 ? 0 : out->n_ids > GGML_MOE_OG_MAX_IDS ? GGML_MOE_OG_MAX_IDS : out->n_ids;
         for (int i = 0; i < n; ++i) {
             out->ids[i] = rec->ids[i];

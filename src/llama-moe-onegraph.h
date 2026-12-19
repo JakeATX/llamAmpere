@@ -11,6 +11,7 @@
 #include "ggml.h"
 #include "ggml-backend.h"
 #include "ggml-moe-onegraph.h"
+#include "llama-moe-og-exact.h"
 
 #include <atomic>
 #include <condition_variable>
@@ -32,10 +33,16 @@ bool llama_moe_og_nano_auto_on();
 struct llama_moe_og {
     // serve(rec, copies, upd): runs on the worker under mu. It plans the lookup and appends the copies of the missing
     // experts plus incremental (table_index, new_slot) updates. Returns 1 if it changed the slot maps, else 0.
-    using serve_fn    = std::function<int(const ggml_moe_og_rec & rec, std::vector<ggml_moe_og_copy> & copies,
-                                          std::vector<std::pair<int32_t, int32_t>> & upd)>;
+    using serve_fn        = std::function<int(const ggml_moe_og_rec & rec, std::vector<ggml_moe_og_copy> & copies,
+                                              std::vector<std::pair<int32_t, int32_t>> & upd)>;
+    // verify_serve_fn (Section 9): verify-aware MTP multi-row planner under mu; may populate out_slots[] with
+    // temporary staging slots [n_slots, n_slots + vstage_slots) without mutating slot maps.
+    using verify_serve_fn = std::function<int(const ggml_moe_og_rec & rec, std::vector<ggml_moe_og_copy> & copies,
+                                              std::vector<std::pair<int32_t, int32_t>> & upd,
+                                              int32_t * out_slots, int32_t & has_out_slots,
+                                              llama_moe_og_verify_stats * vstats)>;
     // snapshot(table): the current slot maps, [n_rows][n_expert], under mu
-    using snapshot_fn = std::function<void(int32_t * table)>;
+    using snapshot_fn     = std::function<void(int32_t * table)>;
 
     // LLAMA_MOE_ONEGRAPH=1; =2 is a diagnostic: the host experts are page-locked as for 1, but the lookups stay on
     // the regular path (separates the gain of the page-locked uploads from the GPU-side lookups). default_on applies
@@ -58,6 +65,10 @@ struct llama_moe_og {
     bool prefetch_active() const { return pf_ring != nullptr && pf_k_val > 0; }
     int32_t prefetch_k() const { return pf_k_val; }
     bool exact_pf_active() const { return exact_pf_on && ring_dev != nullptr && mode_val == 1; }
+    bool exact_verify_active() const { return exact_pf_active() && vstage_slots > 0 && (bool) verify_serve; }
+
+    // Configure verify-aware MTP multi-row admission callback and staging slot budget (Section 9).
+    void set_verify_serve(int32_t n_vstage, verify_serve_fn fn);
 
     // the lookup node of layer visit `layer` (map row `row`) for ids [n_ids]
     ggml_tensor * slots(ggml_context * ctx, ggml_tensor * ids, int32_t row, int32_t layer, int32_t n_slots, int32_t n_used) const;
@@ -68,6 +79,7 @@ struct llama_moe_og {
     ggml_tensor * exact_wait(ggml_context * ctx, ggml_tensor * begin_slots, int32_t row, int32_t layer, int32_t n_slots, int32_t n_used, ggml_tensor * ids_keep = nullptr) const;
     ggml_tensor * exact_wait_up(ggml_context * ctx, ggml_tensor * begin_slots, int32_t row, int32_t layer, int32_t n_slots, int32_t n_used, ggml_tensor * ids_keep = nullptr) const;
     ggml_tensor * exact_wait_down(ggml_context * ctx, ggml_tensor * up_slots, int32_t row, int32_t layer, int32_t n_slots, int32_t n_used) const;
+    ggml_tensor * exact_verify(ggml_context * ctx, ggml_tensor * ids, int32_t row, int32_t layer, int32_t n_slots, int32_t n_used) const;
 
     // pause/resume the async prefetch copy-stream worker around bank suspend/resize/resume
     void pf_pause();
@@ -116,11 +128,14 @@ private:
     ggml_moe_og_pf_ring     * pf_ring     = nullptr;
     ggml_moe_og_exact_stats * exact_stats = nullptr;
     bool exact_pf_on = false;
+    int32_t vstage_slots = 0;
     int32_t n_expert = 0, n_rows = 0, mode_val = 0;
     int32_t pf_k_val = 0, pf_budget_val = 0;
     int32_t timeout_ms = 10000;
-    serve_fn    serve;
-    snapshot_fn snapshot;
+    serve_fn        serve;
+    verify_serve_fn verify_serve;
+    snapshot_fn     snapshot;
+    llama_moe_og_verify_stats verify_stats;
     struct fail_diag {
         uint64_t seq = 0;
         int32_t  layer = -1;

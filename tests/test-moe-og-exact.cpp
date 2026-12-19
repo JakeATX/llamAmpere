@@ -12,6 +12,11 @@
 //   6. Projection-level pipelining (Section 7.3, 100 rounds): separate up_bank & down_bank, WAIT_UP ->
 //      up consumer + concurrent matmul -> WAIT_DOWN -> down consumer; verifies bit-exact up & down rows,
 //      0 duplicate/skipped bytes (copied_bytes == misses * (EB_UP + EB_DN)), up_ready+up_waited == miss_layers.
+//   7. Verify-aware MTP multi-row admission (Section 9, 3-row x top-10 = 30 IDs, CUDA graph replay):
+//      verifies guaranteed row-0 & multi-row reused misses enter permanent map, single-row speculative-only
+//      misses copy into temporary staging slots [n_slots, n_slots + n_vstage) with ZERO permanent eviction
+//      or map mutation, passive speculative hits do not reorder LRU, clock advances by 1 (not 3), and all
+//      30 rows read bit-exact weights from the unified bank.
 // Exits 0 with SKIP if no GPU is available.
 
 #include "ggml.h"
@@ -89,6 +94,12 @@ static ggml_tensor * make_exact_wait_down(
         ggml_context * ctx, ggml_tensor * up_slots, ggml_tensor * map, ggml_tensor * ctrl,
         void * ring_dev, int32_t row, int32_t layer, int32_t n_slots, int32_t n_used, int32_t timeout_ms) {
     return make_exact_node(ctx, up_slots, map, ctrl, ring_dev, row, layer, n_slots, n_used, timeout_ms, GGML_MOE_OG_MODE_EXACT_WAIT_DOWN);
+}
+
+static ggml_tensor * make_exact_verify(
+        ggml_context * ctx, ggml_tensor * ids, ggml_tensor * map, ggml_tensor * ctrl,
+        void * ring_dev, int32_t row, int32_t layer, int32_t n_slots, int32_t n_used, int32_t timeout_ms) {
+    return make_exact_node(ctx, ids, map, ctrl, ring_dev, row, layer, n_slots, n_used, timeout_ms, GGML_MOE_OG_MODE_EXACT_VERIFY);
 }
 
 // Deterministic simple pooled LRU matching ONEGRAPH host worker behavior (distinct keys in upd[]).
@@ -257,6 +268,138 @@ struct simple_lru {
         }
         out->n_copy = nc;
         out->n_upd  = nu;
+    }
+
+    // Verify-aware multi-row MTP admission planner matching moe_cache_lru::plan_verify() (Section 9).
+    struct verify_counts {
+        uint64_t lookups        = 0;
+        uint64_t clock          = 0;
+        uint64_t hits_touch     = 0;
+        uint64_t hits_passive   = 0;
+        uint64_t admit_row0     = 0;
+        uint64_t admit_reuse    = 0;
+        uint64_t staged_spec    = 0;
+        uint64_t stage_overflow = 0;
+    };
+
+    void serve_verify(const ggml_moe_og_rec & rec,
+                      ggml_moe_og_rec * out,
+                      int32_t n_vstage,
+                      const uint8_t * host_dev_base,
+                      uint8_t * bank_dev_base,
+                      size_t expert_bytes,
+                      verify_counts & vc) {
+        struct ent { int32_t e; int32_t first_row; int32_t row_count; uint64_t mask; };
+        std::vector<ent> entries;
+        std::vector<uint8_t> seen(n_expert, 0);
+        for (int i = 0; i < rec.n_ids; ++i) {
+            const int e = rec.ids[i];
+            if (e < 0 || e >= n_expert) { continue; }
+            const int r = i / rec.n_used;
+            const uint64_t bit = r < 64 ? (1ULL << r) : 0ULL;
+            int idx = -1;
+            for (int j = 0; j < (int) entries.size(); ++j) {
+                if (entries[j].e == e) { idx = j; break; }
+            }
+            if (idx < 0) {
+                seen[e] = 1;
+                entries.push_back({ e, r, 1, bit });
+            } else {
+                if (r < entries[idx].first_row) { entries[idx].first_row = r; }
+                if (bit && (entries[idx].mask & bit) == 0ULL) {
+                    entries[idx].mask |= bit;
+                    entries[idx].row_count++;
+                }
+            }
+        }
+        std::vector<int32_t> perm_misses, spec_misses;
+        for (const auto & x : entries) {
+            const int key = rec.row * n_expert + x.e;
+            const int s = map[key];
+            if (s < n_slots) {
+                if (x.first_row == 0 || x.row_count >= 2) {
+                    touch(s);
+                    vc.hits_touch++;
+                } else {
+                    vc.hits_passive++;
+                }
+            } else if (x.first_row == 0) {
+                perm_misses.push_back(x.e);
+                vc.admit_row0++;
+            } else if (x.row_count >= 2) {
+                perm_misses.push_back(x.e);
+                vc.admit_reuse++;
+            } else {
+                spec_misses.push_back(x.e);
+            }
+        }
+        if ((int32_t) spec_misses.size() > n_vstage) {
+            for (size_t i = (size_t) n_vstage; i < spec_misses.size(); ++i) {
+                perm_misses.push_back(spec_misses[i]);
+                vc.stage_overflow++;
+            }
+            spec_misses.resize((size_t) n_vstage);
+        }
+        std::unordered_map<int32_t, int32_t> upds;
+        int nc = 0;
+        for (int e : perm_misses) {
+            int victim = -1;
+            for (int cand : order) {
+                const int k = key_of[cand];
+                if (k < 0 || (k / n_expert) != rec.row || !seen[k % n_expert]) {
+                    victim = cand;
+                    break;
+                }
+            }
+            GGML_ASSERT(victim >= 0);
+            if (key_of[victim] >= 0) {
+                const int old_k = key_of[victim];
+                map[old_k]  = n_slots;
+                upds[old_k] = n_slots;
+            }
+            const int key = rec.row * n_expert + e;
+            key_of[victim] = key;
+            map[key]       = victim;
+            upds[key]      = victim;
+            touch(victim);
+            out->copy[nc].src   = (uint64_t) (uintptr_t) (host_dev_base + (size_t) (rec.row * n_expert + e) * expert_bytes);
+            out->copy[nc].dst   = (uint64_t) (uintptr_t) (bank_dev_base + (size_t) victim * expert_bytes);
+            out->copy[nc].bytes = (uint64_t) expert_bytes;
+            nc++;
+        }
+        std::unordered_map<int32_t, int32_t> staged_slot;
+        int32_t n_staged = 0;
+        for (int e : spec_misses) {
+            const int32_t vs = n_slots + n_staged++;
+            staged_slot[e] = vs;
+            vc.staged_spec++;
+            out->copy[nc].src   = (uint64_t) (uintptr_t) (host_dev_base + (size_t) (rec.row * n_expert + e) * expert_bytes);
+            out->copy[nc].dst   = (uint64_t) (uintptr_t) (bank_dev_base + (size_t) vs * expert_bytes);
+            out->copy[nc].bytes = (uint64_t) expert_bytes;
+            nc++;
+        }
+        int nu = 0;
+        for (const auto & kv : upds) {
+            out->upd[nu][0] = kv.first;
+            out->upd[nu][1] = kv.second;
+            nu++;
+        }
+        out->has_out_slots = nc > 0 ? 1 : 0;
+        if (out->has_out_slots) {
+            for (int i = 0; i < rec.n_ids; ++i) {
+                const int e = rec.ids[i];
+                if (e < 0 || e >= n_expert) {
+                    out->out_slots[i] = -1;
+                } else {
+                    const auto it = staged_slot.find(e);
+                    out->out_slots[i] = (it != staged_slot.end()) ? it->second : map[rec.row * n_expert + e];
+                }
+            }
+        }
+        out->n_copy = nc;
+        out->n_upd  = nu;
+        vc.lookups++;
+        vc.clock += 1;
     }
 };
 
@@ -946,6 +1089,189 @@ int main() {
         ggml_backend_buffer_free(buf_h_up); ggml_backend_buffer_free(buf_h_dn);
         printf("ok 6: %d projection-pipelined rounds bit-exact (0 duplicate/skipped bytes, up_ready=%llu/%llu)\n",
                ROUNDS, (unsigned long long) stats_host->up_ready_before_wait, (unsigned long long) stats_host->layers_with_miss);
+    }
+
+    // -------------------------------------------------------------------------
+    // 7. Verify-aware MTP multi-row admission (Section 9): 3-row x top-10 = 30 IDs
+    // -------------------------------------------------------------------------
+    {
+        printf("7: verify-aware MTP multi-row admission (3 rows x top-10, temporary staging, 0 spec eviction)\n");
+        const int V_ROWS    = 3;
+        const int V_NIDS    = V_ROWS * N_USED; // 30 IDs (<= 64)
+        const int V_SLOTS   = 32;              // permanent cache slots
+        const int V_STAGE   = 24;              // temporary staging slots [32..55]
+        const int DIM       = 1024;            // 4 KiB/expert (16B aligned)
+        const size_t EB     = DIM * sizeof(float);
+
+        ggml_backend_buffer_t buf_host = ggml_backend_buft_alloc_buffer(host_buft, EB * N_EXPERT);
+        CHECK(buf_host);
+        float * hxf = (float *) ggml_backend_buffer_get_base(buf_host);
+        uint8_t * hx_dev = (uint8_t *) to_dev(hxf, EB * N_EXPERT);
+        for (int e = 0; e < N_EXPERT; ++e) {
+            const float base = (float) (e + 1) * 0.125f;
+            for (int d = 0; d < DIM; ++d) {
+                hxf[(size_t) e * DIM + d] = base + (float) (d & 31) * 0.003f;
+            }
+        }
+
+        ggml_init_params bp = { 8 * ggml_tensor_overhead(), nullptr, true };
+        ggml_context * ctx_b = ggml_init(bp);
+        // Unified bank with permanent slots [0..V_SLOTS) + temporary staging slots [V_SLOTS..V_SLOTS+V_STAGE)
+        ggml_tensor * v_bank = ggml_new_tensor_2d(ctx_b, GGML_TYPE_F32, DIM, V_SLOTS + V_STAGE);
+        ggml_tensor * v_ids  = ggml_new_tensor_1d(ctx_b, GGML_TYPE_I32, V_NIDS);
+        ggml_backend_buffer_t buf_b = ggml_backend_alloc_ctx_tensors_from_buft(ctx_b, buft);
+        CHECK(buf_b);
+        ggml_backend_buffer_clear(buf_b, 0);
+
+        simple_lru lru;
+        lru.init(N_ROWS, N_EXPERT, V_SLOTS);
+        // Pre-populate permanent slots 0..V_SLOTS-1 with experts 0..V_SLOTS-1 on row 0
+        for (int s = 0; s < V_SLOTS; ++s) {
+            lru.key_of[s] = s;
+            lru.map[s]    = s;
+            ggml_backend_tensor_set(v_bank, hxf + (size_t) s * DIM, (size_t) s * EB, EB);
+        }
+        ggml_backend_tensor_set(map_ex, lru.map.data(), 0, ggml_nbytes(map_ex));
+        ring_ex->error        = 0;
+        ring_ex->vstage_slots = (uint64_t) V_STAGE;
+
+        simple_lru::verify_counts vc;
+        std::atomic<bool> stop{false};
+        std::atomic<uint64_t> served{ring_ex->last};
+        std::atomic<bool> bad_flags{false};
+        std::thread worker([&] {
+            uint64_t next = ring_ex->last + 1;
+            ggml_moe_og_rec rec;
+            while (!stop.load()) {
+                const uint64_t s = ggml_moe_og_poll(ring_ex, next, &rec);
+                if (s == 0) { std::this_thread::yield(); continue; }
+                if ((rec.flags & GGML_MOE_OG_REC_VERIFY) == 0) {
+                    bad_flags.store(true);
+                }
+                ggml_moe_og_rec * out = &ring_ex->rec[s % GGML_MOE_OG_RING];
+                lru.serve_verify(rec, out, V_STAGE, hx_dev, (uint8_t *) v_bank->data, EB, vc);
+                if (rec.need) { ggml_moe_og_answer(out, s); }
+                served.store(s, std::memory_order_release);
+                next = s + 1;
+            }
+        });
+
+        ggml_init_params gp = { 32 * ggml_tensor_overhead() + ggml_graph_overhead(), nullptr, true };
+        ggml_context * gctx = ggml_init(gp);
+        ggml_tensor * v_slots = make_exact_verify(gctx, v_ids, map_ex, ctrl_ex, ring_ex_d, 0, 0, V_SLOTS, N_USED, 5000);
+        ggml_tensor * v_rows  = ggml_get_rows(gctx, v_bank, v_slots);
+        ggml_set_output(v_slots);
+        ggml_set_output(v_rows);
+        ggml_cgraph * gf = ggml_new_graph(gctx);
+        ggml_build_forward_expand(gf, v_slots);
+        ggml_build_forward_expand(gf, v_rows);
+        ggml_gallocr_t ga = ggml_gallocr_new(buft);
+        CHECK(ggml_gallocr_alloc_graph(ga, gf));
+
+        std::vector<int32_t> dm_before((size_t) N_EXPERT * N_ROWS), dm_after((size_t) N_EXPERT * N_ROWS);
+        std::vector<float> got_rows((size_t) V_NIDS * DIM);
+        int32_t h_vids[V_NIDS], got_s[V_NIDS];
+
+        // 7a: Row 0 all hits (0..9); Row 1 has 5 passive hits (10..14) + 5 spec-only misses (100..104);
+        //     Row 2 has 5 passive hits (15..19) + 5 spec-only misses (200..204).
+        //     Must produce ZERO permanent evictions and ZERO device map mutations!
+        ggml_backend_tensor_get(map_ex, dm_before.data(), 0, ggml_nbytes(map_ex));
+        for (int k = 0; k < N_USED; ++k) { h_vids[k] = k; }
+        for (int k = 0; k < 5; ++k) {
+            h_vids[10 + k] = 10 + k;
+            h_vids[15 + k] = 100 + k;
+            h_vids[20 + k] = 15 + k;
+            h_vids[25 + k] = 200 + k;
+        }
+        ggml_backend_tensor_set(v_ids, h_vids, 0, sizeof(h_vids));
+        CHECK(ggml_backend_graph_compute(main_b, gf) == GGML_STATUS_SUCCESS);
+        ggml_backend_tensor_get(v_slots, got_s, 0, sizeof(got_s));
+        ggml_backend_tensor_get(v_rows, got_rows.data(), 0, got_rows.size() * sizeof(float));
+        ggml_backend_tensor_get(map_ex, dm_after.data(), 0, ggml_nbytes(map_ex));
+        CHECK(memcmp(dm_before.data(), dm_after.data(), ggml_nbytes(map_ex)) == 0);
+        for (int i = 0; i < V_NIDS; ++i) {
+            const int e = h_vids[i];
+            if (e >= 100) {
+                CHECK(got_s[i] >= V_SLOTS && got_s[i] < V_SLOTS + V_STAGE);
+            } else {
+                CHECK(got_s[i] >= 0 && got_s[i] < V_SLOTS);
+            }
+            CHECK(memcmp(got_rows.data() + (size_t) i * DIM, hxf + (size_t) e * DIM, EB) == 0);
+        }
+        // Passive hits 10..19 must NOT have been touched in LRU order (slot 10 stays at front after 0..9 moved to back)
+        while (served.load(std::memory_order_acquire) < ring_ex->last) { std::this_thread::yield(); }
+        CHECK(lru.order.front() == 10);
+        CHECK(vc.staged_spec == 10 && vc.admit_row0 == 0 && vc.admit_reuse == 0 && vc.hits_passive == 10 && vc.clock == 1);
+
+        // 7b: 40 mixed rounds: guaranteed row-0 misses + multi-row reused spec misses + single-row spec misses
+        for (int round = 0; round < 40; ++round) {
+            const int r0_miss  = 300 + round * 2;     // guaranteed row-0 miss -> permanent admission
+            const int reuse_m  = 300 + round * 2 + 1; // reused in row 1 & row 2 -> permanent admission
+            const int spec1_m  = 400 + (round % 40);  // row-1-only spec miss -> staged
+            const int spec2_m  = 450 + (round % 40);  // row-2-only spec miss -> staged
+            // Row 0: 8 hits (0..7) + 2 misses (r0_miss, and 8)
+            for (int k = 0; k < 9; ++k) { h_vids[k] = k; }
+            h_vids[9] = r0_miss;
+            // Row 1: 8 hits + reuse_m + spec1_m
+            for (int k = 0; k < 8; ++k) { h_vids[10 + k] = k; }
+            h_vids[18] = reuse_m;
+            h_vids[19] = spec1_m;
+            // Row 2: 8 hits + reuse_m + spec2_m
+            for (int k = 0; k < 8; ++k) { h_vids[20 + k] = k; }
+            h_vids[28] = reuse_m;
+            h_vids[29] = spec2_m;
+
+            ggml_backend_tensor_set(v_ids, h_vids, 0, sizeof(h_vids));
+            CHECK(ggml_backend_graph_compute(main_b, gf) == GGML_STATUS_SUCCESS);
+            ggml_backend_tensor_get(v_slots, got_s, 0, sizeof(got_s));
+            ggml_backend_tensor_get(v_rows, got_rows.data(), 0, got_rows.size() * sizeof(float));
+
+            // Row-0 miss & multi-row reused miss must receive permanent slots < V_SLOTS (and reused gets SAME slot)
+            CHECK(got_s[9] >= 0 && got_s[9] < V_SLOTS);
+            CHECK(got_s[18] >= 0 && got_s[18] < V_SLOTS && got_s[18] == got_s[28]);
+            // Single-row spec-only misses must receive distinct temporary staging slots >= V_SLOTS
+            CHECK(got_s[19] >= V_SLOTS && got_s[19] < V_SLOTS + V_STAGE);
+            CHECK(got_s[29] >= V_SLOTS && got_s[29] < V_SLOTS + V_STAGE && got_s[19] != got_s[29]);
+            for (int i = 0; i < V_NIDS; ++i) {
+                const int e = h_vids[i];
+                if (memcmp(got_rows.data() + (size_t) i * DIM, hxf + (size_t) e * DIM, EB) != 0) {
+                    fprintf(stderr, "FAIL test 7b round %d pos %d expert %d slot %d: wrong bytes!\n",
+                            round, i, e, got_s[i]);
+                    stop = true; worker.join();
+                    return 1;
+                }
+            }
+        }
+
+        // 7c: All-hit verify round (rec.need == 0 fast path)
+        for (int i = 0; i < V_NIDS; ++i) { h_vids[i] = i % 8; }
+        ggml_backend_tensor_set(v_ids, h_vids, 0, sizeof(h_vids));
+        CHECK(ggml_backend_graph_compute(main_b, gf) == GGML_STATUS_SUCCESS);
+        ggml_backend_tensor_get(v_rows, got_rows.data(), 0, got_rows.size() * sizeof(float));
+        for (int i = 0; i < V_NIDS; ++i) {
+            CHECK(memcmp(got_rows.data() + (size_t) i * DIM, hxf + (size_t) (i % 8) * DIM, EB) == 0);
+        }
+
+        ggml_backend_synchronize(main_b);
+        while (served.load() < ring_ex->last) { std::this_thread::yield(); }
+        stop = true; worker.join();
+
+        ggml_backend_tensor_get(map_ex, dm_after.data(), 0, ggml_nbytes(map_ex));
+        CHECK(!bad_flags.load());
+        CHECK(ring_ex->error == 0);
+        CHECK(memcmp(dm_after.data(), lru.map.data(), ggml_nbytes(map_ex)) == 0);
+        // Single-row spec-only experts 100..104, 200..204, 400..489 must NEVER have entered permanent map!
+        for (int e = 400; e < 490; ++e) {
+            CHECK(dm_after[e] == V_SLOTS);
+        }
+        CHECK(vc.lookups == 42 && vc.clock == 42);
+        CHECK(vc.admit_row0 == 40 && vc.admit_reuse == 40 && vc.staged_spec == 90 && vc.stage_overflow == 0);
+        ring_ex->vstage_slots = 0;
+
+        ggml_gallocr_free(ga); ggml_free(gctx);
+        ggml_backend_buffer_free(buf_b); ggml_free(ctx_b); ggml_backend_buffer_free(buf_host);
+        printf("ok 7: 42 verify rounds bit-exact (admit_row0=%llu admit_reuse=%llu staged_spec=%llu overflow=0, 0 spec evictions, clock=42)\n",
+               (unsigned long long) vc.admit_row0, (unsigned long long) vc.admit_reuse, (unsigned long long) vc.staged_spec);
     }
 
     ggml_backend_buffer_free(buf_w);

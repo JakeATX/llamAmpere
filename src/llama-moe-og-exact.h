@@ -31,6 +31,14 @@ bool llama_moe_og_exact_enabled();
 // kill switch LLAMA_NANO_EXACT_PF_PROJ=0 for A/B comparison against whole-expert join.
 bool llama_moe_og_exact_proj_enabled();
 
+// Verify-aware admission for MTP verify batches (Review Section 9): default ON when LLAMA_NANO_EXACT_PF=1,
+// kill switch LLAMA_NANO_EXACT_PF_VERIFY=0. Flag-off unless LLAMA_NANO_EXACT_PF=1.
+bool llama_moe_og_exact_verify_enabled();
+
+// Temporary verify staging slot count per layer group: LLAMA_NANO_EXACT_PF_VSTAGE (default 30, clamped [0, 64]).
+// 30 slots = 95.63 MiB on Nano, covering worst-case 4-row MTP verify (30 speculative routes) with 0 permanent eviction.
+int32_t llama_moe_og_exact_vstage_slots();
+
 // Optional copy CTA count override: LLAMA_NANO_EXACT_PF_BLOCKS (default 16, clamped to [1, 64]).
 int32_t llama_moe_og_exact_blocks();
 
@@ -111,6 +119,67 @@ ggml_tensor * llama_moe_og_exact_build_wait_down(
         int32_t        n_used,
         int32_t        timeout_ms);
 
+// Build EXACT_VERIFY node (op_mode == 6, Section 9): verify-aware MTP multi-row lookup (2..6 rows on Nano).
+// Publishes all raw route IDs with GGML_MOE_OG_REC_VERIFY so the host planner admits guaranteed row-0 and
+// multi-row reused misses permanently while routing single-row speculative-only misses to temporary staging slots
+// [n_slots, n_slots + n_vstage) without evicting permanent experts or distorting ClassLRU stats.
+ggml_tensor * llama_moe_og_exact_build_verify(
+        ggml_context * ctx,
+        ggml_tensor  * ids,
+        ggml_tensor  * map,
+        ggml_tensor  * ctrl,
+        void         * ring_dev,
+        int32_t        row,
+        int32_t        layer,
+        int32_t        n_slots,
+        int32_t        n_used,
+        int32_t        timeout_ms);
+
+// Per-expert verify admission classification (Section 9.4).
+enum llama_moe_og_verify_action : uint8_t {
+    LLAMA_MOE_OG_VA_HIT_TOUCH   = 0, // resident hit on row 0 or >=2 rows: protect + touch CRF/LRU
+    LLAMA_MOE_OG_VA_HIT_PASSIVE = 1, // resident hit on 1 speculative row only: protect, no CRF/LRU touch
+    LLAMA_MOE_OG_VA_ADMIT_ROW0  = 2, // non-resident on guaranteed row 0: permanent ClassLRU admission
+    LLAMA_MOE_OG_VA_ADMIT_REUSE = 3, // non-resident reused across >=2 speculative rows: permanent admission
+    LLAMA_MOE_OG_VA_STAGE_SPEC  = 4, // non-resident on 1 speculative row only: temporary staging slot
+};
+
+struct llama_moe_og_verify_entry {
+    int32_t                    expert;
+    int32_t                    first_row;
+    int32_t                    row_count;
+    uint64_t                   row_mask;
+    llama_moe_og_verify_action action;
+};
+
+// Pure classifier for MTP verify batches (n_ids = n_tokens * n_used): preserves exact row_mask,
+// row_count, first_row, and residency without mutating cache state. Returns unique active expert count.
+int32_t llama_moe_og_verify_classify(
+        const int32_t             * ids,
+        int32_t                     n_ids,
+        int32_t                     n_used,
+        int32_t                     n_expert,
+        const int32_t             * slot_map_row,
+        int32_t                     n_slots,
+        llama_moe_og_verify_entry * out_entries,
+        int32_t                     max_entries);
+
+// Host counters for verify-aware admission (printed at exit under [NANO-EXACT-PF-VERIFY]).
+struct llama_moe_og_verify_stats {
+    uint64_t lookups        = 0;
+    uint64_t total_rows     = 0;
+    uint64_t hits_touch     = 0;
+    uint64_t hits_passive   = 0;
+    uint64_t admit_row0     = 0;
+    uint64_t admit_reuse    = 0;
+    uint64_t staged_spec    = 0;
+    uint64_t stage_overflow = 0;
+    uint64_t copied_bytes   = 0;
+};
+
 // Print exit summary of exact-PF counters (layers, cache hits, misses, exact_hits, still_missing,
 // copied_experts, copied_bytes, overlap ratio, average window / plan / copy durations, errors).
 void llama_moe_og_exact_log_summary(const ggml_moe_og_exact_stats * stats);
+
+// Print exit summary of verify-aware admission counters (no-op if lookups == 0).
+void llama_moe_og_verify_log_summary(const llama_moe_og_verify_stats & stats);

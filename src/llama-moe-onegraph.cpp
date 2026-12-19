@@ -282,6 +282,7 @@ llama_moe_og::~llama_moe_og() {
         cv.notify_all();
         worker.join();
     }
+    llama_moe_og_verify_log_summary(verify_stats);
     if (n_records.load() > 0) {
         LLAMA_LOG_INFO("llama_moe_og: [ONEGRAPH] %llu lookups served, %llu released a waiting GPU, %llu reader lags\n",
                 (unsigned long long) n_records.load(), (unsigned long long) n_waits.load(), (unsigned long long) n_lag.load());
@@ -326,6 +327,22 @@ ggml_tensor * llama_moe_og::exact_wait_down(ggml_context * ctx, ggml_tensor * up
         return nullptr;
     }
     return llama_moe_og_exact_build_wait_down(ctx, up_slots, map, ctrl, ring_dev, row, layer, n_slots, n_used, timeout_ms);
+}
+
+void llama_moe_og::set_verify_serve(int32_t n_vstage, verify_serve_fn fn) {
+    std::lock_guard<std::mutex> lock(mu);
+    vstage_slots = n_vstage > 0 ? n_vstage : 0;
+    verify_serve = std::move(fn);
+    if (ring != nullptr) {
+        ring->vstage_slots = (uint64_t) vstage_slots;
+    }
+}
+
+ggml_tensor * llama_moe_og::exact_verify(ggml_context * ctx, ggml_tensor * ids, int32_t row, int32_t layer, int32_t n_slots, int32_t n_used) const {
+    if (!exact_verify_active()) {
+        return nullptr;
+    }
+    return llama_moe_og_exact_build_verify(ctx, ids, map, ctrl, ring_dev, row, layer, n_slots, n_used, timeout_ms);
 }
 
 ggml_tensor * llama_moe_og::prefetch(ggml_context * ctx, ggml_tensor * pred_ids, int32_t tgt_row, int32_t tgt_layer, int32_t n_slots) const {
@@ -531,18 +548,24 @@ void llama_moe_og::run() {
             ggml_moe_og_rec * out = &ring->rec[s % GGML_MOE_OG_RING];
             int changed = 0;
             bool bad = false;
+            int32_t has_out_slots = 0;
+            int32_t out_slots_buf[GGML_MOE_OG_MAX_IDS] = {};
+            const int32_t n_id_save = std::max<int32_t>(0, std::min<int32_t>(rec.n_ids, GGML_MOE_OG_MAX_IDS));
             {
                 std::lock_guard<std::mutex> lock(mu);
                 copies.clear();
                 raw_upd.clear();
                 int32_t pre_slots[GGML_MOE_OG_MAX_IDS] = {};
                 const bool have_row = rec.row >= 0 && rec.row < n_rows;
-                const int32_t n_id_save = std::max<int32_t>(0, std::min<int32_t>(rec.n_ids, GGML_MOE_OG_MAX_IDS));
                 for (int32_t i = 0; i < n_id_save; ++i) {
                     const int32_t e = rec.ids[i];
                     pre_slots[i] = (have_row && e >= 0 && e < n_expert) ? table[(size_t) rec.row * n_expert + e] : -1;
                 }
-                changed = serve(rec, copies, raw_upd);
+                if ((rec.flags & GGML_MOE_OG_REC_VERIFY) != 0 && verify_serve) {
+                    changed = verify_serve(rec, copies, raw_upd, out_slots_buf, has_out_slots, &verify_stats);
+                } else {
+                    changed = serve(rec, copies, raw_upd);
+                }
                 upd.clear();
                 int32_t reason = 0;
                 int32_t bad_k = -1, bad_v = 0;
@@ -670,6 +693,12 @@ void llama_moe_og::run() {
                 for (size_t i = 0; i < nu; ++i) {
                     out->upd[i][0] = upd[i].first;
                     out->upd[i][1] = upd[i].second;
+                }
+                out->has_out_slots = (!bad && has_out_slots) ? 1 : 0;
+                if (out->has_out_slots) {
+                    for (int32_t i = 0; i < n_id_save; ++i) {
+                        out->out_slots[i] = out_slots_buf[i];
+                    }
                 }
                 out->n_copy = (int32_t) nc;
                 out->n_upd  = (int32_t) nu;
