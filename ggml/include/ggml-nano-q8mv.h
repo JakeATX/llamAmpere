@@ -781,6 +781,17 @@ static inline bool ggml_bf16_det_q8_weight_allowed(
     return true;
 }
 
+// Canonical ABI for ggml_backend_cuda_nk_dense_tc_run registered in ggml-cuda.cu.
+// Shared between ggml-cuda.cu (verified via static_assert) and tests/test-backend-ops.cpp
+// so function-pointer casts cannot drift in parameter count or order.
+struct ggml_backend;
+typedef bool (*ggml_cuda_nk_dense_tc_run_fn)(
+        struct ggml_backend *,
+        bool,
+        const struct ggml_tensor *,
+        const struct ggml_tensor *,
+        struct ggml_tensor *);
+
 #ifdef __cplusplus
 }
 #endif

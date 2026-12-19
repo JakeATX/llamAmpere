@@ -28379,6 +28379,8 @@ static bool ggml_backend_cuda_nk_dense_tc_run(
     }
     return ggml_cuda_q8a16_mul_mat(*ctx, src0, src1, dst);
 }
+static_assert(std::is_same<decltype(&ggml_backend_cuda_nk_dense_tc_run), ggml_cuda_nk_dense_tc_run_fn>::value,
+              "ggml_backend_cuda_nk_dense_tc_run ABI mismatch with ggml_cuda_nk_dense_tc_run_fn");
 
 // test-backend-ops helper with explicit path_override (-1=env, 0=auto, 1=tc, 2=grid) and respect_mint
 // (falls back cleanly to base q8a16 when NK declines, e.g. T<MINT on head).

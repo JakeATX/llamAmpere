@@ -1416,6 +1416,46 @@ static void test_borrowed_scratch_arch_contract() {
     NANO_CHECK(!ggml_nano_q8mv_borrowed_scratch_arch_ok(860,  false, 10, 2)); // cuBLAS 10.x
 }
 
+// P0-1 regression: verifies the shared 5-parameter ggml_cuda_nk_dense_tc_run_fn ABI
+// survives void* proc-address round-trip with every argument slot intact.
+struct nk_abi_probe_state {
+    uintptr_t be     = 0;
+    bool      use_nk = false;
+    uintptr_t src0   = 0;
+    uintptr_t src1   = 0;
+    uintptr_t dst    = 0;
+};
+static nk_abi_probe_state g_nk_abi_state;
+
+static bool nk_abi_probe_impl(
+        ggml_backend_t      be,
+        bool                use_nk,
+        const ggml_tensor * src0,
+        const ggml_tensor * src1,
+        ggml_tensor       * dst) {
+    g_nk_abi_state = { (uintptr_t) be, use_nk, (uintptr_t) src0, (uintptr_t) src1, (uintptr_t) dst };
+    return use_nk && src0 != nullptr && src1 != nullptr && dst != nullptr;
+}
+
+static void test_nk_run_abi_contract() {
+    static_assert(std::is_same<decltype(&nk_abi_probe_impl), ggml_cuda_nk_dense_tc_run_fn>::value,
+                  "nk_abi_probe_impl must match ggml_cuda_nk_dense_tc_run_fn");
+    void * raw = (void *) &nk_abi_probe_impl;
+    auto fn = (ggml_cuda_nk_dense_tc_run_fn) raw;
+    ggml_tensor w{}, x{}, y{};
+    ggml_backend_t fake_be = (ggml_backend_t) (uintptr_t) 0x12340;
+    g_nk_abi_state = {};
+    NANO_CHECK(fn(fake_be, true, &w, &x, &y));
+    NANO_CHECK(g_nk_abi_state.be     == (uintptr_t) fake_be);
+    NANO_CHECK(g_nk_abi_state.use_nk == true);
+    NANO_CHECK(g_nk_abi_state.src0   == (uintptr_t) &w);
+    NANO_CHECK(g_nk_abi_state.src1   == (uintptr_t) &x);
+    NANO_CHECK(g_nk_abi_state.dst    == (uintptr_t) &y);
+    NANO_CHECK(!fn(fake_be, false, &w, &x, &y));
+    NANO_CHECK(g_nk_abi_state.use_nk == false);
+    g_nk_abi_state = {};
+}
+
 int main(int argc, char ** argv) {
     g_self_exe_path = resolve_self_executable(argc > 0 ? argv[0] : nullptr);
     ggml_backend_load_all();
@@ -1436,6 +1476,7 @@ int main(int argc, char ** argv) {
     test_shouldfix5_alignment_and_compiled_arch_contract();
     test_graph_opt_three_branch_topology();
     test_borrowed_scratch_arch_contract();
+    test_nk_run_abi_contract();
 
     if (g_fail > 0) {
         std::fprintf(stderr, "test-nano-q8mv-cpu: %d passed, %d FAILED\n", g_pass, g_fail);

@@ -15049,7 +15049,8 @@ struct test_nano_q8mv_neg_q8p_view : public test_case {
         //    nk_dense_tc on Ampere with CPU FP32 parity) and rejects both w_good and w_bad via
         //    its own ggml_cuda_q8p_touches guard (without relying on ggml_cuda_mul_mat's outer abort).
         {
-            using nk_run_fn = bool (*)(ggml_backend_t, const ggml_tensor *, const ggml_tensor *, ggml_tensor *);
+            using nk_run_fn = ggml_cuda_nk_dense_tc_run_fn;
+            static_assert(std::is_same<nk_run_fn, ggml_cuda_nk_dense_tc_run_fn>::value, "nk_run ABI mismatch");
             auto nk_run = reg ? (nk_run_fn) ggml_backend_reg_get_proc_address(reg, "ggml_backend_cuda_nk_dense_tc_run") : nullptr;
             if (!nk_run) {
                 printf("[NANO_Q8MV:neg_q8p_view272] missing ggml_backend_cuda_nk_dense_tc_run proc ");
@@ -15068,7 +15069,7 @@ struct test_nano_q8mv_neg_q8p_view : public test_case {
             }
             ggml_backend_tensor_set(x, h_x.data(), 0, h_x.size() * sizeof(float));
             const int64_t nk0 = fc(backend, "nk_dense_tc");
-            const bool nk_ok_res = nk_run(backend, w_ok0, x, y);
+            const bool nk_ok_res = nk_run(backend, true, w_ok0, x, y);
             ggml_backend_synchronize(backend);
             const int64_t nk1 = fc(backend, "nk_dense_tc");
             if (dev_ok) {
@@ -15083,8 +15084,8 @@ struct test_nano_q8mv_neg_q8p_view : public test_case {
                     return false;
                 }
             }
-            const bool nk_good_res = nk_run(backend, w_good, x, y);
-            const bool nk_bad_res  = nk_run(backend, w_bad,  x, y);
+            const bool nk_good_res = nk_run(backend, true, w_good, x, y);
+            const bool nk_bad_res  = nk_run(backend, true, w_bad,  x, y);
             ggml_backend_synchronize(backend);
             if (nk_good_res || nk_bad_res || fc(backend, "nk_dense_tc") != nk1) {
                 printf("[NANO_Q8MV:neg_q8p_view272] single-NK q8p_touches guard bypassed (good=%d bad=%d cnt %lld->%lld) ",
@@ -15223,7 +15224,8 @@ static int run_nano_q8mv_q8p_abort_child(const char * child_mode) {
     using planar_fn  = bool (*)(const ggml_tensor *);
     using bf16det_fn = bool (*)(const ggml_tensor *);
     using fuse_fn    = uint32_t (*)(ggml_backend_t, ggml_cgraph *, int);
-    using nk_run_fn  = bool (*)(ggml_backend_t, const ggml_tensor *, const ggml_tensor *, ggml_tensor *);
+    using nk_run_fn  = ggml_cuda_nk_dense_tc_run_fn;
+    static_assert(std::is_same<nk_run_fn, ggml_cuda_nk_dense_tc_run_fn>::value, "nk_run ABI mismatch");
     auto repack_test    = reg ? (repack_fn)        ggml_backend_reg_get_proc_address(reg, "ggml_backend_cuda_q8p_repack_test") : nullptr;
     auto is_planar      = reg ? (planar_fn)        ggml_backend_reg_get_proc_address(reg, "ggml_backend_cuda_q8p_is_planar") : nullptr;
     auto bf16_det_takes = reg ? (bf16det_fn)       ggml_backend_reg_get_proc_address(reg, "ggml_backend_cuda_bf16_det_takes_test") : nullptr;
@@ -15413,7 +15415,7 @@ static int run_nano_q8mv_q8p_abort_child(const char * child_mode) {
         }
         ggml_backend_tensor_set(nx, h_x.data(), 0, h_x.size() * sizeof(float));
         const int64_t nk_dir0 = fc(be.get(), "nk_dense_tc");
-        const bool ok_dir = nk_run(be.get(), w_ok, nx, ny);
+        const bool ok_dir = nk_run(be.get(), true, w_ok, nx, ny);
         ggml_backend_synchronize(be.get());
         const int64_t nk_dir1 = fc(be.get(), "nk_dense_tc");
         if (child_dev_ok && (!ok_dir || nk_dir1 <= nk_dir0)) {
@@ -15421,8 +15423,8 @@ static int run_nano_q8mv_q8p_abort_child(const char * child_mode) {
                     (int) ok_dir, (long long) nk_dir0, (long long) nk_dir1);
             return 16;
         }
-        const bool good_dir = nk_run(be.get(), w_good, nx, ny);
-        const bool bad_dir  = nk_run(be.get(), w_bad,  nx, ny);
+        const bool good_dir = nk_run(be.get(), true, w_good, nx, ny);
+        const bool bad_dir  = nk_run(be.get(), true, w_bad,  nx, ny);
         ggml_backend_synchronize(be.get());
         if (good_dir || bad_dir || fc(be.get(), "nk_dense_tc") != nk_dir1) {
             fprintf(stderr, "[Q8P_CHILD_ERR] direct nk_run bypassed q8p_touches (good=%d bad=%d cnt %lld->%lld)\n",
@@ -55922,7 +55924,7 @@ static int run_nk_dense_tc_check() {
     }
     ggml_backend_t be = ggml_backend_dev_init(dev, nullptr);
     ggml_backend_reg_t reg = ggml_backend_dev_backend_reg(dev);
-    using run_fn    = bool (*)(ggml_backend_t, bool, const ggml_tensor *, const ggml_tensor *, ggml_tensor *);
+    using run_fn    = ggml_cuda_nk_dense_tc_run_fn;
     using run_ex_fn = bool (*)(ggml_backend_t, bool, int, bool, const ggml_tensor *, const ggml_tensor *, ggml_tensor *);
     using grp_fn    = bool (*)(ggml_backend_t, bool, ggml_tensor * const *, int);
     using cnt_fn    = int64_t (*)(ggml_backend_t, const char *);
