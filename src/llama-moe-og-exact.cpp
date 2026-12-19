@@ -39,6 +39,26 @@ int32_t llama_moe_og_exact_vstage_slots() {
     return v < 0 ? 0 : (v > GGML_MOE_OG_MAX_IDS ? GGML_MOE_OG_MAX_IDS : v);
 }
 
+int32_t llama_moe_og_effective_verify_prefix(
+        bool    verify_enabled,
+        int32_t verify_guaranteed,
+        int32_t n_tokens,
+        int32_t n_seqs_unq,
+        int32_t n_expert_used,
+        int32_t vstage_slots) {
+    if (!verify_enabled || verify_guaranteed < 1 || n_tokens < 2 || n_tokens > 8 ||
+            verify_guaranteed >= n_tokens || n_seqs_unq != 1 || n_expert_used < 1 || vstage_slots <= 0) {
+        return 0;
+    }
+    if ((int64_t) n_tokens * n_expert_used > GGML_MOE_OG_MAX_IDS) {
+        return 0;
+    }
+    if ((int64_t) (n_tokens - verify_guaranteed) * n_expert_used > vstage_slots) {
+        return 0;
+    }
+    return verify_guaranteed;
+}
+
 int32_t llama_moe_og_exact_blocks() {
     const char * e = getenv("LLAMA_NANO_EXACT_PF_BLOCKS");
     if (!e || !e[0]) {

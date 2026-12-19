@@ -14,6 +14,7 @@
 #include "ggml-backend.h"
 #include "ggml-moe-onegraph.h"
 #include "llama.h"
+#include "llama-graph.h"
 #include "llama-moe-og-exact.h"
 #include "llama-moe-cache-lru.h"
 
@@ -534,6 +535,61 @@ int main() {
 
         ggml_free(ctx);
         printf("ok 7: Blocker #4 scheduler split lowering verified across both split points & callback_eval\n");
+    }
+
+    // 8. Blocker #5: graph reuse must compare effective verification prefix (including 0) and normalize disabled cases to 0
+    {
+        // 8a. Effective prefix normalization
+        CHECK(llama_moe_og_effective_verify_prefix(false, 1, 3, 1, 10, 30) == 0); // verify disabled -> 0
+        CHECK(llama_moe_og_effective_verify_prefix(true,  0, 3, 1, 10, 30) == 0); // ordinary batch -> 0
+        CHECK(llama_moe_og_effective_verify_prefix(true,  1, 3, 2, 10, 30) == 0); // multi-seq -> 0
+        CHECK(llama_moe_og_effective_verify_prefix(true,  1, 5, 1, 10, 30) == 0); // 40 spec > 30 vstage -> 0
+        CHECK(llama_moe_og_effective_verify_prefix(true,  1, 5, 1, 10, 50) == 1); // 40 spec <= 50 vstage -> 1
+        CHECK(llama_moe_og_effective_verify_prefix(true,  1, 7, 1, 10, 64) == 0); // 70 IDs > 64 -> 0
+        CHECK(llama_moe_og_effective_verify_prefix(true,  1, 3, 1, 10, 30) == 1);
+        CHECK(llama_moe_og_effective_verify_prefix(true,  2, 3, 1, 10, 30) == 2);
+        CHECK(llama_moe_og_effective_verify_prefix(true,  3, 3, 1, 10, 30) == 0); // guaranteed == n_tokens -> ordinary
+
+        // 8b. Hold sequence, dimensions, output count, and cache geometry constant; alternate prefix 0 / 1 / 2
+        auto make_gp = [](int32_t eff_prefix) {
+            llm_graph_params p{};
+            p.gtype      = LLM_GRAPH_TYPE_DEFAULT;
+            p.n_outputs  = 3;
+            auto data = std::make_shared<llama_ubatch::data_t>();
+            data->token      = { 10, 11, 12 };
+            data->seq_id_unq = { 0 };
+            data->output     = { 1, 1, 1 };
+            p.ubatch.b_equal_seqs      = 1;
+            p.ubatch.n_tokens          = 3;
+            p.ubatch.n_seq_tokens      = 3;
+            p.ubatch.n_seqs            = 1;
+            p.ubatch.n_seqs_unq        = 1;
+            p.ubatch.token             = data->token.data();
+            p.ubatch.seq_id_unq        = data->seq_id_unq.data();
+            p.ubatch.output            = data->output.data();
+            p.ubatch.data              = data;
+            p.ubatch.verify_guaranteed = eff_prefix;
+            p.moe_verify_prefix        = eff_prefix;
+            return p;
+        };
+        const llm_graph_params gp0 = make_gp(0);
+        const llm_graph_params gp1 = make_gp(1);
+        const llm_graph_params gp2 = make_gp(2);
+        CHECK( gp0.allow_reuse(gp0));
+        CHECK( gp1.allow_reuse(gp1));
+        CHECK( gp2.allow_reuse(gp2));
+        CHECK(!gp0.allow_reuse(gp1));
+        CHECK(!gp1.allow_reuse(gp0));
+        CHECK(!gp0.allow_reuse(gp2));
+        CHECK(!gp2.allow_reuse(gp0));
+        CHECK(!gp1.allow_reuse(gp2));
+        CHECK(!gp2.allow_reuse(gp1));
+        // Disabled case normalized to 0 reuses ordinary 0 cleanly
+        const int32_t disabled_p = llama_moe_og_effective_verify_prefix(false, 2, 3, 1, 10, 30);
+        CHECK(disabled_p == 0);
+        CHECK(gp0.allow_reuse(make_gp(disabled_p)));
+
+        printf("ok 8: Blocker #5 allow_reuse verification prefix discrimination (0/1/2) & disabled normalization verified\n");
     }
 
     printf("PASS test-moe-og-exact-policy\n");

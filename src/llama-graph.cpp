@@ -5212,11 +5212,9 @@ llm_graph_moe_cache_slots llm_graph_context::build_moe_cache_slots(
     if (cpu_map == nullptr && n_tokens >= 1 && n_tokens <= 8 &&
             n_tokens * std::max(n_expert_used, selected_experts->ne[0]) <= GGML_MOE_OG_MAX_IDS) {
         ggml_tensor * og_ids = ggml_reshape_1d(ctx0, ids_2d, ggml_nelements(ids_2d));
-        // fork (NANO-EXACT-PF B5/S1/S2): acceptance-aware verify path requires explicit verify metadata
-        // (ubatch.verify_guaranteed >= 1 from llama_moe_verify_begin), single-sequence ubatch, and enough
-        // temporary staging slots for worst-case speculative misses (0 overflow). Ordinary short prompts
-        // and multi-sequence batches never enter this branch.
-        const int32_t v_guar = ubatch.verify_guaranteed;
+        // fork (NANO-EXACT-PF B5/S1/S2/Blocker #5): acceptance-aware verify path uses the normalized effective
+        // verification prefix from llm_graph_params (matching allow_reuse() verbatim; 0 when disabled/ineligible).
+        const int32_t v_guar = res->get_moe_verify_prefix();
         const int64_t n_spec_max = (v_guar >= 1 && n_tokens > v_guar)
             ? (n_tokens - v_guar) * selected_experts->ne[0] : 0;
         if (v_guar >= 1 && n_tokens > v_guar && ubatch.n_seqs_unq == 1 &&

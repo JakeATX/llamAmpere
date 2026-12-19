@@ -1489,6 +1489,9 @@ struct llm_graph_params {
     // fork AIPFIX ONEPATH: ggml_moe_bank_onepath_live() when the params were taken; a graph built either way is only
     // reused while it holds (the one path drops the bank graph)
     bool moe_onepath_live = false;
+    // fork (NANO-EXACT-PF B5/Blocker #5): effective single-sequence verify guaranteed prefix (0 = ordinary demand,
+    // >= 1 = EXACT_VERIFY with op_params[8] = moe_verify_prefix). Disabled/ineligible cases normalize to 0.
+    int32_t moe_verify_prefix = 0;
 
     // true for a graph built only to reserve compute buffers (llama_context::graph_reserve): its output rows are
     // placeholders and may sit on sequences that have no backend sampler (none is attached yet at context creation)
@@ -1518,6 +1521,7 @@ struct llm_graph_params {
             ubatch.n_seqs       == other.ubatch.n_seqs &&
             ubatch.n_seqs_unq   == other.ubatch.n_seqs_unq &&
             ubatch.leaf_skip    == other.ubatch.leaf_skip && // TREELITE-b: the leaf's conv window is baked into the graph
+            ubatch.verify_guaranteed == other.ubatch.verify_guaranteed && // Blocker #5: verify prefix baked into EXACT_VERIFY op_params[8]
             ubatch.is_mixed()   == other.ubatch.is_mixed() &&
             (
                 (!ubatch.token && !other.ubatch.token) ||
@@ -1623,6 +1627,10 @@ struct llm_graph_params {
             return false;
         }
 
+        if (moe_verify_prefix != other.moe_verify_prefix) {
+            return false;
+        }
+
         if (moe_stream != other.moe_stream) {
             return false;
         }
@@ -1711,6 +1719,7 @@ public:
     const llm_b1_ffn * get_b1_ffn() const { return params.b1_ffn; }
     int get_b1_ffn_phase() const { return params.b1_ffn_phase; }
     bool get_moe_onepath_live() const { return params.moe_onepath_live; }
+    int32_t get_moe_verify_prefix() const { return params.moe_verify_prefix; }
 
     void reset();
 

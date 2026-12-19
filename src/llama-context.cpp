@@ -51,6 +51,7 @@ struct llama_context::b1_warm_job {
 #include "llama-mtp-chain-sample.h"
 #include "llama-moe-cache.h"
 #include "llama-moe-cache-policy.h"
+#include "llama-moe-og-exact.h"
 #include "llama-ink-stream.h"
 #include "llama-ub-step.h"
 #include "llama-smallfit.h"
@@ -9572,21 +9573,25 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch &     ubatch
         spec_leaf_hits++;
         use_ubatch_copy = true;
     }
-    // fork (NANO-EXACT-PF B5/S2): attach explicit speculative verify metadata ONLY when verify is active
-    // and armed by llama_moe_verify_begin() for this exact single-sequence ubatch (inert when verify is off).
+    // fork (NANO-EXACT-PF B5/S2/Blocker #5): attach normalized effective verification prefix ONLY when verify is
+    // active, armed for this exact single-sequence ubatch, and covered by staging capacity (0 otherwise).
     if (moe_verify_guaranteed > 0) {
         const bool verify_on = moe_cache != nullptr && moe_cache->og_exact_verify_enabled();
         const bool match_verify = verify_on && !b1_cur.active && mctx != nullptr &&
                 ubatch_in.n_seqs == 1 && ubatch_in.n_seqs_unq == 1 &&
                 ubatch_in.seq_id_unq != nullptr && ubatch_in.seq_id_unq[0] == moe_verify_seq_id &&
-                !ubatch_in.is_mixed() && (int32_t) ubatch_in.n_tokens == moe_verify_n_total &&
-                moe_verify_guaranteed >= 1 && moe_verify_guaranteed < (int32_t) ubatch_in.n_tokens;
-        if (match_verify) {
+                !ubatch_in.is_mixed() && (int32_t) ubatch_in.n_tokens == moe_verify_n_total;
+        const int32_t eff_vguar = match_verify
+            ? llama_moe_og_effective_verify_prefix(
+                    true, moe_verify_guaranteed, (int32_t) ubatch_in.n_tokens, (int32_t) ubatch_in.n_seqs_unq,
+                    (int32_t) model.hparams.n_expert_used_max(), moe_cache->og_exact_vstage_slots())
+            : 0;
+        if (eff_vguar > 0) {
             if (!use_ubatch_copy) {
                 ubatch_leaf = ubatch_in;
                 use_ubatch_copy = true;
             }
-            ubatch_leaf.verify_guaranteed = moe_verify_guaranteed;
+            ubatch_leaf.verify_guaranteed = eff_vguar;
         }
         moe_verify_seq_id     = -1;
         moe_verify_guaranteed = 0;
@@ -17088,6 +17093,13 @@ llm_graph_params llama_context::graph_params(llm_graph_result *             res,
     p.draft_vocab_backend = draft_vocab.ids ? draft_vocab_tsplit_backend : nullptr;
     p.mtp_tok_row = mtp_pipe.active;
     p.moe_onepath_live = ggml_moe_bank_onepath_live();
+    p.moe_verify_prefix = llama_moe_og_effective_verify_prefix(
+            moe_cache != nullptr && moe_cache->og_exact_verify_enabled(),
+            ubatch.verify_guaranteed,
+            (int32_t) ubatch.n_tokens,
+            (int32_t) ubatch.n_seqs_unq,
+            (int32_t) model.hparams.n_expert_used_max(),
+            moe_cache != nullptr ? moe_cache->og_exact_vstage_slots() : 0);
     p.gdn_state_dst = &gdn_state_dst_stats;
     p.weight_remap = draft_one_card_weights.empty() ? nullptr : &draft_one_card_weights;
     p.cvec_version = cvec ? cvec->get_version() : 0;

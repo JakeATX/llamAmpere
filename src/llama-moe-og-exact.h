@@ -40,6 +40,16 @@ bool llama_moe_og_exact_verify_enabled();
 // 30 slots = 95.63 MiB on Nano, covering worst-case 4-row MTP verify (30 speculative routes) with 0 permanent eviction.
 int32_t llama_moe_og_exact_vstage_slots();
 
+// Blocker #5: normalize the effective verification prefix to 0 when verify is disabled/ineligible/insufficient-staging,
+// or to verify_guaranteed (1..n_tokens-1) when single-sequence verify is active and covered by staging capacity.
+int32_t llama_moe_og_effective_verify_prefix(
+        bool    verify_enabled,
+        int32_t verify_guaranteed,
+        int32_t n_tokens,
+        int32_t n_seqs_unq,
+        int32_t n_expert_used,
+        int32_t vstage_slots);
+
 // Optional copy CTA count override: LLAMA_NANO_EXACT_PF_BLOCKS (default 16, clamped to [1, 64]).
 int32_t llama_moe_og_exact_blocks();
 
