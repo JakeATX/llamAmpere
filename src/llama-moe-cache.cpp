@@ -1738,6 +1738,10 @@ struct llama_moe_cache::impl {
             st.hits   += n_hit;
             st.misses += dev.og_fills.size();
             st.bytes  += bytes;
+            if (heat.on() && plan_tok <= 8) {
+                heat.observe(ci, dev.og_ids.data(), dev.og_ids.size());
+                heat.add_rows(ci, plan_tok);
+            }
         }
         ggml_h2d_budget_demand(bytes); // HOSTKV08-INK: no-op unless GGML_H2D_BUDGET_MIB is set
         return dev.og_fills.empty() ? 0 : 1;
@@ -2304,6 +2308,18 @@ struct llama_moe_cache::impl {
                         dev_og->mark_dirty();
                     }
                 }
+                if (heat.on() && !group_steps[ig].empty()) {
+                    std::lock_guard<std::mutex> slk(stats_mu);
+                    for (const auto & st : group_steps[ig]) {
+                        const int32_t k_acc = n_accepted_rows < 0
+                            ? std::min(st.n_guaranteed, st.n_rows)
+                            : std::clamp(n_accepted_rows, 0, st.n_rows);
+                        if (k_acc > 0 && st.ids != nullptr && st.n_used > 0) {
+                            heat.observe(st.ci, st.ids, (size_t) k_acc * (size_t) st.n_used);
+                            heat.add_rows(st.ci, k_acc);
+                        }
+                    }
+                }
             }
             if (n_layers_tx > 0) {
                 for (auto & p : og_devs) {
@@ -2776,6 +2792,7 @@ struct llama_moe_cache::impl {
         log_stats();
         split.log_summary();
         if (heat.on()) {
+            std::lock_guard<std::mutex> slk(stats_mu);
             heat.save();
         }
         if (trace != nullptr) {
@@ -3222,6 +3239,7 @@ struct llama_moe_cache::impl {
             split.record(cpu.size(), fills.size());
         }
         if (heat.on() && sel->src[0]->ne[1] <= 8) {
+            std::lock_guard<std::mutex> slk(stats_mu);
             heat.observe(ci, ids.data(), ids.size()); // fork (INKCACHEUX) GS4: decode rows only
             heat.add_rows(ci, sel->src[0]->ne[1]);
         }

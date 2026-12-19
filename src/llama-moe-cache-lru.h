@@ -218,7 +218,7 @@ struct moe_cache_lru {
         double res_score = -1.0;
         for (int c = 0; c < n_class; ++c) {
             for (int32_t s = head[c]; s >= 0; s = next[s]) {
-                if (is_selected(il, key_of[s]) || keep(s)) {
+                if (is_selected(il, key_of[s]) || is_busy(s) || keep(s)) {
                     continue;
                 }
                 const int32_t key = key_of[s];

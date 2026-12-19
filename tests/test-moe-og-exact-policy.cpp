@@ -17,6 +17,7 @@
 #include "llama-graph.h"
 #include "llama-moe-og-exact.h"
 #include "llama-moe-cache-lru.h"
+#include "llama-moe-cache-policy.h"
 
 #include <cmath>
 #include <cstddef>
@@ -1100,6 +1101,52 @@ int main() {
         set_env_var("LLAMA_NANO_EXACT_PF", nullptr);
         set_env_var("LLAMA_NANO_EXACT_PF_PROFILE", nullptr);
         printf("ok 13: Should-Fix #3 LLAMA_NANO_EXACT_PF_PROFILE default-off & gating verified\n");
+    }
+
+    // 14. Should-Fix #4: victim_keep() must exclude busy slots unconditionally
+    {
+        moe_cache_lru lru;
+        lru.init(1, 16, 4);
+        std::vector<int32_t> sm(16, lru.empty);
+        lru.slot_map[0] = sm.data();
+        std::vector<moe_cache_lru::fill> fills, cpu;
+        size_t n_hit = 0;
+        auto no_cpu = [](size_t) { return (size_t) 0; };
+        const int32_t init0[2] = { 0, 1 };
+        const int32_t init1[2] = { 2, 3 };
+        CHECK(lru.plan(0, init0, 2, 1, 2, 0, no_cpu, fills, cpu, n_hit, true));
+        CHECK(lru.plan(0, init1, 2, 1, 2, 0, no_cpu, fills, cpu, n_hit, true));
+        const int32_t oldest = lru.head[0];
+        const int32_t second = lru.next[oldest];
+        CHECK(oldest >= 0 && second >= 0 && oldest != second);
+
+        // Mark oldest slot busy -> victim_keep() must skip it even when keep(s) returns false!
+        lru.busy.assign(4, 0);
+        lru.busy_gen = 1;
+        lru.busy[oldest] = 1;
+        const int32_t v = lru.victim_keep(-1, [](int32_t) { return false; });
+        CHECK(v == second);
+        // Mark ALL slots busy -> victim_keep() returns -1 (never evicts a busy slot)
+        for (int s = 0; s < 4; ++s) {
+            lru.busy[s] = 1;
+        }
+        CHECK(lru.victim_keep(-1, [](int32_t) { return false; }) == -1);
+
+        // Heat observation parity: decode routes increment uses/rows while masked (-1) IDs are ignored
+        set_env_var("LLAMA_MOE_CACHE_HEAT", "/dev/null");
+        llama_moe_cache_heat heat;
+        heat.init(2, 16, 0x1234ULL);
+        CHECK(heat.on());
+        const int32_t obs[4] = { 2, 5, -1, 16 };
+        heat.observe(1, obs, 4);
+        heat.add_rows(1, 2);
+        const std::vector<float> r = heat.rates();
+        CHECK(std::fabs(r[1 * 16 + 2] - 0.5f) < 1e-6f);
+        CHECK(std::fabs(r[1 * 16 + 5] - 0.5f) < 1e-6f);
+        CHECK(r[1 * 16 + 0] == 0.0f && r[0] == 0.0f);
+        set_env_var("LLAMA_MOE_CACHE_HEAT", nullptr);
+
+        printf("ok 14: Should-Fix #4 victim_keep() busy-slot exclusion & ONEGRAPH heat observation verified\n");
     }
 
     printf("PASS test-moe-og-exact-policy\n");
