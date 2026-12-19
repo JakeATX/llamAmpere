@@ -14768,6 +14768,327 @@ struct test_nano_q8mv_normq : public test_case {
     }
 };
 
+// Two-distinct-input NORMQ control (non-aliased) + gallocr storage-reuse alias regression (BLOCKER 1).
+// When gallocr legally reuses n0's buffer for y1 (y1->data == n0->data), NORMQ must reject the entire
+// fusion before launching the norm so neither A nor Q8A16 overwrites n0 while y0 CTAs still read it.
+struct test_nano_q8mv_normq_alias : public test_case {
+    const int64_t m, k;
+    const bool    test_alias;
+
+    ggml_tensor *          n0_t  = nullptr;
+    ggml_tensor *          n1_t  = nullptr;
+    ggml_tensor *          y0_t  = nullptr;
+    ggml_tensor *          y1_t  = nullptr;
+    ggml_tensor *          out_t = nullptr;
+    int                    round = 0;
+    nano_q8mv_route_counts r1_before;
+
+    test_nano_q8mv_normq_alias(int64_t m, int64_t k, bool test_alias)
+        : m(m), k(k), test_alias(test_alias) {}
+
+    std::string op_desc(ggml_tensor * t) override {
+        GGML_UNUSED(t);
+        return "NANO_Q8MV";
+    }
+    std::string vars() override {
+        return std::string("kind=") + (test_alias ? "normq_alias_gallocr," : "normq_two_inputs,") + VARS_TO_STR2(m, k);
+    }
+    double max_nmse_err() override { return 5e-4; }
+    size_t max_tensors() override { return 32; }
+    bool run_whole_graph() override { return true; }
+    bool use_weight_context() override { return true; }
+    bool deterministic(ggml_backend_t backend) override {
+        GGML_UNUSED(backend);
+        return false;
+    }
+    const char * required_fusion() override {
+        return (!test_alias && nano_q8mv_env_on() && !nano_q8mv_normq_env_off()) ? "nano_q8mv_normq" : nullptr;
+    }
+    const char * forbidden_fusion() override {
+        return !nano_q8mv_env_on() ? "nano_q8mv_any" : nullptr;
+    }
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        return build_graph(ctx, ctx);
+    }
+
+    ggml_tensor * build_graph(ggml_context * ctx, ggml_context * ctx_weights) override {
+        round = 0;
+        n0_t = n1_t = y0_t = y1_t = out_t = nullptr;
+        ggml_tensor * x0 = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, k, 1);
+        ggml_tensor * g0 = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, k);
+        ggml_tensor * x1 = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, k, 1);
+        ggml_tensor * g1 = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, k);
+        n0_t = ggml_mul(ctx, ggml_rms_norm(ctx, x0, 1e-5f), g0);
+        n1_t = ggml_mul(ctx, ggml_rms_norm(ctx, x1, 1e-5f), g1);
+        ggml_build_forward_expand(gf, n0_t);
+        ggml_build_forward_expand(gf, n1_t);
+        ggml_tensor * w0 = ggml_new_tensor_2d(ctx_weights, GGML_TYPE_Q8_0, k, m);
+        ggml_tensor * w1 = ggml_new_tensor_2d(ctx_weights, GGML_TYPE_Q8_0, k, m);
+        ggml_set_nano_q8mv_weight(w0);
+        ggml_set_nano_q8mv_weight(w1);
+        y0_t  = ggml_mul_mat(ctx, w0, n0_t);
+        y1_t  = ggml_mul_mat(ctx, w1, n1_t);
+        out_t = ggml_concat(ctx, y0_t, y1_t, 0);
+        return out_t;
+    }
+
+    void initialize_tensors(ggml_context * ctx) override {
+        for (ggml_tensor * t = ggml_get_first_tensor(ctx); t != nullptr; t = ggml_get_next_tensor(ctx, t)) {
+            if (t->op == GGML_OP_NONE) {
+                init_tensor_uniform(t);
+            }
+        }
+    }
+
+    void before_backend_eval(ggml_backend_t backend) override {
+        ++round;
+        if (round == 1 && nano_q8mv_is_cuda(backend)) {
+            nano_q8mv_route_counts::read(nano_q8mv_counter(backend), backend, r1_before);
+        }
+    }
+
+    bool verify_backend_result(ggml_backend_t backend) override {
+        if (!nano_q8mv_is_cuda(backend) || round != 1) {
+            return true;
+        }
+        nano_q8mv_cnt_fn fc = nano_q8mv_counter(backend);
+        nano_q8mv_route_counts r1_after;
+        if (!nano_q8mv_route_counts::read(fc, backend, r1_after)) {
+            printf("[NANO_Q8MV:normq_alias] missing ggml_backend_cuda_fusion_count ");
+            return false;
+        }
+        const nano_q8mv_route_counts r1_delta = nano_q8mv_route_counts::diff(r1_after, r1_before);
+        if (!test_alias) {
+            if (nano_q8mv_env_on()) {
+                if (!nano_q8mv_fusion_disabled() && !nano_q8mv_normq_env_off()) {
+                    if (r1_delta.v[6] <= 0) {
+                        printf("[NANO_Q8MV:normq_two_inputs] nano_q8mv_normq did not advance ");
+                        return false;
+                    }
+                } else if (r1_delta.v[0] < 2) {
+                    printf("[NANO_Q8MV:normq_two_inputs] expected single>=2 with normq/fusion off, got %lld ",
+                           (long long) r1_delta.v[0]);
+                    return false;
+                }
+            } else if (r1_delta.v[7] != 0) {
+                printf("[NANO_Q8MV:normq_two_inputs] unexpected engagement with flag off ");
+                return false;
+            }
+            return nano_q8mv_verify_same_graph_eager_and_det(backend, gf, out_t, r1_delta, 3, "normq_two_inputs");
+        }
+
+        // Build a fresh gallocr-allocated graph with preallocated inputs and weights so gallocr
+        // legally reuses n0 storage for y1 (as in direct graph allocation / GGML_CUDA_INKGLUE_DEPS=0).
+        auto ranges_overlap = [](const ggml_tensor * a, const ggml_tensor * b) -> bool {
+            if (!a || !b || !a->data || !b->data) {
+                return false;
+            }
+            const uintptr_t a0 = (uintptr_t) a->data;
+            const uintptr_t b0 = (uintptr_t) b->data;
+            return a0 < b0 + ggml_nbytes(b) && b0 < a0 + ggml_nbytes(a);
+        };
+
+        ggml_init_params wp = { ggml_tensor_overhead() * 8, nullptr, true };
+        ggml_init_params ip = { ggml_tensor_overhead() * 16, nullptr, true };
+        ggml_init_params gp = { ggml_tensor_overhead() * 32 + ggml_graph_overhead_custom(32, false), nullptr, true };
+        ggml_context_ptr wctx(ggml_init(wp));
+        ggml_context_ptr ictx(ggml_init(ip));
+        ggml_context_ptr gctx(ggml_init(gp));
+        GGML_ASSERT(wctx && ictx && gctx);
+
+        ggml_tensor * w0 = ::ggml_new_tensor_2d(wctx.get(), GGML_TYPE_Q8_0, k, m);
+        ggml_tensor * w1 = ::ggml_new_tensor_2d(wctx.get(), GGML_TYPE_Q8_0, k, m);
+        ggml_set_nano_q8mv_weight(w0);
+        ggml_set_nano_q8mv_weight(w1);
+        ggml_backend_buffer_ptr wbuf(ggml_backend_alloc_ctx_tensors(wctx.get(), backend));
+        if (!wbuf) {
+            printf("[NANO_Q8MV:normq_alias] failed allocating weights ");
+            return false;
+        }
+        ggml_backend_buffer_set_usage(wbuf.get(), GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
+
+        ggml_tensor * x0 = ::ggml_new_tensor_2d(ictx.get(), GGML_TYPE_F32, k, 1);
+        ggml_tensor * g0 = ::ggml_new_tensor_1d(ictx.get(), GGML_TYPE_F32, k);
+        ggml_tensor * x1 = ::ggml_new_tensor_2d(ictx.get(), GGML_TYPE_F32, k, 1);
+        ggml_tensor * g1 = ::ggml_new_tensor_1d(ictx.get(), GGML_TYPE_F32, k);
+        ggml_backend_buffer_ptr ibuf(ggml_backend_alloc_ctx_tensors(ictx.get(), backend));
+        if (!ibuf) {
+            printf("[NANO_Q8MV:normq_alias] failed allocating inputs ");
+            return false;
+        }
+
+        auto fill_f32 = [&](ggml_tensor * t, uint32_t seed) {
+            std::mt19937 rng(seed);
+            std::uniform_real_distribution<float> dist(-1.0f, 1.0f);
+            std::vector<float> v((size_t) ggml_nelements(t));
+            for (float & f : v) {
+                f = dist(rng);
+            }
+            ggml_backend_tensor_set(t, v.data(), 0, v.size() * sizeof(float));
+        };
+        auto fill_q8 = [&](ggml_tensor * wt, uint32_t seed) {
+            std::mt19937 rng(seed);
+            std::uniform_real_distribution<float> dist(-0.5f, 0.5f);
+            std::vector<float> tmp((size_t) ggml_nelements(wt));
+            for (float & f : tmp) {
+                f = dist(rng);
+            }
+            std::vector<uint8_t> qbuf(ggml_nbytes(wt));
+            ggml_quantize_chunk(GGML_TYPE_Q8_0, tmp.data(), qbuf.data(), 0, wt->ne[1], wt->ne[0], nullptr);
+            ggml_backend_tensor_set(wt, qbuf.data(), 0, qbuf.size());
+        };
+        fill_q8(w0, 0x5101u);
+        fill_q8(w1, 0x5102u);
+        fill_f32(x0, 0x5201u);
+        fill_f32(g0, 0x5202u);
+        fill_f32(x1, 0x5203u);
+        fill_f32(g1, 0x5204u);
+
+        ggml_tensor * r0  = ggml_rms_norm(gctx.get(), x0, 1e-5f);
+        ggml_tensor * n0  = ggml_mul(gctx.get(), r0, g0);
+        ggml_tensor * r1  = ggml_rms_norm(gctx.get(), x1, 1e-5f);
+        ggml_tensor * n1  = ggml_mul(gctx.get(), r1, g1);
+        ggml_tensor * y0  = ggml_mul_mat(gctx.get(), w0, n0);
+        ggml_tensor * y1  = ggml_mul_mat(gctx.get(), w1, n1);
+        ggml_tensor * out = ggml_concat(gctx.get(), y0, y1, 0);
+
+        ggml_cgraph * cg = ggml_new_graph_custom(gctx.get(), 32, false);
+        ggml_build_forward_expand(cg, n0);
+        ggml_build_forward_expand(cg, n1);
+        ggml_build_forward_expand(cg, out);
+
+        ggml_gallocr_t galloc = ggml_gallocr_new(ggml_backend_get_default_buffer_type(backend));
+        if (!galloc || !ggml_gallocr_alloc_graph(galloc, cg)) {
+            if (galloc) {
+                ggml_gallocr_free(galloc);
+            }
+            printf("[NANO_Q8MV:normq_alias] gallocr allocation failed ");
+            return false;
+        }
+
+        const bool has_alias = ranges_overlap(y1, n0) || ranges_overlap(y0, n1);
+        if (!has_alias) {
+            ggml_gallocr_free(galloc);
+            printf("[NANO_Q8MV:normq_alias] expected gallocr storage reuse between y0/y1 and n0/n1 (n0=%p n1=%p y0=%p y1=%p) ",
+                   n0->data, n1->data, y0->data, y1->data);
+            return false;
+        }
+
+        // Verify try_fuse_test sees ink_normq refuse the aliased graph directly.
+        ggml_backend_reg_t reg = ggml_backend_dev_backend_reg(ggml_backend_get_device(backend));
+        using try_fuse_fn = uint32_t (*)(ggml_backend_t, ggml_cgraph *, int);
+        auto try_fuse_test = reg ? (try_fuse_fn) ggml_backend_reg_get_proc_address(reg, "ggml_backend_cuda_q8p_try_fuse_test") : nullptr;
+        if (!try_fuse_test) {
+            ggml_gallocr_free(galloc);
+            printf("[NANO_Q8MV:normq_alias] missing ggml_backend_cuda_q8p_try_fuse_test ");
+            return false;
+        }
+        const uint32_t mask = try_fuse_test(backend, cg, 0);
+        if ((mask & (1u << 2)) != 0u) {
+            ggml_gallocr_free(galloc);
+            printf("[NANO_Q8MV:normq_alias] ink_normq accepted aliased graph (mask=0x%x) ", mask);
+            return false;
+        }
+
+        // Two-stage unaliased reference on the same backend: stage 1 runs only the two RMS_NORM+MUL pairs
+        // (no MUL_MAT so NORMQ cannot fire), stage 2 runs standalone y0=w0*n0, y1=w1*n1, concat.
+        // Because the rejected aliased graph executes the exact same kernels sequentially, bytes must match.
+        std::vector<uint8_t> ref_bytes(ggml_nbytes(out));
+        {
+            ggml_init_params s1p = { ggml_tensor_overhead() * 16 + ggml_graph_overhead_custom(16, false), nullptr, true };
+            ggml_context_ptr s1ctx(ggml_init(s1p));
+            ggml_tensor * rn0 = ggml_mul(s1ctx.get(), ggml_rms_norm(s1ctx.get(), x0, 1e-5f), g0);
+            ggml_tensor * rn1 = ggml_mul(s1ctx.get(), ggml_rms_norm(s1ctx.get(), x1, 1e-5f), g1);
+            ggml_cgraph * cg1 = ggml_new_graph_custom(s1ctx.get(), 16, false);
+            ggml_build_forward_expand(cg1, rn0);
+            ggml_build_forward_expand(cg1, rn1);
+            ggml_backend_buffer_ptr s1buf(ggml_backend_alloc_ctx_tensors(s1ctx.get(), backend));
+            if (!s1buf || ggml_backend_graph_compute(backend, cg1) != GGML_STATUS_SUCCESS) {
+                ggml_gallocr_free(galloc);
+                printf("[NANO_Q8MV:normq_alias] stage-1 reference compute failed ");
+                return false;
+            }
+            ggml_backend_synchronize(backend);
+
+            ggml_init_params s2p = { ggml_tensor_overhead() * 16 + ggml_graph_overhead_custom(16, false), nullptr, true };
+            ggml_context_ptr s2ctx(ggml_init(s2p));
+            ggml_tensor * ry0  = ggml_mul_mat(s2ctx.get(), w0, rn0);
+            ggml_tensor * ry1  = ggml_mul_mat(s2ctx.get(), w1, rn1);
+            ggml_tensor * rout = ggml_concat(s2ctx.get(), ry0, ry1, 0);
+            ggml_cgraph * cg2  = ggml_new_graph_custom(s2ctx.get(), 16, false);
+            ggml_build_forward_expand(cg2, rout);
+            ggml_backend_buffer_ptr s2buf(ggml_backend_alloc_ctx_tensors(s2ctx.get(), backend));
+            if (!s2buf || ggml_backend_graph_compute(backend, cg2) != GGML_STATUS_SUCCESS) {
+                ggml_gallocr_free(galloc);
+                printf("[NANO_Q8MV:normq_alias] stage-2 reference compute failed ");
+                return false;
+            }
+            ggml_backend_synchronize(backend);
+            ggml_backend_tensor_get(rout, ref_bytes.data(), 0, ref_bytes.size());
+        }
+
+        // Run 8 NaN-poisoned rounds on the aliased graph and verify NORMQ never fires and bytes match.
+        const std::vector<float> h_nan((size_t) ggml_nelements(out), std::numeric_limits<float>::quiet_NaN());
+        std::vector<uint8_t> got_bytes(ggml_nbytes(out));
+        ggml_backend_ptr be_fresh(ggml_backend_dev_init(ggml_backend_get_device(backend), nullptr));
+        if (!be_fresh) {
+            ggml_gallocr_free(galloc);
+            printf("[NANO_Q8MV:normq_alias] failed to init fresh CUDA backend ");
+            return false;
+        }
+        for (int r = 0; r < 8; ++r) {
+            nano_q8mv_route_counts b0, b1;
+            if (!nano_q8mv_route_counts::read(fc, be_fresh.get(), b0)) {
+                ggml_gallocr_free(galloc);
+                printf("[NANO_Q8MV:normq_alias] failed reading pre counters ");
+                return false;
+            }
+            ggml_backend_tensor_set(out, h_nan.data(), 0, ggml_nbytes(out));
+            const ggml_status st = ggml_backend_graph_compute(be_fresh.get(), cg);
+            ggml_backend_synchronize(be_fresh.get());
+            if (st != GGML_STATUS_SUCCESS) {
+                ggml_gallocr_free(galloc);
+                printf("[NANO_Q8MV:normq_alias] aliased graph compute failed on round %d ", r);
+                return false;
+            }
+            if (!nano_q8mv_route_counts::read(fc, be_fresh.get(), b1)) {
+                ggml_gallocr_free(galloc);
+                printf("[NANO_Q8MV:normq_alias] failed reading post counters ");
+                return false;
+            }
+            const nano_q8mv_route_counts bd = nano_q8mv_route_counts::diff(b1, b0);
+            if (bd.v[6] != 0) {
+                ggml_gallocr_free(galloc);
+                printf("[NANO_Q8MV:normq_alias] nano_q8mv_normq fired on aliased graph (round %d, delta=%lld) ",
+                       r, (long long) bd.v[6]);
+                return false;
+            }
+            if (r == 0) {
+                if (nano_q8mv_env_on() && bd.v[0] < 2) {
+                    ggml_gallocr_free(galloc);
+                    printf("[NANO_Q8MV:normq_alias] expected standalone single>=2 on aliased fallback, got %lld ",
+                           (long long) bd.v[0]);
+                    return false;
+                }
+                if (!nano_q8mv_env_on() && bd.v[7] != 0) {
+                    ggml_gallocr_free(galloc);
+                    printf("[NANO_Q8MV:normq_alias] unexpected engagement with flag off ");
+                    return false;
+                }
+            }
+            ggml_backend_tensor_get(out, got_bytes.data(), 0, got_bytes.size());
+            if (got_bytes != ref_bytes) {
+                ggml_gallocr_free(galloc);
+                printf("[NANO_Q8MV:normq_alias] byte mismatch vs unaliased reference on round %d ", r);
+                return false;
+            }
+        }
+        ggml_gallocr_free(galloc);
+        return true;
+    }
+};
+
 // Dedicated CUDA graph capture/replay + intervening graph + same-graph fresh-backend eager comparison case.
 struct test_nano_q8mv_graph_replay : public test_case {
     ggml_tensor *          out_t          = nullptr;
@@ -15272,6 +15593,8 @@ static void add_nano_q8mv_cases(std::vector<std::unique_ptr<test_case>> & cases,
     cases.emplace_back(new test_nano_q8mv_group_views(512,  128, 128, 768));
     cases.emplace_back(new test_nano_q8mv_normq(4096, 3072, 1));
     cases.emplace_back(new test_nano_q8mv_normq(2048, 3072, 2));
+    cases.emplace_back(new test_nano_q8mv_normq_alias(3072, 3072, /*test_alias=*/false));
+    cases.emplace_back(new test_nano_q8mv_normq_alias(3072, 3072, /*test_alias=*/true));
 
     // Negative dispatch / fallback cases (must NEVER engage even with LLAMA_NANO_Q8MV=1).
     cases.emplace_back(new test_nano_q8mv(3072, 3072, nullptr, GGML_TYPE_Q8_0, 1, 0, 0,

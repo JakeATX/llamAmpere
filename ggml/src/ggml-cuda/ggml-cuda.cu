@@ -17052,8 +17052,8 @@ static int ggml_cuda_try_fuse_ink_normq(ggml_backend_cuda_context * ctx, ggml_cg
     }
     for (int k = 0; k < n; ++k) {
         for (int l = 0; l < n; ++l) {
-            if (k != l && ink_overlap(mms[k], mms[l])) {
-                return ink_why(g_why_nq, __LINE__, false);
+            if (ink_overlap(mms[k], mms[l]->src[1]) || (k != l && ink_overlap(mms[k], mms[l]))) {
+                return ink_why(g_why_nq, __LINE__, ctx != nullptr);
             }
         }
     }

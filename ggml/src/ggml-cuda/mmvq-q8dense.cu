@@ -942,6 +942,17 @@ static bool q8d_launch_single_or_group_non_sk(
     return q8d_launch_group_nonpers<4, 2>(a, nb, stream);
 }
 
+static bool q8d_ranges_overlap(const ggml_tensor * a, const ggml_tensor * b) {
+    if (a == nullptr || b == nullptr || a->data == nullptr || b->data == nullptr) {
+        return false;
+    }
+    const uintptr_t a0 = (uintptr_t) a->data;
+    const uintptr_t b0 = (uintptr_t) b->data;
+    const uintptr_t a1 = a0 + ggml_nbytes(a);
+    const uintptr_t b1 = b0 + ggml_nbytes(b);
+    return a0 < b1 && b0 < a1;
+}
+
 static bool q8d_src1_dst_ok(const ggml_tensor * src0, const ggml_tensor * src1, const ggml_tensor * dst) {
     if (src1 == nullptr || dst == nullptr || ggml_is_nano_q8mv_skip(dst)) {
         return false;
@@ -981,7 +992,8 @@ bool ggml_cuda_q8dense_mul_mat(
     if (!ggml_cuda_q8dense_weight_ok(src0) || !q8d_src1_dst_ok(src0, src1, dst)) {
         return false;
     }
-    if (src0->data == nullptr || src1->data == nullptr || dst->data == nullptr) {
+    if (src0->data == nullptr || src1->data == nullptr || dst->data == nullptr ||
+            q8d_ranges_overlap(dst, src1)) {
         return false;
     }
 
@@ -1066,6 +1078,14 @@ bool ggml_cuda_q8dense_group(
         }
         total_rows += w->ne[1];
     }
+    for (int k = 0; k < n; ++k) {
+        for (int l = 0; l < n; ++l) {
+            if (q8d_ranges_overlap(dsts[k], dsts[l]->src[1]) ||
+                    (k != l && q8d_ranges_overlap(dsts[k], dsts[l]))) {
+                return false;
+            }
+        }
+    }
     if (check_only) {
         return true;
     }
@@ -1123,7 +1143,8 @@ bool ggml_cuda_q8dense_concat3(
         return false;
     }
     if (w0->data == nullptr || w1->data == nullptr || w2->data == nullptr ||
-            src1->data == nullptr || dst->data == nullptr || ((uintptr_t) src1->data % 16u) != 0u) {
+            src1->data == nullptr || dst->data == nullptr || ((uintptr_t) src1->data % 16u) != 0u ||
+            q8d_ranges_overlap(dst, src1)) {
         return false;
     }
 
