@@ -7779,6 +7779,10 @@ struct test_gated_delta_net : public test_case {
     }
 
     ggml_tensor * build_graph(ggml_context * ctx) override {
+        return build_step(ctx, nullptr);
+    }
+
+    ggml_tensor * build_step(ggml_context * ctx, ggml_tensor * state) {
         ggml_tensor * q;
         ggml_tensor * k;
         ggml_tensor * v;
@@ -7798,7 +7802,9 @@ struct test_gated_delta_net : public test_case {
         const int64_t g_ne0 = kda ? head_size : 1;
         ggml_tensor * g     = ggml_new_tensor_4d(ctx, type, g_ne0, head_count * v_repeat, n_seq_tokens, n_seqs);
         ggml_tensor * beta  = ggml_new_tensor_4d(ctx, type, 1, head_count * v_repeat, n_seq_tokens, n_seqs);
-        ggml_tensor * state = ggml_new_tensor_4d(ctx, type, head_size, head_size, head_count * v_repeat, n_seqs);
+        if (!state) {
+            state = ggml_new_tensor_4d(ctx, type, head_size, head_size, head_count * v_repeat, n_seqs);
+        }
         ggml_set_name(g,     "g");
         ggml_set_name(beta,  "beta");
         ggml_set_name(state, "state");
@@ -7825,24 +7831,119 @@ struct test_gated_delta_net : public test_case {
     }
 };
 
-struct test_gdn_ring_final : public test_gated_delta_net {
-    explicit test_gdn_ring_final(int seqs) : test_gated_delta_net(GGML_TYPE_F32, 2, 128, 3, seqs) {}
-    std::string op_desc(ggml_tensor *) override { return "GATED_DELTA_NET_RING_FINAL"; }
-    ggml_tensor * build_graph(ggml_context * ctx) override {
-        auto * gdn = test_gated_delta_net::build_graph(ctx);
-        gdn->op_params[4] |= GGML_GDN_FLAG_RING_FINAL;
-        const int64_t D = head_size * head_size * head_count;
-        auto * state = ggml_view_2d(ctx, gdn, D, n_seqs, D*sizeof(float), gdn->nb[1]*n_seq_tokens*n_seqs);
-        auto * rows = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, n_seqs);
-        ggml_set_name(rows, "write_rows");
-        auto * cache = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, D, 4*n_seqs);
-        auto * written = ggml_set_rows(ctx, cache, state, rows);
-        return ggml_get_rows(ctx, written, rows);
+struct test_gdn_final : public test_gated_delta_net {
+    const int width;
+    const bool ring;
+    const int64_t D = head_size * head_size * head_count;
+    const int64_t mem_size = n_seqs + 2;
+    const int32_t rows[2] = { 3, 1 };
+    ggml_tensor * cache = nullptr;
+    using count_fn = int64_t (*)(ggml_backend_t, const char *);
+    count_fn count = nullptr;
+    int64_t before = -1;
+
+    test_gdn_final(int seqs, int width, bool ring) :
+        test_gated_delta_net(GGML_TYPE_F32, 2, 128, 3, seqs), width(width), ring(ring) {}
+
+    std::string op_desc(ggml_tensor *) override { return ring ? "GATED_DELTA_NET_RING_FINAL" : "GATED_DELTA_NET_SHIFT_FINAL"; }
+    std::string vars() override { return VARS_TO_STR3(n_seqs, width, n_seq_tokens); }
+    bool run_whole_graph() override { return true; }
+    size_t max_tensors() override { return 32 + 24*width; }
+
+    void before_backend_eval(ggml_backend_t backend) override {
+        auto reg = ggml_backend_dev_backend_reg(ggml_backend_get_device(backend));
+        count = reg ? (count_fn) ggml_backend_reg_get_proc_address(reg, "ggml_backend_cuda_fusion_count") : nullptr;
+        before = count ? count(backend, "gdn_cache_store") : -1;
     }
+
+    bool verify_backend_result(ggml_backend_t backend) override {
+        if (!count && strncmp(ggml_backend_name(backend), "CUDA", 4) != 0) {
+            return true;
+        }
+        const int64_t stores = before < 0 ? -1 : count(backend, "gdn_cache_store") - before;
+        if (stores != width) {
+            printf("expected %d fused snapshot stores, got %" PRId64 " ", width, stores);
+            return false;
+        }
+        return true;
+    }
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        cache = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, D, (width + 1)*mem_size);
+        auto * indices = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, n_seqs);
+        ggml_set_name(indices, "rows");
+        ggml_tensor * older = nullptr;
+        if (!ring) {
+            older = ggml_get_rows(ctx, cache, indices);
+            ggml_build_forward_expand(gf, older);
+        }
+
+        ggml_tensor * state = nullptr;
+        for (int i = 0; i < width; ++i) {
+            auto * gdn = build_step(ctx, state);
+            auto * src = ggml_view_2d(ctx, gdn, D, n_seqs, D*sizeof(float), gdn->nb[1]*n_seq_tokens*n_seqs);
+            if (ring) {
+                gdn->op_params[4] |= GGML_GDN_FLAG_RING_FINAL;
+                ggml_build_forward_expand(gf, ggml_set_rows(ctx, cache, src, indices));
+            } else {
+                // fork: three updates per token, newest group first, with a nonzero cache head.
+                auto * dst = ggml_view_3d(ctx, cache, D, n_seqs, 1, cache->nb[1], mem_size*cache->nb[1],
+                        ((width - 1 - i)*mem_size + 1)*cache->nb[1]);
+                auto * written = ggml_cpy(ctx, src, dst);
+                ggml_build_forward_expand(gf, written);
+                state = ggml_reshape_4d(ctx, written, head_size, head_size, head_count, n_seqs);
+            }
+        }
+        if (older) {
+            auto * dst = ggml_view_3d(ctx, cache, D, n_seqs, 1, cache->nb[1], mem_size*cache->nb[1],
+                    (width*mem_size + 1)*cache->nb[1]);
+            ggml_build_forward_expand(gf, ggml_cpy(ctx, older, dst));
+        }
+        return ggml_dup(ctx, cache);
+    }
+
     void initialize_tensors(ggml_context * ctx) override {
         test_gated_delta_net::initialize_tensors(ctx);
-        const int32_t rows[] = { 3, 1 };
-        ggml_backend_tensor_set(ggml_get_tensor(ctx, "write_rows"), rows, 0, n_seqs*sizeof(int32_t));
+        // Only the first update of each token decays the incoming state.
+        std::vector<float> gates(head_count*n_seq_tokens*n_seqs, 0.0f);
+        for (int s = 0; s < n_seqs; ++s) {
+            std::fill_n(gates.data() + s*head_count*n_seq_tokens, head_count, -0.125f);
+        }
+        for (auto * t = ggml_get_first_tensor(ctx); t; t = ggml_get_next_tensor(ctx, t)) {
+            if (strcmp(t->name, "g") == 0) {
+                ggml_backend_tensor_set(t, gates.data(), 0, ggml_nbytes(t));
+            }
+        }
+        const int32_t shift_rows[] = { 1, 2 };
+        ggml_backend_tensor_set(ggml_get_tensor(ctx, "rows"), ring ? rows : shift_rows, 0, n_seqs*sizeof(int32_t));
+        std::vector<float> data(ggml_nelements(cache));
+        for (int64_t r = 0; r < cache->ne[1]; ++r) {
+            std::fill_n(data.data() + r*D, D, float(100 + r));
+        }
+        ggml_backend_tensor_set(cache, data.data(), 0, ggml_nbytes(cache));
+    }
+
+    double err(const float * a, const float * b, size_t n) override {
+        GGML_ASSERT(n == (size_t) ggml_nelements(cache));
+        double worst = 0;
+        for (int64_t r = 0; r < cache->ne[1]; ++r) {
+            const int64_t cell = r % mem_size;
+            const bool active = ring ? std::find(rows, rows + n_seqs, r) != rows + n_seqs : cell >= 1 && cell <= n_seqs;
+            if (active && (ring || r / mem_size < width)) {
+                if (b[r*D] == float(100 + r)) {
+                    return 1.0;
+                }
+                worst = std::max(worst, nmse(a + r*D, b + r*D, D));
+            } else {
+                const float expected = float(100 + (active ? cell : r));
+                for (int64_t j = 0; j < D; ++j) {
+                    if (a[r*D + j] != expected || b[r*D + j] != expected) {
+                        return 1.0;
+                    }
+                }
+            }
+        }
+        return worst;
     }
 };
 
@@ -42832,7 +42933,10 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     }
 
     for (int seqs : { 1, 2 }) {
-        test_cases.emplace_back(new test_gdn_ring_final(seqs));
+        test_cases.emplace_back(new test_gdn_final(seqs, 1, true));
+        for (int width : { 2, 3, 4, 6, 8 }) {
+            test_cases.emplace_back(new test_gdn_final(seqs, width, false));
+        }
     }
     for (int rows : { 1, 2, 4 }) {
         test_cases.emplace_back(new test_mtp_head_confidence(rows));

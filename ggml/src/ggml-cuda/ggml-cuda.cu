@@ -21122,6 +21122,7 @@ static int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph 
                           __func__, node->name, nodes_to_skip);
 #endif
             ggml_cuda_op_gated_delta_net_fused_cache(*cuda_ctx, node, fused_state_cpy);
+            cuda_ctx->fusion_stats.gdn_cache_store++;
             return nodes_to_skip;
         }
     }
@@ -27710,6 +27711,9 @@ int64_t ggml_backend_cuda_fusion_count(ggml_backend_t backend, const char * name
     }
     if (strcmp(name, "norm_mrope") == 0) {
         return ggml_cuda_norm_mrope_count();
+    }
+    if (strcmp(name, "gdn_cache_store") == 0) {
+        return ctx->fusion_stats.gdn_cache_store;
     }
     if (strcmp(name, "gdn_state_read") == 0) {
         return ctx->fusion_stats.gdn_state_read;
