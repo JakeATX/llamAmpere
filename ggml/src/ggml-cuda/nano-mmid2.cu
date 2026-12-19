@@ -163,6 +163,13 @@ static void nano_mmid2_set_carveout_once(
     dev_mask.fetch_or(bit, std::memory_order_release);
 }
 
+// Shared AIF25_V3 / AIF25_V3_128 sign table (visible to both host stub and device passes)
+[[maybe_unused]]
+__constant__ static const uint32_t c_nano_aif_sign_bits[8] = {
+    0x9e3779b9u, 0x7f4a7c15u, 0xf39cc060u, 0x5ced2a1bu,
+    0x6a09e667u, 0xbb67ae85u, 0x3c6ef372u, 0xa54ff53au
+};
+
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
 
 static __device__ __forceinline__ uint64_t nano_l2_evict_first() {
@@ -277,6 +284,259 @@ static __device__ __forceinline__ int nano_collect_matching_routes(
         acc += __popc(mask);
     }
     return acc;
+}
+
+// =================================================================================================
+// Shared AIF25_V3 / AIF25_V3_128 Device Primitives (bit-exact to aif25v3.cu)
+// =================================================================================================
+static constexpr uint32_t NANO_AIF_MUL      = AIF25_V3_IH3_MUL;
+static constexpr float    NANO_AIF_NEG_BIAS = -AIF25_V3_IH3_BIAS;
+static constexpr int      NANO_AIF_CH_BYTES = AIF25_V3_CHUNK_BYTES;
+static constexpr int      NANO_AIF_SC_BYTES = AIF25_V3_SCALE_BYTES;
+
+template <int SPAN> static constexpr __host__ __device__ int nano_aif_chunks_per_span() { return SPAN / 128; }
+template <int SPAN> static constexpr __host__ __device__ int nano_aif_span_bytes() {
+    return NANO_AIF_SC_BYTES + nano_aif_chunks_per_span<SPAN>() * NANO_AIF_CH_BYTES;
+}
+
+static __device__ __forceinline__ uint32_t nano_aif_prmt(uint32_t a, uint32_t b, uint32_t sel) {
+    uint32_t d;
+    asm("prmt.b32 %0, %1, %2, %3;" : "=r"(d) : "r"(a), "r"(b), "r"(sel));
+    return d;
+}
+
+static __device__ __forceinline__ uint32_t nano_aif_lop3_or_and(uint32_t a, uint32_t b, uint32_t c) {
+    uint32_t d;
+    asm("lop3.b32 %0, %1, %2, %3, 0xF8;" : "=r"(d) : "r"(a), "r"(b), "r"(c));
+    return d;
+}
+
+static __device__ __forceinline__ uint32_t nano_lds_u32(uint32_t addr) {
+    uint32_t v;
+    asm volatile("ld.shared.u32 %0, [%1];" : "=r"(v) : "r"(addr) : "memory");
+    return v;
+}
+
+static __device__ __forceinline__ void nano_aif_mma_m16n8k32_s8(
+        int (&c)[4], const uint32_t (&a)[4], uint32_t b0, uint32_t b1) {
+    asm volatile(
+        "mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32 "
+        "{%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%0, %1, %2, %3};"
+        : "+r"(c[0]), "+r"(c[1]), "+r"(c[2]), "+r"(c[3])
+        : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1)
+        : "memory");
+}
+
+static __device__ __forceinline__ uint32_t nano_aif_decode_quad_ih3(uint32_t s0, uint32_t s1) {
+    const uint32_t p0 = s0 * NANO_AIF_MUL;
+    const uint32_t p1 = s1 * NANO_AIF_MUL;
+    const uint32_t X  = nano_aif_prmt(p0, p1, 0x6723u);
+    const uint32_t B1 = nano_aif_prmt(p0, p1, 0x5511u);
+    const uint32_t g0 = B1 & 0x000F000Fu;
+    const uint32_t g  = nano_aif_lop3_or_and(g0, B1 >> 4, 0x0F000F00u);
+    const uint32_t f0 =  X       & 0x0F0F0F0Fu;
+    const uint32_t f1 = (X >> 4) & 0x0F0F0F0Fu;
+    return f0 + f1 + g;
+}
+
+static __device__ __forceinline__ void nano_aif_decode_window_2q(uint32_t f, uint32_t & q01, uint32_t & q23) {
+    const uint32_t s0 =  f        & 0xFFFFu;
+    const uint32_t s1 = (f >>  5) & 0xFFFFu;
+    const uint32_t s2 = (f >> 10) & 0xFFFFu;
+    const uint32_t s3 = (f >> 15) & 0xFFFFu;
+    q01 = nano_aif_decode_quad_ih3(s0, s1);
+    q23 = nano_aif_decode_quad_ih3(s2, s3);
+}
+
+static __device__ __forceinline__ int nano_aif_eval_row_dp4a(
+        uint32_t wa, uint32_t wb, uint32_t wc, uint32_t wd, uint32_t sh0, int4 x_lo, int4 x_hi) {
+    const uint32_t u0 = __funnelshift_r(wa, wb, sh0);
+    const uint32_t u1 = __funnelshift_r(wb, wc, sh0);
+    const uint32_t u2 = __funnelshift_r(wc, wd, sh0);
+    uint32_t q01, q23;
+    int dp = 0;
+
+    nano_aif_decode_window_2q(u0, q01, q23);
+    dp = __dp4a((int) q01, x_lo.x, dp);
+    dp = __dp4a((int) q23, x_lo.y, dp);
+
+    nano_aif_decode_window_2q(__funnelshift_r(u0, u1, 20u), q01, q23);
+    dp = __dp4a((int) q01, x_lo.z, dp);
+    dp = __dp4a((int) q23, x_lo.w, dp);
+
+    nano_aif_decode_window_2q(__funnelshift_r(u1, u2, 8u), q01, q23);
+    dp = __dp4a((int) q01, x_hi.x, dp);
+    dp = __dp4a((int) q23, x_hi.y, dp);
+
+    nano_aif_decode_window_2q(__funnelshift_r(u1, u2, 28u), q01, q23);
+    dp = __dp4a((int) q01, x_hi.z, dp);
+    dp = __dp4a((int) q23, x_hi.w, dp);
+
+    return dp;
+}
+
+static __device__ __forceinline__ int8_t nano_aif_quant_i8_clamp(float v) {
+    int q = __float2int_rn(v);
+    q = max(-127, min(127, q));
+    return (int8_t) q;
+}
+
+static __device__ __forceinline__ int32_t nano_aif_pack4_i8(int8_t a, int8_t b, int8_t c, int8_t d) {
+    return (int32_t) (
+        ((uint32_t) (uint8_t) a) |
+        ((uint32_t) (uint8_t) b << 8) |
+        ((uint32_t) (uint8_t) c << 16) |
+        ((uint32_t) (uint8_t) d << 24));
+}
+
+template <int RB>
+static __device__ __forceinline__ void nano_aif_warp_fwht(float * v, int lane) {
+    static_assert(RB == 128 || RB == 256, "RB must be 128 or 256");
+    constexpr int VPT = RB / 32;
+#pragma unroll
+    for (int i = 0; i < VPT; i += 2) {
+        const float a = v[i], b = v[i + 1];
+        v[i]     = a + b;
+        v[i + 1] = a - b;
+    }
+#pragma unroll
+    for (int i = 0; i < VPT; i += 4) {
+        const float a0 = v[i],     b0 = v[i + 2];
+        const float a1 = v[i + 1], b1 = v[i + 3];
+        v[i]     = a0 + b0;
+        v[i + 2] = a0 - b0;
+        v[i + 1] = a1 + b1;
+        v[i + 3] = a1 - b1;
+    }
+    if constexpr (VPT == 8) {
+#pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            const float a = v[i], b = v[i + 4];
+            v[i]     = a + b;
+            v[i + 4] = a - b;
+        }
+    }
+#pragma unroll
+    for (int mask = 1; mask < 32; mask <<= 1) {
+        const bool hi = (lane & mask) != 0;
+#pragma unroll
+        for (int i = 0; i < VPT; ++i) {
+            const float other = __shfl_xor_sync(0xffffffffu, v[i], mask);
+            v[i] = other + (hi ? -v[i] : v[i]);
+        }
+    }
+}
+
+// Inline single-warp H128/H256 WHT + transposed Q8_1 quantization into SMEM (bit-exact to k_aif25v3_prep_q8_1).
+template <int SPAN>
+static __device__ __forceinline__ void nano_aif_inline_wht_q8(
+        const float * __restrict__ xp,
+        int8_t      * __restrict__ s_xq_span,
+        float2 & ds0_out,
+        float2 & ds1_out,
+        int lane) {
+    const bool aligned16 = ((((uintptr_t) xp) & 15u) == 0u);
+    if constexpr (SPAN == 128) {
+        const uint32_t sw = c_nano_aif_sign_bits[lane >> 3] >> ((lane & 7) * 4);
+        const float4 f4 = aligned16
+            ? __ldg(reinterpret_cast<const float4 *>(xp + 4 * lane))
+            : make_float4(__ldg(xp + 4 * lane + 0), __ldg(xp + 4 * lane + 1),
+                          __ldg(xp + 4 * lane + 2), __ldg(xp + 4 * lane + 3));
+        float v[4];
+        v[0] = (sw & 1u) ? -f4.x : f4.x;
+        v[1] = (sw & 2u) ? -f4.y : f4.y;
+        v[2] = (sw & 4u) ? -f4.z : f4.z;
+        v[3] = (sw & 8u) ? -f4.w : f4.w;
+        nano_aif_warp_fwht<128>(v, lane);
+        constexpr float norm = 0.08838834764831845f;
+        v[0] *= norm; v[1] *= norm; v[2] *= norm; v[3] *= norm;
+
+        float amax = fmaxf(fmaxf(fabsf(v[0]), fabsf(v[1])), fmaxf(fabsf(v[2]), fabsf(v[3])));
+#pragma unroll
+        for (int o = 16; o > 0; o >>= 1) {
+            amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, o));
+        }
+        const float dx = amax * (1.0f / 127.0f);
+        const float id = (amax > 0.0f) ? (127.0f / amax) : 0.0f;
+        const int8_t q0 = nano_aif_quant_i8_clamp(v[0] * id);
+        const int8_t q1 = nano_aif_quant_i8_clamp(v[1] * id);
+        const int8_t q2 = nano_aif_quant_i8_clamp(v[2] * id);
+        const int8_t q3 = nano_aif_quant_i8_clamp(v[3] * id);
+
+        int32_t * dst_q = reinterpret_cast<int32_t *>(s_xq_span);
+        const int tw = ((lane & 3) << 3) | (lane >> 2);
+        dst_q[tw] = nano_aif_pack4_i8(q0, q1, q2, q3);
+
+        int32_t sum_q = (int32_t) q0 + (int32_t) q1 + (int32_t) q2 + (int32_t) q3;
+#pragma unroll
+        for (int o = 16; o > 0; o >>= 1) {
+            sum_q += __shfl_xor_sync(0xffffffffu, sum_q, o);
+        }
+        const float sx = (float) sum_q * dx;
+        ds0_out = make_float2(__shfl_sync(0xffffffffu, dx, 0), __shfl_sync(0xffffffffu, sx, 0));
+        ds1_out = make_float2(0.0f, 0.0f);
+        __syncwarp();
+    } else {
+        const uint32_t sw = c_nano_aif_sign_bits[lane >> 2] >> ((lane & 3) * 8);
+        const float4 f4a = aligned16
+            ? __ldg(reinterpret_cast<const float4 *>(xp + 8 * lane + 0))
+            : make_float4(__ldg(xp + 8 * lane + 0), __ldg(xp + 8 * lane + 1),
+                          __ldg(xp + 8 * lane + 2), __ldg(xp + 8 * lane + 3));
+        const float4 f4b = aligned16
+            ? __ldg(reinterpret_cast<const float4 *>(xp + 8 * lane + 4))
+            : make_float4(__ldg(xp + 8 * lane + 4), __ldg(xp + 8 * lane + 5),
+                          __ldg(xp + 8 * lane + 6), __ldg(xp + 8 * lane + 7));
+        float v[8];
+        v[0] = (sw &   1u) ? -f4a.x : f4a.x;
+        v[1] = (sw &   2u) ? -f4a.y : f4a.y;
+        v[2] = (sw &   4u) ? -f4a.z : f4a.z;
+        v[3] = (sw &   8u) ? -f4a.w : f4a.w;
+        v[4] = (sw &  16u) ? -f4b.x : f4b.x;
+        v[5] = (sw &  32u) ? -f4b.y : f4b.y;
+        v[6] = (sw &  64u) ? -f4b.z : f4b.z;
+        v[7] = (sw & 128u) ? -f4b.w : f4b.w;
+        nano_aif_warp_fwht<256>(v, lane);
+        constexpr float norm = 0.0625f;
+#pragma unroll
+        for (int i = 0; i < 8; ++i) {
+            v[i] *= norm;
+        }
+
+        float amax = 0.0f;
+#pragma unroll
+        for (int i = 0; i < 8; ++i) {
+            amax = fmaxf(amax, fabsf(v[i]));
+        }
+#pragma unroll
+        for (int o = 8; o > 0; o >>= 1) {
+            amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, o, 16));
+        }
+        const float dx = amax * (1.0f / 127.0f);
+        const float id = (amax > 0.0f) ? (127.0f / amax) : 0.0f;
+        int8_t q[8];
+        int32_t sum_q = 0;
+#pragma unroll
+        for (int i = 0; i < 8; ++i) {
+            q[i] = nano_aif_quant_i8_clamp(v[i] * id);
+            sum_q += (int32_t) q[i];
+        }
+
+        const int ch = lane >> 4;
+        const int kh = (lane & 15) >> 1;
+        const int t0 = (lane & 1) << 1;
+        int32_t * dst_ch = reinterpret_cast<int32_t *>(s_xq_span + ch * 128);
+        dst_ch[(t0 << 3) | kh]       = nano_aif_pack4_i8(q[0], q[1], q[2], q[3]);
+        dst_ch[((t0 | 1) << 3) | kh] = nano_aif_pack4_i8(q[4], q[5], q[6], q[7]);
+
+#pragma unroll
+        for (int o = 8; o > 0; o >>= 1) {
+            sum_q += __shfl_xor_sync(0xffffffffu, sum_q, o, 16);
+        }
+        const float sx = (float) sum_q * dx;
+        ds0_out = make_float2(__shfl_sync(0xffffffffu, dx,  0), __shfl_sync(0xffffffffu, sx,  0));
+        ds1_out = make_float2(__shfl_sync(0xffffffffu, dx, 16), __shfl_sync(0xffffffffu, sx, 16));
+        __syncwarp();
+    }
 }
 
 #endif // __CUDA_ARCH__ >= 800
@@ -1104,7 +1364,534 @@ static bool nano_mmid2_launch_mxfp4_large(
     return true;
 }
 
-static bool nano_mmid2_launch_aif25_small(ggml_backend_cuda_context &, const ggml_tensor *, const ggml_tensor *, const ggml_tensor *, ggml_tensor *, bool) {
+// =================================================================================================
+// LEVER 3: AIF25_V3 / AIF25_V3_128 Small-K Routed-Expert Kernels (nch in {4, 6, 8}, e.g. K=768 UP)
+//   - Single launch (inline WHT256/128 + transposed Q8_1 loaded ONCE into registers across 4 slabs!)
+//   - WARPS = nch (1 warp per 128-col chunk, zero SpanStepper branches, 6 warps/CTA = 48 warps/SM)
+//   - SLABS = 4 (64 rows/CTA) continuous cp.async.cg.16 + L2::evict_first double-buffered pipeline
+//   - N = 1 (dp4a): 0-ULP bit-exact to k_aif25v3_decode_t1<SPAN, true, 3, false> via exact 3-chain sum
+//   - N = 2..8 (IMMA): inline ballot dedup up to n_routes <= 128 (eliminates bucketizer at N=6..8
+//     even on 6000-slot cache pools!), 0-ULP bit-exact to aif25v3_moe_eval_imma8<SPAN, 3>
+// =================================================================================================
+template <int SPAN, int WARPS>
+__global__ void __launch_bounds__(WARPS * 32, (WARPS == 6) ? 6 : (32 / WARPS))
+k_nano_aif25_small_t1(
+        const uint8_t * __restrict__ W_slab,
+        const float   * __restrict__ X,
+        const int32_t * __restrict__ ids,
+        float         * __restrict__ Y,
+        int M, int n_exp, int n_ids, int ne11,
+        int64_t w_nb2, int64_t x_s1, int64_t y_s1) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    constexpr int SLABS   = 4;
+    constexpr int SC_N    = nano_aif_chunks_per_span<SPAN>();
+    constexpr int SP_B    = nano_aif_span_bytes<SPAN>();
+    constexpr int N_SPANS = WARPS / SC_N;
+    static_assert(WARPS % SC_N == 0, "WARPS must be a multiple of chunks_per_span");
+
+    const int ng    = M >> 4;
+    const int slab0 = (int) blockIdx.x * SLABS;
+    const int r0    = (int) blockIdx.y;
+    if (slab0 >= ng || r0 >= n_ids) {
+        return;
+    }
+
+    const int tid  = threadIdx.x;
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+    const int g    = lane >> 2;
+    const int t    = lane & 3;
+    const int slabs_eff = min(SLABS, ng - slab0);
+
+    const int32_t eid = __ldg(ids + r0);
+    if (eid < 0 || eid >= n_exp) {
+        float * y_dst = Y + (int64_t) r0 * y_s1 + (int64_t) slab0 * 16;
+        if (tid < slabs_eff * 16) {
+            y_dst[tid] = 0.0f;
+        }
+        return;
+    }
+
+    if (!nano_is_route_leader(ids, r0, eid, n_ids, n_ids, true, lane)) {
+        return;
+    }
+
+    __shared__ __align__(16) union {
+        uint32_t pay[WARPS][2][16][10]; // 5,120 / 7,680 / 10,240 B
+        float    red[WARPS][SLABS][16][4]; // 4,096 / 6,144 / 8,192 B
+    } u;
+    __shared__ __align__(16) int8_t s_xq[WARPS * 128]; // 512 / 768 / 1,024 B
+    __shared__               float2 s_xds[WARPS];      //  32 /  48 /    64 B
+    __shared__               int    s_routes[NANO_MMID2_MAX_ROUTES];
+    __shared__               int    s_total_m;
+
+    if (warp == 0) {
+        const int cnt = nano_collect_matching_routes(ids, r0, n_ids, eid, n_ids, n_ids, true, lane, s_routes);
+        if (lane == 0) {
+            s_total_m = cnt;
+        }
+    }
+    __syncthreads();
+
+    const int total_m   = s_total_m;
+    const bool bcast_x  = (ne11 == 1);
+    const int n_passes  = bcast_x ? 1 : total_m;
+
+    constexpr uint32_t SB = 640u;
+    const uint32_t sh0    = (uint32_t) (t & 1) << 4;
+    const int w_base      = (t * 5) >> 1;
+    const int w3_idx      = (w_base + 3 == 10) ? 0 : (w_base + 3);
+    const bool is_lane8   = (lane < 8);
+    const float bias_t    = (t == 0) ? NANO_AIF_NEG_BIAS : 0.0f;
+    const uint64_t l2_pol = nano_l2_evict_first();
+
+    const uint32_t sm_cp0 = static_cast<uint32_t>(__cvta_generic_to_shared(&u.pay[warp][0][0][0])) + lane * 16u;
+    const uint32_t sm_cp1 = static_cast<uint32_t>(__cvta_generic_to_shared(&u.pay[warp][0][0][0])) + 512u + lane * 16u;
+    const uint32_t sm_wa  = static_cast<uint32_t>(__cvta_generic_to_shared(&u.pay[warp][0][g][w_base]));
+    const uint32_t sm_wd  = static_cast<uint32_t>(__cvta_generic_to_shared(&u.pay[warp][0][g][w3_idx]));
+
+    const int sp_idx          = warp / SC_N;
+    const int sub_idx         = warp % SC_N;
+    const int64_t slab_stride = (int64_t) N_SPANS * SP_B;
+    const uint8_t * slab_base = W_slab + (int64_t) eid * w_nb2 + (int64_t) slab0 * slab_stride;
+    const int64_t sc_off      = (int64_t) sp_idx * SP_B;
+    const int64_t pay_off     = sc_off + NANO_AIF_SC_BYTES + (int64_t) sub_idx * NANO_AIF_CH_BYTES;
+
+    for (int p = 0; p < n_passes; ++p) {
+        const int rt0 = s_routes[p];
+        const float * x_row = X + (bcast_x ? 0 : (int64_t) (rt0 % ne11) * x_s1);
+
+        // Inline WHT + transposed Q8_1 into SMEM (warps 0..N_SPANS-1 in parallel)
+        if (warp < N_SPANS) {
+            float2 ds0, ds1;
+            nano_aif_inline_wht_q8<SPAN>(x_row + (int64_t) warp * SPAN, s_xq + warp * SPAN, ds0, ds1, lane);
+            if (lane == 0) {
+                s_xds[warp * SC_N] = ds0;
+                if constexpr (SC_N == 2) {
+                    s_xds[warp * SC_N + 1] = ds1;
+                }
+            }
+        }
+        __syncthreads();
+
+        // Load this warp's chunk activation ONCE into registers across all 4 slabs
+        const int4   x_lo = *reinterpret_cast<const int4 *>(s_xq + warp * 128 + t * 32 +  0);
+        const int4   x_hi = *reinterpret_cast<const int4 *>(s_xq + warp * 128 + t * 32 + 16);
+        const float2 ds   = s_xds[warp];
+
+        // Prologue: issue slab 0 payload via cp.async.cg.16 + L2::evict_first
+        {
+            const uint8_t * pp = slab_base + pay_off;
+            nano_cp_async_cg16_ef(sm_cp0, pp + lane * 16, l2_pol);
+            if (is_lane8) {
+                nano_cp_async_cg16_ef(sm_cp1, pp + 512 + lane * 16, l2_pol);
+            }
+            nano_cp_async_commit();
+        }
+
+        float a0_0 = 0.0f, a1_0 = 0.0f;
+        float a0_1 = 0.0f, a1_1 = 0.0f;
+        float a0_2 = 0.0f, a1_2 = 0.0f;
+        float a0_3 = 0.0f, a1_3 = 0.0f;
+
+        auto eval_slab = [&](int s_idx, float & out0, float & out1) {
+            const uint32_t off = (uint32_t) (s_idx & 1) * SB;
+            const uint32_t nxt = (uint32_t) ((s_idx ^ 1) & 1) * SB;
+            const half * sp = reinterpret_cast<const half *>(slab_base + (int64_t) s_idx * slab_stride + sc_off);
+            const float wsc0 = __half2float(__ldg(&sp[g]));
+            const float wsc1 = __half2float(__ldg(&sp[g + 8]));
+
+            nano_cp_async_wait<0>();
+            nano_warpsync_all();
+
+            if (s_idx + 1 < slabs_eff) {
+                const uint8_t * pp_nxt = slab_base + (int64_t) (s_idx + 1) * slab_stride + pay_off;
+                nano_cp_async_cg16_ef(sm_cp0 + nxt, pp_nxt + lane * 16, l2_pol);
+                if (is_lane8) {
+                    nano_cp_async_cg16_ef(sm_cp1 + nxt, pp_nxt + 512 + lane * 16, l2_pol);
+                }
+                nano_cp_async_commit();
+            }
+
+            const int dp0 = nano_aif_eval_row_dp4a(
+                nano_lds_u32(sm_wa + off), nano_lds_u32(sm_wa + off + 4u),
+                nano_lds_u32(sm_wa + off + 8u), nano_lds_u32(sm_wd + off), sh0, x_lo, x_hi);
+            const int dp1 = nano_aif_eval_row_dp4a(
+                nano_lds_u32(sm_wa + off + 320u), nano_lds_u32(sm_wa + off + 324u),
+                nano_lds_u32(sm_wa + off + 328u), nano_lds_u32(sm_wd + off + 320u), sh0, x_lo, x_hi);
+
+            out0 = wsc0 * __fmaf_rn(ds.y, bias_t, (float) dp0 * ds.x);
+            out1 = wsc1 * __fmaf_rn(ds.y, bias_t, (float) dp1 * ds.x);
+        };
+
+        eval_slab(0, a0_0, a1_0);
+        if (slabs_eff > 1) eval_slab(1, a0_1, a1_1);
+        if (slabs_eff > 2) eval_slab(2, a0_2, a1_2);
+        if (slabs_eff > 3) eval_slab(3, a0_3, a1_3);
+
+        // Reuse u.pay as u.red for exact 3-chain reduction matching k_aif25v3_decode_t1<SPAN, true, 3, false>
+        __syncthreads();
+        u.red[warp][0][g][t]     = a0_0; u.red[warp][0][g + 8][t] = a1_0;
+        if (slabs_eff > 1) { u.red[warp][1][g][t] = a0_1; u.red[warp][1][g + 8][t] = a1_1; }
+        if (slabs_eff > 2) { u.red[warp][2][g][t] = a0_2; u.red[warp][2][g + 8][t] = a1_2; }
+        if (slabs_eff > 3) { u.red[warp][3][g][t] = a0_3; u.red[warp][3][g + 8][t] = a1_3; }
+        __syncthreads();
+
+        if (tid < slabs_eff * 16) {
+            const int s_i = tid >> 4;
+            const int r_i = tid & 15;
+            float sum = 0.0f;
+#pragma unroll
+            for (int vw = 0; vw < 3; ++vw) {
+                float q0 = 0.0f, q1 = 0.0f, q2 = 0.0f, q3 = 0.0f;
+#pragma unroll
+                for (int ch = vw; ch < WARPS; ch += 3) {
+                    q0 += u.red[ch][s_i][r_i][0];
+                    q1 += u.red[ch][s_i][r_i][1];
+                    q2 += u.red[ch][s_i][r_i][2];
+                    q3 += u.red[ch][s_i][r_i][3];
+                }
+                sum += q0 + q1 + q2 + q3;
+            }
+            const int out_row = (slab0 + s_i) * 16 + r_i;
+            if (bcast_x) {
+                for (int mi = 0; mi < total_m; ++mi) {
+                    Y[(int64_t) s_routes[mi] * y_s1 + out_row] = sum;
+                }
+            } else {
+                Y[(int64_t) rt0 * y_s1 + out_row] = sum;
+            }
+        }
+        if (p + 1 < n_passes) {
+            __syncthreads();
+        }
+    }
+#else
+    (void) W_slab; (void) X; (void) ids; (void) Y;
+    (void) M; (void) n_exp; (void) n_ids; (void) ne11;
+    (void) w_nb2; (void) x_s1; (void) y_s1;
+#endif
+}
+
+template <int SPAN, int WARPS>
+__global__ void __launch_bounds__(WARPS * 32, (WARPS == 6) ? 6 : (32 / WARPS))
+k_nano_aif25_small_tn(
+        const uint8_t * __restrict__ W_slab,
+        const float   * __restrict__ X,
+        const int32_t * __restrict__ ids,
+        float         * __restrict__ Y,
+        int M, int n_exp, int n_ids, int n_tok, int ne11,
+        int64_t w_nb2, int64_t x_s1, int64_t x_s2,
+        int64_t y_s1, int64_t y_s2, int ids_stride) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    constexpr int SLABS   = 4;
+    constexpr int SC_N    = nano_aif_chunks_per_span<SPAN>();
+    constexpr int SP_B    = nano_aif_span_bytes<SPAN>();
+    constexpr int N_SPANS = WARPS / SC_N;
+    static_assert(WARPS % SC_N == 0, "WARPS must be a multiple of chunks_per_span");
+
+    const int ng       = M >> 4;
+    const int slab0    = (int) blockIdx.x * SLABS;
+    const int r0       = (int) blockIdx.y;
+    const int n_routes = n_ids * n_tok;
+    if (slab0 >= ng || r0 >= n_routes) {
+        return;
+    }
+
+    const int tid  = threadIdx.x;
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+    const int g    = lane >> 2;
+    const int t    = lane & 3;
+    const int slabs_eff   = min(SLABS, ng - slab0);
+    const bool ids_contig = (ids_stride == n_ids);
+
+    const int32_t eid = nano_read_exp(ids, r0, n_ids, ids_stride, ids_contig);
+    if (eid < 0 || eid >= n_exp) {
+        const int s0 = r0 % n_ids;
+        const int t0 = r0 / n_ids;
+        float * y_dst = Y + (int64_t) s0 * y_s1 + (int64_t) t0 * y_s2 + (int64_t) slab0 * 16;
+        if (tid < slabs_eff * 16) {
+            y_dst[tid] = 0.0f;
+        }
+        return;
+    }
+
+    if (!nano_is_route_leader(ids, r0, eid, n_ids, ids_stride, ids_contig, lane)) {
+        return;
+    }
+
+    __shared__ __align__(16) union {
+        uint32_t pay[WARPS][2][16][10]; // 5,120 / 7,680 / 10,240 B
+        float    out[WARPS][2][8][16];  // 4,096 / 6,144 /  8,192 B (2 slabs per pair)
+    } u;
+    __shared__ __align__(16) int8_t        s_xq[WARPS * 128]; // 512 / 768 / 1,024 B
+    __shared__               float2        s_xds[WARPS];
+    __shared__               int           s_routes[NANO_MMID2_MAX_ROUTES];
+    __shared__               const float * s_xptrs[8];
+    __shared__               int64_t       s_yoff[8];
+    __shared__               int           s_total_m;
+
+    if (warp == 0) {
+        const int cnt = nano_collect_matching_routes(ids, r0, n_routes, eid, n_ids, ids_stride, ids_contig, lane, s_routes);
+        if (lane == 0) {
+            s_total_m = cnt;
+        }
+    }
+    __syncthreads();
+
+    const int total_m     = s_total_m;
+    constexpr uint32_t SB = 640u;
+    const uint32_t sh0    = (uint32_t) (t & 1) << 4;
+    const int w_base      = (t * 5) >> 1;
+    const int w3_idx      = (w_base + 3 == 10) ? 0 : (w_base + 3);
+    const bool is_lane8   = (lane < 8);
+    const uint64_t l2_pol = nano_l2_evict_first();
+
+    const uint32_t sm_cp0 = static_cast<uint32_t>(__cvta_generic_to_shared(&u.pay[warp][0][0][0])) + lane * 16u;
+    const uint32_t sm_cp1 = static_cast<uint32_t>(__cvta_generic_to_shared(&u.pay[warp][0][0][0])) + 512u + lane * 16u;
+    const uint32_t sm_wa  = static_cast<uint32_t>(__cvta_generic_to_shared(&u.pay[warp][0][g][w_base]));
+    const uint32_t sm_wd  = static_cast<uint32_t>(__cvta_generic_to_shared(&u.pay[warp][0][g][w3_idx]));
+
+    const int sp_idx          = warp / SC_N;
+    const int sub_idx         = warp % SC_N;
+    const int64_t slab_stride = (int64_t) N_SPANS * SP_B;
+    const uint8_t * slab_base = W_slab + (int64_t) eid * w_nb2 + (int64_t) slab0 * slab_stride;
+    const int64_t sc_off      = (int64_t) sp_idx * SP_B;
+    const int64_t pay_off     = sc_off + NANO_AIF_SC_BYTES + (int64_t) sub_idx * NANO_AIF_CH_BYTES;
+
+    for (int done = 0; done < total_m; done += 8) {
+        const int cnt = min(8, total_m - done);
+
+        if (tid < cnt) {
+            const int rt     = s_routes[done + tid];
+            const int rs     = rt % n_ids;
+            const int rt_tok = rt / n_ids;
+            s_yoff[tid]  = (int64_t) rs * y_s1 + (int64_t) rt_tok * y_s2;
+            s_xptrs[tid] = X + (int64_t) (rs % ne11) * x_s1 + (int64_t) rt_tok * x_s2;
+        }
+        __syncthreads();
+
+        // Prepare IMMA B-operand registers (xb_lo, xb_hi, ds0, ds1) ONCE across all 4 slabs!
+        uint4  xb_lo = make_uint4(0u, 0u, 0u, 0u);
+        uint4  xb_hi = make_uint4(0u, 0u, 0u, 0u);
+        float2 ds0   = make_float2(0.0f, 0.0f);
+        float2 ds1   = make_float2(0.0f, 0.0f);
+
+        for (int r = 0; r < cnt; ++r) {
+            if (warp < N_SPANS) {
+                float2 r_ds0, r_ds1;
+                nano_aif_inline_wht_q8<SPAN>(s_xptrs[r] + (int64_t) warp * SPAN, s_xq + warp * SPAN, r_ds0, r_ds1, lane);
+                if (lane == 0) {
+                    s_xds[warp * SC_N] = r_ds0;
+                    if constexpr (SC_N == 2) {
+                        s_xds[warp * SC_N + 1] = r_ds1;
+                    }
+                }
+            }
+            __syncthreads();
+            if (g == r) {
+                xb_lo = *reinterpret_cast<const uint4 *>(s_xq + warp * 128 + t * 32 +  0);
+                xb_hi = *reinterpret_cast<const uint4 *>(s_xq + warp * 128 + t * 32 + 16);
+            }
+            if (t * 2 == r) {
+                ds0 = s_xds[warp];
+            }
+            if (t * 2 + 1 == r) {
+                ds1 = s_xds[warp];
+            }
+            __syncthreads();
+        }
+
+        // Process slabs in 2 pairs of 2 slabs -> peak 8 accumulators + 0 extra SMEM!
+        for (int s_base = 0; s_base < slabs_eff; s_base += 2) {
+            const int sp_cnt = min(2, slabs_eff - s_base);
+
+            // Prologue: issue slab s_base
+            {
+                const uint8_t * pp = slab_base + (int64_t) s_base * slab_stride + pay_off;
+                nano_cp_async_cg16_ef(sm_cp0, pp + lane * 16, l2_pol);
+                if (is_lane8) {
+                    nano_cp_async_cg16_ef(sm_cp1, pp + 512 + lane * 16, l2_pol);
+                }
+                nano_cp_async_commit();
+            }
+
+            float acc0[4] = { 0.0f, 0.0f, 0.0f, 0.0f };
+            float acc1[4] = { 0.0f, 0.0f, 0.0f, 0.0f };
+
+            auto eval_imma_slab = [&](int loc, float (&acc)[4]) {
+                const int s_idx = s_base + loc;
+                const uint32_t off = (uint32_t) (loc & 1) * SB;
+                const uint32_t nxt = (uint32_t) ((loc ^ 1) & 1) * SB;
+                const half * sp = reinterpret_cast<const half *>(slab_base + (int64_t) s_idx * slab_stride + sc_off);
+                const float wsc0 = __half2float(__ldg(&sp[g]));
+                const float wsc1 = __half2float(__ldg(&sp[g + 8]));
+
+                nano_cp_async_wait<0>();
+                nano_warpsync_all();
+
+                if (loc + 1 < sp_cnt) {
+                    const uint8_t * pp_nxt = slab_base + (int64_t) (s_idx + 1) * slab_stride + pay_off;
+                    nano_cp_async_cg16_ef(sm_cp0 + nxt, pp_nxt + lane * 16, l2_pol);
+                    if (is_lane8) {
+                        nano_cp_async_cg16_ef(sm_cp1 + nxt, pp_nxt + 512 + lane * 16, l2_pol);
+                    }
+                    nano_cp_async_commit();
+                }
+
+                const uint32_t a0 = nano_lds_u32(sm_wa + off),        b0 = nano_lds_u32(sm_wa + off + 4u);
+                const uint32_t c0 = nano_lds_u32(sm_wa + off + 8u),   d0 = nano_lds_u32(sm_wd + off);
+                const uint32_t u0_0 = __funnelshift_r(a0, b0, sh0);
+                const uint32_t u1_0 = __funnelshift_r(b0, c0, sh0);
+                const uint32_t u2_0 = __funnelshift_r(c0, d0, sh0);
+
+                const uint32_t a1 = nano_lds_u32(sm_wa + off + 320u), b1 = nano_lds_u32(sm_wa + off + 324u);
+                const uint32_t c1 = nano_lds_u32(sm_wa + off + 328u), d1 = nano_lds_u32(sm_wd + off + 320u);
+                const uint32_t u0_1 = __funnelshift_r(a1, b1, sh0);
+                const uint32_t u1_1 = __funnelshift_r(b1, c1, sh0);
+                const uint32_t u2_1 = __funnelshift_r(c1, d1, sh0);
+
+                int c[4] = { 0, 0, 0, 0 };
+                uint32_t fa[4];
+
+                nano_aif_decode_window_2q(u0_0, fa[0], fa[2]);
+                nano_aif_decode_window_2q(u0_1, fa[1], fa[3]);
+                nano_aif_mma_m16n8k32_s8(c, fa, xb_lo.x, xb_lo.y);
+
+                nano_aif_decode_window_2q(__funnelshift_r(u0_0, u1_0, 20u), fa[0], fa[2]);
+                nano_aif_decode_window_2q(__funnelshift_r(u0_1, u1_1, 20u), fa[1], fa[3]);
+                nano_aif_mma_m16n8k32_s8(c, fa, xb_lo.z, xb_lo.w);
+
+                nano_aif_decode_window_2q(__funnelshift_r(u1_0, u2_0, 8u), fa[0], fa[2]);
+                nano_aif_decode_window_2q(__funnelshift_r(u1_1, u2_1, 8u), fa[1], fa[3]);
+                nano_aif_mma_m16n8k32_s8(c, fa, xb_hi.x, xb_hi.y);
+
+                nano_aif_decode_window_2q(__funnelshift_r(u1_0, u2_0, 28u), fa[0], fa[2]);
+                nano_aif_decode_window_2q(__funnelshift_r(u1_1, u2_1, 28u), fa[1], fa[3]);
+                nano_aif_mma_m16n8k32_s8(c, fa, xb_hi.z, xb_hi.w);
+
+                acc[0] = wsc0 * __fmaf_rn(ds0.y, NANO_AIF_NEG_BIAS, (float) c[0] * ds0.x);
+                acc[1] = wsc0 * __fmaf_rn(ds1.y, NANO_AIF_NEG_BIAS, (float) c[1] * ds1.x);
+                acc[2] = wsc1 * __fmaf_rn(ds0.y, NANO_AIF_NEG_BIAS, (float) c[2] * ds0.x);
+                acc[3] = wsc1 * __fmaf_rn(ds1.y, NANO_AIF_NEG_BIAS, (float) c[3] * ds1.x);
+            };
+
+            eval_imma_slab(0, acc0);
+            if (sp_cnt > 1) {
+                eval_imma_slab(1, acc1);
+            }
+
+            __syncthreads();
+            u.out[warp][0][t * 2 + 0][g]     = acc0[0];
+            u.out[warp][0][t * 2 + 1][g]     = acc0[1];
+            u.out[warp][0][t * 2 + 0][g + 8] = acc0[2];
+            u.out[warp][0][t * 2 + 1][g + 8] = acc0[3];
+            if (sp_cnt > 1) {
+                u.out[warp][1][t * 2 + 0][g]     = acc1[0];
+                u.out[warp][1][t * 2 + 1][g]     = acc1[1];
+                u.out[warp][1][t * 2 + 0][g + 8] = acc1[2];
+                u.out[warp][1][t * 2 + 1][g + 8] = acc1[3];
+            }
+            __syncthreads();
+
+            // Exact 3-chain reduction matching aif25v3_moe_eval_imma8<SPAN, 3>
+            const int total_out = sp_cnt * cnt * 16;
+            for (int idx = tid; idx < total_out; idx += WARPS * 32) {
+                const int row   = idx & 15;
+                const int tmp_i = idx >> 4;
+                const int n_loc = tmp_i % cnt;
+                const int loc   = tmp_i / cnt;
+                float tot = 0.0f;
+#pragma unroll
+                for (int vw = 0; vw < 3; ++vw) {
+                    float chain = 0.0f;
+#pragma unroll
+                    for (int ch = vw; ch < WARPS; ch += 3) {
+                        chain += u.out[ch][loc][n_loc][row];
+                    }
+                    tot += chain;
+                }
+                Y[s_yoff[n_loc] + (int64_t) (slab0 + s_base + loc) * 16 + row] = tot;
+            }
+
+            if (s_base + 2 < slabs_eff) {
+                __syncthreads();
+            }
+        }
+
+        if (done + 8 < total_m) {
+            __syncthreads();
+        }
+    }
+#else
+    (void) W_slab; (void) X; (void) ids; (void) Y;
+    (void) M; (void) n_exp; (void) n_ids; (void) n_tok; (void) ne11;
+    (void) w_nb2; (void) x_s1; (void) x_s2; (void) y_s1; (void) y_s2; (void) ids_stride;
+#endif
+}
+
+template <int SPAN, int WARPS>
+static void nano_mmid2_launch_aif25_small_inst(
+        ggml_backend_cuda_context & ctx,
+        const ggml_tensor * src0,
+        const ggml_tensor * src1,
+        const ggml_tensor * ids,
+        ggml_tensor * dst,
+        bool multi_tok) {
+    const int M        = (int) src0->ne[1];
+    const int n_exp    = (int) src0->ne[2];
+    const int n_ids    = (int) ids->ne[0];
+    const int n_tok    = (int) ids->ne[1];
+    const int ne11     = (int) src1->ne[1];
+    const int ng       = M >> 4;
+    const int n_routes = n_ids * n_tok;
+
+    const int64_t w_nb2  = (int64_t) src0->nb[2];
+    const int64_t x_s1   = (int64_t) (src1->nb[1] / sizeof(float));
+    const int64_t x_s2   = (int64_t) (src1->nb[2] / sizeof(float));
+    const int64_t y_s1   = (int64_t) (dst->nb[1] / sizeof(float));
+    const int64_t y_s2   = (int64_t) (dst->nb[2] / sizeof(float));
+    const int ids_stride = (int) (ids->nb[1] / sizeof(int32_t));
+    cudaStream_t stream  = ctx.stream();
+
+    const dim3 grid((unsigned) ((ng + 3) / 4), (unsigned) n_routes);
+    if (multi_tok) {
+        static std::atomic<uint32_t> co{0};
+        nano_mmid2_set_carveout_once(co, ctx.device, (const void *) k_nano_aif25_small_tn<SPAN, WARPS>,
+                                     (int) cudaSharedmemCarveoutMaxShared, stream);
+        k_nano_aif25_small_tn<SPAN, WARPS><<<grid, WARPS * 32, 0, stream>>>(
+            (const uint8_t *) src0->data, (const float *) src1->data, (const int32_t *) ids->data,
+            (float *) dst->data, M, n_exp, n_ids, n_tok, ne11, w_nb2, x_s1, x_s2, y_s1, y_s2, ids_stride);
+    } else {
+        static std::atomic<uint32_t> co{0};
+        nano_mmid2_set_carveout_once(co, ctx.device, (const void *) k_nano_aif25_small_t1<SPAN, WARPS>,
+                                     (int) cudaSharedmemCarveoutMaxShared, stream);
+        k_nano_aif25_small_t1<SPAN, WARPS><<<grid, WARPS * 32, 0, stream>>>(
+            (const uint8_t *) src0->data, (const float *) src1->data, (const int32_t *) ids->data,
+            (float *) dst->data, M, n_exp, n_ids, ne11, w_nb2, x_s1, y_s1);
+    }
+    CUDA_CHECK(cudaGetLastError());
+}
+
+static bool nano_mmid2_launch_aif25_small(
+        ggml_backend_cuda_context & ctx,
+        const ggml_tensor * src0,
+        const ggml_tensor * src1,
+        const ggml_tensor * ids,
+        ggml_tensor * dst,
+        bool multi_tok) {
+    const int span = ggml_aif25_v3_span(src0->type);
+    const int nch  = (int) (src0->ne[0] >> 7);
+    if (span == 256) {
+        if (nch == 4) { nano_mmid2_launch_aif25_small_inst<256, 4>(ctx, src0, src1, ids, dst, multi_tok); return true; }
+        if (nch == 6) { nano_mmid2_launch_aif25_small_inst<256, 6>(ctx, src0, src1, ids, dst, multi_tok); return true; }
+        if (nch == 8) { nano_mmid2_launch_aif25_small_inst<256, 8>(ctx, src0, src1, ids, dst, multi_tok); return true; }
+    } else if (span == 128) {
+        if (nch == 4) { nano_mmid2_launch_aif25_small_inst<128, 4>(ctx, src0, src1, ids, dst, multi_tok); return true; }
+        if (nch == 6) { nano_mmid2_launch_aif25_small_inst<128, 6>(ctx, src0, src1, ids, dst, multi_tok); return true; }
+        if (nch == 8) { nano_mmid2_launch_aif25_small_inst<128, 8>(ctx, src0, src1, ids, dst, multi_tok); return true; }
+    }
     return false;
 }
 
