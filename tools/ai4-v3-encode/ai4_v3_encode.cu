@@ -1080,12 +1080,13 @@ static __global__ void __launch_bounds__(256, 3) k_v3_aif25_encode_chunk128(
         float * __restrict__ q_out,           // [M, 128] decoded q (u - 22.5) in rotated col order
         uint32_t * __restrict__ w10_out,      // [M, 10] packed circular stream words
         uint8_t * __restrict__ arg_ws, const aif25_edges * __restrict__ edges,
-        int64_t M, int sub_blk_w) {
+        int64_t M, int sub_blk_w, const uint8_t * reuse = nullptr) {
     __shared__ v3_aif25_smem S;
     const int tid = threadIdx.x;
     uint8_t * arg_cta = arg_ws + (size_t) blockIdx.x * 64u * 2048u;
 
     for (int row = (int) blockIdx.x; row < (int) M; row += (int) gridDim.x) {
+        if (reuse && reuse[row]) continue;
         const float d_cur = d_row[row];
         if (d_cur <= 0.0f) {
             if (tid < 128) q_out[(size_t) row * 128u + tid] = 0.0f;
@@ -1232,7 +1233,7 @@ static __global__ void __launch_bounds__(128) k_v3_mm_make_target(
         const float * __restrict__ G_mat,   // E @ S_ch [M, 128]
         const float * __restrict__ SG_mat,  // G @ S_ch [M, 128]
         float * __restrict__ Z_out,         // [M, 128]
-        float inv_lam, float inv_lam_cap, int64_t M) {
+        float inv_lam, float inv_lam_cap, int64_t M, uint8_t * reuse = nullptr) {
     __shared__ float s_red[8];
     const int64_t row = blockIdx.x;
     const int tid = threadIdx.x;
@@ -1251,7 +1252,13 @@ static __global__ void __launch_bounds__(128) k_v3_mm_make_target(
     const float tgsg = s_red[4] + s_red[5] + s_red[6] + s_red[7];
     float alpha = (tgsg > 1e-24f && tgg > 0.0f) ? __fdiv_rn(tgg, tgsg) : inv_lam;
     if (inv_lam_cap > 0.0f && alpha > inv_lam_cap) alpha = inv_lam_cap;
-    Z_out[row * 128 + tid] = d_row[row] * q_best[row * 128 + tid] - alpha * gv;
+    const float z = d_row[row] * q_best[row * 128 + tid] - alpha * gv;
+    if (reuse) {
+        // A rejected update can leave the target unchanged, but the step cap can also change between iterations.
+        const int same = __syncthreads_and(__float_as_uint(z) == __float_as_uint(Z_out[row * 128 + tid]));
+        if (tid == 0) reuse[row] = (uint8_t) same;
+    }
+    Z_out[row * 128 + tid] = z;
 }
 
 static __global__ void __launch_bounds__(128) k_v3_mm_accept_if_better(
@@ -3307,6 +3314,7 @@ static int gpu_encode_impl(
     float * d_Ecand = nullptr, * d_Gcand = nullptr, * d_SG = nullptr, * d_Z = nullptr;
     float * d_SQ_span = nullptr, * d_SY_span = nullptr;
     aif25_edges * d_edges = nullptr;
+    uint8_t * d_reuse = nullptr;
     float * d_aitk_mscr = nullptr, * d_aitk_adj = nullptr;
     uint64_t * d_aitk_qpack = nullptr;
     uint16_t * d_cur_du = nullptr, * d_best_du = nullptr;
@@ -3425,6 +3433,7 @@ static int gpu_encode_impl(
         k_v3_aif25_edges<<<32, 256>>>(d_edges);
         V3_CU_CHECK(cudaGetLastError());
         if (use_ldlq) {
+            if (opts.mm_iters > 1) V3_CU_CHECK(gpu_scope.alloc(&d_reuse, (size_t) M_chunk));
             V3_CU_CHECK(gpu_scope.alloc(&d_qf, chunk_elems * sizeof(float)));
             V3_CU_CHECK(gpu_scope.alloc(&d_drow, (size_t) M_chunk * sizeof(float)));
             V3_CU_CHECK(gpu_scope.alloc(&d_Yspan_save, (size_t) M_chunk * (size_t) span * sizeof(float)));
@@ -3762,10 +3771,11 @@ static int gpu_encode_impl(
                                     V3_CUBLAS_CHECK(cublasSgemm(cublas, CUBLAS_OP_N, CUBLAS_OP_N, 128, (int) M_cur, 128,
                                                                 &one, d_Sch, 128, d_Gbest, 128, &zero, d_SG, 128));
                                     const float cap = (it == 0) ? (inv_lam / 0.85f) : 0.0f;
-                                    k_v3_mm_make_target<<<(unsigned) M_cur, 128>>>(d_qbest, d_drow, d_Gbest, d_SG, d_Z, inv_lam, cap, M_cur);
+                                    uint8_t * reuse = it > 0 ? d_reuse : nullptr;
+                                    k_v3_mm_make_target<<<(unsigned) M_cur, 128>>>(d_qbest, d_drow, d_Gbest, d_SG, d_Z, inv_lam, cap, M_cur, reuse);
                                     k_v3_aif25_encode_chunk128<<<max_ctas, 256>>>(
                                         d_Z, 128, 0, d_drow, nullptr, nullptr, nullptr, d_qcand, d_w10cand,
-                                        d_arg, d_edges, M_cur, 0);
+                                        d_arg, d_edges, M_cur, 0, reuse);
                                     k_v3_compute_chunk_err<<<(unsigned) M_cur, 128>>>(d_Y, K, ch * 128, d_qcand, d_drow, d_Ecand, M_cur, 1.0f);
                                     V3_CUBLAS_CHECK(cublasSgemm(cublas, CUBLAS_OP_N, CUBLAS_OP_N, 128, (int) M_cur, 128,
                                                                 &one, d_Sch, 128, d_Ecand, 128, &zero, d_Gcand, 128));
