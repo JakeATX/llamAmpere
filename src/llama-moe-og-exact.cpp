@@ -321,12 +321,12 @@ bool llama_moe_og_exact_validate_op(const ggml_tensor * op) {
     if (ring_i == 0 || layer < 0 || n_slots <= 0 || n_used <= 0 || !exact_map_valid(map, row)) {
         return false;
     }
-    if (op_mode == GGML_MOE_OG_MODE_SLOTS) {
+    if (op_mode == GGML_MOE_OG_MODE_SLOTS || op_mode == GGML_MOE_OG_EARLY) {
         if (!exact_ctrl_valid(ctrl, GGML_MOE_OG_CTRL_BYTES) || ids->type != GGML_TYPE_I32) {
             return false;
         }
         const int64_t n_ids = ggml_nelements(ids);
-        return n_ids >= 1 && n_ids <= GGML_MOE_OG_MAX_IDS && (n_ids % n_used) == 0 && ggml_nelements(op) == n_ids;
+        return n_ids >= 1 && n_ids <= GGML_MOE_OG_RECORD_IDS && (n_ids % n_used) == 0 && ggml_nelements(op) == n_ids;
     }
     if (op_mode == GGML_MOE_OG_MODE_PF_SUBMIT) {
         if (!exact_ctrl_valid(ctrl, GGML_MOE_OG_CTRL_BYTES)) {

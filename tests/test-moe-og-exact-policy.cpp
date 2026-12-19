@@ -1706,6 +1706,12 @@ int main() {
         CHECK(out_rec.layer == 3 && out_rec.n_ids == 4 && out_rec.ids[3] == 44);
         CHECK(ggml_moe_og_poll_ext(ring.get(), nullptr, 1, &out_rec, &out_ext) == 1);
         CHECK(out_ext.flags == 0 && out_ext.n_guaranteed == 0 && out_ext.n_skip_prefix == 0);
+        ring->rec[1].n_ids = 80;
+        ring->rec[1].n_used = 10;
+        ring->rec[1].ids[79] = 37;
+        CHECK(ggml_moe_og_poll(ring.get(), 1, &out_rec) == 1 && out_rec.ids[79] == 37);
+        ring->rec[1].ids[79] = 38;
+        CHECK(ggml_moe_og_poll_ext(ring.get(), ext.get(), 1, &out_rec, &out_ext) == 1 && out_rec.ids[79] == 38);
 
         ext->proto_tag            = GGML_MOE_OG_PROTO_TAG_V2;
         ext->vstage_slots         = 30;
@@ -1771,6 +1777,13 @@ int main() {
         ggml_tensor * up_bank    = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, 32, 1, 64);
         ggml_tensor * small_bank = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, 32, 1, 16); // < n_slots=64
         void * fake_ring         = (void *) (uintptr_t) 0x12345678ULL;
+
+        ggml_tensor * wide_ids = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, 80);
+        ggml_tensor * wide = ggml_moe_og_slots(ctx, wide_ids, map_ok, ctrl_64, fake_ring, 0, 0, 64, 10, 5000);
+        CHECK(llama_moe_og_exact_validate_op(wide));
+        wide->op_params[5] = GGML_MOE_OG_EARLY;
+        CHECK(GGML_MOE_OG_EARLY == 7 && llama_moe_og_exact_validate_op(wide));
+        CHECK(!llama_moe_og_exact_build_verify(ctx, wide_ids, map_ok, ctrl_128, fake_ring, 0, 0, 64, 10, 5000, 1, dn_bank, up_bank));
 
         // Valid BEGIN and VERIFY nodes pass validate_op
         ggml_tensor * beg_ok = llama_moe_og_exact_build_begin(ctx, ids_ok, map_ok, ctrl_128, fake_ring, 3, 7, 64, 10, 5000, dn_bank, up_bank, nullptr, true);
