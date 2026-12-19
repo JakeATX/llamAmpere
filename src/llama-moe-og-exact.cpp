@@ -243,14 +243,16 @@ void llama_moe_og_exact_log_summary(const ggml_moe_og_exact_stats * stats) {
     const double   avg_plan_us   = miss_layers ? ((double) stats->plan_wait_ns / (double) miss_layers) / 1000.0 : 0.0;
     const double   avg_copy_us   = miss_layers ? ((double) stats->copy_ns / (double) miss_layers) / 1000.0 : 0.0;
     const double   avg_win_us    = layers ? ((double) stats->overlap_window_ns / (double) layers) / 1000.0 : 0.0;
+    const double   avg_stall_us  = miss_layers ? ((double) stats->wait_stall_ns / (double) miss_layers) / 1000.0 : 0.0;
+    const double   avg_ustall_us = up_tot ? ((double) stats->up_wait_stall_ns / (double) up_tot) / 1000.0 : 0.0;
     const double   eff_gbps      = stats->copy_ns ? ((double) stats->copied_bytes / (double) stats->copy_ns) : 0.0;
 
     LLAMA_LOG_WARN("llama_moe_og_exact: [NANO-EXACT-PF] layers=%llu (all_hit=%llu, miss_layers=%llu) "
             "cache_hits=%llu/%llu (%.2f%%) misses=%llu exact_hits=%llu/%llu (%.1f%%) still_missing=%llu "
-            "copied_experts=%llu copied_bytes=%llu (%.1f MiB, %.0f B/miss) "
+            "copied_experts=%llu copied_descs=%llu copied_bytes=%llu (%.1f MiB, %.0f B/miss) "
             "hidden_layers=%llu/%llu (%.1f%% ready_before_wait, waited=%llu) "
             "up_hidden=%llu/%llu (%.1f%%) "
-            "avg_us(window=%.1f, plan=%.1f, copy=%.1f, eff=%.1f GB/s) errors=%llu\n",
+            "avg_us(window=%.1f, plan=%.1f, copy=%.1f, stall=%.1f, up_stall=%.1f, eff=%.1f GB/s) errors=%llu\n",
             (unsigned long long) layers,
             (unsigned long long) stats->layers_all_hit,
             (unsigned long long) miss_layers,
@@ -263,6 +265,7 @@ void llama_moe_og_exact_log_summary(const ggml_moe_og_exact_stats * stats) {
             exact_cov_pct,
             (unsigned long long) stats->still_missing,
             (unsigned long long) stats->copied_experts,
+            (unsigned long long) stats->copied_descs,
             (unsigned long long) stats->copied_bytes,
             mib,
             bytes_per_m,
@@ -276,6 +279,8 @@ void llama_moe_og_exact_log_summary(const ggml_moe_og_exact_stats * stats) {
             avg_win_us,
             avg_plan_us,
             avg_copy_us,
+            avg_stall_us,
+            avg_ustall_us,
             eff_gbps,
             (unsigned long long) stats->errors);
 }

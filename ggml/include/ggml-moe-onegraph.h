@@ -53,19 +53,21 @@ struct ggml_moe_og_exact_stats {
     uint64_t layers_with_miss;     // layer visits with >= 1 non-resident expert
     uint64_t cache_hits;           // distinct routed experts already resident in VRAM at EXACT_BEGIN
     uint64_t misses;               // distinct non-resident routed experts planned at EXACT_BEGIN
-    uint64_t exact_hits;           // missing experts copied by exact-PF and verified resident at final WAIT
-    uint64_t still_missing;        // missing experts still unresolved at final WAIT (0 in healthy runs)
-    uint64_t copied_experts;       // missing experts copied over PCIe by k_moe_og_exact_copy (== misses)
-    uint64_t copied_bytes;         // bytes copied over PCIe by k_moe_og_exact_copy (== misses * expert_bytes)
-    uint64_t ready_before_wait;    // miss layers whose full copy finished >15 us before final WAIT arrived
-    uint64_t waited_layers;        // miss layers where final WAIT waited on remaining copy tail
-    uint64_t up_ready_before_wait; // projection-pipelined miss layers whose up/gate slice finished before WAIT_UP
-    uint64_t up_waited_layers;     // projection-pipelined miss layers where WAIT_UP waited on up/gate slice
+    uint64_t exact_hits;           // missing experts validated pre-clamp & physically copied before final WAIT
+    uint64_t still_missing;        // missing experts unresolved (timeout or protocol error; 0 in healthy runs)
+    uint64_t copied_experts;       // missing experts whose physical copy descriptors executed (== misses)
+    uint64_t copied_descs;         // actual physical copy descriptors (bytes > 0) executed by k_moe_og_exact_copy
+    uint64_t copied_bytes;         // actual physical bytes copied by k_moe_og_exact_copy (== misses * expert_bytes)
+    uint64_t ready_before_wait;    // miss layers where t_arrive_dn >= t_cpdone (measured before cudaStreamWaitEvent)
+    uint64_t waited_layers;        // miss layers where t_arrive_dn < t_cpdone (main stream actually stalled)
+    uint64_t up_ready_before_wait; // projection-pipelined miss layers where t_arrive_up >= t_up_done
+    uint64_t up_waited_layers;     // projection-pipelined miss layers where t_arrive_up < t_up_done
     uint64_t plan_wait_ns;         // GPU ns spent waiting for host LRU plan on exact copy stream
     uint64_t copy_ns;              // GPU ns spent copying missing experts on exact copy stream
-    uint64_t overlap_window_ns;    // GPU ns elapsed between EXACT_BEGIN and final WAIT across compute stream
+    uint64_t overlap_window_ns;    // GPU ns from EXACT_BEGIN to pre-wait arrival (t_arrive_dn - t_begin)
+    uint64_t wait_stall_ns;        // GPU ns actually stalled at final cudaStreamWaitEvent (t_join - t_arrive_dn)
+    uint64_t up_wait_stall_ns;     // GPU ns actually stalled at WAIT_UP cudaStreamWaitEvent (t_join_up - t_arrive_up)
     uint64_t errors;               // timeout or protocol errors (0 in healthy runs)
-    uint64_t pad0;
 };
 
 // Async layer-ahead expert prefetch (non-blocking copy stream, ping-pong bank tail slots)
@@ -162,10 +164,12 @@ struct ggml_moe_og_ring {
     struct ggml_moe_og_rec rec[GGML_MOE_OG_RING];
 };
 
-// ctrl tensor (device memory, at least GGML_MOE_OG_CTRL_BYTES), u64 words written by the GPU: [0] sequence counter,
-// [1] sequence number of the current lookup, [2] its state (0 all hits, 1 served miss, 2 timed out),
-// [3] async prefetch sequence counter, [4] async prefetch stamp counter
-#define GGML_MOE_OG_CTRL_BYTES 64
+// ctrl tensor (device memory, at least GGML_MOE_OG_CTRL_BYTES), u64 words written by the GPU:
+//   [0] sequence counter, [1] current lookup seq, [2] state (0 all hits, 1 served miss, 2 error/timeout),
+//   [3] legacy PF seq, [4] legacy PF stamp / exact-PF t_up_done, [5] exact-PF t_begin, [6] exact-PF t_copy/t_cpdone,
+//   [7] exact-PF (n_misses_u | cta_done<<32), [8] exact-PF pre-clamp unresolved count,
+//   [9] exact-PF t_arrive_up, [10] exact-PF t_arrive_dn, [11] exact-PF copied_descs_layer, [12] exact-PF copied_bytes_layer
+#define GGML_MOE_OG_CTRL_BYTES 128
 
 // Host-side atomics on the ring words: release store, acquire load, acquire fence, and set-if-zero (seq_cst).
 #if defined(_MSC_VER) && !defined(__clang__)

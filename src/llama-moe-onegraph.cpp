@@ -669,6 +669,56 @@ void llama_moe_og::run() {
                     bad = true;
                     reason |= 2;
                 }
+                // B2: reject an exact-miss response that fails to satisfy its request (inverse inconsistency check).
+                // On a real miss (rec.need != 0): copies must be non-empty, every active route must resolve to an
+                // owned permanent slot or a uniquely owned temporary staging slot (verify mode), never an empty sentinel.
+                if (rec.need && !bad) {
+                    const bool is_verify = (rec.flags & GGML_MOE_OG_REC_VERIFY) != 0;
+                    if (!changed || copies.empty() || !have_row || (is_verify && !has_out_slots)) {
+                        bad = true;
+                        reason |= 64;
+                    } else if (is_verify) {
+                        int32_t stage_owner[GGML_MOE_OG_MAX_IDS];
+                        const int32_t max_vs = std::min<int32_t>(vstage_slots, GGML_MOE_OG_MAX_IDS);
+                        for (int32_t j = 0; j < max_vs; ++j) {
+                            stage_owner[j] = -1;
+                        }
+                        for (int32_t i = 0; i < n_id_save; ++i) {
+                            const int32_t e = rec.ids[i];
+                            if (e < 0 || e >= n_expert || pre_slots[i] < 0) {
+                                if (out_slots_buf[i] >= 0) { bad = true; reason |= 64; bad_k = e; bad_v = out_slots_buf[i]; break; }
+                                continue;
+                            }
+                            const int32_t s_out = out_slots_buf[i];
+                            const int32_t t_slot = table[(size_t) rec.row * n_expert + e];
+                            if (s_out < 0 || s_out >= rec.n_slots + max_vs) {
+                                bad = true; reason |= 64; bad_k = e; bad_v = s_out; break;
+                            }
+                            if (s_out < rec.n_slots) {
+                                if (t_slot != s_out) {
+                                    bad = true; reason |= 64; bad_k = e; bad_v = s_out; break;
+                                }
+                            } else {
+                                const int32_t si = s_out - rec.n_slots;
+                                if (t_slot < rec.n_slots || (stage_owner[si] >= 0 && stage_owner[si] != e)) {
+                                    bad = true; reason |= 64; bad_k = e; bad_v = s_out; break;
+                                }
+                                stage_owner[si] = e;
+                            }
+                        }
+                    } else {
+                        for (int32_t i = 0; i < n_id_save; ++i) {
+                            const int32_t e = rec.ids[i];
+                            if (e < 0 || e >= n_expert || pre_slots[i] < 0) {
+                                continue;
+                            }
+                            const int32_t t_slot = table[(size_t) rec.row * n_expert + e];
+                            if (t_slot < 0 || t_slot >= rec.n_slots) {
+                                bad = true; reason |= 64; bad_k = e; bad_v = t_slot; break;
+                            }
+                        }
+                    }
+                }
                 if (copies.size() > GGML_MOE_OG_MAX_COPY) {
                     bad = true;
                     reason |= 4;
