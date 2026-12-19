@@ -207,6 +207,7 @@
 #include "ggml-cuda/ait-mm.cuh"
 #include "ggml-cuda/ait-pf-do.cuh"
 #include "ggml-cuda/ait-fuse.cuh"
+#include "ggml-cuda/g15-fuse.cuh"
 #include "ggml-cuda/exl3.cuh"
 #include "ggml-cuda/chain.cuh"
 #include "ggml-cuda/pad_reflect_1d.cuh"
@@ -13667,6 +13668,100 @@ static int ggml_cuda_try_exl3_ffn_bridge(ggml_backend_cuda_context & ctx, ggml_c
     return 3;
 }
 
+
+// [G15FUSE] LLAMA_G15_FUSE=1 (default off); technique adapted from alesha-pro (MIT), Muse Glimmer 1.5 sm_86 engine.
+// Shared q8_1 claim: the first MMVQ consumer of act (node i_act) reads the activation the fused kernel wrote.
+static void * ggml_cuda_g15_claim_q8(ggml_backend_cuda_context & ctx, const ggml_cgraph * cgraph, const int i_act,
+                                     const ggml_tensor * act, ggml_type & q8_type, const ggml_cgraph * look_graph,
+                                     const int look_skip_begin, const int look_skip_end) {
+    q8_type = GGML_TYPE_COUNT;
+    const ggml_type consumer = ggml_cuda_add_rms_q8_consumer_type(ctx, look_graph ? look_graph : cgraph, i_act,
+                                                                  look_skip_begin, look_skip_end);
+    if (consumer == GGML_TYPE_COUNT) {
+        return nullptr;
+    }
+    const int64_t ne10_padded = GGML_PAD(act->ne[0], MATRIX_ROW_PADDING);
+    const size_t  q8_bytes    = act->ne[3]*act->ne[2] * act->ne[1]*ne10_padded * sizeof(block_q8_1)/QK8_1;
+    if (!ggml_cuda_q8_cacheable(ctx, q8_bytes)) {
+        return nullptr;
+    }
+    q8_type = consumer;
+    return ggml_cuda_q8_cache_claim(ctx, act, consumer, q8_bytes, ne10_padded);
+}
+
+// RMS_NORM, MUL(post), ADD(res), RMS_NORM, MUL(gain) at nodes i..i+4; the ADD output (residual) is kept. Returns nodes to skip.
+static int ggml_cuda_try_g15_sandwich(ggml_backend_cuda_context & ctx, ggml_cgraph * cgraph, const int i,
+                                      const ggml_cgraph * look_graph = nullptr,
+                                      const int look_skip_begin = -1, const int look_skip_end = -1) {
+    if (!ggml_cuda_g15_fuse_on() || ggml_cuda_ai_fuse_act_enabled() || i + 4 >= cgraph->n_nodes) {
+        return 0;
+    }
+    ggml_tensor * n[5] = { cgraph->nodes[i], cgraph->nodes[i + 1], cgraph->nodes[i + 2], cgraph->nodes[i + 3], cgraph->nodes[i + 4] };
+    if (!ggml_cuda_g15_sandwich_ok(n[0], n[1], n[2], n[3], n[4])) {
+        return 0;
+    }
+    if (!ggml_can_fuse_subgraph(cgraph, i, { GGML_OP_RMS_NORM, GGML_OP_MUL, GGML_OP_ADD, GGML_OP_RMS_NORM, GGML_OP_MUL }, { i + 2, i + 4 })) {
+        return 0;
+    }
+    ggml_type q8_type = GGML_TYPE_COUNT;
+    void * q8 = ggml_cuda_g15_claim_q8(ctx, cgraph, i + 4, n[4], q8_type, look_graph, look_skip_begin, look_skip_end);
+    ggml_cuda_g15_sandwich(ctx, n[0], n[1], n[2], n[3], n[4], q8, q8_type);
+    static bool logged = false;
+    if (!logged) {
+        logged = true;
+        GGML_LOG_INFO("%s: G15 sandwich norm fusion on (q8 %s)\n", __func__, q8 ? "yes" : "no");
+    }
+    return 4;
+}
+
+// GLU(SWIGLU, split) at node i that also writes the q8_1 activation of its first MMVQ consumer (the down projection).
+static bool ggml_cuda_try_g15_glu(ggml_backend_cuda_context & ctx, ggml_cgraph * cgraph, const int i,
+                                  const ggml_cgraph * look_graph = nullptr) {
+    if (!ggml_cuda_g15_fuse_on() || ggml_cuda_ai_fuse_act_enabled()) {
+        return false;
+    }
+    ggml_tensor * glu = cgraph->nodes[i];
+    if (glu->op != GGML_OP_GLU || ggml_get_glu_op(glu) != GGML_GLU_OP_SWIGLU || glu->src[1] == nullptr ||
+            !ggml_cuda_g15_ew_ok(glu->src[0], glu->src[1], glu)) {
+        return false;
+    }
+    ggml_type q8_type = GGML_TYPE_COUNT;
+    void * q8 = ggml_cuda_g15_claim_q8(ctx, cgraph, i, glu, q8_type, look_graph, -1, -1);
+    if (q8 == nullptr) {
+        return false;   // no q8_1 consumer: the unfused GLU kernel is as good
+    }
+    ggml_cuda_g15_ew_q8(ctx, 0, glu->src[0], glu->src[1], glu, q8, q8_type);
+    return true;
+}
+
+// UNARY(SILU/SIGMOID) at i + MUL at i+1 (attention output gate) that also writes the consumer's q8_1 activation.
+static bool ggml_cuda_try_g15_unary_mul(ggml_backend_cuda_context & ctx, ggml_cgraph * cgraph, const int i,
+                                        const ggml_cgraph * look_graph, const int look_skip_begin, const int look_skip_end) {
+    if (!ggml_cuda_g15_fuse_on() || ggml_cuda_ai_fuse_act_enabled() || i + 1 >= cgraph->n_nodes) {
+        return false;
+    }
+    ggml_tensor * un  = cgraph->nodes[i];
+    ggml_tensor * mul = cgraph->nodes[i + 1];
+    if (un->op != GGML_OP_UNARY || mul->op != GGML_OP_MUL || (mul->src[0] != un && mul->src[1] != un)) {
+        return false;
+    }
+    const ggml_unary_op uop = ggml_get_unary_op(un);
+    if (uop != GGML_UNARY_OP_SIGMOID && uop != GGML_UNARY_OP_SILU) {
+        return false;
+    }
+    const ggml_tensor * other = mul->src[0] == un ? mul->src[1] : mul->src[0];
+    if (!ggml_cuda_g15_ew_ok(un->src[0], other, mul)) {
+        return false;
+    }
+    ggml_type q8_type = GGML_TYPE_COUNT;
+    void * q8 = ggml_cuda_g15_claim_q8(ctx, cgraph, i + 1, mul, q8_type, look_graph, look_skip_begin, look_skip_end);
+    if (q8 == nullptr) {
+        return false;
+    }
+    ggml_cuda_g15_ew_q8(ctx, uop == GGML_UNARY_OP_SIGMOID ? 1 : 0, un->src[0], other, mul, q8, q8_type);
+    return true;
+}
+
 // [#136] EXL3 glue folding, default on, GGML_CUDA_EXL3_GLUE_FOLD=0 turns it off (bit-identical; see ggml_cuda_exl3_glue_fold_enabled and
 // tests/test-exl3-glue-fold.cpp). At node i:
 //   [RMS_NORM, MUL(gamma)] -> EXL3 linear j: the norm kernel also writes the linear's glued fp16 input;
@@ -22733,6 +22828,13 @@ static int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph 
         return fused_node_count - 1;
     }
 
+    if (node->op == GGML_OP_RMS_NORM) {
+        const int n_g15 = ggml_cuda_try_g15_sandwich(*cuda_ctx, cgraph, i, look_graph, look_skip_begin, look_skip_end);
+        if (n_g15 > 0) {
+            return n_g15;
+        }
+    }
+
     // Two RMS_NORM+MUL pairs joined by a dim-0 CONCAT over one row (the MTP block input
     // e_norm ++ h_norm): each fused norm writes its half of the concat output directly and the
     // concat copy is not run. Same kernels and inputs as the unfused path, so the bytes match.
@@ -22812,7 +22914,8 @@ static int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph 
     if (ggml_cuda_can_fuse(cgraph, i, { GGML_OP_UNARY, GGML_OP_MUL }, { GGML_UNARY_OP_SILU }) ||
         ggml_cuda_can_fuse(cgraph, i, { GGML_OP_UNARY, GGML_OP_MUL }, { GGML_UNARY_OP_SIGMOID }) ||
         ggml_cuda_can_fuse(cgraph, i, { GGML_OP_UNARY, GGML_OP_MUL }, { GGML_UNARY_OP_SOFTPLUS })) {
-        if (!ggml_cuda_try_swiglu_ait(*cuda_ctx, cgraph, i, look_graph, look_skip_begin, look_skip_end)) {
+        if (!ggml_cuda_try_swiglu_ait(*cuda_ctx, cgraph, i, look_graph, look_skip_begin, look_skip_end) &&
+                !ggml_cuda_try_g15_unary_mul(*cuda_ctx, cgraph, i, look_graph, look_skip_begin, look_skip_end)) {
             ggml_cuda_op_unary_mul(*cuda_ctx, node, cgraph->nodes[i + 1]);
         }
         return 1;
@@ -25396,6 +25499,10 @@ static bool ggml_cuda_graph_evaluate_and_capture(
                             gdn_look ? cgraph : nullptr,
                             gdn_look ? shexp_runs[shexp_next].begin : -1,
                             gdn_look ? shexp_runs[shexp_next].end   : -1);
+                }
+                // [G15FUSE] GLU that also writes its MMVQ consumer's q8_1 activation (LLAMA_G15_FUSE=1)
+                if (!ok && node->op == GGML_OP_GLU && !head2_nofuse && !ggml_cuda_fusion_disabled() && !is_concurrent_event_active) {
+                    ok = ggml_cuda_try_g15_glu(*cuda_ctx, &fusion_graph, i, gdn_look ? cgraph : nullptr);
                 }
                 // [Q4_ATTN_OUT_PREP] Fused 1-warp TURBO_WHT(plain256) + QWEN4_ATTN_GATE_MUL(256) + AI65 S128 prep
                 int aop_skip = 0;
