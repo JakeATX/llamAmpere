@@ -107,10 +107,7 @@ bool ggml_cuda_q8dense_enabled() {
 #if defined(GGML_USE_HIP) || defined(GGML_USE_MUSA)
     return false;
 #else
-    static const bool on = [] {
-        const char * e = getenv("LLAMA_NANO_Q8MV");
-        return e != nullptr && e[0] != '\0' && strcmp(e, "0") != 0;
-    }();
+    static const bool on = ggml_nano_q8mv_parse_env(getenv("LLAMA_NANO_Q8MV"));
     return on;
 #endif
 }
@@ -119,10 +116,7 @@ bool ggml_cuda_q8dense_splitk_enabled() {
 #if defined(GGML_USE_HIP) || defined(GGML_USE_MUSA)
     return false;
 #else
-    static const bool on = [] {
-        const char * e = getenv("LLAMA_NANO_Q8MV_SPLITK");
-        return e != nullptr && e[0] != '\0' && strcmp(e, "0") != 0;
-    }();
+    static const bool on = ggml_nano_q8mv_parse_env(getenv("LLAMA_NANO_Q8MV_SPLITK"));
     return on;
 #endif
 }

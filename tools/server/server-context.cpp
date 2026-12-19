@@ -29,6 +29,7 @@
 #include "llama.h"
 #include "llama-cpp.h"
 #include "ggml-cpp.h"
+#include "ggml-nano-q8mv.h"
 #include "gguf.h"
 #include "src/llama-ext.h"
 #include "log.h"
@@ -4143,6 +4144,14 @@ private:
         for (const char * name : env_names) {
             if (const char * v = getenv(name)) {
                 add(name, v);
+            }
+        }
+        // NANO-CLIMB unit A: single-token Q8_0 x q8_1 mat-vec changes activation rounding;
+        // emit normalized active state only so off state preserves existing prompt-cache keys.
+        if (ggml_nano_q8mv_parse_env(getenv("LLAMA_NANO_Q8MV"))) {
+            add("LLAMA_NANO_Q8MV", "1");
+            if (ggml_nano_q8mv_parse_env(getenv("LLAMA_NANO_Q8MV_SPLITK"))) {
+                add("LLAMA_NANO_Q8MV_SPLITK", "1");
             }
         }
         // Effective SJ-KVaRN sealer iterations: emit only when SJ-KVaRN is active and != legacy 16
