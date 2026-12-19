@@ -360,6 +360,139 @@ static inline uint32_t ggml_nano_q8mv_wstable_env(const char * v) {
     return (uint32_t) (x & 0x1FFu);
 }
 
+static inline int ggml_nano_q8mv_mu_groups_env(const char * v) {
+    // Matches ggml-cuda.cu:5246 (ggml_cuda_mu_env_mode).
+    const int x = v != NULL ? atoi(v) : 0;
+    return (x == 1 || x == 2) ? x : 0;
+}
+
+static inline int ggml_nano_q8mv_mmq_few_env(const char * v) {
+    // Matches ggml-cuda.cu:5333 (ggml_cuda_mmq_few_mode).
+    if (v == NULL || v[0] == '\0' || strcmp(v, "0") == 0) {
+        return 0;
+    }
+    if (strcmp(v, "1") == 0) { return 1; }
+    if (strcmp(v, "2") == 0) { return 2; }
+    if (strcmp(v, "draft") == 0)  { return 3; }
+    if (strcmp(v, "draftx") == 0) { return 4; }
+    return 0;
+}
+
+static inline int ggml_nano_q8mv_mmq_exact_env(const char * v) {
+    // Matches ggml-cuda.cu:5361 (ggml_cuda_mmq_exact_mode).
+    if (v == NULL || v[0] == '\0' || strcmp(v, "0") == 0) {
+        return 0;
+    }
+    if (strcmp(v, "1") == 0) { return 1; }
+    if (strcmp(v, "2") == 0) { return 2; }
+    return 0;
+}
+
+// Matches mmvq.cu:681-695 (GGML_MMVQ_NMAX="q8_0=3,q6_K=5"):
+// exact comma-separated name=atoll(val) entries with first-match-wins per type name.
+// Canonicalizes distinct type entries in sorted order into (count, FNV-1a hash);
+// falls back to hashing the full raw string if > 64 entries or a name exceeds 31 bytes.
+static inline void ggml_nano_q8mv_mmvq_nmax_hash(const char * v, int * out_count, uint64_t * out_hash) {
+    struct nmax_ent_c { char name[32]; long long val; };
+    if (out_count != NULL) { *out_count = 0; }
+    if (out_hash  != NULL) { *out_hash  = 0ull; }
+    if (v == NULL || v[0] == '\0') {
+        return;
+    }
+    struct nmax_ent_c ents[64];
+    int n_ent = 0;
+    bool overflow = false;
+    const char * p = v;
+    while (*p != '\0') {
+        const char * end = p;
+        while (*end != '\0' && *end != ',') { ++end; }
+        const char * eq = p;
+        while (eq < end && *eq != '=') { ++eq; }
+        if (eq < end && eq > p) {
+            const size_t nlen = (size_t) (eq - p);
+            if (nlen >= sizeof(ents[0].name)) {
+                overflow = true;
+            } else {
+                char nm[32];
+                memcpy(nm, p, nlen);
+                nm[nlen] = '\0';
+                // First matching entry for a type name wins (exact mmvq.cu loop order).
+                bool seen = false;
+                for (int i = 0; i < n_ent; ++i) {
+                    if (strcmp(ents[i].name, nm) == 0) {
+                        seen = true;
+                        break;
+                    }
+                }
+                if (!seen) {
+                    if (n_ent < 64) {
+                        memcpy(ents[n_ent].name, nm, nlen + 1);
+                        ents[n_ent].val = strtoll(eq + 1, NULL, 10);
+                        ++n_ent;
+                    } else {
+                        overflow = true;
+                    }
+                }
+            }
+        }
+        p = (*end == ',') ? (end + 1) : end;
+    }
+    if (overflow) {
+        uint64_t h = 0xcbf29ce484222325ull;
+        for (const char * q = v; *q != '\0'; ++q) {
+            h ^= (uint64_t) (unsigned char) *q;
+            h *= 0x100000001b3ull;
+        }
+        if (out_count != NULL) { *out_count = -1; }
+        if (out_hash  != NULL) { *out_hash  = h == 0ull ? 1ull : h; }
+        return;
+    }
+    if (n_ent == 0) {
+        return;
+    }
+    for (int i = 1; i < n_ent; ++i) {
+        struct nmax_ent_c cur = ents[i];
+        int j = i - 1;
+        while (j >= 0 && strcmp(ents[j].name, cur.name) > 0) {
+            ents[j + 1] = ents[j];
+            --j;
+        }
+        ents[j + 1] = cur;
+    }
+    uint64_t h = 0xcbf29ce484222325ull;
+    for (int i = 0; i < n_ent; ++i) {
+        for (const char * q = ents[i].name; *q != '\0'; ++q) {
+            h ^= (uint64_t) (unsigned char) *q;
+            h *= 0x100000001b3ull;
+        }
+        h ^= (uint64_t) '='; h *= 0x100000001b3ull;
+        h ^= (uint64_t) ents[i].val; h *= 0x100000001b3ull;
+        h ^= (uint64_t) ','; h *= 0x100000001b3ull;
+    }
+    if (out_count != NULL) { *out_count = n_ent; }
+    if (out_hash  != NULL) { *out_hash  = h == 0ull ? 1ull : h; }
+}
+
+// Mirrors mmvq.cu:681-705 for GGML_TYPE_Q8_0 on Ampere (default MMVQ_MAX_BATCH_SIZE = 8).
+static inline bool ggml_nano_q8mv_mmvq_allows_q8(const char * nmax_spec, int64_t ne11) {
+    if (nmax_spec != NULL && nmax_spec[0] != '\0') {
+        const char * tn = "q8_0";
+        const size_t tl = 4;
+        const char * p = nmax_spec;
+        while (*p != '\0') {
+            const char * end = p;
+            while (*end != '\0' && *end != ',') { ++end; }
+            const char * eq = p;
+            while (eq < end && *eq != '=') { ++eq; }
+            if (eq < end && (size_t) (eq - p) == tl && memcmp(p, tn, tl) == 0) {
+                return ne11 <= (int64_t) strtoll(eq + 1, NULL, 10);
+            }
+            p = (*end == ',') ? (end + 1) : end;
+        }
+    }
+    return ne11 <= 8;
+}
+
 // Matches q8tc.cu:38-71 (q8tc_m1_sel) when GGML_CUDA_Q8TC=2.
 // Parses valid "<kind>[lo[-hi]]" entries (kind in {g,o,q,f,d}, lo <= hi), deduplicates and
 // sorts up to 64 selectors for order-independent canonical hashing, and writes count + FNV-1a hash.
@@ -481,6 +614,11 @@ struct ggml_nano_q8mv_env_inputs {
     const char * nk_mint;
     const char * nk_head_path;
     const char * wstable;
+    const char * mu_groups;
+    const char * mu_groups_draft;
+    const char * mmvq_nmax;
+    const char * mmq_few;
+    const char * mmq_exact;
 };
 
 struct ggml_nano_q8mv_effective_state {
@@ -523,6 +661,12 @@ struct ggml_nano_q8mv_effective_state {
     int      nk_mint;
     int      nk_head_path;
     uint32_t wstable_mask;
+    int      mu_groups;
+    int      mu_groups_draft;
+    int      mmvq_nmax_count;
+    uint64_t mmvq_nmax_hash;
+    int      mmq_few;
+    int      mmq_exact;
 };
 
 static inline struct ggml_nano_q8mv_env_inputs ggml_nano_q8mv_read_env_inputs(void) {
@@ -563,6 +707,11 @@ static inline struct ggml_nano_q8mv_env_inputs ggml_nano_q8mv_read_env_inputs(vo
     in.nk_mint          = getenv("GGML_CUDA_NK_DENSE_TC_MINT");
     in.nk_head_path     = getenv("GGML_CUDA_NK_DENSE_TC_HEAD_PATH");
     in.wstable          = getenv("GGML_CUDA_WSTABLE");
+    in.mu_groups        = getenv("GGML_CUDA_MU_GROUPS");
+    in.mu_groups_draft  = getenv("GGML_CUDA_MU_GROUPS_DRAFT");
+    in.mmvq_nmax        = getenv("GGML_MMVQ_NMAX");
+    in.mmq_few          = getenv("GGML_CUDA_MMQ_FEW");
+    in.mmq_exact        = getenv("GGML_CUDA_MMQ_EXACT");
     return in;
 }
 
@@ -597,7 +746,9 @@ static inline struct ggml_nano_q8mv_effective_state ggml_nano_q8mv_eval_env(
     st.q8a16_on       = ggml_nano_q8mv_atoi_def_on(in->q8a16);
     st.q8a16_maxt     = st.q8a16_on ? ggml_nano_q8mv_q8a16_maxt_env(in->q8a16_maxt) : 0;
     st.q8a16_moe      = st.q8a16_on && ggml_nano_q8mv_atoi_def_off(in->q8a16_moe);
-    st.q8tc_mode      = st.q8a16_on ? ggml_nano_q8mv_q8tc_mode_env(in->q8tc) : 0;
+    // Do NOT gate Q8TC selectors on q8a16_on: wide Q8TC dispatch (ggml_cuda_q8tc_w32_mul_mat
+    // and ggml_cuda_q8tc_wide at ggml-cuda.cu:5786-5799) runs independently of GGML_CUDA_Q8A16.
+    st.q8tc_mode      = ggml_nano_q8mv_q8tc_mode_env(in->q8tc);
     st.q8tc_mint      = st.q8tc_mode != 0 ? ggml_nano_q8mv_q8tc_mint_env(in->q8tc_mint) : 0;
     if (st.q8tc_mode == 2) {
         ggml_nano_q8mv_q8tc_m1_hash(in->q8tc_m1, &st.q8tc_m1_count, &st.q8tc_m1_hash);
@@ -613,14 +764,19 @@ static inline struct ggml_nano_q8mv_effective_state ggml_nano_q8mv_eval_env(
     st.q8tc_db_head   = st.q8tc_mode != 0 && st.q8tc_db != 0 && ggml_nano_q8mv_atoi_def_off(in->q8tc_db_head);
     st.q8tc_sk        = st.q8tc_mode != 0 && ggml_nano_q8mv_eq1_env(in->q8tc_sk);
     st.q8tc_mu        = st.q8tc_mode != 0 && ggml_nano_q8mv_eq1_env(in->q8tc_mu);
-    st.q8tc_w32       = st.q8tc_mode != 0 && !raw_ia && !raw_pipe && ggml_nano_q8mv_eq1_env(in->q8tc_w32);
-    st.q8tc_fusewo    = st.q8tc_mode != 0 && st.fuse_on && ggml_nano_q8mv_eq1_env(in->q8tc_fusewo);
+    st.q8tc_w32       = st.q8tc_mode != 0 && ggml_nano_q8mv_eq1_env(in->q8tc_w32);
+    st.q8tc_fusewo    = st.q8tc_mode != 0 && st.q8a16_on && st.fuse_on && ggml_nano_q8mv_eq1_env(in->q8tc_fusewo);
     st.nk_on          = ggml_nano_q8mv_nk_enabled_env(in->nk_dense_tc);
     st.nk_min_rows    = st.nk_on ? ggml_nano_q8mv_nk_nonneg_env(in->nk_min_rows, 16385) : 0;
     st.nk_max_rows    = st.nk_on ? ggml_nano_q8mv_nk_nonneg_env(in->nk_max_rows, 0) : 0;
     st.nk_mint        = st.nk_on ? ggml_nano_q8mv_nk_mint_env(in->nk_mint) : 0;
     st.nk_head_path   = st.nk_on ? ggml_nano_q8mv_nk_head_path_env(in->nk_head_path) : 0;
     st.wstable_mask   = ggml_nano_q8mv_wstable_env(in->wstable);
+    st.mu_groups       = ggml_nano_q8mv_mu_groups_env(in->mu_groups);
+    st.mu_groups_draft = ggml_nano_q8mv_mu_groups_env(in->mu_groups_draft);
+    ggml_nano_q8mv_mmvq_nmax_hash(in->mmvq_nmax, &st.mmvq_nmax_count, &st.mmvq_nmax_hash);
+    st.mmq_few         = ggml_nano_q8mv_mmq_few_env(in->mmq_few);
+    st.mmq_exact       = ggml_nano_q8mv_mmq_exact_env(in->mmq_exact);
     return st;
 }
 
@@ -642,7 +798,8 @@ static inline int ggml_nano_q8mv_format_eff_key(
         "f=%d,ng=%d,gopt=%d,inkg=%d,mmg=%d,mmgv=%d,nq=%d,nqv=%d,deps=%d,rmsv=%d,"
         "bdet=%d,bmin=%d,a16=%d,a16t=%d,a16m=%d,"
         "q8tc=%d,q8tct=%d,m1=%d:%016llx,ia=%d,pipe=%d,db=%d,dbia=%d,dbh=%d,sk=%d,mu=%d,w32=%d,fwo=%d,"
-        "nk=%d,nkmin=%d,nkmax=%d,nkmint=%d,nkhp=%d,wst=%x",
+        "nk=%d,nkmin=%d,nkmax=%d,nkmint=%d,nkhp=%d,wst=%x,"
+        "mug=%d,mugd=%d,nmax=%d:%016llx,mmqf=%d,mmqe=%d",
         (int) st->fuse_on, (int) st->graphs_off, (int) st->gopt_eff,
         (int) st->inkg_on, (int) st->mmg_eff, (int) st->mmgv_eff,
         (int) st->nq_eff, (int) st->nqv_eff, (int) st->inkg_deps,
@@ -655,7 +812,10 @@ static inline int ggml_nano_q8mv_format_eff_key(
         st->q8tc_db, (int) st->q8tc_db_ia, (int) st->q8tc_db_head,
         (int) st->q8tc_sk, (int) st->q8tc_mu, (int) st->q8tc_w32, (int) st->q8tc_fusewo,
         (int) st->nk_on, st->nk_min_rows, st->nk_max_rows, st->nk_mint, st->nk_head_path,
-        (unsigned int) st->wstable_mask);
+        (unsigned int) st->wstable_mask,
+        st->mu_groups, st->mu_groups_draft,
+        st->mmvq_nmax_count, (unsigned long long) st->mmvq_nmax_hash,
+        st->mmq_few, st->mmq_exact);
 }
 
 // Compiled-architecture guard matching common.cuh's ampere_mma_available(cc):
@@ -740,6 +900,25 @@ static inline int ggml_nano_q8mv_q8tc_sk_splits(
     const int min_ch = nch / nsplits;
     const int nw = (min_ch > 9) ? 6 : 3;
     return min_ch >= nw ? nsplits : 0;
+}
+
+// Mirrors q8tc.cu:248-288 wide Q8TC-W32 eligibility (independent of GGML_CUDA_Q8A16).
+static inline bool ggml_nano_q8mv_q8tc_w32_takes(
+        const struct ggml_nano_q8mv_effective_state * st,
+        int T) {
+    return st != NULL && st->q8tc_mode != 0 && st->q8tc_w32 && !st->q8tc_ia && !st->q8tc_pipe &&
+           T >= 9 && T <= 32 && 8 >= st->q8tc_mint;
+}
+
+// Mirrors ggml-cuda.cu:5285-5295 MU_GROUPS column-group count for T in 9..32.
+static inline int ggml_nano_q8mv_mu_group_count(int mode, int64_t T, int n_seqs) {
+    if (mode == 0 || T <= 8 || T > 32) {
+        return 0;
+    }
+    if (mode == 1 && n_seqs >= 2 && (T % n_seqs) == 0 && (T / n_seqs) >= 2 && (T / n_seqs) <= 8) {
+        return n_seqs;
+    }
+    return (int) ((T + 7) / 8);
 }
 
 // Mirrors mmvq-q8dense.cu single-matrix route selection so tests derive small-M expectations

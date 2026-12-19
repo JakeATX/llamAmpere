@@ -206,7 +206,7 @@ std::string server_prompt_cache_nano_q8mv_key(
     if (q8mv_st.splitk) {
         add("LLAMA_NANO_Q8MV_SPLITK", "1");
     }
-    char eff_buf[512];
+    char eff_buf[768];
     if (ggml_nano_q8mv_format_eff_key(&q8mv_st, eff_buf, sizeof(eff_buf)) > 0) {
         add("nano_q8mv_eff", eff_buf);
     }

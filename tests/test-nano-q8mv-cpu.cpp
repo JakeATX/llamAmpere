@@ -321,10 +321,12 @@ static void test_q8p_envelope_invariants() {
 // restarts via fork()+execv() with LLAMA_PROMPT_CACHE_NUMERICS_PROBE=0.
 static std::string build_eff_key_str(const ggml_nano_q8mv_env_inputs & in) {
     const ggml_nano_q8mv_effective_state st = ggml_nano_q8mv_eval_env(&in);
-    char eff_buf[512];
-    if (ggml_nano_q8mv_format_eff_key(&st, eff_buf, sizeof(eff_buf)) <= 0) {
+    char eff_buf[768];
+    const int n = ggml_nano_q8mv_format_eff_key(&st, eff_buf, sizeof(eff_buf));
+    if (n <= 0) {
         return {};
     }
+    NANO_CHECK(n < (int) sizeof(eff_buf));
     return std::string(eff_buf);
 }
 
@@ -664,6 +666,55 @@ static void test_env_and_prompt_cache_isolation() {
         NANO_CHECK(ggml_nano_q8mv_q8tc_sk_splits(&st_sk1, 4, 4096, 3072, 82) == 0);
         NANO_CHECK(ggml_nano_q8mv_q8tc_sk_splits(&st_sk1, 4, 4096, 3072, 84) == 0);
         NANO_CHECK(build_eff_key_str(sk_ia0) != build_eff_key_str(sk_ia1));
+
+        // P1-2 counterexample 2: Q8A16=0 MUST NOT erase Q8TC selectors because wide Q8TC-W32
+        // and Q8TC-MU remain independently available at width 16.
+        ggml_nano_q8mv_env_inputs w32_off = a_def;
+        w32_off.q8p = "0"; w32_off.q8a16 = "0"; w32_off.q8tc = "2"; w32_off.q8tc_mint = "4";
+        w32_off.q8tc_mu = "0"; w32_off.q8tc_ia = "0"; w32_off.q8tc_pipe = "0"; w32_off.wstable = "0";
+        w32_off.q8tc_w32 = "0";
+        ggml_nano_q8mv_env_inputs w32_on = w32_off;
+        w32_on.q8tc_w32 = "1";
+        const ggml_nano_q8mv_effective_state st_w32_off = ggml_nano_q8mv_eval_env(&w32_off);
+        const ggml_nano_q8mv_effective_state st_w32_on  = ggml_nano_q8mv_eval_env(&w32_on);
+        NANO_CHECK(!ggml_nano_q8mv_q8tc_w32_takes(&st_w32_off, 16));
+        NANO_CHECK( ggml_nano_q8mv_q8tc_w32_takes(&st_w32_on,  16));
+        NANO_CHECK(build_eff_key_str(w32_off) != build_eff_key_str(w32_on));
+
+        // P1-2 counterexample 3: MU_GROUPS and MU_GROUPS_DRAFT at width 16 (MMQ vs two 8-col groups).
+        ggml_nano_q8mv_env_inputs mug0 = a_def;
+        mug0.q8p = "0"; mug0.q8a16 = "1"; mug0.q8tc = "0"; mug0.wstable = "0"; mug0.mu_groups = "0";
+        ggml_nano_q8mv_env_inputs mug2 = mug0; mug2.mu_groups = "2";
+        ggml_nano_q8mv_env_inputs mugd2 = mug0; mugd2.mu_groups_draft = "2";
+        NANO_CHECK(ggml_nano_q8mv_mu_group_count(ggml_nano_q8mv_eval_env(&mug0).mu_groups, 16, 1) == 0);
+        NANO_CHECK(ggml_nano_q8mv_mu_group_count(ggml_nano_q8mv_eval_env(&mug2).mu_groups, 16, 1) == 2);
+        NANO_CHECK(build_eff_key_str(mug0) != build_eff_key_str(mug2));
+        NANO_CHECK(build_eff_key_str(mug0) != build_eff_key_str(mugd2));
+        NANO_CHECK(build_eff_key_str(mug2) != build_eff_key_str(mugd2));
+
+        // P1-2: GGML_MMVQ_NMAX changes verify route at N=4 (q8_0=3 -> MMQ vs unset -> MMVQ).
+        ggml_nano_q8mv_env_inputs nm_def = a_def;
+        ggml_nano_q8mv_env_inputs nm_q83 = a_def; nm_q83.mmvq_nmax = "q8_0=3";
+        ggml_nano_q8mv_env_inputs nm_q84 = a_def; nm_q84.mmvq_nmax = "q8_0=4";
+        ggml_nano_q8mv_env_inputs nm_ord1 = a_def; nm_ord1.mmvq_nmax = "q8_0=3,q6_K=5";
+        ggml_nano_q8mv_env_inputs nm_ord2 = a_def; nm_ord2.mmvq_nmax = "q6_K=5,q8_0=3";
+        ggml_nano_q8mv_env_inputs nm_dup  = a_def; nm_dup.mmvq_nmax  = "q8_0=3,q8_0=8";
+        NANO_CHECK( ggml_nano_q8mv_mmvq_allows_q8(nm_def.mmvq_nmax, 4));
+        NANO_CHECK(!ggml_nano_q8mv_mmvq_allows_q8(nm_q83.mmvq_nmax, 4));
+        NANO_CHECK( ggml_nano_q8mv_mmvq_allows_q8(nm_q84.mmvq_nmax, 4));
+        NANO_CHECK(!ggml_nano_q8mv_mmvq_allows_q8(nm_dup.mmvq_nmax, 4)); // first match wins
+        NANO_CHECK(build_eff_key_str(nm_def)  != build_eff_key_str(nm_q83));
+        NANO_CHECK(build_eff_key_str(nm_q83)  != build_eff_key_str(nm_q84));
+        NANO_CHECK(build_eff_key_str(nm_ord1) == build_eff_key_str(nm_ord2));
+        NANO_CHECK(build_eff_key_str(nm_dup)  == build_eff_key_str(nm_q83));
+
+        // Proactive coverage: MMQ_FEW and MMQ_EXACT selectors also distinguish active keys.
+        ggml_nano_q8mv_env_inputs mmqf1 = a_def; mmqf1.mmq_few   = "1";
+        ggml_nano_q8mv_env_inputs mmqfd = a_def; mmqfd.mmq_few   = "draft";
+        ggml_nano_q8mv_env_inputs mmqe1 = a_def; mmqe1.mmq_exact = "1";
+        NANO_CHECK(build_eff_key_str(mmqf1) != eff_a_def);
+        NANO_CHECK(build_eff_key_str(mmqfd) != build_eff_key_str(mmqf1));
+        NANO_CHECK(build_eff_key_str(mmqe1) != eff_a_def);
     }
 
     // Null/unallocated model placement digest must fail closed (-1).
@@ -707,6 +758,8 @@ static void test_env_and_prompt_cache_isolation() {
         "GGML_CUDA_NK_DENSE_TC", "GGML_CUDA_NK_DENSE_TC_MIN_ROWS",
         "GGML_CUDA_NK_DENSE_TC_MAX_ROWS", "GGML_CUDA_NK_DENSE_TC_MINT",
         "GGML_CUDA_NK_DENSE_TC_HEAD_PATH", "GGML_CUDA_WSTABLE",
+        "GGML_CUDA_MU_GROUPS", "GGML_CUDA_MU_GROUPS_DRAFT", "GGML_MMVQ_NMAX",
+        "GGML_CUDA_MMQ_FEW", "GGML_CUDA_MMQ_EXACT",
         "LLAMA_UBDEFAULT", "LLAMA_DEEPCTX_LADDER",
         "NANO_Q8MV_PC_CHILD_TSPLIT", "NANO_Q8MV_PC_CHILD_OT", "NANO_Q8MV_PC_CHILD_PLACE",
         "NANO_Q8MV_PC_CHILD_KEY_ONLY"
@@ -936,6 +989,81 @@ static void test_env_and_prompt_cache_isolation() {
             {"LLAMA_NANO_Q8MV", "1"}, {"GGML_CUDA_Q8P", "0"}, {"GGML_CUDA_Q8A16", "1"},
             {"GGML_CUDA_Q8TC", "1"}, {"GGML_CUDA_Q8TC_MINT", "4"}, {"GGML_CUDA_Q8TC_SK", "1"},
             {"GGML_CUDA_Q8TC_DB", "0"}, {"GGML_CUDA_Q8TC_PIPE", "0"}, {"GGML_CUDA_Q8TC_IA", "0"}
+        }));
+    }
+
+    // Dir 5c (P1-2): Counterexample 2 (Width 16, Q8A16=0 Q8TC=2 W32=0/1 -> MMQ vs Q8TC-W32),
+    // Counterexample 3 (Width 16, Q8A16=1 Q8TC=0 MU_GROUPS=0/2), MU_GROUPS_DRAFT=0/2, and
+    // Width 4 GGML_MMVQ_NMAX=q8_0=3 vs unset (MMQ vs MMVQ) in BOTH cross-process restart directions.
+    for (const char * ko : { "0", "1" }) {
+        // Counterexample 2: Q8A16=0 Q8TC=2 Q8TC_MINT=4 Q8TC_MU=0 Q8TC_IA=0 Q8TC_PIPE=0 WSTABLE=0, W32=0 vs 1
+        fs::remove_all(tmp_dir, ec);
+        NANO_CHECK(run_child("write", nullptr, 16, dev_3090_82, 99, {
+            {"NANO_Q8MV_PC_CHILD_KEY_ONLY", ko},
+            {"LLAMA_NANO_Q8MV", "1"}, {"GGML_CUDA_Q8P", "0"}, {"GGML_CUDA_Q8A16", "0"},
+            {"GGML_CUDA_Q8TC", "2"}, {"GGML_CUDA_Q8TC_MINT", "4"}, {"GGML_CUDA_Q8TC_MU", "0"},
+            {"GGML_CUDA_Q8TC_IA", "0"}, {"GGML_CUDA_Q8TC_PIPE", "0"}, {"GGML_CUDA_WSTABLE", "0"},
+            {"GGML_CUDA_Q8TC_W32", "0"}
+        }));
+        NANO_CHECK(run_child("read", "miss", 16, dev_3090_82, 99, {
+            {"NANO_Q8MV_PC_CHILD_KEY_ONLY", ko},
+            {"LLAMA_NANO_Q8MV", "1"}, {"GGML_CUDA_Q8P", "0"}, {"GGML_CUDA_Q8A16", "0"},
+            {"GGML_CUDA_Q8TC", "2"}, {"GGML_CUDA_Q8TC_MINT", "4"}, {"GGML_CUDA_Q8TC_MU", "0"},
+            {"GGML_CUDA_Q8TC_IA", "0"}, {"GGML_CUDA_Q8TC_PIPE", "0"}, {"GGML_CUDA_WSTABLE", "0"},
+            {"GGML_CUDA_Q8TC_W32", "1"}
+        }));
+        fs::remove_all(tmp_dir, ec);
+        NANO_CHECK(run_child("write", nullptr, 16, dev_3090_82, 99, {
+            {"NANO_Q8MV_PC_CHILD_KEY_ONLY", ko},
+            {"LLAMA_NANO_Q8MV", "1"}, {"GGML_CUDA_Q8P", "0"}, {"GGML_CUDA_Q8A16", "0"},
+            {"GGML_CUDA_Q8TC", "2"}, {"GGML_CUDA_Q8TC_MINT", "4"}, {"GGML_CUDA_Q8TC_MU", "0"},
+            {"GGML_CUDA_Q8TC_IA", "0"}, {"GGML_CUDA_Q8TC_PIPE", "0"}, {"GGML_CUDA_WSTABLE", "0"},
+            {"GGML_CUDA_Q8TC_W32", "1"}
+        }));
+        NANO_CHECK(run_child("read", "miss", 16, dev_3090_82, 99, {
+            {"NANO_Q8MV_PC_CHILD_KEY_ONLY", ko},
+            {"LLAMA_NANO_Q8MV", "1"}, {"GGML_CUDA_Q8P", "0"}, {"GGML_CUDA_Q8A16", "0"},
+            {"GGML_CUDA_Q8TC", "2"}, {"GGML_CUDA_Q8TC_MINT", "4"}, {"GGML_CUDA_Q8TC_MU", "0"},
+            {"GGML_CUDA_Q8TC_IA", "0"}, {"GGML_CUDA_Q8TC_PIPE", "0"}, {"GGML_CUDA_WSTABLE", "0"},
+            {"GGML_CUDA_Q8TC_W32", "0"}
+        }));
+
+        // Counterexample 3: Q8A16=1 Q8TC=0 WSTABLE=0, MU_GROUPS=0 vs 2
+        fs::remove_all(tmp_dir, ec);
+        NANO_CHECK(run_child("write", nullptr, 16, dev_3090_82, 99, {
+            {"NANO_Q8MV_PC_CHILD_KEY_ONLY", ko},
+            {"LLAMA_NANO_Q8MV", "1"}, {"GGML_CUDA_Q8P", "0"}, {"GGML_CUDA_Q8A16", "1"},
+            {"GGML_CUDA_Q8TC", "0"}, {"GGML_CUDA_WSTABLE", "0"}, {"GGML_CUDA_MU_GROUPS", "0"}
+        }));
+        NANO_CHECK(run_child("read", "miss", 16, dev_3090_82, 99, {
+            {"NANO_Q8MV_PC_CHILD_KEY_ONLY", ko},
+            {"LLAMA_NANO_Q8MV", "1"}, {"GGML_CUDA_Q8P", "0"}, {"GGML_CUDA_Q8A16", "1"},
+            {"GGML_CUDA_Q8TC", "0"}, {"GGML_CUDA_WSTABLE", "0"}, {"GGML_CUDA_MU_GROUPS", "2"}
+        }));
+        NANO_CHECK(run_child("read", "miss", 16, dev_3090_82, 99, {
+            {"NANO_Q8MV_PC_CHILD_KEY_ONLY", ko},
+            {"LLAMA_NANO_Q8MV", "1"}, {"GGML_CUDA_Q8P", "0"}, {"GGML_CUDA_Q8A16", "1"},
+            {"GGML_CUDA_Q8TC", "0"}, {"GGML_CUDA_WSTABLE", "0"}, {"GGML_CUDA_MU_GROUPS_DRAFT", "2"}
+        }));
+
+        // GGML_MMVQ_NMAX=q8_0=3 vs unset at N=4 (both directions)
+        fs::remove_all(tmp_dir, ec);
+        NANO_CHECK(run_child("write", nullptr, 4, dev_3090_82, 99, {
+            {"NANO_Q8MV_PC_CHILD_KEY_ONLY", ko},
+            {"LLAMA_NANO_Q8MV", "1"}, {"GGML_CUDA_Q8P", "0"}
+        }));
+        NANO_CHECK(run_child("read", "miss", 4, dev_3090_82, 99, {
+            {"NANO_Q8MV_PC_CHILD_KEY_ONLY", ko},
+            {"LLAMA_NANO_Q8MV", "1"}, {"GGML_CUDA_Q8P", "0"}, {"GGML_MMVQ_NMAX", "q8_0=3"}
+        }));
+        fs::remove_all(tmp_dir, ec);
+        NANO_CHECK(run_child("write", nullptr, 4, dev_3090_82, 99, {
+            {"NANO_Q8MV_PC_CHILD_KEY_ONLY", ko},
+            {"LLAMA_NANO_Q8MV", "1"}, {"GGML_CUDA_Q8P", "0"}, {"GGML_MMVQ_NMAX", "q8_0=3"}
+        }));
+        NANO_CHECK(run_child("read", "miss", 4, dev_3090_82, 99, {
+            {"NANO_Q8MV_PC_CHILD_KEY_ONLY", ko},
+            {"LLAMA_NANO_Q8MV", "1"}, {"GGML_CUDA_Q8P", "0"}
         }));
     }
 
