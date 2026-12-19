@@ -35465,7 +35465,7 @@ struct test_nano_hc_tail : public test_case {
                 const int64_t ew = (marked && expect_write_add_build()) ? 1 : 0;
                 const int64_t en = (marked && !rms_norm_vec_on()) ? 1 : 0;
 
-                for (int mode : { 1, 2, 4 }) {
+                for (int mode : { 1, 2, 4, 5 }) {
                     reset_cuda_graphs(backend);
                     // Run warmup-1 eager rounds
                     for (int w = 0; ok && w < warmup - 1; ++w) {

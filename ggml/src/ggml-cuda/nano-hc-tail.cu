@@ -953,10 +953,6 @@ static bool nano_hc_count_graph_kernels_rec(
 #if defined(GGML_USE_VMM)
         CUfunction  cufn_wa,
         CUfunction  cufn_dn,
-#if CUDART_VERSION >= 12000 && CUDA_VERSION >= 12000
-        CUkernel    cukern_wa,
-        CUkernel    cukern_dn,
-#endif
 #endif
         int64_t &   io_write_add,
         int64_t &   io_dual_rms_norm) {
@@ -993,9 +989,6 @@ static bool nano_hc_count_graph_kernels_rec(
                     ctx, child, depth + 1, sym_wa, sym_dn,
 #if defined(GGML_USE_VMM)
                     cufn_wa, cufn_dn,
-#if CUDART_VERSION >= 12000 && CUDA_VERSION >= 12000
-                    cukern_wa, cukern_dn,
-#endif
 #endif
                     io_write_add, io_dual_rms_norm)) {
                 return false;
@@ -1022,30 +1015,28 @@ static bool nano_hc_count_graph_kernels_rec(
         if (cuGraphKernelNodeGetParams(reinterpret_cast<CUgraphNode>(nodes[k]), &drv_params) != CUDA_SUCCESS) {
             return false;
         }
-        if (drv_params.func != nullptr) {
-            if (drv_params.func == cufn_wa) {
-                io_write_add++;
-            } else if (drv_params.func == cufn_dn) {
-                io_dual_rms_norm++;
-            }
-        } else {
+        CUfunction fn = drv_params.func;
 #if CUDART_VERSION >= 12000 && CUDA_VERSION >= 12000
-            if (drv_params.kern == nullptr) {
-                return false;
-            }
-            if (cukern_wa != nullptr && drv_params.kern == cukern_wa) {
-                io_write_add++;
-            } else if (cukern_dn != nullptr && drv_params.kern == cukern_dn) {
-                io_dual_rms_norm++;
-            }
-#else
+        // Library nodes can carry a kernel handle instead of a context-specific function.
+        if (!fn && drv_params.kern && cuKernelGetFunction(&fn, drv_params.kern) != CUDA_SUCCESS) {
             return false;
+        }
 #endif
+        if (nano_hc_consume_fault(ctx, 5)) {
+            fn = nullptr;
+        }
+        if (!fn) {
+            return false;
+        }
+        if (fn == cufn_wa) {
+            io_write_add++;
+        } else if (fn == cufn_dn) {
+            io_dual_rms_norm++;
         }
 #else
         // Builds without libcuda (GGML_CUDA_NO_VMM): strict runtime query, zero silent skips.
         cudaKernelNodeParams params = {};
-        if (cudaGraphKernelNodeGetParams(nodes[k], &params) != cudaSuccess || params.func == nullptr) {
+        if (cudaGraphKernelNodeGetParams(nodes[k], &params) != cudaSuccess || params.func == nullptr || nano_hc_consume_fault(ctx, 5)) {
             (void) cudaGetLastError();
             return false;
         }
@@ -1086,20 +1077,6 @@ bool ggml_cuda_nano_hc_tail_count_graph_kernels(ggml_backend_cuda_context & ctx,
     }
     CUfunction cufn_wa = reinterpret_cast<CUfunction>(fn_wa);
     CUfunction cufn_dn = reinterpret_cast<CUfunction>(fn_dn);
-#if CUDART_VERSION >= 12000 && CUDA_VERSION >= 12000
-    cudaKernel_t k_wa = nullptr;
-    cudaKernel_t k_dn = nullptr;
-    if (cudaGetKernel(&k_wa, sym_wa) != cudaSuccess) {
-        (void) cudaGetLastError();
-        k_wa = nullptr;
-    }
-    if (cudaGetKernel(&k_dn, sym_dn) != cudaSuccess) {
-        (void) cudaGetLastError();
-        k_dn = nullptr;
-    }
-    CUkernel cukern_wa = reinterpret_cast<CUkernel>(k_wa);
-    CUkernel cukern_dn = reinterpret_cast<CUkernel>(k_dn);
-#endif
 #endif
     int64_t wa = 0;
     int64_t dn = 0;
@@ -1107,9 +1084,6 @@ bool ggml_cuda_nano_hc_tail_count_graph_kernels(ggml_backend_cuda_context & ctx,
             ctx, cuda_graph, 0, sym_wa, sym_dn,
 #if defined(GGML_USE_VMM)
             cufn_wa, cufn_dn,
-#if CUDART_VERSION >= 12000 && CUDA_VERSION >= 12000
-            cukern_wa, cukern_dn,
-#endif
 #endif
             wa, dn)) {
         out_write_add     = 0;
