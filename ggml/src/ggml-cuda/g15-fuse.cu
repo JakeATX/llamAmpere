@@ -107,6 +107,12 @@ bool ggml_cuda_g15_sandwich_ok(const ggml_tensor * n0, const ggml_tensor * n1, c
     }
     // the default scalar path (1024 threads, no float4) is what this kernel reproduces
     static const bool vec = [] { const char * e = getenv("GGML_CUDA_RMS_NORM_VEC"); return e && atoi(e) != 0; }();
+    float e1 = 0.0f, e2 = 0.0f;
+    memcpy(&e1, n0->op_params, sizeof(float));
+    memcpy(&e2, n3->op_params, sizeof(float));
+    if (!(e1 >= 0.0f) || !(e2 >= 0.0f)) {
+        return false;   // the unfused entry points assert eps >= 0
+    }
     const ggml_tensor * x    = n0->src[0];
     const ggml_tensor * post = n1->src[0] == n0 ? n1->src[1] : n1->src[0];
     const ggml_tensor * res  = n2->src[0] == n1 ? n2->src[1] : n2->src[0];
