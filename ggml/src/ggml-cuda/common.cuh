@@ -2057,6 +2057,8 @@ struct ggml_backend_cuda_context {
         int64_t nano_hc_tail_replay_invalid  = 0; // [NANO-CLIMB Unit B] replays of a captured graph whose kernel counts are unknown
         int64_t concurrent_event_forks     = 0; // [NANO-CLIMB Unit B] concurrent-stream fork launches executed by this context
         int64_t ink_normq                  = 0; // [INKGLUE NORMQ] fused multi-norm + grouped Q8_0 MMVQ launches by this context
+        int64_t cuda_graph_share_attaches = 0;
+        int64_t cuda_graph_capture_failures = 0;
     } fusion_stats;
     // Landing slots for paged-in experts. One slab per expert tensor, n_slots experts wide; the
     // address table is pointed at a slot instead of at the expert's home address once it is copied.

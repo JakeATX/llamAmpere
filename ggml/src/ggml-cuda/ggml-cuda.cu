@@ -9157,6 +9157,7 @@ static void ggml_cuda_graph_share_detach(ggml_cuda_graph * graph) {
     }
     graph->instance = nullptr;
     graph->share_class = 0;
+    graph->share_id = 0; // a surviving peer may still hold the detached capture's parameters
 }
 
 // update the shared executable to this graph's parameters (graph->instance then points at it). An executable a failed
@@ -9218,13 +9219,11 @@ static void ggml_cuda_graph_share_load(ggml_cuda_graph * graph, uint64_t graph_k
 // else join the executable of the graph's topology class, or start one
 static void ggml_cuda_graph_share_bind(ggml_backend_cuda_context * cuda_ctx, ggml_cuda_graph * graph, uint64_t graph_key) {
     static std::atomic<uint64_t> next_id{1};
-    if (graph->share_id == 0) {
-        graph->share_id = next_id++;
-    }
     if (graph->share && ggml_cuda_graph_share_update(graph)) {
         return;
     }
     ggml_cuda_graph_share_detach(graph);
+    graph->share_id = next_id++;
     const uint64_t cls = ggml_cuda_graph_topology_class(graph->graph);
     if (cls == 0) {
         ggml_cuda_graph_instantiate(graph, cuda_ctx, graph_key);
@@ -9237,7 +9236,9 @@ static void ggml_cuda_graph_share_bind(ggml_backend_cuda_context * cuda_ctx, ggm
         graph->share_class = cls;
         g_graph_share_stats.attach++;
         ggml_cuda_graph_share_log("attach", graph_key, cls);
-        if ((sx->exec == nullptr || sx->loaded_id != graph->share_id) && !ggml_cuda_graph_share_update(graph)) {
+        if (ggml_cuda_graph_share_update(graph)) {
+            cuda_ctx->fusion_stats.cuda_graph_share_attaches++;
+        } else {
             ggml_cuda_graph_share_detach(graph);   // same class but the update failed: private executable
             ggml_cuda_graph_instantiate(graph);
             g_graph_share_stats.fallback++;
@@ -24857,7 +24858,7 @@ static bool ggml_cuda_graph_evaluate_and_capture(
 #ifdef USE_CUDA_GRAPH
         ggml_cuda_graph * graph = cuda_ctx->cuda_graph(graph_key);
         if (use_cuda_graph && cuda_graph_update_required) { // End CUDA graph capture
-            if (!graph_failed && ggml_cuda_nano_hc_tail_enabled() && ggml_cuda_nano_hc_tail_consume_capture_fail()) {
+            if (!graph_failed && ggml_cuda_nano_hc_tail_consume_capture_fail()) {
                 graph_failed = true;
             }
             if (graph_failed) {
@@ -24867,6 +24868,7 @@ static bool ggml_cuda_graph_evaluate_and_capture(
                 if (tmp_graph != nullptr) {
                     (void) cudaGraphDestroy(tmp_graph);
                 }
+                cuda_ctx->fusion_stats.cuda_graph_capture_failures++;
                 ggml_cuda_graph_invalidate_entry(graph);
                 if (n_chunk_cut > 0) {
                     graph->chunk_state = -1;
@@ -27698,6 +27700,12 @@ int64_t ggml_backend_cuda_fusion_count(ggml_backend_t backend, const char * name
     }
     if (strcmp(name, "cuda_graph_captures") == 0) {
         return ctx->fusion_stats.cuda_graph_captures;
+    }
+    if (strcmp(name, "cuda_graph_share_attaches") == 0) {
+        return ctx->fusion_stats.cuda_graph_share_attaches;
+    }
+    if (strcmp(name, "cuda_graph_capture_failures") == 0) {
+        return ctx->fusion_stats.cuda_graph_capture_failures;
     }
     if (strcmp(name, "cuda_graph_chunked_captures") == 0) {
         return ctx->fusion_stats.cuda_graph_chunked_captures;

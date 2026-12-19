@@ -34174,6 +34174,90 @@ struct test_nano_hc_tail : public test_case {
         return ok;
     }
 
+    bool verify_shared_retry(ggml_backend_t backend, fusion_count_fn fc) {
+        if (!graphs_active(backend)) {
+            return true;
+        }
+        const char * share = getenv("GGML_CUDA_GRAPH_SHARE");
+        const bool shared = share && atoi(share) > 0 && graph_chunk_nodes_env() == 0;
+        ggml_context_ptr ctx(ggml_init({ ggml_tensor_overhead() * 16 + 2 * ggml_graph_overhead_custom(16, false), nullptr, true }));
+        if (!ctx || !get_inject_fail(backend)) {
+            return false;
+        }
+        auto input = [&]() { return ::ggml_new_tensor_1d(ctx.get(), GGML_TYPE_F32, E); };
+        ggml_cgraph * a = ggml_new_graph_custom(ctx.get(), 16, false);
+        ggml_cgraph * b = ggml_new_graph_custom(ctx.get(), 16, false);
+        ggml_tensor * x = input();
+        ggml_tensor * y = input();
+        ggml_tensor * old_x = input();
+        ggml_tensor * old_y = input();
+        ggml_tensor * old_dst = input();
+        ggml_tensor * dst = ggml_add(ctx.get(), x, y);
+        ggml_tensor * peer = ggml_add(ctx.get(), input(), input());
+        ggml_build_forward_expand(a, dst);
+        ggml_build_forward_expand(b, peer);
+        ggml_backend_buffer_ptr buf(ggml_backend_alloc_ctx_tensors(ctx.get(), backend));
+        if (!buf || a->nodes[0] == b->nodes[0]) {
+            return false;
+        }
+
+        const size_t bytes = ggml_nbytes(dst);
+        std::vector<float> data(E), got(E), poison(E, -1000.0f);
+        int seq = 0;
+        auto run = [&](ggml_cgraph * gf, ggml_tensor * out, int rounds, int captures, int attaches) {
+            const nano_counters start = read_counters(backend, fc);
+            const int64_t joins = fc(backend, "cuda_graph_share_attaches");
+            for (int r = 0; r < rounds; ++r) {
+                std::fill(data.begin(), data.end(), float(++seq));
+                ggml_backend_tensor_set(out->src[0], data.data(), 0, bytes);
+                ggml_backend_tensor_set(out->src[1], data.data(), 0, bytes);
+                ggml_backend_tensor_set(out, poison.data(), 0, bytes);
+                const nano_counters before = read_counters(backend, fc);
+                if (ggml_backend_graph_compute(backend, gf) != GGML_STATUS_SUCCESS ||
+                        !check_round_counters(before, read_counters(backend, fc), 0, 0, "shared_retry", r)) {
+                    return false;
+                }
+                ggml_backend_tensor_get(out, got.data(), 0, bytes);
+                std::fill(data.begin(), data.end(), float(2 * seq));
+                if (got != data) {
+                    return false;
+                }
+                ggml_backend_tensor_get(old_dst, got.data(), 0, bytes);
+                if (got != poison) {
+                    return false;
+                }
+            }
+            const nano_counters end = read_counters(backend, fc);
+            return end.cap - start.cap == captures && end.rep - start.rep >= 1 &&
+                   (!shared || fc(backend, "cuda_graph_share_attaches") - joins == attaches);
+        };
+
+        // Keep the peer idle with A loaded throughout the failed capture and retry.
+        const int rounds = warmup_calls_env() + 1;
+        ggml_backend_tensor_set(old_dst, poison.data(), 0, bytes);
+        if (!run(b, peer, rounds, 1, 0) || !run(a, dst, rounds, 1, 1)) {
+            return false;
+        }
+        std::swap(x->data, old_x->data);
+        std::swap(y->data, old_y->data);
+        std::swap(dst->data, old_dst->data);
+        ggml_backend_tensor_set(old_dst, poison.data(), 0, bytes);
+        ggml_backend_tensor_set(x, data.data(), 0, bytes);
+        ggml_backend_tensor_set(y, data.data(), 0, bytes);
+        const int64_t failures = fc(backend, "cuda_graph_capture_failures");
+        {
+            scoped_inject_fail inj(backend, 4);
+            ggml_status status = GGML_STATUS_SUCCESS;
+            for (int i = 0; i < rounds && status == GGML_STATUS_SUCCESS; ++i) {
+                status = ggml_backend_graph_compute(backend, a);
+            }
+            if (status != GGML_STATUS_FAILED || fc(backend, "cuda_graph_capture_failures") != failures + 1) {
+                return false;
+            }
+        }
+        return run(a, dst, rounds, 1, 1) && run(b, peer, 1, 0, 0) && run(a, dst, 1, 0, 0);
+    }
+
     bool verify_warm_provenance_transitions(ggml_backend_t backend, fusion_count_fn fc) {
         // Warm CUDA graph regressions WITHOUT resetting graph cache between transitions:
         //   variant=0: same-buffer marked -> unmarked -> draft -> marked (cgraph->uid == 0, node-props walk)
@@ -34185,6 +34269,9 @@ struct test_nano_hc_tail : public test_case {
 
         reset_cuda_graphs(backend);
 
+        if (variant == 7) {
+            return verify_shared_retry(backend, fc);
+        }
         if (variant == 2) {
             struct shape_arm {
                 ggml_context *        ctx   = nullptr;
@@ -50063,6 +50150,7 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     test_cases.emplace_back(new test_nano_hc_tail(5, 3072, 1, 3));           // nested-view (root->mid->leaf) independent ws/g0/g1, cgraph->uid == 0
     test_cases.emplace_back(new test_nano_hc_tail(5, 3072, 1, 4));           // nested-view (root->mid->leaf) independent ws/g0/g1, cgraph->uid != 0
     test_cases.emplace_back(new test_nano_hc_tail(5, 3072, 1, 5));           // failed recapture (real tree-GDN refusal) + retry, cgraph->uid != 0
+    test_cases.emplace_back(new test_nano_hc_tail(5, 3072, 1, 7));           // same-class peer retains the old executable across failure
     test_cases.emplace_back(new test_nano_hc_tail(5, 3072, 1, 6));           // failed recapture (identical node_props inject) + retry, cgraph->uid == 0
     // 10. Warm serial -> valid concurrent fork -> serial transitions (NO reset; verifies positive fork/join activity & SF2 graphs-OFF behavior)
     test_cases.emplace_back(new test_nano_hc_tail(6, 3072, 1, 0));           // cgraph->uid == 0
