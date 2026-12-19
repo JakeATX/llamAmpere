@@ -3120,6 +3120,12 @@ common_init_result::common_init_result(common_params & params, bool model_only) 
             }
         }
     }
+    // fork (NANODEF): the Nano ub policy (ceiling 1024 with host experts) is decided after the model is loaded and placed (it needs the Nano test and
+    // the real host expert bytes); here only the facts that must be read before the ub is touched
+    const bool nano_ub_policy_ok = params.n_ubatch_auto && params.ub_auto && !ub_fixed_env && common_arch_defaults_enabled();
+    if ((params.moe_cache.mode == COMMON_MOE_CACHE_MODE_OFF || params.moe_cache_size == SIZE_MAX) && !getenv("LLAMA_NANO_OG_AUTO")) {
+        setenv("LLAMA_NANO_OG_AUTO", "0", 0); // no expert cache -> nothing to pin the experts for: the Nano auto load stays off
+    }
     bool    qwen4_stream_post_fit_check = false;
     int32_t qwen4_stream_ceiling        = 0;
     int32_t qwen4_stream_batch_24g      = 0;
@@ -3222,16 +3228,6 @@ common_init_result::common_init_result(common_params & params, bool model_only) 
         const bool ub_ctx_waived = (ub_kv_bound && ub_kv_bound[0] == '1') || params.card_preset == "24ink";
         if (ub_needs_ctx && !ub_ctx_waived && !(params.n_ctx > 0 && !params.card_preset_ctx_default)) {
             ceiling = params.n_ubatch;
-        }
-        // fork (NANOUB): Nano with host experts (--cpu-moe / -ot) decodes from the VRAM expert cache, whose auto size is free memory minus a
-        // compute reserve that grows with the ub ceiling (1.9 MiB per row above 512). Ceiling 1024 instead of 2048 hands ~2 GiB to the cache:
-        // 32K plain decode 48.3 -> 50.4 tok/s (+4.3%, ONEGRAPH, HOME 3090 Ti, 2 seeds), prefill unchanged (343.6 vs 343.3 tok/s). Nano with
-        // everything in VRAM keeps 2048. LLAMA_UB_CEILING and an explicit -ub win; LLAMA_NANO_UB_DEFAULT=0 restores the table ceiling.
-        if (ub_arch == "nemochonk" && !params.tensor_buft_overrides.empty()) {
-            const char * nub = getenv("LLAMA_NANO_UB_DEFAULT");
-            if (!(nub && nub[0] && atoi(nub) == 0)) {
-                ceiling = std::min(ceiling, 1024);
-            }
         }
         // -b on a 24 GB card: the table's batch_24g (Inkling 2048: INKCOMP F262 -ub 1024 -b 2048), else the UBDEFAULT rule
         const int32_t batch_24g = common_arch_defaults_enabled() ? common_arch_batch_24g(ub_arch) : 0;
@@ -3569,6 +3565,20 @@ common_init_result::common_init_result(common_params & params, bool model_only) 
         cparams.n_batch  = std::max<uint32_t>(cparams.n_batch, params.n_batch);
         LOG_INF("%s: fitted host experts with Qwen4 streamer -> dynamic ub ceiling %d (-b %d)\n",
                 __func__, cparams.n_ubatch, cparams.n_batch);
+    }
+
+    if (nano_ub_policy_ok && cparams.ctx_type == LLAMA_CONTEXT_TYPE_DEFAULT && params.n_gpu_layers != 0 && llama_model_is_nano(model) &&
+            llama_model_host_expert_bytes(model) > 0 && params.n_ubatch > 1024) {
+        const char * nub = getenv("LLAMA_NANO_UB_DEFAULT");
+        const char * uc  = getenv("LLAMA_UB_CEILING");
+        if (!(nub && nub[0] && atoi(nub) == 0) && !(uc && uc[0])) {
+            // Nano with host experts decodes from the VRAM expert cache; its auto size is free memory minus a compute reserve that grows with the
+            // ub (1.9 MiB per row above 512): ceiling 1024 hands ~1.9 GiB to the cache (32K plain 48.3 -> 50.4 tok/s, prefill unchanged).
+            // Explicit -ub, LLAMA_UB_CEILING and LLAMA_NANO_UB_DEFAULT=0 win.
+            params.n_ubatch  = 1024;
+            cparams.n_ubatch = std::min<uint32_t>(cparams.n_ubatch, 1024);
+            LOG_INF("%s: [NANOUB] Nano with host experts: dynamic ub ceiling 1024 (more VRAM for the expert cache); LLAMA_NANO_UB_DEFAULT=0 restores the table\n", __func__);
+        }
     }
 
     // embeddings need the whole batch in one ubatch, so n_batch must not be larger than n_ubatch

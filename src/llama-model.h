@@ -1484,3 +1484,7 @@ const char * llm_type_name(llm_type type);
 // For internal test use
 // TODO: remove
 const std::vector<std::pair<std::string, ggml_tensor *>> & llama_internal_get_tensor_map(const llama_model * model);
+
+// fork (NANODEF): the Mistral 5 Nano 95B-A7B variant of the NemoChonk arch (4 indexer heads; Flash has 8). The Nano-only defaults (ONEGRAPH auto,
+// ub ceiling 1024 with host experts, cache reserve floor) all test this one predicate; unknown variants fail closed.
+bool llama_model_is_nano(const struct llama_model * model);
