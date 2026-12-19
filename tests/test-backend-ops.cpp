@@ -17383,6 +17383,148 @@ struct test_nano_q8mv_graph_provenance_replay : public test_case {
     }
 };
 
+// BLOCKER 6 numerical discriminator: proves exact 3-way arithmetic distinction on production CUDA:
+// K=256, x=(127, 0.5, 0, ...), w block 0 has d=1, qs[1]=1 ->
+//   Q8A16 (unmarked weights)     = 0.5f
+//   Stock Q8_0 MMVQ (compute w)  = 1.0f
+//   Nano A (marked Nano weights) = 0.0f
+struct test_nano_q8mv_three_way_discriminator : public test_case {
+    const int64_t m;
+    const int64_t k;
+    int           round = 0;
+
+    test_nano_q8mv_three_way_discriminator(int64_t m, int64_t k) : m(m), k(k) {}
+
+    std::string op_desc(ggml_tensor * t) override {
+        GGML_UNUSED(t);
+        return "NANO_Q8MV";
+    }
+    std::string vars() override {
+        return "case=three_way_discriminator," + VARS_TO_STR2(m, k);
+    }
+    double max_nmse_err() override { return 5e-4; }
+    size_t max_tensors() override { return 16; }
+    bool use_weight_context() override { return true; }
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        return build_graph(ctx, ctx);
+    }
+
+    ggml_tensor * build_graph(ggml_context * ctx, ggml_context * ctx_weights) override {
+        round = 0;
+        ggml_tensor * w = ggml_new_tensor_2d(ctx_weights, GGML_TYPE_Q8_0, k, m);
+        ggml_tensor * x = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, k, 1);
+        return ggml_mul_mat(ctx, w, x);
+    }
+
+    void initialize_tensors(ggml_context * ctx) override {
+        for (ggml_tensor * t = ggml_get_first_tensor(ctx); t != nullptr; t = ggml_get_next_tensor(ctx, t)) {
+            if (t->op == GGML_OP_NONE) {
+                init_tensor_uniform(t);
+            }
+        }
+    }
+
+    void before_backend_eval(ggml_backend_t backend) override {
+        GGML_UNUSED(backend);
+        ++round;
+    }
+
+    bool verify_backend_result(ggml_backend_t backend) override {
+        if (!nano_q8mv_is_cuda(backend) || round != 1) {
+            return true;
+        }
+        nano_q8mv_cnt_fn fc = nano_q8mv_counter(backend);
+        int nsm = 0; bool dev_ok = false, graphs_compiled = false;
+        if (!fc || !nano_q8mv_get_device_info(backend, nsm, dev_ok, graphs_compiled) || nsm <= 0) {
+            printf("[NANO_Q8MV:three_way] missing counter/device_info proc ");
+            return false;
+        }
+        const ggml_nano_q8mv_effective_state env_st = nano_q8mv_eff_env();
+        const bool bf16_det_n1 = (env_st.bf16_det_mode == 8 || env_st.bf16_det_mode == 9) &&
+                                 env_st.bf16_det_min_n <= 1;
+
+        ggml_backend_dev_t dev = ggml_backend_get_device(backend);
+        auto run_arm = [&](const char * label, bool mark_nano, bool compute_buf, float expected, bool expect_nano_fire) -> bool {
+            ggml_backend_ptr be(ggml_backend_dev_init(dev, nullptr));
+            if (!be) {
+                printf("[NANO_Q8MV:three_way:%s] backend init failed ", label);
+                return false;
+            }
+            ggml_init_params wp = { ggml_tensor_overhead() * 8, nullptr, true };
+            ggml_init_params gp = { ggml_tensor_overhead() * 16 + ggml_graph_overhead_custom(16, false), nullptr, true };
+            ggml_context_ptr wctx(ggml_init(wp));
+            ggml_context_ptr gctx(ggml_init(gp));
+            ggml_tensor * w = ::ggml_new_tensor_2d(wctx.get(), GGML_TYPE_Q8_0, k, m);
+            if (mark_nano) {
+                ggml_set_nano_q8mv_weight(w);
+            }
+            ggml_backend_buffer_ptr wbuf(ggml_backend_alloc_ctx_tensors(wctx.get(), be.get()));
+            if (!wbuf) {
+                printf("[NANO_Q8MV:three_way:%s] weight alloc failed ", label);
+                return false;
+            }
+            ggml_backend_buffer_set_usage(wbuf.get(),
+                compute_buf ? GGML_BACKEND_BUFFER_USAGE_COMPUTE : GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
+            ggml_tensor * x   = ::ggml_new_tensor_2d(gctx.get(), GGML_TYPE_F32, k, 1);
+            ggml_tensor * out = ggml_mul_mat(gctx.get(), w, x);
+            ggml_cgraph * cg  = ggml_new_graph_custom(gctx.get(), 16, false);
+            ggml_build_forward_expand(cg, out);
+            ggml_backend_buffer_ptr cbuf(ggml_backend_alloc_ctx_tensors(gctx.get(), be.get()));
+            if (!cbuf) {
+                printf("[NANO_Q8MV:three_way:%s] compute alloc failed ", label);
+                return false;
+            }
+            nano_q8mv_fill_three_way_discriminator(w, x);
+            const int64_t any0 = fc(be.get(), "nano_q8mv_any");
+            const int64_t s0   = fc(be.get(), "nano_q8mv_single");
+            if (ggml_backend_graph_compute(be.get(), cg) != GGML_STATUS_SUCCESS) {
+                printf("[NANO_Q8MV:three_way:%s] compute failed ", label);
+                return false;
+            }
+            ggml_backend_synchronize(be.get());
+            const int64_t any1 = fc(be.get(), "nano_q8mv_any");
+            const int64_t s1   = fc(be.get(), "nano_q8mv_single");
+            if (expect_nano_fire) {
+                if (s1 <= s0) {
+                    printf("[NANO_Q8MV:three_way:%s] expected nano_q8mv_single to fire ", label);
+                    return false;
+                }
+            } else if (any1 != any0) {
+                printf("[NANO_Q8MV:three_way:%s] unexpected nano_q8mv_any engagement (%lld -> %lld) ",
+                       label, (long long) any0, (long long) any1);
+                return false;
+            }
+            std::vector<float> got((size_t) m);
+            ggml_backend_tensor_get(out, got.data(), 0, got.size() * sizeof(float));
+            for (int64_t r = 0; r < m; ++r) {
+                if (got[(size_t) r] != expected) {
+                    printf("[NANO_Q8MV:three_way:%s] row %lld got %.6f, expected %.6f ",
+                           label, (long long) r, got[(size_t) r], expected);
+                    return false;
+                }
+            }
+            return true;
+        };
+
+        const float arm1_want = bf16_det_n1 ? 0.5f : ((env_st.q8a16_on && env_st.q8a16_maxt >= 1) ? 0.5f : 1.0f);
+        const float arm2_want = bf16_det_n1 ? 0.5f : 1.0f;
+        const bool  nano_runs = !bf16_det_n1 && env_st.active && dev_ok;
+        const float arm3_want = nano_runs ? 0.0f : arm1_want;
+
+        if (!run_arm("q8a16_or_fallback", /*mark_nano=*/false, /*compute_buf=*/false, arm1_want, false)) {
+            return false;
+        }
+        if (!run_arm("stock_mmvq",        /*mark_nano=*/false, /*compute_buf=*/true,  arm2_want, false)) {
+            return false;
+        }
+        if (!run_arm("nano_a",            /*mark_nano=*/true,  /*compute_buf=*/false, arm3_want, nano_runs)) {
+            return false;
+        }
+        return true;
+    }
+};
+
 static void add_nano_q8mv_cases(std::vector<std::unique_ptr<test_case>> & cases, bool perf) {
     if (perf) {
         for (const auto & mk : std::vector<std::array<int64_t, 2>>{
@@ -17462,6 +17604,7 @@ static void add_nano_q8mv_cases(std::vector<std::unique_ptr<test_case>> & cases,
     cases.emplace_back(new test_nano_q8mv_borrowed_scratch());
     cases.emplace_back(new test_nano_q8mv_graph_opt());
     cases.emplace_back(new test_nano_q8mv_graph_provenance_replay(16, 256));
+    cases.emplace_back(new test_nano_q8mv_three_way_discriminator(16, 256));
 }
 
 // [Q8P] Lossless row-local planar Q8_0 repack + bit-identical decode GEMV / fused T=1 MMVQ / prefill MMQ.

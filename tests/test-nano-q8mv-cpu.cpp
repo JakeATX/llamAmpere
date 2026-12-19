@@ -872,6 +872,41 @@ static void test_blocker4_graph_provenance_fingerprint() {
     NANO_CHECK(p_f16 != p_interior);
 }
 
+// BLOCKER 6 (Astra round 5): exact three-way arithmetic discriminator between
+// Q8A16 (FP32 activation -> 0.5f), Stock Q8_0 MMVQ (roundf ties away from zero -> 1.0f),
+// and Nano A (1.5*2^23 FMA magic bias ties-to-even -> 0.0f) on K=256 with x=(127, 0.5, 0, ...).
+static void test_blocker6_three_way_rounding_discriminator() {
+    auto magic_i8 = [](float v, float inv_dx) -> int8_t {
+        const float f = std::fmaf(v, inv_dx, 12582912.0f);
+        uint32_t bits = 0;
+        std::memcpy(&bits, &f, sizeof(bits));
+        return (int8_t) (bits & 0xFFu);
+    };
+    const float x0     = 127.0f;
+    const float x1     = 0.5f;
+    const float m      = std::fmax(std::fabs(x0), std::fabs(x1));
+    const float dx     = m * (1.0f / 127.0f);
+    const float inv_dx = 127.0f / m;
+    NANO_CHECK(m == 127.0f && dx == 1.0f && inv_dx == 1.0f);
+
+    const float res_q8a16 = 1.0f * (1.0f * x1);
+    const float res_mmvq  = 1.0f * dx * (float) ((int8_t) std::roundf(x1 * inv_dx));
+    const float res_nano  = 1.0f * dx * (float) magic_i8(x1, inv_dx);
+    NANO_CHECK(res_q8a16 == 0.5f);
+    NANO_CHECK(res_mmvq  == 1.0f);
+    NANO_CHECK(res_nano  == 0.0f);
+    NANO_CHECK(res_q8a16 != res_mmvq && res_mmvq != res_nano && res_q8a16 != res_nano);
+
+    // Negative half-tie (-0.5f): Q8A16 = -0.5f, stock roundf = -1.0f, Nano ties-to-even = 0.0f.
+    const float neg_q8a16 = -0.5f;
+    const float neg_mmvq  = 1.0f * dx * (float) ((int8_t) std::roundf(-0.5f * inv_dx));
+    const float neg_nano  = 1.0f * dx * (float) magic_i8(-0.5f, inv_dx);
+    NANO_CHECK(neg_q8a16 == -0.5f && neg_mmvq == -1.0f && neg_nano == 0.0f);
+
+    // Odd half-tie (1.5f): Q8A16 = 1.5f, stock roundf = 2.0f, Nano ties-to-even = 2.0f.
+    NANO_CHECK((int8_t) std::roundf(1.5f * inv_dx) == 2 && magic_i8(1.5f, inv_dx) == 2);
+}
+
 int main() {
     ggml_backend_load_all();
     if (getenv("NANO_Q8MV_PC_CHILD_ROLE") != nullptr) {
@@ -887,6 +922,7 @@ int main() {
     test_compiled_arch_guard();
     test_sm_derived_route_expectations();
     test_activation_quant_non_bit_identity();
+    test_blocker6_three_way_rounding_discriminator();
 
     if (g_fail > 0) {
         std::fprintf(stderr, "test-nano-q8mv-cpu: %d passed, %d FAILED\n", g_pass, g_fail);
