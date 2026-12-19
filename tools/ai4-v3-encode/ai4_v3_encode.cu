@@ -3764,12 +3764,21 @@ static int gpu_encode_impl(
                                 (opts.ldlq_mode == AI4_V3_LDLQ_MM_VITERBI || opts.ldlq_mode == AI4_V3_LDLQ_AUTO || opts.ldlq_mode == AI4_V3_LDLQ_AUTO_BLK8)) {
                                 const float * d_Sch = d_S_all + (size_t) ch * 128u * 128u;
                                 const float inv_lam = 1.0f / std::max(1e-12f, plan->S_lam_max[(size_t) ch]);
+                                auto apply_s = [&](const float * x, float * y) {
+#if defined(AI4_V3_BENCH_BF16) && CUDART_VERSION >= 11000
+                                    // Slice benchmark only. Reduced-precision targets can change the winning path.
+                                    return cublasGemmEx(cublas, CUBLAS_OP_N, CUBLAS_OP_N, 128, (int) M_cur, 128,
+                                                        &one, d_Sch, CUDA_R_32F, 128, x, CUDA_R_32F, 128, &zero, y, CUDA_R_32F, 128,
+                                                        CUBLAS_COMPUTE_32F_FAST_16BF, CUBLAS_GEMM_DEFAULT_TENSOR_OP);
+#else
+                                    return cublasSgemm(cublas, CUBLAS_OP_N, CUBLAS_OP_N, 128, (int) M_cur, 128,
+                                                       &one, d_Sch, 128, x, 128, &zero, y, 128);
+#endif
+                                };
                                 for (int it = 0; it < opts.mm_iters && rc == 0; ++it) {
                                     k_v3_compute_chunk_err<<<(unsigned) M_cur, 128>>>(d_Y, K, ch * 128, d_qbest, d_drow, d_Ebest, M_cur, 1.0f);
-                                    V3_CUBLAS_CHECK(cublasSgemm(cublas, CUBLAS_OP_N, CUBLAS_OP_N, 128, (int) M_cur, 128,
-                                                                &one, d_Sch, 128, d_Ebest, 128, &zero, d_Gbest, 128));
-                                    V3_CUBLAS_CHECK(cublasSgemm(cublas, CUBLAS_OP_N, CUBLAS_OP_N, 128, (int) M_cur, 128,
-                                                                &one, d_Sch, 128, d_Gbest, 128, &zero, d_SG, 128));
+                                    V3_CUBLAS_CHECK(apply_s(d_Ebest, d_Gbest));
+                                    V3_CUBLAS_CHECK(apply_s(d_Gbest, d_SG));
                                     const float cap = (it == 0) ? (inv_lam / 0.85f) : 0.0f;
                                     uint8_t * reuse = it > 0 ? d_reuse : nullptr;
                                     k_v3_mm_make_target<<<(unsigned) M_cur, 128>>>(d_qbest, d_drow, d_Gbest, d_SG, d_Z, inv_lam, cap, M_cur, reuse);
@@ -3777,8 +3786,7 @@ static int gpu_encode_impl(
                                         d_Z, 128, 0, d_drow, nullptr, nullptr, nullptr, d_qcand, d_w10cand,
                                         d_arg, d_edges, M_cur, 0, reuse);
                                     k_v3_compute_chunk_err<<<(unsigned) M_cur, 128>>>(d_Y, K, ch * 128, d_qcand, d_drow, d_Ecand, M_cur, 1.0f);
-                                    V3_CUBLAS_CHECK(cublasSgemm(cublas, CUBLAS_OP_N, CUBLAS_OP_N, 128, (int) M_cur, 128,
-                                                                &one, d_Sch, 128, d_Ecand, 128, &zero, d_Gcand, 128));
+                                    V3_CUBLAS_CHECK(apply_s(d_Ecand, d_Gcand));
                                     k_v3_mm_accept_if_better<<<(unsigned) M_cur, 128>>>(
                                         d_Ebest, d_Gbest, d_Ecand, d_Gcand, d_qcand, d_w10cand, d_qbest, d_w10best, M_cur);
                                     V3_CU_CHECK(cudaGetLastError());
