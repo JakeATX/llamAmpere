@@ -662,6 +662,7 @@ static void exact_sink_case(llama_model * model) {
 }
 
 #include "test-sjkvarn-compact-state.h"
+#include "test-portable-env.h"
 
 // A failed hybrid restore (e.g. mismatched n_rs_seq in the recurrent part) undoes the attention part with
 // state_clear(seq): on SJ-KVaRN that must release the sequence without per-cell row writes.

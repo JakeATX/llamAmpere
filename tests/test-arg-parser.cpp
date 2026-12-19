@@ -7,6 +7,7 @@
 #include "preset.h"
 #include "preset-auto.h"
 #include "fit.h"
+#include "test-portable-env.h"
 
 #include <algorithm>
 #include <cstdlib>
