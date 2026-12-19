@@ -459,6 +459,9 @@ struct llama_moe_verify_tx_tracker {
     // (is_replay=true with leading already-accounted prefix rows [0..n_skip_prefix)).
     uint64_t arm_ex(int32_t seq_id, int32_t n_skip_prefix, int32_t n_guaranteed, int32_t n_total, bool is_replay,
                     std::vector<llama_moe_verify_submitted> * out_leaked = nullptr) {
+        if (seq_id < 0) {
+            return 0;
+        }
         if (submitted.active && submitted.seq_id == seq_id) {
             if (out_leaked) { out_leaked->push_back(submitted); }
             submitted = {};
@@ -565,6 +568,23 @@ struct llama_moe_verify_tx_tracker {
 
     void mark_submitted(const llama_moe_verify_submitted & pending) {
         submitted = pending;
+    }
+
+    // Shared prompt rows are ordinary demand once, regardless of the number of readers.
+    bool collection_owner(const int32_t * seq_ids, int32_t count, int32_t & owner) const {
+        owner = -1;
+        if (!seq_ids || count < 1) {
+            return false;
+        }
+        for (int32_t i = 0; i < count; ++i) {
+            if (armed_by_seq.count(seq_ids[i])) {
+                if (count != 1) {
+                    return false;
+                }
+                owner = seq_ids[i];
+            }
+        }
+        return true;
     }
 
     // Blocker #5: NEVER infer acceptance when an intervening graph starts!

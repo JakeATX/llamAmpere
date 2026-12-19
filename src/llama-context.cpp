@@ -20880,22 +20880,21 @@ bool llama_context::moe_verify_collect(const llama_ubatch & ubatch, const llm_gr
         ids.resize(ggml_nelements(t));
         ggml_backend_tensor_get(t, ids.data(), 0, ids.size() * sizeof(int32_t));
     }
-    for (uint32_t i = 0; i < ubatch.n_seqs_unq; ++i) {
-        const int32_t seq = ubatch.seq_id_unq[i];
-        std::vector<int32_t> rows;
-        for (uint32_t r = 0; r < ubatch.n_tokens; ++r) {
-            if (ubatch.n_seq_id[r] != 1) {
-                return false;
-            }
-            if (ubatch.seq_id[r][0] == seq) {
-                rows.push_back(r);
-            }
+    auto & tracker = moe_cache->verify_tracker();
+    std::map<int32_t, std::vector<int32_t>> rows_by_owner;
+    for (uint32_t r = 0; r < ubatch.n_tokens; ++r) {
+        int32_t owner;
+        if (!tracker.collection_owner(ubatch.seq_id[r], ubatch.n_seq_id[r], owner)) {
+            return false;
         }
-        auto it = moe_cache->verify_tracker().armed_by_seq.find(seq);
-        const bool demand = it == moe_cache->verify_tracker().armed_by_seq.end();
+        rows_by_owner[owner].push_back(r);
+    }
+    for (const auto & [seq, rows] : rows_by_owner) {
+        auto it = tracker.armed_by_seq.find(seq);
+        const bool demand = it == tracker.armed_by_seq.end();
         llama_moe_verify_armed ordinary;
         if (demand) {
-            ordinary.token = moe_cache->verify_tracker().next_token++;
+            ordinary.token = tracker.next_token++;
             ordinary.n_total = ordinary.n_guaranteed = (int32_t) rows.size();
         }
         auto & arm = demand ? ordinary : it->second;
@@ -20913,9 +20912,9 @@ bool llama_context::moe_verify_collect(const llama_ubatch & ubatch, const llm_gr
                 return false;
             }
         } else {
-            moe_cache->verify_tracker().detached_by_token[arm.token] = { true, seq, arm.token, arm.n_skip_prefix,
+            tracker.detached_by_token[arm.token] = { true, seq, arm.token, arm.n_skip_prefix,
                     arm.n_guaranteed, arm.n_total, arm.is_replay };
-            moe_cache->verify_tracker().armed_by_seq.erase(it);
+            tracker.armed_by_seq.erase(it);
         }
     }
     return !batch.empty();

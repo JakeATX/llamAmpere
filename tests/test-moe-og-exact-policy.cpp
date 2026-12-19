@@ -893,6 +893,12 @@ int main() {
         bool collect = false;
         CHECK(tx.bind_ubatch(true, false, multi_seqs, 2, 7, true, 10, 30, 128, pend, rej, true, LLAMA_MOE_VR_NONE, &collect) == 0);
         CHECK(collect && !pend.active && rej == LLAMA_MOE_VR_OTHER && tx.armed_by_seq.size() == 2);
+        const int32_t prompt_seqs[2] = { 2, 3 };
+        CHECK(tx.arm(-1, 1, 2) == 0);
+        int32_t owner = 0;
+        CHECK(tx.collection_owner(prompt_seqs, 2, owner) && owner == -1);
+        CHECK(tx.collection_owner(multi_seqs + 1, 1, owner) && owner == 1);
+        CHECK(!tx.collection_owner(multi_seqs, 2, owner));
         CHECK(tx.prepare_commit(0, t0_a, 0, sub, det) && !sub.active);
         CHECK(tx.prepare_commit(1, t1_a, 0, sub, det) && !sub.active);
 
