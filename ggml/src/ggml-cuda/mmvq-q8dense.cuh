@@ -45,17 +45,6 @@ bool ggml_cuda_q8dense_concat3(
     ggml_tensor       * dst,
     bool                force_enable = false);
 
-// Fire counters for test/gate verification.
-void    ggml_cuda_q8dense_note_normq();
-int64_t ggml_cuda_q8dense_single_count();
-int64_t ggml_cuda_q8dense_group_count();
-int64_t ggml_cuda_q8dense_concat3_count();
-int64_t ggml_cuda_q8dense_cta_sk_count();
-int64_t ggml_cuda_q8dense_splitk_count();
-int64_t ggml_cuda_q8dense_persistent_count();
-int64_t ggml_cuda_q8dense_normq_count();
-int64_t ggml_cuda_q8dense_any_count();
-
 // Direct raw-buffer launch helpers for standalone micro-benchmarks (tests/bench-nano-q8mv.cu).
 bool ggml_cuda_q8dense_launch_raw(
     const void  * vx,

@@ -17134,7 +17134,7 @@ static int ggml_cuda_try_fuse_ink_normq(ggml_backend_cuda_context * ctx, ggml_cg
         GGML_ABORT("INKGLUE NORMQ: grouped MMVQ refused after the norm ran");
     }
     if (q8d_normq) {
-        ggml_cuda_q8dense_note_normq();
+        ctx->fusion_stats.nano_q8mv_normq++;
     }
     return last - i;
 }
@@ -27937,28 +27937,34 @@ int64_t ggml_backend_cuda_fusion_count(ggml_backend_t backend, const char * name
         return ggml_cuda_nk_dense_tc_dense_count();
     }
     if (strcmp(name, "nano_q8mv_single") == 0) {
-        return ggml_cuda_q8dense_single_count();
+        return ctx->fusion_stats.nano_q8mv_single;
     }
     if (strcmp(name, "nano_q8mv_group") == 0) {
-        return ggml_cuda_q8dense_group_count();
+        return ctx->fusion_stats.nano_q8mv_group;
     }
     if (strcmp(name, "nano_q8mv_concat3") == 0) {
-        return ggml_cuda_q8dense_concat3_count();
+        return ctx->fusion_stats.nano_q8mv_concat3;
     }
     if (strcmp(name, "nano_q8mv_cta_sk") == 0) {
-        return ggml_cuda_q8dense_cta_sk_count();
+        return ctx->fusion_stats.nano_q8mv_cta_sk;
     }
     if (strcmp(name, "nano_q8mv_splitk") == 0) {
-        return ggml_cuda_q8dense_splitk_count();
+        return ctx->fusion_stats.nano_q8mv_splitk;
     }
     if (strcmp(name, "nano_q8mv_persistent") == 0) {
-        return ggml_cuda_q8dense_persistent_count();
+        return ctx->fusion_stats.nano_q8mv_persistent;
     }
     if (strcmp(name, "nano_q8mv_normq") == 0) {
-        return ggml_cuda_q8dense_normq_count();
+        return ctx->fusion_stats.nano_q8mv_normq;
     }
     if (strcmp(name, "nano_q8mv_any") == 0) {
-        return ggml_cuda_q8dense_any_count();
+        return ctx->fusion_stats.nano_q8mv_single
+             + ctx->fusion_stats.nano_q8mv_group
+             + ctx->fusion_stats.nano_q8mv_concat3
+             + ctx->fusion_stats.nano_q8mv_cta_sk
+             + ctx->fusion_stats.nano_q8mv_splitk
+             + ctx->fusion_stats.nano_q8mv_persistent
+             + ctx->fusion_stats.nano_q8mv_normq;
     }
     if (strcmp(name, "dspine_fuse") == 0) {
         return ggml_cuda_dspine_fuse_count;

@@ -94,14 +94,6 @@ static_assert(QK8_0 == 32 && QK8_1 == 32, "mmvq-q8dense: unexpected QK8 size");
 static constexpr int Q8DENSE_TILE_NB       = 128;   // 128 blocks = 4,096 cols -> 4,608 B SMEM max per CTA
 static constexpr int Q8DENSE_SK_MAX_SPLITS = 16;
 
-static std::atomic<int64_t> g_q8d_single_fires{0};
-static std::atomic<int64_t> g_q8d_group_fires{0};
-static std::atomic<int64_t> g_q8d_concat3_fires{0};
-static std::atomic<int64_t> g_q8d_cta_sk_fires{0};
-static std::atomic<int64_t> g_q8d_splitk_fires{0};
-static std::atomic<int64_t> g_q8d_persistent_fires{0};
-static std::atomic<int64_t> g_q8d_normq_fires{0};
-
 bool ggml_cuda_q8dense_enabled() {
 #if defined(GGML_USE_HIP) || defined(GGML_USE_MUSA)
     return false;
@@ -174,24 +166,6 @@ bool ggml_cuda_q8dense_weight_ok(const ggml_tensor * w, const ggml_tensor * mm) 
         return false;
     }
     return true;
-}
-
-void    ggml_cuda_q8dense_note_normq()       { g_q8d_normq_fires.fetch_add(1, std::memory_order_relaxed); }
-int64_t ggml_cuda_q8dense_single_count()     { return g_q8d_single_fires.load(std::memory_order_relaxed); }
-int64_t ggml_cuda_q8dense_group_count()      { return g_q8d_group_fires.load(std::memory_order_relaxed); }
-int64_t ggml_cuda_q8dense_concat3_count()    { return g_q8d_concat3_fires.load(std::memory_order_relaxed); }
-int64_t ggml_cuda_q8dense_cta_sk_count()     { return g_q8d_cta_sk_fires.load(std::memory_order_relaxed); }
-int64_t ggml_cuda_q8dense_splitk_count()     { return g_q8d_splitk_fires.load(std::memory_order_relaxed); }
-int64_t ggml_cuda_q8dense_persistent_count() { return g_q8d_persistent_fires.load(std::memory_order_relaxed); }
-int64_t ggml_cuda_q8dense_normq_count()      { return g_q8d_normq_fires.load(std::memory_order_relaxed); }
-int64_t ggml_cuda_q8dense_any_count() {
-    return g_q8d_single_fires.load(std::memory_order_relaxed)
-         + g_q8d_group_fires.load(std::memory_order_relaxed)
-         + g_q8d_concat3_fires.load(std::memory_order_relaxed)
-         + g_q8d_cta_sk_fires.load(std::memory_order_relaxed)
-         + g_q8d_splitk_fires.load(std::memory_order_relaxed)
-         + g_q8d_persistent_fires.load(std::memory_order_relaxed)
-         + g_q8d_normq_fires.load(std::memory_order_relaxed);
 }
 
 #if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
@@ -925,7 +899,8 @@ static int q8d_persistent_blocks_per_sm(
 }
 
 static bool q8d_launch_single_or_group_non_sk(
-        q8d_group_args & a, const int nb, const int64_t total_rows, const int device, const int nsm, cudaStream_t stream) {
+        q8d_group_args & a, const int nb, const int64_t total_rows, const int device, const int nsm,
+        cudaStream_t stream, ggml_backend_cuda_context * ctx_stats) {
     // Tall single matrix (e.g. output.weight 262,144 x 3,072): persistent grid quantizes x ONCE per CTA.
     if (a.n == 1 && total_rows > 65536 && nb <= Q8DENSE_TILE_NB) {
         constexpr int NW = 4;
@@ -942,7 +917,9 @@ static bool q8d_launch_single_or_group_non_sk(
         a.blk_end[0] = total_tiles;
         k_q8dense_single<NW, RW, true><<<grid, 32 * NW, smem, stream>>>(a, nb, total_tiles);
         CUDA_CHECK(cudaGetLastError());
-        g_q8d_persistent_fires.fetch_add(1, std::memory_order_relaxed);
+        if (ctx_stats != nullptr) {
+            ctx_stats->fusion_stats.nano_q8mv_persistent++;
+        }
         return true;
     }
 
@@ -1026,15 +1003,15 @@ bool ggml_cuda_q8dense_mul_mat(
         q8d_launch_splitk_2pass(
             (const char *) src0->data, (const float *) src1->data, (float *) dst->data,
             partials.get(), nb, nrows, sk, stream);
-        g_q8d_splitk_fires.fetch_add(1, std::memory_order_relaxed);
-        g_q8d_single_fires.fetch_add(1, std::memory_order_relaxed);
+        ctx.fusion_stats.nano_q8mv_splitk++;
+        ctx.fusion_stats.nano_q8mv_single++;
         return true;
     }
 
     // Default small-M path: single-launch intra-CTA multi-warp split-K (zero atomics, zero global scratch).
     if (q8d_launch_cta_sk((const char *) src0->data, (const float *) src1->data, (float *) dst->data, nb, nrows, nsm, stream)) {
-        g_q8d_cta_sk_fires.fetch_add(1, std::memory_order_relaxed);
-        g_q8d_single_fires.fetch_add(1, std::memory_order_relaxed);
+        ctx.fusion_stats.nano_q8mv_cta_sk++;
+        ctx.fusion_stats.nano_q8mv_single++;
         return true;
     }
 
@@ -1045,10 +1022,10 @@ bool ggml_cuda_q8dense_mul_mat(
     a.dst[0]   = (float *) dst->data;
     a.nrows[0] = nrows;
 
-    if (!q8d_launch_single_or_group_non_sk(a, nb, nrows, ctx.device, nsm, stream)) {
+    if (!q8d_launch_single_or_group_non_sk(a, nb, nrows, ctx.device, nsm, stream, &ctx)) {
         return false;
     }
-    g_q8d_single_fires.fetch_add(1, std::memory_order_relaxed);
+    ctx.fusion_stats.nano_q8mv_single++;
     return true;
 }
 
@@ -1114,10 +1091,10 @@ bool ggml_cuda_q8dense_group(
         a.dst[k]   = (float *) dsts[k]->data;
         a.nrows[k] = (int) dsts[k]->src[0]->ne[1];
     }
-    if (!q8d_launch_single_or_group_non_sk(a, nb, total_rows, ctx.device, nsm, ctx.stream())) {
+    if (!q8d_launch_single_or_group_non_sk(a, nb, total_rows, ctx.device, nsm, ctx.stream(), &ctx)) {
         return false;
     }
-    g_q8d_group_fires.fetch_add(1, std::memory_order_relaxed);
+    ctx.fusion_stats.nano_q8mv_group++;
     return true;
 }
 
@@ -1179,10 +1156,10 @@ bool ggml_cuda_q8dense_concat3(
     a.nrows[1] = (int) w1->ne[1];
     a.nrows[2] = (int) w2->ne[1];
 
-    if (!q8d_launch_single_or_group_non_sk(a, nb, total_rows, ctx.device, nsm, ctx.stream())) {
+    if (!q8d_launch_single_or_group_non_sk(a, nb, total_rows, ctx.device, nsm, ctx.stream(), &ctx)) {
         return false;
     }
-    g_q8d_concat3_fires.fetch_add(1, std::memory_order_relaxed);
+    ctx.fusion_stats.nano_q8mv_concat3++;
     return true;
 }
 
@@ -1227,7 +1204,7 @@ bool ggml_cuda_q8dense_launch_raw(
     a.x[0]     = x;
     a.dst[0]   = dst;
     a.nrows[0] = nrows;
-    return q8d_launch_single_or_group_non_sk(a, nb, nrows, device, nsm, stream);
+    return q8d_launch_single_or_group_non_sk(a, nb, nrows, device, nsm, stream, nullptr);
 }
 
 bool ggml_cuda_q8dense_launch_group_raw(
@@ -1262,7 +1239,7 @@ bool ggml_cuda_q8dense_launch_group_raw(
 
     const int nsm = ggml_cuda_info().devices[device].nsm;
     const int nb  = (int) (K / QK8_0);
-    return q8d_launch_single_or_group_non_sk(a, nb, total_rows, device, nsm, stream);
+    return q8d_launch_single_or_group_non_sk(a, nb, total_rows, device, nsm, stream, nullptr);
 }
 
 #else

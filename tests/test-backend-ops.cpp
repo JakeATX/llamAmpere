@@ -15886,41 +15886,54 @@ struct test_nano_q8mv_concurrent : public test_case {
             ggml_backend_tensor_set(cg.out, h_nan.data(), 0, out_bytes);
         };
 
-        // Step 1: isolated single-context golden outputs.
-        const int64_t any0 = fc(backend, "nano_q8mv_any");
-        const char * sk_name = nano_q8mv_splitk_env_on() ? "nano_q8mv_splitk" : "nano_q8mv_cta_sk";
-        const int64_t sk0 = fc(backend, sk_name);
+        // Step 1: isolated single-context golden outputs + strict per-context counter attribution.
+        const int64_t outer_any0 = fc(backend, "nano_q8mv_any");
+        const int64_t a_any0     = fc(be_a.get(), "nano_q8mv_any");
+        const int64_t b_any0     = fc(be_b.get(), "nano_q8mv_any");
+        const int64_t a_single0  = fc(be_a.get(), "nano_q8mv_single");
+        const int64_t b_single0  = fc(be_b.get(), "nano_q8mv_single");
 
         std::vector<uint8_t> gold_a[2], gold_b[2];
         for (int p = 0; p < 2; ++p) {
             gold_a[p].resize(out_bytes);
             upload_and_poison(ga, xa0[p], xa1[p], xa2[p]);
+            const int64_t b_before_a = fc(be_b.get(), "nano_q8mv_any");
             if (ggml_backend_graph_compute(be_a.get(), ga.g) != GGML_STATUS_SUCCESS) {
                 printf("[NANO_Q8MV:concurrent] isolated be_a[%d] failed ", p);
                 return false;
             }
             ggml_backend_synchronize(be_a.get());
             ggml_backend_tensor_get(ga.out, gold_a[p].data(), 0, out_bytes);
+            if (fc(be_b.get(), "nano_q8mv_any") != b_before_a || fc(backend, "nano_q8mv_any") != outer_any0) {
+                printf("[NANO_Q8MV:concurrent] be_a leaked counter attribution into be_b or outer backend ");
+                return false;
+            }
 
             gold_b[p].resize(out_bytes);
             upload_and_poison(gb, xb0[p], xb1[p], xb2[p]);
+            const int64_t a_before_b = fc(be_a.get(), "nano_q8mv_any");
             if (ggml_backend_graph_compute(be_b.get(), gb.g) != GGML_STATUS_SUCCESS) {
                 printf("[NANO_Q8MV:concurrent] isolated be_b[%d] failed ", p);
                 return false;
             }
             ggml_backend_synchronize(be_b.get());
             ggml_backend_tensor_get(gb.out, gold_b[p].data(), 0, out_bytes);
+            if (fc(be_a.get(), "nano_q8mv_any") != a_before_b || fc(backend, "nano_q8mv_any") != outer_any0) {
+                printf("[NANO_Q8MV:concurrent] be_b leaked counter attribution into be_a or outer backend ");
+                return false;
+            }
         }
         if (gold_a[0] == gold_a[1] || gold_b[0] == gold_b[1]) {
             printf("[NANO_Q8MV:concurrent] alternating inputs produced identical outputs ");
             return false;
         }
         if (nano_q8mv_env_on()) {
-            if (fc(backend, sk_name) <= sk0) {
-                printf("[NANO_Q8MV:concurrent] %s did not engage during isolated run ", sk_name);
+            if (fc(be_a.get(), "nano_q8mv_single") < a_single0 + 3 ||
+                    fc(be_b.get(), "nano_q8mv_single") < b_single0 + 3) {
+                printf("[NANO_Q8MV:concurrent] context-local nano_q8mv_single did not advance on be_a/be_b ");
                 return false;
             }
-        } else if (fc(backend, "nano_q8mv_any") != any0) {
+        } else if (fc(be_a.get(), "nano_q8mv_any") != a_any0 || fc(be_b.get(), "nano_q8mv_any") != b_any0) {
             printf("[NANO_Q8MV:concurrent] unexpected engagement with flag off ");
             return false;
         }
@@ -15979,7 +15992,12 @@ struct test_nano_q8mv_concurrent : public test_case {
                 return false;
             }
         }
-        if (!nano_q8mv_env_on() && fc(backend, "nano_q8mv_any") != any0) {
+        if (fc(backend, "nano_q8mv_any") != outer_any0) {
+            printf("[NANO_Q8MV:concurrent] concurrent be_a/be_b launches leaked into outer backend counter ");
+            return false;
+        }
+        if (!nano_q8mv_env_on() &&
+                (fc(be_a.get(), "nano_q8mv_any") != a_any0 || fc(be_b.get(), "nano_q8mv_any") != b_any0)) {
             printf("[NANO_Q8MV:concurrent] unexpected engagement during concurrent rounds with flag off ");
             return false;
         }
