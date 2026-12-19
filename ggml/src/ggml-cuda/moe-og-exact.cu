@@ -333,6 +333,8 @@ static __device__ __forceinline__ void exact_validate_copy_descs_block(
         int max_valid_slot,
         const moe_og_exact_banks & banks,
         const ggml_moe_og_exact_layer_meta * layer_meta,
+        const ggml_moe_og_ram_sources * ram,
+        unsigned long long seq,
         int proj_pipe,
         int * s_cov_ok,
         unsigned long long * s_exp_up_bytes,
@@ -469,6 +471,10 @@ static __device__ __forceinline__ void exact_validate_copy_descs_block(
                     local_bad = 1; // swapped projection or wrong expert source
                     break;
                 }
+            } else if (exact_ld_relaxed_sys_u64((const unsigned long long *) &ram->seq) != seq ||
+                       exact_ld_relaxed_sys_u64((const unsigned long long *) &ram->src[m_hit][orig_k]) != s) {
+                local_bad = 1;
+                break;
             }
             const unsigned long long bit = 1ULL << m_hit;
             if ((atomicOr(&s_cov[b_hit], bit) & bit) != 0ULL) {
@@ -478,7 +484,7 @@ static __device__ __forceinline__ void exact_validate_copy_descs_block(
         } else {
             // General coalesced multi-slot descriptor path.
             const unsigned long long off = d - blo;
-            if ((off % stride) != 0ULL || (b % stride) != 0ULL) {
+            if (smode != GGML_MOE_OG_EXACT_SRC_DIRECT || (off % stride) != 0ULL || (b % stride) != 0ULL) {
                 local_bad = 1;
                 break;
             }
@@ -878,7 +884,8 @@ static __global__ void k_moe_og_exact_plan(
 
     if (s_state == 1ULL && n_bad_u == 0 && upd_ok != 0) {
         exact_validate_copy_descs_block(
-                s_copy, n_copy, s_miss_exp, s_miss_slot, n_misses_u, n_slots, banks, layer_meta, proj_pipe,
+                s_copy, n_copy, s_miss_exp, s_miss_slot, n_misses_u, n_slots, banks, layer_meta,
+                &ext->ram[seq % GGML_MOE_OG_RING], seq, proj_pipe,
                 &s_cov_ok, &s_exp_up_bytes, &s_exp_dn_bytes);
     }
 
@@ -2147,7 +2154,8 @@ static __global__ void k_moe_og_exact_verify_publish(
 
     if (s_state == 1ULL && any_route_bad == 0 && upd_ok != 0) {
         exact_validate_copy_descs_block(
-                s_copy, n_copy, s_miss_exp, s_miss_slot, n_misses_u, s_max_slot, banks, layer_meta, /*proj_pipe=*/0,
+                s_copy, n_copy, s_miss_exp, s_miss_slot, n_misses_u, s_max_slot, banks, layer_meta,
+                &ext->ram[seq % GGML_MOE_OG_RING], seq, /*proj_pipe=*/0,
                 &s_cov_ok, &s_exp_up_bytes, &s_exp_dn_bytes);
     }
 

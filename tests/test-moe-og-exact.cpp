@@ -1178,13 +1178,16 @@ int main() {
         f_ring->exact_ext_ptr            = (uint64_t) (uintptr_t) f_ext_d;
         f_ring->exact_stats_ptr          = (uint64_t) (uintptr_t) fstats->data;
 
-        // Faults 0..7 on EXACT_BEGIN + WAIT_UP + WAIT_DOWN:
+        // Faults 0..8 and positive control 9 on EXACT_BEGIN + WAIT_UP + WAIT_DOWN:
         //   0=up-only, 1=dup-up, 2=trunc-dn, 3=wrong-slot,
         //   4=live-hit collision (7->slot 0 while hit 0 owns slot 0),
         //   5=missing eviction invalidation of pooled owner (row 1 expert 5 owns slot 3),
         //   6=equal-sized swapped projection sources (dn_src->up_bank & up_src->dn_bank),
-        //   7=duplicate wire update keys
-        for (int fault = 0; fault < 8; ++fault) {
+        //   7=duplicate wire update keys, 8=swapped RAM sources, 9=valid RAM sources
+        for (int fault = 0; fault < 10; ++fault) {
+            for (int k = 0; k < 2; ++k) {
+                f_ext->layers[0].src_mode[k] = fault >= 8 ? GGML_MOE_OG_EXACT_SRC_RAM : GGML_MOE_OG_EXACT_SRC_DIRECT;
+            }
             std::vector<int32_t> init_map((size_t) F_ROWS * F_EXP, F_SLOTS);
             init_map[0 * F_EXP + 0] = 0; init_map[0 * F_EXP + 1] = 1; init_map[0 * F_EXP + 2] = 2; // row 0 hits
             if (fault == 5) {
@@ -1202,8 +1205,14 @@ int main() {
             ggml_backend_tensor_set(fids, qids, 0, sizeof(qids));
             f_ring->error = 0;
 
-            fault_worker_guard wg(f_ring, f_ext, [&](uint64_t, const ggml_moe_og_rec &, const ggml_moe_og_rec_ext &,
+            fault_worker_guard wg(f_ring, f_ext, [&](uint64_t seq, const ggml_moe_og_rec &, const ggml_moe_og_rec_ext &,
                                                      ggml_moe_og_rec * out, ggml_moe_og_rec_ext *) {
+                if (fault >= 8) {
+                    auto & ram = f_ext->ram[seq % GGML_MOE_OG_RING];
+                    ram.seq = seq;
+                    ram.src[0][0] = dn_src0 + 7 * F_EB;
+                    ram.src[0][1] = up_src0 + 7 * F_EB;
+                }
                 out->upd[0][0] = 7;
                 out->upd[0][1] = 3; // default: assign miss expert 7 -> slot 3
                 out->n_upd = 1;
@@ -1234,9 +1243,13 @@ int main() {
                     out->copy[0] = { up_src0 + 7 * F_EB, up_dst + 3 * F_EB, F_EB };
                     out->copy[1] = { dn_src0 + 7 * F_EB, dn_dst + 3 * F_EB, F_EB };
                     out->n_copy = 2;
-                } else if (fault == 6) { // equal-sized swapped projection sources (dn_src->up_dst, up_src->dn_dst)
+                } else if (fault == 6 || fault == 8) { // equal-sized swapped projection sources (dn_src->up_dst, up_src->dn_dst)
                     out->copy[0] = { dn_src0 + 7 * F_EB, up_dst + 3 * F_EB, F_EB };
                     out->copy[1] = { up_src0 + 7 * F_EB, dn_dst + 3 * F_EB, F_EB };
+                    out->n_copy = 2;
+                } else if (fault == 9) {
+                    out->copy[0] = { up_src0 + 7 * F_EB, up_dst + 3 * F_EB, F_EB };
+                    out->copy[1] = { dn_src0 + 7 * F_EB, dn_dst + 3 * F_EB, F_EB };
                     out->n_copy = 2;
                 } else { // duplicate wire update keys
                     out->upd[0][0] = 7; out->upd[0][1] = 4;
@@ -1273,6 +1286,14 @@ int main() {
             ggml_moe_og_exact_stats st = {};
             ggml_backend_tensor_get(fstats, &st, 0, sizeof(st));
 
+            if (fault == 9) {
+                CHECK(ggml_moe_og_load_acq(&f_ring->error) == 0);
+                CHECK(after_map[7] == 3 && st.exact_hits == 1 && st.errors == 0);
+                ggml_gallocr_free(ga);
+                ggml_free(gctx);
+                continue;
+            }
+            CHECK(after_map == init_map);
             CHECK(ggml_moe_og_load_acq(&f_ring->error) != 0);
             CHECK(cw[GGML_MOE_OG_CTRL_STATE] == 2ULL);
             CHECK(cw[GGML_MOE_OG_CTRL_UP_VERDICT] == 2ULL && cw[GGML_MOE_OG_CTRL_DN_VERDICT] == 2ULL);
@@ -1288,7 +1309,9 @@ int main() {
             ggml_free(gctx);
         }
 
-        // Fault 8..10 on EXACT_VERIFY: missing down, live-hit collision, equal-sized swapped sources -> ALL rejected!
+        f_ext->layers[0].src_mode[0] = GGML_MOE_OG_EXACT_SRC_DIRECT;
+        f_ext->layers[0].src_mode[1] = GGML_MOE_OG_EXACT_SRC_DIRECT;
+        // Faults on EXACT_VERIFY: missing down, live-hit collision, equal-sized swapped sources -> ALL rejected!
         for (int vfault = 0; vfault < 3; ++vfault) {
             std::vector<int32_t> init_map((size_t) F_ROWS * F_EXP, F_SLOTS);
             init_map[0] = 0; init_map[1] = 1; init_map[2] = 2; init_map[3] = 3;

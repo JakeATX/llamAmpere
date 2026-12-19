@@ -1633,7 +1633,7 @@ int main() {
         CHECK((size_t) (GGML_MOE_OG_CTRL_T_JOIN_UP + 1) * sizeof(uint64_t) <= GGML_MOE_OG_CTRL_BYTES_EXACT);
         CHECK(sizeof(ggml_moe_og_rec_ext)          == 272);
         CHECK(sizeof(ggml_moe_og_exact_layer_meta) == 80);
-        CHECK(sizeof(ggml_moe_og_exact_ext)        == 27712);
+        CHECK(sizeof(ggml_moe_og_exact_ext)        == 126528);
 
         // 11b. Sequence 1 and record 62 live strictly inside the 445,504 B base allocation (no OOB past ring)
         auto ring = std::make_unique<ggml_moe_og_ring>();
@@ -1693,6 +1693,7 @@ int main() {
         CHECK( ggml_moe_og_proto_v2_compatible(GGML_MOE_OG_PROTO_VERSION, 6960, 445504, ext_sz, 64, GGML_MOE_OG_CTRL_BYTES_EXACT) == 1);
         CHECK( ggml_moe_og_proto_v2_compatible(1,                         6960, 445504, ext_sz, 64, GGML_MOE_OG_CTRL_BYTES_EXACT) == 0); // old version
         CHECK( ggml_moe_og_proto_v2_compatible(GGML_MOE_OG_PROTO_VERSION, 7232, 462912, ext_sz, 64, GGML_MOE_OG_CTRL_BYTES_EXACT) == 0); // mismatched rec/ring
+        CHECK(!ggml_moe_og_proto_v2_compatible(2, 6960, 445504, 27712, 64, GGML_MOE_OG_CTRL_BYTES_EXACT));
         CHECK( ggml_moe_og_proto_v2_compatible(GGML_MOE_OG_PROTO_VERSION, 6960, 445504, 0,      64, GGML_MOE_OG_CTRL_BYTES_EXACT) == 0); // missing ext
         CHECK( ggml_moe_og_proto_v2_compatible(GGML_MOE_OG_PROTO_VERSION, 6960, 445504, 17472,  64, GGML_MOE_OG_CTRL_BYTES_EXACT) == 0); // old pre-B2 ext size rejected
         CHECK( ggml_moe_og_proto_v2_compatible(GGML_MOE_OG_PROTO_VERSION, 6960, 445504, ext_sz, 64,  64) == 0); // 64 B exact ctrl rejected
@@ -1728,7 +1729,7 @@ int main() {
         // Matched new+new with C-on -> both legacy base & exact v2 succeed
         negotiate(true, GGML_MOE_OG_PROTO_VERSION, 6960, 445504, ext_sz, 64, GGML_MOE_OG_CTRL_BYTES_EXACT, true, leg_ok, ex_ok);
         CHECK(leg_ok && ex_ok);
-        // Dir C: mismatched v2 ext size (17472 vs 27712) or exact ctrl (128 vs 192) -> exact fails closed!
+        // Dir C: mismatched v2 ext size (17472 vs 126528) or exact ctrl (128 vs 192) -> exact fails closed!
         negotiate(true, GGML_MOE_OG_PROTO_VERSION, 6960, 445504, 17472, 64, 128, true, leg_ok, ex_ok);
         CHECK(leg_ok && !ex_ok);
 

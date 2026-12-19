@@ -29,8 +29,8 @@
 extern "C" {
 #endif
 
-#define GGML_MOE_OG_PROTO_VERSION    2 // S5/B8: bump whenever rec/ring/ext/ctrl ABI changes; verified bidirectionally at init
-#define GGML_MOE_OG_PROTO_TAG_V2     0x4f47455856320002ULL // written into ring->proto_tag & ext->proto_tag when exact-PF v2 is active
+#define GGML_MOE_OG_PROTO_VERSION    3 // S5/B8: bump whenever rec/ring/ext/ctrl ABI changes; verified bidirectionally at init
+#define GGML_MOE_OG_PROTO_TAG_V2     0x4f47455856320003ULL // written into ring->proto_tag & ext->proto_tag when exact-PF v2 is active
 #define GGML_MOE_OG_RING    64   // records in the ring
 #define GGML_MOE_OG_MAX_IDS 64   // ids per record: 8 rows x 8 experts (decode and verify widths)
 #define GGML_MOE_OG_MAX_COPY 192 // copies per record: 64 experts x 3 expert tensors
@@ -216,12 +216,19 @@ struct ggml_moe_og_exact_layer_meta {
     uint32_t pad0;
 };
 
+// Independent resolver results in first-occurrence miss order, indexed by bank as in layer_meta.
+struct ggml_moe_og_ram_sources {
+    uint64_t seq;
+    uint64_t src[GGML_MOE_OG_MAX_IDS][3];
+};
+
 struct ggml_moe_og_exact_ext {
     uint64_t proto_tag;    // GGML_MOE_OG_PROTO_TAG_V2
     uint64_t vstage_slots; // temporary verify staging slots above n_slots (0 = verify off)
     uint64_t pad[6];
     struct ggml_moe_og_rec_ext          rec[GGML_MOE_OG_RING];
     struct ggml_moe_og_exact_layer_meta layers[GGML_MOE_OG_PF_MAX_LAYERS];
+    struct ggml_moe_og_ram_sources      ram[GGML_MOE_OG_RING];
 };
 
 struct ggml_moe_og_ring {
@@ -310,7 +317,7 @@ static_assert(offsetof(struct ggml_moe_og_rec, done) == 288,  "ggml_moe_og_rec::
 static_assert(sizeof(struct ggml_moe_og_ring)      == 445504, "ggml_moe_og_ring must preserve legacy 445504 B wire size");
 static_assert(sizeof(struct ggml_moe_og_rec_ext)          == 272,    "ggml_moe_og_rec_ext ABI size check");
 static_assert(sizeof(struct ggml_moe_og_exact_layer_meta) == 80,     "ggml_moe_og_exact_layer_meta ABI size check");
-static_assert(sizeof(struct ggml_moe_og_exact_ext)        == 27712,  "ggml_moe_og_exact_ext ABI size check");
+static_assert(sizeof(struct ggml_moe_og_exact_ext)        == 126528,  "ggml_moe_og_exact_ext ABI size check");
 static_assert(GGML_MOE_OG_CTRL_BYTES               == 64,     "legacy ctrl size must remain 64 B");
 static_assert(GGML_MOE_OG_CTRL_BYTES_EXACT         == 192,    "exact-PF ctrl size must be 192 B");
 static_assert((GGML_MOE_OG_CTRL_MASK_WAIT_UP_W & (GGML_MOE_OG_CTRL_MASK_COPY_P1_R | GGML_MOE_OG_CTRL_MASK_COPY_P1_W)) == 0ULL,

@@ -898,7 +898,12 @@ void llama_moe_og::run() {
                                     if (!dsrc) {
                                         bad = true; reason |= 128; break;
                                     }
+                                    const int k = lg_ptr->proj[p].bank_slot_idx;
+                                    if (k < 0 || k >= 3 || n_ram_fills >= GGML_MOE_OG_MAX_IDS) {
+                                        bad = true; reason |= 128; break;
+                                    }
                                     rf.expected_src[p] = (uint64_t) (uintptr_t) dsrc;
+                                    exact_ext->ram[s % GGML_MOE_OG_RING].src[n_ram_fills][k] = rf.expected_src[p];
                                 }
                                 if (!bad && n_ram_fills < GGML_MOE_OG_MAX_IDS) {
                                     ram_fills[n_ram_fills++] = rf;
@@ -922,6 +927,8 @@ void llama_moe_og::run() {
                                 reason |= v_reason;
                                 bad_k = v_bk;
                                 bad_v = v_bv;
+                            } else if (n_ram_fills > 0) {
+                                exact_ext->ram[s % GGML_MOE_OG_RING].seq = s;
                             }
                         }
                     }
