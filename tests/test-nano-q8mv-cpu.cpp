@@ -1,9 +1,10 @@
 // Pure-CPU unit & regression tests for NANO-CLIMB unit A (LLAMA_NANO_Q8MV).
-// Runs without a GPU device.
+// Runs without a GPU device unless --split-gpu is explicitly requested.
 
 #include "ggml.h"
 #include "ggml-alloc.h"
 #include "ggml-backend.h"
+#include "ggml-backend-impl.h"
 #include "ggml-cpp.h"
 #include "ggml-impl.h"
 #include "ggml-nano-q8mv.h"
@@ -1657,7 +1658,7 @@ static ggml_backend_meta_split_state nano_split_state(const ggml_tensor * t, voi
     return ss;
 }
 
-static void test_tensor_split_two_device_flag_transition() {
+static void test_tensor_split_two_device_flag_transition(bool gpu) {
 #ifdef _WIN32
     _putenv_s("LLAMA_NANO_Q8MV", "1");
     _putenv_s("GGML_CUDA_Q8P", "0");
@@ -1666,11 +1667,26 @@ static void test_tensor_split_two_device_flag_transition() {
     setenv("GGML_CUDA_Q8P", "0", 1);
 #endif
     ggml_backend_dev_t cpu = ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_CPU);
-    NANO_CHECK(cpu != nullptr);
-    if (!cpu) {
+    ggml_backend_dev_t devs[] = { gpu ? ggml_backend_dev_by_name("CUDA0") : cpu,
+                                  gpu ? ggml_backend_dev_by_name("CUDA1") : cpu };
+    NANO_CHECK(devs[0] && devs[1]);
+    if (!devs[0] || !devs[1]) {
         return;
     }
-    ggml_backend_dev_t devs[] = { cpu, cpu };
+    using counter_fn = int64_t (*)(ggml_backend_t, const char *);
+    using replay_fn = uint64_t (*)();
+    counter_fn counter = nullptr;
+    replay_fn replays = nullptr;
+    const bool whole = gpu && ggml_nano_q8mv_parse_env(getenv("GGML_CUDA_WHOLE_GRAPH"));
+    if (gpu) {
+        auto reg = ggml_backend_dev_backend_reg(devs[0]);
+        counter = (counter_fn) ggml_backend_reg_get_proc_address(reg, "ggml_backend_cuda_fusion_count");
+        replays = (replay_fn) ggml_backend_reg_get_proc_address(reg, "ggml_cuda_whole_graph_replay_count");
+        NANO_CHECK(counter && (!whole || replays));
+        if (!counter || (whole && !replays)) {
+            return;
+        }
+    }
     ggml_backend_ptr backend(ggml_backend_dev_init(ggml_backend_meta_device(devs, 2, nano_split_state, nullptr), nullptr));
     NANO_CHECK(backend != nullptr);
     if (!backend) {
@@ -1678,10 +1694,14 @@ static void test_tensor_split_two_device_flag_transition() {
     }
 
     ggml_context_ptr ctx(ggml_init({ 16 * ggml_tensor_overhead() + ggml_graph_overhead_custom(16, false), nullptr, true }));
-    ggml_tensor * root = ggml_new_tensor_2d(ctx.get(), GGML_TYPE_Q8_0, 256, 32);
-    ggml_tensor * view = ggml_view_2d(ctx.get(), root, 256, 32, root->nb[1], 0);
-    ggml_tensor * x    = ggml_new_tensor_2d(ctx.get(), GGML_TYPE_F32, 256, 1);
-    ggml_tensor * mm   = ggml_mul_mat(ctx.get(), view, x);
+    constexpr int K = 512, M = 32;
+    ggml_tensor * root = ggml_new_tensor_2d(ctx.get(), GGML_TYPE_Q8_0, K, M);
+    ggml_tensor * view = ggml_view_2d(ctx.get(), root, K, M, root->nb[1], 0);
+    ggml_tensor * x    = ggml_new_tensor_2d(ctx.get(), GGML_TYPE_F32, K, 1);
+    // The meta backend only offers graphs with multiple subgraphs for whole-graph capture.
+    ggml_tensor * boundary = ggml_scale(ctx.get(), x, 1.0f);
+    ggml_set_name(boundary, "hydra_brk-0");
+    ggml_tensor * mm = ggml_mul_mat(ctx.get(), view, boundary);
     ggml_cgraph * cg   = ggml_new_graph_custom(ctx.get(), 16, false);
     ggml_build_forward_expand(cg, mm);
     cg->uid = 0x55AA1234;
@@ -1692,23 +1712,89 @@ static void test_tensor_split_two_device_flag_transition() {
     }
     ggml_backend_buffer_clear(buf.get(), 0);
 
+    ggml_backend_t simple[2] = {};
+    if (gpu) {
+        std::vector<uint8_t> weights(ggml_nbytes(root), 0);
+        const ggml_fp16_t one = ggml_fp32_to_fp16(1.0f);
+        for (int r = 0; r < M; ++r) {
+            uint8_t * row = weights.data() + r*root->nb[1];
+            memcpy(row, &one, sizeof(one));
+            row[sizeof(one) + 1] = 1;
+        }
+        ggml_backend_tensor_set(root, weights.data(), 0, weights.size());
+        for (int d = 0; d < 2; ++d) {
+            simple[d] = ggml_backend_meta_simple_backend(backend.get(), d);
+        }
+    }
+
     const int32_t head = GGML_WEIGHT_FLAG_NANO_Q8MV_HEAD;
     const int32_t allow = GGML_OP_FLAG_NANO_Q8MV_ALLOW;
     const int32_t weight = GGML_WEIGHT_FLAG_NANO_Q8MV;
     const int32_t mm_flags = mm->flags;
-    struct phase { int32_t root, view, mm; bool allowed; };
+    struct phase { int32_t root, view, mm; bool allowed, compute; };
     const phase phases[] = {
-        { 0, 0, 0, false }, { weight, 0, 0, true }, { head, 0, 0, false },
-        { head, 0, allow, true }, { head, 0, 0, false }, { 0, weight, 0, true }, { 0, 0, 0, false },
+        { 0, 0, 0, false, false }, { weight, 0, 0, true, false }, { head, 0, 0, false, false },
+        { head, 0, allow, true, false }, { head, 0, 0, false, false }, { 0, weight, 0, true, false },
+        { 0, weight, 0, true, true }, { 0, weight, 0, true, false }, { 0, 0, 0, false, false },
     };
     for (const phase & ph : phases) {
         root->flags = (root->flags & ~GGML_NANO_Q8MV_FLAG_MASK) | ph.root;
         view->flags = (view->flags & ~GGML_NANO_Q8MV_FLAG_MASK) | ph.view;
         mm->flags = mm_flags | ph.mm;
-        NANO_CHECK(ggml_backend_graph_compute(backend.get(), cg) == GGML_STATUS_SUCCESS);
+        int64_t before[2] = {}, replay_before[2] = {};
+        const uint64_t wg_before = whole ? replays() : 0;
+        if (gpu) {
+            ggml_backend_buffer_set_usage(buf.get(), ph.compute ? GGML_BACKEND_BUFFER_USAGE_COMPUTE : GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
+            for (int d = 0; d < 2; ++d) {
+                before[d] = counter(simple[d], "nano_q8mv_single");
+                replay_before[d] = counter(simple[d], "cuda_graph_replays");
+                NANO_CHECK(before[d] >= 0 && replay_before[d] >= 0);
+            }
+        }
+        for (int r = 0; r < (gpu ? 6 : 1); ++r) {
+            const float sign = r % 2 ? -1.0f : 1.0f;
+            if (gpu) {
+                float input[K] = { 127.0f, sign * 0.5f };
+                for (int d = 0; d < 2; ++d) {
+                    ggml_tensor * sx = ggml_backend_meta_buffer_get_simple_tensor(x, d, false);
+                    NANO_CHECK(sx && sx->ne[0] == K);
+                    if (!sx || sx->ne[0] != K) {
+                        return;
+                    }
+                    ggml_backend_tensor_set(sx, input, 0, sizeof(input));
+                }
+            }
+            NANO_CHECK(ggml_backend_graph_compute(backend.get(), cg) == GGML_STATUS_SUCCESS);
+            if (gpu) {
+                if (whole && r == 0) {
+                    NANO_CHECK(replays() == wg_before);
+                }
+                for (int d = 0; d < 2; ++d) {
+                    const ggml_tensor * sm = ggml_backend_meta_buffer_get_simple_tensor(mm, d, false);
+                    NANO_CHECK(sm && sm->ne[0] == M / 2);
+                    if (!sm || sm->ne[0] != M / 2) {
+                        return;
+                    }
+                    float got[M / 2];
+                    ggml_backend_tensor_get(sm, got, 0, sizeof(got));
+                    for (float v : got) {
+                        NANO_CHECK(v == sign * (ph.compute ? 1.0f : 0.5f));
+                    }
+                    if (r == 0) {
+                        NANO_CHECK((counter(simple[d], "nano_q8mv_single") > before[d]) == (ph.allowed && !ph.compute));
+                    }
+                }
+            }
+        }
+        if (whole) {
+            NANO_CHECK(replays() > wg_before);
+        }
         for (int d = 0; d < 2; ++d) {
             const ggml_tensor * sm = ggml_backend_meta_buffer_get_simple_tensor(mm, d, false);
-            NANO_CHECK(sm && sm->ne[0] == 16 && sm->src[0] && sm->src[0]->view_src);
+            if (gpu && !whole) {
+                NANO_CHECK(counter(simple[d], "cuda_graph_replays") > replay_before[d]);
+            }
+            NANO_CHECK(sm && sm->ne[0] == M / 2 && sm->src[0] && sm->src[0]->view_src);
             if (!sm || !sm->src[0] || !sm->src[0]->view_src) {
                 return;
             }
@@ -1723,6 +1809,11 @@ static void test_tensor_split_two_device_flag_transition() {
 int main(int argc, char ** argv) {
     g_self_exe_path = resolve_self_executable(argc > 0 ? argv[0] : nullptr);
     ggml_backend_load_all();
+    if (argc == 2 && strcmp(argv[1], "--split-gpu") == 0) {
+        test_tensor_split_two_device_flag_transition(true);
+        std::printf("Nano two-device replay: %d passed, %d failed\n", g_pass, g_fail);
+        return g_fail ? 1 : 0;
+    }
     if (getenv("NANO_Q8MV_PC_CHILD_ROLE") != nullptr) {
         return run_prompt_cache_child();
     }
@@ -1740,7 +1831,7 @@ int main(int argc, char ** argv) {
     test_graph_opt_three_branch_topology();
     test_borrowed_scratch_arch_contract();
     test_nk_run_abi_contract();
-    test_tensor_split_two_device_flag_transition();
+    test_tensor_split_two_device_flag_transition(false);
 
     if (g_fail > 0) {
         std::fprintf(stderr, "test-nano-q8mv-cpu: %d passed, %d FAILED\n", g_pass, g_fail);
