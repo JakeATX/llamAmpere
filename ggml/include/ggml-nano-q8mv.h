@@ -664,6 +664,22 @@ static inline bool ggml_nano_q8mv_arch_ok(int cc, int highest_compiled_cc, int w
     return cc >= 800 && cc < 0x100000 && highest_compiled_cc >= 800 && warp_size == 32;
 }
 
+// Matches ggml_cuda_borrowed_plan hardware/cuBLAS support contract:
+// Ampere NVIDIA GPUs (sm_80..sm_87: cc in [800, 890)) with cuBLAS >= 11.2 (non-HIP/non-MUSA).
+static inline bool ggml_nano_q8mv_borrowed_scratch_arch_ok(
+        int  cc,
+        bool is_hip_or_musa,
+        int  cublas_major,
+        int  cublas_minor) {
+    if (is_hip_or_musa) {
+        return false;
+    }
+    if (cublas_major < 11 || (cublas_major == 11 && cublas_minor < 2)) {
+        return false;
+    }
+    return cc >= 800 && cc < 890;
+}
+
 // Mirrors mmvq-q8dense.cu single-matrix route selection so tests derive small-M expectations
 // from the actual device SM count (e.g. M=1536 takes cta_sk only when 1536 < 24*nsm, i.e. nsm > 64).
 static inline const char * ggml_nano_q8mv_expected_single_route(

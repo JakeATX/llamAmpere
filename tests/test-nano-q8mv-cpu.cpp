@@ -1198,6 +1198,23 @@ static void test_graph_opt_three_branch_topology() {
     NANO_CHECK(5 - 1 - 1 == fan_out_xn);
 }
 
+// Borrowed-scratch device/cuBLAS support contract: supported on Ampere NVIDIA (sm_80..sm_87)
+// with cuBLAS >= 11.2, explicitly unsupported on Turing, Ada, Blackwell (RTX 5090), HIP/MUSA,
+// or older cuBLAS so test-backend-ops reports NOT_SUPPORTED on unsupported GPUs without masking
+// regressions on sm_86.
+static void test_borrowed_scratch_arch_contract() {
+    NANO_CHECK(!ggml_nano_q8mv_borrowed_scratch_arch_ok(750,  false, 12, 0)); // Turing
+    NANO_CHECK( ggml_nano_q8mv_borrowed_scratch_arch_ok(800,  false, 11, 2)); // Ampere A100
+    NANO_CHECK( ggml_nano_q8mv_borrowed_scratch_arch_ok(860,  false, 12, 4)); // Ampere RTX 3090
+    NANO_CHECK( ggml_nano_q8mv_borrowed_scratch_arch_ok(870,  false, 12, 0)); // Ampere Orin
+    NANO_CHECK(!ggml_nano_q8mv_borrowed_scratch_arch_ok(890,  false, 12, 4)); // Ada
+    NANO_CHECK(!ggml_nano_q8mv_borrowed_scratch_arch_ok(900,  false, 12, 4)); // Hopper
+    NANO_CHECK(!ggml_nano_q8mv_borrowed_scratch_arch_ok(1200, false, 12, 8)); // Blackwell (RTX 5090)
+    NANO_CHECK(!ggml_nano_q8mv_borrowed_scratch_arch_ok(860,  true,  12, 4)); // HIP / MUSA
+    NANO_CHECK(!ggml_nano_q8mv_borrowed_scratch_arch_ok(860,  false, 11, 1)); // cuBLAS < 11.2
+    NANO_CHECK(!ggml_nano_q8mv_borrowed_scratch_arch_ok(860,  false, 10, 2)); // cuBLAS 10.x
+}
+
 int main() {
     ggml_backend_load_all();
     if (getenv("NANO_Q8MV_PC_CHILD_ROLE") != nullptr) {
@@ -1216,6 +1233,7 @@ int main() {
     test_blocker6_three_way_rounding_discriminator();
     test_shouldfix5_alignment_and_compiled_arch_contract();
     test_graph_opt_three_branch_topology();
+    test_borrowed_scratch_arch_contract();
 
     if (g_fail > 0) {
         std::fprintf(stderr, "test-nano-q8mv-cpu: %d passed, %d FAILED\n", g_pass, g_fail);

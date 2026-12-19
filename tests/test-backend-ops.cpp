@@ -1604,6 +1604,12 @@ struct test_case {
         return false;
     }
 
+    virtual bool extra_backend_supported(ggml_backend_t backend, std::string & reason) {
+        GGML_UNUSED(backend);
+        GGML_UNUSED(reason);
+        return true;
+    }
+
     virtual test_status_t eval(ggml_backend_t backend1,
                                ggml_backend_t backend2,
                                const char *   op_names_filter,
@@ -1653,6 +1659,16 @@ struct test_case {
                         unsupported_str += ", " + std::string(ggml_backend_name(backend));
                     }
                 }
+            }
+            std::string extra_reason;
+            if (!extra_backend_supported(backend, extra_reason)) {
+                supported = false;
+                if (!unsupported_str.empty()) {
+                    unsupported_str += ", ";
+                }
+                unsupported_str += extra_reason.empty()
+                    ? std::string(ggml_backend_name(backend))
+                    : (std::string(ggml_backend_name(backend)) + ": " + extra_reason);
             }
         }
 
@@ -16847,6 +16863,24 @@ struct test_nano_q8mv_borrowed_scratch : public test_case {
         return nano_q8mv_env_on() ? nullptr : "nano_q8mv_any";
     }
 
+    bool extra_backend_supported(ggml_backend_t backend, std::string & reason) override {
+        if (!nano_q8mv_is_cuda(backend)) {
+            return true;
+        }
+        ggml_backend_reg_t reg = ggml_backend_dev_backend_reg(ggml_backend_get_device(backend));
+        using sup_fn = bool (*)(ggml_backend_t);
+        auto sup = reg ? (sup_fn) ggml_backend_reg_get_proc_address(reg, "ggml_backend_cuda_borrowed_scratch_supported") : nullptr;
+        if (!sup) {
+            // Missing capability proc is a real regression: let verify_backend_result fail loudly.
+            return true;
+        }
+        if (!sup(backend)) {
+            reason = "borrowed scratch unsupported on this GPU/cuBLAS configuration";
+            return false;
+        }
+        return true;
+    }
+
     ggml_tensor * build_graph(ggml_context * ctx) override {
         return build_graph(ctx, ctx);
     }
@@ -16894,11 +16928,13 @@ struct test_nano_q8mv_borrowed_scratch : public test_case {
         using req_fn = bool (*)(ggml_backend_t, const ggml_cgraph *, size_t *, size_t *);
         using set_fn = bool (*)(ggml_backend_t, ggml_backend_buffer_t *, int);
         using pre_fn = bool (*)(ggml_backend_t, const ggml_cgraph *);
+        using sup_fn = bool (*)(ggml_backend_t);
         auto scratch_req       = reg ? (req_fn) ggml_backend_reg_get_proc_address(reg, "ggml_backend_cuda_scratch_requirements") : nullptr;
         auto set_scratch       = reg ? (set_fn) ggml_backend_reg_get_proc_address(reg, "ggml_backend_cuda_set_scratch_buffers") : nullptr;
         auto scratch_preflight = reg ? (pre_fn) ggml_backend_reg_get_proc_address(reg, "ggml_backend_cuda_scratch_preflight") : nullptr;
-        if (!fc || !scratch_req || !set_scratch || !scratch_preflight) {
-            printf("[NANO_Q8MV:borrowed_scratch] missing CUDA borrowed-scratch/preflight/counter procs ");
+        auto scratch_supported = reg ? (sup_fn) ggml_backend_reg_get_proc_address(reg, "ggml_backend_cuda_borrowed_scratch_supported") : nullptr;
+        if (!fc || !scratch_req || !set_scratch || !scratch_preflight || !scratch_supported) {
+            printf("[NANO_Q8MV:borrowed_scratch] missing CUDA borrowed-scratch/preflight/support/counter procs ");
             return false;
         }
 

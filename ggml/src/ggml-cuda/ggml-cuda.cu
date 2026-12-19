@@ -7545,16 +7545,30 @@ static bool ggml_cuda_borrowed_weight_type(ggml_type type) {
            type == GGML_TYPE_F32 || type == GGML_TYPE_F16 || type == GGML_TYPE_BF16;
 }
 
+static bool ggml_cuda_borrowed_scratch_device_supported(int device) {
+#if defined(GGML_USE_HIP) || defined(GGML_USE_MUSA)
+    GGML_UNUSED(device);
+    return false;
+#else
+    if (device < 0 || device >= ggml_cuda_info().device_count) {
+        return false;
+    }
+    const int cc = ggml_cuda_info().devices[device].cc;
+    return ggml_nano_q8mv_borrowed_scratch_arch_ok(cc, false, CUBLAS_VER_MAJOR, CUBLAS_VER_MINOR);
+#endif
+}
+
 static bool ggml_cuda_borrowed_plan(ggml_backend_cuda_context & ctx, const ggml_cgraph * graph,
         std::vector<std::vector<size_t>> & plan, size_t & total, size_t & largest) {
+    if (!ggml_cuda_borrowed_scratch_device_supported(ctx.device)) {
+        GGML_UNUSED_VARS(graph, plan, total, largest);
+        return false;
+    }
 #if defined(GGML_USE_HIP) || defined(GGML_USE_MUSA) || CUBLAS_VER_MAJOR < 11 || (CUBLAS_VER_MAJOR == 11 && CUBLAS_VER_MINOR < 2)
     GGML_UNUSED_VARS(ctx, graph, plan, total, largest);
     return false;
 #else
     const int cc = ggml_cuda_info().devices[ctx.device].cc;
-    if (cc < GGML_CUDA_CC_AMPERE || cc >= GGML_CUDA_CC_ADA_LOVELACE) {
-        return false;
-    }
     const ggml_cuda_draft_graph_scope draft_scope(ggml_cuda_mmq_few_draft_scoped() && ggml_cuda_cgraph_is_draft(graph));
     ggml_cuda_set_device(ctx.device); // the route below reads per-device state (GGML_CUDA_DENSE_TC) of the current device
     total = largest = GGML_CUDA_BORROWED_BLAS_BYTES;
@@ -7751,6 +7765,14 @@ static bool ggml_cuda_borrowed_plan_fits(ggml_backend_cuda_context & ctx, const 
 static bool ggml_backend_cuda_scratch_preflight(ggml_backend_t backend, const ggml_cgraph * graph) {
     return backend && graph && ggml_backend_is_cuda(backend) &&
         ggml_cuda_borrowed_plan_fits(*static_cast<ggml_backend_cuda_context *>(backend->context), graph);
+}
+
+static bool ggml_backend_cuda_borrowed_scratch_supported(ggml_backend_t backend) {
+    if (!backend || !ggml_backend_is_cuda(backend)) {
+        return false;
+    }
+    const auto * ctx = static_cast<const ggml_backend_cuda_context *>(backend->context);
+    return ggml_cuda_borrowed_scratch_device_supported(ctx->device);
 }
 
 // [POSTFIX] small host -> card scheduler input copies through a mapped pinned staging ring and a copy kernel on the
@@ -29381,6 +29403,9 @@ static void * ggml_backend_cuda_reg_get_proc_address(ggml_backend_reg_t reg, con
     }
     if (strcmp(name, "ggml_backend_cuda_scratch_preflight") == 0) {
         return (void *) ggml_backend_cuda_scratch_preflight;
+    }
+    if (strcmp(name, "ggml_backend_cuda_borrowed_scratch_supported") == 0) {
+        return (void *) ggml_backend_cuda_borrowed_scratch_supported;
     }
     if (strcmp(name, "ggml_backend_cuda_kv_stream_type_pair_supported") == 0) {
         return (void *) +[](ggml_type type_k, ggml_type type_v) {
