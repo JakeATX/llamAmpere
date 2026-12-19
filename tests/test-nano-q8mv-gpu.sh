@@ -35,7 +35,10 @@ case "${1:-}" in
         export LLAMA_NANO_Q8MV=1
         check_count 1 env GGML_CUDA_DISABLE_FUSION=1 "${nano[@]}" -p 'case=neg_q8p_view272,'
         check_count 1 env GGML_CUDA_NK_DENSE_TC_MIN_ROWS=1 GGML_CUDA_NK_DENSE_TC_MINT=1 "${nano[@]}" -p 'case=neg_q8p_view272,'
-        check_count 2 "${nano[@]}" -p 'case=neg_(head|batch)_t4,'
+        widths='case=neg_(head|batch)_t[2-8],'
+        check_count 14 "${nano[@]}" -p "$widths"
+        check_count 14 env GGML_CUDA_Q8TC=2 "${nano[@]}" -p "$widths"
+        check_count 14 env GGML_CUDA_Q8A16=0 GGML_CUDA_NK_DENSE_TC=0 "${nano[@]}" -p "$widths"
         check_count 1 env GGML_MMVQ_NMAX=q8_0=3 "${nano[@]}" -p 'case=neg_batch_t4,'
         check_count 1 env GGML_CUDA_Q8TC=2 GGML_CUDA_Q8TC_DB=1 "${nano[@]}" -p 'case=neg_batch_t4,'
         check_count 1 env GGML_CUDA_Q8A16=0 GGML_CUDA_Q8TC=2 GGML_CUDA_Q8TC_MU=1 "${nano[@]}" -p 'case=neg_batch_t16,'
@@ -50,15 +53,15 @@ case "${1:-}" in
     matrix)
         for a in 0 1; do
             export LLAMA_NANO_Q8MV=$a
-            check_count 53 "${nano[@]}"
-            check_count 53 env GGML_CUDA_DISABLE_GRAPHS=1 "${nano[@]}"
+            check_count 63 "${nano[@]}"
+            check_count 63 env GGML_CUDA_DISABLE_GRAPHS=1 "${nano[@]}"
             "${ops[@]}" -o Q8P_PLANAR
             "${ops[@]}" -o MUL_MAT -p 'type_a=q8_0'
         done
         for setting in LLAMA_NANO_Q8MV_SPLITK=1 GGML_CUDA_INKGLUE_NORMQ=0 GGML_CUDA_INKGLUE=0 \
             GGML_CUDA_INKGLUE_MMG=0 GGML_CUDA_INKGLUE_DEPS=0 GGML_CUDA_DISABLE_FUSION=1 \
             GGML_CUDA_GRAPH_OPT=1 GGML_CUDA_GRAPH_UID_FAST=0 GGML_CUDA_GRAPH_FAST_RECAPTURE=0 GGML_CUDA_Q8P=1; do
-            check_count 53 env LLAMA_NANO_Q8MV=1 "$setting" "${nano[@]}"
+            check_count 63 env LLAMA_NANO_Q8MV=1 "$setting" "${nano[@]}"
         done
         GGML_CUDA_Q8P=1 "${ops[@]}" -o Q8P_PLANAR
         ;;
