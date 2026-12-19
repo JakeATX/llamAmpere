@@ -617,7 +617,7 @@ llama_model_nemochonk::graph::graph(const llm_graph_params & params) :
 
         // Strictly contiguous [n_embd, 1] view with standard row stride nb[1] = n_embd * 4.
         auto res_read_n1 = [&](ggml_tensor * r, int j) {
-            const int slot = (ggml_get_op_params_i32(r, 2) == 1 ? 3 : 0) + j;
+            const int slot = (r->src[1] != nullptr ? 3 : 0) + j;
             return ggml_view_2d(ctx0, r, n_embd, 1, r->nb[1], (size_t) slot * r->nb[1]);
         };
         auto attn_read = [&](int il) { return llama_m5_read{ model.layers[il].hc_attn_read, model.layers[il].attn_norm }; };
