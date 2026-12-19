@@ -43,8 +43,13 @@ static bool nano_mmid2_aif25_global_on() {
 
 static bool nano_mmid2_device_supported(int cc) {
 #if defined(__CUDA_ARCH_LIST__) && !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
-    // A newer cubin cannot supply the kernel body when this device falls back to older PTX.
-    return cc == GGML_CUDA_CC_AMPERE_GA10X && ggml_cuda_highest_compiled_arch(cc) >= GGML_CUDA_CC_AMPERE;
+    if (cc != GGML_CUDA_CC_AMPERE_GA10X || ggml_cuda_highest_compiled_arch(cc) < GGML_CUDA_CC_AMPERE) {
+        return false;
+    }
+    // Forced JIT can ignore a compatible cubin and select older PTX with empty kernel bodies.
+    static const bool force_jit = nano_mmid2_parse_bool_env(std::getenv("CUDA_FORCE_PTX_JIT"), false) ||
+                                  nano_mmid2_parse_bool_env(std::getenv("CUDA_FORCE_JIT"), false);
+    return !force_jit || ggml_cuda_highest_compiled_arch(GGML_CUDA_CC_AMPERE - 1) < 0;
 #else
     (void) cc;
     return false;
