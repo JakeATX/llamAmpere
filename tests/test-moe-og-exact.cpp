@@ -496,13 +496,14 @@ int main() {
         auto * h_ring = (ggml_moe_og_ring *) ggml_backend_buffer_get_base(b_ring);
         memset(h_ring, 0, sizeof(*h_ring));
         // Reject mismatched version, old rec/ring sizes, missing ext, 64B/128B exact ctrl, truncated size
+        CHECK(host_alias_v2(main_b, h_ring, sizeof(*h_ring), 2, 6960, 445504, 27712, GGML_MOE_OG_CTRL_BYTES_EXACT) == nullptr);
         CHECK(host_alias_v2(main_b, h_ring, sizeof(*h_ring), 1, 6960, 445504, ext_sz, GGML_MOE_OG_CTRL_BYTES_EXACT) == nullptr);
-        CHECK(host_alias_v2(main_b, h_ring, sizeof(*h_ring), 2, 7232, 462912, ext_sz, GGML_MOE_OG_CTRL_BYTES_EXACT) == nullptr);
-        CHECK(host_alias_v2(main_b, h_ring, sizeof(*h_ring), 2, 6960, 445504, 0,      GGML_MOE_OG_CTRL_BYTES_EXACT) == nullptr);
-        CHECK(host_alias_v2(main_b, h_ring, sizeof(*h_ring), 2, 6960, 445504, ext_sz, 64)  == nullptr);
-        CHECK(host_alias_v2(main_b, h_ring, sizeof(*h_ring), 2, 6960, 445504, ext_sz, 128) == nullptr);
-        CHECK(host_alias_v2(main_b, h_ring, sizeof(*h_ring) - 8, 2, 6960, 445504, ext_sz, GGML_MOE_OG_CTRL_BYTES_EXACT) == nullptr);
-        void * d_ring = host_alias_v2(main_b, h_ring, sizeof(*h_ring), 2, 6960, 445504, ext_sz, GGML_MOE_OG_CTRL_BYTES_EXACT);
+        CHECK(host_alias_v2(main_b, h_ring, sizeof(*h_ring), be_ver, 7232, 462912, ext_sz, GGML_MOE_OG_CTRL_BYTES_EXACT) == nullptr);
+        CHECK(host_alias_v2(main_b, h_ring, sizeof(*h_ring), be_ver, 6960, 445504, 0,      GGML_MOE_OG_CTRL_BYTES_EXACT) == nullptr);
+        CHECK(host_alias_v2(main_b, h_ring, sizeof(*h_ring), be_ver, 6960, 445504, ext_sz, 64)  == nullptr);
+        CHECK(host_alias_v2(main_b, h_ring, sizeof(*h_ring), be_ver, 6960, 445504, ext_sz, 128) == nullptr);
+        CHECK(host_alias_v2(main_b, h_ring, sizeof(*h_ring) - 8, be_ver, 6960, 445504, ext_sz, GGML_MOE_OG_CTRL_BYTES_EXACT) == nullptr);
+        void * d_ring = host_alias_v2(main_b, h_ring, sizeof(*h_ring), be_ver, 6960, 445504, ext_sz, GGML_MOE_OG_CTRL_BYTES_EXACT);
         CHECK(d_ring != nullptr);
 
         // Backend supports_op negative validation
