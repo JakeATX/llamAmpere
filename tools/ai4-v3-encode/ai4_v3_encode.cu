@@ -3322,7 +3322,8 @@ static int gpu_encode_impl(
 
     float * d_W = nullptr, * d_Y = nullptr, * d_W_orig = nullptr, * d_pis_inv = nullptr;
     float * d_U = nullptr, * d_G01 = nullptr, * d_S_all = nullptr, * d_Gsub8 = nullptr, * d_Gsub16 = nullptr, * d_Gsub32 = nullptr;
-    float * d_Utile8 = nullptr, * d_Dtile8 = nullptr, * d_Utile8_blk16 = nullptr, * d_Dtile8_blk16 = nullptr;
+    float * d_Utile8 = nullptr, * d_Utile8_blk16 = nullptr;
+    ai4_v3_tile_diag diag8, diag8_blk16;
     float * d_Gpair2 = nullptr, * d_Dpair2 = nullptr;
     float * d_Gscalar1 = nullptr, * d_Dscalar1 = nullptr;
     float * d_err = nullptr, * d_qf = nullptr;
@@ -3379,13 +3380,18 @@ static int gpu_encode_impl(
                 V3_CU_CHECK(gpu_scope.alloc(&d_Gsub8, plan->G_sub8.size() * sizeof(float)));
                 V3_CU_CHECK(cudaMemcpy(d_Gsub8, plan->G_sub8.data(), plan->G_sub8.size() * sizeof(float), cudaMemcpyHostToDevice));
             }
+            auto upload_diag = [&](ai4_v3_tile_diag & diag, const std::vector<float> & src) -> cudaError_t {
+                if (src.empty()) return cudaSuccess;
+                const size_t bytes = src.size() * sizeof(float);
+                const cudaError_t err = gpu_scope.alloc(&diag.device, bytes);
+                if (err != cudaSuccess) return err;
+                diag.host = &src;
+                return cudaMemcpy(diag.device, src.data(), bytes, cudaMemcpyHostToDevice);
+            };
             const bool use_blk8_upload = ai4_v3_plan_prefers_aitk_blk8(plan, opts) && !plan->G_sub8.empty();
             if (plan->for_aitk && opts.use_ldlq) {
-                const auto & d8_src = (use_blk8_upload && !plan->D_tile8_blk8.empty()) ? plan->D_tile8_blk8 : plan->D_tile8;
-                if (!d8_src.empty()) {
-                    V3_CU_CHECK(gpu_scope.alloc(&d_Dtile8, d8_src.size() * sizeof(float)));
-                    V3_CU_CHECK(cudaMemcpy(d_Dtile8, d8_src.data(), d8_src.size() * sizeof(float), cudaMemcpyHostToDevice));
-                }
+                const auto & d8_src = ai4_v3_aitk_diagonal(*plan, use_blk8_upload);
+                V3_CU_CHECK(upload_diag(diag8, d8_src));
                 if (opts.use_psp) {
                     const auto & u8_src = (use_blk8_upload && !plan->U_tile8_blk8.empty()) ? plan->U_tile8_blk8 : plan->U_tile8;
                     if (!u8_src.empty() && !d8_src.empty()) {
@@ -3395,14 +3401,8 @@ static int gpu_encode_impl(
                 }
             }
             if (plan->for_aif25 && opts.use_ldlq) {
-                if (!plan->D_tile8.empty()) {
-                    V3_CU_CHECK(gpu_scope.alloc(&d_Dtile8, plan->D_tile8.size() * sizeof(float)));
-                    V3_CU_CHECK(cudaMemcpy(d_Dtile8, plan->D_tile8.data(), plan->D_tile8.size() * sizeof(float), cudaMemcpyHostToDevice));
-                }
-                if (!plan->D_tile8_blk8.empty()) {
-                    V3_CU_CHECK(gpu_scope.alloc(&d_Dtile8_blk16, plan->D_tile8_blk8.size() * sizeof(float)));
-                    V3_CU_CHECK(cudaMemcpy(d_Dtile8_blk16, plan->D_tile8_blk8.data(), plan->D_tile8_blk8.size() * sizeof(float), cudaMemcpyHostToDevice));
-                }
+                V3_CU_CHECK(upload_diag(diag8, plan->D_tile8));
+                V3_CU_CHECK(upload_diag(diag8_blk16, plan->D_tile8_blk8));
                 if (opts.use_psp) {
                     if (!plan->U_tile8.empty() && !plan->D_tile8.empty()) {
                         V3_CU_CHECK(gpu_scope.alloc(&d_Utile8, plan->U_tile8.size() * sizeof(float)));
@@ -3537,7 +3537,7 @@ static int gpu_encode_impl(
         if (kbits == 2) {
             V3_CU_CHECK(gpu_scope.alloc(&d_aitk_mscr, (size_t) aitk_max_ctas * 2u * (size_t) G * sizeof(float)));
         }
-        if (d_Utile8 != nullptr && d_Dtile8 != nullptr) {
+        if (d_Utile8 != nullptr && diag8.device != nullptr) {
             V3_CU_CHECK(gpu_scope.alloc(&d_aitk_qpack, (size_t) aitk_max_ctas * 2u * (size_t) G * sizeof(uint64_t)));
             V3_CU_CHECK(gpu_scope.alloc(&d_aitk_adj, (size_t) aitk_max_ctas * (size_t) G * sizeof(float)));
         }
@@ -3773,21 +3773,13 @@ static int gpu_encode_impl(
                             const int sbw = select_sub_blk(ch);
                             const float * d_Gsub = (sbw == 16 && d_Gsub16) ? (d_Gsub16 + (size_t) ch * 128u * 128u)
                                                  : (sbw == 32 && d_Gsub32) ? (d_Gsub32 + (size_t) ch * 128u * 128u) : nullptr;
-                            const bool dw_ok  = opts.use_ldlq;
                             const bool psp_ok = opts.use_psp && opts.use_ldlq;
                             const float * d_Ut_ch = !psp_ok ? nullptr
                                 : ((sbw == 0 && d_Utile8) ? (d_Utile8 + (size_t) ch * 16u * 64u)
                                 : ((sbw == 16 && d_Utile8_blk16) ? (d_Utile8_blk16 + (size_t) ch * 16u * 64u) : nullptr));
-                            const float * d_Dt_ch = !dw_ok ? nullptr
-                                : ((sbw == 0 && d_Dtile8) ? (d_Dtile8 + (size_t) ch * 16u * 8u)
-                                : ((sbw == 16 && d_Dtile8_blk16) ? (d_Dtile8_blk16 + (size_t) ch * 16u * 8u) : nullptr));
-
+                            const float * d_Dt_ch = nullptr;
                             bool full_history = false;
-                            if (d_Dt_ch) {
-                                const auto & diag = sbw == 16 ? plan->D_tile8_blk8 : plan->D_tile8;
-                                if (diag.size() / 128 <= (size_t) ch) return 2;
-                                full_history = aif25_needs_full_history(diag.data() + ch * 128);
-                            }
+                            if (!aif25_chunk_diagonal(diag8, diag8_blk16, sbw, (size_t) ch, d_Dt_ch, full_history)) return 2;
                             if (full_history) {
                                 k_v3_aif25_encode_chunk128<true, true><<<aif25_weighted_ctas, 256>>>(
                                     d_Y, K, ch * 128, d_drow, d_Gsub, d_Ut_ch, d_Dt_ch, d_qbest, d_w10best,
@@ -4091,10 +4083,10 @@ static int gpu_encode_impl(
                     for (int c_in = 0; c_in < units && rc == 0; ++c_in) {
                         const int64_t ch = sp * units + c_in;
                         const float * d_Gsub8_ch = use_blk8 ? (d_Gsub8 + (size_t) ch * 128u * 128u) : nullptr;
-                        const bool use_dw_ch  = opts.use_ldlq && use_ldlq && d_Dtile8;
-                        const bool use_psp_ch = opts.use_psp && opts.use_ldlq && use_ldlq && d_Utile8 && d_Dtile8;
+                        const bool use_dw_ch  = opts.use_ldlq && use_ldlq && diag8.device;
+                        const bool use_psp_ch = opts.use_psp && opts.use_ldlq && use_ldlq && d_Utile8 && diag8.device;
                         const float * d_Ut8_ch = use_psp_ch ? (d_Utile8 + (size_t) ch * 16u * 64u) : nullptr;
-                        const float * d_Dt8_ch = use_dw_ch  ? (d_Dtile8 + (size_t) ch * 16u * 8u) : nullptr;
+                        const float * d_Dt8_ch = use_dw_ch  ? (diag8.device + (size_t) ch * 16u * 8u) : nullptr;
                         rc = launch_aitk_viterbi(d_Y, K, ch * 128, d_Gsub8_ch, d_Ut8_ch, d_Dt8_ch, d_qbest, d_wdbest);
                         if (rc != 0) break;
 

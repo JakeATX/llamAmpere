@@ -1175,14 +1175,12 @@ static void test_h256_joint_schur_refit_and_verifier() {
 }
 
 // Emulate the CUDA butterfly order, history buffers and transposed backpointers without initializing CUDA.
-static int emulate_aif25_chunk(const float * y, float scale, const ai4_v3_hess_plan & plan, uint32_t * words, float * q) {
+static int emulate_aif25_chunk(const float * y, float scale, const ai4_v3_hess_plan & plan, const float * d, bool full, uint32_t * words, float * q) {
     memset(words, 0, 40);
     if (scale <= 0.0f) {
         memset(q, 0, 128 * sizeof(float));
         return 0;
     }
-    const float * d = plan.D_tile8.data();
-    const bool full = aif25_needs_full_history(d);
     float target[128];
     for (int p = 0; p < 64; ++p) {
         const int cp = ggml_aif25_v3_pair_to_colpair(p);
@@ -1295,12 +1293,17 @@ static void test_aif25_survivors() {
     ai4_v3_hess_plan plan;
     float y[128];
     for (float & v : y) v = -7.604f;
-    auto check = [&](const char * name, float scale, bool full, int seam = -1) {
+    auto check = [&](const char * name, float scale, bool full, int seam = -1, const ai4_v3_tile_diag * upload = nullptr) {
         uint32_t ref[10], words[10];
         float expected[128], q[128];
-        CHECK(aif25_needs_full_history(plan.D_tile8.data()) == full, "%s dispatch", name);
+        const ai4_v3_tile_diag base = { &plan.D_tile8, plan.D_tile8.data() };
+        const float * d = nullptr;
+        bool use_full = false;
+        CHECK(aif25_chunk_diagonal(upload ? *upload : base, {}, 0, 0, d, use_full) && d, "%s diagonal", name);
+        if (!d) return 0u;
+        CHECK(use_full == full, "%s dispatch", name);
         ai4_v3_test_aif25_reference(y, scale, plan, ref, expected);
-        const int ring = emulate_aif25_chunk(y, scale, plan, words, q);
+        const int ring = emulate_aif25_chunk(y, scale, plan, d, use_full, words, q);
         if (seam >= 0) CHECK(ring == seam, "%s seam %d vs %d", name, ring, seam);
         CHECK(memcmp(words, ref, sizeof(words)) == 0, "%s packed words (first %08x vs %08x)", name, words[0], ref[0]);
         CHECK(memcmp(q, expected, sizeof(q)) == 0, "%s decoded values", name);
@@ -1311,6 +1314,32 @@ static void test_aif25_survivors() {
     plan.D_tile8[0] = 0x1p108f;
     plan.D_tile8[2] = -0x1p100f;
     CHECK(check("sentinel recovery", 1.0f, true, 992) == 0x000133e0u, "review counterexample");
+    {
+        ai4_v3_hess_plan aitk;
+        aitk.K = 256;
+        aitk.for_aitk = true;
+        aitk.G_sub8.resize(2 * 128 * 128);
+        aitk.D_tile8.assign(256, 1.0f);
+        aitk.D_tile8_blk8 = plan.D_tile8;
+        aitk.D_tile8_blk8.resize(256, 1.0f);
+        ai4_v3_encode_opts opts;
+        opts.ldlq_mode = AI4_V3_LDLQ_BLK8;
+        opts.use_psp = false;
+        opts.refine_passes = 1;
+        const auto & src = ai4_v3_aitk_diagonal(aitk, ai4_v3_plan_prefers_aitk_blk8(&aitk, opts));
+        std::vector<float> uploaded = src;
+        const ai4_v3_tile_diag base = { &src, uploaded.data() };
+        CHECK(check("AIF25 with AITk BLK8 plan", 1.0f, true, 992, &base) == 0x000133e0u, "mismatched plan sentinel recovery");
+
+        const float * d = nullptr;
+        bool full = false;
+        CHECK(aif25_chunk_diagonal(base, {}, 0, 1, d, full) && d == uploaded.data() + 128 && !full, "nonnegative second chunk");
+        CHECK(!aif25_chunk_diagonal(base, {}, 0, 2, d, full), "missing diagonal chunk");
+        const ai4_v3_tile_diag ordinary = { &aitk.D_tile8, aitk.D_tile8.data() };
+        CHECK(aif25_chunk_diagonal(ordinary, base, 0, 0, d, full) && d == ordinary.device && !full, "ordinary diagonal");
+        CHECK(aif25_chunk_diagonal(ordinary, base, 16, 0, d, full) && d == base.device && full, "sub16 diagonal");
+        CHECK(aif25_chunk_diagonal(ordinary, base, 32, 0, d, full) && !d && !full, "sub32 has no diagonal");
+    }
     plan.U_tile8.assign(16 * 64, 0.0f);
     plan.U_tile8[2] = 0.5f;
     check("PSP no winner", 1.0f, true);

@@ -1,6 +1,15 @@
 #pragma once
 
-#include <cstdint>
+#include "ai4_v3_encode.h"
+
+struct ai4_v3_tile_diag {
+    const std::vector<float> * host = nullptr;
+    float * device = nullptr;
+};
+
+static inline const std::vector<float> & ai4_v3_aitk_diagonal(const ai4_v3_hess_plan & plan, bool use_blk8) {
+    return use_blk8 && !plan.D_tile8_blk8.empty() ? plan.D_tile8_blk8 : plan.D_tile8;
+}
 
 static inline bool aif25_needs_full_history(const float * diag) {
     if (diag) {
@@ -9,6 +18,21 @@ static inline bool aif25_needs_full_history(const float * diag) {
         }
     }
     return false;
+}
+
+// A caller-supplied AITk plan can put the BLK8 diagonal in the ordinary slot even when sbw is zero.
+static inline bool aif25_chunk_diagonal(
+        const ai4_v3_tile_diag & base, const ai4_v3_tile_diag & sub16, int sbw, size_t ch,
+        const float * & device, bool & full_history) {
+    const auto * diag = sbw == 0 ? &base : sbw == 16 ? &sub16 : nullptr;
+    device = nullptr;
+    full_history = false;
+    if (diag && diag->device) {
+        if (!diag->host || diag->host->size() / 128 <= ch) return false;
+        device = diag->device + ch * 128;
+        full_history = aif25_needs_full_history(diag->host->data() + ch * 128);
+    }
+    return true;
 }
 
 #ifdef __CUDACC__
