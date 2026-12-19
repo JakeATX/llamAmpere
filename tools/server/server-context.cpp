@@ -2455,8 +2455,9 @@ struct server_slot {
 
             // UZU-1T: every extra path repeats the pending prefix and the anchor on its own sequence (equal length,
             // so the verify stays one ubatch), then its own tokens
-            if (spec_i_batch[0] == leaf_batch_beg && !spec_draft.empty() && spec_tree1_b0 < 0 && !spec_leaf_armed && spec_tree.empty()) {
-                // fork (NANO-EXACT-PF B5/S2): explicit verify metadata (row 0 guaranteed, rows 1..n_draft speculative)
+            if (!spec_is_replay && spec_i_batch[0] == leaf_batch_beg && !spec_draft.empty() && spec_tree1_b0 < 0 && !spec_leaf_armed && spec_tree.empty()) {
+                // fork (NANO-EXACT-PF B5/S2/Blocker #6): explicit verify metadata for speculative rounds only
+                // (replay passes contain already-accepted tokens and run as ordinary demand; inert when verify is off)
                 llama_moe_verify_begin(ctx_tgt, id, 1, 1 + (int32_t) spec_draft.size());
             }
             for (auto & p : spec_tree) {
@@ -14557,6 +14558,10 @@ private:
 
                         slot.spec_restore_rounds += 1;
                         slot.spec_restore_us     += (uint64_t) (ggml_time_us() - t_restore0);
+
+                        // Blocker #6: explicitly cancel the rolled-back verify round so the restored checkpoint's
+                        // replay pass credits the anchor and accepted drafts exactly once (never auto-commit + replay).
+                        llama_moe_verify_commit(ctx_tgt, slot.id, 0);
 
                         return;
                     }

@@ -70,7 +70,9 @@ struct llama_moe_og {
     // Register per-layer projection bank geometry for complete copy coverage validation (Blocker #3).
     // When host_base is non-zero, it is passed as a host virtual address and resolved via map_alias().
     void set_layer_geoms(std::vector<llama_moe_og_layer_geom> geoms, bool lock_mu = true);
-    void record_verify_commit(uint64_t rounds, uint64_t accepted_rows, uint64_t rejected_rows);
+    void record_verify_commit(uint64_t rounds, uint64_t accepted_rows, uint64_t rejected_rows,
+                              uint64_t reconciled_slots = 0, uint64_t reconciled_bytes = 0);
+    void record_verify_unsupported(int32_t reason);
     bool has_error() const { return ring != nullptr && ggml_moe_og_load_acq(&ring->error) != 0; }
 
     // the lookup node of layer visit `layer` (map row `row`) for ids [n_ids]

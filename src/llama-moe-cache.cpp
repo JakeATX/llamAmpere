@@ -597,16 +597,21 @@ struct llama_moe_cache::impl {
     int32_t n_pf = 0; // ping-pong async prefetch slots appended to each bank when ONEGRAPH prefetch is active
     int32_t n_vstage = 0; // fork (NANO-EXACT-PF B5/S1): temporary verify staging slots (0 unless LLAMA_NANO_EXACT_PF_VERIFY=1)
     struct verify_tx_layer {
-        int32_t ig           = -1;
-        int32_t ci           = -1;
-        bool    advance      = true;
-        int32_t n_rows       = 0;
-        int32_t n_guaranteed = 1;
-        int32_t n_used       = 0;
-        int32_t ids[GGML_MOE_OG_MAX_IDS] = {};
+        uint64_t tx_gen       = 0;
+        int32_t  ig           = -1;
+        int32_t  ci           = -1;
+        bool     advance      = true;
+        int32_t  n_rows       = 0;
+        int32_t  n_guaranteed = 1;
+        int32_t  n_used       = 0;
+        int32_t  ids[GGML_MOE_OG_MAX_IDS] = {};
     };
     std::vector<verify_tx_layer> pending_verify_tx; // protected by og->mu
     std::atomic<bool>            has_pending_verify_tx{false};
+    std::atomic<bool>            submitted_verify_active{false};
+    int32_t                      submitted_verify_seq_id = -1;
+    uint64_t                     submitted_verify_gen    = 0;
+    std::atomic<uint32_t>        verify_unsup_logged{0};
     bool    og_pf_paused = false;
     std::mutex stats_mu; // protects stats_small / stats_large across per-device ONEGRAPH workers
     // Multi-GPU ONEGRAPH shared portable host-expert pins (declared before og_devs so pins outlive every worker)
@@ -1762,8 +1767,9 @@ struct llama_moe_cache::impl {
         if (!g.lru.plan_verify(ci, rec.ids, rec.n_ids, rec.n_used, n_guar, n_vstage, dev.og_fills, out_slots, n_hit, &upd, vstats)) {
             return 0; // B2/B5: caller rejects unsatisfied miss (sticky ring->error) instead of silent cache pollution
         }
-        // B5: record per-row selections for acceptance-aware commit_verify_rows() once sampling decides accepted width.
+        // B5 + Blocker #6: record per-row selections stamped with the submitted round generation.
         verify_tx_layer tx;
+        tx.tx_gen       = submitted_verify_gen;
         tx.ig           = l.ig;
         tx.ci           = ci;
         tx.advance      = (ci == il);
@@ -2046,6 +2052,62 @@ struct llama_moe_cache::impl {
         return (og_pf_k == 0 && n_pf >= n_vstage) ? n_vstage : 0;
     }
 
+    int32_t og_exact_min_live_slots() const {
+        int32_t res = -1;
+        for (const group & g : groups) {
+            if (g.n_slots <= 0) {
+                continue;
+            }
+            const int32_t live = g.n_slots - g.lru.n_dead;
+            if (res < 0 || live < res) {
+                res = live;
+            }
+        }
+        return res;
+    }
+
+    void og_exact_verify_note_unsupported(int32_t reason, int32_t n_tokens, int32_t n_guaranteed, int32_t n_used) {
+        if (reason == LLAMA_MOE_VR_NONE) {
+            return;
+        }
+        for (auto & p : og_devs) {
+            if (p && p->exact_verify_active()) {
+                p->record_verify_unsupported(reason);
+                break;
+            }
+        }
+        const uint32_t bit = 1u << (uint32_t) (reason & 7);
+        if ((verify_unsup_logged.fetch_or(bit, std::memory_order_relaxed) & bit) == 0u) {
+            if (reason == LLAMA_MOE_VR_WIDTH) {
+                LLAMA_LOG_WARN("llama_moe_cache: [NANO-EXACT-PF-VERIFY] fallback to ordinary demand: verify width=%d x top-%d=%d exceeds %d-ID ONEGRAPH limit (excluded from acceptance-aware stats)\n",
+                        n_tokens, n_used, n_tokens * n_used, GGML_MOE_OG_MAX_IDS);
+            } else if (reason == LLAMA_MOE_VR_VSTAGE) {
+                LLAMA_LOG_WARN("llama_moe_cache: [NANO-EXACT-PF-VERIFY] fallback to ordinary demand: verify width=%d (guaranteed=%d, worst-case spec=%d > vstage=%d; raise LLAMA_NANO_EXACT_PF_VSTAGE to cover; excluded from acceptance-aware stats)\n",
+                        n_tokens, n_guaranteed, (n_tokens - n_guaranteed) * n_used, og_exact_vstage_slots());
+            } else {
+                LLAMA_LOG_WARN("llama_moe_cache: [NANO-EXACT-PF-VERIFY] fallback to ordinary demand: unsupported verify batch shape/mode (width=%d, guaranteed=%d; excluded from acceptance-aware stats)\n",
+                        n_tokens, n_guaranteed);
+            }
+        }
+    }
+
+    // Blocker #6: bind submitted verify owner & generation synchronously BEFORE graph_compute_async so an early
+    // async commit always synchronizes and drains the worker before checking pending_verify_tx.
+    void og_exact_verify_submit(int32_t seq_id, uint64_t gen, int32_t n_guaranteed, int32_t n_total) {
+        GGML_UNUSED(n_guaranteed);
+        GGML_UNUSED(n_total);
+        // Any prior unclosed round was already closed by og_prepare(). Lock mu briefly to publish the new owner.
+        std::vector<std::unique_lock<std::mutex>> locks;
+        for (const auto & p : og_devs) {
+            if (p && p->active_mode() == 1) {
+                locks.emplace_back(p->mu);
+            }
+        }
+        submitted_verify_seq_id = seq_id;
+        submitted_verify_gen    = gen;
+        submitted_verify_active.store(true, std::memory_order_release);
+    }
+
     ggml_tensor * og_exact_verify(ggml_context * ctx, ggml_tensor * ids, int32_t il, int64_t n_tokens, int64_t n_used, int32_t n_guaranteed = 1) const {
         if (!og_exact_verify_active(il) || n_tokens < 2 || n_tokens > 8 || n_used < 1 ||
                 n_guaranteed < 1 || n_guaranteed >= n_tokens ||
@@ -2063,13 +2125,26 @@ struct llama_moe_cache::impl {
         return dev_og->exact_verify(ctx, ids, canon[il], il, g.n_slots, (int32_t) n_used, n_guaranteed, down_b, up_b, gate_b);
     }
 
-    // B5: apply permanent CRF, LRU recency, and clock updates ONLY for the accepted verify rows [0..k_acc).
-    // n_accepted_rows < 0 commits ONLY each layer's guaranteed prefix (safe auto-commit fallback if caller skipped commit).
-    void og_exact_verify_commit(int32_t n_accepted_rows) {
-        if (!has_pending_verify_tx.load(std::memory_order_acquire)) {
+    // B5 + Blocker #6: drain submitted GPU work and host worker via og_hold BEFORE checking empty,
+    // verify (seq_id, gen) ownership when gen != 0 (rejecting unrelated commits), and apply permanent updates.
+    // gen == 0 / n_accepted_rows < 0 auto-commits ONLY the guaranteed prefix of any unclosed round.
+    void og_exact_verify_commit(int32_t seq_id, uint64_t gen, int32_t n_accepted_rows) {
+        if (!submitted_verify_active.load(std::memory_order_acquire) &&
+                !has_pending_verify_tx.load(std::memory_order_acquire)) {
             return;
         }
+        // Always quiesce GPU & drain host worker watermark BEFORE deciding if pending_verify_tx is empty.
         const og_guard og_lock = og_hold(false);
+        if (gen != 0) {
+            if (!submitted_verify_active.load(std::memory_order_relaxed) ||
+                    submitted_verify_seq_id != seq_id || submitted_verify_gen != gen) {
+                return; // unrelated sequence or stale generation: leave active owner untouched
+            }
+        }
+        const uint64_t commit_gen = submitted_verify_gen;
+        submitted_verify_seq_id = -1;
+        submitted_verify_gen    = 0;
+        submitted_verify_active.store(false, std::memory_order_release);
         if (pending_verify_tx.empty()) {
             has_pending_verify_tx.store(false, std::memory_order_release);
             return;
@@ -2084,8 +2159,11 @@ struct llama_moe_cache::impl {
         if (!any_err) {
             uint64_t sum_acc = 0;
             uint64_t sum_rej = 0;
-            const size_t n_layers_tx = pending_verify_tx.size();
+            size_t n_layers_tx = 0;
             for (const auto & tx : pending_verify_tx) {
+                if (commit_gen != 0 && tx.tx_gen != commit_gen) {
+                    continue;
+                }
                 if (tx.ig < 0 || tx.ig >= (int32_t) groups.size()) {
                     continue;
                 }
@@ -2099,13 +2177,16 @@ struct llama_moe_cache::impl {
                 g.lru.commit_verify_rows(tx.ci, tx.ids, tx.n_used, k_acc, tx.advance);
                 sum_acc += (uint64_t) k_acc;
                 sum_rej += (uint64_t) (tx.n_rows - k_acc);
+                n_layers_tx++;
             }
-            for (auto & p : og_devs) {
-                if (p && p->exact_verify_active()) {
-                    p->record_verify_commit(1ULL,
-                            sum_acc / (uint64_t) std::max<size_t>(1, n_layers_tx),
-                            sum_rej / (uint64_t) std::max<size_t>(1, n_layers_tx));
-                    break;
+            if (n_layers_tx > 0) {
+                for (auto & p : og_devs) {
+                    if (p && p->exact_verify_active()) {
+                        p->record_verify_commit(1ULL,
+                                sum_acc / (uint64_t) n_layers_tx,
+                                sum_rej / (uint64_t) n_layers_tx);
+                        break;
+                    }
                 }
             }
         }
@@ -3727,7 +3808,7 @@ struct llama_moe_cache::impl {
     }
 
     size_t suspend() {
-        og_exact_verify_commit(-1);
+        og_exact_verify_commit(-1, 0, -1);
         if (ploan_on && is_suspended && !is_partial) { // port: PLOAN only, off = the cand base's path
             return 0;
         }
@@ -5174,12 +5255,24 @@ int32_t llama_moe_cache::og_exact_vstage_slots() const {
     return pimpl->og_exact_vstage_slots();
 }
 
+int32_t llama_moe_cache::og_exact_min_live_slots() const {
+    return pimpl->og_exact_min_live_slots();
+}
+
 ggml_tensor * llama_moe_cache::og_exact_verify(ggml_context * ctx, ggml_tensor * ids, int32_t il, int64_t n_tokens, int64_t n_expert_used, int32_t n_guaranteed) const {
     return pimpl->og_exact_verify(ctx, ids, il, n_tokens, n_expert_used, n_guaranteed);
 }
 
-void llama_moe_cache::og_exact_verify_commit(int32_t n_accepted_rows) {
-    pimpl->og_exact_verify_commit(n_accepted_rows);
+void llama_moe_cache::og_exact_verify_submit(int32_t seq_id, uint64_t gen, int32_t n_guaranteed, int32_t n_total) {
+    pimpl->og_exact_verify_submit(seq_id, gen, n_guaranteed, n_total);
+}
+
+void llama_moe_cache::og_exact_verify_commit(int32_t seq_id, uint64_t gen, int32_t n_accepted_rows) {
+    pimpl->og_exact_verify_commit(seq_id, gen, n_accepted_rows);
+}
+
+void llama_moe_cache::og_exact_verify_note_unsupported(int32_t reason, int32_t n_tokens, int32_t n_guaranteed, int32_t n_used) {
+    pimpl->og_exact_verify_note_unsupported(reason, n_tokens, n_guaranteed, n_used);
 }
 
 bool llama_moe_cache::og_enabled() const {
@@ -5199,8 +5292,8 @@ void llama_moe_cache::og_check_result() {
     }
 }
 void llama_moe_cache::og_prepare() {
-    // B5: auto-commit ONLY the guaranteed prefix of any prior verify round whose caller skipped llama_moe_verify_commit().
-    pimpl->og_exact_verify_commit(-1);
+    // B5 + Blocker #6: auto-commit ONLY the guaranteed prefix of any prior verify round whose caller skipped commit.
+    pimpl->og_exact_verify_commit(-1, 0, -1);
     bool any_pf = false;
     for (const auto & p : pimpl->og_devs) {
         if (p && p->prefetch_active()) {

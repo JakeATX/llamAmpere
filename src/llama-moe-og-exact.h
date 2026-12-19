@@ -20,6 +20,7 @@
 #include "ggml-moe-onegraph.h"
 
 #include <cstdint>
+#include <unordered_map>
 #if defined(_MSC_VER) && (defined(_M_IX86) || defined(_M_X64))
 #include <intrin.h>
 #endif
@@ -222,18 +223,151 @@ int32_t llama_moe_og_verify_classify(
         int32_t                     max_entries);
 
 // Host counters for acceptance-aware verify admission (printed at exit under [NANO-EXACT-PF-VERIFY]).
+// Ordinary fallback rounds are counted ONLY in unsupported_* and NEVER mixed into acceptance-aware stats.
 struct llama_moe_og_verify_stats {
-    uint64_t lookups          = 0;
-    uint64_t total_rows       = 0;
-    uint64_t committed_rounds = 0;
-    uint64_t committed_rows   = 0;
-    uint64_t rejected_rows    = 0;
-    uint64_t hits_guar        = 0;
-    uint64_t hits_spec        = 0;
-    uint64_t admit_guar       = 0;
-    uint64_t staged_spec      = 0;
-    uint64_t stage_overflow   = 0;
-    uint64_t copied_bytes     = 0;
+    uint64_t lookups            = 0;
+    uint64_t total_rows         = 0;
+    uint64_t committed_rounds   = 0;
+    uint64_t committed_rows     = 0;
+    uint64_t rejected_rows      = 0;
+    uint64_t hits_guar          = 0;
+    uint64_t hits_spec          = 0;
+    uint64_t admit_guar         = 0;
+    uint64_t staged_spec        = 0;
+    uint64_t stage_overflow     = 0;
+    uint64_t copied_bytes       = 0;
+    uint64_t reconciled_slots   = 0;
+    uint64_t reconciled_bytes   = 0;
+    uint64_t unsupported_width  = 0; // n_tokens * n_used > GGML_MOE_OG_MAX_IDS (e.g. width 7-8 on Nano)
+    uint64_t unsupported_vstage = 0; // worst-case speculative misses > vstage_slots (e.g. width 5-6 at default 30)
+    uint64_t unsupported_other  = 0; // multi-sequence, split ubatch, or insufficient live slots
+};
+
+// Blocker #6: separate per-sequence armed verify requests from the submitted round owner and generation.
+struct llama_moe_verify_armed {
+    int32_t n_guaranteed = 0;
+    int32_t n_total      = 0;
+};
+
+struct llama_moe_verify_submitted {
+    bool     active       = false;
+    int32_t  seq_id       = -1;
+    uint64_t gen          = 0;
+    int32_t  n_guaranteed = 0;
+    int32_t  n_total      = 0;
+};
+
+enum llama_moe_verify_reject_reason : int32_t {
+    LLAMA_MOE_VR_NONE   = 0,
+    LLAMA_MOE_VR_WIDTH  = 1, // exceeds GGML_MOE_OG_MAX_IDS (64)
+    LLAMA_MOE_VR_VSTAGE = 2, // exceeds temporary staging slot budget
+    LLAMA_MOE_VR_OTHER  = 3, // multi-seq / shape mismatch / live slots too small
+};
+
+struct llama_moe_verify_tx_tracker {
+    std::unordered_map<int32_t, llama_moe_verify_armed> armed_by_seq;
+    llama_moe_verify_submitted                          submitted;
+    uint64_t                                            next_gen = 1;
+
+    // Arm (or clear) seq_id without overwriting other sequences' armed requests or submitted transactions.
+    // Returns true if seq_id itself already has an unclosed submitted transaction that should be auto-committed.
+    bool arm(int32_t seq_id, int32_t n_guaranteed, int32_t n_total) {
+        if (n_guaranteed >= 1 && n_total > n_guaranteed) {
+            armed_by_seq[seq_id] = { n_guaranteed, n_total };
+        } else {
+            armed_by_seq.erase(seq_id);
+        }
+        return submitted.active && submitted.seq_id == seq_id;
+    }
+
+    // Bind verification strictly to the final scheduled single-sequence batch.
+    // Disarms any participating sequences that got merged into a multi-sequence batch or mismatched shape.
+    // Returns effective verified guaranteed prefix (> 0) and populates `out_pending` iff eligible.
+    int32_t bind_ubatch(
+            bool                         single_seq,
+            const int32_t              * seq_ids_unq,
+            int32_t                      n_seqs_unq,
+            int32_t                      n_tokens,
+            bool                         eligible_base,
+            int32_t                      n_expert_used,
+            int32_t                      vstage_slots,
+            int32_t                      min_live_slots,
+            llama_moe_verify_submitted & out_pending,
+            int32_t                    & out_reject_reason) {
+        out_pending       = {};
+        out_reject_reason = LLAMA_MOE_VR_NONE;
+        if (!single_seq || n_seqs_unq != 1 || seq_ids_unq == nullptr) {
+            if (seq_ids_unq != nullptr && n_seqs_unq > 0) {
+                for (int32_t i = 0; i < n_seqs_unq; ++i) {
+                    if (armed_by_seq.erase(seq_ids_unq[i]) > 0) {
+                        out_reject_reason = LLAMA_MOE_VR_OTHER;
+                    }
+                }
+            }
+            return 0;
+        }
+        const int32_t seq = seq_ids_unq[0];
+        const auto it = armed_by_seq.find(seq);
+        if (it == armed_by_seq.end()) {
+            return 0; // ordinary single-sequence batch (not armed)
+        }
+        const llama_moe_verify_armed armed = it->second;
+        armed_by_seq.erase(it);
+
+        if (!eligible_base || n_tokens != armed.n_total || armed.n_guaranteed < 1 || armed.n_guaranteed >= n_tokens ||
+                n_tokens < 2 || n_tokens > 8 || n_expert_used < 1) {
+            out_reject_reason = LLAMA_MOE_VR_OTHER;
+            return 0;
+        }
+        const int64_t total_ids = (int64_t) n_tokens * n_expert_used;
+        if (total_ids > GGML_MOE_OG_MAX_IDS) {
+            out_reject_reason = LLAMA_MOE_VR_WIDTH;
+            return 0;
+        }
+        const int64_t spec_max = (int64_t) (n_tokens - armed.n_guaranteed) * n_expert_used;
+        if (vstage_slots <= 0 || spec_max > vstage_slots) {
+            out_reject_reason = LLAMA_MOE_VR_VSTAGE;
+            return 0;
+        }
+        if (min_live_slots >= 0 && total_ids - vstage_slots > min_live_slots) {
+            out_reject_reason = LLAMA_MOE_VR_OTHER;
+            return 0;
+        }
+        out_pending.active       = true;
+        out_pending.seq_id       = seq;
+        out_pending.gen          = next_gen++;
+        out_pending.n_guaranteed = armed.n_guaranteed;
+        out_pending.n_total      = armed.n_total;
+        return armed.n_guaranteed;
+    }
+
+    void mark_submitted(const llama_moe_verify_submitted & pending) {
+        submitted = pending;
+    }
+
+    // Cancel seq_id's armed entry (never touching other sequences) and take ownership of `submitted`
+    // ONLY if `submitted` belongs to `seq_id`. Rejects unrelated commits without touching other owners.
+    bool take_commit_for_seq(int32_t seq_id, llama_moe_verify_submitted & out_sub) {
+        armed_by_seq.erase(seq_id);
+        if (submitted.active && submitted.seq_id == seq_id) {
+            out_sub   = submitted;
+            submitted = {};
+            return true;
+        }
+        out_sub = {};
+        return false;
+    }
+
+    // Take any unclosed submitted round (e.g. before starting the next graph when a caller skipped commit).
+    bool take_unclosed(llama_moe_verify_submitted & out_sub) {
+        if (submitted.active) {
+            out_sub   = submitted;
+            submitted = {};
+            return true;
+        }
+        out_sub = {};
+        return false;
+    }
 };
 
 // Print exit summary of exact-PF counters (layers, cache hits, misses, exact_hits, still_missing,

@@ -9573,29 +9573,34 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch &     ubatch
         spec_leaf_hits++;
         use_ubatch_copy = true;
     }
-    // fork (NANO-EXACT-PF B5/S2/Blocker #5): attach normalized effective verification prefix ONLY when verify is
-    // active, armed for this exact single-sequence ubatch, and covered by staging capacity (0 otherwise).
-    if (moe_verify_guaranteed > 0) {
-        const bool verify_on = moe_cache != nullptr && moe_cache->og_exact_verify_enabled();
-        const bool match_verify = verify_on && !b1_cur.active && mctx != nullptr &&
-                ubatch_in.n_seqs == 1 && ubatch_in.n_seqs_unq == 1 &&
-                ubatch_in.seq_id_unq != nullptr && ubatch_in.seq_id_unq[0] == moe_verify_seq_id &&
-                !ubatch_in.is_mixed() && (int32_t) ubatch_in.n_tokens == moe_verify_n_total;
-        const int32_t eff_vguar = match_verify
-            ? llama_moe_og_effective_verify_prefix(
-                    true, moe_verify_guaranteed, (int32_t) ubatch_in.n_tokens, (int32_t) ubatch_in.n_seqs_unq,
-                    (int32_t) model.hparams.n_expert_used_max(), moe_cache->og_exact_vstage_slots())
-            : 0;
+    // fork (NANO-EXACT-PF B5/S2/Blocker #5/#6): bind verification strictly to the final scheduled single-sequence
+    // batch, keeping per-sequence arms separate from submitted round ownership (completely inert when verify is off).
+    llama_moe_verify_submitted verify_pending_this_ubatch;
+    if (moe_cache != nullptr && moe_cache->og_exact_verify_enabled() && !moe_verify_tx.armed_by_seq.empty()) {
+        int32_t reject_reason = LLAMA_MOE_VR_NONE;
+        const bool single_seq = (ubatch_in.n_seqs == 1 && ubatch_in.n_seqs_unq == 1);
+        const bool eligible_base = !b1_cur.active && mctx != nullptr && !ubatch_in.is_mixed();
+        const int32_t n_used_max = (int32_t) model.hparams.n_expert_used_max();
+        const int32_t eff_vguar = moe_verify_tx.bind_ubatch(
+                single_seq,
+                ubatch_in.seq_id_unq,
+                (int32_t) ubatch_in.n_seqs_unq,
+                (int32_t) ubatch_in.n_tokens,
+                eligible_base,
+                n_used_max,
+                moe_cache->og_exact_vstage_slots(),
+                moe_cache->og_exact_min_live_slots(),
+                verify_pending_this_ubatch,
+                reject_reason);
         if (eff_vguar > 0) {
             if (!use_ubatch_copy) {
                 ubatch_leaf = ubatch_in;
                 use_ubatch_copy = true;
             }
             ubatch_leaf.verify_guaranteed = eff_vguar;
+        } else if (reject_reason != LLAMA_MOE_VR_NONE) {
+            moe_cache->og_exact_verify_note_unsupported(reject_reason, (int32_t) ubatch_in.n_tokens, 1, n_used_max);
         }
-        moe_verify_seq_id     = -1;
-        moe_verify_guaranteed = 0;
-        moe_verify_n_total    = 0;
     }
     const llama_ubatch & ubatch = use_ubatch_copy ? ubatch_leaf : ubatch_in;
     // [MU-GROUPS] GGML_CUDA_MU_GROUPS=1 / GGML_CUDA_MU_GROUPS_DRAFT=1 (default off): tell the CUDA backend how many equal-length sequences this ubatch
@@ -10229,12 +10234,19 @@ build_graph:
                     (long long) llama_host_lite1_rows(), ubatch.n_tokens);
         }
     }
+    if (verify_pending_this_ubatch.active && res->moe_verify_emitted) {
+        moe_verify_pending_submit = verify_pending_this_ubatch;
+    }
     const auto status = graph_compute(res->get_gf(), ubatch.n_tokens > 1, cpu_lite);
+    moe_verify_pending_submit = {};
     bookkeep_stage.next(nullptr);
     if (b1_cur.active) {
         b1_pp_submit_us += ggml_time_us() - pp_submit_t0;
     }
     if (status != GGML_STATUS_SUCCESS) {
+        if (verify_pending_this_ubatch.active) {
+            moe_verify_commit(verify_pending_this_ubatch.seq_id, 0);
+        }
         LLAMA_LOG_ERROR("%s: failed to compute graph, compute status: %d\n", __func__, status);
         ret = status;
         return nullptr;
@@ -17254,7 +17266,20 @@ ggml_status llama_context::graph_compute(ggml_cgraph * gf, bool batched, bool cp
 
     copy_experts.reset();
     if (moe_cache) {
+        llama_moe_verify_submitted stale_sub;
+        if (moe_verify_tx.take_unclosed(stale_sub)) {
+            if (sched_sync_pending) {
+                synchronize();
+            }
+            moe_cache->og_exact_verify_commit(stale_sub.seq_id, stale_sub.gen, -1);
+        }
         moe_cache->og_prepare(); // fork (ONEGRAPH): no-op unless LLAMA_MOE_ONEGRAPH=1
+        if (moe_verify_pending_submit.active) {
+            const llama_moe_verify_submitted sub = moe_verify_pending_submit;
+            moe_verify_pending_submit = {};
+            moe_cache->og_exact_verify_submit(sub.seq_id, sub.gen, sub.n_guaranteed, sub.n_total);
+            moe_verify_tx.mark_submitted(sub);
+        }
     }
     ggml_h2d_budget_round(); // HOSTKV08-INK: no-op unless GGML_H2D_BUDGET_MIB is set
 
@@ -20789,15 +20814,16 @@ void llama_context::moe_verify_begin(llama_seq_id seq_id, int32_t n_guaranteed, 
     if (!moe_cache || !moe_cache->og_exact_verify_enabled()) {
         return;
     }
-    moe_cache->og_exact_verify_commit(-1); // auto-commit only guaranteed prefix of any unclosed round
-    if (n_guaranteed >= 1 && n_total > n_guaranteed) {
-        moe_verify_seq_id     = seq_id;
-        moe_verify_guaranteed = n_guaranteed;
-        moe_verify_n_total    = n_total;
-    } else {
-        moe_verify_seq_id     = -1;
-        moe_verify_guaranteed = 0;
-        moe_verify_n_total    = 0;
+    // Blocker #6: arming seq_id never overwrites another sequence's arm or submitted owner.
+    // If seq_id itself still owns an unclosed submitted round, auto-commit ONLY its guaranteed prefix first.
+    if (moe_verify_tx.arm(seq_id, n_guaranteed, n_total)) {
+        llama_moe_verify_submitted prev;
+        if (moe_verify_tx.take_unclosed(prev)) {
+            if (sched_sync_pending) {
+                synchronize();
+            }
+            moe_cache->og_exact_verify_commit(prev.seq_id, prev.gen, -1);
+        }
     }
 }
 
@@ -20806,12 +20832,16 @@ void llama_context::moe_verify_commit(llama_seq_id seq_id, int32_t n_accepted_ro
     if (!moe_cache || !moe_cache->og_exact_verify_enabled()) {
         return;
     }
-    if (moe_verify_seq_id == seq_id) {
-        moe_verify_seq_id     = -1;
-        moe_verify_guaranteed = 0;
-        moe_verify_n_total    = 0;
+    // Blocker #6: reject unrelated commits (e.g. slot A reset cannot disturb slot B's submitted round).
+    llama_moe_verify_submitted sub;
+    if (!moe_verify_tx.take_commit_for_seq(seq_id, sub)) {
+        return;
     }
-    moe_cache->og_exact_verify_commit(n_accepted_rows);
+    // Synchronize submitted GPU work before draining worker & committing so async commits never return early.
+    if (sched_sync_pending) {
+        synchronize();
+    }
+    moe_cache->og_exact_verify_commit(sub.seq_id, sub.gen, n_accepted_rows);
 }
 
 void llama_moe_verify_begin(struct llama_context * ctx, llama_seq_id seq_id, int32_t n_guaranteed, int32_t n_total) {

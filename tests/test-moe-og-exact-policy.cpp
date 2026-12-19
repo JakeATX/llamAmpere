@@ -592,6 +592,63 @@ int main() {
         printf("ok 8: Blocker #5 allow_reuse verification prefix discrimination (0/1/2) & disabled normalization verified\n");
     }
 
+    // 9. Blocker #6: verify transaction ownership, generation tracking, unrelated commit rejection, and checkpoint restore
+    {
+        llama_moe_verify_tx_tracker tx;
+        llama_moe_verify_submitted pend, sub;
+        int32_t rej = LLAMA_MOE_VR_NONE;
+
+        // 9a. Two slots arm concurrently: second arm MUST NOT overwrite the first
+        CHECK(!tx.arm(/*seq=*/0, 1, 4));
+        CHECK(!tx.arm(/*seq=*/1, 1, 3));
+        CHECK(tx.armed_by_seq.size() == 2);
+
+        // 9b. Multi-sequence ubatch containing both {0, 1} disarms both and does NOT enter verify
+        const int32_t multi_seqs[2] = { 0, 1 };
+        CHECK(tx.bind_ubatch(false, multi_seqs, 2, 7, true, 10, 30, 128, pend, rej) == 0);
+        CHECK(!pend.active && rej == LLAMA_MOE_VR_OTHER && tx.armed_by_seq.empty());
+
+        // 9c. Slot 1 arms & submits; Slot 0 reset commit(0) MUST BE REJECTED and MUST NOT discard Slot 1's round!
+        CHECK(!tx.arm(1, 1, 3));
+        const int32_t seq1[1] = { 1 };
+        CHECK(tx.bind_ubatch(true, seq1, 1, 3, true, 10, 30, 128, pend, rej) == 1);
+        CHECK(pend.active && pend.seq_id == 1 && pend.gen == 1 && rej == LLAMA_MOE_VR_NONE);
+        tx.mark_submitted(pend);
+
+        // Slot 0 arms a new request while Slot 1 is still submitted -> Slot 1 submitted owner stays intact!
+        CHECK(!tx.arm(0, 1, 4));
+        CHECK(tx.submitted.active && tx.submitted.seq_id == 1 && tx.submitted.gen == 1);
+
+        // Slot 0 calls commit(0) (e.g. slot reset) -> clears Slot 0's arm ONLY, rejects commit, Slot 1 untouched!
+        CHECK(!tx.take_commit_for_seq(0, sub));
+        CHECK(tx.armed_by_seq.count(0) == 0);
+        CHECK(tx.submitted.active && tx.submitted.seq_id == 1 && tx.submitted.gen == 1);
+
+        // Slot 1 commits -> succeeds with exact (seq=1, gen=1); duplicate commit is rejected!
+        CHECK(tx.take_commit_for_seq(1, sub));
+        CHECK(sub.active && sub.seq_id == 1 && sub.gen == 1);
+        CHECK(!tx.take_commit_for_seq(1, sub));
+
+        // 9d. Capacity preflight rejections (width 5-6 at vstage=30 -> VSTAGE; width 7-8 -> WIDTH)
+        CHECK(!tx.arm(0, 1, 5));
+        const int32_t seq0[1] = { 0 };
+        CHECK(tx.bind_ubatch(true, seq0, 1, 5, true, 10, 30, 128, pend, rej) == 0);
+        CHECK(!pend.active && rej == LLAMA_MOE_VR_VSTAGE);
+        CHECK(!tx.arm(0, 1, 5));
+        CHECK(tx.bind_ubatch(true, seq0, 1, 5, true, 10, 50, 128, pend, rej) == 1);
+        CHECK(pend.active && pend.gen == 2 && rej == LLAMA_MOE_VR_NONE);
+        tx.mark_submitted(pend);
+        // Checkpoint restore cancels gen=2 with commit(seq=0) -> cleared before replay pass!
+        CHECK(tx.take_commit_for_seq(0, sub) && sub.gen == 2);
+        CHECK(!tx.submitted.active);
+
+        CHECK(!tx.arm(0, 1, 7));
+        CHECK(tx.bind_ubatch(true, seq0, 1, 7, true, 10, 64, 128, pend, rej) == 0);
+        CHECK(!pend.active && rej == LLAMA_MOE_VR_WIDTH);
+
+        printf("ok 9: Blocker #6 verify transaction owner, generation, unrelated commit rejection & preflight verified\n");
+    }
+
     printf("PASS test-moe-og-exact-policy\n");
     return 0;
 }

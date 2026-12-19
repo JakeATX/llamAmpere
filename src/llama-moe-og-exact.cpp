@@ -471,7 +471,8 @@ void llama_moe_og_exact_log_summary(const ggml_moe_og_exact_stats * stats) {
 }
 
 void llama_moe_og_verify_log_summary(const llama_moe_og_verify_stats & stats) {
-    if (stats.lookups == 0) {
+    const uint64_t unsup_total = stats.unsupported_width + stats.unsupported_vstage + stats.unsupported_other;
+    if (stats.lookups == 0 && unsup_total == 0) {
         return;
     }
     const uint64_t total_hits   = stats.hits_guar + stats.hits_spec;
@@ -479,13 +480,15 @@ void llama_moe_og_verify_log_summary(const llama_moe_og_verify_stats & stats) {
     const uint64_t total_uniq   = total_hits + total_misses;
     const double   hit_pct      = total_uniq ? 100.0 * (double) total_hits / (double) total_uniq : 0.0;
     const double   staged_pct   = total_misses ? 100.0 * (double) stats.staged_spec / (double) total_misses : 0.0;
-    const double   avg_rows     = (double) stats.total_rows / (double) stats.lookups;
+    const double   avg_rows     = stats.lookups ? (double) stats.total_rows / (double) stats.lookups : 0.0;
     const double   mib          = (double) stats.copied_bytes / 1048576.0;
+    const double   rec_mib      = (double) stats.reconciled_bytes / 1048576.0;
     LLAMA_LOG_WARN("llama_moe_og_exact: [NANO-EXACT-PF-VERIFY] lookups=%llu avg_rows=%.2f "
             "commits=%llu (accepted_rows=%llu rejected_rows=%llu) "
             "uniq_hits=%llu/%llu (%.2f%%, guar=%llu spec=%llu) "
             "misses=%llu (admit_guar=%llu staged_spec=%llu [%.1f%%] overflow=%llu) "
-            "copied_bytes=%llu (%.1f MiB)\n",
+            "copied_bytes=%llu (%.1f MiB) reconciled=%llu (%.1f MiB) "
+            "unsupported_fallback=%llu (width=%llu vstage=%llu other=%llu)\n",
             (unsigned long long) stats.lookups,
             avg_rows,
             (unsigned long long) stats.committed_rounds,
@@ -502,5 +505,11 @@ void llama_moe_og_verify_log_summary(const llama_moe_og_verify_stats & stats) {
             staged_pct,
             (unsigned long long) stats.stage_overflow,
             (unsigned long long) stats.copied_bytes,
-            mib);
+            mib,
+            (unsigned long long) stats.reconciled_slots,
+            rec_mib,
+            (unsigned long long) unsup_total,
+            (unsigned long long) stats.unsupported_width,
+            (unsigned long long) stats.unsupported_vstage,
+            (unsigned long long) stats.unsupported_other);
 }

@@ -2713,6 +2713,7 @@ void llm_graph_result::reset() {
     t_embd_pooled = nullptr;
     t_h_nextn     = nullptr;
     t_logits_ids  = nullptr;
+    moe_verify_emitted = false;
 
     t_layer_inp.resize(LLAMA_MAX_LAYERS + 1);
     std::fill(t_layer_inp.begin(), t_layer_inp.end(), nullptr);
@@ -5224,6 +5225,7 @@ llm_graph_moe_cache_slots llm_graph_context::build_moe_cache_slots(
                 ggml_backend_sched_set_tensor_backend(sched, ogv, moe_cache->backend(cache_il));
                 cb(ogv, "ffn_moe_og_exact_verify", il);
                 ggml_build_forward_expand(gf, ogv);
+                res->moe_verify_emitted = true;
                 return { ggml_reshape_2d(ctx0, ogv, selected_experts->ne[0], selected_experts->ne[1]), nullptr };
             }
         }

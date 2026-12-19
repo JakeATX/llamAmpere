@@ -377,11 +377,25 @@ void llama_moe_og::set_layer_geoms(std::vector<llama_moe_og_layer_geom> geoms, b
     }
 }
 
-void llama_moe_og::record_verify_commit(uint64_t rounds, uint64_t accepted_rows, uint64_t rejected_rows) {
-    // Caller already holds mu via og_hold(false).
+void llama_moe_og::record_verify_commit(uint64_t rounds, uint64_t accepted_rows, uint64_t rejected_rows,
+                                        uint64_t reconciled_slots, uint64_t reconciled_bytes) {
+    // Caller already holds mu via og_hold(...).
     verify_stats.committed_rounds += rounds;
     verify_stats.committed_rows   += accepted_rows;
     verify_stats.rejected_rows    += rejected_rows;
+    verify_stats.reconciled_slots += reconciled_slots;
+    verify_stats.reconciled_bytes += reconciled_bytes;
+}
+
+void llama_moe_og::record_verify_unsupported(int32_t reason) {
+    std::lock_guard<std::mutex> lock(mu);
+    if (reason == LLAMA_MOE_VR_WIDTH) {
+        verify_stats.unsupported_width++;
+    } else if (reason == LLAMA_MOE_VR_VSTAGE) {
+        verify_stats.unsupported_vstage++;
+    } else if (reason != LLAMA_MOE_VR_NONE) {
+        verify_stats.unsupported_other++;
+    }
 }
 
 ggml_tensor * llama_moe_og::exact_verify(ggml_context * ctx, ggml_tensor * ids, int32_t row, int32_t layer, int32_t n_slots, int32_t n_used, int32_t n_guaranteed,
