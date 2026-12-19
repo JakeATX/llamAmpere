@@ -35438,9 +35438,14 @@ struct test_nano_hc_tail : public test_case {
         const size_t n = (size_t) ggml_nelements(out_f);
         std::vector<uint32_t> fb(n), ub(n), previous;
         int64_t caps = 0, reps = 0;
+        std::mt19937 gen(7123u);
+        std::uniform_real_distribution<float> dist(-1.2f, 1.2f);
+        std::vector<float> input(E);
         for (int r = 0; ok && r < warmup_calls_env() + 2; ++r) {
-            init_tensor_uniform(x0, -1.2f, 1.2f);
-            init_tensor_uniform(x1, -1.2f, 1.2f);
+            for (ggml_tensor * x : { x0, x1 }) {
+                for (float & v : input) { v = dist(gen); }
+                ggml_backend_tensor_set(x, input.data(), 0, ggml_nbytes(x));
+            }
             const nano_counters b = read_counters(backend, fc);
             const int64_t nq0 = fc(backend, "ink_normq");
             if (ggml_backend_graph_compute(backend, gf_f) != GGML_STATUS_SUCCESS) {
