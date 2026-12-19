@@ -32783,6 +32783,258 @@ struct test_m5_res : public test_case {
     }
 };
 
+// [NANO-CLIMB Unit B] Fused N=1 Ampere float4 hyper-connection residual write + read(s) + RMSNorm
+// (ggml-cuda/nano-hc-tail.cu, gated by LLAMA_NANO_FUSE_TAIL=1).
+// Compares the fused op against BOTH the CPU reference and the unfused plain-graph chain
+// (mix*S + ws*u, rd*S', rms_norm*gamma), verifies CUDA-graph replay stability (replays=4),
+// verifies engagement via the "nano_hc_tail" fusion counter when eligible, and verifies clean
+// fallback (forbidden_fusion) when LLAMA_NANO_FUSE_TAIL is off, T > 1, E % 4 != 0, or unaligned.
+// Perf cases include both single-op timing (steps=1) and 72-step full-token chained timing
+// (steps=72, perf_whole_graph=true, zero extra ops) for fused vs unfused inside a CUDA graph.
+struct test_nano_hc_tail : public test_case {
+    const int64_t E;
+    const int64_t T;
+    const bool    has_up;
+    const int     n_read;
+    const bool    bcast;
+    const bool    unaligned;
+    const bool    full_mix;
+    const int     nan_mode;
+    const int     which;   // 0: fused + unfused correctness; 1: fused only (overflow / perf); 2: unfused only (perf)
+    const int     big;     // 1: 1e18 overflow; 2: 3e38 -use_fast_math subnormal case (which=1 vs CPU)
+    const int     steps;   // 1: single boundary; >1: chained boundaries (perf, n_read=1, has_up=true, T=1)
+    const int     replays; // >1: replay CUDA graph with fresh inputs each round
+
+    ggml_tensor * t_fused   = nullptr;
+    ggml_tensor * t_unfused = nullptr;
+
+    static bool env_on() {
+        const char * e = getenv("LLAMA_NANO_FUSE_TAIL");
+        return e != nullptr && e[0] != '\0' && atoi(e) != 0;
+    }
+
+    bool eligible() const {
+        return env_on() && which != 2 && T == 1 && (E % 4) == 0 && E >= 4 && E <= GGML_M5_RES_MAX_EMBD && !unaligned;
+    }
+
+    std::string op_desc(ggml_tensor *) override { return "NANO_HC_TAIL"; }
+    std::string vars() override {
+        return VARS_TO_STR6(E, T, has_up, n_read, bcast, unaligned) +
+            (full_mix ? ",full_mix=1" : "") +
+            (nan_mode ? ",nan_mode=" + std::to_string(nan_mode) : "") +
+            (which    ? ",which="    + std::to_string(which)    : "") +
+            (big      ? ",big="      + std::to_string(big)      : "") +
+            (steps > 1   ? ",steps="   + std::to_string(steps)   : "") +
+            (replays > 1 ? ",replays=" + std::to_string(replays) : "");
+    }
+    size_t max_tensors() override { return std::max<size_t>(128, (size_t) steps * 16 + 32); }
+    bool run_whole_graph() override { return which == 0 || steps > 1; }
+    bool perf_whole_graph() override { return which == 2 || steps > 1; }
+    bool replay_inputs() override { return replays > 1; }
+    int  graph_replays() override { return replays; }
+    bool deterministic(ggml_backend_t) override { return true; }
+    bool allow_nonfinite_compare() override { return nan_mode != 0; }
+    double max_nmse_err() override { return 1e-9; }
+    const char * required_fusion() override  { return eligible() ? "nano_hc_tail" : nullptr; }
+    const char * forbidden_fusion() override { return eligible() ? nullptr : "nano_hc_tail"; }
+
+    test_nano_hc_tail(int64_t E = 3072, int64_t T = 1, bool has_up = true, int n_read = 2,
+                      bool bcast = false, bool unaligned = false, bool full_mix = false,
+                      int nan_mode = 0, int which = 0, int big = 0, int steps = 1, int replays = 1)
+        : E(E), T(T), has_up(has_up), n_read(n_read), bcast(bcast), unaligned(unaligned),
+          full_mix(full_mix), nan_mode(nan_mode), which(which), big(big), steps(steps), replays(replays) {}
+
+    double err(const float * a, const float * b, size_t n) override {
+        std::vector<float> fa, fb;
+        for (size_t i = 0; i < n; ++i) {
+            if (std::isnan(a[i]) != std::isnan(b[i]) || std::isinf(a[i]) != std::isinf(b[i]) ||
+                    (std::isinf(a[i]) && std::signbit(a[i]) != std::signbit(b[i]))) {
+                return 1e9;
+            }
+            if (std::isfinite(a[i])) { fa.push_back(a[i]); fb.push_back(b[i]); }
+        }
+        return fa.empty() ? 0.0 : nmse(fa.data(), fb.data(), fa.size());
+    }
+
+    void initialize_tensors(ggml_context * ctx) override {
+        for (ggml_tensor * t = ggml_get_first_tensor(ctx); t != nullptr; t = ggml_get_next_tensor(ctx, t)) {
+            if (t->op != GGML_OP_NONE) {
+                continue;
+            }
+            const std::string name = ggml_get_name(t);
+            if (name == "mix") {
+                float m[9] = { 0, 0, 0, 0, 0, 0, 0, 0, 0 };
+                std::mt19937 rng(107);
+                std::uniform_real_distribution<float> d(0.9f, 0.999f), o(-0.1f, 0.1f);
+                for (int i = 0; i < 3; ++i) { m[i * 3 + i] = d(rng); }
+                if (full_mix) { for (int i = 0; i < 9; ++i) { if (i % 4 != 0) { m[i] = o(rng); } } }
+                ggml_backend_tensor_set(t, m, 0, sizeof(m));
+            } else if (name == "ws") {
+                init_tensor_uniform(t, 0.05f, steps > 1 ? 0.25f : 2.0f);
+            } else if (name == "rd0" && big == 2) {
+                const float r[3] = { 0.5f, 0.25f, 0.25f };
+                ggml_backend_tensor_set(t, r, 0, sizeof(r));
+            } else if (name == "g0" && big == 2) {
+                const std::vector<float> ones((size_t) ggml_nelements(t), 1.0f);
+                ggml_backend_tensor_set(t, ones.data(), 0, ones.size() * sizeof(float));
+            } else if (name == "rd0" || name == "rd1") {
+                init_tensor_uniform(t, 0.05f, 0.95f);
+            } else if (name == "g0" || name == "g1") {
+                init_tensor_uniform(t, 0.5f, 1.5f);
+            } else {
+                init_tensor_uniform(t, -1.5f, 1.5f);
+                if (name == "S_base" && !bcast && !unaligned && nan_mode == 1) {
+                    const float v = NAN;
+                    ggml_backend_tensor_set(t, &v, (size_t) (E + E / 3) * sizeof(float), sizeof(float));
+                } else if (name == "S_base" && !bcast && !unaligned && nan_mode == 2) {
+                    const float v = INFINITY;
+                    ggml_backend_tensor_set(t, &v, (size_t) (2 * E + E / 3) * sizeof(float), sizeof(float));
+                } else if (name == "S_base" && !bcast && !unaligned && big == 1) {
+                    const std::vector<float> bigv((size_t) E, 1e18f);
+                    ggml_backend_tensor_set(t, bigv.data(), 0, bigv.size() * sizeof(float));
+                } else if (name == "S_base" && !bcast && !unaligned && big == 2) {
+                    const std::vector<float> bigv((size_t) E, 3e38f);
+                    const std::vector<float> zeros((size_t) (2 * E), 0.0f);
+                    ggml_backend_tensor_set(t, bigv.data(), 0, bigv.size() * sizeof(float));
+                    ggml_backend_tensor_set(t, zeros.data(), (size_t) E * sizeof(float), zeros.size() * sizeof(float));
+                }
+            }
+        }
+    }
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        const float eps = 1e-5f;
+
+        if (steps > 1) {
+            // Chained N=1 full-token perf benchmark (has_up=true, n_read=1): zero extraneous ops.
+            ggml_tensor * U   = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, E, 1);
+            ggml_tensor * mix = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 3, 3);
+            ggml_tensor * ws  = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, 3);
+            ggml_tensor * rd0 = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, 3);
+            ggml_tensor * g0  = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, E);
+            ggml_set_name(U, "U_base"); ggml_set_name(mix, "mix"); ggml_set_name(ws, "ws");
+            ggml_set_name(rd0, "rd0");  ggml_set_name(g0, "g0");
+
+            if (which == 1) {
+                ggml_tensor * cur_s = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, E, 3, 1);
+                ggml_set_name(cur_s, "S_base");
+                ggml_tensor * cur_u = U;
+                for (int s = 0; s < steps; ++s) {
+                    ggml_tensor * r = ggml_m5_res(ctx, cur_s, cur_u, mix, ws, rd0, g0, nullptr, nullptr, eps);
+                    cur_s = ggml_m5_res_streams(ctx, r);
+                    cur_u = ggml_view_2d(ctx, r, E, 1, r->nb[1], (size_t) 3 * r->nb[1]);
+                }
+                ggml_set_output(cur_u);
+                return cur_u;
+            } else {
+                ggml_tensor * sp = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 3, E);
+                ggml_set_name(sp, "S_base");
+                ggml_tensor * w2 = ggml_reshape_2d(ctx, ws, 1, 3);
+                ggml_tensor * cur_u = U;
+                for (int s = 0; s < steps; ++s) {
+                    sp = ggml_add(ctx, ggml_mul_mat(ctx, mix, sp), ggml_mul_mat(ctx, w2, ggml_reshape_2d(ctx, cur_u, 1, E)));
+                    ggml_tensor * sum = ggml_mul_mat(ctx, rd0, sp);
+                    cur_u = ggml_mul(ctx, ggml_rms_norm(ctx, ggml_reshape_2d(ctx, sum, E, 1), eps), g0);
+                }
+                ggml_set_output(cur_u);
+                return cur_u;
+            }
+        }
+
+        ggml_tensor * S_base = nullptr;
+        ggml_tensor * S      = nullptr;
+        if (bcast) {
+            S_base = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, E, 1);
+            ggml_set_name(S_base, "S_base");
+            S = ggml_view_3d(ctx, S_base, E, 3, 1, 0, S_base->nb[1], 0);
+        } else if (unaligned) {
+            S_base = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, E + 4, 3, T);
+            ggml_set_name(S_base, "S_base");
+            S = ggml_view_3d(ctx, S_base, E, 3, T, S_base->nb[1], S_base->nb[2], sizeof(float));
+        } else {
+            S = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, E, 3, T);
+            ggml_set_name(S, "S_base");
+        }
+
+        ggml_tensor * U = nullptr, * mix = nullptr, * ws = nullptr;
+        if (has_up) {
+            U   = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, E, T);
+            mix = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 3, 3);
+            ws  = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, 3);
+            ggml_set_name(U, "U_base");
+            ggml_set_name(mix, "mix");
+            ggml_set_name(ws, "ws");
+        }
+        ggml_tensor * rd0 = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, 3);
+        ggml_tensor * g0  = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, E);
+        ggml_tensor * rd1 = n_read > 1 ? ggml_new_tensor_1d(ctx, GGML_TYPE_F32, 3) : nullptr;
+        ggml_tensor * g1  = n_read > 1 ? ggml_new_tensor_1d(ctx, GGML_TYPE_F32, E) : nullptr;
+        ggml_set_name(rd0, "rd0");
+        ggml_set_name(g0,  "g0");
+        if (rd1) { ggml_set_name(rd1, "rd1"); ggml_set_name(g1, "g1"); }
+
+        if (which != 2) {
+            t_fused = ggml_m5_res(ctx, S, U, mix, ws, rd0, g0, rd1, g1, eps);
+            if (which == 1) {
+                ggml_set_output(t_fused);
+                return t_fused;
+            }
+        }
+
+        // Exact unfused plain-graph chain from src/models/nemochonk.cpp ([3, E*T] stream-innermost layout).
+        ggml_tensor * sp = bcast
+            ? ggml_repeat_4d(ctx, ggml_reshape_2d(ctx, S_base, 1, E), 3, E, 1, 1)
+            : ggml_reshape_2d(ctx, ggml_cont(ctx, ggml_permute(ctx, S, 1, 0, 2, 3)), 3, E * T);
+        if (has_up) {
+            ggml_tensor * u2 = ggml_reshape_2d(ctx, U, 1, E * T);
+            ggml_tensor * w2 = ggml_reshape_2d(ctx, ws, 1, 3);
+            sp = ggml_add(ctx, ggml_mul_mat(ctx, mix, sp), ggml_mul_mat(ctx, w2, u2));
+        }
+        std::vector<ggml_tensor *> parts;
+        if (has_up) {
+            parts.push_back(ggml_cont(ctx, ggml_permute(ctx, ggml_reshape_3d(ctx, sp, 3, E, T), 1, 0, 2, 3)));
+        }
+        for (int j = 0; j < n_read; ++j) {
+            ggml_tensor * sum = ggml_mul_mat(ctx, j ? rd1 : rd0, sp);
+            ggml_tensor * xn  = ggml_mul(ctx, ggml_rms_norm(ctx, ggml_reshape_2d(ctx, sum, E, T), eps), j ? g1 : g0);
+            parts.push_back(ggml_reshape_3d(ctx, xn, E, 1, T));
+        }
+        t_unfused = parts[0];
+        for (size_t i = 1; i < parts.size(); ++i) {
+            t_unfused = ggml_concat(ctx, t_unfused, parts[i], 1);
+        }
+
+        if (which == 2) {
+            ggml_set_output(t_unfused);
+            return t_unfused;
+        }
+        ggml_set_output(t_fused);
+        ggml_set_output(t_unfused);
+        ggml_tensor * f1 = ggml_reshape_1d(ctx, ggml_cont(ctx, t_fused),   ggml_nelements(t_fused));
+        ggml_tensor * u1 = ggml_reshape_1d(ctx, ggml_cont(ctx, t_unfused), ggml_nelements(t_unfused));
+        return ggml_concat(ctx, f1, u1, 0);
+    }
+
+    bool verify_backend_result(ggml_backend_t backend) override {
+        GGML_UNUSED(backend);
+        if (which != 0) {
+            return true;
+        }
+        const std::vector<float> ff = tensor_to_float(t_fused);
+        const std::vector<float> fu = tensor_to_float(t_unfused);
+        if (ff.size() != fu.size()) {
+            printf("[NANO_HC_TAIL] fused/unfused size mismatch ");
+            return false;
+        }
+        const double e = err(ff.data(), fu.data(), ff.size());
+        if (e > max_nmse_err()) {
+            printf("[NANO_HC_TAIL] fused vs unfused ERR = %.9f > %.9f ", e, max_nmse_err());
+            return false;
+        }
+        return true;
+    }
+};
+
 // Merged w_down_inject (view_2d slice into dsv4_hc_down + dsv4_hc_up + dsv4_hc_post) vs unfused mul_mat(w_down_inject, xn)
 struct test_dsv4_hc_w_down_inject : public test_case {
     const int64_t   n_embd;
@@ -46940,6 +47192,35 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     test_cases.emplace_back(new test_m5_res(3072, 4, false, 1, 0, false, false, 0, 1, 2));
     test_cases.emplace_back(new test_m5_res(3072, 3, false, 2, 1, false, false, 0, 1, 2));
 
+    // [NANO-CLIMB Unit B] Fused N=1 Ampere float4 hyper-connection residual write+read+RMSNorm (LLAMA_NANO_FUSE_TAIL=1)
+    // Exact E=3072 Nano shapes: 1/2 reads, write+read & read-only, diagonal & full mix, zero-stride bcast, CUDA-graph replays
+    test_cases.emplace_back(new test_nano_hc_tail(3072, 1, true,  2, false, false, false));
+    test_cases.emplace_back(new test_nano_hc_tail(3072, 1, true,  2, false, false, true));
+    test_cases.emplace_back(new test_nano_hc_tail(3072, 1, true,  1, false, false, false));
+    test_cases.emplace_back(new test_nano_hc_tail(3072, 1, true,  1, false, false, true));
+    test_cases.emplace_back(new test_nano_hc_tail(3072, 1, false, 1, false, false, false));
+    test_cases.emplace_back(new test_nano_hc_tail(3072, 1, false, 2, false, false, false));
+    test_cases.emplace_back(new test_nano_hc_tail(3072, 1, false, 2, true,  false, false)); // zero-stride broadcast view
+    test_cases.emplace_back(new test_nano_hc_tail(3072, 1, true,  2, true,  false, false)); // broadcast + write
+    test_cases.emplace_back(new test_nano_hc_tail(3072, 1, true,  2, false, false, false, 0, 0, 0, 1, 4)); // 4 CUDA-graph replays
+    // Non-finite & FP32-overflow edge cases (exact E=3072)
+    test_cases.emplace_back(new test_nano_hc_tail(3072, 1, true,  2, false, false, true,  1));       // NaN propagation
+    test_cases.emplace_back(new test_nano_hc_tail(3072, 1, true,  2, false, false, false, 2));       // 0 * inf = NaN
+    test_cases.emplace_back(new test_nano_hc_tail(3072, 1, true,  2, false, false, false, 0, 1, 1)); // 1e18 overflow vs CPU
+    test_cases.emplace_back(new test_nano_hc_tail(3072, 1, false, 1, false, false, false, 0, 1, 2)); // 3e38 -use_fast_math vs CPU
+    test_cases.emplace_back(new test_nano_hc_tail(3072, 1, true,  2, false, false, false, 0, 1, 2)); // 3e38 2-read vs CPU
+    // General E % 4 == 0 vectorized kernel (nano_hc_tail_vec4<512, 4>)
+    for (int64_t ne : { 256, 3000, 4096, 5000, 8192 }) {
+        test_cases.emplace_back(new test_nano_hc_tail(ne, 1, true,  2, false, false, true));
+        test_cases.emplace_back(new test_nano_hc_tail(ne, 1, false, 1, false, false, false));
+    }
+    test_cases.emplace_back(new test_nano_hc_tail(4096, 1, true, 2, false, false, false, 0, 1, 2)); // 3e38 on general vec4 kernel
+    // Clean fallback verification (forbidden_fusion = "nano_hc_tail" even when LLAMA_NANO_FUSE_TAIL=1)
+    test_cases.emplace_back(new test_nano_hc_tail(3072, 2, true, 2));                     // T > 1 fallback
+    test_cases.emplace_back(new test_nano_hc_tail(3072, 4, true, 2));                     // T > 1 fallback
+    test_cases.emplace_back(new test_nano_hc_tail(31,   1, true, 2));                     // E % 4 != 0 fallback
+    test_cases.emplace_back(new test_nano_hc_tail(3072, 1, true, 2, false, true));        // unaligned +4B offset fallback
+
     // [M5-RES] AI8H verify group (off unless GGML_CUDA_M5_AI8H_VGROUP=1; the bit-identity and CPU checks run either way): Nano linear-attention
     // q / k / v / gate (K 3072: 3072, 9216, 4608, 1536), sparse-attention q / k / v (4096, 256, 256), widths 2..8
     for (int64_t nt = 2; nt <= 8; ++nt) {
@@ -48096,6 +48377,13 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_perf() {
         test_cases.emplace_back(new test_m5_res(3072, nt, true, 2, 0, false, false, 0, 1));
         test_cases.emplace_back(new test_m5_res(3072, nt, true, 2, 0, false, false, 0, 2));
     }
+    // [NANO-CLIMB Unit B] N=1 fused hyper-connection tail perf (run with LLAMA_NANO_FUSE_TAIL=1 vs unset):
+    //   steps=1 which=1: pure single-launch kernel latency (repeats node in CUDA graph)
+    //   steps=72 which=1 vs which=2: full-token 72-boundary CUDA-graphed chain (72 fused vs 360 unfused launches, zero extra ops)
+    test_cases.emplace_back(new test_nano_hc_tail(3072, 1, true, 2, false, false, false, 0, 1, 0, 1));
+    test_cases.emplace_back(new test_nano_hc_tail(3072, 1, true, 1, false, false, false, 0, 1, 0, 1));
+    test_cases.emplace_back(new test_nano_hc_tail(3072, 1, true, 1, false, false, false, 0, 1, 0, 72));
+    test_cases.emplace_back(new test_nano_hc_tail(3072, 1, true, 1, false, false, false, 0, 2, 0, 72));
     // SJKV-FILL profile cases (SJKVFILL_PROF27=1; perf mode): the 27B 2-card verify attention per card (native 256-wide, 12 q
     // heads, 2 KV heads, GQA 6), widths 4 and 8, sealed body 24 / 40 / 128 / 780 records (3.7K / 5.8K / 17K / 100K positions with
     // ring 512 and 128 sinks). Run with GGML_SJKVARN_FAST_FILL unset and =1 (and other split knobs) to compare.

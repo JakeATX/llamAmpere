@@ -1,7 +1,10 @@
 #include "models.h"
+#include "m5-res-graph.h"
 #include "llama-memory-hybrid-idx.h"
 #include "llama-memory-recurrent.h"
 #include "llama-moe-cache.h"
+
+#include <atomic>
 
 // Mistral 5 NemoChonk. Ported by hand from the upstream NemoChonk pull requests (MIT; Xuan Son Nguyen, Theophile Lafargue)
 // and adapted to this tree: the sparse attention path follows qwen4exp's store / SJ-KVaRN / attention sequence, the MoE
@@ -13,6 +16,14 @@
 static bool nc_gdp_fused_requested() {
     const char * e = getenv("LLAMA_M5_GDP_FUSED");
     return e != nullptr && e[0] != '\0' && strcmp(e, "0") != 0;
+}
+
+static bool nc_fuse_tail_enabled() {
+    static const bool on = [] {
+        const char * e = getenv("LLAMA_NANO_FUSE_TAIL");
+        return e != nullptr && e[0] != '\0' && atoi(e) != 0;
+    }();
+    return on;
 }
 
 // the rows of the indexer cache that this ubatch writes. The attention cache of an SJ-KVaRN context addresses its ring by
@@ -559,8 +570,149 @@ llama_model_nemochonk::graph::graph(const llm_graph_params & params) :
 
     // three residual streams, all starting from the embedding. Read: one scalar per stream, then the layer norm. Write: the
     // streams keep their own residual (a diagonal 3 x 3) plus the layer update scaled by one scalar per stream.
-    // streams are [n_stream, n_embd*n_tokens]: the stream index runs fastest
     const int64_t n_stream = hparams.dsv4_hc_mult;
+
+    // [NANO-CLIMB Unit B] LLAMA_NANO_FUSE_TAIL=1 (default OFF): N=1 decode only. Collapses the 72 residual writes +
+    // 101 reads + 101 RMSNorms (418 launches/token) into 73 GGML_OP_M5_RES launches (+ 1 initial repeat) routed to
+    // the Ampere float4-vectorized N=1 kernel (ggml-cuda/nano-hc-tail.cu). N > 1 falls back cleanly to the plain graph
+    // below, avoiding multi-token strided-view copies and MTP NextN corruption.
+    const bool fuse_tail_req = nc_fuse_tail_enabled() && n_tokens == 1;
+    bool fuse_tail_ok = fuse_tail_req &&
+        model.split_mode() != LLAMA_SPLIT_MODE_TENSOR &&
+        std::isfinite(hparams.f_norm_rms_eps) && hparams.f_norm_rms_eps >= 0.0f &&
+        n_stream == 3 && (n_embd % 4) == 0 &&
+        x->type == GGML_TYPE_F32 && ggml_is_contiguous(x) &&
+        (loras == nullptr || loras->empty()) &&
+        n_layer > 0 &&
+        model.hc_head_read != nullptr && model.output_norm != nullptr;
+    if (fuse_tail_ok) {
+        const llama_m5_read hd = { model.hc_head_read, model.output_norm };
+        fuse_tail_ok = llama_m5_res_tensors_ok(nullptr, nullptr, hd, n_embd);
+        for (int il = 0; fuse_tail_ok && il < n_layer; ++il) {
+            const auto & l = model.layers[il];
+            const llama_m5_read a = { l.hc_attn_read, l.attn_norm };
+            fuse_tail_ok = llama_m5_res_tensors_ok(l.hc_attn_mix, l.hc_attn_write, a, n_embd);
+            if (fuse_tail_ok && l.hc_moe_read) {
+                const llama_m5_read sc = { l.hc_moe_read, l.ffn_pre_exp_norm };
+                fuse_tail_ok = llama_m5_res_tensors_ok(nullptr, nullptr, sc, n_embd);
+            }
+            if (fuse_tail_ok && l.ffn_norm) {
+                const llama_m5_read f = { l.hc_ffn_read, l.ffn_norm };
+                fuse_tail_ok = llama_m5_res_tensors_ok(l.hc_ffn_mix, l.hc_ffn_write, f, n_embd);
+            }
+        }
+    }
+    if (fuse_tail_req && !is_reserve) {
+        static std::atomic<int> logged{-1};
+        if (llama_log_once(logged)) {
+            LLAMA_LOG_INFO("%s: [NANO-TAIL] LLAMA_NANO_FUSE_TAIL=1 (N=1): %s\n", __func__,
+                    fuse_tail_ok ? "graph built with fused N=1 hyper-connection residual+norm (73 ops + 1 repeat)" :
+                                   "tensors or config not eligible (requires F32 stream tensors, n_embd % 4 == 0, no LoRA, non-tensor-split): plain graph");
+        }
+    }
+
+    if (fuse_tail_ok) {
+        // E-innermost contiguous 3-stream buffer [n_embd, 3, 1] for 16-byte aligned float4 accesses.
+        ggml_tensor * streams = ggml_repeat_4d(ctx0, ggml_reshape_3d(ctx0, x, n_embd, 1, 1), n_embd, 3, 1, 1);
+
+        // Strictly contiguous [n_embd, 1] view with standard row stride nb[1] = n_embd * 4.
+        auto res_read_n1 = [&](ggml_tensor * r, int j) {
+            const int slot = (ggml_get_op_params_i32(r, 2) == 1 ? 3 : 0) + j;
+            return ggml_view_2d(ctx0, r, n_embd, 1, r->nb[1], (size_t) slot * r->nb[1]);
+        };
+        auto attn_read = [&](int il) { return llama_m5_read{ model.layers[il].hc_attn_read, model.layers[il].attn_norm }; };
+        auto sc_read   = [&](int il) { return llama_m5_read{ model.layers[il].hc_moe_read,  model.layers[il].ffn_pre_exp_norm }; };
+
+        ggml_tensor * xa = nullptr;
+        ggml_tensor * xs = nullptr;
+        {
+            const llama_m5_read a = attn_read(0);
+            const bool has_sc0 = model.layers[0].hc_moe_read != nullptr;
+            const llama_m5_read b = has_sc0 ? sc_read(0) : llama_m5_read{ nullptr, nullptr };
+            ggml_tensor * r0 = ggml_m5_res(ctx0, streams, nullptr, nullptr, nullptr,
+                    a.weights, a.norm, b.weights, b.norm, hparams.f_norm_rms_eps);
+            xa = res_read_n1(r0, 0);
+            xs = has_sc0 ? res_read_n1(r0, 1) : nullptr;
+        }
+
+        auto step_write_read = [&](ggml_tensor * u, ggml_tensor * mix, ggml_tensor * wsc,
+                const llama_m5_read & a, const llama_m5_read * b, ggml_tensor ** out0, ggml_tensor ** out1) {
+            ggml_tensor * r = ggml_m5_res(ctx0, streams, u, mix, wsc,
+                    a.weights, a.norm, b ? b->weights : nullptr, b ? b->norm : nullptr, hparams.f_norm_rms_eps);
+            streams = ggml_m5_res_streams(ctx0, r);
+            *out0 = res_read_n1(r, 0);
+            if (out1) {
+                *out1 = b ? res_read_n1(r, 1) : nullptr;
+            }
+        };
+
+        for (int il = 0; il < n_layer; ++il) {
+            const auto & l = model.layers[il];
+            auto * cur      = xa;
+            auto * shortcut = xs;
+            cb(cur, "attn_norm", il);
+            ggml_build_forward_expand(gf, cur);
+            // fork (NANOPF): router-first expert prefetch (preserved identically to plain graph).
+            ggml_tensor * logits_early = nullptr;
+            if (shortcut && l.ffn_gate_inp && moe_cache != nullptr && cparams.moe_prefetch != 0 && !cparams.cb_eval &&
+                    n_tokens > 0 && n_tokens <= 8 && cparams.ctx_type == LLAMA_CONTEXT_TYPE_DEFAULT &&
+                    moe_cache->og_prefetch_active()) {
+                logits_early = build_lora_mm(l.ffn_gate_inp, shortcut);
+                cb(logits_early, "ffn_moe_logits", il);
+                ggml_tensor * pf_scores = logits_early;
+                if (l.ffn_exp_probs_b) {
+                    pf_scores = ggml_add(ctx0, hparams.router_bias_on_logits ? logits_early : ggml_sigmoid(ctx0, logits_early), l.ffn_exp_probs_b);
+                }
+                if (ggml_tensor * pf_node = moe_cache->og_prefetch(ctx0, pf_scores, il)) {
+                    ggml_backend_sched_set_tensor_backend(sched, pf_node, moe_cache->backend(il));
+                    cb(pf_node, "ffn_moe_nanopf", il);
+                    ggml_build_forward_expand(gf, pf_node);
+                }
+            }
+            if (hparams.is_recr(il)) {
+                cur = build_gdp(inp->get_recr(), cur, il);
+            } else {
+                auto * q = ggml_reshape_3d(ctx0, build_lora_mm(l.wq, cur), n_embd_head_k, n_head, n_tokens);
+                auto * k = ggml_reshape_3d(ctx0, build_lora_mm(l.wk, cur), n_embd_head_k, hparams.n_head_kv(il), n_tokens);
+                auto * v = ggml_reshape_3d(ctx0, build_lora_mm(l.wv, cur), n_embd_head_v, hparams.n_head_kv(il), n_tokens);
+                cur = build_dsa(inp->get_attn(), mctx_hyb, inp_idx, cur, q, k, v, il);
+            }
+
+            auto next_block_reads = [&](ggml_tensor * u, ggml_tensor * mix, ggml_tensor * wsc) {
+                if (il + 1 < n_layer) {
+                    const llama_m5_read a = attn_read(il + 1);
+                    const bool has_sc = model.layers[il + 1].hc_moe_read != nullptr;
+                    const llama_m5_read b = has_sc ? sc_read(il + 1) : llama_m5_read{ nullptr, nullptr };
+                    step_write_read(u, mix, wsc, a, has_sc ? &b : nullptr, &xa, &xs);
+                } else {
+                    const llama_m5_read hd = { model.hc_head_read, model.output_norm };
+                    step_write_read(u, mix, wsc, hd, nullptr, &xa, &xs);
+                }
+            };
+
+            if (l.ffn_norm) {
+                ggml_tensor * rf = nullptr;
+                step_write_read(cur, l.hc_attn_mix, l.hc_attn_write, { l.hc_ffn_read, l.ffn_norm }, nullptr, &rf, nullptr);
+                if (shortcut) {
+                    nanopf_logits = logits_early;
+                    cur = build_latent_moe(rf, shortcut, il);
+                } else {
+                    cur = build_ffn(rf,
+                            l.ffn_up,   nullptr, nullptr,
+                            nullptr,    nullptr, nullptr,
+                            l.ffn_down, nullptr, nullptr,
+                            nullptr,
+                            LLM_FFN_RELU_SQR, LLM_FFN_PAR, il);
+                }
+                next_block_reads(cur, l.hc_ffn_mix, l.hc_ffn_write);
+            } else {
+                next_block_reads(cur, l.hc_attn_mix, l.hc_attn_write);
+            }
+            cb(streams, "l_out", il);
+        }
+        x = xa;
+    } else {
+    // streams are [n_stream, n_embd*n_tokens]: the stream index runs fastest
     auto * streams = ggml_repeat_4d(ctx0, ggml_reshape_2d(ctx0, x, 1, n_embd*n_tokens), n_stream, n_embd*n_tokens, 1, 1);
     auto read = [&](ggml_tensor * weights, ggml_tensor * norm, int il) {
         auto * sum = build_lora_mm(weights, streams);
@@ -628,6 +780,7 @@ llama_model_nemochonk::graph::graph(const llm_graph_params & params) :
         cb(streams, "l_out", il);
     }
     x = read(model.hc_head_read, model.output_norm, -1);
+    }
 
     // the MTP head reads the normed output of every token
     if (crop_before_nextn(ids)) {

@@ -98,6 +98,7 @@
 #include "ggml-cuda/dflash2-conv.cuh"
 #include "ggml-cuda/gdp-net.cuh"
 #include "ggml-cuda/m5-res.cuh"
+#include "ggml-cuda/nano-hc-tail.cuh"
 #include "ggml-cuda/ai8-coop128.cuh"
 #include "ggml-cuda/m5-moe.cuh"
 #include "ggml-cuda/mean.cuh"
@@ -6616,7 +6617,9 @@ static bool ggml_cuda_compute_forward(ggml_backend_cuda_context & ctx, struct gg
             ggml_cuda_gdp_net(ctx, dst);
             break;
         case GGML_OP_M5_RES:
-            ggml_cuda_m5_res(ctx, dst);
+            if (!ggml_cuda_nano_hc_tail_try(ctx, dst)) {
+                ggml_cuda_m5_res(ctx, dst);
+            }
             break;
         case GGML_OP_M5_MOE:
             ggml_cuda_m5_moe(ctx, dst);
@@ -27544,6 +27547,9 @@ int64_t ggml_backend_cuda_fusion_count(ggml_backend_t backend, const char * name
     }
     if (strcmp(name, "m5_ai8h_vgroup") == 0) {   // [M5-RES] AI8H verify groups launched by THIS backend context
         return ctx->fusion_stats.m5_ai8h_vgroup;
+    }
+    if (strcmp(name, "nano_hc_tail") == 0) {     // [NANO-CLIMB Unit B] N=1 fused hyper-connection residual+norm launches
+        return ggml_cuda_nano_hc_tail_launch_count(ctx->device);
     }
     if (strcmp(name, "elem_chain") == 0) {
         return ctx->fusion_stats.elem_chain;
