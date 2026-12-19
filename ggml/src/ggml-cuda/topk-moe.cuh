@@ -3,7 +3,18 @@
 #include "common.cuh"
 #include "ggml.h"
 
+#include <cstdlib>
 #include <initializer_list>
+
+// [TOPK_REDUX] GGML_CUDA_TOPK_REDUX=1 (default off): the top-k rounds of topk_moe_cuda and of the F32 router fusion
+// (router-f32.cu) take their argmax with sm_80 warp reductions; the selected ids and weights are the same bits.
+static inline bool ggml_cuda_topk_redux_on() {
+    static const bool on = [] {
+        const char * e = getenv("GGML_CUDA_TOPK_REDUX");
+        return e && atoi(e) != 0;
+    }();
+    return on;
+}
 
 // Rows that one CUDA block handles.
 #define TOPK_MOE_ROWS_PER_BLOCK 8
