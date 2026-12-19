@@ -20,10 +20,14 @@
 // range_ends: the end layer of every range but the last, ascending and below n_layer (empty = one range, the normal
 // graph). logits: n_vocab floats per output row, in ubatch order. packed_ffn: every range but the last runs the packed
 // whole-group FFN (LLAMA_B1_FFN: routing per ubatch, the routed experts once over all rows, the FFN output per ubatch);
-// range_ends must then list every layer. Returns 0, or < 0 when the model, the memory or the batch cannot run
-// layer-major (the memory is then as before the call), or a decode error.
+// range_ends must then list every layer. routed_skipped (packed_ffn only, optional): emulate LLAMA_B1_ROUTED_ONLY, which
+// reads only the experts some token of the call is routed to: before each layer's expert GEMMs every expert no token
+// is routed to is overwritten with 0xff bytes (NaN), and restored after them; the count of such (layer, expert) pairs
+// is added to *routed_skipped. Any read of a skipped expert then shows in the logits. Returns 0, or < 0 when the model,
+// the memory or the batch cannot run layer-major (the memory is then as before the call), or a decode error.
 LLAMA_API int llama_b1_reference_decode(llama_context * ctx, const llama_batch_ext * batch,
-        const std::vector<int32_t> & range_ends, std::vector<float> & logits, bool packed_ffn = false);
+        const std::vector<int32_t> & range_ends, std::vector<float> & logits, bool packed_ffn = false,
+        int64_t * routed_skipped = nullptr);
 
 // [B1] the shortest prompt call this context reads layer-major (LLAMA_B1_MIN_TOKENS), or -1 when it reads none that
 // way (B1 off or refused for this context, the context MoE cache holds GPU banks without LLAMA_B1_CTX_CACHE_LEND=1, or

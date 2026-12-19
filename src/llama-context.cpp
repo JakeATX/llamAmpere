@@ -18778,7 +18778,7 @@ void llama_context::b1_cache_resume() {
 }
 
 int llama_context::b1_reference_decode(const llama_batch_ext & batch_inp, const std::vector<int32_t> & range_ends,
-        std::vector<float> & logits, bool packed_ffn) {
+        std::vector<float> & logits, bool packed_ffn, int64_t * routed_skipped) {
     logits.clear();
     const int32_t n_layer = (int32_t) model.hparams.n_layer();
     if (!memory || batch_inp.tokens.empty() || cparams.embeddings || !cparams.causal_attn ||
@@ -18887,6 +18887,21 @@ int llama_context::b1_reference_decode(const llama_batch_ext & batch_inp, const 
         return fail(-3);
     }
 
+    // routed-only emulation: the skipped experts' bytes, restored after the layer's expert GEMMs (or on failure)
+    struct poison_t { ggml_tensor * t; size_t offs; std::vector<uint8_t> saved; };
+    std::vector<poison_t> poisoned;
+    auto unpoison = [&]() {
+        synchronize();
+        for (const auto & pz : poisoned) {
+            ggml_backend_tensor_set(pz.t, pz.saved.data(), pz.offs, pz.saved.size());
+        }
+        poisoned.clear();
+    };
+    struct unpoison_guard_t { std::function<void()> f; ~unpoison_guard_t() { f(); } } unpoison_guard{ unpoison };
+    if (routed_skipped && !packed_ffn) {
+        return fail(-1);
+    }
+
     int32_t l0 = 0;
     for (size_t r = 0; r <= range_ends.size(); ++r) {
         const bool    last = r == range_ends.size();
@@ -18902,6 +18917,31 @@ int llama_context::b1_reference_decode(const llama_batch_ext & batch_inp, const 
                     if (!llama_b1::ffn_route(ffn_all, ids, w, n_all, n_used, model.hparams.n_expert, false)) {
                         return fail(-3);
                     }
+                    if (routed_skipped) {
+                        // LLAMA_B1_ROUTED_ONLY reads only the routed experts: poison the others for the GEMMs
+                        const auto & layer = model.layers[l0];
+                        for (ggml_tensor * t : { layer.ffn_gate_exps, layer.ffn_up_exps, layer.ffn_down_exps }) {
+                            if (!t || t->ne[2] != (int64_t) model.hparams.n_expert) {
+                                return fail(-3);
+                            }
+                        }
+                        for (size_t e = 0; e < ffn_all.expert_rows.size(); ++e) {
+                            if (!ffn_all.expert_rows[e].empty()) {
+                                continue;
+                            }
+                            ++*routed_skipped;
+                            for (ggml_tensor * t : { layer.ffn_gate_exps, layer.ffn_up_exps, layer.ffn_down_exps }) {
+                                poisoned.push_back({ t, e*t->nb[2], std::vector<uint8_t>(t->nb[2]) });
+                                auto & pz = poisoned.back();
+                                ggml_backend_tensor_get(t, pz.saved.data(), pz.offs, pz.saved.size());
+                                const std::vector<uint8_t> nan_bytes(pz.saved.size(), 0xff);
+                                ggml_backend_tensor_set(t, nan_bytes.data(), pz.offs, nan_bytes.size());
+                            }
+                        }
+                    }
+                }
+                if (phase == 3) {
+                    unpoison();
                 }
                 const size_t n_graphs = phase == 2 ? ffn_all.buckets.size() : sizes.size();
                 for (size_t g = 0; g < n_graphs; ++g) {
@@ -18981,7 +19021,10 @@ bool llama_context::b1_run_prefix(llama_memory_context_i * mctx, size_t ub0, ggm
         const bool pp_usage = pp_layers && getrusage(RUSAGE_SELF, &pp_before) == 0;
 #endif
         const int32_t l1 = b1->range_end(l0);
-        if (!b1->layer_begin(l0) || !b1_kv_scratch_bind(l0, l1)) {
+        // [B1R] routed-only reads: the layer's experts are bound after the routing phase of all ubatches, which reads
+        // no routed expert (layer_begin waits for the copy of the experts that routing selected)
+        const bool routed = b1->routed_only_on() && b1->ffn_enabled();
+        if ((!routed && !b1->layer_begin(l0)) || !b1_kv_scratch_bind(l0, l1)) {
             return false;
         }
         const int64_t pp_bound = pp_layers ? ggml_time_us() : 0;
@@ -19042,6 +19085,12 @@ bool llama_context::b1_run_prefix(llama_memory_context_i * mctx, size_t ub0, ggm
         if (b1->ffn_enabled()) {
             if (!b1->ffn_gather() || !mctx->b1_seek(ub0)) {
                 return false;
+            }
+            if (routed) {
+                b1->route_layer(l0);
+                if (!b1->layer_begin(l0)) {
+                    return false;
+                }
             }
             size_t busiest = 0, pieces = 0, used_experts = 0;
             for (const auto & rows : b1->ffn_group()->expert_rows) {
@@ -24873,12 +24922,12 @@ void llama_memory_seq_cp(llama_memory_t mem,
 // fork: finish the queued memory work (cross-stream KV copies, shifts) now instead of at the next decode, and wait for
 // the device, so the source sequence may change afterwards. Only called by opt-in server paths (LLAMA_CACHE_BORROW).
 int llama_b1_reference_decode(llama_context * ctx, const llama_batch_ext * batch, const std::vector<int32_t> & range_ends,
-        std::vector<float> & logits, bool packed_ffn) {
+        std::vector<float> & logits, bool packed_ffn, int64_t * routed_skipped) {
     if (!ctx || !batch) {
         return -1;
     }
     try {
-        return ctx->b1_reference_decode(*batch, range_ends, logits, packed_ffn);
+        return ctx->b1_reference_decode(*batch, range_ends, logits, packed_ffn, routed_skipped);
     } catch (const std::exception & err) {
         LLAMA_LOG_ERROR("%s: %s\n", __func__, err.what());
         return -3;

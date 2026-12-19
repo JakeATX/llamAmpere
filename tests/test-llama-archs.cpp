@@ -2686,7 +2686,21 @@ static int test_b1_layer_major(const std::string & arch_filter, const size_t see
         llama_model_ptr model = get_model(gguf_ctx.get(), nullptr, seed, stdev, {});
         const uint32_t n_vocab = llama_vocab_n_tokens(llama_model_get_vocab(model.get()));
         const int32_t  n_layer = llama_model_n_layer(model.get());
-        const std::vector<llama_token> tokens = get_tokens(n_prompt + n_probe, n_vocab, seed);
+        const std::vector<llama_token> tokens_all = get_tokens(n_prompt + n_probe, n_vocab, seed);
+
+        // [B1R] a model with more experts than a short-vocabulary prompt routes to (deepseek41 routed-only case)
+        llama_model_ptr model_sparse;
+        std::vector<llama_token> tokens_sparse;
+        if (arch == LLM_ARCH_DEEPSEEK41) {
+            gguf_context_ptr gguf_sparse = get_gguf_ctx(arch, true);
+            gguf_set_val_u32(gguf_sparse.get(), llama_arch_kv_name(arch, LLM_KV_ATTENTION_INDEXER_TOP_K).c_str(), 8);
+            gguf_set_val_u32(gguf_sparse.get(), llama_arch_kv_name(arch, LLM_KV_ATTENTION_INDEXER_CANDIDATE_TOP_K_BLOCKS).c_str(), 3);
+            gguf_set_val_u32(gguf_sparse.get(), llama_arch_kv_name(arch, LLM_KV_EXPERT_COUNT).c_str(), 32);
+            model_sparse = get_model(gguf_sparse.get(), nullptr, seed, stdev, {});
+            for (uint32_t i = 0; i < n_prompt + n_probe; ++i) {
+                tokens_sparse.push_back(tokens_all[i % 3]);
+            }
+        }
 
         std::vector<std::vector<int32_t>> splits = { {} };
         std::vector<int32_t> each;
@@ -2713,8 +2727,10 @@ static int test_b1_layer_major(const std::string & arch_filter, const size_t see
             ctx_params.flash_attn_type = fa ? LLAMA_FLASH_ATTN_TYPE_ENABLED : LLAMA_FLASH_ATTN_TYPE_DISABLED;
 
             // the normal order, then the single-token steps
-            auto run = [&](const std::vector<int32_t> * ranges, std::vector<float> & out, bool packed = false) -> int {
-                llama_context_ptr lctx(llama_init_from_model(model.get(), ctx_params));
+            auto run = [&](const std::vector<int32_t> * ranges, std::vector<float> & out, bool packed = false,
+                    int64_t * skipped = nullptr, llama_model * mdl = nullptr, const std::vector<llama_token> * toks = nullptr) -> int {
+                const std::vector<llama_token> & tokens = toks ? *toks : tokens_all;
+                llama_context_ptr lctx(llama_init_from_model(mdl ? mdl : model.get(), ctx_params));
                 if (!lctx) {
                     return -100;
                 }
@@ -2727,7 +2743,7 @@ static int test_b1_layer_major(const std::string & arch_filter, const size_t see
                     llama_batch_ext_set_output_logits(batch.get(), idx, true);
                 }
                 if (ranges) {
-                    const int ret = llama_b1_reference_decode(lctx.get(), batch.get(), *ranges, out, packed);
+                    const int ret = llama_b1_reference_decode(lctx.get(), batch.get(), *ranges, out, packed, skipped);
                     if (ret != 0) {
                         return ret;
                     }
@@ -2810,6 +2826,41 @@ static int test_b1_layer_major(const std::string & arch_filter, const size_t see
                         name.c_str(), n_probe, max_diff, nmse(ref, got), ok ? " \033[1;32mOK\033[0m" : " \033[1;31mFAIL\033[0m",
                         ok || packed ? "" : (" (first at row " + std::to_string(first_bad / n_vocab) + ")").c_str());
             }
+
+            if (arch != LLM_ARCH_DEEPSEEK41) {
+                continue;
+            }
+            // LLAMA_B1_ROUTED_ONLY: the experts no token of the call is routed to are not read (here: poisoned with NaN
+            // for each layer's expert GEMMs), which must leave the packed FFN bit for bit as it was. On this model
+            // (2 experts, top-2) every expert is routed; the second model has 32 experts and a prompt of 3 distinct
+            // tokens, so that most experts are unused and the skipped set is exercised.
+            auto routed_case = [&](const char * label, llama_model * mdl, const std::vector<llama_token> * toks, bool need_skip) {
+                std::vector<float> base, got;
+                int64_t skipped = 0;
+                const int ret0 = run(&each, base, true, nullptr, mdl, toks);
+                const int ret1 = ret0 == 0 ? run(&each, got, true, &skipped, mdl, toks) : ret0;
+                n_tests++;
+                if (ret0 != 0 || ret1 != 0 || got.size() != base.size()) {
+                    n_failed++;
+                    LOG("%s FA=%d %s packed FFN routed-only: \033[1;31mERROR\033[0m (%d, %d)\n", llama_arch_name(arch), fa, label,
+                            ret0, ret1);
+                    return;
+                }
+                size_t first_bad = SIZE_MAX;
+                for (size_t i = 0; i < base.size() && first_bad == SIZE_MAX; ++i) {
+                    if (std::memcmp(&base[i], &got[i], sizeof(float)) != 0) {
+                        first_bad = i;
+                    }
+                }
+                const bool ok = first_bad == SIZE_MAX && (!need_skip || skipped > 0);
+                n_failed += !ok;
+                LOG("%s FA=%d %s packed FFN routed-only: %lld (layer, expert) pairs skipped, %s%s\n", llama_arch_name(arch), fa,
+                        label, (long long) skipped, first_bad == SIZE_MAX ? "bit-identical" :
+                        ("differs at row " + std::to_string(first_bad / n_vocab)).c_str(),
+                        ok ? " \033[1;32mOK\033[0m" : " \033[1;31mFAIL\033[0m");
+            };
+            routed_case("random prompt", nullptr, nullptr, false);
+            routed_case("3-token prompt, 32 experts", model_sparse.get(), &tokens_sparse, true);
         }
     }
 

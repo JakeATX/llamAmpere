@@ -623,6 +623,10 @@ void llama_b1::release_plan() {
     step_next_begin = 0;
     cur_step        = -1;
     t_first_begin_us = 0;
+    routed_only = false;
+    step_mask.clear();
+    step_used.clear();
+    n_routed = 0;
 }
 
 // first-fit decreasing of items into the free tails of regs; returns the items that did not fit
@@ -1408,6 +1412,32 @@ bool llama_b1::begin(const std::vector<uint32_t> & ub_tokens, uint32_t group_ub_
         return false;
     }
 
+    // [B1R] routed-only reads: the packed FFN learns the routing of all tokens of a layer before its expert GEMMs
+    routed_only = false;
+    if (b1_env_int("LLAMA_B1_ROUTED_ONLY", 0) != 0) {
+        bool plain = model.arch == LLM_ARCH_DEEPSEEK41;
+        for (const auto & e : exps) {
+            plain = plain && e.t->ne[2] == (int64_t) model.hparams.n_expert;
+        }
+        if (!ffn_all || !ffn_all->grouped_mmid || !plain) {
+            LLAMA_LOG_WARN("%s: [B1R] LLAMA_B1_ROUTED_ONLY needs the packed whole-prompt FFN (LLAMA_B1_FFN=1, one group) "
+                    "of deepseek41 with plain expert tensors; reading every expert\n", __func__);
+        } else {
+            routed_only = true;
+            routed_l1 = final_l0();
+            step_mask.assign(steps.size(), {});
+            step_used.assign(steps.size(), 0);
+            n_routed = 0;
+            routed_skip_bytes = 0;
+            size_t n_rs = 0;
+            for (size_t k = 0; k < steps.size(); ++k) {
+                n_rs += routed_step(k);
+            }
+            LLAMA_LOG_WARN("%s: [B1R] routed-only expert reads: %zu of %zu layer streams wait for their routing (layers below %d)\n",
+                    __func__, n_rs, steps.size(), routed_l1);
+        }
+    }
+
     LLAMA_LOG_WARN("%s: [B1] plan: %zu ubatches (max %u tokens), largest fitting group %zu (asked %zu) -> %zu passes "
             "of g = %zu, %zu layer streams, lent %zu layers (%.1f MiB, cap %.1f MiB), fresh %.1f MiB, carry %.1f MiB, "
             "free before %.1f MiB, RAM free %.1f MiB, RAM lend cap %.1f MiB, last layer %s\n", __func__,
@@ -1676,7 +1706,8 @@ bool llama_b1::tensor_streamed(int il, const exps_tensor & e) const {
     return !e.resident || lent_layer[il];
 }
 
-void llama_b1::push_tensor_pieces(std::vector<piece> & ps, const exps_tensor & e, region * dst, size_t dst_offs, bool from_file) const {
+void llama_b1::push_tensor_pieces(std::vector<piece> & ps, const exps_tensor & e, region * dst, size_t dst_offs, bool from_file,
+        size_t off_begin, size_t off_end) const {
     const size_t expert_bytes = e.t->nb[1] * e.t->ne[1];
     size_t n_holes = 0;
     (void) ggml_moe_bank_holes(&n_holes);
@@ -1686,7 +1717,8 @@ void llama_b1::push_tensor_pieces(std::vector<piece> & ps, const exps_tensor & e
     const bool bulk_holes = n_holes > 0 && (bank_stage || b1_env_int("GGML_MOE_BANK_HOLES_BULK", 0) == 1);
     const bool permanent = !from_file && (ggml_moe_cache_has_residents() || (n_holes > 0 && !bulk_holes) ||
             b1_env_int("LLAMA_PP_KEEP_EXPERTS", 0) != 0);
-    for (size_t off = 0; off < e.nbytes;) {
+    off_end = std::min(off_end, e.nbytes);
+    for (size_t off = off_begin; off < off_end;) {
         piece p;
         const bool strided = !from_file && e.home_nb2 != expert_bytes;
         // per-expert pieces: a resident or dropped bank expert is then one whole piece for the device-side copy
@@ -1698,7 +1730,7 @@ void llama_b1::push_tensor_pieces(std::vector<piece> & ps, const exps_tensor & e
         p.src_offs = e.src.offs + off;
         p.dst      = dst;
         p.dst_offs = dst_offs + off;
-        p.len      = std::min(direct && !from_file && !bulk_holes ? direct_piece : piece_bytes, e.nbytes - off);
+        p.len      = std::min(direct && !from_file && !bulk_holes ? direct_piece : piece_bytes, off_end - off);
         if (strided || permanent) { p.len = std::min(p.len, expert_bytes - off % expert_bytes); }
         ps.push_back(p);
         off += p.len;
@@ -1737,6 +1769,18 @@ void llama_b1::coordinator() {
             ggml_backend_event_wait(backend_copy, ev_free[slot]);
         }
 
+        // [B1R] a routed layer waits for the routing of all tokens, then reads only the routed experts
+        std::vector<std::pair<uint32_t, uint32_t>> runs;
+        if (routed_step(k)) {
+            {
+                std::unique_lock<std::mutex> lk(mtx);
+                cv.wait(lk, [&] { return stop || n_routed > k; });
+                if (stop) {
+                    return;
+                }
+            }
+            runs = expert_runs(step_mask[k]);
+        }
         std::vector<piece> ps;
         for (int ti : layers[il].tensors) {
             const auto & e = exps[ti];
@@ -1744,7 +1788,19 @@ void llama_b1::coordinator() {
                 continue;
             }
             const placement & p = slot_place[slot*n_roles + e.role];
-            push_tensor_pieces(ps, e, &regions[p.region], p.offs, lent_layer[il] && e.resident);
+            const bool from_file = lent_layer[il] && e.resident;
+            if (!routed_step(k)) {
+                push_tensor_pieces(ps, e, &regions[p.region], p.offs, from_file);
+                continue;
+            }
+            const size_t expert_bytes = e.t->nb[1] * e.t->ne[1]; // compact: the slot and the file hold experts back to back
+            size_t read = 0;
+            for (const auto & [first, count] : runs) {
+                push_tensor_pieces(ps, e, &regions[p.region], p.offs, from_file, (size_t) first*expert_bytes,
+                        (size_t) (first + count)*expert_bytes);
+                read += (size_t) count*expert_bytes;
+            }
+            routed_skip_bytes += e.nbytes - std::min(read, e.nbytes);
         }
         const size_t pass = k / (steps.size() / grp_first.size());
         for (const auto & piece : ps) {
@@ -1981,7 +2037,12 @@ bool llama_b1::layer_begin(int il) {
             }
             const placement & p = slot_place[slot*n_roles + e.role];
             const size_t expert_bytes = e.t->nb[1] * e.t->ne[1];
+            const std::vector<uint8_t> * mask = routed_step(k) && !step_mask[k].empty() ? &step_mask[k] : nullptr;
             for (size_t off = 0; off < e.nbytes;) {
+                if (mask && !(*mask)[off / expert_bytes]) { // [B1R] not read: no token is routed to this expert
+                    off += expert_bytes - off % expert_bytes;
+                    continue;
+                }
                 const size_t n = std::min({actual.size(), e.nbytes - off, expert_bytes - off % expert_bytes});
                 if (!b1_read_file(e.src.fd, expected.data(), e.src.offs + off, n, e.src.alignment)) {
                     LLAMA_LOG_ERROR("%s: [B1] copy check cannot read %s at %zu\n", __func__, ggml_get_name(e.t), off);
@@ -2099,6 +2160,29 @@ void llama_b1::end(bool failed) {
                 read_s, read_s > 0 ? (rs.bytes_read - ram_at_begin.bytes_read)/1e9/read_s : 0.0,
                 (unsigned long long) (rs.fallbacks - ram_at_begin.fallbacks));
     }
+    if (routed_only) {
+        // [B1R] experts read per routed layer (of n_expert), and the bytes the routing saved
+        const uint32_t n_exp = model.hparams.n_expert;
+        uint32_t lo = UINT32_MAX, hi = 0;
+        uint64_t sum = 0;
+        size_t n = 0;
+        std::string per_layer;
+        for (size_t k = 0; k < steps.size(); ++k) {
+            if (!routed_step(k) || k >= n_routed) {
+                continue;
+            }
+            lo = std::min(lo, step_used[k]);
+            hi = std::max(hi, step_used[k]);
+            sum += step_used[k];
+            ++n;
+            per_layer += (per_layer.empty() ? "" : " ") + std::to_string(steps[k].il) + ":" + std::to_string(step_used[k]);
+        }
+        LLAMA_LOG_WARN("%s: [B1R] routed-only: %zu layers, experts read min %u / avg %.1f / max %u of %u; %.2f GiB read, "
+                "%.2f GiB skipped (%.0f%%)\n", __func__, n, n ? lo : 0, n ? (double) sum / n : 0.0, hi, n_exp,
+                st.bytes_h2d/1073741824.0, routed_skip_bytes/1073741824.0,
+                st.bytes_h2d + routed_skip_bytes ? 100.0 * routed_skip_bytes / (st.bytes_h2d + routed_skip_bytes) : 0.0);
+        LLAMA_LOG_WARN("%s: [B1R] experts read per layer: %s\n", __func__, per_layer.c_str());
+    }
     if (b1_env_int("LLAMA_B1_LAYER_LOG", 0) != 0) {
         // per streamed layer: copy time of its experts (the copy starts when its slot is free), the compute wait for
         // them, and the time from that layer's begin to its end (all its ubatch graphs queued)
@@ -2202,6 +2286,27 @@ bool llama_b1::refill() {
     dirty_tensors.clear();
     release_plan();
     return true;
+}
+
+void llama_b1::route_layer(int il) {
+    const size_t k = step_next_begin;
+    if (!routed_only || k >= steps.size() || steps[k].il != il || !routed_step(k)) {
+        return;
+    }
+    GGML_ASSERT(ffn_all && cur_step < 0);
+    std::vector<uint8_t> mask(model.hparams.n_expert, 0);
+    uint32_t used = 0;
+    for (size_t e = 0; e < mask.size() && e < ffn_all->expert_rows.size(); ++e) {
+        mask[e] = !ffn_all->expert_rows[e].empty();
+        used += mask[e];
+    }
+    {
+        std::lock_guard<std::mutex> lk(mtx);
+        step_mask[k] = std::move(mask);
+        step_used[k] = used;
+        n_routed = k + 1;
+    }
+    cv.notify_all();
 }
 
 llm_b1_ffn * llama_b1::ffn(size_t ub) {

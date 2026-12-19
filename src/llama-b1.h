@@ -297,6 +297,28 @@ public:
     static bool ffn_route(llm_b1_ffn & all, const std::vector<int32_t> & ids, const std::vector<float> & weights,
             uint32_t tokens, uint32_t used, uint32_t experts, bool hot_bank);
     void ffn_release();
+    // [B1R] LLAMA_B1_ROUTED_ONLY=1 (opt-in, needs the packed FFN): a streamed layer's experts are read only after the
+    // routing of all the call's tokens for that layer is known, and only the experts some token is routed to (runs of
+    // adjacent experts in one read). The other experts' slot bytes are stale; the packed expert GEMMs never read them.
+    bool routed_only_on() const { return routed_only; }
+    // the routing of layer il (ffn_gather of this layer) is in the group FFN: hand its expert set to the copy thread.
+    // Call it before layer_begin(il) for every layer below final_l0() when routed_only_on(); a no-op otherwise.
+    void route_layer(int il);
+    // runs [first, first + count) of the experts set in mask
+    static std::vector<std::pair<uint32_t, uint32_t>> expert_runs(const std::vector<uint8_t> & mask) {
+        std::vector<std::pair<uint32_t, uint32_t>> runs;
+        for (uint32_t e = 0; e < (uint32_t) mask.size(); ++e) {
+            if (!mask[e]) {
+                continue;
+            }
+            if (!runs.empty() && runs.back().first + runs.back().second == e) {
+                runs.back().second++;
+            } else {
+                runs.push_back({ e, 1 });
+            }
+        }
+        return runs;
+    }
     const std::vector<uint32_t> & ubatch_sizes() const { return ub_n; }
     size_t scratch_bytes(const std::vector<uint32_t> & ub_tokens, uint32_t group_ub) const;
     void pass_begin(size_t ub);
@@ -488,6 +510,14 @@ private:
     ggml_context * ctx_meta = nullptr;
     std::vector<ggml_tensor *> carries; // per ubatch of the call
     bool ffn_requested = false;
+    // [B1R] routed-only reads (see routed_only_on()); step_mask[k] is written by route_layer before n_routed passes k
+    bool routed_only = false;
+    int32_t routed_l1 = 0;                       // steps of layers below this one are routed (final_l0() of the plan)
+    std::vector<std::vector<uint8_t>> step_mask; // per step: the experts to read (empty = all)
+    std::vector<uint32_t> step_used;             // per routed step: experts read
+    size_t n_routed = 0;                         // steps whose expert set is published
+    uint64_t routed_skip_bytes = 0;              // expert bytes not read because no token is routed to them
+    bool routed_step(size_t k) const { return routed_only && k < steps.size() && steps[k].il < routed_l1; }
     std::vector<ggml_backend_buffer_t> ffn_buffers;
     std::unique_ptr<llm_b1_ffn> ffn_all;
     std::vector<std::unique_ptr<llm_b1_ffn>> ffn_views;
@@ -571,7 +601,8 @@ private:
     void release_plan();
     void stop_threads();
     bool tensor_streamed(int il, const exps_tensor & e) const;
-    void push_tensor_pieces(std::vector<piece> & ps, const exps_tensor & e, region * dst, size_t dst_offs, bool from_file) const;
+    void push_tensor_pieces(std::vector<piece> & ps, const exps_tensor & e, region * dst, size_t dst_offs, bool from_file,
+            size_t off_begin = 0, size_t off_end = SIZE_MAX) const;
     bool run_pieces(std::vector<piece> && ps);
     void restore_step(int k);
 };
