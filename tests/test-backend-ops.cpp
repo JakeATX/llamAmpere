@@ -32832,6 +32832,7 @@ struct test_nano_hc_tail : public test_case {
     int64_t  tot_wa_rep     = 0;
     int64_t  tot_dn_rep     = 0;
     uint32_t mix_seed       = 107u;
+    std::vector<uint32_t> k1_reference;
 
     static bool parse_flag(const char * e) {
         if (e == nullptr || e[0] == '\0') {
@@ -35016,7 +35017,7 @@ struct test_nano_hc_tail : public test_case {
                             break;
                         }
                     } else if (variant == 8) {
-                        if (!(std::isnan(ff) && std::isnan(fu))) {
+                        if (fb[i] != ub[i] || !(std::isnan(ff) && std::isnan(fu))) {
                             printf("[NANO_HC_TAIL] rms_pathological(var=8) expected NaN on row0 at %zu: 0x%08x vs 0x%08x ",
                                    i, fb[i], ub[i]);
                             ok = false;
@@ -36052,8 +36053,28 @@ struct test_nano_hc_tail : public test_case {
 
         const bool is_k1_qual_var = (kind == 0 || kind == 2) &&
                 (variant == 1 || variant == 13 || variant == 14 || variant == 15 || variant == 19);
-        if (is_cuda && is_k1_qual_var && eval_rounds == 1 && qual_log_on()) {
-            print_k1_qual_diag(backend, variant, fb, ub);
+        if (is_cuda && is_k1_qual_var) {
+            // The first 3*E words are the same fixed write probe on every round, even in the combined case.
+            const size_t count = (size_t) (3 * E * T);
+            if (ub.size() < count) {
+                return false;
+            }
+            if (qual_log_on()) {
+                printf("[NANO_HC_TAIL] kind=%d round=%d ", kind, eval_rounds);
+                print_k1_qual_diag(backend, variant, fb, ub);
+            }
+            if (k1_reference.empty()) {
+                k1_reference.assign(ub.begin(), ub.begin() + count);
+            } else if (!std::equal(k1_reference.begin(), k1_reference.end(), ub.begin())) {
+                printf("[NANO_HC_TAIL] stock K=1 output changed in round %d ", eval_rounds);
+                return false;
+            }
+            if (expected_write_add() && (((variant == 13 || variant == 19) && ub[0] != 0x00800000u) ||
+                    (variant == 15 && (count <= 12 || ub[12] != 0u)))) {
+                print_k1_qual_diag(backend, variant, fb, ub);
+                printf("[NANO_HC_TAIL] incompatible K=1 arithmetic, qualify with GGML_CUDA_NANO_HC_WRITE_ADD_ENABLE=0 ");
+                return false;
+            }
         }
 
         for (size_t i = 0; i < n_elem; ++i) {
@@ -36061,7 +36082,7 @@ struct test_nano_hc_tail : public test_case {
                 float ff = 0.0f, fu = 0.0f;
                 memcpy(&ff, &fb[i], sizeof(float));
                 memcpy(&fu, &ub[i], sizeof(float));
-                if ((variant == 8 || variant == 9) && std::isnan(ff) && std::isnan(fu)) {
+                if (!is_cuda && (variant == 8 || variant == 9) && std::isnan(ff) && std::isnan(fu)) {
                     continue;
                 }
                 if (is_cuda && is_k1_qual_var) {

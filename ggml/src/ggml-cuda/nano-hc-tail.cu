@@ -147,12 +147,8 @@ static bool nano_hc_ranges_overlap(const ggml_tensor * a, const ggml_tensor * b)
 //     r == 1: (w1, u[4g+1]), (w2, u[4g+1]), (w0, u[4g+2]), (w1, u[4g+2])
 //     r == 2: (w2, u[4g+2]), (w0, u[4g+3]), (w1, u[4g+3]), (w2, u[4g+3])
 //
-// Exact K=1 product + baseline FTZ add helper:
-//   - Product uses explicit non-FTZ PTX fma.rn.f32(w, u, +0.0f) so subnormal inputs/outputs
-//     are preserved (matching IEEE non-FTZ cuBLAS K=1 SGEMM/GEMV, e.g. 2.0 * 2^-127 = 0x00800000)
-//     and signed-zero products match cuBLAS's acc=+0.0f accumulation.
-//   - Add uses explicit PTX add.rn.ftz.f32(pm, prod) matching binbcast.cu op_add under
-//     -use_fast_math and strictly preventing FMA contraction across the product boundary.
+// Qualify the stock K=1 path for preserved subnormal inputs and a +0 accumulator before enabling write-add.
+// The separate FTZ add matches binbcast.cu under -use_fast_math and prevents contraction across the product boundary.
 static __device__ __forceinline__ float nano_hc_write_add_elem(float pm, float w, float u) {
 #if defined(__CUDA_ARCH__) && !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
     const float zero = 0.0f;
