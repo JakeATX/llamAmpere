@@ -24375,6 +24375,7 @@ static bool ggml_cuda_graph_evaluate_and_capture(
                 if (!shexp_runs.empty()) {
                     const int dev = cuda_ctx->device;
                     if (shexp_state == 0 && shexp_next < shexp_runs.size() && i >= shexp_runs[shexp_next].begin) {
+                        finish_demand(); // this fork must inherit the wait if its chain crosses the slot view
                         shexp_cur = &shexp_runs[shexp_next++];
                         GGML_ASSERT(i == shexp_cur->begin && "GGML_CUDA_SHEXP_SIDE: a fused launch crossed the start of a shared-expert chain");
                         CUDA_CHECK(cudaEventRecord(shexp_ev0, cuda_ctx->stream()));
@@ -24395,6 +24396,7 @@ static bool ggml_cuda_graph_evaluate_and_capture(
                 } else if (shexp_next < shexp_runs.size()) {
                     fusion_graph.n_nodes = shexp_runs[shexp_next].begin;
                 }
+                fusion_graph.n_nodes = std::min(fusion_graph.n_nodes, demand_join);
                 if (head_topk_plan.active) {
                     if (i < head_topk_plan.head_idx) {
                         fusion_graph.n_nodes = std::min(fusion_graph.n_nodes, head_topk_plan.head_idx);
