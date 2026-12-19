@@ -3312,8 +3312,9 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
                 else if (kv.first.find("token_embd") != std::string::npos) { host_other += ggml_nbytes(kv.second.tensor); }
             }
             const size_t foot = exp_bytes + host_other;
-            // headroom: the tree's page-locked floor (arena 7 GiB, or the RAMSAFE value when set), LLAMA_NANO_OG_HEADROOM_GIB overrides
-            size_t headroom = llama_moe_arena::ram_headroom();
+            // headroom (Jake 12-19: "We don't need that much safe floor for nano let it have actual space to run"): 3 GiB by default;
+            // the RAMSAFE value applies only when the user set RAMSAFE (LLAMA_MOE_RAM_HEADROOM[_MIB]); LLAMA_NANO_OG_HEADROOM_GIB overrides
+            size_t headroom = llama_moe_arena::ram_headroom_custom() ? llama_moe_arena::ram_headroom() : ((size_t) 3 << 30);
             if (const char * hv = getenv("LLAMA_NANO_OG_HEADROOM_GIB"); hv && hv[0] && atof(hv) >= 0.0) {
                 headroom = (size_t) (atof(hv) * 1073741824.0);
             }
