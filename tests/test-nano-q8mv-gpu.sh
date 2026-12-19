@@ -37,6 +37,8 @@ case "${1:-}" in
         check_count 1 env GGML_CUDA_NK_DENSE_TC_MIN_ROWS=1 GGML_CUDA_NK_DENSE_TC_MINT=1 "${nano[@]}" -p 'case=neg_q8p_view272,'
         check_count 2 "${nano[@]}" -p 'case=neg_(head|batch)_t4,'
         check_count 1 env GGML_MMVQ_NMAX=q8_0=3 "${nano[@]}" -p 'case=neg_batch_t4,'
+        check_count 1 env GGML_CUDA_Q8TC=2 GGML_CUDA_Q8TC_DB=1 "${nano[@]}" -p 'case=neg_batch_t4,'
+        check_count 1 env GGML_CUDA_Q8A16=0 GGML_CUDA_Q8TC=2 GGML_CUDA_Q8TC_MU=1 "${nano[@]}" -p 'case=neg_batch_t16,'
         for toggle in 0 1; do
             check_count 1 env GGML_CUDA_Q8TC=1 GGML_CUDA_Q8TC_SK=1 GGML_CUDA_Q8TC_IA=$toggle "${nano[@]}" -p 'case=neg_batch_t4,'
             check_count 1 env GGML_CUDA_Q8A16=0 GGML_CUDA_Q8TC=2 GGML_CUDA_Q8TC_W32=$toggle "${nano[@]}" -p 'case=neg_batch_t16,'

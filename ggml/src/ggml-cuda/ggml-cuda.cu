@@ -5842,9 +5842,6 @@ static void ggml_cuda_mul_mat(ggml_backend_cuda_context & ctx, const ggml_tensor
     if (route == GGML_CUDA_MM_ROUTE_MMVQ) {
         GGML_CUDA_PATH_FAM("mmvq", "mul_mat", src0_, src1_->ne[1]*src1_->ne[2]*src1_->ne[3]);
         ggml_cuda_mul_mat_vec_q(ctx, src0, src1, nullptr, dst);
-        if (src0->type == GGML_TYPE_Q8_0 && src1->ne[1] > 1) {
-            ctx.fusion_stats.verify_mmvq++;
-        }
         return;
     }
     if (route == GGML_CUDA_MM_ROUTE_MMQ) {

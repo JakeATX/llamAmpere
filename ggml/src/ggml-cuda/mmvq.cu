@@ -4018,6 +4018,10 @@ void ggml_cuda_mul_mat_vec_q(
         return;
     }
 
+    if (src0->type == GGML_TYPE_Q8_0 && !ids && !fusion && !convrot && src1->ne[1] > 1) {
+        ctx.fusion_stats.verify_mmvq++;
+    }
+
     bool q8p_src0 = false;
     bool q8p_gate = false;
     bool q8p_sh   = false;

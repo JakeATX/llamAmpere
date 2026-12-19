@@ -204,6 +204,7 @@ bool ggml_cuda_q8tc_try(ggml_backend_cuda_context & ctx, q8a16_args & a, int T, 
     }
     // [INK180] opt-in evict-hint kernel (GGML_CUDA_Q8TC_DB=1, default off), on this tensor's Q8TC mode (Q8TC_M1 kept)
     if (ggml_cuda_q8tc_db_try(ctx, a, T, nb, q8tc_tensor_mode(ggml_cuda_q8tc_mode(), w, group))) {
+        ctx.fusion_stats.verify_q8tc++;
         return true;
     }
     if (ggml_cuda_q8tc_sk_try(ctx, a, T, nb, w, group)) {

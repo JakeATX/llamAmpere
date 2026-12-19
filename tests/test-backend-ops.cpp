@@ -14384,10 +14384,11 @@ struct test_nano_q8mv : public test_mul_mat {
             if (dev_ok && st.nk_on && st.nk_mint <= n && m >= st.nk_min_rows && (!st.nk_max_rows || m <= st.nk_max_rows)) {
                 return "nk_dense_tc";
             }
-            if (dev_ok && st.q8a16_maxt >= n && st.q8tc_mode && n >= st.q8tc_mint && !st.q8tc_db && m <= 16384) {
+            const bool db_head = st.q8tc_db_head && !st.q8tc_pipe && (st.q8tc_mode != 2 || !st.q8tc_ia || st.q8tc_db_ia);
+            if (dev_ok && st.q8a16_maxt >= n && st.q8tc_mode && n >= st.q8tc_mint && (m <= 16384 || db_head)) {
                 return ggml_nano_q8mv_q8tc_sk_splits(&st, 4, m, k, nsm) ? "verify_q8tc_sk" : "verify_q8tc";
             }
-            return st.q8a16_maxt >= n && !st.q8tc_db ? "verify_q8a16" : "verify_mmvq";
+            return st.q8a16_maxt >= n ? "verify_q8a16" : "verify_mmvq";
         }
         if (n == 16) {
             if (dev_ok && ggml_nano_q8mv_q8tc_w32_takes(&st, 16)) {
@@ -14395,6 +14396,9 @@ struct test_nano_q8mv : public test_mul_mat {
             }
             if ((set_draft_role ? st.mu_groups_draft : st.mu_groups) && st.q8a16_maxt >= 8) {
                 return "verify_mu_groups";
+            }
+            if (dev_ok && st.q8tc_mu && st.q8tc_mint <= 8) {
+                return ggml_nano_q8mv_q8tc_sk_splits(&st, 8, m, k, nsm) ? "verify_q8tc_sk" : "verify_q8tc";
             }
             return "verify_mmq";
         }
