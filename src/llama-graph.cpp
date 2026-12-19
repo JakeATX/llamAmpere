@@ -8,6 +8,7 @@
 #include "llama-lsa.h"
 #include "llama-split-buft.h"
 #include "../ggml/src/ggml-lsa-recall.h"
+#include "../ggml/src/ggml-nano-mmid2.h"
 #include "llama-lsa-gather.h"
 #include "llama-sampler.h"
 #include "llama-ext.h"
@@ -3436,6 +3437,17 @@ ggml_tensor * llm_graph_context::build_lora_mm_id(
         res = slots == nullptr ?
             ggml_mul_mat_id(ctx0, w_mm, cur_mm, ids) :
             ggml_mul_mat_id(ctx0, !cached ? w_mm : moe_stream_il >= 0 ? moe_stream->get_experts(w, moe_stream_il) : moe_cache->get_experts(w), cur_mm, slots);
+        // fork: identify the model on the operation so cache views and tensor splits retain the same eligibility.
+        if (llama_arch_is_nano(model.arch, hparams.indexer_n_head) && ids->ne[1] <= 8 &&
+                (w->type == GGML_TYPE_MXFP4 || w->type == GGML_TYPE_AIF25_V3 || w->type == GGML_TYPE_AIF25_V3_128)) {
+            static const bool enabled = [] {
+                const char * value = std::getenv("LLAMA_NANO_MMID2");
+                return value && std::atoi(value) != 0;
+            }();
+            if (enabled) {
+                res->op_params[GGML_MMID_NANO_PARAM] = GGML_MMID_NANO_TAG;
+            }
+        }
         if (ggml_type_is_exl3_nt(w->type)) {
             ggml_tensor * svh = model.w_scales.get(w);
             ggml_tensor * suh = model.w_scales.get_input(w);

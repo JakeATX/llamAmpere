@@ -28,6 +28,7 @@
 #include "ggml-ai8h.h"
 #include "nmse-masked-inf.h"
 #include "../ggml/src/ggml-impl.h"
+#include "../ggml/src/ggml-nano-mmid2.h"
 #include "../ggml/src/ggml-ai4.h"
 #include "../ggml/src/ggml-ait.h"
 #include "../src/llama-lsa-gather.h"
@@ -16867,7 +16868,7 @@ struct test_mul_mat_id_ai4_pair : public test_mul_mat_id_ai4 {
 // [NANO-MMID2] Routed-expert MUL_MAT_ID correctness, 0-ULP bit-exact A/B, and CUDA-graph replay harness
 // for LLAMA_NANO_MMID2=1 (MXFP4, AIF25_V3, AIF25_V3_128 at N=1..8, routed MoE shapes + edge cases).
 struct test_nano_mmid2 : public test_mul_mat_id {
-    enum class layout { fixture, model, cache, bucket };
+    enum class layout { fixture, model, cache, bucket, unmarked };
     layout bank = layout::fixture;
     bool all_skipped = false;
     const bool dup;
@@ -16932,6 +16933,7 @@ struct test_nano_mmid2 : public test_mul_mat_id {
     std::string vars() override {
         return test_mul_mat_id::vars() + (dup ? ",dup=1" : "") + (initialize_all ? ",all_experts=1" : "") +
                (bank == layout::cache ? ",cache=1" : "") + (bank == layout::bucket ? ",bucket=1" : "") +
+               (bank == layout::unmarked ? ",unmarked=1" : "") +
                (all_skipped ? ",all_skipped=1" : "") +
                (scale_underflow ? ",scale_underflow=1" : "") +
                ",exp_fire=" + std::to_string(expected_fire_idx);
@@ -16953,6 +16955,9 @@ struct test_nano_mmid2 : public test_mul_mat_id {
             // Distinguish a fresh environment dispatch even if the harness reuses a previous graph's addresses.
             static std::atomic<uint64_t> seq{0};
             ggml_format_name(out_tensor, "nm2_env_%" PRIu64, seq.fetch_add(1, std::memory_order_relaxed));
+        }
+        if (bank != layout::unmarked && bank != layout::fixture) {
+            out_tensor->op_params[GGML_MMID_NANO_PARAM] = GGML_MMID_NANO_TAG;
         }
         if (bank == layout::cache) {
             ggml_set_name(out_tensor->src[0], b ? "moe_cache.blk.0.ffn_up_exps.weight" : "moe_cache.blk.0.ffn_down_exps.weight");
@@ -17431,6 +17436,9 @@ static void add_nano_mmid2_cases(std::vector<std::unique_ptr<test_case>> & cases
         }
     }
     for (ggml_type t : { GGML_TYPE_MXFP4, GGML_TYPE_AIF25_V3, GGML_TYPE_AIF25_V3_128 }) {
+        auto unmarked = std::make_unique<test_nano_mmid2>(t, 512, 10, true, 1024, 2, 768, 0, false, false, false, false, -1);
+        unmarked->bank = test_nano_mmid2::layout::unmarked;
+        cases.emplace_back(std::move(unmarked));
         auto cache = std::make_unique<test_nano_mmid2>(t, 1025, 10, true, 1024, 3, 768, 0, false, false, true);
         cache->bank = test_nano_mmid2::layout::cache;
         cases.emplace_back(std::move(cache));

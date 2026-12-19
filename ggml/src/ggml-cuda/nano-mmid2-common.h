@@ -6,6 +6,7 @@
 
 #include "ggml.h"
 #include "ggml-aif25v3.h"
+#include "../ggml-nano-mmid2.h"
 
 #include <cstddef>
 #include <cstdint>
@@ -78,6 +79,7 @@ struct nano_mmid2_desc {
     uintptr_t w_addr;
     bool    w_is_host;
     bool    has_extra_src;
+    bool    nano;
     bool    cache_bank;
     bool    bucket;
 };
@@ -136,6 +138,7 @@ static inline nano_mmid2_desc nano_mmid2_desc_from_tensor(const ggml_tensor * ds
     for (int i = 3; i < GGML_MAX_SRC; ++i) {
         d.has_extra_src |= dst->src[i] != nullptr;
     }
+    d.nano = dst->op_params[GGML_MMID_NANO_PARAM] == GGML_MMID_NANO_TAG;
     d.cache_bank = std::strncmp(src0->name, "moe_cache.", 10) == 0;
     if (std::memchr(src0->name, 0, sizeof(src0->name))) {
         d.bucket = std::strstr(src0->name, "_exps_hot.weight") || std::strstr(src0->name, "_exps_cold.weight");
@@ -178,7 +181,7 @@ static inline enum nano_mmid2_route nano_mmid2_classify(
         const bool down = d.M == 768 && d.ne11 == 10;
         const int64_t ffn = up ? d.M : d.K;
         const bool bank = d.n_exp == 512 || d.cache_bank || (d.bucket && d.n_exp < 512);
-        if (d.n_ids != 10 || !bank || (!up && !down) ||
+        if (!d.nano || d.n_ids != 10 || !bank || (!up && !down) ||
                 (ffn != 4096 && ffn != 2048 && ffn != 1024 && ffn != 3072)) {
             return NANO_MMID2_ROUTE_NONE;
         }

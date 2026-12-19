@@ -20,8 +20,8 @@ identity)
             GGML_TEST_SEED="$seed" LLAMA_NANO_MMID2="${cfg:0:1}" LLAMA_NANO_MMID2_MXFP4="${cfg:1:1}" LLAMA_NANO_MMID2_AIF25="${cfg:2:1}" \
                 "${suite[@]}" -j 1 > "$file.log" 2> "$file.err"
             grep -o 'TBOHASH.*' "$file.log" | sort -u > "$file.hash"
-            test "$(wc -l < "$file.hash")" -eq 115
-            test "$(grep -c 'NM2CHECK .* replay=1 ' "$file.log")" -eq 115
+            test "$(wc -l < "$file.hash")" -eq 118
+            test "$(grep -c 'NM2CHECK .* replay=1 ' "$file.log")" -eq 118
             case "$cfg" in
                 111) fires=36 ;;
                 110) fires=16 ;;
@@ -38,9 +38,9 @@ identity)
     env -u LLAMA_NANO_MMID2 "${suite[@]}" -j 1 > "$out/default.log" 2> "$out/default.err"
     grep -o 'TBOHASH.*' "$out/default.log" | sort -u > "$out/default.hash"
     cmp "$out/17-011.hash" "$out/default.hash"
-    test "$(grep -c 'NM2CHECK env=0 ' "$out/default.log")" -eq 115
+    test "$(grep -c 'NM2CHECK env=0 ' "$out/default.log")" -eq 118
     "${suite[@]}" -j 2 > "$out/parallel.log" 2> "$out/parallel.err"
-    test "$(grep -c 'NM2CHECK .* replay=1 ' "$out/parallel.log")" -eq 115
+    test "$(grep -c 'NM2CHECK .* replay=1 ' "$out/parallel.log")" -eq 118
     export GGML_CUDA_DISABLE_GRAPHS=1
     if "${suite[@]}" -j 1 -p 'type_a=mxfp4,.*n_mats=512,.*n=1,' > "$out/control.log" 2>&1; then
         exit 1
@@ -48,12 +48,12 @@ identity)
     grep -q 'unexpected replay or launch count (replays=0)' "$out/control.log"
     unset GGML_TEST_REQUIRE_GRAPH_REPLAY
     "${suite[@]}" -j 1 > "$out/eager.log" 2> "$out/eager.err"
-    test "$(grep -c 'NM2CHECK .* replay=0 ' "$out/eager.log")" -eq 115
+    test "$(grep -c 'NM2CHECK .* replay=0 ' "$out/eager.log")" -eq 118
     ;;
 mixed)
     GGML_TEST_NANO_MMID2_EXPECT=0 GGML_TEST_DUMP_HASH=1 "${suite[@]}" -j 1 -p type_a=mxfp4 > "$out/mixed.log" 2> "$out/mixed.err"
-    test "$(grep -o 'TBOHASH.*' "$out/mixed.log" | sort -u | wc -l)" -eq 53
-    test "$(grep -c 'NM2CHECK env=0 forced=0 unsupported=1 ' "$out/mixed.log")" -eq 53
+    test "$(grep -o 'TBOHASH.*' "$out/mixed.log" | sort -u | wc -l)" -eq 54
+    test "$(grep -c 'NM2CHECK env=0 forced=0 unsupported=1 ' "$out/mixed.log")" -eq 54
     ;;
 sanitize)
     for tool in memcheck racecheck synccheck initcheck; do

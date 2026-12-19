@@ -175,6 +175,7 @@ static int test_mxfp4_extract_exhaustive() {
 // =================================================================================================
 static nano_mmid2_desc make_valid_desc(ggml_type wt, int64_t K, int64_t M, int64_t n_exp, int64_t n_ids, int64_t n_tok, bool bcast_x) {
     nano_mmid2_desc d = {};
+    d.nano = true;
     d.wtype = wt;
     d.xtype = GGML_TYPE_F32;
     d.ytype = GGML_TYPE_F32;
@@ -338,6 +339,11 @@ static int test_classifier_real_ggml_tensors() {
         ggml_tensor * ids = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, c.n_ids, c.n_tok);
         ggml_tensor * out = ggml_mul_mat_id(ctx, as, b, ids);
 
+        CHECK(nano_mmid2_classify(nano_mmid2_desc_from_tensor(out, false), all_on, false) == NANO_MMID2_ROUTE_NONE, "unmarked model accepted");
+        ggml_set_name(as, "moe_cache.blk.0.ffn_up_exps_hot.weight");
+        CHECK(nano_mmid2_classify(nano_mmid2_desc_from_tensor(out, false), all_on, false) == NANO_MMID2_ROUTE_NONE, "unmarked cache accepted");
+        ggml_set_name(as, "as");
+        out->op_params[GGML_MMID_NANO_PARAM] = GGML_MMID_NANO_TAG;
         CHECK(as->nb[0] == c.exp_nb0, "real GGML nb[0] mismatch for %s: got %zu exp %zu",
               ggml_type_name(c.wt), as->nb[0], c.exp_nb0);
         nano_mmid2_desc d = nano_mmid2_desc_from_tensor(out, false);
