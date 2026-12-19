@@ -3105,6 +3105,20 @@ struct test_glu : public test_case {
             bool swapped = false)
         : op(op), type(type), ne_a(ne_a), v(v), swapped(swapped) {}
 
+    // [UNARY-VEC] GGML_TEST_UNARY_REQUIRE=1: with GGML_CUDA_UNARY_VEC=1 the packed GLU of a whole-vector row width runs the
+    // vector kernel (not for views, odd widths, SWIGLU_OAI / SWIGLU_CLAMP, which have their own kernels); otherwise it must not
+    bool vec_engages() const {
+        const int V = type == GGML_TYPE_F32 ? 4 : 8;
+        return !(v & 1) && op != GGML_GLU_OP_SWIGLU_OAI && op != GGML_GLU_OP_SWIGLU_CLAMP && ne_a[0] % 2 == 0 && (ne_a[0] / 2) % V == 0;
+    }
+    static bool env_on(const char * name) { const char * e = getenv(name); return e != nullptr && atoi(e) != 0; }
+    const char * required_fusion() override {
+        return env_on("GGML_TEST_UNARY_REQUIRE") && env_on("GGML_CUDA_UNARY_VEC") && vec_engages() ? "unary_gated_vec" : nullptr;
+    }
+    const char * forbidden_fusion() override {
+        return env_on("GGML_TEST_UNARY_REQUIRE") && !(env_on("GGML_CUDA_UNARY_VEC") && vec_engages()) ? "unary_gated_vec" : nullptr;
+    }
+
     ggml_tensor * build_graph(ggml_context * ctx) override {
         ggml_tensor * a;
         if (v & 1) {
@@ -3138,17 +3152,55 @@ struct test_glu : public test_case {
 struct test_unary_mul_inplace_padded : public test_case {
     const ggml_type type;
     const int64_t n, rows;
+    ggml_tensor * base_t = nullptr;
     test_unary_mul_inplace_padded(ggml_type type, int64_t n, int64_t rows) : type(type), n(n), rows(rows) {}
     std::string op_desc(ggml_tensor *) override { return "SILU_MUL_INPLACE_PADDED"; }
     std::string vars() override { return VARS_TO_STR3(type, n, rows); }
     bool run_whole_graph() override { return true; }
     ggml_tensor * build_graph(ggml_context * ctx) override {
         ggml_tensor * base = ggml_new_tensor_2d(ctx, type, 2*n, rows);
+        base_t             = base;
         ggml_tensor * b    = ggml_view_2d(ctx, base, n, rows, base->nb[1], 0);
         ggml_tensor * a    = ggml_new_tensor_2d(ctx, type, n, rows);
         ggml_tensor * y    = ggml_mul_inplace(ctx, b, ggml_silu(ctx, a));
         ggml_set_name(y, "out");
         return y;
+    }
+    // the padding columns [n, 2n) of every row of the base tensor hold a sentinel that must survive
+    void initialize_tensors(ggml_context * ctx) override {
+        test_case::initialize_tensors(ctx);
+        std::vector<uint8_t> raw(ggml_nbytes(base_t));
+        ggml_backend_tensor_get(base_t, raw.data(), 0, raw.size());
+        for (int64_t r = 0; r < rows; ++r) {
+            memset(raw.data() + r*base_t->nb[1] + n*ggml_type_size(type), 0xA5, n*ggml_type_size(type));
+        }
+        ggml_backend_tensor_set(base_t, raw.data(), 0, raw.size());
+    }
+    bool verify_backend_result(ggml_backend_t backend) override {
+        GGML_UNUSED(backend);
+        std::vector<uint8_t> raw(ggml_nbytes(base_t));
+        ggml_backend_tensor_get(base_t, raw.data(), 0, raw.size());
+        for (int64_t r = 0; r < rows; ++r) {
+            const uint8_t * pad = raw.data() + r*base_t->nb[1] + n*ggml_type_size(type);
+            for (size_t i = 0; i < n*ggml_type_size(type); ++i) {
+                if (pad[i] != 0xA5) {
+                    fprintf(stderr, "padding of row %lld overwritten (byte %zu = 0x%02x)\n", (long long) r, i, pad[i]);
+                    return false;
+                }
+            }
+        }
+        return true;
+    }
+    // GGML_TEST_UNARY_REQUIRE=1: the fused unary+MUL must decline (no gated vector launch); the lone SILU runs the vector kernel
+    // with GGML_CUDA_UNARY_VEC=1 when the element count is a whole number of vectors
+    const char * required_fusion() override {
+        const char * rq = getenv("GGML_TEST_UNARY_REQUIRE"); const char * on = getenv("GGML_CUDA_UNARY_VEC");
+        const int V = type == GGML_TYPE_F32 ? 4 : 8;
+        return rq && atoi(rq) != 0 && on && atoi(on) != 0 && (n*rows) % V == 0 ? "unary_vec" : nullptr;
+    }
+    const char * forbidden_fusion() override {
+        const char * rq = getenv("GGML_TEST_UNARY_REQUIRE");
+        return rq && atoi(rq) != 0 ? "unary_gated_vec" : nullptr;
     }
 };
 
