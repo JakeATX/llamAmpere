@@ -4966,15 +4966,31 @@ ggml_tensor * llm_graph_context::build_moe_reduce(ggml_tensor * experts, ggml_te
     const int64_t n_embd   = experts->ne[0];
     const int64_t n_tokens = experts->ne[2];
 
+    // fork A3B083 SWP-DRAFTEXP: never sum more expert slices than the tensor holds. A caller may route fewer experts than the
+    // layer's setting (LLAMA_MTP_DRAFT_NEXP on the MTP block); before this the multi-token loop sliced past experts->ne[1].
+    // Every other caller has experts->ne[1] >= the per-layer count, so their graphs are unchanged.
+    const uint32_t n_expert_used_il = std::min<uint32_t>(hparams.n_expert_used(il), (uint32_t) experts->ne[1]);
+    static const bool small_reduce = [] {
+        const char * value = getenv("LLAMA_MOE_SMALL_REDUCE");
+        return !value || atoi(value) != 0;
+    }();
+    // fork: only reorder the weighted, small SUM_ROWS form that the parallel reduction can consume.
+    static const bool reduce_par = [] {
+        const char * value = getenv("GGML_CUDA_MOE_REDUCE_PAR");
+        return value && atoi(value) != 0;
+    }();
+    const bool adjacent = reduce_par && weights && n_tokens >= 1 && n_tokens <= 8 && n_embd % 4 == 0 &&
+            experts->ne[1] >= 2 && experts->ne[1] <= 16 && n_expert_used_il > 1 &&
+            (n_tokens == 1 || (small_reduce && n_expert_used_il == n_expert_used)) &&
+            experts->type == GGML_TYPE_F32 && weights->type == GGML_TYPE_F32;
+
     if (weights) {
         // LLAMA_MOE_WEIGHT_INPLACE=1 (explicit opt-in only): prompt batches scale the expert outputs in place, so the
         // weighted copy (n_embd x n_expert_used x n_tokens f32, 400 MiB at 4,096 tokens) does not sit next to the
         // unweighted one in the layer graph. Keep off unless explicitly requested even under LLAMA_LEAN_PROMPT=1
         // (forced in-place views corrupt Qwen4 prompt outputs).
         const bool w_inplace = [] { const char * e = getenv("LLAMA_MOE_WEIGHT_INPLACE"); return e && atoi(e) != 0; }();
-        // fork (MOE_REDUCE_PAR, default off): the weights' own nodes go first, so [ADD,] MUL, PERMUTE .. RESHAPE stay adjacent
-        static const bool reduce_par_w = [] { const char * e = getenv("GGML_CUDA_MOE_REDUCE_PAR"); return e && atoi(e) != 0; }();
-        if (reduce_par_w && n_tokens <= 8) {
+        if (adjacent) {
             ggml_build_forward_expand(gf, weights);
         }
         experts = w_inplace && n_tokens > 8 ? ggml_mul_inplace(ctx0, experts, weights) : ggml_mul(ctx0, experts, weights);
@@ -4997,14 +5013,6 @@ ggml_tensor * llm_graph_context::build_moe_reduce(ggml_tensor * experts, ggml_te
     // classic view/add tree — keep that path for multi-token.
     // Use the per-layer n_expert_used (not the ubatch one) so the graph stays
     // bounded during warmup. ref: https://github.com/ggml-org/llama.cpp/pull/14753
-    // fork A3B083 SWP-DRAFTEXP: never sum more expert slices than the tensor holds. A caller may route fewer experts than the
-    // layer's setting (LLAMA_MTP_DRAFT_NEXP on the MTP block); before this the multi-token loop sliced past experts->ne[1].
-    // Every other caller has experts->ne[1] >= the per-layer count, so their graphs are unchanged.
-    const uint32_t n_expert_used_il = std::min<uint32_t>(hparams.n_expert_used(il), (uint32_t) experts->ne[1]);
-    static const bool small_reduce = [] {
-        const char * value = getenv("LLAMA_MOE_SMALL_REDUCE");
-        return !value || atoi(value) != 0;
-    }();
     // Small verify batches avoid one add launch per expert. Keep warmup's wider routing unchanged.
     // W-WSTABLE-GRAPH: GGML_CUDA_WSTABLE bit 128 keeps the SUM_ROWS form at 9..64 tokens, so a copy-first verify sums
     // the 8 expert outputs in the order a <= 8-token verify does (not the sequential ADD chain)
@@ -5017,14 +5025,7 @@ ggml_tensor * llm_graph_context::build_moe_reduce(ggml_tensor * experts, ggml_te
         ggml_tensor * experts_pe = ggml_cont(ctx0, ggml_permute(ctx0, experts, 1, 0, 2, 3));
         ggml_tensor * summed     = ggml_sum_rows(ctx0, experts_pe); // [1, n_embd, 1]
         moe_out = ggml_reshape_2d(ctx0, summed, n_embd, n_tokens);
-        // fork (MOE_REDUCE_PAR, GGML_CUDA_MOE_REDUCE_PAR=1, default off): put the sum nodes right after the weighting MUL
-        // (otherwise the shared-expert nodes land in between) so the CUDA backend can take MUL..RESHAPE as one launch.
-        // Only the node order changes; off = the graph is unchanged.
-        static const bool reduce_par = [] {
-            const char * value = getenv("GGML_CUDA_MOE_REDUCE_PAR");
-            return value && atoi(value) != 0;
-        }();
-        if (reduce_par) {
+        if (adjacent) {
             ggml_build_forward_expand(gf, moe_out);
         }
     } else {
