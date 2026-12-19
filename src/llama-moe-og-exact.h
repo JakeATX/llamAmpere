@@ -156,6 +156,10 @@ ggml_tensor * llama_moe_og_exact_build_verify(
         ggml_tensor  * up_bank   = nullptr,
         ggml_tensor  * gate_bank = nullptr);
 
+// Shape, stride, alignment, row bounds, ring pointer, ID divisibility, mode, and bank validator
+// mirroring the CUDA backend supports_op / pre-launch contract (Should-Fix #2).
+bool llama_moe_og_exact_validate_op(const ggml_tensor * op);
+
 // Per-projection bank geometry for complete non-overlapping copy span validation (Blocker #3).
 static constexpr int32_t LLAMA_MOE_OG_EXACT_MAX_BANKS = 3;
 

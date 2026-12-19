@@ -1025,6 +1025,63 @@ int main() {
         printf("ok 11: Blocker #8 bidirectional ONEGRAPH wire layout (6960/288/445504/64) & v2 handshake verified\n");
     }
 
+    // 12. Should-Fix #2: shape, stride, alignment, row bounds, ring pointer, ID divisibility, mode & output validation
+    {
+        ggml_init_params gp = { 64 * ggml_tensor_overhead(), nullptr, true };
+        ggml_context * ctx = ggml_init(gp);
+        CHECK(ctx);
+        alignas(8) uint8_t aligned_ctrl_buf[GGML_MOE_OG_CTRL_BYTES_EXACT + 16] = {};
+
+        ggml_tensor * ids_ok     = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, 10);
+        ggml_tensor * ids_baddiv = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, 11);
+        ggml_tensor * vids_ok    = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, 20);
+        ggml_tensor * map_ok     = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, 128, 4);
+        ggml_tensor * map_3d     = ggml_new_tensor_3d(ctx, GGML_TYPE_I32, 128, 4, 2);
+        ggml_tensor * map_stride = ggml_view_2d(ctx, map_ok, 64, 4, map_ok->nb[1], 0); // non-contiguous strided rows!
+        ggml_tensor * ctrl_64    = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, GGML_MOE_OG_CTRL_BYTES / 4);
+        ggml_tensor * ctrl_128   = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, GGML_MOE_OG_CTRL_BYTES_EXACT / 4);
+        ggml_tensor * ctrl_misal = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, GGML_MOE_OG_CTRL_BYTES_EXACT / 4);
+        ctrl_128->data   = aligned_ctrl_buf;
+        ctrl_misal->data = aligned_ctrl_buf + 4; // 4-byte aligned, NOT 8-byte aligned!
+        ggml_tensor * dn_bank    = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, 32, 1, 64);
+        ggml_tensor * up_bank    = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, 32, 1, 64);
+        ggml_tensor * small_bank = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, 32, 1, 16); // < n_slots=64
+        void * fake_ring         = (void *) (uintptr_t) 0x12345678ULL;
+
+        // Valid BEGIN and VERIFY nodes pass validate_op
+        ggml_tensor * beg_ok = llama_moe_og_exact_build_begin(ctx, ids_ok, map_ok, ctrl_128, fake_ring, 3, 7, 64, 10, 5000, dn_bank, up_bank, nullptr, true);
+        CHECK(beg_ok && llama_moe_og_exact_validate_op(beg_ok));
+        ggml_tensor * ver_ok = llama_moe_og_exact_build_verify(ctx, vids_ok, map_ok, ctrl_128, fake_ring, 0, 0, 64, 10, 5000, 1, dn_bank, up_bank);
+        CHECK(ver_ok && llama_moe_og_exact_validate_op(ver_ok));
+
+        // Negative cases rejected by builders:
+        CHECK(llama_moe_og_exact_build_begin(ctx, ids_ok, map_stride, ctrl_128, fake_ring, 0, 0, 64, 10, 5000, dn_bank, up_bank) == nullptr); // non-packed map stride
+        CHECK(llama_moe_og_exact_build_begin(ctx, ids_ok, map_3d,     ctrl_128, fake_ring, 0, 0, 64, 10, 5000, dn_bank, up_bank) == nullptr); // 3D map
+        CHECK(llama_moe_og_exact_build_begin(ctx, ids_ok, map_ok,     ctrl_128, fake_ring, -1, 0, 64, 10, 5000, dn_bank, up_bank) == nullptr); // row < 0
+        CHECK(llama_moe_og_exact_build_begin(ctx, ids_ok, map_ok,     ctrl_128, fake_ring, 4,  0, 64, 10, 5000, dn_bank, up_bank) == nullptr); // row >= ne[1]
+        CHECK(llama_moe_og_exact_build_begin(ctx, ids_ok, map_ok,     ctrl_128, fake_ring, 0, -1, 64, 10, 5000, dn_bank, up_bank) == nullptr); // layer < 0
+        CHECK(llama_moe_og_exact_build_begin(ctx, ids_ok, map_ok,     ctrl_64,  fake_ring, 0,  0, 64, 10, 5000, dn_bank, up_bank) == nullptr); // 64B ctrl < 128B
+        CHECK(llama_moe_og_exact_build_begin(ctx, ids_ok, map_ok,     ctrl_misal, fake_ring, 0, 0, 64, 10, 5000, dn_bank, up_bank) == nullptr); // misaligned ctrl
+        CHECK(llama_moe_og_exact_build_begin(ctx, ids_ok, map_ok,     ctrl_128, nullptr,   0,  0, 64, 10, 5000, dn_bank, up_bank) == nullptr); // null ring
+        CHECK(llama_moe_og_exact_build_begin(ctx, ids_baddiv, map_ok, ctrl_128, fake_ring, 0,  0, 64, 10, 5000, dn_bank, up_bank) == nullptr); // n_ids % n_used != 0
+        CHECK(llama_moe_og_exact_build_begin(ctx, ids_ok, map_ok,     ctrl_128, fake_ring, 0,  0, 64, 10, 5000, nullptr, nullptr) == nullptr); // no banks
+        CHECK(llama_moe_og_exact_build_begin(ctx, ids_ok, map_ok,     ctrl_128, fake_ring, 0,  0, 64, 10, 5000, small_bank, up_bank) == nullptr); // bank < n_slots
+        CHECK(llama_moe_og_exact_build_verify(ctx, ids_ok,  map_ok, ctrl_128, fake_ring, 0, 0, 64, 10, 5000, 1, dn_bank, up_bank) == nullptr); // 1-row verify
+        CHECK(llama_moe_og_exact_build_verify(ctx, vids_ok, map_ok, ctrl_128, fake_ring, 0, 0, 64, 10, 5000, 0, dn_bank, up_bank) == nullptr); // n_guaranteed == 0
+        CHECK(llama_moe_og_exact_build_verify(ctx, vids_ok, map_ok, ctrl_128, fake_ring, 0, 0, 64, 10, 5000, 2, dn_bank, up_bank) == nullptr); // n_guaranteed == n_rows
+
+        // Negative cases rejected by validate_op (mutated nodes): unknown op_mode, non-contiguous output
+        ((int32_t *) beg_ok->op_params)[5] = 99;
+        CHECK(!llama_moe_og_exact_validate_op(beg_ok));
+        ((int32_t *) beg_ok->op_params)[5] = GGML_MOE_OG_MODE_EXACT_BEGIN;
+        CHECK(llama_moe_og_exact_validate_op(beg_ok));
+        beg_ok->nb[0] = 8; // break contiguous output invariant
+        CHECK(!llama_moe_og_exact_validate_op(beg_ok));
+
+        ggml_free(ctx);
+        printf("ok 12: Should-Fix #2 shape, stride, alignment, row, ring, divisibility, mode & output validation verified\n");
+    }
+
     printf("PASS test-moe-og-exact-policy\n");
     return 0;
 }

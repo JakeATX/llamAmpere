@@ -5,6 +5,7 @@
 #include "llama-impl.h"
 
 #include <algorithm>
+#include <cstdint>
 #include <cstdlib>
 #include <cstring>
 
@@ -68,6 +69,45 @@ int32_t llama_moe_og_exact_blocks() {
     return v < 1 ? 1 : (v > 64 ? 64 : v);
 }
 
+static bool exact_map_valid(const ggml_tensor * map, int32_t row) {
+    if (!map || map->type != GGML_TYPE_I32 || !ggml_is_contiguous(map)) {
+        return false;
+    }
+    if (map->ne[0] <= 0 || map->ne[1] <= 0 || map->ne[2] != 1 || map->ne[3] != 1) {
+        return false;
+    }
+    if (map->ne[0] > INT32_MAX || map->ne[1] > INT32_MAX || map->ne[0] * map->ne[1] > INT32_MAX) {
+        return false;
+    }
+    if (map->nb[0] != sizeof(int32_t) || map->nb[1] != (size_t) map->ne[0] * sizeof(int32_t)) {
+        return false;
+    }
+    return row >= 0 && row < map->ne[1];
+}
+
+static bool exact_ctrl_valid(const ggml_tensor * ctrl, size_t min_bytes) {
+    if (!ctrl || !ggml_is_contiguous(ctrl) || ggml_nbytes(ctrl) < min_bytes) {
+        return false;
+    }
+    if (ctrl->data != nullptr && (((uintptr_t) ctrl->data & 7u) != 0u)) {
+        return false;
+    }
+    return true;
+}
+
+static bool exact_bank_shape_ok(const ggml_tensor * b, int32_t min_slots) {
+    if (!b || min_slots <= 0 || ggml_nbytes(b) == 0 || b->ne[3] != 1) {
+        return false;
+    }
+    if (b->ne[2] >= min_slots && b->nb[2] > 0 && (size_t) b->ne[2] * b->nb[2] <= ggml_nbytes(b)) {
+        return true;
+    }
+    if (b->ne[2] == 1 && b->ne[1] >= min_slots && b->nb[1] > 0 && (size_t) b->ne[1] * b->nb[1] <= ggml_nbytes(b)) {
+        return true;
+    }
+    return false;
+}
+
 static ggml_tensor * build_exact_node(
         ggml_context * ctx,
         ggml_tensor  * src0,
@@ -81,12 +121,21 @@ static ggml_tensor * build_exact_node(
         int32_t        timeout_ms,
         int32_t        op_mode,
         ggml_tensor  * src3 = nullptr) {
-    if (!ctx || !src0 || !map || !ctrl || !ring_dev || !ggml_is_contiguous(src0) ||
-            src0->type != GGML_TYPE_I32 || n_slots <= 0 || n_used <= 0) {
+    if (!ctx || !src0 || !ring_dev || !ggml_is_contiguous(src0) || src0->type != GGML_TYPE_I32 ||
+            layer < 0 || n_slots <= 0 || n_used <= 0) {
+        return nullptr;
+    }
+    if (!exact_map_valid(map, row) || !exact_ctrl_valid(ctrl, GGML_MOE_OG_CTRL_BYTES_EXACT)) {
+        return nullptr;
+    }
+    if (op_mode < GGML_MOE_OG_MODE_EXACT_BEGIN || op_mode > GGML_MOE_OG_MODE_EXACT_VERIFY) {
         return nullptr;
     }
     const int64_t n_ids = ggml_nelements(src0);
-    if (n_ids < 1 || n_ids > GGML_MOE_OG_MAX_IDS) {
+    if (n_ids < 1 || n_ids > GGML_MOE_OG_MAX_IDS || (n_ids % n_used) != 0) {
+        return nullptr;
+    }
+    if (op_mode == GGML_MOE_OG_MODE_EXACT_VERIFY && (n_ids / n_used) < 2) {
         return nullptr;
     }
     ggml_tensor * node = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, n_ids);
@@ -117,7 +166,16 @@ ggml_tensor * llama_moe_og_exact_build_begin(
         ggml_tensor  * up_bank,
         ggml_tensor  * gate_bank,
         bool           proj_pipe) {
-    if (proj_pipe && (down_bank == nullptr || (up_bank == nullptr && gate_bank == nullptr))) {
+    const bool dn_ok = exact_bank_shape_ok(down_bank, n_slots);
+    const bool up_ok = exact_bank_shape_ok(up_bank, n_slots);
+    const bool gt_ok = exact_bank_shape_ok(gate_bank, n_slots);
+    if ((down_bank && !dn_ok) || (up_bank && !up_ok) || (gate_bank && !gt_ok)) {
+        return nullptr;
+    }
+    if (!dn_ok && !up_ok && !gt_ok) {
+        return nullptr;
+    }
+    if (proj_pipe && (!dn_ok || (!up_ok && !gt_ok))) {
         return nullptr;
     }
     ggml_tensor * node = build_exact_node(ctx, ids, map, ctrl, ring_dev, row, layer, n_slots, n_used, timeout_ms,
@@ -193,15 +251,107 @@ ggml_tensor * llama_moe_og_exact_build_verify(
         ggml_tensor  * down_bank,
         ggml_tensor  * up_bank,
         ggml_tensor  * gate_bank) {
+    const bool dn_ok = exact_bank_shape_ok(down_bank, n_slots);
+    const bool up_ok = exact_bank_shape_ok(up_bank, n_slots);
+    const bool gt_ok = exact_bank_shape_ok(gate_bank, n_slots);
+    if ((down_bank && !dn_ok) || (up_bank && !up_ok) || (gate_bank && !gt_ok)) {
+        return nullptr;
+    }
+    if (!dn_ok && !up_ok && !gt_ok) {
+        return nullptr;
+    }
+    if (!ids || n_used <= 0) {
+        return nullptr;
+    }
+    const int64_t n_ids = ggml_nelements(ids);
+    if (n_ids < 2 || (n_ids % n_used) != 0) {
+        return nullptr;
+    }
+    const int64_t n_rows = n_ids / n_used;
+    if (n_guaranteed < 1 || n_guaranteed >= n_rows) {
+        return nullptr;
+    }
     ggml_tensor * node = build_exact_node(ctx, ids, map, ctrl, ring_dev, row, layer, n_slots, n_used, timeout_ms,
             GGML_MOE_OG_MODE_EXACT_VERIFY, down_bank);
     if (node != nullptr) {
         node->src[4] = up_bank;
         node->src[5] = gate_bank;
-        const int32_t guar = n_guaranteed > 0 ? n_guaranteed : 1;
-        memcpy((int32_t *) node->op_params + 8, &guar, sizeof(guar));
+        memcpy((int32_t *) node->op_params + 8, &n_guaranteed, sizeof(n_guaranteed));
     }
     return node;
+}
+
+bool llama_moe_og_exact_validate_op(const ggml_tensor * op) {
+    if (!op || op->op != GGML_OP_MOE_OG_SLOTS || op->type != GGML_TYPE_I32 || !ggml_is_contiguous(op)) {
+        return false;
+    }
+    const ggml_tensor * ids  = op->src[0];
+    const ggml_tensor * map  = op->src[1];
+    const ggml_tensor * ctrl = op->src[2];
+    if (!ids || !ggml_is_contiguous(ids)) {
+        return false;
+    }
+    const int32_t * p = (const int32_t *) op->op_params;
+    const int32_t row     = p[0];
+    const int32_t layer   = p[1];
+    const int32_t n_slots = p[2];
+    const int32_t n_used  = p[3];
+    const int32_t op_mode = p[5];
+    int64_t ring_i = 0;
+    memcpy(&ring_i, p + 6, sizeof(ring_i));
+    if (ring_i == 0 || layer < 0 || n_slots <= 0 || n_used <= 0 || !exact_map_valid(map, row)) {
+        return false;
+    }
+    if (op_mode == GGML_MOE_OG_MODE_SLOTS) {
+        if (!exact_ctrl_valid(ctrl, GGML_MOE_OG_CTRL_BYTES) || ids->type != GGML_TYPE_I32) {
+            return false;
+        }
+        const int64_t n_ids = ggml_nelements(ids);
+        return n_ids >= 1 && n_ids <= GGML_MOE_OG_MAX_IDS && (n_ids % n_used) == 0 && ggml_nelements(op) == n_ids;
+    }
+    if (op_mode == GGML_MOE_OG_MODE_PF_SUBMIT) {
+        if (!exact_ctrl_valid(ctrl, GGML_MOE_OG_CTRL_BYTES)) {
+            return false;
+        }
+        if (ids->type == GGML_TYPE_F32) {
+            return ids->ne[0] == map->ne[0] && ids->ne[0] <= 512 && ids->ne[1] >= 1 && ids->ne[1] <= 8 &&
+                   ids->ne[2] == 1 && ids->ne[3] == 1;
+        }
+        return ids->type == GGML_TYPE_I32 && ggml_nelements(ids) >= 1 && ggml_nelements(ids) <= GGML_MOE_OG_MAX_IDS;
+    }
+    if (op_mode >= GGML_MOE_OG_MODE_EXACT_BEGIN && op_mode <= GGML_MOE_OG_MODE_EXACT_VERIFY) {
+        if (!exact_ctrl_valid(ctrl, GGML_MOE_OG_CTRL_BYTES_EXACT) || ids->type != GGML_TYPE_I32) {
+            return false;
+        }
+        const int64_t n_ids = ggml_nelements(ids);
+        if (n_ids < 1 || n_ids > GGML_MOE_OG_MAX_IDS || (n_ids % n_used) != 0 || ggml_nelements(op) != n_ids) {
+            return false;
+        }
+        if (op_mode == GGML_MOE_OG_MODE_EXACT_BEGIN || op_mode == GGML_MOE_OG_MODE_EXACT_VERIFY) {
+            const bool dn_ok = exact_bank_shape_ok(op->src[3], n_slots);
+            const bool up_ok = exact_bank_shape_ok(op->src[4], n_slots);
+            const bool gt_ok = exact_bank_shape_ok(op->src[5], n_slots);
+            if ((op->src[3] && !dn_ok) || (op->src[4] && !up_ok) || (op->src[5] && !gt_ok)) {
+                return false;
+            }
+            if (!dn_ok && !up_ok && !gt_ok) {
+                return false;
+            }
+            if (op_mode == GGML_MOE_OG_MODE_EXACT_BEGIN) {
+                const bool proj_pipe = (p[8] & GGML_MOE_OG_EXACT_FLAG_PROJ_PIPE) != 0;
+                if (proj_pipe && (!dn_ok || (!up_ok && !gt_ok))) {
+                    return false;
+                }
+            } else {
+                const int64_t n_rows = n_ids / n_used;
+                if (n_rows < 2 || p[8] < 1 || p[8] >= n_rows) {
+                    return false;
+                }
+            }
+        }
+        return true;
+    }
+    return false;
 }
 
 bool llama_moe_og_validate_copy_coverage(
