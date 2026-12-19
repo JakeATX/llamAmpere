@@ -1789,9 +1789,7 @@ struct llama_moe_cache::impl {
         const int64_t plan_tok = dev.og_ids.size() == (size_t) rec.n_ids ? (rec.n_ids / rec.n_used) : 1;
         const int32_t plan_used = dev.og_ids.size() == (size_t) rec.n_ids ? rec.n_used : (int32_t) dev.og_ids.size();
         // Fallback routes come from graph outputs. Undo ordinary execution residency before crediting accepted rows.
-        const bool replay_capture = submitted_verify_active.load(std::memory_order_relaxed) &&
-                submitted_verify_gen == 0 && dev.og_ids.size() == (size_t) rec.n_ids &&
-                rec.n_ids > 0 && rec.n_ids <= GGML_MOE_OG_MAX_IDS && (rec.n_ids % rec.n_used) == 0;
+        const bool replay_capture = submitted_verify_active.load(std::memory_order_relaxed) && submitted_verify_gen == 0;
         if (replay_capture && !g.verify_pre_snap.valid) {
             g.lru.save_policy_snapshot(g.verify_pre_snap);
         }

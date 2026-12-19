@@ -1996,6 +1996,7 @@ int main() {
         }
 
         set_env_var("LLAMA_MOE_CACHE_SLOTS", "64");
+        set_env_var("LLAMA_NANO_SPEC_CACHE", "1");
         for (int width : { 5, 6, 7, 8 }) {
             const std::vector<llama_token> batch(toks.begin(), toks.begin() + width);
             for (int stages : { 0, 30, 50 }) {
@@ -2022,6 +2023,7 @@ int main() {
                     llama_moe_og_stats st;
                     if (!eligible) {
                         CHECK(ctx->get_moe_cache()->og_stats(1, st) && !st.clock && !st.filled);
+                        CHECK(st.visits == 1);
                     }
                     CHECK(llama_moe_verify_commit_v2(ctx, 0, token, accepted));
                     CHECK(!llama_moe_verify_commit_v2(ctx, 0, token, accepted));
@@ -2036,6 +2038,7 @@ int main() {
             }
         }
 
+        set_env_var("LLAMA_NANO_SPEC_CACHE", nullptr);
         set_env_var("LLAMA_MOE_CACHE_SLOTS", "40");
         set_env_var("LLAMA_NANO_EXACT_PF_VSTAGE", "30");
         for (int accept_b : { 0, 2 }) {
