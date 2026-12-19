@@ -13145,6 +13145,14 @@ static bool ggml_cuda_can_fuse(const struct ggml_cgraph *                cgraph,
         if (ggml_check_edges(cgraph, node_idx, {{1, 0, 0}, {2, 0, 1}, {3, 0, 2}, {4, 0, 3}}) &&
             ggml_cuda_should_fuse_rms_norm_mul_rope(rms_norm, mul, rope, set_rows) &&
             ggml_cuda_should_fuse_rope_set_rows(rope, view, set_rows)) {
+            // Subgraph matching allows extra internal edges, e.g. MUL(norm, norm) would read the elided norm as its weight.
+            if (ggml_get_op_params_i32(rope, 2) & GGML_ROPE_TYPE_MROPE) {
+                for (int j = node_idx; j < node_idx + 4; ++j) {
+                    if (ggml_node_get_use_count(cgraph, j) != 1) {
+                        return false;
+                    }
+                }
+            }
             int out_nodes[] = { node_idx + 4 };
             return ggml_cuda_check_fusion_memory_ranges(cgraph, node_idx, (int)ops.size(), out_nodes, 1);
         }
