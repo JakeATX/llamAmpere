@@ -310,17 +310,42 @@ static void test(void) {
         };
         {
             const std::string saved = common_get_env("LLAMA_SPEC_DRAFT_P_MIN");
+            const std::string legacy = common_get_env("LLAMA_ARG_SPEC_DRAFT_P_MIN");
+            common_set_env("LLAMA_ARG_SPEC_DRAFT_P_MIN", "");
             common_set_env("LLAMA_SPEC_DRAFT_P_MIN", "0.25");
-            common_params env, cli;
+            common_params env;
             assert(parse_card({}, env));
-            assert(env.speculative.draft.p_min == 0.25f);
-            assert(env.speculative.user_set & COMMON_PARAMS_SPECULATIVE_USER_DRAFT_P_MIN);
-            assert(parse_card({"--spec-draft-p-min", "0"}, cli));
-            assert(cli.speculative.draft.p_min == 0.0f);
-            for (const char * bad : {"-0.1", "1.01", "nan", "0.5x"}) {
-                common_params invalid;
-                assert(!parse_card({"--spec-draft-p-min", bad}, invalid));
+            assert(env.speculative.draft.p_min == 0.0f);
+            assert(!(env.speculative.user_set & COMMON_PARAMS_SPECULATIVE_USER_DRAFT_P_MIN));
+            auto draft = env.speculative.draft;
+            assert(!common_speculative_mtp_head_confidence(draft, nullptr));
+            assert(!common_speculative_mtp_head_confidence(draft, "other"));
+            assert(draft.p_min == 0.0f);
+            assert(common_speculative_mtp_head_confidence(draft, "nemochonk") && draft.p_min == 0.25f);
+
+            common_set_env("LLAMA_ARG_SPEC_DRAFT_P_MIN", "0.75");
+            common_params both;
+            assert(parse_card({}, both));
+            assert(both.speculative.user_set & COMMON_PARAMS_SPECULATIVE_USER_DRAFT_P_MIN);
+            draft = both.speculative.draft;
+            assert(!common_speculative_mtp_head_confidence(draft, "other") && draft.p_min == 0.75f);
+            assert(common_speculative_mtp_head_confidence(draft, "nemochonk") && draft.p_min == 0.25f);
+            for (const char * flag : {"--spec-draft-p-min", "--draft-p-min"}) {
+                common_params cli;
+                assert(parse_card({flag, "0"}, cli));
+                assert(!common_speculative_mtp_head_confidence(cli.speculative.draft, "nemochonk"));
+                assert(cli.speculative.draft.p_min == 0.0f);
             }
+            for (const char * bad : {"-0.1", "1.01", "nan", "0.5x"}) {
+                common_set_env("LLAMA_SPEC_DRAFT_P_MIN", bad);
+                draft = both.speculative.draft;
+                assert(common_speculative_mtp_head_confidence(draft, "nemochonk") && draft.p_min == 0.75f);
+            }
+            common_set_env("LLAMA_SPEC_DRAFT_P_MIN", "");
+            common_params cli;
+            assert(parse_card({"--spec-draft-p-min", "0.5x"}, cli));
+            assert(cli.speculative.draft.p_min == 0.5f);
+            common_set_env("LLAMA_ARG_SPEC_DRAFT_P_MIN", legacy);
             common_set_env("LLAMA_SPEC_DRAFT_P_MIN", saved);
         }
         // --preset auto: size class and family -> preset name (pure part), and the errors of the resolver

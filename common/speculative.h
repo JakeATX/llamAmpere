@@ -5,6 +5,9 @@
 
 struct common_speculative;
 
+// Resolve the cutoff on the MTP implementation's private copy of the draft parameters.
+bool common_speculative_mtp_head_confidence(common_params_speculative_draft & draft, const char * arch);
+
 // comma separated list the provided types
 std::string common_speculative_type_name_str(const std::vector<enum common_speculative_type> & types);
 

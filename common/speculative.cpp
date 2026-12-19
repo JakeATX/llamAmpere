@@ -3322,7 +3322,24 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
     }
 };
 
-// DFlash: block-diffusion drafting with a draft-side KV cache injection
+bool common_speculative_mtp_head_confidence(common_params_speculative_draft & draft, const char * arch) {
+    if (!arch || std::strcmp(arch, "nemochonk") != 0) {
+        return false;
+    }
+    const char * value = std::getenv("LLAMA_SPEC_DRAFT_P_MIN");
+    if (!draft.p_min_cli && value && *value) {
+        char * end = nullptr;
+        errno = 0;
+        const float p = std::strtof(value, &end);
+        if (errno != ERANGE && end != value && !*end && p >= 0.0f && p <= 1.0f) {
+            draft.p_min = p;
+        } else {
+            LOG_WRN("%s: ignoring invalid LLAMA_SPEC_DRAFT_P_MIN (expected a probability in [0, 1])\n", __func__);
+        }
+    }
+    return draft.p_min > 0.0f;
+}
+
 struct common_speculative_impl_draft_mtp : public common_speculative_impl {
     common_params_speculative_draft params; // reuses the draft-model params slot (ctx_tgt/ctx_dft)
 
@@ -3805,6 +3822,11 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
         wc_cut.assign(n_seq, 0);
         n_last.assign(n_seq, 0);
 
+        char arch_name[32] = {};
+        const bool has_arch_name =
+                llama_model_meta_val_str(llama_get_model(ctx_dft), "general.architecture", arch_name, sizeof(arch_name)) >= 0;
+        head_confidence = common_speculative_mtp_head_confidence(this->params, has_arch_name ? arch_name : nullptr);
+
         SPC_TRC("%s", "adding speculative implementation 'draft-mtp'\n");
         SPC_TRC("- n_max=%d, n_min=%d, p_min=%.2f, n_embd=%d, backend_sampling=%d\n", this->params.n_max, this->params.n_min, this->params.p_min, n_embd, (int) this->params.backend_sampling);
         SPC_TRC("- gpu_layers=%d, cache_k=%s, cache_v=%s, ctx_tgt=%s, ctx_dft=%s, devices=[%s]\n",
@@ -3856,12 +3878,8 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
         const bool q4p_round = common_speculative_q4p_round_enabled();
         const bool qwen_chain_on = (qwen_chain && std::strcmp(qwen_chain, "1") == 0) ||
                 (q4p_round && !(qwen_chain && std::strcmp(qwen_chain, "0") == 0));
-        char arch_name[32] = {};
-        const bool has_arch_name =
-                llama_model_meta_val_str(llama_get_model(ctx_dft), "general.architecture", arch_name, sizeof(arch_name)) >= 0;
         const bool is_qwen4exp = has_arch_name && std::strcmp(arch_name, "qwen4exp") == 0;
         const bool is_qwen35   = has_arch_name && std::strcmp(arch_name, "qwen35") == 0;
-        head_confidence = this->params.p_min > 0.0f && has_arch_name && std::strcmp(arch_name, "nemochonk") == 0;
         llama_mtp_set_confidence(ctx_dft, head_confidence);
         chain_qwen4exp = qwen_chain_on && is_qwen4exp;
         const bool chain_enabled = common_speculative_mtp_chain_enabled(this->params) || chain_qwen4exp;
