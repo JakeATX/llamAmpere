@@ -295,6 +295,14 @@ static inline int ggml_nano_q8mv_format_eff_key(
         (int) st->nk_on, st->nk_min_rows, st->nk_max_rows, st->nk_mint);
 }
 
+// Compiled-architecture guard matching common.cuh's ampere_mma_available(cc):
+// requires an NVIDIA device (cc < GGML_CUDA_CC_OFFSET_MTHREADS = 0x100000), runtime cc >= 800,
+// highest compiled arch for cc >= 800 (so pre-Ampere PTX on an sm_86 GPU never reaches NO_DEVICE_CODE),
+// and warp_size == 32.
+static inline bool ggml_nano_q8mv_arch_ok(int cc, int highest_compiled_cc, int warp_size) {
+    return cc >= 800 && cc < 0x100000 && highest_compiled_cc >= 800 && warp_size == 32;
+}
+
 #ifdef __cplusplus
 }
 #endif

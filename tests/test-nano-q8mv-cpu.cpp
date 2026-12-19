@@ -413,11 +413,34 @@ static void test_shared_head_positive_permission() {
     NANO_CHECK(!ggml_nano_q8mv_op_allowed(w_head, wrapped));
 }
 
+// SHOULD-FIX 1: compiled-architecture guard rejects sm_86 hardware running pre-Ampere PTX.
+static void test_compiled_arch_guard() {
+    // sm_86 GPU with pre-Ampere PTX (Turing 750 or no compatible arch -1) must be rejected.
+    NANO_CHECK(!ggml_nano_q8mv_arch_ok(860, 750, 32));
+    NANO_CHECK(!ggml_nano_q8mv_arch_ok(860, 700, 32));
+    NANO_CHECK(!ggml_nano_q8mv_arch_ok(860,  -1, 32));
+    // Pre-Ampere GPU even with Ampere PTX must be rejected.
+    NANO_CHECK(!ggml_nano_q8mv_arch_ok(750, 750, 32));
+    NANO_CHECK(!ggml_nano_q8mv_arch_ok(750, 860, 32));
+    // Valid Ampere/Ada/Hopper/Blackwell with Ampere+ compiled code pass.
+    NANO_CHECK( ggml_nano_q8mv_arch_ok(800, 800, 32));
+    NANO_CHECK( ggml_nano_q8mv_arch_ok(860, 800, 32));
+    NANO_CHECK( ggml_nano_q8mv_arch_ok(860, 860, 32));
+    NANO_CHECK( ggml_nano_q8mv_arch_ok(890, 860, 32));
+    NANO_CHECK( ggml_nano_q8mv_arch_ok(900, 860, 32));
+    NANO_CHECK( ggml_nano_q8mv_arch_ok(1200, 860, 32));
+    // Non-32 warp size and non-NVIDIA CC offsets (MThreads 0x100000, AMD 0x1000000) rejected.
+    NANO_CHECK(!ggml_nano_q8mv_arch_ok(860, 860, 64));
+    NANO_CHECK(!ggml_nano_q8mv_arch_ok(0x100000 + 860, 860, 32));
+    NANO_CHECK(!ggml_nano_q8mv_arch_ok(0x1000000 + 0x90a, 860, 32));
+}
+
 int main() {
     test_normq_gallocr_alias_repro();
     test_q8p_envelope_invariants();
     test_env_and_prompt_cache_isolation();
     test_shared_head_positive_permission();
+    test_compiled_arch_guard();
 
     if (g_fail > 0) {
         std::fprintf(stderr, "test-nano-q8mv-cpu: %d passed, %d FAILED\n", g_pass, g_fail);

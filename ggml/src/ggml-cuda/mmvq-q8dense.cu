@@ -137,7 +137,11 @@ bool ggml_cuda_q8dense_device_ok_id(int device) {
         return false;
     }
     const auto & info = ggml_cuda_info().devices[device];
-    return GGML_CUDA_CC_IS_NVIDIA(info.cc) && info.cc >= GGML_CUDA_CC_AMPERE && info.warp_size == 32;
+    // Require both runtime cc >= Ampere AND Ampere+ compiled device code (ampere_mma_available)
+    // so an sm_86 GPU running a pre-Ampere PTX build never launches into NO_DEVICE_CODE.
+    return info.cc >= GGML_CUDA_CC_AMPERE &&
+           ampere_mma_available(info.cc) &&
+           ggml_nano_q8mv_arch_ok(info.cc, ggml_cuda_highest_compiled_arch(info.cc), info.warp_size);
 #endif
 }
 
