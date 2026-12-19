@@ -69,9 +69,8 @@
 //          8 warps/row for M<=384 -> 25 w/SM; 4 warps/row for M<=1024 -> 37.5 w/SM; 2 warps/row -> 37.5 w/SM;
 //          reduces deterministically in SMEM with zero global scratch and zero cross-CTA atomics).
 //        * Medium M (<= 3584, e.g. 3072, incl. tiled 3072x12288): NW=4, RW=1 (4 rows/CTA -> 768 CTAs, 37.5 w/SM).
-//        * Mid-large M (3585..7680: 4096,4608): NW=4, RW=2 (8 rows/CTA -> 512..576 CTAs = 1 wave, 25..28 w/SM).
-//        * Wide M (7681..15360: 9216, 12288):   NW=4, RW=4 (16 rows/CTA -> 576..768 CTAs = 1 wave, 0 tail).
-//        * Grouped QKV (15361..65536: 16896):   NW=4, RW=2 (8 rows/CTA -> 2112 CTAs, smooth multi-wave).
+//        * Large M (> 3584: 4096, 4608, 9216, 12288, 16896 QKV):  NW=4, RW=2 (8 rows/CTA, 0 spills; avoids RW=4's
+//          64-reg 4-byte spill and 1.17-wave 768-CTA tail on 12288 rows on 82 SMs).
 //        * Tall M (> 65536: 262144 output):     NW=4, RW=2 persistent, grid sized by cached
 //          cudaOccupancyMaxActiveBlocksPerMultiprocessor (real dynamic SMEM, queried outside graph capture).
 //        * Optional 2-kernel stream-ordered cross-CTA split-K (LLAMA_NANO_Q8MV_SPLITK=1, default OFF; disabled
@@ -387,12 +386,13 @@ static __device__ __forceinline__ float q8d_unpack_dot(
     return fmaf(__int2float_rn(dot), dw * xd, acc);
 }
 
-// Accumulate RW rows of a warp across `tile_nb` blocks (multiple of 8) staged in SMEM.
-// For RW == 4, issues 2 rows at a time to cap live weight load registers at 16 (0 spills).
+// Accumulate RW (1 or 2) rows of a warp across `tile_nb` blocks (multiple of 8) staged in SMEM.
+// Passing row1_off directly (instead of an int64_t row_off[RW] array) avoids redundant address regs
+// and keeps every kernel instantiation at 0 local-memory spills on sm_86.
 template <int RW>
 static __device__ __forceinline__ void q8d_warp_accum_tile(
         const char         * base_row,
-        const int64_t      * row_off,
+        const int64_t        row1_off,
         const int64_t        byte_start,
         const uint4        * s_xq,
         const float        * s_xd,
@@ -401,6 +401,7 @@ static __device__ __forceinline__ void q8d_warp_accum_tile(
         const int            lane,
         const uint64_t       l2_pol,
         float             (& acc)[RW]) {
+    static_assert(RW == 1 || RW == 2, "mmvq-q8dense: supported RW is 1 or 2 (0 spills)");
     const int n_full16 = tile_nb >> 4;
     int64_t boff = byte_start;
 
@@ -410,31 +411,18 @@ static __device__ __forceinline__ void q8d_warp_accum_tile(
         const uint4 xq     = s_xq[sm_blk * 2 + lane];
         const float xd     = s_xd[sm_blk + (lane >> 1)];
 
-        if constexpr (RW == 4) {
-#pragma unroll
-            for (int r0 = 0; r0 < 4; r0 += 2) {
-                const uint4 * rp0 = (const uint4 *) (base_row + row_off[r0 + 0] + boff);
-                const uint4 * rp1 = (const uint4 *) (base_row + row_off[r0 + 1] + boff);
-                const uint4 v0_0 = q8d_ld128_na_ef(rp0 + lane, l2_pol);
-                const uint4 v0_1 = q8d_ld128_na_ef(rp1 + lane, l2_pol);
-                const uint4 v1_0 = (lane >= 30) ? q8d_ld128_na_ef(rp0 + lane + 2, l2_pol) : make_uint4(0u, 0u, 0u, 0u);
-                const uint4 v1_1 = (lane >= 30) ? q8d_ld128_na_ef(rp1 + lane + 2, l2_pol) : make_uint4(0u, 0u, 0u, 0u);
-                acc[r0 + 0] = q8d_unpack_dot<false>(v0_0, v1_0, xq, xd, lc, lane, acc[r0 + 0]);
-                acc[r0 + 1] = q8d_unpack_dot<false>(v0_1, v1_1, xq, xd, lc, lane, acc[r0 + 1]);
-            }
+        const uint4 * rp0 = (const uint4 *) (base_row + boff);
+        const uint4 v0_0  = q8d_ld128_na_ef(rp0 + lane, l2_pol);
+        const uint4 v1_0  = (lane >= 30) ? q8d_ld128_na_ef(rp0 + lane + 2, l2_pol) : make_uint4(0u, 0u, 0u, 0u);
+        if constexpr (RW == 2) {
+            const uint4 * rp1 = (const uint4 *) (base_row + row1_off + boff);
+            const uint4 v0_1  = q8d_ld128_na_ef(rp1 + lane, l2_pol);
+            const uint4 v1_1  = (lane >= 30) ? q8d_ld128_na_ef(rp1 + lane + 2, l2_pol) : make_uint4(0u, 0u, 0u, 0u);
+            acc[0] = q8d_unpack_dot<false>(v0_0, v1_0, xq, xd, lc, lane, acc[0]);
+            acc[1] = q8d_unpack_dot<false>(v0_1, v1_1, xq, xd, lc, lane, acc[1]);
         } else {
-            uint4 v0[RW];
-            uint4 v1[RW];
-#pragma unroll
-            for (int r = 0; r < RW; ++r) {
-                const uint4 * rp = (const uint4 *) (base_row + row_off[r] + boff);
-                v0[r] = q8d_ld128_na_ef(rp + lane, l2_pol);
-                v1[r] = (lane >= 30) ? q8d_ld128_na_ef(rp + lane + 2, l2_pol) : make_uint4(0u, 0u, 0u, 0u);
-            }
-#pragma unroll
-            for (int r = 0; r < RW; ++r) {
-                acc[r] = q8d_unpack_dot<false>(v0[r], v1[r], xq, xd, lc, lane, acc[r]);
-            }
+            GGML_UNUSED(row1_off);
+            acc[0] = q8d_unpack_dot<false>(v0_0, v1_0, xq, xd, lc, lane, acc[0]);
         }
         boff += 544; // 16 * 34 bytes
     }
@@ -445,27 +433,15 @@ static __device__ __forceinline__ void q8d_warp_accum_tile(
         const float xd     = (lane < 16) ? s_xd[sm_blk + (lane >> 1)] : 0.0f;
         const uint4 z4     = make_uint4(0u, 0u, 0u, 0u);
 
-        if constexpr (RW == 4) {
-#pragma unroll
-            for (int r0 = 0; r0 < 4; r0 += 2) {
-                const uint4 * rp0 = (const uint4 *) (base_row + row_off[r0 + 0] + boff);
-                const uint4 * rp1 = (const uint4 *) (base_row + row_off[r0 + 1] + boff);
-                const uint4 v0_0 = (lane < 17) ? q8d_ld128_na_ef(rp0 + lane, l2_pol) : z4;
-                const uint4 v0_1 = (lane < 17) ? q8d_ld128_na_ef(rp1 + lane, l2_pol) : z4;
-                acc[r0 + 0] = q8d_unpack_dot<true>(v0_0, z4, xq, xd, lc, lane, acc[r0 + 0]);
-                acc[r0 + 1] = q8d_unpack_dot<true>(v0_1, z4, xq, xd, lc, lane, acc[r0 + 1]);
-            }
+        const uint4 * rp0 = (const uint4 *) (base_row + boff);
+        const uint4 v0_0  = (lane < 17) ? q8d_ld128_na_ef(rp0 + lane, l2_pol) : z4;
+        if constexpr (RW == 2) {
+            const uint4 * rp1 = (const uint4 *) (base_row + row1_off + boff);
+            const uint4 v0_1  = (lane < 17) ? q8d_ld128_na_ef(rp1 + lane, l2_pol) : z4;
+            acc[0] = q8d_unpack_dot<true>(v0_0, z4, xq, xd, lc, lane, acc[0]);
+            acc[1] = q8d_unpack_dot<true>(v0_1, z4, xq, xd, lc, lane, acc[1]);
         } else {
-            uint4 v0[RW];
-#pragma unroll
-            for (int r = 0; r < RW; ++r) {
-                const uint4 * rp = (const uint4 *) (base_row + row_off[r] + boff);
-                v0[r] = (lane < 17) ? q8d_ld128_na_ef(rp + lane, l2_pol) : z4;
-            }
-#pragma unroll
-            for (int r = 0; r < RW; ++r) {
-                acc[r] = q8d_unpack_dot<true>(v0[r], z4, xq, xd, lc, lane, acc[r]);
-            }
+            acc[0] = q8d_unpack_dot<true>(v0_0, z4, xq, xd, lc, lane, acc[0]);
         }
     }
 }
@@ -507,12 +483,8 @@ static __global__ void k_q8dense_single(const q8d_group_args a, const int nb, co
             if (row0 >= nrows) {
                 continue;
             }
-            const char * base_row = vx + (int64_t) row0 * srow;
-            int64_t row_off[RW];
-#pragma unroll
-            for (int r = 0; r < RW; ++r) {
-                row_off[r] = (row0 + r < nrows) ? (int64_t) r * srow : 0;
-            }
+            const char  * base_row = vx + (int64_t) row0 * srow;
+            const int64_t row1_off = (RW == 2 && row0 + 1 < nrows) ? srow : 0;
 
             float acc[RW];
 #pragma unroll
@@ -520,7 +492,7 @@ static __global__ void k_q8dense_single(const q8d_group_args a, const int nb, co
                 acc[r] = 0.0f;
             }
 
-            q8d_warp_accum_tile<RW>(base_row, row_off, 0, s_xq, s_xd, nb, lc, lane, l2_pol, acc);
+            q8d_warp_accum_tile<RW>(base_row, row1_off, 0, s_xq, s_xd, nb, lc, lane, l2_pol, acc);
 
             float out_val = 0.0f;
 #pragma unroll
@@ -544,15 +516,11 @@ static __global__ void k_q8dense_single(const q8d_group_args a, const int nb, co
             ++k;
         }
 
-        const int    nrows   = a.nrows[k];
-        const int    row0    = ((int) (b - b0) * NW + warp) * RW;
-        const bool   active  = row0 < nrows;
-        const char * base_row = a.vx[k] + (int64_t) (active ? row0 : 0) * srow;
-        int64_t row_off[RW];
-#pragma unroll
-        for (int r = 0; r < RW; ++r) {
-            row_off[r] = (active && row0 + r < nrows) ? (int64_t) r * srow : 0;
-        }
+        const int     nrows    = a.nrows[k];
+        const int     row0     = ((int) (b - b0) * NW + warp) * RW;
+        const bool    active   = row0 < nrows;
+        const char  * base_row = a.vx[k] + (int64_t) (active ? row0 : 0) * srow;
+        const int64_t row1_off = (RW == 2 && active && row0 + 1 < nrows) ? srow : 0;
 
         const int smem_nb = nb < Q8DENSE_TILE_NB ? nb : Q8DENSE_TILE_NB;
         uint4 * s_xq = smem;
@@ -571,7 +539,7 @@ static __global__ void k_q8dense_single(const q8d_group_args a, const int nb, co
 
             if (active) {
                 q8d_warp_accum_tile<RW>(
-                    base_row, row_off, (int64_t) kb0 * (int64_t) sizeof(block_q8_0),
+                    base_row, row1_off, (int64_t) kb0 * (int64_t) sizeof(block_q8_0),
                     s_xq, s_xd, tile_nb, lc, lane, l2_pol, acc);
             }
 
@@ -630,9 +598,8 @@ static __global__ void k_q8dense_cta_sk(
     const int row       = cta_row0 + row_local;
     const bool active   = row < nrows;
 
-    const int64_t srow       = (int64_t) nb * (int64_t) sizeof(block_q8_0);
-    const char  * base_row   = vx + (int64_t) (active ? row : 0) * srow;
-    const int64_t row_off[1] = { 0 };
+    const int64_t srow     = (int64_t) nb * (int64_t) sizeof(block_q8_0);
+    const char  * base_row = vx + (int64_t) (active ? row : 0) * srow;
 
     const q8d_lane_cfg lc     = q8d_make_lane_cfg(lane);
     const uint64_t     l2_pol = q8d_l2_evict_first();
@@ -657,7 +624,7 @@ static __global__ void k_q8dense_cta_sk(
             const int w_nb     = c8_w << 3;
             if (w_nb > 0) {
                 q8d_warp_accum_tile<1>(
-                    base_row, row_off, (int64_t) (kb0 + sm_start) * (int64_t) sizeof(block_q8_0),
+                    base_row, 0, (int64_t) (kb0 + sm_start) * (int64_t) sizeof(block_q8_0),
                     s_xq + sm_start * 2, s_xd + sm_start, w_nb, lc, lane, l2_pol, acc);
             }
         }
@@ -716,16 +683,12 @@ static __global__ void k_q8dense_splitk_part(
     const int kb_start = (split_idx * base_c8 + (split_idx < rem_c8 ? split_idx : rem_c8)) << 3;
     const int slice_nb = c8_s << 3;
 
-    const int    cta_row0 = row_group * (NW * RW);
-    const int    row0     = cta_row0 + warp * RW;
-    const bool   active   = row0 < nrows;
-    const int64_t srow    = (int64_t) nb * (int64_t) sizeof(block_q8_0);
-    const char * base_row = vx + (int64_t) (active ? row0 : 0) * srow;
-    int64_t row_off[RW];
-#pragma unroll
-    for (int r = 0; r < RW; ++r) {
-        row_off[r] = (active && row0 + r < nrows) ? (int64_t) r * srow : 0;
-    }
+    const int     cta_row0 = row_group * (NW * RW);
+    const int     row0     = cta_row0 + warp * RW;
+    const bool    active   = row0 < nrows;
+    const int64_t srow     = (int64_t) nb * (int64_t) sizeof(block_q8_0);
+    const char  * base_row = vx + (int64_t) (active ? row0 : 0) * srow;
+    const int64_t row1_off = (RW == 2 && active && row0 + 1 < nrows) ? srow : 0;
 
     const q8d_lane_cfg lc     = q8d_make_lane_cfg(lane);
     const uint64_t     l2_pol = q8d_l2_evict_first();
@@ -748,7 +711,7 @@ static __global__ void k_q8dense_splitk_part(
 
         if (active) {
             q8d_warp_accum_tile<RW>(
-                base_row, row_off, (int64_t) kb_cur * (int64_t) sizeof(block_q8_0),
+                base_row, row1_off, (int64_t) kb_cur * (int64_t) sizeof(block_q8_0),
                 s_xq, s_xd, tile_nb, lc, lane, l2_pol, acc);
         }
 
@@ -971,16 +934,12 @@ static bool q8d_launch_single_or_group_non_sk(
         return true;
     }
 
-    // Choose rows-per-warp to fill SMs cleanly in 1 wave without a straggler tail wave.
+    // Choose rows-per-warp (RW=1 for <=3584, RW=2 for >3584; RW=4 dropped to guarantee 0 spills
+    // and avoid a 1.17-wave 768-CTA tail on 12,288 rows on 82-SM sm_86).
     if (total_rows <= 3584) {
         return q8d_launch_group_nonpers<4, 1>(a, nb, stream);
-    } else if (total_rows <= 7680) {
-        return q8d_launch_group_nonpers<4, 2>(a, nb, stream);
-    } else if (total_rows <= 15360) {
-        return q8d_launch_group_nonpers<4, 4>(a, nb, stream);
-    } else {
-        return q8d_launch_group_nonpers<4, 2>(a, nb, stream);
     }
+    return q8d_launch_group_nonpers<4, 2>(a, nb, stream);
 }
 
 static bool q8d_src1_dst_ok(const ggml_tensor * src0, const ggml_tensor * src1, const ggml_tensor * dst) {
