@@ -1813,7 +1813,9 @@ struct llama_moe_cache::impl {
             st.hits   += n_hit;
             st.misses += dev.og_fills.size();
             st.bytes  += bytes;
-            if (heat.on() && plan_tok <= 8) {
+            const llama_moe_og * dev_og = og_for_dev(dev_id);
+            const bool exact_exec = dev_og != nullptr && dev_og->exact_pf_active() && dev_og->in_exact_serve();
+            if (heat.on() && llama_moe_og_should_observe_heat(exact_exec, plan_tok)) {
                 heat.observe(ci, dev.og_ids.data(), dev.og_ids.size());
                 heat.add_rows(ci, plan_tok);
             }

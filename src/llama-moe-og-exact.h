@@ -174,6 +174,12 @@ static inline size_t llama_moe_og_tensor_span(const ggml_tensor * w) {
     return (size_t) (w->ne[2] - 1) * (size_t) w->nb[2] + (size_t) w->nb[1] * (size_t) w->ne[1];
 }
 
+// Blocker #4: gate ONEGRAPH HEAT observation strictly on exact execution so flag-off ONEGRAPH
+// remains byte-identical to base (never mutating MCH1 heat files or warm-start rankings).
+static inline bool llama_moe_og_should_observe_heat(bool exact_exec, int64_t plan_tok) {
+    return exact_exec && plan_tok >= 1 && plan_tok <= 8;
+}
+
 // Per-projection bank geometry for complete non-overlapping copy span & source-identity validation (Blocker #2/#3).
 static constexpr int32_t LLAMA_MOE_OG_EXACT_MAX_BANKS = 3;
 

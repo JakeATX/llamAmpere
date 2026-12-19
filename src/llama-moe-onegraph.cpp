@@ -810,9 +810,12 @@ void llama_moe_og::run() {
                     pre_slots[i] = (have_row && e >= 0 && e < n_expert) ? table[(size_t) rec.row * n_expert + e] : -1;
                 }
                 if ((rec_ext.flags & GGML_MOE_OG_REC_VERIFY) != 0 && verify_serve) {
+                    cur_serve_exact = false;
                     changed = verify_serve(rec, rec_ext.n_guaranteed, copies, raw_upd, out_slots_buf, has_out_slots, &verify_stats);
                 } else {
+                    cur_serve_exact = exact_pf_on && ((rec_ext.flags & GGML_MOE_OG_REC_EXACT) != 0);
                     changed = serve(rec, copies, raw_upd);
+                    cur_serve_exact = false;
                 }
                 upd.clear();
                 int32_t reason = 0;

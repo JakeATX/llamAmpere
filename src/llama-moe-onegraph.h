@@ -67,6 +67,8 @@ struct llama_moe_og {
     int32_t prefetch_k() const { return pf_k_val; }
     bool exact_pf_active() const { return exact_pf_on && ring_dev != nullptr && mode_val == 1; }
     bool exact_verify_active() const { return exact_pf_active() && vstage_slots > 0 && (bool) verify_serve; }
+    // Blocker #4: true only while worker is serving a GGML_MOE_OG_REC_EXACT request under mu.
+    bool in_exact_serve() const { return cur_serve_exact; }
 
     // Configure verify-aware MTP multi-row admission callback and staging slot budget (Section 9).
     void set_verify_serve(int32_t n_vstage, verify_serve_fn fn);
@@ -148,6 +150,7 @@ private:
     ggml_moe_og_pf_ring     * pf_ring     = nullptr;
     ggml_moe_og_exact_ext   * exact_ext   = nullptr;
     bool exact_pf_on = false;
+    bool cur_serve_exact = false;
     int32_t vstage_slots = 0;
     int32_t n_expert = 0, n_rows = 0, mode_val = 0;
     int32_t pf_k_val = 0, pf_budget_val = 0;

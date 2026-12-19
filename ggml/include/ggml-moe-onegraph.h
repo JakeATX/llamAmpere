@@ -47,6 +47,7 @@ extern "C" {
 
 // ggml_moe_og_rec_ext.flags bits
 #define GGML_MOE_OG_REC_VERIFY 1 // verify-aware admission: host may return temporary staging slots in out_slots[]
+#define GGML_MOE_OG_REC_EXACT  2 // exact router-first miss copy (EXACT_BEGIN): distinguishes exact execution from legacy ONEGRAPH
 
 // op_params[8] flag bits for EXACT_BEGIN / EXACT_WAIT / EXACT_WAIT_UP / EXACT_WAIT_DOWN
 #define GGML_MOE_OG_EXACT_FLAG_PROJ_PIPE    1 // projection-level pipelining (up/gate -> ev_up_done, down -> ev_done)

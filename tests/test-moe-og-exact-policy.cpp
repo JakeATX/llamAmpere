@@ -1256,21 +1256,84 @@ int main() {
         }
         CHECK(lru.victim_keep(-1, [](int32_t) { return false; }) == -1);
 
-        // Heat observation parity: decode routes increment uses/rows while masked (-1) IDs are ignored
-        set_env_var("LLAMA_MOE_CACHE_HEAT", "/dev/null");
-        llama_moe_cache_heat heat;
-        heat.init(2, 16, 0x1234ULL);
-        CHECK(heat.on());
-        const int32_t obs[4] = { 2, 5, -1, 16 };
-        heat.observe(1, obs, 4);
-        heat.add_rows(1, 2);
-        const std::vector<float> r = heat.rates();
-        CHECK(std::fabs(r[1 * 16 + 2] - 0.5f) < 1e-6f);
-        CHECK(std::fabs(r[1 * 16 + 5] - 0.5f) < 1e-6f);
-        CHECK(r[1 * 16 + 0] == 0.0f && r[0] == 0.0f);
+        // Blocker #4: gate ONEGRAPH HEAT observation strictly on exact execution.
+        // Flag-off ONEGRAPH (exact_exec=false) MUST NOT observe rows, create, or modify an MCH1 file,
+        // preserving byte-identical warm-start maps vs base; exact execution (exact_exec=true) learns normally.
+        CHECK(!llama_moe_og_should_observe_heat(/*exact_exec=*/false, 1));
+        CHECK(!llama_moe_og_should_observe_heat(/*exact_exec=*/false, 4));
+        CHECK( llama_moe_og_should_observe_heat(/*exact_exec=*/true,  1));
+        CHECK( llama_moe_og_should_observe_heat(/*exact_exec=*/true,  8));
+        CHECK(!llama_moe_og_should_observe_heat(/*exact_exec=*/true,  0));
+        CHECK(!llama_moe_og_should_observe_heat(/*exact_exec=*/true,  9));
+
+        const std::string tmp_heat = "/tmp/test_moe_og_b4_heat_" + std::to_string((unsigned long long) (uintptr_t) &lru) + ".mch1";
+        std::remove(tmp_heat.c_str());
+        set_env_var("LLAMA_MOE_CACHE_HEAT", tmp_heat.c_str());
+        {
+            // Case A: C-off ONEGRAPH with no existing MCH1 file -> never creates file
+            llama_moe_cache_heat h_off;
+            h_off.init(2, 16, 0x1234ULL);
+            CHECK(h_off.on());
+            const int32_t obs[4] = { 2, 5, -1, 16 };
+            if (llama_moe_og_should_observe_heat(/*exact_exec=*/false, 1)) {
+                h_off.observe(1, obs, 4);
+                h_off.add_rows(1, 1);
+            }
+            CHECK(!h_off.save());
+            FILE * f_none = fopen(tmp_heat.c_str(), "rb");
+            CHECK(f_none == nullptr);
+
+            // Case B: C-on exact execution -> observes rows, saves MCH1, reloads expected warm-start rates
+            llama_moe_cache_heat h_on;
+            h_on.init(2, 16, 0x1234ULL);
+            CHECK(h_on.on());
+            if (llama_moe_og_should_observe_heat(/*exact_exec=*/true, 2)) {
+                h_on.observe(1, obs, 4);
+                h_on.add_rows(1, 2);
+            }
+            CHECK(h_on.save());
+            const std::vector<float> r_on = h_on.rates();
+            CHECK(std::fabs(r_on[1 * 16 + 2] - 0.5f) < 1e-6f);
+            CHECK(std::fabs(r_on[1 * 16 + 5] - 0.5f) < 1e-6f);
+            CHECK(r_on[1 * 16 + 0] == 0.0f && r_on[0] == 0.0f);
+
+            // Read raw bytes of saved MCH1 file
+            auto read_file_bytes = [](const std::string & p) -> std::vector<uint8_t> {
+                FILE * f = fopen(p.c_str(), "rb");
+                if (!f) { return {}; }
+                fseek(f, 0, SEEK_END);
+                const long n = ftell(f);
+                fseek(f, 0, SEEK_SET);
+                std::vector<uint8_t> buf(n > 0 ? (size_t) n : 0u);
+                if (n > 0) {
+                    const size_t got = fread(buf.data(), 1, (size_t) n, f);
+                    buf.resize(got);
+                }
+                fclose(f);
+                return buf;
+            };
+            const std::vector<uint8_t> seed_bytes = read_file_bytes(tmp_heat);
+            CHECK(!seed_bytes.empty());
+
+            // Case C: subsequent C-off ONEGRAPH run against existing MCH1 file -> loads same warm-start rates,
+            // observes zero decode rows, save() returns false, and MCH1 file stays byte-identical!
+            llama_moe_cache_heat h_off2;
+            h_off2.init(2, 16, 0x1234ULL);
+            CHECK(h_off2.load());
+            const int32_t obs2[4] = { 9, 10, 11, 12 };
+            if (llama_moe_og_should_observe_heat(/*exact_exec=*/false, 1)) {
+                h_off2.observe(1, obs2, 4);
+                h_off2.add_rows(1, 1);
+            }
+            CHECK(!h_off2.save());
+            const std::vector<float> r_off2 = h_off2.rates();
+            CHECK(r_off2 == r_on);
+            CHECK(read_file_bytes(tmp_heat) == seed_bytes);
+        }
+        std::remove(tmp_heat.c_str());
         set_env_var("LLAMA_MOE_CACHE_HEAT", nullptr);
 
-        printf("ok 14: Should-Fix #4 victim_keep() busy-slot exclusion & ONEGRAPH heat observation verified\n");
+        printf("ok 14: Blocker #4 exact-gated ONEGRAPH HEAT parity & Should-Fix #4 victim_keep() busy-slot exclusion verified\n");
     }
 
     printf("PASS test-moe-og-exact-policy\n");
