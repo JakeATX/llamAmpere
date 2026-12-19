@@ -2407,6 +2407,11 @@ struct llama_moe_cache::impl {
             LLAMA_LOG_WARN("%s: [PFPRIOR] LLAMA_MOE_CACHE_PRIOR skipped under tensor split\n", __func__);
             return;
         }
+        // Residency controls which experts run on the CPU (different rounding) or get dropped on SSD misses.
+        if (cpu_tier_on || ssd_skip_budget > 0.0f) {
+            LLAMA_LOG_WARN("%s: [PFPRIOR] cache prior off with CPU miss computation or SSD skipping\n", __func__);
+            return;
+        }
         FILE * f = fopen(path, "r");
         if (!f) {
             LLAMA_LOG_WARN("%s: [PFPRIOR] cannot read the prior %s: off\n", __func__, path);
