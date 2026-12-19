@@ -8480,6 +8480,12 @@ static bool ggml_cuda_graph_update_required(ggml_backend_cuda_context * cuda_ctx
     if (kv_tier_changed) {
         res = true;
     }
+    // [NANO-CLIMB Unit B] Include effective leaf/view-root provenance in graph identity (covers both UID shortcuts).
+    bool nano_hc_tail_changed = false;
+    if (ggml_cuda_nano_hc_tail_enabled() && !ggml_cuda_nano_hc_tail_graph_matches(graph, cgraph, true)) {
+        nano_hc_tail_changed = true;
+        res = true;
+    }
 
     // A live tensor can only reference a KV streaming runtime by holding a
     // reference to its buffer, which in turn holds a reference to the
@@ -8508,7 +8514,7 @@ static bool ggml_cuda_graph_update_required(ggml_backend_cuda_context * cuda_ctx
         }
     }
 
-    if (!moe_cache_changed && !lsa_j3_changed && !q8p_changed && !nvfp4p_changed && !kv_tier_changed && cgraph->uid != 0 &&
+    if (!moe_cache_changed && !lsa_j3_changed && !q8p_changed && !nvfp4p_changed && !kv_tier_changed && !nano_hc_tail_changed && cgraph->uid != 0 &&
         cgraph->uid == graph->uid &&
         kv_stream_generation == previous_kv_stream_generation) {
         GGML_LOG_DEBUG("CUDA Graph id %zu reused\n", cgraph->uid);
@@ -9257,6 +9263,18 @@ static void ggml_cuda_graph_chunk_launch(ggml_backend_cuda_context * cuda_ctx, g
         bool fork_aware = false, size_t * out_n_nodes = nullptr) {
     cudaGraph_t cuda_graph = nullptr;
     CUDA_CHECK(cudaStreamEndCapture(cuda_ctx->stream(), &cuda_graph));
+    if (idx == 0) {
+        graph->nano_hc_write_add_captured  = 0;
+        graph->nano_dual_rms_norm_captured = 0;
+    }
+    if (ggml_cuda_nano_hc_tail_enabled()) {
+        int64_t chunk_wa = 0;
+        int64_t chunk_dn = 0;
+        if (ggml_cuda_nano_hc_tail_count_graph_kernels(cuda_graph, chunk_wa, chunk_dn)) {
+            graph->nano_hc_write_add_captured  += chunk_wa;
+            graph->nano_dual_rms_norm_captured += chunk_dn;
+        }
+    }
     if (out_n_nodes != nullptr) {
         size_t n_nodes = 0;
         if (cudaGraphGetNodes(cuda_graph, nullptr, &n_nodes) == cudaSuccess) {
@@ -24006,6 +24024,8 @@ static bool ggml_cuda_graph_evaluate_and_capture(
     };
 
     while (!graph_evaluated_or_captured) {
+        [[maybe_unused]] const int64_t nano_wa_before = cuda_ctx->fusion_stats.nano_hc_write_add;
+        [[maybe_unused]] const int64_t nano_dn_before = cuda_ctx->fusion_stats.nano_dual_rms_norm;
         // Only perform the graph execution if CUDA graphs are not enabled, or we are capturing the graph.
         // With the use of CUDA graphs, the execution will be performed by the graph launch.
         if (!use_cuda_graph || cuda_graph_update_required) {
@@ -24810,6 +24830,8 @@ static bool ggml_cuda_graph_evaluate_and_capture(
         ggml_cuda_graph * graph = cuda_ctx->cuda_graph(graph_key);
         if (use_cuda_graph && cuda_graph_update_required) { // End CUDA graph capture
             if (graph_failed) {
+                graph->nano_hc_write_add_captured  = 0;
+                graph->nano_dual_rms_norm_captured = 0;
                 cudaGraph_t tmp_graph = nullptr;
                 (void) cudaStreamEndCapture(cuda_ctx->stream(), &tmp_graph);
                 ggml_cuda_kv_tier_capture_commit(*cuda_ctx, nullptr, 0);
@@ -24858,6 +24880,19 @@ static bool ggml_cuda_graph_evaluate_and_capture(
                 }
 
                 CUDA_CHECK(cudaStreamEndCapture(cuda_ctx->stream(), &graph->graph));
+                if (ggml_cuda_nano_hc_tail_enabled()) {
+                    int64_t cap_wa = 0;
+                    int64_t cap_dn = 0;
+                    if (!ggml_cuda_nano_hc_tail_count_graph_kernels(graph->graph, cap_wa, cap_dn)) {
+                        cap_wa = cuda_ctx->fusion_stats.nano_hc_write_add  - nano_wa_before;
+                        cap_dn = cuda_ctx->fusion_stats.nano_dual_rms_norm - nano_dn_before;
+                    }
+                    graph->nano_hc_write_add_captured  = cap_wa;
+                    graph->nano_dual_rms_norm_captured = cap_dn;
+                } else {
+                    graph->nano_hc_write_add_captured  = 0;
+                    graph->nano_dual_rms_norm_captured = 0;
+                }
                 ggml_cuda_kv_tier_capture_commit(*cuda_ctx, graph, 0);
                 ggml_cuda_kv_tier_on_graph_trim(graph, 0);
                 if (chunk_graph != nullptr) {
@@ -24885,6 +24920,9 @@ static bool ggml_cuda_graph_evaluate_and_capture(
             if (n_chunk_cut > 0) {
                 graph->chunk_tried = true;
             }
+            cuda_ctx->fusion_stats.cuda_graph_captures++;
+            cuda_ctx->fusion_stats.nano_hc_write_add_capture  += graph->nano_hc_write_add_captured;
+            cuda_ctx->fusion_stats.nano_dual_rms_norm_capture += graph->nano_dual_rms_norm_captured;
             graph_evaluated_or_captured = true; // CUDA graph has been captured
 
             std::lock_guard<std::mutex> lock(ggml_cuda_lock);
@@ -24942,6 +24980,8 @@ static bool ggml_cuda_graph_evaluate_and_capture(
         }
         if (!cuda_graph_update_required) {
             cuda_ctx->fusion_stats.cuda_graph_replays++;   // a launch with no host-side op code run this eval
+            cuda_ctx->fusion_stats.nano_hc_write_add_replay  += graph->nano_hc_write_add_captured;
+            cuda_ctx->fusion_stats.nano_dual_rms_norm_replay += graph->nano_dual_rms_norm_captured;
             g_cuda_graph_replays.fetch_add(1, std::memory_order_relaxed);
         }
         ggml_cuda_moe_cache_device_graph_record(cuda_ctx->device, cuda_graph_update_required, cgraph);
@@ -25252,7 +25292,8 @@ static enum ggml_status ggml_backend_cuda_graph_compute(ggml_backend_t backend, 
                     (!(ggml_cuda_q8p_enabled() || ggml_cuda_q8p_active()) || ggml_cuda_q8p_graph_matches(graph, false)) &&
                     (!ggml_cuda_lsa_j3_graphs() || graph->lsa_j3_generation == ggml_cuda_lsa_j3_generation()) &&
                     ggml_cuda_kv_tier_graph_matches(graph, graph->instance, false) &&
-                    (!ggml_cuda_nvfp4_planar_enabled() || graph->nvfp4p_generation == ggml_cuda_nvfp4_planar_generation())) {
+                    (!ggml_cuda_nvfp4_planar_enabled() || graph->nvfp4p_generation == ggml_cuda_nvfp4_planar_generation()) &&
+                    (!ggml_cuda_nano_hc_tail_enabled() || ggml_cuda_nano_hc_tail_graph_matches(graph, cgraph, false))) {
                 graph->recaptured_last = false;
                 use_cuda_graph = true;
                 cuda_graph_update_required = false;
@@ -27602,6 +27643,21 @@ int64_t ggml_backend_cuda_fusion_count(ggml_backend_t backend, const char * name
     }
     if (strcmp(name, "nano_dual_rms_norm") == 0) {
         return ctx->fusion_stats.nano_dual_rms_norm;
+    }
+    if (strcmp(name, "cuda_graph_captures") == 0) {
+        return ctx->fusion_stats.cuda_graph_captures;
+    }
+    if (strcmp(name, "nano_hc_write_add_capture") == 0) {
+        return ctx->fusion_stats.nano_hc_write_add_capture;
+    }
+    if (strcmp(name, "nano_dual_rms_norm_capture") == 0) {
+        return ctx->fusion_stats.nano_dual_rms_norm_capture;
+    }
+    if (strcmp(name, "nano_hc_write_add_replay") == 0) {
+        return ctx->fusion_stats.nano_hc_write_add_replay;
+    }
+    if (strcmp(name, "nano_dual_rms_norm_replay") == 0) {
+        return ctx->fusion_stats.nano_dual_rms_norm_replay;
     }
     if (strcmp(name, "elem_chain") == 0) {
         return ctx->fusion_stats.elem_chain;

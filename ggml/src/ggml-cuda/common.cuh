@@ -1536,6 +1536,15 @@ struct ggml_cuda_graph {
     };
     std::vector<node_properties> node_props;
     uint64_t nvfp4p_generation = 0; // GGML_CUDA_NVFP4_PLANAR: layout change invalidation
+    // [NANO-CLIMB Unit B] Effective provenance watch + verified captured kernel counts
+    struct nano_hc_tail_watch_entry {
+        int      node_idx;
+        uint32_t state;
+    };
+    std::vector<nano_hc_tail_watch_entry> nano_hc_tail_watch;
+    int     nano_hc_tail_n_nodes        = -1;
+    int64_t nano_hc_write_add_captured  = 0;
+    int64_t nano_dual_rms_norm_captured = 0;
 
     bool is_enabled() const {
         static const bool disable_cuda_graphs_due_to_env = ggml_cuda_graphs_disabled_by_env();
@@ -1985,6 +1994,7 @@ struct ggml_backend_cuda_context {
         int64_t ai_fuse_dense_glu_q8 = 0;   // [OPT9] ... that also wrote the down product's int8 activation
         int64_t ai_mmv_group_spec    = 0;   // [OPT9] grouped AI+ mmv launches at 9..32 tokens
         int64_t cuda_graph_replays = 0;   // CUDA graph launches that replayed without a re-capture [KAIFUSE test]
+        int64_t cuda_graph_captures = 0;  // CUDA graph captures completed by this context
         int64_t exl3_ffn_bridge = 0; // EXL3 gate/up -> SwiGLU -> down runs through ggml_cuda_exl3_ffn_bridge [#74]
         int64_t exl3_fold_norm = 0;  // RMS_NORM+MUL that also wrote the EXL3 consumer's glued input [#136]
         int64_t exl3_fold_add  = 0;  // EXL3 glue_outs that added the residual ADD [#136]
@@ -2007,6 +2017,10 @@ struct ggml_backend_cuda_context {
         int64_t m5_ai8h_vgroup = 0;         // [M5-RES] AI8H verify groups (shared activation quantize) launched by this context
         int64_t nano_hc_write_add  = 0;     // [NANO-CLIMB Unit B] eager/capture dispatches of nano_hc_write_add_f32 by this context
         int64_t nano_dual_rms_norm = 0;     // [NANO-CLIMB Unit B] eager/capture dispatches of nano_dual_rms_norm_mul_f32 by this context
+        int64_t nano_hc_write_add_capture  = 0; // [NANO-CLIMB Unit B] nano_hc_write_add_f32 kernel nodes verified in captured CUDA graphs
+        int64_t nano_dual_rms_norm_capture = 0; // [NANO-CLIMB Unit B] nano_dual_rms_norm_mul_f32 kernel nodes verified in captured CUDA graphs
+        int64_t nano_hc_write_add_replay   = 0; // [NANO-CLIMB Unit B] replayed launches of captured nano_hc_write_add_f32 kernels
+        int64_t nano_dual_rms_norm_replay  = 0; // [NANO-CLIMB Unit B] replayed launches of captured nano_dual_rms_norm_mul_f32 kernels
     } fusion_stats;
     // Landing slots for paged-in experts. One slab per expert tensor, n_slots experts wide; the
     // address table is pointed at a slot instead of at the expert's home address once it is copied.

@@ -77,45 +77,23 @@
 // UNCOMPILED HERE (writer/harness split: harness compiles via buildslot with -Xptxas -v).
 
 #include "nano-hc-tail.cuh"
+#include "nano-hc-tail-common.h"
 
 #include <atomic>
 #include <climits>
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
+#include <vector>
 
 namespace {
 
 static std::atomic<bool>    g_nano_tail_logged[GGML_CUDA_MAX_DEVICES];
 
-static bool nano_hc_parse_flag(const char * e) {
-    if (e == nullptr || e[0] == '\0') {
-        return false;
-    }
-    char * end = nullptr;
-    const long v = strtol(e, &end, 10);
-    if (end != e && *end == '\0') {
-        return v != 0;
-    }
-    auto eq_ci = [](const char * a, const char * b) -> bool {
-        while (*a != '\0' && *b != '\0') {
-            const char ca = (*a >= 'A' && *a <= 'Z') ? (char) (*a - 'A' + 'a') : *a;
-            if (ca != *b) {
-                return false;
-            }
-            ++a;
-            ++b;
-        }
-        return *a == '\0' && *b == '\0';
-    };
-    return eq_ci(e, "true") || eq_ci(e, "yes") || eq_ci(e, "on");
-}
-
 static bool nano_hc_rms_norm_vec_enabled() {
     // Matches norm.cu:829 (GGML_CUDA_RMS_NORM_VEC=1 switches norm.cu to float4 reduction order).
     static const bool on = [] {
-        const char * e = getenv("GGML_CUDA_RMS_NORM_VEC");
-        return e != nullptr && atoi(e) != 0;
+        return nano_hc_rms_norm_vec_parse(getenv("GGML_CUDA_RMS_NORM_VEC"));
     }();
     return on;
 }
@@ -133,23 +111,6 @@ static bool nano_hc_is_local_cuda(const ggml_backend_cuda_context & ctx, const g
     }
     return t->buffer != nullptr &&
            ggml_backend_buffer_get_type(t->buffer) == ggml_backend_cuda_buffer_type(ctx.device);
-}
-
-static bool nano_hc_weight_marked(const ggml_tensor * t) {
-    if (t == nullptr) {
-        return false;
-    }
-    const ggml_tensor * root = t;
-    while (root->view_src != nullptr) {
-        root = root->view_src;
-    }
-    if (root->op != GGML_OP_NONE) {
-        return false;
-    }
-    if (ggml_weight_role_is_draft(root) || ggml_weight_role_is_draft(t)) {
-        return false;
-    }
-    return ggml_is_nano_hc_tail(t);
 }
 
 static bool nano_hc_ranges_overlap(const ggml_tensor * a, const ggml_tensor * b) {
@@ -663,3 +624,151 @@ int ggml_cuda_try_nano_dual_rms_norm(ggml_backend_cuda_context & ctx, const ggml
     nano_hc_log_engaged_once(ctx.device);
     return 3;
 }
+
+#ifdef USE_CUDA_GRAPH
+namespace {
+
+static bool nano_hc_tail_node_watch_state(const ggml_cgraph * cgraph, int i, uint32_t & state_out) {
+    const ggml_tensor * node = cgraph->nodes[i];
+    if (node == nullptr) {
+        return false;
+    }
+    if (node->op == GGML_OP_MUL_MAT && i + 1 < cgraph->n_nodes &&
+            cgraph->nodes[i + 1] != nullptr && cgraph->nodes[i + 1]->op == GGML_OP_ADD) {
+        const ggml_tensor * w = node->src[0];
+        if (w != nullptr && w->ne[0] == 1 && w->ne[1] == 3 && w->ne[2] == 1 && w->ne[3] == 1) {
+            const uint32_t ws    = nano_hc_weight_provenance_state(w);
+            const uint32_t out_f = ((node->flags & GGML_TENSOR_FLAG_OUTPUT) != 0) ? 1u : 0u;
+            state_out = (0u << 31) | (out_f << 8) | ws;
+            return true;
+        }
+    }
+    if (node->op == GGML_OP_RMS_NORM && i + 3 < cgraph->n_nodes &&
+            cgraph->nodes[i + 1] != nullptr && cgraph->nodes[i + 1]->op == GGML_OP_MUL &&
+            cgraph->nodes[i + 2] != nullptr && cgraph->nodes[i + 2]->op == GGML_OP_RMS_NORM &&
+            cgraph->nodes[i + 3] != nullptr && cgraph->nodes[i + 3]->op == GGML_OP_MUL) {
+        const ggml_tensor * norm0 = node;
+        const ggml_tensor * mul0  = cgraph->nodes[i + 1];
+        const ggml_tensor * norm1 = cgraph->nodes[i + 2];
+        const ggml_tensor * mul1  = cgraph->nodes[i + 3];
+        const ggml_tensor * g0 = nullptr;
+        if (mul0->src[0] == norm0 && mul0->src[1] != norm0) {
+            g0 = mul0->src[1];
+        } else if (mul0->src[1] == norm0 && mul0->src[0] != norm0) {
+            g0 = mul0->src[0];
+        }
+        const ggml_tensor * g1 = nullptr;
+        if (mul1->src[0] == norm1 && mul1->src[1] != norm1) {
+            g1 = mul1->src[1];
+        } else if (mul1->src[1] == norm1 && mul1->src[0] != norm1) {
+            g1 = mul1->src[0];
+        }
+        if (g0 != nullptr && g1 != nullptr) {
+            const uint32_t s0    = nano_hc_weight_provenance_state(g0);
+            const uint32_t s1    = nano_hc_weight_provenance_state(g1);
+            const uint32_t out_f = (((norm0->flags | norm1->flags) & GGML_TENSOR_FLAG_OUTPUT) != 0) ? 1u : 0u;
+            const uint32_t vec_f = nano_hc_rms_norm_vec_enabled() ? 1u : 0u;
+            state_out = (1u << 31) | (vec_f << 9) | (out_f << 8) | s0 | (s1 << 4);
+            return true;
+        }
+    }
+    return false;
+}
+
+} // namespace
+
+bool ggml_cuda_nano_hc_tail_graph_matches(ggml_cuda_graph * graph, const ggml_cgraph * cgraph, bool update) {
+    if (graph == nullptr || cgraph == nullptr) {
+        return false;
+    }
+    if (!update) {
+        if (graph->nano_hc_tail_n_nodes != cgraph->n_nodes) {
+            return false;
+        }
+        for (const auto & e : graph->nano_hc_tail_watch) {
+            if (e.node_idx < 0 || e.node_idx >= cgraph->n_nodes) {
+                return false;
+            }
+            uint32_t cur_state = 0;
+            if (!nano_hc_tail_node_watch_state(cgraph, e.node_idx, cur_state) || cur_state != e.state) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    std::vector<ggml_cuda_graph::nano_hc_tail_watch_entry> cur_watch;
+    for (int i = 0; i < cgraph->n_nodes; ++i) {
+        uint32_t state = 0;
+        if (nano_hc_tail_node_watch_state(cgraph, i, state)) {
+            cur_watch.push_back({ i, state });
+        }
+    }
+
+    bool same = (graph->nano_hc_tail_n_nodes == cgraph->n_nodes) &&
+                (cur_watch.size() == graph->nano_hc_tail_watch.size());
+    for (size_t k = 0; same && k < cur_watch.size(); ++k) {
+        if (cur_watch[k].node_idx != graph->nano_hc_tail_watch[k].node_idx ||
+                cur_watch[k].state != graph->nano_hc_tail_watch[k].state) {
+            same = false;
+        }
+    }
+    if (!same) {
+        graph->nano_hc_tail_watch   = std::move(cur_watch);
+        graph->nano_hc_tail_n_nodes = cgraph->n_nodes;
+        return false;
+    }
+    return true;
+}
+
+bool ggml_cuda_nano_hc_tail_count_graph_kernels(cudaGraph_t cuda_graph,
+                                                int64_t &   out_write_add,
+                                                int64_t &   out_dual_rms_norm) {
+    out_write_add     = 0;
+    out_dual_rms_norm = 0;
+#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+    if (cuda_graph == nullptr) {
+        return false;
+    }
+    size_t n_nodes = 0;
+    if (cudaGraphGetNodes(cuda_graph, nullptr, &n_nodes) != cudaSuccess) {
+        (void) cudaGetLastError();
+        return false;
+    }
+    if (n_nodes == 0) {
+        return true;
+    }
+    std::vector<cudaGraphNode_t> nodes(n_nodes);
+    if (cudaGraphGetNodes(cuda_graph, nodes.data(), &n_nodes) != cudaSuccess) {
+        (void) cudaGetLastError();
+        return false;
+    }
+    const void * fn_write_add = reinterpret_cast<const void *>(nano_hc_write_add_f32);
+    const void * fn_dual_norm = reinterpret_cast<const void *>(nano_dual_rms_norm_mul_f32);
+    for (size_t k = 0; k < n_nodes; ++k) {
+        cudaGraphNodeType type = cudaGraphNodeTypeEmpty;
+        if (cudaGraphNodeGetType(nodes[k], &type) != cudaSuccess) {
+            (void) cudaGetLastError();
+            return false;
+        }
+        if (type != cudaGraphNodeTypeKernel) {
+            continue;
+        }
+        cudaKernelNodeParams params = {};
+        if (cudaGraphKernelNodeGetParams(nodes[k], &params) != cudaSuccess) {
+            (void) cudaGetLastError();
+            continue;
+        }
+        if (params.func == fn_write_add) {
+            out_write_add++;
+        } else if (params.func == fn_dual_norm) {
+            out_dual_rms_norm++;
+        }
+    }
+    return true;
+#else
+    GGML_UNUSED(cuda_graph);
+    return false;
+#endif
+}
+#endif // USE_CUDA_GRAPH

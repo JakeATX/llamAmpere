@@ -16,3 +16,9 @@ int     ggml_cuda_try_nano_hc_write_add(ggml_backend_cuda_context & ctx, const g
                                         ggml_cuda_nano_is_local_fn is_local);
 int     ggml_cuda_try_nano_dual_rms_norm(ggml_backend_cuda_context & ctx, const ggml_cgraph * cgraph, int i,
                                          ggml_cuda_nano_is_local_fn is_local);
+#ifdef USE_CUDA_GRAPH
+bool    ggml_cuda_nano_hc_tail_graph_matches(ggml_cuda_graph * graph, const ggml_cgraph * cgraph, bool update);
+bool    ggml_cuda_nano_hc_tail_count_graph_kernels(cudaGraph_t cuda_graph,
+                                                   int64_t &   out_write_add,
+                                                   int64_t &   out_dual_rms_norm);
+#endif
