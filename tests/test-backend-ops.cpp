@@ -28,6 +28,7 @@
 #include "ggml-ai8h.h"
 #include "nmse-masked-inf.h"
 #include "../ggml/src/ggml-impl.h"
+#include "../ggml/src/ggml-nano-mmid2.h"
 #include "../ggml/src/ggml-ai4.h"
 #include "../ggml/src/ggml-ait.h"
 #include "ggml-top-k-mr.h"
@@ -15036,6 +15037,44 @@ static void init_tensor_aif25_v3_random(ggml_tensor * t, const std::vector<bool>
     ggml_backend_tensor_set(t, buf.data(), 0, buf.size());
 }
 
+static void init_tensor_mxfp4_random(ggml_tensor * t, const std::vector<bool> * used = nullptr) {
+    GGML_ASSERT(t->type == GGML_TYPE_MXFP4 && ggml_is_contiguous(t));
+    GGML_ASSERT((t->ne[0] % 32) == 0);
+    const char * seed_env = getenv("GGML_TEST_SEED");
+    uint64_t st = seed_env ? (uint64_t) strtoull(seed_env, nullptr, 10) : 0x20261219ULL;
+    auto next_u64 = [&st]() -> uint64_t {
+        st += 0x9e3779b97f4a7c15ULL;
+        uint64_t z = st;
+        z = (z ^ (z >> 30)) * 0xbf58476d1ce4e5b9ULL;
+        z = (z ^ (z >> 27)) * 0x94d049bb133111ebULL;
+        return z ^ (z >> 31);
+    };
+    const int64_t nb_row = t->ne[0] / 32;
+    const int64_t nrows  = t->ne[1];
+    const int64_t n_exp  = t->ne[2] * t->ne[3];
+    const size_t  exp_b  = t->nb[2];
+    const size_t  blk_b  = 17;
+    std::vector<uint8_t> buf(ggml_nbytes(t));
+    for (int64_t e = 0; e < n_exp; ++e) {
+        uint8_t * eptr = buf.data() + (size_t) e * exp_b;
+        if (used && !(*used)[(size_t) e]) {
+            memset(eptr, 0xFF, exp_b); // poison unused experts with huge E8M0 scale
+            continue;
+        }
+        const int64_t total_blks = nrows * nb_row;
+        for (int64_t b = 0; b < total_blks; ++b) {
+            uint8_t * bp = eptr + (size_t) b * blk_b;
+            const uint64_t r0 = next_u64();
+            const uint64_t r1 = next_u64();
+            // Varied realistic E8M0 exponents in [118..128], plus occasional e=0 zero-scale edge case.
+            bp[0] = ((r0 & 63ULL) == 0ULL) ? (uint8_t) 0 : (uint8_t) (118 + ((r0 >> 8) % 11));
+            memcpy(bp + 1, &r0, 8);
+            memcpy(bp + 9, &r1, 8);
+        }
+    }
+    ggml_backend_tensor_set(t, buf.data(), 0, buf.size());
+}
+
 static void init_tensor_ai4_random(ggml_tensor * t, const std::vector<bool> * used = nullptr) {
     const bool is_ai65nl = (t->type == GGML_TYPE_AI65NL);
     const int v2 = is_ai65nl ? 0 : ggml_ai4v2_chunks(t->type);   // row-scale block = 16 rows x 640 K (5 chunks) or 512 K (4 chunks): [d[16]][chunks x 16k-byte tiles]; 0 = unit layout
@@ -17035,6 +17074,638 @@ struct test_mul_mat_id_ai4_pair : public test_mul_mat_id_ai4 {
         return out;
     }
 };
+
+// [NANO-MMID2] Routed-expert MUL_MAT_ID correctness, 0-ULP bit-exact A/B, and CUDA-graph replay harness
+// for LLAMA_NANO_MMID2=1 (MXFP4, AIF25_V3, AIF25_V3_128 at N=1..8, routed MoE shapes + edge cases).
+struct test_nano_mmid2 : public test_mul_mat_id {
+    enum class layout { fixture, model, cache, bucket, unmarked };
+    layout bank = layout::fixture;
+    bool all_skipped = false;
+    const bool dup;
+    const bool initialize_all;
+    const int  expected_fire_idx; // 0..7 expected fire counter index, or -1 if guard must reject
+    const bool scale_underflow;   // MXFP4 N=8 amax=2^-20 scale-underflow fallback verification
+    ggml_tensor * out_tensor = nullptr;
+
+    static int compute_expected_fire_idx(ggml_type type_a, int n_mats, int n_used, int64_t m, int64_t n, int64_t k) {
+        if (n < 1 || n > 8 || (int64_t) n_used * n > 128) {
+            return -1;
+        }
+        if (type_a == GGML_TYPE_MXFP4) {
+            // Fall back to stock MMQ above sm_86 get_mmvq_mmid_max_batch(MXFP4) == 7
+            if (n > 7 || (k % 32) != 0) { return -1; }
+            const int64_t nb = k / 32;
+            if (nb < 64 && (nb % 8) == 0 && (m % 2) == 0) {
+                return (n == 1) ? 0 : 1;
+            }
+            if (nb >= 64 && (nb % 16) == 0) {
+                return (n == 1) ? 2 : 3;
+            }
+            return -1;
+        }
+        if (type_a == GGML_TYPE_AIF25_V3 || type_a == GGML_TYPE_AIF25_V3_128) {
+            const int64_t span = (type_a == GGML_TYPE_AIF25_V3) ? 256 : 128;
+            if (k < span || (k % span) != 0 || (m % 16) != 0) { return -1; }
+            const int64_t n_routes = (int64_t) n_used * n;
+            if (n > 1 && (n > 5 || n_routes > 64) && n_routes > 6 * (int64_t) n_mats) {
+                return -1;
+            }
+            const int64_t nch = k / 128;
+            if (nch == 4 || nch == 6 || nch == 8) {
+                return (n == 1) ? 4 : 5;
+            }
+            if (nch >= 16) {
+                return (n == 1) ? 6 : 7;
+            }
+            return -1;
+        }
+        return -1;
+    }
+
+    test_nano_mmid2(ggml_type type_a, int n_mats, int n_used, bool b, int64_t m, int64_t n, int64_t k,
+                    int64_t m_v = 0, bool ids_offset = false, bool skip = false,
+                    bool dup = false, bool initialize_all = false, int exp_fire_ov = -2,
+                    bool scale_underflow = false)
+        : test_mul_mat_id(type_a, GGML_TYPE_F32, n_mats, n_used, b, m, n, k, m_v, ids_offset, skip),
+          dup(dup), initialize_all(initialize_all),
+          expected_fire_idx(exp_fire_ov == -2 ? compute_expected_fire_idx(type_a, n_mats, n_used, m, n, k) : exp_fire_ov),
+          scale_underflow(scale_underflow) {
+        if (n_mats == 512) {
+            bank = layout::model;
+        }
+    }
+
+    std::string op_desc(ggml_tensor * t) override {
+        GGML_UNUSED(t);
+        return (mode == MODE_PERF) ? "MUL_MAT_ID" : "NANO_MMID2";
+    }
+
+    std::string vars() override {
+        return test_mul_mat_id::vars() + (dup ? ",dup=1" : "") + (initialize_all ? ",all_experts=1" : "") +
+               (bank == layout::cache ? ",cache=1" : "") + (bank == layout::bucket ? ",bucket=1" : "") +
+               (bank == layout::unmarked ? ",unmarked=1" : "") +
+               (all_skipped ? ",all_skipped=1" : "") +
+               (scale_underflow ? ",scale_underflow=1" : "") +
+               ",exp_fire=" + std::to_string(expected_fire_idx);
+    }
+
+    bool handles_skipped_ids() override { return skip; }
+
+    double err(const float * lhs, const float * rhs, size_t count) override {
+        if (all_skipped) {
+            return memcmp(lhs, rhs, count * sizeof(float)) == 0 ? 0.0 : 1.0;
+        }
+        const double error = nmse(lhs, rhs, count);
+        return std::isfinite(error) ? error : 1.0;
+    }
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        out_tensor = test_mul_mat_id::build_graph(ctx);
+        if (mode == MODE_TEST) {
+            // Distinguish a fresh environment dispatch even if the harness reuses a previous graph's addresses.
+            static std::atomic<uint64_t> seq{0};
+            ggml_format_name(out_tensor, "nm2_env_%" PRIu64, seq.fetch_add(1, std::memory_order_relaxed));
+        }
+        if (bank != layout::unmarked && bank != layout::fixture) {
+            out_tensor->op_params[GGML_MMID_NANO_PARAM] = GGML_MMID_NANO_TAG;
+        }
+        if (bank == layout::cache) {
+            ggml_set_name(out_tensor->src[0], b ? "moe_cache.blk.0.ffn_up_exps.weight" : "moe_cache.blk.0.ffn_down_exps.weight");
+        } else if (bank == layout::bucket) {
+            ggml_set_name(out_tensor->src[0], b ? "blk.0.ffn_up_exps_hot.weight" : "blk.0.ffn_down_exps_cold.weight");
+        }
+        return out_tensor;
+    }
+
+    void initialize_tensors(ggml_context * ctx) override {
+        init_mul_mat_id_ids(ctx, n_mats, false);
+        std::vector<bool> used((size_t) n_mats, false);
+        std::vector<int> hits(n_mats, 0);
+        const int64_t col_off = ids_offset ? 1 : 0;
+        const bool oob_skip   = (type_a == GGML_TYPE_AIF25_V3 || type_a == GGML_TYPE_AIF25_V3_128);
+        for (ggml_tensor * t = ggml_get_first_tensor(ctx); t != nullptr; t = ggml_get_next_tensor(ctx, t)) {
+            if (t->type == GGML_TYPE_I32 && !ggml_is_view_op(t->op)) {
+                std::vector<int32_t> v((size_t) ggml_nelements(t));
+                ggml_backend_tensor_get(t, v.data(), 0, ggml_nbytes(t));
+                if (ids_offset) {
+                    // Move the extra zero from the shuffled padding back outside the view.
+                    for (int64_t r = 0; r < t->ne[1]; ++r) {
+                        auto row = v.begin() + r * t->ne[0];
+                        std::iter_swap(row, std::find(row, row + t->ne[0], 0));
+                    }
+                }
+                if (dup) {
+                    GGML_ASSERT(n_mats >= 4);
+                    for (int64_t r = 0; r < t->ne[1]; ++r) {
+                        for (int64_t i = 0; i < n_used; ++i) {
+                            int32_t e = 0;
+                            if (type_a == GGML_TYPE_MXFP4) {
+                                // Stock MMQ compacts at most one occurrence of each expert per token.
+                                e = i == n_used - 1 ? n_mats - 1 : (int32_t) i;
+                            } else if (i < 4) {
+                                e = 0; // heavy repeat (>8 hits -> multi-pass FC=4 loop)
+                            } else if (i == 4) {
+                                e = (int32_t) (r % 2 == 0 ? 1 : 2);
+                            } else if (i == n_used - 1 && r == t->ne[1] - 1) {
+                                e = n_mats - 1;
+                            } else {
+                                e = (int32_t) ((r * 7 + i * 13 + 3) % n_mats);
+                            }
+                            v[(size_t) (r * t->ne[0] + col_off + i)] = e;
+                        }
+                    }
+                }
+                if (skip) {
+                    for (int64_t r = 0; r < t->ne[1]; ++r) {
+                        for (int64_t i = 0; i < n_used; ++i) {
+                            if (all_skipped || (r * 7 + i) % 3 == 0) {
+                                v[(size_t) (r * t->ne[0] + col_off + i)] = -1;
+                            } else if (oob_skip && (r + 3 * i) % 11 == 0) {
+                                v[(size_t) (r * t->ne[0] + col_off + i)] = n_mats;
+                            }
+                        }
+                    }
+                }
+                if (dup || skip || ids_offset) {
+                    ggml_backend_tensor_set(t, v.data(), 0, ggml_nbytes(t));
+                }
+                for (int64_t r = 0; r < t->ne[1]; ++r) {
+                    const auto first = v.begin() + r * t->ne[0] + col_off;
+                    if (dup && type_a == GGML_TYPE_MXFP4 && !skip) {
+                        GGML_ASSERT(first[0] == 0 && first[n_used - 1] == n_mats - 1);
+                    }
+                    for (int64_t i = 0; i < n_used; ++i) {
+                        const int32_t e = v[(size_t) (r * t->ne[0] + col_off + i)];
+                        if (e >= 0 && e < n_mats) {
+                            if (type_a == GGML_TYPE_MXFP4) {
+                                GGML_ASSERT(std::find(first, first + i, e) == first + i);
+                            }
+                            used[(size_t) e] = true;
+                            ++hits[e];
+                        }
+                    }
+                }
+            }
+        }
+        if (mode == MODE_PERF && getenv("GGML_TEST_SEED")) {
+            // Seeded redraws repeat this histogram. Count logical weight passes separately from measured DRAM traffic.
+            const int per_pass = expected_fire_idx == 5 ? 8 : 4;
+            int passes = 0;
+            std::vector<int> histogram(n + 1, 0);
+            for (int count : hits) {
+                GGML_ASSERT(count <= n);
+                ++histogram[count];
+                passes += (count + per_pass - 1) / per_pass;
+            }
+            std::string counts;
+            for (int i = 1; i <= n; ++i) {
+                counts += (i == 1 ? "" : ",") + std::to_string(histogram[i]);
+            }
+            fprintf(stderr, "NM2ROUTES %s unique=%d hits_1_to_n=%s bytes_per_expert=%zu candidate_passes=%d\n",
+                    vars().c_str(), n_mats - histogram[0], counts.c_str(), out_tensor->src[0]->nb[2], expected_fire_idx < 0 ? -1 : passes);
+        }
+        if (initialize_all || mode == MODE_PERF) {
+            std::fill(used.begin(), used.end(), true);
+        }
+        for (ggml_tensor * t = ggml_get_first_tensor(ctx); t != nullptr; t = ggml_get_next_tensor(ctx, t)) {
+            if (ggml_is_view_op(t->op) || t->type == GGML_TYPE_I32) {
+                continue;
+            }
+            if (is_aif25_v3_family(t->type)) {
+                init_tensor_aif25_v3_random(t, &used);
+            } else if (t->type == GGML_TYPE_MXFP4) {
+                init_tensor_mxfp4_random(t, &used);
+            } else {
+                init_tensor_uniform(t);
+            }
+        }
+    }
+
+    void reinit_perf_iter(ggml_context * ctx) override {
+        init_mul_mat_id_ids(ctx, n_mats, false);
+    }
+
+    bool eval_perf(ggml_backend_t backend, const char * filter, printer * output) override {
+        if (!getenv("GGML_TEST_NANO_MMID2_EXPECT")) {
+            return test_case::eval_perf(backend, filter, output);
+        }
+        ggml_backend_reg_t reg = ggml_backend_dev_backend_reg(ggml_backend_get_device(backend));
+        using capable_fn_t = bool (*)(ggml_backend_t);
+        using fire_fn_t = uint64_t (*)(ggml_backend_t, int);
+        auto capable = (capable_fn_t) ggml_backend_reg_get_proc_address(reg, "ggml_cuda_nano_mmid2_capable");
+        auto fires = (fire_fn_t) ggml_backend_reg_get_proc_address(reg, "ggml_cuda_nano_mmid2_fire_count");
+        if (!capable || !capable(backend) || !fires) {
+            return false;
+        }
+        before_backend_eval(backend);
+        if (!test_case::eval_perf(backend, filter, output)) {
+            return false;
+        }
+        // The first launch warms up a single node. Require evidence from the repeated graph too.
+        const uint64_t total = fires(backend, -1);
+        const char * master = getenv("LLAMA_NANO_MMID2");
+        const bool engage = master && atoi(master) != 0 && expected_fire_idx >= 0;
+        if (engage ? (total <= 1 || total != fires(backend, expected_fire_idx)) : total != 0) {
+            return false;
+        }
+        fprintf(stderr, "NM2PERF engaged=%d %s\n", (int) engage, vars().c_str());
+        return true;
+    }
+
+    void before_backend_eval(ggml_backend_t backend) override {
+        ggml_backend_reg_t reg = ggml_backend_dev_backend_reg(ggml_backend_get_device(backend));
+        if (!reg) {
+            return;
+        }
+        typedef void (*reset_fn_t)(ggml_backend_t);
+        reset_fn_t reset_fn = (reset_fn_t) ggml_backend_reg_get_proc_address(reg, "ggml_cuda_nano_mmid2_reset_fire_count");
+        if (reset_fn) {
+            reset_fn(backend);
+        }
+    }
+
+    bool verify_backend_result(ggml_backend_t backend) override {
+        ggml_backend_reg_t reg = ggml_backend_dev_backend_reg(ggml_backend_get_device(backend));
+        if (strncmp(ggml_backend_name(backend), "CUDA", 4) != 0) {
+            return true;
+        }
+        if (!reg || !out_tensor) {
+            return false;
+        }
+        typedef bool (*capable_fn_t)(ggml_backend_t);
+        auto capable_fn = (capable_fn_t) ggml_backend_reg_get_proc_address(reg, "ggml_cuda_nano_mmid2_capable");
+        typedef uint64_t (*fire_fn_t)(ggml_backend_t, int);
+        typedef void     (*reset_fn_t)(ggml_backend_t);
+        typedef void     (*force_fn_t)(ggml_backend_t, int);
+        fire_fn_t  fire_fn  = (fire_fn_t)  ggml_backend_reg_get_proc_address(reg, "ggml_cuda_nano_mmid2_fire_count");
+        reset_fn_t reset_fn = (reset_fn_t) ggml_backend_reg_get_proc_address(reg, "ggml_cuda_nano_mmid2_reset_fire_count");
+        force_fn_t force_fn = (force_fn_t) ggml_backend_reg_get_proc_address(reg, "ggml_cuda_nano_mmid2_set_force");
+        using count_fn_t = int64_t (*)(ggml_backend_t, const char *);
+        auto count_fn = (count_fn_t) ggml_backend_reg_get_proc_address(reg, "ggml_backend_cuda_fusion_count");
+        if (!capable_fn || !fire_fn || !reset_fn || !force_fn || !count_fn) {
+            printf("[NANO_MMID2] missing CUDA test procedures ");
+            return false;
+        }
+        const bool capable = capable_fn(backend);
+        const char * expected = getenv("GGML_TEST_NANO_MMID2_EXPECT");
+        if (expected && capable != (atoi(expected) != 0)) {
+            printf("[NANO_MMID2] unexpected device/build capability %d ", (int) capable);
+            return false;
+        }
+
+        auto env_bool = [](const char * name, bool def_v) -> bool {
+            const char * s = getenv(name);
+            return (s == nullptr || s[0] == '\0') ? def_v : (atoi(s) != 0);
+        };
+        const bool is_aif       = is_aif25_v3_family(type_a);
+        const bool env_master   = env_bool("LLAMA_NANO_MMID2", false);
+        const bool env_sub      = is_aif ? env_bool("LLAMA_NANO_MMID2_AIF25", true) : env_bool("LLAMA_NANO_MMID2_MXFP4", true);
+        const bool aif_disabled = is_aif && !env_bool("GGML_CUDA_AIF25_V3", true);
+
+        // 1. Check the env-driven initial evaluation just completed by eval().
+        const uint64_t env_total = fire_fn(backend, -1);
+        const uint64_t env_exp   = (expected_fire_idx >= 0) ? fire_fn(backend, expected_fire_idx) : 0;
+        const bool expect_env_fire = bank != layout::fixture && capable && (expected_fire_idx >= 0) && env_master && env_sub && !aif_disabled;
+        if (expect_env_fire) {
+            if (env_exp < 1 || env_total != env_exp) {
+                printf("[NANO_MMID2] env-on fire mismatch: expected idx=%d >=1, got idx=%llu total=%llu ",
+                       expected_fire_idx, (unsigned long long) env_exp, (unsigned long long) env_total);
+                return false;
+            }
+        } else {
+            if (env_total != 0) {
+                printf("[NANO_MMID2] unexpected fire when env/guard off: total=%llu ", (unsigned long long) env_total);
+                return false;
+            }
+        }
+
+        // 2. In-process stock (force=-1) vs NANO_MMID2 (force=+1) A/B + CUDA graph replay check.
+        struct force_guard {
+            force_fn_t fn;
+            ggml_backend_t backend;
+            ~force_guard() { fn(backend, 0); }
+        } guard { force_fn, backend };
+
+        const size_t nb = ggml_nbytes(out_tensor);
+        const size_t n_el = nb / sizeof(float);
+        std::vector<uint8_t> poison(nb, 0xff);
+        std::vector<float> out_off(n_el), out_on(n_el), out_replay(n_el);
+        ggml_backend_tensor_get(out_tensor, out_replay.data(), 0, nb);
+
+        // Two distinct single-node graphs with unique tensor names so CUDA graph capture never aliases off vs on.
+        ggml_init_params gp = { ggml_tensor_overhead() * 4 + ggml_graph_overhead_custom(4, false) * 2, nullptr, true };
+        ggml_context_ptr gctx(ggml_init(gp));
+        if (!gctx) {
+            printf("[NANO_MMID2] failed to init local graph context ");
+            return false;
+        }
+        ggml_tensor node_off = *out_tensor;
+        ggml_tensor node_on  = *out_tensor;
+        ggml_format_name(&node_off, "off_%s", out_tensor->name);
+        ggml_format_name(&node_on, "on_%s", out_tensor->name);
+
+        ggml_cgraph * gf_off = ggml_new_graph_custom(gctx.get(), 4, false);
+        ggml_cgraph * gf_on  = ggml_new_graph_custom(gctx.get(), 4, false);
+        ggml_graph_add_node(gf_off, &node_off);
+        ggml_graph_add_node(gf_on,  &node_on);
+
+        // Stock run (force = -1)
+        force_fn(backend, -1);
+        reset_fn(backend);
+        ggml_backend_tensor_set(out_tensor, poison.data(), 0, nb);
+        if (ggml_backend_graph_compute(backend, gf_off) != GGML_STATUS_SUCCESS) {
+            printf("[NANO_MMID2] stock graph_compute failed ");
+            return false;
+        }
+        ggml_backend_synchronize(backend);
+        if (fire_fn(backend, -1) != 0) {
+            printf("[NANO_MMID2] fired under force=-1: total=%llu ", (unsigned long long) fire_fn(backend, -1));
+            return false;
+        }
+        ggml_backend_tensor_get(out_tensor, out_off.data(), 0, nb);
+
+        if (memcmp(out_off.data(), out_replay.data(), nb) != 0) {
+            printf("[NANO_MMID2] environment result differs from stock ");
+            return false;
+        }
+        const int force_on = bank == layout::fixture ? 2 : 1;
+        force_fn(backend, force_on);
+        reset_fn(backend);
+        ggml_backend_ptr peer;
+        if (capable && type_a == GGML_TYPE_MXFP4 && n_mats == 512 && n == 1 && b) {
+            peer.reset(ggml_backend_dev_init(ggml_backend_get_device(backend), nullptr));
+            if (!peer) {
+                return false;
+            }
+            force_fn(peer.get(), -1);
+        }
+        ggml_backend_tensor_set(out_tensor, poison.data(), 0, nb);
+        if (ggml_backend_graph_compute(backend, gf_on) != GGML_STATUS_SUCCESS) {
+            printf("[NANO_MMID2] nano_mmid2 graph_compute failed ");
+            return false;
+        }
+        ggml_backend_synchronize(backend);
+        const uint64_t on_total = fire_fn(backend, -1);
+        const uint64_t on_exp   = (expected_fire_idx >= 0) ? fire_fn(backend, expected_fire_idx) : 0;
+        ggml_backend_tensor_get(out_tensor, out_on.data(), 0, nb);
+        const bool engage = capable && expected_fire_idx >= 0 && !aif_disabled;
+        if (on_total != (engage ? 1u : 0u) || on_exp != on_total) {
+            printf("[NANO_MMID2] expected %d launches on idx=%d, got idx=%llu total=%llu ",
+                   (int) engage, expected_fire_idx, (unsigned long long) on_exp, (unsigned long long) on_total);
+            return false;
+        }
+
+        if (peer) {
+            reset_fn(peer.get());
+            ggml_backend_tensor_set(out_tensor, poison.data(), 0, nb);
+            if (ggml_backend_graph_compute(peer.get(), gf_off) != GGML_STATUS_SUCCESS ||
+                    fire_fn(peer.get(), -1) != 0 || fire_fn(backend, -1) != 1) {
+                printf("[NANO_MMID2] backend override or counter leaked across contexts ");
+                return false;
+            }
+            ggml_backend_tensor_get(out_tensor, out_replay.data(), 0, nb);
+            if (memcmp(out_replay.data(), out_off.data(), nb) != 0) {
+                return false;
+            }
+            peer.reset();
+        }
+
+        // Verify finiteness + exact 0.0f on skipped routes
+        const float * f_off = out_off.data();
+        const float * f_on  = out_on.data();
+        for (size_t i = 0; i < n_el; ++i) {
+            if (!std::isfinite(f_on[i])) {
+                printf("[NANO_MMID2] non-finite output at %zu: %f ", i, f_on[i]);
+                return false;
+            }
+        }
+        if (skip && out_tensor->src[2] != nullptr) {
+            const ggml_tensor * ids_t = out_tensor->src[2];
+            std::vector<int32_t> row_ids((size_t) n_used);
+            for (int64_t tok = 0; tok < n; ++tok) {
+                ggml_backend_tensor_get(ids_t, row_ids.data(), (size_t) tok * ids_t->nb[1], (size_t) n_used * sizeof(int32_t));
+                for (int64_t s = 0; s < n_used; ++s) {
+                    if (row_ids[(size_t) s] < 0 || row_ids[(size_t) s] >= n_mats) {
+                        const size_t base = ((size_t) tok * (size_t) n_used + (size_t) s) * (size_t) m;
+                        for (int64_t r = 0; r < m; ++r) {
+                            uint32_t bits = 0;
+                            memcpy(&bits, &f_on[base + (size_t) r], sizeof(bits));
+                            if (bits != 0u) {
+                                printf("[NANO_MMID2] skipped route (tok=%lld,s=%lld,r=%lld) not zero: 0x%08x ",
+                                       (long long) tok, (long long) s, (long long) r, bits);
+                                return false;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        if (memcmp(out_on.data(), out_off.data(), nb) != 0) {
+            size_t first_idx = 0;
+            uint32_t b_off = 0, b_on = 0;
+            float max_abs = 0.0f;
+            uint32_t max_ulp = 0;
+            bool found = false;
+            for (size_t i = 0; i < n_el; ++i) {
+                uint32_t u0 = 0, u1 = 0;
+                memcpy(&u0, &f_off[i], 4);
+                memcpy(&u1, &f_on[i],  4);
+                if (u0 != u1) {
+                    if (!found) {
+                        found = true;
+                        first_idx = i;
+                        b_off = u0;
+                        b_on  = u1;
+                    }
+                    max_abs = std::max(max_abs, std::fabs(f_on[i] - f_off[i]));
+                    const uint32_t ulp = (u0 > u1) ? (u0 - u1) : (u1 - u0);
+                    max_ulp = std::max(max_ulp, ulp);
+                }
+            }
+            printf("[NANO_MMID2] NOT 0-ULP bit-exact vs stock: first=%zu off=%.9g(0x%08x) on=%.9g(0x%08x) max_abs=%.3e max_ulp=%u ",
+                   first_idx, f_off[first_idx], b_off, f_on[first_idx], b_on, max_abs, max_ulp);
+            return false;
+        }
+
+        if (!capable) {
+            if (getenv("GGML_TEST_DUMP_HASH")) {
+                printf("NM2CHECK env=0 forced=0 unsupported=1 %s\n", vars().c_str());
+            }
+            return true;
+        }
+
+        const char * disabled = getenv("GGML_CUDA_DISABLE_GRAPHS");
+        const bool graphs = backend_has_feature(backend, "USE_GRAPHS") && !(disabled && *disabled && strcmp(disabled, "0") != 0);
+        const bool require_replay = graphs || env_bool("GGML_TEST_REQUIRE_GRAPH_REPLAY", false);
+        const char * warmup = getenv("GGML_CUDA_GRAPH_WARMUP");
+        const int calls = warmup ? std::max(2, atoi(warmup)) : 2;
+        for (int i = 1; i < calls; ++i) {
+            ggml_backend_tensor_set(out_tensor, poison.data(), 0, nb);
+            reset_fn(backend);
+            const int64_t before = count_fn(backend, "cuda_graph_replays");
+            if (ggml_backend_graph_compute(backend, gf_on) != GGML_STATUS_SUCCESS) {
+                return false;
+            }
+            const int64_t replay = count_fn(backend, "cuda_graph_replays") - before;
+            const uint64_t launches = engage && !replay ? 1u : 0u;
+            if (fire_fn(backend, -1) != launches || (launches && fire_fn(backend, expected_fire_idx) != launches)) {
+                printf("[NANO_MMID2] wrong dispatch during warmup or capture ");
+                return false;
+            }
+            ggml_backend_tensor_get(out_tensor, out_replay.data(), 0, nb);
+            if (memcmp(out_off.data(), out_replay.data(), nb) != 0) {
+                printf("[NANO_MMID2] warmup/capture differs from stock ");
+                return false;
+            }
+        }
+
+        // Rotate only the active columns so padded views keep their stride and every expert is initialized.
+        ggml_tensor * ids = out_tensor->src[2];
+        ggml_tensor * x = out_tensor->src[1];
+        std::vector<int32_t> row(n_used);
+        for (int64_t token = 0; token < n; ++token) {
+            const size_t offset = token * ids->nb[1];
+            ggml_backend_tensor_get(ids, row.data(), offset, row.size() * sizeof(int32_t));
+            if (all_skipped) {
+                std::fill(row.begin(), row.end(), -2);
+            } else {
+                std::rotate(row.begin(), row.begin() + 1, row.end());
+            }
+            ggml_backend_tensor_set(ids, row.data(), offset, row.size() * sizeof(int32_t));
+        }
+        std::vector<float> changed(ggml_nelements(x));
+        ggml_backend_tensor_get(x, changed.data(), 0, ggml_nbytes(x));
+        for (float & value : changed) {
+            value = scale_underflow ? std::ldexp(1.0f, -20) : -0.5f * value;
+        }
+        ggml_backend_tensor_set(x, changed.data(), 0, ggml_nbytes(x));
+
+        force_fn(backend, -1);
+        reset_fn(backend);
+        ggml_backend_tensor_set(out_tensor, poison.data(), 0, nb);
+        if (ggml_backend_graph_compute(backend, gf_off) != GGML_STATUS_SUCCESS || fire_fn(backend, -1) != 0) {
+            return false;
+        }
+        ggml_backend_tensor_get(out_tensor, out_off.data(), 0, nb);
+        bool nonzero = false;
+        for (float value : out_off) {
+            if (!std::isfinite(value)) {
+                return false;
+            }
+            nonzero |= value != 0.0f;
+        }
+        if ((!all_skipped && memcmp(out_off.data(), out_on.data(), nb) == 0) || (scale_underflow && !nonzero)) {
+            printf("[NANO_MMID2] unchanged reference or flushed MMQ scale ");
+            return false;
+        }
+
+        force_fn(backend, force_on);
+        ggml_backend_tensor_set(out_tensor, poison.data(), 0, nb);
+        const int64_t before = count_fn(backend, "cuda_graph_replays");
+        if (before < 0 || ggml_backend_graph_compute(backend, gf_on) != GGML_STATUS_SUCCESS) {
+            return false;
+        }
+        const int64_t replays = count_fn(backend, "cuda_graph_replays") - before;
+        if ((require_replay && replays != 1) || (!graphs && replays != 0) ||
+                fire_fn(backend, -1) != (engage && !replays ? 1u : 0u)) {
+            printf("[NANO_MMID2] unexpected replay or launch count (replays=%lld) ", (long long) replays);
+            return false;
+        }
+        ggml_backend_tensor_get(out_tensor, out_replay.data(), 0, nb);
+        if (memcmp(out_replay.data(), out_off.data(), nb) != 0) {
+            printf("[NANO_MMID2] changed-input result differs from fresh stock ");
+            return false;
+        }
+        if (getenv("GGML_TEST_DUMP_HASH")) {
+            printf("NM2CHECK env=%llu forced=%llu idx=%d replay=%lld %s\n", (unsigned long long) env_total,
+                   (unsigned long long) on_total, expected_fire_idx, (long long) replays, vars().c_str());
+        }
+
+        return true;
+    }
+};
+
+static void add_nano_mmid2_cases(std::vector<std::unique_ptr<test_case>> & cases) {
+    // 1. Primary 512-expert top-10 UP (K=768, M=4096, b=true) and DOWN (K=4096, M=768, b=false) at N=1..8
+    for (ggml_type t : { GGML_TYPE_MXFP4, GGML_TYPE_AIF25_V3 }) {
+        for (int64_t n = 1; n <= 8; ++n) {
+            cases.emplace_back(new test_nano_mmid2(t, 512, 10, true,  4096, n,  768));
+            cases.emplace_back(new test_nano_mmid2(t, 512, 10, false,  768, n, 4096));
+        }
+    }
+    // 2. AIF25_V3_128 (SPAN=128) UP and DOWN at N=1, 4, 8
+    for (int64_t n : { 1, 4, 8 }) {
+        cases.emplace_back(new test_nano_mmid2(GGML_TYPE_AIF25_V3_128, 64, 10, true,  256, n,  768));
+        cases.emplace_back(new test_nano_mmid2(GGML_TYPE_AIF25_V3_128, 64, 10, false, 256, n, 4096));
+    }
+    // Racecheck repeated per-warp activation and scale reuse across spans and route passes.
+    for (ggml_type t : { GGML_TYPE_AIF25_V3, GGML_TYPE_AIF25_V3_128 }) {
+        for (int64_t n : { 1, 4 }) {
+            cases.emplace_back(new test_nano_mmid2(t, 32, 10, false, 48, n, 4096, 0, false, false, true));
+        }
+    }
+    // 3. Non-primary K sizes and partial/odd M shapes
+    for (int64_t n : { 1, 4, 8 }) {
+        cases.emplace_back(new test_nano_mmid2(GGML_TYPE_MXFP4, 32, 6, true, 30, n, 512)); // even non-mult-32 M, general small-K
+    }
+    for (int64_t k : { 1024, 1536 }) {
+        for (int64_t n : { 1, 4 }) {
+            cases.emplace_back(new test_nano_mmid2(GGML_TYPE_MXFP4, 32, 6, true, 64, n, k));
+        }
+    }
+    for (auto km : std::vector<std::pair<int64_t, int64_t>>{ { 2048, 35 }, { 3072, 19 }, { 6144, 25 } }) {
+        for (int64_t n : { 1, 4 }) {
+            cases.emplace_back(new test_nano_mmid2(GGML_TYPE_MXFP4, 32, 6, false, km.second, n, km.first)); // odd M large-K
+        }
+    }
+    for (auto km : std::vector<std::pair<int64_t, int64_t>>{ { 512, 48 }, { 1024, 80 }, { 2048, 48 }, { 3072, 64 }, { 6144, 48 } }) {
+        for (int64_t n : { 1, 4 }) {
+            cases.emplace_back(new test_nano_mmid2(GGML_TYPE_AIF25_V3, 32, 6, km.first <= 1024, km.second, n, km.first));
+        }
+    }
+    // 4. Routing edge cases: skipped/OOB IDs, heavy multi-pass duplicates, strided views (m_v > m), offset IDs
+    for (ggml_type t : { GGML_TYPE_MXFP4, GGML_TYPE_AIF25_V3 }) {
+        const int64_t mv = (t == GGML_TYPE_MXFP4) ? 144 : 160;
+        for (bool is_up : { true, false }) {
+            const int64_t k = is_up ? 768 : 4096;
+            for (int64_t n : { 1, 4, 8 }) {
+                cases.emplace_back(new test_nano_mmid2(t, 32, 10, is_up, 128, n, k, 0, false, true, false));  // skip
+            }
+            for (int64_t n : { 4, 7, 8 }) {
+                cases.emplace_back(new test_nano_mmid2(t, 32, 10, is_up, 128, n, k, 0, false, false, true));
+            }
+            for (int64_t n : { 1, 4 }) {
+                cases.emplace_back(new test_nano_mmid2(t, 32, 10, is_up, 128, n, k, mv, true, false, false)); // strided view + offset ids
+            }
+        }
+    }
+    for (ggml_type t : { GGML_TYPE_MXFP4, GGML_TYPE_AIF25_V3, GGML_TYPE_AIF25_V3_128 }) {
+        auto unmarked = std::make_unique<test_nano_mmid2>(t, 512, 10, true, 1024, 2, 768, 0, false, false, false, false, -1);
+        unmarked->bank = test_nano_mmid2::layout::unmarked;
+        cases.emplace_back(std::move(unmarked));
+        auto cache = std::make_unique<test_nano_mmid2>(t, 1025, 10, true, 1024, 3, 768, 0, false, false, true);
+        cache->bank = test_nano_mmid2::layout::cache;
+        cases.emplace_back(std::move(cache));
+        auto bucket = std::make_unique<test_nano_mmid2>(t, 128, 10, false, 768, 2, 2048, 0, false, true);
+        bucket->bank = test_nano_mmid2::layout::bucket;
+        cases.emplace_back(std::move(bucket));
+        auto masked = std::make_unique<test_nano_mmid2>(t, 32, 10, true, 64, 4, 768, 0, false, true);
+        masked->all_skipped = true;
+        cases.emplace_back(std::move(masked));
+    }
+    cases.emplace_back(new test_nano_mmid2(GGML_TYPE_AIF25_V3, 64, 16, true, 64, 8, 768, 0, false, false, true));
+    cases.emplace_back(new test_nano_mmid2(GGML_TYPE_AIF25_V3, 64, 43, true, 64, 3, 768));
+    cases.emplace_back(new test_nano_mmid2(GGML_TYPE_MXFP4, 32, 10, true, 1, 1, 4096, 0, false, false, false, false, -1));
+    // 5. Fallback-guard rejection cases (expected_fire_idx = -1: must NEVER fire even under force=+1)
+    // MXFP4 N=8 scale-underflow (amax=2^-20) zero-fire + byte-identical MMQ preservation checks (UP & DOWN)
+    cases.emplace_back(new test_nano_mmid2(GGML_TYPE_MXFP4,    32, 10, true,  128, 8,  768, 0, false, false, false, false, -1, true));
+    cases.emplace_back(new test_nano_mmid2(GGML_TYPE_MXFP4,    32, 10, false, 768, 8, 4096, 0, false, false, false, false, -1, true));
+    cases.emplace_back(new test_nano_mmid2(GGML_TYPE_MXFP4,    16, 4, true, 33, 1,  768, 0, false, false, false, false, -1)); // odd M small-K
+    cases.emplace_back(new test_nano_mmid2(GGML_TYPE_MXFP4,    16, 4, true, 64, 9,  768, 0, false, false, false, false, -1)); // n_tok > 8
+    cases.emplace_back(new test_nano_mmid2(GGML_TYPE_AIF25_V3, 16, 4, true, 64, 1, 1536, 0, false, false, false, false, -1)); // nch=12 unsupported
+    cases.emplace_back(new test_nano_mmid2(GGML_TYPE_AIF25_V3, 16, 4, true, 64, 9,  768, 0, false, false, false, false, -1)); // n_tok > 8
+}
 
 // [MOEGROUP] targeted verify-width (n = 2..8, n_pairs <= 64) MUL_MAT_ID matrix for exp_turbo_dgroup_s8
 // (GGML_CUDA_AI4_EXP_TURBO_GROUP_SMALL=2): covers AIT4_U / AIT3_U / AIT2_U, contiguous and strided ids,
@@ -40215,6 +40886,7 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     }
     add_ai4_u2_512_cases(test_cases);
     add_ait4_u2_cases(test_cases);
+    add_nano_mmid2_cases(test_cases);
     // [TSPLIT] the per-device slices of P76 AI4 under -sm tensor on 2 cards: FFN 17408 -> 8192 / 9216 (gate/up rows,
     // down K), GDN attn_gate 3072 rows, ssm_out K 3072, Q 6144 rows (AIT5_U)
     for (ggml_type type : {GGML_TYPE_AIT3, GGML_TYPE_AIT4}) {
@@ -48745,6 +49417,39 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_perf() {
     // [AIV2] GGML_TEST_AIV2_PERF=1: only the AI+ gate-2 rival list (IQ2_XXS..IQ4_XS, today's AI+, EXL3 2/3/4 with and
     // without the Hadamard glue) at the 27B FFN shapes 17408 x 5120 and 5120 x 17408, widths 1 / 4 / 5 / 8
     if (getenv("GGML_TEST_AIV2_PERF") != nullptr) {
+        // [NANOSPEED] GGML_TEST_AIV2_PERF=nano: Mistral 5 Nano decode (N=1) shapes for the 3.4 file types. Dense (K, M): AI65NL attention /
+        // gate / output head, AIT5_U and AIT4_U dense ffn + shared expert; routed experts 512 slots top 10 at K 768 / M 4096 (up) and
+        // K 4096 / M 768 (down): AIF25_V3 (cold) and MXFP4 (hot). GB/s is computed offline from time_us and the weight bytes read.
+        if (std::string(getenv("GGML_TEST_AIV2_PERF")) == "nano") {
+            const std::vector<std::pair<int64_t, int64_t>> kms = { { 3072, 9216 }, { 3072, 3072 }, { 3072, 4608 }, { 3072, 4096 }, { 3072, 1536 },
+                { 1536, 3072 }, { 4096, 3072 }, { 3072, 12288 }, { 12288, 3072 }, { 3072, 262144 } };
+            for (auto km : kms) {
+                for (ggml_type t : { GGML_TYPE_AI65NL, GGML_TYPE_AIT5_U, GGML_TYPE_AIT4_U }) {
+                    if (km.second == 262144 && t != GGML_TYPE_AI65NL) {
+                        continue;
+                    }
+                    if (km.first % 128 != 0 || km.second % 16 != 0) {
+                        continue;
+                    }
+                    test_cases.emplace_back(new test_mul_mat_ai4(km.second, 1, km.first, t));
+                }
+            }
+            for (auto km : std::vector<std::pair<int64_t, int64_t>>{ { 768, 4096 }, { 4096, 768 } }) {
+                test_cases.emplace_back(new test_mul_mat_id_ai4(GGML_TYPE_AIF25_V3, 512, 10, km.first == 768, km.second, 1, km.first, false, false));
+                test_cases.emplace_back(new test_mul_mat_id(GGML_TYPE_MXFP4, GGML_TYPE_F32, 512, 10, km.first == 768, km.second, 1, km.first));
+            }
+            return test_cases;
+        }
+        // [NANO-MMID2] GGML_TEST_AIV2_PERF=nano_mmid: routed-expert decode microbench matrix for LLAMA_NANO_MMID2=0 vs 1
+        if (std::string(getenv("GGML_TEST_AIV2_PERF")) == "nano_mmid") {
+            for (int64_t n = 1; n <= 8; ++n) {
+                for (auto km : std::vector<std::pair<int64_t, int64_t>>{ { 768, 4096 }, { 4096, 768 } }) {
+                    test_cases.emplace_back(new test_nano_mmid2(GGML_TYPE_AIF25_V3, 512, 10, km.first == 768, km.second, n, km.first, 0, false, false, false, true));
+                    test_cases.emplace_back(new test_nano_mmid2(GGML_TYPE_MXFP4,    512, 10, km.first == 768, km.second, n, km.first, 0, false, false, false, true));
+                }
+            }
+            return test_cases;
+        }
         // [MULTI4] GGML_TEST_AIV2_PERF=fakeep: SJ-KVaRN decode attention at the Qwen3.8 27B shape (24 q heads, 4 KV heads, tq6_0
         // ring, f16 sink, 4/4 scalar body) over a dense body of KEEP + window cells, KEEP 12,288 / 24,576 / 49,152 + 8,192
         // (160 / 256 / 448 records of 128), at 1 / 3 / 6 query rows: is FA linear in KEEP and flat in rows?
