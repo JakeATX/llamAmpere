@@ -18800,6 +18800,8 @@ int llama_context::b1_reference_decode(const llama_batch_ext & batch_inp, const 
     if (!buf_carry) {
         return -2;
     }
+    // NaN everywhere (0xff bytes): a range that reads carry values no earlier range wrote fails the comparison
+    ggml_backend_buffer_clear(buf_carry.get(), 0xff);
 
     size_t n_applied = 0;
     do {
