@@ -1003,6 +1003,72 @@ extern "C" {
     }
     GGML_API void ggml_set_loss(struct ggml_tensor * tensor);
 
+    // [NANO-CLIMB Unit B] Provenance marker (bit 20 of tensor->flags) set by the NemoChonk Nano loader
+    // only when LLAMA_NANO_FUSE_TAIL=1 is active, gating the N=1 hyper-connection write_add and dual_rms_norm
+    // CUDA matchers to verified Nano trunk weights (excludes Flash, MTP/draft models, and unmarked graphs).
+#define GGML_TENSOR_FLAG_NANO_HC_TAIL (1 << 20)
+    static inline void ggml_set_nano_hc_tail(struct ggml_tensor * t) {
+        if (t != NULL) {
+            t->flags |= GGML_TENSOR_FLAG_NANO_HC_TAIL;
+        }
+    }
+    static inline bool ggml_is_nano_hc_tail(const struct ggml_tensor * t) {
+        if (t == NULL) {
+            return false;
+        }
+        bool has_nano  = false;
+        bool has_draft = false;
+        const struct ggml_tensor * root = NULL;
+        const struct ggml_tensor * p    = t;
+        for (int depth = 0; p != NULL && depth < 64; ++depth) {
+            if ((p->flags & GGML_TENSOR_FLAG_NANO_HC_TAIL) != 0) {
+                has_nano = true;
+            }
+            if (ggml_weight_role_is_draft(p)) {
+                has_draft = true;
+            }
+            if (p->op == GGML_OP_NONE) {
+                // A raw view has lost its logical parent, including any draft or compute ancestry.
+                if (p->src[0] != NULL || p->view_src != NULL) {
+                    return false;
+                }
+                root = p;
+                break;
+            }
+            if (p->op == GGML_OP_VIEW || p->op == GGML_OP_RESHAPE ||
+                    p->op == GGML_OP_PERMUTE || p->op == GGML_OP_TRANSPOSE) {
+                if (p->src[0] == NULL || p->view_src == NULL || p->src[0] == p) {
+                    return false;
+                }
+                p = p->src[0];
+                continue;
+            }
+            return false;
+        }
+        if (root == NULL || root->op != GGML_OP_NONE || root->view_src != NULL) {
+            return false;
+        }
+        if (t->view_src != NULL) {
+            const struct ggml_tensor * sr = t->view_src;
+            for (int depth = 0; sr != NULL && sr->view_src != NULL && depth < 64; ++depth) {
+                if ((sr->flags & GGML_TENSOR_FLAG_NANO_HC_TAIL) != 0) {
+                    has_nano = true;
+                }
+                if (ggml_weight_role_is_draft(sr)) {
+                    has_draft = true;
+                }
+                if (sr->view_src == sr) {
+                    return false;
+                }
+                sr = sr->view_src;
+            }
+            if (sr != root) {
+                return false;
+            }
+        }
+        return has_nano && !has_draft;
+    }
+
     //
     // operations on tensors with backpropagation
     //

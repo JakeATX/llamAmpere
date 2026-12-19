@@ -1,10 +1,14 @@
 #include "models.h"
 #include "ggml-nano-q8mv.h"
+#include "llama-ext.h"
 #include "llama-memory-hybrid-idx.h"
 #include "llama-memory-recurrent.h"
 #include "llama-moe-cache.h"
 #include "ggml-moe-onegraph.h"
 #include "ggml-top-k-mr.h"
+
+#include <atomic>
+#include <cstdlib>
 
 // Mistral 5 NemoChonk. Ported by hand from the upstream NemoChonk pull requests (MIT; Xuan Son Nguyen, Theophile Lafargue)
 // and adapted to this tree: the sparse attention path follows qwen4exp's store / SJ-KVaRN / attention sequence, the MoE
@@ -18,18 +22,50 @@ static bool nc_gdp_fused_requested() {
     return e != nullptr && e[0] != '\0' && strcmp(e, "0") != 0;
 }
 
+static bool nc_fuse_tail_enabled() {
+    static const bool on = [] {
+        const char * e = getenv("LLAMA_NANO_FUSE_TAIL");
+        if (e == nullptr || e[0] == '\0') {
+            return false;
+        }
+        char * end = nullptr;
+        const long v = strtol(e, &end, 10);
+        if (end != e && *end == '\0') {
+            return v != 0;
+        }
+        auto eq_ci = [](const char * a, const char * b) -> bool {
+            while (*a != '\0' && *b != '\0') {
+                const char ca = (*a >= 'A' && *a <= 'Z') ? (char) (*a - 'A' + 'a') : *a;
+                if (ca != *b) {
+                    return false;
+                }
+                ++a;
+                ++b;
+            }
+            return *a == '\0' && *b == '\0';
+        };
+        return eq_ci(e, "true") || eq_ci(e, "yes") || eq_ci(e, "on");
+    }();
+    return on;
+}
+
+// Structural fingerprint of Mistral 5 NemoChonk Nano (shared with Unit A for clean integration;
+// excludes Flash, which has 8 indexer heads and larger hidden/layer/SSM geometry, and any unrelated variant).
 static bool nc_is_nano_variant(const llama_hparams & hparams) {
-    // Structural fingerprint of NemoChonk Nano (excludes Flash, which has
-    // 8 indexer heads and larger hidden/layer/SSM geometry, and any unrelated variant).
     return hparams.n_embd == 3072 &&
            hparams.n_layer() == 40 &&
            hparams.n_head() == 16 &&
            hparams.n_embd_head_k() == 256 &&
+           hparams.dsv4_hc_mult == 3 &&
            hparams.indexer_n_head == 4 &&
            hparams.ssm_n_group == 24 &&
            hparams.ssm_d_inner == 1536 &&
            hparams.moe_latent_size == 768 &&
            hparams.n_expert == 512;
+}
+
+bool llama_model_nano_hc_tail_enabled(const llama_model * model) {
+    return model && model->arch == LLM_ARCH_NEMOCHONK && nc_fuse_tail_enabled() && nc_is_nano_variant(model->hparams);
 }
 
 // the rows of the indexer cache that this ubatch writes. The attention cache of an SJ-KVaRN context addresses its ring by
@@ -169,6 +205,9 @@ void llama_model_nemochonk::load_arch_tensors(llama_model_loader & ml) {
             ggml_set_nano_q8mv_head_weight(t);
         }
     };
+    // Mark only eligible NemoChonk Nano trunk weights and only when LLAMA_NANO_FUSE_TAIL=1 is active
+    // so flag-off builds keep literal tensor-metadata identity and Flash/MTP never match.
+    const bool mark_nano_tail = llama_model_nano_hc_tail_enabled(this);
 
     // the input embedding is a GET_ROWS tensor: it stays in host RAM unless a preset moves it (8-bit in shipped files)
     tok_embd     = create_tensor(tn(LLM_TENSOR_TOKEN_EMBD,   "weight"), {n_embd, n_vocab}, 0);
@@ -189,6 +228,9 @@ void llama_model_nemochonk::load_arch_tensors(llama_model_loader & ml) {
             l.hc_attn_read  = create_tensor(tn(LLM_TENSOR_HC_ATTN_READ,  "weight", i), {n_stream}, flags);
             l.hc_attn_write = create_tensor(tn(LLM_TENSOR_HC_ATTN_WRITE, "weight", i), {n_stream}, flags);
             l.hc_attn_mix   = create_tensor(tn(LLM_TENSOR_HC_ATTN_MIX,   "weight", i), {n_stream, n_stream}, flags);
+            if (mark_nano_tail) {
+                ggml_set_nano_hc_tail(l.hc_attn_write);
+            }
         } else {
             l.nextn.eh_proj          = create_tensor(tn(LLM_TENSOR_NEXTN_EH_PROJ,          "weight", i), {2*n_embd, n_embd}, flags);
             l.nextn.enorm            = create_tensor(tn(LLM_TENSOR_NEXTN_ENORM,            "weight", i), {n_embd}, flags);
@@ -254,6 +296,9 @@ void llama_model_nemochonk::load_arch_tensors(llama_model_loader & ml) {
             l.hc_ffn_read  = create_tensor(tn(LLM_TENSOR_HC_FFN_READ,  "weight", i), {n_stream}, flags);
             l.hc_ffn_write = create_tensor(tn(LLM_TENSOR_HC_FFN_WRITE, "weight", i), {n_stream}, flags);
             l.hc_ffn_mix   = create_tensor(tn(LLM_TENSOR_HC_FFN_MIX,   "weight", i), {n_stream, n_stream}, flags);
+            if (mark_nano_tail) {
+                ggml_set_nano_hc_tail(l.hc_ffn_write);
+            }
         }
 
         if (!hparams.n_ff_exp(i)) {
@@ -274,6 +319,10 @@ void llama_model_nemochonk::load_arch_tensors(llama_model_loader & ml) {
         }
         // the MTP head of Flash has no shortcut: its routed experts read the same input as the shared one
         l.ffn_pre_exp_norm = create_tensor(tn(LLM_TENSOR_FFN_PRE_EXP_NORM, "weight", i), {n_embd}, flags | (is_mtp ? TENSOR_NOT_REQUIRED : 0));
+        if (!is_mtp && mark_nano_tail) {
+            ggml_set_nano_hc_tail(l.attn_norm);
+            ggml_set_nano_hc_tail(l.ffn_pre_exp_norm);
+        }
         l.ffn_gate_inp     = create_tensor(tn(LLM_TENSOR_FFN_GATE_INP,     "weight", i), {n_embd, n_expert}, flags);
         l.ffn_exp_probs_b  = create_tensor(tn(LLM_TENSOR_FFN_EXP_PROBS_B,  "bias",   i), {n_expert}, flags);
         l.ffn_latent_down  = create_tensor(tn(LLM_TENSOR_FFN_LATENT_DOWN,  "weight", i), {n_embd, d}, flags);
@@ -620,8 +669,20 @@ llama_model_nemochonk::graph::graph(const llm_graph_params & params) :
 
     // three residual streams, all starting from the embedding. Read: one scalar per stream, then the layer norm. Write: the
     // streams keep their own residual (a diagonal 3 x 3) plus the layer update scaled by one scalar per stream.
-    // streams are [n_stream, n_embd*n_tokens]: the stream index runs fastest
     const int64_t n_stream = hparams.dsv4_hc_mult;
+    // [NANO-CLIMB Unit B] LLAMA_NANO_FUSE_TAIL=1 (default OFF): N=1 decode only. Emits the two independent MoE
+    // pre-attention/shortcut reads before both RMSNorms so {RMS_NORM_0, MUL_0, RMS_NORM_1, MUL_1} are strictly
+    // adjacent for the bit-exact 2-CTA dual RMSNorm kernel; residual write+add fuses directly on the unchanged
+    // {MUL_MAT(w, u), ADD} pattern. Flag-off and N > 1 keep the exact unmodified plain graph.
+    const bool fuse_tail_n1 = n_tokens == 1 && llama_model_nano_hc_tail_enabled(&model);
+    if (fuse_tail_n1 && !is_reserve) {
+        static std::atomic<int> logged{-1};
+        if (llama_log_once(logged)) {
+            LLAMA_LOG_INFO("%s: [NANO-TAIL] LLAMA_NANO_FUSE_TAIL=1 (N=1): bit-exact write_add + dual_rms_norm scheduling active\n", __func__);
+        }
+    }
+
+    // streams are [n_stream, n_embd*n_tokens]: the stream index runs fastest
     auto * streams = ggml_repeat_4d(ctx0, ggml_reshape_2d(ctx0, x, 1, n_embd*n_tokens), n_stream, n_embd*n_tokens, 1, 1);
     auto read = [&](ggml_tensor * weights, ggml_tensor * norm, int il) {
         auto * sum = build_lora_mm(weights, streams);
@@ -635,11 +696,25 @@ llama_model_nemochonk::graph::graph(const llm_graph_params & params) :
 
     for (int il = 0; il < n_layer; ++il) {
         const auto & l = model.layers[il];
-        auto * cur      = read(l.hc_attn_read, l.attn_norm, il);
-        // the shortcut reads the streams before the attention update of this layer
-        auto * shortcut = l.hc_moe_read ? read(l.hc_moe_read, l.ffn_pre_exp_norm, il) : nullptr;
-        cb(cur, "attn_norm", il);
-        ggml_build_forward_expand(gf, cur);
+        ggml_tensor * cur      = nullptr;
+        ggml_tensor * shortcut = nullptr;
+        if (fuse_tail_n1 && l.hc_moe_read != nullptr) {
+            auto * ra = ggml_reshape_2d(ctx0, build_lora_mm(l.hc_attn_read, streams), n_embd, n_tokens);
+            auto * rs = ggml_reshape_2d(ctx0, build_lora_mm(l.hc_moe_read,  streams), n_embd, n_tokens);
+            ggml_build_forward_expand(gf, ra);
+            ggml_build_forward_expand(gf, rs);
+            cur      = build_norm(ra, l.attn_norm,        nullptr, LLM_NORM_RMS, il);
+            shortcut = build_norm(rs, l.ffn_pre_exp_norm, nullptr, LLM_NORM_RMS, il);
+            cb(cur, "attn_norm", il);
+            ggml_build_forward_expand(gf, cur);
+            ggml_build_forward_expand(gf, shortcut);
+        } else {
+            cur      = read(l.hc_attn_read, l.attn_norm, il);
+            // the shortcut reads the streams before the attention update of this layer
+            shortcut = l.hc_moe_read ? read(l.hc_moe_read, l.ffn_pre_exp_norm, il) : nullptr;
+            cb(cur, "attn_norm", il);
+            ggml_build_forward_expand(gf, cur);
+        }
         // fork (NANOPF): router-first expert prefetch. The router reads the shortcut, which is the residual stream as the
         // previous layer left it, so its logits are exact before this layer's attention starts. The prefetch node picks the
         // experts of this layer that are not in the VRAM cache and queues their upload on the cache's copy stream, which then

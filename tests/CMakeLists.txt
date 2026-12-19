@@ -1331,6 +1331,13 @@ if (GGML_CPU)
     llama_test(test-nano-mmid2-cpu LABEL "main;cpu")
 endif()
 
+# Pure-CPU verification harness for NANO-CLIMB Unit B helpers (flag parsing, view-chain provenance, edge guards, cache key)
+add_executable(test-nano-hc-tail-cpu test-nano-hc-tail-cpu.cpp)
+target_link_libraries(test-nano-hc-tail-cpu PRIVATE ggml-base)
+target_include_directories(test-nano-hc-tail-cpu PRIVATE ${PROJECT_SOURCE_DIR}/ggml/src/ggml-cuda ${PROJECT_SOURCE_DIR}/ggml/src)
+target_compile_features(test-nano-hc-tail-cpu PRIVATE cxx_std_17)
+llama_test(test-nano-hc-tail-cpu LABEL "main;cpu")
+
 # Split-head LSA parity harness (runs on 2 CUDA GPUs if present, else 2 CPU backends via meta device)
 add_executable(test-lsa-headsplit test-lsa-headsplit.cpp)
 target_link_libraries(test-lsa-headsplit PRIVATE ggml ggml-base)

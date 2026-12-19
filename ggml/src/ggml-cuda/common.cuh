@@ -1539,6 +1539,45 @@ struct ggml_cuda_graph {
     int mm_prov_checked_nodes = -1; // node count for mm_prov_watch (-1 = unset)
     std::vector<std::pair<int, uint16_t>> mm_prov_watch; // (node_idx, prov) for MUL_MAT / MUL_MAT_ID nodes
     uint64_t nvfp4p_generation = 0; // GGML_CUDA_NVFP4_PLANAR: layout change invalidation
+    // [NANO-CLIMB Unit B] Effective provenance + event-plan watch (pending warmup vs committed capture)
+    // and verified captured kernel counts.
+    struct nano_hc_tail_watch_entry {
+        int      node_idx;
+        uint32_t state;
+    };
+    struct nano_hc_tail_identity {
+        std::vector<nano_hc_tail_watch_entry> watch;
+        int      n_nodes   = -1;
+        uint64_t event_sig = 0;
+        bool     valid     = false;
+
+        void reset() {
+            watch.clear();
+            n_nodes   = -1;
+            event_sig = 0;
+            valid     = false;
+        }
+        bool operator==(const nano_hc_tail_identity & o) const {
+            if (valid != o.valid || n_nodes != o.n_nodes || event_sig != o.event_sig ||
+                    watch.size() != o.watch.size()) {
+                return false;
+            }
+            for (size_t k = 0; k < watch.size(); ++k) {
+                if (watch[k].node_idx != o.watch[k].node_idx || watch[k].state != o.watch[k].state) {
+                    return false;
+                }
+            }
+            return true;
+        }
+        bool operator!=(const nano_hc_tail_identity & o) const {
+            return !(*this == o);
+        }
+    };
+    nano_hc_tail_identity nano_hc_tail_seen;
+    nano_hc_tail_identity nano_hc_tail_captured;
+    int64_t nano_hc_write_add_captured  = 0;
+    int64_t nano_dual_rms_norm_captured = 0;
+    bool    nano_hc_tail_counts_valid   = false; // true iff graph kernel inspection succeeded across all chunks
 
     bool is_enabled() const {
         static const bool disable_cuda_graphs_due_to_env = ggml_cuda_graphs_disabled_by_env();
@@ -1739,6 +1778,8 @@ struct ggml_backend_cuda_context {
     uint64_t nano_mmid2_fires[8] = {};
 
     int device;
+    std::atomic<int> nano_tail_test_fault{0};
+    ggml_backend_dev_t backend_dev = nullptr; // cached device handle (avoids registry mutex in hot fusion matchers)
     std::string name;
     cudaEvent_t copy_event = nullptr;
 
@@ -1997,6 +2038,8 @@ struct ggml_backend_cuda_context {
         int64_t ai_mmv_group_spec    = 0;   // [OPT9] grouped AI+ mmv launches at 9..32 tokens
         int64_t cuda_graph_replays = 0;   // CUDA graph launches that replayed without a re-capture [KAIFUSE test]
         int64_t top_k_mr = 0;             // fork: TOP_K nodes captured with one radix sort per row
+        int64_t cuda_graph_captures = 0;  // CUDA graph captures completed by this context
+        int64_t cuda_graph_chunked_captures = 0; // CUDA graph captures that split into >= 2 chunks by this context
         int64_t exl3_ffn_bridge = 0; // EXL3 gate/up -> SwiGLU -> down runs through ggml_cuda_exl3_ffn_bridge [#74]
         int64_t exl3_fold_norm = 0;  // RMS_NORM+MUL that also wrote the EXL3 consumer's glued input [#136]
         int64_t exl3_fold_add  = 0;  // EXL3 glue_outs that added the residual ADD [#136]
@@ -2034,6 +2077,18 @@ struct ggml_backend_cuda_context {
         int64_t ink_mmgroup          = 0;   // [INKGLUE] grouped Q8_0 decode mat-vec launches
         int64_t ink_normq            = 0;   // [INKGLUE] fused RMS_NORM+MUL + grouped Q8_0 launches
         int64_t shared_expert_glu    = 0;   // fused routed + shared-expert MMVQ+GLU launches
+        int64_t nano_hc_write_add  = 0;     // [NANO-CLIMB Unit B] eager/capture dispatches of nano_hc_write_add_f32 by this context
+        int64_t nano_dual_rms_norm = 0;     // [NANO-CLIMB Unit B] eager/capture dispatches of nano_dual_rms_norm_mul_f32 by this context
+        int64_t nano_hc_write_add_capture  = 0; // [NANO-CLIMB Unit B] nano_hc_write_add_f32 kernel nodes verified in captured CUDA graphs
+        int64_t nano_dual_rms_norm_capture = 0; // [NANO-CLIMB Unit B] nano_dual_rms_norm_mul_f32 kernel nodes verified in captured CUDA graphs
+        int64_t nano_hc_write_add_replay   = 0; // [NANO-CLIMB Unit B] replayed launches of captured nano_hc_write_add_f32 kernels
+        int64_t nano_dual_rms_norm_replay  = 0; // [NANO-CLIMB Unit B] replayed launches of captured nano_dual_rms_norm_mul_f32 kernels
+        int64_t nano_hc_tail_capture_invalid = 0; // [NANO-CLIMB Unit B] captures where graph kernel inspection failed (counts unknown)
+        int64_t nano_hc_tail_replay_invalid  = 0; // [NANO-CLIMB Unit B] replays of a captured graph whose kernel counts are unknown
+        int64_t concurrent_event_joins     = 0;
+        int64_t concurrent_event_forks     = 0; // [NANO-CLIMB Unit B] concurrent-stream fork launches executed by this context
+        int64_t cuda_graph_share_attaches = 0;
+        int64_t cuda_graph_capture_failures = 0;
     } fusion_stats;
     // Landing slots for paged-in experts. One slab per expert tensor, n_slots experts wide; the
     // address table is pointed at a slot instead of at the expert's home address once it is copied.
@@ -2253,7 +2308,8 @@ struct ggml_backend_cuda_context {
 
     cudaStream_t stream() { return stream(device, curr_stream_no); }
 
-    ggml_cuda_stream_context & stream_context() { return concurrent_stream_context; }
+    ggml_cuda_stream_context &       stream_context()       { return concurrent_stream_context; }
+    const ggml_cuda_stream_context & stream_context() const { return concurrent_stream_context; }
 
     cublasHandle_t cublas_handle() {
         if (auto & sb = shared_blas[device][curr_stream_no]) {

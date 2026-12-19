@@ -4172,6 +4172,12 @@ private:
                 add("sj_kvarn_seal_iters", std::to_string(seal_iters));
             }
         }
+        if (llama_model_nano_hc_tail_enabled(model_tgt) || llama_model_nano_hc_tail_enabled(model_dft)) {
+            add("LLAMA_NANO_FUSE_TAIL", "1");
+            if (const char * rv = getenv("GGML_CUDA_RMS_NORM_VEC"); rv != nullptr && atoi(rv) != 0) {
+                add("GGML_CUDA_RMS_NORM_VEC", "1");
+            }
+        }
         if (getenv("TURBO_INNERQ")) {
             // InnerQ calibrates a per-process scale: states written by another process are not comparable
             add("innerq_process", std::to_string((long long) std::chrono::steady_clock::now().time_since_epoch().count()));
