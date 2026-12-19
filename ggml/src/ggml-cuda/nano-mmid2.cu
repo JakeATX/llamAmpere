@@ -163,8 +163,479 @@ static void nano_mmid2_set_carveout_once(
     dev_mask.fetch_or(bit, std::memory_order_release);
 }
 
-static bool nano_mmid2_launch_mxfp4_small(ggml_backend_cuda_context &, const ggml_tensor *, const ggml_tensor *, const ggml_tensor *, ggml_tensor *, bool) {
-    return false;
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+
+static __device__ __forceinline__ uint64_t nano_l2_evict_first() {
+    uint64_t p;
+    asm volatile("createpolicy.fractional.L2::evict_first.b64 %0, 1.0;" : "=l"(p));
+    return p;
+}
+
+static __device__ __forceinline__ void nano_cp_async_cg16_ef(uint32_t sm_addr, const void * src_gmem, uint64_t policy) {
+    asm volatile("cp.async.cg.shared.global.L2::cache_hint [%0], [%1], 16, %2;"
+        :: "r"(sm_addr), "l"(src_gmem), "l"(policy) : "memory");
+}
+
+static __device__ __forceinline__ void nano_cp_async_commit() {
+    asm volatile("cp.async.commit_group;" ::: "memory");
+}
+
+template <int N>
+static __device__ __forceinline__ void nano_cp_async_wait() {
+    asm volatile("cp.async.wait_group %0;" :: "n"(N) : "memory");
+}
+
+[[maybe_unused]]
+static __device__ __forceinline__ void nano_warpsync_all() {
+    asm volatile("bar.warp.sync 0xffffffff;" ::: "memory");
+}
+
+// 6-PRMT register-constant MXFP4 E2M1 decoder matching swizzled Q8_1 activations:
+//   .x = [lut(lo0), lut(hi0), lut(lo1), lut(hi1)]
+//   .y = [lut(lo2), lut(hi2), lut(lo3), lut(hi3)]
+static __device__ __forceinline__ int2 nano_mxfp4_decode_interleaved(uint32_t q4) {
+    const uint32_t sel = 0x32103210u | ((q4 & 0x88888888u) >> 1);
+    const uint32_t l0  = __byte_perm(NANO_MXFP4_LUT_W0, NANO_MXFP4_LUT_W1, q4);
+    const uint32_t h0  = __byte_perm(NANO_MXFP4_LUT_W2, NANO_MXFP4_LUT_W3, q4);
+    const uint32_t l1  = __byte_perm(NANO_MXFP4_LUT_W0, NANO_MXFP4_LUT_W1, q4 >> 16);
+    const uint32_t h1  = __byte_perm(NANO_MXFP4_LUT_W2, NANO_MXFP4_LUT_W3, q4 >> 16);
+    return make_int2((int) __byte_perm(l0, h0, sel), (int) __byte_perm(l1, h1, sel >> 16));
+}
+
+// Branchless 4-byte-aligned SMEM extraction for half of a 17-byte block_mxfp4.
+// Caller guarantees sb_u32 is 4-byte aligned and has at least 4 bytes of padding past the strip end.
+static __device__ __forceinline__ void nano_mxfp4_extract_half(
+        const uint32_t * __restrict__ sb_u32, int local_blk, int half_idx,
+        uint8_t & e_out, uint32_t & q4_0_out, uint32_t & q4_1_out) {
+    const int off_b = local_blk * NANO_MXFP4_BLK_BYTES;
+    const int w_e   = off_b >> 2;
+    const int r_e   = off_b & 3;
+    e_out = (uint8_t) ((sb_u32[w_e] >> (r_e * 8)) & 0xFFu);
+
+    const int off_q = off_b + 1 + 8 * half_idx;
+    const int w_q   = off_q >> 2;
+    const uint32_t sh_q = (uint32_t) ((off_q & 3) * 8);
+    const uint32_t u0 = sb_u32[w_q + 0];
+    const uint32_t u1 = sb_u32[w_q + 1];
+    const uint32_t u2 = sb_u32[w_q + 2];
+    q4_0_out = __funnelshift_r(u0, u1, sh_q);
+    q4_1_out = __funnelshift_r(u1, u2, sh_q);
+}
+
+// Inline single-warp Q8_1 quantization into swizzled SMEM layout (bit-exact to quantize_q8_1_elem<false>).
+static __device__ __forceinline__ void nano_quantize_q8_1_swizzled_warp(
+        const float * __restrict__ x_blk, int8_t * __restrict__ s_qs, half * __restrict__ s_d, int lane) {
+    const float xi = __ldg(x_blk + lane);
+    float amax = fabsf(xi);
+    amax = warp_reduce_max<32>(amax);
+    const float  d = amax / 127.0f;
+    const int8_t q = (amax == 0.0f) ? (int8_t) 0 : (int8_t) roundf(xi / d);
+    s_qs[2 * (lane & 15) + (lane >> 4)] = q;
+    if (lane == 0) {
+        *s_d = __float2half_rn(d);
+    }
+}
+
+static __device__ __forceinline__ int32_t nano_read_exp(
+        const int32_t * __restrict__ ids, int route_idx, int n_ids, int ids_stride, bool ids_contig) {
+    if (ids_contig) {
+        return __ldg(ids + route_idx);
+    }
+    const int s = route_idx % n_ids;
+    const int t = route_idx / n_ids;
+    return __ldg(ids + (int64_t) t * ids_stride + s);
+}
+
+// Warp-ballot leader check over [0, r0) for n_routes <= 128.
+// Returns true iff no earlier route < r0 shares expert `eid`.
+static __device__ __forceinline__ bool nano_is_route_leader(
+        const int32_t * __restrict__ ids, int r0, int32_t eid,
+        int n_ids, int ids_stride, bool ids_contig, int lane) {
+    for (int base = 0; base < r0; base += 32) {
+        const int j = base + lane;
+        const bool dup = (j < r0) && (nano_read_exp(ids, j, n_ids, ids_stride, ids_contig) == eid);
+        if (__any_sync(0xffffffffu, dup)) {
+            return false;
+        }
+    }
+    return true;
+}
+
+// Warp-0 parallel ballot collection of all routes in [r0, n_routes) matching `eid` (n_routes <= 128).
+static __device__ __forceinline__ int nano_collect_matching_routes(
+        const int32_t * __restrict__ ids, int r0, int n_routes, int32_t eid,
+        int n_ids, int ids_stride, bool ids_contig, int lane, int * __restrict__ s_routes) {
+    int acc = 0;
+    for (int base = r0; base < n_routes; base += 32) {
+        const int j = base + lane;
+        const bool hit = (j < n_routes) && (nano_read_exp(ids, j, n_ids, ids_stride, ids_contig) == eid);
+        const uint32_t mask = __ballot_sync(0xffffffffu, hit);
+        if (hit) {
+            const int pos = acc + __popc(mask & ((1u << lane) - 1u));
+            s_routes[pos] = j;
+        }
+        acc += __popc(mask);
+    }
+    return acc;
+}
+
+#endif // __CUDA_ARCH__ >= 800
+
+// =================================================================================================
+// LEVER 1: MXFP4 Small-K Routed-Expert Kernel (K % 256 == 0, nb < 64, even M)
+//   - Specializes NB_CONST == 24 (K=768 UP): 100%-active paired-row warp compute, 32 rows/CTA
+//     (4 double-buffered 8-row cp.async.cg.16 strips = 3,264 B/strip)
+//   - General NB_CONST == 0 (nb in {8,16,32,40,48,56}): 16 rows/CTA (4 x 4-row strips)
+//   - Single launch (inline swizzled Q8_1 quantization), 6-PRMT register-constant E2M1 LUT
+//   - 0-ULP bit-exact to mul_mat_vec_q (N=1) and mul_mat_vec_q_moe (N=2..7), and serves N=8 directly
+// =================================================================================================
+template <int NB_CONST, bool MULTI_TOK>
+__global__ void __launch_bounds__(128, MULTI_TOK ? 6 : 8)
+k_nano_mxfp4_small(
+        const uint8_t * __restrict__ W,
+        const float   * __restrict__ X,
+        const int32_t * __restrict__ ids,
+        float         * __restrict__ Y,
+        int M, int nb_arg, int n_exp, int n_ids, int n_tok, int ne11,
+        int64_t w_nb2, int64_t x_s1, int64_t x_s2,
+        int64_t y_s1, int64_t y_s2, int ids_stride) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    constexpr int NWARPS     = 4;
+    constexpr int FC         = MULTI_TOK ? 4 : 1;
+    constexpr int ROWS_BATCH = (NB_CONST == 24) ? 8 : 4;
+    constexpr int NBATCHES   = 4;
+    constexpr int ROWS_CTA   = ROWS_BATCH * NBATCHES; // 32 for K=768, 16 for general small-K
+    constexpr int MAX_NB     = (NB_CONST > 0) ? NB_CONST : 56;
+    constexpr int STRIP_MAXB = (NB_CONST == 24) ? (8 * 24 * NANO_MXFP4_BLK_BYTES) : (4 * 56 * NANO_MXFP4_BLK_BYTES);
+    constexpr int STRIP_PAD  = STRIP_MAXB + 16; // +16B guard so branchless funnelshift u2 stays in SMEM
+
+    const int nb         = (NB_CONST > 0) ? NB_CONST : nb_arg;
+    const int row0       = (int) blockIdx.x * ROWS_CTA;
+    const int r0         = (int) blockIdx.y;
+    const int n_routes   = n_ids * n_tok;
+    if (row0 >= M || r0 >= n_routes) {
+        return;
+    }
+
+    const int tid  = threadIdx.x;
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+    const bool ids_contig = (ids_stride == n_ids);
+
+    const int32_t eid = nano_read_exp(ids, r0, n_ids, ids_stride, ids_contig);
+
+    // Invalid/skipped route check MUST happen before deduplication so every skipped slot zeroes its own dst rows.
+    if (eid < 0 || eid >= n_exp) {
+        const int s0 = r0 % n_ids;
+        const int t0 = r0 / n_ids;
+        float * y_dst = Y + (int64_t) s0 * y_s1 + (int64_t) t0 * y_s2 + row0;
+        for (int r = tid; r < ROWS_CTA && (row0 + r) < M; r += NWARPS * 32) {
+            y_dst[r] = 0.0f;
+        }
+        return;
+    }
+
+    if (!nano_is_route_leader(ids, r0, eid, n_ids, ids_stride, ids_contig, lane)) {
+        return;
+    }
+
+    __shared__ __align__(16) uint8_t       s_w[2][STRIP_PAD];
+    __shared__ __align__(16) int8_t        s_xq[FC][MAX_NB][32];
+    __shared__               half          s_xd[FC][MAX_NB];
+    __shared__               int           s_routes[NANO_MMID2_MAX_ROUTES];
+    __shared__               const float * s_xptrs[FC];
+    __shared__               int64_t       s_yoff[FC];
+    __shared__               int           s_total_m;
+
+    if (warp == 0) {
+        const int cnt = nano_collect_matching_routes(ids, r0, n_routes, eid, n_ids, ids_stride, ids_contig, lane, s_routes);
+        if (lane == 0) {
+            s_total_m = cnt;
+        }
+    }
+    __syncthreads();
+
+    const int total_m   = s_total_m;
+    const int K         = nb * NANO_MXFP4_QK;
+    const int row_bytes = nb * NANO_MXFP4_BLK_BYTES;
+    const uint8_t * exp_base = W + (int64_t) eid * w_nb2 + (int64_t) row0 * row_bytes;
+    const uint64_t l2_pol    = nano_l2_evict_first();
+
+    const int rows_cta_eff = min(ROWS_CTA, M - row0);
+    const int n_batches    = (rows_cta_eff + ROWS_BATCH - 1) / ROWS_BATCH;
+
+    const uint32_t sm_w0 = static_cast<uint32_t>(__cvta_generic_to_shared(&s_w[0][0]));
+    const uint32_t sm_w1 = static_cast<uint32_t>(__cvta_generic_to_shared(&s_w[1][0]));
+
+    auto issue_batch = [&](int b_idx, uint32_t sm_base) {
+        const int r_off  = b_idx * ROWS_BATCH;
+        const int r_cnt  = min(ROWS_BATCH, rows_cta_eff - r_off);
+        const int nbytes = r_cnt * row_bytes; // always a multiple of 16 (even r_cnt, row_bytes % 8 == 0)
+        const uint8_t * gsrc = exp_base + (int64_t) r_off * row_bytes;
+        for (int off = tid * 16; off < nbytes; off += (NWARPS * 32) * 16) {
+            nano_cp_async_cg16_ef(sm_base + (uint32_t) off, gsrc + off, l2_pol);
+        }
+        nano_cp_async_commit();
+    };
+
+    for (int done = 0; done < total_m; done += FC) {
+        const int nc = min(FC, total_m - done);
+
+        // Publish active route pointers in SMEM (uniform across CTA -> 0 stack, saves 16 regs/thread)
+        if (tid < nc) {
+            const int rt     = s_routes[done + tid];
+            const int rs     = rt % n_ids;
+            const int rt_tok = rt / n_ids;
+            s_yoff[tid]  = (int64_t) rs * y_s1 + (int64_t) rt_tok * y_s2;
+            s_xptrs[tid] = X + (int64_t) (rs % ne11) * x_s1 + (int64_t) rt_tok * x_s2;
+        }
+        __syncthreads();
+
+        // Inline swizzled Q8_1 quantization of nc * nb blocks across all 4 warps
+        const int total_qblks = nc * nb;
+        for (int qb = warp; qb < total_qblks; qb += NWARPS) {
+            const int j   = qb / nb;
+            const int blk = qb - j * nb;
+            nano_quantize_q8_1_swizzled_warp(s_xptrs[j] + (int64_t) blk * 32, s_xq[j][blk], &s_xd[j][blk], lane);
+        }
+
+        // Overlap batch 0 weight fetch with quantization sync
+        issue_batch(0, sm_w0);
+
+        for (int b = 0; b < n_batches; ++b) {
+            const int slot = b & 1;
+            const uint32_t nxt_sm = (slot == 0) ? sm_w1 : sm_w0;
+            if (b + 1 < n_batches) {
+                issue_batch(b + 1, nxt_sm);
+                nano_cp_async_wait<1>();
+            } else {
+                nano_cp_async_wait<0>();
+            }
+            __syncthreads();
+
+            const int r_off = b * ROWS_BATCH;
+            const int r_cnt = min(ROWS_BATCH, rows_cta_eff - r_off);
+            const uint8_t * sb = &s_w[slot][0];
+
+            if constexpr (NB_CONST == 24) {
+                // 4 warps x 2 rows/warp = 8 rows per batch; 100% active lanes across all 24 blocks!
+                const int lrA = warp * 2;
+                if (lrA < r_cnt) {
+                    const uint32_t * wA = reinterpret_cast<const uint32_t *>(sb + lrA * (24 * NANO_MXFP4_BLK_BYTES));
+                    const uint32_t * wB = reinterpret_cast<const uint32_t *>(sb + (lrA + 1) * (24 * NANO_MXFP4_BLK_BYTES));
+                    const int b_lo     = lane >> 1; // 0..15
+                    const int half_idx = lane & 1;  // 0 or 1
+
+                    float tA0[FC];
+                    float tB0[FC];
+                    float tTail[FC];
+
+                    // Stage 0: row A blocks 0..15 (32 active lanes)
+                    {
+                        uint8_t e; uint32_t q0, q1;
+                        nano_mxfp4_extract_half(wA, b_lo, half_idx, e, q0, q1);
+                        const int2 v0 = nano_mxfp4_decode_interleaved(q0);
+                        const int2 v1 = nano_mxfp4_decode_interleaved(q1);
+                        const float de = ggml_cuda_e8m0_to_fp32(e) * 0.5f;
+#pragma unroll
+                        for (int j = 0; j < FC; ++j) {
+                            if (j < nc) {
+                                const int4 x4 = *reinterpret_cast<const int4 *>(s_xq[j][b_lo] + half_idx * 16);
+                                int sumi = ggml_cuda_dp4a(v0.x, x4.x, 0);
+                                sumi     = ggml_cuda_dp4a(v0.y, x4.y, sumi);
+                                sumi     = ggml_cuda_dp4a(v1.x, x4.z, sumi);
+                                sumi     = ggml_cuda_dp4a(v1.y, x4.w, sumi);
+                                const float d = de * __half2float(s_xd[j][b_lo]);
+                                tA0[j] = d * sumi;
+                            }
+                        }
+                    }
+
+                    // Stage 1: row B blocks 0..15 (32 active lanes)
+                    {
+                        uint8_t e; uint32_t q0, q1;
+                        nano_mxfp4_extract_half(wB, b_lo, half_idx, e, q0, q1);
+                        const int2 v0 = nano_mxfp4_decode_interleaved(q0);
+                        const int2 v1 = nano_mxfp4_decode_interleaved(q1);
+                        const float de = ggml_cuda_e8m0_to_fp32(e) * 0.5f;
+#pragma unroll
+                        for (int j = 0; j < FC; ++j) {
+                            if (j < nc) {
+                                const int4 x4 = *reinterpret_cast<const int4 *>(s_xq[j][b_lo] + half_idx * 16);
+                                int sumi = ggml_cuda_dp4a(v0.x, x4.x, 0);
+                                sumi     = ggml_cuda_dp4a(v0.y, x4.y, sumi);
+                                sumi     = ggml_cuda_dp4a(v1.x, x4.z, sumi);
+                                sumi     = ggml_cuda_dp4a(v1.y, x4.w, sumi);
+                                const float d = de * __half2float(s_xd[j][b_lo]);
+                                tB0[j] = d * sumi;
+                            }
+                        }
+                    }
+
+                    // Stage 2: lanes 0..15 compute row A blocks 16..23; lanes 16..31 compute row B blocks 16..23
+                    {
+                        const uint32_t * w_tail = (lane < 16) ? wA : wB;
+                        const int b_hi = 16 + ((lane & 15) >> 1);
+                        uint8_t e; uint32_t q0, q1;
+                        nano_mxfp4_extract_half(w_tail, b_hi, half_idx, e, q0, q1);
+                        const int2 v0 = nano_mxfp4_decode_interleaved(q0);
+                        const int2 v1 = nano_mxfp4_decode_interleaved(q1);
+                        const float de = ggml_cuda_e8m0_to_fp32(e) * 0.5f;
+#pragma unroll
+                        for (int j = 0; j < FC; ++j) {
+                            if (j < nc) {
+                                const int4 x4 = *reinterpret_cast<const int4 *>(s_xq[j][b_hi] + half_idx * 16);
+                                int sumi = ggml_cuda_dp4a(v0.x, x4.x, 0);
+                                sumi     = ggml_cuda_dp4a(v0.y, x4.y, sumi);
+                                sumi     = ggml_cuda_dp4a(v1.x, x4.z, sumi);
+                                sumi     = ggml_cuda_dp4a(v1.y, x4.w, sumi);
+                                const float d = de * __half2float(s_xd[j][b_hi]);
+                                tTail[j] = d * sumi;
+                            }
+                        }
+                    }
+
+                    // Align row B tail from lanes 16..31 into lanes 0..15 and reproduce exact mul_mat_vec_q / moe sum tree
+                    const int g_rowA = row0 + r_off + lrA;
+#pragma unroll
+                    for (int j = 0; j < FC; ++j) {
+                        if (j < nc) {
+                            const float tB1 = __shfl_xor_sync(0xffffffffu, tTail[j], 16);
+                            float sA = (lane < 16) ? (tA0[j] + tTail[j]) : tA0[j];
+                            float sB = (lane < 16) ? (tB0[j] + tB1)      : tB0[j];
+                            sA = warp_reduce_sum<32>(sA);
+                            sB = warp_reduce_sum<32>(sB);
+                            if (lane == 0) {
+                                Y[s_yoff[j] + g_rowA]     = sA;
+                                Y[s_yoff[j] + g_rowA + 1] = sB;
+                            }
+                        }
+                    }
+                }
+            } else {
+                // General small-K (nb in {8, 16, 32, 40, 48, 56}): 4 warps x 1 row/warp = 4 rows per batch
+                const int lr = warp;
+                if (lr < r_cnt) {
+                    const uint32_t * wR = reinterpret_cast<const uint32_t *>(sb + lr * row_bytes);
+                    const int half_idx = lane & 1;
+                    float acc[FC];
+#pragma unroll
+                    for (int j = 0; j < FC; ++j) {
+                        acc[j] = 0.0f;
+                    }
+                    for (int k0 = 0; k0 < nb; k0 += 16) {
+                        const int blk = k0 + (lane >> 1);
+                        if (blk < nb) {
+                            uint8_t e; uint32_t q0, q1;
+                            nano_mxfp4_extract_half(wR, blk, half_idx, e, q0, q1);
+                            const int2 v0 = nano_mxfp4_decode_interleaved(q0);
+                            const int2 v1 = nano_mxfp4_decode_interleaved(q1);
+                            const float de = ggml_cuda_e8m0_to_fp32(e) * 0.5f;
+#pragma unroll
+                            for (int j = 0; j < FC; ++j) {
+                                if (j < nc) {
+                                    const int4 x4 = *reinterpret_cast<const int4 *>(s_xq[j][blk] + half_idx * 16);
+                                    int sumi = ggml_cuda_dp4a(v0.x, x4.x, 0);
+                                    sumi     = ggml_cuda_dp4a(v0.y, x4.y, sumi);
+                                    sumi     = ggml_cuda_dp4a(v1.x, x4.z, sumi);
+                                    sumi     = ggml_cuda_dp4a(v1.y, x4.w, sumi);
+                                    const float d = de * __half2float(s_xd[j][blk]);
+                                    acc[j] += d * sumi;
+                                }
+                            }
+                        }
+                    }
+                    const int g_row = row0 + r_off + lr;
+#pragma unroll
+                    for (int j = 0; j < FC; ++j) {
+                        if (j < nc) {
+                            const float sum = warp_reduce_sum<32>(acc[j]);
+                            if (lane == 0) {
+                                Y[s_yoff[j] + g_row] = sum;
+                            }
+                        }
+                    }
+                }
+            }
+
+            // Ensure all warps finish reading s_w[slot] before a later iteration overwrites it
+            if (b + 2 < n_batches) {
+                __syncthreads();
+            }
+        }
+        if (done + FC < total_m) {
+            __syncthreads();
+        }
+    }
+    (void) K;
+#else
+    (void) W; (void) X; (void) ids; (void) Y;
+    (void) M; (void) nb_arg; (void) n_exp; (void) n_ids; (void) n_tok; (void) ne11;
+    (void) w_nb2; (void) x_s1; (void) x_s2; (void) y_s1; (void) y_s2; (void) ids_stride;
+#endif
+}
+
+static bool nano_mmid2_launch_mxfp4_small(
+        ggml_backend_cuda_context & ctx,
+        const ggml_tensor * src0,
+        const ggml_tensor * src1,
+        const ggml_tensor * ids,
+        ggml_tensor * dst,
+        bool multi_tok) {
+    const int K        = (int) src0->ne[0];
+    const int M        = (int) src0->ne[1];
+    const int n_exp    = (int) src0->ne[2];
+    const int n_ids    = (int) ids->ne[0];
+    const int n_tok    = (int) ids->ne[1];
+    const int ne11     = (int) src1->ne[1];
+    const int nb       = K / NANO_MXFP4_QK;
+    const int n_routes = n_ids * n_tok;
+
+    const int64_t w_nb2   = (int64_t) src0->nb[2];
+    const int64_t x_s1    = (int64_t) (src1->nb[1] / sizeof(float));
+    const int64_t x_s2    = (int64_t) (src1->nb[2] / sizeof(float));
+    const int64_t y_s1    = (int64_t) (dst->nb[1] / sizeof(float));
+    const int64_t y_s2    = (int64_t) (dst->nb[2] / sizeof(float));
+    const int ids_stride  = (int) (ids->nb[1] / sizeof(int32_t));
+    cudaStream_t stream   = ctx.stream();
+
+    if (nb == 24) {
+        const dim3 grid((unsigned) ((M + 31) / 32), (unsigned) n_routes);
+        if (multi_tok) {
+            static std::atomic<uint32_t> co{0};
+            nano_mmid2_set_carveout_once(co, ctx.device, (const void *) k_nano_mxfp4_small<24, true>,
+                                         (int) cudaSharedmemCarveoutMaxShared, stream);
+            k_nano_mxfp4_small<24, true><<<grid, 128, 0, stream>>>(
+                (const uint8_t *) src0->data, (const float *) src1->data, (const int32_t *) ids->data,
+                (float *) dst->data, M, nb, n_exp, n_ids, n_tok, ne11, w_nb2, x_s1, x_s2, y_s1, y_s2, ids_stride);
+        } else {
+            static std::atomic<uint32_t> co{0};
+            nano_mmid2_set_carveout_once(co, ctx.device, (const void *) k_nano_mxfp4_small<24, false>,
+                                         (int) cudaSharedmemCarveoutMaxShared, stream);
+            k_nano_mxfp4_small<24, false><<<grid, 128, 0, stream>>>(
+                (const uint8_t *) src0->data, (const float *) src1->data, (const int32_t *) ids->data,
+                (float *) dst->data, M, nb, n_exp, n_ids, n_tok, ne11, w_nb2, x_s1, x_s2, y_s1, y_s2, ids_stride);
+        }
+    } else {
+        const dim3 grid((unsigned) ((M + 15) / 16), (unsigned) n_routes);
+        if (multi_tok) {
+            static std::atomic<uint32_t> co{0};
+            nano_mmid2_set_carveout_once(co, ctx.device, (const void *) k_nano_mxfp4_small<0, true>,
+                                         (int) cudaSharedmemCarveoutMaxShared, stream);
+            k_nano_mxfp4_small<0, true><<<grid, 128, 0, stream>>>(
+                (const uint8_t *) src0->data, (const float *) src1->data, (const int32_t *) ids->data,
+                (float *) dst->data, M, nb, n_exp, n_ids, n_tok, ne11, w_nb2, x_s1, x_s2, y_s1, y_s2, ids_stride);
+        } else {
+            static std::atomic<uint32_t> co{0};
+            nano_mmid2_set_carveout_once(co, ctx.device, (const void *) k_nano_mxfp4_small<0, false>,
+                                         (int) cudaSharedmemCarveoutMaxShared, stream);
+            k_nano_mxfp4_small<0, false><<<grid, 128, 0, stream>>>(
+                (const uint8_t *) src0->data, (const float *) src1->data, (const int32_t *) ids->data,
+                (float *) dst->data, M, nb, n_exp, n_ids, n_tok, ne11, w_nb2, x_s1, x_s2, y_s1, y_s2, ids_stride);
+        }
+    }
+    CUDA_CHECK(cudaGetLastError());
+    return true;
 }
 
 static bool nano_mmid2_launch_mxfp4_large(ggml_backend_cuda_context &, const ggml_tensor *, const ggml_tensor *, const ggml_tensor *, ggml_tensor *, bool) {
