@@ -1700,7 +1700,9 @@ static void test_tensor_split_two_device_flag_transition(bool gpu) {
     ggml_tensor * x    = ggml_new_tensor_2d(ctx.get(), GGML_TYPE_F32, K, 1);
     // The meta backend only offers graphs with multiple subgraphs for whole-graph capture.
     ggml_tensor * boundary = ggml_scale(ctx.get(), x, 1.0f);
-    ggml_set_name(boundary, "hydra_brk-0");
+    if (whole) {
+        ggml_set_name(boundary, "hydra_brk-0");
+    }
     ggml_tensor * mm = ggml_mul_mat(ctx.get(), view, boundary);
     ggml_cgraph * cg   = ggml_new_graph_custom(ctx.get(), 16, false);
     ggml_build_forward_expand(cg, mm);
@@ -1719,7 +1721,7 @@ static void test_tensor_split_two_device_flag_transition(bool gpu) {
         for (int r = 0; r < M; ++r) {
             uint8_t * row = weights.data() + r*root->nb[1];
             memcpy(row, &one, sizeof(one));
-            row[sizeof(one) + 1] = 1;
+            row[sizeof(one) + 1] = r < M / 2 ? 1 : 2;
         }
         ggml_backend_tensor_set(root, weights.data(), 0, weights.size());
         for (int d = 0; d < 2; ++d) {
@@ -1778,7 +1780,7 @@ static void test_tensor_split_two_device_flag_transition(bool gpu) {
                     float got[M / 2];
                     ggml_backend_tensor_get(sm, got, 0, sizeof(got));
                     for (float v : got) {
-                        NANO_CHECK(v == sign * (ph.compute ? 1.0f : 0.5f));
+                        NANO_CHECK(v == (d + 1) * sign * (ph.compute ? 1.0f : 0.5f));
                     }
                     if (r == 0) {
                         NANO_CHECK((counter(simple[d], "nano_q8mv_single") > before[d]) == (ph.allowed && !ph.compute));
