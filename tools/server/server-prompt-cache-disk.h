@@ -78,14 +78,18 @@ std::string server_prompt_cache_routing_key(
 
 // Builds the active NANO-CLIMB unit A prompt-cache key segment covering normalized arithmetic
 // switches (without speculative GRAPH_OPT suppression), physical microbatch width, dynamic-ub
-// settings, and backend/device routing (SM count, compiled arch, device eligibility).
+// settings, lossless tensor split / overrides, resolved model tensor-to-device placement, and
+// backend/device routing (SM count, compiled arch, device eligibility).
 // Returns "" when LLAMA_NANO_Q8MV is off or blocked by Q8P, keeping legacy keys byte-identical.
 std::string server_prompt_cache_nano_q8mv_key(
         const common_params & params,
         int32_t n_ubatch_tgt,
         int32_t n_batch_tgt,
         int32_t n_ubatch_dft = 0,
-        const std::string & device_sig_override = "");
+        const llama_model * model_tgt = nullptr,
+        const llama_model * model_dft = nullptr,
+        const std::string & device_sig_override = "",
+        const std::string & placement_sig_override = "");
 
 uint64_t server_prompt_disk_hash(const void * data, size_t n, uint64_t seed = 0xcbf29ce484222325ull);
 

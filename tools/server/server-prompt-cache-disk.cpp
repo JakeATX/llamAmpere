@@ -78,7 +78,10 @@ std::string server_prompt_cache_routing_key(
     return key;
 }
 
-static std::string server_prompt_cache_nano_q8mv_device_sig(const common_params & params) {
+static std::string server_prompt_cache_nano_q8mv_device_sig(const common_params & params, size_t * out_n_gpu_devs = nullptr) {
+    if (out_n_gpu_devs) {
+        *out_n_gpu_devs = 0;
+    }
     if (params.n_gpu_layers == 0) {
         return "cpu_only";
     }
@@ -103,6 +106,9 @@ static std::string server_prompt_cache_nano_q8mv_device_sig(const common_params 
     }
     if (devs.empty()) {
         return "no_gpu";
+    }
+    if (out_n_gpu_devs) {
+        *out_n_gpu_devs = devs.size();
     }
 
     // Map each CUDA device handle to its CUDA ordinal so explicit -dev selections query exact props.
@@ -146,12 +152,42 @@ static std::string server_prompt_cache_nano_q8mv_device_sig(const common_params 
     return sig;
 }
 
+static size_t server_prompt_cache_count_sig_devs(const std::string & sig) {
+    if (sig.empty() || sig == "cpu_only" || sig == "no_gpu") {
+        return 0;
+    }
+    size_t count = 1;
+    int depth = 0;
+    for (char c : sig) {
+        if (c == '(') {
+            ++depth;
+        } else if (c == ')' && depth > 0) {
+            --depth;
+        } else if (c == ',' && depth == 0) {
+            ++count;
+        }
+    }
+    return count;
+}
+
+static std::string server_prompt_cache_unres_nonce(const char * tag) {
+    static std::atomic<uint64_t> seq{0};
+    const uint64_t n = seq.fetch_add(1, std::memory_order_relaxed) + 1;
+    const long long ts = (long long) std::chrono::steady_clock::now().time_since_epoch().count();
+    char buf[96];
+    snprintf(buf, sizeof(buf), "%s:%d:%lld:%" PRIu64, tag, pc_getpid(), ts, n);
+    return std::string(buf);
+}
+
 std::string server_prompt_cache_nano_q8mv_key(
         const common_params & params,
         int32_t n_ubatch_tgt,
         int32_t n_batch_tgt,
         int32_t n_ubatch_dft,
-        const std::string & device_sig_override) {
+        const llama_model * model_tgt,
+        const llama_model * model_dft,
+        const std::string & device_sig_override,
+        const std::string & placement_sig_override) {
     const ggml_nano_q8mv_env_inputs     q8mv_in = ggml_nano_q8mv_read_env_inputs();
     const ggml_nano_q8mv_effective_state q8mv_st = ggml_nano_q8mv_eval_env(&q8mv_in);
     if (!q8mv_st.active) {
@@ -170,7 +206,7 @@ std::string server_prompt_cache_nano_q8mv_key(
     if (q8mv_st.splitk) {
         add("LLAMA_NANO_Q8MV_SPLITK", "1");
     }
-    char eff_buf[256];
+    char eff_buf[512];
     if (ggml_nano_q8mv_format_eff_key(&q8mv_st, eff_buf, sizeof(eff_buf)) > 0) {
         add("nano_q8mv_eff", eff_buf);
     }
@@ -191,7 +227,8 @@ std::string server_prompt_cache_nano_q8mv_key(
         add("nano_q8mv_ub", ub_buf);
     }
 
-    // Backend/device routing & SM-dependent route selection (e.g. cta_sk boundary at 24*nsm).
+    // Backend/device routing, lossless tensor_split, explicit tensor_buft_overrides,
+    // and resolved model tensor/device placement digest.
     std::string dev_val = "ngl=" + std::to_string(params.n_gpu_layers) +
                           ",split=" + std::to_string((int) params.split_mode) +
                           ",main=" + std::to_string(params.main_gpu);
@@ -207,15 +244,65 @@ std::string server_prompt_cache_nano_q8mv_key(
             if (i > 0) {
                 dev_val += '/';
             }
-            char fb[32];
-            snprintf(fb, sizeof(fb), "%g", (double) params.tensor_split[i]);
+            const float f = params.tensor_split[i] == 0.0f ? 0.0f : params.tensor_split[i];
+            uint32_t bits = 0u;
+            memcpy(&bits, &f, sizeof(bits));
+            char fb[16];
+            snprintf(fb, sizeof(fb), "%08x", bits);
             dev_val += fb;
         }
     }
-    dev_val += ",devs=";
-    dev_val += device_sig_override.empty()
-        ? server_prompt_cache_nano_q8mv_device_sig(params)
+    if (!params.tensor_buft_overrides.empty()) {
+        std::string ot;
+        for (const auto & o : params.tensor_buft_overrides) {
+            if (o.pattern == nullptr) {
+                break;
+            }
+            const char * bname = o.buft ? ggml_backend_buft_name(o.buft) : "null";
+            const size_t plen = strlen(o.pattern);
+            const size_t blen = strlen(bname);
+            ot += std::to_string(plen) + ":" + o.pattern + "=" + std::to_string(blen) + ":" + bname + "|";
+        }
+        if (!ot.empty()) {
+            dev_val += ",ot=" + ot;
+        }
+    }
+
+    size_t n_gpu_devs = 0;
+    const std::string dev_sig = device_sig_override.empty()
+        ? server_prompt_cache_nano_q8mv_device_sig(params, &n_gpu_devs)
         : device_sig_override;
+    if (!device_sig_override.empty()) {
+        n_gpu_devs = server_prompt_cache_count_sig_devs(device_sig_override);
+    }
+    dev_val += ",devs=" + dev_sig;
+
+    if (!placement_sig_override.empty()) {
+        dev_val += ",place=" + placement_sig_override;
+    } else if (model_tgt != nullptr) {
+        char pbuf[128];
+        if (llama_model_placement_digest(model_tgt, pbuf, sizeof(pbuf)) > 0) {
+            dev_val += ",place=";
+            dev_val += pbuf;
+        } else {
+            dev_val += ",place=" + server_prompt_cache_unres_nonce("unres_model");
+        }
+        if (model_dft != nullptr) {
+            char dbuf[128];
+            if (llama_model_placement_digest(model_dft, dbuf, sizeof(dbuf)) > 0) {
+                dev_val += ",dplace=";
+                dev_val += dbuf;
+            } else {
+                dev_val += ",dplace=" + server_prompt_cache_unres_nonce("unres_dft");
+            }
+        }
+    } else if (params.n_gpu_layers != 0 && n_gpu_devs > 1 && last_nz < 0) {
+        // Multi-GPU automatic free-memory placement cannot be determined reliably without
+        // inspecting the loaded model; disable persistent cross-process reuse.
+        dev_val += ",place=" + server_prompt_cache_unres_nonce("unres_auto");
+    } else {
+        dev_val += ",place=static";
+    }
     add("nano_q8mv_dev", dev_val);
 
     return k;

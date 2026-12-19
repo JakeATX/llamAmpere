@@ -33,6 +33,7 @@
 
 #include "ggml.h"
 #include "ggml-cpp.h"
+#include "ggml-nano-q8mv.h"
 #include "../ggml/src/ggml-backend-impl.h"
 #include "../ggml/src/ggml-backend-moe-cache.h"
 
@@ -40,6 +41,7 @@
 #include <cassert>
 #include <cctype>
 #include <cfloat>
+#include <cinttypes>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
@@ -5598,6 +5600,92 @@ ggml_backend_dev_t llama_model::dev_output() const {
     return pimpl->dev_output.dev;
 }
 
+int32_t llama_model::placement_digest(char * buf, size_t buf_size) const {
+    if (buf == nullptr || buf_size < 48 || no_alloc() || tensors_by_name.empty()) {
+        return -1;
+    }
+
+    uint64_t h1 = 0xcbf29ce484222325ull;
+    uint64_t h2 = 0x9e3779b97f4a7c15ull;
+    auto feed_bytes = [&](const void * data, size_t n) {
+        const auto * p = static_cast<const uint8_t *>(data);
+        for (size_t i = 0; i < n; ++i) {
+            h1 ^= p[i];
+            h1 *= 0x100000001b3ull;
+            h2 ^= (uint64_t) p[i] + 0x9eu + (h2 >> 12);
+            h2 *= 0x100000001b3ull;
+        }
+    };
+    auto feed_u64 = [&](uint64_t v) {
+        feed_bytes(&v, sizeof(v));
+    };
+    auto feed_str = [&](const char * s) {
+        const char * p = s ? s : "";
+        const size_t n = std::strlen(p);
+        feed_u64((uint64_t) n);
+        feed_bytes(p, n);
+    };
+    auto feed_dev = [&](ggml_backend_dev_t dev) {
+        if (dev == nullptr) {
+            feed_u64(0u);
+            return;
+        }
+        feed_u64(1u);
+        feed_u64((uint64_t) (int) ggml_backend_dev_type(dev));
+        feed_str(ggml_backend_dev_name(dev));
+        feed_str(ggml_backend_dev_description(dev));
+    };
+
+    feed_u64((uint64_t) (int) split_mode());
+    feed_u64((uint64_t) n_gpu_layers());
+    const size_t nd = n_devices();
+    feed_u64((uint64_t) nd);
+    const float * ts = tensor_split();
+    for (size_t i = 0; i < nd; ++i) {
+        const float f = (ts != nullptr && ts[i] != 0.0f) ? ts[i] : 0.0f;
+        uint32_t bits = 0u;
+        std::memcpy(&bits, &f, sizeof(bits));
+        feed_u64((uint64_t) bits);
+    }
+
+    feed_u64((uint64_t) pimpl->dev_layer.size());
+    for (const auto & ld : pimpl->dev_layer) {
+        feed_dev(ld.dev);
+    }
+    feed_dev(pimpl->dev_output.dev);
+
+    std::vector<std::pair<const char *, const ggml_tensor *>> sorted;
+    sorted.reserve(tensors_by_name.size());
+    for (const auto & kv : tensors_by_name) {
+        sorted.emplace_back(kv.first.c_str(), kv.second);
+    }
+    std::sort(sorted.begin(), sorted.end(), [](const auto & a, const auto & b) {
+        return std::strcmp(a.first, b.first) < 0;
+    });
+
+    feed_u64((uint64_t) sorted.size());
+    for (const auto & kv : sorted) {
+        const ggml_tensor * t = kv.second;
+        if (t == nullptr || t->buffer == nullptr) {
+            return -1;
+        }
+        ggml_backend_buffer_type_t buft = ggml_backend_buffer_get_type(t->buffer);
+        ggml_backend_dev_t dev = buft != nullptr ? ggml_backend_buft_get_device(buft) : nullptr;
+        feed_str(kv.first);
+        feed_u64((uint64_t) (int) t->type);
+        feed_u64((uint64_t) (t->flags & (GGML_WEIGHT_FLAG_NANO_Q8MV | GGML_WEIGHT_FLAG_NANO_Q8MV_HEAD)));
+        feed_str(buft != nullptr ? ggml_backend_buft_name(buft) : "null");
+        feed_dev(dev);
+    }
+
+    const int n = std::snprintf(buf, buf_size, "%016" PRIx64 "%016" PRIx64 ":%zu:%zu",
+                                h1, h2, pimpl->dev_layer.size(), sorted.size());
+    if (n <= 0 || (size_t) n >= buf_size) {
+        return -1;
+    }
+    return (int32_t) n;
+}
+
 template<typename F>
 static bool buft_supported(ggml_backend_buffer_type_t buft, ggml_backend_dev_t dev, F & fn) {
     ggml_init_params params = {
@@ -6714,6 +6802,13 @@ ggml_backend_dev_t llama_model_dev_layer(const llama_model * model, int32_t il) 
     } catch (const std::out_of_range &) {
         return nullptr;
     }
+}
+
+int32_t llama_model_placement_digest(const llama_model * model, char * buf, size_t buf_size) {
+    if (model == nullptr) {
+        return -1;
+    }
+    return model->placement_digest(buf, buf_size);
 }
 
 int32_t llama_model_dflash_selector_top_k(const llama_model * model) {

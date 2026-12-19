@@ -4155,7 +4155,9 @@ private:
                 params_base,
                 ctx_tgt ? (int32_t) llama_n_ubatch(ctx_tgt) : params_base.n_ubatch,
                 ctx_tgt ? (int32_t) llama_n_batch(ctx_tgt)  : params_base.n_batch,
-                ctx_dft ? (int32_t) llama_n_ubatch(ctx_dft) : 0);
+                ctx_dft ? (int32_t) llama_n_ubatch(ctx_dft) : 0,
+                model_tgt,
+                model_dft);
         // Effective SJ-KVaRN sealer iterations: emit only when SJ-KVaRN is active and != legacy 16
         if (any_sj_active) {
             int seal_iters = 4;

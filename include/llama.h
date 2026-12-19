@@ -794,6 +794,9 @@ extern "C" {
     LLAMA_API bool    llama_model_sjkv_heads_split(const struct llama_model * model);
     // device that holds the weights of layer il (nullptr if il is out of range)
     LLAMA_API ggml_backend_dev_t llama_model_dev_layer(const struct llama_model * model, int32_t il);
+    // deterministic hex digest of resolved layer/output/tensor device and buffer-type placement;
+    // returns length written (excluding NUL) or -1 if placement is unallocated or cannot be resolved
+    LLAMA_API int32_t llama_model_placement_digest(const struct llama_model * model, char * buf, size_t buf_size);
     LLAMA_API int32_t llama_model_n_layer_swa  (const struct llama_model * model);
     LLAMA_API int32_t llama_model_n_head       (const struct llama_model * model);
     LLAMA_API int32_t llama_model_n_head_kv    (const struct llama_model * model);

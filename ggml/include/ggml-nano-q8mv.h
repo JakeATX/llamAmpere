@@ -323,6 +323,127 @@ static inline int ggml_nano_q8mv_q8tc_mint_env(const char * v) {
     return x < 2 ? 2 : x;
 }
 
+static inline bool ggml_nano_q8mv_eq1_env(const char * v) {
+    // Matches q8tc.cu (Q8TC_IA / Q8TC_PIPE / Q8TC_MU), q8tc-sk.cu, q8tc-wide.cu, q8tc-fwo.cu.
+    return v != NULL && atoi(v) == 1;
+}
+
+static inline int ggml_nano_q8mv_q8tc_db_env(const char * v) {
+    // Matches q8tc-db.cu:16-21 (q8tc_db_mode).
+    return (v != NULL && v[0] != '\0') ? atoi(v) : 0;
+}
+
+static inline int ggml_nano_q8mv_nk_head_path_env(const char * v) {
+    // Matches nk-dense-tc.cu:120-133 (0=auto, 1=tc, 2=grid).
+    if (v == NULL) {
+        return 0;
+    }
+    if (strcmp(v, "tc") == 0) {
+        return 1;
+    }
+    if (strcmp(v, "grid") == 0) {
+        return 2;
+    }
+    return 0;
+}
+
+static inline uint32_t ggml_nano_q8mv_wstable_env(const char * v) {
+    // Matches wstable.cu:8-18 (plus graph-level bit 128 in llama-graph.cpp -> 0x1FFu).
+    if (v == NULL || v[0] == '\0') {
+        return 0u;
+    }
+    char * end = NULL;
+    const unsigned long x = strtoul(v, &end, 0);
+    if (end == v || *end != '\0') {
+        return 0u;
+    }
+    return (uint32_t) (x & 0x1FFu);
+}
+
+// Matches q8tc.cu:38-71 (q8tc_m1_sel) when GGML_CUDA_Q8TC=2.
+// Parses valid "<kind>[lo[-hi]]" entries (kind in {g,o,q,f,d}, lo <= hi), deduplicates and
+// sorts up to 64 selectors for order-independent canonical hashing, and writes count + FNV-1a hash.
+// Unset, empty, or invalid-only strings (e.g. "0") yield count=0, hash=0.
+static inline void ggml_nano_q8mv_q8tc_m1_hash(const char * v, int * out_count, uint64_t * out_hash) {
+    struct q8tc_sel_c { char kind; int lo; int hi; };
+    if (out_count != NULL) { *out_count = 0; }
+    if (out_hash  != NULL) { *out_hash  = 0ull; }
+    if (v == NULL || v[0] == '\0') {
+        return;
+    }
+    struct q8tc_sel_c sels[64];
+    int n_buf = 0;
+    int n_tot = 0;
+    uint64_t overflow_h = 0xcbf29ce484222325ull;
+    const char * p = v;
+    while (*p != '\0') {
+        while (*p == ',' || *p == ' ' || *p == '\t') { ++p; }
+        if (*p == '\0') { break; }
+        struct q8tc_sel_c s;
+        s.kind = *p++;
+        s.lo   = 0;
+        s.hi   = 1 << 30;
+        if (*p >= '0' && *p <= '9') {
+            char * q = NULL;
+            s.lo = s.hi = (int) strtol(p, &q, 10);
+            p = q;
+            if (*p == '-') {
+                const char * h = p + 1;
+                s.hi = (int) strtol(h, &q, 10);
+                s.hi = (q == h) ? (1 << 30) : s.hi;
+                p = q;
+            }
+        }
+        while (*p == ' ' || *p == '\t') { ++p; }
+        const bool kind_ok = (s.kind == 'g' || s.kind == 'o' || s.kind == 'q' || s.kind == 'f' || s.kind == 'd');
+        if (kind_ok && s.lo <= s.hi && (*p == '\0' || *p == ',')) {
+            if (n_buf < 64) {
+                sels[n_buf++] = s;
+            }
+            ++n_tot;
+            overflow_h ^= (uint64_t) (unsigned char) s.kind; overflow_h *= 0x100000001b3ull;
+            overflow_h ^= (uint64_t) (uint32_t) s.lo;        overflow_h *= 0x100000001b3ull;
+            overflow_h ^= (uint64_t) (uint32_t) s.hi;        overflow_h *= 0x100000001b3ull;
+        } else {
+            while (*p != '\0' && *p != ',') { ++p; }
+        }
+        if (*p == ',') { ++p; }
+    }
+    if (n_tot == 0) {
+        return;
+    }
+    if (n_tot > 64) {
+        if (out_count != NULL) { *out_count = n_tot; }
+        if (out_hash  != NULL) { *out_hash  = overflow_h == 0ull ? 1ull : overflow_h; }
+        return;
+    }
+    for (int i = 1; i < n_buf; ++i) {
+        struct q8tc_sel_c cur = sels[i];
+        int j = i - 1;
+        while (j >= 0 && (sels[j].kind > cur.kind ||
+                (sels[j].kind == cur.kind && (sels[j].lo > cur.lo ||
+                 (sels[j].lo == cur.lo && sels[j].hi > cur.hi))))) {
+            sels[j + 1] = sels[j];
+            --j;
+        }
+        sels[j + 1] = cur;
+    }
+    int uniq = 0;
+    uint64_t h = 0xcbf29ce484222325ull;
+    for (int i = 0; i < n_buf; ++i) {
+        if (i > 0 && sels[i].kind == sels[i - 1].kind &&
+                sels[i].lo == sels[i - 1].lo && sels[i].hi == sels[i - 1].hi) {
+            continue;
+        }
+        ++uniq;
+        h ^= (uint64_t) (unsigned char) sels[i].kind; h *= 0x100000001b3ull;
+        h ^= (uint64_t) (uint32_t) sels[i].lo;        h *= 0x100000001b3ull;
+        h ^= (uint64_t) (uint32_t) sels[i].hi;        h *= 0x100000001b3ull;
+    }
+    if (out_count != NULL) { *out_count = uniq; }
+    if (out_hash  != NULL) { *out_hash  = h == 0ull ? 1ull : h; }
+}
+
 struct ggml_nano_q8mv_env_inputs {
     const char * nano_q8mv;
     const char * nano_q8mv_splitk;
@@ -330,7 +451,9 @@ struct ggml_nano_q8mv_env_inputs {
     const char * disable_fusion;
     const char * inkglue;
     const char * inkglue_mmg;
+    const char * inkglue_mmgv;
     const char * inkglue_normq;
+    const char * inkglue_normqv;
     const char * inkglue_deps;
     const char * rms_norm_vec;
     const char * graph_opt;
@@ -339,38 +462,67 @@ struct ggml_nano_q8mv_env_inputs {
     const char * bf16_det_min_n;
     const char * q8a16;
     const char * q8a16_maxt;
+    const char * q8a16_moe;
     const char * q8tc;
     const char * q8tc_mint;
+    const char * q8tc_m1;
+    const char * q8tc_ia;
+    const char * q8tc_pipe;
+    const char * q8tc_db;
+    const char * q8tc_db_ia;
+    const char * q8tc_db_head;
+    const char * q8tc_sk;
+    const char * q8tc_mu;
+    const char * q8tc_w32;
+    const char * q8tc_fusewo;
     const char * nk_dense_tc;
     const char * nk_min_rows;
     const char * nk_max_rows;
     const char * nk_mint;
+    const char * nk_head_path;
+    const char * wstable;
 };
 
 struct ggml_nano_q8mv_effective_state {
-    bool requested;
-    bool q8p_blocked;
-    bool active;
-    bool splitk;
-    bool fuse_on;
-    bool graphs_off;
-    bool gopt_req;
-    bool gopt_eff;
-    bool inkg_on;
-    bool mmg_eff;
-    bool nq_eff;
-    bool inkg_deps;
-    bool rms_norm_vec;
-    int  bf16_det_mode;
-    int  bf16_det_min_n;
-    bool q8a16_on;
-    int  q8a16_maxt;
-    int  q8tc_mode;
-    int  q8tc_mint;
-    bool nk_on;
-    int  nk_min_rows;
-    int  nk_max_rows;
-    int  nk_mint;
+    bool     requested;
+    bool     q8p_blocked;
+    bool     active;
+    bool     splitk;
+    bool     fuse_on;
+    bool     graphs_off;
+    bool     gopt_req;
+    bool     gopt_eff;
+    bool     inkg_on;
+    bool     mmg_eff;
+    bool     mmgv_eff;
+    bool     nq_eff;
+    bool     nqv_eff;
+    bool     inkg_deps;
+    bool     rms_norm_vec;
+    int      bf16_det_mode;
+    int      bf16_det_min_n;
+    bool     q8a16_on;
+    int      q8a16_maxt;
+    bool     q8a16_moe;
+    int      q8tc_mode;
+    int      q8tc_mint;
+    int      q8tc_m1_count;
+    uint64_t q8tc_m1_hash;
+    bool     q8tc_ia;
+    bool     q8tc_pipe;
+    int      q8tc_db;
+    bool     q8tc_db_ia;
+    bool     q8tc_db_head;
+    bool     q8tc_sk;
+    bool     q8tc_mu;
+    bool     q8tc_w32;
+    bool     q8tc_fusewo;
+    bool     nk_on;
+    int      nk_min_rows;
+    int      nk_max_rows;
+    int      nk_mint;
+    int      nk_head_path;
+    uint32_t wstable_mask;
 };
 
 static inline struct ggml_nano_q8mv_env_inputs ggml_nano_q8mv_read_env_inputs(void) {
@@ -381,7 +533,9 @@ static inline struct ggml_nano_q8mv_env_inputs ggml_nano_q8mv_read_env_inputs(vo
     in.disable_fusion   = getenv("GGML_CUDA_DISABLE_FUSION");
     in.inkglue          = getenv("GGML_CUDA_INKGLUE");
     in.inkglue_mmg      = getenv("GGML_CUDA_INKGLUE_MMG");
+    in.inkglue_mmgv     = getenv("GGML_CUDA_INKGLUE_MMGV");
     in.inkglue_normq    = getenv("GGML_CUDA_INKGLUE_NORMQ");
+    in.inkglue_normqv   = getenv("GGML_CUDA_INKGLUE_NORMQV");
     in.inkglue_deps     = getenv("GGML_CUDA_INKGLUE_DEPS");
     in.rms_norm_vec     = getenv("GGML_CUDA_RMS_NORM_VEC");
     in.graph_opt        = getenv("GGML_CUDA_GRAPH_OPT");
@@ -390,12 +544,25 @@ static inline struct ggml_nano_q8mv_env_inputs ggml_nano_q8mv_read_env_inputs(vo
     in.bf16_det_min_n   = getenv("GGML_CUDA_BF16_DET_MIN_N");
     in.q8a16            = getenv("GGML_CUDA_Q8A16");
     in.q8a16_maxt       = getenv("GGML_CUDA_Q8A16_MAXT");
+    in.q8a16_moe        = getenv("GGML_CUDA_Q8A16_MOE");
     in.q8tc             = getenv("GGML_CUDA_Q8TC");
     in.q8tc_mint        = getenv("GGML_CUDA_Q8TC_MINT");
+    in.q8tc_m1          = getenv("GGML_CUDA_Q8TC_M1");
+    in.q8tc_ia          = getenv("GGML_CUDA_Q8TC_IA");
+    in.q8tc_pipe        = getenv("GGML_CUDA_Q8TC_PIPE");
+    in.q8tc_db          = getenv("GGML_CUDA_Q8TC_DB");
+    in.q8tc_db_ia       = getenv("GGML_CUDA_Q8TC_DB_IA");
+    in.q8tc_db_head     = getenv("GGML_CUDA_Q8TC_DB_HEAD");
+    in.q8tc_sk          = getenv("GGML_CUDA_Q8TC_SK");
+    in.q8tc_mu          = getenv("GGML_CUDA_Q8TC_MU");
+    in.q8tc_w32         = getenv("GGML_CUDA_Q8TC_W32");
+    in.q8tc_fusewo      = getenv("GGML_CUDA_Q8TC_FUSEWO");
     in.nk_dense_tc      = getenv("GGML_CUDA_NK_DENSE_TC");
     in.nk_min_rows      = getenv("GGML_CUDA_NK_DENSE_TC_MIN_ROWS");
     in.nk_max_rows      = getenv("GGML_CUDA_NK_DENSE_TC_MAX_ROWS");
     in.nk_mint          = getenv("GGML_CUDA_NK_DENSE_TC_MINT");
+    in.nk_head_path     = getenv("GGML_CUDA_NK_DENSE_TC_HEAD_PATH");
+    in.wstable          = getenv("GGML_CUDA_WSTABLE");
     return in;
 }
 
@@ -420,19 +587,38 @@ static inline struct ggml_nano_q8mv_effective_state ggml_nano_q8mv_eval_env(
     // on borrowed scratch, GDN state_dst writes, or graphs with no concurrent branches).
     st.inkg_on        = st.fuse_on && ggml_nano_q8mv_atoi_def_on(in->inkglue);
     st.mmg_eff        = st.inkg_on && ggml_nano_q8mv_atoi_def_on(in->inkglue_mmg);
+    st.mmgv_eff       = st.inkg_on && ggml_nano_q8mv_atoi_def_on(in->inkglue_mmgv);
     st.rms_norm_vec   = ggml_nano_q8mv_atoi_def_off(in->rms_norm_vec);
     st.nq_eff         = st.inkg_on && ggml_nano_q8mv_atoi_def_on(in->inkglue_normq) && !st.rms_norm_vec;
+    st.nqv_eff        = st.nq_eff && ggml_nano_q8mv_atoi_def_on(in->inkglue_normqv);
     st.inkg_deps      = st.inkg_on && ggml_nano_q8mv_atoi_def_on(in->inkglue_deps);
     st.bf16_det_mode  = ggml_nano_q8mv_bf16_det_mode_env(in->bf16_det);
     st.bf16_det_min_n = st.bf16_det_mode != 0 ? ggml_nano_q8mv_bf16_det_min_n_env(in->bf16_det_min_n) : 0;
     st.q8a16_on       = ggml_nano_q8mv_atoi_def_on(in->q8a16);
     st.q8a16_maxt     = st.q8a16_on ? ggml_nano_q8mv_q8a16_maxt_env(in->q8a16_maxt) : 0;
+    st.q8a16_moe      = st.q8a16_on && ggml_nano_q8mv_atoi_def_off(in->q8a16_moe);
     st.q8tc_mode      = st.q8a16_on ? ggml_nano_q8mv_q8tc_mode_env(in->q8tc) : 0;
     st.q8tc_mint      = st.q8tc_mode != 0 ? ggml_nano_q8mv_q8tc_mint_env(in->q8tc_mint) : 0;
+    if (st.q8tc_mode == 2) {
+        ggml_nano_q8mv_q8tc_m1_hash(in->q8tc_m1, &st.q8tc_m1_count, &st.q8tc_m1_hash);
+    }
+    const bool raw_ia   = ggml_nano_q8mv_eq1_env(in->q8tc_ia);
+    const bool raw_pipe = ggml_nano_q8mv_eq1_env(in->q8tc_pipe);
+    st.q8tc_ia        = st.q8tc_mode == 2 && raw_ia;
+    st.q8tc_pipe      = st.q8tc_mode != 0 && raw_pipe;
+    st.q8tc_db        = st.q8tc_mode != 0 ? ggml_nano_q8mv_q8tc_db_env(in->q8tc_db) : 0;
+    st.q8tc_db_ia     = st.q8tc_mode == 2 && st.q8tc_db != 0 && st.q8tc_ia && ggml_nano_q8mv_atoi_def_off(in->q8tc_db_ia);
+    st.q8tc_db_head   = st.q8tc_mode != 0 && st.q8tc_db != 0 && ggml_nano_q8mv_atoi_def_off(in->q8tc_db_head);
+    st.q8tc_sk        = st.q8tc_mode != 0 && ggml_nano_q8mv_eq1_env(in->q8tc_sk);
+    st.q8tc_mu        = st.q8tc_mode != 0 && ggml_nano_q8mv_eq1_env(in->q8tc_mu);
+    st.q8tc_w32       = st.q8tc_mode != 0 && !raw_ia && !raw_pipe && ggml_nano_q8mv_eq1_env(in->q8tc_w32);
+    st.q8tc_fusewo    = st.q8tc_mode != 0 && st.fuse_on && ggml_nano_q8mv_eq1_env(in->q8tc_fusewo);
     st.nk_on          = ggml_nano_q8mv_nk_enabled_env(in->nk_dense_tc);
     st.nk_min_rows    = st.nk_on ? ggml_nano_q8mv_nk_nonneg_env(in->nk_min_rows, 16385) : 0;
     st.nk_max_rows    = st.nk_on ? ggml_nano_q8mv_nk_nonneg_env(in->nk_max_rows, 0) : 0;
     st.nk_mint        = st.nk_on ? ggml_nano_q8mv_nk_mint_env(in->nk_mint) : 0;
+    st.nk_head_path   = st.nk_on ? ggml_nano_q8mv_nk_head_path_env(in->nk_head_path) : 0;
+    st.wstable_mask   = ggml_nano_q8mv_wstable_env(in->wstable);
     return st;
 }
 
@@ -451,14 +637,23 @@ static inline int ggml_nano_q8mv_format_eff_key(
         return 0;
     }
     return snprintf(buf, buf_size,
-        "f=%d,ng=%d,gopt=%d,inkg=%d,mmg=%d,nq=%d,deps=%d,rmsv=%d,bdet=%d,bmin=%d,a16=%d,a16t=%d,q8tc=%d,q8tct=%d,nk=%d,nkmin=%d,nkmax=%d,nkmint=%d",
+        "f=%d,ng=%d,gopt=%d,inkg=%d,mmg=%d,mmgv=%d,nq=%d,nqv=%d,deps=%d,rmsv=%d,"
+        "bdet=%d,bmin=%d,a16=%d,a16t=%d,a16m=%d,"
+        "q8tc=%d,q8tct=%d,m1=%d:%016llx,ia=%d,pipe=%d,db=%d,dbia=%d,dbh=%d,sk=%d,mu=%d,w32=%d,fwo=%d,"
+        "nk=%d,nkmin=%d,nkmax=%d,nkmint=%d,nkhp=%d,wst=%x",
         (int) st->fuse_on, (int) st->graphs_off, (int) st->gopt_eff,
-        (int) st->inkg_on, (int) st->mmg_eff, (int) st->nq_eff, (int) st->inkg_deps,
+        (int) st->inkg_on, (int) st->mmg_eff, (int) st->mmgv_eff,
+        (int) st->nq_eff, (int) st->nqv_eff, (int) st->inkg_deps,
         (int) st->rms_norm_vec,
         st->bf16_det_mode, st->bf16_det_min_n,
-        (int) st->q8a16_on, st->q8a16_maxt,
+        (int) st->q8a16_on, st->q8a16_maxt, (int) st->q8a16_moe,
         st->q8tc_mode, st->q8tc_mint,
-        (int) st->nk_on, st->nk_min_rows, st->nk_max_rows, st->nk_mint);
+        st->q8tc_m1_count, (unsigned long long) st->q8tc_m1_hash,
+        (int) st->q8tc_ia, (int) st->q8tc_pipe,
+        st->q8tc_db, (int) st->q8tc_db_ia, (int) st->q8tc_db_head,
+        (int) st->q8tc_sk, (int) st->q8tc_mu, (int) st->q8tc_w32, (int) st->q8tc_fusewo,
+        (int) st->nk_on, st->nk_min_rows, st->nk_max_rows, st->nk_mint, st->nk_head_path,
+        (unsigned int) st->wstable_mask);
 }
 
 // Compiled-architecture guard matching common.cuh's ampere_mma_available(cc):
