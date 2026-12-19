@@ -991,6 +991,53 @@ int main() {
         CHECK(test_intervening_graph(/*a_accept_rows=*/0)); // Cancel after intervening graph B -> 0 anchor credit!
         CHECK(test_intervening_graph(/*a_accept_rows=*/3)); // Accept all 3 rows after intervening graph B!
 
+        // Two outstanding verifies sharing one pool. Settling B must preserve A's accepted rows.
+        for (int accept_b : { 0, 2 }) {
+            llama_moe_verify_tx_tracker owners;
+            moe_cache_lru live, ref;
+            live.init(1, 32, 6);
+            ref.init(1, 32, 6);
+            std::vector<int32_t> ml(32, live.empty), mr(32, ref.empty);
+            live.slot_map[0] = ml.data();
+            ref.slot_map[0] = mr.data();
+            const int32_t routes[2][6] = { { 1, 2, 3, 4, 5, 6 }, { 7, 8, 9, 10, 11, 12 } };
+            uint64_t tokens[2] = {};
+            moe_cache_lru::policy_snapshot snap;
+            std::vector<moe_cache_lru::bank_reconcile_op> ops;
+            std::vector<moe_cache_lru::fill> fills, cpu;
+            size_t hits = 0;
+            bool changed = false;
+            for (int32_t seq = 0; seq < 2; ++seq) {
+                tokens[seq] = owners.arm(seq, 1, 3);
+                CHECK(owners.bind_ubatch(true, true, &seq, 1, 3, true, 2, 4, 6, pend, rej) == 1);
+                owners.mark_submitted(pend);
+                live.save_policy_snapshot(snap);
+                int32_t slots[6];
+                CHECK(live.plan_verify(0, routes[seq], 6, 2, 1, 4, fills, slots, hits, nullptr, nullptr));
+                if (seq == 0) {
+                    CHECK(owners.detach_submitted_for_intervening_graph(det));
+                    live.rollback_verify_to_snapshot(snap, ops, changed);
+                }
+            }
+            for (int seq = 0; seq < 2; ++seq) {
+                const int accepted = seq == 0 ? 2 : accept_b;
+                CHECK(owners.prepare_commit(seq, tokens[seq], accepted, sub, det));
+                CHECK(sub.token == tokens[seq] && det.active == (seq == 0));
+                if (det.active) {
+                    CHECK(det.token == tokens[1]);
+                    live.rollback_verify_to_snapshot(snap, ops, changed);
+                }
+                const moe_cache_lru::verify_replay_step step = { 0, true, 3, 1, 2, routes[seq] };
+                live.reconcile_verify_commit_detached(&step, 1, accepted, ops, changed);
+                for (int row = 0; row < accepted; ++row) {
+                    CHECK(ref.plan(0, routes[seq] + row * 2, 2, 1, 2, 0, [](size_t) { return size_t(0); }, fills, cpu, hits, true));
+                }
+                CHECK(live.clock == ref.clock && live.crf == ref.crf && ml == mr && live.key_of == ref.key_of);
+                CHECK(live.prev == ref.prev && live.next == ref.next && live.last_use == ref.last_use);
+                CHECK(!owners.prepare_commit(seq, tokens[seq], accepted, sub, det));
+            }
+        }
+
         // 9h. Blocker #5: Stale generation token for reused seq_id MUST NOT touch newer arm OR submitted owner!
         const uint64_t tok_old = tx.arm(0, 1, 3);
         CHECK(tx.bind_ubatch(true, true, seq0, 1, 3, true, 10, 30, 128, pend, rej) == 1);

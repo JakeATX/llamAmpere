@@ -20881,16 +20881,19 @@ bool llama_context::moe_verify_commit(llama_seq_id seq_id, uint64_t token, int32
     }
     // Blocker #5/#6: require exact (seq_id, token) match; reject stale/unrelated tokens without disturbing other owners.
     llama_moe_verify_submitted sub;
-    bool was_detached = false;
-    if (!moe_verify_tx.take_commit(seq_id, token, sub, was_detached)) {
+    llama_moe_verify_submitted rollback;
+    if (!moe_verify_tx.prepare_commit(seq_id, token, n_accepted_rows, sub, rollback)) {
         return false;
     }
     if (!sub.active) {
         return true; // disarmed an armed-but-unsubmitted request
     }
     // Synchronize submitted GPU work before draining worker & committing so async commits never return early.
-    if (!was_detached && sched_sync_pending) {
+    if (sched_sync_pending) {
         synchronize();
+    }
+    if (rollback.active) {
+        moe_cache->og_exact_verify_detach(rollback.seq_id, rollback.token);
     }
     moe_cache->og_exact_verify_commit(sub.seq_id, sub.token, n_accepted_rows);
     return true;

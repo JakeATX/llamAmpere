@@ -577,6 +577,20 @@ struct llama_moe_verify_tx_tracker {
         return false;
     }
 
+    // A detached commit must land outside any newer snapshot or its credit will be rolled back with that snapshot.
+    bool prepare_commit(int32_t seq_id, uint64_t token, int32_t accepted,
+                        llama_moe_verify_submitted & owner, llama_moe_verify_submitted & rollback) {
+        rollback = {};
+        bool detached = false;
+        if (!take_commit(seq_id, token, owner, detached)) {
+            return false;
+        }
+        if (detached && accepted > 0) {
+            detach_submitted_for_intervening_graph(rollback);
+        }
+        return true;
+    }
+
     // Blocker #7: cancel all armed, active submitted, and detached verify transactions before cache suspension/resize.
     void cancel_all() {
         armed_by_seq.clear();
