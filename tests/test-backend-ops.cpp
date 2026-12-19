@@ -34644,7 +34644,21 @@ struct test_nano_hc_tail : public test_case {
         ggml_tensor * g1_mid  = use_nested ? ggml_view_1d(ctx, g1_root, E + 2, sizeof(float)) : g1_root;
         ggml_tensor * g1      = use_nested ? ggml_view_1d(ctx, g1_mid,  E,     sizeof(float)) : g1_root;
 
+        struct alias_case {
+            ggml_tensor * leaf;
+            ggml_tensor * mid;
+            ggml_tensor * raw_draft;
+            ggml_tensor * raw_compute;
+        };
+        std::vector<alias_case> aliases;
         if (use_nested) {
+            for (ggml_tensor * leaf : { ws, g0, g1 }) {
+                ggml_tensor * mid = leaf->src[0];
+                ggml_tensor * draft = ggml_view_1d(ctx, mid, mid->ne[0], 0);
+                ggml_set_weight_role(draft, GGML_WEIGHT_ROLE_NONE, true);
+                aliases.push_back({ leaf, mid, ggml_view_tensor(ctx, draft),
+                                    ggml_view_tensor(ctx, ggml_scale_inplace(ctx, mid, 1.0f)) });
+            }
             // Sanity check GGML flattened view_src while keeping logical src[0] == mid
             if (ws->view_src != ws_root || ws->src[0] != ws_mid ||
                     g0->view_src != g0_root || g0->src[0] != g0_mid ||
@@ -34716,6 +34730,7 @@ struct test_nano_hc_tail : public test_case {
             bool          expect_w;
             bool          expect_n;
             bool          is_ws_change;
+            ggml_tensor * parent = nullptr;
         };
         std::vector<phase_spec> phases;
         phases.push_back({ "init_marked",    nullptr, true,  false, true,  true,  false });
@@ -34747,6 +34762,14 @@ struct test_nano_hc_tail : public test_case {
             phases.push_back({ "g1_mid_clear", g1_mid, false, false, true,  true,  false });
         }
 
+        for (const auto & a : aliases) {
+            const bool w = a.leaf == ws;
+            phases.push_back({ "raw_draft",   a.leaf, false, false, !w, w, w, a.raw_draft });
+            phases.push_back({ "restore",     a.leaf, false, false, true, true, w, a.mid });
+            phases.push_back({ "raw_compute", a.leaf, false, false, !w, w, w, a.raw_compute });
+            phases.push_back({ "restore",     a.leaf, false, false, true, true, w, a.mid });
+        }
+
         // Initialize all three roots to marked, zero draft flags anywhere in the chain.
         for (ggml_tensor * wt : { ws_root, g0_root, g1_root }) {
             wt->flags |= GGML_TENSOR_FLAG_NANO_HC_TAIL;
@@ -34765,8 +34788,11 @@ struct test_nano_hc_tail : public test_case {
 
         for (size_t ph = 0; ok && ph < phases.size(); ++ph) {
             const auto & ps = phases[ph];
-            // Mutate ONE tensor's flags IN PLACE on the exact same buffers & cgraph (NO graph reset!)
-            if (ps.target != nullptr) {
+            if (ps.parent) {
+                GGML_ASSERT(ps.target->src[0]->data == ps.parent->data);
+                ps.target->src[0] = ps.parent;
+                GGML_ASSERT(ggml_is_nano_hc_tail(ps.target) == (ps.is_ws_change ? ps.expect_w : ps.expect_n));
+            } else if (ps.target != nullptr) {
                 if (ps.set_mark) {
                     ps.target->flags |= GGML_TENSOR_FLAG_NANO_HC_TAIL;
                 } else {

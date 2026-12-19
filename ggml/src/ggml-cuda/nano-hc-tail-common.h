@@ -70,17 +70,10 @@ static inline uint32_t nano_hc_weight_provenance_state(const ggml_tensor * t) {
             has_draft_flag = true;
         }
         if (p->op == GGML_OP_NONE) {
-            if (p->src[0] != nullptr) {
+            // ggml_view_tensor flattens storage and discards the logical parent.
+            if (p->src[0] != nullptr || p->view_src != nullptr) {
                 valid_chain = false;
                 break;
-            }
-            if (p->view_src != nullptr) {
-                if (p->view_src == p) {
-                    valid_chain = false;
-                    break;
-                }
-                p = p->view_src;
-                continue;
             }
             root = p;
             break;

@@ -1028,15 +1028,9 @@ extern "C" {
                 has_draft = true;
             }
             if (p->op == GGML_OP_NONE) {
-                if (p->src[0] != NULL) {
+                // A raw view has lost its logical parent, including any draft or compute ancestry.
+                if (p->src[0] != NULL || p->view_src != NULL) {
                     return false;
-                }
-                if (p->view_src != NULL) {
-                    if (p->view_src == p) {
-                        return false;
-                    }
-                    p = p->view_src;
-                    continue;
                 }
                 root = p;
                 break;

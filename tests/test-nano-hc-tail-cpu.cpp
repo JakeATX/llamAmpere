@@ -162,12 +162,18 @@ static int test_view_chain_provenance_and_transitions() {
     ggml_set_weight_role(w_leaf, GGML_WEIGHT_ROLE_NONE, false);
     CHECK(nano_hc_weight_marked(w_rsh));
 
-    // Pure OP_NONE ggml_view_tensor alias follows view_src and honors draft
-    ggml_tensor * v_none = ggml_view_tensor(ctx, root);
-    CHECK(nano_hc_weight_marked(v_none));
-    ggml_set_weight_role(v_none, GGML_WEIGHT_ROLE_NONE, true);
-    CHECK(!nano_hc_weight_marked(v_none));
-    CHECK(!ggml_is_nano_hc_tail(v_none));
+    ggml_set_weight_role(mid, GGML_WEIGHT_ROLE_NONE, true);
+    for (ggml_tensor * parent : { root, mid, ggml_scale_inplace(ctx, root, 2.0f) }) {
+        ggml_tensor * raw = ggml_view_tensor(ctx, parent);
+        CHECK(raw->op == GGML_OP_NONE && !raw->src[0] && raw->view_src == root);
+        CHECK(!nano_hc_weight_marked(raw));
+        CHECK(!ggml_is_nano_hc_tail(raw));
+        ggml_set_nano_hc_tail(raw);
+        ggml_tensor * nested = ggml_view_1d(ctx, raw, 3072, 0);
+        CHECK(!nano_hc_weight_marked(nested));
+        CHECK(!ggml_is_nano_hc_tail(nested));
+    }
+    ggml_set_weight_role(mid, GGML_WEIGHT_ROLE_NONE, false);
 
     // Non-leaf compute tensor must NEVER be accepted even if Nano flag is set
     ggml_tensor * comp = ggml_dup(ctx, root);
