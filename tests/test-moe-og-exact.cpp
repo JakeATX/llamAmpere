@@ -13,14 +13,17 @@
 //   3. Multi-layer 4-layer single-graph chain with pooled evictions & 5x ring wrap (320 records, captured replay).
 //   4. Projection-level pipelining (WAIT_UP -> up consumer + concurrent compute -> WAIT_DOWN -> down consumer,
 //      100 rounds, captured replay, PROFILE=1) + non-16B-aligned tail copy parity (4,099 B/expert).
-//   5. Blocker #4 forced scheduler splits across BOTH Split Point A (BEGIN..WAIT_UP) and Split Point B
-//      (WAIT_UP..WAIT_DOWN) using real {CUDA, CPU} ggml_backend_sched (eager + repeated replays).
-//   6. Blocker #3 GPU fault-injection & timeout safety with race-free RAII fault_worker_guard:
-//      up-only, duplicate up, truncated down, wrong slot, verify missing down, and 50 ms timeout.
+//   5. Blocker #4 forced scheduler splits: independent Test 5a (cut ONLY after BEGIN) and Test 5b (cut ONLY
+//      after WAIT_UP) using real {CUDA, CPU} ggml_backend_sched with demonstrated captured replay counts.
+//   6. Blocker #2/#3 GPU fault-injection & timeout safety with race-free RAII fault_worker_guard:
+//      up-only, dup-up, trunc-dn, wrong-slot, live-hit collision, missing pooled eviction, swapped sources,
+//      duplicate wire keys, verify faults, and 50 ms timeout.
 //   7. Blocker #7 production acceptance-aware MTP verify parity on GPU vs independent accepted-only reference:
-//      Astra A-vs-B victim test, widths 2..6 with 30 & 50 staging slots, 0/partial/full acceptance, duplicate routes,
-//      GPU bank byte parity, dev_map parity, and positive captured replay count.
+//      A-vs-B victim test, widths 2..6 with 30 & 50 staging slots, 0/partial/full acceptance, duplicate routes,
+//      GPU bank byte parity, dev_map parity, and eager/captured replay assertions.
 //   8. Two independent CUDA contexts on one GPU (B4/S4 context isolation & clean teardown).
+//   9. Should-Fix #2 real production llama_moe_cache + native GGML_TYPE_MXFP4 MUL_MAT_ID integration fixture
+//      (real in-memory 2-layer LLM_ARCH_NEMOCHONK model, C-off vs whole-expert vs proj-pipe + real verify API).
 
 #include "ggml.h"
 #include "ggml-alloc.h"
@@ -29,6 +32,7 @@
 #include "llama-moe-cache-lru.h"
 #include "llama-moe-og-exact.h"
 #include "llama-moe-onegraph.h"
+#include "test-moe-og-nemochonk-fixture.h"
 
 #include <algorithm>
 #include <atomic>
@@ -462,6 +466,13 @@ int main() {
         ggml_backend_free(main_b);
         return 1;
     }
+    // Should-Fix #2: support BOTH captured (default, require replays > 0) and eager (GGML_CUDA_DISABLE_GRAPHS=1,
+    // require replays == 0) runs without skipping any test.
+    const char * dg_env = std::getenv("GGML_CUDA_DISABLE_GRAPHS");
+    const bool graphs_disabled = (dg_env != nullptr && dg_env[0] != '\0' && std::atoi(dg_env) != 0);
+    auto check_replays = [&](uint64_t r) -> bool {
+        return graphs_disabled ? (r == 0ULL) : (r > 0ULL);
+    };
 
     // -----------------------------------------------------------------------------------------------
     // Test 1: Blocker #8 bidirectional protocol handshake + Should-Fix #2 backend supports_op checks
@@ -637,7 +648,7 @@ int main() {
             ggml_gallocr_free(ga);
             ggml_free(gctx);
         }
-        CHECK(cand_replays_p0 > 0);
+        CHECK(check_replays(cand_replays_p0));
         CHECK(st_p0.layers_begun == 100 && st_p0.misses > 0);
         CHECK(st_p0.exact_hits == st_p0.misses && st_p0.copied_experts == st_p0.misses);
         CHECK(st_p0.copied_bytes == st_p0.misses * h_ex.eb[0]);
@@ -688,7 +699,7 @@ int main() {
         }
         set_env_var("LLAMA_NANO_EXACT_PF_PROFILE", "0");
 
-        CHECK(cand_replays_p1 > 0);
+        CHECK(check_replays(cand_replays_p1));
         CHECK(st_p1.layers_begun == ROUNDS && st_p1.exact_hits == st_p1.misses && st_p1.copied_experts == st_p1.misses);
         CHECK(st_p1.copied_bytes == st_p1.misses * h_ex.eb[0] && st_p1.still_missing == 0 && st_p1.errors == 0);
         const uint64_t p1_miss_layers = st_p1.layers_with_miss - st_p0.layers_with_miss;
@@ -769,7 +780,7 @@ int main() {
         h.og->check_result();
         ggml_moe_og_exact_stats st = {};
         CHECK(h.og->get_exact_stats(st));
-        CHECK(cand_replays > 0);
+        CHECK(check_replays(cand_replays));
         CHECK(st.layers_begun == 320 && st.misses > 0);
         CHECK(st.exact_hits == st.misses && st.copied_experts == st.misses);
         CHECK(st.copied_bytes == st.misses * h.eb[0] && st.still_missing == 0 && st.errors == 0);
@@ -850,7 +861,7 @@ int main() {
         h.og->check_result();
         ggml_moe_og_exact_stats st = {};
         CHECK(h.og->get_exact_stats(st));
-        CHECK(cand_replays > 0);
+        CHECK(check_replays(cand_replays));
         CHECK(st.layers_begun == 100 && st.misses > 0);
         CHECK(st.exact_hits == st.misses && st.copied_experts == st.misses);
         CHECK(st.copied_bytes == st.misses * (h.eb[0] + h.eb[1]));
@@ -967,103 +978,126 @@ int main() {
     }
 
     // -----------------------------------------------------------------------------------------------
-    // Test 5: Blocker #4 forced scheduler splits (Split Point A & Split Point B) via {CUDA, CPU} sched
+    // Test 5: Blocker #4 + Should-Fix #2 independent forced scheduler splits via {CUDA, CPU} sched:
+    //   5a: cut ONLY after BEGIN (between BEGIN and WAIT_UP) with demonstrated replay count
+    //   5b: cut ONLY after WAIT_UP (between WAIT_UP and WAIT_DOWN) with demonstrated replay count
     // -----------------------------------------------------------------------------------------------
     {
-        printf("5: Blocker #4 forced scheduler splits across Split Point A (BEGIN..WAIT_UP) & B (WAIT_UP..WAIT_DOWN)\n");
+        printf("5: Blocker #4 independent forced scheduler splits (5a: after BEGIN; 5b: after WAIT_UP)\n");
         ggml_backend_dev_t cpu_dev = ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_CPU);
         CHECK(cpu_dev != nullptr);
         ggml_backend_t cpu_b = ggml_backend_dev_init(cpu_dev, nullptr);
         CHECK(cpu_b != nullptr);
         ggml_backend_buffer_type_t cpu_buft = ggml_backend_dev_buffer_type(cpu_dev);
 
-        constexpr int32_t T_ROWS = 1, T_EXP = 128, T_SLOTS = 32, T_USED = 10, DIM = 256;
-        const int32_t dims[2] = { DIM, DIM };
-        prod_cache_harness h;
-        CHECK(h.init(main_b, buft, host_buft, T_ROWS, T_EXP, T_SLOTS, 0, 2, dims, nullptr, /*exact=*/true));
-
-        ggml_backend_t backends[2] = { main_b, cpu_b };
-        ggml_backend_buffer_type_t bufts[2] = { buft, cpu_buft };
-        ggml_backend_sched_t sched = ggml_backend_sched_new(backends, bufts, 2, 1024, false, true);
-        CHECK(sched != nullptr);
-
-        ggml_init_params ip = { 4 * ggml_tensor_overhead(), nullptr, true };
-        ggml_context * ctx_in = ggml_init(ip);
-        ggml_context * ctx_cm = ggml_init(ip);
-        ggml_tensor * ids_t   = ggml_new_tensor_1d(ctx_in, GGML_TYPE_I32, T_USED);
-        ggml_tensor * mid_in  = ggml_new_tensor_1d(ctx_cm, GGML_TYPE_F32, 16);
-        ggml_backend_buffer_t buf_in = ggml_backend_alloc_ctx_tensors_from_buft(ctx_in, buft);
-        ggml_backend_buffer_t buf_cm = ggml_backend_alloc_ctx_tensors_from_buft(ctx_cm, cpu_buft);
-        CHECK(buf_in != nullptr && buf_cm != nullptr);
-        std::vector<float> mid_vals(16, 2.0f);
-        ggml_backend_tensor_set(mid_in, mid_vals.data(), 0, ggml_nbytes(mid_in));
-
-        ggml_init_params gp = { 32 * ggml_tensor_overhead() + ggml_graph_overhead(), nullptr, true };
-        ggml_context * gctx = ggml_init(gp);
-
-        ggml_tensor * beg     = h.og->exact_begin(gctx, ids_t, 0, 0, T_SLOTS, T_USED, h.banks[0], h.banks[1], nullptr, /*proj_pipe=*/true);
-        ggml_tensor * cpu_mid = ggml_scale(gctx, mid_in, 3.0f); // Split Point A: CPU op between BEGIN and WAIT_UP
-        ggml_tensor * wup     = h.og->exact_wait_up(gctx, beg, 0, 0, T_SLOTS, T_USED, ids_t);
-        ggml_tensor * up_rows = ggml_get_rows(gctx, h.banks[1], wup);
-        ggml_tensor * cpu_act = ggml_scale(gctx, mid_in, 5.0f); // Split Point B: CPU op between WAIT_UP and WAIT_DOWN
-        ggml_tensor * wdn     = h.og->exact_wait_down(gctx, wup, 0, 0, T_SLOTS, T_USED);
-        ggml_tensor * dn_rows = ggml_get_rows(gctx, h.banks[0], wdn);
-        ggml_set_output(cpu_mid); ggml_set_output(cpu_act); ggml_set_output(up_rows); ggml_set_output(dn_rows);
-
-        ggml_cgraph * gf = ggml_new_graph(gctx);
-        ggml_build_forward_expand(gf, beg);
-        ggml_build_forward_expand(gf, cpu_mid);
-        ggml_build_forward_expand(gf, up_rows);
-        ggml_build_forward_expand(gf, cpu_act);
-        ggml_build_forward_expand(gf, dn_rows);
-
-        ggml_backend_sched_reset(sched);
-        ggml_backend_sched_set_tensor_backend(sched, beg,     main_b);
-        ggml_backend_sched_set_tensor_backend(sched, cpu_mid, cpu_b);
-        ggml_backend_sched_set_tensor_backend(sched, wup,     main_b);
-        ggml_backend_sched_set_tensor_backend(sched, up_rows, main_b);
-        ggml_backend_sched_set_tensor_backend(sched, cpu_act, cpu_b);
-        ggml_backend_sched_set_tensor_backend(sched, wdn,     main_b);
-        ggml_backend_sched_set_tensor_backend(sched, dn_rows, main_b);
-        CHECK(ggml_backend_sched_alloc_graph(sched, gf));
-
-        const int n_splits = ggml_backend_sched_get_n_splits(sched);
-        CHECK(n_splits >= 3);
-        // Verify Blocker #4 automatically lowered all 3 nodes to SYNC_LOWERED
-        CHECK((((const int32_t *) beg->op_params)[8] & GGML_MOE_OG_EXACT_FLAG_SYNC_LOWERED) != 0);
-        CHECK((((const int32_t *) wup->op_params)[8] & GGML_MOE_OG_EXACT_FLAG_SYNC_LOWERED) != 0);
-        CHECK((((const int32_t *) wdn->op_params)[8] & GGML_MOE_OG_EXACT_FLAG_SYNC_LOWERED) != 0);
-
-        std::vector<int32_t> h_ids(T_USED);
-        std::vector<float> got_u((size_t) T_USED * DIM), got_d((size_t) T_USED * DIM);
-        for (int r = 0; r < 20; ++r) {
-            make_top10(r + 1200, 0, T_EXP, T_USED, h_ids.data());
-            ggml_backend_tensor_set(ids_t, h_ids.data(), 0, ggml_nbytes(ids_t));
-            h.og->prepare();
-            CHECK(ggml_backend_sched_graph_compute(sched, gf) == GGML_STATUS_SUCCESS);
-            ggml_backend_tensor_get(up_rows, got_u.data(), 0, ggml_nbytes(up_rows));
-            ggml_backend_tensor_get(dn_rows, got_d.data(), 0, ggml_nbytes(dn_rows));
-            for (int k = 0; k < T_USED; ++k) {
-                const int e = h_ids[k];
-                CHECK(memcmp(got_u.data() + (size_t) k * DIM, (const float *) h.host_ptr[1] + (size_t) e * DIM, (size_t) DIM * sizeof(float)) == 0);
-                CHECK(memcmp(got_d.data() + (size_t) k * DIM, (const float *) h.host_ptr[0] + (size_t) e * DIM, (size_t) DIM * sizeof(float)) == 0);
+        auto run_split_case = [&](bool cut_after_begin, bool cut_after_wait_up, int seed_off, uint64_t & out_replays) -> bool {
+            constexpr int32_t T_ROWS = 1, T_EXP = 128, T_SLOTS = 32, T_USED = 10, DIM = 256;
+            const int32_t dims[2] = { DIM, DIM };
+            prod_cache_harness h;
+            if (!h.init(main_b, buft, host_buft, T_ROWS, T_EXP, T_SLOTS, 0, 2, dims, nullptr, /*exact=*/true)) {
+                return false;
             }
-        }
-        h.og->quiesce();
-        h.og->check_result();
-        ggml_moe_og_exact_stats st = {};
-        CHECK(h.og->get_exact_stats(st));
-        CHECK(st.layers_begun == 20 && st.exact_hits == st.misses && st.copied_experts == st.misses && st.errors == 0);
+            ggml_backend_t backends[2] = { main_b, cpu_b };
+            ggml_backend_buffer_type_t bufts[2] = { buft, cpu_buft };
+            ggml_backend_sched_t sched = ggml_backend_sched_new(backends, bufts, 2, 1024, false, true);
+            if (!sched) {
+                return false;
+            }
+            ggml_init_params ip = { 4 * ggml_tensor_overhead(), nullptr, true };
+            ggml_context * ctx_in = ggml_init(ip);
+            ggml_context * ctx_cm = ggml_init(ip);
+            ggml_tensor * ids_t   = ggml_new_tensor_1d(ctx_in, GGML_TYPE_I32, T_USED);
+            ggml_tensor * mid_in  = ggml_new_tensor_1d(ctx_cm, GGML_TYPE_F32, 16);
+            ggml_backend_buffer_t buf_in = ggml_backend_alloc_ctx_tensors_from_buft(ctx_in, buft);
+            ggml_backend_buffer_t buf_cm = ggml_backend_alloc_ctx_tensors_from_buft(ctx_cm, cpu_buft);
+            if (!buf_in || !buf_cm) {
+                return false;
+            }
+            std::vector<float> mid_vals(16, 2.0f);
+            ggml_backend_tensor_set(mid_in, mid_vals.data(), 0, ggml_nbytes(mid_in));
 
-        ggml_backend_sched_free(sched);
-        ggml_free(gctx);
-        ggml_backend_buffer_free(buf_in);
-        ggml_backend_buffer_free(buf_cm);
-        ggml_free(ctx_in);
-        ggml_free(ctx_cm);
-        h.teardown();
+            ggml_init_params gp = { 32 * ggml_tensor_overhead() + ggml_graph_overhead(), nullptr, true };
+            ggml_context * gctx = ggml_init(gp);
+            ggml_tensor * beg     = h.og->exact_begin(gctx, ids_t, 0, 0, T_SLOTS, T_USED, h.banks[0], h.banks[1], nullptr, /*proj_pipe=*/true);
+            ggml_tensor * cpu_mid = cut_after_begin   ? ggml_scale(gctx, mid_in, 3.0f) : nullptr;
+            ggml_tensor * wup     = h.og->exact_wait_up(gctx, beg, 0, 0, T_SLOTS, T_USED, ids_t);
+            ggml_tensor * up_rows = ggml_get_rows(gctx, h.banks[1], wup);
+            ggml_tensor * cpu_act = cut_after_wait_up ? ggml_scale(gctx, mid_in, 5.0f) : nullptr;
+            ggml_tensor * wdn     = h.og->exact_wait_down(gctx, wup, 0, 0, T_SLOTS, T_USED);
+            ggml_tensor * dn_rows = ggml_get_rows(gctx, h.banks[0], wdn);
+            if (cpu_mid) { ggml_set_output(cpu_mid); }
+            if (cpu_act) { ggml_set_output(cpu_act); }
+            ggml_set_output(up_rows);
+            ggml_set_output(dn_rows);
+
+            ggml_cgraph * gf = ggml_new_graph(gctx);
+            ggml_build_forward_expand(gf, beg);
+            if (cpu_mid) { ggml_build_forward_expand(gf, cpu_mid); }
+            ggml_build_forward_expand(gf, up_rows);
+            if (cpu_act) { ggml_build_forward_expand(gf, cpu_act); }
+            ggml_build_forward_expand(gf, dn_rows);
+
+            ggml_backend_sched_reset(sched);
+            ggml_backend_sched_set_tensor_backend(sched, beg, main_b);
+            if (cpu_mid) { ggml_backend_sched_set_tensor_backend(sched, cpu_mid, cpu_b); }
+            ggml_backend_sched_set_tensor_backend(sched, wup, main_b);
+            ggml_backend_sched_set_tensor_backend(sched, up_rows, main_b);
+            if (cpu_act) { ggml_backend_sched_set_tensor_backend(sched, cpu_act, cpu_b); }
+            ggml_backend_sched_set_tensor_backend(sched, wdn, main_b);
+            ggml_backend_sched_set_tensor_backend(sched, dn_rows, main_b);
+            bool ok = ggml_backend_sched_alloc_graph(sched, gf);
+            const int n_splits = ggml_backend_sched_get_n_splits(sched);
+            ok = ok && (n_splits >= 2);
+            ok = ok && ((((const int32_t *) beg->op_params)[8] & GGML_MOE_OG_EXACT_FLAG_SYNC_LOWERED) != 0);
+            ok = ok && ((((const int32_t *) wup->op_params)[8] & GGML_MOE_OG_EXACT_FLAG_SYNC_LOWERED) != 0);
+            ok = ok && ((((const int32_t *) wdn->op_params)[8] & GGML_MOE_OG_EXACT_FLAG_SYNC_LOWERED) != 0);
+
+            std::vector<int32_t> h_ids(T_USED);
+            std::vector<float> got_u((size_t) T_USED * DIM), got_d((size_t) T_USED * DIM);
+            const uint64_t rep0 = replay_count();
+            for (int r = 0; ok && r < 20; ++r) {
+                make_top10(r + seed_off, 0, T_EXP, T_USED, h_ids.data());
+                ggml_backend_tensor_set(ids_t, h_ids.data(), 0, ggml_nbytes(ids_t));
+                h.og->prepare();
+                if (ggml_backend_sched_graph_compute(sched, gf) != GGML_STATUS_SUCCESS) {
+                    ok = false;
+                    break;
+                }
+                ggml_backend_tensor_get(up_rows, got_u.data(), 0, ggml_nbytes(up_rows));
+                ggml_backend_tensor_get(dn_rows, got_d.data(), 0, ggml_nbytes(dn_rows));
+                for (int k = 0; k < T_USED; ++k) {
+                    const int e = h_ids[k];
+                    if (memcmp(got_u.data() + (size_t) k * DIM, (const float *) h.host_ptr[1] + (size_t) e * DIM, (size_t) DIM * sizeof(float)) != 0 ||
+                        memcmp(got_d.data() + (size_t) k * DIM, (const float *) h.host_ptr[0] + (size_t) e * DIM, (size_t) DIM * sizeof(float)) != 0) {
+                        ok = false;
+                        break;
+                    }
+                }
+            }
+            out_replays = replay_count() - rep0;
+            h.og->quiesce();
+            h.og->check_result();
+            ggml_moe_og_exact_stats st = {};
+            ok = ok && h.og->get_exact_stats(st);
+            ok = ok && (st.layers_begun == 20 && st.exact_hits == st.misses && st.copied_experts == st.misses && st.errors == 0);
+            ok = ok && check_replays(out_replays);
+
+            ggml_backend_sched_free(sched);
+            ggml_free(gctx);
+            ggml_backend_buffer_free(buf_in);
+            ggml_backend_buffer_free(buf_cm);
+            ggml_free(ctx_in);
+            ggml_free(ctx_cm);
+            h.teardown();
+            return ok;
+        };
+
+        uint64_t rep_5a = 0, rep_5b = 0;
+        CHECK(run_split_case(/*cut_after_begin=*/true,  /*cut_after_wait_up=*/false, 1200, rep_5a));
+        CHECK(run_split_case(/*cut_after_begin=*/false, /*cut_after_wait_up=*/true,  1400, rep_5b));
         ggml_backend_free(cpu_b);
-        printf("ok 5: Blocker #4 forced scheduler splits (n_splits=%d, 20 rounds) passed\n", n_splits);
+        printf("ok 5: Blocker #4 independent splits passed (5a replays=%llu, 5b replays=%llu)\n",
+               (unsigned long long) rep_5a, (unsigned long long) rep_5b);
     }
 
     // -----------------------------------------------------------------------------------------------
@@ -1347,13 +1381,13 @@ int main() {
 
     // -----------------------------------------------------------------------------------------------
     // Test 7: Blocker #7 production acceptance-aware MTP verify parity on GPU vs independent reference
-    //         (Astra A-vs-B victim, widths 2..6 with 30 & 50 staging slots, 0/partial/full acceptance,
-    //          duplicate routes, captured replay count, GPU bank bytes & dev_map parity)
+    //         (A-vs-B victim, widths 2..6 with 30 & 50 staging slots, 0/partial/full acceptance,
+    //          duplicate routes, eager/captured replay count, GPU bank bytes & dev_map parity)
     // -----------------------------------------------------------------------------------------------
     {
         printf("7: Blocker #7 production MTP verify parity on GPU (A-vs-B victim, widths 2..6, 30 & 50 stages)\n");
 
-        // 7a: Astra's A-vs-B victim test on GPU (4 permanent slots, 4 staging slots)
+        // 7a: A-vs-B victim test on GPU (4 permanent slots, 4 staging slots)
         {
             constexpr int32_t V_EXP = 32, V_SLOTS = 4, V_VSTAGE = 4, V_USED = 2, V_DIM = 128;
             const int32_t dims[1] = { V_DIM };
@@ -1543,7 +1577,7 @@ int main() {
                 ggml_backend_buffer_free(bi);
                 ggml_free(ctx_i);
             }
-            CHECK(verify_replays > 0);
+            CHECK(check_replays(verify_replays));
         }
         printf("ok 7: Blocker #7 GPU MTP verify (A-vs-B victim, widths 2..6 @ 30/50 stages, 0/partial/full acc, bank+map parity) passed\n");
     }
@@ -1617,6 +1651,192 @@ int main() {
         ha.teardown();
         ggml_backend_free(second_b);
         printf("ok 8: two independent CUDA contexts on one GPU isolated & torn down cleanly\n");
+    }
+
+    // -----------------------------------------------------------------------------------------------
+    // Test 9: Should-Fix #2 real production llama_moe_cache + native GGML_TYPE_MXFP4 MUL_MAT_ID
+    //         integration fixture (2-layer LLM_ARCH_NEMOCHONK, C-off vs whole-expert vs proj-pipe
+    //         vs real llama_moe_verify_begin/commit with actual GPU host->bank ONEGRAPH evictions)
+    // -----------------------------------------------------------------------------------------------
+    {
+        printf("9: Should-Fix #2 production llama_moe_cache + native MXFP4 MUL_MAT_ID integration fixture\n");
+        ggml_backend_dev_t cpu_dev = ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_CPU);
+        CHECK(cpu_dev != nullptr);
+        ggml_backend_buffer_type_t cpu_buft = ggml_backend_dev_buffer_type(cpu_dev);
+        CHECK(cpu_buft != nullptr);
+
+        nemochonk_fixture_cfg cfg;
+        struct gguf_context * gctx = nemochonk_fixture_make_gguf(cfg);
+        CHECK(gctx != nullptr);
+
+        ggml_backend_dev_t devs[2] = { dev, nullptr };
+        const llama_model_tensor_buft_override ov[2] = {
+            { "blk\\.1\\.ffn_(up|down)_exps\\.weight", cpu_buft },
+            { nullptr, nullptr },
+        };
+        llama_model_params mp = llama_model_default_params();
+        mp.n_gpu_layers          = 99;
+        mp.devices               = devs;
+        mp.tensor_buft_overrides = ov;
+        mp.progress_callback     = [](float, void *) { return true; };
+
+        llama_model * model = llama_model_init_from_user(gctx, nemochonk_fixture_set_tensor_data, &cfg, mp);
+        gguf_free(gctx);
+        CHECK(model != nullptr);
+
+        constexpr int N_STEPS = 16;
+        std::vector<llama_token> toks(N_STEPS);
+        for (int i = 0; i < N_STEPS; ++i) {
+            toks[i] = (llama_token) ((i * 19 + 5) % (int) cfg.n_vocab);
+        }
+
+        auto run_prod_arm = [&](const char * exact_env, const char * proj_env, int expect_mode,
+                                std::vector<float> & out_all) -> bool {
+            set_env_var("LLAMA_MOE_ONEGRAPH", "1");
+            set_env_var("LLAMA_NANO_EXACT_PF", exact_env);
+            set_env_var("LLAMA_NANO_EXACT_PF_PROJ", proj_env);
+            set_env_var("LLAMA_NANO_EXACT_PF_VERIFY", "0");
+            llama_context_params cp = llama_context_default_params();
+            cp.n_ctx           = cfg.n_ctx;
+            cp.n_batch         = 16;
+            cp.n_ubatch        = 16;
+            cp.n_threads       = 2;
+            cp.n_threads_batch = 2;
+            cp.moe_prefetch    = 0;
+            cp.moe_cache_size  = 1300u * 1024u; // ~24 permanent slots < 64 MXFP4 experts (real misses + evictions)
+            llama_context * lctx = llama_init_from_model(model, cp);
+            if (!lctx) {
+                return false;
+            }
+            // Verify real production src/models/nemochonk.cpp graph topology for this arm
+            ggml_cgraph * gf = llama_graph_reserve(lctx, 1, 1, 1);
+            if (!gf) {
+                llama_free(lctx);
+                return false;
+            }
+            int idx_attn = -1, idx_logits = -1, idx_og = -1;
+            int idx_beg = -1, idx_w = -1, idx_wup = -1, idx_wdn = -1;
+            const int n_nodes = ggml_graph_n_nodes(gf);
+            for (int i = 0; i < n_nodes; ++i) {
+                const ggml_tensor * node = ggml_graph_node(gf, i);
+                if (!node || !node->name[0]) { continue; }
+                if (std::strcmp(node->name, "attn_norm-1") == 0 && idx_attn < 0)                 { idx_attn   = i; }
+                if (std::strcmp(node->name, "ffn_moe_logits-1") == 0 && idx_logits < 0)          { idx_logits = i; }
+                if (std::strcmp(node->name, "ffn_moe_og_slots-1") == 0 && idx_og < 0)            { idx_og     = i; }
+                if (std::strcmp(node->name, "ffn_moe_og_exact_begin-1") == 0 && idx_beg < 0)     { idx_beg    = i; }
+                if (std::strcmp(node->name, "ffn_moe_og_exact_wait-1") == 0 && idx_w < 0)        { idx_w      = i; }
+                if (std::strcmp(node->name, "ffn_moe_og_exact_wait_up-1") == 0 && idx_wup < 0)   { idx_wup    = i; }
+                if (std::strcmp(node->name, "ffn_moe_og_exact_wait_down-1") == 0 && idx_wdn < 0) { idx_wdn    = i; }
+            }
+            bool ok = false;
+            if (expect_mode == 0) {
+                ok = (idx_attn >= 0 && idx_logits > idx_attn && idx_og > idx_logits && idx_beg < 0);
+            } else if (expect_mode == 1) {
+                ok = (idx_beg >= 0 && idx_attn > idx_beg && idx_w > idx_attn && idx_wup < 0);
+            } else {
+                ok = (idx_beg >= 0 && idx_attn > idx_beg && idx_wup > idx_attn && idx_wdn > idx_wup);
+            }
+            out_all.clear();
+            for (int s = 0; ok && s < N_STEPS; ++s) {
+                std::vector<float> step_l;
+                ok = nemochonk_fixture_decode_batch(lctx, { toks[s] }, (llama_pos) s, 0, cfg.n_vocab, step_l);
+                for (float v : step_l) {
+                    if (!std::isfinite(v)) { ok = false; break; }
+                }
+                out_all.insert(out_all.end(), step_l.begin(), step_l.end());
+            }
+            llama_free(lctx);
+            return ok;
+        };
+
+        std::vector<float> logits_off, logits_whole, logits_proj;
+        CHECK(run_prod_arm("0", "0", 0, logits_off));
+        CHECK(run_prod_arm("1", "0", 1, logits_whole));
+        CHECK(run_prod_arm("1", "1", 2, logits_proj));
+
+        auto verify_logits_parity = [&](const std::vector<float> & a, const std::vector<float> & b) -> bool {
+            if (a.size() != b.size() || a.empty()) { return false; }
+            float max_abs = 0.0f;
+            for (size_t i = 0; i < a.size(); ++i) {
+                max_abs = std::max(max_abs, std::fabs(a[i] - b[i]));
+            }
+            for (size_t s = 0; s < (size_t) N_STEPS; ++s) {
+                int best_a = 0, best_b = 0;
+                for (uint32_t v = 1; v < cfg.n_vocab; ++v) {
+                    if (a[s * cfg.n_vocab + v] > a[s * cfg.n_vocab + best_a]) { best_a = (int) v; }
+                    if (b[s * cfg.n_vocab + v] > b[s * cfg.n_vocab + best_b]) { best_b = (int) v; }
+                }
+                if (best_a != best_b) { return false; }
+            }
+            return max_abs < 1e-3f;
+        };
+        CHECK(verify_logits_parity(logits_off, logits_whole));
+        CHECK(verify_logits_parity(logits_off, logits_proj));
+
+        // Arm D: Real production llama_moe_verify_begin / llama_moe_verify_commit + native MXFP4 MUL_MAT_ID
+        {
+            set_env_var("LLAMA_MOE_ONEGRAPH", "1");
+            set_env_var("LLAMA_NANO_EXACT_PF", "1");
+            set_env_var("LLAMA_NANO_EXACT_PF_PROJ", "1");
+            set_env_var("LLAMA_NANO_EXACT_PF_VERIFY", "1");
+            set_env_var("LLAMA_NANO_EXACT_PF_VSTAGE", "12");
+            llama_context_params cp = llama_context_default_params();
+            cp.n_ctx           = cfg.n_ctx;
+            cp.n_batch         = 16;
+            cp.n_ubatch        = 16;
+            cp.n_rs_seq        = 4;
+            cp.n_threads       = 2;
+            cp.n_threads_batch = 2;
+            cp.moe_prefetch    = 0;
+            cp.moe_cache_size  = 2u * 1024u * 1024u; // ~24 permanent slots + 12 vstage slots
+            llama_context * lctx = llama_init_from_model(model, cp);
+            CHECK(lctx != nullptr);
+
+            // Warm first 4 tokens sequentially
+            for (int s = 0; s < 4; ++s) {
+                std::vector<float> l;
+                CHECK(nemochonk_fixture_decode_batch(lctx, { toks[s] }, (llama_pos) s, 0, cfg.n_vocab, l));
+            }
+            // Verify round 1 (cancel 0): 3-token verify batch at pos 4..6 -> commit(0) -> rollback pos >= 4
+            const uint64_t vt0 = llama_moe_verify_begin(lctx, 0, 1, 3);
+            CHECK(vt0 != 0);
+            std::vector<float> vl0;
+            CHECK(nemochonk_fixture_decode_batch(lctx, { toks[4], (llama_token) 99, (llama_token) 100 }, 4, 0, cfg.n_vocab, vl0));
+            CHECK(llama_moe_verify_commit(lctx, 0, vt0, /*n_accepted_rows=*/0));
+            CHECK(llama_memory_seq_rm(llama_get_memory(lctx), 0, 4, -1));
+
+            // Verify round 2 (accept 1 of 3): commit(1), rollback pos >= 5, verify row-0 logits match Arm A pos 4!
+            const uint64_t vt1 = llama_moe_verify_begin(lctx, 0, 1, 3);
+            CHECK(vt1 > vt0);
+            std::vector<float> vl1;
+            CHECK(nemochonk_fixture_decode_batch(lctx, { toks[4], (llama_token) 101, (llama_token) 102 }, 4, 0, cfg.n_vocab, vl1));
+            CHECK(llama_moe_verify_commit(lctx, 0, vt1, /*n_accepted_rows=*/1));
+            CHECK(llama_memory_seq_rm(llama_get_memory(lctx), 0, 5, -1));
+            for (uint32_t v = 0; v < cfg.n_vocab; ++v) {
+                CHECK(std::fabs(vl1[v] - logits_off[4u * cfg.n_vocab + v]) < 1e-3f);
+            }
+
+            // Verify round 3 (accept all 3 at pos 5..7): commit(3), verify all 3 rows match Arm A pos 5..7!
+            const uint64_t vt2 = llama_moe_verify_begin(lctx, 0, 1, 3);
+            CHECK(vt2 > vt1);
+            std::vector<float> vl2;
+            CHECK(nemochonk_fixture_decode_batch(lctx, { toks[5], toks[6], toks[7] }, 5, 0, cfg.n_vocab, vl2));
+            CHECK(llama_moe_verify_commit(lctx, 0, vt2, /*n_accepted_rows=*/3));
+            for (int r = 0; r < 3; ++r) {
+                for (uint32_t v = 0; v < cfg.n_vocab; ++v) {
+                    CHECK(std::fabs(vl2[(size_t) r * cfg.n_vocab + v] - logits_off[(size_t) (5 + r) * cfg.n_vocab + v]) < 1e-3f);
+                }
+            }
+            llama_free(lctx);
+        }
+
+        set_env_var("LLAMA_MOE_ONEGRAPH", nullptr);
+        set_env_var("LLAMA_NANO_EXACT_PF", nullptr);
+        set_env_var("LLAMA_NANO_EXACT_PF_PROJ", nullptr);
+        set_env_var("LLAMA_NANO_EXACT_PF_VERIFY", nullptr);
+        set_env_var("LLAMA_NANO_EXACT_PF_VSTAGE", nullptr);
+        llama_model_free(model);
+        printf("ok 9: production llama_moe_cache + native MXFP4 MUL_MAT_ID (C-off/whole/proj + real verify API) passed\n");
     }
 
     ggml_backend_free(main_b);

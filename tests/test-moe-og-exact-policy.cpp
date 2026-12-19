@@ -18,6 +18,7 @@
 #include "llama-moe-og-exact.h"
 #include "llama-moe-cache-lru.h"
 #include "llama-moe-cache-policy.h"
+#include "test-moe-og-nemochonk-fixture.h"
 
 #include <cmath>
 #include <cstddef>
@@ -26,6 +27,7 @@
 #include <cstring>
 #include <limits>
 #include <memory>
+#include <string>
 #include <vector>
 
 #define CHECK(c) do { if (!(c)) { fprintf(stderr, "FAIL %s:%d: %s\n", __FILE__, __LINE__, #c); return 1; } } while (0)
@@ -586,26 +588,92 @@ int main() {
         CHECK(llama_moe_verify_begin(nullptr, 0, 1, 4) == 0);
         CHECK(!llama_moe_verify_commit(nullptr, 0, 1, 2));
 
-        // Verify ggml graph expansion order invariant:
-        // Base C-off (with legacy prefetch) expands attn_norm BEFORE pf_node; C-on exact expands begin BEFORE attn_norm.
-        ggml_init_params gp = { 32 * ggml_tensor_overhead() + 2 * ggml_graph_overhead(), nullptr, true };
-        ggml_context * ctx = ggml_init(gp);
-        CHECK(ctx);
-        ggml_tensor * x    = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, 16);
-        ggml_tensor * cur  = ggml_rms_norm(ctx, x, 1e-5f);
-        ggml_tensor * sh   = ggml_rms_norm(ctx, x, 1e-5f);
-        ggml_tensor * pf   = ggml_sigmoid(ctx, sh);
-        ggml_cgraph * gf_off = ggml_new_graph(ctx);
-        ggml_build_forward_expand(gf_off, cur);
-        ggml_build_forward_expand(gf_off, pf);
-        int idx_cur = -1, idx_pf = -1;
-        for (int i = 0; i < ggml_graph_n_nodes(gf_off); ++i) {
-            if (ggml_graph_node(gf_off, i) == cur) { idx_cur = i; }
-            if (ggml_graph_node(gf_off, i) == pf)  { idx_pf  = i; }
+        // Should-Fix #2 + Blocker #2: verify ACTUAL production src/models/nemochonk.cpp graph construction
+        // order and native GGML_TYPE_MXFP4 decode logits on a real in-memory 2-layer LLM_ARCH_NEMOCHONK model
+        // (cb_eval == nullptr so the exact production nemochonk.cpp branch runs).
+        {
+            ggml_backend_load_all();
+            ggml_backend_dev_t cpu_dev = ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_CPU);
+            CHECK(cpu_dev != nullptr);
+            ggml_backend_dev_t devs[2] = { cpu_dev, nullptr };
+
+            nemochonk_fixture_cfg cfg;
+            struct gguf_context * gctx = nemochonk_fixture_make_gguf(cfg);
+            CHECK(gctx != nullptr);
+
+            llama_model_params mp = llama_model_default_params();
+            mp.devices = devs;
+            mp.progress_callback = [](float, void *) { return true; };
+            llama_model * model = llama_model_init_from_user(gctx, nemochonk_fixture_set_tensor_data, &cfg, mp);
+            gguf_free(gctx);
+            CHECK(model != nullptr);
+
+            auto run_arm = [&](const char * exact_env, std::vector<std::string> & node_names, std::vector<float> & all_logits) -> bool {
+                set_env_var("LLAMA_NANO_EXACT_PF", exact_env);
+                set_env_var("LLAMA_NANO_EXACT_PF_VERIFY", nullptr);
+                llama_context_params cp = llama_context_default_params();
+                cp.n_ctx           = cfg.n_ctx;
+                cp.n_batch         = 16;
+                cp.n_ubatch        = 16;
+                cp.n_threads       = 2;
+                cp.n_threads_batch = 2;
+                cp.cb_eval         = nullptr; // keep production nemochonk.cpp eligibility checks active
+                llama_context * lctx = llama_init_from_model(model, cp);
+                if (!lctx) {
+                    return false;
+                }
+                ggml_cgraph * gf = llama_graph_reserve(lctx, /*n_tokens=*/1, /*n_seqs=*/1, /*n_outputs=*/1);
+                if (!gf) {
+                    llama_free(lctx);
+                    return false;
+                }
+                node_names.clear();
+                const int n_nodes = ggml_graph_n_nodes(gf);
+                node_names.reserve((size_t) n_nodes);
+                int idx_attn_norm = -1;
+                int idx_moe_logits = -1;
+                bool saw_exact_begin = false;
+                for (int i = 0; i < n_nodes; ++i) {
+                    const ggml_tensor * node = ggml_graph_node(gf, i);
+                    const char * nm = (node && node->name[0]) ? node->name : "";
+                    node_names.emplace_back(nm);
+                    if (std::strcmp(nm, "attn_norm-1") == 0 && idx_attn_norm < 0) {
+                        idx_attn_norm = i;
+                    }
+                    if (std::strcmp(nm, "ffn_moe_logits-1") == 0 && idx_moe_logits < 0) {
+                        idx_moe_logits = i;
+                    }
+                    if (std::strstr(nm, "ffn_moe_og_exact_") != nullptr) {
+                        saw_exact_begin = true;
+                    }
+                }
+                bool ok = (idx_attn_norm >= 0 && idx_moe_logits > idx_attn_norm && !saw_exact_begin);
+                all_logits.clear();
+                const llama_token seq_toks[4] = { 3, 17, 42, 7 };
+                for (int step = 0; ok && step < 4; ++step) {
+                    std::vector<float> step_logits;
+                    ok = nemochonk_fixture_decode_batch(lctx, { seq_toks[step] }, (llama_pos) step, 0, cfg.n_vocab, step_logits);
+                    for (float v : step_logits) {
+                        if (!std::isfinite(v)) { ok = false; break; }
+                    }
+                    all_logits.insert(all_logits.end(), step_logits.begin(), step_logits.end());
+                }
+                llama_free(lctx);
+                return ok;
+            };
+
+            std::vector<std::string> nodes_off, nodes_on_inelig;
+            std::vector<float>       logits_off, logits_on_inelig;
+            CHECK(run_arm("0", nodes_off,       logits_off));
+            CHECK(run_arm("1", nodes_on_inelig, logits_on_inelig));
+            // Real production NemoChonk graph order AND native MXFP4 decode logits are 100% identical!
+            CHECK(nodes_off == nodes_on_inelig);
+            CHECK(logits_off.size() == (size_t) 4 * cfg.n_vocab);
+            CHECK(std::memcmp(logits_off.data(), logits_on_inelig.data(), logits_off.size() * sizeof(float)) == 0);
+            set_env_var("LLAMA_NANO_EXACT_PF", nullptr);
+            llama_model_free(model);
         }
-        CHECK(idx_cur >= 0 && idx_pf > idx_cur);
-        ggml_free(ctx);
-        printf("ok 6: Blocker #2 flag-off inert verify hooks & base graph-order invariant verified\n");
+        printf("ok 6: Blocker #2 & Should-Fix #2 real production NemoChonk MXFP4 graph-order & decode parity verified\n");
     }
 
     // 7. Blocker #4: scheduler split lowering across BOTH split points (BEGIN..WAIT/WAIT_UP and WAIT_UP..WAIT_DOWN)
@@ -1536,6 +1604,39 @@ int main() {
         CHECK( ggml_moe_og_proto_v2_compatible(GGML_MOE_OG_PROTO_VERSION, 6960, 445504, ext_sz, 64,  64) == 0); // 64 B exact ctrl rejected
         CHECK( ggml_moe_og_proto_v2_compatible(GGML_MOE_OG_PROTO_VERSION, 6960, 445504, ext_sz, 64, 128) == 0); // old 128 B exact ctrl rejected
         CHECK( ggml_moe_og_proto_v2_compatible(GGML_MOE_OG_PROTO_VERSION, 6960, 445504, ext_sz, 128, GGML_MOE_OG_CTRL_BYTES_EXACT) == 0); // altered legacy ctrl rejected
+
+        // 11e. Bidirectional mixed-library negotiation matrix (mirrors llama_moe_og::create() in both directions):
+        //   Dir A (old backend without proto_info_v2/host_alias_v2 + new client):
+        //     C-off (legacy) succeeds on 6960/445504/64; C-on (exact) fails closed!
+        //   Dir B (new backend with proto_info_v2 + old client without ext):
+        //     C-off (legacy) succeeds strictly inside 445504 B base ring and 64 B ctrl (zero OOB reads/writes).
+        //   Dir C (mismatched v2 backend + new client): C-on fails closed while valid base allows legacy fallback.
+        auto negotiate = [&](bool has_v2_syms, uint32_t be_ver, size_t be_rec, size_t be_ring,
+                             size_t be_ext, size_t be_cleg, size_t be_cex,
+                             bool request_exact, bool & out_legacy_ok, bool & out_exact_ok) {
+            const bool base_ok = (be_rec == sizeof(ggml_moe_og_rec) &&
+                                  be_ring == sizeof(ggml_moe_og_ring) &&
+                                  be_cleg == GGML_MOE_OG_CTRL_BYTES);
+            const bool v2_ok = has_v2_syms &&
+                    ggml_moe_og_proto_v2_compatible(be_ver, be_rec, be_ring, be_ext, be_cleg, be_cex) != 0;
+            out_legacy_ok = base_ok;
+            out_exact_ok  = request_exact && base_ok && v2_ok;
+        };
+        bool leg_ok = false, ex_ok = false;
+        // Dir A: old backend (no v2 symbols) + new client
+        negotiate(false, 0, 6960, 445504, 0, 64, 0, /*request_exact=*/false, leg_ok, ex_ok);
+        CHECK(leg_ok && !ex_ok);
+        negotiate(false, 0, 6960, 445504, 0, 64, 0, /*request_exact=*/true,  leg_ok, ex_ok);
+        CHECK(leg_ok && !ex_ok); // C-on fails closed on old backend!
+        // Dir B: new backend + old client (legacy C-off)
+        negotiate(true, GGML_MOE_OG_PROTO_VERSION, 6960, 445504, ext_sz, 64, GGML_MOE_OG_CTRL_BYTES_EXACT, false, leg_ok, ex_ok);
+        CHECK(leg_ok && !ex_ok);
+        // Matched new+new with C-on -> both legacy base & exact v2 succeed
+        negotiate(true, GGML_MOE_OG_PROTO_VERSION, 6960, 445504, ext_sz, 64, GGML_MOE_OG_CTRL_BYTES_EXACT, true, leg_ok, ex_ok);
+        CHECK(leg_ok && ex_ok);
+        // Dir C: mismatched v2 ext size (17472 vs 27712) or exact ctrl (128 vs 192) -> exact fails closed!
+        negotiate(true, GGML_MOE_OG_PROTO_VERSION, 6960, 445504, 17472, 64, 128, true, leg_ok, ex_ok);
+        CHECK(leg_ok && !ex_ok);
 
         printf("ok 11: Blocker #8 bidirectional ONEGRAPH wire layout (6960/288/445504/64) & v2 handshake verified\n");
     }

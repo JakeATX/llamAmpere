@@ -738,6 +738,7 @@ static llama_memory_recurrent * llama_fold_mem_recr(llama_memory_i * mem) {
 
 llama_context::llama_context(const llama_model & model, llama_context_params params) :
     model(model),
+    cparams(),
     cvec(std::make_unique<llama_adapter_cvec>()),
     loras(std::make_unique<llama_adapter_loras>()),
     // MTP uses the embd input for the hidden state
