@@ -688,7 +688,6 @@ k_nano_mxfp4_small(
 
                     float tA0[FC];
                     float tB0[FC];
-                    float tTail[FC];
 
                     // Stage 0: row A blocks 0..15 (32 active lanes)
                     {
@@ -706,7 +705,7 @@ k_nano_mxfp4_small(
                                 sumi     = ggml_cuda_dp4a(v1.x, x4.z, sumi);
                                 sumi     = ggml_cuda_dp4a(v1.y, x4.w, sumi);
                                 const float d = de * __half2float(s_xd[j][b_lo]);
-                                tA0[j] = d * sumi;
+                                tA0[j] = __fmaf_rn(d, (float) sumi, 0.0f);
                             }
                         }
                     }
@@ -727,12 +726,14 @@ k_nano_mxfp4_small(
                                 sumi     = ggml_cuda_dp4a(v1.x, x4.z, sumi);
                                 sumi     = ggml_cuda_dp4a(v1.y, x4.w, sumi);
                                 const float d = de * __half2float(s_xd[j][b_lo]);
-                                tB0[j] = d * sumi;
+                                tB0[j] = __fmaf_rn(d, (float) sumi, 0.0f);
                             }
                         }
                     }
 
-                    // Stage 2: lanes 0..15 compute row A blocks 16..23; lanes 16..31 compute row B blocks 16..23
+                    // Stage 2: lanes 0..15 compute row A blocks 16..23; lanes 16..31 compute row B blocks 16..23.
+                    //   N=1 (MULTI_TOK=false): stock mul_mat_vec_q splits across warps 0 & 1 -> FADD(w0, w1).
+                    //   N=2..7 (MULTI_TOK=true): stock mul_mat_vec_q_moe loops in 1 warp -> FFMA(d1, s1, t0).
                     {
                         const uint32_t * w_tail = (lane < 16) ? wA : wB;
                         const int b_hi = 16 + ((lane & 15) >> 1);
@@ -750,21 +751,32 @@ k_nano_mxfp4_small(
                                 sumi     = ggml_cuda_dp4a(v1.x, x4.z, sumi);
                                 sumi     = ggml_cuda_dp4a(v1.y, x4.w, sumi);
                                 const float d = de * __half2float(s_xd[j][b_hi]);
-                                tTail[j] = d * sumi;
+                                if constexpr (MULTI_TOK) {
+                                    const float fsumi = (float) sumi;
+                                    const float dB1   = __shfl_xor_sync(0xffffffffu, d,     16);
+                                    const float fB1   = __shfl_xor_sync(0xffffffffu, fsumi, 16);
+                                    if (lane < 16) {
+                                        tA0[j] = __fmaf_rn(d,   fsumi, tA0[j]);
+                                        tB0[j] = __fmaf_rn(dB1, fB1,   tB0[j]);
+                                    }
+                                } else {
+                                    const float prod = __fmaf_rn(d, (float) sumi, 0.0f);
+                                    const float pB1  = __shfl_xor_sync(0xffffffffu, prod, 16);
+                                    if (lane < 16) {
+                                        tA0[j] = __fadd_rn(tA0[j], prod);
+                                        tB0[j] = __fadd_rn(tB0[j], pB1);
+                                    }
+                                }
                             }
                         }
                     }
 
-                    // Align row B tail from lanes 16..31 into lanes 0..15 and reproduce exact mul_mat_vec_q / moe sum tree
                     const int g_rowA = row0 + r_off + lrA;
 #pragma unroll
                     for (int j = 0; j < FC; ++j) {
                         if (j < nc) {
-                            const float tB1 = __shfl_xor_sync(0xffffffffu, tTail[j], 16);
-                            float sA = (lane < 16) ? (tA0[j] + tTail[j]) : tA0[j];
-                            float sB = (lane < 16) ? (tB0[j] + tB1)      : tB0[j];
-                            sA = warp_reduce_sum<32>(sA);
-                            sB = warp_reduce_sum<32>(sB);
+                            const float sA = warp_reduce_sum<32>(tA0[j]);
+                            const float sB = warp_reduce_sum<32>(tB0[j]);
                             if (lane == 0) {
                                 Y[s_yoff[j] + g_rowA]     = sA;
                                 Y[s_yoff[j] + g_rowA + 1] = sB;
@@ -800,7 +812,11 @@ k_nano_mxfp4_small(
                                     sumi     = ggml_cuda_dp4a(v1.x, x4.z, sumi);
                                     sumi     = ggml_cuda_dp4a(v1.y, x4.w, sumi);
                                     const float d = de * __half2float(s_xd[j][blk]);
-                                    acc[j] += d * sumi;
+                                    if constexpr (MULTI_TOK) {
+                                        acc[j] = __fmaf_rn(d, (float) sumi, acc[j]);
+                                    } else {
+                                        acc[j] = __fadd_rn(acc[j], __fmaf_rn(d, (float) sumi, 0.0f));
+                                    }
                                 }
                             }
                         }
@@ -1036,17 +1052,17 @@ k_nano_mxfp4_large_t1(
                     sumi     = ggml_cuda_dp4a(v0.y, x4.y, sumi);
                     sumi     = ggml_cuda_dp4a(v1.x, x4.z, sumi);
                     sumi     = ggml_cuda_dp4a(v1.y, x4.w, sumi);
-                    const float d = ggml_cuda_e8m0_to_fp32(e) * 0.5f * __half2float(s_xd[x_idx]);
-                    const float prod = d * sumi;
+                    const float d = (ggml_cuda_e8m0_to_fp32(e) * 0.5f) * __half2float(s_xd[x_idx]);
+                    const float fsumi = (float) sumi;
                     switch (r_i) {
-                        case 0: a0 += prod; break;
-                        case 1: a1 += prod; break;
-                        case 2: a2 += prod; break;
-                        case 3: a3 += prod; break;
-                        case 4: a4 += prod; break;
-                        case 5: a5 += prod; break;
-                        case 6: a6 += prod; break;
-                        default: a7 += prod; break;
+                        case 0: a0 = __fmaf_rn(d, fsumi, a0); break;
+                        case 1: a1 = __fmaf_rn(d, fsumi, a1); break;
+                        case 2: a2 = __fmaf_rn(d, fsumi, a2); break;
+                        case 3: a3 = __fmaf_rn(d, fsumi, a3); break;
+                        case 4: a4 = __fmaf_rn(d, fsumi, a4); break;
+                        case 5: a5 = __fmaf_rn(d, fsumi, a5); break;
+                        case 6: a6 = __fmaf_rn(d, fsumi, a6); break;
+                        default: a7 = __fmaf_rn(d, fsumi, a7); break;
                     }
                 }
 
@@ -1240,7 +1256,7 @@ k_nano_mxfp4_large_tn(
                             sumi     = ggml_cuda_dp4a(v0.y, x4.y, sumi);
                             sumi     = ggml_cuda_dp4a(v1.x, x4.z, sumi);
                             sumi     = ggml_cuda_dp4a(v1.y, x4.w, sumi);
-                            acc[j] += (de * __half2float(s_xd[j][b_lo])) * sumi;
+                            acc[j] = __fmaf_rn(de * __half2float(s_xd[j][b_lo]), (float) sumi, acc[j]);
                         }
                     }
                 }
@@ -1260,7 +1276,7 @@ k_nano_mxfp4_large_tn(
                             sumi     = ggml_cuda_dp4a(v0.y, x4.y, sumi);
                             sumi     = ggml_cuda_dp4a(v1.x, x4.z, sumi);
                             sumi     = ggml_cuda_dp4a(v1.y, x4.w, sumi);
-                            acc[j] += (de * __half2float(s_xd[j][b_hi])) * sumi;
+                            acc[j] = __fmaf_rn(de * __half2float(s_xd[j][b_hi]), (float) sumi, acc[j]);
                         }
                     }
                 }
@@ -1418,7 +1434,10 @@ k_nano_aif25_small_t1(
 
     __shared__ __align__(16) union {
         uint32_t pay[WARPS][2][16][10]; // 5,120 / 7,680 / 10,240 B
-        float    red[WARPS][SLABS][16][4]; // 4,096 / 6,144 / 8,192 B
+        struct {
+            float ch[WARPS][SLABS][16][4]; // 4,096 / 6,144 / 8,192 B
+            float wsc[N_SPANS][SLABS][16]; // <= 1,024 / 2,048 B (total <= sizeof(pay) = 0 extra SMEM!)
+        } r;
     } u;
     __shared__ __align__(16) int8_t s_xq[WARPS * 128]; // 512 / 768 / 1,024 B
     __shared__               float2 s_xds[WARPS];      //  32 /  48 /    64 B
@@ -1497,9 +1516,6 @@ k_nano_aif25_small_t1(
         auto eval_slab = [&](int s_idx, float & out0, float & out1) {
             const uint32_t off = (uint32_t) (s_idx & 1) * SB;
             const uint32_t nxt = (uint32_t) ((s_idx ^ 1) & 1) * SB;
-            const half * sp = reinterpret_cast<const half *>(slab_base + (int64_t) s_idx * slab_stride + sc_off);
-            const float wsc0 = __half2float(__ldg(&sp[g]));
-            const float wsc1 = __half2float(__ldg(&sp[g + 8]));
 
             nano_cp_async_wait<0>();
             nano_warpsync_all();
@@ -1520,8 +1536,8 @@ k_nano_aif25_small_t1(
                 nano_lds_u32(sm_wa + off + 320u), nano_lds_u32(sm_wa + off + 324u),
                 nano_lds_u32(sm_wa + off + 328u), nano_lds_u32(sm_wd + off + 320u), sh0, x_lo, x_hi);
 
-            out0 = wsc0 * __fmaf_rn(ds.y, bias_t, (float) dp0 * ds.x);
-            out1 = wsc1 * __fmaf_rn(ds.y, bias_t, (float) dp1 * ds.x);
+            out0 = __fmaf_rn(ds.y, bias_t, (float) dp0 * ds.x);
+            out1 = __fmaf_rn(ds.y, bias_t, (float) dp1 * ds.x);
         };
 
         eval_slab(0, a0_0, a1_0);
@@ -1529,12 +1545,20 @@ k_nano_aif25_small_t1(
         if (slabs_eff > 2) eval_slab(2, a0_2, a1_2);
         if (slabs_eff > 3) eval_slab(3, a0_3, a1_3);
 
-        // Reuse u.pay as u.red for exact 3-chain reduction matching k_aif25v3_decode_t1<SPAN, true, 3, false>
+        // Reuse u.pay as u.r (terms + wsc) for exact FFMA 3-chain reduction matching k_aif25v3_decode_t1<SPAN, true, 3, false>
         __syncthreads();
-        u.red[warp][0][g][t]     = a0_0; u.red[warp][0][g + 8][t] = a1_0;
-        if (slabs_eff > 1) { u.red[warp][1][g][t] = a0_1; u.red[warp][1][g + 8][t] = a1_1; }
-        if (slabs_eff > 2) { u.red[warp][2][g][t] = a0_2; u.red[warp][2][g + 8][t] = a1_2; }
-        if (slabs_eff > 3) { u.red[warp][3][g][t] = a0_3; u.red[warp][3][g + 8][t] = a1_3; }
+        u.r.ch[warp][0][g][t]     = a0_0; u.r.ch[warp][0][g + 8][t] = a1_0;
+        if (slabs_eff > 1) { u.r.ch[warp][1][g][t] = a0_1; u.r.ch[warp][1][g + 8][t] = a1_1; }
+        if (slabs_eff > 2) { u.r.ch[warp][2][g][t] = a0_2; u.r.ch[warp][2][g + 8][t] = a1_2; }
+        if (slabs_eff > 3) { u.r.ch[warp][3][g][t] = a0_3; u.r.ch[warp][3][g + 8][t] = a1_3; }
+        for (int wi = tid; wi < N_SPANS * slabs_eff * 16; wi += WARPS * 32) {
+            const int row  = wi & 15;
+            const int tmpi = wi >> 4;
+            const int s_i  = tmpi % slabs_eff;
+            const int sp_i = tmpi / slabs_eff;
+            const half * sp = reinterpret_cast<const half *>(slab_base + (int64_t) s_i * slab_stride + (int64_t) sp_i * SP_B);
+            u.r.wsc[sp_i][s_i][row] = __half2float(__ldg(&sp[row]));
+        }
         __syncthreads();
 
         if (tid < slabs_eff * 16) {
@@ -1546,12 +1570,13 @@ k_nano_aif25_small_t1(
                 float q0 = 0.0f, q1 = 0.0f, q2 = 0.0f, q3 = 0.0f;
 #pragma unroll
                 for (int ch = vw; ch < WARPS; ch += 3) {
-                    q0 += u.red[ch][s_i][r_i][0];
-                    q1 += u.red[ch][s_i][r_i][1];
-                    q2 += u.red[ch][s_i][r_i][2];
-                    q3 += u.red[ch][s_i][r_i][3];
+                    const float wsc = u.r.wsc[ch / SC_N][s_i][r_i];
+                    q0 = __fmaf_rn(wsc, u.r.ch[ch][s_i][r_i][0], q0);
+                    q1 = __fmaf_rn(wsc, u.r.ch[ch][s_i][r_i][1], q1);
+                    q2 = __fmaf_rn(wsc, u.r.ch[ch][s_i][r_i][2], q2);
+                    q3 = __fmaf_rn(wsc, u.r.ch[ch][s_i][r_i][3], q3);
                 }
-                sum += q0 + q1 + q2 + q3;
+                sum += ((q0 + q1) + q2) + q3;
             }
             const int out_row = (slab0 + s_i) * 16 + r_i;
             if (bcast_x) {
@@ -1623,7 +1648,10 @@ k_nano_aif25_small_tn(
 
     __shared__ __align__(16) union {
         uint32_t pay[WARPS][2][16][10]; // 5,120 / 7,680 / 10,240 B
-        float    out[WARPS][2][8][16];  // 4,096 / 6,144 /  8,192 B (2 slabs per pair)
+        struct {
+            float out[WARPS][2][8][16]; // 4,096 / 6,144 / 8,192 B (2 slabs per pair)
+            float wsc[N_SPANS][2][16];  // <= 1,024 B (total < sizeof(pay) = 0 extra SMEM!)
+        } r;
     } u;
     __shared__ __align__(16) int8_t        s_xq[WARPS * 128]; // 512 / 768 / 1,024 B
     __shared__               float2        s_xds[WARPS];
@@ -1724,9 +1752,6 @@ k_nano_aif25_small_tn(
                 const int s_idx = s_base + loc;
                 const uint32_t off = (uint32_t) (loc & 1) * SB;
                 const uint32_t nxt = (uint32_t) ((loc ^ 1) & 1) * SB;
-                const half * sp = reinterpret_cast<const half *>(slab_base + (int64_t) s_idx * slab_stride + sc_off);
-                const float wsc0 = __half2float(__ldg(&sp[g]));
-                const float wsc1 = __half2float(__ldg(&sp[g + 8]));
 
                 nano_cp_async_wait<0>();
                 nano_warpsync_all();
@@ -1771,10 +1796,10 @@ k_nano_aif25_small_tn(
                 nano_aif_decode_window_2q(__funnelshift_r(u1_1, u2_1, 28u), fa[1], fa[3]);
                 nano_aif_mma_m16n8k32_s8(c, fa, xb_hi.z, xb_hi.w);
 
-                acc[0] = wsc0 * __fmaf_rn(ds0.y, NANO_AIF_NEG_BIAS, (float) c[0] * ds0.x);
-                acc[1] = wsc0 * __fmaf_rn(ds1.y, NANO_AIF_NEG_BIAS, (float) c[1] * ds1.x);
-                acc[2] = wsc1 * __fmaf_rn(ds0.y, NANO_AIF_NEG_BIAS, (float) c[2] * ds0.x);
-                acc[3] = wsc1 * __fmaf_rn(ds1.y, NANO_AIF_NEG_BIAS, (float) c[3] * ds1.x);
+                acc[0] = __fmaf_rn(ds0.y, NANO_AIF_NEG_BIAS, (float) c[0] * ds0.x);
+                acc[1] = __fmaf_rn(ds1.y, NANO_AIF_NEG_BIAS, (float) c[1] * ds1.x);
+                acc[2] = __fmaf_rn(ds0.y, NANO_AIF_NEG_BIAS, (float) c[2] * ds0.x);
+                acc[3] = __fmaf_rn(ds1.y, NANO_AIF_NEG_BIAS, (float) c[3] * ds1.x);
             };
 
             eval_imma_slab(0, acc0);
@@ -1783,19 +1808,27 @@ k_nano_aif25_small_tn(
             }
 
             __syncthreads();
-            u.out[warp][0][t * 2 + 0][g]     = acc0[0];
-            u.out[warp][0][t * 2 + 1][g]     = acc0[1];
-            u.out[warp][0][t * 2 + 0][g + 8] = acc0[2];
-            u.out[warp][0][t * 2 + 1][g + 8] = acc0[3];
+            u.r.out[warp][0][t * 2 + 0][g]     = acc0[0];
+            u.r.out[warp][0][t * 2 + 1][g]     = acc0[1];
+            u.r.out[warp][0][t * 2 + 0][g + 8] = acc0[2];
+            u.r.out[warp][0][t * 2 + 1][g + 8] = acc0[3];
             if (sp_cnt > 1) {
-                u.out[warp][1][t * 2 + 0][g]     = acc1[0];
-                u.out[warp][1][t * 2 + 1][g]     = acc1[1];
-                u.out[warp][1][t * 2 + 0][g + 8] = acc1[2];
-                u.out[warp][1][t * 2 + 1][g + 8] = acc1[3];
+                u.r.out[warp][1][t * 2 + 0][g]     = acc1[0];
+                u.r.out[warp][1][t * 2 + 1][g]     = acc1[1];
+                u.r.out[warp][1][t * 2 + 0][g + 8] = acc1[2];
+                u.r.out[warp][1][t * 2 + 1][g + 8] = acc1[3];
+            }
+            for (int wi = tid; wi < N_SPANS * sp_cnt * 16; wi += WARPS * 32) {
+                const int row  = wi & 15;
+                const int tmpi = wi >> 4;
+                const int loc  = tmpi % sp_cnt;
+                const int sp_i = tmpi / sp_cnt;
+                const half * sp = reinterpret_cast<const half *>(slab_base + (int64_t) (s_base + loc) * slab_stride + (int64_t) sp_i * SP_B);
+                u.r.wsc[sp_i][loc][row] = __half2float(__ldg(&sp[row]));
             }
             __syncthreads();
 
-            // Exact 3-chain reduction matching aif25v3_moe_eval_imma8<SPAN, 3>
+            // Exact FFMA 3-chain reduction matching aif25v3_moe_eval_imma8<SPAN, 3>
             const int total_out = sp_cnt * cnt * 16;
             for (int idx = tid; idx < total_out; idx += WARPS * 32) {
                 const int row   = idx & 15;
@@ -1808,7 +1841,7 @@ k_nano_aif25_small_tn(
                     float chain = 0.0f;
 #pragma unroll
                     for (int ch = vw; ch < WARPS; ch += 3) {
-                        chain += u.out[ch][loc][n_loc][row];
+                        chain = __fmaf_rn(u.r.wsc[ch / SC_N][loc][row], u.r.out[ch][loc][n_loc][row], chain);
                     }
                     tot += chain;
                 }
@@ -1946,7 +1979,10 @@ k_nano_aif25_large_t1(
 
     __shared__ __align__(16) union {
         uint32_t pay[WARPS][2][16][10]; // 10,240 B
-        float    ch[32][16][4];         //  8,192 B
+        struct {
+            float ch[32][16][4];        //  8,192 B
+            float wsc[32 / SC_N][16];   //  1,024 B (SPAN=256) / 2,048 B (SPAN=128) -> total <= 10,240 B (0 extra SMEM!)
+        } r;
     } u;
     __shared__ __align__(16) int8_t s_xq[WARPS][SPAN]; // 2,048 B (SPAN=256) / 1,024 B (SPAN=128)
     __shared__               int    s_routes[NANO_MMID2_MAX_ROUTES];
@@ -2022,9 +2058,6 @@ k_nano_aif25_large_t1(
                     issue_chunk(0u, sp0, 0);
                     float2 ds0, ds1;
                     nano_aif_inline_wht_q8<256>(x_row + (int64_t) sp0 * 256, s_xq_warp, ds0, ds1, lane);
-                    const half * sp_sc = reinterpret_cast<const half *>(my_slab + (int64_t) sp0 * SP_B);
-                    const float wsc0 = __half2float(__ldg(&sp_sc[g]));
-                    const float wsc1 = __half2float(__ldg(&sp_sc[g + 8]));
 
                     nano_cp_async_wait<0>();
                     nano_warpsync_all();
@@ -2039,8 +2072,8 @@ k_nano_aif25_large_t1(
                         const int dp1 = nano_aif_eval_row_dp4a(
                             nano_lds_u32(sm_wa + 320u), nano_lds_u32(sm_wa + 324u),
                             nano_lds_u32(sm_wa + 328u), nano_lds_u32(sm_wd + 320u), sh0, x_lo, x_hi);
-                        v0_0 = wsc0 * __fmaf_rn(ds0.y, bias_t, (float) dp0 * ds0.x);
-                        v1_0 = wsc1 * __fmaf_rn(ds0.y, bias_t, (float) dp1 * ds0.x);
+                        v0_0 = __fmaf_rn(ds0.y, bias_t, (float) dp0 * ds0.x);
+                        v1_0 = __fmaf_rn(ds0.y, bias_t, (float) dp1 * ds0.x);
                     }
 
                     nano_cp_async_wait<0>();
@@ -2058,16 +2091,13 @@ k_nano_aif25_large_t1(
                         const int dp1 = nano_aif_eval_row_dp4a(
                             nano_lds_u32(sm_wa + SB + 320u), nano_lds_u32(sm_wa + SB + 324u),
                             nano_lds_u32(sm_wa + SB + 328u), nano_lds_u32(sm_wd + SB + 320u), sh0, x_lo, x_hi);
-                        v0_1 = wsc0 * __fmaf_rn(ds1.y, bias_t, (float) dp0 * ds1.x);
-                        v1_1 = wsc1 * __fmaf_rn(ds1.y, bias_t, (float) dp1 * ds1.x);
+                        v0_1 = __fmaf_rn(ds1.y, bias_t, (float) dp0 * ds1.x);
+                        v1_1 = __fmaf_rn(ds1.y, bias_t, (float) dp1 * ds1.x);
                     }
 
                     if (has1) {
                         float2 ds2, ds3;
                         nano_aif_inline_wht_q8<256>(x_row + (int64_t) sp1 * 256, s_xq_warp, ds2, ds3, lane);
-                        const half * sp_sc1 = reinterpret_cast<const half *>(my_slab + (int64_t) sp1 * SP_B);
-                        const float wsc0_1 = __half2float(__ldg(&sp_sc1[g]));
-                        const float wsc1_1 = __half2float(__ldg(&sp_sc1[g + 8]));
 
                         nano_cp_async_wait<0>();
                         nano_warpsync_all();
@@ -2082,8 +2112,8 @@ k_nano_aif25_large_t1(
                             const int dp1 = nano_aif_eval_row_dp4a(
                                 nano_lds_u32(sm_wa + 320u), nano_lds_u32(sm_wa + 324u),
                                 nano_lds_u32(sm_wa + 328u), nano_lds_u32(sm_wd + 320u), sh0, x_lo, x_hi);
-                            v0_2 = wsc0_1 * __fmaf_rn(ds2.y, bias_t, (float) dp0 * ds2.x);
-                            v1_2 = wsc1_1 * __fmaf_rn(ds2.y, bias_t, (float) dp1 * ds2.x);
+                            v0_2 = __fmaf_rn(ds2.y, bias_t, (float) dp0 * ds2.x);
+                            v1_2 = __fmaf_rn(ds2.y, bias_t, (float) dp1 * ds2.x);
                         }
 
                         nano_cp_async_wait<0>();
@@ -2098,8 +2128,8 @@ k_nano_aif25_large_t1(
                             const int dp1 = nano_aif_eval_row_dp4a(
                                 nano_lds_u32(sm_wa + SB + 320u), nano_lds_u32(sm_wa + SB + 324u),
                                 nano_lds_u32(sm_wa + SB + 328u), nano_lds_u32(sm_wd + SB + 320u), sh0, x_lo, x_hi);
-                            v0_3 = wsc0_1 * __fmaf_rn(ds3.y, bias_t, (float) dp0 * ds3.x);
-                            v1_3 = wsc1_1 * __fmaf_rn(ds3.y, bias_t, (float) dp1 * ds3.x);
+                            v0_3 = __fmaf_rn(ds3.y, bias_t, (float) dp0 * ds3.x);
+                            v1_3 = __fmaf_rn(ds3.y, bias_t, (float) dp1 * ds3.x);
                         }
                     }
                 }
@@ -2107,15 +2137,14 @@ k_nano_aif25_large_t1(
                 __syncthreads();
                 if (has0) {
                     const int lc0 = (sp0 - sp_beg) * 2;
-                    u.ch[lc0 + 0][g][t] = v0_0; u.ch[lc0 + 0][g + 8][t] = v1_0;
-                    u.ch[lc0 + 1][g][t] = v0_1; u.ch[lc0 + 1][g + 8][t] = v1_1;
+                    u.r.ch[lc0 + 0][g][t] = v0_0; u.r.ch[lc0 + 0][g + 8][t] = v1_0;
+                    u.r.ch[lc0 + 1][g][t] = v0_1; u.r.ch[lc0 + 1][g + 8][t] = v1_1;
                 }
                 if (has1) {
                     const int lc1 = (sp1 - sp_beg) * 2;
-                    u.ch[lc1 + 0][g][t] = v0_2; u.ch[lc1 + 0][g + 8][t] = v1_2;
-                    u.ch[lc1 + 1][g][t] = v0_3; u.ch[lc1 + 1][g + 8][t] = v1_3;
+                    u.r.ch[lc1 + 0][g][t] = v0_2; u.r.ch[lc1 + 0][g + 8][t] = v1_2;
+                    u.r.ch[lc1 + 1][g][t] = v0_3; u.r.ch[lc1 + 1][g + 8][t] = v1_3;
                 }
-                __syncthreads();
             } else {
                 // SPAN == 128: up to 4 chunks per warp (sp_beg + warp + {0, 8, 16, 24})
                 const int sp0 = sp_beg + warp;
@@ -2132,9 +2161,6 @@ k_nano_aif25_large_t1(
                     const uint32_t nxt = (uint32_t) ((k_idx ^ 1) & 1) * SB;
                     float2 ds0, ds_unused;
                     nano_aif_inline_wht_q8<128>(x_row + (int64_t) sp_i * 128, s_xq_warp, ds0, ds_unused, lane);
-                    const half * sp_sc = reinterpret_cast<const half *>(my_slab + (int64_t) sp_i * SP_B);
-                    const float wsc0 = __half2float(__ldg(&sp_sc[g]));
-                    const float wsc1 = __half2float(__ldg(&sp_sc[g + 8]));
 
                     nano_cp_async_wait<0>();
                     nano_warpsync_all();
@@ -2150,8 +2176,8 @@ k_nano_aif25_large_t1(
                     const int dp1 = nano_aif_eval_row_dp4a(
                         nano_lds_u32(sm_wa + off + 320u), nano_lds_u32(sm_wa + off + 324u),
                         nano_lds_u32(sm_wa + off + 328u), nano_lds_u32(sm_wd + off + 320u), sh0, x_lo, x_hi);
-                    o0 = wsc0 * __fmaf_rn(ds0.y, bias_t, (float) dp0 * ds0.x);
-                    o1 = wsc1 * __fmaf_rn(ds0.y, bias_t, (float) dp1 * ds0.x);
+                    o0 = __fmaf_rn(ds0.y, bias_t, (float) dp0 * ds0.x);
+                    o1 = __fmaf_rn(ds0.y, bias_t, (float) dp1 * ds0.x);
                 };
                 eval_sp128(0, v0_0, v1_0);
                 eval_sp128(1, v0_1, v1_1);
@@ -2159,20 +2185,31 @@ k_nano_aif25_large_t1(
                 eval_sp128(3, v0_3, v1_3);
 
                 __syncthreads();
-                if (sp0 + 0 * WARPS < sp_end) { u.ch[warp +  0][g][t] = v0_0; u.ch[warp +  0][g + 8][t] = v1_0; }
-                if (sp0 + 1 * WARPS < sp_end) { u.ch[warp +  8][g][t] = v0_1; u.ch[warp +  8][g + 8][t] = v1_1; }
-                if (sp0 + 2 * WARPS < sp_end) { u.ch[warp + 16][g][t] = v0_2; u.ch[warp + 16][g + 8][t] = v1_2; }
-                if (sp0 + 3 * WARPS < sp_end) { u.ch[warp + 24][g][t] = v0_3; u.ch[warp + 24][g + 8][t] = v1_3; }
-                __syncthreads();
+                if (sp0 + 0 * WARPS < sp_end) { u.r.ch[warp +  0][g][t] = v0_0; u.r.ch[warp +  0][g + 8][t] = v1_0; }
+                if (sp0 + 1 * WARPS < sp_end) { u.r.ch[warp +  8][g][t] = v0_1; u.r.ch[warp +  8][g + 8][t] = v1_1; }
+                if (sp0 + 2 * WARPS < sp_end) { u.r.ch[warp + 16][g][t] = v0_2; u.r.ch[warp + 16][g + 8][t] = v1_2; }
+                if (sp0 + 3 * WARPS < sp_end) { u.r.ch[warp + 24][g][t] = v0_3; u.r.ch[warp + 24][g + 8][t] = v1_3; }
             }
 
-            // Accumulate exact 3 virtual-warp chains into persistent regs of threads 0..63
+            // Coalesced cooperative load of span weight scales (1-2 LDGs/thread, 0 extra SMEM)
+            {
+                const int n_sp = sb_nch / SC_N;
+                for (int si = tid; si < n_sp * 16; si += WARPS * 32) {
+                    const int sp_loc = si >> 4;
+                    const int row    = si & 15;
+                    const half * sp_sc = reinterpret_cast<const half *>(my_slab + (int64_t) (sp_beg + sp_loc) * SP_B);
+                    u.r.wsc[sp_loc][row] = __half2float(__ldg(&sp_sc[row]));
+                }
+            }
+            __syncthreads();
+
+            // Accumulate exact FFMA 3 virtual-warp chains into persistent regs of threads 0..63
             if (tid < 64) {
                 const int row = tid >> 2;
                 const int q   = tid & 3;
-                for (int c = 0; c < sb_nch; c += 3) { r0_acc += u.ch[c][row][q]; }
-                for (int c = 1; c < sb_nch; c += 3) { r1_acc += u.ch[c][row][q]; }
-                for (int c = 2; c < sb_nch; c += 3) { r2_acc += u.ch[c][row][q]; }
+                for (int c = 0; c < sb_nch; c += 3) { r0_acc = __fmaf_rn(u.r.wsc[c / SC_N][row], u.r.ch[c][row][q], r0_acc); }
+                for (int c = 1; c < sb_nch; c += 3) { r1_acc = __fmaf_rn(u.r.wsc[c / SC_N][row], u.r.ch[c][row][q], r1_acc); }
+                for (int c = 2; c < sb_nch; c += 3) { r2_acc = __fmaf_rn(u.r.wsc[c / SC_N][row], u.r.ch[c][row][q], r2_acc); }
             }
             if (ch_beg + sb_step < nch) {
                 __syncthreads();
@@ -2264,10 +2301,14 @@ k_nano_aif25_large_tn(
 
     __shared__ __align__(16) union {
         uint32_t pay[WARPS][2][16][10]; // 10,240 B
-        float    ch[32][FC][16];        //  8,192 B
+        struct {
+            float ch[32][FC][16];       //  8,192 B
+            float wsc[32 / SC_N][16];   //  1,024 B (SPAN=256) / 2,048 B (SPAN=128) -> total <= 10,240 B (0 extra SMEM!)
+        } r;
     } u;
     __shared__ __align__(16) int8_t        s_xq[WARPS][SPAN]; // 2,048 B (SPAN=256) / 1,024 B (SPAN=128)
     __shared__               float2        s_ds[WARPS][2][FC]; //  512 B: frees 8 regs in run_span256 -> 0 spills!
+    __shared__               float         s_sp0[(SPAN == 256) ? WARPS : 1][2][FC][16]; // 4,096 B (SPAN=256): frees o0/o1 regs across sp1!
     __shared__               int           s_routes[NANO_MMID2_MAX_ROUTES];
     __shared__               const float * s_xptrs[FC];
     __shared__               int64_t       s_yoff[FC];
@@ -2312,7 +2353,7 @@ k_nano_aif25_large_tn(
     };
 
     auto eval_imma_chunk = [&](uint32_t off, uint4 xb_lo, uint4 xb_hi, float2 ds0, float2 ds1,
-                               float wsc0, float wsc1, float (&o)[4]) {
+                               float (&o)[4]) {
         const uint32_t a0 = nano_lds_u32(sm_wa + off),        b0 = nano_lds_u32(sm_wa + off + 4u);
         const uint32_t c0 = nano_lds_u32(sm_wa + off + 8u),   d0 = nano_lds_u32(sm_wd + off);
         const uint32_t u0_0 = __funnelshift_r(a0, b0, sh0);
@@ -2344,10 +2385,10 @@ k_nano_aif25_large_tn(
         nano_aif_decode_window_2q(__funnelshift_r(u1_1, u2_1, 28u), fa[1], fa[3]);
         nano_aif_mma_m16n8k32_s8(c, fa, xb_hi.z, xb_hi.w);
 
-        o[0] = wsc0 * __fmaf_rn(ds0.y, NANO_AIF_NEG_BIAS, (float) c[0] * ds0.x);
-        o[1] = wsc0 * __fmaf_rn(ds1.y, NANO_AIF_NEG_BIAS, (float) c[1] * ds1.x);
-        o[2] = wsc1 * __fmaf_rn(ds0.y, NANO_AIF_NEG_BIAS, (float) c[2] * ds0.x);
-        o[3] = wsc1 * __fmaf_rn(ds1.y, NANO_AIF_NEG_BIAS, (float) c[3] * ds1.x);
+        o[0] = __fmaf_rn(ds0.y, NANO_AIF_NEG_BIAS, (float) c[0] * ds0.x);
+        o[1] = __fmaf_rn(ds1.y, NANO_AIF_NEG_BIAS, (float) c[1] * ds1.x);
+        o[2] = __fmaf_rn(ds0.y, NANO_AIF_NEG_BIAS, (float) c[2] * ds0.x);
+        o[3] = __fmaf_rn(ds1.y, NANO_AIF_NEG_BIAS, (float) c[3] * ds1.x);
     };
 
     for (int done = 0; done < total_m; done += FC) {
@@ -2386,6 +2427,7 @@ k_nano_aif25_large_tn(
                     uint4 xb0_lo = make_uint4(0u, 0u, 0u, 0u), xb0_hi = make_uint4(0u, 0u, 0u, 0u);
                     uint4 xb1_lo = make_uint4(0u, 0u, 0u, 0u), xb1_hi = make_uint4(0u, 0u, 0u, 0u);
 
+#pragma unroll 1
                     for (int r = 0; r < cnt; ++r) {
                         float2 r_ds0, r_ds1;
                         nano_aif_inline_wht_q8<256>(s_xptrs[r] + (int64_t) sp_i * 256, s_xq_warp, r_ds0, r_ds1, lane);
@@ -2402,17 +2444,13 @@ k_nano_aif25_large_tn(
                         __syncwarp();
                     }
 
-                    const half * sp_sc = reinterpret_cast<const half *>(my_slab + (int64_t) sp_i * SP_B);
-                    const float wsc0 = __half2float(__ldg(&sp_sc[g]));
-                    const float wsc1 = __half2float(__ldg(&sp_sc[g + 8]));
-
                     nano_cp_async_wait<0>();
                     nano_warpsync_all();
                     issue_chunk(SB, sp_i, 1);
 
                     const float2 ds0_0 = (t * 2     < cnt) ? s_ds[warp][0][t * 2]     : make_float2(0.0f, 0.0f);
                     const float2 ds1_0 = (t * 2 + 1 < cnt) ? s_ds[warp][0][t * 2 + 1] : make_float2(0.0f, 0.0f);
-                    eval_imma_chunk(0u, xb0_lo, xb0_hi, ds0_0, ds1_0, wsc0, wsc1, out_c0);
+                    eval_imma_chunk(0u, xb0_lo, xb0_hi, ds0_0, ds1_0, out_c0);
 
                     nano_cp_async_wait<0>();
                     nano_warpsync_all();
@@ -2422,12 +2460,20 @@ k_nano_aif25_large_tn(
 
                     const float2 ds0_1 = (t * 2     < cnt) ? s_ds[warp][1][t * 2]     : make_float2(0.0f, 0.0f);
                     const float2 ds1_1 = (t * 2 + 1 < cnt) ? s_ds[warp][1][t * 2 + 1] : make_float2(0.0f, 0.0f);
-                    eval_imma_chunk(SB, xb1_lo, xb1_hi, ds0_1, ds1_1, wsc0, wsc1, out_c1);
+                    eval_imma_chunk(SB, xb1_lo, xb1_hi, ds0_1, ds1_1, out_c1);
                 };
 
                 if (has0) {
                     issue_chunk(0u, sp0, 0);
                     run_span256(sp0, has1, sp1, o0, o1);
+                    if (t < 2) {
+                        const int n0 = t * 2 + 0;
+                        const int n1 = t * 2 + 1;
+                        s_sp0[warp][0][n0][g] = o0[0]; s_sp0[warp][0][n1][g] = o0[1];
+                        s_sp0[warp][0][n0][g + 8] = o0[2]; s_sp0[warp][0][n1][g + 8] = o0[3];
+                        s_sp0[warp][1][n0][g] = o1[0]; s_sp0[warp][1][n1][g] = o1[1];
+                        s_sp0[warp][1][n0][g + 8] = o1[2]; s_sp0[warp][1][n1][g + 8] = o1[3];
+                    }
                     if (has1) {
                         run_span256(sp1, false, 0, o2, o3);
                     }
@@ -2439,20 +2485,23 @@ k_nano_aif25_large_tn(
                     const int n1 = t * 2 + 1;
                     if (has0) {
                         const int lc0 = (sp0 - sp_beg) * 2;
-                        u.ch[lc0 + 0][n0][g] = o0[0]; u.ch[lc0 + 0][n1][g] = o0[1];
-                        u.ch[lc0 + 0][n0][g + 8] = o0[2]; u.ch[lc0 + 0][n1][g + 8] = o0[3];
-                        u.ch[lc0 + 1][n0][g] = o1[0]; u.ch[lc0 + 1][n1][g] = o1[1];
-                        u.ch[lc0 + 1][n0][g + 8] = o1[2]; u.ch[lc0 + 1][n1][g + 8] = o1[3];
+                        u.r.ch[lc0 + 0][n0][g] = s_sp0[warp][0][n0][g];
+                        u.r.ch[lc0 + 0][n1][g] = s_sp0[warp][0][n1][g];
+                        u.r.ch[lc0 + 0][n0][g + 8] = s_sp0[warp][0][n0][g + 8];
+                        u.r.ch[lc0 + 0][n1][g + 8] = s_sp0[warp][0][n1][g + 8];
+                        u.r.ch[lc0 + 1][n0][g] = s_sp0[warp][1][n0][g];
+                        u.r.ch[lc0 + 1][n1][g] = s_sp0[warp][1][n1][g];
+                        u.r.ch[lc0 + 1][n0][g + 8] = s_sp0[warp][1][n0][g + 8];
+                        u.r.ch[lc0 + 1][n1][g + 8] = s_sp0[warp][1][n1][g + 8];
                     }
                     if (has1) {
                         const int lc1 = (sp1 - sp_beg) * 2;
-                        u.ch[lc1 + 0][n0][g] = o2[0]; u.ch[lc1 + 0][n1][g] = o2[1];
-                        u.ch[lc1 + 0][n0][g + 8] = o2[2]; u.ch[lc1 + 0][n1][g + 8] = o2[3];
-                        u.ch[lc1 + 1][n0][g] = o3[0]; u.ch[lc1 + 1][n1][g] = o3[1];
-                        u.ch[lc1 + 1][n0][g + 8] = o3[2]; u.ch[lc1 + 1][n1][g + 8] = o3[3];
+                        u.r.ch[lc1 + 0][n0][g] = o2[0]; u.r.ch[lc1 + 0][n1][g] = o2[1];
+                        u.r.ch[lc1 + 0][n0][g + 8] = o2[2]; u.r.ch[lc1 + 0][n1][g + 8] = o2[3];
+                        u.r.ch[lc1 + 1][n0][g] = o3[0]; u.r.ch[lc1 + 1][n1][g] = o3[1];
+                        u.r.ch[lc1 + 1][n0][g + 8] = o3[2]; u.r.ch[lc1 + 1][n1][g + 8] = o3[3];
                     }
                 }
-                __syncthreads();
             } else {
                 // SPAN == 128: up to 4 chunks per warp
                 const int sp0 = sp_beg + warp;
@@ -2482,17 +2531,13 @@ k_nano_aif25_large_tn(
                         __syncwarp();
                     }
 
-                    const half * sp_sc = reinterpret_cast<const half *>(my_slab + (int64_t) sp_i * SP_B);
-                    const float wsc0 = __half2float(__ldg(&sp_sc[g]));
-                    const float wsc1 = __half2float(__ldg(&sp_sc[g + 8]));
-
                     nano_cp_async_wait<0>();
                     nano_warpsync_all();
                     if (sp_nxt < sp_end) {
                         issue_chunk(nxt, sp_nxt, 0);
                     }
 
-                    eval_imma_chunk(off, xb_lo, xb_hi, ds0, ds1, wsc0, wsc1, out_c);
+                    eval_imma_chunk(off, xb_lo, xb_hi, ds0, ds1, out_c);
                 };
 
                 run_sp128(0, o0);
@@ -2505,31 +2550,41 @@ k_nano_aif25_large_tn(
                     const int n0 = t * 2 + 0;
                     const int n1 = t * 2 + 1;
                     if (sp0 + 0 * WARPS < sp_end) {
-                        u.ch[warp +  0][n0][g] = o0[0]; u.ch[warp +  0][n1][g] = o0[1];
-                        u.ch[warp +  0][n0][g + 8] = o0[2]; u.ch[warp +  0][n1][g + 8] = o0[3];
+                        u.r.ch[warp +  0][n0][g] = o0[0]; u.r.ch[warp +  0][n1][g] = o0[1];
+                        u.r.ch[warp +  0][n0][g + 8] = o0[2]; u.r.ch[warp +  0][n1][g + 8] = o0[3];
                     }
                     if (sp0 + 1 * WARPS < sp_end) {
-                        u.ch[warp +  8][n0][g] = o1[0]; u.ch[warp +  8][n1][g] = o1[1];
-                        u.ch[warp +  8][n0][g + 8] = o1[2]; u.ch[warp +  8][n1][g + 8] = o1[3];
+                        u.r.ch[warp +  8][n0][g] = o1[0]; u.r.ch[warp +  8][n1][g] = o1[1];
+                        u.r.ch[warp +  8][n0][g + 8] = o1[2]; u.r.ch[warp +  8][n1][g + 8] = o1[3];
                     }
                     if (sp0 + 2 * WARPS < sp_end) {
-                        u.ch[warp + 16][n0][g] = o2[0]; u.ch[warp + 16][n1][g] = o2[1];
-                        u.ch[warp + 16][n0][g + 8] = o2[2]; u.ch[warp + 16][n1][g + 8] = o2[3];
+                        u.r.ch[warp + 16][n0][g] = o2[0]; u.r.ch[warp + 16][n1][g] = o2[1];
+                        u.r.ch[warp + 16][n0][g + 8] = o2[2]; u.r.ch[warp + 16][n1][g + 8] = o2[3];
                     }
                     if (sp0 + 3 * WARPS < sp_end) {
-                        u.ch[warp + 24][n0][g] = o3[0]; u.ch[warp + 24][n1][g] = o3[1];
-                        u.ch[warp + 24][n0][g + 8] = o3[2]; u.ch[warp + 24][n1][g + 8] = o3[3];
+                        u.r.ch[warp + 24][n0][g] = o3[0]; u.r.ch[warp + 24][n1][g] = o3[1];
+                        u.r.ch[warp + 24][n0][g + 8] = o3[2]; u.r.ch[warp + 24][n1][g + 8] = o3[3];
                     }
                 }
-                __syncthreads();
             }
+
+            {
+                const int n_sp = sb_nch / SC_N;
+                for (int si = tid; si < n_sp * 16; si += WARPS * 32) {
+                    const int sp_loc = si >> 4;
+                    const int row    = si & 15;
+                    const half * sp_sc = reinterpret_cast<const half *>(my_slab + (int64_t) (sp_beg + sp_loc) * SP_B);
+                    u.r.wsc[sp_loc][row] = __half2float(__ldg(&sp_sc[row]));
+                }
+            }
+            __syncthreads();
 
             if (tid < cnt * 16) {
                 const int n_loc = tid >> 4;
                 const int row   = tid & 15;
-                for (int c = 0; c < sb_nch; c += 3) { r0_acc += u.ch[c][n_loc][row]; }
-                for (int c = 1; c < sb_nch; c += 3) { r1_acc += u.ch[c][n_loc][row]; }
-                for (int c = 2; c < sb_nch; c += 3) { r2_acc += u.ch[c][n_loc][row]; }
+                for (int c = 0; c < sb_nch; c += 3) { r0_acc = __fmaf_rn(u.r.wsc[c / SC_N][row], u.r.ch[c][n_loc][row], r0_acc); }
+                for (int c = 1; c < sb_nch; c += 3) { r1_acc = __fmaf_rn(u.r.wsc[c / SC_N][row], u.r.ch[c][n_loc][row], r1_acc); }
+                for (int c = 2; c < sb_nch; c += 3) { r2_acc = __fmaf_rn(u.r.wsc[c / SC_N][row], u.r.ch[c][n_loc][row], r2_acc); }
             }
             if (ch_beg + sb_step < nch) {
                 __syncthreads();
