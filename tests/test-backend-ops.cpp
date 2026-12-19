@@ -32808,6 +32808,9 @@ struct test_nano_hc_tail : public test_case {
     //   10 = 1e18f RMSNorm overflow (asserts exact zero-scale 0x00000000 matching norm.cu, no rescue branch)
     //   11 = 3e38f RMSNorm overflow (asserts exact zero-scale 0x00000000 matching norm.cu, no rescue branch)
     //   12 = full non-diagonal 3x3 mix matrix
+    //   13 = native blk.36.hc_attn_write[0]=2.0 * subnormal 2^-127 + (+0.0) FTZ probe vs cuBLAS+add
+    //   14 = subnormal boundary sweep (min normal, max/mid/min subnormal, +/-) vs cuBLAS+add
+    //   15 = signed-zero matrix (w in {-2,+2,-0} x u in {+0,-0,+1,-1} x pm in {+0,-0}) vs cuBLAS+add
     const int     variant;
     const int     which;   // 0: fused + unfused byte-exact correctness; 1: fused perf; 2: unfused perf
     const int     steps;   // >1: chained perf graph (72 write_add or 28 dual_rms_norm)
@@ -32954,6 +32957,19 @@ struct test_nano_hc_tail : public test_case {
             return nmse(fa.data(), fb.data(), fa.size());
         }
 
+        // On subnormal FTZ probes (variant 13/14), CUDA binbcast op_add flushes subnormal addends
+        // (< FLT_MIN) to 0 while CPU preserves subnormals; exact CUDA-vs-CUDA bit identity is
+        // enforced in verify_backend_result(). Verify every element stays strictly within FLT_MIN of CPU
+        // (which also rejects flushing 2.0 * 2^-127 = FLT_MIN to 0).
+        if (kind == 0 && (variant == 13 || variant == 14) && which == 0) {
+            for (size_t i = 0; i < n; ++i) {
+                if (!std::isfinite(a[i]) || !std::isfinite(b[i]) || std::fabs(a[i] - b[i]) >= FLT_MIN) {
+                    return 1e9;
+                }
+            }
+            return 0.0;
+        }
+
         std::vector<float> fa, fb;
         fa.reserve(n);
         fb.reserve(n);
@@ -33007,6 +33023,16 @@ struct test_nano_hc_tail : public test_case {
                 } else if (variant == 9) {
                     const float w[3] = { 0.0f, 0.25f, -0.125f };
                     ggml_backend_tensor_set(t, w, 0, sizeof(w));
+                } else if (variant == 13) {
+                    // Native GGUF blk.36.hc_attn_write.weight[0] = 2.0f, plus -2.0f and 0.5f subnormal probes
+                    const float w[3] = { 2.0f, -2.0f, 0.5f };
+                    ggml_backend_tensor_set(t, w, 0, sizeof(w));
+                } else if (variant == 14) {
+                    const float w[3] = { 2.0f, 0.5f, -2.0f };
+                    ggml_backend_tensor_set(t, w, 0, sizeof(w));
+                } else if (variant == 15) {
+                    const float w[3] = { -2.0f, 2.0f, -0.0f };
+                    ggml_backend_tensor_set(t, w, 0, sizeof(w));
                 } else {
                     init_tensor_uniform(t, -1.25f, 1.25f);
                 }
@@ -33025,6 +33051,47 @@ struct test_nano_hc_tail : public test_case {
             } else if (name == "U_base" && variant == 1) {
                 const std::vector<float> u((size_t) ggml_nelements(t), 0.5078125f);
                 ggml_backend_tensor_set(t, u.data(), 0, u.size() * sizeof(float));
+            } else if (name == "S_base" && variant == 13) {
+                const std::vector<float> z((size_t) ggml_nelements(t), 0.0f);
+                ggml_backend_tensor_set(t, z.data(), 0, z.size() * sizeof(float));
+            } else if (name == "U_base" && variant == 13) {
+                const uint32_t sub_bits = 0x00400000u; // +2^-127 (subnormal)
+                float sub_val = 0.0f;
+                memcpy(&sub_val, &sub_bits, sizeof(float));
+                const std::vector<float> u((size_t) ggml_nelements(t), sub_val);
+                ggml_backend_tensor_set(t, u.data(), 0, u.size() * sizeof(float));
+            } else if (name == "S_base" && variant == 14) {
+                const uint32_t pm_pat[4] = { 0x00000000u, 0x80000000u, 0x00800000u, 0x80800000u }; // +0, -0, +2^-126, -2^-126
+                std::vector<uint32_t> pm((size_t) ggml_nelements(t));
+                for (size_t i = 0; i < pm.size(); ++i) {
+                    pm[i] = pm_pat[(i / 3) % 4];
+                }
+                ggml_backend_tensor_set(t, pm.data(), 0, pm.size() * sizeof(uint32_t));
+            } else if (name == "U_base" && variant == 14) {
+                // min normal, max subnormal, +2^-127, min subnormal, -2^-127, -min subnormal, +2^-125, -2^-126
+                const uint32_t u_pat[8] = {
+                    0x00800000u, 0x007fffffu, 0x00400000u, 0x00000001u,
+                    0x80400000u, 0x80000001u, 0x01000000u, 0x80800000u
+                };
+                std::vector<uint32_t> u((size_t) ggml_nelements(t));
+                for (size_t i = 0; i < u.size(); ++i) {
+                    u[i] = u_pat[i % 8];
+                }
+                ggml_backend_tensor_set(t, u.data(), 0, u.size() * sizeof(uint32_t));
+            } else if (name == "S_base" && variant == 15) {
+                const uint32_t z_pat[2] = { 0x00000000u, 0x80000000u }; // +0.0f, -0.0f
+                std::vector<uint32_t> pm((size_t) ggml_nelements(t));
+                for (size_t i = 0; i < pm.size(); ++i) {
+                    pm[i] = z_pat[((i / 3) / 4) % 2];
+                }
+                ggml_backend_tensor_set(t, pm.data(), 0, pm.size() * sizeof(uint32_t));
+            } else if (name == "U_base" && variant == 15) {
+                const uint32_t u_pat[4] = { 0x00000000u, 0x80000000u, 0x3f800000u, 0xbf800000u }; // +0, -0, +1, -1
+                std::vector<uint32_t> u((size_t) ggml_nelements(t));
+                for (size_t i = 0; i < u.size(); ++i) {
+                    u[i] = u_pat[i % 4];
+                }
+                ggml_backend_tensor_set(t, u.data(), 0, u.size() * sizeof(uint32_t));
             } else if (name == "x0" && (variant == 10 || variant == 11)) {
                 const float fill = (variant == 10) ? 1e18f : 3e38f;
                 const std::vector<float> v((size_t) ggml_nelements(t), fill);
@@ -33129,6 +33196,12 @@ struct test_nano_hc_tail : public test_case {
                 ggml_set_name(pm_base, "S_base");
                 p_mix_f = ggml_view_2d(ctx, pm_base, 3, E * T, pm_base->nb[1], 0);
                 p_mix_u = p_mix_f;
+            } else if (variant == 13 || variant == 14 || variant == 15) {
+                // Direct p_mix input tensor for exact subnormal / signed-zero probes vs cuBLAS K=1 + add
+                ggml_tensor * pm = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 3, E * T);
+                ggml_set_name(pm, "S_base");
+                p_mix_f = pm;
+                p_mix_u = pm;
             } else {
                 ggml_tensor * S   = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 3, E * T);
                 ggml_tensor * mix = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 3, 3);
@@ -47530,6 +47603,9 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     test_cases.emplace_back(new test_nano_hc_tail(0, 3072, 1, 0));           // Nano diagonal mix
     test_cases.emplace_back(new test_nano_hc_tail(0, 3072, 1, 12));          // Nano full 3x3 mix
     test_cases.emplace_back(new test_nano_hc_tail(0, 3072, 1, 1));           // real layer-0 FMA counterexample (0x3f68f90c)
+    test_cases.emplace_back(new test_nano_hc_tail(0, 3072, 1, 13));          // native blk.36 w=2.0 * subnormal 2^-127 FTZ probe
+    test_cases.emplace_back(new test_nano_hc_tail(0, 3072, 1, 14));          // subnormal boundary sweep vs cuBLAS+add
+    test_cases.emplace_back(new test_nano_hc_tail(0, 3072, 1, 15));          // signed-zero matrix vs cuBLAS+add
     test_cases.emplace_back(new test_nano_hc_tail(0, 3072, 1, 7));           // exact in-place add on p_mix
     test_cases.emplace_back(new test_nano_hc_tail(0, 3072, 1, 8));           // NaN propagation
     test_cases.emplace_back(new test_nano_hc_tail(0, 3072, 1, 9));           // 0 * Inf = NaN

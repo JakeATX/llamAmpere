@@ -22,9 +22,16 @@
 //   (A) nano_hc_write_add_f32 (72x/token):
 //       Fuses MUL_MAT(w[1,3], u[1,E]) + ADD(p_mix[3,E], p_wu[3,E]).
 //       Because K = 1, w[o] * u[c] is a single IEEE FP32 product with zero summation-order
-//       ambiguity. We preserve the exact product-rounding boundary using explicit __fmul_rn
-//       followed by __fadd_rn (NEVER FMA contraction; preserves e.g. real layer-0 counterexample
-//       0.9004905223846436 + 0.01882517896592617 * 0.5078125 = 0x3f68f90c, never 0x3f68f90d).
+//       ambiguity. Under -use_fast_math (--ftz=true), plain __fmul_rn still emits
+//       mul.rn.ftz.f32, which flushes subnormal inputs (e.g. native blk.36.hc_attn_write[0]=2.0
+//       times u=2^-127 -> 0x00000000 vs IEEE non-FTZ 0x00800000). On CUDA we therefore emit:
+//         1) fma.rn.f32 prod, w, u, +0.0f  (non-FTZ IEEE product matching cuBLAS K=1 FFMA with
+//            acc=+0.0f: preserves subnormal inputs/outputs and matches cuBLAS +0.0f signed-zero
+//            semantics, while rounding the product independently of p_mix)
+//         2) add.rn.ftz.f32 res, p_mix, prod (matches baseline binbcast.cu op_add compiled under
+//            -use_fast_math; never contracts into FMA across the product boundary, preserving e.g.
+//            real layer-0 counterexample 0.9004905223846436 + 0.01882517896592617 * 0.5078125
+//            = 0x3f68f90c, never 0x3f68f90d).
 //       Unit-stride coalesced 16-byte float4 loads on p_mix and 16-byte float4 stores on dst.
 //
 //   (B) nano_dual_rms_norm_mul_f32 (28x/token on MoE layers):
@@ -151,9 +158,28 @@ static bool nano_hc_ranges_overlap(const ggml_tensor * a, const ggml_tensor * b)
 //     r == 1: (w1, u[4g+1]), (w2, u[4g+1]), (w0, u[4g+2]), (w1, u[4g+2])
 //     r == 2: (w2, u[4g+2]), (w0, u[4g+3]), (w1, u[4g+3]), (w2, u[4g+3])
 //
+// Exact K=1 product + baseline FTZ add helper:
+//   - Product uses explicit non-FTZ PTX fma.rn.f32(w, u, +0.0f) so subnormal inputs/outputs
+//     are preserved (matching IEEE non-FTZ cuBLAS K=1 SGEMM/GEMV, e.g. 2.0 * 2^-127 = 0x00800000)
+//     and signed-zero products match cuBLAS's acc=+0.0f accumulation.
+//   - Add uses explicit PTX add.rn.ftz.f32(pm, prod) matching binbcast.cu op_add under
+//     -use_fast_math and strictly preventing FMA contraction across the product boundary.
+static __device__ __forceinline__ float nano_hc_write_add_elem(float pm, float w, float u) {
+#if defined(__CUDA_ARCH__) && !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+    const float zero = 0.0f;
+    float prod;
+    float res;
+    asm("fma.rn.f32 %0, %1, %2, %3;" : "=f"(prod) : "f"(w), "f"(u), "f"(zero));
+    asm("add.rn.ftz.f32 %0, %1, %2;" : "=f"(res)  : "f"(pm), "f"(prod));
+    return res;
+#else
+    return __fadd_rn(pm, __fmul_rn(w, u));
+#endif
+}
+
 // Memory: 100% unit-stride coalesced LDG.E.128 on p_mix and STG.E.128 on dst.
 // p_mix and dst are NOT marked __restrict__ so exact in-place dst == p_mix is UB-free.
-// Rounding: explicit __fmul_rn followed by __fadd_rn (zero FMA contraction).
+// Rounding: non-FTZ IEEE product followed by baseline FTZ add (zero FMA contraction).
 static __global__ void __launch_bounds__(256) nano_hc_write_add_f32(
         const float * __restrict__ w,
         const float * __restrict__ u,
@@ -188,10 +214,10 @@ static __global__ void __launch_bounds__(256) nano_hc_write_add_f32(
     const float4 pm = reinterpret_cast<const float4 *>(p_mix)[idx];
 
     float4 out;
-    out.x = __fadd_rn(pm.x, __fmul_rn(wx, ux));
-    out.y = __fadd_rn(pm.y, __fmul_rn(wy, uy));
-    out.z = __fadd_rn(pm.z, __fmul_rn(wz, uz));
-    out.w = __fadd_rn(pm.w, __fmul_rn(ww, uw));
+    out.x = nano_hc_write_add_elem(pm.x, wx, ux);
+    out.y = nano_hc_write_add_elem(pm.y, wy, uy);
+    out.z = nano_hc_write_add_elem(pm.z, wz, uz);
+    out.w = nano_hc_write_add_elem(pm.w, ww, uw);
 
     reinterpret_cast<float4 *>(dst)[idx] = out;
 }
