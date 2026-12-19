@@ -5,6 +5,7 @@
 #include <vector>
 #include "mmvq.cuh"
 #include "mmvq-kqrows.cuh"
+#include "mmvq-q8dense.cuh"
 #include "convrot.cuh"
 #include "quantize.cuh"
 #include "unary.cuh"
@@ -3997,6 +3998,12 @@ void ggml_cuda_mul_mat_vec_q(
         fusion_local.glu_limit = fusion->glu_limit;
     }
 
+    // NANO-CLIMB unit A: batch-1 Q8_0 x q8_1 dense mat-vec (LLAMA_NANO_Q8MV=1, default off)
+    if (src0->type == GGML_TYPE_Q8_0 && !ids && !fusion && !convrot &&
+            ggml_cuda_q8dense_mul_mat(ctx, src0, src1, dst)) {
+        return;
+    }
+
     // NEONKERN NK_DENSE_TC: Ampere int8 dense Q8_0 matmul, weights with >= 16385 rows at T=4..8 (default ON, GGML_CUDA_NK_DENSE_TC=0 = off)
     if (src0->type == GGML_TYPE_Q8_0 && !ids && !fusion && !convrot &&
             ggml_cuda_nk_dense_tc_mul_mat(ctx, src0, src1, dst)) {
@@ -4222,6 +4229,10 @@ static bool mmvq_group_launch(ggml_backend_cuda_context & ctx, ggml_tensor * con
     if (n < 1 || n > MMVQ_GROUP_MAX) {
         return false;
     }
+    // NANO-CLIMB unit A: batch-1 Q8_0 x q8_1 dense group (LLAMA_NANO_Q8MV=1, default off; reads f32 src1, vy unused)
+    if (ggml_cuda_q8dense_group(ctx, dsts, n, vy == nullptr)) {
+        return true;
+    }
     // NEONKERN NK_DENSE_TC: int8 TC group (default ON, GGML_CUDA_NK_DENSE_TC=0 = off; head-only unless MIN_ROWS is lowered) (reads each member's f32 src1; vy unused)
     if (ggml_cuda_nk_dense_tc_group(ctx, dsts, n, vy == nullptr)) {
         return true;
@@ -4323,6 +4334,9 @@ bool ggml_cuda_mul_mat_vec_q_group(ggml_backend_cuda_context & ctx, ggml_tensor 
         }
     }
 
+    if (ggml_cuda_q8dense_group(ctx, dsts, n, false)) {
+        return true; // NANO-CLIMB unit A: LLAMA_NANO_Q8MV=1 (no q8_1 copy needed)
+    }
     if (ggml_cuda_nk_dense_tc_group(ctx, dsts, n, false)) {
         return true; // NEONKERN NK_DENSE_TC: no q8_1 copy needed
     }

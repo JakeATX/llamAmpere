@@ -13989,6 +13989,224 @@ static void add_q8tc_sk_cases(std::vector<std::unique_ptr<test_case>> & cases, b
     cases.emplace_back(new test_q8tc_sk(1000, 5, 1280));
 }
 
+// [NANO-Q8MV] Batch-1 Q8_0 x q8_1 dense mat-vec (LLAMA_NANO_Q8MV=1, default off):
+// covers single (small-M split-K, medium/large-M, 8-block tail K=768/256, huge-K split-K 3072x12288,
+// persistent tall M > 65536, non-multiple rows), 3-way concat fusion (NemoChonk linear Q/K/V),
+// view-separated sibling group (NemoChonk sparse Q/V/K), and NORMQ (RMS_NORM -> MUL -> MUL_MAT).
+static bool nano_q8mv_env_on() {
+    const char * e = getenv("LLAMA_NANO_Q8MV");
+    return e != nullptr && e[0] != '\0' && strcmp(e, "0") != 0;
+}
+
+struct test_nano_q8mv : public test_mul_mat {
+    const char * req_counter;
+
+    test_nano_q8mv(int64_t m, int64_t k, const char * req_counter = "nano_q8mv_single")
+        : test_mul_mat(GGML_TYPE_Q8_0, GGML_TYPE_F32, m, 1, k, {1, 1}, {1, 1},
+                {0, 1, 2, 3}, 0, 1, false, 0, 0, 0, /*weights=*/true),
+          req_counter(req_counter) {}
+
+    std::string op_desc(ggml_tensor * t) override {
+        GGML_UNUSED(t);
+        return "NANO_Q8MV";
+    }
+    double max_nmse_err() override { return 5e-4; }
+    const char * required_fusion() override {
+        return nano_q8mv_env_on() ? req_counter : nullptr;
+    }
+    const char * forbidden_fusion() override {
+        return nano_q8mv_env_on() ? nullptr : "nano_q8mv_single";
+    }
+};
+
+struct test_nano_q8mv_concat3 : public test_case {
+    const int64_t m0, m1, m2, k;
+
+    test_nano_q8mv_concat3(int64_t m0, int64_t m1, int64_t m2, int64_t k)
+        : m0(m0), m1(m1), m2(m2), k(k) {}
+
+    std::string op_desc(ggml_tensor * t) override {
+        GGML_UNUSED(t);
+        return "NANO_Q8MV";
+    }
+    std::string vars() override {
+        return "kind=concat3," + VARS_TO_STR4(m0, m1, m2, k);
+    }
+    double max_nmse_err() override { return 5e-4; }
+    size_t max_tensors() override { return 32; }
+    bool run_whole_graph() override { return true; }
+    bool use_weight_context() override { return true; }
+    const char * required_fusion() override {
+        return nano_q8mv_env_on() ? "nano_q8mv_concat3" : nullptr;
+    }
+    const char * forbidden_fusion() override {
+        return nano_q8mv_env_on() ? nullptr : "nano_q8mv_concat3";
+    }
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        return build_graph(ctx, ctx);
+    }
+
+    ggml_tensor * build_graph(ggml_context * ctx, ggml_context * ctx_weights) override {
+        ggml_tensor * w0 = ggml_new_tensor_2d(ctx_weights, GGML_TYPE_Q8_0, k, m0);
+        ggml_tensor * w1 = ggml_new_tensor_2d(ctx_weights, GGML_TYPE_Q8_0, k, m1);
+        ggml_tensor * w2 = ggml_new_tensor_2d(ctx_weights, GGML_TYPE_Q8_0, k, m2);
+        ggml_tensor * x  = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, k, 1);
+        ggml_tensor * q  = ggml_mul_mat(ctx, w0, x);
+        ggml_tensor * kt = ggml_mul_mat(ctx, w1, x);
+        ggml_tensor * c1 = ggml_concat(ctx, q, kt, 0);
+        ggml_tensor * v  = ggml_mul_mat(ctx, w2, x);
+        ggml_tensor * c2 = ggml_concat(ctx, c1, v, 0);
+        return c2;
+    }
+
+    void initialize_tensors(ggml_context * ctx) override {
+        for (ggml_tensor * t = ggml_get_first_tensor(ctx); t != nullptr; t = ggml_get_next_tensor(ctx, t)) {
+            if (t->op == GGML_OP_NONE) {
+                init_tensor_uniform(t);
+            }
+        }
+    }
+};
+
+struct test_nano_q8mv_group_views : public test_case {
+    const int64_t m0, m1, m2, k;
+
+    test_nano_q8mv_group_views(int64_t m0, int64_t m1, int64_t m2, int64_t k)
+        : m0(m0), m1(m1), m2(m2), k(k) {}
+
+    std::string op_desc(ggml_tensor * t) override {
+        GGML_UNUSED(t);
+        return "NANO_Q8MV";
+    }
+    std::string vars() override {
+        return "kind=group_views," + VARS_TO_STR4(m0, m1, m2, k);
+    }
+    double max_nmse_err() override { return 5e-4; }
+    size_t max_tensors() override { return 48; }
+    bool run_whole_graph() override { return true; }
+    bool use_weight_context() override { return true; }
+    const char * required_fusion() override {
+        return nano_q8mv_env_on() ? "nano_q8mv_group" : nullptr;
+    }
+    const char * forbidden_fusion() override {
+        return nano_q8mv_env_on() ? nullptr : "nano_q8mv_group";
+    }
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        return build_graph(ctx, ctx);
+    }
+
+    ggml_tensor * build_graph(ggml_context * ctx, ggml_context * ctx_weights) override {
+        ggml_tensor * w0 = ggml_new_tensor_2d(ctx_weights, GGML_TYPE_Q8_0, k, m0);
+        ggml_tensor * w1 = ggml_new_tensor_2d(ctx_weights, GGML_TYPE_Q8_0, k, m1);
+        ggml_tensor * w2 = ggml_new_tensor_2d(ctx_weights, GGML_TYPE_Q8_0, k, m2);
+        ggml_tensor * x  = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, k, 1);
+
+        // Matches sparse-attention graph shape: MUL_MAT -> RESHAPE -> MUL_MAT -> RESHAPE -> MUL_MAT -> RESHAPE
+        ggml_tensor * q  = ggml_reshape_3d(ctx, ggml_mul_mat(ctx, w0, x), 64, m0 / 64, 1);
+        ggml_tensor * v  = ggml_reshape_3d(ctx, ggml_mul_mat(ctx, w1, x), 64, m1 / 64, 1);
+        ggml_tensor * kt = ggml_reshape_3d(ctx, ggml_mul_mat(ctx, w2, x), 64, m2 / 64, 1);
+        ggml_build_forward_expand(gf, q);
+        ggml_build_forward_expand(gf, v);
+        ggml_build_forward_expand(gf, kt);
+        ggml_tensor * q1 = ggml_reshape_2d(ctx, q, m0, 1);
+        ggml_tensor * v1 = ggml_reshape_2d(ctx, v, m1, 1);
+        ggml_tensor * k1 = ggml_reshape_2d(ctx, kt, m2, 1);
+        return ggml_concat(ctx, ggml_concat(ctx, q1, v1, 0), k1, 0);
+    }
+
+    void initialize_tensors(ggml_context * ctx) override {
+        for (ggml_tensor * t = ggml_get_first_tensor(ctx); t != nullptr; t = ggml_get_next_tensor(ctx, t)) {
+            if (t->op == GGML_OP_NONE) {
+                init_tensor_uniform(t);
+            }
+        }
+    }
+};
+
+struct test_nano_q8mv_normq : public test_case {
+    const int64_t m, k;
+
+    test_nano_q8mv_normq(int64_t m, int64_t k) : m(m), k(k) {}
+
+    std::string op_desc(ggml_tensor * t) override {
+        GGML_UNUSED(t);
+        return "NANO_Q8MV";
+    }
+    std::string vars() override {
+        return "kind=normq," + VARS_TO_STR2(m, k);
+    }
+    double max_nmse_err() override { return 5e-4; }
+    size_t max_tensors() override { return 24; }
+    bool run_whole_graph() override { return true; }
+    bool use_weight_context() override { return true; }
+    const char * required_fusion() override {
+        return nano_q8mv_env_on() ? "nano_q8mv_single" : nullptr;
+    }
+    const char * forbidden_fusion() override {
+        return nano_q8mv_env_on() ? nullptr : "nano_q8mv_single";
+    }
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        return build_graph(ctx, ctx);
+    }
+
+    ggml_tensor * build_graph(ggml_context * ctx, ggml_context * ctx_weights) override {
+        ggml_tensor * w = ggml_new_tensor_2d(ctx_weights, GGML_TYPE_Q8_0, k, m);
+        ggml_tensor * g = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, k);
+        ggml_tensor * x = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, k, 1);
+        ggml_tensor * n = ggml_mul(ctx, ggml_rms_norm(ctx, x, 1e-5f), g);
+        return ggml_mul_mat(ctx, w, n);
+    }
+
+    void initialize_tensors(ggml_context * ctx) override {
+        for (ggml_tensor * t = ggml_get_first_tensor(ctx); t != nullptr; t = ggml_get_next_tensor(ctx, t)) {
+            if (t->op == GGML_OP_NONE) {
+                init_tensor_uniform(t);
+            }
+        }
+    }
+};
+
+static void add_nano_q8mv_cases(std::vector<std::unique_ptr<test_case>> & cases, bool perf) {
+    if (perf) {
+        for (const auto & mk : std::vector<std::array<int64_t, 2>>{
+                {256, 3072}, {768, 3072}, {1536, 3072}, {3072, 768}, {3072, 1536},
+                {3072, 3072}, {3072, 4096}, {3072, 12288}, {4096, 3072}, {4608, 3072},
+                {9216, 3072}, {12288, 3072}, {262144, 3072}}) {
+            cases.emplace_back(new test_nano_q8mv(mk[0], mk[1]));
+        }
+        return;
+    }
+    // Split-K small-M and huge-K paths (exercises NW=2 and NW=4 self-resetting split-K).
+    cases.emplace_back(new test_nano_q8mv(256,   3072,  "nano_q8mv_splitk"));
+    cases.emplace_back(new test_nano_q8mv(768,   3072,  "nano_q8mv_splitk"));
+    cases.emplace_back(new test_nano_q8mv(1536,  3072,  "nano_q8mv_splitk"));
+    cases.emplace_back(new test_nano_q8mv(3072,  12288, "nano_q8mv_splitk"));
+    // Non-multiple-of-16 rows + 8-block tail (K=256 tail-only, K=768 = 16+8 blocks, K=1536).
+    cases.emplace_back(new test_nano_q8mv(17,    256,   "nano_q8mv_single"));
+    cases.emplace_back(new test_nano_q8mv(257,   768,   "nano_q8mv_single"));
+    cases.emplace_back(new test_nano_q8mv(3072,  768,   "nano_q8mv_single"));
+    cases.emplace_back(new test_nano_q8mv(3072,  1536,  "nano_q8mv_single"));
+    // Standard single-pass RW=1, RW=2, RW=4 shapes.
+    cases.emplace_back(new test_nano_q8mv(3072,  3072,  "nano_q8mv_single"));
+    cases.emplace_back(new test_nano_q8mv(3072,  4096,  "nano_q8mv_single"));
+    cases.emplace_back(new test_nano_q8mv(4096,  3072,  "nano_q8mv_single"));
+    cases.emplace_back(new test_nano_q8mv(4608,  3072,  "nano_q8mv_single"));
+    cases.emplace_back(new test_nano_q8mv(9216,  3072,  "nano_q8mv_single"));
+    cases.emplace_back(new test_nano_q8mv(12288, 3072,  "nano_q8mv_single"));
+    // Tall persistent path (M > 65536, non-multiple of 8 rows to test tail clamping).
+    cases.emplace_back(new test_nano_q8mv(66565, 3072,  "nano_q8mv_persistent"));
+    // Sibling fusion: linear-attn Q+K+V+2concat and sparse-attn Q+V+K with intermediate views.
+    cases.emplace_back(new test_nano_q8mv_concat3(3072, 9216, 4608, 3072));
+    cases.emplace_back(new test_nano_q8mv_concat3(257,  513,  385,  768));
+    cases.emplace_back(new test_nano_q8mv_group_views(4096, 256, 256, 3072));
+    cases.emplace_back(new test_nano_q8mv_group_views(512,  128, 128, 768));
+    // NORMQ fusion hook: RMS_NORM -> MUL -> MUL_MAT(Q8_0)
+    cases.emplace_back(new test_nano_q8mv_normq(4096, 3072));
+}
+
 // [Q8P] Lossless row-local planar Q8_0 repack + bit-identical decode GEMV / fused T=1 MMVQ / prefill MMQ.
 enum q8p_test_mode {
     Q8P_TEST_SINGLE    = 0,
@@ -39809,6 +40027,7 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     }
     add_mmf_split_k_cases(test_cases, false);
     add_q8tc_sk_cases(test_cases, false);
+    add_nano_q8mv_cases(test_cases, false);
     add_q8p_planar_cases(test_cases);
     add_iq4xs_wide_cases(test_cases);
     add_kqrows_cases(test_cases, false);
@@ -48972,6 +49191,7 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_perf() {
         }
     }
     add_q8tc_sk_cases(test_cases, true);
+    add_nano_q8mv_cases(test_cases, true);
 
     // [#41] EXL3 trellis GEMV at the Qwen3.8-27B EXL3 4.0 bpw projection shapes (m = N out, k = K in) with the
     // suh/svh glue: ffn_gate/up, ffn_down, attn_qkv, attn_gate, ssm_out, and the exl3_6 output head; decode width 1

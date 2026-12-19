@@ -13,6 +13,7 @@
 #include "ggml-cuda/allreduce-p2p.cuh"
 #include "ggml-cuda/whole-graph.cuh"
 #include "ggml-cuda/common.cuh"
+#include "ggml-cuda/mmvq-q8dense.cuh"
 #include "ggml-cuda/q4p-mu.cuh"
 #include "ggml-cuda/q4p-round.cuh"
 #include "ggml-cuda/graph-share.h"
@@ -16635,6 +16636,128 @@ static bool ggml_cuda_q4f_q8p_mmgv24_enabled() {
     return on;
 }
 
+// [NANO-Q8MV] Sibling Q8_0 batch-1 projections sharing one f32 activation in one launch (LLAMA_NANO_Q8MV=1, default off).
+//   Pattern 1: { MUL_MAT(w0, x), MUL_MAT(w1, x), CONCAT(0, 1, dim=0), MUL_MAT(w2, x), CONCAT(2, 3, dim=0) }
+//              (NemoChonk linear-attn Q/K/V + 2 concats -> 1 launch directly into final concat dst).
+//   Pattern 2: 2..8 Q8_0 MUL_MAT siblings sharing one f32 src1 with optional no-op views between
+//              (NemoChonk sparse-attn Q/reshape/V/reshape/K or adjacent up/gate -> 1 grouped launch).
+static int ggml_cuda_try_fuse_nano_q8mv_group(ggml_backend_cuda_context * ctx, ggml_cgraph * cgraph, int i) {
+    if (!ggml_cuda_q8dense_enabled() || cgraph->nodes[i]->op != GGML_OP_MUL_MAT) {
+        return 0;
+    }
+    const int dev = ctx ? ctx->device : ggml_cuda_get_device();
+    if (!ggml_cuda_q8dense_device_ok_id(dev)) {
+        return 0;
+    }
+    const int cc        = ggml_cuda_info().devices[dev].cc;
+    const int warp_size = ggml_cuda_info().devices[dev].warp_size;
+
+    auto mm_ok = [&](const ggml_tensor * mm, const ggml_tensor * expected_x) {
+        if (mm == nullptr || mm->op != GGML_OP_MUL_MAT || mm->src[1] != expected_x) {
+            return false;
+        }
+        const ggml_tensor * w = mm->src[0];
+        if (!ggml_cuda_q8dense_weight_ok(w, /*allow_compute=*/false)) {
+            return false;
+        }
+        if (mm->type != GGML_TYPE_F32 || expected_x->type != GGML_TYPE_F32 ||
+                expected_x->ne[1] != 1 || expected_x->ne[2] != 1 || expected_x->ne[3] != 1 ||
+                !ggml_is_contiguous(expected_x) ||
+                mm->ne[0] != w->ne[1] || mm->ne[1] != 1 || mm->ne[2] != 1 || mm->ne[3] != 1 ||
+                !ggml_is_contiguous(mm) || w->ne[0] != expected_x->ne[0] ||
+                ggml_get_op_params_i32(mm, 1) != 0 || (mm->flags & GGML_TENSOR_FLAG_COMPUTE) == 0) {
+            return false;
+        }
+        if (expected_x->data != nullptr && ((uintptr_t) expected_x->data % 16) != 0) {
+            return false;
+        }
+        return ggml_cuda_mul_mat_route(w, expected_x, mm, cc, warp_size) == GGML_CUDA_MM_ROUTE_MMVQ;
+    };
+
+    const ggml_tensor * x = cgraph->nodes[i]->src[1];
+    if (!mm_ok(cgraph->nodes[i], x)) {
+        return 0;
+    }
+
+    // Pattern 1: MM0, MM1, CONCAT(MM0, MM1, 0), MM2, CONCAT(C1, MM2, 0) -> single launch into C2.
+    if (i + 4 < cgraph->n_nodes &&
+            ggml_can_fuse_subgraph(cgraph, i,
+                { GGML_OP_MUL_MAT, GGML_OP_MUL_MAT, GGML_OP_CONCAT, GGML_OP_MUL_MAT, GGML_OP_CONCAT },
+                { i + 4 })) {
+        ggml_tensor * mm0 = cgraph->nodes[i + 0];
+        ggml_tensor * mm1 = cgraph->nodes[i + 1];
+        ggml_tensor * c1  = cgraph->nodes[i + 2];
+        ggml_tensor * mm2 = cgraph->nodes[i + 3];
+        ggml_tensor * c2  = cgraph->nodes[i + 4];
+        if (mm_ok(mm1, x) && mm_ok(mm2, x) &&
+                c1->src[0] == mm0 && c1->src[1] == mm1 && ggml_get_op_params_i32(c1, 0) == 0 &&
+                c2->src[0] == c1  && c2->src[1] == mm2 && ggml_get_op_params_i32(c2, 0) == 0 &&
+                c2->type == GGML_TYPE_F32 && ggml_is_contiguous(c2) &&
+                c2->ne[0] == mm0->ne[0] + mm1->ne[0] + mm2->ne[0] &&
+                c2->ne[1] == 1 && c2->ne[2] == 1 && c2->ne[3] == 1 &&
+                (c2->flags & GGML_TENSOR_FLAG_COMPUTE) != 0) {
+            if (ctx != nullptr) {
+                int out_nodes[1] = { i + 4 };
+                if (ink_overlap(c2, x) || !ggml_cuda_check_fusion_memory_ranges(cgraph, i, 5, out_nodes, 1)) {
+                    return 0;
+                }
+                if (!ggml_cuda_q8dense_concat3(*ctx, mm0->src[0], mm1->src[0], mm2->src[0], x, c2)) {
+                    return 0;
+                }
+            }
+            return 4;
+        }
+    }
+
+    // Pattern 2: 2..8 Q8_0 batch-1 MUL_MAT siblings sharing x, skipping no-op views between them.
+    ggml_tensor * mms[Q8DENSE_MAX_GROUP] = { cgraph->nodes[i] };
+    int n    = 1;
+    int last = i;
+    for (int j = i + 1; j < cgraph->n_nodes && n < Q8DENSE_MAX_GROUP; ++j) {
+        ggml_tensor * t = cgraph->nodes[j];
+        if (t->op == GGML_OP_MUL_MAT) {
+            if (!mm_ok(t, x)) {
+                break;
+            }
+            mms[n++] = t;
+            last = j;
+        } else if (!ggml_cuda_is_view_or_noop(t)) {
+            break;
+        }
+    }
+    if (n < 2) {
+        return 0;
+    }
+    int next_real = last + 1;
+    while (next_real < cgraph->n_nodes && ggml_cuda_is_view_or_noop(cgraph->nodes[next_real])) {
+        ++next_real;
+    }
+    if (next_real < cgraph->n_nodes &&
+            (cgraph->nodes[next_real]->op == GGML_OP_GLU || cgraph->nodes[next_real]->op == GGML_OP_ADD)) {
+        for (int k = 0; k < n; ++k) {
+            if (cgraph->nodes[next_real]->src[0] == mms[k] || cgraph->nodes[next_real]->src[1] == mms[k]) {
+                return 0; // preserve existing MUL_MAT + GLU / bias ADD fusions
+            }
+        }
+    }
+    if (ctx != nullptr) {
+        for (int k = 0; k < n; ++k) {
+            if (ink_overlap(mms[k], x)) {
+                return 0;
+            }
+            for (int l = k + 1; l < n; ++l) {
+                if (ink_overlap(mms[k], mms[l])) {
+                    return 0;
+                }
+            }
+        }
+        if (!ggml_cuda_q8dense_group(*ctx, mms, n, false)) {
+            return 0;
+        }
+    }
+    return last - i;
+}
+
 // MUL_MAT x n (2..8) back to back on one f32 activation, Q8_0 weights, one column, plain MMVQ route -> one grouped
 // MMVQ launch (bit-identical; the model orders the products sharing an input next to each other).
 // GGML_CUDA_INKGLUE_MMG=0 = off
@@ -16944,7 +17067,7 @@ static int ggml_cuda_try_fuse_ink_normq(ggml_backend_cuda_context * ctx, ggml_cg
     const size_t  q8_row       = ncols_padded*sizeof(block_q8_1)/QK8_1;
     ggml_cuda_pool_alloc<char> q8(ctx->pool(), q8_row*G*nr);
     void * q8p[INK_MULTI_MAX];
-    const bool a16 = ggml_cuda_nk_dense_tc_group(*ctx, mms, n, true) || ggml_cuda_q8a16_group(*ctx, mms, n, true); // f32 norm output: no q8_1 rows
+    const bool a16 = ggml_cuda_q8dense_group(*ctx, mms, n, true) || ggml_cuda_nk_dense_tc_group(*ctx, mms, n, true) || ggml_cuda_q8a16_group(*ctx, mms, n, true); // f32 norm output: no q8_1 rows
     for (int k = 0; k < G; ++k) {
         q8p[k] = used[k] && !a16 ? q8.get() + k*nr*q8_row : nullptr;
     }
@@ -20492,6 +20615,12 @@ static int ggml_cuda_try_fuse_inkglue(ggml_backend_cuda_context * ctx, ggml_cgra
     }
     {
         const int n = ggml_cuda_try_fuse_ink_nvfp4moe_split(ctx, cgraph, i);
+        if (n > 0) {
+            return n;
+        }
+    }
+    {
+        const int n = ggml_cuda_try_fuse_nano_q8mv_group(ctx, cgraph, i);
         if (n > 0) {
             return n;
         }
@@ -27748,6 +27877,21 @@ int64_t ggml_backend_cuda_fusion_count(ggml_backend_t backend, const char * name
     }
     if (strcmp(name, "nk_dense_tc_dense") == 0) {
         return ggml_cuda_nk_dense_tc_dense_count();
+    }
+    if (strcmp(name, "nano_q8mv_single") == 0) {
+        return ggml_cuda_q8dense_single_count();
+    }
+    if (strcmp(name, "nano_q8mv_group") == 0) {
+        return ggml_cuda_q8dense_group_count();
+    }
+    if (strcmp(name, "nano_q8mv_concat3") == 0) {
+        return ggml_cuda_q8dense_concat3_count();
+    }
+    if (strcmp(name, "nano_q8mv_splitk") == 0) {
+        return ggml_cuda_q8dense_splitk_count();
+    }
+    if (strcmp(name, "nano_q8mv_persistent") == 0) {
+        return ggml_cuda_q8dense_persistent_count();
     }
     if (strcmp(name, "dspine_fuse") == 0) {
         return ggml_cuda_dspine_fuse_count;
