@@ -3122,10 +3122,10 @@ common_init_result::common_init_result(common_params & params, bool model_only) 
     }
     // fork (NANODEF): the Nano ub policy (ceiling 1024 with host experts) is decided after the model is loaded and placed (it needs the Nano test and
     // the real host expert bytes); here only the facts that must be read before the ub is touched
-    const bool nano_ub_policy_ok = params.n_ubatch_auto && params.ub_auto && !ub_fixed_env && common_arch_defaults_enabled();
-    if ((params.moe_cache.mode == COMMON_MOE_CACHE_MODE_OFF || params.moe_cache_size == SIZE_MAX) && !getenv("LLAMA_NANO_OG_AUTO")) {
-        setenv("LLAMA_NANO_OG_AUTO", "0", 0); // no expert cache -> nothing to pin the experts for: the Nano auto load stays off
-    }
+    const char * nano_ladder_env = getenv("LLAMA_DEEPCTX_LADDER");
+    const char * nano_ubdef_env  = getenv("LLAMA_UBDEFAULT");
+    const bool nano_ub_policy_ok = params.n_ubatch_auto && params.ub_auto && !ub_fixed_env && common_arch_defaults_enabled() &&
+            !(nano_ladder_env && nano_ladder_env[0] && strcmp(nano_ladder_env, "0") == 0) && !(nano_ubdef_env && nano_ubdef_env[0] == '0');
     bool    qwen4_stream_post_fit_check = false;
     int32_t qwen4_stream_ceiling        = 0;
     int32_t qwen4_stream_batch_24g      = 0;
@@ -3418,6 +3418,7 @@ common_init_result::common_init_result(common_params & params, bool model_only) 
                 }
             }
         } arena_scope(force_moe_arena_off && !params.fit_params);
+        mparams.moe_cache_expected = !(params.moe_cache.mode == COMMON_MOE_CACHE_MODE_OFF || params.moe_cache_size == SIZE_MAX); // final (after the fit)
         model = common_model_load(params.model.get_paths(), mparams);
     }
     fit_env_lock.unlock();
@@ -3568,16 +3569,24 @@ common_init_result::common_init_result(common_params & params, bool model_only) 
     }
 
     if (nano_ub_policy_ok && cparams.ctx_type == LLAMA_CONTEXT_TYPE_DEFAULT && params.n_gpu_layers != 0 && llama_model_is_nano(model) &&
-            llama_model_host_expert_bytes(model) > 0 && params.n_ubatch > 1024) {
+            llama_model_host_expert_bytes(model) > 0) {
+        // Nano with host experts decodes from the VRAM expert cache; its auto size is free memory minus a compute reserve that grows with the ub
+        // (1.9 MiB per row above 512): ceiling 1024 hands ~1.9 GiB to the cache (32K plain 48.3 -> 50.4 tok/s, prefill unchanged). A positive
+        // LLAMA_UB_CEILING wins in either direction (lowering only here; raising is the table's job), LLAMA_NANO_UB_DEFAULT=0 and explicit -ub keep theirs.
         const char * nub = getenv("LLAMA_NANO_UB_DEFAULT");
         const char * uc  = getenv("LLAMA_UB_CEILING");
-        if (!(nub && nub[0] && atoi(nub) == 0) && !(uc && uc[0])) {
-            // Nano with host experts decodes from the VRAM expert cache; its auto size is free memory minus a compute reserve that grows with the
-            // ub (1.9 MiB per row above 512): ceiling 1024 hands ~1.9 GiB to the cache (32K plain 48.3 -> 50.4 tok/s, prefill unchanged).
-            // Explicit -ub, LLAMA_UB_CEILING and LLAMA_NANO_UB_DEFAULT=0 win.
-            params.n_ubatch  = 1024;
-            cparams.n_ubatch = std::min<uint32_t>(cparams.n_ubatch, 1024);
-            LOG_INF("%s: [NANOUB] Nano with host experts: dynamic ub ceiling 1024 (more VRAM for the expert cache); LLAMA_NANO_UB_DEFAULT=0 restores the table\n", __func__);
+        const int uc_v   = (uc && uc[0]) ? atoi(uc) : 0;
+        int32_t target = 0;
+        if (uc_v > 0) {
+            target = std::max(64, std::min(65536, uc_v));
+        } else if (!(nub && nub[0] && atoi(nub) == 0)) {
+            target = 1024;
+        }
+        if (target > 0 && target < (int32_t) params.n_ubatch) {
+            params.n_ubatch  = target;
+            cparams.n_ubatch = std::min<uint32_t>(cparams.n_ubatch, (uint32_t) target);
+            LOG_INF("%s: [NANOUB] Nano with host experts: dynamic ub ceiling %d (%s); LLAMA_NANO_UB_DEFAULT=0 restores the table\n", __func__,
+                    target, uc_v > 0 ? "LLAMA_UB_CEILING" : "more VRAM for the expert cache");
         }
     }
 

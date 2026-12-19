@@ -2826,7 +2826,7 @@ llama_context::llama_context(const llama_model & model, llama_context_params par
                 // the formula (1,228 MiB at ctx 36,864) died with CUDA out of memory at cudaGraphInstantiate, a 1,978 MiB reserve ran (HOME
                 // 3090 Ti, 13,480 MiB cache). Floor the reserve at 1,906 MiB + the ctx term; ub >= 1024 is above it already (2,201 MiB at 1024).
                 static const bool nano_floor_off = [] { const char * e = getenv("LLAMA_NANO_UB_DEFAULT"); return e && e[0] && atoi(e) == 0; }();
-                const double reserve0 = (llama_model_is_nano(&model) && !nano_floor_off)
+                const double reserve0 = (llama_arch_is_nano(model.arch, model.hparams.indexer_n_head) && !nano_floor_off)
                     ? std::max(reserve0_formula, 1906.0 + (double) cparams.n_ctx * 2.0 / 1024.0 + swa_extra + extra)
                     : reserve0_formula;
                 // fork (SMALLFIT): LLAMA_SMALLFIT=1 or --fit-target (fit_margin_free_mib > 0) sizes the cache to the fit line
@@ -2909,11 +2909,11 @@ llama_context::llama_context(const llama_model & model, llama_context_params par
                         const double total_mib = (double) total / (1024.0 * 1024.0);
                         LLAMA_LOG_WARN("%s: [SMALLFIT] FIT boot: line %.0f MiB = total %.0f - margin %.0f; keep free %.0f (margin + guard %.0f); "
                                        "weights + KV + context %.0f MiB; reserve %.0f = compute est %.0f + base margin 256 + ub %.0f + swa %.0f + "
-                                       "extra %.0f + smallfit %.0f (boot slack %.0f); expert cache %.0f MiB (base %.0f)\n", __func__,
+                                       "extra %.0f + smallfit %.0f (boot slack %.0f) + nano floor %.0f; expert cache %.0f MiB (base %.0f)\n", __func__,
                                        total_mib - sf.margin_mib, total_mib, sf.margin_mib, llama_smallfit_keep_mib(sf), sf.guard_mib,
                                        total_mib - free_mib, reserve, 900.0 + (double) cparams.n_ctx * 2.0 / 1024.0,
                                        std::max(0.0, (double) (ink_rows_cap ? 512u : cparams.n_ubatch) - 512.0) * 1.9, swa_extra, extra,
-                                       sf_extra, sf.boot_slack_mib, std::max(0.0, want_mib),
+                                       sf_extra, sf.boot_slack_mib, reserve0 - reserve0_formula, std::max(0.0, want_mib),
                                        std::max(0.0, std::min(free_mib - reserve0, (double) host_bytes / (1024.0 * 1024.0) + 64.0)));
                     }
                     if (want_mib >= 256.0) {

@@ -3287,7 +3287,7 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
     // fork (NANOOG, LLAMA_NANO_OG_AUTO=1, off by default): Nano with host experts reads into anonymous memory when it fits the free
     // RAM so the experts can be page-locked for ONEGRAPH (a read-only file mapping cannot be). One log line either way.
     nano_og_auto = false; // per model: another model loaded later never changes this one
-    if (arch == LLM_ARCH_NEMOCHONK && hparams.indexer_n_head == 4 && llama_moe_og_nano_auto_wanted()) { // Nano only (Flash: 8 indexer heads), same test as llama_model_is_nano
+    if (llama_arch_is_nano(arch, hparams.indexer_n_head) && llama_moe_og_nano_auto_wanted()) { // Nano only (Flash: 8 indexer heads): the one predicate
         const bool has_ot = params.tensor_buft_overrides && params.tensor_buft_overrides[0].pattern;
         const char * skip = nullptr; // why the auto decision does not apply at all (one log line either way)
         if (!ml.use_mmap || params.load_mode != LLAMA_LOAD_MODE_AUTO) { skip = "-lm / --no-mmap / --mlock given"; }
@@ -3300,6 +3300,7 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
         else if (devices.size() != 1)             { skip = "more than one device (use one card or -sm none)"; }
         else if (ggml_backend_dev_type(devices[0].dev) != GGML_BACKEND_DEVICE_TYPE_GPU ||
                  strcmp(ggml_backend_reg_name(ggml_backend_dev_backend_reg(devices[0].dev)), "CUDA") != 0) { skip = "the device is not a CUDA GPU (ONEGRAPH page-locks through CUDA)"; }
+        else if (!params.moe_cache_expected) { skip = "the expert cache is off (--moe-cache off / fit / size off)"; }
         else if (const char * ca = getenv("LLAMA_MOE_CACHE_AUTO"); ca && ca[0] && atoi(ca) == 0) { skip = "the expert cache is off (LLAMA_MOE_CACHE_AUTO=0 / --moe-cache off)"; }
         if (skip) {
             if (!ml.no_alloc) {
@@ -6724,6 +6725,7 @@ llama_model_params llama_model_default_params() {
         /*.use_extra_bufts             =*/ true,
         /*.no_host                     =*/ false,
         /*.no_alloc                    =*/ false,
+        /*.moe_cache_expected          =*/ true,
         /*.load_mtp                    =*/ false,
         /*.fit_ram                     =*/ false,
         /*.fit_ram_full_arena          =*/ false,
@@ -7572,5 +7574,5 @@ void llama_ple_refresh_prefetch_budget(const struct llama_model * model) {
 }
 
 bool llama_model_is_nano(const struct llama_model * model) {
-    return model != nullptr && model->arch == LLM_ARCH_NEMOCHONK && model->hparams.indexer_n_head == 4;
+    return model != nullptr && llama_arch_is_nano(model->arch, model->hparams.indexer_n_head);
 }

@@ -395,6 +395,7 @@ extern "C" {
         bool use_extra_bufts; // use extra buffer types (used for weight repacking)
         bool no_host;         // bypass host buffer allowing extra buffers to be used
         bool no_alloc;        // only load metadata and simulate memory allocations
+        bool moe_cache_expected; // the VRAM expert cache will be built (false: --moe-cache off / size off); the Nano auto anonymous load checks it
         bool load_mtp;        // whether to load MTP layers
         bool fit_ram;         // cap optional model read-ahead using available host RAM
         bool fit_ram_full_arena; // fork: launcher RAM-only fit may keep the full expert arena when RAM has headroom
