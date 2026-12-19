@@ -2,6 +2,7 @@
 #include "llama-memory-hybrid-idx.h"
 #include "llama-memory-recurrent.h"
 #include "llama-moe-cache.h"
+#include "ggml-moe-onegraph.h"
 
 // Mistral 5 NemoChonk. Ported by hand from the upstream NemoChonk pull requests (MIT; Xuan Son Nguyen, Theophile Lafargue)
 // and adapted to this tree: the sparse attention path follows qwen4exp's store / SJ-KVaRN / attention sequence, the MoE
@@ -586,7 +587,7 @@ llama_model_nemochonk::graph::graph(const llm_graph_params & params) :
         // Needs LLAMA_MOE_ONEGRAPH=1 and --moe-prefetch 1 (both off by default); a no-op for prompts (> 8 rows).
         ggml_tensor * logits_early = nullptr;
         if (shortcut && l.ffn_gate_inp && moe_cache != nullptr && cparams.moe_prefetch != 0 && !cparams.cb_eval &&
-                n_tokens > 0 && n_tokens <= 8 && cparams.ctx_type == LLAMA_CONTEXT_TYPE_DEFAULT &&
+                n_tokens > 0 && n_tokens <= 8 && n_tokens*hparams.n_expert_used(il) <= GGML_MOE_OG_MAX_IDS && cparams.ctx_type == LLAMA_CONTEXT_TYPE_DEFAULT &&
                 moe_cache->og_prefetch_active()) {
             logits_early = build_lora_mm(l.ffn_gate_inp, shortcut);
             cb(logits_early, "ffn_moe_logits", il);

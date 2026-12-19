@@ -407,7 +407,11 @@ void llama_moe_og::check_result() {
     // wait for the worker's watermark first, so a protocol error it detects is in ring->error before it is read (no backend sync here)
     {
         const int64_t t0 = og_now_us();
-        while (processed.load(std::memory_order_acquire) < ggml_moe_og_load_acq(&ring->last)) {
+        const uint64_t target = ggml_moe_og_load_acq(&ring->last); // R4: the records published up to now, not a moving target
+        while (processed.load(std::memory_order_acquire) < target) {
+            if (ggml_moe_og_load_acq(&ring->error) != 0) {
+                break; // an error is already published: report it now
+            }
             active_until_us = og_now_us() + 20000;
             cv.notify_one();
             if (og_now_us() - t0 > (int64_t) timeout_ms*1000) {
@@ -644,11 +648,11 @@ void llama_moe_og::run() {
                 }
                 n_waits++;
             }
+            processed.store(s, std::memory_order_release); // before the periodic log: a blocked log callback must not hold a finished record
             if (++n_records % 65536 == 0) {
                 LLAMA_LOG_WARN("llama_moe_og: [ONEGRAPH] %llu lookups served, %llu waited for a miss, %llu reader lags\n",
                         (unsigned long long) n_records.load(), (unsigned long long) n_waits.load(), (unsigned long long) n_lag.load());
             }
-            processed.store(s, std::memory_order_release);
             next = s + 1;
             active_until_us = og_now_us() + 20000;
             continue;

@@ -2329,11 +2329,12 @@ struct llama_moe_cache::impl {
     size_t slot_invariant_bad(const group & g) const {
         const moe_cache_lru & lru = g.lru;
         size_t bad = 0;
-        if ((int32_t) lru.key_of.size() != lru.n_slots) { bad++; } // exact owner-vector length
+        if ((int32_t) lru.key_of.size() != lru.n_slots || lru.n_slots != g.n_slots || lru.empty != g.n_slots) { bad++; } // exact owner-vector length, slot count, empty sentinel
         const int32_t n_s = std::min<int32_t>((int32_t) lru.key_of.size(), lru.n_slots);
         int32_t n_owned = 0;
         for (int32_t s = 0; s < n_s; ++s) {
             const int32_t key = lru.key_of[s];
+            if (key < -1) { bad++; continue; } // -1 is the only empty owner
             if (key < 0) {
                 continue;
             }
@@ -5092,7 +5093,7 @@ int32_t llama_moe_cache::og_prefetch_k() const {
 
 bool llama_moe_cache::og_enabled() const {
     for (const auto & p : pimpl->og_devs) {
-        if (p) {
+        if (p && p->active_mode() == 1) { // pin-only (=2) keeps the regular lookups: nothing to check or wait for
             return true;
         }
     }

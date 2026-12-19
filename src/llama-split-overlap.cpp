@@ -148,6 +148,7 @@ bool llama_context::split_overlap_wait(int32_t slot) {
         }
         so.recorded[slot] = false;
     }
+    og_check_result(); // ONEGRAPH: the slot's results are about to be read (this wait also serves the direct logits getter)
     return true;
 }
 
