@@ -18,8 +18,18 @@ int     ggml_cuda_try_nano_dual_rms_norm(ggml_backend_cuda_context & ctx, const 
                                          ggml_cuda_nano_is_local_fn is_local);
 bool    ggml_cuda_nano_hc_k1_diag(ggml_backend_cuda_context & ctx, int out_info[4]);
 bool    ggml_cuda_nano_hc_tail_guard_selftest();
+void    ggml_cuda_nano_hc_tail_test_inject_fail(int mode);
+bool    ggml_cuda_nano_hc_tail_consume_capture_fail();
 #ifdef USE_CUDA_GRAPH
-bool    ggml_cuda_nano_hc_tail_graph_matches(ggml_cuda_graph * graph, const ggml_cgraph * cgraph, bool update);
+bool    ggml_cuda_nano_hc_tail_captured_matches(const ggml_backend_cuda_context & ctx,
+                                                const ggml_cuda_graph *           graph,
+                                                const ggml_cgraph *               cgraph);
+bool    ggml_cuda_nano_hc_tail_update_identity(const ggml_backend_cuda_context & ctx,
+                                               ggml_cuda_graph *                 graph,
+                                               const ggml_cgraph *               cgraph);
+void    ggml_cuda_nano_hc_tail_commit_capture(const ggml_backend_cuda_context & ctx,
+                                              ggml_cuda_graph *                 graph,
+                                              const ggml_cgraph *               cgraph);
 bool    ggml_cuda_nano_hc_tail_count_graph_kernels(cudaGraph_t cuda_graph,
                                                    int64_t &   out_write_add,
                                                    int64_t &   out_dual_rms_norm);

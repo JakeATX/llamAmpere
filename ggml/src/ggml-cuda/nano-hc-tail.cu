@@ -78,7 +78,9 @@
 
 #include "nano-hc-tail.cuh"
 #include "nano-hc-tail-common.h"
+#include "whole-graph.cuh"
 
+#include <algorithm>
 #include <atomic>
 #include <climits>
 #include <cstdint>
@@ -100,6 +102,7 @@ static inline bool nano_hc_write_add_enabled() {
 }
 
 static std::atomic<bool>    g_nano_tail_logged[GGML_CUDA_MAX_DEVICES];
+static std::atomic<int>     g_nano_tail_inject_fail{0};
 
 static bool nano_hc_rms_norm_vec_enabled() {
     // Matches norm.cu:829 (GGML_CUDA_RMS_NORM_VEC=1 switches norm.cu to float4 reduction order).
@@ -528,8 +531,11 @@ void ggml_cuda_nano_hc_tail_add_alloc_deps(const ggml_cgraph * cgraph,
 
 int ggml_cuda_try_nano_hc_write_add(ggml_backend_cuda_context & ctx, const ggml_cgraph * cgraph, int i,
                                     ggml_cuda_nano_is_local_fn is_local) {
+    // Exclude optional two-device outer whole-graph capture (GGML_CUDA_WHOLE_GRAPH=1);
+    // single-GPU LLAMA_MOE_ONEGRAPH does not set whole_graph_is_capturing and remains fully eligible.
     if (!ggml_cuda_nano_hc_tail_enabled() || !nano_hc_write_add_enabled() ||
-            !ctx.stream_context().concurrent_events.empty()) {
+            !ctx.stream_context().concurrent_events.empty() ||
+            ggml_cuda_whole_graph_is_capturing(ctx.device)) {
         return -1;
     }
 
@@ -591,8 +597,11 @@ int ggml_cuda_try_nano_hc_write_add(ggml_backend_cuda_context & ctx, const ggml_
 
 int ggml_cuda_try_nano_dual_rms_norm(ggml_backend_cuda_context & ctx, const ggml_cgraph * cgraph, int i,
                                      ggml_cuda_nano_is_local_fn is_local) {
+    // Exclude optional two-device outer whole-graph capture (GGML_CUDA_WHOLE_GRAPH=1);
+    // single-GPU LLAMA_MOE_ONEGRAPH does not set whole_graph_is_capturing and remains fully eligible.
     if (!ggml_cuda_nano_hc_tail_enabled() || nano_hc_rms_norm_vec_enabled() ||
-            !ctx.stream_context().concurrent_events.empty()) {
+            !ctx.stream_context().concurrent_events.empty() ||
+            ggml_cuda_whole_graph_is_capturing(ctx.device)) {
         return -1;
     }
 
@@ -754,8 +763,64 @@ bool ggml_cuda_nano_hc_tail_guard_selftest() {
     return ok;
 }
 
+void ggml_cuda_nano_hc_tail_test_inject_fail(int mode) {
+    g_nano_tail_inject_fail.store(mode, std::memory_order_release);
+}
+
+bool ggml_cuda_nano_hc_tail_consume_capture_fail() {
+    if (g_nano_tail_inject_fail.load(std::memory_order_relaxed) != 4) {
+        return false;
+    }
+    int expected = 4;
+    return g_nano_tail_inject_fail.compare_exchange_strong(expected, 0, std::memory_order_acq_rel);
+}
+
 #ifdef USE_CUDA_GRAPH
 namespace {
+
+static uint64_t nano_hc_tail_event_plan_sig(const ggml_backend_cuda_context & ctx) {
+    const auto & evs = ctx.stream_context().concurrent_events;
+    if (evs.empty()) {
+        return 0ULL;
+    }
+    struct ev_key {
+        uintptr_t root;
+        uintptr_t join;
+        int       n_streams;
+        size_t    n_mapped;
+        size_t    n_orig;
+    };
+    std::vector<ev_key> keys;
+    keys.reserve(evs.size());
+    for (const auto & kv : evs) {
+        if (!kv.second.is_valid()) {
+            // Non-empty invalid concurrent event plan pending clear in evaluate_and_capture:
+            // sentinel 2ULL never matches serial (0ULL) or valid concurrent (odd) captures.
+            return 2ULL;
+        }
+        keys.push_back({
+            reinterpret_cast<uintptr_t>(kv.first),
+            reinterpret_cast<uintptr_t>(kv.second.join_node),
+            kv.second.n_streams,
+            kv.second.stream_mapping.size(),
+            kv.second.original_order.size(),
+        });
+    }
+    std::sort(keys.begin(), keys.end(), [](const ev_key & a, const ev_key & b) {
+        return a.root < b.root;
+    });
+    uint64_t h = 0xcbf29ce484222325ULL;
+    auto mix = [&](uint64_t v) { h = (h ^ v) * 0x100000001b3ULL; };
+    mix(keys.size());
+    for (const auto & k : keys) {
+        mix((uint64_t) k.root);
+        mix((uint64_t) k.join);
+        mix((uint64_t) k.n_streams);
+        mix((uint64_t) k.n_mapped);
+        mix((uint64_t) k.n_orig);
+    }
+    return h | 1ULL; // odd & non-zero for every valid concurrent event plan
+}
 
 static bool nano_hc_tail_node_watch_state(const ggml_cgraph * cgraph, int i, uint32_t & state_out) {
     const ggml_tensor * node = cgraph->nodes[i];
@@ -804,50 +869,80 @@ static bool nano_hc_tail_node_watch_state(const ggml_cgraph * cgraph, int i, uin
     return false;
 }
 
-} // namespace
-
-bool ggml_cuda_nano_hc_tail_graph_matches(ggml_cuda_graph * graph, const ggml_cgraph * cgraph, bool update) {
-    if (graph == nullptr || cgraph == nullptr) {
-        return false;
+static ggml_cuda_graph::nano_hc_tail_identity nano_hc_tail_build_identity(
+        const ggml_backend_cuda_context & ctx,
+        const ggml_cgraph *               cgraph) {
+    ggml_cuda_graph::nano_hc_tail_identity id;
+    if (cgraph == nullptr) {
+        return id;
     }
-    if (!update) {
-        if (graph->nano_hc_tail_n_nodes != cgraph->n_nodes) {
-            return false;
-        }
-        for (const auto & e : graph->nano_hc_tail_watch) {
-            if (e.node_idx < 0 || e.node_idx >= cgraph->n_nodes) {
-                return false;
-            }
-            uint32_t cur_state = 0;
-            if (!nano_hc_tail_node_watch_state(cgraph, e.node_idx, cur_state) || cur_state != e.state) {
-                return false;
-            }
-        }
-        return true;
-    }
-
-    std::vector<ggml_cuda_graph::nano_hc_tail_watch_entry> cur_watch;
+    id.n_nodes   = cgraph->n_nodes;
+    id.event_sig = nano_hc_tail_event_plan_sig(ctx);
     for (int i = 0; i < cgraph->n_nodes; ++i) {
         uint32_t state = 0;
         if (nano_hc_tail_node_watch_state(cgraph, i, state)) {
-            cur_watch.push_back({ i, state });
+            id.watch.push_back({ i, state });
         }
     }
+    id.valid = true;
+    return id;
+}
 
-    bool same = (graph->nano_hc_tail_n_nodes == cgraph->n_nodes) &&
-                (cur_watch.size() == graph->nano_hc_tail_watch.size());
-    for (size_t k = 0; same && k < cur_watch.size(); ++k) {
-        if (cur_watch[k].node_idx != graph->nano_hc_tail_watch[k].node_idx ||
-                cur_watch[k].state != graph->nano_hc_tail_watch[k].state) {
-            same = false;
-        }
-    }
-    if (!same) {
-        graph->nano_hc_tail_watch   = std::move(cur_watch);
-        graph->nano_hc_tail_n_nodes = cgraph->n_nodes;
+} // namespace
+
+bool ggml_cuda_nano_hc_tail_captured_matches(const ggml_backend_cuda_context & ctx,
+                                             const ggml_cuda_graph *           graph,
+                                             const ggml_cgraph *               cgraph) {
+    if (graph == nullptr || cgraph == nullptr || !graph->nano_hc_tail_captured.valid) {
         return false;
     }
+    if (graph->nano_hc_tail_captured.n_nodes != cgraph->n_nodes) {
+        return false;
+    }
+    const uint64_t ev_sig = nano_hc_tail_event_plan_sig(ctx);
+    if (ev_sig == 2ULL || ev_sig != graph->nano_hc_tail_captured.event_sig) {
+        return false;
+    }
+    for (const auto & e : graph->nano_hc_tail_captured.watch) {
+        if (e.node_idx < 0 || e.node_idx >= cgraph->n_nodes) {
+            return false;
+        }
+        uint32_t cur_state = 0;
+        if (!nano_hc_tail_node_watch_state(cgraph, e.node_idx, cur_state) || cur_state != e.state) {
+            return false;
+        }
+    }
     return true;
+}
+
+bool ggml_cuda_nano_hc_tail_update_identity(const ggml_backend_cuda_context & ctx,
+                                            ggml_cuda_graph *                 graph,
+                                            const ggml_cgraph *               cgraph) {
+    if (graph == nullptr || cgraph == nullptr) {
+        return false;
+    }
+    ggml_cuda_graph::nano_hc_tail_identity cur_id = nano_hc_tail_build_identity(ctx, cgraph);
+    // Invalid concurrent events pending clear must never match a cached graph.
+    if (cur_id.event_sig == 2ULL) {
+        graph->nano_hc_tail_seen = std::move(cur_id);
+        return false;
+    }
+    // Compare against committed capture identity once warm, or against last seen identity during warmup.
+    // Never overwrite nano_hc_tail_captured before capture succeeds.
+    const auto & ref = graph->warmup_complete ? graph->nano_hc_tail_captured : graph->nano_hc_tail_seen;
+    const bool same  = ref.valid && (cur_id == ref);
+    graph->nano_hc_tail_seen = std::move(cur_id);
+    return same;
+}
+
+void ggml_cuda_nano_hc_tail_commit_capture(const ggml_backend_cuda_context & ctx,
+                                           ggml_cuda_graph *                 graph,
+                                           const ggml_cgraph *               cgraph) {
+    if (graph == nullptr || cgraph == nullptr) {
+        return;
+    }
+    graph->nano_hc_tail_captured = nano_hc_tail_build_identity(ctx, cgraph);
+    graph->nano_hc_tail_seen     = graph->nano_hc_tail_captured;
 }
 
 bool ggml_cuda_nano_hc_tail_count_graph_kernels(cudaGraph_t cuda_graph,

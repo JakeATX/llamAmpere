@@ -1536,13 +1536,42 @@ struct ggml_cuda_graph {
     };
     std::vector<node_properties> node_props;
     uint64_t nvfp4p_generation = 0; // GGML_CUDA_NVFP4_PLANAR: layout change invalidation
-    // [NANO-CLIMB Unit B] Effective provenance watch + verified captured kernel counts
+    // [NANO-CLIMB Unit B] Effective provenance + event-plan watch (pending warmup vs committed capture)
+    // and verified captured kernel counts.
     struct nano_hc_tail_watch_entry {
         int      node_idx;
         uint32_t state;
     };
-    std::vector<nano_hc_tail_watch_entry> nano_hc_tail_watch;
-    int     nano_hc_tail_n_nodes        = -1;
+    struct nano_hc_tail_identity {
+        std::vector<nano_hc_tail_watch_entry> watch;
+        int      n_nodes   = -1;
+        uint64_t event_sig = 0;
+        bool     valid     = false;
+
+        void reset() {
+            watch.clear();
+            n_nodes   = -1;
+            event_sig = 0;
+            valid     = false;
+        }
+        bool operator==(const nano_hc_tail_identity & o) const {
+            if (valid != o.valid || n_nodes != o.n_nodes || event_sig != o.event_sig ||
+                    watch.size() != o.watch.size()) {
+                return false;
+            }
+            for (size_t k = 0; k < watch.size(); ++k) {
+                if (watch[k].node_idx != o.watch[k].node_idx || watch[k].state != o.watch[k].state) {
+                    return false;
+                }
+            }
+            return true;
+        }
+        bool operator!=(const nano_hc_tail_identity & o) const {
+            return !(*this == o);
+        }
+    };
+    nano_hc_tail_identity nano_hc_tail_seen;
+    nano_hc_tail_identity nano_hc_tail_captured;
     int64_t nano_hc_write_add_captured  = 0;
     int64_t nano_dual_rms_norm_captured = 0;
 
@@ -2022,6 +2051,7 @@ struct ggml_backend_cuda_context {
         int64_t nano_dual_rms_norm_capture = 0; // [NANO-CLIMB Unit B] nano_dual_rms_norm_mul_f32 kernel nodes verified in captured CUDA graphs
         int64_t nano_hc_write_add_replay   = 0; // [NANO-CLIMB Unit B] replayed launches of captured nano_hc_write_add_f32 kernels
         int64_t nano_dual_rms_norm_replay  = 0; // [NANO-CLIMB Unit B] replayed launches of captured nano_dual_rms_norm_mul_f32 kernels
+        int64_t concurrent_event_forks     = 0; // [NANO-CLIMB Unit B] concurrent-stream fork launches executed by this context
     } fusion_stats;
     // Landing slots for paged-in experts. One slab per expert tensor, n_slots experts wide; the
     // address table is pointed at a slot instead of at the expert's home address once it is copied.
@@ -2240,7 +2270,8 @@ struct ggml_backend_cuda_context {
 
     cudaStream_t stream() { return stream(device, curr_stream_no); }
 
-    ggml_cuda_stream_context & stream_context() { return concurrent_stream_context; }
+    ggml_cuda_stream_context &       stream_context()       { return concurrent_stream_context; }
+    const ggml_cuda_stream_context & stream_context() const { return concurrent_stream_context; }
 
     cublasHandle_t cublas_handle() {
         if (auto & sb = shared_blas[device][curr_stream_no]) {
