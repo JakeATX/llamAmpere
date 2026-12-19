@@ -4,6 +4,10 @@
 #include "llama-moe-cache.h"
 #include "ggml-moe-onegraph.h"
 
+#include <atomic>
+#include <cstdlib>
+#include <cstring>
+
 // Mistral 5 NemoChonk. Ported by hand from the upstream NemoChonk pull requests (MIT; Xuan Son Nguyen, Theophile Lafargue)
 // and adapted to this tree: the sparse attention path follows qwen4exp's store / SJ-KVaRN / attention sequence, the MoE
 // cache, RAM tier and hot/cold buckets are reached through the generic build_moe_ffn. UNCOMPILED beyond -fsyntax-only.
@@ -350,6 +354,10 @@ ggml_tensor * llm_build_nemochonk_base::build_dsa(
     cb(ik_cur, "indexer_k", il);
     ggml_build_forward_expand(gf, mctx_idx->cpy_k(ctx0, ik_cur, inp_idx->k_idxs, il));
 
+    // fork (NANO-MTPNARROW): q == nullptr asks for the cache stores only (the MTP catch-up rows); see graph_mtp
+    const bool store_only = q == nullptr;
+    GGML_ASSERT((!store_only || mctx_cur->get_n_kv() > hparams.indexer_top_k) && "store-only needs the sparse path");
+
     // with at most top-k cells every visible cell is selected: plain attention, which stores K/V itself
     if (mctx_cur->get_n_kv() <= hparams.indexer_top_k) {
         auto * out = build_attn(inp, l.wo, nullptr, nullptr, q, k, v, nullptr, nullptr, nullptr, kq_scale, il);
@@ -358,32 +366,46 @@ ggml_tensor * llm_build_nemochonk_base::build_dsa(
     }
 
     // lightning indexer: 4 (Nano) or 8 (Flash) query heads of 128, one shared key; q reads the same normed input
-    auto * iq = build_norm(x, l.indexer_q_norm, l.indexer_q_norm_b, LLM_NORM, il);
-    iq = ggml_reshape_3d(ctx0, build_lora_mm(l.indexer_attn_q_b, iq), d, h, n_tokens);
-    cb(iq, "indexer_q", il);
-    // pre-scaled, so that the score tensor is not scaled afterwards
-    auto * iw = ggml_scale(ctx0, build_lora_mm(l.indexer_proj, x), 1.0f/sqrtf(float(d*h)));
+    // (store-only: the nodes are left out; nothing would consume them)
+    ggml_tensor * iq = nullptr;
+    ggml_tensor * iw = nullptr;
+    if (!store_only) {
+        iq = build_norm(x, l.indexer_q_norm, l.indexer_q_norm_b, LLM_NORM, il);
+        iq = ggml_reshape_3d(ctx0, build_lora_mm(l.indexer_attn_q_b, iq), d, h, n_tokens);
+        cb(iq, "indexer_q", il);
+        // pre-scaled, so that the score tensor is not scaled afterwards
+        iw = ggml_scale(ctx0, build_lora_mm(l.indexer_proj, x), 1.0f/sqrtf(float(d*h)));
+    }
 
     // store K/V as build_attn does: Hadamard rotation of rotated caches, SJ-KVaRN rotation, cache writes, SJ-KVaRN records
     if (inp->self_k_rot[il]) {
-        q = llama_mul_mat_hadamard(ctx0, q, inp->self_k_rot[il]);
+        if (!store_only) {
+            q = llama_mul_mat_hadamard(ctx0, q, inp->self_k_rot[il]);
+        }
         k = llama_mul_mat_hadamard(ctx0, k, inp->self_k_rot[il]);
     }
     if (inp->self_v_rot[il]) {
         v = llama_mul_mat_hadamard(ctx0, v, inp->self_v_rot[il]);
     }
     const bool sj = inp->self_sj_kvarn_desc != nullptr;
+    // the SJ-KVaRN rotation reads q too: graph_mtp never asks for store-only on such a cache
+    GGML_ASSERT(!(sj && store_only) && "store-only does not cover SJ-KVaRN caches");
     bool sj_fused = false;
     if (sj) {
         sj_fused = build_attn_sj_kvarn_rot(inp, q, k, v, il);
     }
-    ggml_build_forward_expand(gf, q);
+    if (!store_only) {
+        ggml_build_forward_expand(gf, q);
+    }
     ggml_build_forward_expand(gf, v);
     ggml_build_forward_expand(gf, k);
     ggml_build_forward_expand(gf, mctx_cur->cpy_k(ctx0, k, inp->get_k_idxs(), il));
     ggml_build_forward_expand(gf, mctx_cur->cpy_v(ctx0, v, inp->get_v_idxs(), il));
     if (sj) {
         build_attn_sj_kvarn_pend(inp, sj_fused, il);
+    }
+    if (store_only) {
+        return nullptr;
     }
 
     auto * ik = mctx_idx->get_k(ctx0, il); // [d, 1, n_kv, n_stream]
@@ -679,7 +701,32 @@ llama_model_nemochonk::graph_mtp::graph_mtp(const llm_graph_params & params) :
     // the draft memory has no recurrent layer, but its input still has to be allocated
     ggml_build_forward_expand(gf, inp_hyb->get_recr()->s_copy);
     auto * inp_idx = build_inp_nc_idx(mctx_hyb);
-    auto * ids     = build_inp_out_ids();
+
+    // fork (NANO-MTPNARROW, LLAMA_NANO_MTP_NARROW=1, default off): a decode with no output row is the catch-up of the
+    // verified rows (common/speculative.cpp process(): every row is added with logits off). Of its work only the
+    // attention K/V and the indexer key reach later calls: the queries, the indexer scores and their top-k sort, the
+    // attention output, the expert block, the head norm and the head are all discarded (n_outputs == 0, and the draft
+    // context's nextn rows are masked, so no hidden row is read back). Build the cache stores only. The stores are the
+    // same ops on the same inputs in the same order, so the cache contents, and every later draft, are unchanged.
+    // Same idea as qwen4exp's LLAMA_MTP_UPDATE_KV_ONLY. Conditions: no output and no reader of the hidden rows, the
+    // sparse path (n_kv > top-k: below it build_attn stores K/V itself) and no SJ-KVaRN cache (its rotation reads q).
+    const bool kv_only = [&] {
+        const char * env = getenv("LLAMA_NANO_MTP_NARROW");
+        if (env == nullptr || strcmp(env, "1") != 0) {
+            return false;
+        }
+        const auto * inp_attn = inp_hyb->get_attn();
+        return n_outputs == 0 && n_tokens > 0 && !cparams.embeddings && !cparams.mtp_chain && !cparams.training &&
+                (!cparams.embeddings_nextn || cparams.embeddings_nextn_masked) &&
+                inp_attn->mctx->get_n_kv() > hparams.indexer_top_k && inp_attn->self_sj_kvarn_desc == nullptr;
+    }();
+    if (kv_only) {
+        static std::atomic_flag noted = ATOMIC_FLAG_INIT;
+        if (!noted.test_and_set()) {
+            LLAMA_LOG_INFO("%s: [NANO-MTPNARROW] MTP catch-up decodes store K/V + indexer keys only (LLAMA_NANO_MTP_NARROW=1)\n", __func__);
+        }
+    }
+    auto * ids = kv_only ? nullptr : build_inp_out_ids();
 
     e = build_norm(e, l.nextn.enorm, nullptr, LLM_NORM_RMS, il);
     h = build_norm(h, l.nextn.hnorm, nullptr, LLM_NORM_RMS, il);
@@ -688,6 +735,13 @@ llama_model_nemochonk::graph_mtp::graph_mtp(const llm_graph_params & params) :
     cb(x, "mtp_eh_proj", il);
 
     auto * cur = build_norm(x, l.attn_norm, nullptr, LLM_NORM_RMS, il);
+    if (kv_only) {
+        // the K/V projections and the cache stores of build_dsa, in its order; no q (store-only)
+        auto * k = ggml_reshape_3d(ctx0, build_lora_mm(l.wk, cur), n_embd_head_k, hparams.n_head_kv(il), n_tokens);
+        auto * v = ggml_reshape_3d(ctx0, build_lora_mm(l.wv, cur), n_embd_head_v, hparams.n_head_kv(il), n_tokens);
+        build_dsa(inp_hyb->get_attn(), mctx_hyb, inp_idx, cur, nullptr, k, v, il);
+        return;
+    }
     {
         auto * q = ggml_reshape_3d(ctx0, build_lora_mm(l.wq, cur), n_embd_head_k, n_head, n_tokens);
         auto * k = ggml_reshape_3d(ctx0, build_lora_mm(l.wk, cur), n_embd_head_k, hparams.n_head_kv(il), n_tokens);
