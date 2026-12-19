@@ -1362,7 +1362,7 @@ bool llama_b1::begin(const std::vector<uint32_t> & ub_tokens, uint32_t group_ub_
             ffn_views.push_back(std::move(view));
             offset += n;
         }
-        LLAMA_LOG_INFO("%s: [B1] whole-prompt expert GEMMs enabled: %u tokens, %.1f MiB routing scratch, max %u rows per expert piece\n",
+        LLAMA_LOG_WARN("%s: [B1] whole-prompt expert GEMMs enabled: %u tokens, %.1f MiB routing scratch, max %u rows per expert piece\n",
                 __func__, tokens, (double) tokens * (2*n_embd + n_hc + 2*used) * sizeof(float) / 1048576.0, ffn_all->max_rows);
     }
 
@@ -1434,6 +1434,7 @@ bool llama_b1::begin(const std::vector<uint32_t> & ub_tokens, uint32_t group_ub_
     pass_copy_ms.assign(n_grp, 0);
     pass_wait_ms.assign(n_grp, 0);
     pass_bytes.assign(n_grp, 0);
+    step_log.assign(steps.size(), {});
     if (!defer_streaming) {
         start_streaming();
     }
@@ -1448,6 +1449,9 @@ void llama_b1::start_streaming() {
     for (int w = 0; w < n_workers; ++w) {
         workers.emplace_back(&llama_b1::worker, this, w);
         llama_thread_off_caller_cpu(workers.back());
+    }
+    if (llama_moe_ram_tier * tier = llama_moe_ram_tier_global()) {
+        ram_at_begin = tier->stats();
     }
     coord = std::thread(&llama_b1::coordinator, this);
     llama_thread_off_caller_cpu(coord);
@@ -1745,6 +1749,9 @@ void llama_b1::coordinator() {
         const size_t pass = k / (steps.size() / grp_first.size());
         for (const auto & piece : ps) {
             pass_bytes[pass] += piece.len;
+            if (k < step_log.size()) {
+                step_log[k].bytes += piece.len;
+            }
         }
         const int64_t t_copy0 = ggml_time_us();
         if (!run_pieces(std::move(ps))) {
@@ -1757,6 +1764,10 @@ void llama_b1::coordinator() {
         const double copy_ms = (ggml_time_us() - t_copy0) / 1000.0;
         st.t_copy_submit_ms += copy_ms;
         pass_copy_ms[pass] += copy_ms;
+        if (k < step_log.size()) {
+            step_log[k].t_wait0_us = t_copy0; // copies queued at t_copy0 (the slot was free)
+            step_log[k].copy_ms    = copy_ms;
+        }
         {
             std::lock_guard<std::mutex> ls(mtx_stream);
             for (int ti : layers[il].tensors) {
@@ -1947,6 +1958,10 @@ bool llama_b1::layer_begin(int il) {
     }
     const double wait_ms = (ggml_time_us() - t0)/1000.0;
     st.t_wait_ms += wait_ms;
+    if (k < step_log.size()) {
+        step_log[k].wait_ms  = wait_ms;
+        step_log[k].begin_us = t0;
+    }
     pass_wait_ms[k / (steps.size() / grp_first.size())] += wait_ms;
 
     ggml_backend_event_wait(backend_gpu, ev_ready[slot]);
@@ -2023,6 +2038,9 @@ void llama_b1::layer_end(int il) {
         return;
     }
     const int k = cur_step;
+    if ((size_t) k < step_log.size()) {
+        step_log[k].end_us = ggml_time_us();
+    }
     restore_step(k);
     // the kernels of the layer's graphs captured the slot pointers at launch; the slot is free once they ran
     ggml_backend_event_record(ev_free[steps[k].slot], backend_gpu);
@@ -2071,6 +2089,27 @@ void llama_b1::end(bool failed) {
             grp_first.size(), g_ub, st.bytes_h2d/1073741824.0, s > 0 ? st.bytes_h2d/1e9/s : 0.0, s, st.t_wait_ms,
             st.bytes_lent/1048576.0, st.bytes_fresh/1048576.0, st.bytes_carry/1048576.0);
 
+    if (llama_moe_ram_tier * tier = llama_moe_ram_tier_global()) {
+        const llama_moe_ram_stats rs = tier->stats();
+        const double read_s = rs.read_s - ram_at_begin.read_s;
+        LLAMA_LOG_WARN("%s: [B1] RAM tier during the call: %llu pool hits, %.2f GiB read from storage (%.2f GiB direct, %.1f s "
+                "waiting on reads, %.2f GB/s), %llu fallbacks to the mapping\n", __func__,
+                (unsigned long long) (rs.hits - ram_at_begin.hits),
+                (rs.bytes_read - ram_at_begin.bytes_read)/1073741824.0, (rs.direct_reads - ram_at_begin.direct_reads)/1073741824.0,
+                read_s, read_s > 0 ? (rs.bytes_read - ram_at_begin.bytes_read)/1e9/read_s : 0.0,
+                (unsigned long long) (rs.fallbacks - ram_at_begin.fallbacks));
+    }
+    if (b1_env_int("LLAMA_B1_LAYER_LOG", 0) != 0) {
+        // per streamed layer: copy time of its experts (the copy starts when its slot is free), the compute wait for
+        // them, and the time from that layer's begin to its end (all its ubatch graphs queued)
+        for (size_t k = 0; k < step_log.size() && k < steps.size(); ++k) {
+            const auto & sl = step_log[k];
+            LLAMA_LOG_WARN("%s: [B1LAYER] step %zu layer %d: %.1f MiB copied in %.1f ms (%.2f GB/s), compute waited %.1f ms, "
+                    "layer graphs %.1f ms\n", __func__, k, steps[k].il, sl.bytes/1048576.0, sl.copy_ms,
+                    sl.copy_ms > 0 ? sl.bytes/1e6/sl.copy_ms : 0.0, sl.wait_ms,
+                    sl.end_us > sl.begin_us ? (sl.end_us - sl.begin_us)/1000.0 : 0.0);
+        }
+    }
     if (st.bytes_carry_host) {
         LLAMA_LOG_WARN("%s: [B1] host carry: %.1f MiB pinned, staged %.2f GiB to VRAM and %.2f GiB back\n", __func__,
                 st.bytes_carry_host/1048576.0, st.bytes_carry_h2d/1073741824.0, st.bytes_carry_d2h/1073741824.0);

@@ -19007,7 +19007,7 @@ bool llama_context::b1_run_prefix(llama_memory_context_i * mctx, size_t ub0, ggm
             b1_compute_submit_us += compute_us;
             b1->pass_compute(u, compute_us);
             if (pp_level >= 2 || (pp_layers && l0 < 2)) {
-                LLAMA_LOG_INFO("%s: [PP] layer=%d ubatch=%zu graph_host_ms=%.3f inputs_ms=%.3f submit_ms=%.3f\n", __func__, l0, u,
+                LLAMA_LOG_WARN("%s: [PP] layer=%d ubatch=%zu graph_host_ms=%.3f inputs_ms=%.3f submit_ms=%.3f\n", __func__, l0, u,
                         compute_us / 1000.0, (b1_pp_inputs_us - u_inputs0) / 1000.0, (b1_pp_submit_us - u_submit0) / 1000.0);
             }
             if (home) {
@@ -19045,7 +19045,9 @@ bool llama_context::b1_run_prefix(llama_memory_context_i * mctx, size_t ub0, ggm
                 pieces += (rows.size() + b1->ffn_group()->max_rows - 1) / b1->ffn_group()->max_rows;
                 used_experts += !rows.empty();
             }
-            LLAMA_LOG_INFO("%s: [B1] whole-prompt FFN layer %d: %zu experts, busiest %zu rows, %zu GEMM pieces\n", __func__, l0, used_experts, busiest, pieces);
+            static const bool layer_log = b1_ctx_env("LLAMA_B1_LAYER_LOG", 0) != 0;
+            llama_log_internal(layer_log ? GGML_LOG_LEVEL_WARN : GGML_LOG_LEVEL_INFO,
+                    "%s: [B1] whole-prompt FFN layer %d: %zu experts, busiest %zu rows, %zu GEMM pieces\n", __func__, l0, used_experts, busiest, pieces);
             int64_t t_compute = 0;
             int64_t compute_us = 0;
             auto * ffn_group = b1->ffn_group();
@@ -19087,13 +19089,13 @@ bool llama_context::b1_run_prefix(llama_memory_context_i * mctx, size_t ub0, ggm
         b1->layer_end(l0);
         b1_memory_trim("B1 layer complete");
         if (pp_layers) {
-            LLAMA_LOG_INFO("%s: [PP] layer=%d end=%d host_wall_ms=%.3f bind_ms=%.3f graph_host_ms=%.3f ple=%d\n",
+            LLAMA_LOG_WARN("%s: [PP] layer=%d end=%d host_wall_ms=%.3f bind_ms=%.3f graph_host_ms=%.3f ple=%d\n",
                     __func__, l0, l1, (ggml_time_us() - pp_t0) / 1000.0, (pp_bound - pp_t0) / 1000.0,
                     (b1_compute_submit_us - pp_compute0) / 1000.0, (int) model.hparams.is_ple(l0));
-            LLAMA_LOG_INFO("%s: [PP] layer=%d inputs_ms=%.3f submit_ms=%.3f\n", __func__, l0,
+            LLAMA_LOG_WARN("%s: [PP] layer=%d inputs_ms=%.3f submit_ms=%.3f\n", __func__, l0,
                     (b1_pp_inputs_us - pp_inputs0) / 1000.0, (b1_pp_submit_us - pp_submit0) / 1000.0);
             if (pp_phase_on()) {
-                LLAMA_LOG_INFO("%s: [PP] layer=%d seal_ms=%.3f pre_ms=%.3f sched_reset_ms=%.3f build_ms=%.3f alloc_ms=%.3f\n", __func__,
+                LLAMA_LOG_WARN("%s: [PP] layer=%d seal_ms=%.3f pre_ms=%.3f sched_reset_ms=%.3f build_ms=%.3f alloc_ms=%.3f\n", __func__,
                         l0, pp_phase_us[0] / 1000.0, pp_phase_us[1] / 1000.0, pp_phase_us[2] / 1000.0, pp_phase_us[3] / 1000.0,
                         pp_phase_us[4] / 1000.0);
                 for (auto & us : pp_phase_us) { us = 0; }
@@ -19101,7 +19103,7 @@ bool llama_context::b1_run_prefix(llama_memory_context_i * mctx, size_t ub0, ggm
 #if defined(__linux__)
             if (pp_usage && getrusage(RUSAGE_SELF, &pp_after) == 0) {
                 auto ms = [](const timeval & t) { return t.tv_sec * 1000.0 + t.tv_usec / 1000.0; };
-                LLAMA_LOG_INFO("%s: [PP] layer=%d process_minflt=%ld process_majflt=%ld process_user_ms=%.3f process_sys_ms=%.3f\n",
+                LLAMA_LOG_WARN("%s: [PP] layer=%d process_minflt=%ld process_majflt=%ld process_user_ms=%.3f process_sys_ms=%.3f\n",
                         __func__, l0, pp_after.ru_minflt - pp_before.ru_minflt, pp_after.ru_majflt - pp_before.ru_majflt,
                         ms(pp_after.ru_utime) - ms(pp_before.ru_utime), ms(pp_after.ru_stime) - ms(pp_before.ru_stime));
             }

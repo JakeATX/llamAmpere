@@ -28,6 +28,7 @@
 #include <vector>
 
 #include "llama-model.h"
+#include "llama-moe-ram-tier.h"
 
 struct llama_cparams;
 struct llm_b1_ffn;
@@ -553,6 +554,17 @@ private:
     std::vector<int64_t> pass_start_us, pass_wall_us, pass_compute_us;
     std::vector<double> pass_copy_ms, pass_wait_ms;
     std::vector<uint64_t> pass_bytes;
+    // [B1] LLAMA_B1_LAYER_LOG=1: per streamed step, printed by end()
+    struct step_stats {
+        uint64_t bytes = 0;
+        double   copy_ms = 0.0;
+        double   wait_ms = 0.0;
+        int64_t  t_wait0_us = 0;
+        int64_t  begin_us = 0;
+        int64_t  end_us = 0;
+    };
+    std::vector<step_stats> step_log;
+    llama_moe_ram_stats ram_at_begin; // RAM tier counters when the plan's streaming started
 
     void coordinator();
     void worker(int w);
