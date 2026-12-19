@@ -16871,6 +16871,10 @@ static int ggml_cuda_try_fuse_nano_q8mv_group(ggml_backend_cuda_context * ctx, g
     while (next_real < cgraph->n_nodes && ggml_cuda_is_view_or_noop(cgraph->nodes[next_real])) {
         ++next_real;
     }
+    // A prefix ending at a marked gate can steal it from a fused GLU with an unmarked up projection.
+    if (next_real < cgraph->n_nodes && cgraph->nodes[next_real]->op == GGML_OP_MUL_MAT && cgraph->nodes[next_real]->src[1] == x) {
+        return 0;
+    }
     if (next_real < cgraph->n_nodes &&
             (cgraph->nodes[next_real]->op == GGML_OP_GLU || cgraph->nodes[next_real]->op == GGML_OP_ADD)) {
         for (int k = 0; k < n; ++k) {

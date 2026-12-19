@@ -14676,6 +14676,7 @@ struct test_nano_q8mv_neg_q8p_view : public test_case {
         GGML_ASSERT(ok_wctx);
         ggml_tensor * w_ok0 = ::ggml_new_tensor_2d(ok_wctx.get(), GGML_TYPE_Q8_0, k, m / 2);
         ggml_tensor * w_ok1 = ::ggml_new_tensor_2d(ok_wctx.get(), GGML_TYPE_Q8_0, k, m / 2);
+        ggml_tensor * w_plain = ::ggml_new_tensor_2d(ok_wctx.get(), GGML_TYPE_Q8_0, k, m / 2);
         ggml_set_nano_q8mv_weight(w_ok0);
         ggml_set_nano_q8mv_weight(w_ok1);
         ggml_backend_buffer_ptr ok_wbuf(ggml_backend_alloc_ctx_tensors(ok_wctx.get(), backend));
@@ -14796,7 +14797,7 @@ struct test_nano_q8mv_neg_q8p_view : public test_case {
             return true;
         };
 
-        auto eval_glu_mask = [&](ggml_tensor * w_gate, ggml_tensor * w_up, uint32_t & out_mask) -> bool {
+        auto eval_glu_mask = [&](ggml_tensor * w_gate, ggml_tensor * w_up, uint32_t & out_mask, ggml_tensor * prefix = nullptr) -> bool {
             ggml_init_params gp = { ggml_tensor_overhead() * 16 + ggml_graph_overhead_custom(16, false), nullptr, true };
             ggml_context_ptr gctx(ggml_init(gp));
             GGML_ASSERT(gctx);
@@ -14807,6 +14808,9 @@ struct test_nano_q8mv_neg_q8p_view : public test_case {
             ggml_cgraph * cg  = ggml_new_graph_custom(gctx.get(), 16, false);
             if (w_gate->op != GGML_OP_NONE) { ggml_build_forward_expand(cg, w_gate); }
             if (w_up->op != GGML_OP_NONE && w_up != w_gate) { ggml_build_forward_expand(cg, w_up); }
+            if (prefix) {
+                ggml_build_forward_expand(cg, ggml_mul_mat(gctx.get(), prefix, x));
+            }
             ggml_build_forward_expand(cg, glu);
             ggml_backend_buffer_ptr cbuf(ggml_backend_alloc_ctx_tensors(gctx.get(), backend));
             if (!cbuf) {
@@ -14822,9 +14826,21 @@ struct test_nano_q8mv_neg_q8p_view : public test_case {
             if (start < 0) {
                 return false;
             }
+            if (prefix) {
+                if (cg->nodes[start]->src[0] != prefix || (try_fuse_test(backend, cg, start) & 1u)) {
+                    return false;
+                }
+                ++start;
+            }
             out_mask = try_fuse_test(backend, cg, start);
             return true;
         };
+
+        uint32_t mixed_glu = 0;
+        if (!eval_glu_mask(w_ok1, w_plain, mixed_glu, w_ok0) || !(mixed_glu & (1u << 8))) {
+            printf("[NANO_Q8MV:neg_q8p_view272] mixed-weight GLU pair was not preserved ");
+            return false;
+        }
 
         // Positive control graphs prove the matchers accept normal non-planar Q8_0 graphs.
         uint32_t m_ok_grp = 0u, m_ok_nq = 0u, m_ok_bias = 0u, m_ok_glu = 0u;
