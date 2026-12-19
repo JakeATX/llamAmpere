@@ -35433,9 +35433,10 @@ struct test_nano_hc_tail : public test_case {
             } else {
                 ggml_tensor * q_proj = ggml_mul_mat(c, wq, cur);
                 ggml_build_forward_expand(gf_out, q_proj);
-                out_t = ggml_concat(c, ggml_reshape_1d(c, q_proj, n_q_out),
-                                    ggml_reshape_1d(c, sc, E), 0);
+                out_t = ggml_reshape_1d(c, q_proj, n_q_out);
             }
+            // A change to a normalized row can disappear during quantization or projection.
+            out_t = ggml_concat(c, out_t, ggml_concat(c, cur, sc, 0), 0);
             ggml_set_output(out_t);
             ggml_build_forward_expand(gf_out, out_t);
         };
@@ -35456,18 +35457,38 @@ struct test_nano_hc_tail : public test_case {
         const int64_t exp_n     = (env_on() && !rms_norm_vec_on() && !normq_takes_prec) ? 1 : 0;
         const int64_t exp_normq = normq_takes_prec ? 1 : 0;
 
-        reset_cuda_graphs(backend);
         const size_t n = (size_t) ggml_nelements(out_f);
-        std::vector<uint32_t> fb(n), ub(n), previous;
+        const int rounds = warmup_calls_env() + 2;
+        std::vector<std::vector<uint32_t>> expected_rows;
+        std::vector<uint32_t> fb(n);
         int64_t caps = 0, reps = 0;
-        std::mt19937 gen(7123u);
-        std::uniform_real_distribution<float> dist(-1.2f, 1.2f);
         std::vector<float> input(E);
-        for (int r = 0; ok && r < warmup_calls_env() + 2; ++r) {
+        auto set_inputs = [&](int r) {
+            std::mt19937 gen(7123u + r);
+            std::uniform_real_distribution<float> dist(-1.2f, 1.2f);
             for (ggml_tensor * x : { x0, x1 }) {
                 for (float & v : input) { v = dist(gen); }
                 ggml_backend_tensor_set(x, input.data(), 0, ggml_nbytes(x));
             }
+        };
+        for (int r = 0; ok && r < rounds; ++r) {
+            reset_cuda_graphs(backend);
+            set_inputs(r);
+            const nano_counters b = read_counters(backend, fc);
+            const int64_t nq = fc(backend, "ink_normq");
+            const ggml_status status = ggml_backend_graph_compute(backend, gf_u);
+            const nano_counters a = read_counters(backend, fc);
+            if (status != GGML_STATUS_SUCCESS || a.cap != b.cap || a.rep != b.rep ||
+                    !check_round_counters(b, a, 0, 0, "q8_normq_ref", r) || fc(backend, "ink_normq") != nq) {
+                ok = false;
+                break;
+            }
+            expected_rows.emplace_back(n);
+            ggml_backend_tensor_get(out_u, expected_rows.back().data(), 0, n * sizeof(uint32_t));
+        }
+        reset_cuda_graphs(backend);
+        for (int r = 0; ok && r < rounds; ++r) {
+            set_inputs(r);
             const nano_counters b = read_counters(backend, fc);
             const int64_t nq0 = fc(backend, "ink_normq");
             if (ggml_backend_graph_compute(backend, gf_f) != GGML_STATUS_SUCCESS) {
@@ -35485,20 +35506,12 @@ struct test_nano_hc_tail : public test_case {
             }
             caps += a.cap - b.cap;
             reps += a.rep - b.rep;
-            if (ggml_backend_graph_compute(backend, gf_u) != GGML_STATUS_SUCCESS ||
-                    !check_round_counters(a, read_counters(backend, fc), 0, 0, "q8_normq_ref", r) ||
-                    fc(backend, "ink_normq") != nq1) {
-                ok = false;
-                break;
-            }
             ggml_backend_tensor_get(out_f, fb.data(), 0, n * sizeof(uint32_t));
-            ggml_backend_tensor_get(out_u, ub.data(), 0, n * sizeof(uint32_t));
-            if (fb != ub || fb == previous) {
+            if (fb != expected_rows[r] || (r && fb == expected_rows[r - 1])) {
                 printf("[NANO_HC_TAIL] q8_normq(var=%d) stale or incorrect output round=%d ", variant, r);
                 ok = false;
                 break;
             }
-            previous = fb;
         }
         if (ok && graphs_active(backend) && (caps == 0 || reps == 0)) {
             printf("[NANO_HC_TAIL] q8_normq(var=%d) missing capture or replay ", variant);
