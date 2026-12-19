@@ -2,6 +2,7 @@
 
 #include <atomic>
 #include "top-k.cuh"
+#include "top-k-mr.h"
 #include "top-k-ampere.cuh"
 #include "qsa-topk-fattn.cuh"
 #include "q4p-mu.cuh"
@@ -1136,7 +1137,18 @@ static void ggml_cuda_top_k_sort_fallback_ours(ggml_cuda_pool & pool, const floa
     const size_t max_shared_mem = ggml_cuda_info().devices[ggml_cuda_get_device()].smpb;
     const bool   use_bitonic    = shared_mem <= max_shared_mem && ncols <= 1024;
     // src0 is contiguous (asserted by the caller), so its row stride nb01 is ncols floats
-    const int    chunk_nrows    = ggml_cuda_chunk_nrows(ncols * sizeof(float), nrows);
+    int          chunk_nrows    = ggml_cuda_chunk_nrows(ncols * sizeof(float), nrows);
+#if defined(USE_CUDA_GRAPH) && !defined(GGML_USE_MUSA)
+    // fork: both captured radix sorts are stable over ascending column IDs. The eager segmented sort has no such guarantee.
+    static const bool mr = ggml_cuda_top_k_mr_enabled(getenv("LLAMA_NANO_TOPK_MR"));
+    if (mr && ggml_cuda_top_k_mr_fits(ncols, nrows, k)) {
+        cudaStreamCaptureStatus status;
+        CUDA_CHECK(cudaStreamIsCapturing(stream, &status));
+        if (status == cudaStreamCaptureStatusActive) {
+            chunk_nrows = 1;
+        }
+    }
+#endif
 
     ggml_cuda_pool_alloc<int> temp_dst_alloc(pool, ncols * chunk_nrows);
     int *                     tmp_dst = temp_dst_alloc.get();
