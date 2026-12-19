@@ -4,6 +4,7 @@
 // Gated behind LLAMA_NANO_Q8MV=1 (default OFF).
 
 #include "common.cuh"
+#include "ggml-nano-q8mv.h"
 
 #include <cstdint>
 
@@ -12,7 +13,7 @@
 bool ggml_cuda_q8dense_enabled();
 bool ggml_cuda_q8dense_splitk_enabled();
 bool ggml_cuda_q8dense_device_ok_id(int device);
-bool ggml_cuda_q8dense_weight_ok(const ggml_tensor * w, bool allow_compute = false);
+bool ggml_cuda_q8dense_weight_ok(const ggml_tensor * w);
 
 // Single batch-1 MUL_MAT: dst = src0 (Q8_0, [K, M]) x src1 (F32, [K, 1]).
 // Returns false (launching nothing) when disabled or ineligible.
@@ -45,12 +46,15 @@ bool ggml_cuda_q8dense_concat3(
     bool                force_enable = false);
 
 // Fire counters for test/gate verification.
+void    ggml_cuda_q8dense_note_normq();
 int64_t ggml_cuda_q8dense_single_count();
 int64_t ggml_cuda_q8dense_group_count();
 int64_t ggml_cuda_q8dense_concat3_count();
 int64_t ggml_cuda_q8dense_cta_sk_count();
 int64_t ggml_cuda_q8dense_splitk_count();
 int64_t ggml_cuda_q8dense_persistent_count();
+int64_t ggml_cuda_q8dense_normq_count();
+int64_t ggml_cuda_q8dense_any_count();
 
 // Direct raw-buffer launch helpers for standalone micro-benchmarks (tests/bench-nano-q8mv.cu).
 bool ggml_cuda_q8dense_launch_raw(

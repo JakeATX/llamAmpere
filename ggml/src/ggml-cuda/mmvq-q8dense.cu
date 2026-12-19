@@ -99,6 +99,7 @@ static std::atomic<int64_t> g_q8d_concat3_fires{0};
 static std::atomic<int64_t> g_q8d_cta_sk_fires{0};
 static std::atomic<int64_t> g_q8d_splitk_fires{0};
 static std::atomic<int64_t> g_q8d_persistent_fires{0};
+static std::atomic<int64_t> g_q8d_normq_fires{0};
 
 bool ggml_cuda_q8dense_enabled() {
 #if defined(GGML_USE_HIP) || defined(GGML_USE_MUSA)
@@ -137,39 +138,54 @@ bool ggml_cuda_q8dense_device_ok_id(int device) {
 #endif
 }
 
-bool ggml_cuda_q8dense_weight_ok(const ggml_tensor * w, bool allow_compute) {
-    if (w == nullptr || w->type != GGML_TYPE_Q8_0 || ggml_cuda_q8p_is_planar(w)) {
+bool ggml_cuda_q8dense_weight_ok(const ggml_tensor * w) {
+    if (w == nullptr || w->type != GGML_TYPE_Q8_0) {
         return false;
     }
-    if (w->buffer == nullptr) {
+    if (!ggml_is_nano_q8mv_weight(w)) {
         return false;
     }
-    if (!allow_compute && ggml_backend_buffer_get_usage(w->buffer) == GGML_BACKEND_BUFFER_USAGE_COMPUTE) {
+    if (ggml_cuda_q8p_touches(w)) {
+        return false;
+    }
+    if (w->buffer == nullptr || ggml_backend_buffer_get_usage(w->buffer) == GGML_BACKEND_BUFFER_USAGE_COMPUTE) {
         return false;
     }
     const int64_t K = w->ne[0];
     const int64_t M = w->ne[1];
-    if (K < 256 || K % 256 != 0 || K / QK8_0 > INT_MAX / 32 || M <= 0 || M > INT_MAX) {
+    if (K < 256 || (K % 256) != 0 || K > (int64_t) INT_MAX || M <= 0 || M > (int64_t) (INT_MAX - 64)) {
         return false;
     }
     if (w->ne[2] != 1 || w->ne[3] != 1) {
         return false;
     }
-    if (w->nb[0] != sizeof(block_q8_0) || w->nb[1] != (size_t) (K / QK8_0) * sizeof(block_q8_0)) {
+    const uint64_t expected_row_bytes = (uint64_t) (K / QK8_0) * (uint64_t) sizeof(block_q8_0);
+    if (w->nb[0] != sizeof(block_q8_0) || (uint64_t) w->nb[1] != expected_row_bytes) {
         return false;
     }
-    if (w->data != nullptr && ((uintptr_t) w->data % 16) != 0) {
+    if (w->data != nullptr && ((uintptr_t) w->data % 16u) != 0u) {
         return false;
     }
     return true;
 }
 
+void    ggml_cuda_q8dense_note_normq()       { g_q8d_normq_fires.fetch_add(1, std::memory_order_relaxed); }
 int64_t ggml_cuda_q8dense_single_count()     { return g_q8d_single_fires.load(std::memory_order_relaxed); }
 int64_t ggml_cuda_q8dense_group_count()      { return g_q8d_group_fires.load(std::memory_order_relaxed); }
 int64_t ggml_cuda_q8dense_concat3_count()    { return g_q8d_concat3_fires.load(std::memory_order_relaxed); }
 int64_t ggml_cuda_q8dense_cta_sk_count()     { return g_q8d_cta_sk_fires.load(std::memory_order_relaxed); }
 int64_t ggml_cuda_q8dense_splitk_count()     { return g_q8d_splitk_fires.load(std::memory_order_relaxed); }
 int64_t ggml_cuda_q8dense_persistent_count() { return g_q8d_persistent_fires.load(std::memory_order_relaxed); }
+int64_t ggml_cuda_q8dense_normq_count()      { return g_q8d_normq_fires.load(std::memory_order_relaxed); }
+int64_t ggml_cuda_q8dense_any_count() {
+    return g_q8d_single_fires.load(std::memory_order_relaxed)
+         + g_q8d_group_fires.load(std::memory_order_relaxed)
+         + g_q8d_concat3_fires.load(std::memory_order_relaxed)
+         + g_q8d_cta_sk_fires.load(std::memory_order_relaxed)
+         + g_q8d_splitk_fires.load(std::memory_order_relaxed)
+         + g_q8d_persistent_fires.load(std::memory_order_relaxed)
+         + g_q8d_normq_fires.load(std::memory_order_relaxed);
+}
 
 #if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
 
@@ -786,7 +802,7 @@ struct q8d_sk_plan {
 
 static q8d_sk_plan q8d_choose_splitk(const int nrows, const int nb, const int nsm, const bool allow_split_k) {
     q8d_sk_plan p{1, 4, nb};
-    if (!allow_split_k || nb < 32) {
+    if (!allow_split_k || nb < 32 || nrows <= 0 || nsm <= 0) {
         return p;
     }
     const int max_sk = std::min(Q8DENSE_SK_MAX_SPLITS, nb / 16);
@@ -796,11 +812,14 @@ static q8d_sk_plan q8d_choose_splitk(const int nrows, const int nb, const int ns
 
     int sk = 1;
     int nw = 4;
-    if (nrows < 24 * nsm) {
-        sk = std::min(max_sk, std::max(2, (24 * nsm + nrows - 1) / nrows));
+    const int64_t target_rows = 24LL * (int64_t) nsm;
+    if ((int64_t) nrows < target_rows) {
+        const int64_t need = (target_rows + (int64_t) nrows - 1LL) / (int64_t) nrows;
+        sk = (int) std::min<int64_t>((int64_t) max_sk, std::max<int64_t>(2LL, need));
         nw = (nrows <= 1024) ? 2 : 4;
     } else if (nb > Q8DENSE_TILE_NB && nrows <= 4096) {
-        sk = std::min(max_sk, std::max(2, (nb + 95) / 96));
+        const int64_t need = ((int64_t) nb + 95LL) / 96LL;
+        sk = (int) std::min<int64_t>((int64_t) max_sk, std::max<int64_t>(2LL, need));
         nw = 4;
     }
 
@@ -808,18 +827,18 @@ static q8d_sk_plan q8d_choose_splitk(const int nrows, const int nb, const int ns
         return p;
     }
 
-    const int n_c8     = nb >> 3;
-    const int max_c8_s = (n_c8 + sk - 1) / sk;
+    const int64_t n_c8     = (int64_t) nb >> 3;
+    const int64_t max_c8_s = (n_c8 + (int64_t) sk - 1LL) / (int64_t) sk;
     p.split_k      = sk;
     p.nw           = nw;
-    p.max_slice_nb = max_c8_s << 3;
+    p.max_slice_nb = (int) (max_c8_s << 3);
     return p;
 }
 
 static bool q8d_launch_cta_sk(
         const char * vx, const float * x, float * dst,
         const int nb, const int nrows, const int nsm, cudaStream_t stream) {
-    if (nrows >= 24 * nsm || nb < 16) {
+    if (nrows <= 0 || nsm <= 0 || (int64_t) nrows >= 24LL * (int64_t) nsm || nb < 16) {
         return false;
     }
     const size_t smem = q8d_smem_bytes(nb);
@@ -855,50 +874,63 @@ static void q8d_launch_splitk_2pass(
 }
 
 template <int NW, int RW>
-static void q8d_launch_group_nonpers(q8d_group_args & a, const int nb, cudaStream_t stream) {
-    uint32_t blk = 0;
+static bool q8d_launch_group_nonpers(q8d_group_args & a, const int nb, cudaStream_t stream) {
+    constexpr uint64_t rpb = (uint64_t) (NW * RW);
+    uint64_t blk64 = 0;
     for (int k = 0; k < a.n; ++k) {
-        blk += (uint32_t) ((a.nrows[k] + NW * RW - 1) / (NW * RW));
-        a.blk_end[k] = blk;
+        const uint64_t add = ((uint64_t) a.nrows[k] + rpb - 1ull) / rpb;
+        if (blk64 > (uint64_t) UINT32_MAX - add) {
+            return false;
+        }
+        blk64 += add;
+        a.blk_end[k] = (uint32_t) blk64;
     }
-    if (blk == 0) {
-        return;
+    if (blk64 == 0) {
+        return false;
     }
     const size_t smem = q8d_smem_bytes(nb);
-    k_q8dense_single<NW, RW, false><<<blk, 32 * NW, smem, stream>>>(a, nb, blk);
+    k_q8dense_single<NW, RW, false><<<(uint32_t) blk64, 32 * NW, smem, stream>>>(a, nb, (uint32_t) blk64);
     CUDA_CHECK(cudaGetLastError());
+    return true;
 }
 
-static void q8d_launch_single_or_group_non_sk(
+static bool q8d_launch_single_or_group_non_sk(
         q8d_group_args & a, const int nb, const int64_t total_rows, const int nsm, cudaStream_t stream) {
     // Tall single matrix (e.g. output.weight 262,144 x 3,072): persistent grid quantizes x ONCE per CTA.
     if (a.n == 1 && total_rows > 65536 && nb <= Q8DENSE_TILE_NB) {
         constexpr int NW = 4;
         constexpr int RW = 2;
-        const uint32_t total_tiles = (uint32_t) ((a.nrows[0] + NW * RW - 1) / (NW * RW));
+        const uint64_t tiles64 = ((uint64_t) a.nrows[0] + (uint64_t) (NW * RW) - 1ull) / (uint64_t) (NW * RW);
+        if (tiles64 == 0 || tiles64 > (uint64_t) UINT32_MAX) {
+            return false;
+        }
+        const uint32_t total_tiles = (uint32_t) tiles64;
         const uint32_t grid        = std::min(total_tiles, (uint32_t) std::max(1, 10 * nsm));
         a.blk_end[0] = total_tiles;
         const size_t smem = q8d_smem_bytes(nb);
         k_q8dense_single<NW, RW, true><<<grid, 32 * NW, smem, stream>>>(a, nb, total_tiles);
         CUDA_CHECK(cudaGetLastError());
         g_q8d_persistent_fires.fetch_add(1, std::memory_order_relaxed);
-        return;
+        return true;
     }
 
     // Choose rows-per-warp to fill SMs cleanly in 1 wave without a straggler tail wave.
     if (total_rows <= 3584) {
-        q8d_launch_group_nonpers<4, 1>(a, nb, stream);
+        return q8d_launch_group_nonpers<4, 1>(a, nb, stream);
     } else if (total_rows <= 7680) {
-        q8d_launch_group_nonpers<4, 2>(a, nb, stream);
+        return q8d_launch_group_nonpers<4, 2>(a, nb, stream);
     } else if (total_rows <= 15360) {
-        q8d_launch_group_nonpers<4, 4>(a, nb, stream);
+        return q8d_launch_group_nonpers<4, 4>(a, nb, stream);
     } else {
-        q8d_launch_group_nonpers<4, 2>(a, nb, stream);
+        return q8d_launch_group_nonpers<4, 2>(a, nb, stream);
     }
 }
 
 static bool q8d_src1_dst_ok(const ggml_tensor * src0, const ggml_tensor * src1, const ggml_tensor * dst) {
     if (src1 == nullptr || dst == nullptr) {
+        return false;
+    }
+    if (ggml_cuda_q8p_touches(src1) || ggml_cuda_q8p_touches(dst)) {
         return false;
     }
     if (src1->type != GGML_TYPE_F32 || dst->type != GGML_TYPE_F32) {
@@ -913,7 +945,7 @@ static bool q8d_src1_dst_ok(const ggml_tensor * src0, const ggml_tensor * src1, 
     if (src1->nb[0] != sizeof(float) || dst->nb[0] != sizeof(float)) {
         return false;
     }
-    if (src1->data != nullptr && ((uintptr_t) src1->data % 16) != 0) {
+    if (src1->data != nullptr && ((uintptr_t) src1->data % 16u) != 0u) {
         return false;
     }
     return true;
@@ -930,7 +962,7 @@ bool ggml_cuda_q8dense_mul_mat(
     if ((!force_enable && !ggml_cuda_q8dense_enabled()) || !ggml_cuda_q8dense_device_ok_id(ctx.device)) {
         return false;
     }
-    if (!ggml_cuda_q8dense_weight_ok(src0, /*allow_compute=*/true) || !q8d_src1_dst_ok(src0, src1, dst)) {
+    if (!ggml_cuda_q8dense_weight_ok(src0) || !q8d_src1_dst_ok(src0, src1, dst)) {
         return false;
     }
     if (src0->data == nullptr || src1->data == nullptr || dst->data == nullptr) {
@@ -973,7 +1005,9 @@ bool ggml_cuda_q8dense_mul_mat(
     a.dst[0]   = (float *) dst->data;
     a.nrows[0] = nrows;
 
-    q8d_launch_single_or_group_non_sk(a, nb, nrows, nsm, stream);
+    if (!q8d_launch_single_or_group_non_sk(a, nb, nrows, nsm, stream)) {
+        return false;
+    }
     g_q8d_single_fires.fetch_add(1, std::memory_order_relaxed);
     return true;
 }
@@ -991,7 +1025,7 @@ bool ggml_cuda_q8dense_group(
     if (n == 1) {
         const ggml_tensor * w = dsts[0]->src[0];
         const ggml_tensor * x = dsts[0]->src[1];
-        if (!ggml_cuda_q8dense_weight_ok(w, /*allow_compute=*/false) || !q8d_src1_dst_ok(w, x, dsts[0])) {
+        if (!ggml_cuda_q8dense_weight_ok(w) || !q8d_src1_dst_ok(w, x, dsts[0])) {
             return false;
         }
         if (check_only) {
@@ -1008,7 +1042,7 @@ bool ggml_cuda_q8dense_group(
         }
         const ggml_tensor * w = dsts[k]->src[0];
         const ggml_tensor * x = dsts[k]->src[1];
-        if (!ggml_cuda_q8dense_weight_ok(w, /*allow_compute=*/false) || w->ne[0] != K || !q8d_src1_dst_ok(w, x, dsts[k])) {
+        if (!ggml_cuda_q8dense_weight_ok(w) || w->ne[0] != K || !q8d_src1_dst_ok(w, x, dsts[k])) {
             return false;
         }
         if (!check_only && (w->data == nullptr || x->data == nullptr || dsts[k]->data == nullptr)) {
@@ -1032,7 +1066,9 @@ bool ggml_cuda_q8dense_group(
         a.dst[k]   = (float *) dsts[k]->data;
         a.nrows[k] = (int) dsts[k]->src[0]->ne[1];
     }
-    q8d_launch_single_or_group_non_sk(a, nb, total_rows, nsm, ctx.stream());
+    if (!q8d_launch_single_or_group_non_sk(a, nb, total_rows, nsm, ctx.stream())) {
+        return false;
+    }
     g_q8d_group_fires.fetch_add(1, std::memory_order_relaxed);
     return true;
 }
@@ -1048,12 +1084,13 @@ bool ggml_cuda_q8dense_concat3(
     if ((!force_enable && !ggml_cuda_q8dense_enabled()) || !ggml_cuda_q8dense_device_ok_id(ctx.device)) {
         return false;
     }
-    if (!ggml_cuda_q8dense_weight_ok(w0, /*allow_compute=*/false) ||
-            !ggml_cuda_q8dense_weight_ok(w1, /*allow_compute=*/false) ||
-            !ggml_cuda_q8dense_weight_ok(w2, /*allow_compute=*/false)) {
+    if (!ggml_cuda_q8dense_weight_ok(w0) ||
+            !ggml_cuda_q8dense_weight_ok(w1) ||
+            !ggml_cuda_q8dense_weight_ok(w2)) {
         return false;
     }
     if (src1 == nullptr || dst == nullptr ||
+            ggml_cuda_q8p_touches(src1) || ggml_cuda_q8p_touches(dst) ||
             src1->type != GGML_TYPE_F32 || dst->type != GGML_TYPE_F32 ||
             src1->ne[1] != 1 || src1->ne[2] != 1 || src1->ne[3] != 1 ||
             dst->ne[1] != 1 || dst->ne[2] != 1 || dst->ne[3] != 1 ||
@@ -1069,7 +1106,7 @@ bool ggml_cuda_q8dense_concat3(
         return false;
     }
     if (w0->data == nullptr || w1->data == nullptr || w2->data == nullptr ||
-            src1->data == nullptr || dst->data == nullptr || ((uintptr_t) src1->data % 16) != 0) {
+            src1->data == nullptr || dst->data == nullptr || ((uintptr_t) src1->data % 16u) != 0u) {
         return false;
     }
 
@@ -1093,7 +1130,9 @@ bool ggml_cuda_q8dense_concat3(
     a.nrows[1] = (int) w1->ne[1];
     a.nrows[2] = (int) w2->ne[1];
 
-    q8d_launch_single_or_group_non_sk(a, nb, total_rows, nsm, ctx.stream());
+    if (!q8d_launch_single_or_group_non_sk(a, nb, total_rows, nsm, ctx.stream())) {
+        return false;
+    }
     g_q8d_concat3_fires.fetch_add(1, std::memory_order_relaxed);
     return true;
 }
@@ -1112,10 +1151,10 @@ bool ggml_cuda_q8dense_launch_raw(
     if (!ggml_cuda_q8dense_device_ok_id(device) || !vx || !x || !dst) {
         return false;
     }
-    if (K < 256 || K % 256 != 0 || M <= 0 || M > INT_MAX) {
+    if (K < 256 || (K % 256) != 0 || K > (int64_t) INT_MAX || M <= 0 || M > (int64_t) (INT_MAX - 64)) {
         return false;
     }
-    if (((uintptr_t) vx % 16) != 0 || ((uintptr_t) x % 16) != 0) {
+    if (((uintptr_t) vx % 16u) != 0u || ((uintptr_t) x % 16u) != 0u) {
         return false;
     }
 
@@ -1125,7 +1164,7 @@ bool ggml_cuda_q8dense_launch_raw(
 
     const bool use_2pass = allow_split_k && ggml_cuda_q8dense_splitk_enabled() && partials != nullptr;
     const q8d_sk_plan sk = q8d_choose_splitk(nrows, nb, nsm, use_2pass);
-    if (sk.split_k > 1 && (size_t) sk.split_k * (size_t) nrows <= partials_floats) {
+    if (sk.split_k > 1 && (uint64_t) sk.split_k * (uint64_t) nrows <= (uint64_t) partials_floats) {
         q8d_launch_splitk_2pass((const char *) vx, x, dst, partials, nb, nrows, sk, stream);
         return true;
     }
@@ -1139,8 +1178,7 @@ bool ggml_cuda_q8dense_launch_raw(
     a.x[0]     = x;
     a.dst[0]   = dst;
     a.nrows[0] = nrows;
-    q8d_launch_single_or_group_non_sk(a, nb, nrows, nsm, stream);
-    return true;
+    return q8d_launch_single_or_group_non_sk(a, nb, nrows, nsm, stream);
 }
 
 bool ggml_cuda_q8dense_launch_group_raw(
@@ -1155,7 +1193,7 @@ bool ggml_cuda_q8dense_launch_group_raw(
     if (!ggml_cuda_q8dense_device_ok_id(device) || n < 1 || n > Q8DENSE_MAX_GROUP || !vx || !x || !dst || !nrows) {
         return false;
     }
-    if (K < 256 || K % 256 != 0 || ((uintptr_t) x % 16) != 0) {
+    if (K < 256 || (K % 256) != 0 || K > (int64_t) INT_MAX || ((uintptr_t) x % 16u) != 0u) {
         return false;
     }
 
@@ -1163,7 +1201,7 @@ bool ggml_cuda_q8dense_launch_group_raw(
     a.n = n;
     int64_t total_rows = 0;
     for (int k = 0; k < n; ++k) {
-        if (!vx[k] || !dst[k] || nrows[k] <= 0 || nrows[k] > INT_MAX || ((uintptr_t) vx[k] % 16) != 0) {
+        if (!vx[k] || !dst[k] || nrows[k] <= 0 || nrows[k] > (int64_t) (INT_MAX - 64) || ((uintptr_t) vx[k] % 16u) != 0u) {
             return false;
         }
         a.vx[k]    = (const char *) vx[k];
@@ -1175,8 +1213,7 @@ bool ggml_cuda_q8dense_launch_group_raw(
 
     const int nsm = ggml_cuda_info().devices[device].nsm;
     const int nb  = (int) (K / QK8_0);
-    q8d_launch_single_or_group_non_sk(a, nb, total_rows, nsm, stream);
-    return true;
+    return q8d_launch_single_or_group_non_sk(a, nb, total_rows, nsm, stream);
 }
 
 #else

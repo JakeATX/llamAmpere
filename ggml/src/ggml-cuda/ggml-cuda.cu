@@ -16657,7 +16657,7 @@ static int ggml_cuda_try_fuse_nano_q8mv_group(ggml_backend_cuda_context * ctx, g
             return false;
         }
         const ggml_tensor * w = mm->src[0];
-        if (!ggml_cuda_q8dense_weight_ok(w, /*allow_compute=*/false)) {
+        if (!ggml_cuda_q8dense_weight_ok(w) || ggml_cuda_q8p_touches(expected_x) || ggml_cuda_q8p_touches(mm)) {
             return false;
         }
         if (mm->type != GGML_TYPE_F32 || expected_x->type != GGML_TYPE_F32 ||
@@ -16690,6 +16690,7 @@ static int ggml_cuda_try_fuse_nano_q8mv_group(ggml_backend_cuda_context * ctx, g
         ggml_tensor * mm2 = cgraph->nodes[i + 3];
         ggml_tensor * c2  = cgraph->nodes[i + 4];
         if (mm_ok(mm1, x) && mm_ok(mm2, x) &&
+                !ggml_cuda_q8p_touches(c2) &&
                 c1->src[0] == mm0 && c1->src[1] == mm1 && ggml_get_op_params_i32(c1, 0) == 0 &&
                 c2->src[0] == c1  && c2->src[1] == mm2 && ggml_get_op_params_i32(c2, 0) == 0 &&
                 c2->type == GGML_TYPE_F32 && ggml_is_contiguous(c2) &&
@@ -17067,7 +17068,8 @@ static int ggml_cuda_try_fuse_ink_normq(ggml_backend_cuda_context * ctx, ggml_cg
     const size_t  q8_row       = ncols_padded*sizeof(block_q8_1)/QK8_1;
     ggml_cuda_pool_alloc<char> q8(ctx->pool(), q8_row*G*nr);
     void * q8p[INK_MULTI_MAX];
-    const bool a16 = ggml_cuda_q8dense_group(*ctx, mms, n, true) || ggml_cuda_nk_dense_tc_group(*ctx, mms, n, true) || ggml_cuda_q8a16_group(*ctx, mms, n, true); // f32 norm output: no q8_1 rows
+    const bool q8d_normq = nr == 1 && ggml_cuda_q8dense_group(*ctx, mms, n, true);
+    const bool a16 = q8d_normq || ggml_cuda_nk_dense_tc_group(*ctx, mms, n, true) || ggml_cuda_q8a16_group(*ctx, mms, n, true); // f32 norm output: no q8_1 rows
     for (int k = 0; k < G; ++k) {
         q8p[k] = used[k] && !a16 ? q8.get() + k*nr*q8_row : nullptr;
     }
@@ -17080,6 +17082,9 @@ static int ggml_cuda_try_fuse_ink_normq(ggml_backend_cuda_context * ctx, ggml_cg
     }
     if (!group(vy)) {
         GGML_ABORT("INKGLUE NORMQ: grouped MMVQ refused after the norm ran");
+    }
+    if (q8d_normq) {
+        ggml_cuda_q8dense_note_normq();
     }
     return last - i;
 }
@@ -27896,6 +27901,12 @@ int64_t ggml_backend_cuda_fusion_count(ggml_backend_t backend, const char * name
     if (strcmp(name, "nano_q8mv_persistent") == 0) {
         return ggml_cuda_q8dense_persistent_count();
     }
+    if (strcmp(name, "nano_q8mv_normq") == 0) {
+        return ggml_cuda_q8dense_normq_count();
+    }
+    if (strcmp(name, "nano_q8mv_any") == 0) {
+        return ggml_cuda_q8dense_any_count();
+    }
     if (strcmp(name, "dspine_fuse") == 0) {
         return ggml_cuda_dspine_fuse_count;
     }
@@ -28685,6 +28696,11 @@ static void * ggml_backend_cuda_reg_get_proc_address(ggml_backend_reg_t reg, con
     if (strcmp(name, "ggml_backend_cuda_q8p_repack_test") == 0) {
         return (void *) +[](ggml_tensor * w, int device, bool allow_3d) -> bool {
             return ggml_cuda_q8p_repack_test(w, device, allow_3d);
+        };
+    }
+    if (strcmp(name, "ggml_backend_cuda_q8dense_weight_ok_test") == 0) {
+        return (void *) +[](const ggml_tensor * w) -> bool {
+            return ggml_cuda_q8dense_weight_ok(w);
         };
     }
     if (strcmp(name, "ggml_backend_cuda_q8p_is_planar") == 0) {
