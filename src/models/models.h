@@ -1508,6 +1508,8 @@ struct llama_model_deepseek41 : public llama_model_deepseek4 {
 
     void engram_hash(int e, const llama_ubatch & ubatch, const std::vector<llama_token> & prev, std::vector<int32_t> & out) const;
 
+    int64_t b1_carry_side() const override;
+
     struct graph : public llama_model_deepseek4::graph {
         graph(const llm_graph_params & params);
         // helpers only (no graph built): base of graph_dsv41
@@ -1527,6 +1529,11 @@ struct llama_model_deepseek41 : public llama_model_deepseek4 {
                 ggml_tensor * inp_pos,
                 ggml_tensor * cand_pin,
                 int il);
+
+        // [B1] a layer-range graph: the side rows of the carry and the row ids stored in them
+        ggml_tensor * b1_side(int64_t col, int64_t width) const;
+        ggml_tensor * b1_load_ids(int64_t col, int64_t width, int64_t n_stream) const;
+        void          b1_store_ids(ggml_tensor * ids, int64_t col) const;
 
         std::vector<ggml_tensor *> topk_of; // top-k of each index source layer
         std::vector<ggml_tensor *> comp_row_of; // [n_layer] new compressed rows of each kv source (for mirrors)
