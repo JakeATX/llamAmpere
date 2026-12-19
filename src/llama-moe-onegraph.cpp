@@ -286,11 +286,6 @@ ggml_tensor * llama_moe_og::prefetch(ggml_context * ctx, ggml_tensor * pred_ids,
     if (!is_f32_scores && !is_i32_ids) {
         return nullptr;
     }
-    if (use_remap && !pf_remap_logged.exchange(true)) {
-        LLAMA_LOG_WARN("llama_moe_og: [PFPRIOR] prefetch ENGAGED on split hot/cold banks: router scores %lld wide -> bank map %lld wide "
-                "through the remap table (first: map row %d, layer %d, %lld rows, k=%d)\n", (long long) pred_ids->ne[0],
-                (long long) map->ne[0], tgt_row, tgt_layer, (long long) pred_ids->ne[1], pf_k_val);
-    }
     ggml_tensor * node = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, 1);
     int32_t op_p[8] = { tgt_row, tgt_layer, n_slots, pf_k_val, timeout_ms, 1, 0, 0 };
     const int64_t ring_i = (int64_t) (intptr_t) ring_dev;
@@ -342,16 +337,20 @@ void llama_moe_og::pf_log_counters(const char * where) const {
     if (!pf_ring) {
         return;
     }
-    const uint64_t sub    = pf_ring->stat_submitted;
-    const uint64_t copied = pf_ring->stat_copied_experts;
-    const uint64_t hits   = pf_ring->stat_hits;
-    const uint64_t dmiss  = pf_ring->stat_demand_misses;
-    const uint64_t late   = pf_ring->stat_aborted_late;
-    LLAMA_LOG_WARN("llama_moe_og: [PFPRIOR] %s: prefetch submitted=%llu copied_experts=%llu (%.1f MiB) pf_hits=%llu "
-            "demand_misses=%llu (hits %.1f%% of non-resident routes) wasted_copies=%llu aborted_late=%llu errors=%llu\n", where,
-            (unsigned long long) sub, (unsigned long long) copied, (double) pf_ring->stat_copied_bytes / 1048576.0,
+    const uint64_t sub    = ggml_moe_og_load_acq(&pf_ring->last);
+    const uint64_t polled = ggml_moe_og_load_acq(&pf_ring->stat_submitted);
+    const uint64_t copied = ggml_moe_og_load_acq(&pf_ring->stat_copied_experts);
+    const uint64_t used   = ggml_moe_og_load_acq(&pf_ring->stat_used_copies);
+    const uint64_t hits   = ggml_moe_og_load_acq(&pf_ring->stat_hits);
+    const uint64_t dmiss  = ggml_moe_og_load_acq(&pf_ring->stat_demand_misses);
+    const uint64_t late   = ggml_moe_og_load_acq(&pf_ring->stat_aborted_late);
+    const uint64_t bytes  = ggml_moe_og_load_acq(&pf_ring->stat_copied_bytes);
+    const uint64_t errors = ggml_moe_og_load_acq(&pf_ring->stat_errors);
+    LLAMA_LOG_WARN("llama_moe_og: [PFPRIOR] %s: prefetch submitted=%llu polled=%llu copied_experts=%llu (%.1f MiB) pf_hits=%llu "
+            "demand_misses=%llu (hits %.1f%% of non-resident routes) used_copies=%llu wasted_copies=%llu aborted_late=%llu errors=%llu\n", where,
+            (unsigned long long) sub, (unsigned long long) polled, (unsigned long long) copied, (double) bytes / 1048576.0,
             (unsigned long long) hits, (unsigned long long) dmiss, hits + dmiss ? 100.0 * (double) hits / (double) (hits + dmiss) : 0.0,
-            (unsigned long long) (copied > hits ? copied - hits : 0), (unsigned long long) late, (unsigned long long) pf_ring->stat_errors);
+            (unsigned long long) used, (unsigned long long) (copied > used ? copied - used : 0), (unsigned long long) late, (unsigned long long) errors);
 }
 
 void llama_moe_og::pf_pause() {
@@ -493,6 +492,11 @@ void llama_moe_og::check_result() {
     const uint64_t err = ggml_moe_og_load_acq(&ring->error);
     if (err != 0) {
         report_error(err);
+    }
+    // Graph reservation alone does not prove that a remapped submit executed.
+    if (pf_remap && !pf_remap_logged.load() && ggml_moe_og_load_acq(&pf_ring->stat_remapped) && !pf_remap_logged.exchange(true)) {
+        LLAMA_LOG_WARN("llama_moe_og: [PFPRIOR] prefetch ENGAGED on split hot/cold banks: router scores %lld wide -> bank map %lld wide (k=%d)\n",
+                (long long) pf_remap->ne[0], (long long) map->ne[0], pf_k_val);
     }
 }
 
@@ -722,7 +726,7 @@ void llama_moe_og::run() {
             if (++n_records % 65536 == 0) {
                 LLAMA_LOG_WARN("llama_moe_og: [ONEGRAPH] %llu lookups served, %llu waited for a miss, %llu reader lags\n",
                         (unsigned long long) n_records.load(), (unsigned long long) n_waits.load(), (unsigned long long) n_lag.load());
-                if (pf_remap != nullptr) {
+                if (pf_remap_logged.load()) {
                     pf_log_counters("periodic");
                 }
             }

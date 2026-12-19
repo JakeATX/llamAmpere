@@ -116,7 +116,7 @@ private:
     ggml_backend_buffer_t buf_remap = nullptr;   // PFPRIOR
     ggml_tensor * pf_remap = nullptr;            // PFPRIOR: I32 [n_route, n_rows]
     std::vector<uint8_t> pf_needs_remap;         // PFPRIOR: [n_rows]
-    mutable std::atomic<bool> pf_remap_logged{false};
+    std::atomic<bool> pf_remap_logged{false};
     ggml_moe_og_ring    * ring     = nullptr;
     ggml_moe_og_ring    * ring_dev = nullptr; // device address of the ring (may differ from ring on WDDM)
     ggml_moe_og_pf_ring * pf_ring  = nullptr;

@@ -83,6 +83,7 @@ struct ggml_moe_og_pf_ring {
     int32_t  n_layers;
     int32_t  pad0;
     // counters (host-visible mapped memory)
+    uint64_t stat_remapped;      // records submitted with a split-bank map
     uint64_t stat_submitted;
     uint64_t stat_copied_experts;
     uint64_t stat_copied_bytes;
@@ -90,7 +91,7 @@ struct ggml_moe_og_pf_ring {
     uint64_t stat_hits;
     uint64_t stat_demand_misses;
     uint64_t stat_errors;
-    uint64_t stat_pad;
+    uint64_t stat_used_copies; // distinct tail slots hit, including only one hit per slot for multi-token batches
     struct ggml_moe_og_pf_layer layers[GGML_MOE_OG_PF_MAX_LAYERS];
     struct ggml_moe_og_pf_rec   rec[GGML_MOE_OG_PF_RING];
 };

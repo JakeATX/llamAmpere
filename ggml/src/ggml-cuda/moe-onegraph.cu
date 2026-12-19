@@ -83,6 +83,8 @@ static __global__ void k_moe_og_publish(const int32_t * __restrict__ ids, int n_
     __shared__ uint64_t * s_pf_tags;
     __shared__ unsigned s_pf_hits;
     __shared__ unsigned s_pf_misses;
+    __shared__ unsigned s_pf_used;
+    __shared__ bool s_pf_enabled;
     const int t = threadIdx.x;
     if (t == 0) {
         s_pf_stamp = 0;
@@ -91,9 +93,12 @@ static __global__ void k_moe_og_publish(const int32_t * __restrict__ ids, int n_
         s_pf_tags = nullptr;
         s_pf_hits = 0;
         s_pf_misses = 0;
+        s_pf_used = 0;
+        s_pf_enabled = false;
         ggml_moe_og_pf_ring * pf = (ggml_moe_og_pf_ring *) (uintptr_t) ring->pf_ring_ptr;
         if (pf && og_ld_volatile_u64((const unsigned long long *) &pf->enabled) != 0 &&
                 layer >= 0 && layer < GGML_MOE_OG_PF_MAX_LAYERS) {
+            s_pf_enabled = true;
             const uint64_t tags_u  = og_ld_volatile_u64((const unsigned long long *) &pf->d_tags_ptr);
             const uint64_t stamp_u = og_ld_volatile_u64((const unsigned long long *) &pf->d_stamp_ptr);
             if (tags_u != 0 && stamp_u != 0) {
@@ -134,12 +139,13 @@ static __global__ void k_moe_og_publish(const int32_t * __restrict__ ids, int n_
                 slot0 = s_pf_base + j;
                 pf_hit = true;
                 atomicAdd(&s_pf_hits, 1u);
+                atomicOr(&s_pf_used, 1u << j);
                 break;
             }
         }
-        if (!pf_hit) {
-            atomicAdd(&s_pf_misses, 1u);
-        }
+    }
+    if (s_pf_enabled && active && !pf_hit && slot0 >= n_slots) {
+        atomicAdd(&s_pf_misses, 1u);
     }
     const int miss = __syncthreads_or(active && !pf_hit && slot0 >= n_slots);
 
@@ -148,6 +154,7 @@ static __global__ void k_moe_og_publish(const int32_t * __restrict__ ids, int n_
             ggml_moe_og_pf_ring * pf = (ggml_moe_og_pf_ring *) (uintptr_t) ring->pf_ring_ptr;
             if (pf) {
                 pf->stat_hits += s_pf_hits;
+                pf->stat_used_copies += __popc(s_pf_used);
                 pf->stat_demand_misses += s_pf_misses;
             }
         }
@@ -344,6 +351,9 @@ static __global__ void k_moe_og_pf_submit_f32(const float * __restrict__ scores,
     if (n_cold == 0) {
         return;
     }
+    if (remap_row) {
+        pf->stat_remapped++;
+    }
     const unsigned long long seq = ctrl[3] + 1ULL;
     ctrl[3] = seq;
     ggml_moe_og_pf_rec * rec = &pf->rec[seq % GGML_MOE_OG_PF_RING];
@@ -524,6 +534,11 @@ static ggml_moe_og_pf_ring * og_pf_lookup(const ggml_moe_og_ring * ring_dev) {
     return it != og_pf_hosts.end() ? it->second : nullptr;
 }
 
+// One writer per counter. The lookup worker can sample them while copies are in flight.
+static void og_pf_count(uint64_t * counter, uint64_t n = 1) {
+    ggml_moe_og_store_rel(counter, ggml_moe_og_load_acq(counter) + n);
+}
+
 static void og_pf_worker_main(int dev, ggml_moe_og_pf_ring * pf) {
     ggml_cuda_set_device(dev);
     cudaStream_t pf_stream = nullptr;
@@ -565,7 +580,7 @@ static void og_pf_worker_main(int dev, ggml_moe_og_pf_ring * pf) {
             continue;
         }
         next = s + 1;
-        pf->stat_submitted += 1ULL;
+        og_pf_count(&pf->stat_submitted);
         last_active = std::chrono::steady_clock::now();
         if (!d_tags || ggml_moe_og_load_acq(&pf->enabled) == 0 ||
                 rec.layer < 0 || rec.layer >= pf->n_layers || rec.layer >= GGML_MOE_OG_PF_MAX_LAYERS) {
@@ -589,7 +604,7 @@ static void og_pf_worker_main(int dev, ggml_moe_og_pf_ring * pf) {
             const uint64_t ent_stamp = entered >> 16;
             const int32_t  ent_layer = (int32_t) (entered & 0xffff);
             if (ent_stamp > rec.stamp || (ent_stamp == rec.stamp && ent_layer == rec.layer)) {
-                pf->stat_aborted_late += (uint64_t) (lim - j);
+                og_pf_count(&pf->stat_aborted_late, (uint64_t) (lim - j));
                 break;
             }
             const int e = rec.experts[j];
@@ -609,7 +624,7 @@ static void og_pf_worker_main(int dev, ggml_moe_og_pf_ring * pf) {
                 }
                 if (cudaMemcpyAsync(dst_ptr, src_ptr, nbytes, cudaMemcpyHostToDevice, pf_stream) != cudaSuccess) {
                     (void) cudaGetLastError();
-                    pf->stat_errors += 1ULL;
+                    og_pf_count(&pf->stat_errors);
                     ok = false;
                     break;
                 }
@@ -619,10 +634,10 @@ static void og_pf_worker_main(int dev, ggml_moe_og_pf_ring * pf) {
                 k_moe_og_pf_tag<<<1, 1, 0, pf_stream>>>(d_tags + ly.tail * GGML_MOE_OG_PF_MAX_K + j,
                         og_pf_pack_tag((uint32_t) rec.stamp, rec.layer, e));
                 if (cudaGetLastError() != cudaSuccess) {
-                    pf->stat_errors += 1ULL;
+                    og_pf_count(&pf->stat_errors);
                 } else {
-                    pf->stat_copied_experts += 1ULL;
-                    pf->stat_copied_bytes += cbytes;
+                    og_pf_count(&pf->stat_copied_experts);
+                    og_pf_count(&pf->stat_copied_bytes, cbytes);
                 }
             }
         }

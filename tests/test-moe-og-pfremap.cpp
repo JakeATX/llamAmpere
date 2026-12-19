@@ -54,7 +54,7 @@ int main() {
 
     ggml_init_params pp = { 16*ggml_tensor_overhead(), nullptr, true };
     ggml_context * ctx_w = ggml_init(pp);
-    ggml_tensor * ids    = ggml_new_tensor_1d(ctx_w, GGML_TYPE_I32, 1);
+    ggml_tensor * ids    = ggml_new_tensor_1d(ctx_w, GGML_TYPE_I32, 2);
     ggml_tensor * map    = ggml_new_tensor_2d(ctx_w, GGML_TYPE_I32, N_EXPERT, N_ROWS);
     ggml_tensor * remap  = ggml_new_tensor_2d(ctx_w, GGML_TYPE_I32, N_ROUTE, N_ROWS);
     ggml_tensor * ctrl   = ggml_new_tensor_1d(ctx_w, GGML_TYPE_I32, GGML_MOE_OG_CTRL_BYTES/4);
@@ -192,7 +192,8 @@ int main() {
     ggml_backend_tensor_get(stamp, &claim, sizeof(claim), sizeof(claim));
     CHECK((claim & 0xffff) == 3 && (claim >> 16) == (uint64_t) n_checked);
     const int32_t local = 7;
-    ggml_backend_tensor_set(ids, &local, 0, sizeof(local));
+    const int32_t repeated[] = { local, local };
+    ggml_backend_tensor_set(ids, repeated, 0, sizeof(repeated));
     pf->budget = pf->k_pf = 1;
     for (int step = 0; step < 3; ++step) {
         const int row = step == 0 ? 1 : 3;
@@ -220,6 +221,8 @@ int main() {
         ggml_gallocr_free(ga);
         ggml_free(gctx);
     }
+
+    CHECK(pf->stat_hits == 2 && pf->stat_used_copies == 1 && pf->stat_demand_misses == 4);
 
     // a split row's scores without the table, or a table of the wrong width, are refused
     {
