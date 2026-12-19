@@ -130,6 +130,24 @@ int main(int argc, char ** argv) {
         else { std::fprintf(stderr, "usage: test-n-invariance [--strict]  (env NINV_OPS NINV_TYPES NINV_M NINV_K NINV_KV)\n"); return 2; }
     }
     const int K = env_int("NINV_K", 5120, 256, 65536), M = env_int("NINV_M", 2048, 1, 262144), KV = env_int("NINV_KV", 4096, 64, 1 << 20);
+    {
+        const char * ops_ok[] = { "mul_mat", "fa" };
+        const char * lists[] = { "NINV_OPS", "NINV_TYPES" };
+        for (const char * var : lists) {
+            const char * v = std::getenv(var);
+            if (!v || !*v) continue;
+            std::string cur;
+            std::string all = lower_nospace(v) + ",";
+            for (char c : all) {
+                if (c != ',') { cur += c; continue; }
+                bool ok = false;
+                if (std::strcmp(var, "NINV_OPS") == 0) { for (auto * o : ops_ok) ok |= cur == o; }
+                else { for (int t = 0; t < GGML_TYPE_COUNT && !ok; ++t) ok = ggml_type_name((ggml_type) t) && lower_nospace(ggml_type_name((ggml_type) t)) == cur; }
+                if (!ok) { std::fprintf(stderr, "test-n-invariance: unknown item '%s' in %s\n", cur.c_str(), var); return 2; }
+                cur.clear();
+            }
+        }
+    }
     if (K % 256 != 0) { std::fprintf(stderr, "NINV_K must be a multiple of 256 (k-quant block)\n"); return 2; }
     ggml_backend_load_all();
     std::vector<ggml_backend_t> bes;
@@ -138,6 +156,7 @@ int main(int argc, char ** argv) {
         ggml_backend_dev_t dev = ggml_backend_dev_get(d);
         if (ggml_backend_dev_type(dev) == GGML_BACKEND_DEVICE_TYPE_ACCEL) continue;
         if (auto * b = ggml_backend_dev_init(dev, nullptr)) { bes.push_back(b); names.push_back(ggml_backend_dev_name(dev)); }
+        else { std::printf("INITFAIL device %s did not initialise\n", ggml_backend_dev_name(dev)); g_errors++; }
     }
 
     std::mt19937 rng(20261218);
@@ -163,11 +182,11 @@ int main(int argc, char ** argv) {
                     one[j] = run_mul_mat(bes[b], t, K, M, 1, w, a1);
                     ok = one[j].ok;
                 }
-                if (!ok) { std::printf("skip   [%s] mul_mat %s (unsupported)\n", names[b].c_str(), tn.c_str()); continue; }
+                if (!ok) { std::printf("skip   [%s] mul_mat %s (unsupported)\n", names[b].c_str(), tn.c_str()); g_errors++; continue; }
                 for (int N = 2; N <= 8; ++N) {
                     std::vector<float> aN(act.begin(), act.begin() + (size_t) N * K);
                     run_result rN = run_mul_mat(bes[b], t, K, M, N, w, aN);
-                    if (!rN.ok) continue;
+                    if (!rN.ok) { std::printf("NORUN   [%s] N=%d could not run after N=1 did\n", names[b].c_str(), N); g_errors++; continue; }
                     n_probed++;
                     int cols_bad = 0; long el_bad = 0;
                     for (int j = 0; j < N; ++j) {
@@ -204,10 +223,10 @@ int main(int argc, char ** argv) {
                 one[j] = run_fa(bes[b], D, H, Hkv, KV, 1, qj, kk, vv);
                 ok = one[j].ok;
             }
-            if (!ok) { std::printf("skip   [%s] flash_attn_ext (unsupported)\n", names[b].c_str()); continue; }
+            if (!ok) { std::printf("skip   [%s] flash_attn_ext (unsupported)\n", names[b].c_str()); g_errors++; continue; }
             for (int N = 2; N <= 8; ++N) {
                 run_result rN = run_fa(bes[b], D, H, Hkv, KV, N, pack(N), kk, vv);
-                if (!rN.ok) continue;
+                if (!rN.ok) { std::printf("NORUN   [%s] N=%d could not run after N=1 did\n", names[b].c_str(), N); g_errors++; continue; }
                 n_probed++;
                 int cols_bad = 0; long el_bad = 0;
                 for (int j = 0; j < N; ++j) {
