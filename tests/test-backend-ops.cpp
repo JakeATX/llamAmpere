@@ -19599,6 +19599,14 @@ static void add_frows_cases(std::vector<std::unique_ptr<test_case>> & cases, boo
             }
             if (!perf) {
                 cases.emplace_back(new test_mul_mat_skinny(type, 24, 12, 2304, 2560)); // strided weight rows (k_v > k)
+                for (int64_t n : {9, 12, 16}) {
+                    for (int64_t k : {2303, 2305, 2308}) { // k % 8 != 0: the route must decline
+                        cases.emplace_back(new test_mul_mat_skinny(type, 24, n, k));
+                    }
+                }
+                for (int64_t n = 9; n <= 16; ++n) {
+                    cases.emplace_back(new test_mul_mat_skinny(type, 48, n, 2304));
+                }
             }
         }
     }

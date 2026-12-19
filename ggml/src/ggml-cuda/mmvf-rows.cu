@@ -403,7 +403,8 @@ bool ggml_cuda_skinny_wants(const ggml_tensor * src0, const ggml_tensor * src1, 
     }
     if (src0->nb[0] != ggml_type_size(type) || src0->nb[1] % 16 != 0 || !frows_aligned(src0->data, 16) ||
             src1->nb[0] != sizeof(float) || src1->nb[1] % 16 != 0 || !frows_aligned(src1->data, 16) ||
-            !frows_aligned(dst->data, 4) || dst->nb[0] != sizeof(float) || dst->nb[1] % sizeof(float) != 0) {
+            !frows_aligned(dst->data, 4) || dst->nb[0] != sizeof(float) || dst->nb[1] % sizeof(float) != 0 ||
+            dst->nb[1] < (size_t) dst->ne[0] * sizeof(float)) { // columns must not overlap
         return false;
     }
     // rows that mul_mat_f takes (tensor cores) are not ours
@@ -413,12 +414,12 @@ bool ggml_cuda_skinny_wants(const ggml_tensor * src0, const ggml_tensor * src1, 
 void ggml_cuda_skinny_mul_mat(ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1, ggml_tensor * dst) {
     const int64_t nrows = src0->ne[1];
     const int     n     = (int) src1->ne[1];
-    // one row per block unless GGML_CUDA_MMVF_SKINNY_R = 2|4|8 (own knob: GGML_CUDA_FROWS_R tunes the 2..8-column route):
+    // one row per block unless GGML_CUDA_MMVF_SKINNY_R = 2|4 (own knob: GGML_CUDA_FROWS_R tunes the 2..8-column route):
     // 24 rows are 24 blocks, not 6
     static const int rows = [] {
         const char * e = getenv("GGML_CUDA_MMVF_SKINNY_R");
         const int v = e ? atoi(e) : 1;
-        return (v == 2 || v == 4 || v == 8) ? v : 1;
+        return (v == 2 || v == 4) ? v : 1; // R = 8 at 8 columns spills (ptxas: 44 B), not offered
     }();
     const int     nt    = 128;
     const int64_t stride_row     = src0->nb[1] / ggml_type_size(src0->type);
