@@ -945,13 +945,54 @@ void ggml_cuda_nano_hc_tail_commit_capture(const ggml_backend_cuda_context & ctx
     graph->nano_hc_tail_seen     = graph->nano_hc_tail_captured;
 }
 
-bool ggml_cuda_nano_hc_tail_count_graph_kernels(cudaGraph_t cuda_graph,
-                                                int64_t &   out_write_add,
-                                                int64_t &   out_dual_rms_norm) {
-    out_write_add     = 0;
-    out_dual_rms_norm = 0;
+namespace {
+
 #if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
-    if (cuda_graph == nullptr) {
+static bool nano_hc_consume_enum_fail(bool top_level) {
+    const int mode = g_nano_tail_inject_fail.load(std::memory_order_relaxed);
+    if (mode == 0) {
+        return false;
+    }
+    if (top_level && mode == 3) {
+        // Cross-chunk failure injection: allow chunk 0 to succeed, then arm mode=1 for chunk 1.
+        int exp3 = 3;
+        (void) g_nano_tail_inject_fail.compare_exchange_strong(exp3, 1, std::memory_order_acq_rel);
+        return false;
+    }
+    if (mode == 1) {
+        int exp1 = 1;
+        return g_nano_tail_inject_fail.compare_exchange_strong(exp1, 0, std::memory_order_acq_rel);
+    }
+    return false;
+}
+
+static bool nano_hc_consume_kernel_query_fail() {
+    if (g_nano_tail_inject_fail.load(std::memory_order_relaxed) != 2) {
+        return false;
+    }
+    int exp2 = 2;
+    return g_nano_tail_inject_fail.compare_exchange_strong(exp2, 0, std::memory_order_acq_rel);
+}
+
+static bool nano_hc_count_graph_kernels_rec(
+        cudaGraph_t cuda_graph,
+        int         depth,
+        const void * sym_wa,
+        const void * sym_dn,
+#if defined(GGML_USE_VMM)
+        CUfunction  cufn_wa,
+        CUfunction  cufn_dn,
+#if CUDART_VERSION >= 12000 && CUDA_VERSION >= 12000
+        CUkernel    cukern_wa,
+        CUkernel    cukern_dn,
+#endif
+#endif
+        int64_t &   io_write_add,
+        int64_t &   io_dual_rms_norm) {
+    if (cuda_graph == nullptr || depth > 8) {
+        return false;
+    }
+    if (nano_hc_consume_enum_fail(depth == 0)) {
         return false;
     }
     size_t n_nodes = 0;
@@ -962,33 +1003,150 @@ bool ggml_cuda_nano_hc_tail_count_graph_kernels(cudaGraph_t cuda_graph,
     if (n_nodes == 0) {
         return true;
     }
+    size_t got_nodes = n_nodes;
     std::vector<cudaGraphNode_t> nodes(n_nodes);
-    if (cudaGraphGetNodes(cuda_graph, nodes.data(), &n_nodes) != cudaSuccess) {
+    if (cudaGraphGetNodes(cuda_graph, nodes.data(), &got_nodes) != cudaSuccess || got_nodes != n_nodes) {
         (void) cudaGetLastError();
         return false;
     }
-    const void * fn_write_add = reinterpret_cast<const void *>(nano_hc_write_add_f32);
-    const void * fn_dual_norm = reinterpret_cast<const void *>(nano_dual_rms_norm_mul_f32);
     for (size_t k = 0; k < n_nodes; ++k) {
         cudaGraphNodeType type = cudaGraphNodeTypeEmpty;
         if (cudaGraphNodeGetType(nodes[k], &type) != cudaSuccess) {
             (void) cudaGetLastError();
             return false;
         }
+        if (type == cudaGraphNodeTypeGraph) {
+            cudaGraph_t child = nullptr;
+            if (cudaGraphChildGraphNodeGetGraph(nodes[k], &child) != cudaSuccess || child == nullptr) {
+                (void) cudaGetLastError();
+                return false;
+            }
+            if (!nano_hc_count_graph_kernels_rec(
+                    child, depth + 1, sym_wa, sym_dn,
+#if defined(GGML_USE_VMM)
+                    cufn_wa, cufn_dn,
+#if CUDART_VERSION >= 12000 && CUDA_VERSION >= 12000
+                    cukern_wa, cukern_dn,
+#endif
+#endif
+                    io_write_add, io_dual_rms_norm)) {
+                return false;
+            }
+            continue;
+        }
+#if CUDART_VERSION >= 12040
+        if (type == cudaGraphNodeTypeConditional) {
+            return false;
+        }
+#endif
         if (type != cudaGraphNodeTypeKernel) {
             continue;
         }
+        if (nano_hc_consume_kernel_query_fail()) {
+            return false;
+        }
+#if defined(GGML_USE_VMM)
+        // Use CUDA Driver API so BOTH Runtime-API kernels and Driver-API library kernels (e.g. cuBLAS)
+        // can be inspected cleanly without ever silently skipping a node.
+        GGML_UNUSED(sym_wa);
+        GGML_UNUSED(sym_dn);
+        CUDA_KERNEL_NODE_PARAMS drv_params = {};
+        if (cuGraphKernelNodeGetParams(reinterpret_cast<CUgraphNode>(nodes[k]), &drv_params) != CUDA_SUCCESS) {
+            return false;
+        }
+        if (drv_params.func != nullptr) {
+            if (drv_params.func == cufn_wa) {
+                io_write_add++;
+            } else if (drv_params.func == cufn_dn) {
+                io_dual_rms_norm++;
+            }
+        } else {
+#if CUDART_VERSION >= 12000 && CUDA_VERSION >= 12000
+            if (drv_params.kern == nullptr) {
+                return false;
+            }
+            if (cukern_wa != nullptr && drv_params.kern == cukern_wa) {
+                io_write_add++;
+            } else if (cukern_dn != nullptr && drv_params.kern == cukern_dn) {
+                io_dual_rms_norm++;
+            }
+#else
+            return false;
+#endif
+        }
+#else
+        // Builds without libcuda (GGML_CUDA_NO_VMM): strict runtime query, zero silent skips.
         cudaKernelNodeParams params = {};
-        if (cudaGraphKernelNodeGetParams(nodes[k], &params) != cudaSuccess) {
+        if (cudaGraphKernelNodeGetParams(nodes[k], &params) != cudaSuccess || params.func == nullptr) {
             (void) cudaGetLastError();
-            continue;
+            return false;
         }
-        if (params.func == fn_write_add) {
-            out_write_add++;
-        } else if (params.func == fn_dual_norm) {
-            out_dual_rms_norm++;
+        if (params.func == sym_wa) {
+            io_write_add++;
+        } else if (params.func == sym_dn) {
+            io_dual_rms_norm++;
         }
+#endif
     }
+    return true;
+}
+#endif // !GGML_USE_HIP && !GGML_USE_MUSA
+
+} // namespace
+
+bool ggml_cuda_nano_hc_tail_count_graph_kernels(cudaGraph_t cuda_graph,
+                                                int64_t &   out_write_add,
+                                                int64_t &   out_dual_rms_norm) {
+    out_write_add     = 0;
+    out_dual_rms_norm = 0;
+#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+    if (cuda_graph == nullptr) {
+        return false;
+    }
+    const void * sym_wa = reinterpret_cast<const void *>(nano_hc_write_add_f32);
+    const void * sym_dn = reinterpret_cast<const void *>(nano_dual_rms_norm_mul_f32);
+#if defined(GGML_USE_VMM)
+    cudaFunction_t fn_wa = nullptr;
+    cudaFunction_t fn_dn = nullptr;
+    if (cudaGetFuncBySymbol(&fn_wa, sym_wa) != cudaSuccess || fn_wa == nullptr ||
+            cudaGetFuncBySymbol(&fn_dn, sym_dn) != cudaSuccess || fn_dn == nullptr) {
+        (void) cudaGetLastError();
+        return false;
+    }
+    CUfunction cufn_wa = reinterpret_cast<CUfunction>(fn_wa);
+    CUfunction cufn_dn = reinterpret_cast<CUfunction>(fn_dn);
+#if CUDART_VERSION >= 12000 && CUDA_VERSION >= 12000
+    cudaKernel_t k_wa = nullptr;
+    cudaKernel_t k_dn = nullptr;
+    if (cudaGetKernel(&k_wa, sym_wa) != cudaSuccess) {
+        (void) cudaGetLastError();
+        k_wa = nullptr;
+    }
+    if (cudaGetKernel(&k_dn, sym_dn) != cudaSuccess) {
+        (void) cudaGetLastError();
+        k_dn = nullptr;
+    }
+    CUkernel cukern_wa = reinterpret_cast<CUkernel>(k_wa);
+    CUkernel cukern_dn = reinterpret_cast<CUkernel>(k_dn);
+#endif
+#endif
+    int64_t wa = 0;
+    int64_t dn = 0;
+    if (!nano_hc_count_graph_kernels_rec(
+            cuda_graph, 0, sym_wa, sym_dn,
+#if defined(GGML_USE_VMM)
+            cufn_wa, cufn_dn,
+#if CUDART_VERSION >= 12000 && CUDA_VERSION >= 12000
+            cukern_wa, cukern_dn,
+#endif
+#endif
+            wa, dn)) {
+        out_write_add     = 0;
+        out_dual_rms_norm = 0;
+        return false;
+    }
+    out_write_add     = wa;
+    out_dual_rms_norm = dn;
     return true;
 #else
     GGML_UNUSED(cuda_graph);

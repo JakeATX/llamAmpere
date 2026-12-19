@@ -32823,7 +32823,7 @@ struct test_nano_hc_tail : public test_case {
     ggml_tensor * t_unfused = nullptr;
 
     int      eval_rounds    = 0;
-    int64_t  cnt_before[9]  = { -1, -1, -1, -1, -1, -1, -1, -1, -1 }; // wa, dn, tot, cap, rep, wa_cap, dn_cap, wa_rep, dn_rep
+    int64_t  cnt_before[11] = { -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1 }; // wa, dn, tot, cap, rep, wa_cap, dn_cap, wa_rep, dn_rep, cap_inv, rep_inv
     int64_t  tot_captures   = 0;
     int64_t  tot_replays    = 0;
     int64_t  tot_wa_cap     = 0;
@@ -32876,6 +32876,28 @@ struct test_nano_hc_tail : public test_case {
     static bool graph_opt_on() {
         const char * e = getenv("GGML_CUDA_GRAPH_OPT");
         return e != nullptr && atoi(e) == 1;
+    }
+
+    static int warmup_calls_env() {
+        const char * s = getenv("GGML_CUDA_GRAPH_WARMUP");
+        const int k = s ? atoi(s) : 2;
+        return k >= 2 ? k : 2;
+    }
+
+    static int graph_chunk_nodes_env() {
+        const char * e = getenv("GGML_CUDA_GRAPH_CHUNK");
+        return e != nullptr ? std::max(0, atoi(e)) : 0;
+    }
+
+    static int graph_chunk_first_env() {
+        const char * e = getenv("GGML_CUDA_GRAPH_CHUNK_FIRST");
+        const int cn = graph_chunk_nodes_env();
+        return std::max(16, e != nullptr ? atoi(e) : cn / 4);
+    }
+
+    static bool whole_graph_env_on() {
+        const char * e = getenv("GGML_CUDA_WHOLE_GRAPH");
+        return e != nullptr && atoi(e) != 0;
     }
 
     static bool fast_recapture_on() {
@@ -33001,15 +33023,17 @@ struct test_nano_hc_tail : public test_case {
     }
 
     struct nano_counters {
-        int64_t wa     = -1;
-        int64_t dn     = -1;
-        int64_t tot    = -1;
-        int64_t cap    = -1;
-        int64_t rep    = -1;
-        int64_t wa_cap = -1;
-        int64_t dn_cap = -1;
-        int64_t wa_rep = -1;
-        int64_t dn_rep = -1;
+        int64_t wa      = -1;
+        int64_t dn      = -1;
+        int64_t tot     = -1;
+        int64_t cap     = -1;
+        int64_t rep     = -1;
+        int64_t wa_cap  = -1;
+        int64_t dn_cap  = -1;
+        int64_t wa_rep  = -1;
+        int64_t dn_rep  = -1;
+        int64_t cap_inv = -1;
+        int64_t rep_inv = -1;
     };
 
     static nano_counters read_counters(ggml_backend_t backend, fusion_count_fn fc) {
@@ -33017,57 +33041,78 @@ struct test_nano_hc_tail : public test_case {
         if (fc == nullptr) {
             return c;
         }
-        c.wa     = fc(backend, "nano_hc_write_add");
-        c.dn     = fc(backend, "nano_dual_rms_norm");
-        c.tot    = fc(backend, "nano_hc_tail");
-        c.cap    = fc(backend, "cuda_graph_captures");
-        c.rep    = fc(backend, "cuda_graph_replays");
-        c.wa_cap = fc(backend, "nano_hc_write_add_capture");
-        c.dn_cap = fc(backend, "nano_dual_rms_norm_capture");
-        c.wa_rep = fc(backend, "nano_hc_write_add_replay");
-        c.dn_rep = fc(backend, "nano_dual_rms_norm_replay");
+        c.wa      = fc(backend, "nano_hc_write_add");
+        c.dn      = fc(backend, "nano_dual_rms_norm");
+        c.tot     = fc(backend, "nano_hc_tail");
+        c.cap     = fc(backend, "cuda_graph_captures");
+        c.rep     = fc(backend, "cuda_graph_replays");
+        c.wa_cap  = fc(backend, "nano_hc_write_add_capture");
+        c.dn_cap  = fc(backend, "nano_dual_rms_norm_capture");
+        c.wa_rep  = fc(backend, "nano_hc_write_add_replay");
+        c.dn_rep  = fc(backend, "nano_dual_rms_norm_replay");
+        c.cap_inv = fc(backend, "nano_hc_tail_capture_invalid");
+        c.rep_inv = fc(backend, "nano_hc_tail_replay_invalid");
         return c;
     }
 
     static bool check_round_counters(const nano_counters & before, const nano_counters & after,
-                                     int64_t ew, int64_t en, const char * tag, int round_id) {
+                                     int64_t ew, int64_t en, const char * tag, int round_id,
+                                     bool quiet = false) {
         if (before.wa < 0 || before.dn < 0 || before.tot < 0 || before.cap < 0 || before.rep < 0 ||
-                before.wa_cap < 0 || before.dn_cap < 0 || before.wa_rep < 0 || before.dn_rep < 0) {
-            printf("[NANO_HC_TAIL] %s unknown fusion counter ", tag);
+                before.wa_cap < 0 || before.dn_cap < 0 || before.wa_rep < 0 || before.dn_rep < 0 ||
+                before.cap_inv < 0 || before.rep_inv < 0) {
+            if (!quiet) {
+                printf("[NANO_HC_TAIL] %s unknown fusion counter ", tag);
+            }
             return false;
         }
-        const int64_t dw     = after.wa     - before.wa;
-        const int64_t dn     = after.dn     - before.dn;
-        const int64_t dt     = after.tot    - before.tot;
-        const int64_t d_cap  = after.cap    - before.cap;
-        const int64_t d_rep  = after.rep    - before.rep;
-        const int64_t dw_cap = after.wa_cap - before.wa_cap;
-        const int64_t dn_cap = after.dn_cap - before.dn_cap;
-        const int64_t dw_rep = after.wa_rep - before.wa_rep;
-        const int64_t dn_rep = after.dn_rep - before.dn_rep;
+        const int64_t dw        = after.wa      - before.wa;
+        const int64_t dn        = after.dn      - before.dn;
+        const int64_t dt        = after.tot     - before.tot;
+        const int64_t d_cap     = after.cap     - before.cap;
+        const int64_t d_rep     = after.rep     - before.rep;
+        const int64_t dw_cap    = after.wa_cap  - before.wa_cap;
+        const int64_t dn_cap    = after.dn_cap  - before.dn_cap;
+        const int64_t dw_rep    = after.wa_rep  - before.wa_rep;
+        const int64_t dn_rep    = after.dn_rep  - before.dn_rep;
+        const int64_t d_cap_inv = after.cap_inv - before.cap_inv;
+        const int64_t d_rep_inv = after.rep_inv - before.rep_inv;
+        if (d_cap_inv != 0 || d_rep_inv != 0) {
+            if (!quiet) {
+                printf("[NANO_HC_TAIL] %s round %d unverified graph kernel inspection: cap_inv=%lld rep_inv=%lld host=(%lld,%lld) ",
+                       tag, round_id, (long long) d_cap_inv, (long long) d_rep_inv, (long long) dw, (long long) dn);
+            }
+            return false;
+        }
         if (d_rep > 0) {
             // Replay round: zero host dispatches, exact captured kernel replay counts
             if (dw != 0 || dn != 0 || dt != 0 || dw_cap != 0 || dn_cap != 0 ||
                     dw_rep != d_rep * ew || dn_rep != d_rep * en) {
-                printf("[NANO_HC_TAIL] %s replay round %d mismatch: host=(%lld,%lld) cap=(%lld,%lld) rep=(%lld,%lld) exp=(%lld,%lld) ",
-                       tag, round_id, (long long) dw, (long long) dn, (long long) dw_cap, (long long) dn_cap,
-                       (long long) dw_rep, (long long) dn_rep, (long long) (d_rep * ew), (long long) (d_rep * en));
+                if (!quiet) {
+                    printf("[NANO_HC_TAIL] %s replay round %d mismatch: host=(%lld,%lld) cap=(%lld,%lld) rep=(%lld,%lld) exp=(%lld,%lld) ",
+                           tag, round_id, (long long) dw, (long long) dn, (long long) dw_cap, (long long) dn_cap,
+                           (long long) dw_rep, (long long) dn_rep, (long long) (d_rep * ew), (long long) (d_rep * en));
+                }
                 return false;
             }
         } else if (d_cap > 0) {
             // Capture round: exact host dispatches AND verified captured cudaGraph_t kernel counts
             if (dw != ew || dn != en || dt != ew + en || dw_cap != ew || dn_cap != en || dw_rep != 0 || dn_rep != 0) {
-                printf("[NANO_HC_TAIL] %s capture round %d mismatch: host=(%lld,%lld) cap=(%lld,%lld) rep=(%lld,%lld) exp=(%lld,%lld) ",
-                       tag, round_id, (long long) dw, (long long) dn, (long long) dw_cap, (long long) dn_cap,
-                       (long long) dw_rep, (long long) dn_rep, (long long) ew, (long long) en);
+                if (!quiet) {
+                    printf("[NANO_HC_TAIL] %s capture round %d mismatch: host=(%lld,%lld) cap=(%lld,%lld) rep=(%lld,%lld) exp=(%lld,%lld) ",
+                           tag, round_id, (long long) dw, (long long) dn, (long long) dw_cap, (long long) dn_cap,
+                           (long long) dw_rep, (long long) dn_rep, (long long) ew, (long long) en);
+                }
                 return false;
             }
         } else {
             // Eager round: exact host dispatches, zero capture/replay counts
             if (dw != ew || dn != en || dt != ew + en || dw_cap != 0 || dn_cap != 0 || dw_rep != 0 || dn_rep != 0) {
-                printf("[NANO_HC_TAIL] %s eager round %d mismatch: host=(%lld,%lld) cap=(%lld,%lld) rep=(%lld,%lld) exp=(%lld,%lld) ",
-                       tag, round_id, (long long) dw, (long long) dn, (long long) dw_cap, (long long) dn_cap,
-                       (long long) dw_rep, (long long) dn_rep, (long long) ew, (long long) en);
+                if (!quiet) {
+                    printf("[NANO_HC_TAIL] %s eager round %d mismatch: host=(%lld,%lld) cap=(%lld,%lld) rep=(%lld,%lld) exp=(%lld,%lld) ",
+                           tag, round_id, (long long) dw, (long long) dn, (long long) dw_cap, (long long) dn_cap,
+                           (long long) dw_rep, (long long) dn_rep, (long long) ew, (long long) en);
+                }
                 return false;
             }
         }
@@ -33298,7 +33343,7 @@ struct test_nano_hc_tail : public test_case {
         tot_captures = tot_replays = 0;
         tot_wa_cap   = tot_dn_cap  = 0;
         tot_wa_rep   = tot_dn_rep  = 0;
-        for (int k = 0; k < 9; ++k) { cnt_before[k] = -1; }
+        for (int k = 0; k < 11; ++k) { cnt_before[k] = -1; }
         t_fused      = nullptr;
         t_unfused    = nullptr;
         const float eps = 1e-5f;
@@ -33554,15 +33599,17 @@ struct test_nano_hc_tail : public test_case {
         }
         fusion_count_fn fc = fusion_counter(backend);
         const nano_counters c = read_counters(backend, fc);
-        cnt_before[0] = c.wa;
-        cnt_before[1] = c.dn;
-        cnt_before[2] = c.tot;
-        cnt_before[3] = c.cap;
-        cnt_before[4] = c.rep;
-        cnt_before[5] = c.wa_cap;
-        cnt_before[6] = c.dn_cap;
-        cnt_before[7] = c.wa_rep;
-        cnt_before[8] = c.dn_rep;
+        cnt_before[0]  = c.wa;
+        cnt_before[1]  = c.dn;
+        cnt_before[2]  = c.tot;
+        cnt_before[3]  = c.cap;
+        cnt_before[4]  = c.rep;
+        cnt_before[5]  = c.wa_cap;
+        cnt_before[6]  = c.dn_cap;
+        cnt_before[7]  = c.wa_rep;
+        cnt_before[8]  = c.dn_rep;
+        cnt_before[9]  = c.cap_inv;
+        cnt_before[10] = c.rep_inv;
     }
 
     bool verify_prod_sched(ggml_backend_t backend, fusion_count_fn fc) {
@@ -35093,16 +35140,418 @@ struct test_nano_hc_tail : public test_case {
         return ok;
     }
 
+    bool verify_capture_inspection_faults(ggml_backend_t backend, fusion_count_fn fc) {
+        // Inject graph-enumeration failure (mode=1) and kernel-parameter query failure (mode=2)
+        // on BOTH marked (positive) and unmarked (negative) captures:
+        //   - host dispatch counters stay independent
+        //   - capture_invalid / replay_invalid record unknown counts (no host-counter fallback, no false zero)
+        //   - qualification oracle MUST reject both capture and subsequent replay
+        const float eps = 1e-5f;
+        ggml_init_params p = { ggml_tensor_overhead() * 96 + ggml_graph_overhead_custom(128, false), NULL, true };
+        ggml_context * ctx = ggml_init(p);
+        if (ctx == nullptr) {
+            return false;
+        }
+        ggml_cgraph * gf = ggml_new_graph_custom(ctx, 128, false);
+        ggml_tensor * S   = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 3, E);
+        ggml_tensor * U   = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, E, 1);
+        ggml_tensor * mix = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 3, 3);
+        ggml_tensor * ws  = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, 3);
+        ggml_tensor * rd0 = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, 3);
+        ggml_tensor * rd1 = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, 3);
+        ggml_tensor * g0  = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, E);
+        ggml_tensor * g1  = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, E);
+
+        ggml_tensor * sp = ggml_add(ctx, ggml_mul_mat(ctx, mix, S),
+                ggml_mul_mat(ctx, ggml_reshape_2d(ctx, ws, 1, 3), ggml_reshape_2d(ctx, U, 1, E)));
+        ggml_tensor * ra = ggml_reshape_2d(ctx, ggml_mul_mat(ctx, rd0, sp), E, 1);
+        ggml_tensor * rs = ggml_reshape_2d(ctx, ggml_mul_mat(ctx, rd1, sp), E, 1);
+        ggml_build_forward_expand(gf, ra);
+        ggml_build_forward_expand(gf, rs);
+        ggml_tensor * m0 = ggml_mul(ctx, ggml_rms_norm(ctx, ra, eps), g0);
+        ggml_tensor * m1 = ggml_mul(ctx, ggml_rms_norm(ctx, rs, eps), g1);
+        ggml_build_forward_expand(gf, m0);
+        ggml_build_forward_expand(gf, m1);
+        ggml_tensor * out = ggml_concat(ctx, ggml_reshape_1d(ctx, sp, 3 * E),
+                ggml_concat(ctx, ggml_reshape_1d(ctx, m0, E), ggml_reshape_1d(ctx, m1, E), 0), 0);
+        ggml_set_output(out);
+        ggml_build_forward_expand(gf, out);
+
+        ggml_backend_buffer_t buf = ggml_backend_alloc_ctx_tensors(ctx, backend);
+        if (buf == nullptr) {
+            ggml_free(ctx);
+            return false;
+        }
+        init_tensor_uniform(S, -1.0f, 1.0f);
+        init_tensor_uniform(U, -1.0f, 1.0f);
+        float m[9] = { 0.95f, 0.0f, 0.0f, 0.0f, 0.96f, 0.0f, 0.0f, 0.0f, 0.97f };
+        ggml_backend_tensor_set(mix, m, 0, sizeof(m));
+        init_tensor_uniform(ws, -1.0f, 1.0f);
+        init_tensor_uniform(rd0, 0.1f, 0.9f);
+        init_tensor_uniform(rd1, 0.1f, 0.9f);
+        init_tensor_uniform(g0, 0.5f, 1.5f);
+        init_tensor_uniform(g1, 0.5f, 1.5f);
+
+        bool ok = true;
+        if (env_on() && graphs_active(backend)) {
+            if (get_inject_fail(backend) == nullptr) {
+                printf("[NANO_HC_TAIL] inspect_fault missing ggml_backend_cuda_nano_hc_tail_test_inject_fail ");
+                ok = false;
+            }
+            const int warmup = warmup_calls_env();
+            for (int marked = 1; ok && marked >= 0; --marked) {
+                for (ggml_tensor * wt : { ws, g0, g1 }) {
+                    if (marked) { wt->flags |=  GGML_TENSOR_FLAG_NANO_HC_TAIL; }
+                    else        { wt->flags &= ~GGML_TENSOR_FLAG_NANO_HC_TAIL; }
+                }
+                const int64_t ew = marked ? 1 : 0;
+                const int64_t en = (marked && !rms_norm_vec_on()) ? 1 : 0;
+
+                for (int mode : { 1, 2 }) {
+                    reset_cuda_graphs(backend);
+                    // Run warmup-1 eager rounds
+                    for (int w = 0; ok && w < warmup - 1; ++w) {
+                        const nano_counters b = read_counters(backend, fc);
+                        if (ggml_backend_graph_compute(backend, gf) != GGML_STATUS_SUCCESS) {
+                            printf("[NANO_HC_TAIL] inspect_fault(m=%d,mode=%d) warmup compute failed ", marked, mode);
+                            ok = false;
+                            break;
+                        }
+                        const nano_counters a = read_counters(backend, fc);
+                        ok = check_round_counters(b, a, ew, en, "inspect_warmup", w);
+                    }
+                    if (!ok) { break; }
+
+                    // Capture round with injected enumeration (1) or kernel-query (2) failure
+                    {
+                        scoped_inject_fail inj(backend, mode);
+                        const nano_counters b = read_counters(backend, fc);
+                        if (ggml_backend_graph_compute(backend, gf) != GGML_STATUS_SUCCESS) {
+                            printf("[NANO_HC_TAIL] inspect_fault(m=%d,mode=%d) capture compute failed ", marked, mode);
+                            ok = false;
+                            break;
+                        }
+                        const nano_counters a = read_counters(backend, fc);
+                        if ((a.cap - b.cap) != 1 || (a.cap_inv - b.cap_inv) != 1 ||
+                                (a.wa_cap - b.wa_cap) != 0 || (a.dn_cap - b.dn_cap) != 0 ||
+                                (a.wa - b.wa) != ew || (a.dn - b.dn) != en) {
+                            printf("[NANO_HC_TAIL] inspect_fault(m=%d,mode=%d) capture mismatch: "
+                                   "cap=%lld cap_inv=%lld cap_cnt=(%lld,%lld) host=(%lld,%lld) exp_host=(%lld,%lld) ",
+                                   marked, mode, (long long) (a.cap - b.cap), (long long) (a.cap_inv - b.cap_inv),
+                                   (long long) (a.wa_cap - b.wa_cap), (long long) (a.dn_cap - b.dn_cap),
+                                   (long long) (a.wa - b.wa), (long long) (a.dn - b.dn),
+                                   (long long) ew, (long long) en);
+                            ok = false;
+                            break;
+                        }
+                        if (check_round_counters(b, a, ew, en, "inspect_cap_must_reject", mode, /*quiet=*/true)) {
+                            printf("[NANO_HC_TAIL] inspect_fault(m=%d,mode=%d) oracle accepted invalid capture! ", marked, mode);
+                            ok = false;
+                            break;
+                        }
+                    }
+
+                    // Replay round of that unverified graph: MUST flag replay_invalid and fail oracle!
+                    {
+                        const nano_counters b = read_counters(backend, fc);
+                        if (ggml_backend_graph_compute(backend, gf) != GGML_STATUS_SUCCESS) {
+                            printf("[NANO_HC_TAIL] inspect_fault(m=%d,mode=%d) replay compute failed ", marked, mode);
+                            ok = false;
+                            break;
+                        }
+                        const nano_counters a = read_counters(backend, fc);
+                        if ((a.rep - b.rep) != 1 || (a.rep_inv - b.rep_inv) != 1 ||
+                                (a.wa_rep - b.wa_rep) != 0 || (a.dn_rep - b.dn_rep) != 0 ||
+                                (a.wa - b.wa) != 0 || (a.dn - b.dn) != 0) {
+                            printf("[NANO_HC_TAIL] inspect_fault(m=%d,mode=%d) replay mismatch: "
+                                   "rep=%lld rep_inv=%lld rep_cnt=(%lld,%lld) host=(%lld,%lld) ",
+                                   marked, mode, (long long) (a.rep - b.rep), (long long) (a.rep_inv - b.rep_inv),
+                                   (long long) (a.wa_rep - b.wa_rep), (long long) (a.dn_rep - b.dn_rep),
+                                   (long long) (a.wa - b.wa), (long long) (a.dn - b.dn));
+                            ok = false;
+                            break;
+                        }
+                        if (check_round_counters(b, a, ew, en, "inspect_rep_must_reject", mode, /*quiet=*/true)) {
+                            printf("[NANO_HC_TAIL] inspect_fault(m=%d,mode=%d) oracle accepted invalid replay! ", marked, mode);
+                            ok = false;
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+
+        // Clean recovery pass (mode=0) verifies both Driver-API inspection on cuBLAS+Nano graph and zero invalid counts
+        if (ok) {
+            for (ggml_tensor * wt : { ws, g0, g1 }) {
+                wt->flags |= GGML_TENSOR_FLAG_NANO_HC_TAIL;
+            }
+            reset_cuda_graphs(backend);
+            const int64_t ew = env_on() ? 1 : 0;
+            const int64_t en = (env_on() && !rms_norm_vec_on()) ? 1 : 0;
+            const int rounds = warmup_calls_env() + 2;
+            int64_t caps = 0, reps = 0;
+            for (int r = 0; ok && r < rounds; ++r) {
+                const nano_counters b = read_counters(backend, fc);
+                if (ggml_backend_graph_compute(backend, gf) != GGML_STATUS_SUCCESS) {
+                    printf("[NANO_HC_TAIL] inspect_fault clean recovery compute failed r=%d ", r);
+                    ok = false;
+                    break;
+                }
+                const nano_counters a = read_counters(backend, fc);
+                ok = check_round_counters(b, a, ew, en, "inspect_recover", r);
+                caps += a.cap - b.cap;
+                reps += a.rep - b.rep;
+            }
+            if (ok && graphs_active(backend) && (caps < 1 || reps < 1)) {
+                printf("[NANO_HC_TAIL] inspect_fault clean recovery expected capture & replay (caps=%lld reps=%lld) ",
+                       (long long) caps, (long long) reps);
+                ok = false;
+            }
+        }
+
+        ggml_backend_buffer_free(buf);
+        ggml_free(ctx);
+        return ok;
+    }
+
+    bool verify_chunked_capture_and_replay(ggml_backend_t backend, fusion_count_fn fc) {
+        // Long single-chain eligible Nano MoE graph (8 chained boundaries, > 100 nodes) so
+        // GGML_CUDA_GRAPH_CHUNK=32 GGML_CUDA_GRAPH_CHUNK_FIRST=16 performs a genuine multi-chunk
+        // capture & replay, verifies kernel sums across ALL chunks, and tests cross-chunk failure propagation (mode=3).
+        const float eps = 1e-5f;
+        const int n_layers = 8;
+
+        ggml_init_params p_w = { ggml_tensor_overhead() * 128, NULL, true };
+        ggml_context * ctx_w = ggml_init(p_w);
+        ggml_init_params p_g = { ggml_tensor_overhead() * 512 + ggml_graph_overhead_custom(512, false), NULL, true };
+        ggml_context * ctx_f = ggml_init(p_g);
+        ggml_context * ctx_u = ggml_init(p_g);
+
+        ggml_tensor * S_in = ggml_new_tensor_2d(ctx_w, GGML_TYPE_F32, 3, E);
+        ggml_tensor * U_in = ggml_new_tensor_2d(ctx_w, GGML_TYPE_F32, E, 1);
+        ggml_tensor * mix[n_layers], * ws[n_layers], * rd0[n_layers], * rd1[n_layers], * g0[n_layers], * g1[n_layers];
+        for (int l = 0; l < n_layers; ++l) {
+            mix[l] = ggml_new_tensor_2d(ctx_w, GGML_TYPE_F32, 3, 3);
+            ws[l]  = ggml_new_tensor_1d(ctx_w, GGML_TYPE_F32, 3);
+            rd0[l] = ggml_new_tensor_1d(ctx_w, GGML_TYPE_F32, 3);
+            rd1[l] = ggml_new_tensor_1d(ctx_w, GGML_TYPE_F32, 3);
+            g0[l]  = ggml_new_tensor_1d(ctx_w, GGML_TYPE_F32, E);
+            g1[l]  = ggml_new_tensor_1d(ctx_w, GGML_TYPE_F32, E);
+            ggml_set_nano_hc_tail(ws[l]);
+            ggml_set_nano_hc_tail(g0[l]);
+            ggml_set_nano_hc_tail(g1[l]);
+        }
+        ggml_backend_buffer_t buf_w = ggml_backend_alloc_ctx_tensors(ctx_w, backend);
+        if (buf_w == nullptr) {
+            ggml_free(ctx_u); ggml_free(ctx_f); ggml_free(ctx_w);
+            return false;
+        }
+        ggml_backend_buffer_set_usage(buf_w, GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
+
+        std::mt19937 gen(6161u);
+        std::uniform_real_distribution<float> dw(-0.25f, 0.25f), dg(0.75f, 1.25f), dr(0.1f, 0.6f);
+        auto fill_t = [&](ggml_tensor * t, std::uniform_real_distribution<float> & dist) {
+            std::vector<float> v((size_t) ggml_nelements(t));
+            for (float & x : v) { x = dist(gen); }
+            ggml_backend_tensor_set(t, v.data(), 0, v.size() * sizeof(float));
+        };
+        fill_t(S_in, dw);
+        fill_t(U_in, dw);
+        for (int l = 0; l < n_layers; ++l) {
+            float m[9] = { 0.96f, 0.0f, 0.0f, 0.0f, 0.95f, 0.0f, 0.0f, 0.0f, 0.97f };
+            ggml_backend_tensor_set(mix[l], m, 0, sizeof(m));
+            fill_t(ws[l], dw); fill_t(rd0[l], dr); fill_t(rd1[l], dr); fill_t(g0[l], dg); fill_t(g1[l], dg);
+        }
+
+        auto build_chain = [&](ggml_context * c, bool allow_fuse, ggml_cgraph * & gf_out, ggml_tensor * & out_t) {
+            gf_out = ggml_new_graph_custom(c, 512, false);
+            ggml_tensor * sp = S_in;
+            ggml_tensor * u_cur = U_in;
+            ggml_tensor * last_sc = nullptr;
+            for (int l = 0; l < n_layers; ++l) {
+                ggml_tensor * p_mix = ggml_mul_mat(c, mix[l], sp);
+                ggml_tensor * w2    = ggml_reshape_2d(c, ws[l], 1, 3);
+                ggml_tensor * u2    = ggml_reshape_2d(c, u_cur, 1, E);
+                ggml_tensor * p_wu  = ggml_mul_mat(c, w2, u2);
+                if (!allow_fuse) {
+                    ggml_set_output(p_wu);
+                }
+                sp = ggml_add(c, p_mix, p_wu);
+                if (allow_fuse) {
+                    ggml_tensor * ra = ggml_reshape_2d(c, ggml_mul_mat(c, rd0[l], sp), E, 1);
+                    ggml_tensor * rs = ggml_reshape_2d(c, ggml_mul_mat(c, rd1[l], sp), E, 1);
+                    ggml_build_forward_expand(gf_out, ra);
+                    ggml_build_forward_expand(gf_out, rs);
+                    u_cur   = ggml_mul(c, ggml_rms_norm(c, ra, eps), g0[l]);
+                    last_sc = ggml_mul(c, ggml_rms_norm(c, rs, eps), g1[l]);
+                    ggml_build_forward_expand(gf_out, u_cur);
+                    ggml_build_forward_expand(gf_out, last_sc);
+                } else {
+                    u_cur   = ggml_mul(c, ggml_rms_norm(c, ggml_reshape_2d(c, ggml_mul_mat(c, rd0[l], sp), E, 1), eps), g0[l]);
+                    last_sc = ggml_mul(c, ggml_rms_norm(c, ggml_reshape_2d(c, ggml_mul_mat(c, rd1[l], sp), E, 1), eps), g1[l]);
+                }
+            }
+            out_t = ggml_concat(c, ggml_reshape_1d(c, sp, 3 * E),
+                    ggml_concat(c, ggml_reshape_1d(c, u_cur, E), ggml_reshape_1d(c, last_sc, E), 0), 0);
+            ggml_set_output(out_t);
+            ggml_build_forward_expand(gf_out, out_t);
+        };
+
+        ggml_cgraph * gf_f = nullptr, * gf_u = nullptr;
+        ggml_tensor * out_f = nullptr, * out_u = nullptr;
+        build_chain(ctx_f, true,  gf_f, out_f);
+        build_chain(ctx_u, false, gf_u, out_u);
+
+        ggml_backend_buffer_t buf_f = ggml_backend_alloc_ctx_tensors(ctx_f, backend);
+        ggml_backend_buffer_t buf_u = ggml_backend_alloc_ctx_tensors(ctx_u, backend);
+        bool ok = (buf_f != nullptr && buf_u != nullptr);
+        if (!ok) {
+            printf("[NANO_HC_TAIL] chunked alloc failed ");
+        }
+
+        const size_t n_out = (size_t) ggml_nelements(out_f);
+        std::vector<uint32_t> fb(n_out), ub(n_out);
+        if (ok) {
+            if (ggml_backend_graph_compute(backend, gf_u) != GGML_STATUS_SUCCESS) {
+                printf("[NANO_HC_TAIL] chunked ref compute failed ");
+                ok = false;
+            } else {
+                ggml_backend_tensor_get(out_u, ub.data(), 0, n_out * sizeof(uint32_t));
+            }
+        }
+
+        const int64_t ew = env_on() ? (int64_t) n_layers : 0;
+        const int64_t en = (env_on() && !rms_norm_vec_on()) ? (int64_t) n_layers : 0;
+        const bool chunk_expected = graphs_active(backend) && !whole_graph_env_on() &&
+                graph_chunk_nodes_env() > 0 && gf_f->n_nodes > graph_chunk_first_env() + 32;
+
+        // Phase 1: warmup -> whole capture -> (if chunking enabled) genuine multi-chunk capture -> replays
+        reset_cuda_graphs(backend);
+        const int warmup = warmup_calls_env();
+        const int total_rounds = warmup + 4;
+        int64_t caps = 0, reps = 0, chunked_caps = 0;
+        for (int r = 0; ok && r < total_rounds; ++r) {
+            const nano_counters b = read_counters(backend, fc);
+            const int64_t cc0 = fc(backend, "cuda_graph_chunked_captures");
+            if (ggml_backend_graph_compute(backend, gf_f) != GGML_STATUS_SUCCESS) {
+                printf("[NANO_HC_TAIL] chunked phase1 compute failed r=%d ", r);
+                ok = false;
+                break;
+            }
+            const nano_counters a = read_counters(backend, fc);
+            const int64_t cc1 = fc(backend, "cuda_graph_chunked_captures");
+            if (cc0 < 0 || cc1 < 0) {
+                printf("[NANO_HC_TAIL] chunked missing cuda_graph_chunked_captures ");
+                ok = false;
+                break;
+            }
+            if (!check_round_counters(b, a, ew, en, "chunked_p1", r)) {
+                ok = false;
+                break;
+            }
+            caps         += a.cap - b.cap;
+            reps         += a.rep - b.rep;
+            chunked_caps += cc1 - cc0;
+
+            ggml_backend_tensor_get(out_f, fb.data(), 0, n_out * sizeof(uint32_t));
+            if (fb != ub) {
+                printf("[NANO_HC_TAIL] chunked phase1 bit mismatch r=%d ", r);
+                ok = false;
+                break;
+            }
+        }
+        if (ok && graphs_active(backend)) {
+            if (caps < 1 || reps < 1) {
+                printf("[NANO_HC_TAIL] chunked phase1 expected capture & replay (caps=%lld reps=%lld) ",
+                       (long long) caps, (long long) reps);
+                ok = false;
+            }
+            if (ok && chunk_expected && chunked_caps < 1) {
+                printf("[NANO_HC_TAIL] chunked phase1 expected >=1 genuine multi-chunk capture (n_nodes=%d, chunked=%lld) ",
+                       gf_f->n_nodes, (long long) chunked_caps);
+                ok = false;
+            }
+        }
+
+        // Phase 2: When chunking is active & B is ON, inject cross-chunk failure (mode=3: chunk 0 OK, chunk 1 fails)
+        // and verify partial chunk-0 counts are NEVER reported (cap_inv==1, cap_cnt==(0,0), rep_inv==1, rep_cnt==(0,0)).
+        if (ok && chunk_expected && env_on()) {
+            reset_cuda_graphs(backend);
+            // Warmup + initial whole capture (sets chunk_state=1)
+            for (int r = 0; ok && r < warmup; ++r) {
+                const nano_counters b = read_counters(backend, fc);
+                if (ggml_backend_graph_compute(backend, gf_f) != GGML_STATUS_SUCCESS) {
+                    ok = false;
+                    break;
+                }
+                const nano_counters a = read_counters(backend, fc);
+                ok = check_round_counters(b, a, ew, en, "chunked_p2_pre", r);
+            }
+            if (ok) {
+                scoped_inject_fail inj(backend, 3); // chunk 0 succeeds, chunk 1 fails enumeration
+                const nano_counters b = read_counters(backend, fc);
+                const int64_t cc0 = fc(backend, "cuda_graph_chunked_captures");
+                if (ggml_backend_graph_compute(backend, gf_f) != GGML_STATUS_SUCCESS) {
+                    printf("[NANO_HC_TAIL] chunked phase2 compute failed ");
+                    ok = false;
+                } else {
+                    const nano_counters a = read_counters(backend, fc);
+                    const int64_t cc1 = fc(backend, "cuda_graph_chunked_captures");
+                    if ((cc1 - cc0) != 1 || (a.cap_inv - b.cap_inv) != 1 ||
+                            (a.wa_cap - b.wa_cap) != 0 || (a.dn_cap - b.dn_cap) != 0 ||
+                            (a.wa - b.wa) != ew || (a.dn - b.dn) != en) {
+                        printf("[NANO_HC_TAIL] chunked phase2 cross-chunk failure mismatch: "
+                               "chunked=%lld cap_inv=%lld cap_cnt=(%lld,%lld) host=(%lld,%lld) ",
+                               (long long) (cc1 - cc0), (long long) (a.cap_inv - b.cap_inv),
+                               (long long) (a.wa_cap - b.wa_cap), (long long) (a.dn_cap - b.dn_cap),
+                               (long long) (a.wa - b.wa), (long long) (a.dn - b.dn));
+                        ok = false;
+                    } else if (check_round_counters(b, a, ew, en, "chunked_p2_reject", 0, /*quiet=*/true)) {
+                        printf("[NANO_HC_TAIL] chunked phase2 oracle accepted partial chunk capture! ");
+                        ok = false;
+                    }
+                }
+            }
+            if (ok) {
+                const nano_counters b = read_counters(backend, fc);
+                if (ggml_backend_graph_compute(backend, gf_f) != GGML_STATUS_SUCCESS) {
+                    ok = false;
+                } else {
+                    const nano_counters a = read_counters(backend, fc);
+                    if ((a.rep - b.rep) != 1 || (a.rep_inv - b.rep_inv) != 1 ||
+                            (a.wa_rep - b.wa_rep) != 0 || (a.dn_rep - b.dn_rep) != 0) {
+                        printf("[NANO_HC_TAIL] chunked phase2 replay invalid mismatch: rep=%lld rep_inv=%lld rep_cnt=(%lld,%lld) ",
+                               (long long) (a.rep - b.rep), (long long) (a.rep_inv - b.rep_inv),
+                               (long long) (a.wa_rep - b.wa_rep), (long long) (a.dn_rep - b.dn_rep));
+                        ok = false;
+                    } else if (check_round_counters(b, a, ew, en, "chunked_p2_rep_reject", 1, /*quiet=*/true)) {
+                        printf("[NANO_HC_TAIL] chunked phase2 oracle accepted invalid chunked replay! ");
+                        ok = false;
+                    }
+                }
+            }
+        }
+
+        if (buf_u != nullptr) { ggml_backend_buffer_free(buf_u); }
+        if (buf_f != nullptr) { ggml_backend_buffer_free(buf_f); }
+        ggml_backend_buffer_free(buf_w);
+        ggml_free(ctx_u);
+        ggml_free(ctx_f);
+        ggml_free(ctx_w);
+        return ok;
+    }
+
     bool verify_backend_result(ggml_backend_t backend) override {
         ggml_backend_reg_t reg = ggml_backend_dev_backend_reg(ggml_backend_get_device(backend));
         const bool is_cuda = reg != nullptr && strncmp(ggml_backend_reg_name(reg), "CUDA", 4) == 0;
         fusion_count_fn fc = fusion_counter(backend);
 
-        if (kind == 3 || kind == 4 || kind == 5 || kind == 6 || kind == 7 || kind == 8 || is_cuda_only_rms_pathological()) {
+        if (kind == 3 || kind == 4 || kind == 5 || kind == 6 || kind == 7 || kind == 8 || kind == 9 || is_cuda_only_rms_pathological()) {
             if (!is_cuda || eval_rounds != 1) {
                 return true;
             }
-            if (kind == 8) {
+            if (kind == 8 && variant == 0) {
                 typedef bool (*guard_selftest_fn)();
                 auto fn = reg ? (guard_selftest_fn) ggml_backend_reg_get_proc_address(reg, "ggml_backend_cuda_nano_hc_tail_guard_selftest") : nullptr;
                 if (fn == nullptr) {
@@ -35124,7 +35573,9 @@ struct test_nano_hc_tail : public test_case {
             if (kind == 4) { return verify_multi_ctx(backend, fc); }
             if (kind == 5) { return verify_warm_provenance_transitions(backend, fc); }
             if (kind == 6) { return verify_concurrent_event_guard(backend, fc); }
-            return verify_q8_normq_precedence(backend, fc);
+            if (kind == 7) { return verify_q8_normq_precedence(backend, fc); }
+            if (kind == 8) { return verify_capture_inspection_faults(backend, fc); }
+            return verify_chunked_capture_and_replay(backend, fc);
         }
 
         // Independent per-round CUDA counter verification: covers eager, capture, and replay independently.
@@ -35134,15 +35585,17 @@ struct test_nano_hc_tail : public test_case {
                 return false;
             }
             nano_counters before;
-            before.wa     = cnt_before[0];
-            before.dn     = cnt_before[1];
-            before.tot    = cnt_before[2];
-            before.cap    = cnt_before[3];
-            before.rep    = cnt_before[4];
-            before.wa_cap = cnt_before[5];
-            before.dn_cap = cnt_before[6];
-            before.wa_rep = cnt_before[7];
-            before.dn_rep = cnt_before[8];
+            before.wa      = cnt_before[0];
+            before.dn      = cnt_before[1];
+            before.tot     = cnt_before[2];
+            before.cap     = cnt_before[3];
+            before.rep     = cnt_before[4];
+            before.wa_cap  = cnt_before[5];
+            before.dn_cap  = cnt_before[6];
+            before.wa_rep  = cnt_before[7];
+            before.dn_rep  = cnt_before[8];
+            before.cap_inv = cnt_before[9];
+            before.rep_inv = cnt_before[10];
             const nano_counters after = read_counters(backend, fc);
             const int64_t ew = expected_write_add();
             const int64_t en = expected_dual_norm();
@@ -49474,8 +49927,11 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     // 11. Q8 INKGLUE NORMQ dispatch precedence (variant=0 prefetch OFF: NORMQ wins cleanly; variant=1 prefetch ON: B dual_norm engages)
     test_cases.emplace_back(new test_nano_hc_tail(7, 3072, 1, 0));
     test_cases.emplace_back(new test_nano_hc_tail(7, 3072, 1, 1));
-    // 12. Dual RMSNorm edge-shape guards (INT_MAX - 1024 width bound + 6-pointer 4-byte alignment selftest; +4B gamma stays supported)
+    // 12. Dual RMSNorm edge-shape guards (variant=0) + capture kernel-inspection failure injection (variant=1)
     test_cases.emplace_back(new test_nano_hc_tail(8, 3072, 1, 0));
+    test_cases.emplace_back(new test_nano_hc_tail(8, 3072, 1, 1));
+    // 13. Long eligible chain for genuine chunked capture & replay + cross-chunk inspection failure propagation
+    test_cases.emplace_back(new test_nano_hc_tail(9, 3072, 1, 0));
 
     // [M5-RES] AI8H verify group (off unless GGML_CUDA_M5_AI8H_VGROUP=1; the bit-identity and CPU checks run either way): Nano linear-attention
     // q / k / v / gate (K 3072: 3072, 9216, 4608, 1536), sparse-attention q / k / v (4096, 256, 256), widths 2..8

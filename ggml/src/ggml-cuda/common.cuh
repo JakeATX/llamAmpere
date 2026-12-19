@@ -1574,6 +1574,7 @@ struct ggml_cuda_graph {
     nano_hc_tail_identity nano_hc_tail_captured;
     int64_t nano_hc_write_add_captured  = 0;
     int64_t nano_dual_rms_norm_captured = 0;
+    bool    nano_hc_tail_counts_valid   = false; // true iff graph kernel inspection succeeded across all chunks
 
     bool is_enabled() const {
         static const bool disable_cuda_graphs_due_to_env = ggml_cuda_graphs_disabled_by_env();
@@ -2025,6 +2026,7 @@ struct ggml_backend_cuda_context {
         int64_t ai_mmv_group_spec    = 0;   // [OPT9] grouped AI+ mmv launches at 9..32 tokens
         int64_t cuda_graph_replays = 0;   // CUDA graph launches that replayed without a re-capture [KAIFUSE test]
         int64_t cuda_graph_captures = 0;  // CUDA graph captures completed by this context
+        int64_t cuda_graph_chunked_captures = 0; // CUDA graph captures that split into >= 2 chunks by this context
         int64_t exl3_ffn_bridge = 0; // EXL3 gate/up -> SwiGLU -> down runs through ggml_cuda_exl3_ffn_bridge [#74]
         int64_t exl3_fold_norm = 0;  // RMS_NORM+MUL that also wrote the EXL3 consumer's glued input [#136]
         int64_t exl3_fold_add  = 0;  // EXL3 glue_outs that added the residual ADD [#136]
@@ -2051,6 +2053,8 @@ struct ggml_backend_cuda_context {
         int64_t nano_dual_rms_norm_capture = 0; // [NANO-CLIMB Unit B] nano_dual_rms_norm_mul_f32 kernel nodes verified in captured CUDA graphs
         int64_t nano_hc_write_add_replay   = 0; // [NANO-CLIMB Unit B] replayed launches of captured nano_hc_write_add_f32 kernels
         int64_t nano_dual_rms_norm_replay  = 0; // [NANO-CLIMB Unit B] replayed launches of captured nano_dual_rms_norm_mul_f32 kernels
+        int64_t nano_hc_tail_capture_invalid = 0; // [NANO-CLIMB Unit B] captures where graph kernel inspection failed (counts unknown)
+        int64_t nano_hc_tail_replay_invalid  = 0; // [NANO-CLIMB Unit B] replays of a captured graph whose kernel counts are unknown
         int64_t concurrent_event_forks     = 0; // [NANO-CLIMB Unit B] concurrent-stream fork launches executed by this context
     } fusion_stats;
     // Landing slots for paged-in experts. One slab per expert tensor, n_slots experts wide; the
