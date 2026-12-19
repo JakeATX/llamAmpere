@@ -1,0 +1,36 @@
+#pragma once
+// [G15 VERIFY-MMA] Opt-in routing of the target verify matmuls (src1 with 2..16 columns, Q4_K and IQ4_XS weights,
+// consumer Ampere) onto the int8 mma.sync few-row MMQ kernel (mmq-few.cu). That kernel reads every weight once for
+// all columns, quantizes the activations to the m16n8k32 fragment layout with the per-32 sums Q4_K needs for its mins,
+// and keeps a cp.async ring of raw blocks, i.e. the same structure as the multi-row int8 tensor-core verify kernel of
+// the Muse Glimmer 1.5 sm_86 engine (alesha-pro, MIT), without its weight repack.
+// Default OFF: LLAMA_G15_VERIFY_MMA=1 enables. LLAMA_G15_VERIFY_MMA_MIN=<n> moves the first column count that takes the
+// kernel (default: 4 for Q4_K, 6 for IQ4_XS, the upstream tuning); values 2..8 allowed, for the screen sweep.
+// Off: every route is identical to before. Rounding: summation order differs from MMVQ/MMQ (call out in gates).
+#include "common.cuh"
+#include <cstdlib>
+#include <cstring>
+
+static inline bool g15_verify_mma_on() {
+    static const bool on = [] {
+        const char * e = getenv("LLAMA_G15_VERIFY_MMA");
+        return e != nullptr && strcmp(e, "1") == 0;
+    }();
+    return on;
+}
+
+// 0 = no override (use the type table), else the minimum column count.
+static inline int g15_verify_mma_min_override() {
+    static const int v = [] {
+        const char * e = getenv("LLAMA_G15_VERIFY_MMA_MIN");
+        const int n = e ? atoi(e) : 0;
+        return n >= 2 && n <= 8 ? n : 0;
+    }();
+    return v;
+}
+
+// consumer Ampere (sm_86) and the two 4-bit types only; Ada and up keep the existing routes
+static inline bool g15_verify_mma_applies(const ggml_type type, const int cc) {
+    return g15_verify_mma_on() && cc >= GGML_CUDA_CC_AMPERE && cc < GGML_CUDA_CC_ADA_LOVELACE &&
+           (type == GGML_TYPE_Q4_K || type == GGML_TYPE_IQ4_XS);
+}

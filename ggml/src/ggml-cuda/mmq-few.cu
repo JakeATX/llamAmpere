@@ -1,4 +1,5 @@
 #include "mmq-few.cuh"
+#include "g15-verify-mma.cuh"
 #include "cp-async.cuh"
 #include "mma.cuh"
 #include "quantize.cuh"
@@ -830,6 +831,9 @@ static int ggml_cuda_mmq_few_min_ncols(const ggml_type type, const int cc, const
     }
     if (cc == GGML_CUDA_CC_DGX_SPARK) { // tuned on DGX Spark GB10
         return type == GGML_TYPE_IQ4_XS || type == GGML_TYPE_IQ4_NL ? 8 : 2;
+    }
+    if (g15_verify_mma_applies(type, cc) && g15_verify_mma_min_override() != 0) { // [G15 VERIFY-MMA] sweep knob
+        return g15_verify_mma_min_override();
     }
     switch (type) { // all GPUs except DGX Spark, tuned on RTX 5090
         case GGML_TYPE_Q3_K:   return 3;

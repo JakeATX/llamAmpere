@@ -61,6 +61,7 @@
 #include "ggml-cuda/mmf.cuh"
 #include "ggml-cuda/mmq.cuh"
 #include "ggml-cuda/mmq-few.cuh"
+#include "ggml-cuda/g15-verify-mma.cuh"
 #include "ggml-cuda/dense-tc.cuh"
 #include "ggml-cuda/mmq-prefill.cuh"
 #include "ggml-cuda/mmv-cr.cuh"
@@ -5426,9 +5427,13 @@ static bool ggml_cuda_mmq_few_takes(const ggml_tensor * src0, const ggml_tensor 
     if (ggml_cuda_q8p_is_planar(src0)) {
         return false;
     }
-    const int mode = ggml_cuda_mmq_few_mode();
+    int mode = ggml_cuda_mmq_few_mode();
     if (mode == 0) {
-        return false;
+        // [G15 VERIFY-MMA] opt-in: mode 1 behaviour for Q4_K / IQ4_XS on sm_86 only
+        if (!g15_verify_mma_applies(src0->type, cc)) {
+            return false;
+        }
+        mode = 1;
     }
     if (mode == 4) {
         return g_cuda_graph_is_draft &&
