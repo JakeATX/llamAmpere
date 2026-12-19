@@ -10577,7 +10577,8 @@ static bool ggml_cuda_should_fuse_rope_set_rows(const ggml_tensor * rope,
 
 static bool ggml_cuda_should_fuse_rms_norm_mul_rope(const ggml_tensor * rms_norm,
                                                     const ggml_tensor * mul,
-                                                    const ggml_tensor * rope) {
+                                                    const ggml_tensor * rope,
+                                                    const ggml_tensor * set_rows = nullptr) {
     if (rms_norm->op != GGML_OP_RMS_NORM || mul->op != GGML_OP_MUL || rope->op != GGML_OP_ROPE) {
         return false;
     }
@@ -10620,6 +10621,17 @@ static bool ggml_cuda_should_fuse_rms_norm_mul_rope(const ggml_tensor * rms_norm
         }();
         if (!multi || (mode != GGML_ROPE_TYPE_MROPE && mode != GGML_ROPE_TYPE_IMROPE)) {
             return false;
+        }
+        if (set_rows != nullptr) {
+            // The fused store consumes one packed index for every token, even if the view selects fewer rows.
+            const ggml_tensor * view = set_rows->src[0];
+            const ggml_tensor * ids  = set_rows->src[1];
+            const size_t ts = ggml_type_size(set_rows->type);
+            if (!ggml_is_matrix(view) || view->view_offs != 0 || view->ne[1] != rope->ne[2] ||
+                    !ggml_is_contiguous(ids) || ids->ne[0] != rope->ne[2] ||
+                    set_rows->nb[1] == 0 || set_rows->nb[1] % ts != 0 || set_rows->nb[1]/ts > INT_MAX) {
+                return false;
+            }
         }
         int64_t section_sum = 0;
         for (int i = 0; i < 4; ++i) {
@@ -13131,7 +13143,7 @@ static bool ggml_cuda_can_fuse(const struct ggml_cgraph *                cgraph,
         const ggml_tensor * set_rows = cgraph->nodes[node_idx + 4];
 
         if (ggml_check_edges(cgraph, node_idx, {{1, 0, 0}, {2, 0, 1}, {3, 0, 2}, {4, 0, 3}}) &&
-            ggml_cuda_should_fuse_rms_norm_mul_rope(rms_norm, mul, rope) &&
+            ggml_cuda_should_fuse_rms_norm_mul_rope(rms_norm, mul, rope, set_rows) &&
             ggml_cuda_should_fuse_rope_set_rows(rope, view, set_rows)) {
             int out_nodes[] = { node_idx + 4 };
             return ggml_cuda_check_fusion_memory_ranges(cgraph, node_idx, (int)ops.size(), out_nodes, 1);
