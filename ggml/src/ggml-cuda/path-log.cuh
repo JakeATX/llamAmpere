@@ -8,12 +8,14 @@
 // so a per-preset run (decode + prefill) shows whether any shipped weight type lands on the cuBLAS-dequant or reference path.
 // The old checker (tq/h/klm_typecov.py) only reads PATHLOG lines; PATHFAM lines are new and ignored by it, level 1 output is unchanged.
 // Host-only; at most 4096 distinct lines per process (PATHFAM) / per translation unit (PATHLOG); no effect when the variable is unset.
+// GGML_CUDA_PATH_LOG_MMID_ONLY=1 reserves PATHFAM coverage for mul_mat_id on long multi-width runs.
 // Level 2/3 builds a string key and takes a mutex per dispatch until the cap: use it for coverage runs only, NEVER in a speed / ABBA run.
 // Family names ending ":entry" are dispatcher entry points (no leaf logged yet); the tool warns when a case shows only those.
 #include "common.cuh"
 #include "path-log-format.h"
 #include <atomic>
 #include <cstdlib>
+#include <cstring>
 #include <mutex>
 #include <set>
 #include <string>
@@ -64,6 +66,13 @@ static inline void ggml_cuda_path_log(const char * sink, const ggml_tensor * w, 
 inline void ggml_cuda_path_fam_raw(const char * fam, const char * op, ggml_type type, int64_t n_tok,
                                    int64_t ne0, int64_t ne1, int64_t ne2, const char * name) {
     if (ggml_cuda_path_log_level() < 2) {
+        return;
+    }
+    static const bool mmid_only = [] {
+        const char * e = std::getenv("GGML_CUDA_PATH_LOG_MMID_ONLY");
+        return e && std::atoi(e) != 0;
+    }();
+    if (mmid_only && std::strcmp(op, "mul_mat_id") != 0) {
         return;
     }
     static std::atomic<size_t> n_seen{0};

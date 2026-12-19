@@ -67,7 +67,8 @@ sanitize)
 onegraph)
     # BASE_BIN must contain the same test driver linked to the unmodified baseline libraries.
     export LLAMA_MOE_ONEGRAPH=1 LLAMA_M5_MOE_FUSED=0 LLAMA_M5_GDP_FUSED=0 LLAMA_M5_SMQA=0 NEMOCHONK_FP8_ROUND=1
-    export GGML_CUDA_PATH_LOG=3 GGML_CUDA_GRAPH_LOG=1 GGML_CUDA_GRAPH_WARMUP=2 GGML_TEST_REQUIRE_GRAPH_REPLAY=1
+    export GGML_CUDA_PATH_LOG=3 GGML_CUDA_PATH_LOG_MMID_ONLY=1
+    export GGML_CUDA_GRAPH_LOG=1 GGML_CUDA_GRAPH_WARMUP=2 GGML_TEST_REQUIRE_GRAPH_REPLAY=1
     for run in base off on; do
         dir=$bin
         flag=0
