@@ -3309,16 +3309,16 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
             // included; Nano hot-bucket names match by their cold name; MTP-block tensors only take an override that names them (nextn / the
             // block id), like the loader's MTP exception. Routed experts are counted on both sides of the coverage ratio (same name test the
             // RAM tier uses, no routing tables); every other host allocation goes to host_other.
-            struct ov_rule { std::regex re; bool host; std::string pat; };
+            struct ov_rule { std::regex re; bool host; std::string pat; ggml_backend_buffer_type_t buft; };
             std::vector<ov_rule> rules;
             for (const auto * o = params.tensor_buft_overrides; o->pattern != nullptr; ++o) {
                 const bool host = o->buft && (ggml_backend_buft_is_host(o->buft) || strncmp(ggml_backend_buft_name(o->buft), "CPU", 3) == 0); // CPU_REPACK is host memory too
-                rules.push_back({ std::regex(o->pattern), host, o->pattern });
+                rules.push_back({ std::regex(o->pattern), host, o->pattern, o->buft });
             }
             size_t exp_bytes = 0, host_other = 0, exp_all = 0; // host routed experts, other host tensors, all routed experts
             bool overflow = false;
             auto add = [&](size_t & acc, size_t nb) { if (nb > SIZE_MAX - acc) { overflow = true; } else { acc += nb; } };
-            const int n_main_layers = (int) hparams.n_layer();
+            const int n_main_layers = (int) (ml.n_phys_trunk_layers != UINT32_MAX ? ml.n_phys_trunk_layers : hparams.n_layer()); // the loader's trunk boundary
             for (const auto & kv : ml.weights_map) {
                 if (!kv.second.tensor) { continue; }
                 const size_t nb = ggml_nbytes(kv.second.tensor);
@@ -3327,14 +3327,16 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
                 int bid = -1;
                 const bool has_bid = sscanf(kv.first.c_str(), "blk.%d.", &bid) == 1;
                 const bool is_mtp = has_bid && n_main_layers > 0 && bid >= n_main_layers;
+                if (is_mtp && !ml.load_mtp) { continue; } // TENSOR_SKIP: the loader discards the MTP block, it is neither host nor GPU memory
+                const bool mtp_gpu = llama_mtp_kept_on_gpu(ml.load_mtp, is_mtp, /*layer_has_gpu=*/ true); // full offload here: the MTP layer is on a GPU
                 std::string match = kv.first;
                 if (const size_t pos = match.find("_exps_hot."); pos != std::string::npos) {
                     match = match.substr(0, pos) + "_exps_cold." + match.substr(pos + 10);
                 }
                 bool host = false;
                 for (const auto & r : rules) {
-                    if (is_mtp && r.pat.find("nextn") == std::string::npos && r.pat.find("blk." + std::to_string(bid)) == std::string::npos) {
-                        continue; // a broad pattern does not move the MTP block
+                    if (mtp_gpu && llama_ot_skipped_for_kept_mtp(r.pat.c_str(), r.buft, bid)) {
+                        continue; // the loader's rule: a broad host override does not move a kept-on-GPU MTP block (device overrides do apply)
                     }
                     if (std::regex_search(match, r.re)) { host = r.host; break; } // first match wins, host or device
                 }
