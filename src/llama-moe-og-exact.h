@@ -500,10 +500,7 @@ struct llama_moe_verify_tx_tracker {
         return false;
     }
 
-    // Bind verification/replay strictly to a complete single-ubatch, single-sequence decode.
-    // For checkpoint replay (`is_replay == true`), binds `out_pending` even for wide batches (> 8 rows or
-    // > 64 IDs) so host `copy()` / `og_serve()` snapshot + sequential accepted-only commit still run, while
-    // returning `n_guaranteed > 0` iff the batch ALSO fits `EXACT_VERIFY`.
+    // An ineligible checkpoint batch keeps its arm until all original route rows have been collected.
     int32_t bind_ubatch(
             bool                         single_ubatch_decode,
             bool                         single_seq,
@@ -517,9 +514,21 @@ struct llama_moe_verify_tx_tracker {
             llama_moe_verify_submitted & out_pending,
             int32_t                    & out_reject_reason,
             bool                         cache_preflight_ok     = true,
-            int32_t                      cache_preflight_reason = LLAMA_MOE_VR_NONE) {
+            int32_t                      cache_preflight_reason = LLAMA_MOE_VR_NONE,
+            bool                       * collect_routes         = nullptr) {
         out_pending       = {};
         out_reject_reason = LLAMA_MOE_VR_NONE;
+        const bool eligible = single_ubatch_decode && single_seq && n_seqs_unq == 1 && eligible_base && cache_preflight_ok &&
+                n_tokens >= 2 && n_tokens <= 8 && n_expert_used >= 1 && (int64_t) n_tokens * n_expert_used <= GGML_MOE_OG_MAX_IDS &&
+                vstage_slots > 0;
+        const bool collect = needs_collection(seq_ids_unq, n_seqs_unq, eligible, n_tokens);
+        if (collect_routes) {
+            *collect_routes = collect;
+        }
+        if (collect) {
+            out_reject_reason = cache_preflight_reason != LLAMA_MOE_VR_NONE ? cache_preflight_reason : LLAMA_MOE_VR_OTHER;
+            return 0;
+        }
         if (!single_ubatch_decode || !single_seq || n_seqs_unq != 1 || seq_ids_unq == nullptr) {
             if (seq_ids_unq != nullptr && n_seqs_unq > 0) {
                 for (int32_t i = 0; i < n_seqs_unq; ++i) {
@@ -551,12 +560,7 @@ struct llama_moe_verify_tx_tracker {
             out_pending.n_guaranteed  = armed.n_guaranteed;
             out_pending.n_total       = armed.n_total;
             out_pending.is_replay     = true;
-            const int64_t total_ids = (int64_t) n_tokens * n_expert_used;
-            if (eligible_base && cache_preflight_ok && n_tokens >= 2 && n_tokens <= 8 && total_ids <= GGML_MOE_OG_MAX_IDS &&
-                    vstage_slots > 0 && (min_live_slots < 0 || total_ids - vstage_slots <= min_live_slots)) {
-                return armed.n_guaranteed; // fits narrow EXACT_VERIFY
-            }
-            return 0; // wide/fallback replay executes via host copy()/og_serve() and reconciles sequentially at commit
+            return armed.n_guaranteed;
         }
 
         if (!eligible_base || n_tokens != armed.n_total || armed.n_skip_prefix < 0 || armed.n_guaranteed < 1 ||

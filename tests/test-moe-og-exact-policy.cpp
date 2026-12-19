@@ -1136,7 +1136,10 @@ int main() {
 
         const uint64_t tok_rep_fb = tx.arm_ex(0, /*n_skip_prefix=*/2, /*n_guaranteed=*/2, /*n_total=*/4, /*is_replay=*/true);
         CHECK(tx.bind_ubatch(true, true, seq0, 1, 4, true, 10, 30, 32, pend, rej, false, LLAMA_MOE_VR_OTHER) == 0);
-        CHECK(pend.active && pend.is_replay && pend.token == tok_rep_fb && rej == LLAMA_MOE_VR_NONE);
+        CHECK(!pend.active && tx.armed_by_seq.at(0).token == tok_rep_fb && rej == LLAMA_MOE_VR_OTHER);
+        bool collecting = false;
+        CHECK(tx.bind_ubatch(false, false, multi_seqs, 2, 2, true, 10, 30, 32, pend, rej, true, LLAMA_MOE_VR_NONE, &collecting) == 0);
+        CHECK(collecting && !pend.active && tx.armed_by_seq.at(0).token == tok_rep_fb);
 
         const uint64_t split = tx.arm_ex(0, 2, 2, 4, true);
         CHECK(tx.needs_collection(multi_seqs, 2, false, 4));
@@ -1492,19 +1495,31 @@ int main() {
                 batch_ids[(size_t) (P + a) * N_USED + 1] = 26 + a;
             }
 
-            // Tracker arm_ex + bind_ubatch: narrow returns eff_vguar=A, wide returns 0 while STILL binding replay tx!
             llama_moe_verify_tx_tracker rtx;
             const uint64_t rtok = rtx.arm_ex(0, P, A, TOT, /*is_replay=*/true);
             CHECK(rtok > 0);
             llama_moe_verify_submitted rpend, rsub;
             int32_t rrej = LLAMA_MOE_VR_NONE;
             const int32_t s0[1] = { 0 };
-            const int32_t eff = rtx.bind_ubatch(true, true, s0, 1, TOT, true, N_USED, N_VSTAGE, N_SLOTS, rpend, rrej);
-            CHECK(rpend.active && rpend.is_replay && rpend.n_skip_prefix == P && rpend.token == rtok);
-            CHECK(wide ? (eff == 0) : (eff == A));
-            rtx.mark_submitted(rpend);
+            bool collect = false;
+            const int32_t eff = rtx.bind_ubatch(true, true, s0, 1, TOT, true, N_USED, N_VSTAGE, N_SLOTS,
+                    rpend, rrej, !wide, wide ? LLAMA_MOE_VR_OTHER : LLAMA_MOE_VR_NONE, &collect);
+            CHECK(collect == (wide != 0));
+            std::vector<int32_t> collected_ids;
+            if (wide) {
+                CHECK(!eff && !rpend.active);
+                auto & arm = rtx.armed_by_seq.at(0);
+                std::vector<int32_t> rows;
+                for (int row = 0; row < TOT; ++row) { rows.push_back(row); }
+                CHECK(arm.append({ { 0, N_USED, batch_ids } }, rows));
+                collected_ids = std::move(arm.routes.front().ids);
+                rtx.detached_by_token[rtok] = { true, 0, arm.token, arm.n_skip_prefix, arm.n_guaranteed, arm.n_total, arm.is_replay };
+                rtx.armed_by_seq.erase(0);
+            } else {
+                CHECK(eff == A && rpend.active && rpend.is_replay && rpend.n_skip_prefix == P && rpend.token == rtok);
+                rtx.mark_submitted(rpend);
+            }
 
-            // Execute replay batch: narrow via plan_verify, wide via host copy() batched plan (both snapshot pre_snap!)
             moe_cache_lru::policy_snapshot snap;
             lru_rep.save_policy_snapshot(snap);
             if (!wide) {
@@ -1524,10 +1539,17 @@ int main() {
             // Explicit commit(A) restores snap and replays ONLY [P..P+A) sequentially one-by-one!
             bool wdet = false;
             CHECK(rtx.take_commit(0, rtok, rsub, wdet) && rsub.active && rsub.token == rtok);
-            const moe_cache_lru::verify_replay_step step = { 0, true, TOT, A, N_USED, batch_ids.data(), P };
+            CHECK(wdet == (wide != 0));
+            const moe_cache_lru::verify_replay_step step = { 0, true, TOT, A, N_USED, wide ? collected_ids.data() : batch_ids.data(), P };
             std::vector<moe_cache_lru::bank_reconcile_op> ops;
             bool map_changed = false;
-            lru_rep.reconcile_verify_commit(snap, &step, 1, A, ops, map_changed);
+            if (wide) {
+                lru_rep.rollback_verify_to_snapshot(snap, ops, map_changed);
+                for (const auto & op : ops) { phys_bank[op.slot] = lru_rep.make_key(op.il, op.expert); }
+                lru_rep.reconcile_verify_commit_detached(&step, 1, A, ops, map_changed);
+            } else {
+                lru_rep.reconcile_verify_commit(snap, &step, 1, A, ops, map_changed);
+            }
             for (const auto & op : ops) { phys_bank[op.slot] = lru_rep.make_key(op.il, op.expert); }
 
             // Independent sequential demand runs ONLY newly accepted rows [P..P+A) (0 double-credit of [0..P)!)

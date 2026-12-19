@@ -9599,17 +9599,8 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch &     ubatch
                         cache_preflight_reason);
             }
         }
-        const bool collect = moe_cache->verify_tracker().needs_collection(ubatch_in.seq_id_unq, ubatch_in.n_seqs_unq,
-                allow_moe_verify && single_seq && eligible_base && cache_preflight_ok, ubatch_in.n_tokens);
-        if (collect) {
-            if (!use_ubatch_copy) {
-                ubatch_leaf = ubatch_in;
-                use_ubatch_copy = true;
-            }
-            ubatch_leaf.verify_collect_ids = true;
-            reject_reason = cache_preflight_ok ? LLAMA_MOE_VR_OTHER : cache_preflight_reason;
-        }
-        const int32_t eff_vguar = collect ? 0 : moe_cache->verify_tracker().bind_ubatch(
+        bool collect = false;
+        const int32_t eff_vguar = moe_cache->verify_tracker().bind_ubatch(
                 allow_moe_verify,
                 single_seq,
                 ubatch_in.seq_id_unq,
@@ -9622,16 +9613,19 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch &     ubatch
                 verify_pending_this_ubatch,
                 reject_reason,
                 cache_preflight_ok,
-                cache_preflight_reason);
-        if (eff_vguar > 0) {
+                cache_preflight_reason,
+                &collect);
+        if (collect || eff_vguar > 0) {
             if (!use_ubatch_copy) {
                 ubatch_leaf = ubatch_in;
                 use_ubatch_copy = true;
             }
+            ubatch_leaf.verify_collect_ids = collect;
             ubatch_leaf.verify_guaranteed  = eff_vguar;
             ubatch_leaf.verify_skip_prefix = verify_pending_this_ubatch.n_skip_prefix;
             ubatch_leaf.verify_is_replay   = verify_pending_this_ubatch.is_replay;
-        } else if (reject_reason != LLAMA_MOE_VR_NONE) {
+        }
+        if (reject_reason != LLAMA_MOE_VR_NONE) {
             moe_cache->og_exact_verify_note_unsupported(reject_reason, (int32_t) ubatch_in.n_tokens, armed_guar, n_used_max);
         }
     }
