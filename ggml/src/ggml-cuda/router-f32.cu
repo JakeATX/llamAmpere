@@ -77,7 +77,9 @@ k_router_f32(const float * w_ptr, const float * y_ptr, float * logits, float * w
 #pragma unroll
     for (int j = 0; j < ncols; ++j) {
         sumf[j] = warp_reduce_sum<warp_size>(sumf[j]);
-        buf_iw[tid/warp_size] = sumf[j];
+        if (threadIdx.x == 0) {
+            buf_iw[threadIdx.y] = sumf[j];
+        }
         __syncthreads();
         if (tid < warp_size) {
             sumf[j] = buf_iw[tid];
