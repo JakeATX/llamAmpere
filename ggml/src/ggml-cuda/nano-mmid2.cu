@@ -162,7 +162,7 @@ static __device__ __forceinline__ int2 nano_mxfp4_decode_interleaved(uint32_t q4
 }
 
 // Branchless 4-byte-aligned SMEM extraction for half of a 17-byte block_mxfp4.
-// Caller guarantees sb_u32 is 4-byte aligned and has at least 4 bytes of padding past the strip end.
+// Use the word containing the last byte, since the next word can be outside the initialized strip.
 static __device__ __forceinline__ void nano_mxfp4_extract_half(
         const uint32_t * __restrict__ sb_u32, int local_blk, int half_idx,
         uint8_t & e_out, uint32_t & q4_0_out, uint32_t & q4_1_out) {
@@ -176,7 +176,7 @@ static __device__ __forceinline__ void nano_mxfp4_extract_half(
     const uint32_t sh_q = (uint32_t) ((off_q & 3) * 8);
     const uint32_t u0 = sb_u32[w_q + 0];
     const uint32_t u1 = sb_u32[w_q + 1];
-    const uint32_t u2 = sb_u32[w_q + 2];
+    const uint32_t u2 = sb_u32[(off_q + 7) >> 2];
     q4_0_out = __funnelshift_r(u0, u1, sh_q);
     q4_1_out = __funnelshift_r(u1, u2, sh_q);
 }
@@ -499,7 +499,7 @@ static __device__ __forceinline__ void nano_aif_inline_wht_q8(
 //     (4 double-buffered 8-row cp.async.cg.16 strips = 3,264 B/strip)
 //   - General NB_CONST == 0 (nb in {8,16,32,40,48,56}): 16 rows/CTA (4 x 4-row strips)
 //   - Single launch (inline swizzled Q8_1 quantization), 6-PRMT register-constant E2M1 LUT
-//   - 0-ULP bit-exact to mul_mat_vec_q (N=1) and mul_mat_vec_q_moe (N=2..7), and serves N=8 directly
+//   - Matches mul_mat_vec_q (N=1) and mul_mat_vec_q_moe (N=2..7)
 // =================================================================================================
 template <int NB_CONST, bool MULTI_TOK>
 __global__ void __launch_bounds__(128, MULTI_TOK ? 6 : 8)
@@ -519,7 +519,7 @@ k_nano_mxfp4_small(
     constexpr int ROWS_CTA   = ROWS_BATCH * NBATCHES; // 32 for K=768, 16 for general small-K
     constexpr int MAX_NB     = (NB_CONST > 0) ? NB_CONST : 56;
     constexpr int STRIP_MAXB = (NB_CONST == 24) ? (8 * 24 * NANO_MXFP4_BLK_BYTES) : (4 * 56 * NANO_MXFP4_BLK_BYTES);
-    constexpr int STRIP_PAD  = STRIP_MAXB + 16; // +16B guard so branchless funnelshift u2 stays in SMEM
+    constexpr int STRIP_PAD  = STRIP_MAXB + 16;
 
     const int nb         = (NB_CONST > 0) ? NB_CONST : nb_arg;
     const int row0       = (int) blockIdx.x * ROWS_CTA;
@@ -874,7 +874,7 @@ static bool nano_mmid2_launch_mxfp4_small(
 //     0-ULP bit-exact to mul_mat_vec_q<GGML_TYPE_MXFP4, 1, small_k=false>.
 //   - N = 2..7 (k_nano_mxfp4_large_tn): 4-warp ballot-dedup (n_routes <= 128), 2 rows/warp (8/CTA),
 //     per-warp independent double-buffered 32-block (544 B = 34 x 16B) cp.async.cg.16,
-//     decode-once across FC=4 routes/pass, 0-ULP bit-exact to mul_mat_vec_q_moe (and serves N=8).
+//     decode-once across FC=4 routes/pass, matching mul_mat_vec_q_moe.
 // =================================================================================================
 __global__ void __launch_bounds__(128, 8)
 k_nano_mxfp4_large_t1(

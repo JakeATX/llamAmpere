@@ -137,17 +137,18 @@ static int test_mxfp4_decoder_exhaustive() {
 // =================================================================================================
 static int test_mxfp4_extract_exhaustive() {
     constexpr int MAX_BLKS = 128;
-    std::vector<uint8_t> raw(MAX_BLKS * NANO_MXFP4_BLK_BYTES + 16, 0xCC);
+    std::vector<uint32_t> words(MAX_BLKS * NANO_MXFP4_BLK_BYTES / sizeof(uint32_t));
+    uint8_t * raw = reinterpret_cast<uint8_t *>(words.data());
     for (int b = 0; b < MAX_BLKS; ++b) {
-        uint8_t * bp = raw.data() + b * NANO_MXFP4_BLK_BYTES;
+        uint8_t * bp = raw + b * NANO_MXFP4_BLK_BYTES;
         bp[0] = (uint8_t) ((b * 37 + 11) & 0xFF);
         for (int j = 0; j < 16; ++j) {
             bp[1 + j] = (uint8_t) ((b * 13 + j * 29 + 5) & 0xFF);
         }
     }
-    const uint32_t * sb_u32 = reinterpret_cast<const uint32_t *>(raw.data());
+    const uint32_t * sb_u32 = words.data();
     for (int b = 0; b < MAX_BLKS; ++b) {
-        const uint8_t * bp = raw.data() + b * NANO_MXFP4_BLK_BYTES;
+        const uint8_t * bp = raw + b * NANO_MXFP4_BLK_BYTES;
         for (int half = 0; half < 2; ++half) {
             uint8_t e = 0;
             uint32_t q0 = 0, q1 = 0;

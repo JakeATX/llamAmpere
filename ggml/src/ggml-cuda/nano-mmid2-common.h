@@ -308,7 +308,6 @@ static inline void nano_mmid2_host_mxfp4_decode_interleaved(uint32_t q4, uint32_
 }
 
 // Pure-C++ mirror of SMEM 17-byte block_mxfp4 half-block extraction from a 4B-aligned word buffer
-// Requires sb_u32 to have at least 1 extra padding word past the strip end.
 static inline void nano_mmid2_host_mxfp4_extract_half(
         const uint32_t * sb_u32, int local_blk, int half_idx,
         uint8_t & e_out, uint32_t & q4_0_out, uint32_t & q4_1_out) {
@@ -322,7 +321,7 @@ static inline void nano_mmid2_host_mxfp4_extract_half(
     const uint32_t sh_q = (uint32_t) ((off_q & 3) * 8);
     const uint32_t u0 = sb_u32[w_q + 0];
     const uint32_t u1 = sb_u32[w_q + 1];
-    const uint32_t u2 = sb_u32[w_q + 2];
+    const uint32_t u2 = sb_u32[(off_q + 7) >> 2];
     q4_0_out = nano_mmid2_host_funnelshift_r(u0, u1, sh_q);
     q4_1_out = nano_mmid2_host_funnelshift_r(u1, u2, sh_q);
 }
