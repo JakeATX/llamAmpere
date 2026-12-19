@@ -5116,19 +5116,6 @@ bool llama_moe_cache::boundary() const {
     return pimpl->ux.boundary;
 }
 
-bool llama_moe_cache::xbyte_row_stats(uint64_t * misses, uint64_t * bytes, uint64_t * lookups, int32_t n_rows) const {
-    if (!pimpl->xbyte_on) {
-        return false;
-    }
-    for (int32_t r = 0; r < n_rows; ++r) {
-        const bool in = r < impl::xbyte_rows;
-        if (misses)  { misses[r]  = in ? pimpl->xbyte_miss[r].load(std::memory_order_relaxed)  : 0; }
-        if (bytes)   { bytes[r]   = in ? pimpl->xbyte_bytes[r].load(std::memory_order_relaxed) : 0; }
-        if (lookups) { lookups[r] = in ? pimpl->xbyte_look[r].load(std::memory_order_relaxed)  : 0; }
-    }
-    return true;
-}
-
 void llama_moe_cache::request_end() {
     pimpl->request_end();
 }
@@ -5166,6 +5153,19 @@ bool llama_moe_cache::og_enabled() const {
         }
     }
     return false;
+}
+
+bool llama_moe_cache::xbyte_row_stats(uint64_t * misses, uint64_t * bytes, uint64_t * lookups, int32_t n_rows) const {
+    if (!pimpl->xbyte_on) {
+        return false;
+    }
+    for (int32_t r = 0; r < n_rows; ++r) {
+        const bool in = r < impl::xbyte_rows;
+        if (misses)  { misses[r]  = in ? pimpl->xbyte_miss[r].load(std::memory_order_relaxed)  : 0; }
+        if (bytes)   { bytes[r]   = in ? pimpl->xbyte_bytes[r].load(std::memory_order_relaxed) : 0; }
+        if (lookups) { lookups[r] = in ? pimpl->xbyte_look[r].load(std::memory_order_relaxed)  : 0; }
+    }
+    return true;
 }
 
 void llama_moe_cache::og_check_result() {
