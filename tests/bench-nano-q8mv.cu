@@ -5,7 +5,7 @@
 //   - q8a16     : current default k_q8a16<1, 2, 1> (f32 activations, no separate quantize launch)
 //   - q8dense   : new mmvq-q8dense (F32 activation, CTA split-K / persistent)
 //   - grouped   : linear Q+K+V (3072+9216+4608 x 3072) and sparse Q+V+K (4096+256+256 x 3072) vs 3 launches
-// Note: NMSE <= 5e-4 here is only a micro-benchmark sanity check; model quality requires same-file
+// Require byte equality with Q8A16 and NMSE <= 5e-4 against legacy MMVQ. Model quality requires same-file
 // forced-token (-b 1 -ub 1) KLD qualification against LLAMA_NANO_Q8MV=0.
 // Full-model gains also require measuring real route distribution (incl. NORMQ vs concat3), occupancy,
 // shared-memory transactions, and barrier stalls on GPU.
@@ -422,12 +422,10 @@ int main(int argc, char ** argv) {
             std::exit(1);
         }
 
-        // L2-flushed timing (use fewer iters for giant 855 MB output.weight so total runtime stays < 15 s).
-        const int shape_iters = (sp.M >= 131072) ? std::min(iters, 15) : iters;
-        const float us_mmvq_q  = measure_median_us(run_mmvq_q,  d_flush, flush_vecs, stream, 4, shape_iters);
-        const float us_mmvq_c  = measure_median_us(run_mmvq_c,  d_flush, flush_vecs, stream, 4, shape_iters);
-        const float us_a16     = measure_median_us(run_q8a16,   d_flush, flush_vecs, stream, 4, shape_iters);
-        const float us_q8dense = measure_median_us(run_q8dense, d_flush, flush_vecs, stream, 4, shape_iters);
+        const float us_mmvq_q  = measure_median_us(run_mmvq_q,  d_flush, flush_vecs, stream, 4, iters);
+        const float us_mmvq_c  = measure_median_us(run_mmvq_c,  d_flush, flush_vecs, stream, 4, iters);
+        const float us_a16     = measure_median_us(run_q8a16,   d_flush, flush_vecs, stream, 4, iters);
+        const float us_q8dense = measure_median_us(run_q8dense, d_flush, flush_vecs, stream, 4, iters);
 
         const double gb_mmvq_q  = (total_io_bytes / 1e9) / ((double) us_mmvq_q  / 1e6);
         const double gb_mmvq_c  = (total_io_bytes / 1e9) / ((double) us_mmvq_c  / 1e6);

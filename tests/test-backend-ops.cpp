@@ -14042,10 +14042,10 @@ static void add_q8tc_sk_cases(std::vector<std::unique_ptr<test_case>> & cases, b
     cases.emplace_back(new test_q8tc_sk(1000, 5, 1280));
 }
 
-// [NANO-Q8MV] Batch-1 Q8_0 x q8_1 dense mat-vec (LLAMA_NANO_Q8MV=1, default off):
+// [NANO-Q8MV] Batch-1 Q8_0 x F32 dense mat-vec (LLAMA_NANO_Q8MV=1, default off):
 // covers positive engagement (single, intra-CTA split-K, optional 2-pass cross-CTA split-K,
 // 8-block tail, odd rows + uneven split, persistent tall head, concat3, view-separated group,
-// dedicated NORMQ), negative dispatch / fallback (unmarked arch, compute buffer, T=2/3, BF16,
+// dedicated NORMQ), negative dispatch / fallback (unmarked arch, compute buffer, T=2/3/4/16, BF16,
 // non-multiple K, padded stride, +34 B weight misalignment, +4 B activation misalignment,
 // incompatible planar Q8P +272 B view), real CUDA graph capture/replay + intervening graph
 // byte comparison, and two independent concurrent CUDA contexts with alternating inputs.
