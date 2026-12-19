@@ -1574,24 +1574,26 @@ int main() {
         CHECK(ggml_moe_og_poll(ring.get(), 1, &out_rec) == 1);
         CHECK(out_rec.layer == 3 && out_rec.n_ids == 4 && out_rec.ids[3] == 44);
         CHECK(ggml_moe_og_poll_ext(ring.get(), nullptr, 1, &out_rec, &out_ext) == 1);
-        CHECK(out_ext.flags == 0 && out_ext.n_guaranteed == 0);
+        CHECK(out_ext.flags == 0 && out_ext.n_guaranteed == 0 && out_ext.n_skip_prefix == 0);
 
-        ext->proto_tag           = GGML_MOE_OG_PROTO_TAG_V2;
-        ext->vstage_slots        = 30;
-        ring->rec[62].layer      = 7;
-        ring->rec[62].n_ids      = 8;
-        ring->rec[62].n_used     = 4;
-        ring->rec[62].need       = 1;
-        ring->rec[62].row        = 2;
-        ring->rec[62].n_slots    = 64;
-        ring->rec[62].ids[7]     = 55;
-        ext->rec[62].flags        = GGML_MOE_OG_REC_VERIFY;
-        ext->rec[62].n_guaranteed = 2;
-        ring->rec[62].seq        = 62;
-        ring->last               = 62;
+        ext->proto_tag            = GGML_MOE_OG_PROTO_TAG_V2;
+        ext->vstage_slots         = 30;
+        ring->rec[62].layer       = 7;
+        ring->rec[62].n_ids       = 8;
+        ring->rec[62].n_used      = 4;
+        ring->rec[62].need        = 1;
+        ring->rec[62].row         = 2;
+        ring->rec[62].n_slots     = 64;
+        ring->rec[62].ids[7]      = 55;
+        ext->rec[62].flags         = GGML_MOE_OG_REC_VERIFY | GGML_MOE_OG_REC_REPLAY;
+        ext->rec[62].n_guaranteed  = 2;
+        ext->rec[62].n_skip_prefix = 3;
+        ring->rec[62].seq         = 62;
+        ring->last                = 62;
         CHECK(ggml_moe_og_poll_ext(ring.get(), ext.get(), 62, &out_rec, &out_ext) == 62);
         CHECK(out_rec.layer == 7 && out_rec.ids[7] == 55);
-        CHECK(out_ext.flags == GGML_MOE_OG_REC_VERIFY && out_ext.n_guaranteed == 2);
+        CHECK(out_ext.flags == (GGML_MOE_OG_REC_VERIFY | GGML_MOE_OG_REC_REPLAY) &&
+                out_ext.n_guaranteed == 2 && out_ext.n_skip_prefix == 3);
 
         // 11d. Bidirectional compatibility validator matrix:
         // Exact v2 match passes; ANY mismatch (old rec/ring, old 128B exact ctrl, 64B exact ctrl, wrong version, missing ext) rejects!

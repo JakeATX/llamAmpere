@@ -422,11 +422,13 @@ static inline uint64_t ggml_moe_og_poll_ext(
         if (out_ext != NULL) {
             if (ext != NULL) {
                 const volatile struct ggml_moe_og_rec_ext * er = &ext->rec[s % GGML_MOE_OG_RING];
-                out_ext->flags        = er->flags;
-                out_ext->n_guaranteed = er->n_guaranteed;
+                out_ext->flags         = er->flags;
+                out_ext->n_guaranteed  = er->n_guaranteed;
+                out_ext->n_skip_prefix = er->n_skip_prefix;
             } else {
-                out_ext->flags        = 0;
-                out_ext->n_guaranteed = 0;
+                out_ext->flags         = 0;
+                out_ext->n_guaranteed  = 0;
+                out_ext->n_skip_prefix = 0;
             }
         }
         const int n = out->n_ids < 0 ? 0 : out->n_ids > GGML_MOE_OG_MAX_IDS ? GGML_MOE_OG_MAX_IDS : out->n_ids;
