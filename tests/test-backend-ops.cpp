@@ -30,6 +30,7 @@
 #include "../ggml/src/ggml-impl.h"
 #include "../ggml/src/ggml-ai4.h"
 #include "../ggml/src/ggml-ait.h"
+#include "ggml-top-k-mr.h"
 #include "../src/llama-lsa-gather.h"
 #include "../src/llama-moe-bucket.h"
 #if defined(__linux__)
@@ -51,6 +52,7 @@
 #include <ctime>
 #include <future>
 #include <fstream>
+#include <functional>
 #include <memory>
 #include <limits>
 #include <mutex>
@@ -19292,6 +19294,151 @@ struct test_top_k : public test_case {
                 ggml_backend_tensor_set(t, data.data(), r * t->nb[1], t->ne[0] * sizeof(float));
             }
         }
+    }
+};
+
+// fork: host checks for the opt-in, including the single-row decode and large prefill exclusions.
+static_assert(ggml_top_k_mr_enabled("1") && !ggml_top_k_mr_enabled(nullptr));
+static_assert(!ggml_top_k_mr_enabled("") && !ggml_top_k_mr_enabled("01"));
+static_assert(!ggml_top_k_mr_enabled("0") && !ggml_top_k_mr_enabled("10"));
+static_assert(ggml_top_k_mr_fits(65536, 2, 2048) && ggml_top_k_mr_fits(131072, 8, 2048));
+static_assert(!ggml_top_k_mr_fits(65535, 2, 2048) && !ggml_top_k_mr_fits(131073, 8, 2048));
+static_assert(!ggml_top_k_mr_fits(100352, 1, 2048) && !ggml_top_k_mr_fits(100352, 9, 2048));
+static_assert(!ggml_top_k_mr_fits(100352, 2, 1024) && !ggml_top_k_mr_fits(100352, 2, 2049));
+
+struct test_top_k_mr : public test_case {
+    const int ncols, nrows, k, nstreams;
+    const bool nano;
+    ggml_tensor * input = nullptr;
+    int round = 0;
+    bool ordered = true;
+    bool is_cuda = false;
+    std::vector<float> scores;
+    using count_fn = int64_t (*)(ggml_backend_t, const char *);
+    count_fn count = nullptr;
+    int64_t mr_before = -1;
+    int64_t replays_before = -1;
+
+    test_top_k_mr(int ncols, int nrows, int k, int nstreams = 1, bool nano = true)
+        : ncols(ncols), nrows(nrows), k(k), nstreams(nstreams), nano(nano) {}
+
+    std::string vars() override { return VARS_TO_STR5(ncols, nrows, k, nstreams, nano) + ",mr=1,ties=1"; }
+    bool run_whole_graph() override { return true; }
+    bool perf_whole_graph() override { return true; }
+    bool dump_hash() override { return true; }
+    int graph_replays() override { return 3; }
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        GGML_ASSERT(nrows % nstreams == 0);
+        input = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, ncols, nrows/nstreams, 1, nstreams);
+        if (k == ncols) {
+            return ggml_argsort(ctx, input, GGML_SORT_ORDER_DESC);
+        }
+        ggml_tensor * out = ggml_top_k(ctx, input, k);
+        if (nano) {
+            ggml_top_k_mr_hint(out);
+        }
+        return out;
+    }
+
+    void initialize_tensors(ggml_context *) override {
+        std::mt19937 rng(1234 + round++);
+        scores.resize(nrows * ncols);
+        for (int r = 0; r < nrows; ++r) {
+            float * row = scores.data() + r * ncols;
+            for (int c = 0; c < ncols; ++c) {
+                switch (r % 4) {
+                    case 0: row[c] = float(c - ncols/2); break;
+                    case 1: row[c] = float(c / 17);      break; // ties across rank 2048
+                    case 2: row[c] = c < 1000 ? float(c) : -INFINITY; break;
+                    case 3: row[c] = c % 2 ? -0.0f : +0.0f; break;
+                }
+            }
+            std::shuffle(row, row + ncols, rng);
+        }
+        ggml_backend_tensor_set(input, scores.data(), 0, ggml_nbytes(input));
+    }
+
+    void before_backend_eval(ggml_backend_t backend) override {
+        ordered = true;
+        if (round == 1) {
+            auto * reg = ggml_backend_dev_backend_reg(ggml_backend_get_device(backend));
+            is_cuda = reg && strcmp(ggml_backend_reg_name(reg), "CUDA") == 0;
+            if (is_cuda) {
+                count = (count_fn) ggml_backend_reg_get_proc_address(reg, "ggml_backend_cuda_fusion_count");
+                mr_before = count ? count(backend, "top_k_mr") : -1;
+                replays_before = count ? count(backend, "cuda_graph_replays") : -1;
+            }
+        }
+    }
+
+    bool verify_backend_result(ggml_backend_t backend) override {
+        if (!is_cuda) {
+            return true;
+        }
+        const char * req = getenv("GGML_TEST_REQUIRE_GRAPH_REPLAY");
+        const bool require_replay = req && atoi(req) != 0;
+        if (mr_before < 0 || replays_before < 0) {
+            if (require_replay) {
+                printf("missing CUDA top_k_mr or replay counter ");
+                return false;
+            }
+            return true;
+        }
+        const bool expected = nano && k == 2048 && nrows >= 2 && nrows <= 8 && ggml_top_k_mr_enabled(getenv("LLAMA_NANO_TOPK_MR"));
+        const bool captured = count(backend, "top_k_mr") > mr_before;
+        const bool replayed = count(backend, "cuda_graph_replays") > replays_before;
+        if (captured && !expected) {
+            printf("unexpected top_k_mr dispatch ");
+            return false;
+        }
+        if (require_replay && round == graph_replays() && (!replayed || captured != expected)) {
+            printf("top_k_mr expected=%d captured=%d replayed=%d ", expected, captured, replayed);
+            return false;
+        }
+        // Only the captured radix paths promise stable column order. Eager warmup can take several calls.
+        if (!ordered && (captured || (k == ncols && replayed))) {
+            printf("unstable radix order in round %d ", round);
+            return false;
+        }
+        return true;
+    }
+
+    double err(const float * a, const float * b, size_t n) override {
+        GGML_ASSERT(n == size_t(nrows * k));
+        std::vector<int> want(ncols);
+        std::vector<bool> seen(ncols);
+        std::vector<float> got(k);
+        for (int r = 0; r < nrows; ++r) {
+            const float * row = scores.data() + r * ncols;
+            std::iota(want.begin(), want.end(), 0);
+            std::stable_sort(want.begin(), want.end(), [&](int i, int j) { return row[i] > row[j]; });
+            for (const float * ids : {a, b}) {
+                std::fill(seen.begin(), seen.end(), false);
+                for (int i = 0; i < k; ++i) {
+                    const float id = ids[r * k + i];
+                    if (!(id >= 0 && id < ncols) || seen[int(id)]) {
+                        return 1;
+                    }
+                    const int col = int(id);
+                    if (ids == a && col != want[i]) {
+                        ordered = false;
+                    }
+                    seen[col] = true;
+                    got[i] = row[col];
+                }
+                // TOP_K allows unordered output, ARGSORT requires descending scores.
+                if (k != ncols) {
+                    std::sort(got.begin(), got.end(), std::greater<float>());
+                }
+                for (int i = 0; i < k; ++i) {
+                    if (got[i] != row[want[i]]) {
+                        return 1;
+                    }
+                }
+            }
+        }
+        return 0;
     }
 };
 
@@ -43499,6 +43646,16 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
         test_cases.emplace_back(new test_argsort(GGML_TYPE_F32, {2048, 512, 1, 1}, order)); // test CUDA dispatching to radix sort for nrows > = 1 in graph mode
     }
 
+    for (int nrows = 1; nrows <= 9; ++nrows) {
+        const int ncols = nrows == 3 ? 97638 : 100352;
+        test_cases.emplace_back(new test_top_k_mr(ncols, nrows, 2048));
+        if (nrows == 2 || nrows == 3 || nrows == 8) {
+            test_cases.emplace_back(new test_top_k_mr(ncols, nrows, ncols));
+        }
+    }
+    test_cases.emplace_back(new test_top_k_mr(100352, 2, 2048, 1, false));
+    test_cases.emplace_back(new test_top_k_mr(98304, 8, 2048, 2));
+
     for (int n = 1; n < 5; ++n) {
         for (int k = 1; k <= n; ++k) {
             test_cases.emplace_back(new test_top_k(GGML_TYPE_F32, {n, 2, 1, 3}, k, true));
@@ -49954,6 +50111,10 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_perf() {
                 test_cases.emplace_back(new test_top_k(GGML_TYPE_F32, {cols, nrows, 1, 1}, k));
             }
         }
+    }
+
+    for (int nrows = 1; nrows <= 8; ++nrows) {
+        test_cases.emplace_back(new test_top_k_mr(98304, nrows, 2048));
     }
 
     // qwen4exp sparse-attention indexer: nrows = n_tokens/n_stream, so tg gives nrows==1.

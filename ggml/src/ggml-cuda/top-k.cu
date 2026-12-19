@@ -2,6 +2,7 @@
 
 #include <atomic>
 #include "top-k.cuh"
+#include "ggml-top-k-mr.h"
 #include "top-k-ampere.cuh"
 #include "qsa-topk-fattn.cuh"
 #include "q4p-mu.cuh"
@@ -1121,8 +1122,10 @@ static void ggml_cuda_top_k_sort_fallback_upstream(ggml_cuda_pool & pool, const 
 
 // fork (v0.6.3 selection, the default): CUB DeviceTopK per row when available, else a stable bitonic / CUB argsort and
 // copy (on HIP without CUB, radix select above 1024 columns). Routing ties and order stay those of v0.6.3.
-static void ggml_cuda_top_k_sort_fallback_ours(ggml_cuda_pool & pool, const float * src0_d, int * dst_d, const int64_t ncols,
-                                               const int64_t nrows, const int64_t k, cudaStream_t stream) {
+static void ggml_cuda_top_k_sort_fallback_ours(ggml_backend_cuda_context & ctx, const ggml_tensor * dst, const float * src0_d,
+                                               int * dst_d, const int64_t ncols, const int64_t nrows, cudaStream_t stream) {
+    ggml_cuda_pool & pool = ctx.pool();
+    const int64_t k = dst->ne[0];
 #ifdef CUB_TOP_K_AVAILABLE
     // TODO: Switch to `DeviceSegmentedTopK` for multi-row TopK once implemented
     // https://github.com/NVIDIA/cccl/issues/6391
@@ -1136,7 +1139,18 @@ static void ggml_cuda_top_k_sort_fallback_ours(ggml_cuda_pool & pool, const floa
     const size_t max_shared_mem = ggml_cuda_info().devices[ggml_cuda_get_device()].smpb;
     const bool   use_bitonic    = shared_mem <= max_shared_mem && ncols <= 1024;
     // src0 is contiguous (asserted by the caller), so its row stride nb01 is ncols floats
-    const int    chunk_nrows    = ggml_cuda_chunk_nrows(ncols * sizeof(float), nrows);
+    int          chunk_nrows    = ggml_cuda_chunk_nrows(ncols * sizeof(float), nrows);
+#if defined(USE_CUDA_GRAPH) && !defined(GGML_USE_MUSA)
+    // fork: both captured radix sorts are stable over ascending column IDs. The eager segmented sort has no such guarantee.
+    if (dst->op_params[0] == 1 && ggml_top_k_mr_fits(ncols, nrows, k)) {
+        cudaStreamCaptureStatus status;
+        CUDA_CHECK(cudaStreamIsCapturing(stream, &status));
+        if (status == cudaStreamCaptureStatusActive) {
+            chunk_nrows = 1;
+            ctx.fusion_stats.top_k_mr++;
+        }
+    }
+#endif
 
     ggml_cuda_pool_alloc<int> temp_dst_alloc(pool, ncols * chunk_nrows);
     int *                     tmp_dst = temp_dst_alloc.get();
@@ -1172,13 +1186,13 @@ static void ggml_cuda_top_k_sort_fallback_ours(ggml_cuda_pool & pool, const floa
 #endif
 }
 
-static void ggml_cuda_top_k_sort_fallback(ggml_cuda_pool & pool, const float * src0_d, int * dst_d, const int64_t ncols,
-                                          const int64_t nrows, const int64_t k, cudaStream_t stream) {
+static void ggml_cuda_top_k_sort_fallback(ggml_backend_cuda_context & ctx, const ggml_tensor * dst, const float * src0_d,
+                                          int * dst_d, const int64_t ncols, const int64_t nrows, cudaStream_t stream) {
     static const bool upstream = [] { const char * e = getenv("GGML_CUDA_TOPK_UPSTREAM"); return e && atoi(e) != 0; }();
     if (upstream) {
-        ggml_cuda_top_k_sort_fallback_upstream(pool, src0_d, dst_d, ncols, nrows, k, stream);
+        ggml_cuda_top_k_sort_fallback_upstream(ctx.pool(), src0_d, dst_d, ncols, nrows, dst->ne[0], stream);
     } else {
-        ggml_cuda_top_k_sort_fallback_ours(pool, src0_d, dst_d, ncols, nrows, k, stream);
+        ggml_cuda_top_k_sort_fallback_ours(ctx, dst, src0_d, dst_d, ncols, nrows, stream);
     }
 }
 
@@ -1386,7 +1400,7 @@ void ggml_cuda_op_top_k(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
             ggml_cuda_pool_alloc<int> ref(pool, nrows * k);
             const bool tiled = ggml_cuda_top_k_tiled(pool, src0_d, ref.get(), ncols, nrows, k, stream);
             if (!tiled) {
-                ggml_cuda_top_k_sort_fallback(pool, src0_d, ref.get(), ncols, nrows, k, stream);
+                ggml_cuda_top_k_sort_fallback(ctx, dst, src0_d, ref.get(), ncols, nrows, stream);
             }
             ggml_cuda_pool_alloc<unsigned long long> n_diff(pool, 1);
             CUDA_CHECK(cudaMemsetAsync(n_diff.get(), 0, sizeof(unsigned long long), stream));
@@ -1409,5 +1423,5 @@ void ggml_cuda_op_top_k(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
         return;
     }
 
-    ggml_cuda_top_k_sort_fallback(pool, src0_d, dst_d, ncols, nrows, k, stream);
+    ggml_cuda_top_k_sort_fallback(ctx, dst, src0_d, dst_d, ncols, nrows, stream);
 }

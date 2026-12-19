@@ -3,6 +3,7 @@
 #include "llama-memory-recurrent.h"
 #include "llama-moe-cache.h"
 #include "ggml-moe-onegraph.h"
+#include "ggml-top-k-mr.h"
 
 // Mistral 5 NemoChonk. Ported by hand from the upstream NemoChonk pull requests (MIT; Xuan Son Nguyen, Theophile Lafargue)
 // and adapted to this tree: the sparse attention path follows qwen4exp's store / SJ-KVaRN / attention sequence, the MoE
@@ -434,7 +435,11 @@ ggml_tensor * llm_build_nemochonk_base::build_dsa(
 
     // only the top-k cells of each token stay visible
     const int64_t n_top_k = std::min<int64_t>(score->ne[0], hparams.indexer_top_k);
-    auto * top_k = ggml_cont(ctx0, ggml_top_k(ctx0, score, n_top_k));
+    auto * top_k = ggml_top_k(ctx0, score, n_top_k);
+    if (llama_arch_is_nano(model.arch, hparams.indexer_n_head)) {
+        ggml_top_k_mr_hint(top_k);
+    }
+    top_k = ggml_cont(ctx0, top_k);
     cb(top_k, "indexer_top_k", il);
     auto * sel = build_top_k_mask(mask, top_k, il);
     cb(sel, "kq_mask_dsa", il);
