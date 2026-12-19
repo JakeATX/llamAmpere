@@ -13691,6 +13691,10 @@ static void * ggml_cuda_g15_claim_q8(ggml_backend_cuda_context & ctx, const ggml
     if (!ggml_cuda_q8_cacheable(ctx, q8_bytes)) {
         return nullptr;
     }
+    // env overrides that move a consumer onto a private-quantize path (K4 min width, KQTC without its q8 cache): decline
+    if (getenv("GGML_CUDA_IQ4XS_K4_MIN_N") != nullptr || getenv("GGML_CUDA_KQ_TC_Q8CACHE") != nullptr) {
+        return nullptr;
+    }
     if (consumer == GGML_TYPE_IQ4_XS && act->ne[1] >= 5) {
         return nullptr;   // IQ4_XS K4A (5+ columns, Ampere default) quantizes its own activation and never reads the cache
     }
