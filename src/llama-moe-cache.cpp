@@ -88,6 +88,7 @@ struct moe_cache_lru {
         this->n_expert = n_expert;
         this->n_slots  = n_slots;
         this->empty    = n_slots;
+        prior_limit = (int32_t) (prior_keep * n_slots);
         this->n_dead   = 0;
         slot_map.assign(n_layer, nullptr);
         key_of.assign(n_slots, -1);
@@ -143,14 +144,17 @@ struct moe_cache_lru {
     int32_t key_layer (int32_t key) const { return key / n_expert; }
     int32_t key_expert(int32_t key) const { return key % n_expert; }
 
-    // for a key after use(): its CRF is >= 1, so log2 is >= 0 and the cast is the floor
-    // PFPRIOR (LLAMA_MOE_CACHE_PRIOR): prior_floor[key] raises the class of the calibration-hottest keys, so the eviction
-    // score age/2^class keeps them longer than their recent use alone would. Empty = off (unchanged).
+    // fork (PFPRIOR): retain the ranking across resize so the floor covers the requested share of the new slots.
+    std::vector<int32_t> prior_rank; // one-based, zero for unranked keys
+    double prior_keep = 0;
+    int32_t prior_limit = 0;
+    int prior_class = 0;
+
     int class_of(int32_t key) const {
-        const int c = std::min(n_class - 1, (int) std::log2(crf[key]));
-        return prior_floor.empty() ? c : std::max(c, (int) prior_floor[key]);
+        // A speculative fill can be moved or restored before its first use.
+        const int c = crf[key] >= 1.0f ? std::min(n_class - 1, (int) std::log2(crf[key])) : 0;
+        return prior_limit && prior_rank[key] > 0 && prior_rank[key] <= prior_limit ? std::max(c, prior_class) : c;
     }
-    std::vector<uint8_t> prior_floor; // [n_layer*n_expert] PFPRIOR class floor, empty = off; init() leaves it (it survives resize)
 
     // the CRF of a key, decayed by the time since its last use
     float decayed_crf(int32_t il, int32_t key) const {
@@ -2527,23 +2531,33 @@ struct llama_moe_cache::impl {
             std::sort(u.begin(), u.end(), [](const auto & a, const auto & b) {
                 return a.first != b.first ? a.first > b.first : a.second < b.second;
             });
-            const size_t n_keep = std::min(u.size(), (size_t) std::floor(keep * (double) g.n_slots));
-            if (n_keep == 0) {
+            if (keep == 0.0) {
                 continue;
             }
-            g.lru.prior_floor.assign(g.lru.crf.size(), 0);
-            for (size_t k = 0; k < n_keep; ++k) {
-                g.lru.prior_floor[(size_t) u[k].second] = (uint8_t) floor_cls;
+            auto & lru = g.lru;
+            lru.prior_rank.assign(lru.crf.size(), 0);
+            lru.prior_class = floor_cls;
+            lru.prior_keep = keep;
+            lru.prior_limit = (int32_t) (keep * g.n_slots);
+            for (size_t k = 0; k < u.size(); ++k) {
+                lru.prior_rank[u[k].second] = (int32_t) k + 1;
             }
-            // keys already cached (seeded) move to their new class list
-            for (int32_t s = 0; s < g.lru.n_slots; ++s) {
-                const int32_t key = g.lru.key_of[s];
-                if (key >= 0 && g.lru.prior_floor[(size_t) key] != 0 && g.lru.list_of[s] >= 0) {
-                    g.lru.move(s, g.lru.class_of(key));
+            // Only move seeded keys whose class changed, preserving the others' recency.
+            for (int32_t s = 0; s < lru.n_slots; ++s) {
+                const int32_t key = lru.key_of[s];
+                if (key >= 0 && lru.list_of[s] >= 0 && lru.class_of(key) != lru.list_of[s]) {
+                    lru.move(s, lru.class_of(key));
                 }
             }
-            n_floor += n_keep;
+            if (lru.prior_limit == 0) {
+                continue;
+            }
+            n_floor += std::min(u.size(), (size_t) lru.prior_limit);
             n_groups++;
+        }
+        if (n_floor == 0) {
+            LLAMA_LOG_WARN("%s: [PFPRIOR] cache prior has no protected keys at this cache size (keep %.2f)\n", __func__, keep);
+            return;
         }
         LLAMA_LOG_WARN("%s: [PFPRIOR] cache prior ENGAGED from %s: %zu experts in %zu groups get class floor %d (keep %.2f of each "
                 "group's slots; %zu lines, %zu mapped, %zu not cached)\n", __func__, path, n_floor, n_groups, floor_cls, keep, n_lines,
@@ -3644,7 +3658,7 @@ struct llama_moe_cache::impl {
             const int32_t key = lru.make_key(cn, e);
             lru.key_of[s] = key;
             slots[e]      = s;
-            lru.move(s, lru.crf[key] >= 1.0f ? lru.class_of(key) : 0);
+            lru.move(s, lru.class_of(key));
             pf_fills.push_back({ e, s });
             pf_experts.push_back(e);
         }
@@ -4179,7 +4193,7 @@ struct llama_moe_cache::impl {
             const int32_t e  = lru.key_expert(key);
             lru.key_of[v] = key;
             lru.slot_map[il][e] = v;
-            lru.move(v, std::max(0, lru.class_of(key)));
+            lru.move(v, lru.class_of(key));
             lru.key_of[s] = -1; // the old slot is unused now; the caller retires it
             lru.n_filled--;
             const layer & l = layers[il];
