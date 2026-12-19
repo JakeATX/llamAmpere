@@ -2141,6 +2141,7 @@ int main() {
         }
 
         // Force capacity, max_batch and split-ubatch replay through the actual target graph.
+        set_env_var("LLAMA_NANO_EARLY_DEMAND", "1");
         for (int mode : { 0, 1, 2 }) {
             set_env_var("LLAMA_MOE_CACHE_SLOTS", mode == 0 ? "32" : "64");
             set_env_var("LLAMA_MOE_CACHE_MAX_BATCH", mode == 1 ? "8" : "32");
@@ -2148,7 +2149,7 @@ int main() {
             cp.n_ctx = cfg.n_ctx;
             cp.n_batch = 16;
             cp.n_ubatch = mode == 2 ? 2 : 16;
-            cp.moe_prefetch = 0;
+            cp.moe_prefetch = 1;
             cp.moe_cache_size = 4u * 1024u * 1024u;
             llama_context * ctx = llama_init_from_model(model, cp);
             CHECK(ctx && ctx->get_moe_cache());
@@ -2172,6 +2173,7 @@ int main() {
         }
         set_env_var("LLAMA_MOE_CACHE_SLOTS", nullptr);
         set_env_var("LLAMA_MOE_CACHE_MAX_BATCH", nullptr);
+        set_env_var("LLAMA_NANO_EARLY_DEMAND", nullptr);
         set_env_var("LLAMA_MOE_ONEGRAPH", nullptr);
         set_env_var("LLAMA_NANO_EXACT_PF", nullptr);
         set_env_var("LLAMA_NANO_EXACT_PF_PROJ", nullptr);
