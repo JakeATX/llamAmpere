@@ -208,6 +208,8 @@
 #include "ggml-cuda/top-k-mask.cuh"
 #include "ggml-cuda/inkmask.cuh"
 #include "ggml-cuda/inkrouter.cuh"
+#include "ggml-cuda/router-f32.cuh"
+#include "ggml-cuda/moe-reduce-par.cuh"
 #include "ggml-cuda/router-union.cuh"
 #include "ggml-cuda/q8a16.cuh"
 #include "ggml-cuda/q8tc-wide.cuh"
@@ -17595,14 +17597,19 @@ static int ggml_cuda_try_fuse_ink_router(ggml_backend_cuda_context * ctx, ggml_c
     // [FUSE ROUTERT] (fuse-routert.cuh, default on): also 2..8 rows
     const int64_t n_rows = y->ne[1];
     const bool    multi  = n_rows > 1;
+    // [ROUTERT_V2] (router-f32.cuh, GGML_CUDA_ROUTERT_V2=1, default off): F32 gate weights, 1..8 rows, MMVF route only
+    const bool    f32w   = w->type == GGML_TYPE_F32 && ggml_cuda_router_f32_on();
+    if (f32w && (n_rows < 1 || n_rows > GGML_CUDA_ROUTERT_MAX_ROWS)) {
+        return 0;
+    }
     // [MU-GROUPS] 9..32 rows: one router launch per row group (fuse-routert.cu); [WSTABLE] router bit: up to 64 rows in
     // width-stable slices (ggml_cuda_wstable_router_try)
     const bool wstable_rows = ggml_cuda_wstable_router_on() && n_rows <= 64;
-    if (multi && (!ggml_cuda_fuse_routert_on() ||
+    if (multi && !f32w && (!ggml_cuda_fuse_routert_on() ||
                 (n_rows > GGML_CUDA_ROUTERT_MAX_ROWS && !wstable_rows && ggml_cuda_mu_group_count(n_rows) == 0))) {
         return 0;
     }
-    if (w->type != GGML_TYPE_BF16 || y->type != GGML_TYPE_F32 || mm->type != GGML_TYPE_F32 ||
+    if ((w->type != GGML_TYPE_BF16 && !f32w) || y->type != GGML_TYPE_F32 || mm->type != GGML_TYPE_F32 ||
             n_rows < 1 || y->ne[2] != 1 || y->ne[3] != 1 || w->ne[2] != 1 || w->ne[3] != 1 ||
             !ggml_is_contiguous(w) || !ggml_is_contiguous(y) || !ggml_is_contiguous(mm) ||
             mm->ne[0] != w->ne[1] || ggml_nrows(mm) != n_rows || ggml_get_op_params_i32(mm, 1) != GGML_HINT_NONE) {
@@ -17615,7 +17622,7 @@ static int ggml_cuda_try_fuse_ink_router(ggml_backend_cuda_context * ctx, ggml_c
     }
     const int cc        = ggml_cuda_info().devices[device].cc;
     const int warp_size = ggml_cuda_info().devices[device].warp_size;
-    if (!multi && ggml_cuda_mul_mat_route(w, y, mm, cc, warp_size) != GGML_CUDA_MM_ROUTE_MMVF) {
+    if ((!multi || f32w) && ggml_cuda_mul_mat_route(w, y, mm, cc, warp_size) != GGML_CUDA_MM_ROUTE_MMVF) {
         return 0; // the logits replay mul_mat_vec_f (2..8 rows: its per-column sums whatever route the node would take)
     }
 
@@ -17666,7 +17673,8 @@ static int ggml_cuda_try_fuse_ink_router(ggml_backend_cuda_context * ctx, ggml_c
             weights->ne[0] != 1 || weights->ne[2] != n_rows || weights->ne[3] != 1 || ids->ne[0] != weights->ne[1] ||
             ids->ne[1] != n_rows ||
             ids->nb[1] / ggml_type_size(ids->type) != (size_t) mm->ne[0] ||
-            !ggml_cuda_inkrouter_supported(w, y, (int) weights->ne[1], cc, warp_size)) {
+            !(f32w ? ggml_cuda_router_f32_supported(w, y, (int) weights->ne[1], (int) n_rows, cc, warp_size)
+                   : ggml_cuda_inkrouter_supported(w, y, (int) weights->ne[1], cc, warp_size))) {
         return 0;
     }
     if (bias && (bias->type != GGML_TYPE_F32 || !ggml_is_contiguous(bias) || ggml_nelements(bias) != mm->ne[0])) {
@@ -17680,7 +17688,11 @@ static int ggml_cuda_try_fuse_ink_router(ggml_backend_cuda_context * ctx, ggml_c
                 ink_overlap(mm, y) || (bias && ink_overlap(mm, bias)) || ink_overlap(ids, weights)) {
             return 0;
         }
-        if (n_rows > GGML_CUDA_ROUTERT_MAX_ROWS && wstable_rows) {
+        if (f32w) {
+            if (!ggml_cuda_op_router_f32(*ctx, w, y, mm, weights, ids, clamp, scale, bias, args)) {
+                return 0;
+            }
+        } else if (n_rows > GGML_CUDA_ROUTERT_MAX_ROWS && wstable_rows) {
             if (!ggml_cuda_wstable_router_try(*ctx, w, y, mm, weights, ids, clamp, scale, bias, args)) {
                 return 0;
             }
@@ -20512,6 +20524,19 @@ static int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph 
 
     if (ggml_cuda_fusion_disabled()) {
         return 0;
+    }
+    // [MOE_REDUCE_PAR] (moe-reduce-par.cuh, GGML_CUDA_MOE_REDUCE_PAR=1, default off): decode expert sum in one launch
+    if ((cgraph->nodes[i]->op == GGML_OP_ADD || cgraph->nodes[i]->op == GGML_OP_MUL) && ggml_cuda_moe_reduce_par_on() &&
+            cuda_ctx->curr_stream_no == 0 && cuda_ctx->stream_context().concurrent_events.empty()) {
+        ggml_cuda_moe_reduce_par_match mrp;
+        const int n_mrp = ggml_cuda_match_moe_reduce_par(cgraph, i, ggml_cuda_info().devices[cuda_ctx->device].nsm, mrp);
+        if (n_mrp > 0) {
+            const int outs[2] = { i + n_mrp - 2, i + n_mrp - 1 };
+            if (ggml_cuda_check_fusion_memory_ranges(cgraph, i, n_mrp, outs, 2)) {
+                ggml_cuda_op_moe_reduce_par(*cuda_ctx, mrp);
+                return n_mrp - 1;
+            }
+        }
     }
     {
         const int n_ink = ggml_cuda_try_fuse_inkglue(cuda_ctx, cgraph, i);

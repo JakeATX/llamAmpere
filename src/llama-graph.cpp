@@ -4972,6 +4972,11 @@ ggml_tensor * llm_graph_context::build_moe_reduce(ggml_tensor * experts, ggml_te
         // unweighted one in the layer graph. Keep off unless explicitly requested even under LLAMA_LEAN_PROMPT=1
         // (forced in-place views corrupt Qwen4 prompt outputs).
         const bool w_inplace = [] { const char * e = getenv("LLAMA_MOE_WEIGHT_INPLACE"); return e && atoi(e) != 0; }();
+        // fork (MOE_REDUCE_PAR, default off): the weights' own nodes go first, so [ADD,] MUL, PERMUTE .. RESHAPE stay adjacent
+        static const bool reduce_par_w = [] { const char * e = getenv("GGML_CUDA_MOE_REDUCE_PAR"); return e && atoi(e) != 0; }();
+        if (reduce_par_w && n_tokens <= 8) {
+            ggml_build_forward_expand(gf, weights);
+        }
         experts = w_inplace && n_tokens > 8 ? ggml_mul_inplace(ctx0, experts, weights) : ggml_mul(ctx0, experts, weights);
         if (w_inplace && n_tokens > 8) {
             static std::atomic<bool> logged{false};  // engagement line for gates (LEANAUTO): first graph of a real context (reserve or prompt) that weights in place;
@@ -5012,6 +5017,16 @@ ggml_tensor * llm_graph_context::build_moe_reduce(ggml_tensor * experts, ggml_te
         ggml_tensor * experts_pe = ggml_cont(ctx0, ggml_permute(ctx0, experts, 1, 0, 2, 3));
         ggml_tensor * summed     = ggml_sum_rows(ctx0, experts_pe); // [1, n_embd, 1]
         moe_out = ggml_reshape_2d(ctx0, summed, n_embd, n_tokens);
+        // fork (MOE_REDUCE_PAR, GGML_CUDA_MOE_REDUCE_PAR=1, default off): put the sum nodes right after the weighting MUL
+        // (otherwise the shared-expert nodes land in between) so the CUDA backend can take MUL..RESHAPE as one launch.
+        // Only the node order changes; off = the graph is unchanged.
+        static const bool reduce_par = [] {
+            const char * value = getenv("GGML_CUDA_MOE_REDUCE_PAR");
+            return value && atoi(value) != 0;
+        }();
+        if (reduce_par) {
+            ggml_build_forward_expand(gf, moe_out);
+        }
     } else {
         ggml_tensor * cur_experts[LLAMA_MAX_EXPERTS] = { nullptr };
         for (uint32_t i = 0; i < n_expert_used_il; ++i) {
