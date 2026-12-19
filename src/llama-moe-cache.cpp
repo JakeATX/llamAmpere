@@ -613,6 +613,7 @@ struct llama_moe_cache::impl {
         int32_t              ig            = -1;
         int32_t              ci            = -1;
         bool                 advance       = true;
+        bool                 is_replay     = false;
         int32_t              n_rows        = 0;
         int32_t              n_skip_prefix = 0; // Blocker #6: leading already-accounted replay prefix rows
         int32_t              n_guaranteed  = 1;
@@ -1752,7 +1753,7 @@ struct llama_moe_cache::impl {
         const int32_t plan_used = dev.og_ids.size() == (size_t) rec.n_ids ? rec.n_used : (int32_t) dev.og_ids.size();
         // Fallback routes come from graph outputs. Undo ordinary execution residency before crediting accepted rows.
         const bool replay_capture = submitted_verify_active.load(std::memory_order_relaxed) &&
-                submitted_verify_is_replay && dev.og_ids.size() == (size_t) rec.n_ids &&
+                submitted_verify_gen == 0 && dev.og_ids.size() == (size_t) rec.n_ids &&
                 rec.n_ids > 0 && rec.n_ids <= GGML_MOE_OG_MAX_IDS && (rec.n_ids % rec.n_used) == 0;
         if (replay_capture && !g.verify_pre_snap.valid) {
             g.lru.save_policy_snapshot(g.verify_pre_snap);
@@ -1894,6 +1895,7 @@ struct llama_moe_cache::impl {
         tx.ig            = l.ig;
         tx.ci            = ci;
         tx.advance       = (ci == il);
+        tx.is_replay     = is_replay;
         tx.n_rows        = n_rows;
         tx.n_skip_prefix = n_skip;
         tx.n_guaranteed  = n_guar;
@@ -2317,10 +2319,13 @@ struct llama_moe_cache::impl {
     // async commit always synchronizes and drains the worker before checking pending_verify_tx.
     void og_exact_verify_submit(int32_t seq_id, uint64_t gen, int32_t n_guaranteed, int32_t n_total,
                                 int32_t n_skip_prefix = 0, bool is_replay = false) {
-        // Any prior unclosed round was already detached by og_prepare(). Lock mu briefly to publish the new owner.
         std::vector<std::unique_lock<std::mutex>> locks;
         for (const auto & p : og_devs) {
             if (p && p->active_mode() == 1) {
+                // Generation zero borrows ordinary records. Drain older all-hit requests before opening its snapshot.
+                if (gen == 0) {
+                    p->quiesce();
+                }
                 locks.emplace_back(p->mu);
             }
         }
@@ -2500,7 +2505,7 @@ struct llama_moe_cache::impl {
         for (const auto & tx : pending_verify_tx) {
             if (tx.tx_gen != submitted_verify_gen || tx.il < 0 || (size_t) tx.il >= n_target_layers || seen[tx.il] ||
                     tx.n_rows != submitted_verify_rows || tx.n_guaranteed != submitted_verify_guaranteed ||
-                    tx.n_skip_prefix != submitted_verify_skip_prefix) {
+                    tx.n_skip_prefix != submitted_verify_skip_prefix || tx.is_replay != submitted_verify_is_replay) {
                 return false;
             }
             seen[tx.il] = true;
@@ -3721,7 +3726,7 @@ struct llama_moe_cache::impl {
 
         // Fallback graph outputs retain the routes independently of this temporary execution plan.
         const bool copy_replay_capture = g.n_slots > 0 &&
-                submitted_verify_active.load(std::memory_order_acquire) && submitted_verify_is_replay &&
+                submitted_verify_active.load(std::memory_order_acquire) && submitted_verify_gen == 0 &&
                 n_tok > 0 && n_used > 0 && ids.size() == (size_t) n_tok * (size_t) n_used;
         if (copy_replay_capture && !g.verify_pre_snap.valid) {
             g.lru.save_policy_snapshot(g.verify_pre_snap);

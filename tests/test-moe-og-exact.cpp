@@ -2049,6 +2049,18 @@ int main() {
             llama_moe_og_stats st;
             CHECK(ctx->get_moe_cache()->og_stats(1, st) && st.clock == 2 + accept_b && st.verify.lookups == 2);
 
+            // Leave ordinary demand in flight across the fallback boundary, without fetching logits.
+            llama_batch_ext * demand = llama_batch_ext_init(ctx);
+            CHECK(demand);
+            for (int seq = 0; seq < 2; ++seq) {
+                const llama_pos pos = 2;
+                const int idx = llama_batch_ext_add_token(demand, seq, toks[seq]);
+                CHECK(idx >= 0 && llama_batch_ext_set_pos(demand, idx, &pos));
+                CHECK(llama_batch_ext_set_output_logits(demand, idx, true));
+            }
+            CHECK(llama_process(ctx, LLAMA_PROCESS_TYPE_DECODE, demand) == 0);
+            llama_batch_ext_free(demand);
+
             llama_batch_ext * mixed = llama_batch_ext_init(ctx);
             CHECK(mixed);
             uint64_t tokens[2] = {};
@@ -2056,7 +2068,7 @@ int main() {
                 tokens[seq] = accept_b ? llama_moe_verify_begin_ex(ctx, seq, 1, 1, 2, true)
                                        : llama_moe_verify_begin_v2(ctx, seq, 1, 2);
                 CHECK(tokens[seq]);
-                for (llama_pos pos = 2; pos < 4; ++pos) {
+                for (llama_pos pos = 3; pos < 5; ++pos) {
                     const int idx = llama_batch_ext_add_token(mixed, seq, toks[pos + 2 * seq]);
                     CHECK(idx >= 0 && llama_batch_ext_set_pos(mixed, idx, &pos));
                     CHECK(llama_batch_ext_set_output_logits(mixed, idx, true));
@@ -2064,10 +2076,10 @@ int main() {
             }
             CHECK(llama_process(ctx, LLAMA_PROCESS_TYPE_DECODE, mixed) == 0);
             llama_batch_ext_free(mixed);
-            CHECK(ctx->get_moe_cache()->og_stats(1, st) && st.clock == 2 + accept_b);
+            CHECK(ctx->get_moe_cache()->og_stats(1, st) && st.clock == 4 + accept_b);
             CHECK(llama_moe_verify_commit_v2(ctx, 0, tokens[0], 1));
             CHECK(llama_moe_verify_commit_v2(ctx, 1, tokens[1], 1));
-            CHECK(ctx->get_moe_cache()->og_stats(1, st) && st.clock == 4 + accept_b);
+            CHECK(ctx->get_moe_cache()->og_stats(1, st) && st.clock == 6 + accept_b);
             CHECK(st.verify.unsupported_other > 0 && st.verify.lookups == 2);
             llama_free(ctx);
         }
