@@ -291,51 +291,44 @@ static void nano_hc_log_engaged_once(int dev) {
     }
 }
 
-} // namespace
-
-bool ggml_cuda_nano_hc_tail_enabled() {
-    static const bool on = [] {
-        return nano_hc_parse_flag(getenv("LLAMA_NANO_FUSE_TAIL"));
-    }();
-    return on;
-}
-
-int ggml_cuda_try_nano_hc_write_add(ggml_backend_cuda_context & ctx, const ggml_cgraph * cgraph, int i,
-                                    ggml_cuda_nano_is_local_fn is_local) {
-    if (!ggml_cuda_nano_hc_tail_enabled()) {
-        return -1;
-    }
+// Shared buffer-independent structural + provenance matcher for {MUL_MAT(w, u), ADD(p_mix, p_wu)}.
+// Safe to call from both ggml_backend_cuda_graph_optimize (before tensor allocation) and ggml_cuda_try_fuse.
+static bool nano_hc_match_write_add(const ggml_cgraph *   cgraph,
+                                    int                   i,
+                                    const ggml_tensor * & w_out,
+                                    const ggml_tensor * & u_out,
+                                    const ggml_tensor * & p_mix_out,
+                                    ggml_tensor * &       add_out) {
     if (i + 1 >= cgraph->n_nodes) {
-        return -1;
+        return false;
     }
 
     const ggml_tensor * mm  = cgraph->nodes[i];
     ggml_tensor *       add = cgraph->nodes[i + 1];
     if (mm->op != GGML_OP_MUL_MAT || add->op != GGML_OP_ADD) {
-        return -1;
+        return false;
     }
 
-    // Fast structural reject before calling ggml_can_fuse_subgraph.
     const ggml_tensor * w = mm->src[0];
     const ggml_tensor * u = mm->src[1];
     if (w == nullptr || u == nullptr || mm->src[2] != nullptr) {
-        return -1;
+        return false;
     }
     if (!nano_hc_weight_marked(w)) {
-        return -1;
+        return false;
     }
     if (w->type != GGML_TYPE_F32 || u->type != GGML_TYPE_F32 ||
             mm->type != GGML_TYPE_F32 || add->type != GGML_TYPE_F32) {
-        return -1;
+        return false;
     }
     if (w->ne[0] != 1 || w->ne[1] != 3 || w->ne[2] != 1 || w->ne[3] != 1) {
-        return -1;
+        return false;
     }
     if (u->ne[0] != 1 || u->ne[1] < 4 || (u->ne[1] % 4) != 0 || u->ne[2] != 1 || u->ne[3] != 1) {
-        return -1;
+        return false;
     }
     if (ggml_get_op_params_i32(mm, 1) != GGML_HINT_NONE) {
-        return -1;
+        return false;
     }
 
     // Strict N == 1 gate: nemochonk.cpp emits u = reshape_2d(update[E, n_tokens], 1, E * n_tokens).
@@ -344,7 +337,7 @@ int ggml_cuda_try_nano_hc_write_add(ggml_backend_cuda_context & ctx, const ggml_
     if (u->op != GGML_OP_RESHAPE || u->src[0] == nullptr ||
             u->src[0]->ne[0] != E || u->src[0]->ne[1] != 1 ||
             u->src[0]->ne[2] != 1 || u->src[0]->ne[3] != 1) {
-        return -1;
+        return false;
     }
 
     // Verify ADD consumes mm as exactly one operand and p_mix as the other.
@@ -354,22 +347,227 @@ int ggml_cuda_try_nano_hc_write_add(ggml_backend_cuda_context & ctx, const ggml_
     } else if (add->src[1] == mm && add->src[0] != mm) {
         p_mix = add->src[0];
     } else {
-        return -1;
+        return false;
     }
     if (p_mix == nullptr || p_mix->type != GGML_TYPE_F32) {
-        return -1;
+        return false;
     }
     if (!ggml_are_same_shape(p_mix, mm) || !ggml_are_same_shape(add, mm)) {
-        return -1;
+        return false;
     }
     if (!ggml_is_contiguous(w) || !ggml_is_contiguous(u) ||
             !ggml_is_contiguous(p_mix) || !ggml_is_contiguous(add)) {
-        return -1;
+        return false;
     }
 
     if (!ggml_can_fuse_subgraph(cgraph, i, { GGML_OP_MUL_MAT, GGML_OP_ADD }, { i + 1 })) {
+        return false;
+    }
+
+    w_out     = w;
+    u_out     = u;
+    p_mix_out = p_mix;
+    add_out   = add;
+    return true;
+}
+
+// Shared buffer-independent structural + provenance matcher for {RMS_NORM_0, MUL_0, RMS_NORM_1, MUL_1}.
+// Safe to call from both ggml_backend_cuda_graph_optimize (before tensor allocation) and ggml_cuda_try_fuse.
+static bool nano_hc_match_dual_rms_norm(const ggml_cgraph *   cgraph,
+                                        int                   i,
+                                        const ggml_tensor * & x0_out,
+                                        const ggml_tensor * & g0_out,
+                                        ggml_tensor * &       mul0_out,
+                                        float &               eps0_out,
+                                        const ggml_tensor * & x1_out,
+                                        const ggml_tensor * & g1_out,
+                                        ggml_tensor * &       mul1_out,
+                                        float &               eps1_out) {
+    if (i + 3 >= cgraph->n_nodes) {
+        return false;
+    }
+
+    const ggml_tensor * norm0 = cgraph->nodes[i];
+    ggml_tensor *       mul0  = cgraph->nodes[i + 1];
+    const ggml_tensor * norm1 = cgraph->nodes[i + 2];
+    ggml_tensor *       mul1  = cgraph->nodes[i + 3];
+    if (norm0->op != GGML_OP_RMS_NORM || mul0->op != GGML_OP_MUL ||
+            norm1->op != GGML_OP_RMS_NORM || mul1->op != GGML_OP_MUL) {
+        return false;
+    }
+
+    // Preserve longer trailing fusions on the second norm pair (ROPE, ADD, BF16 cast, dim=0 pair concat).
+    if (i + 4 < cgraph->n_nodes) {
+        const ggml_tensor * next = cgraph->nodes[i + 4];
+        if ((next->src[0] == mul1 || next->src[1] == mul1) &&
+                (next->op == GGML_OP_ROPE || next->op == GGML_OP_ADD ||
+                 (next->op == GGML_OP_CPY && next->type == GGML_TYPE_BF16) ||
+                 (next->op == GGML_OP_CONCAT && ggml_get_op_params_i32(next, 0) == 0 &&
+                  (next->src[0] == mul0 || next->src[1] == mul0)))) {
+            return false;
+        }
+    }
+
+    const ggml_tensor * x0 = norm0->src[0];
+    const ggml_tensor * x1 = norm1->src[0];
+    if (x0 == nullptr || x1 == nullptr) {
+        return false;
+    }
+
+    const ggml_tensor * g0 = nullptr;
+    if (mul0->src[0] == norm0 && mul0->src[1] != norm0) {
+        g0 = mul0->src[1];
+    } else if (mul0->src[1] == norm0 && mul0->src[0] != norm0) {
+        g0 = mul0->src[0];
+    } else {
+        return false;
+    }
+
+    const ggml_tensor * g1 = nullptr;
+    if (mul1->src[0] == norm1 && mul1->src[1] != norm1) {
+        g1 = mul1->src[1];
+    } else if (mul1->src[1] == norm1 && mul1->src[0] != norm1) {
+        g1 = mul1->src[0];
+    } else {
+        return false;
+    }
+
+    if (g0 == nullptr || g1 == nullptr) {
+        return false;
+    }
+    if (!nano_hc_weight_marked(g0) || !nano_hc_weight_marked(g1)) {
+        return false;
+    }
+
+    // Both CTAs execute concurrently, so pair 1 must not depend on pair 0.
+    if (x1 == norm0 || x1 == mul0 || g1 == norm0 || g1 == mul0) {
+        return false;
+    }
+
+    // All F32, strict N == 1, ncols >= 1024 (matches norm.cu rms_norm_f32<1024>), 1D contiguous weights.
+    if (x0->type != GGML_TYPE_F32 || g0->type != GGML_TYPE_F32 ||
+            norm0->type != GGML_TYPE_F32 || mul0->type != GGML_TYPE_F32 ||
+            x1->type != GGML_TYPE_F32 || g1->type != GGML_TYPE_F32 ||
+            norm1->type != GGML_TYPE_F32 || mul1->type != GGML_TYPE_F32) {
+        return false;
+    }
+    if (x0->ne[0] < 1024 || x0->ne[0] > (int64_t) INT_MAX ||
+            x1->ne[0] < 1024 || x1->ne[0] > (int64_t) INT_MAX) {
+        return false;
+    }
+    if (x0->ne[1] != 1 || x0->ne[2] != 1 || x0->ne[3] != 1 ||
+            x1->ne[1] != 1 || x1->ne[2] != 1 || x1->ne[3] != 1) {
+        return false;
+    }
+    if (!ggml_are_same_shape(norm0, x0) || !ggml_are_same_shape(mul0, x0) ||
+            !ggml_are_same_shape(norm1, x1) || !ggml_are_same_shape(mul1, x1)) {
+        return false;
+    }
+    if (g0->ne[0] != x0->ne[0] || g0->ne[1] != 1 || g0->ne[2] != 1 || g0->ne[3] != 1 ||
+            g1->ne[0] != x1->ne[0] || g1->ne[1] != 1 || g1->ne[2] != 1 || g1->ne[3] != 1) {
+        return false;
+    }
+    if (!ggml_is_contiguous(x0) || !ggml_is_contiguous(g0) || !ggml_is_contiguous(mul0) ||
+            !ggml_is_contiguous(x1) || !ggml_is_contiguous(g1) || !ggml_is_contiguous(mul1)) {
+        return false;
+    }
+
+    float eps0 = 0.0f;
+    float eps1 = 0.0f;
+    memcpy(&eps0, norm0->op_params, sizeof(float));
+    memcpy(&eps1, norm1->op_params, sizeof(float));
+    if (!(eps0 >= 0.0f) || !(eps1 >= 0.0f)) {
+        return false;
+    }
+
+    if (!ggml_can_fuse_subgraph(cgraph, i,
+            { GGML_OP_RMS_NORM, GGML_OP_MUL, GGML_OP_RMS_NORM, GGML_OP_MUL },
+            { i + 1, i + 3 })) {
+        return false;
+    }
+
+    x0_out   = x0;
+    g0_out   = g0;
+    mul0_out = mul0;
+    eps0_out = eps0;
+    x1_out   = x1;
+    g1_out   = g1;
+    mul1_out = mul1;
+    eps1_out = eps1;
+    return true;
+}
+
+} // namespace
+
+bool ggml_cuda_nano_hc_tail_enabled() {
+    static const bool on = [] {
+        return nano_hc_parse_flag(getenv("LLAMA_NANO_FUSE_TAIL"));
+    }();
+    return on;
+}
+
+void ggml_cuda_nano_hc_tail_add_alloc_deps(const ggml_cgraph * cgraph,
+                                           ggml_backend_graph_optimize_params * params) {
+    if (!ggml_cuda_nano_hc_tail_enabled() || cgraph == nullptr ||
+            params == nullptr || params->add_alloc_dep == nullptr) {
+        return;
+    }
+    const bool allow_dual_norm = !nano_hc_rms_norm_vec_enabled();
+    for (int i = 0; i < cgraph->n_nodes; ++i) {
+        const ggml_tensor * node = cgraph->nodes[i];
+        if (node->op == GGML_OP_MUL_MAT) {
+            const ggml_tensor * w     = nullptr;
+            const ggml_tensor * u     = nullptr;
+            const ggml_tensor * p_mix = nullptr;
+            ggml_tensor *       add   = nullptr;
+            if (nano_hc_match_write_add(cgraph, i, w, u, p_mix, add)) {
+                // Keep w and u live until add finishes so ggml_gallocr cannot alias add onto u/w
+                // (exact in-place reuse of p_mix remains permitted and safe).
+                params->add_alloc_dep(params->user_data, const_cast<ggml_tensor *>(w), add);
+                params->add_alloc_dep(params->user_data, const_cast<ggml_tensor *>(u), add);
+                i += 1;
+                continue;
+            }
+        }
+        if (allow_dual_norm && node->op == GGML_OP_RMS_NORM) {
+            const ggml_tensor * x0   = nullptr;
+            const ggml_tensor * g0   = nullptr;
+            ggml_tensor *       mul0 = nullptr;
+            float               eps0 = 0.0f;
+            const ggml_tensor * x1   = nullptr;
+            const ggml_tensor * g1   = nullptr;
+            ggml_tensor *       mul1 = nullptr;
+            float               eps1 = 0.0f;
+            if (nano_hc_match_dual_rms_norm(cgraph, i, x0, g0, mul0, eps0, x1, g1, mul1, eps1)) {
+                // Keep both read inputs (x0, x1), norm weights (g0, g1), and first output (mul0)
+                // live through mul1 so ggml_gallocr allocates (x0, x1, mul0, mul1) pairwise disjoint
+                // instead of reusing x0's freed storage for mul0 or mul1.
+                params->add_alloc_dep(params->user_data, const_cast<ggml_tensor *>(x0), mul1);
+                params->add_alloc_dep(params->user_data, const_cast<ggml_tensor *>(g0), mul1);
+                params->add_alloc_dep(params->user_data, const_cast<ggml_tensor *>(x1), mul1);
+                params->add_alloc_dep(params->user_data, const_cast<ggml_tensor *>(g1), mul1);
+                params->add_alloc_dep(params->user_data, mul0, mul1);
+                i += 3;
+                continue;
+            }
+        }
+    }
+}
+
+int ggml_cuda_try_nano_hc_write_add(ggml_backend_cuda_context & ctx, const ggml_cgraph * cgraph, int i,
+                                    ggml_cuda_nano_is_local_fn is_local) {
+    if (!ggml_cuda_nano_hc_tail_enabled()) {
         return -1;
     }
+
+    const ggml_tensor * w     = nullptr;
+    const ggml_tensor * u     = nullptr;
+    const ggml_tensor * p_mix = nullptr;
+    ggml_tensor *       add   = nullptr;
+    if (!nano_hc_match_write_add(cgraph, i, w, u, p_mix, add)) {
+        return -1;
+    }
+    const int64_t E = u->ne[1];
 
     if (!nano_hc_is_local_cuda(ctx, w, is_local) || !nano_hc_is_local_cuda(ctx, u, is_local) ||
             !nano_hc_is_local_cuda(ctx, p_mix, is_local) || !nano_hc_is_local_cuda(ctx, add, is_local)) {
@@ -425,104 +623,16 @@ int ggml_cuda_try_nano_dual_rms_norm(ggml_backend_cuda_context & ctx, const ggml
     if (!ggml_cuda_nano_hc_tail_enabled() || nano_hc_rms_norm_vec_enabled()) {
         return -1;
     }
-    if (i + 3 >= cgraph->n_nodes) {
-        return -1;
-    }
 
-    const ggml_tensor * norm0 = cgraph->nodes[i];
-    ggml_tensor *       mul0  = cgraph->nodes[i + 1];
-    const ggml_tensor * norm1 = cgraph->nodes[i + 2];
-    ggml_tensor *       mul1  = cgraph->nodes[i + 3];
-    if (norm0->op != GGML_OP_RMS_NORM || mul0->op != GGML_OP_MUL ||
-            norm1->op != GGML_OP_RMS_NORM || mul1->op != GGML_OP_MUL) {
-        return -1;
-    }
-
-    // Preserve longer trailing fusions on the second norm pair (ROPE, ADD, BF16 cast).
-    if (i + 4 < cgraph->n_nodes) {
-        const ggml_tensor * next = cgraph->nodes[i + 4];
-        if ((next->src[0] == mul1 || next->src[1] == mul1) &&
-                (next->op == GGML_OP_ROPE || next->op == GGML_OP_ADD ||
-                 (next->op == GGML_OP_CPY && next->type == GGML_TYPE_BF16))) {
-            return -1;
-        }
-    }
-
-    const ggml_tensor * x0 = norm0->src[0];
-    const ggml_tensor * x1 = norm1->src[0];
-    if (x0 == nullptr || x1 == nullptr) {
-        return -1;
-    }
-
-    const ggml_tensor * g0 = nullptr;
-    if (mul0->src[0] == norm0 && mul0->src[1] != norm0) {
-        g0 = mul0->src[1];
-    } else if (mul0->src[1] == norm0 && mul0->src[0] != norm0) {
-        g0 = mul0->src[0];
-    } else {
-        return -1;
-    }
-
-    const ggml_tensor * g1 = nullptr;
-    if (mul1->src[0] == norm1 && mul1->src[1] != norm1) {
-        g1 = mul1->src[1];
-    } else if (mul1->src[1] == norm1 && mul1->src[0] != norm1) {
-        g1 = mul1->src[0];
-    } else {
-        return -1;
-    }
-
-    if (g0 == nullptr || g1 == nullptr) {
-        return -1;
-    }
-    if (!nano_hc_weight_marked(g0) || !nano_hc_weight_marked(g1)) {
-        return -1;
-    }
-
-    // Both CTAs execute concurrently, so pair 1 must not depend on pair 0.
-    if (x1 == norm0 || x1 == mul0 || g1 == norm0 || g1 == mul0) {
-        return -1;
-    }
-
-    // All F32, strict N == 1, ncols >= 1024 (matches norm.cu rms_norm_f32<1024>), 1D contiguous weights.
-    if (x0->type != GGML_TYPE_F32 || g0->type != GGML_TYPE_F32 ||
-            norm0->type != GGML_TYPE_F32 || mul0->type != GGML_TYPE_F32 ||
-            x1->type != GGML_TYPE_F32 || g1->type != GGML_TYPE_F32 ||
-            norm1->type != GGML_TYPE_F32 || mul1->type != GGML_TYPE_F32) {
-        return -1;
-    }
-    if (x0->ne[0] < 1024 || x0->ne[0] > (int64_t) INT_MAX ||
-            x1->ne[0] < 1024 || x1->ne[0] > (int64_t) INT_MAX) {
-        return -1;
-    }
-    if (x0->ne[1] != 1 || x0->ne[2] != 1 || x0->ne[3] != 1 ||
-            x1->ne[1] != 1 || x1->ne[2] != 1 || x1->ne[3] != 1) {
-        return -1;
-    }
-    if (!ggml_are_same_shape(norm0, x0) || !ggml_are_same_shape(mul0, x0) ||
-            !ggml_are_same_shape(norm1, x1) || !ggml_are_same_shape(mul1, x1)) {
-        return -1;
-    }
-    if (g0->ne[0] != x0->ne[0] || g0->ne[1] != 1 || g0->ne[2] != 1 || g0->ne[3] != 1 ||
-            g1->ne[0] != x1->ne[0] || g1->ne[1] != 1 || g1->ne[2] != 1 || g1->ne[3] != 1) {
-        return -1;
-    }
-    if (!ggml_is_contiguous(x0) || !ggml_is_contiguous(g0) || !ggml_is_contiguous(mul0) ||
-            !ggml_is_contiguous(x1) || !ggml_is_contiguous(g1) || !ggml_is_contiguous(mul1)) {
-        return -1;
-    }
-
-    float eps0 = 0.0f;
-    float eps1 = 0.0f;
-    memcpy(&eps0, norm0->op_params, sizeof(float));
-    memcpy(&eps1, norm1->op_params, sizeof(float));
-    if (!(eps0 >= 0.0f) || !(eps1 >= 0.0f)) {
-        return -1;
-    }
-
-    if (!ggml_can_fuse_subgraph(cgraph, i,
-            { GGML_OP_RMS_NORM, GGML_OP_MUL, GGML_OP_RMS_NORM, GGML_OP_MUL },
-            { i + 1, i + 3 })) {
+    const ggml_tensor * x0   = nullptr;
+    const ggml_tensor * g0   = nullptr;
+    ggml_tensor *       mul0 = nullptr;
+    float               eps0 = 0.0f;
+    const ggml_tensor * x1   = nullptr;
+    const ggml_tensor * g1   = nullptr;
+    ggml_tensor *       mul1 = nullptr;
+    float               eps1 = 0.0f;
+    if (!nano_hc_match_dual_rms_norm(cgraph, i, x0, g0, mul0, eps0, x1, g1, mul1, eps1)) {
         return -1;
     }
 
@@ -533,7 +643,7 @@ int ggml_cuda_try_nano_dual_rms_norm(ggml_backend_cuda_context & ctx, const ggml
         return -1;
     }
 
-    // Outputs must be disjoint from each other and from all four input buffers.
+    // Keep the runtime overlap guard intact: outputs must be disjoint from each other and from all four inputs.
     if (nano_hc_ranges_overlap(mul0, mul1) ||
             nano_hc_ranges_overlap(mul0, x0) || nano_hc_ranges_overlap(mul0, g0) ||
             nano_hc_ranges_overlap(mul0, x1) || nano_hc_ranges_overlap(mul0, g1) ||

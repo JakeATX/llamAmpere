@@ -26000,6 +26000,12 @@ static void ggml_backend_cuda_graph_optimize(ggml_backend_t backend, ggml_cgraph
         }
     }
 
+    // [NANO-CLIMB Unit B] Keep write_add and dual_rms_norm inputs live through their fused subgraphs
+    // under production ggml_gallocr so dual_rms_norm outputs never alias x0/x1 (runtime overlap guard stays intact).
+    if (!disable_fusion && ggml_cuda_nano_hc_tail_enabled()) {
+        ggml_cuda_nano_hc_tail_add_alloc_deps(cgraph, params);
+    }
+
     // [HCPN] GGML_CUDA_HC_POST_NORM: keep the hc_post inputs allocated until the last fused node, so the norm output
     // and its BF16 copy cannot be placed over them (ggml_cuda_hc_post_norm_last; the fusion still refuses any overlap
     // at eval). This may increase the compute buffer size.

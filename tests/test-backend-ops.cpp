@@ -32792,7 +32792,7 @@ struct test_m5_res : public test_case {
 // Perf cases include both single-op timing (steps=1) and 72-step full-token chained timing
 // (steps=72, perf_whole_graph=true, zero extra ops) for fused vs unfused inside a CUDA graph.
 struct test_nano_hc_tail : public test_case {
-    const int     kind;    // 0: write_add; 1: dual_rms_norm; 2: combined MoE boundary (write_add + hc_read + dual_rms_norm)
+    const int     kind;    // 0: write_add; 1: dual_rms_norm; 2: combined MoE boundary; 3: production ggml_backend_sched + ggml_gallocr
     const int64_t E;
     const int64_t T;
     // variant:
@@ -32912,6 +32912,7 @@ struct test_nano_hc_tail : public test_case {
     bool allow_nonfinite_compare() override { return variant == 8 || variant == 9; }
     double max_nmse_err() override { return 1e-6; }
     const char * required_fusion() override {
+        if (kind == 3) { return nullptr; }
         const int64_t ew = expected_write_add();
         const int64_t en = expected_dual_norm();
         if (ew > 0 && en == 0) { return "nano_hc_write_add"; }
@@ -32920,6 +32921,7 @@ struct test_nano_hc_tail : public test_case {
         return nullptr;
     }
     const char * forbidden_fusion() override {
+        if (kind == 3) { return nullptr; }
         const int64_t ew = expected_write_add();
         const int64_t en = expected_dual_norm();
         if (ew == 0 && en == 0) { return "nano_hc_tail"; }
@@ -33181,6 +33183,13 @@ struct test_nano_hc_tail : public test_case {
         }
 
         // Correctness mode (which == 0): fused CUDA arm vs unfused CUDA reference arm in one graph.
+        if (kind == 3) {
+            // Production ggml_backend_sched + ggml_gallocr test runs in verify_backend_result(backend).
+            ggml_tensor * dummy = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, 4);
+            ggml_set_name(dummy, "S_base");
+            return ggml_dup(ctx, dummy);
+        }
+
         if (kind == 0) {
             ggml_tensor * ws = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, 3);
             ggml_set_name(ws, "ws");
@@ -33382,10 +33391,260 @@ struct test_nano_hc_tail : public test_case {
         cnt_before[2] = fc ? fc(backend, "nano_hc_tail")       : -1;
     }
 
+    bool verify_prod_sched(ggml_backend_t backend, fusion_count_fn fc) {
+        const float eps = 1e-5f;
+        const int n_layers = 2;
+
+        ggml_backend_dev_t dev_cpu = ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_CPU);
+        ggml_backend_t be_cpu = dev_cpu ? ggml_backend_dev_init(dev_cpu, nullptr) : nullptr;
+        ggml_backend_t backends[2] = { backend, be_cpu };
+        const int n_be = be_cpu ? 2 : 1;
+
+        ggml_init_params p_w = { ggml_tensor_overhead() * 64, NULL, true };
+        ggml_context * ctx_w = ggml_init(p_w);
+        ggml_init_params p_in = { ggml_tensor_overhead() * 32, NULL, true };
+        ggml_context * ctx_in = ggml_init(p_in);
+        ggml_init_params p_gf = { ggml_tensor_overhead() * 192 + ggml_graph_overhead_custom(256, false), NULL, true };
+        ggml_context * ctx_f = ggml_init(p_gf);
+        ggml_context * ctx_u = ggml_init(p_gf);
+
+        ggml_tensor * mix[n_layers], * ws[n_layers], * rd0[n_layers], * rd1[n_layers], * g0[n_layers], * g1[n_layers];
+        for (int l = 0; l < n_layers; ++l) {
+            mix[l] = ggml_new_tensor_2d(ctx_w, GGML_TYPE_F32, 3, 3);
+            ws[l]  = ggml_new_tensor_1d(ctx_w, GGML_TYPE_F32, 3);
+            rd0[l] = ggml_new_tensor_1d(ctx_w, GGML_TYPE_F32, 3);
+            rd1[l] = ggml_new_tensor_1d(ctx_w, GGML_TYPE_F32, 3);
+            g0[l]  = ggml_new_tensor_1d(ctx_w, GGML_TYPE_F32, E);
+            g1[l]  = ggml_new_tensor_1d(ctx_w, GGML_TYPE_F32, E);
+            ggml_set_nano_hc_tail(ws[l]);
+            ggml_set_nano_hc_tail(g0[l]);
+            ggml_set_nano_hc_tail(g1[l]);
+        }
+        ggml_backend_buffer_t buf_w = ggml_backend_alloc_ctx_tensors(ctx_w, backend);
+        ggml_backend_buffer_set_usage(buf_w, GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
+
+        ggml_tensor * S_in = ggml_new_tensor_2d(ctx_in, GGML_TYPE_F32, 3, E);
+        ggml_tensor * U_in[n_layers];
+        for (int l = 0; l < n_layers; ++l) {
+            U_in[l] = ggml_new_tensor_2d(ctx_in, GGML_TYPE_F32, E, 1);
+        }
+        ggml_backend_buffer_t buf_in = ggml_backend_alloc_ctx_tensors(ctx_in, backend);
+
+        std::mt19937 gen(4242u);
+        std::uniform_real_distribution<float> dist_w(-1.1f, 1.1f);
+        std::uniform_real_distribution<float> dist_g(0.5f, 1.5f);
+        std::uniform_real_distribution<float> dist_r(0.05f, 0.95f);
+        for (int l = 0; l < n_layers; ++l) {
+            float m[9] = { 0, 0, 0, 0, 0, 0, 0, 0, 0 };
+            if (l == 0) {
+                m[0] = 0.9004905223846436f; m[4] = 0.95f; m[8] = 0.98f;
+                const float wv[3] = { 0.01882517896592617f, 0.25f, -0.125f };
+                ggml_backend_tensor_set(ws[l], wv, 0, sizeof(wv));
+            } else {
+                for (int k = 0; k < 9; ++k) { m[k] = (k % 4 == 0) ? 0.96f : (0.05f * dist_w(gen)); }
+                float wv[3] = { dist_w(gen), dist_w(gen), dist_w(gen) };
+                ggml_backend_tensor_set(ws[l], wv, 0, sizeof(wv));
+            }
+            ggml_backend_tensor_set(mix[l], m, 0, sizeof(m));
+            float r0[3] = { dist_r(gen), dist_r(gen), dist_r(gen) };
+            float r1[3] = { dist_r(gen), dist_r(gen), dist_r(gen) };
+            ggml_backend_tensor_set(rd0[l], r0, 0, sizeof(r0));
+            ggml_backend_tensor_set(rd1[l], r1, 0, sizeof(r1));
+            std::vector<float> gv0((size_t) E), gv1((size_t) E);
+            for (int64_t c = 0; c < E; ++c) { gv0[(size_t) c] = dist_g(gen); gv1[(size_t) c] = dist_g(gen); }
+            ggml_backend_tensor_set(g0[l], gv0.data(), 0, gv0.size() * sizeof(float));
+            ggml_backend_tensor_set(g1[l], gv1.data(), 0, gv1.size() * sizeof(float));
+        }
+
+        // Build fused graph matching exact nemochonk.cpp node order for 2 chained MoE boundaries.
+        ggml_cgraph * gf_f = ggml_new_graph_custom(ctx_f, 256, false);
+        ggml_tensor * sp_f = S_in;
+        ggml_tensor * ra_f[n_layers], * rs_f[n_layers], * cur_f[n_layers], * sc_f[n_layers];
+        for (int l = 0; l < n_layers; ++l) {
+            ggml_tensor * u_dyn = ggml_dup(ctx_f, U_in[l]); // dynamic compute tensor under ggml_gallocr
+            ggml_tensor * p_mix = ggml_mul_mat(ctx_f, mix[l], sp_f);
+            ggml_tensor * w2    = ggml_reshape_2d(ctx_f, ws[l], 1, 3);
+            ggml_tensor * u2    = ggml_reshape_2d(ctx_f, u_dyn, 1, E);
+            ggml_tensor * p_wu  = ggml_mul_mat(ctx_f, w2, u2);
+            sp_f = ggml_add(ctx_f, p_mix, p_wu);
+            ra_f[l] = ggml_reshape_2d(ctx_f, ggml_mul_mat(ctx_f, rd0[l], sp_f), E, 1);
+            rs_f[l] = ggml_reshape_2d(ctx_f, ggml_mul_mat(ctx_f, rd1[l], sp_f), E, 1);
+            ggml_build_forward_expand(gf_f, ra_f[l]);
+            ggml_build_forward_expand(gf_f, rs_f[l]);
+            cur_f[l] = ggml_mul(ctx_f, ggml_rms_norm(ctx_f, ra_f[l], eps), g0[l]);
+            sc_f[l]  = ggml_mul(ctx_f, ggml_rms_norm(ctx_f, rs_f[l], eps), g1[l]);
+            ggml_build_forward_expand(gf_f, cur_f[l]);
+            ggml_build_forward_expand(gf_f, sc_f[l]);
+        }
+        ggml_tensor * norms_f = ggml_concat(ctx_f,
+            ggml_concat(ctx_f, ggml_reshape_1d(ctx_f, cur_f[0], E), ggml_reshape_1d(ctx_f, sc_f[0], E), 0),
+            ggml_concat(ctx_f, ggml_reshape_1d(ctx_f, cur_f[1], E), ggml_reshape_1d(ctx_f, sc_f[1], E), 0), 0);
+        ggml_tensor * out_f = ggml_concat(ctx_f, ggml_reshape_1d(ctx_f, sp_f, 3 * E), norms_f, 0);
+        ggml_set_output(out_f);
+        ggml_build_forward_expand(gf_f, out_f);
+
+        // Build unfused reference graph with exact plain nemochonk.cpp schedule on the same weights/inputs.
+        ggml_cgraph * gf_u = ggml_new_graph_custom(ctx_u, 256, false);
+        ggml_tensor * sp_u = S_in;
+        ggml_tensor * cur_u[n_layers], * sc_u[n_layers];
+        for (int l = 0; l < n_layers; ++l) {
+            ggml_tensor * u_dyn = ggml_dup(ctx_u, U_in[l]);
+            ggml_tensor * p_mix = ggml_mul_mat(ctx_u, mix[l], sp_u);
+            ggml_tensor * w2    = ggml_reshape_2d(ctx_u, ws[l], 1, 3);
+            ggml_tensor * u2    = ggml_reshape_2d(ctx_u, u_dyn, 1, E);
+            ggml_tensor * p_wu  = ggml_mul_mat(ctx_u, w2, u2);
+            ggml_set_output(p_wu);
+            sp_u = ggml_add(ctx_u, p_mix, p_wu);
+            cur_u[l] = ggml_mul(ctx_u, ggml_rms_norm(ctx_u, ggml_reshape_2d(ctx_u, ggml_mul_mat(ctx_u, rd0[l], sp_u), E, 1), eps), g0[l]);
+            sc_u[l]  = ggml_mul(ctx_u, ggml_rms_norm(ctx_u, ggml_reshape_2d(ctx_u, ggml_mul_mat(ctx_u, rd1[l], sp_u), E, 1), eps), g1[l]);
+        }
+        ggml_tensor * norms_u = ggml_concat(ctx_u,
+            ggml_concat(ctx_u, ggml_reshape_1d(ctx_u, cur_u[0], E), ggml_reshape_1d(ctx_u, sc_u[0], E), 0),
+            ggml_concat(ctx_u, ggml_reshape_1d(ctx_u, cur_u[1], E), ggml_reshape_1d(ctx_u, sc_u[1], E), 0), 0);
+        ggml_tensor * out_u = ggml_concat(ctx_u, ggml_reshape_1d(ctx_u, sp_u, 3 * E), norms_u, 0);
+        ggml_set_output(out_u);
+        ggml_build_forward_expand(gf_u, out_u);
+
+        ggml_backend_sched_t sched_f = ggml_backend_sched_new(backends, nullptr, n_be, 256, false, true);
+        ggml_backend_sched_t sched_u = ggml_backend_sched_new(backends, nullptr, n_be, 256, false, true);
+
+        bool ok = true;
+        if (!ggml_backend_sched_alloc_graph(sched_f, gf_f) || !ggml_backend_sched_alloc_graph(sched_u, gf_u)) {
+            printf("[NANO_HC_TAIL] prod sched alloc failed ");
+            ok = false;
+        }
+
+        // Verify production ggml_gallocr kept (ra, rs, cur, sc) pairwise non-overlapping when active.
+        auto overlap = [](const ggml_tensor * a, const ggml_tensor * b) -> bool {
+            const uintptr_t a0 = reinterpret_cast<uintptr_t>(a->data);
+            const uintptr_t a1 = a0 + ggml_nbytes(a);
+            const uintptr_t b0 = reinterpret_cast<uintptr_t>(b->data);
+            const uintptr_t b1 = b0 + ggml_nbytes(b);
+            return a0 < b1 && b0 < a1;
+        };
+        if (ok && env_on() && !rms_norm_vec_on()) {
+            for (int l = 0; l < n_layers; ++l) {
+                if (overlap(cur_f[l], sc_f[l]) || overlap(cur_f[l], ra_f[l]) || overlap(cur_f[l], rs_f[l]) ||
+                        overlap(sc_f[l], ra_f[l]) || overlap(sc_f[l], rs_f[l])) {
+                    printf("[NANO_HC_TAIL] prod ggml_gallocr overlap at layer %d: ra=%p rs=%p cur=%p sc=%p ",
+                           l, ra_f[l]->data, rs_f[l]->data, cur_f[l]->data, sc_f[l]->data);
+                    ok = false;
+                    break;
+                }
+            }
+        }
+
+        const size_t n_out = (size_t) ggml_nelements(out_f);
+        std::vector<uint32_t> fb(n_out), ub(n_out);
+        const int64_t exp_w = env_on() ? (int64_t) n_layers : 0;
+        const int64_t exp_n = (env_on() && !rms_norm_vec_on()) ? (int64_t) n_layers : 0;
+
+        for (int rep = 0; ok && rep < 4; ++rep) {
+            std::vector<float> sv((size_t) (3 * E));
+            std::vector<float> uv0((size_t) E), uv1((size_t) E);
+            for (int64_t c = 0; c < E; ++c) {
+                if (rep == 0) {
+                    sv[(size_t) (3 * c + 0)] =  1.0f;
+                    sv[(size_t) (3 * c + 1)] = -0.5f;
+                    sv[(size_t) (3 * c + 2)] =  0.75f;
+                    uv0[(size_t) c] = 0.5078125f;
+                    uv1[(size_t) c] = dist_w(gen);
+                } else {
+                    sv[(size_t) (3 * c + 0)] = dist_w(gen);
+                    sv[(size_t) (3 * c + 1)] = dist_w(gen);
+                    sv[(size_t) (3 * c + 2)] = dist_w(gen);
+                    uv0[(size_t) c] = dist_w(gen);
+                    uv1[(size_t) c] = dist_w(gen);
+                }
+            }
+            ggml_backend_tensor_set(S_in, sv.data(), 0, sv.size() * sizeof(float));
+            ggml_backend_tensor_set(U_in[0], uv0.data(), 0, uv0.size() * sizeof(float));
+            ggml_backend_tensor_set(U_in[1], uv1.data(), 0, uv1.size() * sizeof(float));
+
+            const int64_t w0 = fc(backend, "nano_hc_write_add");
+            const int64_t n0 = fc(backend, "nano_dual_rms_norm");
+            const int64_t r0 = fc(backend, "cuda_graph_replays");
+            if (ggml_backend_sched_graph_compute(sched_f, gf_f) != GGML_STATUS_SUCCESS) {
+                printf("[NANO_HC_TAIL] prod sched_f compute failed (rep %d) ", rep);
+                ok = false;
+                break;
+            }
+            const int64_t dw_f = fc(backend, "nano_hc_write_add")  - w0;
+            const int64_t dn_f = fc(backend, "nano_dual_rms_norm") - n0;
+            const int64_t dr_f = fc(backend, "cuda_graph_replays") - r0;
+
+            if (rep == 0 || graphs_disabled()) {
+                if (dw_f != exp_w || dn_f != exp_n) {
+                    printf("[NANO_HC_TAIL] prod sched_f counter mismatch (rep %d): got write_add=%lld dual_norm=%lld, "
+                           "expected write_add=%lld dual_norm=%lld ",
+                           rep, (long long) dw_f, (long long) dn_f, (long long) exp_w, (long long) exp_n);
+                    ok = false;
+                    break;
+                }
+            }
+            if (rep == 3 && !graphs_disabled() && dr_f <= 0) {
+                printf("[NANO_HC_TAIL] prod sched_f had no CUDA graph replay on round 4 (delta=%lld) ", (long long) dr_f);
+                ok = false;
+                break;
+            }
+
+            const int64_t wu0 = fc(backend, "nano_hc_write_add");
+            const int64_t nu0 = fc(backend, "nano_dual_rms_norm");
+            if (ggml_backend_sched_graph_compute(sched_u, gf_u) != GGML_STATUS_SUCCESS) {
+                printf("[NANO_HC_TAIL] prod sched_u compute failed (rep %d) ", rep);
+                ok = false;
+                break;
+            }
+            const int64_t dw_u = fc(backend, "nano_hc_write_add")  - wu0;
+            const int64_t dn_u = fc(backend, "nano_dual_rms_norm") - nu0;
+            if (dw_u != 0 || dn_u != 0) {
+                printf("[NANO_HC_TAIL] prod unfused reference engaged fusion (write_add=%lld dual_norm=%lld) ",
+                       (long long) dw_u, (long long) dn_u);
+                ok = false;
+                break;
+            }
+
+            ggml_backend_tensor_get(out_f, fb.data(), 0, n_out * sizeof(uint32_t));
+            ggml_backend_tensor_get(out_u, ub.data(), 0, n_out * sizeof(uint32_t));
+            for (size_t k = 0; k < n_out; ++k) {
+                if (fb[k] != ub[k]) {
+                    printf("[NANO_HC_TAIL] prod sched bit mismatch at rep=%d idx=%zu: fused=0x%08x vs unfused=0x%08x ",
+                           rep, k, fb[k], ub[k]);
+                    ok = false;
+                    break;
+                }
+            }
+        }
+
+        ggml_backend_sched_free(sched_f);
+        ggml_backend_sched_free(sched_u);
+        ggml_backend_buffer_free(buf_in);
+        ggml_backend_buffer_free(buf_w);
+        ggml_free(ctx_u);
+        ggml_free(ctx_f);
+        ggml_free(ctx_in);
+        ggml_free(ctx_w);
+        if (be_cpu != nullptr) {
+            ggml_backend_free(be_cpu);
+        }
+        return ok;
+    }
+
     bool verify_backend_result(ggml_backend_t backend) override {
         ggml_backend_reg_t reg = ggml_backend_dev_backend_reg(ggml_backend_get_device(backend));
         const bool is_cuda = reg != nullptr && strncmp(ggml_backend_reg_name(reg), "CUDA", 4) == 0;
         fusion_count_fn fc = fusion_counter(backend);
+
+        if (kind == 3) {
+            if (!is_cuda || eval_rounds != 1) {
+                return true;
+            }
+            if (fc == nullptr) {
+                printf("[NANO_HC_TAIL] CUDA backend missing ggml_backend_cuda_fusion_count ");
+                return false;
+            }
+            return verify_prod_sched(backend, fc);
+        }
 
         // Independent CUDA counter verification: never bypassed by GGML_CUDA_DISABLE_FUSION or missing proc.
         if (is_cuda) {
@@ -47697,6 +47956,8 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     test_cases.emplace_back(new test_nano_hc_tail(0, 3072, 1, 17));          // draft-role write_add (rejected even if flagged)
     test_cases.emplace_back(new test_nano_hc_tail(1, 3072, 1, 17));          // draft-role dual_rms_norm (rejected even if flagged)
     test_cases.emplace_back(new test_nano_hc_tail(1, 3072, 1, 18));          // partially marked dual_rms_norm (g1 unmarked)
+    // 7. Production ggml_backend_sched + ggml_gallocr allocation test (2 chained MoE boundaries, independent write_add + dual_norm counters)
+    test_cases.emplace_back(new test_nano_hc_tail(3, 3072, 1, 0));
 
     // [M5-RES] AI8H verify group (off unless GGML_CUDA_M5_AI8H_VGROUP=1; the bit-identity and CPU checks run either way): Nano linear-attention
     // q / k / v / gate (K 3072: 3072, 9216, 4608, 1536), sparse-attention q / k / v (4096, 256, 256), widths 2..8
