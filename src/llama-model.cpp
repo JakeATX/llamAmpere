@@ -3304,19 +3304,35 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
                 LLAMA_LOG_INFO("%s: [NANOOG] off: %s: mmap, regular lookups\n", __func__, skip);
             }
         } else {
-            // the pinned footprint: the expert tensors plus the other host tensors (token embedding)
+            // the pinned footprint: the tensors that really land in host memory (an -ot / --cpu-moe override with a host buffer type
+            // matches them by name: experts placed on the GPU and the MTP layer's on the GPU are not counted) plus the token embedding
+            std::vector<std::regex> host_re;
+            for (const auto * o = params.tensor_buft_overrides; o->pattern != nullptr; ++o) {
+                if (o->buft && ggml_backend_buft_is_host(o->buft)) {
+                    host_re.emplace_back(o->pattern);
+                }
+            }
             size_t exp_bytes = 0, host_other = 0;
             for (const auto & kv : ml.weights_map) {
                 if (!kv.second.tensor) { continue; }
-                if (kv.first.find("_exps") != std::string::npos)         { exp_bytes  += ggml_nbytes(kv.second.tensor); }
-                else if (kv.first.find("token_embd") != std::string::npos) { host_other += ggml_nbytes(kv.second.tensor); }
+                if (kv.first.find("token_embd.weight") != std::string::npos) { host_other += ggml_nbytes(kv.second.tensor); continue; }
+                for (const auto & re : host_re) {
+                    if (std::regex_search(kv.first, re)) { exp_bytes += ggml_nbytes(kv.second.tensor); break; }
+                }
             }
             const size_t foot = exp_bytes + host_other;
             // headroom (Jake 12-19: "We don't need that much safe floor for nano let it have actual space to run"): 3 GiB by default;
             // the RAMSAFE value applies only when the user set RAMSAFE (LLAMA_MOE_RAM_HEADROOM[_MIB]); LLAMA_NANO_OG_HEADROOM_GIB overrides
             size_t headroom = llama_moe_arena::ram_headroom_custom() ? llama_moe_arena::ram_headroom() : ((size_t) 3 << 30);
-            if (const char * hv = getenv("LLAMA_NANO_OG_HEADROOM_GIB"); hv && hv[0] && atof(hv) >= 0.0) {
-                headroom = (size_t) (atof(hv) * 1073741824.0);
+            if (const char * hv = getenv("LLAMA_NANO_OG_HEADROOM_GIB"); hv && hv[0]) {
+                char * end = nullptr;
+                const double g = strtod(hv, &end);
+                if (end != hv && *end == '\0' && g >= 0.0) {
+                    headroom = (size_t) (g * 1073741824.0);
+                } else {
+                    LLAMA_LOG_WARN("%s: [NANOOG] LLAMA_NANO_OG_HEADROOM_GIB=%s is not a number >= 0: using the default %.1f GiB\n",
+                            __func__, hv, headroom / 1073741824.0);
+                }
             }
             size_t avail = llama_moe_arena::available_memory();
 #ifdef _WIN32
@@ -3325,7 +3341,7 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
             const size_t  commit     = commit_mib < 0 ? 0 : (size_t) commit_mib << 20;
             avail = std::min(avail, commit);
 #endif
-            if (foot > 0 && avail > 1 && avail >= foot + headroom) {
+            if (exp_bytes > 0 && avail > 1 && avail >= foot + headroom) {
                 ml.use_mmap = false;
                 llama_moe_og_nano_auto_set(true);
                 LLAMA_LOG_INFO("%s: [NANOOG] pinned footprint %.1f GiB (experts %.1f + host %.1f) + %.1f GiB headroom fit the free RAM (%.1f GiB): anonymous load, ONEGRAPH on\n",
