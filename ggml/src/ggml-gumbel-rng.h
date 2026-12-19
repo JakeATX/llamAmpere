@@ -1,7 +1,7 @@
 #pragma once
 // Counter-based noise for GGML_OP_GUMBEL_SAMPLE, shared by the CPU reference and the CUDA kernels so both draw the
 // same noise from the same key: Philox4x32-10, element i uses lane (i & 3) of block (i >> 2).
-// u in (0, 1) open on both ends (24 bits + half step), Gumbel noise g = -log(-log(u)).
+// u in (0, 1) open on both ends (23 bits + half step), Gumbel noise g = -log(-log(u)).
 
 #include <stdint.h>
 #include <math.h>
@@ -40,8 +40,10 @@ GGML_GUMBEL_HD struct ggml_gumbel_u4 ggml_gumbel_philox(uint32_t c0, uint32_t ke
     return r;
 }
 
+// 23 bits + half a step: (k + 0.5) is exact in a float for k < 2^23 (24 bits would round k + 0.5 up to 2^24 for the top k,
+// giving u = 1.0 and an infinite noise value); u stays in [2^-24, 1 - 2^-24], so -log(-log(u)) is finite.
 GGML_GUMBEL_HD float ggml_gumbel_unit(uint32_t bits) {
-    return ((float) (bits >> 8) + 0.5f) * (1.0f / 16777216.0f);
+    return ((float) (bits >> 9) + 0.5f) * (1.0f / 8388608.0f);
 }
 
 GGML_GUMBEL_HD float ggml_gumbel_noise(uint32_t bits) {

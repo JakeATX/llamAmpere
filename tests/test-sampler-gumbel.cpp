@@ -168,7 +168,30 @@ static void test_argmax(ggml_backend_t b, const char * name, int64_t n, int64_t 
     }
 }
 
+// the noise must be finite for every possible Philox word (an infinite value would win every row)
+static void test_philox_kat() {
+    // Philox4x32-10 known answer: counter 0,0,0,0 and key 0,0
+    const ggml_gumbel_u4 r = ggml_gumbel_philox(0u, 0u, 0u);
+    CHECK(r.v[0] == 0x6627e8d5u && r.v[1] == 0xe169c58du && r.v[2] == 0xbc57ac4cu && r.v[3] == 0x9b00dbd8u, "philox known answer");
+}
+
+static void test_noise_finite() {
+    const uint32_t probes[] = { 0u, 1u, 0x1FFu, 0x200u, 0x7FFFFFFFu, 0x80000000u, 0xFFFFFDFFu, 0xFFFFFE00u, 0xFFFFFFFFu };
+    for (uint32_t b : probes) {
+        const float u = ggml_gumbel_unit(b);
+        const float g = ggml_gumbel_noise(b);
+        CHECK(u > 0.0f && u < 1.0f && std::isfinite(g) && g > -4.0f && g < 20.0f, "bits 0x%08x: u %g noise %g", b, (double) u, (double) g);
+    }
+    // sweep the top of the range in steps of one 23-bit unit
+    for (uint32_t k = (1u << 23) - 64; k < (1u << 23); ++k) {
+        const float g = ggml_gumbel_noise(k << 9);
+        CHECK(std::isfinite(g), "k %u noise %g", k, (double) g);
+    }
+}
+
 int main() {
+    test_philox_kat();
+    test_noise_finite();
     setenv("LLAMA_SAMPLER_GUMBEL_GPU", "1", 1); // split-CTA argmax is flag-gated; read once on the first CUDA argmax
     ggml_backend_load_all();
     std::vector<ggml_backend_t> bes;
