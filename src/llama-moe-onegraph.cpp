@@ -851,12 +851,8 @@ void llama_moe_og::run() {
                     bad = true;
                     reason |= 2;
                 }
-                // Blocker #2: validate the ENTIRE response against pre-update `table` BEFORE mutating `table`:
-                //   - unique wire update keys inside this layer's bank group
-                //   - unchanged active hits & distinct slots for distinct active experts across hits + misses
-                //   - explicit invalidation of every displaced pooled owner in `table`
-                //   - complete, non-overlapping copy coverage & fail-closed source identity (direct + RAM tier)
-                if (!bad) {
+                const bool exact_record = exact_pf_on && (rec_ext.flags & (GGML_MOE_OG_REC_EXACT | GGML_MOE_OG_REC_VERIFY));
+                if (!bad && exact_record) {
                     const bool is_verify = (rec_ext.flags & GGML_MOE_OG_REC_VERIFY) != 0;
                     const llama_moe_og_layer_geom * lg_ptr =
                             (rec.layer >= 0 && rec.layer < (int32_t) layer_geoms.size() && layer_geoms[rec.layer].n_proj > 0)
@@ -931,12 +927,32 @@ void llama_moe_og::run() {
                 }
                 if (!bad && changed && mapped) {
                     for (const auto & u : raw_upd) {
-                        const int32_t k = u.first;
-                        const int32_t v = u.second;
-                        if (table[k] != v) {
-                            table[k] = v;
-                            upd.emplace_back(k, v);
+                        if (u.first < 0 || (size_t) u.first >= table.size()) {
+                            bad = true;
+                            reason |= 1;
+                            bad_k = u.first;
+                            bad_v = u.second;
+                            break;
                         }
+                        // Legacy records coalesce repeated writes to the same map key.
+                        if (!exact_record) {
+                            auto it = std::find_if(upd.begin(), upd.end(), [&](const auto & prev) { return prev.first == u.first; });
+                            if (it != upd.end()) {
+                                it->second = u.second;
+                                continue;
+                            }
+                        }
+                        upd.push_back(u);
+                    }
+                    if (!bad) {
+                        size_t count = 0;
+                        for (const auto & u : upd) {
+                            if (table[u.first] != u.second) {
+                                table[u.first] = u.second;
+                                upd[count++] = u;
+                            }
+                        }
+                        upd.resize(count);
                     }
                 }
                 if (copies.size() > GGML_MOE_OG_MAX_COPY) {

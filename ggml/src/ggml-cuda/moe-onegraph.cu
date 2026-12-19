@@ -528,7 +528,7 @@ bool ggml_cuda_moe_og_supported(const ggml_tensor * op) {
     if (op_mode == GGML_MOE_OG_MODE_EXACT_BEGIN || op_mode == GGML_MOE_OG_MODE_EXACT_WAIT ||
             op_mode == GGML_MOE_OG_MODE_EXACT_WAIT_UP || op_mode == GGML_MOE_OG_MODE_EXACT_WAIT_DOWN ||
             op_mode == GGML_MOE_OG_MODE_EXACT_VERIFY) {
-        if (ggml_nbytes(ctrl) < GGML_MOE_OG_CTRL_BYTES_EXACT || ids->type != GGML_TYPE_I32) {
+        if (!ggml_moe_og_exact_layer_fits(map->ne[1], layer) || ggml_nbytes(ctrl) < GGML_MOE_OG_CTRL_BYTES_EXACT || ids->type != GGML_TYPE_I32) {
             return false;
         }
         const int64_t n_ids = ggml_nelements(ids);

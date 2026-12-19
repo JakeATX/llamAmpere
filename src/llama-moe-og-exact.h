@@ -237,6 +237,7 @@ struct llama_moe_og_layer_geom {
     int32_t                n_proj            = 0;
     uint64_t               group_row_mask[2] = { 0ULL, 0ULL }; // canonical map rows sharing this bank group
     llama_moe_og_proj_geom proj[LLAMA_MOE_OG_EXACT_MAX_BANKS];
+    std::vector<int32_t>   group_rows;
 };
 
 struct llama_moe_og_expected_fill {

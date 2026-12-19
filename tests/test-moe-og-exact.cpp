@@ -547,6 +547,9 @@ int main() {
 
         ggml_tensor * ok_rep0 = llama_moe_og_exact_build_verify(gctx, vids_ok, map_ok, ctrl_128, d_ring, 0, 0, 64, 10, 5000, 2, bank_ok, nullptr, nullptr, /*n_skip_prefix=*/0, /*is_replay=*/true);
         CHECK(ok_rep0 && ggml_backend_dev_supports_op(dev, ok_rep0));
+        ok_rep0->op_params[1] = GGML_MOE_OG_PF_MAX_LAYERS;
+        CHECK(!ggml_backend_dev_supports_op(dev, ok_rep0) && !llama_moe_og_exact_validate_op(ok_rep0));
+        ok_rep0->op_params[1] = 0;
         ggml_tensor * ok_rep1 = llama_moe_og_exact_build_verify(gctx, vids_ok, map_ok, ctrl_128, d_ring, 0, 0, 64, 10, 5000, 1, bank_ok, nullptr, nullptr, /*n_skip_prefix=*/1, /*is_replay=*/true);
         CHECK(ok_rep1 && ggml_backend_dev_supports_op(dev, ok_rep1));
         ((int32_t *) ok_rep0->op_params)[9] |= (1 << 20); // reserved bit in op_params[9] -> reject!

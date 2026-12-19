@@ -882,7 +882,7 @@ struct llama_moe_cache::impl {
         if (moe_prefetch != 0 && !no_alloc && !tsplit && devices.size() == 1 && !kvtail_ok &&
                 n_zero == 0 && !round_on && !stage_on && fewrow_r == 0 && !trace_requested &&
                 ram_tier == nullptr &&
-                !(model.arch == LLM_ARCH_NEMOCHONK && llama_moe_og_exact_enabled()) &&
+                !(model.arch == LLM_ARCH_NEMOCHONK && llama_moe_og_exact_enabled() && ggml_moe_og_exact_layer_fits(layers.size(), 0)) &&
                 layers.size() <= GGML_MOE_OG_PF_MAX_LAYERS &&
                 llama_moe_og::mode((model.arch == LLM_ARCH_QWEN4EXP && !kvtail_ok) || (model.arch == LLM_ARCH_NEMOCHONK && model.nano_og_auto)) == 1) {
             const char * kv = getenv("LLAMA_MOE_PREFETCH_K");
@@ -893,7 +893,7 @@ struct llama_moe_cache::impl {
         }
         if (og_pf_k == 0 && !no_alloc && !tsplit && devices.size() == 1 && !kvtail_ok &&
                 n_zero == 0 && !round_on && !stage_on && fewrow_r == 0 && !trace_requested &&
-                model.arch == LLM_ARCH_NEMOCHONK && llama_moe_og_exact_verify_enabled() &&
+                model.arch == LLM_ARCH_NEMOCHONK && llama_moe_og_exact_verify_enabled() && ggml_moe_og_exact_layer_fits(layers.size(), 0) &&
                 llama_moe_og::mode(model.nano_og_auto) == 1) {
             n_vstage = llama_moe_og_exact_vstage_slots();
             n_pf = n_vstage; // share bank tail-slot allocation (legacy ONEGRAPH-PF is off when exact-PF is on)
@@ -1312,7 +1312,7 @@ struct llama_moe_cache::impl {
         const bool explicit_og = llama_moe_og::is_explicit();
         // NANOOG: per model; the loader chose the anonymous load for this Nano, so a decline below is logged (explicit_og logs)
         const bool nano_auto = model.arch == LLM_ARCH_NEMOCHONK && model.nano_og_auto;
-        const bool want_exact_pf = model.arch == LLM_ARCH_NEMOCHONK && llama_moe_og_exact_enabled();
+        const bool want_exact_pf = model.arch == LLM_ARCH_NEMOCHONK && llama_moe_og_exact_enabled() && ggml_moe_og_exact_layer_fits(layers.size(), 0);
         const int want_og = llama_moe_og::mode((model.arch == LLM_ARCH_QWEN4EXP && !kvtail_ok) || nano_auto);
         if (want_og == 0) {
             if (want_exact_pf && !no_alloc) {
@@ -1621,19 +1621,13 @@ struct llama_moe_cache::impl {
                     continue;
                 }
                 llama_moe_og_layer_geom lg;
-                bool mask_overflow = false;
                 for (int32_t gl : g.layers) {
                     if (gl >= 0 && gl < (int32_t) canon.size() && canon[gl] == gl) {
-                        if (gl < 128) {
+                        lg.group_rows.push_back(gl);
+                        if (gl < GGML_MOE_OG_PF_MAX_LAYERS) {
                             lg.group_row_mask[gl >> 6] |= (1ULL << (gl & 63));
-                        } else {
-                            mask_overflow = true;
                         }
                     }
-                }
-                if (mask_overflow) {
-                    lg.group_row_mask[0] = 0ULL;
-                    lg.group_row_mask[1] = 0ULL;
                 }
                 bool ok = true;
                 bool have_down = false;
@@ -2042,7 +2036,7 @@ struct llama_moe_cache::impl {
     }
 
     bool og_exact_active(int32_t il) const {
-        if (is_suspended || il < 0 || il >= (int32_t) layers.size() || layers[il].ig < 0) {
+        if (is_suspended || !ggml_moe_og_exact_layer_fits(layers.size(), il) || il >= (int32_t) layers.size() || layers[il].ig < 0) {
             return false;
         }
         const group & g = groups[layers[il].ig];

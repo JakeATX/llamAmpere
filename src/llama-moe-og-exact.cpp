@@ -140,7 +140,7 @@ static ggml_tensor * build_exact_node(
             layer < 0 || n_slots <= 0 || n_used <= 0) {
         return nullptr;
     }
-    if (!exact_map_valid(map, row) || !exact_ctrl_valid(ctrl, GGML_MOE_OG_CTRL_BYTES_EXACT)) {
+    if (!exact_map_valid(map, row) || !ggml_moe_og_exact_layer_fits(map->ne[1], layer) || !exact_ctrl_valid(ctrl, GGML_MOE_OG_CTRL_BYTES_EXACT)) {
         return nullptr;
     }
     if (op_mode < GGML_MOE_OG_MODE_EXACT_BEGIN || op_mode > GGML_MOE_OG_MODE_EXACT_VERIFY) {
@@ -339,7 +339,7 @@ bool llama_moe_og_exact_validate_op(const ggml_tensor * op) {
         return ids->type == GGML_TYPE_I32 && ggml_nelements(ids) >= 1 && ggml_nelements(ids) <= GGML_MOE_OG_MAX_IDS;
     }
     if (op_mode >= GGML_MOE_OG_MODE_EXACT_BEGIN && op_mode <= GGML_MOE_OG_MODE_EXACT_VERIFY) {
-        if (!exact_ctrl_valid(ctrl, GGML_MOE_OG_CTRL_BYTES_EXACT) || ids->type != GGML_TYPE_I32) {
+        if (!ggml_moe_og_exact_layer_fits(map->ne[1], layer) || !exact_ctrl_valid(ctrl, GGML_MOE_OG_CTRL_BYTES_EXACT) || ids->type != GGML_TYPE_I32) {
             return false;
         }
         const int64_t n_ids = ggml_nelements(ids);
@@ -601,6 +601,14 @@ bool llama_moe_og_validate_response(
     const uint64_t zero_mask[2] = { 0ULL, 0ULL };
     const uint64_t * gmask = (layer_geom != nullptr) ? layer_geom->group_row_mask : zero_mask;
 
+    auto in_group = [&](int32_t row) {
+        if (n_rows > GGML_MOE_OG_PF_MAX_LAYERS && layer_geom && !layer_geom->group_rows.empty()) {
+            const auto & rows = layer_geom->group_rows;
+            return std::find(rows.begin(), rows.end(), row) != rows.end();
+        }
+        return exact_row_in_group_mask(row, gmask);
+    };
+
     // 1. Require unique, in-bounds wire update keys inside this layer's bank group.
     for (size_t i = 0; i < n_raw_upd; ++i) {
         const int32_t k = raw_upd[i].first;
@@ -612,7 +620,7 @@ bool llama_moe_og_validate_response(
             return false;
         }
         const int32_t r = k / n_expert;
-        if (!exact_row_in_group_mask(r, gmask)) {
+        if (!in_group(r)) {
             out_reason = 1;
             out_bad_k  = k;
             out_bad_v  = v;
@@ -877,7 +885,7 @@ bool llama_moe_og_validate_response(
     // MUST be explicitly invalidated in evict_keys[]!
     if (n_perm_fills > 0) {
         for (int32_t r = 0; r < n_rows; ++r) {
-            if (!exact_row_in_group_mask(r, gmask)) {
+            if (!in_group(r)) {
                 continue;
             }
             const int32_t base = r * n_expert;

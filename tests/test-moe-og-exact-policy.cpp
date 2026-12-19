@@ -504,6 +504,30 @@ int main() {
             CHECK(!llama_moe_og_validate_response(rec, false, 0, R_EXP, R_ROWS, tbl.data(), &rgeom,
                     upd_live_hit, 1, 0, nullptr, cp_slot0, 2, nullptr, 0, reason, bk, bv));
 
+            // Row 128 shares a bank with row 1. All other rows belong to unrelated pools or are unused.
+            {
+                auto high = rec;
+                high.row = high.layer = 128;
+                high.n_ids = high.n_used = 1;
+                high.ids[0] = 7;
+                auto pool = geom;
+                pool.group_rows = { 1, 128 };
+                std::vector<int32_t> table(129 * R_EXP, 0);
+                std::fill_n(table.data() + R_EXP, R_EXP, R_SLOTS);
+                std::fill_n(table.data() + 128 * R_EXP, R_EXP, R_SLOTS);
+                const std::pair<int32_t, int32_t> writes[] = { { 128 * R_EXP + 7, 0 }, { R_EXP + 5, R_SLOTS } };
+                auto valid = [&](int n) {
+                    return llama_moe_og_validate_response(high, false, 0, R_EXP, 129, table.data(), &pool,
+                            writes, n, 0, nullptr, cp_slot0, 2, nullptr, 0, reason, bk, bv);
+                };
+                CHECK(valid(1));
+                table[R_EXP + 5] = 0;
+                CHECK(!valid(1) && valid(2));
+                CHECK(ggml_moe_og_exact_layer_fits(128, 127));
+                CHECK(!ggml_moe_og_exact_layer_fits(129, 0));
+                CHECK(!ggml_moe_og_exact_layer_fits(128, 128));
+            }
+
             // 5k. Live-hit eviction attempt: evict active hit 0 -> R_SLOTS, assign 7 -> 0 -> REJECT!
             const std::pair<int32_t, int32_t> upd_evict_hit[2] = { { 0, R_SLOTS }, { 7, 0 } };
             CHECK(!llama_moe_og_validate_response(rec, false, 0, R_EXP, R_ROWS, tbl.data(), &rgeom,

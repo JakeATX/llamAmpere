@@ -114,6 +114,10 @@ struct ggml_moe_og_exact_stats {
 #define GGML_MOE_OG_PF_MAX_T      4
 #define GGML_MOE_OG_PF_MAX_LAYERS 128
 
+static inline int ggml_moe_og_exact_layer_fits(int64_t rows, int32_t layer) {
+    return rows > 0 && rows <= GGML_MOE_OG_PF_MAX_LAYERS && layer >= 0 && layer < GGML_MOE_OG_PF_MAX_LAYERS;
+}
+
 struct ggml_moe_og_pf_rec {
     uint64_t seq;
     uint64_t stamp;
