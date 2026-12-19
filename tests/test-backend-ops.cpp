@@ -17332,7 +17332,15 @@ struct test_nano_mmid2 : public test_mul_mat_id {
         const int calls = warmup ? std::max(2, atoi(warmup)) : 2;
         for (int i = 1; i < calls; ++i) {
             ggml_backend_tensor_set(out_tensor, poison.data(), 0, nb);
+            reset_fn(backend);
+            const int64_t before = count_fn(backend, "cuda_graph_replays");
             if (ggml_backend_graph_compute(backend, gf_on) != GGML_STATUS_SUCCESS) {
+                return false;
+            }
+            const int64_t replay = count_fn(backend, "cuda_graph_replays") - before;
+            const uint64_t launches = engage && !replay ? 1u : 0u;
+            if (fire_fn(backend, -1) != launches || (launches && fire_fn(backend, expected_fire_idx) != launches)) {
+                printf("[NANO_MMID2] wrong dispatch during warmup or capture ");
                 return false;
             }
             ggml_backend_tensor_get(out_tensor, out_replay.data(), 0, nb);

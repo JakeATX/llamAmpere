@@ -56,10 +56,13 @@ mixed)
     test "$(grep -c 'NM2CHECK env=0 forced=0 unsupported=1 ' "$out/mixed.log")" -eq 54
     ;;
 sanitize)
+    export GGML_TEST_DUMP_HASH=1 GGML_CUDA_GRAPH_WARMUP=2
     for tool in memcheck racecheck synccheck initcheck; do
         GGML_CUDA_DISABLE_GRAPHS=1 compute-sanitizer --tool "$tool" --error-exitcode 99 "${suite[@]}" -j 1 > "$out/$tool.log" 2>&1
+        test "$(grep -c 'NM2CHECK .* replay=0 ' "$out/$tool.log")" -eq 118
     done
     GGML_TEST_REQUIRE_GRAPH_REPLAY=1 compute-sanitizer --tool memcheck --error-exitcode 99 "${suite[@]}" -j 1 > "$out/graphs.log" 2>&1
+    test "$(grep -c 'NM2CHECK .* replay=1 ' "$out/graphs.log")" -eq 118
     ;;
 onegraph)
     # BASE_BIN must contain the same test driver linked to the unmodified baseline libraries.
