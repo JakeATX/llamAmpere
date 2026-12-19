@@ -211,6 +211,8 @@
 #include "ggml-cuda/top-k-mask.cuh"
 #include "ggml-cuda/inkmask.cuh"
 #include "ggml-cuda/inkrouter.cuh"
+#include "ggml-cuda/router-f32.cuh"
+#include "ggml-cuda/moe-reduce-par.cuh"
 #include "ggml-cuda/router-union.cuh"
 #include "ggml-cuda/q8a16.cuh"
 #include "ggml-cuda/q8tc-wide.cuh"
@@ -1925,6 +1927,9 @@ ggml_backend_cuda_context::~ggml_backend_cuda_context() {
     ggml_cuda_aux_events_free_ctx(this);
     ggml_cuda_set_device(device);
 
+    if (router_f32_done) {
+        CUDA_CHECK(cudaFree(router_f32_done));
+    }
     for (int * ptr : exl3_int8_counter_storage) {
         if (ptr != nullptr) {
             CUDA_CHECK(cudaFree(ptr));
@@ -11592,7 +11597,7 @@ static bool ggml_cuda_topk_moe_fusion(const struct ggml_cgraph * cgraph, int nod
         return true;
     }
 
-    if (nodes[node_idx]->op == GGML_OP_RESHAPE) {
+    if (n_nodes - node_idx >= 5 && nodes[node_idx]->op == GGML_OP_RESHAPE) {
         //check RESHAPE->SUM_ROWS->CLAMP->DIV->RESHAPE
         static const std::vector<ggml_op> norm_ops = { GGML_OP_RESHAPE, GGML_OP_SUM_ROWS, GGML_OP_CLAMP };
 
@@ -11631,7 +11636,7 @@ static bool ggml_cuda_topk_moe_fusion(const struct ggml_cgraph * cgraph, int nod
         node_idx++;
     }
 
-    if (nodes[node_idx]->op == GGML_OP_SCALE && nodes[node_idx]->src[0] == nodes[node_idx - 1]) {
+    if (node_idx < n_nodes && nodes[node_idx]->op == GGML_OP_SCALE && nodes[node_idx]->src[0] == nodes[node_idx - 1]) {
         args.scale = true;
     }
 
@@ -17958,14 +17963,19 @@ static int ggml_cuda_try_fuse_ink_router(ggml_backend_cuda_context * ctx, ggml_c
     // [FUSE ROUTERT] (fuse-routert.cuh, default on): also 2..8 rows
     const int64_t n_rows = y->ne[1];
     const bool    multi  = n_rows > 1;
+    // [ROUTERT_V2] (router-f32.cuh, GGML_CUDA_ROUTERT_V2=1, default off): F32 gate weights, 1..8 rows, MMVF route only
+    const bool    f32w   = w->type == GGML_TYPE_F32 && ggml_cuda_router_f32_on();
+    if (f32w && (n_rows < 1 || n_rows > GGML_CUDA_ROUTERT_MAX_ROWS)) {
+        return 0;
+    }
     // [MU-GROUPS] 9..32 rows: one router launch per row group (fuse-routert.cu); [WSTABLE] router bit: up to 64 rows in
     // width-stable slices (ggml_cuda_wstable_router_try)
     const bool wstable_rows = ggml_cuda_wstable_router_on() && n_rows <= 64;
-    if (multi && (!ggml_cuda_fuse_routert_on() ||
+    if (multi && !f32w && (!ggml_cuda_fuse_routert_on() ||
                 (n_rows > GGML_CUDA_ROUTERT_MAX_ROWS && !wstable_rows && ggml_cuda_mu_group_count(n_rows) == 0))) {
         return 0;
     }
-    if (w->type != GGML_TYPE_BF16 || y->type != GGML_TYPE_F32 || mm->type != GGML_TYPE_F32 ||
+    if ((w->type != GGML_TYPE_BF16 && !f32w) || y->type != GGML_TYPE_F32 || mm->type != GGML_TYPE_F32 ||
             n_rows < 1 || y->ne[2] != 1 || y->ne[3] != 1 || w->ne[2] != 1 || w->ne[3] != 1 ||
             !ggml_is_contiguous(w) || !ggml_is_contiguous(y) || !ggml_is_contiguous(mm) ||
             mm->ne[0] != w->ne[1] || ggml_nrows(mm) != n_rows || ggml_get_op_params_i32(mm, 1) != GGML_HINT_NONE) {
@@ -17978,7 +17988,7 @@ static int ggml_cuda_try_fuse_ink_router(ggml_backend_cuda_context * ctx, ggml_c
     }
     const int cc        = ggml_cuda_info().devices[device].cc;
     const int warp_size = ggml_cuda_info().devices[device].warp_size;
-    if (!multi && ggml_cuda_mul_mat_route(w, y, mm, cc, warp_size) != GGML_CUDA_MM_ROUTE_MMVF) {
+    if ((!multi || f32w) && ggml_cuda_mul_mat_route(w, y, mm, cc, warp_size) != GGML_CUDA_MM_ROUTE_MMVF) {
         return 0; // the logits replay mul_mat_vec_f (2..8 rows: its per-column sums whatever route the node would take)
     }
 
@@ -18021,6 +18031,50 @@ static int ggml_cuda_try_fuse_ink_router(ggml_backend_cuda_context * ctx, ggml_c
     }
     ggml_tensor * weights = cgraph->nodes[out_nodes[1]];
 
+    if (f32w) {
+        const ggml_tensor * probs = cgraph->nodes[i + 2];
+        const ggml_tensor * sort  = ids->src[0];
+        const int64_t ne = mm->ne[0];
+        if (!ggml_cuda_router_f32_supported(w, y, weights->ne[1], n_rows, warp_size) ||
+                mm->ne[1] != n_rows || mm->ne[2] != 1 || mm->ne[3] != 1 || mm->view_src ||
+                gating->type != GGML_TYPE_F32 || !ggml_are_same_layout(gating, mm) ||
+                probs->ne[0] != 1 || probs->ne[1] != ne || probs->ne[2] != n_rows || probs->ne[3] != 1 ||
+                probs->view_src != gating || probs->view_offs != 0 || !ggml_is_contiguous(probs) ||
+                !sort || sort->type != GGML_TYPE_I32 || !ggml_are_same_shape(sort, mm) || !ggml_is_contiguous(sort) ||
+                ggml_get_op_params_i32(sort, 0) != GGML_SORT_ORDER_DESC || ids->view_src != sort || ids->view_offs != 0 ||
+                ids->ne[2] != 1 || ids->ne[3] != 1 || ids->nb[0] != sizeof(int32_t) || ids->nb[1] != (size_t) ne*sizeof(int32_t) ||
+                (bias && (bias->ne[0] != ne || !ggml_is_vector(bias))) || (args.prob_bias && !bias) ||
+                (scale && ggml_get_op_params_f32(scale, 1) != 0.0f) ||
+                (clamp && !args.norm_eps && ggml_get_op_params_f32(clamp, 1) != INFINITY)) {
+            return 0;
+        }
+        if (clamp) {
+            const ggml_tensor * flat = clamp->src[0]->src[0];
+            if (flat->ne[0] != weights->ne[1] || flat->ne[1] != n_rows || flat->ne[2] != 1 || flat->ne[3] != 1) {
+                return 0;
+            }
+        }
+        // The small GEMV and joint gate paths can replace MMVF at K=2048.
+        static const bool small_gemv = ggml_cuda_env_flag("GGML_CUDA_SMALLGEMV");
+        if (w->ne[0] == 2048 && n_rows <= 4 && (small_gemv || ggml_cuda_routergate_enabled())) {
+            return 0;
+        }
+        if (ctx) {
+            // The generic range check skips leaves. Only the logits may overlap the outputs.
+            for (const ggml_tensor * t : { w, y, bias }) {
+                if (t && (!t->data || (uintptr_t) t->data % (t == bias ? sizeof(float) : sizeof(float2)) ||
+                        ink_overlap(mm, t) || ink_overlap(ids, t) || ink_overlap(weights, t))) {
+                    return 0;
+                }
+            }
+            for (const ggml_tensor * t : { mm, ids, weights }) {
+                if (!t->data || (uintptr_t) t->data % sizeof(float)) {
+                    return 0;
+                }
+            }
+        }
+    }
+
     if (!ggml_can_fuse_subgraph(cgraph, i, ops.size(), ops.data(), out_nodes, 2) ||
             !ggml_cuda_should_use_topk_moe(gating, mm, weights, ids)) {
         return 0;
@@ -18029,7 +18083,7 @@ static int ggml_cuda_try_fuse_ink_router(ggml_backend_cuda_context * ctx, ggml_c
             weights->ne[0] != 1 || weights->ne[2] != n_rows || weights->ne[3] != 1 || ids->ne[0] != weights->ne[1] ||
             ids->ne[1] != n_rows ||
             ids->nb[1] / ggml_type_size(ids->type) != (size_t) mm->ne[0] ||
-            !ggml_cuda_inkrouter_supported(w, y, (int) weights->ne[1], cc, warp_size)) {
+            (!f32w && !ggml_cuda_inkrouter_supported(w, y, (int) weights->ne[1], cc, warp_size))) {
         return 0;
     }
     if (bias && (bias->type != GGML_TYPE_F32 || !ggml_is_contiguous(bias) || ggml_nelements(bias) != mm->ne[0])) {
@@ -18043,7 +18097,11 @@ static int ggml_cuda_try_fuse_ink_router(ggml_backend_cuda_context * ctx, ggml_c
                 ink_overlap(mm, y) || (bias && ink_overlap(mm, bias)) || ink_overlap(ids, weights)) {
             return 0;
         }
-        if (n_rows > GGML_CUDA_ROUTERT_MAX_ROWS && wstable_rows) {
+        if (f32w) {
+            if (!ggml_cuda_op_router_f32(*ctx, w, y, mm, weights, ids, clamp, scale, bias, args)) {
+                return 0;
+            }
+        } else if (n_rows > GGML_CUDA_ROUTERT_MAX_ROWS && wstable_rows) {
             if (!ggml_cuda_wstable_router_try(*ctx, w, y, mm, weights, ids, clamp, scale, bias, args)) {
                 return 0;
             }
@@ -20868,7 +20926,8 @@ static int ggml_cuda_try_fuse_inkglue(ggml_backend_cuda_context * ctx, ggml_cgra
     for (int k = 0; k < 13; ++k) {
         const int n = fns[k](ctx, cgraph, i);
         if (n > 0) {
-            if (ctx) {
+            // The F32 router counts launches on its own context.
+            if (ctx && (fns[k] != ggml_cuda_try_fuse_ink_router || cgraph->nodes[i]->src[0]->type != GGML_TYPE_F32)) {
                 g_ink_fire[k].fetch_add(1, std::memory_order_relaxed);
             }
             return n;
@@ -20899,6 +20958,21 @@ static int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph 
 
     if (ggml_cuda_fusion_disabled()) {
         return 0;
+    }
+    // [MOE_REDUCE_PAR] (moe-reduce-par.cuh, GGML_CUDA_MOE_REDUCE_PAR=1, default off): decode expert sum in one launch
+    if ((cgraph->nodes[i]->op == GGML_OP_ADD || cgraph->nodes[i]->op == GGML_OP_MUL) && ggml_cuda_moe_reduce_par_on() &&
+            cuda_ctx->curr_stream_no == 0 && cuda_ctx->stream_context().concurrent_events.empty()) {
+        ggml_cuda_moe_reduce_par_match mrp;
+        const int n_mrp = ggml_cuda_match_moe_reduce_par(cgraph, i, ggml_cuda_info().devices[cuda_ctx->device].nsm, mrp);
+        if (n_mrp > 0) {
+            const int outs[2] = { i + n_mrp - 2, i + n_mrp - 1 };
+            if (!ink_overlap(mrp.dst, mrp.a) && (!mrp.b || !ink_overlap(mrp.dst, mrp.b)) && !ink_overlap(mrp.dst, mrp.weights) &&
+                    ggml_cuda_check_fusion_memory_ranges(cgraph, i, n_mrp, outs, 2)) {
+                ggml_cuda_op_moe_reduce_par(*cuda_ctx, mrp);
+                ++cuda_ctx->fusion_stats.moe_reduce_par;
+                return n_mrp - 1;
+            }
+        }
     }
     {
         const int n_ink = ggml_cuda_try_fuse_inkglue(cuda_ctx, cgraph, i);
@@ -28068,6 +28142,15 @@ int64_t ggml_backend_cuda_fusion_count(ggml_backend_t backend, const char * name
         return -1;
     }
     const ggml_backend_cuda_context * ctx = (const ggml_backend_cuda_context *) backend->context;
+    if (strcmp(name, "router_f32") == 0) {
+        return ctx->fusion_stats.router_f32;
+    }
+    if (strcmp(name, "topk_redux") == 0) {
+        return ctx->fusion_stats.topk_redux;
+    }
+    if (strcmp(name, "moe_reduce_par") == 0) {
+        return ctx->fusion_stats.moe_reduce_par;
+    }
     if (strcmp(name, "autofuse") == 0) {
         return ctx->fusion_stats.autofuse;
     }
@@ -30244,6 +30327,13 @@ ggml_backend_t ggml_backend_cuda_init(int device) {
         int low, high;
         CUDA_CHECK(cudaDeviceGetStreamPriorityRange(&low, &high));
         CUDA_CHECK(cudaStreamCreateWithPriority(&ctx->streams[device][0], cudaStreamNonBlocking, high));
+    }
+    if (ggml_cuda_router_f32_on()) {
+        std::unique_lock<std::mutex> lock(ggml_cuda_lock);
+        ggml_cuda_lock_cv.wait(lock, [] { return ggml_cuda_lock_counter.load(std::memory_order_relaxed) == 0; });
+        ggml_cuda_set_device(device);
+        CUDA_CHECK(cudaMalloc(&ctx->router_f32_done, sizeof(unsigned int)));
+        CUDA_CHECK(cudaMemsetAsync(ctx->router_f32_done, 0, sizeof(unsigned int), ctx->stream()));
     }
 #endif
 

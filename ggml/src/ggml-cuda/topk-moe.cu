@@ -15,7 +15,7 @@
 
     It is intended as fusion of softmax->top-k->get_rows pipeline for MoE models
 */
-template <int n_experts, bool has_bias>
+template <int n_experts, bool has_bias, bool redux = false>
 __launch_bounds__(TOPK_MOE_ROWS_PER_BLOCK * WARP_SIZE, 1)
 __global__ void topk_moe_cuda(const float *         logits,
                               float *               weights,
@@ -60,10 +60,10 @@ __global__ void topk_moe_cuda(const float *         logits,
     // Weights and IDs can alias logits, so wait until every row in the block reads its logits.
     __syncthreads();
 
-    topk_moe_row<n_experts, has_bias>(wt, weights, ids, bias, n_expert_used, clamp_val, scale_val, config);
+    topk_moe_row<n_experts, has_bias, redux>(wt, weights, ids, bias, n_expert_used, clamp_val, scale_val, config);
 }
 
-template<bool has_bias>
+template<bool has_bias, bool redux = false>
 static void launch_topk_moe_cuda(ggml_backend_cuda_context & ctx,
                                  const float *               logits,
                                  float *                     weights,
@@ -89,55 +89,55 @@ static void launch_topk_moe_cuda(ggml_backend_cuda_context & ctx,
 
     switch (n_expert) {
         case 1:
-            ggml_cuda_kernel_launch(topk_moe_cuda<1, has_bias>, launch_params,
+            ggml_cuda_kernel_launch(topk_moe_cuda<1, has_bias, redux>, launch_params,
                 logits, weights, ids, bias, n_rows, n_expert_used, clamp_val, scale_val, config);
             break;
         case 2:
-            ggml_cuda_kernel_launch(topk_moe_cuda<2, has_bias>, launch_params,
+            ggml_cuda_kernel_launch(topk_moe_cuda<2, has_bias, redux>, launch_params,
                 logits, weights, ids, bias, n_rows, n_expert_used, clamp_val, scale_val, config);
             break;
         case 4:
-            ggml_cuda_kernel_launch(topk_moe_cuda<4, has_bias>, launch_params,
+            ggml_cuda_kernel_launch(topk_moe_cuda<4, has_bias, redux>, launch_params,
                 logits, weights, ids, bias, n_rows, n_expert_used, clamp_val, scale_val, config);
             break;
         case 8:
-            ggml_cuda_kernel_launch(topk_moe_cuda<8, has_bias>, launch_params,
+            ggml_cuda_kernel_launch(topk_moe_cuda<8, has_bias, redux>, launch_params,
                 logits, weights, ids, bias, n_rows, n_expert_used, clamp_val, scale_val, config);
             break;
         case 16:
-            ggml_cuda_kernel_launch(topk_moe_cuda<16, has_bias>, launch_params,
+            ggml_cuda_kernel_launch(topk_moe_cuda<16, has_bias, redux>, launch_params,
                 logits, weights, ids, bias, n_rows, n_expert_used, clamp_val, scale_val, config);
             break;
         case 32:
-            ggml_cuda_kernel_launch(topk_moe_cuda<32, has_bias>, launch_params,
+            ggml_cuda_kernel_launch(topk_moe_cuda<32, has_bias, redux>, launch_params,
                 logits, weights, ids, bias, n_rows, n_expert_used, clamp_val, scale_val, config);
             break;
         case 64:
-            ggml_cuda_kernel_launch(topk_moe_cuda<64, has_bias>, launch_params,
+            ggml_cuda_kernel_launch(topk_moe_cuda<64, has_bias, redux>, launch_params,
                 logits, weights, ids, bias, n_rows, n_expert_used, clamp_val, scale_val, config);
             break;
         case 128:
-            ggml_cuda_kernel_launch(topk_moe_cuda<128, has_bias>, launch_params,
+            ggml_cuda_kernel_launch(topk_moe_cuda<128, has_bias, redux>, launch_params,
                 logits, weights, ids, bias, n_rows, n_expert_used, clamp_val, scale_val, config);
             break;
         case 256:
-            ggml_cuda_kernel_launch(topk_moe_cuda<256, has_bias>, launch_params,
+            ggml_cuda_kernel_launch(topk_moe_cuda<256, has_bias, redux>, launch_params,
                 logits, weights, ids, bias, n_rows, n_expert_used, clamp_val, scale_val, config);
             break;
         case 288: // StepFun 3.7
-            ggml_cuda_kernel_launch(topk_moe_cuda<288, has_bias>, launch_params,
+            ggml_cuda_kernel_launch(topk_moe_cuda<288, has_bias, redux>, launch_params,
                 logits, weights, ids, bias, n_rows, n_expert_used, clamp_val, scale_val, config);
             break;
         case 384: // DeepSeek V4.1
-            ggml_cuda_kernel_launch(topk_moe_cuda<384, has_bias>, launch_params,
+            ggml_cuda_kernel_launch(topk_moe_cuda<384, has_bias, redux>, launch_params,
                 logits, weights, ids, bias, n_rows, n_expert_used, clamp_val, scale_val, config);
             break;
         case 512:
-            ggml_cuda_kernel_launch(topk_moe_cuda<512, has_bias>, launch_params,
+            ggml_cuda_kernel_launch(topk_moe_cuda<512, has_bias, redux>, launch_params,
                 logits, weights, ids, bias, n_rows, n_expert_used, clamp_val, scale_val, config);
             break;
         case 576:
-            ggml_cuda_kernel_launch(topk_moe_cuda<576, has_bias>, launch_params,
+            ggml_cuda_kernel_launch(topk_moe_cuda<576, has_bias, redux>, launch_params,
                 logits, weights, ids, bias, n_rows, n_expert_used, clamp_val, scale_val, config);
             break;
         default:
@@ -188,7 +188,18 @@ void ggml_cuda_op_topk_moe(ggml_backend_cuda_context &     ctx,
     config.n_groups          = args.n_groups;
     config.n_group_used      = args.n_group_used;
 
-    if (bias) {
+    // [TOPK_REDUX] GGML_CUDA_TOPK_REDUX=1 (default off): sm_80+ warp-reduction argmax, same selection bit for bit
+    const bool redux = ggml_cuda_topk_redux_on(ctx.device);
+    if (redux) {
+        ++ctx.fusion_stats.topk_redux;
+        if (bias) {
+            launch_topk_moe_cuda<true, true>(ctx, logits_d, weights_d, ids_d, bias_d, n_rows, n_experts, n_expert_used,
+                                 clamp_val, scale_val, config);
+        } else {
+            launch_topk_moe_cuda<false, true>(ctx, logits_d, weights_d, ids_d, bias_d, n_rows, n_experts, n_expert_used,
+                                 clamp_val, scale_val, config);
+        }
+    } else if (bias) {
         launch_topk_moe_cuda<true>(ctx, logits_d, weights_d, ids_d, bias_d, n_rows, n_experts, n_expert_used, clamp_val,
                              scale_val, config);
     } else {

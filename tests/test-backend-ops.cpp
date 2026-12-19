@@ -1833,7 +1833,16 @@ struct test_case {
                 std::vector<uint8_t> raw(ggml_nbytes(t1));
                 ggml_backend_tensor_get(t1, raw.data(), 0, raw.size());
                 uint64_t h = 1469598103934665603ULL;
-                for (const uint8_t b : raw) { h = (h ^ b) * 1099511628211ULL; }
+                // A top-k view skips the unselected ids in each argsort row. Fused kernels never write those gaps.
+                if (t1->op == GGML_OP_VIEW && t1->type == GGML_TYPE_I32 && ggml_is_matrix(t1) && t1->nb[0] == sizeof(int32_t)) {
+                    for (int64_t row = 0; row < t1->ne[1]; ++row) {
+                        for (size_t j = 0; j < t1->ne[0]*sizeof(int32_t); ++j) {
+                            h = (h ^ raw[row*t1->nb[1] + j]) * 1099511628211ULL;
+                        }
+                    }
+                } else {
+                    for (const uint8_t b : raw) { h = (h ^ b) * 1099511628211ULL; }
+                }
                 printf("TBOHASH\t%s\t%s\t%016" PRIx64 "\n", ggml_op_desc(t1), ud->tc->vars().c_str(), h);
             }
             double err = ud->tc->err(f1.data(), f2.data(), f1.size());
@@ -25376,6 +25385,159 @@ struct test_inkrouter_mm : public test_case {
         std::sort(a2.begin(), a2.end());
         std::sort(b2.begin(), b2.end());
         return nmse(a2.data(), b2.data(), n);
+    }
+};
+
+// Strict runs target sm_80+ builds with the narrow MMVF route enabled for all eight widths.
+static bool moe_small_require(const char * flag) {
+    const char * value = getenv(flag);
+    const char * strict = getenv("GGML_TEST_MOE_SMALL_STRICT");
+    return strict && atoi(strict) != 0 && value && atoi(value) != 0;
+}
+
+// Paired rows tie both the dot product and selection bias. The ordered id hash must include the lower id first.
+struct test_router_f32 : public test_case {
+    const int64_t n_expert, ncols, T; const int n_used; const int norm_mode; const bool bias_probs; const float scale_w;
+    const int ties;
+    ggml_tensor * w {}; ggml_tensor * x {}; ggml_tensor * exp_probs_b {};
+    ggml_tensor * weights {}; ggml_tensor * selected_experts {};
+    test_router_f32(int64_t n_expert, int64_t ncols, int64_t T, int n_used, int norm_mode, bool bias_probs, float scale_w,
+            int ties) : n_expert(n_expert), ncols(ncols), T(T), n_used(n_used), norm_mode(norm_mode), bias_probs(bias_probs),
+            scale_w(scale_w), ties(ties) {}
+    std::string op_desc(ggml_tensor *) override { return "ROUTER_F32"; }
+    std::string vars() override { return VARS_TO_STR8(n_expert, ncols, T, n_used, norm_mode, bias_probs, scale_w, ties); }
+    bool run_whole_graph() override { return true; }
+    bool perf_whole_graph() override { return true; }
+    int graph_replays() override { return getenv("GGML_TEST_BACKEND_REPLAY") ? 4 : 1; }
+    int round = 0;
+    const char * required_fusion() override {
+        if (moe_small_require("GGML_TEST_REQUIRE_GRAPH_REPLAY")) {
+            return "cuda_graph_replays";
+        }
+        if (moe_small_require("GGML_CUDA_ROUTERT_V2") && ncols != 2176) {
+            return "router_f32";
+        }
+        return moe_small_require("GGML_CUDA_TOPK_REDUX") ? "topk_redux" : nullptr;
+    }
+    const char * forbidden_fusion() override {
+        return ncols == 2176 ? "router_f32" : nullptr;
+    }
+    bool dump_hash() override { return true; }
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        w = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, ncols, n_expert);
+        x = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, ncols, T);
+        ggml_tensor * logits = ggml_mul_mat(ctx, w, x);
+        ggml_tensor * probs = ggml_sigmoid(ctx, logits);
+        ggml_tensor * selection_probs = probs;
+        if (bias_probs) {
+            exp_probs_b = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, n_expert);
+            selection_probs = ggml_add(ctx, probs, exp_probs_b);
+        }
+        selected_experts = ggml_argsort_top_k(ctx, selection_probs, n_used);
+        weights = ggml_get_rows(ctx, ggml_reshape_3d(ctx, probs, 1, n_expert, T), selected_experts);
+        if (norm_mode > 0) {
+            weights = ggml_reshape_2d(ctx, weights, n_used, T);
+            ggml_tensor * weights_sum = ggml_sum_rows(ctx, weights);
+            weights_sum = norm_mode == 2 ? ggml_scale_bias(ctx, weights_sum, 1.0f, 1e-20f)
+                                         : ggml_clamp(ctx, weights_sum, 6.103515625e-5, INFINITY);
+            weights = ggml_div(ctx, weights, weights_sum);
+            weights = ggml_reshape_3d(ctx, weights, 1, n_used, T);
+        }
+        if (scale_w) {
+            weights = ggml_scale(ctx, weights, scale_w);
+        }
+        return weights;
+    }
+    void initialize_tensors(ggml_context * ctx) override {
+        GGML_UNUSED(ctx);
+        std::mt19937 rng(1219 + (int) T + 31*round++);
+        std::normal_distribution<float> nd(0.0f, 1.0f);
+        std::vector<float> wd(ncols*n_expert);
+        for (int64_t e = 0; e < n_expert; ++e) {
+            for (int64_t c = 0; c < ncols; ++c) {
+                wd[e*ncols + c] = (ties && (e & 1)) ? wd[(e - 1)*ncols + c] : nd(rng) * 0.02f;
+            }
+        }
+        ggml_backend_tensor_set(w, wd.data(), 0, ggml_nbytes(w));
+        std::vector<float> xd(ncols*T);
+        for (auto & v : xd) {
+            v = nd(rng);
+        }
+        ggml_backend_tensor_set(x, xd.data(), 0, ggml_nbytes(x));
+        if (exp_probs_b) {
+            std::vector<float> b(n_expert);
+            for (int64_t e = 0; e < n_expert; ++e) {
+                b[e] = (ties && (e & 1)) ? b[e - 1] : nd(rng) * 0.01f;
+            }
+            ggml_backend_tensor_set(exp_probs_b, b.data(), 0, ggml_nbytes(exp_probs_b));
+        }
+    }
+    std::vector<ggml_tensor *> fusion_test_nodes() override { return { selected_experts, weights }; }
+    double err(const float * a, const float * b, size_t n) override {
+        if (!ties) {
+            return nmse(a, b, n);
+        }
+        // The reference sort can reverse equal pairs.
+        std::vector<float> a2(a, a + n);
+        std::vector<float> b2(b, b + n);
+        std::sort(a2.begin(), a2.end());
+        std::sort(b2.begin(), b2.end());
+        return nmse(a2.data(), b2.data(), n);
+    }
+};
+
+struct test_moe_reduce_par : public test_case {
+    const int64_t n_embd, n_used, T; const bool two_banks;
+    ggml_tensor * a {}; ggml_tensor * b {}; ggml_tensor * w {};
+    test_moe_reduce_par(int64_t n_embd, int64_t n_used, int64_t T, bool two_banks) :
+        n_embd(n_embd), n_used(n_used), T(T), two_banks(two_banks) {}
+    std::string op_desc(ggml_tensor *) override { return "MOE_REDUCE_PAR"; }
+    std::string vars() override { return VARS_TO_STR4(n_embd, n_used, T, two_banks); }
+    bool run_whole_graph() override { return true; }
+    bool perf_whole_graph() override { return true; }
+    int graph_replays() override { return getenv("GGML_TEST_BACKEND_REPLAY") ? 4 : 1; }
+    int round = 0;
+    const char * required_fusion() override {
+        if (moe_small_require("GGML_TEST_REQUIRE_GRAPH_REPLAY")) {
+            return "cuda_graph_replays";
+        }
+        return moe_small_require("GGML_CUDA_MOE_REDUCE_PAR") ? "moe_reduce_par" : nullptr;
+    }
+    bool dump_hash() override { return true; }
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        a = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, n_embd, n_used, T);
+        ggml_tensor * experts = a;
+        if (two_banks) {
+            b = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, n_embd, n_used, T);
+            experts = ggml_add(ctx, a, b);
+        }
+        w = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, 1, n_used, T);
+        ggml_tensor * weighted = ggml_mul(ctx, experts, w);
+        ggml_tensor * summed = ggml_sum_rows(ctx, ggml_cont(ctx, ggml_permute(ctx, weighted, 1, 0, 2, 3)));
+        return ggml_reshape_2d(ctx, summed, n_embd, T);
+    }
+    void initialize_tensors(ggml_context * ctx) override {
+        GGML_UNUSED(ctx);
+        std::mt19937 rng(77 + (int) T + 31*round++);
+        std::normal_distribution<float> nd(0.0f, 1.0f);
+        std::vector<float> ad(n_embd*n_used*T);
+        for (auto & v : ad) {
+            v = nd(rng);
+        }
+        ggml_backend_tensor_set(a, ad.data(), 0, ggml_nbytes(a));
+        if (b) {
+            // Include overlapping and zero contributions to exercise both add and multiply rounding.
+            std::vector<float> bd(ad.size());
+            for (size_t i = 0; i < bd.size(); ++i) {
+                bd[i] = ((i / n_embd) % 3 == 0) ? nd(rng) : 0.0f;
+            }
+            ggml_backend_tensor_set(b, bd.data(), 0, ggml_nbytes(b));
+        }
+        std::vector<float> wd(n_used*T);
+        for (size_t i = 0; i < wd.size(); ++i) {
+            wd[i] = (i % 7 == 3) ? 0.0f : std::fabs(nd(rng)) * 0.3f;
+        }
+        ggml_backend_tensor_set(w, wd.data(), 0, ggml_nbytes(w));
     }
 };
 
@@ -55174,6 +55336,21 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
             }
         }
     }
+    // K=2176 ties at 224 and 256 threads. K=2304 needs 256 with a partial last iteration.
+    test_cases.emplace_back(new test_router_f32(256, 2176, 1, 8, 1, true, 2.5f, 0));
+    test_cases.emplace_back(new test_router_f32(256, 2304, 3, 8, 1, true, 2.5f, 0));
+    for (int64_t T = 1; T <= 8; ++T) {
+        for (int nm : {1, 2}) {
+            test_cases.emplace_back(new test_router_f32(512, 3072, T, 10, nm, true, 3.16f, 0));
+        }
+        test_cases.emplace_back(new test_router_f32(512, 3072, T, 10, 2, false, 0.0f, 0));
+        test_cases.emplace_back(new test_router_f32(512, 3072, T, 10, 2, true, 3.16f, 1));
+        test_cases.emplace_back(new test_router_f32(256, 2560, T, 8, 1, true, 2.5f, 0));
+        for (bool two_banks : {false, true}) {
+            test_cases.emplace_back(new test_moe_reduce_par(768, 10, T, two_banks));
+        }
+    }
+    test_cases.emplace_back(new test_moe_reduce_par(2048, 8, 2, true));
     // [A6] routert-fast (GGML_CUDA_ROUTERT_FAST=1..4): complete T=1..8 at Inkling router shape (128 experts, top-8, K=2304,
     // sigmoid + norm_eps + optional bias/scale), partial K tiles / non-16 top-k, and declined guard cases.
     for (int64_t T : {4, 6, 7}) {
@@ -57435,6 +57612,12 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_perf() {
         test_cases.emplace_back(new sm(1, 4, 64, 2000, 256, 2048, GGML_TYPE_F16, false, sm::SC_RANDOM));
         test_cases.emplace_back(new sm(512, 1, 64, 500, 256, 2048, GGML_TYPE_F16, false, sm::SC_RANDOM));
         return test_cases;
+    }
+    for (int64_t T = 1; T <= 8; ++T) {
+        test_cases.emplace_back(new test_router_f32(512, 3072, T, 10, 1, true, 3.16f, 0));
+        for (bool two_banks : {false, true}) {
+            test_cases.emplace_back(new test_moe_reduce_par(768, 10, T, two_banks));
+        }
     }
     // [M5-RES] fused three-stream residual, Nano width: decode, draft verification, prefill ubatch (perf: which=1 is the fused op alone, which=2 the unfused chain alone; GGML_CUDA_M5_RES_FMA unset)
     for (int64_t nt : { 1, 4, 8, 512 }) {   // the fused op alone, then the equivalent unfused chain alone: compare the two rows
