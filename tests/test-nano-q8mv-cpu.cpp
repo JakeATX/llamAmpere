@@ -4,7 +4,6 @@
 #include "ggml.h"
 #include "ggml-alloc.h"
 #include "ggml-backend.h"
-#include "ggml-cpu.h"
 #include "ggml-cpp.h"
 #include "ggml-nano-q8mv.h"
 #include "server-prompt-cache-disk.h"
@@ -48,7 +47,7 @@ static bool tensor_ranges_overlap(const ggml_tensor * a, const ggml_tensor * b) 
 // BLOCKER 1 reproduction: direct ggml_gallocr allocation of two RMS_NORM+MUL pairs followed by
 // y0 = W0 * n0, y1 = W1 * n1, concat(y0, y1) legally reuses n0's buffer for y1.
 static void test_normq_gallocr_alias_repro() {
-    ggml_backend_t cpu = ggml_backend_cpu_init();
+    ggml_backend_t cpu = ggml_backend_init_by_type(GGML_BACKEND_DEVICE_TYPE_CPU, nullptr);
     NANO_CHECK(cpu != nullptr);
     if (!cpu) {
         return;
@@ -482,6 +481,7 @@ static void test_activation_quant_non_bit_identity() {
 }
 
 int main() {
+    ggml_backend_load_all();
     test_normq_gallocr_alias_repro();
     test_q8p_envelope_invariants();
     test_env_and_prompt_cache_isolation();
