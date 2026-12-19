@@ -2,8 +2,16 @@
 # Compare two CUDA encoders with the same host driver, Hessians and FP flags as amp-quant-core.
 # Run from the repository root. Pass GGUF, calibration, tensor name and optionally two expert indices.
 set -euo pipefail
-if [[ ${1:-} != --build-only && $# -lt 3 ]]; then
+if [[ ${1:-} == --build-only && $# != 1 || ${1:-} != --build-only && ( $# -lt 3 || $# -gt 5 ) ]]; then
     echo "usage: $0 GGUF CAL TENSOR [0,1] [auto_blk8|mm|sub16] | --build-only" >&2
+    exit 2
+fi
+
+slices=${4-0,1}
+# Limit significant digits before Bash arithmetic and compare decimal values even with leading zeros.
+if [[ ! $slices =~ ^0*([0-9]{1,10}),0*([0-9]{1,10})$ ]] ||
+   (( 10#${BASH_REMATCH[1]} > 2147483647 || 10#${BASH_REMATCH[2]} > 2147483647 || 10#${BASH_REMATCH[1]} == 10#${BASH_REMATCH[2]} )); then
+    echo "expected two distinct nonnegative decimal expert IDs (e.g. 0,1)" >&2
     exit 2
 fi
 
@@ -24,7 +32,7 @@ build_encoder "$tmp/reference.cu" old
 build_encoder "$src/ai4_v3_encode.cu" new
 if [[ $1 == --build-only ]]; then exit 0; fi
 
-args=(--gguf "$1" --cal "$2" --tensor "$3" --slices "${4:-0,1}" --fmt aif25_v3 --mode "${5:-auto_blk8}" --warmup 0 --verify 0)
+args=(--gguf "$1" --cal "$2" --tensor "$3" --slices "$slices" --fmt aif25_v3 --mode "${5:-auto_blk8}" --warmup 0 --verify 0)
 for version in old new; do
     echo "$version"
     "$tmp/$version" "${args[@]}" --out "$tmp/$version.bin"

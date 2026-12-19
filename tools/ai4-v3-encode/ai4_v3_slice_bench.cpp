@@ -16,6 +16,8 @@
 #include "gguf.h"
 
 #include <algorithm>
+#include <array>
+#include <charconv>
 #include <chrono>
 #include <cmath>
 #include <cstdint>
@@ -32,16 +34,17 @@ static double ms_since(clk::time_point t0) {
     return std::chrono::duration<double, std::milli>(clk::now() - t0).count();
 }
 
-static std::vector<int> parse_list(const std::string & s) {
-    std::vector<int> v;
-    size_t p = 0;
-    while (p < s.size()) {
-        size_t q = s.find(',', p);
-        if (q == std::string::npos) q = s.size();
-        if (q > p) v.push_back(std::atoi(s.substr(p, q - p).c_str()));
-        p = q + 1;
-    }
-    return v;
+static bool parse_slices(const std::string & s, std::array<int, 2> & slices) {
+    const char * begin = s.data();
+    const char * end = begin + s.size();
+    const auto comma = std::find(begin, end, ',');
+    if (comma == end) return false;
+    auto parse_id = [](const char * first, const char * last, int & id) {
+        if (first == last || *first < '0' || *first > '9') return false;
+        const auto result = std::from_chars(first, last, id);
+        return result.ec == std::errc() && result.ptr == last;
+    };
+    return parse_id(begin, comma, slices[0]) && parse_id(comma + 1, end, slices[1]) && slices[0] != slices[1];
 }
 
 // Deterministic synthetic Hessian (see header comment). H is [K,K] row-major FP64.
@@ -75,7 +78,7 @@ static void make_hessian(int64_t K, uint64_t seed, std::vector<double> & H, std:
 
 int main(int argc, char ** argv) {
     std::string cal_path;
-    std::string gguf_path, tensor, fmt = "ait3_u", mode_s = "auto", hess_s = "full", out_path, slices_s = "0";
+    std::string gguf_path, tensor, fmt = "ait3_u", mode_s = "auto", hess_s = "full", out_path, slices_s = "0,1";
     double damp = 0.05;
     uint64_t seed = 1234;
     int verify = 1, warmup = 1, reps = 1;
@@ -102,6 +105,11 @@ int main(int argc, char ** argv) {
                         "[--seed N] [--damp D] [--verify 0|1] [--warmup 0|1] [--reps N] [--out FILE]\n", argv[0]);
         return 2;
     }
+    std::array<int, 2> slices;
+    if (!parse_slices(slices_s, slices)) {
+        fprintf(stderr, "--slices requires two distinct nonnegative decimal expert IDs (e.g. 0,1)\n");
+        return 2;
+    }
     const ggml_type type = ai4_v3_parse_type(fmt.c_str());
     if (!ai4_v3_is_v3_type(type)) { fprintf(stderr, "bad fmt %s\n", fmt.c_str()); return 2; }
     ai4_v3_encode_opts o;
@@ -124,6 +132,12 @@ int main(int argc, char ** argv) {
     ggml_tensor * t = ggml_get_tensor(ctx, tensor.c_str());
     if (tid < 0 || !t) { fprintf(stderr, "tensor %s not found\n", tensor.c_str()); return 2; }
     const int64_t K = t->ne[0], M = t->ne[1], E = std::max<int64_t>(1, t->ne[2]);
+    for (int e : slices) {
+        if (e >= E) {
+            fprintf(stderr, "expert ID %d out of range for %lld experts\n", e, (long long) E);
+            return 2;
+        }
+    }
     const size_t row_bytes = ggml_row_size(t->type, K);
     const size_t slice_bytes = row_bytes * (size_t) M;
     const uint64_t base = (uint64_t) gguf_get_data_offset(gf) + (uint64_t) gguf_get_tensor_offset(gf, tid);
@@ -152,9 +166,7 @@ int main(int argc, char ** argv) {
         if (hess_s == "diag") { H.clear(); H.shrink_to_fit(); }
     }
 
-    const std::vector<int> slices = parse_list(slices_s);
-    if (slices.empty() || reps < 1 || enc_bytes == 0) return 2;
-    for (int e : slices) if (e < 0 || e >= E) return 2;
+    if (reps < 1 || enc_bytes == 0) return 2;
     std::ifstream fin(gguf_path, std::ios::binary);
     if (!fin) return 2;
     std::vector<uint8_t> raw(slice_bytes);
