@@ -122,7 +122,7 @@ public:
     // fork (NANO-EXACT-PF, LLAMA_NANO_EXACT_PF=1): exact router-first overlapped miss copy (N=1, unified demand+prefetch)
     bool          og_exact_active(int32_t il) const;
     bool          og_exact_supports_layer(int32_t il, const ggml_tensor * up, const ggml_tensor * down, int64_t n_expert_used) const;
-    ggml_tensor * og_exact_begin(ggml_context * ctx, ggml_tensor * ids, int32_t il, int64_t n_tokens, int64_t n_expert_used, ggml_tensor * down_bank = nullptr) const;
+    ggml_tensor * og_exact_begin(ggml_context * ctx, ggml_tensor * ids, int32_t il, int64_t n_tokens, int64_t n_expert_used, bool proj_pipe = false) const;
     ggml_tensor * og_exact_wait(ggml_context * ctx, ggml_tensor * begin_slots, int32_t il, int64_t n_tokens, int64_t n_expert_used, ggml_tensor * ids_keep = nullptr) const;
     ggml_tensor * og_exact_wait_up(ggml_context * ctx, ggml_tensor * begin_slots, int32_t il, int64_t n_tokens, int64_t n_expert_used, ggml_tensor * ids_keep = nullptr) const;
     ggml_tensor * og_exact_wait_down(ggml_context * ctx, ggml_tensor * up_slots, int32_t il, int64_t n_tokens, int64_t n_expert_used) const;

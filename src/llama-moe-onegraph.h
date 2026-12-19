@@ -67,6 +67,9 @@ struct llama_moe_og {
 
     // Configure verify-aware MTP multi-row admission callback and staging slot budget (Section 9).
     void set_verify_serve(int32_t n_vstage, verify_serve_fn fn);
+    // Register per-layer projection bank geometry for complete copy coverage validation (Blocker #3).
+    // When host_base is non-zero, it is passed as a host virtual address and resolved via map_alias().
+    void set_layer_geoms(std::vector<llama_moe_og_layer_geom> geoms, bool lock_mu = true);
     void record_verify_commit(uint64_t rounds, uint64_t accepted_rows, uint64_t rejected_rows);
     bool has_error() const { return ring != nullptr && ggml_moe_og_load_acq(&ring->error) != 0; }
 
@@ -75,11 +78,13 @@ struct llama_moe_og {
     // non-blocking async layer-ahead prefetch submit node for predicted experts of `tgt_layer` (map row `tgt_row`)
     ggml_tensor * prefetch(ggml_context * ctx, ggml_tensor * pred_ids, int32_t tgt_row, int32_t tgt_layer, int32_t n_slots) const;
     // exact router-first overlapped miss copy (LLAMA_NANO_EXACT_PF=1): two-phase BEGIN (before mixer) and WAIT/WAIT_UP/WAIT_DOWN
-    ggml_tensor * exact_begin(ggml_context * ctx, ggml_tensor * ids, int32_t row, int32_t layer, int32_t n_slots, int32_t n_used, ggml_tensor * down_bank = nullptr) const;
+    ggml_tensor * exact_begin(ggml_context * ctx, ggml_tensor * ids, int32_t row, int32_t layer, int32_t n_slots, int32_t n_used,
+            ggml_tensor * down_bank = nullptr, ggml_tensor * up_bank = nullptr, ggml_tensor * gate_bank = nullptr, bool proj_pipe = false) const;
     ggml_tensor * exact_wait(ggml_context * ctx, ggml_tensor * begin_slots, int32_t row, int32_t layer, int32_t n_slots, int32_t n_used, ggml_tensor * ids_keep = nullptr) const;
     ggml_tensor * exact_wait_up(ggml_context * ctx, ggml_tensor * begin_slots, int32_t row, int32_t layer, int32_t n_slots, int32_t n_used, ggml_tensor * ids_keep = nullptr) const;
     ggml_tensor * exact_wait_down(ggml_context * ctx, ggml_tensor * up_slots, int32_t row, int32_t layer, int32_t n_slots, int32_t n_used) const;
-    ggml_tensor * exact_verify(ggml_context * ctx, ggml_tensor * ids, int32_t row, int32_t layer, int32_t n_slots, int32_t n_used, int32_t n_guaranteed = 1) const;
+    ggml_tensor * exact_verify(ggml_context * ctx, ggml_tensor * ids, int32_t row, int32_t layer, int32_t n_slots, int32_t n_used, int32_t n_guaranteed = 1,
+            ggml_tensor * down_bank = nullptr, ggml_tensor * up_bank = nullptr, ggml_tensor * gate_bank = nullptr) const;
 
     // pause/resume the async prefetch copy-stream worker around bank suspend/resize/resume
     void pf_pause();
@@ -139,6 +144,7 @@ private:
     verify_serve_fn verify_serve;
     snapshot_fn     snapshot;
     llama_moe_og_verify_stats verify_stats;
+    std::vector<llama_moe_og_layer_geom> layer_geoms; // protected by mu; updated on init/resize/resume
     struct fail_diag {
         uint64_t seq = 0;
         int32_t  layer = -1;

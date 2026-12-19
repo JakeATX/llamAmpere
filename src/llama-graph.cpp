@@ -5186,7 +5186,7 @@ llm_graph_moe_cache_slots llm_graph_context::build_moe_cache_slots(
     if (exact_begin != nullptr) {
         GGML_ASSERT(cpu_map == nullptr && n_tokens == 1 && selected_experts->ne[0] <= GGML_MOE_OG_MAX_IDS &&
                 "[NANO-EXACT-PF] S3: mismatched graph state after EXACT_BEGIN was emitted");
-        const bool proj_pipe = exact_begin->src[3] != nullptr;
+        const bool proj_pipe = (exact_begin->op_params[8] & GGML_MOE_OG_EXACT_FLAG_PROJ_PIPE) != 0;
         if (proj_pipe) {
             ggml_tensor * ogw_up = moe_cache->og_exact_wait_up(ctx0, exact_begin, cache_il, selected_experts->ne[1], selected_experts->ne[0], exact_ids_1d);
             GGML_ASSERT(ogw_up != nullptr && "[NANO-EXACT-PF] S3: WAIT_UP construction failed after EXACT_BEGIN was emitted");

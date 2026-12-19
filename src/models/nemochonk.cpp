@@ -694,8 +694,8 @@ llama_model_nemochonk::graph::graph(const llm_graph_params & params) :
                 ggml_build_forward_expand(gf, weights_e);
 
                 ggml_tensor * og_ids_1d = ggml_reshape_1d(ctx0, sel_e, n_used);
-                ggml_tensor * down_bank = llama_moe_og_exact_proj_enabled() ? moe_cache->get_experts(l.ffn_down_exps) : nullptr;
-                if (ggml_tensor * begin_node = moe_cache->og_exact_begin(ctx0, og_ids_1d, cache_il, 1, n_used, down_bank)) {
+                const bool proj_pipe = llama_moe_og_exact_proj_enabled();
+                if (ggml_tensor * begin_node = moe_cache->og_exact_begin(ctx0, og_ids_1d, cache_il, 1, n_used, proj_pipe)) {
                     ggml_backend_sched_set_tensor_backend(sched, begin_node, moe_cache->backend(cache_il));
                     cb(begin_node, "ffn_moe_og_exact_begin", il);
                     ggml_build_forward_expand(gf, begin_node);

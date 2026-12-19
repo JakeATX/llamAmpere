@@ -319,11 +319,13 @@ ggml_tensor * llama_moe_og::slots(ggml_context * ctx, ggml_tensor * ids, int32_t
     return ggml_moe_og_slots(ctx, ids, map, ctrl, ring_dev, row, layer, n_slots, n_used, timeout_ms);
 }
 
-ggml_tensor * llama_moe_og::exact_begin(ggml_context * ctx, ggml_tensor * ids, int32_t row, int32_t layer, int32_t n_slots, int32_t n_used, ggml_tensor * down_bank) const {
+ggml_tensor * llama_moe_og::exact_begin(ggml_context * ctx, ggml_tensor * ids, int32_t row, int32_t layer, int32_t n_slots, int32_t n_used,
+        ggml_tensor * down_bank, ggml_tensor * up_bank, ggml_tensor * gate_bank, bool proj_pipe) const {
     if (!exact_pf_active()) {
         return nullptr;
     }
-    return llama_moe_og_exact_build_begin(ctx, ids, map, ctrl, ring_dev, row, layer, n_slots, n_used, timeout_ms, down_bank);
+    return llama_moe_og_exact_build_begin(ctx, ids, map, ctrl, ring_dev, row, layer, n_slots, n_used, timeout_ms,
+            down_bank, up_bank, gate_bank, proj_pipe);
 }
 
 ggml_tensor * llama_moe_og::exact_wait(ggml_context * ctx, ggml_tensor * begin_slots, int32_t row, int32_t layer, int32_t n_slots, int32_t n_used, ggml_tensor * ids_keep) const {
@@ -356,6 +358,25 @@ void llama_moe_og::set_verify_serve(int32_t n_vstage, verify_serve_fn fn) {
     }
 }
 
+void llama_moe_og::set_layer_geoms(std::vector<llama_moe_og_layer_geom> geoms, bool lock_mu) {
+    for (auto & lg : geoms) {
+        for (int32_t p = 0; p < lg.n_proj && p < LLAMA_MOE_OG_EXACT_MAX_BANKS; ++p) {
+            auto & pr = lg.proj[p];
+            if (pr.host_base != 0ULL && pr.host_stride > 0ULL) {
+                const uint64_t span = pr.host_bytes > 0ULL ? pr.host_bytes : (uint64_t) std::max<int32_t>(1, n_expert) * pr.host_stride;
+                void * dev_h = map_alias(pr.host_base, span);
+                pr.host_base = dev_h != nullptr ? (uint64_t) (uintptr_t) dev_h : 0ULL;
+            }
+        }
+    }
+    if (lock_mu) {
+        std::lock_guard<std::mutex> lock(mu);
+        layer_geoms = std::move(geoms);
+    } else {
+        layer_geoms = std::move(geoms);
+    }
+}
+
 void llama_moe_og::record_verify_commit(uint64_t rounds, uint64_t accepted_rows, uint64_t rejected_rows) {
     // Caller already holds mu via og_hold(false).
     verify_stats.committed_rounds += rounds;
@@ -363,11 +384,13 @@ void llama_moe_og::record_verify_commit(uint64_t rounds, uint64_t accepted_rows,
     verify_stats.rejected_rows    += rejected_rows;
 }
 
-ggml_tensor * llama_moe_og::exact_verify(ggml_context * ctx, ggml_tensor * ids, int32_t row, int32_t layer, int32_t n_slots, int32_t n_used, int32_t n_guaranteed) const {
+ggml_tensor * llama_moe_og::exact_verify(ggml_context * ctx, ggml_tensor * ids, int32_t row, int32_t layer, int32_t n_slots, int32_t n_used, int32_t n_guaranteed,
+        ggml_tensor * down_bank, ggml_tensor * up_bank, ggml_tensor * gate_bank) const {
     if (!exact_verify_active()) {
         return nullptr;
     }
-    return llama_moe_og_exact_build_verify(ctx, ids, map, ctrl, ring_dev, row, layer, n_slots, n_used, timeout_ms, n_guaranteed);
+    return llama_moe_og_exact_build_verify(ctx, ids, map, ctrl, ring_dev, row, layer, n_slots, n_used, timeout_ms, n_guaranteed,
+            down_bank, up_bank, gate_bank);
 }
 
 ggml_tensor * llama_moe_og::prefetch(ggml_context * ctx, ggml_tensor * pred_ids, int32_t tgt_row, int32_t tgt_layer, int32_t n_slots) const {
@@ -745,6 +768,37 @@ void llama_moe_og::run() {
                             if (t_slot < 0 || t_slot >= rec.n_slots) {
                                 bad = true; reason |= 64; bad_k = e; bad_v = t_slot; break;
                             }
+                        }
+                    }
+                    // Blocker #3: validate complete, non-overlapping source and destination spans for EVERY
+                    // planned missing (expert, slot) across EVERY projection of this layer (including coalesced runs
+                    // and verify staging) before publishing rec->done = seq.
+                    if (!bad && rec.layer >= 0 && rec.layer < (int32_t) layer_geoms.size() &&
+                            layer_geoms[rec.layer].n_proj > 0) {
+                        llama_moe_og_expected_fill expected[GGML_MOE_OG_MAX_IDS];
+                        int32_t n_exp_fills = 0;
+                        for (int32_t i = 0; i < n_id_save; ++i) {
+                            const int32_t e = rec.ids[i];
+                            if (e < 0 || e >= n_expert || pre_slots[i] < 0 || pre_slots[i] < rec.n_slots) {
+                                continue; // masked or already resident before this lookup
+                            }
+                            bool dup_e = false;
+                            for (int32_t j = 0; j < n_exp_fills; ++j) {
+                                if (expected[j].expert == e) {
+                                    dup_e = true;
+                                    break;
+                                }
+                            }
+                            if (!dup_e) {
+                                const int32_t dst_s = is_verify ? out_slots_buf[i] : table[(size_t) rec.row * n_expert + e];
+                                expected[n_exp_fills++] = { e, dst_s };
+                            }
+                        }
+                        if (!llama_moe_og_validate_copy_coverage(
+                                layer_geoms[rec.layer], expected, n_exp_fills,
+                                copies.data(), (int32_t) copies.size())) {
+                            bad = true;
+                            reason |= 128;
                         }
                     }
                 }

@@ -1470,6 +1470,7 @@ struct llama_moe_cache::impl {
             } else if (!og_devs[id]) {
                 og_ram_stage_clear();
             }
+            og_refresh_layer_geoms(/*lock_mu=*/true);
             return;
         }
 
@@ -1526,8 +1527,54 @@ struct llama_moe_cache::impl {
             og_ram_stage_clear();
             return;
         }
+        og_refresh_layer_geoms(/*lock_mu=*/true);
         LLAMA_LOG_WARN("%s: [ONEGRAPH] multi-GPU on: per-device GPU-anchored lookups active on %zu devices (LLAMA_MOE_ONEGRAPH_MULTI=0 disables)\n",
                 __func__, active_ids.size());
+    }
+
+    void og_refresh_layer_geoms(bool lock_mu) {
+        for (size_t id = 0; id < og_devs.size(); ++id) {
+            llama_moe_og * dev_og = og_devs[id].get();
+            if (!dev_og || dev_og->active_mode() != 1) {
+                continue;
+            }
+            std::vector<llama_moe_og_layer_geom> geoms(layers.size());
+            for (size_t il = 0; il < layers.size(); ++il) {
+                const layer & l = layers[il];
+                if (l.ig < 0 || is_suspended) {
+                    continue;
+                }
+                const group & g = groups[l.ig];
+                if (g.id != (int32_t) id || g.n_slots <= 0 || g.banks.size() != l.experts.size() ||
+                        l.experts.empty() || l.experts.size() > (size_t) LLAMA_MOE_OG_EXACT_MAX_BANKS) {
+                    continue;
+                }
+                llama_moe_og_layer_geom lg;
+                bool ok = true;
+                for (size_t ip = 0; ip < l.experts.size(); ++ip) {
+                    const ggml_tensor * w = l.experts[ip];
+                    const ggml_tensor * b = g.banks[ip];
+                    if (!w || !b || !b->data || b->nb[2] == 0 || b->ne[2] < g.n_slots) {
+                        ok = false;
+                        break;
+                    }
+                    llama_moe_og_proj_geom & pr = lg.proj[lg.n_proj++];
+                    pr.bank_base   = (uint64_t) (uintptr_t) b->data;
+                    pr.bank_stride = (uint64_t) b->nb[2];
+                    pr.max_slots   = (int32_t) b->ne[2];
+                    pr.is_down     = (strstr(w->name, "down_exps") != nullptr) || (ip + 1 == l.experts.size());
+                    if (ram_tier == nullptr && w->data != nullptr && w->nb[2] > 0) {
+                        pr.host_base   = (uint64_t) (uintptr_t) w->data;
+                        pr.host_stride = (uint64_t) w->nb[2];
+                        pr.host_bytes  = (uint64_t) w->ne[2] * (uint64_t) w->nb[2];
+                    }
+                }
+                if (ok && lg.n_proj > 0) {
+                    geoms[il] = lg;
+                }
+            }
+            dev_og->set_layer_geoms(std::move(geoms), lock_mu);
+        }
     }
 
     void og_pf_refresh(bool enable) {
@@ -1862,8 +1909,48 @@ struct llama_moe_cache::impl {
         return g.n_slots > 0 && dev_og != nullptr && dev_og->exact_pf_active();
     }
 
+    bool og_exact_layer_banks(int32_t il, ggml_tensor * & down_bank, ggml_tensor * & up_bank, ggml_tensor * & gate_bank) const {
+        down_bank = nullptr;
+        up_bank   = nullptr;
+        gate_bank = nullptr;
+        if (il < 0 || il >= (int32_t) layers.size() || layers[il].ig < 0) {
+            return false;
+        }
+        const layer & l = layers[il];
+        const group & g = groups[l.ig];
+        if (g.banks.size() != l.experts.size() || g.banks.empty() || g.banks.size() > (size_t) LLAMA_MOE_OG_EXACT_MAX_BANKS) {
+            return false;
+        }
+        for (size_t ip = 0; ip < l.experts.size(); ++ip) {
+            ggml_tensor * w = l.experts[ip];
+            ggml_tensor * b = g.banks[ip];
+            if (!w || !b) {
+                return false;
+            }
+            const bool is_dn = (strstr(w->name, "down_exps") != nullptr) || (ip + 1 == l.experts.size() && down_bank == nullptr);
+            if (is_dn && down_bank == nullptr) {
+                down_bank = b;
+            } else if (up_bank == nullptr) {
+                up_bank = b;
+            } else if (gate_bank == nullptr) {
+                gate_bank = b;
+            } else {
+                return false;
+            }
+        }
+        return down_bank != nullptr;
+    }
+
     bool og_exact_supports_layer(int32_t il, const ggml_tensor * up, const ggml_tensor * down, int64_t n_used) const {
-        if (!og_exact_active(il) || up == nullptr || down == nullptr || n_used < 1 || n_used > GGML_MOE_OG_MAX_IDS) {
+        if (!og_exact_active(il) || up == nullptr || down == nullptr || n_used < 1 || n_used > GGML_MOE_OG_MAX_IDS ||
+                n_expert_used > GGML_MOE_OG_MAX_IDS) {
+            return false;
+        }
+        ggml_tensor * down_b = nullptr, * up_b = nullptr, * gate_b = nullptr;
+        if (!og_exact_layer_banks(il, down_b, up_b, gate_b)) {
+            return false;
+        }
+        if (llama_moe_og_exact_proj_enabled() && up_b == nullptr && gate_b == nullptr) {
             return false;
         }
         if (get_cpu_map(il, 1) != nullptr || get_slot_map(il, 1, n_used, false) == nullptr) {
@@ -1890,14 +1977,18 @@ struct llama_moe_cache::impl {
                ggml_backend_supports_op(be, ggml_mul_mat_id(probe_ctx.get(), down_c, b_down, probe_ids));
     }
 
-    ggml_tensor * og_exact_begin(ggml_context * ctx, ggml_tensor * ids, int32_t il, int64_t n_tokens, int64_t n_used, ggml_tensor * down_bank = nullptr) const {
+    ggml_tensor * og_exact_begin(ggml_context * ctx, ggml_tensor * ids, int32_t il, int64_t n_tokens, int64_t n_used, bool proj_pipe = false) const {
         if (!og_exact_active(il) || n_tokens != 1 || n_used < 1 || n_used > GGML_MOE_OG_MAX_IDS ||
                 n_expert_used > GGML_MOE_OG_MAX_IDS || ids == nullptr || ggml_nelements(ids) != n_used) {
             return nullptr;
         }
+        ggml_tensor * down_b = nullptr, * up_b = nullptr, * gate_b = nullptr;
+        if (!og_exact_layer_banks(il, down_b, up_b, gate_b)) {
+            return nullptr;
+        }
         const group & g = groups[layers[il].ig];
         llama_moe_og * dev_og = og_for_dev(g.id);
-        return dev_og->exact_begin(ctx, ids, canon[il], il, g.n_slots, (int32_t) n_used, down_bank);
+        return dev_og->exact_begin(ctx, ids, canon[il], il, g.n_slots, (int32_t) n_used, down_b, up_b, gate_b, proj_pipe);
     }
 
     ggml_tensor * og_exact_wait(ggml_context * ctx, ggml_tensor * begin_slots, int32_t il, int64_t n_tokens, int64_t n_used, ggml_tensor * ids_keep = nullptr) const {
@@ -1951,9 +2042,13 @@ struct llama_moe_cache::impl {
                 ids == nullptr || ggml_nelements(ids) != n_tokens * n_used) {
             return nullptr;
         }
+        ggml_tensor * down_b = nullptr, * up_b = nullptr, * gate_b = nullptr;
+        if (!og_exact_layer_banks(il, down_b, up_b, gate_b)) {
+            return nullptr;
+        }
         const group & g = groups[layers[il].ig];
         llama_moe_og * dev_og = og_for_dev(g.id);
-        return dev_og->exact_verify(ctx, ids, canon[il], il, g.n_slots, (int32_t) n_used, n_guaranteed);
+        return dev_og->exact_verify(ctx, ids, canon[il], il, g.n_slots, (int32_t) n_used, n_guaranteed, down_b, up_b, gate_b);
     }
 
     // B5: apply permanent CRF, LRU recency, and clock updates ONLY for the accepted verify rows [0..k_acc).
@@ -4365,6 +4460,7 @@ struct llama_moe_cache::impl {
             is_suspended = false;
             is_partial   = false;
             og_pf_refresh(true);
+            og_refresh_layer_geoms(/*lock_mu=*/false);
             return true;
         }
         for (size_t ig = 0; ig < groups.size(); ++ig) {
@@ -4434,6 +4530,7 @@ struct llama_moe_cache::impl {
         is_suspended = false;
         is_partial   = false;
         og_pf_refresh(true);
+        og_refresh_layer_geoms(/*lock_mu=*/false);
         return true;
     }
 
@@ -5037,8 +5134,8 @@ bool llama_moe_cache::og_exact_supports_layer(int32_t il, const ggml_tensor * up
     return pimpl->og_exact_supports_layer(il, up, down, n_expert_used);
 }
 
-ggml_tensor * llama_moe_cache::og_exact_begin(ggml_context * ctx, ggml_tensor * ids, int32_t il, int64_t n_tokens, int64_t n_expert_used, ggml_tensor * down_bank) const {
-    return pimpl->og_exact_begin(ctx, ids, il, n_tokens, n_expert_used, down_bank);
+ggml_tensor * llama_moe_cache::og_exact_begin(ggml_context * ctx, ggml_tensor * ids, int32_t il, int64_t n_tokens, int64_t n_expert_used, bool proj_pipe) const {
+    return pimpl->og_exact_begin(ctx, ids, il, n_tokens, n_expert_used, proj_pipe);
 }
 
 ggml_tensor * llama_moe_cache::og_exact_wait(ggml_context * ctx, ggml_tensor * begin_slots, int32_t il, int64_t n_tokens, int64_t n_expert_used, ggml_tensor * ids_keep) const {

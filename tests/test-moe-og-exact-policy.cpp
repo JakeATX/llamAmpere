@@ -151,13 +151,17 @@ int main() {
         ggml_tensor * vids      = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, 30);
         ggml_tensor * map       = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, 512, 4);
         ggml_tensor * ctrl      = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, GGML_MOE_OG_CTRL_BYTES / 4);
-        ggml_tensor * down_bank = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 64, 128);
+        ggml_tensor * down_bank = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, 64, 1, 128);
+        ggml_tensor * up_bank   = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, 64, 1, 128);
         void * fake_ring        = (void *) (uintptr_t) 0x12345678ULL;
 
-        ggml_tensor * beg = llama_moe_og_exact_build_begin(ctx, ids, map, ctrl, fake_ring, 2, 7, 128, 10, 5000, down_bank);
-        CHECK(beg && beg->op == GGML_OP_MOE_OG_SLOTS && beg->src[0] == ids && beg->src[3] == down_bank);
+        ggml_tensor * beg = llama_moe_og_exact_build_begin(ctx, ids, map, ctrl, fake_ring, 2, 7, 128, 10, 5000, down_bank, up_bank, nullptr, /*proj_pipe=*/true);
+        CHECK(beg && beg->op == GGML_OP_MOE_OG_SLOTS && beg->src[0] == ids && beg->src[3] == down_bank && beg->src[4] == up_bank);
         const int32_t * pb = (const int32_t *) beg->op_params;
         CHECK(pb[0] == 2 && pb[1] == 7 && pb[2] == 128 && pb[3] == 10 && pb[4] == 5000 && pb[5] == GGML_MOE_OG_MODE_EXACT_BEGIN);
+        CHECK((pb[8] & GGML_MOE_OG_EXACT_FLAG_PROJ_PIPE) != 0);
+        // proj_pipe without an up/gate bank must be rejected
+        CHECK(llama_moe_og_exact_build_begin(ctx, ids, map, ctrl, fake_ring, 2, 7, 128, 10, 5000, down_bank, nullptr, nullptr, /*proj_pipe=*/true) == nullptr);
 
         ggml_tensor * wup = llama_moe_og_exact_build_wait_up(ctx, beg, map, ctrl, fake_ring, 2, 7, 128, 10, 5000, ids);
         CHECK(wup && wup->src[0] == beg && wup->src[3] == ids && ((const int32_t *) wup->op_params)[5] == GGML_MOE_OG_MODE_EXACT_WAIT_UP);
@@ -165,8 +169,8 @@ int main() {
         ggml_tensor * wdn = llama_moe_og_exact_build_wait_down(ctx, wup, map, ctrl, fake_ring, 2, 7, 128, 10, 5000);
         CHECK(wdn && wdn->src[0] == wup && ((const int32_t *) wdn->op_params)[5] == GGML_MOE_OG_MODE_EXACT_WAIT_DOWN);
 
-        ggml_tensor * ver = llama_moe_og_exact_build_verify(ctx, vids, map, ctrl, fake_ring, 1, 5, 128, 10, 5000, /*n_guaranteed=*/2);
-        CHECK(ver && ver->src[0] == vids);
+        ggml_tensor * ver = llama_moe_og_exact_build_verify(ctx, vids, map, ctrl, fake_ring, 1, 5, 128, 10, 5000, /*n_guaranteed=*/2, down_bank, up_bank);
+        CHECK(ver && ver->src[0] == vids && ver->src[3] == down_bank && ver->src[4] == up_bank);
         const int32_t * pv = (const int32_t *) ver->op_params;
         CHECK(pv[0] == 1 && pv[1] == 5 && pv[5] == GGML_MOE_OG_MODE_EXACT_VERIFY && pv[8] == 2);
 
@@ -322,6 +326,92 @@ int main() {
             }
         }
         printf("ok 4: Blocker #1 P0 cold verify admission, sub-1.0 CRF, resize reconstruction & single-credit parity verified\n");
+    }
+
+    // 5. Blocker #3 (P0) reproducer: incomplete/duplicate/overlapping/wrong-slot projection copy coverage.
+    // Reproduces the exact Nano fault scenario: 1 miss -> slot S, up=1,671,168 B, down=1,671,168 B.
+    // Before the fix, supplying ONLY the up descriptor (0 down bytes) or duplicating the up descriptor
+    // satisfied the non-empty check and aggregate byte check, letting down_exps read stale weights from slot S.
+    {
+        constexpr uint64_t EB      = 1671168ULL; // Nano MXFP4 up/down slice size
+        constexpr int32_t  N_SLOTS = 128;
+        constexpr int32_t  N_STAGE = 30;
+        constexpr uint64_t UP_BANK = 0x100000000ULL;
+        constexpr uint64_t DN_BANK = 0x200000000ULL;
+        constexpr uint64_t UP_HOST = 0x300000000ULL;
+        constexpr uint64_t DN_HOST = 0x400000000ULL;
+
+        llama_moe_og_layer_geom geom;
+        geom.n_proj = 2;
+        geom.proj[0] = { UP_BANK, EB, N_SLOTS + N_STAGE, UP_HOST, EB, 512ULL * EB, false };
+        geom.proj[1] = { DN_BANK, EB, N_SLOTS + N_STAGE, DN_HOST, EB, 512ULL * EB, true  };
+
+        const llama_moe_og_expected_fill one_miss[1] = { { /*expert=*/42, /*slot=*/7 } };
+
+        // 5a. Valid complete up + down copy -> PASS
+        const ggml_moe_og_copy ok_pair[2] = {
+            { UP_HOST + 42ULL * EB, UP_BANK + 7ULL * EB, EB },
+            { DN_HOST + 42ULL * EB, DN_BANK + 7ULL * EB, EB },
+        };
+        CHECK(llama_moe_og_validate_copy_coverage(geom, one_miss, 1, ok_pair, 2, /*require_split_phases=*/true));
+
+        // 5b. Fault #1: up-only descriptor (0 down bytes) -> MUST REJECT!
+        CHECK(!llama_moe_og_validate_copy_coverage(geom, one_miss, 1, ok_pair, 1, true));
+
+        // 5c. Fault #2: duplicated up descriptor (same total bytes 2*EB, 0 down bytes) -> MUST REJECT!
+        const ggml_moe_og_copy dup_up[2] = { ok_pair[0], ok_pair[0] };
+        CHECK(!llama_moe_og_validate_copy_coverage(geom, one_miss, 1, dup_up, 2, true));
+
+        // 5d. Fault #3: truncated down descriptor (half an expert) -> MUST REJECT!
+        const ggml_moe_og_copy trunc_dn[2] = {
+            ok_pair[0],
+            { DN_HOST + 42ULL * EB, DN_BANK + 7ULL * EB, EB / 2ULL },
+        };
+        CHECK(!llama_moe_og_validate_copy_coverage(geom, one_miss, 1, trunc_dn, 2, true));
+
+        // 5e. Fault #4: down descriptor targets wrong slot 8 instead of 7 -> MUST REJECT!
+        const ggml_moe_og_copy wrong_slot[2] = {
+            ok_pair[0],
+            { DN_HOST + 42ULL * EB, DN_BANK + 8ULL * EB, EB },
+        };
+        CHECK(!llama_moe_og_validate_copy_coverage(geom, one_miss, 1, wrong_slot, 2, true));
+
+        // 5f. Fault #5: down descriptor copies wrong expert 43 into slot 7 -> MUST REJECT!
+        const ggml_moe_og_copy wrong_src[2] = {
+            ok_pair[0],
+            { DN_HOST + 43ULL * EB, DN_BANK + 7ULL * EB, EB },
+        };
+        CHECK(!llama_moe_og_validate_copy_coverage(geom, one_miss, 1, wrong_src, 2, true));
+
+        // 5g. Fault #6: overlapping source spans (same source copied into two distinct slots) -> MUST REJECT!
+        const llama_moe_og_expected_fill two_miss[2] = { { 10, 3 }, { 11, 4 } };
+        const ggml_moe_og_copy overlap_src[4] = {
+            { UP_HOST + 10ULL * EB, UP_BANK + 3ULL * EB, EB },
+            { UP_HOST + 10ULL * EB, UP_BANK + 4ULL * EB, EB },
+            { DN_HOST + 10ULL * EB, DN_BANK + 3ULL * EB, EB },
+            { DN_HOST + 11ULL * EB, DN_BANK + 4ULL * EB, EB },
+        };
+        CHECK(!llama_moe_og_validate_copy_coverage(geom, two_miss, 2, overlap_src, 4, true));
+
+        // 5h. Coalesced multi-expert run (experts 10..11 -> slots 3..4 in 1 descriptor per bank) -> MUST PASS!
+        const ggml_moe_og_copy coalesced_ok[2] = {
+            { UP_HOST + 10ULL * EB, UP_BANK + 3ULL * EB, 2ULL * EB },
+            { DN_HOST + 10ULL * EB, DN_BANK + 3ULL * EB, 2ULL * EB },
+        };
+        CHECK(llama_moe_og_validate_copy_coverage(geom, two_miss, 2, coalesced_ok, 2, true));
+
+        // 5i. Verify staging slots [N_SLOTS..N_SLOTS+N_STAGE): complete passes, missing down rejects!
+        const llama_moe_og_expected_fill vstage_fills[2] = { { 50, 5 }, { 99, N_SLOTS + 0 } };
+        const ggml_moe_og_copy vstage_ok[4] = {
+            { UP_HOST + 50ULL * EB, UP_BANK + 5ULL * EB, EB },
+            { UP_HOST + 99ULL * EB, UP_BANK + (uint64_t) N_SLOTS * EB, EB },
+            { DN_HOST + 50ULL * EB, DN_BANK + 5ULL * EB, EB },
+            { DN_HOST + 99ULL * EB, DN_BANK + (uint64_t) N_SLOTS * EB, EB },
+        };
+        CHECK(llama_moe_og_validate_copy_coverage(geom, vstage_fills, 2, vstage_ok, 4, false));
+        CHECK(!llama_moe_og_validate_copy_coverage(geom, vstage_fills, 2, vstage_ok, 3, false)); // missing staged down!
+
+        printf("ok 5: Blocker #3 P0 projection copy span coverage & fault injection verified (coalesced + verify staging)\n");
     }
 
     printf("PASS test-moe-og-exact-policy\n");

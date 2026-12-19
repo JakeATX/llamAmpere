@@ -72,8 +72,12 @@ static ggml_tensor * make_exact_node(
 static ggml_tensor * make_exact_begin(
         ggml_context * ctx, ggml_tensor * ids, ggml_tensor * map, ggml_tensor * ctrl,
         void * ring_dev, int32_t row, int32_t layer, int32_t n_slots, int32_t n_used, int32_t timeout_ms,
-        ggml_tensor * down_bank = nullptr) {
-    return make_exact_node(ctx, ids, map, ctrl, ring_dev, row, layer, n_slots, n_used, timeout_ms, GGML_MOE_OG_MODE_EXACT_BEGIN, down_bank);
+        ggml_tensor * down_bank = nullptr, ggml_tensor * up_bank = nullptr, bool proj_pipe = false) {
+    ggml_tensor * node = make_exact_node(ctx, ids, map, ctrl, ring_dev, row, layer, n_slots, n_used, timeout_ms, GGML_MOE_OG_MODE_EXACT_BEGIN, down_bank);
+    node->src[4] = up_bank;
+    const int32_t flags = proj_pipe ? GGML_MOE_OG_EXACT_FLAG_PROJ_PIPE : 0;
+    memcpy((int32_t *) node->op_params + 8, &flags, sizeof(flags));
+    return node;
 }
 
 static ggml_tensor * make_exact_wait(
@@ -98,8 +102,13 @@ static ggml_tensor * make_exact_wait_down(
 
 static ggml_tensor * make_exact_verify(
         ggml_context * ctx, ggml_tensor * ids, ggml_tensor * map, ggml_tensor * ctrl,
-        void * ring_dev, int32_t row, int32_t layer, int32_t n_slots, int32_t n_used, int32_t timeout_ms) {
-    return make_exact_node(ctx, ids, map, ctrl, ring_dev, row, layer, n_slots, n_used, timeout_ms, GGML_MOE_OG_MODE_EXACT_VERIFY);
+        void * ring_dev, int32_t row, int32_t layer, int32_t n_slots, int32_t n_used, int32_t timeout_ms,
+        ggml_tensor * down_bank = nullptr, ggml_tensor * up_bank = nullptr) {
+    ggml_tensor * node = make_exact_node(ctx, ids, map, ctrl, ring_dev, row, layer, n_slots, n_used, timeout_ms, GGML_MOE_OG_MODE_EXACT_VERIFY, down_bank);
+    node->src[4] = up_bank;
+    const int32_t guar = 1;
+    memcpy((int32_t *) node->op_params + 8, &guar, sizeof(guar));
+    return node;
 }
 
 // Deterministic simple pooled LRU matching ONEGRAPH host worker behavior (distinct keys in upd[]).
@@ -477,8 +486,9 @@ int main() {
     ggml_tensor * ctrl_ex  = ggml_new_tensor_1d(ctx_w, GGML_TYPE_I32, GGML_MOE_OG_CTRL_BYTES / 4);
     ggml_tensor * ids_t    = ggml_new_tensor_1d(ctx_w, GGML_TYPE_I32, N_USED);
     // Dummy compute matrix [1024, 1024] x [1024, 1] to create a real concurrent compute window between BEGIN and WAIT
-    ggml_tensor * comp_w   = ggml_new_tensor_2d(ctx_w, GGML_TYPE_F32, 1024, 1024);
-    ggml_tensor * comp_x   = ggml_new_tensor_2d(ctx_w, GGML_TYPE_F32, 1024, 1);
+    ggml_tensor * comp_w     = ggml_new_tensor_2d(ctx_w, GGML_TYPE_F32, 1024, 1024);
+    ggml_tensor * comp_x     = ggml_new_tensor_2d(ctx_w, GGML_TYPE_F32, 1024, 1);
+    ggml_tensor * dummy_bank = ggml_new_tensor_2d(ctx_w, GGML_TYPE_F32, 64, N_SLOTS);
     ggml_backend_buffer_t buf_w = ggml_backend_alloc_ctx_tensors_from_buft(ctx_w, buft);
     CHECK(buf_w);
     ggml_backend_buffer_clear(buf_w, 0);
@@ -510,7 +520,7 @@ int main() {
         ggml_cgraph * gf_ref  = ggml_new_graph(gctx);
         ggml_build_forward_expand(gf_ref, out_ref);
 
-        ggml_tensor * beg_ex  = make_exact_begin(gctx, ids_t, map_ex, ctrl_ex, ring_ex_d, 1, 1, N_SLOTS, N_USED, 2000);
+        ggml_tensor * beg_ex  = make_exact_begin(gctx, ids_t, map_ex, ctrl_ex, ring_ex_d, 1, 1, N_SLOTS, N_USED, 2000, dummy_bank);
         ggml_tensor * mid     = ggml_mul_mat(gctx, comp_w, comp_x);
         ggml_tensor * out_ex  = make_exact_wait(gctx, beg_ex, map_ex, ctrl_ex, ring_ex_d, 1, 1, N_SLOTS, N_USED, 2000);
         ggml_set_output(out_ex);
@@ -567,8 +577,8 @@ int main() {
 
         ggml_init_params bp = { 4 * ggml_tensor_overhead(), nullptr, true };
         ggml_context * ctx_b = ggml_init(bp);
-        ggml_tensor * bank_ref = ggml_new_tensor_1d(ctx_b, GGML_TYPE_I8, (int64_t) (EB * N_SLOTS));
-        ggml_tensor * bank_ex  = ggml_new_tensor_1d(ctx_b, GGML_TYPE_I8, (int64_t) (EB * N_SLOTS));
+        ggml_tensor * bank_ref = ggml_new_tensor_2d(ctx_b, GGML_TYPE_I8, (int64_t) EB, N_SLOTS);
+        ggml_tensor * bank_ex  = ggml_new_tensor_2d(ctx_b, GGML_TYPE_I8, (int64_t) EB, N_SLOTS);
         ggml_backend_buffer_t buf_b = ggml_backend_alloc_ctx_tensors_from_buft(ctx_b, buft);
         CHECK(buf_b);
         ggml_backend_buffer_clear(buf_b, 0);
@@ -619,7 +629,7 @@ int main() {
         // Use a graph-allocated intermediate copy of ids (ggml_dup) to verify src[3] = ids_keep
         // prevents ggml_gallocr from reusing the IDs buffer during concurrent mixer matmuls.
         ggml_tensor * ids_tmp = ggml_dup(gctx, ids_t);
-        ggml_tensor * beg_ex = make_exact_begin(gctx, ids_tmp, map_ex, ctrl_ex, ring_ex_d, 2, 2, N_SLOTS, N_USED, 5000);
+        ggml_tensor * beg_ex = make_exact_begin(gctx, ids_tmp, map_ex, ctrl_ex, ring_ex_d, 2, 2, N_SLOTS, N_USED, 5000, bank_ex);
         // Simulate mixer + shared expert compute window between BEGIN and WAIT
         ggml_tensor * c0 = ggml_mul_mat(gctx, comp_w, comp_x);
         ggml_tensor * c1 = ggml_mul_mat(gctx, comp_w, c0);
@@ -766,7 +776,7 @@ int main() {
         ggml_tensor * layer_out[N_ROWS] = {};
         for (int r = 0; r < N_ROWS; ++r) {
             ggml_tensor * ids_tmp = ggml_dup(gctx, ids_l[r]);
-            ggml_tensor * beg = make_exact_begin(gctx, ids_tmp, map_ex, ctrl_ex, ring_ex_d, r, r, SMALL_SLOTS, N_USED, 5000);
+            ggml_tensor * beg = make_exact_begin(gctx, ids_tmp, map_ex, ctrl_ex, ring_ex_d, r, r, SMALL_SLOTS, N_USED, 5000, bank_f);
             ggml_build_forward_expand(gf, beg);
             // Concurrent compute window
             ggml_tensor * work = ggml_mul_mat(gctx, comp_w, comp_x);
@@ -836,7 +846,7 @@ int main() {
 
         ggml_init_params bp = { 2 * ggml_tensor_overhead(), nullptr, true };
         ggml_context * ctx_b = ggml_init(bp);
-        ggml_tensor * bank = ggml_new_tensor_1d(ctx_b, GGML_TYPE_I8, (int64_t) (EB * N_SLOTS));
+        ggml_tensor * bank = ggml_new_tensor_2d(ctx_b, GGML_TYPE_I8, (int64_t) EB, N_SLOTS);
         ggml_backend_buffer_t buf_b = ggml_backend_alloc_ctx_tensors_from_buft(ctx_b, buft);
         CHECK(buf_b);
         ggml_backend_buffer_clear(buf_b, 0);
@@ -864,7 +874,7 @@ int main() {
 
         ggml_init_params gp = { 16 * ggml_tensor_overhead() + ggml_graph_overhead(), nullptr, true };
         ggml_context * gctx = ggml_init(gp);
-        ggml_tensor * beg = make_exact_begin(gctx, ids_t, map_ex, ctrl_ex, ring_ex_d, 0, 0, N_SLOTS, N_USED, 5000);
+        ggml_tensor * beg = make_exact_begin(gctx, ids_t, map_ex, ctrl_ex, ring_ex_d, 0, 0, N_SLOTS, N_USED, 5000, bank);
         ggml_tensor * w   = make_exact_wait(gctx, beg, map_ex, ctrl_ex, ring_ex_d, 0, 0, N_SLOTS, N_USED, 5000);
         ggml_cgraph * gf  = ggml_new_graph(gctx);
         ggml_build_forward_expand(gf, beg);
@@ -907,7 +917,7 @@ int main() {
 
         ggml_init_params gp = { 16 * ggml_tensor_overhead() + 2 * ggml_graph_overhead(), nullptr, true };
         ggml_context * gctx = ggml_init(gp);
-        ggml_tensor * beg = make_exact_begin(gctx, ids_t, map_ex, ctrl_ex, ring_ex_d, 3, 3, N_SLOTS, N_USED, 50);
+        ggml_tensor * beg = make_exact_begin(gctx, ids_t, map_ex, ctrl_ex, ring_ex_d, 3, 3, N_SLOTS, N_USED, 50, dummy_bank);
         ggml_tensor * w   = make_exact_wait(gctx, beg, map_ex, ctrl_ex, ring_ex_d, 3, 3, N_SLOTS, N_USED, 50);
         ggml_cgraph * gf  = ggml_new_graph(gctx);
         ggml_build_forward_expand(gf, beg);
@@ -933,7 +943,7 @@ int main() {
         std::vector<int32_t> hit_row(N_EXPERT);
         for (int e = 0; e < N_EXPERT; ++e) { hit_row[e] = e % N_SLOTS; }
         ggml_backend_tensor_set(map_ex, hit_row.data(), 0, N_EXPERT * sizeof(int32_t));
-        ggml_tensor * beg_only = make_exact_begin(gctx, ids_t, map_ex, ctrl_ex, ring_ex_d, 0, 0, N_SLOTS, N_USED, 500);
+        ggml_tensor * beg_only = make_exact_begin(gctx, ids_t, map_ex, ctrl_ex, ring_ex_d, 0, 0, N_SLOTS, N_USED, 500, dummy_bank);
         ggml_cgraph * gf_only  = ggml_new_graph(gctx);
         ggml_build_forward_expand(gf_only, beg_only);
         ggml_gallocr_t ga_only = ggml_gallocr_new(buft);
@@ -1013,7 +1023,7 @@ int main() {
         ggml_init_params gp = { 48 * ggml_tensor_overhead() + ggml_graph_overhead(), nullptr, true };
         ggml_context * gctx = ggml_init(gp);
         ggml_tensor * ids_tmp = ggml_dup(gctx, ids_t);
-        ggml_tensor * beg     = make_exact_begin(gctx, ids_tmp, map_ex, ctrl_ex, ring_ex_d, 0, 0, N_SLOTS, N_USED, 5000, dn_bank);
+        ggml_tensor * beg     = make_exact_begin(gctx, ids_tmp, map_ex, ctrl_ex, ring_ex_d, 0, 0, N_SLOTS, N_USED, 5000, dn_bank, up_bank, /*proj_pipe=*/true);
         ggml_tensor * c0      = ggml_mul_mat(gctx, comp_w, comp_x);
         ggml_tensor * w_up    = make_exact_wait_up(gctx, beg, map_ex, ctrl_ex, ring_ex_d, 0, 0, N_SLOTS, N_USED, 5000, ids_tmp);
         ggml_tensor * up_rows = ggml_get_rows(gctx, up_bank, w_up);
@@ -1158,7 +1168,7 @@ int main() {
 
         ggml_init_params gp = { 32 * ggml_tensor_overhead() + ggml_graph_overhead(), nullptr, true };
         ggml_context * gctx = ggml_init(gp);
-        ggml_tensor * v_slots = make_exact_verify(gctx, v_ids, map_ex, ctrl_ex, ring_ex_d, 0, 0, V_SLOTS, N_USED, 5000);
+        ggml_tensor * v_slots = make_exact_verify(gctx, v_ids, map_ex, ctrl_ex, ring_ex_d, 0, 0, V_SLOTS, N_USED, 5000, v_bank);
         ggml_tensor * v_rows  = ggml_get_rows(gctx, v_bank, v_slots);
         ggml_set_output(v_slots);
         ggml_set_output(v_rows);

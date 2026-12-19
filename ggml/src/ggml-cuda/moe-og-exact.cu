@@ -110,6 +110,179 @@ static __device__ __forceinline__ int exact_ld_relaxed_sys_i32(const int * p) {
     return v;
 }
 
+static __device__ __forceinline__ unsigned long long exact_ld_relaxed_sys_u64(const unsigned long long * p) {
+    unsigned long long v;
+#if defined(GGML_USE_HIP) || defined(GGML_USE_MUSA)
+    v = *(const volatile unsigned long long *) p;
+#elif defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 700
+    asm volatile("ld.relaxed.sys.global.u64 %0, [%1];" : "=l"(v) : "l"(p) : "memory");
+#else
+    asm volatile("ld.volatile.global.u64 %0, [%1];" : "=l"(v) : "l"(p) : "memory");
+#endif
+    return v;
+}
+
+struct moe_og_exact_banks {
+    int n_banks;
+    unsigned long long base[3];
+    unsigned long long stride[3];
+    int max_slots[3];
+    int is_down[3];
+};
+
+// Cooperative single-block (64-thread) validator for complete, non-overlapping copy span coverage across
+// every planned missing destination slot and every projection bank (handles coalesced multi-slot runs).
+static __device__ __forceinline__ void exact_validate_copy_descs_block(
+        const unsigned long long * s_copy,
+        int n_copy,
+        const int * s_miss_slot,
+        int n_misses_u,
+        int max_valid_slot,
+        const moe_og_exact_banks & banks,
+        int proj_pipe,
+        int * s_cov_ok,
+        unsigned long long * s_exp_up_bytes,
+        unsigned long long * s_exp_dn_bytes) {
+    const int t = threadIdx.x;
+    int local_bad = 0;
+    for (int i = t; i < n_copy; i += blockDim.x) {
+        const unsigned long long si = s_copy[3 * i + 0];
+        const unsigned long long di = s_copy[3 * i + 1];
+        const unsigned long long bi = s_copy[3 * i + 2];
+        if (si == 0ULL || di == 0ULL || bi == 0ULL || si + bi <= si || di + bi <= di) {
+            local_bad = 1;
+            break;
+        }
+        const unsigned long long si_e = si + bi;
+        const unsigned long long di_e = di + bi;
+        for (int j = i + 1; j < n_copy; ++j) {
+            const unsigned long long sj = s_copy[3 * j + 0];
+            const unsigned long long dj = s_copy[3 * j + 1];
+            const unsigned long long bj = s_copy[3 * j + 2];
+            if (sj == 0ULL || dj == 0ULL || bj == 0ULL || sj + bj <= sj || dj + bj <= dj) {
+                local_bad = 1;
+                break;
+            }
+            const unsigned long long sj_e = sj + bj;
+            const unsigned long long dj_e = dj + bj;
+            if ((si < sj_e && sj < si_e) || (di < dj_e && dj < di_e)) {
+                local_bad = 1;
+                break;
+            }
+        }
+        if (local_bad) {
+            break;
+        }
+    }
+    const int any_span_bad = __syncthreads_or(local_bad);
+
+    if (t == 0) {
+        bool ok = (any_span_bad == 0) &&
+                  (n_misses_u > 0 && n_misses_u <= GGML_MOE_OG_MAX_IDS) &&
+                  (n_copy > 0 && n_copy <= GGML_MOE_OG_MAX_COPY) &&
+                  (banks.n_banks > 0 && banks.n_banks <= 3);
+        unsigned long long exp_up = 0ULL;
+        unsigned long long exp_dn = 0ULL;
+        int n_up_banks = 0;
+        int n_dn_banks = 0;
+        if (ok) {
+            for (int m = 0; m < n_misses_u; ++m) {
+                const int sl = s_miss_slot[m];
+                if (sl < 0 || sl >= max_valid_slot) {
+                    ok = false;
+                    break;
+                }
+                for (int k = 0; k < m; ++k) {
+                    if (s_miss_slot[k] == sl) {
+                        ok = false;
+                        break;
+                    }
+                }
+                if (!ok) {
+                    break;
+                }
+            }
+        }
+        unsigned long long cov[3] = { 0ULL, 0ULL, 0ULL };
+        if (ok) {
+            for (int c = 0; c < n_copy; ++c) {
+                const unsigned long long d = s_copy[3 * c + 1];
+                const unsigned long long b = s_copy[3 * c + 2];
+                int b_hit = -1;
+                for (int bi = 0; bi < banks.n_banks; ++bi) {
+                    const unsigned long long blo = banks.base[bi];
+                    const unsigned long long bhi = blo + (unsigned long long) banks.max_slots[bi] * banks.stride[bi];
+                    if (d >= blo && d + b <= bhi) {
+                        b_hit = bi;
+                        break;
+                    }
+                }
+                if (b_hit < 0) {
+                    ok = false;
+                    break;
+                }
+                const unsigned long long stride = banks.stride[b_hit];
+                const unsigned long long off = d - banks.base[b_hit];
+                if (stride == 0ULL || (off % stride) != 0ULL || (b % stride) != 0ULL) {
+                    ok = false;
+                    break;
+                }
+                const unsigned long long slot0 = off / stride;
+                const unsigned long long k_run = b / stride;
+                if (k_run == 0ULL || slot0 + k_run > (unsigned long long) banks.max_slots[b_hit]) {
+                    ok = false;
+                    break;
+                }
+                for (unsigned long long j = 0ULL; j < k_run; ++j) {
+                    const int sl = (int) (slot0 + j);
+                    int m_hit = -1;
+                    for (int m = 0; m < n_misses_u; ++m) {
+                        if (s_miss_slot[m] == sl) {
+                            m_hit = m;
+                            break;
+                        }
+                    }
+                    if (m_hit < 0) {
+                        ok = false; // wrong-slot or extra copy
+                        break;
+                    }
+                    const unsigned long long bit = 1ULL << m_hit;
+                    if ((cov[b_hit] & bit) != 0ULL) {
+                        ok = false; // duplicate coverage
+                        break;
+                    }
+                    cov[b_hit] |= bit;
+                }
+                if (!ok) {
+                    break;
+                }
+            }
+        }
+        if (ok) {
+            const unsigned long long want_mask = (n_misses_u == 64) ? ~0ULL : ((1ULL << n_misses_u) - 1ULL);
+            for (int bi = 0; bi < banks.n_banks; ++bi) {
+                if (cov[bi] != want_mask) {
+                    ok = false;
+                }
+                if (banks.is_down[bi] != 0) {
+                    n_dn_banks++;
+                    exp_dn += (unsigned long long) n_misses_u * banks.stride[bi];
+                } else {
+                    n_up_banks++;
+                    exp_up += (unsigned long long) n_misses_u * banks.stride[bi];
+                }
+            }
+            if (proj_pipe != 0 && (n_up_banks == 0 || n_dn_banks == 0)) {
+                ok = false;
+            }
+        }
+        *s_cov_ok       = ok ? 1 : 0;
+        *s_exp_up_bytes = exp_up;
+        *s_exp_dn_bytes = exp_dn;
+    }
+    __syncthreads();
+}
+
 static __device__ __forceinline__ int exact_ld_volatile_i32(const int * p) {
     int v;
 #if defined(GGML_USE_HIP) || defined(GGML_USE_MUSA)
@@ -151,19 +324,29 @@ static __global__ void k_moe_og_exact_plan(
         int n_used,
         int32_t * map_base,
         int row,
+        int n_rows,
         int n_expert,
         int n_slots,
         unsigned long long * ctrl,
         ggml_moe_og_ring * ring,
         int layer,
         int32_t * __restrict__ begin_slots,
-        unsigned long long timeout_ns) {
+        unsigned long long timeout_ns,
+        moe_og_exact_banks banks,
+        int proj_pipe) {
     __shared__ int s_ids[GGML_MOE_OG_MAX_IDS];
     __shared__ int s_upd[GGML_MOE_OG_MAX_UPD * 2];
+    __shared__ unsigned long long s_copy[GGML_MOE_OG_MAX_COPY * 3];
+    __shared__ int s_miss_tmp[GGML_MOE_OG_MAX_IDS];
+    __shared__ int s_miss_slot[GGML_MOE_OG_MAX_IDS];
     __shared__ unsigned long long s_seq;
     __shared__ unsigned long long s_state;
+    __shared__ unsigned long long s_exp_up_bytes;
+    __shared__ unsigned long long s_exp_dn_bytes;
     __shared__ int s_n_upd;
     __shared__ int s_n_copy_rx;
+    __shared__ int s_cov_ok;
+    __shared__ int s_plan_ok;
 
     const int t = threadIdx.x;
     const int32_t * map_row = map_base + (size_t) row * n_expert;
@@ -196,17 +379,21 @@ static __global__ void k_moe_og_exact_plan(
         ctrl[0] = seq;
         ctrl[1] = seq;
         ctrl[5] = t_begin;
-        s_seq       = seq;
-        s_n_upd     = 0;
-        s_n_copy_rx = 0;
-        s_state     = 0ULL;
+        s_seq          = seq;
+        s_n_upd        = 0;
+        s_n_copy_rx    = 0;
+        s_state        = 0ULL;
+        s_cov_ok       = 0;
+        s_plan_ok      = 0;
+        s_exp_up_bytes = 0ULL;
+        s_exp_dn_bytes = 0ULL;
 
         ggml_moe_og_rec * rec = &ring->rec[seq % GGML_MOE_OG_RING];
         *(volatile unsigned long long *) &rec->seq = 0ULL;
         __threadfence_system();
-        rec->layer   = layer;
-        rec->n_ids   = n_ids;
-        rec->n_used  = n_used;
+        rec->layer        = layer;
+        rec->n_ids        = n_ids;
+        rec->n_used       = n_used;
         rec->need         = miss;
         rec->row          = row;
         rec->n_slots      = n_slots;
@@ -239,6 +426,9 @@ static __global__ void k_moe_og_exact_plan(
             ctrl[8]  = 0ULL;
             ctrl[11] = 0ULL;
             ctrl[12] = 0ULL;
+            ctrl[13] = 0ULL;
+            ctrl[14] = 0ULL;
+            ctrl[15] = 0ULL;
             if (st != nullptr) {
                 st->layers_begun   += 1ULL;
                 st->layers_all_hit += 1ULL;
@@ -275,6 +465,9 @@ static __global__ void k_moe_og_exact_plan(
             ctrl[8]     = 0ULL;
             ctrl[11]    = 0ULL;
             ctrl[12]    = 0ULL;
+            ctrl[13]    = 0ULL;
+            ctrl[14]    = 0ULL;
+            ctrl[15]    = 0ULL;
             if (st != nullptr) {
                 st->layers_begun     += 1ULL;
                 st->layers_with_miss += 1ULL;
@@ -299,33 +492,73 @@ static __global__ void k_moe_og_exact_plan(
         return;
     }
 
-    const int n_upd = s_n_upd;
-    if (n_upd > 0) {
+    const int n_upd  = s_n_upd;
+    const int n_copy = s_n_copy_rx;
+    const int map_total = n_rows * n_expert;
+    int upd_bad = 0;
+    if (s_state == 1ULL) {
         const ggml_moe_og_rec * rec = &ring->rec[seq % GGML_MOE_OG_RING];
-        const int * u32 = (const int *) rec->upd;
-        for (int i = t; i < n_upd * 2; i += blockDim.x) {
-            s_upd[i] = exact_ld_relaxed_sys_i32(u32 + i);
+        if (n_upd > 0) {
+            const int * u32 = (const int *) rec->upd;
+            for (int i = t; i < n_upd * 2; i += blockDim.x) {
+                s_upd[i] = exact_ld_relaxed_sys_i32(u32 + i);
+            }
+        }
+        if (n_copy > 0) {
+            const unsigned long long * c64 = (const unsigned long long *) rec->copy;
+            for (int i = t; i < n_copy * 3; i += blockDim.x) {
+                s_copy[i] = exact_ld_relaxed_sys_u64(c64 + i);
+            }
         }
         __syncthreads();
         for (int u = t; u < n_upd; u += blockDim.x) {
-            map_base[s_upd[2 * u]] = s_upd[2 * u + 1]; // distinct keys guaranteed by host worker
+            const int k = s_upd[2 * u];
+            if (k < 0 || k >= map_total) {
+                upd_bad = 1;
+            }
         }
-        __syncthreads();
     }
+    const int any_upd_bad = __syncthreads_or(upd_bad);
 
-    // B2: validate EVERY active route against its resolved device map slot BEFORE clamping to 0.
-    // An incomplete update list or zero-copy response on a real miss must set a sticky protocol error,
-    // abort copy execution, and preserve the exact unresolved count in ctrl[8] across both projection joins.
+    // B2 + Blocker #3: resolve EVERY active route against map_base overlaid with s_upd[] BEFORE mutating
+    // map_base or clamping, and validate complete non-overlapping projection copy coverage for every planned miss.
     int raw_slot = -1;
     if (t < n_ids && active) {
-        raw_slot = map_base[(size_t) row * n_expert + e];
+        raw_slot = slot0;
+        if (s_state == 1ULL && any_upd_bad == 0) {
+            const int my_key = row * n_expert + e;
+            for (int u = 0; u < n_upd; ++u) {
+                if (s_upd[2 * u] == my_key) {
+                    raw_slot = s_upd[2 * u + 1];
+                }
+            }
+        }
     }
     const bool unresolved = (t < n_ids) && active && (raw_slot < 0 || raw_slot >= n_slots);
     const int n_bad_u = __syncthreads_count(first_occ && unresolved);
 
+    s_miss_tmp[t] = (first_occ && slot0 >= n_slots) ? raw_slot : -2;
+    __syncthreads();
     if (t == 0) {
-        const bool copy_missing = (s_state == 1ULL && s_n_copy_rx <= 0);
-        if (s_state == 2ULL || n_bad_u > 0 || copy_missing) {
+        int nm = 0;
+        for (int i = 0; i < n_ids && nm < GGML_MOE_OG_MAX_IDS; ++i) {
+            if (s_miss_tmp[i] != -2) {
+                s_miss_slot[nm++] = s_miss_tmp[i];
+            }
+        }
+    }
+    __syncthreads();
+
+    if (s_state == 1ULL && any_upd_bad == 0 && n_bad_u == 0) {
+        exact_validate_copy_descs_block(
+                s_copy, n_copy, s_miss_slot, n_misses_u, n_slots, banks, proj_pipe,
+                &s_cov_ok, &s_exp_up_bytes, &s_exp_dn_bytes);
+    }
+
+    if (t == 0) {
+        const bool ok = (s_state == 1ULL && any_upd_bad == 0 && n_bad_u == 0 && s_cov_ok != 0);
+        s_plan_ok = ok ? 1 : 0;
+        if (!ok) {
             if (*(volatile unsigned long long *) &ring->error == 0ULL) {
                 *(volatile unsigned long long *) &ring->error = seq;
             }
@@ -335,19 +568,37 @@ static __global__ void k_moe_og_exact_plan(
                 st->errors += 1ULL;
                 __threadfence_system();
             }
-            ctrl[2] = 2ULL; // abort k_moe_og_exact_copy and mark error for finish_up / finish
-            ctrl[8] = (unsigned long long) (uint32_t) (n_bad_u > 0 ? n_bad_u : n_misses_u);
+            ctrl[2]  = 2ULL; // abort k_moe_og_exact_copy and mark error for finish_up / finish
+            ctrl[8]  = (unsigned long long) (uint32_t) (n_bad_u > 0 ? n_bad_u : n_misses_u);
+            ctrl[13] = 0ULL;
+            ctrl[14] = s_exp_up_bytes;
+            ctrl[15] = s_exp_dn_bytes;
         } else {
-            ctrl[8] = 0ULL;
+            ctrl[8]  = 0ULL;
+            ctrl[13] = 0ULL;
+            ctrl[14] = s_exp_up_bytes;
+            ctrl[15] = s_exp_dn_bytes;
             // Record copy-phase start timestamp right before k_moe_og_exact_copy launches on this stream.
-            ctrl[6] = exact_now_ns();
+            ctrl[6]  = exact_now_ns();
         }
+    }
+    __syncthreads();
+
+    if (s_plan_ok != 0 && n_upd > 0) {
+        for (int u = t; u < n_upd; u += blockDim.x) {
+            map_base[s_upd[2 * u]] = s_upd[2 * u + 1]; // validated in-bounds distinct keys
+        }
+        __syncthreads();
     }
 
     if (t < n_ids) {
         int slot = -1;
         if (active) {
-            slot = (raw_slot >= 0 && raw_slot < n_slots) ? raw_slot : 0; // clamp ONLY after B2 validation & error publication
+            if (s_plan_ok != 0) {
+                slot = raw_slot;
+            } else {
+                slot = (slot0 >= 0 && slot0 < n_slots) ? slot0 : 0; // safe fallback; ring->error aborts at boundary
+            }
         }
         begin_slots[t] = slot;
     }
@@ -454,13 +705,25 @@ static __global__ void k_moe_og_exact_copy(
         const unsigned int prev = atomicAdd(cta_done_ptr, 1u);
         if (prev + 1u == (unsigned int) gridDim.x) {
             const unsigned long long t_done = exact_now_ns();
+            const uint32_t n_miss_l = (uint32_t) (exact_ld_volatile_u64(ctrl + 7) & 0xffffffffULL);
             ggml_moe_og_exact_stats * st = (ggml_moe_og_exact_stats *) (uintptr_t) ring->exact_stats_ptr;
             if (phase == 0) {
-                // Phase 0 (up/gate) finished: reset cta_done for phase 1 (down) and record t_up_done + physical coverage.
+                // Phase 0 (up/gate) finished: validate independent up-phase physical byte coverage BEFORE
+                // signaling ev_up_done, reset cta_done for phase 1 (down), and record t_up_done.
                 *(volatile unsigned int *) cta_done_ptr = 0u;
+                const unsigned long long exp_up = ctrl[14];
+                const bool up_ok = (phase_descs > 0ULL && exp_up > 0ULL && phase_bytes == exp_up);
                 ctrl[4]  = t_done;
                 ctrl[11] = phase_descs;
                 ctrl[12] = phase_bytes;
+                ctrl[13] = up_ok ? (unsigned long long) n_miss_l : 0ULL;
+                if (!up_ok) {
+                    ctrl[2] = 2ULL;
+                    if (*(volatile unsigned long long *) &ring->error == 0ULL) {
+                        *(volatile unsigned long long *) &ring->error = seq;
+                    }
+                    __threadfence_system();
+                }
                 __threadfence();
                 if (st != nullptr && phase_bytes > 0ULL) {
                     st->copied_descs += (uint64_t) phase_descs;
@@ -468,22 +731,43 @@ static __global__ void k_moe_og_exact_copy(
                     __threadfence_system();
                 }
             } else {
-                // Phase -1 (whole expert) or Phase 1 (down): commit final completion timestamp & physical transfer stats.
+                // Phase -1 (whole expert) or Phase 1 (down): validate independent down (or whole-expert)
+                // physical coverage and derive completed-expert count directly from verified coverage.
                 const unsigned long long t_start = ctrl[6];
                 ctrl[6] = t_done;
                 const unsigned long long layer_descs = (phase == 1 ? ctrl[11] : 0ULL) + phase_descs;
                 const unsigned long long layer_bytes = (phase == 1 ? ctrl[12] : 0ULL) + phase_bytes;
                 ctrl[11] = layer_descs;
                 ctrl[12] = layer_bytes;
+                uint32_t completed_experts = 0u;
+                if (phase == 1) {
+                    const unsigned long long exp_dn = ctrl[15];
+                    const bool dn_ok = (phase_descs > 0ULL && exp_dn > 0ULL && phase_bytes == exp_dn);
+                    const uint32_t up_cov = (uint32_t) (ctrl[13] & 0xffffffffULL);
+                    const uint32_t dn_cov = dn_ok ? n_miss_l : 0u;
+                    ctrl[13] = (unsigned long long) up_cov | ((unsigned long long) dn_cov << 32);
+                    completed_experts = (up_cov == n_miss_l && dn_cov == n_miss_l) ? n_miss_l : 0u;
+                } else {
+                    const unsigned long long exp_all = ctrl[14] + ctrl[15];
+                    const bool all_ok = (phase_descs > 0ULL && exp_all > 0ULL && phase_bytes == exp_all);
+                    completed_experts = all_ok ? n_miss_l : 0u;
+                    ctrl[13] = (unsigned long long) completed_experts | ((unsigned long long) completed_experts << 32);
+                }
+                if (completed_experts != n_miss_l) {
+                    ctrl[2] = 2ULL;
+                    if (*(volatile unsigned long long *) &ring->error == 0ULL) {
+                        *(volatile unsigned long long *) &ring->error = seq;
+                    }
+                    __threadfence_system();
+                }
                 __threadfence();
                 if (st != nullptr) {
-                    const uint32_t n_miss_l = (uint32_t) (exact_ld_volatile_u64(ctrl + 7) & 0xffffffffULL);
                     if (phase_bytes > 0ULL) {
                         st->copied_descs += (uint64_t) phase_descs;
                         st->copied_bytes += (uint64_t) phase_bytes;
                     }
-                    if (layer_descs > 0ULL && layer_bytes > 0ULL) {
-                        st->copied_experts += (uint64_t) n_miss_l;
+                    if (completed_experts > 0u) {
+                        st->copied_experts += (uint64_t) completed_experts;
                     }
                     if (t_done >= t_start) {
                         st->copy_ns += (uint64_t) (t_done - t_start);
@@ -523,8 +807,16 @@ static __global__ void k_moe_og_exact_finish_up(
         up_slots[t] = s;
     }
     if (t == 0) {
+        const unsigned long long state    = ctrl[2];
+        const uint32_t           n_miss_l = (uint32_t) (ctrl[7] & 0xffffffffULL);
+        const uint32_t           up_cov   = (uint32_t) (ctrl[13] & 0xffffffffULL);
+        const bool up_ok = (state == 1ULL && ctrl[8] == 0ULL && up_cov == n_miss_l && n_miss_l > 0u);
+        if (state != 0ULL && !up_ok && *(volatile unsigned long long *) &ring->error == 0ULL) {
+            *(volatile unsigned long long *) &ring->error = ctrl[1];
+            __threadfence_system();
+        }
         ggml_moe_og_exact_stats * st = (ggml_moe_og_exact_stats *) (uintptr_t) ring->exact_stats_ptr;
-        if (st != nullptr && ctrl[2] == 1ULL && ctrl[8] == 0ULL) {
+        if (st != nullptr && up_ok) {
             const unsigned long long t_join_up   = exact_now_ns();
             const unsigned long long t_up_done   = ctrl[4];
             const unsigned long long t_arrive_up = ctrl[9];
@@ -576,8 +868,12 @@ static __global__ void k_moe_og_exact_finish(
         const unsigned long long t_arrive_dn = ctrl[10];
         const unsigned long long layer_descs = ctrl[11];
         const unsigned long long layer_bytes = ctrl[12];
-        const bool copy_absent = (state == 1ULL && (layer_descs == 0ULL || layer_bytes == 0ULL));
-        const bool failed = (state == 2ULL || n_bad_plan > 0u || n_bad_fin > 0 || copy_absent);
+        const uint32_t           up_cov      = (uint32_t) (ctrl[13] & 0xffffffffULL);
+        const uint32_t           dn_cov      = (uint32_t) (ctrl[13] >> 32);
+        const unsigned long long exp_all     = ctrl[14] + ctrl[15];
+        const bool cov_incomplete = (state == 1ULL &&
+                (up_cov != n_miss_l || dn_cov != n_miss_l || layer_descs == 0ULL || exp_all == 0ULL || layer_bytes != exp_all));
+        const bool failed = (state == 2ULL || n_bad_plan > 0u || n_bad_fin > 0 || cov_incomplete);
         if (failed && *(volatile unsigned long long *) &ring->error == 0ULL) {
             *(volatile unsigned long long *) &ring->error = seq;
             __threadfence_system();
@@ -822,6 +1118,60 @@ void ggml_backend_cuda_moe_og_exact_sync(ggml_backend_t backend) {
     }
 }
 
+static bool exact_extract_banks(const ggml_tensor * dst, int min_slots, bool proj_pipe, moe_og_exact_banks & out) {
+    memset(&out, 0, sizeof(out));
+    for (int k = 0; k < 3; ++k) {
+        const ggml_tensor * b = dst->src[3 + k];
+        if (b == nullptr) {
+            continue;
+        }
+        if (b->data == nullptr || ggml_nbytes(b) == 0 || b->ne[3] != 1) {
+            return false;
+        }
+        unsigned long long stride = 0ULL;
+        int max_slots = 0;
+        if (b->ne[2] >= min_slots && b->nb[2] > 0 && (size_t) b->ne[2] * b->nb[2] <= ggml_nbytes(b)) {
+            stride    = (unsigned long long) b->nb[2];
+            max_slots = (int) b->ne[2];
+        } else if (b->ne[2] == 1 && b->ne[1] >= min_slots && b->nb[1] > 0 && (size_t) b->ne[1] * b->nb[1] <= ggml_nbytes(b)) {
+            stride    = (unsigned long long) b->nb[1];
+            max_slots = (int) b->ne[1];
+        } else {
+            return false;
+        }
+        const unsigned long long base = (unsigned long long) (uintptr_t) b->data;
+        const unsigned long long total = (unsigned long long) max_slots * stride;
+        if (base == 0ULL || base + total <= base) {
+            return false;
+        }
+        for (int j = 0; j < out.n_banks; ++j) {
+            const unsigned long long jlo = out.base[j];
+            const unsigned long long jhi = jlo + (unsigned long long) out.max_slots[j] * out.stride[j];
+            if (base < jhi && jlo < base + total) {
+                return false; // overlapping projection banks
+            }
+        }
+        out.base[out.n_banks]      = base;
+        out.stride[out.n_banks]    = stride;
+        out.max_slots[out.n_banks] = max_slots;
+        out.is_down[out.n_banks]   = (k == 0) ? 1 : 0;
+        out.n_banks++;
+    }
+    if (out.n_banks <= 0) {
+        return false;
+    }
+    if (proj_pipe) {
+        int n_up = 0, n_dn = 0;
+        for (int j = 0; j < out.n_banks; ++j) {
+            if (out.is_down[j] != 0) { n_dn++; } else { n_up++; }
+        }
+        if (n_up == 0 || n_dn == 0) {
+            return false;
+        }
+    }
+    return true;
+}
+
 void ggml_cuda_moe_og_exact_begin(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
     const ggml_tensor * ids  = dst->src[0];
     ggml_tensor       * map  = dst->src[1];
@@ -833,13 +1183,18 @@ void ggml_cuda_moe_og_exact_begin(ggml_backend_cuda_context & ctx, ggml_tensor *
     const int n_slots    = p[2];
     const int n_used     = p[3];
     const int timeout_ms = p[4];
+    const bool proj_pipe = (p[8] & GGML_MOE_OG_EXACT_FLAG_PROJ_PIPE) != 0;
     int64_t ring_i = 0;
     memcpy(&ring_i, p + 6, sizeof(ring_i));
     auto * ring = (ggml_moe_og_ring *) (intptr_t) ring_i;
 
     const int n_ids    = (int) ggml_nelements(ids);
     const int n_expert = (int) map->ne[0];
+    const int n_rows   = (int) map->ne[1];
     const unsigned long long timeout_ns = (unsigned long long) (timeout_ms > 0 ? timeout_ms : 10000) * 1000000ULL;
+
+    moe_og_exact_banks banks = {};
+    GGML_ASSERT(exact_extract_banks(dst, n_slots, proj_pipe, banks));
 
     moe_og_exact_ctx_state * st = nullptr;
     {
@@ -875,24 +1230,22 @@ void ggml_cuda_moe_og_exact_begin(ggml_backend_cuda_context & ctx, ggml_tensor *
             n_used,
             (int32_t *) map->data,
             row,
+            n_rows,
             n_expert,
             n_slots,
             (unsigned long long *) ctrl->data,
             ring,
             layer,
             (int32_t *) dst->data,
-            timeout_ns);
+            timeout_ns,
+            banks,
+            proj_pipe ? 1 : 0);
     CUDA_CHECK(cudaGetLastError());
 
-    const ggml_tensor * down_bank = dst->src[3];
-    const bool proj_pipe = (down_bank != nullptr);
-    if (proj_pipe) {
-        GGML_ASSERT(down_bank->data != nullptr && ggml_nbytes(down_bank) > 0);
-    }
     const int n_blocks = exact_copy_blocks();
     if (proj_pipe) {
-        const unsigned long long down_lo = (unsigned long long) (uintptr_t) down_bank->data;
-        const unsigned long long down_hi = down_lo + (unsigned long long) ggml_nbytes(down_bank);
+        const unsigned long long down_lo = banks.base[0];
+        const unsigned long long down_hi = down_lo + (unsigned long long) banks.max_slots[0] * banks.stride[0];
         // Phase 0: copy up/gate slices first and signal ev_up_done so up_exps starts while down_exps still copies.
         k_moe_og_exact_copy<<<n_blocks, 128, 0, st->stream>>>(
                 (unsigned long long *) ctrl->data, ring, down_lo, down_hi, 0);
@@ -1020,16 +1373,33 @@ static __global__ void k_moe_og_exact_verify_publish(
         int n_ids,
         int n_used,
         int n_guaranteed,
-        const int32_t * __restrict__ map_base,
+        int32_t * map_base,
         int row,
+        int n_rows,
         int n_expert,
         int n_slots,
         unsigned long long * ctrl,
         ggml_moe_og_ring * ring,
         int layer,
         int32_t * __restrict__ out,
-        unsigned long long timeout_ns) {
+        unsigned long long timeout_ns,
+        moe_og_exact_banks banks) {
+    __shared__ int s_ids[GGML_MOE_OG_MAX_IDS];
+    __shared__ int s_upd[GGML_MOE_OG_MAX_UPD * 2];
+    __shared__ unsigned long long s_copy[GGML_MOE_OG_MAX_COPY * 3];
+    __shared__ int s_out[GGML_MOE_OG_MAX_IDS];
+    __shared__ int s_miss_tmp[GGML_MOE_OG_MAX_IDS];
+    __shared__ int s_miss_slot[GGML_MOE_OG_MAX_IDS];
     __shared__ unsigned long long s_seq;
+    __shared__ unsigned long long s_state;
+    __shared__ unsigned long long s_exp_up_bytes;
+    __shared__ unsigned long long s_exp_dn_bytes;
+    __shared__ int s_n_upd;
+    __shared__ int s_n_copy_rx;
+    __shared__ int s_has_out;
+    __shared__ int s_max_slot;
+    __shared__ int s_cov_ok;
+    __shared__ int s_plan_ok;
 
     const int t = threadIdx.x;
     const int32_t * map_row = map_base + (size_t) row * n_expert;
@@ -1038,21 +1408,43 @@ static __global__ void k_moe_og_exact_verify_publish(
     const bool valid = e >= 0 && e < n_expert;
     const int slot0 = valid ? exact_ld_volatile_i32((const int *) (map_row + e)) : -1;
     const bool active = valid && slot0 >= 0;
-    const int miss = __syncthreads_or(active && slot0 >= n_slots);
+    s_ids[t] = active ? e : -1;
+    __syncthreads();
+
+    bool first_occ = active;
+    if (first_occ) {
+        for (int j = 0; j < t; ++j) {
+            if (s_ids[j] == e) {
+                first_occ = false;
+                break;
+            }
+        }
+    }
+    const int n_misses_u = __syncthreads_count(first_occ && slot0 >= n_slots);
+    const int miss = n_misses_u > 0 ? 1 : 0;
 
     if (t == 0) {
         const unsigned long long seq = ctrl[0] + 1ULL;
         ctrl[0] = seq;
         ctrl[1] = seq;
-        s_seq   = seq;
+        s_seq          = seq;
+        s_state        = 0ULL;
+        s_n_upd        = 0;
+        s_n_copy_rx    = 0;
+        s_has_out      = 0;
+        s_max_slot     = n_slots + (int) ring->vstage_slots;
+        s_cov_ok       = 0;
+        s_plan_ok      = 0;
+        s_exp_up_bytes = 0ULL;
+        s_exp_dn_bytes = 0ULL;
 
         ggml_moe_og_rec * rec = &ring->rec[seq % GGML_MOE_OG_RING];
         *(volatile unsigned long long *) &rec->seq = 0ULL;
         __threadfence_system();
-        rec->layer   = layer;
-        rec->n_ids   = n_ids;
-        rec->n_used  = n_used;
-        rec->need    = miss ? 1 : 0;
+        rec->layer        = layer;
+        rec->n_ids        = n_ids;
+        rec->n_used       = n_used;
+        rec->need         = miss;
         rec->row          = row;
         rec->n_slots      = n_slots;
         rec->flags        = GGML_MOE_OG_REC_VERIFY;
@@ -1091,174 +1483,228 @@ static __global__ void k_moe_og_exact_verify_publish(
                     break;
                 }
             }
-            __threadfence_system();
+            if (state == 1ULL) {
+                __threadfence_system();
+            }
+            s_state     = state;
+            s_n_upd     = state == 1ULL ? max(0, min(exact_ld_relaxed_sys_i32(&rec->n_upd),  GGML_MOE_OG_MAX_UPD))  : 0;
+            s_n_copy_rx = state == 1ULL ? max(0, min(exact_ld_relaxed_sys_i32(&rec->n_copy), GGML_MOE_OG_MAX_COPY)) : 0;
+            s_has_out   = state == 1ULL ? exact_ld_relaxed_sys_i32(&rec->has_out_slots) : 0;
         }
         ctrl[2] = state;
     }
+    __syncthreads();
 
-    if (!miss && t < n_ids) {
-        out[t] = active ? slot0 : -1;
+    if (!miss) {
+        if (t < n_ids) {
+            out[t] = active ? slot0 : -1;
+        }
+        return;
+    }
+
+    const int n_upd     = s_n_upd;
+    const int n_copy    = s_n_copy_rx;
+    const int map_total = n_rows * n_expert;
+    int upd_bad = 0;
+    if (s_state == 1ULL) {
+        const ggml_moe_og_rec * rec = &ring->rec[seq % GGML_MOE_OG_RING];
+        if (n_upd > 0) {
+            const int * u32 = (const int *) rec->upd;
+            for (int i = t; i < n_upd * 2; i += blockDim.x) {
+                s_upd[i] = exact_ld_relaxed_sys_i32(u32 + i);
+            }
+        }
+        if (n_copy > 0) {
+            const unsigned long long * c64 = (const unsigned long long *) rec->copy;
+            for (int i = t; i < n_copy * 3; i += blockDim.x) {
+                s_copy[i] = exact_ld_relaxed_sys_u64(c64 + i);
+            }
+        }
+        if (s_has_out != 0 && t < n_ids) {
+            s_out[t] = exact_ld_relaxed_sys_i32(&rec->out_slots[t]);
+        }
+        __syncthreads();
+        for (int u = t; u < n_upd; u += blockDim.x) {
+            const int k = s_upd[2 * u];
+            if (k < 0 || k >= map_total) {
+                upd_bad = 1;
+            }
+        }
+    }
+    const int any_upd_bad = __syncthreads_or(upd_bad);
+
+    // Resolve each route against map_base overlaid with s_upd[] + out_slots[] BEFORE mutating map_base.
+    int bad_r = 0;
+    int resolved_slot = -1;
+    if (t < n_ids) {
+        int post_map = slot0;
+        if (active && s_state == 1ULL && any_upd_bad == 0) {
+            const int my_key = row * n_expert + e;
+            for (int u = 0; u < n_upd; ++u) {
+                if (s_upd[2 * u] == my_key) {
+                    post_map = s_upd[2 * u + 1];
+                }
+            }
+        }
+        if (s_state == 1ULL) {
+            if (s_has_out != 0) {
+                const int sl = s_out[t];
+                if (!active) {
+                    if (sl >= 0) { bad_r = 1; }
+                    resolved_slot = -1;
+                } else if (sl >= 0 && sl < n_slots) {
+                    if (post_map != sl) { bad_r = 1; }
+                    resolved_slot = sl;
+                } else if (sl >= n_slots && sl < s_max_slot) {
+                    if (post_map < n_slots) { bad_r = 1; }
+                    resolved_slot = sl;
+                } else {
+                    bad_r = 1;
+                    resolved_slot = -1;
+                }
+            } else {
+                if (active) {
+                    if (post_map < 0 || post_map >= n_slots) {
+                        bad_r = 1;
+                        resolved_slot = -1;
+                    } else {
+                        resolved_slot = post_map;
+                    }
+                } else {
+                    resolved_slot = -1;
+                }
+            }
+        }
+    }
+    // Check that duplicate expert IDs across rows resolve to the exact same slot.
+    s_miss_tmp[t] = (t < n_ids) ? resolved_slot : -2;
+    __syncthreads();
+    if (t < n_ids && active && s_state == 1ULL) {
+        for (int j = 0; j < n_ids; ++j) {
+            if (s_ids[j] == e && s_miss_tmp[j] != resolved_slot) {
+                bad_r = 1;
+                break;
+            }
+        }
+    }
+    const int any_route_bad = __syncthreads_or(bad_r);
+
+    if (t == 0) {
+        int nm = 0;
+        for (int i = 0; i < n_ids && nm < GGML_MOE_OG_MAX_IDS; ++i) {
+            // Re-check first occurrence & pre-update miss using s_ids / map_row
+            const int ei = s_ids[i];
+            if (ei < 0) {
+                continue;
+            }
+            bool first = true;
+            for (int j = 0; j < i; ++j) {
+                if (s_ids[j] == ei) { first = false; break; }
+            }
+            if (first && exact_ld_volatile_i32((const int *) (map_row + ei)) >= n_slots) {
+                s_miss_slot[nm++] = s_miss_tmp[i];
+            }
+        }
+    }
+    __syncthreads();
+
+    if (s_state == 1ULL && any_upd_bad == 0 && any_route_bad == 0) {
+        exact_validate_copy_descs_block(
+                s_copy, n_copy, s_miss_slot, n_misses_u, s_max_slot, banks, /*proj_pipe=*/0,
+                &s_cov_ok, &s_exp_up_bytes, &s_exp_dn_bytes);
+    }
+
+    if (t == 0) {
+        const bool ok = (s_state == 1ULL && any_upd_bad == 0 && any_route_bad == 0 && s_cov_ok != 0);
+        s_plan_ok = ok ? 1 : 0;
+        if (!ok) {
+            if (*(volatile unsigned long long *) &ring->error == 0ULL) {
+                *(volatile unsigned long long *) &ring->error = seq;
+            }
+            __threadfence_system();
+            ctrl[2] = 2ULL; // abort k_moe_og_exact_verify_apply (zero bogus copies)
+        }
+    }
+    __syncthreads();
+
+    if (s_plan_ok != 0 && n_upd > 0) {
+        for (int u = t; u < n_upd; u += blockDim.x) {
+            map_base[s_upd[2 * u]] = s_upd[2 * u + 1];
+        }
+        __syncthreads();
+    }
+
+    if (t < n_ids) {
+        if (s_plan_ok != 0) {
+            out[t] = active ? resolved_slot : -1;
+        } else {
+            out[t] = active ? ((slot0 >= 0 && slot0 < n_slots) ? slot0 : 0) : -1;
+        }
     }
 }
 
 __launch_bounds__(128, 4)
 static __global__ void k_moe_og_exact_verify_apply(
-        const int32_t * __restrict__ ids,
-        int n_ids,
-        int32_t * map_base,
-        int row,
-        int n_expert,
-        int n_slots,
         const unsigned long long * __restrict__ ctrl,
-        ggml_moe_og_ring * ring,
-        int32_t * __restrict__ out) {
+        const ggml_moe_og_ring * __restrict__ ring) {
     __shared__ unsigned long long s_copy[GGML_MOE_OG_MAX_COPY * 3];
-    __shared__ int s_upd[GGML_MOE_OG_MAX_UPD * 2];
-    __shared__ int s_out[GGML_MOE_OG_MAX_IDS];
     __shared__ int s_n_copy;
-    __shared__ int s_n_upd;
-    __shared__ int s_has_out;
-    __shared__ int s_max_slot;
 
-    const unsigned long long state = ctrl[2];
-    if (state == 0ULL) {
-        return; // all hits already emitted by k_moe_og_exact_verify_publish
+    if (ctrl[2] != 1ULL) {
+        return; // all hits (0) or error/timeout (2): zero copies
     }
 
     const unsigned long long seq = ctrl[1];
     const ggml_moe_og_rec * rec = &ring->rec[seq % GGML_MOE_OG_RING];
     const int t = threadIdx.x;
 
-    if (state == 1ULL) {
-        if (t == 0) {
-            s_n_copy   = max(0, min(rec->n_copy, GGML_MOE_OG_MAX_COPY));
-            s_n_upd    = max(0, min(rec->n_upd,  GGML_MOE_OG_MAX_UPD));
-            s_has_out  = rec->has_out_slots;
-            s_max_slot = n_slots + (int) ring->vstage_slots;
-        }
-        __syncthreads();
-
-        const int n_copy = s_n_copy;
-        const unsigned long long * c64 = (const unsigned long long *) rec->copy;
-        for (int i = t; i < n_copy * 3; i += blockDim.x) {
-            s_copy[i] = c64[i];
-        }
-        if (blockIdx.x == 0) {
-            const int n_upd = s_n_upd;
-            const int * u32 = (const int *) rec->upd;
-            for (int i = t; i < n_upd * 2; i += blockDim.x) {
-                s_upd[i] = u32[i];
-            }
-            if (s_has_out != 0 && t < n_ids) {
-                s_out[t] = rec->out_slots[t];
-            }
-        }
-        __syncthreads();
-
-        const size_t step = (size_t) gridDim.x * blockDim.x;
-        const size_t i0   = (size_t) blockIdx.x * blockDim.x + t;
-        for (int c = 0; c < n_copy; ++c) {
-            const char * src   = (const char *) (uintptr_t) s_copy[3 * c + 0];
-            char       * dst   = (char *)       (uintptr_t) s_copy[3 * c + 1];
-            const size_t bytes = (size_t)                   s_copy[3 * c + 2];
-            if ((((uintptr_t) src | (uintptr_t) dst | bytes) & 15u) == 0u) {
-                const int4 * __restrict__ s4 = (const int4 *) src;
-                int4       * __restrict__ d4 = (int4 *)       dst;
-                const size_t n16 = bytes >> 4;
-                size_t i = i0;
-                for (; n16 > 3 * step && i < n16 - 3 * step; i += 4 * step) {
-                    const int4 v0 = exact_ldcs_i4(s4 + i);
-                    const int4 v1 = exact_ldcs_i4(s4 + i + step);
-                    const int4 v2 = exact_ldcs_i4(s4 + i + 2 * step);
-                    const int4 v3 = exact_ldcs_i4(s4 + i + 3 * step);
-                    d4[i]            = v0;
-                    d4[i + step]     = v1;
-                    d4[i + 2 * step] = v2;
-                    d4[i + 3 * step] = v3;
-                }
-                for (; n16 > step && i < n16 - step; i += 2 * step) {
-                    const int4 v0 = exact_ldcs_i4(s4 + i);
-                    const int4 v1 = exact_ldcs_i4(s4 + i + step);
-                    d4[i]        = v0;
-                    d4[i + step] = v1;
-                }
-                for (; i < n16; i += step) {
-                    d4[i] = exact_ldcs_i4(s4 + i);
-                }
-            } else {
-                for (size_t i = i0; i < bytes; i += step) {
-                    dst[i] = src[i];
-                }
-            }
-        }
-
-        if (blockIdx.x == 0) {
-            const int n_upd = s_n_upd;
-            for (int u = t; u < n_upd; u += blockDim.x) {
-                map_base[s_upd[2 * u]] = s_upd[2 * u + 1]; // permanent admissions/evictions only
-            }
-            __syncthreads();
-            // B2: validate EVERY active verify route against its resolved slot & staging ownership BEFORE clamping.
-            int bad_r = 0;
-            int out_v = -1;
-            if (t < n_ids) {
-                const int e = ids[t];
-                const bool valid = e >= 0 && e < n_expert;
-                const int map_slot = valid ? map_base[(size_t) row * n_expert + e] : -1;
-                const bool active = valid && map_slot >= 0;
-                if (s_has_out != 0) {
-                    const int slot = s_out[t];
-                    if (!active) {
-                        if (slot >= 0) { bad_r = 1; }
-                        out_v = -1;
-                    } else if (slot >= 0 && slot < n_slots) {
-                        if (map_slot != slot || s_n_copy <= 0) { bad_r = 1; }
-                        out_v = slot;
-                    } else if (slot >= n_slots && slot < s_max_slot) {
-                        if (s_n_copy <= 0 || map_slot < n_slots) { bad_r = 1; }
-                        out_v = slot;
-                    } else {
-                        bad_r = 1;
-                        out_v = 0;
-                    }
-                } else {
-                    if (active) {
-                        if (map_slot < 0 || map_slot >= n_slots || s_n_copy <= 0) {
-                            bad_r = 1;
-                            out_v = 0;
-                        } else {
-                            out_v = map_slot;
-                        }
-                    } else {
-                        out_v = -1;
-                    }
-                }
-            }
-            const int n_bad = __syncthreads_count(bad_r);
-            if (t == 0 && n_bad > 0) {
-                if (*(volatile unsigned long long *) &ring->error == 0ULL) {
-                    *(volatile unsigned long long *) &ring->error = seq;
-                }
-                __threadfence_system();
-            }
-            if (t < n_ids) {
-                out[t] = out_v;
-            }
-        }
-        return;
+    if (t == 0) {
+        s_n_copy = max(0, min(rec->n_copy, GGML_MOE_OG_MAX_COPY));
     }
+    __syncthreads();
 
-    // state == 2ULL (timeout): emit safe in-range fallback slots; ring->error aborts at result boundary.
-    if (blockIdx.x == 0 && t < n_ids) {
-        const int e = ids[t];
-        int slot = -1;
-        if (e >= 0 && e < n_expert) {
-            slot = map_base[(size_t) row * n_expert + e];
-            if (slot >= n_slots) {
-                slot = 0;
+    const int n_copy = s_n_copy;
+    const unsigned long long * c64 = (const unsigned long long *) rec->copy;
+    for (int i = t; i < n_copy * 3; i += blockDim.x) {
+        s_copy[i] = c64[i];
+    }
+    __syncthreads();
+
+    const size_t step = (size_t) gridDim.x * blockDim.x;
+    const size_t i0   = (size_t) blockIdx.x * blockDim.x + t;
+    for (int c = 0; c < n_copy; ++c) {
+        const char * src   = (const char *) (uintptr_t) s_copy[3 * c + 0];
+        char       * dst   = (char *)       (uintptr_t) s_copy[3 * c + 1];
+        const size_t bytes = (size_t)                   s_copy[3 * c + 2];
+        if ((((uintptr_t) src | (uintptr_t) dst | bytes) & 15u) == 0u) {
+            const int4 * __restrict__ s4 = (const int4 *) src;
+            int4       * __restrict__ d4 = (int4 *)       dst;
+            const size_t n16 = bytes >> 4;
+            size_t i = i0;
+            for (; n16 > 3 * step && i < n16 - 3 * step; i += 4 * step) {
+                const int4 v0 = exact_ldcs_i4(s4 + i);
+                const int4 v1 = exact_ldcs_i4(s4 + i + step);
+                const int4 v2 = exact_ldcs_i4(s4 + i + 2 * step);
+                const int4 v3 = exact_ldcs_i4(s4 + i + 3 * step);
+                d4[i]            = v0;
+                d4[i + step]     = v1;
+                d4[i + 2 * step] = v2;
+                d4[i + 3 * step] = v3;
+            }
+            for (; n16 > step && i < n16 - step; i += 2 * step) {
+                const int4 v0 = exact_ldcs_i4(s4 + i);
+                const int4 v1 = exact_ldcs_i4(s4 + i + step);
+                d4[i]        = v0;
+                d4[i + step] = v1;
+            }
+            for (; i < n16; i += step) {
+                d4[i] = exact_ldcs_i4(s4 + i);
+            }
+        } else {
+            for (size_t i = i0; i < bytes; i += step) {
+                dst[i] = src[i];
             }
         }
-        out[t] = slot;
     }
 }
 
@@ -1280,7 +1726,11 @@ void ggml_cuda_moe_og_exact_verify(ggml_backend_cuda_context & ctx, ggml_tensor 
 
     const int n_ids    = (int) ggml_nelements(ids);
     const int n_expert = (int) map->ne[0];
+    const int n_rows   = (int) map->ne[1];
     const unsigned long long timeout_ns = (unsigned long long) (timeout_ms > 0 ? timeout_ms : 10000) * 1000000ULL;
+
+    moe_og_exact_banks banks = {};
+    GGML_ASSERT(exact_extract_banks(dst, n_slots, /*proj_pipe=*/false, banks));
 
     // Defense-in-depth: join any stray pending exact-PF copy stream owned by THIS context before mutating map/bank.
     if (moe_og_exact_ctx_state * st = exact_find_state(&ctx)) {
@@ -1299,26 +1749,21 @@ void ggml_cuda_moe_og_exact_verify(ggml_backend_cuda_context & ctx, ggml_tensor 
             n_ids,
             n_used,
             n_guaranteed,
-            (const int32_t *) map->data,
+            (int32_t *) map->data,
             row,
+            n_rows,
             n_expert,
             n_slots,
             (unsigned long long *) ctrl->data,
             ring,
             layer,
             (int32_t *) dst->data,
-            timeout_ns);
+            timeout_ns,
+            banks);
     CUDA_CHECK(cudaGetLastError());
 
     k_moe_og_exact_verify_apply<<<32, 128, 0, ctx.stream()>>>(
-            (const int32_t *) ids->data,
-            n_ids,
-            (int32_t *) map->data,
-            row,
-            n_expert,
-            n_slots,
             (const unsigned long long *) ctrl->data,
-            ring,
-            (int32_t *) dst->data);
+            ring);
     CUDA_CHECK(cudaGetLastError());
 }

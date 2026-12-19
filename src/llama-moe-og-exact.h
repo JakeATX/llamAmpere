@@ -56,10 +56,11 @@ static inline void llama_moe_og_exact_cpu_pause() {
 }
 
 // Build EXACT_BEGIN node (op_mode == 2): runs right after exact router top-k before attention.
-// Forks high-priority copy stream, plans via host ClassLRU, copies ONLY non-resident experts into
-// permanent cache slots, updates device map, writes begin_slots [n_ids], and records ev_done.
-// When `down_bank` (optional, src[3]) is non-null, splits the copy phase into up/gate -> ev_up_done
-// followed by down -> ev_done for projection-level pipelining (Section 7.3).
+// Forks high-priority copy stream, plans via host ClassLRU, validates complete non-overlapping projection
+// coverage against attached bank tensors src[3..5] (down_bank, up_bank, optional gate_bank), copies ONLY
+// non-resident experts into permanent cache slots, updates device map, writes begin_slots [n_ids], and
+// records ev_done. When proj_pipe is true (op_params[8] & GGML_MOE_OG_EXACT_FLAG_PROJ_PIPE), splits the copy
+// phase into up/gate -> ev_up_done followed by down -> ev_done for projection-level pipelining (Section 7.3).
 ggml_tensor * llama_moe_og_exact_build_begin(
         ggml_context * ctx,
         ggml_tensor  * ids,
@@ -71,7 +72,10 @@ ggml_tensor * llama_moe_og_exact_build_begin(
         int32_t        n_slots,
         int32_t        n_used,
         int32_t        timeout_ms,
-        ggml_tensor  * down_bank = nullptr);
+        ggml_tensor  * down_bank = nullptr,
+        ggml_tensor  * up_bank   = nullptr,
+        ggml_tensor  * gate_bank = nullptr,
+        bool           proj_pipe = false);
 
 // Build EXACT_WAIT node (op_mode == 3): runs right before routed MUL_MAT_ID (after mixer + shared expert).
 // Waits on ev_done on the compute stream, verifies slots < n_slots, updates exact-PF counters,
@@ -136,7 +140,45 @@ ggml_tensor * llama_moe_og_exact_build_verify(
         int32_t        n_slots,
         int32_t        n_used,
         int32_t        timeout_ms,
-        int32_t        n_guaranteed = 1);
+        int32_t        n_guaranteed = 1,
+        ggml_tensor  * down_bank = nullptr,
+        ggml_tensor  * up_bank   = nullptr,
+        ggml_tensor  * gate_bank = nullptr);
+
+// Per-projection bank geometry for complete non-overlapping copy span validation (Blocker #3).
+static constexpr int32_t LLAMA_MOE_OG_EXACT_MAX_BANKS = 3;
+
+struct llama_moe_og_proj_geom {
+    uint64_t bank_base   = 0; // device address of projection bank tensor
+    uint64_t bank_stride = 0; // bytes per expert slot in bank (== expert_size)
+    int32_t  max_slots   = 0; // total slots in bank (permanent + tail/staging)
+    uint64_t host_base   = 0; // optional device alias of host expert base (0 when ram_tier active)
+    uint64_t host_stride = 0; // bytes per expert in host tensor (w->nb[2])
+    uint64_t host_bytes  = 0; // total byte length of host expert tensor (for exact map_alias lookup)
+    bool     is_down     = false;
+};
+
+struct llama_moe_og_layer_geom {
+    int32_t                n_proj = 0;
+    llama_moe_og_proj_geom proj[LLAMA_MOE_OG_EXACT_MAX_BANKS];
+};
+
+struct llama_moe_og_expected_fill {
+    int32_t expert = -1;
+    int32_t slot   = -1;
+};
+
+// Validate that `copies[0..n_copy)` provide complete, non-overlapping source and destination span coverage
+// for every planned (expert, slot) in `fills[0..n_fills)` across every projection in `geom` (accounting for
+// coalesced multi-slot runs). Rejects missing up/down projections, duplicate descriptors, overlapping src/dst
+// spans, partial/truncated slices, wrong destination slots, extra copies, and source-address mismatches.
+bool llama_moe_og_validate_copy_coverage(
+        const llama_moe_og_layer_geom    & geom,
+        const llama_moe_og_expected_fill * fills,
+        int32_t                            n_fills,
+        const ggml_moe_og_copy           * copies,
+        int32_t                            n_copy,
+        bool                               require_split_phases = false);
 
 // Per-expert verify execution classification (B5: separates execution residency from permanent learning).
 enum llama_moe_og_verify_action : uint8_t {

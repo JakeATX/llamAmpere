@@ -46,6 +46,9 @@ extern "C" {
 // ggml_moe_og_rec.flags bits
 #define GGML_MOE_OG_REC_VERIFY 1 // verify-aware admission: host may return temporary staging slots in out_slots[]
 
+// op_params[8] flag bits for EXACT_BEGIN / EXACT_WAIT / EXACT_WAIT_UP / EXACT_WAIT_DOWN
+#define GGML_MOE_OG_EXACT_FLAG_PROJ_PIPE 1 // projection-level pipelining (up/gate -> ev_up_done, down -> ev_done)
+
 // Counters for exact router-first overlapped miss copy (LLAMA_NANO_EXACT_PF=1), stored in pinned mapped host memory.
 // All fields are written by a single serialized GPU thread per layer visit (strictly ordered by ev_fork / ev_up_done / ev_done).
 struct ggml_moe_og_exact_stats {
@@ -169,7 +172,8 @@ struct ggml_moe_og_ring {
 //   [0] sequence counter, [1] current lookup seq, [2] state (0 all hits, 1 served miss, 2 error/timeout),
 //   [3] legacy PF seq, [4] legacy PF stamp / exact-PF t_up_done, [5] exact-PF t_begin, [6] exact-PF t_copy/t_cpdone,
 //   [7] exact-PF (n_misses_u | cta_done<<32), [8] exact-PF pre-clamp unresolved count,
-//   [9] exact-PF t_arrive_up, [10] exact-PF t_arrive_dn, [11] exact-PF copied_descs_layer, [12] exact-PF copied_bytes_layer
+//   [9] exact-PF t_arrive_up, [10] exact-PF t_arrive_dn, [11] exact-PF copied_descs_layer, [12] exact-PF copied_bytes_layer,
+//   [13] exact-PF (up_covered_experts | dn_covered_experts<<32), [14] exact-PF exp_up_bytes, [15] exact-PF exp_dn_bytes
 #define GGML_MOE_OG_CTRL_BYTES 128
 
 // Host-side atomics on the ring words: release store, acquire load, acquire fence, and set-if-zero (seq_cst).

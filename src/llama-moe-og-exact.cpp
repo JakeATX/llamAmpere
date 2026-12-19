@@ -4,6 +4,7 @@
 #include "llama-moe-og-exact.h"
 #include "llama-impl.h"
 
+#include <algorithm>
 #include <cstdlib>
 #include <cstring>
 
@@ -92,9 +93,22 @@ ggml_tensor * llama_moe_og_exact_build_begin(
         int32_t        n_slots,
         int32_t        n_used,
         int32_t        timeout_ms,
-        ggml_tensor  * down_bank) {
-    return build_exact_node(ctx, ids, map, ctrl, ring_dev, row, layer, n_slots, n_used, timeout_ms,
+        ggml_tensor  * down_bank,
+        ggml_tensor  * up_bank,
+        ggml_tensor  * gate_bank,
+        bool           proj_pipe) {
+    if (proj_pipe && (down_bank == nullptr || (up_bank == nullptr && gate_bank == nullptr))) {
+        return nullptr;
+    }
+    ggml_tensor * node = build_exact_node(ctx, ids, map, ctrl, ring_dev, row, layer, n_slots, n_used, timeout_ms,
             GGML_MOE_OG_MODE_EXACT_BEGIN, down_bank);
+    if (node != nullptr) {
+        node->src[4] = up_bank;
+        node->src[5] = gate_bank;
+        const int32_t flags = proj_pipe ? GGML_MOE_OG_EXACT_FLAG_PROJ_PIPE : 0;
+        memcpy((int32_t *) node->op_params + 8, &flags, sizeof(flags));
+    }
+    return node;
 }
 
 ggml_tensor * llama_moe_og_exact_build_wait(
@@ -155,14 +169,158 @@ ggml_tensor * llama_moe_og_exact_build_verify(
         int32_t        n_slots,
         int32_t        n_used,
         int32_t        timeout_ms,
-        int32_t        n_guaranteed) {
+        int32_t        n_guaranteed,
+        ggml_tensor  * down_bank,
+        ggml_tensor  * up_bank,
+        ggml_tensor  * gate_bank) {
     ggml_tensor * node = build_exact_node(ctx, ids, map, ctrl, ring_dev, row, layer, n_slots, n_used, timeout_ms,
-            GGML_MOE_OG_MODE_EXACT_VERIFY);
+            GGML_MOE_OG_MODE_EXACT_VERIFY, down_bank);
     if (node != nullptr) {
+        node->src[4] = up_bank;
+        node->src[5] = gate_bank;
         const int32_t guar = n_guaranteed > 0 ? n_guaranteed : 1;
         memcpy((int32_t *) node->op_params + 8, &guar, sizeof(guar));
     }
     return node;
+}
+
+bool llama_moe_og_validate_copy_coverage(
+        const llama_moe_og_layer_geom    & geom,
+        const llama_moe_og_expected_fill * fills,
+        int32_t                            n_fills,
+        const ggml_moe_og_copy           * copies,
+        int32_t                            n_copy,
+        bool                               require_split_phases) {
+    if (n_fills < 0 || n_fills > GGML_MOE_OG_MAX_IDS || n_copy < 0 || n_copy > GGML_MOE_OG_MAX_COPY) {
+        return false;
+    }
+    if (n_fills == 0) {
+        return n_copy == 0;
+    }
+    if (!fills || !copies || n_copy == 0 || geom.n_proj <= 0 || geom.n_proj > LLAMA_MOE_OG_EXACT_MAX_BANKS) {
+        return false;
+    }
+    // Distinct valid (expert, slot) targets
+    for (int32_t i = 0; i < n_fills; ++i) {
+        if (fills[i].expert < 0 || fills[i].slot < 0) {
+            return false;
+        }
+        for (int32_t j = 0; j < i; ++j) {
+            if (fills[j].expert == fills[i].expert || fills[j].slot == fills[i].slot) {
+                return false;
+            }
+        }
+    }
+    // Validate bank geometry & pairwise non-overlap of projection banks
+    struct span_u64 { uint64_t lo; uint64_t hi; };
+    span_u64 bank_spans[LLAMA_MOE_OG_EXACT_MAX_BANKS];
+    int32_t n_up_proj = 0;
+    int32_t n_dn_proj = 0;
+    for (int32_t p = 0; p < geom.n_proj; ++p) {
+        const llama_moe_og_proj_geom & g = geom.proj[p];
+        if (g.bank_base == 0 || g.bank_stride == 0 || g.max_slots <= 0) {
+            return false;
+        }
+        const uint64_t total = (uint64_t) g.max_slots * g.bank_stride;
+        if (total / g.bank_stride != (uint64_t) g.max_slots || g.bank_base + total <= g.bank_base) {
+            return false;
+        }
+        bank_spans[p] = { g.bank_base, g.bank_base + total };
+        if (g.is_down) { n_dn_proj++; } else { n_up_proj++; }
+        for (int32_t q = 0; q < p; ++q) {
+            if (bank_spans[p].lo < bank_spans[q].hi && bank_spans[q].lo < bank_spans[p].hi) {
+                return false;
+            }
+        }
+    }
+    if (require_split_phases && (n_up_proj == 0 || n_dn_proj == 0)) {
+        return false;
+    }
+
+    // Validate non-zero, non-wrapping, pairwise non-overlapping source AND destination spans
+    span_u64 src_spans[GGML_MOE_OG_MAX_COPY];
+    span_u64 dst_spans[GGML_MOE_OG_MAX_COPY];
+    for (int32_t c = 0; c < n_copy; ++c) {
+        const uint64_t s = copies[c].src;
+        const uint64_t d = copies[c].dst;
+        const uint64_t b = copies[c].bytes;
+        if (s == 0 || d == 0 || b == 0 || s + b <= s || d + b <= d) {
+            return false;
+        }
+        src_spans[c] = { s, s + b };
+        dst_spans[c] = { d, d + b };
+    }
+    auto by_lo = [](const span_u64 & a, const span_u64 & b) {
+        return a.lo != b.lo ? a.lo < b.lo : a.hi < b.hi;
+    };
+    std::sort(src_spans, src_spans + n_copy, by_lo);
+    std::sort(dst_spans, dst_spans + n_copy, by_lo);
+    for (int32_t c = 1; c < n_copy; ++c) {
+        if (src_spans[c].lo < src_spans[c - 1].hi || dst_spans[c].lo < dst_spans[c - 1].hi) {
+            return false;
+        }
+    }
+
+    // Per-projection exact slot coverage (accounting for coalesced multi-slot runs)
+    uint64_t cov[LLAMA_MOE_OG_EXACT_MAX_BANKS] = {};
+    for (int32_t c = 0; c < n_copy; ++c) {
+        const uint64_t s = copies[c].src;
+        const uint64_t d = copies[c].dst;
+        const uint64_t b = copies[c].bytes;
+        int32_t p_hit = -1;
+        for (int32_t p = 0; p < geom.n_proj; ++p) {
+            if (d >= bank_spans[p].lo && d + b <= bank_spans[p].hi) {
+                p_hit = p;
+                break;
+            }
+        }
+        if (p_hit < 0) {
+            return false;
+        }
+        const llama_moe_og_proj_geom & g = geom.proj[p_hit];
+        const uint64_t off = d - g.bank_base;
+        if ((off % g.bank_stride) != 0ULL || (b % g.bank_stride) != 0ULL) {
+            return false;
+        }
+        const uint64_t slot0 = off / g.bank_stride;
+        const uint64_t k_run = b / g.bank_stride;
+        if (k_run == 0ULL || slot0 + k_run > (uint64_t) g.max_slots) {
+            return false;
+        }
+        for (uint64_t j = 0; j < k_run; ++j) {
+            const int32_t sl = (int32_t) (slot0 + j);
+            int32_t m_hit = -1;
+            for (int32_t m = 0; m < n_fills; ++m) {
+                if (fills[m].slot == sl) {
+                    m_hit = m;
+                    break;
+                }
+            }
+            if (m_hit < 0) {
+                return false; // wrong-slot or unplanned extra copy
+            }
+            const uint64_t bit = 1ULL << m_hit;
+            if ((cov[p_hit] & bit) != 0ULL) {
+                return false; // duplicate slot coverage
+            }
+            if (g.host_base != 0ULL) {
+                const uint64_t exp_src = g.host_base + (uint64_t) fills[m_hit].expert * g.host_stride;
+                const uint64_t act_src = s + j * g.bank_stride;
+                if (act_src != exp_src) {
+                    return false; // source-address mismatch (wrong expert or invalid coalescing)
+                }
+            }
+            cov[p_hit] |= bit;
+        }
+    }
+
+    const uint64_t want_mask = (n_fills == 64) ? ~0ULL : ((1ULL << n_fills) - 1ULL);
+    for (int32_t p = 0; p < geom.n_proj; ++p) {
+        if (cov[p] != want_mask) {
+            return false;
+        }
+    }
+    return true;
 }
 
 int32_t llama_moe_og_verify_classify(
