@@ -67,7 +67,7 @@ sanitize)
 onegraph)
     # BASE_BIN must contain the same test driver linked to the unmodified baseline libraries.
     export LLAMA_MOE_ONEGRAPH=1 LLAMA_M5_MOE_FUSED=0 LLAMA_M5_GDP_FUSED=0 LLAMA_M5_SMQA=0 NEMOCHONK_FP8_ROUND=1
-    export GGML_CUDA_PATH_LOG=3 GGML_CUDA_GRAPH_LOG=1
+    export GGML_CUDA_PATH_LOG=3 GGML_CUDA_GRAPH_LOG=1 GGML_CUDA_GRAPH_WARMUP=2 GGML_TEST_REQUIRE_GRAPH_REPLAY=1
     for run in base off on; do
         dir=$bin
         flag=0
@@ -84,8 +84,9 @@ onegraph)
     for type in mxfp4 aif25_v3; do
         for dims in 768,4096 4096,768; do
             for n in {1..8}; do
-                if [[ $type == mxfp4 && $n == 8 ]]; then continue; fi
-                grep -Eq "PATHFAM fam=nano-mmid2 op=mul_mat_id type=$type .* nx=$n tensor=moe_cache[.].* ne=$dims," "$out/on.log"
+                family=nano-mmid2
+                if [[ $type == mxfp4 && $n == 8 ]]; then family=mmq-id; fi
+                grep -Eq "PATHFAM fam=$family op=mul_mat_id type=$type .* nx=$n tensor=moe_cache[.].* ne=$dims," "$out/on.log"
             done
         done
     done

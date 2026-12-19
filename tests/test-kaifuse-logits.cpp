@@ -7,6 +7,7 @@
 // usage: test-kaifuse-logits MODEL OUT [n_tokens=256]
 // --onegraph reads whitespace-separated token IDs for the 97638-token prompt and a fixed continuation.
 #include "common.h"
+#include "ggml-backend.h"
 #include "llama.h"
 
 #include <algorithm>
@@ -26,6 +27,10 @@ int main(int argc, char ** argv) {
     }
     constexpr int prompt = 97638;
     constexpr int context = 104448;
+    const char * replay = std::getenv("GGML_TEST_REQUIRE_GRAPH_REPLAY");
+    const bool require_replay = onegraph && replay && std::atoi(replay) != 0;
+    // Five calls allow a padding change while retaining three consecutive calls at one shape.
+    const int repeats = require_replay ? 5 : 1;
     std::vector<llama_token> toks;
     if (onegraph) {
         const char * enabled = std::getenv("LLAMA_MOE_ONEGRAPH");
@@ -41,13 +46,24 @@ int main(int argc, char ** argv) {
             }
             toks.push_back(token);
         }
-        if (input.bad() || toks.size() < prompt + 36) {
-            std::fprintf(stderr, "expected 97638 prompt IDs and at least 36 continuation IDs\n");
+        if (input.bad() || toks.size() < (size_t) (prompt + 36 * repeats)) {
+            std::fprintf(stderr, "expected 97638 prompt IDs and at least %d continuation IDs\n", 36 * repeats);
             return 2;
         }
     }
     const int n_tok = onegraph ? (int) toks.size() : (argc > 3 ? std::atoi(argv[3]) : 256);
     llama_backend_init();
+    using replay_count_fn = uint64_t (*)();
+    replay_count_fn replay_count = nullptr;
+    if (require_replay) {
+        auto * reg = ggml_backend_reg_by_name("CUDA");
+        replay_count = reg ? (replay_count_fn) ggml_backend_reg_get_proc_address(reg, "ggml_cuda_graph_replay_count") : nullptr;
+        if (!replay_count) {
+            std::fprintf(stderr, "missing graph replay counter\n");
+            llama_backend_free();
+            return 1;
+        }
+    }
     llama_model_params mp = llama_model_default_params();
     mp.n_gpu_layers = 999;
     llama_model_tensor_buft_override overrides[2] = {};
@@ -84,6 +100,7 @@ int main(int argc, char ** argv) {
     if (!out) {
         return 1;
     }
+    bool replay_ok = true;
     for (int width : { 64, 1, 2, 3, 4, 5, 8 }) {
         llama_context_params cp = llama_context_default_params();
         cp.n_ctx = onegraph ? context : 4096;
@@ -140,8 +157,20 @@ int main(int argc, char ** argv) {
             while (pos < pre) {
                 run(std::min(1024, pre - pos), false);
             }
+            uint64_t replays[9] = {};
             for (int step = 1; pos < n_tok; step = step % 8 + 1) {
-                run(std::min(step, n_tok - pos), true);
+                for (int i = 0; i < repeats && pos < n_tok; ++i) {
+                    const int n = std::min(step, n_tok - pos);
+                    const uint64_t before = replay_count ? replay_count() : 0;
+                    run(n, true);
+                    if (replay_count && n == step) {
+                        replays[step] += replay_count() - before;
+                    }
+                }
+            }
+            for (int step = 1; require_replay && step <= 8; ++step) {
+                std::fprintf(stderr, "decode width=%d graph_replays=%llu\n", step, (unsigned long long) replays[step]);
+                replay_ok &= replays[step] != 0;
             }
         } else {
             run(pre, false);
@@ -161,5 +190,5 @@ int main(int argc, char ** argv) {
     const int close_status = std::fclose(out);
     llama_model_free(model);
     llama_backend_free();
-    return write_ok && close_status == 0 ? 0 : 1;
+    return replay_ok && write_ok && close_status == 0 ? 0 : 1;
 }
