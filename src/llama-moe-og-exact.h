@@ -51,6 +51,10 @@ int32_t llama_moe_og_effective_verify_prefix(
         int32_t n_expert_used,
         int32_t vstage_slots);
 
+// True when LLAMA_NANO_EXACT_PF=1 AND LLAMA_NANO_EXACT_PF_PROFILE=1 (default OFF: omits per-layer 1-thread
+// arrival markers and optional timing instrumentation so production decode incurs zero profiling launch overhead).
+bool llama_moe_og_exact_profile_enabled();
+
 // Optional copy CTA count override: LLAMA_NANO_EXACT_PF_BLOCKS (default 16, clamped to [1, 64]).
 int32_t llama_moe_og_exact_blocks();
 

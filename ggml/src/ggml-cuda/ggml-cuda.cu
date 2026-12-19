@@ -8622,7 +8622,8 @@ static void ggml_cuda_graph_instantiate(
         ggml_cuda_graph * graph,
         const ggml_backend_cuda_context * cuda_ctx = nullptr,
         uint64_t graph_key = 0) {
-    const bool use_exact_prio = ggml_cuda_moe_og_exact_ctx_has_graph(cuda_ctx);
+    const bool use_exact_prio = ggml_cuda_moe_og_exact_ctx_has_graph(cuda_ctx) ||
+            ggml_cuda_moe_og_exact_graph_key_has_prio(cuda_ctx, graph_key);
     const bool log_on  = ggml_cuda_graph_log_on();
     const bool measure = cuda_ctx != nullptr && ggml_cuda_graph_mem_should_measure(cuda_ctx, graph_key);
     if (!log_on && !measure) {
@@ -8686,7 +8687,7 @@ static void ggml_cuda_graph_update_executable(ggml_backend_cuda_context * cuda_c
         (void)cudaGetLastError();
         CUDA_CHECK(cudaGraphExecDestroy(graph->instance));
         graph->instance = nullptr;
-        ggml_cuda_graph_instantiate(graph, cuda_ctx);
+        ggml_cuda_graph_instantiate(graph, cuda_ctx, graph_key);
     } else {
         GGML_ASSERT(stat == cudaSuccess);
     }
@@ -9158,10 +9159,12 @@ static void ggml_cuda_graph_share_detach(ggml_cuda_graph * graph) {
 // update the shared executable to this graph's parameters (graph->instance then points at it). An executable a failed
 // update destroyed is re-created here from this graph's own capture. When the update fails, the executable is destroyed
 // (its contents are unknown, as upstream treats a failed update; the next holder re-creates it) and false is returned.
-static bool ggml_cuda_graph_share_update(ggml_cuda_graph * graph) {
+static bool ggml_cuda_graph_share_update(const ggml_backend_cuda_context * cuda_ctx, ggml_cuda_graph * graph, uint64_t graph_key) {
     ggml_cuda_graph_shared_exec * sx = graph->share.get();
     if (sx->exec == nullptr) {
-        ggml_cuda_graph_instantiate_exec(&sx->exec, graph->graph);
+        const bool use_exact_prio = ggml_cuda_moe_og_exact_ctx_has_graph(cuda_ctx) ||
+                ggml_cuda_moe_og_exact_graph_key_has_prio(cuda_ctx, graph_key);
+        ggml_cuda_graph_instantiate_exec(&sx->exec, graph->graph, use_exact_prio);
         sx->loaded_id   = graph->share_id;
         graph->instance = sx->exec;
         g_graph_share_stats.recreated++;
@@ -9192,7 +9195,7 @@ static bool ggml_cuda_graph_share_update(ggml_cuda_graph * graph) {
 
 // before a launch without a capture: make the shared executable hold this graph's parameters; when that fails the graph
 // gets a private executable
-static void ggml_cuda_graph_share_load(ggml_cuda_graph * graph, uint64_t graph_key) {
+static void ggml_cuda_graph_share_load(const ggml_backend_cuda_context * cuda_ctx, ggml_cuda_graph * graph, uint64_t graph_key) {
     if (!graph->share) {
         return;
     }
@@ -9200,12 +9203,12 @@ static void ggml_cuda_graph_share_load(ggml_cuda_graph * graph, uint64_t graph_k
         graph->instance = graph->share->exec; // another holder may have re-created it
         return;
     }
-    if (ggml_cuda_graph_share_update(graph)) {
+    if (ggml_cuda_graph_share_update(cuda_ctx, graph, graph_key)) {
         return;
     }
     const uint64_t cls = graph->share_class;
     ggml_cuda_graph_share_detach(graph);
-    ggml_cuda_graph_instantiate(graph);
+    ggml_cuda_graph_instantiate(graph, cuda_ctx, graph_key);
     g_graph_share_stats.fallback++;
     ggml_cuda_graph_share_log("update failed, private executable for", graph_key, cls);
 }
@@ -9217,14 +9220,23 @@ static void ggml_cuda_graph_share_bind(ggml_backend_cuda_context * cuda_ctx, ggm
     if (graph->share_id == 0) {
         graph->share_id = next_id++;
     }
-    if (graph->share && ggml_cuda_graph_share_update(graph)) {
+    const bool use_exact_prio = ggml_cuda_moe_og_exact_ctx_has_graph(cuda_ctx);
+    ggml_cuda_moe_og_exact_mark_graph_key(cuda_ctx, graph_key, use_exact_prio);
+    if (graph->share && ggml_cuda_graph_share_update(cuda_ctx, graph, graph_key)) {
         return;
     }
     ggml_cuda_graph_share_detach(graph);
-    const uint64_t cls = ggml_cuda_graph_topology_class(graph->graph);
+    uint64_t cls = ggml_cuda_graph_topology_class(graph->graph);
     if (cls == 0) {
         ggml_cuda_graph_instantiate(graph, cuda_ctx, graph_key);
         return;
+    }
+    if (use_exact_prio) {
+        // Keep priority-flagged exact-PF executables partitioned from non-priority shared executables.
+        cls ^= 0x9e3779b97f4a7c15ULL;
+        if (cls == 0) {
+            cls = 1;
+        }
     }
     std::weak_ptr<ggml_cuda_graph_shared_exec> & slot = cuda_ctx->graph_share[cls];
     if (auto sx = slot.lock()) {
@@ -9233,9 +9245,9 @@ static void ggml_cuda_graph_share_bind(ggml_backend_cuda_context * cuda_ctx, ggm
         graph->share_class = cls;
         g_graph_share_stats.attach++;
         ggml_cuda_graph_share_log("attach", graph_key, cls);
-        if ((sx->exec == nullptr || sx->loaded_id != graph->share_id) && !ggml_cuda_graph_share_update(graph)) {
+        if ((sx->exec == nullptr || sx->loaded_id != graph->share_id) && !ggml_cuda_graph_share_update(cuda_ctx, graph, graph_key)) {
             ggml_cuda_graph_share_detach(graph);   // same class but the update failed: private executable
-            ggml_cuda_graph_instantiate(graph);
+            ggml_cuda_graph_instantiate(graph, cuda_ctx, graph_key);
             g_graph_share_stats.fallback++;
             ggml_cuda_graph_share_log("update failed, private executable for", graph_key, cls);
         }
@@ -24870,13 +24882,15 @@ static bool ggml_cuda_graph_evaluate_and_capture(
                 if (graph->instance == nullptr || cuda_graph_update_required) {
                     ggml_cuda_graph_share_bind(cuda_ctx, graph, graph_key);
                 } else {
-                    ggml_cuda_graph_share_load(graph, graph_key);
+                    ggml_cuda_graph_share_load(cuda_ctx, graph, graph_key);
                 }
             } else {
                 if (graph->instance == nullptr) { // Create executable graph from captured graph.
+                    ggml_cuda_moe_og_exact_mark_graph_key(cuda_ctx, graph_key, ggml_cuda_moe_og_exact_ctx_has_graph(cuda_ctx));
                     ggml_cuda_graph_instantiate(graph, cuda_ctx, graph_key);
                 }
                 if (cuda_graph_update_required) { // Update graph executable
+                    ggml_cuda_moe_og_exact_mark_graph_key(cuda_ctx, graph_key, ggml_cuda_moe_og_exact_ctx_has_graph(cuda_ctx));
                     ggml_cuda_graph_update_executable(cuda_ctx, graph_key);
                 }
             }

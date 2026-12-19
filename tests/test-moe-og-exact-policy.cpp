@@ -1082,6 +1082,26 @@ int main() {
         printf("ok 12: Should-Fix #2 shape, stride, alignment, row, ring, divisibility, mode & output validation verified\n");
     }
 
+    // 13. Should-Fix #3: LLAMA_NANO_EXACT_PF_PROFILE defaults OFF even when EXACT_PF=1 (0 profiling arrival markers by default)
+    {
+        set_env_var("LLAMA_NANO_EXACT_PF", nullptr);
+        set_env_var("LLAMA_NANO_EXACT_PF_PROFILE", nullptr);
+        CHECK(!llama_moe_og_exact_profile_enabled());
+
+        set_env_var("LLAMA_NANO_EXACT_PF", "1");
+        CHECK(!llama_moe_og_exact_profile_enabled()); // default OFF when EXACT_PF=1
+
+        set_env_var("LLAMA_NANO_EXACT_PF_PROFILE", "1");
+        CHECK(llama_moe_og_exact_profile_enabled());
+
+        set_env_var("LLAMA_NANO_EXACT_PF", "0");
+        CHECK(!llama_moe_og_exact_profile_enabled()); // off when master switch is off
+
+        set_env_var("LLAMA_NANO_EXACT_PF", nullptr);
+        set_env_var("LLAMA_NANO_EXACT_PF_PROFILE", nullptr);
+        printf("ok 13: Should-Fix #3 LLAMA_NANO_EXACT_PF_PROFILE default-off & gating verified\n");
+    }
+
     printf("PASS test-moe-og-exact-policy\n");
     return 0;
 }

@@ -60,6 +60,14 @@ int32_t llama_moe_og_effective_verify_prefix(
     return verify_guaranteed;
 }
 
+bool llama_moe_og_exact_profile_enabled() {
+    if (!llama_moe_og_exact_enabled()) {
+        return false;
+    }
+    const char * e = getenv("LLAMA_NANO_EXACT_PF_PROFILE");
+    return e != nullptr && e[0] != '\0' && atoi(e) != 0;
+}
+
 int32_t llama_moe_og_exact_blocks() {
     const char * e = getenv("LLAMA_NANO_EXACT_PF_BLOCKS");
     if (!e || !e[0]) {

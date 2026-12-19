@@ -24,6 +24,10 @@ void ggml_cuda_moe_og_exact_prepare_capture(ggml_backend_cuda_context & ctx, con
 // S4: true iff THIS context's current graph contains exact-PF nodes (never process-wide).
 bool ggml_cuda_moe_og_exact_ctx_has_graph(const ggml_backend_cuda_context * ctx);
 
+// Should-Fix #3: remember per-graph-key node-priority requirement across graph sharing & executable recreation.
+void ggml_cuda_moe_og_exact_mark_graph_key(const ggml_backend_cuda_context * ctx, uint64_t graph_key, bool has_exact);
+bool ggml_cuda_moe_og_exact_graph_key_has_prio(const ggml_backend_cuda_context * ctx, uint64_t graph_key);
+
 // B4: true iff THIS context currently has an unjoined exact-PF copy stream (never device-global).
 bool ggml_cuda_moe_og_exact_pending(const ggml_backend_cuda_context & ctx);
 

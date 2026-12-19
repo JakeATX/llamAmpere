@@ -206,49 +206,37 @@ llama_moe_og * llama_moe_og::create(ggml_backend_t main, ggml_backend_buffer_typ
     }
 
     if (enable_exact_pf && mode_val == 1) {
-        og->buf_exact_ext   = ggml_backend_buft_alloc_buffer(host_buft, sizeof(ggml_moe_og_exact_ext));
-        og->buf_exact_stats = ggml_backend_buft_alloc_buffer(host_buft, sizeof(ggml_moe_og_exact_stats));
-        if (og->buf_exact_ext && ggml_backend_buffer_get_type(og->buf_exact_ext) == host_buft &&
-                og->buf_exact_stats && ggml_backend_buffer_get_type(og->buf_exact_stats) == host_buft) {
-            auto * ext_host   = (ggml_moe_og_exact_ext *)   ggml_backend_buffer_get_base(og->buf_exact_ext);
-            auto * stats_host = (ggml_moe_og_exact_stats *) ggml_backend_buffer_get_base(og->buf_exact_stats);
-            void * ext_dev    = host_alias(main, ext_host,   sizeof(ggml_moe_og_exact_ext));
-            void * stats_dev  = host_alias(main, stats_host, sizeof(ggml_moe_og_exact_stats));
-            if (ext_dev != nullptr && stats_dev != nullptr) {
-                memset(ext_host,   0, sizeof(ggml_moe_og_exact_ext));
-                memset(stats_host, 0, sizeof(ggml_moe_og_exact_stats));
-                ext_host->proto_tag       = GGML_MOE_OG_PROTO_TAG_V2;
-                og->exact_ext             = ext_host;
-                og->exact_stats           = stats_host;
-                og->ring->proto_tag       = GGML_MOE_OG_PROTO_TAG_V2;
-                og->ring->exact_ext_ptr   = (uint64_t) (uintptr_t) ext_dev;
-                og->ring->exact_stats_ptr = (uint64_t) (uintptr_t) stats_dev;
+        og->buf_exact_ext = ggml_backend_buft_alloc_buffer(host_buft, sizeof(ggml_moe_og_exact_ext));
+        if (og->buf_exact_ext && ggml_backend_buffer_get_type(og->buf_exact_ext) == host_buft) {
+            auto * ext_host = (ggml_moe_og_exact_ext *) ggml_backend_buffer_get_base(og->buf_exact_ext);
+            void * ext_dev  = host_alias(main, ext_host, sizeof(ggml_moe_og_exact_ext));
+            if (ext_dev != nullptr) {
+                memset(ext_host, 0, sizeof(ggml_moe_og_exact_ext));
+                ext_host->proto_tag     = GGML_MOE_OG_PROTO_TAG_V2;
+                og->exact_ext           = ext_host;
+                og->ring->proto_tag     = GGML_MOE_OG_PROTO_TAG_V2;
+                og->ring->exact_ext_ptr = (uint64_t) (uintptr_t) ext_dev;
                 og->exact_pf_on = true;
-                LLAMA_LOG_WARN("%s: [NANO-EXACT-PF] on: exact router-first overlapped miss copy (N=1, unified demand+prefetch, proj_pipe=%d, copy_blocks=%d, zero tail slots)\n",
-                        __func__, llama_moe_og_exact_proj_enabled() ? 1 : 0, llama_moe_og_exact_blocks());
+                LLAMA_LOG_WARN("%s: [NANO-EXACT-PF] on: exact router-first overlapped miss copy (N=1, unified demand+prefetch, proj_pipe=%d, copy_blocks=%d, profile=%d, zero tail slots)\n",
+                        __func__, llama_moe_og_exact_proj_enabled() ? 1 : 0, llama_moe_og_exact_blocks(),
+                        llama_moe_og_exact_profile_enabled() ? 1 : 0);
             } else {
                 ggml_backend_buffer_free(og->buf_exact_ext);
                 og->buf_exact_ext = nullptr;
-                ggml_backend_buffer_free(og->buf_exact_stats);
-                og->buf_exact_stats = nullptr;
                 if (og->v2_unbind && og->ring_dev) {
                     og->v2_unbind(og->ring_dev);
                 }
-                LLAMA_LOG_WARN("%s: [NANO-EXACT-PF] off: exact sidecar/stats buffer has no device address\n", __func__);
+                LLAMA_LOG_WARN("%s: [NANO-EXACT-PF] off: exact sidecar buffer has no device address\n", __func__);
             }
         } else {
             if (og->buf_exact_ext) {
                 ggml_backend_buffer_free(og->buf_exact_ext);
                 og->buf_exact_ext = nullptr;
             }
-            if (og->buf_exact_stats) {
-                ggml_backend_buffer_free(og->buf_exact_stats);
-                og->buf_exact_stats = nullptr;
-            }
             if (og->v2_unbind && og->ring_dev) {
                 og->v2_unbind(og->ring_dev);
             }
-            LLAMA_LOG_WARN("%s: [NANO-EXACT-PF] off: no pinned host memory for exact sidecar/stats\n", __func__);
+            LLAMA_LOG_WARN("%s: [NANO-EXACT-PF] off: no pinned host memory for exact sidecar\n", __func__);
         }
     }
 
@@ -281,7 +269,7 @@ llama_moe_og * llama_moe_og::create(ggml_backend_t main, ggml_backend_buffer_typ
         }
     }
 
-    const size_t n_dev_tensors = og->pf_ring ? 4 : 2;
+    const size_t n_dev_tensors = og->pf_ring ? 4 : (og->exact_pf_on ? 3 : 2);
     const int64_t ctrl_bytes = og->exact_pf_on ? GGML_MOE_OG_CTRL_BYTES_EXACT : GGML_MOE_OG_CTRL_BYTES;
     ggml_init_params params = { n_dev_tensors * ggml_tensor_overhead(), nullptr, true };
     og->ctx_dev = ggml_init(params);
@@ -289,6 +277,10 @@ llama_moe_og * llama_moe_og::create(ggml_backend_t main, ggml_backend_buffer_typ
     og->ctrl = ggml_new_tensor_1d(og->ctx_dev, GGML_TYPE_I32, ctrl_bytes / 4);
     ggml_set_name(og->map,  "moe_og.map");
     ggml_set_name(og->ctrl, "moe_og.ctrl");
+    if (og->exact_pf_on) {
+        og->exact_stats_dev = ggml_new_tensor_1d(og->ctx_dev, GGML_TYPE_I8, (int64_t) sizeof(ggml_moe_og_exact_stats));
+        ggml_set_name(og->exact_stats_dev, "moe_og.exact_stats");
+    }
     if (og->pf_ring) {
         og->pf_tags  = ggml_new_tensor_1d(og->ctx_dev, GGML_TYPE_I64, (int64_t) GGML_MOE_OG_PF_SETS * GGML_MOE_OG_PF_MAX_K);
         og->pf_stamp = ggml_new_tensor_1d(og->ctx_dev, GGML_TYPE_I64, (int64_t) GGML_MOE_OG_PF_MAX_LAYERS);
@@ -302,6 +294,10 @@ llama_moe_og * llama_moe_og::create(ggml_backend_t main, ggml_backend_buffer_typ
     }
     ggml_backend_buffer_clear(og->buf_dev, 0);
     ggml_backend_buffer_set_usage(og->buf_dev, GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
+    if (og->exact_pf_on && og->exact_stats_dev && og->exact_stats_dev->data) {
+        // Should-Fix #3: stats live in GPU VRAM (zero per-layer PCIe traffic / system fences); read back once at teardown.
+        og->ring->exact_stats_ptr = (uint64_t) (uintptr_t) og->exact_stats_dev->data;
+    }
     if (og->pf_ring && og->pf_tags && og->pf_stamp) {
         ggml_moe_og_store_rel(&og->pf_ring->d_tags_ptr,  (uint64_t) (uintptr_t) og->pf_tags->data);
         ggml_moe_og_store_rel(&og->pf_ring->d_stamp_ptr, (uint64_t) (uintptr_t) og->pf_stamp->data);
@@ -322,8 +318,10 @@ llama_moe_og::~llama_moe_og() {
             exact_sync(main_backend);
         }
     }
-    if (exact_stats) {
-        llama_moe_og_exact_log_summary(exact_stats);
+    if (exact_stats_dev != nullptr && exact_stats_dev->data != nullptr && buf_dev != nullptr) {
+        ggml_moe_og_exact_stats st = {};
+        ggml_backend_tensor_get(exact_stats_dev, &st, 0, sizeof(st));
+        llama_moe_og_exact_log_summary(&st);
     }
     if (pf_ring) {
         ggml_moe_og_store_rel(&pf_ring->enabled, 0);
@@ -370,11 +368,10 @@ llama_moe_og::~llama_moe_og() {
     for (void * p : pinned) {
         unpin(p);
     }
-    if (buf_dev)         { ggml_backend_buffer_free(buf_dev); }
-    if (buf_pf_ring)     { ggml_backend_buffer_free(buf_pf_ring); }
-    if (buf_exact_stats) { ggml_backend_buffer_free(buf_exact_stats); }
-    if (buf_exact_ext)   { ggml_backend_buffer_free(buf_exact_ext); }
-    if (buf_ring)        { ggml_backend_buffer_free(buf_ring); }
+    if (buf_dev)       { ggml_backend_buffer_free(buf_dev); }
+    if (buf_pf_ring)   { ggml_backend_buffer_free(buf_pf_ring); }
+    if (buf_exact_ext) { ggml_backend_buffer_free(buf_exact_ext); }
+    if (buf_ring)      { ggml_backend_buffer_free(buf_ring); }
     if (ctx_dev)         { ggml_free(ctx_dev); }
 }
 

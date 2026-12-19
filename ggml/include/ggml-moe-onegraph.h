@@ -52,7 +52,9 @@ extern "C" {
 #define GGML_MOE_OG_EXACT_FLAG_PROJ_PIPE    1 // projection-level pipelining (up/gate -> ev_up_done, down -> ev_done)
 #define GGML_MOE_OG_EXACT_FLAG_SYNC_LOWERED 2 // Blocker #4: interval crossed a scheduler split -> synchronous main-stream execution
 
-// Counters for exact router-first overlapped miss copy (LLAMA_NANO_EXACT_PF=1), stored in pinned mapped host memory.
+// Counters for exact router-first overlapped miss copy (LLAMA_NANO_EXACT_PF=1), stored in device VRAM
+// (read back once at teardown; zero per-layer PCIe traffic or system fences). Optional timing & arrival
+// counters are gated behind LLAMA_NANO_EXACT_PF_PROFILE=1 (default off, avoiding 56 arrival markers/tok).
 // All fields are written by a single serialized GPU thread per layer visit (strictly ordered by ev_fork / ev_up_done / ev_done).
 struct ggml_moe_og_exact_stats {
     uint64_t layers_begun;         // total MoE layer visits entered via EXACT_BEGIN
