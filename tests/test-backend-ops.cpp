@@ -14461,8 +14461,34 @@ struct test_nano_q8mv_neg_q8p_view : public test_case {
         }
     }
 
+    // Builds the shared-expert positive-control weights in sp_wctx.
+    // Independent unmarked weights ensure GGML_CUDA_DISABLE_FUSION=1 cannot route
+    // sg/su through nano_q8mv_any (which is forbidden by this test's forbidden_fusion()).
+    static void make_shexp_control_weights(
+            ggml_context  * sp_wctx,
+            int64_t         k_dim,
+            int64_t         m_half,
+            ggml_tensor  *& w_sh_ok0,
+            ggml_tensor  *& w_sh_ok1) {
+        w_sh_ok0 = ::ggml_new_tensor_2d(sp_wctx, GGML_TYPE_Q8_0, k_dim, m_half);
+        w_sh_ok1 = ::ggml_new_tensor_2d(sp_wctx, GGML_TYPE_Q8_0, k_dim, m_half);
+    }
+
     bool verify_backend_result(ggml_backend_t backend) override {
         if (!nano_q8mv_is_cuda(backend)) {
+            ggml_init_params p = { ggml_tensor_overhead() * 16, nullptr, true };
+            ggml_context_ptr tctx(ggml_init(p));
+            GGML_ASSERT(tctx);
+            ggml_tensor * w_sh_ok0 = nullptr;
+            ggml_tensor * w_sh_ok1 = nullptr;
+            make_shexp_control_weights(tctx.get(), k, m / 2, w_sh_ok0, w_sh_ok1);
+            ggml_tensor * x = ::ggml_new_tensor_2d(tctx.get(), GGML_TYPE_F32, k, 1);
+            ggml_tensor * sg = ggml_mul_mat(tctx.get(), w_sh_ok0, x);
+            ggml_tensor * su = ggml_mul_mat(tctx.get(), w_sh_ok1, x);
+            if (ggml_nano_q8mv_op_allowed(w_sh_ok0, sg) || ggml_nano_q8mv_op_allowed(w_sh_ok1, su)) {
+                printf("[NANO_Q8MV:neg_q8p_view272] shexp positive control weights allow Nano dispatch under DISABLE_FUSION=1 ");
+                return false;
+            }
             return true;
         }
         ggml_backend_reg_t reg = ggml_backend_dev_backend_reg(ggml_backend_get_device(backend));
@@ -15095,23 +15121,29 @@ struct test_nano_q8mv_neg_q8p_view : public test_case {
         }
 
         // 5) Shared-expert matcher (bit 11) and positive execution control:
-        //    proves non-planar 6-node shared-expert pattern matches bit 11 and advances shared_expert_glu
-        //    with CPU FP32 SwiGLU parity, while planar/incompatible shared-weight aliases clear bit 11.
+        //    uses independent UNMARKED non-planar weights so GGML_CUDA_DISABLE_FUSION=1 never
+        //    routes sg/su through nano_q8mv_any (forbidden by this test), while still proving the
+        //    6-node shared-expert pattern matches bit 11 and advances shared_expert_glu with CPU
+        //    FP32 SwiGLU parity, and planar/incompatible shared-weight aliases clear bit 11.
         {
-            ggml_init_params sp_wp = { ggml_tensor_overhead() * 12, nullptr, true };
+            ggml_init_params sp_wp = { ggml_tensor_overhead() * 16, nullptr, true };
             ggml_context_ptr sp_wctx(ggml_init(sp_wp));
             GGML_ASSERT(sp_wctx);
-            ggml_tensor * w_rg = ::ggml_new_tensor_3d(sp_wctx.get(), GGML_TYPE_Q8_0, k, m_half, 2);
-            ggml_tensor * w_ru = ::ggml_new_tensor_3d(sp_wctx.get(), GGML_TYPE_Q8_0, k, m_half, 2);
+            ggml_tensor * w_rg     = ::ggml_new_tensor_3d(sp_wctx.get(), GGML_TYPE_Q8_0, k, m_half, 2);
+            ggml_tensor * w_ru     = ::ggml_new_tensor_3d(sp_wctx.get(), GGML_TYPE_Q8_0, k, m_half, 2);
+            ggml_tensor * w_sh_ok0 = nullptr;
+            ggml_tensor * w_sh_ok1 = nullptr;
+            make_shexp_control_weights(sp_wctx.get(), k, m_half, w_sh_ok0, w_sh_ok1);
             ggml_backend_buffer_ptr sp_wbuf(ggml_backend_alloc_ctx_tensors(sp_wctx.get(), backend));
             if (!sp_wbuf) {
                 printf("[NANO_Q8MV:neg_q8p_view272] shexp weight alloc failed ");
                 return false;
             }
             ggml_backend_buffer_set_usage(sp_wbuf.get(), GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
-            ggml_backend_tensor_set(w_rg, h_w_plain.data(), 0, (size_t) (2 * m_half) * row_bytes);
-            ggml_backend_tensor_set(w_ru, h_w_plain.data(), 0, (size_t) (2 * m_half) * row_bytes);
-            ggml_backend_tensor_set(w_ok1, h_w_plain.data() + row_bytes, 0, (size_t) m_half * row_bytes);
+            ggml_backend_tensor_set(w_rg,     h_w_plain.data(),             0, (size_t) (2 * m_half) * row_bytes);
+            ggml_backend_tensor_set(w_ru,     h_w_plain.data(),             0, (size_t) (2 * m_half) * row_bytes);
+            ggml_backend_tensor_set(w_sh_ok0, h_w_plain.data() + row_bytes, 0, (size_t) m_half * row_bytes);
+            ggml_backend_tensor_set(w_sh_ok1, h_w_plain.data() + row_bytes, 0, (size_t) m_half * row_bytes);
 
             auto run_shexp_probe = [&](ggml_tensor * w_sg, ggml_tensor * w_su, bool exec_positive, uint32_t & out_mask) -> bool {
                 ggml_init_params gp = { ggml_tensor_overhead() * 32 + ggml_graph_overhead_custom(32, false), nullptr, true };
@@ -15147,15 +15179,21 @@ struct test_nano_q8mv_neg_q8p_view : public test_case {
                 if (!exec_positive) {
                     return true;
                 }
+                if (ggml_nano_q8mv_op_allowed(w_sg, sg) || ggml_nano_q8mv_op_allowed(w_su, su)) {
+                    printf("[NANO_Q8MV:neg_q8p_view272] shexp positive control weights must stay unmarked ");
+                    return false;
+                }
                 const int32_t idx0 = 1; // expert 1 uses rows [m_half .. 2*m_half) -> distinct from expert 0
                 ggml_backend_tensor_set(x, h_x.data(), 0, h_x.size() * sizeof(float));
                 ggml_backend_tensor_set(ids, &idx0, 0, sizeof(idx0));
-                const int64_t sh0 = fc(backend, "shared_expert_glu");
+                const int64_t any0 = fc(backend, "nano_q8mv_any");
+                const int64_t sh0  = fc(backend, "shared_expert_glu");
                 const ggml_status sst = ggml_backend_graph_compute(backend, cg);
                 ggml_backend_synchronize(backend);
                 const int64_t sh1 = fc(backend, "shared_expert_glu");
-                if (sst != GGML_STATUS_SUCCESS) {
-                    printf("[NANO_Q8MV:neg_q8p_view272] positive shexp control compute failed ");
+                if (sst != GGML_STATUS_SUCCESS || fc(backend, "nano_q8mv_any") != any0) {
+                    printf("[NANO_Q8MV:neg_q8p_view272] positive shexp control compute failed or touched nano_q8mv_any (%lld->%lld) ",
+                           (long long) any0, (long long) fc(backend, "nano_q8mv_any"));
                     return false;
                 }
                 bool has_conc = false;
@@ -15186,9 +15224,9 @@ struct test_nano_q8mv_neg_q8p_view : public test_case {
             w_bad_leaf.view_offs = 0;
 
             uint32_t m_sh_ok = 0u, m_sh_good = 0u, m_sh_bad = 0u;
-            if (!run_shexp_probe(w_ok0, w_ok1, true, m_sh_ok) ||
-                    !run_shexp_probe(&w_good_leaf, w_ok1, false, m_sh_good) ||
-                    !run_shexp_probe(&w_bad_leaf,  w_ok1, false, m_sh_bad)) {
+            if (!run_shexp_probe(w_sh_ok0, w_sh_ok1, true, m_sh_ok) ||
+                    !run_shexp_probe(&w_good_leaf, w_sh_ok1, false, m_sh_good) ||
+                    !run_shexp_probe(&w_bad_leaf,  w_sh_ok1, false, m_sh_bad)) {
                 printf("[NANO_Q8MV:neg_q8p_view272] shared-expert probe failed ");
                 return false;
             }
