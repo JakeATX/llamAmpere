@@ -1729,21 +1729,21 @@ int main() {
         // 11d. Bidirectional compatibility validator matrix:
         // Exact v2 match passes; ANY mismatch (old rec/ring, old 128B exact ctrl, 64B exact ctrl, wrong version, missing ext) rejects!
         const size_t ext_sz = sizeof(ggml_moe_og_exact_ext);
-        CHECK( ggml_moe_og_proto_v2_compatible(GGML_MOE_OG_PROTO_VERSION, 6960, 445504, ext_sz, 64, GGML_MOE_OG_CTRL_BYTES_EXACT) == 1);
-        CHECK( ggml_moe_og_proto_v2_compatible(1,                         6960, 445504, ext_sz, 64, GGML_MOE_OG_CTRL_BYTES_EXACT) == 0); // old version
+        CHECK( ggml_moe_og_proto_v2_compatible(GGML_MOE_OG_PROTO_VERSION, 7024, 449600, ext_sz, 64, GGML_MOE_OG_CTRL_BYTES_EXACT) == 1);
+        CHECK( ggml_moe_og_proto_v2_compatible(1,                         7024, 449600, ext_sz, 64, GGML_MOE_OG_CTRL_BYTES_EXACT) == 0); // old version
         CHECK( ggml_moe_og_proto_v2_compatible(GGML_MOE_OG_PROTO_VERSION, 7232, 462912, ext_sz, 64, GGML_MOE_OG_CTRL_BYTES_EXACT) == 0); // mismatched rec/ring
-        CHECK(!ggml_moe_og_proto_v2_compatible(2, 6960, 445504, 27712, 64, GGML_MOE_OG_CTRL_BYTES_EXACT));
-        CHECK( ggml_moe_og_proto_v2_compatible(GGML_MOE_OG_PROTO_VERSION, 6960, 445504, 0,      64, GGML_MOE_OG_CTRL_BYTES_EXACT) == 0); // missing ext
-        CHECK( ggml_moe_og_proto_v2_compatible(GGML_MOE_OG_PROTO_VERSION, 6960, 445504, 17472,  64, GGML_MOE_OG_CTRL_BYTES_EXACT) == 0); // old pre-B2 ext size rejected
-        CHECK( ggml_moe_og_proto_v2_compatible(GGML_MOE_OG_PROTO_VERSION, 6960, 445504, ext_sz, 64,  64) == 0); // 64 B exact ctrl rejected
-        CHECK( ggml_moe_og_proto_v2_compatible(GGML_MOE_OG_PROTO_VERSION, 6960, 445504, ext_sz, 64, 128) == 0); // old 128 B exact ctrl rejected
-        CHECK( ggml_moe_og_proto_v2_compatible(GGML_MOE_OG_PROTO_VERSION, 6960, 445504, ext_sz, 128, GGML_MOE_OG_CTRL_BYTES_EXACT) == 0); // altered legacy ctrl rejected
+        CHECK(!ggml_moe_og_proto_v2_compatible(2, 7024, 449600, 27712, 64, GGML_MOE_OG_CTRL_BYTES_EXACT));
+        CHECK( ggml_moe_og_proto_v2_compatible(GGML_MOE_OG_PROTO_VERSION, 7024, 449600, 0,      64, GGML_MOE_OG_CTRL_BYTES_EXACT) == 0); // missing ext
+        CHECK( ggml_moe_og_proto_v2_compatible(GGML_MOE_OG_PROTO_VERSION, 7024, 449600, 17472,  64, GGML_MOE_OG_CTRL_BYTES_EXACT) == 0); // old pre-B2 ext size rejected
+        CHECK( ggml_moe_og_proto_v2_compatible(GGML_MOE_OG_PROTO_VERSION, 7024, 449600, ext_sz, 64,  64) == 0); // 64 B exact ctrl rejected
+        CHECK( ggml_moe_og_proto_v2_compatible(GGML_MOE_OG_PROTO_VERSION, 7024, 449600, ext_sz, 64, 128) == 0); // old 128 B exact ctrl rejected
+        CHECK( ggml_moe_og_proto_v2_compatible(GGML_MOE_OG_PROTO_VERSION, 7024, 449600, ext_sz, 128, GGML_MOE_OG_CTRL_BYTES_EXACT) == 0); // altered legacy ctrl rejected
 
         // 11e. Bidirectional mixed-library negotiation matrix (mirrors llama_moe_og::create() in both directions):
         //   Dir A (old backend without proto_info_v2/host_alias_v2 + new client):
-        //     C-off (legacy) succeeds on 6960/445504/64; C-on (exact) fails closed!
+        //     C-off (legacy) succeeds on 7024/449600/64; C-on (exact) fails closed!
         //   Dir B (new backend with proto_info_v2 + old client without ext):
-        //     C-off (legacy) succeeds strictly inside 445504 B base ring and 64 B ctrl (zero OOB reads/writes).
+        //     C-off (legacy) succeeds strictly inside 449600 B base ring and 64 B ctrl (zero OOB reads/writes).
         //   Dir C (mismatched v2 backend + new client): C-on fails closed while valid base allows legacy fallback.
         auto negotiate = [&](bool has_v2_syms, uint32_t be_ver, size_t be_rec, size_t be_ring,
                              size_t be_ext, size_t be_cleg, size_t be_cex,
@@ -1758,21 +1758,21 @@ int main() {
         };
         bool leg_ok = false, ex_ok = false;
         // Dir A: old backend (no v2 symbols) + new client
-        negotiate(false, 0, 6960, 445504, 0, 64, 0, /*request_exact=*/false, leg_ok, ex_ok);
+        negotiate(false, 0, 7024, 449600, 0, 64, 0, /*request_exact=*/false, leg_ok, ex_ok);
         CHECK(leg_ok && !ex_ok);
-        negotiate(false, 0, 6960, 445504, 0, 64, 0, /*request_exact=*/true,  leg_ok, ex_ok);
+        negotiate(false, 0, 7024, 449600, 0, 64, 0, /*request_exact=*/true,  leg_ok, ex_ok);
         CHECK(leg_ok && !ex_ok); // C-on fails closed on old backend!
         // Dir B: new backend + old client (legacy C-off)
-        negotiate(true, GGML_MOE_OG_PROTO_VERSION, 6960, 445504, ext_sz, 64, GGML_MOE_OG_CTRL_BYTES_EXACT, false, leg_ok, ex_ok);
+        negotiate(true, GGML_MOE_OG_PROTO_VERSION, 7024, 449600, ext_sz, 64, GGML_MOE_OG_CTRL_BYTES_EXACT, false, leg_ok, ex_ok);
         CHECK(leg_ok && !ex_ok);
         // Matched new+new with C-on -> both legacy base & exact v2 succeed
-        negotiate(true, GGML_MOE_OG_PROTO_VERSION, 6960, 445504, ext_sz, 64, GGML_MOE_OG_CTRL_BYTES_EXACT, true, leg_ok, ex_ok);
+        negotiate(true, GGML_MOE_OG_PROTO_VERSION, 7024, 449600, ext_sz, 64, GGML_MOE_OG_CTRL_BYTES_EXACT, true, leg_ok, ex_ok);
         CHECK(leg_ok && ex_ok);
         // Dir C: mismatched v2 ext size (17472 vs 126528) or exact ctrl (128 vs 192) -> exact fails closed!
-        negotiate(true, GGML_MOE_OG_PROTO_VERSION, 6960, 445504, 17472, 64, 128, true, leg_ok, ex_ok);
+        negotiate(true, GGML_MOE_OG_PROTO_VERSION, 7024, 449600, 17472, 64, 128, true, leg_ok, ex_ok);
         CHECK(leg_ok && !ex_ok);
 
-        printf("ok 11: Blocker #8 bidirectional ONEGRAPH wire layout (6960/288/445504/64) & v2 handshake verified\n");
+        printf("ok 11: Blocker #8 bidirectional ONEGRAPH wire layout (7024/352/449600/64) & v2 handshake verified\n");
     }
 
     // 12. Should-Fix #2: shape, stride, alignment, row bounds, ring pointer, ID divisibility, mode & output validation

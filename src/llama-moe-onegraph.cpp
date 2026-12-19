@@ -128,7 +128,7 @@ llama_moe_og * llama_moe_og::create(ggml_backend_t main, ggml_backend_buffer_typ
     }
 
     // S5/Blocker #8: bidirectional protocol compatibility check.
-    //   - Legacy mode (C-off) preserves exact base wire ABI (rec=6960, done@288, ring=445504, ctrl=64) so old/new
+    //   - Legacy mode (C-off) keeps the protocol-4 wire ABI (rec=7024, done@352, ring=449600, ctrl=64) so
     //     libraries interoperate safely on modes 0..1 while still rejecting any mismatched proto_info if exported.
     //   - Exact-PF v2 (C-on) REQUIRES proto_info_v2 + host_alias_v2 + v2_unbind and exact ABI agreement on both sides.
     {
