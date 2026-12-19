@@ -2861,6 +2861,22 @@ static int test_b1_layer_major(const std::string & arch_filter, const size_t see
             };
             routed_case("random prompt", nullptr, nullptr, false);
             routed_case("3-token prompt, 32 experts", model_sparse.get(), &tokens_sparse, true);
+            // LLAMA_B1_EARLY_READS: the expert set is the union of the per-ubatch routings, built as the ids land; the
+            // reference checks it equals the routed set and poisons its complement
+#if !defined(_WIN32)
+            {
+                const char * prev = getenv("LLAMA_B1_EARLY_READS");
+                const std::string saved = prev ? prev : "";
+                setenv("LLAMA_B1_EARLY_READS", "1", 1);
+                routed_case("random prompt, early per-ubatch union", nullptr, nullptr, false);
+                routed_case("3-token prompt, 32 experts, early per-ubatch union", model_sparse.get(), &tokens_sparse, true);
+                if (prev) {
+                    setenv("LLAMA_B1_EARLY_READS", saved.c_str(), 1);
+                } else {
+                    unsetenv("LLAMA_B1_EARLY_READS");
+                }
+            }
+#endif
         }
     }
 

@@ -627,6 +627,25 @@ void llama_b1::release_plan() {
     step_mask.clear();
     step_used.clear();
     n_routed = 0;
+    early_free();
+}
+
+void llama_b1::early_free() {
+    if (early_buf) {
+        ggml_backend_synchronize(backend_gpu); // no ids copy may still land in the buffer
+        ggml_backend_buffer_free(early_buf);
+        early_buf = nullptr;
+    }
+    early_ids = nullptr;
+    for (auto * ev : early_ev) {
+        if (ev) {
+            ggml_backend_event_free(ev);
+        }
+    }
+    early_ev.clear();
+    ub_row0.clear();
+    early_n.clear();
+    early_reads = false;
 }
 
 // first-fit decreasing of items into the free tails of regs; returns the items that did not fit
@@ -1437,6 +1456,43 @@ bool llama_b1::begin(const std::vector<uint32_t> & ub_tokens, uint32_t group_ub_
                     __func__, n_rs, steps.size(), routed_l1);
         }
     }
+    src_tier_bytes = src_lent_bytes = src_storage_bytes = 0;
+
+    // [B1E] early reads: each ubatch's routing ids reach the host as soon as its phase-1 graph ran
+    early_free();
+    early_bytes = early_union_bytes = early_final_bytes = 0;
+    if (b1_env_int("LLAMA_B1_EARLY_READS", 0) != 0) {
+        ggml_backend_buffer_type_t buft_host = ggml_backend_dev_host_buffer_type(dev);
+        const size_t used = ffn_all ? (size_t) ffn_all->ids->ne[0] : 0;
+        const size_t tokens = ffn_all ? (size_t) ffn_all->ids->ne[1] : 0;
+        bool ok = routed_only && buft_host != nullptr && used > 0 && tokens > 0;
+        if (!routed_only) {
+            LLAMA_LOG_WARN("%s: [B1E] LLAMA_B1_EARLY_READS needs LLAMA_B1_ROUTED_ONLY=1 in effect; layers read after their routing\n", __func__);
+        } else if (ok) {
+            early_buf = ggml_backend_buft_alloc_buffer(buft_host, tokens * used * sizeof(int32_t));
+            ok = early_buf != nullptr;
+            early_ids = ok ? (int32_t *) ggml_backend_buffer_get_base(early_buf) : nullptr;
+            uint32_t row = 0;
+            for (uint32_t n : ub_n) {
+                ub_row0.push_back(row);
+                row += n;
+                ggml_backend_event_t ev = ok ? ggml_backend_event_new(dev) : nullptr;
+                ok = ok && ev != nullptr;
+                early_ev.push_back(ev);
+            }
+            ok = ok && row == tokens;
+            if (ok) {
+                early_reads = true;
+                early_n.assign(steps.size(), 0);
+                LLAMA_LOG_WARN("%s: [B1E] early expert reads: the copy thread reads each ubatch's new experts as its routing "
+                        "lands (%zu ubatches, %.1f KiB of ids per layer)\n", __func__, ub_n.size(), tokens*used*sizeof(int32_t)/1024.0);
+            } else {
+                LLAMA_LOG_WARN("%s: [B1E] cannot set up the early expert reads (pinned ids buffer / events); layers read after "
+                        "their routing\n", __func__);
+                early_free();
+            }
+        }
+    }
 
     LLAMA_LOG_WARN("%s: [B1] plan: %zu ubatches (max %u tokens), largest fitting group %zu (asked %zu) -> %zu passes "
             "of g = %zu, %zu layer streams, lent %zu layers (%.1f MiB, cap %.1f MiB), fresh %.1f MiB, carry %.1f MiB, "
@@ -1769,60 +1825,74 @@ void llama_b1::coordinator() {
             ggml_backend_event_wait(backend_copy, ev_free[slot]);
         }
 
-        // [B1R] a routed layer waits for the routing of all tokens, then reads only the routed experts
-        std::vector<std::pair<uint32_t, uint32_t>> runs;
-        if (routed_step(k)) {
-            {
-                std::unique_lock<std::mutex> lk(mtx);
-                cv.wait(lk, [&] { return stop || n_routed > k; });
-                if (stop) {
-                    return;
+        // [B1E] early reads: the experts arrive ubatch by ubatch while the layer still routes
+        if (routed_step(k) && early_reads) {
+            const int r = early_step(k);
+            if (r <= 0) {
+                if (r < 0) {
+                    std::lock_guard<std::mutex> lk(mtx);
+                    io_error = true;
+                    cv.notify_all();
+                }
+                return;
+            }
+        }
+        if (!(routed_step(k) && early_reads)) {
+            // [B1R] a routed layer waits for the routing of all tokens, then reads only the routed experts
+            std::vector<std::pair<uint32_t, uint32_t>> runs;
+            if (routed_step(k)) {
+                {
+                    std::unique_lock<std::mutex> lk(mtx);
+                    cv.wait(lk, [&] { return stop || n_routed > k; });
+                    if (stop) {
+                        return;
+                    }
+                }
+                runs = expert_runs(step_mask[k]);
+            }
+            std::vector<piece> ps;
+            for (int ti : layers[il].tensors) {
+                const auto & e = exps[ti];
+                if (!tensor_streamed(il, e)) {
+                    continue;
+                }
+                const placement & p = slot_place[slot*n_roles + e.role];
+                const bool from_file = lent_layer[il] && e.resident;
+                if (!routed_step(k)) {
+                    push_tensor_pieces(ps, e, &regions[p.region], p.offs, from_file);
+                    continue;
+                }
+                const size_t expert_bytes = e.t->nb[1] * e.t->ne[1]; // compact: the slot and the file hold experts back to back
+                size_t read = 0;
+                for (const auto & [first, count] : runs) {
+                    push_tensor_pieces(ps, e, &regions[p.region], p.offs, from_file, (size_t) first*expert_bytes,
+                            (size_t) (first + count)*expert_bytes);
+                    read += (size_t) count*expert_bytes;
+                }
+                routed_skip_bytes += e.nbytes - std::min(read, e.nbytes);
+            }
+            const size_t pass = k / (steps.size() / grp_first.size());
+            for (const auto & piece : ps) {
+                pass_bytes[pass] += piece.len;
+                if (k < step_log.size()) {
+                    step_log[k].bytes += piece.len;
                 }
             }
-            runs = expert_runs(step_mask[k]);
-        }
-        std::vector<piece> ps;
-        for (int ti : layers[il].tensors) {
-            const auto & e = exps[ti];
-            if (!tensor_streamed(il, e)) {
-                continue;
+            const int64_t t_copy0 = ggml_time_us();
+            if (!run_pieces(std::move(ps))) {
+                std::lock_guard<std::mutex> lk(mtx);
+                io_error = true;
+                cv.notify_all();
+                return;
             }
-            const placement & p = slot_place[slot*n_roles + e.role];
-            const bool from_file = lent_layer[il] && e.resident;
-            if (!routed_step(k)) {
-                push_tensor_pieces(ps, e, &regions[p.region], p.offs, from_file);
-                continue;
-            }
-            const size_t expert_bytes = e.t->nb[1] * e.t->ne[1]; // compact: the slot and the file hold experts back to back
-            size_t read = 0;
-            for (const auto & [first, count] : runs) {
-                push_tensor_pieces(ps, e, &regions[p.region], p.offs, from_file, (size_t) first*expert_bytes,
-                        (size_t) (first + count)*expert_bytes);
-                read += (size_t) count*expert_bytes;
-            }
-            routed_skip_bytes += e.nbytes - std::min(read, e.nbytes);
-        }
-        const size_t pass = k / (steps.size() / grp_first.size());
-        for (const auto & piece : ps) {
-            pass_bytes[pass] += piece.len;
-            if (k < step_log.size()) {
-                step_log[k].bytes += piece.len;
-            }
-        }
-        const int64_t t_copy0 = ggml_time_us();
-        if (!run_pieces(std::move(ps))) {
-            std::lock_guard<std::mutex> lk(mtx);
-            io_error = true;
-            cv.notify_all();
-            return;
-        }
 
-        const double copy_ms = (ggml_time_us() - t_copy0) / 1000.0;
-        st.t_copy_submit_ms += copy_ms;
-        pass_copy_ms[pass] += copy_ms;
-        if (k < step_log.size()) {
-            step_log[k].t_wait0_us = t_copy0; // copies queued at t_copy0 (the slot was free)
-            step_log[k].copy_ms    = copy_ms;
+            const double copy_ms = (ggml_time_us() - t_copy0) / 1000.0;
+            st.t_copy_submit_ms += copy_ms;
+            pass_copy_ms[pass] += copy_ms;
+            if (k < step_log.size()) {
+                step_log[k].t_wait0_us = t_copy0; // copies queued at t_copy0 (the slot was free)
+                step_log[k].copy_ms    = copy_ms;
+            }
         }
         {
             std::lock_guard<std::mutex> ls(mtx_stream);
@@ -2182,6 +2252,18 @@ void llama_b1::end(bool failed) {
                 st.bytes_h2d/1073741824.0, routed_skip_bytes/1073741824.0,
                 st.bytes_h2d + routed_skip_bytes ? 100.0 * routed_skip_bytes / (st.bytes_h2d + routed_skip_bytes) : 0.0);
         LLAMA_LOG_WARN("%s: [B1R] experts read per layer: %s\n", __func__, per_layer.c_str());
+        const double gib = 1073741824.0;
+        const double src_all = (double) (src_tier_bytes + src_lent_bytes + src_storage_bytes);
+        LLAMA_LOG_WARN("%s: [B1R] routed expert bytes by source: %.2f GiB in the RAM tier (%.0f%%), %.2f GiB held only by the "
+                "lent VRAM cache%s (%.0f%%), %.2f GiB in neither (%.0f%%)\n", __func__,
+                src_tier_bytes/gib, src_all > 0 ? 100.0*src_tier_bytes/src_all : 0.0,
+                src_lent_bytes/gib, lent_probe ? "" : " (no cache lent)", src_all > 0 ? 100.0*src_lent_bytes/src_all : 0.0,
+                src_storage_bytes/gib, src_all > 0 ? 100.0*src_storage_bytes/src_all : 0.0);
+        if (early_reads) {
+            LLAMA_LOG_WARN("%s: [B1E] early reads: %.2f of %.2f GiB queued before their layer's routing was complete; union "
+                    "%.2f GiB vs final routing %.2f GiB\n", __func__, early_bytes/gib, early_union_bytes/gib,
+                    early_union_bytes/gib, early_final_bytes/gib);
+        }
     }
     if (b1_env_int("LLAMA_B1_LAYER_LOG", 0) != 0) {
         // per streamed layer: copy time of its experts (the copy starts when its slot is free), the compute wait for
@@ -2300,6 +2382,30 @@ void llama_b1::route_layer(int il) {
         mask[e] = !ffn_all->expert_rows[e].empty();
         used += mask[e];
     }
+    // where the routed experts can come from: the RAM tier, else the lent VRAM cache (it held them before the prompt
+    // took its banks; read from storage now), else storage only. B1 reads do not change the tier's residents.
+    static const bool host_file = b1_env_int("LLAMA_B1_HOST_FROM_FILE", 0) != 0;
+    llama_moe_ram_tier * tier = host_file ? llama_moe_ram_tier_global() : nullptr;
+    for (int ti : layers[il].tensors) {
+        const auto & et = exps[ti];
+        if (!tensor_streamed(il, et)) {
+            continue;
+        }
+        const size_t expert_bytes = et.t->nb[1] * et.t->ne[1];
+        for (size_t e = 0; e < mask.size(); ++e) {
+            if (!mask[e]) {
+                continue;
+            }
+            if (tier && tier->resident(et.home_data, (int64_t) e)) {
+                src_tier_bytes += expert_bytes;
+            } else if (lent_probe && lent_probe(et.t, (int64_t) e)) {
+                src_lent_bytes += expert_bytes;
+            } else {
+                src_storage_bytes += expert_bytes;
+            }
+        }
+        early_final_bytes += (uint64_t) used * expert_bytes;
+    }
     {
         std::lock_guard<std::mutex> lk(mtx);
         step_mask[k] = std::move(mask);
@@ -2307,6 +2413,160 @@ void llama_b1::route_layer(int il) {
         n_routed = k + 1;
     }
     cv.notify_all();
+}
+
+void llama_b1::route_ubatch(int il, size_t u) {
+    const size_t k = step_next_begin;
+    if (!early_reads || k >= steps.size() || steps[k].il != il || !routed_step(k) || u >= ub_n.size() || early_n[k] != u) {
+        return;
+    }
+    // the phase-1 graph of ubatch u wrote its rows of ffn_all->ids on this stream: copy them behind it
+    const size_t used  = (size_t) ffn_all->ids->ne[0];
+    const size_t offs  = (size_t) ub_row0[u] * used * sizeof(int32_t);
+    const size_t bytes = (size_t) ub_n[u] * used * sizeof(int32_t);
+    ggml_backend_tensor_get_async(backend_gpu, ffn_all->ids, (char *) early_ids + offs, offs, bytes);
+    ggml_backend_event_record(early_ev[u], backend_gpu);
+    {
+        std::lock_guard<std::mutex> lk(mtx);
+        early_n[k] = u + 1;
+    }
+    cv.notify_all();
+}
+
+// [B1E] one routed step with early reads: read the experts each ubatch adds to the union as its ids land, then the
+// ones only the final routing shows (none when every ubatch was posted), and wait for all the pieces
+int llama_b1::early_step(size_t k) {
+    const int il   = steps[k].il;
+    const int slot = steps[k].slot;
+    const size_t n_roles = roles.size();
+    const uint32_t n_exp = model.hparams.n_expert;
+    const size_t used = (size_t) ffn_all->ids->ne[0];
+    static const bool host_file = b1_env_int("LLAMA_B1_HOST_FROM_FILE", 0) != 0;
+    llama_moe_ram_tier * tier = host_file ? llama_moe_ram_tier_global() : nullptr;
+    const size_t pass = k / (steps.size() / grp_first.size());
+
+    std::vector<uint8_t> have(n_exp, 0);
+    size_t taken = 0;
+    int64_t t_first = 0;
+    {
+        std::lock_guard<std::mutex> lk(mtx);
+        queue.clear();
+        queue_head  = 0;
+        pieces_left = 0;
+    }
+    while (true) {
+        size_t n = 0;
+        bool final = false;
+        {
+            std::unique_lock<std::mutex> lk(mtx);
+            cv.wait(lk, [&] { return stop || io_error || early_n[k] > taken || n_routed > k; });
+            if (stop) {
+                return 0;
+            }
+            if (io_error) {
+                return -1;
+            }
+            n     = early_n[k];
+            final = n_routed > k;
+        }
+        std::vector<uint32_t> fresh;
+        for (; taken < n; ++taken) {
+            ggml_backend_event_synchronize(early_ev[taken]);
+            const auto add = union_add(have, early_ids + (size_t) ub_row0[taken] * used, (size_t) ub_n[taken] * used);
+            fresh.insert(fresh.end(), add.begin(), add.end());
+        }
+        if (final) {
+            const auto & mask = step_mask[k]; // published before n_routed passed k
+            for (uint32_t x = 0; x < n_exp && x < mask.size(); ++x) {
+                if (mask[x] && !have[x]) {
+                    have[x] = 1;
+                    fresh.push_back(x);
+                }
+            }
+        }
+        if (!fresh.empty()) {
+            // storage-bound experts first: the drive is the slow part, the RAM tier copies the rest quickly
+            std::vector<piece> ps;
+            for (int hot = 0; hot < 2; ++hot) {
+                for (int ti : layers[il].tensors) {
+                    const auto & e = exps[ti];
+                    if (!tensor_streamed(il, e)) {
+                        continue;
+                    }
+                    const placement & p = slot_place[slot*n_roles + e.role];
+                    const bool from_file = lent_layer[il] && e.resident;
+                    const size_t expert_bytes = e.t->nb[1] * e.t->ne[1];
+                    std::vector<uint8_t> part(n_exp, 0);
+                    for (uint32_t x : fresh) {
+                        const bool in_tier = tier && !from_file && tier->resident(e.home_data, (int64_t) x);
+                        part[x] = in_tier == (hot == 1);
+                    }
+                    for (const auto & [first, count] : expert_runs(part)) {
+                        push_tensor_pieces(ps, e, &regions[p.region], p.offs, from_file, (size_t) first*expert_bytes,
+                                (size_t) (first + count)*expert_bytes);
+                    }
+                }
+            }
+            uint64_t bytes = 0;
+            for (const auto & piece : ps) {
+                bytes += piece.len;
+            }
+            pass_bytes[pass] += bytes;
+            if (k < step_log.size()) {
+                step_log[k].bytes += bytes;
+            }
+            early_union_bytes += bytes;
+            if (!final) {
+                early_bytes += bytes;
+            }
+            if (t_first == 0) {
+                t_first = ggml_time_us();
+            }
+            {
+                std::lock_guard<std::mutex> lk(mtx);
+                queue.insert(queue.end(), ps.begin(), ps.end());
+                pieces_left += ps.size();
+            }
+            cv.notify_all();
+        }
+        if (final) {
+            break;
+        }
+    }
+    {
+        std::unique_lock<std::mutex> lk(mtx);
+        cv.wait(lk, [&] { return stop || io_error || pieces_left == 0; });
+        if (stop) {
+            return 0;
+        }
+        if (io_error) {
+            return -1;
+        }
+    }
+    size_t n_have = 0;
+    for (uint8_t h : have) {
+        n_have += h;
+    }
+    for (int ti : layers[il].tensors) {
+        const auto & e = exps[ti];
+        if (!tensor_streamed(il, e)) {
+            continue;
+        }
+        const size_t expert_bytes = e.t->nb[1] * e.t->ne[1];
+        routed_skip_bytes += e.nbytes - std::min(e.nbytes, n_have*expert_bytes);
+    }
+    const double copy_ms = t_first ? (ggml_time_us() - t_first) / 1000.0 : 0.0;
+    st.t_copy_submit_ms += copy_ms;
+    pass_copy_ms[pass] += copy_ms;
+    if (k < step_log.size()) {
+        step_log[k].t_wait0_us = t_first;
+        step_log[k].copy_ms    = copy_ms;
+    }
+    {
+        std::lock_guard<std::mutex> lk(mtx);
+        step_mask[k] = std::move(have); // LLAMA_B1_CHECK_COPY checks what was read
+    }
+    return 1;
 }
 
 llm_b1_ffn * llama_b1::ffn(size_t ub) {

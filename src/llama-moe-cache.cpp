@@ -5621,6 +5621,23 @@ struct llama_moe_cache::impl {
         return before - el_mapped(one->buf.get());
     }
 
+    bool holds(const ggml_tensor * w, int64_t e) const {
+        const auto it = bindings.find(w);
+        if (it == bindings.end() || it->second.il < 0 || it->second.il >= (int32_t) layers.size()) {
+            return false;
+        }
+        const int32_t il = it->second.il;
+        const int32_t ig = layers[il].ig;
+        if (ig < 0 || ig >= (int32_t) groups.size()) {
+            return false;
+        }
+        const moe_cache_lru & lru = groups[ig].lru;
+        if (il >= (int32_t) lru.slot_map.size() || lru.slot_map[il] == nullptr || e < 0 || e >= lru.n_expert) {
+            return false;
+        }
+        return lru.slot_map[il][e] < lru.n_slots;
+    }
+
     size_t kept_bytes() const {
         size_t res = 0;
         for (const device & d : devices) {
@@ -7212,6 +7229,10 @@ size_t llama_moe_cache::kvtail_mapped_bytes() const {
         return pimpl->el_mapped(one->buf.get());
     }
     return pimpl->is_suspended ? 0 : pimpl->bank_bytes();
+}
+
+bool llama_moe_cache::holds(const ggml_tensor * w, int64_t e) const {
+    return pimpl->holds(w, e);
 }
 
 bool llama_moe_cache::suspended() const {

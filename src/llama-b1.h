@@ -21,6 +21,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstdlib>
+#include <functional>
 #include <memory>
 #include <mutex>
 #include <string>
@@ -304,6 +305,31 @@ public:
     // the routing of layer il (ffn_gather of this layer) is in the group FFN: hand its expert set to the copy thread.
     // Call it before layer_begin(il) for every layer below final_l0() when routed_only_on(); a no-op otherwise.
     void route_layer(int il);
+    // [B1E] LLAMA_B1_EARLY_READS=1 (opt-in, with LLAMA_B1_ROUTED_ONLY): the routing ids of each ubatch of a routed layer
+    // go to pinned host memory as soon as its phase-1 graph ran (an async copy and an event on the compute stream), and
+    // the copy thread reads the experts each ubatch adds to the layer's union while the later ubatches still route,
+    // instead of waiting for all of them. Same experts in the slot by the time the expert GEMMs run (the union is a
+    // superset of the final routing: a hot-bank expert routed with weight 0 is read too).
+    bool early_reads_on() const { return early_reads; }
+    // the phase-1 graph of ubatch u of layer il was submitted: queue the copy of its routing ids. Call it for the
+    // ubatches of the group in order; a no-op unless early_reads_on() and il is a routed layer about to begin
+    void route_ubatch(int il, size_t u);
+    // the experts of ids (n entries, out-of-range ids skipped) that are not set in mask yet; sets them in mask
+    static std::vector<uint32_t> union_add(std::vector<uint8_t> & mask, const int32_t * ids, size_t n) {
+        std::vector<uint32_t> fresh;
+        for (size_t i = 0; i < n; ++i) {
+            const int32_t x = ids[i];
+            if (x >= 0 && (size_t) x < mask.size() && !mask[x]) {
+                mask[x] = 1;
+                fresh.push_back((uint32_t) x);
+            }
+        }
+        return fresh;
+    }
+    // [B1R] while the context MoE cache is lent to the prompt: probe(w, e) says whether the lent cache held expert e of
+    // host experts w. With routed-only reads, end() splits the routed expert bytes by where they could come from (RAM
+    // tier, the lent VRAM cache only, storage). An empty probe clears it.
+    void set_lent_cache_probe(std::function<bool(const ggml_tensor *, int64_t)> probe) { lent_probe = std::move(probe); }
     // runs [first, first + count) of the experts set in mask
     static std::vector<std::pair<uint32_t, uint32_t>> expert_runs(const std::vector<uint8_t> & mask) {
         std::vector<std::pair<uint32_t, uint32_t>> runs;
@@ -518,6 +544,21 @@ private:
     size_t n_routed = 0;                         // steps whose expert set is published
     uint64_t routed_skip_bytes = 0;              // expert bytes not read because no token is routed to them
     bool routed_step(size_t k) const { return routed_only && k < steps.size() && steps[k].il < routed_l1; }
+    // [B1R] routed expert bytes by source, counted when each layer's routing is published (route_layer)
+    std::function<bool(const ggml_tensor *, int64_t)> lent_probe;
+    uint64_t src_tier_bytes = 0, src_lent_bytes = 0, src_storage_bytes = 0;
+    // [B1E] early reads (see early_reads_on())
+    bool early_reads = false;
+    ggml_backend_buffer_t early_buf = nullptr;     // pinned: the routing ids of all tokens of the current layer
+    int32_t * early_ids = nullptr;
+    std::vector<ggml_backend_event_t> early_ev;    // per ubatch: its ids reached early_ids
+    std::vector<uint32_t> ub_row0;                 // per ubatch: first token row in the group
+    std::vector<size_t>   early_n;                 // per step: ubatches whose ids copy is queued (in order)
+    uint64_t early_bytes = 0;                      // expert bytes queued before the layer's routing was complete
+    uint64_t early_union_bytes = 0;                // expert bytes read for the union (>= the final routing's)
+    uint64_t early_final_bytes = 0;                // expert bytes of the final routing of the routed steps
+    void early_free();
+    int  early_step(size_t k);                     // 1 done, 0 stopped, -1 read error
     std::vector<ggml_backend_buffer_t> ffn_buffers;
     std::unique_ptr<llm_b1_ffn> ffn_all;
     std::vector<std::unique_ptr<llm_b1_ffn>> ffn_views;

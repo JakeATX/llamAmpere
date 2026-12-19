@@ -17786,6 +17786,9 @@ int llama_context::b1_prepare(llama_memory_context_i * mctx, const llama_batch_e
         if (lent > 0 || moe_cache_allocated_bytes() == 0) {
             b1_ctx_moe_suspended = true;
             sched_need_reserve = true;
+            // [B1R] what the lent cache held, for the routed-only source counts (its slot maps stay while suspended)
+            llama_moe_cache * mc = moe_cache.get();
+            b1->set_lent_cache_probe([mc](const ggml_tensor * w, int64_t e) { return mc->holds(w, e); });
             cache_allocated = moe_cache_allocated_bytes() > 0;
             LLAMA_LOG_WARN("%s: [B1LEND] context MoE cache lent for this prompt (%.0f MiB)\n", __func__, lent/1048576.0);
         }
@@ -18699,6 +18702,9 @@ void llama_context::b1_cache_resume() {
         b1_mc_suspended = false;
     }
     if (b1_ctx_moe_suspended) {
+        if (b1) {
+            b1->set_lent_cache_probe(nullptr);
+        }
         if (b1 && b1->has_plan()) {
             b1->end(true);
         }
@@ -18925,8 +18931,35 @@ int llama_context::b1_reference_decode(const llama_batch_ext & batch_inp, const 
                                 return fail(-3);
                             }
                         }
-                        for (size_t e = 0; e < ffn_all.expert_rows.size(); ++e) {
-                            if (!ffn_all.expert_rows[e].empty()) {
+                        // LLAMA_B1_EARLY_READS: the copy thread builds the expert set ubatch by ubatch (llama_b1::union_add
+                        // over each ubatch's ids, as they land); it must come out as the final routing's set
+                        std::vector<uint8_t> read_set(model.hparams.n_expert, 0);
+                        const char * early_env = getenv("LLAMA_B1_EARLY_READS");
+                        const bool early = early_env && atoi(early_env) != 0;
+                        if (early) {
+                            size_t row = 0, n_fresh = 0;
+                            for (uint32_t n : sizes) {
+                                n_fresh += llama_b1::union_add(read_set, ids.data() + row*n_used, (size_t) n*n_used).size();
+                                row += n;
+                            }
+                            size_t n_set = 0;
+                            for (size_t e = 0; e < read_set.size(); ++e) {
+                                n_set += read_set[e];
+                                if ((bool) read_set[e] != (e < ffn_all.expert_rows.size() && !ffn_all.expert_rows[e].empty())) {
+                                    LLAMA_LOG_ERROR("%s: [B1E] per-ubatch union differs from the routing at expert %zu\n", __func__, e);
+                                    return fail(-3);
+                                }
+                            }
+                            if (n_fresh != n_set) {
+                                return fail(-3);
+                            }
+                        } else {
+                            for (size_t e = 0; e < read_set.size() && e < ffn_all.expert_rows.size(); ++e) {
+                                read_set[e] = !ffn_all.expert_rows[e].empty();
+                            }
+                        }
+                        for (size_t e = 0; e < read_set.size(); ++e) {
+                            if (read_set[e]) {
                                 continue;
                             }
                             ++*routed_skipped;
@@ -19063,6 +19096,9 @@ bool llama_context::b1_run_prefix(llama_memory_context_i * mctx, size_t ub0, ggm
             b1_cur = {};
             if (!res) {
                 return false;
+            }
+            if (routed) {
+                b1->route_ubatch(l0, u); // [B1E] early reads: this ubatch's routing goes to the copy thread now
             }
             if (b1->carry_on_host()) {
                 b1->carry_store(u);
