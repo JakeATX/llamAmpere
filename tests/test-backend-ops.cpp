@@ -16944,12 +16944,22 @@ struct test_nano_mmid2 : public test_mul_mat_id {
             if (t->type == GGML_TYPE_I32 && !ggml_is_view_op(t->op)) {
                 std::vector<int32_t> v((size_t) ggml_nelements(t));
                 ggml_backend_tensor_get(t, v.data(), 0, ggml_nbytes(t));
+                if (ids_offset) {
+                    // Move the extra zero from the shuffled padding back outside the view.
+                    for (int64_t r = 0; r < t->ne[1]; ++r) {
+                        auto row = v.begin() + r * t->ne[0];
+                        std::iter_swap(row, std::find(row, row + t->ne[0], 0));
+                    }
+                }
                 if (dup) {
                     GGML_ASSERT(n_mats >= 4);
                     for (int64_t r = 0; r < t->ne[1]; ++r) {
                         for (int64_t i = 0; i < n_used; ++i) {
                             int32_t e = 0;
-                            if (i < 4) {
+                            if (type_a == GGML_TYPE_MXFP4) {
+                                // Stock MMQ compacts at most one occurrence of each expert per token.
+                                e = i == n_used - 1 ? n_mats - 1 : (int32_t) i;
+                            } else if (i < 4) {
                                 e = 0; // heavy repeat (>8 hits -> multi-pass FC=4 loop)
                             } else if (i == 4) {
                                 e = (int32_t) (r % 2 == 0 ? 1 : 2);
@@ -16973,13 +16983,20 @@ struct test_nano_mmid2 : public test_mul_mat_id {
                         }
                     }
                 }
-                if (dup || skip) {
+                if (dup || skip || ids_offset) {
                     ggml_backend_tensor_set(t, v.data(), 0, ggml_nbytes(t));
                 }
                 for (int64_t r = 0; r < t->ne[1]; ++r) {
+                    const auto first = v.begin() + r * t->ne[0] + col_off;
+                    if (dup && type_a == GGML_TYPE_MXFP4 && !skip) {
+                        GGML_ASSERT(first[0] == 0 && first[n_used - 1] == n_mats - 1);
+                    }
                     for (int64_t i = 0; i < n_used; ++i) {
                         const int32_t e = v[(size_t) (r * t->ne[0] + col_off + i)];
                         if (e >= 0 && e < n_mats) {
+                            if (type_a == GGML_TYPE_MXFP4) {
+                                GGML_ASSERT(std::find(first, first + i, e) == first + i);
+                            }
                             used[(size_t) e] = true;
                         }
                     }
@@ -17316,8 +17333,8 @@ static void add_nano_mmid2_cases(std::vector<std::unique_ptr<test_case>> & cases
             for (int64_t n : { 1, 4, 8 }) {
                 cases.emplace_back(new test_nano_mmid2(t, 32, 10, is_up, 128, n, k, 0, false, true, false));  // skip
             }
-            for (int64_t n : { 4, 8 }) {
-                cases.emplace_back(new test_nano_mmid2(t, 32, 10, is_up, 128, n, k, 0, false, false, true));  // dup (>8 hits)
+            for (int64_t n : { 4, 7, 8 }) {
+                cases.emplace_back(new test_nano_mmid2(t, 32, 10, is_up, 128, n, k, 0, false, false, true));
             }
             for (int64_t n : { 1, 4 }) {
                 cases.emplace_back(new test_nano_mmid2(t, 32, 10, is_up, 128, n, k, mv, true, false, false)); // strided view + offset ids
