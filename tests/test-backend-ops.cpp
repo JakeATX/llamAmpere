@@ -33913,9 +33913,11 @@ struct test_nano_hc_tail : public test_case {
         }
 
         struct boundary_arm {
-            ggml_context *        ctx  = nullptr;
-            ggml_backend_buffer_t buf  = nullptr;
-            ggml_cgraph *         gf   = nullptr;
+            ggml_context *        ctx   = nullptr;
+            ggml_backend_buffer_t buf   = nullptr;
+            ggml_cgraph *         gf    = nullptr;
+            ggml_tensor *         S     = nullptr;
+            ggml_tensor *         U     = nullptr;
             ggml_tensor *         out_f = nullptr;
             ggml_tensor *         out_u = nullptr;
             ~boundary_arm() {
@@ -33934,6 +33936,8 @@ struct test_nano_hc_tail : public test_case {
             a.gf = ggml_new_graph_custom(a.ctx, 128, false);
             ggml_tensor * S   = ggml_new_tensor_2d(a.ctx, GGML_TYPE_F32, 3, E);
             ggml_tensor * U   = ggml_new_tensor_2d(a.ctx, GGML_TYPE_F32, E, 1);
+            a.S = S;
+            a.U = U;
             ggml_tensor * mix = ggml_new_tensor_2d(a.ctx, GGML_TYPE_F32, 3, 3);
             ggml_tensor * ws  = ggml_new_tensor_1d(a.ctx, GGML_TYPE_F32, 3);
             ggml_tensor * rd0 = ggml_new_tensor_1d(a.ctx, GGML_TYPE_F32, 3);
@@ -34072,18 +34076,38 @@ struct test_nano_hc_tail : public test_case {
             }
         }
 
-        // Phase 2: concurrent two-thread isolation on CUDA0 (backend=unmarked, be_other=marked, distinct inputs)
-        if (ok) {
+        // Phase 2: concurrent two-thread isolation through simultaneous warm CUDA graph replay
+        // (backend=unmarked vs be_other=marked, distinct inputs updated every round).
+        auto run_concurrent_replay_phase = [&](const char * tag, bool mark_a, bool mark_b, uint32_t seed_a, uint32_t seed_b) -> bool {
             boundary_arm arm_a, arm_b;
-            if (!build_arm(arm_a, backend, false, 3003u) || !build_arm(arm_b, be_other, true, 4004u)) {
-                printf("[NANO_HC_TAIL] multi_ctx phase2 build failed ");
-                ok = false;
+            if (!build_arm(arm_a, backend, mark_a, seed_a) || !build_arm(arm_b, be_other, mark_b, seed_b)) {
+                printf("[NANO_HC_TAIL] multi_ctx %s build failed ", tag);
+                return false;
             }
-            if (ok) {
-                const int64_t aw0 = fc(backend,  "nano_hc_write_add");
-                const int64_t an0 = fc(backend,  "nano_dual_rms_norm");
-                const int64_t bw0 = fc(be_other, "nano_hc_write_add");
-                const int64_t bn0 = fc(be_other, "nano_dual_rms_norm");
+            reset_cuda_graphs(backend);
+            reset_cuda_graphs(be_other);
+
+            const int64_t ew_a = mark_a ? exp_w : 0;
+            const int64_t en_a = mark_a ? exp_n : 0;
+            const int64_t ew_b = mark_b ? exp_w : 0;
+            const int64_t en_b = mark_b ? exp_n : 0;
+
+            std::mt19937 gen_a(seed_a ^ 0x1357u), gen_b(seed_b ^ 0x2468u);
+            std::uniform_real_distribution<float> dist(-1.2f, 1.2f);
+            auto refill = [&](ggml_tensor * t, std::mt19937 & g) {
+                std::vector<float> v((size_t) ggml_nelements(t));
+                for (float & x : v) { x = dist(g); }
+                ggml_backend_tensor_set(t, v.data(), 0, v.size() * sizeof(float));
+            };
+
+            const int rounds = warmup_calls_env() + 3;
+            int64_t caps_a = 0, reps_a = 0, caps_b = 0, reps_b = 0;
+            for (int r = 0; r < rounds; ++r) {
+                refill(arm_a.S, gen_a); refill(arm_a.U, gen_a);
+                refill(arm_b.S, gen_b); refill(arm_b.U, gen_b);
+
+                const nano_counters ba = read_counters(backend,  fc);
+                const nano_counters bb = read_counters(be_other, fc);
                 ggml_status st_a = GGML_STATUS_FAILED;
                 ggml_status st_b = GGML_STATUS_FAILED;
                 std::thread t_a([&]() { st_a = ggml_backend_graph_compute(backend,  arm_a.gf); });
@@ -34091,29 +34115,42 @@ struct test_nano_hc_tail : public test_case {
                 t_a.join();
                 t_b.join();
                 if (st_a != GGML_STATUS_SUCCESS || st_b != GGML_STATUS_SUCCESS) {
-                    printf("[NANO_HC_TAIL] multi_ctx phase2 concurrent compute failed (%d, %d) ", (int) st_a, (int) st_b);
-                    ok = false;
-                } else {
-                    const int64_t daw = fc(backend,  "nano_hc_write_add")  - aw0;
-                    const int64_t dan = fc(backend,  "nano_dual_rms_norm") - an0;
-                    const int64_t dbw = fc(be_other, "nano_hc_write_add")  - bw0;
-                    const int64_t dbn = fc(be_other, "nano_dual_rms_norm") - bn0;
-                    if (daw != 0 || dan != 0 || dbw != exp_w || dbn != exp_n) {
-                        printf("[NANO_HC_TAIL] multi_ctx phase2 concurrent isolation mismatch: ctxA=(%lld,%lld) ctxB=(%lld,%lld) ",
-                               (long long) daw, (long long) dan, (long long) dbw, (long long) dbn);
-                        ok = false;
-                    }
+                    printf("[NANO_HC_TAIL] multi_ctx %s concurrent compute failed r=%d (%d, %d) ", tag, r, (int) st_a, (int) st_b);
+                    return false;
                 }
+                const nano_counters aa = read_counters(backend,  fc);
+                const nano_counters ab = read_counters(be_other, fc);
+                if (!check_round_counters(ba, aa, ew_a, en_a, tag, r) ||
+                        !check_round_counters(bb, ab, ew_b, en_b, tag, r)) {
+                    return false;
+                }
+                caps_a += aa.cap - ba.cap;
+                reps_a += aa.rep - ba.rep;
+                caps_b += ab.cap - bb.cap;
+                reps_b += ab.rep - bb.rep;
+
                 std::vector<uint32_t> bits_a, bits_b;
-                if (ok && (!check_exact(arm_a, bits_a, "phase2A") || !check_exact(arm_b, bits_b, "phase2B"))) {
-                    ok = false;
+                if (!check_exact(arm_a, bits_a, tag) || !check_exact(arm_b, bits_b, tag)) {
+                    return false;
                 }
-                if (ok && bits_a == bits_b) {
-                    printf("[NANO_HC_TAIL] multi_ctx phase2 distinct inputs unexpectedly identical ");
-                    ok = false;
+                if (bits_a == bits_b) {
+                    printf("[NANO_HC_TAIL] multi_ctx %s distinct inputs unexpectedly identical at r=%d ", tag, r);
+                    return false;
                 }
             }
-        }
+            if (graphs_active(backend)) {
+                if (caps_a < 1 || reps_a < 2 || caps_b < 1 || reps_b < 2) {
+                    printf("[NANO_HC_TAIL] multi_ctx %s expected simultaneous warm capture & replay on both contexts "
+                           "(ctxA caps=%lld reps=%lld, ctxB caps=%lld reps=%lld) ",
+                           tag, (long long) caps_a, (long long) reps_a, (long long) caps_b, (long long) reps_b);
+                    return false;
+                }
+            }
+            return true;
+        };
+
+        if (ok) { ok = run_concurrent_replay_phase("phase2_asym_replay", false, true, 3003u, 4004u); }
+        if (ok) { ok = run_concurrent_replay_phase("phase3_sym_replay",  true,  true, 5005u, 6006u); }
 
         ggml_backend_free(be_other);
         return ok;
