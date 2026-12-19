@@ -35,10 +35,26 @@
 #if defined(__linux__)
 #include <dlfcn.h>
 #endif
-#if !defined(_WIN32)
+#include <chrono>
+#include <cerrno>
+#if defined(_WIN32)
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <windows.h>
+#undef small
+#undef near
+#undef far
+#else
+#include <spawn.h>
+#include <signal.h>
 #include <sys/wait.h>
 #include <unistd.h>
 #if defined(__APPLE__)
+#include <crt_externs.h>
 #include <mach-o/dyld.h>
 #elif defined(__FreeBSD__)
 #include <sys/sysctl.h>
@@ -703,6 +719,16 @@ static bool output_format_from_str(const std::string & s, output_formats & forma
     }
     return true;
 }
+
+#ifdef _WIN32
+static int setenv(const char * name, const char * value, int overwrite) {
+    return !overwrite && getenv(name) ? 0 : _putenv_s(name, value);
+}
+
+static int unsetenv(const char * name) {
+    return _putenv_s(name, "");
+}
+#endif
 
 static std::string test_time_now() {
     time_t t = time(NULL);
@@ -15346,6 +15372,12 @@ struct test_nano_q8mv_neg_q8p_view : public test_case {
 // planar (and BF16_DET non-planar) controls numerically vs CPU FP32, prints [Q8P_CHILD_CTRL_OK],
 // then executes the +272 B incompatible M=64 view through the requested path (expecting GGML_ABORT).
 static int run_nano_q8mv_q8p_abort_child(const char * child_mode) {
+#ifdef _WIN32
+    SetErrorMode(SEM_NOGPFAULTERRORBOX);
+#ifdef _MSC_VER
+    _set_abort_behavior(0, _WRITE_ABORT_MSG | _CALL_REPORTFAULT);
+#endif
+#endif
     ggml_backend_load_all();
     const char * be_name = getenv("GGML_TEST_NANO_Q8MV_BACKEND");
     ggml_backend_dev_t dev = (be_name && be_name[0] != '\0')
@@ -15756,6 +15788,7 @@ static int run_nano_q8mv_q8p_abort_child(const char * child_mode) {
     return 0;
 }
 
+#ifndef _WIN32
 static std::string g_tbo_self_exe;
 
 static std::string nano_q8mv_resolve_self_exe(const char * argv0) {
@@ -15813,11 +15846,7 @@ static std::string nano_q8mv_resolve_self_exe(const char * argv0) {
             std::string s = accept(fs::path(a0));
             if (!s.empty()) { return s; }
         } else if (const char * path_env = getenv("PATH")) {
-#ifdef _WIN32
-            const char sep = ';';
-#else
             const char sep = ':';
-#endif
             const char * p = path_env;
             while (*p != '\0') {
                 const char * next = strchr(p, sep);
@@ -15832,6 +15861,137 @@ static std::string nano_q8mv_resolve_self_exe(const char * argv0) {
         }
     }
     return {};
+}
+
+#endif
+
+struct nano_q8mv_env_change {
+    const char * name;
+    const char * value;
+};
+
+// Start a fresh process without running application code between fork and exec.
+// File-backed capture lets the parent enforce a deadline even if the child stops writing.
+static bool nano_q8mv_spawn_abort_child(const std::vector<nano_q8mv_env_change> & changes, int & status, std::string & output) {
+    constexpr int timeout_ms = 90000;
+    output.resize(1u << 20);
+#ifdef _WIN32
+    wchar_t exe[32768];
+    const DWORD len = GetModuleFileNameW(nullptr, exe, 32768);
+    if (!len || len >= 32768) { return false; }
+
+    auto widen = [](const char * ascii) { return std::wstring(ascii, ascii + strlen(ascii)); };
+    std::vector<std::wstring> vars;
+    wchar_t * env = GetEnvironmentStringsW();
+    if (!env) { return false; }
+    for (const wchar_t * it = env; *it; it += wcslen(it) + 1) {
+        vars.emplace_back(it);
+    }
+    FreeEnvironmentStringsW(env);
+    for (const auto & change : changes) {
+        const std::wstring prefix = widen(change.name) + L"=";
+        vars.erase(std::remove_if(vars.begin(), vars.end(), [&](const std::wstring & v) {
+            return _wcsnicmp(v.c_str(), prefix.c_str(), prefix.size()) == 0;
+        }), vars.end());
+        if (change.value) { vars.push_back(prefix + widen(change.value)); }
+    }
+    std::sort(vars.begin(), vars.end(), [](const std::wstring & a, const std::wstring & b) {
+        return _wcsicmp(a.c_str(), b.c_str()) < 0;
+    });
+    std::wstring block;
+    for (const auto & v : vars) {
+        block.append(v);
+        block.push_back(L'\0');
+    }
+    block.push_back(L'\0');
+
+    wchar_t dir[MAX_PATH], path[MAX_PATH];
+    const DWORD n = GetTempPathW(MAX_PATH, dir);
+    if (!n || n >= MAX_PATH || !GetTempFileNameW(dir, L"q8p", 0, path)) { return false; }
+    SECURITY_ATTRIBUTES sa = { sizeof(sa), nullptr, TRUE };
+    HANDLE log = CreateFileW(path, GENERIC_READ | GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_DELETE, &sa,
+                             OPEN_EXISTING, FILE_ATTRIBUTE_TEMPORARY | FILE_FLAG_DELETE_ON_CLOSE, nullptr);
+    if (log == INVALID_HANDLE_VALUE) {
+        DeleteFileW(path);
+        return false;
+    }
+    STARTUPINFOW si = {};
+    si.cb = sizeof(si);
+    si.dwFlags = STARTF_USESTDHANDLES;
+    si.hStdInput = CreateFileW(L"NUL", GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, &sa, OPEN_EXISTING, 0, nullptr);
+    si.hStdOutput = si.hStdError = log;
+    PROCESS_INFORMATION pi = {};
+    const bool started = si.hStdInput != INVALID_HANDLE_VALUE &&
+        CreateProcessW(exe, nullptr, nullptr, nullptr, TRUE, CREATE_UNICODE_ENVIRONMENT | CREATE_NO_WINDOW,
+                       &block[0], nullptr, &si, &pi);
+    if (si.hStdInput != INVALID_HANDLE_VALUE) { CloseHandle(si.hStdInput); }
+    if (!started) {
+        CloseHandle(log);
+        return false;
+    }
+    CloseHandle(pi.hThread);
+    DWORD code = 0, bytes = 0;
+    const bool done = WaitForSingleObject(pi.hProcess, timeout_ms) == WAIT_OBJECT_0;
+    if (!done) {
+        TerminateProcess(pi.hProcess, 1);
+        WaitForSingleObject(pi.hProcess, 5000);
+    }
+    const bool ok = done && GetExitCodeProcess(pi.hProcess, &code) &&
+        SetFilePointer(log, 0, nullptr, FILE_BEGIN) != INVALID_SET_FILE_POINTER &&
+        ReadFile(log, &output[0], (DWORD) output.size(), &bytes, nullptr);
+    CloseHandle(pi.hProcess);
+    CloseHandle(log);
+    output.resize(bytes);
+    status = (int) code;
+    return ok;
+#else
+    std::vector<std::string> vars;
+#ifdef __APPLE__
+    char ** inherited = *_NSGetEnviron();
+#else
+    char ** inherited = environ;
+#endif
+    for (char ** it = inherited; *it; ++it) {
+        vars.emplace_back(*it);
+    }
+    for (const auto & change : changes) {
+        const std::string prefix = std::string(change.name) + "=";
+        vars.erase(std::remove_if(vars.begin(), vars.end(), [&](const std::string & v) {
+            return v.compare(0, prefix.size(), prefix) == 0;
+        }), vars.end());
+        if (change.value) { vars.push_back(prefix + change.value); }
+    }
+    std::vector<char *> envp;
+    for (auto & v : vars) { envp.push_back(&v[0]); }
+    envp.push_back(nullptr);
+    std::unique_ptr<FILE, decltype(&fclose)> log(tmpfile(), fclose);
+    if (!log || g_tbo_self_exe.empty()) { return false; }
+    posix_spawn_file_actions_t actions;
+    if (posix_spawn_file_actions_init(&actions) != 0) { return false; }
+    pid_t pid;
+    char * argv[] = { &g_tbo_self_exe[0], nullptr };
+    const int fd = fileno(log.get());
+    const bool started = posix_spawn_file_actions_adddup2(&actions, fd, STDOUT_FILENO) == 0 &&
+                         posix_spawn_file_actions_adddup2(&actions, fd, STDERR_FILENO) == 0 &&
+                         posix_spawn(&pid, argv[0], &actions, nullptr, argv, envp.data()) == 0;
+    posix_spawn_file_actions_destroy(&actions);
+    if (!started) { return false; }
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(timeout_ms);
+    for (;;) {
+        const pid_t result = waitpid(pid, &status, WNOHANG);
+        if (result == pid) { break; }
+        if (result < 0 && errno != EINTR) { return false; }
+        if (std::chrono::steady_clock::now() >= deadline) {
+            kill(pid, SIGKILL);
+            while (waitpid(pid, &status, 0) < 0 && errno == EINTR) {}
+            return false;
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(20));
+    }
+    rewind(log.get());
+    output.resize(fread(&output[0], 1, output.size(), log.get()));
+    return !ferror(log.get()) && (WIFEXITED(status) || (WIFSIGNALED(status) && WTERMSIG(status) == SIGABRT));
+#endif
 }
 
 // BLOCKER 1 execution regression: spawns isolated child processes via portable self-executable
@@ -15858,22 +16018,6 @@ struct test_nano_q8mv_q8p_incompat_exec : public test_case {
     size_t max_tensors() override { return 16; }
     bool use_weight_context() override { return true; }
     const char * forbidden_fusion() override { return "nano_q8mv_any"; }
-
-    bool extra_backend_supported(ggml_backend_t backend, std::string & reason) override {
-        if (!nano_q8mv_is_cuda(backend)) {
-            return true;
-        }
-#if defined(_WIN32)
-        reason = "subprocess abort isolation requires POSIX fork/exec";
-        return false;
-#else
-        if (g_tbo_self_exe.empty()) {
-            reason = "self executable path unavailable for subprocess abort isolation";
-            return false;
-        }
-        return true;
-#endif
-    }
 
     ggml_tensor * build_graph(ggml_context * ctx) override {
         return build_graph(ctx, ctx);
@@ -15903,11 +16047,6 @@ struct test_nano_q8mv_q8p_incompat_exec : public test_case {
         if (!nano_q8mv_is_cuda(backend) || round != 1) {
             return true;
         }
-#if !defined(_WIN32)
-        if (g_tbo_self_exe.empty()) {
-            printf("[NANO_Q8MV:neg_q8p_incompat_exec] missing self executable path ");
-            return false;
-        }
         const char * be_name = ggml_backend_dev_name(ggml_backend_get_device(backend));
         struct child_spec {
             const char * mode;
@@ -15931,61 +16070,32 @@ struct test_nano_q8mv_q8p_incompat_exec : public test_case {
             { "nk",         "0", "9", "1", "1", "1",     "1"     },
         };
         for (const auto & sp : specs) {
-            int pipefd[2];
-            if (pipe(pipefd) != 0) {
-                printf("[NANO_Q8MV:neg_q8p_incompat_exec:%s] pipe() failed ", sp.mode);
-                return false;
-            }
-            const pid_t pid = fork();
-            if (pid < 0) {
-                close(pipefd[0]);
-                close(pipefd[1]);
-                printf("[NANO_Q8MV:neg_q8p_incompat_exec:%s] fork() failed ", sp.mode);
-                return false;
-            }
-            if (pid == 0) {
-                // Child: do NOT touch CUDA before execv.
-                close(pipefd[0]);
-                dup2(pipefd[1], STDOUT_FILENO);
-                dup2(pipefd[1], STDERR_FILENO);
-                close(pipefd[1]);
-                setenv("GGML_TEST_NANO_Q8MV_Q8P_ABORT_CHILD", sp.mode, 1);
-                if (be_name) { setenv("GGML_TEST_NANO_Q8MV_BACKEND", be_name, 1); }
-                setenv("GGML_CUDA_Q8P", "1", 1);
-                setenv("GGML_CUDA_BF16_DET", sp.bf16_det, 1);
-                setenv("GGML_CUDA_BF16_DET_MIN_N", sp.bf16_min_n, 1);
-                setenv("GGML_CUDA_DISABLE_FUSION", sp.dis_fuse, 1);
-                setenv("GGML_CUDA_NK_DENSE_TC", sp.nk_on, 1);
-                if (sp.nk_min_rows) { setenv("GGML_CUDA_NK_DENSE_TC_MIN_ROWS", sp.nk_min_rows, 1); } else { unsetenv("GGML_CUDA_NK_DENSE_TC_MIN_ROWS"); }
-                if (sp.nk_mint)     { setenv("GGML_CUDA_NK_DENSE_TC_MINT",     sp.nk_mint,     1); } else { unsetenv("GGML_CUDA_NK_DENSE_TC_MINT"); }
-                unsetenv("GGML_CUDA_NK_DENSE_TC_MAX_ROWS");
-                unsetenv("GGML_CUDA_NK_DENSE_TC_HEAD_PATH");
-                unsetenv("GGML_CUDA_INKGLUE");
-                unsetenv("GGML_CUDA_INKGLUE_MMG");
-                unsetenv("GGML_CUDA_INKGLUE_NORMQ");
-                unsetenv("GGML_CUDA_GRAPH_OPT");
-                std::vector<char> exe_buf(g_tbo_self_exe.begin(), g_tbo_self_exe.end());
-                exe_buf.push_back('\0');
-                char * const child_argv[] = { exe_buf.data(), nullptr };
-                execv(exe_buf.data(), child_argv);
-                _exit(127);
-            }
-            close(pipefd[1]);
-            std::string captured;
-            char buf[512];
-            for (;;) {
-                const ssize_t n = read(pipefd[0], buf, sizeof(buf));
-                if (n <= 0) { break; }
-                captured.append(buf, (size_t) n);
-            }
-            close(pipefd[0]);
+            const std::vector<nano_q8mv_env_change> changes = {
+                { "GGML_TEST_NANO_Q8MV_Q8P_ABORT_CHILD", sp.mode },
+                { "GGML_TEST_NANO_Q8MV_BACKEND", be_name },
+                { "GGML_NO_BACKTRACE", "1" },
+                { "GGML_CUDA_Q8P", "1" },
+                { "GGML_CUDA_BF16_DET", sp.bf16_det },
+                { "GGML_CUDA_BF16_DET_MIN_N", sp.bf16_min_n },
+                { "GGML_CUDA_DISABLE_FUSION", sp.dis_fuse },
+                { "GGML_CUDA_NK_DENSE_TC", sp.nk_on },
+                { "GGML_CUDA_NK_DENSE_TC_MIN_ROWS", sp.nk_min_rows },
+                { "GGML_CUDA_NK_DENSE_TC_MINT", sp.nk_mint },
+                { "GGML_CUDA_NK_DENSE_TC_MAX_ROWS", nullptr },
+                { "GGML_CUDA_NK_DENSE_TC_HEAD_PATH", nullptr },
+                { "GGML_CUDA_INKGLUE", nullptr },
+                { "GGML_CUDA_INKGLUE_MMG", nullptr },
+                { "GGML_CUDA_INKGLUE_NORMQ", nullptr },
+                { "GGML_CUDA_GRAPH_OPT", nullptr },
+            };
             int status = 0;
-            if (waitpid(pid, &status, 0) < 0) {
-                printf("[NANO_Q8MV:neg_q8p_incompat_exec:%s] waitpid() failed ", sp.mode);
+            std::string captured;
+            if (!nano_q8mv_spawn_abort_child(changes, status, captured)) {
+                printf("[NANO_Q8MV:neg_q8p_incompat_exec:%s] child failed or timed out ", sp.mode);
                 return false;
             }
-            const bool clean_zero = WIFEXITED(status) && WEXITSTATUS(status) == 0;
-            const bool ctrl_ok    = captured.find("[Q8P_CHILD_CTRL_OK]") != std::string::npos;
+            const bool clean_zero = status == 0;
+            const bool ctrl_ok    = captured.find(std::string("[Q8P_CHILD_CTRL_OK] mode=") + sp.mode) != std::string::npos;
             const bool bypassed   = captured.find("[Q8P_CHILD_BYPASS]")  != std::string::npos;
             const bool got_diag   = captured.find("incompatible view of planar Q8_0 tensor") != std::string::npos;
             const bool route_ok   = (strcmp(sp.mode, "nk") == 0)
@@ -16000,10 +16110,6 @@ struct test_nano_q8mv_q8p_incompat_exec : public test_case {
             }
         }
         return true;
-#else
-        printf("[NANO_Q8MV:neg_q8p_incompat_exec] subprocess abort isolation unsupported on this OS ");
-        return false;
-#endif
     }
 };
 
@@ -60738,7 +60844,9 @@ static int run_q8p_check() {
 }
 
 int main(int argc, char ** argv) {
+#ifndef _WIN32
     g_tbo_self_exe = nano_q8mv_resolve_self_exe(argc > 0 ? argv[0] : nullptr);
+#endif
     // the expert-bank MUL_MAT_ID cases pass skipped (-1 / out-of-stack) ids without loading a bank model; the CUDA
     // backend zeroes their outputs only when told to (or when a hot-bank model is loaded)
 #ifdef _WIN32
