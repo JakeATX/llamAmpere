@@ -2021,6 +2021,18 @@ struct llama_moe_cache::impl {
         return dev_og->exact_wait_down(ctx, up_slots, canon[il], il, g.n_slots, (int32_t) n_used);
     }
 
+    bool og_exact_verify_enabled() const {
+        if (is_suspended || n_vstage <= 0 || og_pf_k != 0 || n_pf < n_vstage || !llama_moe_og_exact_verify_enabled()) {
+            return false;
+        }
+        for (const auto & p : og_devs) {
+            if (p && p->exact_verify_active()) {
+                return true;
+            }
+        }
+        return false;
+    }
+
     bool og_exact_verify_active(int32_t il) const {
         if (!og_exact_active(il) || n_vstage <= 0 || og_pf_k != 0 || n_pf < n_vstage) {
             return false;
@@ -5148,6 +5160,10 @@ ggml_tensor * llama_moe_cache::og_exact_wait_up(ggml_context * ctx, ggml_tensor 
 
 ggml_tensor * llama_moe_cache::og_exact_wait_down(ggml_context * ctx, ggml_tensor * up_slots, int32_t il, int64_t n_tokens, int64_t n_expert_used) const {
     return pimpl->og_exact_wait_down(ctx, up_slots, il, n_tokens, n_expert_used);
+}
+
+bool llama_moe_cache::og_exact_verify_enabled() const {
+    return pimpl->og_exact_verify_enabled();
 }
 
 bool llama_moe_cache::og_exact_verify_active(int32_t il) const {

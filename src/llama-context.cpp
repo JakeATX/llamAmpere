@@ -9572,10 +9572,11 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch &     ubatch
         spec_leaf_hits++;
         use_ubatch_copy = true;
     }
-    // fork (NANO-EXACT-PF B5/S2): attach explicit speculative verify metadata ONLY when armed by
-    // llama_moe_verify_begin() for this exact single-sequence ubatch (one-shot auto-disarm).
+    // fork (NANO-EXACT-PF B5/S2): attach explicit speculative verify metadata ONLY when verify is active
+    // and armed by llama_moe_verify_begin() for this exact single-sequence ubatch (inert when verify is off).
     if (moe_verify_guaranteed > 0) {
-        const bool match_verify = !b1_cur.active && mctx != nullptr &&
+        const bool verify_on = moe_cache != nullptr && moe_cache->og_exact_verify_enabled();
+        const bool match_verify = verify_on && !b1_cur.active && mctx != nullptr &&
                 ubatch_in.n_seqs == 1 && ubatch_in.n_seqs_unq == 1 &&
                 ubatch_in.seq_id_unq != nullptr && ubatch_in.seq_id_unq[0] == moe_verify_seq_id &&
                 !ubatch_in.is_mixed() && (int32_t) ubatch_in.n_tokens == moe_verify_n_total &&
@@ -20772,9 +20773,11 @@ bool llama_tree1seq_commit(llama_context * ctx, llama_seq_id seq, const int32_t 
 }
 
 void llama_context::moe_verify_begin(llama_seq_id seq_id, int32_t n_guaranteed, int32_t n_total) {
-    if (moe_cache) {
-        moe_cache->og_exact_verify_commit(-1); // auto-commit only guaranteed prefix of any unclosed round
+    // Blocker #2: verify hooks MUST be completely inert unless verify is explicitly active.
+    if (!moe_cache || !moe_cache->og_exact_verify_enabled()) {
+        return;
     }
+    moe_cache->og_exact_verify_commit(-1); // auto-commit only guaranteed prefix of any unclosed round
     if (n_guaranteed >= 1 && n_total > n_guaranteed) {
         moe_verify_seq_id     = seq_id;
         moe_verify_guaranteed = n_guaranteed;
@@ -20787,14 +20790,16 @@ void llama_context::moe_verify_begin(llama_seq_id seq_id, int32_t n_guaranteed, 
 }
 
 void llama_context::moe_verify_commit(llama_seq_id seq_id, int32_t n_accepted_rows) {
+    // Blocker #2: verify hooks MUST be completely inert unless verify is explicitly active.
+    if (!moe_cache || !moe_cache->og_exact_verify_enabled()) {
+        return;
+    }
     if (moe_verify_seq_id == seq_id) {
         moe_verify_seq_id     = -1;
         moe_verify_guaranteed = 0;
         moe_verify_n_total    = 0;
     }
-    if (moe_cache) {
-        moe_cache->og_exact_verify_commit(n_accepted_rows);
-    }
+    moe_cache->og_exact_verify_commit(n_accepted_rows);
 }
 
 void llama_moe_verify_begin(struct llama_context * ctx, llama_seq_id seq_id, int32_t n_guaranteed, int32_t n_total) {

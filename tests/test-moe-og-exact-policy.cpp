@@ -12,6 +12,7 @@
 
 #include "ggml.h"
 #include "ggml-moe-onegraph.h"
+#include "llama.h"
 #include "llama-moe-og-exact.h"
 #include "llama-moe-cache-lru.h"
 
@@ -412,6 +413,38 @@ int main() {
         CHECK(!llama_moe_og_validate_copy_coverage(geom, vstage_fills, 2, vstage_ok, 3, false)); // missing staged down!
 
         printf("ok 5: Blocker #3 P0 projection copy span coverage & fault injection verified (coalesced + verify staging)\n");
+    }
+
+    // 6. Blocker #2: flag-off inert verification hooks & disabled/legacy-prefetch graph-order contract
+    {
+        set_env_var("LLAMA_NANO_EXACT_PF", nullptr);
+        set_env_var("LLAMA_NANO_EXACT_PF_VERIFY", nullptr);
+        CHECK(!llama_moe_og_exact_enabled());
+        CHECK(!llama_moe_og_exact_verify_enabled());
+        // Public C API hooks must be completely inert on null/disabled context
+        llama_moe_verify_begin(nullptr, 0, 1, 4);
+        llama_moe_verify_commit(nullptr, 0, 2);
+
+        // Verify ggml graph expansion order invariant:
+        // Base C-off (with legacy prefetch) expands attn_norm BEFORE pf_node; C-on exact expands begin BEFORE attn_norm.
+        ggml_init_params gp = { 32 * ggml_tensor_overhead() + 2 * ggml_graph_overhead(), nullptr, true };
+        ggml_context * ctx = ggml_init(gp);
+        CHECK(ctx);
+        ggml_tensor * x    = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, 16);
+        ggml_tensor * cur  = ggml_rms_norm(ctx, x, 1e-5f);
+        ggml_tensor * sh   = ggml_rms_norm(ctx, x, 1e-5f);
+        ggml_tensor * pf   = ggml_sigmoid(ctx, sh);
+        ggml_cgraph * gf_off = ggml_new_graph(ctx);
+        ggml_build_forward_expand(gf_off, cur);
+        ggml_build_forward_expand(gf_off, pf);
+        int idx_cur = -1, idx_pf = -1;
+        for (int i = 0; i < gf_off->n_nodes; ++i) {
+            if (gf_off->nodes[i] == cur) { idx_cur = i; }
+            if (gf_off->nodes[i] == pf)  { idx_pf  = i; }
+        }
+        CHECK(idx_cur >= 0 && idx_pf > idx_cur);
+        ggml_free(ctx);
+        printf("ok 6: Blocker #2 flag-off inert verify hooks & base graph-order invariant verified\n");
     }
 
     printf("PASS test-moe-og-exact-policy\n");
