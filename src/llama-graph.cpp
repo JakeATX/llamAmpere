@@ -5154,7 +5154,11 @@ llm_graph_moe_cache_slots llm_graph_context::build_moe_cache_slots(
     if (cpu_map == nullptr && n_tokens >= 1 && n_tokens <= 8 &&
             n_tokens * std::max(n_expert_used, selected_experts->ne[0]) <= GGML_MOE_OG_MAX_IDS) {
         ggml_tensor * og_ids = ggml_reshape_1d(ctx0, ids_2d, ggml_nelements(ids_2d));
-        if (ggml_tensor * og = moe_cache->og_slots(ctx0, og_ids, cache_il, selected_experts->ne[1], selected_experts->ne[0])) {
+        // fork (ONEGRAPH skip): the router weights, flat in the ids' order, when the device skip is on (flag off: nullptr, graph unchanged)
+        ggml_tensor * og_w = (allow_ssd_skip && weights != nullptr && moe_cache->og_skip_enabled() && weights->type == GGML_TYPE_F32 &&
+                ggml_nelements(weights) == ggml_nelements(ids_2d))
+            ? ggml_cont(ctx0, ggml_reshape_1d(ctx0, weights, ggml_nelements(weights))) : nullptr;
+        if (ggml_tensor * og = moe_cache->og_slots(ctx0, og_ids, cache_il, selected_experts->ne[1], selected_experts->ne[0], og_w)) {
             ggml_backend_sched_set_tensor_backend(sched, og, moe_cache->backend(cache_il));
             cb(og, "ffn_moe_og_slots", il);
             ggml_build_forward_expand(gf, og);

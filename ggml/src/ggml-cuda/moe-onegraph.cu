@@ -66,6 +66,72 @@ static __device__ __forceinline__ unsigned long long og_now_ns() {
     return t;
 }
 
+
+// fork (ONEGRAPH skip): drop low-weight cold routes on the device, the host SSD-skip rule (llama_moe_ssd_skip_select) in one block.
+// ids/weights: [n_ids] = n_tok x n_used, token-major. A route is "cold" when its expert is valid but not resident (map_row[e] >= n_slots).
+// out[i] = ids[i] for kept routes, -1 for dropped ones. Counter ctrl[5] += dropped routes (diagnostic, read at quiesce).
+static __global__ void k_moe_og_skip(const int32_t * __restrict__ ids, const float * __restrict__ w, int n_ids, int n_used,
+        const int32_t * map_row, int n_expert, int n_slots, float budget, int rank_floor, int32_t * __restrict__ out,
+        unsigned long long * ctrl) {
+    __shared__ uint8_t s_drop[GGML_MOE_OG_MAX_IDS];
+    const int t = threadIdx.x;
+    if (t < n_ids) {
+        s_drop[t] = 0;
+    }
+    __syncthreads();
+    if (t == 0) {
+        const int n_tok = n_ids / n_used;
+        const int floor_c = min(max(rank_floor, 1), n_used);
+        unsigned long long n_dropped = 0;
+        for (int tok = 0; tok < n_tok; ++tok) {
+            const int base = tok * n_used;
+            int order[GGML_MOE_OG_MAX_IDS];
+            double total = 0.0;
+            for (int j = 0; j < n_used; ++j) {
+                order[j] = j;
+                if (w[base + j] > 0.0f) { total += (double) w[base + j]; }
+            }
+            if (total <= 0.0) { continue; }
+            for (int a = 1; a < n_used; ++a) { // insertion sort, weight descending, ties keep the original rank
+                const int v = order[a];
+                int b = a - 1;
+                while (b >= 0 && (w[base + order[b]] < w[base + v] || (w[base + order[b]] == w[base + v] && order[b] > v))) {
+                    order[b + 1] = order[b];
+                    --b;
+                }
+                order[b + 1] = v;
+            }
+            const double max_drop = (double) budget * total + 1e-12 * total;
+            double dropped_mass = 0.0;
+            for (int r = n_used - 1; r >= floor_c; --r) {
+                const int idx = base + order[r];
+                const int e = ids[idx];
+                const bool cold = e >= 0 && e < n_expert && og_ld_volatile_i32(map_row + e) >= n_slots;
+                if (!cold) { continue; }
+                const double wi = w[idx] > 0.0f ? (double) w[idx] : 0.0;
+                if (dropped_mass + wi <= max_drop) {
+                    s_drop[idx] = 1;
+                    dropped_mass += wi;
+                    ++n_dropped;
+                }
+            }
+        }
+        if (n_tok > 1 && n_dropped > 0) { // as the host rule: an expert another token of the batch keeps is not dropped
+            for (int i = 0; i < n_ids; ++i) {
+                if (!s_drop[i]) { continue; }
+                for (int j = 0; j < n_ids; ++j) {
+                    if (!s_drop[j] && ids[j] == ids[i]) { s_drop[i] = 0; --n_dropped; break; }
+                }
+            }
+        }
+        ctrl[5] += n_dropped;
+    }
+    __syncthreads();
+    if (t < n_ids) {
+        out[t] = s_drop[t] ? -1 : ids[t];
+    }
+}
+
 // kernel 1: one block of GGML_MOE_OG_MAX_IDS threads
 static __global__ void k_moe_og_publish(const int32_t * __restrict__ ids, int n_ids, int n_used, const int32_t * map_row,
         int row, int n_expert, int n_slots, unsigned long long * ctrl, ggml_moe_og_ring * ring, int layer,
@@ -466,6 +532,12 @@ bool ggml_cuda_moe_og_supported(const ggml_tensor * op) {
     if (op_mode == 1 && ids->type == GGML_TYPE_F32) {
         return ids->ne[0] == map->ne[0] && ids->ne[0] <= 512 && ids->ne[1] >= 1 && ids->ne[1] <= 8 && ids->ne[2] == 1 && ids->ne[3] == 1;
     }
+    if (op->src[3] != nullptr) { // skip weights: F32, contiguous, one per id
+        const ggml_tensor * w = op->src[3];
+        if (op_mode != 0 || w->type != GGML_TYPE_F32 || !ggml_is_contiguous(w) || ggml_nelements(w) != ggml_nelements(ids)) {
+            return false;
+        }
+    }
     return ids->type == GGML_TYPE_I32 && ggml_nelements(ids) <= GGML_MOE_OG_MAX_IDS;
 }
 
@@ -659,10 +731,21 @@ void ggml_cuda_moe_og_slots(ggml_backend_cuda_context & ctx, ggml_tensor * dst) 
     const unsigned long long timeout_ns = (unsigned long long) (timeout_ms > 0 ? timeout_ms : 10000) * 1000000ULL;
 
     int32_t * map_base = (int32_t *) map->data;
-    k_moe_og_publish<<<1, GGML_MOE_OG_MAX_IDS, 0, ctx.stream()>>>((const int32_t *) ids->data, n_ids, n_used, map_row, row, n_expert,
+    const int32_t * ids_eff = (const int32_t *) ids->data;
+    ggml_cuda_pool_alloc<int32_t> skip_ids(ctx.pool());
+    if (dst->src[3] != nullptr) { // ONEGRAPH skip: the lookup, the host record and the apply kernel all see the masked ids
+        float budget;
+        memcpy(&budget, p + 8, sizeof(budget));
+        skip_ids.alloc(GGML_MOE_OG_MAX_IDS);
+        k_moe_og_skip<<<1, GGML_MOE_OG_MAX_IDS, 0, ctx.stream()>>>((const int32_t *) ids->data, (const float *) dst->src[3]->data, n_ids, n_used,
+            map_row, n_expert, n_slots, budget, p[9], skip_ids.get(), (unsigned long long *) ctrl->data);
+        CUDA_CHECK(cudaGetLastError());
+        ids_eff = skip_ids.get();
+    }
+    k_moe_og_publish<<<1, GGML_MOE_OG_MAX_IDS, 0, ctx.stream()>>>(ids_eff, n_ids, n_used, map_row, row, n_expert,
         n_slots, (unsigned long long *) ctrl->data, ring, layer, (int32_t *) dst->data, timeout_ns);
     CUDA_CHECK(cudaGetLastError());
-    k_moe_og_apply<<<64, 128, 0, ctx.stream()>>>((const int32_t *) ids->data, n_ids, map_base, row, n_expert, n_slots,
+    k_moe_og_apply<<<64, 128, 0, ctx.stream()>>>(ids_eff, n_ids, map_base, row, n_expert, n_slots,
         (const unsigned long long *) ctrl->data, ring, (int32_t *) dst->data);
     CUDA_CHECK(cudaGetLastError());
 }

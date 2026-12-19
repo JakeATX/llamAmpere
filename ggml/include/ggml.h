@@ -2760,6 +2760,17 @@ extern "C" {
             int                   n_used,
             int                   timeout_ms);
 
+    // fork (ONEGRAPH skip, LLAMA_MOE_OG_SKIP=1): make the lookup `slots` (from ggml_moe_og_slots) drop low-weight COLD routes on the device: per token,
+    // rank the routes by `weights` (F32, one per id, same order as the ids), protect the top `rank_floor`, and drop resident-miss routes from the
+    // lowest rank up while their summed weight stays within `budget` x the token's total (the host SSD-skip rule). A dropped route becomes the masked
+    // id -1 (no miss, no host record, exact-zero expert output, weights not renormalised). No host sync, one graph for every token.
+    GGML_API struct ggml_tensor * ggml_moe_og_slots_skip(
+            struct ggml_context * ctx,
+            struct ggml_tensor  * slots,
+            struct ggml_tensor  * weights,
+            float                 budget,
+            int                   rank_floor);
+
     GGML_API struct ggml_tensor * ggml_arange(
             struct ggml_context * ctx,
             float                 start,

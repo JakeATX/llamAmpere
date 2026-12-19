@@ -77,7 +77,7 @@ struct llama_moe_og {
     std::mutex mu; // the cache's LRU and slot maps (worker vs. the regular paths)
 
     // counters for the log
-    std::atomic<uint64_t> n_records{0}, n_waits{0}, n_lag{0};
+    std::atomic<uint64_t> n_records{0}, n_waits{0}, n_lag{0}, n_masked{0}, n_routes{0}; // masked = routes the GPU dropped (OG skip) or staged (prefetch)
 
 private:
     llama_moe_og() = default;

@@ -247,8 +247,9 @@ llama_moe_og::~llama_moe_og() {
         worker.join();
     }
     if (n_records.load() > 0) {
-        LLAMA_LOG_INFO("llama_moe_og: [ONEGRAPH] %llu lookups served, %llu released a waiting GPU, %llu reader lags\n",
-                (unsigned long long) n_records.load(), (unsigned long long) n_waits.load(), (unsigned long long) n_lag.load());
+        LLAMA_LOG_INFO("llama_moe_og: [ONEGRAPH] %llu lookups served, %llu released a waiting GPU, %llu reader lags, %llu of %llu routes masked (skipped or staged)\n",
+                (unsigned long long) n_records.load(), (unsigned long long) n_waits.load(), (unsigned long long) n_lag.load(),
+                (unsigned long long) n_masked.load(), (unsigned long long) n_routes.load());
     }
     for (void * p : pinned) {
         unpin(p);
@@ -497,6 +498,10 @@ void llama_moe_og::run() {
         if (s != 0) {
             if (s != next) {
                 n_lag++;
+            }
+            for (int32_t i = 0; i < rec.n_ids && i < GGML_MOE_OG_MAX_IDS; ++i) { // routes of the record that left the host plan (-1)
+                n_routes++;
+                if (rec.ids[i] < 0) { n_masked++; }
             }
             ggml_moe_og_rec * out = &ring->rec[s % GGML_MOE_OG_RING];
             int changed = 0;
