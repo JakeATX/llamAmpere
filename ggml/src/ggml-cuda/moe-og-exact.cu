@@ -34,8 +34,9 @@
 //   - PCIe4 x16 RTT ~1.5 us x 24 GB/s = 36 KB in flight needed to saturate link.
 //   - Default launch: 16 CTAs x 128 threads = 2,048 threads, 4 x int4 (16-byte __ldcs streaming loads)
 //     in flight per thread = 64 B/thread x 2,048 = 128 KB in flight (~3.5x BDP -> full ~21-24 GB/s).
-//   - Registers: ~36 regs/thread with __launch_bounds__(128, 4) -> 0 bytes local spill, <6% SM reg file.
-//   - Shared memory: 192 * 24 B = 4,608 B/CTA (<5% of Ampere 100 KB SMEM).
+//   - Registers (CUDA 12.4 sm_86, __launch_bounds__(128, 4)): exact_copy = 58 regs/thread (0 spill,
+//     ~8 CTAs/SM, ~12.5% SM reg file per CTA); exact_verify_apply = 60 regs/thread (0 spill).
+//   - Shared memory: exact_copy = 4,612 B/CTA; exact_verify_apply = 6,928 B/CTA (<7% of Ampere 100 KB SMEM).
 //   - HBM write load: 21 GB/s / 936 GB/s = 2.2% of RTX 3090 HBM bandwidth; __ldcs avoids L2 read thrash.
 //   - High-priority copy stream + cudaGraphInstantiateFlagUseNodePriority ensures copy CTAs launch
 //     immediately at the start of attention instead of queueing behind mixer waves on CUDA graph replay.
@@ -77,6 +78,32 @@ static __device__ __forceinline__ unsigned long long exact_ld_volatile_u64(const
     v = *(const volatile unsigned long long *) p;
 #else
     asm volatile("ld.volatile.global.u64 %0, [%1];" : "=l"(v) : "l"(p) : "memory");
+#endif
+    return v;
+}
+
+static __device__ __forceinline__ unsigned long long exact_ld_acquire_sys_u64(const unsigned long long * p) {
+    unsigned long long v;
+#if defined(GGML_USE_HIP) || defined(GGML_USE_MUSA)
+    v = *(const volatile unsigned long long *) p;
+    __threadfence_system();
+#elif defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 700
+    asm volatile("ld.acquire.sys.global.u64 %0, [%1];" : "=l"(v) : "l"(p) : "memory");
+#else
+    asm volatile("ld.volatile.global.u64 %0, [%1];" : "=l"(v) : "l"(p) : "memory");
+    __threadfence_system();
+#endif
+    return v;
+}
+
+static __device__ __forceinline__ int exact_ld_relaxed_sys_i32(const int * p) {
+    int v;
+#if defined(GGML_USE_HIP) || defined(GGML_USE_MUSA)
+    v = *(const volatile int *) p;
+#elif defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 700
+    asm volatile("ld.relaxed.sys.global.s32 %0, [%1];" : "=r"(v) : "l"(p) : "memory");
+#else
+    asm volatile("ld.volatile.global.s32 %0, [%1];" : "=r"(v) : "l"(p) : "memory");
 #endif
     return v;
 }
@@ -213,7 +240,7 @@ static __global__ void k_moe_og_exact_plan(
         } else {
             state = 1ULL;
             const unsigned long long t_spin0 = exact_now_ns();
-            while (exact_ld_volatile_u64((const unsigned long long *) &rec->done) != seq) {
+            while (exact_ld_acquire_sys_u64((const unsigned long long *) &rec->done) != seq) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 700 && !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
                 __nanosleep(256);
 #endif
@@ -226,9 +253,13 @@ static __global__ void k_moe_og_exact_plan(
                     break;
                 }
             }
+            if (state == 1ULL) {
+                // B1: system-scope acquire fence after host release store to rec->done, before reading response fields.
+                __threadfence_system();
+            }
             const unsigned long long t_spin1 = exact_now_ns();
             s_state = state;
-            s_n_upd = state == 1ULL ? max(0, min(rec->n_upd, GGML_MOE_OG_MAX_UPD)) : 0;
+            s_n_upd = state == 1ULL ? max(0, min(exact_ld_relaxed_sys_i32(&rec->n_upd), GGML_MOE_OG_MAX_UPD)) : 0;
             ctrl[2] = state;
             // ctrl[7] low 32 = distinct misses this layer; high 32 = 0 (cta_done counter for exact_copy)
             ctrl[7] = (unsigned long long) (uint32_t) n_misses_u;
@@ -261,7 +292,7 @@ static __global__ void k_moe_og_exact_plan(
         const ggml_moe_og_rec * rec = &ring->rec[seq % GGML_MOE_OG_RING];
         const int * u32 = (const int *) rec->upd;
         for (int i = t; i < n_upd * 2; i += blockDim.x) {
-            s_upd[i] = u32[i];
+            s_upd[i] = exact_ld_relaxed_sys_i32(u32 + i);
         }
         __syncthreads();
         for (int u = t; u < n_upd; u += blockDim.x) {
@@ -856,7 +887,7 @@ static __global__ void k_moe_og_exact_verify_publish(
         if (miss) {
             state = 1ULL;
             const unsigned long long t0 = exact_now_ns();
-            while (exact_ld_volatile_u64((const unsigned long long *) &rec->done) != seq) {
+            while (exact_ld_acquire_sys_u64((const unsigned long long *) &rec->done) != seq) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 700 && !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
                 __nanosleep(256);
 #endif
