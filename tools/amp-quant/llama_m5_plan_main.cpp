@@ -20,6 +20,7 @@
 #include <cstdlib>
 #include <filesystem>
 #include <fstream>
+#include <limits>
 #include <map>
 #include <set>
 #include <sstream>
@@ -114,8 +115,9 @@ int main(int argc, char ** argv) {
     Args a;
     if (!parse(argc, argv, a)) { usage(); return 2; }
     std::string err;
-    for (const std::string * o : { &a.out, &a.uniform_out }) {
-        for (const std::string * in : { &a.cal, &a.counts, &a.err_table, o == &a.out ? &a.uniform_out : &a.out }) {
+    for (const std::string * o : { &a.out, &a.uniform_out, &a.counts_out }) {
+        for (const std::string * in : { &a.cal, &a.counts, &a.err_table, &a.out, &a.uniform_out, &a.counts_out }) {
+            if (o == in) continue;
             if (paths_alias(*o, *in)) { fprintf(stderr, "ERROR: output '%s' aliases an input or another output ('%s')\n", o->c_str(), in->c_str()); return 2; }
         }
     }
@@ -185,18 +187,25 @@ int main(int argc, char ** argv) {
     if (usage.empty()) { fprintf(stderr, "ERROR: no MoE layers found\n"); return 2; }
     if (!a.counts_out.empty()) {
         // "<layer> <expert> <count>" per line, the --counts format (and LLAMA_MOE_CACHE_PRIOR's)
-        const std::string tmp = a.counts_out + ".tmp";
-        FILE * fo = fopen(tmp.c_str(), "w");
-        if (!fo) { fprintf(stderr, "ERROR: cannot write --counts-out '%s'\n", tmp.c_str()); return 2; }
-        fprintf(fo, "# layer expert count (routing counts, %s)\n", !a.cal.empty() ? a.cal.c_str() : a.counts.c_str());
+        const fs::path tmp = amp::make_unique_tmp_path(fs::path(a.counts_out));
+        std::ofstream fo(tmp, std::ios::trunc);
+        if (!fo) { fprintf(stderr, "ERROR: cannot write --counts-out '%s'\n", tmp.string().c_str()); return 2; }
+        fo << "# layer expert count\n";
+        fo.precision(std::numeric_limits<double>::max_digits10);
         size_t n = 0;
         for (const auto & kv : usage) {
             for (size_t e = 0; e < kv.second.size(); ++e) {
-                fprintf(fo, "%d %zu %.0f\n", kv.first, e, kv.second[e]);
+                fo << kv.first << ' ' << e << ' ' << kv.second[e] << '\n';
                 ++n;
             }
         }
-        if (fclose(fo) != 0 || std::rename(tmp.c_str(), a.counts_out.c_str()) != 0) { fprintf(stderr, "ERROR: cannot finish '%s'\n", a.counts_out.c_str()); return 2; }
+        fo.close();
+        if (!fo || !amp::atomic_replace_file(tmp, fs::path(a.counts_out))) {
+            std::error_code ec;
+            fs::remove(tmp, ec);
+            fprintf(stderr, "ERROR: cannot finish '%s'\n", a.counts_out.c_str());
+            return 2;
+        }
         printf("[llama-m5-plan] wrote %zu routing counts of %zu layers to %s\n", n, usage.size(), a.counts_out.c_str());
         if (a.out.empty() && a.uniform_out.empty()) return 0;
     }
