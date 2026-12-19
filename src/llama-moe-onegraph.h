@@ -21,11 +21,11 @@
 #include <utility>
 #include <vector>
 
-// fork (NANOOG): LLAMA_NANO_OG_AUTO=1 (off by default until gated): for the NemoChonk (Mistral 5 Nano) arch with host experts
+// fork (NANOOG): default ON for Nano since the 12-19 gates; kill switch LLAMA_NANO_OG_AUTO=0 (was: LLAMA_NANO_OG_AUTO=1 opt-in): for the NemoChonk (Mistral 5 Nano) arch with host experts
 // (--cpu-moe / -ot) the loader reads the model into anonymous memory (as -lm none) when it fits the free RAM, so the experts can
 // be page-locked, and ONEGRAPH then defaults on. Otherwise nothing changes (mmap, regular lookups). An explicit -lm or
 // LLAMA_MOE_ONEGRAPH always wins.
-bool llama_moe_og_nano_auto_wanted(); // LLAMA_NANO_OG_AUTO=1 and LLAMA_MOE_ONEGRAPH unset
+bool llama_moe_og_nano_auto_wanted(); // not LLAMA_NANO_OG_AUTO=0 and LLAMA_MOE_ONEGRAPH unset
 
 struct llama_moe_og {
     // serve(rec, copies, upd): runs on the worker under mu. It plans the lookup and appends the copies of the missing

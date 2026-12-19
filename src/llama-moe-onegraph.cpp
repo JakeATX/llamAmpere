@@ -17,9 +17,12 @@ static int64_t og_now_us() {
 }
 
 bool llama_moe_og_nano_auto_wanted() {
+    // default ON for Nano (gated 12-19: 32K/100K x plain/MTP, +20.7..+32.2%, 6-seed ABBA); kill switch LLAMA_NANO_OG_AUTO=0;
+    // an explicit LLAMA_MOE_ONEGRAPH always wins
     const char * a = getenv("LLAMA_NANO_OG_AUTO");
     const char * e = getenv("LLAMA_MOE_ONEGRAPH");
-    return a && atoi(a) == 1 && (!e || !e[0]);
+    const bool off = a && a[0] && atoi(a) == 0;
+    return !off && (!e || !e[0]);
 }
 
 int llama_moe_og::mode(bool default_on) {

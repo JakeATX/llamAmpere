@@ -3223,6 +3223,16 @@ common_init_result::common_init_result(common_params & params, bool model_only) 
         if (ub_needs_ctx && !ub_ctx_waived && !(params.n_ctx > 0 && !params.card_preset_ctx_default)) {
             ceiling = params.n_ubatch;
         }
+        // fork (NANOUB): Nano with host experts (--cpu-moe / -ot) decodes from the VRAM expert cache, whose auto size is free memory minus a
+        // compute reserve that grows with the ub ceiling (1.9 MiB per row above 512). Ceiling 1024 instead of 2048 hands ~2 GiB to the cache:
+        // 32K plain decode 48.3 -> 50.4 tok/s (+4.3%, ONEGRAPH, HOME 3090 Ti, 2 seeds), prefill unchanged (343.6 vs 343.3 tok/s). Nano with
+        // everything in VRAM keeps 2048. LLAMA_UB_CEILING and an explicit -ub win; LLAMA_NANO_UB_DEFAULT=0 restores the table ceiling.
+        if (ub_arch == "nemochonk" && !params.tensor_buft_overrides.empty()) {
+            const char * nub = getenv("LLAMA_NANO_UB_DEFAULT");
+            if (!(nub && nub[0] && atoi(nub) == 0)) {
+                ceiling = std::min(ceiling, 1024);
+            }
+        }
         // -b on a 24 GB card: the table's batch_24g (Inkling 2048: INKCOMP F262 -ub 1024 -b 2048), else the UBDEFAULT rule
         const int32_t batch_24g = common_arch_defaults_enabled() ? common_arch_batch_24g(ub_arch) : 0;
         if (const char * e = getenv("LLAMA_UB_CEILING"); e && e[0]) {

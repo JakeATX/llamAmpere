@@ -2817,11 +2817,17 @@ llama_context::llama_context(const llama_model & model, llama_context_params par
                 const uint32_t n_swa_max = std::max(model.hparams.n_swa, model.hparams.n_swa_mid);
                 const double swa_extra = ink_rows_cap && n_swa_max > 0 ?
                     (double) (cparams.n_ubatch - 512) * 512.0 * model.hparams.n_head() * 4.0 / (1024.0 * 1024.0) : 0.0;
-                const double reserve0 = dsv41_ep2
+                const double reserve0_formula = dsv41_ep2
                     ? (900.0 + 256.0 + (double) cparams.n_ctx * 1.0 / 1024.0 +
                        std::max(0.0, (double) (ink_rows_cap ? 512u : cparams.n_ubatch) - 512.0) * 1.45 + swa_extra + extra)
                     : (900.0 + 256.0 + (double) cparams.n_ctx * 2.0 / 1024.0 +
                        std::max(0.0, (double) (ink_rows_cap ? 512u : cparams.n_ubatch) - 512.0) * 1.9 + swa_extra + extra);
+                // fork (NANOUB): the formula above is the Inkling calibration; Nano's decode graph capture needs more at small ub: at ub 512
+                // the formula (1,228 MiB at ctx 36,864) died with CUDA out of memory at cudaGraphInstantiate, a 1,978 MiB reserve ran (HOME
+                // 3090 Ti, 13,480 MiB cache). Floor the reserve at 1,906 MiB + the ctx term; ub >= 1024 is above it already (2,201 MiB at 1024).
+                const double reserve0 = model.arch == LLM_ARCH_NEMOCHONK
+                    ? std::max(reserve0_formula, 1906.0 + (double) cparams.n_ctx * 2.0 / 1024.0 + swa_extra + extra)
+                    : reserve0_formula;
                 // fork (SMALLFIT): LLAMA_SMALLFIT=1 or --fit-target (fit_margin_free_mib > 0) sizes the cache to the fit line
                 const llama_smallfit_cfg sf = llama_smallfit_get();
                 const double sf_extra = llama_smallfit_boot_extra_mib(sf, 256.0);
