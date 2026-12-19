@@ -1,6 +1,6 @@
 #pragma once
 
-// NANO-CLIMB unit A: batch-1 (single-token) Q8_0 x q8_1 dense mat-vec for Ampere (sm_86+).
+// NANO-CLIMB unit A: batch-1 (single-token) Q8_0 x F32 dense mat-vec for Ampere (sm_86+).
 // Gated behind LLAMA_NANO_Q8MV=1 (default OFF).
 
 #include "common.cuh"

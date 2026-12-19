@@ -16787,6 +16787,7 @@ static int ggml_cuda_try_fuse_nano_q8mv_group(ggml_backend_cuda_context * ctx, g
             return false;
         }
         if (mm->type != GGML_TYPE_F32 || expected_x->type != GGML_TYPE_F32 ||
+                expected_x->nb[1] % 16 || mm->nb[1] % sizeof(float) ||
                 expected_x->ne[1] != 1 || expected_x->ne[2] != 1 || expected_x->ne[3] != 1 ||
                 !ggml_is_contiguous(expected_x) ||
                 mm->ne[0] != w->ne[1] || mm->ne[1] != 1 || mm->ne[2] != 1 || mm->ne[3] != 1 ||

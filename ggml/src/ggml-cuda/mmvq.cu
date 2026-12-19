@@ -3998,7 +3998,7 @@ void ggml_cuda_mul_mat_vec_q(
         fusion_local.glu_limit = fusion->glu_limit;
     }
 
-    // NANO-CLIMB unit A: batch-1 Q8_0 x q8_1 dense mat-vec (LLAMA_NANO_Q8MV=1, default off)
+    // NANO-CLIMB unit A: batch-1 Q8_0 x F32 dense mat-vec (LLAMA_NANO_Q8MV=1, default off)
     if (src0->type == GGML_TYPE_Q8_0 && !ids && !fusion && !convrot &&
             ggml_cuda_q8dense_mul_mat(ctx, src0, src1, dst)) {
         return;
@@ -4242,7 +4242,7 @@ static bool mmvq_group_launch(ggml_backend_cuda_context & ctx, ggml_tensor * con
     if (n < 1 || n > MMVQ_GROUP_MAX) {
         return false;
     }
-    // NANO-CLIMB unit A: batch-1 Q8_0 x q8_1 dense group (LLAMA_NANO_Q8MV=1, default off; reads f32 src1, vy unused)
+    // NANO-CLIMB unit A: batch-1 Q8_0 x F32 dense group (LLAMA_NANO_Q8MV=1, default off; reads f32 src1, vy unused)
     if (ggml_cuda_q8dense_group(ctx, dsts, n, vy == nullptr)) {
         return true;
     }

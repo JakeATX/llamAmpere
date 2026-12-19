@@ -3,7 +3,7 @@
 // activation quantization and runs on the same Q8-dense GGUF) and legacy mmvq_q8 across Nano shapes (N=1):
 //   - mmvq_q8   : legacy ggml_cuda_op_mul_mat_vec_q + quantize_row_q8_1_cuda (with and without quant launch)
 //   - q8a16     : current default k_q8a16<1, 2, 1> (f32 activations, no separate quantize launch)
-//   - q8dense   : new mmvq-q8dense (16B LDG.128.NA.EF + per-CTA SMEM q8_1 + dp4a + cta_sk / persistent)
+//   - q8dense   : new mmvq-q8dense (F32 activation, CTA split-K / persistent)
 //   - grouped   : linear Q+K+V (3072+9216+4608 x 3072) and sparse Q+V+K (4096+256+256 x 3072) vs 3 launches
 // Note: NMSE <= 5e-4 here is only a micro-benchmark sanity check; model quality requires same-file
 // forced-token (-b 1 -ub 1) KLD qualification against LLAMA_NANO_Q8MV=0.
@@ -412,7 +412,7 @@ int main(int argc, char ** argv) {
 
         const err_stats e_a16  = compare_f32(h_a16,  h_new);
         const err_stats e_mmvq = compare_f32(h_mmvq, h_new);
-        if (!e_a16.ok || !e_mmvq.ok) {
+        if (!e_a16.ok || !e_mmvq.ok || memcmp(h_a16.data(), h_new.data(), y_bytes)) {
             std::fprintf(stderr,
                 "PARITY FAIL on %s (aborting before timings): "
                 "a16(nmse=%.6g max=%.6g ref_nf=%d got_nf=%d) mmvq(nmse=%.6g max=%.6g ref_nf=%d got_nf=%d)\n",
@@ -541,7 +541,7 @@ int main(int argc, char ** argv) {
         CUDA_CK(cudaMemcpy(h_new.data(), d_out_new, grp_out_bytes, cudaMemcpyDeviceToHost));
         CUDA_CK(cudaMemcpy(h_a16.data(), d_out_a16, grp_out_bytes, cudaMemcpyDeviceToHost));
         const err_stats eg = compare_f32(h_a16, h_new);
-        if (!eg.ok) {
+        if (!eg.ok || memcmp(h_a16.data(), h_new.data(), grp_out_bytes)) {
             std::fprintf(stderr,
                 "GROUP PARITY FAIL on %s (aborting before timings): nmse=%.6g max=%.6g ref_nf=%d got_nf=%d\n",
                 gs.name, eg.nmse, eg.max_abs, eg.ref_nonfinite, eg.got_nonfinite);
@@ -559,7 +559,7 @@ int main(int argc, char ** argv) {
         CUDA_CK(cudaMemcpy(h_new.data(), d_out_new, grp_out_bytes, cudaMemcpyDeviceToHost));
         CUDA_CK(cudaMemcpy(h_a16.data(), d_out_a16, grp_out_bytes, cudaMemcpyDeviceToHost));
         const err_stats e3x = compare_f32(h_a16, h_new);
-        if (!e3x.ok) {
+        if (!e3x.ok || memcmp(h_a16.data(), h_new.data(), grp_out_bytes)) {
             std::fprintf(stderr,
                 "GROUP 3X PARITY FAIL on %s (aborting before timings): nmse=%.6g max=%.6g ref_nf=%d got_nf=%d\n",
                 gs.name, e3x.nmse, e3x.max_abs, e3x.ref_nonfinite, e3x.got_nonfinite);

@@ -2008,7 +2008,7 @@ struct ggml_backend_cuda_context {
         int64_t prefill_mix_actq = 0;       // [PREFILL-GLUE] depth mix + norm runs that also wrote one
         int64_t prefill_actq_hits = 0;      // [PREFILL-GLUE] consumer matmuls that took a cached activation
         int64_t m5_ai8h_vgroup = 0;         // [M5-RES] AI8H verify groups (shared activation quantize) launched by this context
-        int64_t nano_q8mv_single     = 0;   // [NANO-Q8MV] single-matrix batch-1 Q8_0 x q8_1 mat-vec launches
+        int64_t nano_q8mv_single     = 0;   // [NANO-Q8MV] single-matrix batch-1 Q8_0 x F32 mat-vec launches
         int64_t nano_q8mv_group      = 0;   // [NANO-Q8MV] grouped sibling Q8_0 mat-vec launches
         int64_t nano_q8mv_concat3    = 0;   // [NANO-Q8MV] fused 3-way Q/K/V + concat launches
         int64_t nano_q8mv_cta_sk     = 0;   // [NANO-Q8MV] intra-CTA multi-warp split-K launches

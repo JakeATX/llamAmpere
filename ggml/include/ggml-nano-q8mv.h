@@ -782,6 +782,12 @@ static inline struct ggml_nano_q8mv_effective_state ggml_nano_q8mv_eval_env(
     return st;
 }
 
+// Keep alternative stock arithmetic when a selector can displace the T=1 F32 kernel.
+static inline bool ggml_nano_q8mv_f32_decode(const struct ggml_nano_q8mv_effective_state * st) {
+    return st->active && st->q8a16_on && st->q8a16_maxt >= 1 && !(st->nk_on && st->nk_mint == 1) &&
+           !(st->bf16_det_mode != 0 && st->bf16_det_min_n <= 1);
+}
+
 // Formats the effective routing key when st->active is true; writes "" and returns 0 when inactive
 // (preserving legacy prompt-cache keys byte-for-byte). Independent arithmetic-affecting switches
 // are preserved unless their inactivity is guaranteed unconditionally.
@@ -797,7 +803,7 @@ static inline int ggml_nano_q8mv_format_eff_key(
         return 0;
     }
     return snprintf(buf, buf_size,
-        "f=%d,ng=%d,gopt=%d,inkg=%d,mmg=%d,mmgv=%d,nq=%d,nqv=%d,deps=%d,rmsv=%d,"
+        "act=f32,f=%d,ng=%d,gopt=%d,inkg=%d,mmg=%d,mmgv=%d,nq=%d,nqv=%d,deps=%d,rmsv=%d,"
         "bdet=%d,bmin=%d,a16=%d,a16t=%d,a16m=%d,"
         "q8tc=%d,q8tct=%d,m1=%d:%016llx,ia=%d,pipe=%d,db=%d,dbia=%d,dbh=%d,sk=%d,mu=%d,w32=%d,fwo=%d,"
         "nk=%d,nkmin=%d,nkmax=%d,nkmint=%d,nkhp=%d,wst=%x,"

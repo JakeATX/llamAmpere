@@ -1200,23 +1200,28 @@ static void test_sm_derived_route_expectations() {
     NANO_CHECK(eq(ggml_nano_q8mv_expected_single_route(262144, 3072, 64, true), "nano_q8mv_persistent"));
 }
 
-// BLOCKER 5 / SHOULD-FIX 5 documentation guard: verify exact int8 activation quantization rounding
-// difference vs Q8A16 FP32 activations (bit identity is ruled out by construction; same-file KLD is required).
-static void test_activation_quant_non_bit_identity() {
-    // 32-element activation block: x[0] = 1.0f, x[1] = 1/512, others 0; weight scale = 1, w[1] = 1, others 0.
-    // Q8A16 (FP32 activation) yields 1/512 = 0.001953125; int8 activation quantization rounds 127/512 -> 0.
-    const float x0 = 1.0f;
-    const float x1 = 1.0f / 512.0f;
-    const float m  = std::fmax(std::fabs(x0), std::fabs(x1));
-    const float dx = m * (1.0f / 127.0f);
-    const float inv_dx = 127.0f / m;
-    const int   q1 = (int) std::nearbyintf(x1 * inv_dx);
-    const float q8a16_dot = x1 * 1.0f;
-    const float q8mv_dot  = (float) q1 * dx;
-    NANO_CHECK(q1 == 0);
-    NANO_CHECK(q8a16_dot == 0.001953125f);
-    NANO_CHECK(q8mv_dot == 0.0f);
-    NANO_CHECK(q8mv_dot != q8a16_dot);
+static void test_f32_decode_contract() {
+    ggml_nano_q8mv_env_inputs in{};
+    in.nano_q8mv = "1";
+    auto enabled = [&]() {
+        const auto st = ggml_nano_q8mv_eval_env(&in);
+        return ggml_nano_q8mv_f32_decode(&st);
+    };
+    NANO_CHECK(enabled());
+    NANO_CHECK(build_eff_key_str(in).find("act=f32,") == 0);
+    in.q8a16 = "0";
+    NANO_CHECK(!enabled());
+    in.q8a16 = "1";
+    in.q8a16_maxt = "0";
+    NANO_CHECK(!enabled());
+    in.q8a16_maxt = "1";
+    in.nk_mint = "1";
+    NANO_CHECK(!enabled());
+    in.nk_dense_tc = "0";
+    NANO_CHECK(enabled());
+    in.bf16_det = "8";
+    in.bf16_det_min_n = "1";
+    NANO_CHECK(!enabled());
 }
 
 // Exact planar Q8_0 view counterexample vs BF16_DET (K=3072, M=512 base -> +272 B, M=64 view).
@@ -1478,41 +1483,6 @@ static void test_blocker4_graph_provenance_fingerprint() {
     NANO_CHECK(ggml_mm_node_provenance_bits(add_n, GGML_MM_BUF_USAGE_WEIGHTS, GGML_MM_BUF_USAGE_WEIGHTS, GGML_MM_BUF_USAGE_COMPUTE, true) == 0u);
 }
 
-// Exact three-way arithmetic discriminator between
-// Q8A16 (FP32 activation -> 0.5f), Stock Q8_0 MMVQ (roundf ties away from zero -> 1.0f),
-// and Nano A (1.5*2^23 FMA magic bias ties-to-even -> 0.0f) on K=256 with x=(127, 0.5, 0, ...).
-static void test_blocker6_three_way_rounding_discriminator() {
-    auto magic_i8 = [](float v, float inv_dx) -> int8_t {
-        const float f = std::fmaf(v, inv_dx, 12582912.0f);
-        uint32_t bits = 0;
-        std::memcpy(&bits, &f, sizeof(bits));
-        return (int8_t) (bits & 0xFFu);
-    };
-    const float x0     = 127.0f;
-    const float x1     = 0.5f;
-    const float m      = std::fmax(std::fabs(x0), std::fabs(x1));
-    const float dx     = m * (1.0f / 127.0f);
-    const float inv_dx = 127.0f / m;
-    NANO_CHECK(m == 127.0f && dx == 1.0f && inv_dx == 1.0f);
-
-    const float res_q8a16 = 1.0f * (1.0f * x1);
-    const float res_mmvq  = 1.0f * dx * (float) ((int8_t) std::roundf(x1 * inv_dx));
-    const float res_nano  = 1.0f * dx * (float) magic_i8(x1, inv_dx);
-    NANO_CHECK(res_q8a16 == 0.5f);
-    NANO_CHECK(res_mmvq  == 1.0f);
-    NANO_CHECK(res_nano  == 0.0f);
-    NANO_CHECK(res_q8a16 != res_mmvq && res_mmvq != res_nano && res_q8a16 != res_nano);
-
-    // Negative half-tie (-0.5f): Q8A16 = -0.5f, stock roundf = -1.0f, Nano ties-to-even = 0.0f.
-    const float neg_q8a16 = -0.5f;
-    const float neg_mmvq  = 1.0f * dx * (float) ((int8_t) std::roundf(-0.5f * inv_dx));
-    const float neg_nano  = 1.0f * dx * (float) magic_i8(-0.5f, inv_dx);
-    NANO_CHECK(neg_q8a16 == -0.5f && neg_mmvq == -1.0f && neg_nano == 0.0f);
-
-    // Odd half-tie (1.5f): Q8A16 = 1.5f, stock roundf = 2.0f, Nano ties-to-even = 2.0f.
-    NANO_CHECK((int8_t) std::roundf(1.5f * inv_dx) == 2 && magic_i8(1.5f, inv_dx) == 2);
-}
-
 // Natural FP32 alignment contract for raw dst/partials (keeping odd-row
 // concat offsets legal) and fail-closed compiled-arch guard when __CUDA_ARCH_LIST__ is unavailable.
 static void test_shouldfix5_alignment_and_compiled_arch_contract() {
@@ -1748,8 +1718,7 @@ int main(int argc, char ** argv) {
     test_blocker4_graph_provenance_fingerprint();
     test_compiled_arch_guard();
     test_sm_derived_route_expectations();
-    test_activation_quant_non_bit_identity();
-    test_blocker6_three_way_rounding_discriminator();
+    test_f32_decode_contract();
     test_shouldfix5_alignment_and_compiled_arch_contract();
     test_graph_opt_three_branch_topology();
     test_borrowed_scratch_arch_contract();

@@ -14031,7 +14031,8 @@ static ggml_nano_q8mv_effective_state nano_q8mv_eff_env() {
 }
 
 static bool nano_q8mv_env_on() {
-    return nano_q8mv_eff_env().active;
+    const auto st = nano_q8mv_eff_env();
+    return ggml_nano_q8mv_f32_decode(&st);
 }
 
 static bool nano_q8mv_splitk_env_on() {
@@ -14218,6 +14219,63 @@ static bool nano_q8mv_verify_same_graph_eager_and_det(
     return true;
 }
 
+// Independent scalar model of the stock T=1 F32 reduction, reading the packed Q8_0 row directly.
+static float nano_q8mv_reference(const uint8_t * row, const float * x, int64_t k) {
+    float lanes[32] = {};
+    for (int64_t i = 0; i < k; i += 8) {
+        const uint8_t * block = row + (i / 32)*34;
+        ggml_fp16_t scale;
+        memcpy(&scale, block, sizeof(scale));
+        const int8_t * q = (const int8_t *) (block + sizeof(scale)) + i % 32;
+        float dot = (float) q[0]*x[i];
+        for (int j = 1; j < 8; ++j) {
+            dot = std::fma((float) q[j], x[i + j], dot);
+        }
+        float & acc = lanes[(i / 8) % 32];
+        acc = std::fma(ggml_fp16_to_fp32(scale), dot, acc);
+    }
+    for (int half = 16; half > 0; half /= 2) {
+        for (int j = 0; j < half; ++j) {
+            lanes[j] += lanes[j + half];
+        }
+    }
+    return lanes[0];
+}
+
+static bool nano_q8mv_check_stock(ggml_backend_t backend, ggml_tensor * out) {
+    const ggml_tensor * w = out->src[0];
+    const ggml_tensor * x = out->src[1];
+    if (ggml_nelements(out) != out->ne[0] || ggml_nelements(x) != x->ne[0] || !ggml_is_contiguous(out) || !ggml_is_contiguous(x)) {
+        return false;
+    }
+    std::vector<float> got(out->ne[0]), ref(out->ne[0]), input(x->ne[0]);
+    std::vector<uint8_t> row(w->nb[1]);
+    ggml_backend_tensor_get(out, got.data(), 0, ggml_nbytes(out));
+    ggml_backend_tensor_get(x, input.data(), 0, ggml_nbytes(x));
+    for (int64_t r : { int64_t(0), w->ne[1]/2, w->ne[1] - 1 }) {
+        ggml_backend_tensor_get(w, row.data(), r*w->nb[1], row.size());
+        const float expected = nano_q8mv_reference(row.data(), input.data(), x->ne[0]);
+        if (!std::isfinite(expected) || memcmp(&expected, &got[r], sizeof(float))) {
+            printf("[NANO_Q8MV] scalar mismatch at row %lld (got %.9g expected %.9g) ", (long long) r, got[r], expected);
+            return false;
+        }
+    }
+    auto reg = ggml_backend_dev_backend_reg(ggml_backend_get_device(backend));
+    auto run = (ggml_cuda_nk_dense_tc_run_fn) ggml_backend_reg_get_proc_address(reg, "ggml_backend_cuda_nk_dense_tc_run");
+    std::fill(ref.begin(), ref.end(), std::numeric_limits<float>::quiet_NaN());
+    ggml_backend_tensor_set(out, ref.data(), 0, ggml_nbytes(out));
+    if (!run || !run(backend, false, w, x, out)) {
+        return false;
+    }
+    ggml_backend_synchronize(backend);
+    ggml_backend_tensor_get(out, ref.data(), 0, ggml_nbytes(out));
+    if (memcmp(got.data(), ref.data(), ggml_nbytes(out))) {
+        printf("[NANO_Q8MV] output differs from stock Q8A16 ");
+        return false;
+    }
+    return true;
+}
+
 struct test_nano_q8mv : public test_mul_mat {
     const bool   mark_nano;
     const bool   force_compute_buf;
@@ -14225,6 +14283,7 @@ struct test_nano_q8mv : public test_mul_mat {
     const char * tag;
     const bool   set_draft_role;
 
+    ggml_tensor * product          = nullptr;
     ggml_tensor * w_tensor         = nullptr;
     int           round            = 0;
     const char  * expected_counter = nullptr;
@@ -14269,6 +14328,7 @@ struct test_nano_q8mv : public test_mul_mat {
         dev_info_ok = false;
         dev_ok = false;
         ggml_tensor * out = test_mul_mat::build_graph(ctx, ctx_weights);
+        product = out;
         if (out != nullptr && out->src[0] != nullptr) {
             w_tensor = out->src[0];
             if (set_draft_role) {
@@ -14324,6 +14384,9 @@ struct test_nano_q8mv : public test_mul_mat {
             if (req_before < 0 || after <= req_before) {
                 printf("[NANO_Q8MV:%s] counter '%s' did not advance (%lld -> %lld) ",
                        tag, expected_counter, (long long) req_before, (long long) after);
+                return false;
+            }
+            if (!product || !nano_q8mv_check_stock(backend, product)) {
                 return false;
             }
         } else {
@@ -14719,7 +14782,7 @@ struct test_nano_q8mv_neg_q8p_view : public test_case {
         const ggml_nano_q8mv_effective_state st = nano_q8mv_eff_env();
         if ((m_ok_grp & (1u << 5)) == 0u || (m_ok_grp & (1u << 6)) != 0u || (m_ok_grp & (1u << 4)) == 0u ||
                 (dev_ok && (m_ok_grp & (1u << 9)) == 0u) ||
-                (st.active && dev_ok && (m_ok_grp & (1u << 0)) == 0u) ||
+                (ggml_nano_q8mv_f32_decode(&st) && dev_ok && (m_ok_grp & (1u << 0)) == 0u) ||
                 (st.mmg_eff && (m_ok_grp & (1u << 1)) == 0u)) {
             printf("[NANO_Q8MV:neg_q8p_view272] control grouped graph mask unexpected (0x%x, dev_ok=%d) ", m_ok_grp, (int) dev_ok);
             return false;
@@ -16242,7 +16305,7 @@ struct test_nano_q8mv_normq : public test_case {
             return false;
         }
         const ggml_nano_q8mv_effective_state st = nano_q8mv_eff_env();
-        if (mark_nano && st.active && dev_ok) {
+        if (mark_nano && ggml_nano_q8mv_f32_decode(&st) && dev_ok) {
             if (st.nq_eff && !has_conc) {
                 if (r1_delta.v[6] <= 0) {
                     printf("[NANO_Q8MV:normq] dedicated nano_q8mv_normq counter did not advance ");
@@ -16367,7 +16430,7 @@ struct test_nano_q8mv_normq_alias : public test_case {
         }
         const ggml_nano_q8mv_effective_state env_st = nano_q8mv_eff_env();
         if (!test_alias) {
-            if (env_st.active && dev_ok) {
+            if (ggml_nano_q8mv_f32_decode(&env_st) && dev_ok) {
                 if (env_st.nq_eff && !has_conc) {
                     if (r1_delta.v[6] <= 0) {
                         printf("[NANO_Q8MV:normq_two_inputs] nano_q8mv_normq did not advance ");
@@ -16601,13 +16664,13 @@ struct test_nano_q8mv_normq_alias : public test_case {
                 return false;
             }
             if (r == 0) {
-                if (env_st.active && dev_ok && bd.v[0] < 2) {
+                if (ggml_nano_q8mv_f32_decode(&env_st) && dev_ok && bd.v[0] < 2) {
                     ggml_gallocr_free(galloc);
                     printf("[NANO_Q8MV:normq_alias] expected standalone single>=2 on aliased fallback, got %lld ",
                            (long long) bd.v[0]);
                     return false;
                 }
-                if ((!env_st.active || !dev_ok) && bd.v[7] != 0) {
+                if ((!ggml_nano_q8mv_f32_decode(&env_st) || !dev_ok) && bd.v[7] != 0) {
                     ggml_gallocr_free(galloc);
                     printf("[NANO_Q8MV:normq_alias] unexpected engagement with flag off or unsupported arch ");
                     return false;
@@ -16738,7 +16801,7 @@ struct test_nano_q8mv_graph_replay : public test_case {
                 return false;
             }
             r1_delta = nano_q8mv_route_counts::diff(r1_after, r1_before);
-            if (st.active && dev_ok) {
+            if (ggml_nano_q8mv_f32_decode(&st) && dev_ok) {
                 // Derive small-M route expectation from actual device SM count (w_sm is 768x3072).
                 const char * want_sm = ggml_nano_q8mv_expected_single_route(768, 3072, nsm, st.splitk);
                 int want_idx = 0;
@@ -17775,7 +17838,7 @@ struct test_nano_q8mv_graph_opt : public test_case {
                 return false;
             }
             const nano_q8mv_route_counts d = nano_q8mv_route_counts::diff(c1, c0);
-            if (env_st.active && dev_ok) {
+            if (ggml_nano_q8mv_f32_decode(&env_st) && dev_ok) {
                 if (env_st.nq_eff && d.v[6] <= 0) {
                     ggml_backend_sched_free(sched);
                     printf("[NANO_Q8MV:graph_opt] linear graph with GRAPH_OPT=%d did not run nano_q8mv_normq ",
@@ -17880,7 +17943,7 @@ struct test_nano_q8mv_graph_opt : public test_case {
                 return false;
             }
             const nano_q8mv_route_counts d = nano_q8mv_route_counts::diff(c1, c0);
-            if (env_st.active && dev_ok) {
+            if (ggml_nano_q8mv_f32_decode(&env_st) && dev_ok) {
                 if (conc_par) {
                     if (d.v[6] != 0 || d.v[1] != 0 || d.v[2] != 0 || d.v[0] < 3) {
                         ggml_backend_sched_free(sched);
@@ -17926,7 +17989,7 @@ struct test_nano_q8mv_graph_opt : public test_case {
 // Expected exact outputs:
 //   Q8A16 (FP32 activation)       -> 0.5f
 //   Stock Q8_0 MMVQ (roundf)      -> 1.0f
-//   Nano A (ties-to-even FMA)     -> 0.0f
+//   Nano A (FP32 activation)      -> 0.5f
 static void nano_q8mv_fill_three_way_discriminator(ggml_tensor * w, ggml_tensor * x) {
     const int64_t K   = w->ne[0];
     const int64_t M   = w->ne[1];
@@ -17952,7 +18015,7 @@ static void nano_q8mv_fill_three_way_discriminator(ggml_tensor * w, ggml_tensor 
 // BLOCKER 4 replay regression: alternates interior, shared head without ALLOW, shared head with ALLOW,
 // unmarked source, compute buffer, and view-root provenance at UNCHANGED addresses (both uid==0 and
 // non-zero uid) after genuine CUDA graph capture, comparing every round byte-for-byte with a fresh
-// eager CUDA backend using the 3-way arithmetic discriminator input (0.0f vs 0.5f vs 1.0f).
+// eager CUDA backend using the 3-way arithmetic discriminator input (0.5f vs 1.0f).
 struct test_nano_q8mv_graph_provenance_replay : public test_case {
     const int64_t m;
     const int64_t k;
@@ -18089,6 +18152,7 @@ struct test_nano_q8mv_graph_provenance_replay : public test_case {
                 ggml_backend_buffer_set_usage(wbuf.get(), ph.buf_usage);
                 const bool is_compute_buf = (ph.buf_usage == GGML_BACKEND_BUFFER_USAGE_COMPUTE);
 
+                const bool want_nano = ph.expect_nano && ggml_nano_q8mv_f32_decode(&env_st) && dev_ok;
                 // Verify addresses and geometry are strictly unchanged across every transition.
                 if (w_op->data != saved_w_ptr || x->data != saved_x_ptr || mm->data != saved_mm_ptr) {
                     printf("[NANO_Q8MV:graph_replay_provenance:%s:%s] tensor address changed ", suite_name, ph.name);
@@ -18118,7 +18182,7 @@ struct test_nano_q8mv_graph_provenance_replay : public test_case {
                     ? 0.5f
                     : (is_compute_buf
                         ? 1.0f
-                        : ((ph.expect_nano && env_st.active && dev_ok) ? 0.0f : non_nano_val));
+                        : non_nano_val);
                 const bool eager_val_ok = (use_view && is_compute_buf && !bf16_det_n1)
                     ? (eager_f[0] == 1.0f || eager_f[0] == 0.5f)
                     : (eager_f[0] == want_val);
@@ -18132,6 +18196,7 @@ struct test_nano_q8mv_graph_provenance_replay : public test_case {
                 // and assert byte-exact equality with fresh eager on EVERY round (including round 0 right
                 // after the provenance flip!).
                 const int64_t rep0 = fc(be.get(), "cuda_graph_replays");
+                const int64_t before = fc(be.get(), "nano_q8mv_single");
                 std::vector<uint8_t> got_bytes(n_bytes);
                 for (int r = 0; r < 4; ++r) {
                     ggml_backend_tensor_set(mm, h_nan.data(), 0, n_bytes);
@@ -18142,6 +18207,11 @@ struct test_nano_q8mv_graph_provenance_replay : public test_case {
                     }
                     ggml_backend_synchronize(be.get());
                     ggml_backend_tensor_get(mm, got_bytes.data(), 0, n_bytes);
+                    if (r == 0 && ((fc(be.get(), "nano_q8mv_single") > before) != want_nano ||
+                            (ggml_nano_q8mv_f32_decode(&env_st) && dev_ok && fc(be.get(), "cuda_graph_replays") != rep0))) {
+                        printf("[NANO_Q8MV:%s] stale route after permission or usage transition ", ph.name);
+                        return false;
+                    }
                     if (got_bytes != eager_bytes) {
                         float got0 = 0.0f;
                         memcpy(&got0, got_bytes.data(), sizeof(float));
@@ -18176,11 +18246,11 @@ struct test_nano_q8mv_graph_provenance_replay : public test_case {
     }
 };
 
-// BLOCKER 6 numerical discriminator: proves exact 3-way arithmetic distinction on production CUDA:
+// BLOCKER 6 numerical discriminator: checks all three routes on production CUDA:
 // K=256, x=(127, 0.5, 0, ...), w block 0 has d=1, qs[1]=1 ->
 //   Q8A16 (unmarked weights)     = 0.5f
 //   Stock Q8_0 MMVQ (compute w)  = 1.0f
-//   Nano A (marked Nano weights) = 0.0f
+//   Nano A (marked Nano weights) = 0.5f
 struct test_nano_q8mv_three_way_discriminator : public test_case {
     const int64_t m;
     const int64_t k;
@@ -18297,13 +18367,30 @@ struct test_nano_q8mv_three_way_discriminator : public test_case {
                     return false;
                 }
             }
+            if (expect_nano_fire) {
+                std::vector<float> input(k, 0.0f);
+                for (float value : { 1.0e-35f, -1.0e-35f, std::numeric_limits<float>::max() }) {
+                    input[1] = value;
+                    ggml_backend_tensor_set(x, input.data(), 0, ggml_nbytes(x));
+                    if (ggml_backend_graph_compute(be.get(), cg) != GGML_STATUS_SUCCESS) {
+                        return false;
+                    }
+                    ggml_backend_tensor_get(out, got.data(), 0, ggml_nbytes(out));
+                    for (float result : got) {
+                        if (result != value) {
+                            printf("[NANO_Q8MV] lost finite activation %.9g ", value);
+                            return false;
+                        }
+                    }
+                }
+            }
             return true;
         };
 
         const float arm1_want = bf16_det_n1 ? 0.5f : ((env_st.q8a16_on && env_st.q8a16_maxt >= 1) ? 0.5f : 1.0f);
         const float arm2_want = bf16_det_n1 ? 0.5f : 1.0f;
-        const bool  nano_runs = !bf16_det_n1 && env_st.active && dev_ok;
-        const float arm3_want = nano_runs ? 0.0f : arm1_want;
+        const bool  nano_runs = !bf16_det_n1 && ggml_nano_q8mv_f32_decode(&env_st) && dev_ok;
+        const float arm3_want = arm1_want;
 
         if (!run_arm("q8a16_or_fallback", /*mark_nano=*/false, /*compute_buf=*/false, arm1_want, false)) {
             return false;
@@ -18487,54 +18574,14 @@ struct test_nano_q8mv_persistent_occ_align : public test_case {
                 return false;
             }
         }
-        auto ref_row = [&](int64_t r) -> double {
-            const uint8_t * row = h_w.data() + (size_t) r * row_bytes;
-            double acc = 0.0;
-            for (int64_t b = 0; b < nb; ++b) {
-                const uint8_t * blk = row + (size_t) b * bsz;
-                ggml_fp16_t d_h;
-                memcpy(&d_h, blk, sizeof(d_h));
-                const float d = ggml_fp16_to_fp32(d_h);
-                const int8_t * qs = (const int8_t *) (blk + sizeof(d_h));
-                double bsum = 0.0;
-                for (int q = 0; q < 32; ++q) {
-                    bsum += (double) qs[q] * (double) h_x[(size_t) (b * 32 + q)];
+        for (int64_t i = 0; i < 128; ++i) {
+            for (int64_t r : { i, m_pers - 1 - i }) {
+                const float ref = nano_q8mv_reference(h_w.data() + r*row_bytes, h_x.data(), k_pers);
+                if (memcmp(&got_warm[r], &ref, sizeof(float)) || (r < 17 && memcmp(&odd_17[r], &ref, sizeof(float)))) {
+                    printf("[NANO_Q8MV:pers_occ] scalar mismatch at row %lld ", (long long) r);
+                    return false;
                 }
-                acc += (double) d * bsum;
             }
-            return acc;
-        };
-        double odd_sse = 0.0, odd_sref = 0.0;
-        for (int r = 0; r < 17; ++r) {
-            if (!std::isfinite(odd_17[r])) {
-                printf("[NANO_Q8MV:pers_occ] odd-offset M=17 non-finite at row %d ", r);
-                return false;
-            }
-            const double acc  = ref_row(r);
-            const double diff = (double) odd_17[r] - acc;
-            odd_sse  += diff * diff;
-            odd_sref += acc * acc;
-        }
-        const double odd_nmse = odd_sref > 0.0 ? odd_sse / odd_sref : odd_sse;
-        if (odd_nmse > 5e-4) {
-            printf("[NANO_Q8MV:pers_occ] odd-offset M=17 CPU reference NMSE %.6g > 5e-4 ", odd_nmse);
-            return false;
-        }
-        double sse = 0.0, sref = 0.0;
-        auto check_row = [&](int64_t r) {
-            const double acc  = ref_row(r);
-            const double diff = (double) got_warm[(size_t) r] - acc;
-            sse  += diff * diff;
-            sref += acc * acc;
-        };
-        for (int64_t r = 0; r < 128; ++r) {
-            check_row(r);
-            check_row(m_pers - 1 - r);
-        }
-        const double nmse = sref > 0.0 ? sse / sref : sse;
-        if (nmse > 5e-4) {
-            printf("[NANO_Q8MV:pers_occ] CPU reference NMSE %.6g > 5e-4 ", nmse);
-            return false;
         }
         printf("[pers_occ warm_blks=%d occ_measured=%d odd_align=ok] ", warm_blks, (int) occ_measured);
         return true;
