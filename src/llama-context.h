@@ -229,6 +229,7 @@ struct llama_context {
     bool prompt_warm_join();
     bool prompt_warm_running() const { return pp_warm_thread.joinable(); }
     LLAMA_API size_t moe_cache_bytes() const;
+    bool moe_cache_xbyte_row_stats(uint64_t * misses, uint64_t * bytes, uint64_t * lookups, int32_t n_rows) const; // [XBYTE]
     void set_next_decode_phase(enum llama_decode_phase phase);
     // fork PPLAN: one-shot count of the prompt rows that follow the next decode() in later calls (llama_set_next_prompt_rows)
     void set_next_prompt_rows(int32_t n_rows_after);

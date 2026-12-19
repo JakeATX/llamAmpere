@@ -122,6 +122,8 @@ public:
     void          og_prepare();
     void          og_check_result(); // fork (ONEGRAPH): abort on a timed-out lookup before results are read
     bool          og_enabled() const; // fork (ONEGRAPH): a ONEGRAPH worker is live on any device
+    // [XBYTE] cumulative per-row decode miss counters (see llama_moe_cache_xbyte_row_stats); false when LLAMA_SPEC_XBYTE is off
+    bool   xbyte_row_stats(uint64_t * misses, uint64_t * bytes, uint64_t * lookups, int32_t n_rows) const;
 
     // fork (SPLITCAL): boot timings of the CPU expert path and an upload for LLAMA_MOE_CACHE_SPLIT_CAL and
     // LLAMA_MOE_CACHE_FEWROW_CPU=auto (see llama-moe-cache-policy.h); a no-op with both unset

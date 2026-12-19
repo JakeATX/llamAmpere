@@ -134,6 +134,7 @@ add_library(${TARGET}
     spec-tree-light.h
     speculative.cpp
     speculative.h
+    speculative-xbyte.h
     speculative-copy-json.h
     speculative-hybrid-ngram.h
     visspec.h

@@ -20850,6 +20850,15 @@ bool llama_prompt_overlap_enabled(void) {
     return pp_overlap_on();
 }
 
+// [XBYTE] see llama-ext.h
+bool llama_context::moe_cache_xbyte_row_stats(uint64_t * misses, uint64_t * bytes, uint64_t * lookups, int32_t n_rows) const {
+    return moe_cache && moe_cache->xbyte_row_stats(misses, bytes, lookups, n_rows);
+}
+
+bool llama_moe_cache_xbyte_row_stats(const llama_context * ctx, uint64_t * misses, uint64_t * bytes, uint64_t * lookups, int32_t n_rows) {
+    return ctx != nullptr && n_rows > 0 && ctx->moe_cache_xbyte_row_stats(misses, bytes, lookups, n_rows);
+}
+
 int32_t llama_moe_cache_decode_capacity(const llama_context * ctx) {
     const auto & model = ctx->get_model();
     const auto & hp = model.hparams;

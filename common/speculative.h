@@ -190,6 +190,11 @@ void common_speculative_draft(common_speculative * spec);
 // rule's count under mode-biased MTP); -1 = n_accepted (default beat kept count).
 // n_drafted keeps the attempted width across a checkpoint restore (-1 uses the drafter's current state).
 void common_speculative_accept(common_speculative * spec, llama_seq_id, uint16_t n_accepted, int32_t n_accepted_ctrl = -1, int32_t n_drafted = -1);
+// [XBYTE] (LLAMA_SPEC_XBYTE=1, default off) the cost-aware draft depth of seq_id's coming round, in [0, cap]: 0 = run a
+// plain step (no draft), > 0 = draft at most that many tokens. Call once at the start of each round of the slot (the
+// call also closes the previous round's timing). -1 = off or no drafter with it (use the usual depth). cap < 0: this
+// round starts without a pick (reused draft); its timing is dropped.
+int32_t common_speculative_xbyte_plan(common_speculative * spec, llama_seq_id seq_id, int32_t cap);
 void common_speculative_set_accepted_real(common_speculative * spec, llama_seq_id seq_id, int32_t n_real);
 
 // [Q4S-TREE] commit a winning tree leaf column into the MTP drafter before common_speculative_accept():

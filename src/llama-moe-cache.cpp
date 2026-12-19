@@ -18,6 +18,7 @@
 #include "ggml-cpp.h"
 
 #include <algorithm>
+#include <atomic>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
@@ -82,6 +83,12 @@ struct moe_cache_lru {
     // fork (INKMISS, S2-NOWAIT): busy[s] == busy_gen: slot s is being written on the copy stream, it is never a victim
     std::vector<uint32_t> busy;
     uint32_t busy_gen = 0;
+
+    // [XBYTE] read-only: whether expert e of layer il is resident (no LRU, CRF, clock or slot change)
+    bool resident(int32_t il, int32_t e) const {
+        return il >= 0 && (size_t) il < slot_map.size() && slot_map[il] != nullptr && e >= 0 && e < n_expert &&
+               slot_map[il][e] < n_slots;
+    }
 
     void init(int32_t n_layer, int32_t n_expert, int32_t n_slots) {
         GGML_ASSERT(n_class == (int) std::log2(1.0f/(1.0f - std::exp2(-1.0f/crf_half_life))) + 1);
@@ -591,6 +598,19 @@ struct llama_moe_cache::impl {
         size_t cpu    = 0; // misses computed on the CPU
         size_t bytes  = 0;
     };
+
+    // [XBYTE] (LLAMA_SPEC_XBYTE=1, default off): decode lookups (<= 8 rows) split by row index. A row is charged the
+    // experts it selects that are not resident before the lookup and not already selected by an earlier row of the same
+    // lookup (row 0 = the real token, rows 1.. = draft rows), i.e. the extra experts that row makes the step copy.
+    // Counted before plan() changes anything; workers add, the drafter reads deltas after its decode synchronized.
+    static constexpr int32_t xbyte_rows = 8;
+    const bool xbyte_on = [] {
+        const char * e = getenv("LLAMA_SPEC_XBYTE");
+        return e != nullptr && strcmp(e, "1") == 0;
+    }();
+    std::atomic<uint64_t> xbyte_miss[xbyte_rows]  = {};
+    std::atomic<uint64_t> xbyte_bytes[xbyte_rows] = {};
+    std::atomic<uint64_t> xbyte_look[xbyte_rows]  = {}; // layer lookups that contained the row
 
     // fork (INKOFFLOAD / MOE-RAM-TIER): LLAMA_MOE_CACHE_MAX_BATCH raises the largest ubatch that runs through the cache
     // (default 32; 512 when the bounded hot-expert RAM tier is active on non-EP2 so 33..512-token prompts stay on
@@ -1931,6 +1951,7 @@ struct llama_moe_cache::impl {
             return 0;
         }
         device & dev = devices[dev_id];
+        xbyte_count(g, ci, rec.ids, (size_t) rec.n_ids, rec.n_used);
         dev.og_ids.clear();
         dev.og_ids.reserve(rec.n_ids);
         for (int32_t i = 0; i < rec.n_ids; ++i) {
@@ -2923,6 +2944,7 @@ struct llama_moe_cache::impl {
             }
         }
 
+        xbyte_count(g, ci, ids.data(), ids.size(), n_used);
         if (did_ssd_skip) {
             auto no_cpu = [](size_t) { return (size_t) 0; };
             if (!g.lru.plan(ci, ssd_kept_ids.data(), ssd_kept_ids.size(), n_tok, (int32_t) ssd_kept_ids.size(), 0, no_cpu, fills, cpu, n_hit, ci == il, 0)) {
@@ -4541,6 +4563,39 @@ struct llama_moe_cache::impl {
         nvme->epoch();
     }
 
+    // [XBYTE] charge the would-be misses of one decode lookup to its rows (read-only query of the LRU, see xbyte_miss)
+    void xbyte_count(const group & g, int32_t ci, const int32_t * ids, size_t n_ids, int32_t n_used) {
+        if (!xbyte_on || ids == nullptr || n_used <= 0 || n_ids == 0 || n_ids % (size_t) n_used != 0 ||
+                n_ids / (size_t) n_used > (size_t) xbyte_rows) {
+            return;
+        }
+        size_t tuple = 0;
+        for (const ggml_tensor * b : g.banks) {
+            tuple += b ? b->nb[2] : 0;
+        }
+        const int32_t n_rows = (int32_t) (n_ids / (size_t) n_used);
+        int32_t seen[xbyte_rows*64];
+        int32_t n_seen = 0;
+        for (int32_t r = 0; r < n_rows; ++r) {
+            uint64_t miss = 0;
+            for (int32_t k = 0; k < n_used; ++k) {
+                const int32_t e = ids[(size_t) r*n_used + k];
+                if (e < 0 || e >= g.lru.n_expert || std::find(seen, seen + n_seen, e) != seen + n_seen) {
+                    continue;
+                }
+                if (n_seen < xbyte_rows*64) {
+                    seen[n_seen++] = e;
+                }
+                miss += g.lru.resident(ci, e) ? 0 : 1;
+            }
+            xbyte_look[r].fetch_add(1, std::memory_order_relaxed);
+            if (miss > 0) {
+                xbyte_miss[r].fetch_add(miss, std::memory_order_relaxed);
+                xbyte_bytes[r].fetch_add(miss*tuple, std::memory_order_relaxed);
+            }
+        }
+    }
+
     void log_stats() const {
         ggml_h2d_budget_log(); // HOSTKV08-INK: one line when GGML_H2D_BUDGET_MIB is set
         auto log = [](const char * name, const stats & st) {
@@ -5059,6 +5114,19 @@ void llama_moe_cache::window_end() {
 
 bool llama_moe_cache::boundary() const {
     return pimpl->ux.boundary;
+}
+
+bool llama_moe_cache::xbyte_row_stats(uint64_t * misses, uint64_t * bytes, uint64_t * lookups, int32_t n_rows) const {
+    if (!pimpl->xbyte_on) {
+        return false;
+    }
+    for (int32_t r = 0; r < n_rows; ++r) {
+        const bool in = r < impl::xbyte_rows;
+        if (misses)  { misses[r]  = in ? pimpl->xbyte_miss[r].load(std::memory_order_relaxed)  : 0; }
+        if (bytes)   { bytes[r]   = in ? pimpl->xbyte_bytes[r].load(std::memory_order_relaxed) : 0; }
+        if (lookups) { lookups[r] = in ? pimpl->xbyte_look[r].load(std::memory_order_relaxed)  : 0; }
+    }
+    return true;
 }
 
 void llama_moe_cache::request_end() {
