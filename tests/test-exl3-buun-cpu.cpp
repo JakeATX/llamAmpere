@@ -463,6 +463,48 @@ static bool run(ggml_backend_t backend, int bits, int cb, bool grouped, int toke
 bool test_cuda_exl3_sm86_image();
 #endif
 
+// Decode-shape microbench: one token routed to 8 experts of one width (k2 half-bits),
+// reports ns per weight. `test-exl3-buun-cpu --bench [threads]`; no pass/fail.
+static void bench_widths(ggml_backend_t backend, int threads) {
+    const int k = 2048, n = 768, experts = 8;
+    ggml_backend_cpu_set_n_threads(backend, threads);
+    for (int k2 : {2, 4, 5, 6, 7, 8, 10, 12, 16}) {
+        auto * ctx = ggml_init({4*1024*1024, nullptr, true});
+        auto * w = ggml_new_tensor_3d(ctx, ggml_exl3_nt_type_half_bits(k2, 2), k, n, experts);
+        auto * x = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, k, 1, 1);
+        auto * suh = ggml_new_tensor_2d(ctx, GGML_TYPE_F16, k, experts);
+        auto * svh = ggml_new_tensor_2d(ctx, GGML_TYPE_F16, n, experts);
+        auto * ids = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, experts, 1);
+        auto * y = ggml_mul_mat_id(ctx, w, x, ids);
+        y->src[3] = svh; y->src[4] = suh;
+        auto * graph = ggml_new_graph(ctx);
+        ggml_build_forward_expand(graph, y);
+        auto * buffer = ggml_backend_alloc_ctx_tensors(ctx, backend);
+        std::vector<unsigned char> packed(ggml_nbytes(w));
+        unsigned rng = 5;
+        for (auto & b : packed) { rng = rng*1664525u+1013904223u; b = rng >> 24; }
+        std::vector<float> in(k, 0.25f);
+        std::vector<ggml_fp16_t> sg(k*experts, ggml_fp32_to_fp16(1)), sc(n*experts, ggml_fp32_to_fp16(1));
+        std::vector<int32_t> r(experts);
+        for (int e = 0; e < experts; ++e) r[e] = e;
+        ggml_backend_tensor_set(w, packed.data(), 0, packed.size());
+        ggml_backend_tensor_set(x, in.data(), 0, ggml_nbytes(x));
+        ggml_backend_tensor_set(suh, sg.data(), 0, ggml_nbytes(suh));
+        ggml_backend_tensor_set(svh, sc.data(), 0, ggml_nbytes(svh));
+        ggml_backend_tensor_set(ids, r.data(), 0, ggml_nbytes(ids));
+        ggml_backend_graph_compute(backend, graph);
+        const int iters = 10;
+        const auto t0 = std::chrono::steady_clock::now();
+        for (int i = 0; i < iters; ++i) ggml_backend_graph_compute(backend, graph);
+        const double s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count()/iters;
+        printf("bench k2=%2d threads=%d  %8.2f ms  %6.2f Gweights/s  %6.2f GB/s packed\n", k2, threads, s*1e3,
+               double(k)*n*experts/s/1e9, double(ggml_nbytes(w))/s/1e9);
+        ggml_backend_buffer_free(buffer);
+        ggml_free(ctx);
+    }
+}
+
+
 int main(int argc, char ** argv) {
     const bool head = argc == 2 && std::strcmp(argv[1], "--gpu-head") == 0;
     gpu_executor = head || (argc == 2 && std::strcmp(argv[1], "--gpu") == 0);
@@ -481,6 +523,12 @@ int main(int argc, char ** argv) {
 #else
         return 77;
 #endif
+    }
+    if (argc >= 2 && std::strcmp(argv[1], "--bench") == 0) {
+        ggml_backend_t cpu = ggml_backend_cpu_init();
+        bench_widths(cpu, argc > 2 ? std::atoi(argv[2]) : 8);
+        ggml_backend_free(cpu);
+        return 0;
     }
     if (argc == 2 && std::strcmp(argv[1], "--cache") == 0) {
         return 77;
