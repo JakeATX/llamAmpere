@@ -3323,6 +3323,7 @@ static int gpu_encode_impl(
     float * d_SQ_span = nullptr, * d_SY_span = nullptr;
     aif25_edges * d_edges = nullptr;
     uint8_t * d_reuse = nullptr;
+    int aif25_weighted_ctas = 0, aif25_mm_ctas = 0;
     float * d_aitk_mscr = nullptr, * d_aitk_adj = nullptr;
     uint64_t * d_aitk_qpack = nullptr;
     uint16_t * d_cur_du = nullptr, * d_best_du = nullptr;
@@ -3441,6 +3442,14 @@ static int gpu_encode_impl(
         k_v3_aif25_edges<<<32, 256>>>(d_edges);
         V3_CU_CHECK(cudaGetLastError());
         if (use_ldlq) {
+            // Persistent blocks own a traceback buffer for their entire row loop. Avoid a partial second wave running that loop again.
+            int device, sms, weighted, mm;
+            V3_CU_CHECK(cudaGetDevice(&device));
+            V3_CU_CHECK(cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, device));
+            V3_CU_CHECK(cudaOccupancyMaxActiveBlocksPerMultiprocessor(&weighted, k_v3_aif25_encode_chunk128<true>, 256, 0));
+            V3_CU_CHECK(cudaOccupancyMaxActiveBlocksPerMultiprocessor(&mm, k_v3_aif25_encode_chunk128<false>, 256, 0));
+            aif25_weighted_ctas = std::min(max_ctas_alloc, sms * weighted);
+            aif25_mm_ctas = std::min(max_ctas_alloc, sms * mm);
             if (opts.mm_iters > 1) V3_CU_CHECK(gpu_scope.alloc(&d_reuse, (size_t) M_chunk));
             V3_CU_CHECK(gpu_scope.alloc(&d_qf, chunk_elems * sizeof(float)));
             V3_CU_CHECK(gpu_scope.alloc(&d_drow, (size_t) M_chunk * sizeof(float)));
@@ -3763,7 +3772,7 @@ static int gpu_encode_impl(
                                 : ((sbw == 0 && d_Dtile8) ? (d_Dtile8 + (size_t) ch * 16u * 8u)
                                 : ((sbw == 16 && d_Dtile8_blk16) ? (d_Dtile8_blk16 + (size_t) ch * 16u * 8u) : nullptr));
 
-                            k_v3_aif25_encode_chunk128<true><<<max_ctas, 256>>>(
+                            k_v3_aif25_encode_chunk128<true><<<aif25_weighted_ctas, 256>>>(
                                 d_Y, K, ch * 128, d_drow, d_Gsub, d_Ut_ch, d_Dt_ch, d_qbest, d_w10best,
                                 d_arg, d_edges, M_cur, sbw);
                             V3_CU_CHECK(cudaGetLastError());
@@ -3790,7 +3799,7 @@ static int gpu_encode_impl(
                                     const float cap = (it == 0) ? (inv_lam / 0.85f) : 0.0f;
                                     uint8_t * reuse = it > 0 ? d_reuse : nullptr;
                                     k_v3_mm_make_target<<<(unsigned) M_cur, 128>>>(d_qbest, d_drow, d_Gbest, d_SG, d_Z, inv_lam, cap, M_cur, reuse);
-                                    k_v3_aif25_encode_chunk128<false><<<max_ctas, 256>>>(
+                                    k_v3_aif25_encode_chunk128<false><<<aif25_mm_ctas, 256>>>(
                                         d_Z, 128, 0, d_drow, nullptr, nullptr, nullptr, d_qcand, d_w10cand,
                                         d_arg, d_edges, M_cur, 0, reuse);
                                     k_v3_compute_chunk_err<<<(unsigned) M_cur, 128>>>(d_Y, K, ch * 128, d_qcand, d_drow, d_Ecand, M_cur, 1.0f);
