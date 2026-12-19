@@ -215,6 +215,7 @@
 #include "ggml-cuda/head2.cuh"
 #include "ggml-cuda/hotcold-head.cuh"
 #include "ggml-cuda/moe-onegraph.cuh"
+#include "ggml-cuda/moe-og-exact.cuh"
 #include "ggml-cuda/elastic-buf.cuh"
 #include "ggml-cuda/prefill-glue.cuh"
 #include "ggml-cuda/dspine-ops.cuh"
@@ -8182,6 +8183,10 @@ static bool ggml_cuda_graph_check_compability_fast(ggml_cgraph * cgraph) {
             }
             ggml_cuda_lsa_prefetch_reserve(node); // all J3 host setup before capture
         }
+        if (node->op == GGML_OP_MOE_OG_SLOTS &&
+                ((const int32_t *) node->op_params)[5] == GGML_MOE_OG_MODE_EXACT_BEGIN) {
+            ggml_cuda_moe_og_exact_reserve(device);
+        }
     }
     return true;
 }
@@ -8295,6 +8300,10 @@ static bool ggml_cuda_graph_check_compability_plain(ggml_cgraph * cgraph) {
             } else {
                 use_cuda_graph = false;
             }
+        }
+        if (node->op == GGML_OP_MOE_OG_SLOTS &&
+                ((const int32_t *) node->op_params)[5] == GGML_MOE_OG_MODE_EXACT_BEGIN) {
+            ggml_cuda_moe_og_exact_reserve(ggml_cuda_get_device());
         }
 
         if (!use_cuda_graph) {
@@ -8596,7 +8605,7 @@ static void ggml_cuda_graph_instantiate_exec(cudaGraphExec_t * instance, cudaGra
         const char * v = std::getenv("GGML_CUDA_GRAPH_NODE_PRIORITY");
         return v && std::strcmp(v, "1") == 0;
     }();
-    if (node_prio || ggml_cuda_moe_table_prefetch_enabled()) {
+    if (node_prio || ggml_cuda_moe_table_prefetch_enabled() || ggml_cuda_moe_og_exact_active_device()) {
         CUDA_CHECK(cudaGraphInstantiateWithFlags(instance, cuda_graph, cudaGraphInstantiateFlagUseNodePriority));
         return;
     }
@@ -24222,7 +24231,7 @@ static bool ggml_cuda_graph_evaluate_and_capture(
             if (fchunk_on && use_cuda_graph && cuda_graph_update_required && chunk_graph != nullptr) {
                 fchunk_env_ok = stream_ctx.concurrent_events.empty() && !should_launch_concurrent_events &&
                     kv_stream_runtimes.empty() && !ggml_cuda_moe_table_prefetch_enabled() &&
-                    !ggml_cuda_lsa_j3_graphs() &&
+                    !ggml_cuda_lsa_j3_graphs() && !ggml_cuda_moe_og_exact_active_device() &&
                     ggml_cuda_moe_cache_device_capture_generation(cuda_ctx->device) == 0 &&
                     cuda_ctx->curr_stream_no == 0;
                 fchunk_active = fchunk_env_ok && chunk_graph->chunk_state == 2;
@@ -24237,7 +24246,8 @@ static bool ggml_cuda_graph_evaluate_and_capture(
                 ggml_tensor * node = cgraph->nodes[i];
 #ifdef USE_CUDA_GRAPH
                 if (((i >= chunk_next && i + 32 <= cgraph->n_nodes) || (lsa_cut && ggml_cuda_lsa_ahead_cut_at(cgraph, i))) &&
-                        !is_concurrent_event_active && shexp_state == 0 && cuda_ctx->curr_stream_no == 0) {
+                        !is_concurrent_event_active && shexp_state == 0 && cuda_ctx->curr_stream_no == 0 &&
+                        !ggml_cuda_moe_og_exact_pending(cuda_ctx->device)) {
                     const int cut = ggml_cuda_graph_capture_cut_ok(cuda_ctx->stream());
                     if (cut < 0) {
                         chunk_graph->chunk_state = -1;  // a side stream is open here: this graph stays whole from now on
@@ -24751,6 +24761,7 @@ static bool ggml_cuda_graph_evaluate_and_capture(
             host_block.end("conv_ring_finish", nullptr);
             host_block.begin();
             ggml_cuda_moe_cache_hf_graph_end(*cuda_ctx);
+            ggml_cuda_moe_og_exact_graph_end(*cuda_ctx);
             host_block.end("moe_cache_hf_graph_end", nullptr);
 #if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
             if (ggml_cuda_moe_table_prefetch_enabled()) {
@@ -28462,6 +28473,9 @@ static void * ggml_backend_cuda_reg_get_proc_address(ggml_backend_reg_t reg, con
     }
     if (strcmp(name, "ggml_backend_cuda_moe_og_pf_bind") == 0) {
         return (void *) ggml_backend_cuda_moe_og_pf_bind;
+    }
+    if (strcmp(name, "ggml_backend_cuda_moe_og_exact_sync") == 0) {
+        return (void *) ggml_backend_cuda_moe_og_exact_sync;
     }
     if (strcmp(name, "ggml_backend_unregister_host_buffer") == 0) {
         return (void *)ggml_backend_cuda_unregister_host_buffer;

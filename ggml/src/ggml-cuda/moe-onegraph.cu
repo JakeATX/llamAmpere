@@ -1,5 +1,6 @@
 // fork (ONEGRAPH, backlog #101): GPU-anchored MoE expert-cache lookup. See ggml/include/ggml-moe-onegraph.h.
 #include "moe-onegraph.cuh"
+#include "moe-og-exact.cuh"
 #include "ggml-backend-impl.h"
 #include "ggml-moe-onegraph.h"
 
@@ -466,6 +467,10 @@ bool ggml_cuda_moe_og_supported(const ggml_tensor * op) {
     if (op_mode == 1 && ids->type == GGML_TYPE_F32) {
         return ids->ne[0] == map->ne[0] && ids->ne[0] <= 512 && ids->ne[1] >= 1 && ids->ne[1] <= 8 && ids->ne[2] == 1 && ids->ne[3] == 1;
     }
+    if (op_mode == GGML_MOE_OG_MODE_EXACT_BEGIN || op_mode == GGML_MOE_OG_MODE_EXACT_WAIT) {
+        return ids->type == GGML_TYPE_I32 && ggml_nelements(ids) >= 1 && ggml_nelements(ids) <= GGML_MOE_OG_MAX_IDS &&
+               ggml_nelements(op) == ggml_nelements(ids);
+    }
     return ids->type == GGML_TYPE_I32 && ggml_nelements(ids) <= GGML_MOE_OG_MAX_IDS;
 }
 
@@ -640,6 +645,15 @@ void ggml_cuda_moe_og_slots(ggml_backend_cuda_context & ctx, ggml_tensor * dst) 
     const int n_ids    = (int) ggml_nelements(ids);
     const int n_expert = (int) map->ne[0];
     const int32_t * map_row = (const int32_t *) ((const char *) map->data + (size_t) row * map->nb[1]);
+
+    if (op_mode == GGML_MOE_OG_MODE_EXACT_BEGIN) {
+        ggml_cuda_moe_og_exact_begin(ctx, dst);
+        return;
+    }
+    if (op_mode == GGML_MOE_OG_MODE_EXACT_WAIT) {
+        ggml_cuda_moe_og_exact_wait(ctx, dst);
+        return;
+    }
 
     if (op_mode == 1) {
         ggml_moe_og_pf_ring * pf = og_pf_lookup(ring);

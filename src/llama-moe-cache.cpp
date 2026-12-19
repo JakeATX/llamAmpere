@@ -12,6 +12,7 @@
 #include "llama-moe-nvme.h"
 #include "llama-moe-ram-tier.h"
 #include "llama-moe-onegraph.h"
+#include "llama-moe-og-exact.h"
 #include "ggml-h2d-budget.h"
 #include "../ggml/src/ggml-backend-impl.h" // [EP2] ggml_backend_is_meta, ggml_backend_meta_simple_backend, ggml_backend_meta_mirrored_simple_tensor
 
@@ -1218,6 +1219,7 @@ struct llama_moe_cache::impl {
         if (moe_prefetch != 0 && !no_alloc && !tsplit && devices.size() == 1 && !kvtail_ok &&
                 n_zero == 0 && !round_on && !stage_on && fewrow_r == 0 && !trace_requested &&
                 ram_tier == nullptr &&
+                !(model.arch == LLM_ARCH_NEMOCHONK && llama_moe_og_exact_enabled()) &&
                 layers.size() <= GGML_MOE_OG_PF_MAX_LAYERS &&
                 llama_moe_og::mode(model.arch == LLM_ARCH_QWEN4EXP && !kvtail_ok) == 1) {
             const char * kv = getenv("LLAMA_MOE_PREFETCH_K");
@@ -1620,18 +1622,25 @@ struct llama_moe_cache::impl {
         const bool explicit_og = llama_moe_og::is_explicit();
         // NANOOG: per model; the loader chose the anonymous load for this Nano, so a decline below is logged (explicit_og logs)
         const bool nano_auto = model.arch == LLM_ARCH_NEMOCHONK && llama_moe_og_nano_auto_on();
+        const bool want_exact_pf = model.arch == LLM_ARCH_NEMOCHONK && llama_moe_og_exact_enabled();
         const int want_og = llama_moe_og::mode((model.arch == LLM_ARCH_QWEN4EXP && !kvtail_ok) || nano_auto);
         if (want_og == 0) {
+            if (want_exact_pf && !no_alloc) {
+                LLAMA_LOG_WARN("%s: [NANO-EXACT-PF] off: requires LLAMA_MOE_ONEGRAPH=1\n", __func__);
+            }
             return;
         }
+        if (want_exact_pf && want_og != 1 && !no_alloc) {
+            LLAMA_LOG_WARN("%s: [NANO-EXACT-PF] off: requires LLAMA_MOE_ONEGRAPH=1 (got mode %d)\n", __func__, want_og);
+        }
         if (tsplit) {
-            if ((explicit_og || nano_auto) && !no_alloc) {
+            if ((explicit_og || nano_auto || want_exact_pf) && !no_alloc) {
                 LLAMA_LOG_INFO("%s: [INKTSPLIT] ONEGRAPH is off under tensor split: lookups go through the host slot table\n", __func__);
             }
             return;
         }
         if (no_alloc || kvtail_ok || n_zero > 0 || round_on || stage_on || fewrow_r > 0 || trace != nullptr) {
-            if ((explicit_og || nano_auto) && !no_alloc) {
+            if ((explicit_og || nano_auto || want_exact_pf) && !no_alloc) {
                 LLAMA_LOG_WARN("%s: [ONEGRAPH] off: needs no CPU share, KVTAIL, round/staged admission, few-row tier or trace\n", __func__);
             }
             return;
@@ -1775,11 +1784,12 @@ struct llama_moe_cache::impl {
         if (active_ids.size() == 1) {
             const int32_t id = active_ids[0];
             auto merged = collect_merged_pins(-1);
+            const bool exact_pf_arg = want_exact_pf && want_og == 1;
             og_devs[id].reset(llama_moe_og::create(devices[id].backend, devices[id].buft, og_n_expert, (int32_t) layers.size(), merged,
                 [this, id](const ggml_moe_og_rec & rec, std::vector<ggml_moe_og_copy> & copies,
                            std::vector<std::pair<int32_t, int32_t>> & upd) { return og_serve(id, rec, copies, upd); },
                 [this, id](int32_t * table) { og_snapshot(id, table); },
-                want_og, og_pf_k, og_pf_budget, /*pre_pinned=*/false));
+                want_og, exact_pf_arg ? 0 : og_pf_k, exact_pf_arg ? 0 : og_pf_budget, /*pre_pinned=*/false, exact_pf_arg));
             if (og_devs[id] && og_devs[id]->prefetch_active()) {
                 og_pf_refresh(true);
                 LLAMA_LOG_WARN("%s: [ONEGRAPH-PF] async layer-ahead expert prefetch on: k=%d budget=%d sets=%d (%d bank tail slots/group)\n",
@@ -2047,6 +2057,63 @@ struct llama_moe_cache::impl {
             return nullptr;
         }
         return g.n_slots > 0 ? dev_og->prefetch(ctx, pred_ids, canon[tgt_il], tgt_il, g.n_slots) : nullptr;
+    }
+
+    bool og_exact_active(int32_t il) const {
+        if (is_suspended || il < 0 || il >= (int32_t) layers.size() || layers[il].ig < 0) {
+            return false;
+        }
+        const group & g = groups[layers[il].ig];
+        llama_moe_og * dev_og = og_for_dev(g.id);
+        return g.n_slots > 0 && dev_og != nullptr && dev_og->exact_pf_active();
+    }
+
+    bool og_exact_supports_layer(int32_t il, const ggml_tensor * up, const ggml_tensor * down, int64_t n_used) const {
+        if (!og_exact_active(il) || up == nullptr || down == nullptr || n_used < 1 || n_used > GGML_MOE_OG_MAX_IDS) {
+            return false;
+        }
+        if (get_cpu_map(il, 1) != nullptr || get_slot_map(il, 1, n_used, false) == nullptr) {
+            return false;
+        }
+        ggml_backend_t be = backend(il);
+        if (be == nullptr) {
+            return false;
+        }
+        ggml_tensor * up_c   = get_experts(up);
+        ggml_tensor * down_c = get_experts(down);
+        if (up_c == nullptr || down_c == nullptr) {
+            return false;
+        }
+        const ggml_init_params params = { 8 * ggml_tensor_overhead(), nullptr, true };
+        ggml_context_ptr probe_ctx(ggml_init(params));
+        if (!probe_ctx) {
+            return false;
+        }
+        ggml_tensor * probe_ids = ggml_new_tensor_2d(probe_ctx.get(), GGML_TYPE_I32, n_used, 1);
+        ggml_tensor * b_up      = ggml_new_tensor_3d(probe_ctx.get(), GGML_TYPE_F32, up_c->ne[0],   1,      1);
+        ggml_tensor * b_down    = ggml_new_tensor_3d(probe_ctx.get(), GGML_TYPE_F32, down_c->ne[0], n_used, 1);
+        return ggml_backend_supports_op(be, ggml_mul_mat_id(probe_ctx.get(), up_c,   b_up,   probe_ids)) &&
+               ggml_backend_supports_op(be, ggml_mul_mat_id(probe_ctx.get(), down_c, b_down, probe_ids));
+    }
+
+    ggml_tensor * og_exact_begin(ggml_context * ctx, ggml_tensor * ids, int32_t il, int64_t n_tokens, int64_t n_used) const {
+        if (!og_exact_active(il) || n_tokens != 1 || n_used < 1 || n_used > GGML_MOE_OG_MAX_IDS ||
+                n_expert_used > GGML_MOE_OG_MAX_IDS || ids == nullptr || ggml_nelements(ids) != n_used) {
+            return nullptr;
+        }
+        const group & g = groups[layers[il].ig];
+        llama_moe_og * dev_og = og_for_dev(g.id);
+        return dev_og->exact_begin(ctx, ids, canon[il], il, g.n_slots, (int32_t) n_used);
+    }
+
+    ggml_tensor * og_exact_wait(ggml_context * ctx, ggml_tensor * begin_slots, int32_t il, int64_t n_tokens, int64_t n_used) const {
+        if (!og_exact_active(il) || n_tokens != 1 || n_used < 1 || n_used > GGML_MOE_OG_MAX_IDS ||
+                n_expert_used > GGML_MOE_OG_MAX_IDS || begin_slots == nullptr || ggml_nelements(begin_slots) != n_used) {
+            return nullptr;
+        }
+        const group & g = groups[layers[il].ig];
+        llama_moe_og * dev_og = og_for_dev(g.id);
+        return dev_og->exact_wait(ctx, begin_slots, canon[il], il, g.n_slots, (int32_t) n_used);
     }
 
     // fork (ONEGRAPH): the regular paths change the maps or the banks only with the worker(s) idle and their uploads done
@@ -5000,6 +5067,22 @@ int32_t llama_moe_cache::og_prefetch_k() const {
         }
     }
     return 0;
+}
+
+bool llama_moe_cache::og_exact_active(int32_t il) const {
+    return pimpl->og_exact_active(il);
+}
+
+bool llama_moe_cache::og_exact_supports_layer(int32_t il, const ggml_tensor * up, const ggml_tensor * down, int64_t n_expert_used) const {
+    return pimpl->og_exact_supports_layer(il, up, down, n_expert_used);
+}
+
+ggml_tensor * llama_moe_cache::og_exact_begin(ggml_context * ctx, ggml_tensor * ids, int32_t il, int64_t n_tokens, int64_t n_expert_used) const {
+    return pimpl->og_exact_begin(ctx, ids, il, n_tokens, n_expert_used);
+}
+
+ggml_tensor * llama_moe_cache::og_exact_wait(ggml_context * ctx, ggml_tensor * begin_slots, int32_t il, int64_t n_tokens, int64_t n_expert_used) const {
+    return pimpl->og_exact_wait(ctx, begin_slots, il, n_tokens, n_expert_used);
 }
 
 void llama_moe_cache::og_prepare() {

@@ -1,0 +1,135 @@
+// Exact router-first overlapped MoE miss copy for NemoChonk ONEGRAPH (LLAMA_NANO_EXACT_PF=1, default off).
+// See src/llama-moe-og-exact.h and ggml/src/ggml-cuda/moe-og-exact.cu for full byte/time math and invariants.
+
+#include "llama-moe-og-exact.h"
+#include "llama-impl.h"
+
+#include <cstdlib>
+#include <cstring>
+
+bool llama_moe_og_exact_enabled() {
+    const char * e = getenv("LLAMA_NANO_EXACT_PF");
+    return e != nullptr && e[0] != '\0' && atoi(e) != 0;
+}
+
+int32_t llama_moe_og_exact_blocks() {
+    const char * e = getenv("LLAMA_NANO_EXACT_PF_BLOCKS");
+    if (!e || !e[0]) {
+        return 16;
+    }
+    const int32_t v = (int32_t) atoi(e);
+    return v < 1 ? 1 : (v > 64 ? 64 : v);
+}
+
+static ggml_tensor * build_exact_node(
+        ggml_context * ctx,
+        ggml_tensor  * src0,
+        ggml_tensor  * map,
+        ggml_tensor  * ctrl,
+        void         * ring_dev,
+        int32_t        row,
+        int32_t        layer,
+        int32_t        n_slots,
+        int32_t        n_used,
+        int32_t        timeout_ms,
+        int32_t        op_mode) {
+    if (!ctx || !src0 || !map || !ctrl || !ring_dev || !ggml_is_contiguous(src0) ||
+            src0->type != GGML_TYPE_I32 || n_slots <= 0 || n_used <= 0) {
+        return nullptr;
+    }
+    const int64_t n_ids = ggml_nelements(src0);
+    if (n_ids < 1 || n_ids > GGML_MOE_OG_MAX_IDS) {
+        return nullptr;
+    }
+    ggml_tensor * node = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, n_ids);
+    int32_t op_p[8] = { row, layer, n_slots, n_used, timeout_ms, op_mode, 0, 0 };
+    const int64_t ring_i = (int64_t) (intptr_t) ring_dev;
+    memcpy(op_p + 6, &ring_i, sizeof(ring_i));
+    memcpy(node->op_params, op_p, sizeof(op_p));
+    node->op     = GGML_OP_MOE_OG_SLOTS;
+    node->src[0] = src0;
+    node->src[1] = map;
+    node->src[2] = ctrl;
+    return node;
+}
+
+ggml_tensor * llama_moe_og_exact_build_begin(
+        ggml_context * ctx,
+        ggml_tensor  * ids,
+        ggml_tensor  * map,
+        ggml_tensor  * ctrl,
+        void         * ring_dev,
+        int32_t        row,
+        int32_t        layer,
+        int32_t        n_slots,
+        int32_t        n_used,
+        int32_t        timeout_ms) {
+    return build_exact_node(ctx, ids, map, ctrl, ring_dev, row, layer, n_slots, n_used, timeout_ms,
+            GGML_MOE_OG_MODE_EXACT_BEGIN);
+}
+
+ggml_tensor * llama_moe_og_exact_build_wait(
+        ggml_context * ctx,
+        ggml_tensor  * begin_slots,
+        ggml_tensor  * map,
+        ggml_tensor  * ctrl,
+        void         * ring_dev,
+        int32_t        row,
+        int32_t        layer,
+        int32_t        n_slots,
+        int32_t        n_used,
+        int32_t        timeout_ms) {
+    return build_exact_node(ctx, begin_slots, map, ctrl, ring_dev, row, layer, n_slots, n_used, timeout_ms,
+            GGML_MOE_OG_MODE_EXACT_WAIT);
+}
+
+void llama_moe_og_exact_log_summary(const ggml_moe_og_exact_stats * stats) {
+    if (stats == nullptr) {
+        return;
+    }
+    const uint64_t layers = stats->layers_begun;
+    if (layers == 0 && stats->misses == 0 && stats->errors == 0) {
+        return;
+    }
+    const uint64_t total_routes  = stats->cache_hits + stats->misses;
+    const double   hit_pct       = total_routes ? 100.0 * (double) stats->cache_hits / (double) total_routes : 0.0;
+    const double   exact_cov_pct = stats->misses ? 100.0 * (double) stats->exact_hits / (double) stats->misses : 100.0;
+    const double   mib           = (double) stats->copied_bytes / 1048576.0;
+    const double   bytes_per_m   = stats->misses ? (double) stats->copied_bytes / (double) stats->misses : 0.0;
+    const uint64_t miss_layers   = stats->layers_with_miss;
+    const double   hidden_pct    = miss_layers ? 100.0 * (double) stats->ready_before_wait / (double) miss_layers : 100.0;
+    const double   avg_plan_us   = miss_layers ? ((double) stats->plan_wait_ns / (double) miss_layers) / 1000.0 : 0.0;
+    const double   avg_copy_us   = miss_layers ? ((double) stats->copy_ns / (double) miss_layers) / 1000.0 : 0.0;
+    const double   avg_win_us    = layers ? ((double) stats->overlap_window_ns / (double) layers) / 1000.0 : 0.0;
+    const double   eff_gbps      = stats->copy_ns ? ((double) stats->copied_bytes / (double) stats->copy_ns) : 0.0;
+
+    LLAMA_LOG_WARN("llama_moe_og_exact: [NANO-EXACT-PF] layers=%llu (all_hit=%llu, miss_layers=%llu) "
+            "cache_hits=%llu/%llu (%.2f%%) misses=%llu exact_hits=%llu/%llu (%.1f%%) still_missing=%llu "
+            "copied_experts=%llu copied_bytes=%llu (%.1f MiB, %.0f B/miss) "
+            "hidden_layers=%llu/%llu (%.1f%% ready_before_wait, waited=%llu) "
+            "avg_us(window=%.1f, plan=%.1f, copy=%.1f, eff=%.1f GB/s) errors=%llu\n",
+            (unsigned long long) layers,
+            (unsigned long long) stats->layers_all_hit,
+            (unsigned long long) miss_layers,
+            (unsigned long long) stats->cache_hits,
+            (unsigned long long) total_routes,
+            hit_pct,
+            (unsigned long long) stats->misses,
+            (unsigned long long) stats->exact_hits,
+            (unsigned long long) stats->misses,
+            exact_cov_pct,
+            (unsigned long long) stats->still_missing,
+            (unsigned long long) stats->copied_experts,
+            (unsigned long long) stats->copied_bytes,
+            mib,
+            bytes_per_m,
+            (unsigned long long) stats->ready_before_wait,
+            (unsigned long long) miss_layers,
+            hidden_pct,
+            (unsigned long long) stats->waited_layers,
+            avg_win_us,
+            avg_plan_us,
+            avg_copy_us,
+            eff_gbps,
+            (unsigned long long) stats->errors);
+}

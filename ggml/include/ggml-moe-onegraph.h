@@ -33,6 +33,33 @@ extern "C" {
 #define GGML_MOE_OG_MAX_COPY 192 // copies per record: 64 experts x 3 expert tensors
 #define GGML_MOE_OG_MAX_UPD 256  // slot map changes per record: a fill and an eviction per expert
 
+// op_params[5] modes of GGML_OP_MOE_OG_SLOTS
+#define GGML_MOE_OG_MODE_SLOTS       0 // synchronous lookup + copy (legacy ONEGRAPH)
+#define GGML_MOE_OG_MODE_PF_SUBMIT   1 // async speculative/tail-slot prefetch submit (legacy ONEGRAPH-PF)
+#define GGML_MOE_OG_MODE_EXACT_BEGIN 2 // exact router-first miss copy: fork copy stream, plan + copy misses
+#define GGML_MOE_OG_MODE_EXACT_WAIT  3 // exact router-first miss copy: join copy stream, verify & emit slots
+
+// Counters for exact router-first overlapped miss copy (LLAMA_NANO_EXACT_PF=1), stored in pinned mapped host memory.
+// All fields are written by a single serialized GPU thread per layer visit (strictly ordered by ev_fork / ev_done).
+struct ggml_moe_og_exact_stats {
+    uint64_t layers_begun;       // total MoE layer visits entered via EXACT_BEGIN
+    uint64_t layers_all_hit;     // layer visits where all routed experts were already VRAM-resident
+    uint64_t layers_with_miss;   // layer visits with >= 1 non-resident expert
+    uint64_t cache_hits;         // distinct routed experts already resident in VRAM at EXACT_BEGIN
+    uint64_t misses;             // distinct non-resident routed experts planned at EXACT_BEGIN
+    uint64_t exact_hits;         // missing experts copied by exact-PF and verified resident at EXACT_WAIT
+    uint64_t still_missing;      // missing experts still unresolved at EXACT_WAIT (0 in healthy runs)
+    uint64_t copied_experts;     // missing experts copied over PCIe by k_moe_og_exact_copy (== misses)
+    uint64_t copied_bytes;       // bytes copied over PCIe by k_moe_og_exact_copy (== misses * expert_bytes)
+    uint64_t ready_before_wait;  // miss layers whose copy finished >15 us before EXACT_WAIT arrived (fully hidden)
+    uint64_t waited_layers;      // miss layers where EXACT_WAIT waited on remaining copy tail
+    uint64_t plan_wait_ns;       // GPU ns spent waiting for host LRU plan on exact copy stream
+    uint64_t copy_ns;            // GPU ns spent copying missing experts on exact copy stream
+    uint64_t overlap_window_ns;  // GPU ns elapsed between EXACT_BEGIN and EXACT_WAIT across compute stream
+    uint64_t errors;             // timeout or protocol errors (0 in healthy runs)
+    uint64_t pad0;
+};
+
 // Async layer-ahead expert prefetch (non-blocking copy stream, ping-pong bank tail slots)
 #define GGML_MOE_OG_PF_RING       64
 #define GGML_MOE_OG_PF_MAX_K      16
@@ -115,8 +142,9 @@ struct ggml_moe_og_rec {
 struct ggml_moe_og_ring {
     uint64_t error;     // first sequence number that timed out (GPU) or broke the protocol (host); 0 = none
     uint64_t last;      // last sequence number the GPU published
-    uint64_t pf_ring_ptr; // optional ggml_moe_og_pf_ring * for async layer-ahead prefetch (0 = off)
-    uint64_t pad[5];
+    uint64_t pf_ring_ptr;     // optional ggml_moe_og_pf_ring * for async layer-ahead prefetch (0 = off)
+    uint64_t exact_stats_ptr; // optional device alias of ggml_moe_og_exact_stats (0 = off)
+    uint64_t pad[4];
     struct ggml_moe_og_rec rec[GGML_MOE_OG_RING];
 };
 

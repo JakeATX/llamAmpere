@@ -1,0 +1,644 @@
+// Exact router-first overlapped MoE miss copy for ONEGRAPH (LLAMA_NANO_EXACT_PF=1, default off).
+//
+// ===================================================================================================
+// BYTE / TIME MATH (NemoChonk Nano 95B-A7B, RTX 3090 / 3090 Ti sm_86, N=1 decode, 25% VRAM cache)
+// ===================================================================================================
+// Model geometry (src/models/nemochonk.cpp):
+//   - 40 trunk blocks: 20 ME (linear GDN + MoE), 8 *E (sparse DSA + MoE), 4 M- (dense), 8 M (attn only)
+//   - 28 MoE layers x 512 experts, top-10 active, ungated up/down MXFP4 (4.25 bpw = 17 B / 32 elems)
+//   - Latent dim d = 768, expert hidden dim f = 4096
+//   - Bytes per expert tensor: up = 768 * 4096 / 32 * 17 = 1,671,168 B (1.59375 MiB)
+//                              down = 4096 * 768 / 32 * 17 = 1,671,168 B (1.59375 MiB)
+//   - Total bytes per missing expert: 3,342,336 B (3.1875 MiB, 3.342 MB)
+//   - Total host experts (28 layers x 512): 47,915,728,896 B = 45,696.0 MiB (44.625 GiB)
+//
+// Miss traffic (25% VRAM cache, ~11.4 GiB, ~3,580 pooled slots):
+//   - @32K  (87.00% hit): 1.30 misses/layer -> 36.4 misses/tok -> 121.7 MB/tok -> 5.80 ms/tok @ 21 GB/s
+//   - @100K (82.25% hit): 1.78 misses/layer -> 49.7 misses/tok -> 166.1 MB/tok -> 7.91 ms/tok @ 21 GB/s
+//   - Single missing expert copy time over PCIe4 x16 (~21 GB/s effective):
+//       3,342,336 B / 21e9 B/s = 0.159 ms (159 us)
+//   - Host ClassLRU doorbell latency (off-critical-path on exact copy stream): ~15-25 us
+//
+// Overlap window per MoE layer (between exact router top-10 and routed MUL_MAT_ID):
+//   - Moving shared expert (ffn_up_shexp + ffn_down_shexp = 2 x 3072 x 4096 x 2 B = 50.33 MB BF16,
+//     ~60 us @ 850 GB/s) and ffn_latent_down (4.72 MB BF16, ~6 us) BEFORE the copy-stream wait:
+//     * GDN mixer layers (20/28): ~0.25 ms mixer + 0.03 ms hc + 0.06 ms shared + 0.01 ms latent = ~0.35 ms
+//       -> hides ~0.33 ms after doorbell -> ~2.0 missing experts/layer completely hidden
+//     * DSA mixer layers  (8/28): ~0.40-0.65 ms mixer + 0.03 ms hc + 0.06 ms shared + 0.01 ms latent = ~0.50-0.75 ms
+//       -> hides ~0.48-0.73 ms after doorbell -> ~3.0-4.6 missing experts/layer completely hidden
+//   - Expected savings from trace16k miss histogram (25% cache, 1.86 misses/layer):
+//     * Serial doorbell+copy: ~8.65 ms/tok -> Exposed miss tail: ~2.55-3.50 ms/tok
+//     * Net saved: ~5.15-6.10 ms/tok (60-71% of miss latency hidden; 0 wasted/duplicate PCIe bytes)
+//
+// PCIe4 bandwidth-delay product & SM footprint (k_moe_og_exact_copy):
+//   - PCIe4 x16 RTT ~1.5 us x 24 GB/s = 36 KB in flight needed to saturate link.
+//   - Default launch: 16 CTAs x 128 threads = 2,048 threads, 4 x int4 (16-byte __ldcs streaming loads)
+//     in flight per thread = 64 B/thread x 2,048 = 128 KB in flight (~3.5x BDP -> full ~21-24 GB/s).
+//   - Registers: ~36 regs/thread with __launch_bounds__(128, 4) -> 0 bytes local spill, <6% SM reg file.
+//   - Shared memory: 192 * 24 B = 4,608 B/CTA (<5% of Ampere 100 KB SMEM).
+//   - HBM write load: 21 GB/s / 936 GB/s = 2.2% of RTX 3090 HBM bandwidth; __ldcs avoids L2 read thrash.
+//   - High-priority copy stream + cudaGraphInstantiateFlagUseNodePriority ensures copy CTAs launch
+//     immediately at the start of attention instead of queueing behind mixer waves on CUDA graph replay.
+//
+// Correctness & zero-race ordering (unified demand+prefetch inside ONEGRAPH CUDA graph):
+//   main stream:  MUL_MAT_ID(L-1) -> ... -> router_topk(L) -> record(ev_fork) -> mixer(L) + shared(L) -> wait(ev_done) -> MUL_MAT_ID(L)
+//   copy stream:                                               wait(ev_fork) -> exact_plan(L) -> exact_copy(L) -> record(ev_done)
+//   1. ev_fork is strictly after MUL_MAT_ID(L-1), so victim slots evicted by exact_plan(L)/exact_copy(L)
+//      are never still read by layer L-1.
+//   2. At most one layer is active on copy stream at any instant; map, ctrl, and ring have zero races.
+//   3. ev_done is strictly after exact_plan(L) and exact_copy(L), so MUL_MAT_ID(L) sees all weights & slots.
+//   4. Host worker executes the exact same ClassLRU policy with zero CUDA calls (no driver-lock deadlock).
+//   5. Every miss is copied once into its permanent cache slot: copied_bytes == misses * expert_bytes.
+
+#include "moe-og-exact.cuh"
+#include "ggml-backend-impl.h"
+#include "ggml-moe-onegraph.h"
+
+#include <atomic>
+#include <cstdint>
+#include <cstdlib>
+#include <cstring>
+#include <mutex>
+
+static __device__ __forceinline__ unsigned long long exact_ld_volatile_u64(const unsigned long long * p) {
+    unsigned long long v;
+#if defined(GGML_USE_HIP) || defined(GGML_USE_MUSA)
+    v = *(const volatile unsigned long long *) p;
+#else
+    asm volatile("ld.volatile.global.u64 %0, [%1];" : "=l"(v) : "l"(p) : "memory");
+#endif
+    return v;
+}
+
+static __device__ __forceinline__ int exact_ld_volatile_i32(const int * p) {
+    int v;
+#if defined(GGML_USE_HIP) || defined(GGML_USE_MUSA)
+    v = *(const volatile int *) p;
+#else
+    asm volatile("ld.volatile.global.s32 %0, [%1];" : "=r"(v) : "l"(p) : "memory");
+#endif
+    return v;
+}
+
+static __device__ __forceinline__ unsigned long long exact_now_ns() {
+#if defined(GGML_USE_HIP) || defined(GGML_USE_MUSA)
+    return 0ULL;
+#else
+    unsigned long long t;
+    asm volatile("mov.u64 %0, %%globaltimer;" : "=l"(t));
+    return t;
+#endif
+}
+
+static __device__ __forceinline__ int4 exact_ldcs_i4(const int4 * p) {
+#if defined(__CUDA_ARCH__) && !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+    return __ldcs(p);
+#else
+    return *p;
+#endif
+}
+
+// Kernel 1 (on high-priority copy stream):
+//   - Checks exact router top-k IDs against device slot map
+//   - Publishes record to pinned ONEGRAPH ring (same protocol & host ClassLRU worker)
+//   - On all-hit: writes begin_slots and returns immediately (~3 us)
+//   - On miss: waits on copy stream (NOT compute stream!) for host LRU plan, applies map updates,
+//     writes final begin_slots, and hands copy descriptors to k_moe_og_exact_copy.
+__launch_bounds__(GGML_MOE_OG_MAX_IDS, 4)
+static __global__ void k_moe_og_exact_plan(
+        const int32_t * __restrict__ ids,
+        int n_ids,
+        int n_used,
+        int32_t * map_base,
+        int row,
+        int n_expert,
+        int n_slots,
+        unsigned long long * ctrl,
+        ggml_moe_og_ring * ring,
+        int layer,
+        int32_t * __restrict__ begin_slots,
+        unsigned long long timeout_ns) {
+    __shared__ int s_ids[GGML_MOE_OG_MAX_IDS];
+    __shared__ int s_upd[GGML_MOE_OG_MAX_UPD * 2];
+    __shared__ unsigned long long s_seq;
+    __shared__ unsigned long long s_state;
+    __shared__ int s_n_upd;
+
+    const int t = threadIdx.x;
+    const int32_t * map_row = map_base + (size_t) row * n_expert;
+
+    const int e = t < n_ids ? ids[t] : -1;
+    const bool valid = e >= 0 && e < n_expert;
+    const int slot0 = valid ? exact_ld_volatile_i32((const int *) (map_row + e)) : -1;
+    // Negative map entries (e.g. sentinel/masked routes) stay -1 and never miss.
+    const bool active = valid && slot0 >= 0;
+    s_ids[t] = active ? e : -1;
+    __syncthreads();
+
+    // Count distinct active hits and misses to match moe_cache_lru::plan() even if ids contains duplicates.
+    bool first_occ = active;
+    if (first_occ) {
+        for (int j = 0; j < t; ++j) {
+            if (s_ids[j] == e) {
+                first_occ = false;
+                break;
+            }
+        }
+    }
+    const int n_hits_u   = __syncthreads_count(first_occ && slot0 < n_slots);
+    const int n_misses_u = __syncthreads_count(first_occ && slot0 >= n_slots);
+    const int miss       = n_misses_u > 0 ? 1 : 0;
+
+    if (t == 0) {
+        const unsigned long long t_begin = exact_now_ns();
+        const unsigned long long seq = ctrl[0] + 1ULL;
+        ctrl[0] = seq;
+        ctrl[1] = seq;
+        ctrl[5] = t_begin;
+        s_seq   = seq;
+        s_n_upd = 0;
+        s_state = 0ULL;
+
+        ggml_moe_og_rec * rec = &ring->rec[seq % GGML_MOE_OG_RING];
+        *(volatile unsigned long long *) &rec->seq = 0ULL;
+        __threadfence_system();
+        rec->layer   = layer;
+        rec->n_ids   = n_ids;
+        rec->n_used  = n_used;
+        rec->need    = miss;
+        rec->row     = row;
+        rec->n_slots = n_slots;
+    }
+    __syncthreads();
+
+    const unsigned long long seq = s_seq;
+    if (t < n_ids) {
+        ring->rec[seq % GGML_MOE_OG_RING].ids[t] = active ? e : -1;
+    }
+    __threadfence_system();
+    __syncthreads();
+
+    if (t == 0) {
+        ggml_moe_og_rec * rec = &ring->rec[seq % GGML_MOE_OG_RING];
+        *(volatile unsigned long long *) &rec->seq   = seq;
+        *(volatile unsigned long long *) &ring->last = seq;
+        __threadfence_system();
+
+        ggml_moe_og_exact_stats * st = (ggml_moe_og_exact_stats *) (uintptr_t) ring->exact_stats_ptr;
+        unsigned long long state = 0ULL;
+        if (!miss) {
+            const unsigned long long t_now = exact_now_ns();
+            ctrl[2] = 0ULL;
+            ctrl[6] = t_now;
+            ctrl[7] = 0ULL;
+            if (st != nullptr) {
+                st->layers_begun   += 1ULL;
+                st->layers_all_hit += 1ULL;
+                st->cache_hits     += (uint64_t) n_hits_u;
+                __threadfence_system();
+            }
+        } else {
+            state = 1ULL;
+            const unsigned long long t_spin0 = exact_now_ns();
+            while (exact_ld_volatile_u64((const unsigned long long *) &rec->done) != seq) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 700 && !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+                __nanosleep(256);
+#endif
+                if (timeout_ns > 0ULL && exact_now_ns() - t_spin0 > timeout_ns) {
+                    if (*(volatile unsigned long long *) &ring->error == 0ULL) {
+                        *(volatile unsigned long long *) &ring->error = seq;
+                    }
+                    __threadfence_system();
+                    state = 2ULL;
+                    break;
+                }
+            }
+            const unsigned long long t_spin1 = exact_now_ns();
+            s_state = state;
+            s_n_upd = state == 1ULL ? max(0, min(rec->n_upd, GGML_MOE_OG_MAX_UPD)) : 0;
+            ctrl[2] = state;
+            // ctrl[7] low 32 = distinct misses this layer; high 32 = 0 (cta_done counter for exact_copy)
+            ctrl[7] = (unsigned long long) (uint32_t) n_misses_u;
+            if (st != nullptr) {
+                st->layers_begun     += 1ULL;
+                st->layers_with_miss += 1ULL;
+                st->cache_hits       += (uint64_t) n_hits_u;
+                st->misses           += (uint64_t) n_misses_u;
+                if (t_spin1 >= t_spin0) {
+                    st->plan_wait_ns += (uint64_t) (t_spin1 - t_spin0);
+                }
+                if (state == 2ULL) {
+                    st->errors += 1ULL;
+                }
+                __threadfence_system();
+            }
+        }
+    }
+    __syncthreads();
+
+    if (!miss) {
+        if (t < n_ids) {
+            begin_slots[t] = active ? slot0 : -1;
+        }
+        return;
+    }
+
+    const int n_upd = s_n_upd;
+    if (n_upd > 0) {
+        const ggml_moe_og_rec * rec = &ring->rec[seq % GGML_MOE_OG_RING];
+        const int * u32 = (const int *) rec->upd;
+        for (int i = t; i < n_upd * 2; i += blockDim.x) {
+            s_upd[i] = u32[i];
+        }
+        __syncthreads();
+        for (int u = t; u < n_upd; u += blockDim.x) {
+            map_base[s_upd[2 * u]] = s_upd[2 * u + 1]; // distinct keys guaranteed by host worker
+        }
+        __syncthreads();
+    }
+
+    if (t < n_ids) {
+        int slot = -1;
+        if (active) {
+            slot = map_base[(size_t) row * n_expert + e];
+            if (slot >= n_slots) {
+                slot = 0; // timeout fallback: never return an out-of-range bank slot
+            }
+        }
+        begin_slots[t] = slot;
+    }
+
+    __syncthreads();
+    if (t == 0) {
+        // Record copy-phase start timestamp right before k_moe_og_exact_copy launches on this stream.
+        ctrl[6] = exact_now_ns();
+    }
+}
+
+// Kernel 2 (on high-priority copy stream):
+//   - Vectorized 16-byte (__ldcs, 4-in-flight) PCIe copy of ONLY the missing experts planned by kernel 1.
+//   - Low CTA count (default 16 x 128 = 2,048 threads) saturates PCIe4 x16 while keeping >80% of SMs
+//     and >97% of HBM bandwidth free for concurrent attention + shared expert on the main stream.
+__launch_bounds__(128, 4)
+static __global__ void k_moe_og_exact_copy(
+        unsigned long long * ctrl,
+        ggml_moe_og_ring * ring) {
+    __shared__ unsigned long long s_copy[GGML_MOE_OG_MAX_COPY * 3];
+    __shared__ int s_n_copy;
+
+    const unsigned long long state = ctrl[2];
+    if (state != 1ULL) {
+        return; // all hits (0) or timeout (2): exit immediately, zero PCIe traffic
+    }
+
+    const unsigned long long seq = ctrl[1];
+    const ggml_moe_og_rec * rec = &ring->rec[seq % GGML_MOE_OG_RING];
+    const int t = threadIdx.x;
+
+    if (t == 0) {
+        s_n_copy = max(0, min(rec->n_copy, GGML_MOE_OG_MAX_COPY));
+    }
+    __syncthreads();
+
+    const int n_copy = s_n_copy;
+    const unsigned long long * c64 = (const unsigned long long *) rec->copy;
+    for (int i = t; i < n_copy * 3; i += blockDim.x) {
+        s_copy[i] = c64[i];
+    }
+    __syncthreads();
+
+    const size_t step = (size_t) gridDim.x * blockDim.x;
+    const size_t i0   = (size_t) blockIdx.x * blockDim.x + t;
+    unsigned long long total_bytes = 0ULL;
+
+    for (int c = 0; c < n_copy; ++c) {
+        const char * src   = (const char *) (uintptr_t) s_copy[3 * c + 0];
+        char       * dst   = (char *)       (uintptr_t) s_copy[3 * c + 1];
+        const size_t bytes = (size_t)                   s_copy[3 * c + 2];
+        total_bytes += (unsigned long long) bytes;
+
+        if ((((uintptr_t) src | (uintptr_t) dst | bytes) & 15u) == 0u) {
+            const int4 * __restrict__ s4 = (const int4 *) src;
+            int4       * __restrict__ d4 = (int4 *)       dst;
+            const size_t n16 = bytes >> 4;
+            size_t i = i0;
+            for (; n16 > 3 * step && i < n16 - 3 * step; i += 4 * step) {
+                const int4 v0 = exact_ldcs_i4(s4 + i);
+                const int4 v1 = exact_ldcs_i4(s4 + i + step);
+                const int4 v2 = exact_ldcs_i4(s4 + i + 2 * step);
+                const int4 v3 = exact_ldcs_i4(s4 + i + 3 * step);
+                d4[i]            = v0;
+                d4[i + step]     = v1;
+                d4[i + 2 * step] = v2;
+                d4[i + 3 * step] = v3;
+            }
+            for (; n16 > step && i < n16 - step; i += 2 * step) {
+                const int4 v0 = exact_ldcs_i4(s4 + i);
+                const int4 v1 = exact_ldcs_i4(s4 + i + step);
+                d4[i]        = v0;
+                d4[i + step] = v1;
+            }
+            for (; i < n16; i += step) {
+                d4[i] = exact_ldcs_i4(s4 + i);
+            }
+        } else {
+            for (size_t i = i0; i < bytes; i += step) {
+                dst[i] = src[i];
+            }
+        }
+    }
+
+    __syncthreads();
+    if (t == 0) {
+        // Ensure all VRAM writes from this CTA are visible before signaling completion.
+        __threadfence();
+        unsigned int * cta_done_ptr = ((unsigned int *) (ctrl + 7)) + 1;
+        const unsigned int prev = atomicAdd(cta_done_ptr, 1u);
+        if (prev + 1u == (unsigned int) gridDim.x) {
+            const unsigned long long t_done  = exact_now_ns();
+            const unsigned long long t_start = ctrl[6];
+            ctrl[6] = t_done;
+            ggml_moe_og_exact_stats * st = (ggml_moe_og_exact_stats *) (uintptr_t) ring->exact_stats_ptr;
+            if (st != nullptr) {
+                const uint32_t n_miss_l = (uint32_t) (ctrl[7] & 0xffffffffULL);
+                if (total_bytes > 0ULL) {
+                    st->copied_experts += (uint64_t) n_miss_l;
+                    st->copied_bytes   += (uint64_t) total_bytes;
+                }
+                if (t_done >= t_start) {
+                    st->copy_ns += (uint64_t) (t_done - t_start);
+                }
+                __threadfence_system();
+            }
+        }
+    }
+}
+
+// Kernel 3 (on main compute stream, immediately after cudaStreamWaitEvent(ev_done)):
+//   - Copies final resolved slots from begin_slots -> wait_slots (40 B for top-10)
+//   - Verifies every resolved slot is < n_slots (counts still_missing == 0 in healthy runs)
+//   - Records exact_hits, overlap_window_ns, and ready_before_wait vs waited_layers.
+__launch_bounds__(GGML_MOE_OG_MAX_IDS, 4)
+static __global__ void k_moe_og_exact_finish(
+        const int32_t * __restrict__ begin_slots,
+        int n_ids,
+        int n_slots,
+        const unsigned long long * __restrict__ ctrl,
+        ggml_moe_og_ring * ring,
+        int32_t * __restrict__ wait_slots) {
+    const int t = threadIdx.x;
+    int bad = 0;
+    if (t < n_ids) {
+        int s = begin_slots[t];
+        if (s >= n_slots) {
+            bad = 1;
+            s = 0;
+        }
+        wait_slots[t] = s;
+    }
+    const int n_bad = __syncthreads_count(bad);
+    if (t == 0) {
+        ggml_moe_og_exact_stats * st = (ggml_moe_og_exact_stats *) (uintptr_t) ring->exact_stats_ptr;
+        if (st != nullptr) {
+            const unsigned long long t_join   = exact_now_ns();
+            const unsigned long long state    = ctrl[2];
+            const unsigned long long t_begin  = ctrl[5];
+            const unsigned long long t_cpdone = ctrl[6];
+            const uint32_t n_miss_l = (uint32_t) (ctrl[7] & 0xffffffffULL);
+            if (t_join >= t_begin) {
+                st->overlap_window_ns += (uint64_t) (t_join - t_begin);
+            }
+            if (state == 2ULL) {
+                st->still_missing += (uint64_t) n_miss_l;
+            } else {
+                if (n_bad > 0) {
+                    st->still_missing += (uint64_t) n_bad;
+                }
+                if (state == 1ULL) {
+                    const uint64_t satisfied = (uint64_t) n_miss_l > (uint64_t) n_bad
+                        ? (uint64_t) n_miss_l - (uint64_t) n_bad : 0ULL;
+                    st->exact_hits += satisfied;
+                    // >15 us slack between copy completion and finish launch indicates copy finished
+                    // before the main stream arrived at cudaStreamWaitEvent (100% hidden behind compute).
+                    if (t_join >= t_cpdone && (t_join - t_cpdone) > 15000ULL) {
+                        st->ready_before_wait += 1ULL;
+                    } else {
+                        st->waited_layers += 1ULL;
+                    }
+                }
+            }
+            __threadfence_system();
+        }
+    }
+}
+
+namespace {
+
+struct moe_og_exact_dev_state {
+    cudaStream_t stream  = nullptr;
+    cudaEvent_t  ev_fork = nullptr;
+    cudaEvent_t  ev_done = nullptr;
+    bool         pending = false;
+};
+
+static std::mutex g_exact_mu;
+static moe_og_exact_dev_state g_exact_dev[GGML_CUDA_MAX_DEVICES];
+static std::atomic<bool> g_exact_any_active{false};
+
+static int exact_copy_blocks() {
+    static const int blocks = [] {
+        const char * e = std::getenv("LLAMA_NANO_EXACT_PF_BLOCKS");
+        if (!e || !e[0]) {
+            return 16;
+        }
+        const int v = std::atoi(e);
+        return v < 1 ? 1 : (v > 64 ? 64 : v);
+    }();
+    return blocks;
+}
+
+// Create high-priority copy stream and events for `device` (must run outside CUDA stream capture).
+static moe_og_exact_dev_state * exact_ensure_state(int device) {
+    GGML_ASSERT(device >= 0 && device < GGML_CUDA_MAX_DEVICES);
+    moe_og_exact_dev_state & st = g_exact_dev[device];
+    if (st.stream != nullptr && st.ev_fork != nullptr && st.ev_done != nullptr) {
+        return &st;
+    }
+    std::lock_guard<std::mutex> lock(g_exact_mu);
+    if (st.stream != nullptr && st.ev_fork != nullptr && st.ev_done != nullptr) {
+        return &st;
+    }
+    int prev_dev = device;
+    const bool restore_dev = cudaGetDevice(&prev_dev) == cudaSuccess && prev_dev != device;
+    if (!restore_dev) {
+        (void) cudaGetLastError();
+    }
+    ggml_cuda_set_device(device);
+    if (st.stream == nullptr) {
+        int lo = 0, hi = 0;
+        CUDA_CHECK(cudaDeviceGetStreamPriorityRange(&lo, &hi));
+        CUDA_CHECK(cudaStreamCreateWithPriority(&st.stream, cudaStreamNonBlocking, hi));
+    }
+    if (st.ev_fork == nullptr) {
+        CUDA_CHECK(cudaEventCreateWithFlags(&st.ev_fork, cudaEventDisableTiming));
+    }
+    if (st.ev_done == nullptr) {
+        CUDA_CHECK(cudaEventCreateWithFlags(&st.ev_done, cudaEventDisableTiming));
+    }
+    g_exact_any_active.store(true, std::memory_order_release);
+    if (restore_dev) {
+        ggml_cuda_set_device(prev_dev);
+    }
+    return &st;
+}
+
+} // namespace
+
+void ggml_cuda_moe_og_exact_reserve(int device) {
+    if (device >= 0 && device < GGML_CUDA_MAX_DEVICES) {
+        (void) exact_ensure_state(device);
+    }
+}
+
+bool ggml_cuda_moe_og_exact_active_device() {
+    return g_exact_any_active.load(std::memory_order_acquire);
+}
+
+bool ggml_cuda_moe_og_exact_pending(int device) {
+    if (device < 0 || device >= GGML_CUDA_MAX_DEVICES) {
+        return false;
+    }
+    return g_exact_dev[device].pending;
+}
+
+void ggml_cuda_moe_og_exact_graph_end(ggml_backend_cuda_context & ctx) {
+    if (ctx.device < 0 || ctx.device >= GGML_CUDA_MAX_DEVICES) {
+        return;
+    }
+    moe_og_exact_dev_state & st = g_exact_dev[ctx.device];
+    if (st.pending && st.ev_done != nullptr) {
+        CUDA_CHECK(cudaStreamWaitEvent(ctx.stream(), st.ev_done, 0));
+        st.pending = false;
+    }
+}
+
+void ggml_backend_cuda_moe_og_exact_sync(ggml_backend_t backend) {
+    if (!backend || !ggml_backend_is_cuda(backend)) {
+        return;
+    }
+    auto * ctx = static_cast<ggml_backend_cuda_context *>(backend->context);
+    if (ctx->device < 0 || ctx->device >= GGML_CUDA_MAX_DEVICES) {
+        return;
+    }
+    cudaStream_t copy_stream = nullptr;
+    {
+        std::lock_guard<std::mutex> lock(g_exact_mu);
+        copy_stream = g_exact_dev[ctx->device].stream;
+    }
+    if (copy_stream != nullptr) {
+        int prev_dev = ctx->device;
+        const bool restore_dev = cudaGetDevice(&prev_dev) == cudaSuccess && prev_dev != ctx->device;
+        if (!restore_dev) {
+            (void) cudaGetLastError();
+        }
+        ggml_cuda_set_device(ctx->device);
+        (void) cudaStreamSynchronize(copy_stream);
+        if (restore_dev) {
+            ggml_cuda_set_device(prev_dev);
+        }
+    }
+}
+
+void ggml_cuda_moe_og_exact_begin(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
+    const ggml_tensor * ids  = dst->src[0];
+    ggml_tensor       * map  = dst->src[1];
+    ggml_tensor       * ctrl = dst->src[2];
+
+    const int32_t * p = (const int32_t *) dst->op_params;
+    const int row        = p[0];
+    const int layer      = p[1];
+    const int n_slots    = p[2];
+    const int n_used     = p[3];
+    const int timeout_ms = p[4];
+    int64_t ring_i = 0;
+    memcpy(&ring_i, p + 6, sizeof(ring_i));
+    auto * ring = (ggml_moe_og_ring *) (intptr_t) ring_i;
+
+    const int n_ids    = (int) ggml_nelements(ids);
+    const int n_expert = (int) map->ne[0];
+    const unsigned long long timeout_ns = (unsigned long long) (timeout_ms > 0 ? timeout_ms : 10000) * 1000000ULL;
+
+    moe_og_exact_dev_state * st = nullptr;
+    {
+        cudaStreamCaptureStatus cap = cudaStreamCaptureStatusNone;
+        CUDA_CHECK(cudaStreamIsCapturing(ctx.stream(), &cap));
+        if (cap != cudaStreamCaptureStatusNone) {
+            // ggml_cuda_moe_og_exact_reserve() ran before capture started.
+            st = &g_exact_dev[ctx.device];
+            GGML_ASSERT(st->stream != nullptr && st->ev_fork != nullptr && st->ev_done != nullptr);
+        } else {
+            st = exact_ensure_state(ctx.device);
+        }
+    }
+
+    // Defense-in-depth: if an earlier BEGIN was never joined, join it now so stream order stays strict.
+    if (st->pending) {
+        CUDA_CHECK(cudaStreamWaitEvent(ctx.stream(), st->ev_done, 0));
+        st->pending = false;
+    }
+
+    // Fork dedicated high-priority copy stream immediately after router top-k on main stream.
+    CUDA_CHECK(cudaEventRecord(st->ev_fork, ctx.stream()));
+    CUDA_CHECK(cudaStreamWaitEvent(st->stream, st->ev_fork, 0));
+
+    k_moe_og_exact_plan<<<1, GGML_MOE_OG_MAX_IDS, 0, st->stream>>>(
+            (const int32_t *) ids->data,
+            n_ids,
+            n_used,
+            (int32_t *) map->data,
+            row,
+            n_expert,
+            n_slots,
+            (unsigned long long *) ctrl->data,
+            ring,
+            layer,
+            (int32_t *) dst->data,
+            timeout_ns);
+    CUDA_CHECK(cudaGetLastError());
+
+    k_moe_og_exact_copy<<<exact_copy_blocks(), 128, 0, st->stream>>>(
+            (unsigned long long *) ctrl->data,
+            ring);
+    CUDA_CHECK(cudaGetLastError());
+
+    CUDA_CHECK(cudaEventRecord(st->ev_done, st->stream));
+    st->pending = true;
+}
+
+void ggml_cuda_moe_og_exact_wait(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
+    const ggml_tensor * begin_slots = dst->src[0];
+    const ggml_tensor * ctrl        = dst->src[2];
+
+    const int32_t * p = (const int32_t *) dst->op_params;
+    const int n_slots = p[2];
+    int64_t ring_i = 0;
+    memcpy(&ring_i, p + 6, sizeof(ring_i));
+    auto * ring = (ggml_moe_og_ring *) (intptr_t) ring_i;
+
+    const int n_ids = (int) ggml_nelements(begin_slots);
+
+    moe_og_exact_dev_state & st = g_exact_dev[ctx.device];
+    if (st.pending && st.ev_done != nullptr) {
+        CUDA_CHECK(cudaStreamWaitEvent(ctx.stream(), st.ev_done, 0));
+        st.pending = false;
+    }
+
+    k_moe_og_exact_finish<<<1, GGML_MOE_OG_MAX_IDS, 0, ctx.stream()>>>(
+            (const int32_t *) begin_slots->data,
+            n_ids,
+            n_slots,
+            (const unsigned long long *) ctrl->data,
+            ring,
+            (int32_t *) dst->data);
+    CUDA_CHECK(cudaGetLastError());
+}

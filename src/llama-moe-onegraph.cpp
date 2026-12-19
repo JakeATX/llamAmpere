@@ -1,5 +1,6 @@
 // fork (ONEGRAPH, backlog #101): see llama-moe-onegraph.h
 #include "llama-moe-onegraph.h"
+#include "llama-moe-og-exact.h"
 
 #include "llama-impl.h"
 
@@ -46,7 +47,7 @@ bool llama_moe_og::is_explicit() {
 
 llama_moe_og * llama_moe_og::create(ggml_backend_t main, ggml_backend_buffer_type_t buft, int32_t n_expert, int32_t n_rows,
                                     const std::vector<std::pair<void *, size_t>> & pins, serve_fn serve, snapshot_fn snapshot,
-                                    int mode_val, int32_t pf_k, int32_t pf_budget, bool pre_pinned) {
+                                    int mode_val, int32_t pf_k, int32_t pf_budget, bool pre_pinned, bool enable_exact_pf) {
     if (!main || (mode_val != 1 && mode_val != 2)) {
         return nullptr;
     }
@@ -74,6 +75,8 @@ llama_moe_og * llama_moe_og::create(ggml_backend_t main, ggml_backend_buffer_typ
             "ggml_backend_cuda_moe_og_host_alias");
     og->pf_bind = (void (*)(void *, void *)) ggml_backend_reg_get_proc_address(reg,
             "ggml_backend_cuda_moe_og_pf_bind");
+    og->exact_sync = (void (*)(ggml_backend_t)) ggml_backend_reg_get_proc_address(reg,
+            "ggml_backend_cuda_moe_og_exact_sync");
     if ((!pre_pinned && (!pin || !og->unpin)) || ((mode_val == 1 || pre_pinned) && !host_alias)) {
         LLAMA_LOG_WARN("%s: [ONEGRAPH] off: the backend cannot register host memory\n", __func__);
         return nullptr;
@@ -147,7 +150,33 @@ llama_moe_og * llama_moe_og::create(ggml_backend_t main, ggml_backend_buffer_typ
                 ring_dev == (void *) og->ring ? "same address" : "mapped alias");
     }
 
-    if (pf_k > 0 && n_rows <= GGML_MOE_OG_PF_MAX_LAYERS) {
+    if (enable_exact_pf && mode_val == 1) {
+        og->buf_exact_stats = ggml_backend_buft_alloc_buffer(host_buft, sizeof(ggml_moe_og_exact_stats));
+        if (og->buf_exact_stats && ggml_backend_buffer_get_type(og->buf_exact_stats) == host_buft) {
+            auto * stats_host = (ggml_moe_og_exact_stats *) ggml_backend_buffer_get_base(og->buf_exact_stats);
+            void * stats_dev  = host_alias(main, stats_host, sizeof(ggml_moe_og_exact_stats));
+            if (stats_dev != nullptr) {
+                memset(stats_host, 0, sizeof(ggml_moe_og_exact_stats));
+                og->exact_stats = stats_host;
+                og->ring->exact_stats_ptr = (uint64_t) (uintptr_t) stats_dev;
+                og->exact_pf_on = true;
+                LLAMA_LOG_WARN("%s: [NANO-EXACT-PF] on: exact router-first overlapped miss copy (N=1, unified demand+prefetch, copy_blocks=%d, zero tail slots)\n",
+                        __func__, llama_moe_og_exact_blocks());
+            } else {
+                ggml_backend_buffer_free(og->buf_exact_stats);
+                og->buf_exact_stats = nullptr;
+                LLAMA_LOG_WARN("%s: [NANO-EXACT-PF] off: stats buffer has no device address\n", __func__);
+            }
+        } else {
+            if (og->buf_exact_stats) {
+                ggml_backend_buffer_free(og->buf_exact_stats);
+                og->buf_exact_stats = nullptr;
+            }
+            LLAMA_LOG_WARN("%s: [NANO-EXACT-PF] off: no pinned host memory for stats\n", __func__);
+        }
+    }
+
+    if (!og->exact_pf_on && pf_k > 0 && n_rows <= GGML_MOE_OG_PF_MAX_LAYERS) {
         og->buf_pf_ring = ggml_backend_buft_alloc_buffer(host_buft, sizeof(ggml_moe_og_pf_ring));
         if (og->buf_pf_ring && ggml_backend_buffer_get_type(og->buf_pf_ring) == host_buft) {
             auto * pf_host = (ggml_moe_og_pf_ring *) ggml_backend_buffer_get_base(og->buf_pf_ring);
@@ -212,6 +241,12 @@ llama_moe_og * llama_moe_og::create(ggml_backend_t main, ggml_backend_buffer_typ
 llama_moe_og::~llama_moe_og() {
     if (main_backend) {
         ggml_backend_synchronize(main_backend);
+        if (exact_sync) {
+            exact_sync(main_backend);
+        }
+    }
+    if (exact_stats) {
+        llama_moe_og_exact_log_summary(exact_stats);
     }
     if (pf_ring) {
         ggml_moe_og_store_rel(&pf_ring->enabled, 0);
@@ -254,14 +289,29 @@ llama_moe_og::~llama_moe_og() {
     for (void * p : pinned) {
         unpin(p);
     }
-    if (buf_dev)     { ggml_backend_buffer_free(buf_dev); }
-    if (buf_pf_ring) { ggml_backend_buffer_free(buf_pf_ring); }
-    if (buf_ring)    { ggml_backend_buffer_free(buf_ring); }
-    if (ctx_dev)     { ggml_free(ctx_dev); }
+    if (buf_dev)         { ggml_backend_buffer_free(buf_dev); }
+    if (buf_pf_ring)     { ggml_backend_buffer_free(buf_pf_ring); }
+    if (buf_exact_stats) { ggml_backend_buffer_free(buf_exact_stats); }
+    if (buf_ring)        { ggml_backend_buffer_free(buf_ring); }
+    if (ctx_dev)         { ggml_free(ctx_dev); }
 }
 
 ggml_tensor * llama_moe_og::slots(ggml_context * ctx, ggml_tensor * ids, int32_t row, int32_t layer, int32_t n_slots, int32_t n_used) const {
     return ggml_moe_og_slots(ctx, ids, map, ctrl, ring_dev, row, layer, n_slots, n_used, timeout_ms);
+}
+
+ggml_tensor * llama_moe_og::exact_begin(ggml_context * ctx, ggml_tensor * ids, int32_t row, int32_t layer, int32_t n_slots, int32_t n_used) const {
+    if (!exact_pf_active()) {
+        return nullptr;
+    }
+    return llama_moe_og_exact_build_begin(ctx, ids, map, ctrl, ring_dev, row, layer, n_slots, n_used, timeout_ms);
+}
+
+ggml_tensor * llama_moe_og::exact_wait(ggml_context * ctx, ggml_tensor * begin_slots, int32_t row, int32_t layer, int32_t n_slots, int32_t n_used) const {
+    if (!exact_pf_active()) {
+        return nullptr;
+    }
+    return llama_moe_og_exact_build_wait(ctx, begin_slots, map, ctrl, ring_dev, row, layer, n_slots, n_used, timeout_ms);
 }
 
 ggml_tensor * llama_moe_og::prefetch(ggml_context * ctx, ggml_tensor * pred_ids, int32_t tgt_row, int32_t tgt_layer, int32_t n_slots) const {
@@ -421,6 +471,9 @@ void llama_moe_og::quiesce() {
         return;
     }
     ggml_backend_synchronize(main_backend);
+    if (exact_sync) {
+        exact_sync(main_backend);
+    }
     const int64_t t0 = og_now_us();
     while (processed.load(std::memory_order_acquire) < ggml_moe_og_load_acq(&ring->last)) {
         active_until_us = og_now_us() + 20000;

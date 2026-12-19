@@ -4069,9 +4069,18 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
 
     // fork (EXPMIX): deferred-reduce bank calls already have bank ids and skip the router/weights chain
     // so logits keeps a single consumer (preserving router fusion) and dead router ops are not emitted
-    const bool skip_router = moe_defer_reduce && selected_experts_in != nullptr && !weight_before_ffn &&
+    // fork (NANO-EXACT-PF): router-first exact prefetch pre-computes selected_experts_in + moe_early_weights
+    ggml_tensor * early_weights = moe_early_weights;
+    moe_early_weights = nullptr;
+    const bool use_early_router = early_weights != nullptr && selected_experts_in != nullptr && !weight_before_ffn &&
             moe_weights_override == nullptr && res->get_b1_ffn_phase() == 0 && !moe_split.on() &&
             !moe_bucket.on() && moe_hot.hot_map == nullptr;
+    if (use_early_router) {
+        weights = early_weights;
+    }
+    const bool skip_router = use_early_router || (moe_defer_reduce && selected_experts_in != nullptr && !weight_before_ffn &&
+            moe_weights_override == nullptr && res->get_b1_ffn_phase() == 0 && !moe_split.on() &&
+            !moe_bucket.on() && moe_hot.hot_map == nullptr);
     if (!skip_router) {
 
     if (probs_in == nullptr) {
@@ -5145,6 +5154,20 @@ llm_graph_moe_cache_slots llm_graph_context::build_moe_cache_slots(
     ggml_tensor * ids_2d = selected_experts;
     if (!ggml_is_contiguous(ids_2d)) {
         ids_2d = ggml_cont(ctx0, ids_2d);
+    }
+
+    // fork (NANO-EXACT-PF, LLAMA_NANO_EXACT_PF=1): if exact router-first BEGIN ran before attention,
+    // join its high-priority copy stream here and emit the verified slot vector directly (no duplicate demand copy).
+    ggml_tensor * exact_begin = moe_og_exact_pending;
+    moe_og_exact_pending = nullptr;
+    if (exact_begin != nullptr && cpu_map == nullptr && n_tokens == 1 &&
+            selected_experts->ne[0] <= GGML_MOE_OG_MAX_IDS) {
+        if (ggml_tensor * ogw = moe_cache->og_exact_wait(ctx0, exact_begin, cache_il, selected_experts->ne[1], selected_experts->ne[0])) {
+            ggml_backend_sched_set_tensor_backend(sched, ogw, moe_cache->backend(cache_il));
+            cb(ogw, "ffn_moe_og_exact_wait", il);
+            ggml_build_forward_expand(gf, ogw);
+            return { ggml_reshape_2d(ctx0, ogw, selected_experts->ne[0], selected_experts->ne[1]), nullptr };
+        }
     }
 
     // fork (ONEGRAPH, LLAMA_MOE_ONEGRAPH=1): decode lookups read a device copy of the slot maps; a host worker serves

@@ -2,6 +2,7 @@
 #include "llama-memory-hybrid-idx.h"
 #include "llama-memory-recurrent.h"
 #include "llama-moe-cache.h"
+#include "llama-moe-og-exact.h"
 
 // Mistral 5 NemoChonk. Ported by hand from the upstream NemoChonk pull requests (MIT; Xuan Son Nguyen, Theophile Lafargue)
 // and adapted to this tree: the sparse attention path follows qwen4exp's store / SJ-KVaRN / attention sequence, the MoE
@@ -281,8 +282,54 @@ llm_graph_input_nc_idx * llm_build_nemochonk_base::build_inp_nc_idx(const llama_
 // (consumed and cleared by build_latent_moe, so a graph never reuses another graph's tensor). Graphs are built on one thread.
 static thread_local ggml_tensor * nanopf_logits = nullptr;
 
+// fork (NANO-EXACT-PF, LLAMA_NANO_EXACT_PF=1): exact router-first handoff (ids, weights, exact_begin) from
+// nemochonk::graph::graph (before attention) to build_latent_moe (after attention). Consumed and cleared once per layer.
+struct nanopf_exact_handoff {
+    ggml_tensor * ids     = nullptr;
+    ggml_tensor * weights = nullptr;
+    ggml_tensor * begin   = nullptr;
+};
+static thread_local nanopf_exact_handoff nanopf_exact;
+
 ggml_tensor * llm_build_nemochonk_base::build_latent_moe(ggml_tensor * x, ggml_tensor * routed, int il) {
     const auto & l = model.layers[il];
+
+    const nanopf_exact_handoff ex = nanopf_exact;
+    nanopf_exact = {};
+    if (ex.begin != nullptr) {
+        nanopf_logits = nullptr;
+        // Compute shared expert (~50.3 MB BF16, ~60 us) and latent_down (~4.7 MB BF16) BEFORE waiting on the
+        // exact-PF copy stream so both execute inside the PCIe miss-copy overlap window.
+        auto * shared = build_ffn(x,
+                l.ffn_up_shexp,   nullptr, nullptr,
+                nullptr,          nullptr, nullptr,
+                l.ffn_down_shexp, nullptr, nullptr,
+                nullptr,
+                LLM_FFN_RELU_SQR, LLM_FFN_PAR, il);
+        ggml_build_forward_expand(gf, shared);
+
+        auto * latent = build_lora_mm(l.ffn_latent_down, routed);
+        ggml_build_forward_expand(gf, latent);
+
+        moe_early_weights    = ex.weights;
+        moe_og_exact_pending = ex.begin;
+        latent = build_moe_ffn(latent,
+                l.ffn_gate_inp,
+                l.ffn_up_exps,
+                nullptr,
+                l.ffn_down_exps,
+                l.ffn_exp_probs_b,
+                hparams.n_expert, hparams.n_expert_used(il),
+                LLM_FFN_RELU_SQR, hparams.expert_weights_norm,
+                hparams.expert_weights_scale,
+                (llama_expert_gating_func_type) hparams.expert_gating_func,
+                il, /*probs_in=*/nullptr,
+                /*gate_up_exps=*/nullptr, /*up_exps_s=*/nullptr, /*gate_exps_s=*/nullptr, /*down_exps_s=*/nullptr,
+                /*selected_experts_in=*/ex.ids);
+        GGML_ASSERT(moe_early_weights == nullptr && moe_og_exact_pending == nullptr);
+        latent = build_norm(latent, l.ffn_routed_norm, nullptr, LLM_NORM_RMS, il);
+        return ggml_add(ctx0, shared, build_lora_mm(l.ffn_latent_up, latent));
+    }
 
     ggml_tensor * logits = nanopf_logits;
     nanopf_logits = nullptr;
@@ -579,13 +626,87 @@ llama_model_nemochonk::graph::graph(const llm_graph_params & params) :
         auto * shortcut = l.hc_moe_read ? read(l.hc_moe_read, l.ffn_pre_exp_norm, il) : nullptr;
         cb(cur, "attn_norm", il);
         ggml_build_forward_expand(gf, cur);
-        // fork (NANOPF): router-first expert prefetch. The router reads the shortcut, which is the residual stream as the
-        // previous layer left it, so its logits are exact before this layer's attention starts. The prefetch node picks the
-        // experts of this layer that are not in the VRAM cache and queues their upload on the cache's copy stream, which then
-        // runs while the attention and the shared expert compute; the lookup of the layer finds them already resident.
-        // Needs LLAMA_MOE_ONEGRAPH=1 and --moe-prefetch 1 (both off by default); a no-op for prompts (> 8 rows).
+        // fork (NANO-EXACT-PF, LLAMA_NANO_EXACT_PF=1, default off, N=1 only, requires LLAMA_MOE_ONEGRAPH=1):
+        // Exact router-first unified miss copy. Runs the exact router (preserving inkrouter/topk-moe fusion) on the
+        // pre-attention shortcut, then launches EXACT_BEGIN on a dedicated high-priority copy stream so ONLY
+        // non-resident experts are planned via ClassLRU and copied into permanent cache slots while mixer + shared
+        // expert run on the main stream; build_latent_moe joins the copy stream immediately before routed MUL_MAT_ID.
+        nanopf_exact = {};
+        nanopf_exact_handoff exact_early;
         ggml_tensor * logits_early = nullptr;
-        if (shortcut && l.ffn_gate_inp && moe_cache != nullptr && cparams.moe_prefetch != 0 && !cparams.cb_eval &&
+        const bool exact_pf_try = shortcut && l.ffn_norm && l.ffn_gate_inp && l.ffn_up_exps && l.ffn_down_exps &&
+                !l.has_moe_bucket_split() && moe_cache != nullptr && !cparams.cb_eval &&
+                !cparams.embeddings && n_tokens == 1 && ubatch.n_seqs == 1 && n_outputs == 1 &&
+                cparams.ctx_type == LLAMA_CONTEXT_TYPE_DEFAULT &&
+                hparams.n_expert_groups <= 1 &&
+                hparams.n_expert_used(il) > 0 && hparams.n_expert_used(il) <= GGML_MOE_OG_MAX_IDS &&
+                !moe_cache->ssd_skip_enabled() &&
+                (loras == nullptr || loras->empty()) &&
+                (hadamard_rotations == nullptr || hadamard_rotations->empty()) &&
+                moe_stream == nullptr &&
+                !(getenv("GGML_MOE_SKIP_POLICY") || getenv("GGML_MOE_SKIP_TRACE")) &&
+                llama_moe_og_exact_enabled();
+        if (exact_pf_try) {
+            const int32_t cache_il = moe_cache->layer_for_experts(l.ffn_down_exps, il);
+            const int64_t n_used   = hparams.n_expert_used(il);
+            if (cache_il >= 0 && moe_cache->og_exact_supports_layer(cache_il, l.ffn_up_exps, l.ffn_down_exps, n_used)) {
+                // Exact router chain matching build_moe_ffn verbatim so inkrouter / topk-moe fusion fires cleanly.
+                ggml_tensor * logits_e = build_lora_mm(l.ffn_gate_inp, shortcut);
+                if (hparams.expert_router_f32) {
+                    ggml_prec_set_acc(logits_e, GGML_PREC_F32);
+                }
+                cb(logits_e, "ffn_moe_logits", il);
+
+                ggml_tensor * probs_e = ggml_sigmoid(ctx0, logits_e);
+                cb(probs_e, "ffn_moe_probs", il);
+
+                ggml_tensor * sel_probs_e = probs_e;
+                if (l.ffn_exp_probs_b != nullptr) {
+                    sel_probs_e = ggml_add(ctx0, hparams.router_bias_on_logits ? logits_e : probs_e, l.ffn_exp_probs_b);
+                    cb(sel_probs_e, "ffn_moe_probs_biased", il);
+                }
+
+                ggml_tensor * sel_e = ggml_argsort_top_k(ctx0, sel_probs_e, n_used);
+                cb(sel_e->src[0], "ffn_moe_argsort", il);
+                cb(sel_e, "ffn_moe_topk", il);
+
+                ggml_tensor * probs_3d = ggml_reshape_3d(ctx0, probs_e, 1, hparams.n_expert, n_tokens);
+                ggml_tensor * weights_e = ggml_get_rows(ctx0, probs_3d, sel_e);
+                cb(weights_e, "ffn_moe_weights", il);
+
+                if (hparams.expert_weights_norm) {
+                    weights_e = ggml_reshape_2d(ctx0, weights_e, n_used, n_tokens);
+                    ggml_tensor * w_sum = ggml_sum_rows(ctx0, weights_e);
+                    cb(w_sum, "ffn_moe_weights_sum", il);
+                    if (hparams.expert_weights_norm_eps > 0.0f) {
+                        w_sum = ggml_scale_bias(ctx0, w_sum, 1.0f, hparams.expert_weights_norm_eps);
+                    } else {
+                        w_sum = ggml_clamp(ctx0, w_sum, 6.103515625e-5, INFINITY);
+                    }
+                    cb(w_sum, "ffn_moe_weights_sum_clamped", il);
+                    weights_e = ggml_div(ctx0, weights_e, w_sum);
+                    cb(weights_e, "ffn_moe_weights_norm", il);
+                    weights_e = ggml_reshape_3d(ctx0, weights_e, 1, n_used, n_tokens);
+                }
+                if (hparams.expert_weights_scale != 0.0f && hparams.expert_weights_scale != 1.0f) {
+                    weights_e = ggml_scale(ctx0, weights_e, hparams.expert_weights_scale);
+                    cb(weights_e, "ffn_moe_weights_scaled", il);
+                }
+                ggml_build_forward_expand(gf, weights_e);
+
+                ggml_tensor * og_ids_1d = ggml_reshape_1d(ctx0, sel_e, n_used);
+                if (ggml_tensor * begin_node = moe_cache->og_exact_begin(ctx0, og_ids_1d, cache_il, 1, n_used)) {
+                    ggml_backend_sched_set_tensor_backend(sched, begin_node, moe_cache->backend(cache_il));
+                    cb(begin_node, "ffn_moe_og_exact_begin", il);
+                    ggml_build_forward_expand(gf, begin_node);
+                    exact_early.ids     = sel_e;
+                    exact_early.weights = weights_e;
+                    exact_early.begin   = begin_node;
+                }
+            }
+        }
+        // fork (NANOPF): legacy router-first expert prefetch (only when LLAMA_NANO_EXACT_PF is off).
+        if (exact_early.begin == nullptr && shortcut && l.ffn_gate_inp && moe_cache != nullptr && cparams.moe_prefetch != 0 && !cparams.cb_eval &&
                 n_tokens > 0 && n_tokens <= 8 && cparams.ctx_type == LLAMA_CONTEXT_TYPE_DEFAULT &&
                 moe_cache->og_prefetch_active()) {
             logits_early = build_lora_mm(l.ffn_gate_inp, shortcut);
@@ -613,6 +734,7 @@ llama_model_nemochonk::graph::graph(const llm_graph_params & params) :
         if (l.ffn_norm) {
             cur = read(l.hc_ffn_read, l.ffn_norm, il);
             if (shortcut) {
+                nanopf_exact  = exact_early;
                 nanopf_logits = logits_early;
                 cur = build_latent_moe(cur, shortcut, il);
             } else {
@@ -648,6 +770,8 @@ llama_model_nemochonk::graph::graph(const llm_graph_params & params) :
 // Same sparse attention as the trunk, on the draft context's own hybrid memory (attention + indexer cache, no recurrent layer).
 llama_model_nemochonk::graph_mtp::graph_mtp(const llm_graph_params & params) :
     llm_build_nemochonk_base(params) {
+    nanopf_exact  = {};
+    nanopf_logits = nullptr;
     GGML_ASSERT(hparams.n_layer_nextn == 1 && "NemoChonk MTP has a single block");
     ASSERT_EMBD_OR_TOKEN(ubatch);
 

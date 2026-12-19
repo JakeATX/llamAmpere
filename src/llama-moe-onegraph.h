@@ -51,17 +51,21 @@ struct llama_moe_og {
     static llama_moe_og * create(ggml_backend_t main, ggml_backend_buffer_type_t buft, int32_t n_expert, int32_t n_rows,
                                  const std::vector<std::pair<void *, size_t>> & pins, serve_fn serve, snapshot_fn snapshot,
                                  int mode_val = llama_moe_og::mode(), int32_t pf_k = 0, int32_t pf_budget = 0,
-                                 bool pre_pinned = false);
+                                 bool pre_pinned = false, bool enable_exact_pf = false);
     ~llama_moe_og();
 
     int active_mode() const { return mode_val; }
     bool prefetch_active() const { return pf_ring != nullptr && pf_k_val > 0; }
     int32_t prefetch_k() const { return pf_k_val; }
+    bool exact_pf_active() const { return exact_pf_on && ring_dev != nullptr && mode_val == 1; }
 
     // the lookup node of layer visit `layer` (map row `row`) for ids [n_ids]
     ggml_tensor * slots(ggml_context * ctx, ggml_tensor * ids, int32_t row, int32_t layer, int32_t n_slots, int32_t n_used) const;
     // non-blocking async layer-ahead prefetch submit node for predicted experts of `tgt_layer` (map row `tgt_row`)
     ggml_tensor * prefetch(ggml_context * ctx, ggml_tensor * pred_ids, int32_t tgt_row, int32_t tgt_layer, int32_t n_slots) const;
+    // exact router-first overlapped miss copy (LLAMA_NANO_EXACT_PF=1): two-phase BEGIN (before mixer) and WAIT (before MUL_MAT_ID)
+    ggml_tensor * exact_begin(ggml_context * ctx, ggml_tensor * ids, int32_t row, int32_t layer, int32_t n_slots, int32_t n_used) const;
+    ggml_tensor * exact_wait(ggml_context * ctx, ggml_tensor * begin_slots, int32_t row, int32_t layer, int32_t n_slots, int32_t n_used) const;
 
     // pause/resume the async prefetch copy-stream worker around bank suspend/resize/resume
     void pf_pause();
@@ -93,19 +97,23 @@ private:
     ggml_backend_t main_backend = nullptr;
     void (*unpin)(void *) = nullptr;
     void (*pf_bind)(void *, void *) = nullptr;
+    void (*exact_sync)(ggml_backend_t) = nullptr;
     std::vector<void *> pinned; // release tokens; each token releases exactly one registration
     std::vector<og_alias> aliases; // sorted, immutable after create: the host worker maps copy sources
     ggml_context * ctx_dev = nullptr;
-    ggml_backend_buffer_t buf_dev     = nullptr;
-    ggml_backend_buffer_t buf_ring    = nullptr;
-    ggml_backend_buffer_t buf_pf_ring = nullptr;
+    ggml_backend_buffer_t buf_dev         = nullptr;
+    ggml_backend_buffer_t buf_ring        = nullptr;
+    ggml_backend_buffer_t buf_pf_ring     = nullptr;
+    ggml_backend_buffer_t buf_exact_stats = nullptr;
     ggml_tensor * map      = nullptr; // I32 [n_expert, n_rows]
     ggml_tensor * ctrl     = nullptr; // ggml-moe-onegraph.h ctrl words
     ggml_tensor * pf_tags  = nullptr; // I64 [GGML_MOE_OG_PF_SETS * GGML_MOE_OG_PF_MAX_K]
     ggml_tensor * pf_stamp = nullptr; // I64 [GGML_MOE_OG_PF_MAX_LAYERS]
-    ggml_moe_og_ring    * ring     = nullptr;
-    ggml_moe_og_ring    * ring_dev = nullptr; // device address of the ring (may differ from ring on WDDM)
-    ggml_moe_og_pf_ring * pf_ring  = nullptr;
+    ggml_moe_og_ring        * ring        = nullptr;
+    ggml_moe_og_ring        * ring_dev    = nullptr; // device address of the ring (may differ from ring on WDDM)
+    ggml_moe_og_pf_ring     * pf_ring     = nullptr;
+    ggml_moe_og_exact_stats * exact_stats = nullptr;
+    bool exact_pf_on = false;
     int32_t n_expert = 0, n_rows = 0, mode_val = 0;
     int32_t pf_k_val = 0, pf_budget_val = 0;
     int32_t timeout_ms = 10000;
