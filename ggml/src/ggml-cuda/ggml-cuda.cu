@@ -13701,6 +13701,20 @@ static int ggml_cuda_try_g15_sandwich(ggml_backend_cuda_context & ctx, ggml_cgra
         return 0;
     }
     ggml_tensor * n[5] = { cgraph->nodes[i], cgraph->nodes[i + 1], cgraph->nodes[i + 2], cgraph->nodes[i + 3], cgraph->nodes[i + 4] };
+    // no fork/join of concurrent streams inside the chain; no views on eliminated nodes (in-place norm of the residual)
+    if (!ctx.stream_context().concurrent_events.empty()) {
+        return 0;
+    }
+    for (int k = 0; k < 4; ++k) {
+        if (n[k]->view_src != nullptr) {
+            return 0;
+        }
+    }
+    // an ADD on the normed output belongs to the default RMS_NORM,MUL,ADD fusion: keep that rounding
+    if (i + 5 < cgraph->n_nodes && cgraph->nodes[i + 5]->op == GGML_OP_ADD &&
+            (cgraph->nodes[i + 5]->src[0] == n[4] || cgraph->nodes[i + 5]->src[1] == n[4])) {
+        return 0;
+    }
     if (!ggml_cuda_g15_sandwich_ok(n[0], n[1], n[2], n[3], n[4])) {
         return 0;
     }
