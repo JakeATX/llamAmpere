@@ -8,8 +8,7 @@
 #ifdef __cplusplus
 #include "common.cuh"
 
-// Opt-in high-bandwidth Ampere (sm_80+) routed-expert MUL_MAT_ID kernels for MXFP4 and AIF25_V3 / AIF25_V3_128.
-// Controlled by LLAMA_NANO_MMID2=1 (default OFF; flag-off path is 100% byte-identical to stock).
+// Opt-in sm_86 routed-expert MUL_MAT_ID kernels for MXFP4 and AIF25_V3 / AIF25_V3_128.
 bool ggml_cuda_nano_mmid2_try(ggml_backend_cuda_context & ctx, ggml_tensor * dst);
 #endif
 

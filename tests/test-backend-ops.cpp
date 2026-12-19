@@ -17287,6 +17287,9 @@ struct test_nano_mmid2 : public test_mul_mat_id {
         }
 
         if (!capable) {
+            if (getenv("GGML_TEST_DUMP_HASH")) {
+                printf("NM2CHECK env=0 forced=0 unsupported=1 %s\n", vars().c_str());
+            }
             return true;
         }
 

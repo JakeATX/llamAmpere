@@ -1,8 +1,8 @@
 // =================================================================================================
-// LLAMA_NANO_MMID2: High-Bandwidth Ampere (sm_80+) Routed-Expert MUL_MAT_ID Decode Kernels
+// LLAMA_NANO_MMID2: sm_86 routed-expert MUL_MAT_ID decode kernels
 //   Target types: GGML_TYPE_MXFP4, GGML_TYPE_AIF25_V3 (SPAN=256), GGML_TYPE_AIF25_V3_128 (SPAN=128)
-//   Target widths: N = 1 (plain decode) and N = 2..8 (speculative / multi-token draft batches)
-//   Default OFF (LLAMA_NANO_MMID2=1 enables); flag-off behavior is 100% byte-identical to stock.
+//   MXFP4 uses N = 1..7, AIF25 uses N = 1..8. Other widths use stock dispatch.
+//   Default OFF (LLAMA_NANO_MMID2=1 enables).
 //   CUDA-graph capture safe: zero host sync, zero global scratch allocations, zero mallocs.
 // =================================================================================================
 
@@ -872,7 +872,7 @@ static bool nano_mmid2_launch_mxfp4_small(
 //     double-buffered 64-block (1,088 B = 68 x 16B) cp.async.cg.16 + L2::evict_first, inline
 //     swizzled Q8_1 (128-block K-chunks -> 7.9 KB SMEM -> up to 12 CTAs/SM = 48 warps/SM),
 //     0-ULP bit-exact to mul_mat_vec_q<GGML_TYPE_MXFP4, 1, small_k=false>.
-//   - N = 2..8 (k_nano_mxfp4_large_tn): 4-warp ballot-dedup (n_routes <= 128), 2 rows/warp (8/CTA),
+//   - N = 2..7 (k_nano_mxfp4_large_tn): 4-warp ballot-dedup (n_routes <= 128), 2 rows/warp (8/CTA),
 //     per-warp independent double-buffered 32-block (544 B = 34 x 16B) cp.async.cg.16,
 //     decode-once across FC=4 routes/pass, 0-ULP bit-exact to mul_mat_vec_q_moe (and serves N=8).
 // =================================================================================================
