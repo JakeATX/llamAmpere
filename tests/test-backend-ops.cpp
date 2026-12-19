@@ -13999,31 +13999,34 @@ static void add_q8tc_sk_cases(std::vector<std::unique_ptr<test_case>> & cases, b
 // byte comparison, and two independent concurrent CUDA contexts with alternating inputs.
 typedef int64_t (*nano_q8mv_cnt_fn)(ggml_backend_t, const char *);
 
+static ggml_nano_q8mv_effective_state nano_q8mv_eff_env() {
+    const ggml_nano_q8mv_env_inputs in = ggml_nano_q8mv_read_env_inputs();
+    return ggml_nano_q8mv_eval_env(&in);
+}
+
 static bool nano_q8mv_env_on() {
-    return ggml_nano_q8mv_active_from_env(getenv("LLAMA_NANO_Q8MV"), getenv("GGML_CUDA_Q8P"));
+    return nano_q8mv_eff_env().active;
 }
 
 static bool nano_q8mv_splitk_env_on() {
-    return ggml_nano_q8mv_parse_env(getenv("LLAMA_NANO_Q8MV_SPLITK"));
+    return nano_q8mv_eff_env().splitk;
 }
 
 static bool nano_q8mv_graphs_disabled() {
-    const char * e = getenv("GGML_CUDA_DISABLE_GRAPHS");
-    return e != nullptr && atoi(e) != 0;
+    return ggml_nano_q8mv_graphs_disabled_env(getenv("GGML_CUDA_DISABLE_GRAPHS"));
 }
 
 static bool nano_q8mv_fusion_disabled() {
-    const char * e = getenv("GGML_CUDA_DISABLE_FUSION");
-    return e != nullptr && atoi(e) != 0;
+    return !nano_q8mv_eff_env().fuse_on;
+}
+
+static bool nano_q8mv_graph_opt_active() {
+    return nano_q8mv_eff_env().gopt_eff;
 }
 
 static bool nano_q8mv_normq_env_off() {
-    const char * e1 = getenv("GGML_CUDA_INKGLUE_NORMQ");
-    if (e1 != nullptr && e1[0] != '\0' && atoi(e1) == 0) {
-        return true;
-    }
-    const char * e2 = getenv("GGML_CUDA_RMS_NORM_VEC");
-    return e2 != nullptr && atoi(e2) != 0;
+    const ggml_nano_q8mv_effective_state st = nano_q8mv_eff_env();
+    return !st.nq_eff;
 }
 
 static bool nano_q8mv_is_cuda(ggml_backend_t backend) {
@@ -14034,6 +14037,16 @@ static bool nano_q8mv_is_cuda(ggml_backend_t backend) {
 static nano_q8mv_cnt_fn nano_q8mv_counter(ggml_backend_t backend) {
     ggml_backend_reg_t reg = ggml_backend_dev_backend_reg(ggml_backend_get_device(backend));
     return reg ? (nano_q8mv_cnt_fn) ggml_backend_reg_get_proc_address(reg, "ggml_backend_cuda_fusion_count") : nullptr;
+}
+
+static bool nano_q8mv_get_device_info(ggml_backend_t backend, int & out_nsm, bool & out_device_ok, bool & out_graphs_compiled) {
+    out_nsm             = 0;
+    out_device_ok       = false;
+    out_graphs_compiled = false;
+    ggml_backend_reg_t reg = ggml_backend_dev_backend_reg(ggml_backend_get_device(backend));
+    using info_fn = bool (*)(ggml_backend_t, int *, bool *, bool *);
+    auto fn = reg ? (info_fn) ggml_backend_reg_get_proc_address(reg, "ggml_backend_cuda_q8dense_device_info") : nullptr;
+    return fn != nullptr && fn(backend, &out_nsm, &out_device_ok, &out_graphs_compiled);
 }
 
 struct nano_q8mv_route_counts {
@@ -14168,27 +14181,27 @@ static bool nano_q8mv_verify_same_graph_eager_and_det(
 }
 
 struct test_nano_q8mv : public test_mul_mat {
-    const char * req_counter;
     const bool   mark_nano;
     const bool   force_compute_buf;
     const bool   expect_engage;
     const char * tag;
     const bool   set_draft_role;
 
-    ggml_tensor * w_tensor = nullptr;
-    int           round    = 0;
-    int64_t       req_before = -1;
-    int64_t       any_before = -1;
+    ggml_tensor * w_tensor         = nullptr;
+    int           round            = 0;
+    const char  * expected_counter = nullptr;
+    int64_t       req_before       = -1;
+    int64_t       any_before       = -1;
+    bool          dev_ok           = false;
 
-    test_nano_q8mv(int64_t m, int64_t k, const char * req_counter = "nano_q8mv_single",
+    test_nano_q8mv(int64_t m, int64_t k, const char * /*unused_hint*/ = nullptr,
             ggml_type type_a = GGML_TYPE_Q8_0, int64_t n = 1, int64_t k_v = 0, size_t offset_a = 0,
             bool mark_nano = true, bool force_compute_buf = false, bool expect_engage = true,
             const char * tag = "pos", bool set_draft_role = false)
         : test_mul_mat(type_a, GGML_TYPE_F32, m, n, k, {1, 1}, {1, 1},
                 {0, 1, 2, 3}, k_v, 1, false, 0, 0, offset_a, /*weights=*/true),
-          req_counter(req_counter), mark_nano(mark_nano),
-          force_compute_buf(force_compute_buf), expect_engage(expect_engage), tag(tag),
-          set_draft_role(set_draft_role) {}
+          mark_nano(mark_nano), force_compute_buf(force_compute_buf),
+          expect_engage(expect_engage), tag(tag), set_draft_role(set_draft_role) {}
 
     std::string op_desc(ggml_tensor * t) override {
         GGML_UNUSED(t);
@@ -14203,7 +14216,8 @@ struct test_nano_q8mv : public test_mul_mat {
         return expect_engage;
     }
     const char * required_fusion() override {
-        return (expect_engage && nano_q8mv_env_on()) ? req_counter : nullptr;
+        // Derived dynamically from device SM count & compiled arch in verify_backend_result().
+        return nullptr;
     }
     const char * forbidden_fusion() override {
         return (!expect_engage || !nano_q8mv_env_on()) ? "nano_q8mv_any" : nullptr;
@@ -14212,6 +14226,8 @@ struct test_nano_q8mv : public test_mul_mat {
     ggml_tensor * build_graph(ggml_context * ctx, ggml_context * ctx_weights) override {
         w_tensor = nullptr;
         round = 0;
+        expected_counter = nullptr;
+        dev_ok = false;
         ggml_tensor * out = test_mul_mat::build_graph(ctx, ctx_weights);
         if (out != nullptr && out->src[0] != nullptr) {
             w_tensor = out->src[0];
@@ -14234,8 +14250,14 @@ struct test_nano_q8mv : public test_mul_mat {
             ggml_backend_buffer_set_usage(w_tensor->buffer, GGML_BACKEND_BUFFER_USAGE_COMPUTE);
         }
         if (round == 1 && nano_q8mv_is_cuda(backend)) {
+            int nsm = 0;
+            bool graphs_compiled = false;
+            nano_q8mv_get_device_info(backend, nsm, dev_ok, graphs_compiled);
+            expected_counter = expect_engage
+                ? ggml_nano_q8mv_expected_single_route(m, k, nsm, nano_q8mv_splitk_env_on())
+                : nullptr;
             nano_q8mv_cnt_fn fc = nano_q8mv_counter(backend);
-            req_before = (fc && req_counter) ? fc(backend, req_counter) : -1;
+            req_before = (fc && expected_counter) ? fc(backend, expected_counter) : -1;
             any_before = fc ? fc(backend, "nano_q8mv_any") : -1;
         }
     }
@@ -14249,11 +14271,11 @@ struct test_nano_q8mv : public test_mul_mat {
             printf("[NANO_Q8MV:%s] missing ggml_backend_cuda_fusion_count ", tag);
             return false;
         }
-        if (expect_engage && nano_q8mv_env_on()) {
-            const int64_t after = fc(backend, req_counter);
+        if (expect_engage && nano_q8mv_env_on() && dev_ok) {
+            const int64_t after = fc(backend, expected_counter);
             if (req_before < 0 || after <= req_before) {
                 printf("[NANO_Q8MV:%s] counter '%s' did not advance (%lld -> %lld) ",
-                       tag, req_counter, (long long) req_before, (long long) after);
+                       tag, expected_counter, (long long) req_before, (long long) after);
                 return false;
             }
         } else {
@@ -14486,15 +14508,6 @@ struct test_nano_q8mv_neg_q8p_view : public test_case {
             return false;
         }
 
-        const auto inkglue_off = [](const char * key) -> bool {
-            const char * e0 = getenv("GGML_CUDA_INKGLUE");
-            if (e0 != nullptr && atoi(e0) == 0) {
-                return true;
-            }
-            const char * e1 = key ? getenv(key) : nullptr;
-            return e1 != nullptr && atoi(e1) == 0;
-        };
-
         // Mask bits from ggml_backend_cuda_q8p_try_fuse_test:
         //   bit0=nano_q8mv_group, bit1=ink_mmgroup, bit2=ink_normq, bit3=q8a16_group,
         //   bit4=mmvq_group_pre, bit5=q8dense_weight_ok, bit6=q8p_incompat,
@@ -14607,14 +14620,17 @@ struct test_nano_q8mv_neg_q8p_view : public test_case {
             printf("[NANO_Q8MV:neg_q8p_view272] control graph setup failed ");
             return false;
         }
+        int nsm = 0; bool dev_ok = false, graphs_compiled = false;
+        nano_q8mv_get_device_info(backend, nsm, dev_ok, graphs_compiled);
+        const ggml_nano_q8mv_effective_state st = nano_q8mv_eff_env();
         if ((m_ok_grp & (1u << 5)) == 0u || (m_ok_grp & (1u << 6)) != 0u || (m_ok_grp & (1u << 4)) == 0u ||
-                (nano_q8mv_env_on() && (m_ok_grp & (1u << 0)) == 0u) ||
-                (!inkglue_off("GGML_CUDA_INKGLUE_MMG") && (m_ok_grp & (1u << 1)) == 0u)) {
+                (st.active && dev_ok && (m_ok_grp & (1u << 0)) == 0u) ||
+                (st.mmg_eff && (m_ok_grp & (1u << 1)) == 0u)) {
             printf("[NANO_Q8MV:neg_q8p_view272] control grouped graph mask unexpected (0x%x) ", m_ok_grp);
             return false;
         }
         if ((m_ok_nq & (1u << 5)) == 0u || (m_ok_nq & (1u << 6)) != 0u || (m_ok_nq & (1u << 4)) == 0u ||
-                (!nano_q8mv_normq_env_off() && !inkglue_off("GGML_CUDA_INKGLUE_NORMQ") && (m_ok_nq & (1u << 2)) == 0u)) {
+                (st.nq_eff && (m_ok_nq & (1u << 2)) == 0u)) {
             printf("[NANO_Q8MV:neg_q8p_view272] control NORMQ graph mask unexpected (0x%x) ", m_ok_nq);
             return false;
         }
@@ -14908,7 +14924,7 @@ struct test_nano_q8mv_concat3 : public test_case {
         return false;
     }
     const char * required_fusion() override {
-        return (expect_engage() && nano_q8mv_env_on()) ? "nano_q8mv_concat3" : nullptr;
+        return nullptr; // enforced in verify_backend_result() with device_ok and env state
     }
     const char * forbidden_fusion() override {
         return (!expect_engage() || !nano_q8mv_env_on()) ? "nano_q8mv_any" : nullptr;
@@ -14968,14 +14984,16 @@ struct test_nano_q8mv_concat3 : public test_case {
             return false;
         }
         const nano_q8mv_route_counts r1_delta = nano_q8mv_route_counts::diff(r1_after, r1_before);
-        if (expect_engage() && nano_q8mv_env_on()) {
-            if (!nano_q8mv_fusion_disabled()) {
+        int nsm = 0; bool dev_ok = false, graphs_compiled = false;
+        nano_q8mv_get_device_info(backend, nsm, dev_ok, graphs_compiled);
+        if (expect_engage() && nano_q8mv_env_on() && dev_ok) {
+            if (!nano_q8mv_fusion_disabled() && !nano_q8mv_graph_opt_active()) {
                 if (r1_delta.v[2] <= 0) {
                     printf("[NANO_Q8MV:concat3] nano_q8mv_concat3 did not advance ");
                     return false;
                 }
             } else if (r1_delta.v[0] <= 0) {
-                printf("[NANO_Q8MV:concat3] nano_q8mv_single did not advance with fusion disabled ");
+                printf("[NANO_Q8MV:concat3] nano_q8mv_single did not advance with fusion/graph_opt veto ");
                 return false;
             }
         } else if (r1_delta.v[7] != 0) {
@@ -15013,7 +15031,7 @@ struct test_nano_q8mv_group_views : public test_case {
         return false;
     }
     const char * required_fusion() override {
-        return (mark_nano && nano_q8mv_env_on()) ? "nano_q8mv_group" : nullptr;
+        return nullptr; // enforced in verify_backend_result() with device_ok and env state
     }
     const char * forbidden_fusion() override {
         return (!mark_nano || !nano_q8mv_env_on()) ? "nano_q8mv_any" : nullptr;
@@ -15076,14 +15094,16 @@ struct test_nano_q8mv_group_views : public test_case {
             return false;
         }
         const nano_q8mv_route_counts r1_delta = nano_q8mv_route_counts::diff(r1_after, r1_before);
-        if (mark_nano && nano_q8mv_env_on()) {
-            if (!nano_q8mv_fusion_disabled()) {
+        int nsm = 0; bool dev_ok = false, graphs_compiled = false;
+        nano_q8mv_get_device_info(backend, nsm, dev_ok, graphs_compiled);
+        if (mark_nano && nano_q8mv_env_on() && dev_ok) {
+            if (!nano_q8mv_fusion_disabled() && !nano_q8mv_graph_opt_active()) {
                 if (r1_delta.v[1] <= 0) {
                     printf("[NANO_Q8MV:group_views] nano_q8mv_group did not advance ");
                     return false;
                 }
             } else if (r1_delta.v[0] <= 0) {
-                printf("[NANO_Q8MV:group_views] nano_q8mv_single did not advance with fusion disabled ");
+                printf("[NANO_Q8MV:group_views] nano_q8mv_single did not advance with fusion/graph_opt veto ");
                 return false;
             }
         } else if (r1_delta.v[7] != 0) {
@@ -15125,7 +15145,7 @@ struct test_nano_q8mv_normq : public test_case {
         return false;
     }
     const char * required_fusion() override {
-        return (mark_nano && nano_q8mv_env_on() && !nano_q8mv_normq_env_off()) ? "nano_q8mv_normq" : nullptr;
+        return nullptr; // enforced in verify_backend_result() with device_ok, NORMQ->group fallback, and env state
     }
     const char * forbidden_fusion() override {
         return (!mark_nano || !nano_q8mv_env_on()) ? "nano_q8mv_any" : nullptr;
@@ -15185,14 +15205,24 @@ struct test_nano_q8mv_normq : public test_case {
             return false;
         }
         const nano_q8mv_route_counts r1_delta = nano_q8mv_route_counts::diff(r1_after, r1_before);
-        if (mark_nano && nano_q8mv_env_on()) {
-            if (!nano_q8mv_fusion_disabled() && !nano_q8mv_normq_env_off()) {
+        int nsm = 0; bool dev_ok = false, graphs_compiled = false;
+        nano_q8mv_get_device_info(backend, nsm, dev_ok, graphs_compiled);
+        const ggml_nano_q8mv_effective_state st = nano_q8mv_eff_env();
+        if (mark_nano && st.active && dev_ok) {
+            if (st.nq_eff) {
                 if (r1_delta.v[6] <= 0) {
                     printf("[NANO_Q8MV:normq] dedicated nano_q8mv_normq counter did not advance ");
                     return false;
                 }
+            } else if (n_mm >= 2 && st.fuse_on && !st.gopt_eff) {
+                // With NORMQ disabled (e.g. GGML_CUDA_INKGLUE=0 / INKGLUE_NORMQ=0 / RMS_NORM_VEC=1)
+                // while global fusion is enabled, the 2-product sibling graph legitimately takes nano_q8mv_group.
+                if (r1_delta.v[1] <= 0) {
+                    printf("[NANO_Q8MV:normq] expected nano_q8mv_group on 2-mm fallback with normq off ");
+                    return false;
+                }
             } else if (r1_delta.v[0] <= 0) {
-                printf("[NANO_Q8MV:normq] nano_q8mv_single did not advance with fusion/normq disabled ");
+                printf("[NANO_Q8MV:normq] nano_q8mv_single did not advance on unfused fallback ");
                 return false;
             }
         } else if (r1_delta.v[7] != 0) {
@@ -15237,7 +15267,7 @@ struct test_nano_q8mv_normq_alias : public test_case {
         return false;
     }
     const char * required_fusion() override {
-        return (!test_alias && nano_q8mv_env_on() && !nano_q8mv_normq_env_off()) ? "nano_q8mv_normq" : nullptr;
+        return nullptr; // enforced in verify_backend_result() with device_ok and env state
     }
     const char * forbidden_fusion() override {
         return !nano_q8mv_env_on() ? "nano_q8mv_any" : nullptr;
@@ -15294,9 +15324,12 @@ struct test_nano_q8mv_normq_alias : public test_case {
             return false;
         }
         const nano_q8mv_route_counts r1_delta = nano_q8mv_route_counts::diff(r1_after, r1_before);
+        int nsm = 0; bool dev_ok = false, graphs_compiled = false;
+        nano_q8mv_get_device_info(backend, nsm, dev_ok, graphs_compiled);
+        const ggml_nano_q8mv_effective_state env_st = nano_q8mv_eff_env();
         if (!test_alias) {
-            if (nano_q8mv_env_on()) {
-                if (!nano_q8mv_fusion_disabled() && !nano_q8mv_normq_env_off()) {
+            if (env_st.active && dev_ok) {
+                if (env_st.nq_eff) {
                     if (r1_delta.v[6] <= 0) {
                         printf("[NANO_Q8MV:normq_two_inputs] nano_q8mv_normq did not advance ");
                         return false;
@@ -15307,7 +15340,7 @@ struct test_nano_q8mv_normq_alias : public test_case {
                     return false;
                 }
             } else if (r1_delta.v[7] != 0) {
-                printf("[NANO_Q8MV:normq_two_inputs] unexpected engagement with flag off ");
+                printf("[NANO_Q8MV:normq_two_inputs] unexpected engagement with flag off or unsupported arch ");
                 return false;
             }
             return nano_q8mv_verify_same_graph_eager_and_det(backend, gf, out_t, r1_delta, 3, "normq_two_inputs");
@@ -15500,15 +15533,15 @@ struct test_nano_q8mv_normq_alias : public test_case {
                 return false;
             }
             if (r == 0) {
-                if (nano_q8mv_env_on() && bd.v[0] < 2) {
+                if (env_st.active && dev_ok && bd.v[0] < 2) {
                     ggml_gallocr_free(galloc);
                     printf("[NANO_Q8MV:normq_alias] expected standalone single>=2 on aliased fallback, got %lld ",
                            (long long) bd.v[0]);
                     return false;
                 }
-                if (!nano_q8mv_env_on() && bd.v[7] != 0) {
+                if ((!env_st.active || !dev_ok) && bd.v[7] != 0) {
                     ggml_gallocr_free(galloc);
-                    printf("[NANO_Q8MV:normq_alias] unexpected engagement with flag off ");
+                    printf("[NANO_Q8MV:normq_alias] unexpected engagement with flag off or unsupported arch ");
                     return false;
                 }
             }
@@ -15622,6 +15655,12 @@ struct test_nano_q8mv_graph_replay : public test_case {
             printf("[NANO_Q8MV:graph_replay] missing ggml_backend_cuda_fusion_count ");
             return false;
         }
+        int nsm = 0; bool dev_ok = false, graphs_compiled = false;
+        if (!nano_q8mv_get_device_info(backend, nsm, dev_ok, graphs_compiled)) {
+            printf("[NANO_Q8MV:graph_replay] missing ggml_backend_cuda_q8dense_device_info ");
+            return false;
+        }
+        const ggml_nano_q8mv_effective_state st = nano_q8mv_eff_env();
         if (eval_rounds == 1) {
             nano_q8mv_route_counts r1_after;
             if (!nano_q8mv_route_counts::read(fc, backend, r1_after)) {
@@ -15629,18 +15668,26 @@ struct test_nano_q8mv_graph_replay : public test_case {
                 return false;
             }
             r1_delta = nano_q8mv_route_counts::diff(r1_after, r1_before);
-            if (nano_q8mv_env_on()) {
-                const int sk_idx = nano_q8mv_splitk_env_on() ? 4 : 3;
-                if (r1_delta.v[sk_idx] <= 0) {
-                    printf("[NANO_Q8MV:graph_replay] %s did not fire on round 1 ", nano_q8mv_route_counts::name(sk_idx));
+            if (st.active && dev_ok) {
+                // Derive small-M route expectation from actual device SM count (w_sm is 768x3072).
+                const char * want_sm = ggml_nano_q8mv_expected_single_route(768, 3072, nsm, st.splitk);
+                int want_idx = 0;
+                for (int k = 0; k < nano_q8mv_route_counts::N; ++k) {
+                    if (strcmp(nano_q8mv_route_counts::name(k), want_sm) == 0) {
+                        want_idx = k;
+                        break;
+                    }
+                }
+                if (r1_delta.v[want_idx] <= 0) {
+                    printf("[NANO_Q8MV:graph_replay] %s did not fire on round 1 (nsm=%d) ", want_sm, nsm);
                     return false;
                 }
-                if (!nano_q8mv_fusion_disabled() && r1_delta.v[2] <= 0) {
+                if (st.fuse_on && !st.gopt_eff && r1_delta.v[2] <= 0) {
                     printf("[NANO_Q8MV:graph_replay] nano_q8mv_concat3 did not fire on round 1 ");
                     return false;
                 }
             } else if (r1_delta.v[7] != 0) {
-                printf("[NANO_Q8MV:graph_replay] unexpected engagement with flag off ");
+                printf("[NANO_Q8MV:graph_replay] unexpected engagement with flag off or unsupported arch ");
                 return false;
             }
             return true;
@@ -15649,14 +15696,18 @@ struct test_nano_q8mv_graph_replay : public test_case {
             return true;
         }
 
-        // Assert real CUDA graph replay happened when CUDA graphs are not disabled.
-        if (!nano_q8mv_graphs_disabled()) {
-            const int64_t replays_after = fc(backend, "cuda_graph_replays");
+        // Distinguish graph-disabled builds (!USE_CUDA_GRAPH) or GGML_CUDA_DISABLE_GRAPHS from failed replay.
+        const int64_t replays_after = fc(backend, "cuda_graph_replays");
+        if (graphs_compiled && !nano_q8mv_graphs_disabled()) {
             if (replays_before < 0 || replays_after <= replays_before) {
                 printf("[NANO_Q8MV:graph_replay] cuda_graph_replays did not advance (%lld -> %lld) ",
                        (long long) replays_before, (long long) replays_after);
                 return false;
             }
+        } else if (replays_before >= 0 && replays_after != replays_before) {
+            printf("[NANO_Q8MV:graph_replay] unexpected cuda_graph_replays with graphs disabled (%lld -> %lld) ",
+                   (long long) replays_before, (long long) replays_after);
+            return false;
         }
 
         const size_t n_bytes = ggml_nbytes(out_t);
@@ -15927,14 +15978,16 @@ struct test_nano_q8mv_concurrent : public test_case {
             printf("[NANO_Q8MV:concurrent] alternating inputs produced identical outputs ");
             return false;
         }
-        if (nano_q8mv_env_on()) {
+        int nsm = 0; bool dev_ok = false, graphs_compiled = false;
+        nano_q8mv_get_device_info(backend, nsm, dev_ok, graphs_compiled);
+        if (nano_q8mv_env_on() && dev_ok) {
             if (fc(be_a.get(), "nano_q8mv_single") < a_single0 + 3 ||
                     fc(be_b.get(), "nano_q8mv_single") < b_single0 + 3) {
                 printf("[NANO_Q8MV:concurrent] context-local nano_q8mv_single did not advance on be_a/be_b ");
                 return false;
             }
         } else if (fc(be_a.get(), "nano_q8mv_any") != a_any0 || fc(be_b.get(), "nano_q8mv_any") != b_any0) {
-            printf("[NANO_Q8MV:concurrent] unexpected engagement with flag off ");
+            printf("[NANO_Q8MV:concurrent] unexpected engagement with flag off or unsupported arch ");
             return false;
         }
 
@@ -16085,17 +16138,19 @@ struct test_nano_q8mv_shared_head : public test_case {
             return false;
         }
 
-        // Verify Case 1 (trunk T=1 with positive ALLOW under 24 wrappers) engaged iff flag on.
+        // Verify Case 1 (trunk T=1 with positive ALLOW under 24 wrappers) engaged iff flag on and dev_ok.
+        int nsm = 0; bool dev_ok = false, graphs_compiled = false;
+        nano_q8mv_get_device_info(backend, nsm, dev_ok, graphs_compiled);
         const int64_t single_after = fc(backend, "nano_q8mv_single");
         const int64_t any_after    = fc(backend, "nano_q8mv_any");
-        if (nano_q8mv_env_on()) {
+        if (nano_q8mv_env_on() && dev_ok) {
             if (single_before < 0 || single_after <= single_before) {
                 printf("[NANO_Q8MV:shared_head] trunk T=1 allowed head did not engage (%lld -> %lld) ",
                        (long long) single_before, (long long) single_after);
                 return false;
             }
         } else if (any_before < 0 || any_after != any_before) {
-            printf("[NANO_Q8MV:shared_head] unexpected engagement with flag off (%lld -> %lld) ",
+            printf("[NANO_Q8MV:shared_head] unexpected engagement with flag off or unsupported arch (%lld -> %lld) ",
                    (long long) any_before, (long long) any_after);
             return false;
         }
@@ -16170,6 +16225,196 @@ struct test_nano_q8mv_shared_head : public test_case {
     }
 };
 
+// Dedicated borrowed-scratch test (real ggml_backend_cuda_set_scratch_buffers with tight preflight arena):
+// proves 3072x12288 and 256x3072 never allocate 2-pass split-K partials under borrowed MTP scratch,
+// even when LLAMA_NANO_Q8MV_SPLITK=1 is exported, with SM-derived route expectations.
+struct test_nano_q8mv_borrowed_scratch : public test_case {
+    ggml_tensor * out_t = nullptr;
+    int           round = 0;
+
+    std::string op_desc(ggml_tensor * t) override {
+        GGML_UNUSED(t);
+        return "NANO_Q8MV";
+    }
+    std::string vars() override {
+        return "kind=borrowed_scratch_3072x12288_256x3072";
+    }
+    double max_nmse_err() override { return 5e-4; }
+    size_t max_tensors() override { return 24; }
+    bool run_whole_graph() override { return true; }
+    bool use_weight_context() override { return true; }
+    bool deterministic(ggml_backend_t backend) override {
+        GGML_UNUSED(backend);
+        return false;
+    }
+    const char * forbidden_fusion() override {
+        return nano_q8mv_env_on() ? nullptr : "nano_q8mv_any";
+    }
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        return build_graph(ctx, ctx);
+    }
+
+    ggml_tensor * build_graph(ggml_context * ctx, ggml_context * ctx_weights) override {
+        round = 0;
+        out_t = nullptr;
+        ggml_tensor * w_big = ggml_new_tensor_2d(ctx_weights, GGML_TYPE_Q8_0, 12288, 3072);
+        ggml_tensor * w_sm  = ggml_new_tensor_2d(ctx_weights, GGML_TYPE_Q8_0, 3072,  256);
+        ggml_set_nano_q8mv_weight(w_big);
+        ggml_set_nano_q8mv_weight(w_sm);
+        ggml_tensor * x_big = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 12288, 1);
+        ggml_tensor * x_sm  = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 3072,  1);
+        ggml_tensor * y_big = ggml_mul_mat(ctx, w_big, x_big);
+        ggml_tensor * y_sm  = ggml_mul_mat(ctx, w_sm,  x_sm);
+        out_t = ggml_concat(ctx, y_big, y_sm, 0);
+        return out_t;
+    }
+
+    void initialize_tensors(ggml_context * ctx) override {
+        for (ggml_tensor * t = ggml_get_first_tensor(ctx); t != nullptr; t = ggml_get_next_tensor(ctx, t)) {
+            if (t->op == GGML_OP_NONE) {
+                init_tensor_uniform(t);
+            }
+        }
+    }
+
+    void before_backend_eval(ggml_backend_t backend) override {
+        GGML_UNUSED(backend);
+        ++round;
+    }
+
+    bool verify_backend_result(ggml_backend_t backend) override {
+        if (!nano_q8mv_is_cuda(backend) || round != 1 || out_t == nullptr || gf == nullptr) {
+            return true;
+        }
+        int nsm = 0; bool dev_ok = false, graphs_compiled = false;
+        nano_q8mv_get_device_info(backend, nsm, dev_ok, graphs_compiled);
+        ggml_backend_dev_t dev = ggml_backend_get_device(backend);
+        ggml_backend_reg_t reg = ggml_backend_dev_backend_reg(dev);
+        nano_q8mv_cnt_fn fc = nano_q8mv_counter(backend);
+        using req_fn = bool (*)(ggml_backend_t, const ggml_cgraph *, size_t *, size_t *);
+        using set_fn = bool (*)(ggml_backend_t, ggml_backend_buffer_t *, int);
+        auto scratch_req = reg ? (req_fn) ggml_backend_reg_get_proc_address(reg, "ggml_backend_cuda_scratch_requirements") : nullptr;
+        auto set_scratch = reg ? (set_fn) ggml_backend_reg_get_proc_address(reg, "ggml_backend_cuda_set_scratch_buffers") : nullptr;
+        if (!fc || !scratch_req || !set_scratch) {
+            printf("[NANO_Q8MV:borrowed_scratch] missing CUDA borrowed-scratch/counter procs ");
+            return false;
+        }
+
+        ggml_backend_synchronize(backend);
+        const size_t n_elems = (size_t) ggml_nelements(out_t);
+        const size_t n_bytes = ggml_nbytes(out_t);
+        std::vector<uint8_t> ref_bytes(n_bytes);
+        ggml_backend_tensor_get(out_t, ref_bytes.data(), 0, n_bytes);
+
+        // Declare sbuf BEFORE be_b so be_b destroys first while sbuf is still alive.
+        ggml_backend_buffer_ptr sbuf;
+        ggml_backend_ptr be_b(ggml_backend_dev_init(dev, nullptr));
+        if (!be_b) {
+            printf("[NANO_Q8MV:borrowed_scratch] failed to init borrowed-scratch CUDA backend ");
+            return false;
+        }
+
+        size_t req_total = 0, req_largest = 0;
+        if (!scratch_req(be_b.get(), gf, &req_total, &req_largest)) {
+            return true;
+        }
+        const size_t blas_bytes = 4u * 1024u * 1024u;
+        const size_t buf_bytes  = std::max(req_total, blas_bytes + 16u * 1024u);
+        sbuf.reset(ggml_backend_buft_alloc_buffer(ggml_backend_dev_buffer_type(dev), buf_bytes));
+        if (!sbuf) {
+            printf("[NANO_Q8MV:borrowed_scratch] failed to alloc %zu-byte borrowed buffer ", buf_bytes);
+            return false;
+        }
+        ggml_backend_buffer_t sbuf_raw = sbuf.get();
+        if (!set_scratch(be_b.get(), &sbuf_raw, 1)) {
+            printf("[NANO_Q8MV:borrowed_scratch] ggml_backend_cuda_set_scratch_buffers failed ");
+            return false;
+        }
+
+        const std::vector<float> h_nan(n_elems, std::numeric_limits<float>::quiet_NaN());
+        nano_q8mv_route_counts b_before, b_after;
+        if (!nano_q8mv_route_counts::read(fc, be_b.get(), b_before)) {
+            printf("[NANO_Q8MV:borrowed_scratch] failed reading route counters ");
+            return false;
+        }
+        ggml_backend_tensor_set(out_t, h_nan.data(), 0, n_bytes);
+        const ggml_status st1 = ggml_backend_graph_compute(be_b.get(), gf);
+        ggml_backend_synchronize(be_b.get());
+        if (st1 != GGML_STATUS_SUCCESS) {
+            printf("[NANO_Q8MV:borrowed_scratch] compute round 1 failed ");
+            return false;
+        }
+        if (!nano_q8mv_route_counts::read(fc, be_b.get(), b_after)) {
+            printf("[NANO_Q8MV:borrowed_scratch] failed reading post route counters ");
+            return false;
+        }
+        const nano_q8mv_route_counts b_delta = nano_q8mv_route_counts::diff(b_after, b_before);
+        if (b_delta.v[4] != 0) {
+            printf("[NANO_Q8MV:borrowed_scratch] nano_q8mv_splitk engaged under borrowed scratch (%lld) ",
+                   (long long) b_delta.v[4]);
+            return false;
+        }
+        if (nano_q8mv_env_on() && dev_ok) {
+            const bool want_cta_sk = strcmp(
+                ggml_nano_q8mv_expected_single_route(256, 3072, nsm, /*splitk_on=*/false),
+                "nano_q8mv_cta_sk") == 0;
+            if (b_delta.v[0] < 2 || (want_cta_sk && b_delta.v[3] < 1)) {
+                printf("[NANO_Q8MV:borrowed_scratch] expected single>=2 and cta_sk>=%d (nsm=%d), got single=%lld cta_sk=%lld ",
+                       want_cta_sk ? 1 : 0, nsm, (long long) b_delta.v[0], (long long) b_delta.v[3]);
+                return false;
+            }
+        } else if (b_delta.v[7] != 0) {
+            printf("[NANO_Q8MV:borrowed_scratch] unexpected engagement with flag off or unsupported arch ");
+            return false;
+        }
+
+        std::vector<uint8_t> got1(n_bytes), got2(n_bytes);
+        ggml_backend_tensor_get(out_t, got1.data(), 0, n_bytes);
+
+        ggml_backend_tensor_set(out_t, h_nan.data(), 0, n_bytes);
+        const ggml_status st2 = ggml_backend_graph_compute(be_b.get(), gf);
+        ggml_backend_synchronize(be_b.get());
+        if (st2 != GGML_STATUS_SUCCESS) {
+            printf("[NANO_Q8MV:borrowed_scratch] compute round 2 failed ");
+            return false;
+        }
+        ggml_backend_tensor_get(out_t, got2.data(), 0, n_bytes);
+        if (got2 != got1) {
+            printf("[NANO_Q8MV:borrowed_scratch] byte mismatch between borrowed-scratch rounds 1 and 2 ");
+            return false;
+        }
+
+        if (!nano_q8mv_env_on() || !dev_ok || !nano_q8mv_splitk_env_on()) {
+            if (got1 != ref_bytes) {
+                printf("[NANO_Q8MV:borrowed_scratch] byte mismatch vs non-borrowed backend ");
+                return false;
+            }
+        } else {
+            std::vector<float> ref_f(n_elems), got_f(n_elems);
+            memcpy(ref_f.data(), ref_bytes.data(), n_bytes);
+            memcpy(got_f.data(), got1.data(), n_bytes);
+            double sse = 0.0, sref = 0.0;
+            for (size_t i = 0; i < n_elems; ++i) {
+                if (!std::isfinite(ref_f[i]) || !std::isfinite(got_f[i])) {
+                    printf("[NANO_Q8MV:borrowed_scratch] non-finite value at %zu ", i);
+                    return false;
+                }
+                const double d = (double) got_f[i] - (double) ref_f[i];
+                sse  += d * d;
+                sref += (double) ref_f[i] * (double) ref_f[i];
+            }
+            const double nmse = sref > 0.0 ? sse / sref : sse;
+            if (nmse > 5e-4) {
+                printf("[NANO_Q8MV:borrowed_scratch] NMSE %.6g > 5e-4 vs non-borrowed split-K ", nmse);
+                return false;
+            }
+        }
+        ggml_backend_tensor_set(out_t, ref_bytes.data(), 0, n_bytes);
+        return true;
+    }
+};
+
 static void add_nano_q8mv_cases(std::vector<std::unique_ptr<test_case>> & cases, bool perf) {
     if (perf) {
         for (const auto & mk : std::vector<std::array<int64_t, 2>>{
@@ -16180,30 +16425,28 @@ static void add_nano_q8mv_cases(std::vector<std::unique_ptr<test_case>> & cases,
         }
         return;
     }
-    const char * small_m_cnt = nano_q8mv_splitk_env_on() ? "nano_q8mv_splitk" : "nano_q8mv_cta_sk";
-    const char * huge_k_cnt  = nano_q8mv_splitk_env_on() ? "nano_q8mv_splitk" : "nano_q8mv_single";
 
-    // Positive: small-M (default intra-CTA multi-warp split-K; opt-in 2-pass cross-CTA split-K when SPLITK=1).
-    cases.emplace_back(new test_nano_q8mv(256,   3072,  small_m_cnt));
-    cases.emplace_back(new test_nano_q8mv(768,   3072,  small_m_cnt));
-    cases.emplace_back(new test_nano_q8mv(769,   3328,  small_m_cnt)); // odd rows + uneven 3-way/4-warp split (n_c8=13)
-    cases.emplace_back(new test_nano_q8mv(1536,  3072,  small_m_cnt));
+    // Positive: small-M (route derived from actual device SM count: cta_sk/splitk iff M < 24*nsm).
+    cases.emplace_back(new test_nano_q8mv(256,   3072));
+    cases.emplace_back(new test_nano_q8mv(768,   3072));
+    cases.emplace_back(new test_nano_q8mv(769,   3328)); // odd rows + uneven split (n_c8=13)
+    cases.emplace_back(new test_nano_q8mv(1536,  3072)); // cta_sk only when nsm > 64, else single
     // Positive: huge-K 3-tile single (default) or opt-in 2-pass split-K.
-    cases.emplace_back(new test_nano_q8mv(3072,  12288, huge_k_cnt));
+    cases.emplace_back(new test_nano_q8mv(3072,  12288));
     // Positive: non-multiple-of-16 rows + 8-block tail (K=256 tail-only, K=768 = 16+8 blocks, K=1536).
-    cases.emplace_back(new test_nano_q8mv(17,    256,   "nano_q8mv_single"));
-    cases.emplace_back(new test_nano_q8mv(257,   768,   "nano_q8mv_cta_sk"));
-    cases.emplace_back(new test_nano_q8mv(3072,  768,   "nano_q8mv_single"));
-    cases.emplace_back(new test_nano_q8mv(3072,  1536,  "nano_q8mv_single"));
-    // Positive: standard single-pass RW=1, RW=2, RW=4 shapes.
-    cases.emplace_back(new test_nano_q8mv(3072,  3072,  "nano_q8mv_single"));
-    cases.emplace_back(new test_nano_q8mv(3072,  4096,  "nano_q8mv_single"));
-    cases.emplace_back(new test_nano_q8mv(4096,  3072,  "nano_q8mv_single"));
-    cases.emplace_back(new test_nano_q8mv(4608,  3072,  "nano_q8mv_single"));
-    cases.emplace_back(new test_nano_q8mv(9216,  3072,  "nano_q8mv_single"));
-    cases.emplace_back(new test_nano_q8mv(12288, 3072,  "nano_q8mv_single"));
+    cases.emplace_back(new test_nano_q8mv(17,    256));
+    cases.emplace_back(new test_nano_q8mv(257,   768));
+    cases.emplace_back(new test_nano_q8mv(3072,  768));
+    cases.emplace_back(new test_nano_q8mv(3072,  1536));
+    // Positive: standard single-pass RW=1 and RW=2 shapes.
+    cases.emplace_back(new test_nano_q8mv(3072,  3072));
+    cases.emplace_back(new test_nano_q8mv(3072,  4096));
+    cases.emplace_back(new test_nano_q8mv(4096,  3072));
+    cases.emplace_back(new test_nano_q8mv(4608,  3072));
+    cases.emplace_back(new test_nano_q8mv(9216,  3072));
+    cases.emplace_back(new test_nano_q8mv(12288, 3072));
     // Positive: tall persistent path (M > 65536, non-multiple of 8 rows, occupancy-sized grid).
-    cases.emplace_back(new test_nano_q8mv(66565, 3072,  "nano_q8mv_persistent"));
+    cases.emplace_back(new test_nano_q8mv(66565, 3072));
     // Positive: sibling fusion (linear-attn Q+K+V+2concat, sparse-attn Q+V+K with views, dedicated NORMQ).
     cases.emplace_back(new test_nano_q8mv_concat3(3072, 9216, 4608, 3072));
     cases.emplace_back(new test_nano_q8mv_concat3(257,  513,  385,  768));
@@ -16243,10 +16486,11 @@ static void add_nano_q8mv_cases(std::vector<std::unique_ptr<test_case>> & cases,
     cases.emplace_back(new test_nano_q8mv_shared_head(4096, 3072));
     cases.emplace_back(new test_nano_q8mv_neg_q8p_view(128, 3072));
 
-    // Dedicated CUDA graph capture/replay + intervening graph + byte-exact comparison,
-    // and two independent concurrent CUDA contexts with alternating inputs.
+    // Dedicated CUDA graph capture/replay + intervening graph + same-graph eager parity,
+    // two independent concurrent CUDA contexts, and real borrowed-scratch preflight arena.
     cases.emplace_back(new test_nano_q8mv_graph_replay());
     cases.emplace_back(new test_nano_q8mv_concurrent());
+    cases.emplace_back(new test_nano_q8mv_borrowed_scratch());
 }
 
 // [Q8P] Lossless row-local planar Q8_0 repack + bit-identical decode GEMV / fused T=1 MMVQ / prefill MMQ.

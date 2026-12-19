@@ -435,12 +435,39 @@ static void test_compiled_arch_guard() {
     NANO_CHECK(!ggml_nano_q8mv_arch_ok(0x1000000 + 0x90a, 860, 32));
 }
 
+// SHOULD-FIX 3: verify SM-derived small-M route expectations across GPU sizes.
+static void test_sm_derived_route_expectations() {
+    auto eq = [](const char * a, const char * b) { return a != nullptr && b != nullptr && std::strcmp(a, b) == 0; };
+    // M=1536, K=3072 takes cta_sk ONLY above 64 SMs (24*64 = 1536 is not strictly greater than 1536).
+    NANO_CHECK(eq(ggml_nano_q8mv_expected_single_route(1536, 3072, 48, false), "nano_q8mv_single"));
+    NANO_CHECK(eq(ggml_nano_q8mv_expected_single_route(1536, 3072, 64, false), "nano_q8mv_single"));
+    NANO_CHECK(eq(ggml_nano_q8mv_expected_single_route(1536, 3072, 65, false), "nano_q8mv_cta_sk"));
+    NANO_CHECK(eq(ggml_nano_q8mv_expected_single_route(1536, 3072, 82, false), "nano_q8mv_cta_sk"));
+    NANO_CHECK(eq(ggml_nano_q8mv_expected_single_route(1536, 3072, 64, true),  "nano_q8mv_single"));
+    NANO_CHECK(eq(ggml_nano_q8mv_expected_single_route(1536, 3072, 82, true),  "nano_q8mv_splitk"));
+    // M=768, K=3072 boundary is at 32 SMs (24*32 = 768).
+    NANO_CHECK(eq(ggml_nano_q8mv_expected_single_route(768,  3072, 32, false), "nano_q8mv_single"));
+    NANO_CHECK(eq(ggml_nano_q8mv_expected_single_route(768,  3072, 33, false), "nano_q8mv_cta_sk"));
+    // K=256 (nb=8 < 16) never takes cta_sk or splitk; K=768 (nb=24 < 32) never takes 2-pass splitk.
+    NANO_CHECK(eq(ggml_nano_q8mv_expected_single_route(17,   256,  82, false), "nano_q8mv_single"));
+    NANO_CHECK(eq(ggml_nano_q8mv_expected_single_route(17,   256,  82, true),  "nano_q8mv_single"));
+    NANO_CHECK(eq(ggml_nano_q8mv_expected_single_route(257,  768,  82, false), "nano_q8mv_cta_sk"));
+    NANO_CHECK(eq(ggml_nano_q8mv_expected_single_route(257,  768,  82, true),  "nano_q8mv_cta_sk"));
+    // Huge-K 3072x12288 takes splitk only when splitk_on=true, else single.
+    NANO_CHECK(eq(ggml_nano_q8mv_expected_single_route(3072, 12288, 82, false), "nano_q8mv_single"));
+    NANO_CHECK(eq(ggml_nano_q8mv_expected_single_route(3072, 12288, 82, true),  "nano_q8mv_splitk"));
+    // Tall output head > 65536 rows takes persistent.
+    NANO_CHECK(eq(ggml_nano_q8mv_expected_single_route(66565, 3072, 82, false), "nano_q8mv_persistent"));
+    NANO_CHECK(eq(ggml_nano_q8mv_expected_single_route(262144, 3072, 64, true), "nano_q8mv_persistent"));
+}
+
 int main() {
     test_normq_gallocr_alias_repro();
     test_q8p_envelope_invariants();
     test_env_and_prompt_cache_isolation();
     test_shared_head_positive_permission();
     test_compiled_arch_guard();
+    test_sm_derived_route_expectations();
 
     if (g_fail > 0) {
         std::fprintf(stderr, "test-nano-q8mv-cpu: %d passed, %d FAILED\n", g_pass, g_fail);

@@ -28762,6 +28762,28 @@ static void * ggml_backend_cuda_reg_get_proc_address(ggml_backend_reg_t reg, con
             return ggml_cuda_q8dense_weight_ok(w);
         };
     }
+    if (strcmp(name, "ggml_backend_cuda_q8dense_device_info") == 0) {
+        return (void *) +[](ggml_backend_t backend, int * out_nsm, bool * out_device_ok, bool * out_graphs_compiled) -> bool {
+            if (!backend || !ggml_backend_is_cuda(backend)) {
+                return false;
+            }
+            const auto * cuda_ctx = static_cast<const ggml_backend_cuda_context *>(backend->context);
+            if (out_nsm) {
+                *out_nsm = ggml_cuda_info().devices[cuda_ctx->device].nsm;
+            }
+            if (out_device_ok) {
+                *out_device_ok = ggml_cuda_q8dense_device_ok_id(cuda_ctx->device);
+            }
+            if (out_graphs_compiled) {
+#ifdef USE_CUDA_GRAPH
+                *out_graphs_compiled = true;
+#else
+                *out_graphs_compiled = false;
+#endif
+            }
+            return true;
+        };
+    }
     if (strcmp(name, "ggml_backend_cuda_q8p_try_fuse_test") == 0) {
         return (void *) +[](ggml_backend_t backend, ggml_cgraph * cgraph, int node_idx) -> uint32_t {
             if (!backend || !ggml_backend_is_cuda(backend) || !cgraph || node_idx < 0 || node_idx >= cgraph->n_nodes) {

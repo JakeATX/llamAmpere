@@ -303,6 +303,27 @@ static inline bool ggml_nano_q8mv_arch_ok(int cc, int highest_compiled_cc, int w
     return cc >= 800 && cc < 0x100000 && highest_compiled_cc >= 800 && warp_size == 32;
 }
 
+// Mirrors mmvq-q8dense.cu single-matrix route selection so tests derive small-M expectations
+// from the actual device SM count (e.g. M=1536 takes cta_sk only when 1536 < 24*nsm, i.e. nsm > 64).
+static inline const char * ggml_nano_q8mv_expected_single_route(
+        int64_t m, int64_t k, int nsm, bool splitk_on) {
+    const int64_t nb = k / 32;
+    if (nsm <= 0 || m <= 0 || nb < 8) {
+        return "nano_q8mv_single";
+    }
+    if (splitk_on && nb >= 32 && (nb / 16) >= 2 &&
+            (m < 24LL * (int64_t) nsm || (nb > 128 && m <= 4096))) {
+        return "nano_q8mv_splitk";
+    }
+    if (m < 24LL * (int64_t) nsm && nb >= 16) {
+        return "nano_q8mv_cta_sk";
+    }
+    if (m > 65536 && nb <= 128) {
+        return "nano_q8mv_persistent";
+    }
+    return "nano_q8mv_single";
+}
+
 #ifdef __cplusplus
 }
 #endif
