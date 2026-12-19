@@ -1,4 +1,5 @@
 #include "models.h"
+#include "llama-ext.h"
 #include "llama-memory-hybrid-idx.h"
 #include "llama-memory-recurrent.h"
 #include "llama-moe-cache.h"
@@ -58,6 +59,10 @@ static bool nc_is_nano_variant(const llama_hparams & hparams) {
            hparams.ssm_d_inner == 1536 &&
            hparams.moe_latent_size == 768 &&
            hparams.n_expert == 512;
+}
+
+bool llama_model_nano_hc_tail_enabled(const llama_model * model) {
+    return model && model->arch == LLM_ARCH_NEMOCHONK && nc_fuse_tail_enabled() && nc_is_nano_variant(model->hparams);
 }
 
 // the rows of the indexer cache that this ubatch writes. The attention cache of an SJ-KVaRN context addresses its ring by
@@ -183,7 +188,7 @@ void llama_model_nemochonk::load_arch_tensors(llama_model_loader & ml) {
     const int64_t n_stream = hparams.dsv4_hc_mult;
     // Mark only eligible NemoChonk Nano trunk weights and only when LLAMA_NANO_FUSE_TAIL=1 is active
     // so flag-off builds keep literal tensor-metadata identity and Flash/MTP never match.
-    const bool mark_nano_tail = nc_fuse_tail_enabled() && nc_is_nano_variant(hparams);
+    const bool mark_nano_tail = llama_model_nano_hc_tail_enabled(this);
 
     // the input embedding is a GET_ROWS tensor: it stays in host RAM unless a preset moves it (8-bit in shipped files)
     tok_embd     = create_tensor(tn(LLM_TENSOR_TOKEN_EMBD,   "weight"), {n_embd, n_vocab}, 0);
@@ -622,7 +627,7 @@ llama_model_nemochonk::graph::graph(const llm_graph_params & params) :
     // pre-attention/shortcut reads before both RMSNorms so {RMS_NORM_0, MUL_0, RMS_NORM_1, MUL_1} are strictly
     // adjacent for the bit-exact 2-CTA dual RMSNorm kernel; residual write+add fuses directly on the unchanged
     // {MUL_MAT(w, u), ADD} pattern. Flag-off and N > 1 keep the exact unmodified plain graph.
-    const bool fuse_tail_n1 = nc_fuse_tail_enabled() && nc_is_nano_variant(hparams) && n_tokens == 1;
+    const bool fuse_tail_n1 = n_tokens == 1 && llama_model_nano_hc_tail_enabled(&model);
     if (fuse_tail_n1 && !is_reserve) {
         static std::atomic<int> logged{-1};
         if (llama_log_once(logged)) {

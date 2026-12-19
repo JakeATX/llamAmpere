@@ -4159,33 +4159,10 @@ private:
                 add("sj_kvarn_seal_iters", std::to_string(seal_iters));
             }
         }
-        // [NANO-CLIMB Unit B] Normalized LLAMA_NANO_FUSE_TAIL: emit only when active so off-state keys stay unchanged.
-        // Also emit effective GGML_CUDA_RMS_NORM_VEC when B is active (changes RMS reduction order and disables dual_rms_norm).
-        if (const char * e = getenv("LLAMA_NANO_FUSE_TAIL"); e != nullptr && e[0] != '\0') {
-            bool fuse_tail_on = false;
-            char * end = nullptr;
-            const long v = strtol(e, &end, 10);
-            if (end != e && *end == '\0') {
-                fuse_tail_on = (v != 0);
-            } else {
-                auto eq_ci = [](const char * a, const char * b) -> bool {
-                    while (*a != '\0' && *b != '\0') {
-                        const char ca = (*a >= 'A' && *a <= 'Z') ? (char) (*a - 'A' + 'a') : *a;
-                        if (ca != *b) {
-                            return false;
-                        }
-                        ++a;
-                        ++b;
-                    }
-                    return *a == '\0' && *b == '\0';
-                };
-                fuse_tail_on = eq_ci(e, "true") || eq_ci(e, "yes") || eq_ci(e, "on");
-            }
-            if (fuse_tail_on) {
-                add("LLAMA_NANO_FUSE_TAIL", "1");
-                if (const char * rv = getenv("GGML_CUDA_RMS_NORM_VEC"); rv != nullptr && atoi(rv) != 0) {
-                    add("GGML_CUDA_RMS_NORM_VEC", "1");
-                }
+        if (llama_model_nano_hc_tail_enabled(model_tgt) || llama_model_nano_hc_tail_enabled(model_dft)) {
+            add("LLAMA_NANO_FUSE_TAIL", "1");
+            if (const char * rv = getenv("GGML_CUDA_RMS_NORM_VEC"); rv != nullptr && atoi(rv) != 0) {
+                add("GGML_CUDA_RMS_NORM_VEC", "1");
             }
         }
         if (getenv("TURBO_INNERQ")) {
