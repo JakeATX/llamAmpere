@@ -22,6 +22,7 @@
 #include <cstdint>
 #include <unordered_map>
 #include <utility>
+#include <vector>
 #if defined(_MSC_VER) && (defined(_M_IX86) || defined(_M_X64))
 #include <intrin.h>
 #endif
@@ -297,16 +298,18 @@ struct llama_moe_og_verify_stats {
     uint64_t unsupported_other  = 0; // multi-sequence, split ubatch, or insufficient live slots
 };
 
-// Blocker #6: separate per-sequence armed verify requests from the submitted round owner and generation.
+// Blocker #5/#6: separate per-sequence armed verify requests, active submitted owner, and detached
+// pending transactions (each stamped with an explicit monotonic caller-held generation token).
 struct llama_moe_verify_armed {
-    int32_t n_guaranteed = 0;
-    int32_t n_total      = 0;
+    uint64_t token        = 0;
+    int32_t  n_guaranteed = 0;
+    int32_t  n_total      = 0;
 };
 
 struct llama_moe_verify_submitted {
     bool     active       = false;
     int32_t  seq_id       = -1;
-    uint64_t gen          = 0;
+    uint64_t token        = 0;
     int32_t  n_guaranteed = 0;
     int32_t  n_total      = 0;
 };
@@ -315,29 +318,47 @@ enum llama_moe_verify_reject_reason : int32_t {
     LLAMA_MOE_VR_NONE   = 0,
     LLAMA_MOE_VR_WIDTH  = 1, // exceeds GGML_MOE_OG_MAX_IDS (64)
     LLAMA_MOE_VR_VSTAGE = 2, // exceeds temporary staging slot budget
-    LLAMA_MOE_VR_OTHER  = 3, // multi-seq / shape mismatch / live slots too small
+    LLAMA_MOE_VR_OTHER  = 3, // multi-seq / multi-ubatch / shape mismatch / live slots too small
 };
 
 struct llama_moe_verify_tx_tracker {
-    std::unordered_map<int32_t, llama_moe_verify_armed> armed_by_seq;
-    llama_moe_verify_submitted                          submitted;
-    uint64_t                                            next_gen = 1;
+    std::unordered_map<int32_t, llama_moe_verify_armed>      armed_by_seq;
+    llama_moe_verify_submitted                               submitted;
+    std::unordered_map<uint64_t, llama_moe_verify_submitted> detached_by_token;
+    uint64_t                                                 next_token = 1;
 
-    // Arm (or clear) seq_id without overwriting other sequences' armed requests or submitted transactions.
-    // Returns true if seq_id itself already has an unclosed submitted transaction that should be auto-committed.
-    bool arm(int32_t seq_id, int32_t n_guaranteed, int32_t n_total) {
-        if (n_guaranteed >= 1 && n_total > n_guaranteed) {
-            armed_by_seq[seq_id] = { n_guaranteed, n_total };
-        } else {
-            armed_by_seq.erase(seq_id);
+    // Arm (or clear) seq_id without overwriting other sequences' armed requests or submitted/detached owners.
+    // Returns a fresh monotonic non-zero token when armed (0 if cleared/invalid).
+    // If seq_id itself leaked an uncommitted prior round, pops it into `out_leaked` for explicit cancel(0).
+    uint64_t arm(int32_t seq_id, int32_t n_guaranteed, int32_t n_total,
+                 std::vector<llama_moe_verify_submitted> * out_leaked = nullptr) {
+        if (submitted.active && submitted.seq_id == seq_id) {
+            if (out_leaked) { out_leaked->push_back(submitted); }
+            submitted = {};
         }
-        return submitted.active && submitted.seq_id == seq_id;
+        for (auto it = detached_by_token.begin(); it != detached_by_token.end(); ) {
+            if (it->second.seq_id == seq_id) {
+                if (out_leaked) { out_leaked->push_back(it->second); }
+                it = detached_by_token.erase(it);
+            } else {
+                ++it;
+            }
+        }
+        if (n_guaranteed >= 1 && n_total > n_guaranteed) {
+            const uint64_t tok = next_token++;
+            armed_by_seq[seq_id] = { tok, n_guaranteed, n_total };
+            return tok;
+        }
+        armed_by_seq.erase(seq_id);
+        return 0;
     }
 
-    // Bind verification strictly to the final scheduled single-sequence batch.
-    // Disarms any participating sequences that got merged into a multi-sequence batch or mismatched shape.
-    // Returns effective verified guaranteed prefix (> 0) and populates `out_pending` iff eligible.
+    // Bind verification strictly to a complete single-ubatch, single-sequence decode.
+    // Explicitly rejects multi-ubatch decodes (`!single_ubatch_decode`) and multi-sequence ubatches,
+    // disarming participating sequences before emitting any verify node.
+    // Returns effective verified guaranteed prefix (> 0) and populates `out_pending` (with armed.token) iff eligible.
     int32_t bind_ubatch(
+            bool                         single_ubatch_decode,
             bool                         single_seq,
             const int32_t              * seq_ids_unq,
             int32_t                      n_seqs_unq,
@@ -350,7 +371,7 @@ struct llama_moe_verify_tx_tracker {
             int32_t                    & out_reject_reason) {
         out_pending       = {};
         out_reject_reason = LLAMA_MOE_VR_NONE;
-        if (!single_seq || n_seqs_unq != 1 || seq_ids_unq == nullptr) {
+        if (!single_ubatch_decode || !single_seq || n_seqs_unq != 1 || seq_ids_unq == nullptr) {
             if (seq_ids_unq != nullptr && n_seqs_unq > 0) {
                 for (int32_t i = 0; i < n_seqs_unq; ++i) {
                     if (armed_by_seq.erase(seq_ids_unq[i]) > 0) {
@@ -389,7 +410,7 @@ struct llama_moe_verify_tx_tracker {
         }
         out_pending.active       = true;
         out_pending.seq_id       = seq;
-        out_pending.gen          = next_gen++;
+        out_pending.token        = armed.token;
         out_pending.n_guaranteed = armed.n_guaranteed;
         out_pending.n_total      = armed.n_total;
         return armed.n_guaranteed;
@@ -399,27 +420,49 @@ struct llama_moe_verify_tx_tracker {
         submitted = pending;
     }
 
-    // Cancel seq_id's armed entry (never touching other sequences) and take ownership of `submitted`
-    // ONLY if `submitted` belongs to `seq_id`. Rejects unrelated commits without touching other owners.
-    bool take_commit_for_seq(int32_t seq_id, llama_moe_verify_submitted & out_sub) {
-        armed_by_seq.erase(seq_id);
-        if (submitted.active && submitted.seq_id == seq_id) {
-            out_sub   = submitted;
-            submitted = {};
-            return true;
+    // Blocker #5: NEVER infer acceptance when an intervening graph starts!
+    // Detach the active submitted round into `detached_by_token` so the cache rolls back any temporary
+    // execution-slot borrows (0 inferred credit) while preserving route rows for explicit caller commit/cancel.
+    bool detach_submitted_for_intervening_graph(llama_moe_verify_submitted & out_detached) {
+        if (!submitted.active) {
+            out_detached = {};
+            return false;
         }
-        out_sub = {};
-        return false;
+        out_detached = submitted;
+        detached_by_token[submitted.token] = submitted;
+        submitted = {};
+        return true;
     }
 
-    // Take any unclosed submitted round (e.g. before starting the next graph when a caller skipped commit).
-    bool take_unclosed(llama_moe_verify_submitted & out_sub) {
-        if (submitted.active) {
+    // Require exact (seq_id, token) match to commit or cancel. Stale or mismatched tokens return false
+    // without touching newer arms, the active submitted owner, or any detached transaction.
+    // Returns true if (seq_id, token) matched:
+    //   - armed-only (unsubmitted): out_sub.active == false
+    //   - active submitted:         out_sub.active == true, out_was_detached == false
+    //   - detached pending:         out_sub.active == true, out_was_detached == true
+    bool take_commit(int32_t seq_id, uint64_t token, llama_moe_verify_submitted & out_sub, bool & out_was_detached) {
+        out_sub          = {};
+        out_was_detached = false;
+        if (token == 0) {
+            return false;
+        }
+        const auto ait = armed_by_seq.find(seq_id);
+        if (ait != armed_by_seq.end() && ait->second.token == token) {
+            armed_by_seq.erase(ait);
+            return true;
+        }
+        if (submitted.active && submitted.seq_id == seq_id && submitted.token == token) {
             out_sub   = submitted;
             submitted = {};
             return true;
         }
-        out_sub = {};
+        const auto dit = detached_by_token.find(token);
+        if (dit != detached_by_token.end() && dit->second.seq_id == seq_id) {
+            out_sub          = dit->second;
+            out_was_detached = true;
+            detached_by_token.erase(dit);
+            return true;
+        }
         return false;
     }
 };

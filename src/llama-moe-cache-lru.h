@@ -705,12 +705,36 @@ struct moe_cache_lru {
         return true;
     }
 
-    // Blocker #7: restore pre-round policy snapshot, replay ONLY accepted rows [0..k_acc) via exact
-    // single-row demand plan() (matching accepted-only demand bit-for-bit on CRF, clocks, replacement
-    // order, slot_map, and key_of), and emit the minimal set of bank slot materializations needed to
-    // reconcile physical GPU bank contents before the next graph runs.
-    void reconcile_verify_commit(
-            const policy_snapshot            & pre_snap,
+    // Blocker #5: roll back any temporary permanent execution-slot borrows from a verify round to `pre_snap`
+    // with ZERO inferred acceptance (pure-staging rounds leave key_of == pre_snap.key_of -> 0 ops, map unchanged).
+    void rollback_verify_to_snapshot(
+            const policy_snapshot          & pre_snap,
+            std::vector<bank_reconcile_op> & out_ops,
+            bool                           & out_map_changed) {
+        out_ops.clear();
+        const std::vector<int32_t> phys_key_of = key_of;
+        const bool phys_changed = (phys_key_of != pre_snap.key_of);
+        restore_policy_snapshot(pre_snap);
+        out_map_changed = phys_changed;
+        if (phys_changed) {
+            for (int32_t s = 0; s < n_slots; ++s) {
+                if (key_of[s] != phys_key_of[s] && key_of[s] >= 0) {
+                    out_ops.push_back({ key_layer(key_of[s]), key_expert(key_of[s]), s });
+                }
+            }
+            std::sort(out_ops.begin(), out_ops.end(), [](const bank_reconcile_op & a, const bank_reconcile_op & b) {
+                if (a.il != b.il) { return a.il < b.il; }
+                if (a.expert != b.expert) { return a.expert < b.expert; }
+                return a.slot < b.slot;
+            });
+        }
+        GGML_ASSERT(verify_invariants());
+    }
+
+    // Core sequential accepted-only replay: when `pre_snap != nullptr`, restores `pre_snap` first (fast direct commit);
+    // when `pre_snap == nullptr`, replays on top of the current post-intervening-graph state (detached verify commit).
+    void reconcile_verify_commit_impl(
+            const policy_snapshot            * pre_snap,
             const verify_replay_step         * steps,
             size_t                             n_steps,
             int32_t                            n_accepted_rows,
@@ -718,15 +742,16 @@ struct moe_cache_lru {
             bool                             & out_map_changed) {
         out_ops.clear();
         const std::vector<int32_t> phys_key_of = key_of;
-        const bool phys_changed_during_verify = (phys_key_of != pre_snap.key_of);
+        bool phys_changed_during_verify = false;
+        if (pre_snap != nullptr) {
+            phys_changed_during_verify = (phys_key_of != pre_snap->key_of);
+            restore_policy_snapshot(*pre_snap);
+        }
 
-        restore_policy_snapshot(pre_snap);
-
+        const int32_t n_acc_clamped = std::max<int32_t>(0, n_accepted_rows);
         int32_t max_k = 0;
         for (size_t i = 0; i < n_steps; ++i) {
-            const int32_t k = n_accepted_rows < 0
-                ? std::min(steps[i].n_guaranteed, steps[i].n_rows)
-                : std::clamp(n_accepted_rows, 0, steps[i].n_rows);
+            const int32_t k = std::clamp(n_acc_clamped, 0, steps[i].n_rows);
             if (k > max_k) {
                 max_k = k;
             }
@@ -738,9 +763,7 @@ struct moe_cache_lru {
         for (int32_t r = 0; r < max_k; ++r) {
             for (size_t i = 0; i < n_steps; ++i) {
                 const verify_replay_step & st = steps[i];
-                const int32_t k = n_accepted_rows < 0
-                    ? std::min(st.n_guaranteed, st.n_rows)
-                    : std::clamp(n_accepted_rows, 0, st.n_rows);
+                const int32_t k = std::clamp(n_acc_clamped, 0, st.n_rows);
                 if (r >= k || st.ci < 0 || st.ci >= (int32_t) slot_map.size() ||
                         slot_map[st.ci] == nullptr || st.n_used <= 0 || st.ids == nullptr) {
                     continue;
@@ -767,6 +790,31 @@ struct moe_cache_lru {
             return a.slot < b.slot;
         });
         GGML_ASSERT(verify_invariants());
+    }
+
+    // Blocker #7: restore pre-round policy snapshot, replay ONLY accepted rows [0..k_acc) via exact
+    // single-row demand plan() (matching accepted-only demand bit-for-bit on CRF, clocks, replacement
+    // order, slot_map, and key_of), and emit the minimal set of bank slot materializations needed to
+    // reconcile physical GPU bank contents before the next graph runs.
+    void reconcile_verify_commit(
+            const policy_snapshot            & pre_snap,
+            const verify_replay_step         * steps,
+            size_t                             n_steps,
+            int32_t                            n_accepted_rows,
+            std::vector<bank_reconcile_op>   & out_ops,
+            bool                             & out_map_changed) {
+        reconcile_verify_commit_impl(&pre_snap, steps, n_steps, n_accepted_rows, out_ops, out_map_changed);
+    }
+
+    // Blocker #5: replay a detached verify round's accepted rows sequentially on top of the current
+    // post-intervening-graph state (well-defined ordering: intervening demand first, then accepted rows).
+    void reconcile_verify_commit_detached(
+            const verify_replay_step         * steps,
+            size_t                             n_steps,
+            int32_t                            n_accepted_rows,
+            std::vector<bank_reconcile_op>   & out_ops,
+            bool                             & out_map_changed) {
+        reconcile_verify_commit_impl(nullptr, steps, n_steps, n_accepted_rows, out_ops, out_map_changed);
     }
 
     // Legacy single-layer helper kept for direct unit tests (delegates credit-only when no snapshot exists).

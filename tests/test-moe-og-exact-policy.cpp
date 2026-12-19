@@ -582,9 +582,9 @@ int main() {
         set_env_var("LLAMA_NANO_EXACT_PF_VERIFY", nullptr);
         CHECK(!llama_moe_og_exact_enabled());
         CHECK(!llama_moe_og_exact_verify_enabled());
-        // Public C API hooks must be completely inert on null/disabled context
-        llama_moe_verify_begin(nullptr, 0, 1, 4);
-        llama_moe_verify_commit(nullptr, 0, 2);
+        // Public C API hooks must be completely inert on null/disabled context (returning 0 / false)
+        CHECK(llama_moe_verify_begin(nullptr, 0, 1, 4) == 0);
+        CHECK(!llama_moe_verify_commit(nullptr, 0, 1, 2));
 
         // Verify ggml graph expansion order invariant:
         // Base C-off (with legacy prefetch) expands attn_norm BEFORE pf_node; C-on exact expands begin BEFORE attn_norm.
@@ -756,61 +756,188 @@ int main() {
         printf("ok 8: Blocker #5 allow_reuse verification prefix discrimination (0/1/2) & disabled normalization verified\n");
     }
 
-    // 9. Blocker #6: verify transaction ownership, generation tracking, unrelated commit rejection, and checkpoint restore
+    // 9. Blocker #5/#6: verify transaction ownership, caller generation tokens, multi-ubatch rejection,
+    //    intervening-graph detach with ZERO inferred acceptance, and detached cancel/accept parity
     {
         llama_moe_verify_tx_tracker tx;
-        llama_moe_verify_submitted pend, sub;
+        llama_moe_verify_submitted pend, sub, det;
+        bool was_detached = false;
         int32_t rej = LLAMA_MOE_VR_NONE;
 
-        // 9a. Two slots arm concurrently: second arm MUST NOT overwrite the first
-        CHECK(!tx.arm(/*seq=*/0, 1, 4));
-        CHECK(!tx.arm(/*seq=*/1, 1, 3));
-        CHECK(tx.armed_by_seq.size() == 2);
+        // 9a. Two slots arm concurrently: monotonic distinct tokens, second arm MUST NOT overwrite first
+        const uint64_t t0_a = tx.arm(/*seq=*/0, 1, 4);
+        const uint64_t t1_a = tx.arm(/*seq=*/1, 1, 3);
+        CHECK(t0_a == 1 && t1_a == 2 && tx.armed_by_seq.size() == 2);
 
         // 9b. Multi-sequence ubatch containing both {0, 1} disarms both and does NOT enter verify
         const int32_t multi_seqs[2] = { 0, 1 };
-        CHECK(tx.bind_ubatch(false, multi_seqs, 2, 7, true, 10, 30, 128, pend, rej) == 0);
+        CHECK(tx.bind_ubatch(true, false, multi_seqs, 2, 7, true, 10, 30, 128, pend, rej) == 0);
         CHECK(!pend.active && rej == LLAMA_MOE_VR_OTHER && tx.armed_by_seq.empty());
 
-        // 9c. Slot 1 arms & submits; Slot 0 reset commit(0) MUST BE REJECTED and MUST NOT discard Slot 1's round!
-        CHECK(!tx.arm(1, 1, 3));
+        // 9c. Slot 1 arms & submits; Slot 0 reset/unrelated commit MUST BE REJECTED without disturbing Slot 1!
+        const uint64_t t1_b = tx.arm(1, 1, 3);
+        CHECK(t1_b == 3);
         const int32_t seq1[1] = { 1 };
-        CHECK(tx.bind_ubatch(true, seq1, 1, 3, true, 10, 30, 128, pend, rej) == 1);
-        CHECK(pend.active && pend.seq_id == 1 && pend.gen == 1 && rej == LLAMA_MOE_VR_NONE);
+        CHECK(tx.bind_ubatch(true, true, seq1, 1, 3, true, 10, 30, 128, pend, rej) == 1);
+        CHECK(pend.active && pend.seq_id == 1 && pend.token == t1_b && rej == LLAMA_MOE_VR_NONE);
         tx.mark_submitted(pend);
 
-        // Slot 0 arms a new request while Slot 1 is still submitted -> Slot 1 submitted owner stays intact!
-        CHECK(!tx.arm(0, 1, 4));
-        CHECK(tx.submitted.active && tx.submitted.seq_id == 1 && tx.submitted.gen == 1);
+        // Slot 0 arms a new request while Slot 1 is still submitted -> Slot 1 stays intact
+        const uint64_t t0_b = tx.arm(0, 1, 4);
+        CHECK(t0_b == 4 && tx.submitted.active && tx.submitted.seq_id == 1 && tx.submitted.token == t1_b);
 
-        // Slot 0 calls commit(0) (e.g. slot reset) -> clears Slot 0's arm ONLY, rejects commit, Slot 1 untouched!
-        CHECK(!tx.take_commit_for_seq(0, sub));
+        // Wrong seq_id with Slot 1's token -> rejected, Slot 1 untouched!
+        CHECK(!tx.take_commit(0, t1_b, sub, was_detached));
+        CHECK(tx.submitted.active && tx.submitted.seq_id == 1 && tx.submitted.token == t1_b);
+
+        // Slot 0 cancels its own armed token t0_b -> disarms Slot 0 ONLY, leaves Slot 1 submitted owner untouched!
+        CHECK(tx.take_commit(0, t0_b, sub, was_detached) && !sub.active && !was_detached);
         CHECK(tx.armed_by_seq.count(0) == 0);
-        CHECK(tx.submitted.active && tx.submitted.seq_id == 1 && tx.submitted.gen == 1);
+        CHECK(tx.submitted.active && tx.submitted.seq_id == 1 && tx.submitted.token == t1_b);
 
-        // Slot 1 commits -> succeeds with exact (seq=1, gen=1); duplicate commit is rejected!
-        CHECK(tx.take_commit_for_seq(1, sub));
-        CHECK(sub.active && sub.seq_id == 1 && sub.gen == 1);
-        CHECK(!tx.take_commit_for_seq(1, sub));
+        // Slot 1 commits with exact (seq=1, token=t1_b) -> succeeds; duplicate commit rejected!
+        CHECK(tx.take_commit(1, t1_b, sub, was_detached) && sub.active && sub.seq_id == 1 && sub.token == t1_b && !was_detached);
+        CHECK(!tx.take_commit(1, t1_b, sub, was_detached));
 
         // 9d. Capacity preflight rejections (width 5-6 at vstage=30 -> VSTAGE; width 7-8 -> WIDTH)
-        CHECK(!tx.arm(0, 1, 5));
         const int32_t seq0[1] = { 0 };
-        CHECK(tx.bind_ubatch(true, seq0, 1, 5, true, 10, 30, 128, pend, rej) == 0);
+        CHECK(tx.arm(0, 1, 5) > 0);
+        CHECK(tx.bind_ubatch(true, true, seq0, 1, 5, true, 10, 30, 128, pend, rej) == 0);
         CHECK(!pend.active && rej == LLAMA_MOE_VR_VSTAGE);
-        CHECK(!tx.arm(0, 1, 5));
-        CHECK(tx.bind_ubatch(true, seq0, 1, 5, true, 10, 50, 128, pend, rej) == 1);
-        CHECK(pend.active && pend.gen == 2 && rej == LLAMA_MOE_VR_NONE);
+        const uint64_t t0_c = tx.arm(0, 1, 5);
+        CHECK(tx.bind_ubatch(true, true, seq0, 1, 5, true, 10, 50, 128, pend, rej) == 1);
+        CHECK(pend.active && pend.token == t0_c && rej == LLAMA_MOE_VR_NONE);
         tx.mark_submitted(pend);
-        // Checkpoint restore cancels gen=2 with commit(seq=0) -> cleared before replay pass!
-        CHECK(tx.take_commit_for_seq(0, sub) && sub.gen == 2);
+        CHECK(tx.take_commit(0, t0_c, sub, was_detached) && sub.active && sub.token == t0_c);
         CHECK(!tx.submitted.active);
 
-        CHECK(!tx.arm(0, 1, 7));
-        CHECK(tx.bind_ubatch(true, seq0, 1, 7, true, 10, 64, 128, pend, rej) == 0);
+        CHECK(tx.arm(0, 1, 7) > 0);
+        CHECK(tx.bind_ubatch(true, true, seq0, 1, 7, true, 10, 64, 128, pend, rej) == 0);
         CHECK(!pend.active && rej == LLAMA_MOE_VR_WIDTH);
 
-        printf("ok 9: Blocker #6 verify transaction owner, generation, unrelated commit rejection & preflight verified\n");
+        // 9e. Blocker #5: Multi-ubatch decode rejection (Slot A single-seq ubatch inside a multi-ubatch decode!)
+        const uint64_t t_multi = tx.arm(0, 1, 4);
+        CHECK(t_multi > 0);
+        CHECK(tx.bind_ubatch(/*single_ubatch_decode=*/false, true, seq0, 1, 4, true, 10, 30, 128, pend, rej) == 0);
+        CHECK(!pend.active && rej == LLAMA_MOE_VR_OTHER && tx.armed_by_seq.count(0) == 0);
+
+        // 9f & 9g. Blocker #5: Intervening graph B runs after Slot A submits verify -> ZERO inferred acceptance!
+        //   Verify BOTH subsequent A cancel commit(0) (0 anchor credit, bit-identical to B-only demand)
+        //   AND subsequent A accept commit(3) (preserves all 3 accepted rows in exact order: B then A_0..2)!
+        auto test_intervening_graph = [&](int32_t a_accept_rows) -> bool {
+            constexpr int32_t N_EXP = 32, N_SLOTS = 6, N_USED = 2, N_VSTAGE = 4;
+            moe_cache_lru lru_live, lru_ref;
+            lru_live.init(1, N_EXP, N_SLOTS);
+            lru_ref.init(1, N_EXP, N_SLOTS);
+            std::vector<int32_t> sm_live(N_EXP, lru_live.empty), sm_ref(N_EXP, lru_ref.empty);
+            lru_live.slot_map[0] = sm_live.data();
+            lru_ref.slot_map[0]  = sm_ref.data();
+            std::vector<int32_t> phys_bank(N_SLOTS, -1);
+
+            std::vector<moe_cache_lru::fill> fills, cpu;
+            size_t n_hit = 0;
+            auto no_cpu = [](size_t) { return (size_t) 0; };
+            const int32_t seed_rows[3][2] = { { 0, 1 }, { 2, 3 }, { 4, 5 } };
+            for (int r = 0; r < 3; ++r) {
+                if (!lru_live.plan(0, seed_rows[r], 2, 1, 2, 0, no_cpu, fills, cpu, n_hit, true)) { return false; }
+                for (const auto & f : fills) { phys_bank[f.slot] = lru_live.make_key(0, f.expert); }
+                if (!lru_ref.plan(0, seed_rows[r], 2, 1, 2, 0, no_cpu, fills, cpu, n_hit, true)) { return false; }
+            }
+
+            // Slot A submits a 3-row verify with 6 cold misses > vstage=4 (forces 2 borrowed permanent slots!)
+            llama_moe_verify_tx_tracker ltx;
+            const uint64_t tokA = ltx.arm(0, 1, 3);
+            llama_moe_verify_submitted lp, ld, lc;
+            bool ldet = false;
+            int32_t lrej = LLAMA_MOE_VR_NONE;
+            const int32_t s0[1] = { 0 };
+            if (ltx.bind_ubatch(true, true, s0, 1, 3, true, N_USED, N_VSTAGE, N_SLOTS, lp, lrej) != 1) { return false; }
+            ltx.mark_submitted(lp);
+
+            moe_cache_lru::policy_snapshot snapA;
+            lru_live.save_policy_snapshot(snapA);
+            const int32_t a_ids[6] = { 10, 11,  12, 13,  14, 15 };
+            int32_t a_out[6] = {};
+            if (!lru_live.plan_verify(0, a_ids, 6, N_USED, 1, N_VSTAGE, fills, a_out, n_hit, nullptr, nullptr)) { return false; }
+            for (const auto & f : fills) {
+                if (f.slot < N_SLOTS) { phys_bank[f.slot] = lru_live.make_key(0, f.expert); }
+            }
+
+            // Intervening Graph B starts -> detach A (rolls back borrowed slots to snapA with ZERO inferred credit!)
+            if (!ltx.detach_submitted_for_intervening_graph(ld) || ld.token != tokA) { return false; }
+            std::vector<moe_cache_lru::bank_reconcile_op> rb_ops;
+            bool rb_changed = false;
+            lru_live.rollback_verify_to_snapshot(snapA, rb_ops, rb_changed);
+            for (const auto & op : rb_ops) { phys_bank[op.slot] = lru_live.make_key(op.il, op.expert); }
+            // Verify zero inferred acceptance: live cache equals pre-A reference bit-for-bit!
+            if (lru_live.key_of != lru_ref.key_of || lru_live.clock != lru_ref.clock || sm_live != sm_ref) { return false; }
+
+            // Graph B runs ordinary single-row demand { 20, 21 }
+            const int32_t b_ids[2] = { 20, 21 };
+            if (!lru_live.plan(0, b_ids, 2, 1, 2, 0, no_cpu, fills, cpu, n_hit, true)) { return false; }
+            for (const auto & f : fills) { phys_bank[f.slot] = lru_live.make_key(0, f.expert); }
+            if (!lru_ref.plan(0, b_ids, 2, 1, 2, 0, no_cpu, fills, cpu, n_hit, true)) { return false; }
+
+            // Now Slot A's explicit commit arrives with its token tokA!
+            if (!ltx.take_commit(0, tokA, lc, ldet) || !lc.active || !ldet || lc.token != tokA) { return false; }
+            const moe_cache_lru::verify_replay_step stepA = { 0, true, 3, 1, N_USED, a_ids };
+            std::vector<moe_cache_lru::bank_reconcile_op> c_ops;
+            bool c_changed = false;
+            if (a_accept_rows > 0) {
+                lru_live.reconcile_verify_commit_detached(&stepA, 1, a_accept_rows, c_ops, c_changed);
+                for (const auto & op : c_ops) { phys_bank[op.slot] = lru_live.make_key(op.il, op.expert); }
+                for (int32_t r = 0; r < a_accept_rows; ++r) {
+                    if (!lru_ref.plan(0, a_ids + (size_t) r * N_USED, N_USED, 1, N_USED, 0, no_cpu, fills, cpu, n_hit, true)) {
+                        return false;
+                    }
+                }
+            }
+            // Bit-exact policy + bank parity with independent sequential order (B, then A[0..a_accept_rows))!
+            if (!lru_live.verify_invariants() || lru_live.key_of != lru_ref.key_of ||
+                    lru_live.clock != lru_ref.clock || lru_live.last_use != lru_ref.last_use ||
+                    lru_live.list_of != lru_ref.list_of || sm_live != sm_ref) {
+                return false;
+            }
+            for (size_t i = 0; i < lru_ref.crf.size(); ++i) {
+                if (std::fabs(lru_live.crf[i] - lru_ref.crf[i]) >= 1e-6f) { return false; }
+            }
+            for (int32_t s = 0; s < N_SLOTS; ++s) {
+                if (lru_ref.key_of[s] >= 0 && phys_bank[s] != lru_ref.key_of[s]) { return false; }
+            }
+            return true;
+        };
+        CHECK(test_intervening_graph(/*a_accept_rows=*/0)); // Cancel after intervening graph B -> 0 anchor credit!
+        CHECK(test_intervening_graph(/*a_accept_rows=*/3)); // Accept all 3 rows after intervening graph B!
+
+        // 9h. Blocker #5: Stale generation token for reused seq_id MUST NOT touch newer arm OR submitted owner!
+        const uint64_t tok_old = tx.arm(0, 1, 3);
+        CHECK(tx.bind_ubatch(true, true, seq0, 1, 3, true, 10, 30, 128, pend, rej) == 1);
+        tx.mark_submitted(pend);
+        CHECK(tx.take_commit(0, tok_old, sub, was_detached) && sub.token == tok_old);
+        // Reuse seq_id=0 for Round 2 (armed): stale tok_old rejected, Round 2 arm stays alive!
+        const uint64_t tok_new = tx.arm(0, 1, 4);
+        CHECK(tok_new > tok_old);
+        CHECK(!tx.take_commit(0, tok_old, sub, was_detached));
+        CHECK(tx.armed_by_seq.count(0) == 1 && tx.armed_by_seq[0].token == tok_new);
+        // Submit Round 2: stale tok_old still rejected, Round 2 submitted owner stays alive!
+        CHECK(tx.bind_ubatch(true, true, seq0, 1, 4, true, 10, 30, 128, pend, rej) == 1);
+        tx.mark_submitted(pend);
+        CHECK(!tx.take_commit(0, tok_old, sub, was_detached));
+        CHECK(tx.submitted.active && tx.submitted.seq_id == 0 && tx.submitted.token == tok_new);
+        CHECK(tx.take_commit(0, tok_new, sub, was_detached) && sub.active && sub.token == tok_new);
+
+        // 9i. Re-arming same seq_id with a leaked uncommitted tx surfaces it for explicit cancel(0) (never -1)
+        const uint64_t tok_leak = tx.arm(0, 1, 3);
+        CHECK(tx.bind_ubatch(true, true, seq0, 1, 3, true, 10, 30, 128, pend, rej) == 1);
+        tx.mark_submitted(pend);
+        CHECK(tx.detach_submitted_for_intervening_graph(det) && det.token == tok_leak);
+        std::vector<llama_moe_verify_submitted> leaked;
+        const uint64_t tok_fresh = tx.arm(0, 1, 3, &leaked);
+        CHECK(tok_fresh > tok_leak && leaked.size() == 1 && leaked[0].token == tok_leak);
+        CHECK(tx.detached_by_token.empty());
+        CHECK(tx.take_commit(0, tok_fresh, sub, was_detached) && !sub.active);
+
+        printf("ok 9: Blocker #5/#6 verify token ownership, multi-ubatch rejection, zero-credit detach & stale-token rejection verified\n");
     }
 
     // 10. Blocker #7: rejected rows must have ZERO influence on permanent replacement (A-vs-B victim, commit(0), full acceptance, multi-layer stress)

@@ -296,7 +296,8 @@ struct llama_context {
                 const llama_ubatch & ubatch,
                     llm_graph_type   gtype,
             llama_memory_context_i * mctx,
-                       ggml_status & ret);
+                       ggml_status & ret,
+                              bool   allow_moe_verify = false);
 
     int encode(const llama_batch_ext & batch_inp);
     int decode(const llama_batch_ext & batch_inp);
@@ -656,11 +657,11 @@ public:
     llama_pos spec_leaf_pos  = -1;
     int32_t   spec_leaf_hits = 0;
 
-    // fork (NANO-EXACT-PF B5/S2/Blocker #6): per-sequence armed verify metadata and submitted round owner/generation
+    // fork (NANO-EXACT-PF B5/S2/Blocker #5/#6): per-sequence armed verify metadata and submitted/detached owners
     llama_moe_verify_tx_tracker moe_verify_tx;
     llama_moe_verify_submitted  moe_verify_pending_submit;
-    void moe_verify_begin(llama_seq_id seq_id, int32_t n_guaranteed, int32_t n_total);
-    void moe_verify_commit(llama_seq_id seq_id, int32_t n_accepted_rows);
+    uint64_t moe_verify_begin(llama_seq_id seq_id, int32_t n_guaranteed, int32_t n_total);
+    bool     moe_verify_commit(llama_seq_id seq_id, uint64_t token, int32_t n_accepted_rows);
 
 private:
     bool inkkv_dual_reserve_busy = false; // graph_reserve: INKKV v2 one- + several-sequence reserve in progress
