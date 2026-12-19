@@ -56,11 +56,18 @@ int main() {
     CHECK(buf_w);
     ggml_backend_buffer_clear(buf_w, 0);
 
-    auto build = [&](ggml_context ** pctx, int row, int timeout_ms) {
+    auto build = [&](ggml_context ** pctx, int row, int timeout_ms, bool early = false) {
         ggml_init_params gp = { 16*ggml_tensor_overhead() + ggml_graph_overhead(), nullptr, true };
         *pctx = ggml_init(gp);
         ggml_tensor * out = ggml_moe_og_slots(*pctx, ids, map, ctrl, ring, row, 100 + row, N_SLOTS, N_USED, timeout_ms);
         ggml_cgraph * gf = ggml_new_graph(*pctx);
+        if (early) {
+            out->op_params[5] = GGML_MOE_OG_EARLY;
+            ggml_build_forward_expand(gf, out);
+            ggml_build_forward_expand(gf, ggml_dup(*pctx, ids));
+            out = ggml_reshape_2d(*pctx, out, N_USED, N_TOK);
+            out->src[1] = ids;
+        }
         ggml_build_forward_expand(gf, out);
         return std::make_pair(gf, out);
     };
@@ -105,8 +112,8 @@ int main() {
     }
 
     // 2. misses with a worker thread: the worker answers with copies and map changes, the GPU carries them out
-    {
-        const int ROUNDS = 400;
+    for (bool early : { false, true }) {
+        const int ROUNDS = 200;
         const size_t EB = 64*1024; // bytes per expert
         ggml_backend_buffer_t buf_host = ggml_backend_buft_alloc_buffer(host_buft, EB*N_EXPERT);
         CHECK(buf_host);
@@ -152,7 +159,7 @@ int main() {
             }
         });
         printf("2: start\n");
-        ggml_context * gctx; auto [gf, out] = build(&gctx, 2, 2000);
+        ggml_context * gctx; auto [gf, out] = build(&gctx, 2, 2000, early);
         ggml_gallocr_t ga = ggml_gallocr_new(buft);
         CHECK(ggml_gallocr_alloc_graph(ga, gf));
         uint64_t n_need = 0;

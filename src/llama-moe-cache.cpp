@@ -967,6 +967,7 @@ struct llama_moe_cache::impl {
     }
 
     int32_t og_n_expert = 0;
+    bool    og_early = false;
     int32_t og_pf_k = 0;
     int32_t og_pf_budget = 0;
     int32_t n_pf = 0; // ping-pong async prefetch slots appended to each bank when ONEGRAPH prefetch is active
@@ -1215,7 +1216,11 @@ struct llama_moe_cache::impl {
         }
         const char * trace_env = getenv("LLAMA_MOE_CACHE_TRACE");
         const bool trace_requested = trace_env != nullptr && trace_env[0] != '\0';
-        if (moe_prefetch != 0 && !no_alloc && !tsplit && devices.size() == 1 && !kvtail_ok &&
+        // fork: exact Nano lookups use the demand bank itself, with capacity checked for the entire ubatch.
+        const char * early = getenv("LLAMA_NANO_EARLY_DEMAND");
+        og_early = moe_prefetch != 0 && model.arch == LLM_ARCH_NEMOCHONK && early && strcmp(early, "1") == 0 &&
+                devices.size() == 1 && ram_tier == nullptr;
+        if (!og_early && moe_prefetch != 0 && !no_alloc && !tsplit && devices.size() == 1 && !kvtail_ok &&
                 n_zero == 0 && !round_on && !stage_on && fewrow_r == 0 && !trace_requested &&
                 ram_tier == nullptr &&
                 layers.size() <= GGML_MOE_OG_PF_MAX_LAYERS &&
@@ -1800,6 +1805,9 @@ struct llama_moe_cache::impl {
                            std::vector<std::pair<int32_t, int32_t>> & upd) { return og_serve(id, rec, copies, upd); },
                 [this, id](int32_t * table) { og_snapshot(id, table); },
                 want_og, og_pf_k, og_pf_budget, /*pre_pinned=*/false));
+            if (og_early && og_devs[id] && want_og == 1) {
+                LLAMA_LOG_INFO("%s: [ONEGRAPH] exact early demand enabled (up to %d routes per bank)\n", __func__, GGML_MOE_OG_MAX_IDS);
+            }
             if (og_devs[id] && og_devs[id]->prefetch_active()) {
                 og_pf_refresh(true);
                 LLAMA_LOG_WARN("%s: [ONEGRAPH-PF] async layer-ahead expert prefetch on: k=%d budget=%d sets=%d (%d bank tail slots/group)\n",
@@ -5071,6 +5079,10 @@ ggml_tensor * llama_moe_cache::og_slots(ggml_context * ctx, ggml_tensor * ids, i
 
 ggml_tensor * llama_moe_cache::og_prefetch(ggml_context * ctx, ggml_tensor * pred_ids, int32_t tgt_il) const {
     return pimpl->og_prefetch(ctx, pred_ids, tgt_il);
+}
+
+bool llama_moe_cache::og_early_demand() const {
+    return pimpl->og_early && og_enabled();
 }
 
 bool llama_moe_cache::og_prefetch_active() const {

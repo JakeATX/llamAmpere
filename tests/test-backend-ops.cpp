@@ -31,6 +31,7 @@
 #include "../ggml/src/ggml-ai4.h"
 #include "../ggml/src/ggml-ait.h"
 #include "../src/llama-lsa-gather.h"
+#include "../src/llama-moe-bucket.h"
 #if defined(__linux__)
 #include <dlfcn.h>
 #endif
@@ -16153,6 +16154,52 @@ struct test_m5_moe_act : public test_case {
     void initialize_tensors(ggml_context * ctx) override {
         for (ggml_tensor * t = ggml_get_first_tensor(ctx); t != nullptr; t = ggml_get_next_tensor(ctx, t)) {
             init_tensor_uniform(t, -(float) amp, (float) amp);
+        }
+    }
+};
+
+// fork: exact ONEGRAPH inputs for both banks, including a repeated row and a global router wider than either bank.
+struct test_moe_og_routes : public test_case {
+    int rows;
+    bool on_logits;
+    test_moe_og_routes(int rows, bool on_logits) : rows(rows), on_logits(on_logits) {}
+    std::string op_desc(ggml_tensor *) override { return "MOE_OG_ROUTES"; }
+    std::string vars() override { return VARS_TO_STR2(rows, on_logits); }
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        auto * logits = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 512, rows);
+        auto * bias = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, 512);
+        auto * scores = ggml_add(ctx, on_logits ? logits : ggml_sigmoid(ctx, logits), bias);
+        auto * ids = ggml_argsort_top_k(ctx, scores, 10);
+        auto * hot = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, 513);
+        auto * cold = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, 513);
+        ggml_set_name(logits, "logits");
+        ggml_set_name(bias, "bias");
+        ggml_set_name(hot, "hot");
+        ggml_set_name(cold, "cold");
+        return ggml_concat(ctx, llama_moe_bucket_remap_ids(ctx, hot, ids, 512),
+                llama_moe_bucket_remap_ids(ctx, cold, ids, 512), 0);
+    }
+
+    void initialize_tensors(ggml_context * ctx) override {
+        for (auto * t = ggml_get_first_tensor(ctx); t; t = ggml_get_next_tensor(ctx, t)) {
+            if (t->op != GGML_OP_NONE || t->type != GGML_TYPE_F32) {
+                continue;
+            }
+            std::vector<float> data(ggml_nelements(t), -1.0f);
+            for (int i = 0; i < (int) data.size(); ++i) {
+                const int e = i % 512;
+                if (strcmp(t->name, "logits") == 0) {
+                    data[i] = ((e + (i / 512) / 2 * 17) % 512) / 256.0f;
+                } else if (strcmp(t->name, "bias") == 0) {
+                    data[i] = e == 7 ? 3.0f : 0.0f;
+                } else if (i < 512 && strcmp(t->name, "hot") == 0 && e % 4 == 0) {
+                    data[i] = e / 4;
+                } else if (i < 512 && strcmp(t->name, "cold") == 0 && e % 4 != 0) {
+                    data[i] = e - e / 4 - 1;
+                }
+            }
+            ggml_backend_tensor_set(t, data.data(), 0, ggml_nbytes(t));
         }
     }
 };
@@ -42747,6 +42794,11 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
                 test_cases.emplace_back(new test_mul_mat_id_onerow_bcast(type, GGML_TYPE_F32, 17, n_used, true, 1, n, 512));
             }
         }
+    }
+
+    for (int rows : { 2, 3, 4, 6 }) {
+        test_cases.emplace_back(new test_moe_og_routes(rows, false));
+        test_cases.emplace_back(new test_moe_og_routes(rows, true));
     }
 
     // GGML_OP_M5_MOE (Mistral 5 Nano): 768 -> 4096 -> 768 experts, 10 routes. One group (hot only / cold only), two groups, repeated

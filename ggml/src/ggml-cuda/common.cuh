@@ -2208,6 +2208,7 @@ struct ggml_backend_cuda_context {
     }
 
     ggml_cuda_stream_context concurrent_stream_context;
+    std::unique_ptr<ggml_cuda_concurrent_event> moe_demand_events;
 
     ~ggml_backend_cuda_context();
 

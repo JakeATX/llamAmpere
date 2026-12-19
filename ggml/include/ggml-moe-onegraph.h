@@ -28,6 +28,7 @@
 extern "C" {
 #endif
 
+#define GGML_MOE_OG_EARLY   2    // slots mode with a delayed reshape that also keeps the route IDs live
 #define GGML_MOE_OG_RING    64   // records in the ring
 #define GGML_MOE_OG_MAX_IDS 64   // ids per record: 8 rows x 8 experts (decode and verify widths)
 #define GGML_MOE_OG_MAX_COPY 192 // copies per record: 64 experts x 3 expert tensors

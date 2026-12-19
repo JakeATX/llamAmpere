@@ -4273,6 +4273,37 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
     if (pass_scale_gate_up && !gate_up_exps) {
         GGML_ABORT("%s: a gate_up pass scale needs merged gate_up experts (layer %d)", __func__, il);
     }
+    // fork: use the actual top-k and the same bank-specific capacity and backend checks as a late lookup.
+    ggml_tensor * early_ids[2] = {};
+    ggml_tensor * early_slots[2] = {};
+    if (moe_overlap) {
+        if (moe_bucket.on()) {
+            for (int s = 0; s < 2; ++s) {
+                early_ids[s] = llama_moe_bucket_remap_ids(ctx0, moe_bucket.map[s], selected_experts, n_expert);
+                // Identical layouts can share one physical bank. A second plan could evict the first before use.
+                if (s == 1 && early_slots[0]) {
+                    const auto * hot  = moe_cache->get_experts(moe_bucket.down[0]);
+                    const auto * cold = moe_cache->get_experts(moe_bucket.down[1]);
+                    if (hot && cold && hot->view_src == cold->view_src) {
+                        continue;
+                    }
+                }
+                early_slots[s] = build_moe_cache_slots(early_ids[s], moe_bucket.up[s], moe_bucket.gate[s],
+                        moe_bucket.down[s], moe_bucket.gate_up[s], false, il, nullptr, false, true).slots;
+            }
+        } else {
+            early_slots[0] = build_moe_cache_slots(selected_experts, up_exps, gate_exps, down_exps, gate_up_exps,
+                    false, il, nullptr, false, true).slots;
+        }
+        moe_overlap();
+        moe_overlap = {};
+        for (auto * slots : early_slots) {
+            if (slots) {
+                ggml_build_forward_expand(gf, slots);
+            }
+        }
+    }
+
     // [B2] Static 2-bucket fixed-stride hot/cold expert split (llama-moe-bucket.h):
     // Remap selected_experts -> hot_ids / cold_ids (other bucket or masked -1 gets -1, skipped with exact 0 output),
     // run one fixed-stride MUL_MAT_ID chain per bucket, merge via ggml_add, then apply router weights + reduce.
@@ -4285,7 +4316,8 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
         ggml_tensor * bucket_out[2] = {};
         bool          bucket_ep2[2] = { false, false };
         for (int s = 0; s < 2; ++s) {
-            ggml_tensor * b_ids = llama_moe_bucket_remap_ids(ctx0, bucket.map[s], selected_experts, n_expert);
+            ggml_tensor * b_ids = early_ids[s] ? early_ids[s] : llama_moe_bucket_remap_ids(ctx0, bucket.map[s], selected_experts, n_expert);
+            moe_bucket_slots = early_slots[s];
             cb(b_ids, s == 0 ? "ffn_moe_bucket_hot_ids" : "ffn_moe_bucket_cold_ids", il);
             const int64_t n_bucket = bucket.down[s]->ne[2];
             moe_defer_reduce = true;
@@ -4595,7 +4627,9 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
     const bool allow_ssd_skip = moe_cache != nullptr && moe_cache->ssd_skip_enabled() &&
         !cparams.embeddings && !weight_before_ffn &&
         n_tokens >= 1 && n_tokens <= 8 && n_outputs == n_tokens && weights != nullptr;
-    const llm_graph_moe_cache_slots cache = stream_slots ? llm_graph_moe_cache_slots{ stream_slots, nullptr } :
+    ggml_tensor * ready = moe_bucket_slots ? moe_bucket_slots : early_slots[0];
+    moe_bucket_slots = nullptr;
+    const llm_graph_moe_cache_slots cache = ready ? llm_graph_moe_cache_slots{ ready, nullptr } : stream_slots ? llm_graph_moe_cache_slots{ stream_slots, nullptr } :
         build_moe_cache_slots(selected_experts, up_exps, gate_exps, down_exps, gate_up_exps, can_cpu_share, il,
                 weights, allow_ssd_skip);
 
@@ -5110,7 +5144,8 @@ llm_graph_moe_cache_slots llm_graph_context::build_moe_cache_slots(
                 bool   cpu_part,
                  int   il,
          ggml_tensor * weights,
-                bool   allow_ssd_skip) const {
+                bool   allow_ssd_skip,
+                bool   early_only) const {
     if (moe_cache == nullptr) {
         return { nullptr, nullptr };
     }
@@ -5158,8 +5193,18 @@ llm_graph_moe_cache_slots llm_graph_context::build_moe_cache_slots(
             ggml_backend_sched_set_tensor_backend(sched, og, moe_cache->backend(cache_il));
             cb(og, "ffn_moe_og_slots", il);
             ggml_build_forward_expand(gf, og);
-            return { ggml_reshape_2d(ctx0, og, selected_experts->ne[0], selected_experts->ne[1]), nullptr };
+            auto * slots = ggml_reshape_2d(ctx0, og, selected_experts->ne[0], selected_experts->ne[1]);
+            if (early_only) {
+                // Keep the copy stream's input alive through the join, including when the IDs were made contiguous.
+                og->op_params[5] = GGML_MOE_OG_EARLY;
+                slots->src[1] = og_ids;
+            }
+            return { slots, nullptr };
         }
+    }
+
+    if (early_only) {
+        return { nullptr, nullptr };
     }
 
     // [B2] When slot_map carries an extra sentinel row at index n_exp (value -1) for static 2-bucket
