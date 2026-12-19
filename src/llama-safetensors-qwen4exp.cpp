@@ -1493,7 +1493,28 @@ void llama_safetensors_qwen4exp_importer::stream(
             llama_safetensors_stream_raw(registry_, require_tensor(registry_, name), write);
         }
     } else if (!spec.stack_exl3.empty()) {
-        for (const auto & binding : spec.stack_exl3) quant_->stream(binding, write);
+        const auto & stack = spec.stack_exl3;
+        const bool mixed = std::any_of(stack.begin(), stack.end(),
+            [&](const auto & item) { return item.target_type != stack.front().target_type; });
+        if (mixed) {
+            // EXL3_MIX: the header and per-expert (offset << 8 | half_bits) table precede the
+            // payloads, exactly as materialize() lays them out
+            const size_t hdr_bytes = ggml_exl3_mix_header_bytes(static_cast<uint32_t>(stack.size()));
+            std::vector<uint8_t> header(hdr_bytes, 0);
+            ggml_exl3_mix_header head{GGML_EXL3_MIX_MAGIC, static_cast<uint32_t>(stack.size()),
+                static_cast<uint32_t>(stack.front().target_shape[0]), static_cast<uint32_t>(stack.front().target_shape[1])};
+            std::memcpy(header.data(), &head, sizeof(head));
+            const uint64_t n_tiles = uint64_t(stack.front().target_shape[0] / 16) * uint64_t(stack.front().target_shape[1] / 16);
+            uint64_t offset = hdr_bytes;
+            for (size_t i = 0; i < stack.size(); ++i) {
+                const uint64_t hb = static_cast<uint64_t>(ggml_exl3_nt_half_bits(stack[i].target_type));
+                const uint64_t entry = (offset << 8) | hb;
+                std::memcpy(header.data() + sizeof(head) + i * sizeof(entry), &entry, sizeof(entry));
+                offset += n_tiles * 16u * hb;
+            }
+            write(header.data(), header.size());
+        }
+        for (const auto & binding : stack) quant_->stream(binding, write);
     } else {
         quant_->stream(*spec.quant, write);
     }
