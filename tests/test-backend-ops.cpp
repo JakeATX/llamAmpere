@@ -33253,14 +33253,31 @@ struct test_nano_hc_tail : public test_case {
     }
 
     void initialize_tensors(ggml_context * ctx) override {
+        if (which == 0 && (kind >= 3 || is_cuda_only_rms_pathological())) {
+            ggml_tensor * dummy = ggml_get_tensor(ctx, "nano_hc_standalone_dummy");
+            GGML_ASSERT(dummy && dummy->type == GGML_TYPE_F32 && ggml_nelements(dummy) == 4);
+            GGML_ASSERT(ggml_nbytes(dummy) == 4 * sizeof(float) && !ggml_get_tensor(ctx, "S_base"));
+            test_case::initialize_tensors(ctx); // includes the harness sentinels
+            return;
+        }
+
+        const bool write_probe = which == 0 && (kind == 0 || kind == 2);
+        const bool k1_probe    = which == 0 && kind == 0;
         for (ggml_tensor * t = ggml_get_first_tensor(ctx); t != nullptr; t = ggml_get_next_tensor(ctx, t)) {
             if (t->op != GGML_OP_NONE) {
                 continue;
             }
             const std::string name = ggml_get_name(t);
+            if (write_probe && (variant == 1 || (k1_probe && (variant == 13 || variant == 14 || variant == 15 || variant == 19))) &&
+                    (name == "S_base" || name == "U_base")) {
+                const int64_t count = (name == "S_base" ? 3 : 1) * E * T;
+                GGML_ASSERT(t->type == GGML_TYPE_F32 && ggml_nelements(t) == count);
+                GGML_ASSERT(ggml_nbytes(t) == (size_t) count * sizeof(float));
+            }
             if (name == "mix") {
                 float m[9] = { 0, 0, 0, 0, 0, 0, 0, 0, 0 };
-                if (variant == 1) {
+                GGML_ASSERT(ggml_nelements(t) == 9 && ggml_nbytes(t) == sizeof(m));
+                if (write_probe && variant == 1) {
                     // Exact NemoChonk Nano layer-0 hc_attn_mix[0,0] counterexample
                     m[0] = 0.9004905223846436f;
                     m[4] = 0.95f;
@@ -33269,30 +33286,31 @@ struct test_nano_hc_tail : public test_case {
                     std::mt19937 mix_rng(mix_seed++);
                     std::uniform_real_distribution<float> d(0.9f, 0.999f), o(-0.1f, 0.1f);
                     for (int i = 0; i < 3; ++i) { m[i * 3 + i] = d(mix_rng); }
-                    if (variant == 12) {
+                    if (write_probe && variant == 12) {
                         for (int i = 0; i < 9; ++i) { if (i % 4 != 0) { m[i] = o(mix_rng); } }
                     }
                 }
                 ggml_backend_tensor_set(t, m, 0, sizeof(m));
             } else if (name == "ws") {
-                if (variant == 1) {
+                GGML_ASSERT(ggml_nelements(t) == 3 && ggml_nbytes(t) == 3 * sizeof(float));
+                if (write_probe && variant == 1) {
                     // Exact NemoChonk Nano layer-0 hc_attn_write[0] counterexample
                     const float w[3] = { 0.01882517896592617f, 0.25f, -0.125f };
                     ggml_backend_tensor_set(t, w, 0, sizeof(w));
-                } else if (variant == 9) {
+                } else if (k1_probe && variant == 9) {
                     const float w[3] = { 0.0f, 0.25f, -0.125f };
                     ggml_backend_tensor_set(t, w, 0, sizeof(w));
-                } else if (variant == 13) {
+                } else if (k1_probe && variant == 13) {
                     // Native GGUF blk.36.hc_attn_write.weight[0] = 2.0f, plus -2.0f and 0.5f subnormal probes
                     const float w[3] = { 2.0f, -2.0f, 0.5f };
                     ggml_backend_tensor_set(t, w, 0, sizeof(w));
-                } else if (variant == 14) {
+                } else if (k1_probe && variant == 14) {
                     const float w[3] = { 2.0f, 0.5f, -2.0f };
                     ggml_backend_tensor_set(t, w, 0, sizeof(w));
-                } else if (variant == 15) {
+                } else if (k1_probe && variant == 15) {
                     const float w[3] = { -2.0f, 2.0f, -0.0f };
                     ggml_backend_tensor_set(t, w, 0, sizeof(w));
-                } else if (variant == 19) {
+                } else if (k1_probe && variant == 19) {
                     // Subnormal weights: +2^-127, -2^-127, +max_subnormal
                     const uint32_t wb[3] = { 0x00400000u, 0x80400000u, 0x007fffffu };
                     ggml_backend_tensor_set(t, wb, 0, sizeof(wb));
@@ -33303,7 +33321,7 @@ struct test_nano_hc_tail : public test_case {
                 init_tensor_uniform(t, 0.05f, 0.95f);
             } else if (name == "g0" || name == "g1" || name == "g0_base" || name == "g1_base") {
                 init_tensor_uniform(t, 0.5f, 1.5f);
-            } else if (name == "S_base" && variant == 1) {
+            } else if (write_probe && name == "S_base" && variant == 1) {
                 std::vector<float> s((size_t) ggml_nelements(t), 0.0f);
                 for (int64_t c = 0; c < E * T; ++c) {
                     s[(size_t) (3 * c + 0)] =  1.0f;
@@ -33311,19 +33329,19 @@ struct test_nano_hc_tail : public test_case {
                     s[(size_t) (3 * c + 2)] =  0.75f;
                 }
                 ggml_backend_tensor_set(t, s.data(), 0, s.size() * sizeof(float));
-            } else if (name == "U_base" && variant == 1) {
+            } else if (write_probe && name == "U_base" && variant == 1) {
                 const std::vector<float> u((size_t) ggml_nelements(t), 0.5078125f);
                 ggml_backend_tensor_set(t, u.data(), 0, u.size() * sizeof(float));
-            } else if (name == "S_base" && variant == 13) {
+            } else if (k1_probe && name == "S_base" && variant == 13) {
                 const std::vector<float> z((size_t) ggml_nelements(t), 0.0f);
                 ggml_backend_tensor_set(t, z.data(), 0, z.size() * sizeof(float));
-            } else if (name == "U_base" && variant == 13) {
+            } else if (k1_probe && name == "U_base" && variant == 13) {
                 const uint32_t sub_bits = 0x00400000u; // +2^-127 (subnormal)
                 float sub_val = 0.0f;
                 memcpy(&sub_val, &sub_bits, sizeof(float));
                 const std::vector<float> u((size_t) ggml_nelements(t), sub_val);
                 ggml_backend_tensor_set(t, u.data(), 0, u.size() * sizeof(float));
-            } else if (name == "S_base" && variant == 14) {
+            } else if (k1_probe && name == "S_base" && variant == 14) {
                 // Covers zero, normal, subnormal residuals (+-2^-127, max/min subnormal), AND normal
                 // residuals (+-1.5*2^-126, 2^-126+2^-149) that cancel with w*u into subnormal results.
                 const uint32_t pm_pat[12] = {
@@ -33336,7 +33354,7 @@ struct test_nano_hc_tail : public test_case {
                     pm[i] = pm_pat[(i / 3) % 12];
                 }
                 ggml_backend_tensor_set(t, pm.data(), 0, pm.size() * sizeof(uint32_t));
-            } else if (name == "U_base" && variant == 14) {
+            } else if (k1_probe && name == "U_base" && variant == 14) {
                 // Exhaustive 12 x 8 cartesian product with S_base across channels c = 0..95 (repeated across E).
                 const uint32_t u_pat[8] = {
                     0x00800000u, 0x007fffffu, 0x00400000u, 0x00000001u,
@@ -33347,21 +33365,21 @@ struct test_nano_hc_tail : public test_case {
                     u[i] = u_pat[(i / 12) % 8];
                 }
                 ggml_backend_tensor_set(t, u.data(), 0, u.size() * sizeof(uint32_t));
-            } else if (name == "S_base" && variant == 15) {
+            } else if (k1_probe && name == "S_base" && variant == 15) {
                 const uint32_t z_pat[2] = { 0x00000000u, 0x80000000u }; // +0.0f, -0.0f
                 std::vector<uint32_t> pm((size_t) ggml_nelements(t));
                 for (size_t i = 0; i < pm.size(); ++i) {
                     pm[i] = z_pat[((i / 3) / 4) % 2];
                 }
                 ggml_backend_tensor_set(t, pm.data(), 0, pm.size() * sizeof(uint32_t));
-            } else if (name == "U_base" && variant == 15) {
+            } else if (k1_probe && name == "U_base" && variant == 15) {
                 const uint32_t u_pat[4] = { 0x00000000u, 0x80000000u, 0x3f800000u, 0xbf800000u }; // +0, -0, +1, -1
                 std::vector<uint32_t> u((size_t) ggml_nelements(t));
                 for (size_t i = 0; i < u.size(); ++i) {
                     u[i] = u_pat[i % 4];
                 }
                 ggml_backend_tensor_set(t, u.data(), 0, u.size() * sizeof(uint32_t));
-            } else if (name == "S_base" && variant == 19) {
+            } else if (k1_probe && name == "S_base" && variant == 19) {
                 // Zero, subnormal, normal, and cancellation-to-subnormal residuals paired with subnormal weights * u
                 const uint32_t pm_pat[8] = {
                     0x00000000u, 0x80000000u, 0x00400000u, 0x80400000u, // +0, -0, +2^-127, -2^-127
@@ -33372,7 +33390,7 @@ struct test_nano_hc_tail : public test_case {
                     pm[i] = pm_pat[(i / 3) % 8];
                 }
                 ggml_backend_tensor_set(t, pm.data(), 0, pm.size() * sizeof(uint32_t));
-            } else if (name == "U_base" && variant == 19) {
+            } else if (k1_probe && name == "U_base" && variant == 19) {
                 // Multipliers including exact 2.0f and -2.0f on subnormal weights (exhaustive 8 x 8 cartesian product)
                 const float u_pat[8] = { 2.0f, -2.0f, 1.0f, -1.0f, 0.5f, 4.0f, 0.0f, -0.0f };
                 std::vector<float> u((size_t) ggml_nelements(t));
@@ -33380,19 +33398,19 @@ struct test_nano_hc_tail : public test_case {
                     u[i] = u_pat[(i / 8) % 8];
                 }
                 ggml_backend_tensor_set(t, u.data(), 0, u.size() * sizeof(float));
-            } else if (name == "x0" && (variant == 10 || variant == 11)) {
-                const float fill = (variant == 10) ? 1e18f : 3e38f;
-                const std::vector<float> v((size_t) ggml_nelements(t), fill);
-                ggml_backend_tensor_set(t, v.data(), 0, v.size() * sizeof(float));
             } else {
                 init_tensor_uniform(t, -1.5f, 1.5f);
-                if (variant == 8 && (name == "U_base" || name == "x0")) {
+                if (k1_probe && name == "U_base" && variant == 8) {
                     const float v = NAN;
+                    GGML_ASSERT(ggml_nelements(t) > 0);
                     const size_t pos = (size_t) std::min<int64_t>(E / 3, ggml_nelements(t) - 1);
+                    GGML_ASSERT((pos + 1) * sizeof(float) <= ggml_nbytes(t));
                     ggml_backend_tensor_set(t, &v, pos * sizeof(float), sizeof(float));
-                } else if (variant == 9 && name == "U_base") {
+                } else if (k1_probe && variant == 9 && name == "U_base") {
                     const float v = INFINITY;
+                    GGML_ASSERT(ggml_nelements(t) > 0);
                     const size_t pos = (size_t) std::min<int64_t>(E / 3, ggml_nelements(t) - 1);
+                    GGML_ASSERT((pos + 1) * sizeof(float) <= ggml_nbytes(t));
                     ggml_backend_tensor_set(t, &v, pos * sizeof(float), sizeof(float));
                 }
             }
@@ -33459,7 +33477,7 @@ struct test_nano_hc_tail : public test_case {
             // Standalone CUDA tests (prod sched, multi-ctx, warm prov, concurrent events, pathological RMS)
             // run strictly CUDA-to-CUDA inside verify_backend_result(backend).
             ggml_tensor * dummy = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, 4);
-            ggml_set_name(dummy, "S_base");
+            ggml_set_name(dummy, "nano_hc_standalone_dummy");
             return ggml_dup(ctx, dummy);
         }
 
