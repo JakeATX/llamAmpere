@@ -17,15 +17,11 @@ static int64_t og_now_us() {
     return std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now().time_since_epoch()).count();
 }
 
-static std::atomic<bool> g_nano_auto_on{false};
-
 bool llama_moe_og_nano_auto_wanted() {
     const char * a = getenv("LLAMA_NANO_OG_AUTO");
     const char * e = getenv("LLAMA_MOE_ONEGRAPH");
     return a && atoi(a) == 1 && (!e || !e[0]);
 }
-void llama_moe_og_nano_auto_set(bool on) { g_nano_auto_on.store(on); }
-bool llama_moe_og_nano_auto_on() { return g_nano_auto_on.load(); }
 
 int llama_moe_og::mode(bool default_on) {
     const char * e = getenv("LLAMA_MOE_ONEGRAPH");
@@ -412,13 +408,11 @@ void llama_moe_og::pf_set_layers(const std::vector<ggml_moe_og_pf_layer> & layer
     }
 }
 
-void llama_moe_og::prepare() {
-    if (!ring) {
-        return;
-    }
-    const uint64_t err = ggml_moe_og_load_acq(&ring->error);
-    if (err != 0) {
+void llama_moe_og::report_error(uint64_t err) {
         ggml_backend_synchronize(main_backend);
+        if (exact_sync) {
+            exact_sync(main_backend);
+        }
         uint64_t ctrl_w[3] = {};
         if (ctrl) {
             ggml_backend_tensor_get(ctrl, ctrl_w, 0, sizeof(ctrl_w));
@@ -485,6 +479,44 @@ void llama_moe_og::prepare() {
                 id_str.c_str());
         GGML_ABORT("[ONEGRAPH] lookup %llu was not served in time (or broke the protocol): results of that step are invalid",
                 (unsigned long long) err);
+}
+
+// the result boundary of a submitted graph: a lookup that timed out let the GPU go on with slot 0 for an unresolved expert, so the
+// logits / tokens of that step are invalid; check the sticky error before they are exposed (one load, no per-layer sync)
+void llama_moe_og::check_result() {
+    if (!ring) {
+        return;
+    }
+    // S2: the GPU finishing does not mean the host worker has consumed every published record (all-hit records let the GPU go on):
+    // wait for the worker's watermark first, so a protocol error it detects is in ring->error before it is read (no backend sync here)
+    {
+        const int64_t t0 = og_now_us();
+        const uint64_t target = ggml_moe_og_load_acq(&ring->last); // R4: the records published up to now, not a moving target
+        while (processed.load(std::memory_order_acquire) < target) {
+            if (ggml_moe_og_load_acq(&ring->error) != 0) {
+                break; // an error is already published: report it now
+            }
+            active_until_us = og_now_us() + 20000;
+            cv.notify_one();
+            if (og_now_us() - t0 > (int64_t) timeout_ms*1000) {
+                GGML_ABORT("[ONEGRAPH] host worker stalled at a result boundary");
+            }
+            std::this_thread::yield();
+        }
+    }
+    const uint64_t err = ggml_moe_og_load_acq(&ring->error);
+    if (err != 0) {
+        report_error(err);
+    }
+}
+
+void llama_moe_og::prepare() {
+    if (!ring) {
+        return;
+    }
+    const uint64_t err = ggml_moe_og_load_acq(&ring->error);
+    if (err != 0) {
+        report_error(err);
     }
     if (dirty.exchange(false)) {
         // no lookup of this context runs now (the maps changed on the regular path or at a resize/resume, which
@@ -534,6 +566,13 @@ void llama_moe_og::run() {
     static const bool check_table_env = [] {
         const char * e = getenv("LLAMA_MOE_ONEGRAPH_CHECK");
         return e != nullptr && atoi(e) != 0;
+    }();
+    static const uint64_t fault_stall_seq = [] {
+        const char * e = getenv("LLAMA_MOE_ONEGRAPH_FAULT_STALL");
+        if (!e || !e[0]) { return 0ull; }
+        char * end = nullptr;
+        const unsigned long long v = strtoull(e, &end, 10);
+        return (end != e && *end == '\0' && e[0] != '-') ? (uint64_t) v : 0ull; // a complete positive decimal only
     }();
     uint64_t next = 1;
     uint32_t idle_spins = 0;
@@ -702,14 +741,19 @@ void llama_moe_og::run() {
                 }
                 out->n_copy = (int32_t) nc;
                 out->n_upd  = (int32_t) nu;
-                ggml_moe_og_answer(out, s);
+                // test only (LLAMA_MOE_ONEGRAPH_FAULT_STALL=<seq>): never answer the lookup with that sequence number, so the GPU times out
+                if (fault_stall_seq != 0 && s == fault_stall_seq) {
+                    LLAMA_LOG_WARN("%s: [ONEGRAPH] FAULT INJECTION: lookup %llu is not answered\n", __func__, (unsigned long long) s);
+                } else {
+                    ggml_moe_og_answer(out, s);
+                }
                 n_waits++;
             }
+            processed.store(s, std::memory_order_release); // before the periodic log: a blocked log callback must not hold a finished record
             if (++n_records % 65536 == 0) {
                 LLAMA_LOG_WARN("llama_moe_og: [ONEGRAPH] %llu lookups served, %llu waited for a miss, %llu reader lags\n",
                         (unsigned long long) n_records.load(), (unsigned long long) n_waits.load(), (unsigned long long) n_lag.load());
             }
-            processed.store(s, std::memory_order_release);
             next = s + 1;
             active_until_us = og_now_us() + 20000;
             continue;

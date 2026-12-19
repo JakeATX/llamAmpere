@@ -3,6 +3,7 @@
 #include "llama-memory-recurrent.h"
 #include "llama-moe-cache.h"
 #include "llama-moe-og-exact.h"
+#include "ggml-moe-onegraph.h"
 
 // Mistral 5 NemoChonk. Ported by hand from the upstream NemoChonk pull requests (MIT; Xuan Son Nguyen, Theophile Lafargue)
 // and adapted to this tree: the sparse attention path follows qwen4exp's store / SJ-KVaRN / attention sequence, the MoE
@@ -710,7 +711,7 @@ llama_model_nemochonk::graph::graph(const llm_graph_params & params) :
         ggml_build_forward_expand(gf, cur);
         // fork (NANOPF): legacy router-first expert prefetch (only when LLAMA_NANO_EXACT_PF is off).
         if (exact_early.begin == nullptr && shortcut && l.ffn_gate_inp && moe_cache != nullptr && cparams.moe_prefetch != 0 && !cparams.cb_eval &&
-                n_tokens > 0 && n_tokens <= 8 && cparams.ctx_type == LLAMA_CONTEXT_TYPE_DEFAULT &&
+                n_tokens > 0 && n_tokens <= 8 && n_tokens*hparams.n_expert_used(il) <= GGML_MOE_OG_MAX_IDS && cparams.ctx_type == LLAMA_CONTEXT_TYPE_DEFAULT &&
                 moe_cache->og_prefetch_active()) {
             logits_early = build_lora_mm(l.ffn_gate_inp, shortcut);
             cb(logits_early, "ffn_moe_logits", il);

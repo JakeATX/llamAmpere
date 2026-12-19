@@ -3286,9 +3286,7 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
 
     // fork (NANOOG, LLAMA_NANO_OG_AUTO=1, off by default): Nano with host experts reads into anonymous memory when it fits the free
     // RAM so the experts can be page-locked for ONEGRAPH (a read-only file mapping cannot be). One log line either way.
-    if (arch == LLM_ARCH_NEMOCHONK) { // per model: a draft or other model loaded later never clears or sets the Nano state
-        llama_moe_og_nano_auto_set(false);
-    }
+    nano_og_auto = false; // per model: another model loaded later never changes this one
     if (arch == LLM_ARCH_NEMOCHONK && llama_moe_og_nano_auto_wanted()) {
         const bool has_ot = params.tensor_buft_overrides && params.tensor_buft_overrides[0].pattern;
         const char * skip = nullptr; // why the auto decision does not apply at all (one log line either way)
@@ -3298,6 +3296,7 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
         else if (llama_moe_ram_tier_explicit())   { skip = "the RAM tier is explicit"; }
         else if (llama_moe_nvme_enabled())        { skip = "the NVMe tier is on"; }
         else if (!has_ot || n_gpu_layers <= 0)    { skip = "no host experts (--cpu-moe / -ot) or no GPU layers"; }
+        else if ((uint32_t) n_gpu_layers < (uint32_t) n_layer_all + 1) { skip = "partial -ngl (layers left on the CPU)"; } // full offload = n_layer_all + 1
         else if (devices.size() != 1)             { skip = "more than one device (use one card or -sm none)"; }
         if (skip) {
             if (!ml.no_alloc) {
@@ -3308,29 +3307,42 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
             // matches them by name: experts placed on the GPU and the MTP layer's on the GPU are not counted) plus the token embedding
             std::vector<std::regex> host_re;
             for (const auto * o = params.tensor_buft_overrides; o->pattern != nullptr; ++o) {
-                if (o->buft && ggml_backend_buft_is_host(o->buft)) {
+                if (o->buft && (ggml_backend_buft_is_host(o->buft) || strncmp(ggml_backend_buft_name(o->buft), "CPU", 3) == 0)) { // N3: CPU_REPACK is host memory too
                     host_re.emplace_back(o->pattern);
                 }
             }
             size_t exp_bytes = 0, host_other = 0;
+            bool overflow = false;
             for (const auto & kv : ml.weights_map) {
                 if (!kv.second.tensor) { continue; }
-                if (kv.first.find("token_embd.weight") != std::string::npos) { host_other += ggml_nbytes(kv.second.tensor); continue; }
+                const size_t nb = ggml_nbytes(kv.second.tensor);
+                if (kv.first.find("token_embd.weight") != std::string::npos) {
+                    host_other = nb > SIZE_MAX - host_other ? (overflow = true, host_other) : host_other + nb;
+                    continue;
+                }
+                // the loader matches a Nano hot-bucket tensor (_exps_hot.) by its cold name (--cpu-moe skips _hot otherwise): same rule here
+                std::string match = kv.first;
+                if (const size_t pos = match.find("_exps_hot."); pos != std::string::npos) {
+                    match = match.substr(0, pos) + "_exps_cold." + match.substr(pos + 10);
+                }
                 for (const auto & re : host_re) {
-                    if (std::regex_search(kv.first, re)) { exp_bytes += ggml_nbytes(kv.second.tensor); break; }
+                    if (std::regex_search(match, re)) {
+                        exp_bytes = nb > SIZE_MAX - exp_bytes ? (overflow = true, exp_bytes) : exp_bytes + nb;
+                        break;
+                    }
                 }
             }
-            const size_t foot = exp_bytes + host_other;
+            const size_t foot = (overflow || host_other > SIZE_MAX - exp_bytes) ? SIZE_MAX : exp_bytes + host_other;
             // headroom (Jake 12-19: "We don't need that much safe floor for nano let it have actual space to run"): 3 GiB by default;
             // the RAMSAFE value applies only when the user set RAMSAFE (LLAMA_MOE_RAM_HEADROOM[_MIB]); LLAMA_NANO_OG_HEADROOM_GIB overrides
             size_t headroom = llama_moe_arena::ram_headroom_custom() ? llama_moe_arena::ram_headroom() : ((size_t) 3 << 30);
             if (const char * hv = getenv("LLAMA_NANO_OG_HEADROOM_GIB"); hv && hv[0]) {
                 char * end = nullptr;
                 const double g = strtod(hv, &end);
-                if (end != hv && *end == '\0' && g >= 0.0) {
+                if (end != hv && *end == '\0' && g >= 0.0 && g <= 1024.0) { // N5: no inf / overflow
                     headroom = (size_t) (g * 1073741824.0);
                 } else {
-                    LLAMA_LOG_WARN("%s: [NANOOG] LLAMA_NANO_OG_HEADROOM_GIB=%s is not a number >= 0: using the default %.1f GiB\n",
+                    LLAMA_LOG_WARN("%s: [NANOOG] LLAMA_NANO_OG_HEADROOM_GIB=%s is not a number in [0, 1024]: using the default %.1f GiB\n",
                             __func__, hv, headroom / 1073741824.0);
                 }
             }
@@ -3341,9 +3353,9 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
             const size_t  commit     = commit_mib < 0 ? 0 : (size_t) commit_mib << 20;
             avail = std::min(avail, commit);
 #endif
-            if (exp_bytes > 0 && avail > 1 && avail >= foot + headroom) {
+            if (exp_bytes > 0 && foot != SIZE_MAX && avail > 1 && headroom <= SIZE_MAX - foot && avail >= foot + headroom) {
                 ml.use_mmap = false;
-                llama_moe_og_nano_auto_set(true);
+                nano_og_auto = true;
                 LLAMA_LOG_INFO("%s: [NANOOG] pinned footprint %.1f GiB (experts %.1f + host %.1f) + %.1f GiB headroom fit the free RAM (%.1f GiB): anonymous load, ONEGRAPH on\n",
                         __func__, foot / 1073741824.0, exp_bytes / 1073741824.0, host_other / 1073741824.0, headroom / 1073741824.0, avail / 1073741824.0);
             } else {

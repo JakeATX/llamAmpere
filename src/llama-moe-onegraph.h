@@ -27,8 +27,6 @@
 // be page-locked, and ONEGRAPH then defaults on. Otherwise nothing changes (mmap, regular lookups). An explicit -lm or
 // LLAMA_MOE_ONEGRAPH always wins.
 bool llama_moe_og_nano_auto_wanted(); // LLAMA_NANO_OG_AUTO=1 and LLAMA_MOE_ONEGRAPH unset
-void llama_moe_og_nano_auto_set(bool on); // the loader chose the anonymous load
-bool llama_moe_og_nano_auto_on();
 
 struct llama_moe_og {
     // serve(rec, copies, upd): runs on the worker under mu. It plans the lookup and appends the copies of the missing
@@ -87,6 +85,8 @@ struct llama_moe_og {
 
     // before every graph of the context: abort on a protocol error, upload the table if the maps changed, wake the worker
     void prepare();
+    // after a graph's results are synchronized, before they are read: abort if a lookup of it timed out (see report_error)
+    void check_result();
     // the compute stream is idle: wait until the worker served every published lookup and its uploads finished
     void quiesce();
     // the maps were changed outside the worker (the regular lookup path, resize, resume)
@@ -100,6 +100,7 @@ struct llama_moe_og {
 private:
     llama_moe_og() = default;
     void run();
+    [[noreturn]] void report_error(uint64_t err);
     void * map_alias(uint64_t src, uint64_t bytes) const;
 
     struct og_alias {
