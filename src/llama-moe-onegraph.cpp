@@ -310,6 +310,8 @@ bool llama_moe_og::set_pf_remap(ggml_backend_buffer_type_t buft, int32_t n_route
             (int32_t) needs_remap.size() != n_rows) {
         return false;
     }
+    // A mixed model can have a full-width map even on a split row. Never fall back to router ids if upload fails.
+    pf_needs_remap = needs_remap;
     for (int32_t v : table) {
         if (v < -1 || v >= n_expert) {
             LLAMA_LOG_WARN("llama_moe_og: [PFPRIOR] remap table has an id out of range (%d, bank map %d wide): prefetch stays off on split banks\n",
@@ -332,7 +334,6 @@ bool llama_moe_og::set_pf_remap(ggml_backend_buffer_type_t buft, int32_t n_route
     }
     ggml_backend_buffer_set_usage(buf_remap, GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
     ggml_backend_tensor_set(t, table.data(), 0, ggml_nbytes(t));
-    pf_needs_remap = needs_remap;
     pf_remap = t;
     return true;
 }

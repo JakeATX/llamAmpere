@@ -1880,6 +1880,29 @@ struct llama_moe_cache::impl {
                 __func__, active_ids.size());
     }
 
+    // fork (PFPRIOR): read just the router entries, excluding the optional sentinel.
+    static std::vector<int32_t> bucket_ids(const llama_layer & ml, bool cold, int32_t n_route) {
+        const ggml_tensor * map = cold ? ml.ffn_exps_bucket_cold_map : ml.ffn_exps_bucket_hot_map;
+        const ggml_tensor * bank = cold ? ml.ffn_down_exps_cold : ml.ffn_down_exps_hot;
+        if (!bank || !map || !map->buffer || !map->data || map->type != GGML_TYPE_F32 || !ggml_is_contiguous(map) ||
+                map->ne[0] < n_route || n_route <= 0 || bank->ne[2] <= 0 || bank->ne[2] > n_route) {
+            return {};
+        }
+        std::vector<float> raw(n_route);
+        ggml_backend_tensor_get(map, raw.data(), 0, raw.size() * sizeof(float));
+        std::vector<int32_t> ids(n_route, -1);
+        for (int32_t e = 0; e < n_route; ++e) {
+            const float v = raw[e];
+            if (v != -1.0f) {
+                if (!(v >= 0 && v < (float) bank->ne[2]) || v != std::floor(v)) {
+                    return {};
+                }
+                ids[e] = (int32_t) v;
+            }
+        }
+        return ids;
+    }
+
     // PFPRIOR: split hot/cold banks. The router scores all n_expert experts, the cache rows hold one bank each in local ids,
     // so the prefetch node maps router ids through the layer's bucket map (the same F32 [n_expert + 1] map the lookups use).
     void og_pf_build_remap(const llama_model & model, llama_moe_og * og, ggml_backend_buffer_type_t buft) {
@@ -1894,7 +1917,6 @@ struct llama_moe_cache::impl {
         }
         std::vector<int32_t> table((size_t) n_route * n_rows, -1);
         std::vector<uint8_t> needs((size_t) n_rows, 0);
-        std::vector<float> m;
         int32_t n_split_rows = 0;
         for (int32_t r = 0; r < n_rows; ++r) {
             const size_t model_il = (size_t) r % n_model_layers;
@@ -1903,21 +1925,16 @@ struct llama_moe_cache::impl {
             if (!ml.has_moe_bucket_split()) {
                 continue; // old rule: the scores must be exactly as wide as the map
             }
-            needs[r] = 1; // never prefetch a split row without the table
-            const ggml_tensor * bm = cold ? ml.ffn_exps_bucket_cold_map : ml.ffn_exps_bucket_hot_map;
-            if (bm == nullptr || bm->type != GGML_TYPE_F32 || bm->buffer == nullptr || ggml_nelements(bm) < n_route) {
-                continue; // the row stays all -1: nothing of it is ever prefetched
+            if (canon[r] != r || layers[r].ig < 0) {
+                continue;
             }
-            m.resize((size_t) ggml_nelements(bm));
-            ggml_backend_tensor_get(bm, m.data(), 0, ggml_nbytes(bm));
-            for (int32_t e = 0; e < n_route; ++e) {
-                const float v = m[(size_t) e];
-                table[(size_t) r * n_route + e] = (std::isfinite(v) && v >= 0.0f && v < (float) og_n_expert) ? (int32_t) v : -1;
+            needs[r] = 1;
+            const auto ids = bucket_ids(ml, cold, n_route);
+            if (ids.empty()) {
+                continue;
             }
+            std::copy(ids.begin(), ids.end(), table.begin() + (size_t) r * n_route);
             n_split_rows++;
-        }
-        if (n_split_rows == 0) {
-            return;
         }
         if (og->set_pf_remap(buft, n_route, table, needs)) {
             LLAMA_LOG_WARN("%s: [PFPRIOR] prefetch remap table on: %d split hot/cold cache rows, router %d -> bank map %d experts\n",
@@ -2450,7 +2467,7 @@ struct llama_moe_cache::impl {
         }
         const int32_t n_route = (int32_t) model.hparams.n_expert;
         // bucket maps of split layers, read once: router id -> local id (or -1) for the hot and the cold bank
-        std::vector<std::vector<float>> bmap[2];
+        std::vector<std::vector<int32_t>> bmap[2];
         bmap[0].resize(n_model_layers);
         bmap[1].resize(n_model_layers);
         for (size_t il = 0; il < n_model_layers; ++il) {
@@ -2459,11 +2476,7 @@ struct llama_moe_cache::impl {
                 continue;
             }
             for (int b = 0; b < 2; ++b) {
-                const ggml_tensor * t = b ? ml.ffn_exps_bucket_cold_map : ml.ffn_exps_bucket_hot_map;
-                if (t && t->type == GGML_TYPE_F32 && t->buffer && ggml_nelements(t) >= n_route) {
-                    bmap[b][il].resize((size_t) ggml_nelements(t));
-                    ggml_backend_tensor_get(t, bmap[b][il].data(), 0, ggml_nbytes(t));
-                }
+                bmap[b][il] = bucket_ids(ml, b != 0, n_route);
             }
         }
         std::vector<std::unordered_map<int32_t, double>> cand(groups.size());
@@ -2483,13 +2496,13 @@ struct llama_moe_cache::impl {
             int32_t cil = il;
             int32_t loc = e;
             if (model.layers[il].has_moe_bucket_split()) {
-                const bool cold_ok = !bmap[1][il].empty() && bmap[1][il][e] >= 0.0f;
-                const bool hot_ok  = !bmap[0][il].empty() && bmap[0][il][e] >= 0.0f;
+                const bool cold_ok = !bmap[1][il].empty() && bmap[1][il][e] >= 0;
+                const bool hot_ok  = !bmap[0][il].empty() && bmap[0][il][e] >= 0;
                 if (cold_ok) {
                     cil += (int32_t) n_model_layers;
-                    loc = (int32_t) bmap[1][il][e];
+                    loc = bmap[1][il][e];
                 } else if (hot_ok) {
-                    loc = (int32_t) bmap[0][il][e];
+                    loc = bmap[0][il][e];
                 } else {
                     n_skip++;
                     continue;
