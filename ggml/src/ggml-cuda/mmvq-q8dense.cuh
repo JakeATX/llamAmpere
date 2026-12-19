@@ -74,9 +74,11 @@ bool ggml_cuda_q8dense_launch_group_raw(
     cudaStream_t         stream);
 
 // Test-only qualification helper: verifies raw unaligned rejection (without launching when run_launches==false)
-// and, when run_launches==true, verifies odd-row (+4 B) aligned raw launch, cold CUDA-graph capture persistent
+// and, when run_launches==true, verifies odd-row (+4 B) aligned raw launch (boundary sentinels + byte identity
+// vs aligned M=17 launch, copying the 17 results into out_odd_17 if non-null), cold CUDA-graph capture persistent
 // launch (cache cleared -> 8 CTA/SM fallback, cache remains 0 during capture) into dst_cold, and eager warmed
-// occupancy persistent launch into dst_warm (returning cached blocks/SM in *out_warm_blks).
+// occupancy persistent launch into dst_warm (requiring a genuine cudaOccupancyMaxActiveBlocksPerMultiprocessor
+// measurement rather than a cached fallback; reports blocks/SM in *out_warm_blks and *out_occ_measured).
 bool ggml_cuda_q8dense_test_cold_vs_warm_and_align(
     ggml_backend_cuda_context & ctx,
     const ggml_tensor         * w,
@@ -84,4 +86,6 @@ bool ggml_cuda_q8dense_test_cold_vs_warm_and_align(
     ggml_tensor               * dst_cold,
     ggml_tensor               * dst_warm,
     bool                        run_launches,
-    int                       * out_warm_blks);
+    int                       * out_warm_blks,
+    bool                      * out_occ_measured,
+    float                     * out_odd_17);

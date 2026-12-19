@@ -17998,7 +17998,7 @@ struct test_nano_q8mv_persistent_occ_align : public test_case {
         ggml_backend_dev_t dev = ggml_backend_get_device(backend);
         ggml_backend_reg_t reg = ggml_backend_dev_backend_reg(dev);
         using pers_test_fn = bool (*)(ggml_backend_t, const ggml_tensor *, const ggml_tensor *,
-                                      ggml_tensor *, ggml_tensor *, bool, int *);
+                                      ggml_tensor *, ggml_tensor *, bool, int *, bool *, float *);
         auto pers_test = reg ? (pers_test_fn) ggml_backend_reg_get_proc_address(
             reg, "ggml_backend_cuda_q8dense_test_cold_vs_warm_and_align") : nullptr;
         if (!pers_test) {
@@ -18058,8 +18058,11 @@ struct test_nano_q8mv_persistent_occ_align : public test_case {
         const bool run_launches = nano_q8mv_env_on();
         const int64_t p0   = fc(be.get(), "nano_q8mv_persistent");
         const int64_t any0 = fc(be.get(), "nano_q8mv_any");
-        int warm_blks = 0;
-        const bool ok = pers_test(be.get(), w, x, dst_cold, dst_warm, run_launches, &warm_blks);
+        int   warm_blks    = 0;
+        bool  occ_measured = false;
+        float odd_17[17]   = {};
+        const bool ok = pers_test(be.get(), w, x, dst_cold, dst_warm, run_launches,
+                                  &warm_blks, &occ_measured, odd_17);
         if (!dev_ok) {
             if (ok || fc(be.get(), "nano_q8mv_any") != any0) {
                 printf("[NANO_Q8MV:pers_occ] ineligible arch unexpectedly succeeded (ok=%d any %lld->%lld) ",
@@ -18069,7 +18072,8 @@ struct test_nano_q8mv_persistent_occ_align : public test_case {
             return true;
         }
         if (!ok) {
-            printf("[NANO_Q8MV:pers_occ] cold-vs-warm / raw-alignment qualification failed ");
+            printf("[NANO_Q8MV:pers_occ] cold-vs-warm / raw-alignment qualification failed (warm_blks=%d occ_measured=%d) ",
+                   warm_blks, (int) occ_measured);
             return false;
         }
         if (!run_launches) {
@@ -18079,9 +18083,9 @@ struct test_nano_q8mv_persistent_occ_align : public test_case {
             }
             return true;
         }
-        if (warm_blks <= 0 || fc(be.get(), "nano_q8mv_persistent") - p0 != 2) {
-            printf("[NANO_Q8MV:pers_occ] expected warm_blks>0 and 2 persistent launches, got warm_blks=%d delta=%lld ",
-                   warm_blks, (long long) (fc(be.get(), "nano_q8mv_persistent") - p0));
+        if (!occ_measured || warm_blks <= 0 || fc(be.get(), "nano_q8mv_persistent") - p0 != 2) {
+            printf("[NANO_Q8MV:pers_occ] expected occ_measured=1, warm_blks>0, and 2 persistent launches, got occ_measured=%d warm_blks=%d delta=%lld ",
+                   (int) occ_measured, warm_blks, (long long) (fc(be.get(), "nano_q8mv_persistent") - p0));
             return false;
         }
 
@@ -18092,15 +18096,14 @@ struct test_nano_q8mv_persistent_occ_align : public test_case {
             printf("[NANO_Q8MV:pers_occ] byte mismatch between cold-capture and warmed-occupancy persistent launches ");
             return false;
         }
-        // Verify all outputs are finite and spot-check first 128 + last 128 rows against CPU FP32 reference.
+        // Verify all outputs are finite and spot-check first 128 + last 128 rows plus the odd-offset M=17 launch against CPU FP32 reference.
         for (int64_t r = 0; r < m_pers; ++r) {
             if (!std::isfinite(got_warm[(size_t) r])) {
                 printf("[NANO_Q8MV:pers_occ] non-finite output at row %lld ", (long long) r);
                 return false;
             }
         }
-        double sse = 0.0, sref = 0.0;
-        auto check_row = [&](int64_t r) {
+        auto ref_row = [&](int64_t r) -> double {
             const uint8_t * row = h_w.data() + (size_t) r * row_bytes;
             double acc = 0.0;
             for (int64_t b = 0; b < nb; ++b) {
@@ -18115,6 +18118,27 @@ struct test_nano_q8mv_persistent_occ_align : public test_case {
                 }
                 acc += (double) d * bsum;
             }
+            return acc;
+        };
+        double odd_sse = 0.0, odd_sref = 0.0;
+        for (int r = 0; r < 17; ++r) {
+            if (!std::isfinite(odd_17[r])) {
+                printf("[NANO_Q8MV:pers_occ] odd-offset M=17 non-finite at row %d ", r);
+                return false;
+            }
+            const double acc  = ref_row(r);
+            const double diff = (double) odd_17[r] - acc;
+            odd_sse  += diff * diff;
+            odd_sref += acc * acc;
+        }
+        const double odd_nmse = odd_sref > 0.0 ? odd_sse / odd_sref : odd_sse;
+        if (odd_nmse > 5e-4) {
+            printf("[NANO_Q8MV:pers_occ] odd-offset M=17 CPU reference NMSE %.6g > 5e-4 ", odd_nmse);
+            return false;
+        }
+        double sse = 0.0, sref = 0.0;
+        auto check_row = [&](int64_t r) {
+            const double acc  = ref_row(r);
             const double diff = (double) got_warm[(size_t) r] - acc;
             sse  += diff * diff;
             sref += acc * acc;
@@ -18128,7 +18152,7 @@ struct test_nano_q8mv_persistent_occ_align : public test_case {
             printf("[NANO_Q8MV:pers_occ] CPU reference NMSE %.6g > 5e-4 ", nmse);
             return false;
         }
-        printf("[pers_occ warm_blks=%d raw_align=ok] ", warm_blks);
+        printf("[pers_occ warm_blks=%d occ_measured=%d odd_align=ok] ", warm_blks, (int) occ_measured);
         return true;
     }
 };

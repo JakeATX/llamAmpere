@@ -95,6 +95,7 @@
 #include <cmath>
 #include <cstdlib>
 #include <cstring>
+#include <limits>
 
 static_assert(sizeof(block_q8_0) == 34, "mmvq-q8dense: unexpected block_q8_0 size");
 static_assert(QK8_0 == 32 && QK8_1 == 32, "mmvq-q8dense: unexpected QK8 size");
@@ -877,6 +878,8 @@ static std::atomic<int> g_q8d_pers_blks[GGML_CUDA_MAX_DEVICES][Q8DENSE_TILE_NB /
 
 // Query and cache resident persistent-head CTAs/SM with the real dynamic SMEM requirement.
 // Never queries CUDA occupancy while the stream is capturing a CUDA graph.
+// Encodes cache entries via ggml_nano_q8mv_occ_encode: >0 = genuine occupancy measurement,
+// <0 = cached fallback after query failure (decoded to abs() at runtime, rejected by qualification).
 static int q8d_persistent_blocks_per_sm(
         const int device, const int nb, const size_t smem, cudaStream_t stream) {
     const int slot = nb >> 3;
@@ -884,8 +887,8 @@ static int q8d_persistent_blocks_per_sm(
                            slot >= 1 && slot <= (Q8DENSE_TILE_NB >> 3);
     if (cacheable) {
         const int cached = g_q8d_pers_blks[device][slot].load(std::memory_order_acquire);
-        if (cached > 0) {
-            return cached;
+        if (cached != 0) {
+            return ggml_nano_q8mv_occ_decode(cached);
         }
     }
 
@@ -902,14 +905,16 @@ static int q8d_persistent_blocks_per_sm(
     }
 
     int active_blks = 0;
-    if (cudaOccupancyMaxActiveBlocksPerMultiprocessor(
-            &active_blks, k_q8dense_single<4, 2, true>, 128, smem) != cudaSuccess || active_blks <= 0) {
+    const bool measured = (cudaOccupancyMaxActiveBlocksPerMultiprocessor(
+        &active_blks, k_q8dense_single<4, 2, true>, 128, smem) == cudaSuccess && active_blks > 0);
+    if (!measured) {
         (void) cudaGetLastError();
         active_blks = 8;
     }
 
     if (cacheable) {
-        g_q8d_pers_blks[device][slot].store(active_blks, std::memory_order_release);
+        g_q8d_pers_blks[device][slot].store(
+            ggml_nano_q8mv_occ_encode(active_blks, measured), std::memory_order_release);
     }
     return active_blks;
 }
@@ -1273,9 +1278,14 @@ bool ggml_cuda_q8dense_test_cold_vs_warm_and_align(
         ggml_tensor               * dst_cold,
         ggml_tensor               * dst_warm,
         bool                        run_launches,
-        int                       * out_warm_blks) {
+        int                       * out_warm_blks,
+        bool                      * out_occ_measured,
+        float                     * out_odd_17) {
     if (out_warm_blks) {
         *out_warm_blks = 0;
+    }
+    if (out_occ_measured) {
+        *out_occ_measured = false;
     }
     if (!ggml_cuda_q8dense_device_ok_id(ctx.device) || !w || !x || !dst_cold || !dst_warm ||
             !w->data || !x->data || !dst_cold->data || !dst_warm->data) {
@@ -1310,10 +1320,49 @@ bool ggml_cuda_q8dense_test_cold_vs_warm_and_align(
         return true;
     }
 
-    // 2) Odd-row (+4 B = alignof(float)) offset remains legal for scalar FP32 stores.
+    // 2) Odd-row (+4 B = alignof(float)) offset remains legal for scalar FP32 stores:
+    //    verify boundary sentinels, finiteness, and byte-exact parity vs an aligned M=17 launch BEFORE erasing.
+    const float guard_lo = -12345.25f;
+    const float guard_hi =  54321.75f;
+    float h_guard[19];
+    h_guard[0]  = guard_lo;
+    h_guard[18] = guard_hi;
+    for (int r = 1; r <= 17; ++r) {
+        h_guard[r] = std::numeric_limits<float>::quiet_NaN();
+    }
+    if (cudaMemcpyAsync(dst_cold->data, h_guard, sizeof(h_guard), cudaMemcpyHostToDevice, stream) != cudaSuccess ||
+            cudaMemsetAsync(dst_warm->data, 0xFF, 17u * sizeof(float), stream) != cudaSuccess) {
+        (void) cudaGetLastError();
+        return false;
+    }
     if (!ggml_cuda_q8dense_launch_raw(w->data, (const float *) x->data, (float *) dst_cold->data + 1, nullptr, 0, K, 17, ctx.device, false, stream)) {
         return false;
     }
+    if (!ggml_cuda_q8dense_launch_raw(w->data, (const float *) x->data, (float *) dst_warm->data, nullptr, 0, K, 17, ctx.device, false, stream)) {
+        return false;
+    }
+    float h_odd[19] = {};
+    float h_aln[17] = {};
+    if (cudaStreamSynchronize(stream) != cudaSuccess ||
+            cudaMemcpy(h_odd, dst_cold->data, sizeof(h_odd), cudaMemcpyDeviceToHost) != cudaSuccess ||
+            cudaMemcpy(h_aln, dst_warm->data, sizeof(h_aln), cudaMemcpyDeviceToHost) != cudaSuccess) {
+        (void) cudaGetLastError();
+        return false;
+    }
+    if (memcmp(&h_odd[0], &guard_lo, sizeof(float)) != 0 ||
+            memcmp(&h_odd[18], &guard_hi, sizeof(float)) != 0 ||
+            memcmp(h_odd + 1, h_aln, 17u * sizeof(float)) != 0) {
+        return false;
+    }
+    for (int r = 0; r < 17; ++r) {
+        if (!std::isfinite(h_odd[1 + r])) {
+            return false;
+        }
+    }
+    if (out_odd_17 != nullptr) {
+        memcpy(out_odd_17, h_odd + 1, 17u * sizeof(float));
+    }
+
     if (cudaMemsetAsync(dst_cold->data, 0xFF, ggml_nbytes(dst_cold), stream) != cudaSuccess ||
             cudaMemsetAsync(dst_warm->data, 0xFF, ggml_nbytes(dst_warm), stream) != cudaSuccess ||
             cudaStreamSynchronize(stream) != cudaSuccess) {
@@ -1361,15 +1410,20 @@ bool ggml_cuda_q8dense_test_cold_vs_warm_and_align(
     }
 
     // 4) Eager launch outside graph capture warms cudaOccupancyMaxActiveBlocksPerMultiprocessor into dst_warm.
-    const bool        warm_ok   = ggml_cuda_q8dense_mul_mat(ctx, w, x, dst_warm, /*force_enable=*/true);
-    const cudaError_t sync_warm = cudaStreamSynchronize(stream);
-    const int         warm_blks = g_q8d_pers_blks[ctx.device][slot].load(std::memory_order_acquire);
-    if (!warm_ok || sync_warm != cudaSuccess || warm_blks <= 0) {
+    //    Require a genuinely measured occupancy result (warm_raw > 0); cached fallback (< 0) fails qualification.
+    const bool        warm_ok      = ggml_cuda_q8dense_mul_mat(ctx, w, x, dst_warm, /*force_enable=*/true);
+    const cudaError_t sync_warm    = cudaStreamSynchronize(stream);
+    const int         warm_raw     = g_q8d_pers_blks[ctx.device][slot].load(std::memory_order_acquire);
+    const bool        occ_measured = ggml_nano_q8mv_occ_is_measured(warm_raw);
+    if (out_warm_blks) {
+        *out_warm_blks = ggml_nano_q8mv_occ_decode(warm_raw);
+    }
+    if (out_occ_measured) {
+        *out_occ_measured = occ_measured;
+    }
+    if (!warm_ok || sync_warm != cudaSuccess || !occ_measured) {
         (void) cudaGetLastError();
         return false;
-    }
-    if (out_warm_blks) {
-        *out_warm_blks = warm_blks;
     }
     return true;
 }
@@ -1397,7 +1451,7 @@ bool ggml_cuda_q8dense_launch_group_raw(const void * const *, const float *, flo
 }
 
 bool ggml_cuda_q8dense_test_cold_vs_warm_and_align(
-        ggml_backend_cuda_context &, const ggml_tensor *, const ggml_tensor *, ggml_tensor *, ggml_tensor *, bool, int *) {
+        ggml_backend_cuda_context &, const ggml_tensor *, const ggml_tensor *, ggml_tensor *, ggml_tensor *, bool, int *, bool *, float *) {
     return false;
 }
 

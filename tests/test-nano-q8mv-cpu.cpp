@@ -1330,6 +1330,13 @@ static void test_shouldfix5_alignment_and_compiled_arch_contract() {
     NANO_CHECK(!ggml_nano_q8mv_arch_ok(860, 750, 32));
     NANO_CHECK( ggml_nano_q8mv_arch_ok(860, 800, 32));
     NANO_CHECK( ggml_nano_q8mv_arch_ok(860, 860, 32));
+    // Occupancy cache state encoding distinguishes genuine measurement (>0) from cached fallback (<0) and uncached (0).
+    const int enc_meas = ggml_nano_q8mv_occ_encode(10, true);
+    const int enc_fb   = ggml_nano_q8mv_occ_encode(8,  false);
+    const int enc_zero = ggml_nano_q8mv_occ_encode(0,  true);
+    NANO_CHECK(enc_meas == 10 && ggml_nano_q8mv_occ_decode(enc_meas) == 10 &&  ggml_nano_q8mv_occ_is_measured(enc_meas));
+    NANO_CHECK(enc_fb   == -8 && ggml_nano_q8mv_occ_decode(enc_fb)   == 8  && !ggml_nano_q8mv_occ_is_measured(enc_fb));
+    NANO_CHECK(enc_zero == 0  && ggml_nano_q8mv_occ_decode(enc_zero) == 0  && !ggml_nano_q8mv_occ_is_measured(enc_zero));
 }
 
 // Pure-CPU topology verification for the GRAPH_OPT 3-branch regression:

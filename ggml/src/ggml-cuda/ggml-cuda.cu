@@ -28939,13 +28939,15 @@ static void * ggml_backend_cuda_reg_get_proc_address(ggml_backend_reg_t reg, con
     if (strcmp(name, "ggml_backend_cuda_q8dense_test_cold_vs_warm_and_align") == 0) {
         return (void *) +[](ggml_backend_t backend, const ggml_tensor * w, const ggml_tensor * x,
                             ggml_tensor * dst_cold, ggml_tensor * dst_warm,
-                            bool run_launches, int * out_warm_blks) -> bool {
+                            bool run_launches, int * out_warm_blks,
+                            bool * out_occ_measured, float * out_odd_17) -> bool {
             if (!backend || !ggml_backend_is_cuda(backend)) {
                 return false;
             }
             auto * cuda_ctx = static_cast<ggml_backend_cuda_context *>(backend->context);
             return ggml_cuda_q8dense_test_cold_vs_warm_and_align(
-                *cuda_ctx, w, x, dst_cold, dst_warm, run_launches, out_warm_blks);
+                *cuda_ctx, w, x, dst_cold, dst_warm, run_launches,
+                out_warm_blks, out_occ_measured, out_odd_17);
         };
     }
     if (strcmp(name, "ggml_backend_cuda_q8p_try_fuse_test") == 0) {

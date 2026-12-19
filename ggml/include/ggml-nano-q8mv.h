@@ -680,6 +680,25 @@ static inline bool ggml_nano_q8mv_borrowed_scratch_arch_ok(
     return cc >= 800 && cc < 890;
 }
 
+// Persistent-head occupancy cache encoding:
+//   0   = uncached
+//   > 0 = genuinely measured by cudaOccupancyMaxActiveBlocksPerMultiprocessor
+//   < 0 = fallback block count cached after an occupancy query failure (rejected by qualification)
+static inline int ggml_nano_q8mv_occ_encode(int blks, bool measured) {
+    if (blks <= 0) {
+        return 0;
+    }
+    return measured ? blks : -blks;
+}
+
+static inline int ggml_nano_q8mv_occ_decode(int raw) {
+    return raw > 0 ? raw : (raw < 0 ? -raw : 0);
+}
+
+static inline bool ggml_nano_q8mv_occ_is_measured(int raw) {
+    return raw > 0;
+}
+
 // Mirrors mmvq-q8dense.cu single-matrix route selection so tests derive small-M expectations
 // from the actual device SM count (e.g. M=1536 takes cta_sk only when 1536 < 24*nsm, i.e. nsm > 64).
 static inline const char * ggml_nano_q8mv_expected_single_route(
