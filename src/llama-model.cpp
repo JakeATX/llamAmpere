@@ -56,6 +56,8 @@
 #include <set>
 #include <string>
 #include <unordered_map>
+#include "llama-moe-arena.h"
+#include "llama-moe-onegraph.h"
 #include <vector>
 #include <mutex>
 #include <cerrno>
@@ -3279,6 +3281,31 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
                 ml.use_mmap = false;
                 break;
             }
+        }
+    }
+
+    // fork (NANOOG, LLAMA_NANO_OG_AUTO=1, off by default): Nano with host experts reads into anonymous memory when it fits the free
+    // RAM so the experts can be page-locked for ONEGRAPH (a read-only file mapping cannot be). One log line either way.
+    llama_moe_og_nano_auto_set(false);
+    if (arch == LLM_ARCH_NEMOCHONK && ml.use_mmap && params.load_mode == LLAMA_LOAD_MODE_AUTO &&
+            params.tensor_buft_overrides && params.tensor_buft_overrides[0].pattern &&
+            n_gpu_layers > 0 && devices.size() == 1 && llama_moe_og_nano_auto_wanted()) {
+        size_t exp_bytes = 0;
+        for (const auto & kv : ml.weights_map) {
+            if (kv.first.find("_exps") != std::string::npos && kv.second.tensor) {
+                exp_bytes += ggml_nbytes(kv.second.tensor);
+            }
+        }
+        const size_t headroom = (size_t) 6 << 30;
+        const size_t avail    = llama_moe_arena::available_memory();
+        if (exp_bytes > 0 && avail >= exp_bytes + headroom) {
+            ml.use_mmap = false;
+            llama_moe_og_nano_auto_set(true);
+            LLAMA_LOG_INFO("%s: [NANOOG] host experts %.1f GiB fit the free RAM (%.1f GiB, headroom 6 GiB): anonymous load, ONEGRAPH on\n",
+                    __func__, exp_bytes / 1073741824.0, avail / 1073741824.0);
+        } else {
+            LLAMA_LOG_INFO("%s: [NANOOG] off: host experts %.1f GiB + 6 GiB headroom do not fit the free RAM (%.1f GiB): mmap, regular lookups\n",
+                    __func__, exp_bytes / 1073741824.0, avail / 1073741824.0);
         }
     }
 

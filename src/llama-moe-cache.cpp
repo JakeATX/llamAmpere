@@ -1618,7 +1618,7 @@ struct llama_moe_cache::impl {
     // sharing one portable page-locked host expert registration table (kill switch: LLAMA_MOE_ONEGRAPH_MULTI=0).
     void og_init(const llama_model & model, bool no_alloc) {
         const bool explicit_og = llama_moe_og::is_explicit();
-        const int want_og = llama_moe_og::mode(model.arch == LLM_ARCH_QWEN4EXP && !kvtail_ok);
+        const int want_og = llama_moe_og::mode((model.arch == LLM_ARCH_QWEN4EXP && !kvtail_ok) || llama_moe_og_nano_auto_on());
         if (want_og == 0) {
             return;
         }

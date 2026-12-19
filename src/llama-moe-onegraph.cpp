@@ -8,12 +8,23 @@
 #include <chrono>
 #include <cstdlib>
 #include <algorithm>
+#include <atomic>
 #include <cstring>
 #include <iterator>
 
 static int64_t og_now_us() {
     return std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now().time_since_epoch()).count();
 }
+
+static std::atomic<bool> g_nano_auto_on{false};
+
+bool llama_moe_og_nano_auto_wanted() {
+    const char * a = getenv("LLAMA_NANO_OG_AUTO");
+    const char * e = getenv("LLAMA_MOE_ONEGRAPH");
+    return a && atoi(a) == 1 && (!e || !e[0]);
+}
+void llama_moe_og_nano_auto_set(bool on) { g_nano_auto_on.store(on); }
+bool llama_moe_og_nano_auto_on() { return g_nano_auto_on.load(); }
 
 int llama_moe_og::mode(bool default_on) {
     const char * e = getenv("LLAMA_MOE_ONEGRAPH");
