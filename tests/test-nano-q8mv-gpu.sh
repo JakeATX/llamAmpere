@@ -58,7 +58,7 @@ case "${1:-}" in
             export LLAMA_NANO_Q8MV=$a
             check_count 63 "${nano[@]}"
             check_count 63 env GGML_CUDA_DISABLE_GRAPHS=1 "${nano[@]}"
-            "${ops[@]}" -o Q8P_PLANAR
+            check_count 109 "${ops[@]}" -o Q8P_PLANAR
             "${ops[@]}" -o MUL_MAT -p 'type_a=q8_0'
         done
         for setting in LLAMA_NANO_Q8MV_SPLITK=1 GGML_CUDA_INKGLUE_NORMQ=0 GGML_CUDA_INKGLUE=0 \
@@ -66,7 +66,7 @@ case "${1:-}" in
             GGML_CUDA_GRAPH_OPT=1 GGML_CUDA_GRAPH_UID_FAST=0 GGML_CUDA_GRAPH_FAST_RECAPTURE=0 GGML_CUDA_Q8P=1; do
             check_count 63 env LLAMA_NANO_Q8MV=1 "$setting" "${nano[@]}"
         done
-        GGML_CUDA_Q8P=1 "${ops[@]}" -o Q8P_PLANAR
+        check_count 109 env GGML_CUDA_Q8P=1 "${ops[@]}" -o Q8P_PLANAR
         ;;
     sanitize)
         pattern='m=769,n=1,k=3328,|m=17,n=1,k=256,|kind=graph_replay_chained|kind=concurrent_two_ctx_alt_inputs|kind=normq_alias_gallocr|kind=borrowed_scratch|kind=graph_opt_concurrent_vs_linear|case=graph_replay_provenance|case=three_way_discriminator|case=persistent_cold_vs_warm_and_raw_align|m=66565,n=1,k=3072,|m=3072,n=1,k=12288,'
