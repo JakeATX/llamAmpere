@@ -32,6 +32,7 @@ static void print_usage(const char * prog) {
            "  --self-gen-tokens <N>      Number of on-policy tokens for --self-gen (default: 8192)\n"
            "  --self-gen-out <path>      Optional cache file for --self-gen text\n"
            "  -ngl, --gpu-layers <N>     GPU layers to offload (-1 = auto VRAM fit, default: -1)\n"
+           "  --cpu-moe                  Keep routed expert tensors in host memory, offload everything else (same layout as llama.cpp --cpu-moe; -ngl 99 unless -ngl is given)\n"
            "  --vram-budget <GiB>        Optional VRAM cap per GPU during auto-ngl\n"
            "  -t, --threads <N>          CPU threads (default: auto)\n"
            "  --probe / --no-probe       Run fast forward-only sensitivity probe (default: ON)\n"
@@ -143,6 +144,8 @@ int main(int argc, char ** argv) {
             opts.self_gen_out_path = argv[++i];
         } else if ((a == "-ngl" || a == "--gpu-layers") && i + 1 < argc) {
             opts.n_gpu_layers = std::atoi(argv[++i]);
+        } else if (a == "--cpu-moe") {
+            opts.cpu_moe = true;
         } else if (a == "--vram-budget" && i + 1 < argc) {
             opts.vram_budget_gib = std::atof(argv[++i]);
         } else if ((a == "-t" || a == "--threads") && i + 1 < argc) {

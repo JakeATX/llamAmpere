@@ -70,6 +70,7 @@ struct AmpCalOptions {
     int64_t     n_tokens        = 1048576; // Default 1M tokens (40/25/20/15 mix + 10% @ 100K depth)
     int32_t     chunk_size      = 4096;    // Dynamic ub ceiling (auto-steps 4096 -> 2048 -> 1024 -> 512)
     int32_t     n_gpu_layers    = -1;      // -1 = auto-fit leaving safe VRAM headroom
+    bool        cpu_moe         = false;   // --cpu-moe: routed expert tensors stay in host memory, everything else offloaded (-ngl 99 unless given)
     double      vram_budget_gib = 0.0;     // >0 = cap usable VRAM per GPU during auto-ngl
     int32_t     n_threads       = 0;       // 0 = auto CPU threads
     bool        cpu_only        = false;   // Force pure CPU (zero CUDA init)

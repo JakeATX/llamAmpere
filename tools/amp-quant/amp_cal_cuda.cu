@@ -6,7 +6,10 @@
 #include <cuda_runtime.h>
 
 #include <algorithm>
+#include <chrono>
 #include <cmath>
+#include <cstdio>
+#include <cstdlib>
 #include <cstdio>
 #include <cstring>
 #include <thread>
@@ -147,6 +150,34 @@ static void run_parallel_host(int n_threads, Fn && fn) {
     fn(0, n_threads);
 }
 
+
+// AMP_CAL_TIMERS=1: phase split of accumulate_syrk_upper (diagnostic only). Phases: 0 H2D of X, 1 cublas syrk/gemm (device sync'd), 2 D2H tile, 3 host fp64 add.
+struct SyrkPhaseTimers {
+    double sec[5] = {}; uint64_t calls = 0; double verr = 0.0; uint64_t nver = 0; double verr_k3 = 0.0; bool on = std::getenv("AMP_CAL_TIMERS") != nullptr;
+    ~SyrkPhaseTimers() {
+        if (nver) std::printf("[amp-cal-verify] tiny-K Gram check vs host fp64 over %llu calls: max |tile - ref| / max|ref| = %.3g\n", (unsigned long long) nver, verr);
+        if (!on || calls == 0) return;
+        std::printf("[amp-cal-timers] syrk phases over %llu calls: pre-wait(queued GPU work) %.1f s | H2D %.1f s | cublas(syrk/gemm only) %.1f s | D2H %.1f s | host-add %.1f s\n",
+                    (unsigned long long) calls, sec[4], sec[0], sec[1], sec[2], sec[3]);
+    }
+};
+static SyrkPhaseTimers g_syrk_t;
+struct PhaseClock {
+    std::chrono::steady_clock::time_point t = std::chrono::steady_clock::now();
+    void lap(int ph) { if (!g_syrk_t.on) return; auto n = std::chrono::steady_clock::now(); g_syrk_t.sec[ph] += std::chrono::duration<double>(n - t).count(); t = n; }
+};
+
+// Gram kernel for the Hessian tiles: cublasSgemm (fp32, no TF32) by default. cublasSsyrk (AMP_CAL_SYRK=syrk) was measured ~14x slower per call
+// (100.9 vs 7.3 ms, K=3072) and gave up to 2.7% error on the 3x3 hc_*_mix groups vs a host fp64 reference (Sgemm: 4.8e-6); groups with K>16 agree to <=2.5e-6.
+static bool amp_use_gemm_gram() { static const bool v = [] { const char * e = std::getenv("AMP_CAL_SYRK"); return !(e && std::strcmp(e, "syrk") == 0); }(); return v; }
+static cublasStatus_t amp_gram_lower(cublasHandle_t h, int m, int n, const float * a, int lda, float * c, int ldc, float beta) {
+    const float alpha = 1.0f;
+    if (amp_use_gemm_gram()) {
+        return cublasSgemm(h, CUBLAS_OP_N, CUBLAS_OP_T, m, m, n, &alpha, a, lda, a, lda, &beta, c, ldc);
+    }
+    return cublasSsyrk(h, CUBLAS_FILL_MODE_LOWER, CUBLAS_OP_N, m, n, &alpha, a, lda, &beta, c, ldc);
+}
+
 } // namespace
 
 AmpCalCudaCtx::~AmpCalCudaCtx() {
@@ -224,7 +255,10 @@ AmpCalCudaCtx::DevState * AmpCalCudaCtx::get_or_create_dev(int dev_id) {
 
     cublasHandle_t h = nullptr;
     if (!cb_ok(cublasCreate(&h), "cublasCreate")) return nullptr;
-    if (!cb_ok(cublasSetMathMode(h, CUBLAS_PEDANTIC_MATH), "cublasSetMathMode(PEDANTIC)")) {
+    // AMP_CAL_CUBLAS_MATH=default: A/B switch for the pedantic-math cost (diagnostic; pedantic stays the default).
+    const char * mm_env = std::getenv("AMP_CAL_CUBLAS_MATH");
+    const bool mm_default = mm_env && std::strcmp(mm_env, "default") == 0;
+    if (!cb_ok(cublasSetMathMode(h, mm_default ? CUBLAS_DEFAULT_MATH : CUBLAS_PEDANTIC_MATH), "cublasSetMathMode")) {
         cublasDestroy(h);
         return nullptr;
     }
@@ -300,6 +334,8 @@ bool AmpCalCudaCtx::accumulate_syrk_upper(
     if (!guard.active) return false;
     auto handle = reinterpret_cast<cublasHandle_t>(ds->cublas_handle);
 
+    PhaseClock pc; ++g_syrk_t.calls;
+    if (g_syrk_t.on) { cudaDeviceSynchronize(); pc.lap(4); }
     const float * d_X = X_ptr;
     int64_t eff_lda = lda;
     if (!is_device_ptr) {
@@ -319,6 +355,7 @@ bool AmpCalCudaCtx::accumulate_syrk_upper(
         d_X = ds->d_x_scratch;
         eff_lda = K;
     }
+    pc.lap(0);
 
     const int64_t T = (tile_size_override > 0)
         ? std::min<int64_t>(tile_size_override, AMP_CAL_MAX_CUDA_TILE)
@@ -335,16 +372,28 @@ bool AmpCalCudaCtx::accumulate_syrk_upper(
     for (int64_t r0 = 0; r0 < K; r0 += T) {
         const int64_t mr = std::min<int64_t>(T, K - r0);
 
-        if (!cb_ok(cublasSsyrk(
-                handle, CUBLAS_FILL_MODE_LOWER, CUBLAS_OP_N,
-                (int) mr, (int) N_tok,
-                &alpha, d_X + r0, (int) eff_lda,
-                &beta, ds->d_tile, (int) mr), "cublasSsyrk diag")) {
+        if (!cb_ok(amp_gram_lower(handle, (int) mr, (int) N_tok, d_X + r0, (int) eff_lda, ds->d_tile, (int) mr, beta), "cublasSsyrk diag")) {
             return false;
         }
+        if (g_syrk_t.on) { cudaDeviceSynchronize(); }
+        pc.lap(1);
         const size_t diag_bytes = (size_t) mr * (size_t) mr * sizeof(float);
         if (!cu_ok(cudaMemcpy(h_tile_pinned_, ds->d_tile, diag_bytes, cudaMemcpyDeviceToHost), "D2H diag tile")) {
             return false;
+        }
+        pc.lap(2);
+        if (K <= 16 && mr == K && std::getenv("AMP_CAL_VERIFY")) {   // diagnostic: host fp64 reference Gram of the same device input
+            std::vector<float> hx((size_t) N_tok * (size_t) eff_lda);
+            if (cudaMemcpy(hx.data(), d_X, hx.size() * sizeof(float), cudaMemcpyDeviceToHost) == cudaSuccess) {
+                double mx = 0.0, er = 0.0;
+                for (int64_t dr = 0; dr < K; ++dr) for (int64_t r = dr; r < K; ++r) {
+                    double ref = 0.0;
+                    for (int64_t t = 0; t < N_tok; ++t) ref += (double) hx[(size_t) t * (size_t) eff_lda + (size_t) r] * (double) hx[(size_t) t * (size_t) eff_lda + (size_t) dr];
+                    mx = std::max(mx, std::fabs(ref));
+                    er = std::max(er, std::fabs(ref - (double) h_tile_pinned_[(size_t) dr * (size_t) mr + (size_t) r]));
+                }
+                g_syrk_t.verr = std::max(g_syrk_t.verr, mx > 0 ? er / mx : 0.0); g_syrk_t.nver++;
+            }
         }
         const int diag_nt = host_acc_threads(mr * (mr + 1) / 2, mr);
         run_parallel_host(diag_nt, [&](int tid, int nt) {
@@ -363,6 +412,7 @@ bool AmpCalCudaCtx::accumulate_syrk_upper(
                 }
             }
         });
+        pc.lap(3);
 
         for (int64_t c0 = r0 + mr; c0 < K; c0 += T) {
             const int64_t mc = std::min<int64_t>(T, K - c0);
@@ -376,10 +426,13 @@ bool AmpCalCudaCtx::accumulate_syrk_upper(
                     ds->d_tile, (int) mc), "cublasSgemm offdiag")) {
                 return false;
             }
+            if (g_syrk_t.on) { cudaDeviceSynchronize(); }
+            pc.lap(1);
             const size_t off_bytes = (size_t) mr * (size_t) mc * sizeof(float);
             if (!cu_ok(cudaMemcpy(h_tile_pinned_, ds->d_tile, off_bytes, cudaMemcpyDeviceToHost), "D2H offdiag tile")) {
                 return false;
             }
+            pc.lap(2);
             const int off_nt = host_acc_threads(mr * mc, mr);
             run_parallel_host(off_nt, [&](int tid, int nt) {
                 const int64_t dr_beg = (mr * tid) / nt;
@@ -393,6 +446,7 @@ bool AmpCalCudaCtx::accumulate_syrk_upper(
                     }
                 }
             });
+            pc.lap(3);
         }
     }
     return true;
@@ -621,11 +675,7 @@ bool AmpCalCudaCtx::accumulate_moe_small_k_full(
         counts_acc[e] += (uint64_t) n_e;
 
         const float * d_Xe = ds->d_x_scratch + (size_t) exp_off[(size_t) e] * (size_t) K;
-        if (!cb_ok(cublasSsyrk(
-                handle, CUBLAS_FILL_MODE_LOWER, CUBLAS_OP_N,
-                (int) K, (int) n_e,
-                &alpha, d_Xe, (int) K,
-                &beta, ds->d_tile, (int) K), "cublasSsyrk moe expert")) {
+        if (!cb_ok(amp_gram_lower(handle, (int) K, (int) n_e, d_Xe, (int) K, ds->d_tile, (int) K, beta), "cublasSsyrk moe expert")) {
             return false;
         }
         if (!cu_ok(cudaMemcpy(h_tile_pinned_, ds->d_tile, (size_t) K * (size_t) K * sizeof(float), cudaMemcpyDeviceToHost), "D2H moe expert")) {
