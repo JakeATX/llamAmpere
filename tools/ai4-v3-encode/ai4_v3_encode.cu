@@ -752,26 +752,28 @@ static __global__ void k_v3_aif25_edges(aif25_edges * edges) {
 }
 
 static __device__ __forceinline__ void aif25_prepare_step_device(
-        v3_aif25_smem & S, int tid, int p, float d_scale,
+        v3_aif25_smem & S, int tid, int p, bool first_pair, float d_scale,
         const float * __restrict__ U_tile8, const float * __restrict__ D_tile8) {
     const int ct = p >> 2;
     const int m  = p & 3;
-    if (U_tile8 && tid < 64) S.u8_cur[tid] = U_tile8[ct * 64 + tid];
-    if (tid < 8) S.d8_cur[tid] = D_tile8 ? D_tile8[ct * 8 + tid] : 1.0f;
-    __syncthreads();
-
-    if (tid == 0) {
-        bool hp = false;
-        if (U_tile8 != nullptr) {
-            for (int k = 0; k < 8 && !hp; ++k) {
-                for (int c = k + 1; c < 8; ++c) {
-                    if (fabsf(S.u8_cur[k * 8 + c]) > 0.05f) { hp = true; break; }
+    // The rolled pass can enter a tile at its last pair.
+    if (m == 0 || first_pair) {
+        if (tid < 32) {
+            bool strong = false;
+            if (U_tile8) {
+#pragma unroll
+                for (int i = tid; i < 64; i += 32) {
+                    const float u = U_tile8[ct * 64 + i];
+                    S.u8_cur[i] = u;
+                    strong |= (i & 7) > (i >> 3) && fabsf(u) > 0.05f;
                 }
             }
+            const bool psp = __any_sync(0xffffffffu, strong);
+            if (tid == 0) S.tile_has_psp = psp;
+            if (tid < 8) S.d8_cur[tid] = D_tile8 ? D_tile8[ct * 8 + tid] : 1.0f;
         }
-        S.tile_has_psp = hp;
+        __syncthreads();
     }
-    __syncthreads();
 
     const float wc0 = S.d8_cur[2 * m];
     const float wc1 = S.d8_cur[2 * m + 1];
@@ -877,7 +879,7 @@ static __device__ __forceinline__ void aif25_viterbi_window_device(
         const int cur = s & 1;
         const int nxt = cur ^ 1;
         const bool last = s + 1 == L;
-        aif25_prepare_step_device(S, tid, p, d_scale, U_tile8, D_tile8);
+        aif25_prepare_step_device(S, tid, p, s == 0, d_scale, U_tile8, D_tile8);
         uint8_t * arg_step = arg_cta + (size_t) (s + 1) * 2048u;
 
 #pragma unroll 1
