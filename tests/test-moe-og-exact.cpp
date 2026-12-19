@@ -1775,6 +1775,8 @@ int main() {
         CHECK(cpu_buft != nullptr);
 
         nemochonk_fixture_cfg cfg;
+        cfg.n_expert_used = 10;
+        set_env_var("LLAMA_MOE_CACHE_SLOTS", "16");
         struct gguf_context * gctx = nemochonk_fixture_make_gguf(cfg);
         CHECK(gctx != nullptr);
 
@@ -1812,7 +1814,7 @@ int main() {
             cp.n_threads       = 2;
             cp.n_threads_batch = 2;
             cp.moe_prefetch    = 0;
-            cp.moe_cache_size  = 1300u * 1024u; // ~24 permanent slots < 64 MXFP4 experts (real misses + evictions)
+            cp.moe_cache_size  = 2u * 1024u * 1024u;
             llama_context * lctx = llama_init_from_model(model, cp);
             if (!lctx) {
                 return false;
@@ -1854,6 +1856,21 @@ int main() {
                 }
                 out_all.insert(out_all.end(), step_l.begin(), step_l.end());
             }
+            llama_moe_og_stats st;
+            ok = ok && lctx->get_moe_cache() && lctx->get_moe_cache()->og_stats(1, st);
+            const auto & ex = st.exact;
+            const uint64_t bytes = 2ULL * cfg.n_ff * cfg.moe_latent / 32 * 17;
+            ok = ok && st.slots == 16 && st.visits == N_STEPS && st.clock == N_STEPS && st.misses > 0 &&
+                    st.evictions > 0 && st.misses == st.evictions + st.filled && !ex.errors && !ex.still_missing;
+            if (expect_mode == 0) {
+                ok = ok && !ex.layers_begun && !ex.copied_experts;
+            } else {
+                ok = ok && ex.layers_begun == N_STEPS && ex.misses == st.misses && ex.exact_hits == ex.misses &&
+                        ex.copied_experts == ex.misses && ex.copied_bytes == ex.misses * bytes;
+            }
+            printf("arm %d visits=%llu misses=%zu evictions=%llu copied=%llu\n", expect_mode,
+                    (unsigned long long) st.visits, st.misses, (unsigned long long) st.evictions,
+                    (unsigned long long) ex.copied_bytes);
             llama_free(lctx);
             return ok;
         };
@@ -1863,82 +1880,120 @@ int main() {
         CHECK(run_prod_arm("1", "0", 1, logits_whole));
         CHECK(run_prod_arm("1", "1", 2, logits_proj));
 
-        auto verify_logits_parity = [&](const std::vector<float> & a, const std::vector<float> & b) -> bool {
-            if (a.size() != b.size() || a.empty()) { return false; }
-            float max_abs = 0.0f;
-            for (size_t i = 0; i < a.size(); ++i) {
-                max_abs = std::max(max_abs, std::fabs(a[i] - b[i]));
-            }
-            for (size_t s = 0; s < (size_t) N_STEPS; ++s) {
-                int best_a = 0, best_b = 0;
-                for (uint32_t v = 1; v < cfg.n_vocab; ++v) {
-                    if (a[s * cfg.n_vocab + v] > a[s * cfg.n_vocab + best_a]) { best_a = (int) v; }
-                    if (b[s * cfg.n_vocab + v] > b[s * cfg.n_vocab + best_b]) { best_b = (int) v; }
-                }
-                if (best_a != best_b) { return false; }
-            }
-            return max_abs < 1e-3f;
+        auto identical = [](const std::vector<float> & a, const std::vector<float> & b) {
+            return !a.empty() && a.size() == b.size() && memcmp(a.data(), b.data(), a.size() * sizeof(float)) == 0 &&
+                    std::all_of(a.begin(), a.end(), [](float v) { return std::isfinite(v); });
         };
-        CHECK(verify_logits_parity(logits_off, logits_whole));
-        CHECK(verify_logits_parity(logits_off, logits_proj));
+        CHECK(identical(logits_off, logits_whole));
+        CHECK(identical(logits_off, logits_proj));
 
-        // Arm D: Real production llama_moe_verify_begin / llama_moe_verify_commit + native MXFP4 MUL_MAT_ID
-        {
-            set_env_var("LLAMA_MOE_ONEGRAPH", "1");
-            set_env_var("LLAMA_NANO_EXACT_PF", "1");
-            set_env_var("LLAMA_NANO_EXACT_PF_PROJ", "1");
-            set_env_var("LLAMA_NANO_EXACT_PF_VERIFY", "1");
-            set_env_var("LLAMA_NANO_EXACT_PF_VSTAGE", "12");
+        set_env_var("LLAMA_MOE_CACHE_SLOTS", "40");
+        set_env_var("LLAMA_NANO_EXACT_PF_VSTAGE", "30");
+        std::vector<float> reference;
+        for (bool enabled : { false, true }) {
+            set_env_var("LLAMA_NANO_EXACT_PF", enabled ? "1" : "0");
+            set_env_var("LLAMA_NANO_EXACT_PF_VERIFY", enabled ? "1" : "0");
             llama_context_params cp = llama_context_default_params();
-            cp.n_ctx           = cfg.n_ctx;
-            cp.n_batch         = 16;
-            cp.n_ubatch        = 16;
-            cp.n_rs_seq        = 4;
-            cp.n_threads       = 2;
-            cp.n_threads_batch = 2;
-            cp.moe_prefetch    = 0;
-            cp.moe_cache_size  = 2u * 1024u * 1024u; // ~24 permanent slots + 12 vstage slots
-            llama_context * lctx = llama_init_from_model(model, cp);
-            CHECK(lctx != nullptr);
-
-            // Warm first 4 tokens sequentially
-            for (int s = 0; s < 4; ++s) {
-                std::vector<float> l;
-                CHECK(nemochonk_fixture_decode_batch(lctx, { toks[s] }, (llama_pos) s, 0, cfg.n_vocab, l));
-            }
-            // Verify round 1 (cancel 0): 3-token verify batch at pos 4..6 -> commit(0) -> rollback pos >= 4
-            const uint64_t vt0 = llama_moe_verify_begin(lctx, 0, 1, 3);
-            CHECK(vt0 != 0);
-            std::vector<float> vl0;
-            CHECK(nemochonk_fixture_decode_batch(lctx, { toks[4], (llama_token) 99, (llama_token) 100 }, 4, 0, cfg.n_vocab, vl0));
-            CHECK(llama_moe_verify_commit(lctx, 0, vt0, /*n_accepted_rows=*/0));
-            CHECK(llama_memory_seq_rm(llama_get_memory(lctx), 0, 4, -1));
-
-            // Verify round 2 (accept 1 of 3): commit(1), rollback pos >= 5, verify row-0 logits match Arm A pos 4!
-            const uint64_t vt1 = llama_moe_verify_begin(lctx, 0, 1, 3);
-            CHECK(vt1 > vt0);
-            std::vector<float> vl1;
-            CHECK(nemochonk_fixture_decode_batch(lctx, { toks[4], (llama_token) 101, (llama_token) 102 }, 4, 0, cfg.n_vocab, vl1));
-            CHECK(llama_moe_verify_commit(lctx, 0, vt1, /*n_accepted_rows=*/1));
-            CHECK(llama_memory_seq_rm(llama_get_memory(lctx), 0, 5, -1));
-            for (uint32_t v = 0; v < cfg.n_vocab; ++v) {
-                CHECK(std::fabs(vl1[v] - logits_off[4u * cfg.n_vocab + v]) < 1e-3f);
-            }
-
-            // Verify round 3 (accept all 3 at pos 5..7): commit(3), verify all 3 rows match Arm A pos 5..7!
-            const uint64_t vt2 = llama_moe_verify_begin(lctx, 0, 1, 3);
-            CHECK(vt2 > vt1);
-            std::vector<float> vl2;
-            CHECK(nemochonk_fixture_decode_batch(lctx, { toks[5], toks[6], toks[7] }, 5, 0, cfg.n_vocab, vl2));
-            CHECK(llama_moe_verify_commit(lctx, 0, vt2, /*n_accepted_rows=*/3));
-            for (int r = 0; r < 3; ++r) {
-                for (uint32_t v = 0; v < cfg.n_vocab; ++v) {
-                    CHECK(std::fabs(vl2[(size_t) r * cfg.n_vocab + v] - logits_off[(size_t) (5 + r) * cfg.n_vocab + v]) < 1e-3f);
+            cp.n_ctx = cfg.n_ctx;
+            cp.n_batch = cp.n_ubatch = 16;
+            cp.n_threads = cp.n_threads_batch = 2;
+            cp.moe_prefetch = 0;
+            cp.moe_cache_size = 4u * 1024u * 1024u;
+            llama_context * ctx = llama_init_from_model(model, cp);
+            CHECK(ctx && ctx->get_moe_cache());
+            std::vector<float> all, logits;
+            CHECK(nemochonk_fixture_decode_batch(ctx, { toks[0] }, 0, 0, cfg.n_vocab, logits));
+            int pos = 1;
+            int64_t expected_clock = 1;
+            uint64_t visits = 0, replay_visits = 0, rows = 0;
+            for (int width : { 2, 3, 4 }) {
+                std::vector<uint8_t> checkpoint(llama_state_seq_get_size(ctx, 0));
+                CHECK(!checkpoint.empty());
+                CHECK(llama_state_seq_get_data(ctx, checkpoint.data(), checkpoint.size(), 0) == checkpoint.size());
+                const std::vector<llama_token> batch(toks.begin() + pos, toks.begin() + pos + width);
+                const int skip = width == 2 ? 1 : width == 4 ? 2 : 0;
+                // Cancel, restore, accept a prefix, restore and replay the complete batch.
+                for (int pass = 0; pass < 3; ++pass) {
+                    if (pass > 0) {
+                        CHECK(llama_memory_seq_rm(llama_get_memory(ctx), 0, -1, -1));
+                        CHECK(llama_state_seq_set_data(ctx, checkpoint.data(), checkpoint.size(), 0) == checkpoint.size());
+                    }
+                    const bool replay = pass == 2;
+                    const int accepted = replay ? width - skip : pass == 1 ? skip : 0;
+                    const uint64_t token = replay ? llama_moe_verify_begin_ex(ctx, 0, skip, width - skip, width, true)
+                                                  : llama_moe_verify_begin(ctx, 0, 1, width);
+                    CHECK((token != 0) == enabled);
+                    CHECK(nemochonk_fixture_decode_batch(ctx, batch, pos, 0, cfg.n_vocab, logits));
+                    all.insert(all.end(), logits.begin(), logits.end());
+                    if (enabled) {
+                        CHECK(llama_moe_verify_commit(ctx, 0, token, accepted));
+                        ++visits;
+                        replay_visits += replay;
+                        rows += width;
+                        expected_clock += accepted;
+                        llama_moe_og_stats st;
+                        CHECK(ctx->get_moe_cache()->og_stats(1, st) && st.slots == 40);
+                        CHECK(st.verify.lookups == visits && st.verify.total_rows == rows);
+                        CHECK(st.verify.replay_lookups == replay_visits && st.verify.committed_rounds == visits);
+                        CHECK(st.verify.committed_rows == (uint64_t) (expected_clock - 1) && st.clock == expected_clock);
+                        CHECK(!st.verify.unsupported_width && !st.verify.unsupported_vstage && !st.verify.unsupported_other);
+                        CHECK(!st.verify.unsupported_graph && !st.verify.stage_overflow && st.verify.copied_bytes > 0);
+                        printf("verify width=%d replay=%d accepted=%d lookups=%llu replay_lookups=%llu\n",
+                                width, replay, accepted, (unsigned long long) visits, (unsigned long long) replay_visits);
+                    }
                 }
+                pos += width;
             }
-            llama_free(lctx);
+            if (enabled) {
+                CHECK(identical(reference, all));
+            } else {
+                reference = std::move(all);
+            }
+            llama_free(ctx);
         }
 
+        for (int accept_b : { 0, 2 }) {
+            llama_context_params cp = llama_context_default_params();
+            cp.n_ctx = cfg.n_ctx;
+            cp.n_seq_max = 2;
+            cp.n_batch = cp.n_ubatch = 16;
+            cp.moe_prefetch = 0;
+            cp.moe_cache_size = 4u * 1024u * 1024u;
+            llama_context * ctx = llama_init_from_model(model, cp);
+            CHECK(ctx && ctx->get_moe_cache());
+            std::vector<float> logits;
+            const uint64_t a = llama_moe_verify_begin(ctx, 0, 1, 2);
+            CHECK(a && nemochonk_fixture_decode_batch(ctx, { toks[0], toks[1] }, 0, 0, cfg.n_vocab, logits));
+            const uint64_t b = llama_moe_verify_begin(ctx, 1, 1, 2);
+            CHECK(b && nemochonk_fixture_decode_batch(ctx, { toks[2], toks[3] }, 0, 1, cfg.n_vocab, logits));
+            CHECK(llama_moe_verify_commit(ctx, 0, a, 2));
+            CHECK(llama_moe_verify_commit(ctx, 1, b, accept_b));
+            llama_moe_og_stats st;
+            CHECK(ctx->get_moe_cache()->og_stats(1, st) && st.clock == 2 + accept_b && st.verify.lookups == 2);
+
+            llama_batch_ext * mixed = llama_batch_ext_init(ctx);
+            CHECK(mixed);
+            uint64_t tokens[2] = {};
+            for (int seq = 0; seq < 2; ++seq) {
+                tokens[seq] = llama_moe_verify_begin_ex(ctx, seq, 1, 1, 2, true);
+                CHECK(tokens[seq]);
+                for (llama_pos pos = 2; pos < 4; ++pos) {
+                    const int idx = llama_batch_ext_add_token(mixed, seq, toks[pos + 2 * seq]);
+                    CHECK(idx >= 0 && llama_batch_ext_set_pos(mixed, idx, &pos));
+                    CHECK(llama_batch_ext_set_output_logits(mixed, idx, true));
+                }
+            }
+            CHECK(llama_process(ctx, LLAMA_PROCESS_TYPE_DECODE, mixed) == 0);
+            llama_batch_ext_free(mixed);
+            CHECK(llama_moe_verify_commit(ctx, 0, tokens[0], 1));
+            CHECK(llama_moe_verify_commit(ctx, 1, tokens[1], 1));
+            CHECK(ctx->get_moe_cache()->og_stats(1, st) && st.clock == 4 + accept_b);
+            CHECK(st.verify.unsupported_other > 0 && st.verify.lookups == 2);
+            llama_free(ctx);
+        }
+
+        set_env_var("LLAMA_MOE_CACHE_SLOTS", nullptr);
+        set_env_var("LLAMA_NANO_EXACT_PF_VSTAGE", "12");
         for (bool keep : { false, true }) {
             llama_context_params cp = llama_context_default_params();
             cp.n_ctx = cfg.n_ctx;
@@ -1975,7 +2030,7 @@ int main() {
 
         // Force capacity, max_batch and split-ubatch replay through the actual target graph.
         for (int mode : { 0, 1, 2 }) {
-            set_env_var("LLAMA_MOE_CACHE_SLOTS", mode == 0 ? "12" : "40");
+            set_env_var("LLAMA_MOE_CACHE_SLOTS", mode == 0 ? "32" : "64");
             set_env_var("LLAMA_MOE_CACHE_MAX_BATCH", mode == 1 ? "8" : "32");
             llama_context_params cp = llama_context_default_params();
             cp.n_ctx = cfg.n_ctx;

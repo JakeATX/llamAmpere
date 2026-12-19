@@ -1894,6 +1894,9 @@ struct llama_moe_cache::impl {
             }
             return 0; // B2/B5: caller rejects unsatisfied miss (sticky ring->error) instead of silent cache pollution
         }
+        if (is_replay && vstats) {
+            ++vstats->replay_lookups;
+        }
         // B5 + Blocker #6: record per-row selections stamped with the submitted round generation & skip prefix.
         verify_tx_layer tx;
         tx.tx_gen        = submitted_verify_gen;
@@ -5997,6 +6000,9 @@ bool llama_moe_cache::og_stats(int32_t il, llama_moe_og_stats & out) {
     out.slots = g.n_slots;
     out.clock = g.lru.clock[pimpl->canon[il]];
     out.filled = g.lru.n_filled;
+    out.visits = og->n_visits;
+    out.evictions = og->n_evictions;
+    std::lock_guard<std::mutex> stats_lock(pimpl->stats_mu);
     out.misses = pimpl->stats_small.misses;
     return true;
 }

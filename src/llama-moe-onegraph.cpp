@@ -804,6 +804,7 @@ void llama_moe_og::run() {
             const int32_t n_id_save = std::max<int32_t>(0, std::min<int32_t>(rec.n_ids, GGML_MOE_OG_MAX_IDS));
             {
                 std::lock_guard<std::mutex> lock(mu);
+                ++n_visits;
                 copies.clear();
                 raw_upd.clear();
                 int32_t pre_slots[GGML_MOE_OG_MAX_IDS] = {};
@@ -948,6 +949,7 @@ void llama_moe_og::run() {
                         size_t count = 0;
                         for (const auto & u : upd) {
                             if (table[u.first] != u.second) {
+                                n_evictions += table[u.first] < rec.n_slots && u.second >= rec.n_slots;
                                 table[u.first] = u.second;
                                 upd[count++] = u;
                             }

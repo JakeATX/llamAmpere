@@ -116,6 +116,7 @@ struct llama_moe_og {
     std::mutex mu; // the cache's LRU and slot maps (worker vs. the regular paths)
 
     // counters for the log
+    uint64_t n_visits = 0, n_evictions = 0; // protected by mu
     std::atomic<uint64_t> n_records{0}, n_waits{0}, n_lag{0};
 
 private:

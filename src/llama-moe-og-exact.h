@@ -320,6 +320,7 @@ int32_t llama_moe_og_verify_classify(
 struct llama_moe_og_verify_stats {
     uint64_t lookups            = 0;
     uint64_t total_rows         = 0;
+    uint64_t replay_lookups     = 0;
     uint64_t committed_rounds   = 0;
     uint64_t committed_rows     = 0;
     uint64_t rejected_rows      = 0;
@@ -344,6 +345,8 @@ struct llama_moe_og_stats {
     int32_t filled = 0;
     int64_t clock = 0;
     size_t misses = 0;
+    uint64_t visits = 0;
+    uint64_t evictions = 0;
 };
 
 // Should-Fix #1: exact per-layer capacity predicate shared by verify preflight and get_slot_map().
