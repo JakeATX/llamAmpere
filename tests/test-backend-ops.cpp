@@ -32792,7 +32792,7 @@ struct test_m5_res : public test_case {
 // Perf cases include both single-op timing (steps=1) and 72-step full-token chained timing
 // (steps=72, perf_whole_graph=true, zero extra ops) for fused vs unfused inside a CUDA graph.
 struct test_nano_hc_tail : public test_case {
-    const int     kind;    // 0: write_add; 1: dual_rms_norm; 2: MoE boundary; 3: prod sched; 4: multi-ctx; 5: warm prov; 6: conc; 7: Q8 NORMQ prec
+    const int     kind;    // 0: write_add; 1: dual_rms_norm; 2: MoE; 3: prod; 4: multi-ctx; 5: warm prov; 6: conc; 7: Q8 prec; 8: edge guards
     const int64_t E;
     const int64_t T;
     // variant:
@@ -34653,8 +34653,21 @@ struct test_nano_hc_tail : public test_case {
         const bool is_cuda = reg != nullptr && strncmp(ggml_backend_reg_name(reg), "CUDA", 4) == 0;
         fusion_count_fn fc = fusion_counter(backend);
 
-        if (kind == 3 || kind == 4 || kind == 5 || kind == 6 || kind == 7 || is_cuda_only_rms_pathological()) {
+        if (kind == 3 || kind == 4 || kind == 5 || kind == 6 || kind == 7 || kind == 8 || is_cuda_only_rms_pathological()) {
             if (!is_cuda || eval_rounds != 1) {
+                return true;
+            }
+            if (kind == 8) {
+                typedef bool (*guard_selftest_fn)();
+                auto fn = reg ? (guard_selftest_fn) ggml_backend_reg_get_proc_address(reg, "ggml_backend_cuda_nano_hc_tail_guard_selftest") : nullptr;
+                if (fn == nullptr) {
+                    printf("[NANO_HC_TAIL] CUDA backend missing ggml_backend_cuda_nano_hc_tail_guard_selftest ");
+                    return false;
+                }
+                if (!fn()) {
+                    printf("[NANO_HC_TAIL] dual_rms_norm width/alignment guard selftest failed ");
+                    return false;
+                }
                 return true;
             }
             if (fc == nullptr) {
@@ -49011,6 +49024,8 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     // 11. Q8 INKGLUE NORMQ dispatch precedence (variant=0 prefetch OFF: NORMQ wins cleanly; variant=1 prefetch ON: B dual_norm engages)
     test_cases.emplace_back(new test_nano_hc_tail(7, 3072, 1, 0));
     test_cases.emplace_back(new test_nano_hc_tail(7, 3072, 1, 1));
+    // 12. Dual RMSNorm edge-shape guards (INT_MAX - 1024 width bound + 6-pointer 4-byte alignment selftest; +4B gamma stays supported)
+    test_cases.emplace_back(new test_nano_hc_tail(8, 3072, 1, 0));
 
     // [M5-RES] AI8H verify group (off unless GGML_CUDA_M5_AI8H_VGROUP=1; the bit-identity and CPU checks run either way): Nano linear-attention
     // q / k / v / gate (K 3072: 3072, 9216, 4608, 1536), sparse-attention q / k / v (4096, 256, 256), widths 2..8

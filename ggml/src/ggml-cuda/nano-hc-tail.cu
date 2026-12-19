@@ -235,9 +235,10 @@ static __global__ void __launch_bounds__(1024) nano_dual_rms_norm_mul_f32(
     const int     ncols = (blockIdx.x == 0) ? ncols0 : ncols1;
     const float   eps   = (blockIdx.x == 0) ? eps0   : eps1;
 
+    const uint32_t u_ncols = (uint32_t) ncols;
     float tmp = 0.0f;
 
-    for (int col = tid; col < ncols; col += 1024) {
+    for (uint32_t col = (uint32_t) tid; col < u_ncols; col += 1024u) {
         const float xi = xc[col];
         tmp += xi * xi;
     }
@@ -247,7 +248,7 @@ static __global__ void __launch_bounds__(1024) nano_dual_rms_norm_mul_f32(
     const float mean  = tmp / ncols;
     const float scale = rsqrtf(mean + eps);
 
-    for (int col = tid; col < ncols; col += 1024) {
+    for (uint32_t col = (uint32_t) tid; col < u_ncols; col += 1024u) {
         dstc[col] = scale * xc[col] * mulc[col];
     }
 }
@@ -421,8 +422,8 @@ static bool nano_hc_match_dual_rms_norm(const ggml_cgraph *   cgraph,
             norm1->type != GGML_TYPE_F32 || mul1->type != GGML_TYPE_F32) {
         return false;
     }
-    if (x0->ne[0] < 1024 || x0->ne[0] > (int64_t) INT_MAX ||
-            x1->ne[0] < 1024 || x1->ne[0] > (int64_t) INT_MAX) {
+    if (!nano_hc_dual_rms_norm_width_ok(x0->ne[0]) ||
+            !nano_hc_dual_rms_norm_width_ok(x1->ne[0])) {
         return false;
     }
     if (x0->ne[1] != 1 || x0->ne[2] != 1 || x0->ne[3] != 1 ||
@@ -614,6 +615,11 @@ int ggml_cuda_try_nano_dual_rms_norm(ggml_backend_cuda_context & ctx, const ggml
         return -1;
     }
 
+    if (!nano_hc_dual_rms_norm_ptrs_aligned(x0->data, g0->data, mul0->data,
+                                            x1->data, g1->data, mul1->data)) {
+        return -1;
+    }
+
     // Keep the runtime overlap guard intact: outputs must be disjoint from each other and from all four inputs.
     if (nano_hc_ranges_overlap(mul0, mul1) ||
             nano_hc_ranges_overlap(mul0, x0) || nano_hc_ranges_overlap(mul0, g0) ||
@@ -666,6 +672,86 @@ bool ggml_cuda_nano_hc_k1_diag(ggml_backend_cuda_context & ctx, int out_info[4])
 #endif
     out_info[3] = nano_hc_write_add_enabled() ? 1 : 0;
     return true;
+}
+
+bool ggml_cuda_nano_hc_tail_guard_selftest() {
+    // Exercise the actual matcher width bound and 6-pointer 4-byte alignment helper on
+    // lightweight no_alloc graph descriptors (zero VRAM allocation, zero kernel launch).
+    ggml_init_params p = { ggml_tensor_overhead() * 32 + ggml_graph_overhead_custom(32, false), NULL, true };
+    ggml_context * ctx = ggml_init(p);
+    if (ctx == nullptr) {
+        return false;
+    }
+    ggml_cgraph * gf = ggml_new_graph_custom(ctx, 32, false);
+    ggml_tensor * x0 = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 3072, 1);
+    ggml_tensor * x1 = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 3072, 1);
+    ggml_tensor * g0 = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, 3072);
+    ggml_tensor * g1 = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, 3072);
+    ggml_set_nano_hc_tail(g0);
+    ggml_set_nano_hc_tail(g1);
+    ggml_tensor * norm0 = ggml_rms_norm(ctx, x0, 1e-5f);
+    ggml_tensor * mul0  = ggml_mul(ctx, norm0, g0);
+    ggml_tensor * norm1 = ggml_rms_norm(ctx, x1, 1e-5f);
+    ggml_tensor * mul1  = ggml_mul(ctx, norm1, g1);
+    ggml_build_forward_expand(gf, mul0);
+    ggml_build_forward_expand(gf, mul1);
+
+    auto set_width = [&](int64_t w0, int64_t w1) {
+        auto patch = [](ggml_tensor * t, int64_t w) {
+            t->ne[0] = w;
+            t->nb[0] = sizeof(float);
+            t->nb[1] = (size_t) w * sizeof(float);
+            t->nb[2] = t->nb[1];
+            t->nb[3] = t->nb[1];
+        };
+        patch(x0, w0); patch(g0, w0); patch(norm0, w0); patch(mul0, w0);
+        patch(x1, w1); patch(g1, w1); patch(norm1, w1); patch(mul1, w1);
+    };
+
+    auto try_match = [&]() -> bool {
+        const ggml_tensor * ox0 = nullptr, * og0 = nullptr, * ox1 = nullptr, * og1 = nullptr;
+        ggml_tensor * om0 = nullptr, * om1 = nullptr;
+        float e0 = 0.0f, e1 = 0.0f;
+        return nano_hc_match_dual_rms_norm(gf, 0, ox0, og0, om0, e0, ox1, og1, om1, e1);
+    };
+
+    bool ok = true;
+    set_width(1023, 3072);                       ok = ok && !try_match();
+    set_width(1024, 1024);                       ok = ok &&  try_match();
+    set_width(NANO_HC_DUAL_RMS_NORM_MAX_COLS, 3072); ok = ok && try_match();
+    set_width(NANO_HC_DUAL_RMS_NORM_MAX_COLS + 1, 3072); ok = ok && !try_match();
+    set_width((int64_t) INT_MAX, 3072);          ok = ok && !try_match();
+    set_width(3072, (int64_t) INT_MAX);          ok = ok && !try_match();
+
+    ggml_free(ctx);
+
+    const void * base_ptrs[6] = {
+        reinterpret_cast<const void *>(static_cast<uintptr_t>(0x1000u)),
+        reinterpret_cast<const void *>(static_cast<uintptr_t>(0x2000u)),
+        reinterpret_cast<const void *>(static_cast<uintptr_t>(0x3000u)),
+        reinterpret_cast<const void *>(static_cast<uintptr_t>(0x4000u)),
+        reinterpret_cast<const void *>(static_cast<uintptr_t>(0x5000u)),
+        reinterpret_cast<const void *>(static_cast<uintptr_t>(0x6000u)),
+    };
+    ok = ok && nano_hc_dual_rms_norm_ptrs_aligned(
+            base_ptrs[0], base_ptrs[1], base_ptrs[2], base_ptrs[3], base_ptrs[4], base_ptrs[5]);
+    // +4B gamma views must remain supported
+    ok = ok && nano_hc_dual_rms_norm_ptrs_aligned(
+            base_ptrs[0],
+            reinterpret_cast<const void *>(static_cast<uintptr_t>(0x2004u)),
+            base_ptrs[2], base_ptrs[3],
+            reinterpret_cast<const void *>(static_cast<uintptr_t>(0x5004u)),
+            base_ptrs[5]);
+    // +2B and +1B misaligned pointers on ANY of the 6 operands must be rejected
+    for (int k = 0; k < 6; ++k) {
+        const void * bad2[6] = { base_ptrs[0], base_ptrs[1], base_ptrs[2], base_ptrs[3], base_ptrs[4], base_ptrs[5] };
+        const void * bad1[6] = { base_ptrs[0], base_ptrs[1], base_ptrs[2], base_ptrs[3], base_ptrs[4], base_ptrs[5] };
+        bad2[k] = reinterpret_cast<const void *>(reinterpret_cast<uintptr_t>(base_ptrs[k]) + 2u);
+        bad1[k] = reinterpret_cast<const void *>(reinterpret_cast<uintptr_t>(base_ptrs[k]) + 1u);
+        ok = ok && !nano_hc_dual_rms_norm_ptrs_aligned(bad2[0], bad2[1], bad2[2], bad2[3], bad2[4], bad2[5]);
+        ok = ok && !nano_hc_dual_rms_norm_ptrs_aligned(bad1[0], bad1[1], bad1[2], bad1[3], bad1[4], bad1[5]);
+    }
+    return ok;
 }
 
 #ifdef USE_CUDA_GRAPH

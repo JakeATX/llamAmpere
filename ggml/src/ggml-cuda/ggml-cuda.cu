@@ -29277,6 +29277,9 @@ static void * ggml_backend_cuda_reg_get_proc_address(ggml_backend_reg_t reg, con
             return ggml_cuda_nano_hc_k1_diag(*cuda_ctx, out_info);
         };
     }
+    if (strcmp(name, "ggml_backend_cuda_nano_hc_tail_guard_selftest") == 0) {
+        return (void *) ggml_cuda_nano_hc_tail_guard_selftest;
+    }
     return nullptr;
 }
 

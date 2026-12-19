@@ -67,3 +67,33 @@ static inline uint32_t nano_hc_weight_provenance_state(const ggml_tensor * t) {
 static inline bool nano_hc_weight_marked(const ggml_tensor * t) {
     return (nano_hc_weight_provenance_state(t) & 1u) != 0u;
 }
+
+// Upper bound prevents signed int col += 1024 overflow for widths above INT_MAX - 1023
+// (dual RMSNorm kernel also uses uint32_t loop indexing).
+static constexpr int64_t NANO_HC_DUAL_RMS_NORM_MAX_COLS = (int64_t) INT_MAX - 1024;
+
+static inline bool nano_hc_dual_rms_norm_width_ok(int64_t ncols) {
+    return ncols >= 1024 && ncols <= NANO_HC_DUAL_RMS_NORM_MAX_COLS;
+}
+
+// Natural 4-byte float alignment required for all six dual RMSNorm operands
+// (preserves support for 4-byte-offset views such as gamma +4B).
+static inline bool nano_hc_dual_rms_norm_ptrs_aligned(const void * x0,
+                                                      const void * g0,
+                                                      const void * mul0,
+                                                      const void * x1,
+                                                      const void * g1,
+                                                      const void * mul1) {
+    if (x0 == nullptr || g0 == nullptr || mul0 == nullptr ||
+            x1 == nullptr || g1 == nullptr || mul1 == nullptr) {
+        return false;
+    }
+    const uintptr_t bits =
+        reinterpret_cast<uintptr_t>(x0) |
+        reinterpret_cast<uintptr_t>(g0) |
+        reinterpret_cast<uintptr_t>(mul0) |
+        reinterpret_cast<uintptr_t>(x1) |
+        reinterpret_cast<uintptr_t>(g1) |
+        reinterpret_cast<uintptr_t>(mul1);
+    return (bits & (alignof(float) - 1u)) == 0u;
+}
