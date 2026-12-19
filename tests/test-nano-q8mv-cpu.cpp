@@ -28,9 +28,15 @@
 #include <windows.h>
 #include <process.h>
 #else
+#include <cerrno>
+#include <chrono>
+#include <csignal>
+#include <spawn.h>
 #include <sys/wait.h>
+#include <thread>
 #include <unistd.h>
 #if defined(__APPLE__)
+#include <crt_externs.h>
 #include <mach-o/dyld.h>
 #elif defined(__FreeBSD__)
 #include <sys/sysctl.h>
@@ -770,9 +776,9 @@ static void test_env_and_prompt_cache_isolation() {
         const std::string tmp_dir_s = tmp_dir.string();
         const std::string ub_str    = std::to_string(ub);
         const std::string ngl_str   = std::to_string(ngl);
+        constexpr int timeout_ms = 90000;
 #ifdef _WIN32
-        // Build an isolated child environment block without mutating parent env.
-        auto upper_key = [](const std::string & s) {
+        auto env_key = [](const std::string & s) {
             std::string u = s;
             for (char & c : u) {
                 if (c >= 'a' && c <= 'z') { c = (char) (c - 'a' + 'A'); }
@@ -785,19 +791,35 @@ static void test_env_and_prompt_cache_isolation() {
                 const char * eq = std::strchr(p, '=');
                 if (eq && eq != p) {
                     const std::string k(p, (size_t) (eq - p));
-                    env_map[upper_key(k)] = { k, std::string(eq + 1) };
+                    env_map[env_key(k)] = { k, std::string(eq + 1) };
                 }
             }
             FreeEnvironmentStringsA(raw);
         }
+#else
+        auto env_key = [](const std::string & s) { return s; };
+        std::map<std::string, std::pair<std::string, std::string>> env_map;
+#ifdef __APPLE__
+        char ** inherited = *_NSGetEnviron();
+#else
+        char ** inherited = environ;
+#endif
+        for (char ** it = inherited; *it; ++it) {
+            const char * eq = std::strchr(*it, '=');
+            if (eq && eq != *it) {
+                const std::string k(*it, (size_t) (eq - *it));
+                env_map[k] = { k, std::string(eq + 1) };
+            }
+        }
+#endif
         for (const char * cv : clear_vars) {
-            env_map.erase(upper_key(cv));
+            env_map.erase(env_key(cv));
         }
         auto set_child_env = [&](const char * k, const char * v) {
             if (v == nullptr) {
-                env_map.erase(upper_key(k));
+                env_map.erase(env_key(k));
             } else {
-                env_map[upper_key(k)] = { std::string(k), std::string(v) };
+                env_map[env_key(k)] = { std::string(k), std::string(v) };
             }
         };
         set_child_env("LLAMA_PROMPT_CACHE_NUMERICS_PROBE", "0");
@@ -810,6 +832,7 @@ static void test_env_and_prompt_cache_isolation() {
         for (const auto & kv : envs) {
             set_child_env(kv.k, kv.v);
         }
+#ifdef _WIN32
         std::string env_block;
         for (const auto & kv : env_map) {
             env_block += kv.second.first;
@@ -828,50 +851,48 @@ static void test_env_and_prompt_cache_isolation() {
                             (LPVOID) env_block.data(), nullptr, &si, &pi)) {
             return false;
         }
-        WaitForSingleObject(pi.hProcess, INFINITE);
+        const bool done = WaitForSingleObject(pi.hProcess, timeout_ms) == WAIT_OBJECT_0;
+        if (!done) {
+            TerminateProcess(pi.hProcess, 1);
+            WaitForSingleObject(pi.hProcess, 5000);
+        }
         DWORD exit_code = 1;
         const BOOL got_code = GetExitCodeProcess(pi.hProcess, &exit_code);
         CloseHandle(pi.hThread);
         CloseHandle(pi.hProcess);
-        return got_code && exit_code == 0;
+        return done && got_code && exit_code == 0;
 #else
-        const pid_t pid = fork();
-        if (pid < 0) {
+        std::vector<std::string> vars;
+        for (const auto & kv : env_map) {
+            vars.push_back(kv.first + "=" + kv.second.second);
+        }
+        std::vector<char *> envp;
+        for (auto & v : vars) {
+            envp.push_back(v.data());
+        }
+        envp.push_back(nullptr);
+        char * argv[] = { g_self_exe_path.data(), nullptr };
+        pid_t pid;
+        if (posix_spawn(&pid, argv[0], nullptr, nullptr, argv, envp.data()) != 0) {
             return false;
         }
-        if (pid == 0) {
-            for (const char * cv : clear_vars) {
-                unsetenv(cv);
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(timeout_ms);
+        for (;;) {
+            int status;
+            const pid_t result = waitpid(pid, &status, WNOHANG);
+            if (result == pid) {
+                return WIFEXITED(status) && WEXITSTATUS(status) == 0;
             }
-            setenv("LLAMA_PROMPT_CACHE_NUMERICS_PROBE", "0", 1);
-            setenv("NANO_Q8MV_PC_CHILD_ROLE", role, 1);
-            setenv("NANO_Q8MV_PC_CHILD_DIR", tmp_dir_s.c_str(), 1);
-            setenv("NANO_Q8MV_PC_CHILD_UB", ub_str.c_str(), 1);
-            setenv("NANO_Q8MV_PC_CHILD_DEV", dev_sig, 1);
-            setenv("NANO_Q8MV_PC_CHILD_NGL", ngl_str.c_str(), 1);
-            if (expect) {
-                setenv("NANO_Q8MV_PC_CHILD_EXPECT", expect, 1);
-            } else {
-                unsetenv("NANO_Q8MV_PC_CHILD_EXPECT");
+            if (result < 0 && errno != EINTR) {
+                return false;
             }
-            for (const auto & kv : envs) {
-                if (kv.v == nullptr) {
-                    unsetenv(kv.k);
-                } else {
-                    setenv(kv.k, kv.v, 1);
-                }
+            if (std::chrono::steady_clock::now() >= deadline) {
+                kill(pid, SIGKILL);
+                while (waitpid(pid, &status, 0) < 0 && errno == EINTR) {}
+                return false;
             }
-            std::vector<char> exe_buf(g_self_exe_path.begin(), g_self_exe_path.end());
-            exe_buf.push_back('\0');
-            char * const argv_c[] = { exe_buf.data(), nullptr };
-            execv(exe_buf.data(), argv_c);
-            _exit(127);
+            std::this_thread::sleep_for(std::chrono::milliseconds(10));
         }
-        int status = 0;
-        if (waitpid(pid, &status, 0) < 0) {
-            return false;
-        }
-        return WIFEXITED(status) && WEXITSTATUS(status) == 0;
 #endif
     };
 
