@@ -16965,6 +16965,7 @@ struct test_nano_mmid2 : public test_mul_mat_id {
     void initialize_tensors(ggml_context * ctx) override {
         init_mul_mat_id_ids(ctx, n_mats, false);
         std::vector<bool> used((size_t) n_mats, false);
+        std::vector<int> hits(n_mats, 0);
         const int64_t col_off = ids_offset ? 1 : 0;
         const bool oob_skip   = (type_a == GGML_TYPE_AIF25_V3 || type_a == GGML_TYPE_AIF25_V3_128);
         for (ggml_tensor * t = ggml_get_first_tensor(ctx); t != nullptr; t = ggml_get_next_tensor(ctx, t)) {
@@ -17025,10 +17026,28 @@ struct test_nano_mmid2 : public test_mul_mat_id {
                                 GGML_ASSERT(std::find(first, first + i, e) == first + i);
                             }
                             used[(size_t) e] = true;
+                            ++hits[e];
                         }
                     }
                 }
             }
+        }
+        if (mode == MODE_PERF && getenv("GGML_TEST_SEED")) {
+            // Seeded redraws repeat this histogram. Count logical weight passes separately from measured DRAM traffic.
+            const int per_pass = expected_fire_idx == 5 ? 8 : 4;
+            int passes = 0;
+            std::vector<int> histogram(n + 1, 0);
+            for (int count : hits) {
+                GGML_ASSERT(count <= n);
+                ++histogram[count];
+                passes += (count + per_pass - 1) / per_pass;
+            }
+            std::string counts;
+            for (int i = 1; i <= n; ++i) {
+                counts += (i == 1 ? "" : ",") + std::to_string(histogram[i]);
+            }
+            fprintf(stderr, "NM2ROUTES %s unique=%d hits_1_to_n=%s bytes_per_expert=%zu candidate_passes=%d\n",
+                    vars().c_str(), n_mats - histogram[0], counts.c_str(), out_tensor->src[0]->nb[2], expected_fire_idx < 0 ? -1 : passes);
         }
         if (initialize_all || mode == MODE_PERF) {
             std::fill(used.begin(), used.end(), true);
@@ -48997,10 +49016,8 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_perf() {
             return test_cases;
         }
         // [NANO-MMID2] GGML_TEST_AIV2_PERF=nano_mmid: routed-expert decode microbench matrix for LLAMA_NANO_MMID2=0 vs 1
-        // 512 experts top-10 at UP (K=768, M=4096, b=true) and DOWN (K=4096, M=768, b=false), N={1, 2, 4, 8},
-        // AIF25_V3 and MXFP4 with all 512 experts populated so reinit_perf_iter redraws valid routes every iteration.
         if (std::string(getenv("GGML_TEST_AIV2_PERF")) == "nano_mmid") {
-            for (int64_t n : { 1, 2, 4, 8 }) {
+            for (int64_t n = 1; n <= 8; ++n) {
                 for (auto km : std::vector<std::pair<int64_t, int64_t>>{ { 768, 4096 }, { 4096, 768 } }) {
                     test_cases.emplace_back(new test_nano_mmid2(GGML_TYPE_AIF25_V3, 512, 10, km.first == 768, km.second, n, km.first, 0, false, false, false, true));
                     test_cases.emplace_back(new test_nano_mmid2(GGML_TYPE_MXFP4,    512, 10, km.first == 768, km.second, n, km.first, 0, false, false, false, true));
