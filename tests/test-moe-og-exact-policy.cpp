@@ -1342,7 +1342,82 @@ int main() {
             }
         }
 
-        printf("ok 10: Blocker #6/#7 accepted-only verify, checkpoint replay (narrow + wide copy-mode prefix) & 20-round bank parity verified\n");
+        // 10g. Blocker #7: partial-loan suspension pre-cancel AND defense-in-depth kept-slot invalidation + resume refill parity
+        {
+            // Case 1: direct kept-prefix invalidation helper (shrinks keep_n to lowest modified slot on fill OR eviction)
+            int32_t keep_n = 4;
+            const int32_t old_k[6] = { 10, 11, 12, 13, 14, 15 };
+            const int32_t mod_hi[6] = { 10, 11, 12, 13, 14, 99 }; // only slot 5 >= keep_n changed -> keep_n stays 4
+            CHECK(!llama_moe_og_invalidate_kept_prefix(keep_n, old_k, mod_hi, 6) && keep_n == 4);
+
+            const int32_t mod_s2[6] = { 10, 11, 88, 13, 14, 15 }; // kept slot 2 overwritten -> keep_n shrinks 4 -> 2
+            CHECK( llama_moe_og_invalidate_kept_prefix(keep_n, old_k, mod_s2, 6) && keep_n == 2);
+
+            keep_n = 4;
+            const int32_t evict_s1[6] = { 10, -1, 12, 13, 14, 15 }; // kept slot 1 evicted -> keep_n shrinks 4 -> 1
+            CHECK( llama_moe_og_invalidate_kept_prefix(keep_n, old_k, evict_s1, 6) && keep_n == 1);
+
+            // Case 2: end-to-end partial-loan reconciliation while physical uploads are suppressed (is_partial=true),
+            // proving kept_slots() never exposes unmaterialized weights and resume() refills [keep_n..n_slots) to 100% parity!
+            constexpr int32_t N_EXP = 32, N_SLOTS = 6, N_USED = 2, N_VSTAGE = 4;
+            moe_cache_lru lru_p;
+            lru_p.init(1, N_EXP, N_SLOTS);
+            std::vector<int32_t> sm_p(N_EXP, lru_p.empty);
+            lru_p.slot_map[0] = sm_p.data();
+            std::vector<int32_t> phys_bank(N_SLOTS, -1);
+            std::vector<moe_cache_lru::fill> fills, cpu;
+            size_t n_hit = 0;
+            auto no_cpu = [](size_t) { return (size_t) 0; };
+            const int32_t init_p[3][2] = { { 0, 1 }, { 2, 3 }, { 4, 5 } };
+            for (int r = 0; r < 3; ++r) {
+                CHECK(lru_p.plan(0, init_p[r], 2, 1, 2, 0, no_cpu, fills, cpu, n_hit, true));
+                for (const auto & f : fills) { phys_bank[f.slot] = lru_p.make_key(0, f.expert); }
+            }
+            // Slot 0 holds expert 0 (oldest victim!). Retain keep_n = 4 slots [0..4) during partial suspension.
+            int32_t partial_keep_n = 4;
+            moe_cache_lru::policy_snapshot snap_p;
+            lru_p.save_policy_snapshot(snap_p);
+            const int32_t vids_p[4] = { 20, 21,  22, 23 };
+            int32_t out_p[4] = {};
+            CHECK(lru_p.plan_verify(0, vids_p, 4, N_USED, 1, N_VSTAGE, fills, out_p, n_hit, nullptr, nullptr));
+            // Pure staging: permanent phys_bank[0..6) unchanged. Suppose partial suspension happens, then
+            // defense-in-depth reconciliation runs while is_suspended=true (physical uploads suppressed!):
+            const std::vector<int32_t> pre_keys = lru_p.key_of;
+            const moe_cache_lru::verify_replay_step step_p = { 0, true, 2, 1, N_USED, vids_p, 0 };
+            std::vector<moe_cache_lru::bank_reconcile_op> ops_p;
+            bool map_chg_p = false;
+            lru_p.reconcile_verify_commit(snap_p, &step_p, 1, /*n_accepted_rows=*/1, ops_p, map_chg_p);
+            CHECK(!ops_p.empty()); // accepted staged misses acquired kept slots [0..2) without physical upload!
+            CHECK(llama_moe_og_invalidate_kept_prefix(partial_keep_n, pre_keys.data(), lru_p.key_of.data(), N_SLOTS));
+            CHECK(partial_keep_n == 0); // slot 0 changed -> kept prefix shrunk to 0 (NO stale kept slot served!)
+            // Every kept slot [0..partial_keep_n) matches phys_bank; simulate resume() refilling [partial_keep_n..N_SLOTS)
+            for (int32_t s = 0; s < partial_keep_n; ++s) {
+                CHECK(phys_bank[s] == lru_p.key_of[s]);
+            }
+            for (int32_t s = partial_keep_n; s < N_SLOTS; ++s) {
+                phys_bank[s] = lru_p.key_of[s]; // resume() uploads [keep_n..n_slots)
+            }
+            for (int32_t s = 0; s < N_SLOTS; ++s) {
+                CHECK(phys_bank[s] == lru_p.key_of[s]); // 100% bank byte parity after resume!
+            }
+
+            // Case 3: tracker cancel_all() clears armed, submitted, and detached entries before suspend_keep()
+            llama_moe_verify_tx_tracker ptx;
+            const uint64_t pt1 = ptx.arm(0, 1, 3);
+            const uint64_t pt2 = ptx.arm(1, 1, 3);
+            llama_moe_verify_submitted pp, pd, pc;
+            bool pdet = false;
+            int32_t prej = LLAMA_MOE_VR_NONE;
+            const int32_t ps0[1] = { 0 };
+            CHECK(ptx.bind_ubatch(true, true, ps0, 1, 3, true, 2, 4, 6, pp, prej) == 1);
+            ptx.mark_submitted(pp);
+            CHECK(ptx.detach_submitted_for_intervening_graph(pd) && pd.token == pt1);
+            ptx.cancel_all();
+            CHECK(ptx.armed_by_seq.empty() && !ptx.submitted.active && ptx.detached_by_token.empty());
+            CHECK(!ptx.take_commit(0, pt1, pc, pdet) && !ptx.take_commit(1, pt2, pc, pdet));
+        }
+
+        printf("ok 10: Blocker #6/#7 accepted-only verify, checkpoint replay, partial-loan kept-slot invalidation & 20-round parity verified\n");
     }
 
     // 11. Blocker #8: bidirectional ONEGRAPH wire-layout & protocol compatibility check

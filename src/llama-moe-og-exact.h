@@ -185,6 +185,27 @@ static inline bool llama_moe_og_should_observe_heat(bool exact_exec, int64_t pla
     return exact_exec && plan_tok >= 1 && plan_tok <= 8;
 }
 
+// Blocker #7: when reconciliation or rollback alters ANY slot `s` (fill OR eviction) while a bank group
+// is partially suspended (`is_partial`, retained prefix `[0..keep_n_ig)`), shrink `keep_n_ig` to the lowest
+// modified slot so `kept_slots()` NEVER exposes unmaterialized/stale weights and `resume()` refills `[keep_n_ig..n_slots)`.
+static inline bool llama_moe_og_invalidate_kept_prefix(
+        int32_t       & keep_n_ig,
+        const int32_t * old_key_of,
+        const int32_t * new_key_of,
+        int32_t         n_slots) {
+    if (keep_n_ig <= 0 || !old_key_of || !new_key_of || n_slots <= 0) {
+        return false;
+    }
+    const int32_t lim = keep_n_ig < n_slots ? keep_n_ig : n_slots;
+    for (int32_t s = 0; s < lim; ++s) {
+        if (old_key_of[s] != new_key_of[s]) {
+            keep_n_ig = s;
+            return true;
+        }
+    }
+    return false;
+}
+
 // Per-projection bank geometry for complete non-overlapping copy span & source-identity validation (Blocker #2/#3).
 static constexpr int32_t LLAMA_MOE_OG_EXACT_MAX_BANKS = 3;
 
@@ -505,6 +526,13 @@ struct llama_moe_verify_tx_tracker {
             return true;
         }
         return false;
+    }
+
+    // Blocker #7: cancel all armed, active submitted, and detached verify transactions before cache suspension/resize.
+    void cancel_all() {
+        armed_by_seq.clear();
+        submitted = {};
+        detached_by_token.clear();
     }
 };
 

@@ -135,6 +135,7 @@ public:
     void          og_exact_verify_submit(int32_t seq_id, uint64_t token, int32_t n_guaranteed, int32_t n_total,
             int32_t n_skip_prefix = 0, bool is_replay = false);
     void          og_exact_verify_detach(int32_t seq_id, uint64_t token);
+    void          og_exact_verify_cancel_all();
     void          og_exact_verify_commit(int32_t seq_id, uint64_t token, int32_t n_accepted_rows);
     void          og_exact_verify_note_unsupported(int32_t reason, int32_t n_tokens, int32_t n_guaranteed, int32_t n_used);
     void          og_prepare();

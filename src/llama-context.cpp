@@ -12235,12 +12235,14 @@ bool llama_context::ink_stream_take(uint32_t n_tokens, llama_seq_id seq) {
         if (force >= 0) {
             keep = std::min(bank, (size_t) force << 20);
         }
+        moe_verify_tx.cancel_all(); // Blocker #7: synchronize verify tracker with partial-loan pre-cancel
         lent = moe_cache->suspend_keep(keep);
         LLAMA_LOG_WARN("%s: [PLOAN] take: keep %.0f of %.0f MiB, lent %.0f MiB (need est %.0f MiB for %u tokens; rung %u rows, "
                 "reserve %.0f MiB %s, KV %.0f MiB, free %.0f MiB%s)\n", __func__, moe_cache->kept_bytes()/1048576.0, bank/1048576.0,
                 lent/1048576.0, need == SIZE_MAX ? -1.0 : need/1048576.0, n_tokens, rung, est == SIZE_MAX ? -1.0 : est/1048576.0,
                 src, kv_more/1048576.0, free/1048576.0, force >= 0 ? ", LLAMA_INK_PLOAN_KEEP_MIB" : "");
     } else {
+        moe_verify_tx.cancel_all(); // Blocker #7: synchronize verify tracker with full suspension pre-cancel
         lent = moe_cache ? moe_cache->suspend() : 0;
     }
     sched_need_reserve = true; // any graph built so far reads the banks: rebuild (the resize path drops the old graphs)

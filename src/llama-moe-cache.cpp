@@ -2385,14 +2385,20 @@ struct llama_moe_cache::impl {
         }
         std::vector<moe_cache_lru::bank_reconcile_op> ops;
         uint64_t dummy_slots = 0, dummy_bytes = 0;
-        for (group & g : groups) {
+        for (size_t ig = 0; ig < groups.size(); ++ig) {
+            group & g = groups[ig];
             if (!g.verify_pre_snap.valid) {
                 continue;
             }
+            const std::vector<int32_t> pre_keys = g.lru.key_of;
             bool map_changed = false;
             g.lru.rollback_verify_to_snapshot(g.verify_pre_snap, ops, map_changed);
             g.verify_pre_snap.valid = false;
-            if (!any_err) {
+            if (is_suspended) {
+                if (is_partial && ig < keep_n.size()) {
+                    llama_moe_og_invalidate_kept_prefix(keep_n[ig], pre_keys.data(), g.lru.key_of.data(), g.n_slots);
+                }
+            } else if (!any_err) {
                 og_exact_verify_upload_ops(g, ops, dummy_slots, dummy_bytes);
             }
             if (map_changed) {
@@ -2417,6 +2423,56 @@ struct llama_moe_cache::impl {
         }
         pending_verify_tx.clear();
         has_pending_verify_tx.store(false, std::memory_order_release);
+    }
+
+    // Blocker #7: explicitly cancel ALL active and detached verify transactions BEFORE suspension, partial-loan
+    // retained-range selection, or bank resize. Rolls back & physically materializes any borrowed permanent slots
+    // while banks are still active/unsuspended (or shrinks keep_n if already partially suspended).
+    void og_exact_verify_cancel_all() {
+        if (!submitted_verify_active.load(std::memory_order_acquire) &&
+                !has_pending_verify_tx.load(std::memory_order_acquire) &&
+                !has_detached_verify_tx.load(std::memory_order_acquire)) {
+            return;
+        }
+        const og_guard og_lock = og_hold(false);
+        submitted_verify_seq_id      = -1;
+        submitted_verify_gen         = 0;
+        submitted_verify_skip_prefix = 0;
+        submitted_verify_is_replay   = false;
+        submitted_verify_active.store(false, std::memory_order_release);
+
+        bool any_err = false;
+        for (const auto & p : og_devs) {
+            if (p && p->has_error()) { any_err = true; break; }
+        }
+        std::vector<moe_cache_lru::bank_reconcile_op> ops;
+        uint64_t dummy_slots = 0, dummy_bytes = 0;
+        for (size_t ig = 0; ig < groups.size(); ++ig) {
+            group & g = groups[ig];
+            if (!g.verify_pre_snap.valid) {
+                continue;
+            }
+            const std::vector<int32_t> pre_keys = g.lru.key_of;
+            bool map_changed = false;
+            g.lru.rollback_verify_to_snapshot(g.verify_pre_snap, ops, map_changed);
+            g.verify_pre_snap.valid = false;
+            if (is_suspended) {
+                if (is_partial && ig < keep_n.size()) {
+                    llama_moe_og_invalidate_kept_prefix(keep_n[ig], pre_keys.data(), g.lru.key_of.data(), g.n_slots);
+                }
+            } else if (!any_err) {
+                og_exact_verify_upload_ops(g, ops, dummy_slots, dummy_bytes);
+            }
+            if (map_changed) {
+                if (llama_moe_og * dev_og = og_for_dev(g.id)) {
+                    dev_og->mark_dirty();
+                }
+            }
+        }
+        pending_verify_tx.clear();
+        has_pending_verify_tx.store(false, std::memory_order_release);
+        detached_verify_txs.clear();
+        has_detached_verify_tx.store(false, std::memory_order_release);
     }
 
     // B5 + Blocker #5/#6: drain submitted GPU work and host worker via og_hold BEFORE checking empty,
@@ -2483,6 +2539,7 @@ struct llama_moe_cache::impl {
                 if (group_steps[ig].empty()) {
                     continue;
                 }
+                const std::vector<int32_t> pre_keys = g.lru.key_of;
                 bool map_changed = false;
                 g.lru.reconcile_verify_commit_detached(
                         group_steps[ig].data(),
@@ -2490,7 +2547,14 @@ struct llama_moe_cache::impl {
                         n_accepted_rows,
                         ops,
                         map_changed);
-                og_exact_verify_upload_ops(g, ops, reconciled_slots, reconciled_bytes);
+                if (is_suspended) {
+                    if (is_partial && ig < keep_n.size()) {
+                        // Blocker #7: invalidate any retained prefix slot whose ownership changed without materialization
+                        llama_moe_og_invalidate_kept_prefix(keep_n[ig], pre_keys.data(), g.lru.key_of.data(), g.n_slots);
+                    }
+                } else {
+                    og_exact_verify_upload_ops(g, ops, reconciled_slots, reconciled_bytes);
+                }
                 if (map_changed) {
                     if (llama_moe_og * dev_og = og_for_dev(g.id)) {
                         dev_og->mark_dirty();
@@ -2584,6 +2648,7 @@ struct llama_moe_cache::impl {
                 if (!g.verify_pre_snap.valid) {
                     continue;
                 }
+                const std::vector<int32_t> pre_keys = g.lru.key_of;
                 bool map_changed = false;
                 g.lru.reconcile_verify_commit(
                         g.verify_pre_snap,
@@ -2594,7 +2659,14 @@ struct llama_moe_cache::impl {
                         map_changed);
                 g.verify_pre_snap.valid = false;
 
-                og_exact_verify_upload_ops(g, ops, reconciled_slots, reconciled_bytes);
+                if (is_suspended) {
+                    if (is_partial && ig < keep_n.size()) {
+                        // Blocker #7: invalidate any retained prefix slot whose ownership changed without materialization
+                        llama_moe_og_invalidate_kept_prefix(keep_n[ig], pre_keys.data(), g.lru.key_of.data(), g.n_slots);
+                    }
+                } else {
+                    og_exact_verify_upload_ops(g, ops, reconciled_slots, reconciled_bytes);
+                }
                 if (map_changed) {
                     if (llama_moe_og * dev_og = og_for_dev(g.id)) {
                         dev_og->mark_dirty();
@@ -4189,6 +4261,8 @@ struct llama_moe_cache::impl {
     }
 
     size_t suspend_keep(size_t keep_bytes) {
+        // Blocker #7: cancel & materialize any rolled-back verify borrows BEFORE selecting retained ranges!
+        og_exact_verify_cancel_all();
         device * one = nullptr;
         int n_dev = 0;
         for (device & d : devices) {
@@ -4276,7 +4350,8 @@ struct llama_moe_cache::impl {
     }
 
     size_t suspend() {
-        og_exact_verify_detach(-1, 0);
+        // Blocker #7: explicitly cancel any outstanding verify transactions before full suspension.
+        og_exact_verify_cancel_all();
         if (ploan_on && is_suspended && !is_partial) { // port: PLOAN only, off = the cand base's path
             return 0;
         }
@@ -4698,6 +4773,8 @@ struct llama_moe_cache::impl {
             return false;
         }
         nowait_drain();
+        // Blocker #7: clear any pending/detached verify transactions before rebuilding bank slots.
+        og_exact_verify_cancel_all();
         const og_guard og_lock = og_hold(true); // fork (ONEGRAPH): no-op unless on
         int32_t n_dev = 0;
         for (const device & d : devices) {
@@ -5740,6 +5817,10 @@ void llama_moe_cache::og_exact_verify_submit(int32_t seq_id, uint64_t token, int
 
 void llama_moe_cache::og_exact_verify_detach(int32_t seq_id, uint64_t token) {
     pimpl->og_exact_verify_detach(seq_id, token);
+}
+
+void llama_moe_cache::og_exact_verify_cancel_all() {
+    pimpl->og_exact_verify_cancel_all();
 }
 
 void llama_moe_cache::og_exact_verify_commit(int32_t seq_id, uint64_t token, int32_t n_accepted_rows) {
