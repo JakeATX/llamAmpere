@@ -967,7 +967,15 @@ int main() {
         CHECK(offsetof(ggml_moe_og_rec, done)  == 288);
         CHECK(sizeof(ggml_moe_og_ring)         == 445504);
         CHECK(GGML_MOE_OG_CTRL_BYTES           == 64);
-        CHECK(GGML_MOE_OG_CTRL_BYTES_EXACT     == 128);
+        CHECK(GGML_MOE_OG_CTRL_BYTES_EXACT     == 192);
+        // Blocker #1: prove WAIT_UP and concurrent down-copy (phase=1) control words are strictly disjoint
+        CHECK((GGML_MOE_OG_CTRL_MASK_WAIT_UP_W & (GGML_MOE_OG_CTRL_MASK_COPY_P1_R | GGML_MOE_OG_CTRL_MASK_COPY_P1_W)) == 0ULL);
+        CHECK((GGML_MOE_OG_CTRL_MASK_COPY_P1_W & (GGML_MOE_OG_CTRL_MASK_WAIT_UP_R | GGML_MOE_OG_CTRL_MASK_WAIT_UP_W)) == 0ULL);
+        CHECK(GGML_MOE_OG_CTRL_CTA_P0 != GGML_MOE_OG_CTRL_N_MISS && GGML_MOE_OG_CTRL_CTA_P1 != GGML_MOE_OG_CTRL_N_MISS);
+        CHECK(GGML_MOE_OG_CTRL_CTA_P0 != GGML_MOE_OG_CTRL_CTA_P1);
+        CHECK(GGML_MOE_OG_CTRL_UP_VERDICT != GGML_MOE_OG_CTRL_DN_VERDICT && GGML_MOE_OG_CTRL_UP_VERDICT != GGML_MOE_OG_CTRL_STATE);
+        CHECK(GGML_MOE_OG_CTRL_UP_COV != GGML_MOE_OG_CTRL_DN_COV);
+        CHECK((size_t) (GGML_MOE_OG_CTRL_T_JOIN_UP + 1) * sizeof(uint64_t) <= GGML_MOE_OG_CTRL_BYTES_EXACT);
         CHECK(sizeof(ggml_moe_og_rec_ext)      == 272);
         CHECK(sizeof(ggml_moe_og_exact_ext)    == 17472);
 
@@ -1022,13 +1030,15 @@ int main() {
         CHECK(out_ext.flags == GGML_MOE_OG_REC_VERIFY && out_ext.n_guaranteed == 2);
 
         // 11d. Bidirectional compatibility validator matrix:
-        // Exact v2 match passes; ANY mismatch (old Turn-2 7232/462912, 64B exact ctrl, wrong version, missing ext) rejects!
-        CHECK( ggml_moe_og_proto_v2_compatible(GGML_MOE_OG_PROTO_VERSION, 6960, 445504, 17472, 64, 128) == 1);
-        CHECK( ggml_moe_og_proto_v2_compatible(1,                         6960, 445504, 17472, 64, 128) == 0); // old version
-        CHECK( ggml_moe_og_proto_v2_compatible(GGML_MOE_OG_PROTO_VERSION, 7232, 462912, 17472, 64, 128) == 0); // mismatched Turn-2 rec/ring
-        CHECK( ggml_moe_og_proto_v2_compatible(GGML_MOE_OG_PROTO_VERSION, 6960, 445504, 0,     64, 128) == 0); // missing ext
-        CHECK( ggml_moe_og_proto_v2_compatible(GGML_MOE_OG_PROTO_VERSION, 6960, 445504, 17472, 64,  64) == 0); // 64 B exact ctrl rejected
-        CHECK( ggml_moe_og_proto_v2_compatible(GGML_MOE_OG_PROTO_VERSION, 6960, 445504, 17472, 128, 128) == 0); // altered legacy ctrl rejected
+        // Exact v2 match passes; ANY mismatch (old rec/ring, old 128B exact ctrl, 64B exact ctrl, wrong version, missing ext) rejects!
+        const size_t ext_sz = sizeof(ggml_moe_og_exact_ext);
+        CHECK( ggml_moe_og_proto_v2_compatible(GGML_MOE_OG_PROTO_VERSION, 6960, 445504, ext_sz, 64, GGML_MOE_OG_CTRL_BYTES_EXACT) == 1);
+        CHECK( ggml_moe_og_proto_v2_compatible(1,                         6960, 445504, ext_sz, 64, GGML_MOE_OG_CTRL_BYTES_EXACT) == 0); // old version
+        CHECK( ggml_moe_og_proto_v2_compatible(GGML_MOE_OG_PROTO_VERSION, 7232, 462912, ext_sz, 64, GGML_MOE_OG_CTRL_BYTES_EXACT) == 0); // mismatched rec/ring
+        CHECK( ggml_moe_og_proto_v2_compatible(GGML_MOE_OG_PROTO_VERSION, 6960, 445504, 0,      64, GGML_MOE_OG_CTRL_BYTES_EXACT) == 0); // missing ext
+        CHECK( ggml_moe_og_proto_v2_compatible(GGML_MOE_OG_PROTO_VERSION, 6960, 445504, ext_sz, 64,  64) == 0); // 64 B exact ctrl rejected
+        CHECK( ggml_moe_og_proto_v2_compatible(GGML_MOE_OG_PROTO_VERSION, 6960, 445504, ext_sz, 64, 128) == 0); // old 128 B exact ctrl rejected
+        CHECK( ggml_moe_og_proto_v2_compatible(GGML_MOE_OG_PROTO_VERSION, 6960, 445504, ext_sz, 128, GGML_MOE_OG_CTRL_BYTES_EXACT) == 0); // altered legacy ctrl rejected
 
         printf("ok 11: Blocker #8 bidirectional ONEGRAPH wire layout (6960/288/445504/64) & v2 handshake verified\n");
     }

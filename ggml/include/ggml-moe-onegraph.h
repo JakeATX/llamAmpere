@@ -192,12 +192,70 @@ struct ggml_moe_og_ring {
 //   Legacy modes 0..1 require at least GGML_MOE_OG_CTRL_BYTES (64 B = 8 x u64):
 //     [0] sequence counter, [1] current lookup seq, [2] state (0 all hits, 1 served miss, 2 error/timeout),
 //     [3] legacy PF seq, [4] legacy PF stamp
-//   Exact-PF modes 2..6 require at least GGML_MOE_OG_CTRL_BYTES_EXACT (128 B = 16 x u64):
-//     [4] exact-PF t_up_done, [5] t_begin, [6] t_copy/t_cpdone, [7] (n_misses_u | cta_done<<32),
-//     [8] pre-clamp unresolved count, [9] t_arrive_up, [10] t_arrive_dn, [11] copied_descs_layer,
-//     [12] copied_bytes_layer, [13] (up_covered_experts | dn_covered_experts<<32), [14] exp_up_bytes, [15] exp_dn_bytes
+//   Exact-PF modes 2..6 require at least GGML_MOE_OG_CTRL_BYTES_EXACT (192 B = 24 x u64):
+//     Immutable after ev_up_done (written only by plan / copy(phase=0); read by WAIT_UP, copy(phase=1), finish):
+//       [1] seq, [3] up_verdict (0=all_hit, 1=up_ok, 2=fail), [4] t_up_done, [5] t_begin,
+//       [7] n_miss_l (pure u64 count), [8] n_bad_plan, [13] up_cov (pure u64), [14] exp_up_bytes, [15] exp_dn_bytes.
+//     Plan state [2]: written by plan (0/1/2), read by copy(p0/p1), finalized on failure by finish AFTER ev_done;
+//       NEVER read by WAIT_UP and NEVER written by copy(p0/p1).
+//     Phase-0 / whole-expert CTA counter [16]: zeroed by plan, incremented ONLY by copy(phase=0 or -1).
+//     Phase-1 (down) exclusive storage (written ONLY by copy(phase=1) after ev_up_done; NEVER touched by WAIT_UP;
+//       read by finish ONLY after ev_done):
+//       [6] t_copy_start/t_cpdone, [11] copied_descs_layer, [12] copied_bytes_layer,
+//       [17] cta_done_p1, [18] dn_verdict (0=all_hit, 1=dn_ok, 2=fail), [19] dn_cov (pure u64).
+//     Main-stream-only profiling timestamps (NEVER accessed by copy stream):
+//       [9] t_arrive_up, [10] t_arrive_dn, [20] t_join_up.
 #define GGML_MOE_OG_CTRL_BYTES       64
-#define GGML_MOE_OG_CTRL_BYTES_EXACT 128
+#define GGML_MOE_OG_CTRL_BYTES_EXACT 192
+
+#define GGML_MOE_OG_CTRL_SEQ_CTR      0
+#define GGML_MOE_OG_CTRL_SEQ          1
+#define GGML_MOE_OG_CTRL_STATE        2
+#define GGML_MOE_OG_CTRL_UP_VERDICT   3
+#define GGML_MOE_OG_CTRL_T_UP_DONE    4
+#define GGML_MOE_OG_CTRL_T_BEGIN      5
+#define GGML_MOE_OG_CTRL_T_CPDONE     6
+#define GGML_MOE_OG_CTRL_N_MISS       7
+#define GGML_MOE_OG_CTRL_N_BAD_PLAN   8
+#define GGML_MOE_OG_CTRL_T_ARRIVE_UP  9
+#define GGML_MOE_OG_CTRL_T_ARRIVE_DN 10
+#define GGML_MOE_OG_CTRL_DESCS       11
+#define GGML_MOE_OG_CTRL_BYTES_CP    12
+#define GGML_MOE_OG_CTRL_UP_COV      13
+#define GGML_MOE_OG_CTRL_EXP_UP      14
+#define GGML_MOE_OG_CTRL_EXP_DN      15
+#define GGML_MOE_OG_CTRL_CTA_P0      16
+#define GGML_MOE_OG_CTRL_CTA_P1      17
+#define GGML_MOE_OG_CTRL_DN_VERDICT  18
+#define GGML_MOE_OG_CTRL_DN_COV      19
+#define GGML_MOE_OG_CTRL_T_JOIN_UP   20
+
+// Bitmasks of ctrl[] word indices accessed concurrently after ev_up_done (must have zero R/W or W/W overlap).
+#define GGML_MOE_OG_CTRL_MASK_WAIT_UP_R ( \
+        (1ULL << GGML_MOE_OG_CTRL_SEQ) | \
+        (1ULL << GGML_MOE_OG_CTRL_UP_VERDICT) | \
+        (1ULL << GGML_MOE_OG_CTRL_N_MISS) | \
+        (1ULL << GGML_MOE_OG_CTRL_N_BAD_PLAN) | \
+        (1ULL << GGML_MOE_OG_CTRL_UP_COV))
+#define GGML_MOE_OG_CTRL_MASK_WAIT_UP_W ( \
+        (1ULL << GGML_MOE_OG_CTRL_T_JOIN_UP))
+#define GGML_MOE_OG_CTRL_MASK_COPY_P1_R ( \
+        (1ULL << GGML_MOE_OG_CTRL_SEQ) | \
+        (1ULL << GGML_MOE_OG_CTRL_STATE) | \
+        (1ULL << GGML_MOE_OG_CTRL_UP_VERDICT) | \
+        (1ULL << GGML_MOE_OG_CTRL_T_CPDONE) | \
+        (1ULL << GGML_MOE_OG_CTRL_N_MISS) | \
+        (1ULL << GGML_MOE_OG_CTRL_DESCS) | \
+        (1ULL << GGML_MOE_OG_CTRL_BYTES_CP) | \
+        (1ULL << GGML_MOE_OG_CTRL_UP_COV) | \
+        (1ULL << GGML_MOE_OG_CTRL_EXP_DN))
+#define GGML_MOE_OG_CTRL_MASK_COPY_P1_W ( \
+        (1ULL << GGML_MOE_OG_CTRL_T_CPDONE) | \
+        (1ULL << GGML_MOE_OG_CTRL_DESCS) | \
+        (1ULL << GGML_MOE_OG_CTRL_BYTES_CP) | \
+        (1ULL << GGML_MOE_OG_CTRL_CTA_P1) | \
+        (1ULL << GGML_MOE_OG_CTRL_DN_VERDICT) | \
+        (1ULL << GGML_MOE_OG_CTRL_DN_COV))
 
 #if defined(__cplusplus)
 static_assert(sizeof(struct ggml_moe_og_rec)       == 6960,   "ggml_moe_og_rec must preserve legacy 6960 B wire stride");
@@ -206,7 +264,11 @@ static_assert(sizeof(struct ggml_moe_og_ring)      == 445504, "ggml_moe_og_ring 
 static_assert(sizeof(struct ggml_moe_og_rec_ext)   == 272,    "ggml_moe_og_rec_ext ABI size check");
 static_assert(sizeof(struct ggml_moe_og_exact_ext) == 17472,  "ggml_moe_og_exact_ext ABI size check");
 static_assert(GGML_MOE_OG_CTRL_BYTES               == 64,     "legacy ctrl size must remain 64 B");
-static_assert(GGML_MOE_OG_CTRL_BYTES_EXACT         == 128,    "exact-PF ctrl size must be 128 B");
+static_assert(GGML_MOE_OG_CTRL_BYTES_EXACT         == 192,    "exact-PF ctrl size must be 192 B");
+static_assert((GGML_MOE_OG_CTRL_MASK_WAIT_UP_W & (GGML_MOE_OG_CTRL_MASK_COPY_P1_R | GGML_MOE_OG_CTRL_MASK_COPY_P1_W)) == 0ULL,
+        "WAIT_UP writes must be disjoint from concurrent copy(phase=1) accesses");
+static_assert((GGML_MOE_OG_CTRL_MASK_COPY_P1_W & (GGML_MOE_OG_CTRL_MASK_WAIT_UP_R | GGML_MOE_OG_CTRL_MASK_WAIT_UP_W)) == 0ULL,
+        "copy(phase=1) writes must be disjoint from concurrent WAIT_UP accesses");
 #endif
 
 static inline int ggml_moe_og_proto_v2_compatible(

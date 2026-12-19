@@ -75,16 +75,6 @@
 #include <unordered_map>
 #include <unordered_set>
 
-static __device__ __forceinline__ unsigned long long exact_ld_volatile_u64(const unsigned long long * p) {
-    unsigned long long v;
-#if defined(GGML_USE_HIP) || defined(GGML_USE_MUSA)
-    v = *(const volatile unsigned long long *) p;
-#else
-    asm volatile("ld.volatile.global.u64 %0, [%1];" : "=l"(v) : "l"(p) : "memory");
-#endif
-    return v;
-}
-
 static __device__ __forceinline__ unsigned long long exact_ld_acquire_sys_u64(const unsigned long long * p) {
     unsigned long long v;
 #if defined(GGML_USE_HIP) || defined(GGML_USE_MUSA)
@@ -377,10 +367,10 @@ static __global__ void k_moe_og_exact_plan(
 
     if (t == 0) {
         const unsigned long long t_begin = profile_on ? exact_now_ticks() : 0ULL;
-        const unsigned long long seq = ctrl[0] + 1ULL;
-        ctrl[0] = seq;
-        ctrl[1] = seq;
-        ctrl[5] = t_begin;
+        const unsigned long long seq = ctrl[GGML_MOE_OG_CTRL_SEQ_CTR] + 1ULL;
+        ctrl[GGML_MOE_OG_CTRL_SEQ_CTR] = seq;
+        ctrl[GGML_MOE_OG_CTRL_SEQ]     = seq;
+        ctrl[GGML_MOE_OG_CTRL_T_BEGIN] = t_begin;
         s_seq          = seq;
         s_n_upd        = 0;
         s_n_copy_rx    = 0;
@@ -425,16 +415,21 @@ static __global__ void k_moe_og_exact_plan(
         unsigned long long state = 0ULL;
         if (!miss) {
             const unsigned long long t_now = profile_on ? exact_now_ticks() : 0ULL;
-            ctrl[2]  = 0ULL;
-            ctrl[4]  = t_now;
-            ctrl[6]  = t_now;
-            ctrl[7]  = 0ULL;
-            ctrl[8]  = 0ULL;
-            ctrl[11] = 0ULL;
-            ctrl[12] = 0ULL;
-            ctrl[13] = 0ULL;
-            ctrl[14] = 0ULL;
-            ctrl[15] = 0ULL;
+            ctrl[GGML_MOE_OG_CTRL_STATE]      = 0ULL;
+            ctrl[GGML_MOE_OG_CTRL_UP_VERDICT] = 0ULL;
+            ctrl[GGML_MOE_OG_CTRL_T_UP_DONE]  = t_now;
+            ctrl[GGML_MOE_OG_CTRL_T_CPDONE]   = t_now;
+            ctrl[GGML_MOE_OG_CTRL_N_MISS]     = 0ULL;
+            ctrl[GGML_MOE_OG_CTRL_N_BAD_PLAN] = 0ULL;
+            ctrl[GGML_MOE_OG_CTRL_DESCS]      = 0ULL;
+            ctrl[GGML_MOE_OG_CTRL_BYTES_CP]   = 0ULL;
+            ctrl[GGML_MOE_OG_CTRL_UP_COV]     = 0ULL;
+            ctrl[GGML_MOE_OG_CTRL_EXP_UP]     = 0ULL;
+            ctrl[GGML_MOE_OG_CTRL_EXP_DN]     = 0ULL;
+            ctrl[GGML_MOE_OG_CTRL_CTA_P0]     = 0ULL;
+            ctrl[GGML_MOE_OG_CTRL_CTA_P1]     = 0ULL;
+            ctrl[GGML_MOE_OG_CTRL_DN_VERDICT] = 0ULL;
+            ctrl[GGML_MOE_OG_CTRL_DN_COV]     = 0ULL;
             if (st != nullptr) {
                 st->layers_begun   += 1ULL;
                 st->layers_all_hit += 1ULL;
@@ -464,15 +459,19 @@ static __global__ void k_moe_og_exact_plan(
             s_state     = state;
             s_n_upd     = state == 1ULL ? max(0, min(exact_ld_relaxed_sys_i32(&rec->n_upd),  GGML_MOE_OG_MAX_UPD))  : 0;
             s_n_copy_rx = state == 1ULL ? max(0, min(exact_ld_relaxed_sys_i32(&rec->n_copy), GGML_MOE_OG_MAX_COPY)) : 0;
-            ctrl[2]     = state;
-            // ctrl[7] low 32 = distinct misses this layer; high 32 = 0 (cta_done counter for exact_copy)
-            ctrl[7]     = (unsigned long long) (uint32_t) n_misses_u;
-            ctrl[8]     = 0ULL;
-            ctrl[11]    = 0ULL;
-            ctrl[12]    = 0ULL;
-            ctrl[13]    = 0ULL;
-            ctrl[14]    = 0ULL;
-            ctrl[15]    = 0ULL;
+            ctrl[GGML_MOE_OG_CTRL_STATE]      = state;
+            ctrl[GGML_MOE_OG_CTRL_UP_VERDICT] = 2ULL; // fail-closed until phase-0 / whole-expert copy verifies up coverage
+            ctrl[GGML_MOE_OG_CTRL_N_MISS]     = (unsigned long long) (uint32_t) n_misses_u; // immutable after plan
+            ctrl[GGML_MOE_OG_CTRL_N_BAD_PLAN] = 0ULL;
+            ctrl[GGML_MOE_OG_CTRL_DESCS]      = 0ULL;
+            ctrl[GGML_MOE_OG_CTRL_BYTES_CP]   = 0ULL;
+            ctrl[GGML_MOE_OG_CTRL_UP_COV]     = 0ULL;
+            ctrl[GGML_MOE_OG_CTRL_EXP_UP]     = 0ULL;
+            ctrl[GGML_MOE_OG_CTRL_EXP_DN]     = 0ULL;
+            ctrl[GGML_MOE_OG_CTRL_CTA_P0]     = 0ULL;
+            ctrl[GGML_MOE_OG_CTRL_CTA_P1]     = 0ULL;
+            ctrl[GGML_MOE_OG_CTRL_DN_VERDICT] = 2ULL; // fail-closed until phase-1 / whole-expert copy verifies down coverage
+            ctrl[GGML_MOE_OG_CTRL_DN_COV]     = 0ULL;
             if (st != nullptr) {
                 st->layers_begun     += 1ULL;
                 st->layers_with_miss += 1ULL;
@@ -571,18 +570,22 @@ static __global__ void k_moe_og_exact_plan(
             if (s_state == 1ULL && st != nullptr) {
                 st->errors += 1ULL;
             }
-            ctrl[2]  = 2ULL; // abort k_moe_og_exact_copy and mark error for finish_up / finish
-            ctrl[8]  = (unsigned long long) (uint32_t) (n_bad_u > 0 ? n_bad_u : n_misses_u);
-            ctrl[13] = 0ULL;
-            ctrl[14] = s_exp_up_bytes;
-            ctrl[15] = s_exp_dn_bytes;
+            ctrl[GGML_MOE_OG_CTRL_STATE]      = 2ULL; // abort k_moe_og_exact_copy and mark error for finish
+            ctrl[GGML_MOE_OG_CTRL_UP_VERDICT] = 2ULL;
+            ctrl[GGML_MOE_OG_CTRL_DN_VERDICT] = 2ULL;
+            ctrl[GGML_MOE_OG_CTRL_N_BAD_PLAN] = (unsigned long long) (uint32_t) (n_bad_u > 0 ? n_bad_u : n_misses_u);
+            ctrl[GGML_MOE_OG_CTRL_UP_COV]     = 0ULL;
+            ctrl[GGML_MOE_OG_CTRL_DN_COV]     = 0ULL;
+            ctrl[GGML_MOE_OG_CTRL_EXP_UP]     = s_exp_up_bytes;
+            ctrl[GGML_MOE_OG_CTRL_EXP_DN]     = s_exp_dn_bytes;
         } else {
-            ctrl[8]  = 0ULL;
-            ctrl[13] = 0ULL;
-            ctrl[14] = s_exp_up_bytes;
-            ctrl[15] = s_exp_dn_bytes;
+            ctrl[GGML_MOE_OG_CTRL_N_BAD_PLAN] = 0ULL;
+            ctrl[GGML_MOE_OG_CTRL_UP_COV]     = 0ULL;
+            ctrl[GGML_MOE_OG_CTRL_DN_COV]     = 0ULL;
+            ctrl[GGML_MOE_OG_CTRL_EXP_UP]     = s_exp_up_bytes;
+            ctrl[GGML_MOE_OG_CTRL_EXP_DN]     = s_exp_dn_bytes;
             // Record copy-phase start timestamp right before k_moe_og_exact_copy launches (only when profiling).
-            ctrl[6]  = profile_on ? exact_now_ticks() : 0ULL;
+            ctrl[GGML_MOE_OG_CTRL_T_CPDONE]   = profile_on ? exact_now_ticks() : 0ULL;
         }
     }
     __syncthreads();
@@ -627,12 +630,15 @@ static __global__ void k_moe_og_exact_copy(
     __shared__ unsigned long long s_copy[GGML_MOE_OG_MAX_COPY * 3];
     __shared__ int s_n_copy;
 
-    const unsigned long long state = ctrl[2];
+    const unsigned long long state = ctrl[GGML_MOE_OG_CTRL_STATE];
     if (state != 1ULL) {
-        return; // all hits (0) or timeout (2): exit immediately, zero PCIe traffic
+        return; // all hits (0) or plan error/timeout (2): exit immediately, zero PCIe traffic
+    }
+    if (phase == 1 && ctrl[GGML_MOE_OG_CTRL_UP_VERDICT] != 1ULL) {
+        return; // phase 0 failed before ev_up_done: skip phase 1 cleanly (dn_verdict stays 2)
     }
 
-    const unsigned long long seq = ctrl[1];
+    const unsigned long long seq = ctrl[GGML_MOE_OG_CTRL_SEQ];
     const ggml_moe_og_rec * rec = &ring->rec[seq % GGML_MOE_OG_RING];
     const int t = threadIdx.x;
 
@@ -705,24 +711,26 @@ static __global__ void k_moe_og_exact_copy(
     if (t == 0) {
         // Ensure all VRAM writes from this CTA are visible before signaling completion.
         __threadfence();
-        unsigned int * cta_done_ptr = ((unsigned int *) (ctrl + 7)) + 1;
-        const unsigned int prev = atomicAdd(cta_done_ptr, 1u);
-        if (prev + 1u == (unsigned int) gridDim.x) {
-            const unsigned long long t_done = profile_on ? exact_now_ticks() : 0ULL;
-            const uint32_t n_miss_l = (uint32_t) (exact_ld_volatile_u64(ctrl + 7) & 0xffffffffULL);
+        // Separate per-phase CTA counters (ctrl[CTA_P0] vs ctrl[CTA_P1]) never share storage with ctrl[N_MISS].
+        unsigned long long * cta_done_ptr = (phase == 1)
+                ? (ctrl + GGML_MOE_OG_CTRL_CTA_P1)
+                : (ctrl + GGML_MOE_OG_CTRL_CTA_P0);
+        const unsigned long long prev = atomicAdd(cta_done_ptr, 1ULL);
+        if (prev + 1ULL == (unsigned long long) gridDim.x) {
+            const unsigned long long t_done   = profile_on ? exact_now_ticks() : 0ULL;
+            const unsigned long long n_miss_l = ctrl[GGML_MOE_OG_CTRL_N_MISS];
             ggml_moe_og_exact_stats * st = (ggml_moe_og_exact_stats *) (uintptr_t) ring->exact_stats_ptr;
             if (phase == 0) {
-                // Phase 0 (up/gate) finished: validate independent up-phase physical byte coverage BEFORE
-                // signaling ev_up_done, reset cta_done for phase 1 (down), and record t_up_done.
-                *(volatile unsigned int *) cta_done_ptr = 0u;
-                const unsigned long long exp_up = ctrl[14];
-                const bool up_ok = (phase_descs > 0ULL && exp_up > 0ULL && phase_bytes == exp_up);
-                ctrl[4]  = t_done;
-                ctrl[11] = phase_descs;
-                ctrl[12] = phase_bytes;
-                ctrl[13] = up_ok ? (unsigned long long) n_miss_l : 0ULL;
+                // Phase 0 (up/gate) finished BEFORE ev_up_done: publish immutable up_verdict & up_cov.
+                // Never writes ctrl[STATE]; phase 1 and finish_up only read these immutable fields after ev_up_done.
+                const unsigned long long exp_up = ctrl[GGML_MOE_OG_CTRL_EXP_UP];
+                const bool up_ok = (phase_descs > 0ULL && exp_up > 0ULL && phase_bytes == exp_up && n_miss_l > 0ULL);
+                ctrl[GGML_MOE_OG_CTRL_T_UP_DONE]  = t_done;
+                ctrl[GGML_MOE_OG_CTRL_DESCS]      = phase_descs;
+                ctrl[GGML_MOE_OG_CTRL_BYTES_CP]   = phase_bytes;
+                ctrl[GGML_MOE_OG_CTRL_UP_COV]     = up_ok ? n_miss_l : 0ULL;
+                ctrl[GGML_MOE_OG_CTRL_UP_VERDICT] = up_ok ? 1ULL : 2ULL;
                 if (!up_ok) {
-                    ctrl[2] = 2ULL;
                     if (*(volatile unsigned long long *) &ring->error == 0ULL) {
                         *(volatile unsigned long long *) &ring->error = seq;
                     }
@@ -735,29 +743,32 @@ static __global__ void k_moe_og_exact_copy(
                 }
             } else {
                 // Phase -1 (whole expert) or Phase 1 (down): validate independent down (or whole-expert)
-                // physical coverage and derive completed-expert count directly from verified coverage.
-                const unsigned long long t_start = ctrl[6];
-                ctrl[6] = t_done;
-                const unsigned long long layer_descs = (phase == 1 ? ctrl[11] : 0ULL) + phase_descs;
-                const unsigned long long layer_bytes = (phase == 1 ? ctrl[12] : 0ULL) + phase_bytes;
-                ctrl[11] = layer_descs;
-                ctrl[12] = layer_bytes;
-                uint32_t completed_experts = 0u;
+                // physical coverage using phase-1 exclusive storage (ZERO writes to WAIT_UP fields).
+                const unsigned long long t_start = ctrl[GGML_MOE_OG_CTRL_T_CPDONE];
+                ctrl[GGML_MOE_OG_CTRL_T_CPDONE] = t_done;
+                const unsigned long long layer_descs = (phase == 1 ? ctrl[GGML_MOE_OG_CTRL_DESCS]    : 0ULL) + phase_descs;
+                const unsigned long long layer_bytes = (phase == 1 ? ctrl[GGML_MOE_OG_CTRL_BYTES_CP] : 0ULL) + phase_bytes;
+                ctrl[GGML_MOE_OG_CTRL_DESCS]    = layer_descs;
+                ctrl[GGML_MOE_OG_CTRL_BYTES_CP] = layer_bytes;
+                unsigned long long completed_experts = 0ULL;
                 if (phase == 1) {
-                    const unsigned long long exp_dn = ctrl[15];
-                    const bool dn_ok = (phase_descs > 0ULL && exp_dn > 0ULL && phase_bytes == exp_dn);
-                    const uint32_t up_cov = (uint32_t) (ctrl[13] & 0xffffffffULL);
-                    const uint32_t dn_cov = dn_ok ? n_miss_l : 0u;
-                    ctrl[13] = (unsigned long long) up_cov | ((unsigned long long) dn_cov << 32);
-                    completed_experts = (up_cov == n_miss_l && dn_cov == n_miss_l) ? n_miss_l : 0u;
+                    const unsigned long long exp_dn = ctrl[GGML_MOE_OG_CTRL_EXP_DN];
+                    const bool dn_ok = (phase_descs > 0ULL && exp_dn > 0ULL && phase_bytes == exp_dn && n_miss_l > 0ULL);
+                    const unsigned long long up_cov = ctrl[GGML_MOE_OG_CTRL_UP_COV]; // immutable after ev_up_done
+                    const unsigned long long dn_cov = dn_ok ? n_miss_l : 0ULL;
+                    ctrl[GGML_MOE_OG_CTRL_DN_COV]     = dn_cov;
+                    ctrl[GGML_MOE_OG_CTRL_DN_VERDICT] = dn_ok ? 1ULL : 2ULL;
+                    completed_experts = (up_cov == n_miss_l && dn_cov == n_miss_l) ? n_miss_l : 0ULL;
                 } else {
-                    const unsigned long long exp_all = ctrl[14] + ctrl[15];
-                    const bool all_ok = (phase_descs > 0ULL && exp_all > 0ULL && phase_bytes == exp_all);
-                    completed_experts = all_ok ? n_miss_l : 0u;
-                    ctrl[13] = (unsigned long long) completed_experts | ((unsigned long long) completed_experts << 32);
+                    const unsigned long long exp_all = ctrl[GGML_MOE_OG_CTRL_EXP_UP] + ctrl[GGML_MOE_OG_CTRL_EXP_DN];
+                    const bool all_ok = (phase_descs > 0ULL && exp_all > 0ULL && phase_bytes == exp_all && n_miss_l > 0ULL);
+                    completed_experts = all_ok ? n_miss_l : 0ULL;
+                    ctrl[GGML_MOE_OG_CTRL_UP_COV]     = completed_experts;
+                    ctrl[GGML_MOE_OG_CTRL_DN_COV]     = completed_experts;
+                    ctrl[GGML_MOE_OG_CTRL_UP_VERDICT] = all_ok ? 1ULL : 2ULL;
+                    ctrl[GGML_MOE_OG_CTRL_DN_VERDICT] = all_ok ? 1ULL : 2ULL;
                 }
                 if (completed_experts != n_miss_l) {
-                    ctrl[2] = 2ULL;
                     if (*(volatile unsigned long long *) &ring->error == 0ULL) {
                         *(volatile unsigned long long *) &ring->error = seq;
                     }
@@ -769,7 +780,7 @@ static __global__ void k_moe_og_exact_copy(
                         st->copied_descs += (uint64_t) phase_descs;
                         st->copied_bytes += (uint64_t) phase_bytes;
                     }
-                    if (completed_experts > 0u) {
+                    if (completed_experts > 0ULL) {
                         st->copied_experts += (uint64_t) completed_experts;
                     }
                     if (profile_on && t_done >= t_start) {
@@ -788,66 +799,53 @@ static __global__ void k_moe_og_exact_mark_arrive(unsigned long long * dst_ts) {
 }
 
 // Kernel 3a (on main compute stream, immediately after cudaStreamWaitEvent(ev_up_done) in pipelined mode):
-//   - Copies resolved slot indices begin_slots -> up_slots so up_exps can start while down_exps still copies.
-//   - Preserves B2 failure state in ctrl[2]/ctrl[8] intact for WAIT_DOWN; never counts error layers as ready.
-//   - Measures true pre-wait arrival (ctrl[9] vs ctrl[4]) and up_wait_stall_ns when profile_on != 0 (S6/SF3).
+//   - Copies resolved slot indices begin_slots -> up_slots so up_exps overlaps with down_exps copy.
+//   - Reads ONLY immutable fields published before ev_up_done (ctrl[UP_VERDICT], ctrl[N_MISS], ctrl[N_BAD_PLAN],
+//     ctrl[UP_COV]); NEVER reads or writes any phase-1 down-copy storage or shared stats struct.
+//   - Records main-stream-only ctrl[T_JOIN_UP] when profile_on != 0 (consumed by finish AFTER ev_done).
 __launch_bounds__(GGML_MOE_OG_MAX_IDS, 4)
 static __global__ void k_moe_og_exact_finish_up(
         const int32_t * __restrict__ begin_slots,
         int n_ids,
         int n_slots,
-        const unsigned long long * __restrict__ ctrl,
-        ggml_moe_og_ring * ring,
+        unsigned long long * __restrict__ ctrl,
         int32_t * __restrict__ up_slots,
         int is_sync_lowered,
         int profile_on) {
     const int t = threadIdx.x;
+    const unsigned long long up_verdict = ctrl[GGML_MOE_OG_CTRL_UP_VERDICT];
+    const unsigned long long n_miss_l   = ctrl[GGML_MOE_OG_CTRL_N_MISS];
+    const unsigned long long n_bad_plan = ctrl[GGML_MOE_OG_CTRL_N_BAD_PLAN];
+    const unsigned long long up_cov     = ctrl[GGML_MOE_OG_CTRL_UP_COV];
+    const bool up_valid = (up_verdict == 0ULL) ||
+            (up_verdict == 1ULL && n_bad_plan == 0ULL && up_cov == n_miss_l && n_miss_l > 0ULL);
     if (t < n_ids) {
         int s = begin_slots[t];
-        if (s >= n_slots) {
+        if (!up_valid && s >= 0) {
+            s = 0; // safe in-range fallback; ring->error already set pre-ev_up_done and finalized at WAIT_DOWN
+        } else if (s >= n_slots) {
             s = 0;
         }
         up_slots[t] = s;
     }
-    if (t == 0) {
-        const unsigned long long state    = ctrl[2];
-        const uint32_t           n_miss_l = (uint32_t) (ctrl[7] & 0xffffffffULL);
-        const uint32_t           up_cov   = (uint32_t) (ctrl[13] & 0xffffffffULL);
-        const bool up_ok = (state == 1ULL && ctrl[8] == 0ULL && up_cov == n_miss_l && n_miss_l > 0u);
-        if (state != 0ULL && !up_ok && *(volatile unsigned long long *) &ring->error == 0ULL) {
-            *(volatile unsigned long long *) &ring->error = ctrl[1];
-            __threadfence_system();
-        }
-        ggml_moe_og_exact_stats * st = (ggml_moe_og_exact_stats *) (uintptr_t) ring->exact_stats_ptr;
-        if (st != nullptr && up_ok && profile_on != 0 && is_sync_lowered == 0) {
-            const unsigned long long t_join_up   = exact_now_ticks();
-            const unsigned long long t_up_done   = ctrl[4];
-            const unsigned long long t_arrive_up = ctrl[9];
-            if (t_arrive_up >= t_up_done) {
-                st->up_ready_before_wait += 1ULL;
-            } else {
-                st->up_waited_layers += 1ULL;
-                if (t_join_up > t_arrive_up) {
-                    st->up_wait_stall_ns += (uint64_t) (t_join_up - t_arrive_up);
-                }
-            }
-        }
+    if (t == 0 && profile_on != 0 && is_sync_lowered == 0) {
+        ctrl[GGML_MOE_OG_CTRL_T_JOIN_UP] = exact_now_ticks();
     }
 }
 
 // Kernel 3 (on main compute stream, immediately after cudaStreamWaitEvent(ev_done)):
-//   - Copies final resolved slots from begin_slots -> wait_slots (40 B for top-10)
-//   - Preserves B2 pre-clamp unresolved count (ctrl[8]) and requires physical copy coverage (ctrl[11..15])
-//     before crediting exact_hits; publishes sticky ring->error on any inconsistency.
-//   - Records true pre-wait arrival readiness (ctrl[10] vs ctrl[6]), overlap_window_ns, and wait_stall_ns when profile_on != 0.
+//   - Strictly ordered after BOTH copy(phase=1) (via ev_done) and finish_up (same main stream).
+//   - Combines plan_state, up_verdict, and dn_verdict, finalizes ctrl[STATE]=2 on failure, verifies full
+//     physical copy coverage before crediting exact_hits, and records all profiling stats without races.
 __launch_bounds__(GGML_MOE_OG_MAX_IDS, 4)
 static __global__ void k_moe_og_exact_finish(
         const int32_t * __restrict__ begin_slots,
         int n_ids,
         int n_slots,
-        const unsigned long long * __restrict__ ctrl,
+        unsigned long long * __restrict__ ctrl,
         ggml_moe_og_ring * ring,
         int32_t * __restrict__ wait_slots,
+        int is_wait_down,
         int is_sync_lowered,
         int profile_on) {
     const int t = threadIdx.x;
@@ -863,37 +861,62 @@ static __global__ void k_moe_og_exact_finish(
     const int n_bad_fin = __syncthreads_count(bad);
     if (t == 0) {
         const unsigned long long t_join      = (profile_on != 0 && is_sync_lowered == 0) ? exact_now_ticks() : 0ULL;
-        const unsigned long long seq         = ctrl[1];
-        const unsigned long long state       = ctrl[2];
-        const unsigned long long t_begin     = ctrl[5];
-        const unsigned long long t_cpdone    = ctrl[6];
-        const uint32_t           n_miss_l    = (uint32_t) (ctrl[7] & 0xffffffffULL);
-        const uint32_t           n_bad_plan  = (uint32_t) (ctrl[8] & 0xffffffffULL);
-        const unsigned long long t_arrive_dn = ctrl[10];
-        const unsigned long long layer_descs = ctrl[11];
-        const unsigned long long layer_bytes = ctrl[12];
-        const uint32_t           up_cov      = (uint32_t) (ctrl[13] & 0xffffffffULL);
-        const uint32_t           dn_cov      = (uint32_t) (ctrl[13] >> 32);
-        const unsigned long long exp_all     = ctrl[14] + ctrl[15];
-        const bool cov_incomplete = (state == 1ULL &&
-                (up_cov != n_miss_l || dn_cov != n_miss_l || layer_descs == 0ULL || exp_all == 0ULL || layer_bytes != exp_all));
-        const bool failed = (state == 2ULL || n_bad_plan > 0u || n_bad_fin > 0 || cov_incomplete);
-        if (failed && *(volatile unsigned long long *) &ring->error == 0ULL) {
-            *(volatile unsigned long long *) &ring->error = seq;
+        const unsigned long long seq         = ctrl[GGML_MOE_OG_CTRL_SEQ];
+        const unsigned long long plan_state  = ctrl[GGML_MOE_OG_CTRL_STATE];
+        const unsigned long long up_verdict  = ctrl[GGML_MOE_OG_CTRL_UP_VERDICT];
+        const unsigned long long dn_verdict  = ctrl[GGML_MOE_OG_CTRL_DN_VERDICT];
+        const unsigned long long t_up_done   = ctrl[GGML_MOE_OG_CTRL_T_UP_DONE];
+        const unsigned long long t_begin     = ctrl[GGML_MOE_OG_CTRL_T_BEGIN];
+        const unsigned long long t_cpdone    = ctrl[GGML_MOE_OG_CTRL_T_CPDONE];
+        const unsigned long long n_miss_l    = ctrl[GGML_MOE_OG_CTRL_N_MISS];
+        const unsigned long long n_bad_plan  = ctrl[GGML_MOE_OG_CTRL_N_BAD_PLAN];
+        const unsigned long long t_arrive_up = ctrl[GGML_MOE_OG_CTRL_T_ARRIVE_UP];
+        const unsigned long long t_arrive_dn = ctrl[GGML_MOE_OG_CTRL_T_ARRIVE_DN];
+        const unsigned long long t_join_up   = ctrl[GGML_MOE_OG_CTRL_T_JOIN_UP];
+        const unsigned long long layer_descs = ctrl[GGML_MOE_OG_CTRL_DESCS];
+        const unsigned long long layer_bytes = ctrl[GGML_MOE_OG_CTRL_BYTES_CP];
+        const unsigned long long up_cov      = ctrl[GGML_MOE_OG_CTRL_UP_COV];
+        const unsigned long long dn_cov      = ctrl[GGML_MOE_OG_CTRL_DN_COV];
+        const unsigned long long exp_all     = ctrl[GGML_MOE_OG_CTRL_EXP_UP] + ctrl[GGML_MOE_OG_CTRL_EXP_DN];
+        const bool had_miss = (plan_state == 1ULL || n_miss_l > 0ULL);
+        const bool cov_incomplete = had_miss &&
+                (up_verdict != 1ULL || dn_verdict != 1ULL ||
+                 up_cov != n_miss_l || dn_cov != n_miss_l ||
+                 layer_descs == 0ULL || exp_all == 0ULL || layer_bytes != exp_all);
+        const bool failed = (plan_state == 2ULL || up_verdict == 2ULL || dn_verdict == 2ULL ||
+                             n_bad_plan > 0ULL || n_bad_fin > 0 || cov_incomplete);
+        if (failed) {
+            ctrl[GGML_MOE_OG_CTRL_STATE] = 2ULL; // post-ev_done finalization (strictly ordered after WAIT_UP & copy)
+            if (*(volatile unsigned long long *) &ring->error == 0ULL) {
+                *(volatile unsigned long long *) &ring->error = seq;
+            }
             __threadfence_system();
         }
         ggml_moe_og_exact_stats * st = (ggml_moe_og_exact_stats *) (uintptr_t) ring->exact_stats_ptr;
         if (st != nullptr) {
+            if (is_wait_down != 0 && profile_on != 0 && is_sync_lowered == 0 &&
+                    up_verdict == 1ULL && n_bad_plan == 0ULL && up_cov == n_miss_l && n_miss_l > 0ULL) {
+                if (t_arrive_up >= t_up_done) {
+                    st->up_ready_before_wait += 1ULL;
+                } else {
+                    st->up_waited_layers += 1ULL;
+                    if (t_join_up > t_arrive_up) {
+                        st->up_wait_stall_ns += (uint64_t) (t_join_up - t_arrive_up);
+                    }
+                }
+            }
             if (profile_on != 0 && is_sync_lowered == 0 && t_arrive_dn >= t_begin) {
                 st->overlap_window_ns += (uint64_t) (t_arrive_dn - t_begin);
             }
             if (failed) {
-                const uint32_t n_unres = n_bad_plan > 0u ? n_bad_plan : (n_bad_fin > 0 ? (uint32_t) n_bad_fin : n_miss_l);
+                const unsigned long long n_unres = n_bad_plan > 0ULL
+                        ? n_bad_plan
+                        : (n_bad_fin > 0 ? (unsigned long long) n_bad_fin : n_miss_l);
                 st->still_missing += (uint64_t) n_unres;
-                if (state != 2ULL) {
+                if (plan_state != 2ULL) {
                     st->errors += 1ULL;
                 }
-            } else if (state == 1ULL) {
+            } else if (plan_state == 1ULL) {
                 st->exact_hits += (uint64_t) n_miss_l;
                 if (profile_on != 0 && is_sync_lowered == 0) {
                     if (t_arrive_dn >= t_cpdone) {
@@ -1371,9 +1394,9 @@ void ggml_cuda_moe_og_exact_begin(ggml_backend_cuda_context & ctx, ggml_tensor *
     }
 }
 
-void ggml_cuda_moe_og_exact_wait(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
+static void ggml_cuda_moe_og_exact_wait_impl(ggml_backend_cuda_context & ctx, ggml_tensor * dst, int is_wait_down) {
     const ggml_tensor * begin_slots = dst->src[0];
-    const ggml_tensor * ctrl        = dst->src[2];
+    ggml_tensor       * ctrl        = dst->src[2];
 
     const int32_t * p = (const int32_t *) dst->op_params;
     const int row     = p[0];
@@ -1390,7 +1413,8 @@ void ggml_cuda_moe_og_exact_wait(ggml_backend_cuda_context & ctx, ggml_tensor * 
     if (!sync_lowered) {
         if (profile_on) {
             // S6/SF3: optional pre-wait arrival marker (only launched when LLAMA_NANO_EXACT_PF_PROFILE=1).
-            k_moe_og_exact_mark_arrive<<<1, 1, 0, ctx.stream()>>>((unsigned long long *) ctrl->data + 10);
+            k_moe_og_exact_mark_arrive<<<1, 1, 0, ctx.stream()>>>(
+                    (unsigned long long *) ctrl->data + GGML_MOE_OG_CTRL_T_ARRIVE_DN);
             CUDA_CHECK(cudaGetLastError());
         }
 
@@ -1410,17 +1434,22 @@ void ggml_cuda_moe_og_exact_wait(ggml_backend_cuda_context & ctx, ggml_tensor * 
             (const int32_t *) begin_slots->data,
             n_ids,
             n_slots,
-            (const unsigned long long *) ctrl->data,
+            (unsigned long long *) ctrl->data,
             ring,
             (int32_t *) dst->data,
+            is_wait_down,
             sync_lowered ? 1 : 0,
             profile_on);
     CUDA_CHECK(cudaGetLastError());
 }
 
+void ggml_cuda_moe_og_exact_wait(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
+    ggml_cuda_moe_og_exact_wait_impl(ctx, dst, /*is_wait_down=*/0);
+}
+
 void ggml_cuda_moe_og_exact_wait_up(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
     const ggml_tensor * begin_slots = dst->src[0];
-    const ggml_tensor * ctrl        = dst->src[2];
+    ggml_tensor       * ctrl        = dst->src[2];
 
     const int32_t * p = (const int32_t *) dst->op_params;
     const int row     = p[0];
@@ -1428,16 +1457,14 @@ void ggml_cuda_moe_og_exact_wait_up(ggml_backend_cuda_context & ctx, ggml_tensor
     const int n_slots = p[2];
     const bool sync_lowered = (p[8] & GGML_MOE_OG_EXACT_FLAG_SYNC_LOWERED) != 0;
     const int profile_on    = exact_profile_enabled() ? 1 : 0;
-    int64_t ring_i = 0;
-    memcpy(&ring_i, p + 6, sizeof(ring_i));
-    auto * ring = (ggml_moe_og_ring *) (intptr_t) ring_i;
 
     const int n_ids = (int) ggml_nelements(begin_slots);
 
     if (!sync_lowered) {
         if (profile_on) {
             // S6/SF3: optional pre-wait arrival marker (only launched when LLAMA_NANO_EXACT_PF_PROFILE=1).
-            k_moe_og_exact_mark_arrive<<<1, 1, 0, ctx.stream()>>>((unsigned long long *) ctrl->data + 9);
+            k_moe_og_exact_mark_arrive<<<1, 1, 0, ctx.stream()>>>(
+                    (unsigned long long *) ctrl->data + GGML_MOE_OG_CTRL_T_ARRIVE_UP);
             CUDA_CHECK(cudaGetLastError());
         }
 
@@ -1454,8 +1481,7 @@ void ggml_cuda_moe_og_exact_wait_up(ggml_backend_cuda_context & ctx, ggml_tensor
             (const int32_t *) begin_slots->data,
             n_ids,
             n_slots,
-            (const unsigned long long *) ctrl->data,
-            ring,
+            (unsigned long long *) ctrl->data,
             (int32_t *) dst->data,
             sync_lowered ? 1 : 0,
             profile_on);
@@ -1464,7 +1490,7 @@ void ggml_cuda_moe_og_exact_wait_up(ggml_backend_cuda_context & ctx, ggml_tensor
 
 void ggml_cuda_moe_og_exact_wait_down(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
     // Joins ev_done (phase 1 down slices complete) and runs final verification + counter update.
-    ggml_cuda_moe_og_exact_wait(ctx, dst);
+    ggml_cuda_moe_og_exact_wait_impl(ctx, dst, /*is_wait_down=*/1);
 }
 
 // ===================================================================================================

@@ -466,20 +466,22 @@ int main() {
         uint32_t be_ver = 0;
         size_t be_rec = 0, be_ring = 0, be_ext = 0, be_cleg = 0, be_cex = 0;
         proto_info_v2(&be_ver, &be_rec, &be_ring, &be_ext, &be_cleg, &be_cex);
+        const size_t ext_sz = sizeof(ggml_moe_og_exact_ext);
         CHECK(be_ver == GGML_MOE_OG_PROTO_VERSION);
-        CHECK(be_rec == 6960 && be_ring == 445504 && be_ext == 17472 && be_cleg == 64 && be_cex == 128);
+        CHECK(be_rec == 6960 && be_ring == 445504 && be_ext == ext_sz && be_cleg == 64 && be_cex == GGML_MOE_OG_CTRL_BYTES_EXACT);
 
         ggml_backend_buffer_t b_ring = ggml_backend_buft_alloc_buffer(host_buft, sizeof(ggml_moe_og_ring));
         CHECK(b_ring != nullptr);
         auto * h_ring = (ggml_moe_og_ring *) ggml_backend_buffer_get_base(b_ring);
         memset(h_ring, 0, sizeof(*h_ring));
-        // Reject mismatched version, Turn-2 rec/ring sizes, missing ext, 64B exact ctrl, truncated size
-        CHECK(host_alias_v2(main_b, h_ring, sizeof(*h_ring), 1, 6960, 445504, 17472, 128) == nullptr);
-        CHECK(host_alias_v2(main_b, h_ring, sizeof(*h_ring), 2, 7232, 462912, 17472, 128) == nullptr);
-        CHECK(host_alias_v2(main_b, h_ring, sizeof(*h_ring), 2, 6960, 445504, 0,     128) == nullptr);
-        CHECK(host_alias_v2(main_b, h_ring, sizeof(*h_ring), 2, 6960, 445504, 17472, 64)  == nullptr);
-        CHECK(host_alias_v2(main_b, h_ring, sizeof(*h_ring) - 8, 2, 6960, 445504, 17472, 128) == nullptr);
-        void * d_ring = host_alias_v2(main_b, h_ring, sizeof(*h_ring), 2, 6960, 445504, 17472, 128);
+        // Reject mismatched version, old rec/ring sizes, missing ext, 64B/128B exact ctrl, truncated size
+        CHECK(host_alias_v2(main_b, h_ring, sizeof(*h_ring), 1, 6960, 445504, ext_sz, GGML_MOE_OG_CTRL_BYTES_EXACT) == nullptr);
+        CHECK(host_alias_v2(main_b, h_ring, sizeof(*h_ring), 2, 7232, 462912, ext_sz, GGML_MOE_OG_CTRL_BYTES_EXACT) == nullptr);
+        CHECK(host_alias_v2(main_b, h_ring, sizeof(*h_ring), 2, 6960, 445504, 0,      GGML_MOE_OG_CTRL_BYTES_EXACT) == nullptr);
+        CHECK(host_alias_v2(main_b, h_ring, sizeof(*h_ring), 2, 6960, 445504, ext_sz, 64)  == nullptr);
+        CHECK(host_alias_v2(main_b, h_ring, sizeof(*h_ring), 2, 6960, 445504, ext_sz, 128) == nullptr);
+        CHECK(host_alias_v2(main_b, h_ring, sizeof(*h_ring) - 8, 2, 6960, 445504, ext_sz, GGML_MOE_OG_CTRL_BYTES_EXACT) == nullptr);
+        void * d_ring = host_alias_v2(main_b, h_ring, sizeof(*h_ring), 2, 6960, 445504, ext_sz, GGML_MOE_OG_CTRL_BYTES_EXACT);
         CHECK(d_ring != nullptr);
 
         // Backend supports_op negative validation
@@ -898,7 +900,63 @@ int main() {
             ggml_backend_buffer_free(obuf);
             ggml_free(octx_i);
         }
-        printf("ok 4: proj-pipe (replays=%llu, up_ready=%llu/%llu) & 4,099 B tail copy passed\n",
+        // 4c: Blocker #1 concurrent WAIT_UP vs large down-copy stress (tiny up 1 KiB, heavy down 256 KiB;
+        //     zero main-stream work between BEGIN and WAIT_UP so finish_up executes concurrently with copy(phase=1))
+        {
+            const int32_t race_dims[2] = { 65536, 256 }; // down = 256 KiB/expert, up = 1 KiB/expert
+            prod_cache_harness h_race;
+            CHECK(h_race.init(main_b, buft, host_buft, 1, 128, 32, 0, 2, race_dims, nullptr, /*exact=*/true));
+            ggml_init_params rip = { 4 * ggml_tensor_overhead(), nullptr, true };
+            ggml_context * rctx_i = ggml_init(rip);
+            ggml_tensor * rids = ggml_new_tensor_1d(rctx_i, GGML_TYPE_I32, 8);
+            ggml_backend_buffer_t rbuf = ggml_backend_alloc_ctx_tensors_from_buft(rctx_i, buft);
+            CHECK(rbuf != nullptr);
+            ggml_init_params rgp = { 24 * ggml_tensor_overhead() + ggml_graph_overhead(), nullptr, true };
+            ggml_context * rctx = ggml_init(rgp);
+            ggml_tensor * rbeg = h_race.og->exact_begin(rctx, rids, 0, 0, 32, 8, h_race.banks[0], h_race.banks[1], nullptr, /*proj_pipe=*/true);
+            ggml_tensor * rwup = h_race.og->exact_wait_up(rctx, rbeg, 0, 0, 32, 8, rids);
+            ggml_tensor * rup  = ggml_get_rows(rctx, h_race.banks[1], rwup);
+            ggml_tensor * rwdn = h_race.og->exact_wait_down(rctx, rwup, 0, 0, 32, 8);
+            ggml_tensor * rdn  = ggml_get_rows(rctx, h_race.banks[0], rwdn);
+            ggml_set_output(rup); ggml_set_output(rdn);
+            ggml_cgraph * rgf = ggml_new_graph(rctx);
+            ggml_build_forward_expand(rgf, rbeg);
+            ggml_build_forward_expand(rgf, rup);
+            ggml_build_forward_expand(rgf, rdn);
+            ggml_gallocr_t rga = ggml_gallocr_new(buft);
+            CHECK(ggml_gallocr_alloc_graph(rga, rgf));
+            set_env_var("LLAMA_NANO_EXACT_PF_PROFILE", "1");
+            std::vector<int32_t> hr_ids(8);
+            std::vector<float> got_ru(8 * 256), got_rd(8 * 65536);
+            for (int r = 0; r < 24; ++r) {
+                make_top10(r + 3300, 0, 128, 8, hr_ids.data());
+                ggml_backend_tensor_set(rids, hr_ids.data(), 0, ggml_nbytes(rids));
+                h_race.og->prepare();
+                CHECK(ggml_backend_graph_compute(main_b, rgf) == GGML_STATUS_SUCCESS);
+                ggml_backend_tensor_get(rup, got_ru.data(), 0, ggml_nbytes(rup));
+                ggml_backend_tensor_get(rdn, got_rd.data(), 0, ggml_nbytes(rdn));
+                for (int k = 0; k < 8; ++k) {
+                    const int e = hr_ids[k];
+                    CHECK(memcmp(got_ru.data() + (size_t) k * 256,   (const float *) h_race.host_ptr[1] + (size_t) e * 256,   256   * sizeof(float)) == 0);
+                    CHECK(memcmp(got_rd.data() + (size_t) k * 65536, (const float *) h_race.host_ptr[0] + (size_t) e * 65536, 65536 * sizeof(float)) == 0);
+                }
+            }
+            h_race.og->quiesce();
+            h_race.og->check_result();
+            ggml_moe_og_exact_stats rst = {};
+            CHECK(h_race.og->get_exact_stats(rst));
+            CHECK(rst.layers_begun == 24 && rst.exact_hits == rst.misses && rst.copied_experts == rst.misses);
+            CHECK(rst.copied_bytes == rst.misses * (h_race.eb[0] + h_race.eb[1]));
+            CHECK(rst.up_ready_before_wait + rst.up_waited_layers == rst.layers_with_miss);
+            CHECK(rst.ready_before_wait + rst.waited_layers == rst.layers_with_miss);
+            CHECK(rst.still_missing == 0 && rst.errors == 0);
+            set_env_var("LLAMA_NANO_EXACT_PF_PROFILE", "0");
+            ggml_gallocr_free(rga);
+            ggml_free(rctx);
+            ggml_backend_buffer_free(rbuf);
+            ggml_free(rctx_i);
+        }
+        printf("ok 4: proj-pipe (replays=%llu, up_ready=%llu/%llu), 4,099 B tail & B1 race stress passed\n",
                (unsigned long long) cand_replays,
                (unsigned long long) st.up_ready_before_wait, (unsigned long long) st.layers_with_miss);
     }
@@ -1105,7 +1163,7 @@ int main() {
             CHECK(wg.wait_served(ggml_moe_og_load_acq(&f_ring->last), 5000));
             wg.join();
 
-            uint64_t cw[16] = {};
+            uint64_t cw[GGML_MOE_OG_CTRL_BYTES_EXACT / 8] = {};
             ggml_backend_tensor_get(fctrl, cw, 0, sizeof(cw));
             std::vector<int32_t> after_map(F_EXP);
             ggml_backend_tensor_get(fmap, after_map.data(), 0, ggml_nbytes(fmap));
@@ -1113,7 +1171,8 @@ int main() {
             ggml_backend_tensor_get(fstats, &st, 0, sizeof(st));
 
             CHECK(ggml_moe_og_load_acq(&f_ring->error) != 0);
-            CHECK(cw[2] == 2ULL);
+            CHECK(cw[GGML_MOE_OG_CTRL_STATE] == 2ULL);
+            CHECK(cw[GGML_MOE_OG_CTRL_UP_VERDICT] == 2ULL && cw[GGML_MOE_OG_CTRL_DN_VERDICT] == 2ULL);
             CHECK(after_map[7] == F_SLOTS); // map_base NOT mutated on rejected descriptors!
             CHECK(st.exact_hits == 0 && st.still_missing > 0 && st.errors > 0);
             ggml_gallocr_free(ga);
