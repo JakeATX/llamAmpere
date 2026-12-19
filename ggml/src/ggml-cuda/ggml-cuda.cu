@@ -13676,7 +13676,8 @@ static void * ggml_cuda_g15_claim_q8(ggml_backend_cuda_context & ctx, const ggml
                                      const int look_skip_begin, const int look_skip_end) {
     q8_type = GGML_TYPE_COUNT;
     // the consumer must be the very next node: the q8 cache has no content version, so no write may sit in between
-    if (i_act + 1 >= cgraph->n_nodes || cgraph->nodes[i_act + 1]->op != GGML_OP_MUL_MAT || cgraph->nodes[i_act + 1]->src[1] != act) {
+    if (i_act + 1 >= cgraph->n_nodes || cgraph->nodes[i_act + 1]->op != GGML_OP_MUL_MAT || cgraph->nodes[i_act + 1]->src[1] != act ||
+            (cgraph->nodes[i_act + 1]->flags & GGML_TENSOR_FLAG_COMPUTE) == 0) {
         return nullptr;
     }
     const ggml_type consumer = ggml_cuda_add_rms_q8_consumer_type(ctx, look_graph ? look_graph : cgraph, i_act,
