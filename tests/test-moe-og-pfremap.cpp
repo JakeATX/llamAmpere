@@ -54,10 +54,11 @@ int main() {
 
     ggml_init_params pp = { 16*ggml_tensor_overhead(), nullptr, true };
     ggml_context * ctx_w = ggml_init(pp);
+    ggml_tensor * ids    = ggml_new_tensor_1d(ctx_w, GGML_TYPE_I32, 1);
     ggml_tensor * map    = ggml_new_tensor_2d(ctx_w, GGML_TYPE_I32, N_EXPERT, N_ROWS);
     ggml_tensor * remap  = ggml_new_tensor_2d(ctx_w, GGML_TYPE_I32, N_ROUTE, N_ROWS);
     ggml_tensor * ctrl   = ggml_new_tensor_1d(ctx_w, GGML_TYPE_I32, GGML_MOE_OG_CTRL_BYTES/4);
-    ggml_tensor * tags   = ggml_new_tensor_1d(ctx_w, GGML_TYPE_I64, GGML_MOE_OG_PF_SETS*GGML_MOE_OG_PF_MAX_K);
+    ggml_tensor * tags   = ggml_new_tensor_1d(ctx_w, GGML_TYPE_I64, GGML_MOE_OG_PF_MAX_LAYERS*GGML_MOE_OG_PF_MAX_K);
     ggml_tensor * stamp  = ggml_new_tensor_1d(ctx_w, GGML_TYPE_I64, GGML_MOE_OG_PF_MAX_LAYERS);
     ggml_tensor * sc_w   = ggml_new_tensor_2d(ctx_w, GGML_TYPE_F32, N_ROUTE, 8);   // remapped rows: router-wide scores
     ggml_tensor * sc_n   = ggml_new_tensor_2d(ctx_w, GGML_TYPE_F32, N_EXPERT, 8);  // row 0: map-wide scores
@@ -68,6 +69,11 @@ int main() {
     pf->d_tags_ptr  = (uint64_t) (uintptr_t) tags->data;
     pf->d_stamp_ptr = (uint64_t) (uintptr_t) stamp->data;
     pf->n_layers    = N_ROWS;
+    for (int r = 0; r < N_ROWS; ++r) {
+        pf->layers[r].pf_base = N_SLOTS;
+        pf->layers[r].tail = r == 3 ? 1 : r; // simulate two visits sharing a tail
+        pf->layers[r].set = ggml_moe_og_pf_set(pf->layers[r].tail);
+    }
     pf->enabled     = 1; // layers[].n_tensors == 0: the copy worker submits nothing, the records stay for the check
     ring->pf_ring_ptr = (uint64_t) (uintptr_t) pf_dev;
     pf_bind(ring_dev, pf);
@@ -181,6 +187,40 @@ int main() {
         ggml_free(gctx);
     }
 
+    // The last submit (row 3) supersedes row 1 without an intervening lookup. Simulate an old tag during DMA, then completion.
+    uint64_t claim = 0;
+    ggml_backend_tensor_get(stamp, &claim, sizeof(claim), sizeof(claim));
+    CHECK((claim & 0xffff) == 3 && (claim >> 16) == (uint64_t) n_checked);
+    const int32_t local = 7;
+    ggml_backend_tensor_set(ids, &local, 0, sizeof(local));
+    pf->budget = pf->k_pf = 1;
+    for (int step = 0; step < 3; ++step) {
+        const int row = step == 0 ? 1 : 3;
+        const uint64_t tag = (((claim >> 16) - (step == 0 ? 2 : 0)) << 32) | ((uint64_t) row << 22) | local;
+        ggml_backend_tensor_set(tags, &tag, GGML_MOE_OG_PF_MAX_K * sizeof(tag), sizeof(tag));
+        ggml_backend_tensor_set(map, &N_SLOTS, (row * N_EXPERT + local) * sizeof(int32_t), sizeof(int32_t));
+        const uint64_t seq = step + 1;
+        ggml_moe_og_rec & rec = ring->rec[seq];
+        rec.n_upd = 1;
+        rec.upd[0][0] = row * N_EXPERT + local;
+        rec.upd[0][1] = 5;
+        ggml_moe_og_answer(&rec, seq);
+        ggml_init_params gp = { 8*ggml_tensor_overhead() + ggml_graph_overhead(), nullptr, true };
+        ggml_context * gctx = ggml_init(gp);
+        ggml_tensor * out = ggml_moe_og_slots(gctx, ids, map, ctrl, ring_dev, row, row, N_SLOTS, 1, 1000);
+        ggml_cgraph * gf = ggml_new_graph(gctx);
+        ggml_build_forward_expand(gf, out);
+        ggml_gallocr_t ga = ggml_gallocr_new(buft);
+        CHECK(ggml_gallocr_alloc_graph(ga, gf));
+        CHECK(ggml_backend_graph_compute(main_b, gf) == GGML_STATUS_SUCCESS);
+        int32_t got = -1;
+        ggml_backend_tensor_get(out, &got, 0, sizeof(got));
+        CHECK(ring->error == 0 && rec.seq == seq && rec.need == (step != 1));
+        CHECK(got == (step == 1 ? N_SLOTS + 1 : 5)); // only the matching owner may consume the tag, once
+        ggml_gallocr_free(ga);
+        ggml_free(gctx);
+    }
+
     // a split row's scores without the table, or a table of the wrong width, are refused
     {
         ggml_init_params gp = { 4*ggml_tensor_overhead(), nullptr, true };
@@ -201,10 +241,11 @@ int main() {
         ggml_free(gctx);
     }
 
-    pf->stop_req = 1;
-    for (int i = 0; i < 2000 && pf->worker_started && !pf->stopped; ++i) {
+    ggml_moe_og_store_rel(&pf->stop_req, 1);
+    for (int i = 0; i < 2000 && ggml_moe_og_load_acq(&pf->worker_started) && !ggml_moe_og_load_acq(&pf->stopped); ++i) {
         std::this_thread::sleep_for(std::chrono::milliseconds(1));
     }
+    CHECK(ggml_moe_og_load_acq(&pf->stopped));
     pf_bind(ring_dev, nullptr);
     printf("ok: %d prefetch submits checked (%d records; 1-8 rows, k 1-%d, budgets, identity row + hot/cold remap rows)\n",
             n_checked, n_records, GGML_MOE_OG_PF_MAX_K);

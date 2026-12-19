@@ -183,7 +183,7 @@ llama_moe_og * llama_moe_og::create(ggml_backend_t main, ggml_backend_buffer_typ
     ggml_set_name(og->map,  "moe_og.map");
     ggml_set_name(og->ctrl, "moe_og.ctrl");
     if (og->pf_ring) {
-        og->pf_tags  = ggml_new_tensor_1d(og->ctx_dev, GGML_TYPE_I64, (int64_t) GGML_MOE_OG_PF_SETS * GGML_MOE_OG_PF_MAX_K);
+        og->pf_tags  = ggml_new_tensor_1d(og->ctx_dev, GGML_TYPE_I64, (int64_t) GGML_MOE_OG_PF_MAX_LAYERS * GGML_MOE_OG_PF_MAX_K);
         og->pf_stamp = ggml_new_tensor_1d(og->ctx_dev, GGML_TYPE_I64, (int64_t) GGML_MOE_OG_PF_MAX_LAYERS);
         ggml_set_name(og->pf_tags,  "moe_og.pf_tags");
         ggml_set_name(og->pf_stamp, "moe_og.pf_stamp");

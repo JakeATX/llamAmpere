@@ -42,10 +42,16 @@ static __host__ __device__ __forceinline__ uint64_t og_pf_pack_tag(uint32_t stam
     return ((uint64_t) stamp << 32) | ((uint64_t) (layer & 0x3ff) << 22) | (uint64_t) (expert & 0x3fffff);
 }
 
-// 4-way ping-pong set mapping that rotates across BOTH consecutive layers (0,1,2,3 -> 0,1,2,3)
-// and every-4th full-attention layers (3,7,11,15 -> 3,2,1,0).
-static __host__ __device__ __forceinline__ int og_pf_set(int layer) {
-    return (layer ^ (layer >> 2)) & (GGML_MOE_OG_PF_SETS - 1);
+// fork (PFPRIOR): the compute stream revokes the previous owner before publishing a copy, even if that owner's lookup was skipped.
+static __device__ __forceinline__ uint32_t og_pf_claim(unsigned long long * ctrl, uint64_t stamp_u, int tail, int layer) {
+    volatile uint64_t * owner = (uint64_t *) (uintptr_t) stamp_u + tail;
+    if (ctrl[4] >= UINT32_MAX) {
+        *owner = 0; // never recycle a stamp while a matching tag could still exist
+        return 0;
+    }
+    const uint32_t stamp = (uint32_t) ++ctrl[4];
+    *owner = ((uint64_t) stamp << 16) | (uint64_t) layer;
+    return stamp;
 }
 
 static __device__ __forceinline__ unsigned long long og_ld_volatile_u64(const unsigned long long * p) {
@@ -74,7 +80,7 @@ static __global__ void k_moe_og_publish(const int32_t * __restrict__ ids, int n_
     __shared__ uint32_t s_pf_stamp;
     __shared__ int s_pf_k;
     __shared__ int s_pf_base;
-    __shared__ const uint64_t * s_pf_tags;
+    __shared__ uint64_t * s_pf_tags;
     __shared__ unsigned s_pf_hits;
     __shared__ unsigned s_pf_misses;
     const int t = threadIdx.x;
@@ -91,19 +97,23 @@ static __global__ void k_moe_og_publish(const int32_t * __restrict__ ids, int n_
             const uint64_t tags_u  = og_ld_volatile_u64((const unsigned long long *) &pf->d_tags_ptr);
             const uint64_t stamp_u = og_ld_volatile_u64((const unsigned long long *) &pf->d_stamp_ptr);
             if (tags_u != 0 && stamp_u != 0) {
-                uint64_t * d_stamp = (uint64_t *) (uintptr_t) stamp_u;
-                const uint32_t stamp = (uint32_t) og_ld_volatile_u64((const unsigned long long *) (d_stamp + layer));
-                if (stamp != 0) {
-                    // Single-use consume: clear d_stamp[layer] so stale tags can never match after suspend/skip
-                    *(volatile uint64_t *) (d_stamp + layer) = 0;
-                    const int pf_base = pf->layers[layer].pf_base;
+                const ggml_moe_og_pf_layer & ly = pf->layers[layer];
+                uint64_t * owner = (uint64_t *) (uintptr_t) stamp_u + ly.tail;
+                const uint64_t claim = og_ld_volatile_u64((const unsigned long long *) owner);
+                const uint32_t stamp = (uint32_t) (claim >> 16);
+                if (stamp != 0 && (claim & 0xffff) == (uint64_t) layer) {
+                    *(volatile uint64_t *) owner = 0;
+                    const int pf_base = ly.pf_base;
                     if (pf_base >= n_slots) {
                         s_pf_stamp = stamp;
                         s_pf_k = pf->budget > 0 ? min(pf->budget, pf->k_pf) : pf->k_pf;
-                        s_pf_base = pf_base;
-                        s_pf_tags = (const uint64_t *) (uintptr_t) tags_u;
-                        *(volatile uint64_t *) &pf->entered_layer = ((uint64_t) stamp << 16) | (uint64_t) (layer & 0xffff);
-                        __threadfence_system();
+                        s_pf_base = pf_base + ly.set * s_pf_k;
+                        s_pf_tags = (uint64_t *) (uintptr_t) tags_u + ly.tail * GGML_MOE_OG_PF_MAX_K;
+                        // Hot and cold lookups can consume the pair in reverse submit order.
+                        if (claim > og_ld_volatile_u64((const unsigned long long *) &pf->entered_layer)) {
+                            *(volatile uint64_t *) &pf->entered_layer = claim;
+                            __threadfence_system();
+                        }
                     }
                 }
             }
@@ -118,12 +128,10 @@ static __global__ void k_moe_og_publish(const int32_t * __restrict__ ids, int n_
     const bool active = valid && slot0 >= 0;
     bool pf_hit = false;
     if (active && slot0 >= n_slots && s_pf_stamp != 0 && s_pf_tags != nullptr && s_pf_k > 0) {
-        const int set = og_pf_set(layer);
         const uint64_t want = og_pf_pack_tag(s_pf_stamp, layer, e);
-        const uint64_t * set_tags = s_pf_tags + set * GGML_MOE_OG_PF_MAX_K;
         for (int j = 0; j < s_pf_k; ++j) {
-            if (og_ld_volatile_u64((const unsigned long long *) (set_tags + j)) == want) {
-                slot0 = s_pf_base + set * s_pf_k + j;
+            if (atomicCAS((unsigned long long *) (s_pf_tags + j), 0ULL, 0ULL) == want) {
+                slot0 = s_pf_base + j;
                 pf_hit = true;
                 atomicAdd(&s_pf_hits, 1u);
                 break;
@@ -201,7 +209,7 @@ static __global__ void k_moe_og_publish(const int32_t * __restrict__ ids, int n_
 // Async prefetch tag writer (runs on pf_stream right after cudaMemcpyAsync for one expert)
 static __global__ void k_moe_og_pf_tag(uint64_t * dst, uint64_t val) {
     __threadfence();
-    *(volatile uint64_t *) dst = val;
+    atomicExch((unsigned long long *) dst, (unsigned long long) val);
     __threadfence();
 }
 
@@ -231,12 +239,10 @@ static __global__ void k_moe_og_pf_submit(const int32_t * __restrict__ pred_ids,
     if (og_ld_volatile_u64((const unsigned long long *) &pf->enabled) == 0) {
         return;
     }
-    uint32_t stamp = (uint32_t) (ctrl[4] + 1ULL);
-    if (stamp == 0) {
-        stamp = 1;
+    const uint32_t stamp = og_pf_claim(ctrl, stamp_u, pf->layers[tgt_layer].tail, tgt_layer);
+    if (!stamp) {
+        return;
     }
-    ctrl[4] = (unsigned long long) stamp;
-    *(volatile uint64_t *) ((uint64_t *) (uintptr_t) stamp_u + tgt_layer) = (uint64_t) stamp;
     int n_cold = 0;
     int uniq[GGML_MOE_OG_PF_MAX_K];
     for (int i = 0; i < lim; ++i) {
@@ -310,12 +316,10 @@ static __global__ void k_moe_og_pf_submit_f32(const float * __restrict__ scores,
     if (og_ld_volatile_u64((const unsigned long long *) &pf->enabled) == 0) {
         return;
     }
-    uint32_t stamp = (uint32_t) (ctrl[4] + 1ULL);
-    if (stamp == 0) {
-        stamp = 1;
+    const uint32_t stamp = og_pf_claim(ctrl, stamp_u, pf->layers[tgt_layer].tail, tgt_layer);
+    if (!stamp) {
+        return;
     }
-    ctrl[4] = (unsigned long long) stamp;
-    *(volatile uint64_t *) ((uint64_t *) (uintptr_t) stamp_u + tgt_layer) = (uint64_t) stamp;
     const int k_top = min(k_pf, GGML_MOE_OG_PF_MAX_K);
     const int lim   = min(pf->budget > 0 ? min(pf->budget, k_top) : k_top, GGML_MOE_OG_PF_MAX_K);
     int n_cold = 0;
@@ -521,7 +525,7 @@ static void og_pf_worker_main(int dev, ggml_moe_og_pf_ring * pf) {
     }
     uint64_t * d_tags  = (uint64_t *) (uintptr_t) ggml_moe_og_load_acq(&pf->d_tags_ptr);
     uint64_t * d_stamp = (uint64_t *) (uintptr_t) ggml_moe_og_load_acq(&pf->d_stamp_ptr);
-    const size_t tags_bytes  = (size_t) GGML_MOE_OG_PF_SETS * GGML_MOE_OG_PF_MAX_K * sizeof(uint64_t);
+    const size_t tags_bytes  = (size_t) GGML_MOE_OG_PF_MAX_LAYERS * GGML_MOE_OG_PF_MAX_K * sizeof(uint64_t);
     const size_t stamp_bytes = (size_t) GGML_MOE_OG_PF_MAX_LAYERS * sizeof(uint64_t);
     uint64_t next = 1;
     auto last_active = std::chrono::steady_clock::now();
@@ -561,7 +565,7 @@ static void og_pf_worker_main(int dev, ggml_moe_og_pf_ring * pf) {
         if (ly.n_tensors <= 0 || ly.k_pf <= 0 || ly.n_expert <= 0) {
             continue;
         }
-        const int set = og_pf_set(rec.layer);
+        const int set = ly.set;
         const int slot_stride = pf->budget > 0 ? (std::min)(pf->budget, ly.k_pf) : ly.k_pf;
         int lim = (std::min)(rec.n_cold, slot_stride);
         for (int j = 0; j < lim; ++j) {
@@ -602,7 +606,7 @@ static void og_pf_worker_main(int dev, ggml_moe_og_pf_ring * pf) {
                 cbytes += nbytes;
             }
             if (ok) {
-                k_moe_og_pf_tag<<<1, 1, 0, pf_stream>>>(d_tags + set * GGML_MOE_OG_PF_MAX_K + j,
+                k_moe_og_pf_tag<<<1, 1, 0, pf_stream>>>(d_tags + ly.tail * GGML_MOE_OG_PF_MAX_K + j,
                         og_pf_pack_tag((uint32_t) rec.stamp, rec.layer, e));
                 if (cudaGetLastError() != cudaSuccess) {
                     pf->stat_errors += 1ULL;

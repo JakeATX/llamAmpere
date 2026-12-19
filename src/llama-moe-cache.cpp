@@ -1935,9 +1935,7 @@ struct llama_moe_cache::impl {
         if (layers[il_a].ig < 0 || layers[il_a].ig != layers[il_b].ig) {
             return false;
         }
-        // same formula as og_pf_set() in ggml-cuda/moe-onegraph.cu
-        auto set_of = [](int32_t l) { return (l ^ (l >> 2)) & (GGML_MOE_OG_PF_SETS - 1); };
-        return set_of(il_a) == set_of(il_b);
+        return ggml_moe_og_pf_set(il_a) == ggml_moe_og_pf_set(il_b);
     }
 
     void og_pf_refresh(bool enable) {
@@ -1963,6 +1961,13 @@ struct llama_moe_cache::impl {
                 continue;
             }
             ggml_moe_og_pf_layer & pl = pf_layers[il];
+            pl.set = ggml_moe_og_pf_set((int32_t) il);
+            for (int32_t other : g.layers) {
+                if (ggml_moe_og_pf_set(other) == pl.set) {
+                    pl.tail = other;
+                    break;
+                }
+            }
             pl.n_tensors = (int32_t) l.experts.size();
             pl.pf_base   = g.n_slots + n_zero + n_stage;
             pl.k_pf      = og_pf_k;

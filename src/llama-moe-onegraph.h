@@ -110,7 +110,7 @@ private:
     ggml_backend_buffer_t buf_pf_ring = nullptr;
     ggml_tensor * map      = nullptr; // I32 [n_expert, n_rows]
     ggml_tensor * ctrl     = nullptr; // ggml-moe-onegraph.h ctrl words
-    ggml_tensor * pf_tags  = nullptr; // I64 [GGML_MOE_OG_PF_SETS * GGML_MOE_OG_PF_MAX_K]
+    ggml_tensor * pf_tags  = nullptr; // I64 [GGML_MOE_OG_PF_MAX_LAYERS * GGML_MOE_OG_PF_MAX_K]
     ggml_tensor * pf_stamp = nullptr; // I64 [GGML_MOE_OG_PF_MAX_LAYERS]
     ggml_context * ctx_remap = nullptr;          // PFPRIOR
     ggml_backend_buffer_t buf_remap = nullptr;   // PFPRIOR
