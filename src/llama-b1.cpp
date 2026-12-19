@@ -163,6 +163,8 @@ llama_b1::llama_b1(const llama_model & model, ggml_backend_t backend_gpu) : mode
     n_layer = (int) hp.n_layer();
     n_embd  = hp.n_embd;
     n_hc    = hp.dsv4_hc_mult > 0 ? hp.dsv4_hc_mult : 1;
+    carry_side = model.b1_carry_side();
+    carry_row  = n_embd * n_hc + carry_side;
     layers.resize(n_layer);
 
     for (const auto & [name, t] : model.tensors_by_name) {
@@ -418,7 +420,7 @@ std::vector<ggml_backend_buffer_ptr> llama_b1::spare_views(size_t min_bytes, siz
             for (size_t u = j; u < ub_n.size(); u += (carry_host ? 1 : g_ub)) {
                 tokens = std::max(tokens, ub_n[u]);
             }
-            used.push_back({ carry_place[j].offs, carry_place[j].offs + (size_t) tokens * n_embd * n_hc * sizeof(float) });
+            used.push_back({ carry_place[j].offs, carry_place[j].offs + (size_t) tokens * carry_row * sizeof(float) });
         }
         std::sort(used.begin(), used.end());
         used.push_back({ rg.size, rg.size });
@@ -664,7 +666,7 @@ size_t llama_b1::scratch_bytes(const std::vector<uint32_t> & ub_tokens, uint32_t
         for (size_t u = lane; u < ub_tokens.size(); u += group) {
             tokens = std::max(tokens, ub_tokens[u]);
         }
-        bytes += b1_align_up((size_t) tokens * n_embd * n_hc * sizeof(float), align);
+        bytes += b1_align_up((size_t) tokens * carry_row * sizeof(float), align);
     }
     for (size_t role : role_max) {
         bytes += 2 * b1_align_up(role, align);
@@ -690,7 +692,7 @@ bool llama_b1::begin(const std::vector<uint32_t> & ub_tokens, uint32_t group_ub_
 
     const size_t align = std::max<size_t>(256, ggml_backend_buft_get_alignment(buft_dev));
     const uint32_t max_tok = *std::max_element(ub_n.begin(), ub_n.end());
-    const size_t carry_bytes = b1_align_up((size_t) max_tok * n_embd * n_hc * sizeof(float), align);
+    const size_t carry_bytes = b1_align_up((size_t) max_tok * carry_row * sizeof(float), align);
     const size_t n_roles = roles.size();
 
     size_t free_mem = 0;
@@ -811,7 +813,7 @@ bool llama_b1::begin(const std::vector<uint32_t> & ub_tokens, uint32_t group_ub_
                 for (size_t u = j; u < nub; u += g) {
                     tokens = std::max(tokens, ub_n[u]);
                 }
-                items.push_back(b1_align_up((size_t) tokens * n_embd * n_hc * sizeof(float), align));
+                items.push_back(b1_align_up((size_t) tokens * carry_row * sizeof(float), align));
             }
         }
 
@@ -905,7 +907,7 @@ bool llama_b1::begin(const std::vector<uint32_t> & ub_tokens, uint32_t group_ub_
     size_t host_carry_total = 0;
     size_t host_carry_budget = SIZE_MAX;
     for (uint32_t n : ub_n) {
-        host_carry_total += b1_align_up((size_t) n * n_embd * n_hc * sizeof(float), host_align);
+        host_carry_total += b1_align_up((size_t) n * carry_row * sizeof(float), host_align);
     }
 
     // For Nano wide-residual (3 x n_embd F32 = 36 KiB/tok), VRAM macro-chunking (>= 16K tok/pass)
@@ -1216,7 +1218,7 @@ bool llama_b1::begin(const std::vector<uint32_t> & ub_tokens, uint32_t group_ub_
         const placement & p = carry_place[carry_host ? u % n_host_slots() : u % g_sel];
         ggml_tensor * t = model.arch == LLM_ARCH_NEMOCHONK
             ? ggml_new_tensor_2d(ctx_meta, GGML_TYPE_F32, n_hc, n_embd * ub_n[u])
-            : ggml_new_tensor_3d(ctx_meta, GGML_TYPE_F32, n_embd, n_hc, ub_n[u]);
+            : new_carry(ctx_meta, n_embd, n_hc, carry_side, ub_n[u]);
         t->buffer = regions[p.region].buf;
         t->data   = regions[p.region].base + p.offs;
         ggml_format_name(t, "b1_carry_%zu", u);
@@ -1231,14 +1233,14 @@ bool llama_b1::begin(const std::vector<uint32_t> & ub_tokens, uint32_t group_ub_
         if (bounded_host_carry) {
             unique_slot_sizes.assign(g_sel, host_carry_slot_bytes);
             for (size_t u = 0; u < nub; ++u) {
-                carry_ub_nbytes[u] = (size_t) ub_n[u] * n_embd * n_hc * sizeof(float);
+                carry_ub_nbytes[u] = (size_t) ub_n[u] * carry_row * sizeof(float);
                 carry_host_offs[u] = (u % g_sel) * host_carry_slot_bytes;
             }
         } else {
             unique_slot_sizes.reserve(nub);
             size_t offs = 0;
             for (size_t u = 0; u < nub; ++u) {
-                const size_t nb = (size_t) ub_n[u] * n_embd * n_hc * sizeof(float);
+                const size_t nb = (size_t) ub_n[u] * carry_row * sizeof(float);
                 const size_t sz = b1_align_up(nb, host_align);
                 carry_ub_nbytes[u] = nb;
                 carry_host_offs[u] = offs;
@@ -1382,7 +1384,7 @@ bool llama_b1::begin(const std::vector<uint32_t> & ub_tokens, uint32_t group_ub_
         for (size_t u = j; u < nub; u += g_sel) {
             tokens = std::max(tokens, ub_n[u]);
         }
-        st.bytes_carry += b1_align_up((size_t) tokens * n_embd * n_hc * sizeof(float), align);
+        st.bytes_carry += b1_align_up((size_t) tokens * carry_row * sizeof(float), align);
     }
 
     // the streamed layers in call order

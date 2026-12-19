@@ -324,8 +324,14 @@ public:
     bool   is_group_last (size_t ub) const { return ub % g_ub == g_ub - 1 || ub + 1 == ub_n.size(); }
     size_t group_end(size_t ub) const { return std::min(ub_n.size(), (ub / g_ub + 1) * g_ub); }
 
-    // the carry tensor of ubatch ub (F32 [n_embd, hc, n_tokens of ub])
+    // the carry tensor of ubatch ub: F32 [n_embd, hc, n_tokens of ub], or, for a model that hands more than the
+    // hidden state from one layer range to the next (llama_model::b1_carry_side() floats per token), F32
+    // [n_embd*hc + side, n_tokens of ub]: the hidden state of all tokens first, then the side rows of all tokens
     ggml_tensor * carry(size_t ub);
+    static ggml_tensor * new_carry(ggml_context * ctx, int64_t n_embd, int64_t n_hc, int64_t side, int64_t n_tokens) {
+        return side == 0 ? ggml_new_tensor_3d(ctx, GGML_TYPE_F32, n_embd, n_hc, n_tokens) :
+                           ggml_new_tensor_2d(ctx, GGML_TYPE_F32, n_embd*n_hc + side, n_tokens);
+    }
 
     // [PP12] LLAMA_B1_HOST_CARRY=1 (opt-in): when the carries of one whole-prompt group do not fit in VRAM, keep them
     // in pinned host RAM and stage each ubatch's carry through one VRAM slot, so the prompt still crosses the experts
@@ -421,6 +427,8 @@ private:
     int n_layer = 0;
     int64_t n_embd = 0;
     int64_t n_hc   = 0;
+    int64_t carry_side = 0; // floats per token the model carries next to the hidden state (llama_model::b1_carry_side)
+    int64_t carry_row  = 0; // floats per token of a carry: n_embd*n_hc + carry_side
 
     std::vector<std::string> roles;
     std::vector<size_t>      role_max; // max alloc size per role

@@ -1382,6 +1382,8 @@ struct llama_model {
     // graph position p
     virtual int32_t ink_b1_carry_rows() const { return 0; }
     virtual int32_t ink_b1_visit_slot(int32_t p) const { return p; }
+    // [B1] floats per token a layer range hands to the next one besides the hidden state (llama_b1::carry)
+    virtual int64_t b1_carry_side() const { return 0; }
     // fork (LOOPSPLIT): the physical layer whose weights cache slot il runs (il itself unless the slot repeats a looped
     // core layer). -sm layer splits the devices over the physical layers and puts each repeat slot (KV, graph) on the
     // device of the layer it repeats; read in load_tensors, after load_arch_hparams.
