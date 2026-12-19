@@ -4,6 +4,7 @@
 #include "allreduce-lockstep.cuh"
 #include "common.cuh"
 #include "ggml-backend-impl.h"
+#include "mmvq-q8dense.cuh"
 #include "moe-cache.cuh"
 #include "small-gemv.cuh"
 
@@ -76,7 +77,26 @@ struct wg_node_snapshot {
     ggml_type    src_type[GGML_MAX_SRC] = {};
     int64_t      src_ne[GGML_MAX_SRC][GGML_MAX_DIMS] = {};
     size_t       src_nb[GGML_MAX_SRC][GGML_MAX_DIMS] = {};
+    uint8_t      nano_q8mv_prov = 0;
 };
+
+static uint8_t wg_nano_q8mv_node_prov(const ggml_tensor * node) {
+    if (!ggml_cuda_q8dense_enabled() || node == nullptr || node->op != GGML_OP_MUL_MAT) {
+        return 0u;
+    }
+    const ggml_tensor * w = node->src[0];
+    if (w == nullptr) {
+        return ggml_nano_q8mv_node_provenance_bits(node, false, false, false);
+    }
+    const ggml_tensor * root = w;
+    while (root->view_src != nullptr) {
+        root = root->view_src;
+    }
+    const bool w_has_buf  = w->buffer != nullptr;
+    const bool w_is_comp  = w_has_buf && ggml_backend_buffer_get_usage(w->buffer) == GGML_BACKEND_BUFFER_USAGE_COMPUTE;
+    const bool rt_is_comp = root->buffer != nullptr && ggml_backend_buffer_get_usage(root->buffer) == GGML_BACKEND_BUFFER_USAGE_COMPUTE;
+    return ggml_nano_q8mv_node_provenance_bits(node, w_has_buf, w_is_comp, rt_is_comp);
+}
 
 static wg_node_snapshot wg_snapshot_node(const ggml_tensor * t) {
     wg_node_snapshot s{};
@@ -84,6 +104,7 @@ static wg_node_snapshot wg_snapshot_node(const ggml_tensor * t) {
     s.type  = t->type;
     s.flags = t->flags;
     s.data  = t->data;
+    s.nano_q8mv_prov = wg_nano_q8mv_node_prov(t);
     std::memcpy(s.ne, t->ne, sizeof(s.ne));
     std::memcpy(s.nb, t->nb, sizeof(s.nb));
     std::memcpy(s.op_params, t->op_params, sizeof(s.op_params));
@@ -100,7 +121,8 @@ static wg_node_snapshot wg_snapshot_node(const ggml_tensor * t) {
 }
 
 static bool wg_node_matches(const wg_node_snapshot & s, const ggml_tensor * t) {
-    if (s.op != t->op || s.type != t->type || s.flags != t->flags || s.data != t->data) {
+    if (s.op != t->op || s.type != t->type || s.flags != t->flags || s.data != t->data ||
+        s.nano_q8mv_prov != wg_nano_q8mv_node_prov(t)) {
         return false;
     }
     if (std::memcmp(s.ne, t->ne, sizeof(s.ne)) != 0 ||
@@ -144,6 +166,15 @@ struct ggml_cuda_whole_graph_entry {
     std::vector<wg_node_snapshot> logical_nodes;
     std::vector<int>              subgraph_n_nodes; // [n_backends * n_subgraphs]
     std::vector<wg_node_snapshot> subgraph_nodes;   // concatenated per-device subgraph nodes (including full src metadata)
+    std::vector<std::pair<int, uint8_t>> logical_nano_watch; // [NANO-Q8MV] MUL_MAT provenance (empty when flag off)
+    struct wg_sg_nano_watch {
+        size_t  dev_idx;
+        size_t  sg_idx;
+        int     node_idx;
+        uint8_t prov;
+    };
+    std::vector<wg_sg_nano_watch> subgraph_nano_watch;
+    bool                          nano_watch_valid = false;
     std::vector<uint8_t>          post_allreduce;   // [n_subgraphs]
     std::vector<uint8_t>          pre_gather;       // [n_subgraphs]
     std::vector<int>              fuse_skip;        // [n_subgraphs]
@@ -227,6 +258,9 @@ static void wg_destroy_entry_graphs_impl(ggml_cuda_whole_graph_ctx * wg, ggml_cu
     e.logical_nodes.clear();
     e.subgraph_n_nodes.clear();
     e.subgraph_nodes.clear();
+    e.logical_nano_watch.clear();
+    e.subgraph_nano_watch.clear();
+    e.nano_watch_valid = false;
     e.post_allreduce.clear();
     e.pre_gather.clear();
     e.fuse_skip.clear();
@@ -294,7 +328,8 @@ static bool wg_donor_structure_matches(
     }
     for (int i = 0; i < logical_cgraph->n_nodes; ++i) {
         const ggml_tensor * t = logical_cgraph->nodes[i];
-        if (e.logical_nodes[i].op != t->op || e.logical_nodes[i].type != t->type) {
+        if (e.logical_nodes[i].op != t->op || e.logical_nodes[i].type != t->type ||
+            e.logical_nodes[i].nano_q8mv_prov != wg_nano_q8mv_node_prov(t)) {
             return false;
         }
     }
@@ -493,8 +528,14 @@ static void wg_snapshot_update(
     e.n_nodes     = logical_cgraph->n_nodes;
     e.n_subgraphs = n_subgraphs;
     e.logical_nodes.resize((size_t) logical_cgraph->n_nodes);
+    e.logical_nano_watch.clear();
+    e.subgraph_nano_watch.clear();
+    const bool nano_on = ggml_cuda_q8dense_enabled();
     for (int i = 0; i < logical_cgraph->n_nodes; ++i) {
         e.logical_nodes[i] = wg_snapshot_node(logical_cgraph->nodes[i]);
+        if (nano_on && logical_cgraph->nodes[i]->op == GGML_OP_MUL_MAT) {
+            e.logical_nano_watch.emplace_back(i, e.logical_nodes[i].nano_q8mv_prov);
+        }
     }
     e.post_allreduce.assign(post_allreduce, post_allreduce + n_subgraphs);
     e.pre_gather.assign(pre_gather, pre_gather + n_subgraphs);
@@ -520,10 +561,46 @@ static void wg_snapshot_update(
             const ggml_cgraph * sg = subgraphs_per_dev[j][i];
             const int nn = sg != nullptr ? sg->n_nodes : 0;
             for (int k = 0; k < nn; ++k) {
-                e.subgraph_nodes.push_back(wg_snapshot_node(sg->nodes[k]));
+                const wg_node_snapshot snap = wg_snapshot_node(sg->nodes[k]);
+                e.subgraph_nodes.push_back(snap);
+                if (nano_on && sg->nodes[k]->op == GGML_OP_MUL_MAT) {
+                    e.subgraph_nano_watch.push_back({ j, i, k, snap.nano_q8mv_prov });
+                }
             }
         }
     }
+    e.nano_watch_valid = nano_on;
+}
+
+static bool wg_nano_q8mv_watch_matches(
+        const ggml_cuda_whole_graph_entry & e,
+        const ggml_cgraph                 * logical_cgraph,
+        ggml_cgraph * const * const       * subgraphs_per_dev,
+        size_t                              n_backends,
+        size_t                              n_subgraphs) {
+    if (!ggml_cuda_q8dense_enabled()) {
+        return true;
+    }
+    if (!e.nano_watch_valid) {
+        return false;
+    }
+    for (const auto & item : e.logical_nano_watch) {
+        if (item.first < 0 || item.first >= logical_cgraph->n_nodes ||
+                wg_nano_q8mv_node_prov(logical_cgraph->nodes[item.first]) != item.second) {
+            return false;
+        }
+    }
+    for (const auto & item : e.subgraph_nano_watch) {
+        if (item.dev_idx >= n_backends || item.sg_idx >= n_subgraphs) {
+            return false;
+        }
+        const ggml_cgraph * sg = subgraphs_per_dev[item.dev_idx][item.sg_idx];
+        if (sg == nullptr || item.node_idx < 0 || item.node_idx >= sg->n_nodes ||
+                wg_nano_q8mv_node_prov(sg->nodes[item.node_idx]) != item.prov) {
+            return false;
+        }
+    }
+    return true;
 }
 
 static bool wg_snapshot_matches_and_update(
@@ -1055,7 +1132,8 @@ int ggml_backend_cuda_whole_graph_try_compute(
         bool valid = p2p_still_ok &&
                      entry->q8p_gen == q8p_gen &&
                      entry->n_nodes == logical_cgraph->n_nodes &&
-                     entry->n_subgraphs == n_subgraphs;
+                     entry->n_subgraphs == n_subgraphs &&
+                     wg_nano_q8mv_watch_matches(*entry, logical_cgraph, subgraphs_per_dev, n_backends, n_subgraphs);
         if (valid && entry->plan_build_gen != plan_build_gen) {
             // Host plan was rebuilt (e.g. after a benign stc_compute rotation); verify logical graph,
             // per-device subgraph tensors (including leaf/source layouts), compat, and AR plan are

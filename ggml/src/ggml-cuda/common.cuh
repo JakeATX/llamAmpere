@@ -1533,8 +1533,11 @@ struct ggml_cuda_graph {
         int64_t  node_src_ne[GGML_MAX_SRC][GGML_MAX_DIMS];
         size_t   node_src_nb[GGML_MAX_SRC][GGML_MAX_DIMS];
         uint64_t kv_stream_generation;
+        uint8_t  nano_q8mv_prov;
     };
     std::vector<node_properties> node_props;
+    int nano_q8mv_checked_nodes = -1; // [NANO-Q8MV] node count for nano_q8mv_watch (-1 = unset)
+    std::vector<std::pair<int, uint8_t>> nano_q8mv_watch; // [NANO-Q8MV] (node_idx, prov) for MUL_MAT nodes
     uint64_t nvfp4p_generation = 0; // GGML_CUDA_NVFP4_PLANAR: layout change invalidation
 
     bool is_enabled() const {

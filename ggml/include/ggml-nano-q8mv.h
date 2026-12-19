@@ -82,6 +82,35 @@ static inline bool ggml_nano_q8mv_op_allowed(const struct ggml_tensor * w, const
     return ggml_is_nano_q8mv_weight(w);
 }
 
+// Resolved Nano Q8MV provenance byte for CUDA graph / whole-graph reuse identity.
+// Captures node ALLOW, weight/head flags inherited through view_src, resolved permission,
+// buffer presence/usage on both the tensor and its view root, and Q8_0 weight type so
+// mutating leaf provenance at unchanged addresses invalidates cached graphs.
+static inline uint8_t ggml_nano_q8mv_node_provenance_bits(
+        const struct ggml_tensor * node,
+        bool                       w_has_buf,
+        bool                       w_is_compute_buf,
+        bool                       root_is_compute_buf) {
+    if (node == NULL || node->op != GGML_OP_MUL_MAT) {
+        return 0u;
+    }
+    const struct ggml_tensor * w = node->src[0];
+    uint8_t bits = 0u;
+    if (ggml_is_nano_q8mv_allow(node)) {
+        bits |= (uint8_t) (1u << 0);
+    }
+    if (w != NULL) {
+        if (ggml_is_nano_q8mv_weight(w))        { bits |= (uint8_t) (1u << 1); }
+        if (ggml_is_nano_q8mv_head_weight(w))   { bits |= (uint8_t) (1u << 2); }
+        if (ggml_nano_q8mv_op_allowed(w, node)) { bits |= (uint8_t) (1u << 3); }
+        if (w_has_buf)                          { bits |= (uint8_t) (1u << 4); }
+        if (w_is_compute_buf)                   { bits |= (uint8_t) (1u << 5); }
+        if (root_is_compute_buf)                { bits |= (uint8_t) (1u << 6); }
+        if (w->type == GGML_TYPE_Q8_0)          { bits |= (uint8_t) (1u << 7); }
+    }
+    return bits;
+}
+
 // Normalized boolean environment flag parser shared by the CUDA dispatch, server
 // prompt-cache key, and tests. Treats NULL, empty, whitespace-only, "0", "false",
 // "off", and "no" (case-insensitive, surrounding ASCII whitespace trimmed) as off.

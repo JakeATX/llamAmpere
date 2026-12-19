@@ -786,6 +786,92 @@ static void test_blocker2_glu_branching_subgraph_matcher() {
     NANO_CHECK( ggml_can_fuse_subgraph(cg, start, { GGML_OP_MUL_MAT, GGML_OP_MUL_MAT, GGML_OP_GLU }, { start + 2 }));
 }
 
+// BLOCKER 4 (Astra round 5): resolved Nano provenance fingerprint for CUDA graph / whole-graph reuse.
+// Verifies every provenance mutation at unchanged tensor addresses changes the provenance byte:
+// interior <-> shared head without ALLOW <-> shared head with ALLOW <-> unmarked <-> view_src root
+// mutation <-> buffer usage (WEIGHTS vs COMPUTE) <-> weight type change.
+static void test_blocker4_graph_provenance_fingerprint() {
+    ggml_init_params p = { ggml_tensor_overhead() * 32, nullptr, true };
+    ggml_context_ptr ctx(ggml_init(p));
+    NANO_CHECK(ctx != nullptr);
+    if (!ctx) {
+        return;
+    }
+
+    ggml_tensor * w_root = ggml_new_tensor_2d(ctx.get(), GGML_TYPE_Q8_0, 256, 16);
+    ggml_tensor * w_view = ggml_view_2d(ctx.get(), w_root, 256, 16, w_root->nb[1], 0);
+    ggml_tensor * x      = ggml_new_tensor_2d(ctx.get(), GGML_TYPE_F32, 256, 1);
+    ggml_tensor * mm     = ggml_mul_mat(ctx.get(), w_root, x);
+    ggml_tensor * mm_v   = ggml_mul_mat(ctx.get(), w_view, x);
+    ggml_tensor * add_n  = ggml_add(ctx.get(), x, x);
+
+    // Non-MUL_MAT nodes always report 0.
+    NANO_CHECK(ggml_nano_q8mv_node_provenance_bits(add_n, true, false, false) == 0u);
+
+    auto clear_flags = [](ggml_tensor * t) {
+        t->flags &= ~(GGML_WEIGHT_FLAG_NANO_Q8MV | GGML_WEIGHT_FLAG_NANO_Q8MV_HEAD | GGML_OP_FLAG_NANO_Q8MV_ALLOW);
+    };
+
+    // Direct weight transitions at unchanged addresses:
+    clear_flags(w_root);
+    clear_flags(mm);
+    const uint8_t p_unmarked = ggml_nano_q8mv_node_provenance_bits(mm, true, false, false);
+
+    ggml_set_nano_q8mv_weight(w_root);
+    const uint8_t p_interior = ggml_nano_q8mv_node_provenance_bits(mm, true, false, false);
+
+    clear_flags(w_root);
+    ggml_set_nano_q8mv_head_weight(w_root);
+    const uint8_t p_head_no  = ggml_nano_q8mv_node_provenance_bits(mm, true, false, false);
+
+    ggml_set_nano_q8mv_allow(mm);
+    const uint8_t p_head_yes = ggml_nano_q8mv_node_provenance_bits(mm, true, false, false);
+
+    // Every pair among the 4 states must be strictly distinct.
+    NANO_CHECK(p_unmarked != p_interior);
+    NANO_CHECK(p_unmarked != p_head_no);
+    NANO_CHECK(p_unmarked != p_head_yes);
+    NANO_CHECK(p_interior != p_head_no);
+    NANO_CHECK(p_interior != p_head_yes);
+    NANO_CHECK(p_head_no  != p_head_yes);
+
+    // Buffer usage mutation (WEIGHTS -> COMPUTE) and missing buffer must change provenance.
+    clear_flags(w_root);
+    clear_flags(mm);
+    ggml_set_nano_q8mv_weight(w_root);
+    const uint8_t p_int_comp   = ggml_nano_q8mv_node_provenance_bits(mm, true, true, true);
+    const uint8_t p_int_nobuf  = ggml_nano_q8mv_node_provenance_bits(mm, false, false, false);
+    NANO_CHECK(p_int_comp  != p_interior);
+    NANO_CHECK(p_int_nobuf != p_interior);
+
+    // View-root flag mutation at unchanged w_view address must propagate into mm_v provenance.
+    clear_flags(w_root);
+    clear_flags(w_view);
+    clear_flags(mm_v);
+    const uint8_t pv_unmarked = ggml_nano_q8mv_node_provenance_bits(mm_v, true, false, false);
+    ggml_set_nano_q8mv_weight(w_root);
+    const uint8_t pv_interior = ggml_nano_q8mv_node_provenance_bits(mm_v, true, false, false);
+    clear_flags(w_root);
+    ggml_set_nano_q8mv_head_weight(w_root);
+    const uint8_t pv_head_no  = ggml_nano_q8mv_node_provenance_bits(mm_v, true, false, false);
+    ggml_set_nano_q8mv_allow(mm_v);
+    const uint8_t pv_head_yes = ggml_nano_q8mv_node_provenance_bits(mm_v, true, false, false);
+    NANO_CHECK(pv_unmarked != pv_interior);
+    NANO_CHECK(pv_interior != pv_head_no);
+    NANO_CHECK(pv_head_no  != pv_head_yes);
+    NANO_CHECK(pv_head_yes != pv_unmarked);
+
+    // View-root compute-buffer mutation also changes provenance.
+    const uint8_t pv_root_comp = ggml_nano_q8mv_node_provenance_bits(mm_v, true, false, true);
+    NANO_CHECK(pv_root_comp != pv_head_yes);
+
+    // Type mutation (Q8_0 -> F16) at unchanged address also changes provenance.
+    w_root->type = GGML_TYPE_F16;
+    const uint8_t p_f16 = ggml_nano_q8mv_node_provenance_bits(mm, true, false, false);
+    w_root->type = GGML_TYPE_Q8_0;
+    NANO_CHECK(p_f16 != p_interior);
+}
+
 int main() {
     ggml_backend_load_all();
     if (getenv("NANO_Q8MV_PC_CHILD_ROLE") != nullptr) {
@@ -797,6 +883,7 @@ int main() {
     test_blocker2_glu_branching_subgraph_matcher();
     test_env_and_prompt_cache_isolation();
     test_shared_head_positive_permission();
+    test_blocker4_graph_provenance_fingerprint();
     test_compiled_arch_guard();
     test_sm_derived_route_expectations();
     test_activation_quant_non_bit_identity();

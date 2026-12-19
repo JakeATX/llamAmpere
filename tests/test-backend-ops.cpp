@@ -17131,6 +17131,258 @@ struct test_nano_q8mv_graph_opt : public test_case {
     }
 };
 
+// Helper: fills a K=256 (or K>=256) Q8_0 weight and F32 activation with the exact three-way
+// arithmetic discriminator from Astra round 5 Blocker 6:
+//   x = (127.0f, 0.5f, 0, ...)
+//   w row r block 0: scale d = 1.0f (FP16 0x3C00), qs[1] = 1, all others 0
+// Expected exact outputs:
+//   Q8A16 (FP32 activation)       -> 0.5f
+//   Stock Q8_0 MMVQ (roundf)      -> 1.0f
+//   Nano A (ties-to-even FMA)     -> 0.0f
+static void nano_q8mv_fill_three_way_discriminator(ggml_tensor * w, ggml_tensor * x) {
+    const int64_t K   = w->ne[0];
+    const int64_t M   = w->ne[1];
+    const int64_t nb  = K / ggml_blck_size(GGML_TYPE_Q8_0);
+    const size_t  bsz = ggml_type_size(GGML_TYPE_Q8_0);
+    const ggml_fp16_t one_h = ggml_fp32_to_fp16(1.0f);
+
+    std::vector<uint8_t> w_bytes(ggml_nbytes(w), 0u);
+    for (int64_t r = 0; r < M; ++r) {
+        uint8_t * blk0 = w_bytes.data() + (size_t) r * (size_t) nb * bsz;
+        memcpy(blk0, &one_h, sizeof(one_h));
+        int8_t * qs = (int8_t *) (blk0 + sizeof(one_h));
+        qs[1] = 1;
+    }
+    ggml_backend_tensor_set(w, w_bytes.data(), 0, w_bytes.size());
+
+    std::vector<float> x_vals((size_t) K, 0.0f);
+    x_vals[0] = 127.0f;
+    x_vals[1] = 0.5f;
+    ggml_backend_tensor_set(x, x_vals.data(), 0, x_vals.size() * sizeof(float));
+}
+
+// BLOCKER 4 replay regression: alternates interior, shared head without ALLOW, shared head with ALLOW,
+// unmarked source, compute buffer, and view-root provenance at UNCHANGED addresses (both uid==0 and
+// non-zero uid) after genuine CUDA graph capture, comparing every round byte-for-byte with a fresh
+// eager CUDA backend using the 3-way arithmetic discriminator input (0.0f vs 0.5f vs 1.0f).
+struct test_nano_q8mv_graph_provenance_replay : public test_case {
+    const int64_t m;
+    const int64_t k;
+    int           round = 0;
+
+    test_nano_q8mv_graph_provenance_replay(int64_t m, int64_t k) : m(m), k(k) {}
+
+    std::string op_desc(ggml_tensor * t) override {
+        GGML_UNUSED(t);
+        return "NANO_Q8MV";
+    }
+    std::string vars() override {
+        return "case=graph_replay_provenance," + VARS_TO_STR2(m, k);
+    }
+    double max_nmse_err() override { return 5e-4; }
+    size_t max_tensors() override { return 24; }
+    bool use_weight_context() override { return true; }
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        return build_graph(ctx, ctx);
+    }
+
+    ggml_tensor * build_graph(ggml_context * ctx, ggml_context * ctx_weights) override {
+        round = 0;
+        ggml_tensor * w = ggml_new_tensor_2d(ctx_weights, GGML_TYPE_Q8_0, k, m);
+        ggml_tensor * x = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, k, 1);
+        return ggml_mul_mat(ctx, w, x);
+    }
+
+    void initialize_tensors(ggml_context * ctx) override {
+        for (ggml_tensor * t = ggml_get_first_tensor(ctx); t != nullptr; t = ggml_get_next_tensor(ctx, t)) {
+            if (t->op == GGML_OP_NONE) {
+                init_tensor_uniform(t);
+            }
+        }
+    }
+
+    void before_backend_eval(ggml_backend_t backend) override {
+        GGML_UNUSED(backend);
+        ++round;
+    }
+
+    bool verify_backend_result(ggml_backend_t backend) override {
+        if (!nano_q8mv_is_cuda(backend) || round != 1) {
+            return true;
+        }
+        nano_q8mv_cnt_fn fc = nano_q8mv_counter(backend);
+        int nsm = 0; bool dev_ok = false, graphs_compiled = false;
+        if (!fc || !nano_q8mv_get_device_info(backend, nsm, dev_ok, graphs_compiled) || nsm <= 0) {
+            printf("[NANO_Q8MV:graph_replay_provenance] missing counter/device_info proc ");
+            return false;
+        }
+        const ggml_nano_q8mv_effective_state env_st = nano_q8mv_eff_env();
+        const bool graphs_on = graphs_compiled && !nano_q8mv_graphs_disabled();
+        const float non_nano_val = (env_st.q8a16_on && env_st.q8a16_maxt >= 1) ? 0.5f : 1.0f;
+
+        ggml_backend_dev_t dev = ggml_backend_get_device(backend);
+        auto clear_nano_flags = [](ggml_tensor * t) {
+            t->flags &= ~(GGML_WEIGHT_FLAG_NANO_Q8MV | GGML_WEIGHT_FLAG_NANO_Q8MV_HEAD | GGML_OP_FLAG_NANO_Q8MV_ALLOW);
+        };
+
+        auto run_transition_suite = [&](const char * suite_name, bool use_view, uint64_t fixed_uid) -> bool {
+            ggml_backend_ptr be(ggml_backend_dev_init(dev, nullptr));
+            if (!be) {
+                printf("[NANO_Q8MV:graph_replay_provenance:%s] failed to init backend ", suite_name);
+                return false;
+            }
+            ggml_init_params wp = { ggml_tensor_overhead() * 8, nullptr, true };
+            ggml_init_params gp = { ggml_tensor_overhead() * 16 + ggml_graph_overhead_custom(16, false), nullptr, true };
+            ggml_context_ptr wctx(ggml_init(wp));
+            ggml_context_ptr gctx(ggml_init(gp));
+            ggml_tensor * w_root = ::ggml_new_tensor_2d(wctx.get(), GGML_TYPE_Q8_0, k, m);
+            ggml_backend_buffer_ptr wbuf(ggml_backend_alloc_ctx_tensors(wctx.get(), be.get()));
+            if (!wbuf) {
+                printf("[NANO_Q8MV:graph_replay_provenance:%s] weight alloc failed ", suite_name);
+                return false;
+            }
+            ggml_backend_buffer_set_usage(wbuf.get(), GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
+
+            ggml_tensor * w_op = w_root;
+            if (use_view) {
+                w_op = ggml_view_2d(gctx.get(), w_root, k, m, w_root->nb[1], 0);
+            }
+            ggml_tensor * x   = ::ggml_new_tensor_2d(gctx.get(), GGML_TYPE_F32, k, 1);
+            ggml_tensor * mm  = ggml_mul_mat(gctx.get(), w_op, x);
+            ggml_cgraph * cg  = ggml_new_graph_custom(gctx.get(), 16, false);
+            ggml_build_forward_expand(cg, mm);
+            cg->uid = fixed_uid;
+
+            ggml_backend_buffer_ptr cbuf(ggml_backend_alloc_ctx_tensors(gctx.get(), be.get()));
+            if (!cbuf) {
+                printf("[NANO_Q8MV:graph_replay_provenance:%s] compute alloc failed ", suite_name);
+                return false;
+            }
+            if (use_view) {
+                w_op->data   = w_root->data;
+                w_op->buffer = w_root->buffer;
+            }
+            nano_q8mv_fill_three_way_discriminator(w_root, x);
+
+            const void * const saved_w_ptr  = w_op->data;
+            const void * const saved_x_ptr  = x->data;
+            const void * const saved_mm_ptr = mm->data;
+            const size_t n_bytes = ggml_nbytes(mm);
+            const std::vector<float> h_nan((size_t) m, std::numeric_limits<float>::quiet_NaN());
+
+            struct prov_phase {
+                const char * name;
+                bool         set_weight;
+                bool         set_head;
+                bool         set_allow;
+                bool         compute_buf;
+                bool         expect_nano;
+            };
+            const prov_phase phases[] = {
+                { "interior_1",    true,  false, false, false, true  },
+                { "head_no_allow", false, true,  false, false, false },
+                { "head_allow",    false, true,  true,  false, true  },
+                { "unmarked",      false, false, false, false, false },
+                { "interior_2",    true,  false, false, false, true  },
+                { "compute_buf",   true,  false, false, true,  false },
+                { "interior_3",    true,  false, false, false, true  },
+            };
+
+            for (const auto & ph : phases) {
+                clear_nano_flags(w_root);
+                if (use_view) { clear_nano_flags(w_op); }
+                clear_nano_flags(mm);
+                if (ph.set_weight) { ggml_set_nano_q8mv_weight(w_root); }
+                if (ph.set_head)   { ggml_set_nano_q8mv_head_weight(w_root); }
+                if (ph.set_allow)  { ggml_set_nano_q8mv_allow(mm); }
+                ggml_backend_buffer_set_usage(wbuf.get(),
+                    ph.compute_buf ? GGML_BACKEND_BUFFER_USAGE_COMPUTE : GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
+
+                // Verify addresses and geometry are strictly unchanged across every transition.
+                if (w_op->data != saved_w_ptr || x->data != saved_x_ptr || mm->data != saved_mm_ptr) {
+                    printf("[NANO_Q8MV:graph_replay_provenance:%s:%s] tensor address changed ", suite_name, ph.name);
+                    return false;
+                }
+
+                // Fresh eager backend golden output for this exact provenance state.
+                ggml_backend_ptr be_eager(ggml_backend_dev_init(dev, nullptr));
+                if (!be_eager) {
+                    printf("[NANO_Q8MV:graph_replay_provenance:%s:%s] fresh eager init failed ", suite_name, ph.name);
+                    return false;
+                }
+                ggml_backend_tensor_set(mm, h_nan.data(), 0, n_bytes);
+                if (ggml_backend_graph_compute(be_eager.get(), cg) != GGML_STATUS_SUCCESS) {
+                    printf("[NANO_Q8MV:graph_replay_provenance:%s:%s] fresh eager compute failed ", suite_name, ph.name);
+                    return false;
+                }
+                ggml_backend_synchronize(be_eager.get());
+                std::vector<uint8_t> eager_bytes(n_bytes);
+                std::vector<float>   eager_f((size_t) m);
+                ggml_backend_tensor_get(mm, eager_bytes.data(), 0, n_bytes);
+                memcpy(eager_f.data(), eager_bytes.data(), n_bytes);
+
+                const bool bf16_det_n1 = (env_st.bf16_det_mode == 8 || env_st.bf16_det_mode == 9) &&
+                                         env_st.bf16_det_min_n <= 1;
+                const float want_val = bf16_det_n1
+                    ? 0.5f
+                    : (ph.compute_buf
+                        ? 1.0f
+                        : ((ph.expect_nano && env_st.active && dev_ok) ? 0.0f : non_nano_val));
+                const bool eager_val_ok = (use_view && ph.compute_buf && !bf16_det_n1)
+                    ? (eager_f[0] == 1.0f || eager_f[0] == 0.5f)
+                    : (eager_f[0] == want_val);
+                if (!eager_val_ok) {
+                    printf("[NANO_Q8MV:graph_replay_provenance:%s:%s] eager discriminator mismatch (got %.6f want %.6f) ",
+                           suite_name, ph.name, eager_f[0], want_val);
+                    return false;
+                }
+
+                // Run 4 rounds on the persistent backend `be` (triggering capture + replay on rounds 2..4)
+                // and assert byte-exact equality with fresh eager on EVERY round (including round 0 right
+                // after the provenance flip!).
+                const int64_t rep0 = fc(be.get(), "cuda_graph_replays");
+                std::vector<uint8_t> got_bytes(n_bytes);
+                for (int r = 0; r < 4; ++r) {
+                    ggml_backend_tensor_set(mm, h_nan.data(), 0, n_bytes);
+                    if (ggml_backend_graph_compute(be.get(), cg) != GGML_STATUS_SUCCESS) {
+                        printf("[NANO_Q8MV:graph_replay_provenance:%s:%s] compute round %d failed ",
+                               suite_name, ph.name, r);
+                        return false;
+                    }
+                    ggml_backend_synchronize(be.get());
+                    ggml_backend_tensor_get(mm, got_bytes.data(), 0, n_bytes);
+                    if (got_bytes != eager_bytes) {
+                        float got0 = 0.0f;
+                        memcpy(&got0, got_bytes.data(), sizeof(float));
+                        printf("[NANO_Q8MV:graph_replay_provenance:%s:%s] stale graph replay at round %d (got %.6f want %.6f) ",
+                               suite_name, ph.name, r, got0, want_val);
+                        return false;
+                    }
+                }
+                const int64_t rep1 = fc(be.get(), "cuda_graph_replays");
+                if (graphs_on && rep1 <= rep0) {
+                    printf("[NANO_Q8MV:graph_replay_provenance:%s:%s] expected genuine CUDA graph replay (%lld -> %lld) ",
+                           suite_name, ph.name, (long long) rep0, (long long) rep1);
+                    return false;
+                }
+            }
+            return true;
+        };
+
+        if (!run_transition_suite("direct_uid0", /*use_view=*/false, /*fixed_uid=*/0ull)) {
+            return false;
+        }
+        if (!run_transition_suite("view_uid0", /*use_view=*/true, /*fixed_uid=*/0ull)) {
+            return false;
+        }
+        if (!run_transition_suite("direct_uid_nonzero", /*use_view=*/false, /*fixed_uid=*/0x5A012345ull)) {
+            return false;
+        }
+        return true;
+    }
+};
+
 static void add_nano_q8mv_cases(std::vector<std::unique_ptr<test_case>> & cases, bool perf) {
     if (perf) {
         for (const auto & mk : std::vector<std::array<int64_t, 2>>{
@@ -17209,6 +17461,7 @@ static void add_nano_q8mv_cases(std::vector<std::unique_ptr<test_case>> & cases,
     cases.emplace_back(new test_nano_q8mv_concurrent());
     cases.emplace_back(new test_nano_q8mv_borrowed_scratch());
     cases.emplace_back(new test_nano_q8mv_graph_opt());
+    cases.emplace_back(new test_nano_q8mv_graph_provenance_replay(16, 256));
 }
 
 // [Q8P] Lossless row-local planar Q8_0 repack + bit-identical decode GEMV / fused T=1 MMVQ / prefill MMQ.
