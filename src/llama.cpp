@@ -337,7 +337,7 @@ const char * llama_model_last_load_error() {
 // Returns 0 on success, -1 on error, and -2 on cancellation via llama_progress_callback
 static std::pair<int, llama_model *> llama_model_load(struct gguf_context * metadata, llama_model_set_tensor_data_t set_tensor_data, void * set_tensor_data_ud,
         const llama_model_tensor_source * tensor_source,
-        const std::string & fname, std::vector<std::string> & splits, FILE * file, llama_model_params & params) {
+        const std::string & fname, std::vector<std::string> & splits, FILE * file, llama_model_params & params, int moe_cache_hint) {
     g_llama_model_last_load_error.clear();
     try {
         llama_model_loader ml(metadata, set_tensor_data, set_tensor_data_ud, tensor_source, fname, splits, file, params.load_mode,
@@ -347,6 +347,7 @@ static std::pair<int, llama_model *> llama_model_load(struct gguf_context * meta
 
         ml.print_info();
         std::unique_ptr<llama_model> model_ptr(llama_model_create(ml, params));
+        model_ptr->moe_cache_hint = moe_cache_hint;
 
         bool ok = llama_prepare_model_devices(params, model_ptr.get());
         if (!ok) {
@@ -415,6 +416,7 @@ static struct llama_model * llama_model_load_from_file_impl(
         std::vector<std::string> & splits,
         FILE * file,
         struct llama_model_params params) {
+    const int moe_cache_hint = llama_model_take_load_hint_moe_cache(); // once, at the outermost entry, before any callback or early return
     {
         int n_sources_defined = 0;
         if (metadata != nullptr) {
@@ -458,7 +460,7 @@ static struct llama_model * llama_model_load_from_file_impl(
         };
     }
 
-    const auto [status, model] = llama_model_load(metadata, set_tensor_data, set_tensor_data_ud, tensor_source, path_model, splits, file, params);
+    const auto [status, model] = llama_model_load(metadata, set_tensor_data, set_tensor_data_ud, tensor_source, path_model, splits, file, params, moe_cache_hint);
     GGML_ASSERT(status <= 0);
     if (status < 0) {
         if (status == -1) {

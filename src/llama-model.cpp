@@ -3265,6 +3265,7 @@ static ink_host_load prepare_ink_host_load(const llama_model & model, llama_mode
 // set by the caller right before the load and cleared right after, so no other load (drafter, bench, examples) inherits it; no public struct change.
 static thread_local int g_moe_cache_hint = -1;
 void llama_model_load_hint_moe_cache(int expected) { g_moe_cache_hint = expected; }
+int  llama_model_take_load_hint_moe_cache() { const int v = g_moe_cache_hint; g_moe_cache_hint = -1; return v; } // consume-on-read
 
 bool llama_model_base::load_tensors(llama_model_loader & ml) {
     const auto & split_mode   = params.split_mode;
@@ -3305,8 +3306,7 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
         else if (devices.size() != 1)             { skip = "more than one device (use one card or -sm none)"; }
         else if (ggml_backend_dev_type(devices[0].dev) != GGML_BACKEND_DEVICE_TYPE_GPU ||
                  strcmp(ggml_backend_reg_name(ggml_backend_dev_backend_reg(devices[0].dev)), "CUDA") != 0) { skip = "the device is not a CUDA GPU (ONEGRAPH page-locks through CUDA)"; }
-        else if (g_moe_cache_hint != 1) { skip = g_moe_cache_hint == 0 ? "the expert cache is off (--moe-cache off / fit / size off / cache trace)" : "the caller gave no expert cache decision (only the server path pins)"; }
-        else if (const char * ca = getenv("LLAMA_MOE_CACHE_AUTO"); ca && ca[0] && atoi(ca) == 0) { skip = "the expert cache is off (LLAMA_MOE_CACHE_AUTO=0 / --moe-cache off)"; }
+        else if (moe_cache_hint != 1) { skip = moe_cache_hint == 0 ? "the expert cache is off (--moe-cache off / fit / size off / cache trace)" : "the caller gave no expert cache decision (only the server path pins)"; }
         if (skip) {
             if (!ml.no_alloc) {
                 LLAMA_LOG_INFO("%s: [NANOOG] off: %s: mmap, regular lookups\n", __func__, skip);

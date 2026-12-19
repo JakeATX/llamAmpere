@@ -3133,6 +3133,8 @@ common_init_result::common_init_result(common_params & params, bool model_only) 
         if (errno != 0 || end == e || *end != '\0' || v <= 0) { return 0; }
         return (int32_t) std::max(64L, std::min(65536L, v));
     };
+    const char * nano_uc_env = getenv("LLAMA_UB_CEILING");
+    const bool nano_ub_env_invalid = nano_uc_env && nano_uc_env[0] && nano_ub_env() == 0; // set but not a positive decimal: the pre-load rules above misread it
     const char * nano_ladder_env = getenv("LLAMA_DEEPCTX_LADDER");
     const char * nano_ubdef_env  = getenv("LLAMA_UBDEFAULT");
     const bool nano_ub_policy_ok = params.n_ubatch_auto && params.ub_auto && !ub_fixed_env && common_arch_defaults_enabled() &&
@@ -3242,9 +3244,7 @@ common_init_result::common_init_result(common_params & params, bool model_only) 
         }
         // -b on a 24 GB card: the table's batch_24g (Inkling 2048: INKCOMP F262 -ub 1024 -b 2048), else the UBDEFAULT rule
         const int32_t batch_24g = common_arch_defaults_enabled() ? common_arch_batch_24g(ub_arch) : 0;
-        if (ub_arch == "nemochonk") { // Nano / Flash: one checked parse (garbage / 0 / negative = unset, no 64-row surprise); other archs keep the old rule
-            if (const int32_t v = nano_ub_env(); v > 0) { ceiling = v; }
-        } else if (const char * e = getenv("LLAMA_UB_CEILING"); e && e[0]) {
+        if (const char * e = getenv("LLAMA_UB_CEILING"); e && e[0]) {
             ceiling = std::max(64, std::min(65536, atoi(e)));
         }
         const char * stream_env = getenv("LLAMA_INK_STREAM");
@@ -3431,17 +3431,21 @@ common_init_result::common_init_result(common_params & params, bool model_only) 
                 }
             }
         } arena_scope(force_moe_arena_off && !params.fit_params);
-        // the cache decision of THIS load, after the fit (explicit size wins over mode off, as the context does; SIZE_MAX = off; auto needs the mode and the env on)
+        // the cache decision of THIS load, from the FINAL context parameters (what the context will really build: an explicit size builds a cache even with
+        // mode off, SIZE_MAX = off, 0 = auto needs the auto flag, the mode and LLAMA_MOE_CACHE_AUTO != "0" exactly as the context reads it), and only for
+        // loads that reach a context. Known ONEGRAPH incompatibilities (trace, round admission, few-row CPU, CPU share) decline before RAM is spent.
+        struct hint_guard { ~hint_guard() { llama_model_load_hint_moe_cache(-1); } } hint_clear; // every exit path, exceptions included
         {
+            auto env_on = [](const char * n) { const char * e = getenv(n); return e && e[0] && strcmp(e, "0") != 0; };
             const char * auto_env = getenv("LLAMA_MOE_CACHE_AUTO");
-            const char * trace_env = getenv("LLAMA_MOE_CACHE_TRACE");
-            const bool explicit_size = params.moe_cache_size != 0 && params.moe_cache_size != SIZE_MAX;
-            const bool auto_cache = params.moe_cache_size == 0 && params.moe_cache.mode != COMMON_MOE_CACHE_MODE_OFF && !(auto_env && auto_env[0] && atoi(auto_env) == 0);
-            const bool trace_on = trace_env && trace_env[0]; // a cache trace makes ONEGRAPH decline after the load
-            llama_model_load_hint_moe_cache((explicit_size || auto_cache) && !trace_on ? 1 : 0);
+            const bool explicit_size = cparams.moe_cache_size != 0 && cparams.moe_cache_size != SIZE_MAX;
+            const bool auto_cache = cparams.moe_cache_size == 0 && cparams.moe_cache_mode != LLAMA_MOE_CACHE_MODE_OFF &&
+                    !(auto_env && strcmp(auto_env, "0") == 0);
+            const bool incompatible = env_on("LLAMA_MOE_CACHE_TRACE") || env_on("LLAMA_MOE_CACHE_ROUND") || env_on("LLAMA_MOE_CACHE_FEWROW_CPU") ||
+                    cparams.moe_cache_cpu_share > 0.0f;
+            llama_model_load_hint_moe_cache(!model_only && (explicit_size || auto_cache) && !incompatible ? 1 : 0);
         }
         model = common_model_load(params.model.get_paths(), mparams);
-        llama_model_load_hint_moe_cache(-1);
     }
     fit_env_lock.unlock();
     if (model == NULL) {
@@ -3602,15 +3606,23 @@ common_init_result::common_init_result(common_params & params, bool model_only) 
         if (!nano_off) {
             target = uc_v > 0 ? uc_v : 1024;
         }
-        if (target > 0 && target < (int32_t) params.n_ubatch) {
+        if (nano_ub_env_invalid && !nano_off) {
+            // an invalid ceiling must not suppress the Nano default (the pre-load branches read it as a tiny cap or kept the start value)
+            target = preset_ub_cap > 0 ? std::min<int32_t>(preset_ub_cap, 1024) : 1024;
+        }
+        if (uc_v > 0 && !nano_off) {
+            params.n_ubatch_cap_src = "LLAMA_UB_CEILING"; // the effective source, even when nothing changes
+        }
+        const bool apply = target > 0 && (nano_ub_env_invalid ? target != (int32_t) params.n_ubatch : target < (int32_t) params.n_ubatch);
+        if (apply) {
+            const uint32_t old_ub = params.n_ubatch;
             params.n_ubatch  = target;
             cparams.n_ubatch = std::min<uint32_t>(cparams.n_ubatch, (uint32_t) target);
             params.n_ubatch_cap_src = uc_v > 0 ? "LLAMA_UB_CEILING" : "Nano host experts";
             if (!params.card_preset.empty()) {
-                for (const char * from : {" --ubatch-size 2048", " --ubatch-size 1024"}) {
-                    const size_t pos = params.card_preset_flags.find(from);
-                    if (pos != std::string::npos) { params.card_preset_flags.replace(pos, strlen(from), " --ubatch-size " + std::to_string(target)); }
-                }
+                const std::string from = " --ubatch-size " + std::to_string(old_ub);
+                const size_t pos = params.card_preset_flags.find(from);
+                if (pos != std::string::npos) { params.card_preset_flags.replace(pos, from.size(), " --ubatch-size " + std::to_string(target)); }
             }
             LOG_INF("%s: [NANOUB] Nano with host experts: dynamic ub ceiling %d (%s); LLAMA_NANO_UB_DEFAULT=0 restores the table\n", __func__,
                     target, uc_v > 0 ? "LLAMA_UB_CEILING" : "more VRAM for the expert cache");
