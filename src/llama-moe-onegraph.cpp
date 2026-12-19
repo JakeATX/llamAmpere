@@ -71,7 +71,7 @@ llama_moe_og * llama_moe_og::create(ggml_backend_t main, ggml_backend_buffer_typ
             "ggml_backend_cuda_moe_og_pin_alias");
     og->unpin = (void (*)(void *)) ggml_backend_reg_get_proc_address(reg, "ggml_backend_cuda_moe_og_unpin_token");
     auto host_alias = (void * (*)(ggml_backend_t, void *, size_t)) ggml_backend_reg_get_proc_address(reg,
-            "ggml_backend_cuda_moe_og_host_alias");
+            GGML_MOE_OG_HOST_ALIAS);
     auto host_alias_v2 = (void * (*)(ggml_backend_t, void *, size_t, uint32_t, size_t, size_t, size_t, size_t))
             ggml_backend_reg_get_proc_address(reg, "ggml_backend_cuda_moe_og_host_alias_v2");
     og->v2_unbind = (void (*)(void *)) ggml_backend_reg_get_proc_address(reg,
@@ -127,10 +127,6 @@ llama_moe_og * llama_moe_og::create(ggml_backend_t main, ggml_backend_buffer_typ
         return og.release();
     }
 
-    // S5/Blocker #8: bidirectional protocol compatibility check.
-    //   - Legacy mode (C-off) keeps the protocol-4 wire ABI (rec=7024, done@352, ring=449600, ctrl=64) so
-    //     libraries interoperate safely on modes 0..1 while still rejecting any mismatched proto_info if exported.
-    //   - Exact-PF v2 (C-on) REQUIRES proto_info_v2 + host_alias_v2 + v2_unbind and exact ABI agreement on both sides.
     {
         auto proto_info_v2 = (void (*)(uint32_t *, size_t *, size_t *, size_t *, size_t *, size_t *))
             ggml_backend_reg_get_proc_address(reg, "ggml_backend_cuda_moe_og_proto_info_v2");
@@ -140,9 +136,7 @@ llama_moe_og * llama_moe_og::create(ggml_backend_t main, ggml_backend_buffer_typ
             uint32_t be_ver = 0;
             size_t be_rec = 0, be_ring = 0, be_ext = 0, be_ctrl_leg = 0, be_ctrl_ex = 0;
             proto_info_v2(&be_ver, &be_rec, &be_ring, &be_ext, &be_ctrl_leg, &be_ctrl_ex);
-            const bool base_ok = (be_rec == sizeof(ggml_moe_og_rec) &&
-                                  be_ring == sizeof(ggml_moe_og_ring) &&
-                                  be_ctrl_leg == GGML_MOE_OG_CTRL_BYTES);
+            const bool base_ok = ggml_moe_og_proto_compatible(be_ver, be_rec, be_ring, be_ctrl_leg);
             const bool v2_ok   = ggml_moe_og_proto_v2_compatible(be_ver, be_rec, be_ring, be_ext, be_ctrl_leg, be_ctrl_ex) != 0;
             if (!base_ok || (enable_exact_pf && !v2_ok)) {
                 LLAMA_LOG_WARN("%s: [ONEGRAPH] off: protocol mismatch between libllama (v%u, rec=%zu, ring=%zu, ext=%zu, ctrl=%zu/%zu) "
@@ -161,13 +155,16 @@ llama_moe_og * llama_moe_og::create(ggml_backend_t main, ggml_backend_buffer_typ
             uint32_t be_ver = 0;
             size_t be_rec = 0, be_ring = 0, be_ctrl = 0;
             proto_info_v1(&be_ver, &be_rec, &be_ring, &be_ctrl);
-            if (be_rec != sizeof(ggml_moe_og_rec) || be_ring != sizeof(ggml_moe_og_ring) || be_ctrl != GGML_MOE_OG_CTRL_BYTES) {
+            if (!ggml_moe_og_proto_compatible(be_ver, be_rec, be_ring, be_ctrl)) {
                 LLAMA_LOG_WARN("%s: [ONEGRAPH] off: legacy protocol layout mismatch between libllama (rec=%zu, ring=%zu, ctrl=%zu) "
                         "and CUDA backend (v%u, rec=%zu, ring=%zu, ctrl=%zu)\n",
                         __func__, sizeof(ggml_moe_og_rec), sizeof(ggml_moe_og_ring), (size_t) GGML_MOE_OG_CTRL_BYTES,
                         (unsigned) be_ver, be_rec, be_ring, be_ctrl);
                 return nullptr;
             }
+        } else {
+            LLAMA_LOG_WARN("%s: [ONEGRAPH] off: missing ring protocol information\n", __func__);
+            return nullptr;
         }
         if (enable_exact_pf && (!host_alias_v2 || !og->v2_unbind)) {
             LLAMA_LOG_WARN("%s: [ONEGRAPH] off: backend is missing versioned v2 ring registration entry point\n", __func__);

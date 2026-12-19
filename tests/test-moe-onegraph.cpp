@@ -49,7 +49,7 @@ int main() {
     memset(ring, 0, sizeof(*ring));
     auto reg = ggml_backend_dev_backend_reg(dev);
     CHECK(reg);
-    auto host_alias = (void * (*)(ggml_backend_t, void *, size_t)) ggml_backend_reg_get_proc_address(reg, "ggml_backend_cuda_moe_og_host_alias");
+    auto host_alias = (void * (*)(ggml_backend_t, void *, size_t)) ggml_backend_reg_get_proc_address(reg, GGML_MOE_OG_HOST_ALIAS);
     auto count = (int64_t (*)(ggml_backend_t, const char *)) ggml_backend_reg_get_proc_address(reg, "ggml_backend_cuda_fusion_count");
     CHECK(host_alias && count);
     void * ring_dev = host_alias(main_b, ring, sizeof(*ring));

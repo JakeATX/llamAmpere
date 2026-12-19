@@ -452,8 +452,9 @@ int main() {
 
     ggml_backend_reg_t reg = ggml_backend_dev_backend_reg(dev);
     CHECK(reg != nullptr);
+    CHECK(ggml_backend_reg_get_proc_address(reg, "ggml_backend_cuda_moe_og_host_alias") == nullptr);
     auto host_alias = (void * (*)(ggml_backend_t, void *, size_t))
-        ggml_backend_reg_get_proc_address(reg, "ggml_backend_cuda_moe_og_host_alias");
+        ggml_backend_reg_get_proc_address(reg, GGML_MOE_OG_HOST_ALIAS);
     auto host_alias_v2 = (void * (*)(ggml_backend_t, void *, size_t, uint32_t, size_t, size_t, size_t, size_t))
         ggml_backend_reg_get_proc_address(reg, "ggml_backend_cuda_moe_og_host_alias_v2");
     auto v2_unbind = (void (*)(void *))
@@ -496,6 +497,7 @@ int main() {
         auto * h_ring = (ggml_moe_og_ring *) ggml_backend_buffer_get_base(b_ring);
         memset(h_ring, 0, sizeof(*h_ring));
         // Reject mismatched version, old rec/ring sizes, missing ext, 64B/128B exact ctrl, truncated size
+        CHECK(host_alias_v2(main_b, h_ring, sizeof(*h_ring), 3, 6960, 445504, ext_sz, GGML_MOE_OG_CTRL_BYTES_EXACT) == nullptr);
         CHECK(host_alias_v2(main_b, h_ring, sizeof(*h_ring), 2, 7024, 449600, 27712, GGML_MOE_OG_CTRL_BYTES_EXACT) == nullptr);
         CHECK(host_alias_v2(main_b, h_ring, sizeof(*h_ring), 1, 7024, 449600, ext_sz, GGML_MOE_OG_CTRL_BYTES_EXACT) == nullptr);
         CHECK(host_alias_v2(main_b, h_ring, sizeof(*h_ring), be_ver, 7232, 462912, ext_sz, GGML_MOE_OG_CTRL_BYTES_EXACT) == nullptr);

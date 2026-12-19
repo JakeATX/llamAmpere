@@ -1674,7 +1674,7 @@ int main() {
         CHECK(sizeof(ggml_moe_og_exact_layer_meta) == 80);
         CHECK(sizeof(ggml_moe_og_exact_ext)        == 126528);
 
-        // 11b. Sequence 1 and record 62 live strictly inside the 445,504 B base allocation (no OOB past ring)
+        // 11b. Sequence 1 and record 62 live strictly inside the 449,600 B base allocation (no OOB past ring)
         auto ring = std::make_unique<ggml_moe_og_ring>();
         auto ext  = std::make_unique<ggml_moe_og_exact_ext>();
         memset(ring.get(), 0, sizeof(*ring));
@@ -1686,7 +1686,7 @@ int main() {
         CHECK(rec62_off == 64ULL + 62ULL * 7024ULL);
         CHECK(rec62_off + sizeof(ggml_moe_og_rec) <= 449600ULL);
 
-        // 11c. Legacy poll (old libllama / C-off with ext == nullptr) and v2 poll (ext != nullptr) on seq 1 and seq 62
+        // 11c. Legacy poll (C-off with ext == nullptr) and v2 poll (ext != nullptr) on seq 1 and seq 62
         ring->rec[1].layer   = 3;
         ring->rec[1].n_ids   = 4;
         ring->rec[1].n_used  = 4;
@@ -1739,38 +1739,12 @@ int main() {
         CHECK( ggml_moe_og_proto_v2_compatible(GGML_MOE_OG_PROTO_VERSION, 7024, 449600, ext_sz, 64, 128) == 0); // old 128 B exact ctrl rejected
         CHECK( ggml_moe_og_proto_v2_compatible(GGML_MOE_OG_PROTO_VERSION, 7024, 449600, ext_sz, 128, GGML_MOE_OG_CTRL_BYTES_EXACT) == 0); // altered legacy ctrl rejected
 
-        // 11e. Bidirectional mixed-library negotiation matrix (mirrors llama_moe_og::create() in both directions):
-        //   Dir A (old backend without proto_info_v2/host_alias_v2 + new client):
-        //     C-off (legacy) succeeds on 7024/449600/64; C-on (exact) fails closed!
-        //   Dir B (new backend with proto_info_v2 + old client without ext):
-        //     C-off (legacy) succeeds strictly inside 449600 B base ring and 64 B ctrl (zero OOB reads/writes).
-        //   Dir C (mismatched v2 backend + new client): C-on fails closed while valid base allows legacy fallback.
-        auto negotiate = [&](bool has_v2_syms, uint32_t be_ver, size_t be_rec, size_t be_ring,
-                             size_t be_ext, size_t be_cleg, size_t be_cex,
-                             bool request_exact, bool & out_legacy_ok, bool & out_exact_ok) {
-            const bool base_ok = (be_rec == sizeof(ggml_moe_og_rec) &&
-                                  be_ring == sizeof(ggml_moe_og_ring) &&
-                                  be_cleg == GGML_MOE_OG_CTRL_BYTES);
-            const bool v2_ok = has_v2_syms &&
-                    ggml_moe_og_proto_v2_compatible(be_ver, be_rec, be_ring, be_ext, be_cleg, be_cex) != 0;
-            out_legacy_ok = base_ok;
-            out_exact_ok  = request_exact && base_ok && v2_ok;
-        };
-        bool leg_ok = false, ex_ok = false;
-        // Dir A: old backend (no v2 symbols) + new client
-        negotiate(false, 0, 7024, 449600, 0, 64, 0, /*request_exact=*/false, leg_ok, ex_ok);
-        CHECK(leg_ok && !ex_ok);
-        negotiate(false, 0, 7024, 449600, 0, 64, 0, /*request_exact=*/true,  leg_ok, ex_ok);
-        CHECK(leg_ok && !ex_ok); // C-on fails closed on old backend!
-        // Dir B: new backend + old client (legacy C-off)
-        negotiate(true, GGML_MOE_OG_PROTO_VERSION, 7024, 449600, ext_sz, 64, GGML_MOE_OG_CTRL_BYTES_EXACT, false, leg_ok, ex_ok);
-        CHECK(leg_ok && !ex_ok);
-        // Matched new+new with C-on -> both legacy base & exact v2 succeed
-        negotiate(true, GGML_MOE_OG_PROTO_VERSION, 7024, 449600, ext_sz, 64, GGML_MOE_OG_CTRL_BYTES_EXACT, true, leg_ok, ex_ok);
-        CHECK(leg_ok && ex_ok);
-        // Dir C: mismatched v2 ext size (17472 vs 126528) or exact ctrl (128 vs 192) -> exact fails closed!
-        negotiate(true, GGML_MOE_OG_PROTO_VERSION, 7024, 449600, 17472, 64, 128, true, leg_ok, ex_ok);
-        CHECK(leg_ok && !ex_ok);
+        // Legacy lookups also require the protocol-4 stride and mode numbering.
+        CHECK( ggml_moe_og_proto_compatible(4, 7024, 449600, 64));
+        CHECK(!ggml_moe_og_proto_compatible(0, 7024, 449600, 64));
+        CHECK(!ggml_moe_og_proto_compatible(3, 7024, 449600, 64));
+        CHECK(!ggml_moe_og_proto_compatible(4, 6960, 445504, 64));
+        CHECK(!ggml_moe_og_proto_compatible(4, 7024, 449600, 128));
 
         printf("ok 11: Blocker #8 bidirectional ONEGRAPH wire layout (7024/352/449600/64) & v2 handshake verified\n");
     }

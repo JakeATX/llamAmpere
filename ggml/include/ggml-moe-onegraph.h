@@ -30,6 +30,8 @@ extern "C" {
 #endif
 
 #define GGML_MOE_OG_EARLY   7    // slots mode with a delayed reshape that also keeps the route IDs live (modes 0-6 are GGML_MOE_OG_MODE_*)
+// Older clients never checked the record stride, so they must not find the unversioned registration entry point.
+#define GGML_MOE_OG_HOST_ALIAS       "ggml_backend_cuda_moe_og_host_alias_v4"
 #define GGML_MOE_OG_PROTO_VERSION    4 // S5/B8: bump whenever rec/ring/ext/ctrl ABI changes; verified bidirectionally at init
 #define GGML_MOE_OG_PROTO_TAG_V2     0x4f47455856320004ULL // written into ring->proto_tag & ext->proto_tag when exact-PF v2 is active
 #define GGML_MOE_OG_RING    64   // records in the ring
@@ -175,9 +177,6 @@ struct ggml_moe_og_copy {
 };
 
 // one doorbell record (written by the GPU, read by the host worker).
-// Blocker #8: layout is the ONEGRAPH wire ABI (sizeof == 7024, offsetof(done) == 352 since protocol 4 widened ids to 80);
-// both sides must be built from the same tree, the protocol handshake rejects a mismatch
-// so old libllama + new backend and new libllama (C-off) + old backend interoperate safely without OOB accesses.
 struct ggml_moe_og_rec {
     uint64_t seq;       // published last; 0 = never written
     int32_t  layer;     // layer visit the record belongs to (the op's layer parameter)
@@ -238,9 +237,9 @@ struct ggml_moe_og_ring {
     uint64_t error;           // first sequence number that timed out (GPU) or broke the protocol (host); 0 = none
     uint64_t last;            // last sequence number the GPU published
     uint64_t pf_ring_ptr;     // optional ggml_moe_og_pf_ring * for async layer-ahead prefetch (0 = off)
-    uint64_t exact_stats_ptr; // optional device ptr to ggml_moe_og_exact_stats (0 in legacy / old libllama)
-    uint64_t exact_ext_ptr;   // optional device alias of ggml_moe_og_exact_ext (0 in legacy / old libllama)
-    uint64_t proto_tag;       // GGML_MOE_OG_PROTO_TAG_V2 when registered via host_alias_v2 (0 in legacy / old libllama)
+    uint64_t exact_stats_ptr; // optional device ptr to ggml_moe_og_exact_stats (0 in legacy)
+    uint64_t exact_ext_ptr;   // optional device alias of ggml_moe_og_exact_ext (0 in legacy)
+    uint64_t proto_tag;       // GGML_MOE_OG_PROTO_TAG_V2 when registered via host_alias_v2 (0 in legacy)
     uint64_t pad[2];
     struct ggml_moe_og_rec rec[GGML_MOE_OG_RING];
 };
@@ -329,6 +328,11 @@ static_assert((GGML_MOE_OG_CTRL_MASK_COPY_P1_W & (GGML_MOE_OG_CTRL_MASK_WAIT_UP_
         "copy(phase=1) writes must be disjoint from concurrent WAIT_UP accesses");
 #endif
 
+static inline int ggml_moe_og_proto_compatible(uint32_t version, size_t rec_size, size_t ring_size, size_t ctrl_bytes) {
+    return version == GGML_MOE_OG_PROTO_VERSION && rec_size == sizeof(struct ggml_moe_og_rec) &&
+           ring_size == sizeof(struct ggml_moe_og_ring) && ctrl_bytes == GGML_MOE_OG_CTRL_BYTES;
+}
+
 static inline int ggml_moe_og_proto_v2_compatible(
         uint32_t version,
         size_t   rec_size,
@@ -336,11 +340,8 @@ static inline int ggml_moe_og_proto_v2_compatible(
         size_t   ext_size,
         size_t   ctrl_bytes_legacy,
         size_t   ctrl_bytes_exact) {
-    return version           == GGML_MOE_OG_PROTO_VERSION &&
-           rec_size          == sizeof(struct ggml_moe_og_rec) &&
-           ring_size         == sizeof(struct ggml_moe_og_ring) &&
-           ext_size          == sizeof(struct ggml_moe_og_exact_ext) &&
-           ctrl_bytes_legacy == GGML_MOE_OG_CTRL_BYTES &&
+    return ggml_moe_og_proto_compatible(version, rec_size, ring_size, ctrl_bytes_legacy) &&
+           ext_size == sizeof(struct ggml_moe_og_exact_ext) &&
            ctrl_bytes_exact  == GGML_MOE_OG_CTRL_BYTES_EXACT;
 }
 

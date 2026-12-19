@@ -29123,7 +29123,7 @@ static void * ggml_backend_cuda_reg_get_proc_address(ggml_backend_reg_t reg, con
     if (strcmp(name, "ggml_backend_cuda_moe_og_unpin_token") == 0) {
         return (void *) ggml_backend_cuda_moe_og_unpin_token;
     }
-    if (strcmp(name, "ggml_backend_cuda_moe_og_host_alias") == 0) {
+    if (strcmp(name, GGML_MOE_OG_HOST_ALIAS) == 0) {
         return (void *) ggml_backend_cuda_moe_og_host_alias;
     }
     if (strcmp(name, "ggml_backend_cuda_moe_og_host_alias_v2") == 0) {
