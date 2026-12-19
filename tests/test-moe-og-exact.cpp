@@ -1837,8 +1837,9 @@ int main() {
         }
 
         auto run_prod_arm = [&](const char * exact_env, const char * proj_env, int expect_mode,
-                                std::vector<float> & out_all) -> bool {
+                                std::vector<float> & out_all, bool early = false) -> bool {
             set_env_var("LLAMA_MOE_ONEGRAPH", "1");
+            set_env_var("LLAMA_NANO_EARLY_DEMAND", early ? "1" : "0");
             set_env_var("LLAMA_NANO_EXACT_PF", exact_env);
             set_env_var("LLAMA_NANO_EXACT_PF_PROJ", proj_env);
             set_env_var("LLAMA_NANO_EXACT_PF_VERIFY", "0");
@@ -1848,7 +1849,7 @@ int main() {
             cp.n_ubatch        = 16;
             cp.n_threads       = 2;
             cp.n_threads_batch = 2;
-            cp.moe_prefetch    = 0;
+            cp.moe_prefetch    = early ? 1 : 0;
             cp.moe_cache_size  = 2u * 1024u * 1024u;
             llama_context * lctx = llama_init_from_model(model, cp);
             if (!lctx) {
@@ -1921,6 +1922,11 @@ int main() {
         };
         CHECK(identical(logits_off, logits_whole));
         CHECK(identical(logits_off, logits_proj));
+        CHECK(run_prod_arm("1", "0", 1, logits_whole, true));
+        CHECK(run_prod_arm("1", "1", 2, logits_proj, true));
+        CHECK(identical(logits_off, logits_whole));
+        CHECK(identical(logits_off, logits_proj));
+        set_env_var("LLAMA_NANO_EARLY_DEMAND", nullptr);
 
         set_env_var("LLAMA_MOE_CACHE_SLOTS", "40");
         set_env_var("LLAMA_NANO_EXACT_PF_VSTAGE", "30");
