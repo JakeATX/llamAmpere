@@ -6695,18 +6695,10 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
                 ps_total.record_round(kept, early, ps_reason[seq_id], reached_cap);
             }
 
-            // the adaptive controller decides its own depth, so the generic n_min
-            // draft cutoff does not apply to it; for exact p/q sampled drafts, do not
-            // retrospectively discard a valid sampled prefix on n_min (would bias q).
             const bool conf_sampled = gate_on && dp.result_q && !dp.result_q->empty();
-            const bool exact_pq_prefix = batch_draft && dp.result_q && !dp.result_q->empty() && !dp.result_q->front().empty();
-            if (!adaptive && !pipestop_round && !conf_sampled && !exact_pq_prefix &&
-                    dp.result->size() < (size_t) (dp.n_min >= 0 ? dp.n_min : params.n_min)) {
-                dp.result->clear();
-                if (dp.result_q) {
-                    dp.result_q->clear();
-                }
-                n_last[seq_id] = 0;
+            if (!adaptive && !pipestop_round && !conf_sampled) {
+                dp.apply_mtp_min(params.n_min, batch_draft, head_confidence);
+                n_last[seq_id] = (int) dp.result->size();
             }
         }
     }

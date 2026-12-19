@@ -365,7 +365,36 @@ static void test_ngram_ceiling(void) {
     assert(d.cap() == 5);
 }
 
+static void test_mtp_confidence_prefix() {
+    common_speculative_draft_params dp = {};
+    llama_tokens tokens;
+    std::vector<std::vector<llama_token_data>> q;
+    dp.result = &tokens;
+    dp.result_q = &q;
+    for (bool batch : { false, true }) {
+        for (bool confidence : { false, true }) {
+            tokens = { 7 };
+            q = { { { 7, 0.0f, 0.75f }, { 8, 0.0f, 0.25f } } };
+            dp.apply_mtp_min(2, batch, confidence);
+            assert(tokens.size() == size_t(batch || confidence));
+            assert(q.size() == tokens.size());
+            if (!tokens.empty()) {
+                assert(tokens[0] == 7 && q[0].size() == 2 && q[0][0].p == 0.75f);
+            }
+        }
+    }
+    q = { {} }; // identity verification
+    dp.apply_mtp_min(2, false, true);
+    assert(tokens.empty() && q.empty());
+    dp.n_min = 1;
+    tokens = { 7 };
+    dp.result_q = nullptr;
+    dp.apply_mtp_min(2, false, true);
+    assert(tokens.size() == 1);
+}
+
 int main(void) {
+    test_mtp_confidence_prefix();
     test_ngram_reset();
     test_ngram_neutral();
     test_ngram_miss_below_cap();

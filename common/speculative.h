@@ -149,6 +149,19 @@ struct common_speculative_draft_params {
     // draft length produced earlier in this round (e.g. hybrid n-gram / copy-first) before neural drafting
     int32_t round_draft_len = 0;
 
+    void apply_mtp_min(int32_t minimum, bool batch_draft, bool head_confidence) const {
+        // fork: dropping a sampled prefix based on a later confidence stop would bias rejection sampling.
+        if ((batch_draft || head_confidence) && result_q && !result_q->empty() && !result_q->front().empty()) {
+            return;
+        }
+        if (result->size() < (size_t) (n_min >= 0 ? n_min : minimum)) {
+            result->clear();
+            if (result_q) {
+                result_q->clear();
+            }
+        }
+    }
+
 };
 
 common_speculative_draft_params & common_speculative_get_draft_params(common_speculative * spec, llama_seq_id seq_id);
