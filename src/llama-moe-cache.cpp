@@ -609,6 +609,7 @@ struct llama_moe_cache::impl {
     llama_moe_verify_tx_tracker verify_tx;
     struct verify_tx_layer {
         uint64_t             tx_gen        = 0;
+        int32_t              il            = -1;
         int32_t              ig            = -1;
         int32_t              ci            = -1;
         bool                 advance       = true;
@@ -632,6 +633,8 @@ struct llama_moe_cache::impl {
     int32_t                                      submitted_verify_seq_id      = -1;
     uint64_t                                     submitted_verify_gen         = 0;
     int32_t                                      submitted_verify_skip_prefix = 0;
+    int32_t                                      submitted_verify_rows        = 0;
+    int32_t                                      submitted_verify_guaranteed  = 0;
     bool                                         submitted_verify_is_replay   = false;
     std::atomic<uint32_t>        verify_unsup_logged{0};
     bool    og_pf_paused = false;
@@ -1747,8 +1750,7 @@ struct llama_moe_cache::impl {
         auto no_cpu = [](size_t) { return (size_t) 0; };
         const int64_t plan_tok = dev.og_ids.size() == (size_t) rec.n_ids ? (rec.n_ids / rec.n_used) : 1;
         const int32_t plan_used = dev.og_ids.size() == (size_t) rec.n_ids ? rec.n_used : (int32_t) dev.og_ids.size();
-        // Blocker #6: if a checkpoint replay pass ran through ordinary og_slots, snapshot pre-round policy state
-        // and record raw row IDs so commit replays ONLY newly accepted rows [n_skip_prefix..n_skip_prefix+k_acc) sequentially.
+        // Fallback routes come from graph outputs. Undo ordinary execution residency before crediting accepted rows.
         const bool replay_capture = submitted_verify_active.load(std::memory_order_relaxed) &&
                 submitted_verify_is_replay && dev.og_ids.size() == (size_t) rec.n_ids &&
                 rec.n_ids > 0 && rec.n_ids <= GGML_MOE_OG_MAX_IDS && (rec.n_ids % rec.n_used) == 0;
@@ -1757,20 +1759,6 @@ struct llama_moe_cache::impl {
         }
         if (!g.lru.plan(ci, dev.og_ids.data(), dev.og_ids.size(), plan_tok, plan_used, n_zero, no_cpu, dev.og_fills, dev.og_cpu, n_hit, ci == il, 0, &upd)) {
             GGML_ABORT("the MoE cache is too small for the experts selected in layer %d", il);
-        }
-        if (replay_capture && submitted_verify_gen != 0) {
-            verify_tx_layer tx;
-            tx.tx_gen        = submitted_verify_gen;
-            tx.ig            = l.ig;
-            tx.ci            = ci;
-            tx.advance       = (ci == il);
-            tx.n_rows        = (int32_t) plan_tok;
-            tx.n_skip_prefix = submitted_verify_skip_prefix;
-            tx.n_guaranteed  = std::max<int32_t>(1, (int32_t) plan_tok - submitted_verify_skip_prefix);
-            tx.n_used        = rec.n_used;
-            memcpy(tx.ids, rec.ids, (size_t) rec.n_ids * sizeof(int32_t));
-            pending_verify_tx.push_back(std::move(tx));
-            has_pending_verify_tx.store(true, std::memory_order_release);
         }
         if (g.lru.n_expert != og_n_expert) {
             // Remap LRU keys (row * g.lru.n_expert + e) into the ONEGRAPH device table stride (row * og_n_expert + e).
@@ -1902,6 +1890,7 @@ struct llama_moe_cache::impl {
         // B5 + Blocker #6: record per-row selections stamped with the submitted round generation & skip prefix.
         verify_tx_layer tx;
         tx.tx_gen        = submitted_verify_gen;
+        tx.il            = il;
         tx.ig            = l.ig;
         tx.ci            = ci;
         tx.advance       = (ci == il);
@@ -2328,8 +2317,6 @@ struct llama_moe_cache::impl {
     // async commit always synchronizes and drains the worker before checking pending_verify_tx.
     void og_exact_verify_submit(int32_t seq_id, uint64_t gen, int32_t n_guaranteed, int32_t n_total,
                                 int32_t n_skip_prefix = 0, bool is_replay = false) {
-        GGML_UNUSED(n_guaranteed);
-        GGML_UNUSED(n_total);
         // Any prior unclosed round was already detached by og_prepare(). Lock mu briefly to publish the new owner.
         std::vector<std::unique_lock<std::mutex>> locks;
         for (const auto & p : og_devs) {
@@ -2337,6 +2324,8 @@ struct llama_moe_cache::impl {
                 locks.emplace_back(p->mu);
             }
         }
+        submitted_verify_rows        = n_total;
+        submitted_verify_guaranteed  = n_guaranteed;
         submitted_verify_seq_id      = seq_id;
         submitted_verify_gen         = gen;
         submitted_verify_skip_prefix = std::max<int32_t>(0, n_skip_prefix);
@@ -2464,7 +2453,7 @@ struct llama_moe_cache::impl {
         std::vector<bool> seen(layers.size());
         for (auto & route : arm.routes) {
             const int32_t il = route.layer;
-            if (il < 0 || il >= (int32_t) layers.size() || seen[il] || layers[il].ig < 0 ||
+            if (il < 0 || il >= (int32_t) n_target_layers || seen[il] || layers[il].ig < 0 ||
                     route.used < 1 || route.ids.size() != (size_t) arm.n_total * route.used) {
                 return false;
             }
@@ -2481,6 +2470,7 @@ struct llama_moe_cache::impl {
             tx.layers.emplace_back();
             auto & step = tx.layers.back();
             step.tx_gen = arm.token;
+            step.il = il;
             step.ig = layers[il].ig;
             step.ci = canon[il];
             step.advance = step.ci == il;
@@ -2502,6 +2492,27 @@ struct llama_moe_cache::impl {
         return true;
     }
 
+    bool verify_submission_complete() const {
+        if (!submitted_verify_gen || pending_verify_tx.empty()) {
+            return false;
+        }
+        std::vector<bool> seen(n_target_layers);
+        for (const auto & tx : pending_verify_tx) {
+            if (tx.tx_gen != submitted_verify_gen || tx.il < 0 || (size_t) tx.il >= n_target_layers || seen[tx.il] ||
+                    tx.n_rows != submitted_verify_rows || tx.n_guaranteed != submitted_verify_guaranteed ||
+                    tx.n_skip_prefix != submitted_verify_skip_prefix) {
+                return false;
+            }
+            seen[tx.il] = true;
+        }
+        for (size_t il = 0; il < n_target_layers; ++il) {
+            if (layers[il].ig >= 0 && groups[layers[il].ig].n_slots > 0 && !seen[il]) {
+                return false;
+            }
+        }
+        return true;
+    }
+
     // Blocker #5: detach any active submitted verify round before an intervening graph runs.
     // NEVER infers acceptance: rolls back any temporary execution-slot borrows back to verify_pre_snap
     // (0 ops in pure-staging rounds) and preserves recorded route rows keyed by token for explicit caller commit/cancel.
@@ -2519,6 +2530,7 @@ struct llama_moe_cache::impl {
         } else if (!submitted_verify_active.load(std::memory_order_relaxed) && pending_verify_tx.empty()) {
             return;
         }
+        const bool complete = verify_submission_complete();
         const int32_t  det_seq = submitted_verify_seq_id;
         const uint64_t det_tok = submitted_verify_gen;
         submitted_verify_seq_id      = -1;
@@ -2558,19 +2570,9 @@ struct llama_moe_cache::impl {
                 }
             }
         }
-        if (!any_err && det_tok != 0 && !pending_verify_tx.empty()) {
-            detached_verify_tx dtx;
-            dtx.seq_id = det_seq;
-            dtx.token  = det_tok;
-            for (const auto & tx : pending_verify_tx) {
-                if (tx.tx_gen == det_tok) {
-                    dtx.layers.push_back(tx);
-                }
-            }
-            if (!dtx.layers.empty()) {
-                detached_verify_txs[det_tok] = std::move(dtx);
-                has_detached_verify_tx.store(true, std::memory_order_release);
-            }
+        if (!any_err && complete) {
+            detached_verify_txs.emplace(det_tok, detached_verify_tx{ det_seq, det_tok, std::move(pending_verify_tx) });
+            has_detached_verify_tx.store(true, std::memory_order_release);
         }
         pending_verify_tx.clear();
         has_pending_verify_tx.store(false, std::memory_order_release);
@@ -2739,6 +2741,7 @@ struct llama_moe_cache::impl {
             return n_layers_tx > 0;
         }
 
+        const bool complete = verify_submission_complete();
         const uint64_t commit_gen = submitted_verify_gen;
         submitted_verify_seq_id      = -1;
         submitted_verify_gen         = 0;
@@ -2759,15 +2762,6 @@ struct llama_moe_cache::impl {
                 break;
             }
         }
-        size_t expected = 0;
-        for (size_t il = 0; il < n_target_layers; ++il) {
-            if (layers[il].ig >= 0 && groups[layers[il].ig].n_slots > 0) {
-                ++expected;
-            }
-        }
-        const bool complete = !any_err && pending_verify_tx.size() == expected &&
-                std::all_of(pending_verify_tx.begin(), pending_verify_tx.end(),
-                        [commit_gen](const verify_tx_layer & tx) { return tx.tx_gen == commit_gen; });
         if (!complete) {
             n_accepted_rows = 0;
         }
@@ -2867,7 +2861,7 @@ struct llama_moe_cache::impl {
         }
         pending_verify_tx.clear();
         has_pending_verify_tx.store(false, std::memory_order_release);
-        return complete;
+        return complete && !any_err;
     }
 
     // fork (ONEGRAPH): the regular paths change the maps or the banks only with the worker(s) idle and their uploads done
@@ -3725,9 +3719,7 @@ struct llama_moe_cache::impl {
             }
         }
 
-        // Blocker #6: wide checkpoint-replay batches (e.g. copy-mode earlier checkpoints exceeding ONEGRAPH width)
-        // snapshot pre-round policy state before host copy() executes, record raw per-row IDs, and defer permanent
-        // CRF/LRU/clock/HEAT updates to sequential accepted-only replay of [n_skip_prefix..n_skip_prefix+k_acc) at commit.
+        // Fallback graph outputs retain the routes independently of this temporary execution plan.
         const bool copy_replay_capture = g.n_slots > 0 &&
                 submitted_verify_active.load(std::memory_order_acquire) && submitted_verify_is_replay &&
                 n_tok > 0 && n_used > 0 && ids.size() == (size_t) n_tok * (size_t) n_used;
@@ -3747,24 +3739,6 @@ struct llama_moe_cache::impl {
             if (!g.lru.plan(ci, ids.data(), ids.size(), sel->src[0]->ne[1], n_used, n_zero, n_cpu, fills, cpu, n_hit, ci == il, few_rows)) {
                 GGML_ABORT("the MoE cache is too small for the experts selected in layer %d", il);
             }
-        }
-        if (copy_replay_capture && submitted_verify_gen != 0) {
-            verify_tx_layer tx;
-            tx.tx_gen        = submitted_verify_gen;
-            tx.ig            = l.ig;
-            tx.ci            = ci;
-            tx.advance       = (ci == il);
-            tx.n_rows        = (int32_t) n_tok;
-            tx.n_skip_prefix = submitted_verify_skip_prefix;
-            tx.n_guaranteed  = std::max<int32_t>(1, (int32_t) n_tok - submitted_verify_skip_prefix);
-            tx.n_used        = n_used;
-            if (ids.size() <= (size_t) GGML_MOE_OG_MAX_IDS) {
-                memcpy(tx.ids, ids.data(), ids.size() * sizeof(int32_t));
-            } else {
-                tx.ids_vec = ids;
-            }
-            pending_verify_tx.push_back(std::move(tx));
-            has_pending_verify_tx.store(true, std::memory_order_release);
         }
         if (stage_on) {
             if (staged) {

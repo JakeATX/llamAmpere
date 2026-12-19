@@ -2077,6 +2077,11 @@ int main() {
             CHECK(ctx && ctx->get_moe_cache());
             auto * cache = ctx->get_moe_cache();
             const size_t size = cache->size();
+            cache->og_exact_verify_submit(0, 1, 1, 2);
+            CHECK(!cache->og_exact_verify_commit(0, 1, 1));
+            cache->og_exact_verify_submit(0, 1, 1, 2);
+            cache->og_exact_verify_detach(0, 1);
+            CHECK(!cache->og_exact_verify_commit(0, 1, 1));
             const uint64_t token = llama_moe_verify_begin_v2(ctx, 0, 1, 2);
             std::vector<float> logits;
             CHECK(token && nemochonk_fixture_decode_batch(ctx, { toks[0], toks[1] }, 0, 0, cfg.n_vocab, logits));
