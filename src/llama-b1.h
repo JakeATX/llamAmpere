@@ -292,6 +292,9 @@ public:
     llm_b1_ffn * ffn(size_t ub);
     llm_b1_ffn * ffn_group() { return ffn_all.get(); }
     bool ffn_gather();
+    // the expert rows and weights (and grouped buckets) of the routing ids / weights of all tokens; false when invalid
+    static bool ffn_route(llm_b1_ffn & all, const std::vector<int32_t> & ids, const std::vector<float> & weights,
+            uint32_t tokens, uint32_t used, uint32_t experts, bool hot_bank);
     void ffn_release();
     const std::vector<uint32_t> & ubatch_sizes() const { return ub_n; }
     size_t scratch_bytes(const std::vector<uint32_t> & ub_tokens, uint32_t group_ub) const;

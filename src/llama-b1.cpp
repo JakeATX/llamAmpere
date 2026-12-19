@@ -698,8 +698,10 @@ bool llama_b1::begin(const std::vector<uint32_t> & ub_tokens, uint32_t group_ub_
     size_t free_mem = 0;
     size_t total_mem = 0;
     ggml_backend_dev_memory(dev, &free_mem, &total_mem);
-    size_t phase_scratch = ffn_requested ? (size_t) 4096 << 20 : 0;
-    if (ffn_requested && b1_env_int("LLAMA_B1_FFN_MMID", 1) != 0) {
+    // deepseek41 runs the packed experts as grouped GEMMs only (no per-expert pieces, so no 4 GiB piece floor)
+    const bool ffn_grouped_only = model.arch == LLM_ARCH_DEEPSEEK41;
+    size_t phase_scratch = ffn_requested && !ffn_grouped_only ? (size_t) 4096 << 20 : 0;
+    if (ffn_requested && (ffn_grouped_only || b1_env_int("LLAMA_B1_FFN_MMID", 1) != 0)) {
         const size_t rows = (size_t) std::clamp<int64_t>(b1_env_int("LLAMA_B1_FFN_ROUTED_ROWS", 32768), 8192, 65536);
         uint32_t hidden = 0;
         for (int il = 0; il < n_layer; ++il) {
@@ -1340,7 +1342,8 @@ bool llama_b1::begin(const std::vector<uint32_t> & ub_tokens, uint32_t group_ub_
         ffn_all->ids = make(GGML_TYPE_I32, used, tokens, 2, (size_t) tokens * n_hc * sizeof(float));
         ffn_all->weights = make(GGML_TYPE_F32, used, tokens, 2, (size_t) tokens * (n_hc + used) * sizeof(float));
         ffn_all->max_rows = (uint32_t) std::clamp<int64_t>(b1_env_int("LLAMA_B1_FFN_MAX_ROWS", 8192), 256, 16384);
-        ffn_all->grouped_mmid = b1_env_int("LLAMA_B1_FFN_MMID", 1) != 0 && model.hparams.n_expert <= 1024;
+        ffn_all->grouped_mmid = (model.arch == LLM_ARCH_DEEPSEEK41 || b1_env_int("LLAMA_B1_FFN_MMID", 1) != 0) &&
+                model.hparams.n_expert <= 1024;
         ffn_all->routed_rows = (uint32_t) std::clamp<int64_t>(b1_env_int("LLAMA_B1_FFN_ROUTED_ROWS", 32768), 8192, 65536);
         uint32_t offset = 0;
         for (uint32_t n : ub_n) {
@@ -2180,6 +2183,12 @@ bool llama_b1::ffn_gather() {
     ggml_backend_tensor_get(ffn_all->weights, weights.data(), 0, weights.size() * sizeof(float));
     const bool hot_bank = std::any_of(model.layers.begin(), model.layers.end(),
             [](const llama_layer & layer) { return layer.ffn_exps_hot_map != nullptr; });
+    return ffn_route(*ffn_all, ids, weights, tokens, used, experts, hot_bank);
+}
+
+bool llama_b1::ffn_route(llm_b1_ffn & all, const std::vector<int32_t> & ids, const std::vector<float> & weights,
+        uint32_t tokens, uint32_t used, uint32_t experts, bool hot_bank) {
+    llm_b1_ffn * ffn_all = &all;
     ffn_all->expert_rows.assign(experts, {});
     ffn_all->expert_weights.assign(experts, {});
     for (uint32_t t = 0; t < tokens; ++t) {

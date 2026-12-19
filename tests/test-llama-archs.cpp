@@ -2713,7 +2713,7 @@ static int test_b1_layer_major(const std::string & arch_filter, const size_t see
             ctx_params.flash_attn_type = fa ? LLAMA_FLASH_ATTN_TYPE_ENABLED : LLAMA_FLASH_ATTN_TYPE_DISABLED;
 
             // the normal order, then the single-token steps
-            auto run = [&](const std::vector<int32_t> * ranges, std::vector<float> & out) -> int {
+            auto run = [&](const std::vector<int32_t> * ranges, std::vector<float> & out, bool packed = false) -> int {
                 llama_context_ptr lctx(llama_init_from_model(model.get(), ctx_params));
                 if (!lctx) {
                     return -100;
@@ -2727,7 +2727,7 @@ static int test_b1_layer_major(const std::string & arch_filter, const size_t see
                     llama_batch_ext_set_output_logits(batch.get(), idx, true);
                 }
                 if (ranges) {
-                    const int ret = llama_b1_reference_decode(lctx.get(), batch.get(), *ranges, out);
+                    const int ret = llama_b1_reference_decode(lctx.get(), batch.get(), *ranges, out, packed);
                     if (ret != 0) {
                         return ret;
                     }
@@ -2766,13 +2766,25 @@ static int test_b1_layer_major(const std::string & arch_filter, const size_t see
                 n_failed++;
                 continue;
             }
-            for (const auto & ranges : splits) {
+            // the packed whole-group FFN (deepseek41): every layer its own range; the routed experts run once over all
+            // rows and their outputs are added in expert order, so the result matches up to rounding, not bit for bit
+            std::vector<std::vector<int32_t>> runs = splits;
+            const size_t n_exact = runs.size();
+            if (arch == LLM_ARCH_DEEPSEEK41) {
+                runs.push_back(each);
+            }
+            for (size_t si = 0; si < runs.size(); ++si) {
+                const auto & ranges = runs[si];
+                const bool packed = si >= n_exact;
                 std::string name;
                 for (int32_t e : ranges) {
                     name += (name.empty() ? "" : ",") + std::to_string(e);
                 }
+                if (packed) {
+                    name += " packed FFN";
+                }
                 std::vector<float> got;
-                const int ret = run(&ranges, got);
+                const int ret = run(&ranges, got, packed);
                 n_tests++;
                 if (ret != 0 || got.size() != ref.size()) {
                     n_failed++;
@@ -2792,11 +2804,11 @@ static int test_b1_layer_major(const std::string & arch_filter, const size_t see
                         first_bad = i;
                     }
                 }
-                const bool ok = first_bad == SIZE_MAX;
+                const bool ok = packed ? nmse(ref, got) < 1e-6 : first_bad == SIZE_MAX;
                 n_failed += !ok;
                 LOG("%s FA=%d ranges [%s]: prompt + %u steps, max |diff| %.3e, nmse %.3e%s%s\n", llama_arch_name(arch), fa,
                         name.c_str(), n_probe, max_diff, nmse(ref, got), ok ? " \033[1;32mOK\033[0m" : " \033[1;31mFAIL\033[0m",
-                        ok ? "" : (" (first at row " + std::to_string(first_bad / n_vocab) + ")").c_str());
+                        ok || packed ? "" : (" (first at row " + std::to_string(first_bad / n_vocab) + ")").c_str());
             }
         }
     }

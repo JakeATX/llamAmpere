@@ -17895,7 +17895,12 @@ int llama_context::b1_prepare(llama_memory_context_i * mctx, const llama_batch_e
     const char * rotate = getenv("LLAMA_MOE_CACHE_RELEASE_PROMPT");
     size_t borrow = 0;
     const bool rotating = !nano_b1 && rotate && rotate[0] == '1';
-    const bool packed_ffn = rotating && model.arch == LLM_ARCH_QWEN4EXP && b1_ctx_env("LLAMA_B1_FFN", 0) != 0 && loras->empty() &&
+    // deepseek41: no MoE cache rotation needed (its context cache is lent with LLAMA_B1_CTX_CACHE_LEND), no hot/cold
+    // expert buckets, at most 1024 experts (grouped GEMMs)
+    const bool ffn_arch = (rotating && model.arch == LLM_ARCH_QWEN4EXP) ||
+        (model.arch == LLM_ARCH_DEEPSEEK41 && model.hparams.n_expert <= 1024 &&
+         std::none_of(model.layers.begin(), model.layers.end(), [](const llama_layer & l) { return l.has_moe_bucket_split(); }));
+    const bool packed_ffn = ffn_arch && b1_ctx_env("LLAMA_B1_FFN", 0) != 0 && loras->empty() &&
         model.exl3_sides.empty() && model.hadamard_inverses.empty() && n_tokens_all <= (1u << 20) &&
         model.hparams.n_embd <= 65536 && model.hparams.n_expert <= 4096 && model.hparams.n_expert_used() <= 128;
     b1->set_ffn_enabled(packed_ffn);
@@ -18769,7 +18774,7 @@ void llama_context::b1_cache_resume() {
 }
 
 int llama_context::b1_reference_decode(const llama_batch_ext & batch_inp, const std::vector<int32_t> & range_ends,
-        std::vector<float> & logits) {
+        std::vector<float> & logits, bool packed_ffn) {
     logits.clear();
     const int32_t n_layer = (int32_t) model.hparams.n_layer();
     if (!memory || batch_inp.tokens.empty() || cparams.embeddings || !cparams.causal_attn ||
@@ -18777,9 +18782,13 @@ int llama_context::b1_reference_decode(const llama_batch_ext & batch_inp, const 
         return -1;
     }
     for (size_t i = 0; i < range_ends.size(); ++i) {
-        if (range_ends[i] <= (i == 0 ? 0 : range_ends[i - 1]) || range_ends[i] >= n_layer) {
+        if (range_ends[i] <= (i == 0 ? 0 : range_ends[i - 1]) || range_ends[i] >= n_layer ||
+                (packed_ffn && range_ends[i] != (int32_t) i + 1)) {
             return -1;
         }
+    }
+    if (packed_ffn && (model.arch != LLM_ARCH_DEEPSEEK41 || range_ends.empty())) {
+        return -1;
     }
     for (const auto & tok : batch_inp.tokens) {
         if (tok.seq_ids.size() != 1 || *tok.seq_ids.begin() != *batch_inp.tokens[0].seq_ids.begin()) {
@@ -18805,15 +18814,49 @@ int llama_context::b1_reference_decode(const llama_batch_ext & batch_inp, const 
 
     // the host carries, one per ubatch
     const int64_t n_hc = model.hparams.dsv4_hc_mult > 0 ? model.hparams.dsv4_hc_mult : 1;
-    ggml_init_params ip = { ggml_tensor_overhead()*(sizes.size() + 1), nullptr, true };
+    ggml_init_params ip = { ggml_tensor_overhead()*(5*sizes.size() + 8), nullptr, true };
     ggml_context_ptr ctx_carry(ggml_init(ip));
     std::vector<ggml_tensor *> carries;
     for (uint32_t n : sizes) {
         carries.push_back(llama_b1::new_carry(ctx_carry.get(), model.hparams.n_embd, n_hc, model.b1_carry_side(), n));
     }
+    // packed FFN: the routing and accumulator buffers of the whole group, and a view of them per ubatch
+    const uint32_t n_used = model.hparams.n_expert_used();
+    uint32_t n_all = 0;
+    for (uint32_t n : sizes) {
+        n_all += n;
+    }
+    llm_b1_ffn ffn_all;
+    std::vector<llm_b1_ffn> ffn_ub(packed_ffn ? sizes.size() : 0);
+    if (packed_ffn) {
+        ffn_all.input   = ggml_new_tensor_2d(ctx_carry.get(), GGML_TYPE_F32, model.hparams.n_embd, n_all);
+        ffn_all.output  = ggml_new_tensor_2d(ctx_carry.get(), GGML_TYPE_F32, model.hparams.n_embd, n_all);
+        ffn_all.ids     = ggml_new_tensor_2d(ctx_carry.get(), GGML_TYPE_I32, n_used, n_all);
+        ffn_all.weights = ggml_new_tensor_2d(ctx_carry.get(), GGML_TYPE_F32, n_used, n_all);
+        ffn_all.grouped_mmid = true;
+        ffn_all.routed_rows  = 8192;
+    }
     ggml_backend_buffer_ptr buf_carry(ggml_backend_alloc_ctx_tensors_from_buft(ctx_carry.get(), ggml_backend_cpu_buffer_type()));
     if (!buf_carry) {
         return -2;
+    }
+    if (packed_ffn) {
+        uint32_t offs = 0;
+        for (size_t u = 0; u < sizes.size(); ++u) {
+            auto slice = [&](ggml_tensor * base) {
+                ggml_tensor * t = ggml_view_2d(ctx_carry.get(), base, base->ne[0], sizes[u], base->nb[1], (size_t) offs*base->nb[1]);
+                t->buffer = base->buffer;
+                t->data   = (char *) base->data + (size_t) offs*base->nb[1];
+                t->view_src = nullptr;
+                t->view_offs = 0;
+                return t;
+            };
+            ffn_ub[u].input   = slice(ffn_all.input);
+            ffn_ub[u].output  = slice(ffn_all.output);
+            ffn_ub[u].ids     = slice(ffn_all.ids);
+            ffn_ub[u].weights = slice(ffn_all.weights);
+            offs += sizes[u];
+        }
     }
     // NaN everywhere (0xff bytes): a range that reads carry values no earlier range wrote fails the comparison
     ggml_backend_buffer_clear(buf_carry.get(), 0xff);
@@ -18844,6 +18887,39 @@ int llama_context::b1_reference_decode(const llama_batch_ext & batch_inp, const 
     for (size_t r = 0; r <= range_ends.size(); ++r) {
         const bool    last = r == range_ends.size();
         const int32_t l1   = last ? -1 : range_ends[r];
+        if (packed_ffn && !last) {
+            // phase 1 per ubatch, the routing of the group, phase 2 per bucket, phase 3 per ubatch (b1_run_prefix order)
+            for (int phase : { 1, 2, 3 }) {
+                if (phase == 2) {
+                    std::vector<int32_t> ids((size_t) n_all*n_used);
+                    std::vector<float>   w(ids.size());
+                    ggml_backend_tensor_get(ffn_all.ids, ids.data(), 0, ids.size()*sizeof(int32_t));
+                    ggml_backend_tensor_get(ffn_all.weights, w.data(), 0, w.size()*sizeof(float));
+                    if (!llama_b1::ffn_route(ffn_all, ids, w, n_all, n_used, model.hparams.n_expert, false)) {
+                        return fail(-3);
+                    }
+                }
+                const size_t n_graphs = phase == 2 ? ffn_all.buckets.size() : sizes.size();
+                for (size_t g = 0; g < n_graphs; ++g) {
+                    const size_t u = phase == 2 ? 0 : g;
+                    if (!mctx->b1_seek(u)) {
+                        return fail(-3);
+                    }
+                    ffn_all.bucket_index = g;
+                    n_outputs = 0;
+                    b1_cur = { true, l0, l1, carries[u], phase == 2 ? &ffn_all : &ffn_ub[u], phase, -1 };
+                    ggml_status status = GGML_STATUS_SUCCESS;
+                    llm_graph_result * res = process_ubatch(mctx->get_ubatch(), gtype, mctx.get(), status);
+                    b1_cur = {};
+                    if (!res) {
+                        return fail(-3);
+                    }
+                    synchronize();
+                }
+            }
+            l0 = l1;
+            continue;
+        }
         for (size_t u = 0; u < sizes.size(); ++u) {
             if (!mctx->b1_seek(u)) {
                 return fail(-3);
@@ -24791,12 +24867,12 @@ void llama_memory_seq_cp(llama_memory_t mem,
 // fork: finish the queued memory work (cross-stream KV copies, shifts) now instead of at the next decode, and wait for
 // the device, so the source sequence may change afterwards. Only called by opt-in server paths (LLAMA_CACHE_BORROW).
 int llama_b1_reference_decode(llama_context * ctx, const llama_batch_ext * batch, const std::vector<int32_t> & range_ends,
-        std::vector<float> & logits) {
+        std::vector<float> & logits, bool packed_ffn) {
     if (!ctx || !batch) {
         return -1;
     }
     try {
-        return ctx->b1_reference_decode(*batch, range_ends, logits);
+        return ctx->b1_reference_decode(*batch, range_ends, logits, packed_ffn);
     } catch (const std::exception & err) {
         LLAMA_LOG_ERROR("%s: %s\n", __func__, err.what());
         return -3;

@@ -535,6 +535,78 @@ bool llm_graph_input_dsv41::can_reuse(const llm_graph_params & params) {
     return res;
 }
 
+// [B1] packed whole-group FFN, phase 2: the rows of one routing bucket (expert-major, each expert's rows unique)
+class llm_graph_input_dsv41_b1_bucket : public llm_graph_input_i {
+public:
+    ggml_tensor * rows    = nullptr;
+    ggml_tensor * experts = nullptr;
+    ggml_tensor * weights = nullptr;
+    const llm_b1_ffn_bucket * bucket = nullptr;
+    std::vector<int32_t> local_experts;
+
+    void set_input(const llama_ubatch *) override {
+        const size_t count = bucket->rows.size();
+        ggml_backend_tensor_set(rows,    bucket->rows.data(),   0, count*sizeof(int32_t));
+        ggml_backend_tensor_set(experts, local_experts.data(),  0, count*sizeof(int32_t));
+        ggml_backend_tensor_set(weights, bucket->weights.data(), 0, count*sizeof(float));
+    }
+};
+
+// [B1] phase 2: the routed experts of layer il over the rows of the whole group that one bucket routes to them, added
+// to the accumulator (b1_ffn->output, which phase 1 started with the shared expert). Same routed FFN as build_moe_ffn
+// (clamped SwiGLU, weights applied after the down projection); the experts' outputs are added in expert order.
+void llama_model_deepseek41::graph::build_b1_experts(const llama_model_deepseek41 & model, const llm_b1_ffn & ffn, int il) {
+    const auto & layer  = model.layers[il];
+    const auto & bucket = ffn.buckets.at(ffn.bucket_index);
+    const int64_t count = (int64_t) bucket.rows.size();
+    GGML_ASSERT(count > 0 && bucket.experts.size() == (size_t) count);
+    GGML_ASSERT(layer.ffn_gate_exps && layer.ffn_up_exps && layer.ffn_down_exps && !layer.has_moe_bucket_split());
+
+    // restrict the experts to the interval the bucket uses, so the indexed GEMM sizes its launch from real rows
+    const int64_t first = bucket.experts.front();
+    const int64_t n_exp = bucket.experts.back() - first + 1;
+    GGML_ASSERT(first >= 0 && n_exp > 0 && first + n_exp <= (int64_t) hparams.n_expert);
+    const auto bank = [&](ggml_tensor * w) {
+        ggml_tensor * v = ggml_view_3d(ctx0, w, w->ne[0], w->ne[1], n_exp, w->nb[1], w->nb[2], first*w->nb[2]);
+        ggml_set_name(v, ggml_get_name(w));
+        return v;
+    };
+
+    auto input = std::make_unique<llm_graph_input_dsv41_b1_bucket>();
+    input->bucket = &bucket;
+    input->local_experts.reserve(count);
+    for (int32_t e : bucket.experts) {
+        input->local_experts.push_back((int32_t) (e - first));
+    }
+    input->rows    = ggml_new_tensor_1d(ctx0, GGML_TYPE_I32, count);
+    input->experts = ggml_new_tensor_2d(ctx0, GGML_TYPE_I32, 1, count);
+    input->weights = ggml_new_tensor_2d(ctx0, GGML_TYPE_F32, 1, count);
+    ggml_set_input(input->rows);
+    ggml_set_input(input->experts);
+    ggml_set_input(input->weights);
+    ggml_tensor * row_ids = input->rows;
+    ggml_tensor * exp_ids = input->experts;
+    ggml_tensor * row_w   = input->weights;
+    res->add_input(std::move(input));
+
+    ggml_tensor * x = ggml_reshape_3d(ctx0, ggml_get_rows(ctx0, ffn.input, row_ids), n_embd, 1, count);
+    ggml_tensor * up   = build_lora_mm_id(bank(layer.ffn_up_exps),   x, exp_ids);
+    ggml_tensor * gate = build_lora_mm_id(bank(layer.ffn_gate_exps), x, exp_ids);
+    const float limit = hparams.swiglu_clamp_exp[il];
+    ggml_tensor * act = limit > 1e-6f ? ggml_swiglu_clamp(ctx0, gate, up, limit) : ggml_swiglu_split(ctx0, gate, up);
+    ggml_tensor * down = build_lora_mm_id(bank(layer.ffn_down_exps), act, exp_ids);
+    down = ggml_mul(ctx0, ggml_reshape_2d(ctx0, down, n_embd, count), row_w);
+
+    // one scatter per expert span (unique rows inside a span); chaining the accumulator orders overlapping spans
+    ggml_tensor * acc = ffn.output;
+    for (const auto & span : bucket.spans) {
+        ggml_tensor * ids  = ggml_view_1d(ctx0, row_ids, span.count, span.offset*sizeof(int32_t));
+        ggml_tensor * vals = ggml_view_2d(ctx0, down, n_embd, span.count, down->nb[1], span.offset*down->nb[1]);
+        acc = ggml_set_rows(ctx0, acc, ggml_add(ctx0, ggml_get_rows(ctx0, acc, ids), vals), ids);
+        ggml_build_forward_expand(gf, acc);
+    }
+}
+
 ggml_tensor * llama_model_deepseek41::graph::build_engram(
         const llama_model_deepseek41 & model,
         ggml_tensor * x,
@@ -977,6 +1049,28 @@ void llama_model_deepseek41::graph::b1_store_ids(ggml_tensor * ids, int64_t col)
     ggml_build_forward_expand(gf, ggml_cpy(ctx0, src, b1_side(col, ids->ne[0])));
 }
 
+// [B1] store the top-k / candidate blocks of [l0, l1) that a layer past l1 reuses
+void llama_model_deepseek41::graph::b1_store_reused_ids(int l0, int l1) {
+    const int64_t hc = hparams.dsv4_hc_mult;
+    for (int src = l1 - 1; src >= l0; --src) {
+        if (hparams.dsv41_topk_src[src] != src || !topk_of[src]) {
+            continue;
+        }
+        // the latest index source of the range: an earlier one has no consumer past it
+        bool used_later = false;
+        for (int il = l1; il < (int) n_layer && !used_later; ++il) {
+            used_later = hparams.dsv41_topk_src[il] == src;
+        }
+        if (used_later) {
+            b1_store_ids(topk_of[src], hc);
+        }
+        break;
+    }
+    if (hparams.dsv41_cand_src >= l0 && hparams.dsv41_cand_src < l1 && cand_sel) {
+        b1_store_ids(cand_sel, hc + hparams.indexer_top_k);
+    }
+}
+
 llama_model_deepseek41::graph::graph(const llm_graph_params & params) :
     llama_model_deepseek4::graph(params, no_build{}) {
     const auto & model = static_cast<const llama_model_deepseek41 &>(this->model);
@@ -996,8 +1090,29 @@ llama_model_deepseek41::graph::graph(const llm_graph_params & params) :
     const bool b1_last  = l1 == (int) n_layer;
     GGML_ASSERT(0 <= l0 && l0 < l1 && l1 <= (int) n_layer);
     GGML_ASSERT((b1_first && b1_last) || b1_carry != nullptr);
-    GGML_ASSERT(params.b1_ffn == nullptr && params.b1_ffn_phase == 0 && "deepseek41 has no packed B1 FFN phases");
     const int64_t hc = hparams.dsv4_hc_mult;
+
+    // [B1] packed whole-group FFN (LLAMA_B1_FFN): phase 1 runs the layer up to its router and shared expert for one
+    // ubatch, phase 2 the routed experts over the whole group, phase 3 the FFN's mHC output for one ubatch
+    const llm_b1_ffn * b1_ffn = params.b1_ffn;
+    const int b1_ffn_phase = b1_ffn ? params.b1_ffn_phase : 0;
+    GGML_ASSERT(b1_ffn_phase == 0 || (l1 == l0 + 1 && b1_carry && !b1_last && loras->empty()));
+    if (b1_ffn_phase == 2) {
+        build_b1_experts(model, *b1_ffn, l0);
+        return;
+    }
+    if (b1_ffn_phase == 3) {
+        // the residual phase 1 left in the carry; the FFN mixes are recomputed from it (the same ops, the same values)
+        const auto & layer = model.layers[l0];
+        ggml_tensor * residual = ggml_view_3d(ctx0, b1_carry, n_embd, hc, n_tokens, n_embd*sizeof(float), n_embd*hc*sizeof(float), 0);
+        const hc_mixes ffn_mix = build_hc_mixes(residual, layer.hc_ffn_fn, layer.hc_ffn_scale, layer.hc_ffn_base, l0);
+        ggml_tensor * out = build_hc_post(b1_ffn->output, residual, ffn_mix.post, ffn_mix.comb, l0);
+        out = build_cvec(out, l0);
+        cb(out, "l_out", l0);
+        ggml_build_forward_expand(gf, ggml_cpy(ctx0, out, ggml_view_3d(ctx0, b1_carry, n_embd, hc, n_tokens, n_embd*sizeof(float), n_embd*hc*sizeof(float), 0)));
+        ggml_build_forward_expand(gf, ggml_cpy(ctx0, ffn_mix.pre, b1_side(0, hc)));
+        return;
+    }
 
     ggml_tensor * cur;
 
@@ -1188,6 +1303,23 @@ llama_model_deepseek41::graph::graph(const llm_graph_params & params) :
                 hparams.expert_weights_scale,
                 (llama_expert_gating_func_type) hparams.expert_gating_func,
                 il, logits);
+        if (b1_ffn_phase == 1) {
+            // [B1] phase 1: build_moe_ffn stored this ubatch's routing; keep the residual (carry), the FFN input, and
+            // the shared expert as the start of the accumulator; phase 3 finishes the layer
+            GGML_ASSERT(moe_out == nullptr);
+            ggml_build_forward_expand(gf, ggml_cpy(ctx0, residual,
+                    ggml_view_3d(ctx0, b1_carry, n_embd, hc, n_tokens, n_embd*sizeof(float), n_embd*hc*sizeof(float), 0)));
+            ggml_build_forward_expand(gf, ggml_cpy(ctx0, cur, b1_ffn->input));
+            ggml_tensor * shexp = build_ffn(cur,
+                    layer.ffn_up_shexp, nullptr, nullptr,
+                    layer.ffn_gate_shexp, nullptr, nullptr,
+                    layer.ffn_down_shexp, nullptr, nullptr,
+                    nullptr, LLM_FFN_SILU, LLM_FFN_PAR, il);
+            cb(shexp, "ffn_shexp", il);
+            ggml_build_forward_expand(gf, ggml_cpy(ctx0, shexp, b1_ffn->output));
+            b1_store_reused_ids(l0, l1);
+            return;
+        }
         if (strncmp(moe_out->name, "ep_partial", 10) != 0) {
             cb(moe_out, "ffn_moe_out", il);
         }
@@ -1213,23 +1345,7 @@ llama_model_deepseek41::graph::graph(const llm_graph_params & params) :
         ggml_build_forward_expand(gf, ggml_cpy(ctx0, inpL,
                 ggml_view_3d(ctx0, b1_carry, n_embd, hc, n_tokens, n_embd*sizeof(float), n_embd*hc*sizeof(float), 0)));
         ggml_build_forward_expand(gf, ggml_cpy(ctx0, pre_prev, b1_side(0, hc)));
-        for (int src = l1 - 1; src >= l0; --src) {
-            if (hparams.dsv41_topk_src[src] != src || !topk_of[src]) {
-                continue;
-            }
-            // the latest index source of the range: an earlier one has no consumer past it
-            bool used_later = false;
-            for (int il = l1; il < (int) n_layer && !used_later; ++il) {
-                used_later = hparams.dsv41_topk_src[il] == src;
-            }
-            if (used_later) {
-                b1_store_ids(topk_of[src], hc);
-            }
-            break;
-        }
-        if (hparams.dsv41_cand_src >= l0 && hparams.dsv41_cand_src < l1 && cand_sel) {
-            b1_store_ids(cand_sel, hc + hparams.indexer_top_k);
-        }
+        b1_store_reused_ids(l0, l1);
         return;
     }
 

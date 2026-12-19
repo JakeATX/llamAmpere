@@ -1534,6 +1534,8 @@ struct llama_model_deepseek41 : public llama_model_deepseek4 {
         ggml_tensor * b1_side(int64_t col, int64_t width) const;
         ggml_tensor * b1_load_ids(int64_t col, int64_t width, int64_t n_stream) const;
         void          b1_store_ids(ggml_tensor * ids, int64_t col) const;
+        void          b1_store_reused_ids(int l0, int l1);
+        void          build_b1_experts(const llama_model_deepseek41 & model, const llm_b1_ffn & ffn, int il);
 
         std::vector<ggml_tensor *> topk_of; // top-k of each index source layer
         std::vector<ggml_tensor *> comp_row_of; // [n_layer] new compressed rows of each kv source (for mirrors)

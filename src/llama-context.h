@@ -310,7 +310,8 @@ struct llama_context {
     int decode(const llama_batch_ext & batch_inp);
     // [B1] reference of the layer-major prompt order (LLAMA_B1) without llama_b1: no expert streaming, the carries in
     // host memory, any backend. See llama_b1_reference_decode (llama-ext.h)
-    int b1_reference_decode(const llama_batch_ext & batch_inp, const std::vector<int32_t> & range_ends, std::vector<float> & logits);
+    int b1_reference_decode(const llama_batch_ext & batch_inp, const std::vector<int32_t> & range_ends, std::vector<float> & logits,
+            bool packed_ffn = false);
 
     // compat version
     int encode(const llama_batch & batch_inp);
