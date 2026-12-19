@@ -14334,7 +14334,12 @@ struct test_nano_q8mv : public test_mul_mat {
             if (set_draft_role) {
                 ggml_set_weight_role(w_tensor, GGML_WEIGHT_ROLE_FFN, true);
             }
-            if (mark_nano) {
+            if (n == 16 && set_draft_role) {
+                ggml_set_name(out, "inp_noise_embd");
+            }
+            if (n == 4 && m > 16384) {
+                ggml_set_nano_q8mv_head_weight(w_tensor);
+            } else if (mark_nano) {
                 ggml_set_nano_q8mv_weight(w_tensor);
                 if (w_tensor->view_src != nullptr) {
                     ggml_set_nano_q8mv_weight(w_tensor->view_src);
@@ -14342,6 +14347,32 @@ struct test_nano_q8mv : public test_mul_mat {
             }
         }
         return out;
+    }
+
+    const char * verify_route(int nsm) const {
+        const auto st = nano_q8mv_eff_env();
+        if (n == 4) {
+            if (!ggml_nano_q8mv_mmvq_allows_q8(getenv("GGML_MMVQ_NMAX"), n)) {
+                return "verify_mmq";
+            }
+            if (dev_ok && st.nk_on && st.nk_mint <= n && m >= st.nk_min_rows && (!st.nk_max_rows || m <= st.nk_max_rows)) {
+                return "nk_dense_tc";
+            }
+            if (dev_ok && st.q8a16_maxt >= n && st.q8tc_mode && n >= st.q8tc_mint && !st.q8tc_db && m <= 16384) {
+                return ggml_nano_q8mv_q8tc_sk_splits(&st, 4, m, k, nsm) ? "verify_q8tc_sk" : "verify_q8tc";
+            }
+            return st.q8a16_maxt >= n && !st.q8tc_db ? "verify_q8a16" : "verify_mmvq";
+        }
+        if (n == 16) {
+            if (dev_ok && ggml_nano_q8mv_q8tc_w32_takes(&st, 16)) {
+                return "verify_q8tc_w32";
+            }
+            if ((set_draft_role ? st.mu_groups_draft : st.mu_groups) && st.q8a16_maxt >= 8) {
+                return "verify_mu_groups";
+            }
+            return "verify_mmq";
+        }
+        return nullptr;
     }
 
     void before_backend_eval(ggml_backend_t backend) override {
@@ -14355,7 +14386,7 @@ struct test_nano_q8mv : public test_mul_mat {
             dev_info_ok = nano_q8mv_get_device_info(backend, nsm, dev_ok, graphs_compiled) && nsm > 0;
             expected_counter = (expect_engage && dev_info_ok)
                 ? ggml_nano_q8mv_expected_single_route(m, k, nsm, nano_q8mv_splitk_env_on())
-                : nullptr;
+                : verify_route(nsm);
             nano_q8mv_cnt_fn fc = nano_q8mv_counter(backend);
             req_before = (fc && expected_counter) ? fc(backend, expected_counter) : -1;
             any_before = fc ? fc(backend, "nano_q8mv_any") : -1;
@@ -14390,6 +14421,10 @@ struct test_nano_q8mv : public test_mul_mat {
                 return false;
             }
         } else {
+            if (!expect_engage && expected_counter && (req_before < 0 || fc(backend, expected_counter) <= req_before)) {
+                printf("[NANO_Q8MV:%s] missing verify route %s ", tag, expected_counter);
+                return false;
+            }
             const int64_t after = fc(backend, "nano_q8mv_any");
             if (any_before < 0 || after != any_before) {
                 printf("[NANO_Q8MV:%s] unexpected engagement (nano_q8mv_any %lld -> %lld) ",
@@ -18644,6 +18679,10 @@ static void add_nano_q8mv_cases(std::vector<std::unique_ptr<test_case>> & cases,
         /*mark_nano=*/true,  /*force_compute_buf=*/false, /*expect_engage=*/false, "neg_batch_t2"));
     cases.emplace_back(new test_nano_q8mv(3072, 3072, nullptr, GGML_TYPE_Q8_0, 3, 0, 0,
         /*mark_nano=*/true,  /*force_compute_buf=*/false, /*expect_engage=*/false, "neg_batch_t3"));
+    cases.emplace_back(new test_nano_q8mv(4096, 3072, nullptr, GGML_TYPE_Q8_0, 4, 0, 0, true, false, false, "neg_batch_t4"));
+    cases.emplace_back(new test_nano_q8mv(32768, 3072, nullptr, GGML_TYPE_Q8_0, 4, 0, 0, true, false, false, "neg_head_t4"));
+    cases.emplace_back(new test_nano_q8mv(4096, 3072, nullptr, GGML_TYPE_Q8_0, 16, 0, 0, true, false, false, "neg_batch_t16"));
+    cases.emplace_back(new test_nano_q8mv(4096, 3072, nullptr, GGML_TYPE_Q8_0, 16, 0, 0, false, false, false, "neg_draft_t16", true));
     cases.emplace_back(new test_nano_q8mv(3072, 3072, nullptr, GGML_TYPE_BF16, 1, 0, 0,
         /*mark_nano=*/true,  /*force_compute_buf=*/false, /*expect_engage=*/false, "neg_bf16"));
     cases.emplace_back(new test_nano_q8mv(1024, 288,  nullptr, GGML_TYPE_Q8_0, 1, 0, 0,

@@ -111,6 +111,9 @@ bool ggml_cuda_q8a16_mul_mat(ggml_backend_cuda_context & ctx, const ggml_tensor 
         return true;
     }
     q8a16_dispatch(a, (int) T, (int) (src0->ne[0] / QK8_0), ctx.stream());
+    if (T > 1) {
+        ctx.fusion_stats.verify_q8a16++;
+    }
     return true;
 }
 

@@ -1028,23 +1028,19 @@ static void test_env_and_prompt_cache_isolation() {
             {"GGML_CUDA_Q8TC_W32", "0"}
         }));
 
-        // Counterexample 3: Q8A16=1 Q8TC=0 WSTABLE=0, MU_GROUPS=0 vs 2
-        fs::remove_all(tmp_dir, ec);
-        NANO_CHECK(run_child("write", nullptr, 16, dev_3090_82, 99, {
-            {"NANO_Q8MV_PC_CHILD_KEY_ONLY", ko},
-            {"LLAMA_NANO_Q8MV", "1"}, {"GGML_CUDA_Q8P", "0"}, {"GGML_CUDA_Q8A16", "1"},
-            {"GGML_CUDA_Q8TC", "0"}, {"GGML_CUDA_WSTABLE", "0"}, {"GGML_CUDA_MU_GROUPS", "0"}
-        }));
-        NANO_CHECK(run_child("read", "miss", 16, dev_3090_82, 99, {
-            {"NANO_Q8MV_PC_CHILD_KEY_ONLY", ko},
-            {"LLAMA_NANO_Q8MV", "1"}, {"GGML_CUDA_Q8P", "0"}, {"GGML_CUDA_Q8A16", "1"},
-            {"GGML_CUDA_Q8TC", "0"}, {"GGML_CUDA_WSTABLE", "0"}, {"GGML_CUDA_MU_GROUPS", "2"}
-        }));
-        NANO_CHECK(run_child("read", "miss", 16, dev_3090_82, 99, {
-            {"NANO_Q8MV_PC_CHILD_KEY_ONLY", ko},
-            {"LLAMA_NANO_Q8MV", "1"}, {"GGML_CUDA_Q8P", "0"}, {"GGML_CUDA_Q8A16", "1"},
-            {"GGML_CUDA_Q8TC", "0"}, {"GGML_CUDA_WSTABLE", "0"}, {"GGML_CUDA_MU_GROUPS_DRAFT", "2"}
-        }));
+        for (const char * key : { "GGML_CUDA_MU_GROUPS", "GGML_CUDA_MU_GROUPS_DRAFT" }) {
+            for (const char * mode : { "0", "2" }) {
+                fs::remove_all(tmp_dir, ec);
+                std::vector<env_kv> settings = {
+                    {"NANO_Q8MV_PC_CHILD_KEY_ONLY", ko}, {"LLAMA_NANO_Q8MV", "1"}, {"GGML_CUDA_Q8P", "0"},
+                    {"GGML_CUDA_Q8A16", "1"}, {"GGML_CUDA_Q8TC", "0"}, {"GGML_CUDA_WSTABLE", "0"}, {key, mode}
+                };
+                NANO_CHECK(run_child("write", nullptr, 16, dev_3090_82, 99, settings));
+                NANO_CHECK(run_child("read", "hit", 16, dev_3090_82, 99, settings));
+                settings.back().v = mode[0] == '0' ? "2" : "0";
+                NANO_CHECK(run_child("read", "miss", 16, dev_3090_82, 99, settings));
+            }
+        }
 
         // GGML_MMVQ_NMAX=q8_0=3 vs unset at N=4 (both directions)
         fs::remove_all(tmp_dir, ec);

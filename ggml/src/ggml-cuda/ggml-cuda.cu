@@ -5784,11 +5784,13 @@ static void ggml_cuda_mul_mat(ggml_backend_cuda_context & ctx, const ggml_tensor
     }
     // [MUSPEED Q8TC-W32] dense Q8_0 verify widths (9..32) in one launch (before MU-GROUPS so dense rows take one launch while MU-GROUPS handles the LM head)
     if ((route == GGML_CUDA_MM_ROUTE_MMQ_FEW || route == GGML_CUDA_MM_ROUTE_MMQ) && ggml_cuda_q8tc_w32_mul_mat(ctx, src0, src1, dst)) {
+        ctx.fusion_stats.verify_q8tc_w32++;
         GGML_CUDA_PATH_FAM("q8tc-w32", "mul_mat", src0_, src1_->ne[1]*src1_->ne[2]*src1_->ne[3]);
         return;
     }
     // [MU-GROUPS] Q8_0 several-slot verify widths (9..32) as 2..8-column groups on the decode kernels (GGML_CUDA_MU_GROUPS, default off)
     if ((route == GGML_CUDA_MM_ROUTE_MMQ_FEW || route == GGML_CUDA_MM_ROUTE_MMQ) && ggml_cuda_mu_groups_mul_mat(ctx, src0, src1, dst)) {
+        ctx.fusion_stats.verify_mu_groups++;
         GGML_CUDA_PATH_FAM("mu-groups", "mul_mat", src0_, src1_->ne[1]*src1_->ne[2]*src1_->ne[3]);
         return;
     }
@@ -5840,6 +5842,9 @@ static void ggml_cuda_mul_mat(ggml_backend_cuda_context & ctx, const ggml_tensor
     if (route == GGML_CUDA_MM_ROUTE_MMVQ) {
         GGML_CUDA_PATH_FAM("mmvq", "mul_mat", src0_, src1_->ne[1]*src1_->ne[2]*src1_->ne[3]);
         ggml_cuda_mul_mat_vec_q(ctx, src0, src1, nullptr, dst);
+        if (src0->type == GGML_TYPE_Q8_0 && src1->ne[1] > 1) {
+            ctx.fusion_stats.verify_mmvq++;
+        }
         return;
     }
     if (route == GGML_CUDA_MM_ROUTE_MMQ) {
@@ -5863,6 +5868,9 @@ static void ggml_cuda_mul_mat(ggml_backend_cuda_context & ctx, const ggml_tensor
         }
         GGML_CUDA_PATH_FAM("mmq", "mul_mat", src0_, src1_->ne[1]*src1_->ne[2]*src1_->ne[3]);
         ggml_cuda_mul_mat_q(ctx, src0, src1, nullptr, dst);
+        if (src0->type == GGML_TYPE_Q8_0 && src1->ne[1] > 1) {
+            ctx.fusion_stats.verify_mmq++;
+        }
         return;
     }
     // TQ weight types: fused dp4a path (decode) or runtime q8_0 conversion + cuBLAS (prefill).
@@ -28039,6 +28047,27 @@ int64_t ggml_backend_cuda_fusion_count(ggml_backend_t backend, const char * name
     }
     if (strcmp(name, "nk_dense_tc_dense") == 0) {
         return ggml_cuda_nk_dense_tc_dense_count();
+    }
+    if (strcmp(name, "verify_q8a16") == 0) {
+        return ctx->fusion_stats.verify_q8a16;
+    }
+    if (strcmp(name, "verify_mmvq") == 0) {
+        return ctx->fusion_stats.verify_mmvq;
+    }
+    if (strcmp(name, "verify_mmq") == 0) {
+        return ctx->fusion_stats.verify_mmq;
+    }
+    if (strcmp(name, "verify_mu_groups") == 0) {
+        return ctx->fusion_stats.verify_mu_groups;
+    }
+    if (strcmp(name, "verify_q8tc_w32") == 0) {
+        return ctx->fusion_stats.verify_q8tc_w32;
+    }
+    if (strcmp(name, "verify_q8tc_sk") == 0) {
+        return ctx->fusion_stats.verify_q8tc_sk;
+    }
+    if (strcmp(name, "verify_q8tc") == 0) {
+        return ctx->fusion_stats.verify_q8tc;
     }
     if (strcmp(name, "nano_q8mv_single") == 0) {
         return ctx->fusion_stats.nano_q8mv_single;
