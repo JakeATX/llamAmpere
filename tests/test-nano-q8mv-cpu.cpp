@@ -929,6 +929,26 @@ static void test_blocker6_three_way_rounding_discriminator() {
     NANO_CHECK((int8_t) std::roundf(1.5f * inv_dx) == 2 && magic_i8(1.5f, inv_dx) == 2);
 }
 
+// SHOULD-FIX 5 (Astra round 5): natural FP32 alignment contract for raw dst/partials (keeping odd-row
+// concat offsets legal) and fail-closed compiled-arch guard when __CUDA_ARCH_LIST__ is unavailable.
+static void test_shouldfix5_alignment_and_compiled_arch_contract() {
+    static_assert(alignof(float) == 4, "expected 4-byte float alignment");
+    const uintptr_t base = 0x100000u;
+    // Odd-row concat offsets remain 4-byte aligned for scalar FP32 stores.
+    NANO_CHECK(((base + 1u * sizeof(float)) % alignof(float)) == 0u);
+    NANO_CHECK(((base + 17u * sizeof(float)) % alignof(float)) == 0u);
+    NANO_CHECK(((base + 257u * sizeof(float)) % alignof(float)) == 0u);
+    // Unaligned +1/+2/+3 byte offsets violate the natural FP32 alignment contract.
+    NANO_CHECK(((base + 1u) % alignof(float)) != 0u);
+    NANO_CHECK(((base + 2u) % alignof(float)) != 0u);
+    NANO_CHECK(((base + 3u) % alignof(float)) != 0u);
+    // Fail-closed compiled architecture: missing __CUDA_ARCH_LIST__ (-1) or pre-Ampere PTX (750) rejected on sm_86.
+    NANO_CHECK(!ggml_nano_q8mv_arch_ok(860, -1,  32));
+    NANO_CHECK(!ggml_nano_q8mv_arch_ok(860, 750, 32));
+    NANO_CHECK( ggml_nano_q8mv_arch_ok(860, 800, 32));
+    NANO_CHECK( ggml_nano_q8mv_arch_ok(860, 860, 32));
+}
+
 int main() {
     ggml_backend_load_all();
     if (getenv("NANO_Q8MV_PC_CHILD_ROLE") != nullptr) {
@@ -945,6 +965,7 @@ int main() {
     test_sm_derived_route_expectations();
     test_activation_quant_non_bit_identity();
     test_blocker6_three_way_rounding_discriminator();
+    test_shouldfix5_alignment_and_compiled_arch_contract();
 
     if (g_fail > 0) {
         std::fprintf(stderr, "test-nano-q8mv-cpu: %d passed, %d FAILED\n", g_pass, g_fail);

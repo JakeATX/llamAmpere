@@ -17678,6 +17678,205 @@ struct test_nano_q8mv_three_way_discriminator : public test_case {
     }
 };
 
+// SHOULD-FIX 5 qualification regression: verifies raw launch natural FP32 alignment enforcement
+// (+2 B dst/partials/group-dst rejected, odd-row +4 B accepted), cold-capture (8 CTA/SM fallback,
+// cache stays 0 during capture) vs warmed-occupancy persistent launch byte identity on M=66565, K=3072,
+// and pre-Ampere fail-closed rejection (no NO_DEVICE_CODE).
+struct test_nano_q8mv_persistent_occ_align : public test_case {
+    const int64_t m_pers;
+    const int64_t k_pers;
+    int           round = 0;
+
+    test_nano_q8mv_persistent_occ_align(int64_t m_pers, int64_t k_pers)
+        : m_pers(m_pers), k_pers(k_pers) {}
+
+    std::string op_desc(ggml_tensor * t) override {
+        GGML_UNUSED(t);
+        return "NANO_Q8MV";
+    }
+    std::string vars() override {
+        return "case=persistent_cold_vs_warm_and_raw_align,m=" + std::to_string(m_pers) +
+               ",k=" + std::to_string(k_pers);
+    }
+    double max_nmse_err() override { return 5e-4; }
+    size_t max_tensors() override { return 16; }
+    bool use_weight_context() override { return true; }
+    const char * forbidden_fusion() override { return "nano_q8mv_any"; }
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        return build_graph(ctx, ctx);
+    }
+
+    ggml_tensor * build_graph(ggml_context * ctx, ggml_context * ctx_weights) override {
+        round = 0;
+        // Keep outer CPU-compared graph small and unmarked; verify_backend_result allocates the real
+        // tall persistent weight directly on a fresh CUDA backend.
+        ggml_tensor * w = ggml_new_tensor_2d(ctx_weights, GGML_TYPE_Q8_0, 256, 64);
+        ggml_tensor * x = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 256, 1);
+        return ggml_mul_mat(ctx, w, x);
+    }
+
+    void initialize_tensors(ggml_context * ctx) override {
+        for (ggml_tensor * t = ggml_get_first_tensor(ctx); t != nullptr; t = ggml_get_next_tensor(ctx, t)) {
+            if (t->op == GGML_OP_NONE) {
+                init_tensor_uniform(t);
+            }
+        }
+    }
+
+    void before_backend_eval(ggml_backend_t backend) override {
+        GGML_UNUSED(backend);
+        ++round;
+    }
+
+    bool verify_backend_result(ggml_backend_t backend) override {
+        if (!nano_q8mv_is_cuda(backend) || round != 1) {
+            return true;
+        }
+        nano_q8mv_cnt_fn fc = nano_q8mv_counter(backend);
+        int nsm = 0; bool dev_ok = false, graphs_compiled = false;
+        if (!fc || !nano_q8mv_get_device_info(backend, nsm, dev_ok, graphs_compiled) || nsm <= 0) {
+            printf("[NANO_Q8MV:pers_occ] missing counter/device_info proc ");
+            return false;
+        }
+        ggml_backend_dev_t dev = ggml_backend_get_device(backend);
+        ggml_backend_reg_t reg = ggml_backend_dev_backend_reg(dev);
+        using pers_test_fn = bool (*)(ggml_backend_t, const ggml_tensor *, const ggml_tensor *,
+                                      ggml_tensor *, ggml_tensor *, bool, int *);
+        auto pers_test = reg ? (pers_test_fn) ggml_backend_reg_get_proc_address(
+            reg, "ggml_backend_cuda_q8dense_test_cold_vs_warm_and_align") : nullptr;
+        if (!pers_test) {
+            printf("[NANO_Q8MV:pers_occ] missing ggml_backend_cuda_q8dense_test_cold_vs_warm_and_align proc ");
+            return false;
+        }
+
+        ggml_backend_ptr be(ggml_backend_dev_init(dev, nullptr));
+        if (!be) {
+            printf("[NANO_Q8MV:pers_occ] failed to init fresh CUDA backend ");
+            return false;
+        }
+
+        ggml_init_params wp = { ggml_tensor_overhead() * 8, nullptr, true };
+        ggml_init_params gp = { ggml_tensor_overhead() * 16, nullptr, true };
+        ggml_context_ptr wctx(ggml_init(wp));
+        ggml_context_ptr gctx(ggml_init(gp));
+        ggml_tensor * w        = ::ggml_new_tensor_2d(wctx.get(), GGML_TYPE_Q8_0, k_pers, m_pers);
+        ggml_set_nano_q8mv_weight(w);
+        ggml_tensor * x        = ::ggml_new_tensor_2d(gctx.get(), GGML_TYPE_F32, k_pers, 1);
+        ggml_tensor * dst_cold = ::ggml_new_tensor_2d(gctx.get(), GGML_TYPE_F32, m_pers, 1);
+        ggml_tensor * dst_warm = ::ggml_new_tensor_2d(gctx.get(), GGML_TYPE_F32, m_pers, 1);
+        ggml_backend_buffer_ptr wbuf(ggml_backend_alloc_ctx_tensors(wctx.get(), be.get()));
+        ggml_backend_buffer_ptr cbuf(ggml_backend_alloc_ctx_tensors(gctx.get(), be.get()));
+        if (!wbuf || !cbuf) {
+            printf("[NANO_Q8MV:pers_occ] tensor allocation failed ");
+            return false;
+        }
+        ggml_backend_buffer_set_usage(wbuf.get(), GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
+
+        // Fill deterministic compact Q8_0 rows (distinct per row via repeating pattern + row-indexed scale)
+        // so host setup stays fast while every row has a distinct non-zero FP32 dot product.
+        const size_t row_bytes = ggml_row_size(GGML_TYPE_Q8_0, k_pers);
+        const int64_t nb       = k_pers / ggml_blck_size(GGML_TYPE_Q8_0);
+        const size_t  bsz      = ggml_type_size(GGML_TYPE_Q8_0);
+        std::vector<uint8_t> h_w(ggml_nbytes(w));
+        for (int64_t r = 0; r < m_pers; ++r) {
+            uint8_t * row = h_w.data() + (size_t) r * row_bytes;
+            const ggml_fp16_t d_h = ggml_fp32_to_fp16(0.01f * (float) ((r % 29) - 14));
+            for (int64_t b = 0; b < nb; ++b) {
+                uint8_t * blk = row + (size_t) b * bsz;
+                memcpy(blk, &d_h, sizeof(d_h));
+                int8_t * qs = (int8_t *) (blk + sizeof(d_h));
+                const int8_t base_q = (int8_t) (((r + b * 7) % 15) - 7);
+                for (int q = 0; q < 32; ++q) {
+                    qs[q] = (int8_t) (base_q + ((q & 3) - 1));
+                }
+            }
+        }
+        std::vector<float> h_x((size_t) k_pers);
+        for (int64_t j = 0; j < k_pers; ++j) {
+            h_x[(size_t) j] = 0.25f * sinf((float) (j + 1) * 0.017f);
+        }
+        ggml_backend_tensor_set(w, h_w.data(), 0, h_w.size());
+        ggml_backend_tensor_set(x, h_x.data(), 0, h_x.size() * sizeof(float));
+
+        const bool run_launches = nano_q8mv_env_on();
+        const int64_t p0   = fc(be.get(), "nano_q8mv_persistent");
+        const int64_t any0 = fc(be.get(), "nano_q8mv_any");
+        int warm_blks = 0;
+        const bool ok = pers_test(be.get(), w, x, dst_cold, dst_warm, run_launches, &warm_blks);
+        if (!dev_ok) {
+            if (ok || fc(be.get(), "nano_q8mv_any") != any0) {
+                printf("[NANO_Q8MV:pers_occ] ineligible arch unexpectedly succeeded (ok=%d any %lld->%lld) ",
+                       (int) ok, (long long) any0, (long long) fc(be.get(), "nano_q8mv_any"));
+                return false;
+            }
+            return true;
+        }
+        if (!ok) {
+            printf("[NANO_Q8MV:pers_occ] cold-vs-warm / raw-alignment qualification failed ");
+            return false;
+        }
+        if (!run_launches) {
+            if (fc(be.get(), "nano_q8mv_any") != any0) {
+                printf("[NANO_Q8MV:pers_occ] alignment-only check unexpectedly launched Nano ");
+                return false;
+            }
+            return true;
+        }
+        if (warm_blks <= 0 || fc(be.get(), "nano_q8mv_persistent") - p0 != 2) {
+            printf("[NANO_Q8MV:pers_occ] expected warm_blks>0 and 2 persistent launches, got warm_blks=%d delta=%lld ",
+                   warm_blks, (long long) (fc(be.get(), "nano_q8mv_persistent") - p0));
+            return false;
+        }
+
+        std::vector<float> got_cold((size_t) m_pers), got_warm((size_t) m_pers);
+        ggml_backend_tensor_get(dst_cold, got_cold.data(), 0, got_cold.size() * sizeof(float));
+        ggml_backend_tensor_get(dst_warm, got_warm.data(), 0, got_warm.size() * sizeof(float));
+        if (memcmp(got_cold.data(), got_warm.data(), got_cold.size() * sizeof(float)) != 0) {
+            printf("[NANO_Q8MV:pers_occ] byte mismatch between cold-capture and warmed-occupancy persistent launches ");
+            return false;
+        }
+        // Verify all outputs are finite and spot-check first 128 + last 128 rows against CPU FP32 reference.
+        for (int64_t r = 0; r < m_pers; ++r) {
+            if (!std::isfinite(got_warm[(size_t) r])) {
+                printf("[NANO_Q8MV:pers_occ] non-finite output at row %lld ", (long long) r);
+                return false;
+            }
+        }
+        double sse = 0.0, sref = 0.0;
+        auto check_row = [&](int64_t r) {
+            const uint8_t * row = h_w.data() + (size_t) r * row_bytes;
+            double acc = 0.0;
+            for (int64_t b = 0; b < nb; ++b) {
+                const uint8_t * blk = row + (size_t) b * bsz;
+                ggml_fp16_t d_h;
+                memcpy(&d_h, blk, sizeof(d_h));
+                const float d = ggml_fp16_to_fp32(d_h);
+                const int8_t * qs = (const int8_t *) (blk + sizeof(d_h));
+                double bsum = 0.0;
+                for (int q = 0; q < 32; ++q) {
+                    bsum += (double) qs[q] * (double) h_x[(size_t) (b * 32 + q)];
+                }
+                acc += (double) d * bsum;
+            }
+            const double diff = (double) got_warm[(size_t) r] - acc;
+            sse  += diff * diff;
+            sref += acc * acc;
+        };
+        for (int64_t r = 0; r < 128; ++r) {
+            check_row(r);
+            check_row(m_pers - 1 - r);
+        }
+        const double nmse = sref > 0.0 ? sse / sref : sse;
+        if (nmse > 5e-4) {
+            printf("[NANO_Q8MV:pers_occ] CPU reference NMSE %.6g > 5e-4 ", nmse);
+            return false;
+        }
+        printf("[pers_occ warm_blks=%d raw_align=ok] ", warm_blks);
+        return true;
+    }
+};
+
 static void add_nano_q8mv_cases(std::vector<std::unique_ptr<test_case>> & cases, bool perf) {
     if (perf) {
         for (const auto & mk : std::vector<std::array<int64_t, 2>>{
@@ -17758,6 +17957,7 @@ static void add_nano_q8mv_cases(std::vector<std::unique_ptr<test_case>> & cases,
     cases.emplace_back(new test_nano_q8mv_graph_opt());
     cases.emplace_back(new test_nano_q8mv_graph_provenance_replay(16, 256));
     cases.emplace_back(new test_nano_q8mv_three_way_discriminator(16, 256));
+    cases.emplace_back(new test_nano_q8mv_persistent_occ_align(66565, 3072));
 }
 
 // [Q8P] Lossless row-local planar Q8_0 repack + bit-identical decode GEMV / fused T=1 MMVQ / prefill MMQ.

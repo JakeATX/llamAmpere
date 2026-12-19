@@ -46,6 +46,11 @@ bool ggml_cuda_q8dense_concat3(
     bool                force_enable = false);
 
 // Direct raw-buffer launch helpers for standalone micro-benchmarks (tests/bench-nano-q8mv.cu).
+// Pointer alignment contract (enforced at entry; returns false without launching if violated):
+//   - vx / vx[k]: 16-byte aligned Q8_0 weights (K >= 256, K % 256 == 0 -> 272 B row multiple)
+//   - x:          16-byte aligned F32 activation
+//   - dst/dst[k]: natural F32 alignment (alignof(float) == 4; odd-row concat offsets remain legal)
+//   - partials:   when non-null, natural F32 alignment (alignof(float) == 4)
 bool ggml_cuda_q8dense_launch_raw(
     const void  * vx,
     const float * x,
@@ -67,3 +72,16 @@ bool ggml_cuda_q8dense_launch_group_raw(
     int64_t              K,
     int                  device,
     cudaStream_t         stream);
+
+// Test-only qualification helper: verifies raw unaligned rejection (without launching when run_launches==false)
+// and, when run_launches==true, verifies odd-row (+4 B) aligned raw launch, cold CUDA-graph capture persistent
+// launch (cache cleared -> 8 CTA/SM fallback, cache remains 0 during capture) into dst_cold, and eager warmed
+// occupancy persistent launch into dst_warm (returning cached blocks/SM in *out_warm_blks).
+bool ggml_cuda_q8dense_test_cold_vs_warm_and_align(
+    ggml_backend_cuda_context & ctx,
+    const ggml_tensor         * w,
+    const ggml_tensor         * x,
+    ggml_tensor               * dst_cold,
+    ggml_tensor               * dst_warm,
+    bool                        run_launches,
+    int                       * out_warm_blks);

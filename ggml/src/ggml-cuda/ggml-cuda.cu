@@ -28905,6 +28905,18 @@ static void * ggml_backend_cuda_reg_get_proc_address(ggml_backend_reg_t reg, con
             return !cuda_ctx->stream_context().concurrent_events.empty();
         };
     }
+    if (strcmp(name, "ggml_backend_cuda_q8dense_test_cold_vs_warm_and_align") == 0) {
+        return (void *) +[](ggml_backend_t backend, const ggml_tensor * w, const ggml_tensor * x,
+                            ggml_tensor * dst_cold, ggml_tensor * dst_warm,
+                            bool run_launches, int * out_warm_blks) -> bool {
+            if (!backend || !ggml_backend_is_cuda(backend)) {
+                return false;
+            }
+            auto * cuda_ctx = static_cast<ggml_backend_cuda_context *>(backend->context);
+            return ggml_cuda_q8dense_test_cold_vs_warm_and_align(
+                *cuda_ctx, w, x, dst_cold, dst_warm, run_launches, out_warm_blks);
+        };
+    }
     if (strcmp(name, "ggml_backend_cuda_q8p_try_fuse_test") == 0) {
         return (void *) +[](ggml_backend_t backend, ggml_cgraph * cgraph, int node_idx) -> uint32_t {
             if (!backend || !ggml_backend_is_cuda(backend) || !cgraph || node_idx < 0 || node_idx >= cgraph->n_nodes) {

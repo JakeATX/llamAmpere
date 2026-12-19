@@ -137,11 +137,17 @@ bool ggml_cuda_q8dense_device_ok_id(int device) {
         return false;
     }
     const auto & info = ggml_cuda_info().devices[device];
-    // Require both runtime cc >= Ampere AND Ampere+ compiled device code (ampere_mma_available)
-    // so an sm_86 GPU running a pre-Ampere PTX build never launches into NO_DEVICE_CODE.
+    // Require both runtime cc >= Ampere AND Ampere+ compiled device code.
+    // Fail closed when __CUDA_ARCH_LIST__ is unavailable rather than falling back to runtime cc.
+#if defined(__CUDA_ARCH_LIST__)
+    const int compiled_cc = ggml_cuda_highest_compiled_arch(info.cc);
+#else
+    const int compiled_cc = -1;
+#endif
     return info.cc >= GGML_CUDA_CC_AMPERE &&
+           compiled_cc >= GGML_CUDA_CC_AMPERE &&
            ampere_mma_available(info.cc) &&
-           ggml_nano_q8mv_arch_ok(info.cc, ggml_cuda_highest_compiled_arch(info.cc), info.warp_size);
+           ggml_nano_q8mv_arch_ok(info.cc, compiled_cc, info.warp_size);
 #endif
 }
 
@@ -974,6 +980,9 @@ static bool q8d_src1_dst_ok(const ggml_tensor * src0, const ggml_tensor * src1, 
     if (src1->data != nullptr && ((uintptr_t) src1->data % 16u) != 0u) {
         return false;
     }
+    if (dst->data != nullptr && ((uintptr_t) dst->data % alignof(float)) != 0u) {
+        return false;
+    }
     return true;
 }
 
@@ -1141,7 +1150,9 @@ bool ggml_cuda_q8dense_concat3(
         return false;
     }
     if (w0->data == nullptr || w1->data == nullptr || w2->data == nullptr ||
-            src1->data == nullptr || dst->data == nullptr || ((uintptr_t) src1->data % 16u) != 0u ||
+            src1->data == nullptr || dst->data == nullptr ||
+            ((uintptr_t) src1->data % 16u) != 0u ||
+            ((uintptr_t) dst->data % alignof(float)) != 0u ||
             q8d_ranges_overlap(dst, src1)) {
         return false;
     }
@@ -1190,7 +1201,9 @@ bool ggml_cuda_q8dense_launch_raw(
     if (K < 256 || (K % 256) != 0 || K > (int64_t) INT_MAX || M <= 0 || M > (int64_t) (INT_MAX - 64)) {
         return false;
     }
-    if (((uintptr_t) vx % 16u) != 0u || ((uintptr_t) x % 16u) != 0u) {
+    if (((uintptr_t) vx % 16u) != 0u || ((uintptr_t) x % 16u) != 0u ||
+            ((uintptr_t) dst % alignof(float)) != 0u ||
+            (partials != nullptr && ((uintptr_t) partials % alignof(float)) != 0u)) {
         return false;
     }
 
@@ -1237,7 +1250,8 @@ bool ggml_cuda_q8dense_launch_group_raw(
     a.n = n;
     int64_t total_rows = 0;
     for (int k = 0; k < n; ++k) {
-        if (!vx[k] || !dst[k] || nrows[k] <= 0 || nrows[k] > (int64_t) (INT_MAX - 64) || ((uintptr_t) vx[k] % 16u) != 0u) {
+        if (!vx[k] || !dst[k] || nrows[k] <= 0 || nrows[k] > (int64_t) (INT_MAX - 64) ||
+                ((uintptr_t) vx[k] % 16u) != 0u || ((uintptr_t) dst[k] % alignof(float)) != 0u) {
             return false;
         }
         a.vx[k]    = (const char *) vx[k];
@@ -1250,6 +1264,114 @@ bool ggml_cuda_q8dense_launch_group_raw(
     const int nsm = ggml_cuda_info().devices[device].nsm;
     const int nb  = (int) (K / QK8_0);
     return q8d_launch_single_or_group_non_sk(a, nb, total_rows, device, nsm, stream, nullptr);
+}
+
+bool ggml_cuda_q8dense_test_cold_vs_warm_and_align(
+        ggml_backend_cuda_context & ctx,
+        const ggml_tensor         * w,
+        const ggml_tensor         * x,
+        ggml_tensor               * dst_cold,
+        ggml_tensor               * dst_warm,
+        bool                        run_launches,
+        int                       * out_warm_blks) {
+    if (out_warm_blks) {
+        *out_warm_blks = 0;
+    }
+    if (!ggml_cuda_q8dense_device_ok_id(ctx.device) || !w || !x || !dst_cold || !dst_warm ||
+            !w->data || !x->data || !dst_cold->data || !dst_warm->data) {
+        return false;
+    }
+    const int64_t K  = w->ne[0];
+    const int64_t M  = w->ne[1];
+    const int     nb = (int) (K / QK8_0);
+    if (K < 256 || (K % 256) != 0 || M <= 65536 || nb > Q8DENSE_TILE_NB) {
+        return false;
+    }
+    ggml_cuda_set_device(ctx.device);
+    cudaStream_t stream = ctx.stream();
+
+    // 1) Raw alignment contract: misaligned dst (+2 B), misaligned partials (+2 B), and misaligned group dst (+2 B)
+    //    must all return false before launching any kernel.
+    auto * dst_bad  = (float *) ((uintptr_t) dst_cold->data + 2u);
+    auto * part_bad = (float *) ((uintptr_t) dst_warm->data + 2u);
+    if (ggml_cuda_q8dense_launch_raw(w->data, (const float *) x->data, dst_bad, nullptr, 0, K, 16, ctx.device, false, stream)) {
+        return false;
+    }
+    if (ggml_cuda_q8dense_launch_raw(w->data, (const float *) x->data, (float *) dst_cold->data, part_bad, 1024, K, 16, ctx.device, false, stream)) {
+        return false;
+    }
+    const void *  vxs[1]      = { w->data };
+    float *       dsts_bad[1] = { dst_bad };
+    const int64_t nrows1[1]   = { 16 };
+    if (ggml_cuda_q8dense_launch_group_raw(vxs, (const float *) x->data, dsts_bad, nrows1, 1, K, ctx.device, stream)) {
+        return false;
+    }
+    if (!run_launches) {
+        return true;
+    }
+
+    // 2) Odd-row (+4 B = alignof(float)) offset remains legal for scalar FP32 stores.
+    if (!ggml_cuda_q8dense_launch_raw(w->data, (const float *) x->data, (float *) dst_cold->data + 1, nullptr, 0, K, 17, ctx.device, false, stream)) {
+        return false;
+    }
+    if (cudaMemsetAsync(dst_cold->data, 0xFF, ggml_nbytes(dst_cold), stream) != cudaSuccess ||
+            cudaMemsetAsync(dst_warm->data, 0xFF, ggml_nbytes(dst_warm), stream) != cudaSuccess ||
+            cudaStreamSynchronize(stream) != cudaSuccess) {
+        (void) cudaGetLastError();
+        return false;
+    }
+
+    // 3) Clear cached persistent occupancy, capture cold persistent launch inside a CUDA graph
+    //    (taking the 8-CTA/SM capture fallback without querying occupancy or populating cache),
+    //    then replay into dst_cold.
+    const int slot = nb >> 3;
+    if (ctx.device < 0 || ctx.device >= GGML_CUDA_MAX_DEVICES || slot < 1 || slot > (Q8DENSE_TILE_NB >> 3)) {
+        return false;
+    }
+    g_q8d_pers_blks[ctx.device][slot].store(0, std::memory_order_release);
+
+    cudaGraph_t     graph = nullptr;
+    cudaGraphExec_t exec  = nullptr;
+    if (cudaStreamBeginCapture(stream, cudaStreamCaptureModeThreadLocal) != cudaSuccess) {
+        (void) cudaGetLastError();
+        return false;
+    }
+    const bool        cold_ok   = ggml_cuda_q8dense_mul_mat(ctx, w, x, dst_cold, /*force_enable=*/true);
+    const cudaError_t end_err   = cudaStreamEndCapture(stream, &graph);
+    const int         cold_blks = g_q8d_pers_blks[ctx.device][slot].load(std::memory_order_acquire);
+    if (!cold_ok || end_err != cudaSuccess || graph == nullptr || cold_blks != 0) {
+        if (graph != nullptr) {
+            cudaGraphDestroy(graph);
+        }
+        (void) cudaGetLastError();
+        return false;
+    }
+    const cudaError_t inst_err = cudaGraphInstantiate(&exec, graph, nullptr, nullptr, 0);
+    cudaGraphDestroy(graph);
+    if (inst_err != cudaSuccess || exec == nullptr) {
+        (void) cudaGetLastError();
+        return false;
+    }
+    const cudaError_t launch_err = cudaGraphLaunch(exec, stream);
+    const cudaError_t sync_cold  = cudaStreamSynchronize(stream);
+    cudaGraphExecDestroy(exec);
+    if (launch_err != cudaSuccess || sync_cold != cudaSuccess) {
+        (void) cudaGetLastError();
+        return false;
+    }
+
+    // 4) Eager launch outside graph capture warms cudaOccupancyMaxActiveBlocksPerMultiprocessor into dst_warm.
+    const bool        warm_ok   = ggml_cuda_q8dense_mul_mat(ctx, w, x, dst_warm, /*force_enable=*/true);
+    const cudaError_t sync_warm = cudaStreamSynchronize(stream);
+    const int         warm_blks = g_q8d_pers_blks[ctx.device][slot].load(std::memory_order_acquire);
+    if (!warm_ok || sync_warm != cudaSuccess || warm_blks <= 0) {
+        (void) cudaGetLastError();
+        return false;
+    }
+    if (out_warm_blks) {
+        *out_warm_blks = warm_blks;
+    }
+    return true;
 }
 
 #else
@@ -1271,6 +1393,11 @@ bool ggml_cuda_q8dense_launch_raw(const void *, const float *, float *, float *,
 }
 
 bool ggml_cuda_q8dense_launch_group_raw(const void * const *, const float *, float * const *, const int64_t *, int, int64_t, int, cudaStream_t) {
+    return false;
+}
+
+bool ggml_cuda_q8dense_test_cold_vs_warm_and_align(
+        ggml_backend_cuda_context &, const ggml_tensor *, const ggml_tensor *, ggml_tensor *, ggml_tensor *, bool, int *) {
     return false;
 }
 
