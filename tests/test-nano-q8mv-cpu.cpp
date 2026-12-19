@@ -1657,6 +1657,82 @@ static void test_nk_run_abi_contract() {
     g_nk_abi_state = {};
 }
 
+static ggml_backend_meta_split_state nano_split_state(const ggml_tensor * t, void *) {
+    ggml_backend_meta_split_state ss{};
+    ss.n_segments = 1;
+    ss.nr[0] = 1;
+    if (t->type == GGML_TYPE_Q8_0 || t->op == GGML_OP_MUL_MAT) {
+        ss.axis = t->type == GGML_TYPE_Q8_0 ? GGML_BACKEND_SPLIT_AXIS_1 : GGML_BACKEND_SPLIT_AXIS_0;
+        ss.ne[0] = ss.ne[1] = t->ne[ss.axis] / 2;
+    } else {
+        ss.axis = GGML_BACKEND_SPLIT_AXIS_MIRRORED;
+    }
+    return ss;
+}
+
+static void test_tensor_split_two_device_flag_transition() {
+#ifdef _WIN32
+    _putenv_s("LLAMA_NANO_Q8MV", "1");
+    _putenv_s("GGML_CUDA_Q8P", "0");
+#else
+    setenv("LLAMA_NANO_Q8MV", "1", 1);
+    setenv("GGML_CUDA_Q8P", "0", 1);
+#endif
+    ggml_backend_dev_t cpu = ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_CPU);
+    NANO_CHECK(cpu != nullptr);
+    if (!cpu) {
+        return;
+    }
+    ggml_backend_dev_t devs[] = { cpu, cpu };
+    ggml_backend_ptr backend(ggml_backend_dev_init(ggml_backend_meta_device(devs, 2, nano_split_state, nullptr), nullptr));
+    NANO_CHECK(backend != nullptr);
+    if (!backend) {
+        return;
+    }
+
+    ggml_context_ptr ctx(ggml_init({ 16 * ggml_tensor_overhead() + ggml_graph_overhead_custom(16, false), nullptr, true }));
+    ggml_tensor * root = ggml_new_tensor_2d(ctx.get(), GGML_TYPE_Q8_0, 256, 32);
+    ggml_tensor * view = ggml_view_2d(ctx.get(), root, 256, 32, root->nb[1], 0);
+    ggml_tensor * x    = ggml_new_tensor_2d(ctx.get(), GGML_TYPE_F32, 256, 1);
+    ggml_tensor * mm   = ggml_mul_mat(ctx.get(), view, x);
+    ggml_cgraph * cg   = ggml_new_graph_custom(ctx.get(), 16, false);
+    ggml_build_forward_expand(cg, mm);
+    cg->uid = 0x55AA1234;
+    ggml_backend_buffer_ptr buf(ggml_backend_alloc_ctx_tensors(ctx.get(), backend.get()));
+    NANO_CHECK(buf != nullptr);
+    if (!buf) {
+        return;
+    }
+    ggml_backend_buffer_clear(buf.get(), 0);
+
+    const int32_t head = GGML_WEIGHT_FLAG_NANO_Q8MV_HEAD;
+    const int32_t allow = GGML_OP_FLAG_NANO_Q8MV_ALLOW;
+    const int32_t weight = GGML_WEIGHT_FLAG_NANO_Q8MV;
+    const int32_t mm_flags = mm->flags;
+    struct phase { int32_t root, view, mm; bool allowed; };
+    const phase phases[] = {
+        { 0, 0, 0, false }, { weight, 0, 0, true }, { head, 0, 0, false },
+        { head, 0, allow, true }, { head, 0, 0, false }, { 0, weight, 0, true }, { 0, 0, 0, false },
+    };
+    for (const phase & ph : phases) {
+        root->flags = (root->flags & ~GGML_NANO_Q8MV_FLAG_MASK) | ph.root;
+        view->flags = (view->flags & ~GGML_NANO_Q8MV_FLAG_MASK) | ph.view;
+        mm->flags = mm_flags | ph.mm;
+        NANO_CHECK(ggml_backend_graph_compute(backend.get(), cg) == GGML_STATUS_SUCCESS);
+        for (int d = 0; d < 2; ++d) {
+            const ggml_tensor * sm = ggml_backend_meta_buffer_get_simple_tensor(mm, d, false);
+            NANO_CHECK(sm && sm->ne[0] == 16 && sm->src[0] && sm->src[0]->view_src);
+            if (!sm || !sm->src[0] || !sm->src[0]->view_src) {
+                return;
+            }
+            NANO_CHECK(sm->flags == mm->flags);
+            NANO_CHECK((sm->src[0]->flags & GGML_NANO_Q8MV_FLAG_MASK) == ph.view);
+            NANO_CHECK((sm->src[0]->view_src->flags & GGML_NANO_Q8MV_FLAG_MASK) == ph.root);
+            NANO_CHECK(ggml_nano_q8mv_op_allowed(sm->src[0], sm) == ph.allowed);
+        }
+    }
+}
+
 int main(int argc, char ** argv) {
     g_self_exe_path = resolve_self_executable(argc > 0 ? argv[0] : nullptr);
     ggml_backend_load_all();
@@ -1678,6 +1754,7 @@ int main(int argc, char ** argv) {
     test_graph_opt_three_branch_topology();
     test_borrowed_scratch_arch_contract();
     test_nk_run_abi_contract();
+    test_tensor_split_two_device_flag_transition();
 
     if (g_fail > 0) {
         std::fprintf(stderr, "test-nano-q8mv-cpu: %d passed, %d FAILED\n", g_pass, g_fail);

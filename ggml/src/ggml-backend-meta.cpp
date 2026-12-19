@@ -3,6 +3,7 @@
 #include "ggml-impl.h"
 #include "ggml-backend.h"
 #include "ggml-backend-impl.h"
+#include "ggml-nano-q8mv.h"
 #include "ggml-alloc.h"
 #include "ggml-cpp.h"
 #include "ggml-runtime-switch.h"
@@ -4671,6 +4672,33 @@ static enum ggml_status ggml_backend_meta_graph_compute(ggml_backend_t backend, 
             if (n_subgraphs > 1 && !logged_l2pf_scan.exchange(true, std::memory_order_relaxed)) {
                 GGML_LOG_WARN("%s: AR_L2PF matched %d of %zu AllReduce boundaries to next MUL_MAT\n",
                     __func__, n_l2pf_bound, n_subgraphs - 1);
+            }
+        }
+    }
+
+    // fork: a cached plan retains simple tensors even when permissions change at the same graph UID.
+    static const bool nano = ggml_nano_q8mv_parse_env(getenv("LLAMA_NANO_Q8MV")) &&
+                             !ggml_nano_q8mv_q8p_env_on(getenv("GGML_CUDA_Q8P"));
+    if (nano) {
+        auto sync_flags = [](ggml_tensor * dst, const ggml_tensor * src) {
+            const int32_t changed = (dst->flags ^ src->flags) & GGML_NANO_Q8MV_FLAG_MASK;
+            if (changed) {
+                dst->flags ^= changed;
+            }
+        };
+        for (int i = 0; i < cgraph->n_nodes; ++i) {
+            const ggml_tensor * node = cgraph->nodes[i];
+            if (node->op != GGML_OP_MUL_MAT || node->src[0]->type != GGML_TYPE_Q8_0) {
+                continue;
+            }
+            for (size_t j = 0; j < n_backends; ++j) {
+                ggml_tensor * simple = backend_ctx->backend_configs[j].nodes[i];
+                sync_flags(simple, node);
+                ggml_tensor * sw = simple->src[0];
+                for (const ggml_tensor * w = node->src[0]; w && sw && w != sw; w = w->view_src) {
+                    sync_flags(sw, w);
+                    sw = sw->view_src;
+                }
             }
         }
     }

@@ -27,6 +27,8 @@ extern "C" {
 #define GGML_WEIGHT_FLAG_NANO_Q8MV_HEAD (1 << 21)
 #define GGML_OP_FLAG_NANO_Q8MV_ALLOW    (1 << 22)
 #define GGML_WEIGHT_FLAG_NANO_Q8MV      (1 << 23)
+#define GGML_NANO_Q8MV_FLAG_MASK \
+    (GGML_WEIGHT_FLAG_NANO_Q8MV_HEAD | GGML_OP_FLAG_NANO_Q8MV_ALLOW | GGML_WEIGHT_FLAG_NANO_Q8MV)
 
 static inline void ggml_set_nano_q8mv_weight(struct ggml_tensor * t) {
     if (t != NULL) {

@@ -350,16 +350,26 @@ static bool wg_donor_structure_matches(
             return false;
         }
     }
+    size_t sg_node_idx = 0;
     for (size_t j = 0; j < n_backends; ++j) {
         for (size_t i = 0; i < n_subgraphs; ++i) {
             const ggml_cgraph * sg = subgraphs_per_dev[j][i];
             const int nn = sg != nullptr ? sg->n_nodes : 0;
-            if (e.subgraph_n_nodes[j * n_subgraphs + i] != nn) {
+            if (e.subgraph_n_nodes[j * n_subgraphs + i] != nn ||
+                sg_node_idx + (size_t) nn > e.subgraph_nodes.size()) {
                 return false;
+            }
+            for (int k = 0; k < nn; ++k) {
+                const ggml_tensor * sn = sg->nodes[k];
+                const wg_node_snapshot & snap = e.subgraph_nodes[sg_node_idx++];
+                if (snap.op != sn->op || snap.type != sn->type ||
+                    snap.mm_prov != wg_mm_node_prov(sn)) {
+                    return false;
+                }
             }
         }
     }
-    return true;
+    return sg_node_idx == e.subgraph_nodes.size();
 }
 
 // Conservative upper bound on additional temporary scratch bytes that could be needed when
