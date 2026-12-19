@@ -17,17 +17,21 @@ void ggml_cuda_moe_og_exact_wait_up(ggml_backend_cuda_context & ctx, ggml_tensor
 void ggml_cuda_moe_og_exact_wait_down(ggml_backend_cuda_context & ctx, ggml_tensor * dst);
 void ggml_cuda_moe_og_exact_verify(ggml_backend_cuda_context & ctx, ggml_tensor * dst);
 
-// Pre-create per-device high-priority copy stream and fork/done events BEFORE cudaStreamBeginCapture.
-void ggml_cuda_moe_og_exact_reserve(int device);
+// B4 + S4: scan cgraph for EXACT_BEGIN nodes; if present, pre-create per-context high-priority copy stream
+// and events BEFORE cudaStreamBeginCapture and mark this context's active graph as exact-PF (false otherwise).
+void ggml_cuda_moe_og_exact_prepare_capture(ggml_backend_cuda_context & ctx, const ggml_cgraph * cgraph);
 
-// Safety join before cudaStreamEndCapture in case a partial/truncated graph emitted BEGIN without WAIT.
+// S4: true iff THIS context's current graph contains exact-PF nodes (never process-wide).
+bool ggml_cuda_moe_og_exact_ctx_has_graph(const ggml_backend_cuda_context * ctx);
+
+// B4: true iff THIS context currently has an unjoined exact-PF copy stream (never device-global).
+bool ggml_cuda_moe_og_exact_pending(const ggml_backend_cuda_context & ctx);
+
+// B4: join any unjoined exact-PF copy stream owned by THIS context before cudaStreamEndCapture.
 void ggml_cuda_moe_og_exact_graph_end(ggml_backend_cuda_context & ctx);
 
-// True once any device has reserved/activated exact-PF (used to preserve node priorities in CUDA graphs).
-bool ggml_cuda_moe_og_exact_active_device();
+// B4: synchronize and destroy exact-PF stream/events owned by `ctx` (called from ~ggml_backend_cuda_context).
+void ggml_cuda_moe_og_exact_free(const ggml_backend_cuda_context * ctx);
 
-// True if `device` currently has an unjoined BEGIN waiting for its matching WAIT.
-bool ggml_cuda_moe_og_exact_pending(int device);
-
-// Synchronize the exact copy stream for a backend before teardown or cache suspend/resize.
+// Synchronize the exact-PF copy stream owned by `backend` (for teardown / tests).
 void ggml_backend_cuda_moe_og_exact_sync(ggml_backend_t backend);

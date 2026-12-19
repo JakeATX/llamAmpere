@@ -70,7 +70,9 @@
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
+#include <memory>
 #include <mutex>
+#include <unordered_map>
 
 static __device__ __forceinline__ unsigned long long exact_ld_volatile_u64(const unsigned long long * p) {
     unsigned long long v;
@@ -608,18 +610,24 @@ static __global__ void k_moe_og_exact_finish(
 
 namespace {
 
-struct moe_og_exact_dev_state {
-    cudaStream_t stream     = nullptr;
-    cudaEvent_t  ev_fork    = nullptr;
-    cudaEvent_t  ev_up_done = nullptr;
-    cudaEvent_t  ev_done    = nullptr;
-    bool         pending    = false;
-    bool         up_pending = false;
+// B4 + S4: per-CUDA-backend-context ownership of the exact copy stream, events, pending join token,
+// and active-graph flag (zero device-global or process-wide mutable state).
+struct moe_og_exact_ctx_state {
+    int                 device          = -1;
+    cudaStream_t        stream          = nullptr;
+    cudaEvent_t         ev_fork         = nullptr;
+    cudaEvent_t         ev_up_done      = nullptr;
+    cudaEvent_t         ev_done         = nullptr;
+    bool                pending         = false;
+    bool                up_pending      = false;
+    bool                graph_has_exact = false;
+    int                 pending_row     = -1;
+    int                 pending_layer   = -1;
+    const ggml_tensor * pending_begin   = nullptr;
 };
 
 static std::mutex g_exact_mu;
-static moe_og_exact_dev_state g_exact_dev[GGML_CUDA_MAX_DEVICES];
-static std::atomic<bool> g_exact_any_active{false};
+static std::unordered_map<const ggml_backend_cuda_context *, std::unique_ptr<moe_og_exact_ctx_state>> g_exact_ctxs;
 
 static int exact_copy_blocks() {
     static const int blocks = [] {
@@ -633,76 +641,154 @@ static int exact_copy_blocks() {
     return blocks;
 }
 
-// Create high-priority copy stream and events for `device` (must run outside CUDA stream capture).
-static moe_og_exact_dev_state * exact_ensure_state(int device) {
-    GGML_ASSERT(device >= 0 && device < GGML_CUDA_MAX_DEVICES);
-    moe_og_exact_dev_state & st = g_exact_dev[device];
-    if (st.stream != nullptr && st.ev_fork != nullptr && st.ev_up_done != nullptr && st.ev_done != nullptr) {
-        return &st;
+static moe_og_exact_ctx_state * exact_find_state(const ggml_backend_cuda_context * ctx) {
+    if (ctx == nullptr) {
+        return nullptr;
     }
     std::lock_guard<std::mutex> lock(g_exact_mu);
-    if (st.stream != nullptr && st.ev_fork != nullptr && st.ev_up_done != nullptr && st.ev_done != nullptr) {
-        return &st;
+    const auto it = g_exact_ctxs.find(ctx);
+    return it != g_exact_ctxs.end() ? it->second.get() : nullptr;
+}
+
+// Create per-context high-priority copy stream and events for `ctx` (must run outside CUDA stream capture).
+static moe_og_exact_ctx_state * exact_ensure_state(const ggml_backend_cuda_context & ctx) {
+    GGML_ASSERT(ctx.device >= 0 && ctx.device < GGML_CUDA_MAX_DEVICES);
+    {
+        std::lock_guard<std::mutex> lock(g_exact_mu);
+        const auto it = g_exact_ctxs.find(&ctx);
+        if (it != g_exact_ctxs.end() && it->second->stream != nullptr &&
+                it->second->ev_fork != nullptr && it->second->ev_up_done != nullptr && it->second->ev_done != nullptr) {
+            return it->second.get();
+        }
     }
-    int prev_dev = device;
-    const bool restore_dev = cudaGetDevice(&prev_dev) == cudaSuccess && prev_dev != device;
+    int prev_dev = ctx.device;
+    const bool restore_dev = cudaGetDevice(&prev_dev) == cudaSuccess && prev_dev != ctx.device;
     if (!restore_dev) {
         (void) cudaGetLastError();
     }
-    ggml_cuda_set_device(device);
-    if (st.stream == nullptr) {
-        int lo = 0, hi = 0;
-        CUDA_CHECK(cudaDeviceGetStreamPriorityRange(&lo, &hi));
-        CUDA_CHECK(cudaStreamCreateWithPriority(&st.stream, cudaStreamNonBlocking, hi));
-    }
-    if (st.ev_fork == nullptr) {
-        CUDA_CHECK(cudaEventCreateWithFlags(&st.ev_fork, cudaEventDisableTiming));
-    }
-    if (st.ev_up_done == nullptr) {
-        CUDA_CHECK(cudaEventCreateWithFlags(&st.ev_up_done, cudaEventDisableTiming));
-    }
-    if (st.ev_done == nullptr) {
-        CUDA_CHECK(cudaEventCreateWithFlags(&st.ev_done, cudaEventDisableTiming));
-    }
-    g_exact_any_active.store(true, std::memory_order_release);
+    ggml_cuda_set_device(ctx.device);
+
+    auto fresh = std::make_unique<moe_og_exact_ctx_state>();
+    fresh->device = ctx.device;
+    int lo = 0, hi = 0;
+    CUDA_CHECK(cudaDeviceGetStreamPriorityRange(&lo, &hi));
+    CUDA_CHECK(cudaStreamCreateWithPriority(&fresh->stream, cudaStreamNonBlocking, hi));
+    CUDA_CHECK(cudaEventCreateWithFlags(&fresh->ev_fork, cudaEventDisableTiming));
+    CUDA_CHECK(cudaEventCreateWithFlags(&fresh->ev_up_done, cudaEventDisableTiming));
+    CUDA_CHECK(cudaEventCreateWithFlags(&fresh->ev_done, cudaEventDisableTiming));
+
     if (restore_dev) {
         ggml_cuda_set_device(prev_dev);
     }
-    return &st;
+
+    std::unique_ptr<moe_og_exact_ctx_state> discard;
+    moe_og_exact_ctx_state * result = nullptr;
+    {
+        std::lock_guard<std::mutex> lock(g_exact_mu);
+        auto & slot = g_exact_ctxs[&ctx];
+        if (!slot) {
+            slot = std::move(fresh);
+        } else {
+            discard = std::move(fresh);
+        }
+        result = slot.get();
+    }
+    if (discard) {
+        int pd = discard->device;
+        const bool rd = cudaGetDevice(&pd) == cudaSuccess && pd != discard->device;
+        if (!rd) { (void) cudaGetLastError(); }
+        ggml_cuda_set_device(discard->device);
+        (void) cudaEventDestroy(discard->ev_done);
+        (void) cudaEventDestroy(discard->ev_up_done);
+        (void) cudaEventDestroy(discard->ev_fork);
+        (void) cudaStreamDestroy(discard->stream);
+        if (rd) { ggml_cuda_set_device(pd); }
+    }
+    return result;
+}
+
+static bool exact_cgraph_has_begin(const ggml_cgraph * cgraph) {
+    if (cgraph == nullptr) {
+        return false;
+    }
+    for (int i = 0; i < cgraph->n_nodes; ++i) {
+        const ggml_tensor * node = cgraph->nodes[i];
+        if (node != nullptr && node->op == GGML_OP_MOE_OG_SLOTS &&
+                ((const int32_t *) node->op_params)[5] == GGML_MOE_OG_MODE_EXACT_BEGIN) {
+            return true;
+        }
+    }
+    return false;
 }
 
 } // namespace
 
-void ggml_cuda_moe_og_exact_reserve(int device) {
-    if (device >= 0 && device < GGML_CUDA_MAX_DEVICES) {
-        (void) exact_ensure_state(device);
+void ggml_cuda_moe_og_exact_prepare_capture(ggml_backend_cuda_context & ctx, const ggml_cgraph * cgraph) {
+    const bool has_exact = exact_cgraph_has_begin(cgraph);
+    if (has_exact) {
+        moe_og_exact_ctx_state * st = exact_ensure_state(ctx);
+        st->graph_has_exact = true;
+    } else if (moe_og_exact_ctx_state * st = exact_find_state(&ctx)) {
+        st->graph_has_exact = false;
     }
 }
 
-bool ggml_cuda_moe_og_exact_active_device() {
-    return g_exact_any_active.load(std::memory_order_acquire);
+bool ggml_cuda_moe_og_exact_ctx_has_graph(const ggml_backend_cuda_context * ctx) {
+    const moe_og_exact_ctx_state * st = exact_find_state(ctx);
+    return st != nullptr && st->graph_has_exact;
 }
 
-bool ggml_cuda_moe_og_exact_pending(int device) {
-    if (device < 0 || device >= GGML_CUDA_MAX_DEVICES) {
-        return false;
-    }
-    return g_exact_dev[device].pending;
+bool ggml_cuda_moe_og_exact_pending(const ggml_backend_cuda_context & ctx) {
+    const moe_og_exact_ctx_state * st = exact_find_state(&ctx);
+    return st != nullptr && st->pending;
 }
 
 void ggml_cuda_moe_og_exact_graph_end(ggml_backend_cuda_context & ctx) {
-    if (ctx.device < 0 || ctx.device >= GGML_CUDA_MAX_DEVICES) {
+    moe_og_exact_ctx_state * st = exact_find_state(&ctx);
+    if (st != nullptr && st->pending && st->ev_done != nullptr) {
+        CUDA_CHECK(cudaStreamWaitEvent(ctx.stream(), st->ev_done, 0));
+        st->pending       = false;
+        st->up_pending    = false;
+        st->pending_row   = -1;
+        st->pending_layer = -1;
+        st->pending_begin = nullptr;
+    }
+}
+
+void ggml_cuda_moe_og_exact_free(const ggml_backend_cuda_context * ctx) {
+    if (ctx == nullptr) {
         return;
     }
-    // S6: record true main-stream arrival timestamp BEFORE waiting on ev_done.
-    k_moe_og_exact_mark_arrive<<<1, 1, 0, ctx.stream()>>>((unsigned long long *) ctrl->data + 10);
-    CUDA_CHECK(cudaGetLastError());
-
-    moe_og_exact_dev_state & st = g_exact_dev[ctx.device];
-    if (st.pending && st.ev_done != nullptr) {
-        CUDA_CHECK(cudaStreamWaitEvent(ctx.stream(), st.ev_done, 0));
-        st.pending    = false;
-        st.up_pending = false;
+    std::unique_ptr<moe_og_exact_ctx_state> owned;
+    {
+        std::lock_guard<std::mutex> lock(g_exact_mu);
+        const auto it = g_exact_ctxs.find(ctx);
+        if (it == g_exact_ctxs.end()) {
+            return;
+        }
+        owned = std::move(it->second);
+        g_exact_ctxs.erase(it);
+    }
+    if (!owned) {
+        return;
+    }
+    int prev_dev = owned->device;
+    const bool restore_dev = cudaGetDevice(&prev_dev) == cudaSuccess && prev_dev != owned->device;
+    if (!restore_dev) {
+        (void) cudaGetLastError();
+    }
+    if (owned->device >= 0) {
+        ggml_cuda_set_device(owned->device);
+    }
+    if (owned->stream != nullptr) {
+        (void) cudaStreamSynchronize(owned->stream);
+    }
+    if (owned->ev_done != nullptr)    { (void) cudaEventDestroy(owned->ev_done); }
+    if (owned->ev_up_done != nullptr) { (void) cudaEventDestroy(owned->ev_up_done); }
+    if (owned->ev_fork != nullptr)    { (void) cudaEventDestroy(owned->ev_fork); }
+    if (owned->stream != nullptr)     { (void) cudaStreamDestroy(owned->stream); }
+    if (restore_dev) {
+        ggml_cuda_set_device(prev_dev);
     }
 }
 
@@ -711,21 +797,23 @@ void ggml_backend_cuda_moe_og_exact_sync(ggml_backend_t backend) {
         return;
     }
     auto * ctx = static_cast<ggml_backend_cuda_context *>(backend->context);
-    if (ctx->device < 0 || ctx->device >= GGML_CUDA_MAX_DEVICES) {
-        return;
-    }
     cudaStream_t copy_stream = nullptr;
+    int dev = -1;
     {
         std::lock_guard<std::mutex> lock(g_exact_mu);
-        copy_stream = g_exact_dev[ctx->device].stream;
+        const auto it = g_exact_ctxs.find(ctx);
+        if (it != g_exact_ctxs.end() && it->second != nullptr) {
+            copy_stream = it->second->stream;
+            dev         = it->second->device;
+        }
     }
-    if (copy_stream != nullptr) {
-        int prev_dev = ctx->device;
-        const bool restore_dev = cudaGetDevice(&prev_dev) == cudaSuccess && prev_dev != ctx->device;
+    if (copy_stream != nullptr && dev >= 0) {
+        int prev_dev = dev;
+        const bool restore_dev = cudaGetDevice(&prev_dev) == cudaSuccess && prev_dev != dev;
         if (!restore_dev) {
             (void) cudaGetLastError();
         }
-        ggml_cuda_set_device(ctx->device);
+        ggml_cuda_set_device(dev);
         (void) cudaStreamSynchronize(copy_stream);
         if (restore_dev) {
             ggml_cuda_set_device(prev_dev);
@@ -752,27 +840,31 @@ void ggml_cuda_moe_og_exact_begin(ggml_backend_cuda_context & ctx, ggml_tensor *
     const int n_expert = (int) map->ne[0];
     const unsigned long long timeout_ns = (unsigned long long) (timeout_ms > 0 ? timeout_ms : 10000) * 1000000ULL;
 
-    moe_og_exact_dev_state * st = nullptr;
+    moe_og_exact_ctx_state * st = nullptr;
     {
         cudaStreamCaptureStatus cap = cudaStreamCaptureStatusNone;
         CUDA_CHECK(cudaStreamIsCapturing(ctx.stream(), &cap));
         if (cap != cudaStreamCaptureStatusNone) {
-            // ggml_cuda_moe_og_exact_reserve() ran before capture started.
-            st = &g_exact_dev[ctx.device];
-            GGML_ASSERT(st->stream != nullptr && st->ev_fork != nullptr && st->ev_up_done != nullptr && st->ev_done != nullptr);
+            // ggml_cuda_moe_og_exact_prepare_capture() pre-created this context's stream/events before capture.
+            st = exact_find_state(&ctx);
+            GGML_ASSERT(st != nullptr && st->stream != nullptr && st->ev_fork != nullptr &&
+                        st->ev_up_done != nullptr && st->ev_done != nullptr);
         } else {
-            st = exact_ensure_state(ctx.device);
+            st = exact_ensure_state(ctx);
         }
     }
 
-    // Defense-in-depth: if an earlier BEGIN was never joined, join it now so stream order stays strict.
+    // Defense-in-depth: if an earlier BEGIN on THIS context was never joined, join it now so stream order stays strict.
     if (st->pending) {
         CUDA_CHECK(cudaStreamWaitEvent(ctx.stream(), st->ev_done, 0));
-        st->pending    = false;
-        st->up_pending = false;
+        st->pending       = false;
+        st->up_pending    = false;
+        st->pending_row   = -1;
+        st->pending_layer = -1;
+        st->pending_begin = nullptr;
     }
 
-    // Fork dedicated high-priority copy stream immediately after router top-k on main stream.
+    // Fork this context's dedicated high-priority copy stream immediately after router top-k on main stream.
     CUDA_CHECK(cudaEventRecord(st->ev_fork, ctx.stream()));
     CUDA_CHECK(cudaStreamWaitEvent(st->stream, st->ev_fork, 0));
 
@@ -792,7 +884,10 @@ void ggml_cuda_moe_og_exact_begin(ggml_backend_cuda_context & ctx, ggml_tensor *
     CUDA_CHECK(cudaGetLastError());
 
     const ggml_tensor * down_bank = dst->src[3];
-    const bool proj_pipe = (down_bank != nullptr && down_bank->data != nullptr && ggml_nbytes(down_bank) > 0);
+    const bool proj_pipe = (down_bank != nullptr);
+    if (proj_pipe) {
+        GGML_ASSERT(down_bank->data != nullptr && ggml_nbytes(down_bank) > 0);
+    }
     const int n_blocks = exact_copy_blocks();
     if (proj_pipe) {
         const unsigned long long down_lo = (unsigned long long) (uintptr_t) down_bank->data;
@@ -808,15 +903,21 @@ void ggml_cuda_moe_og_exact_begin(ggml_backend_cuda_context & ctx, ggml_tensor *
                 (unsigned long long *) ctrl->data, ring, down_lo, down_hi, 1);
         CUDA_CHECK(cudaGetLastError());
         CUDA_CHECK(cudaEventRecord(st->ev_done, st->stream));
-        st->pending    = true;
-        st->up_pending = true;
+        st->pending       = true;
+        st->up_pending    = true;
+        st->pending_row   = row;
+        st->pending_layer = layer;
+        st->pending_begin = dst;
     } else {
         k_moe_og_exact_copy<<<n_blocks, 128, 0, st->stream>>>(
                 (unsigned long long *) ctrl->data, ring, 0ULL, 0ULL, -1);
         CUDA_CHECK(cudaGetLastError());
         CUDA_CHECK(cudaEventRecord(st->ev_done, st->stream));
-        st->pending    = true;
-        st->up_pending = false;
+        st->pending       = true;
+        st->up_pending    = false;
+        st->pending_row   = row;
+        st->pending_layer = layer;
+        st->pending_begin = dst;
     }
 }
 
@@ -825,6 +926,8 @@ void ggml_cuda_moe_og_exact_wait(ggml_backend_cuda_context & ctx, ggml_tensor * 
     const ggml_tensor * ctrl        = dst->src[2];
 
     const int32_t * p = (const int32_t *) dst->op_params;
+    const int row     = p[0];
+    const int layer   = p[1];
     const int n_slots = p[2];
     int64_t ring_i = 0;
     memcpy(&ring_i, p + 6, sizeof(ring_i));
@@ -836,12 +939,16 @@ void ggml_cuda_moe_og_exact_wait(ggml_backend_cuda_context & ctx, ggml_tensor * 
     k_moe_og_exact_mark_arrive<<<1, 1, 0, ctx.stream()>>>((unsigned long long *) ctrl->data + 10);
     CUDA_CHECK(cudaGetLastError());
 
-    moe_og_exact_dev_state & st = g_exact_dev[ctx.device];
-    if (st.pending && st.ev_done != nullptr) {
-        CUDA_CHECK(cudaStreamWaitEvent(ctx.stream(), st.ev_done, 0));
-        st.pending    = false;
-        st.up_pending = false;
-    }
+    // B4: require matching open BEGIN (or WAIT_UP) on THIS context -- never silently skip a lost join.
+    moe_og_exact_ctx_state * st = exact_find_state(&ctx);
+    GGML_ASSERT(st != nullptr && st->pending && !st->up_pending && st->ev_done != nullptr &&
+                st->pending_begin == begin_slots && st->pending_row == row && st->pending_layer == layer);
+    CUDA_CHECK(cudaStreamWaitEvent(ctx.stream(), st->ev_done, 0));
+    st->pending       = false;
+    st->up_pending    = false;
+    st->pending_row   = -1;
+    st->pending_layer = -1;
+    st->pending_begin = nullptr;
 
     k_moe_og_exact_finish<<<1, GGML_MOE_OG_MAX_IDS, 0, ctx.stream()>>>(
             (const int32_t *) begin_slots->data,
@@ -858,6 +965,8 @@ void ggml_cuda_moe_og_exact_wait_up(ggml_backend_cuda_context & ctx, ggml_tensor
     const ggml_tensor * ctrl        = dst->src[2];
 
     const int32_t * p = (const int32_t *) dst->op_params;
+    const int row     = p[0];
+    const int layer   = p[1];
     const int n_slots = p[2];
     int64_t ring_i = 0;
     memcpy(&ring_i, p + 6, sizeof(ring_i));
@@ -869,15 +978,13 @@ void ggml_cuda_moe_og_exact_wait_up(ggml_backend_cuda_context & ctx, ggml_tensor
     k_moe_og_exact_mark_arrive<<<1, 1, 0, ctx.stream()>>>((unsigned long long *) ctrl->data + 9);
     CUDA_CHECK(cudaGetLastError());
 
-    moe_og_exact_dev_state & st = g_exact_dev[ctx.device];
-    if (st.up_pending && st.ev_up_done != nullptr) {
-        CUDA_CHECK(cudaStreamWaitEvent(ctx.stream(), st.ev_up_done, 0));
-        st.up_pending = false;
-    } else if (st.pending && st.ev_done != nullptr) {
-        // Fallback if BEGIN ran whole-expert mode while WAIT_UP was emitted.
-        CUDA_CHECK(cudaStreamWaitEvent(ctx.stream(), st.ev_done, 0));
-        st.pending = false;
-    }
+    // B4: require matching open pipelined BEGIN on THIS context; advance pending_begin to dst for WAIT_DOWN.
+    moe_og_exact_ctx_state * st = exact_find_state(&ctx);
+    GGML_ASSERT(st != nullptr && st->pending && st->up_pending && st->ev_up_done != nullptr &&
+                st->pending_begin == begin_slots && st->pending_row == row && st->pending_layer == layer);
+    CUDA_CHECK(cudaStreamWaitEvent(ctx.stream(), st->ev_up_done, 0));
+    st->up_pending    = false;
+    st->pending_begin = dst;
 
     k_moe_og_exact_finish_up<<<1, GGML_MOE_OG_MAX_IDS, 0, ctx.stream()>>>(
             (const int32_t *) begin_slots->data,
@@ -1171,13 +1278,15 @@ void ggml_cuda_moe_og_exact_verify(ggml_backend_cuda_context & ctx, ggml_tensor 
     const int n_expert = (int) map->ne[0];
     const unsigned long long timeout_ns = (unsigned long long) (timeout_ms > 0 ? timeout_ms : 10000) * 1000000ULL;
 
-    // Defense-in-depth: join any stray pending exact-PF copy stream before mutating map/bank.
-    if (ctx.device >= 0 && ctx.device < GGML_CUDA_MAX_DEVICES) {
-        moe_og_exact_dev_state & st = g_exact_dev[ctx.device];
-        if (st.pending && st.ev_done != nullptr) {
-            CUDA_CHECK(cudaStreamWaitEvent(ctx.stream(), st.ev_done, 0));
-            st.pending    = false;
-            st.up_pending = false;
+    // Defense-in-depth: join any stray pending exact-PF copy stream owned by THIS context before mutating map/bank.
+    if (moe_og_exact_ctx_state * st = exact_find_state(&ctx)) {
+        if (st->pending && st->ev_done != nullptr) {
+            CUDA_CHECK(cudaStreamWaitEvent(ctx.stream(), st->ev_done, 0));
+            st->pending       = false;
+            st->up_pending    = false;
+            st->pending_row   = -1;
+            st->pending_layer = -1;
+            st->pending_begin = nullptr;
         }
     }
 
