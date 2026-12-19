@@ -852,7 +852,7 @@ size_t ggml_cuda_mmq_few_pool_bytes(const ggml_tensor * src0, const ggml_tensor 
     return size_t(src1->ne[2]*src1->ne[3]*nunits*ncg*MMQ_FEW_Q8_1_INT4) * sizeof(int4);
 }
 
-static bool mmq_few_shape_ok(const ggml_tensor * src0, const ggml_tensor * src1, const int cc, const int min_ncols, const int max_ncols) {
+static bool mmq_few_shape_ok(const ggml_tensor * src0, const ggml_tensor * src1, const int min_ncols, const int max_ncols) {
     if (min_ncols == 0 || src1->ne[1] < min_ncols || src1->ne[1] > max_ncols) {
         return false;
     }
@@ -869,7 +869,7 @@ static bool mmq_few_shape_ok(const ggml_tensor * src0, const ggml_tensor * src1,
 }
 
 bool ggml_cuda_should_use_mmq_few(const ggml_tensor * src0, const ggml_tensor * src1, const int cc) {
-    return mmq_few_shape_ok(src0, src1, cc, ggml_cuda_mmq_few_min_ncols(src0->type, cc, src0->ne[0]), MMQ_FEW_MAX_NCG*MMQ_FEW_NCOLS);
+    return mmq_few_shape_ok(src0, src1, ggml_cuda_mmq_few_min_ncols(src0->type, cc, src0->ne[0]), MMQ_FEW_MAX_NCG*MMQ_FEW_NCOLS);
 }
 
 // [G15 VERIFY-MMA] own eligibility: 2..16 columns, plain 2D, own minimum (type table unless overridden), nothing else shared
@@ -878,7 +878,7 @@ bool ggml_cuda_should_use_mmq_few_g15(const ggml_tensor * src0, const ggml_tenso
         return false;
     }
     const int min_ncols = ggml_cuda_mmq_few_min_ncols(src0->type, cc, src0->ne[0]);
-    return mmq_few_shape_ok(src0, src1, cc, min_ncols == 0 ? 0 : (min_override != 0 ? min_override : min_ncols), 16);
+    return mmq_few_shape_ok(src0, src1, min_ncols == 0 ? 0 : (min_override != 0 ? min_override : min_ncols), 16);
 }
 
 #else // !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)

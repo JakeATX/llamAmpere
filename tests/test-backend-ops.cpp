@@ -2854,6 +2854,12 @@ struct test_dspine_draft_mmq_few : public test_case {
         if (mode == 4) {
             return draft_tag > 0 && n >= 5;
         }
+        if (mode == 0) { // LLAMA_G15_VERIFY_MMA=1: untagged Q4_K / IQ4_XS, 4..16 columns (type minimum: Q4_K 4, IQ4_XS 6)
+            const char * g = getenv("LLAMA_G15_VERIFY_MMA");
+            const char * x = getenv("GGML_CUDA_MMQ_EXACT");
+            return g && strcmp(g, "1") == 0 && !(x && *x && strcmp(x, "0") != 0) && draft_tag == 0 && n <= 16 &&
+                ((type_a == GGML_TYPE_Q4_K && n >= 4) || (type_a == GGML_TYPE_IQ4_XS && n >= 6));
+        }
         return mode == 3 && draft_tag > 0;
     }
 
