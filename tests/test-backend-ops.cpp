@@ -32913,7 +32913,7 @@ struct test_nano_hc_tail : public test_case {
     typedef void (*inject_fail_fn)(ggml_backend_t, int);
     static inject_fail_fn get_inject_fail(ggml_backend_t backend) {
         ggml_backend_reg_t reg = ggml_backend_dev_backend_reg(ggml_backend_get_device(backend));
-        return reg ? (inject_fail_fn) ggml_backend_reg_get_proc_address(reg, "ggml_backend_cuda_nano_hc_tail_test_inject_fail") : nullptr;
+        return reg ? (inject_fail_fn) ggml_backend_reg_get_proc_address(reg, "ggml_backend_cuda_nano_hc_tail_test_inject_fail_ctx") : nullptr;
     }
 
     struct scoped_inject_fail {
@@ -35587,7 +35587,7 @@ struct test_nano_hc_tail : public test_case {
         bool ok = true;
         if (env_on() && graphs_active(backend)) {
             if (get_inject_fail(backend) == nullptr) {
-                printf("[NANO_HC_TAIL] inspect_fault missing ggml_backend_cuda_nano_hc_tail_test_inject_fail ");
+                printf("[NANO_HC_TAIL] inspect_fault missing ggml_backend_cuda_nano_hc_tail_test_inject_fail_ctx ");
                 ok = false;
             }
             const int warmup = warmup_calls_env();

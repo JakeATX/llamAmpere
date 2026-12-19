@@ -29370,7 +29370,7 @@ static void * ggml_backend_cuda_reg_get_proc_address(ggml_backend_reg_t reg, con
     if (strcmp(name, "ggml_backend_cuda_nano_hc_tail_guard_selftest") == 0) {
         return (void *) ggml_cuda_nano_hc_tail_guard_selftest;
     }
-    if (strcmp(name, "ggml_backend_cuda_nano_hc_tail_test_inject_fail") == 0) {
+    if (strcmp(name, "ggml_backend_cuda_nano_hc_tail_test_inject_fail_ctx") == 0) {
         return (void *) +[](ggml_backend_t backend, int mode) {
             if (backend && ggml_backend_is_cuda(backend)) {
                 static_cast<ggml_backend_cuda_context *>(backend->context)->nano_tail_test_fault.store(mode);
