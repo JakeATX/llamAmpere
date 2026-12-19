@@ -11384,7 +11384,7 @@ static bool ggml_cuda_topk_moe_fusion(const struct ggml_cgraph * cgraph, int nod
         return true;
     }
 
-    if (nodes[node_idx]->op == GGML_OP_RESHAPE) {
+    if (n_nodes - node_idx >= 5 && nodes[node_idx]->op == GGML_OP_RESHAPE) {
         //check RESHAPE->SUM_ROWS->CLAMP->DIV->RESHAPE
         static const std::vector<ggml_op> norm_ops = { GGML_OP_RESHAPE, GGML_OP_SUM_ROWS, GGML_OP_CLAMP };
 
@@ -11423,7 +11423,7 @@ static bool ggml_cuda_topk_moe_fusion(const struct ggml_cgraph * cgraph, int nod
         node_idx++;
     }
 
-    if (nodes[node_idx]->op == GGML_OP_SCALE && nodes[node_idx]->src[0] == nodes[node_idx - 1]) {
+    if (node_idx < n_nodes && nodes[node_idx]->op == GGML_OP_SCALE && nodes[node_idx]->src[0] == nodes[node_idx - 1]) {
         args.scale = true;
     }
 
