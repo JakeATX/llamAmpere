@@ -1,5 +1,6 @@
 #include "server-prompt-cache-disk.h"
 #include "server-common.h"
+#include "ggml-nano-q8mv.h"
 
 #include <algorithm>
 #include <chrono>
@@ -75,6 +76,149 @@ std::string server_prompt_cache_routing_key(
             std::to_string(entry.second.size()) + ":" + entry.second + ";";
     }
     return key;
+}
+
+static std::string server_prompt_cache_nano_q8mv_device_sig(const common_params & params) {
+    if (params.n_gpu_layers == 0) {
+        return "cpu_only";
+    }
+    ggml_backend_reg_t cuda_reg = ggml_backend_reg_by_name("CUDA");
+    using dev_props_fn = bool (*)(int, int *, int *, int *, int *, bool *, bool *);
+    auto dev_props = cuda_reg
+        ? (dev_props_fn) ggml_backend_reg_get_proc_address(cuda_reg, "ggml_backend_cuda_q8dense_dev_props")
+        : nullptr;
+
+    std::vector<ggml_backend_dev_t> devs;
+    if (!params.devices.empty()) {
+        devs = params.devices;
+    } else {
+        const size_t n_all = ggml_backend_dev_count();
+        for (size_t i = 0; i < n_all; ++i) {
+            ggml_backend_dev_t d = ggml_backend_dev_get(i);
+            const enum ggml_backend_dev_type dt = ggml_backend_dev_type(d);
+            if (dt == GGML_BACKEND_DEVICE_TYPE_GPU || dt == GGML_BACKEND_DEVICE_TYPE_IGPU) {
+                devs.push_back(d);
+            }
+        }
+    }
+    if (devs.empty()) {
+        return "no_gpu";
+    }
+
+    // Map each CUDA device handle to its CUDA ordinal so explicit -dev selections query exact props.
+    std::vector<ggml_backend_dev_t> all_cuda_devs;
+    if (cuda_reg != nullptr) {
+        const size_t n_all = ggml_backend_dev_count();
+        for (size_t i = 0; i < n_all; ++i) {
+            ggml_backend_dev_t d = ggml_backend_dev_get(i);
+            if (ggml_backend_dev_backend_reg(d) == cuda_reg) {
+                all_cuda_devs.push_back(d);
+            }
+        }
+    }
+
+    std::string sig;
+    for (size_t i = 0; i < devs.size(); ++i) {
+        if (i > 0) {
+            sig += ",";
+        }
+        ggml_backend_dev_t d = devs[i];
+        const char * dname = d ? ggml_backend_dev_name(d) : "null";
+        sig += dname ? dname : "null";
+        if (d != nullptr && cuda_reg != nullptr && ggml_backend_dev_backend_reg(d) == cuda_reg && dev_props != nullptr) {
+            int ord = -1;
+            for (size_t j = 0; j < all_cuda_devs.size(); ++j) {
+                if (all_cuda_devs[j] == d) {
+                    ord = (int) j;
+                    break;
+                }
+            }
+            int cc = 0, compiled_cc = -1, nsm = 0, warp_size = 0;
+            bool device_ok = false, graphs_compiled = false;
+            if (ord >= 0 && dev_props(ord, &cc, &compiled_cc, &nsm, &warp_size, &device_ok, &graphs_compiled)) {
+                char buf[128];
+                snprintf(buf, sizeof(buf), "(cc=%d,comp=%d,sm=%d,ws=%d,ok=%d,cg=%d)",
+                         cc, compiled_cc, nsm, warp_size, (int) device_ok, (int) graphs_compiled);
+                sig += buf;
+            }
+        }
+    }
+    return sig;
+}
+
+std::string server_prompt_cache_nano_q8mv_key(
+        const common_params & params,
+        int32_t n_ubatch_tgt,
+        int32_t n_batch_tgt,
+        int32_t n_ubatch_dft,
+        const std::string & device_sig_override) {
+    const ggml_nano_q8mv_env_inputs     q8mv_in = ggml_nano_q8mv_read_env_inputs();
+    const ggml_nano_q8mv_effective_state q8mv_st = ggml_nano_q8mv_eval_env(&q8mv_in);
+    if (!q8mv_st.active) {
+        return {};
+    }
+
+    std::string k;
+    auto add = [&](const char * name, const std::string & v) {
+        k += name;
+        k += '=';
+        k += v;
+        k += ';';
+    };
+
+    add("LLAMA_NANO_Q8MV", "1");
+    if (q8mv_st.splitk) {
+        add("LLAMA_NANO_Q8MV_SPLITK", "1");
+    }
+    char eff_buf[256];
+    if (ggml_nano_q8mv_format_eff_key(&q8mv_st, eff_buf, sizeof(eff_buf)) > 0) {
+        add("nano_q8mv_eff", eff_buf);
+    }
+
+    // Physical microbatch width & dynamic ub ladder: A is strictly width-1, so -ub 1 vs -ub 2
+    // executes distinct activation arithmetic on the same prompt.
+    const char * ubdef_env  = getenv("LLAMA_UBDEFAULT");
+    const char * ladder_env = getenv("LLAMA_DEEPCTX_LADDER");
+    const bool ubdef_on  = !(ubdef_env && ubdef_env[0] == '0');
+    const bool ladder_on = ubdef_on
+        ? (!ladder_env || !ladder_env[0] || strcmp(ladder_env, "0") != 0)
+        : (ladder_env && strcmp(ladder_env, "1") == 0);
+    {
+        char ub_buf[128];
+        snprintf(ub_buf, sizeof(ub_buf), "ub=%d,b=%d,dft_ub=%d,ubdef=%d,ladder=%d",
+                 (int) n_ubatch_tgt, (int) n_batch_tgt, (int) n_ubatch_dft,
+                 (int) ubdef_on, (int) (ladder_on && params.n_gpu_layers != 0));
+        add("nano_q8mv_ub", ub_buf);
+    }
+
+    // Backend/device routing & SM-dependent route selection (e.g. cta_sk boundary at 24*nsm).
+    std::string dev_val = "ngl=" + std::to_string(params.n_gpu_layers) +
+                          ",split=" + std::to_string((int) params.split_mode) +
+                          ",main=" + std::to_string(params.main_gpu);
+    int last_nz = -1;
+    for (int i = 0; i < 128; ++i) {
+        if (params.tensor_split[i] != 0.0f) {
+            last_nz = i;
+        }
+    }
+    if (last_nz >= 0) {
+        dev_val += ",tsplit=";
+        for (int i = 0; i <= last_nz; ++i) {
+            if (i > 0) {
+                dev_val += '/';
+            }
+            char fb[32];
+            snprintf(fb, sizeof(fb), "%g", (double) params.tensor_split[i]);
+            dev_val += fb;
+        }
+    }
+    dev_val += ",devs=";
+    dev_val += device_sig_override.empty()
+        ? server_prompt_cache_nano_q8mv_device_sig(params)
+        : device_sig_override;
+    add("nano_q8mv_dev", dev_val);
+
+    return k;
 }
 
 static const char     PC_MAGIC[4] = {'L', 'C', 'P', 'C'};

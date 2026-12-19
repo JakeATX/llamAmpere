@@ -4148,22 +4148,14 @@ private:
         }
         // NANO-CLIMB unit A: single-token Q8_0 x q8_1 mat-vec changes activation rounding;
         // simultaneous LLAMA_NANO_Q8MV + GGML_CUDA_Q8P is rejected by ggml_nano_q8mv_eval_env.
-        // Emit normalized active state and effective routing settings only when active so
-        // the off (or Q8P-blocked) state preserves existing prompt-cache keys byte-for-byte.
-        {
-            const ggml_nano_q8mv_env_inputs     q8mv_in = ggml_nano_q8mv_read_env_inputs();
-            const ggml_nano_q8mv_effective_state q8mv_st = ggml_nano_q8mv_eval_env(&q8mv_in);
-            if (q8mv_st.active) {
-                add("LLAMA_NANO_Q8MV", "1");
-                if (q8mv_st.splitk) {
-                    add("LLAMA_NANO_Q8MV_SPLITK", "1");
-                }
-                char eff_buf[192];
-                if (ggml_nano_q8mv_format_eff_key(&q8mv_st, eff_buf, sizeof(eff_buf)) > 0) {
-                    add("nano_q8mv_eff", eff_buf);
-                }
-            }
-        }
+        // Emit normalized active state, physical ubatch width, independent competing arithmetic
+        // routes, and backend/device routing only when active so the off (or Q8P-blocked) state
+        // preserves existing prompt-cache keys byte-for-byte.
+        k += server_prompt_cache_nano_q8mv_key(
+                params_base,
+                ctx_tgt ? (int32_t) llama_n_ubatch(ctx_tgt) : params_base.n_ubatch,
+                ctx_tgt ? (int32_t) llama_n_batch(ctx_tgt)  : params_base.n_batch,
+                ctx_dft ? (int32_t) llama_n_ubatch(ctx_dft) : 0);
         // Effective SJ-KVaRN sealer iterations: emit only when SJ-KVaRN is active and != legacy 16
         if (any_sj_active) {
             int seal_iters = 4;

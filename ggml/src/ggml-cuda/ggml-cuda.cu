@@ -28792,6 +28792,52 @@ static void * ggml_backend_cuda_reg_get_proc_address(ggml_backend_reg_t reg, con
             return true;
         };
     }
+    if (strcmp(name, "ggml_backend_cuda_q8dense_dev_props") == 0) {
+        return (void *) +[](int dev_idx, int * out_cc, int * out_compiled_cc, int * out_nsm,
+                            int * out_warp_size, bool * out_device_ok, bool * out_graphs_compiled) -> bool {
+            const auto & info = ggml_cuda_info();
+            if (dev_idx < 0 || dev_idx >= info.device_count) {
+                return false;
+            }
+            const auto & d = info.devices[dev_idx];
+            if (out_cc) {
+                *out_cc = d.cc;
+            }
+            if (out_compiled_cc) {
+#if defined(__CUDA_ARCH_LIST__)
+                *out_compiled_cc = ggml_cuda_highest_compiled_arch(d.cc);
+#else
+                *out_compiled_cc = -1;
+#endif
+            }
+            if (out_nsm) {
+                *out_nsm = d.nsm;
+            }
+            if (out_warp_size) {
+                *out_warp_size = d.warp_size;
+            }
+            if (out_device_ok) {
+                *out_device_ok = ggml_cuda_q8dense_device_ok_id(dev_idx);
+            }
+            if (out_graphs_compiled) {
+#ifdef USE_CUDA_GRAPH
+                *out_graphs_compiled = true;
+#else
+                *out_graphs_compiled = false;
+#endif
+            }
+            return true;
+        };
+    }
+    if (strcmp(name, "ggml_backend_cuda_has_concurrent_events") == 0) {
+        return (void *) +[](ggml_backend_t backend) -> bool {
+            if (!backend || !ggml_backend_is_cuda(backend)) {
+                return false;
+            }
+            auto * cuda_ctx = static_cast<ggml_backend_cuda_context *>(backend->context);
+            return !cuda_ctx->stream_context().concurrent_events.empty();
+        };
+    }
     if (strcmp(name, "ggml_backend_cuda_q8p_try_fuse_test") == 0) {
         return (void *) +[](ggml_backend_t backend, ggml_cgraph * cgraph, int node_idx) -> uint32_t {
             if (!backend || !ggml_backend_is_cuda(backend) || !cgraph || node_idx < 0 || node_idx >= cgraph->n_nodes) {

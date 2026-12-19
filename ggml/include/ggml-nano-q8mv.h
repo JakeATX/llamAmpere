@@ -188,6 +188,69 @@ static inline int ggml_nano_q8mv_nk_mint_env(const char * v) {
     return x < 1 ? 1 : (x > 8 ? 8 : x);
 }
 
+static inline int ggml_nano_q8mv_bf16_det_mode_env(const char * v) {
+    // Matches bf16-det.cu:316-335 (bf16_det_mode).
+    if (v == NULL || v[0] == '\0') {
+        return 0;
+    }
+    const size_t len = strlen(v);
+    if (len > 5) {
+        return 0;
+    }
+    char buf[6];
+    for (size_t i = 0; i < len; ++i) {
+        const char c = v[i];
+        buf[i] = (c >= 'A' && c <= 'Z') ? (char) (c + ('a' - 'A')) : c;
+    }
+    buf[len] = '\0';
+    if (strcmp(buf, "0") == 0 || strcmp(buf, "off") == 0 || strcmp(buf, "false") == 0 || strcmp(buf, "no") == 0) {
+        return 0;
+    }
+    if (strcmp(buf, "1") == 0 || strcmp(buf, "2") == 0 || strcmp(buf, "3") == 0 ||
+            strcmp(buf, "on") == 0 || strcmp(buf, "true") == 0 || strcmp(buf, "yes") == 0) {
+        return 3;
+    }
+    if (strcmp(buf, "8") == 0) {
+        return 8;
+    }
+    if (strcmp(buf, "9") == 0) {
+        return 9;
+    }
+    return 0;
+}
+
+static inline int ggml_nano_q8mv_bf16_det_min_n_env(const char * v) {
+    // Matches bf16-det.cu:295-307 (bf16_det_env("GGML_CUDA_BF16_DET_MIN_N", 9)).
+    if (v == NULL || v[0] == '\0') {
+        return 9;
+    }
+    const size_t len = strlen(v);
+    if (len <= 5) {
+        char buf[6];
+        for (size_t i = 0; i < len; ++i) {
+            const char c = v[i];
+            buf[i] = (c >= 'A' && c <= 'Z') ? (char) (c + ('a' - 'A')) : c;
+        }
+        buf[len] = '\0';
+        if (strcmp(buf, "off") == 0 || strcmp(buf, "false") == 0 || strcmp(buf, "no") == 0) {
+            return 0;
+        }
+    }
+    return atoi(v);
+}
+
+static inline int ggml_nano_q8mv_q8tc_mode_env(const char * v) {
+    // Matches q8tc.cu:20-23 (ggml_cuda_q8tc_mode).
+    const int x = v != NULL ? atoi(v) : 0;
+    return (x == 1 || x == 2) ? x : 0;
+}
+
+static inline int ggml_nano_q8mv_q8tc_mint_env(const char * v) {
+    // Matches q8tc.cu:25-28 (ggml_cuda_q8tc_min_t).
+    const int x = v != NULL ? atoi(v) : 4;
+    return x < 2 ? 2 : x;
+}
+
 struct ggml_nano_q8mv_env_inputs {
     const char * nano_q8mv;
     const char * nano_q8mv_splitk;
@@ -196,11 +259,16 @@ struct ggml_nano_q8mv_env_inputs {
     const char * inkglue;
     const char * inkglue_mmg;
     const char * inkglue_normq;
+    const char * inkglue_deps;
     const char * rms_norm_vec;
     const char * graph_opt;
     const char * disable_graphs;
+    const char * bf16_det;
+    const char * bf16_det_min_n;
     const char * q8a16;
     const char * q8a16_maxt;
+    const char * q8tc;
+    const char * q8tc_mint;
     const char * nk_dense_tc;
     const char * nk_min_rows;
     const char * nk_max_rows;
@@ -213,12 +281,20 @@ struct ggml_nano_q8mv_effective_state {
     bool active;
     bool splitk;
     bool fuse_on;
+    bool graphs_off;
+    bool gopt_req;
     bool gopt_eff;
     bool inkg_on;
     bool mmg_eff;
     bool nq_eff;
+    bool inkg_deps;
+    bool rms_norm_vec;
+    int  bf16_det_mode;
+    int  bf16_det_min_n;
     bool q8a16_on;
     int  q8a16_maxt;
+    int  q8tc_mode;
+    int  q8tc_mint;
     bool nk_on;
     int  nk_min_rows;
     int  nk_max_rows;
@@ -234,11 +310,16 @@ static inline struct ggml_nano_q8mv_env_inputs ggml_nano_q8mv_read_env_inputs(vo
     in.inkglue          = getenv("GGML_CUDA_INKGLUE");
     in.inkglue_mmg      = getenv("GGML_CUDA_INKGLUE_MMG");
     in.inkglue_normq    = getenv("GGML_CUDA_INKGLUE_NORMQ");
+    in.inkglue_deps     = getenv("GGML_CUDA_INKGLUE_DEPS");
     in.rms_norm_vec     = getenv("GGML_CUDA_RMS_NORM_VEC");
     in.graph_opt        = getenv("GGML_CUDA_GRAPH_OPT");
     in.disable_graphs   = getenv("GGML_CUDA_DISABLE_GRAPHS");
+    in.bf16_det         = getenv("GGML_CUDA_BF16_DET");
+    in.bf16_det_min_n   = getenv("GGML_CUDA_BF16_DET_MIN_N");
     in.q8a16            = getenv("GGML_CUDA_Q8A16");
     in.q8a16_maxt       = getenv("GGML_CUDA_Q8A16_MAXT");
+    in.q8tc             = getenv("GGML_CUDA_Q8TC");
+    in.q8tc_mint        = getenv("GGML_CUDA_Q8TC_MINT");
     in.nk_dense_tc      = getenv("GGML_CUDA_NK_DENSE_TC");
     in.nk_min_rows      = getenv("GGML_CUDA_NK_DENSE_TC_MIN_ROWS");
     in.nk_max_rows      = getenv("GGML_CUDA_NK_DENSE_TC_MAX_ROWS");
@@ -254,28 +335,38 @@ static inline struct ggml_nano_q8mv_effective_state ggml_nano_q8mv_eval_env(
         return st;
     }
     const bool q8p_on = ggml_nano_q8mv_q8p_env_on(in->q8p);
-    st.requested   = ggml_nano_q8mv_parse_env(in->nano_q8mv);
-    st.q8p_blocked = st.requested && q8p_on;
-    st.active      = st.requested && !q8p_on;
-    st.splitk      = st.active && ggml_nano_q8mv_parse_env(in->nano_q8mv_splitk);
-    st.fuse_on     = !ggml_nano_q8mv_atoi_def_off(in->disable_fusion);
-    const bool graphs_off = ggml_nano_q8mv_graphs_disabled_env(in->disable_graphs);
-    st.gopt_eff    = ggml_nano_q8mv_graph_opt_env(in->graph_opt) && !graphs_off;
-    st.inkg_on     = st.fuse_on && !st.gopt_eff && ggml_nano_q8mv_atoi_def_on(in->inkglue);
-    st.mmg_eff     = st.inkg_on && ggml_nano_q8mv_atoi_def_on(in->inkglue_mmg);
-    st.nq_eff      = st.inkg_on && ggml_nano_q8mv_atoi_def_on(in->inkglue_normq) &&
-                     !ggml_nano_q8mv_atoi_def_off(in->rms_norm_vec);
-    st.q8a16_on    = ggml_nano_q8mv_atoi_def_on(in->q8a16);
-    st.q8a16_maxt  = st.q8a16_on ? ggml_nano_q8mv_q8a16_maxt_env(in->q8a16_maxt) : 0;
-    st.nk_on       = ggml_nano_q8mv_nk_enabled_env(in->nk_dense_tc);
-    st.nk_min_rows = st.nk_on ? ggml_nano_q8mv_nk_nonneg_env(in->nk_min_rows, 16385) : 0;
-    st.nk_max_rows = st.nk_on ? ggml_nano_q8mv_nk_nonneg_env(in->nk_max_rows, 0) : 0;
-    st.nk_mint     = st.nk_on ? ggml_nano_q8mv_nk_mint_env(in->nk_mint) : 0;
+    st.requested      = ggml_nano_q8mv_parse_env(in->nano_q8mv);
+    st.q8p_blocked    = st.requested && q8p_on;
+    st.active         = st.requested && !q8p_on;
+    st.splitk         = st.active && ggml_nano_q8mv_parse_env(in->nano_q8mv_splitk);
+    st.fuse_on        = !ggml_nano_q8mv_atoi_def_off(in->disable_fusion);
+    st.graphs_off     = ggml_nano_q8mv_graphs_disabled_env(in->disable_graphs);
+    st.gopt_req       = ggml_nano_q8mv_graph_opt_env(in->graph_opt);
+    st.gopt_eff       = st.gopt_req && !st.graphs_off;
+    // Do NOT suppress inkg_on / mmg_eff / nq_eff / inkg_deps on gopt_eff: GRAPH_OPT=1 only
+    // suppresses INKGLUE when the optimizer actually emits concurrent_events (it returns early
+    // on borrowed scratch, GDN state_dst writes, or graphs with no concurrent branches).
+    st.inkg_on        = st.fuse_on && ggml_nano_q8mv_atoi_def_on(in->inkglue);
+    st.mmg_eff        = st.inkg_on && ggml_nano_q8mv_atoi_def_on(in->inkglue_mmg);
+    st.rms_norm_vec   = ggml_nano_q8mv_atoi_def_off(in->rms_norm_vec);
+    st.nq_eff         = st.inkg_on && ggml_nano_q8mv_atoi_def_on(in->inkglue_normq) && !st.rms_norm_vec;
+    st.inkg_deps      = st.inkg_on && ggml_nano_q8mv_atoi_def_on(in->inkglue_deps);
+    st.bf16_det_mode  = ggml_nano_q8mv_bf16_det_mode_env(in->bf16_det);
+    st.bf16_det_min_n = st.bf16_det_mode != 0 ? ggml_nano_q8mv_bf16_det_min_n_env(in->bf16_det_min_n) : 0;
+    st.q8a16_on       = ggml_nano_q8mv_atoi_def_on(in->q8a16);
+    st.q8a16_maxt     = st.q8a16_on ? ggml_nano_q8mv_q8a16_maxt_env(in->q8a16_maxt) : 0;
+    st.q8tc_mode      = st.q8a16_on ? ggml_nano_q8mv_q8tc_mode_env(in->q8tc) : 0;
+    st.q8tc_mint      = st.q8tc_mode != 0 ? ggml_nano_q8mv_q8tc_mint_env(in->q8tc_mint) : 0;
+    st.nk_on          = ggml_nano_q8mv_nk_enabled_env(in->nk_dense_tc);
+    st.nk_min_rows    = st.nk_on ? ggml_nano_q8mv_nk_nonneg_env(in->nk_min_rows, 16385) : 0;
+    st.nk_max_rows    = st.nk_on ? ggml_nano_q8mv_nk_nonneg_env(in->nk_max_rows, 0) : 0;
+    st.nk_mint        = st.nk_on ? ggml_nano_q8mv_nk_mint_env(in->nk_mint) : 0;
     return st;
 }
 
 // Formats the effective routing key when st->active is true; writes "" and returns 0 when inactive
-// (preserving legacy prompt-cache keys byte-for-byte).
+// (preserving legacy prompt-cache keys byte-for-byte). Independent arithmetic-affecting switches
+// are preserved unless their inactivity is guaranteed unconditionally.
 static inline int ggml_nano_q8mv_format_eff_key(
         const struct ggml_nano_q8mv_effective_state * st,
         char * buf,
@@ -288,10 +379,13 @@ static inline int ggml_nano_q8mv_format_eff_key(
         return 0;
     }
     return snprintf(buf, buf_size,
-        "f=%d,gopt=%d,inkg=%d,mmg=%d,nq=%d,a16=%d,a16t=%d,nk=%d,nkmin=%d,nkmax=%d,nkmint=%d",
-        (int) st->fuse_on, (int) st->gopt_eff, (int) st->inkg_on,
-        (int) st->mmg_eff, (int) st->nq_eff,
+        "f=%d,ng=%d,gopt=%d,inkg=%d,mmg=%d,nq=%d,deps=%d,rmsv=%d,bdet=%d,bmin=%d,a16=%d,a16t=%d,q8tc=%d,q8tct=%d,nk=%d,nkmin=%d,nkmax=%d,nkmint=%d",
+        (int) st->fuse_on, (int) st->graphs_off, (int) st->gopt_eff,
+        (int) st->inkg_on, (int) st->mmg_eff, (int) st->nq_eff, (int) st->inkg_deps,
+        (int) st->rms_norm_vec,
+        st->bf16_det_mode, st->bf16_det_min_n,
         (int) st->q8a16_on, st->q8a16_maxt,
+        st->q8tc_mode, st->q8tc_mint,
         (int) st->nk_on, st->nk_min_rows, st->nk_max_rows, st->nk_mint);
 }
 
