@@ -4242,7 +4242,7 @@ static bool mmvq_group_launch(ggml_backend_cuda_context & ctx, ggml_tensor * con
         return true;
     }
     for (int k = 0; k < n; ++k) {
-        if (ggml_cuda_q8p_is_planar(dsts[k]->src[0])) {
+        if (ggml_cuda_q8p_touches(dsts[k]->src[0])) {
             if (vy != nullptr) {
                 GGML_ABORT("q8p: planar Q8_0 tensor '%s' reached native mmvq_group_launch", dsts[k]->src[0]->name);
             }
@@ -4344,7 +4344,7 @@ bool ggml_cuda_mul_mat_vec_q_group(ggml_backend_cuda_context & ctx, ggml_tensor 
         return true; // INKNVFP4K Q8A16: no q8_1 copy needed
     }
     for (int k = 0; k < n; ++k) {
-        if (ggml_cuda_q8p_is_planar(dsts[k]->src[0])) {
+        if (ggml_cuda_q8p_touches(dsts[k]->src[0])) {
             return false;
         }
     }
@@ -4404,7 +4404,7 @@ static bool mmvq_group_nc_launch(ggml_backend_cuda_context & ctx, ggml_tensor * 
         return true;
     }
     for (int k = 0; k < n; ++k) {
-        if (ggml_cuda_q8p_is_planar(dsts[k]->src[0])) {
+        if (ggml_cuda_q8p_touches(dsts[k]->src[0])) {
             if (vy != nullptr) {
                 GGML_ABORT("q8p: planar Q8_0 tensor '%s' reached native mmvq_group_nc_launch", dsts[k]->src[0]->name);
             }
@@ -4509,7 +4509,7 @@ bool ggml_cuda_mul_mat_vec_q_group_nc(ggml_backend_cuda_context & ctx, ggml_tens
         return true; // INKNVFP4K Q8A16: no q8_1 copy needed
     }
     for (int k = 0; k < n; ++k) {
-        if (ggml_cuda_q8p_is_planar(dsts[k]->src[0])) {
+        if (ggml_cuda_q8p_touches(dsts[k]->src[0])) {
             return false;
         }
     }

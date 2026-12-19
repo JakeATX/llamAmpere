@@ -39,6 +39,7 @@ static bool q8a16_device_ok(const ggml_backend_cuda_context & ctx) {
 // weights: a plain (non-compute) Q8_0 matrix with contiguous 34-byte blocks
 static bool q8a16_weight_ok(const ggml_tensor * w) {
     return w->type == GGML_TYPE_Q8_0 && w->buffer && ggml_backend_buffer_get_usage(w->buffer) != GGML_BACKEND_BUFFER_USAGE_COMPUTE &&
+        (!ggml_cuda_q8p_touches(w) || ggml_cuda_q8p_is_planar(w)) &&
         w->nb[0] == ggml_type_size(GGML_TYPE_Q8_0) && w->ne[0] % QK8_0 == 0 && w->ne[0] > 0 && w->ne[1] > 0 &&
         w->ne[1] <= INT_MAX && w->ne[2] == 1 && w->ne[3] == 1 &&
         w->nb[1] == (size_t) (w->ne[0]/QK8_0)*sizeof(block_q8_0) && (uintptr_t) w->data % 2 == 0;
@@ -108,6 +109,7 @@ bool ggml_cuda_q8a16_mul_mat_id(ggml_backend_cuda_context & ctx, const ggml_tens
     // one token: dst[:, k] = expert ids[k] of src0 x src1 column (k % ne11), k < n_used
     if (!ggml_cuda_q8a16_enabled() || ggml_cuda_q8a16_max_t() < 1 || !q8a16_device_ok(ctx) || src0->type != GGML_TYPE_Q8_0 ||
             !src0->buffer || ggml_backend_buffer_get_usage(src0->buffer) == GGML_BACKEND_BUFFER_USAGE_COMPUTE ||
+            (ggml_cuda_q8p_touches(src0) && !ggml_cuda_q8p_is_planar(src0)) ||
             src0->nb[0] != ggml_type_size(GGML_TYPE_Q8_0) || src0->ne[0] % QK8_0 != 0 || src0->ne[1] <= 0 || src0->ne[1] > INT_MAX ||
             src0->ne[3] != 1 || src0->nb[1] != (size_t) (src0->ne[0]/QK8_0)*sizeof(block_q8_0) || src0->nb[2] % 2 != 0 ||
             (uintptr_t) src0->data % 2 != 0 || ids->type != GGML_TYPE_I32 || ids->ne[1] != 1 || ids->ne[0] < 1 ||

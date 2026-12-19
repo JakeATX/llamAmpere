@@ -984,7 +984,7 @@ static bool q8d_launch_single_or_group_non_sk(
 }
 
 static bool q8d_src1_dst_ok(const ggml_tensor * src0, const ggml_tensor * src1, const ggml_tensor * dst) {
-    if (src1 == nullptr || dst == nullptr) {
+    if (src1 == nullptr || dst == nullptr || ggml_is_nano_q8mv_skip(dst)) {
         return false;
     }
     if (ggml_cuda_q8p_touches(src1) || ggml_cuda_q8p_touches(dst)) {
@@ -1147,6 +1147,7 @@ bool ggml_cuda_q8dense_concat3(
         return false;
     }
     if (src1 == nullptr || dst == nullptr ||
+            ggml_is_nano_q8mv_skip(dst) ||
             ggml_cuda_q8p_touches(src1) || ggml_cuda_q8p_touches(dst) ||
             src1->type != GGML_TYPE_F32 || dst->type != GGML_TYPE_F32 ||
             src1->ne[1] != 1 || src1->ne[2] != 1 || src1->ne[3] != 1 ||

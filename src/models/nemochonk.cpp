@@ -16,6 +16,20 @@ static bool nc_gdp_fused_requested() {
     return e != nullptr && e[0] != '\0' && strcmp(e, "0") != 0;
 }
 
+static bool nc_is_nano_variant(const llama_hparams & hparams) {
+    // Structural fingerprint of Mistral 5 NemoChonk Nano (excludes Flash, which has
+    // 8 indexer heads and larger hidden/layer/SSM geometry, and any unrelated variant).
+    return hparams.n_embd == 3072 &&
+           hparams.n_layer() == 40 &&
+           hparams.n_head() == 16 &&
+           hparams.n_embd_head_k() == 256 &&
+           hparams.indexer_n_head == 4 &&
+           hparams.ssm_n_group == 24 &&
+           hparams.ssm_d_inner == 1536 &&
+           hparams.moe_latent_size == 768 &&
+           hparams.n_expert == 512;
+}
+
 // the rows of the indexer cache that this ubatch writes. The attention cache of an SJ-KVaRN context addresses its ring by
 // its own row numbers, so the indexer cache has its own index input (same as qwen4exp's k-pool store)
 class llm_graph_input_nc_idx : public llm_graph_input_i {
@@ -137,11 +151,20 @@ void llama_model_nemochonk::load_arch_tensors(llama_model_loader & ml) {
     const int mtp_flags   = nf.mtp;
 
     const int64_t n_stream = hparams.dsv4_hc_mult;
+    // Mark only eligible Q8_0 trunk dense weights of NemoChonk Nano when LLAMA_NANO_Q8MV is active.
+    // Flag off leaves all tensor metadata untouched (literal metadata identity); Flash and MTP layers stay unmarked.
+    const bool mark_q8mv_on = ggml_nano_q8mv_parse_env(getenv("LLAMA_NANO_Q8MV")) && nc_is_nano_variant(hparams);
+    auto mark_q8mv = [&](ggml_tensor * t) {
+        if (mark_q8mv_on && t != nullptr && t->type == GGML_TYPE_Q8_0 &&
+                t->ne[0] >= 256 && (t->ne[0] % 256) == 0 && t->ne[2] == 1 && t->ne[3] == 1) {
+            ggml_set_nano_q8mv_weight(t);
+        }
+    };
 
     // the input embedding is a GET_ROWS tensor: it stays in host RAM unless a preset moves it (8-bit in shipped files)
     tok_embd     = create_tensor(tn(LLM_TENSOR_TOKEN_EMBD,   "weight"), {n_embd, n_vocab}, 0);
     output       = create_tensor(tn(LLM_TENSOR_OUTPUT,       "weight"), {n_embd, n_vocab}, 0);
-    ggml_set_nano_q8mv_weight(output);
+    mark_q8mv(output);
     output_norm  = create_tensor(tn(LLM_TENSOR_OUTPUT_NORM,  "weight"), {n_embd}, trunk_flags);
     hc_head_read = create_tensor(tn(LLM_TENSOR_HC_HEAD_READ, "weight"), {n_stream}, trunk_flags);
 
@@ -159,7 +182,6 @@ void llama_model_nemochonk::load_arch_tensors(llama_model_loader & ml) {
             l.hc_attn_mix   = create_tensor(tn(LLM_TENSOR_HC_ATTN_MIX,   "weight", i), {n_stream, n_stream}, flags);
         } else {
             l.nextn.eh_proj          = create_tensor(tn(LLM_TENSOR_NEXTN_EH_PROJ,          "weight", i), {2*n_embd, n_embd}, flags);
-            ggml_set_nano_q8mv_weight(l.nextn.eh_proj);
             l.nextn.enorm            = create_tensor(tn(LLM_TENSOR_NEXTN_ENORM,            "weight", i), {n_embd}, flags);
             l.nextn.hnorm            = create_tensor(tn(LLM_TENSOR_NEXTN_HNORM,            "weight", i), {n_embd}, flags);
             l.nextn.shared_head_norm = create_tensor(tn(LLM_TENSOR_NEXTN_SHARED_HEAD_NORM, "weight", i), {n_embd}, flags);
@@ -177,11 +199,13 @@ void llama_model_nemochonk::load_arch_tensors(llama_model_loader & ml) {
             l.wv         = create_tensor(tn(LLM_TENSOR_ATTN_V,       "weight", i), {n_embd, v*r}, flags);
             l.wo         = create_tensor(tn(LLM_TENSOR_ATTN_OUT,     "weight", i), {v, n_embd}, flags);
             l.wg         = create_tensor(tn(LLM_TENSOR_ATTN_GATE,    "weight", i), {n_embd, v}, flags);
-            ggml_set_nano_q8mv_weight(l.wq);
-            ggml_set_nano_q8mv_weight(l.wk);
-            ggml_set_nano_q8mv_weight(l.wv);
-            ggml_set_nano_q8mv_weight(l.wo);
-            ggml_set_nano_q8mv_weight(l.wg);
+            if (!is_mtp) {
+                mark_q8mv(l.wq);
+                mark_q8mv(l.wk);
+                mark_q8mv(l.wv);
+                mark_q8mv(l.wo);
+                mark_q8mv(l.wg);
+            }
             l.ssm_conv1d = create_tensor(tn(LLM_TENSOR_SSM_CONV1D,   "weight", i), {k, d + r*(d + v)}, flags);
             l.ssm_alpha  = create_tensor(tn(LLM_TENSOR_SSM_ALPHA,    "weight", i), {n_embd, h}, flags);
             l.ssm_beta   = create_tensor(tn(LLM_TENSOR_SSM_BETA,     "weight", i), {n_embd, h*r}, flags);
@@ -196,10 +220,12 @@ void llama_model_nemochonk::load_arch_tensors(llama_model_loader & ml) {
             l.wk = create_tensor(tn(LLM_TENSOR_ATTN_K,   "weight", i), {n_embd, hparams.n_embd_k_gqa(i)}, flags);
             l.wv = create_tensor(tn(LLM_TENSOR_ATTN_V,   "weight", i), {n_embd, hparams.n_embd_v_gqa(i)}, flags);
             l.wo = create_tensor(tn(LLM_TENSOR_ATTN_OUT, "weight", i), {n_embd_head_v*n_head, n_embd}, flags);
-            ggml_set_nano_q8mv_weight(l.wq);
-            ggml_set_nano_q8mv_weight(l.wk);
-            ggml_set_nano_q8mv_weight(l.wv);
-            ggml_set_nano_q8mv_weight(l.wo);
+            if (!is_mtp) {
+                mark_q8mv(l.wq);
+                mark_q8mv(l.wk);
+                mark_q8mv(l.wv);
+                mark_q8mv(l.wo);
+            }
 
             l.indexer_q_norm   = create_tensor(tn(LLM_TENSOR_INDEXER_Q_NORM,   "weight", i), {n_embd}, flags);
             l.indexer_q_norm_b = create_tensor(tn(LLM_TENSOR_INDEXER_Q_NORM,   "bias",   i), {n_embd}, flags);
@@ -224,8 +250,10 @@ void llama_model_nemochonk::load_arch_tensors(llama_model_loader & ml) {
         if (!hparams.n_ff_exp(i)) {
             l.ffn_up   = create_tensor(tn(LLM_TENSOR_FFN_UP,   "weight", i), {n_embd, hparams.n_ff(i)}, flags);
             l.ffn_down = create_tensor(tn(LLM_TENSOR_FFN_DOWN, "weight", i), {hparams.n_ff(i), n_embd}, flags);
-            ggml_set_nano_q8mv_weight(l.ffn_up);
-            ggml_set_nano_q8mv_weight(l.ffn_down);
+            if (!is_mtp) {
+                mark_q8mv(l.ffn_up);
+                mark_q8mv(l.ffn_down);
+            }
             continue;
         }
 
@@ -244,10 +272,12 @@ void llama_model_nemochonk::load_arch_tensors(llama_model_loader & ml) {
         l.ffn_routed_norm  = create_tensor(tn(LLM_TENSOR_FFN_ROUTED_NORM,  "weight", i), {d}, flags);
         l.ffn_up_shexp     = create_tensor(tn(LLM_TENSOR_FFN_UP_SHEXP,     "weight", i), {n_embd, f}, flags);
         l.ffn_down_shexp   = create_tensor(tn(LLM_TENSOR_FFN_DOWN_SHEXP,   "weight", i), {f, n_embd}, flags);
-        ggml_set_nano_q8mv_weight(l.ffn_latent_down);
-        ggml_set_nano_q8mv_weight(l.ffn_latent_up);
-        ggml_set_nano_q8mv_weight(l.ffn_up_shexp);
-        ggml_set_nano_q8mv_weight(l.ffn_down_shexp);
+        if (!is_mtp) {
+            mark_q8mv(l.ffn_latent_down);
+            mark_q8mv(l.ffn_latent_up);
+            mark_q8mv(l.ffn_up_shexp);
+            mark_q8mv(l.ffn_down_shexp);
+        }
 
         // routed experts: one tensor per layer, or [B2] a hot and a cold group per layer (llama-moe-bucket.h) with the
         // expert -> (group, slot) table ffn_exps_perm. Ungated: up (latent -> f), clamped squared ReLU, down (f -> latent).
@@ -659,6 +689,9 @@ llama_model_nemochonk::graph::graph(const llm_graph_params & params) :
     cb(x, "result_norm", -1);
     res->t_embd = x;
     res->t_logits = build_lora_mm(model.output, x, model.output_s);
+    if (n_tokens != 1 && ggml_nano_q8mv_parse_env(getenv("LLAMA_NANO_Q8MV"))) {
+        ggml_set_nano_q8mv_skip(res->t_logits);
+    }
     cb(res->t_logits, "result_output", -1);
 }
 
@@ -735,5 +768,8 @@ llama_model_nemochonk::graph_mtp::graph_mtp(const llm_graph_params & params) :
     res->t_embd = cur;
 
     res->t_logits = build_lora_mm(model.output, cur, model.output_s);
+    if (ggml_nano_q8mv_parse_env(getenv("LLAMA_NANO_Q8MV"))) {
+        ggml_set_nano_q8mv_skip(res->t_logits);
+    }
     cb(res->t_logits, "result_output", -1);
 }

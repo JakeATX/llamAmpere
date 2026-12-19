@@ -16657,7 +16657,8 @@ static int ggml_cuda_try_fuse_nano_q8mv_group(ggml_backend_cuda_context * ctx, g
             return false;
         }
         const ggml_tensor * w = mm->src[0];
-        if (!ggml_cuda_q8dense_weight_ok(w) || ggml_cuda_q8p_touches(expected_x) || ggml_cuda_q8p_touches(mm)) {
+        if (!ggml_cuda_q8dense_weight_ok(w) || ggml_is_nano_q8mv_skip(mm) ||
+                ggml_cuda_q8p_touches(expected_x) || ggml_cuda_q8p_touches(mm)) {
             return false;
         }
         if (mm->type != GGML_TYPE_F32 || expected_x->type != GGML_TYPE_F32 ||
@@ -16690,6 +16691,7 @@ static int ggml_cuda_try_fuse_nano_q8mv_group(ggml_backend_cuda_context * ctx, g
         ggml_tensor * mm2 = cgraph->nodes[i + 3];
         ggml_tensor * c2  = cgraph->nodes[i + 4];
         if (mm_ok(mm1, x) && mm_ok(mm2, x) &&
+                !ggml_is_nano_q8mv_skip(c2) &&
                 !ggml_cuda_q8p_touches(c2) &&
                 c1->src[0] == mm0 && c1->src[1] == mm1 && ggml_get_op_params_i32(c1, 0) == 0 &&
                 c2->src[0] == c1  && c2->src[1] == mm2 && ggml_get_op_params_i32(c2, 0) == 0 &&
@@ -16809,6 +16811,8 @@ static int ggml_cuda_try_fuse_ink_mmgroup(ggml_backend_cuda_context * ctx, ggml_
             w->ne[0] == src1->ne[0] && w->ne[2] == 1 && w->ne[3] == 1 && ggml_is_contiguous(w) && ggml_is_contiguous(mm) &&
             w->ne[1] <= INT_MAX && w->buffer &&
             ggml_backend_buffer_get_usage(w->buffer) != GGML_BACKEND_BUFFER_USAGE_COMPUTE &&
+            (!ggml_cuda_q8p_touches(w) || ggml_cuda_q8p_is_planar(w)) &&
+            !ggml_cuda_q8p_touches(src1) && !ggml_cuda_q8p_touches(mm) &&
             ggml_get_op_params_i32(mm, 1) == 0 && (mm->flags & GGML_TENSOR_FLAG_COMPUTE) && route_ok(w, mm) &&
             (!ok_v24 || ctx == nullptr || ggml_cuda_q8p_is_planar(w));
     };
@@ -17015,6 +17019,8 @@ static int ggml_cuda_try_fuse_ink_normq(ggml_backend_cuda_context * ctx, ggml_cg
                 mm->ne[1] != nr || mm->ne[2] != 1 || mm->ne[3] != 1 ||
                 !ggml_is_contiguous(w) || !ggml_is_contiguous(mm) || w->ne[1] > INT_MAX || !w->buffer ||
                 ggml_backend_buffer_get_usage(w->buffer) == GGML_BACKEND_BUFFER_USAGE_COMPUTE ||
+                (ggml_cuda_q8p_touches(w) && !ggml_cuda_q8p_is_planar(w)) ||
+                ggml_cuda_q8p_touches(mm->src[1]) || ggml_cuda_q8p_touches(mm) ||
                 ggml_get_op_params_i32(mm, 1) != 0 || !(mm->flags & GGML_TENSOR_FLAG_COMPUTE) ||
                 ggml_cuda_mul_mat_route(w, mm->src[1], mm, cc, warp_size) != GGML_CUDA_MM_ROUTE_MMVQ) {
             break;
@@ -28701,6 +28707,53 @@ static void * ggml_backend_cuda_reg_get_proc_address(ggml_backend_reg_t reg, con
     if (strcmp(name, "ggml_backend_cuda_q8dense_weight_ok_test") == 0) {
         return (void *) +[](const ggml_tensor * w) -> bool {
             return ggml_cuda_q8dense_weight_ok(w);
+        };
+    }
+    if (strcmp(name, "ggml_backend_cuda_q8p_try_fuse_test") == 0) {
+        return (void *) +[](ggml_backend_t backend, ggml_cgraph * cgraph, int node_idx) -> uint32_t {
+            if (!backend || !ggml_backend_is_cuda(backend) || !cgraph || node_idx < 0 || node_idx >= cgraph->n_nodes) {
+                return 0u;
+            }
+            auto * cuda_ctx = static_cast<ggml_backend_cuda_context *>(backend->context);
+            ggml_cuda_set_device(cuda_ctx->device);
+            uint32_t mask = 0u;
+            if (ggml_cuda_try_fuse_nano_q8mv_group(nullptr, cgraph, node_idx) > 0) {
+                mask |= (1u << 0);
+            }
+            if (ggml_cuda_try_fuse_ink_mmgroup(nullptr, cgraph, node_idx) > 0) {
+                mask |= (1u << 1);
+            }
+            if (ggml_cuda_try_fuse_ink_normq(nullptr, cgraph, node_idx) > 0) {
+                mask |= (1u << 2);
+            }
+            ggml_tensor * mms[8];
+            int n_mm = 0;
+            int j = node_idx;
+            if (j + 2 < cgraph->n_nodes && cgraph->nodes[j]->op == GGML_OP_RMS_NORM &&
+                    cgraph->nodes[j + 1]->op == GGML_OP_MUL) {
+                j += 2;
+            }
+            while (j < cgraph->n_nodes && n_mm < 8 && cgraph->nodes[j]->op == GGML_OP_MUL_MAT) {
+                mms[n_mm++] = cgraph->nodes[j++];
+            }
+            if (n_mm >= 1) {
+                if (ggml_cuda_q8a16_group(*cuda_ctx, mms, n_mm, /*check_only=*/true)) {
+                    mask |= (1u << 3);
+                }
+                if (ggml_cuda_mul_mat_vec_q_group_pre(*cuda_ctx, mms, n_mm, nullptr)) {
+                    mask |= (1u << 4);
+                }
+                for (int k = 0; k < n_mm; ++k) {
+                    const ggml_tensor * w = mms[k]->src[0];
+                    if (ggml_cuda_q8dense_weight_ok(w)) {
+                        mask |= (1u << 5);
+                    }
+                    if (ggml_cuda_q8p_touches(w) && !ggml_cuda_q8p_is_planar(w)) {
+                        mask |= (1u << 6);
+                    }
+                }
+            }
+            return mask;
         };
     }
     if (strcmp(name, "ggml_backend_cuda_q8p_is_planar") == 0) {
