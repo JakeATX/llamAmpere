@@ -35381,8 +35381,6 @@ struct test_nano_hc_tail : public test_case {
             return false;
         }
         ggml_backend_buffer_set_usage(buf_w, GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
-        init_tensor_uniform(x0, -1.2f, 1.2f);
-        init_tensor_uniform(x1, -1.2f, 1.2f);
         init_tensor_uniform(g0,  0.5f, 1.5f);
         init_tensor_uniform(g1,  0.5f, 1.5f);
         init_tensor_uniform(wq, -0.5f, 0.5f);
@@ -35437,48 +35435,47 @@ struct test_nano_hc_tail : public test_case {
         const int64_t exp_normq = normq_takes_prec ? 1 : 0;
 
         reset_cuda_graphs(backend);
-        if (ok) {
+        const size_t n = (size_t) ggml_nelements(out_f);
+        std::vector<uint32_t> fb(n), ub(n), previous;
+        int64_t caps = 0, reps = 0;
+        for (int r = 0; ok && r < warmup_calls_env() + 2; ++r) {
+            init_tensor_uniform(x0, -1.2f, 1.2f);
+            init_tensor_uniform(x1, -1.2f, 1.2f);
             const nano_counters b = read_counters(backend, fc);
             const int64_t nq0 = fc(backend, "ink_normq");
             if (ggml_backend_graph_compute(backend, gf_f) != GGML_STATUS_SUCCESS) {
-                printf("[NANO_HC_TAIL] q8_normq(var=%d) compute fused failed ", variant);
                 ok = false;
-            } else {
-                const nano_counters a = read_counters(backend, fc);
-                const int64_t nq1 = fc(backend, "ink_normq");
-                if (nq0 < 0 || nq1 < 0) {
-                    printf("[NANO_HC_TAIL] q8_normq(var=%d) missing ink_normq counter ", variant);
-                    ok = false;
-                } else {
-                    ok = check_round_counters(b, a, 0, exp_n, variant == 0 ? "q8_normq_nopf" : "q8_normq_pf", 1);
-                    const int64_t d_nq = nq1 - nq0;
-                    if (ok && d_nq != exp_normq) {
-                        printf("[NANO_HC_TAIL] q8_normq(var=%d) positive NORMQ counter mismatch: got=%lld exp=%lld ",
-                               variant, (long long) d_nq, (long long) exp_normq);
-                        ok = false;
-                    }
-                }
+                break;
             }
-        }
-        if (ok) {
-            if (ggml_backend_graph_compute(backend, gf_u) != GGML_STATUS_SUCCESS) {
-                printf("[NANO_HC_TAIL] q8_normq(var=%d) compute unfused failed ", variant);
+            const nano_counters a = read_counters(backend, fc);
+            const int64_t nq1 = fc(backend, "ink_normq");
+            const int64_t expected = a.rep == b.rep ? exp_normq : 0;
+            if (!check_round_counters(b, a, 0, exp_n, "q8_normq", r) || nq0 < 0 || nq1 - nq0 != expected) {
+                printf("[NANO_HC_TAIL] q8_normq(var=%d) round=%d host NORMQ=%lld expected=%lld ",
+                       variant, r, (long long) (nq1 - nq0), (long long) expected);
                 ok = false;
+                break;
             }
-        }
-        if (ok) {
-            const size_t n = (size_t) ggml_nelements(out_f);
-            std::vector<uint32_t> fb(n), ub(n);
+            caps += a.cap - b.cap;
+            reps += a.rep - b.rep;
+            if (ggml_backend_graph_compute(backend, gf_u) != GGML_STATUS_SUCCESS ||
+                    !check_round_counters(a, read_counters(backend, fc), 0, 0, "q8_normq_ref", r) ||
+                    fc(backend, "ink_normq") != nq1) {
+                ok = false;
+                break;
+            }
             ggml_backend_tensor_get(out_f, fb.data(), 0, n * sizeof(uint32_t));
             ggml_backend_tensor_get(out_u, ub.data(), 0, n * sizeof(uint32_t));
-            for (size_t k = 0; k < n; ++k) {
-                if (fb[k] != ub[k]) {
-                    printf("[NANO_HC_TAIL] q8_normq(var=%d) bit mismatch at idx=%zu: 0x%08x vs 0x%08x ",
-                           variant, k, fb[k], ub[k]);
-                    ok = false;
-                    break;
-                }
+            if (fb != ub || fb == previous) {
+                printf("[NANO_HC_TAIL] q8_normq(var=%d) stale or incorrect output round=%d ", variant, r);
+                ok = false;
+                break;
             }
+            previous = fb;
+        }
+        if (ok && graphs_active(backend) && (caps == 0 || reps == 0)) {
+            printf("[NANO_HC_TAIL] q8_normq(var=%d) missing capture or replay ", variant);
+            ok = false;
         }
 
         if (buf_u != nullptr) { ggml_backend_buffer_free(buf_u); }
