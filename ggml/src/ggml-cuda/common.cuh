@@ -1994,6 +1994,9 @@ struct ggml_backend_cuda_context {
         int64_t nemotron_moe  = 0;
         int64_t moe_bank_mixed = 0;
         int64_t moe_bank_routing = 0;
+        int64_t router_f32 = 0;
+        int64_t topk_redux = 0;
+        int64_t moe_reduce_par = 0;
         int64_t moe_bank_pair = 0;
         int64_t moe_bank_pair_glu = 0;
         int64_t moe_bank_mixed_reduce = 0;

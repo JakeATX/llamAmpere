@@ -1776,7 +1776,16 @@ struct test_case {
                 std::vector<uint8_t> raw(ggml_nbytes(t1));
                 ggml_backend_tensor_get(t1, raw.data(), 0, raw.size());
                 uint64_t h = 1469598103934665603ULL;
-                for (const uint8_t b : raw) { h = (h ^ b) * 1099511628211ULL; }
+                // A top-k view skips the unselected ids in each argsort row. Fused kernels never write those gaps.
+                if (t1->op == GGML_OP_VIEW && t1->type == GGML_TYPE_I32 && ggml_is_matrix(t1) && t1->nb[0] == sizeof(int32_t)) {
+                    for (int64_t row = 0; row < t1->ne[1]; ++row) {
+                        for (size_t j = 0; j < t1->ne[0]*sizeof(int32_t); ++j) {
+                            h = (h ^ raw[row*t1->nb[1] + j]) * 1099511628211ULL;
+                        }
+                    }
+                } else {
+                    for (const uint8_t b : raw) { h = (h ^ b) * 1099511628211ULL; }
+                }
                 printf("TBOHASH\t%s\t%s\t%016" PRIx64 "\n", ggml_op_desc(t1), ud->tc->vars().c_str(), h);
             }
             double err = ud->tc->err(f1.data(), f2.data(), f1.size());
@@ -19529,11 +19538,13 @@ struct test_inkrouter_mm : public test_case {
     }
 };
 
-// [ROUTERT_V2] / [TOPK_REDUX]: the F32 router MUL_MAT in front of the sigmoid top-k chain at NemoChonk Nano's shape (512
-// experts, K 3072, top-10, score-space bias, norm, scale 3.16) and T = 1..8. Random fp32 data (fixed seed), so the logits
-// depend on the summation order: the CUDA output bits must not change with GGML_CUDA_ROUTERT_V2 / GGML_CUDA_TOPK_REDUX
-// (compare the TBOHASH lines of GGML_TEST_DUMP_HASH=1 runs). ties = 1: experts 2j and 2j+1 get the same weight row and
-// bias, so every logit is tied with its pair (the top-10 holds 5 whole pairs; the lower id must come first).
+// Strict runs target sm_80+ builds with the narrow MMVF route enabled for all eight widths.
+static bool moe_small_require(const char * flag) {
+    const char * value = getenv(flag);
+    return getenv("GGML_TEST_MOE_SMALL_STRICT") && value && atoi(value) != 0;
+}
+
+// Paired rows tie both the dot product and selection bias. The ordered id hash must include the lower id first.
 struct test_router_f32 : public test_case {
     const int64_t n_expert, ncols, T; const int n_used; const int norm_mode; const bool bias_probs; const float scale_w;
     const int ties;
@@ -19545,6 +19556,18 @@ struct test_router_f32 : public test_case {
     std::string op_desc(ggml_tensor *) override { return "ROUTER_F32"; }
     std::string vars() override { return VARS_TO_STR8(n_expert, ncols, T, n_used, norm_mode, bias_probs, scale_w, ties); }
     bool run_whole_graph() override { return true; }
+    bool perf_whole_graph() override { return true; }
+    int graph_replays() override { return getenv("GGML_TEST_BACKEND_REPLAY") ? 4 : 1; }
+    int round = 0;
+    const char * required_fusion() override {
+        if (moe_small_require("GGML_CUDA_ROUTERT_V2") && ncols != 2176) {
+            return "router_f32";
+        }
+        return moe_small_require("GGML_CUDA_TOPK_REDUX") ? "topk_redux" : nullptr;
+    }
+    const char * forbidden_fusion() override {
+        return ncols == 2176 ? "router_f32" : nullptr;
+    }
     bool dump_hash() override { return true; }
     ggml_tensor * build_graph(ggml_context * ctx) override {
         w = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, ncols, n_expert);
@@ -19573,7 +19596,7 @@ struct test_router_f32 : public test_case {
     }
     void initialize_tensors(ggml_context * ctx) override {
         GGML_UNUSED(ctx);
-        std::mt19937 rng(1219 + (int) T);
+        std::mt19937 rng(1219 + (int) T + 31*round++);
         std::normal_distribution<float> nd(0.0f, 1.0f);
         std::vector<float> wd(ncols*n_expert);
         for (int64_t e = 0; e < n_expert; ++e) {
@@ -19597,6 +19620,10 @@ struct test_router_f32 : public test_case {
     }
     std::vector<ggml_tensor *> fusion_test_nodes() override { return { selected_experts, weights }; }
     double err(const float * a, const float * b, size_t n) override {
+        if (!ties) {
+            return nmse(a, b, n);
+        }
+        // The reference sort can reverse equal pairs.
         std::vector<float> a2(a, a + n);
         std::vector<float> b2(b, b + n);
         std::sort(a2.begin(), a2.end());
@@ -19605,10 +19632,6 @@ struct test_router_f32 : public test_case {
     }
 };
 
-// [MOE_REDUCE_PAR]: the decode MoE expert sum [ADD(bank0, bank1)] -> MUL(router weights) -> PERMUTE -> CONT -> SUM_ROWS
-// -> RESHAPE at NemoChonk Nano's latent width (768 channels, top-10) and T = 1..8. Some weights are zero and half the
-// expert values negative, so -0 products occur; the CUDA output bits must not change with GGML_CUDA_MOE_REDUCE_PAR
-// (TBOHASH lines of GGML_TEST_DUMP_HASH=1 runs).
 struct test_moe_reduce_par : public test_case {
     const int64_t n_embd, n_used, T; const bool two_banks;
     ggml_tensor * a {}; ggml_tensor * b {}; ggml_tensor * w {};
@@ -19617,6 +19640,12 @@ struct test_moe_reduce_par : public test_case {
     std::string op_desc(ggml_tensor *) override { return "MOE_REDUCE_PAR"; }
     std::string vars() override { return VARS_TO_STR4(n_embd, n_used, T, two_banks); }
     bool run_whole_graph() override { return true; }
+    bool perf_whole_graph() override { return true; }
+    int graph_replays() override { return getenv("GGML_TEST_BACKEND_REPLAY") ? 4 : 1; }
+    int round = 0;
+    const char * required_fusion() override {
+        return moe_small_require("GGML_CUDA_MOE_REDUCE_PAR") ? "moe_reduce_par" : nullptr;
+    }
     bool dump_hash() override { return true; }
     ggml_tensor * build_graph(ggml_context * ctx) override {
         a = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, n_embd, n_used, T);
@@ -19632,7 +19661,7 @@ struct test_moe_reduce_par : public test_case {
     }
     void initialize_tensors(ggml_context * ctx) override {
         GGML_UNUSED(ctx);
-        std::mt19937 rng(77 + (int) T);
+        std::mt19937 rng(77 + (int) T + 31*round++);
         std::normal_distribution<float> nd(0.0f, 1.0f);
         std::vector<float> ad(n_embd*n_used*T);
         for (auto & v : ad) {
@@ -19640,7 +19669,7 @@ struct test_moe_reduce_par : public test_case {
         }
         ggml_backend_tensor_set(a, ad.data(), 0, ggml_nbytes(a));
         if (b) {
-            // bank 1 holds the routes bank 0 does not (zero there), as the hot/cold buckets do
+            // Include overlapping and zero contributions to exercise both add and multiply rounding.
             std::vector<float> bd(ad.size());
             for (size_t i = 0; i < bd.size(); ++i) {
                 bd[i] = ((i / n_embd) % 3 == 0) ? nd(rng) : 0.0f;
@@ -46048,9 +46077,10 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
             }
         }
     }
-    // [ROUTERT_V2] / [TOPK_REDUX]: F32 router at Nano's shape (512 experts, K 3072, top-10), T = 1..8, plus a
-    // 256-expert / general-K case and tie cases; [MOE_REDUCE_PAR]: Nano's expert sum, one and two banks
-    for (int64_t T : {1, 2, 3, 4, 8}) {
+    // K=2176 ties at 224 and 256 threads. K=2304 needs 256 with a partial last iteration.
+    test_cases.emplace_back(new test_router_f32(256, 2176, 1, 8, 1, true, 2.5f, 0));
+    test_cases.emplace_back(new test_router_f32(256, 2304, 3, 8, 1, true, 2.5f, 0));
+    for (int64_t T = 1; T <= 8; ++T) {
         for (int nm : {1, 2}) {
             test_cases.emplace_back(new test_router_f32(512, 3072, T, 10, nm, true, 3.16f, 0));
         }
@@ -48230,6 +48260,12 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_perf() {
         test_cases.emplace_back(new sm(1, 4, 64, 2000, 256, 2048, GGML_TYPE_F16, false, sm::SC_RANDOM));
         test_cases.emplace_back(new sm(512, 1, 64, 500, 256, 2048, GGML_TYPE_F16, false, sm::SC_RANDOM));
         return test_cases;
+    }
+    for (int64_t T = 1; T <= 8; ++T) {
+        test_cases.emplace_back(new test_router_f32(512, 3072, T, 10, 1, true, 3.16f, 0));
+        for (bool two_banks : {false, true}) {
+            test_cases.emplace_back(new test_moe_reduce_par(768, 10, T, two_banks));
+        }
     }
     // [M5-RES] fused three-stream residual, Nano width: decode, draft verification, prefill ubatch (perf: which=1 is the fused op alone, which=2 the unfused chain alone; GGML_CUDA_M5_RES_FMA unset)
     for (int64_t nt : { 1, 4, 8, 512 }) {   // the fused op alone, then the equivalent unfused chain alone: compare the two rows

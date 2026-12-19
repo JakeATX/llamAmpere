@@ -20583,6 +20583,7 @@ static int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph 
             if (!ink_overlap(mrp.dst, mrp.a) && (!mrp.b || !ink_overlap(mrp.dst, mrp.b)) && !ink_overlap(mrp.dst, mrp.weights) &&
                     ggml_cuda_check_fusion_memory_ranges(cgraph, i, n_mrp, outs, 2)) {
                 ggml_cuda_op_moe_reduce_par(*cuda_ctx, mrp);
+                ++cuda_ctx->fusion_stats.moe_reduce_par;
                 return n_mrp - 1;
             }
         }
@@ -27613,6 +27614,15 @@ int64_t ggml_backend_cuda_fusion_count(ggml_backend_t backend, const char * name
         return -1;
     }
     const ggml_backend_cuda_context * ctx = (const ggml_backend_cuda_context *) backend->context;
+    if (strcmp(name, "router_f32") == 0) {
+        return ctx->fusion_stats.router_f32;
+    }
+    if (strcmp(name, "topk_redux") == 0) {
+        return ctx->fusion_stats.topk_redux;
+    }
+    if (strcmp(name, "moe_reduce_par") == 0) {
+        return ctx->fusion_stats.moe_reduce_par;
+    }
     if (strcmp(name, "autofuse") == 0) {
         return ctx->fusion_stats.autofuse;
     }

@@ -266,7 +266,9 @@ bool ggml_cuda_op_router_f32(ggml_backend_cuda_context &     ctx,
     const bool redux = ggml_cuda_topk_redux_on(ctx.device);
     const ggml_cuda_kernel_launch_params lp(dim3(n_experts, 1, 1), dim3(WARP_SIZE, ROUTER_F32_BLOCK/WARP_SIZE, 1), 0,
                                             ctx.stream());
+    ++ctx.fusion_stats.router_f32;
     if (redux) {
+        ++ctx.fusion_stats.topk_redux;
         router_f32_launch_experts<true>(lp, a, n_experts, n_rows);
     } else {
         router_f32_launch_experts<false>(lp, a, n_experts, n_rows);
