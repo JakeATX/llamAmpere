@@ -63,14 +63,17 @@
 //      saving ~200 separate quantize_row_q8_1_cuda launches/tok (~0.8-1.2 ms launch overhead).
 //    - __launch_bounds__(32*NW, min_blocks) targets >=32 warps/SM (64 regs/thread ceiling, ~34-46 regs live)
 //      for 0 local memory spills (audit via -Xptxas -v).
-//    - Per-shape launch policy (all single-launch, zero cudaMemset, CUDA-graph safe):
-//        * Small M (< 24*nsm: 256, 768, 1536) or Huge K (nb > 128, M <= 4096: 3072x12288):
-//          self-resetting deterministic split-K (PTX atom.acq_rel.gpu + L2-bypass-L1 .cg partials).
-//        * Medium M (<= 3584, e.g. 3072):       NW=4, RW=1 (4 rows/CTA -> 768 CTAs = 1 wave, 37.5 warps/SM).
+//    - Per-shape launch policy (all zero-atomic, zero device-global counters, CUDA-graph & multi-stream safe):
+//        * Small M (< 24*nsm: 256, 768, 1536): single-launch intra-CTA multi-warp split-K (k_q8dense_cta_sk:
+//          8 warps/row for M<=384 -> 25 w/SM; 4 warps/row for M<=1024 -> 37.5 w/SM; 2 warps/row -> 37.5 w/SM;
+//          reduces deterministically in SMEM with zero global scratch and zero cross-CTA atomics).
+//        * Medium M (<= 3584, e.g. 3072, incl. tiled 3072x12288): NW=4, RW=1 (4 rows/CTA -> 768 CTAs, 37.5 w/SM).
 //        * Mid-large M (3585..7680: 4096,4608): NW=4, RW=2 (8 rows/CTA -> 512..576 CTAs = 1 wave, 25..28 w/SM).
 //        * Wide M (7681..15360: 9216, 12288):   NW=4, RW=4 (16 rows/CTA -> 576..768 CTAs = 1 wave, 0 tail).
 //        * Grouped QKV (15361..65536: 16896):   NW=4, RW=2 (8 rows/CTA -> 2112 CTAs, smooth multi-wave).
-//        * Tall M (> 65536: 262144 output):     NW=4, RW=2 persistent (10*nsm CTAs, 40 w/SM, 1x SMEM quant).
+//        * Tall M (> 65536: 262144 output):     NW=4, RW=2 persistent, quantizing src1 ONCE per CTA.
+//        * Optional 2-kernel stream-ordered cross-CTA split-K (LLAMA_NANO_Q8MV_SPLITK=1, default OFF; disabled
+//          under borrowed scratch): partial generation kernel + deterministic reduction kernel (zero counters).
 // =================================================================================================
 
 #include "mmvq-q8dense.cuh"
@@ -88,12 +91,12 @@ static_assert(sizeof(block_q8_0) == 34, "mmvq-q8dense: unexpected block_q8_0 siz
 static_assert(QK8_0 == 32 && QK8_1 == 32, "mmvq-q8dense: unexpected QK8 size");
 
 static constexpr int Q8DENSE_TILE_NB       = 128;   // 128 blocks = 4,096 cols -> 4,608 B SMEM max per CTA
-static constexpr int Q8DENSE_SK_MAX_GROUPS = 4096;  // supports up to 8,192 (NW=2) or 16,384 (NW=4) rows
 static constexpr int Q8DENSE_SK_MAX_SPLITS = 16;
 
 static std::atomic<int64_t> g_q8d_single_fires{0};
 static std::atomic<int64_t> g_q8d_group_fires{0};
 static std::atomic<int64_t> g_q8d_concat3_fires{0};
+static std::atomic<int64_t> g_q8d_cta_sk_fires{0};
 static std::atomic<int64_t> g_q8d_splitk_fires{0};
 static std::atomic<int64_t> g_q8d_persistent_fires{0};
 
@@ -103,6 +106,18 @@ bool ggml_cuda_q8dense_enabled() {
 #else
     static const bool on = [] {
         const char * e = getenv("LLAMA_NANO_Q8MV");
+        return e != nullptr && e[0] != '\0' && strcmp(e, "0") != 0;
+    }();
+    return on;
+#endif
+}
+
+bool ggml_cuda_q8dense_splitk_enabled() {
+#if defined(GGML_USE_HIP) || defined(GGML_USE_MUSA)
+    return false;
+#else
+    static const bool on = [] {
+        const char * e = getenv("LLAMA_NANO_Q8MV_SPLITK");
         return e != nullptr && e[0] != '\0' && strcmp(e, "0") != 0;
     }();
     return on;
@@ -152,15 +167,13 @@ bool ggml_cuda_q8dense_weight_ok(const ggml_tensor * w, bool allow_compute) {
 int64_t ggml_cuda_q8dense_single_count()     { return g_q8d_single_fires.load(std::memory_order_relaxed); }
 int64_t ggml_cuda_q8dense_group_count()      { return g_q8d_group_fires.load(std::memory_order_relaxed); }
 int64_t ggml_cuda_q8dense_concat3_count()    { return g_q8d_concat3_fires.load(std::memory_order_relaxed); }
+int64_t ggml_cuda_q8dense_cta_sk_count()     { return g_q8d_cta_sk_fires.load(std::memory_order_relaxed); }
 int64_t ggml_cuda_q8dense_splitk_count()     { return g_q8d_splitk_fires.load(std::memory_order_relaxed); }
 int64_t ggml_cuda_q8dense_persistent_count() { return g_q8d_persistent_fires.load(std::memory_order_relaxed); }
 
 #if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
 
 namespace {
-
-// Self-resetting split-K arrival counters (one independent copy per CUDA device; stream-0 only).
-static __device__ unsigned int g_q8d_sk_cnt[Q8DENSE_SK_MAX_GROUPS];
 
 struct q8d_group_args {
     const char  * vx[Q8DENSE_MAX_GROUP];
@@ -219,25 +232,6 @@ static __device__ __forceinline__ uint4 q8d_ld128_na_ef(const uint4 * ptr, const
         : "=r"(v.x), "=r"(v.y), "=r"(v.z), "=r"(v.w)
         : "l"(ptr), "l"(l2_pol));
     return v;
-}
-
-static __device__ __forceinline__ void q8d_st_cg_f32(float * ptr, const float val) {
-    asm volatile("st.global.cg.f32 [%0], %1;\n" :: "l"(ptr), "f"(val) : "memory");
-}
-
-static __device__ __forceinline__ void q8d_st_cg_u32(unsigned int * ptr, const unsigned int val) {
-    asm volatile("st.global.cg.u32 [%0], %1;\n" :: "l"(ptr), "r"(val) : "memory");
-}
-
-static __device__ __forceinline__ unsigned int q8d_atom_inc_acq_rel(unsigned int * ptr) {
-    unsigned int old;
-    asm volatile("atom.acq_rel.gpu.global.add.u32 %0, [%1], 1;\n"
-        : "=r"(old) : "l"(ptr) : "memory");
-    return old;
-}
-
-static __device__ __forceinline__ void q8d_fence_gpu() {
-    asm volatile("fence.acq_rel.gpu;\n" ::: "memory");
 }
 
 // Pack 4 floats scaled into [-127, 127] to signed int8 via 1.5*2^23 magic bias (round-to-nearest-even).
@@ -578,17 +572,101 @@ static __global__ void k_q8dense_single(const q8d_group_args a, const int nb, co
 #endif
 }
 
-// Single-launch deterministic split-K Q8_0 x q8_1 batch-1 kernel.
-// Grid: (ceil(nrows / (NW*RW)), split_k, 1).
-// Each K-slice is a multiple of 8 blocks (272 B = 17 x 16 B) so every slice is 16-byte aligned.
-// Partials live in L2 (.cg store/load bypasses L1); the last arriving CTA per row_group resets
-// g_q8d_sk_cnt[row_group] to 0 and deterministically reduces s = 0..split_k-1 into dst[row].
-template <int NW, int RW>
-__launch_bounds__(32 * NW, (NW == 4 ? 8 : 16))
-static __global__ void k_q8dense_splitk(
+// Single-launch intra-CTA multi-warp split-K Q8_0 x q8_1 batch-1 kernel for small-M matrices.
+// Splits each K-tile across WARPS_PER_ROW = NW / ROWS_PER_CTA warps in the same CTA and reduces
+// deterministically in shared memory: zero global atomics, zero cross-CTA counters, zero scratch
+// allocation (100% concurrent-context, multi-stream, borrowed-scratch, and CUDA-graph safe).
+template <int NW, int ROWS_PER_CTA>
+__launch_bounds__(32 * NW, (NW == 8 ? 4 : 8))
+static __global__ void k_q8dense_cta_sk(
         const char  * __restrict__ vx,
         const float * __restrict__ x,
         float       * __restrict__ dst,
+        const int                  nb,
+        const int                  nrows) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= GGML_CUDA_CC_AMPERE
+    static_assert(NW % ROWS_PER_CTA == 0 && ROWS_PER_CTA >= 1 && ROWS_PER_CTA <= 32, "cta_sk geometry");
+    constexpr int WARPS_PER_ROW = NW / ROWS_PER_CTA;
+
+    extern __shared__ __align__(16) uint4 smem[];
+    __shared__ float s_red[NW];
+
+    const int tid       = (int) threadIdx.x;
+    const int warp      = tid >> 5;
+    const int lane      = tid & 31;
+    const int row_local = warp / WARPS_PER_ROW;
+    const int sub_w     = warp - row_local * WARPS_PER_ROW;
+    const int cta_row0  = (int) blockIdx.x * ROWS_PER_CTA;
+    const int row       = cta_row0 + row_local;
+    const bool active   = row < nrows;
+
+    const int64_t srow       = (int64_t) nb * (int64_t) sizeof(block_q8_0);
+    const char  * base_row   = vx + (int64_t) (active ? row : 0) * srow;
+    const int64_t row_off[1] = { 0 };
+
+    const q8d_lane_cfg lc     = q8d_make_lane_cfg(lane);
+    const uint64_t     l2_pol = q8d_l2_evict_first();
+
+    const int smem_nb = nb < Q8DENSE_TILE_NB ? nb : Q8DENSE_TILE_NB;
+    uint4 * s_xq = smem;
+    float * s_xd = (float *) (s_xq + smem_nb * 2);
+
+    float acc[1] = { 0.0f };
+
+    for (int kb0 = 0; kb0 < nb; kb0 += Q8DENSE_TILE_NB) {
+        const int tile_nb = (nb - kb0) < Q8DENSE_TILE_NB ? (nb - kb0) : Q8DENSE_TILE_NB;
+        q8d_stage_x_smem<NW>(x + (int64_t) kb0 * QK8_0, s_xq, s_xd, tile_nb, tid);
+        __syncthreads();
+
+        if (active) {
+            const int n_c8     = tile_nb >> 3;
+            const int base_c8  = n_c8 / WARPS_PER_ROW;
+            const int rem_c8   = n_c8 % WARPS_PER_ROW;
+            const int c8_w     = base_c8 + (sub_w < rem_c8 ? 1 : 0);
+            const int sm_start = (sub_w * base_c8 + (sub_w < rem_c8 ? sub_w : rem_c8)) << 3;
+            const int w_nb     = c8_w << 3;
+            if (w_nb > 0) {
+                q8d_warp_accum_tile<1>(
+                    base_row, row_off, (int64_t) (kb0 + sm_start) * (int64_t) sizeof(block_q8_0),
+                    s_xq + sm_start * 2, s_xd + sm_start, w_nb, lc, lane, l2_pol, acc);
+            }
+        }
+
+        if (kb0 + Q8DENSE_TILE_NB < nb) {
+            __syncthreads();
+        }
+    }
+
+    const float ws = warp_reduce_sum<32>(acc[0]);
+    if (lane == 0) {
+        s_red[row_local * WARPS_PER_ROW + sub_w] = ws;
+    }
+    __syncthreads();
+
+    if (warp == 0 && lane < ROWS_PER_CTA) {
+        const int r_out = cta_row0 + lane;
+        if (r_out < nrows) {
+            float sum = 0.0f;
+#pragma unroll
+            for (int w = 0; w < WARPS_PER_ROW; ++w) {
+                sum += s_red[lane * WARPS_PER_ROW + w];
+            }
+            dst[r_out] = sum;
+        }
+    }
+#else
+    GGML_UNUSED_VARS(vx, x, dst, nb, nrows);
+    NO_DEVICE_CODE;
+#endif
+}
+
+// Opt-in 2-kernel stream-ordered cross-CTA split-K (LLAMA_NANO_Q8MV_SPLITK=1, default OFF).
+// Phase 1: generate per-slice partials into caller's stream-private buffer (zero counters, zero atomics).
+template <int NW, int RW>
+__launch_bounds__(32 * NW, (NW == 4 ? 8 : 16))
+static __global__ void k_q8dense_splitk_part(
+        const char  * __restrict__ vx,
+        const float * __restrict__ x,
         float       * __restrict__ partials,
         const int                  nb,
         const int                  nrows,
@@ -659,40 +737,30 @@ static __global__ void k_q8dense_splitk(
             }
         }
         if (lane < RW && row0 + lane < nrows) {
-            q8d_st_cg_f32(&partials[(size_t) split_idx * (size_t) nrows + (size_t) (row0 + lane)], out_val);
-        }
-    }
-
-    // All warps in this CTA must finish writing partials before signaling arrival.
-    __syncthreads();
-
-    if (warp == 0) {
-        unsigned int old = 0u;
-        if (lane == 0) {
-            old = q8d_atom_inc_acq_rel(&g_q8d_sk_cnt[row_group]);
-        }
-        old = __shfl_sync(0xffffffffu, old, 0);
-        if (old == (unsigned int) (split_k - 1)) {
-            if (lane == 0) {
-                q8d_st_cg_u32(&g_q8d_sk_cnt[row_group], 0u);
-            }
-            q8d_fence_gpu();
-            if (lane < NW * RW) {
-                const int row = cta_row0 + lane;
-                if (row < nrows) {
-                    float sum = 0.0f;
-                    for (int s = 0; s < split_k; ++s) {
-                        sum += __ldcg(&partials[(size_t) s * (size_t) nrows + (size_t) row]);
-                    }
-                    dst[row] = sum;
-                }
-            }
+            partials[(size_t) split_idx * (size_t) nrows + (size_t) (row0 + lane)] = out_val;
         }
     }
 #else
-    GGML_UNUSED_VARS(vx, x, dst, partials, nb, nrows, split_k, g_q8d_sk_cnt);
+    GGML_UNUSED_VARS(vx, x, partials, nb, nrows, split_k);
     NO_DEVICE_CODE;
 #endif
+}
+
+// Phase 2: stream-ordered deterministic reduction over split_k partials (0..split_k-1).
+static __global__ void __launch_bounds__(256) k_q8dense_splitk_reduce(
+        const float * __restrict__ partials,
+        float       * __restrict__ dst,
+        const int                  nrows,
+        const int                  split_k) {
+    const int row = (int) blockIdx.x * 256 + (int) threadIdx.x;
+    if (row >= nrows) {
+        return;
+    }
+    float sum = 0.0f;
+    for (int s = 0; s < split_k; ++s) {
+        sum += partials[(size_t) s * (size_t) nrows + (size_t) row];
+    }
+    dst[row] = sum;
 }
 
 static size_t q8d_smem_bytes(const int max_slice_nb) {
@@ -729,11 +797,9 @@ static q8d_sk_plan q8d_choose_splitk(const int nrows, const int nb, const int ns
     int sk = 1;
     int nw = 4;
     if (nrows < 24 * nsm) {
-        // Small-M regime (e.g. 256, 768, 1536): split K to put ~24-38 warps/SM in flight.
         sk = std::min(max_sk, std::max(2, (24 * nsm + nrows - 1) / nrows));
         nw = (nrows <= 1024) ? 2 : 4;
     } else if (nb > Q8DENSE_TILE_NB && nrows <= 4096) {
-        // Huge-K regime (e.g. dense ffn_down 3072 x 12288): keep each slice <= 96 blocks (3.45 KB SMEM -> 48 warps/SM).
         sk = std::min(max_sk, std::max(2, (nb + 95) / 96));
         nw = 4;
     }
@@ -741,17 +807,51 @@ static q8d_sk_plan q8d_choose_splitk(const int nrows, const int nb, const int ns
     if (sk <= 1) {
         return p;
     }
-    const int row_groups = (nrows + nw - 1) / nw;
-    if (row_groups > Q8DENSE_SK_MAX_GROUPS) {
-        return p;
-    }
 
-    const int n_c8      = nb >> 3;
-    const int max_c8_s  = (n_c8 + sk - 1) / sk;
+    const int n_c8     = nb >> 3;
+    const int max_c8_s = (n_c8 + sk - 1) / sk;
     p.split_k      = sk;
     p.nw           = nw;
     p.max_slice_nb = max_c8_s << 3;
     return p;
+}
+
+static bool q8d_launch_cta_sk(
+        const char * vx, const float * x, float * dst,
+        const int nb, const int nrows, const int nsm, cudaStream_t stream) {
+    if (nrows >= 24 * nsm || nb < 16) {
+        return false;
+    }
+    const size_t smem = q8d_smem_bytes(nb);
+    if (nrows <= 384 && nb >= 64) {
+        const uint32_t grid = (uint32_t) nrows;
+        k_q8dense_cta_sk<8, 1><<<grid, 256, smem, stream>>>(vx, x, dst, nb, nrows);
+    } else if (nrows <= 1024) {
+        const uint32_t grid = (uint32_t) nrows;
+        k_q8dense_cta_sk<4, 1><<<grid, 128, smem, stream>>>(vx, x, dst, nb, nrows);
+    } else {
+        const uint32_t grid = (uint32_t) (((uint64_t) nrows + 1ull) / 2ull);
+        k_q8dense_cta_sk<4, 2><<<grid, 128, smem, stream>>>(vx, x, dst, nb, nrows);
+    }
+    CUDA_CHECK(cudaGetLastError());
+    return true;
+}
+
+static void q8d_launch_splitk_2pass(
+        const char * vx, const float * x, float * dst, float * partials,
+        const int nb, const int nrows, const q8d_sk_plan & sk, cudaStream_t stream) {
+    const uint32_t row_groups = (uint32_t) (((uint64_t) nrows + (uint64_t) sk.nw - 1ull) / (uint64_t) sk.nw);
+    const dim3 grid(row_groups, (uint32_t) sk.split_k, 1u);
+    const size_t smem = q8d_smem_bytes(sk.max_slice_nb);
+    if (sk.nw == 2) {
+        k_q8dense_splitk_part<2, 1><<<grid, 64, smem, stream>>>(vx, x, partials, nb, nrows, sk.split_k);
+    } else {
+        k_q8dense_splitk_part<4, 1><<<grid, 128, smem, stream>>>(vx, x, partials, nb, nrows, sk.split_k);
+    }
+    CUDA_CHECK(cudaGetLastError());
+    const uint32_t red_grid = (uint32_t) (((uint64_t) nrows + 255ull) / 256ull);
+    k_q8dense_splitk_reduce<<<red_grid, 256, 0, stream>>>(partials, dst, nrows, sk.split_k);
+    CUDA_CHECK(cudaGetLastError());
 }
 
 template <int NW, int RW>
@@ -844,27 +944,24 @@ bool ggml_cuda_q8dense_mul_mat(
 
     q8d_log_engaged_once(ctx.device, nsm);
 
-    // Split-K uses per-device static counters, so restrict it to stream 0.
-    // A1 (review): split-K partials come from ctx.pool(); the borrowed MTP scratch plan does not budget them, so never split-K there.
-    const bool allow_sk = (ctx.curr_stream_no == 0) && !ctx.scratch_borrowed;
+    // Opt-in 2-kernel stream-ordered cross-CTA split-K (LLAMA_NANO_Q8MV_SPLITK=1, default OFF).
+    // Disabled under borrowed scratch (MTP scratch pool is not sized for split-K partials).
+    const bool allow_sk = ggml_cuda_q8dense_splitk_enabled() && !ctx.scratch_borrowed;
     const q8d_sk_plan sk = q8d_choose_splitk(nrows, nb, nsm, allow_sk);
 
     if (sk.split_k > 1) {
         ggml_cuda_pool_alloc<float> partials(ctx.pool(), (size_t) sk.split_k * (size_t) nrows);
-        const uint32_t row_groups = (uint32_t) ((nrows + sk.nw - 1) / sk.nw);
-        const dim3 grid(row_groups, (uint32_t) sk.split_k, 1u);
-        const size_t smem = q8d_smem_bytes(sk.max_slice_nb);
-        if (sk.nw == 2) {
-            k_q8dense_splitk<2, 1><<<grid, 64, smem, stream>>>(
-                (const char *) src0->data, (const float *) src1->data, (float *) dst->data,
-                partials.get(), nb, nrows, sk.split_k);
-        } else {
-            k_q8dense_splitk<4, 1><<<grid, 128, smem, stream>>>(
-                (const char *) src0->data, (const float *) src1->data, (float *) dst->data,
-                partials.get(), nb, nrows, sk.split_k);
-        }
-        CUDA_CHECK(cudaGetLastError());
+        q8d_launch_splitk_2pass(
+            (const char *) src0->data, (const float *) src1->data, (float *) dst->data,
+            partials.get(), nb, nrows, sk, stream);
         g_q8d_splitk_fires.fetch_add(1, std::memory_order_relaxed);
+        g_q8d_single_fires.fetch_add(1, std::memory_order_relaxed);
+        return true;
+    }
+
+    // Default small-M path: single-launch intra-CTA multi-warp split-K (zero atomics, zero global scratch).
+    if (q8d_launch_cta_sk((const char *) src0->data, (const float *) src1->data, (float *) dst->data, nb, nrows, nsm, stream)) {
+        g_q8d_cta_sk_fires.fetch_add(1, std::memory_order_relaxed);
         g_q8d_single_fires.fetch_add(1, std::memory_order_relaxed);
         return true;
     }
@@ -1026,19 +1123,13 @@ bool ggml_cuda_q8dense_launch_raw(
     const int nb    = (int) (K / QK8_0);
     const int nrows = (int) M;
 
-    const q8d_sk_plan sk = q8d_choose_splitk(nrows, nb, nsm, allow_split_k && partials != nullptr);
+    const bool use_2pass = allow_split_k && ggml_cuda_q8dense_splitk_enabled() && partials != nullptr;
+    const q8d_sk_plan sk = q8d_choose_splitk(nrows, nb, nsm, use_2pass);
     if (sk.split_k > 1 && (size_t) sk.split_k * (size_t) nrows <= partials_floats) {
-        const uint32_t row_groups = (uint32_t) ((nrows + sk.nw - 1) / sk.nw);
-        const dim3 grid(row_groups, (uint32_t) sk.split_k, 1u);
-        const size_t smem = q8d_smem_bytes(sk.max_slice_nb);
-        if (sk.nw == 2) {
-            k_q8dense_splitk<2, 1><<<grid, 64, smem, stream>>>(
-                (const char *) vx, x, dst, partials, nb, nrows, sk.split_k);
-        } else {
-            k_q8dense_splitk<4, 1><<<grid, 128, smem, stream>>>(
-                (const char *) vx, x, dst, partials, nb, nrows, sk.split_k);
-        }
-        CUDA_CHECK(cudaGetLastError());
+        q8d_launch_splitk_2pass((const char *) vx, x, dst, partials, nb, nrows, sk, stream);
+        return true;
+    }
+    if (q8d_launch_cta_sk((const char *) vx, x, dst, nb, nrows, nsm, stream)) {
         return true;
     }
 

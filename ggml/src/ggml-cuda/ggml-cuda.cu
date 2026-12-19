@@ -27887,6 +27887,9 @@ int64_t ggml_backend_cuda_fusion_count(ggml_backend_t backend, const char * name
     if (strcmp(name, "nano_q8mv_concat3") == 0) {
         return ggml_cuda_q8dense_concat3_count();
     }
+    if (strcmp(name, "nano_q8mv_cta_sk") == 0) {
+        return ggml_cuda_q8dense_cta_sk_count();
+    }
     if (strcmp(name, "nano_q8mv_splitk") == 0) {
         return ggml_cuda_q8dense_splitk_count();
     }

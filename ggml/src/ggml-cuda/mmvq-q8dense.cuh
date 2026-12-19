@@ -10,6 +10,7 @@
 #define Q8DENSE_MAX_GROUP 8
 
 bool ggml_cuda_q8dense_enabled();
+bool ggml_cuda_q8dense_splitk_enabled();
 bool ggml_cuda_q8dense_device_ok_id(int device);
 bool ggml_cuda_q8dense_weight_ok(const ggml_tensor * w, bool allow_compute = false);
 
@@ -47,6 +48,7 @@ bool ggml_cuda_q8dense_concat3(
 int64_t ggml_cuda_q8dense_single_count();
 int64_t ggml_cuda_q8dense_group_count();
 int64_t ggml_cuda_q8dense_concat3_count();
+int64_t ggml_cuda_q8dense_cta_sk_count();
 int64_t ggml_cuda_q8dense_splitk_count();
 int64_t ggml_cuda_q8dense_persistent_count();
 
