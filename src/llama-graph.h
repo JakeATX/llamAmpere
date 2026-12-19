@@ -1800,7 +1800,9 @@ public:
     std::vector<llm_graph_input_ptr> inputs;
     bool mtp_device_input = false; // fork: device-input and host-input allocations cannot share a graph
     bool mtp_mixed_kvonly = false; // [MTPKVC] this graph ran the mixed catch-up K/V-only + output-only MTP path
-    bool moe_verify_emitted = false; // Blocker #6: true iff this graph emitted at least one EXACT_VERIFY node
+    bool    moe_verify_emitted         = false; // Blocker #6: true iff this graph emitted at least one EXACT_VERIFY node
+    int32_t moe_verify_emitted_layers  = 0;     // Should-Fix #1: routed layers that emitted EXACT_VERIFY
+    int32_t moe_verify_fallback_layers = 0;     // Should-Fix #1: routed layers that fell back despite verify prefix > 0
     int64_t mtp_mixed_catchup = 0;
     int64_t mtp_mixed_outputs = 0;
 

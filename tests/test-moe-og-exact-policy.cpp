@@ -951,7 +951,42 @@ int main() {
         CHECK(tx.detached_by_token.empty());
         CHECK(tx.take_commit(0, tok_fresh, sub, was_detached) && !sub.active);
 
-        printf("ok 9: Blocker #5/#6 verify token ownership, multi-ubatch rejection, zero-credit detach & stale-token rejection verified\n");
+        // 9j. Should-Fix #1: layer-capacity preflight & fallback accounting parity with get_slot_map().
+        // Exact counterexample: 4 rows x 10 experts, 30 stages, 32 permanent slots, 512 experts.
+        // Previously passed (40 - 30 <= 32) at bind_ubatch, then silently fell back at get_slot_map (min(40,512) > 32).
+        CHECK(!llama_moe_og_verify_layer_fits(/*n_tokens=*/4, /*n_used=*/10, /*ep_lim=*/512,
+                /*max_batch=*/8, /*n_cap=*/32, /*live_slots=*/32, /*vstage=*/30, /*is_replay=*/false));
+        // With ep_lim <= 32, min(40, 32) == 32 <= 32 fits both get_slot_map and verify!
+        CHECK(llama_moe_og_verify_layer_fits(4, 10, 32, 8, 32, 32, 30, false));
+        // Exceeding max_batch must also be rejected up front.
+        CHECK(!llama_moe_og_verify_layer_fits(5, 10, 512, 4, 64, 64, 40, false));
+        // With n_cap >= 40 and live_slots >= 10, 4 rows x 10 experts with 30 stages fits.
+        CHECK(llama_moe_og_verify_layer_fits(4, 10, 512, 8, 40, 40, 30, false));
+        // Tight live_slots (< 40 - 30 = 10) rejected even if n_cap == 40.
+        CHECK(!llama_moe_og_verify_layer_fits(4, 10, 512, 8, 40, 8, 30, false));
+        // Replay needs permanent slots for all active experts on the narrow verify path.
+        CHECK(!llama_moe_og_verify_layer_fits(4, 10, 512, 8, 40, 38, 30, true));
+        CHECK(llama_moe_og_verify_layer_fits(4, 10, 512, 8, 40, 40, 30, true));
+
+        // Verify bind_ubatch propagates cache preflight rejection (including LLAMA_MOE_VR_OTHER and LLAMA_MOE_VR_GRAPH)
+        // cleanly without half-binding verify metadata, while replay still retains host-fallback reconciliation.
+        const uint64_t tok_pf_fail = tx.arm(0, 1, 4);
+        CHECK(tok_pf_fail != 0);
+        const bool layer_fits = llama_moe_og_verify_layer_fits(4, 10, 512, 8, 32, 32, 30, false);
+        CHECK(!layer_fits);
+        CHECK(tx.bind_ubatch(true, true, seq0, 1, 4, true, 10, 30, 32, pend, rej, layer_fits, LLAMA_MOE_VR_OTHER) == 0);
+        CHECK(!pend.active && rej == LLAMA_MOE_VR_OTHER);
+
+        const uint64_t tok_gr_fail = tx.arm(0, 1, 4);
+        CHECK(tok_gr_fail != 0);
+        CHECK(tx.bind_ubatch(true, true, seq0, 1, 4, true, 10, 30, 64, pend, rej, false, LLAMA_MOE_VR_GRAPH) == 0);
+        CHECK(!pend.active && rej == LLAMA_MOE_VR_GRAPH);
+
+        const uint64_t tok_rep_fb = tx.arm_ex(0, /*n_skip_prefix=*/2, /*n_guaranteed=*/2, /*n_total=*/4, /*is_replay=*/true);
+        CHECK(tx.bind_ubatch(true, true, seq0, 1, 4, true, 10, 30, 32, pend, rej, false, LLAMA_MOE_VR_OTHER) == 0);
+        CHECK(pend.active && pend.is_replay && pend.token == tok_rep_fb && rej == LLAMA_MOE_VR_NONE);
+
+        printf("ok 9: Blocker #5/#6 & Should-Fix #1 verify token ownership, preflight capacity parity, detach & stale-token rejection verified\n");
     }
 
     // 10. Blocker #7: rejected rows must have ZERO influence on permanent replacement (A-vs-B victim, commit(0), full acceptance, multi-layer stress)

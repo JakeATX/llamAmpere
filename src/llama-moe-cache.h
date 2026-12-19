@@ -128,6 +128,8 @@ public:
     ggml_tensor * og_exact_wait_down(ggml_context * ctx, ggml_tensor * up_slots, int32_t il, int64_t n_tokens, int64_t n_expert_used) const;
     bool          og_exact_verify_enabled() const;
     bool          og_exact_verify_active(int32_t il) const;
+    bool          og_exact_verify_preflight(int32_t n_tokens, int32_t n_skip_prefix, int32_t n_guaranteed,
+            int32_t n_used_max, bool is_replay, int32_t & out_reject_reason) const;
     int32_t       og_exact_vstage_slots() const;
     int32_t       og_exact_min_live_slots() const;
     ggml_tensor * og_exact_verify(ggml_context * ctx, ggml_tensor * ids, int32_t il, int64_t n_tokens, int64_t n_expert_used,

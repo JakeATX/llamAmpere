@@ -514,6 +514,8 @@ void llama_moe_og::record_verify_unsupported(int32_t reason) {
         verify_stats.unsupported_width++;
     } else if (reason == LLAMA_MOE_VR_VSTAGE) {
         verify_stats.unsupported_vstage++;
+    } else if (reason == LLAMA_MOE_VR_GRAPH) {
+        verify_stats.unsupported_graph++;
     } else if (reason != LLAMA_MOE_VR_NONE) {
         verify_stats.unsupported_other++;
     }

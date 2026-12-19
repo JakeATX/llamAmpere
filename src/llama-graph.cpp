@@ -2713,7 +2713,9 @@ void llm_graph_result::reset() {
     t_embd_pooled = nullptr;
     t_h_nextn     = nullptr;
     t_logits_ids  = nullptr;
-    moe_verify_emitted = false;
+    moe_verify_emitted         = false;
+    moe_verify_emitted_layers  = 0;
+    moe_verify_fallback_layers = 0;
 
     t_layer_inp.resize(LLAMA_MAX_LAYERS + 1);
     std::fill(t_layer_inp.begin(), t_layer_inp.end(), nullptr);
@@ -5148,10 +5150,14 @@ llm_graph_moe_cache_slots llm_graph_context::build_moe_cache_slots(
     }
     // Always update per-layer decode_weights (cleared to nullptr on prompt batches so prefill is 100% lossless).
     moe_cache->set_decode_weights(cache_il, allow_ssd_skip ? weights : nullptr);
+    const bool want_verify = res->get_moe_verify_prefix() > 0;
 
     ggml_tensor * cpu_map  = cpu_part ? moe_cache->get_cpu_map(cache_il, selected_experts->ne[1]) : nullptr;
     ggml_tensor * slot_map = moe_cache->get_slot_map(cache_il, selected_experts->ne[1], selected_experts->ne[0], cpu_map != nullptr);
     if (slot_map == nullptr) {
+        if (want_verify) {
+            res->moe_verify_fallback_layers++;
+        }
         return { nullptr, nullptr };
     }
     for (ggml_tensor * w : { up_exps, gate_exps, down_exps, gate_up_exps }) {
@@ -5160,11 +5166,17 @@ llm_graph_moe_cache_slots llm_graph_context::build_moe_cache_slots(
         }
         ggml_tensor * experts = moe_cache->get_experts(w);
         if (experts == nullptr) {
+            if (want_verify) {
+                res->moe_verify_fallback_layers++;
+            }
             return { nullptr, nullptr };
         }
         // the device of the cache must compute the matmul, else the scheduler copies the cache to another backend
         ggml_tensor * b = ggml_new_tensor_3d(ctx0, GGML_TYPE_F32, experts->ne[0], w == down_exps ? selected_experts->ne[0] : 1, selected_experts->ne[1]);
         if (!ggml_backend_supports_op(moe_cache->backend(cache_il), ggml_mul_mat_id(ctx0, experts, b, selected_experts))) {
+            if (want_verify) {
+                res->moe_verify_fallback_layers++;
+            }
             return { nullptr, nullptr };
         }
     }
@@ -5230,8 +5242,12 @@ llm_graph_moe_cache_slots llm_graph_context::build_moe_cache_slots(
                 cb(ogv, "ffn_moe_og_exact_verify", il);
                 ggml_build_forward_expand(gf, ogv);
                 res->moe_verify_emitted = true;
+                res->moe_verify_emitted_layers++;
                 return { ggml_reshape_2d(ctx0, ogv, selected_experts->ne[0], selected_experts->ne[1]), nullptr };
             }
+        }
+        if (want_verify) {
+            res->moe_verify_fallback_layers++;
         }
         if (ggml_tensor * og = moe_cache->og_slots(ctx0, og_ids, cache_il, selected_experts->ne[1], selected_experts->ne[0])) {
             ggml_backend_sched_set_tensor_backend(sched, og, moe_cache->backend(cache_il));
@@ -5239,6 +5255,8 @@ llm_graph_moe_cache_slots llm_graph_context::build_moe_cache_slots(
             ggml_build_forward_expand(gf, og);
             return { ggml_reshape_2d(ctx0, og, selected_experts->ne[0], selected_experts->ne[1]), nullptr };
         }
+    } else if (want_verify) {
+        res->moe_verify_fallback_layers++;
     }
 
     // [B2] When slot_map carries an extra sentinel row at index n_exp (value -1) for static 2-bucket

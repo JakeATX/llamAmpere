@@ -2181,6 +2181,91 @@ struct llama_moe_cache::impl {
         return dev_og != nullptr && dev_og->exact_verify_active();
     }
 
+    // Should-Fix #1: preflight ALL cached routed layers against the exact constraints enforced by
+    // get_slot_map() and build_moe_cache_slots() before binding verify metadata to a ubatch.
+    bool og_exact_verify_preflight(
+            int32_t   n_tokens,
+            int32_t   n_skip_prefix,
+            int32_t   n_guaranteed,
+            int32_t   n_used_max,
+            bool      is_replay,
+            int32_t & out_reject_reason) const {
+        out_reject_reason = LLAMA_MOE_VR_NONE;
+        const bool shape_ok = n_tokens >= 2 && n_tokens <= 8 && n_used_max >= 1 && n_skip_prefix >= 0 && n_guaranteed >= 1 &&
+                (is_replay ? (n_skip_prefix + n_guaranteed == n_tokens) : (n_skip_prefix + n_guaranteed < n_tokens));
+        if (!og_exact_verify_enabled() || !shape_ok) {
+            out_reject_reason = LLAMA_MOE_VR_OTHER;
+            return false;
+        }
+        const int64_t total_ids = (int64_t) n_tokens * std::max<int64_t>(n_expert_used, n_used_max);
+        if (total_ids > GGML_MOE_OG_MAX_IDS) {
+            out_reject_reason = LLAMA_MOE_VR_WIDTH;
+            return false;
+        }
+        const int32_t vstage = og_exact_vstage_slots();
+        if (!is_replay && (int64_t) (n_tokens - n_guaranteed) * n_used_max > vstage) {
+            out_reject_reason = LLAMA_MOE_VR_VSTAGE;
+            return false;
+        }
+        int32_t n_routed = 0;
+        for (int32_t il = 0; il < (int32_t) layers.size(); ++il) {
+            const layer & l = layers[il];
+            if (l.ig < 0) {
+                continue;
+            }
+            n_routed++;
+            if (!og_exact_verify_active(il) || get_cpu_map(il, n_tokens) != nullptr) {
+                out_reject_reason = LLAMA_MOE_VR_OTHER;
+                return false;
+            }
+            const group & g = groups[l.ig];
+            const int32_t n_cap      = kvtail.armed() ? kvtail.groups[l.ig].n_floor : g.n_slots;
+            const int32_t live_slots = g.n_slots - g.lru.n_dead;
+            const int64_t ep_lim     = l.slot_map ? (ep2 ? (l.slot_map->ne[1] + 1) / 2 : l.slot_map->ne[1]) : 0;
+            if (!llama_moe_og_verify_layer_fits(n_tokens, n_used_max, ep_lim, max_batch, n_cap, live_slots, vstage, is_replay) ||
+                    get_slot_map(il, n_tokens, n_used_max, false) == nullptr) {
+                out_reject_reason = LLAMA_MOE_VR_OTHER;
+                return false;
+            }
+            ggml_tensor * down_b = nullptr, * up_b = nullptr, * gate_b = nullptr;
+            if (!og_exact_layer_banks(il, down_b, up_b, gate_b)) {
+                out_reject_reason = LLAMA_MOE_VR_GRAPH;
+                return false;
+            }
+            ggml_backend_t be = backend(il);
+            if (be == nullptr) {
+                out_reject_reason = LLAMA_MOE_VR_GRAPH;
+                return false;
+            }
+            const ggml_init_params p = { (2 + 2 * l.experts.size()) * ggml_tensor_overhead(), nullptr, true };
+            ggml_context_ptr probe_ctx(ggml_init(p));
+            if (!probe_ctx) {
+                out_reject_reason = LLAMA_MOE_VR_GRAPH;
+                return false;
+            }
+            ggml_tensor * probe_ids = ggml_new_tensor_2d(probe_ctx.get(), GGML_TYPE_I32, n_used_max, n_tokens);
+            for (const ggml_tensor * w : l.experts) {
+                ggml_tensor * experts = get_experts(w);
+                if (experts == nullptr) {
+                    out_reject_reason = LLAMA_MOE_VR_GRAPH;
+                    return false;
+                }
+                const bool is_dn = (strstr(w->name, "down_exps") != nullptr);
+                ggml_tensor * b = ggml_new_tensor_3d(probe_ctx.get(), GGML_TYPE_F32,
+                        experts->ne[0], is_dn ? n_used_max : 1, n_tokens);
+                if (!ggml_backend_supports_op(be, ggml_mul_mat_id(probe_ctx.get(), experts, b, probe_ids))) {
+                    out_reject_reason = LLAMA_MOE_VR_GRAPH;
+                    return false;
+                }
+            }
+        }
+        if (n_routed <= 0) {
+            out_reject_reason = LLAMA_MOE_VR_OTHER;
+            return false;
+        }
+        return true;
+    }
+
     int32_t og_exact_vstage_slots() const {
         return (og_pf_k == 0 && n_pf >= n_vstage) ? n_vstage : 0;
     }
@@ -2217,8 +2302,11 @@ struct llama_moe_cache::impl {
             } else if (reason == LLAMA_MOE_VR_VSTAGE) {
                 LLAMA_LOG_WARN("llama_moe_cache: [NANO-EXACT-PF-VERIFY] fallback to ordinary demand: verify width=%d (guaranteed=%d, worst-case spec=%d > vstage=%d; raise LLAMA_NANO_EXACT_PF_VSTAGE to cover; excluded from acceptance-aware stats)\n",
                         n_tokens, n_guaranteed, (n_tokens - n_guaranteed) * n_used, og_exact_vstage_slots());
+            } else if (reason == LLAMA_MOE_VR_GRAPH) {
+                LLAMA_LOG_WARN("llama_moe_cache: [NANO-EXACT-PF-VERIFY] fallback to ordinary demand: graph construction fell back on one or more routed layers (width=%d, guaranteed=%d; excluded from acceptance-aware stats)\n",
+                        n_tokens, n_guaranteed);
             } else {
-                LLAMA_LOG_WARN("llama_moe_cache: [NANO-EXACT-PF-VERIFY] fallback to ordinary demand: unsupported verify batch shape/mode (width=%d, guaranteed=%d; excluded from acceptance-aware stats)\n",
+                LLAMA_LOG_WARN("llama_moe_cache: [NANO-EXACT-PF-VERIFY] fallback to ordinary demand: unsupported verify batch shape/mode/capacity (width=%d, guaranteed=%d; excluded from acceptance-aware stats)\n",
                         n_tokens, n_guaranteed);
             }
         }
@@ -5795,6 +5883,11 @@ bool llama_moe_cache::og_exact_verify_enabled() const {
 
 bool llama_moe_cache::og_exact_verify_active(int32_t il) const {
     return pimpl->og_exact_verify_active(il);
+}
+
+bool llama_moe_cache::og_exact_verify_preflight(int32_t n_tokens, int32_t n_skip_prefix, int32_t n_guaranteed,
+        int32_t n_used_max, bool is_replay, int32_t & out_reject_reason) const {
+    return pimpl->og_exact_verify_preflight(n_tokens, n_skip_prefix, n_guaranteed, n_used_max, is_replay, out_reject_reason);
 }
 
 int32_t llama_moe_cache::og_exact_vstage_slots() const {

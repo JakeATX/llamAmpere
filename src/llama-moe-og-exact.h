@@ -321,8 +321,38 @@ struct llama_moe_og_verify_stats {
     uint64_t reconciled_bytes   = 0;
     uint64_t unsupported_width  = 0; // n_tokens * n_used > GGML_MOE_OG_MAX_IDS (e.g. width 7-8 on Nano)
     uint64_t unsupported_vstage = 0; // worst-case speculative misses > vstage_slots (e.g. width 5-6 at default 30)
-    uint64_t unsupported_other  = 0; // multi-sequence, split ubatch, or insufficient live slots
+    uint64_t unsupported_other  = 0; // multi-sequence, split ubatch, max_batch, or insufficient layer slot cap
+    uint64_t unsupported_graph  = 0; // graph-construction fallback after preflight passed
 };
+
+// Should-Fix #1: exact per-layer capacity predicate shared by verify preflight and get_slot_map().
+// Mirrors get_slot_map(): n_tokens <= max_batch && min(n_tokens * n_expert_used, ep_lim) <= n_cap,
+// plus live permanent-slot headroom for guaranteed/replay rows.
+static inline bool llama_moe_og_verify_layer_fits(
+        int64_t n_tokens,
+        int64_t n_expert_used,
+        int64_t ep_lim,
+        int32_t max_batch,
+        int32_t n_cap,
+        int32_t live_slots,
+        int32_t vstage_slots,
+        bool    is_replay) {
+    if (n_tokens <= 0 || n_expert_used <= 0 || ep_lim <= 0 || max_batch <= 0 || n_cap <= 0 || live_slots <= 0) {
+        return false;
+    }
+    if (n_tokens > max_batch) {
+        return false;
+    }
+    const int64_t total_ids = n_tokens * n_expert_used;
+    const int64_t needed    = std::min<int64_t>(total_ids, ep_lim);
+    if (needed > n_cap) {
+        return false;
+    }
+    const int64_t min_perm = is_replay
+            ? needed
+            : std::max<int64_t>(0, total_ids - std::max<int32_t>(0, vstage_slots));
+    return min_perm <= live_slots;
+}
 
 // Blocker #5/#6: separate per-sequence armed verify/replay requests, active submitted owner, and detached
 // pending transactions (each stamped with an explicit monotonic caller-held generation token).
@@ -348,7 +378,8 @@ enum llama_moe_verify_reject_reason : int32_t {
     LLAMA_MOE_VR_NONE   = 0,
     LLAMA_MOE_VR_WIDTH  = 1, // exceeds GGML_MOE_OG_MAX_IDS (64)
     LLAMA_MOE_VR_VSTAGE = 2, // exceeds temporary staging slot budget
-    LLAMA_MOE_VR_OTHER  = 3, // multi-seq / multi-ubatch / shape mismatch / live slots too small
+    LLAMA_MOE_VR_OTHER  = 3, // multi-seq / multi-ubatch / shape / max_batch / per-layer slot cap mismatch
+    LLAMA_MOE_VR_GRAPH  = 4, // graph-construction fallback despite preflight passing
 };
 
 struct llama_moe_verify_tx_tracker {
@@ -406,7 +437,9 @@ struct llama_moe_verify_tx_tracker {
             int32_t                      vstage_slots,
             int32_t                      min_live_slots,
             llama_moe_verify_submitted & out_pending,
-            int32_t                    & out_reject_reason) {
+            int32_t                    & out_reject_reason,
+            bool                         cache_preflight_ok     = true,
+            int32_t                      cache_preflight_reason = LLAMA_MOE_VR_NONE) {
         out_pending       = {};
         out_reject_reason = LLAMA_MOE_VR_NONE;
         if (!single_ubatch_decode || !single_seq || n_seqs_unq != 1 || seq_ids_unq == nullptr) {
@@ -441,11 +474,11 @@ struct llama_moe_verify_tx_tracker {
             out_pending.n_total       = armed.n_total;
             out_pending.is_replay     = true;
             const int64_t total_ids = (int64_t) n_tokens * n_expert_used;
-            if (eligible_base && n_tokens >= 2 && n_tokens <= 8 && total_ids <= GGML_MOE_OG_MAX_IDS &&
+            if (eligible_base && cache_preflight_ok && n_tokens >= 2 && n_tokens <= 8 && total_ids <= GGML_MOE_OG_MAX_IDS &&
                     vstage_slots > 0 && (min_live_slots < 0 || total_ids - vstage_slots <= min_live_slots)) {
                 return armed.n_guaranteed; // fits narrow EXACT_VERIFY
             }
-            return 0; // wide replay executes via host copy()/og_serve() and reconciles sequentially at commit
+            return 0; // wide/fallback replay executes via host copy()/og_serve() and reconciles sequentially at commit
         }
 
         if (!eligible_base || n_tokens != armed.n_total || armed.n_skip_prefix < 0 || armed.n_guaranteed < 1 ||
@@ -466,6 +499,11 @@ struct llama_moe_verify_tx_tracker {
         }
         if (min_live_slots >= 0 && total_ids - vstage_slots > min_live_slots) {
             out_reject_reason = LLAMA_MOE_VR_OTHER;
+            return 0;
+        }
+        if (!cache_preflight_ok) {
+            out_reject_reason = (cache_preflight_reason != LLAMA_MOE_VR_NONE)
+                    ? cache_preflight_reason : LLAMA_MOE_VR_OTHER;
             return 0;
         }
         out_pending.active        = true;

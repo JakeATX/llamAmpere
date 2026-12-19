@@ -1045,7 +1045,8 @@ void llama_moe_og_exact_log_summary(const ggml_moe_og_exact_stats * stats) {
 }
 
 void llama_moe_og_verify_log_summary(const llama_moe_og_verify_stats & stats) {
-    const uint64_t unsup_total = stats.unsupported_width + stats.unsupported_vstage + stats.unsupported_other;
+    const uint64_t unsup_total = stats.unsupported_width + stats.unsupported_vstage +
+            stats.unsupported_other + stats.unsupported_graph;
     if (stats.lookups == 0 && unsup_total == 0) {
         return;
     }
@@ -1062,7 +1063,7 @@ void llama_moe_og_verify_log_summary(const llama_moe_og_verify_stats & stats) {
             "uniq_hits=%llu/%llu (%.2f%%, guar=%llu spec=%llu) "
             "misses=%llu (admit_guar=%llu staged_spec=%llu [%.1f%%] overflow=%llu) "
             "copied_bytes=%llu (%.1f MiB) reconciled=%llu (%.1f MiB) "
-            "unsupported_fallback=%llu (width=%llu vstage=%llu other=%llu)\n",
+            "unsupported_fallback=%llu (width=%llu vstage=%llu graph=%llu other=%llu)\n",
             (unsigned long long) stats.lookups,
             avg_rows,
             (unsigned long long) stats.committed_rounds,
@@ -1085,5 +1086,6 @@ void llama_moe_og_verify_log_summary(const llama_moe_og_verify_stats & stats) {
             (unsigned long long) unsup_total,
             (unsigned long long) stats.unsupported_width,
             (unsigned long long) stats.unsupported_vstage,
+            (unsigned long long) stats.unsupported_graph,
             (unsigned long long) stats.unsupported_other);
 }

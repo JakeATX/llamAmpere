@@ -9574,14 +9574,30 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch &     ubatch
         spec_leaf_hits++;
         use_ubatch_copy = true;
     }
-    // fork (NANO-EXACT-PF B5/S2/Blocker #5/#6): bind verification strictly to a complete single-ubatch,
-    // single-sequence decode, preserving each round's explicit generation token (completely inert when verify is off).
+    // fork (NANO-EXACT-PF B5/S2/Blocker #5/#6/Should-Fix #1): bind verification strictly to a complete single-ubatch,
+    // single-sequence decode after preflighting every cached routed layer against get_slot_map()/max_batch/banks.
     llama_moe_verify_submitted verify_pending_this_ubatch;
     if (moe_cache != nullptr && moe_cache->og_exact_verify_enabled() && !moe_verify_tx.armed_by_seq.empty()) {
         int32_t reject_reason = LLAMA_MOE_VR_NONE;
         const bool single_seq = (ubatch_in.n_seqs == 1 && ubatch_in.n_seqs_unq == 1);
         const bool eligible_base = !b1_cur.active && mctx != nullptr && !ubatch_in.is_mixed();
         const int32_t n_used_max = (int32_t) model.hparams.n_expert_used_max();
+        bool    cache_preflight_ok     = true;
+        int32_t cache_preflight_reason = LLAMA_MOE_VR_NONE;
+        int32_t armed_guar             = 1;
+        if (allow_moe_verify && single_seq && eligible_base && ubatch_in.seq_id_unq != nullptr) {
+            const auto ait = moe_verify_tx.armed_by_seq.find(ubatch_in.seq_id_unq[0]);
+            if (ait != moe_verify_tx.armed_by_seq.end()) {
+                armed_guar = ait->second.n_guaranteed;
+                cache_preflight_ok = moe_cache->og_exact_verify_preflight(
+                        (int32_t) ubatch_in.n_tokens,
+                        ait->second.n_skip_prefix,
+                        ait->second.n_guaranteed,
+                        n_used_max,
+                        ait->second.is_replay,
+                        cache_preflight_reason);
+            }
+        }
         const int32_t eff_vguar = moe_verify_tx.bind_ubatch(
                 allow_moe_verify,
                 single_seq,
@@ -9593,7 +9609,9 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch &     ubatch
                 moe_cache->og_exact_vstage_slots(),
                 moe_cache->og_exact_min_live_slots(),
                 verify_pending_this_ubatch,
-                reject_reason);
+                reject_reason,
+                cache_preflight_ok,
+                cache_preflight_reason);
         if (eff_vguar > 0) {
             if (!use_ubatch_copy) {
                 ubatch_leaf = ubatch_in;
@@ -9603,7 +9621,7 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch &     ubatch
             ubatch_leaf.verify_skip_prefix = verify_pending_this_ubatch.n_skip_prefix;
             ubatch_leaf.verify_is_replay   = verify_pending_this_ubatch.is_replay;
         } else if (reject_reason != LLAMA_MOE_VR_NONE) {
-            moe_cache->og_exact_verify_note_unsupported(reject_reason, (int32_t) ubatch_in.n_tokens, 1, n_used_max);
+            moe_cache->og_exact_verify_note_unsupported(reject_reason, (int32_t) ubatch_in.n_tokens, armed_guar, n_used_max);
         }
     }
     const llama_ubatch & ubatch = use_ubatch_copy ? ubatch_leaf : ubatch_in;
@@ -10238,8 +10256,18 @@ build_graph:
                     (long long) llama_host_lite1_rows(), ubatch.n_tokens);
         }
     }
-    if (verify_pending_this_ubatch.active && (res->moe_verify_emitted || verify_pending_this_ubatch.is_replay)) {
-        moe_verify_pending_submit = verify_pending_this_ubatch;
+    if (verify_pending_this_ubatch.active) {
+        const bool graph_fallback = !res->moe_verify_emitted || res->moe_verify_fallback_layers > 0;
+        if (!verify_pending_this_ubatch.is_replay && graph_fallback && moe_cache != nullptr) {
+            moe_cache->og_exact_verify_note_unsupported(
+                    LLAMA_MOE_VR_GRAPH,
+                    (int32_t) ubatch.n_tokens,
+                    verify_pending_this_ubatch.n_guaranteed,
+                    (int32_t) model.hparams.n_expert_used_max());
+        }
+        if (res->moe_verify_emitted || verify_pending_this_ubatch.is_replay) {
+            moe_verify_pending_submit = verify_pending_this_ubatch;
+        }
     }
     const auto status = graph_compute(res->get_gf(), ubatch.n_tokens > 1, cpu_lite);
     moe_verify_pending_submit = {};
