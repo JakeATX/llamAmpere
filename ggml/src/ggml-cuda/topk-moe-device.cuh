@@ -140,8 +140,8 @@ __device__ void group_mask_warp_inplace(float (&vals)[experts_per_thread], const
 // lowest expert id. The key below orders floats the way '>' does (-0 and +0 share a key, NaN never gets here: it is
 // sanitized to -FLT_MAX first), so max key + min expert id among the lanes holding it is the same expert, bit for bit.
 static __device__ __forceinline__ unsigned int topk_redux_key(const float v) {
-    unsigned int u = __float_as_uint(v);
-    u = u == 0x80000000u ? 0u : u;
+    // Use the butterfly's FP comparison so flush-to-zero builds also tie subnormal scores with zero.
+    const unsigned int u = v == 0.0f ? 0u : __float_as_uint(v);
     return (u & 0x80000000u) ? ~u : (u | 0x80000000u);
 }
 
@@ -257,22 +257,22 @@ static __device__ void topk_moe_row(float (&wt)[(n_experts > WARP_SIZE) ? n_expe
                 }
             }
 
-            if (redux && TOPK_REDUX_AVAILABLE) {
+            if constexpr (redux && TOPK_REDUX_AVAILABLE) {
                 const int win = topk_redux_argmax(max_val_s, max_expert);
                 max_val    = __shfl_sync(0xFFFFFFFF, max_val, win & (WARP_SIZE - 1), WARP_SIZE);
                 max_expert = win;
             } else {
 #pragma unroll
-            for (int mask = WARP_SIZE / 2; mask > 0; mask /= 2) {
-                const float val    = __shfl_xor_sync(0xFFFFFFFF, max_val, mask, WARP_SIZE);
-                const float val_s  = __shfl_xor_sync(0xFFFFFFFF, max_val_s, mask, WARP_SIZE);
-                const int   expert = __shfl_xor_sync(0xFFFFFFFF, max_expert, mask, WARP_SIZE);
-                if (val_s > max_val_s || (val_s == max_val_s && expert < max_expert)) {
-                    max_val    = val;
-                    max_val_s  = val_s;
-                    max_expert = expert;
-                }
-            }
+                    for (int mask = WARP_SIZE / 2; mask > 0; mask /= 2) {
+                        const float val    = __shfl_xor_sync(0xFFFFFFFF, max_val, mask, WARP_SIZE);
+                        const float val_s  = __shfl_xor_sync(0xFFFFFFFF, max_val_s, mask, WARP_SIZE);
+                        const int   expert = __shfl_xor_sync(0xFFFFFFFF, max_expert, mask, WARP_SIZE);
+                        if (val_s > max_val_s || (val_s == max_val_s && expert < max_expert)) {
+                            max_val    = val;
+                            max_val_s  = val_s;
+                            max_expert = expert;
+                        }
+                    }
             }
 
             if ((max_expert & (WARP_SIZE - 1)) == threadIdx.x) {
@@ -288,7 +288,7 @@ static __device__ void topk_moe_row(float (&wt)[(n_experts > WARP_SIZE) ? n_expe
                 }
             }
 
-            if (redux && TOPK_REDUX_AVAILABLE) {
+            if constexpr (redux && TOPK_REDUX_AVAILABLE) {
                 const int win = topk_redux_argmax(max_val, max_expert);
                 max_val    = __shfl_sync(0xFFFFFFFF, max_val, win & (WARP_SIZE - 1), WARP_SIZE);
                 max_expert = win;

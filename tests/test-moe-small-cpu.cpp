@@ -18,8 +18,7 @@ static uint32_t f2u(float f) { uint32_t u; std::memcpy(&u, &f, 4); return u; }
 static float    u2f(uint32_t u) { float f; std::memcpy(&f, &u, 4); return f; }
 
 static uint32_t redux_key(float v) {
-    uint32_t u = f2u(v);
-    u = u == 0x80000000u ? 0u : u;
+    const uint32_t u = v == 0.0f ? 0u : f2u(v);
     return (u & 0x80000000u) ? ~u : (u | 0x80000000u);
 }
 
@@ -53,6 +52,11 @@ static cand redux(const std::vector<cand> & c) {
 static std::vector<int> select(const std::vector<float> & s0, int n_used, bool use_redux) {
     const int E = (int) s0.size(), ept = E / 32;
     std::vector<float> s = s0;
+    for (float & score : s) {
+        if (std::isnan(score)) {
+            score = -FLT_MAX;
+        }
+    }
     std::vector<int> out;
     for (int k = 0; k < n_used; ++k) {
         std::vector<cand> c(32);
@@ -122,6 +126,21 @@ int main() {
         const int n_used = 1 + it % 32;
         if (select(s, n_used, false) != select(s, n_used, true)) {
             if (fails < 5) printf("FAIL selection it %d E %d k %d\n", it, E, n_used);
+            ++fails;
+        }
+        ++n_sel;
+    }
+    // Force the exceptional values to win, including the baseline's repeated id after all scores become -inf.
+    std::vector<float> edge(512, -INFINITY);
+    edge[1] = NAN;
+    edge[33] = -FLT_MAX;
+    edge[32] = -0.0f;
+    edge[63] = 0.0f;
+    edge[511] = INFINITY;
+    const std::vector<int> expected = { 511, 32, 63, 1, 33, 0, 0 };
+    for (bool use_redux : {false, true}) {
+        if (select(edge, (int) expected.size(), use_redux) != expected) {
+            printf("FAIL exceptional scores (redux=%d)\n", use_redux);
             ++fails;
         }
         ++n_sel;
