@@ -2010,14 +2010,19 @@ int main() {
                 } else {
                     CHECK(identical(reference, logits));
                     const bool eligible = width <= 6 && stages == 50;
-                    CHECK(llama_moe_verify_commit_v2(ctx, 0, token, width) == eligible);
+                    const int accepted = eligible ? width : width % 2;
                     llama_moe_og_stats st;
+                    if (!eligible) {
+                        CHECK(ctx->get_moe_cache()->og_stats(1, st) && !st.clock && !st.filled);
+                    }
+                    CHECK(llama_moe_verify_commit_v2(ctx, 0, token, accepted));
+                    CHECK(!llama_moe_verify_commit_v2(ctx, 0, token, accepted));
                     CHECK(ctx->get_moe_cache()->og_stats(1, st) && st.slots == 64);
                     CHECK(st.verify.lookups == (uint64_t) eligible);
                     CHECK(st.verify.unsupported_width == (uint64_t) (width > 6));
                     CHECK(st.verify.unsupported_vstage == (uint64_t) (width <= 6 && stages == 30));
                     CHECK(!st.verify.unsupported_other && !st.verify.unsupported_graph && !st.verify.stage_overflow);
-                    CHECK(st.clock == width && st.verify.committed_rows == (eligible ? (uint64_t) width : 0));
+                    CHECK(st.clock == accepted && st.verify.committed_rows == (uint64_t) accepted);
                 }
                 llama_free(ctx);
             }
@@ -2048,7 +2053,8 @@ int main() {
             CHECK(mixed);
             uint64_t tokens[2] = {};
             for (int seq = 0; seq < 2; ++seq) {
-                tokens[seq] = llama_moe_verify_begin_ex(ctx, seq, 1, 1, 2, true);
+                tokens[seq] = accept_b ? llama_moe_verify_begin_ex(ctx, seq, 1, 1, 2, true)
+                                       : llama_moe_verify_begin_v2(ctx, seq, 1, 2);
                 CHECK(tokens[seq]);
                 for (llama_pos pos = 2; pos < 4; ++pos) {
                     const int idx = llama_batch_ext_add_token(mixed, seq, toks[pos + 2 * seq]);
@@ -2058,6 +2064,7 @@ int main() {
             }
             CHECK(llama_process(ctx, LLAMA_PROCESS_TYPE_DECODE, mixed) == 0);
             llama_batch_ext_free(mixed);
+            CHECK(ctx->get_moe_cache()->og_stats(1, st) && st.clock == 2 + accept_b);
             CHECK(llama_moe_verify_commit_v2(ctx, 0, tokens[0], 1));
             CHECK(llama_moe_verify_commit_v2(ctx, 1, tokens[1], 1));
             CHECK(ctx->get_moe_cache()->og_stats(1, st) && st.clock == 4 + accept_b);

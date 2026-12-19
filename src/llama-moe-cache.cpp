@@ -2298,16 +2298,16 @@ struct llama_moe_cache::impl {
         const uint32_t bit = 1u << (uint32_t) (reason & 7);
         if ((verify_unsup_logged.fetch_or(bit, std::memory_order_relaxed) & bit) == 0u) {
             if (reason == LLAMA_MOE_VR_WIDTH) {
-                LLAMA_LOG_WARN("llama_moe_cache: [NANO-EXACT-PF-VERIFY] fallback to ordinary demand: verify width=%d x top-%d=%d exceeds %d-ID ONEGRAPH limit (excluded from acceptance-aware stats)\n",
+                LLAMA_LOG_WARN("llama_moe_cache: [NANO-EXACT-PF-VERIFY] verification fallback, verify width=%d x top-%d=%d exceeds %d-ID ONEGRAPH limit\n",
                         n_tokens, n_used, n_tokens * n_used, GGML_MOE_OG_MAX_IDS);
             } else if (reason == LLAMA_MOE_VR_VSTAGE) {
-                LLAMA_LOG_WARN("llama_moe_cache: [NANO-EXACT-PF-VERIFY] fallback to ordinary demand: verify width=%d (guaranteed=%d, worst-case spec=%d > vstage=%d; raise LLAMA_NANO_EXACT_PF_VSTAGE to cover; excluded from acceptance-aware stats)\n",
+                LLAMA_LOG_WARN("llama_moe_cache: [NANO-EXACT-PF-VERIFY] verification fallback, verify width=%d (guaranteed=%d, worst-case spec=%d > vstage=%d, raise LLAMA_NANO_EXACT_PF_VSTAGE to cover)\n",
                         n_tokens, n_guaranteed, (n_tokens - n_guaranteed) * n_used, og_exact_vstage_slots());
             } else if (reason == LLAMA_MOE_VR_GRAPH) {
-                LLAMA_LOG_WARN("llama_moe_cache: [NANO-EXACT-PF-VERIFY] fallback to ordinary demand: graph construction fell back on one or more routed layers (width=%d, guaranteed=%d; excluded from acceptance-aware stats)\n",
+                LLAMA_LOG_WARN("llama_moe_cache: [NANO-EXACT-PF-VERIFY] verification fallback, graph construction fell back on one or more routed layers (width=%d, guaranteed=%d)\n",
                         n_tokens, n_guaranteed);
             } else {
-                LLAMA_LOG_WARN("llama_moe_cache: [NANO-EXACT-PF-VERIFY] fallback to ordinary demand: unsupported verify batch shape/mode/capacity (width=%d, guaranteed=%d; excluded from acceptance-aware stats)\n",
+                LLAMA_LOG_WARN("llama_moe_cache: [NANO-EXACT-PF-VERIFY] verification fallback, unsupported verify batch shape/mode/capacity (width=%d, guaranteed=%d)\n",
                         n_tokens, n_guaranteed);
             }
         }

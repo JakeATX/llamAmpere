@@ -492,7 +492,7 @@ struct llama_moe_verify_tx_tracker {
     bool needs_collection(const int32_t * seq_ids, int32_t count, bool eligible, int32_t rows) const {
         for (int32_t i = 0; seq_ids && i < count; ++i) {
             const auto it = armed_by_seq.find(seq_ids[i]);
-            if (it != armed_by_seq.end() && (it->second.is_replay || it->second.n_skip_prefix > 0 || it->second.collected > 0) &&
+            if (it != armed_by_seq.end() &&
                     (!eligible || it->second.collected > 0 || it->second.n_total != rows)) {
                 return true;
             }
@@ -500,7 +500,7 @@ struct llama_moe_verify_tx_tracker {
         return false;
     }
 
-    // An ineligible checkpoint batch keeps its arm until all original route rows have been collected.
+    // Fallback must retain speculative rows too. A checkpoint restore can cancel the entire round.
     int32_t bind_ubatch(
             bool                         single_ubatch_decode,
             bool                         single_seq,
@@ -518,84 +518,49 @@ struct llama_moe_verify_tx_tracker {
             bool                       * collect_routes         = nullptr) {
         out_pending       = {};
         out_reject_reason = LLAMA_MOE_VR_NONE;
-        const bool eligible = single_ubatch_decode && single_seq && n_seqs_unq == 1 && eligible_base && cache_preflight_ok &&
-                n_tokens >= 2 && n_tokens <= 8 && n_expert_used >= 1 && (int64_t) n_tokens * n_expert_used <= GGML_MOE_OG_MAX_IDS &&
-                vstage_slots > 0;
-        const bool collect = needs_collection(seq_ids_unq, n_seqs_unq, eligible, n_tokens);
         if (collect_routes) {
-            *collect_routes = collect;
+            *collect_routes = false;
         }
-        if (collect) {
-            out_reject_reason = cache_preflight_reason != LLAMA_MOE_VR_NONE ? cache_preflight_reason : LLAMA_MOE_VR_OTHER;
-            return 0;
-        }
-        if (!single_ubatch_decode || !single_seq || n_seqs_unq != 1 || seq_ids_unq == nullptr) {
-            if (seq_ids_unq != nullptr && n_seqs_unq > 0) {
-                for (int32_t i = 0; i < n_seqs_unq; ++i) {
-                    if (armed_by_seq.erase(seq_ids_unq[i]) > 0) {
-                        out_reject_reason = LLAMA_MOE_VR_OTHER;
-                    }
-                }
+        auto fallback = [&](int32_t reason) {
+            if (collect_routes) {
+                *collect_routes = true;
             }
+            out_reject_reason = reason;
+            return 0;
+        };
+        const bool eligible = single_ubatch_decode && single_seq && n_seqs_unq == 1 && eligible_base;
+        if (needs_collection(seq_ids_unq, n_seqs_unq, eligible, n_tokens)) {
+            return fallback(LLAMA_MOE_VR_OTHER);
+        }
+        if (!eligible || !seq_ids_unq) {
             return 0;
         }
         const int32_t seq = seq_ids_unq[0];
         const auto it = armed_by_seq.find(seq);
         if (it == armed_by_seq.end()) {
-            return 0; // ordinary single-sequence batch (not armed)
-        }
-        const llama_moe_verify_armed armed = it->second;
-        armed_by_seq.erase(it);
-
-        if (armed.is_replay) {
-            if (n_tokens != armed.n_total || armed.n_skip_prefix < 0 || armed.n_guaranteed < 1 ||
-                    armed.n_skip_prefix + armed.n_guaranteed != n_tokens || n_expert_used < 1) {
-                out_reject_reason = LLAMA_MOE_VR_OTHER;
-                return 0;
-            }
-            out_pending.active        = true;
-            out_pending.seq_id        = seq;
-            out_pending.token         = armed.token;
-            out_pending.n_skip_prefix = armed.n_skip_prefix;
-            out_pending.n_guaranteed  = armed.n_guaranteed;
-            out_pending.n_total       = armed.n_total;
-            out_pending.is_replay     = true;
-            return armed.n_guaranteed;
-        }
-
-        if (!eligible_base || n_tokens != armed.n_total || armed.n_skip_prefix < 0 || armed.n_guaranteed < 1 ||
-                armed.n_skip_prefix + armed.n_guaranteed >= n_tokens ||
-                n_tokens < 2 || n_tokens > 8 || n_expert_used < 1) {
-            out_reject_reason = LLAMA_MOE_VR_OTHER;
             return 0;
+        }
+        const auto & armed = it->second;
+        if (!cache_preflight_ok) {
+            return fallback(cache_preflight_reason != LLAMA_MOE_VR_NONE ? cache_preflight_reason : LLAMA_MOE_VR_OTHER);
+        }
+        if (n_tokens < 2 || n_tokens > 8 || n_expert_used < 1) {
+            return fallback(LLAMA_MOE_VR_OTHER);
         }
         const int64_t total_ids = (int64_t) n_tokens * n_expert_used;
         if (total_ids > GGML_MOE_OG_MAX_IDS) {
-            out_reject_reason = LLAMA_MOE_VR_WIDTH;
-            return 0;
+            return fallback(LLAMA_MOE_VR_WIDTH);
         }
-        const int64_t spec_max = (int64_t) (n_tokens - armed.n_guaranteed) * n_expert_used;
+        const int64_t spec_max = armed.is_replay ? 0 : (int64_t) (n_tokens - armed.n_guaranteed) * n_expert_used;
         if (vstage_slots <= 0 || spec_max > vstage_slots) {
-            out_reject_reason = LLAMA_MOE_VR_VSTAGE;
-            return 0;
+            return fallback(LLAMA_MOE_VR_VSTAGE);
         }
-        if (min_live_slots >= 0 && total_ids - vstage_slots > min_live_slots) {
-            out_reject_reason = LLAMA_MOE_VR_OTHER;
-            return 0;
+        if (!armed.is_replay && min_live_slots >= 0 && total_ids - vstage_slots > min_live_slots) {
+            return fallback(LLAMA_MOE_VR_OTHER);
         }
-        if (!cache_preflight_ok) {
-            out_reject_reason = (cache_preflight_reason != LLAMA_MOE_VR_NONE)
-                    ? cache_preflight_reason : LLAMA_MOE_VR_OTHER;
-            return 0;
-        }
-        out_pending.active        = true;
-        out_pending.seq_id        = seq;
-        out_pending.token         = armed.token;
-        out_pending.n_skip_prefix = armed.n_skip_prefix;
-        out_pending.n_guaranteed  = armed.n_guaranteed;
-        out_pending.n_total       = armed.n_total;
-        out_pending.is_replay     = false;
-        return armed.n_guaranteed;
+        out_pending = { true, seq, armed.token, armed.n_skip_prefix, armed.n_guaranteed, armed.n_total, armed.is_replay };
+        armed_by_seq.erase(it);
+        return out_pending.n_guaranteed;
     }
 
     void mark_submitted(const llama_moe_verify_submitted & pending) {

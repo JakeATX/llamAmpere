@@ -10284,7 +10284,7 @@ build_graph:
         moe_cache->og_check_result();
         moe_cache->og_exact_verify_detach(-1, 0);
         if (status == GGML_STATUS_SUCCESS && !moe_verify_collect(ubatch, *res)) {
-            LLAMA_LOG_ERROR("%s: incomplete expert routes for checkpoint replay\n", __func__);
+            LLAMA_LOG_ERROR("%s: incomplete expert routes for verification fallback\n", __func__);
             ret = GGML_STATUS_FAILED;
             return nullptr;
         }

@@ -888,10 +888,13 @@ int main() {
         const uint64_t t1_a = tx.arm(/*seq=*/1, 1, 3);
         CHECK(t0_a == 1 && t1_a == 2 && tx.armed_by_seq.size() == 2);
 
-        // 9b. Multi-sequence ubatch containing both {0, 1} disarms both and does NOT enter verify
+        // 9b. Both owners must survive a mixed batch until the caller settles each sequence.
         const int32_t multi_seqs[2] = { 0, 1 };
-        CHECK(tx.bind_ubatch(true, false, multi_seqs, 2, 7, true, 10, 30, 128, pend, rej) == 0);
-        CHECK(!pend.active && rej == LLAMA_MOE_VR_OTHER && tx.armed_by_seq.empty());
+        bool collect = false;
+        CHECK(tx.bind_ubatch(true, false, multi_seqs, 2, 7, true, 10, 30, 128, pend, rej, true, LLAMA_MOE_VR_NONE, &collect) == 0);
+        CHECK(collect && !pend.active && rej == LLAMA_MOE_VR_OTHER && tx.armed_by_seq.size() == 2);
+        CHECK(tx.prepare_commit(0, t0_a, 0, sub, det) && !sub.active);
+        CHECK(tx.prepare_commit(1, t1_a, 0, sub, det) && !sub.active);
 
         // 9c. Slot 1 arms & submits; Slot 0 reset/unrelated commit MUST BE REJECTED without disturbing Slot 1!
         const uint64_t t1_b = tx.arm(1, 1, 3);
@@ -922,7 +925,7 @@ int main() {
         const int32_t seq0[1] = { 0 };
         CHECK(tx.arm(0, 1, 5) > 0);
         CHECK(tx.bind_ubatch(true, true, seq0, 1, 5, true, 10, 30, 128, pend, rej) == 0);
-        CHECK(!pend.active && rej == LLAMA_MOE_VR_VSTAGE);
+        CHECK(!pend.active && rej == LLAMA_MOE_VR_VSTAGE && tx.armed_by_seq.count(0) == 1);
         const uint64_t t0_c = tx.arm(0, 1, 5);
         CHECK(tx.bind_ubatch(true, true, seq0, 1, 5, true, 10, 50, 128, pend, rej) == 1);
         CHECK(pend.active && pend.token == t0_c && rej == LLAMA_MOE_VR_NONE);
@@ -932,13 +935,15 @@ int main() {
 
         CHECK(tx.arm(0, 1, 7) > 0);
         CHECK(tx.bind_ubatch(true, true, seq0, 1, 7, true, 10, 64, 128, pend, rej) == 0);
-        CHECK(!pend.active && rej == LLAMA_MOE_VR_WIDTH);
+        CHECK(!pend.active && rej == LLAMA_MOE_VR_WIDTH && tx.armed_by_seq.count(0) == 1);
 
         // 9e. Blocker #5: Multi-ubatch decode rejection (Slot A single-seq ubatch inside a multi-ubatch decode!)
         const uint64_t t_multi = tx.arm(0, 1, 4);
         CHECK(t_multi > 0);
         CHECK(tx.bind_ubatch(/*single_ubatch_decode=*/false, true, seq0, 1, 4, true, 10, 30, 128, pend, rej) == 0);
-        CHECK(!pend.active && rej == LLAMA_MOE_VR_OTHER && tx.armed_by_seq.count(0) == 0);
+        CHECK(!pend.active && rej == LLAMA_MOE_VR_OTHER && tx.armed_by_seq.at(0).token == t_multi);
+        CHECK(!tx.prepare_commit(0, t_multi, 1, sub, det));
+        CHECK(tx.prepare_commit(0, t_multi, 0, sub, det));
 
         // 9f & 9g. Blocker #5: Intervening graph B runs after Slot A submits verify -> ZERO inferred acceptance!
         //   Verify BOTH subsequent A cancel commit(0) (0 anchor credit, bit-identical to B-only demand)
