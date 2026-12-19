@@ -54,6 +54,32 @@ extern "C" {
 #define GGML_MOE_OG_EXACT_FLAG_PROJ_PIPE    1 // projection-level pipelining (up/gate -> ev_up_done, down -> ev_done)
 #define GGML_MOE_OG_EXACT_FLAG_SYNC_LOWERED 2 // Blocker #4: interval crossed a scheduler split -> synchronous main-stream execution
 
+// op_params[9] metadata encoding for GGML_MOE_OG_MODE_EXACT_VERIFY (shared dispatch predicate)
+#define GGML_MOE_OG_VERIFY_META_SKIP_MASK   0x0000FFFF
+#define GGML_MOE_OG_VERIFY_META_REPLAY_BIT  0x00010000
+#define GGML_MOE_OG_VERIFY_META_VALID_MASK  (GGML_MOE_OG_VERIFY_META_SKIP_MASK | GGML_MOE_OG_VERIFY_META_REPLAY_BIT)
+
+static inline int32_t ggml_moe_og_verify_pack_meta(int32_t n_skip_prefix, int is_replay) {
+    return (n_skip_prefix & GGML_MOE_OG_VERIFY_META_SKIP_MASK) |
+           (is_replay ? GGML_MOE_OG_VERIFY_META_REPLAY_BIT : 0);
+}
+
+static inline int ggml_moe_og_verify_shape_valid(
+        int64_t n_rows,
+        int32_t n_guaranteed,
+        int32_t replay_meta) {
+    if ((replay_meta & ~GGML_MOE_OG_VERIFY_META_VALID_MASK) != 0) {
+        return 0;
+    }
+    const int32_t n_skip    = replay_meta & GGML_MOE_OG_VERIFY_META_SKIP_MASK;
+    const int     is_replay = (replay_meta & GGML_MOE_OG_VERIFY_META_REPLAY_BIT) != 0;
+    if (n_rows < 2 || n_rows > GGML_MOE_OG_MAX_IDS || n_guaranteed < 1) {
+        return 0;
+    }
+    const int64_t sum = (int64_t) n_skip + (int64_t) n_guaranteed;
+    return is_replay ? (sum == n_rows) : (sum < n_rows);
+}
+
 // Counters for exact router-first overlapped miss copy (LLAMA_NANO_EXACT_PF=1), stored in device VRAM
 // (read back once at teardown; zero per-layer PCIe traffic or system fences). Optional timing & arrival
 // counters are gated behind LLAMA_NANO_EXACT_PF_PROFILE=1 (default off, avoiding 56 arrival markers/tok).

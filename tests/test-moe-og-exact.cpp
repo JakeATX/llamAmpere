@@ -151,6 +151,7 @@ struct prod_cache_harness {
         int32_t n_rows       = 0;
         int32_t n_guaranteed = 1;
         int32_t n_used       = 0;
+        int32_t skip         = 0;
         int32_t ids[GGML_MOE_OG_MAX_IDS] = {};
     };
 
@@ -331,6 +332,7 @@ struct prod_cache_harness {
                     sr.n_rows       = nrows_b;
                     sr.n_guaranteed = n_guar;
                     sr.n_used       = rec.n_used;
+                    sr.skip         = n_skip;
                     memcpy(sr.ids, rec.ids, (size_t) rec.n_ids * sizeof(int32_t));
                     pending_steps.push_back(sr);
 
@@ -375,7 +377,7 @@ struct prod_cache_harness {
             std::vector<moe_cache_lru::verify_replay_step> steps;
             steps.reserve(pending_steps.size());
             for (const auto & sr : pending_steps) {
-                steps.push_back({ sr.ci, true, sr.n_rows, sr.n_guaranteed, sr.n_used, sr.ids });
+                steps.push_back({ sr.ci, true, sr.n_rows, sr.n_guaranteed, sr.n_used, sr.ids, sr.skip });
             }
             std::vector<moe_cache_lru::bank_reconcile_op> ops;
             bool map_changed = false;
@@ -501,7 +503,7 @@ int main() {
         CHECK(d_ring != nullptr);
 
         // Backend supports_op negative validation
-        ggml_init_params gp = { 48 * ggml_tensor_overhead(), nullptr, true };
+        ggml_init_params gp = { 64 * ggml_tensor_overhead(), nullptr, true };
         ggml_context * gctx = ggml_init(gp);
         CHECK(gctx != nullptr);
         ggml_tensor * ids_ok   = ggml_new_tensor_1d(gctx, GGML_TYPE_I32, 10);
@@ -539,8 +541,23 @@ int main() {
 
         ggml_tensor * bad_ver = llama_moe_og_exact_build_verify(gctx, vids_ok, map_ok, ctrl_128, d_ring, 0, 0, 64, 10, 5000, 1, bank_ok);
         CHECK(bad_ver && ggml_backend_dev_supports_op(dev, bad_ver));
-        ((int32_t *) bad_ver->op_params)[8] = 2; // n_guaranteed == n_rows -> reject
+        ((int32_t *) bad_ver->op_params)[8] = 2; // ordinary verify n_guaranteed == n_rows -> reject
         CHECK(!ggml_backend_dev_supports_op(dev, bad_ver));
+
+        ggml_tensor * ok_rep0 = llama_moe_og_exact_build_verify(gctx, vids_ok, map_ok, ctrl_128, d_ring, 0, 0, 64, 10, 5000, 2, bank_ok, nullptr, nullptr, /*n_skip_prefix=*/0, /*is_replay=*/true);
+        CHECK(ok_rep0 && ggml_backend_dev_supports_op(dev, ok_rep0));
+        ggml_tensor * ok_rep1 = llama_moe_og_exact_build_verify(gctx, vids_ok, map_ok, ctrl_128, d_ring, 0, 0, 64, 10, 5000, 1, bank_ok, nullptr, nullptr, /*n_skip_prefix=*/1, /*is_replay=*/true);
+        CHECK(ok_rep1 && ggml_backend_dev_supports_op(dev, ok_rep1));
+        ((int32_t *) ok_rep0->op_params)[9] |= (1 << 20); // reserved bit in op_params[9] -> reject!
+        CHECK(!ggml_backend_dev_supports_op(dev, ok_rep0));
+        ((int32_t *) ok_rep0->op_params)[9] = ggml_moe_og_verify_pack_meta(0, 1); // restore legal replay
+        CHECK(ggml_backend_dev_supports_op(dev, ok_rep0));
+        ggml_tensor * pf_ids2d  = ggml_new_tensor_2d(gctx, GGML_TYPE_I32, 10, 2);
+        ggml_tensor * pf_bank3d = ggml_new_tensor_3d(gctx, GGML_TYPE_F32, 32, 16, 64);
+        ggml_tensor * pf_exps[1] = { pf_bank3d };
+        const uint8_t pf_is_dn[1] = { 1 };
+        CHECK( llama_moe_og_exact_preflight_layer_ops(main_b, gctx, ok_rep0, pf_ids2d, pf_exps, pf_is_dn, 1));
+        CHECK(!llama_moe_og_exact_preflight_layer_ops(main_b, gctx, bad_ver, pf_ids2d, pf_exps, pf_is_dn, 1));
 
         ggml_free(gctx);
         v2_unbind(d_ring);
@@ -1579,7 +1596,95 @@ int main() {
             }
             CHECK(check_replays(verify_replays));
         }
-        printf("ok 7: Blocker #7 GPU MTP verify (A-vs-B victim, widths 2..6 @ 30/50 stages, 0/partial/full acc, bank+map parity) passed\n");
+        // Alternate verify and both replay variants with identical dimensions.
+        {
+            constexpr int32_t V_EXP = 64, V_SLOTS = 16, V_VSTAGE = 12, V_USED = 4, V_DIM = 128;
+            const int32_t dims[1] = { V_DIM };
+            prod_cache_harness h;
+            CHECK(h.init(main_b, buft, host_buft, 1, V_EXP, V_SLOTS, V_VSTAGE, 1, dims, nullptr, /*exact=*/true));
+            moe_cache_lru ref_lru;
+            ref_lru.init(1, V_EXP, V_SLOTS);
+            std::vector<std::vector<int32_t>> ref_sm(1, std::vector<int32_t>(V_EXP, ref_lru.empty));
+            ref_lru.slot_map[0] = ref_sm[0].data();
+            auto no_cpu = [](size_t) { return (size_t) 0; };
+
+            ggml_init_params ip = { 4 * ggml_tensor_overhead(), nullptr, true };
+            ggml_context * ctx_i = ggml_init(ip);
+            ggml_tensor * vids_t = ggml_new_tensor_1d(ctx_i, GGML_TYPE_I32, 2 * V_USED);
+            ggml_backend_buffer_t bi = ggml_backend_alloc_ctx_tensors_from_buft(ctx_i, buft);
+            CHECK(bi != nullptr);
+
+            struct vcase_cfg { int32_t guar; int32_t skip; bool is_replay; int32_t n_acc; };
+            const vcase_cfg vcases[3] = {
+                { 1, 0, false, 1 }, // ordinary verify (2 rows, 1 guar, 1 spec)
+                { 2, 0, true,  2 }, // zero-skip replay (2 rows, 2 guar, 0 skip)
+                { 1, 1, true,  1 }, // skip-prefix replay (2 rows, 1 skip, 1 newly accepted)
+            };
+
+            ggml_init_params gp = { 48 * ggml_tensor_overhead() + 3 * ggml_graph_overhead(), nullptr, true };
+            ggml_context * gctx = ggml_init(gp);
+            ggml_cgraph  * gfs[3]   = {};
+            ggml_tensor  * vrows[3] = {};
+            ggml_gallocr_t gas[3]   = {};
+            for (int c = 0; c < 3; ++c) {
+                ggml_tensor * vs = h.og->exact_verify(gctx, vids_t, 0, 0, V_SLOTS, V_USED,
+                        vcases[c].guar, h.banks[0], nullptr, nullptr, vcases[c].skip, vcases[c].is_replay);
+                CHECK(vs != nullptr && ggml_backend_dev_supports_op(dev, vs));
+                vrows[c] = ggml_get_rows(gctx, h.banks[0], vs);
+                ggml_set_output(vs);
+                ggml_set_output(vrows[c]);
+                gfs[c] = ggml_new_graph(gctx);
+                ggml_build_forward_expand(gfs[c], vs);
+                ggml_build_forward_expand(gfs[c], vrows[c]);
+                gas[c] = ggml_gallocr_new(buft);
+                CHECK(ggml_gallocr_alloc_graph(gas[c], gfs[c]));
+            }
+
+            std::vector<float>   got_r((size_t) 2 * V_USED * V_DIM);
+            std::vector<int32_t> dm(V_EXP);
+            uint64_t variant_replays[3] = { 0, 0, 0 };
+            for (int rep = 0; rep < 4; ++rep) {
+                for (int c = 0; c < 3; ++c) {
+                    const int base_e = (rep * 17 + c * 7) % (V_EXP - 8);
+                    const int32_t q[8] = {
+                        base_e + 0, base_e + 1, base_e + 2, base_e + 3,
+                        base_e + 0, base_e + 4, base_e + 5, base_e + 6,
+                    };
+                    ggml_backend_tensor_set(vids_t, q, 0, sizeof(q));
+                    h.og->prepare();
+                    const uint64_t r0 = replay_count();
+                    CHECK(ggml_backend_graph_compute(main_b, gfs[c]) == GGML_STATUS_SUCCESS);
+                    variant_replays[c] += (replay_count() - r0);
+
+                    ggml_backend_tensor_get(vrows[c], got_r.data(), 0, ggml_nbytes(vrows[c]));
+                    for (int i = 0; i < 8; ++i) {
+                        CHECK(memcmp(got_r.data() + (size_t) i * V_DIM,
+                                     (const float *) h.host_ptr[0] + (size_t) q[i] * V_DIM,
+                                     (size_t) V_DIM * sizeof(float)) == 0);
+                    }
+                    h.commit_verify(vcases[c].n_acc);
+                    h.og->prepare();
+                    h.og->check_result();
+
+                    std::vector<moe_cache_lru::fill> rf, rc;
+                    size_t rh = 0;
+                    for (int a = 0; a < vcases[c].n_acc; ++a) {
+                        CHECK(ref_lru.plan(0, q + (vcases[c].skip + a) * V_USED, V_USED, 1, V_USED, 0, no_cpu, rf, rc, rh, true));
+                    }
+                    CHECK(check_lru_equal(h.lru, ref_lru, h.slot_maps, ref_sm));
+                    ggml_backend_tensor_get(h.og->dev_map(), dm.data(), 0, ggml_nbytes(h.og->dev_map()));
+                    CHECK(dm == ref_sm[0]);
+                }
+            }
+            for (int c = 0; c < 3; ++c) {
+                CHECK(check_replays(variant_replays[c]));
+                ggml_gallocr_free(gas[c]);
+            }
+            ggml_free(gctx);
+            ggml_backend_buffer_free(bi);
+            ggml_free(ctx_i);
+        }
+        printf("ok 7: Blocker #7 GPU MTP verify (A-vs-B victim, widths 2..6 @ 30/50 stages, 0/partial/full acc, replay variants, bank+map parity) passed\n");
     }
 
     // -----------------------------------------------------------------------------------------------

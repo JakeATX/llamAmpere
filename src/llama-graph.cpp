@@ -5230,8 +5230,9 @@ llm_graph_moe_cache_slots llm_graph_context::build_moe_cache_slots(
         const int32_t v_guar   = res->get_moe_verify_prefix();
         const int32_t v_skip   = res->get_moe_verify_skip_prefix();
         const bool    v_replay = res->get_moe_verify_is_replay();
-        const bool v_shape_ok = v_guar >= 1 && v_skip >= 0 && n_tokens >= 2 &&
-                (v_replay ? (v_skip + v_guar == n_tokens) : (v_skip + v_guar < n_tokens));
+        const bool v_shape_ok = v_skip >= 0 && v_skip <= GGML_MOE_OG_VERIFY_META_SKIP_MASK &&
+                ggml_moe_og_verify_shape_valid(n_tokens, v_guar,
+                        ggml_moe_og_verify_pack_meta(v_skip, v_replay ? 1 : 0)) != 0;
         const int64_t n_spec_max = (v_shape_ok && !v_replay)
             ? (n_tokens - v_guar) * selected_experts->ne[0] : 0;
         if (v_shape_ok && ubatch.n_seqs_unq == 1 &&

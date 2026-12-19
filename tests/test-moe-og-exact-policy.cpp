@@ -1688,6 +1688,42 @@ int main() {
         CHECK(llama_moe_og_exact_build_verify(ctx, vids_ok, map_ok, ctrl_128, fake_ring, 0, 0, 64, 10, 5000, 0, dn_bank, up_bank) == nullptr); // n_guaranteed == 0
         CHECK(llama_moe_og_exact_build_verify(ctx, vids_ok, map_ok, ctrl_128, fake_ring, 0, 0, 64, 10, 5000, 2, dn_bank, up_bank) == nullptr); // n_guaranteed == n_rows
 
+        CHECK( ggml_moe_og_verify_shape_valid(2, 2, ggml_moe_og_verify_pack_meta(0, 1)) == 1); // legal replay (skip=0, guar=2, n_rows=2)
+        CHECK( ggml_moe_og_verify_shape_valid(2, 1, ggml_moe_og_verify_pack_meta(1, 1)) == 1); // legal replay (skip=1, guar=1, n_rows=2)
+        CHECK( ggml_moe_og_verify_shape_valid(4, 2, ggml_moe_og_verify_pack_meta(2, 1)) == 1); // legal replay (skip=2, guar=2, n_rows=4)
+        CHECK( ggml_moe_og_verify_shape_valid(2, 2, ggml_moe_og_verify_pack_meta(0, 0)) == 0); // ordinary verify n_guar == n_rows rejected
+        CHECK( ggml_moe_og_verify_shape_valid(2, 1, ggml_moe_og_verify_pack_meta(0, 0)) == 1); // ordinary verify n_guar < n_rows accepted
+        CHECK( ggml_moe_og_verify_shape_valid(2, 1, (1 << 20)) == 0);                          // reserved high bits rejected
+        CHECK( ggml_moe_og_verify_shape_valid(2, 1, -1) == 0);                                 // negative / reserved bits rejected
+        ggml_tensor * ver_rep0 = llama_moe_og_exact_build_verify(ctx, vids_ok, map_ok, ctrl_128, fake_ring, 0, 0, 64, 10, 5000, 2, dn_bank, up_bank, nullptr, 0, true);
+        CHECK(ver_rep0 && llama_moe_og_exact_validate_op(ver_rep0));
+        ggml_tensor * ver_rep1 = llama_moe_og_exact_build_verify(ctx, vids_ok, map_ok, ctrl_128, fake_ring, 0, 0, 64, 10, 5000, 1, dn_bank, up_bank, nullptr, 1, true);
+        CHECK(ver_rep1 && llama_moe_og_exact_validate_op(ver_rep1));
+        ((int32_t *) ver_ok->op_params)[9] = (1 << 20); // reserved bit in op_params[9] -> MUST reject!
+        CHECK(!llama_moe_og_exact_validate_op(ver_ok));
+        ((int32_t *) ver_ok->op_params)[9] = -1;        // negative / all high bits set -> MUST reject!
+        CHECK(!llama_moe_og_exact_validate_op(ver_ok));
+        ((int32_t *) ver_ok->op_params)[9] = 0;         // restore valid ordinary verify
+        CHECK(llama_moe_og_exact_validate_op(ver_ok));
+
+        // Prove preflight probes the ACTUAL EXACT_VERIFY op: CPU backend supports F32 MUL_MAT_ID
+        // yet does NOT support GGML_OP_MOE_OG_SLOTS, so preflight MUST reject it!
+        ggml_backend_t cpu_be = ggml_backend_init_by_type(GGML_BACKEND_DEVICE_TYPE_CPU, nullptr);
+        CHECK(cpu_be != nullptr);
+        ggml_init_params pfp = { 16 * ggml_tensor_overhead(), nullptr, true };
+        ggml_context * pf_ctx = ggml_init(pfp);
+        CHECK(pf_ctx != nullptr);
+        ggml_tensor * pf_ids2d = ggml_new_tensor_2d(pf_ctx, GGML_TYPE_I32, 10, 2);
+        ggml_tensor * pf_exps[2] = { up_bank, dn_bank };
+        const uint8_t pf_is_dn[2] = { 0, 1 };
+        // Confirm CPU supports MUL_MAT_ID directly on these exact bank tensors:
+        ggml_tensor * pf_b_up = ggml_new_tensor_3d(pf_ctx, GGML_TYPE_F32, up_bank->ne[0], 1, 2);
+        CHECK(ggml_backend_supports_op(cpu_be, ggml_mul_mat_id(pf_ctx, up_bank, pf_b_up, pf_ids2d)));
+        // Yet llama_moe_og_exact_preflight_layer_ops MUST reject because CPU does NOT support EXACT_VERIFY!
+        CHECK(!llama_moe_og_exact_preflight_layer_ops(cpu_be, pf_ctx, ver_rep0, pf_ids2d, pf_exps, pf_is_dn, 2));
+        ggml_free(pf_ctx);
+        ggml_backend_free(cpu_be);
+
         // Negative cases rejected by validate_op (mutated nodes): unknown op_mode, non-contiguous output
         ((int32_t *) beg_ok->op_params)[5] = 99;
         CHECK(!llama_moe_og_exact_validate_op(beg_ok));

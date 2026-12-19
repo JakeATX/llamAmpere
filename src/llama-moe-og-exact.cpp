@@ -56,16 +56,12 @@ int32_t llama_moe_og_effective_verify_prefix(
     if ((int64_t) n_tokens * n_expert_used > GGML_MOE_OG_MAX_IDS) {
         return 0;
     }
-    if (verify_is_replay) {
-        if (verify_skip_prefix + verify_guaranteed != n_tokens) {
-            return 0;
-        }
-        return verify_guaranteed;
-    }
-    if (verify_skip_prefix + verify_guaranteed >= n_tokens) {
+    if (verify_skip_prefix > GGML_MOE_OG_VERIFY_META_SKIP_MASK ||
+            !ggml_moe_og_verify_shape_valid(n_tokens, verify_guaranteed,
+                    ggml_moe_og_verify_pack_meta(verify_skip_prefix, verify_is_replay))) {
         return 0;
     }
-    if ((int64_t) (n_tokens - verify_guaranteed) * n_expert_used > vstage_slots) {
+    if (!verify_is_replay && (int64_t) (n_tokens - verify_guaranteed) * n_expert_used > vstage_slots) {
         return 0;
     }
     return verify_guaranteed;
@@ -281,7 +277,7 @@ ggml_tensor * llama_moe_og_exact_build_verify(
     if (!dn_ok && !up_ok && !gt_ok) {
         return nullptr;
     }
-    if (!ids || n_used <= 0 || n_skip_prefix < 0) {
+    if (!ids || n_used <= 0 || n_skip_prefix < 0 || n_skip_prefix > GGML_MOE_OG_VERIFY_META_SKIP_MASK) {
         return nullptr;
     }
     const int64_t n_ids = ggml_nelements(ids);
@@ -289,9 +285,8 @@ ggml_tensor * llama_moe_og_exact_build_verify(
         return nullptr;
     }
     const int64_t n_rows = n_ids / n_used;
-    const bool shape_ok = n_rows >= 2 && n_guaranteed >= 1 &&
-            (is_replay ? (n_skip_prefix + n_guaranteed == n_rows) : (n_skip_prefix + n_guaranteed < n_rows));
-    if (!shape_ok) {
+    const int32_t replay_meta = ggml_moe_og_verify_pack_meta(n_skip_prefix, is_replay ? 1 : 0);
+    if (!ggml_moe_og_verify_shape_valid(n_rows, n_guaranteed, replay_meta)) {
         return nullptr;
     }
     ggml_tensor * node = build_exact_node(ctx, ids, map, ctrl, ring_dev, row, layer, n_slots, n_used, timeout_ms,
@@ -299,7 +294,6 @@ ggml_tensor * llama_moe_og_exact_build_verify(
     if (node != nullptr) {
         node->src[4] = up_bank;
         node->src[5] = gate_bank;
-        const int32_t replay_meta = (n_skip_prefix & 0xFFFF) | (is_replay ? (1 << 16) : 0);
         memcpy((int32_t *) node->op_params + 8, &n_guaranteed, sizeof(n_guaranteed));
         memcpy((int32_t *) node->op_params + 9, &replay_meta,  sizeof(replay_meta));
     }
@@ -369,11 +363,7 @@ bool llama_moe_og_exact_validate_op(const ggml_tensor * op) {
                 }
             } else {
                 const int64_t n_rows = n_ids / n_used;
-                const int32_t n_skip = p[9] & 0xFFFF;
-                const bool is_replay = (p[9] & (1 << 16)) != 0;
-                const bool shape_ok  = n_rows >= 2 && p[8] >= 1 && n_skip >= 0 &&
-                        (is_replay ? (n_skip + p[8] == n_rows) : (n_skip + p[8] < n_rows));
-                if (!shape_ok) {
+                if (!ggml_moe_og_verify_shape_valid(n_rows, p[8], p[9])) {
                     return false;
                 }
             }
@@ -381,6 +371,36 @@ bool llama_moe_og_exact_validate_op(const ggml_tensor * op) {
         return true;
     }
     return false;
+}
+
+bool llama_moe_og_exact_preflight_layer_ops(
+        ggml_backend_t        be,
+        ggml_context        * probe_ctx,
+        const ggml_tensor   * probe_verify_op,
+        ggml_tensor         * probe_ids_2d,
+        ggml_tensor * const * cached_experts,
+        const uint8_t       * expert_is_down,
+        size_t                n_experts) {
+    if (!be || !probe_ctx || !probe_verify_op || !probe_ids_2d || !cached_experts || !expert_is_down || n_experts == 0) {
+        return false;
+    }
+    if (!llama_moe_og_exact_validate_op(probe_verify_op) || !ggml_backend_supports_op(be, probe_verify_op)) {
+        return false;
+    }
+    const int64_t n_used   = probe_ids_2d->ne[0];
+    const int64_t n_tokens = probe_ids_2d->ne[1];
+    for (size_t i = 0; i < n_experts; ++i) {
+        ggml_tensor * experts = cached_experts[i];
+        if (experts == nullptr) {
+            return false;
+        }
+        ggml_tensor * b = ggml_new_tensor_3d(probe_ctx, GGML_TYPE_F32,
+                experts->ne[0], expert_is_down[i] != 0 ? n_used : 1, n_tokens);
+        if (!ggml_backend_supports_op(be, ggml_mul_mat_id(probe_ctx, experts, b, probe_ids_2d))) {
+            return false;
+        }
+    }
+    return true;
 }
 
 bool llama_moe_og_validate_copy_coverage(

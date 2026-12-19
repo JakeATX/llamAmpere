@@ -552,7 +552,7 @@ bool ggml_cuda_moe_og_supported(const ggml_tensor * op) {
                 }
             } else {
                 const int64_t n_rows = n_ids / n_used;
-                if (n_rows < 2 || p[8] < 1 || p[8] >= n_rows) {
+                if (!ggml_moe_og_verify_shape_valid(n_rows, p[8], p[9])) {
                     return false;
                 }
             }

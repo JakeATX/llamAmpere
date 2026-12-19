@@ -2191,8 +2191,10 @@ struct llama_moe_cache::impl {
             bool      is_replay,
             int32_t & out_reject_reason) const {
         out_reject_reason = LLAMA_MOE_VR_NONE;
-        const bool shape_ok = n_tokens >= 2 && n_tokens <= 8 && n_used_max >= 1 && n_skip_prefix >= 0 && n_guaranteed >= 1 &&
-                (is_replay ? (n_skip_prefix + n_guaranteed == n_tokens) : (n_skip_prefix + n_guaranteed < n_tokens));
+        const bool shape_ok = n_tokens >= 2 && n_tokens <= 8 && n_used_max >= 1 &&
+                n_skip_prefix >= 0 && n_skip_prefix <= GGML_MOE_OG_VERIFY_META_SKIP_MASK &&
+                ggml_moe_og_verify_shape_valid(n_tokens, n_guaranteed,
+                        ggml_moe_og_verify_pack_meta(n_skip_prefix, is_replay ? 1 : 0)) != 0;
         if (!og_exact_verify_enabled() || !shape_ok) {
             out_reject_reason = LLAMA_MOE_VR_OTHER;
             return false;
@@ -2237,26 +2239,34 @@ struct llama_moe_cache::impl {
                 out_reject_reason = LLAMA_MOE_VR_GRAPH;
                 return false;
             }
-            const ggml_init_params p = { (2 + 2 * l.experts.size()) * ggml_tensor_overhead(), nullptr, true };
+            const ggml_init_params p = { (6 + 2 * l.experts.size()) * ggml_tensor_overhead(), nullptr, true };
             ggml_context_ptr probe_ctx(ggml_init(p));
             if (!probe_ctx) {
                 out_reject_reason = LLAMA_MOE_VR_GRAPH;
                 return false;
             }
-            ggml_tensor * probe_ids = ggml_new_tensor_2d(probe_ctx.get(), GGML_TYPE_I32, n_used_max, n_tokens);
+            ggml_tensor * probe_ids    = ggml_new_tensor_2d(probe_ctx.get(), GGML_TYPE_I32, n_used_max, n_tokens);
+            ggml_tensor * probe_ids_1d = ggml_reshape_1d(probe_ctx.get(), probe_ids, ggml_nelements(probe_ids));
+            ggml_tensor * probe_ogv    = og_exact_verify(probe_ctx.get(), probe_ids_1d, il, n_tokens, n_used_max,
+                    n_guaranteed, n_skip_prefix, is_replay);
+            std::vector<ggml_tensor *> cached_exps;
+            std::vector<uint8_t>       exp_is_dn;
+            cached_exps.reserve(l.experts.size());
+            exp_is_dn.reserve(l.experts.size());
             for (const ggml_tensor * w : l.experts) {
                 ggml_tensor * experts = get_experts(w);
                 if (experts == nullptr) {
                     out_reject_reason = LLAMA_MOE_VR_GRAPH;
                     return false;
                 }
-                const bool is_dn = (strstr(w->name, "down_exps") != nullptr);
-                ggml_tensor * b = ggml_new_tensor_3d(probe_ctx.get(), GGML_TYPE_F32,
-                        experts->ne[0], is_dn ? n_used_max : 1, n_tokens);
-                if (!ggml_backend_supports_op(be, ggml_mul_mat_id(probe_ctx.get(), experts, b, probe_ids))) {
-                    out_reject_reason = LLAMA_MOE_VR_GRAPH;
-                    return false;
-                }
+                cached_exps.push_back(experts);
+                exp_is_dn.push_back(strstr(w->name, "down_exps") != nullptr ? 1u : 0u);
+            }
+            if (!llama_moe_og_exact_preflight_layer_ops(
+                    be, probe_ctx.get(), probe_ogv, probe_ids,
+                    cached_exps.data(), exp_is_dn.data(), cached_exps.size())) {
+                out_reject_reason = LLAMA_MOE_VR_GRAPH;
+                return false;
             }
         }
         if (n_routed <= 0) {
@@ -2334,8 +2344,10 @@ struct llama_moe_cache::impl {
 
     ggml_tensor * og_exact_verify(ggml_context * ctx, ggml_tensor * ids, int32_t il, int64_t n_tokens, int64_t n_used,
                                   int32_t n_guaranteed = 1, int32_t n_skip_prefix = 0, bool is_replay = false) const {
-        const bool shape_ok = n_tokens >= 2 && n_tokens <= 8 && n_used >= 1 && n_skip_prefix >= 0 && n_guaranteed >= 1 &&
-                (is_replay ? (n_skip_prefix + n_guaranteed == n_tokens) : (n_skip_prefix + n_guaranteed < n_tokens));
+        const bool shape_ok = n_tokens >= 2 && n_tokens <= 8 && n_used >= 1 &&
+                n_skip_prefix >= 0 && n_skip_prefix <= GGML_MOE_OG_VERIFY_META_SKIP_MASK &&
+                ggml_moe_og_verify_shape_valid(n_tokens, n_guaranteed,
+                        ggml_moe_og_verify_pack_meta(n_skip_prefix, is_replay ? 1 : 0)) != 0;
         if (!og_exact_verify_active(il) || !shape_ok ||
                 (!is_replay && (n_tokens - n_guaranteed) * n_used > og_exact_vstage_slots()) ||
                 n_tokens * n_used > GGML_MOE_OG_MAX_IDS || n_tokens * n_expert_used > GGML_MOE_OG_MAX_IDS ||

@@ -17,6 +17,7 @@
 //   Invariant: copied_experts == misses, exact_hits == misses, still_missing == 0, copied_bytes == misses * 3,342,336 B.
 
 #include "ggml.h"
+#include "ggml-backend.h"
 #include "ggml-moe-onegraph.h"
 
 #include <cstdint>
@@ -169,6 +170,16 @@ ggml_tensor * llama_moe_og_exact_build_verify(
 // Shape, stride, alignment, row bounds, ring pointer, ID divisibility, mode, and bank validator
 // mirroring the CUDA backend supports_op / pre-launch contract (Should-Fix #2).
 bool llama_moe_og_exact_validate_op(const ggml_tensor * op);
+
+// Preflight BOTH the actual EXACT_VERIFY op AND cached MUL_MAT_ID ops against `be` before binding verify metadata.
+bool llama_moe_og_exact_preflight_layer_ops(
+        ggml_backend_t        be,
+        ggml_context        * probe_ctx,
+        const ggml_tensor   * probe_verify_op,
+        ggml_tensor         * probe_ids_2d,
+        ggml_tensor * const * cached_experts,
+        const uint8_t       * expert_is_down,
+        size_t                n_experts);
 
 // Exact physical byte span covered by expert slices [0..ne[2]-1] of a 3D host expert tensor
 // (matches page-lock registration span even when nb[2] has inter-expert padding).
@@ -405,9 +416,9 @@ struct llama_moe_verify_tx_tracker {
             }
         }
         const bool valid_verify = !is_replay && n_skip_prefix >= 0 && n_guaranteed >= 1 &&
-                n_skip_prefix + n_guaranteed < n_total;
+                (int64_t) n_skip_prefix + n_guaranteed < n_total;
         const bool valid_replay = is_replay && n_skip_prefix >= 0 && n_guaranteed >= 1 &&
-                n_skip_prefix + n_guaranteed == n_total && (n_skip_prefix > 0 || n_guaranteed >= 2);
+                (int64_t) n_skip_prefix + n_guaranteed == n_total && (n_skip_prefix > 0 || n_guaranteed >= 2);
         if (valid_verify || valid_replay) {
             const uint64_t tok = next_token++;
             armed_by_seq[seq_id] = { tok, n_skip_prefix, n_guaranteed, n_total, is_replay };

@@ -2258,8 +2258,8 @@ void ggml_cuda_moe_og_exact_verify(ggml_backend_cuda_context & ctx, ggml_tensor 
     const int n_used       = p[3];
     const int timeout_ms   = p[4];
     const int n_guaranteed  = p[8] > 0 ? p[8] : 1;
-    const int n_skip_prefix = p[9] & 0xFFFF;
-    const int is_replay     = (p[9] & (1 << 16)) != 0 ? 1 : 0;
+    const int n_skip_prefix = p[9] & GGML_MOE_OG_VERIFY_META_SKIP_MASK;
+    const int is_replay     = (p[9] & GGML_MOE_OG_VERIFY_META_REPLAY_BIT) != 0 ? 1 : 0;
     int64_t ring_i = 0;
     memcpy(&ring_i, p + 6, sizeof(ring_i));
     auto * ring = (ggml_moe_og_ring *) (intptr_t) ring_i;
