@@ -53,10 +53,11 @@ int main() {
         set_env_var("LLAMA_NANO_EXACT_PF_PROJ", nullptr);
         set_env_var("LLAMA_NANO_EXACT_PF_VERIFY", nullptr);
         set_env_var("LLAMA_NANO_EXACT_PF_VSTAGE", nullptr);
-        CHECK(llama_moe_og_exact_placement_ok(1, false, 128));
-        CHECK(!llama_moe_og_exact_placement_ok(1, true, 28));
-        CHECK(!llama_moe_og_exact_placement_ok(2, false, 28));
-        CHECK(!llama_moe_og_exact_placement_ok(1, false, 129));
+        CHECK(llama_moe_og_exact_placement_ok(1, false, false, 128));
+        CHECK(!llama_moe_og_exact_placement_ok(1, true, false, 28));
+        CHECK(!llama_moe_og_exact_placement_ok(1, false, true, 56));
+        CHECK(!llama_moe_og_exact_placement_ok(2, false, false, 28));
+        CHECK(!llama_moe_og_exact_placement_ok(1, false, false, 129));
         CHECK(!llama_moe_og_exact_enabled());
         CHECK(!llama_moe_og_exact_proj_enabled());
         CHECK(!llama_moe_og_exact_verify_enabled());
