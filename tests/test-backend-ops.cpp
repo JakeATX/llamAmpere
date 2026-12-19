@@ -34323,14 +34323,14 @@ struct test_nano_hc_tail : public test_case {
                 }
                 if (a.ctx == nullptr) { return false; }
                 a.gf = ggml_new_graph_custom(a.ctx, 128, false);
-                a.S   = ggml_new_tensor_2d(a.ctx, GGML_TYPE_F32, 3, E * tok);
-                a.U   = ggml_new_tensor_2d(a.ctx, GGML_TYPE_F32, E, tok);
-                ggml_tensor * mix = ggml_new_tensor_2d(a.ctx, GGML_TYPE_F32, 3, 3);
-                ggml_tensor * ws  = ggml_new_tensor_1d(a.ctx, GGML_TYPE_F32, 3);
-                ggml_tensor * rd0 = ggml_new_tensor_1d(a.ctx, GGML_TYPE_F32, 3);
-                ggml_tensor * rd1 = ggml_new_tensor_1d(a.ctx, GGML_TYPE_F32, 3);
-                ggml_tensor * g0  = ggml_new_tensor_1d(a.ctx, GGML_TYPE_F32, E);
-                ggml_tensor * g1  = ggml_new_tensor_1d(a.ctx, GGML_TYPE_F32, E);
+                a.S   = ::ggml_new_tensor_2d(a.ctx, GGML_TYPE_F32, 3, E * tok);
+                a.U   = ::ggml_new_tensor_2d(a.ctx, GGML_TYPE_F32, E, tok);
+                ggml_tensor * mix = ::ggml_new_tensor_2d(a.ctx, GGML_TYPE_F32, 3, 3);
+                ggml_tensor * ws  = ::ggml_new_tensor_1d(a.ctx, GGML_TYPE_F32, 3);
+                ggml_tensor * rd0 = ::ggml_new_tensor_1d(a.ctx, GGML_TYPE_F32, 3);
+                ggml_tensor * rd1 = ::ggml_new_tensor_1d(a.ctx, GGML_TYPE_F32, 3);
+                ggml_tensor * g0  = ::ggml_new_tensor_1d(a.ctx, GGML_TYPE_F32, E);
+                ggml_tensor * g1  = ::ggml_new_tensor_1d(a.ctx, GGML_TYPE_F32, E);
                 ggml_set_nano_hc_tail(ws);
                 ggml_set_nano_hc_tail(g0);
                 ggml_set_nano_hc_tail(g1);
@@ -34398,14 +34398,35 @@ struct test_nano_hc_tail : public test_case {
                 if (!sched) { return false; }
                 ggml_backend_sched_set_realloc_callback(sched.get(),
                     [](ggml_backend_sched_t, ggml_cgraph *, bool, bool, void * p) { ++*static_cast<int *>(p); }, &reservations);
-                uint32_t seed = 6100;
                 constexpr int widths[] = { 1, 2, 1, 3, 1, 4, 1, 5, 1, 6, 1, 7, 1, 8, 1 };
+                const int rounds = warmup_calls_env() + 2;
+                // Both scheduled arms share one executable. Compare every row against a separate eager run.
+                std::vector<std::vector<uint32_t>> expected;
+                for (int r = 0; r < rounds; ++r) {
+                    for (int tok : widths) {
+                        shape_arm ref;
+                        reset_cuda_graphs(backend);
+                        if (!build_shape(ref, tok, 6101u + (uint32_t) expected.size(), nullptr)) { return false; }
+                        ggml_graph_clear(ref.gf);
+                        ggml_build_forward_expand(ref.gf, ref.out_u);
+                        const nano_counters before = read_counters(backend, fc);
+                        if (ggml_backend_graph_compute(backend, ref.gf) != GGML_STATUS_SUCCESS) { return false; }
+                        const nano_counters after = read_counters(backend, fc);
+                        if (after.cap != before.cap || after.rep != before.rep ||
+                                !check_round_counters(before, after, 0, 0, "mtp_ref", tok)) {
+                            return false;
+                        }
+                        expected.emplace_back((size_t) ggml_nelements(ref.out_u));
+                        ggml_backend_tensor_get(ref.out_u, expected.back().data(), 0, ggml_nbytes(ref.out_u));
+                    }
+                }
+                reset_cuda_graphs(backend);
                 int64_t captures[9] = {}, replays[9] = {};
-                std::vector<uint32_t> previous[9];
-                for (int r = 0; r < warmup_calls_env() + 2; ++r) {
+                size_t step = 0;
+                for (int r = 0; r < rounds; ++r) {
                     for (int tok : widths) {
                         ggml_backend_sched_reset(sched.get());
-                        if (!build_shape(arm, tok, ++seed, sched.get())) { return false; }
+                        if (!build_shape(arm, tok, 6101u + (uint32_t) step, sched.get())) { return false; }
                         const nano_counters before = read_counters(backend, fc);
                         if (ggml_backend_sched_graph_compute(sched.get(), arm.gf) != GGML_STATUS_SUCCESS) {
                             return false;
@@ -34425,11 +34446,11 @@ struct test_nano_hc_tail : public test_case {
                         std::vector<uint32_t> f(ggml_nelements(arm.out_f)), u(f.size());
                         ggml_backend_tensor_get(arm.out_f, f.data(), 0, ggml_nbytes(arm.out_f));
                         ggml_backend_tensor_get(arm.out_u, u.data(), 0, ggml_nbytes(arm.out_u));
-                        if (f != u || previous[tok] == f) {
+                        if (f != u || f != expected[step]) {
                             printf("[NANO_HC_TAIL] MTP width %d stale or incorrect output round=%d ", tok, r);
                             return false;
                         }
-                        previous[tok] = std::move(f);
+                        ++step;
                     }
                 }
                 for (int tok = 1; tok <= 8 && graphs_active(backend); ++tok) {
