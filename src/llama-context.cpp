@@ -5911,6 +5911,9 @@ void llama_context::synchronize_impl(bool drain_d1) {
         ev_peer_h_nextn_only = false;
     }
     split_ovl.win_pending = false;
+    if (moe_cache) {
+        moe_cache->og_check_result(); // fork (ONEGRAPH): a timed-out lookup invalidates the step: no logits or token leave this context
+    }
     if (moe_peer) {
         moe_peer->check(); // [PEERX] a timed-out mailbox wait turns the copy hook off
     }

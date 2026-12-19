@@ -1219,7 +1219,7 @@ struct llama_moe_cache::impl {
                 n_zero == 0 && !round_on && !stage_on && fewrow_r == 0 && !trace_requested &&
                 ram_tier == nullptr &&
                 layers.size() <= GGML_MOE_OG_PF_MAX_LAYERS &&
-                llama_moe_og::mode(model.arch == LLM_ARCH_QWEN4EXP && !kvtail_ok) == 1) {
+                llama_moe_og::mode((model.arch == LLM_ARCH_QWEN4EXP && !kvtail_ok) || (model.arch == LLM_ARCH_NEMOCHONK && model.nano_og_auto)) == 1) {
             const char * kv = getenv("LLAMA_MOE_PREFETCH_K");
             const char * bv = getenv("LLAMA_MOE_PREFETCH_BUDGET");
             og_pf_k = (kv && kv[0]) ? std::clamp(atoi(kv), 1, GGML_MOE_OG_PF_MAX_K) : 8;
@@ -1529,8 +1529,16 @@ struct llama_moe_cache::impl {
             if (ep2) {
                 init_ep2_pass_maps();
             }
-            if (const char * sp = getenv("LLAMA_MOE_CACHE_SEED"); sp && sp[0]) {
-                seed_load(sp);
+            // two warm starts (MCS1 seed, MCH1 heat) fill the same slots from zero: both would map two experts to one slot.
+            // Reject them together, one log line; the cache then starts empty.
+            const char * seed_env = getenv("LLAMA_MOE_CACHE_SEED");
+            const char * heat_env = getenv("LLAMA_MOE_CACHE_HEAT");
+            warm_conflict = seed_env && seed_env[0] && heat_env && heat_env[0];
+            if (warm_conflict) {
+                LLAMA_LOG_WARN("%s: [MCSEED] LLAMA_MOE_CACHE_SEED and LLAMA_MOE_CACHE_HEAT are both set: both are ignored (they would fill the same slots); the cache starts empty\n", __func__);
+            } else if (seed_env && seed_env[0]) {
+                seed_load(seed_env);
+                slot_invariant_check("seed");
             }
         }
 
@@ -1619,7 +1627,7 @@ struct llama_moe_cache::impl {
     void og_init(const llama_model & model, bool no_alloc) {
         const bool explicit_og = llama_moe_og::is_explicit();
         // NANOOG: per model; the loader chose the anonymous load for this Nano, so a decline below is logged (explicit_og logs)
-        const bool nano_auto = model.arch == LLM_ARCH_NEMOCHONK && llama_moe_og_nano_auto_on();
+        const bool nano_auto = model.arch == LLM_ARCH_NEMOCHONK && model.nano_og_auto;
         const int want_og = llama_moe_og::mode((model.arch == LLM_ARCH_QWEN4EXP && !kvtail_ok) || nano_auto);
         if (want_og == 0) {
             return;
@@ -2299,6 +2307,51 @@ struct llama_moe_cache::impl {
         }
         fclose(f);
         LLAMA_LOG_INFO("%s: [MCSEED] %zu expert use counts written to %s\n", __func__, recs.size(), path.c_str());
+    }
+
+    bool warm_conflict = false; // MCS1 seed and MCH1 heat both requested
+
+    // the slot map and the slot owners agree both ways, for every group: slot s holds key k <=> slot_map[layer(k)][expert(k)] == s.
+    // Returns the number of broken entries (0 = consistent). Aborts when abort_on_bad (init-time checks: a broken map would make a demand
+    // for one expert read another expert's bytes, silently).
+    size_t slot_invariant_bad(const group & g) const {
+        const moe_cache_lru & lru = g.lru;
+        size_t bad = 0;
+        const int32_t n_s = std::min<int32_t>((int32_t) lru.key_of.size(), g.n_slots);
+        for (int32_t s = 0; s < n_s; ++s) {
+            const int32_t key = lru.key_of[s];
+            if (key < 0) {
+                continue;
+            }
+            const int32_t il = lru.key_layer(key);
+            if (il >= (int32_t) lru.slot_map.size() || lru.slot_map[il] == nullptr || lru.slot_map[il][lru.key_expert(key)] != s) {
+                bad++;
+            }
+        }
+        for (int32_t il : g.layers) {
+            if (canon[il] != il || il >= (int32_t) lru.slot_map.size() || lru.slot_map[il] == nullptr) {
+                continue;
+            }
+            for (int32_t e = 0; e < lru.n_expert; ++e) {
+                const int32_t s = lru.slot_map[il][e];
+                if (s >= 0 && s < n_s && lru.key_of[s] != lru.make_key(il, e)) {
+                    bad++;
+                }
+            }
+        }
+        return bad;
+    }
+    void slot_invariant_check(const char * where) const {
+        for (const group & g : groups) {
+            if (g.n_slots == 0) {
+                continue;
+            }
+            const size_t bad = slot_invariant_bad(g);
+            if (bad != 0) {
+                LLAMA_LOG_ERROR("%s: [MCINV] %s: %zu broken slot-map entries (a slot's owner and the map disagree)\n", __func__, where, bad);
+                GGML_ABORT("MoE cache slot map is inconsistent");
+            }
+        }
     }
 
     void seed_load(const char * path) {
@@ -4537,7 +4590,7 @@ struct llama_moe_cache::impl {
         if (fewrow_auto && no_alloc) {
             fewrow_use = fewrow_r; // dry run (fit): reserve the graph with the CPU part, calibrate() runs on the real load
         }
-        if (const char * h = getenv("LLAMA_MOE_CACHE_HEAT"); !h || !h[0] || groups.empty()) {
+        if (const char * h = getenv("LLAMA_MOE_CACHE_HEAT"); !h || !h[0] || groups.empty() || warm_conflict) {
             return;
         }
         if (ep2) {
@@ -4633,6 +4686,7 @@ struct llama_moe_cache::impl {
         }
         LLAMA_LOG_WARN("%s: [HEAT] warm start: %zu experts placed from the profile, %.2f MiB uploaded\n", __func__,
                 n_warm, bytes/1024.0/1024.0);
+        slot_invariant_check("heat");
     }
 
     // fork (INKCACHEUX) GS8: a decode step has been submitted; run the window work now, while the device computes the
@@ -4818,6 +4872,15 @@ struct llama_moe_cache::impl {
 
     // fork (INKCACHEUX): a request ended (server). GS1 per-request line, GS4 periodic save.
     void request_end() {
+        // the ONEGRAPH workers update the counters from their own threads: let them consume every published lookup, then read under the mutex
+        if (ux.req_stats) {
+            for (const auto & og : og_devs) {
+                if (og) {
+                    og->quiesce();
+                }
+            }
+        }
+        std::lock_guard<std::mutex> stats_lk(stats_mu);
         if (ux.req_stats) {
             auto line = [](const char * name, const stats & now, stats & prev) {
                 const size_t hits = now.hits - prev.hits, misses = now.misses - prev.misses;
@@ -5000,6 +5063,14 @@ int32_t llama_moe_cache::og_prefetch_k() const {
         }
     }
     return 0;
+}
+
+void llama_moe_cache::og_check_result() {
+    for (const auto & p : pimpl->og_devs) {
+        if (p) {
+            p->check_result();
+        }
+    }
 }
 
 void llama_moe_cache::og_prepare() {

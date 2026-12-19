@@ -3286,9 +3286,7 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
 
     // fork (NANOOG, LLAMA_NANO_OG_AUTO=1, off by default): Nano with host experts reads into anonymous memory when it fits the free
     // RAM so the experts can be page-locked for ONEGRAPH (a read-only file mapping cannot be). One log line either way.
-    if (arch == LLM_ARCH_NEMOCHONK) { // per model: a draft or other model loaded later never clears or sets the Nano state
-        llama_moe_og_nano_auto_set(false);
-    }
+    nano_og_auto = false; // per model: another model loaded later never changes this one
     if (arch == LLM_ARCH_NEMOCHONK && llama_moe_og_nano_auto_wanted()) {
         const bool has_ot = params.tensor_buft_overrides && params.tensor_buft_overrides[0].pattern;
         const char * skip = nullptr; // why the auto decision does not apply at all (one log line either way)
@@ -3344,7 +3342,7 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
 #endif
             if (exp_bytes > 0 && avail > 1 && avail >= foot + headroom) {
                 ml.use_mmap = false;
-                llama_moe_og_nano_auto_set(true);
+                nano_og_auto = true;
                 LLAMA_LOG_INFO("%s: [NANOOG] pinned footprint %.1f GiB (experts %.1f + host %.1f) + %.1f GiB headroom fit the free RAM (%.1f GiB): anonymous load, ONEGRAPH on\n",
                         __func__, foot / 1073741824.0, exp_bytes / 1073741824.0, host_other / 1073741824.0, headroom / 1073741824.0, avail / 1073741824.0);
             } else {
