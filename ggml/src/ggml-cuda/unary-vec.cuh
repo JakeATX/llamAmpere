@@ -5,16 +5,19 @@
 // division and modulo per element to find its row; here a thread owns V = 16 / sizeof(T) consecutive elements of one row,
 // the row is the grid's y coordinate, and loads and stores are single 16-byte accesses. Each element still goes through the
 // same op() and the same conversions, so the result is bit-identical to the scalar kernels. Shapes that do not fit
-// (row length or strides not a multiple of V, a pointer off 16 bytes, more than 65535 rows) keep the scalar path.
+// (row length or strides not a multiple of V, a pointer off 16 bytes, more than 65535 rows, k not a whole number of rows,
+// vector counts beyond INT_MAX) keep the scalar path.
 // Header only: the kernels are instantiated in unary.cu, whose op functions are file-local.
 
 #include "common.cuh"
 #include "convert.cuh"
+#include "unary.cuh"
 
 #include <climits>
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
+#include <type_traits>
 
 static bool ggml_cuda_unary_vec_on() {
     static const bool on = [] {
@@ -24,7 +27,10 @@ static bool ggml_cuda_unary_vec_on() {
     return on;
 }
 
-template <typename T> struct unary_vec_n { static constexpr int V = 16 / sizeof(T); };
+template <typename T> struct unary_vec_n {
+    static_assert(sizeof(T) <= 16 && 16 % sizeof(T) == 0 && std::is_trivially_copyable<T>::value, "16-byte vectors of T");
+    static constexpr int V = 16 / sizeof(T);
+};
 
 static bool unary_vec_aligned(const void * p) {
     return (reinterpret_cast<uintptr_t>(p) & 15) == 0;
@@ -92,15 +98,15 @@ template <float (*op)(float), typename T>
 static void unary_cuda_vec(const T * x, T * dst, const int64_t k, cudaStream_t stream) {
     constexpr int V = unary_vec_n<T>::V;
     const int k_vec      = (int) (k / V);
-    const int num_blocks = (k_vec + 255) / 256;
-    const ggml_cuda_kernel_launch_params launch_params = ggml_cuda_kernel_launch_params((dim3)num_blocks, 256, 0, stream);
+    const unsigned num_blocks = ((unsigned) k_vec + (CUDA_NEG_BLOCK_SIZE - 1)) / CUDA_NEG_BLOCK_SIZE;
+    const ggml_cuda_kernel_launch_params launch_params = ggml_cuda_kernel_launch_params((dim3)num_blocks, CUDA_NEG_BLOCK_SIZE, 0, stream);
     ggml_cuda_kernel_launch(unary_op_kernel_vec<op, T>, launch_params, x, dst, k_vec);
 }
 
 template <typename T>
 static bool unary_gated_vec_fits(const T * x, const T * g, const T * dst, const int64_t k, const int64_t n, const int64_t o0, const int64_t o1) {
     constexpr int V = unary_vec_n<T>::V;
-    return ggml_cuda_unary_vec_on() && n > 0 && k > 0 && n % V == 0 && o0 % V == 0 && o1 % V == 0 && n / V <= INT_MAX &&
+    return ggml_cuda_unary_vec_on() && n > 0 && k > 0 && k % n == 0 && n % V == 0 && o0 % V == 0 && o1 % V == 0 && n / V <= INT_MAX &&
            k / n <= 65535 && unary_vec_aligned(x) && unary_vec_aligned(g) && unary_vec_aligned(dst);
 }
 
@@ -108,7 +114,7 @@ template <float (*op)(float), typename T>
 static void unary_gated_cuda_vec(const T * x, const T * g, T * dst, const int64_t k, const int64_t n, const int64_t o0, const int64_t o1, cudaStream_t stream) {
     constexpr int V = unary_vec_n<T>::V;
     const int n_vec = (int) (n / V);
-    const dim3 grid((n_vec + 255) / 256, (unsigned) (k / n), 1);
-    const ggml_cuda_kernel_launch_params launch_params = ggml_cuda_kernel_launch_params(grid, 256, 0, stream);
+    const dim3 grid(((unsigned) n_vec + (CUDA_GLU_BLOCK_SIZE - 1)) / CUDA_GLU_BLOCK_SIZE, (unsigned) (k / n), 1);
+    const ggml_cuda_kernel_launch_params launch_params = ggml_cuda_kernel_launch_params(grid, CUDA_GLU_BLOCK_SIZE, 0, stream);
     ggml_cuda_kernel_launch(unary_gated_op_kernel_vec<op, T>, launch_params, x, g, dst, n_vec, n, o0, o1);
 }
