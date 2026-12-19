@@ -34,6 +34,8 @@
 #include "../src/llama-lsa-gather.h"
 #if defined(__linux__)
 #include <dlfcn.h>
+#include <sys/wait.h>
+#include <unistd.h>
 #endif
 
 #include <algorithm>
@@ -14657,7 +14659,7 @@ struct test_nano_q8mv_neg_q8p_view : public test_case {
             return false;
         }
         const uint32_t bad_grp_forbid = 0x1Fu | (1u << 9);
-        if ((m_bad_all & (bad_grp_forbid | (1u << 5))) != 0u || (m_bad_all & (1u << 6)) == 0u) {
+        if ((m_bad_all & (bad_grp_forbid | (1u << 5) | (1u << 10))) != 0u || (m_bad_all & (1u << 6)) == 0u) {
             printf("[NANO_Q8MV:neg_q8p_view272] all-bad concat3 graph bypassed guard (0x%x) ", m_bad_all);
             return false;
         }
@@ -14677,7 +14679,7 @@ struct test_nano_q8mv_neg_q8p_view : public test_case {
             printf("[NANO_Q8MV:neg_q8p_view272] NORMQ [ok,bad] fallback bypassed guard (0x%x) ", m_bad_nq2);
             return false;
         }
-        if ((m_bad_bias & (1u << 7)) != 0u || (m_bad_bias & (1u << 6)) == 0u) {
+        if ((m_bad_bias & ((1u << 7) | (1u << 10))) != 0u || (m_bad_bias & (1u << 6)) == 0u) {
             printf("[NANO_Q8MV:neg_q8p_view272] fused bias MUL_MAT+ADD bypassed incompatible Q8P guard (0x%x) ", m_bad_bias);
             return false;
         }
@@ -14887,6 +14889,410 @@ struct test_nano_q8mv_neg_q8p_view : public test_case {
             }
         }
         return true;
+    }
+};
+
+// Child-process runner for BLOCKER 1 (incompatible planar Q8_0 view execution regressions).
+// Repacks a large K=3072, M=512 Q8_0 base (>256-row BF16_DET exclusion), verifies valid whole-row
+// planar (and BF16_DET non-planar) controls numerically vs CPU FP32, prints [Q8P_CHILD_CTRL_OK],
+// then executes the +272 B incompatible M=64 view through the requested path (expecting GGML_ABORT).
+static int run_nano_q8mv_q8p_abort_child(const char * child_mode) {
+    ggml_backend_load_all();
+    const char * be_name = getenv("GGML_TEST_NANO_Q8MV_BACKEND");
+    ggml_backend_dev_t dev = (be_name && be_name[0] != '\0')
+        ? ggml_backend_dev_by_name(be_name)
+        : ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_GPU);
+    if (!dev) {
+        fprintf(stderr, "[Q8P_CHILD_ERR] GPU device '%s' not found\n", be_name ? be_name : "(default)");
+        return 2;
+    }
+    ggml_backend_reg_t reg = ggml_backend_dev_backend_reg(dev);
+    using repack_fn  = bool (*)(ggml_tensor *, int, bool);
+    using planar_fn  = bool (*)(const ggml_tensor *);
+    using bf16det_fn = bool (*)(const ggml_tensor *);
+    auto repack_test    = reg ? (repack_fn)  ggml_backend_reg_get_proc_address(reg, "ggml_backend_cuda_q8p_repack_test") : nullptr;
+    auto is_planar      = reg ? (planar_fn)  ggml_backend_reg_get_proc_address(reg, "ggml_backend_cuda_q8p_is_planar") : nullptr;
+    auto bf16_det_takes = reg ? (bf16det_fn) ggml_backend_reg_get_proc_address(reg, "ggml_backend_cuda_bf16_det_takes_test") : nullptr;
+    if (!repack_test || !is_planar || !bf16_det_takes) {
+        fprintf(stderr, "[Q8P_CHILD_ERR] missing CUDA Q8P/BF16_DET procs\n");
+        return 3;
+    }
+
+    ggml_backend_ptr be(ggml_backend_dev_init(dev, nullptr));
+    if (!be) {
+        fprintf(stderr, "[Q8P_CHILD_ERR] failed to init backend\n");
+        return 4;
+    }
+
+    const int64_t K      = 3072;
+    const int64_t M_base = 512;
+    const int64_t M_view = 64;
+    const int64_t qk     = ggml_blck_size(GGML_TYPE_Q8_0);
+    const size_t  bsz    = ggml_type_size(GGML_TYPE_Q8_0);
+    const size_t  row_b  = ggml_row_size(GGML_TYPE_Q8_0, K);
+    const size_t  off272 = 8u * bsz; // 272 bytes: 16B-aligned, non-row-aligned
+
+    ggml_init_params wp = { ggml_tensor_overhead() * 16, nullptr, true };
+    ggml_context_ptr wctx(ggml_init(wp));
+    GGML_ASSERT(wctx);
+    ggml_tensor * w_base = ::ggml_new_tensor_2d(wctx.get(), GGML_TYPE_Q8_0, K, M_base);
+    ggml_tensor * w_ok   = ::ggml_new_tensor_2d(wctx.get(), GGML_TYPE_Q8_0, K, M_view);
+    ggml_tensor * w_rg   = ::ggml_new_tensor_3d(wctx.get(), GGML_TYPE_Q8_0, K, M_view, 2);
+    ggml_tensor * w_ru   = ::ggml_new_tensor_3d(wctx.get(), GGML_TYPE_Q8_0, K, M_view, 2);
+    ggml_backend_buffer_ptr wbuf(ggml_backend_alloc_ctx_tensors(wctx.get(), be.get()));
+    if (!wbuf) {
+        fprintf(stderr, "[Q8P_CHILD_ERR] weight alloc failed\n");
+        return 5;
+    }
+    ggml_backend_buffer_set_usage(wbuf.get(), GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
+
+    auto fill_q8_host = [&](int64_t rows, uint32_t seed) -> std::vector<uint8_t> {
+        std::mt19937 rng(seed);
+        std::uniform_real_distribution<float> dist(-0.5f, 0.5f);
+        std::vector<float> f((size_t) (rows * K));
+        for (float & v : f) { v = dist(rng); }
+        std::vector<uint8_t> q((size_t) rows * row_b);
+        ggml_quantize_chunk(GGML_TYPE_Q8_0, f.data(), q.data(), 0, rows, K, nullptr);
+        return q;
+    };
+    const std::vector<uint8_t> h_w_base = fill_q8_host(M_base,     0x7101u);
+    const std::vector<uint8_t> h_w_ok   = fill_q8_host(M_view,     0x7102u);
+    const std::vector<uint8_t> h_w_rg   = fill_q8_host(M_view * 2, 0x7103u);
+    const std::vector<uint8_t> h_w_ru   = fill_q8_host(M_view * 2, 0x7104u);
+    ggml_backend_tensor_set(w_base, h_w_base.data(), 0, h_w_base.size());
+    ggml_backend_tensor_set(w_ok,   h_w_ok.data(),   0, h_w_ok.size());
+    ggml_backend_tensor_set(w_rg,   h_w_rg.data(),   0, h_w_rg.size());
+    ggml_backend_tensor_set(w_ru,   h_w_ru.data(),   0, h_w_ru.size());
+
+    const bool is_bf16det = (strcmp(child_mode, "bf16_det_8") == 0 || strcmp(child_mode, "bf16_det_9") == 0);
+    if (is_bf16det && bf16_det_takes(w_base)) {
+        fprintf(stderr, "[Q8P_CHILD_ERR] M=512 base unexpectedly taken by bf16_det\n");
+        return 6;
+    }
+
+    if (!repack_test(w_base, -1, false) || !is_planar(w_base)) {
+        fprintf(stderr, "[Q8P_CHILD_ERR] repack_test failed on M=512 base\n");
+        return 7;
+    }
+
+    ggml_init_params vp = { ggml_tensor_overhead() * 16, nullptr, true };
+    ggml_context_ptr vctx(ggml_init(vp));
+    GGML_ASSERT(vctx);
+    ggml_tensor * w_good = ggml_view_2d(vctx.get(), w_base, K, M_view, row_b, row_b);
+    w_good->data   = (char *) w_base->data + row_b;
+    w_good->buffer = w_base->buffer;
+    ggml_tensor * w_bad  = ggml_view_2d(vctx.get(), w_base, K, M_view, row_b, off272);
+    w_bad->data    = (char *) w_base->data + off272;
+    w_bad->buffer  = w_base->buffer;
+    if (!is_planar(w_good) || is_planar(w_bad)) {
+        fprintf(stderr, "[Q8P_CHILD_ERR] unexpected planar classification (good=%d bad=%d)\n",
+                (int) is_planar(w_good), (int) is_planar(w_bad));
+        return 8;
+    }
+    if (is_bf16det) {
+        if (!bf16_det_takes(w_ok) || bf16_det_takes(w_good) || bf16_det_takes(w_bad)) {
+            fprintf(stderr, "[Q8P_CHILD_ERR] bf16_det_takes mismatch (ok=%d good=%d bad=%d)\n",
+                    (int) bf16_det_takes(w_ok), (int) bf16_det_takes(w_good), (int) bf16_det_takes(w_bad));
+            return 9;
+        }
+    }
+
+    auto cpu_matvec = [&](const std::vector<uint8_t> & h_w, int64_t row_off, int64_t rows,
+                          const std::vector<float> & x_vec) -> std::vector<float> {
+        std::vector<float> out((size_t) rows, 0.0f);
+        const int64_t nb = K / qk;
+        for (int64_t r = 0; r < rows; ++r) {
+            const uint8_t * rp = h_w.data() + (size_t) (r + row_off) * row_b;
+            double acc = 0.0;
+            for (int64_t b = 0; b < nb; ++b) {
+                const uint8_t * bp = rp + (size_t) b * bsz;
+                ggml_fp16_t hd;
+                memcpy(&hd, bp, sizeof(hd));
+                const double d = (double) ggml_fp16_to_fp32(hd);
+                const int8_t * qs = (const int8_t *) (bp + sizeof(hd));
+                double bs = 0.0;
+                for (int64_t j = 0; j < qk; ++j) {
+                    bs += (double) qs[j] * (double) x_vec[(size_t) (b * qk + j)];
+                }
+                acc += d * bs;
+            }
+            out[(size_t) r] = (float) acc;
+        }
+        return out;
+    };
+    auto check_ctrl = [&](ggml_tensor * w, const std::vector<float> & ref, const std::vector<float> & hx,
+                          const char * lbl) -> bool {
+        ggml_init_params gp = { ggml_tensor_overhead() * 16 + ggml_graph_overhead_custom(16, false), nullptr, true };
+        ggml_context_ptr gctx(ggml_init(gp));
+        ggml_tensor * x = ::ggml_new_tensor_2d(gctx.get(), GGML_TYPE_F32, K, 1);
+        ggml_tensor * y = ggml_mul_mat(gctx.get(), w, x);
+        ggml_cgraph * cg = ggml_new_graph_custom(gctx.get(), 16, false);
+        if (w->op != GGML_OP_NONE) { ggml_build_forward_expand(cg, w); }
+        ggml_build_forward_expand(cg, y);
+        ggml_backend_buffer_ptr cbuf(ggml_backend_alloc_ctx_tensors(gctx.get(), be.get()));
+        if (!cbuf) { return false; }
+        ggml_backend_tensor_set(x, hx.data(), 0, hx.size() * sizeof(float));
+        if (ggml_backend_graph_compute(be.get(), cg) != GGML_STATUS_SUCCESS) { return false; }
+        ggml_backend_synchronize(be.get());
+        std::vector<float> got((size_t) M_view);
+        ggml_backend_tensor_get(y, got.data(), 0, got.size() * sizeof(float));
+        double sse = 0.0, sref = 0.0;
+        for (size_t i = 0; i < got.size(); ++i) {
+            if (!std::isfinite(got[i])) { return false; }
+            const double d = (double) got[i] - (double) ref[i];
+            sse  += d * d;
+            sref += (double) ref[i] * (double) ref[i];
+        }
+        const double nmse = sref > 0.0 ? sse / sref : sse;
+        if (nmse > 5e-4) {
+            fprintf(stderr, "[Q8P_CHILD_ERR] %s control NMSE %.6g > 5e-4\n", lbl, nmse);
+            return false;
+        }
+        return true;
+    };
+
+    std::vector<float> h_x((size_t) K);
+    std::vector<float> h_g((size_t) K, 1.0f);
+    std::vector<float> h_b((size_t) M_view, 0.25f);
+    for (int64_t j = 0; j < K; ++j) {
+        h_x[(size_t) j] = 0.125f * sinf((float) (j + 1) * 0.019f);
+    }
+
+    if (!check_ctrl(w_good, cpu_matvec(h_w_base, 1, M_view, h_x), h_x, "w_good")) {
+        return 10;
+    }
+    if (is_bf16det && !check_ctrl(w_ok, cpu_matvec(h_w_ok, 0, M_view, h_x), h_x, "w_ok_bf16det")) {
+        return 11;
+    }
+    fprintf(stderr, "[Q8P_CHILD_CTRL_OK] mode=%s\n", child_mode);
+    fflush(stderr);
+
+    // Execute the incompatible +272 B planar view through the target route (expected to GGML_ABORT).
+    ggml_init_params gp = { ggml_tensor_overhead() * 32 + ggml_graph_overhead_custom(32, false), nullptr, true };
+    ggml_context_ptr gctx(ggml_init(gp));
+    ggml_tensor * x = ::ggml_new_tensor_2d(gctx.get(), GGML_TYPE_F32, K, 1);
+    ggml_tensor * b = nullptr;
+    ggml_tensor * g = nullptr;
+    ggml_tensor * ids = nullptr;
+    ggml_tensor * out = nullptr;
+    ggml_cgraph * cg = ggml_new_graph_custom(gctx.get(), 32, false);
+
+    if (strcmp(child_mode, "bias") == 0) {
+        b   = ::ggml_new_tensor_2d(gctx.get(), GGML_TYPE_F32, M_view, 1);
+        out = ggml_add(gctx.get(), ggml_mul_mat(gctx.get(), w_bad, x), b);
+        ggml_build_forward_expand(cg, w_bad);
+        ggml_build_forward_expand(cg, out);
+    } else if (strcmp(child_mode, "glu_gate") == 0) {
+        ggml_tensor * mg = ggml_mul_mat(gctx.get(), w_bad, x);
+        ggml_tensor * mu = ggml_mul_mat(gctx.get(), w_ok,  x);
+        out = ggml_swiglu_split(gctx.get(), mg, mu);
+        ggml_build_forward_expand(cg, w_bad);
+        ggml_build_forward_expand(cg, out);
+    } else if (strcmp(child_mode, "glu_up") == 0) {
+        ggml_tensor * mg = ggml_mul_mat(gctx.get(), w_ok,  x);
+        ggml_tensor * mu = ggml_mul_mat(gctx.get(), w_bad, x);
+        out = ggml_swiglu_split(gctx.get(), mg, mu);
+        ggml_build_forward_expand(cg, w_bad);
+        ggml_build_forward_expand(cg, out);
+    } else if (strcmp(child_mode, "shexp") == 0) {
+        // Construct exact 6-node shared-expert pattern with op==GGML_OP_NONE pointer alias at +272 B
+        // so ggml_cuda_match_shared_expert reaches its ggml_cuda_q8p_touches guard.
+        ggml_tensor * w_bad_leaf = ::ggml_new_tensor_2d(vctx.get(), GGML_TYPE_Q8_0, K, M_view);
+        w_bad_leaf->data   = (char *) w_base->data + off272;
+        w_bad_leaf->buffer = w_base->buffer;
+        ids = ::ggml_new_tensor_2d(gctx.get(), GGML_TYPE_I32, 1, 1);
+        ggml_tensor * x3   = ggml_reshape_3d(gctx.get(), x, K, 1, 1);
+        ggml_tensor * rg   = ggml_mul_mat_id(gctx.get(), w_rg, x3, ids);
+        ggml_tensor * ru   = ggml_mul_mat_id(gctx.get(), w_ru, x3, ids);
+        ggml_tensor * rglu = ggml_swiglu_split(gctx.get(), rg, ru);
+        ggml_tensor * sg   = ggml_mul_mat(gctx.get(), w_bad_leaf, x);
+        ggml_tensor * su   = ggml_mul_mat(gctx.get(), w_ok, x);
+        ggml_tensor * sglu = ggml_swiglu_split(gctx.get(), sg, su);
+        ggml_build_forward_expand(cg, rglu);
+        ggml_build_forward_expand(cg, sglu);
+        out = sglu;
+    } else if (strcmp(child_mode, "mmg") == 0) {
+        ggml_tensor * m0 = ggml_mul_mat(gctx.get(), w_bad, x);
+        ggml_tensor * m1 = ggml_mul_mat(gctx.get(), w_ok,  x);
+        out = ggml_concat(gctx.get(), m0, m1, 0);
+        ggml_build_forward_expand(cg, w_bad);
+        ggml_build_forward_expand(cg, out);
+    } else if (strcmp(child_mode, "normq") == 0) {
+        g = ::ggml_new_tensor_1d(gctx.get(), GGML_TYPE_F32, K);
+        ggml_tensor * xn = ggml_mul(gctx.get(), ggml_rms_norm(gctx.get(), x, 1e-5f), g);
+        ggml_tensor * m0 = ggml_mul_mat(gctx.get(), w_bad, xn);
+        ggml_tensor * m1 = ggml_mul_mat(gctx.get(), w_ok,  xn);
+        out = ggml_concat(gctx.get(), m0, m1, 0);
+        ggml_build_forward_expand(cg, w_bad);
+        ggml_build_forward_expand(cg, out);
+    } else {
+        // bf16_det_8, bf16_det_9, plain_mm, nk
+        out = ggml_mul_mat(gctx.get(), w_bad, x);
+        ggml_build_forward_expand(cg, w_bad);
+        ggml_build_forward_expand(cg, out);
+    }
+
+    ggml_backend_buffer_ptr cbuf(ggml_backend_alloc_ctx_tensors(gctx.get(), be.get()));
+    if (!cbuf) {
+        fprintf(stderr, "[Q8P_CHILD_ERR] graph buffer alloc failed\n");
+        return 12;
+    }
+    ggml_backend_tensor_set(x, h_x.data(), 0, h_x.size() * sizeof(float));
+    if (b) { ggml_backend_tensor_set(b, h_b.data(), 0, h_b.size() * sizeof(float)); }
+    if (g) { ggml_backend_tensor_set(g, h_g.data(), 0, h_g.size() * sizeof(float)); }
+    if (ids) {
+        const int32_t idx0 = 0;
+        ggml_backend_tensor_set(ids, &idx0, 0, sizeof(idx0));
+    }
+
+    (void) ggml_backend_graph_compute(be.get(), cg);
+    ggml_backend_synchronize(be.get());
+    fprintf(stderr, "[Q8P_CHILD_BYPASS] incompatible +272 B planar view did NOT abort (mode=%s)\n", child_mode);
+    fflush(stderr);
+    return 0;
+}
+
+// BLOCKER 1 execution regression: spawns isolated child processes via fork()+execv("/proc/self/exe")
+// so CUDA initializes freshly in each child, verifying both valid controls and explicit incompatible-view
+// GGML_ABORT across BF16_DET modes 8 & 9 (MIN_N=1), plain MM, bias, both GLU positions, shared experts,
+// MMG, NORMQ, and NK.
+struct test_nano_q8mv_q8p_incompat_exec : public test_case {
+    const int64_t m_base;
+    const int64_t m_view;
+    const int64_t k;
+    int           round = 0;
+
+    test_nano_q8mv_q8p_incompat_exec(int64_t m_base, int64_t m_view, int64_t k)
+        : m_base(m_base), m_view(m_view), k(k) {}
+
+    std::string op_desc(ggml_tensor * t) override {
+        GGML_UNUSED(t);
+        return "NANO_Q8MV";
+    }
+    std::string vars() override {
+        return "case=neg_q8p_incompat_exec," + VARS_TO_STR3(m_base, m_view, k);
+    }
+    double max_nmse_err() override { return 5e-4; }
+    size_t max_tensors() override { return 16; }
+    bool use_weight_context() override { return true; }
+    const char * forbidden_fusion() override { return "nano_q8mv_any"; }
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        return build_graph(ctx, ctx);
+    }
+
+    ggml_tensor * build_graph(ggml_context * ctx, ggml_context * ctx_weights) override {
+        round = 0;
+        ggml_tensor * w = ggml_new_tensor_2d(ctx_weights, GGML_TYPE_Q8_0, k, m_view);
+        ggml_tensor * x = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, k, 1);
+        return ggml_mul_mat(ctx, w, x);
+    }
+
+    void initialize_tensors(ggml_context * ctx) override {
+        for (ggml_tensor * t = ggml_get_first_tensor(ctx); t != nullptr; t = ggml_get_next_tensor(ctx, t)) {
+            if (t->op == GGML_OP_NONE) {
+                init_tensor_uniform(t);
+            }
+        }
+    }
+
+    void before_backend_eval(ggml_backend_t backend) override {
+        GGML_UNUSED(backend);
+        ++round;
+    }
+
+    bool verify_backend_result(ggml_backend_t backend) override {
+        if (!nano_q8mv_is_cuda(backend) || round != 1) {
+            return true;
+        }
+#if defined(__linux__)
+        const char * be_name = ggml_backend_dev_name(ggml_backend_get_device(backend));
+        struct child_spec {
+            const char * mode;
+            const char * bf16_det;
+            const char * bf16_min_n;
+            const char * dis_fuse;
+            const char * nk_on;
+            const char * nk_min_rows;
+            const char * nk_mint;
+        };
+        const child_spec specs[] = {
+            { "bf16_det_8", "8", "1", "1", "0", nullptr, nullptr },
+            { "bf16_det_9", "9", "1", "1", "0", nullptr, nullptr },
+            { "plain_mm",   "0", "9", "1", "0", nullptr, nullptr },
+            { "bias",       "0", "9", "0", "0", nullptr, nullptr },
+            { "glu_gate",   "0", "9", "0", "0", nullptr, nullptr },
+            { "glu_up",     "0", "9", "0", "0", nullptr, nullptr },
+            { "shexp",      "0", "9", "0", "0", nullptr, nullptr },
+            { "mmg",        "0", "9", "0", "0", nullptr, nullptr },
+            { "normq",      "0", "9", "0", "0", nullptr, nullptr },
+            { "nk",         "0", "9", "1", "1", "1",     "1"     },
+        };
+        for (const auto & sp : specs) {
+            int pipefd[2];
+            if (pipe(pipefd) != 0) {
+                printf("[NANO_Q8MV:neg_q8p_incompat_exec:%s] pipe() failed ", sp.mode);
+                return false;
+            }
+            const pid_t pid = fork();
+            if (pid < 0) {
+                close(pipefd[0]);
+                close(pipefd[1]);
+                printf("[NANO_Q8MV:neg_q8p_incompat_exec:%s] fork() failed ", sp.mode);
+                return false;
+            }
+            if (pid == 0) {
+                // Child: do NOT touch CUDA before execv.
+                close(pipefd[0]);
+                dup2(pipefd[1], STDOUT_FILENO);
+                dup2(pipefd[1], STDERR_FILENO);
+                close(pipefd[1]);
+                setenv("GGML_TEST_NANO_Q8MV_Q8P_ABORT_CHILD", sp.mode, 1);
+                if (be_name) { setenv("GGML_TEST_NANO_Q8MV_BACKEND", be_name, 1); }
+                setenv("GGML_CUDA_Q8P", "1", 1);
+                setenv("GGML_CUDA_BF16_DET", sp.bf16_det, 1);
+                setenv("GGML_CUDA_BF16_DET_MIN_N", sp.bf16_min_n, 1);
+                setenv("GGML_CUDA_DISABLE_FUSION", sp.dis_fuse, 1);
+                setenv("GGML_CUDA_NK_DENSE_TC", sp.nk_on, 1);
+                if (sp.nk_min_rows) { setenv("GGML_CUDA_NK_DENSE_TC_MIN_ROWS", sp.nk_min_rows, 1); } else { unsetenv("GGML_CUDA_NK_DENSE_TC_MIN_ROWS"); }
+                if (sp.nk_mint)     { setenv("GGML_CUDA_NK_DENSE_TC_MINT",     sp.nk_mint,     1); } else { unsetenv("GGML_CUDA_NK_DENSE_TC_MINT"); }
+                unsetenv("GGML_CUDA_INKGLUE");
+                unsetenv("GGML_CUDA_INKGLUE_MMG");
+                unsetenv("GGML_CUDA_INKGLUE_NORMQ");
+                unsetenv("GGML_CUDA_GRAPH_OPT");
+                char exe[] = "/proc/self/exe";
+                char * const child_argv[] = { exe, nullptr };
+                execv(exe, child_argv);
+                _exit(127);
+            }
+            close(pipefd[1]);
+            std::string captured;
+            char buf[512];
+            for (;;) {
+                const ssize_t n = read(pipefd[0], buf, sizeof(buf));
+                if (n <= 0) { break; }
+                captured.append(buf, (size_t) n);
+            }
+            close(pipefd[0]);
+            int status = 0;
+            if (waitpid(pid, &status, 0) < 0) {
+                printf("[NANO_Q8MV:neg_q8p_incompat_exec:%s] waitpid() failed ", sp.mode);
+                return false;
+            }
+            const bool clean_zero = WIFEXITED(status) && WEXITSTATUS(status) == 0;
+            const bool ctrl_ok    = captured.find("[Q8P_CHILD_CTRL_OK]") != std::string::npos;
+            const bool bypassed   = captured.find("[Q8P_CHILD_BYPASS]")  != std::string::npos;
+            const bool got_diag   = captured.find("incompatible view of planar Q8_0 tensor") != std::string::npos;
+            if (clean_zero || !ctrl_ok || bypassed || !got_diag) {
+                printf("[NANO_Q8MV:neg_q8p_incompat_exec:%s] failed (status=0x%x ctrl_ok=%d bypassed=%d diag=%d out='%.240s') ",
+                       sp.mode, status, (int) ctrl_ok, (int) bypassed, (int) got_diag, captured.c_str());
+                return false;
+            }
+        }
+        return true;
+#else
+        return true;
+#endif
     }
 };
 
@@ -16485,6 +16891,7 @@ static void add_nano_q8mv_cases(std::vector<std::unique_ptr<test_case>> & cases,
     cases.emplace_back(new test_nano_q8mv_normq(1024, 3072, 1, /*mark_nano=*/false));
     cases.emplace_back(new test_nano_q8mv_shared_head(4096, 3072));
     cases.emplace_back(new test_nano_q8mv_neg_q8p_view(128, 3072));
+    cases.emplace_back(new test_nano_q8mv_q8p_incompat_exec(512, 64, 3072));
 
     // Dedicated CUDA graph capture/replay + intervening graph + same-graph eager parity,
     // two independent concurrent CUDA contexts, and real borrowed-scratch preflight arena.
@@ -58528,6 +58935,11 @@ int main(int argc, char ** argv) {
 #else
     setenv("GGML_CUDA_AI_ID_SKIP_ZERO", "1", 0);
 #endif
+    if (const char * child_mode = getenv("GGML_TEST_NANO_Q8MV_Q8P_ABORT_CHILD")) {
+        if (child_mode[0] != '\0') {
+            return run_nano_q8mv_q8p_abort_child(child_mode);
+        }
+    }
     if (getenv("GGML_TEST_NK_PREFIX_MASK") != nullptr) {
         return run_nk_prefix_mask_check();
     }

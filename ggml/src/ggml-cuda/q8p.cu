@@ -12,6 +12,7 @@
 #include "hc-q8-exact.cuh"
 #include "nk-dense-tc.cuh"
 #include "ggml-impl.h"
+#include "ggml-nano-q8mv.h"
 
 #if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
 #include "q8p-kern.cuh"
@@ -420,28 +421,16 @@ ggml_cuda_q8p_state ggml_cuda_q8p_classify(const ggml_tensor * t) {
     }
     std::lock_guard<std::mutex> lock(g_q8p_mu);
     const q8p_entry * e = ptr != 0 ? q8p_find_locked(dev, ptr) : nullptr;
-    if (e == nullptr) {
-        if (root_ptr != 0 && q8p_find_locked(dev, root_ptr) != nullptr) {
-            return GGML_CUDA_Q8P_INCOMPAT;
-        }
-        return GGML_CUDA_Q8P_NONE;
-    }
-    if (t->type != GGML_TYPE_Q8_0) {
-        return GGML_CUDA_Q8P_INCOMPAT;
-    }
-    const size_t offs    = (size_t) (ptr - e->base_ptr);
-    const size_t t_bytes = ggml_nbytes(t);
-    if (t->ne[0] != e->nb * QK8_0 || t->nb[0] != sizeof(block_q8_0) || t->nb[1] != e->row_bytes ||
-            (offs % e->row_bytes) != 0 || offs + t_bytes > e->nbytes) {
-        return GGML_CUDA_Q8P_INCOMPAT;
-    }
-    if (t->ne[2] > 1 && (t->nb[2] % e->row_bytes) != 0) {
-        return GGML_CUDA_Q8P_INCOMPAT;
-    }
-    if (t->ne[3] > 1 && (t->nb[3] % e->row_bytes) != 0) {
-        return GGML_CUDA_Q8P_INCOMPAT;
-    }
-    return GGML_CUDA_Q8P_PLANAR;
+    const bool root_in = (e == nullptr && root_ptr != 0 && q8p_find_locked(dev, root_ptr) != nullptr);
+    const ggml_q8p_geom_state gs = ggml_q8p_classify_matched_entry(
+        t, e != nullptr, root_in,
+        e != nullptr ? e->base_ptr  : 0,
+        e != nullptr ? e->nbytes    : 0,
+        e != nullptr ? e->nb        : 0,
+        e != nullptr ? e->row_bytes : 0);
+    return gs == GGML_Q8P_GEOM_PLANAR   ? GGML_CUDA_Q8P_PLANAR
+         : gs == GGML_Q8P_GEOM_INCOMPAT ? GGML_CUDA_Q8P_INCOMPAT
+         : GGML_CUDA_Q8P_NONE;
 }
 
 bool ggml_cuda_q8p_is_planar(const ggml_tensor * t) {

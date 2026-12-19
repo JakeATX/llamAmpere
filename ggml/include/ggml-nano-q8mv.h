@@ -324,6 +324,67 @@ static inline const char * ggml_nano_q8mv_expected_single_route(
     return "nano_q8mv_single";
 }
 
+// Pure geometry classification of a tensor against a matched planar Q8_0 registry entry.
+// Shared between q8p.cu and CPU unit tests so planar / incompatible-view rules stay exact.
+enum ggml_q8p_geom_state {
+    GGML_Q8P_GEOM_NONE     = 0,
+    GGML_Q8P_GEOM_PLANAR   = 1,
+    GGML_Q8P_GEOM_INCOMPAT = 2,
+};
+
+static inline enum ggml_q8p_geom_state ggml_q8p_classify_matched_entry(
+        const struct ggml_tensor * t,
+        bool                       ptr_in_entry,
+        bool                       root_in_entry,
+        uintptr_t                  entry_base_ptr,
+        size_t                     entry_nbytes,
+        int64_t                    entry_nb,
+        size_t                     entry_row_bytes) {
+    if (t == NULL) {
+        return GGML_Q8P_GEOM_NONE;
+    }
+    if (!ptr_in_entry) {
+        return root_in_entry ? GGML_Q8P_GEOM_INCOMPAT : GGML_Q8P_GEOM_NONE;
+    }
+    if (t->type != GGML_TYPE_Q8_0) {
+        return GGML_Q8P_GEOM_INCOMPAT;
+    }
+    const uintptr_t ptr  = (uintptr_t) t->data;
+    const size_t offs    = (size_t) (ptr - entry_base_ptr);
+    const size_t t_bytes = ggml_nbytes(t);
+    if (t->ne[0] != entry_nb * 32 || t->nb[0] != ggml_type_size(GGML_TYPE_Q8_0) ||
+            t->nb[1] != entry_row_bytes || (offs % entry_row_bytes) != 0 ||
+            offs + t_bytes > entry_nbytes) {
+        return GGML_Q8P_GEOM_INCOMPAT;
+    }
+    if (t->ne[2] > 1 && (t->nb[2] % entry_row_bytes) != 0) {
+        return GGML_Q8P_GEOM_INCOMPAT;
+    }
+    if (t->ne[3] > 1 && (t->nb[3] % entry_row_bytes) != 0) {
+        return GGML_Q8P_GEOM_INCOMPAT;
+    }
+    return GGML_Q8P_GEOM_PLANAR;
+}
+
+// Pure BF16_DET Q8_0 weight eligibility rule: rejects any weight touching planar Q8P storage
+// (both valid PLANAR and INCOMPAT views), preventing +272 B views of >256-row planar bases
+// from entering BF16_DET before the ordinary incompatible-view abort.
+static inline bool ggml_bf16_det_q8_weight_allowed(
+        int                        bf16_det_mode,
+        const struct ggml_tensor * w,
+        enum ggml_q8p_geom_state   q8p_state) {
+    if (bf16_det_mode == 0 || w == NULL || w->ne[1] > 256 || w->type != GGML_TYPE_Q8_0) {
+        return false;
+    }
+    if (q8p_state != GGML_Q8P_GEOM_NONE) {
+        return false;
+    }
+    if (bf16_det_mode == 3) {
+        return strstr(w->name, "ssm_alpha") != NULL || strstr(w->name, "ssm_beta") != NULL;
+    }
+    return true;
+}
+
 #ifdef __cplusplus
 }
 #endif

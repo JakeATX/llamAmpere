@@ -5494,14 +5494,6 @@ static void ggml_cuda_mul_mat(ggml_backend_cuda_context & ctx, const ggml_tensor
     if (ggml_cuda_nvfp4_planar_active() && (ggml_cuda_nvfp4_planar_any(src0_) || ggml_cuda_nvfp4_planar_any(src1_))) {
         GGML_ABORT("%s: planar NVFP4 tensor reached unhooked mul_mat (%s)", __func__, src0_->name);
     }
-    // [UBKLD2] small-M BF16 / Q8_0 products in a batch-invariant kernel (bf16-det.cu); default off,
-    // GGML_CUDA_BF16_DET=3 = GDN alpha / beta (the gated scope)
-    if (ggml_cuda_bf16_det_takes(src0_) && src0_->buffer != nullptr &&
-            src0_->buffer->buft == ggml_backend_cuda_buffer_type(ctx.device) &&
-            ggml_cuda_bf16_det_mul_mat(ctx, src0_, src1_, dst)) {
-        GGML_CUDA_PATH_FAM("bf16-det", "mul_mat", src0_, src1_->ne[1]*src1_->ne[2]*src1_->ne[3]);
-        return;
-    }
     if (ggml_cuda_q8p_active()) {
         if (ggml_cuda_q8p_touches(dst) || ggml_cuda_q8p_touches(src1_)) {
             GGML_ABORT("%s: planar Q8_0 tensor reached mul_mat as dst/src1 (%s)", __func__, dst->name);
@@ -5509,6 +5501,14 @@ static void ggml_cuda_mul_mat(ggml_backend_cuda_context & ctx, const ggml_tensor
         if (ggml_cuda_q8p_is_incompat(src0_)) {
             GGML_ABORT("%s: incompatible view of planar Q8_0 tensor reached mul_mat (%s)", __func__, src0_->name);
         }
+    }
+    // [UBKLD2] small-M BF16 / Q8_0 products in a batch-invariant kernel (bf16-det.cu); default off,
+    // GGML_CUDA_BF16_DET=3 = GDN alpha / beta (the gated scope)
+    if (ggml_cuda_bf16_det_takes(src0_) && src0_->buffer != nullptr &&
+            src0_->buffer->buft == ggml_backend_cuda_buffer_type(ctx.device) &&
+            ggml_cuda_bf16_det_mul_mat(ctx, src0_, src1_, dst)) {
+        GGML_CUDA_PATH_FAM("bf16-det", "mul_mat", src0_, src1_->ne[1]*src1_->ne[2]*src1_->ne[3]);
+        return;
     }
     // Q8_CR weights are stored rotated: rotate the activations with the same
     // matrix and run the standard Q8_0 kernels (the rotations cancel)
@@ -13791,7 +13791,7 @@ static bool ggml_cuda_match_q4p_gdn_gates(const ggml_cgraph * cgraph, int i, int
     const int64_t max_t = is_bf16 ? 32 : (ggml_cuda_gdng_fast_wide_enabled() ? 32 : 8);
     if (y->type != GGML_TYPE_F32 || y->ne[1] < 1 || (!any_width && y->ne[1] > max_t) ||
             ggml_get_op_params_i32(node, 1) != GGML_HINT_NONE ||
-            ggml_cuda_bf16_det_takes(node->src[0]) || ggml_cuda_q8p_is(node->src[0])) {
+            ggml_cuda_bf16_det_takes(node->src[0]) || ggml_cuda_q8p_touches(node->src[0])) {
         return false;
     }
     const int64_t T = y->ne[1];
@@ -13859,7 +13859,7 @@ static bool ggml_cuda_match_q4p_gdn_gates(const ggml_cgraph * cgraph, int i, int
             c0.is_beta != c1.is_beta && c0.mm->src[1] == c1.mm->src[1] &&
             c1.mm->type == GGML_TYPE_F32 && c1.mm->src[0]->type == node->src[0]->type &&
             ggml_get_op_params_i32(c1.mm, 1) == GGML_HINT_NONE &&
-            !ggml_cuda_bf16_det_takes(c1.mm->src[0]) && !ggml_cuda_q8p_is(c1.mm->src[0])) {
+            !ggml_cuda_bf16_det_takes(c1.mm->src[0]) && !ggml_cuda_q8p_touches(c1.mm->src[0])) {
         const ggml_cuda_gdn_gates_chain & ca = c0.is_beta ? c1 : c0;
         const ggml_cuda_gdn_gates_chain & cb = c0.is_beta ? c0 : c1;
         const int64_t nrows = ca.mm->src[0]->ne[1];
@@ -28829,6 +28829,9 @@ static void * ggml_backend_cuda_reg_get_proc_address(ggml_backend_reg_t reg, con
                     if (ggml_cuda_q8p_is_incompat(w)) {
                         mask |= (1u << 6);
                     }
+                    if (ggml_cuda_bf16_det_takes(w)) {
+                        mask |= (1u << 10);
+                    }
                 }
             }
             if (node_idx + 1 < cgraph->n_nodes &&
@@ -28859,6 +28862,11 @@ static void * ggml_backend_cuda_reg_get_proc_address(ggml_backend_reg_t reg, con
     if (strcmp(name, "ggml_backend_cuda_q8p_is_planar") == 0) {
         return (void *) +[](const ggml_tensor * t) -> bool {
             return ggml_cuda_q8p_is_planar(t);
+        };
+    }
+    if (strcmp(name, "ggml_backend_cuda_bf16_det_takes_test") == 0) {
+        return (void *) +[](const ggml_tensor * w) -> bool {
+            return ggml_cuda_bf16_det_takes(w);
         };
     }
     if (strcmp(name, "ggml_backend_cuda_q8p_check_eligible") == 0) {

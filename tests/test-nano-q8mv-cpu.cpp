@@ -480,10 +480,99 @@ static void test_activation_quant_non_bit_identity() {
     NANO_CHECK(q8mv_dot != q8a16_dot);
 }
 
+// BLOCKER 1 (Astra round 5): exact planar Q8_0 view counterexample vs BF16_DET.
+// Base K=3072, M=512 (>256 row BF16_DET repack exclusion) is repacked to planar Q8P;
+// a contiguous K=3072, M=64 view at +272 B (16B-aligned, non-row-aligned) must classify as
+// INCOMPAT and be rejected by BF16_DET modes 3/8/9 (using q8p_touches, not !q8p_is_planar),
+// while a non-planar M=64 control remains eligible for BF16_DET modes 8/9.
+static void test_blocker1_planar_q8p_bf16_det_counterexample() {
+    ggml_init_params p = { ggml_tensor_overhead() * 32, nullptr, true };
+    ggml_context_ptr ctx(ggml_init(p));
+    NANO_CHECK(ctx != nullptr);
+    if (!ctx) {
+        return;
+    }
+
+    const int64_t K         = 3072;
+    const int64_t M_base    = 512;
+    const int64_t M_view    = 64;
+    const int64_t nb        = K / 32;
+    const size_t  row_bytes = (size_t) nb * ggml_type_size(GGML_TYPE_Q8_0);
+    const size_t  nbytes    = (size_t) M_base * row_bytes;
+    const uintptr_t base_ptr = 0x100000000ull;
+
+    ggml_tensor * w_base = ggml_new_tensor_2d(ctx.get(), GGML_TYPE_Q8_0, K, M_base);
+    ggml_set_name(w_base, "blk.0.attn_k.weight");
+    w_base->data = (void *) base_ptr;
+
+    // Step 1: M=512 exceeds BF16_DET's 256-row limit, so BF16_DET repack exclusion does not protect w_base.
+    NANO_CHECK(!ggml_bf16_det_q8_weight_allowed(8, w_base, GGML_Q8P_GEOM_NONE));
+    NANO_CHECK(!ggml_bf16_det_q8_weight_allowed(9, w_base, GGML_Q8P_GEOM_NONE));
+    NANO_CHECK(ggml_q8p_classify_matched_entry(w_base, true, false, base_ptr, nbytes, nb, row_bytes) == GGML_Q8P_GEOM_PLANAR);
+
+    // Step 2: Contiguous K=3072, M=64 view at +272 B (8 * 34 B, 16B-aligned, partway into row 0).
+    const size_t off272 = 8u * ggml_type_size(GGML_TYPE_Q8_0);
+    NANO_CHECK(off272 == 272u && (off272 % 16u) == 0u && (off272 % row_bytes) != 0u);
+    ggml_tensor * w_bad = ggml_view_2d(ctx.get(), w_base, K, M_view, row_bytes, off272);
+    ggml_set_name(w_bad, "blk.0.ssm_alpha.weight"); // even a gated-scope name must be rejected
+    w_bad->data = (void *) (base_ptr + off272);
+
+    const ggml_q8p_geom_state st_bad = ggml_q8p_classify_matched_entry(
+        w_bad, true, false, base_ptr, nbytes, nb, row_bytes);
+    NANO_CHECK(st_bad == GGML_Q8P_GEOM_INCOMPAT);
+    // Demonstrate why the old !is_planar predicate failed while the fixed touches-based predicate rejects it.
+    NANO_CHECK(st_bad != GGML_Q8P_GEOM_PLANAR);
+    NANO_CHECK(!ggml_bf16_det_q8_weight_allowed(3, w_bad, st_bad));
+    NANO_CHECK(!ggml_bf16_det_q8_weight_allowed(8, w_bad, st_bad));
+    NANO_CHECK(!ggml_bf16_det_q8_weight_allowed(9, w_bad, st_bad));
+
+    // Pointer-only alias (view_src == nullptr) at +272 B inside the planar base.
+    ggml_tensor w_alias = *w_bad;
+    w_alias.view_src  = nullptr;
+    w_alias.view_offs = 0;
+    const ggml_q8p_geom_state st_alias = ggml_q8p_classify_matched_entry(
+        &w_alias, true, false, base_ptr, nbytes, nb, row_bytes);
+    NANO_CHECK(st_alias == GGML_Q8P_GEOM_INCOMPAT);
+    NANO_CHECK(!ggml_bf16_det_q8_weight_allowed(8, &w_alias, st_alias));
+    NANO_CHECK(!ggml_bf16_det_q8_weight_allowed(9, &w_alias, st_alias));
+
+    // Valid whole-row control view at +1 row (+3264 B): PLANAR, rejected by BF16_DET (stays on planar path).
+    ggml_tensor * w_good = ggml_view_2d(ctx.get(), w_base, K, M_view, row_bytes, row_bytes);
+    w_good->data = (void *) (base_ptr + row_bytes);
+    const ggml_q8p_geom_state st_good = ggml_q8p_classify_matched_entry(
+        w_good, true, false, base_ptr, nbytes, nb, row_bytes);
+    NANO_CHECK(st_good == GGML_Q8P_GEOM_PLANAR);
+    NANO_CHECK(!ggml_bf16_det_q8_weight_allowed(8, w_good, st_good));
+    NANO_CHECK(!ggml_bf16_det_q8_weight_allowed(9, w_good, st_good));
+
+    // Root-in-planar view whose data pointer fell outside the entry range -> INCOMPAT, rejected by BF16_DET.
+    ggml_tensor * w_oob = ggml_view_2d(ctx.get(), w_base, K, M_view, row_bytes, 0);
+    w_oob->data = (void *) (base_ptr + nbytes + 64u);
+    const ggml_q8p_geom_state st_oob = ggml_q8p_classify_matched_entry(
+        w_oob, false, true, 0, 0, 0, 0);
+    NANO_CHECK(st_oob == GGML_Q8P_GEOM_INCOMPAT);
+    NANO_CHECK(!ggml_bf16_det_q8_weight_allowed(8, w_oob, st_oob));
+
+    // Non-planar M=64 control outside planar registry -> NONE, accepted by BF16_DET modes 8/9 (and mode 3 if GDN gate).
+    ggml_tensor * w_plain = ggml_new_tensor_2d(ctx.get(), GGML_TYPE_Q8_0, K, M_view);
+    ggml_set_name(w_plain, "blk.0.ffn_down.weight");
+    w_plain->data = (void *) (base_ptr + nbytes + 0x100000ull);
+    const ggml_q8p_geom_state st_plain = ggml_q8p_classify_matched_entry(
+        w_plain, false, false, 0, 0, 0, 0);
+    NANO_CHECK(st_plain == GGML_Q8P_GEOM_NONE);
+    NANO_CHECK(!ggml_bf16_det_q8_weight_allowed(0, w_plain, st_plain));
+    NANO_CHECK(!ggml_bf16_det_q8_weight_allowed(3, w_plain, st_plain));
+    NANO_CHECK( ggml_bf16_det_q8_weight_allowed(8, w_plain, st_plain));
+    NANO_CHECK( ggml_bf16_det_q8_weight_allowed(9, w_plain, st_plain));
+    ggml_set_name(w_plain, "blk.0.ssm_alpha.weight");
+    NANO_CHECK( ggml_bf16_det_q8_weight_allowed(3, w_plain, st_plain));
+}
+
 int main() {
     ggml_backend_load_all();
     test_normq_gallocr_alias_repro();
     test_q8p_envelope_invariants();
+    test_blocker1_planar_q8p_bf16_det_counterexample();
     test_env_and_prompt_cache_isolation();
     test_shared_head_positive_permission();
     test_compiled_arch_guard();
