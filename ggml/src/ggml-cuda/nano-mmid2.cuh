@@ -27,6 +27,7 @@ bool ggml_cuda_nano_mmid2_try(ggml_backend_cuda_context & ctx, ggml_tensor * dst
 #ifdef __cplusplus
 extern "C" {
 #endif
+GGML_BACKEND_API bool     ggml_cuda_nano_mmid2_capable(ggml_backend_t backend);
 GGML_BACKEND_API uint64_t ggml_cuda_nano_mmid2_fire_count(int which);
 GGML_BACKEND_API void     ggml_cuda_nano_mmid2_reset_fire_count(void);
 // Test-only override: mode 0 = use env (default), 1 = force ON, -1 = force OFF.

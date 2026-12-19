@@ -29172,6 +29172,9 @@ static void * ggml_backend_cuda_reg_get_proc_address(ggml_backend_reg_t reg, con
     if (strcmp(name, "ggml_backend_cuda_keep_warm_stop") == 0) {
         return (void *)ggml_backend_cuda_keep_warm_stop;
     }
+    if (strcmp(name, "ggml_cuda_nano_mmid2_capable") == 0) {
+        return (void *)ggml_cuda_nano_mmid2_capable;
+    }
     if (strcmp(name, "ggml_cuda_nano_mmid2_fire_count") == 0) {
         return (void *)ggml_cuda_nano_mmid2_fire_count;
     }

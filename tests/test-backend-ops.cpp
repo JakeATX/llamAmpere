@@ -17038,17 +17038,29 @@ struct test_nano_mmid2 : public test_mul_mat_id {
 
     bool verify_backend_result(ggml_backend_t backend) override {
         ggml_backend_reg_t reg = ggml_backend_dev_backend_reg(ggml_backend_get_device(backend));
-        if (!reg || out_tensor == nullptr) {
+        if (strncmp(ggml_backend_name(backend), "CUDA", 4) != 0) {
             return true;
         }
+        if (!reg || !out_tensor) {
+            return false;
+        }
+        typedef bool (*capable_fn_t)(ggml_backend_t);
+        auto capable_fn = (capable_fn_t) ggml_backend_reg_get_proc_address(reg, "ggml_cuda_nano_mmid2_capable");
         typedef uint64_t (*fire_fn_t)(int);
         typedef void     (*reset_fn_t)(void);
         typedef void     (*force_fn_t)(int);
         fire_fn_t  fire_fn  = (fire_fn_t)  ggml_backend_reg_get_proc_address(reg, "ggml_cuda_nano_mmid2_fire_count");
         reset_fn_t reset_fn = (reset_fn_t) ggml_backend_reg_get_proc_address(reg, "ggml_cuda_nano_mmid2_reset_fire_count");
         force_fn_t force_fn = (force_fn_t) ggml_backend_reg_get_proc_address(reg, "ggml_cuda_nano_mmid2_set_force");
-        if (!fire_fn || !reset_fn || !force_fn) {
-            return true; // non-CUDA backend (e.g. CPU)
+        if (!capable_fn || !fire_fn || !reset_fn || !force_fn) {
+            printf("[NANO_MMID2] missing CUDA test procedures ");
+            return false;
+        }
+        const bool capable = capable_fn(backend);
+        const char * expected = getenv("GGML_TEST_NANO_MMID2_EXPECT");
+        if (expected && capable != (atoi(expected) != 0)) {
+            printf("[NANO_MMID2] unexpected device/build capability %d ", (int) capable);
+            return false;
         }
 
         auto env_bool = [](const char * name, bool def_v) -> bool {
@@ -17063,7 +17075,7 @@ struct test_nano_mmid2 : public test_mul_mat_id {
         // 1. Check the env-driven initial evaluation just completed by eval().
         const uint64_t env_total = fire_fn(-1);
         const uint64_t env_exp   = (expected_fire_idx >= 0) ? fire_fn(expected_fire_idx) : 0;
-        const bool expect_env_fire = (expected_fire_idx >= 0) && env_master && env_sub && !aif_disabled;
+        const bool expect_env_fire = capable && (expected_fire_idx >= 0) && env_master && env_sub && !aif_disabled;
         if (expect_env_fire) {
             if (env_exp < 1 || env_total != env_exp) {
                 printf("[NANO_MMID2] env-on fire mismatch: expected idx=%d >=1, got idx=%llu total=%llu ",
@@ -17136,7 +17148,7 @@ struct test_nano_mmid2 : public test_mul_mat_id {
         const uint64_t on_total = fire_fn(-1);
         const uint64_t on_exp   = (expected_fire_idx >= 0) ? fire_fn(expected_fire_idx) : 0;
         ggml_backend_tensor_get(out_tensor, out_on.data(), 0, nb);
-        if (expected_fire_idx < 0 || aif_disabled) {
+        if (!capable || expected_fire_idx < 0 || aif_disabled) {
             if (on_total != 0) {
                 printf("[NANO_MMID2] guard bypass under force=+1: total=%llu ", (unsigned long long) on_total);
                 return false;
@@ -17147,7 +17159,7 @@ struct test_nano_mmid2 : public test_mul_mat_id {
             }
             // For the MXFP4 N=8 scale-underflow regression, also verify pure amax=2^-20 input stays
             // zero-fire, byte-identical to stock MMQ, and produces nonzero FP32 D4 output (unlike FP16 q8_1).
-            if (scale_underflow && out_tensor->src[1] != nullptr) {
+            if (capable && scale_underflow && out_tensor->src[1] != nullptr) {
                 ggml_tensor * x_t = out_tensor->src[1];
                 const size_t x_nb = ggml_nbytes(x_t);
                 std::vector<float> x_orig(x_nb / sizeof(float));

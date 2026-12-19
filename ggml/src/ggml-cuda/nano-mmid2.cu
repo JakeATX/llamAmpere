@@ -45,19 +45,12 @@ static bool nano_mmid2_aif25_global_on() {
     return on;
 }
 
-// Fail-closed compile-time arch guard: verify the binary actually embeds sm_80+ code.
-static bool nano_mmid2_compiled_ampere_ok() {
-#if defined(GGML_USE_HIP) || defined(GGML_USE_MUSA)
-    return false;
-#elif defined(__CUDA_ARCH_LIST__)
-    static constexpr int arches[] = { __CUDA_ARCH_LIST__ };
-    for (int a : arches) {
-        if (a >= 800) {
-            return true;
-        }
-    }
-    return false;
+static bool nano_mmid2_device_supported(int cc) {
+#if defined(__CUDA_ARCH_LIST__) && !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+    // A newer cubin cannot supply the kernel body when this device falls back to older PTX.
+    return cc == GGML_CUDA_CC_AMPERE_GA10X && ggml_cuda_highest_compiled_arch(cc) >= GGML_CUDA_CC_AMPERE;
 #else
+    (void) cc;
     return false;
 #endif
 }
@@ -2656,7 +2649,7 @@ bool ggml_cuda_nano_mmid2_supported(const ggml_tensor * dst, int cc) {
     if (!ggml_cuda_nano_mmid2_enabled()) {
         return false;
     }
-    if (!GGML_CUDA_CC_IS_NVIDIA(cc) || cc < GGML_CUDA_CC_AMPERE || !nano_mmid2_compiled_ampere_ok()) {
+    if (!nano_mmid2_device_supported(cc)) {
         return false;
     }
     const nano_mmid2_desc d = nano_mmid2_make_desc(dst);
@@ -2673,7 +2666,7 @@ bool ggml_cuda_nano_mmid2_try(ggml_backend_cuda_context & ctx, ggml_tensor * dst
         return false;
     }
     const int cc = ggml_cuda_info().devices[ctx.device].cc;
-    if (!GGML_CUDA_CC_IS_NVIDIA(cc) || cc < GGML_CUDA_CC_AMPERE || !nano_mmid2_compiled_ampere_ok()) {
+    if (!nano_mmid2_device_supported(cc)) {
         return false;
     }
     const nano_mmid2_desc d = nano_mmid2_make_desc(dst);
@@ -2728,6 +2721,14 @@ bool ggml_cuda_nano_mmid2_try(ggml_backend_cuda_context & ctx, ggml_tensor * dst
 }
 
 extern "C" {
+
+bool ggml_cuda_nano_mmid2_capable(ggml_backend_t backend) {
+    if (!backend || !ggml_backend_is_cuda(backend)) {
+        return false;
+    }
+    const auto * ctx = static_cast<const ggml_backend_cuda_context *>(backend->context);
+    return nano_mmid2_device_supported(ggml_cuda_info().devices[ctx->device].cc);
+}
 
 uint64_t ggml_cuda_nano_mmid2_fire_count(int which) {
     if (which == -1) {
