@@ -2012,6 +2012,9 @@ int main() {
                 CHECK(ctx && ctx->get_moe_cache());
                 const uint64_t token = llama_moe_verify_begin_v2(ctx, 0, 1, width);
                 CHECK((token != 0) == (stages != 0));
+                if (token) {
+                    CHECK(llama_moe_cache_verify(ctx, 0, width, 0));
+                }
                 std::vector<float> logits;
                 CHECK(nemochonk_fixture_decode_batch(ctx, batch, 0, 0, cfg.n_vocab, logits));
                 if (stages == 0) {
@@ -2019,8 +2022,9 @@ int main() {
                 } else {
                     CHECK(identical(reference, logits));
                     const bool eligible = width <= 6 && stages == 50;
-                    const int accepted = eligible ? width : width % 2;
+                    const int accepted = eligible ? width : width % 2 + 2;
                     llama_moe_og_stats st;
+                    CHECK(llama_moe_cache_verify(ctx, 0, width, accepted));
                     if (!eligible) {
                         CHECK(ctx->get_moe_cache()->og_stats(1, st) && !st.clock && !st.filled);
                         CHECK(st.visits == 1);

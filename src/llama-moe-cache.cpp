@@ -1747,7 +1747,9 @@ struct llama_moe_cache::impl {
     }
 
     bool record_verify(int32_t il, int32_t ci, int32_t used, const std::vector<int32_t> & routes) {
-        if (verify_rows.empty() || il != ci || used <= 0 || routes.size() != verify_rows.size()*used) {
+        // An exact transaction replays its own accepted rows, including on ordinary lookup fallback.
+        if (verify_rows.empty() || submitted_verify_active.load(std::memory_order_acquire) ||
+                il != ci || used <= 0 || routes.size() != verify_rows.size()*used) {
             return false;
         }
         verify_routes.push_back({ ci, used, routes, verify_rows });
