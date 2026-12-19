@@ -3286,26 +3286,53 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
 
     // fork (NANOOG, LLAMA_NANO_OG_AUTO=1, off by default): Nano with host experts reads into anonymous memory when it fits the free
     // RAM so the experts can be page-locked for ONEGRAPH (a read-only file mapping cannot be). One log line either way.
-    llama_moe_og_nano_auto_set(false);
-    if (arch == LLM_ARCH_NEMOCHONK && ml.use_mmap && params.load_mode == LLAMA_LOAD_MODE_AUTO &&
-            params.tensor_buft_overrides && params.tensor_buft_overrides[0].pattern &&
-            n_gpu_layers > 0 && devices.size() == 1 && llama_moe_og_nano_auto_wanted()) {
-        size_t exp_bytes = 0;
-        for (const auto & kv : ml.weights_map) {
-            if (kv.first.find("_exps") != std::string::npos && kv.second.tensor) {
-                exp_bytes += ggml_nbytes(kv.second.tensor);
+    if (arch == LLM_ARCH_NEMOCHONK) { // per model: a draft or other model loaded later never clears or sets the Nano state
+        llama_moe_og_nano_auto_set(false);
+    }
+    if (arch == LLM_ARCH_NEMOCHONK && llama_moe_og_nano_auto_wanted()) {
+        const bool has_ot = params.tensor_buft_overrides && params.tensor_buft_overrides[0].pattern;
+        const char * skip = nullptr; // why the auto decision does not apply at all (one log line either way)
+        if (!ml.use_mmap || params.load_mode != LLAMA_LOAD_MODE_AUTO) { skip = "-lm / --no-mmap / --mlock given"; }
+        else if (ml.no_alloc)                     { skip = "dry run (no_alloc, --fit)"; }
+        else if (ml.use_moe_arena)                { skip = "the expert arena is on"; }
+        else if (llama_moe_ram_tier_explicit())   { skip = "the RAM tier is explicit"; }
+        else if (llama_moe_nvme_enabled())        { skip = "the NVMe tier is on"; }
+        else if (!has_ot || n_gpu_layers <= 0)    { skip = "no host experts (--cpu-moe / -ot) or no GPU layers"; }
+        else if (devices.size() != 1)             { skip = "more than one device (use one card or -sm none)"; }
+        if (skip) {
+            if (!ml.no_alloc) {
+                LLAMA_LOG_INFO("%s: [NANOOG] off: %s: mmap, regular lookups\n", __func__, skip);
             }
-        }
-        const size_t headroom = (size_t) 6 << 30;
-        const size_t avail    = llama_moe_arena::available_memory();
-        if (exp_bytes > 0 && avail >= exp_bytes + headroom) {
-            ml.use_mmap = false;
-            llama_moe_og_nano_auto_set(true);
-            LLAMA_LOG_INFO("%s: [NANOOG] host experts %.1f GiB fit the free RAM (%.1f GiB, headroom 6 GiB): anonymous load, ONEGRAPH on\n",
-                    __func__, exp_bytes / 1073741824.0, avail / 1073741824.0);
         } else {
-            LLAMA_LOG_INFO("%s: [NANOOG] off: host experts %.1f GiB + 6 GiB headroom do not fit the free RAM (%.1f GiB): mmap, regular lookups\n",
-                    __func__, exp_bytes / 1073741824.0, avail / 1073741824.0);
+            // the pinned footprint: the expert tensors plus the other host tensors (token embedding)
+            size_t exp_bytes = 0, host_other = 0;
+            for (const auto & kv : ml.weights_map) {
+                if (!kv.second.tensor) { continue; }
+                if (kv.first.find("_exps") != std::string::npos)         { exp_bytes  += ggml_nbytes(kv.second.tensor); }
+                else if (kv.first.find("token_embd") != std::string::npos) { host_other += ggml_nbytes(kv.second.tensor); }
+            }
+            const size_t foot = exp_bytes + host_other;
+            // headroom: the tree's page-locked floor (arena 7 GiB, or the RAMSAFE value when set), LLAMA_NANO_OG_HEADROOM_GIB overrides
+            size_t headroom = llama_moe_arena::ram_headroom();
+            if (const char * hv = getenv("LLAMA_NANO_OG_HEADROOM_GIB"); hv && hv[0] && atof(hv) >= 0.0) {
+                headroom = (size_t) (atof(hv) * 1073741824.0);
+            }
+            size_t avail = llama_moe_arena::available_memory();
+#ifdef _WIN32
+            // an anonymous load is private commit: the commit budget must hold it too (-1 = unknown: mmap)
+            const int64_t commit_mib = llama_moe_arena::commit_headroom_mib();
+            const size_t  commit     = commit_mib < 0 ? 0 : (size_t) commit_mib << 20;
+            avail = std::min(avail, commit);
+#endif
+            if (foot > 0 && avail > 1 && avail >= foot + headroom) {
+                ml.use_mmap = false;
+                llama_moe_og_nano_auto_set(true);
+                LLAMA_LOG_INFO("%s: [NANOOG] pinned footprint %.1f GiB (experts %.1f + host %.1f) + %.1f GiB headroom fit the free RAM (%.1f GiB): anonymous load, ONEGRAPH on\n",
+                        __func__, foot / 1073741824.0, exp_bytes / 1073741824.0, host_other / 1073741824.0, headroom / 1073741824.0, avail / 1073741824.0);
+            } else {
+                LLAMA_LOG_INFO("%s: [NANOOG] off: pinned footprint %.1f GiB + %.1f GiB headroom do not fit the free RAM (%.1f GiB): mmap, regular lookups\n",
+                        __func__, foot / 1073741824.0, headroom / 1073741824.0, avail / 1073741824.0);
+            }
         }
     }
 

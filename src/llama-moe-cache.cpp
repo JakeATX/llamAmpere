@@ -1618,18 +1618,20 @@ struct llama_moe_cache::impl {
     // sharing one portable page-locked host expert registration table (kill switch: LLAMA_MOE_ONEGRAPH_MULTI=0).
     void og_init(const llama_model & model, bool no_alloc) {
         const bool explicit_og = llama_moe_og::is_explicit();
-        const int want_og = llama_moe_og::mode((model.arch == LLM_ARCH_QWEN4EXP && !kvtail_ok) || llama_moe_og_nano_auto_on());
+        // NANOOG: per model; the loader chose the anonymous load for this Nano, so a decline below is logged (explicit_og logs)
+        const bool nano_auto = model.arch == LLM_ARCH_NEMOCHONK && llama_moe_og_nano_auto_on();
+        const int want_og = llama_moe_og::mode((model.arch == LLM_ARCH_QWEN4EXP && !kvtail_ok) || nano_auto);
         if (want_og == 0) {
             return;
         }
         if (tsplit) {
-            if (explicit_og && !no_alloc) {
+            if ((explicit_og || nano_auto) && !no_alloc) {
                 LLAMA_LOG_INFO("%s: [INKTSPLIT] ONEGRAPH is off under tensor split: lookups go through the host slot table\n", __func__);
             }
             return;
         }
         if (no_alloc || kvtail_ok || n_zero > 0 || round_on || stage_on || fewrow_r > 0 || trace != nullptr) {
-            if (explicit_og && !no_alloc) {
+            if ((explicit_og || nano_auto) && !no_alloc) {
                 LLAMA_LOG_WARN("%s: [ONEGRAPH] off: needs no CPU share, KVTAIL, round/staged admission, few-row tier or trace\n", __func__);
             }
             return;
