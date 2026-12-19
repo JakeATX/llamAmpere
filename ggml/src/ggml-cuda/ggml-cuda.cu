@@ -21948,7 +21948,8 @@ static int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph 
     }
 
     // [NANO-CLIMB Unit B] Opt-in bit-exact N=1 hyper-connection write+add (LLAMA_NANO_FUSE_TAIL=1).
-    if (node->op == GGML_OP_MUL_MAT && ggml_cuda_nano_hc_tail_enabled()) {
+    if (node->op == GGML_OP_MUL_MAT && cuda_ctx->stream_context().concurrent_events.empty() &&
+            ggml_cuda_nano_hc_tail_enabled()) {
         const auto is_local = +[](const ggml_backend_cuda_context & c, const ggml_tensor * t) -> bool {
             if (t == nullptr || t->data == nullptr) {
                 return false;
@@ -22079,7 +22080,8 @@ static int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph 
     }
 
     // [NANO-CLIMB Unit B] Opt-in bit-exact N=1 paired RMSNorm+mul (LLAMA_NANO_FUSE_TAIL=1).
-    if (node->op == GGML_OP_RMS_NORM && ggml_cuda_nano_hc_tail_enabled()) {
+    if (node->op == GGML_OP_RMS_NORM && cuda_ctx->stream_context().concurrent_events.empty() &&
+            ggml_cuda_nano_hc_tail_enabled()) {
         const auto is_local = +[](const ggml_backend_cuda_context & c, const ggml_tensor * t) -> bool {
             if (t == nullptr || t->data == nullptr) {
                 return false;

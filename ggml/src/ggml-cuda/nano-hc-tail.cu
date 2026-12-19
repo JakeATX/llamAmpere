@@ -556,7 +556,7 @@ void ggml_cuda_nano_hc_tail_add_alloc_deps(const ggml_cgraph * cgraph,
 
 int ggml_cuda_try_nano_hc_write_add(ggml_backend_cuda_context & ctx, const ggml_cgraph * cgraph, int i,
                                     ggml_cuda_nano_is_local_fn is_local) {
-    if (!ggml_cuda_nano_hc_tail_enabled()) {
+    if (!ggml_cuda_nano_hc_tail_enabled() || !ctx.stream_context().concurrent_events.empty()) {
         return -1;
     }
 
@@ -620,7 +620,8 @@ int ggml_cuda_try_nano_hc_write_add(ggml_backend_cuda_context & ctx, const ggml_
 
 int ggml_cuda_try_nano_dual_rms_norm(ggml_backend_cuda_context & ctx, const ggml_cgraph * cgraph, int i,
                                      ggml_cuda_nano_is_local_fn is_local) {
-    if (!ggml_cuda_nano_hc_tail_enabled() || nano_hc_rms_norm_vec_enabled()) {
+    if (!ggml_cuda_nano_hc_tail_enabled() || nano_hc_rms_norm_vec_enabled() ||
+            !ctx.stream_context().concurrent_events.empty()) {
         return -1;
     }
 
