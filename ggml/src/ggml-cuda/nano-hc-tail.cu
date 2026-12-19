@@ -86,8 +86,6 @@
 
 namespace {
 
-static std::atomic<int64_t> g_nano_write_add_launches[GGML_CUDA_MAX_DEVICES];
-static std::atomic<int64_t> g_nano_dual_norm_launches[GGML_CUDA_MAX_DEVICES];
 static std::atomic<bool>    g_nano_tail_logged[GGML_CUDA_MAX_DEVICES];
 
 static bool nano_hc_parse_flag(const char * e) {
@@ -611,9 +609,7 @@ int ggml_cuda_try_nano_hc_write_add(ggml_backend_cuda_context & ctx, const ggml_
             (uint32_t)      n_vec4);
     CUDA_CHECK(cudaGetLastError());
 
-    if (ctx.device >= 0 && ctx.device < GGML_CUDA_MAX_DEVICES) {
-        g_nano_write_add_launches[ctx.device].fetch_add(1, std::memory_order_relaxed);
-    }
+    ctx.fusion_stats.nano_hc_write_add++;
     nano_hc_log_engaged_once(ctx.device);
     return 1;
 }
@@ -663,28 +659,7 @@ int ggml_cuda_try_nano_dual_rms_norm(ggml_backend_cuda_context & ctx, const ggml
             (const float *) x0->data, (const float *) g0->data, (float *) mul0->data, (int) x0->ne[0], eps0,
             (const float *) x1->data, (const float *) g1->data, (float *) mul1->data, (int) x1->ne[0], eps1);
 
-    if (ctx.device >= 0 && ctx.device < GGML_CUDA_MAX_DEVICES) {
-        g_nano_dual_norm_launches[ctx.device].fetch_add(1, std::memory_order_relaxed);
-    }
+    ctx.fusion_stats.nano_dual_rms_norm++;
     nano_hc_log_engaged_once(ctx.device);
     return 3;
-}
-
-int64_t ggml_cuda_nano_hc_write_add_launch_count(int device) {
-    if (device < 0 || device >= GGML_CUDA_MAX_DEVICES) {
-        return 0;
-    }
-    return g_nano_write_add_launches[device].load(std::memory_order_relaxed);
-}
-
-int64_t ggml_cuda_nano_dual_rms_norm_launch_count(int device) {
-    if (device < 0 || device >= GGML_CUDA_MAX_DEVICES) {
-        return 0;
-    }
-    return g_nano_dual_norm_launches[device].load(std::memory_order_relaxed);
-}
-
-int64_t ggml_cuda_nano_hc_tail_launch_count(int device) {
-    return ggml_cuda_nano_hc_write_add_launch_count(device) +
-           ggml_cuda_nano_dual_rms_norm_launch_count(device);
 }

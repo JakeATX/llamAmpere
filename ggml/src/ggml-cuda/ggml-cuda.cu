@@ -27594,14 +27594,14 @@ int64_t ggml_backend_cuda_fusion_count(ggml_backend_t backend, const char * name
     if (strcmp(name, "m5_ai8h_vgroup") == 0) {   // [M5-RES] AI8H verify groups launched by THIS backend context
         return ctx->fusion_stats.m5_ai8h_vgroup;
     }
-    if (strcmp(name, "nano_hc_tail") == 0) {     // [NANO-CLIMB Unit B] N=1 bit-exact hyper-connection tail launches (write_add + dual_rms_norm)
-        return ggml_cuda_nano_hc_tail_launch_count(ctx->device);
+    if (strcmp(name, "nano_hc_tail") == 0) {     // [NANO-CLIMB Unit B] eager/capture dispatches by THIS backend context (write_add + dual_rms_norm)
+        return ctx->fusion_stats.nano_hc_write_add + ctx->fusion_stats.nano_dual_rms_norm;
     }
     if (strcmp(name, "nano_hc_write_add") == 0) {
-        return ggml_cuda_nano_hc_write_add_launch_count(ctx->device);
+        return ctx->fusion_stats.nano_hc_write_add;
     }
     if (strcmp(name, "nano_dual_rms_norm") == 0) {
-        return ggml_cuda_nano_dual_rms_norm_launch_count(ctx->device);
+        return ctx->fusion_stats.nano_dual_rms_norm;
     }
     if (strcmp(name, "elem_chain") == 0) {
         return ctx->fusion_stats.elem_chain;

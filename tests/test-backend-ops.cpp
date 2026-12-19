@@ -32792,7 +32792,7 @@ struct test_m5_res : public test_case {
 // Perf cases include both single-op timing (steps=1) and 72-step full-token chained timing
 // (steps=72, perf_whole_graph=true, zero extra ops) for fused vs unfused inside a CUDA graph.
 struct test_nano_hc_tail : public test_case {
-    const int     kind;    // 0: write_add; 1: dual_rms_norm; 2: combined MoE boundary; 3: production ggml_backend_sched + ggml_gallocr
+    const int     kind;    // 0: write_add; 1: dual_rms_norm; 2: combined MoE boundary; 3: production sched/gallocr; 4: two-context CUDA0 counter isolation
     const int64_t E;
     const int64_t T;
     // variant:
@@ -32912,7 +32912,7 @@ struct test_nano_hc_tail : public test_case {
     bool allow_nonfinite_compare() override { return variant == 8 || variant == 9; }
     double max_nmse_err() override { return 1e-6; }
     const char * required_fusion() override {
-        if (kind == 3) { return nullptr; }
+        if (kind >= 3) { return nullptr; }
         const int64_t ew = expected_write_add();
         const int64_t en = expected_dual_norm();
         if (ew > 0 && en == 0) { return "nano_hc_write_add"; }
@@ -32921,7 +32921,7 @@ struct test_nano_hc_tail : public test_case {
         return nullptr;
     }
     const char * forbidden_fusion() override {
-        if (kind == 3) { return nullptr; }
+        if (kind >= 3) { return nullptr; }
         const int64_t ew = expected_write_add();
         const int64_t en = expected_dual_norm();
         if (ew == 0 && en == 0) { return "nano_hc_tail"; }
@@ -33183,8 +33183,8 @@ struct test_nano_hc_tail : public test_case {
         }
 
         // Correctness mode (which == 0): fused CUDA arm vs unfused CUDA reference arm in one graph.
-        if (kind == 3) {
-            // Production ggml_backend_sched + ggml_gallocr test runs in verify_backend_result(backend).
+        if (kind >= 3) {
+            // Standalone CUDA tests (prod sched, multi-context isolation, etc.) run in verify_backend_result(backend).
             ggml_tensor * dummy = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, 4);
             ggml_set_name(dummy, "S_base");
             return ggml_dup(ctx, dummy);
@@ -33630,12 +33630,228 @@ struct test_nano_hc_tail : public test_case {
         return ok;
     }
 
+    bool verify_multi_ctx(ggml_backend_t backend, fusion_count_fn fc) {
+        // Two independent CUDA contexts sharing the same device must keep fusion_stats strictly isolated
+        // and produce bit-exact outputs for distinct inputs (both sequentially and concurrently).
+        ggml_backend_t be_other = ggml_backend_dev_init(ggml_backend_get_device(backend), nullptr);
+        if (be_other == nullptr) {
+            printf("[NANO_HC_TAIL] multi_ctx failed to init second CUDA context ");
+            return false;
+        }
+
+        struct boundary_arm {
+            ggml_context *        ctx  = nullptr;
+            ggml_backend_buffer_t buf  = nullptr;
+            ggml_cgraph *         gf   = nullptr;
+            ggml_tensor *         out_f = nullptr;
+            ggml_tensor *         out_u = nullptr;
+            ~boundary_arm() {
+                if (buf != nullptr) { ggml_backend_buffer_free(buf); }
+                if (ctx != nullptr) { ggml_free(ctx); }
+            }
+        };
+
+        auto build_arm = [&](boundary_arm & a, ggml_backend_t be, bool marked, uint32_t seed) -> bool {
+            const float eps = 1e-5f;
+            ggml_init_params p = { ggml_tensor_overhead() * 96 + ggml_graph_overhead_custom(128, false), NULL, true };
+            a.ctx = ggml_init(p);
+            if (a.ctx == nullptr) {
+                return false;
+            }
+            a.gf = ggml_new_graph_custom(a.ctx, 128, false);
+            ggml_tensor * S   = ggml_new_tensor_2d(a.ctx, GGML_TYPE_F32, 3, E);
+            ggml_tensor * U   = ggml_new_tensor_2d(a.ctx, GGML_TYPE_F32, E, 1);
+            ggml_tensor * mix = ggml_new_tensor_2d(a.ctx, GGML_TYPE_F32, 3, 3);
+            ggml_tensor * ws  = ggml_new_tensor_1d(a.ctx, GGML_TYPE_F32, 3);
+            ggml_tensor * rd0 = ggml_new_tensor_1d(a.ctx, GGML_TYPE_F32, 3);
+            ggml_tensor * rd1 = ggml_new_tensor_1d(a.ctx, GGML_TYPE_F32, 3);
+            ggml_tensor * g0  = ggml_new_tensor_1d(a.ctx, GGML_TYPE_F32, E);
+            ggml_tensor * g1  = ggml_new_tensor_1d(a.ctx, GGML_TYPE_F32, E);
+            if (marked) {
+                ggml_set_nano_hc_tail(ws);
+                ggml_set_nano_hc_tail(g0);
+                ggml_set_nano_hc_tail(g1);
+            }
+
+            ggml_tensor * p_mix_f = ggml_mul_mat(a.ctx, mix, S);
+            ggml_tensor * p_wu_f  = ggml_mul_mat(a.ctx, ggml_reshape_2d(a.ctx, ws, 1, 3), ggml_reshape_2d(a.ctx, U, 1, E));
+            ggml_tensor * sp_f    = ggml_add(a.ctx, p_mix_f, p_wu_f);
+            ggml_tensor * ra_f    = ggml_reshape_2d(a.ctx, ggml_mul_mat(a.ctx, rd0, sp_f), E, 1);
+            ggml_tensor * rs_f    = ggml_reshape_2d(a.ctx, ggml_mul_mat(a.ctx, rd1, sp_f), E, 1);
+            ggml_build_forward_expand(a.gf, ra_f);
+            ggml_build_forward_expand(a.gf, rs_f);
+            ggml_tensor * m0_f    = ggml_mul(a.ctx, ggml_rms_norm(a.ctx, ra_f, eps), g0);
+            ggml_tensor * m1_f    = ggml_mul(a.ctx, ggml_rms_norm(a.ctx, rs_f, eps), g1);
+            ggml_build_forward_expand(a.gf, m0_f);
+            ggml_build_forward_expand(a.gf, m1_f);
+            a.out_f = ggml_concat(a.ctx, ggml_reshape_1d(a.ctx, sp_f, 3 * E),
+                                  ggml_concat(a.ctx, ggml_reshape_1d(a.ctx, m0_f, E), ggml_reshape_1d(a.ctx, m1_f, E), 0), 0);
+
+            ggml_tensor * p_mix_u = ggml_mul_mat(a.ctx, mix, S);
+            ggml_tensor * p_wu_u  = ggml_mul_mat(a.ctx, ggml_reshape_2d(a.ctx, ws, 1, 3), ggml_reshape_2d(a.ctx, U, 1, E));
+            ggml_set_output(p_wu_u);
+            ggml_tensor * sp_u    = ggml_add(a.ctx, p_mix_u, p_wu_u);
+            ggml_tensor * m0_u    = ggml_mul(a.ctx, ggml_rms_norm(a.ctx, ggml_reshape_2d(a.ctx, ggml_mul_mat(a.ctx, rd0, sp_u), E, 1), eps), g0);
+            ggml_tensor * m1_u    = ggml_mul(a.ctx, ggml_rms_norm(a.ctx, ggml_reshape_2d(a.ctx, ggml_mul_mat(a.ctx, rd1, sp_u), E, 1), eps), g1);
+            a.out_u = ggml_concat(a.ctx, ggml_reshape_1d(a.ctx, sp_u, 3 * E),
+                                  ggml_concat(a.ctx, ggml_reshape_1d(a.ctx, m0_u, E), ggml_reshape_1d(a.ctx, m1_u, E), 0), 0);
+
+            ggml_set_output(a.out_f);
+            ggml_set_output(a.out_u);
+            ggml_build_forward_expand(a.gf, ggml_concat(a.ctx, a.out_f, a.out_u, 0));
+
+            a.buf = ggml_backend_alloc_ctx_tensors(a.ctx, be);
+            if (a.buf == nullptr) {
+                return false;
+            }
+
+            std::mt19937 gen(seed);
+            std::uniform_real_distribution<float> dist(-1.2f, 1.2f);
+            std::uniform_real_distribution<float> dist_g(0.5f, 1.5f);
+            std::uniform_real_distribution<float> dist_r(0.05f, 0.95f);
+            auto fill_t = [&](ggml_tensor * t, std::uniform_real_distribution<float> & d) {
+                std::vector<float> v((size_t) ggml_nelements(t));
+                for (float & x : v) { x = d(gen); }
+                ggml_backend_tensor_set(t, v.data(), 0, v.size() * sizeof(float));
+            };
+            fill_t(S, dist); fill_t(U, dist);
+            float m[9] = { 0.94f, 0.02f, -0.01f, -0.02f, 0.96f, 0.01f, 0.01f, -0.02f, 0.95f };
+            ggml_backend_tensor_set(mix, m, 0, sizeof(m));
+            fill_t(ws, dist); fill_t(rd0, dist_r); fill_t(rd1, dist_r);
+            fill_t(g0, dist_g); fill_t(g1, dist_g);
+            return true;
+        };
+
+        auto check_exact = [](const boundary_arm & a, std::vector<uint32_t> & out_bits, const char * tag) -> bool {
+            const size_t n = (size_t) ggml_nelements(a.out_f);
+            out_bits.resize(n);
+            std::vector<uint32_t> ub(n);
+            ggml_backend_tensor_get(a.out_f, out_bits.data(), 0, n * sizeof(uint32_t));
+            ggml_backend_tensor_get(a.out_u, ub.data(),       0, n * sizeof(uint32_t));
+            for (size_t k = 0; k < n; ++k) {
+                if (out_bits[k] != ub[k]) {
+                    printf("[NANO_HC_TAIL] multi_ctx %s bit mismatch at idx=%zu: 0x%08x vs 0x%08x ",
+                           tag, k, out_bits[k], ub[k]);
+                    return false;
+                }
+            }
+            return true;
+        };
+
+        const int64_t exp_w = env_on() ? 1 : 0;
+        const int64_t exp_n = (env_on() && !rms_norm_vec_on()) ? 1 : 0;
+        bool ok = true;
+
+        // Phase 1: sequential isolation (backend=marked, be_other=unmarked)
+        {
+            boundary_arm arm_a, arm_b;
+            if (!build_arm(arm_a, backend, true, 1001u) || !build_arm(arm_b, be_other, false, 2002u)) {
+                printf("[NANO_HC_TAIL] multi_ctx phase1 build failed ");
+                ok = false;
+            }
+            if (ok) {
+                const int64_t aw0 = fc(backend,  "nano_hc_write_add");
+                const int64_t an0 = fc(backend,  "nano_dual_rms_norm");
+                const int64_t bw0 = fc(be_other, "nano_hc_write_add");
+                const int64_t bn0 = fc(be_other, "nano_dual_rms_norm");
+                if (ggml_backend_graph_compute(backend, arm_a.gf) != GGML_STATUS_SUCCESS) {
+                    printf("[NANO_HC_TAIL] multi_ctx phase1 backend compute failed ");
+                    ok = false;
+                } else {
+                    const int64_t daw = fc(backend,  "nano_hc_write_add")  - aw0;
+                    const int64_t dan = fc(backend,  "nano_dual_rms_norm") - an0;
+                    const int64_t dbw = fc(be_other, "nano_hc_write_add")  - bw0;
+                    const int64_t dbn = fc(be_other, "nano_dual_rms_norm") - bn0;
+                    if (daw != exp_w || dan != exp_n || dbw != 0 || dbn != 0) {
+                        printf("[NANO_HC_TAIL] multi_ctx phase1A isolation mismatch: ctxA=(%lld,%lld) ctxB=(%lld,%lld) ",
+                               (long long) daw, (long long) dan, (long long) dbw, (long long) dbn);
+                        ok = false;
+                    }
+                }
+            }
+            if (ok) {
+                const int64_t aw0 = fc(backend,  "nano_hc_write_add");
+                const int64_t an0 = fc(backend,  "nano_dual_rms_norm");
+                const int64_t bw0 = fc(be_other, "nano_hc_write_add");
+                const int64_t bn0 = fc(be_other, "nano_dual_rms_norm");
+                if (ggml_backend_graph_compute(be_other, arm_b.gf) != GGML_STATUS_SUCCESS) {
+                    printf("[NANO_HC_TAIL] multi_ctx phase1 be_other compute failed ");
+                    ok = false;
+                } else {
+                    const int64_t daw = fc(backend,  "nano_hc_write_add")  - aw0;
+                    const int64_t dan = fc(backend,  "nano_dual_rms_norm") - an0;
+                    const int64_t dbw = fc(be_other, "nano_hc_write_add")  - bw0;
+                    const int64_t dbn = fc(be_other, "nano_dual_rms_norm") - bn0;
+                    if (daw != 0 || dan != 0 || dbw != 0 || dbn != 0) {
+                        printf("[NANO_HC_TAIL] multi_ctx phase1B unmarked isolation mismatch: ctxA=(%lld,%lld) ctxB=(%lld,%lld) ",
+                               (long long) daw, (long long) dan, (long long) dbw, (long long) dbn);
+                        ok = false;
+                    }
+                }
+            }
+            std::vector<uint32_t> bits_a, bits_b;
+            if (ok && (!check_exact(arm_a, bits_a, "phase1A") || !check_exact(arm_b, bits_b, "phase1B"))) {
+                ok = false;
+            }
+            if (ok && bits_a == bits_b) {
+                printf("[NANO_HC_TAIL] multi_ctx phase1 distinct inputs unexpectedly identical ");
+                ok = false;
+            }
+        }
+
+        // Phase 2: concurrent two-thread isolation on CUDA0 (backend=unmarked, be_other=marked, distinct inputs)
+        if (ok) {
+            boundary_arm arm_a, arm_b;
+            if (!build_arm(arm_a, backend, false, 3003u) || !build_arm(arm_b, be_other, true, 4004u)) {
+                printf("[NANO_HC_TAIL] multi_ctx phase2 build failed ");
+                ok = false;
+            }
+            if (ok) {
+                const int64_t aw0 = fc(backend,  "nano_hc_write_add");
+                const int64_t an0 = fc(backend,  "nano_dual_rms_norm");
+                const int64_t bw0 = fc(be_other, "nano_hc_write_add");
+                const int64_t bn0 = fc(be_other, "nano_dual_rms_norm");
+                ggml_status st_a = GGML_STATUS_FAILED;
+                ggml_status st_b = GGML_STATUS_FAILED;
+                std::thread t_a([&]() { st_a = ggml_backend_graph_compute(backend,  arm_a.gf); });
+                std::thread t_b([&]() { st_b = ggml_backend_graph_compute(be_other, arm_b.gf); });
+                t_a.join();
+                t_b.join();
+                if (st_a != GGML_STATUS_SUCCESS || st_b != GGML_STATUS_SUCCESS) {
+                    printf("[NANO_HC_TAIL] multi_ctx phase2 concurrent compute failed (%d, %d) ", (int) st_a, (int) st_b);
+                    ok = false;
+                } else {
+                    const int64_t daw = fc(backend,  "nano_hc_write_add")  - aw0;
+                    const int64_t dan = fc(backend,  "nano_dual_rms_norm") - an0;
+                    const int64_t dbw = fc(be_other, "nano_hc_write_add")  - bw0;
+                    const int64_t dbn = fc(be_other, "nano_dual_rms_norm") - bn0;
+                    if (daw != 0 || dan != 0 || dbw != exp_w || dbn != exp_n) {
+                        printf("[NANO_HC_TAIL] multi_ctx phase2 concurrent isolation mismatch: ctxA=(%lld,%lld) ctxB=(%lld,%lld) ",
+                               (long long) daw, (long long) dan, (long long) dbw, (long long) dbn);
+                        ok = false;
+                    }
+                }
+                std::vector<uint32_t> bits_a, bits_b;
+                if (ok && (!check_exact(arm_a, bits_a, "phase2A") || !check_exact(arm_b, bits_b, "phase2B"))) {
+                    ok = false;
+                }
+                if (ok && bits_a == bits_b) {
+                    printf("[NANO_HC_TAIL] multi_ctx phase2 distinct inputs unexpectedly identical ");
+                    ok = false;
+                }
+            }
+        }
+
+        ggml_backend_free(be_other);
+        return ok;
+    }
+
     bool verify_backend_result(ggml_backend_t backend) override {
         ggml_backend_reg_t reg = ggml_backend_dev_backend_reg(ggml_backend_get_device(backend));
         const bool is_cuda = reg != nullptr && strncmp(ggml_backend_reg_name(reg), "CUDA", 4) == 0;
         fusion_count_fn fc = fusion_counter(backend);
 
-        if (kind == 3) {
+        if (kind == 3 || kind == 4) {
             if (!is_cuda || eval_rounds != 1) {
                 return true;
             }
@@ -33643,7 +33859,7 @@ struct test_nano_hc_tail : public test_case {
                 printf("[NANO_HC_TAIL] CUDA backend missing ggml_backend_cuda_fusion_count ");
                 return false;
             }
-            return verify_prod_sched(backend, fc);
+            return kind == 3 ? verify_prod_sched(backend, fc) : verify_multi_ctx(backend, fc);
         }
 
         // Independent CUDA counter verification: never bypassed by GGML_CUDA_DISABLE_FUSION or missing proc.
@@ -47958,6 +48174,8 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     test_cases.emplace_back(new test_nano_hc_tail(1, 3072, 1, 18));          // partially marked dual_rms_norm (g1 unmarked)
     // 7. Production ggml_backend_sched + ggml_gallocr allocation test (2 chained MoE boundaries, independent write_add + dual_norm counters)
     test_cases.emplace_back(new test_nano_hc_tail(3, 3072, 1, 0));
+    // 8. Independent CUDA contexts sharing CUDA0 counter isolation test (sequential + concurrent threads)
+    test_cases.emplace_back(new test_nano_hc_tail(4, 3072, 1, 0));
 
     // [M5-RES] AI8H verify group (off unless GGML_CUDA_M5_AI8H_VGROUP=1; the bit-identity and CPU checks run either way): Nano linear-attention
     // q / k / v / gate (K 3072: 3072, 9216, 4608, 1536), sparse-attention q / k / v (4096, 256, 256), widths 2..8

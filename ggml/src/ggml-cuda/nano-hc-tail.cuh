@@ -16,6 +16,3 @@ int     ggml_cuda_try_nano_hc_write_add(ggml_backend_cuda_context & ctx, const g
                                         ggml_cuda_nano_is_local_fn is_local);
 int     ggml_cuda_try_nano_dual_rms_norm(ggml_backend_cuda_context & ctx, const ggml_cgraph * cgraph, int i,
                                          ggml_cuda_nano_is_local_fn is_local);
-int64_t ggml_cuda_nano_hc_tail_launch_count(int device);
-int64_t ggml_cuda_nano_hc_write_add_launch_count(int device);
-int64_t ggml_cuda_nano_dual_rms_norm_launch_count(int device);
