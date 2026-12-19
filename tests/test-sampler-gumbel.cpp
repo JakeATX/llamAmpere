@@ -19,6 +19,9 @@
 #include <cstring>
 #include <random>
 #include <vector>
+#ifdef _WIN32
+#include <stdlib.h>
+#endif
 
 static int g_fail = 0;
 #define CHECK(c, ...) do { if (!(c)) { std::fprintf(stderr, "FAIL %s:%d ", __FILE__, __LINE__); std::fprintf(stderr, __VA_ARGS__); std::fprintf(stderr, "\n"); g_fail++; } } while (0)
@@ -192,7 +195,12 @@ static void test_noise_finite() {
 int main() {
     test_philox_kat();
     test_noise_finite();
-    setenv("LLAMA_SAMPLER_GUMBEL_GPU", "1", 1); // split-CTA argmax is flag-gated; read once on the first CUDA argmax
+#ifdef _WIN32
+    _putenv_s("LLAMA_SAMPLER_GUMBEL_GPU", "1");
+#else
+    setenv("LLAMA_SAMPLER_GUMBEL_GPU", "1", 1);
+#endif
+    // split-CTA argmax is flag-gated; read once on the first CUDA argmax
     ggml_backend_load_all();
     std::vector<ggml_backend_t> bes;
     std::vector<const char *> names;
