@@ -1,6 +1,9 @@
 #pragma once
 
 #include "ggml-backend.h"
+#ifdef LLAMA_MOE_CACHE_TEST
+#include "llama.h"
+#endif
 
 #include <functional>
 #include <map>
@@ -21,6 +24,9 @@ public:
     llama_moe_cache(const llama_model & model, bool no_alloc, const std::vector<ggml_backend_t> & backends, const std::vector<ggml_backend_buffer_type_t> & bufts, size_t size, float cpu_share, bool ploan = false, int32_t moe_prefetch = 0,
                     const std::vector<std::pair<ggml_backend_dev_t, size_t>> & dev_budgets = {});
     ~llama_moe_cache();
+#ifdef LLAMA_MOE_CACHE_TEST
+    static LLAMA_API bool test_rejected_resize();
+#endif
 
     // the device that caches layer il
     ggml_backend_t backend(int32_t il) const;

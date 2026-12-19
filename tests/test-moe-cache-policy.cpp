@@ -1,6 +1,7 @@
 // fork (INKCACHEUX): pure checks of the expert-cache policy pieces (no model, no GPU)
 //   GS1 layer / MiB list parsing, GS4 heat save + reload + blend + mismatch, #249 fit and minimax choice, GS9 schedule
 #include "../src/llama-moe-cache-policy.h"
+#include "../src/llama-moe-cache.h"
 
 #include <cmath>
 #include <cstdio>
@@ -356,6 +357,7 @@ static void test_verify_routes() {
 }
 
 int main() {
+    CHECK(llama_moe_cache::test_rejected_resize());
     test_verify_routes();
     test_auto_allowed();
     test_parse();
