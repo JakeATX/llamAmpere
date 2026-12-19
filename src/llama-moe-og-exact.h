@@ -20,6 +20,7 @@
 #include "ggml-backend.h"
 #include "ggml-moe-onegraph.h"
 
+#include <algorithm>
 #include <cstdint>
 #include <unordered_map>
 #include <utility>
@@ -30,6 +31,10 @@
 
 // Env gate: LLAMA_NANO_EXACT_PF=1 (default OFF). Requires LLAMA_MOE_ONEGRAPH=1 (or NANOOG auto ONEGRAPH).
 bool llama_moe_og_exact_enabled();
+
+static inline bool llama_moe_og_exact_placement_ok(size_t devices, bool tensor_split, size_t layers) {
+    return devices == 1 && !tensor_split && ggml_moe_og_exact_layer_fits(layers, 0);
+}
 
 // Projection-level pipelining requires LLAMA_NANO_EXACT_PF_PROJ=1 and the master gate.
 bool llama_moe_og_exact_proj_enabled();

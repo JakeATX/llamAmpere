@@ -880,10 +880,11 @@ struct llama_moe_cache::impl {
         }
         const char * trace_env = getenv("LLAMA_MOE_CACHE_TRACE");
         const bool trace_requested = trace_env != nullptr && trace_env[0] != '\0';
+        const bool exact_placement = llama_moe_og_exact_placement_ok(devices.size(), model.split_mode() == LLAMA_SPLIT_MODE_TENSOR, layers.size());
         if (moe_prefetch != 0 && !no_alloc && !tsplit && devices.size() == 1 && !kvtail_ok &&
                 n_zero == 0 && !round_on && !stage_on && fewrow_r == 0 && !trace_requested &&
                 ram_tier == nullptr &&
-                !(model.arch == LLM_ARCH_NEMOCHONK && llama_moe_og_exact_enabled() && ggml_moe_og_exact_layer_fits(layers.size(), 0)) &&
+                !(model.arch == LLM_ARCH_NEMOCHONK && llama_moe_og_exact_enabled() && exact_placement) &&
                 layers.size() <= GGML_MOE_OG_PF_MAX_LAYERS &&
                 llama_moe_og::mode((model.arch == LLM_ARCH_QWEN4EXP && !kvtail_ok) || (model.arch == LLM_ARCH_NEMOCHONK && model.nano_og_auto)) == 1) {
             const char * kv = getenv("LLAMA_MOE_PREFETCH_K");
@@ -894,7 +895,7 @@ struct llama_moe_cache::impl {
         }
         if (og_pf_k == 0 && !no_alloc && !tsplit && devices.size() == 1 && !kvtail_ok &&
                 n_zero == 0 && !round_on && !stage_on && fewrow_r == 0 && !trace_requested &&
-                model.arch == LLM_ARCH_NEMOCHONK && llama_moe_og_exact_verify_enabled() && ggml_moe_og_exact_layer_fits(layers.size(), 0) &&
+                model.arch == LLM_ARCH_NEMOCHONK && llama_moe_og_exact_verify_enabled() && exact_placement &&
                 llama_moe_og::mode(model.nano_og_auto) == 1) {
             n_vstage = llama_moe_og_exact_vstage_slots();
             n_pf = n_vstage; // share bank tail-slot allocation (legacy ONEGRAPH-PF is off when exact-PF is on)
@@ -1313,7 +1314,8 @@ struct llama_moe_cache::impl {
         const bool explicit_og = llama_moe_og::is_explicit();
         // NANOOG: per model; the loader chose the anonymous load for this Nano, so a decline below is logged (explicit_og logs)
         const bool nano_auto = model.arch == LLM_ARCH_NEMOCHONK && model.nano_og_auto;
-        const bool want_exact_pf = model.arch == LLM_ARCH_NEMOCHONK && llama_moe_og_exact_enabled() && ggml_moe_og_exact_layer_fits(layers.size(), 0);
+        const bool want_exact_pf = model.arch == LLM_ARCH_NEMOCHONK && llama_moe_og_exact_enabled() &&
+                llama_moe_og_exact_placement_ok(devices.size(), model.split_mode() == LLAMA_SPLIT_MODE_TENSOR, layers.size());
         const int want_og = llama_moe_og::mode((model.arch == LLM_ARCH_QWEN4EXP && !kvtail_ok) || nano_auto);
         if (want_og == 0) {
             if (want_exact_pf && !no_alloc) {
