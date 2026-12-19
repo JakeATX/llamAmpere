@@ -6720,6 +6720,7 @@ struct ggml_tensor * ggml_moe_og_slots_skip(
         int                   rank_floor) {
     GGML_UNUSED(ctx);
     GGML_ASSERT(slots->op == GGML_OP_MOE_OG_SLOTS && slots->src[3] == NULL);
+    GGML_ASSERT(budget > 0.0f && rank_floor >= 1 && ggml_nelements(slots->src[0]) % 1 == 0);
     GGML_ASSERT(weights->type == GGML_TYPE_F32 && ggml_is_contiguous(weights) && ggml_nelements(weights) == ggml_nelements(slots->src[0]));
     int32_t bits;
     memcpy(&bits, &budget, sizeof(bits));

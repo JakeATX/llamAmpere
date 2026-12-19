@@ -499,9 +499,12 @@ void llama_moe_og::run() {
             if (s != next) {
                 n_lag++;
             }
-            for (int32_t i = 0; i < rec.n_ids && i < GGML_MOE_OG_MAX_IDS; ++i) { // routes of the record that left the host plan (-1)
-                n_routes++;
-                if (rec.ids[i] < 0) { n_masked++; }
+            {   // routes of the record that left the host plan (-1): one atomic add per record, not per route
+                uint64_t masked = 0;
+                const int32_t nr = std::min<int32_t>(rec.n_ids, GGML_MOE_OG_MAX_IDS);
+                for (int32_t i = 0; i < nr; ++i) { masked += rec.ids[i] < 0 ? 1 : 0; }
+                n_routes += (uint64_t) std::max<int32_t>(nr, 0);
+                n_masked += masked;
             }
             ggml_moe_og_rec * out = &ring->rec[s % GGML_MOE_OG_RING];
             int changed = 0;

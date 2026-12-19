@@ -69,7 +69,7 @@ static __device__ __forceinline__ unsigned long long og_now_ns() {
 
 // fork (ONEGRAPH skip): drop low-weight cold routes on the device, the host SSD-skip rule (llama_moe_ssd_skip_select) in one block.
 // ids/weights: [n_ids] = n_tok x n_used, token-major. A route is "cold" when its expert is valid but not resident (map_row[e] >= n_slots).
-// out[i] = ids[i] for kept routes, -1 for dropped ones. Counter ctrl[5] += dropped routes (diagnostic, read at quiesce).
+// out[i] = ids[i] for kept routes, -1 for dropped ones. Counter ctrl[5] += dropped routes (device diagnostic; not read back yet, the host counts masked routes).
 static __global__ void k_moe_og_skip(const int32_t * __restrict__ ids, const float * __restrict__ w, int n_ids, int n_used,
         const int32_t * map_row, int n_expert, int n_slots, float budget, int rank_floor, int32_t * __restrict__ out,
         unsigned long long * ctrl) {
