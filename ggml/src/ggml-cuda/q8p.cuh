@@ -36,7 +36,7 @@ enum ggml_cuda_q8p_excl {
     GGML_CUDA_Q8P_EXCL_COUNT
 };
 
-// Switch and fast-path state (zero lock overhead when off or no planar tensors active).
+// Switch and fast-path state (zero mutex acquisitions when off or no planar tensors active).
 bool     ggml_cuda_q8p_enabled();
 bool     ggml_cuda_q8p_active();
 uint64_t ggml_cuda_q8p_generation();
@@ -45,7 +45,10 @@ uint64_t ggml_cuda_q8p_generation();
 int ggml_cuda_q8p_buffer_device(ggml_backend_buffer_t buffer);
 
 // Pointer-range per-device registry queries.
-// classify:  single-lock classification (NONE / PLANAR / INCOMPAT) with a lock-free per-device pointer-span fast reject.
+// classify:  per-device classification (NONE / PLANAR / INCOMPAT) with a lock-free [lo, hi) pointer-span fast reject
+//            for addresses outside the registered planar envelope. Pointers inside [lo, hi) (including gaps between
+//            disjoint planar buffers and repeated matcher + MMVQ checks) acquire g_q8p_mu and increment
+//            ggml_cuda_q8p_classify_lock_count().
 // is_planar: true iff tensor's data range lies within a registered planar Q8_0 allocation at a valid row-aligned offset
 //            with matching K, block stride, and row stride.
 // touches:   true iff tensor (or its view_src) points anywhere inside a registered planar Q8_0 allocation.
@@ -108,6 +111,7 @@ struct ggml_cuda_q8p_counters {
 };
 ggml_cuda_q8p_counters ggml_cuda_q8p_get_counters();
 void ggml_cuda_q8p_note_decode_launch();
+int64_t ggml_cuda_q8p_classify_lock_count();
 
 // [Q4F-Q8P-NOSPILL] Opt-in spill-free launch bounds for k_q8p_mmv (GGML_CUDA_Q4F_Q8P_NOSPILL=1, default off).
 bool    ggml_cuda_q4f_q8p_nospill_enabled();

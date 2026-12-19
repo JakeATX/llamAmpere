@@ -14462,10 +14462,22 @@ struct test_nano_q8mv_neg_q8p_view : public test_case {
         std::vector<uint8_t> h_w_plain(ggml_nbytes(w_base));
         ggml_backend_tensor_get(w_base, h_w_plain.data(), 0, h_w_plain.size());
 
-        // Before repacking, marking w_base must pass weight_ok.
+        // Before repacking, marking w_base must pass weight_ok with zero Q8P classify locks when Q8P is inactive.
+        uint64_t qc_init[5] = {};
+        q8p_counters(qc_init);
+        const int64_t locks0 = fc(backend, "q8p_classify_locks");
+        if (locks0 < 0) {
+            printf("[NANO_Q8MV:neg_q8p_view272] missing q8p_classify_locks counter ");
+            return false;
+        }
         ggml_set_nano_q8mv_weight(w_base);
         if (!weight_ok(w_base)) {
             printf("[NANO_Q8MV:neg_q8p_view272] marked non-planar weight unexpectedly rejected ");
+            return false;
+        }
+        if (qc_init[4] == 0 && fc(backend, "q8p_classify_locks") != locks0) {
+            printf("[NANO_Q8MV:neg_q8p_view272] Q8P classify acquired mutex while Q8P inactive (%lld -> %lld) ",
+                   (long long) locks0, (long long) fc(backend, "q8p_classify_locks"));
             return false;
         }
 
@@ -14474,8 +14486,13 @@ struct test_nano_q8mv_neg_q8p_view : public test_case {
             printf("[NANO_Q8MV:neg_q8p_view272] q8p repack_test failed ");
             return false;
         }
+        const int64_t locks_active0 = fc(backend, "q8p_classify_locks");
         if (weight_ok(w_base)) {
             printf("[NANO_Q8MV:neg_q8p_view272] planar Q8P base was not rejected ");
+            return false;
+        }
+        if (fc(backend, "q8p_classify_locks") <= locks_active0) {
+            printf("[NANO_Q8MV:neg_q8p_view272] q8p_classify_locks did not observe active planar classify ");
             return false;
         }
 
@@ -15002,6 +15019,8 @@ struct test_nano_q8mv_neg_q8p_view : public test_case {
                 return false;
             }
         }
+        printf("[q8p_classify_locks_delta=%lld] ",
+               (long long) (fc(backend, "q8p_classify_locks") - locks_active0));
         return true;
     }
 };

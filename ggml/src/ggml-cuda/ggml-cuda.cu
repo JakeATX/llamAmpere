@@ -28029,6 +28029,9 @@ int64_t ggml_backend_cuda_fusion_count(ggml_backend_t backend, const char * name
     if (strcmp(name, "ink_normq") == 0) {
         return ctx->fusion_stats.ink_normq;
     }
+    if (strcmp(name, "q8p_classify_locks") == 0) {
+        return ggml_cuda_q8p_classify_lock_count();
+    }
     if (strcmp(name, "nano_q8mv_any") == 0) {
         return ctx->fusion_stats.nano_q8mv_single
              + ctx->fusion_stats.nano_q8mv_group

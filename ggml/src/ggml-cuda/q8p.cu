@@ -102,6 +102,7 @@ std::atomic<int64_t>                        g_q8p_decode_launches{0};
 std::atomic<int64_t>                        g_q8p_fused_t1_launches{0};
 std::atomic<int64_t>                        g_q8p_mmq_launches{0};
 std::atomic<int64_t>                        g_q8p_dequant_launches{0};
+std::atomic<int64_t>                        g_q8p_classify_locks{0};
 std::atomic<int64_t>                        g_q4f_q8p_nospill_launches{0};
 
 constexpr size_t Q8P_SMEM_ROW_MAX = 45056; // 44 KiB <= 48 KiB default SMEM per CTA (K <= 42240)
@@ -126,7 +127,8 @@ static int q8p_tensor_device(const ggml_tensor * t) {
 }
 
 // Caller holds g_q8p_mu. Maintains a lock-free [lo, hi) address envelope per device so
-// non-planar compute buffers and unrelated pointers avoid acquiring g_q8p_mu.
+// pointers outside the registered planar span avoid acquiring g_q8p_mu. Pointers inside [lo, hi)
+// (including gaps between disjoint planar buffers) still acquire g_q8p_mu and are counted in g_q8p_classify_locks.
 static void q8p_update_bounds_locked(const int dev) {
     const auto & m = g_q8p_reg[dev];
     if (m.empty()) {
@@ -419,6 +421,7 @@ ggml_cuda_q8p_state ggml_cuda_q8p_classify(const ggml_tensor * t) {
     if (!q8p_ptr_maybe_in_range(dev, ptr) && !q8p_ptr_maybe_in_range(dev, root_ptr)) {
         return GGML_CUDA_Q8P_NONE;
     }
+    g_q8p_classify_locks.fetch_add(1, std::memory_order_relaxed);
     std::lock_guard<std::mutex> lock(g_q8p_mu);
     const q8p_entry * e = ptr != 0 ? q8p_find_locked(dev, ptr) : nullptr;
     const bool root_in = (e == nullptr && root_ptr != 0 && q8p_find_locked(dev, root_ptr) != nullptr);
@@ -860,6 +863,10 @@ void ggml_cuda_q8p_note_decode_launch() {
     g_q8p_decode_launches.fetch_add(1, std::memory_order_relaxed);
 }
 
+int64_t ggml_cuda_q8p_classify_lock_count() {
+    return g_q8p_classify_locks.load(std::memory_order_relaxed);
+}
+
 bool ggml_cuda_q4f_q8p_nospill_enabled() {
     static const bool on = [] {
         const char * e = getenv("GGML_CUDA_Q4F_Q8P_NOSPILL");
@@ -900,6 +907,7 @@ void ggml_cuda_q8p_dequantize(const ggml_tensor *, void *, ggml_type, cudaStream
 }
 ggml_cuda_q8p_counters ggml_cuda_q8p_get_counters() { return {}; }
 void ggml_cuda_q8p_note_decode_launch() {}
+int64_t ggml_cuda_q8p_classify_lock_count() { return 0; }
 bool    ggml_cuda_q4f_q8p_nospill_enabled() { return false; }
 int64_t ggml_cuda_q4f_q8p_nospill_count() { return 0; }
 

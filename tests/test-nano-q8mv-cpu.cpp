@@ -177,6 +177,10 @@ static void test_q8p_envelope_invariants() {
     update_bounds();
     NANO_CHECK(lo == 0x10000 && hi == 0x48000);
     NANO_CHECK(!maybe_in_range(0x0FFFF) && !maybe_in_range(0x48000));
+    // Addresses in gaps inside [lo, hi) conservatively hit the envelope and acquire g_q8p_mu
+    // (counted via q8p_classify_locks); only addresses outside [lo, hi) skip the lock.
+    NANO_CHECK(maybe_in_range(0x18000));
+    NANO_CHECK(maybe_in_range(0x30000));
 
     // Erase lower and upper entries: remaining middle entry stays covered.
     reg.erase(0x10000);
