@@ -385,6 +385,10 @@ public:
     std::vector<ggml_tensor *> engram_ids;
     std::vector<ggml_tensor *> engram_raw;
     std::vector<ggml_tensor *> engram_raw_ids;
+    // the backend whose stream computes engram_raw[k] (nullptr: placed by the scheduler). Device-resident inputs are
+    // written on that stream: a plain set_tensor copies on another stream and can land while the previous graph, whose
+    // compute buffer shares these addresses, is still running there
+    std::vector<ggml_backend_t> engram_raw_be;
     std::vector<uint8_t> raw_buf;
     std::vector<int32_t> raw_iota;
     llama_ple_prefetch * pf = nullptr;
@@ -451,11 +455,20 @@ void llm_graph_input_dsv41::set_input(const llama_ubatch * ubatch) {
                     dst = raw_buf.data();
                 }
                 llama_ple_copy_rows(model.ple_warm.get(), table, ids[e].data(), nr, dst);
+                // pageable sources: the async copy stages them before it returns, so raw_buf and raw_iota may be reused
+                ggml_backend_t be = e < engram_raw_be.size() ? engram_raw_be[e] : nullptr;
+                const auto set_dev = [&](ggml_tensor * t, const void * src, size_t n) {
+                    if (be) {
+                        ggml_backend_tensor_set_async(be, t, src, 0, n);
+                    } else {
+                        ggml_backend_tensor_set(t, src, 0, n);
+                    }
+                };
                 if (raw_on_gpu) {
-                    ggml_backend_tensor_set(raw, raw_buf.data(), 0, raw_bytes);
+                    set_dev(raw, raw_buf.data(), raw_bytes);
                 }
                 if (!ggml_backend_buffer_is_host(rids->buffer)) {
-                    ggml_backend_tensor_set(rids, raw_iota.data(), 0, n_tok * sizeof(int32_t));
+                    set_dev(rids, raw_iota.data(), n_tok * sizeof(int32_t));
                 } else {
                     std::memcpy(rids->data, raw_iota.data(), n_tok * sizeof(int32_t));
                 }
@@ -1040,6 +1053,7 @@ llama_model_deepseek41::graph::graph(const llm_graph_params & params) :
             }
             inp41->engram_raw.push_back(raw);
             inp41->engram_raw_ids.push_back(rids);
+            inp41->engram_raw_be.push_back(gpu_be);
 
             rows = ggml_get_rows(ctx0, raw, rids);
             if (gpu_be != nullptr) {
