@@ -16638,7 +16638,7 @@ static int ggml_cuda_try_fuse_ink_conv_epi(ggml_backend_cuda_context * ctx, ggml
 // DEPTH_MIX [-> RESHAPE] -> RMS_NORM -> MUL(weight): the norm of the mixed row in the mix kernel (1 row per block, the
 // rms_norm_f32<1024> scalar sum and expressions); the mix output stays an output
 static const ggml_tensor * ink_through_views(const ggml_tensor * t);
-static int g_ink_fire_mixq = 0;
+static std::atomic<int> g_ink_fire_mixq{0};
 
 static int ggml_cuda_try_fuse_ink_mix_norm(ggml_backend_cuda_context * ctx, ggml_cgraph * cgraph, int i) {
     static const bool on = ggml_cuda_inkglue_on("GGML_CUDA_INKGLUE_MIXNORM") &&
@@ -16745,7 +16745,7 @@ static int ggml_cuda_try_fuse_ink_mix_norm(ggml_backend_cuda_context * ctx, ggml
     }
     if (mm) {
         ggml_cuda_ink_ai4_preq_set(mm, mul->data, 1, K, 1, aq, as);
-        g_ink_fire_mixq++;
+        g_ink_fire_mixq.fetch_add(1, std::memory_order_relaxed);
     }
     return last - i;
 }
@@ -20711,7 +20711,7 @@ static int ggml_cuda_try_fuse_relmerge(ggml_backend_cuda_context * ctx, ggml_cgr
     return last - i;
 }
 
-static int g_ink_fire[13] = {};
+static std::atomic<int> g_ink_fire[13] = {};
 
 // ctx == nullptr: plan only (graph_optimize, tensors not allocated yet): match, launch nothing
 static int ggml_cuda_try_fuse_inkglue(ggml_backend_cuda_context * ctx, ggml_cgraph * cgraph, int i) {
@@ -20779,7 +20779,9 @@ static int ggml_cuda_try_fuse_inkglue(ggml_backend_cuda_context * ctx, ggml_cgra
     for (int k = 0; k < 13; ++k) {
         const int n = fns[k](ctx, cgraph, i);
         if (n > 0) {
-            g_ink_fire[k] += ctx != nullptr;
+            if (ctx) {
+                g_ink_fire[k].fetch_add(1, std::memory_order_relaxed);
+            }
             return n;
         }
     }
@@ -24166,13 +24168,16 @@ static bool ggml_cuda_graph_evaluate_and_capture(
     {
         static const char * dump_path = getenv("GGML_CUDA_INKGLUE_DUMP");
         static std::atomic<bool> dumped{false};
-        static int n_stat = 0;
-        if (dump_path && cgraph->n_nodes >= 1500 && n_stat < 64) {
-            n_stat++;
+        static std::atomic<unsigned> n_stat{0};
+        if (dump_path && cgraph->n_nodes >= 1500 && n_stat.fetch_add(1, std::memory_order_relaxed) < 64) {
+            int fired[13];
+            for (int k = 0; k < 13; ++k) {
+                fired[k] = g_ink_fire[k].load(std::memory_order_relaxed);
+            }
             GGML_LOG_INFO("INKGLUE fired (eval-time, cumulative): situ %d wsum %d clip %d rel %d conv %d mixnorm %d mmg %d lgm %d normq %d prep %d wconv %d router %d nvfp4moe %d situq %d/%d (taken/made) dyn %d mixq %d; nodes %d\n",
-                    g_ink_fire[3], g_ink_fire[4], g_ink_fire[5], g_ink_fire[6], g_ink_fire[7], g_ink_fire[8], g_ink_fire[9],
-                    g_ink_fire[10], g_ink_fire[11], g_ink_fire[2], g_ink_fire[1], g_ink_fire[12], g_ink_fire[0], ggml_cuda_ink_situq_count(1),
-                    ggml_cuda_ink_situq_count(0), g_ink_fire_dyn.load(), g_ink_fire_mixq, cgraph->n_nodes);
+                    fired[3], fired[4], fired[5], fired[6], fired[7], fired[8], fired[9],
+                    fired[10], fired[11], fired[2], fired[1], fired[12], fired[0], ggml_cuda_ink_situq_count(1),
+                    ggml_cuda_ink_situq_count(0), g_ink_fire_dyn.load(), g_ink_fire_mixq.load(std::memory_order_relaxed), cgraph->n_nodes);
         }
         if (dump_path && !dumped.load(std::memory_order_relaxed) && cgraph->n_nodes >= 1500) {
             ggml_tensor * n0 = cgraph->nodes[cgraph->n_nodes - 1];

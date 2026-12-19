@@ -16942,6 +16942,18 @@ struct test_nano_q8mv_concurrent : public test_case {
             ggml_tensor * y2 = ggml_mul_mat(cg.cctx.get(), w2, cg.x2);
             cg.out = ggml_concat(cg.cctx.get(), ggml_concat(cg.cctx.get(), y0, y1, 0), y2, 0);
 
+            // Unmarked siblings exercise both diagnostic writes even when Nano takes marked groups.
+            ggml_tensor * wu = ::ggml_new_tensor_2d(cg.wctx.get(), GGML_TYPE_Q8_0, 3072, 64);
+            ggml_tensor * gamma = ::ggml_new_tensor_1d(cg.wctx.get(), GGML_TYPE_F32, 3072);
+            auto pair = [&](ggml_tensor * x) {
+                ggml_tensor * a = ggml_mul_mat(cg.cctx.get(), wu, x);
+                ggml_tensor * b = ggml_mul_mat(cg.cctx.get(), wu, x);
+                return ggml_concat(cg.cctx.get(), a, b, 0);
+            };
+            ggml_tensor * xn = ggml_mul(cg.cctx.get(), ggml_rms_norm(cg.cctx.get(), cg.x0, 1e-5f), gamma);
+            cg.out = ggml_concat(cg.cctx.get(), cg.out, pair(cg.x0), 0);
+            cg.out = ggml_concat(cg.cctx.get(), cg.out, pair(xn), 0);
+
             cg.g = ggml_new_graph_custom(cg.cctx.get(), 32, false);
             ggml_build_forward_expand(cg.g, cg.out);
 
@@ -16966,6 +16978,9 @@ struct test_nano_q8mv_concurrent : public test_case {
                 ggml_quantize_chunk(GGML_TYPE_Q8_0, tmp.data(), qbuf.data(), 0, wt->ne[1], wt->ne[0], nullptr);
                 ggml_backend_tensor_set(wt, qbuf.data(), 0, qbuf.size());
             };
+            fill_w(wu, seed);
+            std::vector<float> ones(3072, 1.0f);
+            ggml_backend_tensor_set(gamma, ones.data(), 0, ones.size() * sizeof(float));
             fill_w(w0, seed + 1u);
             fill_w(w1, seed + 2u);
             fill_w(w2, seed + 3u);
@@ -17064,6 +17079,9 @@ struct test_nano_q8mv_concurrent : public test_case {
             return false;
         }
 
+        using reset_fn = bool (*)(ggml_backend_t);
+        auto reset = (reset_fn) ggml_backend_reg_get_proc_address(ggml_backend_dev_backend_reg(dev), "ggml_backend_cuda_graph_reset");
+        const auto st = nano_q8mv_eff_env();
         // Step 2: concurrent multi-stream async + dual-thread execution with alternating inputs.
         std::vector<uint8_t> got_a(out_bytes), got_b(out_bytes);
         for (int r = 0; r < 10; ++r) {
@@ -17086,7 +17104,12 @@ struct test_nano_q8mv_concurrent : public test_case {
                 ggml_backend_synchronize(be_a.get());
                 ggml_backend_synchronize(be_b.get());
             } else {
-                // Dual host threads entering graph_compute simultaneously on separate contexts.
+                // Force host dispatch on both threads even after the initial graph replays.
+                if (!reset || !reset(be_a.get()) || !reset(be_b.get())) {
+                    return false;
+                }
+                const int64_t ma = fc(be_a.get(), "ink_mmgroup"), mb = fc(be_b.get(), "ink_mmgroup");
+                const int64_t na = fc(be_a.get(), "ink_normq"), nb = fc(be_b.get(), "ink_normq");
                 std::atomic<int> ready{0};
                 std::atomic<bool> go{false};
                 std::thread ta([&]() {
@@ -17105,6 +17128,11 @@ struct test_nano_q8mv_concurrent : public test_case {
                 go.store(true, std::memory_order_release);
                 ta.join();
                 tb.join();
+                if ((st.mmg_eff && (fc(be_a.get(), "ink_mmgroup") <= ma || fc(be_b.get(), "ink_mmgroup") <= mb)) ||
+                    (st.nq_eff && (fc(be_a.get(), "ink_normq") <= na || fc(be_b.get(), "ink_normq") <= nb))) {
+                    printf("[NANO_Q8MV:concurrent] missing threaded MMG or NORMQ launch ");
+                    return false;
+                }
             }
 
             if (st_a != GGML_STATUS_SUCCESS || st_b != GGML_STATUS_SUCCESS) {
