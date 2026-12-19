@@ -34399,10 +34399,11 @@ struct test_nano_hc_tail : public test_case {
                 ggml_backend_sched_set_realloc_callback(sched.get(),
                     [](ggml_backend_sched_t, ggml_cgraph *, bool, bool, void * p) { ++*static_cast<int *>(p); }, &reservations);
                 uint32_t seed = 6100;
-                int64_t captures[5] = {}, replays[5] = {};
-                std::vector<uint32_t> previous[5];
+                constexpr int widths[] = { 1, 2, 1, 3, 1, 4, 1, 5, 1, 6, 1, 7, 1, 8, 1 };
+                int64_t captures[9] = {}, replays[9] = {};
+                std::vector<uint32_t> previous[9];
                 for (int r = 0; r < warmup_calls_env() + 2; ++r) {
-                    for (int tok : { 1, 2, 1, 3, 1, 4, 1 }) {
+                    for (int tok : widths) {
                         ggml_backend_sched_reset(sched.get());
                         if (!build_shape(arm, tok, ++seed, sched.get())) { return false; }
                         const nano_counters before = read_counters(backend, fc);
@@ -34431,7 +34432,7 @@ struct test_nano_hc_tail : public test_case {
                         previous[tok] = std::move(f);
                     }
                 }
-                for (int tok = 1; tok <= 4 && graphs_active(backend); ++tok) {
+                for (int tok = 1; tok <= 8 && graphs_active(backend); ++tok) {
                     if (!captures[tok] || !replays[tok]) {
                         printf("[NANO_HC_TAIL] MTP width %d missing capture or replay ", tok);
                         return false;
