@@ -6,6 +6,7 @@
 #include "llama-impl.h"
 #include "llama-model.h"
 #include "llama-moe-arena.h"
+#include "llama-moe-ram-tier.h"
 #include "../ggml/src/ggml-backend-moe-cache.h"
 
 #include <algorithm>
@@ -1866,8 +1867,14 @@ void llama_b1::worker(int w) {
         if (p.src_kept) {
             memcpy(s.data, p.src_kept, p.len);
         } else if (p.src_host) {
-            ggml_moe_cache_host_restore(p.src_host, p.len);
-            memcpy(s.data, p.src_host, p.len);
+            // LLAMA_B1_HOST_FROM_FILE=1 with the RAM tier on: the tier copies the experts it holds from RAM and reads
+            // the others from the file with O_DIRECT, instead of faulting the mmap one page at a time
+            static const bool host_file = b1_env_int("LLAMA_B1_HOST_FROM_FILE", 0) != 0;
+            llama_moe_ram_tier * tier = host_file ? llama_moe_ram_tier_global() : nullptr;
+            if (!tier || !tier->read(p.src_host, p.len, s.data)) {
+                ggml_moe_cache_host_restore(p.src_host, p.len);
+                memcpy(s.data, p.src_host, p.len);
+            }
         } else {
             ok = p.fd >= 0 && b1_read_file(p.fd, s.data, p.src_offs, p.len, p.alignment);
         }

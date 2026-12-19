@@ -17759,7 +17759,22 @@ int llama_context::b1_prepare(llama_memory_context_i * mctx, const llama_batch_e
     };
 
     // per call: the conditions another component may have changed since construction
-    const bool cache_allocated = moe_cache_allocated_bytes() > 0;
+    bool cache_allocated = moe_cache_allocated_bytes() > 0;
+    if (!nano_b1 && cache_allocated && moe_cache && (int64_t) n_tokens_all >= llama_b1_min_tokens(model) &&
+            b1_ctx_env("LLAMA_B1_CTX_CACHE_LEND", 0) != 0) {
+        // LLAMA_B1_CTX_CACHE_LEND=1: lend the context MoE cache's banks to this layer-major prompt instead of
+        // sending the prompt down the normal path; b1_cache_resume() gives them back and refills them for decode
+        // (the same suspend / resume state as the Nano layer-major prompt, with its step-down and retry)
+        synchronize();
+        b1_ctx_moe_orig_size = std::max(b1_ctx_moe_orig_size, moe_cache->size());
+        const size_t lent = moe_cache->suspend();
+        if (lent > 0 || moe_cache_allocated_bytes() == 0) {
+            b1_ctx_moe_suspended = true;
+            sched_need_reserve = true;
+            cache_allocated = moe_cache_allocated_bytes() > 0;
+            LLAMA_LOG_WARN("%s: [B1LEND] context MoE cache lent for this prompt (%.0f MiB)\n", __func__, lent/1048576.0);
+        }
+    }
     if ((!nano_b1 && cache_allocated) || std::any_of(cparams.embeddings_layer_inp.begin(), cparams.embeddings_layer_inp.end(),
                 [](bool b) { return b; })) {
         if (!b1_off_logged) {
@@ -18715,12 +18730,12 @@ void llama_context::b1_cache_resume() {
                     if (full_sz) {
                         b1_ctx_moe_orig_size = 0;
                     }
-                    LLAMA_LOG_INFO("%s: [NANO-B1] resumed context MoE cache (%.1f MiB%s) in %.1f ms\n",
+                    LLAMA_LOG_INFO("%s: [B1] resumed context MoE cache (%.1f MiB%s) in %.1f ms\n",
                             __func__, now_sz / 1048576.0, full_sz ? "" : ", stepped down; will retry full size",
                             (ggml_time_us() - t0) / 1000.0);
                 } else {
                     b1_ctx_moe_resume_pending = true;
-                    LLAMA_LOG_ERROR("%s: [NANO-B1] failed to resume context MoE cache after layer-major prefill (will retry next decode)\n", __func__);
+                    LLAMA_LOG_ERROR("%s: [B1] failed to resume context MoE cache after layer-major prefill (will retry next decode)\n", __func__);
                 }
             } else {
                 b1_ctx_moe_resume_pending = false;
