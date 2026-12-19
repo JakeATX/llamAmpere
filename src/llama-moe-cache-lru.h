@@ -479,14 +479,93 @@ struct moe_cache_lru {
         return true;
     }
 
-    // fork (NANO-EXACT-PF B5, Section 9): acceptance-aware verify execution planner (zero heap allocs).
-    // Separates execution residency from permanent learning:
-    //   - Protects every active expert across all rows [0..n_rows) from eviction during verify.
-    //   - Admits ONLY guaranteed-row misses [0..n_guaranteed) permanently via ClassLRU.
-    //   - Stages ALL speculative-only misses (even if reused across speculative rows) in [n_slots, n_slots + n_vstage)
-    //     with ZERO permanent eviction and ZERO slot_map/key_of mutation; refuses overflow instead of polluting cache.
-    //   - Defers ALL permanent CRF, LRU recency promotion, and clock advancement to commit_verify_rows() once
-    //     acceptance width is actually known (rejected rows never touch CRF, LRU, or clock).
+    // fork (NANO-EXACT-PF Blocker #7): pre-round policy snapshot so verify execution residency is
+    // completely decoupled from permanent replacement state. Commit replays ONLY accepted rows
+    // against this snapshot and reconciles physical bank contents + device maps before reuse.
+    struct policy_snapshot {
+        bool    valid    = false;
+        int32_t n_filled = 0;
+        int32_t head[n_class] = {};
+        int32_t tail[n_class] = {};
+        std::vector<int32_t> key_of;
+        std::vector<int32_t> prev;
+        std::vector<int32_t> next;
+        std::vector<int8_t>  list_of;
+        std::vector<float>   crf;
+        std::vector<int64_t> last_use;
+        std::vector<int64_t> clock;
+        std::vector<int32_t> slot_maps; // [slot_map.size() * n_expert]
+    };
+
+    struct verify_replay_step {
+        int32_t         ci           = -1;
+        bool            advance      = true;
+        int32_t         n_rows       = 0;
+        int32_t         n_guaranteed = 1;
+        int32_t         n_used       = 0;
+        const int32_t * ids          = nullptr;
+    };
+
+    struct bank_reconcile_op {
+        int32_t il     = -1;
+        int32_t expert = -1;
+        int32_t slot   = -1;
+    };
+
+    void save_policy_snapshot(policy_snapshot & snap) const {
+        snap.valid    = true;
+        snap.n_filled = n_filled;
+        for (int c = 0; c < n_class; ++c) {
+            snap.head[c] = head[c];
+            snap.tail[c] = tail[c];
+        }
+        snap.key_of   = key_of;
+        snap.prev     = prev;
+        snap.next     = next;
+        snap.list_of  = list_of;
+        snap.crf      = crf;
+        snap.last_use = last_use;
+        snap.clock    = clock;
+        const size_t n_layers = slot_map.size();
+        snap.slot_maps.assign(n_layers * (size_t) n_expert, empty);
+        for (size_t il = 0; il < n_layers; ++il) {
+            if (slot_map[il] != nullptr) {
+                std::copy_n(slot_map[il], n_expert, snap.slot_maps.data() + il * (size_t) n_expert);
+            }
+        }
+    }
+
+    void restore_policy_snapshot(const policy_snapshot & snap) {
+        GGML_ASSERT(snap.valid && snap.key_of.size() == (size_t) n_slots);
+        n_filled = snap.n_filled;
+        for (int c = 0; c < n_class; ++c) {
+            head[c] = snap.head[c];
+            tail[c] = snap.tail[c];
+        }
+        key_of   = snap.key_of;
+        prev     = snap.prev;
+        next     = snap.next;
+        list_of  = snap.list_of;
+        crf      = snap.crf;
+        last_use = snap.last_use;
+        clock    = snap.clock;
+        const size_t n_layers = slot_map.size();
+        for (size_t il = 0; il < n_layers; ++il) {
+            if (slot_map[il] != nullptr) {
+                std::copy_n(snap.slot_maps.data() + il * (size_t) n_expert, n_expert, slot_map[il]);
+            }
+        }
+    }
+
+    // fork (NANO-EXACT-PF B5/Blocker #7, Section 9): execution-only verify planner (zero heap allocs).
+    // Separates execution residency from permanent replacement state:
+    //   - Protects every resident expert across all rows [0..n_rows) during verify execution.
+    //   - When total misses <= n_vstage (common case), stages ALL misses (guaranteed + speculative) in
+    //     [n_slots, n_slots + n_vstage) with ZERO permanent eviction and ZERO slot_map/key_of mutation.
+    //   - When total misses > n_vstage (cold verify with n_spec <= n_vstage), stages ALL speculative-only
+    //     misses plus as many guaranteed misses as fit, and borrows temporary permanent execution slots
+    //     only for the remaining guaranteed misses (reconciled cleanly against pre_snap at commit time).
+    //   - Never touches CRF, last_use, or clock during verify execution.
     bool plan_verify(int32_t il, const int32_t * ids, int32_t n_ids, int32_t n_used, int32_t n_guaranteed,
             int32_t n_vstage, std::vector<fill> & fills, int32_t * out_slots, size_t & n_hit,
             std::vector<std::pair<int32_t, int32_t>> * upd, llama_moe_og_verify_stats * vstats) {
@@ -507,10 +586,10 @@ struct moe_cache_lru {
             seen[entries[i].expert] = seen_gen;
         }
 
-        int32_t perm_misses[GGML_MOE_OG_MAX_IDS];
+        int32_t guar_misses[GGML_MOE_OG_MAX_IDS];
         int32_t spec_misses[GGML_MOE_OG_MAX_IDS];
-        int32_t n_perm = 0;
-        int32_t n_spec = 0;
+        int32_t n_guar_m = 0;
+        int32_t n_spec_m = 0;
 
         for (int32_t i = 0; i < n_uniq; ++i) {
             const llama_moe_og_verify_entry & ent = entries[i];
@@ -525,28 +604,35 @@ struct moe_cache_lru {
                     if (vstats) { vstats->hits_spec++; }
                     break;
                 case LLAMA_MOE_OG_VA_ADMIT_GUAR:
-                    perm_misses[n_perm++] = e;
+                    guar_misses[n_guar_m++] = e;
                     if (vstats) { vstats->admit_guar++; }
                     break;
                 case LLAMA_MOE_OG_VA_STAGE_SPEC:
-                    spec_misses[n_spec++] = e;
+                    spec_misses[n_spec_m++] = e;
                     break;
             }
         }
 
         // B5: NEVER silently promote speculative-only misses into permanent cache slots on staging overflow.
-        if (n_spec > n_vstage) {
-            if (vstats) { vstats->stage_overflow += (uint64_t) (n_spec - n_vstage); }
+        if (n_spec_m > n_vstage) {
+            if (vstats) { vstats->stage_overflow += (uint64_t) (n_spec_m - n_vstage); }
             return false;
         }
 
-        if (n_hit + (size_t) n_perm > (size_t) (n_slots - n_dead)) {
+        std::sort(guar_misses, guar_misses + n_guar_m);
+        std::sort(spec_misses, spec_misses + n_spec_m);
+
+        // Prefer staging ALL misses (guaranteed + speculative) when total misses fit in n_vstage so permanent
+        // bank residency stays 100% untouched during verify execution. Borrow temporary permanent execution
+        // slots only for excess guaranteed misses on extreme cold rounds (reconciled against pre_snap at commit).
+        const int32_t n_total_m = n_guar_m + n_spec_m;
+        const int32_t n_borrow  = n_total_m > n_vstage ? (n_total_m - n_vstage) : 0;
+        if (n_borrow > n_guar_m || n_hit + (size_t) n_borrow > (size_t) (n_slots - n_dead)) {
             return false;
         }
 
-        std::sort(perm_misses, perm_misses + n_perm);
-        for (int32_t i = 0; i < n_perm; ++i) {
-            const int32_t e = perm_misses[i];
+        for (int32_t i = 0; i < n_borrow; ++i) {
+            const int32_t e = guar_misses[i];
             const int32_t s = victim(il);
             if (key_of[s] >= 0) {
                 const int32_t old_k = key_of[s];
@@ -567,18 +653,29 @@ struct moe_cache_lru {
             }
         }
 
-        std::sort(spec_misses, spec_misses + n_spec);
+        int32_t stage_list[GGML_MOE_OG_MAX_IDS];
+        int32_t n_stage_list = 0;
+        for (int32_t i = n_borrow; i < n_guar_m; ++i) {
+            stage_list[n_stage_list++] = guar_misses[i];
+        }
+        for (int32_t i = 0; i < n_spec_m; ++i) {
+            stage_list[n_stage_list++] = spec_misses[i];
+        }
+        std::sort(stage_list, stage_list + n_stage_list);
+
         int32_t staged_exp[GGML_MOE_OG_MAX_IDS];
         int32_t staged_slt[GGML_MOE_OG_MAX_IDS];
         int32_t n_staged = 0;
-        for (int32_t i = 0; i < n_spec; ++i) {
-            const int32_t e  = spec_misses[i];
+        for (int32_t i = 0; i < n_stage_list; ++i) {
+            const int32_t e  = stage_list[i];
             const int32_t vs = n_slots + n_staged;
             staged_exp[n_staged] = e;
             staged_slt[n_staged] = vs;
             n_staged++;
             fills.push_back({ e, vs });
-            if (vstats) { vstats->staged_spec++; }
+        }
+        if (vstats) {
+            vstats->staged_spec += (uint64_t) n_spec_m;
         }
 
         if (out_slots != nullptr) {
@@ -608,9 +705,71 @@ struct moe_cache_lru {
         return true;
     }
 
-    // fork (NANO-EXACT-PF B5): replay ONLY accepted verify rows [0..n_accepted_rows) into CRF, LRU recency,
-    // and layer clock (1 per accepted row). Rejected rows [n_accepted_rows..n_rows) leave zero trace.
-    // Does not modify slot_map or key_of (device map stays synchronized with zero re-upload).
+    // Blocker #7: restore pre-round policy snapshot, replay ONLY accepted rows [0..k_acc) via exact
+    // single-row demand plan() (matching accepted-only demand bit-for-bit on CRF, clocks, replacement
+    // order, slot_map, and key_of), and emit the minimal set of bank slot materializations needed to
+    // reconcile physical GPU bank contents before the next graph runs.
+    void reconcile_verify_commit(
+            const policy_snapshot            & pre_snap,
+            const verify_replay_step         * steps,
+            size_t                             n_steps,
+            int32_t                            n_accepted_rows,
+            std::vector<bank_reconcile_op>   & out_ops,
+            bool                             & out_map_changed) {
+        out_ops.clear();
+        const std::vector<int32_t> phys_key_of = key_of;
+        const bool phys_changed_during_verify = (phys_key_of != pre_snap.key_of);
+
+        restore_policy_snapshot(pre_snap);
+
+        int32_t max_k = 0;
+        for (size_t i = 0; i < n_steps; ++i) {
+            const int32_t k = n_accepted_rows < 0
+                ? std::min(steps[i].n_guaranteed, steps[i].n_rows)
+                : std::clamp(n_accepted_rows, 0, steps[i].n_rows);
+            if (k > max_k) {
+                max_k = k;
+            }
+        }
+
+        std::vector<fill> dummy_fills, dummy_cpu;
+        size_t dummy_hit = 0;
+        auto no_cpu = [](size_t) { return (size_t) 0; };
+        for (int32_t r = 0; r < max_k; ++r) {
+            for (size_t i = 0; i < n_steps; ++i) {
+                const verify_replay_step & st = steps[i];
+                const int32_t k = n_accepted_rows < 0
+                    ? std::min(st.n_guaranteed, st.n_rows)
+                    : std::clamp(n_accepted_rows, 0, st.n_rows);
+                if (r >= k || st.ci < 0 || st.ci >= (int32_t) slot_map.size() ||
+                        slot_map[st.ci] == nullptr || st.n_used <= 0 || st.ids == nullptr) {
+                    continue;
+                }
+                const bool ok = plan(st.ci, st.ids + (size_t) r * st.n_used, (size_t) st.n_used,
+                        /*n_tokens=*/1, st.n_used, /*n_zero=*/0, no_cpu,
+                        dummy_fills, dummy_cpu, dummy_hit, st.advance, /*few_rows=*/0, nullptr);
+                GGML_ASSERT(ok && "accepted-only verify replay must fit live cache slots");
+            }
+        }
+
+        out_map_changed = phys_changed_during_verify;
+        for (int32_t s = 0; s < n_slots; ++s) {
+            if (key_of[s] != phys_key_of[s]) {
+                out_map_changed = true;
+                if (key_of[s] >= 0) {
+                    out_ops.push_back({ key_layer(key_of[s]), key_expert(key_of[s]), s });
+                }
+            }
+        }
+        std::sort(out_ops.begin(), out_ops.end(), [](const bank_reconcile_op & a, const bank_reconcile_op & b) {
+            if (a.il != b.il) { return a.il < b.il; }
+            if (a.expert != b.expert) { return a.expert < b.expert; }
+            return a.slot < b.slot;
+        });
+        GGML_ASSERT(verify_invariants());
+    }
+
+    // Legacy single-layer helper kept for direct unit tests (delegates credit-only when no snapshot exists).
     void commit_verify_rows(int32_t il, const int32_t * ids, int32_t n_used, int32_t n_accepted_rows, bool advance) {
         if (il < 0 || il >= (int32_t) slot_map.size() || slot_map[il] == nullptr || n_used <= 0 || n_accepted_rows <= 0) {
             return;

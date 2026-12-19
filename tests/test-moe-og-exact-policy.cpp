@@ -194,46 +194,88 @@ int main() {
         constexpr int32_t N_VSTAGE = 8;
 
         // 4a. Cold 2-row verify with n_guaranteed=1 (all experts unseen: crf==0.0f)
+        // Tests BOTH pure staging (N_VSTAGE=8) and cold permanent slot borrow (N_VSTAGE=4, exercising move(s, class_of(key)) with crf==0.0f)
         {
-            moe_cache_lru lru;
-            lru.init(N_LAYERS, N_EXP, N_SLOTS);
-            std::vector<int32_t> sm0(N_EXP, lru.empty), sm1(N_EXP, lru.empty);
-            lru.slot_map[0] = sm0.data();
-            lru.slot_map[1] = sm1.data();
-            CHECK(lru.verify_invariants());
+            // Case 1: N_VSTAGE=8 >= 8 total misses -> all misses staged, 0 permanent mutations until commit
+            {
+                moe_cache_lru lru;
+                lru.init(N_LAYERS, N_EXP, N_SLOTS);
+                std::vector<int32_t> sm0(N_EXP, lru.empty), sm1(N_EXP, lru.empty);
+                lru.slot_map[0] = sm0.data();
+                lru.slot_map[1] = sm1.data();
+                CHECK(lru.verify_invariants());
 
-            const int32_t ids[8] = { 3, 7, 11, 15,  20, 21, 22, 23 };
-            std::vector<moe_cache_lru::fill> fills;
-            std::vector<std::pair<int32_t, int32_t>> upd;
-            int32_t out_slots[8] = {};
-            size_t n_hit = 0;
-            llama_moe_og_verify_stats vstats;
-            CHECK(lru.plan_verify(0, ids, 8, N_USED, /*n_guaranteed=*/1, N_VSTAGE, fills, out_slots, n_hit, &upd, &vstats));
-            CHECK(n_hit == 0);
-            CHECK(lru.verify_invariants());
-            for (int i = 0; i < 4; ++i) {
-                const int32_t s = out_slots[i];
-                CHECK(s >= 0 && s < N_SLOTS);
-                CHECK(lru.list_of[s] == 0);
-                CHECK(lru.crf[lru.make_key(0, ids[i])] == 0.0f); // deferred until commit
+                moe_cache_lru::policy_snapshot snap;
+                lru.save_policy_snapshot(snap);
+                const int32_t ids[8] = { 3, 7, 11, 15,  20, 21, 22, 23 };
+                std::vector<moe_cache_lru::fill> fills;
+                std::vector<std::pair<int32_t, int32_t>> upd;
+                int32_t out_slots[8] = {};
+                size_t n_hit = 0;
+                llama_moe_og_verify_stats vstats;
+                CHECK(lru.plan_verify(0, ids, 8, N_USED, /*n_guaranteed=*/1, N_VSTAGE, fills, out_slots, n_hit, &upd, &vstats));
+                CHECK(n_hit == 0);
+                CHECK(lru.n_filled == 0 && upd.empty());
+                CHECK(lru.verify_invariants());
+                for (int i = 0; i < 8; ++i) {
+                    CHECK(out_slots[i] >= N_SLOTS && out_slots[i] < N_SLOTS + N_VSTAGE);
+                    CHECK(sm0[ids[i]] == lru.empty);
+                    CHECK(lru.crf[lru.make_key(0, ids[i])] == 0.0f);
+                }
+                const moe_cache_lru::verify_replay_step step = { 0, true, 2, 1, N_USED, ids };
+                std::vector<moe_cache_lru::bank_reconcile_op> ops;
+                bool map_changed = false;
+                lru.reconcile_verify_commit(snap, &step, 1, /*n_accepted_rows=*/1, ops, map_changed);
+                CHECK(map_changed && ops.size() == 4);
+                CHECK(lru.verify_invariants());
+                CHECK(lru.clock[0] == 1 && lru.n_filled == 4);
+                for (int i = 0; i < 4; ++i) {
+                    const int32_t k = lru.make_key(0, ids[i]);
+                    CHECK(sm0[ids[i]] >= 0 && sm0[ids[i]] < N_SLOTS);
+                    CHECK(std::fabs(lru.crf[k] - 1.0f) < 1e-6f);
+                    CHECK(lru.last_use[k] == 0);
+                }
+                for (int i = 4; i < 8; ++i) {
+                    const int32_t k = lru.make_key(0, ids[i]);
+                    CHECK(sm0[ids[i]] == lru.empty);
+                    CHECK(lru.crf[k] == 0.0f);
+                    CHECK(lru.last_use[k] == -1);
+                }
             }
-            for (int i = 4; i < 8; ++i) {
-                CHECK(out_slots[i] >= N_SLOTS && out_slots[i] < N_SLOTS + N_VSTAGE);
-                CHECK(sm0[ids[i]] == lru.empty);
-            }
-            // Commit only guaranteed row 0: each accepted expert credited exactly once, rejected row 1 stays 0.
-            lru.commit_verify_rows(0, ids, N_USED, /*n_accepted_rows=*/1, /*advance=*/true);
-            CHECK(lru.verify_invariants());
-            CHECK(lru.clock[0] == 1);
-            for (int i = 0; i < 4; ++i) {
-                const int32_t k = lru.make_key(0, ids[i]);
-                CHECK(std::fabs(lru.crf[k] - 1.0f) < 1e-6f);
-                CHECK(lru.last_use[k] == 0);
-            }
-            for (int i = 4; i < 8; ++i) {
-                const int32_t k = lru.make_key(0, ids[i]);
-                CHECK(lru.crf[k] == 0.0f);
-                CHECK(lru.last_use[k] == -1);
+
+            // Case 2: N_VSTAGE=4 < 8 total misses (4 spec misses fill staging, 4 cold guaranteed misses borrow permanent slots with crf==0.0f)
+            {
+                moe_cache_lru lru;
+                lru.init(N_LAYERS, N_EXP, N_SLOTS);
+                std::vector<int32_t> sm0(N_EXP, lru.empty), sm1(N_EXP, lru.empty);
+                lru.slot_map[0] = sm0.data();
+                lru.slot_map[1] = sm1.data();
+                moe_cache_lru::policy_snapshot snap;
+                lru.save_policy_snapshot(snap);
+
+                const int32_t ids[8] = { 3, 7, 11, 15,  20, 21, 22, 23 };
+                std::vector<moe_cache_lru::fill> fills;
+                std::vector<std::pair<int32_t, int32_t>> upd;
+                int32_t out_slots[8] = {};
+                size_t n_hit = 0;
+                CHECK(lru.plan_verify(0, ids, 8, N_USED, /*n_guaranteed=*/1, /*n_vstage=*/4, fills, out_slots, n_hit, &upd, nullptr));
+                CHECK(n_hit == 0 && lru.verify_invariants());
+                for (int i = 0; i < 4; ++i) {
+                    const int32_t s = out_slots[i];
+                    CHECK(s >= 0 && s < N_SLOTS);
+                    CHECK(lru.list_of[s] == 0);
+                    CHECK(lru.crf[lru.make_key(0, ids[i])] == 0.0f); // deferred until commit
+                }
+                for (int i = 4; i < 8; ++i) {
+                    CHECK(out_slots[i] >= N_SLOTS && out_slots[i] < N_SLOTS + 4);
+                    CHECK(sm0[ids[i]] == lru.empty);
+                }
+                const moe_cache_lru::verify_replay_step step = { 0, true, 2, 1, N_USED, ids };
+                std::vector<moe_cache_lru::bank_reconcile_op> ops;
+                bool map_changed = false;
+                lru.reconcile_verify_commit(snap, &step, 1, /*n_accepted_rows=*/1, ops, map_changed);
+                CHECK(lru.verify_invariants() && lru.clock[0] == 1 && lru.n_filled == 4);
+                CHECK(ops.empty()); // borrowed permanent slots already hold exact accepted row-0 experts
             }
         }
 
@@ -317,13 +359,22 @@ int main() {
             int32_t out_slots[12] = {};
             size_t n_hit = 0;
             auto no_cpu = [](size_t) { return (size_t) 0; };
+            moe_cache_lru::policy_snapshot snap;
+            lru_v.save_policy_snapshot(snap);
             CHECK(lru_v.plan_verify(0, ids, 12, N_USED, 1, N_VSTAGE, fills, out_slots, n_hit, nullptr, nullptr));
-            lru_v.commit_verify_rows(0, ids, N_USED, /*n_accepted_rows=*/2, /*advance=*/true);
+            const moe_cache_lru::verify_replay_step step = { 0, true, 3, 1, N_USED, ids };
+            std::vector<moe_cache_lru::bank_reconcile_op> ops;
+            bool map_changed = false;
+            lru_v.reconcile_verify_commit(snap, &step, 1, /*n_accepted_rows=*/2, ops, map_changed);
 
             CHECK(lru_ref.plan(0, ids + 0, N_USED, 1, N_USED, 0, no_cpu, fills, cpu, n_hit, true));
             CHECK(lru_ref.plan(0, ids + 4, N_USED, 1, N_USED, 0, no_cpu, fills, cpu, n_hit, true));
             CHECK(lru_v.clock[0] == lru_ref.clock[0]);
+            CHECK(lru_v.n_filled == lru_ref.n_filled);
+            CHECK(lru_v.key_of == lru_ref.key_of);
+            CHECK(lru_v.list_of == lru_ref.list_of);
             for (int32_t e = 0; e < N_EXP; ++e) {
+                CHECK(sm_v[e] == sm_ref[e]);
                 CHECK(std::fabs(lru_v.crf[e] - lru_ref.crf[e]) < 1e-6f);
                 CHECK(lru_v.last_use[e] == lru_ref.last_use[e]);
             }
@@ -647,6 +698,256 @@ int main() {
         CHECK(!pend.active && rej == LLAMA_MOE_VR_WIDTH);
 
         printf("ok 9: Blocker #6 verify transaction owner, generation, unrelated commit rejection & preflight verified\n");
+    }
+
+    // 10. Blocker #7: rejected rows must have ZERO influence on permanent replacement (A-vs-B victim, commit(0), full acceptance, multi-layer stress)
+    {
+        auto assert_lru_equal = [](const moe_cache_lru & a, const moe_cache_lru & b,
+                                   const std::vector<std::vector<int32_t>> & sma,
+                                   const std::vector<std::vector<int32_t>> & smb) {
+            CHECK(a.verify_invariants());
+            CHECK(b.verify_invariants());
+            CHECK(a.n_filled == b.n_filled);
+            CHECK(a.key_of   == b.key_of);
+            CHECK(a.prev     == b.prev);
+            CHECK(a.next     == b.next);
+            CHECK(a.list_of  == b.list_of);
+            CHECK(a.clock    == b.clock);
+            CHECK(a.last_use == b.last_use);
+            for (int c = 0; c < moe_cache_lru::n_class; ++c) {
+                CHECK(a.head[c] == b.head[c]);
+                CHECK(a.tail[c] == b.tail[c]);
+            }
+            CHECK(a.crf.size() == b.crf.size());
+            for (size_t i = 0; i < a.crf.size(); ++i) {
+                CHECK(std::fabs(a.crf[i] - b.crf[i]) < 1e-6f);
+            }
+            CHECK(sma == smb);
+        };
+
+        // 10a. Exact A-vs-B victim reproducer from review:
+        // Full 4-slot cache [A=0 (oldest), B=1 (2nd oldest), C=2, D=3].
+        // Guaranteed row 0 references [X=10, C=2]; rejected row 1 references [A=0, D=3].
+        // Accepted-only demand MUST evict A (NOT B), regardless of A being referenced by rejected row 1!
+        {
+            constexpr int32_t N_EXP = 32, N_SLOTS = 4, N_USED = 2, N_VSTAGE = 4;
+            moe_cache_lru lru_v, lru_ref;
+            lru_v.init(1, N_EXP, N_SLOTS);
+            lru_ref.init(1, N_EXP, N_SLOTS);
+            std::vector<std::vector<int32_t>> sm_v(1, std::vector<int32_t>(N_EXP, lru_v.empty));
+            std::vector<std::vector<int32_t>> sm_r(1, std::vector<int32_t>(N_EXP, lru_ref.empty));
+            lru_v.slot_map[0]   = sm_v[0].data();
+            lru_ref.slot_map[0] = sm_r[0].data();
+
+            std::vector<moe_cache_lru::fill> fills, cpu;
+            size_t n_hit = 0;
+            auto no_cpu = [](size_t) { return (size_t) 0; };
+            // Fill slots in order: {0,1} at t=0, {2,3} at t=1, then touch {1,2} at t=2 -> A=0 is oldest, B=1 is newer!
+            const int32_t init0[2] = { 0, 1 };
+            const int32_t init1[2] = { 2, 3 };
+            const int32_t init2[2] = { 3, 2 };
+            CHECK(lru_v.plan(0, init0, 2, 1, 2, 0, no_cpu, fills, cpu, n_hit, true));
+            CHECK(lru_v.plan(0, init1, 2, 1, 2, 0, no_cpu, fills, cpu, n_hit, true));
+            CHECK(lru_v.plan(0, init2, 2, 1, 2, 0, no_cpu, fills, cpu, n_hit, true));
+            CHECK(lru_ref.plan(0, init0, 2, 1, 2, 0, no_cpu, fills, cpu, n_hit, true));
+            CHECK(lru_ref.plan(0, init1, 2, 1, 2, 0, no_cpu, fills, cpu, n_hit, true));
+            CHECK(lru_ref.plan(0, init2, 2, 1, 2, 0, no_cpu, fills, cpu, n_hit, true));
+            // Give B=1 one tiny recency bump vs A=0 by verifying A=0 is head[0], B=1 is next[A]
+            CHECK(lru_v.head[0] == sm_v[0][0]);
+            CHECK(lru_v.next[sm_v[0][0]] == sm_v[0][1]);
+            const int32_t slot_A = sm_v[0][0];
+            const int32_t slot_B = sm_v[0][1];
+
+            moe_cache_lru::policy_snapshot snap;
+            lru_v.save_policy_snapshot(snap);
+            const int32_t verify_ids[4] = { 10, 2,  0, 3 }; // row 0: X=10 (miss), C=2; row 1 (rejected): A=0, D=3
+            int32_t out_slots[4] = {};
+            CHECK(lru_v.plan_verify(0, verify_ids, 4, N_USED, /*n_guaranteed=*/1, N_VSTAGE, fills, out_slots, n_hit, nullptr, nullptr));
+            // During verify execution, A=0 and B=1 BOTH stay intact while X=10 executes from staging!
+            CHECK(sm_v[0][0] == slot_A && sm_v[0][1] == slot_B);
+            CHECK(out_slots[0] == N_SLOTS && out_slots[2] == slot_A);
+
+            const moe_cache_lru::verify_replay_step step = { 0, true, 2, 1, N_USED, verify_ids };
+            std::vector<moe_cache_lru::bank_reconcile_op> ops;
+            bool map_changed = false;
+            lru_v.reconcile_verify_commit(snap, &step, 1, /*n_accepted_rows=*/1, ops, map_changed);
+
+            // Reference accepted-only demand runs ONLY row 0 {10, 2}
+            CHECK(lru_ref.plan(0, verify_ids, 2, 1, 2, 0, no_cpu, fills, cpu, n_hit, true));
+            // A=0 MUST have been evicted; B=1 MUST still reside in slot_B; X=10 MUST reside in slot_A!
+            CHECK(sm_v[0][0] == lru_v.empty);
+            CHECK(sm_v[0][1] == slot_B);
+            CHECK(sm_v[0][10] == slot_A);
+            CHECK(map_changed && ops.size() == 1 && ops[0].il == 0 && ops[0].expert == 10 && ops[0].slot == slot_A);
+            assert_lru_equal(lru_v, lru_ref, sm_v, sm_r);
+        }
+
+        // 10b. commit(0) rollback in BOTH Case 1 (pure staging) AND Case 2 (borrowed permanent execution slots)
+        {
+            constexpr int32_t N_EXP = 32, N_SLOTS = 6, N_USED = 4;
+            for (int case_id = 0; case_id < 2; ++case_id) {
+                const int32_t n_vstage = (case_id == 0) ? 8 : 2; // Case 1: pure staging; Case 2: borrows 2 permanent slots
+                moe_cache_lru lru_v, lru_ref;
+                lru_v.init(1, N_EXP, N_SLOTS);
+                lru_ref.init(1, N_EXP, N_SLOTS);
+                std::vector<std::vector<int32_t>> sm_v(1, std::vector<int32_t>(N_EXP, lru_v.empty));
+                std::vector<std::vector<int32_t>> sm_r(1, std::vector<int32_t>(N_EXP, lru_ref.empty));
+                lru_v.slot_map[0]   = sm_v[0].data();
+                lru_ref.slot_map[0] = sm_r[0].data();
+
+                std::vector<moe_cache_lru::fill> fills, cpu;
+                size_t n_hit = 0;
+                auto no_cpu = [](size_t) { return (size_t) 0; };
+                const int32_t warm0[4] = { 0, 1, 2, 3 };
+                const int32_t warm1[4] = { 2, 3, 4, 5 };
+                CHECK(lru_v.plan(0, warm0, 4, 1, 4, 0, no_cpu, fills, cpu, n_hit, true));
+                CHECK(lru_v.plan(0, warm1, 4, 1, 4, 0, no_cpu, fills, cpu, n_hit, true));
+                CHECK(lru_ref.plan(0, warm0, 4, 1, 4, 0, no_cpu, fills, cpu, n_hit, true));
+                CHECK(lru_ref.plan(0, warm1, 4, 1, 4, 0, no_cpu, fills, cpu, n_hit, true));
+
+                std::vector<int32_t> phys_bank = lru_v.key_of;
+                moe_cache_lru::policy_snapshot snap;
+                lru_v.save_policy_snapshot(snap);
+
+                // Row 0: 4 misses {10,11,12,13}; Row 1: 2 hits {4,5} + 2 spec misses {20,21}
+                const int32_t vids[8] = { 10, 11, 12, 13,  4, 5, 20, 21 };
+                int32_t out_slots[8] = {};
+                CHECK(lru_v.plan_verify(0, vids, 8, N_USED, 1, n_vstage, fills, out_slots, n_hit, nullptr, nullptr));
+                for (const auto & f : fills) {
+                    if (f.slot >= 0 && f.slot < N_SLOTS) {
+                        phys_bank[f.slot] = lru_v.make_key(0, f.expert);
+                    }
+                }
+                const moe_cache_lru::verify_replay_step step = { 0, true, 2, 1, N_USED, vids };
+                std::vector<moe_cache_lru::bank_reconcile_op> ops;
+                bool map_changed = false;
+                lru_v.reconcile_verify_commit(snap, &step, 1, /*n_accepted_rows=*/0, ops, map_changed);
+                for (const auto & op : ops) {
+                    phys_bank[op.slot] = lru_v.make_key(op.il, op.expert);
+                }
+                if (case_id == 0) {
+                    CHECK(!map_changed && ops.empty());
+                } else {
+                    CHECK(map_changed && ops.size() == 2); // restored the 2 borrowed permanent slots!
+                }
+                assert_lru_equal(lru_v, lru_ref, sm_v, sm_r);
+                CHECK(phys_bank == lru_ref.key_of);
+            }
+        }
+
+        // 10c. Full acceptance of staged-only misses: both row 0 and row 1 permanently admitted & materialized
+        {
+            constexpr int32_t N_EXP = 32, N_SLOTS = 8, N_USED = 2, N_VSTAGE = 6;
+            moe_cache_lru lru_v, lru_ref;
+            lru_v.init(1, N_EXP, N_SLOTS);
+            lru_ref.init(1, N_EXP, N_SLOTS);
+            std::vector<std::vector<int32_t>> sm_v(1, std::vector<int32_t>(N_EXP, lru_v.empty));
+            std::vector<std::vector<int32_t>> sm_r(1, std::vector<int32_t>(N_EXP, lru_ref.empty));
+            lru_v.slot_map[0]   = sm_v[0].data();
+            lru_ref.slot_map[0] = sm_r[0].data();
+            std::vector<int32_t> phys_bank(N_SLOTS, -1);
+
+            moe_cache_lru::policy_snapshot snap;
+            lru_v.save_policy_snapshot(snap);
+            const int32_t vids[6] = { 1, 2,  3, 4,  5, 6 }; // 3 rows, all misses, all staged during verify
+            std::vector<moe_cache_lru::fill> fills, cpu;
+            int32_t out_slots[6] = {};
+            size_t n_hit = 0;
+            CHECK(lru_v.plan_verify(0, vids, 6, N_USED, 1, N_VSTAGE, fills, out_slots, n_hit, nullptr, nullptr));
+            CHECK(lru_v.n_filled == 0);
+            const moe_cache_lru::verify_replay_step step = { 0, true, 3, 1, N_USED, vids };
+            std::vector<moe_cache_lru::bank_reconcile_op> ops;
+            bool map_changed = false;
+            lru_v.reconcile_verify_commit(snap, &step, 1, /*n_accepted_rows=*/3, ops, map_changed);
+            CHECK(map_changed && ops.size() == 6);
+            for (const auto & op : ops) {
+                phys_bank[op.slot] = lru_v.make_key(op.il, op.expert);
+            }
+            auto no_cpu = [](size_t) { return (size_t) 0; };
+            for (int r = 0; r < 3; ++r) {
+                CHECK(lru_ref.plan(0, vids + r * 2, 2, 1, 2, 0, no_cpu, fills, cpu, n_hit, true));
+            }
+            assert_lru_equal(lru_v, lru_ref, sm_v, sm_r);
+            CHECK(phys_bank == lru_ref.key_of);
+        }
+
+        // 10d. 20-round multi-layer partial-acceptance stress (2 layers sharing 16 slots, widths 2..6, 0/partial/full acceptance)
+        {
+            constexpr int32_t N_LAYERS = 2, N_EXP = 48, N_SLOTS = 16, N_USED = 4, N_VSTAGE = 20;
+            moe_cache_lru lru_v, lru_ref;
+            lru_v.init(N_LAYERS, N_EXP, N_SLOTS);
+            lru_ref.init(N_LAYERS, N_EXP, N_SLOTS);
+            std::vector<std::vector<int32_t>> sm_v(N_LAYERS, std::vector<int32_t>(N_EXP, lru_v.empty));
+            std::vector<std::vector<int32_t>> sm_r(N_LAYERS, std::vector<int32_t>(N_EXP, lru_ref.empty));
+            for (int il = 0; il < N_LAYERS; ++il) {
+                lru_v.slot_map[il]   = sm_v[il].data();
+                lru_ref.slot_map[il] = sm_r[il].data();
+            }
+            std::vector<int32_t> phys_bank(N_SLOTS, -1);
+            auto no_cpu = [](size_t) { return (size_t) 0; };
+            uint32_t rng = 0x51a7c0deu;
+            auto next_u32 = [&]() {
+                rng ^= rng << 13;
+                rng ^= rng >> 17;
+                rng ^= rng << 5;
+                return rng;
+            };
+
+            for (int round = 0; round < 20; ++round) {
+                const int32_t width = 2 + (round % 5); // widths 2..6
+                const int32_t n_guar = (round % 3 == 0 && width >= 3) ? 2 : 1;
+                const int32_t n_acc = (round % 4 == 0) ? 0 : (round % 4 == 1) ? n_guar : (round % 4 == 2) ? width : std::min(width, n_guar + 1);
+                // Alternate generous vstage (pure staging) and tight vstage (forces Case-2 borrow on cold rounds)
+                const int32_t vstage_round = (round % 5 == 0) ? (width - n_guar) * N_USED : N_VSTAGE;
+
+                std::vector<int32_t> layer_ids[N_LAYERS];
+                std::vector<moe_cache_lru::verify_replay_step> steps;
+                moe_cache_lru::policy_snapshot snap;
+                lru_v.save_policy_snapshot(snap);
+
+                for (int il = 0; il < N_LAYERS; ++il) {
+                    layer_ids[il].resize((size_t) width * N_USED);
+                    for (int r = 0; r < width; ++r) {
+                        for (int k = 0; k < N_USED; ++k) {
+                            layer_ids[il][r * N_USED + k] = (int32_t) (next_u32() % (uint32_t) N_EXP);
+                        }
+                    }
+                    std::vector<moe_cache_lru::fill> fills;
+                    int32_t out_slots[GGML_MOE_OG_MAX_IDS] = {};
+                    size_t n_hit = 0;
+                    CHECK(lru_v.plan_verify(il, layer_ids[il].data(), width * N_USED, N_USED, n_guar, vstage_round, fills, out_slots, n_hit, nullptr, nullptr));
+                    for (const auto & f : fills) {
+                        if (f.slot >= 0 && f.slot < N_SLOTS) {
+                            phys_bank[f.slot] = lru_v.make_key(il, f.expert);
+                        }
+                    }
+                    steps.push_back({ il, true, width, n_guar, N_USED, layer_ids[il].data() });
+                }
+
+                std::vector<moe_cache_lru::bank_reconcile_op> ops;
+                bool map_changed = false;
+                lru_v.reconcile_verify_commit(snap, steps.data(), steps.size(), n_acc, ops, map_changed);
+                for (const auto & op : ops) {
+                    phys_bank[op.slot] = lru_v.make_key(op.il, op.expert);
+                }
+
+                // Independent accepted-only sequential demand reference (outer loop row r, inner loop layer il)
+                std::vector<moe_cache_lru::fill> r_fills, r_cpu;
+                size_t r_hit = 0;
+                for (int r = 0; r < n_acc; ++r) {
+                    for (int il = 0; il < N_LAYERS; ++il) {
+                        CHECK(lru_ref.plan(il, layer_ids[il].data() + r * N_USED, N_USED, 1, N_USED, 0, no_cpu, r_fills, r_cpu, r_hit, true));
+                    }
+                }
+                assert_lru_equal(lru_v, lru_ref, sm_v, sm_r);
+                for (int32_t s = 0; s < N_SLOTS; ++s) {
+                    if (lru_ref.key_of[s] >= 0) {
+                        CHECK(phys_bank[s] == lru_ref.key_of[s]);
+                    }
+                }
+            }
+        }
+        printf("ok 10: Blocker #7 accepted-only verify replay, A-vs-B victim, commit(0) rollback, full acceptance & 20-round bank parity verified\n");
     }
 
     printf("PASS test-moe-og-exact-policy\n");

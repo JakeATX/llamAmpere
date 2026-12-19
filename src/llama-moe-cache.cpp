@@ -186,6 +186,7 @@ struct llama_moe_cache::impl {
         int32_t n_slots = 0;
         int32_t nw_busy = 0;
         moe_cache_lru lru;
+        moe_cache_lru::policy_snapshot verify_pre_snap; // Blocker #7: pre-round policy snapshot for accepted-only verify reconciliation
         // [EP2] per-card disjoint LRUs (GPU 0: even experts, GPU 1: odd experts) & static uncached pass map
         moe_cache_lru ep2_lru[2];
         std::vector<std::vector<int32_t>> ep2_slot_maps[2];
@@ -1764,7 +1765,15 @@ struct llama_moe_cache::impl {
         size_t n_hit = 0;
         const int32_t n_rows = rec.n_ids / rec.n_used;
         const int32_t n_guar = rec.n_guaranteed > 0 ? std::min(rec.n_guaranteed, n_rows) : 1;
+        // Blocker #7: snapshot permanent policy state once per group before the first verify layer of the round.
+        const bool had_snap = g.verify_pre_snap.valid;
+        if (!had_snap) {
+            g.lru.save_policy_snapshot(g.verify_pre_snap);
+        }
         if (!g.lru.plan_verify(ci, rec.ids, rec.n_ids, rec.n_used, n_guar, n_vstage, dev.og_fills, out_slots, n_hit, &upd, vstats)) {
+            if (!had_snap) {
+                g.verify_pre_snap.valid = false;
+            }
             return 0; // B2/B5: caller rejects unsatisfied miss (sticky ring->error) instead of silent cache pollution
         }
         // B5 + Blocker #6: record per-row selections stamped with the submitted round generation.
@@ -2146,6 +2155,9 @@ struct llama_moe_cache::impl {
         submitted_verify_gen    = 0;
         submitted_verify_active.store(false, std::memory_order_release);
         if (pending_verify_tx.empty()) {
+            for (group & g : groups) {
+                g.verify_pre_snap.valid = false;
+            }
             has_pending_verify_tx.store(false, std::memory_order_release);
             return;
         }
@@ -2157,9 +2169,13 @@ struct llama_moe_cache::impl {
             }
         }
         if (!any_err) {
-            uint64_t sum_acc = 0;
-            uint64_t sum_rej = 0;
-            size_t n_layers_tx = 0;
+            uint64_t sum_acc          = 0;
+            uint64_t sum_rej          = 0;
+            uint64_t reconciled_slots = 0;
+            uint64_t reconciled_bytes = 0;
+            size_t   n_layers_tx      = 0;
+
+            std::vector<std::vector<moe_cache_lru::verify_replay_step>> group_steps(groups.size());
             for (const auto & tx : pending_verify_tx) {
                 if (commit_gen != 0 && tx.tx_gen != commit_gen) {
                     continue;
@@ -2167,27 +2183,141 @@ struct llama_moe_cache::impl {
                 if (tx.ig < 0 || tx.ig >= (int32_t) groups.size()) {
                     continue;
                 }
-                group & g = groups[tx.ig];
-                if (g.n_slots == 0) {
+                if (groups[tx.ig].n_slots == 0) {
                     continue;
                 }
                 const int32_t k_acc = n_accepted_rows < 0
                     ? std::min(tx.n_guaranteed, tx.n_rows)
                     : std::clamp(n_accepted_rows, 0, tx.n_rows);
-                g.lru.commit_verify_rows(tx.ci, tx.ids, tx.n_used, k_acc, tx.advance);
+                moe_cache_lru::verify_replay_step st;
+                st.ci           = tx.ci;
+                st.advance      = tx.advance;
+                st.n_rows       = tx.n_rows;
+                st.n_guaranteed = tx.n_guaranteed;
+                st.n_used       = tx.n_used;
+                st.ids          = tx.ids;
+                group_steps[tx.ig].push_back(st);
                 sum_acc += (uint64_t) k_acc;
                 sum_rej += (uint64_t) (tx.n_rows - k_acc);
                 n_layers_tx++;
+            }
+
+            std::vector<moe_cache_lru::bank_reconcile_op> ops;
+            for (size_t ig = 0; ig < groups.size(); ++ig) {
+                group & g = groups[ig];
+                if (!g.verify_pre_snap.valid) {
+                    continue;
+                }
+                bool map_changed = false;
+                g.lru.reconcile_verify_commit(
+                        g.verify_pre_snap,
+                        group_steps[ig].data(),
+                        group_steps[ig].size(),
+                        n_accepted_rows,
+                        ops,
+                        map_changed);
+                g.verify_pre_snap.valid = false;
+
+                if (!ops.empty() && !is_suspended && g.id >= 0 && g.id < (int32_t) devices.size() && devices[g.id].buf != nullptr) {
+                    if (ram_tier != nullptr) {
+                        ram_tier->epoch();
+                        std::vector<std::pair<const void *, size_t>> want;
+                        want.reserve(ops.size() * g.banks.size());
+                        for (const auto & op : ops) {
+                            const layer & l = layers[op.il];
+                            for (size_t ip = 0; ip < l.experts.size() && ip < g.banks.size(); ++ip) {
+                                const ggml_tensor * w = l.experts[ip];
+                                want.emplace_back((const uint8_t *) w->data + (size_t) op.expert * w->nb[2], (size_t) g.banks[ip]->nb[2]);
+                            }
+                        }
+                        ram_tier->ensure_many(want);
+                        for (const auto & op : ops) {
+                            const layer & l = layers[op.il];
+                            for (size_t ip = 0; ip < l.experts.size() && ip < g.banks.size(); ++ip) {
+                                ggml_tensor * bank = g.banks[ip];
+                                if (bank != nullptr && bank->data != nullptr) {
+                                    ram_tier_upload_expert(nullptr, bank, l.experts[ip], op.expert, op.slot, false);
+                                    reconciled_bytes += (uint64_t) bank->nb[2];
+                                }
+                            }
+                            reconciled_slots++;
+                        }
+                        ram_tier->epoch();
+                    } else if (nvme != nullptr) {
+                        for (const auto & op : ops) {
+                            const layer & l = layers[op.il];
+                            for (size_t ip = 0; ip < l.experts.size() && ip < g.banks.size(); ++ip) {
+                                ggml_tensor * bank = g.banks[ip];
+                                if (bank != nullptr && bank->data != nullptr) {
+                                    nvme_refill.push_back({ l.experts[ip], bank, op.expert, op.slot });
+                                    nvme_refill_bytes += bank->nb[2];
+                                    reconciled_bytes  += (uint64_t) bank->nb[2];
+                                }
+                            }
+                            reconciled_slots++;
+                            if (nvme_refill_bytes >= nvme_refill_batch) {
+                                nvme_refill_flush();
+                            }
+                        }
+                        nvme_refill_flush();
+                    } else {
+                        for (size_t i = 0; i < ops.size();) {
+                            size_t n = 1;
+                            while (i + n < ops.size() &&
+                                    ops[i + n].il == ops[i].il &&
+                                    ops[i + n].expert == ops[i].expert + (int32_t) n &&
+                                    ops[i + n].slot == ops[i].slot + (int32_t) n) {
+                                n++;
+                            }
+                            const layer & l = layers[ops[i].il];
+                            for (size_t ip = 0; ip < l.experts.size() && ip < g.banks.size(); ++ip) {
+                                const ggml_tensor * w    = l.experts[ip];
+                                ggml_tensor       * bank = g.banks[ip];
+                                if (bank == nullptr || bank->data == nullptr) {
+                                    continue;
+                                }
+                                const size_t expert_size = bank->nb[2];
+                                if (w->nb[2] == expert_size) {
+                                    ggml_backend_tensor_set(bank,
+                                            (const uint8_t *) w->data + (size_t) ops[i].expert * w->nb[2],
+                                            (size_t) ops[i].slot * expert_size,
+                                            n * expert_size);
+                                } else {
+                                    for (size_t k = 0; k < n; ++k) {
+                                        ggml_backend_tensor_set(bank,
+                                                (const uint8_t *) w->data + (size_t) (ops[i].expert + (int32_t) k) * w->nb[2],
+                                                (size_t) (ops[i].slot + (int32_t) k) * expert_size,
+                                                expert_size);
+                                    }
+                                }
+                                reconciled_bytes += (uint64_t) (n * expert_size);
+                            }
+                            reconciled_slots += (uint64_t) n;
+                            i += n;
+                        }
+                    }
+                }
+                if (map_changed) {
+                    if (llama_moe_og * dev_og = og_for_dev(g.id)) {
+                        dev_og->mark_dirty();
+                    }
+                }
             }
             if (n_layers_tx > 0) {
                 for (auto & p : og_devs) {
                     if (p && p->exact_verify_active()) {
                         p->record_verify_commit(1ULL,
                                 sum_acc / (uint64_t) n_layers_tx,
-                                sum_rej / (uint64_t) n_layers_tx);
+                                sum_rej / (uint64_t) n_layers_tx,
+                                reconciled_slots,
+                                reconciled_bytes);
                         break;
                     }
                 }
+            }
+        } else {
+            for (group & g : groups) {
+                g.verify_pre_snap.valid = false;
             }
         }
         pending_verify_tx.clear();
@@ -4318,6 +4448,7 @@ struct llama_moe_cache::impl {
                 }
             }
             g.n_slots = want[ig];
+            g.verify_pre_snap.valid = false;
             init_stage(g); // fork (INKMISS): the staging slots follow the new slot count
             if (round_on) {
                 round_cand[ig].clear(); // the candidates' slot state was rebuilt
