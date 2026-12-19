@@ -13,8 +13,10 @@
 #include "amp_m5_alloc.h"
 #include "amp_m5_tiers.h"
 #include "amp_portability.h"
+#include "../../src/llama-hparams.h"
 
 #include <algorithm>
+#include <cctype>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
@@ -142,6 +144,11 @@ int main(int argc, char ** argv) {
     }
 
     // ---- usage counts per layer ---------------------------------------------------------------------------
+    const bool dump_counts = !a.counts_out.empty();
+    if (dump_counts && (a.n_expert < 1 || a.n_expert > LLAMA_MAX_EXPERTS)) {
+        fprintf(stderr, "ERROR: --counts-out needs 1..%d experts\n", LLAMA_MAX_EXPERTS);
+        return 2;
+    }
     std::map<int, std::vector<double>> usage;
     if (!a.counts.empty()) {
         std::ifstream f(a.counts);
@@ -151,10 +158,33 @@ int main(int argc, char ** argv) {
             if (line.empty() || line[0] == '#') continue;
             std::istringstream ss(line);
             long long l, e; double c;
-            if (!(ss >> l >> e >> c) || e < 0 || e >= a.n_expert) { fprintf(stderr, "ERROR: bad counts line '%s'\n", line.c_str()); return 2; }
+            if (dump_counts) {
+                ss >> std::ws;
+                if (ss.eof() || ss.peek() == '#') continue;
+            }
+            if (!(ss >> l) || (dump_counts && !std::isspace(ss.peek())) ||
+                    !(ss >> e) || (dump_counts && !std::isspace(ss.peek())) || !(ss >> c) || e < 0 || e >= a.n_expert) {
+                fprintf(stderr, "ERROR: bad counts line '%s'\n", line.c_str());
+                return 2;
+            }
+            if (dump_counts) {
+                ss >> std::ws;
+                if (l < 0 || l >= LLAMA_MAX_LAYERS || !std::isfinite(c) || c < 0 || (!ss.eof() && ss.peek() != '#')) {
+                    fprintf(stderr, "ERROR: invalid routing count '%s'\n", line.c_str());
+                    return 2;
+                }
+            }
             auto & v = usage[(int) l];
             if (v.empty()) v.assign((size_t) a.n_expert, 0.0);
             v[(size_t) e] += c;
+            if (dump_counts && !std::isfinite(v[(size_t) e])) {
+                fprintf(stderr, "ERROR: routing count overflow\n");
+                return 2;
+            }
+        }
+        if (dump_counts && (f.bad() || !f.eof())) {
+            fprintf(stderr, "ERROR: incomplete read of '%s'\n", a.counts.c_str());
+            return 2;
         }
     }
     amp::AmpCalReader cal;
@@ -171,6 +201,10 @@ int main(int argc, char ** argv) {
                     return 2;
                 }
                 const auto & cnt = !hg.raw_expert_counts.empty() ? hg.raw_expert_counts : hg.expert_counts;
+                if (dump_counts && (tr.layer_idx >= LLAMA_MAX_LAYERS || cnt.size() != (size_t) a.n_expert)) {
+                    fprintf(stderr, "ERROR: invalid routing counts for %s\n", tr.name.c_str());
+                    return 2;
+                }
                 std::vector<double> v((size_t) a.n_expert, 0.0);
                 for (int64_t e = 0; e < a.n_expert && (size_t) e < cnt.size(); ++e) v[(size_t) e] = (double) cnt[(size_t) e];
                 usage[tr.layer_idx] = std::move(v);
