@@ -32792,7 +32792,7 @@ struct test_m5_res : public test_case {
 // Perf cases include both single-op timing (steps=1) and 72-step full-token chained timing
 // (steps=72, perf_whole_graph=true, zero extra ops) for fused vs unfused inside a CUDA graph.
 struct test_nano_hc_tail : public test_case {
-    const int     kind;    // 0: write_add; 1: dual_rms_norm; 2: combined MoE boundary; 3: prod sched; 4: multi-ctx; 5: warm provenance transitions
+    const int     kind;    // 0: write_add; 1: dual_rms_norm; 2: MoE boundary; 3: prod sched; 4: multi-ctx; 5: warm prov; 6: concurrent-event guard
     const int64_t E;
     const int64_t T;
     // variant:
@@ -32867,6 +32867,22 @@ struct test_nano_hc_tail : public test_case {
     static bool graphs_disabled() {
         const char * e = getenv("GGML_CUDA_DISABLE_GRAPHS");
         return e != nullptr && e[0] != '\0' && strcmp(e, "0") != 0;
+    }
+
+    static bool graphs_active(ggml_backend_t backend) {
+        return backend_has_feature(backend, "USE_GRAPHS") && !graphs_disabled();
+    }
+
+    static bool graph_opt_on() {
+        const char * e = getenv("GGML_CUDA_GRAPH_OPT");
+        return e != nullptr && atoi(e) == 1;
+    }
+
+    bool is_cuda_only_rms_pathological() const {
+        // ggml-cpu/ops.cpp rms_norm asserts (scale > 0.0f) and squares in float before promotion,
+        // aborting assert-enabled builds on NaN (variant=8) or 3e38f (variant=11) even with B off.
+        // Run variants 8, 10, 11 strictly CUDA-to-CUDA outside generic CPU comparison.
+        return kind == 1 && which == 0 && (variant == 8 || variant == 10 || variant == 11);
     }
 
     typedef int64_t (*fusion_count_fn)(ggml_backend_t, const char *);
@@ -33057,7 +33073,7 @@ struct test_nano_hc_tail : public test_case {
     bool allow_nonfinite_compare() override { return variant == 8 || variant == 9; }
     double max_nmse_err() override { return 1e-6; }
     const char * required_fusion() override {
-        if (kind >= 3) { return nullptr; }
+        if (kind >= 3 || is_cuda_only_rms_pathological()) { return nullptr; }
         const int64_t ew = expected_write_add();
         const int64_t en = expected_dual_norm();
         if (ew > 0 && en == 0) { return "nano_hc_write_add"; }
@@ -33066,7 +33082,7 @@ struct test_nano_hc_tail : public test_case {
         return nullptr;
     }
     const char * forbidden_fusion() override {
-        if (kind >= 3) { return nullptr; }
+        if (kind >= 3 || is_cuda_only_rms_pathological()) { return nullptr; }
         const int64_t ew = expected_write_add();
         const int64_t en = expected_dual_norm();
         if (ew == 0 && en == 0) { return "nano_hc_tail"; }
@@ -33080,36 +33096,6 @@ struct test_nano_hc_tail : public test_case {
         : kind(kind), E(E), T(T), variant(variant), which(which), steps(steps), replays(replays) {}
 
     double err(const float * a, const float * b, size_t n) override {
-        // On RMSNorm overflow cases (variant 10/11), CPU accumulates in double (finite) while
-        // CUDA norm.cu and nano_dual_rms_norm_mul_f32 accumulate in FP32 (overflow -> zero scale).
-        // Verify CUDA row 0 is exact 0x00000000 and compare finite row 1 against CPU.
-        if (kind == 1 && (variant == 10 || variant == 11) && which == 0 && n == (size_t) (4 * E * T)) {
-            const size_t row_n = (size_t) (E * T);
-            auto check_zero = [](const float * p, size_t len) -> bool {
-                for (size_t i = 0; i < len; ++i) {
-                    uint32_t bits = 0;
-                    memcpy(&bits, p + i, sizeof(bits));
-                    if (bits != 0u) {
-                        return false;
-                    }
-                }
-                return true;
-            };
-            if (!check_zero(a, row_n) || !check_zero(a + 2 * row_n, row_n)) {
-                return 1e9;
-            }
-            std::vector<float> fa, fb;
-            fa.reserve(2 * row_n);
-            fb.reserve(2 * row_n);
-            for (size_t i = 0; i < row_n; ++i) {
-                fa.push_back(a[row_n + i]);
-                fb.push_back(b[row_n + i]);
-                fa.push_back(a[3 * row_n + i]);
-                fb.push_back(b[3 * row_n + i]);
-            }
-            return nmse(fa.data(), fb.data(), fa.size());
-        }
-
         // On subnormal FTZ probes (variant 13/14), CUDA binbcast op_add flushes subnormal addends
         // (< FLT_MIN) to 0 and cuBLAS may flush subnormal inputs (< FLT_MIN, scaled by |w|<=2 -> <= 2*FLT_MIN)
         // while CPU preserves subnormals. Allow <= 2*FLT_MIN against CPU so LLAMA_NANO_FUSE_TAIL=0 never fails
@@ -33330,8 +33316,9 @@ struct test_nano_hc_tail : public test_case {
         }
 
         // Correctness mode (which == 0): fused CUDA arm vs unfused CUDA reference arm in one graph.
-        if (kind >= 3) {
-            // Standalone CUDA tests (prod sched, multi-context isolation, etc.) run in verify_backend_result(backend).
+        if (kind >= 3 || is_cuda_only_rms_pathological()) {
+            // Standalone CUDA tests (prod sched, multi-ctx, warm prov, concurrent events, pathological RMS)
+            // run strictly CUDA-to-CUDA inside verify_backend_result(backend).
             ggml_tensor * dummy = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, 4);
             ggml_set_name(dummy, "S_base");
             return ggml_dup(ctx, dummy);
@@ -33755,7 +33742,7 @@ struct test_nano_hc_tail : public test_case {
                 }
             }
         }
-        if (ok && !graphs_disabled() && (f_caps < 1 || f_reps < 1)) {
+        if (ok && graphs_active(backend) && (f_caps < 1 || f_reps < 1)) {
             printf("[NANO_HC_TAIL] prod sched_f expected capture & replay (caps=%lld reps=%lld) ",
                    (long long) f_caps, (long long) f_reps);
             ok = false;
@@ -34112,7 +34099,7 @@ struct test_nano_hc_tail : public test_case {
                     return false;
                 }
             }
-            if (!graphs_disabled() && (elig_caps < 1 || elig_reps < 1)) {
+            if (graphs_active(backend) && (elig_caps < 1 || elig_reps < 1)) {
                 printf("[NANO_HC_TAIL] warm_alt_elig expected capture & replay (caps=%lld reps=%lld) ",
                        (long long) elig_caps, (long long) elig_reps);
                 return false;
@@ -34247,7 +34234,7 @@ struct test_nano_hc_tail : public test_case {
                 }
             }
 
-            if (ok && !graphs_disabled()) {
+            if (ok && graphs_active(backend)) {
                 if (env_on() && ph_caps < 1) {
                     printf("[NANO_HC_TAIL] warm_prov(%s) failed to invalidate/recapture graph (caps=%lld) ",
                            ps.name, (long long) ph_caps);
@@ -34266,12 +34253,268 @@ struct test_nano_hc_tail : public test_case {
         return ok;
     }
 
+    bool verify_rms_pathological_cuda_only(ggml_backend_t backend, fusion_count_fn fc) {
+        // Strictly CUDA-to-CUDA evaluation of NaN / 1e18f / 3e38f RMSNorm inputs without touching ggml-cpu.
+        const float eps = 1e-5f;
+        ggml_init_params p = { ggml_tensor_overhead() * 64 + ggml_graph_overhead_custom(64, false), NULL, true };
+        ggml_context * ctx = ggml_init(p);
+        if (ctx == nullptr) {
+            return false;
+        }
+        ggml_cgraph * gf_p = ggml_new_graph_custom(ctx, 64, false);
+        ggml_tensor * x0 = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, E, T);
+        ggml_tensor * x1 = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, E, T);
+        ggml_tensor * g0 = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, E);
+        ggml_tensor * g1 = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, E);
+        ggml_set_nano_hc_tail(g0);
+        ggml_set_nano_hc_tail(g1);
+
+        ggml_tensor * m0_f = ggml_mul(ctx, ggml_rms_norm(ctx, x0, eps), g0);
+        ggml_tensor * m1_f = ggml_mul(ctx, ggml_rms_norm(ctx, x1, eps), g1);
+        ggml_build_forward_expand(gf_p, m0_f);
+        ggml_build_forward_expand(gf_p, m1_f);
+        ggml_tensor * out_f = ggml_concat(ctx, m0_f, m1_f, 1);
+
+        ggml_tensor * m0_u = ggml_mul(ctx, ggml_rms_norm(ctx, x0, eps), g0);
+        ggml_tensor * sep  = ggml_dup(ctx, m0_u);
+        ggml_tensor * m1_u = ggml_mul(ctx, ggml_rms_norm(ctx, x1, eps), g1);
+        ggml_tensor * out_u = ggml_concat(ctx, sep, m1_u, 1);
+
+        ggml_set_output(out_f);
+        ggml_set_output(out_u);
+        ggml_build_forward_expand(gf_p, ggml_concat(ctx, ggml_reshape_1d(ctx, out_f, 2 * E * T),
+                                                    ggml_reshape_1d(ctx, out_u, 2 * E * T), 0));
+
+        ggml_backend_buffer_t buf = ggml_backend_alloc_ctx_tensors(ctx, backend);
+        if (buf == nullptr) {
+            ggml_free(ctx);
+            return false;
+        }
+
+        std::mt19937 gen(8810u + (uint32_t) variant);
+        std::uniform_real_distribution<float> dx(-1.5f, 1.5f), dg(0.5f, 1.5f);
+        std::vector<float> vx0((size_t) (E * T)), vx1((size_t) (E * T)), vg0((size_t) E), vg1((size_t) E);
+        for (size_t i = 0; i < vx0.size(); ++i) {
+            vx0[i] = (variant == 10) ? 1e18f : ((variant == 11) ? 3e38f : dx(gen));
+            vx1[i] = dx(gen);
+        }
+        if (variant == 8) {
+            vx0[(size_t) (E / 3)] = NAN;
+        }
+        for (size_t i = 0; i < (size_t) E; ++i) {
+            vg0[i] = dg(gen);
+            vg1[i] = dg(gen);
+        }
+        ggml_backend_tensor_set(x0, vx0.data(), 0, vx0.size() * sizeof(float));
+        ggml_backend_tensor_set(x1, vx1.data(), 0, vx1.size() * sizeof(float));
+        ggml_backend_tensor_set(g0, vg0.data(), 0, vg0.size() * sizeof(float));
+        ggml_backend_tensor_set(g1, vg1.data(), 0, vg1.size() * sizeof(float));
+
+        reset_cuda_graphs(backend);
+        const int64_t en = expected_dual_norm();
+        const nano_counters b = read_counters(backend, fc);
+        bool ok = (ggml_backend_graph_compute(backend, gf_p) == GGML_STATUS_SUCCESS);
+        const nano_counters a = read_counters(backend, fc);
+        if (!ok) {
+            printf("[NANO_HC_TAIL] rms_pathological(var=%d) compute failed ", variant);
+        } else {
+            ok = check_round_counters(b, a, 0, en, "rms_pathological", 1);
+        }
+
+        if (ok) {
+            const size_t n = (size_t) (2 * E * T);
+            std::vector<uint32_t> fb(n), ub(n);
+            ggml_backend_tensor_get(out_f, fb.data(), 0, n * sizeof(uint32_t));
+            ggml_backend_tensor_get(out_u, ub.data(), 0, n * sizeof(uint32_t));
+            const size_t row_n = (size_t) (E * T);
+            for (size_t i = 0; i < n; ++i) {
+                float ff = 0.0f, fu = 0.0f;
+                memcpy(&ff, &fb[i], sizeof(float));
+                memcpy(&fu, &ub[i], sizeof(float));
+                if (i < row_n) {
+                    if (variant == 10 || variant == 11) {
+                        if (fb[i] != 0u || ub[i] != 0u) {
+                            printf("[NANO_HC_TAIL] rms_pathological(var=%d) overflow expected 0x00000000 at %zu: 0x%08x vs 0x%08x ",
+                                   variant, i, fb[i], ub[i]);
+                            ok = false;
+                            break;
+                        }
+                    } else if (variant == 8) {
+                        if (!(std::isnan(ff) && std::isnan(fu))) {
+                            printf("[NANO_HC_TAIL] rms_pathological(var=8) expected NaN on row0 at %zu: 0x%08x vs 0x%08x ",
+                                   i, fb[i], ub[i]);
+                            ok = false;
+                            break;
+                        }
+                    }
+                } else {
+                    if (!std::isfinite(ff) || fb[i] != ub[i]) {
+                        printf("[NANO_HC_TAIL] rms_pathological(var=%d) finite row1 mismatch at %zu: 0x%08x vs 0x%08x ",
+                               variant, i - row_n, fb[i], ub[i]);
+                        ok = false;
+                        break;
+                    }
+                }
+            }
+        }
+
+        ggml_backend_buffer_free(buf);
+        ggml_free(ctx);
+        return ok;
+    }
+
+    bool verify_concurrent_event_guard(ggml_backend_t backend, fusion_count_fn fc) {
+        // Genuine concurrent-stream graph under GGML_CUDA_GRAPH_OPT=1 ("attn_norm" 3-branch fan-out + join)
+        // paired with a marked Nano MoE boundary. Under GGML_CUDA_GRAPH_OPT=1, concurrent_events is non-empty
+        // and B MUST decline both write_add and dual_rms_norm while producing bit-exact results.
+        const float eps = 1e-5f;
+        ggml_backend_dev_t dev_cpu = ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_CPU);
+        ggml_backend_t be_cpu = dev_cpu ? ggml_backend_dev_init(dev_cpu, nullptr) : nullptr;
+        ggml_backend_t backends[2] = { backend, be_cpu };
+        const int n_be = be_cpu ? 2 : 1;
+
+        ggml_init_params p_w = { ggml_tensor_overhead() * 32, NULL, true };
+        ggml_context * ctx_w = ggml_init(p_w);
+        ggml_init_params p_g = { ggml_tensor_overhead() * 128 + ggml_graph_overhead_custom(128, false), NULL, true };
+        ggml_context * ctx_f = ggml_init(p_g);
+        ggml_context * ctx_u = ggml_init(p_g);
+
+        ggml_tensor * S   = ggml_new_tensor_2d(ctx_w, GGML_TYPE_F32, 3, E);
+        ggml_tensor * U   = ggml_new_tensor_2d(ctx_w, GGML_TYPE_F32, E, 1);
+        ggml_tensor * mix = ggml_new_tensor_2d(ctx_w, GGML_TYPE_F32, 3, 3);
+        ggml_tensor * ws  = ggml_new_tensor_1d(ctx_w, GGML_TYPE_F32, 3);
+        ggml_tensor * rd0 = ggml_new_tensor_1d(ctx_w, GGML_TYPE_F32, 3);
+        ggml_tensor * rd1 = ggml_new_tensor_1d(ctx_w, GGML_TYPE_F32, 3);
+        ggml_tensor * g0  = ggml_new_tensor_1d(ctx_w, GGML_TYPE_F32, E);
+        ggml_tensor * g1  = ggml_new_tensor_1d(ctx_w, GGML_TYPE_F32, E);
+        ggml_set_nano_hc_tail(ws);
+        ggml_set_nano_hc_tail(g0);
+        ggml_set_nano_hc_tail(g1);
+
+        ggml_backend_buffer_t buf_w = ggml_backend_alloc_ctx_tensors(ctx_w, backend);
+        ggml_backend_buffer_set_usage(buf_w, GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
+
+        std::mt19937 gen(9191u);
+        std::uniform_real_distribution<float> d(-1.1f, 1.1f), dg(0.5f, 1.5f), dr(0.05f, 0.95f);
+        auto fill_t = [&](ggml_tensor * t, std::uniform_real_distribution<float> & dist) {
+            std::vector<float> v((size_t) ggml_nelements(t));
+            for (float & x : v) { x = dist(gen); }
+            ggml_backend_tensor_set(t, v.data(), 0, v.size() * sizeof(float));
+        };
+        fill_t(S, d); fill_t(U, d);
+        float m[9] = { 0.95f, 0.01f, -0.01f, -0.01f, 0.96f, 0.01f, 0.01f, -0.01f, 0.97f };
+        ggml_backend_tensor_set(mix, m, 0, sizeof(m));
+        fill_t(ws, d); fill_t(rd0, dr); fill_t(rd1, dr); fill_t(g0, dg); fill_t(g1, dg);
+
+        auto build_conc = [&](ggml_context * c, bool allow_fuse, ggml_cgraph * & gf_out, ggml_tensor * & out_t) {
+            gf_out = ggml_new_graph_custom(c, 128, false);
+            ggml_tensor * p_mix = ggml_mul_mat(c, mix, S);
+            ggml_tensor * p_wu  = ggml_mul_mat(c, ggml_reshape_2d(c, ws, 1, 3), ggml_reshape_2d(c, U, 1, E));
+            if (!allow_fuse) {
+                ggml_set_output(p_wu);
+            }
+            ggml_tensor * sp = ggml_add(c, p_mix, p_wu);
+            ggml_tensor * cur = nullptr;
+            ggml_tensor * sc  = nullptr;
+            if (allow_fuse) {
+                ggml_tensor * ra = ggml_reshape_2d(c, ggml_mul_mat(c, rd0, sp), E, 1);
+                ggml_tensor * rs = ggml_reshape_2d(c, ggml_mul_mat(c, rd1, sp), E, 1);
+                ggml_build_forward_expand(gf_out, ra);
+                ggml_build_forward_expand(gf_out, rs);
+                cur = ggml_mul(c, ggml_rms_norm(c, ra, eps), g0);
+                sc  = ggml_mul(c, ggml_rms_norm(c, rs, eps), g1);
+                ggml_build_forward_expand(gf_out, cur);
+                ggml_build_forward_expand(gf_out, sc);
+            } else {
+                cur = ggml_mul(c, ggml_rms_norm(c, ggml_reshape_2d(c, ggml_mul_mat(c, rd0, sp), E, 1), eps), g0);
+                sc  = ggml_mul(c, ggml_rms_norm(c, ggml_reshape_2d(c, ggml_mul_mat(c, rd1, sp), E, 1), eps), g1);
+            }
+            // Dedicated fork root named "attn_norm" placed after {cur, sc} so join_idx - fork_idx - 1 == 3 branches
+            // cleanly creates a valid concurrent_events entry under GGML_CUDA_GRAPH_OPT=1 without interfering
+            // with {cur, sc} adjacency when GGML_CUDA_GRAPH_OPT=0.
+            ggml_tensor * fork_root = ggml_dup(c, cur);
+            ggml_set_name(fork_root, "attn_norm");
+            ggml_build_forward_expand(gf_out, fork_root);
+            ggml_tensor * b0 = ggml_scale(c, fork_root, 1.1f);
+            ggml_tensor * b1 = ggml_scale(c, fork_root, 0.9f);
+            ggml_tensor * b2 = ggml_scale(c, fork_root, 0.8f);
+            ggml_build_forward_expand(gf_out, b0);
+            ggml_build_forward_expand(gf_out, b1);
+            ggml_build_forward_expand(gf_out, b2);
+            ggml_tensor * j  = ggml_add(c, ggml_add(c, b0, b1), b2);
+            out_t = ggml_concat(c, ggml_reshape_1d(c, j, E), ggml_reshape_1d(c, sc, E), 0);
+            ggml_set_output(out_t);
+            ggml_build_forward_expand(gf_out, out_t);
+        };
+
+        ggml_cgraph * gf_f = nullptr, * gf_u = nullptr;
+        ggml_tensor * out_f = nullptr, * out_u = nullptr;
+        build_conc(ctx_f, true,  gf_f, out_f);
+        build_conc(ctx_u, false, gf_u, out_u);
+
+        ggml_backend_sched_t sched_f = ggml_backend_sched_new(backends, nullptr, n_be, 128, false, true);
+        ggml_backend_sched_t sched_u = ggml_backend_sched_new(backends, nullptr, n_be, 128, false, true);
+        reset_cuda_graphs(backend);
+
+        const bool conc_active = graph_opt_on();
+        const int64_t exp_w = (env_on() && !conc_active) ? 1 : 0;
+        const int64_t exp_n = (env_on() && !rms_norm_vec_on() && !conc_active) ? 1 : 0;
+
+        // Alloc + compute sched_f BEFORE sched_u so sched_u's graph_optimize cannot overwrite sched_f's concurrent_events.
+        std::vector<uint32_t> fb, ub;
+        bool ok = ggml_backend_sched_alloc_graph(sched_f, gf_f);
+        if (!ok) {
+            printf("[NANO_HC_TAIL] concurrent_event sched_f alloc failed ");
+        }
+        if (ok) {
+            const nano_counters b = read_counters(backend, fc);
+            if (ggml_backend_sched_graph_compute(sched_f, gf_f) != GGML_STATUS_SUCCESS) {
+                printf("[NANO_HC_TAIL] concurrent_event sched_f compute failed ");
+                ok = false;
+            } else {
+                const nano_counters a = read_counters(backend, fc);
+                ok = check_round_counters(b, a, exp_w, exp_n, "concurrent_event", 1);
+                if (ok) {
+                    const size_t n = (size_t) ggml_nelements(out_f);
+                    fb.resize(n);
+                    ggml_backend_tensor_get(out_f, fb.data(), 0, n * sizeof(uint32_t));
+                }
+            }
+        }
+        if (ok) {
+            if (!ggml_backend_sched_alloc_graph(sched_u, gf_u) ||
+                    ggml_backend_sched_graph_compute(sched_u, gf_u) != GGML_STATUS_SUCCESS) {
+                printf("[NANO_HC_TAIL] concurrent_event sched_u alloc/compute failed ");
+                ok = false;
+            } else {
+                const size_t n = (size_t) ggml_nelements(out_u);
+                ub.resize(n);
+                ggml_backend_tensor_get(out_u, ub.data(), 0, n * sizeof(uint32_t));
+                if (fb != ub) {
+                    printf("[NANO_HC_TAIL] concurrent_event bit mismatch ");
+                    ok = false;
+                }
+            }
+        }
+
+        ggml_backend_sched_free(sched_f);
+        ggml_backend_sched_free(sched_u);
+        ggml_backend_buffer_free(buf_w);
+        ggml_free(ctx_u);
+        ggml_free(ctx_f);
+        ggml_free(ctx_w);
+        if (be_cpu != nullptr) {
+            ggml_backend_free(be_cpu);
+        }
+        return ok;
+    }
+
     bool verify_backend_result(ggml_backend_t backend) override {
         ggml_backend_reg_t reg = ggml_backend_dev_backend_reg(ggml_backend_get_device(backend));
         const bool is_cuda = reg != nullptr && strncmp(ggml_backend_reg_name(reg), "CUDA", 4) == 0;
         fusion_count_fn fc = fusion_counter(backend);
 
-        if (kind == 3 || kind == 4 || kind == 5) {
+        if (kind == 3 || kind == 4 || kind == 5 || kind == 6 || is_cuda_only_rms_pathological()) {
             if (!is_cuda || eval_rounds != 1) {
                 return true;
             }
@@ -34279,9 +34522,11 @@ struct test_nano_hc_tail : public test_case {
                 printf("[NANO_HC_TAIL] CUDA backend missing ggml_backend_cuda_fusion_count ");
                 return false;
             }
+            if (is_cuda_only_rms_pathological()) { return verify_rms_pathological_cuda_only(backend, fc); }
             if (kind == 3) { return verify_prod_sched(backend, fc); }
             if (kind == 4) { return verify_multi_ctx(backend, fc); }
-            return verify_warm_provenance_transitions(backend, fc);
+            if (kind == 5) { return verify_warm_provenance_transitions(backend, fc); }
+            return verify_concurrent_event_guard(backend, fc);
         }
 
         // Independent per-round CUDA counter verification: covers eager, capture, and replay independently.
@@ -34313,8 +34558,8 @@ struct test_nano_hc_tail : public test_case {
             tot_wa_rep   += after.wa_rep - before.wa_rep;
             tot_dn_rep   += after.dn_rep - before.dn_rep;
 
-            // Verify real CUDA graph capture + replay happened when replays > 1 and graphs are enabled.
-            if (replays > 1 && eval_rounds == graph_replays() && !graphs_disabled()) {
+            // Verify real CUDA graph capture + replay happened when replays > 1 and graphs are compiled & enabled.
+            if (replays > 1 && eval_rounds == graph_replays() && graphs_active(backend)) {
                 if (tot_captures < 1 || tot_replays < 1 ||
                         tot_wa_cap != tot_captures * ew || tot_dn_cap != tot_captures * en ||
                         tot_wa_rep != tot_replays * ew  || tot_dn_rep != tot_replays * en) {
@@ -48621,6 +48866,8 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     test_cases.emplace_back(new test_nano_hc_tail(5, 3072, 1, 0));           // cgraph->uid == 0 (node-props walk)
     test_cases.emplace_back(new test_nano_hc_tail(5, 3072, 1, 1));           // cgraph->uid != 0 (BOTH UID shortcuts + view-root mutation)
     test_cases.emplace_back(new test_nano_hc_tail(5, 3072, 1, 2));           // alternating eligible (T=1) and fallback (T=3) on warm context
+    // 10. Genuine concurrent-event guard test (declines B under GGML_CUDA_GRAPH_OPT=1, engages normally under =0)
+    test_cases.emplace_back(new test_nano_hc_tail(6, 3072, 1, 0));
 
     // [M5-RES] AI8H verify group (off unless GGML_CUDA_M5_AI8H_VGROUP=1; the bit-identity and CPU checks run either way): Nano linear-attention
     // q / k / v / gate (K 3072: 3072, 9216, 4608, 1536), sparse-attention q / k / v (4096, 256, 256), widths 2..8
