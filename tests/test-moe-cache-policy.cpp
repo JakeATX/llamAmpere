@@ -341,7 +341,22 @@ static void test_auto_allowed() {
     CHECK(!llama_moe_cache_auto_allowed(MAXS, LLAMA_MOE_CACHE_MODE_OFF));
     CHECK(!llama_moe_cache_auto_allowed(4096ull << 20, LLAMA_MOE_CACHE_MODE_AUTO)); // explicit size: no auto-size
 }
+static void test_verify_routes() {
+    // The root already counted, one fully masked row, a repeated expert, and a rejected suffix.
+    const llama_moe_verify_routes routes = { 7, 3, { 0, 1, -1,   1, 1, 2,   -1, 4, -1,   2, 3, -1 } };
+    for (int kept = 1; kept <= 4; ++kept) {
+        int clock = 1;
+        int hits[4] = { 1, 1, 0, 0 };
+        routes.accept(kept, 4, [&](int e) { hits[e]++; }, [&] { clock++; });
+        CHECK(clock == kept);
+        CHECK(hits[0] == 1 && hits[1] == 1 + (kept >= 2));
+        CHECK(hits[2] == (kept >= 2) + (kept == 4) && hits[3] == (kept == 4));
+    }
+    routes.accept(5, 4, [](int) { CHECK(false); }, [] { CHECK(false); });
+}
+
 int main() {
+    test_verify_routes();
     test_auto_allowed();
     test_parse();
     test_heat();

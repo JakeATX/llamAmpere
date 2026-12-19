@@ -112,6 +112,7 @@ public:
     // (LLAMA_MOE_CACHE_REQ_STATS line, LLAMA_MOE_CACHE_HEAT periodic save). Both are no-ops with the flags unset.
     void   window_end();
     bool   boundary() const;
+    void verify(int32_t width, int32_t kept);
     void   request_end();
     // fork (ONEGRAPH, LLAMA_MOE_ONEGRAPH=1, llama-moe-onegraph.h): the GPU-side lookup of layer il for a decode ubatch
     // (<= 8 rows), nullptr when it is off or does not apply; og_prepare() runs before every graph of the context.

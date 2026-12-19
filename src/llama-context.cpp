@@ -20913,6 +20913,18 @@ int32_t llama_get_loop_passes(const llama_context * ctx) {
 }
 
 // fork (INKCACHEUX): see llama-ext.h
+void llama_context::moe_cache_verify(int32_t width, int32_t kept) {
+    if (moe_cache) {
+        moe_cache->verify(width, kept);
+    }
+}
+
+void llama_moe_cache_verify(llama_context * ctx, int32_t width, int32_t kept) {
+    if (ctx) {
+        ctx->moe_cache_verify(width, kept);
+    }
+}
+
 void llama_context::moe_cache_request_end() {
     if (moe_cache) {
         moe_cache->request_end();

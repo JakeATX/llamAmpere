@@ -37,6 +37,7 @@
 
 #include "llama.h"
 
+#include <algorithm>
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
@@ -44,6 +45,30 @@
 #include <vector>
 
 struct ggml_tensor;
+
+// fork: a linear verify always consumes row zero. Masked routes retain their positions in the suffix.
+struct llama_moe_verify_routes {
+    int32_t layer;
+    int32_t used;
+    std::vector<int32_t> ids;
+
+    template<typename F, typename T>
+    void accept(int32_t kept, int32_t experts, F promote, T tick) const {
+        if (used <= 0 || kept <= 1 || (size_t) kept > ids.size() / used) {
+            return;
+        }
+        for (int32_t i = 1; i < kept; ++i) {
+            const int32_t * first = ids.data() + (size_t) i*used;
+            for (int32_t j = 0; j < used; ++j) {
+                const int32_t e = first[j];
+                if (e >= 0 && e < experts && std::find(first, first + j, e) == first + j) {
+                    promote(e);
+                }
+            }
+            tick();
+        }
+    }
+};
 
 // MoE cache mode resolution at the context (params.moe_cache_size 0 = unset/auto, SIZE_MAX = explicit off). The context may
 // size the cache only when no size was given and the mode is not an explicit OFF.

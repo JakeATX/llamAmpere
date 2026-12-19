@@ -13120,6 +13120,12 @@ private:
                         common_sampler_prepare_backend(slot.smpl.get(), nullptr, 0);
                     }
                 }
+                // fork: only one complete linear verify can be associated with one accepted prefix.
+                const bool linear = slots.size() == 1 && batch_phase == LLAMA_DECODE_PHASE_GENERATION &&
+                        !ovl_win && !spec_tree1seq && !spec_q4s_tree && n_view > 1 && n_view <= 8 &&
+                        !slots[0].spec_is_replay && !slots[0].spec_smpl_after_verify &&
+                        slots[0].spec_draft.size() + 1 == (size_t) n_view && server_view_one_seq(batch.view);
+                llama_moe_cache_verify(ctx_tgt, linear ? n_view : 0, 0);
                 ret = llama_process(ctx_tgt, LLAMA_PROCESS_TYPE_DECODE, batch.view.get());
                 mmproj_rotate_prompt_left = -1; // [GH172] only valid inside the decode above
                 if (ret == 0 && (spec_tree1seq || spec_q4s_tree)) {
@@ -14463,6 +14469,9 @@ private:
                     }
                 }
 
+                if (slots.size() == 1 && n_draft < 8) {
+                    llama_moe_cache_verify(ctx_tgt, n_draft + 1, accepted.size());
+                }
                 const uint32_t n_rollback = slot.spec_draft.size() + 1 - accepted.size();
 
                 // the recurrent snapshots are only guaranteed for batches of up to n_rs_seq + 1 tokens, so a longer draft uses its checkpoint
