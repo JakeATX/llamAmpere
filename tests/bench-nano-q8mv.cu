@@ -271,7 +271,8 @@ int main(int argc, char ** argv) {
         return 1;
     }
     auto * cuda_ctx = static_cast<ggml_backend_cuda_context *>(backend->context);
-    cudaStream_t stream = cuda_ctx->stream();
+    cudaStream_t stream;
+    CUDA_CK(cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking));
 
     // 48 MiB L2 flush buffer.
     const size_t flush_bytes = 48u << 20;
@@ -592,6 +593,7 @@ int main(int argc, char ** argv) {
     CUDA_CK(cudaFree(d_out_a16));
     CUDA_CK(cudaFree(d_out_mmvq));
     CUDA_CK(cudaFree(d_partials));
+    CUDA_CK(cudaStreamDestroy(stream));
     ggml_backend_free(backend);
 
     std::printf("\nbench-nano-q8mv: ALL PARITY CHECKS PASSED.\n");

@@ -11,7 +11,7 @@
 #define Q8DENSE_MAX_GROUP 8
 
 bool ggml_cuda_q8dense_enabled();
-bool ggml_cuda_q8dense_splitk_enabled();
+GGML_BACKEND_API bool ggml_cuda_q8dense_splitk_enabled();
 bool ggml_cuda_q8dense_device_ok_id(int device);
 bool ggml_cuda_q8dense_weight_ok(const ggml_tensor * w, const ggml_tensor * mm = nullptr);
 
@@ -51,7 +51,7 @@ bool ggml_cuda_q8dense_concat3(
 //   - x:          16-byte aligned F32 activation
 //   - dst/dst[k]: natural F32 alignment (alignof(float) == 4; odd-row concat offsets remain legal)
 //   - partials:   when non-null, natural F32 alignment (alignof(float) == 4)
-bool ggml_cuda_q8dense_launch_raw(
+GGML_BACKEND_API bool ggml_cuda_q8dense_launch_raw(
     const void  * vx,
     const float * x,
     float       * dst,
@@ -63,7 +63,7 @@ bool ggml_cuda_q8dense_launch_raw(
     bool          allow_split_k,
     cudaStream_t  stream);
 
-bool ggml_cuda_q8dense_launch_group_raw(
+GGML_BACKEND_API bool ggml_cuda_q8dense_launch_group_raw(
     const void * const * vx,
     const float        * x,
     float * const      * dst,
