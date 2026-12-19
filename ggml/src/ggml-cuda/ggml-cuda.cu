@@ -17013,6 +17013,7 @@ static int ggml_cuda_try_fuse_ink_normq(ggml_backend_cuda_context * ctx, ggml_cg
     if (!group(vy)) {
         GGML_ABORT("INKGLUE NORMQ: grouped MMVQ refused after the norm ran");
     }
+    ctx->fusion_stats.ink_normq++;
     return last - i;
 }
 
@@ -27724,6 +27725,9 @@ int64_t ggml_backend_cuda_fusion_count(ggml_backend_t backend, const char * name
     }
     if (strcmp(name, "concurrent_events_count") == 0) {
         return (int64_t) ctx->concurrent_stream_context.concurrent_events.size();
+    }
+    if (strcmp(name, "ink_normq") == 0) {
+        return ctx->fusion_stats.ink_normq;
     }
     if (strcmp(name, "elem_chain") == 0) {
         return ctx->fusion_stats.elem_chain;

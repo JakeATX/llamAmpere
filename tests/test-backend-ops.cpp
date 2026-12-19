@@ -35195,17 +35195,31 @@ struct test_nano_hc_tail : public test_case {
         }
 
         const bool normq_takes_prec = (variant == 0) && inkglue_normq_on(backend);
-        const int64_t exp_n = (env_on() && !rms_norm_vec_on() && !normq_takes_prec) ? 1 : 0;
+        const int64_t exp_n     = (env_on() && !rms_norm_vec_on() && !normq_takes_prec) ? 1 : 0;
+        const int64_t exp_normq = normq_takes_prec ? 1 : 0;
 
         reset_cuda_graphs(backend);
         if (ok) {
             const nano_counters b = read_counters(backend, fc);
+            const int64_t nq0 = fc(backend, "ink_normq");
             if (ggml_backend_graph_compute(backend, gf_f) != GGML_STATUS_SUCCESS) {
                 printf("[NANO_HC_TAIL] q8_normq(var=%d) compute fused failed ", variant);
                 ok = false;
             } else {
                 const nano_counters a = read_counters(backend, fc);
-                ok = check_round_counters(b, a, 0, exp_n, variant == 0 ? "q8_normq_nopf" : "q8_normq_pf", 1);
+                const int64_t nq1 = fc(backend, "ink_normq");
+                if (nq0 < 0 || nq1 < 0) {
+                    printf("[NANO_HC_TAIL] q8_normq(var=%d) missing ink_normq counter ", variant);
+                    ok = false;
+                } else {
+                    ok = check_round_counters(b, a, 0, exp_n, variant == 0 ? "q8_normq_nopf" : "q8_normq_pf", 1);
+                    const int64_t d_nq = nq1 - nq0;
+                    if (ok && d_nq != exp_normq) {
+                        printf("[NANO_HC_TAIL] q8_normq(var=%d) positive NORMQ counter mismatch: got=%lld exp=%lld ",
+                               variant, (long long) d_nq, (long long) exp_normq);
+                        ok = false;
+                    }
+                }
             }
         }
         if (ok) {
