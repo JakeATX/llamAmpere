@@ -1989,6 +1989,15 @@ void llama_kv_cache_dsv4::refill_comp_mirrors() {
     }
 }
 
+bool llama_kv_cache_dsv4::has_comp_mirrors() const {
+    for (size_t il = 0; il < comp_read.size(); ++il) {
+        if (comp_read[il] == (int32_t) il && comp_il_src[il] != (int32_t) il) {
+            return true;
+        }
+    }
+    return false;
+}
+
 void llama_kv_cache_dsv4::clear_compressed(llama_seq_id seq_id, bool data) {
     if (seq_id < 0) {
         kv_csa->clear(data);
@@ -2205,6 +2214,43 @@ void llama_kv_cache_dsv4_raw_context::get_cells_in_pos_range(
     kv_swa->get_cells_in_pos_range(seq_id, p0, p1, n_kv, res);
 }
 
+bool llama_kv_cache_dsv4_raw_context::b1_supported() const {
+    if (status != LLAMA_MEMORY_STATUS_SUCCESS || ubatches.empty() || ubatches_write.empty() || ctx_swa_mem ||
+            !ctx_base_mem || !ctx_base_mem->b1_supported() || kv_swa->is_sj_kvarn() || !kv_swa->b1_cells_supported()) {
+        return false;
+    }
+    // one copy of the window cells per ubatch: bounded for the ring the window normally is, not for --swa-full
+    const uint64_t max_cell_copies = (uint64_t) 1 << 25;
+    return (uint64_t) ubatches.size() * kv_swa->get_size() * kv_swa->get_n_stream() <= max_cell_copies;
+}
+
+void llama_kv_cache_dsv4_raw_context::b1_save() {
+    if (b1_n_kv.size() <= i_next) {
+        b1_n_kv.resize(i_next + 1, 0);
+        b1_cells.resize(i_next + 1);
+    }
+    b1_n_kv[i_next]  = n_kv;
+    b1_cells[i_next] = kv_swa->b1_cells_copy();
+    b1_cells_live    = i_next; // the cache holds the cells after this apply
+    ctx_base_mem->b1_save();
+}
+
+bool llama_kv_cache_dsv4_raw_context::b1_seek(size_t i) {
+    if (i >= ubatches.size() || i >= b1_cells.size() || b1_cells_live >= b1_cells.size() || !ctx_base_mem->b1_seek(i)) {
+        return false;
+    }
+    if (i != b1_cells_live) {
+        // every other entry holds its ubatch's cells: park the live ones, take ubatch i's (two O(1) swaps)
+        kv_swa->b1_cells_swap(b1_cells[b1_cells_live]);
+        kv_swa->b1_cells_swap(b1_cells[i]);
+        kv_swa->shared_mirror_mark_all(); // swapped-in cells were written without apply_ubatch
+        b1_cells_live = i;
+    }
+    i_next = i;
+    n_kv   = b1_n_kv[i];
+    return true;
+}
+
 //
 // llama_kv_cache_dsv4_comp_context
 //
@@ -2241,6 +2287,14 @@ bool llama_kv_cache_dsv4_comp_context::next() {
         return false;
     }
 
+    return true;
+}
+
+bool llama_kv_cache_dsv4_comp_context::b1_seek(size_t i) {
+    if (i >= ubatches.size() || i >= sinfos.size()) {
+        return false;
+    }
+    i_cur = i;
     return true;
 }
 
@@ -2419,6 +2473,51 @@ bool llama_kv_cache_dsv4_context::apply() {
 
     kv->refill_comp_mirrors();
 
+    return res;
+}
+
+bool llama_kv_cache_dsv4_context::b1_supported() const {
+    if (status != LLAMA_MEMORY_STATUS_SUCCESS || ubatches.empty() || reserve_plans || ctx_csa_mem || !kv ||
+            plans_csa.size() != ubatches.size() || plans_hca.size() != ubatches.size() || plans_lid.size() != ubatches.size()) {
+        return false;
+    }
+    if (kv->has_comp_mirrors()) {
+        static bool logged = false;
+        if (!logged) {
+            logged = true;
+            LLAMA_LOG_WARN("%s: [B1] a compressed layer reads a mirror of its kv source on another device: no layer-major prefill\n", __func__);
+        }
+        return false;
+    }
+    if (!ctx_raw->b1_supported()) {
+        static bool logged = false;
+        if (!logged) {
+            logged = true;
+            LLAMA_LOG_WARN("%s: [B1] the window cache cannot keep a copy of its cells per ubatch (--swa-full, SJ-KVaRN or shared cells): no layer-major prefill\n", __func__);
+        }
+        return false;
+    }
+    return true;
+}
+
+void llama_kv_cache_dsv4_context::b1_save() {
+    ctx_raw->b1_save();
+}
+
+bool llama_kv_cache_dsv4_context::b1_seek(size_t i) {
+    if (i >= ubatches.size() || !ctx_raw->b1_seek(i) || !ctx_csa->b1_seek(i) || !ctx_hca->b1_seek(i) || !ctx_lid->b1_seek(i)) {
+        return false;
+    }
+    i_next = i;
+    return true;
+}
+
+std::vector<uint32_t> llama_kv_cache_dsv4_context::b1_ubatch_sizes() const {
+    std::vector<uint32_t> res;
+    res.reserve(ubatches.size());
+    for (const auto & ub : ubatches) {
+        res.push_back(ub.n_tokens);
+    }
     return res;
 }
 
