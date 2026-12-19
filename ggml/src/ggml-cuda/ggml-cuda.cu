@@ -21310,6 +21310,7 @@ static int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph 
             fusion.shared_gate = shared->src[0]->src[0];
             fusion.shared_dst = shared;
             ggml_cuda_mul_mat_vec_q(*cuda_ctx, up->src[0], up->src[1], up->src[2], routed, &fusion);
+            cuda_ctx->fusion_stats.shared_expert_glu++;
             return 5;
         }
     }
@@ -28060,6 +28061,9 @@ int64_t ggml_backend_cuda_fusion_count(ggml_backend_t backend, const char * name
     if (strcmp(name, "ink_normq") == 0) {
         return ctx->fusion_stats.ink_normq;
     }
+    if (strcmp(name, "shared_expert_glu") == 0) {
+        return ctx->fusion_stats.shared_expert_glu;
+    }
     if (strcmp(name, "q8p_classify_locks") == 0) {
         return ggml_cuda_q8p_classify_lock_count();
     }
@@ -29021,6 +29025,14 @@ static void * ggml_backend_cuda_reg_get_proc_address(ggml_backend_reg_t reg, con
                         ggml_cuda_should_fuse_mul_mat_vec_q(up, true, gate, glu)) {
                     mask |= (1u << 8);
                 }
+            }
+            if (node_idx + 5 < cgraph->n_nodes &&
+                    cgraph->nodes[node_idx]->op == GGML_OP_MUL_MAT_ID &&
+                    ggml_cuda_match_shared_expert(cgraph, node_idx, node_idx + 3) &&
+                    ggml_cuda_should_fuse_mul_mat_vec_q(
+                        cgraph->nodes[node_idx + 2]->src[1], false,
+                        cgraph->nodes[node_idx + 2]->src[0], cgraph->nodes[node_idx + 2])) {
+                mask |= (1u << 11);
             }
             return mask;
         };
