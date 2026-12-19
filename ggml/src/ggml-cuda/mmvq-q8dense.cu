@@ -61,8 +61,9 @@
 //      36 bytes per 32 elements (K=3072 -> 3,456 B; K=4096 -> 4,608 B; tiled at <=128 blocks = 4,608 B max).
 //    - Because weight loads use L1::no_allocate, f32 src1 stays hot in each SM's 80+ KB L1 cache across CTAs,
 //      saving ~200 separate quantize_row_q8_1_cuda launches/tok (~0.8-1.2 ms launch overhead).
-//    - __launch_bounds__(32*NW, min_blocks) targets >=32 warps/SM (64 regs/thread ceiling, ~34-46 regs live)
-//      for 0 local memory spills (audit via -Xptxas -v).
+//    - __launch_bounds__(32*NW, min_blocks) targets >=32 warps/SM (64 regs/thread ceiling, 0 spills) for
+//      non-persistent kernels and 10 CTAs/SM (<=48 regs/thread on sm_86, 0 spills, packed 1-reg lane cfg)
+//      for the persistent output head (audit via -Xptxas -v).
 //    - Per-shape launch policy (all zero-atomic, zero device-global counters, CUDA-graph & multi-stream safe):
 //        * Small M (< 24*nsm: 256, 768, 1536): single-launch intra-CTA multi-warp split-K (k_q8dense_cta_sk:
 //          8 warps/row for M<=384 -> 25 w/SM; 4 warps/row for M<=1024 -> 37.5 w/SM; 2 warps/row -> 37.5 w/SM;
@@ -71,7 +72,8 @@
 //        * Mid-large M (3585..7680: 4096,4608): NW=4, RW=2 (8 rows/CTA -> 512..576 CTAs = 1 wave, 25..28 w/SM).
 //        * Wide M (7681..15360: 9216, 12288):   NW=4, RW=4 (16 rows/CTA -> 576..768 CTAs = 1 wave, 0 tail).
 //        * Grouped QKV (15361..65536: 16896):   NW=4, RW=2 (8 rows/CTA -> 2112 CTAs, smooth multi-wave).
-//        * Tall M (> 65536: 262144 output):     NW=4, RW=2 persistent, quantizing src1 ONCE per CTA.
+//        * Tall M (> 65536: 262144 output):     NW=4, RW=2 persistent, grid sized by cached
+//          cudaOccupancyMaxActiveBlocksPerMultiprocessor (real dynamic SMEM, queried outside graph capture).
 //        * Optional 2-kernel stream-ordered cross-CTA split-K (LLAMA_NANO_Q8MV_SPLITK=1, default OFF; disabled
 //          under borrowed scratch): partial generation kernel + deterministic reduction kernel (zero counters).
 // =================================================================================================
@@ -204,11 +206,24 @@ struct q8d_group_args {
 
 // Precomputed per-lane shuffle/unpack constants for 16 consecutive block_q8_0 (544 B = 34 uint4s).
 // Lane l in 0..31 handles block b = l >> 1, half h = l & 1 (16 int8 weights = 4 uint32 words).
+// Packed into a single 32-bit word (saving 7 live registers vs 8 ints across the inner K loop):
+//   bits  0.. 4: u0 (0..31)
+//   bits  5.. 9: u1 (0..31)
+//   bits 10..14: sx (0..31)
+//   bits 15..19: sy (0..31)
+//   bits 20..24: sz (0..31)
+//   bits 25..29: d_src_lane (0..30)
+//   bits 30..31: rot (0..3)
 struct q8d_lane_cfg {
-    int sx, sy, sz, u0, u1;
-    int d_src_lane;
-    int rot;
-    int comp;
+    uint32_t packed;
+
+    __device__ __forceinline__ int u0()         const { return (int) (packed & 31u); }
+    __device__ __forceinline__ int u1()         const { return (int) ((packed >> 5) & 31u); }
+    __device__ __forceinline__ int sx()         const { return (int) ((packed >> 10) & 31u); }
+    __device__ __forceinline__ int sy()         const { return (int) ((packed >> 15) & 31u); }
+    __device__ __forceinline__ int sz()         const { return (int) ((packed >> 20) & 31u); }
+    __device__ __forceinline__ int d_src_lane() const { return (int) ((packed >> 25) & 31u); }
+    __device__ __forceinline__ int rot()        const { return (int) ((packed >> 30) & 3u); }
 };
 
 static __device__ __forceinline__ q8d_lane_cfg q8d_make_lane_cfg(const int lane) {
@@ -220,19 +235,21 @@ static __device__ __forceinline__ q8d_lane_cfg q8d_make_lane_cfg(const int lane)
     const int shift      = b8 >> 1;
     const int start_word = 17 * shift + (is_odd ? 9 : 0) + 4 * half;
     const int rot        = start_word & 3;
-    const int u0         = chunk * 17 + (start_word >> 2);
+    const int u0         = (chunk * 17 + (start_word >> 2)) & 31;
     const int u1         = (u0 + 1) & 31;
-    const int l_in_chunk = (lane >= 17) ? (lane - 17) : lane;
+    const int sx         = (rot > 0) ? u1 : u0;
+    const int sy         = (rot > 1) ? u1 : u0;
+    const int sz         = (rot > 2) ? u1 : u0;
+    const int d_src_lane = is_odd ? ((lane & ~1) - 1) : (lane & ~1);
 
     q8d_lane_cfg c;
-    c.u0         = u0 & 31;
-    c.u1         = u1;
-    c.sx         = (rot > 0) ? u1 : c.u0;
-    c.sy         = (rot > 1) ? u1 : c.u0;
-    c.sz         = (rot > 2) ? u1 : c.u0;
-    c.d_src_lane = is_odd ? ((lane & ~1) - 1) : (lane & ~1);
-    c.rot        = rot;
-    c.comp       = l_in_chunk >> 2;
+    c.packed = (uint32_t) u0
+             | ((uint32_t) u1 << 5)
+             | ((uint32_t) sx << 10)
+             | ((uint32_t) sy << 15)
+             | ((uint32_t) sz << 20)
+             | ((uint32_t) d_src_lane << 25)
+             | ((uint32_t) rot << 30);
     return c;
 }
 
@@ -318,20 +335,21 @@ static __device__ __forceinline__ float q8d_unpack_dot(
         const q8d_lane_cfg & lc,
         const int            lane,
         const float          acc) {
-    const uint32_t cx = __shfl_sync(0xffffffffu, v0.x, lc.sx);
-    const uint32_t cy = __shfl_sync(0xffffffffu, v0.y, lc.sy);
-    const uint32_t cz = __shfl_sync(0xffffffffu, v0.z, lc.sz);
-    const uint32_t cw = __shfl_sync(0xffffffffu, v0.w, lc.u0);
+    const uint32_t cx = __shfl_sync(0xffffffffu, v0.x, lc.sx());
+    const uint32_t cy = __shfl_sync(0xffffffffu, v0.y, lc.sy());
+    const uint32_t cz = __shfl_sync(0xffffffffu, v0.z, lc.sz());
+    const uint32_t cw = __shfl_sync(0xffffffffu, v0.w, lc.u0());
 
-    const uint32_t t0 = (lc.rot & 1) ? cy : cx;
-    const uint32_t t1 = (lc.rot & 1) ? cz : cy;
-    const uint32_t t2 = (lc.rot & 1) ? cw : cz;
-    const uint32_t t3 = (lc.rot & 1) ? cx : cw;
+    const int rot = lc.rot();
+    const uint32_t t0 = (rot & 1) ? cy : cx;
+    const uint32_t t1 = (rot & 1) ? cz : cy;
+    const uint32_t t2 = (rot & 1) ? cw : cz;
+    const uint32_t t3 = (rot & 1) ? cx : cw;
 
-    uint32_t w0 = (lc.rot & 2) ? t2 : t0;
-    uint32_t w1 = (lc.rot & 2) ? t3 : t1;
-    uint32_t w2 = (lc.rot & 2) ? t0 : t2;
-    uint32_t w3 = (lc.rot & 2) ? t1 : t3;
+    uint32_t w0 = (rot & 2) ? t2 : t0;
+    uint32_t w1 = (rot & 2) ? t3 : t1;
+    uint32_t w2 = (rot & 2) ? t0 : t2;
+    uint32_t w3 = (rot & 2) ? t1 : t3;
 
     if constexpr (!IS_TAIL8) {
         if (lane >= 30) {
@@ -342,15 +360,16 @@ static __device__ __forceinline__ float q8d_unpack_dot(
         }
     }
 
-    const uint32_t ex01      = (lc.comp & 1) ? v0.y : v0.x;
-    const uint32_t ex23      = (lc.comp & 1) ? v0.w : v0.z;
-    const uint32_t extra_src = (lc.comp & 2) ? ex23 : ex01;
-    const uint32_t w4        = __shfl_sync(0xffffffffu, extra_src, lc.u1);
+    const int comp           = ((lane >= 17) ? (lane - 17) : lane) >> 2;
+    const uint32_t ex01      = (comp & 1) ? v0.y : v0.x;
+    const uint32_t ex23      = (comp & 1) ? v0.w : v0.z;
+    const uint32_t extra_src = (comp & 2) ? ex23 : ex01;
+    const uint32_t w4        = __shfl_sync(0xffffffffu, extra_src, lc.u1());
 
     const bool half          = (lane & 1) != 0;
     const bool is_odd        = (lane & 2) != 0;
     const uint32_t d_src_val = half ? w4 : w0;
-    const uint32_t d_word    = __shfl_sync(0xffffffffu, d_src_val, lc.d_src_lane);
+    const uint32_t d_word    = __shfl_sync(0xffffffffu, d_src_val, lc.d_src_lane());
 
     if constexpr (IS_TAIL8) {
         if (lane >= 16) {
@@ -463,8 +482,9 @@ static __device__ __forceinline__ void q8d_warp_accum_tile(
 // - PERSISTENT = false: supports n = 1..8 grouped matrices and arbitrary K (tiled at 128 blocks in SMEM).
 // - PERSISTENT = true:  single tall matrix (e.g. output.weight 262,144 x 3,072) with nb <= Q8DENSE_TILE_NB;
 //                       stages q8_1 activation ONCE per CTA and loops over row tiles across gridDim.x.
+//                       Targets 10 CTAs/SM (<= 48 regs/thread on sm_86, 0 spills).
 template <int NW, int RW, bool PERSISTENT>
-__launch_bounds__(32 * NW, (NW == 4 ? 8 : 16))
+__launch_bounds__(32 * NW, (PERSISTENT ? 10 : (NW == 4 ? 8 : 16)))
 static __global__ void k_q8dense_single(const q8d_group_args a, const int nb, const uint32_t total_tiles) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= GGML_CUDA_CC_AMPERE
     extern __shared__ __align__(16) uint4 smem[];
@@ -894,8 +914,49 @@ static bool q8d_launch_group_nonpers(q8d_group_args & a, const int nb, cudaStrea
     return true;
 }
 
+static std::atomic<int> g_q8d_pers_blks[GGML_CUDA_MAX_DEVICES][Q8DENSE_TILE_NB / 8 + 1];
+
+// Query and cache resident persistent-head CTAs/SM with the real dynamic SMEM requirement.
+// Never queries CUDA occupancy while the stream is capturing a CUDA graph.
+static int q8d_persistent_blocks_per_sm(
+        const int device, const int nb, const size_t smem, cudaStream_t stream) {
+    const int slot = nb >> 3;
+    const bool cacheable = device >= 0 && device < GGML_CUDA_MAX_DEVICES &&
+                           slot >= 1 && slot <= (Q8DENSE_TILE_NB >> 3);
+    if (cacheable) {
+        const int cached = g_q8d_pers_blks[device][slot].load(std::memory_order_acquire);
+        if (cached > 0) {
+            return cached;
+        }
+    }
+
+    cudaStreamCaptureStatus cap = cudaStreamCaptureStatusNone;
+    if (cudaStreamIsCapturing(stream, &cap) != cudaSuccess || cap != cudaStreamCaptureStatusNone) {
+        (void) cudaGetLastError();
+        return 8; // conservative single-wave floor until an eager call caches real occupancy
+    }
+
+    int cur_dev = -1;
+    if (cudaGetDevice(&cur_dev) != cudaSuccess || cur_dev != device) {
+        (void) cudaGetLastError();
+        return 8;
+    }
+
+    int active_blks = 0;
+    if (cudaOccupancyMaxActiveBlocksPerMultiprocessor(
+            &active_blks, k_q8dense_single<4, 2, true>, 128, smem) != cudaSuccess || active_blks <= 0) {
+        (void) cudaGetLastError();
+        active_blks = 8;
+    }
+
+    if (cacheable) {
+        g_q8d_pers_blks[device][slot].store(active_blks, std::memory_order_release);
+    }
+    return active_blks;
+}
+
 static bool q8d_launch_single_or_group_non_sk(
-        q8d_group_args & a, const int nb, const int64_t total_rows, const int nsm, cudaStream_t stream) {
+        q8d_group_args & a, const int nb, const int64_t total_rows, const int device, const int nsm, cudaStream_t stream) {
     // Tall single matrix (e.g. output.weight 262,144 x 3,072): persistent grid quantizes x ONCE per CTA.
     if (a.n == 1 && total_rows > 65536 && nb <= Q8DENSE_TILE_NB) {
         constexpr int NW = 4;
@@ -904,10 +965,12 @@ static bool q8d_launch_single_or_group_non_sk(
         if (tiles64 == 0 || tiles64 > (uint64_t) UINT32_MAX) {
             return false;
         }
+        const size_t   smem        = q8d_smem_bytes(nb);
+        const int      active_blks = q8d_persistent_blocks_per_sm(device, nb, smem, stream);
+        const uint64_t resident64  = std::max<uint64_t>(1ull, (uint64_t) active_blks * (uint64_t) std::max(1, nsm));
         const uint32_t total_tiles = (uint32_t) tiles64;
-        const uint32_t grid        = std::min(total_tiles, (uint32_t) std::max(1, 10 * nsm));
+        const uint32_t grid        = (uint32_t) std::min<uint64_t>(tiles64, std::min<uint64_t>(resident64, (uint64_t) UINT32_MAX));
         a.blk_end[0] = total_tiles;
-        const size_t smem = q8d_smem_bytes(nb);
         k_q8dense_single<NW, RW, true><<<grid, 32 * NW, smem, stream>>>(a, nb, total_tiles);
         CUDA_CHECK(cudaGetLastError());
         g_q8d_persistent_fires.fetch_add(1, std::memory_order_relaxed);
@@ -1005,7 +1068,7 @@ bool ggml_cuda_q8dense_mul_mat(
     a.dst[0]   = (float *) dst->data;
     a.nrows[0] = nrows;
 
-    if (!q8d_launch_single_or_group_non_sk(a, nb, nrows, nsm, stream)) {
+    if (!q8d_launch_single_or_group_non_sk(a, nb, nrows, ctx.device, nsm, stream)) {
         return false;
     }
     g_q8d_single_fires.fetch_add(1, std::memory_order_relaxed);
@@ -1066,7 +1129,7 @@ bool ggml_cuda_q8dense_group(
         a.dst[k]   = (float *) dsts[k]->data;
         a.nrows[k] = (int) dsts[k]->src[0]->ne[1];
     }
-    if (!q8d_launch_single_or_group_non_sk(a, nb, total_rows, nsm, ctx.stream())) {
+    if (!q8d_launch_single_or_group_non_sk(a, nb, total_rows, ctx.device, nsm, ctx.stream())) {
         return false;
     }
     g_q8d_group_fires.fetch_add(1, std::memory_order_relaxed);
@@ -1130,7 +1193,7 @@ bool ggml_cuda_q8dense_concat3(
     a.nrows[1] = (int) w1->ne[1];
     a.nrows[2] = (int) w2->ne[1];
 
-    if (!q8d_launch_single_or_group_non_sk(a, nb, total_rows, nsm, ctx.stream())) {
+    if (!q8d_launch_single_or_group_non_sk(a, nb, total_rows, ctx.device, nsm, ctx.stream())) {
         return false;
     }
     g_q8d_concat3_fires.fetch_add(1, std::memory_order_relaxed);
@@ -1178,7 +1241,7 @@ bool ggml_cuda_q8dense_launch_raw(
     a.x[0]     = x;
     a.dst[0]   = dst;
     a.nrows[0] = nrows;
-    return q8d_launch_single_or_group_non_sk(a, nb, nrows, nsm, stream);
+    return q8d_launch_single_or_group_non_sk(a, nb, nrows, device, nsm, stream);
 }
 
 bool ggml_cuda_q8dense_launch_group_raw(
@@ -1213,7 +1276,7 @@ bool ggml_cuda_q8dense_launch_group_raw(
 
     const int nsm = ggml_cuda_info().devices[device].nsm;
     const int nb  = (int) (K / QK8_0);
-    return q8d_launch_single_or_group_non_sk(a, nb, total_rows, nsm, stream);
+    return q8d_launch_single_or_group_non_sk(a, nb, total_rows, device, nsm, stream);
 }
 
 #else
