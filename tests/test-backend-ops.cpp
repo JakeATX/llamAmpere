@@ -32809,11 +32809,12 @@ struct test_nano_hc_tail : public test_case {
     //   11 = 3e38f RMSNorm overflow (asserts exact zero-scale 0x00000000 matching norm.cu, no rescue branch)
     //   12 = full non-diagonal 3x3 mix matrix
     //   13 = native blk.36.hc_attn_write[0]=2.0 * subnormal 2^-127 + (+0.0) FTZ probe vs cuBLAS+add
-    //   14 = subnormal boundary sweep (min normal, max/mid/min subnormal, +/-) vs cuBLAS+add
+    //   14 = subnormal update/residual sweep + normal-to-subnormal cancellation vs cuBLAS+add
     //   15 = signed-zero matrix (w in {-2,+2,-0} x u in {+0,-0,+1,-1} x pm in {+0,-0}) vs cuBLAS+add
     //   16 = unmarked weights (negative provenance: unrelated / Flash graphs must NOT engage)
     //   17 = draft-role weights (GGML_WEIGHT_ROLE_DRAFT set: draft models must NOT engage)
     //   18 = partially marked dual_norm (g0 marked, g1 unmarked -> must NOT engage)
+    //   19 = subnormal weights (w in {+2^-127,-2^-127,+max_sub}) * {+-2,+-1,0.5,4,+-0} + subnormal/cancelling residuals
     const int     variant;
     const int     which;   // 0: fused + unfused byte-exact correctness; 1: fused perf; 2: unfused perf
     const int     steps;   // >1: chained perf graph (72 write_add or 28 dual_rms_norm)
@@ -32857,6 +32858,14 @@ struct test_nano_hc_tail : public test_case {
 
     static bool env_on() {
         return parse_flag(getenv("LLAMA_NANO_FUSE_TAIL"));
+    }
+
+    static bool expect_write_add_build() {
+        // Intended build mode assertion: defaults to 1 (full-B build).
+        // Pass LLAMA_NANO_EXPECT_WRITE_ADD=0 ONLY when intentionally qualifying a dual-only
+        // build compiled with -DGGML_CUDA_NANO_HC_WRITE_ADD_ENABLE=0.
+        const char * e = getenv("LLAMA_NANO_EXPECT_WRITE_ADD");
+        return (e == nullptr || e[0] == '\0') ? true : parse_flag(e);
     }
 
     static bool rms_norm_vec_on() {
@@ -32965,6 +32974,22 @@ struct test_nano_hc_tail : public test_case {
         return fn != nullptr && fn(backend, info);
     }
 
+    static bool check_build_mode(ggml_backend_t backend) {
+        int info[4] = { 0, 0, -1, -1 };
+        if (!query_k1_diag(backend, info)) {
+            printf("[NANO_HC_TAIL] CUDA backend missing ggml_backend_cuda_nano_k1_diag ");
+            return false;
+        }
+        const bool compiled = (info[3] != 0);
+        const bool expected = expect_write_add_build();
+        if (compiled != expected) {
+            printf("[NANO_HC_TAIL] build-mode mismatch: compiled GGML_CUDA_NANO_HC_WRITE_ADD_ENABLE=%d != "
+                   "expected LLAMA_NANO_EXPECT_WRITE_ADD=%d ", compiled ? 1 : 0, expected ? 1 : 0);
+            return false;
+        }
+        return true;
+    }
+
     static bool qual_log_on() {
         const char * e = getenv("LLAMA_NANO_TAIL_QUAL_LOG");
         return e != nullptr && atoi(e) != 0;
@@ -32997,9 +33022,9 @@ struct test_nano_hc_tail : public test_case {
                    fb[0], ub[0],
                    (ub[0] == 0x00800000u ? "cuBLAS_nonFTZ" : (ub[0] == 0x00000000u ? "cuBLAS_FTZ_flush" : "cuBLAS_other")),
                    fb[1], ub[1], fb[2], ub[2]);
-        } else if (var == 14 && fb.size() >= 24 && ub.size() >= 24) {
-            printf(" | subnormal_sweep(first 8 channels, o=0):");
-            for (size_t c = 0; c < 8; ++c) {
+        } else if (var == 14 && fb.size() >= 36 && ub.size() >= 36) {
+            printf(" | subnormal_res_cancel(c0..11, o=0):");
+            for (size_t c = 0; c < 12; ++c) {
                 printf(" c%zu=(0x%08x/0x%08x)", c, fb[3 * c], ub[3 * c]);
             }
         } else if (var == 15 && fb.size() >= 24 && ub.size() >= 24) {
@@ -33009,6 +33034,13 @@ struct test_nano_hc_tail : public test_case {
                    fb[12], ub[12],
                    (ub[12] == 0x00000000u ? "cuBLAS_FFMA_acc_pos0" : (ub[12] == 0x80000000u ? "cuBLAS_FMUL_standalone" : "cuBLAS_other")),
                    fb[0], ub[0]);
+        } else if (var == 19 && fb.size() >= 24 && ub.size() >= 24) {
+            // idx0: w=+2^-127 * u=2.0 + (+0.0) -> 0x00800000 (non-FTZ) vs 0x00000000 (FTZ flush)
+            printf(" | subnormal_w(w=2^-127,u=2,pm=+0): fused=0x%08x cublas_add=0x%08x (%s)"
+                   " | w=-2^-127: (0x%08x/0x%08x) | cancel_c4_o1: (0x%08x/0x%08x) | cancel_c6_o1: (0x%08x/0x%08x)",
+                   fb[0], ub[0],
+                   (ub[0] == 0x00800000u ? "cuBLAS_nonFTZ" : (ub[0] == 0x00000000u ? "cuBLAS_FTZ_flush" : "cuBLAS_other")),
+                   fb[1], ub[1], fb[13], ub[13], fb[19], ub[19]);
         }
         printf("\n");
     }
@@ -33120,7 +33152,7 @@ struct test_nano_hc_tail : public test_case {
     }
 
     int64_t expected_write_add() const {
-        if (!env_on() || which == 2 || (kind != 0 && kind != 2)) {
+        if (!env_on() || !expect_write_add_build() || which == 2 || (kind != 0 && kind != 2)) {
             return 0;
         }
         if (T != 1 || E < 4 || (E % 4) != 0) {
@@ -33184,13 +33216,13 @@ struct test_nano_hc_tail : public test_case {
         : kind(kind), E(E), T(T), variant(variant), which(which), steps(steps), replays(replays) {}
 
     double err(const float * a, const float * b, size_t n) override {
-        // On subnormal FTZ probes (variant 13/14), CUDA binbcast op_add flushes subnormal addends
-        // (< FLT_MIN) to 0 and cuBLAS may flush subnormal inputs (< FLT_MIN, scaled by |w|<=2 -> <= 2*FLT_MIN)
-        // while CPU preserves subnormals. Allow <= 2*FLT_MIN against CPU so LLAMA_NANO_FUSE_TAIL=0 never fails
+        // On subnormal FTZ probes (variant 13/14/19), CUDA binbcast op_add flushes subnormal addends/outputs
+        // (< FLT_MIN) to 0 and cuBLAS may flush subnormal inputs (< FLT_MIN, scaled by |w|,|u|<=4 -> <= 4*FLT_MIN)
+        // while CPU preserves subnormals. Allow <= 4*FLT_MIN against CPU so LLAMA_NANO_FUSE_TAIL=0 never fails
         // on subnormal-flushing cuBLAS; strict 0-bit uint32_t CUDA-vs-CUDA equality is enforced in verify_backend_result().
-        if (kind == 0 && (variant == 13 || variant == 14) && which == 0) {
+        if (kind == 0 && (variant == 13 || variant == 14 || variant == 19) && which == 0) {
             for (size_t i = 0; i < n; ++i) {
-                if (!std::isfinite(a[i]) || !std::isfinite(b[i]) || std::fabs(a[i] - b[i]) > 2.0f * FLT_MIN) {
+                if (!std::isfinite(a[i]) || !std::isfinite(b[i]) || std::fabs(a[i] - b[i]) > 4.0f * FLT_MIN) {
                     return 1e9;
                 }
             }
@@ -33260,6 +33292,10 @@ struct test_nano_hc_tail : public test_case {
                 } else if (variant == 15) {
                     const float w[3] = { -2.0f, 2.0f, -0.0f };
                     ggml_backend_tensor_set(t, w, 0, sizeof(w));
+                } else if (variant == 19) {
+                    // Subnormal weights: +2^-127, -2^-127, +max_subnormal
+                    const uint32_t wb[3] = { 0x00400000u, 0x80400000u, 0x007fffffu };
+                    ggml_backend_tensor_set(t, wb, 0, sizeof(wb));
                 } else {
                     init_tensor_uniform(t, -1.25f, 1.25f);
                 }
@@ -33288,21 +33324,27 @@ struct test_nano_hc_tail : public test_case {
                 const std::vector<float> u((size_t) ggml_nelements(t), sub_val);
                 ggml_backend_tensor_set(t, u.data(), 0, u.size() * sizeof(float));
             } else if (name == "S_base" && variant == 14) {
-                const uint32_t pm_pat[4] = { 0x00000000u, 0x80000000u, 0x00800000u, 0x80800000u }; // +0, -0, +2^-126, -2^-126
+                // Covers zero, normal, subnormal residuals (+-2^-127, max/min subnormal), AND normal
+                // residuals (+-1.5*2^-126, 2^-126+2^-149) that cancel with w*u into subnormal results.
+                const uint32_t pm_pat[12] = {
+                    0x00000000u, 0x80000000u, 0x00800000u, 0x80800000u, // +0, -0, +2^-126, -2^-126
+                    0x00400000u, 0x80400000u, 0x007fffffu, 0x00000001u, // +2^-127, -2^-127, +max_sub, +min_sub
+                    0x80000001u, 0x00c00000u, 0x80c00000u, 0x00800001u, // -min_sub, +1.5*2^-126, -1.5*2^-126, 2^-126+2^-149
+                };
                 std::vector<uint32_t> pm((size_t) ggml_nelements(t));
                 for (size_t i = 0; i < pm.size(); ++i) {
-                    pm[i] = pm_pat[(i / 3) % 4];
+                    pm[i] = pm_pat[(i / 3) % 12];
                 }
                 ggml_backend_tensor_set(t, pm.data(), 0, pm.size() * sizeof(uint32_t));
             } else if (name == "U_base" && variant == 14) {
-                // min normal, max subnormal, +2^-127, min subnormal, -2^-127, -min subnormal, +2^-125, -2^-126
+                // Exhaustive 12 x 8 cartesian product with S_base across channels c = 0..95 (repeated across E).
                 const uint32_t u_pat[8] = {
                     0x00800000u, 0x007fffffu, 0x00400000u, 0x00000001u,
                     0x80400000u, 0x80000001u, 0x01000000u, 0x80800000u
                 };
                 std::vector<uint32_t> u((size_t) ggml_nelements(t));
                 for (size_t i = 0; i < u.size(); ++i) {
-                    u[i] = u_pat[i % 8];
+                    u[i] = u_pat[(i / 12) % 8];
                 }
                 ggml_backend_tensor_set(t, u.data(), 0, u.size() * sizeof(uint32_t));
             } else if (name == "S_base" && variant == 15) {
@@ -33319,6 +33361,25 @@ struct test_nano_hc_tail : public test_case {
                     u[i] = u_pat[i % 4];
                 }
                 ggml_backend_tensor_set(t, u.data(), 0, u.size() * sizeof(uint32_t));
+            } else if (name == "S_base" && variant == 19) {
+                // Zero, subnormal, normal, and cancellation-to-subnormal residuals paired with subnormal weights * u
+                const uint32_t pm_pat[8] = {
+                    0x00000000u, 0x80000000u, 0x00400000u, 0x80400000u, // +0, -0, +2^-127, -2^-127
+                    0x00c00000u, 0x80c00000u, 0x00800001u, 0x00800000u, // +1.5*2^-126, -1.5*2^-126, 2^-126+2^-149, +2^-126
+                };
+                std::vector<uint32_t> pm((size_t) ggml_nelements(t));
+                for (size_t i = 0; i < pm.size(); ++i) {
+                    pm[i] = pm_pat[(i / 3) % 8];
+                }
+                ggml_backend_tensor_set(t, pm.data(), 0, pm.size() * sizeof(uint32_t));
+            } else if (name == "U_base" && variant == 19) {
+                // Multipliers including exact 2.0f and -2.0f on subnormal weights (exhaustive 8 x 8 cartesian product)
+                const float u_pat[8] = { 2.0f, -2.0f, 1.0f, -1.0f, 0.5f, 4.0f, 0.0f, -0.0f };
+                std::vector<float> u((size_t) ggml_nelements(t));
+                for (size_t i = 0; i < u.size(); ++i) {
+                    u[i] = u_pat[(i / 8) % 8];
+                }
+                ggml_backend_tensor_set(t, u.data(), 0, u.size() * sizeof(float));
             } else if (name == "x0" && (variant == 10 || variant == 11)) {
                 const float fill = (variant == 10) ? 1e18f : 3e38f;
                 const std::vector<float> v((size_t) ggml_nelements(t), fill);
@@ -33434,8 +33495,8 @@ struct test_nano_hc_tail : public test_case {
                 ggml_set_name(pm_base, "S_base");
                 p_mix_f = ggml_view_2d(ctx, pm_base, 3, E * T, pm_base->nb[1], 0);
                 p_mix_u = p_mix_f;
-            } else if (variant == 13 || variant == 14 || variant == 15) {
-                // Direct p_mix input tensor for exact subnormal / signed-zero probes vs cuBLAS K=1 + add
+            } else if (variant == 13 || variant == 14 || variant == 15 || variant == 19) {
+                // Direct p_mix input tensor for exact subnormal / cancellation / signed-zero probes vs cuBLAS K=1 + add
                 ggml_tensor * pm = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 3, E * T);
                 ggml_set_name(pm, "S_base");
                 p_mix_f = pm;
@@ -33757,7 +33818,7 @@ struct test_nano_hc_tail : public test_case {
 
         const size_t n_out = (size_t) ggml_nelements(out_f);
         std::vector<uint32_t> fb(n_out), ub(n_out);
-        const int64_t exp_w = env_on() ? (int64_t) n_layers : 0;
+        const int64_t exp_w = (env_on() && expect_write_add_build()) ? (int64_t) n_layers : 0;
         const int64_t exp_n = (env_on() && !rms_norm_vec_on()) ? (int64_t) n_layers : 0;
         int64_t f_caps = 0;
         int64_t f_reps = 0;
@@ -33950,7 +34011,7 @@ struct test_nano_hc_tail : public test_case {
             return true;
         };
 
-        const int64_t exp_w = env_on() ? 1 : 0;
+        const int64_t exp_w = (env_on() && expect_write_add_build()) ? 1 : 0;
         const int64_t exp_n = (env_on() && !rms_norm_vec_on()) ? 1 : 0;
         bool ok = true;
 
@@ -34064,7 +34125,7 @@ struct test_nano_hc_tail : public test_case {
         //   variant=1: same-buffer marked -> unmarked -> draft -> marked (cgraph->uid != 0, BOTH UID shortcuts + view-root mutation)
         //   variant=2: alternating eligible (T=1) and fallback (T=3) graphs on the same warm context
         const float eps = 1e-5f;
-        const int64_t exp_w = env_on() ? 1 : 0;
+        const int64_t exp_w = (env_on() && expect_write_add_build()) ? 1 : 0;
         const int64_t exp_n = (env_on() && !rms_norm_vec_on()) ? 1 : 0;
 
         reset_cuda_graphs(backend);
@@ -34885,7 +34946,7 @@ struct test_nano_hc_tail : public test_case {
         reset_cuda_graphs(backend);
 
         const bool conc_capable = graph_opt_on() && graphs_active(backend);
-        const int64_t serial_w  = env_on() ? 1 : 0;
+        const int64_t serial_w  = (env_on() && expect_write_add_build()) ? 1 : 0;
         const int64_t serial_n  = (env_on() && !rms_norm_vec_on()) ? 1 : 0;
         std::vector<uint32_t> fb(n_out);
 
@@ -35204,7 +35265,7 @@ struct test_nano_hc_tail : public test_case {
                     if (marked) { wt->flags |=  GGML_TENSOR_FLAG_NANO_HC_TAIL; }
                     else        { wt->flags &= ~GGML_TENSOR_FLAG_NANO_HC_TAIL; }
                 }
-                const int64_t ew = marked ? 1 : 0;
+                const int64_t ew = (marked && expect_write_add_build()) ? 1 : 0;
                 const int64_t en = (marked && !rms_norm_vec_on()) ? 1 : 0;
 
                 for (int mode : { 1, 2 }) {
@@ -35287,7 +35348,7 @@ struct test_nano_hc_tail : public test_case {
                 wt->flags |= GGML_TENSOR_FLAG_NANO_HC_TAIL;
             }
             reset_cuda_graphs(backend);
-            const int64_t ew = env_on() ? 1 : 0;
+            const int64_t ew = (env_on() && expect_write_add_build()) ? 1 : 0;
             const int64_t en = (env_on() && !rms_norm_vec_on()) ? 1 : 0;
             const int rounds = warmup_calls_env() + 2;
             int64_t caps = 0, reps = 0;
@@ -35421,7 +35482,7 @@ struct test_nano_hc_tail : public test_case {
             }
         }
 
-        const int64_t ew = env_on() ? (int64_t) n_layers : 0;
+        const int64_t ew = (env_on() && expect_write_add_build()) ? (int64_t) n_layers : 0;
         const int64_t en = (env_on() && !rms_norm_vec_on()) ? (int64_t) n_layers : 0;
         const bool chunk_expected = graphs_active(backend) && !whole_graph_env_on() &&
                 graph_chunk_nodes_env() > 0 && gf_f->n_nodes > graph_chunk_first_env() + 32;
@@ -35547,6 +35608,12 @@ struct test_nano_hc_tail : public test_case {
         const bool is_cuda = reg != nullptr && strncmp(ggml_backend_reg_name(reg), "CUDA", 4) == 0;
         fusion_count_fn fc = fusion_counter(backend);
 
+        // Assert intended write_add compile mode separately on EVERY CUDA case so an accidentally
+        // disabled write_add kernel can never pass full-B qualification.
+        if (is_cuda && !check_build_mode(backend)) {
+            return false;
+        }
+
         if (kind == 3 || kind == 4 || kind == 5 || kind == 6 || kind == 7 || kind == 8 || kind == 9 || is_cuda_only_rms_pathological()) {
             if (!is_cuda || eval_rounds != 1) {
                 return true;
@@ -35642,7 +35709,7 @@ struct test_nano_hc_tail : public test_case {
         ggml_backend_tensor_get(t_unfused, ub.data(), 0, n_elem * sizeof(uint32_t));
 
         const bool is_k1_qual_var = (kind == 0 || kind == 2) &&
-                (variant == 1 || variant == 13 || variant == 14 || variant == 15);
+                (variant == 1 || variant == 13 || variant == 14 || variant == 15 || variant == 19);
         if (is_cuda && is_k1_qual_var && eval_rounds == 1 && qual_log_on()) {
             print_k1_qual_diag(backend, variant, fb, ub);
         }
@@ -49861,8 +49928,14 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     test_cases.emplace_back(new test_nano_hc_tail(0, 3072, 1, 12));          // Nano full 3x3 mix
     test_cases.emplace_back(new test_nano_hc_tail(0, 3072, 1, 1));           // real layer-0 FMA counterexample (0x3f68f90c)
     test_cases.emplace_back(new test_nano_hc_tail(0, 3072, 1, 13));          // native blk.36 w=2.0 * subnormal 2^-127 FTZ probe
-    test_cases.emplace_back(new test_nano_hc_tail(0, 3072, 1, 14));          // subnormal boundary sweep vs cuBLAS+add
+    test_cases.emplace_back(new test_nano_hc_tail(0, 3072, 1, 14));          // subnormal update/residual sweep + cancellation to subnormal
     test_cases.emplace_back(new test_nano_hc_tail(0, 3072, 1, 15));          // signed-zero matrix vs cuBLAS+add
+    test_cases.emplace_back(new test_nano_hc_tail(0, 3072, 1, 19));          // subnormal weight * 2 + subnormal/cancelling residuals
+    test_cases.emplace_back(new test_nano_hc_tail(0, 3072, 1, 1,  0, 1, 4)); // layer-0 counterexample eager + capture + replay
+    test_cases.emplace_back(new test_nano_hc_tail(0, 3072, 1, 13, 0, 1, 4)); // blk.36 subnormal eager + capture + replay
+    test_cases.emplace_back(new test_nano_hc_tail(0, 3072, 1, 14, 0, 1, 4)); // subnormal residual/cancel eager + capture + replay
+    test_cases.emplace_back(new test_nano_hc_tail(0, 3072, 1, 15, 0, 1, 4)); // signed-zero matrix eager + capture + replay
+    test_cases.emplace_back(new test_nano_hc_tail(0, 3072, 1, 19, 0, 1, 4)); // subnormal weight * 2 eager + capture + replay
     test_cases.emplace_back(new test_nano_hc_tail(0, 3072, 1, 7));           // exact in-place add on p_mix
     test_cases.emplace_back(new test_nano_hc_tail(0, 3072, 1, 8));           // NaN propagation
     test_cases.emplace_back(new test_nano_hc_tail(0, 3072, 1, 9));           // 0 * Inf = NaN
@@ -49896,6 +49969,7 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     test_cases.emplace_back(new test_nano_hc_tail(2, 3072, 1, 0));           // diagonal mix + dual reads/norms
     test_cases.emplace_back(new test_nano_hc_tail(2, 3072, 1, 12));          // full 3x3 mix + dual reads/norms
     test_cases.emplace_back(new test_nano_hc_tail(2, 3072, 1, 1));           // real layer-0 counterexample end-to-end
+    test_cases.emplace_back(new test_nano_hc_tail(2, 3072, 1, 1, 0, 1, 4));  // real layer-0 counterexample end-to-end eager + capture + replay
     test_cases.emplace_back(new test_nano_hc_tail(2, 3072, 1, 0, 0, 1, 4));  // full boundary 4x CUDA-graph replay
     test_cases.emplace_back(new test_nano_hc_tail(2, 3072, 3, 0));           // full boundary T=3 fallback (both == 0)
     // 6. Negative provenance cases (10: unmarked graphs, Flash widths, draft-role models, partial mark -> MUST NOT engage)
