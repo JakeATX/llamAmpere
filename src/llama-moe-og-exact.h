@@ -443,6 +443,7 @@ enum llama_moe_verify_reject_reason : int32_t {
 
 struct llama_moe_verify_tx_tracker {
     std::unordered_map<int32_t, llama_moe_verify_armed>      armed_by_seq;
+    llama_moe_verify_submitted                               pending_submit;
     llama_moe_verify_submitted                               submitted;
     std::unordered_map<uint64_t, llama_moe_verify_submitted> detached_by_token;
     uint64_t                                                 next_token = 1;
@@ -640,6 +641,12 @@ struct llama_moe_verify_tx_tracker {
     bool prepare_commit(int32_t seq_id, uint64_t token, int32_t accepted,
                         llama_moe_verify_submitted & owner, llama_moe_verify_submitted & rollback) {
         rollback = {};
+        const auto prior = detached_by_token.find(token);
+        const auto & target = prior == detached_by_token.end() ? submitted : prior->second;
+        if (accepted < 0 || (accepted > 0 && (!target.active || target.token != token ||
+                accepted > target.n_total - target.n_skip_prefix))) {
+            return false;
+        }
         bool detached = false;
         if (!take_commit(seq_id, token, owner, detached)) {
             return false;
@@ -653,6 +660,7 @@ struct llama_moe_verify_tx_tracker {
     // Blocker #7: cancel all armed, active submitted, and detached verify transactions before cache suspension/resize.
     void cancel_all() {
         armed_by_seq.clear();
+        pending_submit = {};
         submitted = {};
         detached_by_token.clear();
     }

@@ -9578,7 +9578,7 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch &     ubatch
     // fork (NANO-EXACT-PF B5/S2/Blocker #5/#6/Should-Fix #1): bind verification strictly to a complete single-ubatch,
     // single-sequence decode after preflighting every cached routed layer against get_slot_map()/max_batch/banks.
     llama_moe_verify_submitted verify_pending_this_ubatch;
-    if (moe_cache != nullptr && moe_cache->og_exact_verify_enabled() && !moe_verify_tx.armed_by_seq.empty()) {
+    if (moe_cache != nullptr && moe_cache->og_exact_verify_enabled() && !moe_cache->verify_tracker().armed_by_seq.empty()) {
         int32_t reject_reason = LLAMA_MOE_VR_NONE;
         const bool single_seq = (ubatch_in.n_seqs == 1 && ubatch_in.n_seqs_unq == 1);
         const bool eligible_base = !b1_cur.active && mctx != nullptr && !ubatch_in.is_mixed();
@@ -9587,8 +9587,8 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch &     ubatch
         int32_t cache_preflight_reason = LLAMA_MOE_VR_NONE;
         int32_t armed_guar             = 1;
         if (allow_moe_verify && single_seq && eligible_base && ubatch_in.seq_id_unq != nullptr) {
-            const auto ait = moe_verify_tx.armed_by_seq.find(ubatch_in.seq_id_unq[0]);
-            if (ait != moe_verify_tx.armed_by_seq.end()) {
+            const auto ait = moe_cache->verify_tracker().armed_by_seq.find(ubatch_in.seq_id_unq[0]);
+            if (ait != moe_cache->verify_tracker().armed_by_seq.end()) {
                 armed_guar = ait->second.n_guaranteed;
                 cache_preflight_ok = moe_cache->og_exact_verify_preflight(
                         (int32_t) ubatch_in.n_tokens,
@@ -9599,7 +9599,7 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch &     ubatch
                         cache_preflight_reason);
             }
         }
-        const bool collect = moe_verify_tx.needs_collection(ubatch_in.seq_id_unq, ubatch_in.n_seqs_unq,
+        const bool collect = moe_cache->verify_tracker().needs_collection(ubatch_in.seq_id_unq, ubatch_in.n_seqs_unq,
                 allow_moe_verify && single_seq && eligible_base && cache_preflight_ok, ubatch_in.n_tokens);
         if (collect) {
             if (!use_ubatch_copy) {
@@ -9609,7 +9609,7 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch &     ubatch
             ubatch_leaf.verify_collect_ids = true;
             reject_reason = cache_preflight_ok ? LLAMA_MOE_VR_OTHER : cache_preflight_reason;
         }
-        const int32_t eff_vguar = collect ? 0 : moe_verify_tx.bind_ubatch(
+        const int32_t eff_vguar = collect ? 0 : moe_cache->verify_tracker().bind_ubatch(
                 allow_moe_verify,
                 single_seq,
                 ubatch_in.seq_id_unq,
@@ -10275,13 +10275,15 @@ build_graph:
             ret = GGML_STATUS_FAILED;
             return nullptr;
         }
-        moe_verify_pending_submit = verify_pending_this_ubatch;
+        moe_cache->verify_tracker().pending_submit = verify_pending_this_ubatch;
     } else if (ubatch.verify_collect_ids) {
         // Generation zero borrows the normal execution slots without taking ownership of any sequence.
-        moe_verify_pending_submit = { true, -1, 0, 0, 1, (int32_t) ubatch.n_tokens, true };
+        moe_cache->verify_tracker().pending_submit = { true, -1, 0, 0, 1, (int32_t) ubatch.n_tokens, true };
     }
     const auto status = graph_compute(res->get_gf(), ubatch.n_tokens > 1, cpu_lite);
-    moe_verify_pending_submit = {};
+    if (verify_pending_this_ubatch.active || ubatch.verify_collect_ids) {
+        moe_cache->verify_tracker().pending_submit = {};
+    }
     if (ubatch.verify_collect_ids) {
         synchronize();
         moe_cache->og_exact_verify_detach(-1, 0);
@@ -12283,14 +12285,12 @@ bool llama_context::ink_stream_take(uint32_t n_tokens, llama_seq_id seq) {
         if (force >= 0) {
             keep = std::min(bank, (size_t) force << 20);
         }
-        moe_verify_tx.cancel_all(); // Blocker #7: synchronize verify tracker with partial-loan pre-cancel
         lent = moe_cache->suspend_keep(keep);
         LLAMA_LOG_WARN("%s: [PLOAN] take: keep %.0f of %.0f MiB, lent %.0f MiB (need est %.0f MiB for %u tokens; rung %u rows, "
                 "reserve %.0f MiB %s, KV %.0f MiB, free %.0f MiB%s)\n", __func__, moe_cache->kept_bytes()/1048576.0, bank/1048576.0,
                 lent/1048576.0, need == SIZE_MAX ? -1.0 : need/1048576.0, n_tokens, rung, est == SIZE_MAX ? -1.0 : est/1048576.0,
                 src, kv_more/1048576.0, free/1048576.0, force >= 0 ? ", LLAMA_INK_PLOAN_KEEP_MIB" : "");
     } else {
-        moe_verify_tx.cancel_all(); // Blocker #7: synchronize verify tracker with full suspension pre-cancel
         lent = moe_cache ? moe_cache->suspend() : 0;
     }
     sched_need_reserve = true; // any graph built so far reads the banks: rebuild (the resize path drops the old graphs)
@@ -17326,20 +17326,20 @@ ggml_status llama_context::graph_compute(ggml_cgraph * gf, bool batched, bool cp
     copy_experts.reset();
     if (moe_cache) {
         llama_moe_verify_submitted det_sub;
-        if (moe_verify_tx.detach_submitted_for_intervening_graph(det_sub)) {
+        if (moe_cache->verify_tracker().detach_submitted_for_intervening_graph(det_sub)) {
             if (sched_sync_pending) {
                 synchronize();
             }
             moe_cache->og_exact_verify_detach(det_sub.seq_id, det_sub.token);
         }
         moe_cache->og_prepare(); // fork (ONEGRAPH): no-op unless LLAMA_MOE_ONEGRAPH=1
-        if (moe_verify_pending_submit.active) {
-            const llama_moe_verify_submitted sub = moe_verify_pending_submit;
-            moe_verify_pending_submit = {};
+        if (moe_cache->verify_tracker().pending_submit.active) {
+            const llama_moe_verify_submitted sub = moe_cache->verify_tracker().pending_submit;
+            moe_cache->verify_tracker().pending_submit = {};
             moe_cache->og_exact_verify_submit(sub.seq_id, sub.token, sub.n_guaranteed, sub.n_total,
                     sub.n_skip_prefix, sub.is_replay);
             if (sub.token != 0) {
-                moe_verify_tx.mark_submitted(sub);
+                moe_cache->verify_tracker().mark_submitted(sub);
             }
         }
     }
@@ -20895,11 +20895,11 @@ bool llama_context::moe_verify_collect(const llama_ubatch & ubatch, const llm_gr
                 rows.push_back(r);
             }
         }
-        auto it = moe_verify_tx.armed_by_seq.find(seq);
-        const bool demand = it == moe_verify_tx.armed_by_seq.end();
+        auto it = moe_cache->verify_tracker().armed_by_seq.find(seq);
+        const bool demand = it == moe_cache->verify_tracker().armed_by_seq.end();
         llama_moe_verify_armed ordinary;
         if (demand) {
-            ordinary.token = moe_verify_tx.next_token++;
+            ordinary.token = moe_cache->verify_tracker().next_token++;
             ordinary.n_total = ordinary.n_guaranteed = (int32_t) rows.size();
         }
         auto & arm = demand ? ordinary : it->second;
@@ -20917,9 +20917,9 @@ bool llama_context::moe_verify_collect(const llama_ubatch & ubatch, const llm_gr
                 return false;
             }
         } else {
-            moe_verify_tx.detached_by_token[arm.token] = { true, seq, arm.token, arm.n_skip_prefix,
+            moe_cache->verify_tracker().detached_by_token[arm.token] = { true, seq, arm.token, arm.n_skip_prefix,
                     arm.n_guaranteed, arm.n_total, arm.is_replay };
-            moe_verify_tx.armed_by_seq.erase(it);
+            moe_cache->verify_tracker().armed_by_seq.erase(it);
         }
     }
     return !batch.empty();
@@ -20933,7 +20933,7 @@ uint64_t llama_context::moe_verify_begin_ex(llama_seq_id seq_id, int32_t n_skip_
     // Blocker #5/#6: arming seq_id returns a fresh monotonic token and never overwrites other sequences.
     // Any uncommitted prior transaction leaked by this SAME seq_id is explicitly cancelled (0 acceptance, NEVER -1).
     std::vector<llama_moe_verify_submitted> leaked;
-    const uint64_t tok = moe_verify_tx.arm_ex(seq_id, n_skip_prefix, n_guaranteed, n_total, is_replay, &leaked);
+    const uint64_t tok = moe_cache->verify_tracker().arm_ex(seq_id, n_skip_prefix, n_guaranteed, n_total, is_replay, &leaked);
     if (!leaked.empty()) {
         if (sched_sync_pending) {
             synchronize();
@@ -20957,7 +20957,7 @@ bool llama_context::moe_verify_commit(llama_seq_id seq_id, uint64_t token, int32
     // Blocker #5/#6: require exact (seq_id, token) match; reject stale/unrelated tokens without disturbing other owners.
     llama_moe_verify_submitted sub;
     llama_moe_verify_submitted rollback;
-    if (!moe_verify_tx.prepare_commit(seq_id, token, n_accepted_rows, sub, rollback)) {
+    if (!moe_cache->verify_tracker().prepare_commit(seq_id, token, n_accepted_rows, sub, rollback)) {
         return false;
     }
     if (!sub.active) {

@@ -10,6 +10,7 @@
 
 struct llama_model;
 struct llama_moe_verify_armed;
+struct llama_moe_verify_tx_tracker;
 struct llama_moe_og_stats;
 
 // keeps recently and repeatedly used experts of host-resident MoE layers in a device buffer
@@ -140,6 +141,7 @@ public:
             int32_t n_skip_prefix = 0, bool is_replay = false);
     bool          og_exact_verify_collect(int32_t seq_id, llama_moe_verify_armed & arm);
     void          og_exact_verify_detach(int32_t seq_id, uint64_t token);
+    llama_moe_verify_tx_tracker & verify_tracker();
     void          og_exact_verify_cancel_all();
     bool          og_stats(int32_t il, llama_moe_og_stats & out);
     bool          og_exact_verify_commit(int32_t seq_id, uint64_t token, int32_t n_accepted_rows);

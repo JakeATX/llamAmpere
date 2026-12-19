@@ -606,6 +606,7 @@ struct llama_moe_cache::impl {
     int32_t og_pf_budget = 0;
     int32_t n_pf = 0; // ping-pong async prefetch slots appended to each bank when ONEGRAPH prefetch is active
     int32_t n_vstage = 0; // fork (NANO-EXACT-PF B5/S1): temporary verify staging slots (0 unless LLAMA_NANO_EXACT_PF_VERIFY=1)
+    llama_moe_verify_tx_tracker verify_tx;
     struct verify_tx_layer {
         uint64_t             tx_gen        = 0;
         int32_t              ig            = -1;
@@ -2574,6 +2575,7 @@ struct llama_moe_cache::impl {
     // retained-range selection, or bank resize. Rolls back & physically materializes any borrowed permanent slots
     // while banks are still active/unsuspended (or shrinks keep_n if already partially suspended).
     void og_exact_verify_cancel_all() {
+        verify_tx.cancel_all();
         if (!submitted_verify_active.load(std::memory_order_acquire) &&
                 !has_pending_verify_tx.load(std::memory_order_acquire) &&
                 !has_detached_verify_tx.load(std::memory_order_acquire)) {
@@ -6005,6 +6007,10 @@ bool llama_moe_cache::og_exact_verify_collect(int32_t seq_id, llama_moe_verify_a
 
 void llama_moe_cache::og_exact_verify_detach(int32_t seq_id, uint64_t token) {
     pimpl->og_exact_verify_detach(seq_id, token);
+}
+
+llama_moe_verify_tx_tracker & llama_moe_cache::verify_tracker() {
+    return pimpl->verify_tx;
 }
 
 void llama_moe_cache::og_exact_verify_cancel_all() {

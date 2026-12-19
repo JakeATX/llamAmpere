@@ -1939,6 +1939,40 @@ int main() {
             llama_free(lctx);
         }
 
+        for (bool keep : { false, true }) {
+            llama_context_params cp = llama_context_default_params();
+            cp.n_ctx = cfg.n_ctx;
+            cp.n_batch = cp.n_ubatch = 16;
+            cp.moe_prefetch = 0;
+            cp.moe_cache_size = 2u * 1024u * 1024u;
+            llama_context * ctx = llama_init_from_model(model, cp);
+            CHECK(ctx && ctx->get_moe_cache());
+            auto * cache = ctx->get_moe_cache();
+            const size_t size = cache->size();
+            const uint64_t token = llama_moe_verify_begin(ctx, 0, 1, 2);
+            std::vector<float> logits;
+            CHECK(token && nemochonk_fixture_decode_batch(ctx, { toks[0], toks[1] }, 0, 0, cfg.n_vocab, logits));
+            CHECK(cache->verify_tracker().submitted.active);
+            if (keep) {
+                cache->suspend_keep(size / 2);
+            } else {
+                cache->suspend();
+            }
+            CHECK(!cache->verify_tracker().submitted.active && cache->verify_tracker().detached_by_token.empty());
+            CHECK(cache->suspended());
+            if (!keep) {
+                CHECK(cache->resize(size));
+            }
+            CHECK(cache->resume());
+            CHECK(!llama_moe_verify_commit(ctx, 0, token, 2));
+            const uint64_t fresh = llama_moe_verify_begin(ctx, 0, 1, 2);
+            CHECK(fresh > token);
+            cache->suspend();
+            CHECK(cache->verify_tracker().armed_by_seq.empty() && cache->resume());
+            CHECK(!llama_moe_verify_commit(ctx, 0, fresh, 0));
+            llama_free(ctx);
+        }
+
         // Force capacity, max_batch and split-ubatch replay through the actual target graph.
         for (int mode : { 0, 1, 2 }) {
             set_env_var("LLAMA_MOE_CACHE_SLOTS", mode == 0 ? "12" : "40");

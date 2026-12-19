@@ -1079,6 +1079,7 @@ int main() {
         CHECK(tx.bind_ubatch(true, true, seq0, 1, 4, true, 10, 30, 128, pend, rej) == 1);
         tx.mark_submitted(pend);
         CHECK(!tx.take_commit(0, tok_old, sub, was_detached));
+        CHECK(!tx.prepare_commit(0, tok_new, 5, sub, det));
         CHECK(tx.submitted.active && tx.submitted.seq_id == 0 && tx.submitted.token == tok_new);
         CHECK(tx.take_commit(0, tok_new, sub, was_detached) && sub.active && sub.token == tok_new);
 
