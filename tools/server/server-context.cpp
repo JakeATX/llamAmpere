@@ -2044,10 +2044,7 @@ struct server_slot {
         stopping_word  = "";
         n_sent_text    = 0;
 
-        if (spec_verify_token != 0) {
-            llama_moe_verify_commit_v2(ctx_tgt, id, spec_verify_token, 0);
-            spec_verify_token = 0;
-        }
+        settle_moe_verify(0);
         if (can_speculate()) {
             spec_draft.clear();
             spec_draft_q.clear();
@@ -2311,6 +2308,16 @@ struct server_slot {
             if (row >= 0 && row < (int32_t) batch.tokens.size()) {
                 batch.tokens[row].token = spec_draft[i];
             }
+        }
+    }
+
+    void settle_moe_verify(int32_t accepted) {
+        const uint64_t token = std::exchange(spec_verify_token, uint64_t(0));
+        if (token && !llama_moe_verify_commit_v2(ctx_tgt, id, token, accepted) && accepted > 0) {
+            SLT_WRN(*this, "MoE cache rejected verification token %llu for %d accepted rows\n",
+                    (unsigned long long) token, accepted);
+            // An incomplete split batch can still own an arm.
+            llama_moe_verify_commit_v2(ctx_tgt, id, token, 0);
         }
     }
 
@@ -14125,10 +14132,7 @@ private:
             }
 
             slot.i_batch = -1;
-            if (slot.spec_verify_token != 0) {
-                llama_moe_verify_commit_v2(ctx_tgt, slot.id, slot.spec_verify_token, 1);
-                slot.spec_verify_token = 0;
-            }
+            slot.settle_moe_verify(1);
 
             if (server_sampled_logit_bad(slot.smpl.get(), slot.stats.n_gen + 1)) {
                 nan_guard_abort(slot);
@@ -14581,10 +14585,7 @@ private:
                         slot.spec_restore_us     += (uint64_t) (ggml_time_us() - t_restore0);
 
                         // Blocker #5/#6: explicitly cancel the rolled-back verify round by its generation token
-                        if (slot.spec_verify_token != 0) {
-                            llama_moe_verify_commit_v2(ctx_tgt, slot.id, slot.spec_verify_token, 0);
-                            slot.spec_verify_token = 0;
-                        }
+                        slot.settle_moe_verify(0);
 
                         return;
                     }
@@ -14766,10 +14767,7 @@ private:
             SLT_DBG(slot, "add accepted tokens: sampled=%d, ids.size=%zu, n_draft=%zu\n", slot.sampled, ids.size(), n_draft);
 
             slot.mem.seq_rm(slot.id, slot.prompt.tokens.pos_next(), -1);
-            if (slot.spec_verify_token != 0) {
-                llama_moe_verify_commit_v2(ctx_tgt, slot.id, slot.spec_verify_token, 1 + (int32_t) n_accepted);
-                slot.spec_verify_token = 0;
-            }
+            slot.settle_moe_verify(1 + (int32_t) n_accepted);
             if (llama_memory_seq_pos_max(llama_get_memory(ctx_tgt), slot.id) + 1 == slot.prompt.tokens.pos_next()) {
                 slot.sj_kvarn_accepted_end = slot.prompt.tokens.pos_next();
             }

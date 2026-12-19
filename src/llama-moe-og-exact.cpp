@@ -1086,13 +1086,14 @@ void llama_moe_og_verify_log_summary(const llama_moe_og_verify_stats & stats) {
     const double   avg_rows     = stats.lookups ? (double) stats.total_rows / (double) stats.lookups : 0.0;
     const double   mib          = (double) stats.copied_bytes / 1048576.0;
     const double   rec_mib      = (double) stats.reconciled_bytes / 1048576.0;
-    LLAMA_LOG_WARN("llama_moe_og_exact: [NANO-EXACT-PF-VERIFY] lookups=%llu avg_rows=%.2f "
+    LLAMA_LOG_WARN("llama_moe_og_exact: [NANO-EXACT-PF-VERIFY] lookups=%llu replay_lookups=%llu avg_rows=%.2f "
             "commits=%llu (accepted_rows=%llu rejected_rows=%llu) "
             "uniq_hits=%llu/%llu (%.2f%%, guar=%llu spec=%llu) "
             "misses=%llu (admit_guar=%llu staged_spec=%llu [%.1f%%] overflow=%llu) "
             "copied_bytes=%llu (%.1f MiB) reconciled=%llu (%.1f MiB) "
             "unsupported_fallback=%llu (width=%llu vstage=%llu graph=%llu other=%llu)\n",
             (unsigned long long) stats.lookups,
+            (unsigned long long) stats.replay_lookups,
             avg_rows,
             (unsigned long long) stats.committed_rounds,
             (unsigned long long) stats.committed_rows,
