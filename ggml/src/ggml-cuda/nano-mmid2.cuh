@@ -28,7 +28,7 @@ extern "C" {
 GGML_BACKEND_API bool     ggml_cuda_nano_mmid2_capable(ggml_backend_t backend);
 GGML_BACKEND_API uint64_t ggml_cuda_nano_mmid2_fire_count(ggml_backend_t backend, int which);
 GGML_BACKEND_API void     ggml_cuda_nano_mmid2_reset_fire_count(ggml_backend_t backend);
-// Test-only override: mode 0 = use env (default), 1 = force ON, -1 = force OFF.
+// Test-only override: mode 0 = use env (default), 1 = force ON, 2 = include test shapes, -1 = force OFF.
 GGML_BACKEND_API void     ggml_cuda_nano_mmid2_set_force(ggml_backend_t backend, int mode);
 #ifdef __cplusplus
 }

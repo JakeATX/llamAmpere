@@ -194,6 +194,7 @@ static nano_mmid2_desc make_valid_desc(ggml_type wt, int64_t K, int64_t M, int64
         d.w_nb1 = (size_t) (K / span) * tb;
         d.w_nb2 = d.w_nb1 * (size_t) M;
     }
+    d.w_nb3 = d.w_nb2 * (size_t) n_exp;
     d.x_nb0 = sizeof(float);
     d.x_nb1 = (size_t) K * sizeof(float);
     d.x_nb2 = d.x_nb1 * (size_t) d.ne11;
@@ -204,7 +205,7 @@ static nano_mmid2_desc make_valid_desc(ggml_type wt, int64_t K, int64_t M, int64
     d.i_nb1 = (size_t) n_ids * sizeof(int32_t);
     d.w_addr = 0x10000u;
     d.w_is_host = false;
-    d.has_src3  = false;
+    d.has_extra_src  = false;
     return d;
 }
 
@@ -213,6 +214,9 @@ static int test_classifier_contract() {
     const nano_mmid2_policy only_mx  = { true, false, true, NANO_MMID2_MXFP4_MAX_TOK_SM86 };
     const nano_mmid2_policy only_aif = { false, true, true, NANO_MMID2_MXFP4_MAX_TOK_SM86 };
     const nano_mmid2_policy aif_off  = { true, true, false, NANO_MMID2_MXFP4_MAX_TOK_SM86 };
+
+    auto experimental = all_on;
+    experimental.test_shapes = true;
 
     // All 8 valid primary routes
     CHECK(nano_mmid2_classify(make_valid_desc(GGML_TYPE_MXFP4,    768, 4096, 512, 10, 1, true),  all_on, true) == NANO_MMID2_ROUTE_MXFP4_SMALL_T1, "mxfp4 small t1");
@@ -226,8 +230,8 @@ static int test_classifier_contract() {
     CHECK(nano_mmid2_classify(make_valid_desc(GGML_TYPE_AIF25_V3, 768, 4096, 512, 10, 8, true),  all_on, true) == NANO_MMID2_ROUTE_AIF25_SMALL_TN, "aif25 small tn");
     CHECK(nano_mmid2_classify(make_valid_desc(GGML_TYPE_AIF25_V3,4096,  768, 512, 10, 1, false), all_on, true) == NANO_MMID2_ROUTE_AIF25_LARGE_T1, "aif25 large t1");
     CHECK(nano_mmid2_classify(make_valid_desc(GGML_TYPE_AIF25_V3,4096,  768, 512, 10, 8, false), all_on, true) == NANO_MMID2_ROUTE_AIF25_LARGE_TN, "aif25 large tn");
-    CHECK(nano_mmid2_classify(make_valid_desc(GGML_TYPE_AIF25_V3_128, 768, 256, 64, 10, 1, true), all_on, true) == NANO_MMID2_ROUTE_AIF25_SMALL_T1, "aif25_128 small t1");
-    CHECK(nano_mmid2_classify(make_valid_desc(GGML_TYPE_AIF25_V3_128,4096, 256, 64, 10, 6, false), all_on, true) == NANO_MMID2_ROUTE_AIF25_LARGE_TN, "aif25_128 large tn");
+    CHECK(nano_mmid2_classify(make_valid_desc(GGML_TYPE_AIF25_V3_128, 768, 4096, 512, 10, 1, true), all_on, true) == NANO_MMID2_ROUTE_AIF25_SMALL_T1, "aif25_128 small t1");
+    CHECK(nano_mmid2_classify(make_valid_desc(GGML_TYPE_AIF25_V3_128,4096, 768, 512, 10, 6, false), all_on, true) == NANO_MMID2_ROUTE_AIF25_LARGE_TN, "aif25_128 large tn");
 
     // Policy isolation
     CHECK(nano_mmid2_classify(make_valid_desc(GGML_TYPE_MXFP4,    768, 4096, 512, 10, 1, true),  only_aif, true) == NANO_MMID2_ROUTE_NONE, "mxfp4 disabled");
@@ -235,32 +239,67 @@ static int test_classifier_contract() {
     CHECK(nano_mmid2_classify(make_valid_desc(GGML_TYPE_AIF25_V3, 768, 4096, 512, 10, 1, true),  aif_off,  true) == NANO_MMID2_ROUTE_NONE, "aif25 master off");
     CHECK(nano_mmid2_classify(make_valid_desc(GGML_TYPE_MXFP4,    768, 4096, 512, 10, 1, true),  aif_off,  true) == NANO_MMID2_ROUTE_MXFP4_SMALL_T1, "mxfp4 unaffected by aif25 master off");
 
+    for (ggml_type type : { GGML_TYPE_MXFP4, GGML_TYPE_AIF25_V3, GGML_TYPE_AIF25_V3_128 }) {
+        for (int ffn : { 1024, 2048, 3072, 4096 }) {
+            auto up   = make_valid_desc(type, 768, ffn, 512, 10, 3, true);
+            auto down = make_valid_desc(type, ffn, 768, 384, 10, 2, false);
+            CHECK(nano_mmid2_classify(up, all_on, true) != NANO_MMID2_ROUTE_NONE, "split up rejected");
+            CHECK(nano_mmid2_classify(down, all_on, true) == NANO_MMID2_ROUTE_NONE, "unmarked bank accepted");
+            down.bucket = true;
+            CHECK(nano_mmid2_classify(down, all_on, true) != NANO_MMID2_ROUTE_NONE, "split bucket down rejected");
+        }
+        auto bank = make_valid_desc(type, 4096, 768, 9001, 10, 4, false);
+        bank.cache_bank = true;
+        CHECK(nano_mmid2_classify(bank, all_on, true) != NANO_MMID2_ROUTE_NONE, "cache bank rejected");
+        bank.cache_bank = false;
+        CHECK(nano_mmid2_classify(bank, all_on, true) == NANO_MMID2_ROUTE_NONE, "arbitrary expert count");
+        CHECK(nano_mmid2_classify(make_valid_desc(type, 768, 4096, 512, 8, 1, true), all_on, true) == NANO_MMID2_ROUTE_NONE, "wrong top k");
+        CHECK(nano_mmid2_classify(make_valid_desc(type, 768, 4096, 512, 10, 1, false), all_on, true) == NANO_MMID2_ROUTE_NONE, "wrong broadcast");
+        CHECK(nano_mmid2_classify(make_valid_desc(type, 768, 1536, 512, 10, 1, true), all_on, true) == NANO_MMID2_ROUTE_NONE, "unvalidated split");
+    }
+    CHECK(nano_mmid2_classify(make_valid_desc(GGML_TYPE_MXFP4, 4096, 1, 512, 10, 1, true), experimental, true) == NANO_MMID2_ROUTE_NONE, "indexed rows");
+    CHECK(nano_mmid2_classify(make_valid_desc(GGML_TYPE_AIF25_V3, 768, 64, 64, 43, 3, true), experimental, true) == NANO_MMID2_ROUTE_NONE, "129 routes");
+    const auto valid = make_valid_desc(GGML_TYPE_MXFP4, 768, 4096, 512, 10, 4, true);
+    for (auto field : { &nano_mmid2_desc::K, &nano_mmid2_desc::M, &nano_mmid2_desc::n_ids, &nano_mmid2_desc::n_exp, &nano_mmid2_desc::n_tok }) {
+        auto d = valid;
+        d.*field = INT64_MAX;
+        CHECK(nano_mmid2_classify(d, experimental, true) == NANO_MMID2_ROUTE_NONE, "oversized dimension");
+    }
+    for (auto field : { &nano_mmid2_desc::i_nb1, &nano_mmid2_desc::x_nb1, &nano_mmid2_desc::x_nb2,
+                        &nano_mmid2_desc::y_nb1, &nano_mmid2_desc::y_nb2, &nano_mmid2_desc::w_nb2 }) {
+        auto d = valid;
+        d.*field = SIZE_MAX - 15;
+        CHECK(nano_mmid2_classify(d, all_on, true) == NANO_MMID2_ROUTE_NONE, "oversized stride");
+        d.*field = 0;
+        CHECK(nano_mmid2_classify(d, all_on, true) == NANO_MMID2_ROUTE_NONE, "overlapping rows");
+    }
+
     // Boundary & rejection checks
-    CHECK(nano_mmid2_classify(make_valid_desc(GGML_TYPE_AIF25_V3, 768, 4096, 512, 16, 8, true), all_on, true) == NANO_MMID2_ROUTE_AIF25_SMALL_TN, "aif25 n_routes=128 ok");
-    CHECK(nano_mmid2_classify(make_valid_desc(GGML_TYPE_AIF25_V3, 768, 4096, 512, 17, 8, true), all_on, true) == NANO_MMID2_ROUTE_NONE, "aif25 n_routes=136 rejected");
-    CHECK(nano_mmid2_classify(make_valid_desc(GGML_TYPE_AIF25_V3, 768, 4096,  10, 10, 8, true), all_on, true) == NANO_MMID2_ROUTE_NONE, "aif25 avg_tok=8.0>6.0 rejected");
-    CHECK(nano_mmid2_classify(make_valid_desc(GGML_TYPE_MXFP4,    768, 4096, 512, 18, 7, true), all_on, true) == NANO_MMID2_ROUTE_MXFP4_SMALL_TN, "mxfp4 n_routes=126 ok");
-    CHECK(nano_mmid2_classify(make_valid_desc(GGML_TYPE_MXFP4,    768, 4096, 512, 19, 7, true), all_on, true) == NANO_MMID2_ROUTE_NONE, "mxfp4 n_routes=133 rejected");
-    CHECK(nano_mmid2_classify(make_valid_desc(GGML_TYPE_MXFP4,    768, 4096, 512,  4, 9, true), all_on, true) == NANO_MMID2_ROUTE_NONE, "n_tok=9 rejected");
-    CHECK(nano_mmid2_classify(make_valid_desc(GGML_TYPE_MXFP4, 768,   33,  16,  4, 1, true), all_on, true) == NANO_MMID2_ROUTE_NONE, "odd M small-K rejected");
-    CHECK(nano_mmid2_classify(make_valid_desc(GGML_TYPE_MXFP4,4096,   33,  16,  4, 1, false),all_on, true) == NANO_MMID2_ROUTE_MXFP4_LARGE_T1, "odd M large-K ok");
-    CHECK(nano_mmid2_classify(make_valid_desc(GGML_TYPE_AIF25_V3, 1536, 64, 16, 4, 1, true), all_on, true) == NANO_MMID2_ROUTE_NONE, "aif25 nch=12 rejected");
-    CHECK(nano_mmid2_classify(make_valid_desc(GGML_TYPE_AIF25_V3, 6144, 48, 16, 4, 4, false),all_on, true) == NANO_MMID2_ROUTE_AIF25_LARGE_TN, "aif25 K=6144 ok");
+    CHECK(nano_mmid2_classify(make_valid_desc(GGML_TYPE_AIF25_V3, 768, 4096, 512, 16, 8, true), experimental, true) == NANO_MMID2_ROUTE_AIF25_SMALL_TN, "aif25 n_routes=128 ok");
+    CHECK(nano_mmid2_classify(make_valid_desc(GGML_TYPE_AIF25_V3, 768, 4096, 512, 17, 8, true), experimental, true) == NANO_MMID2_ROUTE_NONE, "aif25 n_routes=136 rejected");
+    CHECK(nano_mmid2_classify(make_valid_desc(GGML_TYPE_AIF25_V3, 768, 4096,  10, 10, 8, true), experimental, true) == NANO_MMID2_ROUTE_NONE, "aif25 avg_tok=8.0>6.0 rejected");
+    CHECK(nano_mmid2_classify(make_valid_desc(GGML_TYPE_MXFP4,    768, 4096, 512, 18, 7, true), experimental, true) == NANO_MMID2_ROUTE_MXFP4_SMALL_TN, "mxfp4 n_routes=126 ok");
+    CHECK(nano_mmid2_classify(make_valid_desc(GGML_TYPE_MXFP4,    768, 4096, 512, 19, 7, true), experimental, true) == NANO_MMID2_ROUTE_NONE, "mxfp4 n_routes=133 rejected");
+    CHECK(nano_mmid2_classify(make_valid_desc(GGML_TYPE_MXFP4,    768, 4096, 512,  4, 9, true), experimental, true) == NANO_MMID2_ROUTE_NONE, "n_tok=9 rejected");
+    CHECK(nano_mmid2_classify(make_valid_desc(GGML_TYPE_MXFP4, 768,   33,  16,  4, 1, true), experimental, true) == NANO_MMID2_ROUTE_NONE, "odd M small-K rejected");
+    CHECK(nano_mmid2_classify(make_valid_desc(GGML_TYPE_MXFP4,4096,   33,  16,  4, 1, false),experimental, true) == NANO_MMID2_ROUTE_MXFP4_LARGE_T1, "odd M large-K ok");
+    CHECK(nano_mmid2_classify(make_valid_desc(GGML_TYPE_AIF25_V3, 1536, 64, 16, 4, 1, true), experimental, true) == NANO_MMID2_ROUTE_NONE, "aif25 nch=12 rejected");
+    CHECK(nano_mmid2_classify(make_valid_desc(GGML_TYPE_AIF25_V3, 6144, 48, 16, 4, 4, false),experimental, true) == NANO_MMID2_ROUTE_AIF25_LARGE_TN, "aif25 K=6144 ok");
 
     // Alignment, host buffer, src3, strided view, non-contig ids, null data
     {
         auto d = make_valid_desc(GGML_TYPE_MXFP4, 768, 64, 16, 4, 1, true);
         d.w_addr = 0x10008u;
-        CHECK(nano_mmid2_classify(d, all_on, true) == NANO_MMID2_ROUTE_NONE, "unaligned w_addr rejected");
+        CHECK(nano_mmid2_classify(d, experimental, true) == NANO_MMID2_ROUTE_NONE, "unaligned w_addr rejected");
         d.w_addr = 0;
-        CHECK(nano_mmid2_classify(d, all_on, true) == NANO_MMID2_ROUTE_NONE, "null w_addr rejected when required");
-        CHECK(nano_mmid2_classify(d, all_on, false) == NANO_MMID2_ROUTE_MXFP4_SMALL_T1, "null w_addr ok during support check");
+        CHECK(nano_mmid2_classify(d, experimental, true) == NANO_MMID2_ROUTE_NONE, "null w_addr rejected when required");
+        CHECK(nano_mmid2_classify(d, experimental, false) == NANO_MMID2_ROUTE_MXFP4_SMALL_T1, "null w_addr ok during support check");
         d.w_addr = 0x10000u; d.w_is_host = true;
-        CHECK(nano_mmid2_classify(d, all_on, true) == NANO_MMID2_ROUTE_NONE, "host buffer rejected");
-        d.w_is_host = false; d.has_src3 = true;
-        CHECK(nano_mmid2_classify(d, all_on, true) == NANO_MMID2_ROUTE_NONE, "src3 rejected");
-        d.has_src3 = false; d.w_nb2 += 16 * d.w_nb1; d.i_nb1 = 16 * sizeof(int32_t);
-        CHECK(nano_mmid2_classify(d, all_on, true) == NANO_MMID2_ROUTE_MXFP4_SMALL_T1, "strided view + strided ids ok");
+        CHECK(nano_mmid2_classify(d, experimental, true) == NANO_MMID2_ROUTE_NONE, "host buffer rejected");
+        d.w_is_host = false; d.has_extra_src = true;
+        CHECK(nano_mmid2_classify(d, experimental, true) == NANO_MMID2_ROUTE_NONE, "src3 rejected");
+        d.has_extra_src = false; d.w_nb2 += 16 * d.w_nb1; d.w_nb3 = d.w_nb2 * d.n_exp; d.i_nb1 = 16 * sizeof(int32_t);
+        CHECK(nano_mmid2_classify(d, experimental, true) == NANO_MMID2_ROUTE_MXFP4_SMALL_T1, "strided view + strided ids ok");
     }
     return 0;
 }
@@ -284,10 +323,10 @@ static int test_classifier_real_ggml_tensors() {
         { GGML_TYPE_AIF25_V3,     768, 4096, 512, 10, 4, true,  82, NANO_MMID2_ROUTE_AIF25_SMALL_TN },
         { GGML_TYPE_AIF25_V3,    4096,  768, 512, 10, 1, false, 82, NANO_MMID2_ROUTE_AIF25_LARGE_T1 },
         { GGML_TYPE_AIF25_V3,    4096,  768, 512, 10, 4, false, 82, NANO_MMID2_ROUTE_AIF25_LARGE_TN },
-        { GGML_TYPE_AIF25_V3_128, 768,  256,  64, 10, 1, true,  42, NANO_MMID2_ROUTE_AIF25_SMALL_T1 },
-        { GGML_TYPE_AIF25_V3_128, 768,  256,  64, 10, 4, true,  42, NANO_MMID2_ROUTE_AIF25_SMALL_TN },
-        { GGML_TYPE_AIF25_V3_128,4096,  256,  64, 10, 1, false, 42, NANO_MMID2_ROUTE_AIF25_LARGE_T1 },
-        { GGML_TYPE_AIF25_V3_128,4096,  256,  64, 10, 4, false, 42, NANO_MMID2_ROUTE_AIF25_LARGE_TN },
+        { GGML_TYPE_AIF25_V3_128, 768, 4096, 512, 10, 1, true,  42, NANO_MMID2_ROUTE_AIF25_SMALL_T1 },
+        { GGML_TYPE_AIF25_V3_128, 768, 4096, 512, 10, 4, true,  42, NANO_MMID2_ROUTE_AIF25_SMALL_TN },
+        { GGML_TYPE_AIF25_V3_128,4096,  768, 512, 10, 1, false, 42, NANO_MMID2_ROUTE_AIF25_LARGE_T1 },
+        { GGML_TYPE_AIF25_V3_128,4096,  768, 512, 10, 4, false, 42, NANO_MMID2_ROUTE_AIF25_LARGE_TN },
     };
 
     for (const auto & c : cases) {
@@ -308,6 +347,12 @@ static int test_classifier_real_ggml_tensors() {
               "real GGML tensor classify failed for %s K=%lld M=%lld N=%lld nb0=%zu: got %d exp %d",
               ggml_type_name(c.wt), (long long) c.K, (long long) c.M, (long long) c.n_tok,
               as->nb[0], (int) got, (int) c.exp_route);
+
+        for (int i = 3; i < GGML_MAX_SRC; ++i) {
+            out->src[i] = b;
+            CHECK(nano_mmid2_classify(nano_mmid2_desc_from_tensor(out, false), all_on, false) == NANO_MMID2_ROUTE_NONE, "extra operand %d", i);
+            out->src[i] = nullptr;
+        }
 
         if (ggml_is_aif25_v3(c.wt)) {
             // Bogus slab-size nb[0] (1312 or 672) must be rejected

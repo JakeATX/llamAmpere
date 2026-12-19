@@ -16867,6 +16867,9 @@ struct test_mul_mat_id_ai4_pair : public test_mul_mat_id_ai4 {
 // [NANO-MMID2] Routed-expert MUL_MAT_ID correctness, 0-ULP bit-exact A/B, and CUDA-graph replay harness
 // for LLAMA_NANO_MMID2=1 (MXFP4, AIF25_V3, AIF25_V3_128 at N=1..8, routed MoE shapes + edge cases).
 struct test_nano_mmid2 : public test_mul_mat_id {
+    enum class layout { fixture, model, cache, bucket };
+    layout bank = layout::fixture;
+    bool all_skipped = false;
     const bool dup;
     const bool initialize_all;
     const int  expected_fire_idx; // 0..7 expected fire counter index, or -1 if guard must reject
@@ -16915,7 +16918,11 @@ struct test_nano_mmid2 : public test_mul_mat_id {
         : test_mul_mat_id(type_a, GGML_TYPE_F32, n_mats, n_used, b, m, n, k, m_v, ids_offset, skip),
           dup(dup), initialize_all(initialize_all),
           expected_fire_idx(exp_fire_ov == -2 ? compute_expected_fire_idx(type_a, n_mats, n_used, m, n, k) : exp_fire_ov),
-          scale_underflow(scale_underflow) {}
+          scale_underflow(scale_underflow) {
+        if (n_mats == 512) {
+            bank = layout::model;
+        }
+    }
 
     std::string op_desc(ggml_tensor * t) override {
         GGML_UNUSED(t);
@@ -16924,6 +16931,8 @@ struct test_nano_mmid2 : public test_mul_mat_id {
 
     std::string vars() override {
         return test_mul_mat_id::vars() + (dup ? ",dup=1" : "") + (initialize_all ? ",all_experts=1" : "") +
+               (bank == layout::cache ? ",cache=1" : "") + (bank == layout::bucket ? ",bucket=1" : "") +
+               (all_skipped ? ",all_skipped=1" : "") +
                (scale_underflow ? ",scale_underflow=1" : "") +
                ",exp_fire=" + std::to_string(expected_fire_idx);
     }
@@ -16932,6 +16941,11 @@ struct test_nano_mmid2 : public test_mul_mat_id {
 
     ggml_tensor * build_graph(ggml_context * ctx) override {
         out_tensor = test_mul_mat_id::build_graph(ctx);
+        if (bank == layout::cache) {
+            ggml_set_name(out_tensor->src[0], b ? "moe_cache.blk.0.ffn_up_exps.weight" : "moe_cache.blk.0.ffn_down_exps.weight");
+        } else if (bank == layout::bucket) {
+            ggml_set_name(out_tensor->src[0], b ? "blk.0.ffn_up_exps_hot.weight" : "blk.0.ffn_down_exps_cold.weight");
+        }
         return out_tensor;
     }
 
@@ -16975,7 +16989,7 @@ struct test_nano_mmid2 : public test_mul_mat_id {
                 if (skip) {
                     for (int64_t r = 0; r < t->ne[1]; ++r) {
                         for (int64_t i = 0; i < n_used; ++i) {
-                            if ((r * 7 + i) % 3 == 0) {
+                            if (all_skipped || (r * 7 + i) % 3 == 0) {
                                 v[(size_t) (r * t->ne[0] + col_off + i)] = -1;
                             } else if (oob_skip && (r + 3 * i) % 11 == 0) {
                                 v[(size_t) (r * t->ne[0] + col_off + i)] = n_mats;
@@ -17075,7 +17089,7 @@ struct test_nano_mmid2 : public test_mul_mat_id {
         // 1. Check the env-driven initial evaluation just completed by eval().
         const uint64_t env_total = fire_fn(backend, -1);
         const uint64_t env_exp   = (expected_fire_idx >= 0) ? fire_fn(backend, expected_fire_idx) : 0;
-        const bool expect_env_fire = capable && (expected_fire_idx >= 0) && env_master && env_sub && !aif_disabled;
+        const bool expect_env_fire = bank != layout::fixture && capable && (expected_fire_idx >= 0) && env_master && env_sub && !aif_disabled;
         if (expect_env_fire) {
             if (env_exp < 1 || env_total != env_exp) {
                 printf("[NANO_MMID2] env-on fire mismatch: expected idx=%d >=1, got idx=%llu total=%llu ",
@@ -17137,7 +17151,7 @@ struct test_nano_mmid2 : public test_mul_mat_id {
         }
         ggml_backend_tensor_get(out_tensor, out_off.data(), 0, nb);
 
-        force_fn(backend, 1);
+        force_fn(backend, bank == layout::fixture ? 2 : 1);
         reset_fn(backend);
         ggml_backend_ptr peer;
         if (capable && type_a == GGML_TYPE_MXFP4 && n_mats == 512 && n == 1 && b) {
@@ -17187,7 +17201,7 @@ struct test_nano_mmid2 : public test_mul_mat_id {
                 ggml_backend_synchronize(backend);
                 ggml_backend_tensor_get(out_tensor, u_off.data(), 0, nb);
 
-                force_fn(backend, 1);
+                force_fn(backend, bank == layout::fixture ? 2 : 1);
                 reset_fn(backend);
                 ggml_backend_tensor_set(out_tensor, poison.data(), 0, nb);
                 if (ggml_backend_graph_compute(backend, gf_on) != GGML_STATUS_SUCCESS) {
@@ -17382,6 +17396,20 @@ static void add_nano_mmid2_cases(std::vector<std::unique_ptr<test_case>> & cases
             }
         }
     }
+    for (ggml_type t : { GGML_TYPE_MXFP4, GGML_TYPE_AIF25_V3, GGML_TYPE_AIF25_V3_128 }) {
+        auto cache = std::make_unique<test_nano_mmid2>(t, 1025, 10, true, 1024, 3, 768, 0, false, false, true);
+        cache->bank = test_nano_mmid2::layout::cache;
+        cases.emplace_back(std::move(cache));
+        auto bucket = std::make_unique<test_nano_mmid2>(t, 128, 10, false, 768, 2, 2048, 0, false, true);
+        bucket->bank = test_nano_mmid2::layout::bucket;
+        cases.emplace_back(std::move(bucket));
+        auto masked = std::make_unique<test_nano_mmid2>(t, 32, 10, true, 64, 4, 768, 0, false, true);
+        masked->all_skipped = true;
+        cases.emplace_back(std::move(masked));
+    }
+    cases.emplace_back(new test_nano_mmid2(GGML_TYPE_AIF25_V3, 64, 16, true, 64, 8, 768, 0, false, false, true));
+    cases.emplace_back(new test_nano_mmid2(GGML_TYPE_AIF25_V3, 64, 43, true, 64, 3, 768));
+    cases.emplace_back(new test_nano_mmid2(GGML_TYPE_MXFP4, 32, 10, true, 1, 1, 4096, 0, false, false, false, false, -1));
     // 5. Fallback-guard rejection cases (expected_fire_idx = -1: must NEVER fire even under force=+1)
     // MXFP4 N=8 scale-underflow (amax=2^-20) zero-fire + byte-identical MMQ preservation checks (UP & DOWN)
     cases.emplace_back(new test_nano_mmid2(GGML_TYPE_MXFP4,    32, 10, true,  128, 8,  768, 0, false, false, false, false, -1, true));

@@ -60,7 +60,7 @@ static nano_mmid2_desc nano_mmid2_make_desc(const ggml_tensor * dst) {
 static nano_mmid2_policy nano_mmid2_current_policy(int cc, int force) {
     const int mxfp4_max_tok = std::min<int>(NANO_MMID2_MAX_TOK, get_mmvq_mmid_max_batch(GGML_TYPE_MXFP4, cc));
     if (force > 0) {
-        return { true, true, nano_mmid2_aif25_global_on(), mxfp4_max_tok };
+        return { true, true, nano_mmid2_aif25_global_on(), mxfp4_max_tok, force == 2 };
     }
     return {
         nano_mmid2_env_mxfp4(),
@@ -2655,7 +2655,8 @@ bool ggml_cuda_nano_mmid2_try(ggml_backend_cuda_context & ctx, ggml_tensor * dst
     const ggml_tensor * src0 = dst->src[0];
     const ggml_tensor * src1 = dst->src[1];
     const ggml_tensor * ids  = dst->src[2];
-    if (src1->data == nullptr || ids->data == nullptr || dst->data == nullptr) {
+    if (!src1->data || !ids->data || !dst->data ||
+            ((uintptr_t(src1->data) | uintptr_t(ids->data) | uintptr_t(dst->data)) & 3u) != 0) {
         return false;
     }
 

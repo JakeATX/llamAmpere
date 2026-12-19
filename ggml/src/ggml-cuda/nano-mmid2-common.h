@@ -1,7 +1,7 @@
 #pragma once
 
 // Shared host/CPU contract and pure arithmetic/indexing helpers for LLAMA_NANO_MMID2
-// (routed-expert MUL_MAT_ID decode kernels for MXFP4 and AIF25_V3 / AIF25_V3_128 on sm_80+).
+// (routed-expert MUL_MAT_ID decode kernels for MXFP4 and AIF25_V3 / AIF25_V3_128 on sm_86).
 // Zero CUDA runtime dependency so pure-CPU unit tests can verify every invariant directly.
 
 #include "ggml.h"
@@ -10,6 +10,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstdlib>
+#include <cstring>
 
 static constexpr int NANO_MMID2_MAX_TOK         = 8;
 static constexpr int NANO_MMID2_MXFP4_MAX_TOK_SM86 = 7; // matches get_mmvq_mmid_max_batch(MXFP4, sm_86)
@@ -65,6 +66,7 @@ struct nano_mmid2_desc {
     size_t  w_nb0;
     size_t  w_nb1;
     size_t  w_nb2;
+    size_t  w_nb3;
     size_t  x_nb0;
     size_t  x_nb1;
     size_t  x_nb2;
@@ -75,7 +77,9 @@ struct nano_mmid2_desc {
     size_t  i_nb1;
     uintptr_t w_addr;
     bool    w_is_host;
-    bool    has_src3;
+    bool    has_extra_src;
+    bool    cache_bank;
+    bool    bucket;
 };
 
 struct nano_mmid2_policy {
@@ -83,6 +87,7 @@ struct nano_mmid2_policy {
     bool allow_aif25;
     bool aif25_master_on;
     int  mxfp4_max_tok; // <= get_mmvq_mmid_max_batch(GGML_TYPE_MXFP4, cc); e.g. 7 on sm_86
+    bool test_shapes = false;
 };
 
 static inline nano_mmid2_desc nano_mmid2_desc_from_tensor(const ggml_tensor * dst, bool w_is_host) {
@@ -93,7 +98,7 @@ static inline nano_mmid2_desc nano_mmid2_desc_from_tensor(const ggml_tensor * ds
     const ggml_tensor * src0 = dst->src[0];
     const ggml_tensor * src1 = dst->src[1];
     const ggml_tensor * ids  = dst->src[2];
-    if (src0 == nullptr || src1 == nullptr || ids == nullptr) {
+    if (src0 == nullptr || src1 == nullptr || ids == nullptr || ids->ne[2] != 1 || ids->ne[3] != 1) {
         return d;
     }
     d.wtype     = src0->type;
@@ -117,6 +122,7 @@ static inline nano_mmid2_desc nano_mmid2_desc_from_tensor(const ggml_tensor * ds
     d.w_nb0     = src0->nb[0];
     d.w_nb1     = src0->nb[1];
     d.w_nb2     = src0->nb[2];
+    d.w_nb3     = src0->nb[3];
     d.x_nb0     = src1->nb[0];
     d.x_nb1     = src1->nb[1];
     d.x_nb2     = src1->nb[2];
@@ -127,7 +133,13 @@ static inline nano_mmid2_desc nano_mmid2_desc_from_tensor(const ggml_tensor * ds
     d.i_nb1     = ids->nb[1];
     d.w_addr    = reinterpret_cast<uintptr_t>(src0->data);
     d.w_is_host = w_is_host;
-    d.has_src3  = (dst->src[3] != nullptr);
+    for (int i = 3; i < GGML_MAX_SRC; ++i) {
+        d.has_extra_src |= dst->src[i] != nullptr;
+    }
+    d.cache_bank = std::strncmp(src0->name, "moe_cache.", 10) == 0;
+    if (std::memchr(src0->name, 0, sizeof(src0->name))) {
+        d.bucket = std::strstr(src0->name, "_exps_hot.weight") || std::strstr(src0->name, "_exps_cold.weight");
+    }
     return d;
 }
 
@@ -142,7 +154,7 @@ static inline enum nano_mmid2_route nano_mmid2_classify(
         const nano_mmid2_desc & d,
         const nano_mmid2_policy & pol,
         bool require_nonnull_data) {
-    if (d.has_src3 || d.w_is_host) {
+    if (d.has_extra_src || d.w_is_host) {
         return NANO_MMID2_ROUTE_NONE;
     }
     if (d.xtype != GGML_TYPE_F32 || d.ytype != GGML_TYPE_F32 || d.itype != GGML_TYPE_I32) {
@@ -151,25 +163,36 @@ static inline enum nano_mmid2_route nano_mmid2_classify(
     if (d.ne03 != 1 || d.ne13 != 1 || d.ne3 != 1) {
         return NANO_MMID2_ROUTE_NONE;
     }
-    if (d.K <= 0 || d.M <= 0 || d.n_exp <= 0 || d.n_ids <= 0 || d.n_tok <= 0) {
+    if (d.K <= 0 || d.K > 8192 || d.M <= 1 || d.M > 4096 || d.n_exp <= 0 || d.n_exp > 65535 ||
+            d.n_tok <= 0 || d.n_tok > NANO_MMID2_MAX_TOK || d.n_ids <= 0 ||
+            d.n_ids > d.n_exp || d.n_ids > NANO_MMID2_MAX_ROUTES / d.n_tok) {
         return NANO_MMID2_ROUTE_NONE;
     }
-    if (d.ne10 != d.K || d.ne12 != d.n_tok || d.ne0 != d.M || d.ne1 != d.n_ids || d.ne2 != d.n_tok) {
+    if (d.ne10 != d.K || d.ne12 != d.n_tok || d.ne0 != d.M || d.ne1 != d.n_ids || d.ne2 != d.n_tok ||
+            (d.ne11 != 1 && d.ne11 != d.n_ids)) {
         return NANO_MMID2_ROUTE_NONE;
     }
-    if (d.ne11 <= 0 || d.ne11 > d.n_ids) {
+    if (!pol.test_shapes) {
+        // The FFN axis is split across cards for both projections (equal or 1:3 split).
+        const bool up = d.K == 768 && d.ne11 == 1;
+        const bool down = d.M == 768 && d.ne11 == 10;
+        const int64_t ffn = up ? d.M : d.K;
+        const bool bank = d.n_exp == 512 || d.cache_bank || (d.bucket && d.n_exp < 512);
+        if (d.n_ids != 10 || !bank || (!up && !down) ||
+                (ffn != 4096 && ffn != 2048 && ffn != 1024 && ffn != 3072)) {
+            return NANO_MMID2_ROUTE_NONE;
+        }
+    }
+    if (d.x_nb0 != sizeof(float) || d.x_nb1 != sizeof(float) * d.K || d.x_nb2 != d.x_nb1 * d.ne11 ||
+            d.y_nb0 != sizeof(float) || d.y_nb1 != sizeof(float) * d.M || d.y_nb2 != d.y_nb1 * d.n_ids) {
         return NANO_MMID2_ROUTE_NONE;
     }
-    if (d.n_tok > NANO_MMID2_MAX_TOK || d.n_ids * d.n_tok > NANO_MMID2_MAX_ROUTES) {
+    if (d.i_nb0 != sizeof(int32_t) || d.i_nb1 % sizeof(int32_t) != 0 ||
+            d.i_nb1 < sizeof(int32_t) * d.n_ids || d.i_nb1 > 65536 * sizeof(int32_t)) {
         return NANO_MMID2_ROUTE_NONE;
     }
-    if (d.x_nb0 != sizeof(float) || (d.x_nb1 % sizeof(float)) != 0 || (d.x_nb2 % sizeof(float)) != 0) {
-        return NANO_MMID2_ROUTE_NONE;
-    }
-    if (d.y_nb0 != sizeof(float) || (d.y_nb1 % sizeof(float)) != 0 || (d.y_nb2 % sizeof(float)) != 0) {
-        return NANO_MMID2_ROUTE_NONE;
-    }
-    if (d.i_nb0 != sizeof(int32_t) || (d.i_nb1 % sizeof(int32_t)) != 0) {
+    if (d.w_nb2 > INT32_MAX || d.w_nb2 > SIZE_MAX / (size_t) d.n_exp ||
+            d.w_nb3 != d.w_nb2 * (size_t) d.n_exp || d.w_addr > UINTPTR_MAX - d.w_nb3) {
         return NANO_MMID2_ROUTE_NONE;
     }
     if (require_nonnull_data && d.w_addr == 0) {
@@ -190,15 +213,15 @@ static inline enum nano_mmid2_route nano_mmid2_classify(
         }
         const int64_t nb = d.K / NANO_MXFP4_QK;
         const size_t row_bytes = (size_t) nb * NANO_MXFP4_BLK_BYTES;
-        if (d.w_nb0 != NANO_MXFP4_BLK_BYTES || d.w_nb1 != row_bytes || d.w_nb2 < row_bytes * (size_t) d.M) {
+        if (d.w_nb0 != NANO_MXFP4_BLK_BYTES || d.w_nb1 != row_bytes || d.w_nb2 < row_bytes * (size_t) d.M || d.w_nb2 % row_bytes != 0) {
             return NANO_MMID2_ROUTE_NONE;
         }
         // Small-K path: K in {256, 512, 768, 1024, 1280, 1536, 1792} (nb < 64, nb % 8 == 0, even M -> 2*row_bytes % 16 == 0)
-        if (nb < NANO_MXFP4_SM_MAX_NB && (nb % 8) == 0 && (d.M % 2) == 0 && d.M <= 65535 * 32) {
+        if (nb < NANO_MXFP4_SM_MAX_NB && (nb % 8) == 0 && (d.M % 2) == 0) {
             return d.n_tok == 1 ? NANO_MMID2_ROUTE_MXFP4_SMALL_T1 : NANO_MMID2_ROUTE_MXFP4_SMALL_TN;
         }
         // Large-K path: K >= 2048, K % 512 == 0 (nb >= 64, nb % 16 == 0 -> row_bytes % 16 == 0, any M)
-        if (nb >= NANO_MXFP4_LG_MIN_NB && (nb % 16) == 0 && d.M <= 65535 * 8) {
+        if (nb >= NANO_MXFP4_LG_MIN_NB && (nb % 16) == 0) {
             return d.n_tok == 1 ? NANO_MMID2_ROUTE_MXFP4_LARGE_T1 : NANO_MMID2_ROUTE_MXFP4_LARGE_TN;
         }
         return NANO_MMID2_ROUTE_NONE;
@@ -228,14 +251,10 @@ static inline enum nano_mmid2_route nano_mmid2_classify(
         }
         const size_t row_b  = (size_t) (d.K / span) * type_b; // == ((K / span) * span_b) / 16
         const size_t exp_b  = row_b * (size_t) d.M;
-        if (d.w_nb0 != type_b || d.w_nb1 != row_b || d.w_nb2 < exp_b) {
+        if (d.w_nb0 != type_b || d.w_nb1 != row_b || d.w_nb2 < exp_b || d.w_nb2 % span_b != 0) {
             return NANO_MMID2_ROUTE_NONE;
         }
         const int64_t nch = d.K / AIF25_V3_CHUNK_K;
-        const int64_t ng  = d.M / AIF25_V3_SLAB_ROWS;
-        if (ng > 65535) {
-            return NANO_MMID2_ROUTE_NONE;
-        }
         // Small-K path: nch in {4, 6, 8} (e.g. K=512, 768, 1024; 1 warp per chunk, multi-slab up to 4)
         if (nch == 4 || nch == 6 || nch == 8) {
             return d.n_tok == 1 ? NANO_MMID2_ROUTE_AIF25_SMALL_T1 : NANO_MMID2_ROUTE_AIF25_SMALL_TN;
