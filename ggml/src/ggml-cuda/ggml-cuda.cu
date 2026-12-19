@@ -13675,6 +13675,12 @@ static void * ggml_cuda_g15_claim_q8(ggml_backend_cuda_context & ctx, const ggml
                                      const ggml_tensor * act, ggml_type & q8_type, const ggml_cgraph * look_graph,
                                      const int look_skip_begin, const int look_skip_end) {
     q8_type = GGML_TYPE_COUNT;
+    // The q8_1 emit is a second, opt-in switch: the shared q8 cache has no content version, and several consumers
+    // (K4A, KQTC, BF16_DET, ...) quantize privately, so a stale-cache proof per consumer path is still open (Astra r1-r6).
+    static const bool q8_emit = [] { const char * e = getenv("LLAMA_G15_FUSE_Q8"); return e && *e && atoi(e) != 0; }();
+    if (!q8_emit) {
+        return nullptr;
+    }
     // the consumer must be the very next node: the q8 cache has no content version, so no write may sit in between
     if (i_act + 1 >= cgraph->n_nodes || cgraph->nodes[i_act + 1]->op != GGML_OP_MUL_MAT || cgraph->nodes[i_act + 1]->src[1] != act ||
             (cgraph->nodes[i_act + 1]->flags & GGML_TENSOR_FLAG_COMPUTE) == 0 ||
