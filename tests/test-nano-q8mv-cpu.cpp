@@ -107,6 +107,24 @@ static void test_normq_gallocr_alias_repro() {
         ggml_gallocr_free(galloc);
     }
 
+    // SHOULD-FIX 1: verify decoupled stage-2 reference graph using independent FP32 leaves
+    // contains ONLY the 2 MUL_MATs and CONCAT (3 nodes, zero norm producers), unlike feeding
+    // n0/n1 directly which recursively re-pulls their RMS_NORM+MUL producers (7 nodes).
+    {
+        ggml_init_params s2p = { ggml_tensor_overhead() * 16 + ggml_graph_overhead_custom(16, false), nullptr, true };
+        ggml_context_ptr s2ctx(ggml_init(s2p));
+        NANO_CHECK(s2ctx != nullptr);
+        ggml_tensor * ln0  = ggml_new_tensor_2d(s2ctx.get(), GGML_TYPE_F32, K, 1);
+        ggml_tensor * ln1  = ggml_new_tensor_2d(s2ctx.get(), GGML_TYPE_F32, K, 1);
+        ggml_tensor * ry0  = ggml_mul_mat(s2ctx.get(), w0, ln0);
+        ggml_tensor * ry1  = ggml_mul_mat(s2ctx.get(), w1, ln1);
+        ggml_tensor * rout = ggml_concat(s2ctx.get(), ry0, ry1, 0);
+        ggml_cgraph * cg2  = ggml_new_graph_custom(s2ctx.get(), 16, false);
+        ggml_build_forward_expand(cg2, rout);
+        NANO_CHECK(ggml_graph_n_nodes(cg2) == 3);
+        NANO_CHECK(ggml_graph_node(cg2, 0) == ry0 && ggml_graph_node(cg2, 1) == ry1 && ggml_graph_node(cg2, 2) == rout);
+    }
+
     ggml_backend_free(cpu);
 }
 

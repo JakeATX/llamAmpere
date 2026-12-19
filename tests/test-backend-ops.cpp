@@ -15956,8 +15956,9 @@ struct test_nano_q8mv_normq_alias : public test_case {
         }
 
         // Two-stage unaliased reference on the same backend: stage 1 runs only the two RMS_NORM+MUL pairs
-        // (no MUL_MAT so NORMQ cannot fire), stage 2 runs standalone y0=w0*n0, y1=w1*n1, concat.
-        // Because the rejected aliased graph executes the exact same kernels sequentially, bytes must match.
+        // (no MUL_MAT so NORMQ cannot fire), copies the normalized outputs into independent FP32 leaves,
+        // and stage 2 runs ONLY standalone y0=w0*ln0, y1=w1*ln1, concat (asserting exactly 3 nodes and
+        // zero norm producers so single-product NORMQ can never fire in stage 2).
         std::vector<uint8_t> ref_bytes(ggml_nbytes(out));
         {
             ggml_init_params s1p = { ggml_tensor_overhead() * 16 + ggml_graph_overhead_custom(16, false), nullptr, true };
@@ -15974,21 +15975,49 @@ struct test_nano_q8mv_normq_alias : public test_case {
                 return false;
             }
             ggml_backend_synchronize(backend);
+            std::vector<float> h_rn0((size_t) k), h_rn1((size_t) k);
+            ggml_backend_tensor_get(rn0, h_rn0.data(), 0, h_rn0.size() * sizeof(float));
+            ggml_backend_tensor_get(rn1, h_rn1.data(), 0, h_rn1.size() * sizeof(float));
 
             ggml_init_params s2p = { ggml_tensor_overhead() * 16 + ggml_graph_overhead_custom(16, false), nullptr, true };
             ggml_context_ptr s2ctx(ggml_init(s2p));
-            ggml_tensor * ry0  = ggml_mul_mat(s2ctx.get(), w0, rn0);
-            ggml_tensor * ry1  = ggml_mul_mat(s2ctx.get(), w1, rn1);
+            ggml_tensor * ln0  = ::ggml_new_tensor_2d(s2ctx.get(), GGML_TYPE_F32, k, 1);
+            ggml_tensor * ln1  = ::ggml_new_tensor_2d(s2ctx.get(), GGML_TYPE_F32, k, 1);
+            ggml_tensor * ry0  = ggml_mul_mat(s2ctx.get(), w0, ln0);
+            ggml_tensor * ry1  = ggml_mul_mat(s2ctx.get(), w1, ln1);
             ggml_tensor * rout = ggml_concat(s2ctx.get(), ry0, ry1, 0);
             ggml_cgraph * cg2  = ggml_new_graph_custom(s2ctx.get(), 16, false);
             ggml_build_forward_expand(cg2, rout);
+            if (ggml_graph_n_nodes(cg2) != 3 ||
+                    ggml_graph_node(cg2, 0) != ry0 ||
+                    ggml_graph_node(cg2, 1) != ry1 ||
+                    ggml_graph_node(cg2, 2) != rout) {
+                ggml_gallocr_free(galloc);
+                printf("[NANO_Q8MV:normq_alias] stage-2 reference graph unexpected topology (n_nodes=%d) ",
+                       ggml_graph_n_nodes(cg2));
+                return false;
+            }
             ggml_backend_buffer_ptr s2buf(ggml_backend_alloc_ctx_tensors(s2ctx.get(), backend));
-            if (!s2buf || ggml_backend_graph_compute(backend, cg2) != GGML_STATUS_SUCCESS) {
+            if (!s2buf) {
+                ggml_gallocr_free(galloc);
+                printf("[NANO_Q8MV:normq_alias] stage-2 reference alloc failed ");
+                return false;
+            }
+            ggml_backend_tensor_set(ln0, h_rn0.data(), 0, h_rn0.size() * sizeof(float));
+            ggml_backend_tensor_set(ln1, h_rn1.data(), 0, h_rn1.size() * sizeof(float));
+            const int64_t nq_ref0 = fc(backend, "ink_normq");
+            const int64_t nn_ref0 = fc(backend, "nano_q8mv_normq");
+            if (ggml_backend_graph_compute(backend, cg2) != GGML_STATUS_SUCCESS) {
                 ggml_gallocr_free(galloc);
                 printf("[NANO_Q8MV:normq_alias] stage-2 reference compute failed ");
                 return false;
             }
             ggml_backend_synchronize(backend);
+            if (fc(backend, "ink_normq") != nq_ref0 || fc(backend, "nano_q8mv_normq") != nn_ref0) {
+                ggml_gallocr_free(galloc);
+                printf("[NANO_Q8MV:normq_alias] NORMQ unexpectedly fired in stage-2 reference ");
+                return false;
+            }
             ggml_backend_tensor_get(rout, ref_bytes.data(), 0, ref_bytes.size());
         }
 
