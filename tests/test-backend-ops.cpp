@@ -17285,7 +17285,7 @@ struct test_nano_q8mv_graph_opt : public test_case {
 };
 
 // Helper: fills a K=256 (or K>=256) Q8_0 weight and F32 activation with the exact three-way
-// arithmetic discriminator from Astra round 5 Blocker 6:
+// arithmetic discriminator between Q8A16, stock Q8_0 MMVQ, and Nano A:
 //   x = (127.0f, 0.5f, 0, ...)
 //   w row r block 0: scale d = 1.0f (FP16 0x3C00), qs[1] = 1, all others 0
 // Expected exact outputs:

@@ -17,7 +17,7 @@ static bool nc_gdp_fused_requested() {
 }
 
 static bool nc_is_nano_variant(const llama_hparams & hparams) {
-    // Structural fingerprint of Mistral 5 NemoChonk Nano (excludes Flash, which has
+    // Structural fingerprint of NemoChonk Nano (excludes Flash, which has
     // 8 indexer heads and larger hidden/layer/SSM geometry, and any unrelated variant).
     return hparams.n_embd == 3072 &&
            hparams.n_layer() == 40 &&

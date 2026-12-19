@@ -679,7 +679,7 @@ static void test_activation_quant_non_bit_identity() {
     NANO_CHECK(q8mv_dot != q8a16_dot);
 }
 
-// BLOCKER 1 (Astra round 5): exact planar Q8_0 view counterexample vs BF16_DET.
+// Exact planar Q8_0 view counterexample vs BF16_DET (K=3072, M=512 base -> +272 B, M=64 view).
 // Base K=3072, M=512 (>256 row BF16_DET repack exclusion) is repacked to planar Q8P;
 // a contiguous K=3072, M=64 view at +272 B (16B-aligned, non-row-aligned) must classify as
 // INCOMPAT and be rejected by BF16_DET modes 3/8/9 (using q8p_touches, not !q8p_is_planar),
@@ -767,7 +767,7 @@ static void test_blocker1_planar_q8p_bf16_det_counterexample() {
     NANO_CHECK( ggml_bf16_det_q8_weight_allowed(3, w_plain, st_plain));
 }
 
-// BLOCKER 2 (Astra round 5): generic linear ggml_can_fuse() fails on {MUL_MAT, MUL_MAT, GLU}
+// Generic linear ggml_can_fuse() fails on {MUL_MAT, MUL_MAT, GLU}
 // because mu does not consume mg; the production matcher uses ggml_can_fuse_subgraph() with
 // output {start + 2}, which accepts the branching GLU topology.
 static void test_blocker2_glu_branching_subgraph_matcher() {
@@ -808,7 +808,7 @@ static void test_blocker2_glu_branching_subgraph_matcher() {
     NANO_CHECK( ggml_can_fuse_subgraph(cg, start, { GGML_OP_MUL_MAT, GGML_OP_MUL_MAT, GGML_OP_GLU }, { start + 2 }));
 }
 
-// BLOCKER 4 (Astra round 5): resolved Nano provenance fingerprint for CUDA graph / whole-graph reuse.
+// Resolved Nano provenance fingerprint for CUDA graph / whole-graph reuse.
 // Verifies every provenance mutation at unchanged tensor addresses changes the provenance byte:
 // interior <-> shared head without ALLOW <-> shared head with ALLOW <-> unmarked <-> view_src root
 // mutation <-> buffer usage (WEIGHTS vs COMPUTE) <-> weight type change.
@@ -894,7 +894,7 @@ static void test_blocker4_graph_provenance_fingerprint() {
     NANO_CHECK(p_f16 != p_interior);
 }
 
-// BLOCKER 6 (Astra round 5): exact three-way arithmetic discriminator between
+// Exact three-way arithmetic discriminator between
 // Q8A16 (FP32 activation -> 0.5f), Stock Q8_0 MMVQ (roundf ties away from zero -> 1.0f),
 // and Nano A (1.5*2^23 FMA magic bias ties-to-even -> 0.0f) on K=256 with x=(127, 0.5, 0, ...).
 static void test_blocker6_three_way_rounding_discriminator() {
@@ -929,7 +929,7 @@ static void test_blocker6_three_way_rounding_discriminator() {
     NANO_CHECK((int8_t) std::roundf(1.5f * inv_dx) == 2 && magic_i8(1.5f, inv_dx) == 2);
 }
 
-// SHOULD-FIX 5 (Astra round 5): natural FP32 alignment contract for raw dst/partials (keeping odd-row
+// Natural FP32 alignment contract for raw dst/partials (keeping odd-row
 // concat offsets legal) and fail-closed compiled-arch guard when __CUDA_ARCH_LIST__ is unavailable.
 static void test_shouldfix5_alignment_and_compiled_arch_contract() {
     static_assert(alignof(float) == 4, "expected 4-byte float alignment");
