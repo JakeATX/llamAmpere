@@ -19541,7 +19541,8 @@ struct test_inkrouter_mm : public test_case {
 // Strict runs target sm_80+ builds with the narrow MMVF route enabled for all eight widths.
 static bool moe_small_require(const char * flag) {
     const char * value = getenv(flag);
-    return getenv("GGML_TEST_MOE_SMALL_STRICT") && value && atoi(value) != 0;
+    const char * strict = getenv("GGML_TEST_MOE_SMALL_STRICT");
+    return strict && atoi(strict) != 0 && value && atoi(value) != 0;
 }
 
 // Paired rows tie both the dot product and selection bias. The ordered id hash must include the lower id first.
@@ -19560,6 +19561,9 @@ struct test_router_f32 : public test_case {
     int graph_replays() override { return getenv("GGML_TEST_BACKEND_REPLAY") ? 4 : 1; }
     int round = 0;
     const char * required_fusion() override {
+        if (moe_small_require("GGML_TEST_REQUIRE_GRAPH_REPLAY")) {
+            return "cuda_graph_replays";
+        }
         if (moe_small_require("GGML_CUDA_ROUTERT_V2") && ncols != 2176) {
             return "router_f32";
         }
@@ -19644,6 +19648,9 @@ struct test_moe_reduce_par : public test_case {
     int graph_replays() override { return getenv("GGML_TEST_BACKEND_REPLAY") ? 4 : 1; }
     int round = 0;
     const char * required_fusion() override {
+        if (moe_small_require("GGML_TEST_REQUIRE_GRAPH_REPLAY")) {
+            return "cuda_graph_replays";
+        }
         return moe_small_require("GGML_CUDA_MOE_REDUCE_PAR") ? "moe_reduce_par" : nullptr;
     }
     bool dump_hash() override { return true; }
