@@ -215,6 +215,7 @@
 #include "ggml-cuda/head2.cuh"
 #include "ggml-cuda/hotcold-head.cuh"
 #include "ggml-cuda/moe-onegraph.cuh"
+#include "ggml-moe-onegraph.h"
 #include "ggml-cuda/moe-og-exact.cuh"
 #include "ggml-cuda/elastic-buf.cuh"
 #include "ggml-cuda/prefill-glue.cuh"
@@ -23388,6 +23389,8 @@ static void ggml_cuda_shexp_side_events_ensure(const ggml_backend_cuda_context *
 
 static std::atomic<size_t> g_cuda_aux_last_runs{0};
 static std::atomic<uint64_t> g_cuda_graph_replays{0};
+static thread_local bool g_track_og_replays = false;
+static thread_local uint64_t g_og_replays[GGML_MOE_OG_MODE_EXACT_VERIFY + 1] = {};
 #if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
 static thread_local bool g_cuda_test_aux_global_capture = false;
 #endif
@@ -24920,6 +24923,17 @@ static bool ggml_cuda_graph_evaluate_and_capture(
         if (!cuda_graph_update_required) {
             cuda_ctx->fusion_stats.cuda_graph_replays++;   // a launch with no host-side op code run this eval
             g_cuda_graph_replays.fetch_add(1, std::memory_order_relaxed);
+            if (g_track_og_replays) {
+                for (int i = 0; i < cgraph->n_nodes; ++i) {
+                    const ggml_tensor * node = cgraph->nodes[i];
+                    if (node->op == GGML_OP_MOE_OG_SLOTS && (node->flags & GGML_TENSOR_FLAG_COMPUTE)) {
+                        const int mode = node->op_params[5];
+                        if (mode >= GGML_MOE_OG_MODE_EXACT_BEGIN && mode <= GGML_MOE_OG_MODE_EXACT_VERIFY) {
+                            ++g_og_replays[mode];
+                        }
+                    }
+                }
+            }
         }
         ggml_cuda_moe_cache_device_graph_record(cuda_ctx->device, cuda_graph_update_required, cgraph);
 #else
@@ -28344,6 +28358,12 @@ static void * ggml_backend_cuda_reg_get_proc_address(ggml_backend_reg_t reg, con
     }
     if (strcmp(name, "ggml_cuda_dflash2_sel_fire_count") == 0) {
         return (void *) ggml_cuda_dflash2_sel_fire_count;
+    }
+    if (strcmp(name, "ggml_cuda_moe_og_replay_count") == 0) {
+        return (void *) +[](int mode) -> uint64_t {
+            g_track_og_replays = true;
+            return mode >= 0 && mode <= GGML_MOE_OG_MODE_EXACT_VERIFY ? g_og_replays[mode] : 0;
+        };
     }
     if (strcmp(name, "ggml_cuda_graph_replay_count") == 0) {
         return (void *) +[]() -> uint64_t {

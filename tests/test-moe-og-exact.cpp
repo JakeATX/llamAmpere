@@ -464,7 +464,9 @@ int main() {
         ggml_backend_reg_get_proc_address(reg, "ggml_backend_cuda_moe_og_exact_sync");
     auto replay_count = (uint64_t (*)())
         ggml_backend_reg_get_proc_address(reg, "ggml_cuda_graph_replay_count");
-    if (!host_alias || !host_alias_v2 || !v2_unbind || !proto_info_v2 || !exact_sync || !replay_count) {
+    auto og_replays = (uint64_t (*)(int))
+        ggml_backend_reg_get_proc_address(reg, "ggml_cuda_moe_og_replay_count");
+    if (!og_replays || !host_alias || !host_alias_v2 || !v2_unbind || !proto_info_v2 || !exact_sync || !replay_count) {
         fprintf(stderr, "FAIL: CUDA backend missing ONEGRAPH v2 / exact-PF / graph replay symbols\n");
         ggml_backend_free(main_b);
         return 1;
@@ -682,6 +684,8 @@ int main() {
         uint64_t cand_replays_p1 = 0;
         ggml_moe_og_exact_stats st_p1 = {};
         {
+            ggml_backend_t profile_b = ggml_backend_dev_init(dev, nullptr);
+            CHECK(profile_b != nullptr);
             ggml_init_params gp = { 24 * ggml_tensor_overhead() + ggml_graph_overhead(), nullptr, true };
             ggml_context * gctx = ggml_init(gp);
             ggml_tensor * beg  = h_ex.og->exact_begin(gctx, ids_t, 2, 2, T_SLOTS, T_USED, h_ex.banks[0]);
@@ -705,7 +709,7 @@ int main() {
             for (int r = 100; r < ROUNDS; ++r) {
                 ggml_backend_tensor_set(ids_t, round_ids[r].data(), 0, ggml_nbytes(ids_t));
                 h_ex.og->prepare();
-                CHECK(ggml_backend_graph_compute(main_b, gf) == GGML_STATUS_SUCCESS);
+                CHECK(ggml_backend_graph_compute(profile_b, gf) == GGML_STATUS_SUCCESS);
                 ggml_backend_tensor_get(wait, got_s.data(), 0, ggml_nbytes(wait));
                 ggml_backend_tensor_get(rows, got_r.data(), 0, ggml_nbytes(rows));
                 CHECK(got_s == ref_slots_all[r]);
@@ -715,6 +719,7 @@ int main() {
             h_ex.og->quiesce();
             h_ex.og->check_result();
             CHECK(h_ex.og->get_exact_stats(st_p1));
+            ggml_backend_free(profile_b);
             ggml_gallocr_free(ga);
             ggml_free(gctx);
         }
@@ -1075,7 +1080,9 @@ int main() {
 
             std::vector<int32_t> h_ids(T_USED);
             std::vector<float> got_u((size_t) T_USED * DIM), got_d((size_t) T_USED * DIM);
-            const uint64_t rep0 = replay_count();
+            const uint64_t before_begin = og_replays(GGML_MOE_OG_MODE_EXACT_BEGIN);
+            const uint64_t before_up    = og_replays(GGML_MOE_OG_MODE_EXACT_WAIT_UP);
+            const uint64_t before_down  = og_replays(GGML_MOE_OG_MODE_EXACT_WAIT_DOWN);
             for (int r = 0; ok && r < 20; ++r) {
                 make_top10(r + seed_off, 0, T_EXP, T_USED, h_ids.data());
                 ggml_backend_tensor_set(ids_t, h_ids.data(), 0, ggml_nbytes(ids_t));
@@ -1095,13 +1102,17 @@ int main() {
                     }
                 }
             }
-            out_replays = replay_count() - rep0;
+            out_replays = og_replays(GGML_MOE_OG_MODE_EXACT_BEGIN) - before_begin;
+            const uint64_t up   = og_replays(GGML_MOE_OG_MODE_EXACT_WAIT_UP) - before_up;
+            const uint64_t down = og_replays(GGML_MOE_OG_MODE_EXACT_WAIT_DOWN) - before_down;
+            printf("split after %s replays begin=%llu up=%llu down=%llu\n", cut_after_begin ? "begin" : "up",
+                    (unsigned long long) out_replays, (unsigned long long) up, (unsigned long long) down);
             h.og->quiesce();
             h.og->check_result();
             ggml_moe_og_exact_stats st = {};
             ok = ok && h.og->get_exact_stats(st);
             ok = ok && (st.layers_begun == 20 && st.exact_hits == st.misses && st.copied_experts == st.misses && st.errors == 0);
-            ok = ok && check_replays(out_replays);
+            ok = ok && check_replays(out_replays) && check_replays(up) && check_replays(down);
 
             ggml_backend_sched_free(sched);
             ggml_free(gctx);
@@ -1538,7 +1549,6 @@ int main() {
             ref_lru.slot_map[0] = ref_sm[0].data();
             auto no_cpu = [](size_t) { return (size_t) 0; };
 
-            uint64_t verify_replays = 0;
             uint32_t rng = 0x77112233u ^ (uint32_t) (cfg * 99991);
             auto next_u32 = [&]() {
                 rng ^= rng << 13; rng ^= rng >> 17; rng ^= rng << 5;
@@ -1571,7 +1581,7 @@ int main() {
                 std::vector<int32_t> dm(V_EXP);
                 std::vector<float>   bank_got((size_t) (V_SLOTS + V_VSTAGE) * V_DIM);
 
-                const uint64_t rep0 = replay_count();
+                const uint64_t rep0 = og_replays(GGML_MOE_OG_MODE_EXACT_VERIFY);
                 for (int r = 0; r < n_rounds; ++r) {
                     for (int row = 0; row < width; ++row) {
                         for (int k = 0; k < V_USED; ++k) {
@@ -1615,13 +1625,14 @@ int main() {
                         }
                     }
                 }
-                verify_replays += (replay_count() - rep0);
+                const uint64_t verify_replays = og_replays(GGML_MOE_OG_MODE_EXACT_VERIFY) - rep0;
+                printf("verify width=%d graph replays=%llu\n", width, (unsigned long long) verify_replays);
+                CHECK(check_replays(verify_replays));
                 ggml_gallocr_free(ga);
                 ggml_free(gctx);
                 ggml_backend_buffer_free(bi);
                 ggml_free(ctx_i);
             }
-            CHECK(check_replays(verify_replays));
         }
         // Alternate verify and both replay variants with identical dimensions.
         {
@@ -1679,9 +1690,9 @@ int main() {
                     };
                     ggml_backend_tensor_set(vids_t, q, 0, sizeof(q));
                     h.og->prepare();
-                    const uint64_t r0 = replay_count();
+                    const uint64_t r0 = og_replays(GGML_MOE_OG_MODE_EXACT_VERIFY);
                     CHECK(ggml_backend_graph_compute(main_b, gfs[c]) == GGML_STATUS_SUCCESS);
-                    variant_replays[c] += (replay_count() - r0);
+                    variant_replays[c] += (og_replays(GGML_MOE_OG_MODE_EXACT_VERIFY) - r0);
 
                     ggml_backend_tensor_get(vrows[c], got_r.data(), 0, ggml_nbytes(vrows[c]));
                     for (int i = 0; i < 8; ++i) {
