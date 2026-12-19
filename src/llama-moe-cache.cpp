@@ -609,7 +609,7 @@ struct llama_moe_cache::impl {
     std::vector<int32_t> verify_rows;
     size_t verify_lookups = 0;
     size_t verify_promotions = 0;
-    std::vector<llama_moe_verify_routes> verify_routes;
+    std::vector<llama_moe_cache_verify_routes> verify_routes;
     int32_t og_pf_k = 0;
     int32_t og_pf_budget = 0;
     int32_t n_pf = 0; // ping-pong async prefetch slots appended to each bank when ONEGRAPH prefetch is active
@@ -5822,7 +5822,7 @@ bool llama_moe_cache::test_rejected_resize() {
     lru.init(1, 4, 3);
     lru.slot_map[0] = slots;
     lru.crf[2] = 8.0f; // evicted before, now refilled speculatively
-    const llama_moe_verify_routes routes = { 0, 1, { 0, 1, 2 }, { -1, 1, 2 } };
+    const llama_moe_cache_verify_routes routes = { 0, 1, { 0, 1, 2 }, { -1, 1, 2 } };
     size_t hits = 0;
     if (!lru.plan(0, routes.ids.data(), 3, 3, 1, 0, [](size_t) { return size_t(0); },
                   cache.fills, cache.cpu, hits, true, 0, nullptr, routes.rows.data())) {

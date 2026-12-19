@@ -344,7 +344,7 @@ static void test_auto_allowed() {
 }
 static void test_verify_routes() {
     // The root already counted, one fully masked row, a repeated expert, and a rejected suffix.
-    const llama_moe_verify_routes routes = { 7, 3, { 0, 1, -1,   1, 1, 2,   -1, 4, -1,   2, 3, -1 }, { -1, 1, 2, 3 } };
+    const llama_moe_cache_verify_routes routes = { 7, 3, { 0, 1, -1,   1, 1, 2,   -1, 4, -1,   2, 3, -1 }, { -1, 1, 2, 3 } };
     for (int kept = 1; kept <= 4; ++kept) {
         int clock = 1;
         int hits[4] = { 1, 1, 0, 0 };
@@ -356,8 +356,8 @@ static void test_verify_routes() {
     routes.accept(0, 9, 4, [](int) { CHECK(false); }, [] { CHECK(false); });
 
     // Two slots in reverse order and a continuation in a separate ubatch.
-    const llama_moe_verify_routes mixed = { 7, 1, { 0, 1, 2, 3, 4 }, { -1, 4, 5, -1, 1 } };
-    const llama_moe_verify_routes tail  = { 7, 1, { 5 }, { 2 } };
+    const llama_moe_cache_verify_routes mixed = { 7, 1, { 0, 1, 2, 3, 4 }, { -1, 4, 5, -1, 1 } };
+    const llama_moe_cache_verify_routes tail  = { 7, 1, { 5 }, { 2 } };
     std::vector<int> promoted;
     int ticks = 0;
     for (const auto * r : { &mixed, &tail }) {

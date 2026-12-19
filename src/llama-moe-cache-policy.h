@@ -47,7 +47,7 @@
 struct ggml_tensor;
 
 // fork: each row is its original batch index, or -1 for an already confirmed row (including each slot's root).
-struct llama_moe_verify_routes {
+struct llama_moe_cache_verify_routes {
     int32_t layer;
     int32_t used;
     std::vector<int32_t> ids;
