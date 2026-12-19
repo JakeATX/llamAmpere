@@ -21,3 +21,6 @@ void * ggml_backend_cuda_moe_og_host_alias(ggml_backend_t backend, void * ptr, s
 // Bind/unbind the host prefetch ring pointer for a ring device address so op_mode == 1 never
 // dereferences ring_dev on the host (required on WDDM when ring_dev != ring).
 void ggml_backend_cuda_moe_og_pf_bind(void * ring_dev, void * pf_host);
+
+// S5: report backend-compiled ONEGRAPH protocol version and struct sizes to prevent mismatched-DLL silent corruption.
+void ggml_backend_cuda_moe_og_proto_info(uint32_t * version, size_t * rec_size, size_t * ring_size, size_t * ctrl_bytes);

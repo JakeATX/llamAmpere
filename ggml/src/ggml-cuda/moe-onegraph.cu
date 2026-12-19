@@ -495,6 +495,13 @@ void ggml_backend_cuda_moe_og_pf_bind(void * ring_dev, void * pf_host) {
     }
 }
 
+void ggml_backend_cuda_moe_og_proto_info(uint32_t * version, size_t * rec_size, size_t * ring_size, size_t * ctrl_bytes) {
+    if (version)    { *version    = GGML_MOE_OG_PROTO_VERSION; }
+    if (rec_size)   { *rec_size   = sizeof(ggml_moe_og_rec); }
+    if (ring_size)  { *ring_size  = sizeof(ggml_moe_og_ring); }
+    if (ctrl_bytes) { *ctrl_bytes = GGML_MOE_OG_CTRL_BYTES; }
+}
+
 static ggml_moe_og_pf_ring * og_pf_lookup(const ggml_moe_og_ring * ring_dev) {
     if (ring_dev == nullptr) {
         return nullptr;

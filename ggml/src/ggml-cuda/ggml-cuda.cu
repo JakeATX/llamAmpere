@@ -28473,6 +28473,9 @@ static void * ggml_backend_cuda_reg_get_proc_address(ggml_backend_reg_t reg, con
     if (strcmp(name, "ggml_backend_cuda_moe_og_exact_sync") == 0) {
         return (void *) ggml_backend_cuda_moe_og_exact_sync;
     }
+    if (strcmp(name, "ggml_backend_cuda_moe_og_proto_info") == 0) {
+        return (void *) ggml_backend_cuda_moe_og_proto_info;
+    }
     if (strcmp(name, "ggml_backend_unregister_host_buffer") == 0) {
         return (void *)ggml_backend_cuda_unregister_host_buffer;
     }

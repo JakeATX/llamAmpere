@@ -708,7 +708,9 @@ llama_model_nemochonk::graph::graph(const llm_graph_params & params) :
         }
         auto * cur = read(l.hc_attn_read, l.attn_norm, il);
         cb(cur, "attn_norm", il);
-        ggml_build_forward_expand(gf, cur);
+        if (exact_early.begin != nullptr) {
+            ggml_build_forward_expand(gf, cur);
+        }
         // fork (NANOPF): legacy router-first expert prefetch (only when LLAMA_NANO_EXACT_PF is off).
         if (exact_early.begin == nullptr && shortcut && l.ffn_gate_inp && moe_cache != nullptr && cparams.moe_prefetch != 0 && !cparams.cb_eval &&
                 n_tokens > 0 && n_tokens <= 8 && n_tokens*hparams.n_expert_used(il) <= GGML_MOE_OG_MAX_IDS && cparams.ctx_type == LLAMA_CONTEXT_TYPE_DEFAULT &&

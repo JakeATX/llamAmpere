@@ -120,6 +120,28 @@ llama_moe_og * llama_moe_og::create(ggml_backend_t main, ggml_backend_buffer_typ
         return og.release();
     }
 
+    // S5: verify libllama and CUDA backend share the exact same ONEGRAPH protocol version and struct layout.
+    {
+        auto proto_info = (void (*)(uint32_t *, size_t *, size_t *, size_t *))
+            ggml_backend_reg_get_proc_address(reg, "ggml_backend_cuda_moe_og_proto_info");
+        if (!proto_info) {
+            LLAMA_LOG_WARN("%s: [ONEGRAPH] off: backend is missing ONEGRAPH protocol version handshake (mixed old/new binaries; expected proto v%u)\n",
+                    __func__, (unsigned) GGML_MOE_OG_PROTO_VERSION);
+            return nullptr;
+        }
+        uint32_t be_ver = 0;
+        size_t be_rec = 0, be_ring = 0, be_ctrl = 0;
+        proto_info(&be_ver, &be_rec, &be_ring, &be_ctrl);
+        if (be_ver != GGML_MOE_OG_PROTO_VERSION || be_rec != sizeof(ggml_moe_og_rec) ||
+                be_ring != sizeof(ggml_moe_og_ring) || be_ctrl != GGML_MOE_OG_CTRL_BYTES) {
+            LLAMA_LOG_WARN("%s: [ONEGRAPH] off: protocol mismatch between libllama (v%u, rec=%zu, ring=%zu, ctrl=%zu) and CUDA backend (v%u, rec=%zu, ring=%zu, ctrl=%zu)\n",
+                    __func__,
+                    (unsigned) GGML_MOE_OG_PROTO_VERSION, sizeof(ggml_moe_og_rec), sizeof(ggml_moe_og_ring), (size_t) GGML_MOE_OG_CTRL_BYTES,
+                    (unsigned) be_ver, be_rec, be_ring, be_ctrl);
+            return nullptr;
+        }
+    }
+
     ggml_backend_buffer_type_t host_buft = ggml_backend_dev_host_buffer_type(dev);
     if (!host_buft) {
         LLAMA_LOG_WARN("%s: [ONEGRAPH] off: the device has no pinned host buffer type\n", __func__);
