@@ -106,7 +106,15 @@ bool ggml_cuda_q8dense_enabled() {
 #if defined(GGML_USE_HIP) || defined(GGML_USE_MUSA)
     return false;
 #else
-    static const bool on = ggml_nano_q8mv_parse_env(getenv("LLAMA_NANO_Q8MV"));
+    static const bool on = []() {
+        const bool req = ggml_nano_q8mv_parse_env(getenv("LLAMA_NANO_Q8MV"));
+        const bool q8p = ggml_nano_q8mv_q8p_env_on(getenv("GGML_CUDA_Q8P"));
+        if (req && q8p) {
+            GGML_LOG_WARN("LLAMA_NANO_Q8MV=1 disabled because GGML_CUDA_Q8P is active (simultaneous Q8P + NANO_Q8MV unsupported)\n");
+            return false;
+        }
+        return req;
+    }();
     return on;
 #endif
 }

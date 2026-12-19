@@ -7,13 +7,21 @@
 #include "ggml-cpu.h"
 #include "ggml-cpp.h"
 #include "ggml-nano-q8mv.h"
+#include "server-prompt-cache-disk.h"
 
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <filesystem>
 #include <map>
+#include <string>
 #include <utility>
+#include <vector>
+
+#ifndef _WIN32
+#include <unistd.h>
+#endif
 
 static int g_pass = 0;
 static int g_fail = 0;
@@ -166,9 +174,193 @@ static void test_q8p_envelope_invariants() {
     NANO_CHECK(lo == 0 && hi == 0 && !maybe_in_range(0x20000));
 }
 
+// BLOCKER 3: verify shared backend env parsing, A+Q8P rejection, legacy key identity when A is off,
+// and cross-process-style server_prompt_disk_tier isolation with no numerics probe.
+static std::string build_mock_prompt_cache_key(const ggml_nano_q8mv_env_inputs & in) {
+    std::string k = "model=nano-q8dense;ctx=4096;kv=sjkvarn44;";
+    auto add = [&](const char * name, const char * val) {
+        k += name;
+        k += "=";
+        k += val;
+        k += ";";
+    };
+    const ggml_nano_q8mv_effective_state st = ggml_nano_q8mv_eval_env(&in);
+    if (st.active) {
+        add("LLAMA_NANO_Q8MV", "1");
+        if (st.splitk) {
+            add("LLAMA_NANO_Q8MV_SPLITK", "1");
+        }
+        char eff_buf[192];
+        if (ggml_nano_q8mv_format_eff_key(&st, eff_buf, sizeof(eff_buf)) > 0) {
+            add("nano_q8mv_eff", eff_buf);
+        }
+    }
+    return k;
+}
+
+static void test_env_and_prompt_cache_isolation() {
+    ggml_nano_q8mv_env_inputs base{};
+    const std::string legacy_key = build_mock_prompt_cache_key(base);
+
+    // Flag-off variants preserve the legacy key byte-for-byte.
+    for (const char * off_val : { (const char *) nullptr, "", "   ", "0", "false", "FALSE", "off", "NO" }) {
+        ggml_nano_q8mv_env_inputs in{};
+        in.nano_q8mv = off_val;
+        const ggml_nano_q8mv_effective_state st = ggml_nano_q8mv_eval_env(&in);
+        NANO_CHECK(!st.active);
+        NANO_CHECK(build_mock_prompt_cache_key(in) == legacy_key);
+    }
+
+    // Simultaneous LLAMA_NANO_Q8MV=1 + GGML_CUDA_Q8P=1 is rejected and preserves legacy key.
+    {
+        ggml_nano_q8mv_env_inputs in{};
+        in.nano_q8mv = "1";
+        in.q8p       = "1";
+        const ggml_nano_q8mv_effective_state st = ggml_nano_q8mv_eval_env(&in);
+        NANO_CHECK(st.requested && st.q8p_blocked && !st.active);
+        NANO_CHECK(!ggml_nano_q8mv_active_from_env("1", "1"));
+        NANO_CHECK( ggml_nano_q8mv_active_from_env("1", "0"));
+        NANO_CHECK( ggml_nano_q8mv_active_from_env("1", ""));
+        NANO_CHECK( ggml_nano_q8mv_active_from_env("1", nullptr));
+        NANO_CHECK(build_mock_prompt_cache_key(in) == legacy_key);
+    }
+
+    // Active A default key vs routing/empty-string/NK/Q8A16_MAXT/GRAPH_OPT overrides.
+    ggml_nano_q8mv_env_inputs a_def{};
+    a_def.nano_q8mv = "1";
+    const std::string key_a_def = build_mock_prompt_cache_key(a_def);
+    NANO_CHECK(key_a_def != legacy_key);
+
+    // Equivalent "true" / " 1 " / "0" explicit defaults normalize to identical active key.
+    {
+        ggml_nano_q8mv_env_inputs a_eq{};
+        a_eq.nano_q8mv = " true ";
+        a_eq.q8p       = "0";
+        a_eq.nk_min_rows = "16385";
+        a_eq.q8a16_maxt  = "8";
+        NANO_CHECK(build_mock_prompt_cache_key(a_eq) == key_a_def);
+    }
+
+    // Empty strings match backend inkglue.cuh / q8a16.cu semantics (!e || atoi(e) != 0 -> "" is OFF).
+    {
+        ggml_nano_q8mv_env_inputs in = a_def;
+        in.q8a16 = "";
+        const ggml_nano_q8mv_effective_state st = ggml_nano_q8mv_eval_env(&in);
+        NANO_CHECK(!st.q8a16_on && st.q8a16_maxt == 0);
+        NANO_CHECK(build_mock_prompt_cache_key(in) != key_a_def);
+    }
+    {
+        ggml_nano_q8mv_env_inputs in = a_def;
+        in.inkglue = "";
+        const ggml_nano_q8mv_effective_state st = ggml_nano_q8mv_eval_env(&in);
+        NANO_CHECK(!st.inkg_on && !st.mmg_eff && !st.nq_eff);
+        NANO_CHECK(build_mock_prompt_cache_key(in) != key_a_def);
+    }
+    {
+        ggml_nano_q8mv_env_inputs in = a_def;
+        in.inkglue_normq = "";
+        const ggml_nano_q8mv_effective_state st = ggml_nano_q8mv_eval_env(&in);
+        NANO_CHECK(st.inkg_on && st.mmg_eff && !st.nq_eff);
+        NANO_CHECK(build_mock_prompt_cache_key(in) != key_a_def);
+    }
+
+    // NK layout/threshold changes, Q8A16_MAXT changes, SPLITK, and concurrent-event GRAPH_OPT veto
+    // must all yield distinct keys.
+    ggml_nano_q8mv_env_inputs in_nk_min = a_def;   in_nk_min.nk_min_rows = "3072";
+    ggml_nano_q8mv_env_inputs in_nk_max = a_def;   in_nk_max.nk_max_rows = "65536";
+    ggml_nano_q8mv_env_inputs in_nk_off = a_def;   in_nk_off.nk_dense_tc = "0";
+    ggml_nano_q8mv_env_inputs in_nk_mt  = a_def;   in_nk_mt.nk_mint      = "1";
+    ggml_nano_q8mv_env_inputs in_a16t   = a_def;   in_a16t.q8a16_maxt    = "1";
+    ggml_nano_q8mv_env_inputs in_sk     = a_def;   in_sk.nano_q8mv_splitk = "1";
+    ggml_nano_q8mv_env_inputs in_gopt   = a_def;   in_gopt.graph_opt     = "1";
+    ggml_nano_q8mv_env_inputs in_gopt_ng = in_gopt; in_gopt_ng.disable_graphs = "1";
+
+    const ggml_nano_q8mv_effective_state st_gopt    = ggml_nano_q8mv_eval_env(&in_gopt);
+    const ggml_nano_q8mv_effective_state st_gopt_ng = ggml_nano_q8mv_eval_env(&in_gopt_ng);
+    NANO_CHECK(st_gopt.gopt_eff && !st_gopt.inkg_on && !st_gopt.mmg_eff && !st_gopt.nq_eff);
+    NANO_CHECK(!st_gopt_ng.gopt_eff && st_gopt_ng.inkg_on);
+
+    const std::vector<std::string> distinct_keys = {
+        legacy_key,
+        build_mock_prompt_cache_key(in_nk_min),
+        build_mock_prompt_cache_key(in_nk_max),
+        build_mock_prompt_cache_key(in_nk_off),
+        build_mock_prompt_cache_key(in_nk_mt),
+        build_mock_prompt_cache_key(in_a16t),
+        build_mock_prompt_cache_key(in_sk),
+        build_mock_prompt_cache_key(in_gopt),
+    };
+    for (const std::string & dk : distinct_keys) {
+        NANO_CHECK(dk != key_a_def);
+    }
+
+    // Cross-process-style disk tier restoration with no numerics probe:
+    // process 1 writes a prefix containing single-token updates under key_a_def;
+    // fresh tier instances simulating separate processes must hit only on exact matching config.
+    namespace fs = std::filesystem;
+    const fs::path tmp_dir = fs::temp_directory_path() /
+        ("test-nano-q8mv-pc-" + std::to_string((unsigned long long)
+#ifdef _WIN32
+            0
+#else
+            getpid()
+#endif
+        ));
+    std::error_code ec;
+    fs::remove_all(tmp_dir, ec);
+
+    auto mock_space = [](const std::string &, uint64_t & cap, uint64_t & avail) -> bool {
+        cap   = 100ull * 1024ull * 1024ull * 1024ull;
+        avail = 80ull  * 1024ull * 1024ull * 1024ull;
+        return true;
+    };
+
+    const llama_tokens prompt_toks = { 1, 42, 100, 200, 300, 301, 302, 303 };
+    const std::vector<uint8_t> payload = { 0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88 };
+    {
+        server_prompt_disk_tier writer;
+        writer.space_fn = mock_space;
+        std::string err;
+        NANO_CHECK(writer.open(tmp_dir.string(), key_a_def, 64ull * 1024ull * 1024ull, err));
+        NANO_CHECK(writer.write(prompt_toks, payload, {}, {}));
+        NANO_CHECK(writer.n_match() == 1);
+    }
+
+    // Matching separate process restores exact payload bytes.
+    {
+        server_prompt_disk_tier reader_same;
+        reader_same.space_fn = mock_space;
+        std::string err;
+        NANO_CHECK(reader_same.open(tmp_dir.string(), key_a_def, 64ull * 1024ull * 1024ull, err));
+        NANO_CHECK(reader_same.n_match() == 1);
+        server_prompt_disk_record rec;
+        bool restored = false;
+        for (auto it = reader_same.entries.begin(); it != reader_same.entries.end(); ++it) {
+            if (it->match) {
+                restored = reader_same.read(it, rec);
+                break;
+            }
+        }
+        NANO_CHECK(restored && rec.tokens == prompt_toks && rec.main == payload);
+    }
+
+    // Foreign processes (A off, A+Q8P rejected, NK_MIN_ROWS=3072, Q8A16="", INKGLUE="", GRAPH_OPT=1,
+    // Q8A16_MAXT=1, SPLITK=1) must NEVER match or restore the A-on prefix entry.
+    for (const std::string & foreign_key : distinct_keys) {
+        server_prompt_disk_tier reader_foreign;
+        reader_foreign.space_fn = mock_space;
+        std::string err;
+        NANO_CHECK(reader_foreign.open(tmp_dir.string(), foreign_key, 64ull * 1024ull * 1024ull, err));
+        NANO_CHECK(reader_foreign.n_match() == 0);
+    }
+
+    fs::remove_all(tmp_dir, ec);
+}
+
 int main() {
     test_normq_gallocr_alias_repro();
     test_q8p_envelope_invariants();
+    test_env_and_prompt_cache_isolation();
 
     if (g_fail > 0) {
         std::fprintf(stderr, "test-nano-q8mv-cpu: %d passed, %d FAILED\n", g_pass, g_fail);

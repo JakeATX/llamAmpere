@@ -153,7 +153,8 @@ void llama_model_nemochonk::load_arch_tensors(llama_model_loader & ml) {
     const int64_t n_stream = hparams.dsv4_hc_mult;
     // Mark only eligible Q8_0 trunk dense weights of NemoChonk Nano when LLAMA_NANO_Q8MV is active.
     // Flag off leaves all tensor metadata untouched (literal metadata identity); Flash and MTP layers stay unmarked.
-    const bool mark_q8mv_on = ggml_nano_q8mv_parse_env(getenv("LLAMA_NANO_Q8MV")) && nc_is_nano_variant(hparams);
+    const bool mark_q8mv_on = ggml_nano_q8mv_active_from_env(getenv("LLAMA_NANO_Q8MV"), getenv("GGML_CUDA_Q8P")) &&
+                              nc_is_nano_variant(hparams);
     auto mark_q8mv = [&](ggml_tensor * t) {
         if (mark_q8mv_on && t != nullptr && t->type == GGML_TYPE_Q8_0 &&
                 t->ne[0] >= 256 && (t->ne[0] % 256) == 0 && t->ne[2] == 1 && t->ne[3] == 1) {
@@ -689,7 +690,7 @@ llama_model_nemochonk::graph::graph(const llm_graph_params & params) :
     cb(x, "result_norm", -1);
     res->t_embd = x;
     res->t_logits = build_lora_mm(model.output, x, model.output_s);
-    if (n_tokens != 1 && ggml_nano_q8mv_parse_env(getenv("LLAMA_NANO_Q8MV"))) {
+    if (n_tokens != 1 && ggml_nano_q8mv_active_from_env(getenv("LLAMA_NANO_Q8MV"), getenv("GGML_CUDA_Q8P"))) {
         ggml_set_nano_q8mv_skip(res->t_logits);
     }
     cb(res->t_logits, "result_output", -1);
@@ -768,7 +769,7 @@ llama_model_nemochonk::graph_mtp::graph_mtp(const llm_graph_params & params) :
     res->t_embd = cur;
 
     res->t_logits = build_lora_mm(model.output, cur, model.output_s);
-    if (ggml_nano_q8mv_parse_env(getenv("LLAMA_NANO_Q8MV"))) {
+    if (ggml_nano_q8mv_active_from_env(getenv("LLAMA_NANO_Q8MV"), getenv("GGML_CUDA_Q8P"))) {
         ggml_set_nano_q8mv_skip(res->t_logits);
     }
     cb(res->t_logits, "result_output", -1);

@@ -4147,25 +4147,22 @@ private:
             }
         }
         // NANO-CLIMB unit A: single-token Q8_0 x q8_1 mat-vec changes activation rounding;
-        // emit normalized active state and effective Q8P/fusion state only when active so
-        // the off state preserves existing prompt-cache keys byte-for-byte.
-        if (ggml_nano_q8mv_parse_env(getenv("LLAMA_NANO_Q8MV"))) {
-            add("LLAMA_NANO_Q8MV", "1");
-            if (ggml_nano_q8mv_parse_env(getenv("LLAMA_NANO_Q8MV_SPLITK"))) {
-                add("LLAMA_NANO_Q8MV_SPLITK", "1");
+        // simultaneous LLAMA_NANO_Q8MV + GGML_CUDA_Q8P is rejected by ggml_nano_q8mv_eval_env.
+        // Emit normalized active state and effective routing settings only when active so
+        // the off (or Q8P-blocked) state preserves existing prompt-cache keys byte-for-byte.
+        {
+            const ggml_nano_q8mv_env_inputs     q8mv_in = ggml_nano_q8mv_read_env_inputs();
+            const ggml_nano_q8mv_effective_state q8mv_st = ggml_nano_q8mv_eval_env(&q8mv_in);
+            if (q8mv_st.active) {
+                add("LLAMA_NANO_Q8MV", "1");
+                if (q8mv_st.splitk) {
+                    add("LLAMA_NANO_Q8MV_SPLITK", "1");
+                }
+                char eff_buf[192];
+                if (ggml_nano_q8mv_format_eff_key(&q8mv_st, eff_buf, sizeof(eff_buf)) > 0) {
+                    add("nano_q8mv_eff", eff_buf);
+                }
             }
-            const auto env_nz = [](const char * name, bool def) -> bool {
-                const char * e = getenv(name);
-                return (e == nullptr || e[0] == '\0') ? def : (atoi(e) != 0);
-            };
-            const bool q8a16_on = env_nz("GGML_CUDA_Q8A16", true);
-            const bool q8p_eff  = q8a16_on && env_nz("GGML_CUDA_Q8P", false);
-            const bool fuse_on  = !env_nz("GGML_CUDA_DISABLE_FUSION", false);
-            const bool inkg_on  = fuse_on && env_nz("GGML_CUDA_INKGLUE", true);
-            const bool mmg_eff  = inkg_on && env_nz("GGML_CUDA_INKGLUE_MMG", true);
-            const bool nq_eff   = inkg_on && env_nz("GGML_CUDA_INKGLUE_NORMQ", true) && !env_nz("GGML_CUDA_RMS_NORM_VEC", false);
-            add("nano_q8mv_eff", string_format("q8p=%d,f=%d,mmg=%d,nq=%d,a16=%d",
-                (int) q8p_eff, (int) fuse_on, (int) mmg_eff, (int) nq_eff, (int) q8a16_on));
         }
         // Effective SJ-KVaRN sealer iterations: emit only when SJ-KVaRN is active and != legacy 16
         if (any_sj_active) {
