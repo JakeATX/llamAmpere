@@ -17744,30 +17744,9 @@ struct test_nano_q8mv_borrowed_scratch : public test_case {
             return false;
         }
 
-        if (!nano_q8mv_env_on() || !dev_ok || !nano_q8mv_splitk_env_on()) {
-            if (got1 != ref_bytes) {
-                printf("[NANO_Q8MV:borrowed_scratch] byte mismatch vs non-borrowed backend ");
-                return false;
-            }
-        } else {
-            std::vector<float> ref_f(n_elems), got_f(n_elems);
-            memcpy(ref_f.data(), ref_bytes.data(), n_bytes);
-            memcpy(got_f.data(), got1.data(), n_bytes);
-            double sse = 0.0, sref = 0.0;
-            for (size_t i = 0; i < n_elems; ++i) {
-                if (!std::isfinite(ref_f[i]) || !std::isfinite(got_f[i])) {
-                    printf("[NANO_Q8MV:borrowed_scratch] non-finite value at %zu ", i);
-                    return false;
-                }
-                const double d = (double) got_f[i] - (double) ref_f[i];
-                sse  += d * d;
-                sref += (double) ref_f[i] * (double) ref_f[i];
-            }
-            const double nmse = sref > 0.0 ? sse / sref : sse;
-            if (nmse > 5e-4) {
-                printf("[NANO_Q8MV:borrowed_scratch] NMSE %.6g > 5e-4 vs non-borrowed split-K ", nmse);
-                return false;
-            }
+        if (got1 != ref_bytes) {
+            printf("[NANO_Q8MV:borrowed_scratch] byte mismatch vs non-borrowed backend ");
+            return false;
         }
         ggml_backend_tensor_set(out_t, ref_bytes.data(), 0, n_bytes);
         printf("[borrowed req_total=%zu req_largest=%zu alloc=%zu single=%lld cta_sk=%lld splitk=%lld any=%lld] ",

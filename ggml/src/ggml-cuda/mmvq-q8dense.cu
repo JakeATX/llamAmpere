@@ -523,7 +523,12 @@ bool ggml_cuda_q8dense_mul_mat(
     const bool allow_sk = ggml_cuda_q8dense_splitk_enabled() && !ctx.scratch_borrowed;
     const q8d_sk_plan sk = q8d_choose_splitk(nrows, nb, nsm, allow_sk);
 
-    if (sk.split_k > 1) {
+    // A legacy pool miss can allocate or evict during recapture. Keep its captured path scratch-free.
+    cudaStreamCaptureStatus capture = cudaStreamCaptureStatusNone;
+    if (sk.split_k > 1 && (!ggml_cuda_info().devices[ctx.device].vmm || ggml_cuda_pool_debug_enabled())) {
+        CUDA_CHECK(cudaStreamIsCapturing(stream, &capture));
+    }
+    if (sk.split_k > 1 && capture == cudaStreamCaptureStatusNone) {
         ggml_cuda_pool_alloc<float> partials(ctx.pool(), (size_t) sk.split_k * (size_t) nrows);
         q8d_launch_splitk_2pass(
             (const char *) src0->data, (const float *) src1->data, (float *) dst->data,
