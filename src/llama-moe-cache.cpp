@@ -2096,14 +2096,14 @@ struct llama_moe_cache::impl {
                ggml_backend_supports_op(be, ggml_mul_mat_id(probe_ctx.get(), down_c, b_down, probe_ids));
     }
 
-    ggml_tensor * og_exact_begin(ggml_context * ctx, ggml_tensor * ids, int32_t il, int64_t n_tokens, int64_t n_used) const {
+    ggml_tensor * og_exact_begin(ggml_context * ctx, ggml_tensor * ids, int32_t il, int64_t n_tokens, int64_t n_used, ggml_tensor * down_bank = nullptr) const {
         if (!og_exact_active(il) || n_tokens != 1 || n_used < 1 || n_used > GGML_MOE_OG_MAX_IDS ||
                 n_expert_used > GGML_MOE_OG_MAX_IDS || ids == nullptr || ggml_nelements(ids) != n_used) {
             return nullptr;
         }
         const group & g = groups[layers[il].ig];
         llama_moe_og * dev_og = og_for_dev(g.id);
-        return dev_og->exact_begin(ctx, ids, canon[il], il, g.n_slots, (int32_t) n_used);
+        return dev_og->exact_begin(ctx, ids, canon[il], il, g.n_slots, (int32_t) n_used, down_bank);
     }
 
     ggml_tensor * og_exact_wait(ggml_context * ctx, ggml_tensor * begin_slots, int32_t il, int64_t n_tokens, int64_t n_used, ggml_tensor * ids_keep = nullptr) const {
@@ -2114,6 +2114,26 @@ struct llama_moe_cache::impl {
         const group & g = groups[layers[il].ig];
         llama_moe_og * dev_og = og_for_dev(g.id);
         return dev_og->exact_wait(ctx, begin_slots, canon[il], il, g.n_slots, (int32_t) n_used, ids_keep);
+    }
+
+    ggml_tensor * og_exact_wait_up(ggml_context * ctx, ggml_tensor * begin_slots, int32_t il, int64_t n_tokens, int64_t n_used, ggml_tensor * ids_keep = nullptr) const {
+        if (!og_exact_active(il) || n_tokens != 1 || n_used < 1 || n_used > GGML_MOE_OG_MAX_IDS ||
+                n_expert_used > GGML_MOE_OG_MAX_IDS || begin_slots == nullptr || ggml_nelements(begin_slots) != n_used) {
+            return nullptr;
+        }
+        const group & g = groups[layers[il].ig];
+        llama_moe_og * dev_og = og_for_dev(g.id);
+        return dev_og->exact_wait_up(ctx, begin_slots, canon[il], il, g.n_slots, (int32_t) n_used, ids_keep);
+    }
+
+    ggml_tensor * og_exact_wait_down(ggml_context * ctx, ggml_tensor * up_slots, int32_t il, int64_t n_tokens, int64_t n_used) const {
+        if (!og_exact_active(il) || n_tokens != 1 || n_used < 1 || n_used > GGML_MOE_OG_MAX_IDS ||
+                n_expert_used > GGML_MOE_OG_MAX_IDS || up_slots == nullptr || ggml_nelements(up_slots) != n_used) {
+            return nullptr;
+        }
+        const group & g = groups[layers[il].ig];
+        llama_moe_og * dev_og = og_for_dev(g.id);
+        return dev_og->exact_wait_down(ctx, up_slots, canon[il], il, g.n_slots, (int32_t) n_used);
     }
 
     // fork (ONEGRAPH): the regular paths change the maps or the banks only with the worker(s) idle and their uploads done
@@ -5077,12 +5097,20 @@ bool llama_moe_cache::og_exact_supports_layer(int32_t il, const ggml_tensor * up
     return pimpl->og_exact_supports_layer(il, up, down, n_expert_used);
 }
 
-ggml_tensor * llama_moe_cache::og_exact_begin(ggml_context * ctx, ggml_tensor * ids, int32_t il, int64_t n_tokens, int64_t n_expert_used) const {
-    return pimpl->og_exact_begin(ctx, ids, il, n_tokens, n_expert_used);
+ggml_tensor * llama_moe_cache::og_exact_begin(ggml_context * ctx, ggml_tensor * ids, int32_t il, int64_t n_tokens, int64_t n_expert_used, ggml_tensor * down_bank) const {
+    return pimpl->og_exact_begin(ctx, ids, il, n_tokens, n_expert_used, down_bank);
 }
 
 ggml_tensor * llama_moe_cache::og_exact_wait(ggml_context * ctx, ggml_tensor * begin_slots, int32_t il, int64_t n_tokens, int64_t n_expert_used, ggml_tensor * ids_keep) const {
     return pimpl->og_exact_wait(ctx, begin_slots, il, n_tokens, n_expert_used, ids_keep);
+}
+
+ggml_tensor * llama_moe_cache::og_exact_wait_up(ggml_context * ctx, ggml_tensor * begin_slots, int32_t il, int64_t n_tokens, int64_t n_expert_used, ggml_tensor * ids_keep) const {
+    return pimpl->og_exact_wait_up(ctx, begin_slots, il, n_tokens, n_expert_used, ids_keep);
+}
+
+ggml_tensor * llama_moe_cache::og_exact_wait_down(ggml_context * ctx, ggml_tensor * up_slots, int32_t il, int64_t n_tokens, int64_t n_expert_used) const {
+    return pimpl->og_exact_wait_down(ctx, up_slots, il, n_tokens, n_expert_used);
 }
 
 void llama_moe_cache::og_prepare() {

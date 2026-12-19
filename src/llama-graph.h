@@ -2038,9 +2038,11 @@ struct llm_graph_context {
     mutable moe_hot_bank  moe_hot;
     mutable ggml_tensor * moe_weights_override = nullptr;
     // fork (NANO-EXACT-PF, LLAMA_NANO_EXACT_PF=1): pre-computed exact router weights and pending exact-PF begin node
-    mutable ggml_tensor * moe_early_weights    = nullptr;
-    mutable ggml_tensor * moe_og_exact_pending = nullptr;
-    mutable ggml_tensor * moe_og_exact_ids_1d  = nullptr; // pinned into EXACT_WAIT src[3] for ggml_gallocr lifetime safety
+    mutable ggml_tensor * moe_early_weights         = nullptr;
+    mutable ggml_tensor * moe_og_exact_pending      = nullptr;
+    mutable ggml_tensor * moe_og_exact_ids_1d       = nullptr; // pinned into EXACT_WAIT[_UP] src[3] for ggml_gallocr lifetime safety
+    mutable ggml_tensor * moe_og_exact_wait_down    = nullptr; // Section 7.3: up_slots_1d pending down-projection join
+    mutable int32_t       moe_og_exact_wait_down_il = -1;
     // fork (LOOPSCALE): per-pass expert output row scales of the next build_moe_ffn call ([m, n_expert] planes, set by
     // the model, consumed by the call): gate_up rows before the activation, down rows before the router weights
     mutable ggml_tensor * moe_pass_scale_gate_up = nullptr;

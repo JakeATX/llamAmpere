@@ -4831,6 +4831,23 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
             cur = amax_src1.res;
         }
 
+        // fork (NANO-EXACT-PF Section 7.3): projection-level pipelining joins ev_done right before down_exps
+        // so up_exps + activation execute concurrently while down_exps miss slices finish copying.
+        ggml_tensor * mm_ids_down = mm_ids;
+        if (cached && moe_og_exact_wait_down != nullptr) {
+            ggml_tensor * up_slots_1d = moe_og_exact_wait_down;
+            const int32_t w_cache_il  = moe_og_exact_wait_down_il;
+            moe_og_exact_wait_down    = nullptr;
+            moe_og_exact_wait_down_il = -1;
+            ggml_build_forward_expand(gf, cur);
+            if (ggml_tensor * ogw_dn = moe_cache->og_exact_wait_down(ctx0, up_slots_1d, w_cache_il, selected_experts->ne[1], selected_experts->ne[0])) {
+                ggml_backend_sched_set_tensor_backend(sched, ogw_dn, moe_cache->backend(w_cache_il));
+                cb(ogw_dn, "ffn_moe_og_exact_wait_down", il);
+                ggml_build_forward_expand(gf, ogw_dn);
+                mm_ids_down = ggml_reshape_2d(ctx0, ogw_dn, selected_experts->ne[0], selected_experts->ne[1]);
+            }
+        }
+
         // fork: direct path by default (CUDA-first). Metal-only L2 rescale when needed
         // (see llm_sched_needs_moe_f16_act_guard). Mathematically identity on Metal;
         // keeps f16 MUL_MAT_ID acts under 65504. Not combined with the upstream amax rescale.
@@ -4840,10 +4857,10 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
             ggml_tensor * col_l2 = ggml_sqrt(ctx0, ggml_sum_rows(ctx0, ggml_sqr(ctx0, cur))); // [1, n_expert_used, n_tokens]
             col_l2 = ggml_clamp(ctx0, col_l2, 1e-8f, 1e30f); // guard empty columns against div-by-zero
             ggml_tensor * cur_s = ggml_div(ctx0, ggml_scale(ctx0, cur, f16_safe), col_l2);
-            experts = build_lora_mm_id(down_exps, cur_s, ids, down_exps_s, mm_ids, cached); // [n_embd, n_expert_used, n_tokens]
+            experts = build_lora_mm_id(down_exps, cur_s, ids, down_exps_s, mm_ids_down, cached); // [n_embd, n_expert_used, n_tokens]
             experts = ggml_scale(ctx0, ggml_mul(ctx0, experts, col_l2), 1.0f/f16_safe);
         } else {
-            experts = build_lora_mm_id(down_exps, cur, ids, down_exps_s, mm_ids, cached); // [n_embd, n_expert_used, n_tokens]
+            experts = build_lora_mm_id(down_exps, cur, ids, down_exps_s, mm_ids_down, cached); // [n_embd, n_expert_used, n_tokens]
         }
         //ggml_prec_set_src(experts, GGML_PREC_BF16, 1); // (see TODO above)
         cb(experts, "ffn_moe_down", il);
@@ -5158,13 +5175,27 @@ llm_graph_moe_cache_slots llm_graph_context::build_moe_cache_slots(
 
     // fork (NANO-EXACT-PF, LLAMA_NANO_EXACT_PF=1): if exact router-first BEGIN ran before attention,
     // join its high-priority copy stream here and emit the verified slot vector directly (no duplicate demand copy).
+    // When BEGIN carries down_bank in src[3] (Section 7.3 projection pipelining), emit WAIT_UP here so
+    // up_exps + activation overlap with down_exps copies, and hand off WAIT_DOWN to build_experts before down_exps.
     ggml_tensor * exact_begin  = moe_og_exact_pending;
     ggml_tensor * exact_ids_1d = moe_og_exact_ids_1d;
-    moe_og_exact_pending = nullptr;
-    moe_og_exact_ids_1d  = nullptr;
+    moe_og_exact_pending      = nullptr;
+    moe_og_exact_ids_1d       = nullptr;
+    moe_og_exact_wait_down    = nullptr;
+    moe_og_exact_wait_down_il = -1;
     if (exact_begin != nullptr && cpu_map == nullptr && n_tokens == 1 &&
             selected_experts->ne[0] <= GGML_MOE_OG_MAX_IDS) {
-        if (ggml_tensor * ogw = moe_cache->og_exact_wait(ctx0, exact_begin, cache_il, selected_experts->ne[1], selected_experts->ne[0], exact_ids_1d)) {
+        const bool proj_pipe = exact_begin->src[3] != nullptr;
+        if (proj_pipe) {
+            if (ggml_tensor * ogw_up = moe_cache->og_exact_wait_up(ctx0, exact_begin, cache_il, selected_experts->ne[1], selected_experts->ne[0], exact_ids_1d)) {
+                ggml_backend_sched_set_tensor_backend(sched, ogw_up, moe_cache->backend(cache_il));
+                cb(ogw_up, "ffn_moe_og_exact_wait_up", il);
+                ggml_build_forward_expand(gf, ogw_up);
+                moe_og_exact_wait_down    = ogw_up;
+                moe_og_exact_wait_down_il = cache_il;
+                return { ggml_reshape_2d(ctx0, ogw_up, selected_experts->ne[0], selected_experts->ne[1]), nullptr };
+            }
+        } else if (ggml_tensor * ogw = moe_cache->og_exact_wait(ctx0, exact_begin, cache_il, selected_experts->ne[1], selected_experts->ne[0], exact_ids_1d)) {
             ggml_backend_sched_set_tensor_backend(sched, ogw, moe_cache->backend(cache_il));
             cb(ogw, "ffn_moe_og_exact_wait", il);
             ggml_build_forward_expand(gf, ogw);

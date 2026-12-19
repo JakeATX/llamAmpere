@@ -9,6 +9,9 @@
 //      verifies bank-slot consumer reads exact bytes before layer L+1 can evict them (0 race/corruption).
 //   4. Non-16B-aligned copy size parity (4,099 B/expert).
 //   5. Timeout safety (no hang, in-range slots, ring->error & still_missing set) and unjoined BEGIN safety.
+//   6. Projection-level pipelining (Section 7.3, 100 rounds): separate up_bank & down_bank, WAIT_UP ->
+//      up consumer + concurrent matmul -> WAIT_DOWN -> down consumer; verifies bit-exact up & down rows,
+//      0 duplicate/skipped bytes (copied_bytes == misses * (EB_UP + EB_DN)), up_ready+up_waited == miss_layers.
 // Exits 0 with SKIP if no GPU is available.
 
 #include "ggml.h"
@@ -73,6 +76,19 @@ static ggml_tensor * make_exact_wait(
         void * ring_dev, int32_t row, int32_t layer, int32_t n_slots, int32_t n_used, int32_t timeout_ms,
         ggml_tensor * ids_keep = nullptr) {
     return make_exact_node(ctx, begin_slots, map, ctrl, ring_dev, row, layer, n_slots, n_used, timeout_ms, GGML_MOE_OG_MODE_EXACT_WAIT, ids_keep);
+}
+
+static ggml_tensor * make_exact_wait_up(
+        ggml_context * ctx, ggml_tensor * begin_slots, ggml_tensor * map, ggml_tensor * ctrl,
+        void * ring_dev, int32_t row, int32_t layer, int32_t n_slots, int32_t n_used, int32_t timeout_ms,
+        ggml_tensor * ids_keep = nullptr) {
+    return make_exact_node(ctx, begin_slots, map, ctrl, ring_dev, row, layer, n_slots, n_used, timeout_ms, GGML_MOE_OG_MODE_EXACT_WAIT_UP, ids_keep);
+}
+
+static ggml_tensor * make_exact_wait_down(
+        ggml_context * ctx, ggml_tensor * up_slots, ggml_tensor * map, ggml_tensor * ctrl,
+        void * ring_dev, int32_t row, int32_t layer, int32_t n_slots, int32_t n_used, int32_t timeout_ms) {
+    return make_exact_node(ctx, up_slots, map, ctrl, ring_dev, row, layer, n_slots, n_used, timeout_ms, GGML_MOE_OG_MODE_EXACT_WAIT_DOWN);
 }
 
 // Deterministic simple pooled LRU matching ONEGRAPH host worker behavior (distinct keys in upd[]).
@@ -155,6 +171,82 @@ struct simple_lru {
             out->copy[nc].src   = (uint64_t) (uintptr_t) (host_dev_base + (size_t) (rec.row * n_expert + e) * expert_bytes);
             out->copy[nc].dst   = (uint64_t) (uintptr_t) (bank_dev_base + (size_t) victim * expert_bytes);
             out->copy[nc].bytes = (uint64_t) expert_bytes;
+            nc++;
+        }
+        int nu = 0;
+        for (const auto & kv : upds) {
+            out->upd[nu][0] = kv.first;
+            out->upd[nu][1] = kv.second;
+            nu++;
+        }
+        out->n_copy = nc;
+        out->n_upd  = nu;
+    }
+
+    // Two-projection variant matching og_serve() order: all up copies first, then all down copies.
+    void serve_two_proj(const ggml_moe_og_rec & rec,
+                        ggml_moe_og_rec * out,
+                        const uint8_t * host_up_dev,
+                        uint8_t * bank_up_dev,
+                        size_t up_bytes,
+                        const uint8_t * host_dn_dev,
+                        uint8_t * bank_dn_dev,
+                        size_t dn_bytes) {
+        std::vector<int32_t> uniq;
+        std::vector<uint8_t> seen(n_expert, 0);
+        for (int i = 0; i < rec.n_ids; ++i) {
+            const int e = rec.ids[i];
+            if (e >= 0 && e < n_expert && !seen[e]) {
+                seen[e] = 1;
+                uniq.push_back(e);
+            }
+        }
+        std::vector<int32_t> misses;
+        for (int e : uniq) {
+            const int key = rec.row * n_expert + e;
+            const int s = map[key];
+            if (s < n_slots) {
+                touch(s);
+            } else {
+                misses.push_back(e);
+            }
+        }
+        std::unordered_map<int32_t, int32_t> upds;
+        std::vector<std::pair<int32_t, int32_t>> fills;
+        fills.reserve(misses.size());
+        for (int e : misses) {
+            int victim = -1;
+            for (int cand : order) {
+                const int k = key_of[cand];
+                if (k < 0 || (k / n_expert) != rec.row || !seen[k % n_expert]) {
+                    victim = cand;
+                    break;
+                }
+            }
+            GGML_ASSERT(victim >= 0);
+            if (key_of[victim] >= 0) {
+                const int old_k = key_of[victim];
+                map[old_k]  = n_slots;
+                upds[old_k] = n_slots;
+            }
+            const int key = rec.row * n_expert + e;
+            key_of[victim] = key;
+            map[key]       = victim;
+            upds[key]      = victim;
+            touch(victim);
+            fills.emplace_back(e, victim);
+        }
+        int nc = 0;
+        for (const auto & fv : fills) {
+            out->copy[nc].src   = (uint64_t) (uintptr_t) (host_up_dev + (size_t) (rec.row * n_expert + fv.first) * up_bytes);
+            out->copy[nc].dst   = (uint64_t) (uintptr_t) (bank_up_dev + (size_t) fv.second * up_bytes);
+            out->copy[nc].bytes = (uint64_t) up_bytes;
+            nc++;
+        }
+        for (const auto & fv : fills) {
+            out->copy[nc].src   = (uint64_t) (uintptr_t) (host_dn_dev + (size_t) (rec.row * n_expert + fv.first) * dn_bytes);
+            out->copy[nc].dst   = (uint64_t) (uintptr_t) (bank_dn_dev + (size_t) fv.second * dn_bytes);
+            out->copy[nc].bytes = (uint64_t) dn_bytes;
             nc++;
         }
         int nu = 0;
@@ -712,6 +804,148 @@ int main() {
         ggml_gallocr_free(ga_only); ggml_gallocr_free(ga); ggml_free(gctx);
         printf("ok 5: timeout after %.1f ms (still_missing=%llu, slots in range) & unjoined-BEGIN graph_end clean\n",
                ms, (unsigned long long) stats_host->still_missing);
+    }
+
+    // -------------------------------------------------------------------------
+    // 6. Projection-level pipelining (Section 7.3): WAIT_UP before up consumer, WAIT_DOWN before down consumer
+    // -------------------------------------------------------------------------
+    {
+        printf("6: projection-level pipelining (WAIT_UP -> up_exps -> WAIT_DOWN -> down_exps, 100 rounds)\n");
+        const int ROUNDS  = 100;
+        const int DIM_UP  = 4096; // 16 KiB per expert up slice (16B aligned)
+        const int DIM_DN  = 4096; // 16 KiB per expert down slice (16B aligned)
+        const size_t EB_UP = DIM_UP * sizeof(float);
+        const size_t EB_DN = DIM_DN * sizeof(float);
+
+        ggml_backend_buffer_t buf_h_up = ggml_backend_buft_alloc_buffer(host_buft, EB_UP * N_EXPERT);
+        ggml_backend_buffer_t buf_h_dn = ggml_backend_buft_alloc_buffer(host_buft, EB_DN * N_EXPERT);
+        CHECK(buf_h_up && buf_h_dn);
+        float * hx_up = (float *) ggml_backend_buffer_get_base(buf_h_up);
+        float * hx_dn = (float *) ggml_backend_buffer_get_base(buf_h_dn);
+        uint8_t * hx_up_dev = (uint8_t *) to_dev(hx_up, EB_UP * N_EXPERT);
+        uint8_t * hx_dn_dev = (uint8_t *) to_dev(hx_dn, EB_DN * N_EXPERT);
+        for (int e = 0; e < N_EXPERT; ++e) {
+            const float bu = (float) (e + 1) * 0.5f;
+            const float bd = (float) (e + 1) * -0.25f;
+            for (int d = 0; d < DIM_UP; ++d) {
+                hx_up[(size_t) e * DIM_UP + d] = bu + (float) (d & 63) * 0.001f;
+            }
+            for (int d = 0; d < DIM_DN; ++d) {
+                hx_dn[(size_t) e * DIM_DN + d] = bd - (float) (d & 63) * 0.002f;
+            }
+        }
+
+        ggml_init_params bp = { 8 * ggml_tensor_overhead(), nullptr, true };
+        ggml_context * ctx_b = ggml_init(bp);
+        ggml_tensor * up_bank = ggml_new_tensor_2d(ctx_b, GGML_TYPE_F32, DIM_UP, N_SLOTS);
+        ggml_tensor * dn_bank = ggml_new_tensor_2d(ctx_b, GGML_TYPE_F32, DIM_DN, N_SLOTS);
+        ggml_backend_buffer_t buf_b = ggml_backend_alloc_ctx_tensors_from_buft(ctx_b, buft);
+        CHECK(buf_b);
+        ggml_backend_buffer_clear(buf_b, 0);
+
+        simple_lru lru;
+        lru.init(N_ROWS, N_EXPERT, N_SLOTS);
+        ggml_backend_tensor_set(map_ex, lru.map.data(), 0, ggml_nbytes(map_ex));
+        memset(stats_host, 0, sizeof(*stats_host));
+        ring_ex->error = 0;
+
+        std::atomic<bool> stop{false};
+        std::atomic<uint64_t> served{ring_ex->last};
+        std::thread worker([&] {
+            uint64_t next = ring_ex->last + 1;
+            ggml_moe_og_rec rec;
+            while (!stop.load()) {
+                const uint64_t s = ggml_moe_og_poll(ring_ex, next, &rec);
+                if (s == 0) { std::this_thread::yield(); continue; }
+                ggml_moe_og_rec * out = &ring_ex->rec[s % GGML_MOE_OG_RING];
+                lru.serve_two_proj(rec, out,
+                        hx_up_dev, (uint8_t *) up_bank->data, EB_UP,
+                        hx_dn_dev, (uint8_t *) dn_bank->data, EB_DN);
+                if (rec.need) { ggml_moe_og_answer(out, s); }
+                served.store(s, std::memory_order_release);
+                next = s + 1;
+            }
+        });
+
+        ggml_init_params gp = { 48 * ggml_tensor_overhead() + ggml_graph_overhead(), nullptr, true };
+        ggml_context * gctx = ggml_init(gp);
+        ggml_tensor * ids_tmp = ggml_dup(gctx, ids_t);
+        ggml_tensor * beg     = make_exact_begin(gctx, ids_tmp, map_ex, ctrl_ex, ring_ex_d, 0, 0, N_SLOTS, N_USED, 5000, dn_bank);
+        ggml_tensor * c0      = ggml_mul_mat(gctx, comp_w, comp_x);
+        ggml_tensor * w_up    = make_exact_wait_up(gctx, beg, map_ex, ctrl_ex, ring_ex_d, 0, 0, N_SLOTS, N_USED, 5000, ids_tmp);
+        ggml_tensor * up_rows = ggml_get_rows(gctx, up_bank, w_up);
+        ggml_tensor * c1      = ggml_mul_mat(gctx, comp_w, c0);
+        ggml_tensor * w_dn    = make_exact_wait_down(gctx, w_up, map_ex, ctrl_ex, ring_ex_d, 0, 0, N_SLOTS, N_USED, 5000);
+        ggml_tensor * dn_rows = ggml_get_rows(gctx, dn_bank, w_dn);
+        ggml_set_output(w_up);
+        ggml_set_output(up_rows);
+        ggml_set_output(w_dn);
+        ggml_set_output(dn_rows);
+        ggml_cgraph * gf = ggml_new_graph(gctx);
+        ggml_build_forward_expand(gf, beg);
+        ggml_build_forward_expand(gf, c0);
+        ggml_build_forward_expand(gf, w_up);
+        ggml_build_forward_expand(gf, up_rows);
+        ggml_build_forward_expand(gf, c1);
+        ggml_build_forward_expand(gf, w_dn);
+        ggml_build_forward_expand(gf, dn_rows);
+
+        ggml_gallocr_t ga = ggml_gallocr_new(buft);
+        CHECK(ggml_gallocr_alloc_graph(ga, gf));
+
+        int32_t h_ids[N_USED], got_wu[N_USED], got_wd[N_USED];
+        std::vector<float> got_up(DIM_UP * N_USED), got_dn(DIM_DN * N_USED);
+        for (int round = 0; round < ROUNDS; ++round) {
+            make_top10(round + 500, 0, h_ids);
+            ggml_backend_tensor_set(ids_t, h_ids, 0, sizeof(h_ids));
+            CHECK(ggml_backend_graph_compute(main_b, gf) == GGML_STATUS_SUCCESS);
+            ggml_backend_tensor_get(w_up, got_wu, 0, sizeof(got_wu));
+            ggml_backend_tensor_get(w_dn, got_wd, 0, sizeof(got_wd));
+            ggml_backend_tensor_get(up_rows, got_up.data(), 0, got_up.size() * sizeof(float));
+            ggml_backend_tensor_get(dn_rows, got_dn.data(), 0, got_dn.size() * sizeof(float));
+            if (memcmp(got_wu, got_wd, sizeof(got_wu)) != 0) {
+                fprintf(stderr, "FAIL test 6 round %d: WAIT_UP and WAIT_DOWN slot mismatch\n", round);
+                stop = true; worker.join();
+                return 1;
+            }
+            for (int k = 0; k < N_USED; ++k) {
+                const int e = h_ids[k];
+                if (memcmp(got_up.data() + (size_t) k * DIM_UP, hx_up + (size_t) e * DIM_UP, EB_UP) != 0 ||
+                    memcmp(got_dn.data() + (size_t) k * DIM_DN, hx_dn + (size_t) e * DIM_DN, EB_DN) != 0) {
+                    fprintf(stderr, "FAIL test 6 round %d k %d expert %d: projection slice corruption!\n", round, k, e);
+                    stop = true; worker.join();
+                    return 1;
+                }
+            }
+        }
+        ggml_backend_synchronize(main_b);
+        if (exact_sync) { exact_sync(main_b); }
+        while (served.load() < ring_ex->last) { std::this_thread::yield(); }
+        stop = true; worker.join();
+
+        CHECK(ring_ex->error == 0);
+        CHECK(stats_host->layers_begun == (uint64_t) ROUNDS);
+        CHECK(stats_host->misses > 0);
+        CHECK(stats_host->exact_hits == stats_host->misses);
+        CHECK(stats_host->copied_experts == stats_host->misses);
+        CHECK(stats_host->copied_bytes == stats_host->misses * (EB_UP + EB_DN));
+        CHECK(stats_host->still_missing == 0 && stats_host->errors == 0);
+        CHECK(stats_host->up_ready_before_wait + stats_host->up_waited_layers == stats_host->layers_with_miss);
+        CHECK(stats_host->ready_before_wait + stats_host->waited_layers == stats_host->layers_with_miss);
+        printf("  stats: misses=%llu exact_hits=%llu copied_bytes=%llu up_ready=%llu/%llu full_ready=%llu/%llu\n",
+               (unsigned long long) stats_host->misses,
+               (unsigned long long) stats_host->exact_hits,
+               (unsigned long long) stats_host->copied_bytes,
+               (unsigned long long) stats_host->up_ready_before_wait,
+               (unsigned long long) stats_host->layers_with_miss,
+               (unsigned long long) stats_host->ready_before_wait,
+               (unsigned long long) stats_host->layers_with_miss);
+
+        ggml_gallocr_free(ga); ggml_free(gctx);
+        ggml_backend_buffer_free(buf_b); ggml_free(ctx_b);
+        ggml_backend_buffer_free(buf_h_up); ggml_backend_buffer_free(buf_h_dn);
+        printf("ok 6: %d projection-pipelined rounds bit-exact (0 duplicate/skipped bytes, up_ready=%llu/%llu)\n",
+               ROUNDS, (unsigned long long) stats_host->up_ready_before_wait, (unsigned long long) stats_host->layers_with_miss);
     }
 
     ggml_backend_buffer_free(buf_w);

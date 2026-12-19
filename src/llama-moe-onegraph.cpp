@@ -160,8 +160,8 @@ llama_moe_og * llama_moe_og::create(ggml_backend_t main, ggml_backend_buffer_typ
                 og->exact_stats = stats_host;
                 og->ring->exact_stats_ptr = (uint64_t) (uintptr_t) stats_dev;
                 og->exact_pf_on = true;
-                LLAMA_LOG_WARN("%s: [NANO-EXACT-PF] on: exact router-first overlapped miss copy (N=1, unified demand+prefetch, copy_blocks=%d, zero tail slots)\n",
-                        __func__, llama_moe_og_exact_blocks());
+                LLAMA_LOG_WARN("%s: [NANO-EXACT-PF] on: exact router-first overlapped miss copy (N=1, unified demand+prefetch, proj_pipe=%d, copy_blocks=%d, zero tail slots)\n",
+                        __func__, llama_moe_og_exact_proj_enabled() ? 1 : 0, llama_moe_og_exact_blocks());
             } else {
                 ggml_backend_buffer_free(og->buf_exact_stats);
                 og->buf_exact_stats = nullptr;
@@ -300,11 +300,11 @@ ggml_tensor * llama_moe_og::slots(ggml_context * ctx, ggml_tensor * ids, int32_t
     return ggml_moe_og_slots(ctx, ids, map, ctrl, ring_dev, row, layer, n_slots, n_used, timeout_ms);
 }
 
-ggml_tensor * llama_moe_og::exact_begin(ggml_context * ctx, ggml_tensor * ids, int32_t row, int32_t layer, int32_t n_slots, int32_t n_used) const {
+ggml_tensor * llama_moe_og::exact_begin(ggml_context * ctx, ggml_tensor * ids, int32_t row, int32_t layer, int32_t n_slots, int32_t n_used, ggml_tensor * down_bank) const {
     if (!exact_pf_active()) {
         return nullptr;
     }
-    return llama_moe_og_exact_build_begin(ctx, ids, map, ctrl, ring_dev, row, layer, n_slots, n_used, timeout_ms);
+    return llama_moe_og_exact_build_begin(ctx, ids, map, ctrl, ring_dev, row, layer, n_slots, n_used, timeout_ms, down_bank);
 }
 
 ggml_tensor * llama_moe_og::exact_wait(ggml_context * ctx, ggml_tensor * begin_slots, int32_t row, int32_t layer, int32_t n_slots, int32_t n_used, ggml_tensor * ids_keep) const {
@@ -312,6 +312,20 @@ ggml_tensor * llama_moe_og::exact_wait(ggml_context * ctx, ggml_tensor * begin_s
         return nullptr;
     }
     return llama_moe_og_exact_build_wait(ctx, begin_slots, map, ctrl, ring_dev, row, layer, n_slots, n_used, timeout_ms, ids_keep);
+}
+
+ggml_tensor * llama_moe_og::exact_wait_up(ggml_context * ctx, ggml_tensor * begin_slots, int32_t row, int32_t layer, int32_t n_slots, int32_t n_used, ggml_tensor * ids_keep) const {
+    if (!exact_pf_active()) {
+        return nullptr;
+    }
+    return llama_moe_og_exact_build_wait_up(ctx, begin_slots, map, ctrl, ring_dev, row, layer, n_slots, n_used, timeout_ms, ids_keep);
+}
+
+ggml_tensor * llama_moe_og::exact_wait_down(ggml_context * ctx, ggml_tensor * up_slots, int32_t row, int32_t layer, int32_t n_slots, int32_t n_used) const {
+    if (!exact_pf_active()) {
+        return nullptr;
+    }
+    return llama_moe_og_exact_build_wait_down(ctx, up_slots, map, ctrl, ring_dev, row, layer, n_slots, n_used, timeout_ms);
 }
 
 ggml_tensor * llama_moe_og::prefetch(ggml_context * ctx, ggml_tensor * pred_ids, int32_t tgt_row, int32_t tgt_layer, int32_t n_slots) const {

@@ -63,9 +63,11 @@ struct llama_moe_og {
     ggml_tensor * slots(ggml_context * ctx, ggml_tensor * ids, int32_t row, int32_t layer, int32_t n_slots, int32_t n_used) const;
     // non-blocking async layer-ahead prefetch submit node for predicted experts of `tgt_layer` (map row `tgt_row`)
     ggml_tensor * prefetch(ggml_context * ctx, ggml_tensor * pred_ids, int32_t tgt_row, int32_t tgt_layer, int32_t n_slots) const;
-    // exact router-first overlapped miss copy (LLAMA_NANO_EXACT_PF=1): two-phase BEGIN (before mixer) and WAIT (before MUL_MAT_ID)
-    ggml_tensor * exact_begin(ggml_context * ctx, ggml_tensor * ids, int32_t row, int32_t layer, int32_t n_slots, int32_t n_used) const;
+    // exact router-first overlapped miss copy (LLAMA_NANO_EXACT_PF=1): two-phase BEGIN (before mixer) and WAIT/WAIT_UP/WAIT_DOWN
+    ggml_tensor * exact_begin(ggml_context * ctx, ggml_tensor * ids, int32_t row, int32_t layer, int32_t n_slots, int32_t n_used, ggml_tensor * down_bank = nullptr) const;
     ggml_tensor * exact_wait(ggml_context * ctx, ggml_tensor * begin_slots, int32_t row, int32_t layer, int32_t n_slots, int32_t n_used, ggml_tensor * ids_keep = nullptr) const;
+    ggml_tensor * exact_wait_up(ggml_context * ctx, ggml_tensor * begin_slots, int32_t row, int32_t layer, int32_t n_slots, int32_t n_used, ggml_tensor * ids_keep = nullptr) const;
+    ggml_tensor * exact_wait_down(ggml_context * ctx, ggml_tensor * up_slots, int32_t row, int32_t layer, int32_t n_slots, int32_t n_used) const;
 
     // pause/resume the async prefetch copy-stream worker around bank suspend/resize/resume
     void pf_pause();

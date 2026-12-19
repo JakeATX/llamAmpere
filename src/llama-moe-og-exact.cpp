@@ -12,6 +12,14 @@ bool llama_moe_og_exact_enabled() {
     return e != nullptr && e[0] != '\0' && atoi(e) != 0;
 }
 
+bool llama_moe_og_exact_proj_enabled() {
+    if (!llama_moe_og_exact_enabled()) {
+        return false;
+    }
+    const char * e = getenv("LLAMA_NANO_EXACT_PF_PROJ");
+    return e == nullptr || e[0] == '\0' || atoi(e) != 0;
+}
+
 int32_t llama_moe_og_exact_blocks() {
     const char * e = getenv("LLAMA_NANO_EXACT_PF_BLOCKS");
     if (!e || !e[0]) {
@@ -65,9 +73,10 @@ ggml_tensor * llama_moe_og_exact_build_begin(
         int32_t        layer,
         int32_t        n_slots,
         int32_t        n_used,
-        int32_t        timeout_ms) {
+        int32_t        timeout_ms,
+        ggml_tensor  * down_bank) {
     return build_exact_node(ctx, ids, map, ctrl, ring_dev, row, layer, n_slots, n_used, timeout_ms,
-            GGML_MOE_OG_MODE_EXACT_BEGIN);
+            GGML_MOE_OG_MODE_EXACT_BEGIN, down_bank);
 }
 
 ggml_tensor * llama_moe_og_exact_build_wait(
@@ -86,6 +95,37 @@ ggml_tensor * llama_moe_og_exact_build_wait(
             GGML_MOE_OG_MODE_EXACT_WAIT, ids_keep);
 }
 
+ggml_tensor * llama_moe_og_exact_build_wait_up(
+        ggml_context * ctx,
+        ggml_tensor  * begin_slots,
+        ggml_tensor  * map,
+        ggml_tensor  * ctrl,
+        void         * ring_dev,
+        int32_t        row,
+        int32_t        layer,
+        int32_t        n_slots,
+        int32_t        n_used,
+        int32_t        timeout_ms,
+        ggml_tensor  * ids_keep) {
+    return build_exact_node(ctx, begin_slots, map, ctrl, ring_dev, row, layer, n_slots, n_used, timeout_ms,
+            GGML_MOE_OG_MODE_EXACT_WAIT_UP, ids_keep);
+}
+
+ggml_tensor * llama_moe_og_exact_build_wait_down(
+        ggml_context * ctx,
+        ggml_tensor  * up_slots,
+        ggml_tensor  * map,
+        ggml_tensor  * ctrl,
+        void         * ring_dev,
+        int32_t        row,
+        int32_t        layer,
+        int32_t        n_slots,
+        int32_t        n_used,
+        int32_t        timeout_ms) {
+    return build_exact_node(ctx, up_slots, map, ctrl, ring_dev, row, layer, n_slots, n_used, timeout_ms,
+            GGML_MOE_OG_MODE_EXACT_WAIT_DOWN);
+}
+
 void llama_moe_og_exact_log_summary(const ggml_moe_og_exact_stats * stats) {
     if (stats == nullptr) {
         return;
@@ -101,6 +141,8 @@ void llama_moe_og_exact_log_summary(const ggml_moe_og_exact_stats * stats) {
     const double   bytes_per_m   = stats->misses ? (double) stats->copied_bytes / (double) stats->misses : 0.0;
     const uint64_t miss_layers   = stats->layers_with_miss;
     const double   hidden_pct    = miss_layers ? 100.0 * (double) stats->ready_before_wait / (double) miss_layers : 100.0;
+    const uint64_t up_tot        = stats->up_ready_before_wait + stats->up_waited_layers;
+    const double   up_hidden_pct = up_tot ? 100.0 * (double) stats->up_ready_before_wait / (double) up_tot : 0.0;
     const double   avg_plan_us   = miss_layers ? ((double) stats->plan_wait_ns / (double) miss_layers) / 1000.0 : 0.0;
     const double   avg_copy_us   = miss_layers ? ((double) stats->copy_ns / (double) miss_layers) / 1000.0 : 0.0;
     const double   avg_win_us    = layers ? ((double) stats->overlap_window_ns / (double) layers) / 1000.0 : 0.0;
@@ -110,6 +152,7 @@ void llama_moe_og_exact_log_summary(const ggml_moe_og_exact_stats * stats) {
             "cache_hits=%llu/%llu (%.2f%%) misses=%llu exact_hits=%llu/%llu (%.1f%%) still_missing=%llu "
             "copied_experts=%llu copied_bytes=%llu (%.1f MiB, %.0f B/miss) "
             "hidden_layers=%llu/%llu (%.1f%% ready_before_wait, waited=%llu) "
+            "up_hidden=%llu/%llu (%.1f%%) "
             "avg_us(window=%.1f, plan=%.1f, copy=%.1f, eff=%.1f GB/s) errors=%llu\n",
             (unsigned long long) layers,
             (unsigned long long) stats->layers_all_hit,
@@ -130,6 +173,9 @@ void llama_moe_og_exact_log_summary(const ggml_moe_og_exact_stats * stats) {
             (unsigned long long) miss_layers,
             hidden_pct,
             (unsigned long long) stats->waited_layers,
+            (unsigned long long) stats->up_ready_before_wait,
+            (unsigned long long) up_tot,
+            up_hidden_pct,
             avg_win_us,
             avg_plan_us,
             avg_copy_us,

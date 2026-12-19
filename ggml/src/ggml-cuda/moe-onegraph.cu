@@ -467,7 +467,8 @@ bool ggml_cuda_moe_og_supported(const ggml_tensor * op) {
     if (op_mode == 1 && ids->type == GGML_TYPE_F32) {
         return ids->ne[0] == map->ne[0] && ids->ne[0] <= 512 && ids->ne[1] >= 1 && ids->ne[1] <= 8 && ids->ne[2] == 1 && ids->ne[3] == 1;
     }
-    if (op_mode == GGML_MOE_OG_MODE_EXACT_BEGIN || op_mode == GGML_MOE_OG_MODE_EXACT_WAIT) {
+    if (op_mode == GGML_MOE_OG_MODE_EXACT_BEGIN || op_mode == GGML_MOE_OG_MODE_EXACT_WAIT ||
+            op_mode == GGML_MOE_OG_MODE_EXACT_WAIT_UP || op_mode == GGML_MOE_OG_MODE_EXACT_WAIT_DOWN) {
         return ids->type == GGML_TYPE_I32 && ggml_nelements(ids) >= 1 && ggml_nelements(ids) <= GGML_MOE_OG_MAX_IDS &&
                ggml_nelements(op) == ggml_nelements(ids);
     }
@@ -652,6 +653,14 @@ void ggml_cuda_moe_og_slots(ggml_backend_cuda_context & ctx, ggml_tensor * dst) 
     }
     if (op_mode == GGML_MOE_OG_MODE_EXACT_WAIT) {
         ggml_cuda_moe_og_exact_wait(ctx, dst);
+        return;
+    }
+    if (op_mode == GGML_MOE_OG_MODE_EXACT_WAIT_UP) {
+        ggml_cuda_moe_og_exact_wait_up(ctx, dst);
+        return;
+    }
+    if (op_mode == GGML_MOE_OG_MODE_EXACT_WAIT_DOWN) {
+        ggml_cuda_moe_og_exact_wait_down(ctx, dst);
         return;
     }
 

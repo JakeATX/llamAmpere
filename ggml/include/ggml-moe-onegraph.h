@@ -34,29 +34,33 @@ extern "C" {
 #define GGML_MOE_OG_MAX_UPD 256  // slot map changes per record: a fill and an eviction per expert
 
 // op_params[5] modes of GGML_OP_MOE_OG_SLOTS
-#define GGML_MOE_OG_MODE_SLOTS       0 // synchronous lookup + copy (legacy ONEGRAPH)
-#define GGML_MOE_OG_MODE_PF_SUBMIT   1 // async speculative/tail-slot prefetch submit (legacy ONEGRAPH-PF)
-#define GGML_MOE_OG_MODE_EXACT_BEGIN 2 // exact router-first miss copy: fork copy stream, plan + copy misses
-#define GGML_MOE_OG_MODE_EXACT_WAIT  3 // exact router-first miss copy: join copy stream, verify & emit slots
+#define GGML_MOE_OG_MODE_SLOTS           0 // synchronous lookup + copy (legacy ONEGRAPH)
+#define GGML_MOE_OG_MODE_PF_SUBMIT       1 // async speculative/tail-slot prefetch submit (legacy ONEGRAPH-PF)
+#define GGML_MOE_OG_MODE_EXACT_BEGIN     2 // exact router-first miss copy: fork copy stream, plan + copy misses
+#define GGML_MOE_OG_MODE_EXACT_WAIT      3 // exact router-first miss copy: join whole-expert ev_done & emit slots
+#define GGML_MOE_OG_MODE_EXACT_WAIT_UP   4 // projection-pipelined (7.3): join ev_up_done before up/gate MUL_MAT_ID
+#define GGML_MOE_OG_MODE_EXACT_WAIT_DOWN 5 // projection-pipelined (7.3): join ev_done before down MUL_MAT_ID
 
 // Counters for exact router-first overlapped miss copy (LLAMA_NANO_EXACT_PF=1), stored in pinned mapped host memory.
-// All fields are written by a single serialized GPU thread per layer visit (strictly ordered by ev_fork / ev_done).
+// All fields are written by a single serialized GPU thread per layer visit (strictly ordered by ev_fork / ev_up_done / ev_done).
 struct ggml_moe_og_exact_stats {
-    uint64_t layers_begun;       // total MoE layer visits entered via EXACT_BEGIN
-    uint64_t layers_all_hit;     // layer visits where all routed experts were already VRAM-resident
-    uint64_t layers_with_miss;   // layer visits with >= 1 non-resident expert
-    uint64_t cache_hits;         // distinct routed experts already resident in VRAM at EXACT_BEGIN
-    uint64_t misses;             // distinct non-resident routed experts planned at EXACT_BEGIN
-    uint64_t exact_hits;         // missing experts copied by exact-PF and verified resident at EXACT_WAIT
-    uint64_t still_missing;      // missing experts still unresolved at EXACT_WAIT (0 in healthy runs)
-    uint64_t copied_experts;     // missing experts copied over PCIe by k_moe_og_exact_copy (== misses)
-    uint64_t copied_bytes;       // bytes copied over PCIe by k_moe_og_exact_copy (== misses * expert_bytes)
-    uint64_t ready_before_wait;  // miss layers whose copy finished >15 us before EXACT_WAIT arrived (fully hidden)
-    uint64_t waited_layers;      // miss layers where EXACT_WAIT waited on remaining copy tail
-    uint64_t plan_wait_ns;       // GPU ns spent waiting for host LRU plan on exact copy stream
-    uint64_t copy_ns;            // GPU ns spent copying missing experts on exact copy stream
-    uint64_t overlap_window_ns;  // GPU ns elapsed between EXACT_BEGIN and EXACT_WAIT across compute stream
-    uint64_t errors;             // timeout or protocol errors (0 in healthy runs)
+    uint64_t layers_begun;         // total MoE layer visits entered via EXACT_BEGIN
+    uint64_t layers_all_hit;       // layer visits where all routed experts were already VRAM-resident
+    uint64_t layers_with_miss;     // layer visits with >= 1 non-resident expert
+    uint64_t cache_hits;           // distinct routed experts already resident in VRAM at EXACT_BEGIN
+    uint64_t misses;               // distinct non-resident routed experts planned at EXACT_BEGIN
+    uint64_t exact_hits;           // missing experts copied by exact-PF and verified resident at final WAIT
+    uint64_t still_missing;        // missing experts still unresolved at final WAIT (0 in healthy runs)
+    uint64_t copied_experts;       // missing experts copied over PCIe by k_moe_og_exact_copy (== misses)
+    uint64_t copied_bytes;         // bytes copied over PCIe by k_moe_og_exact_copy (== misses * expert_bytes)
+    uint64_t ready_before_wait;    // miss layers whose full copy finished >15 us before final WAIT arrived
+    uint64_t waited_layers;        // miss layers where final WAIT waited on remaining copy tail
+    uint64_t up_ready_before_wait; // projection-pipelined miss layers whose up/gate slice finished before WAIT_UP
+    uint64_t up_waited_layers;     // projection-pipelined miss layers where WAIT_UP waited on up/gate slice
+    uint64_t plan_wait_ns;         // GPU ns spent waiting for host LRU plan on exact copy stream
+    uint64_t copy_ns;              // GPU ns spent copying missing experts on exact copy stream
+    uint64_t overlap_window_ns;    // GPU ns elapsed between EXACT_BEGIN and final WAIT across compute stream
+    uint64_t errors;               // timeout or protocol errors (0 in healthy runs)
     uint64_t pad0;
 };
 

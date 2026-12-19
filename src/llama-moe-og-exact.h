@@ -27,6 +27,10 @@
 // Env gate: LLAMA_NANO_EXACT_PF=1 (default OFF). Requires LLAMA_MOE_ONEGRAPH=1 (or NANOOG auto ONEGRAPH).
 bool llama_moe_og_exact_enabled();
 
+// Projection-level pipelining (Review Section 7.3): default ON when LLAMA_NANO_EXACT_PF=1,
+// kill switch LLAMA_NANO_EXACT_PF_PROJ=0 for A/B comparison against whole-expert join.
+bool llama_moe_og_exact_proj_enabled();
+
 // Optional copy CTA count override: LLAMA_NANO_EXACT_PF_BLOCKS (default 16, clamped to [1, 64]).
 int32_t llama_moe_og_exact_blocks();
 
@@ -45,6 +49,8 @@ static inline void llama_moe_og_exact_cpu_pause() {
 // Build EXACT_BEGIN node (op_mode == 2): runs right after exact router top-k before attention.
 // Forks high-priority copy stream, plans via host ClassLRU, copies ONLY non-resident experts into
 // permanent cache slots, updates device map, writes begin_slots [n_ids], and records ev_done.
+// When `down_bank` (optional, src[3]) is non-null, splits the copy phase into up/gate -> ev_up_done
+// followed by down -> ev_done for projection-level pipelining (Section 7.3).
 ggml_tensor * llama_moe_og_exact_build_begin(
         ggml_context * ctx,
         ggml_tensor  * ids,
@@ -55,7 +61,8 @@ ggml_tensor * llama_moe_og_exact_build_begin(
         int32_t        layer,
         int32_t        n_slots,
         int32_t        n_used,
-        int32_t        timeout_ms);
+        int32_t        timeout_ms,
+        ggml_tensor  * down_bank = nullptr);
 
 // Build EXACT_WAIT node (op_mode == 3): runs right before routed MUL_MAT_ID (after mixer + shared expert).
 // Waits on ev_done on the compute stream, verifies slots < n_slots, updates exact-PF counters,
@@ -74,6 +81,35 @@ ggml_tensor * llama_moe_og_exact_build_wait(
         int32_t        n_used,
         int32_t        timeout_ms,
         ggml_tensor  * ids_keep = nullptr);
+
+// Build EXACT_WAIT_UP node (op_mode == 4, Section 7.3): joins ev_up_done immediately before up/gate MUL_MAT_ID
+// so up/gate + activation execute while down slices are still copying on the copy stream.
+ggml_tensor * llama_moe_og_exact_build_wait_up(
+        ggml_context * ctx,
+        ggml_tensor  * begin_slots,
+        ggml_tensor  * map,
+        ggml_tensor  * ctrl,
+        void         * ring_dev,
+        int32_t        row,
+        int32_t        layer,
+        int32_t        n_slots,
+        int32_t        n_used,
+        int32_t        timeout_ms,
+        ggml_tensor  * ids_keep = nullptr);
+
+// Build EXACT_WAIT_DOWN node (op_mode == 5, Section 7.3): joins ev_done immediately before down MUL_MAT_ID
+// (after up/gate + activation), verifies slots < n_slots, and commits exact-PF counters.
+ggml_tensor * llama_moe_og_exact_build_wait_down(
+        ggml_context * ctx,
+        ggml_tensor  * up_slots,
+        ggml_tensor  * map,
+        ggml_tensor  * ctrl,
+        void         * ring_dev,
+        int32_t        row,
+        int32_t        layer,
+        int32_t        n_slots,
+        int32_t        n_used,
+        int32_t        timeout_ms);
 
 // Print exit summary of exact-PF counters (layers, cache hits, misses, exact_hits, still_missing,
 // copied_experts, copied_bytes, overlap ratio, average window / plan / copy durations, errors).
