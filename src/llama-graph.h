@@ -1629,7 +1629,8 @@ struct llm_graph_params {
             return false;
         }
 
-        if (moe_verify_prefix != other.moe_verify_prefix ||
+        if (ubatch.verify_collect_ids != other.ubatch.verify_collect_ids ||
+                moe_verify_prefix != other.moe_verify_prefix ||
                 moe_verify_skip_prefix != other.moe_verify_skip_prefix ||
                 moe_verify_is_replay != other.moe_verify_is_replay) {
             return false;
@@ -1800,6 +1801,7 @@ public:
     std::vector<llm_graph_input_ptr> inputs;
     bool mtp_device_input = false; // fork: device-input and host-input allocations cannot share a graph
     bool mtp_mixed_kvonly = false; // [MTPKVC] this graph ran the mixed catch-up K/V-only + output-only MTP path
+    std::vector<std::pair<int32_t, ggml_tensor *>> moe_verify_routes;
     bool    moe_verify_emitted         = false; // Blocker #6: true iff this graph emitted at least one EXACT_VERIFY node
     int32_t moe_verify_emitted_layers  = 0;     // Should-Fix #1: routed layers that emitted EXACT_VERIFY
     int32_t moe_verify_fallback_layers = 0;     // Should-Fix #1: routed layers that fell back despite verify prefix > 0

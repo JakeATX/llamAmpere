@@ -9599,7 +9599,17 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch &     ubatch
                         cache_preflight_reason);
             }
         }
-        const int32_t eff_vguar = moe_verify_tx.bind_ubatch(
+        const bool collect = moe_verify_tx.needs_collection(ubatch_in.seq_id_unq, ubatch_in.n_seqs_unq,
+                allow_moe_verify && single_seq && eligible_base && cache_preflight_ok, ubatch_in.n_tokens);
+        if (collect) {
+            if (!use_ubatch_copy) {
+                ubatch_leaf = ubatch_in;
+                use_ubatch_copy = true;
+            }
+            ubatch_leaf.verify_collect_ids = true;
+            reject_reason = cache_preflight_ok ? LLAMA_MOE_VR_OTHER : cache_preflight_reason;
+        }
+        const int32_t eff_vguar = collect ? 0 : moe_verify_tx.bind_ubatch(
                 allow_moe_verify,
                 single_seq,
                 ubatch_in.seq_id_unq,
@@ -10259,19 +10269,28 @@ build_graph:
     }
     if (verify_pending_this_ubatch.active) {
         const bool graph_fallback = !res->moe_verify_emitted || res->moe_verify_fallback_layers > 0;
-        if (!verify_pending_this_ubatch.is_replay && graph_fallback && moe_cache != nullptr) {
-            moe_cache->og_exact_verify_note_unsupported(
-                    LLAMA_MOE_VR_GRAPH,
-                    (int32_t) ubatch.n_tokens,
-                    verify_pending_this_ubatch.n_guaranteed,
-                    (int32_t) model.hparams.n_expert_used_max());
+        if (graph_fallback) {
+            moe_cache->og_exact_verify_note_unsupported(LLAMA_MOE_VR_GRAPH, ubatch.n_tokens,
+                    verify_pending_this_ubatch.n_guaranteed, model.hparams.n_expert_used_max());
+            ret = GGML_STATUS_FAILED;
+            return nullptr;
         }
-        if (res->moe_verify_emitted || verify_pending_this_ubatch.is_replay) {
-            moe_verify_pending_submit = verify_pending_this_ubatch;
-        }
+        moe_verify_pending_submit = verify_pending_this_ubatch;
+    } else if (ubatch.verify_collect_ids) {
+        // Generation zero borrows the normal execution slots without taking ownership of any sequence.
+        moe_verify_pending_submit = { true, -1, 0, 0, 1, (int32_t) ubatch.n_tokens, true };
     }
     const auto status = graph_compute(res->get_gf(), ubatch.n_tokens > 1, cpu_lite);
     moe_verify_pending_submit = {};
+    if (ubatch.verify_collect_ids) {
+        synchronize();
+        moe_cache->og_exact_verify_detach(-1, 0);
+        if (status == GGML_STATUS_SUCCESS && !moe_verify_collect(ubatch, *res)) {
+            LLAMA_LOG_ERROR("%s: incomplete expert routes for checkpoint replay\n", __func__);
+            ret = GGML_STATUS_FAILED;
+            return nullptr;
+        }
+    }
     bookkeep_stage.next(nullptr);
     if (b1_cur.active) {
         b1_pp_submit_us += ggml_time_us() - pp_submit_t0;
@@ -17319,7 +17338,9 @@ ggml_status llama_context::graph_compute(ggml_cgraph * gf, bool batched, bool cp
             moe_verify_pending_submit = {};
             moe_cache->og_exact_verify_submit(sub.seq_id, sub.token, sub.n_guaranteed, sub.n_total,
                     sub.n_skip_prefix, sub.is_replay);
-            moe_verify_tx.mark_submitted(sub);
+            if (sub.token != 0) {
+                moe_verify_tx.mark_submitted(sub);
+            }
         }
     }
     ggml_h2d_budget_round(); // HOSTKV08-INK: no-op unless GGML_H2D_BUDGET_MIB is set
@@ -20850,6 +20871,60 @@ bool llama_tree1seq_commit(llama_context * ctx, llama_seq_id seq, const int32_t 
     return false;
 }
 
+// fork: collect the original router decisions after ordinary execution, including uncached large batches.
+bool llama_context::moe_verify_collect(const llama_ubatch & ubatch, const llm_graph_result & res) {
+    std::vector<llama_moe_verify_routes> batch;
+    for (const auto & entry : res.moe_verify_routes) {
+        const auto * t = entry.second;
+        if (t->type != GGML_TYPE_I32 || !ggml_is_contiguous(t) || ggml_nrows(t) != ubatch.n_tokens) {
+            return false;
+        }
+        batch.push_back({ entry.first, (int32_t) t->ne[0], {} });
+        auto & ids = batch.back().ids;
+        ids.resize(ggml_nelements(t));
+        ggml_backend_tensor_get(t, ids.data(), 0, ids.size() * sizeof(int32_t));
+    }
+    for (uint32_t i = 0; i < ubatch.n_seqs_unq; ++i) {
+        const int32_t seq = ubatch.seq_id_unq[i];
+        std::vector<int32_t> rows;
+        for (uint32_t r = 0; r < ubatch.n_tokens; ++r) {
+            if (ubatch.n_seq_id[r] != 1) {
+                return false;
+            }
+            if (ubatch.seq_id[r][0] == seq) {
+                rows.push_back(r);
+            }
+        }
+        auto it = moe_verify_tx.armed_by_seq.find(seq);
+        const bool demand = it == moe_verify_tx.armed_by_seq.end();
+        llama_moe_verify_armed ordinary;
+        if (demand) {
+            ordinary.token = moe_verify_tx.next_token++;
+            ordinary.n_total = ordinary.n_guaranteed = (int32_t) rows.size();
+        }
+        auto & arm = demand ? ordinary : it->second;
+        if (!arm.append(batch, rows)) {
+            return false;
+        }
+        if (arm.collected < arm.n_total) {
+            continue;
+        }
+        if (!moe_cache->og_exact_verify_collect(seq, arm)) {
+            return false;
+        }
+        if (demand) {
+            if (!moe_cache->og_exact_verify_commit(seq, arm.token, arm.n_total)) {
+                return false;
+            }
+        } else {
+            moe_verify_tx.detached_by_token[arm.token] = { true, seq, arm.token, arm.n_skip_prefix,
+                    arm.n_guaranteed, arm.n_total, arm.is_replay };
+            moe_verify_tx.armed_by_seq.erase(it);
+        }
+    }
+    return !batch.empty();
+}
+
 uint64_t llama_context::moe_verify_begin_ex(llama_seq_id seq_id, int32_t n_skip_prefix, int32_t n_guaranteed, int32_t n_total, bool is_replay) {
     // Blocker #2: verify/replay hooks MUST be completely inert unless verify is explicitly active.
     if (!moe_cache || !moe_cache->og_exact_verify_enabled()) {
@@ -20886,7 +20961,7 @@ bool llama_context::moe_verify_commit(llama_seq_id seq_id, uint64_t token, int32
         return false;
     }
     if (!sub.active) {
-        return true; // disarmed an armed-but-unsubmitted request
+        return n_accepted_rows == 0; // no complete submission to credit
     }
     // Synchronize submitted GPU work before draining worker & committing so async commits never return early.
     if (sched_sync_pending) {
@@ -20895,8 +20970,7 @@ bool llama_context::moe_verify_commit(llama_seq_id seq_id, uint64_t token, int32
     if (rollback.active) {
         moe_cache->og_exact_verify_detach(rollback.seq_id, rollback.token);
     }
-    moe_cache->og_exact_verify_commit(sub.seq_id, sub.token, n_accepted_rows);
-    return true;
+    return moe_cache->og_exact_verify_commit(sub.seq_id, sub.token, n_accepted_rows);
 }
 
 uint64_t llama_moe_verify_begin(struct llama_context * ctx, llama_seq_id seq_id, int32_t n_guaranteed, int32_t n_total) {

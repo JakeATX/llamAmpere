@@ -814,6 +814,9 @@ int main() {
         const llm_graph_params gp1_sk1  = make_gp(1, 1, false);
         const llm_graph_params gp2_rep  = make_gp(2, 1, true);
         const llm_graph_params gp3_rep  = make_gp(3, 0, true);
+        auto collect = make_gp(0);
+        collect.ubatch.verify_collect_ids = true;
+        CHECK(!gp0.allow_reuse(collect) && !collect.allow_reuse(gp0));
         CHECK( gp0.allow_reuse(gp0));
         CHECK( gp1.allow_reuse(gp1));
         CHECK( gp2.allow_reuse(gp2));
@@ -1100,6 +1103,19 @@ int main() {
         const uint64_t tok_rep_fb = tx.arm_ex(0, /*n_skip_prefix=*/2, /*n_guaranteed=*/2, /*n_total=*/4, /*is_replay=*/true);
         CHECK(tx.bind_ubatch(true, true, seq0, 1, 4, true, 10, 30, 32, pend, rej, false, LLAMA_MOE_VR_OTHER) == 0);
         CHECK(pend.active && pend.is_replay && pend.token == tok_rep_fb && rej == LLAMA_MOE_VR_NONE);
+
+        const uint64_t split = tx.arm_ex(0, 2, 2, 4, true);
+        CHECK(tx.needs_collection(multi_seqs, 2, false, 4));
+        CHECK(tx.needs_collection(seq0, 1, false, 4));
+        CHECK(!tx.needs_collection(seq0, 1, true, 4));
+        auto & arm = tx.armed_by_seq.at(0);
+        CHECK(!arm.append({}, { 0 }));
+        CHECK(arm.append({ { 1, 2, { 1, 2, 9, 9, 3, 4 } } }, { 0, 2 }));
+        CHECK(tx.needs_collection(seq0, 1, true, 2));
+        CHECK(arm.append({ { 1, 2, { 5, 6, 7, 8 } } }, { 0, 1 }));
+        CHECK(arm.collected == 4 && arm.token == split && arm.n_skip_prefix == 2);
+        CHECK(arm.routes[0].ids == std::vector<int32_t>({ 1, 2, 3, 4, 5, 6, 7, 8 }));
+        CHECK(!arm.append({ { 1, 2, { 9, 10 } } }, { 0 }));
 
         printf("ok 9: Blocker #5/#6 & Should-Fix #1 verify token ownership, preflight capacity parity, detach & stale-token rejection verified\n");
     }

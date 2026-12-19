@@ -660,6 +660,8 @@ public:
     // fork (NANO-EXACT-PF B5/S2/Blocker #5/#6): per-sequence armed verify metadata and submitted/detached owners
     llama_moe_verify_tx_tracker moe_verify_tx;
     llama_moe_verify_submitted  moe_verify_pending_submit;
+    llama_moe_cache * get_moe_cache() const { return moe_cache.get(); }
+    bool     moe_verify_collect(const llama_ubatch & ubatch, const llm_graph_result & res);
     uint64_t moe_verify_begin(llama_seq_id seq_id, int32_t n_guaranteed, int32_t n_total);
     uint64_t moe_verify_begin_ex(llama_seq_id seq_id, int32_t n_skip_prefix, int32_t n_guaranteed, int32_t n_total, bool is_replay);
     bool     moe_verify_commit(llama_seq_id seq_id, uint64_t token, int32_t n_accepted_rows);

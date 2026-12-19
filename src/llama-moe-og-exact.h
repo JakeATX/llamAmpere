@@ -336,6 +336,15 @@ struct llama_moe_og_verify_stats {
     uint64_t unsupported_graph  = 0; // graph-construction fallback after preflight passed
 };
 
+struct llama_moe_og_stats {
+    ggml_moe_og_exact_stats exact = {};
+    llama_moe_og_verify_stats verify;
+    int32_t slots = 0;
+    int32_t filled = 0;
+    int64_t clock = 0;
+    size_t misses = 0;
+};
+
 // Should-Fix #1: exact per-layer capacity predicate shared by verify preflight and get_slot_map().
 // Mirrors get_slot_map(): n_tokens <= max_batch && min(n_tokens * n_expert_used, ep_lim) <= n_cap,
 // plus live permanent-slot headroom for guaranteed/replay rows.
@@ -367,12 +376,50 @@ static inline bool llama_moe_og_verify_layer_fits(
 
 // Blocker #5/#6: separate per-sequence armed verify/replay requests, active submitted owner, and detached
 // pending transactions (each stamped with an explicit monotonic caller-held generation token).
+struct llama_moe_verify_routes {
+    int32_t layer;
+    int32_t used;
+    std::vector<int32_t> ids;
+};
+
 struct llama_moe_verify_armed {
     uint64_t token         = 0;
     int32_t  n_skip_prefix = 0;
     int32_t  n_guaranteed  = 0;
     int32_t  n_total       = 0;
     bool     is_replay     = false;
+    int32_t  collected     = 0;
+    std::vector<llama_moe_verify_routes> routes;
+
+    bool append(const std::vector<llama_moe_verify_routes> & batch, const std::vector<int32_t> & rows) {
+        if (batch.empty() || rows.empty() || rows.size() > (size_t) (n_total - collected)) {
+            return false;
+        }
+        if (routes.empty()) {
+            for (const auto & src : batch) {
+                routes.push_back({ src.layer, src.used, {} });
+            }
+        }
+        if (routes.size() != batch.size()) {
+            return false;
+        }
+        for (size_t i = 0; i < batch.size(); ++i) {
+            const auto & src = batch[i];
+            auto & dst = routes[i];
+            if (src.layer != dst.layer || src.used != dst.used || src.used < 1) {
+                return false;
+            }
+            for (int32_t row : rows) {
+                if (row < 0 || (size_t) row >= src.ids.size() / src.used) {
+                    return false;
+                }
+                const auto start = src.ids.begin() + (size_t) row * src.used;
+                dst.ids.insert(dst.ids.end(), start, start + src.used);
+            }
+        }
+        collected += (int32_t) rows.size();
+        return true;
+    }
 };
 
 struct llama_moe_verify_submitted {
@@ -421,7 +468,7 @@ struct llama_moe_verify_tx_tracker {
                 (int64_t) n_skip_prefix + n_guaranteed == n_total && (n_skip_prefix > 0 || n_guaranteed >= 2);
         if (valid_verify || valid_replay) {
             const uint64_t tok = next_token++;
-            armed_by_seq[seq_id] = { tok, n_skip_prefix, n_guaranteed, n_total, is_replay };
+            armed_by_seq[seq_id] = { tok, n_skip_prefix, n_guaranteed, n_total, is_replay, 0, {} };
             return tok;
         }
         armed_by_seq.erase(seq_id);
@@ -431,6 +478,17 @@ struct llama_moe_verify_tx_tracker {
     uint64_t arm(int32_t seq_id, int32_t n_guaranteed, int32_t n_total,
                  std::vector<llama_moe_verify_submitted> * out_leaked = nullptr) {
         return arm_ex(seq_id, 0, n_guaranteed, n_total, false, out_leaked);
+    }
+
+    bool needs_collection(const int32_t * seq_ids, int32_t count, bool eligible, int32_t rows) const {
+        for (int32_t i = 0; seq_ids && i < count; ++i) {
+            const auto it = armed_by_seq.find(seq_ids[i]);
+            if (it != armed_by_seq.end() && (it->second.is_replay || it->second.n_skip_prefix > 0 || it->second.collected > 0) &&
+                    (!eligible || it->second.collected > 0 || it->second.n_total != rows)) {
+                return true;
+            }
+        }
+        return false;
     }
 
     // Bind verification/replay strictly to a complete single-ubatch, single-sequence decode.

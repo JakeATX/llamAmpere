@@ -2713,6 +2713,7 @@ void llm_graph_result::reset() {
     t_embd_pooled = nullptr;
     t_h_nextn     = nullptr;
     t_logits_ids  = nullptr;
+    moe_verify_routes.clear();
     moe_verify_emitted         = false;
     moe_verify_emitted_layers  = 0;
     moe_verify_fallback_layers = 0;
@@ -5151,6 +5152,14 @@ llm_graph_moe_cache_slots llm_graph_context::build_moe_cache_slots(
     // Always update per-layer decode_weights (cleared to nullptr on prompt batches so prefill is 100% lossless).
     moe_cache->set_decode_weights(cache_il, allow_ssd_skip ? weights : nullptr);
     const bool want_verify = res->get_moe_verify_prefix() > 0;
+
+    // fork: fallback replay also needs the routes of layers without a slot map.
+    if (ubatch.verify_collect_ids) {
+        ggml_tensor * routes = ggml_cont(ctx0, selected_experts);
+        ggml_set_output(routes);
+        ggml_build_forward_expand(gf, routes);
+        res->moe_verify_routes.emplace_back(cache_il, routes);
+    }
 
     ggml_tensor * cpu_map  = cpu_part ? moe_cache->get_cpu_map(cache_il, selected_experts->ne[1]) : nullptr;
     ggml_tensor * slot_map = moe_cache->get_slot_map(cache_il, selected_experts->ne[1], selected_experts->ne[0], cpu_map != nullptr);

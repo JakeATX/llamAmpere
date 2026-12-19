@@ -29,6 +29,7 @@
 #include "ggml-alloc.h"
 #include "ggml-backend.h"
 #include "ggml-moe-onegraph.h"
+#include "llama-context.h"
 #include "llama-moe-cache-lru.h"
 #include "llama-moe-og-exact.h"
 #include "llama-moe-onegraph.h"
@@ -1935,6 +1936,38 @@ int main() {
             llama_free(lctx);
         }
 
+        // Force capacity, max_batch and split-ubatch replay through the actual target graph.
+        for (int mode : { 0, 1, 2 }) {
+            set_env_var("LLAMA_MOE_CACHE_SLOTS", mode == 0 ? "12" : "40");
+            set_env_var("LLAMA_MOE_CACHE_MAX_BATCH", mode == 1 ? "8" : "32");
+            llama_context_params cp = llama_context_default_params();
+            cp.n_ctx = cfg.n_ctx;
+            cp.n_batch = 16;
+            cp.n_ubatch = mode == 2 ? 2 : 16;
+            cp.moe_prefetch = 0;
+            cp.moe_cache_size = 4u * 1024u * 1024u;
+            llama_context * ctx = llama_init_from_model(model, cp);
+            CHECK(ctx && ctx->get_moe_cache());
+            const int count = mode == 0 ? 4 : 9;
+            const int skip = mode == 0 ? 2 : 6;
+            if (mode != 2) {
+                CHECK(!ctx->get_moe_cache()->get_slot_map(1, count, cfg.n_expert_used, false));
+            }
+            std::vector<float> logits;
+            const uint64_t token = llama_moe_verify_begin_ex(ctx, 0, skip, count - skip, count, true);
+            CHECK(token && nemochonk_fixture_decode_batch(ctx, std::vector<llama_token>(toks.begin(), toks.begin() + count),
+                    0, 0, cfg.n_vocab, logits));
+            llama_moe_og_stats stats;
+            CHECK(ctx->get_moe_cache()->og_stats(1, stats) && stats.clock == 0);
+            CHECK(llama_moe_verify_commit(ctx, 0, token, count - skip));
+            CHECK(ctx->get_moe_cache()->og_stats(1, stats));
+            CHECK(stats.clock == count - skip && stats.verify.committed_rows == (uint64_t) (count - skip));
+            CHECK(stats.verify.lookups == 0 && stats.verify.unsupported_other > 0 && stats.filled > 0);
+            CHECK(!llama_moe_verify_commit(ctx, 0, token, count - skip));
+            llama_free(ctx);
+        }
+        set_env_var("LLAMA_MOE_CACHE_SLOTS", nullptr);
+        set_env_var("LLAMA_MOE_CACHE_MAX_BATCH", nullptr);
         set_env_var("LLAMA_MOE_ONEGRAPH", nullptr);
         set_env_var("LLAMA_NANO_EXACT_PF", nullptr);
         set_env_var("LLAMA_NANO_EXACT_PF_PROJ", nullptr);

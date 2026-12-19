@@ -117,6 +117,7 @@ struct llama_ubatch {
     int32_t verify_guaranteed  = 0;
     int32_t verify_skip_prefix = 0;
     bool    verify_is_replay   = false;
+    bool    verify_collect_ids = false;
 };
 
 // crash if a mixed ubatch reaches code that expects only tokens or only embd

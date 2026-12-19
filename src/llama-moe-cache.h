@@ -9,6 +9,8 @@
 #include <vector>
 
 struct llama_model;
+struct llama_moe_verify_armed;
+struct llama_moe_og_stats;
 
 // keeps recently and repeatedly used experts of host-resident MoE layers in a device buffer
 // each layer has a slot map in host memory: when the scheduler copies it to the device, the copy callback uploads the missing experts
@@ -136,9 +138,11 @@ public:
             int32_t n_guaranteed = 1, int32_t n_skip_prefix = 0, bool is_replay = false) const;
     void          og_exact_verify_submit(int32_t seq_id, uint64_t token, int32_t n_guaranteed, int32_t n_total,
             int32_t n_skip_prefix = 0, bool is_replay = false);
+    bool          og_exact_verify_collect(int32_t seq_id, llama_moe_verify_armed & arm);
     void          og_exact_verify_detach(int32_t seq_id, uint64_t token);
     void          og_exact_verify_cancel_all();
-    void          og_exact_verify_commit(int32_t seq_id, uint64_t token, int32_t n_accepted_rows);
+    bool          og_stats(int32_t il, llama_moe_og_stats & out);
+    bool          og_exact_verify_commit(int32_t seq_id, uint64_t token, int32_t n_accepted_rows);
     void          og_exact_verify_note_unsupported(int32_t reason, int32_t n_tokens, int32_t n_guaranteed, int32_t n_used);
     void          og_prepare();
     void          og_check_result(); // fork (ONEGRAPH): abort on a timed-out lookup before results are read
