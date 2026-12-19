@@ -494,9 +494,9 @@ int main() {
         ggml_build_forward_expand(gf_off, cur);
         ggml_build_forward_expand(gf_off, pf);
         int idx_cur = -1, idx_pf = -1;
-        for (int i = 0; i < gf_off->n_nodes; ++i) {
-            if (gf_off->nodes[i] == cur) { idx_cur = i; }
-            if (gf_off->nodes[i] == pf)  { idx_pf  = i; }
+        for (int i = 0; i < ggml_graph_n_nodes(gf_off); ++i) {
+            if (ggml_graph_node(gf_off, i) == cur) { idx_cur = i; }
+            if (ggml_graph_node(gf_off, i) == pf)  { idx_pf  = i; }
         }
         CHECK(idx_cur >= 0 && idx_pf > idx_cur);
         ggml_free(ctx);
@@ -530,12 +530,14 @@ int main() {
         ggml_build_forward_expand(gf, wdn);
 
         int i_beg = -1, i_mix = -1, i_wup = -1, i_act = -1, i_wdn = -1;
-        for (int i = 0; i < gf->n_nodes; ++i) {
-            if (gf->nodes[i] == beg)   { i_beg = i; }
-            if (gf->nodes[i] == mixer) { i_mix = i; }
-            if (gf->nodes[i] == wup)   { i_wup = i; }
-            if (gf->nodes[i] == act)   { i_act = i; }
-            if (gf->nodes[i] == wdn)   { i_wdn = i; }
+        const int n_nodes = ggml_graph_n_nodes(gf);
+        for (int i = 0; i < n_nodes; ++i) {
+            const ggml_tensor * node = ggml_graph_node(gf, i);
+            if (node == beg)   { i_beg = i; }
+            if (node == mixer) { i_mix = i; }
+            if (node == wup)   { i_wup = i; }
+            if (node == act)   { i_act = i; }
+            if (node == wdn)   { i_wdn = i; }
         }
         CHECK(i_beg >= 0 && i_beg < i_mix && i_mix < i_wup && i_wup < i_act && i_act < i_wdn);
         auto is_sync = [](const ggml_tensor * t) {
@@ -544,13 +546,13 @@ int main() {
 
         // Single split [0, n_nodes): overlap preserved (0 lowered)
         const int s1_b[1] = { 0 };
-        const int s1_e[1] = { gf->n_nodes };
+        const int s1_e[1] = { n_nodes };
         CHECK(ggml_backend_sched_lower_moe_exact_splits(gf, s1_b, s1_e, 1, false) == 0);
         CHECK(!is_sync(beg) && !is_sync(wup) && !is_sync(wdn));
 
         // Split Point A: split between BEGIN and WAIT_UP (mixer on another backend) -> ALL 3 lowered!
         const int sa_b[3] = { 0, i_mix, i_wup };
-        const int sa_e[3] = { i_mix, i_wup, gf->n_nodes };
+        const int sa_e[3] = { i_mix, i_wup, n_nodes };
         CHECK(ggml_backend_sched_lower_moe_exact_splits(gf, sa_b, sa_e, 3, false) == 1);
         CHECK(is_sync(beg) && is_sync(wup) && is_sync(wdn));
 
@@ -560,7 +562,7 @@ int main() {
 
         // Split Point B: split between WAIT_UP and WAIT_DOWN (act on another backend) -> ALL 3 lowered!
         const int sb_b[3] = { 0, i_act, i_wdn };
-        const int sb_e[3] = { i_act, i_wdn, gf->n_nodes };
+        const int sb_e[3] = { i_act, i_wdn, n_nodes };
         CHECK(ggml_backend_sched_lower_moe_exact_splits(gf, sb_b, sb_e, 3, false) == 1);
         CHECK(is_sync(beg) && is_sync(wup) && is_sync(wdn));
 
@@ -577,13 +579,16 @@ int main() {
         ggml_build_forward_expand(gf2, m2);
         ggml_build_forward_expand(gf2, w2);
         int i_b2 = -1, i_m2 = -1, i_w2 = -1;
-        for (int i = 0; i < gf2->n_nodes; ++i) {
-            if (gf2->nodes[i] == beg2) { i_b2 = i; }
-            if (gf2->nodes[i] == m2)   { i_m2 = i; }
-            if (gf2->nodes[i] == w2)   { i_w2 = i; }
+        const int n_nodes2 = ggml_graph_n_nodes(gf2);
+        for (int i = 0; i < n_nodes2; ++i) {
+            const ggml_tensor * node = ggml_graph_node(gf2, i);
+            if (node == beg2) { i_b2 = i; }
+            if (node == m2)   { i_m2 = i; }
+            if (node == w2)   { i_w2 = i; }
         }
+        CHECK(i_b2 >= 0 && i_b2 < i_m2 && i_m2 < i_w2);
         const int s2_b[3] = { 0, i_m2, i_w2 };
-        const int s2_e[3] = { i_m2, i_w2, gf2->n_nodes };
+        const int s2_e[3] = { i_m2, i_w2, n_nodes2 };
         CHECK(ggml_backend_sched_lower_moe_exact_splits(gf2, s2_b, s2_e, 3, false) == 1);
         CHECK(is_sync(beg2) && is_sync(w2));
 
@@ -707,25 +712,25 @@ int main() {
     {
         auto assert_lru_equal = [](const moe_cache_lru & a, const moe_cache_lru & b,
                                    const std::vector<std::vector<int32_t>> & sma,
-                                   const std::vector<std::vector<int32_t>> & smb) {
-            CHECK(a.verify_invariants());
-            CHECK(b.verify_invariants());
-            CHECK(a.n_filled == b.n_filled);
-            CHECK(a.key_of   == b.key_of);
-            CHECK(a.prev     == b.prev);
-            CHECK(a.next     == b.next);
-            CHECK(a.list_of  == b.list_of);
-            CHECK(a.clock    == b.clock);
-            CHECK(a.last_use == b.last_use);
+                                   const std::vector<std::vector<int32_t>> & smb) -> bool {
+            if (!a.verify_invariants() || !b.verify_invariants()) { return false; }
+            if (a.n_filled != b.n_filled || a.key_of != b.key_of || a.prev != b.prev ||
+                    a.next != b.next || a.list_of != b.list_of || a.clock != b.clock ||
+                    a.last_use != b.last_use || sma != smb) {
+                return false;
+            }
             for (int c = 0; c < moe_cache_lru::n_class; ++c) {
-                CHECK(a.head[c] == b.head[c]);
-                CHECK(a.tail[c] == b.tail[c]);
+                if (a.head[c] != b.head[c] || a.tail[c] != b.tail[c]) {
+                    return false;
+                }
             }
-            CHECK(a.crf.size() == b.crf.size());
+            if (a.crf.size() != b.crf.size()) { return false; }
             for (size_t i = 0; i < a.crf.size(); ++i) {
-                CHECK(std::fabs(a.crf[i] - b.crf[i]) < 1e-6f);
+                if (std::fabs(a.crf[i] - b.crf[i]) >= 1e-6f) {
+                    return false;
+                }
             }
-            CHECK(sma == smb);
+            return true;
         };
 
         // 10a. Exact A-vs-B victim reproducer from review:
@@ -782,14 +787,16 @@ int main() {
             CHECK(sm_v[0][1] == slot_B);
             CHECK(sm_v[0][10] == slot_A);
             CHECK(map_changed && ops.size() == 1 && ops[0].il == 0 && ops[0].expert == 10 && ops[0].slot == slot_A);
-            assert_lru_equal(lru_v, lru_ref, sm_v, sm_r);
+            CHECK(assert_lru_equal(lru_v, lru_ref, sm_v, sm_r));
         }
 
-        // 10b. commit(0) rollback in BOTH Case 1 (pure staging) AND Case 2 (borrowed permanent execution slots)
+        // 10b. commit(0) rollback in pure staging (0 borrow), partial borrow (2 borrow) & full borrow (4 borrow)
         {
             constexpr int32_t N_EXP = 32, N_SLOTS = 6, N_USED = 4;
-            for (int case_id = 0; case_id < 2; ++case_id) {
-                const int32_t n_vstage = (case_id == 0) ? 8 : 2; // Case 1: pure staging; Case 2: borrows 2 permanent slots
+            const int32_t vstages[3]      = { 8, 4, 2 };
+            const size_t  exp_borrows[3]  = { 0, 2, 4 };
+            for (int case_id = 0; case_id < 3; ++case_id) {
+                const int32_t n_vstage = vstages[case_id];
                 moe_cache_lru lru_v, lru_ref;
                 lru_v.init(1, N_EXP, N_SLOTS);
                 lru_ref.init(1, N_EXP, N_SLOTS);
@@ -828,12 +835,12 @@ int main() {
                 for (const auto & op : ops) {
                     phys_bank[op.slot] = lru_v.make_key(op.il, op.expert);
                 }
-                if (case_id == 0) {
+                if (exp_borrows[case_id] == 0) {
                     CHECK(!map_changed && ops.empty());
                 } else {
-                    CHECK(map_changed && ops.size() == 2); // restored the 2 borrowed permanent slots!
+                    CHECK(map_changed && ops.size() == exp_borrows[case_id]);
                 }
-                assert_lru_equal(lru_v, lru_ref, sm_v, sm_r);
+                CHECK(assert_lru_equal(lru_v, lru_ref, sm_v, sm_r));
                 CHECK(phys_bank == lru_ref.key_of);
             }
         }
@@ -870,7 +877,7 @@ int main() {
             for (int r = 0; r < 3; ++r) {
                 CHECK(lru_ref.plan(0, vids + r * 2, 2, 1, 2, 0, no_cpu, fills, cpu, n_hit, true));
             }
-            assert_lru_equal(lru_v, lru_ref, sm_v, sm_r);
+            CHECK(assert_lru_equal(lru_v, lru_ref, sm_v, sm_r));
             CHECK(phys_bank == lru_ref.key_of);
         }
 
@@ -942,7 +949,7 @@ int main() {
                         CHECK(lru_ref.plan(il, layer_ids[il].data() + r * N_USED, N_USED, 1, N_USED, 0, no_cpu, r_fills, r_cpu, r_hit, true));
                     }
                 }
-                assert_lru_equal(lru_v, lru_ref, sm_v, sm_r);
+                CHECK(assert_lru_equal(lru_v, lru_ref, sm_v, sm_r));
                 for (int32_t s = 0; s < N_SLOTS; ++s) {
                     if (lru_ref.key_of[s] >= 0) {
                         CHECK(phys_bank[s] == lru_ref.key_of[s]);
