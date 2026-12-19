@@ -694,6 +694,7 @@ static __global__ void __launch_bounds__(32) k_v3_rot_fwht(
 // =================================================================================================
 struct v3_aif25_smem {
     float    mscr[2][2112];
+    uint16_t history[2][2112];
     float    em0[48];
     float    em1[48];
     float    tgt[128];
@@ -738,7 +739,7 @@ struct alignas(16) aif25_edges {
 
 static __global__ void k_v3_aif25_edges(aif25_edges * edges) {
     const int idx = blockIdx.x * blockDim.x + threadIdx.x;
-    const int t = idx & 2047;
+    const int t = ((idx & 31) << 6) | ((idx >> 5) & 63);
     const int lo = (idx >> 11) * 8;
     aif25_edges pack;
 #pragma unroll
@@ -752,20 +753,17 @@ static __global__ void k_v3_aif25_edges(aif25_edges * edges) {
 }
 
 static __device__ __forceinline__ void aif25_prepare_step_device(
-        v3_aif25_smem & S, int tid, int step_idx, int p, float d_scale,
-        const float * __restrict__ U_tile8, const float * __restrict__ D_tile8,
-        bool has_psp_bufs, const uint64_t * __restrict__ qp_cur,
-        float * __restrict__ adj0, float * __restrict__ adj1,
-        float & wc0_out, float & wc1_out) {
+        v3_aif25_smem & S, int tid, int p, float d_scale,
+        const float * __restrict__ U_tile8, const float * __restrict__ D_tile8) {
     const int ct = p >> 2;
     const int m  = p & 3;
     if (U_tile8 && tid < 64) S.u8_cur[tid] = U_tile8[ct * 64 + tid];
-    if (D_tile8 && tid < 8)  S.d8_cur[tid] = D_tile8[ct * 8 + tid];
+    if (tid < 8) S.d8_cur[tid] = D_tile8 ? D_tile8[ct * 8 + tid] : 1.0f;
     __syncthreads();
 
     if (tid == 0) {
         bool hp = false;
-        if (U_tile8 != nullptr && has_psp_bufs) {
+        if (U_tile8 != nullptr) {
             for (int k = 0; k < 8 && !hp; ++k) {
                 for (int c = k + 1; c < 8; ++c) {
                     if (fabsf(S.u8_cur[k * 8 + c]) > 0.05f) { hp = true; break; }
@@ -776,8 +774,8 @@ static __device__ __forceinline__ void aif25_prepare_step_device(
     }
     __syncthreads();
 
-    wc0_out = D_tile8 ? S.d8_cur[2 * m + 0] : 1.0f;
-    wc1_out = D_tile8 ? S.d8_cur[2 * m + 1] : 1.0f;
+    const float wc0 = S.d8_cur[2 * m];
+    const float wc1 = S.d8_cur[2 * m + 1];
     const float y0 = S.tgt[2 * p + 0];
     const float y1 = S.tgt[2 * p + 1];
 
@@ -786,8 +784,8 @@ static __device__ __forceinline__ void aif25_prepare_step_device(
             const float lv = ((float) tid - 22.5f) * d_scale;
             const float d0 = lv - y0;
             const float d1 = lv - y1;
-            S.em0[tid] = wc0_out * d0 * d0;
-            S.em1[tid] = wc1_out * d1 * d1;
+            S.em0[tid] = wc0 * d0 * d0;
+            S.em1[tid] = wc1 * d1 * d1;
         }
         __syncthreads();
         return;
@@ -801,152 +799,119 @@ static __device__ __forceinline__ void aif25_prepare_step_device(
         S.em1[tid] = (y0 - lv) * u01;
     }
     __syncthreads();
+}
 
-    const int k_hist_lo = (step_idx >= m) ? 0 : 2 * (m - step_idx);
-    const int k_hist_hi = 2 * m;
-#pragma unroll
-    for (int it = 0; it < 8; ++it) {
-        const int idx = tid + 256 * it;
-        float a0 = y0, a1 = y1;
-        if (k_hist_lo < k_hist_hi) {
-            const uint64_t qp = qp_cur[idx];
-            for (int k = k_hist_lo; k < k_hist_hi; ++k) {
-                const uint32_t qk = (uint32_t) ((qp >> (8 * k)) & 0xFFu);
-                const float ek = S.tgt[ct * 8 + k] - S.em0[qk];
-                a0 = fmaf(ek, S.u8_cur[k * 8 + c0], a0);
-                a1 = fmaf(ek, S.u8_cur[k * 8 + c1], a1);
-            }
-        }
-        adj0[idx] = a0;
-        adj1[idx] = a1;
+// One warp handles a 32 x 32 butterfly. Each lane owns one predecessor and broadcasts its adjusted targets to all successors.
+static __device__ __forceinline__ void aif25_adjust(
+        const v3_aif25_smem & S, int p, int pred, uint32_t history, float & a0, float & a1) {
+    const int c = 2 * (p & 3);
+    a0 = S.tgt[2 * p];
+    a1 = S.tgt[2 * p + 1];
+    // Up to three preceding 16-bit states overlap by 11 bits. Only the three dropped 5-bit suffixes need to be saved.
+    const uint32_t path = ((uint32_t) pred << 15) | history;
+    for (int k = 0; k < c; k += 2) {
+        uint32_t u0, u1;
+        aif25_decode_u8((path >> (5 * (3 - (c - k) / 2))) & 65535u, u0, u1);
+        const int i = 2 * p - c + k;
+        const float e0 = S.tgt[i]     - S.em0[u0];
+        const float e1 = S.tgt[i + 1] - S.em0[u1];
+        a0 = fmaf(e0, S.u8_cur[k * 8 + c], a0);
+        a1 = fmaf(e0, S.u8_cur[k * 8 + c + 1], a1);
+        a0 = fmaf(e1, S.u8_cur[k * 8 + 8 + c], a0);
+        a1 = fmaf(e1, S.u8_cur[k * 8 + 8 + c + 1], a1);
     }
-    __syncthreads();
+}
+
+template <bool PSP>
+static __device__ __forceinline__ void aif25_score(
+        const v3_aif25_smem & S, const aif25_edges * edges, float score,
+        float a0, float a1, float wc0, float wc1, float & best_c, int & best_lo) {
+#pragma unroll 1
+    for (int base = 0; base < 32; base += 8) {
+        const aif25_edges pack = edges[(base / 8) * 2048];
+#pragma unroll
+        for (int j = 0; j < 8; ++j) {
+            const int lo = base + j;
+            const uint32_t uv = pack.pairs[j / 2] >> (16 * (j & 1));
+            const uint32_t u0 = uv & 255u;
+            const uint32_t u1 = (uv >> 8) & 255u;
+            const float prev = __shfl_sync(0xffffffffu, score, lo);
+            float c;
+            if (PSP) {
+                const float d0 = S.em0[u0] - __shfl_sync(0xffffffffu, a0, lo);
+                const float d1 = S.em0[u1] - (__shfl_sync(0xffffffffu, a1, lo) + S.em1[u0]);
+                c = prev + wc0 * (d0 * d0) + wc1 * (d1 * d1);
+            } else {
+                c = prev + S.em0[u0] + S.em1[u1];
+            }
+            if (c < best_c) { best_c = c; best_lo = lo; }
+        }
+    }
 }
 
 static __device__ void aif25_viterbi_window_device(
         v3_aif25_smem & S, uint8_t * arg_cta, const aif25_edges * edges, float d_scale,
         int p_lo, int p_end, int st_in, int st_out, bool write_to_win,
-        const float * __restrict__ U_tile8, const float * __restrict__ D_tile8,
-        uint64_t * __restrict__ qp0, uint64_t * __restrict__ qp1,
-        float * __restrict__ adj0, float * __restrict__ adj1) {
+        const float * __restrict__ U_tile8, const float * __restrict__ D_tile8) {
     const int tid  = threadIdx.x;
     const int lane = tid & 31;
     const int warp = tid >> 5;
     const int L    = p_end - p_lo;
     const float INF = 1e30f;
-    const bool has_psp_bufs = (U_tile8 != nullptr) && (qp0 != nullptr) && (qp1 != nullptr) && (adj0 != nullptr) && (adj1 != nullptr);
 
-    int cur = 0;
-    uint64_t * qp_cur = qp0;
-    uint64_t * qp_nxt = qp1;
 #pragma unroll
     for (int it = 0; it < 8; ++it) {
         const int t = tid + 256 * it;
         S.mscr[0][aif25_pad(t)] = (st_in >= 0 && t != st_in) ? INF : 0.0f;
-        if (has_psp_bufs) qp_cur[t] = 0ULL;
     }
     __syncthreads();
 
-    for (int step = 1; step < L; ++step) {
-        const int s = step - 1;
-        const int p_prev = (p_lo + s) & 63;
-        const int m_prev = p_prev & 3;
-        float wc0 = 1.0f, wc1 = 1.0f;
-        aif25_prepare_step_device(
-            S, tid, s, p_prev, d_scale, U_tile8, D_tile8, has_psp_bufs, qp_cur, adj0, adj1, wc0, wc1);
-
-        const int nxt = cur ^ 1;
-        uint8_t * arg_step = arg_cta + (size_t) step * 2048u;
-        const bool keep_pack = has_psp_bufs && S.tile_has_psp && (m_prev < 3);
-        const int sh_pack = 16 * m_prev;
-
-#pragma unroll 1
-        for (int it = 0; it < 8; ++it) {
-            const int t = tid + 256 * it;
-            float best_c = INF;
-            uint32_t best_lo = 0u;
-            const uint32_t base_s = (uint32_t) t << 5;
-            const int p_base = (t & 63) << 5;
-            const int m_base = aif25_pad(p_base);
-#pragma unroll 1
-            for (int base = 0; base < 32; base += 8) {
-                const aif25_edges pack = edges[(base / 8) * 2048 + t];
-#pragma unroll
-                for (int j = 0; j < 8; ++j) {
-                    const int lo = base + j;
-                    const uint32_t uv = pack.pairs[j / 2] >> (16 * (j & 1));
-                    const uint32_t u0 = uv & 255u;
-                    const uint32_t u1 = (uv >> 8) & 255u;
-                    const float prev = S.mscr[cur][m_base + lo];
-                    float c;
-                    if (!S.tile_has_psp) {
-                        c = prev + S.em0[u0] + S.em1[u1];
-                    } else {
-                        const float d0 = S.em0[u0] - adj0[p_base + lo];
-                        const float d1 = S.em0[u1] - (adj1[p_base + lo] + S.em1[u0]);
-                        c = prev + wc0 * (d0 * d0) + wc1 * (d1 * d1);
-                    }
-                    if (c < best_c) { best_c = c; best_lo = lo; }
-                }
-            }
-            const uint32_t best_st = best_c < INF ? base_s | best_lo : 0u;
-            const int best_pidx = best_c < INF ? p_base + best_lo : 0;
-            S.mscr[nxt][aif25_pad(t)] = best_c;
-            arg_step[t]               = (uint8_t) best_lo;
-            if (has_psp_bufs) {
-                if (keep_pack) {
-                    uint32_t bu0, bu1;
-                    aif25_decode_u8(best_st, bu0, bu1);
-                    const uint64_t pk = ((uint64_t) bu0 | ((uint64_t) bu1 << 8)) << sh_pack;
-                    qp_nxt[t] = (m_prev == 0) ? pk : (qp_cur[best_pidx] | pk);
-                } else {
-                    qp_nxt[t] = 0ULL;
-                }
-            }
-        }
-        cur = nxt;
-        if (has_psp_bufs) {
-            uint64_t * qtmp = qp_cur; qp_cur = qp_nxt; qp_nxt = qtmp;
-        }
-        __syncthreads();
-    }
-
-    const int p_last = (p_lo + L - 1) & 63;
-    float wc0_last = 1.0f, wc1_last = 1.0f;
-    aif25_prepare_step_device(
-        S, tid, L - 1, p_last, d_scale, U_tile8, D_tile8, has_psp_bufs, qp_cur, adj0, adj1, wc0_last, wc1_last);
-
     float bv = INF;
     int   bs = 0;
+    for (int s = 0; s < L; ++s) {
+        const int p = (p_lo + s) & 63;
+        const int m = p & 3;
+        const int cur = s & 1;
+        const int nxt = cur ^ 1;
+        const bool last = s + 1 == L;
+        aif25_prepare_step_device(S, tid, p, d_scale, U_tile8, D_tile8);
+        uint8_t * arg_step = arg_cta + (size_t) (s + 1) * 2048u;
+
 #pragma unroll 1
-    for (int it = 0; it < 8; ++it) {
-        const int t = tid + 256 * it;
-        if (st_out >= 0 && t != st_out) continue;
-        const uint32_t base_s = (uint32_t) t << 5;
-        const int p_base = (t & 63) << 5;
-        const int m_base = aif25_pad(p_base);
-        if (!S.tile_has_psp) {
-#pragma unroll 1
-            for (uint32_t lo = 0u; lo < 32u; ++lo) {
-                const uint32_t s_cand = base_s | lo;
-                uint32_t u0, u1;
-                aif25_decode_u8(s_cand, u0, u1);
-                const float c = S.mscr[cur][m_base + (int) lo] + S.em0[u0] + S.em1[u1];
-                if (c < bv) { bv = c; bs = (int) s_cand; }
+        for (int group = warp; group < 64; group += 8) {
+            if (last && st_out >= 0 && group != (st_out & 63)) continue;
+            const int pred = group * 32 + lane;
+            const int t = lane * 64 + group;
+            const float score = S.mscr[cur][aif25_pad(pred)];
+            float best_c = INF;
+            int best_lo = 0;
+            if (S.tile_has_psp) {
+                // Windows start on a tile boundary except for the seam search, which starts at the last pair of a tile.
+                const uint32_t history = s && m ? S.history[cur][aif25_pad(pred)] : 0;
+                float a0, a1;
+                if (s == 0) {
+                    a0 = S.tgt[2 * p];
+                    a1 = S.tgt[2 * p + 1];
+                } else {
+                    aif25_adjust(S, p, pred, history, a0, a1);
+                }
+                aif25_score<true>(S, edges + pred, score, a0, a1, S.d8_cur[2 * m], S.d8_cur[2 * m + 1], best_c, best_lo);
+                if (!last && m < 3) {
+                    const uint32_t prefix = __shfl_sync(0xffffffffu, history, best_lo);
+                    S.history[nxt][aif25_pad(t)] = (uint16_t) ((best_lo << 10) | (prefix >> 5));
+                }
+            } else {
+                aif25_score<false>(S, edges + pred, score, 0, 0, 1, 1, best_c, best_lo);
             }
-        } else {
-#pragma unroll 1
-            for (uint32_t lo = 0u; lo < 32u; ++lo) {
-                const uint32_t s_cand = base_s | lo;
-                const int pidx = p_base + (int) lo;
-                uint32_t u0, u1;
-                aif25_decode_u8(s_cand, u0, u1);
-                const float d0 = S.em0[u0] - adj0[pidx];
-                const float d1 = S.em0[u1] - (adj1[pidx] + S.em1[u0]);
-                const float c = S.mscr[cur][m_base + (int) lo] + wc0_last * (d0 * d0) + wc1_last * (d1 * d1);
-                if (c < bv) { bv = c; bs = (int) s_cand; }
+            if (!last) {
+                S.mscr[nxt][aif25_pad(t)] = best_c;
+                arg_step[pred] = (uint8_t) best_lo;
+            } else if ((st_out < 0 || t == st_out) && best_c < bv) {
+                bv = best_c;
+                bs = (t << 5) | best_lo;
             }
         }
+        __syncthreads();
     }
 
 #pragma unroll
@@ -970,7 +935,7 @@ static __device__ void aif25_viterbi_window_device(
             dst_st[step] = (uint16_t) best;
             if (step > 0) {
                 const int t = best & 2047;
-                best = (t << 5) | (int) arg_cta[(size_t) step * 2048u + (size_t) t];
+                best = (t << 5) | (int) arg_cta[(size_t) step * 2048u + (size_t) ((t & 63) * 32 + (t >> 6))];
             }
         }
         if (!write_to_win && st_in < 0) {
@@ -980,7 +945,7 @@ static __device__ void aif25_viterbi_window_device(
     __syncthreads();
 }
 
-// Fast unweighted persistent kernel (identical speed to original v08 when !use_ldlq!)
+// Unweighted persistent kernel
 template <int SPAN>
 static __global__ void __launch_bounds__(256, 3) k_v3_aif25_encode_span_fast(
         const float * __restrict__ Y,
@@ -1038,9 +1003,9 @@ static __global__ void __launch_bounds__(256, 3) k_v3_aif25_encode_span_fast(
             __syncthreads();
 
             aif25_viterbi_window_device(S, arg_cta, edges, d_cur, AIF25_V3_ROLL, AIF25_V3_ROLL + 64, -1, -1, false,
-                                        nullptr, nullptr, nullptr, nullptr, nullptr, nullptr);
+                                        nullptr, nullptr);
             aif25_viterbi_window_device(S, arg_cta, edges, d_cur, 0, 64, S.start_state, S.start_state, false,
-                                        nullptr, nullptr, nullptr, nullptr, nullptr, nullptr);
+                                        nullptr, nullptr);
 
             if (tid < 10) {
                 uint32_t w = 0u;
@@ -1106,16 +1071,10 @@ static __global__ void __launch_bounds__(256, 3) k_v3_aif25_encode_chunk128(
         float * __restrict__ q_out,           // [M, 128] decoded q (u - 22.5) in rotated col order
         uint32_t * __restrict__ w10_out,      // [M, 10] packed circular stream words
         uint8_t * __restrict__ arg_ws, const aif25_edges * __restrict__ edges,
-        uint64_t * __restrict__ qpack_pool,   // [gridDim.x * 2 * 2048] (or nullptr)
-        float * __restrict__ adj_pool,        // [gridDim.x * 2 * 2048] (or nullptr)
         int64_t M, int sub_blk_w) {
     __shared__ v3_aif25_smem S;
     const int tid = threadIdx.x;
-    uint8_t * arg_cta   = arg_ws + (size_t) blockIdx.x * 64u * 2048u;
-    uint64_t * qp0      = qpack_pool ? (qpack_pool + (size_t) blockIdx.x * 4096u) : nullptr;
-    uint64_t * qp1      = qp0 ? (qp0 + 2048u) : nullptr;
-    float * adj0        = adj_pool ? (adj_pool + (size_t) blockIdx.x * 4096u) : nullptr;
-    float * adj1        = adj0 ? (adj0 + 2048u) : nullptr;
+    uint8_t * arg_cta = arg_ws + (size_t) blockIdx.x * 64u * 2048u;
 
     for (int row = (int) blockIdx.x; row < (int) M; row += (int) gridDim.x) {
         const float d_cur = d_row[row];
@@ -1140,7 +1099,7 @@ static __global__ void __launch_bounds__(256, 3) k_v3_aif25_encode_chunk128(
 
         // Pass 1: find ring seam
         aif25_viterbi_window_device(S, arg_cta, edges, d_cur, AIF25_V3_ROLL, AIF25_V3_ROLL + 64, -1, -1, false,
-                                    U_tile8, D_tile8, qp0, qp1, adj0, adj1);
+                                    U_tile8, D_tile8);
         const int ring = S.start_state;
 
         if (G_sub && (sub_blk_w == 16 || sub_blk_w == 32)) {
@@ -1154,7 +1113,7 @@ static __global__ void __launch_bounds__(256, 3) k_v3_aif25_encode_chunk128(
                 const int p_end = min(64, p_hi + 16);
                 const int s_out = (p_end == 64) ? ring : -1;
                 aif25_viterbi_window_device(S, arg_cta, edges, d_cur, p_lo, p_end, cur_in, s_out, true,
-                                            U_tile8, D_tile8, qp0, qp1, adj0, adj1);
+                                            U_tile8, D_tile8);
                 if (tid < spb) {
                     const uint16_t stv = S.win_st[tid];
                     S.st[p_lo + tid] = stv;
@@ -1178,7 +1137,7 @@ static __global__ void __launch_bounds__(256, 3) k_v3_aif25_encode_chunk128(
             }
         } else {
             aif25_viterbi_window_device(S, arg_cta, edges, d_cur, 0, 64, ring, ring, false,
-                                        U_tile8, D_tile8, qp0, qp1, adj0, adj1);
+                                        U_tile8, D_tile8);
         }
 
         if (tid < 10) {
@@ -3339,8 +3298,8 @@ static int gpu_encode_impl(
     float * d_Ecand = nullptr, * d_Gcand = nullptr, * d_SG = nullptr, * d_Z = nullptr;
     float * d_SQ_span = nullptr, * d_SY_span = nullptr;
     aif25_edges * d_edges = nullptr;
-    float * d_aitk_mscr = nullptr, * d_aitk_adj = nullptr, * d_aif25_adj = nullptr;
-    uint64_t * d_aitk_qpack = nullptr, * d_aif25_qpack = nullptr;
+    float * d_aitk_mscr = nullptr, * d_aitk_adj = nullptr;
+    uint64_t * d_aitk_qpack = nullptr;
     uint16_t * d_cur_du = nullptr, * d_best_du = nullptr;
     double * d_cur_j = nullptr, * d_best_j = nullptr;
     uint32_t * d_w10best = nullptr, * d_w10cand = nullptr, * d_best_w10 = nullptr;
@@ -3457,10 +3416,6 @@ static int gpu_encode_impl(
         k_v3_aif25_edges<<<32, 256>>>(d_edges);
         V3_CU_CHECK(cudaGetLastError());
         if (use_ldlq) {
-            if (d_Utile8 != nullptr || d_Utile8_blk16 != nullptr) {
-                V3_CU_CHECK(gpu_scope.alloc(&d_aif25_qpack, (size_t) max_ctas_alloc * 4096u * sizeof(uint64_t)));
-                V3_CU_CHECK(gpu_scope.alloc(&d_aif25_adj,   (size_t) max_ctas_alloc * 4096u * sizeof(float)));
-            }
             V3_CU_CHECK(gpu_scope.alloc(&d_qf, chunk_elems * sizeof(float)));
             V3_CU_CHECK(gpu_scope.alloc(&d_drow, (size_t) M_chunk * sizeof(float)));
             V3_CU_CHECK(gpu_scope.alloc(&d_Yspan_save, (size_t) M_chunk * (size_t) span * sizeof(float)));
@@ -3784,7 +3739,7 @@ static int gpu_encode_impl(
 
                             k_v3_aif25_encode_chunk128<<<max_ctas, 256>>>(
                                 d_Y, K, ch * 128, d_drow, d_Gsub, d_Ut_ch, d_Dt_ch, d_qbest, d_w10best,
-                                d_arg, d_edges, d_aif25_qpack, d_aif25_adj, M_cur, sbw);
+                                d_arg, d_edges, M_cur, sbw);
                             V3_CU_CHECK(cudaGetLastError());
 
                             if (sbw == 0 && plan && d_S_all && opts.mm_iters > 0 &&
@@ -3801,7 +3756,7 @@ static int gpu_encode_impl(
                                     k_v3_mm_make_target<<<(unsigned) M_cur, 128>>>(d_qbest, d_drow, d_Gbest, d_SG, d_Z, inv_lam, cap, M_cur);
                                     k_v3_aif25_encode_chunk128<<<max_ctas, 256>>>(
                                         d_Z, 128, 0, d_drow, nullptr, nullptr, nullptr, d_qcand, d_w10cand,
-                                        d_arg, d_edges, nullptr, nullptr, M_cur, 0);
+                                        d_arg, d_edges, M_cur, 0);
                                     k_v3_compute_chunk_err<<<(unsigned) M_cur, 128>>>(d_Y, K, ch * 128, d_qcand, d_drow, d_Ecand, M_cur, 1.0f);
                                     V3_CUBLAS_CHECK(cublasSgemm(cublas, CUBLAS_OP_N, CUBLAS_OP_N, 128, (int) M_cur, 128,
                                                                 &one, d_Sch, 128, d_Ecand, 128, &zero, d_Gcand, 128));
