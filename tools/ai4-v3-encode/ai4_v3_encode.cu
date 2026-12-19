@@ -866,6 +866,8 @@ static __device__ void aif25_viterbi_window_device(
     }
     __syncthreads();
 
+    // The rolled search only consumes the state at the seam. Earlier backpointers are never read.
+    const int first = st_in < 0 ? 63 - AIF25_V3_ROLL : 0;
     float bv = INF;
     int   bs = 0;
     for (int s = 0; s < L; ++s) {
@@ -883,6 +885,13 @@ static __device__ void aif25_viterbi_window_device(
             const int pred = group * 32 + lane;
             const int t = lane * 64 + group;
             const float score = S.mscr[cur][aif25_pad(pred)];
+            // With a fixed start only 1 then 32 groups are reachable. Preserve the sentinel for the following step.
+            if (st_in >= 0 && s < 2 && __all_sync(0xffffffffu, score == INF)) {
+                S.mscr[nxt][aif25_pad(t)] = INF;
+                if (S.tile_has_psp) S.history[nxt][aif25_pad(t)] = 0;
+                arg_step[pred] = 0;
+                continue;
+            }
             float best_c = INF;
             int best_lo = 0;
             if (S.tile_has_psp) {
@@ -905,7 +914,7 @@ static __device__ void aif25_viterbi_window_device(
             }
             if (!last) {
                 S.mscr[nxt][aif25_pad(t)] = best_c;
-                arg_step[pred] = (uint8_t) best_lo;
+                if (s >= first) arg_step[pred] = (uint8_t) best_lo;
             } else if ((st_out < 0 || t == st_out) && best_c < bv) {
                 bv = best_c;
                 bs = (t << 5) | best_lo;
@@ -931,15 +940,15 @@ static __device__ void aif25_viterbi_window_device(
         }
         int best = gs;
         uint16_t * dst_st = write_to_win ? S.win_st : S.st;
-        for (int step = L - 1; step >= 0; --step) {
+        for (int step = L - 1; step >= first; --step) {
             dst_st[step] = (uint16_t) best;
-            if (step > 0) {
+            if (step > first) {
                 const int t = best & 2047;
                 best = (t << 5) | (int) arg_cta[(size_t) step * 2048u + (size_t) ((t & 63) * 32 + (t >> 6))];
             }
         }
         if (!write_to_win && st_in < 0) {
-            S.start_state = (int) (S.st[63 - AIF25_V3_ROLL] >> 5);
+            S.start_state = (int) (S.st[first] >> 5);
         }
     }
     __syncthreads();
