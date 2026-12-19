@@ -2916,7 +2916,8 @@ llama_context::llama_context(const llama_model & model, llama_context_params par
                                        std::max(sf_extra, fit_extra), sf.boot_slack_mib, reserve0 - reserve0_formula, std::max(0.0, want_mib),
                                        std::max(0.0, std::min(free_mib - reserve0, (double) host_bytes / (1024.0 * 1024.0) + 64.0)));
                     }
-                    if (want_mib >= 256.0) {
+                    static const bool test_nocache = [] { const char * e = getenv("LLAMA_NANO_TEST_FORCE_NOCACHE"); return e && e[0] && atoi(e) == 1; }(); // test hook for the mmap fallback
+                    if (want_mib >= 256.0 && !test_nocache) {
                         cparams.moe_cache_size = (size_t) want_mib * 1024 * 1024;
                         LLAMA_LOG_WARN("%s: MoE cache auto-size %.0f MiB (free %.0f MiB - reserve %.0f MiB [ctx %u, ub %u, extra %.0f]; "
                                        "host experts %.0f MiB; --moe-cache-mib N sets it, LLAMA_MOE_CACHE_AUTO=0 turns it off)\n", __func__,
@@ -9535,6 +9536,14 @@ bool llama_context::og_checked_eval(ggml_tensor * t, bool ask, void * ud) {
         ctx->og_check_result();
     }
     return ctx->cparams.cb_eval ? ctx->cparams.cb_eval(t, ask, ctx->cparams.cb_eval_user_data) : false;
+}
+
+bool llama_context::og_active() const {
+    return moe_cache && moe_cache->og_enabled();
+}
+
+bool llama_context_og_active(const struct llama_context * ctx) {
+    return ctx != nullptr && ctx->og_active();
 }
 
 void llama_context::og_check_result() {

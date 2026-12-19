@@ -953,6 +953,7 @@ struct common_params {
     ggml_type cache_type_s = GGML_TYPE_F32; // recurrent (gated delta-net) state cache data type
 
     size_t moe_cache_size      = 0;     // GPU cache size in bytes for the MoE experts kept in the CPU, split among the GPUs like the layers
+    bool   nano_anon_off = false;      // fork (NANODEF): no anonymous (pinned) load for the Nano auto default: set by the mmap fallback after an anonymous load ended without an expert cache
     float  moe_cache_cpu_share = 0.0f;  // share of the MoE cache misses computed on the CPU instead of uploaded
 
     int32_t     moe_draft_keep = -1; // --spec-moe-keep: MTP draft leaves out non-resident experts at route rank >= N (lossless)

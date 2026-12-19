@@ -3445,7 +3445,12 @@ common_init_result::common_init_result(common_params & params, bool model_only) 
             const bool layers_filtered = env_set("LLAMA_MOE_CACHE_LAYERS"); // a layer list may select no expert layer at all: the 45 GiB would be spent for nothing
             const bool incompatible = layers_filtered || env_set("LLAMA_MOE_CACHE_TRACE") || env_on("LLAMA_MOE_CACHE_ROUND") || env_on("LLAMA_MOE_CACHE_FEWROW_CPU") ||
                     (ssd && ssd[0] && atof(ssd) > 0.0) || env_on("GGML_CUDA_NO_PINNED") || cparams.moe_cache_cpu_share > 0.0f;
-            mparams.moe_cache_expected = !model_only && (explicit_size || auto_cache) && !incompatible;
+            // an obviously undersized explicit budget would throw in the cache constructor after the 45 GiB were spent: decline (>= 1 GiB, >= 64 slots)
+            auto env_f = [](const char * n) { const char * e = getenv(n); return (e && e[0]) ? atof(e) : -1.0; };
+            const double dev_mib = env_f("LLAMA_MOE_CACHE_DEV_MIB"), slots = env_f("LLAMA_MOE_CACHE_SLOTS");
+            const bool undersized = (explicit_size && cparams.moe_cache_size < ((size_t) 1 << 30)) || (dev_mib >= 0.0 && dev_mib < 1024.0) || (slots >= 0.0 && slots < 64.0) ||
+                    env_set("LLAMA_MOE_CACHE_AUTO_RESERVE_MIB") || env_set("GGML_CUDA_MOE_CACHE_MODE"); // reserve / provider overrides: the auto size is not predictable
+            mparams.moe_cache_expected = !model_only && !params.nano_anon_off && (explicit_size || auto_cache) && !incompatible && !undersized;
         }
         model = common_model_load(params.model.get_paths(), mparams);
     }
@@ -3742,7 +3747,7 @@ static void common_batch_set_zero_state(common_batch & batch, const llama_model 
     }
 }
 
-common_init_result_ptr common_init_from_params(common_params & params, bool model_only) {
+static common_init_result_ptr common_init_from_params_once(common_params & params, bool model_only) {
     if (params.split_mode == LLAMA_SPLIT_MODE_TENSOR) {
         // the guard itself runs at -sm parsing (common/arg.cpp); ggml-cuda logs the value it actually uses ([Q4-AUX])
         const char * e = getenv("GGML_CUDA_Q4_AUX_STREAM");
@@ -5378,4 +5383,21 @@ void common_prompt_checkpoint::clear_tgt() {
 void common_prompt_checkpoint::clear_dft() {
     data_dft.clear();
     data_spec.clear();
+}
+
+// fork (NANODEF): the Nano auto default loads the 46 GiB of host experts into anonymous memory so ONEGRAPH can page-lock them. If the context then ends
+// without a ONEGRAPH cache (auto sizing came out below the minimum, a provider/reserve override, ...), that RAM would be held for nothing:
+// free everything and load again with mmap, loudly. One retry, params restored first.
+common_init_result_ptr common_init_from_params(common_params & params, bool model_only) {
+    const common_params saved = params;
+    common_init_result_ptr res = common_init_from_params_once(params, model_only);
+    if (!model_only && res && res->model() && res->context() && llama_model_nano_anon_loaded(res->model()) && !llama_context_og_active(res->context())) {
+        COM_WRN("%s", "[NANOOG] FALLBACK: the Nano model was loaded into anonymous memory but no ONEGRAPH expert cache came up in the context "
+                      "(automatic sizing below the minimum, or an override): freeing it and loading again with mmap (set LLAMA_NANO_OG_AUTO=0 to skip the first load)\n");
+        res.reset();
+        params = saved;
+        params.nano_anon_off = true;
+        res = common_init_from_params_once(params, model_only);
+    }
+    return res;
 }

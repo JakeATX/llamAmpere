@@ -92,6 +92,7 @@ struct llama_context {
     // and host work as synchronize(), but async d1 rows (LLAMA_D1_FUSED=1) are not drained here: the per-row wait is
     // d1->on_read_row(). Writers and full-buffer readers keep synchronize(). Same as synchronize() when no rows are async.
     void synchronize_read();
+    bool og_active() const; // fork (NANODEF): a ONEGRAPH cache is live in this context
     void og_check_result(); // fork (ONEGRAPH): abort if a lookup of the synchronized work timed out (no-op without ONEGRAPH)
     void synchronize_impl(bool drain_d1);
 

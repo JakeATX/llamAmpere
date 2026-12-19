@@ -7576,3 +7576,7 @@ void llama_ple_refresh_prefetch_budget(const struct llama_model * model) {
 bool llama_model_is_nano(const struct llama_model * model) {
     return model != nullptr && llama_arch_is_nano(model->arch, model->hparams.indexer_n_head);
 }
+
+bool llama_model_nano_anon_loaded(const struct llama_model * model) {
+    return model != nullptr && model->nano_og_auto;
+}
