@@ -3305,33 +3305,41 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
         } else {
             // the pinned footprint: the tensors that really land in host memory (an -ot / --cpu-moe override with a host buffer type
             // matches them by name: experts placed on the GPU and the MTP layer's on the GPU are not counted) plus the token embedding
-            std::vector<std::regex> host_re;
+            // same rule as the loader: the FIRST override (in order) whose pattern matches the tensor decides its buffer, device overrides
+            // included; Nano hot-bucket names match by their cold name; MTP-block tensors only take an override that names them (nextn / the
+            // block id), like the loader's MTP exception. Routed experts are counted on both sides of the coverage ratio (same name test the
+            // RAM tier uses, no routing tables); every other host allocation goes to host_other.
+            struct ov_rule { std::regex re; bool host; std::string pat; };
+            std::vector<ov_rule> rules;
             for (const auto * o = params.tensor_buft_overrides; o->pattern != nullptr; ++o) {
-                if (o->buft && (ggml_backend_buft_is_host(o->buft) || strncmp(ggml_backend_buft_name(o->buft), "CPU", 3) == 0)) { // N3: CPU_REPACK is host memory too
-                    host_re.emplace_back(o->pattern);
-                }
+                const bool host = o->buft && (ggml_backend_buft_is_host(o->buft) || strncmp(ggml_backend_buft_name(o->buft), "CPU", 3) == 0); // CPU_REPACK is host memory too
+                rules.push_back({ std::regex(o->pattern), host, o->pattern });
             }
-            size_t exp_bytes = 0, host_other = 0, exp_all = 0; // exp_all: every "_exps" tensor, to tell a full expert offload from a partial one
+            size_t exp_bytes = 0, host_other = 0, exp_all = 0; // host routed experts, other host tensors, all routed experts
             bool overflow = false;
+            auto add = [&](size_t & acc, size_t nb) { if (nb > SIZE_MAX - acc) { overflow = true; } else { acc += nb; } };
+            const int n_main_layers = (int) hparams.n_layer();
             for (const auto & kv : ml.weights_map) {
                 if (!kv.second.tensor) { continue; }
                 const size_t nb = ggml_nbytes(kv.second.tensor);
-                if (kv.first.find("token_embd.weight") != std::string::npos) {
-                    host_other = nb > SIZE_MAX - host_other ? (overflow = true, host_other) : host_other + nb;
-                    continue;
-                }
-                if (kv.first.find("_exps") != std::string::npos && nb <= SIZE_MAX - exp_all) { exp_all += nb; }
-                // the loader matches a Nano hot-bucket tensor (_exps_hot.) by its cold name (--cpu-moe skips _hot otherwise): same rule here
+                if (kv.first.find("token_embd.weight") != std::string::npos) { add(host_other, nb); continue; }
+                const bool is_exp = llama_moe_ram_tier_is_expert_name(kv.first.c_str());
+                int bid = -1;
+                const bool has_bid = sscanf(kv.first.c_str(), "blk.%d.", &bid) == 1;
+                const bool is_mtp = has_bid && n_main_layers > 0 && bid >= n_main_layers;
                 std::string match = kv.first;
                 if (const size_t pos = match.find("_exps_hot."); pos != std::string::npos) {
                     match = match.substr(0, pos) + "_exps_cold." + match.substr(pos + 10);
                 }
-                for (const auto & re : host_re) {
-                    if (std::regex_search(match, re)) {
-                        exp_bytes = nb > SIZE_MAX - exp_bytes ? (overflow = true, exp_bytes) : exp_bytes + nb;
-                        break;
+                bool host = false;
+                for (const auto & r : rules) {
+                    if (is_mtp && r.pat.find("nextn") == std::string::npos && r.pat.find("blk." + std::to_string(bid)) == std::string::npos) {
+                        continue; // a broad pattern does not move the MTP block
                     }
+                    if (std::regex_search(match, r.re)) { host = r.host; break; } // first match wins, host or device
                 }
+                if (is_exp) { add(exp_all, nb); }
+                if (host) { add(is_exp ? exp_bytes : host_other, nb); }
             }
             const size_t foot = (overflow || host_other > SIZE_MAX - exp_bytes) ? SIZE_MAX : exp_bytes + host_other;
             // headroom (Jake 12-19: "We don't need that much safe floor for nano let it have actual space to run"): 3 GiB by default;
@@ -3356,6 +3364,12 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
 #endif
             // --fit (or a hand -ot) that leaves some experts on the GPU also turns the expert cache off: the anonymous load would be pure RAM cost.
             // Full offload (--cpu-moe) leaves only the MTP layer's experts off the host (a few %): require >= 90% of the expert bytes on the host.
+            if (exp_all == 0 || overflow) {
+                LLAMA_LOG_INFO("%s: [NANOOG] off: cannot size the routed experts (total %zu bytes%s): mmap, regular lookups\n",
+                        __func__, exp_all, overflow ? ", size overflow" : "");
+            } else if (exp_bytes == 0) {
+                LLAMA_LOG_INFO("%s: [NANOOG] off: no routed expert is placed in host memory: mmap, regular lookups\n", __func__);
+            } else
             if (exp_bytes > 0 && exp_all > 0 && exp_bytes < exp_all - exp_all/10) {
                 LLAMA_LOG_INFO("%s: [NANOOG] off: partial expert offload (%.1f of %.1f GiB of experts on the host: --fit / -ot): mmap, regular lookups\n",
                         __func__, exp_bytes / 1073741824.0, exp_all / 1073741824.0);
