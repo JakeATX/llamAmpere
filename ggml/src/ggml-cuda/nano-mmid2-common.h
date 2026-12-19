@@ -11,9 +11,10 @@
 #include <cstdint>
 #include <cstdlib>
 
-static constexpr int NANO_MMID2_MAX_TOK    = 8;
-static constexpr int NANO_MMID2_MAX_ROUTES = 128;
-static constexpr int NANO_MMID2_NUM_FIRES  = 8;
+static constexpr int NANO_MMID2_MAX_TOK         = 8;
+static constexpr int NANO_MMID2_MXFP4_MAX_TOK_SM86 = 7; // matches get_mmvq_mmid_max_batch(MXFP4, sm_86)
+static constexpr int NANO_MMID2_MAX_ROUTES      = 128;
+static constexpr int NANO_MMID2_NUM_FIRES       = 8;
 
 // MXFP4 doubled E2M1 codebook bytes from ggml-common.h (kvalues_fp4) packed into 4 LE u32 words:
 //   [0..3]   = {  0,  1,  2,  3 }
@@ -81,6 +82,7 @@ struct nano_mmid2_policy {
     bool allow_mxfp4;
     bool allow_aif25;
     bool aif25_master_on;
+    int  mxfp4_max_tok; // <= get_mmvq_mmid_max_batch(GGML_TYPE_MXFP4, cc); e.g. 7 on sm_86
 };
 
 static inline nano_mmid2_desc nano_mmid2_desc_from_tensor(const ggml_tensor * dst, bool w_is_host) {
@@ -178,7 +180,9 @@ static inline enum nano_mmid2_route nano_mmid2_classify(
     }
 
     if (d.wtype == GGML_TYPE_MXFP4) {
-        if (!pol.allow_mxfp4) {
+        // Fall back to stock MMQ above get_mmvq_mmid_max_batch(MXFP4, cc) so activation
+        // precision (FP32 D4 scales in MMQ vs FP16 scales in MMVQ) is never altered.
+        if (!pol.allow_mxfp4 || pol.mxfp4_max_tok <= 0 || d.n_tok > pol.mxfp4_max_tok) {
             return NANO_MMID2_ROUTE_NONE;
         }
         if ((d.K % NANO_MXFP4_QK) != 0) {
@@ -202,6 +206,12 @@ static inline enum nano_mmid2_route nano_mmid2_classify(
 
     if (ggml_is_aif25_v3(d.wtype)) {
         if (!pol.allow_aif25 || !pol.aif25_master_on) {
+            return NANO_MMID2_ROUTE_NONE;
+        }
+        // Match stock aif25v3.cu dispatch: above the ballot path (n_tok > 5 or n_routes > 64),
+        // stock only uses the 3-chain tile_imma reduction when avg_tok <= 6.0 (n_routes <= 6 * n_exp).
+        const int64_t n_routes = d.n_ids * d.n_tok;
+        if (d.n_tok > 1 && (d.n_tok > 5 || n_routes > 64) && n_routes > 6 * d.n_exp) {
             return NANO_MMID2_ROUTE_NONE;
         }
         const int span = ggml_aif25_v3_span(d.wtype);

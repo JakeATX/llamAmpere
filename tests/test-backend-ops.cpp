@@ -16870,14 +16870,16 @@ struct test_nano_mmid2 : public test_mul_mat_id {
     const bool dup;
     const bool initialize_all;
     const int  expected_fire_idx; // 0..7 expected fire counter index, or -1 if guard must reject
+    const bool scale_underflow;   // MXFP4 N=8 amax=2^-20 scale-underflow fallback verification
     ggml_tensor * out_tensor = nullptr;
 
-    static int compute_expected_fire_idx(ggml_type type_a, int n_used, int64_t m, int64_t n, int64_t k) {
+    static int compute_expected_fire_idx(ggml_type type_a, int n_mats, int n_used, int64_t m, int64_t n, int64_t k) {
         if (n < 1 || n > 8 || (int64_t) n_used * n > 128) {
             return -1;
         }
         if (type_a == GGML_TYPE_MXFP4) {
-            if (k % 32 != 0) { return -1; }
+            // Fall back to stock MMQ above sm_86 get_mmvq_mmid_max_batch(MXFP4) == 7
+            if (n > 7 || (k % 32) != 0) { return -1; }
             const int64_t nb = k / 32;
             if (nb < 64 && (nb % 8) == 0 && (m % 2) == 0) {
                 return (n == 1) ? 0 : 1;
@@ -16890,6 +16892,10 @@ struct test_nano_mmid2 : public test_mul_mat_id {
         if (type_a == GGML_TYPE_AIF25_V3 || type_a == GGML_TYPE_AIF25_V3_128) {
             const int64_t span = (type_a == GGML_TYPE_AIF25_V3) ? 256 : 128;
             if (k < span || (k % span) != 0 || (m % 16) != 0) { return -1; }
+            const int64_t n_routes = (int64_t) n_used * n;
+            if (n > 1 && (n > 5 || n_routes > 64) && n_routes > 6 * (int64_t) n_mats) {
+                return -1;
+            }
             const int64_t nch = k / 128;
             if (nch == 4 || nch == 6 || nch == 8) {
                 return (n == 1) ? 4 : 5;
@@ -16904,10 +16910,12 @@ struct test_nano_mmid2 : public test_mul_mat_id {
 
     test_nano_mmid2(ggml_type type_a, int n_mats, int n_used, bool b, int64_t m, int64_t n, int64_t k,
                     int64_t m_v = 0, bool ids_offset = false, bool skip = false,
-                    bool dup = false, bool initialize_all = false, int exp_fire_ov = -2)
+                    bool dup = false, bool initialize_all = false, int exp_fire_ov = -2,
+                    bool scale_underflow = false)
         : test_mul_mat_id(type_a, GGML_TYPE_F32, n_mats, n_used, b, m, n, k, m_v, ids_offset, skip),
           dup(dup), initialize_all(initialize_all),
-          expected_fire_idx(exp_fire_ov == -2 ? compute_expected_fire_idx(type_a, n_used, m, n, k) : exp_fire_ov) {}
+          expected_fire_idx(exp_fire_ov == -2 ? compute_expected_fire_idx(type_a, n_mats, n_used, m, n, k) : exp_fire_ov),
+          scale_underflow(scale_underflow) {}
 
     std::string op_desc(ggml_tensor * t) override {
         GGML_UNUSED(t);
@@ -16916,6 +16924,7 @@ struct test_nano_mmid2 : public test_mul_mat_id {
 
     std::string vars() override {
         return test_mul_mat_id::vars() + (dup ? ",dup=1" : "") + (initialize_all ? ",all_experts=1" : "") +
+               (scale_underflow ? ",scale_underflow=1" : "") +
                ",exp_fire=" + std::to_string(expected_fire_idx);
     }
 
@@ -17109,10 +17118,72 @@ struct test_nano_mmid2 : public test_mul_mat_id {
         ggml_backend_synchronize(backend);
         const uint64_t on_total = fire_fn(-1);
         const uint64_t on_exp   = (expected_fire_idx >= 0) ? fire_fn(expected_fire_idx) : 0;
+        ggml_backend_tensor_get(out_tensor, out_on.data(), 0, nb);
         if (expected_fire_idx < 0 || aif_disabled) {
             if (on_total != 0) {
                 printf("[NANO_MMID2] guard bypass under force=+1: total=%llu ", (unsigned long long) on_total);
                 return false;
+            }
+            if (memcmp(out_on.data(), out_off.data(), nb) != 0) {
+                printf("[NANO_MMID2] fallback case NOT byte-identical between force=-1 and force=+1 ");
+                return false;
+            }
+            // For the MXFP4 N=8 scale-underflow regression, also verify pure amax=2^-20 input stays
+            // zero-fire, byte-identical to stock MMQ, and produces nonzero FP32 D4 output (unlike FP16 q8_1).
+            if (scale_underflow && out_tensor->src[1] != nullptr) {
+                ggml_tensor * x_t = out_tensor->src[1];
+                const size_t x_nb = ggml_nbytes(x_t);
+                std::vector<float> x_orig(x_nb / sizeof(float));
+                ggml_backend_tensor_get(x_t, x_orig.data(), 0, x_nb);
+                std::vector<float> x_tiny(x_orig.size(), std::ldexp(1.0f, -20));
+                ggml_backend_tensor_set(x_t, x_tiny.data(), 0, x_nb);
+
+                std::vector<uint8_t> u_off(nb), u_on(nb);
+                force_fn(-1);
+                reset_fn();
+                ggml_backend_tensor_set(out_tensor, poison.data(), 0, nb);
+                if (ggml_backend_graph_compute(backend, gf_off) != GGML_STATUS_SUCCESS) {
+                    ggml_backend_tensor_set(x_t, x_orig.data(), 0, x_nb);
+                    printf("[NANO_MMID2] scale_underflow stock compute failed ");
+                    return false;
+                }
+                ggml_backend_synchronize(backend);
+                ggml_backend_tensor_get(out_tensor, u_off.data(), 0, nb);
+
+                force_fn(1);
+                reset_fn();
+                ggml_backend_tensor_set(out_tensor, poison.data(), 0, nb);
+                if (ggml_backend_graph_compute(backend, gf_on) != GGML_STATUS_SUCCESS) {
+                    ggml_backend_tensor_set(x_t, x_orig.data(), 0, x_nb);
+                    printf("[NANO_MMID2] scale_underflow force-on compute failed ");
+                    return false;
+                }
+                ggml_backend_synchronize(backend);
+                const uint64_t u_fires = fire_fn(-1);
+                ggml_backend_tensor_get(out_tensor, u_on.data(), 0, nb);
+                ggml_backend_tensor_set(x_t, x_orig.data(), 0, x_nb);
+
+                if (u_fires != 0) {
+                    printf("[NANO_MMID2] scale_underflow unexpected fire: %llu ", (unsigned long long) u_fires);
+                    return false;
+                }
+                if (memcmp(u_on.data(), u_off.data(), nb) != 0) {
+                    printf("[NANO_MMID2] scale_underflow NOT byte-identical to stock MMQ ");
+                    return false;
+                }
+                const float * fu = reinterpret_cast<const float *>(u_on.data());
+                float max_u = 0.0f;
+                for (size_t i = 0; i < nb / sizeof(float); ++i) {
+                    if (!std::isfinite(fu[i])) {
+                        printf("[NANO_MMID2] scale_underflow non-finite output at %zu ", i);
+                        return false;
+                    }
+                    max_u = std::max(max_u, std::fabs(fu[i]));
+                }
+                if (!(max_u > 0.0f)) {
+                    printf("[NANO_MMID2] scale_underflow flushed to zero (FP32 MMQ scale not preserved) ");
+                    return false;
+                }
             }
             return true;
         }
@@ -17121,7 +17192,6 @@ struct test_nano_mmid2 : public test_mul_mat_id {
                    expected_fire_idx, (unsigned long long) on_exp, (unsigned long long) on_total);
             return false;
         }
-        ggml_backend_tensor_get(out_tensor, out_on.data(), 0, nb);
 
         // Verify finiteness + exact 0.0f on skipped routes
         const float * f_off = reinterpret_cast<const float *>(out_off.data());
@@ -17155,48 +17225,33 @@ struct test_nano_mmid2 : public test_mul_mat_id {
             }
         }
 
-        // Exact 0-ULP bit-for-bit check vs stock where stock uses the identical Q8_1 / 3-chain reduction tree:
-        //   - AIF25_V3 / AIF25_V3_128: all N=1..8 with ballot or tile_imma (avg_tok <= 6.0)
-        //   - MXFP4: all N=1..7 on non-Blackwell (stock N=8 falls back to mmq-id)
-        const bool blackwell_fp4 = (type_a == GGML_TYPE_MXFP4) && backend_has_feature(backend, "BLACKWELL_NATIVE_FP4");
-        const bool bit_exact_expected = is_aif
-            ? ((n <= 5 && n_used * n <= 64) || ((float) (n_used * n) / (float) std::max(1, n_mats) <= 6.0f))
-            : (n <= 7 && !blackwell_fp4);
-
-        if (bit_exact_expected) {
-            if (memcmp(out_on.data(), out_off.data(), nb) != 0) {
-                size_t first_idx = 0;
-                uint32_t b_off = 0, b_on = 0;
-                float max_abs = 0.0f;
-                uint32_t max_ulp = 0;
-                bool found = false;
-                for (size_t i = 0; i < n_el; ++i) {
-                    uint32_t u0 = 0, u1 = 0;
-                    memcpy(&u0, &f_off[i], 4);
-                    memcpy(&u1, &f_on[i],  4);
-                    if (u0 != u1) {
-                        if (!found) {
-                            found = true;
-                            first_idx = i;
-                            b_off = u0;
-                            b_on  = u1;
-                        }
-                        max_abs = std::max(max_abs, std::fabs(f_on[i] - f_off[i]));
-                        const uint32_t ulp = (u0 > u1) ? (u0 - u1) : (u1 - u0);
-                        max_ulp = std::max(max_ulp, ulp);
+        // Exact 0-ULP bit-for-bit check vs stock for every enabled shape (no silent NMSE relaxation).
+        // MXFP4 N=8 falls back to stock MMQ above (expected_fire_idx == -1), and AIF25 avg_tok > 6.0 falls back above.
+        if (memcmp(out_on.data(), out_off.data(), nb) != 0) {
+            size_t first_idx = 0;
+            uint32_t b_off = 0, b_on = 0;
+            float max_abs = 0.0f;
+            uint32_t max_ulp = 0;
+            bool found = false;
+            for (size_t i = 0; i < n_el; ++i) {
+                uint32_t u0 = 0, u1 = 0;
+                memcpy(&u0, &f_off[i], 4);
+                memcpy(&u1, &f_on[i],  4);
+                if (u0 != u1) {
+                    if (!found) {
+                        found = true;
+                        first_idx = i;
+                        b_off = u0;
+                        b_on  = u1;
                     }
+                    max_abs = std::max(max_abs, std::fabs(f_on[i] - f_off[i]));
+                    const uint32_t ulp = (u0 > u1) ? (u0 - u1) : (u1 - u0);
+                    max_ulp = std::max(max_ulp, ulp);
                 }
-                printf("[NANO_MMID2] NOT 0-ULP bit-exact vs stock: first=%zu off=%.9g(0x%08x) on=%.9g(0x%08x) max_abs=%.3e max_ulp=%u ",
-                       first_idx, f_off[first_idx], b_off, f_on[first_idx], b_on, max_abs, max_ulp);
-                return false;
             }
-        } else {
-            const double ab_nmse = nmse(f_on, f_off, n_el);
-            const double lim     = blackwell_fp4 ? 2e-2 : 5e-4;
-            if (!std::isfinite(ab_nmse) || ab_nmse > lim) {
-                printf("[NANO_MMID2] A/B NMSE=%.9g > %.9g ", ab_nmse, lim);
-                return false;
-            }
+            printf("[NANO_MMID2] NOT 0-ULP bit-exact vs stock: first=%zu off=%.9g(0x%08x) on=%.9g(0x%08x) max_abs=%.3e max_ulp=%u ",
+                   first_idx, f_off[first_idx], b_off, f_on[first_idx], b_on, max_abs, max_ulp);
+            return false;
         }
 
         // 3. CUDA graph capture (call 2) + replay (call 3) with output poison before replay.
@@ -17270,6 +17325,9 @@ static void add_nano_mmid2_cases(std::vector<std::unique_ptr<test_case>> & cases
         }
     }
     // 5. Fallback-guard rejection cases (expected_fire_idx = -1: must NEVER fire even under force=+1)
+    // MXFP4 N=8 scale-underflow (amax=2^-20) zero-fire + byte-identical MMQ preservation checks (UP & DOWN)
+    cases.emplace_back(new test_nano_mmid2(GGML_TYPE_MXFP4,    32, 10, true,  128, 8,  768, 0, false, false, false, false, -1, true));
+    cases.emplace_back(new test_nano_mmid2(GGML_TYPE_MXFP4,    32, 10, false, 768, 8, 4096, 0, false, false, false, false, -1, true));
     cases.emplace_back(new test_nano_mmid2(GGML_TYPE_MXFP4,    16, 4, true, 33, 1,  768, 0, false, false, false, false, -1)); // odd M small-K
     cases.emplace_back(new test_nano_mmid2(GGML_TYPE_MXFP4,    16, 4, true, 64, 9,  768, 0, false, false, false, false, -1)); // n_tok > 8
     cases.emplace_back(new test_nano_mmid2(GGML_TYPE_AIF25_V3, 16, 4, true, 64, 1, 1536, 0, false, false, false, false, -1)); // nch=12 unsupported

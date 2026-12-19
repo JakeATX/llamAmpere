@@ -8,8 +8,10 @@
 
 #include "nano-mmid2.cuh"
 #include "nano-mmid2-common.h"
+#include "mmvq.cuh"
 #include "ggml-backend-impl.h"
 
+#include <algorithm>
 #include <atomic>
 #include <cstdint>
 #include <cstdio>
@@ -66,15 +68,17 @@ static nano_mmid2_desc nano_mmid2_make_desc(const ggml_tensor * dst) {
     return nano_mmid2_desc_from_tensor(dst, w_is_host);
 }
 
-static nano_mmid2_policy nano_mmid2_current_policy() {
+static nano_mmid2_policy nano_mmid2_current_policy(int cc) {
+    const int mxfp4_max_tok = std::min<int>(NANO_MMID2_MAX_TOK, get_mmvq_mmid_max_batch(GGML_TYPE_MXFP4, cc));
     const int force = g_nano_mmid2_force.load(std::memory_order_relaxed);
     if (force > 0) {
-        return { true, true, nano_mmid2_aif25_global_on() };
+        return { true, true, nano_mmid2_aif25_global_on(), mxfp4_max_tok };
     }
     return {
         nano_mmid2_env_mxfp4(),
         nano_mmid2_env_aif25(),
         nano_mmid2_aif25_global_on(),
+        mxfp4_max_tok,
     };
 }
 
@@ -2651,7 +2655,7 @@ bool ggml_cuda_nano_mmid2_supported(const ggml_tensor * dst, int cc) {
         return false;
     }
     const nano_mmid2_desc d = nano_mmid2_make_desc(dst);
-    return nano_mmid2_classify(d, nano_mmid2_current_policy(), /*require_nonnull_data=*/false) != NANO_MMID2_ROUTE_NONE;
+    return nano_mmid2_classify(d, nano_mmid2_current_policy(cc), /*require_nonnull_data=*/false) != NANO_MMID2_ROUTE_NONE;
 }
 
 bool ggml_cuda_nano_mmid2_try(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
@@ -2668,7 +2672,7 @@ bool ggml_cuda_nano_mmid2_try(ggml_backend_cuda_context & ctx, ggml_tensor * dst
         return false;
     }
     const nano_mmid2_desc d = nano_mmid2_make_desc(dst);
-    const nano_mmid2_route route = nano_mmid2_classify(d, nano_mmid2_current_policy(), /*require_nonnull_data=*/true);
+    const nano_mmid2_route route = nano_mmid2_classify(d, nano_mmid2_current_policy(cc), /*require_nonnull_data=*/true);
     if (route == NANO_MMID2_ROUTE_NONE) {
         return false;
     }

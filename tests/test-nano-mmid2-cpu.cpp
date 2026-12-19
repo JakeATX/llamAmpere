@@ -209,16 +209,19 @@ static nano_mmid2_desc make_valid_desc(ggml_type wt, int64_t K, int64_t M, int64
 }
 
 static int test_classifier_contract() {
-    const nano_mmid2_policy all_on   = { true, true, true };
-    const nano_mmid2_policy only_mx  = { true, false, true };
-    const nano_mmid2_policy only_aif = { false, true, true };
-    const nano_mmid2_policy aif_off  = { true, true, false };
+    const nano_mmid2_policy all_on   = { true, true, true,  NANO_MMID2_MXFP4_MAX_TOK_SM86 };
+    const nano_mmid2_policy only_mx  = { true, false, true, NANO_MMID2_MXFP4_MAX_TOK_SM86 };
+    const nano_mmid2_policy only_aif = { false, true, true, NANO_MMID2_MXFP4_MAX_TOK_SM86 };
+    const nano_mmid2_policy aif_off  = { true, true, false, NANO_MMID2_MXFP4_MAX_TOK_SM86 };
 
     // All 8 valid primary routes
     CHECK(nano_mmid2_classify(make_valid_desc(GGML_TYPE_MXFP4,    768, 4096, 512, 10, 1, true),  all_on, true) == NANO_MMID2_ROUTE_MXFP4_SMALL_T1, "mxfp4 small t1");
-    CHECK(nano_mmid2_classify(make_valid_desc(GGML_TYPE_MXFP4,    768, 4096, 512, 10, 4, true),  all_on, true) == NANO_MMID2_ROUTE_MXFP4_SMALL_TN, "mxfp4 small tn");
+    CHECK(nano_mmid2_classify(make_valid_desc(GGML_TYPE_MXFP4,    768, 4096, 512, 10, 7, true),  all_on, true) == NANO_MMID2_ROUTE_MXFP4_SMALL_TN, "mxfp4 small tn (N=7)");
     CHECK(nano_mmid2_classify(make_valid_desc(GGML_TYPE_MXFP4,   4096,  768, 512, 10, 1, false), all_on, true) == NANO_MMID2_ROUTE_MXFP4_LARGE_T1, "mxfp4 large t1");
-    CHECK(nano_mmid2_classify(make_valid_desc(GGML_TYPE_MXFP4,   4096,  768, 512, 10, 8, false), all_on, true) == NANO_MMID2_ROUTE_MXFP4_LARGE_TN, "mxfp4 large tn");
+    CHECK(nano_mmid2_classify(make_valid_desc(GGML_TYPE_MXFP4,   4096,  768, 512, 10, 7, false), all_on, true) == NANO_MMID2_ROUTE_MXFP4_LARGE_TN, "mxfp4 large tn (N=7)");
+    // P0-2: MXFP4 N=8 exceeds sm_86 get_mmvq_mmid_max_batch (7) and must fall back to stock MMQ
+    CHECK(nano_mmid2_classify(make_valid_desc(GGML_TYPE_MXFP4,    768, 4096, 512, 10, 8, true),  all_on, true) == NANO_MMID2_ROUTE_NONE, "mxfp4 small N=8 must fall back to MMQ");
+    CHECK(nano_mmid2_classify(make_valid_desc(GGML_TYPE_MXFP4,   4096,  768, 512, 10, 8, false), all_on, true) == NANO_MMID2_ROUTE_NONE, "mxfp4 large N=8 must fall back to MMQ");
     CHECK(nano_mmid2_classify(make_valid_desc(GGML_TYPE_AIF25_V3, 768, 4096, 512, 10, 1, true),  all_on, true) == NANO_MMID2_ROUTE_AIF25_SMALL_T1, "aif25 small t1");
     CHECK(nano_mmid2_classify(make_valid_desc(GGML_TYPE_AIF25_V3, 768, 4096, 512, 10, 8, true),  all_on, true) == NANO_MMID2_ROUTE_AIF25_SMALL_TN, "aif25 small tn");
     CHECK(nano_mmid2_classify(make_valid_desc(GGML_TYPE_AIF25_V3,4096,  768, 512, 10, 1, false), all_on, true) == NANO_MMID2_ROUTE_AIF25_LARGE_T1, "aif25 large t1");
@@ -233,9 +236,12 @@ static int test_classifier_contract() {
     CHECK(nano_mmid2_classify(make_valid_desc(GGML_TYPE_MXFP4,    768, 4096, 512, 10, 1, true),  aif_off,  true) == NANO_MMID2_ROUTE_MXFP4_SMALL_T1, "mxfp4 unaffected by aif25 master off");
 
     // Boundary & rejection checks
-    CHECK(nano_mmid2_classify(make_valid_desc(GGML_TYPE_MXFP4, 768, 4096, 512, 16, 8, true), all_on, true) == NANO_MMID2_ROUTE_MXFP4_SMALL_TN, "n_routes=128 ok");
-    CHECK(nano_mmid2_classify(make_valid_desc(GGML_TYPE_MXFP4, 768, 4096, 512, 17, 8, true), all_on, true) == NANO_MMID2_ROUTE_NONE, "n_routes=136 rejected");
-    CHECK(nano_mmid2_classify(make_valid_desc(GGML_TYPE_MXFP4, 768, 4096, 512,  4, 9, true), all_on, true) == NANO_MMID2_ROUTE_NONE, "n_tok=9 rejected");
+    CHECK(nano_mmid2_classify(make_valid_desc(GGML_TYPE_AIF25_V3, 768, 4096, 512, 16, 8, true), all_on, true) == NANO_MMID2_ROUTE_AIF25_SMALL_TN, "aif25 n_routes=128 ok");
+    CHECK(nano_mmid2_classify(make_valid_desc(GGML_TYPE_AIF25_V3, 768, 4096, 512, 17, 8, true), all_on, true) == NANO_MMID2_ROUTE_NONE, "aif25 n_routes=136 rejected");
+    CHECK(nano_mmid2_classify(make_valid_desc(GGML_TYPE_AIF25_V3, 768, 4096,  10, 10, 8, true), all_on, true) == NANO_MMID2_ROUTE_NONE, "aif25 avg_tok=8.0>6.0 rejected");
+    CHECK(nano_mmid2_classify(make_valid_desc(GGML_TYPE_MXFP4,    768, 4096, 512, 18, 7, true), all_on, true) == NANO_MMID2_ROUTE_MXFP4_SMALL_TN, "mxfp4 n_routes=126 ok");
+    CHECK(nano_mmid2_classify(make_valid_desc(GGML_TYPE_MXFP4,    768, 4096, 512, 19, 7, true), all_on, true) == NANO_MMID2_ROUTE_NONE, "mxfp4 n_routes=133 rejected");
+    CHECK(nano_mmid2_classify(make_valid_desc(GGML_TYPE_MXFP4,    768, 4096, 512,  4, 9, true), all_on, true) == NANO_MMID2_ROUTE_NONE, "n_tok=9 rejected");
     CHECK(nano_mmid2_classify(make_valid_desc(GGML_TYPE_MXFP4, 768,   33,  16,  4, 1, true), all_on, true) == NANO_MMID2_ROUTE_NONE, "odd M small-K rejected");
     CHECK(nano_mmid2_classify(make_valid_desc(GGML_TYPE_MXFP4,4096,   33,  16,  4, 1, false),all_on, true) == NANO_MMID2_ROUTE_MXFP4_LARGE_T1, "odd M large-K ok");
     CHECK(nano_mmid2_classify(make_valid_desc(GGML_TYPE_AIF25_V3, 1536, 64, 16, 4, 1, true), all_on, true) == NANO_MMID2_ROUTE_NONE, "aif25 nch=12 rejected");
@@ -263,7 +269,7 @@ static int test_classifier_contract() {
 // 3b. Real GGML tensor metadata classifier test (proves real as->nb[0] == 82 / 42 engages AIF25)
 // =================================================================================================
 static int test_classifier_real_ggml_tensors() {
-    const nano_mmid2_policy all_on = { true, true, true };
+    const nano_mmid2_policy all_on = { true, true, true, NANO_MMID2_MXFP4_MAX_TOK_SM86 };
     struct tc {
         ggml_type wt;
         int64_t   K, M, n_exp, n_ids, n_tok;
@@ -531,6 +537,36 @@ static int test_mxfp4_bit_exact_emulation() {
                   "MXFP4 emulation 0-ULP mismatch K=%d multi_tok=%d ref=%.9g got=%.9g",
                   K, (int) multi_tok, ref_v, got_v);
         }
+    }
+    // Concrete scale-underflow proof: for amax = 2^-20, FP16 q8_1 scale flushes to 0 while
+    // stock MMQ FP32 D4 scale stays nonzero, which is why MXFP4 N=8 must fall back to MMQ.
+    {
+        float x_small[32];
+        const float amax = std::ldexp(1.0f, -20);
+        for (int i = 0; i < 32; ++i) {
+            x_small[i] = amax;
+        }
+        int8_t qs_lin[32], qs_swz[32];
+        ggml_fp16_t d_fp16 = 0;
+        host_quant_q8_1(x_small, qs_lin, qs_swz, d_fp16);
+        const float d_fp32 = amax / 127.0f;
+        const float d_from_fp16 = ggml_fp16_to_fp32(d_fp16);
+        CHECK(d_from_fp16 == 0.0f && d_fp32 > 0.0f,
+              "expected amax=2^-20 to underflow FP16 scale (got %.9g) while FP32 stays nonzero (%.9g)",
+              d_from_fp16, d_fp32);
+        // With nonzero MXFP4 weights (e=127 -> scale 1.0, nibble=2 -> weight 1.0), FP16 gives 0 while FP32 gives nonzero
+        uint8_t w_blk[17];
+        w_blk[0] = 127;
+        std::memset(w_blk + 1, 0x22, 16);
+        float fp16_dot = 0.0f;
+        host_nano_mxfp4_row(w_blk, x_small, 32, true, fp16_dot);
+        int sumi = 0;
+        for (int i = 0; i < 32; ++i) {
+            sumi += 2 * (int) std::round(x_small[i] / d_fp32);
+        }
+        const float mmq_fp32_dot = (host_e8m0_to_fp32(w_blk[0]) * 0.5f) * d_fp32 * (float) sumi;
+        CHECK(fp16_dot == 0.0f && mmq_fp32_dot > 0.0f,
+              "scale-underflow dot mismatch: fp16_dot=%.9g mmq_fp32_dot=%.9g", fp16_dot, mmq_fp32_dot);
     }
     return 0;
 }
