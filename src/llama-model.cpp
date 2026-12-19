@@ -3319,31 +3319,52 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
             bool overflow = false;
             auto add = [&](size_t & acc, size_t nb) { if (nb > SIZE_MAX - acc) { overflow = true; } else { acc += nb; } };
             const int n_main_layers = (int) (ml.n_phys_trunk_layers != UINT32_MAX ? ml.n_phys_trunk_layers : hparams.n_layer()); // the loader's trunk boundary
+            size_t foot_base = 0; // the a7ae48a9d admission figure: every tensor matched by ANY host override (no order, no MTP rule) + the embedding
+            // placement of one tensor name by the loader's rules (first match in order; MTP exception); name = the tensor, mtp/bid its block
+            auto host_of = [&](const std::string & name, bool mtp_gpu, int bid) {
+                std::string match = name;
+                if (const size_t pos = match.find("_exps_hot."); pos != std::string::npos) {
+                    match = match.substr(0, pos) + "_exps_cold." + match.substr(pos + 10);
+                }
+                for (const auto & r : rules) {
+                    if (mtp_gpu && llama_ot_skipped_for_kept_mtp(r.pat.c_str(), r.buft, bid)) {
+                        continue; // the loader's rule: a broad host override does not move a kept-on-GPU MTP block (device overrides do apply)
+                    }
+                    if (std::regex_search(match, r.re)) { return r.host; } // first match wins, host or device
+                }
+                return false;
+            };
             for (const auto & kv : ml.weights_map) {
                 if (!kv.second.tensor) { continue; }
                 const size_t nb = ggml_nbytes(kv.second.tensor);
-                if (kv.first.find("token_embd.weight") != std::string::npos) { add(host_other, nb); continue; }
+                if (kv.first.find("token_embd.weight") != std::string::npos) { add(host_other, nb); add(foot_base, nb); continue; }
+                { // baseline admission: any host rule matching the (normalized) name counts, in or out of the MTP block
+                    std::string bm = kv.first;
+                    if (const size_t pos = bm.find("_exps_hot."); pos != std::string::npos) { bm = bm.substr(0, pos) + "_exps_cold." + bm.substr(pos + 10); }
+                    for (const auto & r : rules) { if (r.host && std::regex_search(bm, r.re)) { add(foot_base, nb); break; } }
+                }
                 const bool is_exp = llama_moe_ram_tier_is_expert_name(kv.first.c_str());
                 int bid = -1;
                 const bool has_bid = sscanf(kv.first.c_str(), "blk.%d.", &bid) == 1;
                 const bool is_mtp = has_bid && n_main_layers > 0 && bid >= n_main_layers;
                 if (is_mtp && !ml.load_mtp) { continue; } // TENSOR_SKIP: the loader discards the MTP block, it is neither host nor GPU memory
                 const bool mtp_gpu = llama_mtp_kept_on_gpu(ml.load_mtp, is_mtp, /*layer_has_gpu=*/ true); // full offload here: the MTP layer is on a GPU
-                std::string match = kv.first;
-                if (const size_t pos = match.find("_exps_hot."); pos != std::string::npos) {
-                    match = match.substr(0, pos) + "_exps_cold." + match.substr(pos + 10);
-                }
-                bool host = false;
-                for (const auto & r : rules) {
-                    if (mtp_gpu && llama_ot_skipped_for_kept_mtp(r.pat.c_str(), r.buft, bid)) {
-                        continue; // the loader's rule: a broad host override does not move a kept-on-GPU MTP block (device overrides do apply)
+                // S1: the loader puts a .scale / .input_scale beside its weight before it looks at the overrides: follow the weight
+                std::string place_name = kv.first;
+                for (const char * suf : { ".input_scale", ".scale" }) {
+                    const size_t sl = strlen(suf);
+                    if (place_name.size() > sl && place_name.compare(place_name.size() - sl, sl, suf) == 0) {
+                        place_name = place_name.substr(0, place_name.size() - sl) + ".weight";
+                        break;
                     }
-                    if (std::regex_search(match, r.re)) { host = r.host; break; } // first match wins, host or device
                 }
+                const bool host = host_of(place_name, mtp_gpu, bid);
                 if (is_exp) { add(exp_all, nb); }
                 if (host) { add(is_exp ? exp_bytes : host_other, nb); }
             }
-            const size_t foot = (overflow || host_other > SIZE_MAX - exp_bytes) ? SIZE_MAX : exp_bytes + host_other;
+            // admission uses the larger of the accurate placement and the baseline figure: never engages where a7ae48a9d declined
+            const size_t foot_acc = (overflow || host_other > SIZE_MAX - exp_bytes) ? SIZE_MAX : exp_bytes + host_other;
+            const size_t foot = std::max(foot_acc, foot_base);
             // headroom (Jake 12-19: "We don't need that much safe floor for nano let it have actual space to run"): 3 GiB by default;
             // the RAMSAFE value applies only when the user set RAMSAFE (LLAMA_MOE_RAM_HEADROOM[_MIB]); LLAMA_NANO_OG_HEADROOM_GIB overrides
             size_t headroom = llama_moe_arena::ram_headroom_custom() ? llama_moe_arena::ram_headroom() : ((size_t) 3 << 30);

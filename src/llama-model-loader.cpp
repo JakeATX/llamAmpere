@@ -2490,7 +2490,6 @@ struct ggml_tensor * llama_model_loader::create_tensor(
         const bool mtp_keep_gpu = llama_mtp_kept_on_gpu(load_mtp, is_mtp_layer, layer_has_gpu);
 
         // check overrides
-        const std::string mtp_bid = mtp_keep_gpu ? std::to_string(tn.bid) : std::string();
         if (tensor_buft_overrides) {
             std::string tensor_name = tn.str();
             for (const auto * overrides = tensor_buft_overrides; overrides->pattern != nullptr; ++overrides) {
