@@ -45,10 +45,20 @@ uint64_t ggml_cuda_q8p_generation();
 int ggml_cuda_q8p_buffer_device(ggml_backend_buffer_t buffer);
 
 // Pointer-range per-device registry queries.
+// classify:  single-lock classification (NONE / PLANAR / INCOMPAT) with a lock-free per-device pointer-span fast reject.
 // is_planar: true iff tensor's data range lies within a registered planar Q8_0 allocation at a valid row-aligned offset
 //            with matching K, block stride, and row stride.
 // touches:   true iff tensor (or its view_src) points anywhere inside a registered planar Q8_0 allocation.
 // op_touches: true iff dst or any src[k] of dst touches a registered planar Q8_0 allocation.
+enum ggml_cuda_q8p_state {
+    GGML_CUDA_Q8P_NONE     = 0,
+    GGML_CUDA_Q8P_PLANAR   = 1,
+    GGML_CUDA_Q8P_INCOMPAT = 2,
+};
+ggml_cuda_q8p_state ggml_cuda_q8p_classify(const ggml_tensor * t);
+static inline bool  ggml_cuda_q8p_is_incompat(const ggml_tensor * t) {
+    return ggml_cuda_q8p_classify(t) == GGML_CUDA_Q8P_INCOMPAT;
+}
 bool ggml_cuda_q8p_is_planar(const ggml_tensor * t);
 bool ggml_cuda_q8p_touches(const ggml_tensor * t);
 bool ggml_cuda_q8p_op_touches(const ggml_tensor * dst);

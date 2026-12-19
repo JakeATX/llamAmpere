@@ -5475,7 +5475,7 @@ static void ggml_cuda_mul_mat(ggml_backend_cuda_context & ctx, const ggml_tensor
         if (ggml_cuda_q8p_touches(dst) || ggml_cuda_q8p_touches(src1_)) {
             GGML_ABORT("%s: planar Q8_0 tensor reached mul_mat as dst/src1 (%s)", __func__, dst->name);
         }
-        if (ggml_cuda_q8p_touches(src0_) && !ggml_cuda_q8p_is_planar(src0_)) {
+        if (ggml_cuda_q8p_is_incompat(src0_)) {
             GGML_ABORT("%s: incompatible view of planar Q8_0 tensor reached mul_mat (%s)", __func__, src0_->name);
         }
     }
@@ -6035,7 +6035,7 @@ static void ggml_cuda_mul_mat_id(ggml_backend_cuda_context & ctx, ggml_tensor * 
         if (ggml_cuda_q8p_touches(dst) || ggml_cuda_q8p_touches(src1)) {
             GGML_ABORT("%s: planar Q8_0 tensor reached mul_mat_id as dst/src1 (%s)", __func__, dst->name);
         }
-        if (ggml_cuda_q8p_touches(src0) && !ggml_cuda_q8p_is_planar(src0)) {
+        if (ggml_cuda_q8p_is_incompat(src0)) {
             GGML_ABORT("%s: incompatible view of planar Q8_0 tensor reached mul_mat_id (%s)", __func__, src0->name);
         }
     }
@@ -16805,16 +16805,27 @@ static int ggml_cuda_try_fuse_ink_mmgroup(ggml_backend_cuda_context * ctx, ggml_
     };
     auto ok = [&](const ggml_tensor * mm) {
         const ggml_tensor * w = mm->src[0];
-        return mm->op == GGML_OP_MUL_MAT && mm->src[1] == src1 && w->type == GGML_TYPE_Q8_0 && mm->type == GGML_TYPE_F32 &&
-            src1->type == GGML_TYPE_F32 && src1->ne[2] == 1 && src1->ne[3] == 1 && ggml_is_contiguous(src1) &&
-            mm->ne[1] == nc && mm->ne[2] == 1 && mm->ne[3] == 1 &&
-            w->ne[0] == src1->ne[0] && w->ne[2] == 1 && w->ne[3] == 1 && ggml_is_contiguous(w) && ggml_is_contiguous(mm) &&
-            w->ne[1] <= INT_MAX && w->buffer &&
-            ggml_backend_buffer_get_usage(w->buffer) != GGML_BACKEND_BUFFER_USAGE_COMPUTE &&
-            (!ggml_cuda_q8p_touches(w) || ggml_cuda_q8p_is_planar(w)) &&
-            !ggml_cuda_q8p_touches(src1) && !ggml_cuda_q8p_touches(mm) &&
-            ggml_get_op_params_i32(mm, 1) == 0 && (mm->flags & GGML_TENSOR_FLAG_COMPUTE) && route_ok(w, mm) &&
-            (!ok_v24 || ctx == nullptr || ggml_cuda_q8p_is_planar(w));
+        if (!(mm->op == GGML_OP_MUL_MAT && mm->src[1] == src1 && w->type == GGML_TYPE_Q8_0 && mm->type == GGML_TYPE_F32 &&
+                src1->type == GGML_TYPE_F32 && src1->ne[2] == 1 && src1->ne[3] == 1 && ggml_is_contiguous(src1) &&
+                mm->ne[1] == nc && mm->ne[2] == 1 && mm->ne[3] == 1 &&
+                w->ne[0] == src1->ne[0] && w->ne[2] == 1 && w->ne[3] == 1 && ggml_is_contiguous(w) && ggml_is_contiguous(mm) &&
+                w->ne[1] <= INT_MAX && w->buffer &&
+                ggml_backend_buffer_get_usage(w->buffer) != GGML_BACKEND_BUFFER_USAGE_COMPUTE &&
+                ggml_get_op_params_i32(mm, 1) == 0 && (mm->flags & GGML_TENSOR_FLAG_COMPUTE) && route_ok(w, mm))) {
+            return false;
+        }
+        if (ggml_cuda_q8p_active()) {
+            const ggml_cuda_q8p_state wst = ggml_cuda_q8p_classify(w);
+            if (wst == GGML_CUDA_Q8P_INCOMPAT || ggml_cuda_q8p_touches(src1) || ggml_cuda_q8p_touches(mm)) {
+                return false;
+            }
+            if (ok_v24 && ctx != nullptr && wst != GGML_CUDA_Q8P_PLANAR) {
+                return false;
+            }
+        } else if (ok_v24 && ctx != nullptr) {
+            return false;
+        }
+        return true;
     };
     if (!ok(cgraph->nodes[i])) {
         return 0;
@@ -17019,7 +17030,7 @@ static int ggml_cuda_try_fuse_ink_normq(ggml_backend_cuda_context * ctx, ggml_cg
                 mm->ne[1] != nr || mm->ne[2] != 1 || mm->ne[3] != 1 ||
                 !ggml_is_contiguous(w) || !ggml_is_contiguous(mm) || w->ne[1] > INT_MAX || !w->buffer ||
                 ggml_backend_buffer_get_usage(w->buffer) == GGML_BACKEND_BUFFER_USAGE_COMPUTE ||
-                (ggml_cuda_q8p_touches(w) && !ggml_cuda_q8p_is_planar(w)) ||
+                ggml_cuda_q8p_is_incompat(w) ||
                 ggml_cuda_q8p_touches(mm->src[1]) || ggml_cuda_q8p_touches(mm) ||
                 ggml_get_op_params_i32(mm, 1) != 0 || !(mm->flags & GGML_TENSOR_FLAG_COMPUTE) ||
                 ggml_cuda_mul_mat_route(w, mm->src[1], mm, cc, warp_size) != GGML_CUDA_MM_ROUTE_MMVQ) {
@@ -28748,7 +28759,7 @@ static void * ggml_backend_cuda_reg_get_proc_address(ggml_backend_reg_t reg, con
                     if (ggml_cuda_q8dense_weight_ok(w)) {
                         mask |= (1u << 5);
                     }
-                    if (ggml_cuda_q8p_touches(w) && !ggml_cuda_q8p_is_planar(w)) {
+                    if (ggml_cuda_q8p_is_incompat(w)) {
                         mask |= (1u << 6);
                     }
                 }

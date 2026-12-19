@@ -93,6 +93,8 @@ struct q8p_entry {
 
 std::mutex                                  g_q8p_mu;
 std::map<uintptr_t, q8p_entry>              g_q8p_reg[GGML_CUDA_MAX_DEVICES];
+std::atomic<uintptr_t>                      g_q8p_lo_ptr[GGML_CUDA_MAX_DEVICES];
+std::atomic<uintptr_t>                      g_q8p_hi_ptr[GGML_CUDA_MAX_DEVICES];
 std::atomic<int64_t>                        g_q8p_active_count{0};
 std::atomic<uint64_t>                       g_q8p_generation{0};
 std::atomic<int64_t>                        g_q8p_decode_launches{0};
@@ -120,6 +122,46 @@ static int q8p_tensor_device(const ggml_tensor * t) {
         return ggml_cuda_q8p_buffer_device(buf);
     }
     return ggml_cuda_get_device();
+}
+
+// Caller holds g_q8p_mu. Maintains a lock-free [lo, hi) address envelope per device so
+// non-planar compute buffers and unrelated pointers avoid acquiring g_q8p_mu.
+static void q8p_update_bounds_locked(const int dev) {
+    const auto & m = g_q8p_reg[dev];
+    if (m.empty()) {
+        g_q8p_hi_ptr[dev].store(0, std::memory_order_release);
+        g_q8p_lo_ptr[dev].store(0, std::memory_order_release);
+        return;
+    }
+    const uintptr_t lo = m.begin()->second.base_ptr;
+    uintptr_t hi = 0;
+    for (const auto & kv : m) {
+        const uintptr_t end = kv.second.base_ptr + kv.second.nbytes;
+        if (end > hi) {
+            hi = end;
+        }
+    }
+    const uintptr_t prev_hi = g_q8p_hi_ptr[dev].load(std::memory_order_relaxed);
+    const uintptr_t prev_lo = g_q8p_lo_ptr[dev].load(std::memory_order_relaxed);
+    if (prev_hi == 0 || lo < prev_lo) {
+        g_q8p_lo_ptr[dev].store(lo, std::memory_order_release);
+        g_q8p_hi_ptr[dev].store(hi, std::memory_order_release);
+    } else {
+        g_q8p_hi_ptr[dev].store(hi, std::memory_order_release);
+        g_q8p_lo_ptr[dev].store(lo, std::memory_order_release);
+    }
+}
+
+static inline bool q8p_ptr_maybe_in_range(const int dev, const uintptr_t ptr) {
+    if (dev < 0 || dev >= GGML_CUDA_MAX_DEVICES || ptr == 0) {
+        return false;
+    }
+    const uintptr_t hi = g_q8p_hi_ptr[dev].load(std::memory_order_acquire);
+    if (hi == 0 || ptr >= hi) {
+        return false;
+    }
+    const uintptr_t lo = g_q8p_lo_ptr[dev].load(std::memory_order_acquire);
+    return ptr >= lo;
 }
 
 // Caller holds g_q8p_mu.
@@ -362,53 +404,52 @@ uint64_t ggml_cuda_q8p_generation() {
     return g_q8p_generation.load(std::memory_order_acquire);
 }
 
-bool ggml_cuda_q8p_is_planar(const ggml_tensor * t) {
-    if (!ggml_cuda_q8p_active() || t == nullptr || t->type != GGML_TYPE_Q8_0 || t->data == nullptr) {
-        return false;
+ggml_cuda_q8p_state ggml_cuda_q8p_classify(const ggml_tensor * t) {
+    if (!ggml_cuda_q8p_active() || t == nullptr) {
+        return GGML_CUDA_Q8P_NONE;
     }
     const int dev = q8p_tensor_device(t);
-    if (dev < 0) {
-        return false;
+    if (dev < 0 || dev >= GGML_CUDA_MAX_DEVICES) {
+        return GGML_CUDA_Q8P_NONE;
     }
-    const uintptr_t ptr = (uintptr_t) t->data;
+    const ggml_tensor * root = q8p_root_tensor(t);
+    const uintptr_t ptr      = (uintptr_t) t->data;
+    const uintptr_t root_ptr = (root != t && root != nullptr) ? (uintptr_t) root->data : (uintptr_t) 0;
+    if (!q8p_ptr_maybe_in_range(dev, ptr) && !q8p_ptr_maybe_in_range(dev, root_ptr)) {
+        return GGML_CUDA_Q8P_NONE;
+    }
     std::lock_guard<std::mutex> lock(g_q8p_mu);
-    const q8p_entry * e = q8p_find_locked(dev, ptr);
+    const q8p_entry * e = ptr != 0 ? q8p_find_locked(dev, ptr) : nullptr;
     if (e == nullptr) {
-        return false;
+        if (root_ptr != 0 && q8p_find_locked(dev, root_ptr) != nullptr) {
+            return GGML_CUDA_Q8P_INCOMPAT;
+        }
+        return GGML_CUDA_Q8P_NONE;
     }
-    const size_t offs = (size_t) (ptr - e->base_ptr);
+    if (t->type != GGML_TYPE_Q8_0) {
+        return GGML_CUDA_Q8P_INCOMPAT;
+    }
+    const size_t offs    = (size_t) (ptr - e->base_ptr);
     const size_t t_bytes = ggml_nbytes(t);
     if (t->ne[0] != e->nb * QK8_0 || t->nb[0] != sizeof(block_q8_0) || t->nb[1] != e->row_bytes ||
             (offs % e->row_bytes) != 0 || offs + t_bytes > e->nbytes) {
-        return false;
+        return GGML_CUDA_Q8P_INCOMPAT;
     }
     if (t->ne[2] > 1 && (t->nb[2] % e->row_bytes) != 0) {
-        return false;
+        return GGML_CUDA_Q8P_INCOMPAT;
     }
     if (t->ne[3] > 1 && (t->nb[3] % e->row_bytes) != 0) {
-        return false;
+        return GGML_CUDA_Q8P_INCOMPAT;
     }
-    return true;
+    return GGML_CUDA_Q8P_PLANAR;
+}
+
+bool ggml_cuda_q8p_is_planar(const ggml_tensor * t) {
+    return ggml_cuda_q8p_classify(t) == GGML_CUDA_Q8P_PLANAR;
 }
 
 bool ggml_cuda_q8p_touches(const ggml_tensor * t) {
-    if (!ggml_cuda_q8p_active() || t == nullptr) {
-        return false;
-    }
-    const int dev = q8p_tensor_device(t);
-    if (dev < 0) {
-        return false;
-    }
-    const ggml_tensor * root = q8p_root_tensor(t);
-    std::lock_guard<std::mutex> lock(g_q8p_mu);
-    if (t->data != nullptr && q8p_find_locked(dev, (uintptr_t) t->data) != nullptr) {
-        return true;
-    }
-    if (root != t && root != nullptr && root->data != nullptr &&
-            q8p_find_locked(dev, (uintptr_t) root->data) != nullptr) {
-        return true;
-    }
-    return false;
+    return ggml_cuda_q8p_classify(t) != GGML_CUDA_Q8P_NONE;
 }
 
 bool ggml_cuda_q8p_op_touches(const ggml_tensor * dst) {
@@ -553,6 +594,7 @@ static bool q8p_repack_one_unlocked(ggml_tensor * w, const int dev, const bool s
     {
         std::lock_guard<std::mutex> lock(g_q8p_mu);
         g_q8p_reg[dev][ptr] = q8p_entry{ ptr, nbytes, w->buffer, dev, nb, nrows, row_bytes };
+        q8p_update_bounds_locked(dev);
         g_q8p_active_count.fetch_add(1, std::memory_order_release);
         g_q8p_generation.fetch_add(1, std::memory_order_release);
     }
@@ -658,6 +700,7 @@ void ggml_cuda_q8p_ensure_blocks(const ggml_tensor * t) {
         }
         const q8p_entry e = it->second;
         m.erase(it);
+        q8p_update_bounds_locked(dev);
         g_q8p_active_count.fetch_sub(1, std::memory_order_release);
         g_q8p_generation.fetch_add(1, std::memory_order_release);
 
@@ -696,6 +739,7 @@ static void q8p_purge_buffer(ggml_backend_buffer_t buffer) {
         }
     }
     if (changed) {
+        q8p_update_bounds_locked(dev);
         g_q8p_generation.fetch_add(1, std::memory_order_release);
     }
 }
@@ -843,6 +887,7 @@ int64_t ggml_cuda_q4f_q8p_nospill_count() {
 
 bool     ggml_cuda_q8p_active() { return false; }
 uint64_t ggml_cuda_q8p_generation() { return 0; }
+ggml_cuda_q8p_state ggml_cuda_q8p_classify(const ggml_tensor *) { return GGML_CUDA_Q8P_NONE; }
 bool     ggml_cuda_q8p_is_planar(const ggml_tensor *) { return false; }
 bool     ggml_cuda_q8p_touches(const ggml_tensor *) { return false; }
 bool     ggml_cuda_q8p_op_touches(const ggml_tensor *) { return false; }

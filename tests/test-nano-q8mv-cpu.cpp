@@ -12,6 +12,8 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <map>
+#include <utility>
 
 static int g_pass = 0;
 static int g_fail = 0;
@@ -98,8 +100,75 @@ static void test_normq_gallocr_alias_repro() {
     ggml_backend_free(cpu);
 }
 
+// SHOULD-FIX 2: verify the lock-free [lo, hi) envelope invariant used by ggml_cuda_q8p_classify
+// so non-planar compute buffers outside the Q8P weight span skip mutex acquisition while every
+// live entry (including views whose root is inside the span) is always covered across inserts/erases.
+static void test_q8p_envelope_invariants() {
+    std::map<uintptr_t, size_t> reg;
+    uintptr_t lo = 0;
+    uintptr_t hi = 0;
+
+    auto update_bounds = [&]() {
+        if (reg.empty()) {
+            hi = 0;
+            lo = 0;
+            return;
+        }
+        lo = reg.begin()->first;
+        hi = 0;
+        for (const auto & kv : reg) {
+            const uintptr_t end = kv.first + kv.second;
+            if (end > hi) {
+                hi = end;
+            }
+        }
+    };
+    auto maybe_in_range = [&](uintptr_t ptr) -> bool {
+        return ptr != 0 && hi != 0 && ptr >= lo && ptr < hi;
+    };
+
+    // Empty registry: never hits.
+    NANO_CHECK(!maybe_in_range(0x10000));
+
+    // Insert middle range [0x20000, 0x24000).
+    reg[0x20000] = 0x4000;
+    update_bounds();
+    NANO_CHECK(!maybe_in_range(0x1FFFF));
+    NANO_CHECK( maybe_in_range(0x20000));
+    NANO_CHECK( maybe_in_range(0x20110)); // +272 B incompatible view inside planar range
+    NANO_CHECK( maybe_in_range(0x23FFF));
+    NANO_CHECK(!maybe_in_range(0x24000));
+    NANO_CHECK(!maybe_in_range(0x80000)); // compute buffer above weight allocation skips lock
+
+    // Expand downward [0x10000, 0x12000) and upward [0x40000, 0x48000).
+    reg[0x10000] = 0x2000;
+    update_bounds();
+    NANO_CHECK(lo == 0x10000 && hi == 0x24000);
+    NANO_CHECK(maybe_in_range(0x10000) && maybe_in_range(0x20000));
+    reg[0x40000] = 0x8000;
+    update_bounds();
+    NANO_CHECK(lo == 0x10000 && hi == 0x48000);
+    NANO_CHECK(!maybe_in_range(0x0FFFF) && !maybe_in_range(0x48000));
+
+    // Erase lower and upper entries: remaining middle entry stays covered.
+    reg.erase(0x10000);
+    update_bounds();
+    NANO_CHECK(lo == 0x20000 && hi == 0x48000);
+    NANO_CHECK(!maybe_in_range(0x10000) && maybe_in_range(0x20000) && maybe_in_range(0x47FFF));
+    reg.erase(0x40000);
+    update_bounds();
+    NANO_CHECK(lo == 0x20000 && hi == 0x24000);
+    NANO_CHECK(maybe_in_range(0x20000) && !maybe_in_range(0x40000));
+
+    // Erase last entry: returns to empty (0 locks).
+    reg.erase(0x20000);
+    update_bounds();
+    NANO_CHECK(lo == 0 && hi == 0 && !maybe_in_range(0x20000));
+}
+
 int main() {
     test_normq_gallocr_alias_repro();
+    test_q8p_envelope_invariants();
 
     if (g_fail > 0) {
         std::fprintf(stderr, "test-nano-q8mv-cpu: %d passed, %d FAILED\n", g_pass, g_fail);
