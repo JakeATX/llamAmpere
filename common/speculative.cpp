@@ -1439,8 +1439,7 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
         selector_top_k = llama_model_dflash_selector_top_k(model_dft);
         is_dflash2     = selector_top_k > 0;
         if (const char * e = getenv("LLAMA_G15_DRAFT_SELECT"); is_dflash2 && e && atoi(e) != 0) {
-            char rbuf[32] = {};
-            g15_select = llama_model_meta_val_str(model_dft, "dflash.selector_rank", rbuf, sizeof(rbuf)) >= 0;
+            g15_select = llama_model_dflash_has_selector(model_dft);
             LOG_INF("%s: GLIM15-F LLAMA_G15_DRAFT_SELECT=%d (best-path greedy walk; temp<=0 requests, DFlash-2 selector only; "
                     "off when LLAMA_SPEC_LATTICE_PLAN is on)\n", __func__, (int) g15_select);
         }
@@ -2866,7 +2865,8 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
                 wp.p_min  = params.p_min;
                 wp.sample = sample;
                 // GLIM15-F: best-path greedy walk (default off), temperature <= 0 requests only
-                wp.viterbi = g15_select && !sample && !(is_dflash2 && lattice_plan) && dp.temp <= 0.0f;
+                // (eligibility is completed below, once the tree collector is known)
+                const bool g15_want = g15_select && !sample && !(is_dflash2 && lattice_plan) && dp.temp <= 0.0f && wp.p_min <= 0.0f;
                 // [AUDIT3 F1] LLAMA_DSPINE_NUCLEUS=1 (default off unless DFlash 2 auto-default): cut q with the request's top_k / top_p / min_p
                 if (sample && dspine_nucleus && dp.sampling) {
                     wp.f_top_k = dp.sampling->top_k;
@@ -2900,19 +2900,20 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
                     lattice_conf[seq_id].clear();
                 }
 
-                if (wp.viterbi && dp.n_max > 0) {
-                    // optimize the path that will be verified: the caller's cap applies before the best-path search
-                    n_pos = std::min(n_pos, dp.n_max);
-                }
-
                 common_spec_tree_marg * tm = is_dflash2 && tree_dspine && seq_id < (llama_seq_id) tree_margs.size() ?
                         &tree_margs[seq_id] : nullptr;
+                wp.viterbi = g15_want && !tm;
+                if (wp.viterbi && dp.n_max > 0 && dp.n_max >= params.n_min) {
+                    // optimize the path that will be verified: the caller's cap applies before the best-path search
+                    // (not below n_min: the old truncate-after-walk keeps such a draft, a shorter walk would be cleared)
+                    n_pos = std::min(n_pos, dp.n_max);
+                }
                 if (tm) {
                     tm->cand.clear();
                     tm->chain.clear();
                 }
                 const size_t n_res0 = result.size();
-                if (wp.viterbi && !tm && wp.p_min <= 0.0f && ++g15_select_n == 1) {
+                if (wp.viterbi && ++g15_select_n == 1) {
                     LOG_INF("%s: GLIM15-F best-path walk ENGAGED (first greedy round, n_pos %d)\n", __func__, n_pos);
                 }
                 common_lattice_walk(lattice + (size_t) beg * n_embd_dec, (size_t) n_embd_dec, n_pos, wp,

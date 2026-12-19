@@ -183,6 +183,67 @@ static void test_walk_matches_reference() {
     }
 }
 
+// GLIM15-F: the best-path walk is the exhaustive joint-log-prob maximum; excluded modes ignore wp.viterbi
+static void test_g15_viterbi() {
+    for (int32_t top_k : { 1, 2, 3 }) {
+        const size_t stride = top_k + top_k * top_k + 4;
+        for (int32_t n_pos : { 1, 2, 3, 4 }) {
+            for (uint32_t seed = 1; seed <= 100; ++seed) {
+                const auto lat = make_lattice(n_pos, top_k, 50, stride, seed, 2.0f);
+                common_lattice_walk_params wp;
+                wp.top_k = top_k; wp.viterbi = true;
+                std::vector<llama_token> v;
+                common_lattice_walk(lat.data(), stride, n_pos, wp, nullptr, v, nullptr, nullptr);
+                CHECK((int32_t) v.size() == n_pos, "viterbi length");
+                auto score = [&](const std::vector<int32_t> & path) {
+                    double sc = 0.0; int32_t pred = 0;
+                    for (int32_t i = 1; i <= n_pos; ++i) {
+                        const float * sr = lat.data() + (size_t) i * stride + top_k + (size_t) pred * top_k;
+                        const float mx = *std::max_element(sr, sr + top_k);
+                        double z = 0.0;
+                        for (int32_t k = 0; k < top_k; ++k) { z += std::exp(sr[k] - mx); }
+                        sc += sr[path[i - 1]] - mx - std::log(z);
+                        pred = path[i - 1];
+                    }
+                    return sc;
+                };
+                std::vector<int32_t> got(n_pos);
+                for (int32_t i = 1; i <= n_pos; ++i) {
+                    const float * row = lat.data() + (size_t) i * stride;
+                    got[i - 1] = -1;
+                    for (int32_t k = 0; k < top_k; ++k) { if ((llama_token) row[k] == v[i - 1]) { got[i - 1] = k; } }
+                }
+                double best = -1e30;
+                std::vector<int32_t> cur(n_pos, 0);
+                for (;;) {
+                    best = std::max(best, score(cur));
+                    int32_t d = n_pos - 1;
+                    while (d >= 0 && ++cur[d] == top_k) { cur[d--] = 0; }
+                    if (d < 0) { break; }
+                }
+                CHECK(std::fabs(score(got) - best) < 1e-4, "K=%d n=%d seed %u: not the best path", top_k, n_pos, seed);
+            }
+        }
+    }
+    // excluded modes (sampled, p_min, planner) are token- and q-identical with the flag set
+    const int32_t top_k = 16;
+    const size_t stride = top_k + top_k * top_k + 8;
+    for (uint32_t seed = 1; seed <= 50; ++seed) {
+        const auto lat = make_lattice(15, top_k, 300, stride, seed, 3.0f);
+        for (int mode = 0; mode < 2; ++mode) {
+            std::mt19937 r1(seed), r2(seed);
+            std::vector<llama_token> a, b;
+            std::vector<std::vector<llama_token_data>> qa, qb;
+            common_lattice_walk_params wp;
+            wp.top_k = top_k; wp.temp = mode ? 0.7f : 1.0f; wp.p_min = mode ? 0.0f : 0.3f; wp.sample = mode == 1;
+            common_lattice_walk(lat.data(), stride, 15, wp, wp.sample ? &r1 : nullptr, a, wp.sample ? &qa : nullptr, nullptr);
+            wp.viterbi = true;
+            common_lattice_walk(lat.data(), stride, 15, wp, wp.sample ? &r2 : nullptr, b, wp.sample ? &qb : nullptr, nullptr);
+            CHECK(a == b && qa.size() == qb.size() && r1() == r2(), "seed %u mode %d: excluded mode changed by viterbi", seed, mode);
+        }
+    }
+}
+
 static void test_planner_walk() {
     const int32_t top_k = 8;
     const size_t  stride = top_k + top_k * top_k;
@@ -625,6 +686,7 @@ int main() {
     test_cost_and_calib();
     test_best_len();
     test_walk_matches_reference();
+    test_g15_viterbi();
     test_planner_walk();
     test_dspine_adapt();
     test_exactness();
