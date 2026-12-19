@@ -33929,6 +33929,7 @@ struct test_nano_hc_tail : public test_case {
             ggml_context *        ctx   = nullptr;
             ggml_backend_buffer_t buf   = nullptr;
             ggml_cgraph *         gf    = nullptr;
+            ggml_cgraph *         ref   = nullptr;
             ggml_tensor *         S     = nullptr;
             ggml_tensor *         U     = nullptr;
             ggml_tensor *         out_f = nullptr;
@@ -33941,7 +33942,7 @@ struct test_nano_hc_tail : public test_case {
 
         auto build_arm = [&](boundary_arm & a, ggml_backend_t be, bool marked, uint32_t seed) -> bool {
             const float eps = 1e-5f;
-            ggml_init_params p = { ggml_tensor_overhead() * 96 + ggml_graph_overhead_custom(128, false), NULL, true };
+            ggml_init_params p = { ggml_tensor_overhead() * 96 + 2 * ggml_graph_overhead_custom(128, false), NULL, true };
             a.ctx = ggml_init(p);
             if (a.ctx == nullptr) {
                 return false;
@@ -33990,6 +33991,8 @@ struct test_nano_hc_tail : public test_case {
             ggml_set_output(a.out_u);
             ggml_build_forward_expand(a.gf, ggml_concat(a.ctx, a.out_f, a.out_u, 0));
 
+            a.ref = ggml_new_graph_custom(a.ctx, 128, false);
+            ggml_build_forward_expand(a.ref, a.out_u);
             a.buf = ggml_backend_alloc_ctx_tensors(a.ctx, be);
             if (a.buf == nullptr) {
                 return false;
@@ -34114,6 +34117,35 @@ struct test_nano_hc_tail : public test_case {
             };
 
             const int rounds = warmup_calls_env() + 3;
+            // Compute each expected result eagerly with only the pinned stock arm in the graph.
+            auto precompute = [&](boundary_arm & arm, ggml_backend_t be, std::mt19937 gen,
+                                  std::vector<std::vector<uint32_t>> & expected) {
+                for (int r = 0; r < rounds; ++r) {
+                    reset_cuda_graphs(be);
+                    refill(arm.S, gen);
+                    refill(arm.U, gen);
+                    const nano_counters before = read_counters(be, fc);
+                    if (ggml_backend_graph_compute(be, arm.ref) != GGML_STATUS_SUCCESS) {
+                        return false;
+                    }
+                    const nano_counters after = read_counters(be, fc);
+                    if (after.cap != before.cap || after.rep != before.rep ||
+                            !check_round_counters(before, after, 0, 0, "multi_ref", r)) {
+                        return false;
+                    }
+                    expected.emplace_back((size_t) ggml_nelements(arm.out_u));
+                    ggml_backend_tensor_get(arm.out_u, expected.back().data(), 0, ggml_nbytes(arm.out_u));
+                    if (r && expected[r] == expected[r - 1]) {
+                        return false;
+                    }
+                }
+                reset_cuda_graphs(be);
+                return true;
+            };
+            std::vector<std::vector<uint32_t>> expected_a, expected_b;
+            if (!precompute(arm_a, backend, gen_a, expected_a) || !precompute(arm_b, be_other, gen_b, expected_b)) {
+                return false;
+            }
             int64_t caps_a = 0, reps_a = 0, caps_b = 0, reps_b = 0;
             for (int r = 0; r < rounds; ++r) {
                 refill(arm_a.S, gen_a); refill(arm_a.U, gen_a);
@@ -34146,8 +34178,8 @@ struct test_nano_hc_tail : public test_case {
                 if (!check_exact(arm_a, bits_a, tag) || !check_exact(arm_b, bits_b, tag)) {
                     return false;
                 }
-                if (bits_a == bits_b) {
-                    printf("[NANO_HC_TAIL] multi_ctx %s distinct inputs unexpectedly identical at r=%d ", tag, r);
+                if (bits_a != expected_a[r] || bits_b != expected_b[r] || bits_a == bits_b) {
+                    printf("[NANO_HC_TAIL] multi_ctx %s stale or incorrect output at r=%d ", tag, r);
                     return false;
                 }
             }
