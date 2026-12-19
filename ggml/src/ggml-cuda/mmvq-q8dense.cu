@@ -275,11 +275,15 @@ static __global__ void __launch_bounds__(256) k_q8dense_splitk_reduce(
     }
 }
 
-static void q8d_log_engaged_once(const int device, const int nsm) {
-    static std::atomic<int> logged{-1};
-    if (ggml_log_once(logged)) {
-        GGML_LOG_INFO("ENGAGED LLAMA_NANO_Q8MV: batch-1 Q8_0 x F32 dense mat-vec active (dev=%d, SMs=%d)\n",
-            device, nsm);
+static void q8d_log_engaged_once(int device, int nsm, const ggml_tensor * w, bool split = false) {
+    static std::atomic<int> trunk{-1}, head{-1}, splitk{-1};
+    const bool is_head = ggml_is_nano_q8mv_head_weight(w);
+    if (ggml_log_once(is_head ? head : trunk)) {
+        GGML_LOG_INFO("ENGAGED LLAMA_NANO_Q8MV: batch-1 Q8_0 x F32 dense mat-vec active (dev=%d, SMs=%d, role=%s)\n",
+            device, nsm, is_head ? "head" : "trunk");
+    }
+    if (split && ggml_log_once(splitk)) {
+        GGML_LOG_INFO("ENGAGED LLAMA_NANO_Q8MV_SPLITK (dev=%d)\n", device);
     }
 }
 
@@ -516,7 +520,6 @@ bool ggml_cuda_q8dense_mul_mat(
     const int nrows = (int) src0->ne[1];
     cudaStream_t stream = ctx.stream();
 
-    q8d_log_engaged_once(ctx.device, nsm);
 
     // Opt-in 2-kernel stream-ordered cross-CTA split-K (LLAMA_NANO_Q8MV_SPLITK=1, default OFF).
     // Disabled under borrowed scratch (MTP scratch pool is not sized for split-K partials).
@@ -533,6 +536,7 @@ bool ggml_cuda_q8dense_mul_mat(
         q8d_launch_splitk_2pass(
             (const char *) src0->data, (const float *) src1->data, (float *) dst->data,
             partials.get(), nb, nrows, sk, stream);
+        q8d_log_engaged_once(ctx.device, nsm, src0, true);
         ctx.fusion_stats.nano_q8mv_splitk++;
         ctx.fusion_stats.nano_q8mv_single++;
         return true;
@@ -540,6 +544,7 @@ bool ggml_cuda_q8dense_mul_mat(
 
     // Default small-M path: single-launch intra-CTA multi-warp split-K (zero atomics, zero global scratch).
     if (q8d_launch_cta_sk((const char *) src0->data, (const float *) src1->data, (float *) dst->data, nb, nrows, nsm, stream)) {
+        q8d_log_engaged_once(ctx.device, nsm, src0);
         ctx.fusion_stats.nano_q8mv_cta_sk++;
         ctx.fusion_stats.nano_q8mv_single++;
         return true;
@@ -555,6 +560,7 @@ bool ggml_cuda_q8dense_mul_mat(
     if (!q8d_launch_single_or_group_non_sk(a, nb, nrows, ctx.device, nsm, stream, &ctx)) {
         return false;
     }
+    q8d_log_engaged_once(ctx.device, nsm, src0);
     ctx.fusion_stats.nano_q8mv_single++;
     return true;
 }
@@ -611,7 +617,6 @@ bool ggml_cuda_q8dense_group(
 
     const int nsm = ggml_cuda_info().devices[ctx.device].nsm;
     const int nb  = (int) (K / QK8_0);
-    q8d_log_engaged_once(ctx.device, nsm);
 
     q8d_group_args a{};
     a.n = n;
@@ -623,6 +628,9 @@ bool ggml_cuda_q8dense_group(
     }
     if (!q8d_launch_single_or_group_non_sk(a, nb, total_rows, ctx.device, nsm, ctx.stream(), &ctx)) {
         return false;
+    }
+    for (int k = 0; k < n; ++k) {
+        q8d_log_engaged_once(ctx.device, nsm, dsts[k]->src[0]);
     }
     ctx.fusion_stats.nano_q8mv_group++;
     return true;
@@ -670,7 +678,6 @@ bool ggml_cuda_q8dense_concat3(
 
     const int nsm = ggml_cuda_info().devices[ctx.device].nsm;
     const int nb  = (int) (K / QK8_0);
-    q8d_log_engaged_once(ctx.device, nsm);
 
     float * dst_f = (float *) dst->data;
     q8d_group_args a{};
@@ -691,6 +698,7 @@ bool ggml_cuda_q8dense_concat3(
     if (!q8d_launch_single_or_group_non_sk(a, nb, total_rows, ctx.device, nsm, ctx.stream(), &ctx)) {
         return false;
     }
+    q8d_log_engaged_once(ctx.device, nsm, w0);
     ctx.fusion_stats.nano_q8mv_concat3++;
     return true;
 }

@@ -11,6 +11,8 @@ export GGML_CUDA_Q8A16=1 GGML_CUDA_Q8A16_MAXT=8 GGML_CUDA_Q8TC=0
 export GGML_CUDA_Q8TC_MINT=4 GGML_CUDA_Q8TC_DB=0 GGML_CUDA_Q8TC_IA=0
 export GGML_CUDA_Q8TC_MU=0 GGML_CUDA_Q8TC_W32=0 GGML_CUDA_Q8TC_PIPE=0
 export GGML_CUDA_MU_GROUPS=0 GGML_CUDA_MU_GROUPS_DRAFT=0 GGML_CUDA_WSTABLE=0
+unset GGML_CUDA_GRAPH_UID_FAST GGML_CUDA_GRAPH_FAST_RECAPTURE GGML_CUDA_NK_DENSE_TC_HEAD_PATH \
+      GGML_CUDA_Q8TC_M1 GGML_CUDA_Q8TC_DB_HEAD GGML_CUDA_Q8TC_DB_IA LLAMA_PPL_SCORE_TAIL LLAMA_KLD_DUMP
 unset GGML_CUDA_DISABLE_GRAPHS GGML_CUDA_DISABLE_FUSION GGML_CUDA_INKGLUE \
       GGML_CUDA_INKGLUE_MMG GGML_CUDA_INKGLUE_NORMQ GGML_CUDA_INKGLUE_DEPS \
       GGML_CUDA_RMS_NORM_VEC GGML_CUDA_NK_DENSE_TC GGML_CUDA_NK_DENSE_TC_MIN_ROWS \
@@ -80,14 +82,49 @@ case "${1:-}" in
         done
         ;;
     quality)
+        work=$(mktemp -d ./nano-quality.XXXXXXXX)
+        trap 'rm -f "$work"/*.kld "$work"/*.log "$work"/*.f32 && rmdir "$work"' EXIT
         for corpus in s32.txt prose.txt; do
-            ref="$corpus.q8-off.kld"
+            ref="$work/$corpus.kld"
             p=("$bin/llama-perplexity" -m "${Q8:?set Q8 to the model path}" --cpu-moe -ngl 99 -fa on -b 1 -ub 1 -c 2048 --chunks 8 -f "$corpus")
-            LLAMA_NANO_Q8MV=0 "${p[@]}" --kl-divergence-base "$ref"
-            LLAMA_NANO_Q8MV=0 "${p[@]}" --kl-divergence --kl-divergence-base "$ref"
-            for split in 0 1; do
-                LLAMA_NANO_Q8MV=1 LLAMA_NANO_Q8MV_SPLITK=$split "${p[@]}" --kl-divergence --kl-divergence-base "$ref"
+            LLAMA_NANO_Q8MV=0 "${p[@]}" --kl-divergence-base "$ref" 2>&1 | tee "$ref.log"
+            test -s "$ref"
+            for mode in off on split; do
+                active=1 split=0
+                if [[ $mode == off ]]; then active=0; fi
+                if [[ $mode == split ]]; then split=1; fi
+                LLAMA_NANO_Q8MV=$active LLAMA_NANO_Q8MV_SPLITK=$split LLAMA_KLD_DUMP="$ref.$mode.f32" \
+                    "${p[@]}" --kl-divergence --kl-divergence-base "$ref" 2>&1 | tee "$ref.$mode.log"
+                python3 - "$ref" "$mode" <<'PYTHON'
+import math, pathlib, re, struct, sys
+
+ref, mode = sys.argv[1:]
+def mean(label):
+    data = pathlib.Path(f"{ref}.{label}.f32").read_bytes()
+    values = struct.unpack("=8184f", data)  # 8 chunks of 2048 - 1 - 1024 scored tokens
+    if not all(map(math.isfinite, values)):
+        sys.exit(f"{label} has non-finite KLD")
+    return math.fsum(values) / len(values)
+
+log = pathlib.Path(f"{ref}.{mode}.log").read_text(errors="replace")
+if "ENGAGED LLAMA_NANO_Q8MV" in pathlib.Path(ref + ".log").read_text(errors="replace"):
+    sys.exit("Nano engaged while writing the disabled reference")
+roles = set(re.findall(r"ENGAGED LLAMA_NANO_Q8MV:.*?role=(trunk|head)", log))
+if roles != (set() if mode == "off" else {"trunk", "head"}):
+    sys.exit(f"{mode} has unexpected Nano roles {roles}")
+if ("ENGAGED LLAMA_NANO_Q8MV_SPLITK" in log) != (mode == "split"):
+    sys.exit(f"{mode} has unexpected split-K engagement")
+for metric in (r"Mean +PPL\(Q\)", r"Mean +KLD", r"RMS [^:\n]+", r"Same top p"):
+    match = re.search(metric + r" *: +([^\s]+)", log)
+    if not match or not math.isfinite(float(match[1])):
+        sys.exit(f"{mode} has missing or invalid {metric}")
+floor, actual = mean("off"), mean(mode)
+print(f"{ref} {mode} mean KLD {actual:.9g}, delta {actual - floor:.9g}")
+if abs(floor) >= 1e-4 or abs(actual - floor) >= 1e-4:
+    sys.exit("KLD threshold exceeded")
+PYTHON
             done
+            rm -f "$ref"
         done
         ;;
     *)
