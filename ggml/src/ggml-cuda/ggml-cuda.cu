@@ -24379,6 +24379,7 @@ static bool ggml_cuda_graph_evaluate_and_capture(
                             CUDA_CHECK(cudaStreamWaitEvent(cuda_ctx->stream(), concurrent_event->join_events[i - 1]));
                         }
 
+                        cuda_ctx->fusion_stats.concurrent_event_joins++;
                         is_concurrent_event_active = false;
                         concurrent_event           = nullptr;
                     } else {
@@ -27727,6 +27728,9 @@ int64_t ggml_backend_cuda_fusion_count(ggml_backend_t backend, const char * name
     }
     if (strcmp(name, "nano_hc_tail_replay_invalid") == 0) {
         return ctx->fusion_stats.nano_hc_tail_replay_invalid;
+    }
+    if (strcmp(name, "concurrent_event_joins") == 0) {
+        return ctx->fusion_stats.concurrent_event_joins;
     }
     if (strcmp(name, "concurrent_event_forks") == 0) {
         return ctx->fusion_stats.concurrent_event_forks;

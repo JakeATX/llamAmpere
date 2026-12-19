@@ -35054,9 +35054,7 @@ struct test_nano_hc_tail : public test_case {
         ggml_tensor * out_f = nullptr, * out_u = nullptr;
         build_conc(ctx_f, true,  gf_f, out_f);
         build_conc(ctx_u, false, gf_u, out_u);
-        if (variant == 1) {
-            gf_f->uid = 0x5A01E601ULL;
-        }
+        const uint64_t fixed_uid = variant == 1 ? 0x5A01E601ULL : 0;
 
         // Tiny serial-only graph used with sched_clear to invoke graph_optimize -> stream_context.reset()
         // without touching gf_f's allocated buffers or resetting CUDA graphs.
@@ -35119,6 +35117,24 @@ struct test_nano_hc_tail : public test_case {
         const int64_t serial_n  = (env_on() && !rms_norm_vec_on()) ? 1 : 0;
         std::vector<uint32_t> fb(n_out);
 
+        // Include all key inputs (first node, count, endpoint shapes) and the actual tensor addresses.
+        auto snapshot = [&]() {
+            std::vector<uintptr_t> ids = { (uintptr_t) gf_f->n_nodes };
+            for (int i = 0; i < gf_f->n_nodes; ++i) {
+                const ggml_tensor * node = gf_f->nodes[i];
+                ids.push_back((uintptr_t) node);
+                ids.push_back((uintptr_t) node->data);
+                for (int64_t dim : node->ne) {
+                    ids.push_back((uintptr_t) dim);
+                }
+                for (const ggml_tensor * src : node->src) {
+                    ids.push_back((uintptr_t) src);
+                    ids.push_back(src ? (uintptr_t) src->data : 0);
+                }
+            }
+            return ids;
+        };
+        const auto original = snapshot();
         auto run_phase = [&](int ph, const char * tag, bool want_conc, bool expect_recap) -> bool {
             if (want_conc) {
                 // Install concurrent event plan on gf_f via graph_optimize (same gf_f, same buffers, NO graph reset!)
@@ -35136,6 +35152,8 @@ struct test_nano_hc_tail : public test_case {
                 }
             }
 
+            // Scheduler allocation assigns a fresh UID during graph splitting.
+            gf_f->uid = fixed_uid;
             const int64_t ev_cnt = fc(backend, "concurrent_events_count");
             if (ev_cnt < 0) {
                 printf("[NANO_HC_TAIL] concurrent_event(%s) missing concurrent_events_count ", tag);
@@ -35159,8 +35177,13 @@ struct test_nano_hc_tail : public test_case {
             int64_t ph_caps  = 0;
             int64_t ph_reps  = 0;
             int64_t ph_forks = 0;
-            for (int r = 0; r < 4; ++r) {
+            for (int r = 0; r < warmup_calls_env() + 2; ++r) {
+                if (gf_f->uid != fixed_uid || snapshot() != original) {
+                    printf("[NANO_HC_TAIL] concurrent_event(%s) graph identity changed r=%d ", tag, r);
+                    return false;
+                }
                 const nano_counters b = read_counters(backend, fc);
+                const int64_t j0 = fc(backend, "concurrent_event_joins");
                 const int64_t f0 = fc(backend, "concurrent_event_forks");
                 if (ggml_backend_graph_compute(backend, gf_f) != GGML_STATUS_SUCCESS) {
                     printf("[NANO_HC_TAIL] concurrent_event(%s) compute failed at r=%d ", tag, r);
@@ -35168,8 +35191,9 @@ struct test_nano_hc_tail : public test_case {
                 }
                 const nano_counters a = read_counters(backend, fc);
                 const int64_t f1 = fc(backend, "concurrent_event_forks");
-                if (f0 < 0 || f1 < 0) {
-                    printf("[NANO_HC_TAIL] concurrent_event(%s) missing concurrent_event_forks ", tag);
+                const int64_t j1 = fc(backend, "concurrent_event_joins");
+                if (f0 < 0 || j0 < 0 || f1 - f0 != j1 - j0 || gf_f->uid != fixed_uid || snapshot() != original) {
+                    printf("[NANO_HC_TAIL] concurrent_event(%s) unbalanced fork/join or changed graph identity ", tag);
                     return false;
                 }
                 if (!check_round_counters(b, a, ew, en, tag, r)) {
@@ -35184,6 +35208,10 @@ struct test_nano_hc_tail : public test_case {
                 if (expect_conc && (a.rep - b.rep) == 0 && df < 1) {
                     printf("[NANO_HC_TAIL] concurrent_event(%s) eager/capture round r=%d had zero concurrent fork launches ",
                            tag, r);
+                    return false;
+                }
+                if (expect_recap && ph_caps == 0 && a.rep != b.rep) {
+                    printf("[NANO_HC_TAIL] concurrent_event(%s) replayed before replacement capture ", tag);
                     return false;
                 }
                 ph_caps  += a.cap - b.cap;
@@ -35207,7 +35235,7 @@ struct test_nano_hc_tail : public test_case {
                            tag, (long long) ph_reps);
                     return false;
                 }
-                if (expect_conc && ph_forks < 1) {
+                if (expect_conc && env_on() && ph_forks < 1) {
                     printf("[NANO_HC_TAIL] concurrent_event(%s) expected positive fork activity (forks=%lld) ",
                            tag, (long long) ph_forks);
                     return false;
