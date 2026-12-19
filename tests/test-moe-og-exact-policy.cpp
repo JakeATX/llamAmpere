@@ -1614,7 +1614,16 @@ int main() {
 
         set_env_var("LLAMA_NANO_EXACT_PF", nullptr);
         set_env_var("LLAMA_NANO_EXACT_PF_PROFILE", nullptr);
-        printf("ok 13: Should-Fix #3 LLAMA_NANO_EXACT_PF_PROFILE default-off & gating verified\n");
+
+        // Should-Fix #3: cycle-to-ns conversion (CUDA passthrough + HIP/MUSA overflow-safe clock64 scaling)
+        CHECK(llama_moe_og_exact_ticks_to_ns(0ULL, 0ULL) == 0ULL);
+        CHECK(llama_moe_og_exact_ticks_to_ns(123456789ULL, 0ULL) == 123456789ULL);
+        CHECK(llama_moe_og_exact_ticks_to_ns(1500ULL, 1500000ULL) == 1000ULL);              // 1.5 GHz: 1,500 cycles = 1,000 ns
+        CHECK(llama_moe_og_exact_ticks_to_ns(1500000000ULL, 1500000ULL) == 1000000000ULL);  // 1.5 GHz: 1.5e9 cycles = 1 s
+        CHECK(llama_moe_og_exact_ticks_to_ns(2100000ULL, 2100000ULL) == 1000000ULL);        // 2.1 GHz: 2.1e6 cycles = 1 ms
+        // Large 64-bit tick count where naive (delta * 1e6) / clock_khz would overflow uint64_t:
+        CHECK(llama_moe_og_exact_ticks_to_ns(150000000000000ULL, 1500000ULL) == 100000000000000ULL); // 1.5e14 cycles @ 1.5 GHz = 1e14 ns (100,000 s)
+        printf("ok 13: Should-Fix #3 LLAMA_NANO_EXACT_PF_PROFILE default-off & HIP/MUSA cycle-to-ns conversion verified\n");
     }
 
     // 14. Should-Fix #4: victim_keep() must exclude busy slots unconditionally

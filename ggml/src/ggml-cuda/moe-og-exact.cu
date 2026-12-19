@@ -526,6 +526,22 @@ static __device__ __forceinline__ unsigned long long exact_now_ticks() {
 #endif
 }
 
+// Should-Fix #3: convert cycle-counter deltas (HIP/MUSA clock64(), clock_khz = cycles/ms) to nanoseconds
+// without 64-bit multiplication overflow. On CUDA (%globaltimer), compiles to a zero-cost passthrough.
+static __device__ __forceinline__ unsigned long long exact_ticks_to_ns(
+        unsigned long long delta_ticks,
+        unsigned long long clock_khz) {
+#if defined(GGML_USE_HIP) || defined(GGML_USE_MUSA)
+    const unsigned long long khz = clock_khz > 0ULL ? clock_khz : 1500000ULL;
+    const unsigned long long q   = delta_ticks / khz;
+    const unsigned long long r   = delta_ticks % khz;
+    return q * 1000000ULL + (r * 1000000ULL) / khz;
+#else
+    (void) clock_khz;
+    return delta_ticks;
+#endif
+}
+
 static __device__ __forceinline__ int4 exact_ldcs_i4(const int4 * p) {
 #if defined(__CUDA_ARCH__) && !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
     return __ldcs(p);
@@ -555,6 +571,7 @@ static __global__ void k_moe_og_exact_plan(
         int layer,
         int32_t * __restrict__ begin_slots,
         unsigned long long timeout_ticks,
+        unsigned long long clock_khz,
         moe_og_exact_banks banks,
         int proj_pipe,
         int profile_on) {
@@ -715,7 +732,7 @@ static __global__ void k_moe_og_exact_plan(
                 st->cache_hits       += (uint64_t) n_hits_u;
                 st->misses           += (uint64_t) n_misses_u;
                 if (profile_on && t_spin1 >= t_spin0) {
-                    st->plan_wait_ns += (uint64_t) (t_spin1 - t_spin0);
+                    st->plan_wait_ns += (uint64_t) exact_ticks_to_ns(t_spin1 - t_spin0, clock_khz);
                 }
                 if (state == 2ULL) {
                     st->errors += 1ULL;
@@ -892,7 +909,8 @@ static __global__ void k_moe_og_exact_copy(
         unsigned long long down_lo,
         unsigned long long down_hi,
         int phase,
-        int profile_on) {
+        int profile_on,
+        unsigned long long clock_khz) {
     __shared__ unsigned long long s_copy[GGML_MOE_OG_MAX_COPY * 3];
     __shared__ int s_n_copy;
 
@@ -1050,7 +1068,7 @@ static __global__ void k_moe_og_exact_copy(
                         st->copied_experts += (uint64_t) completed_experts;
                     }
                     if (profile_on && t_done >= t_start) {
-                        st->copy_ns += (uint64_t) (t_done - t_start);
+                        st->copy_ns += (uint64_t) exact_ticks_to_ns(t_done - t_start, clock_khz);
                     }
                 }
             }
@@ -1113,7 +1131,8 @@ static __global__ void k_moe_og_exact_finish(
         int32_t * __restrict__ wait_slots,
         int is_wait_down,
         int is_sync_lowered,
-        int profile_on) {
+        int profile_on,
+        unsigned long long clock_khz) {
     const int t = threadIdx.x;
     int bad = 0;
     if (t < n_ids) {
@@ -1167,12 +1186,12 @@ static __global__ void k_moe_og_exact_finish(
                 } else {
                     st->up_waited_layers += 1ULL;
                     if (t_join_up > t_arrive_up) {
-                        st->up_wait_stall_ns += (uint64_t) (t_join_up - t_arrive_up);
+                        st->up_wait_stall_ns += (uint64_t) exact_ticks_to_ns(t_join_up - t_arrive_up, clock_khz);
                     }
                 }
             }
             if (profile_on != 0 && is_sync_lowered == 0 && t_arrive_dn >= t_begin) {
-                st->overlap_window_ns += (uint64_t) (t_arrive_dn - t_begin);
+                st->overlap_window_ns += (uint64_t) exact_ticks_to_ns(t_arrive_dn - t_begin, clock_khz);
             }
             if (failed) {
                 const unsigned long long n_unres = n_bad_plan > 0ULL
@@ -1190,7 +1209,7 @@ static __global__ void k_moe_og_exact_finish(
                     } else {
                         st->waited_layers += 1ULL;
                         if (t_join > t_arrive_dn) {
-                            st->wait_stall_ns += (uint64_t) (t_join - t_arrive_dn);
+                            st->wait_stall_ns += (uint64_t) exact_ticks_to_ns(t_join - t_arrive_dn, clock_khz);
                         }
                     }
                 }
@@ -1220,21 +1239,42 @@ struct moe_og_exact_ctx_state {
 
 static std::mutex g_exact_mu;
 static std::unordered_map<const ggml_backend_cuda_context *, std::unique_ptr<moe_og_exact_ctx_state>> g_exact_ctxs;
+static std::atomic<unsigned long long> g_exact_clock_khz[GGML_CUDA_MAX_DEVICES] = {};
 
 static bool exact_profile_enabled() {
     const char * e = std::getenv("LLAMA_NANO_EXACT_PF_PROFILE");
     return e != nullptr && e[0] != '\0' && std::atoi(e) != 0;
 }
 
-static unsigned long long exact_timeout_ticks(int device, int timeout_ms) {
-    const unsigned long long ms = (unsigned long long) (timeout_ms > 0 ? timeout_ms : 10000);
+// Should-Fix #3: cached per-device clock rate in kHz (cycles/ms) for cycle-counter backends (HIP/MUSA).
+// Returns 0 on CUDA where %globaltimer already reports nanoseconds directly (0 driver queries).
+static unsigned long long exact_device_clock_khz(int device) {
 #if defined(GGML_USE_HIP) || defined(GGML_USE_MUSA)
+    if (device < 0 || device >= GGML_CUDA_MAX_DEVICES) {
+        return 1500000ULL;
+    }
+    const unsigned long long cached = g_exact_clock_khz[device].load(std::memory_order_relaxed);
+    if (cached > 0ULL) {
+        return cached;
+    }
     int clock_khz = 0;
     if (cudaDeviceGetAttribute(&clock_khz, cudaDevAttrClockRate, device) != cudaSuccess || clock_khz <= 0) {
         (void) cudaGetLastError();
         clock_khz = 1500000; // 1.5 GHz fallback when clock attribute is unavailable
     }
-    return ms * (unsigned long long) clock_khz; // ms * (cycles/ms) = cycles
+    g_exact_clock_khz[device].store((unsigned long long) clock_khz, std::memory_order_relaxed);
+    return (unsigned long long) clock_khz;
+#else
+    GGML_UNUSED(device);
+    (void) g_exact_clock_khz;
+    return 0ULL;
+#endif
+}
+
+static unsigned long long exact_timeout_ticks(int device, int timeout_ms) {
+    const unsigned long long ms = (unsigned long long) (timeout_ms > 0 ? timeout_ms : 10000);
+#if defined(GGML_USE_HIP) || defined(GGML_USE_MUSA)
+    return ms * exact_device_clock_khz(device); // ms * (cycles/ms) = cycles
 #else
     GGML_UNUSED(device);
     return ms * 1000000ULL; // nanoseconds (%globaltimer)
@@ -1282,9 +1322,14 @@ static moe_og_exact_ctx_state * exact_ensure_state(const ggml_backend_cuda_conte
 
     auto fresh = std::make_unique<moe_og_exact_ctx_state>();
     fresh->device = ctx.device;
+    (void) exact_device_clock_khz(ctx.device);
+#if defined(GGML_USE_MUSA)
+    CUDA_CHECK(cudaStreamCreateWithFlags(&fresh->stream, cudaStreamNonBlocking));
+#else
     int lo = 0, hi = 0;
     CUDA_CHECK(cudaDeviceGetStreamPriorityRange(&lo, &hi));
     CUDA_CHECK(cudaStreamCreateWithPriority(&fresh->stream, cudaStreamNonBlocking, hi));
+#endif
     CUDA_CHECK(cudaEventCreateWithFlags(&fresh->ev_fork, cudaEventDisableTiming));
     CUDA_CHECK(cudaEventCreateWithFlags(&fresh->ev_up_done, cudaEventDisableTiming));
     CUDA_CHECK(cudaEventCreateWithFlags(&fresh->ev_done, cudaEventDisableTiming));
@@ -1535,6 +1580,7 @@ void ggml_cuda_moe_og_exact_begin(ggml_backend_cuda_context & ctx, ggml_tensor *
     const int n_ids    = (int) ggml_nelements(ids);
     const int n_expert = (int) map->ne[0];
     const int n_rows   = (int) map->ne[1];
+    const unsigned long long clock_khz     = exact_device_clock_khz(ctx.device);
     const unsigned long long timeout_ticks = exact_timeout_ticks(ctx.device, timeout_ms);
     const int profile_on = exact_profile_enabled() ? 1 : 0;
 
@@ -1569,6 +1615,7 @@ void ggml_cuda_moe_og_exact_begin(ggml_backend_cuda_context & ctx, ggml_tensor *
                 layer,
                 (int32_t *) dst->data,
                 timeout_ticks,
+                clock_khz,
                 banks,
                 /*proj_pipe=*/0,
                 profile_on);
@@ -1576,7 +1623,7 @@ void ggml_cuda_moe_og_exact_begin(ggml_backend_cuda_context & ctx, ggml_tensor *
 
         const int n_blocks = exact_copy_blocks();
         k_moe_og_exact_copy<<<n_blocks, 128, 0, ctx.stream()>>>(
-                (unsigned long long *) ctrl->data, ring, 0ULL, 0ULL, -1, profile_on);
+                (unsigned long long *) ctrl->data, ring, 0ULL, 0ULL, -1, profile_on, clock_khz);
         CUDA_CHECK(cudaGetLastError());
         return;
     }
@@ -1623,6 +1670,7 @@ void ggml_cuda_moe_og_exact_begin(ggml_backend_cuda_context & ctx, ggml_tensor *
             layer,
             (int32_t *) dst->data,
             timeout_ticks,
+            clock_khz,
             banks,
             proj_pipe ? 1 : 0,
             profile_on);
@@ -1634,13 +1682,13 @@ void ggml_cuda_moe_og_exact_begin(ggml_backend_cuda_context & ctx, ggml_tensor *
         const unsigned long long down_hi = down_lo + (unsigned long long) banks.max_slots[0] * banks.stride[0];
         // Phase 0: copy up/gate slices first and signal ev_up_done so up_exps starts while down_exps still copies.
         k_moe_og_exact_copy<<<n_blocks, 128, 0, st->stream>>>(
-                (unsigned long long *) ctrl->data, ring, down_lo, down_hi, 0, profile_on);
+                (unsigned long long *) ctrl->data, ring, down_lo, down_hi, 0, profile_on, clock_khz);
         CUDA_CHECK(cudaGetLastError());
         CUDA_CHECK(cudaEventRecord(st->ev_up_done, st->stream));
 
         // Phase 1: copy down slices and signal ev_done before down_exps consumes them.
         k_moe_og_exact_copy<<<n_blocks, 128, 0, st->stream>>>(
-                (unsigned long long *) ctrl->data, ring, down_lo, down_hi, 1, profile_on);
+                (unsigned long long *) ctrl->data, ring, down_lo, down_hi, 1, profile_on, clock_khz);
         CUDA_CHECK(cudaGetLastError());
         CUDA_CHECK(cudaEventRecord(st->ev_done, st->stream));
         st->pending       = true;
@@ -1650,7 +1698,7 @@ void ggml_cuda_moe_og_exact_begin(ggml_backend_cuda_context & ctx, ggml_tensor *
         st->pending_begin = dst;
     } else {
         k_moe_og_exact_copy<<<n_blocks, 128, 0, st->stream>>>(
-                (unsigned long long *) ctrl->data, ring, 0ULL, 0ULL, -1, profile_on);
+                (unsigned long long *) ctrl->data, ring, 0ULL, 0ULL, -1, profile_on, clock_khz);
         CUDA_CHECK(cudaGetLastError());
         CUDA_CHECK(cudaEventRecord(st->ev_done, st->stream));
         st->pending       = true;
@@ -1697,6 +1745,7 @@ static void ggml_cuda_moe_og_exact_wait_impl(ggml_backend_cuda_context & ctx, gg
         st->pending_begin = nullptr;
     }
 
+    const unsigned long long clock_khz = exact_device_clock_khz(ctx.device);
     k_moe_og_exact_finish<<<1, GGML_MOE_OG_MAX_IDS, 0, ctx.stream()>>>(
             (const int32_t *) begin_slots->data,
             n_ids,
@@ -1706,7 +1755,8 @@ static void ggml_cuda_moe_og_exact_wait_impl(ggml_backend_cuda_context & ctx, gg
             (int32_t *) dst->data,
             is_wait_down,
             sync_lowered ? 1 : 0,
-            profile_on);
+            profile_on,
+            clock_khz);
     CUDA_CHECK(cudaGetLastError());
 }
 

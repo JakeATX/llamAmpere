@@ -574,6 +574,17 @@ struct llama_moe_verify_tx_tracker {
     }
 };
 
+// Should-Fix #3: overflow-safe tick-to-nanosecond conversion shared across CUDA (%globaltimer, clock_khz==0)
+// and cycle-counter backends (HIP/MUSA clock64(), clock_khz > 0 in kHz = cycles/ms).
+static inline uint64_t llama_moe_og_exact_ticks_to_ns(uint64_t delta_ticks, uint64_t clock_khz) {
+    if (clock_khz == 0ULL) {
+        return delta_ticks;
+    }
+    const uint64_t q = delta_ticks / clock_khz;
+    const uint64_t r = delta_ticks % clock_khz;
+    return q * 1000000ULL + (r * 1000000ULL) / clock_khz;
+}
+
 // Print exit summary of exact-PF counters (layers, cache hits, misses, exact_hits, still_missing,
 // copied_experts, copied_bytes, overlap ratio, average window / plan / copy durations, errors).
 void llama_moe_og_exact_log_summary(const ggml_moe_og_exact_stats * stats);
