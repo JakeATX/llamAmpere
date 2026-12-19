@@ -3261,12 +3261,6 @@ static ink_host_load prepare_ink_host_load(const llama_model & model, llama_mode
     return load;
 }
 
-// fork (NANODEF): the expert cache decision of the load about to run (1 = the cache will be built, 0 = it will not, -1 = unknown). One-shot, per thread:
-// set by the caller right before the load and cleared right after, so no other load (drafter, bench, examples) inherits it; no public struct change.
-static thread_local int g_moe_cache_hint = -1;
-void llama_model_load_hint_moe_cache(int expected) { g_moe_cache_hint = expected; }
-int  llama_model_take_load_hint_moe_cache() { const int v = g_moe_cache_hint; g_moe_cache_hint = -1; return v; } // consume-on-read
-
 bool llama_model_base::load_tensors(llama_model_loader & ml) {
     const auto & split_mode   = params.split_mode;
     const bool use_mlock      = params.load_mode == LLAMA_LOAD_MODE_MLOCK || params.load_mode == LLAMA_LOAD_MODE_MMAP_MLOCK;
@@ -3304,9 +3298,10 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
         else if (!has_ot || n_gpu_layers <= 0)    { skip = "no host experts (--cpu-moe / -ot) or no GPU layers"; }
         else if ((uint32_t) n_gpu_layers < (uint32_t) n_layer_all + 1) { skip = "partial -ngl (layers left on the CPU)"; } // full offload = n_layer_all + 1
         else if (devices.size() != 1)             { skip = "more than one device (use one card or -sm none)"; }
+        else if ([&] { ggml_backend_dev_props dp; ggml_backend_dev_get_props(devices[0].dev, &dp); return !dp.caps.host_buffer; }()) { skip = "the device has no pinned host buffers (GGML_CUDA_NO_PINNED / backend)"; }
         else if (ggml_backend_dev_type(devices[0].dev) != GGML_BACKEND_DEVICE_TYPE_GPU ||
                  strcmp(ggml_backend_reg_name(ggml_backend_dev_backend_reg(devices[0].dev)), "CUDA") != 0) { skip = "the device is not a CUDA GPU (ONEGRAPH page-locks through CUDA)"; }
-        else if (moe_cache_hint != 1) { skip = moe_cache_hint == 0 ? "the expert cache is off (--moe-cache off / fit / size off / cache trace)" : "the caller gave no expert cache decision (only the server path pins)"; }
+        else if (!params.moe_cache_expected) { skip = "the caller did not confirm an expert cache for this load (only the server path does; --moe-cache off / trace / ...)"; }
         if (skip) {
             if (!ml.no_alloc) {
                 LLAMA_LOG_INFO("%s: [NANOOG] off: %s: mmap, regular lookups\n", __func__, skip);
@@ -6735,6 +6730,7 @@ llama_model_params llama_model_default_params() {
         /*.fit_ram_full_arena          =*/ false,
         /*.sj_kvarn                    =*/ false,
         /*.sjkv_heads_veto             =*/ false,
+        /*.moe_cache_expected          =*/ false,
     };
 
     return result;

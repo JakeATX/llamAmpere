@@ -3434,16 +3434,17 @@ common_init_result::common_init_result(common_params & params, bool model_only) 
         // the cache decision of THIS load, from the FINAL context parameters (what the context will really build: an explicit size builds a cache even with
         // mode off, SIZE_MAX = off, 0 = auto needs the auto flag, the mode and LLAMA_MOE_CACHE_AUTO != "0" exactly as the context reads it), and only for
         // loads that reach a context. Known ONEGRAPH incompatibilities (trace, round admission, few-row CPU, CPU share) decline before RAM is spent.
-        struct hint_guard { ~hint_guard() { llama_model_load_hint_moe_cache(-1); } } hint_clear; // every exit path, exceptions included
         {
             auto env_on = [](const char * n) { const char * e = getenv(n); return e && e[0] && strcmp(e, "0") != 0; };
+            auto env_set = [](const char * n) { const char * e = getenv(n); return e && e[0]; }; // as the cache reads them: any nonempty value
+            const char * ssd = getenv("LLAMA_MOE_SSD_SKIP_BUDGET");
             const char * auto_env = getenv("LLAMA_MOE_CACHE_AUTO");
             const bool explicit_size = cparams.moe_cache_size != 0 && cparams.moe_cache_size != SIZE_MAX;
             const bool auto_cache = cparams.moe_cache_size == 0 && cparams.moe_cache_mode != LLAMA_MOE_CACHE_MODE_OFF &&
                     !(auto_env && strcmp(auto_env, "0") == 0);
-            const bool incompatible = env_on("LLAMA_MOE_CACHE_TRACE") || env_on("LLAMA_MOE_CACHE_ROUND") || env_on("LLAMA_MOE_CACHE_FEWROW_CPU") ||
-                    cparams.moe_cache_cpu_share > 0.0f;
-            llama_model_load_hint_moe_cache(!model_only && (explicit_size || auto_cache) && !incompatible ? 1 : 0);
+            const bool incompatible = env_set("LLAMA_MOE_CACHE_TRACE") || env_on("LLAMA_MOE_CACHE_ROUND") || env_on("LLAMA_MOE_CACHE_FEWROW_CPU") ||
+                    (ssd && ssd[0] && atof(ssd) > 0.0) || env_on("GGML_CUDA_NO_PINNED") || cparams.moe_cache_cpu_share > 0.0f;
+            mparams.moe_cache_expected = !model_only && (explicit_size || auto_cache) && !incompatible;
         }
         model = common_model_load(params.model.get_paths(), mparams);
     }
@@ -3594,7 +3595,7 @@ common_init_result::common_init_result(common_params & params, bool model_only) 
                 __func__, cparams.n_ubatch, cparams.n_batch);
     }
 
-    if (nano_ub_policy_ok && cparams.ctx_type == LLAMA_CONTEXT_TYPE_DEFAULT && params.n_gpu_layers != 0 && llama_model_is_nano(model) &&
+    if (nano_ub_policy_ok && !nano_ub_env_invalid && cparams.ctx_type == LLAMA_CONTEXT_TYPE_DEFAULT && params.n_gpu_layers != 0 && llama_model_is_nano(model) &&
             llama_model_host_expert_bytes(model) > 0) {
         // Nano with host experts decodes from the VRAM expert cache; its auto size is free memory minus a compute reserve that grows with the ub
         // (1.9 MiB per row above 512): ceiling 1024 hands ~1.9 GiB to the cache (32K plain 48.3 -> 50.4 tok/s, prefill unchanged). A positive
@@ -3606,14 +3607,10 @@ common_init_result::common_init_result(common_params & params, bool model_only) 
         if (!nano_off) {
             target = uc_v > 0 ? uc_v : 1024;
         }
-        if (nano_ub_env_invalid && !nano_off) {
-            // an invalid ceiling must not suppress the Nano default (the pre-load branches read it as a tiny cap or kept the start value)
-            target = preset_ub_cap > 0 ? std::min<int32_t>(preset_ub_cap, 1024) : 1024;
-        }
         if (uc_v > 0 && !nano_off) {
             params.n_ubatch_cap_src = "LLAMA_UB_CEILING"; // the effective source, even when nothing changes
         }
-        const bool apply = target > 0 && (nano_ub_env_invalid ? target != (int32_t) params.n_ubatch : target < (int32_t) params.n_ubatch);
+        const bool apply = target > 0 && target < (int32_t) params.n_ubatch;
         if (apply) {
             const uint32_t old_ub = params.n_ubatch;
             params.n_ubatch  = target;

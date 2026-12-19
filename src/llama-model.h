@@ -1256,7 +1256,6 @@ struct llama_model {
 
     bool has_moe_bucket_splits = false;
 
-    int  moe_cache_hint = -1; // fork (NANODEF): the expert-cache decision of THIS load, taken once at the load entry (1 built, 0 not, -1 unknown)
     bool nano_og_auto = false; // fork (NANOOG): the loader chose the anonymous load for this model, so ONEGRAPH defaults on (per model, not per process)
     void init_moe_bucket_splits(bool no_alloc = false);
 
