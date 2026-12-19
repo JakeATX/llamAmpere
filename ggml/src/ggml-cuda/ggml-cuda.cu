@@ -16900,6 +16900,7 @@ static int ggml_cuda_try_fuse_ink_mmgroup(ggml_backend_cuda_context * ctx, ggml_
             }
             g_q4f_q8p_mmgv24_count.fetch_add(1, std::memory_order_relaxed);
         }
+        ctx->fusion_stats.ink_mmgroup++;
     }
     return n - 1;
 }
@@ -17133,6 +17134,7 @@ static int ggml_cuda_try_fuse_ink_normq(ggml_backend_cuda_context * ctx, ggml_cg
     if (!group(vy)) {
         GGML_ABORT("INKGLUE NORMQ: grouped MMVQ refused after the norm ran");
     }
+    ctx->fusion_stats.ink_normq++;
     if (q8d_normq) {
         ctx->fusion_stats.nano_q8mv_normq++;
     }
@@ -27957,6 +27959,12 @@ int64_t ggml_backend_cuda_fusion_count(ggml_backend_t backend, const char * name
     if (strcmp(name, "nano_q8mv_normq") == 0) {
         return ctx->fusion_stats.nano_q8mv_normq;
     }
+    if (strcmp(name, "ink_mmgroup") == 0) {
+        return ctx->fusion_stats.ink_mmgroup;
+    }
+    if (strcmp(name, "ink_normq") == 0) {
+        return ctx->fusion_stats.ink_normq;
+    }
     if (strcmp(name, "nano_q8mv_any") == 0) {
         return ctx->fusion_stats.nano_q8mv_single
              + ctx->fusion_stats.nano_q8mv_group
@@ -28818,7 +28826,7 @@ static void * ggml_backend_cuda_reg_get_proc_address(ggml_backend_reg_t reg, con
                 if (ggml_cuda_mul_mat_vec_q_group_pre(*cuda_ctx, mms, n_mm, nullptr)) {
                     mask |= (1u << 4);
                 }
-                if (ggml_cuda_nk_dense_tc_group(*cuda_ctx, mms, n_mm, /*check_only=*/true)) {
+                if (ggml_cuda_nk_dense_tc_group(*cuda_ctx, mms, n_mm, /*check_only=*/true, /*force_enable=*/true)) {
                     mask |= (1u << 9);
                 }
                 for (int k = 0; k < n_mm; ++k) {

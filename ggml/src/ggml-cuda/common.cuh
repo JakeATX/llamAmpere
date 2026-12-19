@@ -2012,6 +2012,8 @@ struct ggml_backend_cuda_context {
         int64_t nano_q8mv_splitk     = 0;   // [NANO-Q8MV] opt-in 2-pass cross-CTA split-K launches
         int64_t nano_q8mv_persistent = 0;   // [NANO-Q8MV] persistent tall-matrix launches
         int64_t nano_q8mv_normq      = 0;   // [NANO-Q8MV] NORMQ-fused batch-1 Q8_0 mat-vec launches
+        int64_t ink_mmgroup          = 0;   // [INKGLUE] grouped Q8_0 decode mat-vec launches
+        int64_t ink_normq            = 0;   // [INKGLUE] fused RMS_NORM+MUL + grouped Q8_0 launches
     } fusion_stats;
     // Landing slots for paged-in experts. One slab per expert tensor, n_slots experts wide; the
     // address table is pointed at a slot instead of at the expert's home address once it is copied.

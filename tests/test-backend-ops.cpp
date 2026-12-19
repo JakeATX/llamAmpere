@@ -14626,14 +14626,16 @@ struct test_nano_q8mv_neg_q8p_view : public test_case {
         nano_q8mv_get_device_info(backend, nsm, dev_ok, graphs_compiled);
         const ggml_nano_q8mv_effective_state st = nano_q8mv_eff_env();
         if ((m_ok_grp & (1u << 5)) == 0u || (m_ok_grp & (1u << 6)) != 0u || (m_ok_grp & (1u << 4)) == 0u ||
+                (dev_ok && (m_ok_grp & (1u << 9)) == 0u) ||
                 (st.active && dev_ok && (m_ok_grp & (1u << 0)) == 0u) ||
                 (st.mmg_eff && (m_ok_grp & (1u << 1)) == 0u)) {
-            printf("[NANO_Q8MV:neg_q8p_view272] control grouped graph mask unexpected (0x%x) ", m_ok_grp);
+            printf("[NANO_Q8MV:neg_q8p_view272] control grouped graph mask unexpected (0x%x, dev_ok=%d) ", m_ok_grp, (int) dev_ok);
             return false;
         }
         if ((m_ok_nq & (1u << 5)) == 0u || (m_ok_nq & (1u << 6)) != 0u || (m_ok_nq & (1u << 4)) == 0u ||
+                (dev_ok && (m_ok_nq & (1u << 9)) == 0u) ||
                 (st.nq_eff && (m_ok_nq & (1u << 2)) == 0u)) {
-            printf("[NANO_Q8MV:neg_q8p_view272] control NORMQ graph mask unexpected (0x%x) ", m_ok_nq);
+            printf("[NANO_Q8MV:neg_q8p_view272] control NORMQ graph mask unexpected (0x%x, dev_ok=%d) ", m_ok_nq, (int) dev_ok);
             return false;
         }
         if ((m_ok_bias & (1u << 7)) == 0u || (m_ok_bias & (1u << 6)) != 0u ||
@@ -14875,11 +14877,25 @@ struct test_nano_q8mv_neg_q8p_view : public test_case {
                 return false;
             }
             ggml_backend_tensor_set(x, h_x.data(), 0, h_x.size() * sizeof(float));
+            uint64_t qc0[5] = {}, qc1[5] = {};
+            q8p_counters(qc0);
             const int64_t any0 = fc(backend, "nano_q8mv_any");
-            const ggml_status st = ggml_backend_graph_compute(backend, cg);
+            const int64_t mmg0 = fc(backend, "ink_mmgroup");
+            const ggml_status cst = ggml_backend_graph_compute(backend, cg);
             ggml_backend_synchronize(backend);
-            if (st != GGML_STATUS_SUCCESS || fc(backend, "nano_q8mv_any") != any0) {
+            q8p_counters(qc1);
+            if (cst != GGML_STATUS_SUCCESS || fc(backend, "nano_q8mv_any") != any0) {
                 printf("[NANO_Q8MV:neg_q8p_view272] planar MMG control failed or engaged Nano ");
+                return false;
+            }
+            if (st.q8a16_on && st.q8a16_maxt >= 1 && qc1[0] <= qc0[0]) {
+                printf("[NANO_Q8MV:neg_q8p_view272] planar MMG control did not engage q8p decode (%llu -> %llu) ",
+                       (unsigned long long) qc0[0], (unsigned long long) qc1[0]);
+                return false;
+            }
+            if (st.mmg_eff && !st.gopt_eff && fc(backend, "ink_mmgroup") <= mmg0) {
+                printf("[NANO_Q8MV:neg_q8p_view272] planar MMG control did not engage ink_mmgroup (%lld -> %lld) ",
+                       (long long) mmg0, (long long) fc(backend, "ink_mmgroup"));
                 return false;
             }
             std::vector<float> got((size_t) (2 * m_half)), ref_mmg((size_t) (2 * m_half));
@@ -14912,11 +14928,25 @@ struct test_nano_q8mv_neg_q8p_view : public test_case {
             }
             ggml_backend_tensor_set(x, h_x.data(), 0, h_x.size() * sizeof(float));
             ggml_backend_tensor_set(g, h_g.data(), 0, h_g.size() * sizeof(float));
+            uint64_t qc0[5] = {}, qc1[5] = {};
+            q8p_counters(qc0);
             const int64_t any0 = fc(backend, "nano_q8mv_any");
-            const ggml_status st = ggml_backend_graph_compute(backend, cg);
+            const int64_t nq0  = fc(backend, "ink_normq");
+            const ggml_status cst = ggml_backend_graph_compute(backend, cg);
             ggml_backend_synchronize(backend);
-            if (st != GGML_STATUS_SUCCESS || fc(backend, "nano_q8mv_any") != any0) {
+            q8p_counters(qc1);
+            if (cst != GGML_STATUS_SUCCESS || fc(backend, "nano_q8mv_any") != any0) {
                 printf("[NANO_Q8MV:neg_q8p_view272] planar NORMQ control failed or engaged Nano ");
+                return false;
+            }
+            if (st.q8a16_on && st.q8a16_maxt >= 1 && qc1[0] <= qc0[0]) {
+                printf("[NANO_Q8MV:neg_q8p_view272] planar NORMQ control did not engage q8p decode (%llu -> %llu) ",
+                       (unsigned long long) qc0[0], (unsigned long long) qc1[0]);
+                return false;
+            }
+            if (st.nq_eff && !st.gopt_eff && fc(backend, "ink_normq") <= nq0) {
+                printf("[NANO_Q8MV:neg_q8p_view272] planar NORMQ control did not engage ink_normq (%lld -> %lld) ",
+                       (long long) nq0, (long long) fc(backend, "ink_normq"));
                 return false;
             }
             double sum_sq = 0.0;
