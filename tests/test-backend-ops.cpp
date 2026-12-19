@@ -32914,7 +32914,7 @@ struct test_nano_hc_tail : public test_case {
         return e == nullptr || atoi(e) != 0;
     }
 
-    typedef void (*inject_fail_fn)(int);
+    typedef void (*inject_fail_fn)(ggml_backend_t, int);
     static inject_fail_fn get_inject_fail(ggml_backend_t backend) {
         ggml_backend_reg_t reg = ggml_backend_dev_backend_reg(ggml_backend_get_device(backend));
         return reg ? (inject_fail_fn) ggml_backend_reg_get_proc_address(reg, "ggml_backend_cuda_nano_hc_tail_test_inject_fail") : nullptr;
@@ -32922,11 +32922,12 @@ struct test_nano_hc_tail : public test_case {
 
     struct scoped_inject_fail {
         inject_fail_fn fn = nullptr;
-        scoped_inject_fail(ggml_backend_t backend, int mode) : fn(get_inject_fail(backend)) {
-            if (fn != nullptr) { fn(mode); }
+        ggml_backend_t owner;
+        scoped_inject_fail(ggml_backend_t backend, int mode) : fn(get_inject_fail(backend)), owner(backend) {
+            if (fn != nullptr) { fn(owner, mode); }
         }
         ~scoped_inject_fail() {
-            if (fn != nullptr) { fn(0); }
+            if (fn != nullptr) { fn(owner, 0); }
         }
     };
 
@@ -35357,6 +35358,46 @@ struct test_nano_hc_tail : public test_case {
         return ok;
     }
 
+    static bool capture_with_fault(ggml_backend_t backend, fusion_count_fn fc, ggml_cgraph * gf, int mode) {
+        ggml_backend_ptr peer(ggml_backend_dev_init(ggml_backend_get_device(backend), nullptr));
+        ggml_context_ptr ctx(ggml_init({ ggml_tensor_overhead() * 4 + ggml_graph_overhead_custom(8, false), nullptr, true }));
+        if (!peer || !ctx || !get_inject_fail(backend)) {
+            return false;
+        }
+        ggml_cgraph * healthy = ggml_new_graph_custom(ctx.get(), 8, false);
+        ggml_tensor * x = ::ggml_new_tensor_1d(ctx.get(), GGML_TYPE_F32, 32);
+        ggml_tensor * y = ggml_scale(ctx.get(), x, 2.0f);
+        ggml_build_forward_expand(healthy, y);
+        ggml_backend_buffer_ptr buf(ggml_backend_alloc_ctx_tensors(ctx.get(), peer.get()));
+        if (!buf) {
+            return false;
+        }
+        std::vector<float> data(32, 1.0f);
+        ggml_backend_tensor_set(x, data.data(), 0, ggml_nbytes(x));
+        for (int i = 1; i < warmup_calls_env(); ++i) {
+            if (ggml_backend_graph_compute(peer.get(), healthy) != GGML_STATUS_SUCCESS) {
+                return false;
+            }
+        }
+        const nano_counters before = read_counters(peer.get(), fc);
+        const int64_t failures = fc(backend, "cuda_graph_capture_failures");
+        scoped_inject_fail inj(backend, mode);
+        get_inject_fail(peer.get())(peer.get(), 0); // clearing a different owner must leave the fault armed
+        std::fill(data.begin(), data.end(), 3.0f);
+        ggml_backend_tensor_set(x, data.data(), 0, ggml_nbytes(x));
+        ggml_status peer_status = GGML_STATUS_FAILED;
+        std::thread worker([&]() { peer_status = ggml_backend_graph_compute(peer.get(), healthy); });
+        const ggml_status status = ggml_backend_graph_compute(backend, gf);
+        worker.join();
+        const nano_counters after = read_counters(peer.get(), fc);
+        ggml_backend_tensor_get(y, data.data(), 0, ggml_nbytes(y));
+        return peer_status == GGML_STATUS_SUCCESS && after.cap == before.cap + 1 &&
+               check_round_counters(before, after, 0, 0, "healthy_peer", mode) &&
+               data == std::vector<float>(32, 6.0f) &&
+               status == (mode == 4 ? GGML_STATUS_FAILED : GGML_STATUS_SUCCESS) &&
+               fc(backend, "cuda_graph_capture_failures") == failures + (mode == 4);
+    }
+
     bool verify_capture_inspection_faults(ggml_backend_t backend, fusion_count_fn fc) {
         // Inject graph-enumeration failure (mode=1) and kernel-parameter query failure (mode=2)
         // on BOTH marked (positive) and unmarked (negative) captures:
@@ -35424,7 +35465,7 @@ struct test_nano_hc_tail : public test_case {
                 const int64_t ew = (marked && expect_write_add_build()) ? 1 : 0;
                 const int64_t en = (marked && !rms_norm_vec_on()) ? 1 : 0;
 
-                for (int mode : { 1, 2 }) {
+                for (int mode : { 1, 2, 4 }) {
                     reset_cuda_graphs(backend);
                     // Run warmup-1 eager rounds
                     for (int w = 0; ok && w < warmup - 1; ++w) {
@@ -35439,16 +35480,19 @@ struct test_nano_hc_tail : public test_case {
                     }
                     if (!ok) { break; }
 
-                    // Capture round with injected enumeration (1) or kernel-query (2) failure
                     {
-                        scoped_inject_fail inj(backend, mode);
                         const nano_counters b = read_counters(backend, fc);
-                        if (ggml_backend_graph_compute(backend, gf) != GGML_STATUS_SUCCESS) {
+                        if (!capture_with_fault(backend, fc, gf, mode)) {
                             printf("[NANO_HC_TAIL] inspect_fault(m=%d,mode=%d) capture compute failed ", marked, mode);
                             ok = false;
                             break;
                         }
                         const nano_counters a = read_counters(backend, fc);
+                        if (mode == 4) {
+                            ok = a.cap == b.cap && a.rep == b.rep && a.cap_inv == b.cap_inv && a.rep_inv == b.rep_inv;
+                            if (!ok) { break; }
+                            continue;
+                        }
                         if ((a.cap - b.cap) != 1 || (a.cap_inv - b.cap_inv) != 1 ||
                                 (a.wa_cap - b.wa_cap) != 0 || (a.dn_cap - b.dn_cap) != 0 ||
                                 (a.wa - b.wa) != ew || (a.dn - b.dn) != en) {
@@ -35706,10 +35750,9 @@ struct test_nano_hc_tail : public test_case {
                 ok = check_round_counters(b, a, ew, en, "chunked_p2_pre", r);
             }
             if (ok) {
-                scoped_inject_fail inj(backend, 3); // chunk 0 succeeds, chunk 1 fails enumeration
                 const nano_counters b = read_counters(backend, fc);
                 const int64_t cc0 = fc(backend, "cuda_graph_chunked_captures");
-                if (ggml_backend_graph_compute(backend, gf_f) != GGML_STATUS_SUCCESS) {
+                if (!capture_with_fault(backend, fc, gf_f, 3)) {
                     printf("[NANO_HC_TAIL] chunked phase2 compute failed ");
                     ok = false;
                 } else {

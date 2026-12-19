@@ -1771,6 +1771,7 @@ struct ggml_cuda_conv_ring_args {
 
 struct ggml_backend_cuda_context {
     int device;
+    std::atomic<int> nano_tail_test_fault{0};
     ggml_backend_dev_t backend_dev = nullptr; // cached device handle (avoids registry mutex in hot fusion matchers)
     std::string name;
     cudaEvent_t copy_event = nullptr;

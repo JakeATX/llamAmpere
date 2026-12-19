@@ -102,7 +102,6 @@ static inline bool nano_hc_write_add_enabled() {
 }
 
 static std::atomic<bool>    g_nano_tail_logged[GGML_CUDA_MAX_DEVICES];
-static std::atomic<int>     g_nano_tail_inject_fail{0};
 
 static bool nano_hc_rms_norm_vec_enabled() {
     // Matches norm.cu:829 (GGML_CUDA_RMS_NORM_VEC=1 switches norm.cu to float4 reduction order).
@@ -763,16 +762,13 @@ bool ggml_cuda_nano_hc_tail_guard_selftest() {
     return ok;
 }
 
-void ggml_cuda_nano_hc_tail_test_inject_fail(int mode) {
-    g_nano_tail_inject_fail.store(mode, std::memory_order_release);
+static bool nano_hc_consume_fault(ggml_backend_cuda_context & ctx, int mode) {
+    return ctx.nano_tail_test_fault.load(std::memory_order_relaxed) == mode &&
+           ctx.nano_tail_test_fault.compare_exchange_strong(mode, 0);
 }
 
-bool ggml_cuda_nano_hc_tail_consume_capture_fail() {
-    if (g_nano_tail_inject_fail.load(std::memory_order_relaxed) != 4) {
-        return false;
-    }
-    int expected = 4;
-    return g_nano_tail_inject_fail.compare_exchange_strong(expected, 0, std::memory_order_acq_rel);
+bool ggml_cuda_nano_hc_tail_consume_capture_fail(ggml_backend_cuda_context & ctx) {
+    return nano_hc_consume_fault(ctx, 4);
 }
 
 #ifdef USE_CUDA_GRAPH
@@ -948,33 +944,8 @@ void ggml_cuda_nano_hc_tail_commit_capture(const ggml_backend_cuda_context & ctx
 namespace {
 
 #if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
-static bool nano_hc_consume_enum_fail(bool top_level) {
-    const int mode = g_nano_tail_inject_fail.load(std::memory_order_relaxed);
-    if (mode == 0) {
-        return false;
-    }
-    if (top_level && mode == 3) {
-        // Cross-chunk failure injection: allow chunk 0 to succeed, then arm mode=1 for chunk 1.
-        int exp3 = 3;
-        (void) g_nano_tail_inject_fail.compare_exchange_strong(exp3, 1, std::memory_order_acq_rel);
-        return false;
-    }
-    if (mode == 1) {
-        int exp1 = 1;
-        return g_nano_tail_inject_fail.compare_exchange_strong(exp1, 0, std::memory_order_acq_rel);
-    }
-    return false;
-}
-
-static bool nano_hc_consume_kernel_query_fail() {
-    if (g_nano_tail_inject_fail.load(std::memory_order_relaxed) != 2) {
-        return false;
-    }
-    int exp2 = 2;
-    return g_nano_tail_inject_fail.compare_exchange_strong(exp2, 0, std::memory_order_acq_rel);
-}
-
 static bool nano_hc_count_graph_kernels_rec(
+        ggml_backend_cuda_context & ctx,
         cudaGraph_t cuda_graph,
         int         depth,
         const void * sym_wa,
@@ -990,9 +961,6 @@ static bool nano_hc_count_graph_kernels_rec(
         int64_t &   io_write_add,
         int64_t &   io_dual_rms_norm) {
     if (cuda_graph == nullptr || depth > 8) {
-        return false;
-    }
-    if (nano_hc_consume_enum_fail(depth == 0)) {
         return false;
     }
     size_t n_nodes = 0;
@@ -1022,7 +990,7 @@ static bool nano_hc_count_graph_kernels_rec(
                 return false;
             }
             if (!nano_hc_count_graph_kernels_rec(
-                    child, depth + 1, sym_wa, sym_dn,
+                    ctx, child, depth + 1, sym_wa, sym_dn,
 #if defined(GGML_USE_VMM)
                     cufn_wa, cufn_dn,
 #if CUDART_VERSION >= 12000 && CUDA_VERSION >= 12000
@@ -1042,7 +1010,7 @@ static bool nano_hc_count_graph_kernels_rec(
         if (type != cudaGraphNodeTypeKernel) {
             continue;
         }
-        if (nano_hc_consume_kernel_query_fail()) {
+        if (nano_hc_consume_fault(ctx, 2)) {
             return false;
         }
 #if defined(GGML_USE_VMM)
@@ -1094,15 +1062,18 @@ static bool nano_hc_count_graph_kernels_rec(
 
 } // namespace
 
-bool ggml_cuda_nano_hc_tail_count_graph_kernels(cudaGraph_t cuda_graph,
+bool ggml_cuda_nano_hc_tail_count_graph_kernels(ggml_backend_cuda_context & ctx, cudaGraph_t cuda_graph,
                                                 int64_t &   out_write_add,
                                                 int64_t &   out_dual_rms_norm) {
     out_write_add     = 0;
     out_dual_rms_norm = 0;
 #if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
-    if (cuda_graph == nullptr) {
+    if (cuda_graph == nullptr || nano_hc_consume_fault(ctx, 1)) {
         return false;
     }
+    // Only top-level inspections advance mode 3. Child graphs belong to the same chunk.
+    int pending = 3;
+    ctx.nano_tail_test_fault.compare_exchange_strong(pending, 1);
     const void * sym_wa = reinterpret_cast<const void *>(nano_hc_write_add_f32);
     const void * sym_dn = reinterpret_cast<const void *>(nano_dual_rms_norm_mul_f32);
 #if defined(GGML_USE_VMM)
@@ -1133,7 +1104,7 @@ bool ggml_cuda_nano_hc_tail_count_graph_kernels(cudaGraph_t cuda_graph,
     int64_t wa = 0;
     int64_t dn = 0;
     if (!nano_hc_count_graph_kernels_rec(
-            cuda_graph, 0, sym_wa, sym_dn,
+            ctx, cuda_graph, 0, sym_wa, sym_dn,
 #if defined(GGML_USE_VMM)
             cufn_wa, cufn_dn,
 #if CUDART_VERSION >= 12000 && CUDA_VERSION >= 12000
@@ -1149,6 +1120,7 @@ bool ggml_cuda_nano_hc_tail_count_graph_kernels(cudaGraph_t cuda_graph,
     out_dual_rms_norm = dn;
     return true;
 #else
+    GGML_UNUSED(ctx);
     GGML_UNUSED(cuda_graph);
     return false;
 #endif

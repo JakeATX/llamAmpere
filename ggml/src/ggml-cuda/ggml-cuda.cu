@@ -9274,7 +9274,7 @@ static void ggml_cuda_graph_chunk_launch(ggml_backend_cuda_context * cuda_ctx, g
         int64_t chunk_wa = 0;
         int64_t chunk_dn = 0;
         if (graph->nano_hc_tail_counts_valid &&
-                ggml_cuda_nano_hc_tail_count_graph_kernels(cuda_graph, chunk_wa, chunk_dn)) {
+                ggml_cuda_nano_hc_tail_count_graph_kernels(*cuda_ctx, cuda_graph, chunk_wa, chunk_dn)) {
             graph->nano_hc_write_add_captured  += chunk_wa;
             graph->nano_dual_rms_norm_captured += chunk_dn;
         } else {
@@ -24858,7 +24858,7 @@ static bool ggml_cuda_graph_evaluate_and_capture(
 #ifdef USE_CUDA_GRAPH
         ggml_cuda_graph * graph = cuda_ctx->cuda_graph(graph_key);
         if (use_cuda_graph && cuda_graph_update_required) { // End CUDA graph capture
-            if (!graph_failed && ggml_cuda_nano_hc_tail_consume_capture_fail()) {
+            if (!graph_failed && ggml_cuda_nano_hc_tail_consume_capture_fail(*cuda_ctx)) {
                 graph_failed = true;
             }
             if (graph_failed) {
@@ -24910,7 +24910,7 @@ static bool ggml_cuda_graph_evaluate_and_capture(
                 if (ggml_cuda_nano_hc_tail_enabled()) {
                     int64_t cap_wa = 0;
                     int64_t cap_dn = 0;
-                    if (ggml_cuda_nano_hc_tail_count_graph_kernels(graph->graph, cap_wa, cap_dn)) {
+                    if (ggml_cuda_nano_hc_tail_count_graph_kernels(*cuda_ctx, graph->graph, cap_wa, cap_dn)) {
                         graph->nano_hc_write_add_captured  = cap_wa;
                         graph->nano_dual_rms_norm_captured = cap_dn;
                         graph->nano_hc_tail_counts_valid   = true;
@@ -29367,7 +29367,11 @@ static void * ggml_backend_cuda_reg_get_proc_address(ggml_backend_reg_t reg, con
         return (void *) ggml_cuda_nano_hc_tail_guard_selftest;
     }
     if (strcmp(name, "ggml_backend_cuda_nano_hc_tail_test_inject_fail") == 0) {
-        return (void *) ggml_cuda_nano_hc_tail_test_inject_fail;
+        return (void *) +[](ggml_backend_t backend, int mode) {
+            if (backend && ggml_backend_is_cuda(backend)) {
+                static_cast<ggml_backend_cuda_context *>(backend->context)->nano_tail_test_fault.store(mode);
+            }
+        };
     }
     return nullptr;
 }
