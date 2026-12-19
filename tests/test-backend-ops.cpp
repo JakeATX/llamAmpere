@@ -33217,13 +33217,12 @@ struct test_nano_hc_tail : public test_case {
         : kind(kind), E(E), T(T), variant(variant), which(which), steps(steps), replays(replays) {}
 
     double err(const float * a, const float * b, size_t n) override {
-        // On subnormal FTZ probes (variant 13/14/19), CUDA binbcast op_add flushes subnormal addends/outputs
-        // (< FLT_MIN) to 0 and cuBLAS may flush subnormal inputs (< FLT_MIN, scaled by |w|,|u|<=4 -> <= 4*FLT_MIN)
-        // while CPU preserves subnormals. Allow <= 4*FLT_MIN against CPU so LLAMA_NANO_FUSE_TAIL=0 never fails
-        // on subnormal-flushing cuBLAS; strict 0-bit uint32_t CUDA-vs-CUDA equality is enforced in verify_backend_result().
+        // Only the CPU comparison allows flushing. Variant 19 can lose both a subnormal weight
+        // scaled by 4 and an independent subnormal residual. Device outputs are compared as words.
         if (kind == 0 && (variant == 13 || variant == 14 || variant == 19) && which == 0) {
+            const float limit = variant == 19 ? (4.0f + 1.0f) * FLT_MIN : 4.0f * FLT_MIN;
             for (size_t i = 0; i < n; ++i) {
-                if (!std::isfinite(a[i]) || !std::isfinite(b[i]) || std::fabs(a[i] - b[i]) > 4.0f * FLT_MIN) {
+                if (!std::isfinite(a[i]) || !std::isfinite(b[i]) || std::fabs(a[i] - b[i]) > limit) {
                     return 1e9;
                 }
             }
@@ -35947,6 +35946,18 @@ struct test_nano_hc_tail : public test_case {
 
         if (which != 0) {
             return true;
+        }
+
+        if (kind == 0 && variant == 19) {
+            // Channel 42, stream 2: 4 * max_subnormal + 2^-127 versus a fully flushed zero.
+            const uint32_t word = 0x018fffffu;
+            float preserved;
+            memcpy(&preserved, &word, sizeof(word));
+            const float zero = 0.0f;
+            const float beyond = 5.5f * FLT_MIN;
+            if (err(&preserved, &zero, 1) != 0.0 || err(&beyond, &zero, 1) == 0.0) {
+                return false;
+            }
         }
 
         // Strict bit-for-bit (uint32_t) byte identity check between fused and unfused CUDA outputs.
