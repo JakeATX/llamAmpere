@@ -36,6 +36,7 @@ struct llama_moe_og {
     // verify_serve_fn (Section 9): verify-aware MTP multi-row planner under mu; may populate out_slots[] with
     // temporary staging slots [n_slots, n_slots + vstage_slots) without mutating slot maps.
     using verify_serve_fn = std::function<int(const ggml_moe_og_rec & rec, int32_t n_guaranteed,
+                                              int32_t n_skip_prefix, bool is_replay,
                                               std::vector<ggml_moe_og_copy> & copies,
                                               std::vector<std::pair<int32_t, int32_t>> & upd,
                                               int32_t * out_slots, int32_t & has_out_slots,
@@ -96,7 +97,8 @@ struct llama_moe_og {
     ggml_tensor * exact_wait_up(ggml_context * ctx, ggml_tensor * begin_slots, int32_t row, int32_t layer, int32_t n_slots, int32_t n_used, ggml_tensor * ids_keep = nullptr) const;
     ggml_tensor * exact_wait_down(ggml_context * ctx, ggml_tensor * up_slots, int32_t row, int32_t layer, int32_t n_slots, int32_t n_used) const;
     ggml_tensor * exact_verify(ggml_context * ctx, ggml_tensor * ids, int32_t row, int32_t layer, int32_t n_slots, int32_t n_used, int32_t n_guaranteed = 1,
-            ggml_tensor * down_bank = nullptr, ggml_tensor * up_bank = nullptr, ggml_tensor * gate_bank = nullptr) const;
+            ggml_tensor * down_bank = nullptr, ggml_tensor * up_bank = nullptr, ggml_tensor * gate_bank = nullptr,
+            int32_t n_skip_prefix = 0, bool is_replay = false) const;
 
     // pause/resume the async prefetch copy-stream worker around bank suspend/resize/resume
     void pf_pause();

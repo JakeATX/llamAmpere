@@ -748,6 +748,15 @@ extern "C" {
     // llama_moe_verify_commit requires exact (seq_id, token) ownership (rejecting stale/unrelated tokens without
     // disturbing newer arms or owners) and applies permanent CRF/LRU/clock updates ONLY for n_accepted_rows (0..n_total).
     LLAMA_API uint64_t llama_moe_verify_begin (struct llama_context * ctx, llama_seq_id seq_id, int32_t n_guaranteed, int32_t n_total);
+    // Blocker #6: extended arm carrying already-accounted replay prefix rows [0..n_skip_prefix) and replay mode
+    // so checkpoint-restored accepted rows commit sequentially one-by-one without double-crediting prefix rows.
+    LLAMA_API uint64_t llama_moe_verify_begin_ex(
+            struct llama_context * ctx,
+            llama_seq_id           seq_id,
+            int32_t                n_skip_prefix,
+            int32_t                n_guaranteed,
+            int32_t                n_total,
+            bool                   is_replay);
     LLAMA_API bool     llama_moe_verify_commit(struct llama_context * ctx, llama_seq_id seq_id, uint64_t token, int32_t n_accepted_rows);
     // [FOLDAHEAD] LLAMA_GDN_FOLD_AHEAD=1 only (a no-op returning 0 otherwise, or without --gdn-replay): fold the
     // accepted prefix of each listed seq's pending GDN replay into its checkpoint, launched asynchronously on a

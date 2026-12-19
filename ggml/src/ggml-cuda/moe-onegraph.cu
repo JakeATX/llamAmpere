@@ -160,8 +160,9 @@ static __global__ void k_moe_og_publish(const int32_t * __restrict__ ids, int n_
         if (ring->exact_ext_ptr != 0ULL) {
             ggml_moe_og_exact_ext * ext = (ggml_moe_og_exact_ext *) (uintptr_t) ring->exact_ext_ptr;
             const unsigned long long rslot = seq % GGML_MOE_OG_RING;
-            ext->rec[rslot].flags        = 0;
-            ext->rec[rslot].n_guaranteed = 0;
+            ext->rec[rslot].flags         = 0;
+            ext->rec[rslot].n_guaranteed  = 0;
+            ext->rec[rslot].n_skip_prefix = 0;
         }
     }
     __syncthreads();

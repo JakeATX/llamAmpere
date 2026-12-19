@@ -2044,11 +2044,11 @@ struct server_slot {
         stopping_word  = "";
         n_sent_text    = 0;
 
+        if (spec_verify_token != 0) {
+            llama_moe_verify_commit(ctx_tgt, id, spec_verify_token, 0);
+            spec_verify_token = 0;
+        }
         if (can_speculate()) {
-            if (spec_verify_token != 0) {
-                llama_moe_verify_commit(ctx_tgt, id, spec_verify_token, 0);
-                spec_verify_token = 0;
-            }
             spec_draft.clear();
             spec_draft_q.clear();
             spec_i_batch.clear();
@@ -2337,6 +2337,7 @@ struct server_slot {
             if (!spec_replay_prefix.empty() && ctx_dft) {
                 llama_memory_seq_rm(llama_get_memory(ctx_dft), id, prompt.tokens.pos_next(), -1);
             }
+            const int32_t n_replay_pfx = (int32_t) spec_replay_prefix.size();
             for (auto token : spec_replay_prefix) {
                 add_ok &= batch.add(this->id, token, prompt.tokens.pos_next(), false, false);
                 prompt.tokens.push_back(token);
@@ -2363,6 +2364,10 @@ struct server_slot {
                 }
             } else {
                 add_ok &= batch.add(id, sampled, prompt.tokens.pos_next(), true, false);
+                if (n_replay_pfx > 0) {
+                    // Blocker #6: skip already-accounted replay prefix rows [0..n_replay_pfx); credit ONLY the 1 new row
+                    spec_verify_token = llama_moe_verify_begin_ex(ctx_tgt, id, n_replay_pfx, 1, n_replay_pfx + 1, /*is_replay=*/true);
+                }
             }
 
             SLT_DBG(*this, "slot decode token, id=%d, n_ctx = %d, n_tokens = %d, truncated = %d\n",
@@ -2378,6 +2383,7 @@ struct server_slot {
             // the checkpoint and this round, in the same pass as the replayed draft and without output rows
             const llama_tokens tree_prefix = spec_tree.empty() ? llama_tokens() : spec_replay_prefix;
             const llama_pos    tree_pos_pre = prompt.tokens.pos_next();
+            const int32_t      n_replay_pfx = (int32_t) spec_replay_prefix.size();
             for (size_t i = 0; i < spec_replay_prefix.size(); ++i) {
                 const llama_token token = spec_replay_prefix[i];
                 // TREELITE-b check: the token a leaf row verified last round gets an output row for the comparison
@@ -2459,9 +2465,17 @@ struct server_slot {
 
             // UZU-1T: every extra path repeats the pending prefix and the anchor on its own sequence (equal length,
             // so the verify stays one ubatch), then its own tokens
-            if (!spec_is_replay && spec_i_batch[0] == leaf_batch_beg && !spec_draft.empty() && spec_tree1_b0 < 0 && !spec_leaf_armed && spec_tree.empty()) {
-                // fork (NANO-EXACT-PF B5/S2/Blocker #5/#6): explicit verify metadata carrying a generation token
-                spec_verify_token = llama_moe_verify_begin(ctx_tgt, id, 1, 1 + (int32_t) spec_draft.size());
+            if (spec_i_batch[0] == leaf_batch_beg + n_replay_pfx && spec_tree1_b0 < 0 && !spec_leaf_armed && spec_tree.empty()) {
+                // fork (NANO-EXACT-PF B5/S2/Blocker #5/#6): explicit verify / checkpoint-replay metadata carrying
+                // generation token and already-accounted replay prefix count (inert when verify is off).
+                const int32_t n_new_rows = 1 + (int32_t) spec_draft.size();
+                if (spec_is_replay) {
+                    if (n_replay_pfx > 0 || n_new_rows >= 2) {
+                        spec_verify_token = llama_moe_verify_begin_ex(ctx_tgt, id, n_replay_pfx, n_new_rows, n_replay_pfx + n_new_rows, /*is_replay=*/true);
+                    }
+                } else if (!spec_draft.empty()) {
+                    spec_verify_token = llama_moe_verify_begin_ex(ctx_tgt, id, n_replay_pfx, 1, n_replay_pfx + n_new_rows, /*is_replay=*/false);
+                }
             }
             for (auto & p : spec_tree) {
                 llama_pos pos = tree_pos_pre;
@@ -14111,6 +14125,10 @@ private:
             }
 
             slot.i_batch = -1;
+            if (slot.spec_verify_token != 0) {
+                llama_moe_verify_commit(ctx_tgt, slot.id, slot.spec_verify_token, 1);
+                slot.spec_verify_token = 0;
+            }
 
             if (server_sampled_logit_bad(slot.smpl.get(), slot.stats.n_gen + 1)) {
                 nan_guard_abort(slot);

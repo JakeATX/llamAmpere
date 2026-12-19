@@ -48,6 +48,7 @@ extern "C" {
 // ggml_moe_og_rec_ext.flags bits
 #define GGML_MOE_OG_REC_VERIFY 1 // verify-aware admission: host may return temporary staging slots in out_slots[]
 #define GGML_MOE_OG_REC_EXACT  2 // exact router-first miss copy (EXACT_BEGIN): distinguishes exact execution from legacy ONEGRAPH
+#define GGML_MOE_OG_REC_REPLAY 4 // Blocker #6: checkpoint replay (rows [0..n_skip_prefix) never credited; accepted rows replayed sequentially)
 
 // op_params[8] flag bits for EXACT_BEGIN / EXACT_WAIT / EXACT_WAIT_UP / EXACT_WAIT_DOWN
 #define GGML_MOE_OG_EXACT_FLAG_PROJ_PIPE    1 // projection-level pipelining (up/gate -> ev_up_done, down -> ev_done)
@@ -165,9 +166,9 @@ struct ggml_moe_og_rec {
 // Kept out-of-line from ggml_moe_og_rec so base record stride (6,960 B) and ring size (445,504 B) never change.
 struct ggml_moe_og_rec_ext {
     int32_t  flags;         // GGML_MOE_OG_REC_* request flags (0 for N=1 / legacy)
-    int32_t  n_guaranteed;  // B5/S2: guaranteed committed prefix rows [0..n_guaranteed) for verify batches
+    int32_t  n_guaranteed;  // B5/S2: guaranteed committed prefix rows [n_skip_prefix..n_skip_prefix+n_guaranteed)
     int32_t  has_out_slots; // response (host): 1 = GPU reads resolved slots from out_slots[] (allows vstage >= n_slots)
-    int32_t  pad0;
+    int32_t  n_skip_prefix; // Blocker #6: already-accounted leading replay prefix rows [0..n_skip_prefix)
     int32_t  out_slots[GGML_MOE_OG_MAX_IDS];
 };
 

@@ -1489,9 +1489,11 @@ struct llm_graph_params {
     // fork AIPFIX ONEPATH: ggml_moe_bank_onepath_live() when the params were taken; a graph built either way is only
     // reused while it holds (the one path drops the bank graph)
     bool moe_onepath_live = false;
-    // fork (NANO-EXACT-PF B5/Blocker #5): effective single-sequence verify guaranteed prefix (0 = ordinary demand,
-    // >= 1 = EXACT_VERIFY with op_params[8] = moe_verify_prefix). Disabled/ineligible cases normalize to 0.
-    int32_t moe_verify_prefix = 0;
+    // fork (NANO-EXACT-PF B5/Blocker #5/#6): effective single-sequence verify / replay metadata
+    // (0 = ordinary demand; >= 1 = EXACT_VERIFY with op_params[8]=prefix, op_params[9]=skip|(replay<<16)).
+    int32_t moe_verify_prefix      = 0;
+    int32_t moe_verify_skip_prefix = 0;
+    bool    moe_verify_is_replay   = false;
 
     // true for a graph built only to reserve compute buffers (llama_context::graph_reserve): its output rows are
     // placeholders and may sit on sequences that have no backend sampler (none is attached yet at context creation)
@@ -1627,7 +1629,9 @@ struct llm_graph_params {
             return false;
         }
 
-        if (moe_verify_prefix != other.moe_verify_prefix) {
+        if (moe_verify_prefix != other.moe_verify_prefix ||
+                moe_verify_skip_prefix != other.moe_verify_skip_prefix ||
+                moe_verify_is_replay != other.moe_verify_is_replay) {
             return false;
         }
 
@@ -1719,7 +1723,9 @@ public:
     const llm_b1_ffn * get_b1_ffn() const { return params.b1_ffn; }
     int get_b1_ffn_phase() const { return params.b1_ffn_phase; }
     bool get_moe_onepath_live() const { return params.moe_onepath_live; }
-    int32_t get_moe_verify_prefix() const { return params.moe_verify_prefix; }
+    int32_t get_moe_verify_prefix()      const { return params.moe_verify_prefix; }
+    int32_t get_moe_verify_skip_prefix() const { return params.moe_verify_skip_prefix; }
+    bool    get_moe_verify_is_replay()   const { return params.moe_verify_is_replay; }
 
     void reset();
 

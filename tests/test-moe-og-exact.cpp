@@ -300,6 +300,7 @@ struct prod_cache_harness {
         if (enable_exact_pf && n_vstage > 0) {
             og->set_verify_serve(n_vstage,
                 [this](const ggml_moe_og_rec & rec, int32_t n_guaranteed,
+                       int32_t n_skip_prefix, bool is_replay,
                        std::vector<ggml_moe_og_copy> & copies,
                        std::vector<std::pair<int32_t, int32_t>> & upd,
                        int32_t * out_slots, int32_t & has_out_slots,
@@ -312,9 +313,10 @@ struct prod_cache_harness {
                     std::vector<moe_cache_lru::fill> fills;
                     size_t n_hit = 0;
                     const int32_t nrows_b = rec.n_used > 0 ? rec.n_ids / rec.n_used : 1;
-                    const int32_t n_guar  = n_guaranteed > 0 ? std::min(n_guaranteed, nrows_b) : 1;
+                    const int32_t n_skip  = std::clamp(n_skip_prefix, 0, nrows_b);
+                    const int32_t n_guar  = n_guaranteed > 0 ? std::min(n_guaranteed, nrows_b - n_skip) : 1;
                     if (!lru.plan_verify(rec.row, rec.ids, rec.n_ids, rec.n_used, n_guar, n_vstage,
-                                         fills, out_slots, n_hit, &upd, vstats)) {
+                                         fills, out_slots, n_hit, &upd, vstats, n_skip, is_replay)) {
                         if (!had_snap) {
                             verify_pre_snap.valid = false;
                         }

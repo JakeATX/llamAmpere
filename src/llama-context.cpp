@@ -9599,7 +9599,9 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch &     ubatch
                 ubatch_leaf = ubatch_in;
                 use_ubatch_copy = true;
             }
-            ubatch_leaf.verify_guaranteed = eff_vguar;
+            ubatch_leaf.verify_guaranteed  = eff_vguar;
+            ubatch_leaf.verify_skip_prefix = verify_pending_this_ubatch.n_skip_prefix;
+            ubatch_leaf.verify_is_replay   = verify_pending_this_ubatch.is_replay;
         } else if (reject_reason != LLAMA_MOE_VR_NONE) {
             moe_cache->og_exact_verify_note_unsupported(reject_reason, (int32_t) ubatch_in.n_tokens, 1, n_used_max);
         }
@@ -10236,7 +10238,7 @@ build_graph:
                     (long long) llama_host_lite1_rows(), ubatch.n_tokens);
         }
     }
-    if (verify_pending_this_ubatch.active && res->moe_verify_emitted) {
+    if (verify_pending_this_ubatch.active && (res->moe_verify_emitted || verify_pending_this_ubatch.is_replay)) {
         moe_verify_pending_submit = verify_pending_this_ubatch;
     }
     const auto status = graph_compute(res->get_gf(), ubatch.n_tokens > 1, cpu_lite);
@@ -17114,7 +17116,11 @@ llm_graph_params llama_context::graph_params(llm_graph_result *             res,
             (int32_t) ubatch.n_tokens,
             (int32_t) ubatch.n_seqs_unq,
             (int32_t) model.hparams.n_expert_used_max(),
-            moe_cache != nullptr ? moe_cache->og_exact_vstage_slots() : 0);
+            moe_cache != nullptr ? moe_cache->og_exact_vstage_slots() : 0,
+            ubatch.verify_skip_prefix,
+            ubatch.verify_is_replay);
+    p.moe_verify_skip_prefix = p.moe_verify_prefix > 0 ? ubatch.verify_skip_prefix : 0;
+    p.moe_verify_is_replay   = p.moe_verify_prefix > 0 && ubatch.verify_is_replay;
     p.gdn_state_dst = &gdn_state_dst_stats;
     p.weight_remap = draft_one_card_weights.empty() ? nullptr : &draft_one_card_weights;
     p.cvec_version = cvec ? cvec->get_version() : 0;
@@ -17280,7 +17286,8 @@ ggml_status llama_context::graph_compute(ggml_cgraph * gf, bool batched, bool cp
         if (moe_verify_pending_submit.active) {
             const llama_moe_verify_submitted sub = moe_verify_pending_submit;
             moe_verify_pending_submit = {};
-            moe_cache->og_exact_verify_submit(sub.seq_id, sub.token, sub.n_guaranteed, sub.n_total);
+            moe_cache->og_exact_verify_submit(sub.seq_id, sub.token, sub.n_guaranteed, sub.n_total,
+                    sub.n_skip_prefix, sub.is_replay);
             moe_verify_tx.mark_submitted(sub);
         }
     }
@@ -20812,15 +20819,15 @@ bool llama_tree1seq_commit(llama_context * ctx, llama_seq_id seq, const int32_t 
     return false;
 }
 
-uint64_t llama_context::moe_verify_begin(llama_seq_id seq_id, int32_t n_guaranteed, int32_t n_total) {
-    // Blocker #2: verify hooks MUST be completely inert unless verify is explicitly active.
+uint64_t llama_context::moe_verify_begin_ex(llama_seq_id seq_id, int32_t n_skip_prefix, int32_t n_guaranteed, int32_t n_total, bool is_replay) {
+    // Blocker #2: verify/replay hooks MUST be completely inert unless verify is explicitly active.
     if (!moe_cache || !moe_cache->og_exact_verify_enabled()) {
         return 0;
     }
     // Blocker #5/#6: arming seq_id returns a fresh monotonic token and never overwrites other sequences.
     // Any uncommitted prior transaction leaked by this SAME seq_id is explicitly cancelled (0 acceptance, NEVER -1).
     std::vector<llama_moe_verify_submitted> leaked;
-    const uint64_t tok = moe_verify_tx.arm(seq_id, n_guaranteed, n_total, &leaked);
+    const uint64_t tok = moe_verify_tx.arm_ex(seq_id, n_skip_prefix, n_guaranteed, n_total, is_replay, &leaked);
     if (!leaked.empty()) {
         if (sched_sync_pending) {
             synchronize();
@@ -20830,6 +20837,10 @@ uint64_t llama_context::moe_verify_begin(llama_seq_id seq_id, int32_t n_guarante
         }
     }
     return tok;
+}
+
+uint64_t llama_context::moe_verify_begin(llama_seq_id seq_id, int32_t n_guaranteed, int32_t n_total) {
+    return moe_verify_begin_ex(seq_id, 0, n_guaranteed, n_total, false);
 }
 
 bool llama_context::moe_verify_commit(llama_seq_id seq_id, uint64_t token, int32_t n_accepted_rows) {
@@ -20856,6 +20867,10 @@ bool llama_context::moe_verify_commit(llama_seq_id seq_id, uint64_t token, int32
 
 uint64_t llama_moe_verify_begin(struct llama_context * ctx, llama_seq_id seq_id, int32_t n_guaranteed, int32_t n_total) {
     return ctx ? ctx->moe_verify_begin(seq_id, n_guaranteed, n_total) : 0;
+}
+
+uint64_t llama_moe_verify_begin_ex(struct llama_context * ctx, llama_seq_id seq_id, int32_t n_skip_prefix, int32_t n_guaranteed, int32_t n_total, bool is_replay) {
+    return ctx ? ctx->moe_verify_begin_ex(seq_id, n_skip_prefix, n_guaranteed, n_total, is_replay) : 0;
 }
 
 bool llama_moe_verify_commit(struct llama_context * ctx, llama_seq_id seq_id, uint64_t token, int32_t n_accepted_rows) {

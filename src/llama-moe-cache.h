@@ -130,8 +130,10 @@ public:
     bool          og_exact_verify_active(int32_t il) const;
     int32_t       og_exact_vstage_slots() const;
     int32_t       og_exact_min_live_slots() const;
-    ggml_tensor * og_exact_verify(ggml_context * ctx, ggml_tensor * ids, int32_t il, int64_t n_tokens, int64_t n_expert_used, int32_t n_guaranteed = 1) const;
-    void          og_exact_verify_submit(int32_t seq_id, uint64_t token, int32_t n_guaranteed, int32_t n_total);
+    ggml_tensor * og_exact_verify(ggml_context * ctx, ggml_tensor * ids, int32_t il, int64_t n_tokens, int64_t n_expert_used,
+            int32_t n_guaranteed = 1, int32_t n_skip_prefix = 0, bool is_replay = false) const;
+    void          og_exact_verify_submit(int32_t seq_id, uint64_t token, int32_t n_guaranteed, int32_t n_total,
+            int32_t n_skip_prefix = 0, bool is_replay = false);
     void          og_exact_verify_detach(int32_t seq_id, uint64_t token);
     void          og_exact_verify_commit(int32_t seq_id, uint64_t token, int32_t n_accepted_rows);
     void          og_exact_verify_note_unsupported(int32_t reason, int32_t n_tokens, int32_t n_guaranteed, int32_t n_used);

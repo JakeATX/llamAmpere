@@ -714,8 +714,8 @@ int main() {
         CHECK(llama_moe_og_effective_verify_prefix(true,  2, 3, 1, 10, 30) == 2);
         CHECK(llama_moe_og_effective_verify_prefix(true,  3, 3, 1, 10, 30) == 0); // guaranteed == n_tokens -> ordinary
 
-        // 8b. Hold sequence, dimensions, output count, and cache geometry constant; alternate prefix 0 / 1 / 2
-        auto make_gp = [](int32_t eff_prefix) {
+        // 8b. Hold sequence, dimensions, output count, and cache geometry constant; alternate prefix, skip_prefix & replay
+        auto make_gp = [](int32_t eff_prefix, int32_t skip_prefix = 0, bool is_replay = false) {
             llm_graph_params p{};
             p.gtype      = LLM_GRAPH_TYPE_DEFAULT;
             p.n_outputs  = 3;
@@ -723,22 +723,29 @@ int main() {
             data->token      = { 10, 11, 12 };
             data->seq_id_unq = { 0 };
             data->output     = { 1, 1, 1 };
-            p.ubatch.b_equal_seqs      = 1;
-            p.ubatch.n_tokens          = 3;
-            p.ubatch.n_seq_tokens      = 3;
-            p.ubatch.n_seqs            = 1;
-            p.ubatch.n_seqs_unq        = 1;
-            p.ubatch.token             = data->token.data();
-            p.ubatch.seq_id_unq        = data->seq_id_unq.data();
-            p.ubatch.output            = data->output.data();
-            p.ubatch.data              = data;
-            p.ubatch.verify_guaranteed = eff_prefix;
-            p.moe_verify_prefix        = eff_prefix;
+            p.ubatch.b_equal_seqs       = 1;
+            p.ubatch.n_tokens           = 3;
+            p.ubatch.n_seq_tokens       = 3;
+            p.ubatch.n_seqs             = 1;
+            p.ubatch.n_seqs_unq         = 1;
+            p.ubatch.token              = data->token.data();
+            p.ubatch.seq_id_unq         = data->seq_id_unq.data();
+            p.ubatch.output             = data->output.data();
+            p.ubatch.data               = data;
+            p.ubatch.verify_guaranteed  = eff_prefix;
+            p.ubatch.verify_skip_prefix = skip_prefix;
+            p.ubatch.verify_is_replay   = is_replay;
+            p.moe_verify_prefix         = eff_prefix;
+            p.moe_verify_skip_prefix    = eff_prefix > 0 ? skip_prefix : 0;
+            p.moe_verify_is_replay      = eff_prefix > 0 && is_replay;
             return p;
         };
-        const llm_graph_params gp0 = make_gp(0);
-        const llm_graph_params gp1 = make_gp(1);
-        const llm_graph_params gp2 = make_gp(2);
+        const llm_graph_params gp0      = make_gp(0);
+        const llm_graph_params gp1      = make_gp(1);
+        const llm_graph_params gp2      = make_gp(2);
+        const llm_graph_params gp1_sk1  = make_gp(1, 1, false);
+        const llm_graph_params gp2_rep  = make_gp(2, 1, true);
+        const llm_graph_params gp3_rep  = make_gp(3, 0, true);
         CHECK( gp0.allow_reuse(gp0));
         CHECK( gp1.allow_reuse(gp1));
         CHECK( gp2.allow_reuse(gp2));
@@ -748,12 +755,19 @@ int main() {
         CHECK(!gp2.allow_reuse(gp0));
         CHECK(!gp1.allow_reuse(gp2));
         CHECK(!gp2.allow_reuse(gp1));
+        // Blocker #6: allow_reuse MUST also discriminate skip_prefix and is_replay
+        CHECK(!gp1.allow_reuse(gp1_sk1));
+        CHECK(!gp2.allow_reuse(gp2_rep));
+        CHECK(!gp2_rep.allow_reuse(gp3_rep));
+        CHECK( gp2_rep.allow_reuse(make_gp(2, 1, true)));
         // Disabled case normalized to 0 reuses ordinary 0 cleanly
         const int32_t disabled_p = llama_moe_og_effective_verify_prefix(false, 2, 3, 1, 10, 30);
         CHECK(disabled_p == 0);
         CHECK(gp0.allow_reuse(make_gp(disabled_p)));
+        CHECK(llama_moe_og_effective_verify_prefix(true, 3, 3, 1, 10, 30, 0, true) == 3); // replay accepts guar == n_tokens
+        CHECK(llama_moe_og_effective_verify_prefix(true, 2, 3, 1, 10, 30, 1, true) == 2); // replay with skip_prefix=1
 
-        printf("ok 8: Blocker #5 allow_reuse verification prefix discrimination (0/1/2) & disabled normalization verified\n");
+        printf("ok 8: Blocker #5/#6 allow_reuse verification prefix, skip_prefix & replay discrimination verified\n");
     }
 
     // 9. Blocker #5/#6: verify transaction ownership, caller generation tokens, multi-ubatch rejection,
@@ -1189,7 +1203,146 @@ int main() {
                 }
             }
         }
-        printf("ok 10: Blocker #7 accepted-only verify replay, A-vs-B victim, commit(0) rollback, full acceptance & 20-round bank parity verified\n");
+        // 10e. Blocker #6: Checkpoint replay with repeated expert across 2 accepted rows ([A=0, B=1], [A=0, C=2])
+        //      Ordinary batched plan() deduplicates A=0 and DIVERGES on CRF/last_use vs sequential demand.
+        //      Replay metadata (is_replay=true) MUST match independent sequential demand bit-for-bit!
+        {
+            constexpr int32_t N_EXP = 16, N_SLOTS = 6, N_USED = 2, N_VSTAGE = 6;
+            moe_cache_lru lru_rep, lru_seq, lru_batch;
+            lru_rep.init(1, N_EXP, N_SLOTS);
+            lru_seq.init(1, N_EXP, N_SLOTS);
+            lru_batch.init(1, N_EXP, N_SLOTS);
+            std::vector<std::vector<int32_t>> sm_rep(1, std::vector<int32_t>(N_EXP, lru_rep.empty));
+            std::vector<std::vector<int32_t>> sm_seq(1, std::vector<int32_t>(N_EXP, lru_seq.empty));
+            std::vector<std::vector<int32_t>> sm_bat(1, std::vector<int32_t>(N_EXP, lru_batch.empty));
+            lru_rep.slot_map[0]   = sm_rep[0].data();
+            lru_seq.slot_map[0]   = sm_seq[0].data();
+            lru_batch.slot_map[0] = sm_bat[0].data();
+
+            std::vector<moe_cache_lru::fill> fills, cpu;
+            size_t n_hit = 0;
+            auto no_cpu = [](size_t) { return (size_t) 0; };
+            const int32_t seed[2] = { 0, 1 };
+            CHECK(lru_rep.plan(0, seed, 2, 1, 2, 0, no_cpu, fills, cpu, n_hit, true));
+            CHECK(lru_seq.plan(0, seed, 2, 1, 2, 0, no_cpu, fills, cpu, n_hit, true));
+            CHECK(lru_batch.plan(0, seed, 2, 1, 2, 0, no_cpu, fills, cpu, n_hit, true));
+
+            // Replay pass with 2 newly accepted rows: row 0 = {0, 1}, row 1 = {0, 2} (expert 0 repeated!)
+            const int32_t rep_ids[4] = { 0, 1,  0, 2 };
+            // Prove ordinary batched demand diverges from sequential demand on expert 0's CRF & last_use!
+            CHECK(lru_batch.plan(0, rep_ids, 4, 2, 2, 0, no_cpu, fills, cpu, n_hit, true));
+            CHECK(lru_seq.plan(0, rep_ids + 0, 2, 1, 2, 0, no_cpu, fills, cpu, n_hit, true));
+            CHECK(lru_seq.plan(0, rep_ids + 2, 2, 1, 2, 0, no_cpu, fills, cpu, n_hit, true));
+            CHECK(!assert_lru_equal(lru_batch, lru_seq, sm_bat, sm_seq));
+
+            // Replay metadata path: plan_verify(..., n_skip_prefix=0, is_replay=true) + reconcile_verify_commit(2)
+            moe_cache_lru::policy_snapshot snap;
+            lru_rep.save_policy_snapshot(snap);
+            int32_t out_s[4] = {};
+            CHECK(lru_rep.plan_verify(0, rep_ids, 4, N_USED, /*n_guaranteed=*/2, N_VSTAGE, fills, out_s, n_hit, nullptr, nullptr, /*n_skip_prefix=*/0, /*is_replay=*/true));
+            const moe_cache_lru::verify_replay_step step = { 0, true, 2, 2, N_USED, rep_ids, /*n_skip_prefix=*/0 };
+            std::vector<moe_cache_lru::bank_reconcile_op> ops;
+            bool map_changed = false;
+            lru_rep.reconcile_verify_commit(snap, &step, 1, /*n_accepted_rows=*/2, ops, map_changed);
+            CHECK(assert_lru_equal(lru_rep, lru_seq, sm_rep, sm_seq));
+        }
+
+        // 10f. Blocker #6: Earlier-checkpoint copy-mode restore with previously committed `spec_replay_prefix`:
+        //      Test BOTH narrow EXACT_VERIFY (P=2 prefix + A=2 accepted = 4 rows) AND wide host-copy fallback
+        //      (P=6 prefix + A=3 accepted = 9 rows > 6): prefix rows MUST get ZERO double-credit on CRF/clock/HEAT,
+        //      and newly accepted rows MUST match independent sequential demand bit-for-bit!
+        for (int wide = 0; wide < 2; ++wide) {
+            const int32_t P = wide ? 6 : 2;
+            const int32_t A = wide ? 3 : 2;
+            const int32_t TOT = P + A;
+            constexpr int32_t N_EXP = 32, N_SLOTS = 16, N_USED = 2, N_VSTAGE = 6;
+            moe_cache_lru lru_rep, lru_seq;
+            lru_rep.init(1, N_EXP, N_SLOTS);
+            lru_seq.init(1, N_EXP, N_SLOTS);
+            std::vector<std::vector<int32_t>> sm_rep(1, std::vector<int32_t>(N_EXP, lru_rep.empty));
+            std::vector<std::vector<int32_t>> sm_seq(1, std::vector<int32_t>(N_EXP, lru_seq.empty));
+            lru_rep.slot_map[0] = sm_rep[0].data();
+            lru_seq.slot_map[0] = sm_seq[0].data();
+            std::vector<int32_t> phys_bank(N_SLOTS, -1);
+
+            std::vector<moe_cache_lru::fill> fills, cpu;
+            size_t n_hit = 0;
+            auto no_cpu = [](size_t) { return (size_t) 0; };
+
+            // Pre-fill cache with background experts so replay & accepted rows exercise real evictions
+            for (int32_t b = 0; b < 5; ++b) {
+                const int32_t bg[2] = { 10 + b * 2, 11 + b * 2 };
+                CHECK(lru_rep.plan(0, bg, 2, 1, 2, 0, no_cpu, fills, cpu, n_hit, true));
+                for (const auto & f : fills) { phys_bank[f.slot] = lru_rep.make_key(0, f.expert); }
+                CHECK(lru_seq.plan(0, bg, 2, 1, 2, 0, no_cpu, fills, cpu, n_hit, true));
+            }
+
+            // Previously committed prefix rows [0..P) were ALREADY decoded & credited before the restore!
+            std::vector<int32_t> batch_ids((size_t) TOT * N_USED);
+            for (int32_t r = 0; r < P; ++r) {
+                batch_ids[(size_t) r * N_USED + 0] = (r * 2) % 8;
+                batch_ids[(size_t) r * N_USED + 1] = (r * 2 + 1) % 8;
+                CHECK(lru_rep.plan(0, batch_ids.data() + (size_t) r * N_USED, N_USED, 1, N_USED, 0, no_cpu, fills, cpu, n_hit, true));
+                for (const auto & f : fills) { phys_bank[f.slot] = lru_rep.make_key(0, f.expert); }
+                CHECK(lru_seq.plan(0, batch_ids.data() + (size_t) r * N_USED, N_USED, 1, N_USED, 0, no_cpu, fills, cpu, n_hit, true));
+            }
+            // Newly accepted rows [P..P+A) include repeated expert 25 across rows!
+            for (int32_t a = 0; a < A; ++a) {
+                batch_ids[(size_t) (P + a) * N_USED + 0] = 25;
+                batch_ids[(size_t) (P + a) * N_USED + 1] = 26 + a;
+            }
+
+            // Tracker arm_ex + bind_ubatch: narrow returns eff_vguar=A, wide returns 0 while STILL binding replay tx!
+            llama_moe_verify_tx_tracker rtx;
+            const uint64_t rtok = rtx.arm_ex(0, P, A, TOT, /*is_replay=*/true);
+            CHECK(rtok > 0);
+            llama_moe_verify_submitted rpend, rsub;
+            int32_t rrej = LLAMA_MOE_VR_NONE;
+            const int32_t s0[1] = { 0 };
+            const int32_t eff = rtx.bind_ubatch(true, true, s0, 1, TOT, true, N_USED, N_VSTAGE, N_SLOTS, rpend, rrej);
+            CHECK(rpend.active && rpend.is_replay && rpend.n_skip_prefix == P && rpend.token == rtok);
+            CHECK(wide ? (eff == 0) : (eff == A));
+            rtx.mark_submitted(rpend);
+
+            // Execute replay batch: narrow via plan_verify, wide via host copy() batched plan (both snapshot pre_snap!)
+            moe_cache_lru::policy_snapshot snap;
+            lru_rep.save_policy_snapshot(snap);
+            if (!wide) {
+                int32_t out_s[GGML_MOE_OG_MAX_IDS] = {};
+                CHECK(lru_rep.plan_verify(0, batch_ids.data(), TOT * N_USED, N_USED, A, N_VSTAGE, fills, out_s, n_hit, nullptr, nullptr, P, true));
+                for (const auto & f : fills) {
+                    if (f.slot < N_SLOTS) { phys_bank[f.slot] = lru_rep.make_key(0, f.expert); }
+                }
+            } else {
+                // Wide copy-mode fallback: batched plan runs for GPU execution, then commit reconciles against snap!
+                CHECK(lru_rep.plan(0, batch_ids.data(), batch_ids.size(), TOT, N_USED, 0, no_cpu, fills, cpu, n_hit, true));
+                for (const auto & f : fills) {
+                    if (f.slot < N_SLOTS) { phys_bank[f.slot] = lru_rep.make_key(0, f.expert); }
+                }
+            }
+
+            // Explicit commit(A) restores snap and replays ONLY [P..P+A) sequentially one-by-one!
+            bool wdet = false;
+            CHECK(rtx.take_commit(0, rtok, rsub, wdet) && rsub.active && rsub.token == rtok);
+            const moe_cache_lru::verify_replay_step step = { 0, true, TOT, A, N_USED, batch_ids.data(), P };
+            std::vector<moe_cache_lru::bank_reconcile_op> ops;
+            bool map_changed = false;
+            lru_rep.reconcile_verify_commit(snap, &step, 1, A, ops, map_changed);
+            for (const auto & op : ops) { phys_bank[op.slot] = lru_rep.make_key(op.il, op.expert); }
+
+            // Independent sequential demand runs ONLY newly accepted rows [P..P+A) (0 double-credit of [0..P)!)
+            for (int32_t a = 0; a < A; ++a) {
+                CHECK(lru_seq.plan(0, batch_ids.data() + (size_t) (P + a) * N_USED, N_USED, 1, N_USED, 0, no_cpu, fills, cpu, n_hit, true));
+            }
+            CHECK(assert_lru_equal(lru_rep, lru_seq, sm_rep, sm_seq));
+            for (int32_t s = 0; s < N_SLOTS; ++s) {
+                if (lru_seq.key_of[s] >= 0) {
+                    CHECK(phys_bank[s] == lru_seq.key_of[s]);
+                }
+            }
+        }
+
+        printf("ok 10: Blocker #6/#7 accepted-only verify, checkpoint replay (narrow + wide copy-mode prefix) & 20-round bank parity verified\n");
     }
 
     // 11. Blocker #8: bidirectional ONEGRAPH wire-layout & protocol compatibility check

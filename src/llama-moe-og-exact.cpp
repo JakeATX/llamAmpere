@@ -46,12 +46,23 @@ int32_t llama_moe_og_effective_verify_prefix(
         int32_t n_tokens,
         int32_t n_seqs_unq,
         int32_t n_expert_used,
-        int32_t vstage_slots) {
-    if (!verify_enabled || verify_guaranteed < 1 || n_tokens < 2 || n_tokens > 8 ||
-            verify_guaranteed >= n_tokens || n_seqs_unq != 1 || n_expert_used < 1 || vstage_slots <= 0) {
+        int32_t vstage_slots,
+        int32_t verify_skip_prefix,
+        bool    verify_is_replay) {
+    if (!verify_enabled || verify_guaranteed < 1 || verify_skip_prefix < 0 || n_tokens < 2 || n_tokens > 8 ||
+            n_seqs_unq != 1 || n_expert_used < 1 || vstage_slots <= 0) {
         return 0;
     }
     if ((int64_t) n_tokens * n_expert_used > GGML_MOE_OG_MAX_IDS) {
+        return 0;
+    }
+    if (verify_is_replay) {
+        if (verify_skip_prefix + verify_guaranteed != n_tokens) {
+            return 0;
+        }
+        return verify_guaranteed;
+    }
+    if (verify_skip_prefix + verify_guaranteed >= n_tokens) {
         return 0;
     }
     if ((int64_t) (n_tokens - verify_guaranteed) * n_expert_used > vstage_slots) {
@@ -258,7 +269,9 @@ ggml_tensor * llama_moe_og_exact_build_verify(
         int32_t        n_guaranteed,
         ggml_tensor  * down_bank,
         ggml_tensor  * up_bank,
-        ggml_tensor  * gate_bank) {
+        ggml_tensor  * gate_bank,
+        int32_t        n_skip_prefix,
+        bool           is_replay) {
     const bool dn_ok = exact_bank_shape_ok(down_bank, n_slots);
     const bool up_ok = exact_bank_shape_ok(up_bank, n_slots);
     const bool gt_ok = exact_bank_shape_ok(gate_bank, n_slots);
@@ -268,7 +281,7 @@ ggml_tensor * llama_moe_og_exact_build_verify(
     if (!dn_ok && !up_ok && !gt_ok) {
         return nullptr;
     }
-    if (!ids || n_used <= 0) {
+    if (!ids || n_used <= 0 || n_skip_prefix < 0) {
         return nullptr;
     }
     const int64_t n_ids = ggml_nelements(ids);
@@ -276,7 +289,9 @@ ggml_tensor * llama_moe_og_exact_build_verify(
         return nullptr;
     }
     const int64_t n_rows = n_ids / n_used;
-    if (n_guaranteed < 1 || n_guaranteed >= n_rows) {
+    const bool shape_ok = n_rows >= 2 && n_guaranteed >= 1 &&
+            (is_replay ? (n_skip_prefix + n_guaranteed == n_rows) : (n_skip_prefix + n_guaranteed < n_rows));
+    if (!shape_ok) {
         return nullptr;
     }
     ggml_tensor * node = build_exact_node(ctx, ids, map, ctrl, ring_dev, row, layer, n_slots, n_used, timeout_ms,
@@ -284,7 +299,9 @@ ggml_tensor * llama_moe_og_exact_build_verify(
     if (node != nullptr) {
         node->src[4] = up_bank;
         node->src[5] = gate_bank;
+        const int32_t replay_meta = (n_skip_prefix & 0xFFFF) | (is_replay ? (1 << 16) : 0);
         memcpy((int32_t *) node->op_params + 8, &n_guaranteed, sizeof(n_guaranteed));
+        memcpy((int32_t *) node->op_params + 9, &replay_meta,  sizeof(replay_meta));
     }
     return node;
 }
@@ -352,7 +369,11 @@ bool llama_moe_og_exact_validate_op(const ggml_tensor * op) {
                 }
             } else {
                 const int64_t n_rows = n_ids / n_used;
-                if (n_rows < 2 || p[8] < 1 || p[8] >= n_rows) {
+                const int32_t n_skip = p[9] & 0xFFFF;
+                const bool is_replay = (p[9] & (1 << 16)) != 0;
+                const bool shape_ok  = n_rows >= 2 && p[8] >= 1 && n_skip >= 0 &&
+                        (is_replay ? (n_skip + p[8] == n_rows) : (n_skip + p[8] < n_rows));
+                if (!shape_ok) {
                     return false;
                 }
             }
@@ -895,18 +916,22 @@ int32_t llama_moe_og_verify_classify(
         int32_t                     n_slots,
         int32_t                     n_guaranteed,
         llama_moe_og_verify_entry * out_entries,
-        int32_t                     max_entries) {
+        int32_t                     max_entries,
+        int32_t                     n_skip_prefix) {
     if (!ids || !out_entries || n_ids <= 0 || n_used <= 0 || n_expert <= 0 || max_entries <= 0) {
         return 0;
     }
+    const int32_t skip = n_skip_prefix > 0 ? n_skip_prefix : 0;
     const int32_t guar = n_guaranteed > 0 ? n_guaranteed : 1;
     int32_t n_uniq = 0;
+    uint8_t in_guar[GGML_MOE_OG_MAX_IDS] = {};
     for (int32_t i = 0; i < n_ids; ++i) {
         const int32_t e = ids[i];
         if (e < 0 || e >= n_expert) {
             continue;
         }
         const int32_t r = i / n_used;
+        const bool row_is_guar = (r >= skip && r < skip + guar);
         const uint64_t rbit = r < 64 ? (1ULL << r) : 0ULL;
         int32_t idx = -1;
         for (int32_t j = 0; j < n_uniq; ++j) {
@@ -925,6 +950,9 @@ int32_t llama_moe_og_verify_classify(
             out_entries[idx].row_count = 1;
             out_entries[idx].row_mask  = rbit;
             out_entries[idx].action    = LLAMA_MOE_OG_VA_STAGE_SPEC;
+            if (idx < GGML_MOE_OG_MAX_IDS) {
+                in_guar[idx] = row_is_guar ? 1 : 0;
+            }
         } else {
             if (r < out_entries[idx].first_row) {
                 out_entries[idx].first_row = r;
@@ -933,18 +961,21 @@ int32_t llama_moe_og_verify_classify(
                 out_entries[idx].row_mask  |= rbit;
                 out_entries[idx].row_count += 1;
             }
+            if (row_is_guar && idx < GGML_MOE_OG_MAX_IDS) {
+                in_guar[idx] = 1;
+            }
         }
     }
     for (int32_t j = 0; j < n_uniq; ++j) {
         llama_moe_og_verify_entry & ent = out_entries[j];
         const bool resident = slot_map_row != nullptr && slot_map_row[ent.expert] >= 0 && slot_map_row[ent.expert] < n_slots;
-        const bool guaranteed = ent.first_row < guar;
+        const bool guaranteed = (j < GGML_MOE_OG_MAX_IDS) ? (in_guar[j] != 0) : (ent.first_row >= skip && ent.first_row < skip + guar);
         if (resident) {
             ent.action = guaranteed ? LLAMA_MOE_OG_VA_HIT_GUAR : LLAMA_MOE_OG_VA_HIT_SPEC;
         } else if (guaranteed) {
             ent.action = LLAMA_MOE_OG_VA_ADMIT_GUAR;
         } else {
-            // B5: speculative-only misses (even if reused across speculative rows) NEVER permanently admit during verify.
+            // B5/B6: prefix-only [0..skip) and speculative-only [skip+guar..n_rows) misses NEVER permanently admit during verify/replay.
             ent.action = LLAMA_MOE_OG_VA_STAGE_SPEC;
         }
     }

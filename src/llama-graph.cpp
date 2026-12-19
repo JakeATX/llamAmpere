@@ -5213,15 +5213,19 @@ llm_graph_moe_cache_slots llm_graph_context::build_moe_cache_slots(
     if (cpu_map == nullptr && n_tokens >= 1 && n_tokens <= 8 &&
             n_tokens * std::max(n_expert_used, selected_experts->ne[0]) <= GGML_MOE_OG_MAX_IDS) {
         ggml_tensor * og_ids = ggml_reshape_1d(ctx0, ids_2d, ggml_nelements(ids_2d));
-        // fork (NANO-EXACT-PF B5/S1/S2/Blocker #5): acceptance-aware verify path uses the normalized effective
-        // verification prefix from llm_graph_params (matching allow_reuse() verbatim; 0 when disabled/ineligible).
-        const int32_t v_guar = res->get_moe_verify_prefix();
-        const int64_t n_spec_max = (v_guar >= 1 && n_tokens > v_guar)
+        // fork (NANO-EXACT-PF B5/S1/S2/Blocker #5/#6): acceptance-aware verify & checkpoint-replay path uses
+        // normalized metadata from llm_graph_params (matching allow_reuse() verbatim; 0 when disabled/ineligible).
+        const int32_t v_guar   = res->get_moe_verify_prefix();
+        const int32_t v_skip   = res->get_moe_verify_skip_prefix();
+        const bool    v_replay = res->get_moe_verify_is_replay();
+        const bool v_shape_ok = v_guar >= 1 && v_skip >= 0 && n_tokens >= 2 &&
+                (v_replay ? (v_skip + v_guar == n_tokens) : (v_skip + v_guar < n_tokens));
+        const int64_t n_spec_max = (v_shape_ok && !v_replay)
             ? (n_tokens - v_guar) * selected_experts->ne[0] : 0;
-        if (v_guar >= 1 && n_tokens > v_guar && ubatch.n_seqs_unq == 1 &&
+        if (v_shape_ok && ubatch.n_seqs_unq == 1 &&
                 n_spec_max <= moe_cache->og_exact_vstage_slots() &&
                 moe_cache->og_exact_verify_active(cache_il)) {
-            if (ggml_tensor * ogv = moe_cache->og_exact_verify(ctx0, og_ids, cache_il, selected_experts->ne[1], selected_experts->ne[0], v_guar)) {
+            if (ggml_tensor * ogv = moe_cache->og_exact_verify(ctx0, og_ids, cache_il, selected_experts->ne[1], selected_experts->ne[0], v_guar, v_skip, v_replay)) {
                 ggml_backend_sched_set_tensor_backend(sched, ogv, moe_cache->backend(cache_il));
                 cb(ogv, "ffn_moe_og_exact_verify", il);
                 ggml_build_forward_expand(gf, ogv);

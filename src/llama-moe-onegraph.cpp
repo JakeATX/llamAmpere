@@ -540,12 +540,13 @@ llama_moe_og_verify_stats llama_moe_og::get_verify_stats() {
 }
 
 ggml_tensor * llama_moe_og::exact_verify(ggml_context * ctx, ggml_tensor * ids, int32_t row, int32_t layer, int32_t n_slots, int32_t n_used, int32_t n_guaranteed,
-        ggml_tensor * down_bank, ggml_tensor * up_bank, ggml_tensor * gate_bank) const {
+        ggml_tensor * down_bank, ggml_tensor * up_bank, ggml_tensor * gate_bank,
+        int32_t n_skip_prefix, bool is_replay) const {
     if (!exact_verify_active()) {
         return nullptr;
     }
     return llama_moe_og_exact_build_verify(ctx, ids, map, ctrl, ring_dev, row, layer, n_slots, n_used, timeout_ms, n_guaranteed,
-            down_bank, up_bank, gate_bank);
+            down_bank, up_bank, gate_bank, n_skip_prefix, is_replay);
 }
 
 ggml_tensor * llama_moe_og::prefetch(ggml_context * ctx, ggml_tensor * pred_ids, int32_t tgt_row, int32_t tgt_layer, int32_t n_slots) const {
@@ -811,7 +812,9 @@ void llama_moe_og::run() {
                 }
                 if ((rec_ext.flags & GGML_MOE_OG_REC_VERIFY) != 0 && verify_serve) {
                     cur_serve_exact = false;
-                    changed = verify_serve(rec, rec_ext.n_guaranteed, copies, raw_upd, out_slots_buf, has_out_slots, &verify_stats);
+                    const bool rec_is_replay = (rec_ext.flags & GGML_MOE_OG_REC_REPLAY) != 0;
+                    changed = verify_serve(rec, rec_ext.n_guaranteed, rec_ext.n_skip_prefix, rec_is_replay,
+                            copies, raw_upd, out_slots_buf, has_out_slots, &verify_stats);
                 } else {
                     cur_serve_exact = exact_pf_on && ((rec_ext.flags & GGML_MOE_OG_REC_EXACT) != 0);
                     changed = serve(rec, copies, raw_upd);

@@ -661,6 +661,7 @@ public:
     llama_moe_verify_tx_tracker moe_verify_tx;
     llama_moe_verify_submitted  moe_verify_pending_submit;
     uint64_t moe_verify_begin(llama_seq_id seq_id, int32_t n_guaranteed, int32_t n_total);
+    uint64_t moe_verify_begin_ex(llama_seq_id seq_id, int32_t n_skip_prefix, int32_t n_guaranteed, int32_t n_total, bool is_replay);
     bool     moe_verify_commit(llama_seq_id seq_id, uint64_t token, int32_t n_accepted_rows);
 
 private:

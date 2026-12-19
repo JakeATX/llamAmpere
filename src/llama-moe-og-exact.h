@@ -51,7 +51,9 @@ int32_t llama_moe_og_effective_verify_prefix(
         int32_t n_tokens,
         int32_t n_seqs_unq,
         int32_t n_expert_used,
-        int32_t vstage_slots);
+        int32_t vstage_slots,
+        int32_t verify_skip_prefix = 0,
+        bool    verify_is_replay   = false);
 
 // True when LLAMA_NANO_EXACT_PF=1 AND LLAMA_NANO_EXACT_PF_PROFILE=1 (default OFF: omits per-layer 1-thread
 // arrival markers and optional timing instrumentation so production decode incurs zero profiling launch overhead).
@@ -157,10 +159,12 @@ ggml_tensor * llama_moe_og_exact_build_verify(
         int32_t        n_slots,
         int32_t        n_used,
         int32_t        timeout_ms,
-        int32_t        n_guaranteed = 1,
-        ggml_tensor  * down_bank = nullptr,
-        ggml_tensor  * up_bank   = nullptr,
-        ggml_tensor  * gate_bank = nullptr);
+        int32_t        n_guaranteed  = 1,
+        ggml_tensor  * down_bank     = nullptr,
+        ggml_tensor  * up_bank       = nullptr,
+        ggml_tensor  * gate_bank     = nullptr,
+        int32_t        n_skip_prefix = 0,
+        bool           is_replay     = false);
 
 // Shape, stride, alignment, row bounds, ring pointer, ID divisibility, mode, and bank validator
 // mirroring the CUDA backend supports_op / pre-launch contract (Should-Fix #2).
@@ -275,7 +279,8 @@ int32_t llama_moe_og_verify_classify(
         int32_t                     n_slots,
         int32_t                     n_guaranteed,
         llama_moe_og_verify_entry * out_entries,
-        int32_t                     max_entries);
+        int32_t                     max_entries,
+        int32_t                     n_skip_prefix = 0);
 
 // Host counters for acceptance-aware verify admission (printed at exit under [NANO-EXACT-PF-VERIFY]).
 // Ordinary fallback rounds are counted ONLY in unsupported_* and NEVER mixed into acceptance-aware stats.
@@ -298,20 +303,24 @@ struct llama_moe_og_verify_stats {
     uint64_t unsupported_other  = 0; // multi-sequence, split ubatch, or insufficient live slots
 };
 
-// Blocker #5/#6: separate per-sequence armed verify requests, active submitted owner, and detached
+// Blocker #5/#6: separate per-sequence armed verify/replay requests, active submitted owner, and detached
 // pending transactions (each stamped with an explicit monotonic caller-held generation token).
 struct llama_moe_verify_armed {
-    uint64_t token        = 0;
-    int32_t  n_guaranteed = 0;
-    int32_t  n_total      = 0;
+    uint64_t token         = 0;
+    int32_t  n_skip_prefix = 0;
+    int32_t  n_guaranteed  = 0;
+    int32_t  n_total       = 0;
+    bool     is_replay     = false;
 };
 
 struct llama_moe_verify_submitted {
-    bool     active       = false;
-    int32_t  seq_id       = -1;
-    uint64_t token        = 0;
-    int32_t  n_guaranteed = 0;
-    int32_t  n_total      = 0;
+    bool     active        = false;
+    int32_t  seq_id        = -1;
+    uint64_t token         = 0;
+    int32_t  n_skip_prefix = 0;
+    int32_t  n_guaranteed  = 0;
+    int32_t  n_total       = 0;
+    bool     is_replay     = false;
 };
 
 enum llama_moe_verify_reject_reason : int32_t {
@@ -327,11 +336,10 @@ struct llama_moe_verify_tx_tracker {
     std::unordered_map<uint64_t, llama_moe_verify_submitted> detached_by_token;
     uint64_t                                                 next_token = 1;
 
-    // Arm (or clear) seq_id without overwriting other sequences' armed requests or submitted/detached owners.
-    // Returns a fresh monotonic non-zero token when armed (0 if cleared/invalid).
-    // If seq_id itself leaked an uncommitted prior round, pops it into `out_leaked` for explicit cancel(0).
-    uint64_t arm(int32_t seq_id, int32_t n_guaranteed, int32_t n_total,
-                 std::vector<llama_moe_verify_submitted> * out_leaked = nullptr) {
+    // Blocker #6: extended arm supporting both speculative verify (is_replay=false) and checkpoint replay
+    // (is_replay=true with leading already-accounted prefix rows [0..n_skip_prefix)).
+    uint64_t arm_ex(int32_t seq_id, int32_t n_skip_prefix, int32_t n_guaranteed, int32_t n_total, bool is_replay,
+                    std::vector<llama_moe_verify_submitted> * out_leaked = nullptr) {
         if (submitted.active && submitted.seq_id == seq_id) {
             if (out_leaked) { out_leaked->push_back(submitted); }
             submitted = {};
@@ -344,19 +352,28 @@ struct llama_moe_verify_tx_tracker {
                 ++it;
             }
         }
-        if (n_guaranteed >= 1 && n_total > n_guaranteed) {
+        const bool valid_verify = !is_replay && n_skip_prefix >= 0 && n_guaranteed >= 1 &&
+                n_skip_prefix + n_guaranteed < n_total;
+        const bool valid_replay = is_replay && n_skip_prefix >= 0 && n_guaranteed >= 1 &&
+                n_skip_prefix + n_guaranteed == n_total && (n_skip_prefix > 0 || n_guaranteed >= 2);
+        if (valid_verify || valid_replay) {
             const uint64_t tok = next_token++;
-            armed_by_seq[seq_id] = { tok, n_guaranteed, n_total };
+            armed_by_seq[seq_id] = { tok, n_skip_prefix, n_guaranteed, n_total, is_replay };
             return tok;
         }
         armed_by_seq.erase(seq_id);
         return 0;
     }
 
-    // Bind verification strictly to a complete single-ubatch, single-sequence decode.
-    // Explicitly rejects multi-ubatch decodes (`!single_ubatch_decode`) and multi-sequence ubatches,
-    // disarming participating sequences before emitting any verify node.
-    // Returns effective verified guaranteed prefix (> 0) and populates `out_pending` (with armed.token) iff eligible.
+    uint64_t arm(int32_t seq_id, int32_t n_guaranteed, int32_t n_total,
+                 std::vector<llama_moe_verify_submitted> * out_leaked = nullptr) {
+        return arm_ex(seq_id, 0, n_guaranteed, n_total, false, out_leaked);
+    }
+
+    // Bind verification/replay strictly to a complete single-ubatch, single-sequence decode.
+    // For checkpoint replay (`is_replay == true`), binds `out_pending` even for wide batches (> 8 rows or
+    // > 64 IDs) so host `copy()` / `og_serve()` snapshot + sequential accepted-only commit still run, while
+    // returning `n_guaranteed > 0` iff the batch ALSO fits `EXACT_VERIFY`.
     int32_t bind_ubatch(
             bool                         single_ubatch_decode,
             bool                         single_seq,
@@ -389,7 +406,29 @@ struct llama_moe_verify_tx_tracker {
         const llama_moe_verify_armed armed = it->second;
         armed_by_seq.erase(it);
 
-        if (!eligible_base || n_tokens != armed.n_total || armed.n_guaranteed < 1 || armed.n_guaranteed >= n_tokens ||
+        if (armed.is_replay) {
+            if (n_tokens != armed.n_total || armed.n_skip_prefix < 0 || armed.n_guaranteed < 1 ||
+                    armed.n_skip_prefix + armed.n_guaranteed != n_tokens || n_expert_used < 1) {
+                out_reject_reason = LLAMA_MOE_VR_OTHER;
+                return 0;
+            }
+            out_pending.active        = true;
+            out_pending.seq_id        = seq;
+            out_pending.token         = armed.token;
+            out_pending.n_skip_prefix = armed.n_skip_prefix;
+            out_pending.n_guaranteed  = armed.n_guaranteed;
+            out_pending.n_total       = armed.n_total;
+            out_pending.is_replay     = true;
+            const int64_t total_ids = (int64_t) n_tokens * n_expert_used;
+            if (eligible_base && n_tokens >= 2 && n_tokens <= 8 && total_ids <= GGML_MOE_OG_MAX_IDS &&
+                    vstage_slots > 0 && (min_live_slots < 0 || total_ids - vstage_slots <= min_live_slots)) {
+                return armed.n_guaranteed; // fits narrow EXACT_VERIFY
+            }
+            return 0; // wide replay executes via host copy()/og_serve() and reconciles sequentially at commit
+        }
+
+        if (!eligible_base || n_tokens != armed.n_total || armed.n_skip_prefix < 0 || armed.n_guaranteed < 1 ||
+                armed.n_skip_prefix + armed.n_guaranteed >= n_tokens ||
                 n_tokens < 2 || n_tokens > 8 || n_expert_used < 1) {
             out_reject_reason = LLAMA_MOE_VR_OTHER;
             return 0;
@@ -408,11 +447,13 @@ struct llama_moe_verify_tx_tracker {
             out_reject_reason = LLAMA_MOE_VR_OTHER;
             return 0;
         }
-        out_pending.active       = true;
-        out_pending.seq_id       = seq;
-        out_pending.token        = armed.token;
-        out_pending.n_guaranteed = armed.n_guaranteed;
-        out_pending.n_total      = armed.n_total;
+        out_pending.active        = true;
+        out_pending.seq_id        = seq;
+        out_pending.token         = armed.token;
+        out_pending.n_skip_prefix = armed.n_skip_prefix;
+        out_pending.n_guaranteed  = armed.n_guaranteed;
+        out_pending.n_total       = armed.n_total;
+        out_pending.is_replay     = false;
         return armed.n_guaranteed;
     }
 

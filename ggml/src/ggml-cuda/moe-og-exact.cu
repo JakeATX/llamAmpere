@@ -628,8 +628,9 @@ static __global__ void k_moe_og_exact_plan(
         if (ring->exact_ext_ptr != 0ULL) {
             ggml_moe_og_exact_ext * ext = (ggml_moe_og_exact_ext *) (uintptr_t) ring->exact_ext_ptr;
             const unsigned long long rslot = seq % GGML_MOE_OG_RING;
-            ext->rec[rslot].flags        = GGML_MOE_OG_REC_EXACT;
-            ext->rec[rslot].n_guaranteed = 0;
+            ext->rec[rslot].flags         = GGML_MOE_OG_REC_EXACT;
+            ext->rec[rslot].n_guaranteed  = 0;
+            ext->rec[rslot].n_skip_prefix = 0;
         }
     }
     __syncthreads();
@@ -1777,6 +1778,8 @@ static __global__ void k_moe_og_exact_verify_publish(
         int n_ids,
         int n_used,
         int n_guaranteed,
+        int n_skip_prefix,
+        int is_replay,
         int32_t * map_base,
         int row,
         int n_rows,
@@ -1860,8 +1863,9 @@ static __global__ void k_moe_og_exact_verify_publish(
         rec->n_slots = n_slots;
         if (ext_ok) {
             const unsigned long long rslot = seq % GGML_MOE_OG_RING;
-            ext->rec[rslot].flags        = GGML_MOE_OG_REC_VERIFY;
-            ext->rec[rslot].n_guaranteed = n_guaranteed;
+            ext->rec[rslot].flags         = GGML_MOE_OG_REC_VERIFY | (is_replay != 0 ? GGML_MOE_OG_REC_REPLAY : 0);
+            ext->rec[rslot].n_guaranteed  = n_guaranteed;
+            ext->rec[rslot].n_skip_prefix = n_skip_prefix;
         } else {
             if (*(volatile unsigned long long *) &ring->error == 0ULL) {
                 *(volatile unsigned long long *) &ring->error = seq;
@@ -2162,7 +2166,9 @@ void ggml_cuda_moe_og_exact_verify(ggml_backend_cuda_context & ctx, ggml_tensor 
     const int n_slots      = p[2];
     const int n_used       = p[3];
     const int timeout_ms   = p[4];
-    const int n_guaranteed = p[8] > 0 ? p[8] : 1;
+    const int n_guaranteed  = p[8] > 0 ? p[8] : 1;
+    const int n_skip_prefix = p[9] & 0xFFFF;
+    const int is_replay     = (p[9] & (1 << 16)) != 0 ? 1 : 0;
     int64_t ring_i = 0;
     memcpy(&ring_i, p + 6, sizeof(ring_i));
     auto * ring = (ggml_moe_og_ring *) (intptr_t) ring_i;
@@ -2192,6 +2198,8 @@ void ggml_cuda_moe_og_exact_verify(ggml_backend_cuda_context & ctx, ggml_tensor 
             n_ids,
             n_used,
             n_guaranteed,
+            n_skip_prefix,
+            is_replay,
             (int32_t *) map->data,
             row,
             n_rows,

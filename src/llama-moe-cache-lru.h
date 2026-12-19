@@ -498,12 +498,13 @@ struct moe_cache_lru {
     };
 
     struct verify_replay_step {
-        int32_t         ci           = -1;
-        bool            advance      = true;
-        int32_t         n_rows       = 0;
-        int32_t         n_guaranteed = 1;
-        int32_t         n_used       = 0;
-        const int32_t * ids          = nullptr;
+        int32_t         ci            = -1;
+        bool            advance       = true;
+        int32_t         n_rows        = 0;
+        int32_t         n_guaranteed  = 1;
+        int32_t         n_used        = 0;
+        const int32_t * ids           = nullptr;
+        int32_t         n_skip_prefix = 0; // Blocker #6: leading already-accounted prefix rows (never credited)
     };
 
     struct bank_reconcile_op {
@@ -568,7 +569,8 @@ struct moe_cache_lru {
     //   - Never touches CRF, last_use, or clock during verify execution.
     bool plan_verify(int32_t il, const int32_t * ids, int32_t n_ids, int32_t n_used, int32_t n_guaranteed,
             int32_t n_vstage, std::vector<fill> & fills, int32_t * out_slots, size_t & n_hit,
-            std::vector<std::pair<int32_t, int32_t>> * upd, llama_moe_og_verify_stats * vstats) {
+            std::vector<std::pair<int32_t, int32_t>> * upd, llama_moe_og_verify_stats * vstats,
+            int32_t n_skip_prefix = 0, bool is_replay = false) {
         fills.clear();
         n_hit = 0;
 
@@ -580,7 +582,7 @@ struct moe_cache_lru {
         int32_t * slots = slot_map[il];
         llama_moe_og_verify_entry entries[GGML_MOE_OG_MAX_IDS];
         const int32_t n_uniq = llama_moe_og_verify_classify(
-                ids, n_ids, n_used, n_expert, slots, n_slots, n_guaranteed, entries, GGML_MOE_OG_MAX_IDS);
+                ids, n_ids, n_used, n_expert, slots, n_slots, n_guaranteed, entries, GGML_MOE_OG_MAX_IDS, n_skip_prefix);
 
         for (int32_t i = 0; i < n_uniq; ++i) {
             seen[entries[i].expert] = seen_gen;
@@ -614,7 +616,10 @@ struct moe_cache_lru {
         }
 
         // B5: NEVER silently promote speculative-only misses into permanent cache slots on staging overflow.
-        if (n_spec_m > n_vstage) {
+        // For checkpoint replay (`is_replay == true`), there are zero speculative rows (only already-accounted
+        // prefix + accepted rows, and commit ALWAYS restores pre_snap before replaying accepted rows sequentially),
+        // so prefix misses may borrow temporary execution slots alongside accepted misses if total > n_vstage.
+        if (!is_replay && n_spec_m > n_vstage) {
             if (vstats) { vstats->stage_overflow += (uint64_t) (n_spec_m - n_vstage); }
             return false;
         }
@@ -622,17 +627,23 @@ struct moe_cache_lru {
         std::sort(guar_misses, guar_misses + n_guar_m);
         std::sort(spec_misses, spec_misses + n_spec_m);
 
-        // Prefer staging ALL misses (guaranteed + speculative) when total misses fit in n_vstage so permanent
-        // bank residency stays 100% untouched during verify execution. Borrow temporary permanent execution
-        // slots only for excess guaranteed misses on extreme cold rounds (reconciled against pre_snap at commit).
+        // Prefer staging ALL misses when total misses fit in n_vstage so permanent bank residency stays 100%
+        // untouched during verify/replay execution. Borrow temporary permanent execution slots only for excess
+        // misses on cold rounds (restored from pre_snap and reconciled cleanly at commit time).
         const int32_t n_total_m = n_guar_m + n_spec_m;
         const int32_t n_borrow  = n_total_m > n_vstage ? (n_total_m - n_vstage) : 0;
-        if (n_borrow > n_guar_m || n_hit + (size_t) n_borrow > (size_t) (n_slots - n_dead)) {
+        if ((!is_replay && n_borrow > n_guar_m) || n_hit + (size_t) n_borrow > (size_t) (n_slots - n_dead)) {
             return false;
         }
 
+        int32_t borrow_list[GGML_MOE_OG_MAX_IDS];
+        int32_t n_borrow_g = std::min(n_borrow, n_guar_m);
+        int32_t n_borrow_s = n_borrow - n_borrow_g;
+        for (int32_t i = 0; i < n_borrow_g; ++i) { borrow_list[i] = guar_misses[i]; }
+        for (int32_t i = 0; i < n_borrow_s; ++i) { borrow_list[n_borrow_g + i] = spec_misses[i]; }
+
         for (int32_t i = 0; i < n_borrow; ++i) {
-            const int32_t e = guar_misses[i];
+            const int32_t e = borrow_list[i];
             const int32_t s = victim(il);
             if (key_of[s] >= 0) {
                 const int32_t old_k = key_of[s];
@@ -655,10 +666,10 @@ struct moe_cache_lru {
 
         int32_t stage_list[GGML_MOE_OG_MAX_IDS];
         int32_t n_stage_list = 0;
-        for (int32_t i = n_borrow; i < n_guar_m; ++i) {
+        for (int32_t i = n_borrow_g; i < n_guar_m; ++i) {
             stage_list[n_stage_list++] = guar_misses[i];
         }
-        for (int32_t i = 0; i < n_spec_m; ++i) {
+        for (int32_t i = n_borrow_s; i < n_spec_m; ++i) {
             stage_list[n_stage_list++] = spec_misses[i];
         }
         std::sort(stage_list, stage_list + n_stage_list);
@@ -751,7 +762,9 @@ struct moe_cache_lru {
         const int32_t n_acc_clamped = std::max<int32_t>(0, n_accepted_rows);
         int32_t max_k = 0;
         for (size_t i = 0; i < n_steps; ++i) {
-            const int32_t k = std::clamp(n_acc_clamped, 0, steps[i].n_rows);
+            const int32_t pfx   = std::clamp(steps[i].n_skip_prefix, 0, steps[i].n_rows);
+            const int32_t avail = steps[i].n_rows - pfx;
+            const int32_t k     = std::clamp(n_acc_clamped, 0, avail);
             if (k > max_k) {
                 max_k = k;
             }
@@ -763,12 +776,14 @@ struct moe_cache_lru {
         for (int32_t r = 0; r < max_k; ++r) {
             for (size_t i = 0; i < n_steps; ++i) {
                 const verify_replay_step & st = steps[i];
-                const int32_t k = std::clamp(n_acc_clamped, 0, st.n_rows);
+                const int32_t pfx   = std::clamp(st.n_skip_prefix, 0, st.n_rows);
+                const int32_t avail = st.n_rows - pfx;
+                const int32_t k     = std::clamp(n_acc_clamped, 0, avail);
                 if (r >= k || st.ci < 0 || st.ci >= (int32_t) slot_map.size() ||
                         slot_map[st.ci] == nullptr || st.n_used <= 0 || st.ids == nullptr) {
                     continue;
                 }
-                const bool ok = plan(st.ci, st.ids + (size_t) r * st.n_used, (size_t) st.n_used,
+                const bool ok = plan(st.ci, st.ids + (size_t) (pfx + r) * st.n_used, (size_t) st.n_used,
                         /*n_tokens=*/1, st.n_used, /*n_zero=*/0, no_cpu,
                         dummy_fills, dummy_cpu, dummy_hit, st.advance, /*few_rows=*/0, nullptr);
                 GGML_ASSERT(ok && "accepted-only verify replay must fit live cache slots");
