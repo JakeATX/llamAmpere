@@ -3298,6 +3298,7 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
         else if (llama_moe_ram_tier_explicit())   { skip = "the RAM tier is explicit"; }
         else if (llama_moe_nvme_enabled())        { skip = "the NVMe tier is on"; }
         else if (!has_ot || n_gpu_layers <= 0)    { skip = "no host experts (--cpu-moe / -ot) or no GPU layers"; }
+        else if (n_gpu_layers < n_layer_all)      { skip = "partial -ngl (layers left on the CPU)"; }
         else if (devices.size() != 1)             { skip = "more than one device (use one card or -sm none)"; }
         if (skip) {
             if (!ml.no_alloc) {
@@ -3308,7 +3309,7 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
             // matches them by name: experts placed on the GPU and the MTP layer's on the GPU are not counted) plus the token embedding
             std::vector<std::regex> host_re;
             for (const auto * o = params.tensor_buft_overrides; o->pattern != nullptr; ++o) {
-                if (o->buft && ggml_backend_buft_is_host(o->buft)) {
+                if (o->buft && (ggml_backend_buft_is_host(o->buft) || strncmp(ggml_backend_buft_name(o->buft), "CPU", 3) == 0)) { // N3: CPU_REPACK is host memory too
                     host_re.emplace_back(o->pattern);
                 }
             }
@@ -3327,10 +3328,10 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
             if (const char * hv = getenv("LLAMA_NANO_OG_HEADROOM_GIB"); hv && hv[0]) {
                 char * end = nullptr;
                 const double g = strtod(hv, &end);
-                if (end != hv && *end == '\0' && g >= 0.0) {
+                if (end != hv && *end == '\0' && g >= 0.0 && g <= 1024.0) { // N5: no inf / overflow
                     headroom = (size_t) (g * 1073741824.0);
                 } else {
-                    LLAMA_LOG_WARN("%s: [NANOOG] LLAMA_NANO_OG_HEADROOM_GIB=%s is not a number >= 0: using the default %.1f GiB\n",
+                    LLAMA_LOG_WARN("%s: [NANOOG] LLAMA_NANO_OG_HEADROOM_GIB=%s is not a number in [0, 1024]: using the default %.1f GiB\n",
                             __func__, hv, headroom / 1073741824.0);
                 }
             }
