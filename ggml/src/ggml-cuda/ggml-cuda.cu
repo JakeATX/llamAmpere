@@ -29276,6 +29276,15 @@ static void * ggml_backend_cuda_reg_get_proc_address(ggml_backend_reg_t reg, con
     if (strcmp(name, "ggml_backend_cuda_keep_warm_stop") == 0) {
         return (void *)ggml_backend_cuda_keep_warm_stop;
     }
+    if (strcmp(name, "ggml_backend_cuda_nano_k1_diag") == 0) {
+        return (void *) +[](ggml_backend_t backend, int out_info[4]) -> bool {
+            if (backend == nullptr || !ggml_backend_is_cuda(backend) || out_info == nullptr) {
+                return false;
+            }
+            auto * cuda_ctx = static_cast<ggml_backend_cuda_context *>(backend->context);
+            return ggml_cuda_nano_hc_k1_diag(*cuda_ctx, out_info);
+        };
+    }
     return nullptr;
 }
 

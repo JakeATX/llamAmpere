@@ -88,6 +88,17 @@
 
 namespace {
 
+// Single source of truth for K=1 write_add engagement, alloc_deps, and graph-watch.
+// If GPU qualification on variants 13-15 shows cuBLAS K=1 arithmetic is non-reproducible,
+// setting this to 0 disables write_add AND its allocator dependencies while keeping dual_rms_norm.
+#ifndef GGML_CUDA_NANO_HC_WRITE_ADD_ENABLE
+#define GGML_CUDA_NANO_HC_WRITE_ADD_ENABLE 1
+#endif
+
+static inline bool nano_hc_write_add_enabled() {
+    return GGML_CUDA_NANO_HC_WRITE_ADD_ENABLE != 0;
+}
+
 static std::atomic<bool>    g_nano_tail_logged[GGML_CUDA_MAX_DEVICES];
 
 static bool nano_hc_rms_norm_vec_enabled() {
@@ -471,10 +482,11 @@ void ggml_cuda_nano_hc_tail_add_alloc_deps(const ggml_cgraph * cgraph,
             params == nullptr || params->add_alloc_dep == nullptr) {
         return;
     }
+    const bool allow_write_add = nano_hc_write_add_enabled();
     const bool allow_dual_norm = !nano_hc_rms_norm_vec_enabled();
     for (int i = 0; i < cgraph->n_nodes; ++i) {
         const ggml_tensor * node = cgraph->nodes[i];
-        if (node->op == GGML_OP_MUL_MAT) {
+        if (allow_write_add && node->op == GGML_OP_MUL_MAT) {
             const ggml_tensor * w     = nullptr;
             const ggml_tensor * u     = nullptr;
             const ggml_tensor * p_mix = nullptr;
@@ -515,7 +527,8 @@ void ggml_cuda_nano_hc_tail_add_alloc_deps(const ggml_cgraph * cgraph,
 
 int ggml_cuda_try_nano_hc_write_add(ggml_backend_cuda_context & ctx, const ggml_cgraph * cgraph, int i,
                                     ggml_cuda_nano_is_local_fn is_local) {
-    if (!ggml_cuda_nano_hc_tail_enabled() || !ctx.stream_context().concurrent_events.empty()) {
+    if (!ggml_cuda_nano_hc_tail_enabled() || !nano_hc_write_add_enabled() ||
+            !ctx.stream_context().concurrent_events.empty()) {
         return -1;
     }
 
@@ -625,6 +638,36 @@ int ggml_cuda_try_nano_dual_rms_norm(ggml_backend_cuda_context & ctx, const ggml
     return 3;
 }
 
+bool ggml_cuda_nano_hc_k1_diag(ggml_backend_cuda_context & ctx, int out_info[4]) {
+    if (out_info == nullptr) {
+        return false;
+    }
+    int rt_ver = 0;
+#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+    if (cudaRuntimeGetVersion(&rt_ver) != cudaSuccess) {
+        (void) cudaGetLastError();
+        rt_ver = CUDART_VERSION;
+    }
+    int blas_ver = 0;
+    cublasMath_t math_mode = CUBLAS_DEFAULT_MATH;
+    cublasHandle_t h = ctx.cublas_handle();
+    if (h != nullptr) {
+        (void) cublasGetVersion(h, &blas_ver);
+        (void) cublasGetMathMode(h, &math_mode);
+    }
+    out_info[0] = rt_ver;
+    out_info[1] = blas_ver;
+    out_info[2] = (int) math_mode;
+#else
+    GGML_UNUSED(ctx);
+    out_info[0] = rt_ver;
+    out_info[1] = 0;
+    out_info[2] = -1;
+#endif
+    out_info[3] = nano_hc_write_add_enabled() ? 1 : 0;
+    return true;
+}
+
 #ifdef USE_CUDA_GRAPH
 namespace {
 
@@ -633,7 +676,7 @@ static bool nano_hc_tail_node_watch_state(const ggml_cgraph * cgraph, int i, uin
     if (node == nullptr) {
         return false;
     }
-    if (node->op == GGML_OP_MUL_MAT && i + 1 < cgraph->n_nodes &&
+    if (nano_hc_write_add_enabled() && node->op == GGML_OP_MUL_MAT && i + 1 < cgraph->n_nodes &&
             cgraph->nodes[i + 1] != nullptr && cgraph->nodes[i + 1]->op == GGML_OP_ADD) {
         const ggml_tensor * w = node->src[0];
         if (w != nullptr && w->ne[0] == 1 && w->ne[1] == 3 && w->ne[2] == 1 && w->ne[3] == 1) {
