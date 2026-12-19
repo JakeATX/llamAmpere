@@ -535,7 +535,7 @@ public:
     std::string d1_counters_delta() { return d1 ? d1->summary_delta() : std::string(); }
 
     // fork (INKCACHEUX): a request finished; per-request cache line and heat save (no-op with the flags unset)
-    void moe_cache_verify(int32_t width, int32_t kept);
+    bool moe_cache_verify(int32_t root, int32_t width, int32_t kept);
     void moe_cache_request_end();
 
 private:

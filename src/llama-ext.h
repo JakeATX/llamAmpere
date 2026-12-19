@@ -181,8 +181,8 @@ LLAMA_API bool    llama_context_vgraph_enabled(const struct llama_context * ctx)
 // LLAMA_MOE_CACHE_HEAT_SAVE_S seconds). No-op without a MoE cache or with both unset.
 LLAMA_API void    llama_moe_cache_request_end(struct llama_context * ctx);
 
-// fork: kept == 0 starts a linear verify (width 0 clears it). After sampling, kept includes the root row.
-LLAMA_API void    llama_moe_cache_verify(struct llama_context * ctx, int32_t width, int32_t kept);
+// fork: width 0 resets the view and returns whether tracking is enabled. Register each linear span by batch index with kept 0, then report its kept count including the root.
+LLAMA_API bool    llama_moe_cache_verify(struct llama_context * ctx, int32_t root, int32_t width, int32_t kept);
 
 //
 // llama architecture queries

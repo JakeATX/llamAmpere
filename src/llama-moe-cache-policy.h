@@ -46,19 +46,23 @@
 
 struct ggml_tensor;
 
-// fork: a linear verify always consumes row zero. Masked routes retain their positions in the suffix.
+// fork: each row is its original batch index, or -1 for an already confirmed row (including each slot's root).
 struct llama_moe_verify_routes {
     int32_t layer;
     int32_t used;
     std::vector<int32_t> ids;
+    std::vector<int32_t> rows;
 
     template<typename F, typename T>
-    void accept(int32_t kept, int32_t experts, F promote, T tick) const {
-        if (used <= 0 || kept <= 1 || (size_t) kept > ids.size() / used) {
+    void accept(int32_t root, int32_t kept, int32_t experts, F promote, T tick) const {
+        if (used <= 0 || kept <= 1 || kept > 8 || root < 0 || ids.size() % used != 0 || rows.size() != ids.size() / used) {
             return;
         }
-        for (int32_t i = 1; i < kept; ++i) {
-            const int32_t * first = ids.data() + (size_t) i*used;
+        for (size_t i = 0; i < rows.size(); ++i) {
+            if (rows[i] <= root || rows[i] - root >= kept) {
+                continue;
+            }
+            const int32_t * first = ids.data() + i*used;
             for (int32_t j = 0; j < used; ++j) {
                 const int32_t e = first[j];
                 if (e >= 0 && e < experts && std::find(first, first + j, e) == first + j) {

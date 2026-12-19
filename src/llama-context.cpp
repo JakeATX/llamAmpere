@@ -14326,6 +14326,9 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
             b1->ubatch_home(b1_final_l0, true);
         }
 
+        if (moe_cache && ubatch.data) {
+            moe_cache->verify_batch(ubatch.data->batch_idxs);
+        }
         const int64_t t_compute0 = b1_mode == 1 ? ggml_time_us() : 0;
         const auto * res = (ubatch_abort || mtp_ig_prep_fail) ? nullptr :
                 process_ubatch(ubatch, ctx_type_to_graph_type(cparams.ctx_type), mctx.get(), status);
@@ -20950,16 +20953,12 @@ int32_t llama_get_loop_passes(const llama_context * ctx) {
 }
 
 // fork (INKCACHEUX): see llama-ext.h
-void llama_context::moe_cache_verify(int32_t width, int32_t kept) {
-    if (moe_cache) {
-        moe_cache->verify(width, kept);
-    }
+bool llama_context::moe_cache_verify(int32_t root, int32_t width, int32_t kept) {
+    return moe_cache && moe_cache->verify(root, width, kept);
 }
 
-void llama_moe_cache_verify(llama_context * ctx, int32_t width, int32_t kept) {
-    if (ctx) {
-        ctx->moe_cache_verify(width, kept);
-    }
+bool llama_moe_cache_verify(llama_context * ctx, int32_t root, int32_t width, int32_t kept) {
+    return ctx && ctx->moe_cache_verify(root, width, kept);
 }
 
 void llama_context::moe_cache_request_end() {
