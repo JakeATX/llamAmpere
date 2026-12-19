@@ -128,9 +128,9 @@ private:
         int32_t  bad_k = -1;
         int32_t  bad_v = 0;
         size_t   snap_diffs = 0;
-        int32_t  ids[GGML_MOE_OG_MAX_IDS] = {};
-        int32_t  table_slots[GGML_MOE_OG_MAX_IDS] = {};
-        int32_t  snap_slots[GGML_MOE_OG_MAX_IDS] = {};
+        int32_t  ids[GGML_MOE_OG_RECORD_IDS] = {};
+        int32_t  table_slots[GGML_MOE_OG_RECORD_IDS] = {};
+        int32_t  snap_slots[GGML_MOE_OG_RECORD_IDS] = {};
     };
     std::vector<int32_t> table;       // the device table as the GPU has it (after the answered changes)
     std::vector<int32_t> check_table;

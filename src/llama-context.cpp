@@ -7384,6 +7384,30 @@ int32_t llama_context::get_loop_passes() const {
     return std::clamp<int32_t>((int32_t) model.loop_passes_default(), lo, hi);
 }
 
+void llama_context::set_mtp_confidence(bool enabled) {
+    if (cparams.mtp_confidence != enabled) {
+        synchronize();
+        cparams.mtp_confidence = enabled;
+        sched_need_reserve = true;
+    }
+}
+
+float llama_context::get_mtp_confidence(int32_t i) {
+    synchronize();
+    output_reorder();
+    const int64_t row = output_resolve_row(i);
+    GGML_ASSERT(row >= 0 && (size_t) row < mtp_confidence.size);
+    return mtp_confidence.data[row];
+}
+
+void llama_mtp_set_confidence(llama_context * ctx, bool enabled) {
+    ctx->set_mtp_confidence(enabled);
+}
+
+float llama_mtp_get_confidence(llama_context * ctx, int32_t idx) {
+    return ctx->get_mtp_confidence(idx);
+}
+
 void llama_context::set_embeddings_nextn(bool value, bool masked) {
     LLAMA_LOG_DEBUG("%s: value = %d, masked = %d\n", __func__, value, masked);
 
@@ -14302,6 +14326,9 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
             b1->ubatch_home(b1_final_l0, true);
         }
 
+        if (moe_cache && ubatch.data) {
+            moe_cache->verify_batch(ubatch.data->batch_idxs);
+        }
         const int64_t t_compute0 = b1_mode == 1 ? ggml_time_us() : 0;
         const auto * res = (ubatch_abort || mtp_ig_prep_fail) ? nullptr :
                 process_ubatch(ubatch, ctx_type_to_graph_type(cparams.ctx_type), mctx.get(), status);
@@ -14426,6 +14453,12 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
             const int64_t expected_w = cparams.mtp_chain_top_k > 0 ? LLAMA_MTP_CHAIN_ROW(cparams.mtp_chain_top_k) : 2;
             GGML_ASSERT(t_logits->ne[0] == expected_w && t_logits->ne[1] == n_outputs &&
                     "MTP chain graph output shape mismatch");
+        }
+        if (cparams.mtp_confidence && n_outputs > 0) {
+            auto * conf = res->t_mtp_conf;
+            GGML_ASSERT(conf && ggml_nelements(conf) == n_outputs && n_outputs_prev + n_outputs <= mtp_confidence.size);
+            auto * backend = ggml_backend_sched_get_tensor_backend(sched.get(), conf);
+            ggml_backend_tensor_get_async(backend, conf, mtp_confidence.data + n_outputs_prev, 0, ggml_nbytes(conf));
         }
         const bool raw_logits_copied = logits.data && t_logits && n_outputs > 0 &&
                 (cparams.mtp_chain || needs_raw_logits(ubatch, sampling.samplers));
@@ -14951,6 +14984,7 @@ uint32_t llama_context::output_reserve(int32_t n_outputs, int32_t n_tokens) {
 
     size_t backend_float_count        = 0;
     size_t backend_token_count        = 0;
+    mtp_confidence.size = cparams.mtp_confidence ? (size_t) n_outputs_max : 0;
     size_t embd_layer_inp_float_count = 0;
 
     // A real target batch invalidates its previous outputs. The MTP helper has already
@@ -15005,7 +15039,7 @@ uint32_t llama_context::output_reserve(int32_t n_outputs, int32_t n_tokens) {
     const size_t prev_size = buf_output ? ggml_backend_buffer_get_size(buf_output.get()) : 0;
     const size_t sampling_size = backend_float_count * sizeof(float) + backend_token_count * sizeof(llama_token);
     const size_t new_size  =
-        (logits.size + embd.size + embd_nextn.size + embd_layer_inp_float_count) * sizeof(float) +
+        (logits.size + embd.size + embd_nextn.size + mtp_confidence.size + embd_layer_inp_float_count) * sizeof(float) +
         (output_buffer_reuse ? 0 : sampling_size);
 
     const size_t prev_size_sampling = buf_sampling ? ggml_backend_buffer_get_size(buf_sampling.get()) : 0;
@@ -15104,6 +15138,9 @@ uint32_t llama_context::output_reserve(int32_t n_outputs, int32_t n_tokens) {
     embd_nextn = has_embd_nextn ? buffer_view<float>{ (float *) (base + offset), embd_nextn.size } :
                                   buffer_view<float>{ nullptr, 0 };
     offset += embd_nextn.size * sizeof(float);
+
+    mtp_confidence.data = cparams.mtp_confidence ? (float *) (base + offset) : nullptr;
+    offset += mtp_confidence.size * sizeof(float);
 
     for (uint32_t il = 0; il < embd_layer_inp.size(); ++il) {
         if (cparams.embeddings_layer_inp[il] && need_host_layer_inp) {
@@ -15239,6 +15276,9 @@ void llama_context::output_reorder() {
             d1->swap_rows((int64_t) i0, (int64_t) i1); // [D1] h, row state and read flag follow their logits row
         }
 
+        if (mtp_confidence.data) {
+            std::swap(mtp_confidence.data[i0], mtp_confidence.data[i1]);
+        }
         if (logits_ref.size() >= (std::max(i0, i1) + 1) * n_vocab) {
             for (uint64_t k = 0; k < n_vocab; k++) {
                 std::swap(logits_ref[i0 * n_vocab + k], logits_ref[i1 * n_vocab + k]);
@@ -20913,6 +20953,14 @@ int32_t llama_get_loop_passes(const llama_context * ctx) {
 }
 
 // fork (INKCACHEUX): see llama-ext.h
+bool llama_context::moe_cache_verify(int32_t root, int32_t width, int32_t kept) {
+    return moe_cache && moe_cache->verify(root, width, kept);
+}
+
+bool llama_moe_cache_verify(llama_context * ctx, int32_t root, int32_t width, int32_t kept) {
+    return ctx && ctx->moe_cache_verify(root, width, kept);
+}
+
 void llama_context::moe_cache_request_end() {
     if (moe_cache) {
         moe_cache->request_end();

@@ -1253,6 +1253,8 @@ static bool common_params_parse_ex(int argc, char ** argv, common_params_context
     // parse all CLI args now, so that -hf is available below for remote preset resolution
     params.moe_cache.parse_layer = 2;
     parse_cli_args();
+    const auto p_min_opt = arg_to_options.find("--spec-draft-p-min");
+    params.speculative.draft.p_min_cli = p_min_opt != arg_to_options.end() && explicit_options.count(p_min_opt->second.first);
 
     if (!(2 <= params.agent_loop_warn && params.agent_loop_warn <= params.agent_loop_block && params.agent_loop_block <= 64)) {
         throw std::invalid_argument(string_format(
@@ -6515,7 +6517,7 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
     ).set_spec().set_examples({LLAMA_EXAMPLE_SPECULATIVE, LLAMA_EXAMPLE_SERVER, LLAMA_EXAMPLE_CLI}).set_env("LLAMA_ARG_SPEC_DRAFT_P_SPLIT"));
     add_opt(common_arg(
         {"--spec-draft-p-min", "--draft-p-min"}, "P",
-        string_format("minimum speculative decoding probability (greedy) (default: %.2f)", (double)params.speculative.draft.p_min),
+        string_format("stop before a draft below this probability (Nano MTP uses full-vocabulary top-1, 0 disables, default: %.2f)", (double)params.speculative.draft.p_min),
         [](common_params & params, const std::string & value) {
             params.speculative.draft.p_min = std::stof(value);
             params.speculative.user_set |= COMMON_PARAMS_SPECULATIVE_USER_DRAFT_P_MIN;

@@ -181,6 +181,9 @@ LLAMA_API bool    llama_context_vgraph_enabled(const struct llama_context * ctx)
 // LLAMA_MOE_CACHE_HEAT_SAVE_S seconds). No-op without a MoE cache or with both unset.
 LLAMA_API void    llama_moe_cache_request_end(struct llama_context * ctx);
 
+// fork: width 0 resets the view and returns whether tracking is enabled. Register each linear span by batch index with kept 0, then report its kept count including the root.
+LLAMA_API bool    llama_moe_cache_verify(struct llama_context * ctx, int32_t root, int32_t width, int32_t kept);
+
 //
 // llama architecture queries
 //
@@ -314,6 +317,10 @@ LLAMA_API std::vector<ggml_backend_buffer_t> llama_memory_get_buffers(const llam
 // Turn the KV cache attention rotation on or off for the contexts created from this model.
 // Useful for testing purposes.
 LLAMA_API void llama_model_set_attn_rot(struct llama_model * model, bool value);
+
+// fork: full-vocabulary confidence for sequential Nano MTP drafting.
+LLAMA_API void  llama_mtp_set_confidence(struct llama_context * ctx, bool enabled);
+LLAMA_API float llama_mtp_get_confidence(struct llama_context * ctx, int32_t idx);
 
 // llama_set_embeddings_nextn, llama_set_nextn_layer_offset: declared in llama.h since the v1.0 merge
 

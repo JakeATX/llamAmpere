@@ -1,6 +1,9 @@
 #pragma once
 
 #include "ggml-backend.h"
+#ifdef LLAMA_MOE_CACHE_TEST
+#include "llama.h"
+#endif
 
 #include <functional>
 #include <map>
@@ -21,6 +24,9 @@ public:
     llama_moe_cache(const llama_model & model, bool no_alloc, const std::vector<ggml_backend_t> & backends, const std::vector<ggml_backend_buffer_type_t> & bufts, size_t size, float cpu_share, bool ploan = false, int32_t moe_prefetch = 0,
                     const std::vector<std::pair<ggml_backend_dev_t, size_t>> & dev_budgets = {});
     ~llama_moe_cache();
+#ifdef LLAMA_MOE_CACHE_TEST
+    static LLAMA_API bool test_rejected_resize();
+#endif
 
     // the device that caches layer il
     ggml_backend_t backend(int32_t il) const;
@@ -112,12 +118,17 @@ public:
     // (LLAMA_MOE_CACHE_REQ_STATS line, LLAMA_MOE_CACHE_HEAT periodic save). Both are no-ops with the flags unset.
     void   window_end();
     bool   boundary() const;
+    bool   verify(int32_t root, int32_t width, int32_t kept);
+    void   verify_batch(const std::vector<int32_t> & indices);
     void   request_end();
     // fork (ONEGRAPH, LLAMA_MOE_ONEGRAPH=1, llama-moe-onegraph.h): the GPU-side lookup of layer il for a decode ubatch
     // (<= 8 rows), nullptr when it is off or does not apply; og_prepare() runs before every graph of the context.
     ggml_tensor * og_slots(ggml_context * ctx, ggml_tensor * ids, int32_t il, int64_t n_tokens, int64_t n_expert_used) const;
     ggml_tensor * og_prefetch(ggml_context * ctx, ggml_tensor * pred_ids, int32_t tgt_il) const;
     bool          og_prefetch_active() const;
+    int32_t       og_id_limit() const;
+    bool          og_nano_enabled() const;
+    bool          og_early_demand() const;
     int32_t       og_prefetch_k() const;
     void          og_prepare();
     void          og_check_result(); // fork (ONEGRAPH): abort on a timed-out lookup before results are read

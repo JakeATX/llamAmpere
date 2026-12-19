@@ -282,7 +282,7 @@ llm_graph_input_nc_idx * llm_build_nemochonk_base::build_inp_nc_idx(const llama_
 // (consumed and cleared by build_latent_moe, so a graph never reuses another graph's tensor). Graphs are built on one thread.
 static thread_local ggml_tensor * nanopf_logits = nullptr;
 
-ggml_tensor * llm_build_nemochonk_base::build_latent_moe(ggml_tensor * x, ggml_tensor * routed, int il) {
+ggml_tensor * llm_build_nemochonk_base::build_latent_moe(ggml_tensor * const & x, ggml_tensor * routed, int il) {
     const auto & l = model.layers[il];
 
     ggml_tensor * logits = nanopf_logits;
@@ -602,17 +602,32 @@ llama_model_nemochonk::graph::graph(const llm_graph_params & params) :
                 ggml_build_forward_expand(gf, pf_node);
             }
         }
-        if (hparams.is_recr(il)) {
-            cur = build_gdp(inp->get_recr(), cur, il);
+        auto attention = [&] {
+            if (hparams.is_recr(il)) {
+                cur = build_gdp(inp->get_recr(), cur, il);
+            } else {
+                auto * q = ggml_reshape_3d(ctx0, build_lora_mm(l.wq, cur), n_embd_head_k, n_head, n_tokens);
+                auto * k = ggml_reshape_3d(ctx0, build_lora_mm(l.wk, cur), n_embd_head_k, hparams.n_head_kv(il), n_tokens);
+                auto * v = ggml_reshape_3d(ctx0, build_lora_mm(l.wv, cur), n_embd_head_v, hparams.n_head_kv(il), n_tokens);
+                cur = build_dsa(inp->get_attn(), mctx_hyb, inp_idx, cur, q, k, v, il);
+            }
+            write(l.hc_attn_mix, l.hc_attn_write, cur);
+            if (l.ffn_norm) {
+                cur = read(l.hc_ffn_read, l.ffn_norm, il);
+            }
+        };
+        if (shortcut && l.ffn_norm && moe_cache && moe_cache->og_early_demand() && !cparams.cb_eval &&
+                !moe_stream && n_tokens > 0 && n_tokens <= 8 && n_tokens*hparams.n_expert_used(il) <= moe_cache->og_id_limit() &&
+                cparams.ctx_type == LLAMA_CONTEXT_TYPE_DEFAULT) {
+            // The shared expert reads cur after attention. The router and routed projections only need shortcut.
+            moe_overlap = [&] {
+                attention();
+                ggml_build_forward_expand(gf, cur);
+            };
         } else {
-            auto * q = ggml_reshape_3d(ctx0, build_lora_mm(l.wq, cur), n_embd_head_k, n_head, n_tokens);
-            auto * k = ggml_reshape_3d(ctx0, build_lora_mm(l.wk, cur), n_embd_head_k, hparams.n_head_kv(il), n_tokens);
-            auto * v = ggml_reshape_3d(ctx0, build_lora_mm(l.wv, cur), n_embd_head_v, hparams.n_head_kv(il), n_tokens);
-            cur = build_dsa(inp->get_attn(), mctx_hyb, inp_idx, cur, q, k, v, il);
+            attention();
         }
-        write(l.hc_attn_mix, l.hc_attn_write, cur);
         if (l.ffn_norm) {
-            cur = read(l.hc_ffn_read, l.ffn_norm, il);
             if (shortcut) {
                 nanopf_logits = logits_early;
                 cur = build_latent_moe(cur, shortcut, il);

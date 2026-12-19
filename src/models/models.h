@@ -3040,7 +3040,7 @@ struct llm_build_nemochonk_base : public llm_build_delta_net_base {
             llm_graph_input_nc_idx * inp_idx, ggml_tensor * x, ggml_tensor * q, ggml_tensor * k, ggml_tensor * v, int il);
 
     // shortcut latent MoE: the router and the latent projection read `routed` (the shortcut), the shared expert reads x
-    ggml_tensor * build_latent_moe(ggml_tensor * x, ggml_tensor * routed, int il);
+    ggml_tensor * build_latent_moe(ggml_tensor * const & x, ggml_tensor * routed, int il);
 
     // linear attention with n_upd updates per token (see delta-net-base.cpp: build_recurrent_attn_upd)
     ggml_tensor * build_gdp(llm_graph_input_rs * inp, ggml_tensor * x, int il);

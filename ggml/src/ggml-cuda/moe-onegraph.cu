@@ -66,7 +66,7 @@ static __device__ __forceinline__ unsigned long long og_now_ns() {
     return t;
 }
 
-// kernel 1: one block of GGML_MOE_OG_MAX_IDS threads
+// kernel 1: one block with at least one thread per route
 static __global__ void k_moe_og_publish(const int32_t * __restrict__ ids, int n_ids, int n_used, const int32_t * map_row,
         int row, int n_expert, int n_slots, unsigned long long * ctrl, ggml_moe_og_ring * ring, int layer,
         int32_t * __restrict__ out, unsigned long long timeout_ns) {
@@ -354,6 +354,7 @@ static __global__ void k_moe_og_pf_submit_f32(const float * __restrict__ scores,
 
 // kernel 2: the answer's copies (all blocks), then the map changes and the slots (block 0). The answer is read once
 // per block into shared memory (each read of host memory is a PCIe round trip).
+template<bool batched>
 static __global__ void k_moe_og_apply(const int32_t * __restrict__ ids, int n_ids, int32_t * map, int row, int n_expert,
         int n_slots, const unsigned long long * ctrl, const ggml_moe_og_ring * ring, int32_t * __restrict__ out) {
     __shared__ unsigned long long s_copy[GGML_MOE_OG_MAX_COPY*3];
@@ -373,8 +374,17 @@ static __global__ void k_moe_og_apply(const int32_t * __restrict__ ids, int n_id
     __syncthreads();
     const int n_copy = s_n[0], n_upd = s_n[1];
     const unsigned long long * c64 = (const unsigned long long *) rec->copy;
-    for (int i = t; i < n_copy*3; i += blockDim.x) {
-        s_copy[i] = c64[i];
+    const int stripes = batched ? max(1, min(n_copy, (int) gridDim.x)) : 1;
+    const int stripe = blockIdx.x % stripes;
+    if (batched) {
+        const int c = stripe + t / 3 * stripes;
+        if (c < n_copy) {
+            s_copy[3*c + t%3] = c64[3*c + t%3];
+        }
+    } else {
+        for (int i = t; i < n_copy*3; i += blockDim.x) {
+            s_copy[i] = c64[i];
+        }
     }
     if (blockIdx.x == 0) {
         const int * u32 = (const int *) rec->upd;
@@ -385,9 +395,10 @@ static __global__ void k_moe_og_apply(const int32_t * __restrict__ ids, int n_id
     __syncthreads();
 
     // each copy is split over the blocks, 16 bytes per thread and step when aligned
-    const size_t step = (size_t) gridDim.x*blockDim.x;
-    const size_t i0   = (size_t) blockIdx.x*blockDim.x + t;
-    for (int c = 0; c < n_copy; ++c) {
+    // Stripe the grid over descriptors. Each stripe covers one whole range before taking another.
+    const size_t step = (size_t) ((gridDim.x - 1 - stripe) / stripes + 1) * blockDim.x;
+    const size_t i0   = (size_t) (blockIdx.x / stripes) * blockDim.x + t;
+    for (int c = stripe; c < n_copy; c += stripes) {
         const char * src = (const char *) (uintptr_t) s_copy[3*c + 0];
         char       * dst = (char *) (uintptr_t) s_copy[3*c + 1];
         const size_t bytes = (size_t) s_copy[3*c + 2];
@@ -456,6 +467,20 @@ static __global__ void k_moe_og_apply(const int32_t * __restrict__ ids, int n_id
     }
 }
 
+// A scheduler split before the view, or a different first consumer, requires a synchronous lookup.
+int ggml_cuda_moe_og_join(ggml_cgraph * graph, int i) {
+    const auto * slots = ggml_graph_node(graph, i);
+    for (int j = i + 1; j < ggml_graph_n_nodes(graph); ++j) {
+        const auto * node = ggml_graph_node(graph, j);
+        for (const auto * src : node->src) {
+            if (src == slots) {
+                return node->op == GGML_OP_RESHAPE && node->src[0] == slots && node->src[1] == slots->src[0] ? j : -1;
+            }
+        }
+    }
+    return -1;
+}
+
 bool ggml_cuda_moe_og_supported(const ggml_tensor * op) {
     const ggml_tensor * ids = op->src[0];
     const ggml_tensor * map = op->src[1];
@@ -466,7 +491,7 @@ bool ggml_cuda_moe_og_supported(const ggml_tensor * op) {
     if (op_mode == 1 && ids->type == GGML_TYPE_F32) {
         return ids->ne[0] == map->ne[0] && ids->ne[0] <= 512 && ids->ne[1] >= 1 && ids->ne[1] <= 8 && ids->ne[2] == 1 && ids->ne[3] == 1;
     }
-    return ids->type == GGML_TYPE_I32 && ggml_nelements(ids) <= GGML_MOE_OG_MAX_IDS;
+    return ids->type == GGML_TYPE_I32 && ggml_nelements(ids) <= (op_mode == 1 ? GGML_MOE_OG_MAX_IDS : GGML_MOE_OG_RECORD_IDS);
 }
 
 static std::mutex og_pf_start_mutex;
@@ -659,11 +684,18 @@ void ggml_cuda_moe_og_slots(ggml_backend_cuda_context & ctx, ggml_tensor * dst) 
     const unsigned long long timeout_ns = (unsigned long long) (timeout_ms > 0 ? timeout_ms : 10000) * 1000000ULL;
 
     int32_t * map_base = (int32_t *) map->data;
-    k_moe_og_publish<<<1, GGML_MOE_OG_MAX_IDS, 0, ctx.stream()>>>((const int32_t *) ids->data, n_ids, n_used, map_row, row, n_expert,
+    const int threads = n_ids > GGML_MOE_OG_MAX_IDS ? GGML_MOE_OG_RECORD_IDS : GGML_MOE_OG_MAX_IDS;
+    k_moe_og_publish<<<1, threads, 0, ctx.stream()>>>((const int32_t *) ids->data, n_ids, n_used, map_row, row, n_expert,
         n_slots, (unsigned long long *) ctrl->data, ring, layer, (int32_t *) dst->data, timeout_ns);
     CUDA_CHECK(cudaGetLastError());
-    k_moe_og_apply<<<64, 128, 0, ctx.stream()>>>((const int32_t *) ids->data, n_ids, map_base, row, n_expert, n_slots,
-        (const unsigned long long *) ctrl->data, ring, (int32_t *) dst->data);
+    if (op_mode == GGML_MOE_OG_EARLY) {
+        static_assert(3*((GGML_MOE_OG_MAX_COPY + 63)/64) <= 128, "one thread per descriptor word");
+        k_moe_og_apply<true><<<64, 128, 0, ctx.stream()>>>((const int32_t *) ids->data, n_ids, map_base, row, n_expert, n_slots,
+            (const unsigned long long *) ctrl->data, ring, (int32_t *) dst->data);
+    } else {
+        k_moe_og_apply<false><<<64, 128, 0, ctx.stream()>>>((const int32_t *) ids->data, n_ids, map_base, row, n_expert, n_slots,
+            (const unsigned long long *) ctrl->data, ring, (int32_t *) dst->data);
+    }
     CUDA_CHECK(cudaGetLastError());
 }
 

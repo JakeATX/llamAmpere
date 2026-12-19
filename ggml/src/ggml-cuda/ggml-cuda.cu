@@ -215,6 +215,7 @@
 #include "ggml-cuda/head2.cuh"
 #include "ggml-cuda/hotcold-head.cuh"
 #include "ggml-cuda/moe-onegraph.cuh"
+#include "ggml-moe-onegraph.h"
 #include "ggml-cuda/elastic-buf.cuh"
 #include "ggml-cuda/prefill-glue.cuh"
 #include "ggml-cuda/dspine-ops.cuh"
@@ -21121,6 +21122,7 @@ static int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph 
                           __func__, node->name, nodes_to_skip);
 #endif
             ggml_cuda_op_gated_delta_net_fused_cache(*cuda_ctx, node, fused_state_cpy);
+            cuda_ctx->fusion_stats.gdn_cache_store++;
             return nodes_to_skip;
         }
     }
@@ -24233,11 +24235,23 @@ static bool ggml_cuda_graph_evaluate_and_capture(
             }
 #endif
 
+            // fork: both banks share the ordered copy stream and a single join before either slot view is consumed.
+            int demand_join = INT_MAX;
+            auto finish_demand = [&] {
+                if (demand_join != INT_MAX) {
+                    CUDA_CHECK(cudaStreamWaitEvent(cuda_ctx->stream(cuda_ctx->device, 0), cuda_ctx->moe_demand_events->join_events[0], 0));
+                    cuda_ctx->fusion_stats.moe_og_join++;
+                    demand_join = INT_MAX;
+                }
+            };
             for (int i = 0; i < cgraph->n_nodes; i++) {
                 ggml_tensor * node = cgraph->nodes[i];
+                if (i >= demand_join) {
+                    finish_demand();
+                }
 #ifdef USE_CUDA_GRAPH
                 if (((i >= chunk_next && i + 32 <= cgraph->n_nodes) || (lsa_cut && ggml_cuda_lsa_ahead_cut_at(cgraph, i))) &&
-                        !is_concurrent_event_active && shexp_state == 0 && cuda_ctx->curr_stream_no == 0) {
+                        demand_join == INT_MAX && !is_concurrent_event_active && shexp_state == 0 && cuda_ctx->curr_stream_no == 0) {
                     const int cut = ggml_cuda_graph_capture_cut_ok(cuda_ctx->stream());
                     if (cut < 0) {
                         chunk_graph->chunk_state = -1;  // a side stream is open here: this graph stays whole from now on
@@ -24322,7 +24336,7 @@ static bool ggml_cuda_graph_evaluate_and_capture(
 #ifdef USE_CUDA_GRAPH
                 // [Q4S-FCHUNK] cut between completed joins above and any new side-stream fork below
                 if (fchunk_active && i + 32 <= cgraph->n_nodes &&
-                        !is_concurrent_event_active && shexp_state == 0 && cuda_ctx->curr_stream_no == 0) {
+                        demand_join == INT_MAX && !is_concurrent_event_active && shexp_state == 0 && cuda_ctx->curr_stream_no == 0) {
                     const size_t target_cuda = ggml_cuda_q4s_fchunk_target(n_chunk_cut);
                     const int cut = ggml_cuda_q4s_fchunk_capture_cut_ok(cuda_ctx->stream(), target_cuda, nullptr);
                     if (cut < 0) {
@@ -24361,6 +24375,7 @@ static bool ggml_cuda_graph_evaluate_and_capture(
                 if (!shexp_runs.empty()) {
                     const int dev = cuda_ctx->device;
                     if (shexp_state == 0 && shexp_next < shexp_runs.size() && i >= shexp_runs[shexp_next].begin) {
+                        finish_demand(); // this fork must inherit the wait if its chain crosses the slot view
                         shexp_cur = &shexp_runs[shexp_next++];
                         GGML_ASSERT(i == shexp_cur->begin && "GGML_CUDA_SHEXP_SIDE: a fused launch crossed the start of a shared-expert chain");
                         CUDA_CHECK(cudaEventRecord(shexp_ev0, cuda_ctx->stream()));
@@ -24381,6 +24396,7 @@ static bool ggml_cuda_graph_evaluate_and_capture(
                 } else if (shexp_next < shexp_runs.size()) {
                     fusion_graph.n_nodes = shexp_runs[shexp_next].begin;
                 }
+                fusion_graph.n_nodes = std::min(fusion_graph.n_nodes, demand_join);
                 if (head_topk_plan.active) {
                     if (i < head_topk_plan.head_idx) {
                         fusion_graph.n_nodes = std::min(fusion_graph.n_nodes, head_topk_plan.head_idx);
@@ -24653,6 +24669,34 @@ static bool ggml_cuda_graph_evaluate_and_capture(
                             ink_pfconv_plan, head_topk_plan, pf_on);
                 }
                 int qgf_skip = 0;
+                if (!ok && node->op == GGML_OP_MOE_OG_SLOTS) {
+                    int join = -1;
+                    if (node->op_params[5] == GGML_MOE_OG_EARLY && cuda_ctx->curr_stream_no == 0 &&
+                            !should_launch_concurrent_events && stream_ctx.concurrent_events.empty() && shexp_state == 0) {
+                        join = ggml_cuda_moe_og_join(cgraph, i);
+                    }
+                    if (join > i) {
+                        auto & events = cuda_ctx->moe_demand_events;
+                        if (!events) {
+                            events.reset(new ggml_cuda_concurrent_event(1));
+                        }
+                        const int side = GGML_CUDA_MAX_STREAMS - 1;
+                        CUDA_CHECK(cudaEventRecord(events->fork_event, cuda_ctx->stream()));
+                        cuda_ctx->curr_stream_no = side;
+                        CUDA_CHECK(cudaStreamWaitEvent(cuda_ctx->stream(), events->fork_event, 0));
+                        ggml_cuda_moe_og_slots(*cuda_ctx, node);
+                        CUDA_CHECK(cudaEventRecord(events->join_events[0], cuda_ctx->stream()));
+                        cuda_ctx->curr_stream_no = 0;
+                        cuda_ctx->fusion_stats.moe_og_async++;
+                        demand_join = std::min(demand_join, join);
+                        ok = true;
+                    } else {
+                        if (node->op_params[5] == GGML_MOE_OG_EARLY) {
+                            cuda_ctx->fusion_stats.moe_og_fallback++;
+                        }
+                        finish_demand();
+                    }
+                }
                 if (!ok) {
                     ggml_cuda_q4_qsa_gate_fuse_scope qgf_scope;
                     if (node->op == GGML_OP_FLASH_ATTN_EXT && !head2_nofuse && !ggml_cuda_fusion_disabled() &&
@@ -24697,6 +24741,7 @@ static bool ggml_cuda_graph_evaluate_and_capture(
                     ggml_cuda_q4p_ew_conv_check_ready(*cuda_ctx, ew_conv_plan, i);
                 }
             }
+            finish_demand();
             // [BC-252] once: on the first graph with fusion-aware joins, how many of them kept [MOECOMBINE]
             for (const auto & r : shexp_runs) {
                 shexp_comb_runs += r.prompt && r.comb_end >= 0;
@@ -27673,6 +27718,18 @@ int64_t ggml_backend_cuda_fusion_count(ggml_backend_t backend, const char * name
     }
     if (strcmp(name, "norm_mrope") == 0) {
         return ggml_cuda_norm_mrope_count();
+    }
+    if (strcmp(name, "moe_og_async") == 0) {
+        return ctx->fusion_stats.moe_og_async;
+    }
+    if (strcmp(name, "moe_og_join") == 0) {
+        return ctx->fusion_stats.moe_og_join;
+    }
+    if (strcmp(name, "moe_og_fallback") == 0) {
+        return ctx->fusion_stats.moe_og_fallback;
+    }
+    if (strcmp(name, "gdn_cache_store") == 0) {
+        return ctx->fusion_stats.gdn_cache_store;
     }
     if (strcmp(name, "gdn_state_read") == 0) {
         return ctx->fusion_stats.gdn_state_read;

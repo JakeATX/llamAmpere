@@ -1669,6 +1669,7 @@ struct llm_graph_params {
             cparams.embeddings              == other.cparams.embeddings              &&
             cparams.embeddings_nextn        == other.cparams.embeddings_nextn        &&
             cparams.embeddings_nextn_masked == other.cparams.embeddings_nextn_masked &&
+            cparams.mtp_confidence          == other.cparams.mtp_confidence          &&
             cparams.mtp_chain               == other.cparams.mtp_chain               &&
             cparams.mtp_chain_merge         == other.cparams.mtp_chain_merge         &&
             cparams.mtp_chain_top_k         == other.cparams.mtp_chain_top_k         &&
@@ -1751,6 +1752,7 @@ public:
     ggml_tensor * t_inp_tokens  = nullptr;
     ggml_tensor * t_inp_embd    = nullptr; // [n_embd_inp, n_tokens]
     ggml_tensor * t_logits      = nullptr;
+    ggml_tensor * t_mtp_conf    = nullptr;
     ggml_tensor * t_logits_ref  = nullptr; // opt-in LoopCD-Logits reference pass logits
     ggml_tensor * t_embd        = nullptr;
     ggml_tensor * t_embd_pooled = nullptr;
@@ -2046,6 +2048,9 @@ struct llm_graph_context {
     mutable llama_expmix_bank moe_split;
     // [B2] static 2-bucket fixed-stride hot/cold expert split (llama-moe-bucket.h); consumed by build_moe_ffn
     mutable llama_moe_bucket_split moe_bucket;
+    // fork: expand independent attention between demand lookups and their consumers.
+    mutable std::function<void()> moe_overlap;
+    mutable ggml_tensor * moe_bucket_slots = nullptr;
     mutable bool          moe_defer_reduce     = false;
     mutable bool          moe_last_ep2         = false; // true if the last deferred-reduce build_moe_ffn ran under EP2
     mutable bool          moe_b1_bypass        = false; // [B1] hot bank call inside the routing phase: compute it now
@@ -2241,7 +2246,8 @@ struct llm_graph_context {
                     bool   cpu_part,
                      int   il,
              ggml_tensor * weights = nullptr,
-                    bool   allow_ssd_skip = false) const;
+                    bool   allow_ssd_skip = false,
+                    bool   early_only = false) const;
 
     //
     // inputs

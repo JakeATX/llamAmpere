@@ -37,6 +37,7 @@
 
 #include "llama.h"
 
+#include <algorithm>
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
@@ -44,6 +45,34 @@
 #include <vector>
 
 struct ggml_tensor;
+
+// fork: each row is its original batch index, or -1 for an already confirmed row (including each slot's root).
+struct llama_moe_verify_routes {
+    int32_t layer;
+    int32_t used;
+    std::vector<int32_t> ids;
+    std::vector<int32_t> rows;
+
+    template<typename F, typename T>
+    void accept(int32_t root, int32_t kept, int32_t experts, F promote, T tick) const {
+        if (used <= 0 || kept <= 1 || kept > 8 || root < 0 || ids.size() % used != 0 || rows.size() != ids.size() / used) {
+            return;
+        }
+        for (size_t i = 0; i < rows.size(); ++i) {
+            if (rows[i] <= root || rows[i] - root >= kept) {
+                continue;
+            }
+            const int32_t * first = ids.data() + i*used;
+            for (int32_t j = 0; j < used; ++j) {
+                const int32_t e = first[j];
+                if (e >= 0 && e < experts && std::find(first, first + j, e) == first + j) {
+                    promote(e);
+                }
+            }
+            tick();
+        }
+    }
+};
 
 // MoE cache mode resolution at the context (params.moe_cache_size 0 = unset/auto, SIZE_MAX = explicit off). The context may
 // size the cache only when no size was given and the mode is not an explicit OFF.

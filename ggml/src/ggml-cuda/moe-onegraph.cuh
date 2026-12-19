@@ -8,6 +8,7 @@
 void ggml_cuda_moe_og_slots(ggml_backend_cuda_context & ctx, ggml_tensor * dst);
 
 bool ggml_cuda_moe_og_supported(const ggml_tensor * op);
+int ggml_cuda_moe_og_join(ggml_cgraph * graph, int i);
 
 // Page-lock a host range read-only and mapped for the copies of kernel 2.
 // Returns a release token that unpins exactly this registration, or

@@ -2708,6 +2708,7 @@ void llm_graph_result::reset() {
     t_inp_tokens  = nullptr;
     t_inp_embd    = nullptr;
     t_logits      = nullptr;
+    t_mtp_conf    = nullptr;
     t_logits_ref  = nullptr;
     t_embd        = nullptr;
     t_embd_pooled = nullptr;
@@ -2855,6 +2856,9 @@ void llm_graph_result::set_outputs(const llm_graph_params & params) {
     }
     if (t_logits != nullptr && !logits_internal) {
         ggml_set_output(t_logits);
+    }
+    if (t_mtp_conf != nullptr) {
+        ggml_set_output(t_mtp_conf);
     }
     if (t_logits_ref != nullptr) {
         ggml_set_output(t_logits_ref);
@@ -4273,6 +4277,35 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
     if (pass_scale_gate_up && !gate_up_exps) {
         GGML_ABORT("%s: a gate_up pass scale needs merged gate_up experts (layer %d)", __func__, il);
     }
+    // fork: use the actual top-k and the same bank-specific capacity and backend checks as a late lookup.
+    ggml_tensor * early_ids[2] = {};
+    ggml_tensor * early_slots[2] = {};
+    // fork: a late lookup also refills the bank immediately, even if only the acceptance policy is enabled.
+    const bool shared_bank = moe_bucket.on() && moe_cache && moe_cache->og_nano_enabled() &&
+            llama_moe_bucket_shared_bank(moe_cache->get_experts(moe_bucket.down[0]), moe_cache->get_experts(moe_bucket.down[1]));
+    if (moe_overlap) {
+        if (moe_bucket.on()) {
+            for (int s = 0; s < 2; ++s) {
+                early_ids[s] = llama_moe_bucket_remap_ids(ctx0, moe_bucket.map[s], selected_experts, n_expert);
+                if (s == 1 && shared_bank) {
+                    continue;
+                }
+                early_slots[s] = build_moe_cache_slots(early_ids[s], moe_bucket.up[s], moe_bucket.gate[s],
+                        moe_bucket.down[s], moe_bucket.gate_up[s], false, il, nullptr, false, true).slots;
+            }
+        } else {
+            early_slots[0] = build_moe_cache_slots(selected_experts, up_exps, gate_exps, down_exps, gate_up_exps,
+                    false, il, nullptr, false, true).slots;
+        }
+        moe_overlap();
+        moe_overlap = {};
+        for (auto * slots : early_slots) {
+            if (slots) {
+                ggml_build_forward_expand(gf, slots);
+            }
+        }
+    }
+
     // [B2] Static 2-bucket fixed-stride hot/cold expert split (llama-moe-bucket.h):
     // Remap selected_experts -> hot_ids / cold_ids (other bucket or masked -1 gets -1, skipped with exact 0 output),
     // run one fixed-stride MUL_MAT_ID chain per bucket, merge via ggml_add, then apply router weights + reduce.
@@ -4285,7 +4318,8 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
         ggml_tensor * bucket_out[2] = {};
         bool          bucket_ep2[2] = { false, false };
         for (int s = 0; s < 2; ++s) {
-            ggml_tensor * b_ids = llama_moe_bucket_remap_ids(ctx0, bucket.map[s], selected_experts, n_expert);
+            ggml_tensor * b_ids = early_ids[s] ? early_ids[s] : llama_moe_bucket_remap_ids(ctx0, bucket.map[s], selected_experts, n_expert);
+            moe_bucket_slots = early_slots[s];
             cb(b_ids, s == 0 ? "ffn_moe_bucket_hot_ids" : "ffn_moe_bucket_cold_ids", il);
             const int64_t n_bucket = bucket.down[s]->ne[2];
             moe_defer_reduce = true;
@@ -4298,6 +4332,10 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
                     b_ids, post_exp_norm, post_exp_norm_eps);
             moe_defer_reduce = false;
             bucket_ep2[s]    = moe_last_ep2;
+            if (s == 0 && shared_bank) {
+                // fork: finish the deferred hot products before a late cold lookup can reuse their slots.
+                ggml_build_forward_expand(gf, bucket_out[0]);
+            }
         }
         auto tag_ep_partial = [&](ggml_tensor * t) {
             cb(t, "ep_partial", il);
@@ -4595,7 +4633,9 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
     const bool allow_ssd_skip = moe_cache != nullptr && moe_cache->ssd_skip_enabled() &&
         !cparams.embeddings && !weight_before_ffn &&
         n_tokens >= 1 && n_tokens <= 8 && n_outputs == n_tokens && weights != nullptr;
-    const llm_graph_moe_cache_slots cache = stream_slots ? llm_graph_moe_cache_slots{ stream_slots, nullptr } :
+    ggml_tensor * ready = moe_bucket_slots ? moe_bucket_slots : early_slots[0];
+    moe_bucket_slots = nullptr;
+    const llm_graph_moe_cache_slots cache = ready ? llm_graph_moe_cache_slots{ ready, nullptr } : stream_slots ? llm_graph_moe_cache_slots{ stream_slots, nullptr } :
         build_moe_cache_slots(selected_experts, up_exps, gate_exps, down_exps, gate_up_exps, can_cpu_share, il,
                 weights, allow_ssd_skip);
 
@@ -5110,7 +5150,8 @@ llm_graph_moe_cache_slots llm_graph_context::build_moe_cache_slots(
                 bool   cpu_part,
                  int   il,
          ggml_tensor * weights,
-                bool   allow_ssd_skip) const {
+                bool   allow_ssd_skip,
+                bool   early_only) const {
     if (moe_cache == nullptr) {
         return { nullptr, nullptr };
     }
@@ -5152,14 +5193,24 @@ llm_graph_moe_cache_slots llm_graph_context::build_moe_cache_slots(
     // moe-onegraph.cu handles negative/sentinel masked B2 bucket IDs directly (outputting -1 with 0 misses),
     // so ONEGRAPH runs directly on raw 1D bucket IDs without extra sentinel-clamping graph ops.
     if (cpu_map == nullptr && n_tokens >= 1 && n_tokens <= 8 &&
-            n_tokens * std::max(n_expert_used, selected_experts->ne[0]) <= GGML_MOE_OG_MAX_IDS) {
+            n_tokens * std::max(n_expert_used, selected_experts->ne[0]) <= moe_cache->og_id_limit()) {
         ggml_tensor * og_ids = ggml_reshape_1d(ctx0, ids_2d, ggml_nelements(ids_2d));
         if (ggml_tensor * og = moe_cache->og_slots(ctx0, og_ids, cache_il, selected_experts->ne[1], selected_experts->ne[0])) {
             ggml_backend_sched_set_tensor_backend(sched, og, moe_cache->backend(cache_il));
             cb(og, "ffn_moe_og_slots", il);
             ggml_build_forward_expand(gf, og);
-            return { ggml_reshape_2d(ctx0, og, selected_experts->ne[0], selected_experts->ne[1]), nullptr };
+            auto * slots = ggml_reshape_2d(ctx0, og, selected_experts->ne[0], selected_experts->ne[1]);
+            if (early_only) {
+                // Keep the copy stream's input alive through the join, including when the IDs were made contiguous.
+                og->op_params[5] = GGML_MOE_OG_EARLY;
+                slots->src[1] = og_ids;
+            }
+            return { slots, nullptr };
         }
+    }
+
+    if (early_only) {
+        return { nullptr, nullptr };
     }
 
     // [B2] When slot_map carries an extra sentinel row at index n_exp (value -1) for static 2-bucket
@@ -13676,6 +13727,15 @@ void llm_graph_context::build_logits() const {
     // the models declare t_logits without expanding it, so the LM head is computed only when it is expanded here
     if (res->t_logits != nullptr) {
         ggml_build_forward_expand(gf, res->t_logits);
+        if (cparams.mtp_confidence && n_outputs > 0) {
+            // fork: measure the unfiltered head before any top-k, temperature or request-specific sampling.
+            auto * logits = res->t_logits;
+            GGML_ASSERT(logits->ne[0] == model.vocab.n_tokens() && logits->ne[1] == n_outputs);
+            auto * probs = ggml_reshape_3d(ctx0, ggml_soft_max(ctx0, logits), 1, logits->ne[0], n_outputs);
+            auto * best = ggml_reshape_2d(ctx0, ggml_argmax(ctx0, logits), 1, n_outputs);
+            res->t_mtp_conf = ggml_get_rows(ctx0, probs, best);
+            ggml_build_forward_expand(gf, res->t_mtp_conf);
+        }
     }
     if (res->t_logits_ref != nullptr) {
         ggml_build_forward_expand(gf, res->t_logits_ref);
@@ -14071,7 +14131,7 @@ void llm_graph_context::build_sampling() const {
             ggml_backend_sched_set_tensor_backend(sched, ggml_graph_node(gf, i), backend_sampler);
         }
     }
-    res->logits_internal = all_topk && any_topk && logit_row_idx > 0 && logit_row_idx == res->t_logits->ne[1];
+    res->logits_internal = !cparams.mtp_confidence && all_topk && any_topk && logit_row_idx > 0 && logit_row_idx == res->t_logits->ne[1];
 
     // TODO: Call llama_sampler_accept_ggml after all samplers have been applied.
     /*
