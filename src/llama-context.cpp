@@ -10279,7 +10279,9 @@ build_graph:
         moe_cache->verify_tracker().pending_submit = {};
     }
     if (ubatch.verify_collect_ids) {
-        synchronize();
+        // fork: drain the route outputs without clearing sched_sync_pending before decode queues logits and NextN copies.
+        ggml_backend_sched_synchronize(sched.get());
+        moe_cache->og_check_result();
         moe_cache->og_exact_verify_detach(-1, 0);
         if (status == GGML_STATUS_SUCCESS && !moe_verify_collect(ubatch, *res)) {
             LLAMA_LOG_ERROR("%s: incomplete expert routes for checkpoint replay\n", __func__);
