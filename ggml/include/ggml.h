@@ -3159,8 +3159,9 @@ extern "C" {
     // final-state block (the K slots plus emit_mode 2's padding)
     GGML_API int64_t ggml_gated_delta_net_ingr_region(int64_t S_v, int64_t g_width, int64_t H, int64_t n_seqs, int64_t K, int32_t emit_mode);
 
-    // op_params[4] bitmask flags for ggml_gated_delta_net (emit_mode 1 and 2 only)
+    // op_params[4] bitmask flags for ggml_gated_delta_net
     #define GGML_GDN_FLAG_NO_RECORD 1
+    #define GGML_GDN_FLAG_RING_FINAL 2 // fork: K=1 full state, use the destination row of a fused SET_ROWS
 
     // emit_mode 1 or 2 only: skip writing the K ingredient slots in the recurrence op (attention
     // output, final-state block and checkpoint block are unchanged) so an external recorder can

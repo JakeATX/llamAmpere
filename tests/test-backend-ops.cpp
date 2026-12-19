@@ -7825,6 +7825,27 @@ struct test_gated_delta_net : public test_case {
     }
 };
 
+struct test_gdn_ring_final : public test_gated_delta_net {
+    explicit test_gdn_ring_final(int seqs) : test_gated_delta_net(GGML_TYPE_F32, 2, 128, 3, seqs) {}
+    std::string op_desc(ggml_tensor *) override { return "GATED_DELTA_NET_RING_FINAL"; }
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        auto * gdn = test_gated_delta_net::build_graph(ctx);
+        gdn->op_params[4] |= GGML_GDN_FLAG_RING_FINAL;
+        const int64_t D = head_size * head_size * head_count;
+        auto * state = ggml_view_2d(ctx, gdn, D, n_seqs, D*sizeof(float), gdn->nb[1]*n_seq_tokens*n_seqs);
+        auto * rows = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, n_seqs);
+        ggml_set_name(rows, "write_rows");
+        auto * cache = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, D, 4*n_seqs);
+        auto * written = ggml_set_rows(ctx, cache, state, rows);
+        return ggml_get_rows(ctx, written, rows);
+    }
+    void initialize_tensors(ggml_context * ctx) override {
+        test_gated_delta_net::initialize_tensors(ctx);
+        const int32_t rows[] = { 3, 1 };
+        ggml_backend_tensor_set(ggml_get_tensor(ctx, "write_rows"), rows, 0, n_seqs*sizeof(int32_t));
+    }
+};
+
 // fork: Ampere chunked prefill checks output and final state against separate CPU error budgets.
 struct test_gated_delta_net_tc : public test_case {
     enum input_range { RANGE_MILD, RANGE_STRONG, RANGE_LARGE, RANGE_MIXED, RANGE_CARRY, RANGE_POSITIVE, RANGE_CORRELATED, RANGE_LARGE_STRONG, RANGE_LARGE_MIXED };
@@ -42796,6 +42817,9 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
         }
     }
 
+    for (int seqs : { 1, 2 }) {
+        test_cases.emplace_back(new test_gdn_ring_final(seqs));
+    }
     for (int rows : { 2, 3, 4, 6 }) {
         test_cases.emplace_back(new test_moe_og_routes(rows, false));
         test_cases.emplace_back(new test_moe_og_routes(rows, true));
