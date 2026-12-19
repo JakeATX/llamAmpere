@@ -4259,7 +4259,7 @@ struct llama_moe_cache::impl {
             for (const auto & [key, cls] : order) {
                 const int32_t s = lru.slot_map[lru.key_layer(key)][lru.key_expert(key)];
                 if (s < lru.n_slots) {
-                    lru.move(s, cls); // unconfirmed fills can have historical CRF but still belong to class zero
+                    lru.move(s, og_verify ? cls : lru.class_of(key)); // unconfirmed fills can have historical CRF but still belong to class zero
                 }
             }
             g.n_slots = want[ig];
@@ -5005,6 +5005,7 @@ struct llama_moe_cache::impl {
 // Exercise the real bank rebuild and upload with a host buffer in place of device storage.
 bool llama_moe_cache::test_rejected_resize() {
     impl cache;
+    cache.og_verify = true;
     cache.ctx_host.reset(ggml_init({ 4096 + 2*ggml_tensor_overhead(), nullptr, false }));
     auto * w = ggml_new_tensor_3d(cache.ctx_host.get(), GGML_TYPE_F32, 64, 1, 4);
     auto * map = ggml_new_tensor_2d(cache.ctx_host.get(), GGML_TYPE_I32, 1, 5);
