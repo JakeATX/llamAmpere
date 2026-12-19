@@ -19491,23 +19491,26 @@ struct test_mul_mat_skinny : public test_mul_mat {
         return test_mul_mat::vars() + ",skinny=1";
     }
 
-    // the route takes <= 64 rows at 9..16 columns that mul_mat_f declines (rows % 32 != 0 or k % 64 != 0 for 2-byte types)
-    bool engages() const {
-        return m <= 64 && n >= 9 && n <= 16 && (m % 32 != 0 || k % 64 != 0) && k % 8 == 0;
+    // arch-independent shapes only (mul_mat_f availability depends on the GPU): required where rows % 32 != 0 (mul_mat_f always
+    // declines), forbidden where the route's own limits refuse (flag off, rows > 64, columns outside 9..16, k % 8 != 0)
+    bool must_engage() const {
+        return m <= 64 && n >= 9 && n <= 16 && m % 32 != 0 && k % 8 == 0;
+    }
+    bool must_decline() const {
+        return m > 64 || n < 9 || n > 16 || k % 8 != 0;
     }
 
     const char * required_fusion() override {
         const char * on      = getenv("GGML_CUDA_MMVF_SKINNY");
         const char * require = getenv("GGML_TEST_SKINNY_REQUIRE");
-        return on != nullptr && atoi(on) != 0 && require != nullptr && atoi(require) != 0 && engages() ? "skinny" : nullptr;
+        return on != nullptr && atoi(on) != 0 && require != nullptr && atoi(require) != 0 && must_engage() ? "skinny" : nullptr;
     }
 
-    // flag off, or a shape the route must decline: it must not run
     const char * forbidden_fusion() override {
         const char * on = getenv("GGML_CUDA_MMVF_SKINNY");
         const char * require = getenv("GGML_TEST_SKINNY_REQUIRE");
         const bool flag = on != nullptr && atoi(on) != 0;
-        return require != nullptr && atoi(require) != 0 && (!flag || !engages()) ? "skinny" : nullptr;
+        return require != nullptr && atoi(require) != 0 && (!flag || must_decline()) ? "skinny" : nullptr;
     }
 };
 

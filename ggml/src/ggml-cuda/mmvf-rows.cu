@@ -378,6 +378,9 @@ bool ggml_cuda_skinny_wants(const ggml_tensor * src0, const ggml_tensor * src1, 
     if (!skinny_on() || !GGML_CUDA_CC_IS_NVIDIA(cc) || warp_size != WARP_SIZE) {
         return false;
     }
+    if (src0->data == nullptr || src1->data == nullptr || dst->data == nullptr) {
+        return false; // scratch-planning pass (no data pointers yet): reserve for the cuBLAS route, the conservative one
+    }
     const ggml_type type = src0->type;
     if (type != GGML_TYPE_F16 && type != GGML_TYPE_BF16) {
         return false;
