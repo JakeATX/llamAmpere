@@ -48366,6 +48366,29 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_perf() {
     // [AIV2] GGML_TEST_AIV2_PERF=1: only the AI+ gate-2 rival list (IQ2_XXS..IQ4_XS, today's AI+, EXL3 2/3/4 with and
     // without the Hadamard glue) at the 27B FFN shapes 17408 x 5120 and 5120 x 17408, widths 1 / 4 / 5 / 8
     if (getenv("GGML_TEST_AIV2_PERF") != nullptr) {
+        // [NANOSPEED] GGML_TEST_AIV2_PERF=nano: Mistral 5 Nano decode (N=1) shapes for the 3.4 file types. Dense (K, M): AI65NL attention /
+        // gate / output head, AIT5_U and AIT4_U dense ffn + shared expert; routed experts 512 slots top 10 at K 768 / M 4096 (up) and
+        // K 4096 / M 768 (down): AIF25_V3 (cold) and MXFP4 (hot). GB/s is computed offline from time_us and the weight bytes read.
+        if (std::string(getenv("GGML_TEST_AIV2_PERF")) == "nano") {
+            const std::vector<std::pair<int64_t, int64_t>> kms = { { 3072, 9216 }, { 3072, 3072 }, { 3072, 4608 }, { 3072, 4096 }, { 3072, 1536 },
+                { 1536, 3072 }, { 4096, 3072 }, { 3072, 12288 }, { 12288, 3072 }, { 3072, 262144 } };
+            for (auto km : kms) {
+                for (ggml_type t : { GGML_TYPE_AI65NL, GGML_TYPE_AIT5_U, GGML_TYPE_AIT4_U }) {
+                    if (km.second == 262144 && t != GGML_TYPE_AI65NL) {
+                        continue;
+                    }
+                    if (km.first % 128 != 0 || km.second % 16 != 0) {
+                        continue;
+                    }
+                    test_cases.emplace_back(new test_mul_mat_ai4(km.second, 1, km.first, t));
+                }
+            }
+            for (auto km : std::vector<std::pair<int64_t, int64_t>>{ { 768, 4096 }, { 4096, 768 } }) {
+                test_cases.emplace_back(new test_mul_mat_id_ai4(GGML_TYPE_AIF25_V3, 512, 10, km.first == 768, km.second, 1, km.first, false, false));
+                test_cases.emplace_back(new test_mul_mat_id(GGML_TYPE_MXFP4, GGML_TYPE_F32, 512, 10, km.first == 768, km.second, 1, km.first));
+            }
+            return test_cases;
+        }
         // [MULTI4] GGML_TEST_AIV2_PERF=fakeep: SJ-KVaRN decode attention at the Qwen3.8 27B shape (24 q heads, 4 KV heads, tq6_0
         // ring, f16 sink, 4/4 scalar body) over a dense body of KEEP + window cells, KEEP 12,288 / 24,576 / 49,152 + 8,192
         // (160 / 256 / 448 records of 128), at 1 / 3 / 6 query rows: is FA linear in KEEP and flat in rows?
