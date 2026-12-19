@@ -3311,7 +3311,7 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
                     host_re.emplace_back(o->pattern);
                 }
             }
-            size_t exp_bytes = 0, host_other = 0;
+            size_t exp_bytes = 0, host_other = 0, exp_all = 0; // exp_all: every "_exps" tensor, to tell a full expert offload from a partial one
             bool overflow = false;
             for (const auto & kv : ml.weights_map) {
                 if (!kv.second.tensor) { continue; }
@@ -3320,6 +3320,7 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
                     host_other = nb > SIZE_MAX - host_other ? (overflow = true, host_other) : host_other + nb;
                     continue;
                 }
+                if (kv.first.find("_exps") != std::string::npos && nb <= SIZE_MAX - exp_all) { exp_all += nb; }
                 // the loader matches a Nano hot-bucket tensor (_exps_hot.) by its cold name (--cpu-moe skips _hot otherwise): same rule here
                 std::string match = kv.first;
                 if (const size_t pos = match.find("_exps_hot."); pos != std::string::npos) {
@@ -3353,6 +3354,12 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
             const size_t  commit     = commit_mib < 0 ? 0 : (size_t) commit_mib << 20;
             avail = std::min(avail, commit);
 #endif
+            // --fit (or a hand -ot) that leaves some experts on the GPU also turns the expert cache off: the anonymous load would be pure RAM cost.
+            // Full offload (--cpu-moe) leaves only the MTP layer's experts off the host (a few %): require >= 90% of the expert bytes on the host.
+            if (exp_bytes > 0 && exp_all > 0 && exp_bytes < exp_all - exp_all/10) {
+                LLAMA_LOG_INFO("%s: [NANOOG] off: partial expert offload (%.1f of %.1f GiB of experts on the host: --fit / -ot): mmap, regular lookups\n",
+                        __func__, exp_bytes / 1073741824.0, exp_all / 1073741824.0);
+            } else
             if (exp_bytes > 0 && foot != SIZE_MAX && avail > 1 && headroom <= SIZE_MAX - foot && avail >= foot + headroom) {
                 ml.use_mmap = false;
                 nano_og_auto = true;
