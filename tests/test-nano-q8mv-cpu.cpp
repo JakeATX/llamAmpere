@@ -1285,6 +1285,27 @@ static void test_blocker1_planar_q8p_bf16_det_counterexample() {
     NANO_CHECK(!ggml_bf16_det_q8_weight_allowed(8, w_good, st_good));
     NANO_CHECK(!ggml_bf16_det_q8_weight_allowed(9, w_good, st_good));
 
+    ggml_tensor span = *w_good;
+    auto classify_span = [&]() {
+        return ggml_q8p_classify_matched_entry(&span, true, false, base_ptr, nbytes, nb, row_bytes);
+    };
+    span.ne[1] = M_base - 1;
+    NANO_CHECK(classify_span() == GGML_Q8P_GEOM_PLANAR);
+    span.ne[1]++;
+    NANO_CHECK(classify_span() == GGML_Q8P_GEOM_INCOMPAT);
+    for (int dim : { 2, 3 }) {
+        span = *w_good;
+        span.ne[1] = 1;
+        span.ne[dim] = 2;
+        span.nb[dim] = SIZE_MAX - SIZE_MAX % row_bytes - row_bytes;
+        NANO_CHECK(classify_span() == GGML_Q8P_GEOM_INCOMPAT); // offset + span wraps
+        span.nb[dim] += row_bytes;
+        NANO_CHECK(classify_span() == GGML_Q8P_GEOM_INCOMPAT); // span wraps
+        span.ne[dim] = 3;
+        span.nb[dim] = (SIZE_MAX / 2 / row_bytes + 1) * row_bytes;
+        NANO_CHECK(classify_span() == GGML_Q8P_GEOM_INCOMPAT); // stride product wraps
+    }
+
     // Root-in-planar view whose data pointer fell outside the entry range -> INCOMPAT, rejected by BF16_DET.
     ggml_tensor * w_oob = ggml_view_2d(ctx.get(), w_base, K, M_view, row_bytes, 0);
     w_oob->data = (void *) (base_ptr + nbytes + 64u);

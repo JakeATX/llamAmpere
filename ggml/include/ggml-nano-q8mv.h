@@ -975,19 +975,32 @@ static inline enum ggml_q8p_geom_state ggml_q8p_classify_matched_entry(
     if (t->type != GGML_TYPE_Q8_0) {
         return GGML_Q8P_GEOM_INCOMPAT;
     }
-    const uintptr_t ptr  = (uintptr_t) t->data;
-    const size_t offs    = (size_t) (ptr - entry_base_ptr);
-    const size_t t_bytes = ggml_nbytes(t);
-    if (t->ne[0] != entry_nb * 32 || t->nb[0] != ggml_type_size(GGML_TYPE_Q8_0) ||
-            t->nb[1] != entry_row_bytes || (offs % entry_row_bytes) != 0 ||
-            offs + t_bytes > entry_nbytes) {
+    const uintptr_t ptr = (uintptr_t) t->data;
+    const size_t block_bytes = ggml_type_size(GGML_TYPE_Q8_0);
+    if (ptr < entry_base_ptr || ptr - entry_base_ptr >= entry_nbytes ||
+            entry_nb <= 0 || t->ne[0] % 32 != 0 || t->ne[0] / 32 != entry_nb ||
+            entry_row_bytes % block_bytes != 0 || entry_row_bytes / block_bytes != (uint64_t) entry_nb ||
+            t->nb[0] != block_bytes || t->nb[1] != entry_row_bytes) {
         return GGML_Q8P_GEOM_INCOMPAT;
     }
-    if (t->ne[2] > 1 && (t->nb[2] % entry_row_bytes) != 0) {
+    const size_t offs = (size_t) (ptr - entry_base_ptr);
+    if (offs % entry_row_bytes != 0 || entry_row_bytes > entry_nbytes - offs) {
         return GGML_Q8P_GEOM_INCOMPAT;
     }
-    if (t->ne[3] > 1 && (t->nb[3] % entry_row_bytes) != 0) {
-        return GGML_Q8P_GEOM_INCOMPAT;
+
+    // Bound each stride before multiplying. ggml_nbytes() assumes the descriptor is valid.
+    size_t remaining = entry_nbytes - offs - entry_row_bytes;
+    for (int i = 1; i < GGML_MAX_DIMS; ++i) {
+        if (t->ne[i] <= 0) {
+            return GGML_Q8P_GEOM_INCOMPAT;
+        }
+        const size_t stride = t->nb[i];
+        if (t->ne[i] > 1 && stride != 0) {
+            if (stride % entry_row_bytes != 0 || (uint64_t) (t->ne[i] - 1) > remaining / stride) {
+                return GGML_Q8P_GEOM_INCOMPAT;
+            }
+            remaining -= (size_t) (t->ne[i] - 1) * stride;
+        }
     }
     return GGML_Q8P_GEOM_PLANAR;
 }
