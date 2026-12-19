@@ -30,7 +30,7 @@
 #include "../ggml/src/ggml-impl.h"
 #include "../ggml/src/ggml-ai4.h"
 #include "../ggml/src/ggml-ait.h"
-#include "../ggml/src/ggml-cuda/top-k-mr.h"
+#include "ggml-top-k-mr.h"
 #include "../src/llama-lsa-gather.h"
 #if defined(__linux__)
 #include <dlfcn.h>
@@ -19089,12 +19089,12 @@ struct test_top_k : public test_case {
 };
 
 // fork: host checks for the opt-in, including the single-row decode and large prefill exclusions.
-static_assert(ggml_cuda_top_k_mr_enabled("1") && !ggml_cuda_top_k_mr_enabled(nullptr));
-static_assert(!ggml_cuda_top_k_mr_enabled("0") && !ggml_cuda_top_k_mr_enabled("10"));
-static_assert(ggml_cuda_top_k_mr_fits(65536, 2, 2048) && ggml_cuda_top_k_mr_fits(131072, 8, 2048));
-static_assert(!ggml_cuda_top_k_mr_fits(65535, 2, 2048) && !ggml_cuda_top_k_mr_fits(131073, 8, 2048));
-static_assert(!ggml_cuda_top_k_mr_fits(100352, 1, 2048) && !ggml_cuda_top_k_mr_fits(100352, 9, 2048));
-static_assert(!ggml_cuda_top_k_mr_fits(100352, 2, 1024) && !ggml_cuda_top_k_mr_fits(100352, 2, 2049));
+static_assert(ggml_top_k_mr_enabled("1") && !ggml_top_k_mr_enabled(nullptr));
+static_assert(!ggml_top_k_mr_enabled("0") && !ggml_top_k_mr_enabled("10"));
+static_assert(ggml_top_k_mr_fits(65536, 2, 2048) && ggml_top_k_mr_fits(131072, 8, 2048));
+static_assert(!ggml_top_k_mr_fits(65535, 2, 2048) && !ggml_top_k_mr_fits(131073, 8, 2048));
+static_assert(!ggml_top_k_mr_fits(100352, 1, 2048) && !ggml_top_k_mr_fits(100352, 9, 2048));
+static_assert(!ggml_top_k_mr_fits(100352, 2, 1024) && !ggml_top_k_mr_fits(100352, 2, 2049));
 
 struct test_top_k_mr : public test_case {
     const int ncols, nrows, k;
@@ -19117,7 +19117,12 @@ struct test_top_k_mr : public test_case {
 
     ggml_tensor * build_graph(ggml_context * ctx) override {
         input = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, ncols, nrows);
-        return k == ncols ? ggml_argsort(ctx, input, GGML_SORT_ORDER_DESC) : ggml_top_k(ctx, input, k);
+        if (k == ncols) {
+            return ggml_argsort(ctx, input, GGML_SORT_ORDER_DESC);
+        }
+        ggml_tensor * out = ggml_top_k(ctx, input, k);
+        ggml_top_k_mr_hint(out);
+        return out;
     }
 
     void initialize_tensors(ggml_context *) override {
@@ -19141,7 +19146,7 @@ struct test_top_k_mr : public test_case {
     void before_backend_eval(ggml_backend_t backend) override {
         const char * name = ggml_backend_reg_name(ggml_backend_dev_backend_reg(ggml_backend_get_device(backend)));
         // The first call warms up eagerly. Check stable radix order on capture and replay.
-        exact = round > 1 && strcmp(name, "CUDA") == 0 && ggml_cuda_top_k_mr_enabled(getenv("LLAMA_NANO_TOPK_MR"));
+        exact = round > 1 && strcmp(name, "CUDA") == 0 && ggml_top_k_mr_enabled(getenv("LLAMA_NANO_TOPK_MR"));
     }
 
     double err(const float * a, const float * b, size_t n) override {
