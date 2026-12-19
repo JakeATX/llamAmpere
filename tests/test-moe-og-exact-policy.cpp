@@ -25,7 +25,9 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <filesystem>
 #include <limits>
+#include <random>
 #include <memory>
 #include <string>
 #include <vector>
@@ -1892,8 +1894,12 @@ int main() {
         CHECK(!llama_moe_og_should_observe_heat(/*exact_exec=*/true,  0));
         CHECK(!llama_moe_og_should_observe_heat(/*exact_exec=*/true,  9));
 
-        const std::string tmp_heat = "/tmp/test_moe_og_b4_heat_" + std::to_string((unsigned long long) (uintptr_t) &lru) + ".mch1";
-        std::remove(tmp_heat.c_str());
+        std::random_device random;
+        std::filesystem::path heat_dir;
+        do {
+            heat_dir = std::filesystem::temp_directory_path() / ("moe-heat-" + std::to_string(random()));
+        } while (!std::filesystem::create_directory(heat_dir));
+        const std::string tmp_heat = (heat_dir / "cache.mch1").string();
         set_env_var("LLAMA_MOE_CACHE_HEAT", tmp_heat.c_str());
         {
             // Case A: C-off ONEGRAPH with no existing MCH1 file -> never creates file
@@ -1956,7 +1962,8 @@ int main() {
             CHECK(r_off2 == r_on);
             CHECK(read_file_bytes(tmp_heat) == seed_bytes);
         }
-        std::remove(tmp_heat.c_str());
+        CHECK(std::filesystem::remove(tmp_heat));
+        CHECK(std::filesystem::remove(heat_dir));
         set_env_var("LLAMA_MOE_CACHE_HEAT", nullptr);
 
         printf("ok 14: Blocker #4 exact-gated ONEGRAPH HEAT parity & Should-Fix #4 victim_keep() busy-slot exclusion verified\n");
