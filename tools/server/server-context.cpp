@@ -29,6 +29,7 @@
 #include "llama.h"
 #include "llama-cpp.h"
 #include "ggml-cpp.h"
+#include "ggml-nano-q8mv.h"
 #include "gguf.h"
 #include "src/llama-ext.h"
 #include "log.h"
@@ -4145,6 +4146,18 @@ private:
                 add(name, v);
             }
         }
+        // NANO-CLIMB unit A: single-token Q8_0 x q8_1 mat-vec changes activation rounding;
+        // simultaneous LLAMA_NANO_Q8MV + GGML_CUDA_Q8P is rejected by ggml_nano_q8mv_eval_env.
+        // Emit normalized active state, physical ubatch width, independent competing arithmetic
+        // routes, and backend/device routing only when active so the off (or Q8P-blocked) state
+        // preserves existing prompt-cache keys byte-for-byte.
+        k += server_prompt_cache_nano_q8mv_key(
+                params_base,
+                ctx_tgt ? (int32_t) llama_n_ubatch(ctx_tgt) : params_base.n_ubatch,
+                ctx_tgt ? (int32_t) llama_n_batch(ctx_tgt)  : params_base.n_batch,
+                ctx_dft ? (int32_t) llama_n_ubatch(ctx_dft) : 0,
+                model_tgt,
+                model_dft);
         // Effective SJ-KVaRN sealer iterations: emit only when SJ-KVaRN is active and != legacy 16
         if (any_sj_active) {
             int seal_iters = 4;

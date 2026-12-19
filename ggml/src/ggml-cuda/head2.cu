@@ -1323,7 +1323,7 @@ bool ggml_cuda_head2_forward(ggml_backend_cuda_context & ctx, ggml_tensor * dst)
 
 bool ggml_cuda_head2_prepare(ggml_tensor * t, int mode, int device, int top_k, float delta, float softcap) {
     std::lock_guard<std::mutex> lock(g_h2_mutex);
-    if (t == nullptr || t->buffer == nullptr || t->data == nullptr || (mode != 1 && mode != 2) || ggml_cuda_q8p_is_planar(t)) {
+    if (t == nullptr || t->buffer == nullptr || t->data == nullptr || (mode != 1 && mode != 2) || ggml_cuda_q8p_touches(t)) {
         return false;
     }
     const int64_t ne0    = t->ne[0];

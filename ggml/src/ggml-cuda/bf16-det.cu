@@ -341,7 +341,7 @@ bool ggml_cuda_bf16_det_enabled() {
 
 bool ggml_cuda_bf16_det_takes(const ggml_tensor * w) {
     if (!ggml_cuda_bf16_det_enabled() || w == nullptr || w->ne[1] > 256 ||
-            !(w->type == GGML_TYPE_BF16 || (w->type == GGML_TYPE_Q8_0 && !ggml_cuda_q8p_is(w)))) {
+            !(w->type == GGML_TYPE_BF16 || (w->type == GGML_TYPE_Q8_0 && !ggml_cuda_q8p_touches(w)))) {
         return false;
     }
     if (bf16_det_mode() == 3) {
@@ -358,7 +358,7 @@ bool ggml_cuda_bf16_det_takes(const ggml_tensor * w) {
 bool ggml_cuda_bf16_det_mul_mat(ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1,
                                 ggml_tensor * dst) {
     static const int min_n = bf16_det_env("GGML_CUDA_BF16_DET_MIN_N", 9);
-    if (!ggml_cuda_bf16_det_takes(src0)) {
+    if (!ggml_cuda_bf16_det_takes(src0) || ggml_cuda_q8p_touches(src1) || ggml_cuda_q8p_touches(dst)) {
         return false;
     }
     if ((src0->type != GGML_TYPE_BF16 && src0->type != GGML_TYPE_Q8_0) || src1->type != GGML_TYPE_F32 || dst->type != GGML_TYPE_F32) {

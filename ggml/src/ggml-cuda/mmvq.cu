@@ -5,6 +5,7 @@
 #include <vector>
 #include "mmvq.cuh"
 #include "mmvq-kqrows.cuh"
+#include "mmvq-q8dense.cuh"
 #include "convrot.cuh"
 #include "quantize.cuh"
 #include "unary.cuh"
@@ -3997,6 +3998,12 @@ void ggml_cuda_mul_mat_vec_q(
         fusion_local.glu_limit = fusion->glu_limit;
     }
 
+    // NANO-CLIMB unit A: batch-1 Q8_0 x F32 dense mat-vec (LLAMA_NANO_Q8MV=1, default off)
+    if (src0->type == GGML_TYPE_Q8_0 && !ids && !fusion && !convrot &&
+            ggml_cuda_q8dense_mul_mat(ctx, src0, src1, dst)) {
+        return;
+    }
+
     // NEONKERN NK_DENSE_TC: Ampere int8 dense Q8_0 matmul, weights with >= 16385 rows at T=4..8 (default ON, GGML_CUDA_NK_DENSE_TC=0 = off)
     if (src0->type == GGML_TYPE_Q8_0 && !ids && !fusion && !convrot &&
             ggml_cuda_nk_dense_tc_mul_mat(ctx, src0, src1, dst)) {
@@ -4011,10 +4018,27 @@ void ggml_cuda_mul_mat_vec_q(
         return;
     }
 
-    const bool q8p_src0 = ggml_cuda_q8p_is_planar(src0);
-    const bool q8p_gate = fusion && fusion->gate && ggml_cuda_q8p_is_planar(fusion->gate);
-    const bool q8p_sh   = fusion && ((fusion->shared_up && ggml_cuda_q8p_is_planar(fusion->shared_up)) ||
-                                     (fusion->shared_gate && ggml_cuda_q8p_is_planar(fusion->shared_gate)));
+    if (src0->type == GGML_TYPE_Q8_0 && !ids && !fusion && !convrot && src1->ne[1] > 1) {
+        ctx.fusion_stats.verify_mmvq++;
+    }
+
+    bool q8p_src0 = false;
+    bool q8p_gate = false;
+    bool q8p_sh   = false;
+    if (ggml_cuda_q8p_active()) {
+        const ggml_cuda_q8p_state st_src0 = ggml_cuda_q8p_classify(src0);
+        const ggml_cuda_q8p_state st_gate = (fusion && fusion->gate) ? ggml_cuda_q8p_classify(fusion->gate) : GGML_CUDA_Q8P_NONE;
+        const ggml_cuda_q8p_state st_su   = (fusion && fusion->shared_up) ? ggml_cuda_q8p_classify(fusion->shared_up) : GGML_CUDA_Q8P_NONE;
+        const ggml_cuda_q8p_state st_sg   = (fusion && fusion->shared_gate) ? ggml_cuda_q8p_classify(fusion->shared_gate) : GGML_CUDA_Q8P_NONE;
+        if (st_src0 == GGML_CUDA_Q8P_INCOMPAT || st_gate == GGML_CUDA_Q8P_INCOMPAT ||
+                st_su == GGML_CUDA_Q8P_INCOMPAT || st_sg == GGML_CUDA_Q8P_INCOMPAT ||
+                ggml_cuda_q8p_touches(src1) || ggml_cuda_q8p_touches(dst)) {
+            GGML_ABORT("q8p: incompatible view of planar Q8_0 tensor reached MMVQ ('%s')", src0->name);
+        }
+        q8p_src0 = st_src0 == GGML_CUDA_Q8P_PLANAR;
+        q8p_gate = st_gate == GGML_CUDA_Q8P_PLANAR;
+        q8p_sh   = st_su == GGML_CUDA_Q8P_PLANAR || st_sg == GGML_CUDA_Q8P_PLANAR;
+    }
     if (q8p_src0 || q8p_gate || q8p_sh) {
         const bool q8p_fused_ok = fusion != nullptr && !q8p_sh && !ids && !convrot &&
             src0->type == GGML_TYPE_Q8_0 && ne11 == 1 && ne02 == 1 && ne03 == 1 &&
@@ -4222,6 +4246,10 @@ static bool mmvq_group_launch(ggml_backend_cuda_context & ctx, ggml_tensor * con
     if (n < 1 || n > MMVQ_GROUP_MAX) {
         return false;
     }
+    // NANO-CLIMB unit A: batch-1 Q8_0 x F32 dense group (LLAMA_NANO_Q8MV=1, default off; reads f32 src1, vy unused)
+    if (ggml_cuda_q8dense_group(ctx, dsts, n, vy == nullptr)) {
+        return true;
+    }
     // NEONKERN NK_DENSE_TC: int8 TC group (default ON, GGML_CUDA_NK_DENSE_TC=0 = off; head-only unless MIN_ROWS is lowered) (reads each member's f32 src1; vy unused)
     if (ggml_cuda_nk_dense_tc_group(ctx, dsts, n, vy == nullptr)) {
         return true;
@@ -4231,7 +4259,7 @@ static bool mmvq_group_launch(ggml_backend_cuda_context & ctx, ggml_tensor * con
         return true;
     }
     for (int k = 0; k < n; ++k) {
-        if (ggml_cuda_q8p_is_planar(dsts[k]->src[0])) {
+        if (ggml_cuda_q8p_touches(dsts[k]->src[0])) {
             if (vy != nullptr) {
                 GGML_ABORT("q8p: planar Q8_0 tensor '%s' reached native mmvq_group_launch", dsts[k]->src[0]->name);
             }
@@ -4323,6 +4351,9 @@ bool ggml_cuda_mul_mat_vec_q_group(ggml_backend_cuda_context & ctx, ggml_tensor 
         }
     }
 
+    if (ggml_cuda_q8dense_group(ctx, dsts, n, false)) {
+        return true; // NANO-CLIMB unit A: LLAMA_NANO_Q8MV=1 (no q8_1 copy needed)
+    }
     if (ggml_cuda_nk_dense_tc_group(ctx, dsts, n, false)) {
         return true; // NEONKERN NK_DENSE_TC: no q8_1 copy needed
     }
@@ -4330,7 +4361,7 @@ bool ggml_cuda_mul_mat_vec_q_group(ggml_backend_cuda_context & ctx, ggml_tensor 
         return true; // INKNVFP4K Q8A16: no q8_1 copy needed
     }
     for (int k = 0; k < n; ++k) {
-        if (ggml_cuda_q8p_is_planar(dsts[k]->src[0])) {
+        if (ggml_cuda_q8p_touches(dsts[k]->src[0])) {
             return false;
         }
     }
@@ -4390,7 +4421,7 @@ static bool mmvq_group_nc_launch(ggml_backend_cuda_context & ctx, ggml_tensor * 
         return true;
     }
     for (int k = 0; k < n; ++k) {
-        if (ggml_cuda_q8p_is_planar(dsts[k]->src[0])) {
+        if (ggml_cuda_q8p_touches(dsts[k]->src[0])) {
             if (vy != nullptr) {
                 GGML_ABORT("q8p: planar Q8_0 tensor '%s' reached native mmvq_group_nc_launch", dsts[k]->src[0]->name);
             }
@@ -4495,7 +4526,7 @@ bool ggml_cuda_mul_mat_vec_q_group_nc(ggml_backend_cuda_context & ctx, ggml_tens
         return true; // INKNVFP4K Q8A16: no q8_1 copy needed
     }
     for (int k = 0; k < n; ++k) {
-        if (ggml_cuda_q8p_is_planar(dsts[k]->src[0])) {
+        if (ggml_cuda_q8p_touches(dsts[k]->src[0])) {
             return false;
         }
     }

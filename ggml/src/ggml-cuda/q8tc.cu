@@ -199,14 +199,18 @@ int ggml_cuda_q8tc_prep(ggml_backend_cuda_context & ctx, q8a16_args & a, int T, 
 }
 
 bool ggml_cuda_q8tc_try(ggml_backend_cuda_context & ctx, q8a16_args & a, int T, int nb, const ggml_tensor * w, bool group) {
-    if (w && ggml_cuda_q8p_is_planar(w)) {
+    if (w && ggml_cuda_q8p_touches(w)) {
         return false;
     }
     // [INK180] opt-in evict-hint kernel (GGML_CUDA_Q8TC_DB=1, default off), on this tensor's Q8TC mode (Q8TC_M1 kept)
     if (ggml_cuda_q8tc_db_try(ctx, a, T, nb, q8tc_tensor_mode(ggml_cuda_q8tc_mode(), w, group))) {
+        ctx.fusion_stats.verify_q8tc++;
         return true;
     }
-    if (ggml_cuda_q8tc_sk_try(ctx, a, T, nb, w, group)) { return true; }
+    if (ggml_cuda_q8tc_sk_try(ctx, a, T, nb, w, group)) {
+        ctx.fusion_stats.verify_q8tc_sk++;
+        return true;
+    }
     const int mode = ggml_cuda_q8tc_prep(ctx, a, T, nb, w, group);
     if (mode == 0) {
         return false;
@@ -219,6 +223,7 @@ bool ggml_cuda_q8tc_try(ggml_backend_cuda_context & ctx, q8a16_args & a, int T, 
         few ? q8tc_launch<3, true, 4>(a, T, nb, st) : q8tc_launch<6, true, 2>(a, T, nb, st);
     }
     CUDA_CHECK(cudaGetLastError());
+    ctx.fusion_stats.verify_q8tc++;
     return true;
 }
 
@@ -230,7 +235,7 @@ static bool q8tc_mu() {
 }
 
 static bool q8tc_wide_shape_ok(const ggml_tensor * src0, const ggml_tensor * src1, const ggml_tensor * dst, int cc) {
-    if (src0->type != GGML_TYPE_Q8_0 || ggml_cuda_q8p_is_planar(src0)) {
+    if (src0->type != GGML_TYPE_Q8_0 || ggml_cuda_q8p_touches(src0)) {
         return false;
     }
     const int64_t T = src1->ne[1];

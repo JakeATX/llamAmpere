@@ -1303,6 +1303,7 @@ struct llama_model {
 
     LLAMA_API ggml_backend_dev_t dev_layer(int il) const;
     ggml_backend_dev_t dev_output() const;
+    int32_t placement_digest(char * buf, size_t buf_size) const;
 
     ggml_backend_buffer_type_t select_buft(int il) const;
 

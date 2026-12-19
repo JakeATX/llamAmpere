@@ -1533,8 +1533,11 @@ struct ggml_cuda_graph {
         int64_t  node_src_ne[GGML_MAX_SRC][GGML_MAX_DIMS];
         size_t   node_src_nb[GGML_MAX_SRC][GGML_MAX_DIMS];
         uint64_t kv_stream_generation;
+        uint16_t mm_prov;
     };
     std::vector<node_properties> node_props;
+    int mm_prov_checked_nodes = -1; // node count for mm_prov_watch (-1 = unset)
+    std::vector<std::pair<int, uint16_t>> mm_prov_watch; // (node_idx, prov) for MUL_MAT / MUL_MAT_ID nodes
     uint64_t nvfp4p_generation = 0; // GGML_CUDA_NVFP4_PLANAR: layout change invalidation
 
     bool is_enabled() const {
@@ -2014,6 +2017,23 @@ struct ggml_backend_cuda_context {
         int64_t prefill_mix_actq = 0;       // [PREFILL-GLUE] depth mix + norm runs that also wrote one
         int64_t prefill_actq_hits = 0;      // [PREFILL-GLUE] consumer matmuls that took a cached activation
         int64_t m5_ai8h_vgroup = 0;         // [M5-RES] AI8H verify groups (shared activation quantize) launched by this context
+        int64_t verify_q8a16         = 0;
+        int64_t verify_q8tc          = 0;
+        int64_t verify_q8tc_sk       = 0;
+        int64_t verify_q8tc_w32      = 0;
+        int64_t verify_mu_groups     = 0;
+        int64_t verify_mmq           = 0;
+        int64_t verify_mmvq          = 0;
+        int64_t nano_q8mv_single     = 0;   // [NANO-Q8MV] single-matrix batch-1 Q8_0 x F32 mat-vec launches
+        int64_t nano_q8mv_group      = 0;   // [NANO-Q8MV] grouped sibling Q8_0 mat-vec launches
+        int64_t nano_q8mv_concat3    = 0;   // [NANO-Q8MV] fused 3-way Q/K/V + concat launches
+        int64_t nano_q8mv_cta_sk     = 0;   // [NANO-Q8MV] intra-CTA multi-warp split-K launches
+        int64_t nano_q8mv_splitk     = 0;   // [NANO-Q8MV] opt-in 2-pass cross-CTA split-K launches
+        int64_t nano_q8mv_persistent = 0;   // [NANO-Q8MV] persistent tall-matrix launches
+        int64_t nano_q8mv_normq      = 0;   // [NANO-Q8MV] NORMQ-fused batch-1 Q8_0 mat-vec launches
+        int64_t ink_mmgroup          = 0;   // [INKGLUE] grouped Q8_0 decode mat-vec launches
+        int64_t ink_normq            = 0;   // [INKGLUE] fused RMS_NORM+MUL + grouped Q8_0 launches
+        int64_t shared_expert_glu    = 0;   // fused routed + shared-expert MMVQ+GLU launches
     } fusion_stats;
     // Landing slots for paged-in experts. One slab per expert tensor, n_slots experts wide; the
     // address table is pointed at a slot instead of at the expert's home address once it is copied.
