@@ -34119,29 +34119,53 @@ struct test_nano_hc_tail : public test_case {
             return true;
         }
 
-        // variant == 0 (uid == 0) and variant == 1 (uid != 0 + view-root g0 mutation)
-        ggml_init_params p = { ggml_tensor_overhead() * 128 + ggml_graph_overhead_custom(128, false), NULL, true };
+        // variant == 0: direct-root independent ws/g0/g1 provenance transitions (cgraph->uid == 0)
+        // variant == 1: direct-root independent ws/g0/g1 provenance transitions (cgraph->uid != 0, BOTH UID shortcuts)
+        // variant == 3: nested-view (root -> mid -> leaf) independent ws/g0/g1 transitions (cgraph->uid == 0)
+        // variant == 4: nested-view (root -> mid -> leaf) independent ws/g0/g1 transitions (cgraph->uid != 0)
+        const bool use_nested = (variant == 3 || variant == 4);
+        const bool use_uid    = (variant == 1 || variant == 4);
+        ggml_init_params p = { ggml_tensor_overhead() * 160 + ggml_graph_overhead_custom(160, false), NULL, true };
         ggml_context * ctx = ggml_init(p);
         if (ctx == nullptr) {
             return false;
         }
-        ggml_cgraph * gf = ggml_new_graph_custom(ctx, 128, false);
-        if (variant == 1) {
-            gf->uid = 0x5A01B401ULL; // exercises BOTH UID shortcut #1 (graph_compute) and UID shortcut #2 (update_required)
+        ggml_cgraph * gf = ggml_new_graph_custom(ctx, 160, false);
+        if (use_uid) {
+            gf->uid = use_nested ? 0x5A01B404ULL : 0x5A01B401ULL; // exercises BOTH UID shortcut #1 and #2
         }
 
         ggml_tensor * S   = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 3, E);
         ggml_tensor * U   = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, E, 1);
         ggml_tensor * mix = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 3, 3);
-        ggml_tensor * ws  = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, 3);
         ggml_tensor * rd0 = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, 3);
         ggml_tensor * rd1 = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, 3);
-        ggml_tensor * g0_root = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, E + (variant == 1 ? 4 : 0));
-        ggml_tensor * g0  = (variant == 1) ? ggml_view_1d(ctx, g0_root, E, sizeof(float)) : g0_root;
-        ggml_tensor * g1  = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, E);
 
-        if (variant == 1) {
+        ggml_tensor * ws_root = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, use_nested ? 5 : 3);
+        ggml_tensor * ws_mid  = use_nested ? ggml_view_1d(ctx, ws_root, 4, sizeof(float)) : ws_root;
+        ggml_tensor * ws      = use_nested ? ggml_view_1d(ctx, ws_mid,  3, sizeof(float)) : ws_root;
+
+        ggml_tensor * g0_root = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, use_nested ? (E + 4) : E);
+        ggml_tensor * g0_mid  = use_nested ? ggml_view_1d(ctx, g0_root, E + 2, sizeof(float)) : g0_root;
+        ggml_tensor * g0      = use_nested ? ggml_view_1d(ctx, g0_mid,  E,     sizeof(float)) : g0_root;
+
+        ggml_tensor * g1_root = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, use_nested ? (E + 4) : E);
+        ggml_tensor * g1_mid  = use_nested ? ggml_view_1d(ctx, g1_root, E + 2, sizeof(float)) : g1_root;
+        ggml_tensor * g1      = use_nested ? ggml_view_1d(ctx, g1_mid,  E,     sizeof(float)) : g1_root;
+
+        if (use_nested) {
+            // Sanity check GGML flattened view_src while keeping logical src[0] == mid
+            if (ws->view_src != ws_root || ws->src[0] != ws_mid ||
+                    g0->view_src != g0_root || g0->src[0] != g0_mid ||
+                    g1->view_src != g1_root || g1->src[0] != g1_mid) {
+                printf("[NANO_HC_TAIL] warm_prov nested view chain unexpected ");
+                ggml_free(ctx);
+                return false;
+            }
+            // Expand view nodes ahead of the fused subgraphs so they never break node adjacency.
+            ggml_build_forward_expand(gf, ws);
             ggml_build_forward_expand(gf, g0);
+            ggml_build_forward_expand(gf, g1);
         }
         ggml_tensor * sp_f = ggml_add(ctx, ggml_mul_mat(ctx, mix, S),
                 ggml_mul_mat(ctx, ggml_reshape_2d(ctx, ws, 1, 3), ggml_reshape_2d(ctx, U, 1, E)));
@@ -34182,41 +34206,86 @@ struct test_nano_hc_tail : public test_case {
         };
         float m[9] = { 0.9004905223846436f, 0.0f, 0.0f, 0.0f, 0.95f, 0.0f, 0.0f, 0.0f, 0.98f };
         ggml_backend_tensor_set(mix, m, 0, sizeof(m));
-        const float wv[3] = { 0.01882517896592617f, 0.25f, -0.125f };
-        ggml_backend_tensor_set(ws, wv, 0, sizeof(wv));
-        fill_t(rd0, dr); fill_t(rd1, dr); fill_t(g0_root, dg); fill_t(g1, dg);
+        if (use_nested) {
+            const float wv5[5] = { 0.0f, 0.0f, 0.01882517896592617f, 0.25f, -0.125f };
+            ggml_backend_tensor_set(ws_root, wv5, 0, sizeof(wv5));
+        } else {
+            const float wv3[3] = { 0.01882517896592617f, 0.25f, -0.125f };
+            ggml_backend_tensor_set(ws_root, wv3, 0, sizeof(wv3));
+        }
+        fill_t(rd0, dr); fill_t(rd1, dr); fill_t(g0_root, dg); fill_t(g1_root, dg);
 
+        // Mutate ws, g0, and g1 INDEPENDENTLY (never changing all three at once) so no working watch
+        // can conceal another missing watch, and test intermediate-view draft mutations in nested mode.
         struct phase_spec {
-            const char * name;
-            bool         mark;
-            bool         draft;
-            bool         expect_fused;
+            const char *  name;
+            ggml_tensor * target;       // nullptr = initial all-marked state
+            bool          set_mark;
+            bool          set_draft;
+            bool          expect_w;
+            bool          expect_n;
+            bool          is_ws_change;
         };
-        const phase_spec phases[4] = {
-            { "marked_1", true,  false, true  },
-            { "unmarked", false, false, false },
-            { "draft",    true,  true,  false },
-            { "marked_2", true,  false, true  },
-        };
+        std::vector<phase_spec> phases;
+        phases.push_back({ "init_marked",    nullptr, true,  false, true,  true,  false });
+        // Independent ws transitions (g0, g1 remain marked -> dual_rms_norm stays ON while write_add toggles)
+        phases.push_back({ "ws_unmarked",    ws_root, false, false, false, true,  true  });
+        phases.push_back({ "ws_marked",      ws_root, true,  false, true,  true,  true  });
+        phases.push_back({ "ws_root_draft",  ws_root, true,  true,  false, true,  true  });
+        phases.push_back({ "ws_root_clear",  ws_root, true,  false, true,  true,  true  });
+        if (use_nested) {
+            phases.push_back({ "ws_mid_draft", ws_mid, false, true,  false, true,  true  });
+            phases.push_back({ "ws_mid_clear", ws_mid, false, false, true,  true,  true  });
+        }
+        // Independent g0 transitions (ws, g1 remain marked -> write_add stays ON while dual_rms_norm toggles)
+        phases.push_back({ "g0_unmarked",    g0_root, false, false, true,  false, false });
+        phases.push_back({ "g0_marked",      g0_root, true,  false, true,  true,  false });
+        phases.push_back({ "g0_root_draft",  g0_root, true,  true,  true,  false, false });
+        phases.push_back({ "g0_root_clear",  g0_root, true,  false, true,  true,  false });
+        if (use_nested) {
+            phases.push_back({ "g0_mid_draft", g0_mid, false, true,  true,  false, false });
+            phases.push_back({ "g0_mid_clear", g0_mid, false, false, true,  true,  false });
+        }
+        // Independent g1 transitions (ws, g0 remain marked -> write_add stays ON while dual_rms_norm toggles)
+        phases.push_back({ "g1_unmarked",    g1_root, false, false, true,  false, false });
+        phases.push_back({ "g1_marked",      g1_root, true,  false, true,  true,  false });
+        phases.push_back({ "g1_root_draft",  g1_root, true,  true,  true,  false, false });
+        phases.push_back({ "g1_root_clear",  g1_root, true,  false, true,  true,  false });
+        if (use_nested) {
+            phases.push_back({ "g1_mid_draft", g1_mid, false, true,  true,  false, false });
+            phases.push_back({ "g1_mid_clear", g1_mid, false, false, true,  true,  false });
+        }
+
+        // Initialize all three roots to marked, zero draft flags anywhere in the chain.
+        for (ggml_tensor * wt : { ws_root, g0_root, g1_root }) {
+            wt->flags |= GGML_TENSOR_FLAG_NANO_HC_TAIL;
+            ggml_set_weight_role(wt, GGML_WEIGHT_ROLE_NONE, false);
+        }
+        if (use_nested) {
+            for (ggml_tensor * mt : { ws_mid, g0_mid, g1_mid, ws, g0, g1 }) {
+                mt->flags &= ~GGML_TENSOR_FLAG_NANO_HC_TAIL;
+                ggml_set_weight_role(mt, GGML_WEIGHT_ROLE_NONE, false);
+            }
+        }
 
         const size_t n_out = (size_t) ggml_nelements(out_f);
         std::vector<uint32_t> fb(n_out), ub(n_out);
         bool ok = true;
 
-        for (int ph = 0; ok && ph < 4; ++ph) {
+        for (size_t ph = 0; ok && ph < phases.size(); ++ph) {
             const auto & ps = phases[ph];
-            // Mutate leaf/view-root flags IN PLACE on the exact same buffers & cgraph (NO graph reset!)
-            for (ggml_tensor * wt : { ws, g0_root, g1 }) {
-                if (ps.mark) {
-                    wt->flags |= GGML_TENSOR_FLAG_NANO_HC_TAIL;
+            // Mutate ONE tensor's flags IN PLACE on the exact same buffers & cgraph (NO graph reset!)
+            if (ps.target != nullptr) {
+                if (ps.set_mark) {
+                    ps.target->flags |= GGML_TENSOR_FLAG_NANO_HC_TAIL;
                 } else {
-                    wt->flags &= ~GGML_TENSOR_FLAG_NANO_HC_TAIL;
+                    ps.target->flags &= ~GGML_TENSOR_FLAG_NANO_HC_TAIL;
                 }
-                ggml_set_weight_role(wt, GGML_WEIGHT_ROLE_NONE, ps.draft);
+                ggml_set_weight_role(ps.target, GGML_WEIGHT_ROLE_NONE, ps.set_draft);
             }
 
-            const int64_t ew = ps.expect_fused ? exp_w : 0;
-            const int64_t en = ps.expect_fused ? exp_n : 0;
+            const int64_t ew = ps.expect_w ? exp_w : 0;
+            const int64_t en = ps.expect_n ? exp_n : 0;
             int64_t ph_caps = 0;
             int64_t ph_reps = 0;
 
@@ -34247,7 +34316,8 @@ struct test_nano_hc_tail : public test_case {
             }
 
             if (ok && graphs_active(backend)) {
-                if (env_on() && ph_caps < 1) {
+                const bool expect_recap = (ph == 0) || (env_on() && (!ps.is_ws_change || exp_w > 0));
+                if (expect_recap && ph_caps < 1) {
                     printf("[NANO_HC_TAIL] warm_prov(%s) failed to invalidate/recapture graph (caps=%lld) ",
                            ps.name, (long long) ph_caps);
                     ok = false;
@@ -49015,10 +49085,12 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     test_cases.emplace_back(new test_nano_hc_tail(3, 3072, 1, 0));
     // 8. Independent CUDA contexts sharing CUDA0 counter isolation test (sequential + concurrent threads)
     test_cases.emplace_back(new test_nano_hc_tail(4, 3072, 1, 0));
-    // 9. Warm same-buffer provenance transitions (marked -> unmarked -> draft -> marked, NO reset) + alternating shapes
-    test_cases.emplace_back(new test_nano_hc_tail(5, 3072, 1, 0));           // cgraph->uid == 0 (node-props walk)
-    test_cases.emplace_back(new test_nano_hc_tail(5, 3072, 1, 1));           // cgraph->uid != 0 (BOTH UID shortcuts + view-root mutation)
+    // 9. Warm same-buffer provenance transitions (independent ws/g0/g1 direct-root & nested-view, NO reset) + alternating shapes
+    test_cases.emplace_back(new test_nano_hc_tail(5, 3072, 1, 0));           // direct-root independent ws/g0/g1, cgraph->uid == 0
+    test_cases.emplace_back(new test_nano_hc_tail(5, 3072, 1, 1));           // direct-root independent ws/g0/g1, cgraph->uid != 0 (BOTH UID shortcuts)
     test_cases.emplace_back(new test_nano_hc_tail(5, 3072, 1, 2));           // alternating eligible (T=1) and fallback (T=3) on warm context
+    test_cases.emplace_back(new test_nano_hc_tail(5, 3072, 1, 3));           // nested-view (root->mid->leaf) independent ws/g0/g1, cgraph->uid == 0
+    test_cases.emplace_back(new test_nano_hc_tail(5, 3072, 1, 4));           // nested-view (root->mid->leaf) independent ws/g0/g1, cgraph->uid != 0
     // 10. Genuine concurrent-event guard test (declines B under GGML_CUDA_GRAPH_OPT=1, engages normally under =0)
     test_cases.emplace_back(new test_nano_hc_tail(6, 3072, 1, 0));
     // 11. Q8 INKGLUE NORMQ dispatch precedence (variant=0 prefetch OFF: NORMQ wins cleanly; variant=1 prefetch ON: B dual_norm engages)

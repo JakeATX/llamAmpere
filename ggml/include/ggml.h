@@ -1013,13 +1013,66 @@ extern "C" {
         }
     }
     static inline bool ggml_is_nano_hc_tail(const struct ggml_tensor * t) {
-        while (t != NULL) {
-            if ((t->flags & GGML_TENSOR_FLAG_NANO_HC_TAIL) != 0) {
-                return true;
-            }
-            t = t->view_src;
+        if (t == NULL) {
+            return false;
         }
-        return false;
+        bool has_nano  = false;
+        bool has_draft = false;
+        const struct ggml_tensor * root = NULL;
+        const struct ggml_tensor * p    = t;
+        for (int depth = 0; p != NULL && depth < 64; ++depth) {
+            if ((p->flags & GGML_TENSOR_FLAG_NANO_HC_TAIL) != 0) {
+                has_nano = true;
+            }
+            if (ggml_weight_role_is_draft(p)) {
+                has_draft = true;
+            }
+            if (p->op == GGML_OP_NONE) {
+                if (p->src[0] != NULL) {
+                    return false;
+                }
+                if (p->view_src != NULL) {
+                    if (p->view_src == p) {
+                        return false;
+                    }
+                    p = p->view_src;
+                    continue;
+                }
+                root = p;
+                break;
+            }
+            if (p->op == GGML_OP_VIEW || p->op == GGML_OP_RESHAPE ||
+                    p->op == GGML_OP_PERMUTE || p->op == GGML_OP_TRANSPOSE) {
+                if (p->src[0] == NULL || p->view_src == NULL || p->src[0] == p) {
+                    return false;
+                }
+                p = p->src[0];
+                continue;
+            }
+            return false;
+        }
+        if (root == NULL || root->op != GGML_OP_NONE || root->view_src != NULL) {
+            return false;
+        }
+        if (t->view_src != NULL) {
+            const struct ggml_tensor * sr = t->view_src;
+            for (int depth = 0; sr != NULL && sr->view_src != NULL && depth < 64; ++depth) {
+                if ((sr->flags & GGML_TENSOR_FLAG_NANO_HC_TAIL) != 0) {
+                    has_nano = true;
+                }
+                if (ggml_weight_role_is_draft(sr)) {
+                    has_draft = true;
+                }
+                if (sr->view_src == sr) {
+                    return false;
+                }
+                sr = sr->view_src;
+            }
+            if (sr != root) {
+                return false;
+            }
+        }
+        return has_nano && !has_draft;
     }
 
     //

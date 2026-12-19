@@ -92,17 +92,21 @@ static int test_flag_parsing() {
 }
 
 static int test_view_chain_provenance_and_transitions() {
-    ggml_init_params p = { ggml_tensor_overhead() * 32, NULL, true };
+    ggml_init_params p = { ggml_tensor_overhead() * 64, NULL, true };
     ggml_context * ctx = ggml_init(p);
     CHECK(ctx != nullptr);
 
     ggml_tensor * root = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, 3076);
     ggml_tensor * mid  = ggml_view_1d(ctx, root, 3074, sizeof(float));
     ggml_tensor * leaf = ggml_view_1d(ctx, mid,  3072, sizeof(float));
+    // Verify GGML indeed flattened view_src while keeping logical src[0]
+    CHECK(leaf->view_src == root);
+    CHECK(leaf->src[0]   == mid);
 
     // Unmarked initially
     CHECK(!nano_hc_weight_marked(root));
     CHECK(!nano_hc_weight_marked(leaf));
+    CHECK(!ggml_is_nano_hc_tail(leaf));
     const uint32_t st_unmarked = nano_hc_weight_provenance_state(leaf);
 
     // Mark root -> propagates through multi-level views
@@ -110,6 +114,7 @@ static int test_view_chain_provenance_and_transitions() {
     CHECK(nano_hc_weight_marked(root));
     CHECK(nano_hc_weight_marked(mid));
     CHECK(nano_hc_weight_marked(leaf));
+    CHECK(ggml_is_nano_hc_tail(leaf));
     const uint32_t st_marked = nano_hc_weight_provenance_state(leaf);
     CHECK(st_marked != st_unmarked);
 
@@ -117,6 +122,7 @@ static int test_view_chain_provenance_and_transitions() {
     ggml_set_weight_role(root, GGML_WEIGHT_ROLE_NONE, true);
     CHECK(!nano_hc_weight_marked(root));
     CHECK(!nano_hc_weight_marked(leaf));
+    CHECK(!ggml_is_nano_hc_tail(leaf));
     const uint32_t st_draft_root = nano_hc_weight_provenance_state(leaf);
     CHECK(st_draft_root != st_marked);
     CHECK(st_draft_root != st_unmarked);
@@ -127,17 +133,74 @@ static int test_view_chain_provenance_and_transitions() {
     CHECK(nano_hc_weight_marked(root));
     CHECK(!nano_hc_weight_marked(mid));
     CHECK(!nano_hc_weight_marked(leaf));
+    CHECK(!ggml_is_nano_hc_tail(leaf));
     CHECK(nano_hc_weight_provenance_state(leaf) == st_draft_root);
 
     // Clear intermediate draft -> back to marked
     ggml_set_weight_role(mid, GGML_WEIGHT_ROLE_NONE, false);
     CHECK(nano_hc_weight_marked(leaf));
+    CHECK(ggml_is_nano_hc_tail(leaf));
     CHECK(nano_hc_weight_provenance_state(leaf) == st_marked);
+
+    // Multi-level view + reshape chain (mirrors w2 = reshape_2d(view(view(ws_root)), 1, 3))
+    ggml_tensor * w_root = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, 5);
+    ggml_tensor * w_mid  = ggml_view_1d(ctx, w_root, 4, sizeof(float));
+    ggml_tensor * w_leaf = ggml_view_1d(ctx, w_mid,  3, sizeof(float));
+    ggml_tensor * w_rsh  = ggml_reshape_2d(ctx, w_leaf, 1, 3);
+    ggml_set_nano_hc_tail(w_root);
+    CHECK(nano_hc_weight_marked(w_rsh));
+    CHECK(ggml_is_nano_hc_tail(w_rsh));
+    // Draft on intermediate w_mid must veto w_rsh despite flattened view_src == w_root
+    ggml_set_weight_role(w_mid, GGML_WEIGHT_ROLE_NONE, true);
+    CHECK(!nano_hc_weight_marked(w_rsh));
+    CHECK(!ggml_is_nano_hc_tail(w_rsh));
+    ggml_set_weight_role(w_mid, GGML_WEIGHT_ROLE_NONE, false);
+    CHECK(nano_hc_weight_marked(w_rsh));
+    // Draft on w_leaf must also veto w_rsh
+    ggml_set_weight_role(w_leaf, GGML_WEIGHT_ROLE_NONE, true);
+    CHECK(!nano_hc_weight_marked(w_rsh));
+    ggml_set_weight_role(w_leaf, GGML_WEIGHT_ROLE_NONE, false);
+    CHECK(nano_hc_weight_marked(w_rsh));
+
+    // Pure OP_NONE ggml_view_tensor alias follows view_src and honors draft
+    ggml_tensor * v_none = ggml_view_tensor(ctx, root);
+    CHECK(nano_hc_weight_marked(v_none));
+    ggml_set_weight_role(v_none, GGML_WEIGHT_ROLE_NONE, true);
+    CHECK(!nano_hc_weight_marked(v_none));
+    CHECK(!ggml_is_nano_hc_tail(v_none));
 
     // Non-leaf compute tensor must NEVER be accepted even if Nano flag is set
     ggml_tensor * comp = ggml_dup(ctx, root);
     ggml_set_nano_hc_tail(comp);
     CHECK(!nano_hc_weight_marked(comp));
+    CHECK(!ggml_is_nano_hc_tail(comp));
+    ggml_tensor * comp_view = ggml_view_1d(ctx, comp, 3072, 0);
+    CHECK(!nano_hc_weight_marked(comp_view));
+    CHECK(!ggml_is_nano_hc_tail(comp_view));
+
+    // In-place compute aliases (scale_inplace, add_inplace, cpy) set view_src == root,
+    // and views over them flatten view_src == root too; ALL must be rejected!
+    ggml_tensor * sc_in  = ggml_scale_inplace(ctx, root, 2.0f);
+    CHECK(sc_in->view_src == root);
+    CHECK(!nano_hc_weight_marked(sc_in));
+    CHECK(!ggml_is_nano_hc_tail(sc_in));
+    ggml_tensor * sc_view = ggml_view_1d(ctx, sc_in, 3072, 0);
+    CHECK(sc_view->view_src == root);
+    CHECK(!nano_hc_weight_marked(sc_view));
+    CHECK(!ggml_is_nano_hc_tail(sc_view));
+
+    ggml_tensor * other   = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, 3076);
+    ggml_tensor * add_in  = ggml_add_inplace(ctx, root, other);
+    CHECK(add_in->view_src == root);
+    CHECK(!nano_hc_weight_marked(add_in));
+    ggml_tensor * add_view = ggml_view_1d(ctx, add_in, 3072, 0);
+    CHECK(!nano_hc_weight_marked(add_view));
+
+    ggml_tensor * cpy_dst = ggml_cpy(ctx, other, root);
+    CHECK(cpy_dst->view_src == root);
+    CHECK(!nano_hc_weight_marked(cpy_dst));
+    ggml_tensor * cpy_view = ggml_view_1d(ctx, cpy_dst, 3072, 0);
+    CHECK(!nano_hc_weight_marked(cpy_view));
 
     ggml_free(ctx);
     return 0;
