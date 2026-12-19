@@ -119,17 +119,219 @@ struct moe_og_exact_banks {
     unsigned long long stride[3];
     int max_slots[3];
     int is_down[3];
+    int orig_k[3]; // op->src[3+k] slot index: 0=down, 1=up, 2=gate
 };
 
-// Cooperative single-block (64-thread) validator for complete, non-overlapping copy span coverage across
-// every planned missing destination slot and every projection bank (handles coalesced multi-slot runs).
+static __device__ __forceinline__ bool exact_dev_row_in_mask(int r, unsigned long long mask0, unsigned long long mask1) {
+    if ((mask0 | mask1) == 0ULL) {
+        return true;
+    }
+    if (r < 0 || r >= 128) {
+        return false;
+    }
+    return (((r < 64 ? mask0 : mask1) >> (r & 63)) & 1ULL) != 0ULL;
+}
+
+// Cooperative 64-thread pre-mutation validator for wire updates & pooled inverse ownership (Blocker #2):
+//   - unique in-bounds wire update keys inside this layer's bank group
+//   - every permanent fill (v < n_slots) matches a planned miss of this layer & targets a distinct slot
+//   - every eviction (v >= n_slots) invalidates a pre-update resident owner of a filled slot
+//   - every pre-existing pooled owner in map_base of any filled slot is explicitly invalidated in s_upd[]
+static __device__ __forceinline__ int exact_validate_updates_and_owners_block(
+        const int32_t * map_base,
+        int row,
+        int n_rows,
+        int n_expert,
+        int n_slots,
+        const int * s_upd,
+        int n_upd,
+        const int * s_miss_exp,
+        const int * s_miss_slot,
+        int n_misses_u,
+        unsigned long long gmask0,
+        unsigned long long gmask1,
+        int * s_pfill,
+        int * s_evict_k) {
+    const int t = threadIdx.x;
+    const int map_total = n_rows * n_expert;
+    int local_bad = 0;
+
+    // 1. Validate bounds, group membership, non-negative values, and unique wire update keys.
+    for (int u = t; u < n_upd; u += blockDim.x) {
+        const int k = s_upd[2 * u];
+        const int v = s_upd[2 * u + 1];
+        if (k < 0 || k >= map_total || v < 0) {
+            local_bad = 1;
+            break;
+        }
+        const int r = k / n_expert;
+        if (!exact_dev_row_in_mask(r, gmask0, gmask1)) {
+            local_bad = 1;
+            break;
+        }
+        for (int u2 = u + 1; u2 < n_upd; ++u2) {
+            if (s_upd[2 * u2] == k) {
+                local_bad = 1;
+                break;
+            }
+        }
+        if (local_bad) {
+            break;
+        }
+        if (v < n_slots) {
+            const int e = k - r * n_expert;
+            bool match_miss = false;
+            if (r == row) {
+                for (int m = 0; m < n_misses_u; ++m) {
+                    if (s_miss_exp[m] == e && s_miss_slot[m] == v) {
+                        match_miss = true;
+                        break;
+                    }
+                }
+            }
+            if (!match_miss) {
+                local_bad = 1;
+                break;
+            }
+            for (int u2 = u + 1; u2 < n_upd; ++u2) {
+                if (s_upd[2 * u2 + 1] == v) {
+                    local_bad = 1;
+                    break;
+                }
+            }
+        } else {
+            const int old_s = map_base[k];
+            if (old_s < 0 || old_s >= n_slots) {
+                local_bad = 1;
+                break;
+            }
+        }
+        if (local_bad) {
+            break;
+        }
+    }
+    if (__syncthreads_or(local_bad) != 0) {
+        return 0;
+    }
+
+    // 2. Verify every permanent miss has a matching fill update & collect permanent fill slots + evicted keys.
+    __shared__ int s_n_pfill;
+    __shared__ int s_n_evict;
+    __shared__ unsigned long long s_bloom;
+    __shared__ int s_hdr_bad;
+    if (t == 0) {
+        int np = 0, ne = 0, hbad = 0;
+        unsigned long long bl = 0ULL;
+        for (int u = 0; u < n_upd; ++u) {
+            const int k = s_upd[2 * u];
+            const int v = s_upd[2 * u + 1];
+            if (v < n_slots) {
+                if (np < GGML_MOE_OG_MAX_IDS) {
+                    s_pfill[np++] = v;
+                    bl |= (1ULL << (v & 63));
+                } else {
+                    hbad = 1;
+                }
+            } else {
+                if (ne < GGML_MOE_OG_MAX_UPD) {
+                    s_evict_k[ne++] = k;
+                } else {
+                    hbad = 1;
+                }
+            }
+        }
+        for (int m = 0; m < n_misses_u && !hbad; ++m) {
+            if (s_miss_slot[m] < n_slots) {
+                const int want_k = row * n_expert + s_miss_exp[m];
+                bool found = false;
+                for (int u = 0; u < n_upd; ++u) {
+                    if (s_upd[2 * u] == want_k && s_upd[2 * u + 1] == s_miss_slot[m]) {
+                        found = true;
+                        break;
+                    }
+                }
+                if (!found) {
+                    hbad = 1;
+                }
+            }
+        }
+        for (int ei = 0; ei < ne && !hbad; ++ei) {
+            const int old_s = map_base[s_evict_k[ei]];
+            bool filled = false;
+            for (int j = 0; j < np; ++j) {
+                if (s_pfill[j] == old_s) {
+                    filled = true;
+                    break;
+                }
+            }
+            if (!filled) {
+                hbad = 1;
+            }
+        }
+        s_n_pfill = np;
+        s_n_evict = ne;
+        s_bloom   = bl;
+        s_hdr_bad = hbad;
+    }
+    __syncthreads();
+    if (s_hdr_bad != 0) {
+        return 0;
+    }
+
+    // 3. Scan map_base across all rows in this layer's bank group: every displaced pre-update owner MUST be evicted.
+    const int n_pfill = s_n_pfill;
+    const int n_evict = s_n_evict;
+    const unsigned long long bloom = s_bloom;
+    if (n_pfill > 0) {
+        for (int r = 0; r < n_rows && !local_bad; ++r) {
+            if (!exact_dev_row_in_mask(r, gmask0, gmask1)) {
+                continue;
+            }
+            const int base = r * n_expert;
+            for (int e = t; e < n_expert; e += blockDim.x) {
+                const int old_s = map_base[base + e];
+                if (old_s < 0 || old_s >= n_slots || ((bloom >> (old_s & 63)) & 1ULL) == 0ULL) {
+                    continue;
+                }
+                bool hits_fill = false;
+                for (int j = 0; j < n_pfill; ++j) {
+                    if (s_pfill[j] == old_s) {
+                        hits_fill = true;
+                        break;
+                    }
+                }
+                if (!hits_fill) {
+                    continue;
+                }
+                const int old_k = base + e;
+                bool evicted = false;
+                for (int ei = 0; ei < n_evict; ++ei) {
+                    if (s_evict_k[ei] == old_k) {
+                        evicted = true;
+                        break;
+                    }
+                }
+                if (!evicted) {
+                    local_bad = 1;
+                    break;
+                }
+            }
+        }
+    }
+    return __syncthreads_or(local_bad) == 0 ? 1 : 0;
+}
+
+// Cooperative single-block (64-thread) validator for complete, non-overlapping copy span coverage and
+// fail-closed source identity across every planned missing destination slot and projection bank.
 static __device__ __forceinline__ void exact_validate_copy_descs_block(
         const unsigned long long * s_copy,
         int n_copy,
+        const int * s_miss_exp,
         const int * s_miss_slot,
         int n_misses_u,
         int max_valid_slot,
         const moe_og_exact_banks & banks,
+        const ggml_moe_og_exact_layer_meta * layer_meta,
         int proj_pipe,
         int * s_cov_ok,
         unsigned long long * s_exp_up_bytes,
@@ -171,20 +373,37 @@ static __device__ __forceinline__ void exact_validate_copy_descs_block(
         bool ok = (any_span_bad == 0) &&
                   (n_misses_u > 0 && n_misses_u <= GGML_MOE_OG_MAX_IDS) &&
                   (n_copy > 0 && n_copy <= GGML_MOE_OG_MAX_COPY) &&
-                  (banks.n_banks > 0 && banks.n_banks <= 3);
+                  (banks.n_banks > 0 && banks.n_banks <= 3) &&
+                  (layer_meta != nullptr);
         unsigned long long exp_up = 0ULL;
         unsigned long long exp_dn = 0ULL;
         int n_up_banks = 0;
         int n_dn_banks = 0;
         if (ok) {
+            for (int bi = 0; bi < banks.n_banks; ++bi) {
+                const int k = banks.orig_k[bi];
+                if (k < 0 || k >= 3) { ok = false; break; }
+                const uint32_t smode = layer_meta->src_mode[k];
+                if (smode == GGML_MOE_OG_EXACT_SRC_DIRECT) {
+                    if (layer_meta->host_base[k] == 0ULL || layer_meta->host_stride[k] == 0ULL) {
+                        ok = false;
+                        break;
+                    }
+                } else if (smode != GGML_MOE_OG_EXACT_SRC_RAM) {
+                    ok = false; // fail-closed on GGML_MOE_OG_EXACT_SRC_NONE or unknown mode
+                    break;
+                }
+            }
+        }
+        if (ok) {
             for (int m = 0; m < n_misses_u; ++m) {
                 const int sl = s_miss_slot[m];
-                if (sl < 0 || sl >= max_valid_slot) {
+                if (sl < 0 || sl >= max_valid_slot || s_miss_exp[m] < 0) {
                     ok = false;
                     break;
                 }
                 for (int k = 0; k < m; ++k) {
-                    if (s_miss_slot[k] == sl) {
+                    if (s_miss_slot[k] == sl || s_miss_exp[k] == s_miss_exp[m]) {
                         ok = false;
                         break;
                     }
@@ -197,6 +416,7 @@ static __device__ __forceinline__ void exact_validate_copy_descs_block(
         unsigned long long cov[3] = { 0ULL, 0ULL, 0ULL };
         if (ok) {
             for (int c = 0; c < n_copy; ++c) {
+                const unsigned long long s = s_copy[3 * c + 0];
                 const unsigned long long d = s_copy[3 * c + 1];
                 const unsigned long long b = s_copy[3 * c + 2];
                 int b_hit = -1;
@@ -224,6 +444,10 @@ static __device__ __forceinline__ void exact_validate_copy_descs_block(
                     ok = false;
                     break;
                 }
+                const int orig_k = banks.orig_k[b_hit];
+                const uint32_t smode = layer_meta->src_mode[orig_k];
+                const unsigned long long hbase   = layer_meta->host_base[orig_k];
+                const unsigned long long hstride = layer_meta->host_stride[orig_k];
                 for (unsigned long long j = 0ULL; j < k_run; ++j) {
                     const int sl = (int) (slot0 + j);
                     int m_hit = -1;
@@ -241,6 +465,14 @@ static __device__ __forceinline__ void exact_validate_copy_descs_block(
                     if ((cov[b_hit] & bit) != 0ULL) {
                         ok = false; // duplicate coverage
                         break;
+                    }
+                    if (smode == GGML_MOE_OG_EXACT_SRC_DIRECT) {
+                        const unsigned long long exp_src = hbase + (unsigned long long) s_miss_exp[m_hit] * hstride;
+                        const unsigned long long act_src = s + j * stride;
+                        if (act_src != exp_src) {
+                            ok = false; // swapped projection or wrong expert source rejected
+                            break;
+                        }
                     }
                     cov[b_hit] |= bit;
                 }
@@ -329,8 +561,12 @@ static __global__ void k_moe_og_exact_plan(
     __shared__ int s_ids[GGML_MOE_OG_MAX_IDS];
     __shared__ int s_upd[GGML_MOE_OG_MAX_UPD * 2];
     __shared__ unsigned long long s_copy[GGML_MOE_OG_MAX_COPY * 3];
+    __shared__ int s_resolved[GGML_MOE_OG_MAX_IDS];
     __shared__ int s_miss_tmp[GGML_MOE_OG_MAX_IDS];
+    __shared__ int s_miss_exp[GGML_MOE_OG_MAX_IDS];
     __shared__ int s_miss_slot[GGML_MOE_OG_MAX_IDS];
+    __shared__ int s_pfill[GGML_MOE_OG_MAX_IDS];
+    __shared__ int s_evict_k[GGML_MOE_OG_MAX_UPD];
     __shared__ unsigned long long s_seq;
     __shared__ unsigned long long s_state;
     __shared__ unsigned long long s_exp_up_bytes;
@@ -497,8 +733,6 @@ static __global__ void k_moe_og_exact_plan(
 
     const int n_upd  = s_n_upd;
     const int n_copy = s_n_copy_rx;
-    const int map_total = n_rows * n_expert;
-    int upd_bad = 0;
     if (s_state == 1ULL) {
         const ggml_moe_og_rec * rec = &ring->rec[seq % GGML_MOE_OG_RING];
         if (n_upd > 0) {
@@ -514,52 +748,83 @@ static __global__ void k_moe_og_exact_plan(
             }
         }
         __syncthreads();
-        for (int u = t; u < n_upd; u += blockDim.x) {
-            const int k = s_upd[2 * u];
-            if (k < 0 || k >= map_total) {
-                upd_bad = 1;
-            }
-        }
     }
-    const int any_upd_bad = __syncthreads_or(upd_bad);
 
-    // B2 + Blocker #3: resolve EVERY active route against map_base overlaid with s_upd[] BEFORE mutating
-    // map_base or clamping, and validate complete non-overlapping projection copy coverage for every planned miss.
+    // Blocker #2/#3: resolve EVERY active route against map_base overlaid with s_upd[] BEFORE mutating
+    // map_base: require unchanged active hits, distinct slots for distinct active experts across hits+misses,
+    // unique wire update keys, explicit invalidation of displaced pooled owners, and fail-closed copy/source coverage.
     int raw_slot = -1;
+    int route_bad = 0;
     if (t < n_ids && active) {
         raw_slot = slot0;
-        if (s_state == 1ULL && any_upd_bad == 0) {
+        if (s_state == 1ULL) {
             const int my_key = row * n_expert + e;
             for (int u = 0; u < n_upd; ++u) {
                 if (s_upd[2 * u] == my_key) {
                     raw_slot = s_upd[2 * u + 1];
                 }
             }
+            if (slot0 < n_slots && raw_slot != slot0) {
+                route_bad = 1; // active hit cannot be evicted or moved
+            }
         }
     }
     const bool unresolved = (t < n_ids) && active && (raw_slot < 0 || raw_slot >= n_slots);
-    const int n_bad_u = __syncthreads_count(first_occ && unresolved);
-
+    if (unresolved) {
+        route_bad = 1;
+    }
+    s_resolved[t] = (t < n_ids && active) ? raw_slot : -1;
     s_miss_tmp[t] = (first_occ && slot0 >= n_slots) ? raw_slot : -2;
     __syncthreads();
+    if (t < n_ids && active && s_state == 1ULL) {
+        for (int j = 0; j < n_ids; ++j) {
+            if (s_ids[j] == e) {
+                if (s_resolved[j] != raw_slot) {
+                    route_bad = 1;
+                    break;
+                }
+            } else if (s_ids[j] >= 0 && s_resolved[j] == raw_slot) {
+                route_bad = 1; // live-hit collision or miss-miss collision
+                break;
+            }
+        }
+    }
+    const int n_bad_u = __syncthreads_count(first_occ && (unresolved || route_bad != 0));
+
     if (t == 0) {
         int nm = 0;
         for (int i = 0; i < n_ids && nm < GGML_MOE_OG_MAX_IDS; ++i) {
             if (s_miss_tmp[i] != -2) {
-                s_miss_slot[nm++] = s_miss_tmp[i];
+                s_miss_exp[nm]  = s_ids[i];
+                s_miss_slot[nm] = s_miss_tmp[i];
+                nm++;
             }
         }
     }
     __syncthreads();
 
-    if (s_state == 1ULL && any_upd_bad == 0 && n_bad_u == 0) {
+    const ggml_moe_og_exact_ext * ext = (const ggml_moe_og_exact_ext *) (uintptr_t) ring->exact_ext_ptr;
+    const ggml_moe_og_exact_layer_meta * layer_meta =
+            (ext != nullptr && layer >= 0 && layer < GGML_MOE_OG_PF_MAX_LAYERS) ? &ext->layers[layer] : nullptr;
+    const unsigned long long gmask0 = layer_meta != nullptr ? layer_meta->group_row_mask[0] : 0ULL;
+    const unsigned long long gmask1 = layer_meta != nullptr ? layer_meta->group_row_mask[1] : 0ULL;
+
+    int upd_ok = 0;
+    if (s_state == 1ULL && n_bad_u == 0 && layer_meta != nullptr) {
+        upd_ok = exact_validate_updates_and_owners_block(
+                map_base, row, n_rows, n_expert, n_slots,
+                s_upd, n_upd, s_miss_exp, s_miss_slot, n_misses_u,
+                gmask0, gmask1, s_pfill, s_evict_k);
+    }
+
+    if (s_state == 1ULL && n_bad_u == 0 && upd_ok != 0) {
         exact_validate_copy_descs_block(
-                s_copy, n_copy, s_miss_slot, n_misses_u, n_slots, banks, proj_pipe,
+                s_copy, n_copy, s_miss_exp, s_miss_slot, n_misses_u, n_slots, banks, layer_meta, proj_pipe,
                 &s_cov_ok, &s_exp_up_bytes, &s_exp_dn_bytes);
     }
 
     if (t == 0) {
-        const bool ok = (s_state == 1ULL && any_upd_bad == 0 && n_bad_u == 0 && s_cov_ok != 0);
+        const bool ok = (s_state == 1ULL && n_bad_u == 0 && upd_ok != 0 && s_cov_ok != 0);
         s_plan_ok = ok ? 1 : 0;
         if (!ok) {
             if (*(volatile unsigned long long *) &ring->error == 0ULL) {
@@ -1231,6 +1496,7 @@ static bool exact_extract_banks(const ggml_tensor * dst, int min_slots, bool pro
         out.stride[out.n_banks]    = stride;
         out.max_slots[out.n_banks] = max_slots;
         out.is_down[out.n_banks]   = (k == 0) ? 1 : 0;
+        out.orig_k[out.n_banks]    = k;
         out.n_banks++;
     }
     if (out.n_banks <= 0) {
@@ -1527,7 +1793,10 @@ static __global__ void k_moe_og_exact_verify_publish(
     __shared__ unsigned long long s_copy[GGML_MOE_OG_MAX_COPY * 3];
     __shared__ int s_out[GGML_MOE_OG_MAX_IDS];
     __shared__ int s_miss_tmp[GGML_MOE_OG_MAX_IDS];
+    __shared__ int s_miss_exp[GGML_MOE_OG_MAX_IDS];
     __shared__ int s_miss_slot[GGML_MOE_OG_MAX_IDS];
+    __shared__ int s_pfill[GGML_MOE_OG_MAX_IDS];
+    __shared__ int s_evict_k[GGML_MOE_OG_MAX_UPD];
     __shared__ unsigned long long s_seq;
     __shared__ unsigned long long s_state;
     __shared__ unsigned long long s_exp_up_bytes;
@@ -1658,10 +1927,8 @@ static __global__ void k_moe_og_exact_verify_publish(
         return;
     }
 
-    const int n_upd     = s_n_upd;
-    const int n_copy    = s_n_copy_rx;
-    const int map_total = n_rows * n_expert;
-    int upd_bad = 0;
+    const int n_upd  = s_n_upd;
+    const int n_copy = s_n_copy_rx;
     if (s_state == 1ULL) {
         const ggml_moe_og_rec * rec = &ring->rec[seq % GGML_MOE_OG_RING];
         if (n_upd > 0) {
@@ -1681,26 +1948,22 @@ static __global__ void k_moe_og_exact_verify_publish(
             s_out[t] = exact_ld_relaxed_sys_i32(&ext->rec[seq % GGML_MOE_OG_RING].out_slots[t]);
         }
         __syncthreads();
-        for (int u = t; u < n_upd; u += blockDim.x) {
-            const int k = s_upd[2 * u];
-            if (k < 0 || k >= map_total) {
-                upd_bad = 1;
-            }
-        }
     }
-    const int any_upd_bad = __syncthreads_or(upd_bad);
 
     // Resolve each route against map_base overlaid with s_upd[] + out_slots[] BEFORE mutating map_base.
     int bad_r = 0;
     int resolved_slot = -1;
     if (t < n_ids) {
         int post_map = slot0;
-        if (active && s_state == 1ULL && any_upd_bad == 0) {
+        if (active && s_state == 1ULL) {
             const int my_key = row * n_expert + e;
             for (int u = 0; u < n_upd; ++u) {
                 if (s_upd[2 * u] == my_key) {
                     post_map = s_upd[2 * u + 1];
                 }
+            }
+            if (slot0 < n_slots && post_map != slot0) {
+                bad_r = 1; // active hit cannot be evicted or remapped
             }
         }
         if (s_state == 1ULL) {
@@ -1731,15 +1994,23 @@ static __global__ void k_moe_og_exact_verify_publish(
                     resolved_slot = -1;
                 }
             }
+            if (active && slot0 < n_slots && resolved_slot != slot0) {
+                bad_r = 1; // active hit output must keep its pre-update slot
+            }
         }
     }
-    // Check that duplicate expert IDs across rows resolve to the exact same slot.
-    s_miss_tmp[t] = (t < n_ids) ? resolved_slot : -2;
+    // Check that identical expert IDs share one slot AND distinct active experts use distinct slots.
+    s_miss_tmp[t] = (t < n_ids && active) ? resolved_slot : -2;
     __syncthreads();
     if (t < n_ids && active && s_state == 1ULL) {
         for (int j = 0; j < n_ids; ++j) {
-            if (s_ids[j] == e && s_miss_tmp[j] != resolved_slot) {
-                bad_r = 1;
+            if (s_ids[j] == e) {
+                if (s_miss_tmp[j] != resolved_slot) {
+                    bad_r = 1;
+                    break;
+                }
+            } else if (s_ids[j] >= 0 && s_miss_tmp[j] == resolved_slot) {
+                bad_r = 1; // live-hit collision or duplicate destination slot across distinct experts
                 break;
             }
         }
@@ -1749,7 +2020,6 @@ static __global__ void k_moe_og_exact_verify_publish(
     if (t == 0) {
         int nm = 0;
         for (int i = 0; i < n_ids && nm < GGML_MOE_OG_MAX_IDS; ++i) {
-            // Re-check first occurrence & pre-update miss using s_ids / map_row
             const int ei = s_ids[i];
             if (ei < 0) {
                 continue;
@@ -1759,20 +2029,36 @@ static __global__ void k_moe_og_exact_verify_publish(
                 if (s_ids[j] == ei) { first = false; break; }
             }
             if (first && exact_ld_volatile_i32((const int *) (map_row + ei)) >= n_slots) {
-                s_miss_slot[nm++] = s_miss_tmp[i];
+                s_miss_exp[nm]  = ei;
+                s_miss_slot[nm] = s_miss_tmp[i];
+                nm++;
             }
         }
     }
     __syncthreads();
 
-    if (s_state == 1ULL && any_upd_bad == 0 && any_route_bad == 0) {
+    const ggml_moe_og_exact_ext * ext = (const ggml_moe_og_exact_ext *) (uintptr_t) ring->exact_ext_ptr;
+    const ggml_moe_og_exact_layer_meta * layer_meta =
+            (ext != nullptr && layer >= 0 && layer < GGML_MOE_OG_PF_MAX_LAYERS) ? &ext->layers[layer] : nullptr;
+    const unsigned long long gmask0 = layer_meta != nullptr ? layer_meta->group_row_mask[0] : 0ULL;
+    const unsigned long long gmask1 = layer_meta != nullptr ? layer_meta->group_row_mask[1] : 0ULL;
+
+    int upd_ok = 0;
+    if (s_state == 1ULL && any_route_bad == 0 && layer_meta != nullptr) {
+        upd_ok = exact_validate_updates_and_owners_block(
+                map_base, row, n_rows, n_expert, n_slots,
+                s_upd, n_upd, s_miss_exp, s_miss_slot, n_misses_u,
+                gmask0, gmask1, s_pfill, s_evict_k);
+    }
+
+    if (s_state == 1ULL && any_route_bad == 0 && upd_ok != 0) {
         exact_validate_copy_descs_block(
-                s_copy, n_copy, s_miss_slot, n_misses_u, s_max_slot, banks, /*proj_pipe=*/0,
+                s_copy, n_copy, s_miss_exp, s_miss_slot, n_misses_u, s_max_slot, banks, layer_meta, /*proj_pipe=*/0,
                 &s_cov_ok, &s_exp_up_bytes, &s_exp_dn_bytes);
     }
 
     if (t == 0) {
-        const bool ok = (s_state == 1ULL && any_upd_bad == 0 && any_route_bad == 0 && s_cov_ok != 0);
+        const bool ok = (s_state == 1ULL && any_route_bad == 0 && upd_ok != 0 && s_cov_ok != 0);
         s_plan_ok = ok ? 1 : 0;
         if (!ok) {
             if (*(volatile unsigned long long *) &ring->error == 0ULL) {

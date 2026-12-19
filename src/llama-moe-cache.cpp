@@ -172,6 +172,14 @@ struct llama_moe_cache::impl {
         std::vector<moe_cache_lru::fill> og_fills, og_cpu;
         void * og_ram_stage       = nullptr; // pinned ONEGRAPH staging buffer (only when tiny ram_tier has <64 slots/pool)
         size_t og_ram_stage_bytes = 0;
+        struct ram_stage_tag {
+            const void * ptr    = nullptr;
+            int32_t      layer  = -1;
+            int32_t      proj   = -1;
+            int32_t      expert = -1;
+            size_t       bytes  = 0;
+        };
+        std::vector<ram_stage_tag> og_ram_stage_tags;
     };
 
     // layers of the same device with the same expert tensor layout share the banks and the LRU of a group
@@ -1401,7 +1409,7 @@ struct llama_moe_cache::impl {
                     continue;
                 }
                 for (const ggml_tensor * w : l.experts) {
-                    const size_t span = w->ne[2] > 0 ? (size_t) (w->ne[2] - 1) * (size_t) w->nb[2] + (size_t) w->nb[1] * (size_t) w->ne[1] : 0;
+                    const size_t span = llama_moe_og_tensor_span(w);
                     if (span > 0 && seen.insert(w->data).second) {
                         if (ram_tier == nullptr || !ram_tier->contains(w->data, span)) {
                             pins.push_back({ w->buffer, w->data, span });
@@ -1477,6 +1485,12 @@ struct llama_moe_cache::impl {
             } else if (!og_devs[id]) {
                 og_ram_stage_clear();
             }
+            if (og_devs[id] && ram_tier != nullptr) {
+                og_devs[id]->set_ram_src_resolver(
+                    [this, id](int32_t il, int32_t ip, int32_t expert, size_t bytes) -> const void * {
+                        return og_resolve_ram_src(id, il, ip, expert, bytes);
+                    });
+            }
             og_refresh_layer_geoms(/*lock_mu=*/true);
             return;
         }
@@ -1526,6 +1540,12 @@ struct llama_moe_cache::impl {
                 all_ok = false;
                 break;
             }
+            if (ram_tier != nullptr) {
+                og_devs[id]->set_ram_src_resolver(
+                    [this, id](int32_t il, int32_t ip, int32_t expert, size_t bytes) -> const void * {
+                        return og_resolve_ram_src(id, il, ip, expert, bytes);
+                    });
+            }
         }
         if (!all_ok) {
             LLAMA_LOG_WARN("%s: [ONEGRAPH] multi-GPU init failed on a device: falling back to host slot tables\n", __func__);
@@ -1537,6 +1557,35 @@ struct llama_moe_cache::impl {
         og_refresh_layer_geoms(/*lock_mu=*/true);
         LLAMA_LOG_WARN("%s: [ONEGRAPH] multi-GPU on: per-device GPU-anchored lookups active on %zu devices (LLAMA_MOE_ONEGRAPH_MULTI=0 disables)\n",
                 __func__, active_ids.size());
+    }
+
+    const void * og_resolve_ram_src(int32_t dev_id, int32_t il, int32_t ip, int32_t expert, size_t bytes) const {
+        if (ram_tier == nullptr || dev_id < 0 || dev_id >= (int32_t) devices.size() ||
+                il < 0 || il >= (int32_t) layers.size() || layers[il].ig < 0) {
+            return nullptr;
+        }
+        const layer & l = layers[il];
+        if (ip < 0 || (size_t) ip >= l.experts.size()) {
+            return nullptr;
+        }
+        const ggml_tensor * w = l.experts[ip];
+        if (!w || !w->data || expert < 0 || expert >= w->ne[2]) {
+            return nullptr;
+        }
+        const uint8_t * host_p = (const uint8_t *) w->data + (size_t) expert * w->nb[2];
+        if (const void * res = ram_tier->lookup_resident(host_p, bytes)) {
+            return res;
+        }
+        const device & dev = devices[dev_id];
+        for (const auto & tag : dev.og_ram_stage_tags) {
+            if (tag.layer == il && tag.proj == ip && tag.expert == expert && tag.bytes == bytes) {
+                return tag.ptr;
+            }
+        }
+        if (!ram_tier->contains(host_p, bytes)) {
+            return host_p;
+        }
+        return nullptr;
     }
 
     void og_refresh_layer_geoms(bool lock_mu) {
@@ -1557,7 +1606,23 @@ struct llama_moe_cache::impl {
                     continue;
                 }
                 llama_moe_og_layer_geom lg;
+                bool mask_overflow = false;
+                for (int32_t gl : g.layers) {
+                    if (gl >= 0 && gl < (int32_t) canon.size() && canon[gl] == gl) {
+                        if (gl < 128) {
+                            lg.group_row_mask[gl >> 6] |= (1ULL << (gl & 63));
+                        } else {
+                            mask_overflow = true;
+                        }
+                    }
+                }
+                if (mask_overflow) {
+                    lg.group_row_mask[0] = 0ULL;
+                    lg.group_row_mask[1] = 0ULL;
+                }
                 bool ok = true;
+                bool have_down = false;
+                int32_t next_non_down = 1;
                 for (size_t ip = 0; ip < l.experts.size(); ++ip) {
                     const ggml_tensor * w = l.experts[ip];
                     const ggml_tensor * b = g.banks[ip];
@@ -1569,11 +1634,19 @@ struct llama_moe_cache::impl {
                     pr.bank_base   = (uint64_t) (uintptr_t) b->data;
                     pr.bank_stride = (uint64_t) b->nb[2];
                     pr.max_slots   = (int32_t) b->ne[2];
-                    pr.is_down     = (strstr(w->name, "down_exps") != nullptr) || (ip + 1 == l.experts.size());
-                    if (ram_tier == nullptr && w->data != nullptr && w->nb[2] > 0) {
+                    const bool is_dn = (strstr(w->name, "down_exps") != nullptr) || (ip + 1 == l.experts.size() && !have_down);
+                    pr.is_down = is_dn;
+                    if (is_dn && !have_down) {
+                        pr.bank_slot_idx = 0;
+                        have_down = true;
+                    } else if (next_non_down < LLAMA_MOE_OG_EXACT_MAX_BANKS) {
+                        pr.bank_slot_idx = next_non_down++;
+                    }
+                    pr.ram_tier = (ram_tier != nullptr);
+                    if (!pr.ram_tier && w->data != nullptr && w->nb[2] > 0) {
                         pr.host_base   = (uint64_t) (uintptr_t) w->data;
                         pr.host_stride = (uint64_t) w->nb[2];
-                        pr.host_bytes  = (uint64_t) w->ne[2] * (uint64_t) w->nb[2];
+                        pr.host_bytes  = (uint64_t) llama_moe_og_tensor_span(w);
                     }
                 }
                 if (ok && lg.n_proj > 0) {
@@ -1674,6 +1747,7 @@ struct llama_moe_cache::impl {
             }
         }
         size_t bytes = 0;
+        dev.og_ram_stage_tags.clear();
         if (ram_tier != nullptr && !dev.og_fills.empty()) {
             // GPU is spinning waiting on rec.need == 1, so every prior og_serve copy has 100% completed.
             ram_tier->epoch();
@@ -1701,6 +1775,7 @@ struct llama_moe_cache::impl {
                                 uint8_t * dst_s = (uint8_t *) dev.og_ram_stage + stage_off;
                                 if (ram_tier->read(host_p, expert_size, dst_s)) {
                                     src = dst_s;
+                                    dev.og_ram_stage_tags.push_back({ dst_s, il, (int32_t) ip, f.expert, expert_size });
                                     stage_off += (expert_size + 63u) & ~(size_t) 63u;
                                 }
                             }
@@ -1802,6 +1877,7 @@ struct llama_moe_cache::impl {
             }
         }
         size_t bytes = 0;
+        dev.og_ram_stage_tags.clear();
         if (ram_tier != nullptr && !dev.og_fills.empty()) {
             ram_tier->epoch();
             std::vector<std::pair<const void *, size_t>> want;
@@ -1828,6 +1904,7 @@ struct llama_moe_cache::impl {
                                 uint8_t * dst_s = (uint8_t *) dev.og_ram_stage + stage_off;
                                 if (ram_tier->read(host_p, expert_size, dst_s)) {
                                     src = dst_s;
+                                    dev.og_ram_stage_tags.push_back({ dst_s, il, (int32_t) ip, f.expert, expert_size });
                                     stage_off += (expert_size + 63u) & ~(size_t) 63u;
                                 }
                             }

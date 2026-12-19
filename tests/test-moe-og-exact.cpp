@@ -280,16 +280,19 @@ struct prod_cache_harness {
         }
 
         std::vector<llama_moe_og_layer_geom> geoms(n_rows);
+        const uint64_t row_mask = (n_rows < 64) ? ((1ULL << n_rows) - 1ULL) : ~0ULL;
         for (int32_t r = 0; r < n_rows; ++r) {
             geoms[r].n_proj = n_proj;
+            geoms[r].group_row_mask[0] = row_mask;
             for (int32_t p = 0; p < n_proj; ++p) {
-                geoms[r].proj[p].bank_base   = (uint64_t) (uintptr_t) banks[p]->data;
-                geoms[r].proj[p].bank_stride = (uint64_t) eb[p];
-                geoms[r].proj[p].max_slots   = n_slots + n_vstage;
-                geoms[r].proj[p].host_base   = (uint64_t) (uintptr_t) (host_ptr[p] + (size_t) r * n_expert * eb[p]);
-                geoms[r].proj[p].host_stride = (uint64_t) eb[p];
-                geoms[r].proj[p].host_bytes  = (uint64_t) ((size_t) n_expert * eb[p]);
-                geoms[r].proj[p].is_down     = (p == 0);
+                geoms[r].proj[p].bank_base     = (uint64_t) (uintptr_t) banks[p]->data;
+                geoms[r].proj[p].bank_stride   = (uint64_t) eb[p];
+                geoms[r].proj[p].max_slots     = n_slots + n_vstage;
+                geoms[r].proj[p].host_base     = (uint64_t) (uintptr_t) (host_ptr[p] + (size_t) r * n_expert * eb[p]);
+                geoms[r].proj[p].host_stride   = (uint64_t) eb[p];
+                geoms[r].proj[p].host_bytes    = (uint64_t) ((size_t) n_expert * eb[p]);
+                geoms[r].proj[p].bank_slot_idx = (p == 0) ? 0 : 1;
+                geoms[r].proj[p].is_down       = (p == 0);
             }
         }
         og->set_layer_geoms(std::move(geoms), true);
@@ -1065,9 +1068,9 @@ int main() {
     // Test 6: Blocker #3 GPU fault-injection & timeout safety (race-free RAII fault_worker_guard)
     // -----------------------------------------------------------------------------------------------
     {
-        printf("6: Blocker #3 GPU fault-injection (up-only, dup-up, trunc-dn, wrong-slot, verify-no-dn) & timeout\n");
-        constexpr int32_t F_EXP = 64, F_SLOTS = 16, F_VSTAGE = 8, F_USED = 4, F_DIM = 64;
-        constexpr size_t  F_EB  = (size_t) F_DIM * sizeof(float);
+        printf("6: Blocker #2/#3 GPU fault-injection (up-only, dup-up, trunc-dn, wrong-slot, live-hit, missing-evict, swapped-src, dup-key, verify) & timeout\n");
+        constexpr int32_t F_ROWS = 2, F_EXP = 64, F_SLOTS = 16, F_VSTAGE = 8, F_USED = 4, F_DIM = 64;
+        constexpr size_t  F_EB   = (size_t) F_DIM * sizeof(float);
 
         ggml_backend_buffer_t b_ring = ggml_backend_buft_alloc_buffer(host_buft, sizeof(ggml_moe_og_ring));
         ggml_backend_buffer_t b_ext  = ggml_backend_buft_alloc_buffer(host_buft, sizeof(ggml_moe_og_exact_ext));
@@ -1089,7 +1092,7 @@ int main() {
 
         ggml_init_params fp = { 16 * ggml_tensor_overhead(), nullptr, true };
         ggml_context * fctx = ggml_init(fp);
-        ggml_tensor * fmap   = ggml_new_tensor_2d(fctx, GGML_TYPE_I32, F_EXP, 1);
+        ggml_tensor * fmap   = ggml_new_tensor_2d(fctx, GGML_TYPE_I32, F_EXP, F_ROWS);
         ggml_tensor * fctrl  = ggml_new_tensor_1d(fctx, GGML_TYPE_I32, GGML_MOE_OG_CTRL_BYTES_EXACT / 4);
         ggml_tensor * fstats = ggml_new_tensor_1d(fctx, GGML_TYPE_I8,  (int64_t) sizeof(ggml_moe_og_exact_stats));
         ggml_tensor * fids   = ggml_new_tensor_1d(fctx, GGML_TYPE_I32, F_USED);
@@ -1100,24 +1103,44 @@ int main() {
         CHECK(fbuf != nullptr);
         ggml_backend_buffer_clear(fbuf, 0);
 
-        f_ext->proto_tag        = GGML_MOE_OG_PROTO_TAG_V2;
-        f_ext->vstage_slots     = F_VSTAGE;
-        f_ring->proto_tag       = GGML_MOE_OG_PROTO_TAG_V2;
-        f_ring->exact_ext_ptr   = (uint64_t) (uintptr_t) f_ext_d;
-        f_ring->exact_stats_ptr = (uint64_t) (uintptr_t) fstats->data;
-
         const uint64_t up_src0 = (uint64_t) (uintptr_t) f_src_d;
         const uint64_t dn_src0 = (uint64_t) (uintptr_t) (f_src_d + (size_t) F_EXP * F_EB);
         const uint64_t up_dst  = (uint64_t) (uintptr_t) fup->data;
         const uint64_t dn_dst  = (uint64_t) (uintptr_t) fdn->data;
 
-        // Faults 0..3: EXACT_BEGIN + WAIT_UP + WAIT_DOWN (0=up-only, 1=dup-up, 2=trunc-dn, 3=wrong-slot)
-        for (int fault = 0; fault < 4; ++fault) {
-            std::vector<int32_t> init_map(F_EXP, F_SLOTS);
-            init_map[0] = 0; init_map[1] = 1; init_map[2] = 2; // experts 0,1,2 resident; expert 7 misses!
+        f_ext->proto_tag                 = GGML_MOE_OG_PROTO_TAG_V2;
+        f_ext->vstage_slots              = F_VSTAGE;
+        f_ext->layers[0].group_row_mask[0] = 3ULL; // pooled rows 0 & 1 share the bank
+        f_ext->layers[0].host_base[0]    = dn_src0; // op->src[3] = down_bank
+        f_ext->layers[0].host_stride[0]  = F_EB;
+        f_ext->layers[0].src_mode[0]     = GGML_MOE_OG_EXACT_SRC_DIRECT;
+        f_ext->layers[0].host_base[1]    = up_src0; // op->src[4] = up_bank
+        f_ext->layers[0].host_stride[1]  = F_EB;
+        f_ext->layers[0].src_mode[1]     = GGML_MOE_OG_EXACT_SRC_DIRECT;
+        f_ring->proto_tag                = GGML_MOE_OG_PROTO_TAG_V2;
+        f_ring->exact_ext_ptr            = (uint64_t) (uintptr_t) f_ext_d;
+        f_ring->exact_stats_ptr          = (uint64_t) (uintptr_t) fstats->data;
+
+        // Faults 0..7 on EXACT_BEGIN + WAIT_UP + WAIT_DOWN:
+        //   0=up-only, 1=dup-up, 2=trunc-dn, 3=wrong-slot,
+        //   4=live-hit collision (7->slot 0 while hit 0 owns slot 0),
+        //   5=missing eviction invalidation of pooled owner (row 1 expert 5 owns slot 3),
+        //   6=equal-sized swapped projection sources (dn_src->up_bank & up_src->dn_bank),
+        //   7=duplicate wire update keys
+        for (int fault = 0; fault < 8; ++fault) {
+            std::vector<int32_t> init_map((size_t) F_ROWS * F_EXP, F_SLOTS);
+            init_map[0 * F_EXP + 0] = 0; init_map[0 * F_EXP + 1] = 1; init_map[0 * F_EXP + 2] = 2; // row 0 hits
+            if (fault == 5) {
+                init_map[1 * F_EXP + 5] = 3; // pooled unselected owner in row 1 holds slot 3!
+            }
             ggml_backend_tensor_set(fmap, init_map.data(), 0, ggml_nbytes(fmap));
             ggml_moe_og_exact_stats zero_st = {};
             ggml_backend_tensor_set(fstats, &zero_st, 0, sizeof(zero_st));
+            // Poison slot 0 with sentinel 0x33 to confirm live-hit collision (fault 4) never overwrites live slot 0!
+            std::vector<uint8_t> slot0_before(F_EB, 0x33);
+            ggml_backend_tensor_set(fup, slot0_before.data(), 0, F_EB);
+            ggml_backend_tensor_set(fdn, slot0_before.data(), 0, F_EB);
+
             const int32_t qids[F_USED] = { 0, 1, 2, 7 };
             ggml_backend_tensor_set(fids, qids, 0, sizeof(qids));
             f_ring->error = 0;
@@ -1125,7 +1148,7 @@ int main() {
             fault_worker_guard wg(f_ring, f_ext, [&](uint64_t, const ggml_moe_og_rec &, const ggml_moe_og_rec_ext &,
                                                      ggml_moe_og_rec * out, ggml_moe_og_rec_ext *) {
                 out->upd[0][0] = 7;
-                out->upd[0][1] = 3; // assign miss expert 7 -> slot 3
+                out->upd[0][1] = 3; // default: assign miss expert 7 -> slot 3
                 out->n_upd = 1;
                 if (fault == 0) { // up-only (0 down bytes)
                     out->copy[0] = { up_src0 + 7 * F_EB, up_dst + 3 * F_EB, F_EB };
@@ -1138,9 +1161,32 @@ int main() {
                     out->copy[0] = { up_src0 + 7 * F_EB, up_dst + 3 * F_EB, F_EB };
                     out->copy[1] = { dn_src0 + 7 * F_EB, dn_dst + 3 * F_EB, F_EB / 2 };
                     out->n_copy = 2;
-                } else { // wrong slot (slot 4 instead of planned slot 3)
+                } else if (fault == 3) { // wrong slot (slot 4 instead of planned slot 3)
                     out->copy[0] = { up_src0 + 7 * F_EB, up_dst + 3 * F_EB, F_EB };
                     out->copy[1] = { dn_src0 + 7 * F_EB, dn_dst + 4 * F_EB, F_EB };
+                    out->n_copy = 2;
+                } else if (fault == 4) { // live-hit collision: assign 7 -> slot 0 while active hit 0 owns slot 0
+                    out->upd[0][0] = 7; out->upd[0][1] = 0;
+                    out->n_upd = 1;
+                    out->copy[0] = { up_src0 + 7 * F_EB, up_dst + 0 * F_EB, F_EB };
+                    out->copy[1] = { dn_src0 + 7 * F_EB, dn_dst + 0 * F_EB, F_EB };
+                    out->n_copy = 2;
+                } else if (fault == 5) { // missing pooled eviction invalidation: row 1 expert 5 still mapped to slot 3!
+                    out->upd[0][0] = 7; out->upd[0][1] = 3;
+                    out->n_upd = 1;
+                    out->copy[0] = { up_src0 + 7 * F_EB, up_dst + 3 * F_EB, F_EB };
+                    out->copy[1] = { dn_src0 + 7 * F_EB, dn_dst + 3 * F_EB, F_EB };
+                    out->n_copy = 2;
+                } else if (fault == 6) { // equal-sized swapped projection sources (dn_src->up_dst, up_src->dn_dst)
+                    out->copy[0] = { dn_src0 + 7 * F_EB, up_dst + 3 * F_EB, F_EB };
+                    out->copy[1] = { up_src0 + 7 * F_EB, dn_dst + 3 * F_EB, F_EB };
+                    out->n_copy = 2;
+                } else { // duplicate wire update keys
+                    out->upd[0][0] = 7; out->upd[0][1] = 4;
+                    out->upd[1][0] = 7; out->upd[1][1] = 3;
+                    out->n_upd = 2;
+                    out->copy[0] = { up_src0 + 7 * F_EB, up_dst + 3 * F_EB, F_EB };
+                    out->copy[1] = { dn_src0 + 7 * F_EB, dn_dst + 3 * F_EB, F_EB };
                     out->n_copy = 2;
                 }
             });
@@ -1165,7 +1211,7 @@ int main() {
 
             uint64_t cw[GGML_MOE_OG_CTRL_BYTES_EXACT / 8] = {};
             ggml_backend_tensor_get(fctrl, cw, 0, sizeof(cw));
-            std::vector<int32_t> after_map(F_EXP);
+            std::vector<int32_t> after_map((size_t) F_ROWS * F_EXP);
             ggml_backend_tensor_get(fmap, after_map.data(), 0, ggml_nbytes(fmap));
             ggml_moe_og_exact_stats st = {};
             ggml_backend_tensor_get(fstats, &st, 0, sizeof(st));
@@ -1173,15 +1219,21 @@ int main() {
             CHECK(ggml_moe_og_load_acq(&f_ring->error) != 0);
             CHECK(cw[GGML_MOE_OG_CTRL_STATE] == 2ULL);
             CHECK(cw[GGML_MOE_OG_CTRL_UP_VERDICT] == 2ULL && cw[GGML_MOE_OG_CTRL_DN_VERDICT] == 2ULL);
-            CHECK(after_map[7] == F_SLOTS); // map_base NOT mutated on rejected descriptors!
+            CHECK(after_map[7] == F_SLOTS); // map_base NOT mutated on rejected response!
+            if (fault == 4) {
+                std::vector<uint8_t> slot0_up(F_EB), slot0_dn(F_EB);
+                ggml_backend_tensor_get(fup, slot0_up.data(), 0, F_EB);
+                ggml_backend_tensor_get(fdn, slot0_dn.data(), 0, F_EB);
+                CHECK(slot0_up == slot0_before && slot0_dn == slot0_before); // live hit weights untouched!
+            }
             CHECK(st.exact_hits == 0 && st.still_missing > 0 && st.errors > 0);
             ggml_gallocr_free(ga);
             ggml_free(gctx);
         }
 
-        // Fault 4: EXACT_VERIFY missing down descriptor -> rejected BEFORE mutating map_base
-        {
-            std::vector<int32_t> init_map(F_EXP, F_SLOTS);
+        // Fault 8..10 on EXACT_VERIFY: missing down, live-hit collision, equal-sized swapped sources -> ALL rejected!
+        for (int vfault = 0; vfault < 3; ++vfault) {
+            std::vector<int32_t> init_map((size_t) F_ROWS * F_EXP, F_SLOTS);
             init_map[0] = 0; init_map[1] = 1; init_map[2] = 2; init_map[3] = 3;
             ggml_backend_tensor_set(fmap, init_map.data(), 0, ggml_nbytes(fmap));
             const int32_t vq[F_USED * 2] = { 0, 1, 2, 9,   0, 1, 2, 12 }; // 9 guar miss, 12 spec miss
@@ -1190,15 +1242,38 @@ int main() {
 
             fault_worker_guard wg(f_ring, f_ext, [&](uint64_t, const ggml_moe_og_rec &, const ggml_moe_og_rec_ext &,
                                                      ggml_moe_og_rec * out, ggml_moe_og_rec_ext * out_ext) {
-                out->upd[0][0] = 9; out->upd[0][1] = 4;
-                out->n_upd = 1;
-                // Only provide up copies for 9 & 12 (missing down copies!)
-                out->copy[0] = { up_src0 + 9  * F_EB, up_dst + 4 * F_EB, F_EB };
-                out->copy[1] = { up_src0 + 12 * F_EB, up_dst + (size_t) F_SLOTS * F_EB, F_EB };
-                out->n_copy = 2;
-                out_ext->has_out_slots = 1;
-                const int32_t os[8] = { 0, 1, 2, 4,  0, 1, 2, F_SLOTS };
-                memcpy(out_ext->out_slots, os, sizeof(os));
+                if (vfault == 0) { // missing down copies
+                    out->upd[0][0] = 9; out->upd[0][1] = 4;
+                    out->n_upd = 1;
+                    out->copy[0] = { up_src0 + 9  * F_EB, up_dst + 4 * F_EB, F_EB };
+                    out->copy[1] = { up_src0 + 12 * F_EB, up_dst + (size_t) F_SLOTS * F_EB, F_EB };
+                    out->n_copy = 2;
+                    out_ext->has_out_slots = 1;
+                    const int32_t os[8] = { 0, 1, 2, 4,  0, 1, 2, F_SLOTS };
+                    memcpy(out_ext->out_slots, os, sizeof(os));
+                } else if (vfault == 1) { // live-hit collision (9 -> slot 0 while active hit 0 owns slot 0)
+                    out->upd[0][0] = 9; out->upd[0][1] = 0;
+                    out->n_upd = 1;
+                    out->copy[0] = { up_src0 + 9  * F_EB, up_dst + 0 * F_EB, F_EB };
+                    out->copy[1] = { dn_src0 + 9  * F_EB, dn_dst + 0 * F_EB, F_EB };
+                    out->copy[2] = { up_src0 + 12 * F_EB, up_dst + (size_t) F_SLOTS * F_EB, F_EB };
+                    out->copy[3] = { dn_src0 + 12 * F_EB, dn_dst + (size_t) F_SLOTS * F_EB, F_EB };
+                    out->n_copy = 4;
+                    out_ext->has_out_slots = 1;
+                    const int32_t os[8] = { 0, 1, 2, 0,  0, 1, 2, F_SLOTS };
+                    memcpy(out_ext->out_slots, os, sizeof(os));
+                } else { // swapped equal-sized projection sources
+                    out->upd[0][0] = 9; out->upd[0][1] = 4;
+                    out->n_upd = 1;
+                    out->copy[0] = { dn_src0 + 9  * F_EB, up_dst + 4 * F_EB, F_EB };
+                    out->copy[1] = { up_src0 + 9  * F_EB, dn_dst + 4 * F_EB, F_EB };
+                    out->copy[2] = { dn_src0 + 12 * F_EB, up_dst + (size_t) F_SLOTS * F_EB, F_EB };
+                    out->copy[3] = { up_src0 + 12 * F_EB, dn_dst + (size_t) F_SLOTS * F_EB, F_EB };
+                    out->n_copy = 4;
+                    out_ext->has_out_slots = 1;
+                    const int32_t os[8] = { 0, 1, 2, 4,  0, 1, 2, F_SLOTS };
+                    memcpy(out_ext->out_slots, os, sizeof(os));
+                }
             });
 
             ggml_init_params gp = { 16 * ggml_tensor_overhead() + ggml_graph_overhead(), nullptr, true };
@@ -1214,7 +1289,7 @@ int main() {
             CHECK(wg.wait_served(ggml_moe_og_load_acq(&f_ring->last), 5000));
             wg.join();
 
-            std::vector<int32_t> after_map(F_EXP);
+            std::vector<int32_t> after_map((size_t) F_ROWS * F_EXP);
             ggml_backend_tensor_get(fmap, after_map.data(), 0, ggml_nbytes(fmap));
             CHECK(ggml_moe_og_load_acq(&f_ring->error) != 0);
             CHECK(after_map[9] == F_SLOTS); // map_base untouched!
@@ -1222,9 +1297,9 @@ int main() {
             ggml_free(gctx);
         }
 
-        // Fault 5: 50 ms timeout with NO worker -> no hang, in-range slots, ring->error & still_missing set
+        // Fault 11: 50 ms timeout with NO worker -> no hang, in-range slots, ring->error & still_missing set
         {
-            std::vector<int32_t> init_map(F_EXP, F_SLOTS);
+            std::vector<int32_t> init_map((size_t) F_ROWS * F_EXP, F_SLOTS);
             ggml_backend_tensor_set(fmap, init_map.data(), 0, ggml_nbytes(fmap));
             ggml_moe_og_exact_stats zero_st = {};
             ggml_backend_tensor_set(fstats, &zero_st, 0, sizeof(zero_st));

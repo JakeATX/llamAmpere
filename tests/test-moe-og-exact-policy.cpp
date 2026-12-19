@@ -468,7 +468,112 @@ int main() {
         CHECK(llama_moe_og_validate_copy_coverage(geom, vstage_fills, 2, vstage_ok, 4, false));
         CHECK(!llama_moe_og_validate_copy_coverage(geom, vstage_fills, 2, vstage_ok, 3, false)); // missing staged down!
 
-        printf("ok 5: Blocker #3 P0 projection copy span coverage & fault injection verified (coalesced + verify staging)\n");
+        // 5j-5p. Blocker #2: inverse ownership, live-hit collision, missing pooled eviction, duplicate wire keys,
+        //        equal-sized swapped projection sources, padded host stride span, fail-closed alias, RAM-tier sources!
+        {
+            constexpr int32_t R_ROWS = 2, R_EXP = 64, R_SLOTS = 16;
+            std::vector<int32_t> tbl((size_t) R_ROWS * R_EXP, R_SLOTS);
+            tbl[0 * R_EXP + 0] = 0; // active hit A=0 in slot 0
+            tbl[0 * R_EXP + 1] = 1; // active hit 1 in slot 1
+            tbl[0 * R_EXP + 2] = 2; // active hit 2 in slot 2
+            tbl[1 * R_EXP + 5] = 3; // unselected pooled owner (row 1, expert 5) in slot 3!
+
+            llama_moe_og_layer_geom rgeom = geom;
+            rgeom.group_row_mask[0] = 3ULL; // rows 0 and 1 share one bank group
+
+            ggml_moe_og_rec rec = {};
+            rec.seq     = 1;
+            rec.layer   = 0;
+            rec.row     = 0;
+            rec.n_ids   = 4;
+            rec.n_used  = 4;
+            rec.need    = 1;
+            rec.n_slots = R_SLOTS;
+            rec.ids[0] = 0; rec.ids[1] = 1; rec.ids[2] = 2; rec.ids[3] = 7; // 0,1,2 hit; 7 misses!
+
+            int32_t reason = 0, bk = -1, bv = 0;
+
+            // 5j. Live-hit collision: assign miss 7 -> slot 0 (leaving active hit 0 -> slot 0) + valid copies for 7->0 -> REJECT!
+            const std::pair<int32_t, int32_t> upd_live_hit[1] = { { 7, 0 } };
+            const ggml_moe_og_copy cp_slot0[2] = {
+                { UP_HOST + 7ULL * EB, UP_BANK + 0ULL * EB, EB },
+                { DN_HOST + 7ULL * EB, DN_BANK + 0ULL * EB, EB },
+            };
+            CHECK(!llama_moe_og_validate_response(rec, false, 0, R_EXP, R_ROWS, tbl.data(), &rgeom,
+                    upd_live_hit, 1, 0, nullptr, cp_slot0, 2, nullptr, 0, reason, bk, bv));
+
+            // 5k. Live-hit eviction attempt: evict active hit 0 -> R_SLOTS, assign 7 -> 0 -> REJECT!
+            const std::pair<int32_t, int32_t> upd_evict_hit[2] = { { 0, R_SLOTS }, { 7, 0 } };
+            CHECK(!llama_moe_og_validate_response(rec, false, 0, R_EXP, R_ROWS, tbl.data(), &rgeom,
+                    upd_evict_hit, 2, 0, nullptr, cp_slot0, 2, nullptr, 0, reason, bk, bv));
+
+            // 5l. Missing eviction invalidation of pooled owner (row 1 expert 5 in slot 3):
+            //     Assign 7 -> 3 WITHOUT invalidating (1*R_EXP + 5 -> R_SLOTS) -> REJECT!
+            const std::pair<int32_t, int32_t> upd_no_evict[1] = { { 7, 3 } };
+            const ggml_moe_og_copy cp_slot3[2] = {
+                { UP_HOST + 7ULL * EB, UP_BANK + 3ULL * EB, EB },
+                { DN_HOST + 7ULL * EB, DN_BANK + 3ULL * EB, EB },
+            };
+            CHECK(!llama_moe_og_validate_response(rec, false, 0, R_EXP, R_ROWS, tbl.data(), &rgeom,
+                    upd_no_evict, 1, 0, nullptr, cp_slot3, 2, nullptr, 0, reason, bk, bv));
+            //     WITH explicit pooled invalidation (1*R_EXP + 5 -> R_SLOTS) -> PASS!
+            const std::pair<int32_t, int32_t> upd_with_evict[2] = { { 1 * R_EXP + 5, R_SLOTS }, { 7, 3 } };
+            CHECK(llama_moe_og_validate_response(rec, false, 0, R_EXP, R_ROWS, tbl.data(), &rgeom,
+                    upd_with_evict, 2, 0, nullptr, cp_slot3, 2, nullptr, 0, reason, bk, bv));
+
+            // 5m. Duplicate wire update keys -> REJECT!
+            const std::pair<int32_t, int32_t> upd_dup_key[3] = { { 1 * R_EXP + 5, R_SLOTS }, { 7, 4 }, { 7, 3 } };
+            CHECK(!llama_moe_og_validate_response(rec, false, 0, R_EXP, R_ROWS, tbl.data(), &rgeom,
+                    upd_dup_key, 3, 0, nullptr, cp_slot3, 2, nullptr, 0, reason, bk, bv));
+
+            // 5n. Equal-sized swapped projection sources (dn_host -> up_bank, up_host -> dn_bank) -> REJECT!
+            const ggml_moe_og_copy cp_swapped[2] = {
+                { DN_HOST + 7ULL * EB, UP_BANK + 3ULL * EB, EB },
+                { UP_HOST + 7ULL * EB, DN_BANK + 3ULL * EB, EB },
+            };
+            CHECK(!llama_moe_og_validate_response(rec, false, 0, R_EXP, R_ROWS, tbl.data(), &rgeom,
+                    upd_with_evict, 2, 0, nullptr, cp_swapped, 2, nullptr, 0, reason, bk, bv));
+
+            // 5o. Padded host expert stride span matches pinning formula & fail-closed host_alias_invalid!
+            ggml_tensor padded_w = {};
+            padded_w.ne[0] = 64; padded_w.ne[1] = 16; padded_w.ne[2] = 8; padded_w.ne[3] = 1;
+            padded_w.nb[0] = 4;  padded_w.nb[1] = 256; padded_w.nb[2] = 4608; // 512 B padding per expert!
+            const size_t exact_span = llama_moe_og_tensor_span(&padded_w);
+            CHECK(exact_span == 7u * 4608u + 4096u);
+            CHECK(exact_span < 8u * 4608u);
+            llama_moe_og_layer_geom bad_alias_geom = rgeom;
+            bad_alias_geom.proj[0].host_base = 0ULL;
+            bad_alias_geom.proj[0].host_alias_invalid = true;
+            CHECK(!llama_moe_og_validate_response(rec, false, 0, R_EXP, R_ROWS, tbl.data(), &bad_alias_geom,
+                    upd_with_evict, 2, 0, nullptr, cp_slot3, 2, nullptr, 0, reason, bk, bv));
+
+            // 5p. RAM-tier source identity: matching RAM sources pass; swapped/missing RAM sources fail closed!
+            llama_moe_og_layer_geom ram_geom = rgeom;
+            ram_geom.proj[0].ram_tier = true; ram_geom.proj[0].host_base = 0ULL;
+            ram_geom.proj[1].ram_tier = true; ram_geom.proj[1].host_base = 0ULL;
+            constexpr uint64_t RAM_UP = 0x500000000ULL;
+            constexpr uint64_t RAM_DN = 0x600000000ULL;
+            llama_moe_og_expected_fill rf = {};
+            rf.expert = 7; rf.slot = 3;
+            rf.expected_src[0] = RAM_UP;
+            rf.expected_src[1] = RAM_DN;
+            const ggml_moe_og_copy cp_ram_ok[2] = {
+                { RAM_UP, UP_BANK + 3ULL * EB, EB },
+                { RAM_DN, DN_BANK + 3ULL * EB, EB },
+            };
+            const ggml_moe_og_copy cp_ram_swap[2] = {
+                { RAM_DN, UP_BANK + 3ULL * EB, EB },
+                { RAM_UP, DN_BANK + 3ULL * EB, EB },
+            };
+            CHECK(llama_moe_og_validate_response(rec, false, 0, R_EXP, R_ROWS, tbl.data(), &ram_geom,
+                    upd_with_evict, 2, 0, nullptr, cp_ram_ok, 2, &rf, 1, reason, bk, bv));
+            CHECK(!llama_moe_og_validate_response(rec, false, 0, R_EXP, R_ROWS, tbl.data(), &ram_geom,
+                    upd_with_evict, 2, 0, nullptr, cp_ram_swap, 2, &rf, 1, reason, bk, bv)); // swapped RAM sources rejected!
+            CHECK(!llama_moe_og_validate_response(rec, false, 0, R_EXP, R_ROWS, tbl.data(), &ram_geom,
+                    upd_with_evict, 2, 0, nullptr, cp_ram_ok, 2, nullptr, 0, reason, bk, bv)); // missing RAM source fails closed!
+        }
+
+        printf("ok 5: Blocker #2/#3 P0 inverse ownership, pooled eviction, copy/source coverage & RAM-tier identity verified\n");
     }
 
     // 6. Blocker #2: flag-off inert verification hooks & disabled/legacy-prefetch graph-order contract
@@ -976,8 +1081,9 @@ int main() {
         CHECK(GGML_MOE_OG_CTRL_UP_VERDICT != GGML_MOE_OG_CTRL_DN_VERDICT && GGML_MOE_OG_CTRL_UP_VERDICT != GGML_MOE_OG_CTRL_STATE);
         CHECK(GGML_MOE_OG_CTRL_UP_COV != GGML_MOE_OG_CTRL_DN_COV);
         CHECK((size_t) (GGML_MOE_OG_CTRL_T_JOIN_UP + 1) * sizeof(uint64_t) <= GGML_MOE_OG_CTRL_BYTES_EXACT);
-        CHECK(sizeof(ggml_moe_og_rec_ext)      == 272);
-        CHECK(sizeof(ggml_moe_og_exact_ext)    == 17472);
+        CHECK(sizeof(ggml_moe_og_rec_ext)          == 272);
+        CHECK(sizeof(ggml_moe_og_exact_layer_meta) == 80);
+        CHECK(sizeof(ggml_moe_og_exact_ext)        == 27712);
 
         // 11b. Sequence 1 and record 62 live strictly inside the 445,504 B base allocation (no OOB past ring)
         auto ring = std::make_unique<ggml_moe_og_ring>();
@@ -1036,6 +1142,7 @@ int main() {
         CHECK( ggml_moe_og_proto_v2_compatible(1,                         6960, 445504, ext_sz, 64, GGML_MOE_OG_CTRL_BYTES_EXACT) == 0); // old version
         CHECK( ggml_moe_og_proto_v2_compatible(GGML_MOE_OG_PROTO_VERSION, 7232, 462912, ext_sz, 64, GGML_MOE_OG_CTRL_BYTES_EXACT) == 0); // mismatched rec/ring
         CHECK( ggml_moe_og_proto_v2_compatible(GGML_MOE_OG_PROTO_VERSION, 6960, 445504, 0,      64, GGML_MOE_OG_CTRL_BYTES_EXACT) == 0); // missing ext
+        CHECK( ggml_moe_og_proto_v2_compatible(GGML_MOE_OG_PROTO_VERSION, 6960, 445504, 17472,  64, GGML_MOE_OG_CTRL_BYTES_EXACT) == 0); // old pre-B2 ext size rejected
         CHECK( ggml_moe_og_proto_v2_compatible(GGML_MOE_OG_PROTO_VERSION, 6960, 445504, ext_sz, 64,  64) == 0); // 64 B exact ctrl rejected
         CHECK( ggml_moe_og_proto_v2_compatible(GGML_MOE_OG_PROTO_VERSION, 6960, 445504, ext_sz, 64, 128) == 0); // old 128 B exact ctrl rejected
         CHECK( ggml_moe_og_proto_v2_compatible(GGML_MOE_OG_PROTO_VERSION, 6960, 445504, ext_sz, 128, GGML_MOE_OG_CTRL_BYTES_EXACT) == 0); // altered legacy ctrl rejected

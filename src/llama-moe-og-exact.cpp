@@ -396,8 +396,11 @@ bool llama_moe_og_validate_copy_coverage(
     int32_t n_dn_proj = 0;
     for (int32_t p = 0; p < geom.n_proj; ++p) {
         const llama_moe_og_proj_geom & g = geom.proj[p];
-        if (g.bank_base == 0 || g.bank_stride == 0 || g.max_slots <= 0) {
+        if (g.bank_base == 0 || g.bank_stride == 0 || g.max_slots <= 0 || g.host_alias_invalid) {
             return false;
+        }
+        if (!g.ram_tier && (g.host_base == 0 || g.host_stride == 0)) {
+            return false; // fail-closed: direct host projections require valid mapped host source identity
         }
         const uint64_t total = (uint64_t) g.max_slots * g.bank_stride;
         if (total / g.bank_stride != (uint64_t) g.max_slots || g.bank_base + total <= g.bank_base) {
@@ -439,7 +442,7 @@ bool llama_moe_og_validate_copy_coverage(
         }
     }
 
-    // Per-projection exact slot coverage (accounting for coalesced multi-slot runs)
+    // Per-projection exact slot coverage (accounting for coalesced multi-slot runs) & fail-closed source identity
     uint64_t cov[LLAMA_MOE_OG_EXACT_MAX_BANKS] = {};
     for (int32_t c = 0; c < n_copy; ++c) {
         const uint64_t s = copies[c].src;
@@ -481,11 +484,17 @@ bool llama_moe_og_validate_copy_coverage(
             if ((cov[p_hit] & bit) != 0ULL) {
                 return false; // duplicate slot coverage
             }
-            if (g.host_base != 0ULL) {
+            const uint64_t act_src = s + j * g.bank_stride;
+            if (fills[m_hit].expected_src[p_hit] != 0ULL) {
+                if (k_run > 1ULL || act_src != fills[m_hit].expected_src[p_hit]) {
+                    return false; // RAM-tier source identity mismatch
+                }
+            } else if (g.ram_tier) {
+                return false; // fail-closed: RAM-tier fill missing resolved source identity
+            } else {
                 const uint64_t exp_src = g.host_base + (uint64_t) fills[m_hit].expert * g.host_stride;
-                const uint64_t act_src = s + j * g.bank_stride;
                 if (act_src != exp_src) {
-                    return false; // source-address mismatch (wrong expert or invalid coalescing)
+                    return false; // source-address mismatch (wrong expert, swapped projection, or bad coalescing)
                 }
             }
             cov[p_hit] |= bit;
@@ -498,6 +507,382 @@ bool llama_moe_og_validate_copy_coverage(
             return false;
         }
     }
+    return true;
+}
+
+static bool exact_row_in_group_mask(int32_t r, const uint64_t mask[2]) {
+    if (mask[0] == 0ULL && mask[1] == 0ULL) {
+        return true; // unspecified mask => check all map rows
+    }
+    if (r < 0 || r >= 128) {
+        return false;
+    }
+    return ((mask[r >> 6] >> (r & 63)) & 1ULL) != 0ULL;
+}
+
+bool llama_moe_og_validate_response(
+        const ggml_moe_og_rec                 & rec,
+        bool                                    is_verify,
+        int32_t                                 vstage_slots,
+        int32_t                                 n_expert,
+        int32_t                                 n_rows,
+        const int32_t                         * pre_table,
+        const llama_moe_og_layer_geom         * layer_geom,
+        const std::pair<int32_t, int32_t>     * raw_upd,
+        size_t                                  n_raw_upd,
+        int32_t                                 has_out_slots,
+        const int32_t                         * out_slots_buf,
+        const ggml_moe_og_copy                * copies,
+        size_t                                  n_copies,
+        const llama_moe_og_expected_fill      * ram_fills,
+        int32_t                                 n_ram_fills,
+        int32_t                               & out_reason,
+        int32_t                               & out_bad_k,
+        int32_t                               & out_bad_v) {
+    out_reason = 0;
+    out_bad_k  = -1;
+    out_bad_v  = 0;
+
+    if (!pre_table || n_expert <= 0 || n_rows <= 0 || rec.row < 0 || rec.row >= n_rows ||
+            rec.n_slots <= 0 || rec.n_ids < 0 || rec.n_ids > GGML_MOE_OG_MAX_IDS) {
+        out_reason = 64;
+        return false;
+    }
+    if (n_copies > GGML_MOE_OG_MAX_COPY) {
+        out_reason = 4;
+        return false;
+    }
+    if (n_raw_upd > GGML_MOE_OG_MAX_UPD) {
+        out_reason = 8;
+        return false;
+    }
+    const size_t table_size = (size_t) n_rows * (size_t) n_expert;
+    const uint64_t zero_mask[2] = { 0ULL, 0ULL };
+    const uint64_t * gmask = (layer_geom != nullptr) ? layer_geom->group_row_mask : zero_mask;
+
+    // 1. Require unique, in-bounds wire update keys inside this layer's bank group.
+    for (size_t i = 0; i < n_raw_upd; ++i) {
+        const int32_t k = raw_upd[i].first;
+        const int32_t v = raw_upd[i].second;
+        if (k < 0 || (size_t) k >= table_size || v < 0) {
+            out_reason = 1;
+            out_bad_k  = k;
+            out_bad_v  = v;
+            return false;
+        }
+        const int32_t r = k / n_expert;
+        if (!exact_row_in_group_mask(r, gmask)) {
+            out_reason = 1;
+            out_bad_k  = k;
+            out_bad_v  = v;
+            return false;
+        }
+        for (size_t j = 0; j < i; ++j) {
+            if (raw_upd[j].first == k) {
+                out_reason = 1; // duplicate wire update key rejected
+                out_bad_k  = k;
+                out_bad_v  = v;
+                return false;
+            }
+        }
+    }
+
+    auto post_map_val = [&](int32_t key) -> int32_t {
+        for (size_t i = 0; i < n_raw_upd; ++i) {
+            if (raw_upd[i].first == key) {
+                return raw_upd[i].second;
+            }
+        }
+        return pre_table[key];
+    };
+
+    // 2. Classify pre-update active hits & misses, require unchanged active hits, valid targets,
+    //    and distinct slots for distinct active experts across BOTH hits and misses.
+    const int32_t max_vs = std::max<int32_t>(0, std::min<int32_t>(vstage_slots, GGML_MOE_OG_MAX_IDS));
+    int32_t active_exp[GGML_MOE_OG_MAX_IDS];
+    int32_t active_dst[GGML_MOE_OG_MAX_IDS];
+    int32_t n_active_uniq = 0;
+    llama_moe_og_expected_fill expected[GGML_MOE_OG_MAX_IDS];
+    int32_t n_exp_fills = 0;
+
+    if (rec.need) {
+        if (n_copies == 0 || (is_verify && (!has_out_slots || !out_slots_buf))) {
+            out_reason = 64;
+            return false;
+        }
+    }
+
+    for (int32_t i = 0; i < rec.n_ids; ++i) {
+        const int32_t e = rec.ids[i];
+        const bool valid_e = (e >= 0 && e < n_expert);
+        const int32_t key  = valid_e ? (rec.row * n_expert + e) : -1;
+        const int32_t pre  = valid_e ? pre_table[key] : -1;
+        const bool active  = valid_e && pre >= 0;
+
+        if (!active) {
+            if (rec.need && is_verify && out_slots_buf && out_slots_buf[i] >= 0) {
+                out_reason = 64;
+                out_bad_k  = e;
+                out_bad_v  = out_slots_buf[i];
+                return false;
+            }
+            continue;
+        }
+
+        const int32_t post_m = post_map_val(key);
+        int32_t dst_slot = post_m;
+        if (rec.need && is_verify) {
+            const int32_t s_out = out_slots_buf[i];
+            if (s_out < 0 || s_out >= rec.n_slots + max_vs) {
+                out_reason = 64;
+                out_bad_k  = e;
+                out_bad_v  = s_out;
+                return false;
+            }
+            if (s_out < rec.n_slots) {
+                if (post_m != s_out) {
+                    out_reason = 64;
+                    out_bad_k  = e;
+                    out_bad_v  = s_out;
+                    return false;
+                }
+            } else {
+                if (post_m < rec.n_slots) {
+                    out_reason = 64;
+                    out_bad_k  = e;
+                    out_bad_v  = s_out;
+                    return false;
+                }
+            }
+            dst_slot = s_out;
+        } else if (rec.need) {
+            if (post_m < 0 || post_m >= rec.n_slots) {
+                out_reason = 64;
+                out_bad_k  = e;
+                out_bad_v  = post_m;
+                return false;
+            }
+        }
+
+        // Unchanged active hits: pre-update resident expert MUST keep its exact slot!
+        if (pre < rec.n_slots) {
+            if (post_m != pre || dst_slot != pre) {
+                out_reason = 64;
+                out_bad_k  = e;
+                out_bad_v  = dst_slot;
+                return false;
+            }
+        }
+
+        int32_t u_idx = -1;
+        for (int32_t j = 0; j < n_active_uniq; ++j) {
+            if (active_exp[j] == e) {
+                u_idx = j;
+                break;
+            }
+        }
+        if (u_idx >= 0) {
+            if (active_dst[u_idx] != dst_slot) {
+                out_reason = 64;
+                out_bad_k  = e;
+                out_bad_v  = dst_slot;
+                return false;
+            }
+        } else {
+            // Distinct slots for distinct active experts (catches live-hit collision & miss-miss collision!)
+            for (int32_t j = 0; j < n_active_uniq; ++j) {
+                if (active_dst[j] == dst_slot) {
+                    out_reason = 64;
+                    out_bad_k  = e;
+                    out_bad_v  = dst_slot;
+                    return false;
+                }
+            }
+            active_exp[n_active_uniq] = e;
+            active_dst[n_active_uniq] = dst_slot;
+            n_active_uniq++;
+
+            if (pre >= rec.n_slots) {
+                llama_moe_og_expected_fill ef;
+                ef.expert = e;
+                ef.slot   = dst_slot;
+                if (ram_fills != nullptr) {
+                    for (int32_t rf = 0; rf < n_ram_fills; ++rf) {
+                        if (ram_fills[rf].expert == e && ram_fills[rf].slot == dst_slot) {
+                            for (int32_t p = 0; p < LLAMA_MOE_OG_EXACT_MAX_BANKS; ++p) {
+                                ef.expected_src[p] = ram_fills[rf].expected_src[p];
+                            }
+                            break;
+                        }
+                    }
+                }
+                expected[n_exp_fills++] = ef;
+            }
+        }
+    }
+
+    if (!rec.need) {
+        if (n_raw_upd > 0 || n_copies > 0) {
+            out_reason = 2;
+            return false;
+        }
+        return true;
+    }
+
+    if (n_exp_fills == 0) {
+        out_reason = 64; // rec.need == 1 with 0 misses
+        return false;
+    }
+
+    // 3. Validate wire permanent fills & evictions:
+    //    - Every fill (v < n_slots) MUST correspond to a planned miss of this request and target a distinct slot.
+    //    - Every displaced pooled owner in pre_table (any row in group_row_mask) MUST be explicitly invalidated
+    //      by an eviction update (k_old -> v_empty >= n_slots) in raw_upd.
+    //    - Every eviction update (v >= n_slots) MUST invalidate a pre-update resident owner of a filled slot.
+    int32_t fill_slots[GGML_MOE_OG_MAX_IDS];
+    int32_t fill_keys[GGML_MOE_OG_MAX_IDS];
+    int32_t n_perm_fills = 0;
+    int32_t evict_keys[GGML_MOE_OG_MAX_UPD];
+    int32_t n_evicts = 0;
+    uint64_t fill_bloom = 0ULL;
+
+    for (size_t i = 0; i < n_raw_upd; ++i) {
+        const int32_t k = raw_upd[i].first;
+        const int32_t v = raw_upd[i].second;
+        if (v < rec.n_slots) {
+            const int32_t r = k / n_expert;
+            const int32_t e = k % n_expert;
+            if (r != rec.row) {
+                out_reason = 64; // stealth fill into another row
+                out_bad_k  = k;
+                out_bad_v  = v;
+                return false;
+            }
+            bool matches_miss = false;
+            for (int32_t m = 0; m < n_exp_fills; ++m) {
+                if (expected[m].expert == e && expected[m].slot == v) {
+                    matches_miss = true;
+                    break;
+                }
+            }
+            if (!matches_miss || n_perm_fills >= GGML_MOE_OG_MAX_IDS) {
+                out_reason = 64; // unplanned fill or slot mismatch
+                out_bad_k  = k;
+                out_bad_v  = v;
+                return false;
+            }
+            for (int32_t j = 0; j < n_perm_fills; ++j) {
+                if (fill_slots[j] == v) {
+                    out_reason = 64; // two fills targeting same permanent slot
+                    out_bad_k  = k;
+                    out_bad_v  = v;
+                    return false;
+                }
+            }
+            fill_slots[n_perm_fills] = v;
+            fill_keys[n_perm_fills]  = k;
+            n_perm_fills++;
+            fill_bloom |= (1ULL << (v & 63));
+        } else {
+            if (pre_table[k] < 0 || pre_table[k] >= rec.n_slots) {
+                out_reason = 64; // evicting a non-resident key
+                out_bad_k  = k;
+                out_bad_v  = v;
+                return false;
+            }
+            evict_keys[n_evicts++] = k;
+        }
+    }
+
+    // Verify every permanent miss in expected[] has a corresponding permanent fill update
+    for (int32_t m = 0; m < n_exp_fills; ++m) {
+        if (expected[m].slot < rec.n_slots) {
+            const int32_t want_k = rec.row * n_expert + expected[m].expert;
+            bool found = false;
+            for (int32_t j = 0; j < n_perm_fills; ++j) {
+                if (fill_keys[j] == want_k && fill_slots[j] == expected[m].slot) {
+                    found = true;
+                    break;
+                }
+            }
+            if (!found) {
+                out_reason = 64;
+                out_bad_k  = want_k;
+                out_bad_v  = expected[m].slot;
+                return false;
+            }
+        }
+    }
+
+    // Verify every eviction's displaced slot is actually one of fill_slots[]
+    for (int32_t ei = 0; ei < n_evicts; ++ei) {
+        const int32_t old_s = pre_table[evict_keys[ei]];
+        bool filled = false;
+        for (int32_t j = 0; j < n_perm_fills; ++j) {
+            if (fill_slots[j] == old_s) {
+                filled = true;
+                break;
+            }
+        }
+        if (!filled) {
+            out_reason = 64; // spurious eviction of un-reused slot
+            out_bad_k  = evict_keys[ei];
+            out_bad_v  = old_s;
+            return false;
+        }
+    }
+
+    // Scan pre_table across all pooled rows in group_row_mask: EVERY pre-existing owner of a filled slot
+    // MUST be explicitly invalidated in evict_keys[]!
+    if (n_perm_fills > 0) {
+        for (int32_t r = 0; r < n_rows; ++r) {
+            if (!exact_row_in_group_mask(r, gmask)) {
+                continue;
+            }
+            const int32_t base = r * n_expert;
+            for (int32_t e = 0; e < n_expert; ++e) {
+                const int32_t old_s = pre_table[base + e];
+                if (old_s < 0 || old_s >= rec.n_slots || ((fill_bloom >> (old_s & 63)) & 1ULL) == 0ULL) {
+                    continue;
+                }
+                int32_t fi = -1;
+                for (int32_t j = 0; j < n_perm_fills; ++j) {
+                    if (fill_slots[j] == old_s) {
+                        fi = j;
+                        break;
+                    }
+                }
+                if (fi < 0) {
+                    continue;
+                }
+                const int32_t old_k = base + e;
+                bool evicted = false;
+                for (int32_t ei = 0; ei < n_evicts; ++ei) {
+                    if (evict_keys[ei] == old_k) {
+                        evicted = true;
+                        break;
+                    }
+                }
+                if (!evicted) {
+                    out_reason = 64; // missing eviction invalidation of displaced pooled owner!
+                    out_bad_k  = old_k;
+                    out_bad_v  = old_s;
+                    return false;
+                }
+            }
+        }
+    }
+
+    // 4. Complete, non-overlapping copy & source-identity coverage check across all projections
+    if (layer_geom != nullptr && layer_geom->n_proj > 0) {
+        if (!llama_moe_og_validate_copy_coverage(
+                *layer_geom, expected, n_exp_fills,
+                copies, (int32_t) n_copies)) {
+            out_reason = 128;
+            return false;
+        }
+    }
+
     return true;
 }
 

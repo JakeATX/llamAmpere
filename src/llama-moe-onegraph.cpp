@@ -418,22 +418,83 @@ void llama_moe_og::set_verify_serve(int32_t n_vstage, verify_serve_fn fn) {
     }
 }
 
+void llama_moe_og::set_ram_src_resolver(ram_src_fn fn) {
+    std::lock_guard<std::mutex> lock(mu);
+    ram_src_resolver = std::move(fn);
+}
+
 void llama_moe_og::set_layer_geoms(std::vector<llama_moe_og_layer_geom> geoms, bool lock_mu) {
     for (auto & lg : geoms) {
         for (int32_t p = 0; p < lg.n_proj && p < LLAMA_MOE_OG_EXACT_MAX_BANKS; ++p) {
             auto & pr = lg.proj[p];
-            if (pr.host_base != 0ULL && pr.host_stride > 0ULL) {
-                const uint64_t span = pr.host_bytes > 0ULL ? pr.host_bytes : (uint64_t) std::max<int32_t>(1, n_expert) * pr.host_stride;
-                void * dev_h = map_alias(pr.host_base, span);
-                pr.host_base = dev_h != nullptr ? (uint64_t) (uintptr_t) dev_h : 0ULL;
+            if (pr.ram_tier) {
+                pr.host_base          = 0ULL;
+                pr.host_alias_invalid = false;
+                continue;
+            }
+            if (pr.host_base != 0ULL && pr.host_stride > 0ULL && pr.host_bytes > 0ULL) {
+                void * dev_h = map_alias(pr.host_base, pr.host_bytes);
+                if (dev_h != nullptr) {
+                    pr.host_base          = (uint64_t) (uintptr_t) dev_h;
+                    pr.host_alias_invalid = false;
+                } else {
+                    pr.host_base          = 0ULL;
+                    pr.host_alias_invalid = true; // Blocker #2: fail closed, never silently skip source check
+                }
+            } else {
+                pr.host_base          = 0ULL;
+                pr.host_alias_invalid = true;
             }
         }
     }
+    auto publish_meta = [&]() {
+        layer_geoms = std::move(geoms);
+        if (exact_ext != nullptr) {
+            memset(exact_ext->layers, 0, sizeof(exact_ext->layers));
+            const size_t n_lim = std::min<size_t>(layer_geoms.size(), GGML_MOE_OG_PF_MAX_LAYERS);
+            for (size_t il = 0; il < n_lim; ++il) {
+                const llama_moe_og_layer_geom & lg = layer_geoms[il];
+                if (lg.n_proj <= 0) {
+                    continue;
+                }
+                ggml_moe_og_exact_layer_meta & dm = exact_ext->layers[il];
+                dm.group_row_mask[0] = lg.group_row_mask[0];
+                dm.group_row_mask[1] = lg.group_row_mask[1];
+                int32_t next_non_down = 1;
+                for (int32_t p = 0; p < lg.n_proj && p < LLAMA_MOE_OG_EXACT_MAX_BANKS; ++p) {
+                    const llama_moe_og_proj_geom & pr = lg.proj[p];
+                    int32_t k = pr.bank_slot_idx;
+                    if (k < 0 || k >= 3) {
+                        if (pr.is_down && dm.src_mode[0] == GGML_MOE_OG_EXACT_SRC_NONE) {
+                            k = 0;
+                        } else if (next_non_down < 3) {
+                            k = next_non_down++;
+                        } else {
+                            continue;
+                        }
+                    }
+                    if (pr.ram_tier) {
+                        dm.host_base[k]   = 0ULL;
+                        dm.host_stride[k] = 0ULL;
+                        dm.src_mode[k]    = GGML_MOE_OG_EXACT_SRC_RAM;
+                    } else if (!pr.host_alias_invalid && pr.host_base != 0ULL && pr.host_stride != 0ULL) {
+                        dm.host_base[k]   = pr.host_base;
+                        dm.host_stride[k] = pr.host_stride;
+                        dm.src_mode[k]    = GGML_MOE_OG_EXACT_SRC_DIRECT;
+                    } else {
+                        dm.host_base[k]   = 0ULL;
+                        dm.host_stride[k] = 0ULL;
+                        dm.src_mode[k]    = GGML_MOE_OG_EXACT_SRC_NONE;
+                    }
+                }
+            }
+        }
+    };
     if (lock_mu) {
         std::lock_guard<std::mutex> lock(mu);
-        layer_geoms = std::move(geoms);
+        publish_meta();
     } else {
-        layer_geoms = std::move(geoms);
+        publish_meta();
     }
 }
 
@@ -778,123 +839,95 @@ void llama_moe_og::run() {
                     bad = true;
                     reason |= 32;
                 }
-                if (changed && mapped) {
-                    for (const auto & u : raw_upd) {
-                        const int32_t k = u.first;
-                        const int32_t v = u.second;
-                        if (k < 0 || (size_t) k >= table.size()) {
-                            bad = true;
-                            reason |= 1;
-                            bad_k = k;
-                            bad_v = v;
-                            break;
-                        }
-                        bool dup = false;
-                        for (auto & prev : upd) {
-                            if (prev.first == k) {
-                                prev.second = v;
-                                dup = true;
-                                break;
-                            }
-                        }
-                        if (!dup) {
-                            upd.emplace_back(k, v);
-                        }
-                    }
-                    if (!bad) {
-                        size_t out_n = 0;
-                        for (size_t i = 0; i < upd.size(); ++i) {
-                            const int32_t k = upd[i].first;
-                            if (table[k] != upd[i].second) {
-                                table[k] = upd[i].second;
-                                upd[out_n++] = upd[i];
-                            }
-                        }
-                        upd.resize(out_n);
-                    }
-                }
                 if (changed && !rec.need) {
                     bad = true;
                     reason |= 2;
                 }
-                // B2: reject an exact-miss response that fails to satisfy its request (inverse inconsistency check).
-                // On a real miss (rec.need != 0): copies must be non-empty, every active route must resolve to an
-                // owned permanent slot or a uniquely owned temporary staging slot (verify mode), never an empty sentinel.
-                if (rec.need && !bad) {
+                // Blocker #2: validate the ENTIRE response against pre-update `table` BEFORE mutating `table`:
+                //   - unique wire update keys inside this layer's bank group
+                //   - unchanged active hits & distinct slots for distinct active experts across hits + misses
+                //   - explicit invalidation of every displaced pooled owner in `table`
+                //   - complete, non-overlapping copy coverage & fail-closed source identity (direct + RAM tier)
+                if (!bad) {
                     const bool is_verify = (rec_ext.flags & GGML_MOE_OG_REC_VERIFY) != 0;
-                    if (!changed || copies.empty() || !have_row || (is_verify && !has_out_slots)) {
-                        bad = true;
-                        reason |= 64;
-                    } else if (is_verify) {
-                        int32_t stage_owner[GGML_MOE_OG_MAX_IDS];
-                        const int32_t max_vs = std::min<int32_t>(vstage_slots, GGML_MOE_OG_MAX_IDS);
-                        for (int32_t j = 0; j < max_vs; ++j) {
-                            stage_owner[j] = -1;
+                    const llama_moe_og_layer_geom * lg_ptr =
+                            (rec.layer >= 0 && rec.layer < (int32_t) layer_geoms.size() && layer_geoms[rec.layer].n_proj > 0)
+                            ? &layer_geoms[rec.layer] : nullptr;
+                    llama_moe_og_expected_fill ram_fills[GGML_MOE_OG_MAX_IDS];
+                    int32_t n_ram_fills = 0;
+                    if (rec.need && lg_ptr != nullptr && have_row) {
+                        bool any_ram = false;
+                        for (int32_t p = 0; p < lg_ptr->n_proj; ++p) {
+                            if (lg_ptr->proj[p].ram_tier) { any_ram = true; break; }
                         }
-                        for (int32_t i = 0; i < n_id_save; ++i) {
-                            const int32_t e = rec.ids[i];
-                            if (e < 0 || e >= n_expert || pre_slots[i] < 0) {
-                                if (out_slots_buf[i] >= 0) { bad = true; reason |= 64; bad_k = e; bad_v = out_slots_buf[i]; break; }
-                                continue;
-                            }
-                            const int32_t s_out = out_slots_buf[i];
-                            const int32_t t_slot = table[(size_t) rec.row * n_expert + e];
-                            if (s_out < 0 || s_out >= rec.n_slots + max_vs) {
-                                bad = true; reason |= 64; bad_k = e; bad_v = s_out; break;
-                            }
-                            if (s_out < rec.n_slots) {
-                                if (t_slot != s_out) {
-                                    bad = true; reason |= 64; bad_k = e; bad_v = s_out; break;
+                        if (any_ram) {
+                            for (int32_t i = 0; i < n_id_save && !bad; ++i) {
+                                const int32_t e = rec.ids[i];
+                                if (e < 0 || e >= n_expert || pre_slots[i] < 0 || pre_slots[i] < rec.n_slots) {
+                                    continue;
                                 }
-                            } else {
-                                const int32_t si = s_out - rec.n_slots;
-                                if (t_slot < rec.n_slots || (stage_owner[si] >= 0 && stage_owner[si] != e)) {
-                                    bad = true; reason |= 64; bad_k = e; bad_v = s_out; break;
+                                bool dup_e = false;
+                                for (int32_t j = 0; j < n_ram_fills; ++j) {
+                                    if (ram_fills[j].expert == e) { dup_e = true; break; }
                                 }
-                                stage_owner[si] = e;
-                            }
-                        }
-                    } else {
-                        for (int32_t i = 0; i < n_id_save; ++i) {
-                            const int32_t e = rec.ids[i];
-                            if (e < 0 || e >= n_expert || pre_slots[i] < 0) {
-                                continue;
-                            }
-                            const int32_t t_slot = table[(size_t) rec.row * n_expert + e];
-                            if (t_slot < 0 || t_slot >= rec.n_slots) {
-                                bad = true; reason |= 64; bad_k = e; bad_v = t_slot; break;
+                                if (dup_e) { continue; }
+                                int32_t dst_s = -1;
+                                if (is_verify && has_out_slots) {
+                                    dst_s = out_slots_buf[i];
+                                } else {
+                                    const int32_t my_key = rec.row * n_expert + e;
+                                    for (const auto & u : raw_upd) {
+                                        if (u.first == my_key) { dst_s = u.second; break; }
+                                    }
+                                }
+                                llama_moe_og_expected_fill rf;
+                                rf.expert = e;
+                                rf.slot   = dst_s;
+                                for (int32_t p = 0; p < lg_ptr->n_proj; ++p) {
+                                    if (!lg_ptr->proj[p].ram_tier) { continue; }
+                                    if (!ram_src_resolver) {
+                                        bad = true; reason |= 128; break;
+                                    }
+                                    const void * hsrc = ram_src_resolver(rec.layer, p, e, (size_t) lg_ptr->proj[p].bank_stride);
+                                    void * dsrc = hsrc ? map_alias((uint64_t) (uintptr_t) hsrc, lg_ptr->proj[p].bank_stride) : nullptr;
+                                    if (!dsrc) {
+                                        bad = true; reason |= 128; break;
+                                    }
+                                    rf.expected_src[p] = (uint64_t) (uintptr_t) dsrc;
+                                }
+                                if (!bad && n_ram_fills < GGML_MOE_OG_MAX_IDS) {
+                                    ram_fills[n_ram_fills++] = rf;
+                                }
                             }
                         }
                     }
-                    // Blocker #3: validate complete, non-overlapping source and destination spans for EVERY
-                    // planned missing (expert, slot) across EVERY projection of this layer (including coalesced runs
-                    // and verify staging) before publishing rec->done = seq.
-                    if (!bad && rec.layer >= 0 && rec.layer < (int32_t) layer_geoms.size() &&
-                            layer_geoms[rec.layer].n_proj > 0) {
-                        llama_moe_og_expected_fill expected[GGML_MOE_OG_MAX_IDS];
-                        int32_t n_exp_fills = 0;
-                        for (int32_t i = 0; i < n_id_save; ++i) {
-                            const int32_t e = rec.ids[i];
-                            if (e < 0 || e >= n_expert || pre_slots[i] < 0 || pre_slots[i] < rec.n_slots) {
-                                continue; // masked or already resident before this lookup
-                            }
-                            bool dup_e = false;
-                            for (int32_t j = 0; j < n_exp_fills; ++j) {
-                                if (expected[j].expert == e) {
-                                    dup_e = true;
-                                    break;
-                                }
-                            }
-                            if (!dup_e) {
-                                const int32_t dst_s = is_verify ? out_slots_buf[i] : table[(size_t) rec.row * n_expert + e];
-                                expected[n_exp_fills++] = { e, dst_s };
+                    if (!bad) {
+                        if (rec.need && !changed) {
+                            bad = true;
+                            reason |= 64;
+                        } else {
+                            int32_t v_reason = 0, v_bk = -1, v_bv = 0;
+                            if (!llama_moe_og_validate_response(
+                                    rec, is_verify, vstage_slots, n_expert, n_rows, table.data(), lg_ptr,
+                                    raw_upd.data(), raw_upd.size(), has_out_slots, out_slots_buf,
+                                    copies.data(), copies.size(),
+                                    n_ram_fills > 0 ? ram_fills : nullptr, n_ram_fills,
+                                    v_reason, v_bk, v_bv)) {
+                                bad = true;
+                                reason |= v_reason;
+                                bad_k = v_bk;
+                                bad_v = v_bv;
                             }
                         }
-                        if (!llama_moe_og_validate_copy_coverage(
-                                layer_geoms[rec.layer], expected, n_exp_fills,
-                                copies.data(), (int32_t) copies.size())) {
-                            bad = true;
-                            reason |= 128;
+                    }
+                }
+                if (!bad && changed && mapped) {
+                    for (const auto & u : raw_upd) {
+                        const int32_t k = u.first;
+                        const int32_t v = u.second;
+                        if (table[k] != v) {
+                            table[k] = v;
+                            upd.emplace_back(k, v);
                         }
                     }
                 }

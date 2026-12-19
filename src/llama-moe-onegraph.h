@@ -42,6 +42,8 @@ struct llama_moe_og {
                                               llama_moe_og_verify_stats * vstats)>;
     // snapshot(table): the current slot maps, [n_rows][n_expert], under mu
     using snapshot_fn     = std::function<void(int32_t * table)>;
+    // ram_src(layer, proj, expert, bytes): resolves exact host source address for a RAM-tier fill under mu
+    using ram_src_fn      = std::function<const void *(int32_t layer, int32_t proj, int32_t expert, size_t bytes)>;
 
     // LLAMA_MOE_ONEGRAPH=1; =2 is a diagnostic: the host experts are page-locked as for 1, but the lookups stay on
     // the regular path (separates the gain of the page-locked uploads from the GPU-side lookups). default_on applies
@@ -68,9 +70,10 @@ struct llama_moe_og {
 
     // Configure verify-aware MTP multi-row admission callback and staging slot budget (Section 9).
     void set_verify_serve(int32_t n_vstage, verify_serve_fn fn);
-    // Register per-layer projection bank geometry for complete copy coverage validation (Blocker #3).
-    // When host_base is non-zero, it is passed as a host virtual address and resolved via map_alias().
+    // Register per-layer projection bank geometry for complete copy coverage & source validation (Blocker #2/#3).
+    // When !ram_tier, host_base is passed as a host virtual address and resolved via map_alias() (fail-closed).
     void set_layer_geoms(std::vector<llama_moe_og_layer_geom> geoms, bool lock_mu = true);
+    void set_ram_src_resolver(ram_src_fn fn);
     void record_verify_commit(uint64_t rounds, uint64_t accepted_rows, uint64_t rejected_rows,
                               uint64_t reconciled_slots = 0, uint64_t reconciled_bytes = 0);
     void record_verify_unsupported(int32_t reason);
@@ -152,6 +155,7 @@ private:
     serve_fn        serve;
     verify_serve_fn verify_serve;
     snapshot_fn     snapshot;
+    ram_src_fn      ram_src_resolver;
     llama_moe_og_verify_stats verify_stats;
     std::vector<llama_moe_og_layer_geom> layer_geoms; // protected by mu; updated on init/resize/resume
     struct fail_diag {

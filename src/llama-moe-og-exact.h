@@ -21,6 +21,7 @@
 
 #include <cstdint>
 #include <unordered_map>
+#include <utility>
 #if defined(_MSC_VER) && (defined(_M_IX86) || defined(_M_X64))
 #include <intrin.h>
 #endif
@@ -164,33 +165,48 @@ ggml_tensor * llama_moe_og_exact_build_verify(
 // mirroring the CUDA backend supports_op / pre-launch contract (Should-Fix #2).
 bool llama_moe_og_exact_validate_op(const ggml_tensor * op);
 
-// Per-projection bank geometry for complete non-overlapping copy span validation (Blocker #3).
+// Exact physical byte span covered by expert slices [0..ne[2]-1] of a 3D host expert tensor
+// (matches page-lock registration span even when nb[2] has inter-expert padding).
+static inline size_t llama_moe_og_tensor_span(const ggml_tensor * w) {
+    if (!w || w->ne[2] <= 0) {
+        return 0;
+    }
+    return (size_t) (w->ne[2] - 1) * (size_t) w->nb[2] + (size_t) w->nb[1] * (size_t) w->ne[1];
+}
+
+// Per-projection bank geometry for complete non-overlapping copy span & source-identity validation (Blocker #2/#3).
 static constexpr int32_t LLAMA_MOE_OG_EXACT_MAX_BANKS = 3;
 
 struct llama_moe_og_proj_geom {
-    uint64_t bank_base   = 0; // device address of projection bank tensor
-    uint64_t bank_stride = 0; // bytes per expert slot in bank (== expert_size)
-    int32_t  max_slots   = 0; // total slots in bank (permanent + tail/staging)
-    uint64_t host_base   = 0; // optional device alias of host expert base (0 when ram_tier active)
-    uint64_t host_stride = 0; // bytes per expert in host tensor (w->nb[2])
-    uint64_t host_bytes  = 0; // total byte length of host expert tensor (for exact map_alias lookup)
-    bool     is_down     = false;
+    uint64_t bank_base          = 0;     // device address of projection bank tensor
+    uint64_t bank_stride        = 0;     // bytes per expert slot in bank (== expert_size)
+    int32_t  max_slots          = 0;     // total slots in bank (permanent + tail/staging)
+    uint64_t host_base          = 0;     // device alias of host expert base (non-zero when !ram_tier)
+    uint64_t host_stride        = 0;     // bytes per expert in host tensor (w->nb[2])
+    uint64_t host_bytes         = 0;     // exact physical tensor span (llama_moe_og_tensor_span)
+    bool     is_down            = false;
+    int32_t  bank_slot_idx      = -1;    // op->src[3+k] index: 0=down, 1=up, 2=gate
+    bool     ram_tier           = false; // true when source comes from bounded RAM tier / staging
+    bool     host_alias_invalid = false; // fail-closed: non-RAM host_base failed map_alias()
 };
 
 struct llama_moe_og_layer_geom {
-    int32_t                n_proj = 0;
+    int32_t                n_proj            = 0;
+    uint64_t               group_row_mask[2] = { 0ULL, 0ULL }; // canonical map rows sharing this bank group
     llama_moe_og_proj_geom proj[LLAMA_MOE_OG_EXACT_MAX_BANKS];
 };
 
 struct llama_moe_og_expected_fill {
-    int32_t expert = -1;
-    int32_t slot   = -1;
+    int32_t  expert = -1;
+    int32_t  slot   = -1;
+    // Optional exact per-projection device-aliased source address (required when proj[p].ram_tier is true).
+    uint64_t expected_src[LLAMA_MOE_OG_EXACT_MAX_BANKS] = {};
 };
 
 // Validate that `copies[0..n_copy)` provide complete, non-overlapping source and destination span coverage
 // for every planned (expert, slot) in `fills[0..n_fills)` across every projection in `geom` (accounting for
-// coalesced multi-slot runs). Rejects missing up/down projections, duplicate descriptors, overlapping src/dst
-// spans, partial/truncated slices, wrong destination slots, extra copies, and source-address mismatches.
+// coalesced multi-slot runs). Enforces fail-closed source identity for BOTH direct host experts AND RAM-tier
+// staged experts; rejects missing projections, duplicates, overlaps, wrong slots, and swapped sources.
 bool llama_moe_og_validate_copy_coverage(
         const llama_moe_og_layer_geom    & geom,
         const llama_moe_og_expected_fill * fills,
@@ -198,6 +214,30 @@ bool llama_moe_og_validate_copy_coverage(
         const ggml_moe_og_copy           * copies,
         int32_t                            n_copy,
         bool                               require_split_phases = false);
+
+// Full pre-publish response validator (Blocker #2): validates wire updates, active route inverse ownership,
+// unchanged active hits, distinct slots for distinct active experts, unique wire update keys, explicit
+// invalidation of every displaced pooled owner in `pre_table`, and complete copy/source coverage — WITHOUT
+// mutating `pre_table`. Populates `out_fills[0..out_n_fills)` for planned misses when non-null.
+bool llama_moe_og_validate_response(
+        const ggml_moe_og_rec                 & rec,
+        bool                                    is_verify,
+        int32_t                                 vstage_slots,
+        int32_t                                 n_expert,
+        int32_t                                 n_rows,
+        const int32_t                         * pre_table,
+        const llama_moe_og_layer_geom         * layer_geom,
+        const std::pair<int32_t, int32_t>     * raw_upd,
+        size_t                                  n_raw_upd,
+        int32_t                                 has_out_slots,
+        const int32_t                         * out_slots_buf,
+        const ggml_moe_og_copy                * copies,
+        size_t                                  n_copies,
+        const llama_moe_og_expected_fill      * ram_fills,
+        int32_t                                 n_ram_fills,
+        int32_t                               & out_reason,
+        int32_t                               & out_bad_k,
+        int32_t                               & out_bad_v);
 
 // Per-expert verify execution classification (B5: separates execution residency from permanent learning).
 enum llama_moe_og_verify_action : uint8_t {
