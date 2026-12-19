@@ -189,9 +189,7 @@ void ggml_cuda_op_topk_moe(ggml_backend_cuda_context &     ctx,
     config.n_group_used      = args.n_group_used;
 
     // [TOPK_REDUX] GGML_CUDA_TOPK_REDUX=1 (default off): sm_80+ warp-reduction argmax, same selection bit for bit
-    const bool redux = ggml_cuda_topk_redux_on() &&
-        ggml_cuda_info().devices[ggml_cuda_get_device()].cc >= GGML_CUDA_CC_AMPERE &&
-        GGML_CUDA_CC_IS_NVIDIA(ggml_cuda_info().devices[ggml_cuda_get_device()].cc);
+    const bool redux = ggml_cuda_topk_redux_on(ctx.device);
     if (redux) {
         if (bias) {
             launch_topk_moe_cuda<true, true>(ctx, logits_d, weights_d, ids_d, bias_d, n_rows, n_experts, n_expert_used,

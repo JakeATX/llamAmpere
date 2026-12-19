@@ -5,12 +5,8 @@
 
 #include <cstdlib>
 
-// [ROUTERT_V2] (GGML_CUDA_ROUTERT_V2=1, default off; needs the INKROUTER fusion switch, default on): the decode MoE router
-// with F32 gate weights (NemoChonk Nano: 512 experts, K 3072, sigmoid + score-space bias + norm + scale, top-10) at 1..8
-// rows, in one launch: MUL_MAT(F32 ffn_gate_inp, x) + the sigmoid topk-moe chain. Block `e` repeats mul_mat_vec_f<float,
-// float, n_rows, 256>'s block `e` (same per-thread accumulation order, warp and block reductions), so the logits are the
-// bits the unfused MMVF writes; the last block to finish runs topk_moe_cuda's row code (one warp per row), so ids and
-// weights are the bits the unfused topk_moe_cuda writes. Taken only where the node's own route is MMVF.
+// GGML_CUDA_ROUTERT_V2=1 combines the F32 MMVF and sigmoid top-k launches for 1..8 rows.
+// The last expert block runs one warp per token with the same logits and row code as the separate kernels.
 static inline bool ggml_cuda_router_f32_on() {
     static const bool on = [] {
         const char * e = getenv("GGML_CUDA_ROUTERT_V2");

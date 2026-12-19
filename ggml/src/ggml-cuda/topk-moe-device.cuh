@@ -132,9 +132,6 @@ __device__ void group_mask_warp_inplace(float (&vals)[experts_per_thread], const
 }
 #endif // !defined(GGML_USE_HIP) || HIP_VERSION >= 60300000
 
-// Everything topk_moe_cuda does for one row after its logits sit in wt (lane threadIdx.x holds experts
-// threadIdx.x + i*WARP_SIZE): gating, bias, group mask, the top-k argmax rounds, norm and scale. weights and ids point
-// at the row. Called by one full warp.
 // [TOPK_REDUX] (GGML_CUDA_TOPK_REDUX=1, default off; sm_80+): the argmax of one top-k round with two warp
 // reductions instead of the 5-step shuffle butterfly. The butterfly picks the largest score and, among equal scores, the
 // lowest expert id. The key below orders floats the way '>' does (-0 and +0 share a key, NaN never gets here: it is
@@ -163,6 +160,9 @@ static __device__ __forceinline__ int topk_redux_argmax(const float score, const
 #endif
 }
 
+// Everything topk_moe_cuda does for one row after its logits sit in wt (lane threadIdx.x holds experts
+// threadIdx.x + i*WARP_SIZE): gating, bias, group mask, the top-k argmax rounds, norm and scale. weights and ids point
+// at the row. Called by one full warp.
 template <int n_experts, bool has_bias, bool redux = false>
 static __device__ void topk_moe_row(float (&wt)[(n_experts > WARP_SIZE) ? n_experts / WARP_SIZE : 1],
                                    float *               weights,
@@ -263,16 +263,16 @@ static __device__ void topk_moe_row(float (&wt)[(n_experts > WARP_SIZE) ? n_expe
                 max_expert = win;
             } else {
 #pragma unroll
-                    for (int mask = WARP_SIZE / 2; mask > 0; mask /= 2) {
-                        const float val    = __shfl_xor_sync(0xFFFFFFFF, max_val, mask, WARP_SIZE);
-                        const float val_s  = __shfl_xor_sync(0xFFFFFFFF, max_val_s, mask, WARP_SIZE);
-                        const int   expert = __shfl_xor_sync(0xFFFFFFFF, max_expert, mask, WARP_SIZE);
-                        if (val_s > max_val_s || (val_s == max_val_s && expert < max_expert)) {
-                            max_val    = val;
-                            max_val_s  = val_s;
-                            max_expert = expert;
-                        }
+                for (int mask = WARP_SIZE / 2; mask > 0; mask /= 2) {
+                    const float val    = __shfl_xor_sync(0xFFFFFFFF, max_val, mask, WARP_SIZE);
+                    const float val_s  = __shfl_xor_sync(0xFFFFFFFF, max_val_s, mask, WARP_SIZE);
+                    const int   expert = __shfl_xor_sync(0xFFFFFFFF, max_expert, mask, WARP_SIZE);
+                    if (val_s > max_val_s || (val_s == max_val_s && expert < max_expert)) {
+                        max_val    = val;
+                        max_val_s  = val_s;
+                        max_expert = expert;
                     }
+                }
             }
 
             if ((max_expert & (WARP_SIZE - 1)) == threadIdx.x) {
@@ -294,14 +294,14 @@ static __device__ void topk_moe_row(float (&wt)[(n_experts > WARP_SIZE) ? n_expe
                 max_expert = win;
             } else {
 #pragma unroll
-            for (int mask = WARP_SIZE / 2; mask > 0; mask /= 2) {
-                const float val    = __shfl_xor_sync(0xFFFFFFFF, max_val, mask, WARP_SIZE);
-                const int   expert = __shfl_xor_sync(0xFFFFFFFF, max_expert, mask, WARP_SIZE);
-                if (val > max_val || (val == max_val && expert < max_expert)) {
-                    max_val    = val;
-                    max_expert = expert;
+                for (int mask = WARP_SIZE / 2; mask > 0; mask /= 2) {
+                    const float val    = __shfl_xor_sync(0xFFFFFFFF, max_val, mask, WARP_SIZE);
+                    const int   expert = __shfl_xor_sync(0xFFFFFFFF, max_expert, mask, WARP_SIZE);
+                    if (val > max_val || (val == max_val && expert < max_expert)) {
+                        max_val    = val;
+                        max_expert = expert;
+                    }
                 }
-            }
             }
 
             if ((max_expert & (WARP_SIZE - 1)) == threadIdx.x) {

@@ -171,7 +171,7 @@ static void router_f32_launch(const ggml_cuda_kernel_launch_params & lp, const r
     }
 }
 
-// niter 6 = K 3072 (Nano), 0 = the general loop
+// niter 6 = K 3072, 0 = the general loop
 template <int n_experts, int ncols, bool redux>
 static void router_f32_launch_k(const ggml_cuda_kernel_launch_params & lp, const router_f32_args & a) {
     if (a.ncols2 == 6*ROUTER_F32_BLOCK) {
@@ -263,8 +263,7 @@ bool ggml_cuda_op_router_f32(ggml_backend_cuda_context &     ctx,
     a.config        = config;
     a.done          = ctx.router_f32_done;
 
-    const int  cc    = ggml_cuda_info().devices[ggml_cuda_get_device()].cc;
-    const bool redux = ggml_cuda_topk_redux_on() && GGML_CUDA_CC_IS_NVIDIA(cc) && cc >= GGML_CUDA_CC_AMPERE;
+    const bool redux = ggml_cuda_topk_redux_on(ctx.device);
     const ggml_cuda_kernel_launch_params lp(dim3(n_experts, 1, 1), dim3(WARP_SIZE, ROUTER_F32_BLOCK/WARP_SIZE, 1), 0,
                                             ctx.stream());
     if (redux) {
