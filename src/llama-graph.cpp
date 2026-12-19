@@ -4280,11 +4280,11 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
     // fork: use the actual top-k and the same bank-specific capacity and backend checks as a late lookup.
     ggml_tensor * early_ids[2] = {};
     ggml_tensor * early_slots[2] = {};
-    bool shared_bank = false;
+    // fork: a late lookup also refills the bank immediately, even if only the acceptance policy is enabled.
+    const bool shared_bank = moe_bucket.on() && moe_cache && moe_cache->og_nano_enabled() &&
+            llama_moe_bucket_shared_bank(moe_cache->get_experts(moe_bucket.down[0]), moe_cache->get_experts(moe_bucket.down[1]));
     if (moe_overlap) {
         if (moe_bucket.on()) {
-            shared_bank = llama_moe_bucket_shared_bank(moe_cache->get_experts(moe_bucket.down[0]),
-                                                       moe_cache->get_experts(moe_bucket.down[1]));
             for (int s = 0; s < 2; ++s) {
                 early_ids[s] = llama_moe_bucket_remap_ids(ctx0, moe_bucket.map[s], selected_experts, n_expert);
                 if (s == 1 && shared_bank) {

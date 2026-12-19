@@ -114,11 +114,11 @@ int main() {
     }
 
     // 2. Poison the banks before each pair. Both gathers must see the uploads inside the graph.
-    for (int mode : { 0, 1, 2, 3 }) {
-        const bool early = mode != 0;
-        const bool shared = mode == 2;
+    for (int mode : { 0, 1, 2, 3, 4 }) {
+        const bool early = mode != 0 && mode != 4;
+        const bool shared = mode == 2 || mode == 4;
         constexpr int rounds = 40;
-        const int used = early ? N_USED : 8;
+        const int used = mode == 0 ? 8 : N_USED;
         const int rows = mode == 3 ? 7 : N_TOK;
         const int n_ids = used*rows;
         constexpr size_t bytes = 64*1024;

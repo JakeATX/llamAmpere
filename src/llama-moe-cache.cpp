@@ -5211,6 +5211,10 @@ int32_t llama_moe_cache::og_id_limit() const {
     return pimpl->og_id_limit;
 }
 
+bool llama_moe_cache::og_nano_enabled() const {
+    return (pimpl->og_early || pimpl->og_verify) && og_enabled();
+}
+
 bool llama_moe_cache::og_early_demand() const {
     return pimpl->og_early && og_enabled();
 }
