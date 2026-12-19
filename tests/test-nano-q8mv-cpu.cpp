@@ -892,6 +892,50 @@ static void test_blocker4_graph_provenance_fingerprint() {
     const uint8_t p_f16 = ggml_nano_q8mv_node_provenance_bits(mm, true, false, false);
     w_root->type = GGML_TYPE_Q8_0;
     NANO_CHECK(p_f16 != p_interior);
+
+    // Flag-off shared-backend provenance: ggml_mm_node_provenance_bits tracks buffer usage
+    // transitions (WEIGHTS <-> ANY <-> COMPUTE <-> NONE) on direct weight, view_src root,
+    // src1, and MUL_MAT_ID even when nano_on is false, while masking Nano flags when off.
+    clear_flags(w_root);
+    clear_flags(mm);
+    const uint16_t off_w  = ggml_mm_node_provenance_bits(
+        mm, GGML_MM_BUF_USAGE_WEIGHTS, GGML_MM_BUF_USAGE_WEIGHTS, GGML_MM_BUF_USAGE_COMPUTE, false);
+    const uint16_t off_a  = ggml_mm_node_provenance_bits(
+        mm, GGML_MM_BUF_USAGE_ANY,     GGML_MM_BUF_USAGE_ANY,     GGML_MM_BUF_USAGE_COMPUTE, false);
+    const uint16_t off_c  = ggml_mm_node_provenance_bits(
+        mm, GGML_MM_BUF_USAGE_COMPUTE, GGML_MM_BUF_USAGE_COMPUTE, GGML_MM_BUF_USAGE_COMPUTE, false);
+    const uint16_t off_n  = ggml_mm_node_provenance_bits(
+        mm, GGML_MM_BUF_USAGE_NONE,    GGML_MM_BUF_USAGE_NONE,    GGML_MM_BUF_USAGE_COMPUTE, false);
+    const uint16_t off_rc = ggml_mm_node_provenance_bits(
+        mm_v, GGML_MM_BUF_USAGE_WEIGHTS, GGML_MM_BUF_USAGE_COMPUTE, GGML_MM_BUF_USAGE_COMPUTE, false);
+    const uint16_t off_s1 = ggml_mm_node_provenance_bits(
+        mm, GGML_MM_BUF_USAGE_WEIGHTS, GGML_MM_BUF_USAGE_WEIGHTS, GGML_MM_BUF_USAGE_WEIGHTS, false);
+    NANO_CHECK(off_w != off_a && off_w != off_c && off_w != off_n && off_a != off_c);
+    NANO_CHECK(off_rc != off_w && off_s1 != off_w);
+
+    // When nano_on == false, mutating Nano flags alone does not disturb flag-off provenance;
+    // when nano_on == true, Nano flags are included alongside buffer usage.
+    ggml_set_nano_q8mv_weight(w_root);
+    const uint16_t off_w_marked = ggml_mm_node_provenance_bits(
+        mm, GGML_MM_BUF_USAGE_WEIGHTS, GGML_MM_BUF_USAGE_WEIGHTS, GGML_MM_BUF_USAGE_COMPUTE, false);
+    const uint16_t on_w_marked  = ggml_mm_node_provenance_bits(
+        mm, GGML_MM_BUF_USAGE_WEIGHTS, GGML_MM_BUF_USAGE_WEIGHTS, GGML_MM_BUF_USAGE_COMPUTE, true);
+    const uint16_t on_c_marked  = ggml_mm_node_provenance_bits(
+        mm, GGML_MM_BUF_USAGE_COMPUTE, GGML_MM_BUF_USAGE_COMPUTE, GGML_MM_BUF_USAGE_COMPUTE, true);
+    NANO_CHECK(off_w_marked == off_w);
+    NANO_CHECK(on_w_marked != off_w && on_w_marked != on_c_marked);
+
+    // MUL_MAT_ID also tracks buffer-usage provenance independently of Nano activation.
+    ggml_tensor * w_3d = ggml_new_tensor_3d(ctx.get(), GGML_TYPE_Q8_0, 256, 16, 2);
+    ggml_tensor * x_3d = ggml_new_tensor_3d(ctx.get(), GGML_TYPE_F32,  256, 1,  1);
+    ggml_tensor * ids  = ggml_new_tensor_2d(ctx.get(), GGML_TYPE_I32,  1,   1);
+    ggml_tensor * mmid = ggml_mul_mat_id(ctx.get(), w_3d, x_3d, ids);
+    const uint16_t id_w = ggml_mm_node_provenance_bits(
+        mmid, GGML_MM_BUF_USAGE_WEIGHTS, GGML_MM_BUF_USAGE_WEIGHTS, GGML_MM_BUF_USAGE_COMPUTE, false);
+    const uint16_t id_c = ggml_mm_node_provenance_bits(
+        mmid, GGML_MM_BUF_USAGE_COMPUTE, GGML_MM_BUF_USAGE_COMPUTE, GGML_MM_BUF_USAGE_COMPUTE, false);
+    NANO_CHECK(id_w != 0u && id_w != id_c && id_w != off_w);
+    NANO_CHECK(ggml_mm_node_provenance_bits(add_n, GGML_MM_BUF_USAGE_WEIGHTS, GGML_MM_BUF_USAGE_WEIGHTS, GGML_MM_BUF_USAGE_COMPUTE, true) == 0u);
 }
 
 // Exact three-way arithmetic discriminator between

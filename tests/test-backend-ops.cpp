@@ -17425,21 +17425,23 @@ struct test_nano_q8mv_graph_provenance_replay : public test_case {
             const std::vector<float> h_nan((size_t) m, std::numeric_limits<float>::quiet_NaN());
 
             struct prov_phase {
-                const char * name;
-                bool         set_weight;
-                bool         set_head;
-                bool         set_allow;
-                bool         compute_buf;
-                bool         expect_nano;
+                const char *               name;
+                bool                       set_weight;
+                bool                       set_head;
+                bool                       set_allow;
+                ggml_backend_buffer_usage  buf_usage;
+                bool                       expect_nano;
             };
             const prov_phase phases[] = {
-                { "interior_1",    true,  false, false, false, true  },
-                { "head_no_allow", false, true,  false, false, false },
-                { "head_allow",    false, true,  true,  false, true  },
-                { "unmarked",      false, false, false, false, false },
-                { "interior_2",    true,  false, false, false, true  },
-                { "compute_buf",   true,  false, false, true,  false },
-                { "interior_3",    true,  false, false, false, true  },
+                { "interior_1",    true,  false, false, GGML_BACKEND_BUFFER_USAGE_WEIGHTS, true  },
+                { "head_no_allow", false, true,  false, GGML_BACKEND_BUFFER_USAGE_WEIGHTS, false },
+                { "head_allow",    false, true,  true,  GGML_BACKEND_BUFFER_USAGE_WEIGHTS, true  },
+                { "unmarked",      false, false, false, GGML_BACKEND_BUFFER_USAGE_WEIGHTS, false },
+                { "interior_2",    true,  false, false, GGML_BACKEND_BUFFER_USAGE_WEIGHTS, true  },
+                { "compute_buf",   true,  false, false, GGML_BACKEND_BUFFER_USAGE_COMPUTE, false },
+                { "any_buf",       true,  false, false, GGML_BACKEND_BUFFER_USAGE_ANY,     true  },
+                { "compute_buf_2", true,  false, false, GGML_BACKEND_BUFFER_USAGE_COMPUTE, false },
+                { "interior_3",    true,  false, false, GGML_BACKEND_BUFFER_USAGE_WEIGHTS, true  },
             };
 
             for (const auto & ph : phases) {
@@ -17449,8 +17451,8 @@ struct test_nano_q8mv_graph_provenance_replay : public test_case {
                 if (ph.set_weight) { ggml_set_nano_q8mv_weight(w_root); }
                 if (ph.set_head)   { ggml_set_nano_q8mv_head_weight(w_root); }
                 if (ph.set_allow)  { ggml_set_nano_q8mv_allow(mm); }
-                ggml_backend_buffer_set_usage(wbuf.get(),
-                    ph.compute_buf ? GGML_BACKEND_BUFFER_USAGE_COMPUTE : GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
+                ggml_backend_buffer_set_usage(wbuf.get(), ph.buf_usage);
+                const bool is_compute_buf = (ph.buf_usage == GGML_BACKEND_BUFFER_USAGE_COMPUTE);
 
                 // Verify addresses and geometry are strictly unchanged across every transition.
                 if (w_op->data != saved_w_ptr || x->data != saved_x_ptr || mm->data != saved_mm_ptr) {
@@ -17479,10 +17481,10 @@ struct test_nano_q8mv_graph_provenance_replay : public test_case {
                                          env_st.bf16_det_min_n <= 1;
                 const float want_val = bf16_det_n1
                     ? 0.5f
-                    : (ph.compute_buf
+                    : (is_compute_buf
                         ? 1.0f
                         : ((ph.expect_nano && env_st.active && dev_ok) ? 0.0f : non_nano_val));
-                const bool eager_val_ok = (use_view && ph.compute_buf && !bf16_det_n1)
+                const bool eager_val_ok = (use_view && is_compute_buf && !bf16_det_n1)
                     ? (eager_f[0] == 1.0f || eager_f[0] == 0.5f)
                     : (eager_f[0] == want_val);
                 if (!eager_val_ok) {
@@ -17530,6 +17532,9 @@ struct test_nano_q8mv_graph_provenance_replay : public test_case {
             return false;
         }
         if (!run_transition_suite("direct_uid_nonzero", /*use_view=*/false, /*fixed_uid=*/0x5A012345ull)) {
+            return false;
+        }
+        if (!run_transition_suite("view_uid_nonzero", /*use_view=*/true, /*fixed_uid=*/0x5A012346ull)) {
             return false;
         }
         return true;

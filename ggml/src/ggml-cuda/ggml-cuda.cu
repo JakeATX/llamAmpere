@@ -8464,52 +8464,64 @@ static bool ggml_cuda_q8p_graph_matches(const void * graph, bool update) {
     return true;
 }
 
-static uint8_t ggml_cuda_nano_q8mv_node_prov(const ggml_tensor * node) {
-    if (!ggml_cuda_q8dense_enabled() || node == nullptr || node->op != GGML_OP_MUL_MAT) {
+static ggml_mm_buf_usage_code ggml_cuda_mm_buf_usage_code(const ggml_tensor * t) {
+    if (t == nullptr || t->buffer == nullptr) {
+        return GGML_MM_BUF_USAGE_NONE;
+    }
+    switch (ggml_backend_buffer_get_usage(t->buffer)) {
+        case GGML_BACKEND_BUFFER_USAGE_ANY:     return GGML_MM_BUF_USAGE_ANY;
+        case GGML_BACKEND_BUFFER_USAGE_WEIGHTS: return GGML_MM_BUF_USAGE_WEIGHTS;
+        case GGML_BACKEND_BUFFER_USAGE_COMPUTE: return GGML_MM_BUF_USAGE_COMPUTE;
+        default:                                return GGML_MM_BUF_USAGE_ANY;
+    }
+}
+
+static uint16_t ggml_cuda_mm_node_prov(const ggml_tensor * node) {
+    if (node == nullptr || (node->op != GGML_OP_MUL_MAT && node->op != GGML_OP_MUL_MAT_ID)) {
         return 0u;
     }
     const ggml_tensor * w = node->src[0];
-    if (w == nullptr) {
-        return ggml_nano_q8mv_node_provenance_bits(node, false, false, false);
+    ggml_mm_buf_usage_code w_usage  = GGML_MM_BUF_USAGE_NONE;
+    ggml_mm_buf_usage_code rt_usage = GGML_MM_BUF_USAGE_NONE;
+    if (w != nullptr) {
+        w_usage = ggml_cuda_mm_buf_usage_code(w);
+        if (w->view_src == nullptr) {
+            rt_usage = w_usage;
+        } else {
+            const ggml_tensor * root = w->view_src;
+            while (root->view_src != nullptr) {
+                root = root->view_src;
+            }
+            rt_usage = ggml_cuda_mm_buf_usage_code(root);
+        }
     }
-    const ggml_tensor * root = w;
-    while (root->view_src != nullptr) {
-        root = root->view_src;
-    }
-    const bool w_has_buf  = w->buffer != nullptr;
-    const bool w_is_comp  = w_has_buf && ggml_backend_buffer_get_usage(w->buffer) == GGML_BACKEND_BUFFER_USAGE_COMPUTE;
-    const bool rt_is_comp = root->buffer != nullptr && ggml_backend_buffer_get_usage(root->buffer) == GGML_BACKEND_BUFFER_USAGE_COMPUTE;
-    return ggml_nano_q8mv_node_provenance_bits(node, w_has_buf, w_is_comp, rt_is_comp);
+    const ggml_mm_buf_usage_code s1_usage = ggml_cuda_mm_buf_usage_code(node->src[1]);
+    return ggml_mm_node_provenance_bits(node, w_usage, rt_usage, s1_usage, ggml_cuda_q8dense_enabled());
 }
 
-static bool ggml_cuda_nano_q8mv_graph_matches(const ggml_cuda_graph * graph, const ggml_cgraph * cgraph) {
-    if (!ggml_cuda_q8dense_enabled()) {
-        return true;
-    }
-    if (graph->nano_q8mv_checked_nodes != cgraph->n_nodes) {
+static bool ggml_cuda_mm_prov_graph_matches(const ggml_cuda_graph * graph, const ggml_cgraph * cgraph) {
+    if (graph->mm_prov_checked_nodes != cgraph->n_nodes) {
         return false;
     }
-    for (const auto & item : graph->nano_q8mv_watch) {
+    for (const auto & item : graph->mm_prov_watch) {
         const int idx = item.first;
         if (idx < 0 || idx >= cgraph->n_nodes ||
-                ggml_cuda_nano_q8mv_node_prov(cgraph->nodes[idx]) != item.second) {
+                ggml_cuda_mm_node_prov(cgraph->nodes[idx]) != item.second) {
             return false;
         }
     }
     return true;
 }
 
-static void ggml_cuda_nano_q8mv_graph_record(ggml_cuda_graph * graph, const ggml_cgraph * cgraph) {
-    if (!ggml_cuda_q8dense_enabled()) {
-        return;
-    }
-    graph->nano_q8mv_watch.clear();
+static void ggml_cuda_mm_prov_graph_record(ggml_cuda_graph * graph, const ggml_cgraph * cgraph) {
+    graph->mm_prov_watch.clear();
     for (int i = 0; i < cgraph->n_nodes; ++i) {
-        if (cgraph->nodes[i]->op == GGML_OP_MUL_MAT) {
-            graph->nano_q8mv_watch.emplace_back(i, ggml_cuda_nano_q8mv_node_prov(cgraph->nodes[i]));
+        const ggml_op op = cgraph->nodes[i]->op;
+        if (op == GGML_OP_MUL_MAT || op == GGML_OP_MUL_MAT_ID) {
+            graph->mm_prov_watch.emplace_back(i, ggml_cuda_mm_node_prov(cgraph->nodes[i]));
         }
     }
-    graph->nano_q8mv_checked_nodes = cgraph->n_nodes;
+    graph->mm_prov_checked_nodes = cgraph->n_nodes;
 }
 
 static bool ggml_cuda_graph_update_required(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph) {
@@ -8559,9 +8571,8 @@ static bool ggml_cuda_graph_update_required(ggml_backend_cuda_context * cuda_ctx
     if (kv_tier_changed) {
         res = true;
     }
-    const bool nano_q8mv_on = ggml_cuda_q8dense_enabled();
-    const bool nano_q8mv_changed = nano_q8mv_on && !ggml_cuda_nano_q8mv_graph_matches(graph, cgraph);
-    if (nano_q8mv_changed) {
+    const bool mm_prov_changed = !ggml_cuda_mm_prov_graph_matches(graph, cgraph);
+    if (mm_prov_changed) {
         res = true;
     }
 
@@ -8593,7 +8604,7 @@ static bool ggml_cuda_graph_update_required(ggml_backend_cuda_context * cuda_ctx
     }
 
     if (!moe_cache_changed && !lsa_j3_changed && !q8p_changed && !nvfp4p_changed && !kv_tier_changed &&
-        !nano_q8mv_changed && cgraph->uid != 0 &&
+        !mm_prov_changed && cgraph->uid != 0 &&
         cgraph->uid == graph->uid &&
         kv_stream_generation == previous_kv_stream_generation) {
         GGML_LOG_DEBUG("CUDA Graph id %zu reused\n", cgraph->uid);
@@ -8616,9 +8627,9 @@ static bool ggml_cuda_graph_update_required(ggml_backend_cuda_context * cuda_ctx
 
         if (!res && !has_kv_stream) {
             // [T5-IDLE] H6: in-place comparison avoids 1.1 KB stack memset+memcpy per node (~5 MB/round on verify)
-            const uint8_t nano_prov = nano_q8mv_on ? ggml_cuda_nano_q8mv_node_prov(node) : 0u;
+            const uint16_t mm_prov = ggml_cuda_mm_node_prov(node);
             bool same = dst_prop.kv_stream_generation == 0 &&
-                        dst_prop.nano_q8mv_prov == nano_prov &&
+                        dst_prop.mm_prov == mm_prov &&
                         memcmp(&dst_prop.node, node, sizeof(ggml_tensor)) == 0;
             if (same) {
                 for (int j = 0; j < GGML_MAX_SRC; ++j) {
@@ -8644,9 +8655,7 @@ static bool ggml_cuda_graph_update_required(ggml_backend_cuda_context * cuda_ctx
 
         ggml_cuda_graph::node_properties prop = {};
         memcpy(&prop.node, node, sizeof(ggml_tensor));
-        if (nano_q8mv_on) {
-            prop.nano_q8mv_prov = ggml_cuda_nano_q8mv_node_prov(node);
-        }
+        prop.mm_prov = ggml_cuda_mm_node_prov(node);
 
         if (has_kv_stream) {
             if (auto * runtime = ggml_cuda_kv_stream_runtime_from_tensor(node)) {
@@ -8674,8 +8683,8 @@ static bool ggml_cuda_graph_update_required(ggml_backend_cuda_context * cuda_ctx
         }
     }
 
-    if (nano_q8mv_on && (res || nano_q8mv_changed)) {
-        ggml_cuda_nano_q8mv_graph_record(graph, cgraph);
+    if (res || mm_prov_changed) {
+        ggml_cuda_mm_prov_graph_record(graph, cgraph);
     }
 
     return res;
@@ -25461,7 +25470,7 @@ static enum ggml_status ggml_backend_cuda_graph_compute(ggml_backend_t backend, 
                     (!(ggml_cuda_q8p_enabled() || ggml_cuda_q8p_active()) || ggml_cuda_q8p_graph_matches(graph, false)) &&
                     (!ggml_cuda_lsa_j3_graphs() || graph->lsa_j3_generation == ggml_cuda_lsa_j3_generation()) &&
                     ggml_cuda_kv_tier_graph_matches(graph, graph->instance, false) &&
-                    ggml_cuda_nano_q8mv_graph_matches(graph, cgraph) &&
+                    ggml_cuda_mm_prov_graph_matches(graph, cgraph) &&
                     (!ggml_cuda_nvfp4_planar_enabled() || graph->nvfp4p_generation == ggml_cuda_nvfp4_planar_generation())) {
                 graph->recaptured_last = false;
                 use_cuda_graph = true;

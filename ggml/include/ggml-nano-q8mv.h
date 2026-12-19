@@ -82,10 +82,53 @@ static inline bool ggml_nano_q8mv_op_allowed(const struct ggml_tensor * w, const
     return ggml_is_nano_q8mv_weight(w);
 }
 
-// Resolved Nano Q8MV provenance byte for CUDA graph / whole-graph reuse identity.
-// Captures node ALLOW, weight/head flags inherited through view_src, resolved permission,
-// buffer presence/usage on both the tensor and its view root, and Q8_0 weight type so
-// mutating leaf provenance at unchanged addresses invalidates cached graphs.
+// Compact 2-bit encoding of ggml_backend_buffer_usage for graph-reuse provenance checks.
+enum ggml_mm_buf_usage_code {
+    GGML_MM_BUF_USAGE_NONE    = 0,
+    GGML_MM_BUF_USAGE_ANY     = 1,
+    GGML_MM_BUF_USAGE_WEIGHTS = 2,
+    GGML_MM_BUF_USAGE_COMPUTE = 3,
+};
+
+// Resolved route-relevant provenance for MUL_MAT / MUL_MAT_ID nodes in CUDA graph and
+// whole-graph reuse identity. Buffer usage bits (direct src0, view_src root, src1) and
+// weight type are tracked unconditionally (even with LLAMA_NANO_Q8MV disabled) so
+// WEIGHTS <-> ANY <-> COMPUTE transitions invalidate captures for Q8A16, NK, MMQ, and
+// stock MMVQ; Nano permission/flag bits are included when nano_on is true.
+static inline uint16_t ggml_mm_node_provenance_bits(
+        const struct ggml_tensor * node,
+        enum ggml_mm_buf_usage_code w_usage,
+        enum ggml_mm_buf_usage_code root_usage,
+        enum ggml_mm_buf_usage_code src1_usage,
+        bool                       nano_on) {
+    if (node == NULL || (node->op != GGML_OP_MUL_MAT && node->op != GGML_OP_MUL_MAT_ID)) {
+        return 0u;
+    }
+    const struct ggml_tensor * w = node->src[0];
+    uint16_t bits = 0u;
+    bits |= (uint16_t) (((uint16_t) w_usage    & 3u) << 0);
+    bits |= (uint16_t) (((uint16_t) root_usage & 3u) << 2);
+    bits |= (uint16_t) (((uint16_t) src1_usage & 3u) << 4);
+    if (w != NULL && w->type == GGML_TYPE_Q8_0) {
+        bits |= (uint16_t) (1u << 6);
+    }
+    if (node->op == GGML_OP_MUL_MAT_ID) {
+        bits |= (uint16_t) (1u << 7);
+    }
+    if (nano_on && node->op == GGML_OP_MUL_MAT) {
+        if (ggml_is_nano_q8mv_allow(node)) {
+            bits |= (uint16_t) (1u << 8);
+        }
+        if (w != NULL) {
+            if (ggml_is_nano_q8mv_weight(w))        { bits |= (uint16_t) (1u << 9);  }
+            if (ggml_is_nano_q8mv_head_weight(w))   { bits |= (uint16_t) (1u << 10); }
+            if (ggml_nano_q8mv_op_allowed(w, node)) { bits |= (uint16_t) (1u << 11); }
+        }
+    }
+    return bits;
+}
+
+// Legacy 8-bit Nano-only provenance helper retained for existing unit-test assertions.
 static inline uint8_t ggml_nano_q8mv_node_provenance_bits(
         const struct ggml_tensor * node,
         bool                       w_has_buf,
