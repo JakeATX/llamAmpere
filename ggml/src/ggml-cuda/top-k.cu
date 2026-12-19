@@ -1147,6 +1147,7 @@ static void ggml_cuda_top_k_sort_fallback_ours(ggml_backend_cuda_context & ctx, 
         CUDA_CHECK(cudaStreamIsCapturing(stream, &status));
         if (status == cudaStreamCaptureStatusActive) {
             chunk_nrows = 1;
+            ctx.fusion_stats.top_k_mr++;
         }
     }
 #endif

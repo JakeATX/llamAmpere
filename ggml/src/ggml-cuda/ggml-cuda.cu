@@ -27575,6 +27575,9 @@ int64_t ggml_backend_cuda_fusion_count(ggml_backend_t backend, const char * name
     if (strcmp(name, "cuda_graph_replays") == 0) {
         return ctx->fusion_stats.cuda_graph_replays;
     }
+    if (strcmp(name, "top_k_mr") == 0) {
+        return ctx->fusion_stats.top_k_mr;
+    }
     if (strcmp(name, "moe_onechain_fill") == 0) {
         return ctx->fusion_stats.moe_onechain_fill;
     }

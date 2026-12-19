@@ -1985,6 +1985,7 @@ struct ggml_backend_cuda_context {
         int64_t ai_fuse_dense_glu_q8 = 0;   // [OPT9] ... that also wrote the down product's int8 activation
         int64_t ai_mmv_group_spec    = 0;   // [OPT9] grouped AI+ mmv launches at 9..32 tokens
         int64_t cuda_graph_replays = 0;   // CUDA graph launches that replayed without a re-capture [KAIFUSE test]
+        int64_t top_k_mr = 0;             // fork: TOP_K nodes captured with one radix sort per row
         int64_t exl3_ffn_bridge = 0; // EXL3 gate/up -> SwiGLU -> down runs through ggml_cuda_exl3_ffn_bridge [#74]
         int64_t exl3_fold_norm = 0;  // RMS_NORM+MUL that also wrote the EXL3 consumer's glued input [#136]
         int64_t exl3_fold_add  = 0;  // EXL3 glue_outs that added the residual ADD [#136]
