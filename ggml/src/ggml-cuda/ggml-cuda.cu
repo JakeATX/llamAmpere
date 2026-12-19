@@ -13677,7 +13677,8 @@ static void * ggml_cuda_g15_claim_q8(ggml_backend_cuda_context & ctx, const ggml
     q8_type = GGML_TYPE_COUNT;
     // the consumer must be the very next node: the q8 cache has no content version, so no write may sit in between
     if (i_act + 1 >= cgraph->n_nodes || cgraph->nodes[i_act + 1]->op != GGML_OP_MUL_MAT || cgraph->nodes[i_act + 1]->src[1] != act ||
-            (cgraph->nodes[i_act + 1]->flags & GGML_TENSOR_FLAG_COMPUTE) == 0) {
+            (cgraph->nodes[i_act + 1]->flags & GGML_TENSOR_FLAG_COMPUTE) == 0 ||
+            ggml_cuda_is_view_or_noop(cgraph->nodes[i_act + 1])) {
         return nullptr;
     }
     const ggml_type consumer = ggml_cuda_add_rms_q8_consumer_type(ctx, look_graph ? look_graph : cgraph, i_act,
@@ -13689,6 +13690,9 @@ static void * ggml_cuda_g15_claim_q8(ggml_backend_cuda_context & ctx, const ggml
     const size_t  q8_bytes    = act->ne[3]*act->ne[2] * act->ne[1]*ne10_padded * sizeof(block_q8_1)/QK8_1;
     if (!ggml_cuda_q8_cacheable(ctx, q8_bytes)) {
         return nullptr;
+    }
+    if (consumer == GGML_TYPE_IQ4_XS && act->ne[1] >= 5) {
+        return nullptr;   // IQ4_XS K4A (5+ columns, Ampere default) quantizes its own activation and never reads the cache
     }
     q8_type = consumer;
     return ggml_cuda_q8_cache_claim(ctx, act, consumer, q8_bytes, ne10_padded);
@@ -13727,7 +13731,7 @@ static int ggml_cuda_try_g15_sandwich(ggml_backend_cuda_context & ctx, ggml_cgra
     ggml_cuda_g15_sandwich(ctx, n[0], n[1], n[2], n[3], n[4], q8, q8_type);
     static std::atomic_flag logged = ATOMIC_FLAG_INIT;
     if (!logged.test_and_set()) {
-        GGML_LOG_INFO("%s: G15 sandwich norm fusion on (q8 %s)\n", __func__, q8 ? "yes" : "no");
+        GGML_LOG_INFO("%s: G15 sandwich norm fusion submitted (q8 %s; submission, not proof of execution)\n", __func__, q8 ? "yes" : "no");
     }
     return 4;
 }
