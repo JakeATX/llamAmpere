@@ -34,8 +34,15 @@
 #include "../src/llama-lsa-gather.h"
 #if defined(__linux__)
 #include <dlfcn.h>
+#endif
+#if !defined(_WIN32)
 #include <sys/wait.h>
 #include <unistd.h>
+#if defined(__APPLE__)
+#include <mach-o/dyld.h>
+#elif defined(__FreeBSD__)
+#include <sys/sysctl.h>
+#endif
 #endif
 
 #include <algorithm>
@@ -51,6 +58,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <ctime>
+#include <filesystem>
 #include <future>
 #include <fstream>
 #include <memory>
@@ -15301,10 +15309,88 @@ static int run_nano_q8mv_q8p_abort_child(const char * child_mode) {
     return 0;
 }
 
-// BLOCKER 1 execution regression: spawns isolated child processes via fork()+execv("/proc/self/exe")
-// so CUDA initializes freshly in each child, verifying both valid controls and explicit incompatible-view
-// GGML_ABORT across BF16_DET modes 8 & 9 (MIN_N=1), plain MM, bias, both GLU positions, shared experts,
-// MMG, NORMQ, and NK.
+static std::string g_tbo_self_exe;
+
+static std::string nano_q8mv_resolve_self_exe(const char * argv0) {
+    namespace fs = std::filesystem;
+    std::error_code ec;
+    auto accept = [&](const fs::path & p) -> std::string {
+        if (p.empty()) {
+            return {};
+        }
+        const fs::path canon = fs::weakly_canonical(p, ec);
+        const fs::path & chosen = (!ec && !canon.empty()) ? canon : p;
+        ec.clear();
+        if (fs::is_regular_file(chosen, ec)) {
+            return chosen.string();
+        }
+        return {};
+    };
+#if defined(__APPLE__)
+    uint32_t sz = 0;
+    _NSGetExecutablePath(nullptr, &sz);
+    if (sz > 0) {
+        std::vector<char> buf((size_t) sz + 1, '\0');
+        if (_NSGetExecutablePath(buf.data(), &sz) == 0) {
+            std::string s = accept(fs::path(buf.data()));
+            if (!s.empty()) { return s; }
+        }
+    }
+#elif defined(__FreeBSD__)
+    int mib[4] = { CTL_KERN, KERN_PROC, KERN_PROC_PATHNAME, -1 };
+    size_t sz = 0;
+    if (sysctl(mib, 4, nullptr, &sz, nullptr, 0) == 0 && sz > 0) {
+        std::vector<char> buf(sz + 1, '\0');
+        if (sysctl(mib, 4, buf.data(), &sz, nullptr, 0) == 0) {
+            std::string s = accept(fs::path(buf.data()));
+            if (!s.empty()) { return s; }
+        }
+    }
+#elif defined(__linux__)
+    std::vector<char> buf(4096, '\0');
+    for (;;) {
+        const ssize_t n = readlink("/proc/self/exe", buf.data(), buf.size());
+        if (n <= 0) { break; }
+        if ((size_t) n < buf.size()) {
+            std::string s = accept(fs::path(std::string(buf.data(), (size_t) n)));
+            if (!s.empty()) { return s; }
+            break;
+        }
+        if (buf.size() >= (1u << 20)) { break; }
+        buf.resize(buf.size() * 2, '\0');
+    }
+#endif
+    if (argv0 != nullptr && argv0[0] != '\0') {
+        const std::string a0(argv0);
+        if (a0.find('/') != std::string::npos || a0.find('\\') != std::string::npos) {
+            std::string s = accept(fs::path(a0));
+            if (!s.empty()) { return s; }
+        } else if (const char * path_env = getenv("PATH")) {
+#ifdef _WIN32
+            const char sep = ';';
+#else
+            const char sep = ':';
+#endif
+            const char * p = path_env;
+            while (*p != '\0') {
+                const char * next = strchr(p, sep);
+                const std::string dir = next ? std::string(p, (size_t) (next - p)) : std::string(p);
+                if (!dir.empty()) {
+                    std::string s = accept(fs::path(dir) / a0);
+                    if (!s.empty()) { return s; }
+                }
+                if (!next) { break; }
+                p = next + 1;
+            }
+        }
+    }
+    return {};
+}
+
+// BLOCKER 1 execution regression: spawns isolated child processes via portable self-executable
+// discovery so CUDA initializes freshly in each child, verifying both valid controls and explicit
+// incompatible-view GGML_ABORT across BF16_DET modes 8 & 9 (MIN_N=1), plain MM, bias, both GLU
+// positions, shared experts, MMG, NORMQ, and NK.
 struct test_nano_q8mv_q8p_incompat_exec : public test_case {
     const int64_t m_base;
     const int64_t m_view;
@@ -15325,6 +15411,22 @@ struct test_nano_q8mv_q8p_incompat_exec : public test_case {
     size_t max_tensors() override { return 16; }
     bool use_weight_context() override { return true; }
     const char * forbidden_fusion() override { return "nano_q8mv_any"; }
+
+    bool extra_backend_supported(ggml_backend_t backend, std::string & reason) override {
+        if (!nano_q8mv_is_cuda(backend)) {
+            return true;
+        }
+#if defined(_WIN32)
+        reason = "subprocess abort isolation requires POSIX fork/exec";
+        return false;
+#else
+        if (g_tbo_self_exe.empty()) {
+            reason = "self executable path unavailable for subprocess abort isolation";
+            return false;
+        }
+        return true;
+#endif
+    }
 
     ggml_tensor * build_graph(ggml_context * ctx) override {
         return build_graph(ctx, ctx);
@@ -15354,7 +15456,11 @@ struct test_nano_q8mv_q8p_incompat_exec : public test_case {
         if (!nano_q8mv_is_cuda(backend) || round != 1) {
             return true;
         }
-#if defined(__linux__)
+#if !defined(_WIN32)
+        if (g_tbo_self_exe.empty()) {
+            printf("[NANO_Q8MV:neg_q8p_incompat_exec] missing self executable path ");
+            return false;
+        }
         const char * be_name = ggml_backend_dev_name(ggml_backend_get_device(backend));
         struct child_spec {
             const char * mode;
@@ -15409,9 +15515,10 @@ struct test_nano_q8mv_q8p_incompat_exec : public test_case {
                 unsetenv("GGML_CUDA_INKGLUE_MMG");
                 unsetenv("GGML_CUDA_INKGLUE_NORMQ");
                 unsetenv("GGML_CUDA_GRAPH_OPT");
-                char exe[] = "/proc/self/exe";
-                char * const child_argv[] = { exe, nullptr };
-                execv(exe, child_argv);
+                std::vector<char> exe_buf(g_tbo_self_exe.begin(), g_tbo_self_exe.end());
+                exe_buf.push_back('\0');
+                char * const child_argv[] = { exe_buf.data(), nullptr };
+                execv(exe_buf.data(), child_argv);
                 _exit(127);
             }
             close(pipefd[1]);
@@ -15440,7 +15547,8 @@ struct test_nano_q8mv_q8p_incompat_exec : public test_case {
         }
         return true;
 #else
-        return true;
+        printf("[NANO_Q8MV:neg_q8p_incompat_exec] subprocess abort isolation unsupported on this OS ");
+        return false;
 #endif
     }
 };
@@ -60136,6 +60244,7 @@ static int run_q8p_check() {
 }
 
 int main(int argc, char ** argv) {
+    g_tbo_self_exe = nano_q8mv_resolve_self_exe(argc > 0 ? argv[0] : nullptr);
     // the expert-bank MUL_MAT_ID cases pass skipped (-1 / out-of-stack) ids without loading a bank model; the CUDA
     // backend zeroes their outputs only when told to (or when a hot-bank model is loaded)
 #ifdef _WIN32

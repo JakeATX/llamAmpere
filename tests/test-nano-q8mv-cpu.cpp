@@ -20,10 +20,127 @@
 #include <utility>
 #include <vector>
 
-#ifndef _WIN32
+#ifdef _WIN32
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#include <process.h>
+#else
 #include <sys/wait.h>
 #include <unistd.h>
+#if defined(__APPLE__)
+#include <mach-o/dyld.h>
+#elif defined(__FreeBSD__)
+#include <sys/sysctl.h>
 #endif
+#endif
+
+static std::string g_self_exe_path;
+
+static std::string resolve_self_executable(const char * argv0) {
+    namespace fs = std::filesystem;
+    std::error_code ec;
+    auto accept = [&](const fs::path & p) -> std::string {
+        if (p.empty()) {
+            return {};
+        }
+        const fs::path canon = fs::weakly_canonical(p, ec);
+        const fs::path & chosen = (!ec && !canon.empty()) ? canon : p;
+        ec.clear();
+        if (fs::is_regular_file(chosen, ec)) {
+            return chosen.string();
+        }
+        return {};
+    };
+
+#if defined(_WIN32)
+    std::vector<char> buf(32768, '\0');
+    const DWORD n = GetModuleFileNameA(nullptr, buf.data(), (DWORD) buf.size());
+    if (n > 0 && n < buf.size()) {
+        std::string s = accept(fs::path(std::string(buf.data(), (size_t) n)));
+        if (!s.empty()) {
+            return s;
+        }
+    }
+#elif defined(__APPLE__)
+    uint32_t sz = 0;
+    _NSGetExecutablePath(nullptr, &sz);
+    if (sz > 0) {
+        std::vector<char> buf((size_t) sz + 1, '\0');
+        if (_NSGetExecutablePath(buf.data(), &sz) == 0) {
+            std::string s = accept(fs::path(buf.data()));
+            if (!s.empty()) {
+                return s;
+            }
+        }
+    }
+#elif defined(__FreeBSD__)
+    int mib[4] = { CTL_KERN, KERN_PROC, KERN_PROC_PATHNAME, -1 };
+    size_t sz = 0;
+    if (sysctl(mib, 4, nullptr, &sz, nullptr, 0) == 0 && sz > 0) {
+        std::vector<char> buf(sz + 1, '\0');
+        if (sysctl(mib, 4, buf.data(), &sz, nullptr, 0) == 0) {
+            std::string s = accept(fs::path(buf.data()));
+            if (!s.empty()) {
+                return s;
+            }
+        }
+    }
+#elif defined(__linux__)
+    std::vector<char> buf(4096, '\0');
+    for (;;) {
+        const ssize_t n = readlink("/proc/self/exe", buf.data(), buf.size());
+        if (n <= 0) {
+            break;
+        }
+        if ((size_t) n < buf.size()) {
+            std::string s = accept(fs::path(std::string(buf.data(), (size_t) n)));
+            if (!s.empty()) {
+                return s;
+            }
+            break;
+        }
+        if (buf.size() >= (1u << 20)) {
+            break;
+        }
+        buf.resize(buf.size() * 2, '\0');
+    }
+#endif
+
+    // Portable argv[0] / PATH fallback.
+    if (argv0 != nullptr && argv0[0] != '\0') {
+        const std::string a0(argv0);
+        if (a0.find('/') != std::string::npos || a0.find('\\') != std::string::npos) {
+            std::string s = accept(fs::path(a0));
+            if (!s.empty()) {
+                return s;
+            }
+        } else if (const char * path_env = getenv("PATH")) {
+#ifdef _WIN32
+            const char sep = ';';
+#else
+            const char sep = ':';
+#endif
+            const char * p = path_env;
+            while (*p != '\0') {
+                const char * next = std::strchr(p, sep);
+                const std::string dir = next ? std::string(p, (size_t) (next - p)) : std::string(p);
+                if (!dir.empty()) {
+                    std::string s = accept(fs::path(dir) / a0);
+                    if (!s.empty()) {
+                        return s;
+                    }
+                }
+                if (!next) {
+                    break;
+                }
+                p = next + 1;
+            }
+        }
+    }
+    return {};
+}
 
 static int g_pass = 0;
 static int g_fail = 0;
@@ -526,52 +643,128 @@ static void test_env_and_prompt_cache_isolation() {
         NANO_CHECK(llama_model_placement_digest(nullptr, pbuf, sizeof(pbuf)) < 0);
     }
 
-    // Real cross-process restart verification using fork()+execv("/proc/self/exe") with
+    // Real cross-process restart verification using portable self-executable discovery with
     // LLAMA_PROMPT_CACHE_NUMERICS_PROBE=0 and the REAL production server_prompt_cache_routing_key +
     // server_prompt_cache_nano_q8mv_key builders.
-#ifndef _WIN32
     namespace fs = std::filesystem;
-    const fs::path tmp_dir = fs::temp_directory_path() /
-        ("test-nano-q8mv-pc-" + std::to_string((unsigned long long) getpid()));
     std::error_code ec;
+    NANO_CHECK(!g_self_exe_path.empty());
+    NANO_CHECK(fs::is_regular_file(g_self_exe_path, ec));
+    if (g_self_exe_path.empty()) {
+        return;
+    }
+#ifdef _WIN32
+    const unsigned long long self_pid = (unsigned long long) _getpid();
+#else
+    const unsigned long long self_pid = (unsigned long long) getpid();
+#endif
+    const fs::path tmp_dir = fs::temp_directory_path() /
+        ("test-nano-q8mv-pc-" + std::to_string(self_pid));
     fs::remove_all(tmp_dir, ec);
 
     struct env_kv { const char * k; const char * v; };
+    const char * clear_vars[] = {
+        "LLAMA_NANO_Q8MV", "LLAMA_NANO_Q8MV_SPLITK", "GGML_CUDA_Q8P",
+        "GGML_CUDA_DISABLE_FUSION", "GGML_CUDA_INKGLUE", "GGML_CUDA_INKGLUE_MMG",
+        "GGML_CUDA_INKGLUE_MMGV", "GGML_CUDA_INKGLUE_NORMQ", "GGML_CUDA_INKGLUE_NORMQV",
+        "GGML_CUDA_INKGLUE_DEPS", "GGML_CUDA_RMS_NORM_VEC",
+        "GGML_CUDA_GRAPH_OPT", "GGML_CUDA_DISABLE_GRAPHS",
+        "GGML_CUDA_BF16_DET", "GGML_CUDA_BF16_DET_MIN_N",
+        "GGML_CUDA_Q8A16", "GGML_CUDA_Q8A16_MAXT", "GGML_CUDA_Q8A16_MOE",
+        "GGML_CUDA_Q8TC", "GGML_CUDA_Q8TC_MINT", "GGML_CUDA_Q8TC_M1",
+        "GGML_CUDA_Q8TC_IA", "GGML_CUDA_Q8TC_PIPE", "GGML_CUDA_Q8TC_DB",
+        "GGML_CUDA_Q8TC_DB_IA", "GGML_CUDA_Q8TC_DB_HEAD", "GGML_CUDA_Q8TC_SK",
+        "GGML_CUDA_Q8TC_MU", "GGML_CUDA_Q8TC_W32", "GGML_CUDA_Q8TC_FUSEWO",
+        "GGML_CUDA_NK_DENSE_TC", "GGML_CUDA_NK_DENSE_TC_MIN_ROWS",
+        "GGML_CUDA_NK_DENSE_TC_MAX_ROWS", "GGML_CUDA_NK_DENSE_TC_MINT",
+        "GGML_CUDA_NK_DENSE_TC_HEAD_PATH", "GGML_CUDA_WSTABLE",
+        "LLAMA_UBDEFAULT", "LLAMA_DEEPCTX_LADDER",
+        "NANO_Q8MV_PC_CHILD_TSPLIT", "NANO_Q8MV_PC_CHILD_OT", "NANO_Q8MV_PC_CHILD_PLACE"
+    };
     auto run_child = [&](const char * role, const char * expect, int ub, const char * dev_sig, int ngl,
                          const std::vector<env_kv> & envs) -> bool {
+        const std::string tmp_dir_s = tmp_dir.string();
+        const std::string ub_str    = std::to_string(ub);
+        const std::string ngl_str   = std::to_string(ngl);
+#ifdef _WIN32
+        // Build an isolated child environment block without mutating parent env.
+        auto upper_key = [](const std::string & s) {
+            std::string u = s;
+            for (char & c : u) {
+                if (c >= 'a' && c <= 'z') { c = (char) (c - 'a' + 'A'); }
+            }
+            return u;
+        };
+        std::map<std::string, std::pair<std::string, std::string>> env_map;
+        if (LPCH raw = GetEnvironmentStringsA()) {
+            for (const char * p = raw; *p != '\0'; p += std::strlen(p) + 1) {
+                const char * eq = std::strchr(p, '=');
+                if (eq && eq != p) {
+                    const std::string k(p, (size_t) (eq - p));
+                    env_map[upper_key(k)] = { k, std::string(eq + 1) };
+                }
+            }
+            FreeEnvironmentStringsA(raw);
+        }
+        for (const char * cv : clear_vars) {
+            env_map.erase(upper_key(cv));
+        }
+        auto set_child_env = [&](const char * k, const char * v) {
+            if (v == nullptr) {
+                env_map.erase(upper_key(k));
+            } else {
+                env_map[upper_key(k)] = { std::string(k), std::string(v) };
+            }
+        };
+        set_child_env("LLAMA_PROMPT_CACHE_NUMERICS_PROBE", "0");
+        set_child_env("NANO_Q8MV_PC_CHILD_ROLE", role);
+        set_child_env("NANO_Q8MV_PC_CHILD_DIR", tmp_dir_s.c_str());
+        set_child_env("NANO_Q8MV_PC_CHILD_UB", ub_str.c_str());
+        set_child_env("NANO_Q8MV_PC_CHILD_DEV", dev_sig);
+        set_child_env("NANO_Q8MV_PC_CHILD_NGL", ngl_str.c_str());
+        set_child_env("NANO_Q8MV_PC_CHILD_EXPECT", expect);
+        for (const auto & kv : envs) {
+            set_child_env(kv.k, kv.v);
+        }
+        std::string env_block;
+        for (const auto & kv : env_map) {
+            env_block += kv.second.first;
+            env_block += '=';
+            env_block += kv.second.second;
+            env_block.push_back('\0');
+        }
+        env_block.push_back('\0');
+        STARTUPINFOA si{};
+        si.cb = sizeof(si);
+        PROCESS_INFORMATION pi{};
+        std::string cmd = "\"" + g_self_exe_path + "\"";
+        std::vector<char> cmd_buf(cmd.begin(), cmd.end());
+        cmd_buf.push_back('\0');
+        if (!CreateProcessA(g_self_exe_path.c_str(), cmd_buf.data(), nullptr, nullptr, FALSE, 0,
+                            (LPVOID) env_block.data(), nullptr, &si, &pi)) {
+            return false;
+        }
+        WaitForSingleObject(pi.hProcess, INFINITE);
+        DWORD exit_code = 1;
+        const BOOL got_code = GetExitCodeProcess(pi.hProcess, &exit_code);
+        CloseHandle(pi.hThread);
+        CloseHandle(pi.hProcess);
+        return got_code && exit_code == 0;
+#else
         const pid_t pid = fork();
         if (pid < 0) {
             return false;
         }
         if (pid == 0) {
-            // Clear every Nano / CUDA routing env var so child starts from a clean slate.
-            const char * clear_vars[] = {
-                "LLAMA_NANO_Q8MV", "LLAMA_NANO_Q8MV_SPLITK", "GGML_CUDA_Q8P",
-                "GGML_CUDA_DISABLE_FUSION", "GGML_CUDA_INKGLUE", "GGML_CUDA_INKGLUE_MMG",
-                "GGML_CUDA_INKGLUE_MMGV", "GGML_CUDA_INKGLUE_NORMQ", "GGML_CUDA_INKGLUE_NORMQV",
-                "GGML_CUDA_INKGLUE_DEPS", "GGML_CUDA_RMS_NORM_VEC",
-                "GGML_CUDA_GRAPH_OPT", "GGML_CUDA_DISABLE_GRAPHS",
-                "GGML_CUDA_BF16_DET", "GGML_CUDA_BF16_DET_MIN_N",
-                "GGML_CUDA_Q8A16", "GGML_CUDA_Q8A16_MAXT", "GGML_CUDA_Q8A16_MOE",
-                "GGML_CUDA_Q8TC", "GGML_CUDA_Q8TC_MINT", "GGML_CUDA_Q8TC_M1",
-                "GGML_CUDA_Q8TC_IA", "GGML_CUDA_Q8TC_PIPE", "GGML_CUDA_Q8TC_DB",
-                "GGML_CUDA_Q8TC_DB_IA", "GGML_CUDA_Q8TC_DB_HEAD", "GGML_CUDA_Q8TC_SK",
-                "GGML_CUDA_Q8TC_MU", "GGML_CUDA_Q8TC_W32", "GGML_CUDA_Q8TC_FUSEWO",
-                "GGML_CUDA_NK_DENSE_TC", "GGML_CUDA_NK_DENSE_TC_MIN_ROWS",
-                "GGML_CUDA_NK_DENSE_TC_MAX_ROWS", "GGML_CUDA_NK_DENSE_TC_MINT",
-                "GGML_CUDA_NK_DENSE_TC_HEAD_PATH", "GGML_CUDA_WSTABLE",
-                "LLAMA_UBDEFAULT", "LLAMA_DEEPCTX_LADDER",
-                "NANO_Q8MV_PC_CHILD_TSPLIT", "NANO_Q8MV_PC_CHILD_OT", "NANO_Q8MV_PC_CHILD_PLACE"
-            };
             for (const char * cv : clear_vars) {
                 unsetenv(cv);
             }
             setenv("LLAMA_PROMPT_CACHE_NUMERICS_PROBE", "0", 1);
             setenv("NANO_Q8MV_PC_CHILD_ROLE", role, 1);
-            setenv("NANO_Q8MV_PC_CHILD_DIR", tmp_dir.c_str(), 1);
-            setenv("NANO_Q8MV_PC_CHILD_UB", std::to_string(ub).c_str(), 1);
+            setenv("NANO_Q8MV_PC_CHILD_DIR", tmp_dir_s.c_str(), 1);
+            setenv("NANO_Q8MV_PC_CHILD_UB", ub_str.c_str(), 1);
             setenv("NANO_Q8MV_PC_CHILD_DEV", dev_sig, 1);
-            setenv("NANO_Q8MV_PC_CHILD_NGL", std::to_string(ngl).c_str(), 1);
+            setenv("NANO_Q8MV_PC_CHILD_NGL", ngl_str.c_str(), 1);
             if (expect) {
                 setenv("NANO_Q8MV_PC_CHILD_EXPECT", expect, 1);
             } else {
@@ -584,9 +777,10 @@ static void test_env_and_prompt_cache_isolation() {
                     setenv(kv.k, kv.v, 1);
                 }
             }
-            char exe[] = "/proc/self/exe";
-            char * const argv_c[] = { exe, nullptr };
-            execv(exe, argv_c);
+            std::vector<char> exe_buf(g_self_exe_path.begin(), g_self_exe_path.end());
+            exe_buf.push_back('\0');
+            char * const argv_c[] = { exe_buf.data(), nullptr };
+            execv(exe_buf.data(), argv_c);
             _exit(127);
         }
         int status = 0;
@@ -594,6 +788,7 @@ static void test_env_and_prompt_cache_isolation() {
             return false;
         }
         return WIFEXITED(status) && WEXITSTATUS(status) == 0;
+#endif
     };
 
     const char * dev_3090_82 = "CUDA0(cc=860,comp=860,sm=82,ws=32,ok=1,cg=1)";
@@ -698,7 +893,6 @@ static void test_env_and_prompt_cache_isolation() {
     NANO_CHECK(run_child("read",  "miss",  1, dev_hetero, 99, { {"LLAMA_NANO_Q8MV", "1"} }));
 
     fs::remove_all(tmp_dir, ec);
-#endif
 }
 
 // BLOCKER 4: positive per-op permission for shared output head weights (insufficient alone;
@@ -1215,7 +1409,8 @@ static void test_borrowed_scratch_arch_contract() {
     NANO_CHECK(!ggml_nano_q8mv_borrowed_scratch_arch_ok(860,  false, 10, 2)); // cuBLAS 10.x
 }
 
-int main() {
+int main(int argc, char ** argv) {
+    g_self_exe_path = resolve_self_executable(argc > 0 ? argv[0] : nullptr);
     ggml_backend_load_all();
     if (getenv("NANO_Q8MV_PC_CHILD_ROLE") != nullptr) {
         return run_prompt_cache_child();
