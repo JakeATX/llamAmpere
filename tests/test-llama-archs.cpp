@@ -8,6 +8,7 @@
 #include "llama.h"
 #include "llama-cpp.h"
 #include "../src/llama-ext.h"
+#include "../src/llama-b1.h"
 
 #include <algorithm>
 #include <cinttypes>
@@ -2852,6 +2853,58 @@ static int test_nemochonk_idx_prefill_threshold(const size_t seed, const float s
 // handed between ranges, and the memory's per-ubatch views (masks, window ring, compressor state). The prompt is
 // longer than the window cache ring (later ubatches reuse the cells of earlier ones), with odd ubatch boundaries (ratio-2
 // blocks split between ubatches), then single-token steps decode from the memory the prompt left
+// [B1KEEP] llama_b1::kept_runs on random slot maps: the device-to-device runs taken from the kept cache bank plus the
+// pieces for the experts left in `rest` must put every wanted expert's bytes (and nothing else) at its place in the
+// layer slot, as a whole read from the host would
+static bool test_b1_kept_runs(const size_t seed) {
+    std::mt19937 rng((uint32_t) seed + 7u);
+    const size_t eb = 8; // bytes per expert
+    for (int it = 0; it < 4000; ++it) {
+        const uint32_t n_exp   = 1 + rng() % 64;
+        const int32_t  n_slots = 1 + (int32_t) (rng() % 80);
+        const int32_t  n_keep  = (int32_t) (rng() % (n_slots + 1));
+        std::vector<uint8_t> host(n_exp*eb), bank((size_t) n_slots*eb), dst(n_exp*eb), want(n_exp);
+        for (auto & b : host) { b = (uint8_t) rng(); }
+        for (auto & b : bank) { b = (uint8_t) rng(); }
+        for (auto & b : dst)  { b = (uint8_t) rng(); }
+        const std::vector<uint8_t> dst0 = dst;
+        std::vector<int32_t> slots(n_exp, it % 2 ? n_slots : -1); // uncached: n_slots or past it (or -1)
+        std::vector<int32_t> free_slots((size_t) n_slots);
+        for (int32_t s = 0; s < n_slots; ++s) { free_slots[s] = s; }
+        std::shuffle(free_slots.begin(), free_slots.end(), rng);
+        if (it % 3 == 0) {
+            std::sort(free_slots.begin(), free_slots.end()); // consecutive experts in consecutive slots: long runs
+        }
+        size_t next = 0;
+        for (uint32_t e = 0; e < n_exp; ++e) {
+            want[e] = rng() % 3 != 0;
+            if (next < free_slots.size() && rng() % 4 != 0) {
+                slots[e] = free_slots[next++];
+                memcpy(bank.data() + (size_t) slots[e]*eb, host.data() + e*eb, eb);
+            }
+        }
+        std::vector<uint8_t> rest = want;
+        const auto runs = llama_b1::kept_runs(slots.data(), n_keep, rest);
+        for (const auto & r : runs) {
+            if (r.s0 < 0 || r.s0 + (int32_t) r.n > n_keep || r.e0 + r.n > n_exp) {
+                return false;
+            }
+            memcpy(dst.data() + r.e0*eb, bank.data() + (size_t) r.s0*eb, r.n*eb);
+        }
+        for (const auto & [first, count] : llama_b1::expert_runs(rest)) {
+            memcpy(dst.data() + first*eb, host.data() + first*eb, count*eb);
+        }
+        for (uint32_t e = 0; e < n_exp; ++e) {
+            const bool kept = slots[e] >= 0 && slots[e] < n_keep;
+            const uint8_t * expect = want[e] ? host.data() + e*eb : dst0.data() + e*eb;
+            if (memcmp(dst.data() + e*eb, expect, eb) != 0 || rest[e] != (want[e] && !kept)) {
+                return false;
+            }
+        }
+    }
+    return true;
+}
+
 static int test_b1_layer_major(const std::string & arch_filter, const size_t seed, const float stdev, const int verbosity) {
     struct user_data_t {
         struct {
@@ -2881,6 +2934,12 @@ static int test_b1_layer_major(const std::string & arch_filter, const size_t see
 
     size_t n_tests  = 0;
     size_t n_failed = 0;
+    {
+        const bool ok = test_b1_kept_runs(seed);
+        n_tests++;
+        n_failed += ok ? 0 : 1;
+        LOG("|%15s|%30s|%4s|\n", "b1-keep", "kept-cache device copy runs", ok ? "OK" : "FAIL");
+    }
     for (const llm_arch arch : { LLM_ARCH_DEEPSEEK41, LLM_ARCH_QWEN4EXP }) {
         if (!arch_matches(arch_filter, arch)) {
             continue;

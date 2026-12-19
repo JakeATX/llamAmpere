@@ -409,6 +409,10 @@ llama_b1::~llama_b1() {
     }
     release_plan();
     drop_carry_spare();
+    if (ctx_d2d) {
+        ggml_free(ctx_d2d);
+        ctx_d2d = nullptr;
+    }
     for (auto & w : stg) {
         for (auto & s : w) {
             if (s.ev) {
@@ -667,6 +671,7 @@ void llama_b1::release_plan() {
     step_mask.clear();
     step_used.clear();
     n_routed = 0;
+    kept_of.clear();
     early_free();
 }
 
@@ -1112,6 +1117,33 @@ bool llama_b1::begin(const std::vector<uint32_t> & ub_tokens, uint32_t group_ub_
             }
         }
     }
+    // [B1KEEP] the kept cache leaves room for one group with ONE expert slot (routed-only reads), or no plan: the
+    // caller then keeps less of the cache, or lends all of it and plans again without this
+    if (whole_one_slot && g_fit == 0) {
+        if (!ffn_requested || g_max != nub || carry_host || adaptive_passes) {
+            LLAMA_LOG_WARN("%s: [B1KEEP] the kept cache needs one whole-call group with the packed FFN; no plan\n", __func__);
+            if (borrow_bytes) {
+                *borrow_bytes = SIZE_MAX;
+            }
+            return false;
+        }
+        one_slot = true;
+        if (try_group(g_max)) {
+            g_fit = g_max;
+        } else {
+            one_slot = false;
+            const size_t need = minimum_fresh == SIZE_MAX ? SIZE_MAX : minimum_fresh + keep + extra_keep;
+            const size_t lack = need == SIZE_MAX ? SIZE_MAX : std::max<size_t>(need > free_mem ? need - free_mem : 0, (size_t) 1 << 20);
+            if (borrow_bytes) {
+                *borrow_bytes = lack;
+            }
+            LLAMA_LOG_WARN("%s: [B1KEEP] one group of %zu ubatches with one expert slot does not fit: %.1f MiB free VRAM, "
+                    "plan %.1f MiB + keep %.1f MiB + margin %.1f MiB, %.1f MiB short\n", __func__, nub, free_mem/1048576.0,
+                    minimum_fresh == SIZE_MAX ? -1.0 : minimum_fresh/1048576.0, keep/1048576.0, extra_keep/1048576.0,
+                    lack == SIZE_MAX ? -1.0 : lack/1048576.0);
+            return false;
+        }
+    }
     for (size_t g = g_max; g_fit == 0 && g >= 1; --g) {
         if (try_group(g)) {
             g_fit = g;
@@ -1496,7 +1528,44 @@ bool llama_b1::begin(const std::vector<uint32_t> & ub_tokens, uint32_t group_ub_
                     __func__, n_rs, steps.size(), routed_l1);
         }
     }
-    src_tier_bytes = src_lent_bytes = src_storage_bytes = 0;
+    src_tier_bytes = src_lent_bytes = src_storage_bytes = src_kept_bytes = 0;
+
+    // [B1KEEP] the streamed expert tensors whose experts the kept cache holds in a bank of the same layout
+    kept_of.clear();
+    kept_d2d_bytes = 0;
+    kept_min_free  = SIZE_MAX;
+    if (kept_fn) {
+        kept_of.assign(exps.size(), {});
+        size_t n_ok = 0, n_streamed = 0;
+        for (size_t ti = 0; ti < exps.size(); ++ti) {
+            const auto & e = exps[ti];
+            if (e.resident) {
+                continue;
+            }
+            n_streamed++;
+            const kept_bank kb = kept_fn(e.t);
+            const size_t expert_bytes = e.t->nb[1] * e.t->ne[1];
+            const bool ok = kb.bank && kb.slots && kb.n_keep > 0 && kb.bank->buffer && kb.bank->data &&
+                ggml_backend_buffer_get_type(kb.bank->buffer) != nullptr && !ggml_backend_buffer_is_host(kb.bank->buffer) &&
+                kb.bank->type == e.t->type && kb.bank->ne[0] == e.t->ne[0] && kb.bank->ne[1] == e.t->ne[1] &&
+                kb.bank->nb[1] == e.t->nb[1] && (size_t) kb.bank->nb[2] == expert_bytes &&
+                e.nbytes == expert_bytes * (size_t) e.t->ne[2];
+            if (ok) {
+                kept_of[ti] = kb;
+                n_ok++;
+            }
+        }
+        if (n_ok > 0 && ctx_d2d == nullptr) {
+            ggml_init_params dp = { 4 * ggml_tensor_overhead(), nullptr, true };
+            ctx_d2d = ggml_init(dp);
+        }
+        if (ctx_d2d == nullptr) {
+            kept_of.clear();
+        }
+        LLAMA_LOG_WARN("%s: [B1KEEP] %zu of %zu streamed expert tensors can copy experts from the kept cache device to "
+                "device; %s\n", __func__, kept_of.empty() ? (size_t) 0 : n_ok, n_streamed,
+                one_slot ? "one expert slot" : "two expert slots");
+    }
 
     // [B1E] early reads: each ubatch's routing ids reach the host as soon as its phase-1 graph ran
     early_free();
@@ -1902,16 +1971,12 @@ void llama_b1::coordinator() {
         }
         if (!(routed_step(k) && early_reads)) {
             // [B1R] a routed layer waits for the routing of all tokens, then reads only the routed experts
-            std::vector<std::pair<uint32_t, uint32_t>> runs;
             if (routed_step(k)) {
-                {
-                    std::unique_lock<std::mutex> lk(mtx);
-                    cv.wait(lk, [&] { return stop || n_routed > k; });
-                    if (stop) {
-                        return;
-                    }
+                std::unique_lock<std::mutex> lk(mtx);
+                cv.wait(lk, [&] { return stop || n_routed > k; });
+                if (stop) {
+                    return;
                 }
-                runs = expert_runs(step_mask[k]);
             }
             std::vector<piece> ps;
             for (int ti : layers[il].tensors) {
@@ -1921,18 +1986,23 @@ void llama_b1::coordinator() {
                 }
                 const placement & p = slot_place[slot*n_roles + e.role];
                 const bool from_file = lent_layer[il] && e.resident;
-                if (!routed_step(k)) {
+                const size_t expert_bytes = e.t->nb[1] * e.t->ne[1]; // compact: the slot and the file hold experts back to back
+                if (!routed_step(k) && !kept_usable(ti)) {
                     push_tensor_pieces(ps, e, &regions[p.region], p.offs, from_file);
                     continue;
                 }
-                const size_t expert_bytes = e.t->nb[1] * e.t->ne[1]; // compact: the slot and the file hold experts back to back
-                size_t read = 0;
-                for (const auto & [first, count] : runs) {
+                // [B1KEEP] the experts the kept cache holds go device to device first, the rest as pieces
+                std::vector<uint8_t> want = routed_step(k) ? step_mask[k] : std::vector<uint8_t>((size_t) e.t->ne[2], 1);
+                want.resize((size_t) e.t->ne[2], 0);
+                size_t read = (size_t) copy_kept(ti, &regions[p.region], p.offs, want);
+                for (const auto & [first, count] : expert_runs(want)) {
                     push_tensor_pieces(ps, e, &regions[p.region], p.offs, from_file, (size_t) first*expert_bytes,
                             (size_t) (first + count)*expert_bytes);
                     read += (size_t) count*expert_bytes;
                 }
-                routed_skip_bytes += e.nbytes - std::min(read, e.nbytes);
+                if (routed_step(k)) {
+                    routed_skip_bytes += e.nbytes - std::min(read, e.nbytes);
+                }
             }
             const size_t pass = k / (steps.size() / grp_first.size());
             for (const auto & piece : ps) {
@@ -2154,6 +2224,11 @@ bool llama_b1::layer_begin(int il) {
     pass_wait_ms[k / (steps.size() / grp_first.size())] += wait_ms;
 
     ggml_backend_event_wait(backend_gpu, ev_ready[slot]);
+    if (!kept_of.empty()) {
+        size_t free_now = 0, total_now = 0;
+        ggml_backend_dev_memory(dev, &free_now, &total_now);
+        kept_min_free = std::min(kept_min_free, free_now);
+    }
 
     const size_t n_roles = roles.size();
     // fork: untimed copy checks cover pieces that span bank holes and expert boundaries.
@@ -2326,9 +2401,10 @@ void llama_b1::end(bool failed) {
                 st.bytes_h2d + routed_skip_bytes ? 100.0 * routed_skip_bytes / (st.bytes_h2d + routed_skip_bytes) : 0.0);
         LLAMA_LOG_WARN("%s: [B1R] experts read per layer: %s\n", __func__, per_layer.c_str());
         const double gib = 1073741824.0;
-        const double src_all = (double) (src_tier_bytes + src_lent_bytes + src_storage_bytes);
-        LLAMA_LOG_WARN("%s: [B1R] routed expert bytes by source: %.2f GiB in the RAM tier (%.0f%%), %.2f GiB held only by the "
-                "lent VRAM cache%s (%.0f%%), %.2f GiB in neither (%.0f%%)\n", __func__,
+        const double src_all = (double) (src_kept_bytes + src_tier_bytes + src_lent_bytes + src_storage_bytes);
+        LLAMA_LOG_WARN("%s: [B1R] routed expert bytes by source: %.2f GiB in the kept VRAM cache (%.0f%%), %.2f GiB in the "
+                "RAM tier (%.0f%%), %.2f GiB held only by the lent VRAM cache%s (%.0f%%), %.2f GiB in neither (%.0f%%)\n", __func__,
+                src_kept_bytes/gib, src_all > 0 ? 100.0*src_kept_bytes/src_all : 0.0,
                 src_tier_bytes/gib, src_all > 0 ? 100.0*src_tier_bytes/src_all : 0.0,
                 src_lent_bytes/gib, lent_probe ? "" : " (no cache lent)", src_all > 0 ? 100.0*src_lent_bytes/src_all : 0.0,
                 src_storage_bytes/gib, src_all > 0 ? 100.0*src_storage_bytes/src_all : 0.0);
@@ -2337,6 +2413,12 @@ void llama_b1::end(bool failed) {
                     "%.2f GiB vs final routing %.2f GiB\n", __func__, early_bytes/gib, early_union_bytes/gib,
                     early_union_bytes/gib, early_final_bytes/gib);
         }
+    }
+    if (!kept_of.empty()) {
+        // [B1KEEP] what the kept part of the lent cache served, and the least free VRAM seen at a layer start
+        LLAMA_LOG_WARN("%s: [B1KEEP] %.2f GiB of experts copied device to device from the kept cache, %.2f GiB streamed "
+                "from RAM / storage; least free VRAM at a layer start %.1f MiB\n", __func__, kept_d2d_bytes/1073741824.0,
+                st.bytes_h2d/1073741824.0, kept_min_free == SIZE_MAX ? -1.0 : kept_min_free/1048576.0);
     }
     if (b1_env_int("LLAMA_B1_LAYER_LOG", 0) != 0) {
         // per streamed layer: copy time of its experts (the copy starts when its slot is free), the compute wait for
@@ -2443,6 +2525,39 @@ bool llama_b1::refill() {
     return true;
 }
 
+uint64_t llama_b1::copy_kept(int ti, region * dst, size_t dst_offs, std::vector<uint8_t> & want) {
+    if (!kept_usable(ti) || ctx_d2d == nullptr) {
+        return 0;
+    }
+    const auto & e = exps[ti];
+    const kept_bank & kb = kept_of[ti];
+    const size_t expert_bytes = e.t->nb[1] * e.t->ne[1];
+    const std::vector<kept_run> runs = kept_runs(kb.slots, kb.n_keep, want);
+    if (runs.empty()) {
+        return 0;
+    }
+    uint64_t bytes = 0;
+    {
+        std::lock_guard<std::mutex> ls(mtx_stream);
+        for (const kept_run & r : runs) {
+            const size_t len = (size_t) r.n * expert_bytes;
+            ggml_reset(ctx_d2d);
+            ggml_tensor * src = ggml_new_tensor_1d(ctx_d2d, GGML_TYPE_I8, (int64_t) len);
+            src->buffer = kb.bank->buffer;
+            src->data   = (char *) kb.bank->data + (size_t) r.s0 * kb.bank->nb[2];
+            ggml_tensor * out = ggml_new_tensor_1d(ctx_d2d, GGML_TYPE_I8, (int64_t) len);
+            out->buffer = dst->buf;
+            out->data   = dst->base + dst_offs + (size_t) r.e0 * expert_bytes;
+            ggml_backend_tensor_copy_async(backend_copy, backend_copy, src, out);
+            bytes += len;
+        }
+    }
+    std::lock_guard<std::mutex> lk(mtx);
+    kept_d2d_bytes += bytes;
+    st.bytes_d2d   += bytes;
+    return bytes;
+}
+
 void llama_b1::route_layer(int il) {
     const size_t k = step_next_begin;
     if (!routed_only || k >= steps.size() || steps[k].il != il || !routed_step(k)) {
@@ -2474,11 +2589,14 @@ void llama_b1::route_layer(int il) {
             continue;
         }
         const size_t expert_bytes = et.t->nb[1] * et.t->ne[1];
+        const kept_bank * kb = kept_usable(ti) ? &kept_of[ti] : nullptr;
         for (size_t e = 0; e < mask.size(); ++e) {
             if (!mask[e]) {
                 continue;
             }
-            if (tier && tier->resident(et.home_data, (int64_t) e)) {
+            if (kb && kb->slots[e] >= 0 && kb->slots[e] < kb->n_keep) {
+                src_kept_bytes += expert_bytes; // [B1KEEP] device to device from the kept cache
+            } else if (tier && tier->resident(et.home_data, (int64_t) e)) {
                 src_tier_bytes += expert_bytes;
             } else if (lent_probe && lent_probe(et.t, (int64_t) e)) {
                 src_lent_bytes += expert_bytes;
@@ -2589,10 +2707,28 @@ int llama_b1::early_step(size_t k) {
             }
         }
         if (!fresh.empty()) {
-            // storage-bound experts first: the drive is the slow part, the RAM tier copies the rest quickly
+            // [B1KEEP] experts the kept cache holds: device to device now; storage-bound experts next (the drive is the
+            // slow part), the RAM tier copies the rest quickly
+            std::vector<std::vector<uint8_t>> left(layers[il].tensors.size());
+            uint64_t kept_bytes = 0;
+            for (size_t j = 0; j < layers[il].tensors.size(); ++j) {
+                const int ti = layers[il].tensors[j];
+                const auto & e = exps[ti];
+                left[j].assign(n_exp, 0);
+                for (uint32_t x : fresh) {
+                    left[j][x] = 1;
+                }
+                if (tensor_streamed(il, e) && kept_usable(ti)) {
+                    const placement & p = slot_place[slot*n_roles + e.role];
+                    left[j].resize((size_t) e.t->ne[2], 0);
+                    kept_bytes += copy_kept(ti, &regions[p.region], p.offs, left[j]);
+                    left[j].resize(n_exp, 0);
+                }
+            }
             std::vector<piece> ps;
             for (int hot = 0; hot < 2; ++hot) {
-                for (int ti : layers[il].tensors) {
+                for (size_t j = 0; j < layers[il].tensors.size(); ++j) {
+                    const int ti = layers[il].tensors[j];
                     const auto & e = exps[ti];
                     if (!tensor_streamed(il, e)) {
                         continue;
@@ -2603,7 +2739,7 @@ int llama_b1::early_step(size_t k) {
                     std::vector<uint8_t> part(n_exp, 0);
                     for (uint32_t x : fresh) {
                         const bool in_tier = tier && !from_file && tier->resident(e.home_data, (int64_t) x);
-                        part[x] = in_tier == (hot == 1);
+                        part[x] = left[j][x] && in_tier == (hot == 1);
                     }
                     for (const auto & [first, count] : expert_runs(part)) {
                         push_tensor_pieces(ps, e, &regions[p.region], p.offs, from_file, (size_t) first*expert_bytes,
@@ -2619,9 +2755,9 @@ int llama_b1::early_step(size_t k) {
             if (k < step_log.size()) {
                 step_log[k].bytes += bytes;
             }
-            early_union_bytes += bytes;
+            early_union_bytes += bytes + kept_bytes;
             if (!final) {
-                early_bytes += bytes;
+                early_bytes += bytes + kept_bytes;
             }
             if (t_first == 0) {
                 t_first = ggml_time_us();

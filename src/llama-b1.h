@@ -392,6 +392,40 @@ public:
     // host experts w. With routed-only reads, end() splits the routed expert bytes by where they could come from (RAM
     // tier, the lent VRAM cache only, storage). An empty probe clears it.
     void set_lent_cache_probe(std::function<bool(const ggml_tensor *, int64_t)> probe) { lent_probe = std::move(probe); }
+    // [B1KEEP] LLAMA_B1_KEEP_CACHE_MIB: the context MoE cache kept part of its banks on the card for this prompt
+    // (llama_moe_cache::suspend_keep / keep_shrink). kept(w) gives the bank of host experts w and its slot map: expert e
+    // sits in bank slot slots[e] when 0 <= slots[e] < n_keep. Such experts are copied into the layer slot device to
+    // device instead of read from RAM or storage (same bytes). An empty function clears it.
+    struct kept_bank {
+        ggml_tensor *   bank   = nullptr;
+        const int32_t * slots  = nullptr;
+        int32_t         n_keep = 0;
+    };
+    void set_kept_cache(std::function<kept_bank(const ggml_tensor *)> fn) { kept_fn = std::move(fn); }
+    bool kept_cache_set() const { return (bool) kept_fn; }
+    // [B1KEEP] plan the whole call as one group with ONE expert slot (routed-only reads need all the call's routing of
+    // a layer before its copy, so a second slot overlaps little), or not at all: when that does not fit, begin() fails
+    // and *borrow_bytes is the VRAM it lacks (at least 1 MiB)
+    void set_whole_one_slot(bool on) { whole_one_slot = on; }
+    // runs of the experts set in want that sit in kept slots with consecutive slot numbers: (first expert, count, first
+    // slot); those experts are cleared in rest (a copy of want the caller passes in)
+    struct kept_run { uint32_t e0; uint32_t n; int32_t s0; };
+    static std::vector<kept_run> kept_runs(const int32_t * slots, int32_t n_keep, std::vector<uint8_t> & rest) {
+        std::vector<kept_run> runs;
+        auto kept = [&](uint32_t e) { return slots[e] >= 0 && slots[e] < n_keep; };
+        for (uint32_t e = 0; e < (uint32_t) rest.size(); ++e) {
+            if (!rest[e] || !kept(e)) {
+                continue;
+            }
+            if (!runs.empty() && runs.back().e0 + runs.back().n == e && runs.back().s0 + (int32_t) runs.back().n == slots[e]) {
+                runs.back().n++;
+            } else {
+                runs.push_back({ e, 1, slots[e] });
+            }
+            rest[e] = 0;
+        }
+        return runs;
+    }
     // runs [first, first + count) of the experts set in mask
     static std::vector<std::pair<uint32_t, uint32_t>> expert_runs(const std::vector<uint8_t> & mask) {
         std::vector<std::pair<uint32_t, uint32_t>> runs;
@@ -608,7 +642,18 @@ private:
     bool routed_step(size_t k) const { return routed_only && k < steps.size() && steps[k].il < routed_l1; }
     // [B1R] routed expert bytes by source, counted when each layer's routing is published (route_layer)
     std::function<bool(const ggml_tensor *, int64_t)> lent_probe;
-    uint64_t src_tier_bytes = 0, src_lent_bytes = 0, src_storage_bytes = 0;
+    uint64_t src_tier_bytes = 0, src_lent_bytes = 0, src_storage_bytes = 0, src_kept_bytes = 0;
+    // [B1KEEP] the kept part of the lent cache (see set_kept_cache())
+    std::function<kept_bank(const ggml_tensor *)> kept_fn;
+    bool whole_one_slot = false;
+    std::vector<kept_bank> kept_of;   // exps index: its kept bank for this plan (bank == nullptr: none usable)
+    ggml_context * ctx_d2d = nullptr; // views of the device-to-device copies (reset per tensor)
+    uint64_t kept_d2d_bytes = 0;      // expert bytes copied from the kept cache
+    size_t   kept_min_free = SIZE_MAX; // least free VRAM seen at a layer_begin of this plan
+    bool kept_usable(int ti) const { return ti >= 0 && (size_t) ti < kept_of.size() && kept_of[ti].bank != nullptr; }
+    // copy the experts of want (cleared there) that the kept cache holds into dst at dst_offs, on the copy stream;
+    // returns the bytes queued. Call after the copy stream waits for the slot to be free.
+    uint64_t copy_kept(int ti, region * dst, size_t dst_offs, std::vector<uint8_t> & want);
     // [B1E] early reads (see early_reads_on())
     bool early_reads = false;
     ggml_backend_buffer_t early_buf = nullptr;     // pinned: the routing ids of all tokens of the current layer

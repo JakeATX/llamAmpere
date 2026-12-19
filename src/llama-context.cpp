@@ -3403,8 +3403,10 @@ llama_context::llama_context(const llama_model & model, llama_context_params par
             // fork (PLOAN / ING-S1): true when the prompt streamer below will lend this cache
             // (VMM banks are only enabled inside llama_moe_cache when LLAMA_INK_PLOAN=1, LLAMA_MOE_KVTAIL=1,
             // or kv_lend_banks is true because this context actually has unmapped elastic KV tail to lend)
-            const bool ploan = ink_rows_cap && !kv_stream_phase_arena.configured &&
-                    llama_ink_stream::wanted(model);
+            // [B1KEEP] LLAMA_B1_KEEP_CACHE_MIB: a layer-major prompt keeps part of the lent cache (VMM banks)
+            const bool ploan = (ink_rows_cap && !kv_stream_phase_arena.configured &&
+                    llama_ink_stream::wanted(model)) ||
+                    (llama_b1_keep_cache_mib() != 0 && cparams.ctx_type == LLAMA_CONTEXT_TYPE_DEFAULT);
             moe_boot.ploan = ploan; // fork (MOEOOM): the boot retry rebuilds the cache the same way
             bool kv_lend_banks = false;
             if (!model.no_alloc() && cparams.ctx_type == LLAMA_CONTEXT_TYPE_DEFAULT && params.ctx_other == nullptr &&
@@ -18443,15 +18445,43 @@ int llama_context::b1_prepare(llama_memory_context_i * mctx, const llama_batch_e
         // (the same suspend / resume state as the Nano layer-major prompt, with its step-down and retry)
         synchronize();
         b1_ctx_moe_orig_size = std::max(b1_ctx_moe_orig_size, moe_cache->size());
-        const size_t lent = moe_cache->suspend();
-        if (lent > 0 || moe_cache_allocated_bytes() == 0) {
+        // [B1KEEP] LLAMA_B1_KEEP_CACHE_MIB=N|auto: the banks stay mapped for now (a partial loan of every slot); the plan
+        // below then gives back only what it lacks, keeping the hottest experts, and copies the routed experts the kept
+        // slots hold device to device. Needs the VMM banks; otherwise (or N MiB that leave nothing) the whole cache is lent.
+        const int64_t keep_mib = llama_b1_keep_cache_mib();
+        size_t lent = 0;
+        if (keep_mib != 0 && moe_cache->elastic_capable()) {
+            lent = moe_cache->suspend_keep(SIZE_MAX);
+            if (moe_cache->suspended() && moe_cache->partial() && keep_mib > 0 &&
+                    moe_cache->kept_bytes() > ((size_t) keep_mib << 20)) {
+                lent += moe_cache->keep_shrink((size_t) keep_mib << 20, b1_ctx_env("LLAMA_B1_KEEP_CACHE_TIER", 1) != 0);
+            }
+            b1_cache_kept = moe_cache->suspended() && moe_cache->partial();
+        } else {
+            if (keep_mib != 0 && !b1_keep_off_logged) {
+                b1_keep_off_logged = true;
+                LLAMA_LOG_WARN("%s: [B1KEEP] LLAMA_B1_KEEP_CACHE_MIB is set but the MoE cache banks are not in a VMM buffer "
+                        "(one CUDA device with VMM needed); prompts take the whole cache\n", __func__);
+            }
+            lent = moe_cache->suspend();
+        }
+        if (b1_cache_kept || lent > 0 || moe_cache_allocated_bytes() == 0) {
             b1_ctx_moe_suspended = true;
             sched_need_reserve = true;
             // [B1R] what the lent cache held, for the routed-only source counts (its slot maps stay while suspended)
             llama_moe_cache * mc = moe_cache.get();
             b1->set_lent_cache_probe([mc](const ggml_tensor * w, int64_t e) { return mc->holds(w, e); });
-            cache_allocated = moe_cache_allocated_bytes() > 0;
-            LLAMA_LOG_WARN("%s: [B1LEND] context MoE cache lent for this prompt (%.0f MiB)\n", __func__, lent/1048576.0);
+            if (b1_cache_kept) {
+                b1->set_kept_cache([mc](const ggml_tensor * w) {
+                    llama_b1::kept_bank kb;
+                    kb.slots = mc->kept_slots(w, &kb.bank, &kb.n_keep);
+                    return kb;
+                });
+                b1->set_whole_one_slot(true);
+            }
+            cache_allocated = moe_cache_allocated_bytes() > 0 && !b1_cache_kept;
+            LLAMA_LOG_WARN("%s: [B1LEND] context MoE cache lent for this prompt (%.0f MiB)%s\n", __func__, lent/1048576.0,
+                    b1_cache_kept ? ", the rest stays on the card for now ([B1KEEP])" : "");
         }
     }
     if ((!nano_b1 && cache_allocated) || std::any_of(cparams.embeddings_layer_inp.begin(), cparams.embeddings_layer_inp.end(),
@@ -18623,7 +18653,13 @@ int llama_context::b1_prepare(llama_memory_context_i * mctx, const llama_batch_e
             : (max_ub_tok * kv_seq_cells * 6u + (size_t(512) << 20));
         b1->set_extra_keep(est_dsa_bytes);
     }
-    bool planned = b1->begin(sizes, group_ub, lend_cap, final_home, rotating ? &borrow : nullptr, lean_legacy);
+    bool planned = false;
+    if (b1_cache_kept) {
+        planned = b1_plan_kept(sizes, group_ub, lend_cap, final_home, lean_legacy, packed_ffn);
+    }
+    if (!planned) {
+        planned = b1->begin(sizes, group_ub, lend_cap, final_home, rotating ? &borrow : nullptr, lean_legacy);
+    }
     if (nano_b1) {
         b1->set_extra_keep(0);
     }
@@ -19368,6 +19404,61 @@ void llama_context::b1_cache_resume_pending(uint32_t n_tokens_all) {
     b1_cache_resume();
 }
 
+// [B1KEEP] plan a layer-major call while the lent cache keeps part of its banks: one group with one expert slot,
+// leaving LLAMA_B1_KEEP_CACHE_MARGIN_MIB (default 1024) free beyond the plan's own keep reserve. When it lacks VRAM,
+// the cache gives back what is missing (keeping its hottest experts) and the plan is made again; when the kept part
+// would fall under LLAMA_B1_KEEP_CACHE_MIN_MIB (default 256), or the call cannot be one routed-only group, the whole
+// cache is lent and the caller plans as before. true: planned with the kept cache.
+bool llama_context::b1_plan_kept(const std::vector<uint32_t> & sizes, uint32_t group_ub, size_t lend_cap, bool final_home,
+        bool lean_legacy, bool packed_ffn) {
+    const size_t margin  = (size_t) std::max<int64_t>(0, b1_ctx_env("LLAMA_B1_KEEP_CACHE_MARGIN_MIB", 1024)) << 20;
+    const size_t min_keep = (size_t) std::max<int64_t>(0, b1_ctx_env("LLAMA_B1_KEEP_CACHE_MIN_MIB", 256)) << 20;
+    const bool tier_first = b1_ctx_env("LLAMA_B1_KEEP_CACHE_TIER", 1) != 0;
+    const char * why = nullptr;
+    if (!packed_ffn || lean_legacy || group_ub != 0 || b1_ctx_env("LLAMA_B1_ROUTED_ONLY", 0) == 0) {
+        why = "it needs the packed FFN (LLAMA_B1_FFN=1) with routed-only reads (LLAMA_B1_ROUTED_ONLY=1) in one group";
+    }
+    bool planned = false;
+    for (int attempt = 0; !why && attempt < 4; ++attempt) {
+        size_t lack = 0;
+        b1->set_extra_keep(margin);
+        planned = b1->begin(sizes, group_ub, lend_cap, final_home, &lack, lean_legacy);
+        b1->set_extra_keep(0);
+        if (planned) {
+            LLAMA_LOG_WARN("%s: [B1KEEP] planned with %.0f MiB of the MoE cache kept on the card\n", __func__,
+                    moe_cache->kept_bytes()/1048576.0);
+            return true;
+        }
+        const size_t kept = moe_cache->kept_bytes();
+        // the kept ranges are rounded out to whole pages per bank: give back a little more than the plan lacks
+        const size_t slack = (size_t) 64 << 20;
+        if (lack == 0 || lack == SIZE_MAX || kept <= lack + slack || kept - lack - slack < min_keep) {
+            why = lack == SIZE_MAX ? "no one-group plan exists for this call" :
+                  lack == 0        ? "the plan failed for a reason other than VRAM" :
+                                     "the plan needs more of the cache than it may keep";
+            break;
+        }
+        synchronize();
+        moe_cache->keep_shrink(kept - lack - slack, tier_first);
+        if (!moe_cache->partial()) {
+            why = "the cache could not keep its pages";
+            break;
+        }
+    }
+    if (!why) {
+        why = "the plan still did not fit after giving back cache pages";
+    }
+    // the whole cache goes to the prompt, as without LLAMA_B1_KEEP_CACHE_MIB
+    synchronize();
+    const size_t freed = moe_cache->suspend();
+    b1_cache_kept = false;
+    b1->set_kept_cache(nullptr);
+    b1->set_whole_one_slot(false);
+    LLAMA_LOG_WARN("%s: [B1KEEP] lending the whole MoE cache to this prompt (%.0f MiB more): %s\n", __func__,
+            freed/1048576.0, why);
+    return false;
+}
+
 void llama_context::b1_cache_resume() {
     if (b1_mc_suspended) {
         // Suspension required this hook, so it must remain available until the session is restored.
@@ -19376,8 +19467,11 @@ void llama_context::b1_cache_resume() {
         b1_mc_suspended = false;
     }
     if (b1_ctx_moe_suspended) {
+        b1_cache_kept = false;
         if (b1) {
             b1->set_lent_cache_probe(nullptr);
+            b1->set_kept_cache(nullptr);
+            b1->set_whole_one_slot(false);
         }
         if (b1 && b1->has_plan()) {
             b1->end(true);

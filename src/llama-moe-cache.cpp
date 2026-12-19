@@ -204,6 +204,22 @@ void llama_moe_cache_host_expert_bytes_by_dev(
     }
 }
 
+int64_t llama_b1_keep_cache_mib() {
+    static const int64_t v = [] {
+        auto on = [](const char * name) { const char * e = getenv(name); return e && *e && atoll(e) != 0; };
+        const char * e = getenv("LLAMA_B1_KEEP_CACHE_MIB");
+        if (!e || !*e || !on("LLAMA_B1") || !on("LLAMA_B1_CTX_CACHE_LEND")) {
+            return (int64_t) 0;
+        }
+        if (strcmp(e, "auto") == 0) {
+            return (int64_t) -1;
+        }
+        const long long n = atoll(e);
+        return (int64_t) (n < 0 ? -1 : n);
+    }();
+    return v;
+}
+
 struct llama_moe_cache::impl {
     // a GPU with its own budget and banks, it caches the layers assigned to it
     struct device {
@@ -886,7 +902,8 @@ struct llama_moe_cache::impl {
     using elastic_buft_fn   = ggml_backend_buffer_type_t (*)(ggml_backend_dev_t);
     using elastic_set_fn    = bool   (*)(ggml_backend_buffer_t, const size_t *, const size_t *, int);
     using elastic_mapped_fn = size_t (*)(ggml_backend_buffer_t);
-    const bool ploan_on = [] { const char * e = getenv("LLAMA_INK_PLOAN"); return e && atoi(e) == 1; }();
+    // [B1KEEP] also with LLAMA_B1_KEEP_CACHE_MIB (a layer-major prompt keeps part of the lent cache, keep_shrink())
+    const bool ploan_on = [] { const char * e = getenv("LLAMA_INK_PLOAN"); return (e && atoi(e) == 1) || llama_b1_keep_cache_mib() != 0; }();
     ggml_backend_buffer_type_t buft_elastic = nullptr; // set only with ploan_on, one device
     elastic_set_fn    el_set    = nullptr;
     elastic_mapped_fn el_mapped = nullptr;
@@ -6607,6 +6624,143 @@ struct llama_moe_cache::impl {
         return before - el_mapped(one->buf.get());
     }
 
+    // [B1KEEP] a partial loan keeps fewer slots, about keep_bytes in all (each group the same share, never more than it
+    // keeps now). The experts that stay are the hottest of the kept slots by decayed use count, with tier_first those
+    // the RAM tier does not hold first (a prompt then reads them from VRAM instead of storage, and resume() uploads
+    // what the tier holds); they move device to device into the slots that stay, and the experts they displace take
+    // their slots, which resume() uploads again. So the cache holds the same experts after resume(). Returns the bytes
+    // freed by this call; no slot left = a full suspend.
+    size_t keep_shrink(size_t keep_bytes, bool tier_first) {
+        if (!is_suspended || !is_partial) {
+            return 0;
+        }
+        device * one = nullptr;
+        for (device & d : devices) {
+            if (d.ctx && d.buf && d.elastic) {
+                one = &d;
+            }
+        }
+        if (one == nullptr || !el_set || !el_mapped) {
+            return suspend_locked();
+        }
+        const og_guard og_lock = og_hold(true); // fork (ONEGRAPH): no-op unless on
+        size_t all = 0;
+        for (const group & g : groups) {
+            all += (size_t) g.n_slots*slot_bytes(g);
+        }
+        const double f = all > 0 ? std::min(1.0, (double) keep_bytes/all) : 0.0;
+        std::vector<int32_t> new_n(groups.size(), 0);
+        int32_t n_kept = 0;
+        for (size_t ig = 0; ig < groups.size(); ++ig) {
+            const int32_t cur = ig < keep_n.size() ? keep_n[ig] : 0;
+            new_n[ig] = std::max(0, std::min(cur, (int32_t) (f*groups[ig].n_slots)));
+            n_kept += new_n[ig];
+        }
+        const size_t before = el_mapped(one->buf.get());
+        if (n_kept == 0) {
+            keep_n.clear();
+            return suspend_locked();
+        }
+        // moving experts rebuilds slot order: not with tail slots, ONEGRAPH, EP2 or a tensor split (then the first
+        // slots stay as they are)
+        const bool move = !kvtail.armed() && !og_any() && !ep2 && !tsplit && one->backend != nullptr;
+        size_t n_moved = 0;
+        for (size_t ig = 0; move && ig < groups.size(); ++ig) {
+            group & g = groups[ig];
+            moe_cache_lru & lru = g.lru;
+            const int32_t cur = keep_n[ig], nn = new_n[ig];
+            if (nn >= cur || nn <= 0 || g.id != (int32_t) (one - devices.data())) {
+                continue;
+            }
+            auto in_tier = [&](int32_t key) {
+                const int32_t il = lru.key_layer(key);
+                const layer & l = layers[il];
+                return ram_tier != nullptr && !l.experts.empty() && ram_tier->resident(l.experts[0]->data, lru.key_expert(key));
+            };
+            struct cand { int32_t s; bool filled; bool tier; float heat; };
+            std::vector<cand> rank;
+            rank.reserve(cur);
+            for (int32_t s = 0; s < cur; ++s) {
+                const int32_t key = lru.key_of[s];
+                rank.push_back({ s, key >= 0, key >= 0 && tier_first && in_tier(key),
+                        key >= 0 ? lru.decayed_crf(lru.key_layer(key), key) : 0.0f });
+            }
+            std::sort(rank.begin(), rank.end(), [](const cand & a, const cand & b) {
+                if (a.filled != b.filled) { return a.filled; }
+                if (a.tier != b.tier) { return !a.tier; }
+                if (a.heat != b.heat) { return a.heat > b.heat; }
+                return a.s < b.s;
+            });
+            std::vector<uint8_t> chosen(cur, 0);
+            for (int32_t i = 0; i < nn; ++i) {
+                chosen[rank[i].s] = 1;
+            }
+            std::vector<int32_t> src, dst; // chosen slots that go -> unchosen slots that stay
+            for (int32_t s = nn; s < cur; ++s) {
+                if (chosen[s]) {
+                    src.push_back(s);
+                }
+            }
+            for (int32_t s = 0; s < nn; ++s) {
+                if (!chosen[s]) {
+                    dst.push_back(s);
+                }
+            }
+            GGML_ASSERT(src.size() == dst.size());
+            if (src.empty()) {
+                continue;
+            }
+            std::vector<int32_t> perm(lru.n_slots);
+            for (int32_t s = 0; s < lru.n_slots; ++s) {
+                perm[s] = s;
+            }
+            ggml_backend_t be = one->backend;
+            for (size_t i = 0; i < src.size(); ++i) {
+                perm[src[i]] = dst[i];
+                perm[dst[i]] = src[i];
+                if (lru.key_of[src[i]] < 0) {
+                    continue; // an empty slot moves: no bytes
+                }
+                for (ggml_tensor * bank : g.banks) {
+                    ggml_reset(ctx_views.get());
+                    ggml_tensor * sv = ggml_view_3d(ctx_views.get(), bank, bank->ne[0], bank->ne[1], 1, bank->nb[1], bank->nb[2], (size_t) src[i]*bank->nb[2]);
+                    ggml_tensor * dv = ggml_view_3d(ctx_views.get(), bank, bank->ne[0], bank->ne[1], 1, bank->nb[1], bank->nb[2], (size_t) dst[i]*bank->nb[2]);
+                    ggml_backend_view_init(sv);
+                    ggml_backend_view_init(dv);
+                    ggml_backend_tensor_copy_async(be, be, sv, dv);
+                }
+                n_moved++;
+            }
+            lru.permute(perm);
+            if (round_on && ig < round_cand.size()) {
+                round_cand[ig].clear(); // as resize(): the candidates' slot state changed
+                round_backlog[ig] = 0;
+            }
+        }
+        if (n_moved > 0) {
+            ggml_backend_synchronize(one->backend); // every move lands before the pages that go are unmapped
+        }
+        std::vector<size_t> off, len;
+        const char * base = (const char *) ggml_backend_buffer_get_base(one->buf.get());
+        for (size_t ig = 0; ig < groups.size(); ++ig) {
+            for (const ggml_tensor * bank : groups[ig].banks) {
+                if (new_n[ig] > 0) {
+                    off.push_back((size_t) ((const char *) bank->data - base));
+                    len.push_back((size_t) new_n[ig]*bank->nb[2]);
+                }
+            }
+        }
+        if (!el_set(one->buf.get(), off.data(), len.data(), (int) off.size())) {
+            keep_n.clear();
+            return suspend_locked(); // the moved slots are uploaded again by the full resume
+        }
+        keep_n = new_n;
+        LLAMA_LOG_WARN("%s: [B1KEEP] kept %d slots (%.0f MiB mapped, was %.0f MiB); %zu experts moved device to device into "
+                "the kept slots (hottest first%s)\n", __func__, n_kept, el_mapped(one->buf.get())/1048576.0,
+                before/1048576.0, n_moved, tier_first ? ", those outside the RAM tier before the rest" : "");
+        return before - el_mapped(one->buf.get());
+    }
+
     bool holds(const ggml_tensor * w, int64_t e) const {
         const auto it = bindings.find(w);
         if (it == bindings.end() || it->second.il < 0 || it->second.il >= (int32_t) layers.size()) {
@@ -8291,6 +8445,10 @@ bool llama_moe_cache::elastic_capable() const {
 
 size_t llama_moe_cache::suspend_keep(size_t keep_bytes) {
     return pimpl->suspend_keep(keep_bytes);
+}
+
+size_t llama_moe_cache::keep_shrink(size_t keep_bytes, bool tier_first) {
+    return pimpl->keep_shrink(keep_bytes, tier_first);
 }
 
 bool llama_moe_cache::partial() const {
