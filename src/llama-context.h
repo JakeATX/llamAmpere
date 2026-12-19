@@ -114,6 +114,7 @@ struct llama_context {
     LLAMA_API ggml_backend_sched_t get_sched() const;
     LLAMA_API size_t moe_cache_allocated_bytes() const;
     ggml_backend_sched_t get_tree_commit_sched(size_t min_nodes);
+    int64_t b1_prompt_min_tokens() const;
     int b1_status() const {
         if (!b1_tried) { return -1; }
         if (!b1 || moe_cache_allocated_bytes() > 0) { return 0; }

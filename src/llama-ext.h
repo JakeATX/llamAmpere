@@ -23,6 +23,11 @@
 LLAMA_API int llama_b1_reference_decode(llama_context * ctx, const llama_batch_ext * batch,
         const std::vector<int32_t> & range_ends, std::vector<float> & logits);
 
+// [B1] the shortest prompt call this context reads layer-major (LLAMA_B1_MIN_TOKENS), or -1 when it reads none that
+// way (B1 off or refused for this context, the context MoE cache holds GPU banks without LLAMA_B1_CTX_CACHE_LEND=1, or
+// layer inputs are extracted). A server can keep such a call whole instead of splitting off a short normal-path tail.
+LLAMA_API int64_t llama_b1_prompt_min_tokens(const llama_context * ctx);
+
 // Last load error recorded in llama_model_load() on the calling thread (empty on success or pre-load failure).
 LLAMA_API const char * llama_model_last_load_error();
 

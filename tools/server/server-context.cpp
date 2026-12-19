@@ -12126,6 +12126,13 @@ private:
                     const int64_t n_task = slot.task->n_tokens();
                     const bool sj_exact = sj_exact_ckpt_for_prompt(n_task, n_ubatch);
                     const int64_t ckpt_call0 = slot.prompt.n_tokens();
+                    // [B1] a call the context reads layer-major costs one pass over every routed expert whatever its
+                    // length, so splitting it at the 4 + n_ubatch spot runs a second full pass for one ubatch. When the
+                    // call up to the 4-token spot is long enough for that, keep it whole: the 4-token spot (the prompt-end
+                    // checkpoint) stays, the 4 + n_ubatch one is skipped (fewer checkpoints, none wrong)
+                    const int64_t b1_min_tokens = llama_b1_prompt_min_tokens(ctx_tgt);
+                    const bool b1_whole_tail = b1_min_tokens >= 0 && !sj_align &&
+                            n_task - std::min<int64_t>(n_batch, 4) - ckpt_call0 >= b1_min_tokens;
                     const bool ckpt_mtp_ranges = common_speculative_supports_process_range(spec.get());
                     // in-call checkpoints: a spot may stay inside the batch when the batch is this slot's alone and the
                     // spot ends one of its ubatches, i.e. it is a whole number of ubatches from the batch start and at
@@ -12406,7 +12413,7 @@ private:
                         }
                         const int64_t off0 = std::min<int64_t>(n_batch, 4 + n_ubatch);
                         const int64_t off1 = std::min<int64_t>(n_batch, 4);
-                        return pos + off0 == n_task || pos + off1 == n_task;
+                        return (!b1_whole_tail && pos + off0 == n_task) || pos + off1 == n_task;
                     };
 
                     auto ckpt_msg_classify = [&](int64_t pos, int64_t last_ckpt, int64_t last_msg_ckpt, bool include_near_end,
@@ -12676,6 +12683,9 @@ private:
 
                                 bool should_break = false;
                                 for (int offset : checkpoint_offsets) {
+                                    if (b1_whole_tail && offset != 4) {
+                                        continue; // [B1] see b1_whole_tail
+                                    }
                                     const int n_last = std::min(n_batch, offset);
                                     if (slot.task->n_tokens() == slot.prompt.n_tokens() + n_last) {
                                         const int64_t pos = slot.prompt.n_tokens();

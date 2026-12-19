@@ -17389,6 +17389,21 @@ static int64_t b1_ctx_env(const char * name, int64_t def) {
     return e && *e ? atoll(e) : def;
 }
 
+int64_t llama_context::b1_prompt_min_tokens() const {
+    if (!b1 || cparams.ctx_type != LLAMA_CONTEXT_TYPE_DEFAULT) {
+        return -1;
+    }
+    if (moe_cache_allocated_bytes() > 0 && !(moe_cache && b1_ctx_env("LLAMA_B1_CTX_CACHE_LEND", 0) != 0)) {
+        return -1;
+    }
+    for (bool extract : cparams.embeddings_layer_inp) {
+        if (extract) {
+            return -1;
+        }
+    }
+    return std::max<int64_t>(1, llama_b1_min_tokens(model));
+}
+
 bool llama_context::b1_kv_scratch_release() {
     if (!b1_kv_backend) {
         b1_kv_views.clear();
@@ -24786,6 +24801,10 @@ int llama_b1_reference_decode(llama_context * ctx, const llama_batch_ext * batch
         LLAMA_LOG_ERROR("%s: %s\n", __func__, err.what());
         return -3;
     }
+}
+
+int64_t llama_b1_prompt_min_tokens(const llama_context * ctx) {
+    return ctx ? ctx->b1_prompt_min_tokens() : -1;
 }
 
 bool llama_memory_update(llama_context * ctx) {
