@@ -323,6 +323,8 @@ static __device__ __forceinline__ int exact_validate_updates_and_owners_block(
 
 // Cooperative single-block (64-thread) validator for complete, non-overlapping copy span coverage and
 // fail-closed source identity across every planned missing destination slot and projection bank.
+// Should-Fix #4: parallelized across all 64 CTA threads using shared atomicOr coverage masks and a
+// division-free multiply-add fast path for single-slot descriptors (b == stride).
 static __device__ __forceinline__ void exact_validate_copy_descs_block(
         const unsigned long long * s_copy,
         int n_copy,
@@ -336,29 +338,61 @@ static __device__ __forceinline__ void exact_validate_copy_descs_block(
         int * s_cov_ok,
         unsigned long long * s_exp_up_bytes,
         unsigned long long * s_exp_dn_bytes) {
+    __shared__ unsigned long long s_cov[3];
+    __shared__ int s_meta_ok;
     const int t = threadIdx.x;
+
+    if (t < 3) {
+        s_cov[t] = 0ULL;
+    }
+    if (t == 0) {
+        bool mok = (n_misses_u > 0 && n_misses_u <= GGML_MOE_OG_MAX_IDS) &&
+                   (n_copy > 0 && n_copy <= GGML_MOE_OG_MAX_COPY) &&
+                   (banks.n_banks > 0 && banks.n_banks <= 3) &&
+                   (layer_meta != nullptr);
+        if (mok) {
+            for (int bi = 0; bi < banks.n_banks; ++bi) {
+                const int k = banks.orig_k[bi];
+                if (k < 0 || k >= 3 || banks.stride[bi] == 0ULL) {
+                    mok = false;
+                    break;
+                }
+                const uint32_t smode = layer_meta->src_mode[k];
+                if (smode == GGML_MOE_OG_EXACT_SRC_DIRECT) {
+                    if (layer_meta->host_base[k] == 0ULL || layer_meta->host_stride[k] == 0ULL) {
+                        mok = false;
+                        break;
+                    }
+                } else if (smode != GGML_MOE_OG_EXACT_SRC_RAM) {
+                    mok = false; // fail-closed on GGML_MOE_OG_EXACT_SRC_NONE or unknown mode
+                    break;
+                }
+            }
+        }
+        s_meta_ok = mok ? 1 : 0;
+    }
+    __syncthreads();
+    if (s_meta_ok == 0) {
+        if (t == 0) {
+            *s_cov_ok       = 0;
+            *s_exp_up_bytes = 0ULL;
+            *s_exp_dn_bytes = 0ULL;
+        }
+        __syncthreads();
+        return;
+    }
+
     int local_bad = 0;
-    for (int i = t; i < n_copy; i += blockDim.x) {
-        const unsigned long long si = s_copy[3 * i + 0];
-        const unsigned long long di = s_copy[3 * i + 1];
-        const unsigned long long bi = s_copy[3 * i + 2];
-        if (si == 0ULL || di == 0ULL || bi == 0ULL || si + bi <= si || di + bi <= di) {
+    // 1. Parallel miss bounds & uniqueness check.
+    for (int m = t; m < n_misses_u; m += blockDim.x) {
+        const int sl = s_miss_slot[m];
+        const int ex = s_miss_exp[m];
+        if (sl < 0 || sl >= max_valid_slot || ex < 0) {
             local_bad = 1;
             break;
         }
-        const unsigned long long si_e = si + bi;
-        const unsigned long long di_e = di + bi;
-        for (int j = i + 1; j < n_copy; ++j) {
-            const unsigned long long sj = s_copy[3 * j + 0];
-            const unsigned long long dj = s_copy[3 * j + 1];
-            const unsigned long long bj = s_copy[3 * j + 2];
-            if (sj == 0ULL || dj == 0ULL || bj == 0ULL || sj + bj <= sj || dj + bj <= dj) {
-                local_bad = 1;
-                break;
-            }
-            const unsigned long long sj_e = sj + bj;
-            const unsigned long long dj_e = dj + bj;
-            if ((si < sj_e && sj < si_e) || (di < dj_e && dj < di_e)) {
+        for (int k = m + 1; k < n_misses_u; ++k) {
+            if (s_miss_slot[k] == sl || s_miss_exp[k] == ex) {
                 local_bad = 1;
                 break;
             }
@@ -367,124 +401,134 @@ static __device__ __forceinline__ void exact_validate_copy_descs_block(
             break;
         }
     }
-    const int any_span_bad = __syncthreads_or(local_bad);
 
+    // 2. Parallel descriptor span validation, pairwise non-overlap, bank/slot/source identity & coverage mask.
+    for (int c = t; c < n_copy && !local_bad; c += blockDim.x) {
+        const unsigned long long s = s_copy[3 * c + 0];
+        const unsigned long long d = s_copy[3 * c + 1];
+        const unsigned long long b = s_copy[3 * c + 2];
+        if (s == 0ULL || d == 0ULL || b == 0ULL || s + b <= s || d + b <= d) {
+            local_bad = 1;
+            break;
+        }
+        const unsigned long long s_e = s + b;
+        const unsigned long long d_e = d + b;
+        for (int j = c + 1; j < n_copy; ++j) {
+            const unsigned long long sj = s_copy[3 * j + 0];
+            const unsigned long long dj = s_copy[3 * j + 1];
+            const unsigned long long bj = s_copy[3 * j + 2];
+            if (sj == 0ULL || dj == 0ULL || bj == 0ULL || sj + bj <= sj || dj + bj <= dj) {
+                local_bad = 1;
+                break;
+            }
+            if ((s < sj + bj && sj < s_e) || (d < dj + bj && dj < d_e)) {
+                local_bad = 1;
+                break;
+            }
+        }
+        if (local_bad) {
+            break;
+        }
+
+        int b_hit = -1;
+        for (int bi = 0; bi < banks.n_banks; ++bi) {
+            const unsigned long long blo = banks.base[bi];
+            const unsigned long long bhi = blo + (unsigned long long) banks.max_slots[bi] * banks.stride[bi];
+            if (d >= blo && d_e <= bhi) {
+                b_hit = bi;
+                break;
+            }
+        }
+        if (b_hit < 0) {
+            local_bad = 1;
+            break;
+        }
+
+        const unsigned long long blo     = banks.base[b_hit];
+        const unsigned long long stride  = banks.stride[b_hit];
+        const int orig_k                 = banks.orig_k[b_hit];
+        const uint32_t smode             = layer_meta->src_mode[orig_k];
+        const unsigned long long hbase   = layer_meta->host_base[orig_k];
+        const unsigned long long hstride = layer_meta->host_stride[orig_k];
+
+        if (b == stride) {
+            // Common single-slot descriptor fast path: zero 64-bit divisions or modulos.
+            int m_hit = -1;
+            for (int m = 0; m < n_misses_u; ++m) {
+                if (blo + (unsigned long long) s_miss_slot[m] * stride == d) {
+                    m_hit = m;
+                    break;
+                }
+            }
+            if (m_hit < 0) {
+                local_bad = 1; // misaligned or wrong-slot copy
+                break;
+            }
+            if (smode == GGML_MOE_OG_EXACT_SRC_DIRECT) {
+                const unsigned long long exp_src = hbase + (unsigned long long) s_miss_exp[m_hit] * hstride;
+                if (s != exp_src) {
+                    local_bad = 1; // swapped projection or wrong expert source
+                    break;
+                }
+            }
+            const unsigned long long bit = 1ULL << m_hit;
+            if ((atomicOr(&s_cov[b_hit], bit) & bit) != 0ULL) {
+                local_bad = 1; // duplicate coverage
+                break;
+            }
+        } else {
+            // General coalesced multi-slot descriptor path.
+            const unsigned long long off = d - blo;
+            if ((off % stride) != 0ULL || (b % stride) != 0ULL) {
+                local_bad = 1;
+                break;
+            }
+            const unsigned long long slot0 = off / stride;
+            const unsigned long long k_run = b / stride;
+            if (k_run == 0ULL || slot0 + k_run > (unsigned long long) banks.max_slots[b_hit]) {
+                local_bad = 1;
+                break;
+            }
+            for (unsigned long long j = 0ULL; j < k_run; ++j) {
+                const int sl = (int) (slot0 + j);
+                int m_hit = -1;
+                for (int m = 0; m < n_misses_u; ++m) {
+                    if (s_miss_slot[m] == sl) {
+                        m_hit = m;
+                        break;
+                    }
+                }
+                if (m_hit < 0) {
+                    local_bad = 1; // wrong-slot or extra copy
+                    break;
+                }
+                if (smode == GGML_MOE_OG_EXACT_SRC_DIRECT) {
+                    const unsigned long long exp_src = hbase + (unsigned long long) s_miss_exp[m_hit] * hstride;
+                    if (s + j * stride != exp_src) {
+                        local_bad = 1; // swapped projection or wrong expert source
+                        break;
+                    }
+                }
+                const unsigned long long bit = 1ULL << m_hit;
+                if ((atomicOr(&s_cov[b_hit], bit) & bit) != 0ULL) {
+                    local_bad = 1; // duplicate coverage
+                    break;
+                }
+            }
+        }
+    }
+
+    const int any_bad = __syncthreads_or(local_bad);
     if (t == 0) {
-        bool ok = (any_span_bad == 0) &&
-                  (n_misses_u > 0 && n_misses_u <= GGML_MOE_OG_MAX_IDS) &&
-                  (n_copy > 0 && n_copy <= GGML_MOE_OG_MAX_COPY) &&
-                  (banks.n_banks > 0 && banks.n_banks <= 3) &&
-                  (layer_meta != nullptr);
+        bool ok = (any_bad == 0);
         unsigned long long exp_up = 0ULL;
         unsigned long long exp_dn = 0ULL;
         int n_up_banks = 0;
         int n_dn_banks = 0;
         if (ok) {
-            for (int bi = 0; bi < banks.n_banks; ++bi) {
-                const int k = banks.orig_k[bi];
-                if (k < 0 || k >= 3) { ok = false; break; }
-                const uint32_t smode = layer_meta->src_mode[k];
-                if (smode == GGML_MOE_OG_EXACT_SRC_DIRECT) {
-                    if (layer_meta->host_base[k] == 0ULL || layer_meta->host_stride[k] == 0ULL) {
-                        ok = false;
-                        break;
-                    }
-                } else if (smode != GGML_MOE_OG_EXACT_SRC_RAM) {
-                    ok = false; // fail-closed on GGML_MOE_OG_EXACT_SRC_NONE or unknown mode
-                    break;
-                }
-            }
-        }
-        if (ok) {
-            for (int m = 0; m < n_misses_u; ++m) {
-                const int sl = s_miss_slot[m];
-                if (sl < 0 || sl >= max_valid_slot || s_miss_exp[m] < 0) {
-                    ok = false;
-                    break;
-                }
-                for (int k = 0; k < m; ++k) {
-                    if (s_miss_slot[k] == sl || s_miss_exp[k] == s_miss_exp[m]) {
-                        ok = false;
-                        break;
-                    }
-                }
-                if (!ok) {
-                    break;
-                }
-            }
-        }
-        unsigned long long cov[3] = { 0ULL, 0ULL, 0ULL };
-        if (ok) {
-            for (int c = 0; c < n_copy; ++c) {
-                const unsigned long long s = s_copy[3 * c + 0];
-                const unsigned long long d = s_copy[3 * c + 1];
-                const unsigned long long b = s_copy[3 * c + 2];
-                int b_hit = -1;
-                for (int bi = 0; bi < banks.n_banks; ++bi) {
-                    const unsigned long long blo = banks.base[bi];
-                    const unsigned long long bhi = blo + (unsigned long long) banks.max_slots[bi] * banks.stride[bi];
-                    if (d >= blo && d + b <= bhi) {
-                        b_hit = bi;
-                        break;
-                    }
-                }
-                if (b_hit < 0) {
-                    ok = false;
-                    break;
-                }
-                const unsigned long long stride = banks.stride[b_hit];
-                const unsigned long long off = d - banks.base[b_hit];
-                if (stride == 0ULL || (off % stride) != 0ULL || (b % stride) != 0ULL) {
-                    ok = false;
-                    break;
-                }
-                const unsigned long long slot0 = off / stride;
-                const unsigned long long k_run = b / stride;
-                if (k_run == 0ULL || slot0 + k_run > (unsigned long long) banks.max_slots[b_hit]) {
-                    ok = false;
-                    break;
-                }
-                const int orig_k = banks.orig_k[b_hit];
-                const uint32_t smode = layer_meta->src_mode[orig_k];
-                const unsigned long long hbase   = layer_meta->host_base[orig_k];
-                const unsigned long long hstride = layer_meta->host_stride[orig_k];
-                for (unsigned long long j = 0ULL; j < k_run; ++j) {
-                    const int sl = (int) (slot0 + j);
-                    int m_hit = -1;
-                    for (int m = 0; m < n_misses_u; ++m) {
-                        if (s_miss_slot[m] == sl) {
-                            m_hit = m;
-                            break;
-                        }
-                    }
-                    if (m_hit < 0) {
-                        ok = false; // wrong-slot or extra copy
-                        break;
-                    }
-                    const unsigned long long bit = 1ULL << m_hit;
-                    if ((cov[b_hit] & bit) != 0ULL) {
-                        ok = false; // duplicate coverage
-                        break;
-                    }
-                    if (smode == GGML_MOE_OG_EXACT_SRC_DIRECT) {
-                        const unsigned long long exp_src = hbase + (unsigned long long) s_miss_exp[m_hit] * hstride;
-                        const unsigned long long act_src = s + j * stride;
-                        if (act_src != exp_src) {
-                            ok = false; // swapped projection or wrong expert source rejected
-                            break;
-                        }
-                    }
-                    cov[b_hit] |= bit;
-                }
-                if (!ok) {
-                    break;
-                }
-            }
-        }
-        if (ok) {
             const unsigned long long want_mask = (n_misses_u == 64) ? ~0ULL : ((1ULL << n_misses_u) - 1ULL);
             for (int bi = 0; bi < banks.n_banks; ++bi) {
-                if (cov[bi] != want_mask) {
+                if (s_cov[bi] != want_mask) {
                     ok = false;
                 }
                 if (banks.is_down[bi] != 0) {
@@ -705,10 +749,8 @@ static __global__ void k_moe_og_exact_plan(
                     break;
                 }
             }
-            if (state == 1ULL) {
-                // B1: system-scope acquire fence after host release store to rec->done, before reading response fields.
-                __threadfence_system();
-            }
+            // Should-Fix #4: exact_ld_acquire_sys_u64 already emits ld.acquire.sys.global.u64 on sm_70+ CUDA
+            // (and __threadfence_system() on pre-Volta/HIP/MUSA); subsequent response reads use ld.relaxed.sys.
             const unsigned long long t_spin1 = profile_on ? exact_now_ticks() : 0ULL;
             s_state     = state;
             s_n_upd     = state == 1ULL ? max(0, min(exact_ld_relaxed_sys_i32(&rec->n_upd),  GGML_MOE_OG_MAX_UPD))  : 0;
@@ -927,14 +969,14 @@ static __global__ void k_moe_og_exact_copy(
     const int t = threadIdx.x;
 
     if (t == 0) {
-        s_n_copy = max(0, min(rec->n_copy, GGML_MOE_OG_MAX_COPY));
+        s_n_copy = max(0, min(exact_ld_relaxed_sys_i32(&rec->n_copy), GGML_MOE_OG_MAX_COPY));
     }
     __syncthreads();
 
     const int n_copy = s_n_copy;
     const unsigned long long * c64 = (const unsigned long long *) rec->copy;
     for (int i = t; i < n_copy * 3; i += blockDim.x) {
-        s_copy[i] = c64[i];
+        s_copy[i] = exact_ld_relaxed_sys_u64(c64 + i);
     }
     __syncthreads();
 
@@ -1960,9 +2002,8 @@ static __global__ void k_moe_og_exact_verify_publish(
                     break;
                 }
             }
-            if (state == 1ULL) {
-                __threadfence_system();
-            }
+            // Should-Fix #4: exact_ld_acquire_sys_u64 already establishes the system-scope acquire edge on sm_70+ CUDA
+            // (and executes __threadfence_system() on pre-Volta/HIP/MUSA); response reads use ld.relaxed.sys.
             s_state     = state;
             s_n_upd     = state == 1ULL ? max(0, min(exact_ld_relaxed_sys_i32(&rec->n_upd),  GGML_MOE_OG_MAX_UPD))  : 0;
             s_n_copy_rx = state == 1ULL ? max(0, min(exact_ld_relaxed_sys_i32(&rec->n_copy), GGML_MOE_OG_MAX_COPY)) : 0;
@@ -2156,14 +2197,14 @@ static __global__ void k_moe_og_exact_verify_apply(
     const int t = threadIdx.x;
 
     if (t == 0) {
-        s_n_copy = max(0, min(rec->n_copy, GGML_MOE_OG_MAX_COPY));
+        s_n_copy = max(0, min(exact_ld_relaxed_sys_i32(&rec->n_copy), GGML_MOE_OG_MAX_COPY));
     }
     __syncthreads();
 
     const int n_copy = s_n_copy;
     const unsigned long long * c64 = (const unsigned long long *) rec->copy;
     for (int i = t; i < n_copy * 3; i += blockDim.x) {
-        s_copy[i] = c64[i];
+        s_copy[i] = exact_ld_relaxed_sys_u64(c64 + i);
     }
     __syncthreads();
 
