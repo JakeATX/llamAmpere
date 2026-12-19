@@ -45,14 +45,19 @@ static bool nc_fuse_tail_enabled() {
     return on;
 }
 
-// Distinguish NemoChonk Nano 95B-A7B from Flash (which shares arch nemochonk with 8 indexer heads and larger width).
+// Structural fingerprint of Mistral 5 NemoChonk Nano (shared with Unit A for clean integration;
+// excludes Flash, which has 8 indexer heads and larger hidden/layer/SSM geometry, and any unrelated variant).
 static bool nc_is_nano_variant(const llama_hparams & hparams) {
     return hparams.n_embd == 3072 &&
            hparams.n_layer() == 40 &&
+           hparams.n_head() == 16 &&
+           hparams.n_embd_head_k() == 256 &&
            hparams.dsv4_hc_mult == 3 &&
            hparams.indexer_n_head == 4 &&
-           hparams.n_expert == 512 &&
-           hparams.moe_latent_size == 768;
+           hparams.ssm_n_group == 24 &&
+           hparams.ssm_d_inner == 1536 &&
+           hparams.moe_latent_size == 768 &&
+           hparams.n_expert == 512;
 }
 
 // the rows of the indexer cache that this ubatch writes. The attention cache of an SJ-KVaRN context addresses its ring by
