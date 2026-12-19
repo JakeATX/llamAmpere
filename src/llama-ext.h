@@ -14,6 +14,15 @@
 #include <string>
 #include <vector>
 
+// [B1] test support: decode a one-sequence batch in the order of the layer-major prompt (LLAMA_B1) without its expert
+// streaming: every ubatch is applied first, then each layer range runs over all ubatches, handing the hidden state
+// and the model's side rows to the next range through a host carry per ubatch; the last range builds the outputs.
+// range_ends: the end layer of every range but the last, ascending and below n_layer (empty = one range, the normal
+// graph). logits: n_vocab floats per output row, in ubatch order. Returns 0, or < 0 when the model, the memory or the
+// batch cannot run layer-major (the memory is then as before the call), or a decode error.
+LLAMA_API int llama_b1_reference_decode(llama_context * ctx, const llama_batch_ext * batch,
+        const std::vector<int32_t> & range_ends, std::vector<float> & logits);
+
 // Last load error recorded in llama_model_load() on the calling thread (empty on success or pre-load failure).
 LLAMA_API const char * llama_model_last_load_error();
 

@@ -17695,8 +17695,8 @@ int llama_context::b1_prepare(llama_memory_context_i * mctx, const llama_batch_e
                     gpu = be.get();
                 }
             }
-            if (model.arch != LLM_ARCH_QWEN4EXP && !nano_b1_want) {
-                why = "only qwen4exp (LLAMA_B1=1) and Nano (LLAMA_NANO_B1_PREFILL) build layer-range graphs";
+            if (model.arch != LLM_ARCH_QWEN4EXP && model.arch != LLM_ARCH_DEEPSEEK41 && !nano_b1_want) {
+                why = "only qwen4exp and deepseek41 (LLAMA_B1=1) and Nano (LLAMA_NANO_B1_PREFILL) build layer-range graphs";
             } else if (cparams.ctx_type != LLAMA_CONTEXT_TYPE_DEFAULT) {
                 why = "this is a draft (MTP) context; only the main context reads prompts layer-major";
             } else if (n_gpu != 1) {
@@ -17880,7 +17880,7 @@ int llama_context::b1_prepare(llama_memory_context_i * mctx, const llama_batch_e
     const char * rotate = getenv("LLAMA_MOE_CACHE_RELEASE_PROMPT");
     size_t borrow = 0;
     const bool rotating = !nano_b1 && rotate && rotate[0] == '1';
-    const bool packed_ffn = rotating && b1_ctx_env("LLAMA_B1_FFN", 0) != 0 && loras->empty() &&
+    const bool packed_ffn = rotating && model.arch == LLM_ARCH_QWEN4EXP && b1_ctx_env("LLAMA_B1_FFN", 0) != 0 && loras->empty() &&
         model.exl3_sides.empty() && model.hadamard_inverses.empty() && n_tokens_all <= (1u << 20) &&
         model.hparams.n_embd <= 65536 && model.hparams.n_expert <= 4096 && model.hparams.n_expert_used() <= 128;
     b1->set_ffn_enabled(packed_ffn);
@@ -18751,6 +18751,115 @@ void llama_context::b1_cache_resume() {
         }
         b1_ctx_moe_suspended = false;
     }
+}
+
+int llama_context::b1_reference_decode(const llama_batch_ext & batch_inp, const std::vector<int32_t> & range_ends,
+        std::vector<float> & logits) {
+    logits.clear();
+    const int32_t n_layer = (int32_t) model.hparams.n_layer();
+    if (!memory || batch_inp.tokens.empty() || cparams.embeddings || !cparams.causal_attn ||
+            (model.arch != LLM_ARCH_QWEN4EXP && model.arch != LLM_ARCH_DEEPSEEK41) || model.n_layer_loop_slots > 0) {
+        return -1;
+    }
+    for (size_t i = 0; i < range_ends.size(); ++i) {
+        if (range_ends[i] <= (i == 0 ? 0 : range_ends[i - 1]) || range_ends[i] >= n_layer) {
+            return -1;
+        }
+    }
+    for (const auto & tok : batch_inp.tokens) {
+        if (tok.seq_ids.size() != 1 || *tok.seq_ids.begin() != *batch_inp.tokens[0].seq_ids.begin()) {
+            return -1;
+        }
+    }
+    synchronize();
+    if (sched_need_reserve) {
+        sched_reserve();
+    }
+    if (!balloc->init(batch_inp, model.vocab, false)) {
+        return -1;
+    }
+    const llama_seq_id seq    = *batch_inp.tokens[0].seq_ids.begin();
+    const llama_pos    pos0   = balloc->seq_pos_min(seq);
+    const int64_t      n_vocab = model.vocab.n_tokens();
+
+    auto mctx = memory->init_batch(*balloc, cparams.n_ubatch, false);
+    if (!mctx || mctx->get_status() != LLAMA_MEMORY_STATUS_SUCCESS || !mctx->b1_supported()) {
+        return -1;
+    }
+    const std::vector<uint32_t> sizes = mctx->b1_ubatch_sizes();
+
+    // the host carries, one per ubatch
+    const int64_t n_hc = model.hparams.dsv4_hc_mult > 0 ? model.hparams.dsv4_hc_mult : 1;
+    ggml_init_params ip = { ggml_tensor_overhead()*(sizes.size() + 1), nullptr, true };
+    ggml_context_ptr ctx_carry(ggml_init(ip));
+    std::vector<ggml_tensor *> carries;
+    for (uint32_t n : sizes) {
+        carries.push_back(llama_b1::new_carry(ctx_carry.get(), model.hparams.n_embd, n_hc, model.b1_carry_side(), n));
+    }
+    ggml_backend_buffer_ptr buf_carry(ggml_backend_alloc_ctx_tensors_from_buft(ctx_carry.get(), ggml_backend_cpu_buffer_type()));
+    if (!buf_carry) {
+        return -2;
+    }
+
+    size_t n_applied = 0;
+    do {
+        if (!mctx->apply()) {
+            break;
+        }
+        mctx->b1_save();
+        ++n_applied;
+    } while (mctx->next());
+
+    const llm_graph_type gtype = ctx_type_to_graph_type(cparams.ctx_type);
+    auto fail = [&](int ret) {
+        b1_cur = {};
+        if (!memory->seq_rm(seq, pos0, -1)) {
+            memory->seq_rm(seq, -1, -1);
+        }
+        logits.clear();
+        return ret;
+    };
+    if (n_applied != sizes.size()) {
+        return fail(-3);
+    }
+
+    int32_t l0 = 0;
+    for (size_t r = 0; r <= range_ends.size(); ++r) {
+        const bool    last = r == range_ends.size();
+        const int32_t l1   = last ? -1 : range_ends[r];
+        for (size_t u = 0; u < sizes.size(); ++u) {
+            if (!mctx->b1_seek(u)) {
+                return fail(-3);
+            }
+            const llama_ubatch & ubatch = mctx->get_ubatch();
+            int32_t n_out = 0;
+            for (uint32_t i = 0; last && i < ubatch.n_tokens; ++i) {
+                n_out += ubatch.output && ubatch.output[i] != 0;
+            }
+            n_outputs = n_out;
+            b1_cur = { true, l0, l1, last && l0 == 0 ? nullptr : carries[u], nullptr, 0, -1 };
+            ggml_status status = GGML_STATUS_SUCCESS;
+            llm_graph_result * res = process_ubatch(ubatch, gtype, mctx.get(), status);
+            b1_cur = {};
+            if (!res) {
+                return fail(-3);
+            }
+            if (n_out > 0) {
+                ggml_tensor * t = res->get_logits();
+                if (!t || t->ne[0] != n_vocab || t->ne[1] != n_out) {
+                    return fail(-3);
+                }
+                synchronize();
+                const size_t at = logits.size();
+                logits.resize(at + (size_t) n_vocab*n_out);
+                ggml_backend_tensor_get(t, logits.data() + at, 0, ggml_nbytes(t));
+            }
+        }
+        l0 = l1;
+    }
+    synchronize();
+    n_outputs = 0;
+    return 0;
 }
 
 bool llama_context::b1_run_prefix(llama_memory_context_i * mctx, size_t ub0, ggml_status & status) {
@@ -24664,6 +24773,19 @@ void llama_memory_seq_cp(llama_memory_t mem,
 
 // fork: finish the queued memory work (cross-stream KV copies, shifts) now instead of at the next decode, and wait for
 // the device, so the source sequence may change afterwards. Only called by opt-in server paths (LLAMA_CACHE_BORROW).
+int llama_b1_reference_decode(llama_context * ctx, const llama_batch_ext * batch, const std::vector<int32_t> & range_ends,
+        std::vector<float> & logits) {
+    if (!ctx || !batch) {
+        return -1;
+    }
+    try {
+        return ctx->b1_reference_decode(*batch, range_ends, logits);
+    } catch (const std::exception & err) {
+        LLAMA_LOG_ERROR("%s: %s\n", __func__, err.what());
+        return -3;
+    }
+}
+
 bool llama_memory_update(llama_context * ctx) {
     if (!ctx) { return false; }
     bool success = false;
