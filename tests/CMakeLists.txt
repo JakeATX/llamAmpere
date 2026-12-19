@@ -1307,6 +1307,15 @@ target_include_directories(test-ai-act-opt-cpu PRIVATE ${PROJECT_SOURCE_DIR}/ggm
 target_compile_features(test-ai-act-opt-cpu PRIVATE cxx_std_17)
 llama_test(test-ai-act-opt-cpu LABEL "main;cpu")
 
+if (GGML_CPU)
+    # Pure-CPU verification harness for LLAMA_NANO_MMID2 routed-expert MUL_MAT_ID kernels (zero CUDA calls, DL-safe)
+    add_executable(test-nano-mmid2-cpu test-nano-mmid2-cpu.cpp)
+    target_link_libraries(test-nano-mmid2-cpu PRIVATE ggml ggml-base)
+    target_include_directories(test-nano-mmid2-cpu PRIVATE ${PROJECT_SOURCE_DIR}/ggml/src/ggml-cuda ${PROJECT_SOURCE_DIR}/ggml/src)
+    target_compile_features(test-nano-mmid2-cpu PRIVATE cxx_std_17)
+    llama_test(test-nano-mmid2-cpu LABEL "main;cpu")
+endif()
+
 # Split-head LSA parity harness (runs on 2 CUDA GPUs if present, else 2 CPU backends via meta device)
 add_executable(test-lsa-headsplit test-lsa-headsplit.cpp)
 target_link_libraries(test-lsa-headsplit PRIVATE ggml ggml-base)
