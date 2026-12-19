@@ -24240,6 +24240,7 @@ static bool ggml_cuda_graph_evaluate_and_capture(
             auto finish_demand = [&] {
                 if (demand_join != INT_MAX) {
                     CUDA_CHECK(cudaStreamWaitEvent(cuda_ctx->stream(cuda_ctx->device, 0), cuda_ctx->moe_demand_events->join_events[0], 0));
+                    cuda_ctx->fusion_stats.moe_og_join++;
                     demand_join = INT_MAX;
                 }
             };
@@ -24684,9 +24685,13 @@ static bool ggml_cuda_graph_evaluate_and_capture(
                         ggml_cuda_moe_og_slots(*cuda_ctx, node);
                         CUDA_CHECK(cudaEventRecord(events->join_events[0], cuda_ctx->stream()));
                         cuda_ctx->curr_stream_no = 0;
+                        cuda_ctx->fusion_stats.moe_og_async++;
                         demand_join = std::min(demand_join, join);
                         ok = true;
                     } else {
+                        if (node->op_params[5] == GGML_MOE_OG_EARLY) {
+                            cuda_ctx->fusion_stats.moe_og_fallback++;
+                        }
                         finish_demand();
                     }
                 }
@@ -27711,6 +27716,15 @@ int64_t ggml_backend_cuda_fusion_count(ggml_backend_t backend, const char * name
     }
     if (strcmp(name, "norm_mrope") == 0) {
         return ggml_cuda_norm_mrope_count();
+    }
+    if (strcmp(name, "moe_og_async") == 0) {
+        return ctx->fusion_stats.moe_og_async;
+    }
+    if (strcmp(name, "moe_og_join") == 0) {
+        return ctx->fusion_stats.moe_og_join;
+    }
+    if (strcmp(name, "moe_og_fallback") == 0) {
+        return ctx->fusion_stats.moe_og_fallback;
     }
     if (strcmp(name, "gdn_cache_store") == 0) {
         return ctx->fusion_stats.gdn_cache_store;
