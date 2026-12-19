@@ -128,6 +128,7 @@
 #include "ggml-cuda/nk-pf-mm.cuh"
 #include "ggml-cuda/aif25v3.cuh"
 #include "ggml-cuda/aif35v3.cuh"
+#include "ggml-cuda/nano-mmid2.cuh"
 #include "ggml-cuda/ai5-verify-fast.cuh"
 #include "ggml-aif25v3.h"
 #include "ggml-aif35v3.h"
@@ -5925,6 +5926,10 @@ static bool ggml_cuda_mul_mat_id_needs_sync(const ggml_tensor * dst, const int c
         return true;
     }
 
+    if (ggml_cuda_nano_mmid2_supported(dst, cc)) {
+        return false;
+    }
+
     if (ggml_cuda_is_exl3(src0->type)) {
         return !ggml_cuda_exl3_mul_mat_id_fast(dst);
     }
@@ -6046,6 +6051,11 @@ static void ggml_cuda_mul_mat_id(ggml_backend_cuda_context & ctx, ggml_tensor * 
 
     const int cc        = ggml_cuda_info().devices[ggml_cuda_get_device()].cc;
     const int warp_size = ggml_cuda_info().devices[ggml_cuda_get_device()].warp_size;
+
+    if (ggml_cuda_nano_mmid2_try(ctx, dst)) {
+        GGML_CUDA_PATH_FAM("nano-mmid2", "mul_mat_id", src0, ne2);
+        return;
+    }
 
     // [TAG_MUL_MAT_ID_CUDA_GRAPHS]
     // TQ weights: small batch uses the capture-safe device-routed matvec (ggml_cuda_mul_mat_id_tq);
@@ -29161,6 +29171,15 @@ static void * ggml_backend_cuda_reg_get_proc_address(ggml_backend_reg_t reg, con
     }
     if (strcmp(name, "ggml_backend_cuda_keep_warm_stop") == 0) {
         return (void *)ggml_backend_cuda_keep_warm_stop;
+    }
+    if (strcmp(name, "ggml_cuda_nano_mmid2_fire_count") == 0) {
+        return (void *)ggml_cuda_nano_mmid2_fire_count;
+    }
+    if (strcmp(name, "ggml_cuda_nano_mmid2_reset_fire_count") == 0) {
+        return (void *)ggml_cuda_nano_mmid2_reset_fire_count;
+    }
+    if (strcmp(name, "ggml_cuda_nano_mmid2_set_force") == 0) {
+        return (void *)ggml_cuda_nano_mmid2_set_force;
     }
     return nullptr;
 }
