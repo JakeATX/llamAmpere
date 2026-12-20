@@ -2092,6 +2092,11 @@ struct ggml_backend_cuda_context {
         int64_t concurrent_event_forks     = 0; // [NANO-CLIMB Unit B] concurrent-stream fork launches executed by this context
         int64_t cuda_graph_share_attaches = 0;
         int64_t cuda_graph_capture_failures = 0;
+        int64_t hc_fuse_wmrn   = 0;         // [NANO-HC-FUSE] fused write_add + next_mix + read + rms_norm + mul
+        int64_t hc_fuse_wrn    = 0;         // [NANO-HC-FUSE] fused write_add + read + rms_norm + mul
+        int64_t hc_fuse_rn     = 0;         // [NANO-HC-FUSE] fused read + rms_norm + mul
+        int64_t hc_fuse_wa     = 0;         // [NANO-HC-FUSE] fused write_add
+        int64_t hc_fuse_mix    = 0;         // [NANO-HC-FUSE] standalone 3x3 HC stream mix
     } fusion_stats;
     // Landing slots for paged-in experts. One slab per expert tensor, n_slots experts wide; the
     // address table is pointed at a slot instead of at the expert's home address once it is copied.
