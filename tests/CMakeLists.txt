@@ -957,6 +957,7 @@ llama_build_and_test(test-mtp-batch-draft.cpp) # batched multi-slot MTP chain pa
 llama_build_and_test(test-gdn-ingr-compact.cpp) # [#63] CPU always, the GPU when present
 llama_build_and_test(test-draft-vocab-hot.cpp)
 llama_build_and_test(test-draft-vocab-compact.cpp)
+llama_build_and_test(test-nano-draft-shortlist.cpp)
 llama_build_and_test(test-spec-tree-light.cpp) # TREELITE-b: leaf layout, leaf conv window graph (CPU), leaf pick
 llama_build_and_test(test-nmse-masked-inf.cpp)
 if (NOT LLAMA_USE_SYSTEM_GGML)

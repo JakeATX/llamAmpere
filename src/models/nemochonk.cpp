@@ -717,6 +717,9 @@ llama_model_nemochonk::graph_mtp::graph_mtp(const llm_graph_params & params) :
     cb(cur, "result_norm", -1);
     res->t_embd = cur;
 
-    res->t_logits = build_lora_mm(model.output, cur, model.output_s);
+    // draft-only vocabulary shortlist (LLAMA_NANO_DRAFT_SHORTLIST=<K|file> or explicit map);
+    // target verify graph always scores the full 262,144-token head so p/q stays exact
+    ggml_tensor * logits = build_draft_vocab_logits(model.output, model.output_s, cur);
+    res->t_logits = logits ? logits : build_lora_mm(model.output, cur, model.output_s);
     cb(res->t_logits, "result_output", -1);
 }
