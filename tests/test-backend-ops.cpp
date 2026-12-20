@@ -43049,6 +43049,9 @@ struct test_top_k_mask_packed_mrange : public test_case {
     const int64_t nb;
     const int64_t ns;
     const bool    bcast;
+    ggml_tensor * mrange_t = nullptr;
+    ggml_tensor * top_k_t  = nullptr;
+    ggml_tensor * out_t    = nullptr;
 
     std::string op_desc(ggml_tensor *) override { return "TOP_K_MASK_PACKED_MRANGE"; }
 
@@ -43064,17 +43067,49 @@ struct test_top_k_mask_packed_mrange : public test_case {
         : n_kv(n_kv), n_top(n_top), nb(nb), ns(ns), bcast(bcast) {}
 
     ggml_tensor * build_graph(ggml_context * ctx) override {
-        ggml_tensor * mrange = bcast
+        mrange_t = bcast
             ? ggml_new_tensor_4d(ctx, GGML_TYPE_I32, 2, 1, 1, 1)
             : ggml_new_tensor_4d(ctx, GGML_TYPE_I32, 2, nb, 1, ns);
-        ggml_set_name(mrange, "mrange");
+        ggml_set_name(mrange_t, "mrange");
 
-        ggml_tensor * top_k = ggml_new_tensor_4d(ctx, GGML_TYPE_I32, n_top, nb, 1, ns);
-        ggml_set_name(top_k, "top_k");
+        top_k_t = ggml_new_tensor_4d(ctx, GGML_TYPE_I32, n_top, nb, 1, ns);
+        ggml_set_name(top_k_t, "top_k");
 
-        ggml_tensor * out = ggml_top_k_mask_packed_mrange(ctx, mrange, top_k, n_kv);
-        ggml_set_name(out, "out");
-        return out;
+        out_t = ggml_top_k_mask_packed_mrange(ctx, mrange_t, top_k_t, n_kv);
+        ggml_set_name(out_t, "out");
+        return out_t;
+    }
+
+    bool verify_backend_result(ggml_backend_t) override {
+        if (!mrange_t || !top_k_t || !out_t) {
+            return false;
+        }
+        const int64_t n_words = n_kv / 32;
+        const int64_t n_rows  = nb * ns;
+        std::vector<int32_t>  mr((size_t) ggml_nelements(mrange_t));
+        std::vector<int32_t>  tk((size_t) ggml_nelements(top_k_t));
+        std::vector<uint32_t> act((size_t) ggml_nelements(out_t));
+        ggml_backend_tensor_get(mrange_t, mr.data(),  0, ggml_nbytes(mrange_t));
+        ggml_backend_tensor_get(top_k_t,  tk.data(),  0, ggml_nbytes(top_k_t));
+        ggml_backend_tensor_get(out_t,    act.data(), 0, ggml_nbytes(out_t));
+
+        std::vector<uint32_t> ref((size_t) n_rows * (size_t) n_words, 0u);
+        for (int64_t ir = 0; ir < n_rows; ++ir) {
+            const int64_t i1 = ir % nb;
+            const int64_t i3 = ir / nb;
+            const int64_t m_idx = (i3 % mrange_t->ne[3]) * mrange_t->ne[1] + (i1 % mrange_t->ne[1]);
+            const int32_t lo = std::max<int32_t>(0, std::min<int32_t>((int32_t) n_kv, mr[(size_t) m_idx * 2 + 0]));
+            const int32_t hi = std::max<int32_t>(lo, std::min<int32_t>((int32_t) n_kv, mr[(size_t) m_idx * 2 + 1]));
+            uint32_t * rrow = ref.data() + (size_t) ir * (size_t) n_words;
+            const int32_t * trow = tk.data() + (size_t) ir * (size_t) n_top;
+            for (int64_t j = 0; j < n_top; ++j) {
+                const int32_t p = trow[j];
+                if (p >= lo && p < hi) {
+                    rrow[p >> 5] |= (1u << (uint32_t) (p & 31));
+                }
+            }
+        }
+        return std::memcmp(ref.data(), act.data(), ref.size() * sizeof(uint32_t)) == 0;
     }
 
     void initialize_tensors(ggml_context * ctx) override {
@@ -43239,11 +43274,18 @@ struct test_lightning_indexer_mrange_radix_topk : public test_case {
     const int64_t n_tok;
     const int64_t n_top_k;
     const int64_t pos0;
+    ggml_tensor * k_t      = nullptr;
+    ggml_tensor * mrange_t = nullptr;
+    ggml_tensor * out_t    = nullptr;
 
     std::string op_desc(ggml_tensor *) override { return "LID_MRANGE_RADIX_TOPK"; }
 
     std::string vars() override {
         return VARS_TO_STR4(n_kv, n_tok, n_top_k, pos0);
+    }
+
+    bool run_whole_graph() override {
+        return true;
     }
 
     double max_err() override {
@@ -43255,20 +43297,61 @@ struct test_lightning_indexer_mrange_radix_topk : public test_case {
 
     ggml_tensor * build_graph(ggml_context * ctx) override {
         ggml_tensor * q = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, 128, 4, n_tok, 1);
-        ggml_tensor * k = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, 128, 1, n_kv,  1);
+        k_t             = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, 128, 1, n_kv,  1);
         ggml_tensor * w = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, 4, n_tok, 1, 1);
-        ggml_tensor * m = ggml_new_tensor_4d(ctx, GGML_TYPE_I32, 2, n_tok, 1, 1);
+        mrange_t        = ggml_new_tensor_4d(ctx, GGML_TYPE_I32, 2, n_tok, 1, 1);
         ggml_set_name(q, "q");
-        ggml_set_name(k, "k");
+        ggml_set_name(k_t, "k");
         ggml_set_name(w, "w");
-        ggml_set_name(m, "mrange");
+        ggml_set_name(mrange_t, "mrange");
 
-        ggml_tensor * sc = ggml_lightning_indexer(ctx, q, k, w, m);
+        ggml_tensor * sc = ggml_lightning_indexer(ctx, q, k_t, w, mrange_t);
         ggml_tensor * tk = ggml_top_k(ctx, sc, (int) n_top_k);
         ggml_top_k_radix_hint(tk);
-        ggml_tensor * out = ggml_top_k_mask_packed_mrange(ctx, m, tk, n_kv);
-        ggml_set_name(out, "out");
-        return out;
+        out_t = ggml_top_k_mask_packed_mrange(ctx, mrange_t, tk, n_kv);
+        ggml_set_name(out_t, "out");
+        return out_t;
+    }
+
+    bool verify_backend_result(ggml_backend_t) override {
+        if (!k_t || !mrange_t || !out_t) {
+            return false;
+        }
+        const int64_t n_words = n_kv / 32;
+        std::vector<float>    k_vals((size_t) ggml_nelements(k_t));
+        std::vector<int32_t>  mr((size_t) n_tok * 2);
+        std::vector<uint32_t> act((size_t) n_tok * (size_t) n_words);
+        ggml_backend_tensor_get(k_t,      k_vals.data(), 0, ggml_nbytes(k_t));
+        ggml_backend_tensor_get(mrange_t, mr.data(),     0, ggml_nbytes(mrange_t));
+        ggml_backend_tensor_get(out_t,    act.data(),    0, ggml_nbytes(out_t));
+
+        std::vector<uint32_t> ref((size_t) n_tok * (size_t) n_words, 0u);
+        std::vector<int32_t>  idx;
+        for (int64_t tok = 0; tok < n_tok; ++tok) {
+            const int32_t lo = std::max<int32_t>(0, std::min<int32_t>((int32_t) n_kv, mr[(size_t) tok * 2 + 0]));
+            const int32_t hi = std::max<int32_t>(lo, std::min<int32_t>((int32_t) n_kv, mr[(size_t) tok * 2 + 1]));
+            uint32_t * rrow = ref.data() + (size_t) tok * (size_t) n_words;
+            const int32_t span = hi - lo;
+            if (span <= n_top_k) {
+                for (int32_t c = lo; c < hi; ++c) {
+                    rrow[c >> 5] |= (1u << (uint32_t) (c & 31));
+                }
+            } else {
+                idx.resize((size_t) span);
+                std::iota(idx.begin(), idx.end(), lo);
+                auto cmp = [&](int32_t a, int32_t b) {
+                    const float sa = k_vals[(size_t) a * 128];
+                    const float sb = k_vals[(size_t) b * 128];
+                    return sa != sb ? sa > sb : a < b;
+                };
+                std::nth_element(idx.begin(), idx.begin() + (size_t) n_top_k, idx.end(), cmp);
+                for (int64_t j = 0; j < n_top_k; ++j) {
+                    const int32_t p = idx[(size_t) j];
+                    rrow[p >> 5] |= (1u << (uint32_t) (p & 31));
+                }
+            }
+        }
+        return std::memcmp(ref.data(), act.data(), ref.size() * sizeof(uint32_t)) == 0;
     }
 
     void initialize_tensors(ggml_context * ctx) override {
@@ -43284,7 +43367,6 @@ struct test_lightning_indexer_mrange_radix_topk : public test_case {
                 ggml_backend_tensor_set(t, data.data(), 0, data.size() * sizeof(float));
             } else if (strcmp(t->name, "k") == 0) {
                 std::vector<float> data((size_t) ggml_nelements(t), 0.0f);
-                // Distinct integer-representable F16 values in dim 0 (0.25 * (idx % 4096) + ...)
                 std::mt19937 rng(0x1D50u);
                 std::vector<int32_t> perm((size_t) n_kv);
                 std::iota(perm.begin(), perm.end(), 0);
