@@ -137,13 +137,14 @@ effectiveStdenv.mkDerivation (finalAttrs: {
   webui = buildNpmPackage {
     pname = "webui";
     version = llamaVersion;
-    src = lib.cleanSource ../../tools/ui;
+    src = lib.cleanSource ../../ui;
+    sourceRoot = "source/apps/chat";
 
     nativeBuildInputs = [
       nodejs
     ];
 
-    npmDepsHash = "sha256-0OJIueUN5oD/V2NtVcXTiRW59u2tJIG3OxW8aJ8JDBY=";
+    npmDepsHash = "sha256-DTRhawes52okfj8z8F5fhrU7KeAOUoxyAcb1xaaRyiw=";
 
     installPhase = ''
       LLAMA_UI_OUT_DIR=$out npm run build --offline
@@ -151,8 +152,8 @@ effectiveStdenv.mkDerivation (finalAttrs: {
   };
 
   postPatch = lib.optionalString useWebUi ''
-    cp -r ${finalAttrs.webui} tools/ui/dist
-    chmod -R u+w tools/ui/dist
+    cp -r ${finalAttrs.webui} ui/apps/chat/dist
+    chmod -R u+w ui/apps/chat/dist
   '';
 
   # With PR#6015 https://github.com/ggml-org/llama.cpp/pull/6015,
