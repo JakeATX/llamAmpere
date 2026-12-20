@@ -404,6 +404,9 @@ extern "C" {
     GGML_API size_t                     ggml_backend_sched_get_buffer_size(ggml_backend_sched_t sched, ggml_backend_t backend);
     // Adopt the donor scheduler's compute buffers (same backends and buffer types); the two schedulers must never compute concurrently
     GGML_API bool                       ggml_backend_sched_set_donor(ggml_backend_sched_t sched, ggml_backend_sched_t donor);
+    // Keep host compute buffers private when sharing a donor so CPU input writes cannot race an in-flight donor graph
+    GGML_API bool                       ggml_backend_sched_set_donor_skip_host(ggml_backend_sched_t sched, bool skip_host);
+    GGML_API bool                       ggml_backend_sched_shares_host_buffer(ggml_backend_sched_t sched);
     // Bind caller-owned compute storage after reset. Oversized graphs fail; NULL restores normal allocation.
     // The buffer and its parent must outlive the binding and all submitted work.
     GGML_API bool                       ggml_backend_sched_set_buffer(ggml_backend_sched_t sched, ggml_backend_t backend, ggml_backend_buffer_t buffer);

@@ -534,6 +534,7 @@ struct ggml_gallocr {
     struct vbuffer ** buffers; // [n_buffers]
     ggml_backend_buffer_t * external_buffers; // [n_buffers], caller-owned
     struct ggml_gallocr * donor; // optional: adopt this allocator's buffers when they are large enough
+    bool donor_skip_host; // when true, keep host compute buffers private even when sharing a donor
     uint64_t epoch; // bumped when a recipient replaces this allocator's buffers (grown donor): its allocated graphs are stale
     bool epoch_on_realloc; // fork ROUNDPREP: also bump the epoch when this allocator replaces its own buffers (plan slots)
     struct ggml_dyn_tallocr ** buf_tallocs; // [n_buffers]
@@ -737,6 +738,12 @@ void ggml_gallocr_set_donor(ggml_gallocr_t galloc, ggml_gallocr_t donor) {
         }
     }
     galloc->donor = donor;
+}
+
+void ggml_gallocr_set_donor_skip_host(ggml_gallocr_t galloc, bool skip_host) {
+    if (galloc != NULL) {
+        galloc->donor_skip_host = skip_host;
+    }
 }
 
 uint64_t ggml_gallocr_get_epoch(ggml_gallocr_t galloc) {
@@ -1252,7 +1259,8 @@ static bool ggml_gallocr_reserve_buffers_impl(ggml_gallocr_t galloc) {
             }
             ggml_vbuffer_free(galloc->buffers[i]);
             galloc->buffers[i] = NULL;
-            if (galloc->donor != NULL && galloc->donor->buffers[i] != NULL && !galloc->donor->buffers[i]->borrowed) {
+            if (galloc->donor != NULL && galloc->donor->buffers[i] != NULL && !galloc->donor->buffers[i]->borrowed &&
+                    !(galloc->donor_skip_host && ggml_backend_buft_is_host(galloc->bufts[i]))) {
                 // adopt the donor's buffer when every chunk is large enough (the graphs never run concurrently)
                 struct vbuffer * db = galloc->donor->buffers[i];
                 bool fits = true;

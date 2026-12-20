@@ -2628,6 +2628,34 @@ bool llm_graph_input_mem_hybrid_iswa_rel::can_reuse(const llm_graph_params & par
     return res;
 }
 
+static bool sampler_has_backend_set_input(llama_sampler * smpl) {
+    if (!smpl || !smpl->iface || !smpl->iface->backend_set_input) {
+        return false;
+    }
+    if (llama_sampler_chain_get(smpl, -1) != nullptr) {
+        const int32_t n = llama_sampler_chain_n(smpl);
+        for (int32_t i = 0; i < n; ++i) {
+            if (sampler_has_backend_set_input(llama_sampler_chain_get(smpl, i))) {
+                return true;
+            }
+        }
+        return false;
+    }
+    return true;
+}
+
+bool llm_graph_input_sampling::sync_before_set_inputs() const {
+    if (!row_inputs.empty() || shard_offs != nullptr) {
+        return true;
+    }
+    for (const auto & entry : samplers) {
+        if (sampler_has_backend_set_input(entry.second)) {
+            return true;
+        }
+    }
+    return false;
+}
+
 void llm_graph_input_sampling::set_input(const llama_ubatch * ubatch) {
     // set the inputs only for the active samplers in the current ubatch
     std::unordered_set<llama_seq_id> active_samplers;

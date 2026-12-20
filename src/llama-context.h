@@ -375,7 +375,10 @@ struct llama_context {
             bool prefill_interrupted, bool grammar_or_mask_changed, bool vocab_or_sampler_changed,
             int32_t * out_sample_idx);
     void mtp_ahead_discard(int32_t miss_reason);
-    void mtp_ahead_invalidate_carry() { mtp_ahead.carry_h_valid = false; }
+    void mtp_ahead_invalidate_carry() {
+        mtp_ahead.carry_h_valid = false;
+        mtp_ahead.carry_h_pos   = -1;
+    }
     void mtp_ahead_log_stats(bool force) const;
     bool mtp_ahead_ensure_mask(const llama_memory_context_i * mctx);
     bool mtp_ahead_prep_launch(const llama_memory_context_i * mctx);
@@ -979,6 +982,7 @@ private:
         bool active          = false; // true only while draft-ahead decode() is building/submitting on stream_dft
         bool in_flight       = false; // true while GPU draft-ahead is executing or waiting to be consumed/discarded
         bool carry_h_valid   = false;
+        llama_pos carry_h_pos = -1;   // verify base_pos for which t_carry_h holds h[base_pos - 1]
         bool has_embd_gather = false;
         bool tok_embd_host   = false;
         llama_context * tgt  = nullptr;

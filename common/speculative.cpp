@@ -4867,6 +4867,9 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
         int32_t n_keep = 0;
         llama_mtp_ingraph_end(ctx_tgt, ok, ok ? pending_h[seq_id].data() : nullptr, &n_skip, &n_keep);
         if (ok) {
+            if (draft_ahead_on) {
+                llama_mtp_ahead_invalidate_carry(params.ctx_dft);
+            }
             verify_h_rows[seq_id] = 0;
             verify_h_beg[seq_id] = -1;
             if (use_dev_h_nextn) {
@@ -5062,6 +5065,10 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
             if (!flush_ahead_fallback(pos_lim)) {
                 return false;
             }
+        }
+        if (draft_ahead_on) {
+            // Non-in-flight process_range() updates pending_h on host (prompt, checkpoint restore, forced token, etc.).
+            llama_mtp_ahead_invalidate_carry(ctx_dft);
         }
         if (skip_call) {
             // carry only (below)

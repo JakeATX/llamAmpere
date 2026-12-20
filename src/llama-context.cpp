@@ -5629,7 +5629,14 @@ void llama_context::sched_reserve(bool suspend_prompt_cache) {
     if (cparams.ctx_type == LLAMA_CONTEXT_TYPE_MTP && compute_peer != nullptr && compute_peer->sched) {
         if (!ggml_backend_sched_set_donor(sched.get(), compute_peer->sched.get())) {
             LLAMA_LOG_WARN("%s: could not share compute buffers with the peer context\n", __func__);
-        } else if (const char * env = getenv("LLAMA_SHARED_POOL"); env == nullptr || env[0] != '0') {
+        } else {
+            if (ggml_mtp_draft_ahead_enabled()) {
+                // Keep host compute buffers (e.g. CUDA_Host inputs: k_idxs, v_idxs, s_copy, out_ids) private so
+                // draft-ahead CPU set_inputs() never overwrites an in-flight target verify graph's host inputs.
+                // Device VRAM compute buffers stay shared (0 MiB extra VRAM).
+                ggml_backend_sched_set_donor_skip_host(sched.get(), true);
+            }
+            if (const char * env = getenv("LLAMA_SHARED_POOL"); env == nullptr || env[0] != '0') {
             // [FIT12 overhead] also share the backends' scratch pools (op temporaries outside the compute buffer):
             // the two contexts already synchronize each other before every compute, so one pool serves both and its
             // high-water mark is the larger of the two instead of the sum. Default on; LLAMA_SHARED_POOL=0 opts out.
@@ -5657,6 +5664,7 @@ void llama_context::sched_reserve(bool suspend_prompt_cache) {
                         break;
                     }
                 }
+            }
             }
         }
     }
@@ -9640,6 +9648,7 @@ bool llama_context::mtp_ahead_init(llama_context & target) {
     ah.has_embd_gather = has_gather;
     ah.tok_embd_host   = tok_is_host;
     ah.carry_h_valid   = false;
+    ah.carry_h_pos     = -1;
     ah.in_flight       = false;
     ah.active          = false;
     ah.failed          = false;
@@ -9867,7 +9876,7 @@ bool llama_context::mtp_ahead_launch(llama_context & target, const float * host_
     if (!mem_hyb->ahead_can_stage(src.seq_id, src.base_pos, n_rows)) {
         return false;
     }
-    if (!ah.carry_h_valid) {
+    if (!ah.carry_h_valid || ah.carry_h_pos != src.base_pos) {
         if (!host_carry_h) {
             return false;
         }
@@ -9877,6 +9886,7 @@ bool llama_context::mtp_ahead_launch(llama_context & target, const float * host_
             ggml_backend_tensor_set(ah.t_carry_h, host_carry_h, 0, nbytes);
         }
         ah.carry_h_valid = true;
+        ah.carry_h_pos   = src.base_pos;
     }
 
     ah.seq_id       = src.seq_id;
@@ -9988,6 +9998,7 @@ bool llama_context::mtp_ahead_try_consume(llama_seq_id seq_id, int32_t actual_ac
     const ggml_mtp_ahead_miss_reason reason = ggml_mtp_ahead_check_hit(pc, *ah.h_meta_pinned);
     if (reason != GGML_MTP_AHEAD_HIT) {
         ah.carry_h_valid   = false;
+        ah.carry_h_pos     = -1;
         mtp_feedback.valid = false;
         ah.n_misses++;
         if (reason >= 0 && reason < GGML_MTP_AHEAD_MISS_COUNT) {
@@ -9999,6 +10010,7 @@ bool llama_context::mtp_ahead_try_consume(llama_seq_id seq_id, int32_t actual_ac
 
     if (!mem_hyb->ahead_commit_rows(seq_id, ah.base_pos, n_keep_catchup, ah.scratch_cell, keep_draft_row, this)) {
         ah.carry_h_valid   = false;
+        ah.carry_h_pos     = -1;
         mtp_feedback.valid = false;
         ah.n_misses++;
         ah.n_miss_reasons[GGML_MTP_AHEAD_MISS_KV_DRIFT]++;
@@ -10015,6 +10027,7 @@ bool llama_context::mtp_ahead_try_consume(llama_seq_id seq_id, int32_t actual_ac
     src_carry.nb[1] = (size_t) n_embd_h * sizeof(float); src_carry.nb[2] = src_carry.nb[1]; src_carry.nb[3] = src_carry.nb[1];
     ggml_backend_tensor_copy_async(ah.backend, ah.backend, &src_carry, ah.t_carry_h);
     ah.carry_h_valid = true;
+    ah.carry_h_pos   = actual_draft_pos;
 
     // Seed sequential MTP device feedback (step i >= 1 when n_cap >= 2) with the draft step-0 output h_nextn.
     if (mtp_feedback.rows != nullptr && mtp_feedback.backend == ah.backend) {
@@ -10050,6 +10063,7 @@ void llama_context::mtp_ahead_discard(int32_t miss_reason) {
     }
     ah.in_flight       = false;
     ah.carry_h_valid   = false;
+    ah.carry_h_pos     = -1;
     mtp_feedback.valid = false;
     if (sched) {
         ggml_backend_sched_synchronize(sched.get());
@@ -10955,6 +10969,15 @@ build_graph:
             ink_b1_bind(res);
         }
 
+        if (mtp_ahead.active && compute_is_shared() && compute_peer->sched && compute_peer->sched_sync_pending) {
+            // Rare graph rebuild/realloc while sharing device compute buffers with ctx_tgt: drain peer first
+            // so donor buffer growth or allocator reallocation never races an in-flight target verify graph.
+            ggml_backend_sched_synchronize(compute_peer->sched.get());
+            compute_peer->sched_sync_pending = false;
+            compute_peer->ev_peer_compute_recorded = false;
+            compute_peer->ev_peer_h_nextn_only = false;
+        }
+
         if (!ggml_backend_sched_alloc_graph(sched.get(), gf)) {
             if (mtp_scratch_active) {
                 LLAMA_LOG_INFO("%s: MTP KV scratch no longer fits; retrying with serialized compute\n", __func__);
@@ -11097,6 +11120,10 @@ build_graph:
             need_sync_before_set_inputs = true;
             break;
         }
+    }
+    if (mtp_ahead.active && compute_is_shared() && ggml_backend_sched_shares_host_buffer(sched.get())) {
+        // Safety fallback: if a host compute buffer is ever shared with the donor, drain peer before CPU writes.
+        need_sync_before_set_inputs = true;
     }
     if (need_sync_before_set_inputs) {
         if (sched_sync_pending && !mtp_pipe.pending && !(mtp_pipe.active && mtp_feedback.use_previous)) {
