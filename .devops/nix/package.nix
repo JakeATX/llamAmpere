@@ -133,7 +133,6 @@ effectiveStdenv.mkDerivation (finalAttrs: {
     src = lib.cleanSource ../../.;
   };
 
-  # Builds the webui locally, taking care not to require updating any sha256 hash.
   webui = buildNpmPackage {
     pname = "webui";
     version = llamaVersion;
