@@ -3048,6 +3048,7 @@ struct llm_build_nemochonk_base : public llm_build_delta_net_base {
     llm_graph_input_nc_idx * build_inp_nc_idx(const llama_memory_hybrid_idx_context * mctx_hyb);
 
     ggml_tensor * cached_dsa_mask = nullptr;
+    ggml_tensor * gdp_tf_ctrl     = nullptr; // I32 [8, n_seqs]: per-step control block for LLAMA_M5_GDP_TAPEFOLD=1
 };
 
 struct llama_model_nemochonk : public llama_model_base {

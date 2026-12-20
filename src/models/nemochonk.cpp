@@ -26,6 +26,11 @@ static bool nc_gdp_fused_requested() {
     return e != nullptr && e[0] != '\0' && strcmp(e, "0") != 0;
 }
 
+static bool nc_gdp_tapefold_requested() {
+    const char * e = getenv("LLAMA_M5_GDP_TAPEFOLD");
+    return e != nullptr && e[0] != '\0' && strcmp(e, "0") != 0;
+}
+
 static bool nc_fuse_tail_enabled() {
     static const bool on = [] {
         const char * e = getenv("LLAMA_NANO_FUSE_TAIL");
@@ -103,6 +108,41 @@ public:
     const llama_memory_hybrid_idx_context * mctx;
     uint32_t n_kv = 0;
     bool narrow_requested = false;
+};
+
+// Per-step control input for LLAMA_M5_GDP_TAPEFOLD=1 (I32 [GGML_GDP_TF_CTRL_STRIDE, n_seqs]).
+// Keeps graph topology and CUDA graphs 100% static across varying accept lengths and ping-pong tape banks.
+class llm_graph_input_gdp_tapefold : public llm_graph_input_i {
+public:
+    llm_graph_input_gdp_tapefold(const llama_memory_recurrent_context * mctx, uint32_t n_seqs, uint32_t n_seq_tokens)
+        : mctx(mctx), n_seqs(n_seqs), n_seq_tokens(n_seq_tokens) {}
+    virtual ~llm_graph_input_gdp_tapefold() = default;
+
+    void set_input(const llama_ubatch * ubatch) override {
+        if (ctrl == nullptr || ctrl->buffer == nullptr || ubatch == nullptr) {
+            return;
+        }
+        std::vector<int32_t> host((size_t) ubatch->n_seqs * GGML_GDP_TF_CTRL_STRIDE, 0);
+        mctx->fill_gdp_tapefold_ctrl(host.data(), *ubatch);
+        ggml_backend_tensor_set(ctrl, host.data(), 0, host.size() * sizeof(int32_t));
+    }
+
+    bool can_reuse(const llm_graph_params & params) override {
+        const auto * mctx_hyb = static_cast<const llama_memory_hybrid_idx_context *>(params.mctx);
+        const auto * mctx_new = mctx_hyb ? mctx_hyb->get_recr() : nullptr;
+        if (mctx_new == nullptr || !mctx_new->is_gdp_tapefold_live()) {
+            return false;
+        }
+        mctx = mctx_new;
+        return params.ubatch.equal_seqs() &&
+               params.ubatch.n_seqs == n_seqs &&
+               params.ubatch.n_seq_tokens == n_seq_tokens;
+    }
+
+    ggml_tensor * ctrl = nullptr;
+    const llama_memory_recurrent_context * mctx = nullptr;
+    uint32_t n_seqs = 0;
+    uint32_t n_seq_tokens = 0;
 };
 
 void llama_model_nemochonk::load_arch_hparams(llama_model_loader & ml) {
@@ -186,16 +226,24 @@ void llama_model_nemochonk::load_arch_hparams(llama_model_loader & ml) {
 
     // the fused linear-attention op keeps a 128 x 64 state per head instead of the padded 128 x 128; the choice sizes the
     // recurrent cache rows, so it is made here and not per graph
-    hparams.ssm_gdp_fused = nc_gdp_fused_requested();
+    hparams.ssm_gdp_tapefold = nc_gdp_tapefold_requested();
+    hparams.ssm_gdp_fused    = nc_gdp_fused_requested() || hparams.ssm_gdp_tapefold;
     if (hparams.ssm_gdp_fused) {
         if (split_mode() == LLAMA_SPLIT_MODE_TENSOR) {
-            throw std::runtime_error("LLAMA_M5_GDP_FUSED=1 does not support -sm tensor (layer split only)");
+            throw std::runtime_error(hparams.ssm_gdp_tapefold
+                    ? "LLAMA_M5_GDP_TAPEFOLD=1 does not support -sm tensor (layer split only)"
+                    : "LLAMA_M5_GDP_FUSED=1 does not support -sm tensor (layer split only)");
         }
 #ifdef LLAMA_M5_HAVE_GDP_NET
-        LLAMA_LOG_INFO("%s: [M5-PORT] LLAMA_M5_GDP_FUSED=1: fused gdp_net linear attention, recurrent state %u x %u x %u per layer\n",
-                __func__, hparams.ssm_d_state, hparams.ssm_d_inner/hparams.ssm_n_group, hparams.ssm_n_group);
+        if (hparams.ssm_gdp_tapefold) {
+            LLAMA_LOG_INFO("%s: [GDP-TAPEFOLD] LLAMA_M5_GDP_TAPEFOLD=1: deferred tape-fold + SMEM-fused GDP, 1-plane state %u x %u x %u per layer (max_tape=%d)\n",
+                    __func__, hparams.ssm_d_state, hparams.ssm_d_inner/hparams.ssm_n_group, hparams.ssm_n_group, GGML_GDP_TAPE_MAX_TOK);
+        } else {
+            LLAMA_LOG_INFO("%s: [M5-PORT] LLAMA_M5_GDP_FUSED=1: fused gdp_net linear attention, recurrent state %u x %u x %u per layer\n",
+                    __func__, hparams.ssm_d_state, hparams.ssm_d_inner/hparams.ssm_n_group, hparams.ssm_n_group);
+        }
 #else
-        throw std::runtime_error("LLAMA_M5_GDP_FUSED=1 needs a build with ggml_gdp_net (define LLAMA_M5_HAVE_GDP_NET)");
+        throw std::runtime_error("LLAMA_M5_GDP_FUSED / LLAMA_M5_GDP_TAPEFOLD needs a build with ggml_gdp_net (define LLAMA_M5_HAVE_GDP_NET)");
 #endif
     }
 }
@@ -691,6 +739,34 @@ ggml_tensor * llm_build_nemochonk_base::build_gdp(llm_graph_input_rs * inp, ggml
     const int64_t channels = h*(d + r*(d + v));
     GGML_ASSERT(ubatch.equal_seqs() && t*s == n_tokens);
 
+#ifdef LLAMA_M5_HAVE_GDP_NET
+    // [GDP-TAPEFOLD] Single-kernel SMEM-fused deferred tape-folding path for verify/decode (1 <= T <= 8).
+    // Eliminates concat, conv snapshot writes, ssm_conv, silu, q/k L2Norm, gate elementwise ops, state snapshots,
+    // rollback copies, and post-GDP gated RMSNorm launches (0 extra prefill allocation; T > 8 falls through below).
+    if (gdp_tf_ctrl != nullptr && hparams.ssm_gdp_tapefold && inp->mctx->get_gdp_tapefold() &&
+            t >= 1 && t <= GGML_GDP_TAPE_MAX_TOK &&
+            inp->mctx->get_gdp_tape_l(il) != nullptr && inp->mctx->get_gdp_params_l(il) != nullptr) {
+        auto * raw_q     = build_lora_mm(l.wq, x);
+        auto * raw_k     = build_lora_mm(l.wk, x);
+        auto * raw_v     = build_lora_mm(l.wv, x);
+        auto * raw_beta  = build_lora_mm(l.ssm_beta, x);
+        auto * raw_alpha = build_lora_mm(l.ssm_alpha, x);
+        auto * raw_wg    = build_lora_mm(l.wg, x);
+
+        auto * out_tf = ggml_gdp_net_tapefold(ctx0,
+                inp->mctx->get_s_l(il),
+                inp->mctx->get_r_l(il),
+                inp->mctx->get_gdp_tape_l(il),
+                l.ssm_conv1d,
+                gdp_tf_ctrl,
+                inp->mctx->get_gdp_params_l(il),
+                raw_q, raw_k, raw_v, raw_beta, raw_alpha, raw_wg,
+                h, d, v, r, t, GGML_GDP_TAPE_MAX_TOK,
+                1e-6f, hparams.f_norm_rms_eps, hparams.ssm_decay_min);
+        return build_lora_mm(l.wo, out_tf);
+    }
+#endif
+
     // q, k (r per token), v (r per token) in one conv; the converter put the updates of k, v and beta update-major
     auto * qkv = ggml_concat(ctx0, build_lora_mm(l.wq, x), build_lora_mm(l.wk, x), 0);
     qkv = ggml_concat(ctx0, qkv, build_lora_mm(l.wv, x), 0);
@@ -724,8 +800,9 @@ ggml_tensor * llm_build_nemochonk_base::build_gdp(llm_graph_input_rs * inp, ggml
         // with default GGML_CUDA_GDN_CHUNKED=1 the unfused path switches to FP16 chunked tensor-core MMA at t >= 22.
         // the memory decides how many groups this ubatch writes: min(t, K), or fewer under the ring layout / LLAMA_RS_KEEP_BASE
         // (inp->n_written, the number of destination rows of rs_wr per sequence), as build_recurrent_attn_upd does
+        const bool tf_prefill_1plane = inp->mctx->get_gdp_tapefold();
         const int64_t K = (int64_t) cparams.n_rs_seq + 1;
-        const int64_t n_written = inp->rs_wr != nullptr ? (int64_t) inp->n_written : std::min<int64_t>(t, K);
+        const int64_t n_written = tf_prefill_1plane ? 1 : (inp->rs_wr != nullptr ? (int64_t) inp->n_written : std::min<int64_t>(t, K));
         GGML_ASSERT(n_written >= 1 && n_written <= t);
         auto * state = ggml_reshape_4d(ctx0, build_rs(inp, states, hparams.n_embd_s(il), s), d, v, h, s);
         auto * res_g = ggml_gdp_net(ctx0,
@@ -738,7 +815,7 @@ ggml_tensor * llm_build_nemochonk_base::build_gdp(llm_graph_input_rs * inp, ggml
         out = ggml_cont(ctx0, out);
         const int64_t D = hparams.n_embd_s(il);
         auto * snaps = ggml_view_3d(ctx0, res_g, D, s, n_written, D*es, D*s*es, (size_t) n_tokens*v*h*es);
-        if (cparams.n_rs_seq == 0) {
+        if (cparams.n_rs_seq == 0 || tf_prefill_1plane) {
             ggml_build_forward_expand(gf, ggml_cpy(ctx0, snaps,
                     ggml_view_2d(ctx0, states, D, s, states->nb[1], inp->head_eff()*ggml_row_size(states->type, D))));
         } else {
@@ -784,6 +861,21 @@ llama_model_nemochonk::graph::graph(const llm_graph_params & params) :
     // the indexer cache sits next to the attention cache and shares its cells
     const auto * mctx_hyb = static_cast<const llama_memory_hybrid_idx_context *>(inp->mctx);
     auto * inp_idx = build_inp_nc_idx(mctx_hyb);
+
+    // [GDP-TAPEFOLD] Allocate shared per-step control input for T <= 8 verify/decode batches (0 prefill overhead)
+    const auto * mctx_recr = inp->get_recr() ? inp->get_recr()->mctx : nullptr;
+    const bool use_gdp_tf = hparams.ssm_gdp_tapefold && mctx_recr != nullptr && mctx_recr->get_gdp_tapefold() &&
+            ubatch.equal_seqs() && ubatch.n_seq_tokens >= 1 && ubatch.n_seq_tokens <= (uint32_t) GGML_GDP_TAPE_MAX_TOK &&
+            (is_reserve || mctx_recr->is_gdp_tapefold_live());
+    if (use_gdp_tf) {
+        auto inp_tf = std::make_unique<llm_graph_input_gdp_tapefold>(mctx_recr, ubatch.n_seqs, ubatch.n_seq_tokens);
+        inp_tf->ctrl = ggml_new_tensor_2d(ctx0, GGML_TYPE_I32, GGML_GDP_TF_CTRL_STRIDE, ubatch.n_seqs);
+        ggml_set_input(inp_tf->ctrl);
+        gdp_tf_ctrl = inp_tf->ctrl;
+        res->add_input(std::move(inp_tf));
+        // Keep s_copy allocated for llm_graph_input_rs::set_input even when all recurrent layers take tapefold
+        ggml_build_forward_expand(gf, inp->get_recr()->s_copy);
+    }
 
     // three residual streams, all starting from the embedding. Read: one scalar per stream, then the layer norm. Write: the
     // streams keep their own residual (a diagonal 3 x 3) plus the layer update scaled by one scalar per stream.

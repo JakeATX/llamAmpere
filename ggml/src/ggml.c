@@ -9318,11 +9318,175 @@ static bool gdp_net_check(
     return true;
 }
 
+int64_t ggml_gdp_tapefold_tape_elems_per_tok(int64_t H, int64_t D, int64_t Dv, int64_t R) {
+    if (H < 1 || D < 1 || Dv < 1 || R < 1) {
+        return 0;
+    }
+    int64_t kv_sum, r_kv, head_elems, tok_elems;
+    if (D > INT64_MAX - Dv) {
+        return 0;
+    }
+    kv_sum = D + Dv;
+    if (!gdp_mul(R, kv_sum, &r_kv) || r_kv > INT64_MAX - D) {
+        return 0;
+    }
+    const int64_t c_head = D + r_kv;
+    if (c_head > INT64_MAX - R - 1) {
+        return 0;
+    }
+    head_elems = c_head + R + 1;
+    if (!gdp_mul(H, head_elems, &tok_elems)) {
+        return 0;
+    }
+    return tok_elems;
+}
+
+static bool gdp_tf_f32_2d_rows_ok(const struct ggml_tensor * t, int64_t n0, int64_t n1) {
+    return t != NULL && t->type == GGML_TYPE_F32 &&
+           t->ne[0] == n0 && t->ne[1] == n1 && t->ne[2] == 1 && t->ne[3] == 1 &&
+           t->nb[0] == sizeof(float) && ggml_is_contiguous_rows(t) &&
+           t->nb[1] >= (size_t) n0 * sizeof(float) && (t->nb[1] % sizeof(float)) == 0 &&
+           gdp_aligned(t, sizeof(float));
+}
+
+static bool gdp_tf_f32_contig_2d(const struct ggml_tensor * t, int64_t n0, int64_t n1) {
+    return t != NULL && t->type == GGML_TYPE_F32 &&
+           t->ne[0] == n0 && t->ne[1] == n1 && t->ne[2] == 1 && t->ne[3] == 1 &&
+           ggml_is_contiguous(t) && gdp_aligned(t, sizeof(float));
+}
+
+static bool gdp_tapefold_check(
+        const struct ggml_tensor * state,
+        const struct ggml_tensor * conv_state,
+        const struct ggml_tensor * tape,
+        const struct ggml_tensor * conv_w,
+        const struct ggml_tensor * ctrl,
+        const struct ggml_tensor * lparams,
+        const struct ggml_tensor * raw_q,
+        const struct ggml_tensor * raw_k,
+        const struct ggml_tensor * raw_v,
+        const struct ggml_tensor * raw_beta,
+        const struct ggml_tensor * raw_alpha,
+        const struct ggml_tensor * raw_wg,
+        int64_t H, int64_t D, int64_t Dv, int64_t R, int64_t T, int64_t max_tape,
+        float l2_eps, float rms_eps, float decay_min,
+        int64_t out_ne[2]) {
+    if (H < 1 || H > 256 || D < 1 || D > 4096 || Dv < 1 || Dv > 4096 || R < 1 || R > 16) {
+        return false;
+    }
+    if (max_tape < 1 || max_tape > GGML_GDP_TAPE_MAX_TOK || T < 0 || T > max_tape) {
+        return false;
+    }
+    if (!isfinite(l2_eps) || l2_eps <= 0.0f || !isfinite(rms_eps) || rms_eps <= 0.0f || !isfinite(decay_min)) {
+        return false;
+    }
+    if (!state || !conv_state || !tape || !conv_w || !ctrl) {
+        return false;
+    }
+    if (ctrl->type != GGML_TYPE_I32 || ctrl->ne[0] != GGML_GDP_TF_CTRL_STRIDE ||
+            ctrl->ne[1] < 1 || ctrl->ne[1] > 65535 || ctrl->ne[2] != 1 || ctrl->ne[3] != 1 ||
+            !ggml_is_contiguous(ctrl) || !gdp_aligned(ctrl, sizeof(int32_t))) {
+        return false;
+    }
+    const int64_t S = ctrl->ne[1];
+    const int64_t mem_size = state->ne[1];
+    if (mem_size < 1 || mem_size > 65535) {
+        return false;
+    }
+
+    int64_t k_conv = conv_w->ne[0];
+    if (k_conv < 2 || k_conv > 16) {
+        return false;
+    }
+
+    int64_t d_dv, state_w, c_head, c_conv, conv_st_w, tape_tok, tape_w;
+    if (!gdp_mul(D, Dv, &d_dv) || !gdp_mul(d_dv, H, &state_w)) {
+        return false;
+    }
+    if (!gdp_mul(R, D + Dv, &c_head) || c_head > INT64_MAX - D) {
+        return false;
+    }
+    c_head += D;
+    if (!gdp_mul(H, c_head, &c_conv) || !gdp_mul(k_conv - 1, c_conv, &conv_st_w)) {
+        return false;
+    }
+    tape_tok = ggml_gdp_tapefold_tape_elems_per_tok(H, D, Dv, R);
+    if (tape_tok <= 0 || !gdp_mul(2 * max_tape, tape_tok, &tape_w)) {
+        return false;
+    }
+
+    if (!gdp_tf_f32_2d_rows_ok(state, state_w, mem_size) ||
+        !gdp_tf_f32_2d_rows_ok(conv_state, conv_st_w, mem_size) ||
+        !gdp_tf_f32_2d_rows_ok(tape, tape_w, mem_size) ||
+        !gdp_tf_f32_contig_2d(conv_w, k_conv, c_conv)) {
+        return false;
+    }
+
+    if (T == 0) {
+        if (lparams != NULL || raw_q != NULL || raw_k != NULL || raw_v != NULL ||
+            raw_beta != NULL || raw_alpha != NULL || raw_wg != NULL) {
+            return false;
+        }
+        out_ne[0] = 1;
+        out_ne[1] = 1;
+        return true;
+    }
+
+    int64_t N, d_h, d_h_r, dv_h, dv_h_r, h_r, lp_w, elems, bytes;
+    if (!gdp_mul(T, S, &N) || !gdp_mul(D, H, &d_h) || !gdp_mul(d_h, R, &d_h_r) ||
+        !gdp_mul(Dv, H, &dv_h) || !gdp_mul(dv_h, R, &dv_h_r) || !gdp_mul(H, R, &h_r) ||
+        dv_h > INT64_MAX - 2 * H) {
+        return false;
+    }
+    lp_w = dv_h + 2 * H;
+
+    if (!gdp_tf_f32_contig_2d(lparams, lp_w, 1) ||
+        !gdp_tf_f32_contig_2d(raw_q, d_h, N) ||
+        !gdp_tf_f32_contig_2d(raw_k, d_h_r, N) ||
+        !gdp_tf_f32_contig_2d(raw_v, dv_h_r, N) ||
+        !gdp_tf_f32_contig_2d(raw_beta, h_r, N) ||
+        !gdp_tf_f32_contig_2d(raw_alpha, H, N) ||
+        !gdp_tf_f32_contig_2d(raw_wg, dv_h, N)) {
+        return false;
+    }
+
+    if (!gdp_mul(dv_h, N, &elems) || !gdp_mul(elems, (int64_t) sizeof(float), &bytes) ||
+        (uint64_t) bytes > (uint64_t) SIZE_MAX) {
+        return false;
+    }
+    out_ne[0] = dv_h;
+    out_ne[1] = N;
+    return true;
+}
+
 bool ggml_gdp_net_valid(const struct ggml_tensor * op) {
     if (op == NULL || op->op != GGML_OP_GDP_NET || op->type != GGML_TYPE_F32) {
         return false;
     }
+    const int32_t mode = ggml_get_op_params_i32(op, 1);
     int64_t ne[2];
+    if (mode == GGML_GDP_MODE_TAPEFOLD) {
+        const int32_t max_tape = ggml_get_op_params_i32(op, 0);
+        const int32_t H        = ggml_get_op_params_i32(op, 2);
+        const int32_t D        = ggml_get_op_params_i32(op, 3);
+        const int32_t Dv       = ggml_get_op_params_i32(op, 4);
+        const int32_t R        = ggml_get_op_params_i32(op, 5);
+        const int32_t T        = ggml_get_op_params_i32(op, 6);
+        const float   l2_eps   = ggml_get_op_params_f32(op, 7);
+        const float   rms_eps  = ggml_get_op_params_f32(op, 8);
+        const float   dec_min  = ggml_get_op_params_f32(op, 9);
+        if (!gdp_tapefold_check(
+                op->src[0], op->src[1], op->src[2], op->src[3], op->src[4], op->src[5],
+                op->src[6], op->src[7], op->src[8], op->src[9], op->src[10], op->src[11],
+                H, D, Dv, R, T, max_tape, l2_eps, rms_eps, dec_min, ne)) {
+            return false;
+        }
+        return op->ne[0] == ne[0] && op->ne[1] == ne[1] && op->ne[2] == 1 && op->ne[3] == 1 &&
+               ggml_is_contiguous(op) && gdp_aligned(op, sizeof(float));
+    }
+    if (mode != GGML_GDP_MODE_STANDARD) {
+        return false;
+    }
     const int32_t n_snap = ggml_get_op_params_i32(op, 0);
     if (!gdp_net_check(op->src[0], op->src[1], op->src[2], op->src[3], op->src[4], op->src[5], op->src[6], n_snap, ne)) {
         return false;
@@ -9347,6 +9511,7 @@ struct ggml_tensor * ggml_gdp_net(
     struct ggml_tensor * result = ggml_new_tensor(ctx, GGML_TYPE_F32, 4, ne);
 
     ggml_set_op_params_i32(result, 0, (int32_t) n_snap);
+    ggml_set_op_params_i32(result, 1, GGML_GDP_MODE_STANDARD);
 
     result->op     = GGML_OP_GDP_NET;
     result->src[0] = q;
@@ -9359,8 +9524,69 @@ struct ggml_tensor * ggml_gdp_net(
     return result;
 }
 
+struct ggml_tensor * ggml_gdp_net_tapefold(
+        struct ggml_context * ctx,
+        struct ggml_tensor  * state,
+        struct ggml_tensor  * conv_state,
+        struct ggml_tensor  * tape,
+        struct ggml_tensor  * conv_w,
+        struct ggml_tensor  * ctrl,
+        struct ggml_tensor  * lparams,
+        struct ggml_tensor  * raw_q,
+        struct ggml_tensor  * raw_k,
+        struct ggml_tensor  * raw_v,
+        struct ggml_tensor  * raw_beta,
+        struct ggml_tensor  * raw_alpha,
+        struct ggml_tensor  * raw_wg,
+        int64_t               H,
+        int64_t               D,
+        int64_t               Dv,
+        int64_t               R,
+        int64_t               T,
+        int64_t               max_tape,
+        float                 l2_eps,
+        float                 rms_eps,
+        float                 decay_min) {
+    int64_t ne2[2];
+    GGML_ASSERT(gdp_tapefold_check(
+            state, conv_state, tape, conv_w, ctrl, lparams,
+            raw_q, raw_k, raw_v, raw_beta, raw_alpha, raw_wg,
+            H, D, Dv, R, T, max_tape, l2_eps, rms_eps, decay_min, ne2) &&
+            "ggml_gdp_net_tapefold: invalid shapes, types or strides");
+
+    const int64_t ne[4] = { ne2[0], ne2[1], 1, 1 };
+    struct ggml_tensor * result = ggml_new_tensor(ctx, GGML_TYPE_F32, 4, ne);
+
+    ggml_set_op_params_i32(result, 0, (int32_t) max_tape);
+    ggml_set_op_params_i32(result, 1, GGML_GDP_MODE_TAPEFOLD);
+    ggml_set_op_params_i32(result, 2, (int32_t) H);
+    ggml_set_op_params_i32(result, 3, (int32_t) D);
+    ggml_set_op_params_i32(result, 4, (int32_t) Dv);
+    ggml_set_op_params_i32(result, 5, (int32_t) R);
+    ggml_set_op_params_i32(result, 6, (int32_t) T);
+    ggml_set_op_params_f32(result, 7, l2_eps);
+    ggml_set_op_params_f32(result, 8, rms_eps);
+    ggml_set_op_params_f32(result, 9, decay_min);
+
+    result->op      = GGML_OP_GDP_NET;
+    result->src[0]  = state;
+    result->src[1]  = conv_state;
+    result->src[2]  = tape;
+    result->src[3]  = conv_w;
+    result->src[4]  = ctrl;
+    result->src[5]  = lparams;
+    result->src[6]  = raw_q;
+    result->src[7]  = raw_k;
+    result->src[8]  = raw_v;
+    result->src[9]  = raw_beta;
+    result->src[10] = raw_alpha;
+    result->src[11] = raw_wg;
+
+    return result;
+}
+
 void ggml_gdp_net_set_seq_len(struct ggml_tensor * gdp, struct ggml_tensor * lens) {
-    GGML_ASSERT(gdp->op == GGML_OP_GDP_NET);
+    GGML_ASSERT(gdp->op == GGML_OP_GDP_NET && ggml_get_op_params_i32(gdp, 1) == GGML_GDP_MODE_STANDARD);
     GGML_ASSERT(lens->type == GGML_TYPE_I32 && ggml_is_contiguous(lens) && gdp_aligned(lens, sizeof(int32_t)));
     GGML_ASSERT(ggml_nelements(lens) == gdp->src[5]->ne[3]);
     gdp->src[6] = lens;

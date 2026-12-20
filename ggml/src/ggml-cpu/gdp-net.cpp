@@ -1,4 +1,5 @@
 #include "gdp-net.h"
+#include "gdp-tapefold.h"
 
 #include "ggml-cpu-impl.h"
 #include "ggml-impl.h"
@@ -17,15 +18,27 @@ static int64_t gdp_work_floats(const ggml_tensor * dst) {
 }
 
 bool ggml_cpu_gdp_net_supports(const ggml_tensor * dst) {
+    if (dst != nullptr && dst->op == GGML_OP_GDP_NET &&
+            ggml_get_op_params_i32(dst, 1) == GGML_GDP_MODE_TAPEFOLD) {
+        return ggml_cpu_gdp_tapefold_supports(dst);
+    }
     return ggml_gdp_net_valid(dst); // the one shared validator (types, shapes, strides, lens, result size)
 }
 
 size_t ggml_cpu_gdp_net_work_size(const ggml_tensor * dst, int n_threads) {
+    if (dst != nullptr && dst->op == GGML_OP_GDP_NET &&
+            ggml_get_op_params_i32(dst, 1) == GGML_GDP_MODE_TAPEFOLD) {
+        return ggml_cpu_gdp_tapefold_work_size(dst, n_threads);
+    }
     GGML_ASSERT(ggml_gdp_net_valid(dst)); // D, Dv <= 4096 there: the scratch size below cannot overflow
     return (size_t) gdp_work_floats(dst) * sizeof(float) * (size_t) n_threads;
 }
 
 void ggml_cpu_gdp_net_compute(const ggml_compute_params * params, ggml_tensor * dst) {
+    if (ggml_get_op_params_i32(dst, 1) == GGML_GDP_MODE_TAPEFOLD) {
+        ggml_cpu_gdp_tapefold_compute(params, dst);
+        return;
+    }
     const ggml_tensor * src_q     = dst->src[0];
     const ggml_tensor * src_k     = dst->src[1];
     const ggml_tensor * src_v     = dst->src[2];

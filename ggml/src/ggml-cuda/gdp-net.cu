@@ -31,6 +31,7 @@
 // tests/gdp-net-host-emu.cpp includes this file with GDP_NET_HOST_EMU defined to run the kernel body on the host.
 #ifndef GDP_NET_HOST_EMU
 #include "gdp-net.cuh"
+#include "gdp-tapefold.cuh"
 #endif
 
 #include <algorithm>
@@ -336,6 +337,10 @@ bool ggml_cuda_gdp_net_supported(const ggml_tensor * op) {
     GGML_UNUSED(op);
     return false; // 32-lane warps assumed
 #else
+    if (op != nullptr && op->op == GGML_OP_GDP_NET &&
+            ggml_get_op_params_i32(op, 1) == GGML_GDP_MODE_TAPEFOLD) {
+        return ggml_cuda_gdp_tapefold_supported(op);
+    }
     // the shared validator: types, shapes, strides (multiples of 4 bytes), lens size, n_snap and T limits, result size.
     // T <= GGML_GDP_MAX_TOKENS_PER_SEQ (2^20) there keeps every int token counter and tile step in this kernel in range.
     if (!ggml_gdp_net_valid(op)) {
@@ -411,6 +416,11 @@ static void gdp_launch(ggml_backend_cuda_context & ctx, const ggml_tensor * dst,
 
 void ggml_cuda_gdp_net(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
     GGML_ASSERT(ggml_cuda_gdp_net_supported(dst));
+
+    if (ggml_get_op_params_i32(dst, 1) == GGML_GDP_MODE_TAPEFOLD) {
+        ggml_cuda_gdp_tapefold(ctx, dst);
+        return;
+    }
 
     const int64_t T     = dst->src[0]->ne[2] / dst->src[5]->ne[3];
     const bool    rank3 = gdp_rank3_env();

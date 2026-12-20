@@ -35,6 +35,8 @@ function(ggml_add_cpu_backend_variant_impl tag_name)
         ggml-cpu/exl3-buun.h
         ggml-cpu/gdp-net.cpp
         ggml-cpu/gdp-net.h
+        ggml-cpu/gdp-tapefold.cpp
+        ggml-cpu/gdp-tapefold.h
         ggml-cpu/m5-res.cpp
         ggml-cpu/m5-res.h
         ggml-cpu/m5-moe.cpp

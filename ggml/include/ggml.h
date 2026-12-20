@@ -3285,11 +3285,58 @@ extern "C" {
     #define GGML_GDP_MAX_SNAP 64            // n_snap
     #define GGML_GDP_MAX_TOKENS_PER_SEQ (1 << 20) // T
 
+    // Deferred tape-folding + single-kernel SMEM-fused GDP mode (op_params[1] on GGML_OP_GDP_NET).
+    // Strictly bounded to verify/decode batches (0 <= T <= max_tape <= GGML_GDP_TAPE_MAX_TOK); T == 0 is flush-only.
+    #define GGML_GDP_MODE_STANDARD       0
+    #define GGML_GDP_MODE_TAPEFOLD       1
+    #define GGML_GDP_TAPE_MAX_TOK        8
+    #define GGML_GDP_TF_CTRL_STRIDE      8
+    #define GGML_GDP_TF_FLAG_COMMIT_CUR  1
+    #define GGML_GDP_TF_FLAG_WRITE_TAPE  2
+
+    // Compact per-token tape float count across all H heads: H * (D + R * (D + Dv) + R + 1).
+    GGML_API int64_t ggml_gdp_tapefold_tape_elems_per_tok(int64_t H, int64_t D, int64_t Dv, int64_t R);
+
+    // Fused deferred tape-fold GDP op (GGML_OP_GDP_NET with mode == GGML_GDP_MODE_TAPEFOLD):
+    //   src[0]  = state       : F32 [D * Dv * H, mem_size]             (committed S_commit, updated in-place)
+    //   src[1]  = conv_state  : F32 [(K_conv - 1) * C_conv, mem_size]  (committed R_commit, updated in-place)
+    //   src[2]  = tape        : F32 [2 * max_tape * tape_tok, mem_size](2 ping-pong verify tape banks)
+    //   src[3]  = conv_w      : F32 [K_conv, C_conv]                   (causal depthwise conv1d weights)
+    //   src[4]  = ctrl        : I32 [GGML_GDP_TF_CTRL_STRIDE, S]       (per-seq control block)
+    //   src[5]  = lparams     : F32 [Dv * H + 2 * H]                   (ssm_norm, dt_b, ssm_a; NULL when T == 0)
+    //   src[6]  = raw_q       : F32 [D * H, N]                         (N = T * S; NULL when T == 0)
+    //   src[7]  = raw_k       : F32 [D * H * R, N]                     (NULL when T == 0)
+    //   src[8]  = raw_v       : F32 [Dv * H * R, N]                    (NULL when T == 0)
+    //   src[9]  = raw_beta    : F32 [H * R, N]                         (NULL when T == 0)
+    //   src[10] = raw_alpha   : F32 [H, N]                             (NULL when T == 0)
+    //   src[11] = raw_wg      : F32 [Dv * H, N]                        (NULL when T == 0)
+    // Result: F32 [Dv * H, N] gated-RMSNorm output when T > 0, or F32 [1] dummy when T == 0 (flush-only).
+    GGML_API struct ggml_tensor * ggml_gdp_net_tapefold(
+            struct ggml_context * ctx,
+            struct ggml_tensor  * state,
+            struct ggml_tensor  * conv_state,
+            struct ggml_tensor  * tape,
+            struct ggml_tensor  * conv_w,
+            struct ggml_tensor  * ctrl,
+            struct ggml_tensor  * lparams,
+            struct ggml_tensor  * raw_q,
+            struct ggml_tensor  * raw_k,
+            struct ggml_tensor  * raw_v,
+            struct ggml_tensor  * raw_beta,
+            struct ggml_tensor  * raw_alpha,
+            struct ggml_tensor  * raw_wg,
+            int64_t               H,
+            int64_t               D,
+            int64_t               Dv,
+            int64_t               R,
+            int64_t               T,
+            int64_t               max_tape,
+            float                 l2_eps,
+            float                 rms_eps,
+            float                 decay_min);
+
     // The one shape / type / stride / output-size check, used by the constructor and by every backend's supports_op
-    // (and so for nodes rebuilt from the wire): all six inputs present and F32, sizes consistent (lens, when given, is
-    // an I32 vector of exactly n_seqs), q/k/v rows contiguous with strides and offsets that are multiples of 4 bytes,
-    // beta/decay/state contiguous, n_snap in [1, GGML_GDP_MAX_SNAP], T <= GGML_GDP_MAX_TOKENS_PER_SEQ, the result
-    // shape equal to what the constructor builds, and no size computation overflowing.
+    // (and so for nodes rebuilt from the wire): validates both GGML_GDP_MODE_STANDARD and GGML_GDP_MODE_TAPEFOLD.
     GGML_API bool ggml_gdp_net_valid(const struct ggml_tensor * op);
 
     // TurboQuant Walsh-Hadamard Transform (O(d log d) rotation for KV cache compression)
