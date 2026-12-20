@@ -2826,7 +2826,11 @@ llama_context::llama_context(const llama_model & model, llama_context_params par
         const char * nano_ub_env_c = getenv("LLAMA_NANO_UB_DEFAULT");
         const bool nano_floor_off = nano_ub_env_c && nano_ub_env_c[0] && atoi(nano_ub_env_c) == 0;
         const bool is_nano_arch = llama_arch_is_nano(model.arch, model.hparams.indexer_n_head);
-        const bool moe_boot_cap_cand = !ink_rows_cap && moe_cap_on && !(is_nano_arch && nano_floor_off) &&
+        const bool is_frozen_moe_ship =
+                model.arch == LLM_ARCH_INKLING2 || model.arch == LLM_ARCH_INKLING2_LOOP ||
+                model.arch == LLM_ARCH_QWEN35MOE || model.arch == LLM_ARCH_QWEN4EXP;
+        const bool moe_boot_cap_cand = !ink_rows_cap && !is_frozen_moe_ship && moe_cap_on &&
+                !(is_nano_arch && nano_floor_off) && !cparams.op_offload &&
                 ubdefault && dynamic_ubatch && cparams.n_ubatch > 512 &&
                 cparams.ctx_type == LLAMA_CONTEXT_TYPE_DEFAULT && cparams.causal_attn &&
                 !cparams.embeddings && !cparams.training && !kv_stream_phase_arena.configured &&
@@ -14249,7 +14253,7 @@ uint32_t llama_context::ub_fit_rows(uint32_t rows, uint32_t floor, uint32_t n_to
                 const auto & hp = model.hparams;
                 uint32_t ff_max = 0;
                 for (uint32_t il = 0; il < hp.n_layer(); ++il) { ff_max = std::max(ff_max, hp.n_ff_exp(il)); }
-                const double per_row = 2.0 * (double) hp.n_expert_used_max() * ((double) hp.n_embd + (double) ff_max);
+                const double per_row = 4.0 * (double) hp.n_expert_used_max() * ((double) hp.n_embd + 2.0 * (double) ff_max);
                 ink_pool_extra = (size_t) (per_row * rows);
                 floor_ink_extra = (size_t) (per_row * floor);
             }

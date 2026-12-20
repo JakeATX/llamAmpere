@@ -953,12 +953,6 @@ static bool apply_env_entry_skipped(
     return false;
 }
 
-static bool arch_has_frozen_ship_row(const std::string & arch) {
-    return arch == "inkling2" || arch == "inkling2_loop" ||
-           arch == "qwen35" || arch == "qwen35moe" || arch == "qwen4exp" ||
-           arch == "nanbeige" || arch == "gemma4";
-}
-
 static void apply_capability_defaults(const common_params & params, const common_runtime_caps & caps) {
     if (ggml_defaults_legacy()) {
         return;
@@ -969,26 +963,27 @@ static void apply_capability_defaults(const common_params & params, const common
             env_by_table().insert(name);
         }
     };
-    // Preserve already-gated shipped model rows (inkling2, qwen35, qwen35moe, qwen4exp, nanbeige, gemma4)
-    // untouched by un-ablated cross-model Ampere/GPU-mask tweaks until each model passes its own ABBA gate.
-    const bool frozen_ship = arch_has_frozen_ship_row(caps.arch);
+    // Allow-list models whose Ampere/GPU-mask/HC-fuse/hist-topk capability defaults have been gated
+    // (nemochonk) so already-shipped models (including un-rowed deepseek41 and other DSA models) stay untouched
+    // until each passes its own ABBA + KLD gate.
+    const bool cap_arch_ok = (caps.arch == "nemochonk");
 
-    // Hardware-gated sm_86 Ampere bit-exact kernel defaults (nemochonk + new un-rowed models)
-    if (!frozen_ship && caps.all_sm86) {
+    // Hardware-gated sm_86 Ampere bit-exact kernel defaults
+    if (cap_arch_ok && caps.all_sm86) {
         set_if_unset("GGML_CUDA_AMP_EVICT_FIRST", "1");
         set_if_unset("GGML_CUDA_AMP_L2_SWIZZLE",  "1");
         set_if_unset("GGML_CUDA_AMP_QPTX",        "1");
     }
-    // Hardware-gated sm_80+ GPU causal/SWA mask (nemochonk + new un-rowed models; respects GGML_CUDA_GPU_MASK=0 alias)
-    if (!frozen_ship && caps.all_sm80_plus && !getenv("GGML_CUDA_GPU_MASK")) {
+    // Hardware-gated sm_80+ GPU causal/SWA mask (respects GGML_CUDA_GPU_MASK=0 alias)
+    if (cap_arch_ok && caps.all_sm80_plus && !getenv("GGML_CUDA_GPU_MASK")) {
         set_if_unset("LLAMA_NANO_GPU_MASK", "1");
     }
     // Model-capability-gated sm_80+ 3-stream hyper-connection fusion
-    if (caps.all_sm80_plus && caps.hc_streams == 3) {
+    if (cap_arch_ok && caps.all_sm80_plus && caps.hc_streams == 3) {
         set_if_unset("GGML_CUDA_NANO_HC_FUSE", "1");
     }
     // Model-capability-gated sm_80+ DSA histogram Top-K (excludes QSA clock-pool models with compress_ratios)
-    if (caps.all_sm80_plus && caps.indexer_top_k > 64 && !caps.has_compress_ratios) {
+    if (cap_arch_ok && caps.all_sm80_plus && caps.indexer_top_k > 64 && !caps.has_compress_ratios) {
         set_if_unset("GGML_CUDA_TOPK_HIST_DIRECT", "1");
     }
     // Model-capability-gated sm_80+ Householder-3 GDP tapefold (layer-split, single-slot only)

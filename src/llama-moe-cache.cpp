@@ -1333,7 +1333,7 @@ struct llama_moe_cache::impl {
         }
         og_early = early_eligible && early_req && has_parallel_moe_shortcut;
         if (og_early && moe_prefetch != 0 && !no_alloc) {
-            LLAMA_LOG_INFO("%s: [ONEGRAPH] exact early demand active and supersedes predictive ONEGRAPH-PF (--moe-prefetch %d); set LLAMA_MOE_OG_EARLY_DEMAND=0 to use predictive prefetch\n",
+            LLAMA_LOG_WARN("%s: [ONEGRAPH] exact early demand active and supersedes predictive ONEGRAPH-PF (--moe-prefetch %d); set LLAMA_MOE_OG_EARLY_DEMAND=0 to use predictive prefetch\n",
                     __func__, moe_prefetch);
         }
         if (og_early || og_verify) {

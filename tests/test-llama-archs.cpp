@@ -2,6 +2,7 @@
 #include "log.h"
 #include "ggml-backend.h"
 #include "ggml.h"
+#include "ggml-defaults.h"
 #include "gguf.h"
 #include "ggml-cpp.h"
 #include "llama.h"
@@ -2141,7 +2142,8 @@ static bool nanonarrow_cb(struct ggml_tensor * t, bool ask, void * user_data) {
     return true;
 }
 
-static int test_nemochonk_mtp_narrow_mode(const size_t seed, const float stdev, const uint32_t indexer_top_k, const char * mode_label) {
+static int test_nemochonk_mtp_narrow_mode(
+        const size_t seed, const float stdev, const uint32_t indexer_top_k, const bool sj_kvarn, const char * mode_label) {
     const char * env = std::getenv("LLAMA_NANO_MTP_NARROW");
     struct restore_env {
         bool present;
@@ -2165,6 +2167,11 @@ static int test_nemochonk_mtp_narrow_mode(const size_t seed, const float stdev, 
         ms.add_kv(LLM_KV_FEED_FORWARD_LENGTH, ff);
         ms.add_kv(LLM_KV_EXPERT_FEED_FORWARD_LENGTH, ff_exp);
         ms.add_kv(LLM_KV_ATTENTION_INDEXER_TOP_K, indexer_top_k);
+        if (sj_kvarn) {
+            ms.add_kv(LLM_KV_CONTEXT_LENGTH,          uint32_t(512));
+            ms.add_kv(LLM_KV_ATTENTION_KEY_LENGTH,    uint32_t(256));
+            ms.add_kv(LLM_KV_ATTENTION_VALUE_LENGTH,  uint32_t(256));
+        }
     }
     llama_model_ptr model = get_model(gguf_ctx.get(), nullptr, seed, stdev, {}, LLAMA_SPLIT_MODE_LAYER, nullptr, false, true);
     llama_context_params cp = llama_context_default_params();
@@ -2210,6 +2217,17 @@ static int test_nemochonk_mtp_narrow_mode(const size_t seed, const float stdev, 
         dp.ctx_type = LLAMA_CONTEXT_TYPE_MTP;
         dp.cb_eval = nanonarrow_cb;
         dp.cb_eval_user_data = &st;
+        if (sj_kvarn) {
+            dp.flash_attn_type       = LLAMA_FLASH_ATTN_TYPE_ENABLED;
+            dp.sj_kvarn_bits_k       = 4;
+            dp.sj_kvarn_bits_v       = 4;
+            dp.sj_kvarn_sink         = 64;
+            dp.sj_kvarn_tail         = 128;
+            dp.sj_kvarn_tail_max     = 0;
+            dp.sj_kvarn_body_type    = GGML_TYPE_F32;
+            dp.sj_kvarn_staging_type = GGML_TYPE_Q8_0;
+            dp.sj_kvarn_sink_type    = GGML_TYPE_COUNT;
+        }
         llama_context_ptr draft(llama_init_from_model(model.get(), dp));
         if (!draft) {
             throw std::runtime_error("failed to create the MTP context");
@@ -2276,21 +2294,23 @@ static int test_nemochonk_mtp_narrow_mode(const size_t seed, const float stdev, 
     };
 
     int rc = 0;
+    const bool def_narrow = !ggml_defaults_legacy();
     static const char * nextn_name[3] = { "masked", "unmasked", "off" };
     for (const int nextn : { 0, 1, 2 }) {
         const auto off = run("0", nextn);
         const auto on  = run("1", nextn);
-        const auto def = run(nullptr, nextn); // verify default-ON (unset) matches explicit =1
+        const auto def = run(nullptr, nextn); // default-ON unless LLAMA_DEFAULTS=legacy
         bool finite = !off.logits.empty() && off.logits.size() == on.logits.size() && def.logits.size() == on.logits.size();
         for (float x : on.logits) { finite &= std::isfinite(x); }
         const bool same = finite && std::memcmp(off.logits.data(), on.logits.data(), off.logits.size()*sizeof(float)) == 0 &&
                 std::memcmp(off.logits.data(), def.logits.data(), off.logits.size()*sizeof(float)) == 0;
         const bool same_cache = !off.states.empty() && off.states == on.states && off.states == def.states;
-        // masked or no nextn: the narrow graph must engage; an unmasked nextn reader keeps the full graph
-        const bool engaged_ok = off.n_attn > 0 && (nextn != 1 ? (on.n_attn == 0 && def.n_attn == 0) : (on.n_attn == off.n_attn && def.n_attn == off.n_attn));
+        // masked or no nextn: the narrow graph must engage when enabled; unmasked nextn reader keeps the full graph
+        const bool def_engaged_ok = (nextn != 1 && def_narrow) ? (def.n_attn == 0) : (def.n_attn == off.n_attn);
+        const bool engaged_ok = off.n_attn > 0 && (nextn != 1 ? (on.n_attn == 0) : (on.n_attn == off.n_attn)) && def_engaged_ok;
         const bool ok = same && same_cache && engaged_ok;
-        printf("nemochonk MTP narrow catch-up (%s, top_k=%u), nextn %s: %zu draft rows bit-identical %s, %zu cache states bit-identical %s, catch-up attention tensors off %" PRId64 " on %" PRId64 " def %" PRId64 " %s\n",
-                mode_label, indexer_top_k, nextn_name[nextn], off.logits.size()/n_vocab, same ? "yes" : "NO", off.states.size(), same_cache ? "yes" : "NO", off.n_attn, on.n_attn, def.n_attn, ok ? "OK" : "FAIL");
+        printf("nemochonk MTP narrow catch-up (%s, top_k=%u, sj=%d), nextn %s: %zu draft rows bit-identical %s, %zu cache states bit-identical %s, catch-up attention tensors off %" PRId64 " on %" PRId64 " def %" PRId64 " %s\n",
+                mode_label, indexer_top_k, (int) sj_kvarn, nextn_name[nextn], off.logits.size()/n_vocab, same ? "yes" : "NO", off.states.size(), same_cache ? "yes" : "NO", off.n_attn, on.n_attn, def.n_attn, ok ? "OK" : "FAIL");
         rc |= !ok;
     }
     run("0", 0, true);
@@ -2299,8 +2319,9 @@ static int test_nemochonk_mtp_narrow_mode(const size_t seed, const float stdev, 
 
 static int test_nemochonk_mtp_narrow(const size_t seed, const float stdev) {
     int rc = 0;
-    rc |= test_nemochonk_mtp_narrow_mode(seed, stdev, 8,  "sparse");
-    rc |= test_nemochonk_mtp_narrow_mode(seed, stdev, 64, "dense");
+    rc |= test_nemochonk_mtp_narrow_mode(seed, stdev, 8,   false, "sparse-f16");
+    rc |= test_nemochonk_mtp_narrow_mode(seed, stdev, 512, false, "dense-f16");
+    rc |= test_nemochonk_mtp_narrow_mode(seed, stdev, 8,   true,  "sparse-sjkvarn44");
     return rc;
 }
 
