@@ -161,10 +161,14 @@ LLAMA_API bool llama_mtp_pipe_stats(struct llama_context * draft, uint64_t * n_s
 // Chains a 1-CTA GPU prep kernel + MTP draft step 0 directly behind target GPU verification on the draft stream
 // (strictly in private scratch; never mutates committed KV cache or recurrent states), overlapping verify->host
 // bookkeeping with the next cycle's MTP forward pass.
+struct ggml_mtp_ahead_pq_input;
 LLAMA_API bool llama_mtp_ahead_init(struct llama_context * draft, struct llama_context * target);
 LLAMA_API bool llama_mtp_ahead_is_enabled(const struct llama_context * draft);
 LLAMA_API bool llama_mtp_ahead_arm_verify(struct llama_context * target, llama_seq_id seq_id, llama_pos base_pos,
         llama_token tok_0, const llama_token * draft_ids, int32_t n_draft);
+LLAMA_API bool llama_mtp_ahead_arm_verify_pq(struct llama_context * target, llama_seq_id seq_id, llama_pos base_pos,
+        llama_token tok_0, const llama_token * draft_ids, int32_t n_draft,
+        const struct ggml_mtp_ahead_pq_input * pq_in);
 LLAMA_API bool llama_mtp_ahead_launch(struct llama_context * draft, struct llama_context * target, const float * host_carry_h);
 LLAMA_API bool llama_mtp_ahead_in_flight(const struct llama_context * draft);
 LLAMA_API bool llama_mtp_ahead_try_consume(struct llama_context * draft, llama_seq_id seq_id,

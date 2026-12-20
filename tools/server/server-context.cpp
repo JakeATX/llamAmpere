@@ -13208,9 +13208,33 @@ private:
                             n_view == (int32_t) slot.spec_i_batch.size() &&
                             slot.spec_i_batch.front() == off &&
                             slot.spec_i_batch.back() == off + n_view - 1) {
-                        draft_ahead_armed = common_speculative_draft_ahead_arm_verify(
+                        ggml_mtp_ahead_pq_input pq_in = {};
+                        const int32_t n_d = (int32_t) slot.spec_draft.size();
+                        if (ggml_mtp_ahead_exact_pq_enabled() && slot.smpl &&
+                                n_d >= 1 && n_d <= GGML_MTP_AHEAD_MAX_DRAFT &&
+                                !slot.spec_draft_q.empty() && slot.spec_draft_q.size() <= slot.spec_draft.size() &&
+                                common_sampler_peek_pq_draws(slot.smpl.get(), pq_in.u_draws, n_d + 1)) {
+                            bool q_fit = true;
+                            for (size_t j = 0; j < slot.spec_draft_q.size(); ++j) {
+                                const auto & qj = slot.spec_draft_q[j];
+                                if ((int32_t) qj.size() > GGML_MTP_AHEAD_PQ_MAX_Q) {
+                                    q_fit = false;
+                                    break;
+                                }
+                                pq_in.q_len[j] = (int32_t) qj.size();
+                                for (size_t k = 0; k < qj.size(); ++k) {
+                                    pq_in.q_ids[j][k]   = (int32_t) qj[k].id;
+                                    pq_in.q_probs[j][k] = qj[k].p;
+                                }
+                            }
+                            if (q_fit) {
+                                pq_in.enabled = 1;
+                            }
+                        }
+                        draft_ahead_armed = common_speculative_draft_ahead_arm_verify_pq(
                                 spec.get(), slot.id, batch.view.tokens[0].pos[0],
-                                batch.view.tokens[0].id, slot.spec_draft.data(), (int32_t) slot.spec_draft.size());
+                                batch.view.tokens[0].id, slot.spec_draft.data(), n_d,
+                                pq_in.enabled ? &pq_in : nullptr);
                     }
                 }
                 ret = llama_process(ctx_tgt, LLAMA_PROCESS_TYPE_DECODE, batch.view.get());

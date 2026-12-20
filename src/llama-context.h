@@ -367,7 +367,8 @@ struct llama_context {
     bool mtp_ahead_init(llama_context & target);
     bool mtp_ahead_is_enabled() const { return mtp_ahead.enabled && !mtp_ahead.failed; }
     bool mtp_ahead_arm_verify(llama_seq_id seq_id, llama_pos base_pos, llama_token tok_0,
-            const llama_token * draft_ids, int32_t n_draft);
+            const llama_token * draft_ids, int32_t n_draft,
+            const ggml_mtp_ahead_pq_input * pq_in = nullptr);
     bool mtp_ahead_launch(llama_context & target, const float * host_carry_h);
     bool mtp_ahead_in_flight() const { return mtp_ahead.in_flight; }
     bool mtp_ahead_try_consume(llama_seq_id seq_id, int32_t actual_accepted, llama_token actual_anchor,
@@ -971,8 +972,14 @@ private:
         ggml_backend_t          backend = nullptr;
         ggml_context_ptr        ctx;
         ggml_backend_buffer_ptr buf;
-        ggml_tensor *           t_verify_ids = nullptr; // I32 [GGML_MTP_AHEAD_MAX_DRAFT + 1]
-        ggml_tensor *           t_verify_h   = nullptr; // F32 [n_embd, GGML_MTP_AHEAD_MAX_DRAFT + 1]
+        ggml_tensor *           t_verify_ids     = nullptr; // I32 [GGML_MTP_AHEAD_MAX_DRAFT + 1]
+        ggml_tensor *           t_verify_h       = nullptr; // F32 [n_embd, GGML_MTP_AHEAD_MAX_DRAFT + 1]
+        ggml_tensor *           t_verify_p_probs = nullptr; // F32 [GGML_MTP_AHEAD_PQ_MAX_K * (MAX_DRAFT + 1)] (when EXACT_PQ=1)
+        ggml_tensor *           t_verify_p_cands = nullptr; // I32 [GGML_MTP_AHEAD_PQ_MAX_K * (MAX_DRAFT + 1)] (when EXACT_PQ=1)
+        bool                    pq_captured      = false;
+        bool                    pq_armed         = false;
+        int32_t                 pq_k             = 0;
+        ggml_mtp_ahead_pq_input pq_host          = {};
         ggml_backend_event_ptr  ev_verify_done;
     } mtp_ahead_src;
     // GPU Tail Speculative Draft-Ahead private scratch & state on ctx_dft (LLAMA_MTP_DRAFT_AHEAD=1, default OFF)
@@ -985,6 +992,8 @@ private:
         llama_pos carry_h_pos = -1;   // verify base_pos for which t_carry_h holds h[base_pos - 1]
         bool has_embd_gather = false;
         bool tok_embd_host   = false;
+        bool exact_pq        = false; // true when LLAMA_MTP_AHEAD_EXACT_PQ=1
+        bool pq_active       = false; // true for current launch when exact p/q inputs are captured & uploaded
         llama_context * tgt  = nullptr;
         ggml_backend_t  backend = nullptr;
         ggml_context_ptr        ctx_scratch;
@@ -994,6 +1003,7 @@ private:
         ggml_tensor *           t_h        = nullptr; // F32 [n_embd, GGML_MTP_AHEAD_MAX_ROWS]
         ggml_tensor *           t_carry_h  = nullptr; // F32 [n_embd]
         ggml_tensor *           t_meta_dev = nullptr; // I32 [sizeof(ggml_mtp_ahead_meta) / 4]
+        ggml_tensor *           t_pq_in    = nullptr; // I32 [sizeof(ggml_mtp_ahead_pq_input) / 4] (when EXACT_PQ=1)
         ggml_context_ptr        ctx_mask;
         ggml_backend_buffer_ptr buf_mask;
         ggml_tensor *           t_mask     = nullptr; // F16 [mask_n_kv_cap, GGML_MTP_AHEAD_MAX_ROWS]
@@ -1006,8 +1016,10 @@ private:
                 const int32_t *, const float *, const float *,
                 const void *, bool,
                 ggml_tensor *, ggml_tensor *, ggml_tensor *, ggml_tensor *,
-                ggml_mtp_ahead_meta *, ggml_mtp_ahead_meta *) = nullptr;
+                ggml_mtp_ahead_meta *, ggml_mtp_ahead_meta *,
+                const float *, const int32_t *, const ggml_mtp_ahead_pq_input *) = nullptr;
         bool (*upload_small)(ggml_backend_t, const void *, ggml_tensor *, size_t) = nullptr;
+        void (*upload_flush)(ggml_backend_t) = nullptr;
         void (*unmap_host_fn)(void *, int32_t) = nullptr;
         const void * tok_embd_dev_ptr     = nullptr;
         void *       tok_embd_cleanup_ptr = nullptr;
@@ -1018,9 +1030,10 @@ private:
         int32_t      n_draft      = 0;
         int32_t      scratch_cell = -1;
         llama_token  draft_ids[GGML_MTP_AHEAD_MAX_DRAFT] = {};
-        uint64_t n_launches = 0;
-        uint64_t n_hits     = 0;
-        uint64_t n_misses   = 0;
+        uint64_t n_launches    = 0;
+        uint64_t n_pq_launches = 0;
+        uint64_t n_hits        = 0;
+        uint64_t n_misses      = 0;
         uint64_t n_miss_reasons[GGML_MTP_AHEAD_MISS_COUNT] = {};
     } mtp_ahead;
     std::vector<ggml_backend_buffer_ptr> mtp_input_uploads;

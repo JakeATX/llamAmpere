@@ -2459,6 +2459,26 @@ bool common_sampler_pq_supported(const struct common_sampler * gsmpl) {
         (!params.spec_lossy || std::find(params.samplers.begin(), params.samplers.end(), COMMON_SAMPLER_TYPE_ADAPTIVE_P) == params.samplers.end());
 }
 
+bool common_sampler_peek_pq_draws(const struct common_sampler * gsmpl, double * out_draws, int32_t n_draws) {
+    if (!gsmpl || !out_draws || n_draws <= 0) {
+        return false;
+    }
+    if (!common_sampler_pq_supported(gsmpl) ||
+            gsmpl->grmr != nullptr ||
+            gsmpl->rbudget != nullptr ||
+            gsmpl->params.spec_lossy ||
+            common_sampler_rtb_hash_enabled()) {
+        return false;
+    }
+    std::mt19937 rng_copy = gsmpl->pq_rng;
+    for (int32_t i = 0; i < n_draws; ++i) {
+        // Fresh stateless distribution per draw matches common_sampler_verify_pq_impl.
+        std::uniform_real_distribution<double> uniform(0.0, 1.0);
+        out_draws[i] = uniform(rng_copy);
+    }
+    return true;
+}
+
 const common_sampler_pq_stats & common_sampler_get_pq_stats(const struct common_sampler * gsmpl) {
     return gsmpl->pq_stats;
 }
