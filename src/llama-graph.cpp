@@ -2666,6 +2666,7 @@ void llm_graph_input_sampling::set_input(const llama_ubatch * ubatch) {
         }
     }
 
+    llama_sampler_backend_graph_scope gf_scope(gf);
     for (auto seq_id : active_samplers) {
         if (samplers.find(seq_id) == samplers.end()) {
             continue;
@@ -14275,6 +14276,9 @@ void llm_graph_context::build_sampling() const {
             ? t_logits : ggml_pad(ctx0, t_logits, 0, 1, 0, 0);
 
     // upstream: give stateful backend sampler chains a chance to reset before the graph is rebuilt
+    // Scope to this cgraph so VGRAPH slots do not clobber each other's per-graph sampler input tensors.
+    sampling_input->gf = gf;
+    llama_sampler_backend_graph_scope gf_scope(gf);
     for (const auto & entry : samplers) {
         if (entry.second->iface->backend_reset) {
             entry.second->iface->backend_reset(entry.second);

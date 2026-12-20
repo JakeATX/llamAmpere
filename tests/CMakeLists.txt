@@ -1358,6 +1358,15 @@ target_include_directories(test-gpu-mask-cpu PRIVATE ${PROJECT_SOURCE_DIR}/inclu
 target_compile_features(test-gpu-mask-cpu PRIVATE cxx_std_17)
 llama_test(test-gpu-mask-cpu LABEL "main;cpu")
 
+# Pure-CPU regression test for per-graph backend sampler input isolation across VGRAPH slots
+if (NOT WIN32)
+    add_executable(test-sampler-vgraph-cpu test-sampler-vgraph-cpu.cpp)
+    target_link_libraries(test-sampler-vgraph-cpu PRIVATE llama ggml ggml-base)
+    target_include_directories(test-sampler-vgraph-cpu PRIVATE ${PROJECT_SOURCE_DIR}/include ${PROJECT_SOURCE_DIR}/src ${PROJECT_SOURCE_DIR}/ggml/include)
+    target_compile_features(test-sampler-vgraph-cpu PRIVATE cxx_std_17)
+    llama_test(test-sampler-vgraph-cpu LABEL "main;cpu")
+endif()
+
 # Pure-CPU verification harness for GPU Tail Speculative Draft-Ahead (zero CUDA calls)
 add_executable(test-mtp-draft-ahead-cpu test-mtp-draft-ahead-cpu.cpp)
 target_link_libraries(test-mtp-draft-ahead-cpu PRIVATE ggml-base)

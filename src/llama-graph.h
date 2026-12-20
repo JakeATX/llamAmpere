@@ -1235,6 +1235,9 @@ public:
     // [TSPVOCAB] F32 [1, n_dev, 1]: first vocab id of each card's slice, added to the gathered slice-local top-K ids
     ggml_tensor * shard_offs = nullptr;
     std::vector<float> shard_offs_val;
+
+    // Owning cgraph for per-graph backend sampler input lookup across VGRAPH plan slots
+    const ggml_cgraph * gf = nullptr;
 };
 
 // [#69] sampled MTP chain: the packed sampling params and the per-step uniforms, owned by the context
