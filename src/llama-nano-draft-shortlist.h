@@ -216,6 +216,10 @@ inline bool llama_nano_draft_shortlist_prefix_type_ok(
     if (n_sel >= n_rows) {
         return fail("shortlist size is not smaller than the output head");
     }
+    // every head: K % 16 keeps the prefix on whole 4/8/16-row interleave groups of CPU repacked / AMX heads
+    if ((n_sel % 16) != 0) {
+        return fail("shortlist size K must be a multiple of 16");
+    }
     const int64_t blck = ggml_blck_size(type);
     if (blck <= 0 || (K % blck) != 0) {
         return fail("head row width K is not aligned to type block size");

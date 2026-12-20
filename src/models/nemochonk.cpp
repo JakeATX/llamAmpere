@@ -3,6 +3,7 @@
 #include "llama-memory-recurrent.h"
 #include "llama-moe-cache.h"
 #include "ggml-moe-onegraph.h"
+#include "llama-nano-draft-shortlist.h"
 
 // Mistral 5 NemoChonk. Ported by hand from the upstream NemoChonk pull requests (MIT; Xuan Son Nguyen, Theophile Lafargue)
 // and adapted to this tree: the sparse attention path follows qwen4exp's store / SJ-KVaRN / attention sequence, the MoE
@@ -719,7 +720,9 @@ llama_model_nemochonk::graph_mtp::graph_mtp(const llm_graph_params & params) :
 
     // draft-only vocabulary shortlist (LLAMA_NANO_DRAFT_SHORTLIST=<K|file> or explicit map);
     // target verify graph always scores the full 262,144-token head so p/q stays exact
-    ggml_tensor * logits = build_draft_vocab_logits(model.output, model.output_s, cur);
+    // flag OFF: the draft head stays full even with an explicit map (unchanged behavior)
+    static const bool nano_shortlist_on = llama_nano_draft_shortlist_env().mode != LLAMA_NANO_DRAFT_SHORTLIST_OFF;
+    ggml_tensor * logits = nano_shortlist_on ? build_draft_vocab_logits(model.output, model.output_s, cur) : nullptr;
     res->t_logits = logits ? logits : build_lora_mm(model.output, cur, model.output_s);
     cb(res->t_logits, "result_output", -1);
 }

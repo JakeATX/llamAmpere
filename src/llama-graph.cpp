@@ -14267,6 +14267,12 @@ ggml_tensor * llm_graph_context::build_draft_vocab_logits(
         for (int32_t j = 0; j < ubatch.n_seq_id[i]; ++j) {
             if (!is_reserve) {
                 const llama_seq_id sid = ubatch.seq_id[i][j];
+                if (!prefix) {
+                    if (samplers.find(sid) == samplers.end()) {
+                        return draft_vocab_fallback(DRAFT_VOCAB_FALLBACK_NO_BACKEND_SAMPLER, "an output row has no backend sampler");
+                    }
+                    continue;
+                }
                 const auto it = samplers.find(sid);
                 if (it == samplers.end()) {
                     return draft_vocab_fallback(DRAFT_VOCAB_FALLBACK_NO_BACKEND_SAMPLER, "an output row has no backend sampler");

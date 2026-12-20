@@ -163,6 +163,8 @@ static void test_layout_guards() {
         check(llama_nano_draft_shortlist_prefix_type_ok(t, K, N, 32768, nb1, &why), "supported head type accepted");
         check(!llama_nano_draft_shortlist_prefix_type_ok(t, K, N, N, nb1, &why), "n_sel == N rejected");
         check(!llama_nano_draft_shortlist_prefix_type_ok(t, K, N, 32768, nb1 + 4, &why), "bad nb1 rejected");
+        check(!llama_nano_draft_shortlist_prefix_type_ok(t, K, N, 32776, nb1, &why),
+              "n_sel % 16 != 0 rejected (CPU repack / AMX row interleave)");
         if (llama_is_ai_local_slab_type(t)) {
             check(!llama_nano_draft_shortlist_prefix_type_ok(t, K, N, 32769, nb1, &why),
                   "16-row local-slab head rejects n_sel % 16 != 0");
