@@ -43042,6 +43042,275 @@ struct test_top_k_negzero_ties : public test_top_k {
     }
 };
 
+// [TOP_K_MASK mode 3] Packed 1-bit selection mask from per-row mrange [lo, hi) + top_k indices.
+struct test_top_k_mask_packed_mrange : public test_case {
+    const int64_t n_kv;
+    const int64_t n_top;
+    const int64_t nb;
+    const int64_t ns;
+    const bool    bcast;
+
+    std::string op_desc(ggml_tensor *) override { return "TOP_K_MASK_PACKED_MRANGE"; }
+
+    std::string vars() override {
+        return VARS_TO_STR5(n_kv, n_top, nb, ns, bcast);
+    }
+
+    double max_err() override {
+        return 0.0;
+    }
+
+    test_top_k_mask_packed_mrange(int64_t n_kv = 4096, int64_t n_top = 2048, int64_t nb = 32, int64_t ns = 1, bool bcast = false)
+        : n_kv(n_kv), n_top(n_top), nb(nb), ns(ns), bcast(bcast) {}
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        ggml_tensor * mrange = bcast
+            ? ggml_new_tensor_4d(ctx, GGML_TYPE_I32, 2, 1, 1, 1)
+            : ggml_new_tensor_4d(ctx, GGML_TYPE_I32, 2, nb, 1, ns);
+        ggml_set_name(mrange, "mrange");
+
+        ggml_tensor * top_k = ggml_new_tensor_4d(ctx, GGML_TYPE_I32, n_top, nb, 1, ns);
+        ggml_set_name(top_k, "top_k");
+
+        ggml_tensor * out = ggml_top_k_mask_packed_mrange(ctx, mrange, top_k, n_kv);
+        ggml_set_name(out, "out");
+        return out;
+    }
+
+    void initialize_tensors(ggml_context * ctx) override {
+        std::mt19937 gen(0x504B4D33u);
+        for (ggml_tensor * t = ggml_get_first_tensor(ctx); t != NULL; t = ggml_get_next_tensor(ctx, t)) {
+            if (strcmp(t->name, "mrange") == 0) {
+                const int64_t nrows = ggml_nrows(t);
+                std::vector<int32_t> data((size_t) nrows * 2);
+                for (int64_t r = 0; r < nrows; ++r) {
+                    if (r == 0 && nrows > 1) {
+                        // empty range [0, 0)
+                        data[(size_t) r * 2 + 0] = 0;
+                        data[(size_t) r * 2 + 1] = 0;
+                    } else if (r % 5 == 1) {
+                        // nonzero lo window
+                        const int32_t lo = (int32_t) std::min<int64_t>(n_kv / 4, 512);
+                        const int32_t hi = (int32_t) std::min<int64_t>(n_kv, lo + n_kv / 2);
+                        data[(size_t) r * 2 + 0] = lo;
+                        data[(size_t) r * 2 + 1] = hi;
+                    } else {
+                        const int32_t hi = (int32_t) std::min<int64_t>(n_kv, ((r + 1) * n_kv) / std::max<int64_t>(1, nrows));
+                        data[(size_t) r * 2 + 0] = 0;
+                        data[(size_t) r * 2 + 1] = hi;
+                    }
+                }
+                ggml_backend_tensor_set(t, data.data(), 0, data.size() * sizeof(int32_t));
+            } else if (strcmp(t->name, "top_k") == 0) {
+                std::vector<int32_t> data((size_t) ggml_nelements(t));
+                std::uniform_int_distribution<int32_t> dist(0, (int32_t) n_kv - 1);
+                for (size_t i = 0; i < data.size(); ++i) {
+                    const uint32_t m = gen() % 19;
+                    if (m == 0) {
+                        data[i] = -1;
+                    } else if (m == 1) {
+                        data[i] = (int32_t) n_kv;
+                    } else if (m == 2 && i > 0) {
+                        data[i] = data[i - 1]; // duplicate pick
+                    } else {
+                        data[i] = dist(gen);
+                    }
+                }
+                ggml_backend_tensor_set(t, data.data(), 0, data.size() * sizeof(int32_t));
+            }
+        }
+    }
+};
+
+// [RADIX-2048] Opt-in batched multi-pass histogram radix Top-K (op_params[1] = 1, k <= 2048).
+struct test_top_k_radix_2048 : public test_top_k {
+    ggml_tensor * out_t = nullptr;
+    const bool with_ties;
+
+    test_top_k_radix_2048(std::array<int64_t, 4> ne, int k, bool with_ties = false)
+        : test_top_k(GGML_TYPE_F32, ne, k, true), with_ties(with_ties) {}
+
+    std::string op_desc(ggml_tensor *) override { return "TOP_K_RADIX_2048"; }
+
+    std::string vars() override {
+        return test_top_k::vars() + (with_ties ? ",radix2048=1,ties=1" : ",radix2048=1");
+    }
+
+    bool deterministic(ggml_backend_t backend) override {
+        const char * name = ggml_backend_reg_name(ggml_backend_dev_backend_reg(ggml_backend_get_device(backend)));
+        return strcmp(name, "CUDA") == 0 || strcmp(name, "CPU") == 0;
+    }
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        out_t = test_top_k::build_graph(ctx);
+        ggml_top_k_radix_hint(out_t);
+        return out_t;
+    }
+
+    void initialize_tensors(ggml_context * ctx) override {
+        for (ggml_tensor * t = ggml_get_first_tensor(ctx); t != NULL; t = ggml_get_next_tensor(ctx, t)) {
+            if (t->op != GGML_OP_NONE) {
+                continue;
+            }
+            const int64_t ncols = t->ne[0];
+            const int64_t nrows = ggml_nrows(t);
+            std::vector<float> data((size_t) ncols * (size_t) nrows);
+            for (int64_t r = 0; r < nrows; ++r) {
+                if (with_ties && (r % 3 == 0)) {
+                    for (int64_t c = 0; c < ncols; ++c) {
+                        if (c % 11 == 0)      data[(size_t) (r * ncols + c)] = std::numeric_limits<float>::quiet_NaN();
+                        else if (c % 11 == 1) data[(size_t) (r * ncols + c)] = -INFINITY;
+                        else if (c % 11 == 2 && c < 128) data[(size_t) (r * ncols + c)] = INFINITY;
+                        else if (c % 2 == 0)  data[(size_t) (r * ncols + c)] = -0.0f;
+                        else                  data[(size_t) (r * ncols + c)] = +0.0f;
+                    }
+                } else if (with_ties && (r % 3 == 1)) {
+                    for (int64_t c = 0; c < ncols; ++c) {
+                        data[(size_t) (r * ncols + c)] = (c % 50 == 0) ? 1.0f : ((c & 1) ? 0.0f : -0.0f);
+                    }
+                } else {
+                    // Distinct per-row pseudo-random scores (zero ties -> unique top-k set across all backends)
+                    std::mt19937 rng((uint32_t) (0x20480000u + r * 997u));
+                    std::vector<int32_t> perm((size_t) ncols);
+                    std::iota(perm.begin(), perm.end(), 0);
+                    std::shuffle(perm.begin(), perm.end(), rng);
+                    for (int64_t c = 0; c < ncols; ++c) {
+                        data[(size_t) (r * ncols + c)] = (float) perm[(size_t) c];
+                    }
+                }
+            }
+            ggml_backend_tensor_set(t, data.data(), 0, data.size() * sizeof(float));
+        }
+    }
+
+    bool verify_backend_result(ggml_backend_t backend) override {
+        if (!out_t || !input) {
+            return false;
+        }
+        const char * reg_name = ggml_backend_reg_name(ggml_backend_dev_backend_reg(ggml_backend_get_device(backend)));
+        const bool is_cuda = strcmp(reg_name, "CUDA") == 0;
+        const int64_t ncols = input->ne[0];
+        const int64_t nrows = ggml_nrows(input);
+        std::vector<int32_t> idxs((size_t) ggml_nelements(out_t));
+        std::vector<float>   vals((size_t) ggml_nelements(input));
+        ggml_backend_tensor_get(out_t, idxs.data(), 0, ggml_nbytes(out_t));
+        ggml_backend_tensor_get(input, vals.data(), 0, ggml_nbytes(input));
+
+        auto ord_key = [](float v) -> uint32_t {
+            uint32_t b = 0u;
+            std::memcpy(&b, &v, sizeof(b));
+            if ((b & 0x7fffffffu) > 0x7f800000u) return 0u;
+            if (b == 0x80000000u) b = 0u;
+            return (b & 0x80000000u) ? ~b : (b | 0x80000000u);
+        };
+
+        for (int64_t r = 0; r < nrows; ++r) {
+            const int32_t * rr = idxs.data() + r * k;
+            const float   * vr = vals.data() + r * ncols;
+            if (is_cuda) {
+                std::vector<int32_t> ref((size_t) ncols);
+                std::iota(ref.begin(), ref.end(), 0);
+                auto cmp = [&](int32_t a, int32_t b) {
+                    const uint32_t ka = ord_key(vr[a]);
+                    const uint32_t kb = ord_key(vr[b]);
+                    return ka != kb ? ka > kb : a < b;
+                };
+                if (k < ncols) {
+                    std::nth_element(ref.begin(), ref.begin() + k, ref.end(), cmp);
+                }
+                ref.resize((size_t) k);
+                std::sort(ref.begin(), ref.end());
+                for (int64_t c = 0; c < k; ++c) {
+                    if (rr[c] != ref[(size_t) c]) {
+                        printf("[TOP_K_RADIX_2048] mismatch row=%lld pos=%lld got=%d want=%d ",
+                               (long long) r, (long long) c, rr[c], ref[(size_t) c]);
+                        return false;
+                    }
+                }
+            }
+        }
+        return true;
+    }
+};
+
+// [NANO-IDX-PREFILL] Two-op LIGHTNING_INDEXER (I32 mrange) -> TOP_K (radix hint) -> TOP_K_MASK (mode 3 packed).
+struct test_lightning_indexer_mrange_radix_topk : public test_case {
+    const int64_t n_kv;
+    const int64_t n_tok;
+    const int64_t n_top_k;
+    const int64_t pos0;
+
+    std::string op_desc(ggml_tensor *) override { return "LID_MRANGE_RADIX_TOPK"; }
+
+    std::string vars() override {
+        return VARS_TO_STR4(n_kv, n_tok, n_top_k, pos0);
+    }
+
+    double max_err() override {
+        return 0.0;
+    }
+
+    test_lightning_indexer_mrange_radix_topk(int64_t n_kv = 24576, int64_t n_tok = 32, int64_t n_top_k = 2048, int64_t pos0 = 4096)
+        : n_kv(n_kv), n_tok(n_tok), n_top_k(n_top_k), pos0(pos0) {}
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        ggml_tensor * q = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, 128, 4, n_tok, 1);
+        ggml_tensor * k = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, 128, 1, n_kv,  1);
+        ggml_tensor * w = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, 4, n_tok, 1, 1);
+        ggml_tensor * m = ggml_new_tensor_4d(ctx, GGML_TYPE_I32, 2, n_tok, 1, 1);
+        ggml_set_name(q, "q");
+        ggml_set_name(k, "k");
+        ggml_set_name(w, "w");
+        ggml_set_name(m, "mrange");
+
+        ggml_tensor * sc = ggml_lightning_indexer(ctx, q, k, w, m);
+        ggml_tensor * tk = ggml_top_k(ctx, sc, (int) n_top_k);
+        ggml_top_k_radix_hint(tk);
+        ggml_tensor * out = ggml_top_k_mask_packed_mrange(ctx, m, tk, n_kv);
+        ggml_set_name(out, "out");
+        return out;
+    }
+
+    void initialize_tensors(ggml_context * ctx) override {
+        for (ggml_tensor * t = ggml_get_first_tensor(ctx); t != NULL; t = ggml_get_next_tensor(ctx, t)) {
+            if (strcmp(t->name, "q") == 0) {
+                std::vector<float> data((size_t) ggml_nelements(t), 0.0f);
+                // Unit vector in dim 0 so dot(q, k) == k[0] cleanly without FP16/F32 tie flips
+                for (int64_t tok = 0; tok < n_tok; ++tok) {
+                    for (int64_t h = 0; h < 4; ++h) {
+                        data[(size_t) ((tok * 4 + h) * 128 + 0)] = 1.0f;
+                    }
+                }
+                ggml_backend_tensor_set(t, data.data(), 0, data.size() * sizeof(float));
+            } else if (strcmp(t->name, "k") == 0) {
+                std::vector<float> data((size_t) ggml_nelements(t), 0.0f);
+                // Distinct integer-representable F16 values in dim 0 (0.25 * (idx % 4096) + ...)
+                std::mt19937 rng(0x1D50u);
+                std::vector<int32_t> perm((size_t) n_kv);
+                std::iota(perm.begin(), perm.end(), 0);
+                std::shuffle(perm.begin(), perm.end(), rng);
+                for (int64_t i = 0; i < n_kv; ++i) {
+                    // Distinct finite normal positive F16 values (0x1000..0x6FFF -> 24,576 unique exact F16/F32 values)
+                    const uint16_t hbits = (uint16_t) (0x1000u + (uint32_t) perm[(size_t) i]);
+                    data[(size_t) i * 128 + 0] = ggml_fp16_to_fp32(hbits);
+                }
+                ggml_backend_tensor_set(t, data.data(), 0, data.size() * sizeof(float));
+            } else if (strcmp(t->name, "w") == 0) {
+                std::vector<float> data((size_t) ggml_nelements(t), 0.25f);
+                ggml_backend_tensor_set(t, data.data(), 0, data.size() * sizeof(float));
+            } else if (strcmp(t->name, "mrange") == 0) {
+                std::vector<int32_t> data((size_t) n_tok * 2);
+                for (int64_t tok = 0; tok < n_tok; ++tok) {
+                    const int32_t hi = (int32_t) std::min<int64_t>(n_kv, pos0 + tok + 1);
+                    data[(size_t) tok * 2 + 0] = 0;
+                    data[(size_t) tok * 2 + 1] = hi;
+                }
+                ggml_backend_tensor_set(t, data.data(), 0, data.size() * sizeof(int32_t));
+            }
+        }
+    }
+};
+
 // [Q4P_ROUND] Pinned-host GET_ROWS on CUDA inside a single-split chained MTP graph (GGML_CUDA_Q4P_ROUND=1):
 // Verifies that small (<= 16 rows) GET_ROWS over a page-locked GPU-mapped CPU weight table (mirroring
 // token_embd.weight under LLAMA_MTP_PIN_BORROWED_HOST=1) stays in 1 single CUDA split across multi-step
@@ -56546,6 +56815,18 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     test_cases.emplace_back(new test_top_k_negzero_ties({ 4096,  6, 1, 1 }, 512));
     test_cases.emplace_back(new test_top_k_negzero_ties({ 8192,  3, 1, 1 }, 512));
     test_cases.emplace_back(new test_top_k_negzero_ties({ 40000, 3, 1, 1 }, 20));
+
+    // [NANO-IDX-PREFILL] Packed 1-bit mrange top-k mask (mode 3), batched radix top-2048, and mrange indexer -> radix top-2048
+    test_cases.emplace_back(new test_top_k_mask_packed_mrange(4096, 2048, 32, 1, false));
+    test_cases.emplace_back(new test_top_k_mask_packed_mrange(4096, 2048, 13, 2, false));
+    test_cases.emplace_back(new test_top_k_mask_packed_mrange(512,  64,   7,  1, true));
+    test_cases.emplace_back(new test_top_k_radix_2048({ 8192,  32, 1, 1 }, 2048, false));
+    test_cases.emplace_back(new test_top_k_radix_2048({ 16385, 32, 1, 1 }, 2048, false));
+    test_cases.emplace_back(new test_top_k_radix_2048({ 65536, 1,  1, 1 }, 2048, true));
+    test_cases.emplace_back(new test_top_k_radix_2048({ 65536, 33, 1, 1 }, 2048, true));
+    test_cases.emplace_back(new test_top_k_radix_2048({ 16385, 64, 1, 1 }, 65,   false));
+    test_cases.emplace_back(new test_lightning_indexer_mrange_radix_topk(24576, 32, 2048, 4096));
+    test_cases.emplace_back(new test_lightning_indexer_mrange_radix_topk(24576, 48, 2048, 1024));
 
     // [Q4P_SIDE] targeted side-stream scheduling (GGML_CUDA_Q4P_SIDE=1): MoE+shared (T=1..8, 10, 16 + split_in),
     // QSA Q/K/V + indexer_sel hoist + 2-step MTP chain (repeated il=40), and GDN controls (single + multi-seq)

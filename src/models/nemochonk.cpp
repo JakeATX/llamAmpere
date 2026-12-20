@@ -110,7 +110,7 @@ static int64_t nc_idx_prefill_tile() {
         if (end == e || *end != '\0' || v < 1) {
             return (int64_t) 32;
         }
-        return std::min<int64_t>((int64_t) v, 4096);
+        return std::max<int64_t>((int64_t) 16, std::min<int64_t>((int64_t) v, 4096));
     }();
     return tile;
 }
@@ -127,6 +127,11 @@ static bool nc_idx_want_mrange(
     if (!nc_idx_prefill_enabled() || mtp_ahead_active || cparams.training || !cparams.causal_attn ||
             !cparams.fused_lid || !llama_nc_indexer_fused_ok(d, h) || mctx == nullptr ||
             mctx->get_idx() == nullptr || mctx->get_attn() == nullptr) {
+        return false;
+    }
+    // Unified single-stream KV with multiple slots (n_seq_max > 1) can serve interleaved multi-sequence batches
+    // that fall back to the dense mask; decline mrange so reserve sizing matches the worst-case dense path.
+    if (cparams.kv_unified && cparams.n_seq_max > 1) {
         return false;
     }
     if (mctx->get_idx()->get_n_kv() <= indexer_top_k ||
@@ -755,7 +760,13 @@ ggml_tensor * llm_build_nemochonk_base::build_dsa(
     const bool    idx_pf_on = nc_idx_prefill_enabled();
     const bool    use_mrange = idx_pf_on && fused_lid && inp_idx->use_mrange && inp_idx->mrange != nullptr &&
             inp_idx->mrange->ne[1] == n_tok_s && inp_idx->mrange->ne[3] == n_stream;
-    const bool    use_packed_sel = use_mrange && cparams.fused_top_k_mask && cparams.flash_attn && (n_kv_i % 128 == 0);
+    // Only emit a 1-bit packed selection mask when FlashAttention consumes it natively without pool expansion
+    // (SJ-KVaRN 4/4 prompt batches or plain F16 K/V with head dim 256).
+    const bool    packed_fa_native = sj ||
+            (K->type == GGML_TYPE_F16 && V->type == GGML_TYPE_F16 &&
+             n_embd_head_k == 256 && n_embd_head_v == 256);
+    const bool    use_packed_sel = use_mrange && packed_fa_native &&
+            cparams.fused_top_k_mask && cparams.flash_attn && (n_kv_i % 128 == 0);
 
     // Dense causal / per-sequence mask is only needed when not using compact mrange + 1-bit packed selection mask.
     // Leaving inp->self_attn_mask.raw unreferenced avoids allocating or uploading the [n_kv, n_tok_s] F16 mask (1.0 GiB @ 512K).

@@ -1337,12 +1337,8 @@ void ggml_cuda_op_top_k(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
     const int  cc                   = ggml_cuda_info().devices[ggml_cuda_get_device()].cc;
     const bool can_ampere_topk      = ampere_topk_enabled && GGML_CUDA_CC_IS_NVIDIA(cc);
     static const bool radix_2048_env = [] {
-        const char * e1 = getenv("GGML_CUDA_TOPK_RADIX_2048");
-        if (e1 != nullptr && e1[0] != '\0') {
-            return atoi(e1) != 0;
-        }
-        const char * e2 = getenv("LLAMA_NANO_IDX_PREFILL");
-        return e2 != nullptr && e2[0] != '\0' && atoi(e2) != 0;
+        const char * e = getenv("GGML_CUDA_TOPK_RADIX_2048");
+        return e != nullptr && e[0] != '\0' && atoi(e) != 0;
     }();
     const bool radix_2048_req = GGML_CUDA_CC_IS_NVIDIA(cc) && (dst->op_params[1] == 1 || radix_2048_env);
 #else

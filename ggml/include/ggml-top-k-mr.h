@@ -2,6 +2,7 @@
 
 #include "ggml.h"
 
+#ifdef __cplusplus
 #include <cstdlib>
 
 // fork: limit the per-row radix sort to wide top-2048 verification batches.
@@ -27,3 +28,4 @@ static inline void ggml_top_k_radix_hint(ggml_tensor * top_k) {
         top_k->op_params[1] = 1;
     }
 }
+#endif // __cplusplus

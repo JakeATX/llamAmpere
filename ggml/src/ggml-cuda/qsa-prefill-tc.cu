@@ -1263,7 +1263,7 @@ bool ggml_cuda_qsa_prefill_tc_topk_try_ex(
         ggml_backend_cuda_context & ctx,
         ggml_tensor               * dst,
         const bool                  allow_k2048) {
-    if ((!allow_k2048 && !qptc_topk_enabled()) || dst == nullptr || dst->src[0] == nullptr) {
+    if (!qptc_topk_enabled() || dst == nullptr || dst->src[0] == nullptr) {
         return false;
     }
     const int device = ctx.device;
