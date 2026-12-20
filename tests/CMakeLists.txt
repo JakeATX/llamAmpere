@@ -1344,6 +1344,13 @@ if (GGML_CPU)
     llama_test(test-nano-mmid2-cpu LABEL "main;cpu")
 endif()
 
+# Pure-CPU verification harness for LLAMA_NANO_MMID_DOWN large-K MXFP4 MUL_MAT_ID kernel
+add_executable(test-mmid-mxfp4-down-cpu test-mmid-mxfp4-down-cpu.cpp)
+target_link_libraries(test-mmid-mxfp4-down-cpu PRIVATE ggml-base)
+target_include_directories(test-mmid-mxfp4-down-cpu PRIVATE ${PROJECT_SOURCE_DIR}/ggml/src/ggml-cuda ${PROJECT_SOURCE_DIR}/ggml/src)
+target_compile_features(test-mmid-mxfp4-down-cpu PRIVATE cxx_std_17)
+llama_test(test-mmid-mxfp4-down-cpu LABEL "main;cpu")
+
 # Pure-CPU verification harness for NANO-CLIMB Unit B helpers (flag parsing, view-chain provenance, edge guards, cache key)
 add_executable(test-nano-hc-tail-cpu test-nano-hc-tail-cpu.cpp)
 target_link_libraries(test-nano-hc-tail-cpu PRIVATE ggml-base)
