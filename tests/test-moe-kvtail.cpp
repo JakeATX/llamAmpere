@@ -1,6 +1,7 @@
 // fork (ING-S1, LLAMA_MOE_KVTAIL): pure checks of the tail-slot accounting and of the slot list operations of a
 // give-back / take-again (no model, no GPU). The device is a page map: a read or write of an unmapped page fails.
 #include "../src/llama-moe-kvtail.h"
+#include "../src/llama-moe-cache.h"
 
 #include <cstdio>
 #include <cstdlib>
@@ -407,7 +408,98 @@ static void test_prearm_plan() {
     }
 }
 
+// [CACHE-PRIOR] the router prior lives in its own buffer, outside the elastic banks: no KVTAIL range may touch it, and the
+// bonus derived from residency must drop an expert whose tail slot was retired (the refresh the cache marks dirty)
+static void test_cache_prior_kvtail() {
+    const size_t page = 4096;
+    llama_moe_kvtail t;
+    t.page = page;
+    llama_moe_kvtail_group g;
+    g.n_slots = 64;
+    g.n_pad   = 9;
+    g.n_floor = 16;
+    g.n_live  = 64;
+    g.banks   = { { 0, 2500 }, { (size_t) 73*2500 + 60, 1200 } };
+    t.groups.push_back(g);
+    // the prior tensors of the old layout sat after the last bank: a page past the banks' last range
+    const size_t banks_end = g.banks[1].first + (size_t) (g.n_slots + g.n_pad)*g.banks[1].second;
+    const size_t prior_off = (banks_end + 255)/256*256;
+
+    mini_lru lru;
+    lru.init(256, g.n_slots);
+    // fill 40 slots, then the tail expert: it lands above the 16-slot floor (asserted, not assumed)
+    for (int32_t e = 0; e < 40; ++e) {
+        lru.put(e, 0);
+    }
+    const int32_t e_tail = 200, e_head = 3;
+    lru.put(e_tail, 0);
+    const int32_t s_tail = lru.map0[e_tail];
+    CHECK(s_tail >= 16 && s_tail < g.n_slots);
+    CHECK(lru.map0[e_head] != lru.empty && lru.map0[e_head] < 16);
+    auto bonus_of = [&](int32_t e) {
+        std::vector<uint8_t> res(256, 0u);
+        for (int32_t x = 0; x < 256; ++x) {
+            res[x] = lru.map0[x] != lru.empty ? 2u : 0u;
+        }
+        std::vector<float> b(256, 0.0f);
+        llama_moe_cache_prior_fill_bonus(res.data(), 256, 0.08f, 0.03f, b.data());
+        return b[e];
+    };
+    CHECK(bonus_of(e_tail) == 0.08f && bonus_of(e_head) == 0.08f);
+
+    // give back the tail down to the floor: every live range stays below the prior's offset (it is not in the elastic buffer)
+    std::vector<int32_t> out;
+    t.plan_drop(t.mapped() - t.mapped({ 16 }), out);
+    CHECK(out[0] <= s_tail);
+    for (int32_t s = t.groups[0].n_live - 1; s >= out[0]; --s) {
+        llama_moe_kvtail_retire(lru, s);
+    }
+    t.set_live(out);
+    std::vector<size_t> off, len;
+    t.ranges(out, off, len);
+    for (size_t i = 0; i < off.size(); ++i) {
+        CHECK(off[i] + len[i] <= prior_off);
+    }
+    // the retired slot's expert reads as not cached: the refreshed bonus is zero, a kept expert keeps its bonus
+    CHECK(lru.map0[e_tail] == lru.empty);
+    CHECK(bonus_of(e_tail) == 0.0f);
+    CHECK(bonus_of(e_head) == 0.08f);
+}
+
+// [CACHE-PRIOR] a looped layer's visits share one canonical cache layer: a change to it must reach every visit's prior
+static void test_cache_prior_canon_members() {
+    // 4 model layers; visit 3 loops back onto layer 1, visit 2 is its own; cold bucket layers (4..7) alias the same way
+    const std::vector<int32_t> canon = { 0, 1, 2, 1, 4, 5, 6, 5 };
+    const auto m = llama_moe_cache_canon_members(canon);
+    CHECK((m[1] == std::vector<int32_t>{ 1, 3 }));
+    CHECK((m[5] == std::vector<int32_t>{ 5, 7 }));
+    CHECK((m[0] == std::vector<int32_t>{ 0 }) && (m[2] == std::vector<int32_t>{ 2 }));
+    CHECK(m[3].empty() && m[7].empty()); // an alias owns no members of its own
+}
+
+// [CACHE-PRIOR] uploads are deferred to the next compute's input step: marks made during a compute upload nothing,
+// the drain uploads each dirty layer once, `all` uploads every layer, and a second drain is empty
+static void test_cache_prior_deferred_drain() {
+    std::vector<uint8_t> dirty(6, 0u);
+    bool all = false;
+    std::vector<int32_t> uploaded;
+    auto up = [&](int32_t l) { uploaded.push_back(l); };
+    // during a compute: layer 0's callback evicts the expert layer 1 holds; both are marked, nothing is uploaded
+    dirty[0] = 1u; dirty[1] = 1u; dirty[1] = 1u;
+    CHECK(uploaded.empty());
+    CHECK(llama_moe_cache_prior_drain(dirty, all, up) == 2);
+    CHECK((uploaded == std::vector<int32_t>{ 0, 1 }));
+    uploaded.clear();
+    CHECK(llama_moe_cache_prior_drain(dirty, all, up) == 0 && uploaded.empty());
+    all = true; // KVTAIL / rounds / RAM eviction
+    CHECK(llama_moe_cache_prior_drain(dirty, all, up) == 6 && !all);
+    CHECK(llama_moe_cache_prior_drain(dirty, all, up) == 6 - 6 + 0);
+}
+
 int main() {
+    test_cache_prior_deferred_drain();
+    test_cache_prior_kvtail();
+    test_cache_prior_canon_members();
     test_accounting();
     test_give_back();
     test_prearm_plan();

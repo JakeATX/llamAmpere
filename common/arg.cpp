@@ -4326,6 +4326,32 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         }
     ).set_env("LLAMA_MOE_MIRROR_DIR"));
     add_opt(common_arg(
+        {"--moe-cache-prior"}, "FLOAT",
+        "decode-only additive router prior bonus for VRAM-cached MoE experts (default: 0 = off; prompt processing stays 100% unbiased)",
+        [](common_params &, const std::string & value) {
+            char * end = nullptr;
+            errno = 0;
+            const float v = strtof(value.c_str(), &end);
+            if (errno != 0 || end == value.c_str() || *end != '\0' || !std::isfinite(v) || v < 0.0f || v > 10.0f) {
+                throw std::invalid_argument("expected a finite float in [0, 10]");
+            }
+            common_set_env("LLAMA_MOE_CACHE_PRIOR_BONUS", value);
+        }
+    ).set_env("LLAMA_MOE_CACHE_PRIOR_BONUS"));
+    add_opt(common_arg(
+        {"--moe-cache-prior-ram"}, "FLOAT",
+        "decode-only additive router prior bonus for warm Host RAM-tier MoE experts (default: 0 = off; prompt processing stays 100% unbiased)",
+        [](common_params &, const std::string & value) {
+            char * end = nullptr;
+            errno = 0;
+            const float v = strtof(value.c_str(), &end);
+            if (errno != 0 || end == value.c_str() || *end != '\0' || !std::isfinite(v) || v < 0.0f || v > 10.0f) {
+                throw std::invalid_argument("expected a finite float in [0, 10]");
+            }
+            common_set_env("LLAMA_MOE_CACHE_PRIOR_RAM_BONUS", value);
+        }
+    ).set_env("LLAMA_MOE_CACHE_PRIOR_RAM_BONUS"));
+    add_opt(common_arg(
         {"--moe-profile"}, "FILE",
         "warm the startup card hot set from measured expert usage (fn/fast profile format)",
         [](common_params &, const std::string & value) { common_set_env("GGML_MOE_CACHE_PROFILE_LOAD", value); }

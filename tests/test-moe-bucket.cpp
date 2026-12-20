@@ -7,6 +7,7 @@
 #include "../src/llama-moe-bucket.h"
 #include "../src/llama-moe-cache.h"
 
+#include <algorithm>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
@@ -717,6 +718,219 @@ static int test_quantized_bucket_equivalence(ggml_backend_t backend, const char 
     return 0;
 }
 
+// Verify [CACHE-PRIOR] decode-only router prior biasing using real ggml graph execution on CPU:
+//   (a) bonus=0 graph is bit-identical to stock graph (IDs + unbiased normalized weights),
+//   (b) cropped prefill (ubatch_n_tokens=64, cur_n_tokens=1) and pos=0 prompt stay 100% unbiased,
+//   (c) decode (ubatch_n_tokens=1, pos>0) with B2 perm + EP2 even/odd residency shifts weak border
+//       cold miss e=13 -> VRAM-resident e=11 while preserving strong uncached e=14 and true unbiased weights,
+//   (d) evicting e=11 from EP2 GPU1 invalidates prior_bias and reverts routing to e=13,
+//   (e) uncached host-backed B2 bucket (not permanently on GPU) gets 0.0f bonus (never falsely VRAM-resident).
+static int test_cache_prior_routing(ggml_backend_t cpu) {
+    const int64_t E = 16;
+    const int32_t k = 4;
+
+    // B2 permutation: hot bucket [0..7] (permanent GPU), cold bucket [8..15] (EP2 even/odd cached)
+    std::vector<uint16_t> perm((size_t) E);
+    uint16_t hs = 0, cs = 0;
+    for (int64_t e = 0; e < E; ++e) {
+        const bool is_cold = (e >= 8);
+        perm[(size_t) e] = llama_moe_bucket_encode_perm(is_cold, is_cold ? cs++ : hs++);
+    }
+
+    // Build logical residency from B2 perm + EP2 card0/card1 slot residency + permanent GPU flag
+    auto build_b2_ep2_bonus = [&](bool hot_perm_gpu, uint32_t ep2_c0_mask, uint32_t ep2_c1_mask, uint32_t ram_mask,
+                                  float vram_b, float ram_b, std::vector<float> & out_bonus) {
+        std::vector<uint8_t> res((size_t) E, 0u);
+        for (int64_t e = 0; e < E; ++e) {
+            const bool is_cold  = llama_moe_bucket_is_cold(perm[(size_t) e]);
+            const uint16_t slot = llama_moe_bucket_slot(perm[(size_t) e]);
+            if (!is_cold) {
+                res[(size_t) e] = hot_perm_gpu ? 2u : 0u;
+            } else {
+                const bool in_vram = ((slot & 1u) == 0u) ? ((ep2_c0_mask >> slot) & 1u) : ((ep2_c1_mask >> slot) & 1u);
+                const bool in_ram  = ((ram_mask >> slot) & 1u) != 0u;
+                res[(size_t) e] = in_vram ? 2u : (in_ram ? 1u : 0u);
+            }
+        }
+        out_bonus.assign((size_t) E, 0.0f);
+        llama_moe_cache_prior_fill_bonus(res.data(), E, vram_b, ram_b, out_bonus.data());
+    };
+
+    // (e) Uncached host-backed hot bucket (hot_perm_gpu=false) must NOT get VRAM bonus
+    std::vector<float> bonus_host_hot;
+    build_b2_ep2_bonus(/*hot_perm_gpu=*/false, 0u, 0u, 0u, 0.08f, 0.03f, bonus_host_hot);
+    for (int64_t e = 0; e < 8; ++e) {
+        CHECK(bonus_host_hot[(size_t) e] == 0.0f, "uncached host-backed B2 bucket must not receive VRAM bonus");
+    }
+
+    // Active EP2 residency: cold slot 0 (e=8) on GPU0, cold slot 3 (e=11) on GPU1, cold slot 1 (e=9) in RAM
+    std::vector<float> bonus_zero, bonus_active, bonus_evicted;
+    build_b2_ep2_bonus(true, (1u << 0), (1u << 3), (1u << 1), 0.0f,  0.0f,  bonus_zero);
+    build_b2_ep2_bonus(true, (1u << 0), (1u << 3), (1u << 1), 0.08f, 0.03f, bonus_active);
+    build_b2_ep2_bonus(true, (1u << 0), 0u,        (1u << 1), 0.08f, 0.03f, bonus_evicted); // e=11 evicted from GPU1!
+
+    // Router logits producing sigmoid probs: e=14 (0.90, strong cold), e=0 (0.60, hot), e=8 (0.55, EP2 GPU0),
+    // e=13 (0.42, border cold), e=11 (0.39, EP2 GPU1 -> +0.08 => 0.47 > 0.42), e=9 (0.38, RAM -> +0.03 => 0.41 < 0.42)
+    auto inv_sigmoid = [](float p) { return std::log(p / (1.0f - p)); };
+    std::vector<float> logits_v((size_t) E, inv_sigmoid(0.05f));
+    logits_v[14] = inv_sigmoid(0.90f);
+    logits_v[0]  = inv_sigmoid(0.60f);
+    logits_v[8]  = inv_sigmoid(0.55f);
+    logits_v[13] = inv_sigmoid(0.42f);
+    logits_v[11] = inv_sigmoid(0.39f);
+    logits_v[9]  = inv_sigmoid(0.38f);
+
+    // Execute one real ggml router graph per case; the prior is attached with the production helpers
+    // (llama_moe_cache_prior_apply: bias * scale input; scale from llama_moe_cache_prior_eligible), exactly as build_moe_ffn
+    // and llm_graph_input_cache_prior do. prior_vec == nullptr is the OFF path: no prior tensor, no extra node.
+    // `cases` are (generation_tag, n_tokens) pairs evaluated on the SAME graph, as a reused graph is.
+    struct run_case { bool gen_tag; int64_t n_tok; };
+    auto run_ggml_router = [&](const std::vector<float> * prior_vec, int64_t rows, const std::vector<run_case> & cases,
+                               std::vector<std::vector<int32_t>> & ids_all, std::vector<std::vector<float>> & w_all) -> int {
+        ggml_init_params p = { 4 * 1024 * 1024, nullptr, true };
+        ggml_context * ctx = ggml_init(p);
+        ggml_tensor * t_logits = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, E, rows);
+        ggml_tensor * t_prior  = prior_vec ? ggml_new_tensor_1d(ctx, GGML_TYPE_F32, E) : nullptr;
+        ggml_tensor * t_scale  = prior_vec ? ggml_new_tensor_1d(ctx, GGML_TYPE_F32, 1) : nullptr;
+        ggml_backend_buffer_t buf = ggml_backend_alloc_ctx_tensors(ctx, cpu);
+        for (int64_t r = 0; r < rows; ++r) { // every row routes alike (a multi-row decode / prompt tensor)
+            ggml_backend_tensor_set(t_logits, logits_v.data(), (size_t) r * (size_t) E * sizeof(float), (size_t) E * sizeof(float));
+        }
+        if (prior_vec) {
+            ggml_backend_tensor_set(t_prior, prior_vec->data(), 0, ggml_nbytes(t_prior));
+        }
+
+        ggml_context * ctx_g = ggml_init(p);
+        ggml_cgraph * gf = ggml_new_graph(ctx_g);
+        ggml_tensor * probs = ggml_sigmoid(ctx_g, t_logits);
+        ggml_tensor * sel_p = prior_vec ? llama_moe_cache_prior_apply(ctx_g, probs, t_prior, t_scale) : probs;
+        ggml_tensor * ids   = ggml_argsort_top_k(ctx_g, sel_p, k);
+        ggml_tensor * p3d   = ggml_reshape_3d(ctx_g, probs, 1, E, rows);
+        ggml_tensor * w     = ggml_get_rows(ctx_g, p3d, ids);
+        ggml_tensor * w2d   = ggml_reshape_2d(ctx_g, w, k, rows);
+        ggml_tensor * wsum  = ggml_scale_bias(ctx_g, ggml_sum_rows(ctx_g, w2d), 1.0f, 1e-20f);
+        ggml_tensor * wnorm = ggml_div(ctx_g, w2d, wsum);
+
+        ggml_build_forward_expand(gf, ids);
+        ggml_build_forward_expand(gf, wnorm);
+        ggml_gallocr_t allocr = ggml_gallocr_new(ggml_backend_get_default_buffer_type(cpu));
+        CHECK(ggml_gallocr_alloc_graph(allocr, gf), "alloc cache-prior router graph");
+
+        ids_all.assign(cases.size(), {});
+        w_all.assign(cases.size(), {});
+        for (size_t c = 0; c < cases.size(); ++c) {
+            if (prior_vec) {
+                const float sc = llama_moe_cache_prior_eligible(cases[c].gen_tag, cases[c].n_tok) ? 1.0f : 0.0f;
+                ggml_backend_tensor_set(t_scale, &sc, 0, sizeof(float));
+            }
+            ggml_backend_graph_compute(cpu, gf);
+            ids_all[c].resize((size_t) k * (size_t) rows);
+            w_all[c].resize((size_t) k * (size_t) rows);
+            ggml_backend_tensor_get(ids,   ids_all[c].data(), 0, ids_all[c].size() * sizeof(int32_t));
+            ggml_backend_tensor_get(wnorm, w_all[c].data(),   0, w_all[c].size()   * sizeof(float));
+        }
+
+        ggml_gallocr_free(allocr);
+        ggml_free(ctx_g);
+        ggml_backend_buffer_free(buf);
+        ggml_free(ctx);
+        return 0;
+    };
+
+    // attach contract of the production predicate (build_moe_ffn passes the real binding lookup, arch and cache admission):
+    // the GroveMoE adjugate branch (unbound chunk experts, same router logits) and any unbound router never get the prior
+    CHECK(llama_moe_cache_prior_attach_ok(true,  false, true),  "a bound, admitted router gets the prior");
+    CHECK(!llama_moe_cache_prior_attach_ok(false, false, true), "a router whose experts the cache does not bind stays unbiased");
+    CHECK(!llama_moe_cache_prior_attach_ok(true,  true,  true), "GroveMoE adjugate branch stays unbiased");
+    CHECK(!llama_moe_cache_prior_attach_ok(true,  false, false), "a batch shape the cache rejects stays unbiased");
+    {
+        // an unattached router is the stock graph: same selection and weights as the OFF path
+        std::vector<std::vector<int32_t>> i_off, i_unb; std::vector<std::vector<float>> w_off, w_unb;
+        if (run_ggml_router(nullptr, 1, { { true, 1 } }, i_off, w_off) != 0) return 1;
+        const bool attach = llama_moe_cache_prior_attach_ok(false, true, true); // adjugate: not attached
+        if (run_ggml_router(attach ? &bonus_active : nullptr, 1, { { true, 1 } }, i_unb, w_unb) != 0) return 1;
+        CHECK(i_off[0] == i_unb[0] && w_off[0] == w_unb[0], "an unattached (adjugate) router routes exactly as with the prior OFF");
+    }
+
+    // permanent residency of an uncached B2 bucket: every projection must be on a device
+    CHECK(!llama_moe_cache_prior_all_resident({}), "a bucket with no projections is not resident");
+    CHECK(!llama_moe_cache_prior_all_resident({ 0u, 0u, 1u }), "down on GPU but gate/up on host (separate layout) is not resident");
+    CHECK(!llama_moe_cache_prior_all_resident({ 0u, 1u }),     "down on GPU but merged gate_up on host is not resident");
+    CHECK(!llama_moe_cache_prior_all_resident({ 1u, 1u, 0u }), "gate/up on GPU but down on host is not resident");
+    CHECK(llama_moe_cache_prior_all_resident({ 1u, 1u, 1u }),  "separate gate + up + down all on GPU is resident");
+    CHECK(llama_moe_cache_prior_all_resident({ 1u, 1u }),      "merged gate_up + down all on GPU is resident");
+    {
+        // a 9-token GENERATION call at n_ubatch=4 splits 4+4+1: the call gate (n_tokens_all) rejects it for every microbatch,
+        // while an 8-token call at n_ubatch=4 (4+4) and a 3-token call keep the prior for every microbatch
+        auto scales = [](bool gen, int64_t n_all, int64_t n_ub) {
+            std::vector<int> sc;
+            for (int64_t done = 0; done < n_all; done += n_ub) {
+                const int64_t n = std::min<int64_t>(n_ub, n_all - done);
+                sc.push_back(llama_moe_cache_prior_call_ok(gen, n_all) && llama_moe_cache_prior_eligible(gen, n) ? 1 : 0);
+            }
+            return sc;
+        };
+        CHECK((scales(true, 9, 4) == std::vector<int>{ 0, 0, 0 }), "9-token GENERATION call at -ub 4 is unbiased in every microbatch");
+        CHECK((scales(true, 8, 4) == std::vector<int>{ 1, 1 }),    "8-token GENERATION call at -ub 4 gets the prior in every microbatch");
+        CHECK((scales(true, 3, 4) == std::vector<int>{ 1 }),       "3-token GENERATION call gets the prior");
+        CHECK((scales(false, 3, 4) == std::vector<int>{ 0 }),      "a prompt call never does");
+    }
+
+    // eligibility contract of the production predicate
+    CHECK(!llama_moe_cache_prior_eligible(false, 1),  "an untagged/PROMPT one-token call (cropped prefill, prompt continuation) is unbiased");
+    CHECK(!llama_moe_cache_prior_eligible(false, 4),  "an untagged/PROMPT four-row call with logits for every row is unbiased");
+    CHECK(!llama_moe_cache_prior_eligible(true, 9) && !llama_moe_cache_prior_eligible(true, 0), "GENERATION outside 1..8 rows is unbiased");
+    CHECK(llama_moe_cache_prior_eligible(true, 1) && llama_moe_cache_prior_eligible(true, 8), "GENERATION 1..8 rows gets the prior");
+
+    std::vector<std::vector<int32_t>> ids_s, ids_z, ids_a, ids_e;
+    std::vector<std::vector<float>>   w_s,   w_z,   w_a,   w_e;
+    if (run_ggml_router(nullptr,       1, { { true, 1 } }, ids_s, w_s) != 0) return 1;
+    if (run_ggml_router(&bonus_zero,   1, { { true, 1 } }, ids_z, w_z) != 0) return 1;
+    // ONE graph, reused across: decode, prompt continuation at a positive position (PROMPT tag, 1 row and 4 rows),
+    // an oversized generation batch, and decode again (a reused graph must not keep the previous phase)
+    if (run_ggml_router(&bonus_active, 1, { { true, 1 }, { false, 1 }, { false, 1 }, { true, 1 }, { true, 1 } }, ids_a, w_a) != 0) return 1;
+    if (run_ggml_router(&bonus_evicted, 1, { { true, 1 } }, ids_e, w_e) != 0) return 1;
+
+    const std::vector<int32_t> & ids_stock = ids_s[0];
+    const std::vector<float>   & w_stock   = w_s[0];
+    const std::vector<int32_t> & ids_decode = ids_a[0];
+    const std::vector<float>   & w_decode   = w_a[0];
+    CHECK(ids_stock == ids_z[0] && w_stock == w_z[0], "bonus=0 must be bit-identical to stock");
+    CHECK(ids_stock == ids_a[1] && w_stock == w_a[1], "prompt continuation (PROMPT tag, 1 row) must stay 100% unbiased");
+    CHECK(ids_stock == ids_a[2] && w_stock == w_a[2], "a second prompt call on the same graph must stay unbiased");
+    CHECK(ids_a[3] == ids_decode && w_a[3] == w_decode, "decode between prompt calls on one graph gets the prior");
+    {
+        // real multi-row tensors (4 rows = a prompt tail with logits for every row; 9 rows = oversized generation batch)
+        std::vector<std::vector<int32_t>> i4, i9, s4, s9; std::vector<std::vector<float>> w4, w9, sw4, sw9;
+        if (run_ggml_router(nullptr,       4, { { false, 4 } }, s4, sw4) != 0) return 1;
+        if (run_ggml_router(&bonus_active, 4, { { false, 4 }, { true, 4 } }, i4, w4) != 0) return 1;
+        if (run_ggml_router(nullptr,       9, { { true, 9 } }, s9, sw9) != 0) return 1;
+        if (run_ggml_router(&bonus_active, 9, { { true, 9 } }, i9, w9) != 0) return 1;
+        const std::vector<int32_t> top_s4(s4[0].begin(), s4[0].begin() + k), top_i4p(i4[0].begin(), i4[0].begin() + k),
+                                   top_i4g(i4[1].begin(), i4[1].begin() + k);
+        CHECK(top_i4p == top_s4 && w4[0] == sw4[0], "4-row prompt call (PROMPT tag) must stay 100% unbiased");
+        CHECK(top_i4g != top_s4, "4-row GENERATION call gets the prior (selection shifts from e=13 to e=11)");
+        CHECK(i9[0] == s9[0] && w9[0] == sw9[0], "9-row generation batch is over the cap: unbiased");
+    }
+    CHECK(ids_decode == ids_a[4] && w_decode == w_a[4], "decode after a prompt call on the same graph must get the prior again");
+    CHECK(ids_stock[0] == 14 && ids_stock[3] == 13, "stock baseline must pick e=14 and border cold e=13");
+    CHECK(ids_decode[0] == 14, "strong cold expert e=14 must be preserved under decode cache-prior");
+    CHECK(std::find(ids_decode.begin(), ids_decode.end(), 11) != ids_decode.end() &&
+          std::find(ids_decode.begin(), ids_decode.end(), 13) == ids_decode.end(),
+          "decode cache-prior must shift weak border cold miss e=13 to EP2 GPU1 VRAM-resident e=11");
+    // Unbiased weight verification (from true sigmoid probs, NOT probs + prior)
+    const float exp_sum = 0.90f + 0.60f + 0.55f + 0.39f;
+    for (int32_t j = 0; j < k; ++j) {
+        const float p_true = 1.0f / (1.0f + std::exp(-logits_v[(size_t) ids_decode[(size_t) j]]));
+        CHECK(std::fabs(w_decode[(size_t) j] - p_true / exp_sum) < 1e-5f, "combination weights must use true unbiased probs");
+    }
+    // Eviction invalidation: after e=11 is evicted from GPU1, routing reverts to stock (e=13)
+    CHECK(ids_e[0] == ids_stock && w_e[0] == w_stock, "evicting e=11 must invalidate prior and revert routing to stock");
+
+    printf("  [PASS] test_cache_prior_routing (production attach helpers on one reused graph: zero-bonus, prompt phases unbiased, B2+EP2 shift, unbiased weights, eviction revert)\n");
+    return 0;
+}
+
 int main() {
     ggml_backend_load_all();
 
@@ -761,6 +975,7 @@ int main() {
 
     ggml_backend_t cpu = ggml_backend_cpu_init();
     int rc = run_all_for(cpu, "CPU");
+    if (rc == 0) rc = test_cache_prior_routing(cpu);
     ggml_backend_free(cpu);
     if (rc != 0) {
         if (gpu) ggml_backend_free(gpu);
