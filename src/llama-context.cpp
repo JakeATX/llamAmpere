@@ -2812,6 +2812,11 @@ llama_context::llama_context(const llama_model & model, llama_context_params par
         // S34d, SJ-KVaRN 4/4, --no-op-offload, ub 512, RTX 3090 capped at 7,168/9,216/11,264 MiB (INKSMALL2).
         // One GPU only; the main context only. Kill switch: LLAMA_MOE_CACHE_AUTO=0 (cache stays off, as before).
         // fork (INKSTREAM): Inkling / Qwen4 with host experts boots at 512 rows whatever -ub is (see the streamer below)
+        nano_b1_cap = model.arch == LLM_ARCH_NEMOCHONK && llama_b1::nano_prefill_enabled() &&
+                cparams.op_offload && llama_moe_cache_host_expert_bytes(model) > 0 &&
+                cparams.n_ubatch > 512 && cparams.ctx_type == LLAMA_CONTEXT_TYPE_DEFAULT &&
+                cparams.causal_attn && !cparams.embeddings && !cparams.training &&
+                model.split_mode() != LLAMA_SPLIT_MODE_TENSOR;
         ink_rows_cap = (((model.arch == LLM_ARCH_INKLING2 || model.arch == LLM_ARCH_INKLING2_LOOP) && !cparams.op_offload) ||
                         (model.arch == LLM_ARCH_QWEN4EXP && llama_moe_cache_host_expert_bytes(model) > 0 && llama_ink_stream::wanted(model))) &&
                 dynamic_ubatch && cparams.n_ubatch > 512 && cparams.ctx_type == LLAMA_CONTEXT_TYPE_DEFAULT &&
@@ -2850,11 +2855,12 @@ llama_context::llama_context(const llama_model & model, llama_context_params par
                 const uint32_t n_swa_max = std::max(model.hparams.n_swa, model.hparams.n_swa_mid);
                 const double swa_extra = ink_rows_cap && n_swa_max > 0 ?
                     (double) (cparams.n_ubatch - 512) * 512.0 * model.hparams.n_head() * 4.0 / (1024.0 * 1024.0) : 0.0;
+                const uint32_t ub_for_reserve = (ink_rows_cap || nano_b1_cap) ? 512u : cparams.n_ubatch;
                 const double reserve0_formula = dsv41_ep2
                     ? (900.0 + 256.0 + (double) cparams.n_ctx * 1.0 / 1024.0 +
-                       std::max(0.0, (double) (ink_rows_cap ? 512u : cparams.n_ubatch) - 512.0) * 1.45 + swa_extra + extra)
+                       std::max(0.0, (double) ub_for_reserve - 512.0) * 1.45 + swa_extra + extra)
                     : (900.0 + 256.0 + (double) cparams.n_ctx * 2.0 / 1024.0 +
-                       std::max(0.0, (double) (ink_rows_cap ? 512u : cparams.n_ubatch) - 512.0) * 1.9 + swa_extra + extra);
+                       std::max(0.0, (double) ub_for_reserve - 512.0) * 1.9 + swa_extra + extra);
                 // fork (NANOUB): the formula above is the Inkling calibration; Nano's decode graph capture needs more at small ub: at ub 512
                 // the formula (1,228 MiB at ctx 36,864) died with CUDA out of memory at cudaGraphInstantiate, a 1,978 MiB reserve ran (HOME
                 // 3090 Ti, 13,480 MiB cache). Floor the reserve at 1,906 MiB + the ctx term; ub >= 1024 is above it already (2,201 MiB at 1024).
@@ -2945,7 +2951,7 @@ llama_context::llama_context(const llama_model & model, llama_context_params par
                                        "extra %.0f + smallfit %.0f (boot slack %.0f) + nano floor %.0f; expert cache %.0f MiB (base %.0f)\n", __func__,
                                        total_mib - sf.margin_mib, total_mib, sf.margin_mib, llama_smallfit_keep_mib(sf), sf.guard_mib,
                                        total_mib - free_mib, reserve, 900.0 + (double) cparams.n_ctx * 2.0 / 1024.0,
-                                       std::max(0.0, (double) (ink_rows_cap ? 512u : cparams.n_ubatch) - 512.0) * 1.9, swa_extra, extra,
+                                       std::max(0.0, (double) ub_for_reserve - 512.0) * 1.9, swa_extra, extra,
                                        std::max(sf_extra, fit_extra), sf.boot_slack_mib, reserve0 - reserve0_formula, std::max(0.0, want_mib),
                                        std::max(0.0, std::min(free_mib - reserve0, (double) host_bytes / (1024.0 * 1024.0) + 64.0)));
                     }
@@ -3224,6 +3230,16 @@ llama_context::llama_context(const llama_model & model, llama_context_params par
         // lending the MoE cache. Boot (and the fit's dry run) still reserve 512 rows, so the fit and the cache size
         // are those of -ub 512; the prompt ladder grows the scratch while the cache is lent. LLAMA_INK_STREAM=0 = off.
         // For Qwen4exp, require moe_cache != nullptr so we never allocate streamer slots on top of sched->moe_cache_session.
+        if (nano_b1_cap && !kv_stream_phase_arena.configured && sched_reserve_tokens == 0) {
+            // Keep full decode MoE cache intact even at -ub 2048/4096: boot reserves decode-sized scratch
+            // (or conservative 512 rows during --fit dry run); layer-major prefill temporarily suspends the
+            // MoE cache banks and runs at full -ub with zero permanent decode cache loss.
+            sched_reserve_tokens = model.no_alloc()
+                ? std::min(cparams.n_ubatch, 512u)
+                : std::min(cparams.n_ubatch, std::max(16u, cparams.n_seq_max));
+            LLAMA_LOG_INFO("%s: [NANO-B1] boot reserve %u rows (prompt ub ceiling %u; full decode MoE cache preserved)\n",
+                    __func__, sched_reserve_tokens, cparams.n_ubatch);
+        }
         ink_rows_cap = ink_rows_cap && !kv_stream_phase_arena.configured &&
                 !(model.arch == LLM_ARCH_QWEN4EXP && moe_cache == nullptr);
         if (ink_rows_cap) {
@@ -5353,7 +5369,10 @@ static bool llama_q4_mtp_ub_enabled(const llama_model & model) {
     const char * env = model.arch == LLM_ARCH_QWEN4EXP ? getenv("LLAMA_Q4_MTP_UB") : "0";
     return !(env && strcmp(env, "0") == 0);
 }
-static int64_t llama_b1_min_tokens() {
+static int64_t llama_b1_min_tokens(const llama_model & model) {
+    if (model.arch == LLM_ARCH_NEMOCHONK && llama_b1::nano_prefill_enabled()) {
+        return llama_b1::nano_min_tokens();
+    }
     const char * env = getenv("LLAMA_B1_MIN_TOKENS");
     return (env && env[0]) ? strtoll(env, nullptr, 10) : 16384;
 }
@@ -12688,6 +12707,11 @@ bool llama_context::prompt_buffers_resize(uint32_t n_tokens, const llama_batch_e
     if (ink_rows_cap && !ink_armed) {
         rows = std::min(rows, 512u);
     }
+    if (nano_b1_cap && moe_cache && (!moe_cache->suspended() || b1_ctx_moe_suspended || b1_ctx_moe_resume_pending)) {
+        // Below nano_min_tokens() (or multi-slot prompts), keep normal-path chunks <= 256 rows so they fit
+        // beside the full decode MoE cache; eligible >= nano_min_tokens() prompts take B1 below at full -ub.
+        rows = std::min(rows, 256u);
+    }
     if (ink_swa_small && !ink_armed && !ink_loan_grown && !ink_refill && n_tokens > ink_loan_rows) {
         // fork (SWA-GROW): the loan went back without the window cache (the elastic KV shrank the cache) and this call
         // may need more cells than the decode size
@@ -12752,11 +12776,19 @@ bool llama_context::prompt_buffers_resize(uint32_t n_tokens, const llama_batch_e
     }
     const char * layer_reserve = getenv("LLAMA_B1_LAYER_RESERVE");
     const char * layer_major = getenv("LLAMA_B1");
-    if (one_gpu && !ink_armed && !b1_ffn_scratch_active && alone && n_tokens >= 16384 && layer_reserve && layer_reserve[0] == '1' &&
-            layer_major && layer_major[0] == '1' && cparams.ctx_type == LLAMA_CONTEXT_TYPE_DEFAULT &&
-            model.arch == LLM_ARCH_QWEN4EXP && loras->empty() && model.exl3_sides.empty() &&
-            model.hadamard_inverses.empty() && model.n_layer_loop_slots == 0) {
-        rows = std::min(512u, cparams.n_ubatch);
+    const bool nano_b1_layer_reserve = model.arch == LLM_ARCH_NEMOCHONK && llama_b1::nano_prefill_enabled() &&
+            cparams.op_offload && llama_moe_cache_host_expert_bytes(model) > 0 &&
+            model.split_mode() != LLAMA_SPLIT_MODE_TENSOR && !(b1_tried && !b1) &&
+            (int64_t) n_tokens >= llama_b1::nano_min_tokens();
+    if (one_gpu && !ink_armed && !b1_ffn_scratch_active && alone &&
+            cparams.ctx_type == LLAMA_CONTEXT_TYPE_DEFAULT && loras->empty() &&
+            model.exl3_sides.empty() && model.hadamard_inverses.empty() && model.n_layer_loop_slots == 0 &&
+            (nano_b1_layer_reserve ||
+             (n_tokens >= 16384 && layer_reserve && layer_reserve[0] == '1' &&
+              layer_major && layer_major[0] == '1' && model.arch == LLM_ARCH_QWEN4EXP))) {
+        // For Nano layer-major prefill, keep the pre-B1 reserve at <= 16 rows so sched_reserve()
+        // never allocates the 1.63 GiB full-layer host-expert copy scratch before b1_prepare() runs.
+        rows = std::min(nano_b1_layer_reserve ? 16u : 512u, cparams.n_ubatch);
         b1_layer_scratch_active = true;
     }
     if (dynamic_ubatch && cparams.ctx_type == LLAMA_CONTEXT_TYPE_DEFAULT &&
@@ -13140,7 +13172,7 @@ bool llama_context::prompt_buffers_resize(uint32_t n_tokens, const llama_batch_e
     if (ub_loan_active && (rows != sched_reserve_tokens || trim_packed || sched_need_reserve ||
                 (ub_loan_cache && !ub_loan_cache->scratch_safe(n_tokens)) ||
                 (ub_loan_peer_cache && !ub_loan_peer_cache->scratch_safe(n_tokens)) ||
-                (b1 && (int64_t) n_tokens >= llama_b1_min_tokens()))) {
+                (b1 && (int64_t) n_tokens >= llama_b1_min_tokens(model)))) {
         ub_loan_end();
     }
     const uint32_t fit_floor = std::min(cparams.n_ubatch, std::max(llama_ub_fit_rows_cfg(), cparams.n_seq_max));
@@ -14215,7 +14247,7 @@ uint32_t llama_context::ub_fit_rows(uint32_t rows, uint32_t floor, uint32_t n_to
     // fork (Q4ARCH-G4): allow Qwen4 MTP prompt ubatches below LLAMA_B1_MIN_TOKENS to take a mixed KV-tail loan
     // while B1 is idle; b1_prepare() releases any loan before B1 starts.
     const bool q4_mtp_ub = llama_q4_mtp_ub_enabled(model) && peer_loan;
-    const bool b1_may_run = b1 != nullptr && (int64_t) n_tokens >= llama_b1_min_tokens();
+    const bool b1_may_run = b1 != nullptr && (int64_t) n_tokens >= llama_b1_min_tokens(model);
     const bool loan_ok = allow_loan && !(loan_env && loan_env[0] == '0') && (compute_peer == nullptr || peer_loan) && mtp_scratch_clients.empty() &&
             !mtp_scratch_active && b1_kv_backend == nullptr && (!b1 || (q4_mtp_ub && !b1_may_run));
     // The helper is measured at the loan floor rows (the target's boot reserve rows, the donor size it shares otherwise);
@@ -15038,6 +15070,9 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
         llama_context & ctx;
         ~b1_cache_guard() { ctx.b1_cache_resume(); }
     } b1_cache_guard_ { *this };
+    if (b1_ctx_moe_resume_pending) {
+        b1_cache_resume_pending(n_tokens_all);
+    }
     pp_setup_clock pp_dec;
     if (ink_stream) {
         ink_stream->drop_residents(); // CORERES: elastic KV, the ladder and B1 size this call without the regions of the last one
@@ -15243,9 +15278,10 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
     // [B1] layer-major prefill: plan the call and apply every ubatch up front, or give lent experts back first
     int b1_mode = b1_prepare(mctx.get(), batch_inp, n_tokens_all, n_outputs_all);
     while (b1_mode == 2 || b1_mode == 3) {
+        const bool nano_retry = model.arch == LLM_ARCH_NEMOCHONK && llama_b1::nano_prefill_enabled();
         const uint32_t smaller = b1_mode == 3 ?
             llama_b1::smaller_tail_ubatch(std::min(turn_ubatch, n_tokens_all)) :
-            llama_b1::smaller_ubatch(turn_ubatch);
+            (nano_retry ? llama_b1::smaller_nano_ubatch(std::min(turn_ubatch, n_tokens_all)) : llama_b1::smaller_ubatch(turn_ubatch));
         GGML_ASSERT(smaller > 0 && smaller < turn_ubatch);
         LLAMA_LOG_INFO("%s: [B1] layer scratch did not fit; retrying ubatch %u -> %u before prompt state apply\n",
                 __func__, turn_ubatch, smaller);
@@ -15319,6 +15355,9 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
         }
         LLAMA_LOG_INFO("%s: layer-sized B1 fallback uses %u-token normal chunks\n", __func__, sched_reserve_tokens);
     }
+    if (b1_mode == 0 && model.arch == LLM_ARCH_NEMOCHONK && b1_layer_scratch_active) {
+        b1_layer_scratch_active = false;
+    }
     // [PP12] a long prompt on the normal path: log chunks, expert bytes uploaded and wall time when the call ends
     struct pp_normal_log {
         bool on = false;
@@ -15388,6 +15427,9 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
         if (!b1_kv_scratch_release()) { throw std::runtime_error("cannot return B1 KV scratch"); }
         b1_kv_scratch_enabled = false; b1_lend_scratch = false;
         b1_end(true);
+        if (model.arch == LLM_ARCH_NEMOCHONK) {
+            b1_layer_scratch_active = false;
+        }
         b1_cache_counts.clear();
         b1_cache_readbacks = 0;
         // SJ-KVaRN: layers stopped at different ubatches, so ring rows below b1_pos0 may already be overwritten in
@@ -15648,8 +15690,9 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
         }
 
         // [B1] the last range holds a streamed layer only when it is the last layer; match the normal path's CPU
-        // choice for an ubatch whose last-layer FFN rows are too few to offload
-        const bool b1_home = !mtp_ig_prep_fail && b1_mode == 1 && b1->layer_streamed(b1_final_l0) &&
+        // choice for an ubatch whose last-layer FFN rows are too few to offload (Nano keeps streamed experts on GPU)
+        const bool b1_home = !mtp_ig_prep_fail && b1_mode == 1 && model.arch != LLM_ARCH_NEMOCHONK &&
+            b1->layer_streamed(b1_final_l0) &&
             !b1->host_rows_on_gpu(b1_final_rows(n_outputs, ubatch.n_tokens));
         if (b1_home) {
             b1->ubatch_home(b1_final_l0, true);
@@ -16237,6 +16280,9 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
         if (!b1_kv_scratch_release()) { return b1_fail(GGML_STATUS_FAILED); }
         b1_kv_scratch_enabled = false; b1_lend_scratch = false;
         b1_end(false);
+        if (model.arch == LLM_ARCH_NEMOCHONK) {
+            b1_layer_scratch_active = false;
+        }
         LLAMA_LOG_INFO("%s: [B1] graph compute calls host wall %.3f ms (includes routing readbacks; overlaps expert copies)\n",
                 __func__, b1_compute_submit_us / 1000.0);
     }
@@ -17366,7 +17412,8 @@ bool llama_context::b1_reserve_legacy_layers(const std::vector<uint32_t> & sizes
         const size_t card_limit = (size_t) 23552 << 20;
         const size_t keep = std::max<size_t>(
                 // same keep as the plan (llama-b1.cpp): the env may lower it too, else the plan takes the VRAM this check then misses
-                (size_t) std::max<int64_t>(512, b1->keep_override_mib >= 0 ? b1->keep_override_mib : b1_ctx_env("LLAMA_B1_KEEP_FREE_MIB", 1536)) << 20,
+                (size_t) std::max<int64_t>(512, b1->keep_override_mib >= 0 ? b1->keep_override_mib :
+                        llama_b1::default_keep_free_mib(b1->is_nano_prefill())) << 20,
                 total > card_limit ? total - card_limit + (64u << 20) : 0);
         // fork: lent, unused B1 VRAM covers most of the layer graph (see b1_kv_scratch_bind); only the owned rest needs free VRAM
         size_t lend_spare = 0;
@@ -17450,9 +17497,10 @@ bool llama_context::b1_reserve_legacy_layers(const std::vector<uint32_t> & sizes
 }
 
 int llama_context::b1_prepare(llama_memory_context_i * mctx, const llama_batch_ext & batch_inp, uint32_t n_tokens_all, int64_t n_outputs_all) {
+    const bool nano_b1_want = model.arch == LLM_ARCH_NEMOCHONK && llama_b1::nano_prefill_enabled();
     if (!b1_tried) {
         b1_tried = true;
-        b1_env   = b1_ctx_env("LLAMA_B1", 0) != 0;
+        b1_env   = b1_ctx_env("LLAMA_B1", 0) != 0 || nano_b1_want;
         if (b1_env) {
             const char * why = nullptr;
             ggml_backend_t gpu = nullptr;
@@ -17467,8 +17515,8 @@ int llama_context::b1_prepare(llama_memory_context_i * mctx, const llama_batch_e
                     gpu = be.get();
                 }
             }
-            if (model.arch != LLM_ARCH_QWEN4EXP) {
-                why = "only qwen4exp builds layer-range graphs";
+            if (model.arch != LLM_ARCH_QWEN4EXP && !nano_b1_want) {
+                why = "only qwen4exp (LLAMA_B1=1) and nemochonk (LLAMA_NANO_B1_PREFILL=1) build layer-range graphs";
             } else if (cparams.ctx_type != LLAMA_CONTEXT_TYPE_DEFAULT) {
                 why = "this is a draft (MTP) context; only the main context reads prompts layer-major";
             } else if (n_gpu != 1) {
@@ -17481,10 +17529,11 @@ int llama_context::b1_prepare(llama_memory_context_i * mctx, const llama_batch_e
                 why = "the looped core (LLAMA_LOOP_ADAPTER) runs its layers out of order";
             }
             if (why) {
-                LLAMA_LOG_WARN("%s: [B1] LLAMA_B1 is set but layer-major prefill is off: %s\n", __func__, why);
+                LLAMA_LOG_WARN("%s: [B1] layer-major prefill is off: %s\n", __func__, why);
             } else {
                 b1 = std::make_unique<llama_b1>(model, gpu);
                 b1->set_small_card(small_prompt_card);
+                b1->set_nano_prefill(nano_b1_want);
                 if (!b1->ok()) {
                     b1.reset();
                 }
@@ -17492,8 +17541,17 @@ int llama_context::b1_prepare(llama_memory_context_i * mctx, const llama_batch_e
         }
     }
     if (!b1) {
+        if (nano_b1_want && b1_layer_scratch_active) {
+            const uint32_t fb_rows = moe_cache ? std::min(cparams.n_ubatch, 256u) : std::min(cparams.n_ubatch, 512u);
+            if (sched_reserve_tokens < fb_rows) {
+                sched_reserve_tokens = fb_rows;
+                sched_need_reserve = true;
+                sched_reserve();
+            }
+        }
         return 0;
     }
+    const bool nano_b1 = b1->is_nano_prefill();
 
     bool released_ub_loan = false;
     auto normal = [&]() -> int {
@@ -17502,8 +17560,17 @@ int llama_context::b1_prepare(llama_memory_context_i * mctx, const llama_batch_e
             LLAMA_LOG_ERROR("%s: [B1] cannot restore the lent expert layers\n", __func__);
             return -3;
         }
-        if (released_ub_loan && sched_need_reserve) {
-            sched_reserve_tokens = std::min(sched_reserve_tokens ? sched_reserve_tokens : cparams.n_ubatch, 512u);
+        if (nano_b1 && b1_layer_scratch_active) {
+            // Keep b1_layer_scratch_active set until decode_internal() rebuilds ubatches at sched_reserve_tokens.
+            const uint32_t fb_rows = moe_cache ? std::min(cparams.n_ubatch, 256u) : std::min(cparams.n_ubatch, 512u);
+            if (sched_reserve_tokens < fb_rows) {
+                sched_reserve_tokens = fb_rows;
+                sched_need_reserve = true;
+            }
+        }
+        if ((released_ub_loan || nano_b1) && sched_need_reserve) {
+            const uint32_t cap_rows = (nano_b1 && moe_cache) ? 256u : 512u;
+            sched_reserve_tokens = std::min(sched_reserve_tokens ? sched_reserve_tokens : cparams.n_ubatch, cap_rows);
             sched_reserve();
         }
         return 0;
@@ -17511,14 +17578,18 @@ int llama_context::b1_prepare(llama_memory_context_i * mctx, const llama_batch_e
 
     // per call: the conditions another component may have changed since construction
     const bool cache_allocated = moe_cache_allocated_bytes() > 0;
-    if (cache_allocated || std::any_of(cparams.embeddings_layer_inp.begin(), cparams.embeddings_layer_inp.end(),
+    if ((!nano_b1 && cache_allocated) || std::any_of(cparams.embeddings_layer_inp.begin(), cparams.embeddings_layer_inp.end(),
                 [](bool b) { return b; })) {
         if (!b1_off_logged) {
             b1_off_logged = true;
             LLAMA_LOG_WARN("%s: [B1] prompts take the normal path: %s\n", __func__,
-                cache_allocated ? "the context MoE cache has GPU banks (--moe-cache-mib 0 frees them)" :
+                (!nano_b1 && cache_allocated) ? "the context MoE cache has GPU banks (--moe-cache-mib 0 frees them)" :
                 "layer inputs are being extracted");
         }
+        return normal();
+    }
+    if (nano_b1 && (cparams.training || !cparams.causal_attn || cparams.pipeline_parallel || mtp_ingraph.active ||
+            !loras->empty() || !model.exl3_sides.empty() || !model.hadamard_inverses.empty())) {
         return normal();
     }
 
@@ -17540,7 +17611,7 @@ int llama_context::b1_prepare(llama_memory_context_i * mctx, const llama_batch_e
     // auto threshold: shorter calls take the normal path. A one-ubatch call also runs layer-major: it moves the same
     // expert bytes as the normal path but overlaps the copies with compute (the server sends the last n_ubatch + 4
     // prompt tokens as their own calls for its context checkpoints)
-    const int64_t min_tok = b1_ctx_env("LLAMA_B1_MIN_TOKENS", 16384);
+    const int64_t min_tok = nano_b1 ? llama_b1::nano_min_tokens() : b1_ctx_env("LLAMA_B1_MIN_TOKENS", 16384);
     // fork: let a short continuation of a long prompt use B1, without lowering the fresh-prompt threshold.
     const int64_t tail_min = b1_ctx_env("LLAMA_B1_TAIL_MIN_TOKENS", 0);
     const bool short_tail = small_prompt_card && tail_min >= 512 &&
@@ -17582,23 +17653,26 @@ int llama_context::b1_prepare(llama_memory_context_i * mctx, const llama_batch_e
         lend_cap = std::min(lend_cap, (size_t) lend_mib << 20);
     }
 
-    // tokens per group (S): 0 = the whole call
-    const int64_t s_tok = b1_ctx_env("LLAMA_B1_GROUP", 0);
+    // tokens per group (S): 0 = the whole call (or auto macro-chunk for Nano)
+    const int64_t s_tok = nano_b1 ? llama_b1::nano_group_tokens() : b1_ctx_env("LLAMA_B1_GROUP", 0);
     uint32_t group_ub = 0;
     if (s_tok > 0) {
-        group_ub = (uint32_t) std::max<int64_t>(1, (s_tok + cparams.n_ubatch/2)/cparams.n_ubatch);
+        const uint32_t ub_ref = nano_b1
+            ? std::max<uint32_t>(1, *std::max_element(sizes.begin(), sizes.end()))
+            : cparams.n_ubatch;
+        group_ub = (uint32_t) std::max<int64_t>(1, (s_tok + ub_ref / 2) / ub_ref);
     }
 
     // the last layer is cropped to the output rows before its FFN; when even all outputs together are too few for the
     // scheduler to copy RAM experts to the GPU, the normal path computes that layer's RAM experts on the CPU in every
     // ubatch, so B1 leaves them home (same result, one layer less to stream). Otherwise ubatch_home() matches it per ubatch.
-    const bool final_home = !b1->host_rows_on_gpu(b1_final_rows(n_outputs_all, n_tokens_all));
+    const bool final_home = !nano_b1 && !b1->host_rows_on_gpu(b1_final_rows(n_outputs_all, n_tokens_all));
     pp_setup_clock pp_clock;
     // the MoE expert cache (--moe-cache) keeps the free VRAM above its reserve once it has run, which leaves B1 no
     // room when the experts are in RAM. Opt-in (LLAMA_B1_MOE_CACHE_SUSPEND=1): free its pool for this call when no
     // other sequence decodes from it; b1_end makes it again and it refills from decode. Off by default because the
     // refilled pool serves different experts than a pool that stayed warm, so later steps can differ in rounding.
-    if (!b1_mc_suspended) {
+    if (!nano_b1 && !b1_mc_suspended) {
         b1_mc_suspended = !others && !pp_keep_experts_on() && b1_ctx_env("LLAMA_B1_MOE_CACHE_SUSPEND", 0) != 0 &&
                           b1_cache_graph_reset() && ggml_backend_sched_moe_cache_suspend(sched.get());
     }
@@ -17608,13 +17682,14 @@ int llama_context::b1_prepare(llama_memory_context_i * mctx, const llama_batch_e
     }
     const char * rotate = getenv("LLAMA_MOE_CACHE_RELEASE_PROMPT");
     size_t borrow = 0;
-    const bool rotating = rotate && rotate[0] == '1';
+    const bool rotating = !nano_b1 && rotate && rotate[0] == '1';
     const bool packed_ffn = rotating && b1_ctx_env("LLAMA_B1_FFN", 0) != 0 && loras->empty() &&
         model.exl3_sides.empty() && model.hadamard_inverses.empty() && n_tokens_all <= (1u << 20) &&
         model.hparams.n_embd <= 65536 && model.hparams.n_expert <= 4096 && model.hparams.n_expert_used() <= 128;
     b1->set_ffn_enabled(packed_ffn);
-    const bool lean_legacy = b1_layer_scratch_active && !packed_ffn;
+    const bool lean_legacy = (b1_layer_scratch_active || nano_b1) && !packed_ffn;
     const bool adaptive_passes = !packed_ffn && llama_b1::adaptive_passes_enabled(small_prompt_card);
+    const bool allow_multi_pass = adaptive_passes || nano_b1;
     b1_kv_scratch_enabled = false; b1_lend_scratch = false;
     const bool kv_cold = memory->seq_pos_max(seq) < 0;
 
@@ -17625,7 +17700,39 @@ int llama_context::b1_prepare(llama_memory_context_i * mctx, const llama_batch_e
         released_ub_loan = true;
     }
     detach_compute_borrower();
+    if (nano_b1) {
+        // Release any full-model prompt scratch (including any 1.63 GiB host-expert copy buffer)
+        // and suspend context MoE cache banks for the duration of layer-major prefill.
+        // b1_cache_resume() restores the exact MoE cache banks before decode begins.
+        if (!b1_cache_graph_reset()) {
+            return normal();
+        }
+        ggml_backend_sched_reset(sched.get());
+        ggml_backend_sched_reset_compute(sched.get());
+        sched_need_reserve = true;
+        b1_trim_gpu_pools();
+        if (moe_cache && !moe_cache->suspended()) {
+            b1_ctx_moe_orig_size = std::max(b1_ctx_moe_orig_size, moe_cache->size());
+            const size_t freed = moe_cache->suspend();
+            b1_ctx_moe_suspended = true;
+            LLAMA_LOG_INFO("%s: [NANO-B1] suspended context MoE cache for layer-major prefill (freed %.1f MiB)\n",
+                    __func__, freed / 1048576.0);
+        }
+        // Pre-reserve estimated worst single-layer DSA scratch (F32 scores + F16 mask + activations)
+        // using per-sequence KV capacity (matching init_full_single_seq()), so the initial plan sizes
+        // macro-chunks cleanly without wasting a re-plan.
+        const size_t max_ub_tok = (size_t) *std::max_element(sizes.begin(), sizes.end());
+        const auto * hyb = dynamic_cast<const llama_memory_hybrid_idx *>(memory.get());
+        const size_t kv_seq_cells = (hyb && hyb->get_mem_attn())
+            ? (size_t) hyb->get_mem_attn()->get_size()
+            : (size_t) std::max<uint32_t>(1u, cparams.n_ctx / std::max<uint32_t>(1u, cparams.n_seq_max));
+        const size_t est_dsa_bytes = max_ub_tok * kv_seq_cells * 6u + (size_t(512) << 20);
+        b1->set_extra_keep(est_dsa_bytes);
+    }
     bool planned = b1->begin(sizes, group_ub, lend_cap, final_home, rotating ? &borrow : nullptr, lean_legacy);
+    if (nano_b1) {
+        b1->set_extra_keep(0);
+    }
     pp_clock.mark("plan");
     if (!planned && borrow > 0) {
         synchronize();
@@ -17683,6 +17790,11 @@ int llama_context::b1_prepare(llama_memory_context_i * mctx, const llama_batch_e
         planned = b1->begin(sizes, group_ub, lend_cap, final_home, nullptr, lean_legacy);
     }
     if (!planned) {
+        if (nano_b1 && llama_b1::smaller_nano_ubatch(*std::max_element(sizes.begin(), sizes.end())) > 0) {
+            // Keep context MoE cache suspended across ubatch step-down retries (b1_cache_guard_ resumes on exit).
+            b1->end(true);
+            return 2;
+        }
         return normal();
     }
     if (lean_legacy) {
@@ -17700,18 +17812,19 @@ int llama_context::b1_prepare(llama_memory_context_i * mctx, const llama_batch_e
         b1_kv_prompt_cells = n_tokens_all + 512;
         b1_kv_outputs = (uint32_t) std::max<int64_t>(1, std::min<int64_t>(n_tokens_all, n_outputs_all));
         const bool kv_scratch_wanted = b1_kv_scratch_enabled, lend_wanted = b1_lend_scratch;
-        bool reserved = (b1->n_groups() == 1 || adaptive_passes) && b1_reserve_legacy_layers(sizes, n_outputs_all);
+        bool reserved = (b1->n_groups() == 1 || allow_multi_pass) && b1_reserve_legacy_layers(sizes, n_outputs_all);
         // fork: the plan sizes carries and slots before the layer graph is measured. When the graph then lacks VRAM,
         // plan once more leaving that deficit free: the plan lends more resident experts (refilled after the prompt)
-        // instead of allocating fresh VRAM. Opt-in: LLAMA_B1_REPLAN=1.
+        // instead of allocating fresh VRAM. Opt-in: LLAMA_B1_REPLAN=1 (enabled automatically for Nano B1).
         // Allocation rounding can leave the re-plan a little short, so up to three re-plans add each new deficit.
         // [KEEPAUTO] opt-in LLAMA_B1_KEEP_AUTO_MIN_MIB=N (>= 512): when no plan fits with the normal keep reserve,
         // lower the keep in 128 MiB steps down to N and plan again (each step with the usual re-plans). Default off.
-        const int64_t keep_start = b1_ctx_env("LLAMA_B1_KEEP_FREE_MIB", 1536);
+        const int64_t keep_start = llama_b1::default_keep_free_mib(nano_b1);
         const int64_t keep_min   = b1_ctx_env("LLAMA_B1_KEEP_AUTO_MIN_MIB", 0);
+        const bool replan_on     = nano_b1 || b1_ctx_env("LLAMA_B1_REPLAN", 0) != 0;
         for (int64_t keep_try = keep_start; ; ) {
         size_t extra = 0;
-        for (int attempt = 0; attempt < 3 && !reserved && b1_legacy_deficit > 0 && b1_ctx_env("LLAMA_B1_REPLAN", 0) != 0; ++attempt) {
+        for (int attempt = 0; attempt < 3 && !reserved && b1_legacy_deficit > 0 && replan_on; ++attempt) {
             extra += b1_legacy_deficit + ((size_t) 64 << 20);
             LLAMA_LOG_WARN("%s: [B1] re-plan leaving %.1f MiB more free for the layer graph\n", __func__, extra / 1048576.0);
             b1->set_extra_keep(extra);
@@ -17737,7 +17850,7 @@ int llama_context::b1_prepare(llama_memory_context_i * mctx, const llama_batch_e
             b1->drop_carry_spare();
             b1->set_extra_keep(0);
             b1->set_fresh_cap(SIZE_MAX);
-            if (!replanned || (b1->n_groups() != 1 && !adaptive_passes)) {
+            if (!replanned || (b1->n_groups() != 1 && !allow_multi_pass)) {
                 break;
             }
             b1_kv_scratch_enabled = kv_scratch_wanted && b1->n_groups() == 1;
@@ -17756,7 +17869,7 @@ int llama_context::b1_prepare(llama_memory_context_i * mctx, const llama_batch_e
         b1->hold_carry_pin(false);
         b1->drop_carry_spare();
         b1_legacy_deficit = 0;
-        if (kplanned && (b1->n_groups() == 1 || adaptive_passes)) {
+        if (kplanned && (b1->n_groups() == 1 || allow_multi_pass)) {
             b1_kv_scratch_enabled = kv_scratch_wanted && b1->n_groups() == 1;
             b1_lend_scratch = lend_wanted && b1->n_groups() == 1;
             reserved = b1_reserve_legacy_layers(sizes, n_outputs_all);
@@ -17770,6 +17883,11 @@ int llama_context::b1_prepare(llama_memory_context_i * mctx, const llama_batch_e
         if (!reserved) {
             b1_kv_scratch_enabled = false; b1_lend_scratch = false;
             LLAMA_LOG_WARN("%s: [B1] legacy layer reservation failed before applying prompt state\n", __func__);
+            if (nano_b1 && llama_b1::smaller_nano_ubatch(*std::max_element(sizes.begin(), sizes.end())) > 0) {
+                // Keep context MoE cache suspended across ubatch step-down retries (b1_cache_guard_ resumes on exit).
+                b1->end(true);
+                return 2;
+            }
             b1_end(true);
             const int result = normal();
             // A short continuation can be smaller than the ordinary 2048-row
@@ -17782,6 +17900,9 @@ int llama_context::b1_prepare(llama_memory_context_i * mctx, const llama_batch_e
                 return 2;
             }
             return result;
+        }
+        if (nano_b1) {
+            sched_need_reserve = false;
         }
         pp_clock.mark("legacy_reserve");
         b1->start_streaming();
@@ -18241,6 +18362,10 @@ void llama_context::b1_cache_device_prepare() {
 }
 
 int64_t llama_context::b1_final_rows(int64_t n_out, int64_t n_tok) const {
+    if (model.arch == LLM_ARCH_NEMOCHONK) {
+        // NemoChonk runs layer n_layer - 1 over all tokens and crops only after hc_head_read.
+        return n_tok;
+    }
     // fork (Q4ARCH-G4): skipped in-graph MTP prompt ubatches crop the final layer to the 1 carry row
     if (mtp_ingraph.active && mtp_ingraph.cur_mode == llm_mtp_ingraph_params::MODE_SKIP && mtp_ingraph.cur_crop_carry_only) {
         return std::max<int64_t>(n_out, 1);
@@ -18287,14 +18412,135 @@ bool llama_context::b1_cache_graph_reset() {
     return true;
 }
 
-void llama_context::b1_cache_resume() {
-    if (!b1_mc_suspended) {
+void llama_context::b1_trim_gpu_pools() {
+    for (ggml_backend_t backend : backend_ptrs) {
+        if (backend == backend_tsplit_sampler) { continue; }
+        auto * d = ggml_backend_get_device(backend);
+        if (d && ggml_backend_dev_type(d) == GGML_BACKEND_DEVICE_TYPE_GPU) {
+            using trim_fn = size_t (*)(ggml_backend_t);
+            auto trim = (trim_fn) ggml_backend_reg_get_proc_address(ggml_backend_dev_backend_reg(d), "ggml_backend_cuda_pool_trim");
+            if (trim) {
+                trim(backend);
+            }
+        }
+    }
+}
+
+void llama_context::b1_cache_resume_pending(uint32_t n_tokens_all) {
+    if (!b1_ctx_moe_resume_pending || b1_ctx_moe_suspended || !moe_cache) {
         return;
     }
-    // Suspension required this hook, so it must remain available until the session is restored.
-    GGML_ASSERT(b1_cache_graph_reset());
-    ggml_backend_sched_moe_cache_resume(sched.get());
-    b1_mc_suspended = false;
+    // Rate-limit retries so decode never pays repeated graph resets or cache uploads when VRAM stays tight.
+    if (n_tokens_all < 64 && (++b1_ctx_moe_retry_ctr % 64u) != 0u) {
+        return;
+    }
+    const bool fully_suspended = moe_cache->suspended();
+    const size_t cur_sz = fully_suspended ? 0 : moe_cache->size();
+    if (!fully_suspended && b1_ctx_moe_orig_size <= cur_sz) {
+        b1_ctx_moe_resume_pending = false;
+        b1_ctx_moe_orig_size = 0;
+        return;
+    }
+    // For a stepped-down live cache, only attempt regrow when free VRAM actually covers the gap + 512 MiB headroom.
+    if (!fully_suspended) {
+        size_t free_vram = 0, total_vram = 0;
+        for (ggml_backend_t backend : backend_ptrs) {
+            if (backend == backend_tsplit_sampler) { continue; }
+            auto * d = ggml_backend_get_device(backend);
+            if (d && ggml_backend_dev_type(d) == GGML_BACKEND_DEVICE_TYPE_GPU) {
+                ggml_backend_dev_memory(d, &free_vram, &total_vram);
+                break;
+            }
+        }
+        const size_t gap = b1_ctx_moe_orig_size - cur_sz;
+        if (free_vram < gap + (size_t(512) << 20)) {
+            return;
+        }
+    }
+    b1_ctx_moe_suspended = true;
+    b1_cache_resume();
+}
+
+void llama_context::b1_cache_resume() {
+    if (b1_mc_suspended) {
+        // Suspension required this hook, so it must remain available until the session is restored.
+        GGML_ASSERT(b1_cache_graph_reset());
+        ggml_backend_sched_moe_cache_resume(sched.get());
+        b1_mc_suspended = false;
+    }
+    if (b1_ctx_moe_suspended) {
+        if (b1 && b1->has_plan()) {
+            b1->end(true);
+        }
+        (void) b1_cache_graph_reset();
+        if (sched) {
+            ggml_backend_sched_reset(sched.get());
+            ggml_backend_sched_reset_compute(sched.get());
+        }
+        sched_need_reserve = true;
+        // Also release any MTP helper compute scratch grown during prompt ubatch handoff before resuming banks.
+        if (compute_peer && compute_peer->sched && cparams.ctx_type == LLAMA_CONTEXT_TYPE_DEFAULT) {
+            compute_peer->synchronize();
+            (void) compute_peer->b1_cache_graph_reset();
+            ggml_backend_sched_reset(compute_peer->sched.get());
+            ggml_backend_sched_reset_compute(compute_peer->sched.get());
+            compute_peer->sched_need_reserve = true;
+            compute_peer->b1_trim_gpu_pools();
+        }
+        b1_trim_gpu_pools();
+        if (moe_cache) {
+            if (b1_ctx_moe_resume_pending && !moe_cache->suspended() &&
+                    b1_ctx_moe_orig_size > moe_cache->size()) {
+                // Previous resume had to step down: try restoring full original size now that decode scratch is small.
+                moe_cache->suspend();
+                if (!moe_cache->resize(b1_ctx_moe_orig_size)) {
+                    (void) moe_cache->resume();
+                }
+            }
+            if (moe_cache->suspended()) {
+                const int64_t t0 = ggml_time_us();
+                bool resumed = moe_cache->resume();
+                if (!resumed) {
+                    b1_trim_gpu_pools();
+                    resumed = moe_cache->resume();
+                }
+                if (!resumed && moe_cache->size() > (size_t(256) << 20)) {
+                    size_t target = (moe_cache->size() * 3) / 4;
+                    for (int tries = 0; tries < 3 && !resumed && target >= (size_t(256) << 20); ++tries) {
+                        if (moe_cache->resize(target) && moe_cache->resume()) {
+                            resumed = true;
+                            break;
+                        }
+                        if (!moe_cache->suspended()) {
+                            moe_cache->suspend();
+                        }
+                        target = (target * 3) / 4;
+                    }
+                }
+                if (resumed) {
+                    const size_t now_sz = moe_cache->size();
+                    const bool full_sz  = now_sz >= b1_ctx_moe_orig_size;
+                    b1_ctx_moe_resume_pending = !full_sz;
+                    if (full_sz) {
+                        b1_ctx_moe_orig_size = 0;
+                    }
+                    LLAMA_LOG_INFO("%s: [NANO-B1] resumed context MoE cache (%.1f MiB%s) in %.1f ms\n",
+                            __func__, now_sz / 1048576.0, full_sz ? "" : ", stepped down; will retry full size",
+                            (ggml_time_us() - t0) / 1000.0);
+                } else {
+                    b1_ctx_moe_resume_pending = true;
+                    LLAMA_LOG_ERROR("%s: [NANO-B1] failed to resume context MoE cache after layer-major prefill (will retry next decode)\n", __func__);
+                }
+            } else {
+                b1_ctx_moe_resume_pending = false;
+                b1_ctx_moe_orig_size = 0;
+            }
+        } else {
+            b1_ctx_moe_resume_pending = false;
+            b1_ctx_moe_orig_size = 0;
+        }
+        b1_ctx_moe_suspended = false;
+    }
 }
 
 bool llama_context::b1_run_prefix(llama_memory_context_i * mctx, size_t ub0, ggml_status & status) {
@@ -18331,7 +18577,9 @@ bool llama_context::b1_run_prefix(llama_memory_context_i * mctx, size_t ub0, ggm
             n_outputs = 0;
             b1_cur = { true, l0, l1, b1->carry(u), b1->ffn(u), b1->ffn_enabled() ? 1 : 0 };
             // a short ubatch: the normal path computes the RAM experts of this layer on the CPU, so B1 does too
-            const bool home = b1->layer_streamed(l0) && !b1->host_rows_on_gpu(mctx->get_ubatch().n_tokens);
+            // (Nano keeps streamed experts on the GPU slot to match decode MoE cache execution)
+            const bool home = model.arch != LLM_ARCH_NEMOCHONK && b1->layer_streamed(l0) &&
+                    !b1->host_rows_on_gpu(mctx->get_ubatch().n_tokens);
             if (home) {
                 b1->ubatch_home(l0, true);
             }

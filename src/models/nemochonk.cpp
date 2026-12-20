@@ -95,7 +95,9 @@ public:
     virtual ~llm_graph_input_nc_idx() = default;
 
     void set_input(const llama_ubatch * ubatch) override {
-        mctx->get_idx()->set_input_k_idxs(k_idxs, ubatch);
+        if (k_idxs && k_idxs->buffer) {
+            mctx->get_idx()->set_input_k_idxs(k_idxs, ubatch);
+        }
     }
 
     bool can_reuse(const llm_graph_params & params) override {
@@ -858,17 +860,34 @@ ggml_tensor * llm_build_nemochonk_base::build_gdp(llm_graph_input_rs * inp, ggml
 
 llama_model_nemochonk::graph::graph(const llm_graph_params & params) :
     llm_build_nemochonk_base(params) {
+    // [B1] layer range of this graph: the whole model unless layer-major prefill builds one slice [b1_l0, b1_l1)
+    const int  b1_l0    = b1_il0;
+    const int  b1_l1    = b1_il1 < 0 ? (int) n_layer : b1_il1;
+    const bool b1_full  = b1_l0 == 0 && b1_l1 == (int) n_layer;
+    const bool b1_first = b1_l0 == 0;
+    const bool b1_last  = b1_l1 == (int) n_layer;
+    GGML_ASSERT(0 <= b1_l0 && b1_l0 < b1_l1 && b1_l1 <= (int) n_layer);
+    GGML_ASSERT((b1_first && b1_last) || b1_carry != nullptr);
+
+    bool b1_has_dsa = false;
+    for (int il = b1_l0; il < b1_l1; ++il) {
+        if (!hparams.is_recr(il)) {
+            b1_has_dsa = true;
+            break;
+        }
+    }
+
     auto * inp = build_inp_mem_hybrid();
-    auto * ids = build_inp_out_ids();
-    auto * x   = build_inp_embd(model.tok_embd);
+    auto * ids = b1_last  ? build_inp_out_ids()           : nullptr;
+    auto * x   = b1_first ? build_inp_embd(model.tok_embd) : nullptr;
 
     // the indexer cache sits next to the attention cache and shares its cells
     const auto * mctx_hyb = static_cast<const llama_memory_hybrid_idx_context *>(inp->mctx);
-    auto * inp_idx = build_inp_nc_idx(mctx_hyb);
+    llm_graph_input_nc_idx * inp_idx = b1_has_dsa ? build_inp_nc_idx(mctx_hyb) : nullptr;
 
     // [GDP-TAPEFOLD] Allocate shared per-step control input for T <= 8 verify/decode batches (0 prefill overhead)
     const auto * mctx_recr = inp->get_recr() ? inp->get_recr()->mctx : nullptr;
-    const bool use_gdp_tf = hparams.ssm_gdp_tapefold && mctx_recr != nullptr && mctx_recr->get_gdp_tapefold() &&
+    const bool use_gdp_tf = b1_full && hparams.ssm_gdp_tapefold && mctx_recr != nullptr && mctx_recr->get_gdp_tapefold() &&
             ubatch.equal_seqs() && ubatch.n_seq_tokens >= 1 && ubatch.n_seq_tokens <= (uint32_t) GGML_GDP_TAPE_MAX_TOK &&
             (is_reserve || mctx_recr->is_gdp_tapefold_live());
     if (use_gdp_tf) {
@@ -888,7 +907,7 @@ llama_model_nemochonk::graph::graph(const llm_graph_params & params) :
     // pre-attention/shortcut reads before both RMSNorms so {RMS_NORM_0, MUL_0, RMS_NORM_1, MUL_1} are strictly
     // adjacent for the bit-exact 2-CTA dual RMSNorm kernel; residual write+add fuses directly on the unchanged
     // {MUL_MAT(w, u), ADD} pattern. Flag-off and N > 1 keep the exact unmodified plain graph.
-    const bool fuse_tail_n1 = n_tokens == 1 && llama_model_nano_hc_tail_enabled(&model);
+    const bool fuse_tail_n1 = b1_full && n_tokens == 1 && llama_model_nano_hc_tail_enabled(&model);
     if (fuse_tail_n1 && !is_reserve) {
         static std::atomic<int> logged{-1};
         if (llama_log_once(logged)) {
@@ -897,7 +916,15 @@ llama_model_nemochonk::graph::graph(const llm_graph_params & params) :
     }
 
     // streams are [n_stream, n_embd*n_tokens]: the stream index runs fastest
-    auto * streams = ggml_repeat_4d(ctx0, ggml_reshape_2d(ctx0, x, 1, n_embd*n_tokens), n_stream, n_embd*n_tokens, 1, 1);
+    ggml_tensor * streams = nullptr;
+    if (b1_first) {
+        streams = ggml_repeat_4d(ctx0, ggml_reshape_2d(ctx0, x, 1, n_embd*n_tokens), n_stream, n_embd*n_tokens, 1, 1);
+    } else {
+        GGML_ASSERT(b1_carry->type == GGML_TYPE_F32 && b1_carry->ne[0] == n_stream &&
+                    b1_carry->ne[1] == n_embd * n_tokens && b1_carry->ne[2] == 1 && b1_carry->ne[3] == 1 &&
+                    ggml_is_contiguous(b1_carry));
+        streams = b1_carry;
+    }
     auto read = [&](ggml_tensor * weights, ggml_tensor * norm, int il) {
         auto * sum = build_lora_mm(weights, streams);
         return build_norm(ggml_reshape_2d(ctx0, sum, n_embd, n_tokens), norm, nullptr, LLM_NORM_RMS, il);
@@ -908,7 +935,7 @@ llama_model_nemochonk::graph::graph(const llm_graph_params & params) :
         streams = ggml_add(ctx0, build_lora_mm(mix, streams), build_lora_mm(w, u));
     };
 
-    for (int il = 0; il < n_layer; ++il) {
+    for (int il = b1_l0; il < b1_l1; ++il) {
         const auto & l = model.layers[il];
         nanopf_exact = {};
         nanopf_exact_handoff exact_early;
@@ -918,7 +945,7 @@ llama_model_nemochonk::graph::graph(const llm_graph_params & params) :
         // ineligible paths (including legacy prefetch) keep the exact base construction and expansion order.
         const int64_t exact_n_used = hparams.n_expert_used(il);
         int32_t exact_cache_il = -1;
-        if (llama_moe_og_exact_enabled() &&
+        if (b1_full && llama_moe_og_exact_enabled() &&
                 l.hc_moe_read && l.ffn_norm && l.ffn_gate_inp && l.ffn_up_exps && l.ffn_down_exps &&
                 !l.has_moe_bucket_split() && moe_cache != nullptr && !cparams.cb_eval &&
                 !cparams.embeddings && n_tokens == 1 && ubatch.n_seqs == 1 && n_outputs == 1 &&
@@ -1024,7 +1051,7 @@ llama_model_nemochonk::graph::graph(const llm_graph_params & params) :
                 ggml_build_forward_expand(gf, cur);
             }
             // fork (NANOPF): router-first expert prefetch (verbatim base path when exact-PF is off or ineligible).
-            if (shortcut && l.ffn_gate_inp && moe_cache != nullptr && (cparams.moe_prefetch != 0 || moe_cache->og_idle_prefetch_active()) && !cparams.cb_eval &&
+            if (b1_full && shortcut && l.ffn_gate_inp && moe_cache != nullptr && (cparams.moe_prefetch != 0 || moe_cache->og_idle_prefetch_active()) && !cparams.cb_eval &&
                     n_tokens > 0 && n_tokens <= 8 && n_tokens*hparams.n_expert_used(il) <= GGML_MOE_OG_MAX_IDS && cparams.ctx_type == LLAMA_CONTEXT_TYPE_DEFAULT &&
                     moe_cache->og_prefetch_active()) {
                 logits_early = build_lora_mm(l.ffn_gate_inp, shortcut);
@@ -1078,7 +1105,7 @@ llama_model_nemochonk::graph::graph(const llm_graph_params & params) :
         };
         // Exact prefetch already started the lookup and builds the shared expert before entering build_moe_ffn.
         // Fallback collection needs exactly one route output per layer even if an early lookup would decline.
-        if (exact_cache_il < 0 && !ubatch.verify_collect_ids && shortcut && l.ffn_norm && moe_cache && moe_cache->og_early_demand() && !cparams.cb_eval &&
+        if (b1_full && exact_cache_il < 0 && !ubatch.verify_collect_ids && shortcut && l.ffn_norm && moe_cache && moe_cache->og_early_demand() && !cparams.cb_eval &&
                 !moe_stream && n_tokens > 0 && n_tokens <= 8 && n_tokens*hparams.n_expert_used(il) <= moe_cache->og_id_limit() &&
                 cparams.ctx_type == LLAMA_CONTEXT_TYPE_DEFAULT) {
             // The shared expert reads cur after attention. The router and routed projections only need shortcut.
@@ -1105,6 +1132,14 @@ llama_model_nemochonk::graph::graph(const llm_graph_params & params) :
             write(l.hc_ffn_mix, l.hc_ffn_write, cur);
         }
         cb(streams, "l_out", il);
+    }
+    if (!b1_last) {
+        // [B1] hand the wide residual streams to the next layer range; this graph has no outputs
+        GGML_ASSERT(streams->type == b1_carry->type && b1_carry->ne[0] == streams->ne[0] &&
+                    b1_carry->ne[1] == streams->ne[1] && b1_carry->ne[2] == streams->ne[2] &&
+                    b1_carry->ne[3] == streams->ne[3]);
+        ggml_build_forward_expand(gf, ggml_cpy(ctx0, streams, b1_carry));
+        return;
     }
     x = read(model.hc_head_read, model.output_norm, -1);
 

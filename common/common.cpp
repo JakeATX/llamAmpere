@@ -3625,10 +3625,20 @@ common_init_result::common_init_result(common_params & params, bool model_only, 
         // LLAMA_UB_CEILING wins in either direction (lowering only here; raising is the table's job), LLAMA_NANO_UB_DEFAULT=0 and explicit -ub keep theirs.
         const char * nub = getenv("LLAMA_NANO_UB_DEFAULT");
         const bool nano_off = nub && nub[0] && atoi(nub) == 0; // exact rollback: the whole Nano post-load adjustment is off, ceilings included
+        const char * nano_b1_env = getenv("LLAMA_NANO_B1_PREFILL");
+        const bool nano_b1_on = cparams.op_offload && nano_b1_env && nano_b1_env[0] && atoi(nano_b1_env) != 0;
         const int32_t uc_v = nano_ub_env();
         int32_t target = 0;
         if (!nano_off) {
-            target = uc_v > 0 ? uc_v : 1024;
+            if (uc_v > 0) {
+                target = uc_v;
+            } else if (!nano_b1_on) {
+                target = 1024;
+            }
+        }
+        if (nano_b1_on && !nano_off && uc_v <= 0) {
+            LOG_INF("%s: [NANOUB] LLAMA_NANO_B1_PREFILL=1: keeping dynamic ub ceiling %d (layer-major prefill preserves full decode MoE cache)\n",
+                    __func__, cparams.n_ubatch);
         }
         if (uc_v > 0 && !nano_off) {
             params.n_ubatch_cap_src = "LLAMA_UB_CEILING"; // the effective source, even when nothing changes
@@ -3646,6 +3656,44 @@ common_init_result::common_init_result(common_params & params, bool model_only, 
             }
             LOG_INF("%s: [NANOUB] Nano with host experts: dynamic ub ceiling %d (%s); LLAMA_NANO_UB_DEFAULT=0 restores the table\n", __func__,
                     target, uc_v > 0 ? "LLAMA_UB_CEILING" : "more VRAM for the expert cache");
+        }
+    }
+
+    // Opt-in Nano layer-major prefill (LLAMA_NANO_B1_PREFILL=1): raise logical n_batch automatically so
+    // single-slot prompts up to 128K run in a single layer-major pass (1x PCIe expert read) instead of slicing at -b 4096.
+    // Respects explicit -b/--batch-size/LLAMA_ARG_BATCH, multi-slot (-np > 1), embeddings/perplexity/imatrix, and low-RAM hosts.
+    {
+        const char * nano_b1_env = getenv("LLAMA_NANO_B1_PREFILL");
+        const bool nano_b1_on = cparams.op_offload && nano_b1_env && nano_b1_env[0] && atoll(nano_b1_env) != 0;
+        const char * batch_env = getenv("LLAMA_NANO_B1_BATCH");
+        const int64_t batch_cfg = batch_env && batch_env[0] ? atoll(batch_env) : 131072LL;
+        if (nano_b1_on && batch_cfg > 0 && !params.batch_size_explicit && !params.all_logits_tool &&
+                params.n_parallel <= 1 && cparams.n_seq_max <= 1 &&
+                cparams.ctx_type == LLAMA_CONTEXT_TYPE_DEFAULT && params.n_gpu_layers != 0 &&
+                cparams.attention_type != LLAMA_ATTENTION_TYPE_NON_CAUSAL &&
+                !cparams.embeddings && !params.embedding &&
+                llama_model_is_nano(model) && llama_model_host_expert_bytes(model) > 0) {
+            uint32_t target_b = (uint32_t) std::clamp<int64_t>(batch_cfg, 4096LL, 524288LL);
+            const uint32_t ctx_eff = cparams.n_ctx > 0 ? cparams.n_ctx : (uint32_t) llama_model_n_ctx_train(model);
+            if (ctx_eff > 0) {
+                target_b = std::min(target_b, ctx_eff);
+            }
+            // Guard temporary host MTP hidden buffer (12 KiB/tok, shrunk back on decode) on low-RAM hosts.
+            uint64_t ram_total = 0, ram_avail = 0;
+            if (!batch_env && common_host_memory(ram_total, ram_avail)) {
+                if (ram_avail < (uint64_t(4) << 30)) {
+                    target_b = std::min<uint32_t>(target_b, 16384u);
+                } else if (ram_avail < (uint64_t(8) << 30)) {
+                    target_b = std::min<uint32_t>(target_b, 32768u);
+                }
+            }
+            if (target_b > cparams.n_batch) {
+                const uint32_t old_b = cparams.n_batch;
+                cparams.n_batch = target_b;
+                params.n_batch  = (int32_t) target_b;
+                LOG_INF("%s: [NANO-B1] auto n_batch %u -> %u for single-pass layer-major prefill (LLAMA_NANO_B1_BATCH=0 or explicit -b overrides)\n",
+                        __func__, old_b, target_b);
+            }
         }
     }
 

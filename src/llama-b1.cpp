@@ -138,6 +138,13 @@ llama_b1::llama_b1(const llama_model & model, ggml_backend_t backend_gpu) : mode
         if (name.find("_exps") == std::string::npos || il < 0 || il >= n_layer) {
             continue; // not an expert tensor, or a layer the prefill does not run (MTP)
         }
+        if (model.arch == LLM_ARCH_NEMOCHONK &&
+                (name.find("_exps_perm") != std::string::npos ||
+                 name.find("_map") != std::string::npos ||
+                 name.find("_slot") != std::string::npos ||
+                 name.find(".scale") != std::string::npos)) {
+            continue; // skip non-weight expert metadata tensors on NemoChonk
+        }
 
         ggml_backend_buffer_t buf = t->buffer;
         const char * tname = ggml_type_name(t->type);
@@ -655,9 +662,9 @@ bool llama_b1::begin(const std::vector<uint32_t> & ub_tokens, uint32_t group_ub_
         // scalar scales and MMQ quantization storage before borrowing the cache.
         phase_scratch = std::max(phase_scratch, rows * (4*n_embd + 8*hidden + 512) * sizeof(float));
     }
-    const size_t keep_default = ffn_requested ? phase_scratch >> 20 : 1536;
+    const size_t keep_default = ffn_requested ? phase_scratch >> 20 : (size_t) std::max<int64_t>(0, default_keep_free_mib(nano_prefill));
     const size_t keep = std::max(phase_scratch, (size_t) std::max<int64_t>(0,
-            keep_override_mib >= 0 ? keep_override_mib : b1_env_int("LLAMA_B1_KEEP_FREE_MIB", keep_default)) << 20);
+            keep_override_mib >= 0 ? keep_override_mib : (ffn_requested ? b1_env_int("LLAMA_B1_KEEP_FREE_MIB", keep_default) : (int64_t) keep_default)) << 20);
     const size_t fresh_avail = std::min(fresh_cap, free_mem > keep + extra_keep ? free_mem - keep - extra_keep : 0);
 
     // page-cache budget: every pass reads the streamed experts in the same fixed order, the experts kept in RAM from
@@ -845,13 +852,85 @@ bool llama_b1::begin(const std::vector<uint32_t> & ub_tokens, uint32_t group_ub_
     one_slot = false;
     // [PP12] host carry: keep one pass over the experts when only the carries keep the whole group out of VRAM.
     // RAM rule: adaptive carries use half the RAM above 5 GiB; the control keeps its 80% budget.
-    const int64_t host_carry_mode = ffn_requested ? 0 : b1_env_int("LLAMA_B1_HOST_CARRY", 0);
+    const char * hc_env = getenv("LLAMA_B1_HOST_CARRY");
+    const int64_t host_carry_mode = ffn_requested ? 0 :
+            (hc_env && *hc_env ? atoll(hc_env) : (nano_prefill ? 1 : 0));
     size_t host_carry_total = 0;
     size_t host_carry_budget = SIZE_MAX;
     for (uint32_t n : ub_n) {
         host_carry_total += b1_align_up((size_t) n * n_embd * n_hc * sizeof(float), align);
     }
-    if (host_carry_mode > 0 && nub > 1) {
+
+    // For Nano wide-residual (3 x n_embd F32 = 36 KiB/tok), VRAM macro-chunking (>= 16K tok/pass)
+    // eliminates ~2.09 MB/tok of carry PCIe traffic and needs 0 pinned host carry RAM.
+    // Fall back to bounded async host carry when free VRAM cannot fit >= 16K tok alongside 2 expert slots,
+    // or when LLAMA_B1_HOST_CARRY=2 explicitly forces host carry.
+    if (nano_prefill && nub > 1) {
+        size_t vram_g_fit = 0;
+        std::tuple<size_t, std::vector<int>, std::vector<std::pair<int, size_t>>,
+                std::vector<std::pair<char *, std::pair<ggml_backend_buffer_t, size_t>>>, size_t> vram_best;
+        if (host_carry_mode < 2) {
+            for (size_t g = g_max; g >= 1; --g) {
+                if (try_group(g)) {
+                    vram_g_fit = g;
+                    vram_best  = std::make_tuple(g_sel, lent_sel, place_sel, regs_sel, fresh_sel);
+                    break;
+                }
+            }
+        }
+        const bool vram_good = vram_g_fit > 0 &&
+                (vram_g_fit == g_max || (size_t) vram_g_fit * max_tok >= nano_vram_carry_min_tokens());
+        if (vram_good) {
+            g_fit = vram_g_fit;
+        } else if (host_carry_mode > 0) {
+            const int64_t ram_now = b1_ram_available();
+            const int64_t ram = ram_now + (carry_pin_spare ? (int64_t) ggml_backend_buffer_get_size(carry_pin_spare) : 0) +
+                    (carry_chunk_spare ? (int64_t) carry_chunk_spare->size : 0);
+            const size_t max_carry = nano_carry_max_bytes();
+            const size_t fit = nano_fit_host_carry_group(ram > 0 ? (uint64_t) ram : 0, carry_bytes, max_carry, g_max);
+            if (fit == 0) {
+                LLAMA_LOG_WARN("%s: [NANO-B1] host carry needs at least %.1f MiB pinned RAM (MemAvailable %.1f MiB, 5 GiB floor); "
+                        "staying with VRAM carry\n", __func__, carry_bytes / 1048576.0, ram / 1048576.0);
+            } else {
+                const size_t hc_g = fit;
+                host_carry_budget = hc_g * carry_bytes;
+                if (hc_g < nub) {
+                    host_carry_total = hc_g * carry_bytes;
+                    bounded_host_carry = true;
+                }
+                carry_host = true;
+                const char * async_env = getenv("LLAMA_B1_HOST_CARRY_ASYNC");
+                const bool want_async  = async_env && *async_env ? (atoll(async_env) > 0) : true;
+                const int64_t one_mode = b1_env_int("LLAMA_B1_HOST_CARRY_ONE_SLOT", 1);
+                for (int pass = one_mode >= 2 ? 2 : 0; g_fit == 0 && pass < (one_mode > 0 ? 4 : 2); ++pass) {
+                    one_slot    = pass >= 2;
+                    carry_async = want_async && pass % 2 == 0;
+                    if (!want_async && pass % 2 == 0) {
+                        continue;
+                    }
+                    if (try_group(hc_g)) {
+                        g_fit = hc_g;
+                    }
+                }
+                if (g_fit == 0 || (vram_g_fit >= g_fit && host_carry_mode < 2)) {
+                    carry_async = false;
+                    carry_host  = false;
+                    one_slot    = false;
+                    bounded_host_carry = false;
+                    if (vram_g_fit > 0) {
+                        g_fit = vram_g_fit;
+                        std::tie(g_sel, lent_sel, place_sel, regs_sel, fresh_sel) = vram_best;
+                    } else {
+                        g_fit = 0;
+                    }
+                }
+            }
+        }
+        if (g_fit == 0 && vram_g_fit > 0) {
+            g_fit = vram_g_fit;
+            std::tie(g_sel, lent_sel, place_sel, regs_sel, fresh_sel) = vram_best;
+        }
+    } else if (host_carry_mode > 0 && nub > 1) {
         if (host_carry_mode < 2 && try_group(g_max)) {
             g_fit = g_max;
         } else {
@@ -947,7 +1026,8 @@ bool llama_b1::begin(const std::vector<uint32_t> & ub_tokens, uint32_t group_ub_
                 carry_bytes/1048576.0, lend_cap/1048576.0);
         return false;
     }
-    if (bounded_host_carry && carry_host) {
+    if ((bounded_host_carry || (nano_prefill && g_sel < nub)) && carry_host) {
+        bounded_host_carry = bounded_host_carry || (nano_prefill && g_sel < nub);
         host_carry_total = g_sel * carry_bytes;
     }
     if (adaptive_passes) {
@@ -1079,7 +1159,9 @@ bool llama_b1::begin(const std::vector<uint32_t> & ub_tokens, uint32_t group_ub_
     carries.resize(nub);
     for (size_t u = 0; u < nub; ++u) {
         const placement & p = carry_place[carry_host ? u % n_host_slots() : u % g_sel];
-        ggml_tensor * t = ggml_new_tensor_3d(ctx_meta, GGML_TYPE_F32, n_embd, n_hc, ub_n[u]);
+        ggml_tensor * t = model.arch == LLM_ARCH_NEMOCHONK
+            ? ggml_new_tensor_2d(ctx_meta, GGML_TYPE_F32, n_hc, n_embd * ub_n[u])
+            : ggml_new_tensor_3d(ctx_meta, GGML_TYPE_F32, n_embd, n_hc, ub_n[u]);
         t->buffer = regions[p.region].buf;
         t->data   = regions[p.region].base + p.offs;
         ggml_format_name(t, "b1_carry_%zu", u);
@@ -1090,7 +1172,8 @@ bool llama_b1::begin(const std::vector<uint32_t> & ub_tokens, uint32_t group_ub_
         const int64_t t_alloc0 = ggml_time_us();
         ggml_backend_buffer_type_t buft_host = ggml_backend_dev_host_buffer_type(dev);
         bool reused = false;
-        const bool chunked = b1_env_int("LLAMA_B1_CARRY_PIN_CHUNKED", 0) > 0;
+        const char * chunked_env = getenv("LLAMA_B1_CARRY_PIN_CHUNKED");
+        const bool chunked = chunked_env && *chunked_env ? (atoll(chunked_env) > 0) : nano_prefill;
         if (chunked && carry_chunk_spare && carry_chunk_spare->size >= host_carry_total &&
                 carry_chunk_spare->size <= host_carry_budget) {
             carry_chunk     = std::move(carry_chunk_spare); // [PINCH] same call; its helper may still be pinning
@@ -1878,9 +1961,12 @@ void llama_b1::pass_compute(size_t ub, int64_t host_us) {
 
 void llama_b1::pass_end(size_t ub) {
     ggml_backend_synchronize(backend_gpu);
-    // fork: the next pass may reuse the same host carry rows.
-    if (carry_host && g_ub < ub_n.size() && backend_carry && adaptive_passes_enabled(small_card)) {
+    // fork: the next pass may reuse the same host carry rows and async carry slots.
+    if (carry_host && g_ub < ub_n.size() && backend_carry && (adaptive_passes_enabled(small_card) || nano_prefill)) {
         ggml_backend_synchronize(backend_carry);
+        if (nano_prefill) {
+            carry_pend[0] = carry_pend[1] = SIZE_MAX;
+        }
     }
     pass_wall_us[ub / g_ub] = ggml_time_us() - pass_start_us[ub / g_ub];
 }

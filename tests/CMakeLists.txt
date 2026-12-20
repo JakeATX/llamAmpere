@@ -1464,3 +1464,10 @@ target_link_libraries(test-gdp-tapefold-cpu PRIVATE ggml)
 target_include_directories(test-gdp-tapefold-cpu PRIVATE ${PROJECT_SOURCE_DIR}/ggml/src/ggml-cpu ${PROJECT_SOURCE_DIR}/ggml/src/ggml-cuda ${PROJECT_SOURCE_DIR}/ggml/src)
 target_compile_features(test-gdp-tapefold-cpu PRIVATE cxx_std_17)
 llama_test(test-gdp-tapefold-cpu LABEL "main;cpu")
+
+# Pure-CPU unit tests for opt-in NemoChonk Nano layer-major prefill planning & env gating
+add_executable(test-nano-b1-prefill test-nano-b1-prefill.cpp)
+target_link_libraries(test-nano-b1-prefill PRIVATE llama ggml)
+target_include_directories(test-nano-b1-prefill PRIVATE ${PROJECT_SOURCE_DIR}/src ${PROJECT_SOURCE_DIR}/include)
+target_compile_features(test-nano-b1-prefill PRIVATE cxx_std_17)
+llama_test(test-nano-b1-prefill LABEL "main;cpu")

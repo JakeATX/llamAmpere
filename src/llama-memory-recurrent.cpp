@@ -1,4 +1,6 @@
 #include "llama-memory-recurrent.h"
+
+#include "llama-b1.h"
 #include "llama-hydra.h"
 
 #include "ggml-backend.h"
@@ -3281,8 +3283,9 @@ bool llama_memory_recurrent_context::b1_supported() const {
     // gdn_replay bookkeeping (replay_len, ckpt_span, s_stale) is consumed while the inputs are set, so each view
     // carries the values its ubatch sees in the normal order (b1_save). The ring layout changes rs_base while the
     // inputs are set, so it stays off.
+    const bool allow_gdp_tf_b1 = mem->gdp_tapefold && llama_b1::nano_prefill_enabled();
     if (status != LLAMA_MEMORY_STATUS_SUCCESS || is_full || ubatches.empty() ||
-            mem->rs_ring || mem->gdp_tapefold || mem->tree1seq_armed_cols() != 0) {
+            mem->rs_ring || (mem->gdp_tapefold && !allow_gdp_tf_b1) || mem->tree1seq_armed_cols() != 0) {
         return false;
     }
     if (mem->fast_ssm_verify) {
@@ -3320,6 +3323,24 @@ void llama_memory_recurrent_context::b1_save() {
                 if (seq >= 0 && (size_t) seq < v.rs_idx.size()) {
                     v.rs_idx[seq] = 0;
                 }
+            }
+        }
+    }
+    if (mem->gdp_tapefold) {
+        // Layer-major prefill runs the committed 1-plane ggml_gdp_net path for every ubatch (including any <= 8-token
+        // tail ubatch). Flush any prior decode tape on ubatch 0 and keep rs_valid/gdp_tf cleared so decode tapefold
+        // resumes cleanly from the committed 1-plane state once prefill ends.
+        if (i_next == 0) {
+            (void) mem->flush_gdp_tapefold(-1, /*sync=*/false);
+        }
+        const auto & ub = ubatches[i_next];
+        for (uint32_t i = 0; i < ub.n_seqs_unq; ++i) {
+            const llama_seq_id seq = ub.seq_id_unq[i];
+            if (seq >= 0 && (size_t) seq < mem->gdp_tf.size()) {
+                mem->gdp_tf[seq] = {};
+            }
+            if (seq >= 0 && (size_t) seq < mem->rs_valid.size()) {
+                mem->rs_valid[seq] = 0;
             }
         }
     }

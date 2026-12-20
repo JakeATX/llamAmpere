@@ -806,6 +806,7 @@ struct common_params {
     bool gdn_replay_explicit         = false;
     bool ubatch_size_explicit        = false;
     bool batch_size_explicit         = false;
+    bool all_logits_tool             = false; // true for embedding/perplexity/imatrix (requests logits on all batch tokens)
     bool spec_draft_depth_explicit   = false;
     bool spec_draft_window_explicit  = false;
     enum llama_load_mode  load_mode  = LLAMA_LOAD_MODE_AUTO; // how to load the model
