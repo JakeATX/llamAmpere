@@ -7282,7 +7282,7 @@ private:
             // or on <24 GB cards (user-explicit LLAMA_MTP_GPU_VERIFY=1/greedy still overrides).
             bool gpu_verify_ok = server_mtp_gpu_verify_enabled();
             if (gpu_verify_ok && !common_arch_defaults_env_is_user("LLAMA_MTP_GPU_VERIFY")) {
-                const uint32_t n_ctx_cur = ctx ? llama_n_ctx(ctx) : 0;
+                const uint32_t n_ctx_cur = ctx_tgt ? llama_n_ctx(ctx_tgt) : 0;
                 const size_t min_mib = common_arch_min_gpu_total_mib(params_base);
                 if (n_ctx_cur > 163840 || (min_mib > 0 && min_mib < 23552)) {
                     gpu_verify_ok = false;
