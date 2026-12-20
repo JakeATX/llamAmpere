@@ -1127,8 +1127,27 @@ bool llama_b1::begin(const std::vector<uint32_t> & ub_tokens, uint32_t group_ub_
             }
             return false;
         }
-        one_slot = true;
-        if (try_group(g_max)) {
+        // LLAMA_B1_KEEP_WHOLE=1 (whole-layer reads): one slot serialises every layer's copy behind its compute, which
+        // costs more than the kept experts save; ask the cache for what TWO slots lack instead
+        if (b1_env_int("LLAMA_B1_KEEP_WHOLE", 0) != 0 && b1_env_int("LLAMA_B1_KEEP_ONE_SLOT", 0) == 0) {
+            if (try_group(g_max)) {
+                g_fit = g_max;
+            }
+        }
+        if (g_fit == 0 && b1_env_int("LLAMA_B1_KEEP_WHOLE", 0) != 0 && b1_env_int("LLAMA_B1_KEEP_ONE_SLOT", 0) == 0) {
+            const size_t need = minimum_fresh == SIZE_MAX ? SIZE_MAX : minimum_fresh + keep + extra_keep;
+            const size_t lack = need == SIZE_MAX ? SIZE_MAX : std::max<size_t>(need > free_mem ? need - free_mem : 0, (size_t) 1 << 20);
+            if (borrow_bytes) {
+                *borrow_bytes = lack;
+            }
+            LLAMA_LOG_WARN("%s: [B1KEEP] one group of %zu ubatches with two expert slots does not fit: %.1f MiB free VRAM, "
+                    "plan %.1f MiB + keep %.1f MiB + margin %.1f MiB, %.1f MiB short\n", __func__, nub, free_mem/1048576.0,
+                    minimum_fresh == SIZE_MAX ? -1.0 : minimum_fresh/1048576.0, keep/1048576.0, extra_keep/1048576.0,
+                    lack == SIZE_MAX ? -1.0 : lack/1048576.0);
+            return false;
+        }
+        one_slot = g_fit == 0;
+        if (g_fit != 0 || try_group(g_max)) {
             g_fit = g_max;
         } else {
             one_slot = false;

@@ -19415,8 +19415,13 @@ bool llama_context::b1_plan_kept(const std::vector<uint32_t> & sizes, uint32_t g
     const size_t min_keep = (size_t) std::max<int64_t>(0, b1_ctx_env("LLAMA_B1_KEEP_CACHE_MIN_MIB", 256)) << 20;
     const bool tier_first = b1_ctx_env("LLAMA_B1_KEEP_CACHE_TIER", 1) != 0;
     const char * why = nullptr;
-    if (!packed_ffn || lean_legacy || group_ub != 0 || b1_ctx_env("LLAMA_B1_ROUTED_ONLY", 0) == 0) {
-        why = "it needs the packed FFN (LLAMA_B1_FFN=1) with routed-only reads (LLAMA_B1_ROUTED_ONLY=1) in one group";
+    // LLAMA_B1_KEEP_WHOLE=1: whole-layer reads (no routed-only, e.g. qwen4exp) also take the kept experts device to
+    // device and stream only the rest; the plan keeps two expert slots when they fit beside the kept cache
+    const bool keep_whole = b1_ctx_env("LLAMA_B1_KEEP_WHOLE", 0) != 0;
+    if (!packed_ffn || lean_legacy || group_ub != 0 || (!keep_whole && b1_ctx_env("LLAMA_B1_ROUTED_ONLY", 0) == 0)) {
+        why = keep_whole ? "it needs the packed FFN (LLAMA_B1_FFN=1) in one group" :
+            "it needs the packed FFN (LLAMA_B1_FFN=1) with routed-only reads (LLAMA_B1_ROUTED_ONLY=1) in one group "
+            "(or LLAMA_B1_KEEP_WHOLE=1)";
     }
     bool planned = false;
     for (int attempt = 0; !why && attempt < 4; ++attempt) {
