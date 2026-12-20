@@ -6637,7 +6637,7 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
                             }
                         }
                     }
-                    n_cap[seq_id] = std::min(n_cap[seq_id], xb[seq_id].conf_cap((int) result.size(), q_x, n_cap[seq_id]));
+                    n_cap[seq_id] = xb[seq_id].conf_cap((int) result.size(), q_x, n_cap[seq_id]);
                 }
 
                 if (n_cap[seq_id] <= (int) result.size()) {

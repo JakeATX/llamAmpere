@@ -101,6 +101,7 @@ struct common_spec_xbyte {
 
     // round in flight
     bool     pend = false;
+    bool     probe = false;  // measure warm-up and exploration depths without the XBYTE confidence stop
     int64_t  t0 = 0;
     int      plan_n = 0;     // depth handed to the drafter
     int      drafted = -1;   // tokens the drafter returned (-1: drafter not run this round)
@@ -254,8 +255,8 @@ struct common_spec_xbyte {
 
     // in-loop stop: k tokens drafted, the k-th drawn at confidence qk; returns the cap to use from here (>= k)
     int conf_cap(int k, float qk, int cap) {
-        if (!pend || k < 1) {
-            return cap;
+        if (!pend || k < 1 || k >= R) {
+            return std::max(k, cap);
         }
         if ((int) qraw.size() < k) {
             qraw.resize(k, NAN);
@@ -263,8 +264,8 @@ struct common_spec_xbyte {
         }
         qraw[k - 1] = qk;
         q[k - 1]    = (float) p_conf(k, qk);
-        if (!cfg.conf || !fit_ok || k >= cap) {
-            return cap;
+        if (probe || !cfg.conf || !fit_ok || k >= cap) {
+            return std::max(k, cap);
         }
         int    best = k;
         double best_sc = -1.0;
@@ -288,10 +289,12 @@ struct common_spec_xbyte {
         finish(now_us, miss, bytes, look);
 
         int pick;
+        probe = false;
         const int warm = 3 * (cap + 1);
         if (cap == 0) {
             pick = 0;
         } else if (valid < (uint64_t) warm || !fit_ok) {
+            probe = true;
             pick = cap - (int) (rounds % (uint64_t) (cap + 1)); // warm-up: every depth in turn
         } else {
             int    best = cur >= 0 ? std::min(cur, cap) : cap;
@@ -314,6 +317,7 @@ struct common_spec_xbyte {
                 explore_next = cand + 1;
                 if (cand != best) {
                     pick = cand;
+                    probe = true;
                     explored++;
                 }
             }

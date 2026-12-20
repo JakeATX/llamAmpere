@@ -169,6 +169,30 @@ int main() {
         CHECK(x.valid == 1 && x.S[0][1] == 1 && x.S[0][2] == 0);
         CHECK(x.acc_d[1] == 0);
     }
+    // A pessimistic early fit must not truncate the probes that measure deeper rows.
+    {
+        auto c = cfg;
+        c.conf = true;
+        c.explore = 1;
+        common_spec_xbyte x(c);
+        x.fit_ok = true;
+        x.th[0] = 1;
+        x.th[2] = 100;
+        CHECK(x.plan(3, 0, nullptr, nullptr, nullptr) == 3);
+        CHECK(x.conf_cap(1, 0.01f, 3) == 3);
+        x.begin();
+        x.valid = 12;
+        x.explore_next = 3;
+        CHECK(x.plan(3, 1, nullptr, nullptr, nullptr) == 3);
+        CHECK(x.conf_cap(1, 0.01f, 3) == 3);
+        CHECK(x.conf_cap(2, 0.01f, 1) == 2);
+        x.begin();
+        x.cfg.explore = 0;
+        x.th[2] = 0;
+        CHECK(x.plan(3, 2, nullptr, nullptr, nullptr) == 3);
+        x.th[2] = 100;
+        CHECK(x.conf_cap(1, 0.01f, 3) == 1);
+    }
     if (g_fail == 0) {
         std::printf("test-spec-xbyte: OK\n");
     }
