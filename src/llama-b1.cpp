@@ -26,6 +26,20 @@ static int64_t b1_env_int(const char * name, int64_t def) {
     return e && *e ? atoll(e) : def;
 }
 
+// [B1A] LLAMA_B1_TIER_ADMIT=1: storage-read experts are offered to the RAM tier (frequency admission, see
+// llama_moe_ram_tier::read(..., admit)); scores = tokens routed per (layer, expert), aged by LLAMA_B1_TIER_DECAY (0.5)
+// at each prompt; LLAMA_B1_TIER_SCAN (32) slots are sampled per admission.
+static bool b1_tier_admit() {
+    static const bool on = b1_env_int("LLAMA_B1_TIER_ADMIT", 0) != 0 && b1_env_int("LLAMA_B1_HOST_FROM_FILE", 0) != 0;
+    return on;
+}
+
+static size_t b1_tier_scan() {
+    static const size_t n = (size_t) std::max<int64_t>(1, b1_env_int("LLAMA_B1_TIER_SCAN", 32));
+    return n;
+}
+
+
 static size_t b1_align_up(size_t x, size_t a) {
     return (x + a - 1) / a * a;
 }
@@ -1537,6 +1551,10 @@ void llama_b1::start_streaming() {
         llama_thread_off_caller_cpu(workers.back());
     }
     if (llama_moe_ram_tier * tier = llama_moe_ram_tier_global()) {
+        if (b1_tier_admit()) {
+            static const float decay = (float) std::clamp(atof(getenv("LLAMA_B1_TIER_DECAY") ? getenv("LLAMA_B1_TIER_DECAY") : "0.5"), 0.0, 1.0);
+            tier->scale_scores(decay);
+        }
         ram_at_begin = tier->stats();
     }
     coord = std::thread(&llama_b1::coordinator, this);
@@ -2013,7 +2031,7 @@ void llama_b1::worker(int w) {
             // the others from the file with O_DIRECT, instead of faulting the mmap one page at a time
             static const bool host_file = b1_env_int("LLAMA_B1_HOST_FROM_FILE", 0) != 0;
             llama_moe_ram_tier * tier = host_file ? llama_moe_ram_tier_global() : nullptr;
-            if (!tier || !tier->read(p.src_host, p.len, s.data)) {
+            if (!tier || !tier->read(p.src_host, p.len, s.data, b1_tier_admit(), b1_tier_scan())) {
                 ggml_moe_cache_host_restore(p.src_host, p.len);
                 memcpy(s.data, p.src_host, p.len);
             }
@@ -2229,6 +2247,14 @@ void llama_b1::end(bool failed) {
                 (rs.bytes_read - ram_at_begin.bytes_read)/1073741824.0, (rs.direct_reads - ram_at_begin.direct_reads)/1073741824.0,
                 read_s, read_s > 0 ? (rs.bytes_read - ram_at_begin.bytes_read)/1e9/read_s : 0.0,
                 (unsigned long long) (rs.fallbacks - ram_at_begin.fallbacks));
+        if (b1_tier_admit()) {
+            LLAMA_LOG_WARN("%s: [B1A] tier admission: %llu experts admitted (%.2f GiB), %llu rejected, %llu evictions; "
+                    "pool %.2f of %.2f GiB in use\n", __func__,
+                    (unsigned long long) (rs.admitted - ram_at_begin.admitted),
+                    (rs.admitted_bytes - ram_at_begin.admitted_bytes)/1073741824.0, (unsigned long long) (rs.admit_rejected - ram_at_begin.admit_rejected),
+                    (unsigned long long) (rs.evictions - ram_at_begin.evictions),
+                    rs.resident/1073741824.0, rs.allocated/1073741824.0);
+        }
     }
     if (routed_only) {
         // [B1R] experts read per routed layer (of n_expert), and the bytes the routing saved
@@ -2382,6 +2408,15 @@ void llama_b1::route_layer(int il) {
         mask[e] = !ffn_all->expert_rows[e].empty();
         used += mask[e];
     }
+    if (b1_tier_admit() && !early_reads) {
+        if (llama_moe_ram_tier * t = llama_moe_ram_tier_global()) {
+            std::vector<float> w(mask.size(), 0.0f);
+            for (size_t e = 0; e < w.size() && e < ffn_all->expert_rows.size(); ++e) {
+                w[e] = (float) ffn_all->expert_rows[e].size();
+            }
+            t->add_scores(il, w.data(), (int64_t) w.size());
+        }
+    }
     // where the routed experts can come from: the RAM tier, else the lent VRAM cache (it held them before the prompt
     // took its banks; read from storage now), else storage only. B1 reads do not change the tier's residents.
     static const bool host_file = b1_env_int("LLAMA_B1_HOST_FROM_FILE", 0) != 0;
@@ -2472,6 +2507,19 @@ int llama_b1::early_step(size_t k) {
         std::vector<uint32_t> fresh;
         for (; taken < n; ++taken) {
             ggml_backend_event_synchronize(early_ev[taken]);
+            if (b1_tier_admit()) {
+                if (llama_moe_ram_tier * t = llama_moe_ram_tier_global()) {
+                    // [B1A] this ubatch's routed tokens raise the scores before its experts are read (and offered)
+                    std::vector<float> w(n_exp, 0.0f);
+                    const int32_t * ids = early_ids + (size_t) ub_row0[taken] * used;
+                    for (size_t i = 0; i < (size_t) ub_n[taken] * used; ++i) {
+                        if (ids[i] >= 0 && (uint32_t) ids[i] < n_exp) {
+                            w[(size_t) ids[i]] += 1.0f;
+                        }
+                    }
+                    t->add_scores(il, w.data(), (int64_t) w.size());
+                }
+            }
             const auto add = union_add(have, early_ids + (size_t) ub_row0[taken] * used, (size_t) ub_n[taken] * used);
             fresh.insert(fresh.end(), add.begin(), add.end());
         }
