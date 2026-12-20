@@ -15832,6 +15832,49 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
             }
         }
 
+        // row-block sampled distributions: export per-row probs (and logits/candidates) so exact p/q
+        // speculative verification can compute min(1, p/q) and the (p - q)_+ residual on GPU-verified rows
+        for (const auto & [seq_id, dist] : res->t_sampled_rows_dist) {
+            const auto & rows = res->sampled_rows.at(seq_id);
+            GGML_ASSERT(dist.probs != nullptr && sampling.probs.has_data());
+            const size_t K = (size_t) dist.probs->ne[0];
+            GGML_ASSERT(K <= (size_t) n_vocab);
+            ggml_backend_t be_probs  = ggml_backend_sched_get_tensor_backend(sched.get(), dist.probs);
+            ggml_backend_t be_logits = dist.logits     ? ggml_backend_sched_get_tensor_backend(sched.get(), dist.logits)     : nullptr;
+            ggml_backend_t be_cands  = dist.candidates ? ggml_backend_sched_get_tensor_backend(sched.get(), dist.candidates) : nullptr;
+            for (size_t i = 0; i < rows.size();) {
+                const uint32_t first = rows[i];
+                const size_t   i0    = i;
+                uint32_t count = 1;
+                while (++i < rows.size() && rows[i] == first + count) {
+                    ++count;
+                }
+                GGML_ASSERT(n_outputs_prev + first + count <= (int64_t) sampling.probs_count.size());
+                const size_t dst = (size_t) (n_outputs_prev + first) * n_vocab;
+                ggml_backend_tensor_get_2d_async(be_probs, dist.probs, sampling.probs.data + dst,
+                        i0 * dist.probs->nb[1], K * sizeof(float), count, dist.probs->nb[1], (size_t) n_vocab * sizeof(float));
+                if (dist.logits) {
+                    GGML_ASSERT(sampling.logits.has_data());
+                    ggml_backend_tensor_get_2d_async(be_logits, dist.logits, sampling.logits.data + dst,
+                            i0 * dist.logits->nb[1], K * sizeof(float), count, dist.logits->nb[1], (size_t) n_vocab * sizeof(float));
+                }
+                if (dist.candidates) {
+                    GGML_ASSERT(sampling.candidates.has_data());
+                    ggml_backend_tensor_get_2d_async(be_cands, dist.candidates, sampling.candidates.data + dst,
+                            i0 * dist.candidates->nb[1], K * sizeof(int32_t), count, dist.candidates->nb[1], (size_t) n_vocab * sizeof(int32_t));
+                }
+                for (uint32_t c = 0; c < count; ++c) {
+                    sampling.probs_count[n_outputs_prev + first + c] = K;
+                    if (dist.logits) {
+                        sampling.logits_count[n_outputs_prev + first + c] = K;
+                    }
+                    if (dist.candidates) {
+                        sampling.candidates_count[n_outputs_prev + first + c] = K;
+                    }
+                }
+            }
+        }
+
         // top-k row export: K ids and logits per row land in the per-output-row strided sampling buffers
         for (const auto & [seq_id, tk] : res->t_topk_rows) {
             const auto & rows = res->sampled_rows.at(seq_id);

@@ -2237,8 +2237,11 @@ static void run_backend_sampled_multi_output(const test_params & params, int n_p
             // A lone row in its ubatch takes the single-row path.
             const bool in_block = in_row_block(i);
             if (in_block) {
-                GGML_ASSERT(llama_get_sampled_logits_ith(backend.ctx.get(), i) == nullptr);
-                GGML_ASSERT(llama_get_sampled_probs_ith(backend.ctx.get(), i) == nullptr);
+                // Row-block sampled verification exports per-row probs/logits alongside ids for exact p/q verify.
+                const float * row_probs  = llama_get_sampled_probs_ith(backend.ctx.get(), i);
+                const float * row_logits = llama_get_sampled_logits_ith(backend.ctx.get(), i);
+                GGML_ASSERT(row_probs != nullptr && row_logits != nullptr);
+                GGML_ASSERT(llama_get_sampled_probs_count_ith(backend.ctx.get(), i) > 0);
                 n_block_rows++;
             } else {
                 n_single_rows++;
