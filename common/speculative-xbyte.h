@@ -319,10 +319,10 @@ struct common_spec_xbyte {
             pick = cap - (int) (rounds % (uint64_t) (cap + 1)); // warm-up: every depth in turn
         } else {
             int    best = cur >= 0 ? std::min(cur, cap) : cap;
-            double best_sc = e_tok(best) / t_pred(best, best > 0);
+            double best_sc = e_tok(best) / t_pred(best, best > 0) * (cur >= 0 ? 1.0 + cfg.hyst : 1.0);
             for (int n = 0; n <= cap; ++n) {
                 const double sc = e_tok(n) / t_pred(n, n > 0);
-                if (sc > best_sc * (1.0 + cfg.hyst)) {
+                if (sc > best_sc) {
                     best_sc = sc;
                     best = n;
                 }

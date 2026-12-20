@@ -237,6 +237,20 @@ int main() {
         CHECK(x.acc_d[1] == 0);
         CHECK(x.e_tok(3) < 1.2);
     }
+    // Hysteresis applies to leaving the current depth, not to every pair of candidates during the search.
+    {
+        common_spec_xbyte x(cfg);
+        x.cfg.hyst = 0.1;
+        x.valid = 12;
+        x.fit_ok = true;
+        x.th[0] = 100;
+        x.th[2] = 25;
+        x.cur = 0;
+        CHECK(x.plan(2, 0, nullptr, nullptr, nullptr) == 2);
+        x.begin();
+        x.cur = 1;
+        CHECK(x.plan(2, 1, nullptr, nullptr, nullptr) == 1);
+    }
     if (g_fail == 0) {
         std::printf("test-spec-xbyte: OK\n");
     }
