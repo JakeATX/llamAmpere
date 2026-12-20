@@ -1511,6 +1511,9 @@ struct llm_graph_params {
     // dynamic loop-adapter pass override (0 = model default, >= 1 = explicit pass count clamped to [min, max])
     int32_t n_loop_passes = 0;
 
+    // [NANO-SHORTLIST] zero-copy prefix slice [0, draft_vocab_ids->ne[0]) of this head tensor via ggml_view_2d, or nullptr
+    const ggml_tensor * draft_vocab_prefix_src = nullptr;
+
 
     // return true if the "other" params would result in a graph with the same topology as with the current params
     //   having the same topology allows us to reuse the graph in some cases
@@ -1621,7 +1624,8 @@ struct llm_graph_params {
         }
 
         // [VOCABDEF #134] a bypassed shortlist builds the full-head draft graph
-        if (draft_vocab_ids != other.draft_vocab_ids || draft_vocab_compact != other.draft_vocab_compact) {
+        if (draft_vocab_ids != other.draft_vocab_ids || draft_vocab_compact != other.draft_vocab_compact ||
+            draft_vocab_prefix_src != other.draft_vocab_prefix_src) {
             return false;
         }
 
@@ -1947,6 +1951,7 @@ struct llm_graph_context {
     ggml_tensor * draft_vocab_ids; // see llm_graph_params
     ggml_tensor       * draft_vocab_compact;     // see llm_graph_params
     const ggml_tensor * draft_vocab_compact_src; // see llm_graph_params
+    const ggml_tensor * draft_vocab_prefix_src;  // see llm_graph_params
     std::atomic<uint32_t> * draft_vocab_warned; // see llm_graph_params
     const bool is_reserve; // see llm_graph_params
     const std::vector<float> * mtp_chain_samp; // see llm_graph_params

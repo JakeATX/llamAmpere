@@ -8,6 +8,7 @@
 #include "llama-moe-og-exact.h"
 #include "ggml-moe-onegraph.h"
 #include "ggml-top-k-mr.h"
+#include "llama-nano-draft-shortlist.h"
 
 #include <atomic>
 #include <cstdlib>
@@ -1048,6 +1049,11 @@ llama_model_nemochonk::graph_mtp::graph_mtp(const llm_graph_params & params) :
     cb(cur, "result_norm", -1);
     res->t_embd = cur;
 
-    res->t_logits = build_lora_mm(model.output, cur, model.output_s);
+    // draft-only vocabulary shortlist (LLAMA_NANO_DRAFT_SHORTLIST=<K|file> or explicit map);
+    // target verify graph always scores the full 262,144-token head so p/q stays exact
+    // flag OFF: the draft head stays full even with an explicit map (unchanged behavior)
+    static const bool nano_shortlist_on = llama_nano_draft_shortlist_env().mode != LLAMA_NANO_DRAFT_SHORTLIST_OFF;
+    ggml_tensor * logits = nano_shortlist_on ? build_draft_vocab_logits(model.output, model.output_s, cur) : nullptr;
+    res->t_logits = logits ? logits : build_lora_mm(model.output, cur, model.output_s);
     cb(res->t_logits, "result_output", -1);
 }

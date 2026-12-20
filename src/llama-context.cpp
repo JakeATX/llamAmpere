@@ -48,6 +48,7 @@ struct llama_context::b1_warm_job {
 #include "llama-mtp-vocab.h"
 #include "llama-mtp-vocab-builtin.h"
 #include "llama-draft-vocab-compact.h"
+#include "llama-nano-draft-shortlist.h"
 #include "llama-mtp-chain-sample.h"
 #include "llama-moe-cache.h"
 #include "llama-moe-cache-policy.h"
@@ -1357,10 +1358,28 @@ llama_context::llama_context(const llama_model & model, llama_context_params par
                 path = env;
             }
         }
+        // [NANO-SHORTLIST] Opt-in LLAMA_NANO_DRAFT_SHORTLIST=<K|file> for nemochonk MTP draft contexts
+        // (default OFF; respects explicit --spec-draft-vocab-map none or custom map file).
+        const bool nano_shortlist_slot =
+                cparams.ctx_type == LLAMA_CONTEXT_TYPE_MTP &&
+                model.arch == LLM_ARCH_NEMOCHONK &&
+                (path == nullptr || path[0] == '\0' || std::strcmp(path, "auto") == 0 || std::strcmp(path, "auto:rm24h") == 0);
+        const bool nano_shortlist_on = nano_shortlist_slot &&
+                llama_nano_draft_shortlist_env().mode != LLAMA_NANO_DRAFT_SHORTLIST_OFF;
         if (path != nullptr && std::strcmp(path, "none") == 0) {
             path = nullptr;
         }
-        if (path != nullptr && path[0] != '\0') {
+        if (nano_shortlist_on) {
+            if (!(draft_one_card_dev != nullptr && model.no_alloc()) &&
+                    !(cparams.output_dev != nullptr && (model.no_alloc() ||
+                    (output_dev_buf != nullptr && ggml_backend_buffer_get_size(output_dev_buf.get()) == 0)))) {
+                init_nano_draft_shortlist(params.draft_vocab_hot);
+            } else if (draft_one_card_dev != nullptr && model.no_alloc()) {
+                size_t vb = 0;
+                init_nano_draft_shortlist(params.draft_vocab_hot, &vb);
+                draft_one_card_vocab_est_bytes = vb;
+            }
+        } else if (path != nullptr && path[0] != '\0') {
             // [TSP35-D1CV] an MTP drafter that runs on one card (GGML_TS_DRAFT_ONE_CARD, e.g. in-model qwen4exp MTP) has a plain
             // single-device head copy: it builds its shortlist through init_draft_vocab below, exactly as on one card. The
             // tensor-split shortlist branch needs the meta sampler card, which a one-card drafter never gets, so it only ever
@@ -3783,6 +3802,179 @@ static void llama_draft_compact_upload_converted(
             hash_out->add(dst_buf.data(), cbytes);
         }
         ggml_backend_tensor_set(compact, dst_buf.data(), (size_t) i0 * dst_row, cbytes);
+    }
+}
+
+void llama_context::init_nano_draft_shortlist(int32_t n_hot, size_t * dry_bytes) {
+    const auto cfg = llama_nano_draft_shortlist_env();
+    if (cfg.mode == LLAMA_NANO_DRAFT_SHORTLIST_OFF) {
+        return;
+    }
+    if (cfg.mode == LLAMA_NANO_DRAFT_SHORTLIST_INVALID) {
+        LLAMA_LOG_WARN("%s: [NANO-SHORTLIST] ignoring invalid LLAMA_NANO_DRAFT_SHORTLIST='%s' "
+                "(expected integer K >= %lld or shortlist file path); draft scores the full head\n",
+                __func__, cfg.raw.c_str(), (long long) LLAMA_NANO_DRAFT_SHORTLIST_MIN_K);
+        return;
+    }
+
+    const int64_t n_vocab = model.vocab.n_tokens();
+    const ggml_tensor * head = model.output;
+    if (model.hparams.n_layer_nextn > 0 && model.hparams.n_layer() < model.layers.size()) {
+        const auto & nextn = model.layers[model.hparams.n_layer()].nextn;
+        if (nextn.shared_head_head) {
+            head = nextn.shared_head_head;
+        }
+    }
+    if (head != nullptr && !draft_one_card_weights.empty()) {
+        auto it = draft_one_card_weights.find(head);
+        if (it != draft_one_card_weights.end() && it->second != nullptr) {
+            head = it->second;
+        }
+    }
+    if (head == nullptr || head->buffer == nullptr) {
+        LLAMA_LOG_WARN("%s: [NANO-SHORTLIST] output head is not allocated; draft scores the full head\n", __func__);
+        return;
+    }
+
+    auto try_init_prefix = [&](int64_t n_sel, const std::string & source) -> bool {
+        if (n_sel < LLAMA_NANO_DRAFT_SHORTLIST_MIN_K || n_sel >= n_vocab || n_sel >= head->ne[1]) {
+            LLAMA_LOG_WARN("%s: [NANO-SHORTLIST] prefix size %lld out of range [%lld, %lld) for %s; draft scores the full head\n",
+                    __func__, (long long) n_sel, (long long) LLAMA_NANO_DRAFT_SHORTLIST_MIN_K,
+                    (long long) std::min<int64_t>(n_vocab, head->ne[1]), source.c_str());
+            return false;
+        }
+        if (ggml_n_dims(head) != 2 || !ggml_is_contiguous(head)) {
+            LLAMA_LOG_WARN("%s: [NANO-SHORTLIST] head %s is not a contiguous 2D matrix; draft scores the full head\n",
+                    __func__, ggml_get_name(head));
+            return false;
+        }
+        ggml_backend_buffer_type_t buft = ggml_backend_buffer_get_type(head->buffer);
+        if (ggml_backend_buft_is_meta(buft)) {
+            LLAMA_LOG_WARN("%s: [NANO-SHORTLIST] head %s is sharded on a tensor-split Meta buffer; draft scores the full head\n",
+                    __func__, ggml_get_name(head));
+            return false;
+        }
+        if (model.hadamard_rotations.count(head) || model.hadamard_inverses.count(head)) {
+            LLAMA_LOG_WARN("%s: [NANO-SHORTLIST] head %s is Hadamard-rotated; draft scores the full head\n",
+                    __func__, ggml_get_name(head));
+            return false;
+        }
+        if (head == model.output && model.output_s != nullptr && ggml_nelements(model.output_s) != 1) {
+            LLAMA_LOG_WARN("%s: [NANO-SHORTLIST] head %s has a per-row output scale; draft scores the full head\n",
+                    __func__, ggml_get_name(head));
+            return false;
+        }
+        {
+            int64_t hc_n_hot = 0;
+            int     hc_mode  = 0;
+            if (llama_hotcold_head_map_rows(head, nullptr, 0, nullptr, &hc_n_hot, &hc_mode)) {
+                LLAMA_LOG_WARN("%s: [NANO-SHORTLIST] head %s is row-permuted (hotcold); draft scores the full head\n",
+                        __func__, ggml_get_name(head));
+                return false;
+            }
+            using head2_reg_fn = bool (*)(const ggml_tensor *);
+            ggml_backend_reg_t reg = ggml_backend_reg_by_name("CUDA");
+            head2_reg_fn is_h2 = reg ? (head2_reg_fn) ggml_backend_reg_get_proc_address(reg, "ggml_backend_cuda_head2_is_registered") : nullptr;
+            if (is_h2 != nullptr && is_h2(head)) {
+                LLAMA_LOG_WARN("%s: [NANO-SHORTLIST] head %s uses HEAD2 bit-plane layout; draft scores the full head\n",
+                        __func__, ggml_get_name(head));
+                return false;
+            }
+        }
+        const char * why = nullptr;
+        if (!llama_nano_draft_shortlist_prefix_type_ok(head->type, head->ne[0], head->ne[1], n_sel, head->nb[1], &why)) {
+            LLAMA_LOG_WARN("%s: [NANO-SHORTLIST] prefix slice %lld rejected for head %s (%s): %s; draft scores the full head\n",
+                    __func__, (long long) n_sel, ggml_get_name(head), ggml_type_name(head->type),
+                    why ? why : "unsupported layout");
+            return false;
+        }
+        if (dry_bytes != nullptr) {
+            const size_t align = ggml_backend_buft_get_alignment(buft);
+            const size_t raw_b = (size_t) n_sel * sizeof(int32_t);
+            *dry_bytes = align > 1 ? GGML_PAD(raw_b, align) : raw_b;
+            return true;
+        }
+        std::vector<int32_t> ids = llama_nano_draft_shortlist_build_prefix_ids(n_sel, n_vocab);
+        if (ids.empty()) {
+            return false;
+        }
+        if (n_hot > 0) {
+            LLAMA_LOG_WARN("%s: [NANO-SHORTLIST] the %d adaptive hot slots are disabled with zero-copy prefix slicing\n",
+                    __func__, n_hot);
+        }
+        ggml_init_params ip = { ggml_tensor_overhead(), nullptr, true };
+        draft_vocab.ctx.reset(ggml_init(ip));
+        draft_vocab.ids = ggml_new_tensor_1d(draft_vocab.ctx.get(), GGML_TYPE_I32, n_sel);
+        ggml_set_name(draft_vocab.ids, "draft_vocab_ids");
+        draft_vocab.buf.reset(ggml_backend_alloc_ctx_tensors_from_buft(draft_vocab.ctx.get(), buft));
+        if (!draft_vocab.buf) {
+            draft_vocab.ids = nullptr;
+            draft_vocab.ctx.reset();
+            LLAMA_LOG_WARN("%s: [NANO-SHORTLIST] failed to allocate %lld-entry id map on %s; draft scores the full head\n",
+                    __func__, (long long) n_sel, ggml_backend_buft_name(buft));
+            return false;
+        }
+        ggml_backend_tensor_set(draft_vocab.ids, ids.data(), 0, (size_t) n_sel * sizeof(int32_t));
+        draft_vocab.compact      = nullptr;
+        draft_vocab.compact_src  = nullptr;
+        draft_vocab.prefix_src   = head;
+        draft_vocab.host         = std::move(ids);
+        draft_vocab.n_hot        = 0;
+        draft_vocab.listed_stale = true;
+        LLAMA_LOG_WARN("%s: [NANO-SHORTLIST] zero-copy draft prefix shortlist ready: %lld of %lld tokens from %s "
+                "(rows 0..%lld of %s %s, %.1f KiB id map on %s, 0.0 MiB extra weight VRAM)\n",
+                __func__, (long long) n_sel, (long long) n_vocab, source.c_str(), (long long) (n_sel - 1),
+                ggml_get_name(head), ggml_type_name(head->type), (double) n_sel * sizeof(int32_t) / 1024.0,
+                ggml_backend_buft_name(buft));
+        return true;
+    };
+
+    if (cfg.mode == LLAMA_NANO_DRAFT_SHORTLIST_PREFIX) {
+        (void) try_init_prefix(cfg.prefix_k, format("LLAMA_NANO_DRAFT_SHORTLIST=%lld", (long long) cfg.prefix_k));
+        return;
+    }
+
+    // LLAMA_NANO_DRAFT_SHORTLIST_FILE: load shortlist file with safe fallback on I/O or validation error
+    llama_mtp_vocab_map map;
+    try {
+        std::ifstream file(cfg.file_path);
+        if (!file) {
+            LLAMA_LOG_WARN("%s: [NANO-SHORTLIST] cannot open shortlist file '%s'; draft scores the full head\n",
+                    __func__, cfg.file_path.c_str());
+            return;
+        }
+        map = llama_mtp_vocab_read(file, n_vocab);
+    } catch (const std::exception & e) {
+        LLAMA_LOG_WARN("%s: [NANO-SHORTLIST] invalid shortlist file '%s' (%s); draft scores the full head\n",
+                __func__, cfg.file_path.c_str(), e.what());
+        return;
+    }
+    if (map.n_vocab != n_vocab || (int64_t) map.ids.size() < LLAMA_NANO_DRAFT_SHORTLIST_MIN_K ||
+            (int64_t) map.ids.size() >= head->ne[1]) {
+        LLAMA_LOG_WARN("%s: [NANO-SHORTLIST] shortlist file '%s' (n_vocab=%lld, count=%zu) out of range for model (n_vocab=%lld, head=%lld); "
+                "draft scores the full head\n",
+                __func__, cfg.file_path.c_str(), (long long) map.n_vocab, map.ids.size(),
+                (long long) n_vocab, (long long) head->ne[1]);
+        return;
+    }
+    if (llama_nano_draft_shortlist_is_identity_prefix(map.ids.data(), (int64_t) map.ids.size())) {
+        if (try_init_prefix((int64_t) map.ids.size(),
+                format("LLAMA_NANO_DRAFT_SHORTLIST=%s (identity prefix)", cfg.file_path.c_str()))) {
+            return;
+        }
+    }
+    if (ggml_backend_buft_is_meta(ggml_backend_buffer_get_type(head->buffer))) {
+        LLAMA_LOG_WARN("%s: [NANO-SHORTLIST] non-prefix shortlist file '%s' is not supported on a tensor-split Meta head; "
+                "draft scores the full head\n", __func__, cfg.file_path.c_str());
+        return;
+    }
+    // Non-prefix shortlist file: delegate to standard shortlist path (zero-copy MUL_MAT_ID on row-major CUDA heads,
+    // or opt-in compact head when LLAMA_M5_DRAFT_SHORTLIST=1 / LLAMA_DRAFT_VOCAB_COMPACT=1) with safe fallback.
+    try {
+        init_draft_vocab(cfg.file_path.c_str(), n_hot, dry_bytes);
+    } catch (const std::exception & e) {
+        LLAMA_LOG_WARN("%s: [NANO-SHORTLIST] shortlist file '%s' failed (%s); draft scores the full head\n",
+                __func__, cfg.file_path.c_str(), e.what());
     }
 }
 
@@ -17231,6 +17423,7 @@ llm_graph_params llama_context::graph_params(llm_graph_result *             res,
     p.cvec_version = cvec ? cvec->get_version() : 0;
     p.has_cb_eval  = cparams.cb_eval != nullptr;
     p.n_loop_passes = n_loop_passes;
+    p.draft_vocab_prefix_src = draft_vocab.bypass ? nullptr : draft_vocab.prefix_src;
     if (mtp_ingraph.active && mtp_ingraph.cur_mode != llm_mtp_ingraph_params::MODE_OFF) {
         // fork (Q4ARCH-G4): pass per-ubatch in-graph MTP mode to qwen4exp target graph
         p.mtp_ingraph.mode = mtp_ingraph.cur_mode;

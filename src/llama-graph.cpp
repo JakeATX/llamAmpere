@@ -15,6 +15,7 @@
 #include "llama-ext.h"
 #include "llama-mtp-chain-sample.h"
 #include "llama-draft-vocab-compact.h"
+#include "llama-nano-draft-shortlist.h"
 #include "llama-verify-ragged.h"
 
 #include "llama-impl.h"
@@ -3030,6 +3031,7 @@ llm_graph_context::llm_graph_context(const llm_graph_params & params) :
     draft_vocab_ids  (params.draft_vocab_ids),
     draft_vocab_compact    (params.draft_vocab_compact),
     draft_vocab_compact_src(params.draft_vocab_compact_src),
+    draft_vocab_prefix_src (params.draft_vocab_prefix_src),
     draft_vocab_warned(params.draft_vocab_warned),
     is_reserve       (params.is_reserve),
     mtp_chain_samp   (params.mtp_chain_samp),
@@ -14421,6 +14423,8 @@ ggml_tensor * llm_graph_context::build_draft_vocab_logits(
     }
     // [#81] a compact head built from this head replaces the hadamard_head / head_layout outcomes
     const bool compact = draft_vocab_compact != nullptr && draft_vocab_compact_src == head_w;
+    // [NANO-SHORTLIST] zero-copy prefix view [0, n_sel) of existing head_w (0 extra weight VRAM)
+    const bool prefix  = !compact && draft_vocab_prefix_src != nullptr && draft_vocab_prefix_src == head_w;
     bool head2_q8_full = false;
     if (!compact && head_w->type == GGML_TYPE_Q8_0) {
         using head2_reg_fn = bool (*)(const ggml_tensor *);
@@ -14428,9 +14432,12 @@ ggml_tensor * llm_graph_context::build_draft_vocab_logits(
         head2_reg_fn is_h2 = reg ? (head2_reg_fn) ggml_backend_reg_get_proc_address(reg, "ggml_backend_cuda_head2_is_registered") : nullptr;
         head2_q8_full = is_h2 != nullptr && is_h2(head_w);
     }
-    const bool full_head = !compact && (llama_draft_vocab_full_head(head_w) || head2_q8_full);
+    const bool full_head = !compact && !prefix && (llama_draft_vocab_full_head(head_w) || head2_q8_full);
     if (!compact && hadamard_rotations && hadamard_rotations->count(head_w)) {
         return draft_vocab_fallback(DRAFT_VOCAB_FALLBACK_HADAMARD, "the output head is Hadamard-rotated");
+    }
+    if (prefix && head2_q8_full) {
+        return draft_vocab_fallback(DRAFT_VOCAB_FALLBACK_HEAD_LAYOUT, "HEAD2 bit-plane output head cannot use prefix view");
     }
     if (loras && !loras->empty()) {
         return draft_vocab_fallback(DRAFT_VOCAB_FALLBACK_LORA, "a LoRA adapter is loaded");
@@ -14441,19 +14448,46 @@ ggml_tensor * llm_graph_context::build_draft_vocab_logits(
     if (draft_vocab_ids->ne[0] >= head_w->ne[1]) {
         return draft_vocab_fallback(DRAFT_VOCAB_FALLBACK_NOT_SMALLER, "the map has as many rows as the head");
     }
-    if (!compact && !full_head) {
+    if (prefix) {
+        const char * why = nullptr;
+        if (!ggml_is_contiguous(head_w) || ggml_n_dims(head_w) != 2) {
+            return draft_vocab_fallback(DRAFT_VOCAB_FALLBACK_HEAD_LAYOUT, "head is not a contiguous 2D matrix");
+        }
+        if (!llama_nano_draft_shortlist_prefix_type_ok(
+                head_w->type, head_w->ne[0], head_w->ne[1], draft_vocab_ids->ne[0], head_w->nb[1], &why)) {
+            return draft_vocab_fallback(DRAFT_VOCAB_FALLBACK_HEAD_LAYOUT, why ? why : "head type unsupported for prefix slice");
+        }
+    } else if (!compact && !full_head) {
         if (const char * why = draft_vocab_direct(head_w)) {
             return draft_vocab_fallback(DRAFT_VOCAB_FALLBACK_HEAD_LAYOUT, why);
         }
     }
     // fork: Reserve graphs precede sampler setup; real compact output rows need a backend sampler.
+    std::map<llama_seq_id, int32_t> seq_out_count;
     for (uint32_t i = 0; i < ubatch.n_tokens; ++i) {
         if (!ubatch.output[i]) {
             continue;
         }
         for (int32_t j = 0; j < ubatch.n_seq_id[i]; ++j) {
-            if (!is_reserve && samplers.find(ubatch.seq_id[i][j]) == samplers.end()) {
-                return draft_vocab_fallback(DRAFT_VOCAB_FALLBACK_NO_BACKEND_SAMPLER, "an output row has no backend sampler");
+            if (!is_reserve) {
+                const llama_seq_id sid = ubatch.seq_id[i][j];
+                if (!prefix) {
+                    if (samplers.find(sid) == samplers.end()) {
+                        return draft_vocab_fallback(DRAFT_VOCAB_FALLBACK_NO_BACKEND_SAMPLER, "an output row has no backend sampler");
+                    }
+                    continue;
+                }
+                const auto it = samplers.find(sid);
+                if (it == samplers.end()) {
+                    return draft_vocab_fallback(DRAFT_VOCAB_FALLBACK_NO_BACKEND_SAMPLER, "an output row has no backend sampler");
+                }
+                const int32_t tk = llama_sampler_topk_only_k(it->second);
+                if (tk > 0 && tk > draft_vocab_ids->ne[0]) {
+                    return draft_vocab_fallback(DRAFT_VOCAB_FALLBACK_NOT_SMALLER, "backend top-k exceeds shortlist size");
+                }
+                if (++seq_out_count[sid] > 1 && tk > 0) {
+                    return draft_vocab_fallback(DRAFT_VOCAB_FALLBACK_NO_BACKEND_SAMPLER, "multi-row top-k sequence cannot use shortlisted logits");
+                }
             }
         }
     }
@@ -14464,6 +14498,31 @@ ggml_tensor * llm_graph_context::build_draft_vocab_logits(
                 ctx0, build_lora_mm(head_w, cur, head_s), draft_vocab_ids);
         cb(logits, "draft_vocab_logits", -1);
         res->t_logits_ids = draft_vocab_ids;
+        return logits;
+    }
+
+    if (prefix) {
+        const int64_t n_sel = draft_vocab_ids->ne[0];
+        ggml_tensor * head_sub = ggml_view_2d(ctx0, head_w, head_w->ne[0], n_sel, head_w->nb[1], 0);
+        ggml_set_name(head_sub, "draft_vocab_prefix_head");
+        ggml_tensor * logits = ggml_mul_mat(ctx0, head_sub, cur); // [n_sel, n_outputs]
+        if (head_s) {
+            logits = ggml_mul(ctx0, logits, head_s);
+        }
+        cb(logits, "draft_vocab_logits", -1);
+        res->t_logits_ids = draft_vocab_ids;
+        if (!is_reserve) {
+            static std::atomic<int> told{-1};
+            if (llama_log_once(told)) {
+                const double read_mib = (double) n_sel * (double) head_w->nb[1] / 1048576.0;
+                const double full_mib = (double) ggml_nbytes(head_w) / 1048576.0;
+                LLAMA_LOG_WARN("%s: [NANO-SHORTLIST] ENGAGED zero-copy draft prefix shortlist (once per process): "
+                        "scoring %lld of %lld rows of %s (%s, %.1f of %.1f MiB read/step, 0.0 MiB extra weight VRAM); "
+                        "target verify keeps full vocab\n",
+                        __func__, (long long) n_sel, (long long) head_w->ne[1],
+                        ggml_get_name(head_w), ggml_type_name(head_w->type), read_mib, full_mib);
+            }
+        }
         return logits;
     }
 
@@ -14537,7 +14596,8 @@ ggml_tensor * llm_graph_context::build_draft_vocab_logits_chain(
         return draft_vocab_fallback(DRAFT_VOCAB_FALLBACK_HEAD_LAYOUT, "tensor split: the in-graph MTP chain keeps the full head");
     }
     const bool compact = draft_vocab_compact != nullptr && draft_vocab_compact_src == head_w;
-    const bool full_head = !compact && llama_draft_vocab_full_head(head_w);
+    const bool prefix  = !compact && draft_vocab_prefix_src != nullptr && draft_vocab_prefix_src == head_w;
+    const bool full_head = !compact && !prefix && llama_draft_vocab_full_head(head_w);
     if (!compact && hadamard_rotations && hadamard_rotations->count(head_w)) {
         return draft_vocab_fallback(DRAFT_VOCAB_FALLBACK_HADAMARD, "the output head is Hadamard-rotated");
     }
@@ -14550,7 +14610,16 @@ ggml_tensor * llm_graph_context::build_draft_vocab_logits_chain(
     if (draft_vocab_ids->ne[0] >= head_w->ne[1]) {
         return draft_vocab_fallback(DRAFT_VOCAB_FALLBACK_NOT_SMALLER, "the map has as many rows as the head");
     }
-    if (!compact && !full_head) {
+    if (prefix) {
+        const char * why = nullptr;
+        if (!ggml_is_contiguous(head_w) || ggml_n_dims(head_w) != 2) {
+            return draft_vocab_fallback(DRAFT_VOCAB_FALLBACK_HEAD_LAYOUT, "head is not a contiguous 2D matrix");
+        }
+        if (!llama_nano_draft_shortlist_prefix_type_ok(
+                head_w->type, head_w->ne[0], head_w->ne[1], draft_vocab_ids->ne[0], head_w->nb[1], &why)) {
+            return draft_vocab_fallback(DRAFT_VOCAB_FALLBACK_HEAD_LAYOUT, why ? why : "head type unsupported for prefix slice");
+        }
+    } else if (!compact && !full_head) {
         if (const char * why = draft_vocab_direct(head_w)) {
             return draft_vocab_fallback(DRAFT_VOCAB_FALLBACK_HEAD_LAYOUT, why);
         }
@@ -14559,6 +14628,16 @@ ggml_tensor * llm_graph_context::build_draft_vocab_logits_chain(
     GGML_ASSERT(n_rows >= 1);
     if (full_head) {
         return llama_draft_vocab_gather_logits(ctx0, build_lora_mm(head_w, cur, head_s), draft_vocab_ids);
+    }
+    if (prefix) {
+        const int64_t n_sel = draft_vocab_ids->ne[0];
+        ggml_tensor * head_sub = ggml_view_2d(ctx0, head_w, head_w->ne[0], n_sel, head_w->nb[1], 0);
+        ggml_set_name(head_sub, "draft_vocab_prefix_head");
+        ggml_tensor * logits = ggml_mul_mat(ctx0, head_sub, cur);
+        if (head_s) {
+            logits = ggml_mul(ctx0, logits, head_s);
+        }
+        return logits;
     }
     if (compact) {
         return build_draft_vocab_compact(head_w, head_s, cur);

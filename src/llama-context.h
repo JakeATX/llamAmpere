@@ -517,6 +517,8 @@ public:
     // the last `n_hot` entries become adaptive slots, see llama_draft_vocab_observe/refresh
     // dry_bytes != nullptr: size the id map + compact head only (no_alloc fit pass of a single-card MTP drafter), no allocation
     void init_draft_vocab(const char * path, int32_t n_hot, size_t * dry_bytes = nullptr);
+    // [NANO-SHORTLIST] opt-in LLAMA_NANO_DRAFT_SHORTLIST=<K|file> for nemochonk MTP draft contexts (0 extra weight VRAM)
+    void init_nano_draft_shortlist(int32_t n_hot, size_t * dry_bytes = nullptr);
 
     // adaptive draft-vocabulary tail (request granularity, must not race with a graph)
     void    draft_vocab_observe(const llama_token * toks, size_t n);
@@ -762,6 +764,8 @@ private:
         // from; set for EXL3 heads (or LLAMA_DRAFT_VOCAB_COMPACT=1), see llama-draft-vocab-compact.h
         ggml_tensor           * compact     = nullptr;
         const ggml_tensor     * compact_src = nullptr;
+        // [NANO-SHORTLIST] zero-copy prefix slice [0, n_sel) of this head tensor via ggml_view_2d (0 extra weight VRAM)
+        const ggml_tensor     * prefix_src  = nullptr;
         bool                    compact_raw = false; // [DSPINE2] compact rows are raw copies of compact_src rows
         bool                    compact_ai  = false; // [DRAFT-HOT-AI] compact rows refresh from local-slab AI+ compact_src
         // fork (Q4ARCH-G4): no_alloc fit estimate for Q4 compact head outside draft_one_card_dev
