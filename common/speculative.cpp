@@ -2047,7 +2047,7 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
         }
         if (use_dev_frnn) {
             // If overwriting the same single sequence, old dev rows are superseded; otherwise preserve them to host first
-            bool same_single_seq = pending_rnn_valid && batch_in.n_seq_id && batch_in.seq_id;
+            bool same_single_seq = pending_rnn_valid && pending_rnn_seqs.empty() && batch_in.n_seq_id && batch_in.seq_id;
             for (int32_t k = 0; same_single_seq && k < batch_in.n_tokens; ++k) {
                 if (batch_in.n_seq_id[k] != 1 || batch_in.seq_id[k][0] != pending_rnn_seq) {
                     same_single_seq = false;
@@ -2334,7 +2334,7 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
 
     void draft(common_speculative_draft_params_vec & dparams) override {
         // Check if every drafting seq can read its committed anchor f_rnn directly from ctx_dft's h_nextn_dev (0 sync!)
-        bool all_dev_frnn = use_dev_frnn && has_rnn_context && pending_rnn_valid && !pending_rnn_pos.empty();
+        bool all_dev_frnn = use_dev_frnn && has_rnn_context && common_frnn_dev_direct_ok(pending_rnn_valid, pending_rnn_pos.size(), pending_rnn_seqs.size());
         std::vector<int32_t> dev_row_for_seq(n_seq, -1);
         if (all_dev_frnn) {
             bool any_drafting = false;

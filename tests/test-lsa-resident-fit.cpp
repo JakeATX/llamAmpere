@@ -11,8 +11,12 @@
 #include <cstdio>
 #include <filesystem>
 #if !defined(_WIN32)
+#include <sys/stat.h>
 #include <unistd.h>
 #include <cstdlib>
+#else
+#define NOMINMAX
+#include <windows.h>
 #endif
 #include <system_error>
 #include <cstdlib>
@@ -751,11 +755,11 @@ int main() {
         // no own directory = stop here: nothing below may write to or remove the shared temp directory
         if (tec) { fprintf(stderr, "FAIL: no temp directory\n"); return 1; }
         {
-            std::string tmpl = (tdir / "lsa-fit-test-XXXXXX").string();
 #if defined(_WIN32)
             tdir = tdir / ("lsa-fit-test-" + std::to_string((unsigned long long) std::chrono::steady_clock::now().time_since_epoch().count()));
             if (!fs::create_directory(tdir, tec) && !tec) { tec = std::make_error_code(std::errc::file_exists); }
 #else
+            const std::string tmpl = (tdir / "lsa-fit-test-XXXXXX").string();
             std::vector<char> buf(tmpl.begin(), tmpl.end()); buf.push_back('\0');
             if (mkdtemp(buf.data()) == nullptr) { tec = std::make_error_code(std::errc::io_error); } else { tdir = buf.data(); }
 #endif
@@ -837,6 +841,19 @@ int main() {
             set_env_var("LLAMA_LSA_MAP", map_as_dir.c_str()); // a directory cannot be read as a map either
             cfg = llama_lsa_cfg_from_env();
             CHECK(cfg.mode == llama_lsa_config::OFF && cfg.missing_map == map_as_dir);
+#if !defined(_WIN32)
+            // a FIFO with no writer used to block startup in fopen forever; alarm turns a hang into a test failure
+            {
+                const std::string fifo = (tdir / "a-fifo.gguf").u8string();
+                CHECK(mkfifo(fifo.c_str(), 0600) == 0);
+                set_env_var("LLAMA_LSA_MAP", fifo.c_str());
+                alarm(10);
+                cfg = llama_lsa_cfg_from_env();
+                alarm(0);
+                CHECK(cfg.mode == llama_lsa_config::OFF && cfg.missing_map == fifo);
+                unlink(fifo.c_str());
+            }
+#endif
             set_env_var("LLAMA_LSA_MAP", map_absent.c_str());
             set_env_var("LLAMA_LSA_J3", nullptr);
             set_env_var("LLAMA_LSA_MULTI", nullptr);
@@ -849,6 +866,33 @@ int main() {
             cfg = llama_lsa_cfg_from_env();
             CHECK(cfg.mode == llama_lsa_config::ORACLE);
         }
+#if defined(_WIN32)
+        // (g-win) T20-FIXES round 5: a named pipe whose server accepts the client but never writes must not block the loader.
+        // NOT compiled or run here (no Windows box).
+        {
+            const char * pipe_name = "\\\\.\\pipe\\lsa-fit-test-pipe";
+            HANDLE srv = CreateNamedPipeA(pipe_name, PIPE_ACCESS_INBOUND, PIPE_TYPE_BYTE | PIPE_WAIT, 1, 4096, 4096, 0, nullptr);
+            CHECK(srv != INVALID_HANDLE_VALUE);
+            if (srv != INVALID_HANDLE_VALUE) {
+                CHECK(!llama_lsa_test_load_map(pipe_name));
+                CloseHandle(srv);
+            }
+        }
+#endif
+#if !defined(_WIN32)
+        // (g) T20-FIXES round 4: a map path that is a FIFO with no writer at LOAD time (the config probe may have seen a regular
+        // file just before). The real loader must refuse it, not block in gguf_init_from_file.
+        {
+            const std::string fifo = (tdir / "load-fifo.gguf").u8string();
+            CHECK(mkfifo(fifo.c_str(), 0600) == 0);
+            alarm(10); // a hang becomes SIGALRM = a failed test
+            const bool ok = llama_lsa_test_load_map(fifo.c_str());
+            alarm(0);
+            CHECK(!ok);
+            unlink(fifo.c_str());
+            CHECK(!llama_lsa_test_load_map(map_absent.c_str())); // a missing file is a plain failure too
+        }
+#endif
         // clean up only what this test made (never recursive)
         fs::remove(tdir / "present.gguf", tec);
         fs::remove(tdir / "a-directory.gguf", tec);

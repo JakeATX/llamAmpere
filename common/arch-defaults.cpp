@@ -680,6 +680,10 @@ static bool spec_drafter_is_row_drafter(const json & s, const common_params & pa
 // test hook: a fixed total-GPU-memory figure (MiB) for the spec env gate; SIZE_MAX = use the real devices
 static size_t g_test_gpu_mib = (size_t) -1;
 void common_arch_test_set_gpu_mib(size_t mib) { g_test_gpu_mib = mib; }
+
+bool common_frnn_dev_direct_ok(bool pending_valid, size_t n_rows, size_t n_row_seqs) {
+    return pending_valid && n_rows > 0 && n_row_seqs == 0;
+}
 static size_t spec_env_gpu_mib(const common_params & params) {
     return g_test_gpu_mib != (size_t) -1 ? g_test_gpu_mib : common_arch_min_gpu_total_mib(params);
 }

@@ -356,6 +356,7 @@ int64_t llama_lsa_measured_compute(const void * dev);
 // (or, for mode=oracle, if the layer is not listed in the map), and logs once if the file cannot be read.
 // the layer is LSA-enabled and the map has its index rows (host check, no device copy)
 bool llama_lsa_map_has_layer(int il);
+bool llama_lsa_test_load_map(const char * path); // tests: the production map loader on a throwaway map
 // fork (LOOPSC): a KV slot that repeats another layer (qwen35 looped core, T > 1) reads that layer's map rows;
 // phys < 0 removes the alias. Set at model load, before any context is built; every qwen35 load clears the table first
 // (one alias table per process: two qwen35 files with different loop settings in one process are not supported).
