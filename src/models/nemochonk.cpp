@@ -1,4 +1,5 @@
 #include "models.h"
+#include "ggml-gpu-mask.h"
 #include "llama-memory-hybrid-idx.h"
 #include "llama-memory-recurrent.h"
 #include "llama-moe-cache.h"
@@ -399,7 +400,20 @@ ggml_tensor * llm_build_nemochonk_base::build_dsa(
     // the plain causal / per-sequence mask of the ubatch (F16 for flash attention); packed masks are off for this arch
     auto * mask = inp->self_attn_mask.raw;
     GGML_ASSERT(mask->type != GGML_TYPE_I32 && inp->self_attn_mask.rows == nullptr);
-    mask = ggml_reshape_4d(ctx0, mask, mask->ne[0], n_tok_s, 1, n_stream);
+    if (ggml_gpu_mask_enabled()) {
+        // Avoid creating 8 duplicate per-layer reshape views of inp->self_attn_mask.raw when its shape already
+        // matches [n_kv, n_tok_s, 1, n_stream] (otherwise share one view across all sparse attention layers).
+        // This eliminates 7x redundant GPU mask copies and enables direct GPU-side mask fill without host staging.
+        if (mask->ne[1] != n_tok_s || mask->ne[2] != 1 || mask->ne[3] != n_stream) {
+            if (!cached_dsa_mask || cached_dsa_mask->view_src != mask ||
+                    cached_dsa_mask->ne[1] != n_tok_s || cached_dsa_mask->ne[3] != n_stream) {
+                cached_dsa_mask = ggml_reshape_4d(ctx0, mask, mask->ne[0], n_tok_s, 1, n_stream);
+            }
+            mask = cached_dsa_mask;
+        }
+    } else {
+        mask = ggml_reshape_4d(ctx0, mask, mask->ne[0], n_tok_s, 1, n_stream);
+    }
 
     ggml_tensor * score = nullptr;
     // the CUDA scorer takes 128 x {4, 16, 32, 64} heads; Flash has 8, which scores with plain ops

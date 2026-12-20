@@ -78,6 +78,7 @@ public:
         }
 
         has_shift = false;
+        pos_mono_valid_end = 0;
 
         used.clear();
 
@@ -203,6 +204,10 @@ public:
     void set(uint32_t i, const llama_kv_cells & other) {
         assert(i + other.pos.size() <= pos.size());
 
+        if (i < pos_mono_valid_end) {
+            pos_mono_valid_end = i;
+        }
+
         for (uint32_t j = 0; j < other.pos.size(); ++j) {
             const auto idx = i + j;
 
@@ -236,6 +241,9 @@ public:
 
         for (uint32_t j = 0; j < other.pos.size(); ++j) {
             const auto idx = idxs[j];
+            if (idx < pos_mono_valid_end) {
+                pos_mono_valid_end = idx;
+            }
 
             if (pos[idx] == -1 && other.pos[j] != -1) {
                 used.insert(idx);
@@ -270,6 +278,9 @@ public:
         seq[i].reset();
 
         pos[i] = -1;
+        if (i < pos_mono_valid_end) {
+            pos_mono_valid_end = i;
+        }
         ext[i].reset();
         shift[i] = 0;
 
@@ -289,6 +300,9 @@ public:
 
         if (seq[i].none()) {
             pos[i] = -1;
+            if (i < pos_mono_valid_end) {
+                pos_mono_valid_end = i;
+            }
             ext[i].reset();
             shift[i] = 0;
 
@@ -319,6 +333,9 @@ public:
             seq[i].reset();
 
             pos[i] = -1;
+            if (i < pos_mono_valid_end) {
+                pos_mono_valid_end = i;
+            }
             ext[i].reset();
             shift[i] = 0;
 
@@ -533,6 +550,33 @@ public:
 
     // set the position of an empty cell
     // does not modify "has_shift"
+    // true when cells [0, n_prefix) are all non-negative and non-decreasing in position.
+    // Verified incrementally in O(1) on steady-state append/rollback, avoiding O(n_kv) scans at 100K+.
+    bool is_prefix_pos_ordered(uint32_t n_prefix) const {
+        if (n_prefix > (uint32_t) pos.size()) {
+            return false;
+        }
+        if (pos_mono_valid_end >= n_prefix) {
+            return true;
+        }
+        uint32_t j = pos_mono_valid_end;
+        if (j == 0 && j < n_prefix) {
+            if (pos[0] < 0) {
+                return false;
+            }
+            j = 1;
+        }
+        while (j < n_prefix) {
+            if (pos[j] < 0 || pos[j - 1] > pos[j]) {
+                pos_mono_valid_end = j;
+                return false;
+            }
+            ++j;
+        }
+        pos_mono_valid_end = n_prefix;
+        return true;
+    }
+
     // note: call only if the cell is empty
     void pos_set(uint32_t i, llama_pos p) {
         assert(i < pos.size());
@@ -540,6 +584,11 @@ public:
         assert(seq[i].none());
 
         pos[i] = p;
+        if (i < pos_mono_valid_end) {
+            pos_mono_valid_end = i;
+        } else if (i == pos_mono_valid_end && p >= 0 && (i == 0 || pos[i - 1] <= p)) {
+            pos_mono_valid_end = i + 1;
+        }
 
         used.insert(i);
     }
@@ -560,6 +609,9 @@ public:
 
         pos[i]   += d;
         shift[i] += d;
+        if (i < pos_mono_valid_end) {
+            pos_mono_valid_end = i;
+        }
 
         has_shift = true;
 
@@ -591,6 +643,9 @@ public:
 
         pos[i]   /= d;
         shift[i] += p_old - pos[i];
+        if (i < pos_mono_valid_end) {
+            pos_mono_valid_end = i;
+        }
 
         seq_pos_add(i);
 
@@ -599,6 +654,7 @@ public:
 
 private:
     bool has_shift = false;
+    mutable uint32_t pos_mono_valid_end = 0;
 
     // set of indices of used cells (i.e. pos[i] != -1, allowed to not have any seq_id)
     std::set<uint32_t> used;
