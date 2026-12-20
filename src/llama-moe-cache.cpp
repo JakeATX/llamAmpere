@@ -1951,6 +1951,9 @@ struct llama_moe_cache::impl {
             return 0;
         }
         device & dev = devices[dev_id];
+        if ((size_t) rec.n_ids > sizeof(rec.ids)/sizeof(rec.ids[0])) {
+            GGML_ABORT("invalid ONEGRAPH route count %d", rec.n_ids);
+        }
         if (xbyte_on) {
             xbyte_count(g, ci, rec.ids, (size_t) rec.n_ids, rec.n_used);
         }
@@ -4578,18 +4581,15 @@ struct llama_moe_cache::impl {
             tuple += b ? b->nb[2] : 0;
         }
         const int32_t n_rows = (int32_t) (n_ids / (size_t) n_used);
-        int32_t seen[xbyte_rows*64];
-        int32_t n_seen = 0;
+        bool seen[LLAMA_MAX_EXPERTS] = {};
         for (int32_t r = 0; r < n_rows; ++r) {
             uint64_t miss = 0;
             for (int32_t k = 0; k < n_used; ++k) {
                 const int32_t e = ids[(size_t) r*n_used + k];
-                if (e < 0 || e >= g.lru.n_expert || std::find(seen, seen + n_seen, e) != seen + n_seen) {
+                if (e < 0 || e >= g.lru.n_expert || e >= LLAMA_MAX_EXPERTS || seen[e]) {
                     continue;
                 }
-                if (n_seen < xbyte_rows*64) {
-                    seen[n_seen++] = e;
-                }
+                seen[e] = true;
                 miss += g.lru.resident(ci, e) ? 0 : 1;
             }
             xbyte_look[r].fetch_add(1, std::memory_order_relaxed);
