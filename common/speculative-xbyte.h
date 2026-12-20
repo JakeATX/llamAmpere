@@ -64,6 +64,9 @@ struct common_spec_xbyte_cfg {
         };
         const char * on = std::getenv("LLAMA_SPEC_XBYTE");
         c.on        = on != nullptr && std::strcmp(on, "1") == 0;
+        if (!c.on) {
+            return c;
+        }
         c.decay     = num("LLAMA_SPEC_XBYTE_DECAY", 0.98, 0.5, 0.9999);
         c.fit_decay = num("LLAMA_SPEC_XBYTE_FIT_DECAY", 0.995, 0.5, 0.9999);
         c.explore   = (int) num("LLAMA_SPEC_XBYTE_EXPLORE", 32, 0, 1 << 20);

@@ -1951,7 +1951,9 @@ struct llama_moe_cache::impl {
             return 0;
         }
         device & dev = devices[dev_id];
-        xbyte_count(g, ci, rec.ids, (size_t) rec.n_ids, rec.n_used);
+        if (xbyte_on) {
+            xbyte_count(g, ci, rec.ids, (size_t) rec.n_ids, rec.n_used);
+        }
         dev.og_ids.clear();
         dev.og_ids.reserve(rec.n_ids);
         for (int32_t i = 0; i < rec.n_ids; ++i) {
@@ -2944,7 +2946,9 @@ struct llama_moe_cache::impl {
             }
         }
 
-        xbyte_count(g, ci, ids.data(), ids.size(), n_used);
+        if (xbyte_on) {
+            xbyte_count(g, ci, ids.data(), ids.size(), n_used);
+        }
         if (did_ssd_skip) {
             auto no_cpu = [](size_t) { return (size_t) 0; };
             if (!g.lru.plan(ci, ssd_kept_ids.data(), ssd_kept_ids.size(), n_tok, (int32_t) ssd_kept_ids.size(), 0, no_cpu, fills, cpu, n_hit, ci == il, 0)) {
@@ -4565,7 +4569,7 @@ struct llama_moe_cache::impl {
 
     // [XBYTE] charge the would-be misses of one decode lookup to its rows (read-only query of the LRU, see xbyte_miss)
     void xbyte_count(const group & g, int32_t ci, const int32_t * ids, size_t n_ids, int32_t n_used) {
-        if (!xbyte_on || ids == nullptr || n_used <= 0 || n_ids == 0 || n_ids % (size_t) n_used != 0 ||
+        if (ids == nullptr || n_used <= 0 || n_ids == 0 || n_ids % (size_t) n_used != 0 ||
                 n_ids / (size_t) n_used > (size_t) xbyte_rows) {
             return;
         }
