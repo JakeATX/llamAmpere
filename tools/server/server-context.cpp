@@ -46,6 +46,7 @@
 #include "speculative-hybrid-ngram.h"
 #include "speculative-lookconf.h"
 #include "speculative-cost-depth.h"
+#include "speculative-xbyte.h"
 #include "preset.h"
 #include "arch-defaults.h"
 #include "prompt-cache-admission.h"
@@ -3754,6 +3755,7 @@ private:
     common_context_seq_rm_type ctx_dft_seq_rm_type = COMMON_CONTEXT_SEQ_RM_TYPE_NO;
 
     common_speculative_ptr spec;
+    const bool spec_xbyte = common_spec_xbyte_cfg::get().on;
 
     bool add_bos_token = true;
 
@@ -10846,6 +10848,14 @@ private:
                 int n_draft_max = slot.get_n_draft_max();
                 if (draft_budget[slot.id] >= 0) {
                     n_draft_max = std::min(n_draft_max, draft_budget[slot.id]);
+                }
+                // [XBYTE] cost-aware depth (LLAMA_SPEC_XBYTE=1): 0 = this round is a plain step (no draft, no verify rows)
+                if (spec_xbyte && draft_budget[slot.id] < 0 && slot.can_speculate()) {
+                    const bool fresh = slot.spec_draft.empty() && !slot.spec_smpl_after_verify && slot.spec_replay_prefix.empty();
+                    const int32_t xb = common_speculative_xbyte_plan(spec.get(), slot.id, fresh ? std::max(0, n_draft_max) : -1);
+                    if (fresh && xb >= 0) {
+                        n_draft_max = xb;
+                    }
                 }
 
                 if (n_draft_max > 0) {

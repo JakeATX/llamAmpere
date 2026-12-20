@@ -17,6 +17,7 @@
 #include "spec-tree-light.h"
 #include "spec-pipestop.h"
 #include "speculative-adaptive.h"
+#include "speculative-xbyte.h"
 #include "speculative-cdepth.h"
 #include "speculative-inkdepth.h"
 #include "speculative-inkdepth-mu.h"
@@ -360,6 +361,8 @@ struct common_speculative_impl {
 
     // (optional) target top-1 probabilities of the tokens one verify round committed (CDEPTH history)
     virtual void note_target_conf(llama_seq_id /*seq_id*/, const float * /*p*/, size_t /*n*/) {}
+    // [XBYTE] depth for the coming round in [0, cap] (0 = plain step), -1 = this drafter has no cost-aware depth
+    virtual int32_t xbyte_plan(llama_seq_id /*seq_id*/, int32_t /*cap*/) { return -1; }
 
     // (optional) serialize/restore per-seq internal state (e.g. eagle3's deferred boundary).
     virtual size_t get_state_size(llama_seq_id /*seq_id*/) const { return 0; }
@@ -3568,6 +3571,31 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
 
     // Adaptive draft depth (draft-mtp-adaptive), see common_speculative_adaptive
     bool adaptive = false;
+    // [XBYTE] cost-aware depth (LLAMA_SPEC_XBYTE=1, one sequence), see speculative-xbyte.h
+    bool xbyte = false;
+    std::vector<common_spec_xbyte> xb; // [n_seq]
+
+    int32_t xbyte_plan(llama_seq_id seq_id, int32_t cap) override {
+        if (!xbyte || seq_id < 0 || seq_id >= (llama_seq_id) xb.size()) {
+            return -1;
+        }
+        uint64_t miss[common_spec_xbyte::R], bytes[common_spec_xbyte::R], look[common_spec_xbyte::R];
+        const bool have = llama_moe_cache_xbyte_row_stats(params.ctx_tgt, miss, bytes, look, common_spec_xbyte::R);
+        auto & x = xb[seq_id];
+        if (cap < 0) {
+            x.begin(); // a round that does not start with a pick (reused draft): its time is not a depth's
+            return -1;
+        }
+        const int32_t d = x.plan(std::min(cap, params.n_max), ggml_time_us(), have ? miss : nullptr, have ? bytes : nullptr, have ? look : nullptr);
+        if (x.cfg.trace && !x.last_row.empty()) {
+            LOG_INF("%s\n", x.last_row.c_str());
+            x.last_row.clear();
+        }
+        if (x.cfg.log_every > 0 && x.rounds % (uint64_t) x.cfg.log_every == 0) {
+            LOG_INF("%s\n", x.summary().c_str());
+        }
+        return d;
+    }
     std::vector<int> n_cap;   // [n_seq] effective draft cap for the current draft() call
     std::vector<int> n_last;  // [n_seq] drafts attempted in the most recent draft() call
     // [PARW] the seq's own draft cap in the most recent draft() call, before the multi-seq equal-depth lift
@@ -3579,6 +3607,9 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
 
     // streak depth, capped by POSGATE when it is on
     int adaptive_depth(llama_seq_id s) {
+        if (xbyte && xb[s].pend) {
+            return std::max(1, params.n_max); // [XBYTE] the server hands the round's depth in dp.n_max
+        }
         const int n = adaptive_ctrl[s].n_cur;
         if (common_speculative_tpm::enabled() && s < (llama_seq_id) tpm.size()) {
             const int floor = std::min(std::max(1, params.n_min_adaptive), std::max(1, params.n_max));
@@ -4070,6 +4101,18 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
             }
         }
         this->n_max = this->params.n_max;
+
+        if (common_spec_xbyte_cfg::get().on) {
+            xbyte = n_seq == 1 && this->params.n_max > 0;
+            if (xbyte) {
+                xb.assign(n_seq, common_spec_xbyte());
+                LOG_INF("%s: [XBYTE] cost-aware draft depth on: depth 0..%d per round from measured expert bytes per verify row, "
+                        "round wall and acceptance (LLAMA_SPEC_XBYTE=1; cache row counters %s)\n", __func__, this->params.n_max,
+                        llama_moe_cache_xbyte_row_stats(this->params.ctx_tgt, nullptr, nullptr, nullptr, 1) ? "on" : "unavailable: time-only fit");
+            } else {
+                LOG_WRN("%s: [XBYTE] off: needs one sequence (-np 1) and a draft depth > 0\n", __func__);
+            }
+        }
 
         if (adaptive) {
             if (this->params.n_min_adaptive < 1 || this->params.n_min_adaptive > this->params.n_max) {
@@ -4575,6 +4618,12 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
         }
         if (cdepth && seq_id >= 0 && seq_id < (llama_seq_id) cd_state.size()) {
             cd_state[seq_id].reset_history(); // the target-confidence history belongs to one request
+        }
+        if (xbyte && seq_id >= 0 && seq_id < (llama_seq_id) xb.size()) {
+            if (xb[seq_id].rounds > 0) {
+                LOG_INF("%s\n", xb[seq_id].summary().c_str());
+            }
+            xb[seq_id].begin();
         }
 
         const int32_t N = (int32_t) prompt.size();
@@ -5306,6 +5355,21 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
     }
 
     void draft(common_speculative_draft_params_vec & dparams) override {
+        if (!xbyte || !xb[0].pend || !dparams[0].drafting) {
+            return draft_mtp(dparams);
+        }
+
+        auto & dp = dparams[0];
+        const int32_t n_min = dp.n_min;
+        // fork: XBYTE can stop based on a sampled token. Discarding that prefix on n_min would bias p/q verification.
+        dp.n_min = 0;
+        draft_mtp(dparams);
+        dp.n_min = n_min;
+        // An empty draft gets no accept(), and restoring a draft checkpoint can overwrite n_last before verification.
+        xb[0].on_draft((int) dp.result->size());
+    }
+
+    void draft_mtp(common_speculative_draft_params_vec & dparams) {
         auto & ctx_dft = params.ctx_dft;
 
         common_batch_clear(batch);
@@ -6295,7 +6359,8 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
             }
         }
         // CONF_STOP / DGATE decides after each step, so the next step is not queued ahead (as with p_min and CDEPTH)
-        const bool pipe_round = mtp_pipe && n_drafting == 1 && !cdepth && !(params.p_min > 0.0f) && !gate_on;
+        const bool pipe_round = mtp_pipe && n_drafting == 1 && !cdepth && !(params.p_min > 0.0f) && !gate_on &&
+                !(xbyte && xb[0].pend && xb[0].cfg.conf); // [XBYTE] the confidence stop decides after each step
         std::vector<float> conf_prod(n_seq, 1.0f); // CONF_STOP / DGATE: running product over each seq's kept tokens
         bool pipe_queued = false; // step i is already on the card (queued in the previous iteration)
         std::vector<common_q4s_pipestop::round_state> ps_st(n_seq);
@@ -6585,6 +6650,20 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
                     }
                 }
 
+                if (xbyte && seq_id < (llama_seq_id) xb.size()) {
+                    // [XBYTE] the drawn token's confidence replaces its position's mean acceptance in the depth choice
+                    float q_x = cur_p->data[0].p;
+                    if (pq) {
+                        for (size_t k = 0; k < cur_p->size; ++k) {
+                            if (cur_p->data[k].id == id) {
+                                q_x = cur_p->data[k].p;
+                                break;
+                            }
+                        }
+                    }
+                    n_cap[seq_id] = xb[seq_id].conf_cap((int) result.size(), q_x, n_cap[seq_id]);
+                }
+
                 if (n_cap[seq_id] <= (int) result.size()) {
                     drafting[seq_id] = false;
                     n_drafting--;
@@ -6766,6 +6845,12 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
     void accept(llama_seq_id seq_id, uint16_t n_accepted, bool is_other) override {
         if (seq_id < 0 || seq_id >= (llama_seq_id) n_seq) {
             return;
+        }
+
+        if (xbyte && seq_id < (llama_seq_id) xb.size()) {
+            auto & x = xb[seq_id];
+            const bool changed = n_drafted_ctrl >= 0 && n_drafted_ctrl != x.drafted;
+            x.on_accept(n_accepted_real >= 0 ? n_accepted_real : n_accepted, is_other || changed);
         }
 
         // update the adaptive controller only when this implementation produced the
@@ -10320,6 +10405,19 @@ bool common_speculative_commit_tree_leaf(common_speculative * spec, llama_seq_id
         }
     }
     return ok;
+}
+
+int32_t common_speculative_xbyte_plan(common_speculative * spec, llama_seq_id seq_id, int32_t cap) {
+    if (spec == nullptr) {
+        return -1;
+    }
+    for (auto & impl : spec->impls) {
+        const int32_t d = impl->xbyte_plan(seq_id, cap);
+        if (d >= 0) {
+            return d;
+        }
+    }
+    return -1;
 }
 
 void common_speculative_accept(common_speculative * spec, llama_seq_id seq_id, uint16_t n_accepted, int32_t n_accepted_ctrl, int32_t n_drafted) {

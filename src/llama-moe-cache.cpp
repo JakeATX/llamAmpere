@@ -20,6 +20,7 @@
 #include "ggml-cpp.h"
 
 #include <algorithm>
+#include <atomic>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
@@ -227,6 +228,22 @@ struct llama_moe_cache::impl {
         size_t bytes  = 0;
     };
 
+    // [XBYTE] (LLAMA_SPEC_XBYTE=1, default off): decode lookups (<= 8 rows) split by row index. A row is charged the
+    // experts it selects that are not resident before the lookup and not already selected by an earlier row of the same
+    // lookup (row 0 = the real token, rows 1.. = draft rows), i.e. the extra experts that row makes the step copy.
+    // Counted before plan() changes anything; workers add, the drafter reads deltas after its decode synchronized.
+    static constexpr int32_t xbyte_rows = 8;
+    const bool xbyte_on = [] {
+        const char * e = getenv("LLAMA_SPEC_XBYTE");
+        return e != nullptr && strcmp(e, "1") == 0;
+    }();
+    struct xbyte_row {
+        std::atomic<uint64_t> misses{0};
+        std::atomic<uint64_t> bytes{0};
+        std::atomic<uint64_t> lookups{0};
+    };
+    xbyte_row xbyte_stats[xbyte_rows];
+
     // fork (INKOFFLOAD / MOE-RAM-TIER): LLAMA_MOE_CACHE_MAX_BATCH raises the largest ubatch that runs through the cache
     // (default 32; 512 when the bounded hot-expert RAM tier is active on non-EP2 so 33..512-token prompts stay on
     // O_DIRECT reads. Under EP2, sched_copy_experts already uses O_DIRECT ram_tier + GPU-local D2D cache reuse, so
@@ -260,6 +277,7 @@ struct llama_moe_cache::impl {
     std::vector<int32_t> ids;
     std::vector<moe_cache_lru::fill> fills;
     std::vector<moe_cache_lru::fill> cpu;
+    uint8_t xbyte_first[LLAMA_MAX_EXPERTS]; // first selecting row, legacy copy() only
 
     float    cpu_share   = 0.0f;
     uint32_t cpu_share_q = 0; // cpu_share in 1/65536, integer so that a simulator can reproduce the rounding
@@ -1860,6 +1878,12 @@ struct llama_moe_cache::impl {
             return 0;
         }
         device & dev = devices[dev_id];
+        if ((size_t) rec.n_ids > sizeof(rec.ids)/sizeof(rec.ids[0])) {
+            GGML_ABORT("invalid ONEGRAPH route count %d", rec.n_ids);
+        }
+        if (xbyte_on) {
+            xbyte_count(g, ci, rec.ids, (size_t) rec.n_ids, rec.n_used);
+        }
         dev.og_ids.clear();
         dev.og_ids.reserve(rec.n_ids);
         for (int32_t i = 0; i < rec.n_ids; ++i) {
@@ -4015,6 +4039,7 @@ struct llama_moe_cache::impl {
         if (copy_replay_capture && !g.verify_pre_snap.valid) {
             g.lru.save_policy_snapshot(g.verify_pre_snap);
         }
+        const size_t xbyte_upload = xbyte_on ? xbyte_count(g, ci, ids.data(), ids.size(), n_used, xbyte_first) : 0;
         if (did_ssd_skip) {
             auto no_cpu = [](size_t) { return (size_t) 0; };
             if (!g.lru.plan(ci, ssd_kept_ids.data(), ssd_kept_ids.size(), n_tok, (int32_t) ssd_kept_ids.size(), 0, no_cpu, fills, cpu, n_hit, ci == il, 0)) {
@@ -4051,6 +4076,14 @@ struct llama_moe_cache::impl {
                         nw_n_waits++;
                         break;
                     }
+                }
+            }
+        }
+        if (xbyte_upload) {
+            // fork: CPU and SSD-skipped misses don't upload. Only the final fill list incurs transfer cost.
+            for (const auto & f : fills) {
+                if (f.expert >= 0 && f.expert < LLAMA_MAX_EXPERTS) {
+                    xbyte_stats[xbyte_first[f.expert]].bytes.fetch_add(xbyte_upload, std::memory_order_relaxed);
                 }
             }
         }
@@ -5644,6 +5677,42 @@ struct llama_moe_cache::impl {
         nvme->epoch();
     }
 
+    // [XBYTE] ONEGRAPH uploads every miss. Legacy copy() needs the row of each expert after plan() chooses the CPU share.
+    size_t xbyte_count(const group & g, int32_t ci, const int32_t * ids, size_t n_ids, int32_t n_used, uint8_t * first = nullptr) {
+        if (ids == nullptr || n_used <= 0 || n_ids == 0 || n_ids % (size_t) n_used != 0 ||
+                n_ids / (size_t) n_used > (size_t) xbyte_rows) {
+            return 0;
+        }
+        size_t tuple = 0;
+        for (const ggml_tensor * b : g.banks) {
+            tuple += b ? b->nb[2] : 0;
+        }
+        const int32_t n_rows = (int32_t) (n_ids / (size_t) n_used);
+        bool seen[LLAMA_MAX_EXPERTS] = {};
+        for (int32_t r = 0; r < n_rows; ++r) {
+            uint64_t miss = 0;
+            for (int32_t k = 0; k < n_used; ++k) {
+                const int32_t e = ids[(size_t) r*n_used + k];
+                if (e < 0 || e >= g.lru.n_expert || e >= LLAMA_MAX_EXPERTS || seen[e]) {
+                    continue;
+                }
+                seen[e] = true;
+                if (first) {
+                    first[e] = (uint8_t) r;
+                }
+                miss += g.lru.resident(ci, e) ? 0 : 1;
+            }
+            xbyte_stats[r].lookups.fetch_add(1, std::memory_order_relaxed);
+            if (miss > 0) {
+                xbyte_stats[r].misses.fetch_add(miss, std::memory_order_relaxed);
+                if (!first) {
+                    xbyte_stats[r].bytes.fetch_add(miss*tuple, std::memory_order_relaxed);
+                }
+            }
+        }
+        return tuple;
+    }
+
     void log_stats() const {
         ggml_h2d_budget_log(); // HOSTKV08-INK: one line when GGML_H2D_BUDGET_MIB is set
         auto log = [](const char * name, const stats & st) {
@@ -6469,6 +6538,19 @@ bool llama_moe_cache::og_enabled() const {
         }
     }
     return false;
+}
+
+bool llama_moe_cache::xbyte_row_stats(uint64_t * misses, uint64_t * bytes, uint64_t * lookups, int32_t n_rows) const {
+    if (!pimpl->xbyte_on || pimpl->ep2) {
+        return false;
+    }
+    for (int32_t r = 0; r < n_rows; ++r) {
+        const bool in = r < impl::xbyte_rows;
+        if (misses)  { misses[r]  = in ? pimpl->xbyte_stats[r].misses.load(std::memory_order_relaxed)  : 0; }
+        if (bytes)   { bytes[r]   = in ? pimpl->xbyte_stats[r].bytes.load(std::memory_order_relaxed)   : 0; }
+        if (lookups) { lookups[r] = in ? pimpl->xbyte_stats[r].lookups.load(std::memory_order_relaxed) : 0; }
+    }
+    return true;
 }
 
 void llama_moe_cache::og_check_result() {
