@@ -450,7 +450,8 @@ static void check_case_vs_ggml_cpu(
         const std::vector<float> &   prior_v,
         const float                  prior_scale,
         const char *                 label,
-        const bool                   check_vs_cpu_backend = true) {
+        const bool                   check_vs_cpu_backend = true,
+        const bool                   allow_tie_perm = false) {
     std::vector<int32_t> ids_redux, ids_bfly;
     std::vector<float>   w_redux, w_bfly;
 
@@ -509,7 +510,9 @@ static void check_case_vs_ggml_cpu(
         for (int k = 0; k < cfg.K; ++k) {
             const int32_t cid = cpu_ids[(size_t) r * cfg.E + k];
             const int32_t rid = ids_redux[(size_t) r * cfg.E + k];
-            CHECK(cid == rid, "%s row=%d k=%d cpu id=%d != kernel id=%d", label, r, k, cid, rid);
+            if (!allow_tie_perm) {
+                CHECK(cid == rid, "%s row=%d k=%d cpu id=%d != kernel id=%d", label, r, k, cid, rid);
+            }
             const float cw = cpu_w[(size_t) r * cfg.K + k];
             const float rw = w_redux[(size_t) r * cfg.K + k];
             const float diff = std::fabs(cw - rw);
@@ -628,7 +631,8 @@ static void test_parity_and_edges() {
             CHECK(ids[k] == tied[k], "row 0 +/-0 tie k=%d expected %d got %d", k, tied[k], ids[k]);
             CHECK(ids[512 + k] == tied[k], "row 1 exact tie k=%d expected %d got %d", k, tied[k], ids[512 + k]);
         }
-        check_case_vs_ggml_cpu(cfg, logits, bias, {}, 0.0f, "exact-ties");
+        // ggml-cpu argsort uses unstable std::sort, so exact ties check weight parity while kernel checks lower-id-wins above
+        check_case_vs_ggml_cpu(cfg, logits, bias, {}, 0.0f, "exact-ties", /*check_vs_cpu_backend=*/true, /*allow_tie_perm=*/true);
     }
 
     // 5. Clamp floor hit (all huge negative logits -> sigmoid == 0 -> sum == 0 -> clamped to 6.103515625e-5)
@@ -637,7 +641,7 @@ static void test_parity_and_edges() {
         cfg.E = 160; cfg.K = 8; cfg.T = 3;
         cfg.has_bias = false; cfg.has_prior = false; cfg.with_norm = true; cfg.norm_eps = false; cfg.has_scale = true;
         std::vector<float> logits(160 * 3, -100.0f);
-        check_case_vs_ggml_cpu(cfg, logits, {}, {}, 0.0f, "clamp-floor");
+        check_case_vs_ggml_cpu(cfg, logits, {}, {}, 0.0f, "clamp-floor", /*check_vs_cpu_backend=*/true, /*allow_tie_perm=*/true);
     }
 
     // 6. norm_eps = 1e-20f (Inkling/DeepSeek-4.1 style) + non-pow2 E=288, E=384, E=1
