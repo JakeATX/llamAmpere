@@ -153,8 +153,7 @@ struct common_spec_xbyte {
         for (int r = 0; r <= n && r < R; ++r) {
             mib += mib_row(r);
         }
-        const double u = std::max(0.0, th[3]);
-        return std::max(1.0, th[0] + (ran ? th[1] : 0.0) + th[2] * n + u * mib);
+        return std::max(1.0, th[0] + (ran ? th[1] : 0.0) + th[2] * n + th[3] * mib);
     }
     // expected tokens of a round of n draft rows; p[0..m) overrides the first m positions (calibrated confidences)
     double e_tok(int n, const float * p = nullptr, int m = 0) const {
@@ -167,20 +166,29 @@ struct common_spec_xbyte {
     }
 
     void fit() {
+        solve(NF);
+        if (th[3] < 0.0) {
+            // The constrained optimum is on the zero-cost boundary. Clamping only the slope leaves a biased intercept.
+            th[3] = 0.0;
+            solve(NF - 1);
+        }
+    }
+
+    void solve(int nf) {
         // ridge relative to each feature's own scale (keeps collinear features, e.g. s and c at cap 1, finite)
         double A[NF][NF + 1];
         const double prior[NF] = { w_sum > 0 ? y_sum / w_sum : 0.0, 0.0, 0.0, 0.0 };
-        for (int i = 0; i < NF; ++i) {
-            for (int j = 0; j < NF; ++j) {
+        for (int i = 0; i < nf; ++i) {
+            for (int j = 0; j < nf; ++j) {
                 A[i][j] = S[i][j];
             }
             const double lam = 1e-3 * S[i][i] + 1e-6;
             A[i][i] += lam;
-            A[i][NF] = Sy[i] + lam * prior[i];
+            A[i][nf] = Sy[i] + lam * prior[i];
         }
-        for (int c = 0; c < NF; ++c) {
+        for (int c = 0; c < nf; ++c) {
             int piv = c;
-            for (int r = c + 1; r < NF; ++r) {
+            for (int r = c + 1; r < nf; ++r) {
                 if (std::fabs(A[r][c]) > std::fabs(A[piv][c])) {
                     piv = r;
                 }
@@ -189,21 +197,21 @@ struct common_spec_xbyte {
                 fit_ok = false;
                 return;
             }
-            for (int j = 0; j <= NF; ++j) {
+            for (int j = 0; j <= nf; ++j) {
                 std::swap(A[c][j], A[piv][j]);
             }
-            for (int r = 0; r < NF; ++r) {
+            for (int r = 0; r < nf; ++r) {
                 if (r == c) {
                     continue;
                 }
                 const double f = A[r][c] / A[c][c];
-                for (int j = c; j <= NF; ++j) {
+                for (int j = c; j <= nf; ++j) {
                     A[r][j] -= f * A[c][j];
                 }
             }
         }
-        for (int i = 0; i < NF; ++i) {
-            th[i] = A[i][NF] / A[i][i];
+        for (int i = 0; i < nf; ++i) {
+            th[i] = A[i][nf] / A[i][i];
         }
         fit_ok = std::isfinite(th[0]) && std::isfinite(th[1]) && std::isfinite(th[2]) && std::isfinite(th[3]) && th[0] > 0.0;
     }

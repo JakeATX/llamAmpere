@@ -210,6 +210,18 @@ int main() {
         x.begin();
         CHECK(x.acc_d[1] == 0);
     }
+    // An accidental negative correlation with bytes should reduce to the time-only fit.
+    {
+        common_spec_xbyte x(cfg);
+        uint64_t miss[8] = {}, bytes[8] = {}, look[8] = {};
+        x.plan(0, 0, miss, bytes, look);
+        look[0]++; miss[0] += 100; bytes[0] += 100u << 20;
+        x.plan(0, 20000, miss, bytes, look);
+        look[0]++; miss[0] += 200; bytes[0] += 200u << 20;
+        x.plan(0, 30000, miss, bytes, look);
+        CHECK(x.fit_ok && x.th[3] == 0);
+        CHECK(std::fabs(x.t_pred(0, false) - x.y_sum/x.w_sum) < 1);
+    }
     if (g_fail == 0) {
         std::printf("test-spec-xbyte: OK\n");
     }
