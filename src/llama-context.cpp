@@ -11117,6 +11117,10 @@ build_graph:
     bool need_sync_before_set_inputs = false;
     for (const auto & input : res->inputs) {
         if (input->sync_before_set_inputs()) {
+            if (dynamic_cast<const llm_graph_input_sampling *>(input.get()) != nullptr &&
+                    !(compute_is_shared() && ggml_backend_sched_shares_host_buffer(sched.get()))) {
+                continue; // sampling inputs are host inputs; only racy when CUDA_Host is shared with the peer
+            }
             need_sync_before_set_inputs = true;
             break;
         }
