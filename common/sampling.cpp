@@ -445,6 +445,7 @@ struct common_sampler {
     void reset() {
         prev.clear();
         sampled_backend = false;
+        sampled_backend_has_probs = false;
 
         llama_sampler_reset(chain);
         if (greedy_backend) {
@@ -472,7 +473,7 @@ struct common_sampler {
             const uint32_t sampled_probs_count = output ? output->probs_count : llama_get_sampled_probs_count_ith(ctx, idx);
             cur.resize(sampled_probs_count);
             for (uint32_t i = 0; i < sampled_probs_count; ++i) {
-                cur[i] = llama_token_data{sampled_ids[i], sampled_logits[i], sampled_probs[i]};
+                cur[i] = llama_token_data{sampled_ids[i], sampled_logits ? sampled_logits[i] : 0.0f, sampled_probs[i]};
             }
         } else if (sampled_logits) {
             const uint32_t sampled_logits_count = output ? output->logits_count : llama_get_sampled_logits_count_ith(ctx, idx);
@@ -530,6 +531,7 @@ struct common_sampler {
 
     // Status of the most recent sample, refreshed before the p/q acceptance check.
     bool sampled_backend = false;
+    bool sampled_backend_has_probs = false;
     common_sampler_prep_perf prep_perf {};
 
 
@@ -1054,6 +1056,7 @@ struct common_sampler * common_sampler_clone(common_sampler * gsmpl) {
     result->ban_tokens = gsmpl->ban_tokens;
     result->toolsamp_logged = gsmpl->toolsamp_logged;
     result->sampled_backend = gsmpl->sampled_backend;
+    result->sampled_backend_has_probs = gsmpl->sampled_backend_has_probs;
     result->prep_perf = gsmpl->prep_perf;
     result->pq_seed    = gsmpl->pq_seed;
     result->pq_rng     = gsmpl->pq_rng;   // a restored clone must replay the same accept decisions
@@ -1108,6 +1111,7 @@ void common_sampler_copy(const common_sampler * src, common_sampler * dst) {
     dst->ban_tokens = src->ban_tokens;
     dst->toolsamp_logged = src->toolsamp_logged;
     dst->sampled_backend = src->sampled_backend;
+    dst->sampled_backend_has_probs = src->sampled_backend_has_probs;
     dst->prep_perf = src->prep_perf;
 
     if (dst->chain_penalties_idx >= 0) {
@@ -1759,6 +1763,7 @@ llama_token common_sampler_sample(struct common_sampler * gsmpl, struct llama_co
     {
         id = output ? output->token : llama_get_sampled_token_ith(ctx, idx);
         gsmpl->sampled_backend = id != LLAMA_TOKEN_NULL;
+        gsmpl->sampled_backend_has_probs = false;
 
         if (id != LLAMA_TOKEN_NULL) {
             LOG_DBG("%s: Backend sampler selected token: '%d'. Will not run any CPU samplers\n", __func__, id);
@@ -1799,8 +1804,9 @@ llama_token common_sampler_sample(struct common_sampler * gsmpl, struct llama_co
             GGML_ASSERT(!gsmpl->grmr    && "using grammar in combination with backend sampling is not supported");
             GGML_ASSERT(!gsmpl->rbudget && "using reasoning budget in combination with backend sampling is not supported");
 
-            if (output ? !output->logits && !output->probs :
-                    !llama_get_sampled_logits_ith(ctx, idx) && !llama_get_sampled_probs_ith(ctx, idx)) {
+            const bool has_probs  = output ? output->probs  != nullptr : llama_get_sampled_probs_ith(ctx, idx)  != nullptr;
+            const bool has_logits = output ? output->logits != nullptr : llama_get_sampled_logits_ith(ctx, idx) != nullptr;
+            if (!has_logits && !has_probs) {
                 // Compact greedy output has no candidate distribution to materialize.
                 gsmpl->cur.clear();
                 cur_p = { nullptr, 0, -1, false };
@@ -1814,6 +1820,7 @@ llama_token common_sampler_sample(struct common_sampler * gsmpl, struct llama_co
                     break;
                 }
             }
+            gsmpl->sampled_backend_has_probs = has_probs && cur_p.size > 0 && cur_p.selected >= 0;
 
             return id;
         }
@@ -2320,6 +2327,8 @@ static llama_token common_sampler_sample_grammar_law(struct common_sampler * gsm
     if (!output) {
         llama_synchronize(ctx);
     }
+    gsmpl->sampled_backend = false;
+    gsmpl->sampled_backend_has_probs = false;
     auto & cur_p = gsmpl->cur_p;
     const bool has_sampled_logits = output ? (output->logits != nullptr && output->probs == nullptr)
                                            : (llama_get_sampled_logits_ith(ctx, idx) != nullptr && llama_get_sampled_probs_ith(ctx, idx) == nullptr);
@@ -2785,7 +2794,7 @@ std::vector<llama_token> common_sampler_sample_and_accept_n_pq(struct common_sam
     static const bool pq_trace_on = [] { const char * e = std::getenv("LLAMA_SPEC_TOKLOG"); return e && *e; }();
     auto trace_top1 = [&]() {
         float top = -1.0f;
-        if (llama_get_sampled_token_ith(ctx, idxs[std::min(gsmpl->top1_trace.size(), idxs.size() - 1)]) == LLAMA_TOKEN_NULL) {
+        if (!gsmpl->sampled_backend || gsmpl->sampled_backend_has_probs) {
             for (size_t k = 0; k < gsmpl->cur_p.size; ++k) {
                 top = std::max(top, gsmpl->cur_p.data[k].p);
             }
@@ -2813,11 +2822,11 @@ std::vector<llama_token> common_sampler_sample_and_accept_n_pq(struct common_sam
         }
         const auto & p = gsmpl->cur_p;
         const bool have_q = i < draft_q.size() && !draft_q[i].empty();
-        const bool cpu_p  = p.size > 0 && p.selected >= 0 && (common_sampler_output_enabled() ?
-                !gsmpl->sampled_backend : llama_get_sampled_token_ith(ctx, idxs[i]) == LLAMA_TOKEN_NULL);
+        const bool have_p = p.size > 0 && p.selected >= 0 &&
+                (!gsmpl->sampled_backend || gsmpl->sampled_backend_has_probs);
         const auto ends = [&](llama_token id) { return is_stop && is_stop(id, result); };
         common_sampler_pq_result res{x};
-        if (have_q && cpu_p) {
+        if (have_q && have_p) {
             // --spec-mb-no-consec: exact verification right after a rescue (unset: beat_i == spec_lossy)
             const bool no_consec_skip = gsmpl->params.spec_lossy && mb_base.no_consec && prev_rescued;
             const bool beat_i = gsmpl->params.spec_lossy && !no_consec_skip;
@@ -3250,8 +3259,9 @@ common_sampler_tree_pq_result common_sampler_sample_and_accept_tree_pq(
     gsmpl->first_rescue = -1;
     static const bool pq_trace_on = [] { const char * e = std::getenv("LLAMA_SPEC_TOKLOG"); return e && *e; }();
     auto trace_top1 = [&](int32_t row_idx) {
+        GGML_UNUSED(row_idx);
         float top = -1.0f;
-        if (llama_get_sampled_token_ith(ctx, row_idx) == LLAMA_TOKEN_NULL) {
+        if (!gsmpl->sampled_backend || gsmpl->sampled_backend_has_probs) {
             for (size_t k = 0; k < gsmpl->cur_p.size; ++k) {
                 top = std::max(top, gsmpl->cur_p.data[k].p);
             }
@@ -3283,12 +3293,12 @@ common_sampler_tree_pq_result common_sampler_sample_and_accept_tree_pq(
 
         const auto & p = gsmpl->cur_p;
         const bool have_q = pq_ok && i < draft_q.size() && !draft_q[i].empty();
-        const bool cpu_p  = p.size > 0 && p.selected >= 0 && (common_sampler_output_enabled() ?
-                !gsmpl->sampled_backend : llama_get_sampled_token_ith(ctx, row_idx) == LLAMA_TOKEN_NULL);
+        const bool have_p = p.size > 0 && p.selected >= 0 &&
+                (!gsmpl->sampled_backend || gsmpl->sampled_backend_has_probs);
         const auto ends = [&](llama_token id) { return is_stop && is_stop(id, out.tokens); };
 
         common_sampler_pq_multi_result mres { x, -1, false };
-        if (have_q && cpu_p) {
+        if (have_q && have_p) {
             const bool no_consec_skip = gsmpl->params.spec_lossy && mb_base.no_consec && prev_rescued;
             const bool beat_i = gsmpl->params.spec_lossy && !no_consec_skip;
             if (no_consec_skip) {

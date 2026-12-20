@@ -2740,6 +2740,7 @@ void llm_graph_result::reset() {
     t_greedy_rows = nullptr;
     greedy_rows.clear();
     t_sampled_rows.clear();
+    t_sampled_rows_dist.clear();
     sampled_rows.clear();
     t_topk_rows.clear();
     logits_internal = false;
@@ -14314,6 +14315,38 @@ void llm_graph_context::build_sampling() const {
 
             res->t_sampled_rows[seq_id] = data.sampled;
             res->sampled_rows[seq_id].assign(rows.begin(), rows.end());
+
+            if (!argmax_only && !ids_map && data.probs != nullptr &&
+                    data.probs->type == GGML_TYPE_F32 &&
+                    ggml_is_contiguous(data.probs) &&
+                    data.probs->ne[0] > 0 && data.probs->ne[1] == n_rows) {
+                const int64_t k_cand = data.probs->ne[0];
+                ggml_tensor * t_row_cands = nullptr;
+                if (data.candidates != nullptr && data.candidates->type == GGML_TYPE_I32 &&
+                        ggml_is_contiguous(data.candidates) &&
+                        data.candidates->ne[0] == k_cand && data.candidates->ne[1] == n_rows) {
+                    t_row_cands = data.candidates;
+                }
+                if (t_row_cands != nullptr || k_cand == t_logits->ne[0]) {
+                    ggml_format_name(data.probs, "sampled_probs_rows_%d", seq_id);
+                    ggml_build_forward_expand(gf, data.probs);
+
+                    ggml_tensor * t_row_logits = nullptr;
+                    if (data.logits != nullptr && data.logits->type == GGML_TYPE_F32 &&
+                            ggml_is_contiguous(data.logits) &&
+                            data.logits->ne[0] == k_cand && data.logits->ne[1] == n_rows) {
+                        t_row_logits = data.logits;
+                        ggml_format_name(t_row_logits, "sampled_logits_rows_%d", seq_id);
+                        ggml_build_forward_expand(gf, t_row_logits);
+                    }
+                    if (t_row_cands != nullptr) {
+                        ggml_format_name(t_row_cands, "sampled_cands_rows_%d", seq_id);
+                        ggml_build_forward_expand(gf, t_row_cands);
+                    }
+
+                    res->t_sampled_rows_dist[seq_id] = { data.probs, t_row_logits, t_row_cands };
+                }
+            }
 
             continue;
         }

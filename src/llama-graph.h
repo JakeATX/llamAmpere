@@ -1870,6 +1870,14 @@ public:
     // ([n_rows] I32) and the logit row of each entry
     std::map<llama_seq_id, ggml_tensor *> t_sampled_rows;
     std::map<llama_seq_id, std::vector<uint32_t>> sampled_rows;
+    // row-block sampled distributions ([K, n_rows]): exported alongside t_sampled_rows for non-argmax
+    // chains so exact p/q speculative verification can compute min(1, p/q) and the (p - q)_+ residual
+    struct sampled_rows_dist {
+        ggml_tensor * probs      = nullptr;
+        ggml_tensor * logits     = nullptr;
+        ggml_tensor * candidates = nullptr;
+    };
+    std::map<llama_seq_id, sampled_rows_dist> t_sampled_rows_dist;
     // top-k row export (a row-block chain that only truncates): per sequence the K kept ids and logits of each row
     // ([K, n_rows] I32 and F32), sent to the host instead of the full logit rows
     std::map<llama_seq_id, std::pair<ggml_tensor *, ggml_tensor *>> t_topk_rows;
