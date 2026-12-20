@@ -69,6 +69,7 @@ struct moe_cache_lru {
         this->n_expert = n_expert;
         this->n_slots  = n_slots;
         this->empty    = n_slots;
+        prior_limit    = (int32_t) (prior_keep * n_slots);
         this->n_filled = 0;
         this->n_dead   = 0;
         slot_map.assign(n_layer, nullptr);
@@ -143,21 +144,38 @@ struct moe_cache_lru {
     int32_t key_layer (int32_t key) const { return key / n_expert; }
     int32_t key_expert(int32_t key) const { return key % n_expert; }
 
+    // fork (PFPRIOR): retain the ranking across resize so the floor covers the requested share of the new slots.
+    std::vector<int32_t> prior_rank; // one-based, zero for unranked keys
+    double prior_keep = 0;
+    int32_t prior_limit = 0;
+    int prior_class = 0;
+
     // Centralized class-zero guard for uncredited / sub-1.0 / non-finite CRF keys before taking log2.
     // For any credited key (crf >= 1.0f), returns floor(log2(crf)) clamped to [0, n_class - 1].
+    // With PFPRIOR active, ranked keys within prior_limit receive at least prior_class.
     int class_of(int32_t key) const {
         if (key < 0 || (size_t) key >= crf.size()) {
             return 0;
         }
+        int cls = 0;
         const float c = crf[key];
-        if (!(c >= 1.0f)) {
-            return 0;
+        if (c >= 1.0f) {
+            if (!std::isfinite(c) || c >= (float) (1 << (n_class - 1))) {
+                cls = n_class - 1;
+            } else {
+                cls = (int) std::log2(c);
+                if (cls < 0) {
+                    cls = 0;
+                } else if (cls >= n_class) {
+                    cls = n_class - 1;
+                }
+            }
         }
-        if (!std::isfinite(c) || c >= (float) (1 << (n_class - 1))) {
-            return n_class - 1;
+        if (prior_limit > 0 && (size_t) key < prior_rank.size() &&
+                prior_rank[key] > 0 && prior_rank[key] <= prior_limit) {
+            cls = std::max(cls, prior_class);
         }
-        const int cls = (int) std::log2(c);
-        return cls < 0 ? 0 : (cls >= n_class ? n_class - 1 : cls);
+        return cls;
     }
 
     // the CRF of a key, decayed by the time since its last use

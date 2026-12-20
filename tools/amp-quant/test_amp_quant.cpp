@@ -7146,6 +7146,13 @@ static void test_m5_encode_cli(const std::string & self_exe, bool cpu_only) {
                 std::ofstream o(counts);
                 for (int l = 0; l < 2; ++l) for (int e = 0; e < 512; ++e) o << l << '\t' << e << '\t' << (1000 / (e + 1)) << '\n';
             }
+            const std::string count_cmd = "\"" + planner.string() + "\" --counts \"" + counts.string() + "\" --counts-out \"";
+            const std::string redirect = "\" > \"" + ul.string() + "\" 2>&1";
+            const std::string original = read_all(counts);
+            AMP_CHECK(run_shell(count_cmd + counts.string() + redirect) != 0 && read_all(counts) == original, "M5 counts dump preserves its input");
+            const f::path dump = work / "dump.tsv";
+            AMP_CHECK(run_shell(count_cmd + dump.string() + redirect) == 0 && run_shell(count_cmd + dump.string() + redirect) == 0 &&
+                      read_all(dump).find("1 511 1") != std::string::npos, "M5 counts dump can replace an existing file");
             AMP_CHECK(run_shell("\"" + planner.string() + "\" --counts \"" + counts.string() + "\" --hot mx4 --cold aif25 --expert-bits 2.5625 --uniform-plan-out \"" + uni.string() +
                                 "\" --uniform-tier aif25 > \"" + ul.string() + "\" 2>&1") == 0, "M5 plan CLI: the all-aif25 control plan is generated (Nano shape, budget = all cold)");
             const std::string ut = read_all(uni);

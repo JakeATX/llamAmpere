@@ -4363,8 +4363,8 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
                     b_ids, post_exp_norm, post_exp_norm_eps);
             moe_defer_reduce = false;
             bucket_ep2[s]    = moe_last_ep2;
-            if (s == 0 && shared_bank) {
-                // fork: finish the deferred hot products before a late cold lookup can reuse their slots.
+            if (s == 0 && (shared_bank || (moe_cache && moe_cache->needs_bucket_order(il)))) {
+                // fork: finish the deferred hot products before a late cold lookup can evict or reuse their slots.
                 ggml_build_forward_expand(gf, bucket_out[0]);
             }
         }
@@ -5335,6 +5335,9 @@ llm_graph_moe_cache_slots llm_graph_context::build_moe_cache_slots(
             res->moe_verify_fallback_layers++;
         }
         if (ggml_tensor * og = moe_cache->og_slots(ctx0, og_ids, cache_il, selected_experts->ne[1], selected_experts->ne[0])) {
+            if (moe_cache->needs_bucket_order(il)) {
+                og->op_params[8] = 1; // preserve bank order under concurrent graph optimization
+            }
             ggml_backend_sched_set_tensor_backend(sched, og, moe_cache->backend(cache_il));
             cb(og, "ffn_moe_og_slots", il);
             ggml_build_forward_expand(gf, og);

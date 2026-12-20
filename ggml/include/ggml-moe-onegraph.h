@@ -122,6 +122,10 @@ static inline int ggml_moe_og_exact_layer_fits(int64_t rows, int32_t layer) {
     return rows > 0 && rows <= GGML_MOE_OG_PF_MAX_LAYERS && layer >= 0 && layer < GGML_MOE_OG_PF_MAX_LAYERS;
 }
 
+// Rotate across consecutive layers and across every fourth layer.
+static inline int ggml_moe_og_pf_set(int layer) {
+    return (layer ^ (layer >> 2)) & (GGML_MOE_OG_PF_SETS - 1);
+}
 struct ggml_moe_og_pf_rec {
     uint64_t seq;
     uint64_t stamp;
@@ -135,6 +139,8 @@ struct ggml_moe_og_pf_layer {
     int32_t  pf_base;
     int32_t  k_pf;
     int32_t  n_expert;
+    int32_t  set;
+    int32_t  tail;               // first cache row sharing this bank group and set
     uint64_t host_base[GGML_MOE_OG_PF_MAX_T];
     uint64_t host_stride[GGML_MOE_OG_PF_MAX_T];
     uint64_t bank_base[GGML_MOE_OG_PF_MAX_T];
@@ -145,8 +151,8 @@ struct ggml_moe_og_pf_layer {
 struct ggml_moe_og_pf_ring {
     uint64_t last;               // last prefetch seq published by GPU
     uint64_t entered_layer;      // (stamp << 16) | layer set by k_moe_og_publish on entry
-    uint64_t d_tags_ptr;         // device uint64_t[GGML_MOE_OG_PF_SETS * GGML_MOE_OG_PF_MAX_K]
-    uint64_t d_stamp_ptr;        // device uint64_t[GGML_MOE_OG_PF_MAX_LAYERS]
+    uint64_t d_tags_ptr;         // device uint64_t[GGML_MOE_OG_PF_MAX_LAYERS * GGML_MOE_OG_PF_MAX_K]
+    uint64_t d_stamp_ptr;        // device owner (stamp << 16) | layer per tail
     uint64_t pause_req;          // host -> pf_worker: pause before bank resize/suspend
     uint64_t paused;             // pf_worker -> host: 1 when pf_stream drained, tags cleared, and parked
     uint64_t stop_req;           // host -> pf_worker: stop & free CUDA stream
@@ -158,6 +164,7 @@ struct ggml_moe_og_pf_ring {
     int32_t  n_layers;
     int32_t  pad0;
     // counters (host-visible mapped memory)
+    uint64_t stat_remapped;      // records submitted with a split-bank map
     uint64_t stat_submitted;
     uint64_t stat_copied_experts;
     uint64_t stat_copied_bytes;
@@ -165,7 +172,7 @@ struct ggml_moe_og_pf_ring {
     uint64_t stat_hits;
     uint64_t stat_demand_misses;
     uint64_t stat_errors;
-    uint64_t stat_pad;
+    uint64_t stat_used_copies; // distinct tail slots hit, including only one hit per slot for multi-token batches
     struct ggml_moe_og_pf_layer layers[GGML_MOE_OG_PF_MAX_LAYERS];
     struct ggml_moe_og_pf_rec   rec[GGML_MOE_OG_PF_RING];
 };

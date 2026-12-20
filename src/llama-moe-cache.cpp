@@ -24,6 +24,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <fstream>
 #include <memory>
 #include <set>
 #include <mutex>
@@ -1251,6 +1252,9 @@ struct llama_moe_cache::impl {
                 seed_load(seed_env);
                 slot_invariant_check("seed");
             }
+            if (const char * prior_env = getenv("LLAMA_MOE_CACHE_PRIOR"); prior_env && prior_env[0]) {
+                prior_load(model, prior_env);
+            }
         }
 
         if (!no_alloc) {
@@ -1512,6 +1516,7 @@ struct llama_moe_cache::impl {
                 LLAMA_LOG_INFO("%s: [ONEGRAPH] exact early demand enabled (up to %d routes per bank)\n", __func__, og_id_limit);
             }
             if (og_devs[id] && og_devs[id]->prefetch_active()) {
+                og_pf_build_remap(model, og_devs[id].get(), devices[id].buft);
                 og_pf_refresh(true);
                 LLAMA_LOG_WARN("%s: [ONEGRAPH-PF] async layer-ahead expert prefetch on: k=%d budget=%d sets=%d (%d bank tail slots/group)\n",
                         __func__, og_pf_k, og_pf_budget, GGML_MOE_OG_PF_SETS, n_pf);
@@ -1697,6 +1702,82 @@ struct llama_moe_cache::impl {
         }
     }
 
+    // fork (PFPRIOR): read just the router entries, excluding the optional sentinel.
+    static std::vector<int32_t> bucket_ids(const llama_layer & ml, bool cold, int32_t n_route) {
+        const ggml_tensor * map = cold ? ml.ffn_exps_bucket_cold_map : ml.ffn_exps_bucket_hot_map;
+        const ggml_tensor * bank = cold ? ml.ffn_down_exps_cold : ml.ffn_down_exps_hot;
+        if (!bank || !map || !map->buffer || !map->data || map->type != GGML_TYPE_F32 || !ggml_is_contiguous(map) ||
+                map->ne[0] < n_route || n_route <= 0 || bank->ne[2] <= 0 || bank->ne[2] > n_route) {
+            return {};
+        }
+        std::vector<float> raw(n_route);
+        ggml_backend_tensor_get(map, raw.data(), 0, raw.size() * sizeof(float));
+        std::vector<int32_t> ids(n_route, -1);
+        for (int32_t e = 0; e < n_route; ++e) {
+            const float v = raw[e];
+            if (v != -1.0f) {
+                if (!(v >= 0 && v < (float) bank->ne[2]) || v != std::floor(v)) {
+                    return {};
+                }
+                ids[e] = (int32_t) v;
+            }
+        }
+        return ids;
+    }
+
+    // PFPRIOR: split hot/cold banks. The router scores all n_expert experts, the cache rows hold one bank each in local ids,
+    // so the prefetch node maps router ids through the layer's bucket map (the same F32 [n_expert + 1] map the lookups use).
+    void og_pf_build_remap(const llama_model & model, llama_moe_og * og, ggml_backend_buffer_type_t buft) {
+        if (!model.has_moe_bucket_splits || og == nullptr) {
+            return;
+        }
+        const int32_t n_route = (int32_t) model.hparams.n_expert;
+        const int32_t n_rows  = (int32_t) layers.size();
+        if (n_route <= 0 || n_route > 512) {
+            LLAMA_LOG_WARN("%s: [PFPRIOR] %d router experts (> 512): prefetch stays off on split banks\n", __func__, n_route);
+            return;
+        }
+        std::vector<int32_t> table((size_t) n_route * n_rows, -1);
+        std::vector<uint8_t> needs((size_t) n_rows, 0);
+        int32_t n_split_rows = 0;
+        for (int32_t r = 0; r < n_rows; ++r) {
+            const size_t model_il = (size_t) r % n_model_layers;
+            const bool   cold     = (size_t) r >= n_model_layers;
+            const llama_layer & ml = model.layers[model_il];
+            if (!ml.has_moe_bucket_split()) {
+                continue; // old rule: the scores must be exactly as wide as the map
+            }
+            if (canon[r] != r || layers[r].ig < 0) {
+                continue;
+            }
+            needs[r] = 1;
+            const auto ids = bucket_ids(ml, cold, n_route);
+            if (ids.empty()) {
+                continue;
+            }
+            std::copy(ids.begin(), ids.end(), table.begin() + (size_t) r * n_route);
+            n_split_rows++;
+        }
+        if (og->set_pf_remap(buft, n_route, table, needs)) {
+            LLAMA_LOG_WARN("%s: [PFPRIOR] prefetch remap table on: %d split hot/cold cache rows, router %d -> bank map %d experts\n",
+                    __func__, n_split_rows, n_route, og_n_expert);
+        } else {
+            LLAMA_LOG_WARN("%s: [PFPRIOR] prefetch remap table could not be set: prefetch is a no-op on split banks\n", __func__);
+        }
+    }
+
+    // PFPRIOR: two prefetches of one layer (hot and cold bank) must not share the tail slots of one bank group: the second
+    // record would overwrite slots the first one's lookup may read. True if both rows are in one group and one slot set.
+    bool og_prefetch_shares_tail(int32_t il_a, int32_t il_b) const {
+        if (il_a < 0 || il_b < 0 || il_a >= (int32_t) layers.size() || il_b >= (int32_t) layers.size()) {
+            return false;
+        }
+        if (layers[il_a].ig < 0 || layers[il_a].ig != layers[il_b].ig) {
+            return false;
+        }
+        return ggml_moe_og_pf_set(il_a) == ggml_moe_og_pf_set(il_b);
+    }
+
     void og_pf_refresh(bool enable) {
         llama_moe_og * pf_og = nullptr;
         for (const auto & p : og_devs) {
@@ -1720,6 +1801,13 @@ struct llama_moe_cache::impl {
                 continue;
             }
             ggml_moe_og_pf_layer & pl = pf_layers[il];
+            pl.set = ggml_moe_og_pf_set((int32_t) il);
+            for (int32_t other : g.layers) {
+                if (ggml_moe_og_pf_set(other) == pl.set) {
+                    pl.tail = other;
+                    break;
+                }
+            }
             pl.n_tensors = (int32_t) l.experts.size();
             pl.pf_base   = g.n_slots + n_zero + n_stage;
             pl.k_pf      = og_pf_k;
@@ -3160,6 +3248,164 @@ struct llama_moe_cache::impl {
     }
 
     bool warm_conflict = false; // MCS1 seed and MCH1 heat both requested
+
+    // PFPRIOR: a persistent expert prior. The MCS1 seed and the HEAT warm start only fill the empty cache at boot and set
+    // CRF values that decay with a 128-token half-life: a long prompt (100K tokens of prefill) evicts and decays them before
+    // the first decode token, so they cannot move the decode hit rate. This prior instead gives the calibration-hottest
+    // experts of each cache group a class floor (LLAMA_MOE_CACHE_PRIOR_CLASS, default the top class) for the whole run.
+    //   LLAMA_MOE_CACHE_PRIOR=<file>        text lines "<model layer> <router expert id> <count>" ('#' = comment), router id
+    //                                       space (0..n_expert-1 of the model), e.g. calibration routing counts
+    //   LLAMA_MOE_CACHE_PRIOR_KEEP=<f>      share of each group's slots that may carry the floor (default 0.25, 0..1)
+    //   LLAMA_MOE_CACHE_PRIOR_CLASS=<c>     the floor class (1..7, default 7)
+    // Split hot/cold layers map router ids through the layer's bucket maps to (cache row, bank-local id). Only the cache
+    // residency changes (which experts stay in VRAM); every expert is computed from its own bytes, so outputs are unchanged.
+    void prior_load(const llama_model & model, const char * path) {
+        if (ep2 || tsplit) {
+            LLAMA_LOG_WARN("%s: [PFPRIOR] LLAMA_MOE_CACHE_PRIOR skipped under tensor split\n", __func__);
+            return;
+        }
+        // Residency controls which experts run on the CPU (different rounding) or get dropped on SSD misses.
+        if (cpu_tier_on || ssd_skip_budget > 0.0f) {
+            LLAMA_LOG_WARN("%s: [PFPRIOR] cache prior off with CPU miss computation or SSD skipping\n", __func__);
+            return;
+        }
+        std::ifstream f(path);
+        if (!f) {
+            LLAMA_LOG_WARN("%s: [PFPRIOR] cannot read the prior %s: off\n", __func__, path);
+            return;
+        }
+        double keep = 0.25;
+        if (const char * k = getenv("LLAMA_MOE_CACHE_PRIOR_KEEP"); k && k[0]) {
+            char * end = nullptr;
+            const double v = strtod(k, &end);
+            if (end && *end == 0 && std::isfinite(v) && v >= 0.0 && v <= 1.0) {
+                keep = v;
+            } else {
+                LLAMA_LOG_WARN("%s: [PFPRIOR] bad LLAMA_MOE_CACHE_PRIOR_KEEP '%s' (want 0..1): using %.2f\n", __func__, k, keep);
+            }
+        }
+        int floor_cls = moe_cache_lru::n_class - 1;
+        if (const char * c = getenv("LLAMA_MOE_CACHE_PRIOR_CLASS"); c && c[0]) {
+            char * end = nullptr;
+            const long v = strtol(c, &end, 10);
+            if (end && *end == 0 && v >= 1 && v <= moe_cache_lru::n_class - 1) {
+                floor_cls = (int) v;
+            } else {
+                LLAMA_LOG_WARN("%s: [PFPRIOR] bad LLAMA_MOE_CACHE_PRIOR_CLASS '%s' (want 1..%d): using %d\n", __func__, c,
+                        moe_cache_lru::n_class - 1, floor_cls);
+            }
+        }
+        const int32_t n_route = (int32_t) model.hparams.n_expert;
+        // bucket maps of split layers, read once: router id -> local id (or -1) for the hot and the cold bank
+        std::vector<std::vector<int32_t>> bmap[2];
+        bmap[0].resize(n_model_layers);
+        bmap[1].resize(n_model_layers);
+        for (size_t il = 0; il < n_model_layers; ++il) {
+            const llama_layer & ml = model.layers[il];
+            if (!ml.has_moe_bucket_split()) {
+                continue;
+            }
+            for (int b = 0; b < 2; ++b) {
+                bmap[b][il] = bucket_ids(ml, b != 0, n_route);
+            }
+        }
+        std::vector<std::unordered_map<int32_t, double>> cand(groups.size());
+        size_t n_lines = 0, n_used = 0, n_bad = 0, n_skip = 0;
+        std::string line;
+        while (std::getline(f, line)) {
+            n_lines++;
+            int32_t il, e;
+            double c;
+            if (!llama_moe_cache_parse_prior(line, il, e, c) || (size_t) il >= n_model_layers || e >= n_route) {
+                n_bad++;
+                continue;
+            }
+            if (!(c > 0.0)) {
+                continue;
+            }
+            int32_t cil = il;
+            int32_t loc = e;
+            if (model.layers[il].has_moe_bucket_split()) {
+                const bool cold_ok = !bmap[1][il].empty() && bmap[1][il][e] >= 0;
+                const bool hot_ok  = !bmap[0][il].empty() && bmap[0][il][e] >= 0;
+                if (cold_ok) {
+                    cil += (int32_t) n_model_layers;
+                    loc = bmap[1][il][e];
+                } else if (hot_ok) {
+                    loc = bmap[0][il][e];
+                } else {
+                    n_skip++;
+                    continue;
+                }
+            }
+            if (cil < 0 || cil >= (int32_t) layers.size() || layers[cil].ig < 0) {
+                n_skip++;
+                continue;
+            }
+            group & g = groups[layers[cil].ig];
+            if (g.n_slots <= 0 || loc < 0 || loc >= g.lru.n_expert) {
+                n_skip++;
+                continue;
+            }
+            // Resolve the visit's router id before accumulating counts on its shared physical key.
+            double & total = cand[layers[cil].ig][g.lru.make_key(canon[cil], loc)];
+            total += c;
+            if (!std::isfinite(total)) {
+                n_bad++;
+            }
+            n_used++;
+        }
+        if (f.bad() || !f.eof() || n_bad > 0 || n_used == 0) {
+            LLAMA_LOG_WARN("%s: [PFPRIOR] %s: %zu bad lines, %zu usable of %zu: prior off\n", __func__, path, n_bad, n_used, n_lines);
+            return;
+        }
+        size_t n_floor = 0, n_groups = 0;
+        for (size_t ig = 0; ig < groups.size(); ++ig) {
+            group & g = groups[ig];
+            auto & v = cand[ig];
+            if (g.n_slots <= 0 || v.empty()) {
+                continue;
+            }
+            std::vector<std::pair<double, int32_t>> u;
+            u.reserve(v.size());
+            for (const auto & p : v) {
+                u.emplace_back(p.second, p.first);
+            }
+            std::sort(u.begin(), u.end(), [](const auto & a, const auto & b) {
+                return a.first != b.first ? a.first > b.first : a.second < b.second;
+            });
+            if (keep == 0.0) {
+                continue;
+            }
+            auto & lru = g.lru;
+            lru.prior_rank.assign(lru.crf.size(), 0);
+            lru.prior_class = floor_cls;
+            lru.prior_keep = keep;
+            lru.prior_limit = (int32_t) (keep * g.n_slots);
+            for (size_t k = 0; k < u.size(); ++k) {
+                lru.prior_rank[u[k].second] = (int32_t) k + 1;
+            }
+            // Only move seeded keys whose class changed, preserving the others' recency.
+            for (int32_t s = 0; s < lru.n_slots; ++s) {
+                const int32_t key = lru.key_of[s];
+                if (key >= 0 && lru.list_of[s] >= 0 && lru.class_of(key) != lru.list_of[s]) {
+                    lru.move(s, lru.class_of(key));
+                }
+            }
+            if (lru.prior_limit == 0) {
+                continue;
+            }
+            n_floor += std::min(u.size(), (size_t) lru.prior_limit);
+            n_groups++;
+        }
+        if (n_floor == 0) {
+            LLAMA_LOG_WARN("%s: [PFPRIOR] cache prior has no protected keys at this cache size (keep %.2f)\n", __func__, keep);
+            return;
+        }
+        LLAMA_LOG_WARN("%s: [PFPRIOR] cache prior ENGAGED from %s: %zu experts in %zu groups get class floor %d (keep %.2f of each "
+                "group's slots; %zu lines, %zu mapped, %zu not cached)\n", __func__, path, n_floor, n_groups, floor_cls, keep, n_lines,
+                n_used, n_skip);
+    }
 
     // the slot map and the slot owners agree both ways, for every group: slot s holds key k <=> slot_map[layer(k)][expert(k)] == s.
     // Returns the number of broken entries (0 = consistent); slot_invariant_check aborts on any (a broken map would make a demand
@@ -6079,6 +6325,20 @@ bool llama_moe_cache::og_nano_enabled() const {
 
 bool llama_moe_cache::og_early_demand() const {
     return pimpl->og_early && og_enabled();
+}
+
+bool llama_moe_cache::og_prefetch_shares_tail(int32_t il_a, int32_t il_b) const {
+    return pimpl->og_prefetch_shares_tail(il_a, il_b);
+}
+
+bool llama_moe_cache::needs_bucket_order(int32_t il) const {
+    if (il < 0 || (size_t) il >= pimpl->n_model_layers) {
+        return false;
+    }
+    const size_t cold = il + pimpl->n_model_layers;
+    const int32_t ig = pimpl->layers[il].ig;
+    return ig >= 0 && cold < pimpl->layers.size() && pimpl->layers[cold].ig == ig &&
+            (pimpl->groups[ig].lru.prior_keep > 0 || og_prefetch_active());
 }
 
 bool llama_moe_cache::og_prefetch_active() const {

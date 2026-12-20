@@ -13,13 +13,16 @@
 #include "amp_m5_alloc.h"
 #include "amp_m5_tiers.h"
 #include "amp_portability.h"
+#include "../../src/llama-hparams.h"
 
 #include <algorithm>
+#include <cctype>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <filesystem>
 #include <fstream>
+#include <limits>
 #include <map>
 #include <set>
 #include <sstream>
@@ -31,7 +34,7 @@ namespace fs = std::filesystem;
 namespace {
 
 struct Args {
-    std::string cal, counts, err_table, out, uniform_out, uniform_tier;
+    std::string cal, counts, err_table, out, uniform_out, uniform_tier, counts_out;
     std::string hot = "mx4", cold = "aif25";
     int64_t latent = 768, ff = 4096, n_expert = 512;
     double  expert_bits = 0.0;
@@ -45,6 +48,7 @@ void usage() {
            "   or, for the all-one-tier control arm only: --uniform-tier aif25 --uniform-plan-out file   (no --out, no budget, no split)\n"
            "              (--expert-bits 3.26 | --expert-bytes N) [--err-table scan.tsv] [--hot-step 32] [--min-hot 32] [--min-cold 32]\n"
            "              [--latent 768 --ff 4096 --experts 512] [--no-sens] [--uniform-plan-out f --uniform-tier aif25]\n"
+           "   or, to dump the routing counts only: --cal model.ampcal --counts-out counts.tsv\n"
            "tiers: %s\n", amp::amp_m5_tier_names().c_str());
 }
 
@@ -57,6 +61,7 @@ bool parse(int argc, char ** argv, Args & a) {
         if (!(v = nx())) return false;
         if      (k == "--cal")                a.cal = v;
         else if (k == "--counts")             a.counts = v;
+        else if (k == "--counts-out")         a.counts_out = v;
         else if (k == "--err-table")          a.err_table = v;
         else if (k == "--out")                a.out = v;
         else if (k == "--hot")                a.hot = v;
@@ -75,6 +80,9 @@ bool parse(int argc, char ** argv, Args & a) {
     }
     // --out (split plan) needs a budget; --uniform-plan-out alone (the all-one-tier control) needs neither a budget nor a split
     const bool want_split = !a.out.empty();
+    if (!a.counts_out.empty() && a.out.empty() && a.uniform_out.empty()) {
+        return !a.cal.empty() || !a.counts.empty(); // dump the routing counts only
+    }
     return (want_split || !a.uniform_out.empty()) && (!a.cal.empty() || !a.counts.empty()) &&
            (!want_split || a.expert_bits > 0.0 || a.expert_bytes > 0) && (a.uniform_out.empty() || !a.uniform_tier.empty());
 }
@@ -109,8 +117,9 @@ int main(int argc, char ** argv) {
     Args a;
     if (!parse(argc, argv, a)) { usage(); return 2; }
     std::string err;
-    for (const std::string * o : { &a.out, &a.uniform_out }) {
-        for (const std::string * in : { &a.cal, &a.counts, &a.err_table, o == &a.out ? &a.uniform_out : &a.out }) {
+    for (const std::string * o : { &a.out, &a.uniform_out, &a.counts_out }) {
+        for (const std::string * in : { &a.cal, &a.counts, &a.err_table, &a.out, &a.uniform_out, &a.counts_out }) {
+            if (o == in) continue;
             if (paths_alias(*o, *in)) { fprintf(stderr, "ERROR: output '%s' aliases an input or another output ('%s')\n", o->c_str(), in->c_str()); return 2; }
         }
     }
@@ -135,6 +144,11 @@ int main(int argc, char ** argv) {
     }
 
     // ---- usage counts per layer ---------------------------------------------------------------------------
+    const bool dump_counts = !a.counts_out.empty();
+    if (dump_counts && (a.n_expert < 1 || a.n_expert > LLAMA_MAX_EXPERTS)) {
+        fprintf(stderr, "ERROR: --counts-out needs 1..%d experts\n", LLAMA_MAX_EXPERTS);
+        return 2;
+    }
     std::map<int, std::vector<double>> usage;
     if (!a.counts.empty()) {
         std::ifstream f(a.counts);
@@ -144,10 +158,33 @@ int main(int argc, char ** argv) {
             if (line.empty() || line[0] == '#') continue;
             std::istringstream ss(line);
             long long l, e; double c;
-            if (!(ss >> l >> e >> c) || e < 0 || e >= a.n_expert) { fprintf(stderr, "ERROR: bad counts line '%s'\n", line.c_str()); return 2; }
+            if (dump_counts) {
+                ss >> std::ws;
+                if (ss.eof() || ss.peek() == '#') continue;
+            }
+            if (!(ss >> l) || (dump_counts && !std::isspace(ss.peek())) ||
+                    !(ss >> e) || (dump_counts && !std::isspace(ss.peek())) || !(ss >> c) || e < 0 || e >= a.n_expert) {
+                fprintf(stderr, "ERROR: bad counts line '%s'\n", line.c_str());
+                return 2;
+            }
+            if (dump_counts) {
+                ss >> std::ws;
+                if (l < 0 || l >= LLAMA_MAX_LAYERS || !std::isfinite(c) || c < 0 || (!ss.eof() && ss.peek() != '#')) {
+                    fprintf(stderr, "ERROR: invalid routing count '%s'\n", line.c_str());
+                    return 2;
+                }
+            }
             auto & v = usage[(int) l];
             if (v.empty()) v.assign((size_t) a.n_expert, 0.0);
             v[(size_t) e] += c;
+            if (dump_counts && !std::isfinite(v[(size_t) e])) {
+                fprintf(stderr, "ERROR: routing count overflow\n");
+                return 2;
+            }
+        }
+        if (dump_counts && (f.bad() || !f.eof())) {
+            fprintf(stderr, "ERROR: incomplete read of '%s'\n", a.counts.c_str());
+            return 2;
         }
     }
     amp::AmpCalReader cal;
@@ -164,6 +201,10 @@ int main(int argc, char ** argv) {
                     return 2;
                 }
                 const auto & cnt = !hg.raw_expert_counts.empty() ? hg.raw_expert_counts : hg.expert_counts;
+                if (dump_counts && (tr.layer_idx >= LLAMA_MAX_LAYERS || cnt.size() != (size_t) a.n_expert)) {
+                    fprintf(stderr, "ERROR: invalid routing counts for %s\n", tr.name.c_str());
+                    return 2;
+                }
                 std::vector<double> v((size_t) a.n_expert, 0.0);
                 for (int64_t e = 0; e < a.n_expert && (size_t) e < cnt.size(); ++e) v[(size_t) e] = (double) cnt[(size_t) e];
                 usage[tr.layer_idx] = std::move(v);
@@ -178,6 +219,30 @@ int main(int argc, char ** argv) {
         }
     }
     if (usage.empty()) { fprintf(stderr, "ERROR: no MoE layers found\n"); return 2; }
+    if (!a.counts_out.empty()) {
+        // "<layer> <expert> <count>" per line, the --counts format (and LLAMA_MOE_CACHE_PRIOR's)
+        const fs::path tmp = amp::make_unique_tmp_path(fs::path(a.counts_out));
+        std::ofstream fo(tmp, std::ios::trunc);
+        if (!fo) { fprintf(stderr, "ERROR: cannot write --counts-out '%s'\n", tmp.string().c_str()); return 2; }
+        fo << "# layer expert count\n";
+        fo.precision(std::numeric_limits<double>::max_digits10);
+        size_t n = 0;
+        for (const auto & kv : usage) {
+            for (size_t e = 0; e < kv.second.size(); ++e) {
+                fo << kv.first << ' ' << e << ' ' << kv.second[e] << '\n';
+                ++n;
+            }
+        }
+        fo.close();
+        if (!fo || !amp::atomic_replace_file(tmp, fs::path(a.counts_out))) {
+            std::error_code ec;
+            fs::remove(tmp, ec);
+            fprintf(stderr, "ERROR: cannot finish '%s'\n", a.counts_out.c_str());
+            return 2;
+        }
+        printf("[llama-m5-plan] wrote %zu routing counts of %zu layers to %s\n", n, usage.size(), a.counts_out.c_str());
+        if (a.out.empty() && a.uniform_out.empty()) return 0;
+    }
     {
         // usage must rank the experts in every layer; per-layer stats are printed either way (zero-hit experts, share of hits per quartile of experts by rank is in the plan lines)
         int n_bad = 0;

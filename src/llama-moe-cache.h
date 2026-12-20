@@ -132,6 +132,9 @@ public:
     int32_t       og_id_limit() const;
     bool          og_nano_enabled() const;
     bool          og_early_demand() const;
+    // PFPRIOR: true if prefetches of cache layers a and b would use the same tail slots of one bank group
+    bool          og_prefetch_shares_tail(int32_t il_a, int32_t il_b) const;
+    bool          needs_bucket_order(int32_t il) const;
     int32_t       og_prefetch_k() const;
     // fork (NANO-EXACT-PF, LLAMA_NANO_EXACT_PF=1): exact router-first overlapped miss copy (N=1, unified demand+prefetch)
     bool          og_exact_active(int32_t il) const;

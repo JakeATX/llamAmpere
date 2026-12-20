@@ -43,10 +43,16 @@ static __host__ __device__ __forceinline__ uint64_t og_pf_pack_tag(uint32_t stam
     return ((uint64_t) stamp << 32) | ((uint64_t) (layer & 0x3ff) << 22) | (uint64_t) (expert & 0x3fffff);
 }
 
-// 4-way ping-pong set mapping that rotates across BOTH consecutive layers (0,1,2,3 -> 0,1,2,3)
-// and every-4th full-attention layers (3,7,11,15 -> 3,2,1,0).
-static __host__ __device__ __forceinline__ int og_pf_set(int layer) {
-    return (layer ^ (layer >> 2)) & (GGML_MOE_OG_PF_SETS - 1);
+// fork (PFPRIOR): the compute stream revokes the previous owner before publishing a copy, even if that owner's lookup was skipped.
+static __device__ __forceinline__ uint32_t og_pf_claim(unsigned long long * ctrl, uint64_t stamp_u, int tail, int layer) {
+    volatile uint64_t * owner = (uint64_t *) (uintptr_t) stamp_u + tail;
+    if (ctrl[4] >= UINT32_MAX) {
+        *owner = 0; // never recycle a stamp while a matching tag could still exist
+        return 0;
+    }
+    const uint32_t stamp = (uint32_t) ++ctrl[4];
+    *owner = ((uint64_t) stamp << 16) | (uint64_t) layer;
+    return stamp;
 }
 
 static __device__ __forceinline__ unsigned long long og_ld_volatile_u64(const unsigned long long * p) {
@@ -75,9 +81,11 @@ static __global__ void k_moe_og_publish(const int32_t * __restrict__ ids, int n_
     __shared__ uint32_t s_pf_stamp;
     __shared__ int s_pf_k;
     __shared__ int s_pf_base;
-    __shared__ const uint64_t * s_pf_tags;
+    __shared__ uint64_t * s_pf_tags;
     __shared__ unsigned s_pf_hits;
     __shared__ unsigned s_pf_misses;
+    __shared__ unsigned s_pf_used;
+    __shared__ bool s_pf_enabled;
     const int t = threadIdx.x;
     if (t == 0) {
         s_pf_stamp = 0;
@@ -86,25 +94,32 @@ static __global__ void k_moe_og_publish(const int32_t * __restrict__ ids, int n_
         s_pf_tags = nullptr;
         s_pf_hits = 0;
         s_pf_misses = 0;
+        s_pf_used = 0;
+        s_pf_enabled = false;
         ggml_moe_og_pf_ring * pf = (ggml_moe_og_pf_ring *) (uintptr_t) ring->pf_ring_ptr;
         if (pf && og_ld_volatile_u64((const unsigned long long *) &pf->enabled) != 0 &&
                 layer >= 0 && layer < GGML_MOE_OG_PF_MAX_LAYERS) {
+            s_pf_enabled = true;
             const uint64_t tags_u  = og_ld_volatile_u64((const unsigned long long *) &pf->d_tags_ptr);
             const uint64_t stamp_u = og_ld_volatile_u64((const unsigned long long *) &pf->d_stamp_ptr);
             if (tags_u != 0 && stamp_u != 0) {
-                uint64_t * d_stamp = (uint64_t *) (uintptr_t) stamp_u;
-                const uint32_t stamp = (uint32_t) og_ld_volatile_u64((const unsigned long long *) (d_stamp + layer));
-                if (stamp != 0) {
-                    // Single-use consume: clear d_stamp[layer] so stale tags can never match after suspend/skip
-                    *(volatile uint64_t *) (d_stamp + layer) = 0;
-                    const int pf_base = pf->layers[layer].pf_base;
+                const ggml_moe_og_pf_layer & ly = pf->layers[layer];
+                uint64_t * owner = (uint64_t *) (uintptr_t) stamp_u + ly.tail;
+                const uint64_t claim = og_ld_volatile_u64((const unsigned long long *) owner);
+                const uint32_t stamp = (uint32_t) (claim >> 16);
+                if (stamp != 0 && (claim & 0xffff) == (uint64_t) layer) {
+                    *(volatile uint64_t *) owner = 0;
+                    const int pf_base = ly.pf_base;
                     if (pf_base >= n_slots) {
                         s_pf_stamp = stamp;
                         s_pf_k = pf->budget > 0 ? min(pf->budget, pf->k_pf) : pf->k_pf;
-                        s_pf_base = pf_base;
-                        s_pf_tags = (const uint64_t *) (uintptr_t) tags_u;
-                        *(volatile uint64_t *) &pf->entered_layer = ((uint64_t) stamp << 16) | (uint64_t) (layer & 0xffff);
-                        __threadfence_system();
+                        s_pf_base = pf_base + ly.set * s_pf_k;
+                        s_pf_tags = (uint64_t *) (uintptr_t) tags_u + ly.tail * GGML_MOE_OG_PF_MAX_K;
+                        // Hot and cold lookups can consume the pair in reverse submit order.
+                        if (claim > og_ld_volatile_u64((const unsigned long long *) &pf->entered_layer)) {
+                            *(volatile uint64_t *) &pf->entered_layer = claim;
+                            __threadfence_system();
+                        }
                     }
                 }
             }
@@ -119,20 +134,19 @@ static __global__ void k_moe_og_publish(const int32_t * __restrict__ ids, int n_
     const bool active = valid && slot0 >= 0;
     bool pf_hit = false;
     if (active && slot0 >= n_slots && s_pf_stamp != 0 && s_pf_tags != nullptr && s_pf_k > 0) {
-        const int set = og_pf_set(layer);
         const uint64_t want = og_pf_pack_tag(s_pf_stamp, layer, e);
-        const uint64_t * set_tags = s_pf_tags + set * GGML_MOE_OG_PF_MAX_K;
         for (int j = 0; j < s_pf_k; ++j) {
-            if (og_ld_volatile_u64((const unsigned long long *) (set_tags + j)) == want) {
-                slot0 = s_pf_base + set * s_pf_k + j;
+            if (atomicCAS((unsigned long long *) (s_pf_tags + j), 0ULL, 0ULL) == want) {
+                slot0 = s_pf_base + j;
                 pf_hit = true;
                 atomicAdd(&s_pf_hits, 1u);
+                atomicOr(&s_pf_used, 1u << j);
                 break;
             }
         }
-        if (!pf_hit) {
-            atomicAdd(&s_pf_misses, 1u);
-        }
+    }
+    if (s_pf_enabled && active && !pf_hit && slot0 >= n_slots) {
+        atomicAdd(&s_pf_misses, 1u);
     }
     const int miss = __syncthreads_or(active && !pf_hit && slot0 >= n_slots);
 
@@ -141,6 +155,7 @@ static __global__ void k_moe_og_publish(const int32_t * __restrict__ ids, int n_
             ggml_moe_og_pf_ring * pf = (ggml_moe_og_pf_ring *) (uintptr_t) ring->pf_ring_ptr;
             if (pf) {
                 pf->stat_hits += s_pf_hits;
+                pf->stat_used_copies += __popc(s_pf_used);
                 pf->stat_demand_misses += s_pf_misses;
             }
         }
@@ -209,7 +224,7 @@ static __global__ void k_moe_og_publish(const int32_t * __restrict__ ids, int n_
 // Async prefetch tag writer (runs on pf_stream right after cudaMemcpyAsync for one expert)
 static __global__ void k_moe_og_pf_tag(uint64_t * dst, uint64_t val) {
     __threadfence();
-    *(volatile uint64_t *) dst = val;
+    atomicExch((unsigned long long *) dst, (unsigned long long) val);
     __threadfence();
 }
 
@@ -239,12 +254,10 @@ static __global__ void k_moe_og_pf_submit(const int32_t * __restrict__ pred_ids,
     if (og_ld_volatile_u64((const unsigned long long *) &pf->enabled) == 0) {
         return;
     }
-    uint32_t stamp = (uint32_t) (ctrl[4] + 1ULL);
-    if (stamp == 0) {
-        stamp = 1;
+    const uint32_t stamp = og_pf_claim(ctrl, stamp_u, pf->layers[tgt_layer].tail, tgt_layer);
+    if (!stamp) {
+        return;
     }
-    ctrl[4] = (unsigned long long) stamp;
-    *(volatile uint64_t *) ((uint64_t *) (uintptr_t) stamp_u + tgt_layer) = (uint64_t) stamp;
     int n_cold = 0;
     int uniq[GGML_MOE_OG_PF_MAX_K];
     for (int i = 0; i < lim; ++i) {
@@ -283,22 +296,27 @@ static __global__ void k_moe_og_pf_submit(const int32_t * __restrict__ pred_ids,
     __threadfence_system();
 }
 
-// Non-blocking GPU prefetch submitter reading raw F32 router scores [n_expert, n_tokens] directly
+// Non-blocking GPU prefetch submitter reading raw F32 router scores [n_scores, n_tokens] directly
 // (eliminates transpose + cont + pool_2d + argsort_top_k + cont graph ops; exact up to 512 experts).
-static __global__ void k_moe_og_pf_submit_f32(const float * __restrict__ scores, int n_tokens, const int32_t * map_row,
-        int n_expert, int n_slots, unsigned long long * ctrl, ggml_moe_og_ring * ring, int tgt_layer, int k_pf) {
+// remap_row == nullptr: router ids are the map's expert ids (n_scores == n_expert).
+// remap_row != nullptr (PFPRIOR, split hot/cold banks): remap_row[router id] = this bank's local expert id or -1 (the
+// expert is in the other bank); the top-k is taken over all router scores, then only this bank's experts are kept.
+static __global__ void k_moe_og_pf_submit_f32(const float * __restrict__ scores, int n_scores, int n_tokens, const int32_t * map_row,
+        const int32_t * __restrict__ remap_row, int n_expert, int n_slots, unsigned long long * ctrl, ggml_moe_og_ring * ring,
+        int tgt_layer, int k_pf) {
     __shared__ float   s_val[512];
-    __shared__ uint8_t s_cold[512];
+    __shared__ int16_t s_cold[512]; // local expert id of a non-resident expert of this bank, else -1
     const int t = threadIdx.x;
-    const int n_scan = min(n_expert, 512);
+    const int n_scan = min(n_scores, 512);
     for (int e = t; e < n_scan; e += blockDim.x) {
         float v = scores[e];
         for (int r = 1; r < n_tokens; ++r) {
-            const float vr = scores[r * n_expert + e];
+            const float vr = scores[r * n_scores + e];
             if (vr > v) { v = vr; }
         }
         s_val[e]  = v;
-        s_cold[e] = og_ld_volatile_i32(map_row + e) >= n_slots ? 1 : 0;
+        const int loc = remap_row ? remap_row[e] : e;
+        s_cold[e] = (loc >= 0 && loc < n_expert && og_ld_volatile_i32(map_row + loc) >= n_slots) ? (int16_t) loc : (int16_t) -1;
     }
     __syncthreads();
 
@@ -313,12 +331,10 @@ static __global__ void k_moe_og_pf_submit_f32(const float * __restrict__ scores,
     if (og_ld_volatile_u64((const unsigned long long *) &pf->enabled) == 0) {
         return;
     }
-    uint32_t stamp = (uint32_t) (ctrl[4] + 1ULL);
-    if (stamp == 0) {
-        stamp = 1;
+    const uint32_t stamp = og_pf_claim(ctrl, stamp_u, pf->layers[tgt_layer].tail, tgt_layer);
+    if (!stamp) {
+        return;
     }
-    ctrl[4] = (unsigned long long) stamp;
-    *(volatile uint64_t *) ((uint64_t *) (uintptr_t) stamp_u + tgt_layer) = (uint64_t) stamp;
     const int k_top = min(k_pf, GGML_MOE_OG_PF_MAX_K);
     const int lim   = min(pf->budget > 0 ? min(pf->budget, k_top) : k_top, GGML_MOE_OG_PF_MAX_K);
     int n_cold = 0;
@@ -335,13 +351,16 @@ static __global__ void k_moe_og_pf_submit_f32(const float * __restrict__ scores,
         if (mi < 0) {
             break;
         }
-        if (s_cold[mi]) {
-            uniq[n_cold++] = mi;
+        if (s_cold[mi] >= 0) {
+            uniq[n_cold++] = s_cold[mi];
         }
         s_val[mi] = -1e30f;
     }
     if (n_cold == 0) {
         return;
+    }
+    if (remap_row) {
+        pf->stat_remapped++;
     }
     const unsigned long long seq = ctrl[3] + 1ULL;
     ctrl[3] = seq;
@@ -535,7 +554,7 @@ bool ggml_cuda_moe_og_supported(const ggml_tensor * op) {
         return false;
     }
     if (op_mode == GGML_MOE_OG_MODE_SLOTS || op_mode == GGML_MOE_OG_EARLY) {
-        if (ggml_nbytes(ctrl) < GGML_MOE_OG_CTRL_BYTES || ids->type != GGML_TYPE_I32) {
+        if (op->src[3] != nullptr || ggml_nbytes(ctrl) < GGML_MOE_OG_CTRL_BYTES || ids->type != GGML_TYPE_I32) {
             return false;
         }
         // fork: Nano verify and early demand records carry up to 8 rows x 10 routes
@@ -543,11 +562,28 @@ bool ggml_cuda_moe_og_supported(const ggml_tensor * op) {
         return n_ids >= 1 && n_ids <= GGML_MOE_OG_RECORD_IDS && (n_ids % n_used) == 0 && ggml_nelements(op) == n_ids;
     }
     if (op_mode == GGML_MOE_OG_MODE_PF_SUBMIT) {
+        const ggml_tensor * remap = op->src[3];
         if (ggml_nbytes(ctrl) < GGML_MOE_OG_CTRL_BYTES) {
             return false;
         }
         if (ids->type == GGML_TYPE_F32) {
-            return ids->ne[0] == map->ne[0] && ids->ne[0] <= 512 && ids->ne[1] >= 1 && ids->ne[1] <= 8 && ids->ne[2] == 1 && ids->ne[3] == 1;
+            if (map->ne[0] > INT16_MAX + 1 || map->ne[1] > GGML_MOE_OG_PF_MAX_LAYERS ||
+                    layer >= map->ne[1] || n_used > GGML_MOE_OG_PF_MAX_K || ctrl->type != GGML_TYPE_I32) {
+                return false;
+            }
+            if (remap != nullptr) {
+                // PFPRIOR: router scores wider/narrower than the bank map, remapped per map row
+                if (remap->type != GGML_TYPE_I32 || !ggml_is_contiguous(remap) || remap->ne[0] != ids->ne[0] || remap->ne[1] != map->ne[1] ||
+                        remap->ne[2] != 1 || remap->ne[3] != 1) {
+                    return false;
+                }
+            } else if (ids->ne[0] != map->ne[0]) {
+                return false;
+            }
+            return ids->ne[0] >= 1 && ids->ne[0] <= 512 && ids->ne[1] >= 1 && ids->ne[1] <= 8 && ids->ne[2] == 1 && ids->ne[3] == 1;
+        }
+        if (remap != nullptr) {
+            return false;
         }
         return ids->type == GGML_TYPE_I32 && ggml_nelements(ids) >= 1 && ggml_nelements(ids) <= GGML_MOE_OG_MAX_IDS;
     }
@@ -672,6 +708,11 @@ static ggml_moe_og_pf_ring * og_pf_lookup(const ggml_moe_og_ring * ring_dev) {
     return it != og_pf_hosts.end() ? it->second : nullptr;
 }
 
+// One writer per counter. The lookup worker can sample them while copies are in flight.
+static void og_pf_count(uint64_t * counter, uint64_t n = 1) {
+    ggml_moe_og_store_rel(counter, ggml_moe_og_load_acq(counter) + n);
+}
+
 static void og_pf_worker_main(int dev, ggml_moe_og_pf_ring * pf) {
     ggml_cuda_set_device(dev);
     cudaStream_t pf_stream = nullptr;
@@ -683,7 +724,7 @@ static void og_pf_worker_main(int dev, ggml_moe_og_pf_ring * pf) {
     }
     uint64_t * d_tags  = (uint64_t *) (uintptr_t) ggml_moe_og_load_acq(&pf->d_tags_ptr);
     uint64_t * d_stamp = (uint64_t *) (uintptr_t) ggml_moe_og_load_acq(&pf->d_stamp_ptr);
-    const size_t tags_bytes  = (size_t) GGML_MOE_OG_PF_SETS * GGML_MOE_OG_PF_MAX_K * sizeof(uint64_t);
+    const size_t tags_bytes  = (size_t) GGML_MOE_OG_PF_MAX_LAYERS * GGML_MOE_OG_PF_MAX_K * sizeof(uint64_t);
     const size_t stamp_bytes = (size_t) GGML_MOE_OG_PF_MAX_LAYERS * sizeof(uint64_t);
     uint64_t next = 1;
     auto last_active = std::chrono::steady_clock::now();
@@ -713,7 +754,7 @@ static void og_pf_worker_main(int dev, ggml_moe_og_pf_ring * pf) {
             continue;
         }
         next = s + 1;
-        pf->stat_submitted += 1ULL;
+        og_pf_count(&pf->stat_submitted);
         last_active = std::chrono::steady_clock::now();
         if (!d_tags || ggml_moe_og_load_acq(&pf->enabled) == 0 ||
                 rec.layer < 0 || rec.layer >= pf->n_layers || rec.layer >= GGML_MOE_OG_PF_MAX_LAYERS) {
@@ -723,7 +764,7 @@ static void og_pf_worker_main(int dev, ggml_moe_og_pf_ring * pf) {
         if (ly.n_tensors <= 0 || ly.k_pf <= 0 || ly.n_expert <= 0) {
             continue;
         }
-        const int set = og_pf_set(rec.layer);
+        const int set = ly.set;
         const int slot_stride = pf->budget > 0 ? (std::min)(pf->budget, ly.k_pf) : ly.k_pf;
         int lim = (std::min)(rec.n_cold, slot_stride);
         for (int j = 0; j < lim; ++j) {
@@ -737,7 +778,7 @@ static void og_pf_worker_main(int dev, ggml_moe_og_pf_ring * pf) {
             const uint64_t ent_stamp = entered >> 16;
             const int32_t  ent_layer = (int32_t) (entered & 0xffff);
             if (ent_stamp > rec.stamp || (ent_stamp == rec.stamp && ent_layer == rec.layer)) {
-                pf->stat_aborted_late += (uint64_t) (lim - j);
+                og_pf_count(&pf->stat_aborted_late, (uint64_t) (lim - j));
                 break;
             }
             const int e = rec.experts[j];
@@ -757,20 +798,20 @@ static void og_pf_worker_main(int dev, ggml_moe_og_pf_ring * pf) {
                 }
                 if (cudaMemcpyAsync(dst_ptr, src_ptr, nbytes, cudaMemcpyHostToDevice, pf_stream) != cudaSuccess) {
                     (void) cudaGetLastError();
-                    pf->stat_errors += 1ULL;
+                    og_pf_count(&pf->stat_errors);
                     ok = false;
                     break;
                 }
                 cbytes += nbytes;
             }
             if (ok) {
-                k_moe_og_pf_tag<<<1, 1, 0, pf_stream>>>(d_tags + set * GGML_MOE_OG_PF_MAX_K + j,
+                k_moe_og_pf_tag<<<1, 1, 0, pf_stream>>>(d_tags + ly.tail * GGML_MOE_OG_PF_MAX_K + j,
                         og_pf_pack_tag((uint32_t) rec.stamp, rec.layer, e));
                 if (cudaGetLastError() != cudaSuccess) {
-                    pf->stat_errors += 1ULL;
+                    og_pf_count(&pf->stat_errors);
                 } else {
-                    pf->stat_copied_experts += 1ULL;
-                    pf->stat_copied_bytes += cbytes;
+                    og_pf_count(&pf->stat_copied_experts);
+                    og_pf_count(&pf->stat_copied_bytes, cbytes);
                 }
             }
         }
@@ -858,8 +899,10 @@ void ggml_cuda_moe_og_slots(ggml_backend_cuda_context & ctx, ggml_tensor * dst) 
         ggml_moe_og_pf_ring * pf = og_pf_lookup(ring);
         if (pf && ggml_moe_og_load_acq(&pf->enabled) != 0 && og_pf_ensure_started(ctx.device, pf)) {
             if (ids->type == GGML_TYPE_F32) {
-                k_moe_og_pf_submit_f32<<<1, 256, 0, ctx.stream()>>>((const float *) ids->data, (int) ids->ne[1], map_row, n_expert,
-                    n_slots, (unsigned long long *) ctrl->data, ring, layer, n_used);
+                const ggml_tensor * remap = dst->src[3];
+                const int32_t * remap_row = remap ? (const int32_t *) ((const char *) remap->data + (size_t) row * remap->nb[1]) : nullptr;
+                k_moe_og_pf_submit_f32<<<1, 256, 0, ctx.stream()>>>((const float *) ids->data, (int) ids->ne[0], (int) ids->ne[1], map_row,
+                    remap_row, n_expert, n_slots, (unsigned long long *) ctrl->data, ring, layer, n_used);
             } else {
                 k_moe_og_pf_submit<<<1, 32, 0, ctx.stream()>>>((const int32_t *) ids->data, n_ids, map_row, n_expert,
                     n_slots, (unsigned long long *) ctrl->data, ring, layer, n_used);

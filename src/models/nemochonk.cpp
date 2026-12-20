@@ -870,7 +870,28 @@ llama_model_nemochonk::graph::graph(const llm_graph_params & params) :
                 if (l.ffn_exp_probs_b) {
                     pf_scores = ggml_add(ctx0, hparams.router_bias_on_logits ? logits_early : ggml_sigmoid(ctx0, logits_early), l.ffn_exp_probs_b);
                 }
-                if (ggml_tensor * pf_node = moe_cache->og_prefetch(ctx0, pf_scores, il)) {
+                if (l.has_moe_bucket_split()) {
+                    // fork (PFPRIOR): reserve a shared tail for the cold bank only if it can actually use the cache.
+                    const int32_t il_cold = moe_cache->layer_for_experts(l.ffn_down_exps_cold, il);
+                    const int32_t il_hot  = moe_cache->layer_for_experts(l.ffn_down_exps_hot,  il);
+                    auto submit = [&](int32_t row, const char * name) {
+                        if (!moe_cache->get_slot_map(row, n_tokens, hparams.n_expert_used(il), false)) {
+                            return false;
+                        }
+                        ggml_tensor * node = moe_cache->og_prefetch(ctx0, pf_scores, row);
+                        if (!node) {
+                            return false;
+                        }
+                        ggml_backend_sched_set_tensor_backend(sched, node, moe_cache->backend(row));
+                        cb(node, name, il);
+                        ggml_build_forward_expand(gf, node);
+                        return true;
+                    };
+                    const bool cold = submit(il_cold, "ffn_moe_nanopf_cold");
+                    if (!cold || !moe_cache->og_prefetch_shares_tail(il_hot, il_cold)) {
+                        submit(il_hot, "ffn_moe_nanopf_hot");
+                    }
+                } else if (ggml_tensor * pf_node = moe_cache->og_prefetch(ctx0, pf_scores, il)) {
                     ggml_backend_sched_set_tensor_backend(sched, pf_node, moe_cache->backend(il));
                     cb(pf_node, "ffn_moe_nanopf", il);
                     ggml_build_forward_expand(gf, pf_node);

@@ -26701,6 +26701,10 @@ static void ggml_backend_cuda_graph_optimize(ggml_backend_t backend, ggml_cgraph
     // [CPYNODE] GDN state_dst writes cache rows through src[8]/src[9], invisible to concurrent-stream dependency analysis.
     for (int i = 0; i < cgraph->n_nodes; ++i) {
         const ggml_tensor * node = cgraph->nodes[i];
+        // fork (PFPRIOR): tail ownership and shared demand slots are implicit compute-stream dependencies.
+        if (node->op == GGML_OP_MOE_OG_SLOTS && (node->op_params[5] == 1 || node->op_params[8] == 1)) {
+            return;
+        }
         if (ggml_cuda_moe_skipmass_supports(node) ||
                 (node->op == GGML_OP_GATED_DELTA_NET && (node->src[8] != nullptr || node->src[9] != nullptr))) {
             return;

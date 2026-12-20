@@ -57,6 +57,19 @@ static void test_parse() {
     CHECK(!c3.any() && c3.dev_budget_mib(0) < 0 && c3.layer_selected(7) && !c3.req_stats && !c3.boundary);
 }
 
+static void test_prior() {
+    int32_t il, e;
+    double count;
+    CHECK(llama_moe_cache_parse_prior("  41\t511 3.25e2  # last expert\r", il, e, count) && il == 41 && e == 511 && count == 325);
+    CHECK(llama_moe_cache_parse_prior("1 2 3", il, e, count) && count == 3);
+    CHECK(llama_moe_cache_parse_prior("  #" + std::string(512, 'x'), il, e, count) && count == 0);
+    CHECK(llama_moe_cache_parse_prior("  \r", il, e, count) && count == 0);
+    for (const char * line : { "-1 1 2", "0 -2 1", "0 1 -2", "1 2", "0 0 3e999", "0 0 nan", "0 0 inf", "1 2 3junk",
+                              "1 2 3 4", "0+1 2", "1 2.5 3", "99999999999999999999999 1 3" }) {
+        CHECK(!llama_moe_cache_parse_prior(line, il, e, count));
+    }
+}
+
 static void test_heat() {
     char path[256];
     snprintf(path, sizeof(path), "test-moe-heat-%d.bin", (int) std::rand());
@@ -374,6 +387,7 @@ int main() {
     test_verify_routes();
     test_auto_allowed();
     test_parse();
+    test_prior();
     test_heat();
     test_fit_minimax();
     test_online_and_sched();

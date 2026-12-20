@@ -1082,6 +1082,7 @@ if (TARGET ggml-cuda)
         llama_build(test-moe-og-exact.cpp)
         target_include_directories(test-moe-og-exact PRIVATE ${PROJECT_SOURCE_DIR}/src)
     endif()
+    llama_build(test-moe-og-pfremap.cpp) # fork PFPRIOR: prefetch submit with the split-bank remap table (needs a GPU)
 endif()
 
 # libmtmd
