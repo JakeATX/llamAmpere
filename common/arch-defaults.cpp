@@ -432,7 +432,8 @@ R"ARCHJSON(
         {"env": "LLAMA_KQ_POSMASK",         "value": "1",  "why": "position-descriptor KQ mask where it is smaller than the dense mask, exact; =0 off"},
         {"env": "GGML_CUDA_S4G64_VLDG",     "value": "1",  "why": "5bpw S4G64 verify GEMM on the direct-LDG streaming kernel (N=5..16): verify -1.9 ms/round; float sum order only, whole-model self-KLD 0.0009 (int8-activation floor, Jake 12-23 Glimmer bar ~0.0008 rounding-only); =0 off"},
         {"env": "GGML_CUDA_AI8H_SK_WIDE",   "value": "26", "why": "5bpw AI8H attn_k/attn_v split-K up to 26 (32 -> 208 CTAs); split-K order only, self-KLD 0.00073 (same floor); =0 off"},
-        {"env": "GGML_CUDA_AI8H_SK_MINU",   "value": "2",  "why": "with SK_WIDE=26: two 128-K units per split (nsys: AI8H 3.05 -> 2.75 ms/round with ACT_SHARE)"}
+        {"env": "GGML_CUDA_AI8H_SK_MINU",   "value": "2",  "why": "with SK_WIDE=26: two 128-K units per split (nsys: AI8H 3.05 -> 2.75 ms/round with ACT_SHARE)"},
+        {"env": "LLAMA_DSPARK_DEV_INJECT_SCALED_HEADROOM", "value": "1", "why": "only with a DFlash/DSpark drafter on a 24 GB-class card: the drafter's context-injection buffer (layer_inp_dev) needs 4x its size free (128 MiB min, the flat 512 MiB max) instead of a flat 512 MiB, so a small buffer (-b 512: 65 MiB) stays on the card instead of host copies; RTX 3090, 1M ctx, 12.6K prompts, v0.9.2.1: prefill 1242-1248 -> 1413-1436 tok/s, answers identical; =0 off"}
       ],
       "watch": [
         {"env": "LLAMA_G15_VERIFY_MMA",        "why": "IQ4_XS / Q4_K verify MMA (+18% screen): not bit-identical (FP16 sums, FP32 act scales), no KLD run yet: gate before default"},
