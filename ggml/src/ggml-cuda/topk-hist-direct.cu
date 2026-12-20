@@ -1232,6 +1232,29 @@ const ggml_tensor * ggml_cuda_topk_hist_direct_effective_mask(
     return nullptr;
 }
 
+bool ggml_cuda_topk_hist_direct_get_for_union(
+        const ggml_backend_cuda_context & ctx,
+        const ggml_tensor *               fa,
+        const ggml_tensor **              out_orig_mask,
+        const ggml_tensor **              out_top_k) {
+    if (!ggml_cuda_topk_hist_direct_enabled() || ctx.topk_hist_direct_fas.empty() || fa == nullptr) {
+        return false;
+    }
+    for (const auto & e : ctx.topk_hist_direct_fas) {
+        if (e.fa == fa) {
+            e.mask_consumed = true;
+            if (out_orig_mask != nullptr) {
+                *out_orig_mask = e.orig_mask;
+            }
+            if (out_top_k != nullptr) {
+                *out_top_k = e.top_k;
+            }
+            return true;
+        }
+    }
+    return false;
+}
+
 bool ggml_cuda_topk_hist_direct_sparse_indices(
         ggml_backend_cuda_context & ctx,
         const ggml_tensor *         fa,
@@ -1367,6 +1390,15 @@ bool ggml_cuda_topk_hist_direct_sparse_indices(
         int32_t                     n_kv_max,
         int64_t                     n_lists) {
     GGML_UNUSED_VARS(ctx, fa, indices, counts, n_queries, ncols1, n_kv_max, n_lists);
+    return false;
+}
+
+bool ggml_cuda_topk_hist_direct_get_for_union(
+        const ggml_backend_cuda_context & ctx,
+        const ggml_tensor *               fa,
+        const ggml_tensor **              out_orig_mask,
+        const ggml_tensor **              out_top_k) {
+    GGML_UNUSED_VARS(ctx, fa, out_orig_mask, out_top_k);
     return false;
 }
 

@@ -49,3 +49,11 @@ bool ggml_cuda_topk_hist_direct_sparse_indices(
         int32_t                     ncols1,
         int32_t                     n_kv_max,
         int64_t                     n_lists);
+
+// [UNION-SFA] Looks up (orig_mask, top_k) planned for fa by TOPK_HIST_DIRECT and marks any elided
+// TOP_K_MASK as consumed. Caller must only invoke once committed to executing fa without reading sel->data.
+bool ggml_cuda_topk_hist_direct_get_for_union(
+        const ggml_backend_cuda_context & ctx,
+        const ggml_tensor *               fa,
+        const ggml_tensor **              out_orig_mask,
+        const ggml_tensor **              out_top_k);
