@@ -321,6 +321,45 @@ static void test_union_scenarios() {
         CHECK_TRUE(merged[2] == union_sfa_pack(UNION_SFA_MAX_BLOCK_ID, 0xDu), "high-id entry 2 mismatch");
         std::printf("PASS: high_block_id_max_28bit_merge\n");
     }
+
+    // G. Dense-row overflow regression test (MAJOR-2): mask-scan capacity = n_kv preserves all visible cells
+    // including the diagonal when a row holds > n_kv_max finite cells (e.g. mixed dense + sparse verify rows).
+    {
+        const int N = 3;
+        const int n_kv = 300;
+        const int n_head = 16;
+        const int D = 256;
+        std::vector<float> sel_mask((size_t) N * n_kv, ninf);
+        // Row 0 is dense over [0..297], Row 1 is sparse (40 picks + diagonal 298), Row 2 is dense over [0..299].
+        for (int p = 0; p <= 297; ++p) sel_mask[0 * n_kv + p] = zero;
+        for (int p = 0; p < 40; ++p)   sel_mask[1 * n_kv + p * 7] = zero;
+        sel_mask[1 * n_kv + 298] = zero;
+        for (int p = 0; p <= 299; ++p) sel_mask[2 * n_kv + p] = zero;
+
+        const union_sfa_build_result u = union_sfa_build_from_mask_cpu(sel_mask.data(), n_kv, N, n_kv);
+        CHECK_TRUE((int) u.entries.size() == n_kv, "dense-row mask-scan must retain all %d cells, got %zu", n_kv, u.entries.size());
+        CHECK_TRUE(union_sfa_block_id(u.entries.back()) == 299u && union_sfa_row_mask(u.entries.back()) == 0x4u,
+            "trailing diagonal cell 299 must be retained with row-2 mask");
+
+        std::mt19937 rng(777u);
+        std::uniform_real_distribution<float> dist(-1.0f, 1.0f);
+        std::vector<float> Q((size_t) N * n_head * D), K((size_t) n_kv * D), V((size_t) n_kv * D);
+        for (float & x : Q) x = dist(rng);
+        for (float & x : K) x = dist(rng);
+        for (float & x : V) x = dist(rng);
+        const float scale = 1.0f / std::sqrt((float) D);
+        std::vector<float> out_ref((size_t) N * n_head * D, 0.0f);
+        std::vector<float> out_u((size_t) N * n_head * D, 0.0f);
+        union_sfa_attn_indep_cpu(Q.data(), K.data(), V.data(), sel_mask.data(), n_kv, N, n_head, D, scale, out_ref.data());
+        union_sfa_attn_union_cpu(Q.data(), K.data(), V.data(), u.entries, N, n_head, D, scale, 16, UNION_SFA_BLOCK_N, out_u.data());
+        float max_err = 0.0f;
+        for (size_t i = 0; i < out_ref.size(); ++i) {
+            max_err = std::max(max_err, std::fabs(out_u[i] - out_ref[i]));
+        }
+        CHECK_TRUE(max_err < 1e-5f, "dense-row mask-scan max_err=%.3e >= 1e-5", max_err);
+        std::printf("PASS: dense_row_mask_scan_no_overflow  (N=%d, union=%4zu, sum_rows=%4lld, max_err=%.2e)\n",
+            N, u.entries.size(), (long long) u.sum_row_entries, max_err);
+    }
 }
 
 // Mirror of llm_graph_ubatch_union_sfa_contig_seqs to unit-test every accept/reject condition.

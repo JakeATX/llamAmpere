@@ -24,7 +24,14 @@ bool ggml_cuda_union_sfa_enabled() {
 
 namespace {
 
-// Host-mapped device-updated telemetry (24 B, CUDA-graph capture & replay safe).
+// Opt-in host-mapped device-updated telemetry (GGML_CUDA_UNION_SFA_STATS=1, default OFF).
+// Gated so normal runs incur zero PCIe atomicAdd round trips on the critical path; the one-shot
+// engagement log does not require these counters.
+static bool union_sfa_stats_enabled() {
+    static const bool enabled = ggml_cuda_union_sfa_flag_enabled(std::getenv("GGML_CUDA_UNION_SFA_STATS"));
+    return enabled;
+}
+
 struct union_sfa_stats_t {
     unsigned long long calls;
     unsigned long long union_entries;
@@ -178,6 +185,7 @@ static __global__ void __launch_bounds__(512) k_union_sfa_build_from_topk(
             const int32_t p = topk_s[(int64_t) r * sk1 + j];
             if (p >= 0 && p < n_kv && (uint32_t) p <= UNION_SFA_MAX_BLOCK_ID) {
                 const half mv = mask_s[(int64_t) (r % m1) * sm1 + p];
+                // Contract: GGML_FA_UNION_CONTIG_SEQ_BIT guarantees a plain 0/-inf causal/sparse mask (no finite non-zero bias).
                 if (isfinite(__half2float(mv))) {
                     key = union_sfa_pack((uint32_t) p, 1u << r);
                 }
@@ -277,6 +285,7 @@ static __global__ void __launch_bounds__(256) k_union_sfa_mask_count(
         if (p < n_kv) {
 #pragma unroll
             for (int r = 0; r < N_ROWS; ++r) {
+                // Contract: plain 0/-inf causal/sparse mask (finite <=> 0.0f visible; no finite non-zero additive bias).
                 if (isfinite(__half2float(mask_s[(int64_t) r * sm1 + p]))) {
                     rmask |= (1u << r);
                 }
@@ -398,6 +407,7 @@ static __global__ void __launch_bounds__(256) k_union_sfa_mask_emit(
         if (p < n_kv) {
 #pragma unroll
             for (int r = 0; r < N_ROWS; ++r) {
+                // Contract: plain 0/-inf causal/sparse mask (finite <=> 0.0f visible; no finite non-zero additive bias).
                 if (isfinite(__half2float(mask_s[(int64_t) r * sm1 + p]))) {
                     rmask |= (1u << r);
                 }
@@ -445,11 +455,10 @@ static __global__ void __launch_bounds__(256) k_union_sfa_mask_emit(
 // Geometry:
 //   DKQ = 256, DV = 256, BLOCK_N = 32, GQA <= 16, N_ROWS in {2, 3, 4}.
 //   4 warps (128 threads/CTA): warp r owns verify row r across all <=16 Q heads.
-//   Dynamic SMEM (50,240 B -> 2 CTAs/SM on Ampere sm_86):
+//   Dynamic SMEM (49,472 B -> 2 CTAs/SM on Ampere sm_86: 2 * (smem + 1 KiB reserved/block) <= 100 KiB):
 //     tile_K[2]       : 2 * 32 * 128 * 4 B = 32,768 B (XOR-swizzled)
 //     tile_V          : 1 * 32 * 128 * 4 B = 16,384 B (XOR-swizzled)
-//     s_k_ptr[2][32]  : 512 B (precomputed next-step K row pointers)
-//     s_v_ptr[2][32]  : 512 B (precomputed next-step V row pointers)
+//     s_pos[2][32]    : 256 B (precomputed next-step KV row indices, -1 = padding; shared by K and V)
 //     s_rmask[2][32]  :  64 B (packed 4-bit row visibility masks)
 // ============================================================================
 
@@ -457,36 +466,29 @@ static constexpr size_t UNION_SFA_TILE_BYTES = UNION_SFA_BLOCK_N * (UNION_SFA_DK
 static constexpr size_t UNION_SFA_SMEM_BYTES =
     2 * UNION_SFA_TILE_BYTES +       // tile_K[0], tile_K[1]
     1 * UNION_SFA_TILE_BYTES +       // tile_V
-    2 * UNION_SFA_BLOCK_N * sizeof(const half2 *) + // s_k_ptr[2][32]
-    2 * UNION_SFA_BLOCK_N * sizeof(const half2 *) + // s_v_ptr[2][32]
+    2 * UNION_SFA_BLOCK_N * sizeof(int32_t) +       // s_pos[2][32]
     2 * UNION_SFA_BLOCK_N * sizeof(uint8_t);        // s_rmask[2][32]
 
-static_assert(UNION_SFA_SMEM_BYTES == 50240, "unexpected dynamic SMEM size");
+static_assert(UNION_SFA_SMEM_BYTES == 49472, "unexpected dynamic SMEM size");
+// sm_86: 100 KiB smem/SM and 1 KiB reserved per CTA; at 50,240 B only 1 CTA/SM fit (2 x 51,264 > 102,400).
+static_assert(2 * (UNION_SFA_SMEM_BYTES + 1024) <= 102400, "union SFA attention must fit 2 CTAs/SM on sm_86");
 
 #if defined(AMPERE_MMA_AVAILABLE) && defined(CP_ASYNC_AVAILABLE) && defined(TURING_MMA_AVAILABLE)
 
-static __device__ __forceinline__ void union_sfa_precompute_step_ptrs(
+static __device__ __forceinline__ void union_sfa_precompute_step_pos(
         const uint32_t * __restrict__ union_list,
         const int                     union_len,
         const int                     tile_idx,
-        const half2    * __restrict__ K_base,
-        const half2    * __restrict__ V_base,
-        const int64_t                 stride_K_h2,
-        const int64_t                 stride_V_h2,
-        const half2   ** __restrict__ dst_k_ptr,
-        const half2   ** __restrict__ dst_v_ptr,
+        int32_t        * __restrict__ dst_pos,
         uint8_t        * __restrict__ dst_rmask) {
     const int lane = threadIdx.x;
     const int idx  = tile_idx * UNION_SFA_BLOCK_N + lane;
     if (idx < union_len) {
-        const uint32_t e   = union_list[idx];
-        const uint32_t pos = union_sfa_block_id(e);
-        dst_k_ptr[lane] = K_base + (int64_t) pos * stride_K_h2;
-        dst_v_ptr[lane] = V_base + (int64_t) pos * stride_V_h2;
+        const uint32_t e = union_list[idx];
+        dst_pos[lane]   = (int32_t) union_sfa_block_id(e); // <= UNION_SFA_MAX_BLOCK_ID < INT32_MAX
         dst_rmask[lane] = (uint8_t) union_sfa_row_mask(e);
     } else {
-        dst_k_ptr[lane] = nullptr;
-        dst_v_ptr[lane] = nullptr;
+        dst_pos[lane]   = -1;
         dst_rmask[lane] = 0u;
     }
 }
@@ -495,17 +497,20 @@ static __device__ __forceinline__ void union_sfa_precompute_step_ptrs(
 // into XOR-swizzled SMEM (zero bank conflicts on write and ldmatrix read).
 static __device__ __forceinline__ void union_sfa_load_kv_tile_async(
         half2 * __restrict__          dst_tile,
-        const half2 * const * __restrict__ row_ptrs) {
+        const int32_t * __restrict__  row_pos,
+        const half2 * __restrict__    base,
+        const int64_t                 stride_h2) {
     const unsigned int dst_smem_32 = ggml_cuda_cvta_generic_to_shared(dst_tile);
     const int warp = threadIdx.y;
     const int lane = threadIdx.x; // 16-byte chunk index [0..31] along D=256 (512 B)
 #pragma unroll
     for (int r_step = 0; r_step < UNION_SFA_BLOCK_N / 4; ++r_step) {
         const int row = r_step * 4 + warp;
-        const half2 * src_row = row_ptrs[row];
+        const int32_t pos = row_pos[row];
         const int swz_chunk = lane ^ (row & 7);
         const int dst_byte  = row * 512 + (swz_chunk << 4);
-        if (src_row != nullptr) {
+        if (pos >= 0) {
+            const half2 * src_row = base + (int64_t) pos * stride_h2;
             cp_async_cg_16<128>(dst_smem_32 + (unsigned int) dst_byte, (const char *) src_row + (lane << 4));
         } else {
             *(uint4 *) ((char *) dst_tile + dst_byte) = make_uint4(0u, 0u, 0u, 0u);
@@ -580,15 +585,12 @@ static __global__ void k_union_sfa_attn(
     auto get_tile_V = [&]() -> half2 * {
         return reinterpret_cast<half2 *>(smem_raw + 2 * UNION_SFA_TILE_BYTES);
     };
-    auto get_k_ptrs = [&](int b) -> const half2 ** {
-        return reinterpret_cast<const half2 **>(smem_raw + 3 * UNION_SFA_TILE_BYTES) + b * UNION_SFA_BLOCK_N;
-    };
-    auto get_v_ptrs = [&](int b) -> const half2 ** {
-        return reinterpret_cast<const half2 **>(smem_raw + 3 * UNION_SFA_TILE_BYTES) + (2 + b) * UNION_SFA_BLOCK_N;
+    auto get_pos = [&](int b) -> int32_t * {
+        return reinterpret_cast<int32_t *>(smem_raw + 3 * UNION_SFA_TILE_BYTES) + b * UNION_SFA_BLOCK_N;
     };
     auto get_rmask = [&](int b) -> uint8_t * {
         return reinterpret_cast<uint8_t *>(
-            reinterpret_cast<const half2 **>(smem_raw + 3 * UNION_SFA_TILE_BYTES) + 4 * UNION_SFA_BLOCK_N) + b * UNION_SFA_BLOCK_N;
+            reinterpret_cast<int32_t *>(smem_raw + 3 * UNION_SFA_TILE_BYTES) + 2 * UNION_SFA_BLOCK_N) + b * UNION_SFA_BLOCK_N;
     };
 
     // 1. Load scaled Q into registers (Q_reg[16]) using tile_K0 + tile_K1 as temporary 32 KiB scratch.
@@ -620,17 +622,15 @@ static __global__ void k_union_sfa_attn(
     const int64_t          stride_K_h2 = nb11 / (int64_t) sizeof(half2);
     const int64_t          stride_V_h2 = nb21 / (int64_t) sizeof(half2);
 
-    // Precompute step 0 KV row pointers and row masks into buffer 0 before releasing q_smem.
+    // Precompute step 0 KV row indices and row masks into buffer 0 before releasing q_smem.
     if (warp_id == 0) {
-        union_sfa_precompute_step_ptrs(
-            union_list, union_len, t_start, K_base, V_base, stride_K_h2, stride_V_h2,
-            get_k_ptrs(0), get_v_ptrs(0), get_rmask(0));
+        union_sfa_precompute_step_pos(union_list, union_len, t_start, get_pos(0), get_rmask(0));
     }
     __syncthreads();
 
     // 2. Prologue: issue K(0) and V(0) async transfers -> 2 pending cp.async groups.
-    union_sfa_load_kv_tile_async(get_tile_K(0), get_k_ptrs(0));
-    union_sfa_load_kv_tile_async(get_tile_V(),  get_v_ptrs(0));
+    union_sfa_load_kv_tile_async(get_tile_K(0), get_pos(0), K_base, stride_K_h2);
+    union_sfa_load_kv_tile_async(get_tile_V(),  get_pos(0), V_base, stride_V_h2);
 
     // Per-warp online softmax state & FP32 output accumulators for 16 Q heads x 256 DV.
     float m_cur[2] = { -INFINITY, -INFINITY };
@@ -753,18 +753,16 @@ static __global__ void k_union_sfa_attn(
             P_A[1] = get_half2(S[1]);
         }
 
-        // Stage 3: Precompute next-step KV base pointers into SMEM after online-softmax rescale,
+        // Stage 3: Precompute next-step KV row indices into SMEM after online-softmax rescale,
         // wait for V(step), then immediately launch K(step+1) async gather overlapped with PV.
         if (has_next && warp_id == 0) {
-            union_sfa_precompute_step_ptrs(
-                union_list, union_len, t_start + step + 1, K_base, V_base, stride_K_h2, stride_V_h2,
-                get_k_ptrs(next_buf), get_v_ptrs(next_buf), get_rmask(next_buf));
+            union_sfa_precompute_step_pos(union_list, union_len, t_start + step + 1, get_pos(next_buf), get_rmask(next_buf));
         }
         cp_async_wait_group<0>();
         __syncthreads();
 
         if (has_next) {
-            union_sfa_load_kv_tile_async(get_tile_K(next_buf), get_k_ptrs(next_buf));
+            union_sfa_load_kv_tile_async(get_tile_K(next_buf), get_pos(next_buf), K_base, stride_K_h2);
         }
 
         // Stage 4: Compute O_acc += P_A @ V(step) (FP32 accumulate) overlapped with K(step+1) DRAM gather.
@@ -783,7 +781,7 @@ static __global__ void k_union_sfa_attn(
         // Stage 5: Issue V(step+1) async gather once all warps finish reading tile_V.
         __syncthreads();
         if (has_next) {
-            union_sfa_load_kv_tile_async(get_tile_V(), get_v_ptrs(next_buf));
+            union_sfa_load_kv_tile_async(get_tile_V(), get_pos(next_buf), V_base, stride_V_h2);
         }
     }
 
@@ -1030,7 +1028,6 @@ bool ggml_cuda_union_sfa_try(ggml_backend_cuda_context & ctx, ggml_tensor * dst)
     const int     gqa_ratio = n_head_q / n_head_kv;
     const int     n_stream  = (int) Q->ne[3];
     const int64_t n_kv      = K->ne[1];
-    const int     max_union = (int) std::min<int64_t>(n_kv, (int64_t) n_rows * (int64_t) n_kv_max);
 
     const int nsm      = ggml_cuda_info().devices[ctx.device].nsm;
     const int n_splits = union_sfa_plan_splits(nsm, n_stream, n_head_kv, n_kv, n_rows, n_kv_max);
@@ -1039,6 +1036,8 @@ bool ggml_cuda_union_sfa_try(ggml_backend_cuda_context & ctx, ggml_tensor * dst)
     ggml_cuda_pool & pool = ctx.pool();
 
     // Check TOPK_HIST_DIRECT plan (only after all eligibility guards passed so we are committed to execute).
+    // Note: ggml_cuda_topk_hist_direct_match_fa_mask only matches plain GGML_OP_TOP_K_MASK with top_k->ne[0] <= 2048;
+    // once get_for_union marks mask_consumed=true, declining or reading a potentially elided sel->data is illegal.
     const ggml_tensor * orig_mask = nullptr;
     const ggml_tensor * top_k     = nullptr;
     const bool use_direct_topk = ggml_cuda_topk_hist_direct_get_for_union(ctx, dst, &orig_mask, &top_k);
@@ -1050,11 +1049,20 @@ bool ggml_cuda_union_sfa_try(ggml_backend_cuda_context & ctx, ggml_tensor * dst)
             orig_mask->ne[0] == n_kv && orig_mask->ne[1] >= 1 && orig_mask->ne[3] >= 1);
     }
 
+    // Union capacity. Direct path: bounded by its own top_k width. Mask-scan path: every visible cell, since a
+    // row may hold more than n_kv_max finite cells (e.g. LLAMA_LSA_MIN_POS dense rows); a smaller cap would drop the
+    // newest cells (diagonal included) silently.
+    const int max_union = use_direct_topk
+        ? (int) std::min<int64_t>(n_kv, (int64_t) n_rows * top_k->ne[0])
+        : (int) n_kv;
+
     ggml_cuda_pool_alloc<uint32_t> union_entries(pool, (size_t) n_stream * (size_t) max_union);
     ggml_cuda_pool_alloc<int32_t>  union_counts(pool,  (size_t) n_stream);
     ggml_cuda_pool_alloc<int32_t>  union_row_sums(pool, (size_t) n_stream);
 
-    auto & st = union_sfa_stats();
+    const bool stats_on = union_sfa_stats_enabled();
+    union_sfa_stats_t * stats_dev  = stats_on ? union_sfa_stats().dev_ptr  : nullptr;
+    union_sfa_stats_t * stats_host = stats_on ? union_sfa_stats().host_ptr : nullptr;
 
     // Step 1: Build compact sorted union block list (block_id << 4) | row_bitmask.
     if (use_direct_topk) {
@@ -1064,7 +1072,7 @@ bool ggml_cuda_union_sfa_try(ggml_backend_cuda_context & ctx, ggml_tensor * dst)
             union_entries.get(),
             union_counts.get(),
             union_row_sums.get(),
-            st.dev_ptr,
+            stats_dev,
             (int) n_kv,
             n_rows,
             (int) top_k->ne[0],
@@ -1091,7 +1099,7 @@ bool ggml_cuda_union_sfa_try(ggml_backend_cuda_context & ctx, ggml_tensor * dst)
                 (int) n_kv, m3, sm1, sm3, n_chunks);
             k_union_sfa_mask_emit<2><<<grid_m, 256, 0, stream>>>(
                 static_cast<const half *>(mask->data), chunk_counts.get(), chunk_row_sums.get(),
-                union_entries.get(), union_counts.get(), union_row_sums.get(), st.dev_ptr,
+                union_entries.get(), union_counts.get(), union_row_sums.get(), stats_dev,
                 (int) n_kv, m3, sm1, sm3, n_chunks, max_union);
         } else if (n_rows == 3) {
             k_union_sfa_mask_count<3><<<grid_m, 256, 0, stream>>>(
@@ -1099,7 +1107,7 @@ bool ggml_cuda_union_sfa_try(ggml_backend_cuda_context & ctx, ggml_tensor * dst)
                 (int) n_kv, m3, sm1, sm3, n_chunks);
             k_union_sfa_mask_emit<3><<<grid_m, 256, 0, stream>>>(
                 static_cast<const half *>(mask->data), chunk_counts.get(), chunk_row_sums.get(),
-                union_entries.get(), union_counts.get(), union_row_sums.get(), st.dev_ptr,
+                union_entries.get(), union_counts.get(), union_row_sums.get(), stats_dev,
                 (int) n_kv, m3, sm1, sm3, n_chunks, max_union);
         } else {
             k_union_sfa_mask_count<4><<<grid_m, 256, 0, stream>>>(
@@ -1107,7 +1115,7 @@ bool ggml_cuda_union_sfa_try(ggml_backend_cuda_context & ctx, ggml_tensor * dst)
                 (int) n_kv, m3, sm1, sm3, n_chunks);
             k_union_sfa_mask_emit<4><<<grid_m, 256, 0, stream>>>(
                 static_cast<const half *>(mask->data), chunk_counts.get(), chunk_row_sums.get(),
-                union_entries.get(), union_counts.get(), union_row_sums.get(), st.dev_ptr,
+                union_entries.get(), union_counts.get(), union_row_sums.get(), stats_dev,
                 (int) n_kv, m3, sm1, sm3, n_chunks, max_union);
         }
         CUDA_CHECK(cudaGetLastError());
@@ -1199,10 +1207,10 @@ bool ggml_cuda_union_sfa_try(ggml_backend_cuda_context & ctx, ggml_tensor * dst)
                 mode_str, UNION_SFA_DKQ, UNION_SFA_DV, gqa_ratio, n_rows, n_stream,
                 (long long) n_kv, (int) n_kv_max, n_splits);
         }
-    } else if (st.host_ptr != nullptr) {
-        const unsigned long long c = st.host_ptr->calls;
-        const unsigned long long u = st.host_ptr->union_entries;
-        const unsigned long long r = st.host_ptr->sum_row_entries;
+    } else if (stats_host != nullptr) {
+        const unsigned long long c = stats_host->calls;
+        const unsigned long long u = stats_host->union_entries;
+        const unsigned long long r = stats_host->sum_row_entries;
         if (r > 0 && (!logged_ratio.load(std::memory_order_relaxed) || (call_no % 256 == 0))) {
             logged_ratio.store(true, std::memory_order_relaxed);
             GGML_LOG_INFO("[UNION-SFA] telemetry (streams=%llu, union=%llu, sum_rows=%llu, compression=%.4f, mode=%s, N=%d)\n",
