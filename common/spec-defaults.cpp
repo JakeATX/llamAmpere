@@ -1049,8 +1049,9 @@ bool common_speculative_apply_model_default(common_params & params) {
     }
 
     // Even when the user explicitly passed --spec-type draft-dflash[,ngram-mod] -md <DFlash2 GGUF>,
-    // keep Qwen4 DFlash 2 tuning defaults (q4df49k shortlist, probabilistic, pipe, nucleus, lattice,
-    // copy-first/copy-json) active unless overridden or LLAMA_QWEN4_DFLASH2_TUNE=0.
+    // keep architecture-specific DFlash 2 defaults active unless overridden:
+    //   - qwen4exp: full DFlash 2 tuning (q4df49k shortlist, probabilistic, pipe, nucleus, lattice, copy-first/json)
+    //   - nemochonk: probabilistic draft sampling (matching target sampling distribution; nucleus q enabled in draft ctor)
     if (!common_speculative_family_default_allowed(spec)) {
         const bool has_dflash = spec.has_dft() && (spec.draft.dflash ||
                 std::find(spec.types.begin(), spec.types.end(), COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH) != spec.types.end());
@@ -1083,6 +1084,13 @@ bool common_speculative_apply_model_default(common_params & params) {
                         "sampling %s, vocab map %s, copy-json %s, copy-first %d (LLAMA_QWEN4_DFLASH2_TUNE=0 disables)\n",
                         spec.draft.mparams.path.c_str(), spec.draft.n_max, spec.draft.probabilistic ? "probabilistic" : "greedy",
                         spec.draft.vocab_map.c_str(), spec.copy_json_enabled() ? "on" : "off", spec.copy_first);
+            } else if (meta_ok && arch_ex == "nemochonk") {
+                if (!(spec.user_set & COMMON_PARAMS_SPECULATIVE_USER_DRAFT_SAMPLING)) {
+                    spec.draft.probabilistic = true;
+                }
+                LOG_INF("speculative: NemoChonk DFlash 2 defaults enabled for explicit draft-dflash (%s): "
+                        "sampling %s (use --spec-draft-sampling greedy to override)\n",
+                        spec.draft.mparams.path.c_str(), spec.draft.probabilistic ? "probabilistic" : "greedy");
             } else if (meta_ok && arch_ex == "muse-glimmer" &&
                     std::getenv("LLAMA_GLIMMER_DFLASH2_TUNE") != nullptr &&
                     std::atoi(std::getenv("LLAMA_GLIMMER_DFLASH2_TUNE")) != 0) {

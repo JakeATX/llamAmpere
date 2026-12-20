@@ -1329,38 +1329,15 @@ llama_model_nemochonk::graph::graph(const llm_graph_params & params) :
                     ggml_is_contiguous(b1_carry));
         streams = b1_carry;
     }
-    auto read_raw = [&](ggml_tensor * weights) {
-        auto * sum = build_lora_mm(weights, streams);
-        return ggml_reshape_2d(ctx0, sum, n_embd, n_tokens);
-    };
     auto read = [&](ggml_tensor * weights, ggml_tensor * norm, int il) {
-        return build_norm(read_raw(weights), norm, nullptr, LLM_NORM_RMS, il);
+        auto * sum = build_lora_mm(weights, streams);
+        return build_norm(ggml_reshape_2d(ctx0, sum, n_embd, n_tokens), norm, nullptr, LLM_NORM_RMS, il);
     };
     auto write = [&](ggml_tensor * mix, ggml_tensor * weights, ggml_tensor * update) {
         auto * w = ggml_reshape_2d(ctx0, weights, 1, n_stream);
         auto * u = ggml_reshape_2d(ctx0, update, 1, n_embd*n_tokens);
         streams = ggml_add(ctx0, build_lora_mm(mix, streams), build_lora_mm(w, u));
     };
-
-    static const int tap_norm = []() {
-        const char * e = getenv("LLAMA_NANO_TAP_NORM");
-        return e && *e ? atoi(e) : 0;
-    }();
-    if (tap_norm != 0 && !is_reserve) {
-        static std::atomic<int> logged_tap_norm{-1};
-        if (llama_log_once(logged_tap_norm)) {
-            LLAMA_LOG_WARN("%s: [NANO-TAP] LLAMA_NANO_TAP_NORM=%d active (%s)\n",
-                    __func__, tap_norm, tap_norm == 2 ? "next_attn_read" : "readout_norm");
-        }
-    }
-
-    if (b1_first && !cparams.embeddings_layer_inp.empty() && cparams.embeddings_layer_inp[0]) {
-        res->t_layer_inp[0] = tap_norm == 1 ? build_norm(x, model.output_norm, nullptr, LLM_NORM_RMS, -1)
-                            : tap_norm == 2 ? read(model.layers[0].hc_attn_read, model.layers[0].attn_norm, 0)
-                                            : x;
-        cb(res->t_layer_inp[0], "layer_inp", 0);
-        ggml_build_forward_expand(gf, res->t_layer_inp[0]);
-    }
 
     for (int il = b1_l0; il < b1_l1; ++il) {
         const auto & l = model.layers[il];
@@ -1516,6 +1493,10 @@ llama_model_nemochonk::graph::graph(const llm_graph_params & params) :
                 }
             }
         }
+        if ((size_t) il < cparams.embeddings_layer_inp.size() && cparams.embeddings_layer_inp[il]) {
+            // Keep cur's "attn_norm-<il>" name intact for CUDA Q/K/V concurrency fusion (cur is already expanded above).
+            res->t_layer_inp[il] = cur;
+        }
         auto attention = [&] {
             if (hparams.is_recr(il)) {
                 cur = build_gdp(inp->get_recr(), cur, il);
@@ -1568,18 +1549,6 @@ llama_model_nemochonk::graph::graph(const llm_graph_params & params) :
             streams       = ggml_reshape_2d(ctx0, s_back, n_stream, n_embd * n_tokens);
         }
         cb(streams, "l_out", il);
-        // Post-block wide-residual readout tap (default: pre-RMSNorm hc_head_read @ streams).
-        // Index il + 1 aligns with 1-based layer_inp numbering (0 = embedding output, n_layer = after final block).
-        const size_t tap_id = (size_t) (il + 1);
-        if (il + 1 < n_layer && tap_id < cparams.embeddings_layer_inp.size() && cparams.embeddings_layer_inp[tap_id]) {
-            ggml_tensor * tap_val = tap_norm == 2
-                ? read(model.layers[il + 1].hc_attn_read, model.layers[il + 1].attn_norm, il + 1)
-                : (tap_norm == 1 ? build_norm(read_raw(model.hc_head_read), model.output_norm, nullptr, LLM_NORM_RMS, -1)
-                                 : read_raw(model.hc_head_read));
-            res->t_layer_inp[tap_id] = tap_val;
-            cb(res->t_layer_inp[tap_id], "layer_inp", (int) tap_id);
-            ggml_build_forward_expand(gf, res->t_layer_inp[tap_id]);
-        }
     }
     if (!b1_last) {
         // [B1] hand the wide residual streams to the next layer range; this graph has no outputs
@@ -1589,10 +1558,9 @@ llama_model_nemochonk::graph::graph(const llm_graph_params & params) :
         ggml_build_forward_expand(gf, ggml_cpy(ctx0, streams, b1_carry));
         return;
     }
-    auto * head_raw = read_raw(model.hc_head_read);
-    x = build_norm(head_raw, model.output_norm, nullptr, LLM_NORM_RMS, -1);
+    x = read(model.hc_head_read, model.output_norm, -1);
     if ((size_t) n_layer < cparams.embeddings_layer_inp.size() && cparams.embeddings_layer_inp[n_layer]) {
-        res->t_layer_inp[n_layer] = tap_norm != 0 ? x : head_raw;
+        res->t_layer_inp[n_layer] = x;
         cb(res->t_layer_inp[n_layer], "layer_inp", n_layer);
         ggml_build_forward_expand(gf, res->t_layer_inp[n_layer]);
     }

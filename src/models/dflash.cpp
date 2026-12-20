@@ -915,10 +915,17 @@ static void build_dflash2_selector(
 
     const int64_t tokens_per_block = n_tokens / n_blocks;
     const int64_t block_size       = std::min<int64_t>(tokens_per_block, hparams.dflash_block_size);
-    const int64_t n_score_rows     = lattice_only ? (tokens_per_block - 1) : tokens_per_block;
+    const int64_t expect_n_pos     = g.cparams.dspark_walk > 0
+            ? std::min<int64_t>(tokens_per_block - 1, g.cparams.dspark_walk)
+            : (tokens_per_block - 1);
+    const int64_t n_score_rows     = lattice_only ? expect_n_pos : tokens_per_block;
+    const int64_t score_block_size = lattice_only
+            ? (n_score_rows + 1)
+            : (g.cparams.dspark_walk > 0 ? std::min<int64_t>(block_size, (int64_t) g.cparams.dspark_walk + 1) : block_size);
     const int64_t score_tokens     = n_score_rows * n_blocks;
     const int64_t row_off          = lattice_only ? 1 : 0;
-    GGML_ASSERT(!lattice_only || (tokens_per_block >= 2 && tokens_per_block <= hparams.dflash_block_size));
+    GGML_ASSERT(!lattice_only || (tokens_per_block >= 2 && tokens_per_block <= hparams.dflash_block_size &&
+            n_score_rows >= 1 && n_score_rows <= tokens_per_block - 1));
     GGML_ASSERT(res->t_logits->ne[1] == score_tokens);
     GGML_ASSERT(res->t_embd->ne[1]   == score_tokens);
     const int64_t row_used         = top_k + top_k * top_k;
@@ -987,19 +994,24 @@ static void build_dflash2_selector(
     ggml_tensor * packed = ggml_fill(ctx0,
             ggml_new_tensor_3d(ctx0, GGML_TYPE_F32, n_embd, 1, n_blocks), 0.0f);
 
-    if (block_size > 1) {
+    if (score_block_size > 1) {
         // Position 1 alone: its predecessor is the anchor token, one id per
         // sequence rather than a candidate set.
         ggml_tensor * anchor_ids = ggml_cont_1d(ctx0,
                 ggml_view_2d(ctx0, tokens, 1, n_blocks, tokens_per_block * tokens->nb[0], 0), n_blocks);
         packed = ggml_concat(ctx0, packed, score_run(1 - row_off, 1, anchor_ids), 1);
     }
-    if (block_size > 2) {
+    if (score_block_size > 2) {
         ggml_tensor * prev_ids = ggml_reshape_1d(ctx0,
-                ggml_cont(ctx0, ggml_view_3d(ctx0, cand_blk, top_k, block_size - 2, n_blocks,
+                ggml_cont(ctx0, ggml_view_3d(ctx0, cand_blk, top_k, score_block_size - 2, n_blocks,
                         cand_blk->nb[1], cand_blk->nb[2], (1 - row_off) * cand_blk->nb[1])),
-                top_k * (block_size - 2) * n_blocks);
-        packed = ggml_concat(ctx0, packed, score_run(2 - row_off, block_size - 2, prev_ids), 1);
+                top_k * (score_block_size - 2) * n_blocks);
+        packed = ggml_concat(ctx0, packed, score_run(2 - row_off, score_block_size - 2, prev_ids), 1);
+    }
+    if (score_block_size < block_size) {
+        // Keep t_h_nextn sized to [n_embd, block_size * n_blocks] for unmasked nextn extraction
+        // while skipping selector (and in lattice-only mode, LM-head) compute on unscored trailing positions.
+        packed = ggml_pad_ext(ctx0, packed, 0, 0, 0, block_size - score_block_size, 0, 0, 0, 0);
     }
 
     packed = ggml_reshape_2d(ctx0, packed, n_embd, block_size * n_blocks);
@@ -1918,7 +1930,9 @@ llama_model_dflash::graph<false>::graph(const llm_graph_params & params) : llm_g
     if (dspine_lattice_only || dflash2_lattice_only) {
         const int64_t n_blocks = ubatch.n_seqs_unq;
         const int64_t block    = n_tokens / n_blocks;
-        const int64_t n_pos    = block - 1;
+        const int64_t n_pos    = (dflash2_lattice_only && cparams.dspark_walk > 0)
+                ? std::min<int64_t>(block - 1, cparams.dspark_walk)
+                : (block - 1);
         ggml_tensor * inpL3 = ggml_reshape_3d(ctx0, inpL, n_embd, block, n_blocks);
         norm_in = ggml_reshape_2d(ctx0, dspine_slice_block_rows(ctx0, inpL3, 1, n_pos, n_blocks), n_embd, n_pos * n_blocks);
     }

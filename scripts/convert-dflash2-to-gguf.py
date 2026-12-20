@@ -11,8 +11,10 @@ llama.cpp's LLM_ARCH_DFLASH loader (src/models/dflash.cpp):
     CUDA ggml_cuda_dflash2_conv engages cleanly)
   - Selector codebooks (selector_predecessor.weight, selector_successor.weight)
     -> BF16 by default (configurable via --selector-type bf16|q8_0|f32)
-  - 2D backbone linear weights (fc, attn_{q,k,v,output}, ffn_{gate,up,down},
-    {attn,ffn}_conv_proj, selector_hidden) -> --outtype (q4_0|q8_0|bf16)
+  - Target feature fusion (fc.weight) & dynamic conv projections ({attn,ffn}_conv_proj)
+    -> BF16 by default (protects sensitive conv/feature scales; configurable via --fc-type / --conv-proj-type)
+  - 2D backbone linear weights (attn_{q,k,v,output}, ffn_{gate,up,down},
+    selector_hidden) -> --outtype (q4_0|q8_0|bf16)
   - Emits exact dflash.* metadata including dflash.attention.sliding_window_pattern,
     dflash.attention.rope_pattern (from no_rope_layers), dflash.target_layers (+1
     shifted for 1-based layer_inp extraction), tokenizer.ggml.model="none",
@@ -484,6 +486,7 @@ def build_tensor_plan(
     backbone_type: int,
     selector_type: int,
     fc_type: int,
+    conv_proj_type: int,
 ) -> list[tuple[str, str, int, list[int]]]:
     """Return list of (gguf_name, safetensors_name, ggml_type, ggml_ne)."""
     prefix = "model." if index.has("model.hidden_norm.weight") else ""
@@ -542,9 +545,9 @@ def build_tensor_plan(
         add(f"blk.{i}.ffn_up.weight", [lp + "mlp.up_proj.weight"], backbone_type, [n_ff, n_embd])
         add(f"blk.{i}.ffn_down.weight", [lp + "mlp.down_proj.weight"], backbone_type, [n_embd, n_ff])
         add(f"blk.{i}.attn_conv_base", [lp + "attention_conv.base_kernel"], GGML_TYPE_F32, [2, conv_k, n_embd])
-        add(f"blk.{i}.attn_conv_proj.weight", [lp + "attention_conv.kernel_projection.weight"], backbone_type, [conv_proj_out, n_embd])
+        add(f"blk.{i}.attn_conv_proj.weight", [lp + "attention_conv.kernel_projection.weight"], conv_proj_type, [conv_proj_out, n_embd])
         add(f"blk.{i}.ffn_conv_base", [lp + "mlp_conv.base_kernel"], GGML_TYPE_F32, [2, conv_k, n_embd])
-        add(f"blk.{i}.ffn_conv_proj.weight", [lp + "mlp_conv.kernel_projection.weight"], backbone_type, [conv_proj_out, n_embd])
+        add(f"blk.{i}.ffn_conv_proj.weight", [lp + "mlp_conv.kernel_projection.weight"], conv_proj_type, [conv_proj_out, n_embd])
 
     mapped = {src for _, src, _, _ in plan}
     extra = sorted(set(index.entries.keys()) - mapped)
@@ -560,18 +563,20 @@ def convert_dflash2(
     outtype: str = "q4_0",
     selector_type: str = "bf16",
     fc_type: str | None = None,
+    conv_proj_type: str | None = None,
     quiet: bool = False,
 ) -> None:
     backbone_ggml, file_type = OUTTYPE_TO_GGML[outtype]
     selector_ggml = SELECTOR_TO_GGML[selector_type]
-    fc_ggml = OUTTYPE_TO_GGML[fc_type][0] if fc_type is not None else backbone_ggml
+    fc_ggml = OUTTYPE_TO_GGML[fc_type][0] if fc_type is not None else GGML_TYPE_BF16
+    conv_proj_ggml = OUTTYPE_TO_GGML[conv_proj_type][0] if conv_proj_type is not None else GGML_TYPE_BF16
 
     with open(model_dir / "config.json", "r", encoding="utf-8") as f:
         config = json.load(f)
 
     index = SafetensorsIndex(model_dir)
     kvs = build_metadata_kvs(config, model_dir.name, file_type)
-    plan = build_tensor_plan(config, index, backbone_ggml, selector_ggml, fc_ggml)
+    plan = build_tensor_plan(config, index, backbone_ggml, selector_ggml, fc_ggml, conv_proj_ggml)
 
     # Compute aligned tensor offsets
     offsets: list[int] = []
@@ -778,7 +783,7 @@ def _run_self_test() -> None:
             f.write(hdr_bytes)
             f.write(blob)
 
-        def _parse_gguf_kvs(buf: bytes) -> dict[str, Any]:
+        def _parse_gguf_header(buf: bytes) -> tuple[dict[str, Any], dict[str, int]]:
             assert buf[:4] == GGUF_MAGIC
             ver, n_t, n_kv = struct.unpack_from("<IQQ", buf, 4)
             assert ver == 3 and n_t == 81
@@ -807,19 +812,32 @@ def _run_self_test() -> None:
                         raise AssertionError(f"unexpected array elem type {et}")
                 else:
                     raise AssertionError(f"unexpected kv type {vt}")
-            return parsed
+            tensor_types: dict[str, int] = {}
+            for _ in range(n_t):
+                nlen = struct.unpack_from("<Q", buf, pos)[0]; pos += 8
+                tname = buf[pos:pos + nlen].decode("utf-8"); pos += nlen
+                ndims = struct.unpack_from("<I", buf, pos)[0]; pos += 4
+                pos += 8 * ndims
+                ttype = struct.unpack_from("<I", buf, pos)[0]; pos += 4
+                pos += 8  # offset
+                tensor_types[tname] = ttype
+            return parsed, tensor_types
 
         for ot in ("q4_0", "q8_0", "bf16"):
             out = root / f"draft-{ot}.gguf"
             convert_dflash2(root, out, outtype=ot, selector_type="bf16", quiet=True)
             data = out.read_bytes()
             assert len(data) % GGUF_DEFAULT_ALIGNMENT == 0
-            kvs = _parse_gguf_kvs(data)
+            kvs, ttypes = _parse_gguf_header(data)
             assert kvs["dflash.target_layers"] == [1, 11, 20, 30, 40]
             assert kvs["dflash.attention.sliding_window_pattern"] == [True, True, True, True, False]
             assert kvs["dflash.attention.rope_pattern"] == [True, True, True, True, False]
             assert kvs["dflash.tap_mode"] == "block_readout"
             assert kvs["tokenizer.ggml.mask_token_id"] == 99
+            assert ttypes["fc.weight"] == GGML_TYPE_BF16
+            assert ttypes["blk.0.attn_conv_proj.weight"] == GGML_TYPE_BF16
+            assert ttypes["blk.0.ffn_conv_proj.weight"] == GGML_TYPE_BF16
+            assert ttypes["blk.0.attn_q.weight"] == OUTTYPE_TO_GGML[ot][0]
 
         # Verify invalid mask_token_id >= vocab_size is rejected
         bad_cfg = json.loads((root / "config.json").read_text(encoding="utf-8"))
@@ -841,7 +859,9 @@ def main() -> int:
     ap.add_argument("--selector-type", choices=("bf16", "q8_0", "f32"), default="bf16",
                     help="Selector codebook storage type (default: bf16; q8_0 enables fused CUDA selector pack)")
     ap.add_argument("--fc-type", choices=("q4_0", "q8_0", "bf16"), default=None,
-                    help="Optional override type for fc.weight (default: same as --outtype)")
+                    help="Optional override type for fc.weight (default: bf16)")
+    ap.add_argument("--conv-proj-type", choices=("q4_0", "q8_0", "bf16"), default=None,
+                    help="Optional override type for *_conv_proj.weight (default: bf16)")
     ap.add_argument("--quiet", action="store_true")
     ap.add_argument("--self-test", action="store_true", help="Run built-in conversion self-test and exit")
     args = ap.parse_args()
@@ -858,6 +878,7 @@ def main() -> int:
         outtype=args.outtype,
         selector_type=args.selector_type,
         fc_type=args.fc_type,
+        conv_proj_type=args.conv_proj_type,
         quiet=args.quiet,
     )
     return 0

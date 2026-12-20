@@ -1405,9 +1405,9 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
 
     const int32_t * target_layer_ids   = nullptr; // model_dft's extract layer indices
     uint32_t        target_layer_ids_n = 0;
-    std::vector<int32_t> target_layer_ids_eff;    // diagnostic shifted copy when LLAMA_NANO_TAP_SHIFT != 0
     int32_t         n_layer_tgt        = 0;       // extract id == n_layer_tgt -> pre-final-norm state (nextn or layer_inp[n_layer])
     bool            use_layer_inp_final = false;  // extract id == n_layer_tgt via layer_inp[n_layer] instead of nextn
+    bool            is_nemochonk_tgt    = false;  // target model is general.architecture == "nemochonk"
 
     // (upstream 2cbca389f injects the target features from the target's device buffer through common_batch
     //  add_embd_row; this tree's DFlash drafter feeds llama_batch host copies, so that path is not ported)
@@ -1467,9 +1467,14 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
                         __func__, arch_buf, selector_top_k);
             }
         }
+        char tgt_arch_buf[64] = {};
+        is_nemochonk_tgt =
+                llama_model_meta_val_str(model_tgt, "general.architecture", tgt_arch_buf, sizeof(tgt_arch_buf)) >= 0 &&
+                std::strcmp(tgt_arch_buf, "nemochonk") == 0;
         dflash2_rng.resize(n_seq);
         dflash2_seed.assign(n_seq, -1);
-        if (const char * env = getenv("LLAMA_DSPINE_NUCLEUS"); is_dflash2 && (env ? atoi(env) != 0 : this->params.dflash2_tune)) {
+        if (const char * env = getenv("LLAMA_DSPINE_NUCLEUS");
+                is_dflash2 && (env ? atoi(env) != 0 : (this->params.dflash2_tune || is_nemochonk_tgt))) {
             dspine_nucleus = true;
         }
         if (const char * env = getenv("LLAMA_SPEC_TREE_DSPINE"); is_dflash2 && env && atoi(env) != 0 && common_spec_tree_paths() > 0) {
@@ -1797,41 +1802,13 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
 
         // turn on extraction of the target layers' input embeddings
         // (Inkling2 DSpark: id n_layer_tgt is the final normed state, layer input index n_layer of the target graph;
-        //  NemoChonk with tap_mode="block_readout": t_h_nextn is post-output_norm for built-in MTP, while
-        //  layer_inp[n_layer] is the pre-RMSNorm wide-residual readout after the final trunk block, which also
-        //  keeps device-side injection active)
-        char tgt_arch_buf[64] = {};
-        const bool is_nemochonk_tgt =
-                llama_model_meta_val_str(model_tgt, "general.architecture", tgt_arch_buf, sizeof(tgt_arch_buf)) >= 0 &&
-                std::strcmp(tgt_arch_buf, "nemochonk") == 0;
+        //  NemoChonk DFlash2: layer_inp[il] is the pre-attention normed stream read and layer_inp[n_layer] is
+        //  the final normed readout, keeping all taps on layer_inp so device-side injection stays active)
         char tap_mode_buf[64] = {};
-        const bool has_tap_mode =
-                llama_model_meta_val_str(model_dft, "dflash.tap_mode", tap_mode_buf, sizeof(tap_mode_buf)) >= 0;
-        const bool tap_block_readout = has_tap_mode && std::strcmp(tap_mode_buf, "block_readout") == 0;
-        if (is_nemochonk_tgt && is_dflash2 && !has_tap_mode) {
-            LOG_WRN("%s: DFlash2 on nemochonk target has no dflash.tap_mode metadata; "
-                    "using legacy post-norm final tap (set dflash.tap_mode=\"block_readout\" for pre-RMSNorm readout)\n",
-                    __func__);
-        }
-        use_layer_inp_final = has_rnn_context || (is_nemochonk_tgt && tap_block_readout);
-
-        if (is_nemochonk_tgt && is_dflash2) {
-            const char * shift_e = std::getenv("LLAMA_NANO_TAP_SHIFT");
-            const int32_t tap_shift = (shift_e && *shift_e) ? std::atoi(shift_e) : 0;
-            if (tap_shift != 0) {
-                target_layer_ids_eff.resize(target_layer_ids_n);
-                std::string shifted_str;
-                for (uint32_t k = 0; k < target_layer_ids_n; ++k) {
-                    const int32_t sid = std::max<int32_t>(0, std::min<int32_t>(n_layer_tgt, target_layer_ids[k] + tap_shift));
-                    target_layer_ids_eff[k] = sid;
-                    if (k > 0) { shifted_str += ", "; }
-                    shifted_str += std::to_string(sid);
-                }
-                target_layer_ids = target_layer_ids_eff.data();
-                LOG_WRN("%s: [NANO-TAP] LLAMA_NANO_TAP_SHIFT=%d active: extract_layers = [%s]\n",
-                        __func__, (int) tap_shift, shifted_str.c_str());
-            }
-        }
+        const bool tap_block_readout =
+                llama_model_meta_val_str(model_dft, "dflash.tap_mode", tap_mode_buf, sizeof(tap_mode_buf)) >= 0 &&
+                std::strcmp(tap_mode_buf, "block_readout") == 0;
+        use_layer_inp_final = has_rnn_context || (is_nemochonk_tgt && (is_dflash2 || tap_block_readout));
 
         bool all_layer_inp_ascending = target_layer_ids_n > 0;
         for (uint32_t k = 0; k < target_layer_ids_n; ++k) {
@@ -2544,11 +2521,63 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
             batch_rnn.clear();
         }
 
-        // build one batch holding every drafting sequence's noise block into a single decode)
-        // record where each block starts and its size
+        // build one batch holding every drafting sequence's noise block into a single decode
+        // record where each block starts, its size, and each sequence's emitted draft cap
         std::vector<int32_t> i_block_beg(n_seq, -1);
         std::vector<int32_t> n_block    (n_seq,  0);
+        std::vector<int32_t> n_draft_seq(n_seq,  0);
         std::vector<int32_t> n_ctx_seq  (n_seq,  0);
+
+        // Non-causal DFlash2 models are trained with bidirectional attention across a full block_size noise block:
+        // truncating the noise block when n_max < block_size - 1 degrades early-position acceptance. Decode the
+        // full trained block_size while slicing the LM head & selector to only the first walk_max emitted slots.
+        // Default ON for NemoChonk targets (kill switch: LLAMA_DFLASH2_FULL_BLOCK=0); opt-in (=1) for other
+        // non-causal DFlash2 targets so existing Qwen4/DSpine paths remain untouched.
+        static const int full_block_env = [] {
+            const char * e = std::getenv("LLAMA_DFLASH2_FULL_BLOCK");
+            if (e == nullptr || *e == '\0') {
+                return -1;
+            }
+            return std::atoi(e) != 0 ? 1 : 0;
+        }();
+        const bool full_block_on = full_block_env >= 0 ? (full_block_env != 0) : is_nemochonk_tgt;
+        bool use_full_block = false;
+        if (full_block_on && is_dflash2 && !causal_attn && !has_rnn_context && block_size > 2) {
+            int32_t n_drafting = 0;
+            bool fits_ctx    = true;
+            bool any_shorter = false;
+            const int32_t n_ctx_dft = (int32_t) llama_n_ctx_seq(ctx_dft);
+            for (llama_seq_id s = 0; s < (llama_seq_id) n_seq; ++s) {
+                const auto & dp = dparams[s];
+                if (!dp.drafting) {
+                    continue;
+                }
+                n_drafting++;
+                const llama_pos pos_max_tgt = llama_memory_seq_pos_max(llama_get_memory(params.ctx_tgt), s);
+                int32_t n_s = pos_max_tgt >= 0 ? (int32_t) pos_max_tgt + 1 : (int32_t) dp.pos0;
+                if (common_spec_tree_any() && (int32_t) dp.pos0 > n_s &&
+                        tree_dspine && llama_memory_seq_pos_max(llama_get_memory(params.ctx_dft), s) >= n_s) {
+                    n_s = (int32_t) dp.pos0;
+                }
+                if (n_s + block_size > n_ctx_dft) {
+                    fits_ctx = false;
+                    break;
+                }
+                int32_t nd = params.n_max;
+                if (dspine_adapt) {
+                    nd = std::max(std::min(dspine_adapt_ctrl[s].cur, params.n_max), std::min(params.n_min, params.n_max));
+                }
+                if (nd < block_size - 1) {
+                    any_shorter = true;
+                }
+            }
+            const int64_t total_tok = (int64_t) n_drafting * (int64_t) block_size;
+            if (n_drafting > 0 && fits_ctx && any_shorter &&
+                    total_tok <= (int64_t) llama_n_batch(ctx_dft) &&
+                    total_tok <= (int64_t) llama_n_ubatch(ctx_dft)) {
+                use_full_block = true;
+            }
+        }
 
         // INKDEPTH: one drafting seq on the sampled walk -> walk W (picked between rounds), keep n chosen after the walk
         int32_t idp_walk = 0;
@@ -2676,7 +2705,10 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
                 continue;
             }
 
-            const int32_t n_block_tokens = n_draft + (is_dspark && sample_from_anchor ? 0 : 1);
+            n_draft_seq[seq_id] = n_draft;
+            const int32_t n_block_tokens = use_full_block
+                    ? block_size
+                    : (n_draft + (is_dspark && sample_from_anchor ? 0 : 1));
             i_block_beg[seq_id] = batch.n_tokens;
             n_block    [seq_id] = n_block_tokens;
             for (int32_t i = 0; i < n_block_tokens; ++i) {
@@ -2686,6 +2718,24 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
 
         if ((has_rnn_context ? batch_rnn.size() : batch.n_tokens) == 0) {
             return;
+        }
+        if (!has_rnn_context && is_dflash2) {
+            int32_t walk_max = 0;
+            if (use_full_block) {
+                for (llama_seq_id s = 0; s < (llama_seq_id) n_seq; ++s) {
+                    if (i_block_beg[s] >= 0) {
+                        walk_max = std::max(walk_max, n_draft_seq[s]);
+                    }
+                }
+                walk_max = std::max<int32_t>(1, std::min<int32_t>(walk_max, block_size - 1));
+                static std::atomic<bool> logged_fb{false};
+                if (!logged_fb.exchange(true, std::memory_order_relaxed)) {
+                    LOG_INF("%s: [DFLASH2-FULL-BLOCK] ENGAGED: decoding full %d-token bidirectional block "
+                            "while scoring/emitting %d draft position(s) (LLAMA_DFLASH2_FULL_BLOCK=0 disables)\n",
+                            __func__, (int) block_size, (int) walk_max);
+                }
+            }
+            llama_set_dspark_walk(ctx_dft, walk_max);
         }
         if (is_mrope && !has_rnn_context && batch.n_tokens > 0) {
             const int32_t nt = batch.n_tokens;
@@ -2822,6 +2872,9 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
         // decode all sequence's noise block in a single batch
         int ret = has_rnn_context ? llama_process(ctx_dft, LLAMA_PROCESS_TYPE_DECODE, batch_rnn.get())
                                   : llama_decode(ctx_dft, batch);
+        if (!has_rnn_context && is_dflash2) {
+            llama_set_dspark_walk(ctx_dft, 0);
+        }
         if (ret != 0) {
             LOG_WRN("%s: llama_decode returned %d\n", __func__, ret);
             return;
@@ -2959,7 +3012,7 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
                     }
                 }
 
-                int32_t n_pos = (is_dflash2 ? n_block_tokens : params.n_max + 1) - 1;
+                int32_t n_pos = is_dflash2 ? std::min(n_draft_seq[seq_id], n_block_tokens - 1) : params.n_max;
                 if (aw_on) {
                     // the width comes from past rounds only; the walk stops there, so no slot past it is drawn
                     n_pos = std::min(n_pos, aw_width[seq_id]);
@@ -9627,9 +9680,11 @@ common_speculative_init_result::common_speculative_init_result(
 
         pimpl->model.reset(model_dft);
 
-        // Inkling2 DSpark decodes and outputs a full block per sequence, whatever the draft depth
+        // Inkling2 DSpark and full-block DFlash2 decode a full block per sequence, whatever the draft depth
         char rank_meta[32] = {};
-        if (llama_model_meta_val_str(model_dft, "dflash.dspark.markov_rank", rank_meta, sizeof(rank_meta)) >= 0) {
+        const bool is_dspark_rnn  = llama_model_meta_val_str(model_dft, "dflash.dspark.markov_rank", rank_meta, sizeof(rank_meta)) >= 0;
+        const bool is_dflash2_sel = llama_model_dflash_selector_top_k(model_dft) > 0;
+        if (is_dspark_rnn || is_dflash2_sel) {
             char block_meta[32] = {};
             llama_model_meta_val_str(model_dft, "dflash.block_size", block_meta, sizeof(block_meta));
             const uint32_t block = (uint32_t) std::max(1, std::atoi(block_meta));
