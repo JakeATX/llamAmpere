@@ -3625,10 +3625,20 @@ common_init_result::common_init_result(common_params & params, bool model_only, 
         // LLAMA_UB_CEILING wins in either direction (lowering only here; raising is the table's job), LLAMA_NANO_UB_DEFAULT=0 and explicit -ub keep theirs.
         const char * nub = getenv("LLAMA_NANO_UB_DEFAULT");
         const bool nano_off = nub && nub[0] && atoi(nub) == 0; // exact rollback: the whole Nano post-load adjustment is off, ceilings included
+        const char * nano_b1_env = getenv("LLAMA_NANO_B1_PREFILL");
+        const bool nano_b1_on = cparams.op_offload && nano_b1_env && nano_b1_env[0] && atoi(nano_b1_env) != 0;
         const int32_t uc_v = nano_ub_env();
         int32_t target = 0;
         if (!nano_off) {
-            target = uc_v > 0 ? uc_v : 1024;
+            if (uc_v > 0) {
+                target = uc_v;
+            } else if (!nano_b1_on) {
+                target = 1024;
+            }
+        }
+        if (nano_b1_on && !nano_off && uc_v <= 0) {
+            LOG_INF("%s: [NANOUB] LLAMA_NANO_B1_PREFILL=1: keeping dynamic ub ceiling %d (layer-major prefill preserves full decode MoE cache)\n",
+                    __func__, cparams.n_ubatch);
         }
         if (uc_v > 0 && !nano_off) {
             params.n_ubatch_cap_src = "LLAMA_UB_CEILING"; // the effective source, even when nothing changes

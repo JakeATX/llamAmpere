@@ -1096,6 +1096,7 @@ private:
     uint32_t ink_stream_rows_max = 0; // largest ubatch run while armed
     int      ink_stream_fails = 0;    // arm failures in a row; at 2 the streamer stops trying
     bool     ink_rows_cap = false;    // Inkling with host experts: prompt rows stay at 512 unless the streamer is armed
+    bool     nano_b1_cap  = false;    // Nano with LLAMA_NANO_B1_PREFILL=1: keep full decode MoE cache at -ub 2048/4096
     // fork (CACHELOAN): after a streamed prompt, decode keeps a small reserve and the MoE cache takes the rest of the card
     bool     ink_loan       = false;  // LLAMA_INK_CACHE_LOAN=0 = off
     bool     ink_loan_grown = false;  // the cache holds the loan (sized from free VRAM at the small reserve)
@@ -1373,7 +1374,13 @@ private:
     bool b1_kv_scratch_bind(int32_t l0, int32_t l1, bool preflight = false);
 
     bool b1_off_logged = false; // the once-per-context note on why B1 is not used was printed
-    bool b1_mc_suspended = false; // this call freed the MoE expert cache's pool (made again in b1_end)
+    bool b1_mc_suspended = false; // this call freed the scheduler MoE expert cache's pool (made again in b1_end)
+    bool b1_ctx_moe_suspended = false; // this call suspended the context MoE cache for layer-major prefill (resumed in b1_cache_resume)
+    bool b1_ctx_moe_resume_pending = false; // retry context MoE cache resume on next eligible boundary if an earlier resume stepped down/failed
+    uint32_t b1_ctx_moe_retry_ctr = 0;
+    size_t b1_ctx_moe_orig_size = 0; // original context MoE cache size before B1 suspension
+    void b1_trim_gpu_pools();
+    void b1_cache_resume_pending(uint32_t n_tokens_all);
     struct {
         bool          active = false;   // the graph being built is a B1 graph (memory already applied)
         int32_t       il0    = 0;

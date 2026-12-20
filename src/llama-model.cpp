@@ -4332,11 +4332,16 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
 
     // [B1] remember where the expert tensors live in the files, so the layer-major prefill can copy borrowed resident
     // experts back from there (the loader closes its files when it returns)
-    if (const char * e = getenv("LLAMA_B1"); e && atoi(e) != 0) {
+    const char * b1_env_load = getenv("LLAMA_B1");
+    const char * nano_b1_env_load = getenv("LLAMA_NANO_B1_PREFILL");
+    const bool want_b1_src = (b1_env_load && atoi(b1_env_load) != 0) ||
+            (arch == LLM_ARCH_NEMOCHONK && nano_b1_env_load && atoi(nano_b1_env_load) != 0);
+    if (want_b1_src) {
 #ifndef _WIN32
         std::map<uint16_t, int> fd_of;
         for (const auto & [name, w] : ml.weights_map) {
-            if (name.find("_exps") == std::string::npos) {
+            if (name.find("_exps") == std::string::npos ||
+                    (arch == LLM_ARCH_NEMOCHONK && name.find("_exps_perm") != std::string::npos)) {
                 continue;
             }
             auto it = fd_of.find(w.idx);
