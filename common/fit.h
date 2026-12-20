@@ -60,6 +60,8 @@ int32_t common_fit_prompt_cache_ram_mib(uint64_t total, uint64_t available,
 struct common_moe_cache_params;
 
 const char * common_moe_cache_tensor_override_pattern();
+const char * common_moe_cache_all_exps_override_pattern();
+bool         common_fit_should_offload_hot_exps(int64_t cold_only_surplus, int64_t all_exps_surplus);
 
 struct common_moe_cache_fit_device_input {
     int physical_device = -1;

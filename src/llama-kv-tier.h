@@ -372,6 +372,19 @@ static inline int64_t llama_kv_tier_default_host_floor_mib(int64_t total_ram_byt
     return std::max<int64_t>(kFloorMinMib, std::min<int64_t>(kFloorHighMib, total_mib / 16));
 }
 
+// GH #237: the eager pinned-host-master paths (explicit QSA --kv-gpu-tokens, LSA resident) used a hard 5 GiB
+// free-RAM floor, which is stricter than the tiered Stage 2 floor above and made `--kv-tier off` unbootable on a
+// 32 GiB host. Both now use ONE rule: LLAMA_KV_TIER_HOST_FLOOR_MIB if set (clamped to >= 1,024 MiB), else the
+// total-RAM-scaled default above. Pure helper; `source_out` (optional) is 0 = scaled/default, 1 = env override.
+static inline int64_t llama_kv_resident_host_floor_bytes(int64_t total_ram_bytes, int64_t env_override_mib, int * source_out = nullptr) {
+    if (env_override_mib >= 0) {
+        if (source_out) { *source_out = 1; }
+        return std::max<int64_t>(1024, env_override_mib) << 20;
+    }
+    if (source_out) { *source_out = 0; }
+    return llama_kv_tier_default_host_floor_mib(total_ram_bytes) << 20;
+}
+
 // Decide whether LLAMA_KV_TIER=auto should engage on a physical GPU device:
 // - Engage when a sub-context GPU KV cap is active (e.g. QSA 32K GPU page cache at 262K ctx).
 // - Otherwise engage ONLY when full requested KV bytes (body + exact rings) exceed available VRAM
@@ -1553,6 +1566,7 @@ struct llama_kv_tier_config {
     int64_t  hysteresis_mib   = 256;   // LLAMA_KV_TIER_HYSTERESIS_MIB (default 256 MiB)
     int64_t  quantum_mib      = 32;    // LLAMA_KV_TIER_QUANTUM_MIB (default 32 MiB/step)
     int64_t  host_floor_mib   = 5120;  // LLAMA_KV_TIER_HOST_FLOOR_MIB (default 5 GiB)
+    bool     host_floor_env   = false; // true when LLAMA_KV_TIER_HOST_FLOOR_MIB was set (log source)
     int64_t  reserve_mib      = 1024;  // LLAMA_KV_TIER_RESERVE_MIB (default 1,024 MiB)
     bool     headless         = false; // LLAMA_KV_TIER_HEADLESS=1
 };
@@ -1691,6 +1705,26 @@ int64_t llama_kv_tier_host_mem_total();
 // other than INT64_MIN (e.g., -1) injects an unreadable/unknown host RAM result (fails closed!).
 bool llama_kv_tier_try_reserve_host_ram(int64_t bytes, int64_t floor_bytes, int64_t host_avail_override = INT64_MIN);
 void llama_kv_tier_release_host_ram(int64_t bytes);
+
+// GH #237: the resident (pinned host master) KV paths admit through ONE function: the scaled floor
+// (llama_kv_resident_host_floor_bytes: 2 GiB on a 32 GiB host, LLAMA_KV_TIER_HOST_FLOOR_MIB overrides) plus a
+// process-wide reservation, so two contexts built at the same time cannot both spend the same free RAM.
+// The guard releases what it reserved when the constructor ends (allocated, or any throw).
+struct llama_kv_resident_host_guard {
+    int64_t reserved = 0;
+    llama_kv_resident_host_guard() = default;
+    llama_kv_resident_host_guard(const llama_kv_resident_host_guard &) = delete;
+    llama_kv_resident_host_guard & operator=(const llama_kv_resident_host_guard &) = delete;
+    ~llama_kv_resident_host_guard() { if (reserved > 0) { llama_kv_tier_release_host_ram(reserved); } }
+};
+int64_t llama_kv_resident_host_floor_now();
+// true = admitted (reserved in `g`; host RAM unknown also admits, recorded) or false = floor veto. Measure, floor
+// compare and reservation happen under one mutex.
+// host_avail_override / floor_override are for tests (INT64_MIN / -1 = live / production floor).
+bool llama_kv_resident_host_admit(int64_t bytes, llama_kv_resident_host_guard & g,
+        int64_t host_avail_override = INT64_MIN, int64_t floor_override = -1);
+// give back part of what `g` reserved (a provisional LSA-auto pick that was not used)
+void llama_kv_resident_host_release(int64_t bytes, llama_kv_resident_host_guard & g);
 
 // Query whether the device supports CUDA VMM tiered buffers, and build a single-device buffer type.
 // Designed to compose cleanly with Phase 1's ggml_backend_meta_buffer_type_from_simple once merged.

@@ -296,6 +296,14 @@ const char * common_moe_cache_tensor_override_pattern() {
     return "blk\\.\\d+\\.ffn_(up|down|gate_up|gate)_(ch|)exps(_cold)?\\.";
 }
 
+const char * common_moe_cache_all_exps_override_pattern() {
+    return "blk\\.\\d+\\.ffn_(up|down|gate_up|gate)_(ch|)exps(_hot|_cold)?\\.";
+}
+
+bool common_fit_should_offload_hot_exps(int64_t cold_only_surplus, int64_t all_exps_surplus) {
+    return cold_only_surplus <= 0 && all_exps_surplus > cold_only_surplus;
+}
+
 common_fit_vram_layer_result common_fit_vram_layer_step(uint32_t delta, int64_t low, int64_t high, int64_t target, int64_t free_bytes) {
     if (free_bytes < 0 || low > free_bytes) {
         return {COMMON_PARAMS_FIT_STATUS_NO_ROOM, 0};
@@ -2393,9 +2401,6 @@ static void common_params_fit_impl(
                 (!mparams->tensor_buft_overrides || !mparams->tensor_buft_overrides[0].pattern)) {
             const uint32_t saved_ctx = cparams->n_ctx;
             ggml_backend_buffer_type_t cpu_buft = ggml_backend_cpu_buffer_type();
-            tensor_buft_overrides[0] = {common_moe_cache_tensor_override_pattern(), cpu_buft};
-            tensor_buft_overrides[1] = {nullptr, nullptr};
-            mparams->tensor_buft_overrides = tensor_buft_overrides;
 
             auto probe_ep2_ctx = [&](uint32_t cand_ctx, int64_t & left_min_out) -> bool {
                 cparams->n_ctx = cand_ctx;
@@ -2413,19 +2418,33 @@ static void common_params_fit_impl(
                 return ok;
             };
 
+            auto run_ep2_fit_pass = [&](const char * pattern, int64_t & left_min_out) -> bool {
+                cparams->n_ctx = saved_ctx;
+                tensor_buft_overrides[0] = {pattern, cpu_buft};
+                tensor_buft_overrides[1] = {nullptr, nullptr};
+                mparams->tensor_buft_overrides = tensor_buft_overrides;
+
+                const uint32_t want_ctx = n_ctx_auto ? n_ctx_max : saved_ctx;
+                bool fits = probe_ep2_ctx(want_ctx, left_min_out);
+                if (!fits && n_ctx_auto && n_ctx_min != UINT32_MAX && n_ctx_max > n_ctx_min_total) {
+                    const uint32_t align = std::max<uint32_t>(1, 1024u * n_streams);
+                    if (probe_ep2_ctx(n_ctx_min_total, left_min_out)) {
+                        const uint32_t best_ctx = common_fit_ctx_binary_search(
+                            n_ctx_min_total, n_ctx_max, align,
+                            [&](uint32_t cand) { int64_t lm = 0; return probe_ep2_ctx(cand, lm); },
+                            /*hi_known_fail=*/true);
+                        fits = probe_ep2_ctx(best_ctx, left_min_out);
+                    }
+                }
+                return fits;
+            };
+
             LOG_TRC("%s: [EP2] tensor split: testing fit with routed experts in system memory:\n", __func__);
             int64_t left_min = 0;
-            const uint32_t want_ctx = n_ctx_auto ? n_ctx_max : saved_ctx;
-            bool fits_dense = probe_ep2_ctx(want_ctx, left_min);
-            if (!fits_dense && n_ctx_auto && n_ctx_min != UINT32_MAX && n_ctx_max > n_ctx_min_total) {
-                const uint32_t align = std::max<uint32_t>(1, 1024u * n_streams);
-                if (probe_ep2_ctx(n_ctx_min_total, left_min)) {
-                    const uint32_t best_ctx = common_fit_ctx_binary_search(
-                        n_ctx_min_total, n_ctx_max, align,
-                        [&](uint32_t cand) { int64_t lm = 0; return probe_ep2_ctx(cand, lm); },
-                        /*hi_known_fail=*/true);
-                    fits_dense = probe_ep2_ctx(best_ctx, left_min);
-                }
+            bool fits_dense = run_ep2_fit_pass(common_moe_cache_tensor_override_pattern(), left_min);
+            if (!fits_dense) {
+                LOG_TRC("%s: [EP2] tensor split: cold-only offload did not fit; retrying with hot+cold routed experts in system memory:\n", __func__);
+                fits_dense = run_ep2_fit_pass(common_moe_cache_all_exps_override_pattern(), left_min);
             }
             if (fits_dense) {
                 LOG_INF("%s: [EP2] tensor split fit: dense backbone + KV fit at ctx %" PRIu32 " on both cards (%" PRId64
@@ -2507,6 +2526,10 @@ static void common_params_fit_impl(
     //   - for a dense model simply fill full layers, giving each device a contiguous slice of the model
     //   - for a MoE model, same as dense model but with all MoE tensors in system memory
 
+    // [B2] On static 2-bucket models, keep _exps_hot. GPU-resident whenever it fits; fall back to offloading
+    // both _exps_hot. and _exps_cold. when offloading _exps_cold. alone still exceeds device VRAM.
+    bool offload_hot_exps = false;
+
     // utility function that returns a static C string matching the tensors for a specific layer index and layer fraction:
     auto get_overflow_pattern = [&](const size_t il, const common_layer_fraction_t lf) -> const char * {
         constexpr size_t n_strings = 1000;
@@ -2536,6 +2559,13 @@ static void common_params_fit_impl(
                 return patterns[il].c_str();
             }
             case LAYER_FRACTION_MOE: {
+                if (offload_hot_exps) {
+                    static std::array<std::string, n_strings> patterns_all;
+                    if (patterns_all[il].empty()) {
+                        patterns_all[il] = "blk\\." + std::to_string(il) + "\\.ffn_(up|down|gate_up|gate)_(ch|)exps(_hot|_cold)?\\.";
+                    }
+                    return patterns_all[il].c_str();
+                }
                 static std::array<std::string, n_strings> patterns;
                 if (patterns[il].empty()) {
                     patterns[il] = "blk\\." + std::to_string(il) + "\\.ffn_(up|down|gate_up|gate)_(ch|)exps(_cold)?\\.";
@@ -2681,7 +2711,10 @@ static void common_params_fit_impl(
             }
         }
         candidate.tensor_split = split;
-        overrides[0] = {common_moe_cache_tensor_override_pattern(), ggml_backend_cpu_buffer_type()};
+        overrides[0] = {
+            offload_hot_exps ? common_moe_cache_all_exps_override_pattern() : common_moe_cache_tensor_override_pattern(),
+            ggml_backend_cpu_buffer_type()
+        };
         overrides[1] = {nullptr, nullptr};
         candidate.tensor_buft_overrides = overrides;
         candidate.use_extra_bufts = false;
@@ -2729,26 +2762,41 @@ static void common_params_fit_impl(
     int64_t global_surplus_cpu_moe = 0;
     if (hp_nex > 0) {
         ggml_backend_buffer_type_t cpu_buft = ggml_backend_cpu_buffer_type();
-        tensor_buft_overrides[0] = {common_moe_cache_tensor_override_pattern(), cpu_buft};
-        tensor_buft_overrides[1] = {nullptr, nullptr};
-        mparams->tensor_buft_overrides = tensor_buft_overrides;
+        auto probe_cpu_moe_surplus = [&](const char * pattern) -> int64_t {
+            tensor_buft_overrides[0] = {pattern, cpu_buft};
+            tensor_buft_overrides[1] = {nullptr, nullptr};
+            mparams->tensor_buft_overrides = tensor_buft_overrides;
+
+            llama_context_params cparams_cpu_moe = *cparams;
+            apply_inkling_op_offload(*mparams, cparams_cpu_moe);
+            dmds_t dmds_cpu_moe = common_get_device_memory_data_impl(
+                paths_model, mparams, &cparams_cpu_moe, devs, hp_ngl, hp_nsk, hp_nct, hp_nex, log_level);
+            add_extra_memory(dmds_cpu_moe);
+
+            int64_t surplus = 0;
+            for (size_t id = 0; id < nd; id++) {
+                if (dmds_cpu_moe[id].free < 0 || (surplus > 0 &&
+                    dmds_cpu_moe[id].free > INT64_MAX - surplus) ||
+                    dmds_cpu_moe[id].mb.total() > INT64_MAX) {
+                    throw common_params_fit_exception("device memory accounting exceeds the supported total size");
+                }
+                surplus += dmds_cpu_moe[id].free;
+                surplus = common_fit_vram_margin_surplus(surplus,
+                    {int64_t(dmds_cpu_moe[id].mb.total()), margins[id]});
+            }
+            return surplus;
+        };
 
         LOG_TRC("%s: getting device memory data with all MoE tensors moved to system memory:\n", __func__);
-        llama_context_params cparams_cpu_moe = *cparams;
-        apply_inkling_op_offload(*mparams, cparams_cpu_moe);
-        dmds_t dmds_cpu_moe = common_get_device_memory_data_impl(
-            paths_model, mparams, &cparams_cpu_moe, devs, hp_ngl, hp_nsk, hp_nct, hp_nex, log_level);
-        add_extra_memory(dmds_cpu_moe);
-
-        for (size_t id = 0; id < nd; id++) {
-            if (dmds_cpu_moe[id].free < 0 || (global_surplus_cpu_moe > 0 &&
-                dmds_cpu_moe[id].free > INT64_MAX - global_surplus_cpu_moe) ||
-                dmds_cpu_moe[id].mb.total() > INT64_MAX) {
-                throw common_params_fit_exception("device memory accounting exceeds the supported total size");
+        global_surplus_cpu_moe = probe_cpu_moe_surplus(common_moe_cache_tensor_override_pattern());
+        if (global_surplus_cpu_moe <= 0) {
+            const int64_t surplus_all = probe_cpu_moe_surplus(common_moe_cache_all_exps_override_pattern());
+            if (common_fit_should_offload_hot_exps(global_surplus_cpu_moe, surplus_all)) {
+                offload_hot_exps = true;
+                global_surplus_cpu_moe = surplus_all;
+                LOG_INF("%s: B2 2-bucket model: _exps_hot. exceeds VRAM; auto-fit will also offload _exps_hot. to host memory (surplus %" PRId64 " MiB)\n",
+                    __func__, global_surplus_cpu_moe / MiB);
             }
-            global_surplus_cpu_moe += dmds_cpu_moe[id].free;
-            global_surplus_cpu_moe = common_fit_vram_margin_surplus(global_surplus_cpu_moe,
-                {int64_t(dmds_cpu_moe[id].mb.total()), margins[id]});
         }
 
         if (global_surplus_cpu_moe > 0) {
@@ -3157,10 +3205,13 @@ static void common_params_fit_impl(
                     candidate.tensor_split = candidate_split.data();
 
                     // Per-layer overrides: evict the chosen layers' experts to CPU
+                    const char * soft_exps_regex = offload_hot_exps
+                        ? "\\.ffn_(up|down|gate|gate_up)_(ch|)exps(_hot|_cold)?\\."
+                        : LLM_FFN_EXPS_REGEX;
                     pattern_strings.clear();
                     int n_overrides = 0;
                     for (int i = 0; i < mid && n_overrides < (int)ntbo - 1; i++) {
-                        pattern_strings.push_back(llm_ffn_block_regex(order[i], LLM_FFN_EXPS_REGEX));
+                        pattern_strings.push_back(llm_ffn_block_regex(order[i], soft_exps_regex));
                         candidate_overrides[n_overrides++] = {pattern_strings.back().c_str(), ggml_backend_cpu_buffer_type()};
                     }
                     candidate_overrides[n_overrides] = {nullptr, nullptr};
@@ -3218,10 +3269,13 @@ static void common_params_fit_impl(
                     mparams->tensor_split = tensor_split;
 
                     // Generate final per-layer overrides
+                    const char * soft_exps_regex_final = offload_hot_exps
+                        ? "\\.ffn_(up|down|gate|gate_up)_(ch|)exps(_hot|_cold)?\\."
+                        : LLM_FFN_EXPS_REGEX;
                     pattern_strings.clear();
                     int n_overrides = 0;
                     for (int i = 0; i < best_n_evict && n_overrides < (int)ntbo - 1; i++) {
-                        pattern_strings.push_back(llm_ffn_block_regex(order[i], LLM_FFN_EXPS_REGEX));
+                        pattern_strings.push_back(llm_ffn_block_regex(order[i], soft_exps_regex_final));
                         tensor_buft_overrides[n_overrides++] = {pattern_strings.back().c_str(), ggml_backend_cpu_buffer_type()};
                     }
                     tensor_buft_overrides[n_overrides] = {nullptr, nullptr};

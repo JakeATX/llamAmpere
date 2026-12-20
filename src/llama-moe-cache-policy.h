@@ -232,22 +232,26 @@ std::vector<size_t> llama_moe_cache_plan_explicit_budgets(
 //     in ranks >= `rank_floor`, greedily from lowest weight upward while cumulative dropped weight share
 //     stays <= `budget` (e.g. 0.15 = bottom 15% of summed router weight).
 // Returns the number of dropped routes (`drop[j] = 1`).
-int llama_moe_ssd_skip_select(
+// Optional `prior_drop` (length `n_used`) marks routes already dropped by an earlier bucket on the same B2
+// split layer so the joint dropped weight share across both buckets stays <= `budget` and `rank_floor`
+// remains anchored to the original un-renormalized router weights.
+LLAMA_API int llama_moe_ssd_skip_select(
         const float   * weights,
         const uint8_t * fast,
         int             n_used,
         float           budget,
         int             rank_floor,
-        uint8_t       * drop);
+        uint8_t       * drop,
+        const uint8_t * prior_drop = nullptr);
 
 // Multi-token batch reconciliation & weight adjustment:
 //   - Runs `llama_moe_ssd_skip_select` per token.
 //   - If any expert dropped by token A is kept by another token B in the same decode batch, un-drops it for
-//     token A (zero extra SSD I/O since the expert is loaded anyway).
-//   - Writes `out_weights`: 0.0f for dropped routes; if `renorm` is true, rescales kept weights per token by
-//     `total / kept` (preserving summed weight); if `renorm` is false, leaves kept weights unscaled.
-// Returns total dropped routes remaining across the batch.
-int llama_moe_ssd_skip_reconcile_and_weights(
+//     token A (zero extra SSD I/O since the expert is loaded anyway). Masked negative IDs (< 0) are ignored.
+//   - Writes `out_weights`: 0.0f for dropped routes (both `drop` and optional `prior_drop`); if `renorm` is
+//     true, rescales kept weights per token once by `total / kept` from original `weights` (zero double-renorm).
+// Returns total dropped routes remaining in `drop` across the batch.
+LLAMA_API int llama_moe_ssd_skip_reconcile_and_weights(
         const int32_t * ids,
         const float   * weights,
         const uint8_t * fast,
@@ -257,4 +261,5 @@ int llama_moe_ssd_skip_reconcile_and_weights(
         int             rank_floor,
         bool            renorm,
         uint8_t       * drop,
-        float         * out_weights);
+        float         * out_weights,
+        const uint8_t * prior_drop = nullptr);

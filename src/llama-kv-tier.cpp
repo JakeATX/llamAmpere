@@ -173,7 +173,7 @@ const llama_kv_tier_config & llama_kv_tier_cfg() {
         // scaled down to 2 GiB on 32 GiB / 1.5 GiB on 16-24 GiB so Qwen4 cold tier composes with PINHOST).
         // Hard 1 GiB (1,024 MiB) minimum env clamp preserves host OOM safety.
         const int64_t def_host_floor_mib = llama_kv_tier_default_host_floor_mib(llama_kv_tier_host_mem_total());
-        c.host_floor_mib = env_i64("LLAMA_KV_TIER_HOST_FLOOR_MIB", def_host_floor_mib, 1024, kMaxMib);
+        c.host_floor_mib = env_i64("LLAMA_KV_TIER_HOST_FLOOR_MIB", def_host_floor_mib, 1024, kMaxMib, &c.host_floor_env);
         const char * hl  = std::getenv("LLAMA_KV_TIER_HEADLESS");
         c.headless       = llama_kv_tier_resolve_headless(hl, detect_linux_headless());
         const int64_t def_reserve_mib = c.headless ? 500 : 1024;
@@ -183,7 +183,28 @@ const llama_kv_tier_config & llama_kv_tier_cfg() {
     return cfg;
 }
 
+// TEST-ONLY (off unless set): LLAMA_TEST_HOST_TOTAL_MIB replaces the reported total RAM and LLAMA_TEST_HOST_AVAIL_MIB
+// CAPS the reported MemAvailable (never raises it), so a small-RAM host can be reproduced on a big one (GH #237).
+static int64_t kv_tier_test_env_bytes(const char * name) {
+    const int64_t mib = env_i64(name, -1, 0, 1ll << 20);
+    return mib >= 0 ? (mib << 20) : -1;
+}
+
+static int64_t llama_kv_tier_host_mem_total_real();
+static int64_t llama_kv_tier_host_mem_available_real();
+
 int64_t llama_kv_tier_host_mem_total() {
+    const int64_t t = kv_tier_test_env_bytes("LLAMA_TEST_HOST_TOTAL_MIB");
+    return t >= 0 ? t : llama_kv_tier_host_mem_total_real();
+}
+
+int64_t llama_kv_tier_host_mem_available() {
+    const int64_t real = llama_kv_tier_host_mem_available_real();
+    const int64_t cap  = kv_tier_test_env_bytes("LLAMA_TEST_HOST_AVAIL_MIB");
+    return (cap >= 0 && real >= 0) ? std::min(real, cap) : real;
+}
+
+static int64_t llama_kv_tier_host_mem_total_real() {
 #if defined(__linux__)
     std::ifstream f("/proc/meminfo");
     if (!f.is_open()) {
@@ -207,7 +228,7 @@ int64_t llama_kv_tier_host_mem_total() {
     return -1;
 }
 
-int64_t llama_kv_tier_host_mem_available() {
+static int64_t llama_kv_tier_host_mem_available_real() {
 #if defined(__linux__)
     std::ifstream f("/proc/meminfo");
     if (!f.is_open()) {
@@ -272,6 +293,39 @@ bool llama_kv_tier_try_reserve_host_ram(int64_t bytes, int64_t floor_bytes, int6
     }
     g_host_pinned_inflight += bytes;
     return true;
+}
+
+int64_t llama_kv_resident_host_floor_now() {
+    const auto & tc = llama_kv_tier_cfg();
+    return llama_kv_resident_host_floor_bytes(llama_kv_tier_host_mem_total(), tc.host_floor_env ? tc.host_floor_mib : -1);
+}
+
+bool llama_kv_resident_host_admit(int64_t bytes, llama_kv_resident_host_guard & g,
+        int64_t host_avail_override, int64_t floor_override) {
+    if (bytes <= 0) {
+        return true;
+    }
+    const int64_t floor_b = std::max<int64_t>(1ll << 30, floor_override >= 0 ? floor_override : llama_kv_resident_host_floor_now());
+    // measure, unknown-RAM handling, floor compare and reservation all under ONE mutex: a context that finished and
+    // released between another context's measurement and its reservation can no longer be double-counted
+    std::lock_guard<std::mutex> lock(g_host_admit_mutex);
+    const int64_t avail = (host_avail_override == INT64_MIN) ? llama_kv_tier_host_mem_available() : host_avail_override;
+    // unknown host RAM: the resident paths never refused on it (fail open), but the bytes are still recorded
+    if (avail >= 0 && avail - g_host_pinned_inflight - bytes < floor_b) {
+        return false;
+    }
+    g_host_pinned_inflight += bytes;
+    g.reserved += bytes;
+    return true;
+}
+
+void llama_kv_resident_host_release(int64_t bytes, llama_kv_resident_host_guard & g) {
+    bytes = std::min(bytes, g.reserved);
+    if (bytes <= 0) {
+        return;
+    }
+    g.reserved -= bytes;
+    llama_kv_tier_release_host_ram(bytes);
 }
 
 void llama_kv_tier_release_host_ram(int64_t bytes) {
@@ -1248,6 +1302,15 @@ bool llama_kv_tier_runtime::evaluate(
             if (!e.host_veto_warned) {
                 e.host_veto_warned = true;
                 LLAMA_LOG_WARN("%s: [KV-TIER] %s\n", __func__, dec.why.c_str());
+                if (llama_kv_tier_host_mem_available() < 0) {
+                    LLAMA_LOG_WARN("%s: [KV-TIER] host RAM availability cannot be read, so the cold-tier cutover is refused and Stage 1 can only "
+                            "grow to the VRAM cap (not --ctx-size). Freeing RAM or lowering LLAMA_KV_TIER_HOST_FLOOR_MIB does not help while "
+                            "the probe is unavailable: restore the memory probe (/proc/meminfo on Linux) or start with --kv-tier off\n", __func__);
+                } else {
+                    LLAMA_LOG_WARN("%s: [KV-TIER] if host RAM stays this low, Stage 1 can only grow to the VRAM cap, so context may stop "
+                            "growing there (not at --ctx-size); the cutover is retried when RAM recovers. Options: free host RAM, lower "
+                            "LLAMA_KV_TIER_HOST_FLOOR_MIB, or start with --kv-tier off while host RAM is free\n", __func__);
+                }
             }
             // R2-H1 + GH #233: Allow Stage 1 growth within the hard VRAM cap headroom
             // (relaxing an auto/default soft ceiling, while preserving explicit --kv-gpu-tokens caps)!

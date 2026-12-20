@@ -143,7 +143,6 @@ R"ARCHJSON(
         {"env": "LLAMA_KV_TIER_FAST_PATH", "off": "0", "why": "cache VMM probe and throttle steady-state KV-tier check (default ON in code; =0 kill switch)"}
       ],
       "apply_env": [
-        {"env": "GGML_CUDA_AIT_FUSE_ACT",     "value": "1",    "why": "fused SwiGLU, Add+RMSNorm+Mul, and GDN gated-norm with AIT/AIT5 activation prep (=0 kill switch)"},
         {"env": "GGML_CUDA_AIT_V8",           "value": "1",    "why": "warp-pair cp.async SMEM ring kernel for AIT3/AIT4 at NT=7..8, bit-exact (=0 kill switch)"},
         {"env": "GGML_CUDA_Q4P_EW",           "value": "1",    "why": "fused elementwise decode ops (=0 kill switch)"},
         {"env": "GGML_CUDA_Q8P",              "value": "1",    "why": "fast Q8_0 decode matvec (=0 kill switch)"},
@@ -174,7 +173,8 @@ R"ARCHJSON(
         {"env": "LLAMA_FIT_COUNT_SCRATCH",   "why": "FIT-SCRATCH: count the writing scratch in the fit (8dense may fall under 200K), gate pending"},
         {"env": "LLAMA_LSA_COMP_DROP",       "why": "BC-LSASMALL fix A (COMP=1 only), KLD gate pending"},
         {"env": "LLAMA_LSA_COMP_VAR",        "why": "BC-LSASMALL fix B (COMP=1 only), KLD gate pending"},
-        {"env": "GGML_CUDA_GDNG_FAST",       "why": "GDNGFAST: multi-row Q8_0 GDN gate kernel for T up to 32 (implies GGML_CUDA_Q8P_GDNG_KEEP), gate pending"}
+        {"env": "GGML_CUDA_GDNG_FAST",       "why": "GDNGFAST: multi-row Q8_0 GDN gate kernel for T up to 32 (implies GGML_CUDA_Q8P_GDNG_KEEP), gate pending"},
+        {"env": "GGML_CUDA_AIT_FUSE_ACT",    "why": "fused SwiGLU, Add+RMSNorm+Mul, and GDN gated-norm with AIT/AIT5 activation prep (off by default in v0.9.1 for 10/12 GB 27B byte-exactness; opt-in =1, bit-exact =2 in v0.9.2)"}
       ],
       "best": {
         "24g":   {"preset": "24dense", "args": "", "env": "", "file": "P76",
