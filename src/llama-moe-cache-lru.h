@@ -208,7 +208,9 @@ struct moe_cache_lru {
         if (n_tokens * (int64_t) n_used >= 3LL * (int64_t) n_expert) {
             return true;
         }
-        return n_tokens > 8 && (int64_t) n_uniq * 2 >= (int64_t) n_expert;
+        // wide-burst rule only for prefill-sized chunks: 9..64-row multi-user / speculative-verify decode batches on
+        // 128-expert models touch half the experts and must keep CRF updates and T2 promotion
+        return n_tokens > 64 && (int64_t) n_uniq * 2 >= (int64_t) n_expert;
     }
 
     void arc_sync_lengths_force() {
@@ -346,6 +348,12 @@ struct moe_cache_lru {
             else if (from == ARC_LIST_T2) { arc_t2_len--; }
             if (c == ARC_LIST_T1) { arc_t1_len++; }
             else if (c == ARC_LIST_T2) { arc_t2_len++; }
+        }
+        if (arc_enabled && c != ARC_LIST_FREE && key_of[s] >= 0 && (size_t) key_of[s] < arc_ghost_list.size() &&
+                arc_ghost_list[key_of[s]] != 0) {
+            // a key made resident outside plan() (prefetch_next, stage_window, run_rounds, kvtail) leaves its ghost list;
+            // otherwise verify_invariants() fails and the verify rollback/commit GGML_ASSERT aborts
+            arc_ghost_remove(key_of[s]);
         }
         if (from == c && s == (cold ? head[from] : tail[from])) {
             return;

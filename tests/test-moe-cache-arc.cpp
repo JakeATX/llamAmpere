@@ -750,12 +750,104 @@ static void test_idle_prefetch_invariants() {
     printf("[test_idle_prefetch] %s\n", buf);
 }
 
+// Regression test (MAJOR 1): a key evicted into B1/B2 and then made resident outside plan()
+// (prefetch_next, stage_window, run_rounds, kvtail) must be removed from its ghost list by move()
+// so verify_invariants() and verify rollback/commit never abort.
+static void test_ghost_removed_on_external_move() {
+    test_cache_harness arc;
+    arc.init(/*n_layer=*/1, /*n_expert=*/32, /*n_slots=*/8, /*use_arc=*/true);
+
+    // Fill 8 slots with experts 0..7, then evict 0..3 into B1 via 8..11.
+    arc.step(0, { 0, 1, 2, 3 }, 1, 4, /*scan_hint=*/0);
+    arc.step(0, { 4, 5, 6, 7 }, 1, 4, /*scan_hint=*/0);
+    arc.step(0, { 8, 9, 10, 11 }, 1, 4, /*scan_hint=*/0);
+    CHECK(arc.lru.verify_invariants());
+    CHECK(!arc.lru.resident(0, 0));
+    CHECK(arc.lru.arc_ghost_list[0] == 1); // expert 0 is in B1
+
+    // Snapshot before external insert (mirrors verify pre-snap).
+    moe_cache_lru::policy_snapshot snap;
+    arc.lru.save_policy_snapshot(snap);
+
+    // Re-insert expert 0 directly outside plan() exactly as prefetch_next / stage_window / run_rounds do.
+    moe_cache_lru & lru = arc.lru;
+    if (++lru.seen_gen == 0) {
+        std::fill(lru.seen.begin(), lru.seen.end(), 0);
+        lru.seen_gen = 1;
+    }
+    const int32_t s = lru.victim(0);
+    const int32_t old_k = lru.key_of[s];
+    if (old_k >= 0) {
+        lru.slot_map[lru.key_layer(old_k)][lru.key_expert(old_k)] = lru.empty;
+    } else {
+        lru.n_filled++;
+    }
+    const int32_t key0 = lru.make_key(0, 0);
+    lru.key_of[s]      = key0;
+    lru.slot_map[0][0] = s;
+    lru.move(s, lru.class_of(key0));
+
+    CHECK(lru.resident(0, 0));
+    CHECK(lru.arc_ghost_list[key0] == 0);
+    CHECK(lru.verify_invariants());
+
+    // Rollback must also pass GGML_ASSERT(verify_invariants()) cleanly.
+    std::vector<moe_cache_lru::bank_reconcile_op> ops;
+    bool map_changed = false;
+    lru.rollback_verify_to_snapshot(snap, ops, map_changed);
+    CHECK(map_changed);
+    CHECK(lru.verify_invariants());
+    CHECK(lru.arc_ghost_list[key0] == 1);
+    printf("[test_ghost_removed_on_external_move] PASS (external insert evicted ghost and passed verify_invariants + rollback)\n");
+}
+
+// Regression test (MAJOR 2): multi-user / speculative-verify decode batches (e.g. 16 rows touching
+// >= half the experts on a 128-expert, top-6 model) must NOT be misclassified as prefill scans.
+static void test_multiuser_verify_not_scan() {
+    const int32_t n_expert = 128;
+    const int32_t n_slots  = 96;
+    const int32_t topk     = 6;
+
+    test_cache_harness arc;
+    arc.init(/*n_layer=*/1, n_expert, n_slots, /*use_arc=*/true);
+
+    // Seed experts 0..15 in T1.
+    for (int32_t b = 0; b < 16; b += 4) {
+        arc.step(0, { b, b + 1, b + 2, b + 3 }, 1, 4, /*scan_hint=*/0);
+    }
+    CHECK(arc.lru.arc_t2_len == 0);
+
+    // 16-row multi-user verify decode (4 users x 4 verify rows, top-6 = 96 IDs < 3*128=384) touching 64 distinct experts.
+    std::vector<int32_t> dec16(16 * topk);
+    for (int32_t i = 0; i < 16 * topk; ++i) {
+        dec16[i] = i % 64;
+    }
+    const float crf0_before = arc.lru.crf[0];
+    arc.step(0, dec16, /*n_tokens=*/16, topk);
+    CHECK(arc.lru.verify_invariants());
+    CHECK(arc.lru.arc_scan_batches == 0);   // must NOT be treated as a scan!
+    CHECK(arc.lru.crf[0] > crf0_before);    // CRF must still update!
+    CHECK(arc.lru.arc_t2_len >= 16);        // hits on 0..15 must promote T1 -> T2!
+
+    // 65-row prefill chunk touching 64 distinct experts (rows > 64 && 2 * uniq >= experts) MUST classify as scan.
+    std::vector<int32_t> pf65(65 * topk);
+    for (int32_t i = 0; i < 65 * topk; ++i) {
+        pf65[i] = i % 64;
+    }
+    arc.step(0, pf65, /*n_tokens=*/65, topk);
+    CHECK(arc.lru.verify_invariants());
+    CHECK(arc.lru.arc_scan_batches == 1);
+    printf("[test_multiuser_verify_not_scan] PASS (16-row decode -> non-scan, promoted T2; 65-row prefill -> scan)\n");
+}
+
 int main() {
     test_defaults_off();
     test_scan_resistance();
     test_adaptive_target_convergence();
     test_pfprior_floor_preservation();
     test_snapshot_kvtail_and_resident_api();
+    test_ghost_removed_on_external_move();
+    test_multiuser_verify_not_scan();
     test_arc_vs_lru_mixed_zipf_benchmark();
     test_idle_prefetch_invariants();
 

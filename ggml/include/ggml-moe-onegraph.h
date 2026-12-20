@@ -173,7 +173,9 @@ struct ggml_moe_og_pf_ring {
     uint64_t stat_demand_misses;
     uint64_t stat_errors;
     uint64_t stat_used_copies; // distinct tail slots hit, including only one hit per slot for multi-token batches
-    // Idle-window preemptible prefetch controls & telemetry (LLAMA_MOE_IDLE_PREFETCH=1, default 0/OFF)
+    // Idle-window preemptible prefetch controls & telemetry (LLAMA_MOE_IDLE_PREFETCH=1, default 0/OFF).
+    // ABI note: extending ggml_moe_og_pf_ring changes its layout relative to older builds (requires matching
+    // llama/ggml-cuda binaries; GGML_MOE_OG_PROTO_VERSION is intentionally unchanged while exact-PF ABI is frozen).
     uint64_t idle_mode;          // 1 = idle-window chunked preemptible prefetch; 0 = legacy
     uint64_t idle_chunk_bytes;   // H2D chunk size in bytes (default 524288 = 512 KiB)
     uint64_t demand_doorbell;    // monotonic seq written by GPU on k_moe_og_publish entry (immediate halt signal)

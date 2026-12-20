@@ -76,7 +76,7 @@ static __device__ __forceinline__ unsigned long long og_now_ns() {
 // kernel 1: one block with at least one thread per route
 static __global__ void k_moe_og_publish(const int32_t * __restrict__ ids, int n_ids, int n_used, const int32_t * map_row,
         int row, int n_expert, int n_slots, unsigned long long * ctrl, ggml_moe_og_ring * ring, int layer,
-        int32_t * __restrict__ out, unsigned long long timeout_ns) {
+        int32_t * __restrict__ out, unsigned long long timeout_ns, int idle_pf) {
     __shared__ unsigned long long s_seq;
     __shared__ uint32_t s_pf_stamp;
     __shared__ int s_pf_k;
@@ -97,7 +97,7 @@ static __global__ void k_moe_og_publish(const int32_t * __restrict__ ids, int n_
         s_pf_used = 0;
         s_pf_enabled = false;
         ggml_moe_og_pf_ring * pf = (ggml_moe_og_pf_ring *) (uintptr_t) ring->pf_ring_ptr;
-        if (pf && og_ld_volatile_u64((const unsigned long long *) &pf->idle_mode) != 0) {
+        if (idle_pf && pf) {
             // Immediate doorbell halt signal for idle-window prefetch before miss check or demand copies.
             *(volatile uint64_t *) &pf->demand_doorbell = ctrl[0] + 1ULL;
             __threadfence_system();
@@ -1057,8 +1057,10 @@ void ggml_cuda_moe_og_slots(ggml_backend_cuda_context & ctx, ggml_tensor * dst) 
 
     int32_t * map_base = (int32_t *) map->data;
     const int threads = n_ids > GGML_MOE_OG_MAX_IDS ? GGML_MOE_OG_RECORD_IDS : GGML_MOE_OG_MAX_IDS;
+    ggml_moe_og_pf_ring * pf_idle = og_pf_lookup(ring);
+    const int idle_pf = pf_idle != nullptr && ggml_moe_og_load_acq(&pf_idle->idle_mode) != 0 ? 1 : 0;
     k_moe_og_publish<<<1, threads, 0, ctx.stream()>>>((const int32_t *) ids->data, n_ids, n_used, map_row, row, n_expert,
-        n_slots, (unsigned long long *) ctrl->data, ring, layer, (int32_t *) dst->data, timeout_ns);
+        n_slots, (unsigned long long *) ctrl->data, ring, layer, (int32_t *) dst->data, timeout_ns, idle_pf);
     CUDA_CHECK(cudaGetLastError());
     if (op_mode == GGML_MOE_OG_EARLY) {
         static_assert(3*((GGML_MOE_OG_MAX_COPY + 63)/64) <= 128, "one thread per descriptor word");
@@ -1069,8 +1071,7 @@ void ggml_cuda_moe_og_slots(ggml_backend_cuda_context & ctx, ggml_tensor * dst) 
             (const unsigned long long *) ctrl->data, ring, (int32_t *) dst->data);
     }
     CUDA_CHECK(cudaGetLastError());
-    ggml_moe_og_pf_ring * pf_idle = og_pf_lookup(ring);
-    if (pf_idle != nullptr && ggml_moe_og_load_acq(&pf_idle->idle_mode) != 0) {
+    if (idle_pf) {
         k_moe_og_pf_idle_open<<<1, 1, 0, ctx.stream()>>>((const unsigned long long *) ctrl->data, ring);
         CUDA_CHECK(cudaGetLastError());
     }

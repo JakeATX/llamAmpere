@@ -910,7 +910,10 @@ struct llama_moe_cache::impl {
             og_id_limit = GGML_MOE_OG_RECORD_IDS;
         }
         arc_on = llama_moe_cache_arc_enabled();
-        const bool want_idle_pf = llama_moe_idle_prefetch_enabled();
+        const bool want_idle_pf = llama_moe_idle_prefetch_enabled() && (moe_prefetch != 0 || model.arch == LLM_ARCH_NEMOCHONK);
+        if (llama_moe_idle_prefetch_enabled() && !want_idle_pf) {
+            LLAMA_LOG_WARN("%s: [IDLE-PF] LLAMA_MOE_IDLE_PREFETCH=1 ignored: this architecture submits ONEGRAPH prefetch only with --moe-prefetch\n", __func__);
+        }
         const bool exact_placement = llama_moe_og_exact_placement_ok(devices.size(), model.split_mode() == LLAMA_SPLIT_MODE_TENSOR, model.has_moe_bucket_splits, layers.size());
         const bool exact_pf_active_cfg = (model.arch == LLM_ARCH_NEMOCHONK && llama_moe_og_exact_enabled() && exact_placement);
         if (want_idle_pf && exact_pf_active_cfg) {
