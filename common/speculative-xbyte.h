@@ -44,7 +44,7 @@
 
 struct common_spec_xbyte_cfg {
     bool   on        = false;
-    double decay     = 0.98; // LLAMA_SPEC_XBYTE_DECAY: per-round forgetting factor of the acceptance estimates
+    double decay     = 0.98; // LLAMA_SPEC_XBYTE_DECAY: forgetting factor per verified draft
     double fit_decay = 0.995;// LLAMA_SPEC_XBYTE_FIT_DECAY: same for the wall-time fit and the bytes per row
     int    explore   = 32;   // LLAMA_SPEC_XBYTE_EXPLORE: every N rounds run another depth, all depths in turn (0 = never)
     double hyst      = 0.01; // LLAMA_SPEC_XBYTE_HYST: relative gain needed to leave the current depth
@@ -101,6 +101,7 @@ struct common_spec_xbyte {
 
     // round in flight
     bool     pend = false;
+    bool     counters = false;
     bool     probe = false;  // measure warm-up and exploration depths without the XBYTE confidence stop
     int64_t  t0 = 0;
     int      plan_n = 0;     // depth handed to the drafter
@@ -231,7 +232,10 @@ struct common_spec_xbyte {
             drafted = -2; // marks the round invalid
             return;
         }
-        accepted = std::max(0, std::min(n_acc, drafted));
+        accepted = n_acc;
+    }
+
+    void update_acceptance() {
         const double d = cfg.decay;
         for (int k = 1; k < R; ++k) {
             acc_n[k] *= d;
@@ -326,6 +330,7 @@ struct common_spec_xbyte {
         rounds++;
         hist[pick]++;
         pend = true;
+        counters = look && miss && bytes;
         t0 = now_us;
         plan_n = pick;
         drafted = pick == 0 ? 0 : -1;
@@ -348,14 +353,18 @@ struct common_spec_xbyte {
         }
         pend = false;
         const double t = (double) (now_us - t0);
-        bool ok = t > 0.0 && drafted >= 0 && (drafted == 0 || accepted >= 0);
-        const int rows = std::max(0, drafted) + 1;
+        bool ok = t > 0.0 && drafted >= 0 && drafted <= plan_n && (drafted == 0 || accepted >= 0) && accepted <= drafted &&
+                  counters == (look && miss && bytes);
+        const int rows = ok ? drafted + 1 : 0;
         double mib = 0.0, row_mib[R] = {}, row_miss[R] = {};
-        if (ok && look) {
+        if (ok && counters) {
+            const uint64_t visits = look[0] - c_look[0];
             for (int r = 0; r < R; ++r) {
                 const uint64_t dl = look[r] - c_look[r];
-                if (r >= rows && dl > 0) {
-                    ok = false; // lookups on rows this round did not verify: another sequence or a prompt shared it
+                // A split ubatch restarts row numbering. Its byte deltas cannot be mapped back to draft positions.
+                if (dl != (r < rows ? visits : 0) || look[r] < c_look[r] || bytes[r] < c_bytes[r] || miss[r] < c_miss[r]) {
+                    ok = false;
+                    break;
                 }
                 row_mib[r]  = (double) (bytes[r] - c_bytes[r]) / (1024.0 * 1024.0);
                 row_miss[r] = (double) (miss[r] - c_miss[r]);
@@ -372,6 +381,9 @@ struct common_spec_xbyte {
             return;
         }
         valid++;
+        if (drafted > 0) {
+            update_acceptance();
+        }
         const double d = cfg.fit_decay;
         for (int r = 0; r < R; ++r) {
             mb_n[r] *= d; mb_d[r] *= d; ms_n[r] *= d;

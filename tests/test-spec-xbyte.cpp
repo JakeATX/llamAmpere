@@ -193,6 +193,23 @@ int main() {
         x.th[2] = 100;
         CHECK(x.conf_cap(1, 0.01f, 3) == 1);
     }
+    // A split verify restarts row indices. Neither cost nor confidence estimates should learn from it.
+    {
+        common_spec_xbyte x(cfg);
+        uint64_t counts[8] = {}, look[8] = {};
+        x.plan(3, 0, counts, counts, look);
+        x.conf_cap(1, 0.8f, 3);
+        x.on_draft(3);
+        x.on_accept(1, false);
+        look[0] = look[1] = 112;
+        x.plan(3, 20000, counts, counts, look);
+        CHECK(x.dropped == 1 && x.valid == 0);
+        CHECK(x.acc_d[1] == 0 && x.cb_d[8] == 0);
+        x.on_draft(2);
+        x.on_accept(2, false);
+        x.begin();
+        CHECK(x.acc_d[1] == 0);
+    }
     if (g_fail == 0) {
         std::printf("test-spec-xbyte: OK\n");
     }

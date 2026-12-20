@@ -3589,7 +3589,7 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
 
     // streak depth, capped by POSGATE when it is on
     int adaptive_depth(llama_seq_id s) {
-        if (xbyte) {
+        if (xbyte && xb[s].pend) {
             return std::max(1, params.n_max); // [XBYTE] the server hands the round's depth in dp.n_max
         }
         const int n = adaptive_ctrl[s].n_cur;
@@ -6339,7 +6339,7 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
         }
         // CONF_STOP / DGATE decides after each step, so the next step is not queued ahead (as with p_min and CDEPTH)
         const bool pipe_round = mtp_pipe && n_drafting == 1 && !cdepth && !(params.p_min > 0.0f) && !gate_on &&
-                !(xbyte && xb[0].cfg.conf); // [XBYTE] the confidence stop decides after each step
+                !(xbyte && xb[0].pend && xb[0].cfg.conf); // [XBYTE] the confidence stop decides after each step
         std::vector<float> conf_prod(n_seq, 1.0f); // CONF_STOP / DGATE: running product over each seq's kept tokens
         bool pipe_queued = false; // step i is already on the card (queued in the previous iteration)
         std::vector<common_q4s_pipestop::round_state> ps_st(n_seq);

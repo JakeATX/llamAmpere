@@ -10801,9 +10801,9 @@ private:
                     n_draft_max = std::min(n_draft_max, draft_budget[slot.id]);
                 }
                 // [XBYTE] cost-aware depth (LLAMA_SPEC_XBYTE=1): 0 = this round is a plain step (no draft, no verify rows)
-                if (spec_xbyte && n_draft_max > 0 && draft_budget[slot.id] < 0) {
-                    const bool fresh = slot.spec_draft.empty() && !slot.spec_smpl_after_verify;
-                    const int32_t xb = common_speculative_xbyte_plan(spec.get(), slot.id, fresh ? n_draft_max : -1);
+                if (spec_xbyte && draft_budget[slot.id] < 0 && slot.can_speculate()) {
+                    const bool fresh = slot.spec_draft.empty() && !slot.spec_smpl_after_verify && slot.spec_replay_prefix.empty();
+                    const int32_t xb = common_speculative_xbyte_plan(spec.get(), slot.id, fresh ? std::max(0, n_draft_max) : -1);
                     if (fresh && xb >= 0) {
                         n_draft_max = xb;
                     }
