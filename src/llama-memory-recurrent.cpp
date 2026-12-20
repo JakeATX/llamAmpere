@@ -4415,8 +4415,11 @@ bool llama_memory_recurrent::flush_gdp_tapefold(llama_seq_id seq_only, bool sync
             return false;
         }
 
-        const size_t n_nodes = layer_ids.size();
-        const size_t mem_sz  = (n_nodes + 4) * ggml_tensor_overhead() + ggml_graph_overhead_custom(n_nodes + 4, false);
+        const size_t n_nodes    = layer_ids.size();
+        // Each flush node pulls 4 unique leaf tensors (s_l, r_l, gdp_tape_l, conv_w) plus shared ctrl_t
+        // (and extra base leafs if any tensor is a view); cgraph->size bounds BOTH n_nodes and n_leafs.
+        const size_t graph_size = std::max<size_t>(n_nodes * 8 + 16, 64);
+        const size_t mem_sz     = (n_nodes + 4) * ggml_tensor_overhead() + ggml_graph_overhead_custom(graph_size, false);
         ggml_init_params gparams = {
             /*.mem_size   =*/ mem_sz,
             /*.mem_buffer =*/ nullptr,
@@ -4429,7 +4432,7 @@ bool llama_memory_recurrent::flush_gdp_tapefold(llama_seq_id seq_only, bool sync
         }
 
         ggml_tensor * ctrl_t = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, GGML_GDP_TF_CTRL_STRIDE, n_flush);
-        ggml_cgraph * gf     = ggml_new_graph_custom(ctx, n_nodes + 4, false);
+        ggml_cgraph * gf     = ggml_new_graph_custom(ctx, graph_size, false);
         for (const int il : layer_ids) {
             ggml_tensor * node = ggml_gdp_net_tapefold(
                     ctx, s_l[il], r_l[il], gdp_tape_l[il],
@@ -4439,6 +4442,7 @@ bool llama_memory_recurrent::flush_gdp_tapefold(llama_seq_id seq_only, bool sync
                     1e-6f, hparams.f_norm_rms_eps, hparams.ssm_decay_min);
             ggml_build_forward_expand(gf, node);
         }
+        GGML_ASSERT((size_t) ggml_graph_n_nodes(gf) == n_nodes && (size_t) ggml_graph_size(gf) >= n_nodes * 4 + 1);
 
         ggml_backend_buffer_t buf = ggml_backend_alloc_ctx_tensors(ctx, be);
         if (!buf) {
