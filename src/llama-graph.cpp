@@ -6158,6 +6158,17 @@ ggml_tensor * llm_graph_context::build_attn_mha(
         }
         ggml_flash_attn_ext_set_n_kv_max(cur, static_cast<int32_t>(n_kv_max));
         ggml_prec_set_acc(cur, GGML_PREC_F32);
+        // [UNION-SFA] Opt-in (GGML_CUDA_UNION_SFA=1, default OFF): mark plain sparse FA nodes whose
+        // N in [2..4] verify rows per stream strictly share one seq-id with contiguous positions.
+        if (llm_graph_union_sfa_enabled() && !kv_rows && !tree_mask && !ragged &&
+                sj_kvarn_pending.body == nullptr && sinks == nullptr && !lsa_lse_req &&
+                cur->src[3] != nullptr && cur->src[3]->type == GGML_TYPE_F16 && cur->src[8] == nullptr &&
+                max_bias == 0.0f && softcap == 0.0f && n_kv_max > 0 &&
+                q->ne[1] >= 2 && q->ne[1] <= 4 &&
+                q->ne[3] == (int64_t) ubatch.n_seqs && q->ne[1] == (int64_t) ubatch.n_seq_tokens &&
+                llm_graph_ubatch_union_sfa_contig_seqs(ubatch)) {
+            ggml_flash_attn_ext_set_union_contig_seq(cur);
+        }
         if (lsa_lse_req) { // LLAMA_LSA_COMP=2 (opt-in): row log-sum-exp output (plain and SJ-KVaRN FA)
             lsa_lse = ggml_new_tensor_3d(ctx0, GGML_TYPE_F32, q->ne[2], q->ne[1], q->ne[3]);
             ggml_format_name(lsa_lse, "lsa_lse-%d", il);

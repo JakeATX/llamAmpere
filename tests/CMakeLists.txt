@@ -1373,6 +1373,13 @@ target_link_libraries(test-topk-hist-direct-cpu PRIVATE ggml-base)
 target_include_directories(test-topk-hist-direct-cpu PRIVATE ${PROJECT_SOURCE_DIR}/ggml/src/ggml-cuda ${PROJECT_SOURCE_DIR}/ggml/src)
 target_compile_features(test-topk-hist-direct-cpu PRIVATE cxx_std_17)
 llama_test(test-topk-hist-direct-cpu LABEL "main;cpu")
+
+# Pure-CPU mathematical equivalence verification harness for [UNION-SFA]
+add_executable(test-union-sfa-cpu test-union-sfa-cpu.cpp)
+target_link_libraries(test-union-sfa-cpu PRIVATE ggml-base)
+target_include_directories(test-union-sfa-cpu PRIVATE ${PROJECT_SOURCE_DIR}/ggml/src/ggml-cuda ${PROJECT_SOURCE_DIR}/ggml/src)
+target_compile_features(test-union-sfa-cpu PRIVATE cxx_std_17)
+llama_test(test-union-sfa-cpu LABEL "main;cpu")
 if (GGML_CUDA)
     # GPU parity & physical FP32-skip verification harness for runtime activation & prefill optimizations
     add_executable(test-ai-act-opt-gpu test-ai-act-opt-gpu.cpp)

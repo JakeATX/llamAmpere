@@ -1280,6 +1280,41 @@ static inline bool llm_graph_mu_split_enabled() {
     return on;
 }
 
+// [UNION-SFA] GGML_CUDA_UNION_SFA=1 (default OFF): mark sparse FA nodes whose N in [2..4] query rows per
+// stream belong strictly to the same sequence with contiguous positions (1D pos).
+static inline bool llm_graph_union_sfa_enabled() {
+    static const bool on = [] {
+        const char * e = getenv("GGML_CUDA_UNION_SFA");
+        return e != nullptr && e[0] == '1' && e[1] == '\0';
+    }();
+    return on;
+}
+
+static inline bool llm_graph_ubatch_union_sfa_contig_seqs(const llama_ubatch & ub) {
+    if (!ub.equal_seqs() || ub.is_ragged() || ub.n_pos != 1 ||
+            ub.n_seq_tokens < 2 || ub.n_seq_tokens > 4 || ub.n_seqs < 1 ||
+            ub.n_tokens != ub.n_seqs * ub.n_seq_tokens ||
+            ub.n_seq_id == nullptr || ub.seq_id == nullptr || ub.pos == nullptr) {
+        return false;
+    }
+    for (uint32_t s = 0; s < ub.n_seqs; ++s) {
+        const uint32_t base = s * ub.n_seq_tokens;
+        if (ub.n_seq_id[base] != 1 || ub.seq_id[base] == nullptr) {
+            return false;
+        }
+        const llama_seq_id seq0 = ub.seq_id[base][0];
+        const int64_t      pos0 = (int64_t) ub.pos[base];
+        for (uint32_t r = 1; r < ub.n_seq_tokens; ++r) {
+            const uint32_t tok = base + r;
+            if (ub.n_seq_id[tok] != 1 || ub.seq_id[tok] == nullptr ||
+                    ub.seq_id[tok][0] != seq0 || (int64_t) ub.pos[tok] != pos0 + (int64_t) r) {
+                return false;
+            }
+        }
+    }
+    return true;
+}
+
 // bit r = token r starts a new sequence (bit 0 always); 0 when the ubatch is not a 9..32-token multi-sequence one
 static inline uint32_t llm_graph_ubatch_row_groups(const llama_ubatch & ub) {
     if (!llm_graph_mu_split_enabled() || ub.n_tokens <= 8 || ub.n_tokens > 32 || ub.n_seqs_unq < 2 ||
@@ -1558,6 +1593,13 @@ struct llm_graph_params {
         // [POSTREV4] the FA row-group hint is baked into the graph; a different sequence layout rebuilds it
         if (can_reuse_ubatch && llm_graph_mu_split_enabled() && !ubatch.equal_seqs()) {
             can_reuse_ubatch = ubatch.data && llm_graph_ubatch_row_groups(ubatch) == llm_graph_ubatch_row_groups(other.ubatch);
+        }
+
+        // [UNION-SFA] the contiguous same-sequence marker is baked into sparse FA nodes; rebuild if contiguity changes
+        if (can_reuse_ubatch && llm_graph_union_sfa_enabled() &&
+                ubatch.n_seq_tokens >= 2 && ubatch.n_seq_tokens <= 4) {
+            can_reuse_ubatch = ubatch.data != nullptr &&
+                llm_graph_ubatch_union_sfa_contig_seqs(ubatch) == llm_graph_ubatch_union_sfa_contig_seqs(other.ubatch);
         }
 
         // [HYDRA] the rows of each card are baked into the graph

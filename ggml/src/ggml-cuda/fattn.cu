@@ -32,6 +32,7 @@
 #include "inkgqa.cuh"
 #include "inksjd128.cuh"
 #include "ggml-fa-mask.h"
+#include "fattn-union-sfa.cuh"
 #include "wstable-winattn.cuh"
 #include "wstable-farattn.cuh"
 
@@ -5634,6 +5635,12 @@ void ggml_cuda_flash_attn_ext(ggml_backend_cuda_context & ctx, ggml_tensor * dst
             ggml_cuda_flash_attn_ext_bounded_prefill(ctx, dst, bounded);
             return;
         }
+    }
+
+    // [UNION-SFA] Opt-in (GGML_CUDA_UNION_SFA=1, default OFF): union block-list sparse attention
+    // across N in [2..4] contiguous same-sequence verify rows (D=256 F16 KV, Ampere sm_80+).
+    if (ggml_cuda_union_sfa_try(ctx, dst)) {
+        return;
     }
 
     switch (ggml_cuda_get_best_fattn_kernel(ggml_cuda_get_device(), dst)) {
