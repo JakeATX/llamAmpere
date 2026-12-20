@@ -1342,8 +1342,22 @@ llama_model_nemochonk::graph::graph(const llm_graph_params & params) :
         streams = ggml_add(ctx0, build_lora_mm(mix, streams), build_lora_mm(w, u));
     };
 
+    static const int tap_norm = []() {
+        const char * e = getenv("LLAMA_NANO_TAP_NORM");
+        return e && *e ? atoi(e) : 0;
+    }();
+    if (tap_norm != 0 && !is_reserve) {
+        static std::atomic<int> logged_tap_norm{-1};
+        if (llama_log_once(logged_tap_norm)) {
+            LLAMA_LOG_WARN("%s: [NANO-TAP] LLAMA_NANO_TAP_NORM=%d active (%s)\n",
+                    __func__, tap_norm, tap_norm == 2 ? "next_attn_read" : "readout_norm");
+        }
+    }
+
     if (b1_first && !cparams.embeddings_layer_inp.empty() && cparams.embeddings_layer_inp[0]) {
-        res->t_layer_inp[0] = x;
+        res->t_layer_inp[0] = tap_norm == 1 ? build_norm(x, model.output_norm, nullptr, LLM_NORM_RMS, -1)
+                            : tap_norm == 2 ? read(model.layers[0].hc_attn_read, model.layers[0].attn_norm, 0)
+                                            : x;
         cb(res->t_layer_inp[0], "layer_inp", 0);
         ggml_build_forward_expand(gf, res->t_layer_inp[0]);
     }
@@ -1554,11 +1568,15 @@ llama_model_nemochonk::graph::graph(const llm_graph_params & params) :
             streams       = ggml_reshape_2d(ctx0, s_back, n_stream, n_embd * n_tokens);
         }
         cb(streams, "l_out", il);
-        // Post-block pre-RMSNorm wide-residual readout tap (block_readout contract: hc_head_read @ streams).
+        // Post-block wide-residual readout tap (default: pre-RMSNorm hc_head_read @ streams).
         // Index il + 1 aligns with 1-based layer_inp numbering (0 = embedding output, n_layer = after final block).
         const size_t tap_id = (size_t) (il + 1);
         if (il + 1 < n_layer && tap_id < cparams.embeddings_layer_inp.size() && cparams.embeddings_layer_inp[tap_id]) {
-            res->t_layer_inp[tap_id] = read_raw(model.hc_head_read);
+            ggml_tensor * tap_val = tap_norm == 2
+                ? read(model.layers[il + 1].hc_attn_read, model.layers[il + 1].attn_norm, il + 1)
+                : (tap_norm == 1 ? build_norm(read_raw(model.hc_head_read), model.output_norm, nullptr, LLM_NORM_RMS, -1)
+                                 : read_raw(model.hc_head_read));
+            res->t_layer_inp[tap_id] = tap_val;
             cb(res->t_layer_inp[tap_id], "layer_inp", (int) tap_id);
             ggml_build_forward_expand(gf, res->t_layer_inp[tap_id]);
         }
@@ -1572,12 +1590,12 @@ llama_model_nemochonk::graph::graph(const llm_graph_params & params) :
         return;
     }
     auto * head_raw = read_raw(model.hc_head_read);
+    x = build_norm(head_raw, model.output_norm, nullptr, LLM_NORM_RMS, -1);
     if ((size_t) n_layer < cparams.embeddings_layer_inp.size() && cparams.embeddings_layer_inp[n_layer]) {
-        res->t_layer_inp[n_layer] = head_raw;
+        res->t_layer_inp[n_layer] = tap_norm != 0 ? x : head_raw;
         cb(res->t_layer_inp[n_layer], "layer_inp", n_layer);
         ggml_build_forward_expand(gf, res->t_layer_inp[n_layer]);
     }
-    x = build_norm(head_raw, model.output_norm, nullptr, LLM_NORM_RMS, -1);
 
     // the MTP head reads the normed output of every token
     if (crop_before_nextn(ids)) {

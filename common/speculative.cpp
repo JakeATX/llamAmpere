@@ -1405,6 +1405,7 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
 
     const int32_t * target_layer_ids   = nullptr; // model_dft's extract layer indices
     uint32_t        target_layer_ids_n = 0;
+    std::vector<int32_t> target_layer_ids_eff;    // diagnostic shifted copy when LLAMA_NANO_TAP_SHIFT != 0
     int32_t         n_layer_tgt        = 0;       // extract id == n_layer_tgt -> pre-final-norm state (nextn or layer_inp[n_layer])
     bool            use_layer_inp_final = false;  // extract id == n_layer_tgt via layer_inp[n_layer] instead of nextn
 
@@ -1813,6 +1814,24 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
                     __func__);
         }
         use_layer_inp_final = has_rnn_context || (is_nemochonk_tgt && tap_block_readout);
+
+        if (is_nemochonk_tgt && is_dflash2) {
+            const char * shift_e = std::getenv("LLAMA_NANO_TAP_SHIFT");
+            const int32_t tap_shift = (shift_e && *shift_e) ? std::atoi(shift_e) : 0;
+            if (tap_shift != 0) {
+                target_layer_ids_eff.resize(target_layer_ids_n);
+                std::string shifted_str;
+                for (uint32_t k = 0; k < target_layer_ids_n; ++k) {
+                    const int32_t sid = std::max<int32_t>(0, std::min<int32_t>(n_layer_tgt, target_layer_ids[k] + tap_shift));
+                    target_layer_ids_eff[k] = sid;
+                    if (k > 0) { shifted_str += ", "; }
+                    shifted_str += std::to_string(sid);
+                }
+                target_layer_ids = target_layer_ids_eff.data();
+                LOG_WRN("%s: [NANO-TAP] LLAMA_NANO_TAP_SHIFT=%d active: extract_layers = [%s]\n",
+                        __func__, (int) tap_shift, shifted_str.c_str());
+            }
+        }
 
         bool all_layer_inp_ascending = target_layer_ids_n > 0;
         for (uint32_t k = 0; k < target_layer_ids_n; ++k) {
