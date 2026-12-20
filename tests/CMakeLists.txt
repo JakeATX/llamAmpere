@@ -1364,7 +1364,7 @@ target_compile_features(test-mtp-draft-ahead-cpu PRIVATE cxx_std_17)
 llama_test(test-mtp-draft-ahead-cpu LABEL "main;cpu")
 
 # CPU regression test for hybrid KV input skip_kq_mask / non-host draft-ahead mask
-llama_build_and_test(test-mtp-draft-ahead-mask.cpp LABEL "main;cpu")
+llama_build_and_test(test-mtp-draft-ahead-mask.cpp LABEL "main")
 target_include_directories(test-mtp-draft-ahead-mask PRIVATE ${PROJECT_SOURCE_DIR}/ggml/src)
 # Split-head LSA parity harness (runs on 2 CUDA GPUs if present, else 2 CPU backends via meta device)
 add_executable(test-lsa-headsplit test-lsa-headsplit.cpp)

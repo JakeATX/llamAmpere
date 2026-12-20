@@ -89,6 +89,7 @@ int main() {
     llama_model * model = make_test_model();
     require(model != nullptr, "make_test_model");
 
+    {
     // Attention-only hybrid memory (matches NemoChonk MTP draft context: attention layers, 0 recurrent layers).
     llama_memory_hybrid mem(
             *model,
@@ -277,6 +278,8 @@ int main() {
     ggml_free(dctx);
     ggml_backend_buffer_free(host_buf);
     ggml_free(gctx);
+    }
+
     llama_model_free(model);
     llama_backend_free();
 
