@@ -98,6 +98,7 @@
 #include "ggml-cuda/qwen4-mtp-comb.cuh"
 #include "ggml-cuda/dflash2-conv.cuh"
 #include "ggml-cuda/gdp-net.cuh"
+#include "ggml-cuda/gpu-mask.cuh"
 #include "ggml-cuda/m5-res.cuh"
 #include "ggml-cuda/nano-hc-tail.cuh"
 #include "ggml-cuda/ai8-coop128.cuh"
@@ -29840,6 +29841,15 @@ static void * ggml_backend_cuda_reg_get_proc_address(ggml_backend_reg_t reg, con
     }
     if (strcmp(name, "ggml_backend_cuda_nk_fill_prefix_mask") == 0) {
         return (void *) ggml_backend_cuda_nk_fill_prefix_mask;
+    }
+    if (strcmp(name, "ggml_backend_cuda_gpu_mask_fill_rows") == 0) {
+        return (void *) ggml_backend_cuda_gpu_mask_fill_rows;
+    }
+    if (strcmp(name, "ggml_backend_cuda_gpu_mask_fill_counter") == 0) {
+        return (void *) ggml_backend_cuda_gpu_mask_fill_counter;
+    }
+    if (strcmp(name, "ggml_cuda_gpu_mask_launch_count") == 0) {
+        return (void *) ggml_cuda_gpu_mask_launch_count;
     }
     if (strcmp(name, "ggml_backend_cuda_conv_ring_alloc_deps") == 0) {
         return (void *) ggml_backend_cuda_conv_ring_alloc_deps;

@@ -3046,6 +3046,8 @@ struct llm_build_nemochonk_base : public llm_build_delta_net_base {
     ggml_tensor * build_gdp(llm_graph_input_rs * inp, ggml_tensor * x, int il);
 
     llm_graph_input_nc_idx * build_inp_nc_idx(const llama_memory_hybrid_idx_context * mctx_hyb);
+
+    ggml_tensor * cached_dsa_mask = nullptr;
 };
 
 struct llama_model_nemochonk : public llama_model_base {

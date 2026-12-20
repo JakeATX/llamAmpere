@@ -5,6 +5,7 @@
 #include "llama-kv-cells.h"
 #include "llama-kv-tier.h"
 #include "llama-memory.h"
+#include "ggml-gpu-mask.h"
 
 #include <algorithm>
 #include <unordered_map>
@@ -69,6 +70,15 @@ bool llama_kq_mask_deferred_set(const ggml_tensor * t, int64_t n_kv, std::vector
 bool llama_kq_mask_deferred_get(const ggml_tensor * t, std::vector<int32_t> & n_visible, int64_t * n_kv,
                                 const char ** tag = nullptr, bool * has_host_ref = nullptr);
 void llama_kq_mask_deferred_fill_host(const ggml_tensor * t);
+
+// [NANO-GPU-MASK] LLAMA_NANO_GPU_MASK=1 / GGML_CUDA_GPU_MASK=1: generalized F16/F32 causal + SWA
+// deferred GPU mask intervals (llama-kv-cache.cpp). Off by default.
+bool llama_gpu_mask_deferred_set(const ggml_tensor * t, int64_t n_kv, std::vector<ggml_gpu_mask_row> && rows,
+                                 const char * tag = "gpu_mask", bool has_host_ref = false);
+bool llama_gpu_mask_deferred_get(const ggml_tensor * t, std::vector<ggml_gpu_mask_row> & rows, int64_t * n_kv,
+                                 const char ** tag = nullptr, bool * has_host_ref = nullptr);
+void llama_gpu_mask_deferred_fill_host(const ggml_tensor * t);
+void llama_gpu_mask_deferred_drop(const ggml_tensor * t);
 
 // [RADIX-PFX] read end of the single-sequence state reads on this thread: cells at positions >= it are not placed
 // (<= 0 = the whole state, the default). Set only around llama_state_seq_set_data_upto.

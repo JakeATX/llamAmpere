@@ -1345,6 +1345,12 @@ target_include_directories(test-nano-hc-tail-cpu PRIVATE ${PROJECT_SOURCE_DIR}/g
 target_compile_features(test-nano-hc-tail-cpu PRIVATE cxx_std_17)
 llama_test(test-nano-hc-tail-cpu LABEL "main;cpu")
 
+# Pure-CPU verification harness for GPU-side causal & sliding-window mask generation (zero CUDA calls)
+add_executable(test-gpu-mask-cpu test-gpu-mask-cpu.cpp)
+target_link_libraries(test-gpu-mask-cpu PRIVATE ggml-base)
+target_include_directories(test-gpu-mask-cpu PRIVATE ${PROJECT_SOURCE_DIR}/src ${PROJECT_SOURCE_DIR}/ggml/include)
+target_compile_features(test-gpu-mask-cpu PRIVATE cxx_std_17)
+llama_test(test-gpu-mask-cpu LABEL "main;cpu")
 # Split-head LSA parity harness (runs on 2 CUDA GPUs if present, else 2 CPU backends via meta device)
 add_executable(test-lsa-headsplit test-lsa-headsplit.cpp)
 target_link_libraries(test-lsa-headsplit PRIVATE ggml ggml-base)

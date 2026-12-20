@@ -9307,6 +9307,149 @@ void llama_kq_mask_deferred_fill_host(const ggml_tensor * t) {
     }
 }
 
+// [NANO-GPU-MASK] Generalized deferred GPU mask table (F16/F32, causal/non-causal/SWA + sinks, view-aware).
+static_assert((int) LLAMA_SWA_TYPE_NONE      == (int) GGML_GPU_MASK_SWA_NONE,      "SWA_NONE mismatch");
+static_assert((int) LLAMA_SWA_TYPE_STANDARD  == (int) GGML_GPU_MASK_SWA_STANDARD,  "SWA_STANDARD mismatch");
+static_assert((int) LLAMA_SWA_TYPE_CHUNKED   == (int) GGML_GPU_MASK_SWA_CHUNKED,   "SWA_CHUNKED mismatch");
+static_assert((int) LLAMA_SWA_TYPE_SYMMETRIC == (int) GGML_GPU_MASK_SWA_SYMMETRIC, "SWA_SYMMETRIC mismatch");
+
+namespace {
+struct gpu_mask_deferred {
+    const ggml_tensor *            t            = nullptr;
+    void *                         data         = nullptr;
+    ggml_type                      type         = GGML_TYPE_F16;
+    int64_t                        n_kv         = 0;
+    std::vector<ggml_gpu_mask_row> rows;
+    const char *                   tag          = "gpu_mask";
+    bool                           has_host_ref = false;
+    bool                           copied       = false;
+};
+std::mutex                     g_gm_deferred_mu;
+std::vector<gpu_mask_deferred> g_gm_deferred;
+
+gpu_mask_deferred * gpu_mask_deferred_find(const ggml_tensor * t) {
+    if (!t || !t->data || (t->type != GGML_TYPE_F16 && t->type != GGML_TYPE_F32) || !ggml_is_contiguous(t)) {
+        return nullptr;
+    }
+    for (auto & d : g_gm_deferred) {
+        if (d.t == t && d.data == t->data && d.type == t->type && t->ne[0] == d.n_kv &&
+                ggml_nrows(t) == (int64_t) d.rows.size()) {
+            return &d;
+        }
+    }
+    return nullptr;
+}
+
+void gpu_mask_deferred_fill_host_locked(gpu_mask_deferred * d) {
+    if (d->type == GGML_TYPE_F16) {
+        ggml_gpu_mask_fill_host_f16((uint16_t *) d->data, d->rows.data(), (int64_t) d->rows.size(), d->n_kv);
+    } else {
+        ggml_gpu_mask_fill_host_f32((uint32_t *) d->data, d->rows.data(), (int64_t) d->rows.size(), d->n_kv);
+    }
+    const size_t index = (size_t) (d - g_gm_deferred.data());
+    if (index + 1 != g_gm_deferred.size()) {
+        g_gm_deferred[index] = std::move(g_gm_deferred.back());
+    }
+    g_gm_deferred.pop_back();
+}
+} // namespace
+
+void llama_gpu_mask_deferred_drop(const ggml_tensor * t) {
+    if (!t) {
+        return;
+    }
+    std::lock_guard<std::mutex> lock(g_gm_deferred_mu);
+    for (size_t i = 0; i < g_gm_deferred.size(); ++i) {
+        if (g_gm_deferred[i].t == t || (t->data != nullptr && g_gm_deferred[i].data == t->data)) {
+            g_gm_deferred[i] = std::move(g_gm_deferred.back());
+            g_gm_deferred.pop_back();
+            --i;
+        }
+    }
+}
+
+bool llama_gpu_mask_deferred_set(const ggml_tensor * t, int64_t n_kv, std::vector<ggml_gpu_mask_row> && rows,
+                                 const char * tag, bool has_host_ref) {
+    for (const ggml_tensor * b : g_kq_defer_blocked) {
+        if (b != nullptr && b == t) {
+            return false;
+        }
+    }
+    if (!t || !t->data || (t->type != GGML_TYPE_F16 && t->type != GGML_TYPE_F32) ||
+            n_kv <= 0 || t->ne[0] != n_kv || !ggml_is_contiguous(t) ||
+            ggml_nrows(t) != (int64_t) rows.size() || rows.empty()) {
+        return false;
+    }
+    std::lock_guard<std::mutex> lock(g_gm_deferred_mu);
+    for (size_t i = 0; i < g_gm_deferred.size(); ++i) {
+        if (g_gm_deferred[i].t == t || g_gm_deferred[i].data == t->data) {
+            g_gm_deferred.erase(g_gm_deferred.begin() + i);
+            --i;
+        }
+    }
+    if (g_gm_deferred.size() >= 64) {
+        auto it = std::find_if(g_gm_deferred.begin(), g_gm_deferred.end(),
+                [](const gpu_mask_deferred & d) { return d.copied; });
+        if (it == g_gm_deferred.end()) {
+            return false;
+        }
+        g_gm_deferred.erase(it);
+    }
+    g_gm_deferred.push_back({ t, t->data, t->type, n_kv, std::move(rows), tag ? tag : "gpu_mask", has_host_ref, false });
+    return true;
+}
+
+bool llama_gpu_mask_deferred_get(const ggml_tensor * t, std::vector<ggml_gpu_mask_row> & rows, int64_t * n_kv,
+                                 const char ** tag, bool * has_host_ref) {
+    std::lock_guard<std::mutex> lock(g_gm_deferred_mu);
+    auto * d = gpu_mask_deferred_find(t);
+    int64_t row0   = 0;
+    int64_t n_rows = d ? (int64_t) d->rows.size() : 0;
+    if (!d && t && t->view_src) {
+        d = gpu_mask_deferred_find(t->view_src);
+        if (!d) {
+            return false;
+        }
+        const size_t elem_bytes = d->type == GGML_TYPE_F16 ? sizeof(ggml_fp16_t) : sizeof(float);
+        const size_t row_bytes  = (size_t) d->n_kv * elem_bytes;
+        const bool ok = t->type == d->type && ggml_is_contiguous(t) && t->ne[0] == d->n_kv &&
+                t->nb[1] == row_bytes && t->view_offs % row_bytes == 0 &&
+                (const char *) t->data == (const char *) d->data + t->view_offs;
+        row0   = ok ? (int64_t) (t->view_offs / row_bytes) : -1;
+        n_rows = ok ? ggml_nrows(t) : 0;
+        if (!ok || row0 < 0 || n_rows <= 0 || row0 + n_rows > (int64_t) d->rows.size()) {
+            gpu_mask_deferred_fill_host_locked(d);
+            return false;
+        }
+    }
+    if (!d) {
+        return false;
+    }
+    if (row0 + n_rows == (int64_t) d->rows.size()) {
+        d->copied = true;
+    }
+    rows.assign(d->rows.begin() + row0, d->rows.begin() + row0 + n_rows);
+    *n_kv = d->n_kv;
+    if (tag) {
+        *tag = d->tag;
+    }
+    if (has_host_ref) {
+        *has_host_ref = d->has_host_ref;
+    }
+    return true;
+}
+
+void llama_gpu_mask_deferred_fill_host(const ggml_tensor * t) {
+    if (!t) {
+        return;
+    }
+    std::lock_guard<std::mutex> lock(g_gm_deferred_mu);
+    auto * d = gpu_mask_deferred_find(t->view_src ? t->view_src : t);
+    if (d) {
+        gpu_mask_deferred_fill_host_locked(d);
+    }
+}
+
 // the visible-cell count of each row, if the used cells are contiguous from 0 and ascending in position (no M-RoPE)
 static bool kq_mask_mu_fast_enabled() {
     static const bool v = [] {
@@ -9467,6 +9610,11 @@ void llama_kv_cache::set_input_kq_mask(ggml_tensor * dst, const llama_ubatch * u
     if (allow_defer && (llama_kq_mask_device_enabled() || llama_nk_dev_mask_enabled())) {
         kq_mask_deferred_drop(dst);  // a previous deferred fill of this tensor is stale now
     }
+    if (ggml_gpu_mask_enabled()) {
+        // always: a TREE1SEQ ubatch (allow_defer == false) fills + patches the host mask, and a record kept
+        // from an earlier ubatch of this tensor would otherwise overwrite it on the card
+        llama_gpu_mask_deferred_drop(dst);
+    }
 
     GGML_ASSERT(ggml_backend_buffer_is_host(dst->buffer));
 
@@ -9609,6 +9757,97 @@ void llama_kv_cache::set_input_kq_mask(ggml_tensor * dst, const llama_ubatch * u
         /*.rows             =*/ rows,
         /*.block_uniform    =*/ block_uniform,
     };
+
+    // [NANO-GPU-MASK] LLAMA_NANO_GPU_MASK=1 / GGML_CUDA_GPU_MASK=1 (default OFF):
+    // Generalized GPU-side F16/F32 causal, non-causal, and SWA (+sink) mask generation using
+    // O(1) verified prefix monotonicity and O(T log n_kv) binary searches per pass.
+    if (allow_defer && ggml_gpu_mask_enabled() && kq_mask_defer_ok &&
+            (dst->type == GGML_TYPE_F16 || dst->type == GGML_TYPE_F32) &&
+            !hparams.use_alibi && rows == nullptr && !block_uniform && !ragged &&
+            !ubatch->is_pos_2d() && n_tokens > 0 && ubatch->pos != nullptr &&
+            ubatch->seq_id != nullptr && ubatch->n_seq_id != nullptr &&
+            ggml_is_contiguous(dst) && ggml_nrows(dst) == (int64_t) n_tokens &&
+            !(swa_type != LLAMA_SWA_TYPE_NONE && n_swa == 0) &&
+            !(!causal_attn && swa_type != LLAMA_SWA_TYPE_NONE &&
+              hparams.non_causal_type == LLAMA_NON_CAUSAL_TYPE_SWA_FULL)) {
+        std::vector<ggml_gpu_mask_row> gm_rows(n_tokens);
+        bool ok = true;
+        if (n_stream == 1) {
+            if (ubatch->n_seq_id[0] <= 0) {
+                ok = false;
+            }
+            const llama_seq_id seq0 = ok ? ubatch->seq_id[0][0] : -1;
+            if (seq0 < 0 || (size_t) seq0 >= seq_to_stream.size()) {
+                ok = false;
+            }
+            if (ok) {
+                const auto & cells = v_cells.at(seq_to_stream[seq0]);
+                const int64_t n_prefix = std::min<int64_t>(n_kv, cells.used_max_p1());
+                ok = n_kv <= (int64_t) cells.size() && cells.seq_covers_used(seq0) &&
+                     cells.used_min() == 0 && cells.used_max_p1() == cells.get_used() &&
+                     cells.is_prefix_pos_ordered((uint32_t) n_prefix);
+                const llama_pos * pos = cells.pos_data();
+                for (uint32_t i = 0; ok && i < n_tokens; ++i) {
+                    if (ubatch->n_seq_id[i] <= 0 || ubatch->pos[i] < 0) {
+                        ok = false;
+                        break;
+                    }
+                    const llama_seq_id s = ubatch->seq_id[i][0];
+                    if (s != seq0 && !cells.seq_covers_used(s)) {
+                        ok = false;
+                        break;
+                    }
+                    ok = ggml_gpu_mask_row_from_pos(pos, n_prefix, n_kv, ubatch->pos[i], causal_attn,
+                            n_swa, (int32_t) swa_type, n_swa_sink, gm_rows[i]);
+                }
+            }
+        } else {
+            for (int64_t s = 0; ok && s < n_stream; ++s) {
+                const uint32_t i0 = (uint32_t) (s * n_tps);
+                if (ubatch->n_seq_id[i0] != 1) {
+                    ok = false;
+                    break;
+                }
+                const llama_seq_id seq_id = ubatch->seq_id[i0][0];
+                if (seq_id < 0 || (size_t) seq_id >= seq_to_stream.size()) {
+                    ok = false;
+                    break;
+                }
+                const auto & cells = v_cells.at(seq_to_stream[seq_id]);
+                const int64_t n_prefix = std::min<int64_t>(n_kv, cells.used_max_p1());
+                if (n_kv > (int64_t) cells.size() || !cells.seq_covers_used(seq_id) ||
+                        cells.used_min() != 0 || cells.used_max_p1() != cells.get_used() ||
+                        !cells.is_prefix_pos_ordered((uint32_t) n_prefix)) {
+                    ok = false;
+                    break;
+                }
+                const llama_pos * pos = cells.pos_data();
+                for (int64_t ii = 0; ok && ii < n_tps; ++ii) {
+                    const uint32_t i = i0 + (uint32_t) ii;
+                    if (ubatch->n_seq_id[i] != 1 || ubatch->seq_id[i][0] != seq_id || ubatch->pos[i] < 0) {
+                        ok = false;
+                        break;
+                    }
+                    ok = ggml_gpu_mask_row_from_pos(pos, n_prefix, n_kv, ubatch->pos[i], causal_attn,
+                            n_swa, (int32_t) swa_type, n_swa_sink, gm_rows[i]);
+                }
+            }
+        }
+        if (ok) {
+            const bool check = ggml_gpu_mask_check_enabled();
+            const char * tag = swa_type != LLAMA_SWA_TYPE_NONE ? "gm_swa" : (causal_attn ? "gm_causal" : "gm_noncausal");
+            if (llama_gpu_mask_deferred_set(dst, n_kv, std::move(gm_rows), tag, check)) {
+                if (check) {
+                    if (dst->type == GGML_TYPE_F16) {
+                        set_input_attn_mask_impl<ggml_fp16_t>(args, (ggml_fp16_t *) dst->data, causal_attn);
+                    } else {
+                        set_input_attn_mask_impl<float>(args, (float *) dst->data, causal_attn);
+                    }
+                }
+                return;
+            }
+        }
+    }
 
     if (n_stream == 1 && causal_attn && swa_type == LLAMA_SWA_TYPE_NONE && !hparams.use_alibi && n_tokens > 0 &&
             rows == nullptr && !block_uniform && kq_mask_fast_enabled() && !ragged) {
@@ -9901,6 +10140,9 @@ int64_t llama_kv_cache::set_input_sj_far_mask(ggml_tensor * dst, const llama_uba
     GGML_ASSERT((packed || dst->type == GGML_TYPE_F16) && dst->ne[2] == 1 && sj_kvarn.enabled());
     if (llama_nk_dev_mask_enabled()) {
         kq_mask_deferred_drop(dst);
+    }
+    if (ggml_gpu_mask_enabled()) {
+        llama_gpu_mask_deferred_drop(dst);
     }
     const int64_t n_kv = packed ? dst->op_params[0] : dst->ne[0];
     const int64_t T    = dst->ne[1]*dst->ne[3];

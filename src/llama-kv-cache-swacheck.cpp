@@ -48,11 +48,14 @@ void llama_kv_cache::check_swa_mask(const ggml_tensor * dst, const llama_ubatch 
         return;
     }
 
-    // a deferred mask (filled on the device) has only its visible-prefix length per row on the host
+    // a deferred mask (filled on the device) has only its visible intervals per row on the host
     std::vector<int32_t> n_visible;
+    std::vector<ggml_gpu_mask_row> gm_rows;
     int64_t n_kv_deferred = 0;
-    const bool deferred = llama_kq_mask_deferred_get(dst, n_visible, &n_kv_deferred);
-    if (deferred && (int64_t) n_visible.size() != n_tokens) {
+    const bool deferred_gm = llama_gpu_mask_deferred_get(dst, gm_rows, &n_kv_deferred);
+    const bool deferred    = !deferred_gm && llama_kq_mask_deferred_get(dst, n_visible, &n_kv_deferred);
+    if ((deferred_gm && (int64_t) gm_rows.size() != n_tokens) ||
+            (deferred && (int64_t) n_visible.size() != n_tokens)) {
         return;
     }
 
@@ -71,6 +74,9 @@ void llama_kv_cache::check_swa_mask(const ggml_tensor * dst, const llama_ubatch 
         const char * row   = (const char *) dst->data + r*dst->nb[1];
 
         auto visible = [&](int64_t j) -> bool {
+            if (deferred_gm) {
+                return ggml_gpu_mask_cell_visible(gm_rows[r], j);
+            }
             if (deferred) {
                 return j < n_visible[r];
             }
