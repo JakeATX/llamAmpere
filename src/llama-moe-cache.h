@@ -131,6 +131,7 @@ public:
     bool          og_skip_enabled() const; // fork (ONEGRAPH skip, LLAMA_MOE_OG_SKIP=1 + LLAMA_MOE_SSD_SKIP_BUDGET): the device drops low-weight cold routes
     ggml_tensor * og_prefetch(ggml_context * ctx, ggml_tensor * pred_ids, int32_t tgt_il) const;
     bool          og_prefetch_active() const;
+    bool          og_idle_prefetch_active() const;
     int32_t       og_id_limit() const;
     bool          og_nano_enabled() const;
     bool          og_early_demand() const;

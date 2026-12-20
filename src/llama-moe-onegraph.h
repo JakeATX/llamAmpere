@@ -60,11 +60,12 @@ struct llama_moe_og {
     static llama_moe_og * create(ggml_backend_t main, ggml_backend_buffer_type_t buft, int32_t n_expert, int32_t n_rows,
                                  const std::vector<std::pair<void *, size_t>> & pins, serve_fn serve, snapshot_fn snapshot,
                                  int mode_val = llama_moe_og::mode(), int32_t pf_k = 0, int32_t pf_budget = 0,
-                                 bool pre_pinned = false, bool enable_exact_pf = false);
+                                 bool pre_pinned = false, bool enable_exact_pf = false, bool enable_idle_pf = false);
     ~llama_moe_og();
 
     int active_mode() const { return mode_val; }
     bool prefetch_active() const { return pf_ring != nullptr && pf_k_val > 0; }
+    bool idle_prefetch_active() const { return pf_ring != nullptr && pf_k_val > 0 && pf_ring->idle_mode != 0; }
     int32_t prefetch_k() const { return pf_k_val; }
     bool exact_pf_active() const { return exact_pf_on && ring_dev != nullptr && mode_val == 1; }
     bool exact_verify_active() const { return exact_pf_active() && vstage_slots > 0 && (bool) verify_serve; }

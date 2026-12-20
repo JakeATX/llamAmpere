@@ -928,7 +928,7 @@ llama_model_nemochonk::graph::graph(const llm_graph_params & params) :
                 ggml_build_forward_expand(gf, cur);
             }
             // fork (NANOPF): router-first expert prefetch (verbatim base path when exact-PF is off or ineligible).
-            if (shortcut && l.ffn_gate_inp && moe_cache != nullptr && cparams.moe_prefetch != 0 && !cparams.cb_eval &&
+            if (shortcut && l.ffn_gate_inp && moe_cache != nullptr && (cparams.moe_prefetch != 0 || moe_cache->og_idle_prefetch_active()) && !cparams.cb_eval &&
                     n_tokens > 0 && n_tokens <= 8 && n_tokens*hparams.n_expert_used(il) <= GGML_MOE_OG_MAX_IDS && cparams.ctx_type == LLAMA_CONTEXT_TYPE_DEFAULT &&
                     moe_cache->og_prefetch_active()) {
                 logits_early = build_lora_mm(l.ffn_gate_inp, shortcut);
