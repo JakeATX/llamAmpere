@@ -16,6 +16,7 @@
 
 
 #include "ggml.h"
+#include "ggml-defaults.h"
 #include "ggml-alloc.h"
 #include "ggml-backend.h"
 #include "ggml-cpp.h"
@@ -22126,7 +22127,7 @@ struct test_nano_mmid2 : public test_mul_mat_id {
 
     bool env_allows_route() const {
         const bool is_aif       = is_aif25_v3_family(type_a);
-        const bool env_master   = env_bool("LLAMA_NANO_MMID2", false);
+        const bool env_master   = env_bool("LLAMA_NANO_MMID2", !ggml_defaults_legacy());
         const bool env_sub      = is_aif ? env_bool("LLAMA_NANO_MMID2_AIF25", true) : env_bool("LLAMA_NANO_MMID2_MXFP4", true);
         const bool aif_disabled = is_aif && !env_bool("GGML_CUDA_AIF25_V3", true);
         const bool env_large    = env_bool("LLAMA_NANO_MMID2_LARGE", false);
@@ -22135,9 +22136,10 @@ struct test_nano_mmid2 : public test_mul_mat_id {
         const bool is_large     = expected_fire_idx == 2 || expected_fire_idx == 3 ||
                                   expected_fire_idx == 6 || expected_fire_idx == 7;
         const bool is_aif_small = expected_fire_idx == 4 || expected_fire_idx == 5;
-        const bool is_prod_down = bank != layout::fixture && !b;
+        // Generalized classifier enforces UP-only (b == true, ne11 == 1) when allow_large == false across all layouts.
+        const bool is_down      = !b;
         return expected_fire_idx >= 0 && env_master && env_sub && !aif_disabled &&
-               ((!is_large && !is_prod_down) || env_large) && (!is_aif_small || n <= aif_max_n);
+               ((!is_large && !is_down) || env_large) && (!is_aif_small || n <= aif_max_n);
     }
 
     bool eval_perf(ggml_backend_t backend, const char * filter, printer * output) override {
@@ -22213,7 +22215,7 @@ struct test_nano_mmid2 : public test_mul_mat_id {
         // 1. Check the env-driven initial evaluation just completed by eval().
         const uint64_t env_total = fire_fn(backend, -1);
         const uint64_t env_exp   = (expected_fire_idx >= 0) ? fire_fn(backend, expected_fire_idx) : 0;
-        const bool expect_env_fire = bank != layout::fixture && capable && env_allows_route();
+        const bool expect_env_fire = capable && env_allows_route();
         if (expect_env_fire) {
             if (env_exp < 1 || env_total != env_exp) {
                 printf("[NANO_MMID2] env-on fire mismatch: expected idx=%d >=1, got idx=%llu total=%llu ",
@@ -22529,7 +22531,8 @@ static void add_nano_mmid2_cases(std::vector<std::unique_ptr<test_case>> & cases
         }
     }
     for (ggml_type t : { GGML_TYPE_MXFP4, GGML_TYPE_AIF25_V3, GGML_TYPE_AIF25_V3_128 }) {
-        auto unmarked = std::make_unique<test_nano_mmid2>(t, 512, 10, true, 1024, 2, 768, 0, false, false, false, false, -1);
+        // Generalized UP-only contract: untagged UP shapes now fire on sm_86 when within shape/alignment envelope.
+        auto unmarked = std::make_unique<test_nano_mmid2>(t, 512, 10, true, 1024, 2, 768, 0, false, false, false, false, -2);
         unmarked->bank = test_nano_mmid2::layout::unmarked;
         cases.emplace_back(std::move(unmarked));
         auto cache = std::make_unique<test_nano_mmid2>(t, 1025, 10, true, 1024, 3, 768, 0, false, false, true);
@@ -22550,6 +22553,7 @@ static void add_nano_mmid2_cases(std::vector<std::unique_ptr<test_case>> & cases
     cases.emplace_back(new test_nano_mmid2(GGML_TYPE_MXFP4,    32, 10, true,  128, 8,  768, 0, false, false, false, false, -1, true));
     cases.emplace_back(new test_nano_mmid2(GGML_TYPE_MXFP4,    32, 10, false, 768, 8, 4096, 0, false, false, false, false, -1, true));
     cases.emplace_back(new test_nano_mmid2(GGML_TYPE_MXFP4,    16, 4, true, 33, 1,  768, 0, false, false, false, false, -1)); // odd M small-K
+    cases.emplace_back(new test_nano_mmid2(GGML_TYPE_MXFP4,    16, 4, true, 64, 1,  384, 0, false, false, false, false, -1)); // K % 256 != 0 (nb=12)
     cases.emplace_back(new test_nano_mmid2(GGML_TYPE_MXFP4,    16, 4, true, 64, 9,  768, 0, false, false, false, false, -1)); // n_tok > 8
     cases.emplace_back(new test_nano_mmid2(GGML_TYPE_AIF25_V3, 16, 4, true, 64, 1, 1536, 0, false, false, false, false, -1)); // nch=12 unsupported
     cases.emplace_back(new test_nano_mmid2(GGML_TYPE_AIF25_V3, 16, 4, true, 64, 9,  768, 0, false, false, false, false, -1)); // n_tok > 8

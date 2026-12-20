@@ -3,13 +3,14 @@
 //   Target types: GGML_TYPE_MXFP4, GGML_TYPE_AIF25_V3 (SPAN=256), GGML_TYPE_AIF25_V3_128 (SPAN=128)
 //   MXFP4 uses N = 1..7, AIF25 defaults to small-K N = 1..5 (LLAMA_NANO_MMID2_LARGE=1 and
 //   LLAMA_NANO_MMID2_AIF25_MAX_N=8 unlock full coverage). Other shapes/widths use stock dispatch.
-//   Default OFF (LLAMA_NANO_MMID2=1 enables).
+//   Default ON on sm_86 (LLAMA_NANO_MMID2=0 or LLAMA_DEFAULTS=legacy disables).
 //   CUDA-graph capture safe: zero host sync, zero global scratch allocations, zero mallocs.
 // =================================================================================================
 
 #include "nano-mmid2.cuh"
 #include "nano-mmid2-common.h"
 #include "mmid-mxfp4-down.cuh"
+#include "ggml-defaults.h"
 #include "mmvq.cuh"
 #include "ggml-backend-impl.h"
 
@@ -22,9 +23,10 @@
 namespace {
 
 static std::atomic<uint32_t> g_nano_mmid2_logged_mask{0};
+static std::atomic<uint32_t> g_nano_mmid2_bypass_warn_mask{0};
 
 static bool nano_mmid2_env_master() {
-    static const bool on = nano_mmid2_parse_bool_env(std::getenv("LLAMA_NANO_MMID2"), false);
+    static const bool on = nano_mmid2_parse_bool_env(std::getenv("LLAMA_NANO_MMID2"), !ggml_defaults_legacy());
     return on;
 }
 
@@ -2729,6 +2731,46 @@ bool ggml_cuda_nano_mmid2_try(ggml_backend_cuda_context & ctx, ggml_tensor * dst
         nano_mmid2_log_once(ctx.device, src0, (int) ids->ne[0], (int) ids->ne[1]);
     }
     return launched;
+#endif
+}
+
+void ggml_cuda_nano_mmid2_warn_device_cache_bypass(ggml_backend_cuda_context & ctx, const ggml_tensor * dst) {
+#if defined(GGML_USE_HIP) || defined(GGML_USE_MUSA)
+    (void) ctx;
+    (void) dst;
+#else
+    if (ctx.device < 0 || ctx.device >= 32 || dst == nullptr) {
+        return;
+    }
+    const uint32_t bit = 1u << (unsigned) ctx.device;
+    if ((g_nano_mmid2_bypass_warn_mask.load(std::memory_order_relaxed) & bit) != 0u) {
+        return;
+    }
+    const int force = ctx.nano_mmid2_force;
+    if (force < 0 || (force == 0 && !nano_mmid2_env_master())) {
+        return;
+    }
+    const int cc = ggml_cuda_info().devices[ctx.device].cc;
+    if (!nano_mmid2_device_supported(cc)) {
+        return;
+    }
+    // Check whether the op's type/shape would have matched nano-mmid2 had the weights been device-resident.
+    const nano_mmid2_desc d = nano_mmid2_desc_from_tensor(dst, /*w_is_host=*/false);
+    const nano_mmid2_route route = nano_mmid2_classify(d, nano_mmid2_current_policy(cc, force), /*require_nonnull_data=*/false);
+    if (route == NANO_MMID2_ROUTE_NONE) {
+        return;
+    }
+    if ((g_nano_mmid2_bypass_warn_mask.fetch_or(bit, std::memory_order_relaxed) & bit) == 0u) {
+        const ggml_tensor * src0 = dst->src[0];
+        const ggml_tensor * ids  = dst->src[2];
+        fprintf(stderr,
+                "[NANO-MMID2] WARN: bypassed by GGML_MOE_CACHE_DEVICE=1 on device %d "
+                "(type=%s M=%lld K=%lld n_exp=%lld n_ids=%lld n_tok=%lld; "
+                "set GGML_MOE_CACHE_DEVICE=0 to use nano-mmid2 or LLAMA_NANO_MMID2=0 to silence)\n",
+                ctx.device, ggml_type_name(src0->type),
+                (long long) src0->ne[1], (long long) src0->ne[0], (long long) src0->ne[2],
+                (long long) ids->ne[0], (long long) ids->ne[1]);
+    }
 #endif
 }
 

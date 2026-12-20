@@ -1,5 +1,7 @@
 #include "llama-grammar.h"
 
+#include "ggml-defaults.h"
+
 #include "llama-impl.h"
 #include "llama-vocab.h"
 #include "llama-sampler.h"
@@ -1675,16 +1677,15 @@ void llama_grammar_free_impl(struct llama_grammar * grammar) {
     delete grammar;
 }
 
-// LLAMA_GRAMMAR_SHARED_RULES=1: a clone shares the (never modified) rules of its source instead of copying them, so
-// its stacks keep pointing into the same rules and need no remap. Same rules, same stacks: same decisions.
-// Unset or 0 = off (default): each clone owns a copy of the rules
+// LLAMA_GRAMMAR_SHARED_RULES (default ON; =0 or LLAMA_DEFAULTS=legacy disables): a clone shares the (never modified)
+// rules of its source instead of copying them, so its stacks keep pointing into the same rules and need no remap.
+// Same rules, same stacks: same decisions.
 static bool llama_grammar_shared_rules() {
     static const bool v = [] {
         const char * e = getenv("LLAMA_GRAMMAR_SHARED_RULES");
-        const bool on = e != nullptr && atoi(e) != 0;
+        const bool on = (e != nullptr && e[0] != '\0') ? (atoi(e) != 0) : !ggml_defaults_legacy();
         if (on) {
-            // WARN, not INFO: llama-server drops INFO lines; the first call is the first clone (engage proof)
-            LLAMA_LOG_WARN("LLAMA_GRAMMAR_SHARED_RULES_ENGAGED: first grammar clone shares the immutable rules\n");
+            LLAMA_LOG_INFO("LLAMA_GRAMMAR_SHARED_RULES_ENGAGED: first grammar clone shares the immutable rules\n");
         }
         return on;
     }();

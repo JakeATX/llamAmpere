@@ -10,6 +10,7 @@
 #include "llama-split-buft.h"
 #include "../ggml/src/ggml-lsa-recall.h"
 #include "../ggml/src/ggml-nano-mmid2.h"
+#include "ggml-defaults.h"
 #include "llama-lsa-gather.h"
 #include "llama-sampler.h"
 #include "llama-ext.h"
@@ -3506,12 +3507,16 @@ ggml_tensor * llm_graph_context::build_lora_mm_id(
         res = slots == nullptr ?
             ggml_mul_mat_id(ctx0, w_mm, cur_mm, ids) :
             ggml_mul_mat_id(ctx0, !cached ? w_mm : moe_stream_il >= 0 ? moe_stream->get_experts(w, moe_stream_il) : moe_cache->get_experts(w), cur_mm, slots);
-        // fork: identify the model on the operation so cache views and tensor splits retain the same eligibility.
-        if (llama_arch_is_nano(model.arch, hparams.indexer_n_head) && ids->ne[1] <= 8 &&
+        // fork: tag eligible routed-expert MUL_MAT_ID decode ops across all architectures
+        // (generalized UP-only MXFP4 / AIF25_V3* default ON on sm_86; LLAMA_NANO_MMID2=0 or LLAMA_DEFAULTS=legacy disables).
+        if (ids->ne[1] <= 8 &&
                 (w->type == GGML_TYPE_MXFP4 || w->type == GGML_TYPE_AIF25_V3 || w->type == GGML_TYPE_AIF25_V3_128)) {
             static const bool enabled = [] {
                 const char * value = std::getenv("LLAMA_NANO_MMID2");
-                return value && std::atoi(value) != 0;
+                if (value != nullptr && value[0] != '\0') {
+                    return std::atoi(value) != 0;
+                }
+                return !ggml_defaults_legacy();
             }();
             if (enabled) {
                 res->op_params[GGML_MMID_NANO_PARAM] = GGML_MMID_NANO_TAG;
@@ -5172,10 +5177,14 @@ ggml_tensor * llm_graph_context::build_moe_reduce(ggml_tensor * experts, ggml_te
         const char * value = getenv("LLAMA_MOE_SMALL_REDUCE");
         return !value || atoi(value) != 0;
     }();
-    // fork: only reorder the weighted, small SUM_ROWS form that the parallel reduction can consume.
+    // fork: reorder the weighted, small SUM_ROWS form so the parallel reduction can consume it
+    // (default ON; GGML_CUDA_MOE_REDUCE_PAR=0 or LLAMA_DEFAULTS=legacy disables).
     static const bool reduce_par = [] {
         const char * value = getenv("GGML_CUDA_MOE_REDUCE_PAR");
-        return value && atoi(value) != 0;
+        if (value && value[0]) {
+            return atoi(value) != 0;
+        }
+        return !ggml_defaults_legacy();
     }();
     const bool adjacent = reduce_par && weights && n_tokens >= 1 && n_tokens <= 8 && n_embd % 4 == 0 &&
             experts->ne[1] >= 2 && experts->ne[1] <= 16 && n_expert_used_il > 1 &&

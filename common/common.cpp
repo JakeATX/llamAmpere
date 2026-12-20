@@ -4,6 +4,7 @@
 
 #include "build-info.h"
 #include "common.h"
+#include "ggml-defaults.h"
 #include "decensor.h"
 #include "arch-defaults.h"
 #include "feature-status.h"
@@ -1371,8 +1372,17 @@ common_gguf_info common_get_gguf_info(const std::string & fname) {
     info.n_ctx_train   = get_u32("context_length", 0);
     info.head_k        = get_u32("attention.key_length", 0);
     info.n_layer       = get_u32("block_count", 0);
+    info.n_layer_nextn = get_u32("nextn_predict_layers", 0);
     info.head_v        = get_u32("attention.value_length", info.head_k);
-    info.indexer_top_k = get_u32("attention.indexer_top_k", 0);
+    info.indexer_top_k = get_u32("attention.indexer.top_k", get_u32("attention.indexer_top_k", 0));
+    info.indexer_n_head = get_u32("attention.indexer.head_count", 0);
+    info.hc_streams    = get_u32("hyper_connection.count", 0);
+    {
+        const int64_t tok_id = gguf_find_key(gguf_ctx.get(), "tokenizer.ggml.tokens");
+        if (tok_id >= 0 && gguf_get_kv_type(gguf_ctx.get(), tok_id) == GGUF_TYPE_ARRAY) {
+            info.n_vocab = (uint32_t) gguf_get_arr_n(gguf_ctx.get(), tok_id);
+        }
+    }
 
     const int64_t cr_id = gguf_find_key(gguf_ctx.get(), (arch + ".attention.compress_ratios").c_str());
     if (cr_id >= 0) {
@@ -3620,9 +3630,10 @@ common_init_result::common_init_result(common_params & params, bool model_only, 
 
     if (nano_ub_policy_ok && !nano_ub_env_invalid && cparams.ctx_type == LLAMA_CONTEXT_TYPE_DEFAULT && params.n_gpu_layers != 0 && llama_model_is_nano(model) &&
             llama_model_host_expert_bytes(model) > 0) {
-        // Nano with host experts decodes from the VRAM expert cache; its auto size is free memory minus a compute reserve that grows with the ub
-        // (1.9 MiB per row above 512): ceiling 1024 hands ~1.9 GiB to the cache (32K plain 48.3 -> 50.4 tok/s, prefill unchanged). A positive
-        // LLAMA_UB_CEILING wins in either direction (lowering only here; raising is the table's job), LLAMA_NANO_UB_DEFAULT=0 and explicit -ub keep theirs.
+        // Permanent MoE cache reserve is now capped at 512 rows for single-GPU host-MoE (moe_boot_rows_cap), so
+        // keeping the dynamic ub ceiling at 2048/4096 costs 0 permanent decode VRAM while ub_fit_rows steps down
+        // automatically if temp scratch does not fit. Only apply explicit LLAMA_UB_CEILING lowering here;
+        // LLAMA_DEFAULTS=legacy restores the prior 1024 ceiling cut (unless LLAMA_NANO_UB_DEFAULT=0).
         const char * nub = getenv("LLAMA_NANO_UB_DEFAULT");
         const bool nano_off = nub && nub[0] && atoi(nub) == 0; // exact rollback: the whole Nano post-load adjustment is off, ceilings included
         const char * nano_b1_env = getenv("LLAMA_NANO_B1_PREFILL");
@@ -3632,7 +3643,7 @@ common_init_result::common_init_result(common_params & params, bool model_only, 
         if (!nano_off) {
             if (uc_v > 0) {
                 target = uc_v;
-            } else if (!nano_b1_on) {
+            } else if (ggml_defaults_legacy() && !nano_b1_on) {
                 target = 1024;
             }
         }
@@ -3641,21 +3652,21 @@ common_init_result::common_init_result(common_params & params, bool model_only, 
                     __func__, cparams.n_ubatch);
         }
         if (uc_v > 0 && !nano_off) {
-            params.n_ubatch_cap_src = "LLAMA_UB_CEILING"; // the effective source, even when nothing changes
+            params.n_ubatch_cap_src = "LLAMA_UB_CEILING";
         }
         const bool apply = target > 0 && target < (int32_t) params.n_ubatch;
         if (apply) {
             const uint32_t old_ub = params.n_ubatch;
             params.n_ubatch  = target;
             cparams.n_ubatch = std::min<uint32_t>(cparams.n_ubatch, (uint32_t) target);
-            params.n_ubatch_cap_src = uc_v > 0 ? "LLAMA_UB_CEILING" : "Nano host experts";
+            params.n_ubatch_cap_src = uc_v > 0 ? "LLAMA_UB_CEILING" : "Nano host experts (legacy)";
             if (!params.card_preset.empty()) {
                 const std::string from = " --ubatch-size " + std::to_string(old_ub);
                 const size_t pos = params.card_preset_flags.find(from);
                 if (pos != std::string::npos) { params.card_preset_flags.replace(pos, from.size(), " --ubatch-size " + std::to_string(target)); }
             }
             LOG_INF("%s: [NANOUB] Nano with host experts: dynamic ub ceiling %d (%s); LLAMA_NANO_UB_DEFAULT=0 restores the table\n", __func__,
-                    target, uc_v > 0 ? "LLAMA_UB_CEILING" : "more VRAM for the expert cache");
+                    target, uc_v > 0 ? "LLAMA_UB_CEILING" : "legacy 1024 cap");
         }
     }
 

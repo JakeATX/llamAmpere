@@ -8,12 +8,15 @@
 #ifdef __cplusplus
 #include "common.cuh"
 
-// Opt-in sm_86 routed-expert MUL_MAT_ID kernels for MXFP4 and AIF25_V3 / AIF25_V3_128.
+// Default-ON sm_86 UP-only routed-expert MUL_MAT_ID kernels for MXFP4 and AIF25_V3 / AIF25_V3_128.
+// Kill switches: LLAMA_NANO_MMID2=0 or LLAMA_DEFAULTS=legacy.
 bool ggml_cuda_nano_mmid2_try(ggml_backend_cuda_context & ctx, ggml_tensor * dst);
+// One-shot diagnostic when GGML_MOE_CACHE_DEVICE=1 intercepts an eligible UP-only MUL_MAT_ID before nano-mmid2.
+void ggml_cuda_nano_mmid2_warn_device_cache_bypass(ggml_backend_cuda_context & ctx, const ggml_tensor * dst);
 #endif
 
-// Runtime switches (all gated behind master LLAMA_NANO_MMID2=1, default 0):
-//   LLAMA_NANO_MMID2=0|1           : master enable (default 0)
+// Runtime switches (default ON on sm_86, UP-only; LLAMA_NANO_MMID2=0 or LLAMA_DEFAULTS=legacy disables):
+//   LLAMA_NANO_MMID2=0|1           : master enable (default 1 on sm_86 unless LLAMA_DEFAULTS=legacy)
 //   LLAMA_NANO_MMID2_MXFP4=0|1     : isolate MXFP4 routed-expert kernels (default = master)
 //   LLAMA_NANO_MMID2_AIF25=0|1     : isolate AIF25_V3 / AIF25_V3_128 routed-expert kernels (default = master)
 //   LLAMA_NANO_MMID2_LARGE=0|1     : enable large-K (DOWN) kernels (default 0; regressed vs stock on sm_86)

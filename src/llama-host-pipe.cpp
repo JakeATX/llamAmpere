@@ -2,6 +2,7 @@
 
 #include "llama-impl.h"
 #include "ggml-alloc.h"
+#include "ggml-defaults.h"
 
 #include <cstdlib>
 #include <cstring>
@@ -9,7 +10,10 @@
 bool llama_host_lite1_enabled() {
     static const bool on = [] {
         const char * v = getenv("LLAMA_HOST_LITE1");
-        return v && strcmp(v, "1") == 0;
+        if (v && v[0]) {
+            return strcmp(v, "0") != 0 && atoi(v) != 0;
+        }
+        return !ggml_defaults_legacy();
     }();
     return on;
 }

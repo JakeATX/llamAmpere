@@ -22,6 +22,7 @@ struct llama_context::b1_warm_job {
     uint64_t readbacks = 0;
 };
 #include "ggml.h"
+#include "ggml-defaults.h"
 #include "ggml-backend-bookkeep.h"
 #include "ggml-h2d-budget.h"
 #include "llama-arch.h"
@@ -2821,6 +2822,25 @@ llama_context::llama_context(const llama_model & model, llama_context_params par
                         (model.arch == LLM_ARCH_QWEN4EXP && llama_moe_cache_host_expert_bytes(model) > 0 && llama_ink_stream::wanted(model))) &&
                 dynamic_ubatch && cparams.n_ubatch > 512 && cparams.ctx_type == LLAMA_CONTEXT_TYPE_DEFAULT &&
                 cparams.causal_attn && !cparams.embeddings && !cparams.training;
+        // Generalized single-GPU host-offloaded MoE boot reserve cap (512 rows) so raising dynamic ub ceiling to
+        // 2048/4096 does not permanently burn 1.9-5.8 GiB of decode expert cache; prompt_buffers_resize / ub_fit_rows
+        // grows temp scratch dynamically and fails safe down to 512 rows. Kill switches: LLAMA_MOE_BOOT_ROWS_CAP=0,
+        // LLAMA_NANO_UB_DEFAULT=0 (on Nano), or LLAMA_DEFAULTS=legacy.
+        const char * moe_cap_env = getenv("LLAMA_MOE_BOOT_ROWS_CAP");
+        const bool moe_cap_on = (moe_cap_env && moe_cap_env[0]) ? (atoi(moe_cap_env) != 0) : !ggml_defaults_legacy();
+        const char * nano_ub_env_c = getenv("LLAMA_NANO_UB_DEFAULT");
+        const bool nano_floor_off = nano_ub_env_c && nano_ub_env_c[0] && atoi(nano_ub_env_c) == 0;
+        const bool is_nano_arch = llama_arch_is_nano(model.arch, model.hparams.indexer_n_head);
+        const bool is_frozen_moe_ship =
+                model.arch == LLM_ARCH_INKLING2 || model.arch == LLM_ARCH_INKLING2_LOOP ||
+                model.arch == LLM_ARCH_QWEN35MOE || model.arch == LLM_ARCH_QWEN4EXP;
+        const bool moe_boot_cap_cand = !ink_rows_cap && !is_frozen_moe_ship && moe_cap_on &&
+                !(is_nano_arch && nano_floor_off) && !cparams.op_offload &&
+                ubdefault && dynamic_ubatch && cparams.n_ubatch > 512 &&
+                cparams.ctx_type == LLAMA_CONTEXT_TYPE_DEFAULT && cparams.causal_attn &&
+                !cparams.embeddings && !cparams.training && !kv_stream_phase_arena.configured &&
+                !model.has_moe_bucket_splits && model.split_mode() != LLAMA_SPLIT_MODE_TENSOR &&
+                llama_moe_cache_host_expert_bytes(model) > 0;
         // [INKTSPLIT] under -sm tensor with LLAMA_INK_TSPLIT=1 the one device is the meta device and the cache size is
         // per card: each card holds its slice of every cached expert, so the budget is the free memory of the smallest
         // card (the reserve below is the one-card calibration, not re-measured for two cards)
@@ -2842,6 +2862,8 @@ llama_context::llama_context(const llama_model & model, llama_context_params par
                     gpu = d.dev;
                 }
             }
+            moe_boot_rows_cap = moe_boot_cap_cand && host_bytes > 0 && n_gpu == 1 && !tsplit_cache;
+            const bool reserve_rows_cap = ink_rows_cap || moe_boot_rows_cap;
             if (host_bytes > 0 && n_gpu >= 1) {
                 const char * extra_env = getenv("LLAMA_MOE_CACHE_AUTO_RESERVE_MIB");
                 // fork (INKVIS): the server loads an mmproj after this context; its GPU weights + compute stay out of
@@ -2849,23 +2871,24 @@ llama_context::llama_context(const llama_model & model, llama_context_params par
                 const char * mmproj_env = getenv("LLAMA_MOE_CACHE_AUTO_MMPROJ_MIB");
                 const double extra   = (extra_env ? std::max(0.0, atof(extra_env)) : 0.0) +
                                        (mmproj_env ? std::max(0.0, atof(mmproj_env)) : 0.0);
-                // fork (INKSTREAM): with ink_rows_cap the boot scratch stays at 512 rows, but the SWA cache (and the
+                // fork (INKSTREAM): with reserve_rows_cap the boot scratch stays at 512 rows, but the SWA cache (and the
                 // f32 attention scores of a 512-row prompt ubatch) is sized n_swa + n_ubatch: one score copy per extra
                 // cell (512 rows x n_head x 4 B). Without it 10ink/12ink at -ub 4096 peaked 12-14 MiB over the line.
                 const uint32_t n_swa_max = std::max(model.hparams.n_swa, model.hparams.n_swa_mid);
-                const double swa_extra = ink_rows_cap && n_swa_max > 0 ?
+                const double swa_extra = reserve_rows_cap && n_swa_max > 0 ?
                     (double) (cparams.n_ubatch - 512) * 512.0 * model.hparams.n_head() * 4.0 / (1024.0 * 1024.0) : 0.0;
-                const uint32_t ub_for_reserve = (ink_rows_cap || nano_b1_cap) ? 512u : cparams.n_ubatch;
+                const uint32_t ub_for_reserve = (reserve_rows_cap || nano_b1_cap) ? 512u : cparams.n_ubatch;
                 const double reserve0_formula = dsv41_ep2
                     ? (900.0 + 256.0 + (double) cparams.n_ctx * 1.0 / 1024.0 +
                        std::max(0.0, (double) ub_for_reserve - 512.0) * 1.45 + swa_extra + extra)
                     : (900.0 + 256.0 + (double) cparams.n_ctx * 2.0 / 1024.0 +
                        std::max(0.0, (double) ub_for_reserve - 512.0) * 1.9 + swa_extra + extra);
-                // fork (NANOUB): the formula above is the Inkling calibration; Nano's decode graph capture needs more at small ub: at ub 512
-                // the formula (1,228 MiB at ctx 36,864) died with CUDA out of memory at cudaGraphInstantiate, a 1,978 MiB reserve ran (HOME
-                // 3090 Ti, 13,480 MiB cache). Floor the reserve at 1,906 MiB + the ctx term; ub >= 1024 is above it already (2,201 MiB at 1024).
-                static const bool nano_floor_off = [] { const char * e = getenv("LLAMA_NANO_UB_DEFAULT"); return e && e[0] && atoi(e) == 0; }();
-                const double reserve0 = (llama_arch_is_nano(model.arch, model.hparams.indexer_n_head) && !nano_floor_off)
+                // fork (NANOUB): large-graph DSA+HC models (Nano and similar >=24-layer DSA+HC host-MoE models) need
+                // >= 1,906 MiB + ctx term at ub=512 so CUDA graph instantiation never OOMs.
+                const bool large_graph_floor = is_nano_arch ||
+                        (moe_boot_rows_cap && model.hparams.n_layer() >= 24 &&
+                         model.hparams.indexer_n_head > 0 && model.hparams.dsv4_hc_mult > 0);
+                const double reserve0 = (large_graph_floor && !nano_floor_off)
                     ? std::max(reserve0_formula, 1906.0 + (double) cparams.n_ctx * 2.0 / 1024.0 + swa_extra + extra)
                     : reserve0_formula;
                 // fork (SMALLFIT): LLAMA_SMALLFIT=1 or --fit-target (fit_margin_free_mib > 0) sizes the cache to the fit line
@@ -9613,6 +9636,24 @@ bool llama_context::mtp_ahead_init(llama_context & target) {
     if (!dev_dft || dev_dft != dev_tgt || ggml_backend_dev_type(dev_dft) != GGML_BACKEND_DEVICE_TYPE_GPU) {
         return false;
     }
+    // Auto-guard paired draft-ahead + exact-pq + GPU verify when auto-fit expanded context past 160K
+    // or when the target GPU is below 24 GB class (user-explicit LLAMA_MTP_DRAFT_AHEAD=1 has no LLAMA_MTP_AUTO_CTX_MAX).
+    if (const char * auto_ctx = getenv("LLAMA_MTP_AUTO_CTX_MAX"); auto_ctx && auto_ctx[0]) {
+        const uint32_t max_ctx = (uint32_t) std::max(0, atoi(auto_ctx));
+        size_t free_b = 0, total_b = 0;
+        ggml_backend_dev_memory(dev_tgt, &free_b, &total_b);
+        const bool ctx_over = max_ctx > 0 && target.cparams.n_ctx > max_ctx;
+        const bool vram_low = total_b > 0 && (total_b >> 20) < 23552;
+        if (ctx_over || vram_low) {
+            static std::atomic<bool> logged_da_guard{false};
+            if (!logged_da_guard.exchange(true)) {
+                LLAMA_LOG_INFO("%s: [DRAFT-AHEAD] auto paired trio disabled for n_ctx=%u / gpu=%zu MiB (limit %u / 23552 MiB)\n",
+                        __func__, target.cparams.n_ctx, total_b >> 20, max_ctx);
+            }
+            ah.failed = true;
+            return false;
+        }
+    }
     ggml_backend_t be_dft = backend_from_dev(dev_dft);
     ggml_backend_t be_tgt = target.backend_from_dev(dev_tgt);
     if (!be_dft || !be_tgt) {
@@ -12655,7 +12696,8 @@ bool llama_context::prompt_buffers_resize(uint32_t n_tokens, const llama_batch_e
         if (g_pp_overlap_active.load(std::memory_order_acquire) > 0) {
             rows = std::min(rows, pp_overlap_rows()); // PP-1: the refill owns the rest of the card
         }
-    } else if (ubdefault && single_seq_batch && dynamic_ubatch && sched_cache_mode == 0 && !moe_cache && n_tokens > 512 &&
+    } else if (ubdefault && single_seq_batch && dynamic_ubatch && sched_cache_mode == 0 &&
+            (!moe_cache || (moe_boot_rows_cap && !ink_rows_cap)) && n_tokens > 512 &&
             cparams.ctx_type == LLAMA_CONTEXT_TYPE_DEFAULT && !b1_cache_device_active) {
         // fork UBDEFAULT: without an expert cache any single-sequence prompt above 512 rows runs at its own size
         // (rounded up to 512) up to the ceiling — even when other slots already hold KV cells (multi-user prefill);
@@ -14313,16 +14355,26 @@ uint32_t llama_context::ub_fit_rows(uint32_t rows, uint32_t floor, uint32_t n_to
             }
             const size_t card_limit = (size_t) 23552 << 20;
             size_t ink_pool_extra = 0;
+            size_t floor_ink_extra = 0;
             if (ink_stream && ink_stream->armed()) {
                 const auto & hp = model.hparams;
                 uint32_t ff_max = 0;
                 for (uint32_t il = 0; il < hp.n_layer(); ++il) { ff_max = std::max(ff_max, hp.n_ff_exp(il)); }
                 const double per_row = 1.25 * 4.0 * hp.n_expert_used_max() * (hp.n_embd + 3.0 * ff_max);
                 ink_pool_extra = (size_t) (per_row * rows);
-            }
-            size_t floor_ink_extra = 0;
-            if (ink_stream && ink_stream->armed() && rows > 0) {
-                floor_ink_extra = (size_t) ((double) ink_pool_extra * ((double) floor / (double) rows));
+                if (rows > 0) {
+                    floor_ink_extra = (size_t) ((double) ink_pool_extra * ((double) floor / (double) rows));
+                }
+            } else if (moe_boot_rows_cap && moe_cache != nullptr && rows > floor && model.hparams.n_expert > 0) {
+                // Account for mul_mat_id temporary quantized activation / gathered-row scratch on the CUDA pool
+                // outside sizes[i] so promoted rungs (2048/4096) step down cleanly before OOM on 24 GB cards.
+                // Gated on moe_boot_rows_cap so LLAMA_DEFAULTS=legacy is 100% untouched.
+                const auto & hp = model.hparams;
+                uint32_t ff_max = 0;
+                for (uint32_t il = 0; il < hp.n_layer(); ++il) { ff_max = std::max(ff_max, hp.n_ff_exp(il)); }
+                const double per_row = 4.0 * (double) hp.n_expert_used_max() * ((double) hp.n_embd + 2.0 * (double) ff_max);
+                ink_pool_extra = (size_t) (per_row * rows);
+                floor_ink_extra = (size_t) (per_row * floor);
             }
             // Account for mtp_hidden handoff staging growth outside the compute graph so dynamic ub rungs
             // stay strictly <= GPU total - 1,024 MiB (eliminating +9/+15 MiB overshoots at cliff edges).
@@ -22492,6 +22544,40 @@ static bool llama_context_vgraph_env_enabled(
             *maxw_out = maxw;
         }
         return true;
+    }
+    // Remove HYBRID_TREE gate for 1-slot nemochonk verify graph plan reuse on >=16 GiB GPUs
+    // (never enabled on CPU-only or small cards <16 GiB; other shipped models keep their existing gated rules).
+    // Kill switches: LLAMA_SPEC_VGRAPH=0 or LLAMA_DEFAULTS=legacy.
+    if (!ggml_defaults_legacy() && model.arch == LLM_ARCH_NEMOCHONK && cparams.n_seq_max == 1 &&
+            cparams.ctx_type == LLAMA_CONTEXT_TYPE_DEFAULT && !cparams.pipeline_parallel) {
+        size_t min_gpu_total = SIZE_MAX;
+        for (const auto & d : model.devices) {
+            if (!d.dev) {
+                continue;
+            }
+            const auto dtype = ggml_backend_dev_type(d.dev);
+            if (dtype == GGML_BACKEND_DEVICE_TYPE_GPU || dtype == GGML_BACKEND_DEVICE_TYPE_IGPU) {
+                size_t free_b = 0, total_b = 0;
+                ggml_backend_dev_memory(d.dev, &free_b, &total_b);
+                if (total_b > 0) {
+                    min_gpu_total = std::min(min_gpu_total, total_b);
+                }
+            }
+        }
+        if (min_gpu_total != SIZE_MAX && min_gpu_total >= ((size_t) 16u << 30)) {
+            const int maxw = std::min(vgraph_default_maxw(), 32);
+            if (log_vgraph2c) {
+                static std::atomic<bool> logged{false};
+                if (!logged.exchange(true)) {
+                    LLAMA_LOG_INFO("llama_context: [VGRAPH] per-width verify graph plans default on (nemochonk 1-slot; widths <= %d kept; LLAMA_SPEC_VGRAPH=0 or LLAMA_DEFAULTS=legacy disables)\n",
+                            maxw);
+                }
+            }
+            if (maxw_out) {
+                *maxw_out = maxw;
+            }
+            return true;
+        }
     }
     return llama_q4p_round_enabled() || llama_q4p_mu_enabled() || llama_q4s_pipestop_enabled() || llama_q4s_win_enabled();
 }

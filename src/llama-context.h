@@ -1105,7 +1105,8 @@ private:
     int64_t  ink_stream_t0_us  = 0;
     uint32_t ink_stream_rows_max = 0; // largest ubatch run while armed
     int      ink_stream_fails = 0;    // arm failures in a row; at 2 the streamer stops trying
-    bool     ink_rows_cap = false;    // Inkling with host experts: prompt rows stay at 512 unless the streamer is armed
+    bool     ink_rows_cap = false;    // Inkling/Qwen4 with host experts: prompt rows stay at 512 unless the streamer is armed
+    bool     moe_boot_rows_cap = false; // single-GPU host-offloaded MoE with dynamic ub: boot reserve capped at 512 rows, prompt grows via ub_fit_rows
     bool     nano_b1_cap  = false;    // Nano with LLAMA_NANO_B1_PREFILL=1: keep full decode MoE cache at -ub 2048/4096
     // fork (CACHELOAN): after a streamed prompt, decode keeps a small reserve and the MoE cache takes the rest of the card
     bool     ink_loan       = false;  // LLAMA_INK_CACHE_LOAN=0 = off

@@ -7278,15 +7278,30 @@ private:
                     (task.params.sampling.penalty_repeat != 1.0f ||
                      task.params.sampling.penalty_freq   != 0.0f ||
                      task.params.sampling.penalty_present != 0.0f);
+            // Auto-guard table-enabled LLAMA_MTP_GPU_VERIFY when auto-fit expands context past 160K
+            // or on <24 GB cards (user-explicit LLAMA_MTP_GPU_VERIFY=1/greedy still overrides).
+            bool gpu_verify_ok = server_mtp_gpu_verify_enabled();
+            if (gpu_verify_ok && !common_arch_defaults_env_is_user("LLAMA_MTP_GPU_VERIFY")) {
+                const uint32_t n_ctx_cur = ctx_tgt ? llama_n_ctx(ctx_tgt) : 0;
+                const size_t min_mib = common_arch_min_gpu_total_mib(params_base);
+                if (n_ctx_cur > 163840 || (min_mib > 0 && min_mib < 23552)) {
+                    gpu_verify_ok = false;
+                    static std::atomic<bool> logged_gv_guard{false};
+                    if (!logged_gv_guard.exchange(true)) {
+                        SRV_INF("auto LLAMA_MTP_GPU_VERIFY skipped for n_ctx=%u / min_gpu=%zu MiB (set LLAMA_MTP_GPU_VERIFY=1 explicitly to override)\n",
+                                n_ctx_cur, min_mib);
+                    }
+                }
+            }
             // Beat needs the target probabilities and the residual draw on the CPU.
             if (slot.can_speculate() && !task.params.sampling.spec_lossy && (!slot_has_pen || pen_linear_ok) &&
-                    (server_mtp_gpu_verify_enabled() || (tool_gpu && server_mtp_topk_verify_enabled()))) {
+                    (gpu_verify_ok || (tool_gpu && server_mtp_topk_verify_enabled()))) {
                 speculative_sampler = common_sampler_get_greedy_backend(slot.smpl.get(), model_tgt);
-                if (!speculative_sampler && server_mtp_gpu_verify_enabled() && server_mtp_gpu_verify_sampled_enabled()) {
+                if (!speculative_sampler && gpu_verify_ok && server_mtp_gpu_verify_sampled_enabled()) {
                     speculative_sampler = common_sampler_get_backend_verify(slot.smpl.get());
                     speculative_sampled  = speculative_sampler != nullptr;
                 }
-                if (!speculative_sampler && server_mtp_gpu_verify_enabled()) {
+                if (!speculative_sampler && gpu_verify_ok) {
                     SLT_INF(slot, "%s", "GPU verification ineligible for sampler settings; using CPU verification\n");
                 }
             }

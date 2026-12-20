@@ -17,6 +17,7 @@
 #include "llama-moe-cache-lru.h"
 #include "llama-moe-idle-prefetch.h"
 #include "ggml-h2d-budget.h"
+#include "ggml-defaults.h"
 #include "../ggml/src/ggml-backend-impl.h" // [EP2] ggml_backend_is_meta, ggml_backend_meta_simple_backend, ggml_backend_meta_mirrored_simple_tensor
 
 #include "ggml-cpp.h"
@@ -1309,12 +1310,6 @@ struct llama_moe_cache::impl {
         // fork: exact Nano lookups use the demand bank itself, with capacity checked for the entire ubatch.
         const char * spec = getenv("LLAMA_NANO_SPEC_CACHE");
         og_verify = model.arch == LLM_ARCH_NEMOCHONK && devices.size() == 1 && spec && strcmp(spec, "1") == 0;
-        const char * early = getenv("LLAMA_NANO_EARLY_DEMAND");
-        og_early = moe_prefetch != 0 && model.arch == LLM_ARCH_NEMOCHONK && early && strcmp(early, "1") == 0 &&
-                devices.size() == 1 && ram_tier == nullptr;
-        if (og_early || og_verify) {
-            og_id_limit = GGML_MOE_OG_RECORD_IDS;
-        }
         arc_on = llama_moe_cache_arc_enabled();
         const bool want_idle_pf = llama_moe_idle_prefetch_enabled() && (moe_prefetch != 0 || model.arch == LLM_ARCH_NEMOCHONK);
         if (llama_moe_idle_prefetch_enabled() && !want_idle_pf) {
@@ -1325,6 +1320,33 @@ struct llama_moe_cache::impl {
         if (want_idle_pf && exact_pf_active_cfg) {
             LLAMA_LOG_WARN("%s: [IDLE-PF] LLAMA_MOE_IDLE_PREFETCH=1 deferred while LLAMA_NANO_EXACT_PF=1 is active "
                     "(exact-PF uses its own router-first copy stream; idle-PF currently hooks the ONEGRAPH staging ring)\n", __func__);
+        }
+        // Generalized early ONEGRAPH demand dispatch: LLAMA_MOE_OG_EARLY_DEMAND (alias LLAMA_NANO_EARLY_DEMAND).
+        // Default ON for 1-GPU ONEGRAPH host-MoE models with a pre-attention parallel MoE shortcut (hc_moe_read != nullptr)
+        // without requiring manual --moe-prefetch; =0 or LLAMA_DEFAULTS=legacy disables. Strictly gated on
+        // has_parallel_moe_shortcut so architectures without a pre-attention shortcut (e.g. qwen4exp) keep predictive
+        // ONEGRAPH-PF (--moe-prefetch) untouched.
+        const char * early_env = getenv("LLAMA_MOE_OG_EARLY_DEMAND");
+        if (early_env == nullptr || early_env[0] == '\0') {
+            early_env = getenv("LLAMA_NANO_EARLY_DEMAND");
+        }
+        const bool early_explicit = early_env != nullptr && early_env[0] != '\0';
+        const bool early_req = early_explicit ? (atoi(early_env) != 0) : !ggml_defaults_legacy();
+        const bool has_parallel_moe_shortcut = std::any_of(model.layers.begin(), model.layers.end(),
+                [](const auto & l) { return l.hc_moe_read != nullptr; });
+        const bool early_eligible = !no_alloc && !tsplit && devices.size() == 1 && !kvtail_ok &&
+                n_zero == 0 && !round_on && !stage_on && fewrow_r == 0 && !trace_requested &&
+                ram_tier == nullptr && !exact_pf_active_cfg && !want_idle_pf;
+        if (early_explicit && early_req && !has_parallel_moe_shortcut && !no_alloc) {
+            LLAMA_LOG_WARN("%s: [ONEGRAPH] LLAMA_MOE_OG_EARLY_DEMAND=1 ignored: model has no pre-attention parallel MoE shortcut (hc_moe_read)\n", __func__);
+        }
+        og_early = early_eligible && early_req && has_parallel_moe_shortcut;
+        if (og_early && moe_prefetch != 0 && !no_alloc) {
+            LLAMA_LOG_WARN("%s: [ONEGRAPH] exact early demand active and supersedes predictive ONEGRAPH-PF (--moe-prefetch %d); set LLAMA_MOE_OG_EARLY_DEMAND=0 to use predictive prefetch\n",
+                    __func__, moe_prefetch);
+        }
+        if (og_early || og_verify) {
+            og_id_limit = GGML_MOE_OG_RECORD_IDS;
         }
         if (!og_early && (moe_prefetch != 0 || want_idle_pf) && !no_alloc && !tsplit && devices.size() == 1 && !kvtail_ok &&
                 n_zero == 0 && !round_on && !stage_on && fewrow_r == 0 && !trace_requested &&
@@ -2041,7 +2063,8 @@ struct llama_moe_cache::impl {
                 want_og, exact_pf_arg ? 0 : og_pf_k, exact_pf_arg ? 0 : og_pf_budget, /*pre_pinned=*/false, exact_pf_arg,
                 exact_pf_arg ? false : og_idle_pf_on));
             if (og_early && og_devs[id] && want_og == 1) {
-                LLAMA_LOG_INFO("%s: [ONEGRAPH] exact early demand enabled (up to %d routes per bank)\n", __func__, og_id_limit);
+                LLAMA_LOG_INFO("%s: [ONEGRAPH] exact early demand enabled (up to %d routes per bank; LLAMA_MOE_OG_EARLY_DEMAND=0 disables)\n",
+                        __func__, og_id_limit);
             }
             if (og_devs[id] && og_devs[id]->prefetch_active()) {
                 og_pf_build_remap(model, og_devs[id].get(), devices[id].buft);

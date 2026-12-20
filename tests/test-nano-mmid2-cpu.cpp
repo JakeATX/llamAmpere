@@ -272,24 +272,45 @@ static int test_classifier_contract() {
     CHECK(nano_mmid2_classify(make_valid_desc(GGML_TYPE_AIF25_V3, 768, 4096, 512, 10, 5, true), lg_cap5, true) == NANO_MMID2_ROUTE_AIF25_SMALL_TN, "lg_cap5 aif25 small n=5 ok");
     CHECK(nano_mmid2_classify(make_valid_desc(GGML_TYPE_AIF25_V3, 768, 4096, 512, 10, 6, true), lg_cap5, true) == NANO_MMID2_ROUTE_NONE, "lg_cap5 aif25 small n=6 falls back");
 
+    // Generalized UP-only contract: non-Nano shapes with aligned K/M/n_ids/n_exp are accepted for UP (ne11==1),
+    // while DOWN (ne11==n_ids > 1) stays gated behind allow_large=true.
     for (ggml_type type : { GGML_TYPE_MXFP4, GGML_TYPE_AIF25_V3, GGML_TYPE_AIF25_V3_128 }) {
-        for (int ffn : { 1024, 2048, 3072, 4096 }) {
+        for (int ffn : { 1024, 1536, 2048, 3072, 4096 }) {
             auto up   = make_valid_desc(type, 768, ffn, 512, 10, 3, true);
+            up.nano   = false;
             auto down = make_valid_desc(type, ffn, 768, 384, 10, 2, false);
-            CHECK(nano_mmid2_classify(up, all_on, true) != NANO_MMID2_ROUTE_NONE, "split up rejected");
-            CHECK(nano_mmid2_classify(down, all_on, true) == NANO_MMID2_ROUTE_NONE, "unmarked bank accepted");
-            down.bucket = true;
-            CHECK(nano_mmid2_classify(down, all_on, true) != NANO_MMID2_ROUTE_NONE, "split bucket down rejected");
+            down.nano = false;
+            CHECK(nano_mmid2_classify(up, up_only, true) != NANO_MMID2_ROUTE_NONE, "generalized UP rejected");
+            CHECK(nano_mmid2_classify(up, all_on,  true) != NANO_MMID2_ROUTE_NONE, "split up rejected");
+            CHECK(nano_mmid2_classify(down, up_only, true) == NANO_MMID2_ROUTE_NONE, "DOWN must fall back under up_only");
+            if (ffn >= 2048 || ffn == 1024) {
+                CHECK(nano_mmid2_classify(down, all_on, true) != NANO_MMID2_ROUTE_NONE, "allow_large down rejected");
+            }
         }
+        auto gen_up = make_valid_desc(type, 512, 1536, 64, 8, 2, true);
+        gen_up.nano = false;
+        CHECK(nano_mmid2_classify(gen_up, up_only, true) != NANO_MMID2_ROUTE_NONE, "non-Nano K=512 M=1536 n_ids=8 n_exp=64 UP must be accepted");
+        auto gen_down = make_valid_desc(type, 512, 1536, 64, 8, 2, false);
+        gen_down.nano = false;
+        CHECK(nano_mmid2_classify(gen_down, up_only, true) == NANO_MMID2_ROUTE_NONE, "non-Nano K=512 DOWN must be rejected under up_only");
+        CHECK(nano_mmid2_classify(gen_down, all_on, true) != NANO_MMID2_ROUTE_NONE, "non-Nano K=512 DOWN accepted under all_on");
         auto bank = make_valid_desc(type, 4096, 768, 9001, 10, 4, false);
         bank.cache_bank = true;
-        CHECK(nano_mmid2_classify(bank, all_on, true) != NANO_MMID2_ROUTE_NONE, "cache bank rejected");
-        bank.cache_bank = false;
-        CHECK(nano_mmid2_classify(bank, all_on, true) == NANO_MMID2_ROUTE_NONE, "arbitrary expert count");
-        CHECK(nano_mmid2_classify(make_valid_desc(type, 768, 4096, 512, 8, 1, true), all_on, true) == NANO_MMID2_ROUTE_NONE, "wrong top k");
-        CHECK(nano_mmid2_classify(make_valid_desc(type, 768, 4096, 512, 10, 1, false), all_on, true) == NANO_MMID2_ROUTE_NONE, "wrong broadcast");
-        CHECK(nano_mmid2_classify(make_valid_desc(type, 768, 1536, 512, 10, 1, true), all_on, true) == NANO_MMID2_ROUTE_NONE, "unvalidated split");
+        CHECK(nano_mmid2_classify(bank, up_only, true) == NANO_MMID2_ROUTE_NONE, "large DOWN cache bank rejected under up_only");
+        CHECK(nano_mmid2_classify(bank, all_on, true) != NANO_MMID2_ROUTE_NONE, "large DOWN cache bank accepted under all_on");
+        // Out-of-envelope shape rejections (replace legacy hardcoded Nano-only checks with exact mathematical guards)
+        CHECK(nano_mmid2_classify(make_valid_desc(type, 768, 4097, 64, 8, 1, true), all_on, true) == NANO_MMID2_ROUTE_NONE, "M > 4096 rejected");
+        CHECK(nano_mmid2_classify(make_valid_desc(type, 768, 1,    64, 8, 1, true), all_on, true) == NANO_MMID2_ROUTE_NONE, "M <= 1 rejected");
+        CHECK(nano_mmid2_classify(make_valid_desc(type, 768, 64, 65536, 8, 1, true), all_on, true) == NANO_MMID2_ROUTE_NONE, "n_exp > 65535 rejected");
+        CHECK(nano_mmid2_classify(make_valid_desc(type, 768, 64,    4, 8, 1, true), all_on, true) == NANO_MMID2_ROUTE_NONE, "n_ids > n_exp rejected");
+        auto bad_ne11 = make_valid_desc(type, 768, 64, 64, 8, 1, true);
+        bad_ne11.ne11 = 2;
+        bad_ne11.x_nb2 = bad_ne11.x_nb1 * 2;
+        CHECK(nano_mmid2_classify(bad_ne11, all_on, true) == NANO_MMID2_ROUTE_NONE, "ne11 != 1 && ne11 != n_ids rejected");
     }
+    CHECK(nano_mmid2_classify(make_valid_desc(GGML_TYPE_MXFP4, 384, 64, 64, 8, 1, true), all_on, true) == NANO_MMID2_ROUTE_NONE, "MXFP4 K=384 (nb=12 % 8 != 0) rejected");
+    CHECK(nano_mmid2_classify(make_valid_desc(GGML_TYPE_MXFP4, 2304, 64, 64, 8, 1, false), all_on, true) == NANO_MMID2_ROUTE_NONE, "MXFP4 large K=2304 (nb=72 % 16 != 0) rejected");
+    CHECK(nano_mmid2_classify(make_valid_desc(GGML_TYPE_AIF25_V3, 768, 40, 64, 8, 1, true), all_on, true) == NANO_MMID2_ROUTE_NONE, "AIF25 M % 16 != 0 rejected");
     CHECK(nano_mmid2_classify(make_valid_desc(GGML_TYPE_MXFP4, 4096, 1, 512, 10, 1, true), experimental, true) == NANO_MMID2_ROUTE_NONE, "indexed rows");
     CHECK(nano_mmid2_classify(make_valid_desc(GGML_TYPE_AIF25_V3, 768, 64, 64, 43, 3, true), experimental, true) == NANO_MMID2_ROUTE_NONE, "129 routes");
     const auto valid = make_valid_desc(GGML_TYPE_MXFP4, 768, 4096, 512, 10, 4, true);
@@ -371,9 +392,10 @@ static int test_classifier_real_ggml_tensors() {
         ggml_tensor * ids = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, c.n_ids, c.n_tok);
         ggml_tensor * out = ggml_mul_mat_id(ctx, as, b, ids);
 
-        CHECK(nano_mmid2_classify(nano_mmid2_desc_from_tensor(out, false), all_on, false) == NANO_MMID2_ROUTE_NONE, "unmarked model accepted");
+        // Generalized classifier accepts eligible shapes without requiring GGML_MMID_NANO_TAG
+        CHECK(nano_mmid2_classify(nano_mmid2_desc_from_tensor(out, false), all_on, false) == c.exp_route, "generalized real tensor rejected");
         ggml_set_name(as, "moe_cache.blk.0.ffn_up_exps_hot.weight");
-        CHECK(nano_mmid2_classify(nano_mmid2_desc_from_tensor(out, false), all_on, false) == NANO_MMID2_ROUTE_NONE, "unmarked cache accepted");
+        CHECK(nano_mmid2_classify(nano_mmid2_desc_from_tensor(out, false), all_on, false) == c.exp_route, "generalized cache tensor rejected");
         ggml_set_name(as, "as");
         out->op_params[GGML_MMID_NANO_PARAM] = GGML_MMID_NANO_TAG;
         CHECK(as->nb[0] == c.exp_nb0, "real GGML nb[0] mismatch for %s: got %zu exp %zu",

@@ -2,8 +2,10 @@
 
 #include "arch-defaults.h"
 #include "../src/llama-ext.h"
+#include "../ggml/src/ggml-backend-moe-cache.h"
 
 #include "common.h"
+#include "ggml-defaults.h"
 #include "log.h"
 #include "gguf.h"
 #include "spec-pipestop.h"
@@ -188,24 +190,51 @@ R"ARCHJSON(
     {
       "name": "Mistral 5 NemoChonk (Nano, Flash)",
       "arch": ["nemochonk"],
-      "ub": {"ladder": true, "ceiling_24g": 2048, "needs_ctx": false, "batch_24g": 0,
-             "why": "M5-PORT: generic ladder, ceiling 2048 because the plain-op indexer scores ub x cells; no sweep yet"},
+      "ub": {"ladder": true, "ceiling_24g": 4096, "needs_ctx": false, "batch_24g": 0,
+             "why": "moe_boot_rows_cap keeps permanent MoE cache reserve at 512 rows while ub_fit_rows grows temp scratch to 2048/4096 (+55..+64% Gen4x8 prefill) and steps down cleanly if VRAM is tight; LLAMA_DEFAULTS=legacy restores prior 1024 cap"},
       "lean_prompt": {"24g": "auto", "small": "auto",
-             "why": "auto = the engine's free-MiB rule (no NemoChonk sweep yet)"},
+             "why": "auto = the engine's free-MiB rule"},
       "kv": {"type_k": "sjkvarn4", "type_v": "sjkvarn4", "why": "Jake 12-17: KV is SJ-KVaRN 4/4 on every NemoChonk target (indexer keys Q8_0 in code)"},
       "spec": null,
-      "spec_note": "built-in MTP head on by default: spec-defaults.cpp row nemochonk (draft-mtp-adaptive, n-max 3 = the model's MTP depth). NO speed gate yet: row and values are COORD-taichi's 12-17 instruction, gate before release",
+      "spec_note": "built-in MTP head on by default: spec-defaults.cpp row nemochonk (draft-mtp-adaptive)",
       "parallel": 1,
-      "env_on": [],
-      "apply_env": [
-        {"env": "GGML_CUDA_TOPK_TIE_KEY", "value": "1", "why": "tie-stable large-k selector: the top-2048 token selection of the sparse-attention layers must not flip on ties between runs (=0 kill switch)"}
+      "env_on": [
+        {"env": "GGML_CUDA_MOE_REDUCE_PAR",   "off": "0", "why": "sm_80+ bit-exact parallel MoE expert combine (-34.5% two-bank combine; =0 or LLAMA_DEFAULTS=legacy off)"},
+        {"env": "GGML_CUDA_TOPK_REDUX",       "off": "0", "why": "sm_80+ bit-exact warp-reduction router top-k (-3.2..-8.2%; =0 or LLAMA_DEFAULTS=legacy off)"},
+        {"env": "LLAMA_HOST_LITE1",           "off": "0", "why": "single-thread submit for tiny lite CPU graph parts (+0.5 tok/s Nano / +2.7% Qwen4 / +7.3% Inkling, bit-exact; =0 or LLAMA_DEFAULTS=legacy off)"},
+        {"env": "LLAMA_GRAMMAR_SHARED_RULES", "off": "0", "why": "share immutable grammar rules across clones (29.7 -> 2.6 us, exact; =0 or LLAMA_DEFAULTS=legacy off)"},
+        {"env": "LLAMA_NANO_MMID2",           "off": "0", "why": "sm_86 UP-only MXFP4/AIF25_V3 routed-expert decode kernel (LARGE=false, AIF25_MAX_N=5, +2.14..+2.21% bit-exact; =0 or LLAMA_DEFAULTS=legacy off)"},
+        {"env": "LLAMA_MOE_OG_EARLY_DEMAND",  "off": "0", "why": "1-GPU ONEGRAPH exact early demand overlap behind attention (+4.31 warm / +5.44 cold tok/s bit-exact; =0 or LLAMA_DEFAULTS=legacy off)"},
+        {"env": "LLAMA_NANO_MTP_NARROW",      "off": "0", "why": "1-slot MTP catch-up stores K/V + indexer keys only (F16 + SJ-KVaRN 4/4, +0.56 tok/s decode +2.0% prefill bit-exact; =0 or LLAMA_DEFAULTS=legacy off)"},
+        {"env": "LLAMA_SPEC_VGRAPH",          "off": "0", "why": "1-slot per-width verify graph plan reuse (+0.9% decode, >=16 GiB GPU; =0 or LLAMA_DEFAULTS=legacy off)"}
       ],
-      "watch": [],
+      "apply_env": [
+        {"env": "GGML_CUDA_TOPK_TIE_KEY",     "value": "1",     "why": "tie-stable large-k selector: the top-2048 token selection of the sparse-attention layers must not flip on ties between runs (=0 kill switch)"},
+        {"env": "LLAMA_M5_GDP_TAPEFOLD",      "value": "1",     "cap_default": true, "single_slot": true, "no_tsplit": true, "sm80_only": true, "why": "1-plane 128x64 fused GDP linear attention (+4.0% decode, -57 MiB/seq RS; sm_80+ layer-split 1-slot only; =0 or LLAMA_DEFAULTS=legacy off)"},
+        {"env": "LLAMA_NANO_DRAFT_SHORTLIST", "value": "65536", "cap_default": true, "why": "zero-copy 65K Tekken frequency-ranked prefix draft head (target verify stays full vocab so p/q is exact; +7.3% decode; =0 or LLAMA_DEFAULTS=legacy off)"},
+        {"env": "LLAMA_MTP_DRAFT_AHEAD",      "value": "1",     "cap_default": true, "single_slot": true, "single_card": true, "small_skip": true, "no_tsplit": true, "max_ctx": 163840, "paired_group": "mtp_draft_ahead", "why": "overlapped GPU draft-ahead paired with EXACT_PQ=1 and GPU_VERIFY=1 (24 GB 1-card 1-slot <=160K ctx only; =0 or LLAMA_DEFAULTS=legacy off)"},
+        {"env": "LLAMA_MTP_AHEAD_EXACT_PQ",   "value": "1",     "cap_default": true, "single_slot": true, "single_card": true, "small_skip": true, "no_tsplit": true, "max_ctx": 163840, "paired_group": "mtp_draft_ahead", "why": "exact p/q acceptance paired with LLAMA_MTP_DRAFT_AHEAD=1 (=0 disables paired trio)"},
+        {"env": "LLAMA_MTP_GPU_VERIFY",       "value": "1",     "cap_default": true, "single_slot": true, "single_card": true, "small_skip": true, "no_tsplit": true, "max_ctx": 163840, "paired_group": "mtp_draft_ahead", "why": "GPU-side verify IDs paired with LLAMA_MTP_DRAFT_AHEAD=1 (auto-guarded >160K ctx / <24 GB; =0 disables paired trio)"},
+        {"env": "GGML_CUDA_TOPK_HIST_DIRECT", "value": "1",     "cap_default": true, "sm80_only": true, "why": "sm_80+ multi-CTA 12-bit histogram Top-K + direct sparse FA indices (=0 or LLAMA_DEFAULTS=legacy off)"},
+        {"env": "GGML_CUDA_NANO_HC_FUSE",     "value": "1",     "cap_default": true, "sm80_only": true, "why": "sm_80+ fused 3-stream hyper-connection projection + RMSNorm (=0 or LLAMA_DEFAULTS=legacy off)"},
+        {"env": "LLAMA_NANO_GPU_MASK",        "value": "1",     "cap_default": true, "sm80_only": true, "why": "sm_80+ GPU-side causal/SWA F16/F32 mask generation (=0 or LLAMA_DEFAULTS=legacy off)"},
+        {"env": "GGML_CUDA_AMP_EVICT_FIRST",  "value": "1",     "cap_default": true, "sm86_only": true, "why": "sm_86 L2::evict_first + .L2::256B weight streaming hints on T<=8 (=0 or LLAMA_DEFAULTS=legacy off)"},
+        {"env": "GGML_CUDA_AMP_L2_SWIZZLE",   "value": "1",     "cap_default": true, "sm86_only": true, "why": "sm_86 bijective 2D L2-aware CTA rasterization (=0 or LLAMA_DEFAULTS=legacy off)"},
+        {"env": "GGML_CUDA_AMP_QPTX",         "value": "1",     "cap_default": true, "sm86_only": true, "why": "sm_86 bit-exact activation-quantizer PTX (=0 or LLAMA_DEFAULTS=legacy off)"}
+      ],
+      "watch": [
+        {"env": "GGML_CUDA_ROUTERT_V2",      "why": "solo slowdown on Nano: keep OFF"},
+        {"env": "LLAMA_MOE_IDLE_PREFETCH",   "why": "-10.3 tok/s regression on Nano: keep OFF"},
+        {"env": "LLAMA_SPEC_XBYTE",          "why": "-3.5 tok/s regression on Nano: keep OFF"},
+        {"env": "LLAMA_NANO_HYBRID_TREE",    "why": "-1.5..-2.5% regression on offloaded MoE: keep OFF"},
+        {"env": "LLAMA_MOE_OG_SKIP",         "why": "lossy and slower on Nano: keep opt-in only"},
+        {"env": "GGML_CUDA_UNION_SFA",       "why": "plain F16 KV only (rejects SJ-KVaRN 4/4): keep OFF"}
+      ],
       "best": {
         "24g": null,
         "small": null
       },
-      "best_note": "no NemoChonk gate has run: first gate = M5-PORT handoff GPU plan"
+      "best_note": "r4.7 Nano proven defaults wired via capability predicates (LLAMA_DEFAULTS=legacy reverts all new quick-win defaults)"
     },
 )ARCHJSON",
 R"ARCHJSON(
@@ -487,6 +516,9 @@ int32_t common_arch_ub_ceiling_24g(const std::string & arch, bool * needs_ctx) {
     if (needs_ctx) {
         *needs_ctx = row ? (*row)["ub"].value("needs_ctx", false) : false;
     }
+    if (arch == "nemochonk" && ggml_defaults_legacy()) {
+        return 2048;
+    }
     return row ? (*row)["ub"].value("ceiling_24g", 4096) : 4096;
 }
 
@@ -747,14 +779,258 @@ void common_arch_defaults_rearm() {
     common_q4s_pipestop::refresh(); // the early apply refreshed it from the table env; read the restored env again
 }
 
+struct common_runtime_caps {
+    std::string arch;
+    uint32_t    n_layer_nextn       = 0;
+    uint32_t    indexer_top_k       = 0;
+    uint32_t    hc_streams          = 0;
+    uint32_t    n_vocab             = 0;
+    bool        has_compress_ratios = false;
+    bool        has_gdp_r3          = false;
+    bool        single_slot         = true;
+    bool        single_card         = true;
+    bool        is_tensor_split     = false;
+    bool        card_24g            = false;
+    bool        all_cuda            = false;
+    bool        all_sm80_plus       = false;
+    bool        all_sm86            = false;
+};
+
+static common_runtime_caps probe_runtime_caps(const common_params & params) {
+    common_runtime_caps caps;
+    if (!params.model.path.empty()) {
+        const common_gguf_info info = common_get_gguf_info(params.model.path);
+        caps.arch                = info.arch;
+        caps.n_layer_nextn       = info.n_layer_nextn;
+        caps.indexer_top_k       = info.indexer_top_k;
+        caps.hc_streams          = info.hc_streams;
+        caps.n_vocab             = info.n_vocab;
+        caps.has_compress_ratios = info.has_compress_ratios;
+        caps.has_gdp_r3          = (info.arch == "nemochonk");
+    }
+    caps.single_slot     = params.n_parallel <= 1;
+    caps.is_tensor_split = params.split_mode == LLAMA_SPLIT_MODE_TENSOR;
+    caps.single_card     = common_arch_target_gpu_count(params) <= 1;
+    caps.card_24g        = std::strcmp(card_class(params), "24g") == 0;
+
+    std::vector<ggml_backend_dev_t> target_gpus;
+    auto push_unique = [&](ggml_backend_dev_t dev) {
+        if (std::find(target_gpus.begin(), target_gpus.end(), dev) == target_gpus.end()) {
+            target_gpus.push_back(dev);
+        }
+    };
+    if (!params.devices.empty()) {
+        for (ggml_backend_dev_t dev : params.devices) {
+            if (dev == nullptr) {
+                break;
+            }
+            if (ggml_backend_dev_type(dev) == GGML_BACKEND_DEVICE_TYPE_GPU) {
+                push_unique(dev);
+            }
+        }
+    } else {
+        for (size_t i = 0; i < ggml_backend_dev_count(); ++i) {
+            ggml_backend_dev_t dev = ggml_backend_dev_get(i);
+            if (!dev || ggml_backend_dev_type(dev) != GGML_BACKEND_DEVICE_TYPE_GPU) {
+                continue;
+            }
+            ggml_backend_reg_t reg = ggml_backend_dev_backend_reg(dev);
+            if (reg && std::strcmp(ggml_backend_reg_name(reg), "RPC") == 0) {
+                continue;
+            }
+            ggml_backend_dev_props props = {};
+            ggml_backend_dev_get_props(dev, &props);
+            const bool dup = std::any_of(target_gpus.begin(), target_gpus.end(), [&](ggml_backend_dev_t ex) {
+                ggml_backend_dev_props ep = {};
+                ggml_backend_dev_get_props(ex, &ep);
+                return props.device_id && ep.device_id && std::strcmp(props.device_id, ep.device_id) == 0;
+            });
+            if (!dup) {
+                target_gpus.push_back(dev);
+            }
+        }
+        if (params.split_mode == LLAMA_SPLIT_MODE_NONE && !target_gpus.empty()) {
+            const size_t idx = (params.main_gpu >= 0 && (size_t) params.main_gpu < target_gpus.size())
+                    ? (size_t) params.main_gpu : 0u;
+            target_gpus = { target_gpus[idx] };
+        }
+    }
+
+    if (!target_gpus.empty()) {
+        bool all_cuda = true;
+        bool all_sm80 = true;
+        bool all_sm86 = true;
+        const ggml_moe_cache_config zero_cfg = {};
+        for (ggml_backend_dev_t dev : target_gpus) {
+            ggml_backend_reg_t reg = ggml_backend_dev_backend_reg(dev);
+            const bool is_cuda = reg != nullptr && std::strcmp(ggml_backend_reg_name(reg), "CUDA") == 0;
+            all_cuda = all_cuda && is_cuda;
+            if (!is_cuda) {
+                all_sm80 = false;
+                all_sm86 = false;
+                continue;
+            }
+            const ggml_moe_cache_api api = ggml_moe_cache_get(reg);
+            ggml_moe_cache_device_caps dcaps = {};
+            if (api.query_device && api.query_device(dev, &zero_cfg, &dcaps) && dcaps.compute_capability > 0) {
+                all_sm80 = all_sm80 && (dcaps.compute_capability >= 800);
+                all_sm86 = all_sm86 && (dcaps.compute_capability == 860);
+            } else {
+                all_sm80 = false;
+                all_sm86 = false;
+            }
+        }
+        caps.all_cuda      = all_cuda;
+        caps.all_sm80_plus = all_cuda && all_sm80;
+        caps.all_sm86      = all_cuda && all_sm86;
+    }
+    return caps;
+}
+
+static bool env_explicitly_zero(const char * name) {
+    const char * v = getenv(name);
+    return v != nullptr && v[0] != '\0' && (std::strcmp(v, "0") == 0 || std::strcmp(v, "off") == 0 || std::strcmp(v, "false") == 0);
+}
+
+static bool mtp_draft_ahead_pair_killed() {
+    return env_explicitly_zero("LLAMA_MTP_DRAFT_AHEAD") ||
+           env_explicitly_zero("LLAMA_MTP_AHEAD_EXACT_PQ") ||
+           env_explicitly_zero("LLAMA_MTP_GPU_VERIFY");
+}
+
+static bool apply_env_entry_skipped(
+        const json & e, const common_params & params, const common_runtime_caps & caps,
+        uint32_t effective_ctx, std::string * reason_out = nullptr) {
+    auto skip = [&](const char * why) -> bool {
+        if (reason_out) {
+            *reason_out = why;
+        }
+        return true;
+    };
+    if (e.value("cap_default", false) && ggml_defaults_legacy()) {
+        return skip("LLAMA_DEFAULTS=legacy");
+    }
+    if (e.value("single_slot", false) && !caps.single_slot) {
+        return skip("single-slot only (-np > 1)");
+    }
+    if (e.value("single_card", false) && !caps.single_card) {
+        return skip("single-card only (multi-GPU)");
+    }
+    if (e.value("small_skip", false) && !caps.card_24g) {
+        return skip("24 GB only (skipped on small card)");
+    }
+    if (e.value("no_tsplit", false) && caps.is_tensor_split) {
+        return skip("layer-split only (skipped under -sm tensor)");
+    }
+    if (e.value("sm80_only", false) && !caps.all_sm80_plus) {
+        return skip("sm_80+ CUDA only");
+    }
+    if (e.value("sm86_only", false) && !caps.all_sm86) {
+        return skip("sm_86 CUDA only");
+    }
+    const uint32_t max_ctx = e.value("max_ctx", (uint32_t) 0);
+    if (max_ctx > 0 && effective_ctx > max_ctx) {
+        return skip("context > 160K guard");
+    }
+    const std::string pg = e.value("paired_group", "");
+    if (pg == "mtp_draft_ahead") {
+        if (!caps.all_cuda) {
+            return skip("CUDA only");
+        }
+        if (caps.n_layer_nextn != 1) {
+            return skip("single-block MTP only");
+        }
+        if (mtp_draft_ahead_pair_killed()) {
+            return skip("paired MTP draft-ahead trio disabled by kill switch");
+        }
+    }
+    const std::string name = e["env"].get<std::string>();
+    if (name == "LLAMA_NANO_DRAFT_SHORTLIST" && e.value("cap_default", false)) {
+        if (caps.n_layer_nextn != 1 || (caps.n_vocab > 0 && caps.n_vocab <= 65536)) {
+            return skip("requires single-block MTP with vocab > 65536");
+        }
+    }
+    if (name == "LLAMA_NANO_GPU_MASK" && env_explicitly_zero("GGML_CUDA_GPU_MASK")) {
+        return skip("GGML_CUDA_GPU_MASK=0 kill switch");
+    }
+    (void) params;
+    return false;
+}
+
+static void apply_capability_defaults(const common_params & params, const common_runtime_caps & caps) {
+    if (ggml_defaults_legacy()) {
+        return;
+    }
+    auto set_if_unset = [&](const char * name, const char * val) {
+        if (!getenv(name)) {
+            common_set_env(name, val);
+            env_by_table().insert(name);
+        }
+    };
+    // Allow-list models whose Ampere/GPU-mask/HC-fuse/hist-topk capability defaults have been gated
+    // (nemochonk) so already-shipped models (including un-rowed deepseek41 and other DSA models) stay untouched
+    // until each passes its own ABBA + KLD gate.
+    const bool cap_arch_ok = (caps.arch == "nemochonk");
+
+    // Hardware-gated sm_86 Ampere bit-exact kernel defaults
+    if (cap_arch_ok && caps.all_sm86) {
+        set_if_unset("GGML_CUDA_AMP_EVICT_FIRST", "1");
+        set_if_unset("GGML_CUDA_AMP_L2_SWIZZLE",  "1");
+        set_if_unset("GGML_CUDA_AMP_QPTX",        "1");
+    }
+    // Hardware-gated sm_80+ GPU causal/SWA mask (respects GGML_CUDA_GPU_MASK=0 alias)
+    if (cap_arch_ok && caps.all_sm80_plus && !getenv("GGML_CUDA_GPU_MASK")) {
+        set_if_unset("LLAMA_NANO_GPU_MASK", "1");
+    }
+    // Model-capability-gated sm_80+ 3-stream hyper-connection fusion
+    if (cap_arch_ok && caps.all_sm80_plus && caps.hc_streams == 3) {
+        set_if_unset("GGML_CUDA_NANO_HC_FUSE", "1");
+    }
+    // Model-capability-gated sm_80+ DSA histogram Top-K (excludes QSA clock-pool models with compress_ratios)
+    if (cap_arch_ok && caps.all_sm80_plus && caps.indexer_top_k > 64 && !caps.has_compress_ratios) {
+        set_if_unset("GGML_CUDA_TOPK_HIST_DIRECT", "1");
+    }
+    // Model-capability-gated sm_80+ Householder-3 GDP tapefold (layer-split, single-slot only)
+    if (caps.all_sm80_plus && caps.has_gdp_r3 && !caps.is_tensor_split && caps.single_slot) {
+        set_if_unset("LLAMA_M5_GDP_TAPEFOLD", "1");
+    }
+    // Frequency-ranked Tekken 262K BPE draft shortlist (nemochonk single-block MTP)
+    if (caps.arch == "nemochonk" && caps.n_layer_nextn == 1 && (caps.n_vocab == 0 || caps.n_vocab > 65536)) {
+        set_if_unset("LLAMA_NANO_DRAFT_SHORTLIST", "65536");
+    }
+    // Paired-only GPU draft-ahead + exact p/q + GPU verify (nemochonk, 24 GB 1-card 1-slot <=160K ctx).
+    // When params.n_ctx == 0 (auto-fit), also publish LLAMA_MTP_AUTO_CTX_MAX=163840 so both llama-context
+    // (mtp_draft_ahead_init) and server-context disable ALL THREE together if --fit expands past 160K.
+    if (caps.arch == "nemochonk" && caps.n_layer_nextn == 1 && caps.single_slot && caps.single_card &&
+            caps.card_24g && !caps.is_tensor_split && caps.all_cuda &&
+            (params.n_ctx <= 0 || params.n_ctx <= 163840) && !mtp_draft_ahead_pair_killed()) {
+        const bool auto_da = !getenv("LLAMA_MTP_DRAFT_AHEAD");
+        set_if_unset("LLAMA_MTP_DRAFT_AHEAD",    "1");
+        set_if_unset("LLAMA_MTP_AHEAD_EXACT_PQ", "1");
+        set_if_unset("LLAMA_MTP_GPU_VERIFY",     "1");
+        if (auto_da) {
+            set_if_unset("LLAMA_MTP_AUTO_CTX_MAX", "163840");
+        }
+    }
+}
+
 void common_arch_defaults_apply(const common_params & params) {
     bool & done = arch_defaults_done();
     if (done) {
         return; // the first init is the main model (a draft init must not re-decide)
     }
     done = true;
-    const std::string arch = common_arch_of_model(params.model.path);
+    const common_runtime_caps caps = probe_runtime_caps(params);
+    const std::string arch = !caps.arch.empty() ? caps.arch : common_arch_of_model(params.model.path);
     note_env("LLAMA_LEAN_PROMPT");
+    for (const char * cap_env : {
+            "GGML_CUDA_AMP_EVICT_FIRST", "GGML_CUDA_AMP_L2_SWIZZLE", "GGML_CUDA_AMP_QPTX",
+            "LLAMA_NANO_GPU_MASK", "GGML_CUDA_GPU_MASK", "GGML_CUDA_NANO_HC_FUSE",
+            "GGML_CUDA_TOPK_HIST_DIRECT", "LLAMA_M5_GDP_TAPEFOLD", "LLAMA_NANO_DRAFT_SHORTLIST",
+            "LLAMA_MTP_DRAFT_AHEAD", "LLAMA_MTP_AHEAD_EXACT_PQ", "LLAMA_MTP_GPU_VERIFY",
+            "LLAMA_MTP_AUTO_CTX_MAX"}) {
+        note_env(cap_env);
+    }
     const json * row = arch_row(arch);
     if (row) {
         for (const char * list : {"env_on", "apply_env", "watch"}) {
@@ -768,7 +1044,13 @@ void common_arch_defaults_apply(const common_params & params) {
             }
         }
     }
-    if (!row || !common_arch_defaults_enabled()) {
+    if (!common_arch_defaults_enabled()) {
+        return;
+    }
+    // Apply universal / model-capability defaults first (covers models with or without an arch row).
+    apply_capability_defaults(params, caps);
+    if (!row) {
+        common_q4s_pipestop::refresh();
         return;
     }
     const std::string lean = (*row)["lean_prompt"].value(card_class(params), "auto");
@@ -776,16 +1058,9 @@ void common_arch_defaults_apply(const common_params & params) {
         common_set_env("LLAMA_LEAN_PROMPT", lean == "on" ? "1" : "0");
         env_by_table().insert("LLAMA_LEAN_PROMPT");
     }
-    const bool is_small_card = std::strcmp(card_class(params), "small") == 0;
-    const bool is_multi_gpu  = common_arch_target_gpu_count(params) > 1;
+    const uint32_t effective_ctx = params.n_ctx > 0 ? (uint32_t) params.n_ctx : 0u;
     for (const auto & e : (*row)["apply_env"]) {
-        if (e.value("single_slot", false) && params.n_parallel > 1) {
-            continue;
-        }
-        if (e.value("single_card", false) && is_multi_gpu) {
-            continue;
-        }
-        if (e.value("small_skip", false) && is_small_card) {
+        if (apply_env_entry_skipped(e, params, caps, effective_ctx)) {
             continue;
         }
         const std::string name = e["env"].get<std::string>();
@@ -979,7 +1254,7 @@ void common_arch_defaults_report(const common_params & params, const llama_model
             // NANODEF: the recommendation comes from model identity + placement + policy eligibility, not from the observed ub
             const llama_model * rm = llama_get_model(ctx);
             const char * nub_env = getenv("LLAMA_NANO_UB_DEFAULT");
-            const bool nano_rec = llama_model_is_nano(rm) && llama_model_host_expert_bytes(rm) > 0 && !(nub_env && nub_env[0] && atoi(nub_env) == 0);
+            const bool nano_rec = ggml_defaults_legacy() && llama_model_is_nano(rm) && llama_model_host_expert_bytes(rm) > 0 && !(nub_env && nub_env[0] && atoi(nub_env) == 0);
             const int32_t best_eff = nano_rec ? 1024 : best;
             const bool same = (int32_t) ub == best_eff && (best_b == 0 || (int32_t) nb == best_b);
             const std::string why = string_format("best -ub %d%s%s (%s)", best_eff, best_b ? string_format(" -b %d", best_b).c_str() : "",
@@ -1094,21 +1369,14 @@ void common_arch_defaults_report(const common_params & params, const llama_model
             add(killed ? "OFF" : "ON", name, v ? v : "unset", (killed ? "kill switch set (" + src_env(name) + "); " : "") + e.value("why", ""));
             if (killed) differ.push_back(name);
         }
-        const bool is_small_card = std::strcmp(cls.c_str(), "small") == 0;
-        const bool is_multi_gpu  = common_arch_target_gpu_count(params) > 1;
+        const common_runtime_caps caps = probe_runtime_caps(params);
+        const uint32_t effective_ctx = llama_n_ctx(ctx);
         for (const auto & e : (*row)["apply_env"]) {
             const std::string name = e["env"].get<std::string>();
             const char * v = getenv(name.c_str());
-            if (e.value("single_slot", false) && params.n_parallel > 1) {
-                add("N/A", name, v ? v : "unset", "single-slot only (-np > 1); " + e.value("why", ""));
-                continue;
-            }
-            if (e.value("single_card", false) && is_multi_gpu) {
-                add("N/A", name, v ? v : "unset", "single-card only (multi-GPU); " + e.value("why", ""));
-                continue;
-            }
-            if (e.value("small_skip", false) && is_small_card) {
-                add("N/A", name, v ? v : "unset", "24 GB only (skipped on small card); " + e.value("why", ""));
+            std::string skip_why;
+            if (apply_env_entry_skipped(e, params, caps, effective_ctx, &skip_why)) {
+                add("N/A", name, v ? v : "unset", skip_why + "; " + e.value("why", ""));
                 continue;
             }
             if (v && src_env(name) == "engine") { mismatch(name, "a table value"); continue; }
