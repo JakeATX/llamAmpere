@@ -4877,6 +4877,26 @@ bool ggml_backend_sched_set_donor(ggml_backend_sched_t sched, ggml_backend_sched
     return true;
 }
 
+bool ggml_backend_sched_set_donor_skip_host(ggml_backend_sched_t sched, bool skip_host) {
+    if (sched == NULL || sched->galloc == NULL) {
+        return false;
+    }
+    ggml_gallocr_set_donor_skip_host(sched->galloc, skip_host);
+    return true;
+}
+
+bool ggml_backend_sched_shares_host_buffer(ggml_backend_sched_t sched) {
+    if (sched == NULL || sched->galloc == NULL) {
+        return false;
+    }
+    for (int i = 0; i < sched->n_backends; i++) {
+        if (ggml_backend_buft_is_host(sched->bufts[i]) && ggml_gallocr_shares_buffer(sched->galloc, i)) {
+            return true;
+        }
+    }
+    return false;
+}
+
 bool ggml_backend_sched_set_moe_cache_donor(ggml_backend_sched_t sched, ggml_backend_sched_t donor) {
     if (!sched || sched->moe_cache_session || (donor && (donor == sched || donor->moe_cache_donor))) {
         return false;

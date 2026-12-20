@@ -1220,6 +1220,7 @@ public:
 
     void set_input(const llama_ubatch * ubatch) override;
     bool can_reuse(const llm_graph_params & params) override;
+    bool sync_before_set_inputs() const override;
 
     std::map<llama_seq_id, llama_sampler *> samplers;
     std::vector<llama_seq_id> output_seqs;
