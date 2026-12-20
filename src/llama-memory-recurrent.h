@@ -379,8 +379,29 @@ public:
     ggml_backend_t                 fast_cuda_be = nullptr;
 
     void set_cuda_backend(ggml_backend_t be) { fast_cuda_be = be; }
+    void bind_tapefold_backend(ggml_backend_t be);
     bool is_fast_verify_ubatch(const llama_ubatch & ubatch) const;
     bool flush_fast_verify(bool commit_conv, bool sync = false, llama_seq_id seq_only = -1, bool normalize_plane0 = false);
+
+    // [GDP-TAPEFOLD] Deferred tape-folding + single-kernel SMEM-fused GDP (NemoChonk, LLAMA_M5_GDP_TAPEFOLD=1):
+    // Keeps 1 committed plane in s_l and r_l (never polluted by unverified verify tokens), plus a fixed-capacity
+    // 2-bank verify tape (<= GGML_GDP_TAPE_MAX_TOK = 8 tokens per bank, 0 prefill scaling) in gdp_tape_l.
+    struct gdp_tapefold_state {
+        bool     active     = false;
+        int32_t  cell       = -1;
+        uint32_t n_tokens   = 0;
+        uint32_t pending_rb = 0;
+        uint8_t  tape_bank  = 0;
+    };
+    bool                                        gdp_tapefold = false;
+    std::vector<gdp_tapefold_state>             gdp_tf;
+    std::vector<ggml_tensor *>                  gdp_tape_l;
+    std::vector<ggml_tensor *>                  gdp_params_l;
+    std::vector<const ggml_tensor *>            gdp_conv_w_l;
+    std::map<ggml_backend_dev_t, ggml_backend_t> gdp_tf_backends;
+
+    bool is_gdp_tapefold_ubatch(const llama_ubatch & ubatch) const;
+    bool flush_gdp_tapefold(llama_seq_id seq_only = -1, bool sync = false);
 
     // Opt-in lazy per-slot VMM state (LLAMA_SLOT_STATE_LAZY=1): maps 2 MiB VMM pages only for active cells (0 MiB idle).
     bool   lazy_slot_state_on()  const { return !lazy_bufs.empty(); }
@@ -624,6 +645,13 @@ public:
     bool get_fast_verify()     const;
     void fill_fast_ssm_verify(int32_t * s_copy_s, int32_t * s_copy_conv_p, int32_t * wr) const;
     void clear_fast_ssm_verify_b1() const;
+
+    // [GDP-TAPEFOLD] accessors and per-step control-block fill
+    bool          get_gdp_tapefold()              const;
+    bool          is_gdp_tapefold_live()          const;
+    ggml_tensor * get_gdp_tape_l(int32_t il)      const;
+    ggml_tensor * get_gdp_params_l(int32_t il)    const;
+    void          fill_gdp_tapefold_ctrl(int32_t * ctrl_out, const llama_ubatch & ubatch) const;
 
     // TREE1SEQ (N1/N2)
     bool            tree1seq_live(const llama_ubatch * ubatch) const override;

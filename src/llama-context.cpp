@@ -2640,6 +2640,13 @@ llama_context::llama_context(const llama_model & model, llama_context_params par
                 if (recr_be != nullptr) {
                     mem_recr->set_cuda_backend(recr_be);
                 }
+                if (mem_recr->gdp_tapefold) {
+                    for (const auto & be : backends) {
+                        if (be.get() != backend_tsplit_sampler) {
+                            mem_recr->bind_tapefold_backend(be.get());
+                        }
+                    }
+                }
             }
             auto bind_kv_vmm = [&](llama_kv_cache * kv) {
                 if (kv == nullptr || (!kv->vmm_pool_on() && !kv->sj_lazy_on())) {

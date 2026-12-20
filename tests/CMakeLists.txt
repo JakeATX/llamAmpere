@@ -1414,3 +1414,10 @@ if (CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
     target_compile_options(test-ampere-l2-opt-cpu PRIVATE -ffp-contract=off)
 endif()
 llama_test(test-ampere-l2-opt-cpu LABEL "main;cpu")
+
+# Standalone CPU reference + CUDA host-emulation parity test for clean-room GDP-TAPE-FOLD
+add_executable(test-gdp-tapefold-cpu test-gdp-tapefold-cpu.cpp)
+target_link_libraries(test-gdp-tapefold-cpu PRIVATE ggml)
+target_include_directories(test-gdp-tapefold-cpu PRIVATE ${PROJECT_SOURCE_DIR}/ggml/src/ggml-cpu ${PROJECT_SOURCE_DIR}/ggml/src/ggml-cuda ${PROJECT_SOURCE_DIR}/ggml/src)
+target_compile_features(test-gdp-tapefold-cpu PRIVATE cxx_std_17)
+llama_test(test-gdp-tapefold-cpu LABEL "main;cpu")

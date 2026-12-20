@@ -140,7 +140,26 @@ llama_memory_recurrent::llama_memory_recurrent(
                           hparams.n_sconv_channels > 0 && hparams.n_shortconv_l_cache > 1 &&
                           type_r == GGML_TYPE_F32 && hparams.ple_conv_state() == 0;
         this->conv_span_cols = this->conv_span ? (hparams.n_shortconv_l_cache - 1 + n_rs_seq) : 0;
-        if (n_rs_seq > 0) {
+
+        // [GDP-TAPEFOLD] LLAMA_M5_GDP_TAPEFOLD=1 (NemoChonk, default off): 1-plane committed state/conv +
+        // fixed-capacity 2x8 verify tape (0 prefill scaling, 0 snapshot planes, 0 rollback copies).
+        this->gdp_tapefold = hparams.ssm_gdp_tapefold && model.arch == LLM_ARCH_NEMOCHONK &&
+                             model.split_mode() != LLAMA_SPLIT_MODE_TENSOR &&
+                             type_r == GGML_TYPE_F32 && type_s == GGML_TYPE_F32 &&
+                             hparams.ssm_d_state == 128 &&
+                             hparams.ssm_n_group > 0 && hparams.ssm_d_inner == 64 * hparams.ssm_n_group &&
+                             hparams.ssm_householder_count == 3 && hparams.ssm_d_conv == 4;
+        if (this->gdp_tapefold) {
+            this->gdn_replay    = false;
+            this->rs_ring       = false;
+            this->rs_shift_skip = false;
+            this->conv_span     = false;
+            this->conv_span_cols = 0;
+        }
+        if (this->gdp_tapefold) {
+            LLAMA_LOG_INFO("%s: [GDP-TAPEFOLD] rollback layout = tapefold (1-plane S/R, 2x%d fixed verify tape, n_rs_seq %u)\n",
+                    __func__, GGML_GDP_TAPE_MAX_TOK, n_rs_seq);
+        } else if (n_rs_seq > 0) {
             if (this->conv_span) {
                 // WARN: the server log drops INFO, and the gate reads this line
                 LLAMA_LOG_WARN("%s: rollback layout = conv_span (n_rs_seq %u, span_cols %u, 1 plane, LLAMA_INKLING2_CONV_SPAN=1)\n",
@@ -183,8 +202,8 @@ llama_memory_recurrent::llama_memory_recurrent(
         auto it = ctx_map.find(buft);
         if (it == ctx_map.end()) {
             // r_l + s_l per layer always; gdn_replay adds ingr_l + s_ckpt_l + the state/checkpoint
-            // pair they view, and PLE layers add p_l.
-            const uint32_t tensors_per_layer = (gdn_replay ? 5u : 2u) + (hparams.ple_conv_state() > 0 ? 1u : 0u);
+            // pair they view; gdp_tapefold adds gdp_tape_l + gdp_params_l; PLE layers add p_l.
+            const uint32_t tensors_per_layer = (gdn_replay ? 5u : 2u) + (gdp_tapefold ? 2u : 0u) + (hparams.ple_conv_state() > 0 ? 1u : 0u);
             ggml_init_params params = {
                 /*.mem_size   =*/ size_t((tensors_per_layer*n_layer + 1)*ggml_tensor_overhead()), // + 1: r_all (CONVGATHER)
                 /*.mem_buffer =*/ NULL,
@@ -210,6 +229,12 @@ llama_memory_recurrent::llama_memory_recurrent(
     if (gdn_replay) {
         ingr_l.resize(n_layer);
         s_ckpt_l.resize(n_layer);
+    }
+    gdp_tf.resize(n_seq_max);
+    if (gdp_tapefold) {
+        gdp_tape_l.resize(n_layer, nullptr);
+        gdp_params_l.resize(n_layer, nullptr);
+        gdp_conv_w_l.resize(n_layer, nullptr);
     }
 
     // Opt-in lazy per-slot VMM state (LLAMA_SLOT_STATE_LAZY=1): reserve full virtual range on GPU VMM
@@ -241,7 +266,7 @@ llama_memory_recurrent::llama_memory_recurrent(
             if (!ctx) {
                 throw std::runtime_error("failed to create ggml context for rs cache");
             }
-            const uint32_t n_rows_s = gdn_replay ? mem_size : mem_size * (1 + n_rs_seq);
+            const uint32_t n_rows_s = (gdn_replay || gdp_tapefold) ? mem_size : mem_size * (1 + n_rs_seq);
             ggml_tensor * s_pair = gdn_replay ? ggml_new_tensor_2d(ctx, type_s, hparams.n_embd_s(i), 2 * (int64_t) mem_size) : nullptr;
             ggml_tensor * s = s_pair ? ggml_view_2d(ctx, s_pair, hparams.n_embd_s(i), mem_size, s_pair->nb[1], 0)
                                      : ggml_new_tensor_2d(ctx, type_s, hparams.n_embd_s(i), n_rows_s);
@@ -305,13 +330,12 @@ llama_memory_recurrent::llama_memory_recurrent(
             throw std::runtime_error("failed to create ggml context for rs cache");
         }
 
-        // r (conv state): under conv_span, 1 wide span plane per cell instead of (1 + n_rs_seq) planes;
+        // r (conv state): under conv_span or gdp_tapefold, 1 plane per cell instead of (1 + n_rs_seq) planes;
         // otherwise keep the existing (1 + n_rs_seq)-wide layout regardless of gdn_replay.
-        const uint32_t n_rows_r = conv_span ? mem_size : mem_size * (1 + n_rs_seq);
+        const uint32_t n_rows_r = (conv_span || gdp_tapefold) ? mem_size : mem_size * (1 + n_rs_seq);
         const int64_t  n_embd_r = conv_span ? (int64_t) hparams.n_sconv_channels * conv_span_cols : hparams.n_embd_r(i);
-        // s: with gdn_replay, only the authoritative state is kept here (no widening); the
-        // (1 + n_rs_seq)-wide K-snapshot storage this replaces moves to ingr_l below.
-        const uint32_t n_rows_s = gdn_replay ? mem_size : mem_size * (1 + n_rs_seq);
+        // s: with gdn_replay or gdp_tapefold, only the 1 committed plane is kept here (no widening).
+        const uint32_t n_rows_s = (gdn_replay || gdp_tapefold) ? mem_size : mem_size * (1 + n_rs_seq);
         ggml_tensor * r = r_all ? ggml_view_2d(ctx, r_all, r_all->ne[0], r_all->ne[1], r_all->nb[1], (size_t) i * r_all->nb[2])
                                 : ggml_new_tensor_2d(ctx, type_r, n_embd_r, n_rows_r);
         ggml_format_name(r, "cache_r_l%d", i);
@@ -345,6 +369,28 @@ llama_memory_recurrent::llama_memory_recurrent(
             ggml_tensor * ingr = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, (int64_t) hparams.n_embd_s_ingredient(i) * n_rs_seq, mem_size);
             ggml_format_name(ingr, "cache_ingr_l%d", i);
             ingr_l[i] = ingr;
+        }
+
+        if (gdp_tapefold) {
+            const int64_t H  = hparams.ssm_n_group;
+            const int64_t D  = hparams.ssm_d_state;
+            const int64_t Dv = hparams.ssm_d_inner / H;
+            const int64_t R  = hparams.ssm_householder_count;
+            const int64_t tape_tok = ggml_gdp_tapefold_tape_elems_per_tok(H, D, Dv, R);
+            ggml_tensor * tape = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 2 * GGML_GDP_TAPE_MAX_TOK * tape_tok, mem_size);
+            ggml_format_name(tape, "cache_gdp_tape_l%d", i);
+            gdp_tape_l[i] = tape;
+
+            // Pack tiny static per-layer constants [ssm_norm (Dv*H), dt_b (H), ssm_a (H)] on a non-lazy buffer
+            ggml_backend_buffer_type_t lp_buft = offload ? ggml_backend_dev_buffer_type(layer_dev(i)) : ggml_backend_cpu_buffer_type();
+            ggml_context * lp_ctx = ctx_for_buft(lp_buft);
+            if (!lp_ctx) {
+                throw std::runtime_error("failed to create ggml context for gdp_tapefold params");
+            }
+            ggml_tensor * lp = ggml_new_tensor_1d(lp_ctx, GGML_TYPE_F32, Dv * H + 2 * H);
+            ggml_format_name(lp, "cache_gdp_params_l%d", i);
+            gdp_params_l[i] = lp;
+            gdp_conv_w_l[i] = model.layers[i].ssm_conv1d;
         }
 
         if (hparams.ple_conv_state() > 0 && hparams.is_ple(i)) {
@@ -400,6 +446,28 @@ llama_memory_recurrent::llama_memory_recurrent(
             this->conv_span = false;
             this->conv_span_cols = 0;
             LLAMA_LOG_INFO("%s: disabling rollback snapshots because the memory module is empty\n", __func__);
+        }
+        this->gdp_tapefold = false;
+    }
+
+    // Populate packed per-layer static constants [ssm_norm, dt_b, ssm_a] once at init
+    if (gdp_tapefold && !no_alloc) {
+        const int64_t H  = hparams.ssm_n_group;
+        const int64_t Dv = hparams.ssm_d_inner / H;
+        std::vector<float> tmp((size_t) (Dv * H + 2 * H));
+        for (int i = 0; i < n_layer; ++i) {
+            if (gdp_params_l[i] == nullptr) {
+                continue;
+            }
+            const auto & ly = model.layers[i];
+            if (ly.ssm_norm == nullptr || ly.ssm_dt_b == nullptr || ly.ssm_a == nullptr || ly.ssm_conv1d == nullptr) {
+                this->gdp_tapefold = false;
+                break;
+            }
+            ggml_backend_tensor_get(ly.ssm_norm, tmp.data(),            0, (size_t) (Dv * H) * sizeof(float));
+            ggml_backend_tensor_get(ly.ssm_dt_b, tmp.data() + Dv * H,   0, (size_t) H        * sizeof(float));
+            ggml_backend_tensor_get(ly.ssm_a,    tmp.data() + Dv * H + H, 0, (size_t) H      * sizeof(float));
+            ggml_backend_tensor_set(gdp_params_l[i], tmp.data(), 0, tmp.size() * sizeof(float));
         }
     }
 
@@ -686,6 +754,7 @@ void llama_memory_recurrent::clear(bool data) {
     std::fill(s_stale.begin(), s_stale.end(), 0);
     std::fill(fast_s_plane.begin(), fast_s_plane.end(), 0);
     std::fill(fast_verify.begin(), fast_verify.end(), fast_verify_state{});
+    std::fill(gdp_tf.begin(), gdp_tf.end(), gdp_tapefold_state{});
     tree1.clear();
 
     // Unmap all lazy VMM pages back to 0 MiB before clearing remaining buffers.
@@ -731,6 +800,9 @@ bool llama_memory_recurrent::seq_rm(llama_seq_id seq_id, llama_pos p0, llama_pos
             if ((size_t) seq_id < fast_verify.size()) {
                 fast_verify[seq_id] = {};
             }
+            if ((size_t) seq_id < gdp_tf.size()) {
+                gdp_tf[seq_id] = {};
+            }
             if (gdn_replay && (size_t) seq_id < replay_len.size()) {
                 // a released/fully-cleared slot must not carry a pending replay into whatever
                 // (possibly unrelated) sequence reuses it next.
@@ -748,6 +820,7 @@ bool llama_memory_recurrent::seq_rm(llama_seq_id seq_id, llama_pos p0, llama_pos
             std::fill(s_stale.begin(), s_stale.end(), 0);
             std::fill(fast_s_plane.begin(), fast_s_plane.end(), 0);
             std::fill(fast_verify.begin(), fast_verify.end(), fast_verify_state{});
+            std::fill(gdp_tf.begin(), gdp_tf.end(), gdp_tapefold_state{});
         }
     }
 
@@ -806,6 +879,21 @@ bool llama_memory_recurrent::seq_rm(llama_seq_id seq_id, llama_pos p0, llama_pos
                         if (replay_len[seq_id] > n_rs_seq) {
                             replay_len[seq_id] = n_rs_seq;
                         }
+                    } else if (gdp_tapefold) {
+                        if ((size_t) seq_id >= gdp_tf.size() || !gdp_tf[seq_id].active) {
+                            return false;
+                        }
+                        auto & tf = gdp_tf[seq_id];
+                        const uint32_t tf_have = tf.n_tokens > tf.pending_rb ? (tf.n_tokens - tf.pending_rb) : 0u;
+                        if ((uint32_t) rollback > tf_have) {
+                            return false;
+                        }
+                        tf.pending_rb += (uint32_t) rollback;
+                        if (tf.pending_rb >= tf.n_tokens) {
+                            tf.active     = false;
+                            tf.n_tokens   = 0;
+                            tf.pending_rb = 0;
+                        }
                     } else if (conv_span) {
                         GGML_ASSERT((size_t) seq_id < rs_off.size() && rs_off[seq_id] >= (uint32_t) rollback);
                         rs_off[seq_id] -= (uint32_t) rollback;
@@ -836,6 +924,9 @@ bool llama_memory_recurrent::seq_rm(llama_seq_id seq_id, llama_pos p0, llama_pos
                 tail_id = -1;
                 if ((size_t) seq_id < fast_verify.size()) {
                     fast_verify[seq_id] = {};
+                }
+                if ((size_t) seq_id < gdp_tf.size()) {
+                    gdp_tf[seq_id] = {};
                 }
                 if (conv_span && (size_t) seq_id < rs_off.size()) {
                     rs_off[seq_id] = 0;
@@ -913,6 +1004,12 @@ void llama_memory_recurrent::seq_cp(llama_seq_id seq_id_src, llama_seq_id seq_id
     if (seq_id_dst >= 0 && (size_t) seq_id_dst < fast_verify.size()) {
         fast_verify[seq_id_dst] = {};
     }
+    if (gdp_tapefold && seq_id_src >= 0 && (size_t) seq_id_src < gdp_tf.size()) {
+        flush_gdp_tapefold(seq_id_src, /*sync=*/true);
+    }
+    if (seq_id_dst >= 0 && (size_t) seq_id_dst < gdp_tf.size()) {
+        gdp_tf[seq_id_dst] = {};
+    }
     tree1.erase(seq_id_dst);
 
     if (p0 < 0) {
@@ -982,6 +1079,9 @@ void llama_memory_recurrent::seq_keep(llama_seq_id seq_id) {
             cells[i].tail = -1;
             if ((size_t) i < fast_verify.size()) {
                 fast_verify[i] = {};
+            }
+            if ((size_t) i < gdp_tf.size()) {
+                gdp_tf[i] = {};
             }
             if (conv_span && (size_t) i < rs_off.size()) {
                 rs_off[i] = 0;
@@ -1666,6 +1766,45 @@ bool llama_memory_recurrent::find_slot(const llama_ubatch & ubatch, bool dry_run
             return false;
         }
     }
+    if (!dry_run && gdp_tapefold) {
+        // Flush uncommitted verify tape before any prefill (T > 8) or non-tapefold batch,
+        // or when multi-seq cell rearrangement may relocate active cells.
+        bool need_flush = !is_gdp_tapefold_ubatch(ubatch);
+        if (!need_flush && n_seqs > 1) {
+            int32_t min_t = (int32_t) size - 1;
+            int32_t max_t = 0;
+            for (uint32_t s = 0; s < n_seqs && !need_flush; ++s) {
+                const uint32_t idx = ubatch.set_first(s);
+                const llama_seq_id sid = ubatch.seq_id[idx][0];
+                if (sid < 0 || (uint32_t) sid >= size) {
+                    need_flush = true;
+                    break;
+                }
+                const int32_t tl = cells[sid].tail;
+                if (tl < 0 || cells[tl].seq_id.size() > 1) {
+                    need_flush = true;
+                    break;
+                }
+                if (tl < min_t) min_t = tl;
+                if (tl > max_t) max_t = tl;
+            }
+            if (!need_flush && (max_t - min_t + 1) != (int32_t) n_seqs) {
+                need_flush = true;
+            }
+            if (!need_flush) {
+                for (uint32_t s = 0; s < n_seqs; ++s) {
+                    const llama_seq_id sid = ubatch.seq_id[ubatch.set_first(s)][0];
+                    if (cells[sid].tail != min_t + (int32_t) s) {
+                        need_flush = true;
+                        break;
+                    }
+                }
+            }
+        }
+        if (need_flush && !flush_gdp_tapefold(-1, /*sync=*/false)) {
+            return false;
+        }
+    }
 
     // Snapshot recurrent metadata when lazy VMM mapping is active so OOM leaves all cells/swaps/rollback untouched.
     struct lazy_find_slot_snap {
@@ -1685,6 +1824,7 @@ bool llama_memory_recurrent::find_slot(const llama_ubatch & ubatch, bool dry_run
         std::vector<uint8_t>                 s_stale;
         std::vector<uint8_t>                 fast_s_plane;
         std::vector<fast_verify_state>       fast_verify;
+        std::vector<gdp_tapefold_state>      gdp_tf;
         std::map<llama_seq_id, tree1seq_state> tree1;
     } lazy_snap;
     if (!dry_run && lazy_slot_state_on()) {
@@ -1704,6 +1844,7 @@ bool llama_memory_recurrent::find_slot(const llama_ubatch & ubatch, bool dry_run
         lazy_snap.s_stale      = s_stale;
         lazy_snap.fast_s_plane = fast_s_plane;
         lazy_snap.fast_verify  = fast_verify;
+        lazy_snap.gdp_tf       = gdp_tf;
         lazy_snap.tree1        = tree1;
     }
 
@@ -1943,17 +2084,24 @@ bool llama_memory_recurrent::find_slot(const llama_ubatch & ubatch, bool dry_run
             // the equal-split invariant, but so does the cell.pos update directly above it, so
             // rs_valid assumes nothing the surrounding code did not already assume.)
             if (n_rs_seq != 0 && (size_t) seq_id < rs_valid.size()) {
-                const uint64_t grown = (uint64_t) rs_valid[seq_id] + n_seq_tokens;
-                rs_valid[seq_id] = grown > n_rs_seq ? n_rs_seq : (uint32_t) grown;
-                // [VSHIFT] / [CONVSPAN] without shifting older planes, only the windows this ubatch wrote (0..n-1) are valid
-                if ((rs_shift_skip || conv_span) && n_seq_tokens <= n_rs_seq) {
-                    rs_valid[seq_id] = n_seq_tokens - 1;
-                }
-                // [TAG_RECURRENT_KEEP_BASE] groups 0..K-2 are this ubatch, group K-1 is the state before it
-                rs_keep_n[seq_id] = 0;
-                if (keep_base_width(n_seq_tokens)) {
-                    rs_valid[seq_id]  = n_rs_seq - 1;
-                    rs_keep_n[seq_id] = n_seq_tokens;
+                if (gdp_tapefold) {
+                    rs_valid[seq_id] = is_gdp_tapefold_ubatch(ubatch)
+                        ? std::min<uint32_t>(n_seq_tokens, n_rs_seq)
+                        : 0u;
+                    rs_keep_n[seq_id] = 0;
+                } else {
+                    const uint64_t grown = (uint64_t) rs_valid[seq_id] + n_seq_tokens;
+                    rs_valid[seq_id] = grown > n_rs_seq ? n_rs_seq : (uint32_t) grown;
+                    // [VSHIFT] / [CONVSPAN] without shifting older planes, only the windows this ubatch wrote (0..n-1) are valid
+                    if ((rs_shift_skip || conv_span) && n_seq_tokens <= n_rs_seq) {
+                        rs_valid[seq_id] = n_seq_tokens - 1;
+                    }
+                    // [TAG_RECURRENT_KEEP_BASE] groups 0..K-2 are this ubatch, group K-1 is the state before it
+                    rs_keep_n[seq_id] = 0;
+                    if (keep_base_width(n_seq_tokens)) {
+                        rs_valid[seq_id]  = n_rs_seq - 1;
+                        rs_keep_n[seq_id] = n_seq_tokens;
+                    }
                 }
             }
         }
@@ -2092,6 +2240,7 @@ bool llama_memory_recurrent::find_slot(const llama_ubatch & ubatch, bool dry_run
             s_stale      = std::move(lazy_snap.s_stale);
             fast_s_plane = std::move(lazy_snap.fast_s_plane);
             fast_verify  = std::move(lazy_snap.fast_verify);
+            gdp_tf       = std::move(lazy_snap.gdp_tf);
             tree1        = std::move(lazy_snap.tree1);
         }
         return false;
@@ -2154,6 +2303,18 @@ size_t llama_memory_recurrent::size_s_bytes() const {
         }
     }
 
+    for (const auto & tp : gdp_tape_l) {
+        if (tp != nullptr) {
+            size_s_bytes += ggml_nbytes(tp);
+        }
+    }
+
+    for (const auto & lp : gdp_params_l) {
+        if (lp != nullptr) {
+            size_s_bytes += ggml_nbytes(lp);
+        }
+    }
+
     return size_s_bytes;
 }
 
@@ -2179,6 +2340,11 @@ void llama_memory_recurrent::state_write(llama_io_write_i & io, llama_seq_id seq
     if (fast_ssm_verify) {
         if (!const_cast<llama_memory_recurrent *>(this)->flush_fast_verify(/*commit_conv=*/false, /*sync=*/true, seq_id)) {
             GGML_ABORT("failed to flush fast recurrent rollback state before state_write");
+        }
+    }
+    if (gdp_tapefold) {
+        if (!const_cast<llama_memory_recurrent *>(this)->flush_gdp_tapefold(seq_id, /*sync=*/true)) {
+            GGML_ABORT("failed to flush gdp_tapefold state before state_write");
         }
     }
 
@@ -2268,8 +2434,8 @@ void llama_memory_recurrent::state_write(llama_io_write_i & io, llama_seq_id seq
 
             const uint32_t cell_src = cell.src >= 0 ? cell.src : (int32_t) i;
             // [TAG_RECURRENT_ROLLBACK_RING] the logical group rs_idx_cur sits at plane
-            // (base + rs_idx_cur) mod K in ring mode; conv_span has only plane 0.
-            const uint32_t plane_cur = conv_span ? 0 : (rs_ring ? (rs_base[cell_src] + rs_idx_cur) % (n_rs_seq + 1) : rs_idx_cur);
+            // (base + rs_idx_cur) mod K in ring mode; conv_span and gdp_tapefold have only plane 0.
+            const uint32_t plane_cur = (conv_span || gdp_tapefold) ? 0 : (rs_ring ? (rs_base[cell_src] + rs_idx_cur) % (n_rs_seq + 1) : rs_idx_cur);
             const uint32_t cell_id   = plane_cur * size + cell_src;
             if (cell_ranges_data.empty() || cell_ranges_data.back().second != cell_id) {
                 cell_ranges_data.emplace_back(cell_id, cell_id + 1);
@@ -2422,8 +2588,12 @@ void llama_memory_recurrent::state_read(llama_io_read_i & io, llama_seq_id seq_i
         }
         if (seq_id == -1) {
             std::fill(fast_verify.begin(), fast_verify.end(), fast_verify_state{});
+            std::fill(gdp_tf.begin(), gdp_tf.end(), gdp_tapefold_state{});
         } else if ((size_t) seq_id < fast_verify.size()) {
             fast_verify[seq_id] = {};
+            if ((size_t) seq_id < gdp_tf.size()) {
+                gdp_tf[seq_id] = {};
+            }
         }
         for (uint32_t i = 0; i < cell_count && head + i < fast_s_plane.size(); ++i) {
             fast_s_plane[head + i] = 0;
@@ -3048,7 +3218,7 @@ bool llama_memory_recurrent_context::b1_supported() const {
     // carries the values its ubatch sees in the normal order (b1_save). The ring layout changes rs_base while the
     // inputs are set, so it stays off.
     if (status != LLAMA_MEMORY_STATUS_SUCCESS || is_full || ubatches.empty() ||
-            mem->rs_ring || mem->tree1seq_armed_cols() != 0) {
+            mem->rs_ring || mem->gdp_tapefold || mem->tree1seq_armed_cols() != 0) {
         return false;
     }
     if (mem->fast_ssm_verify) {
@@ -4102,6 +4272,279 @@ void llama_memory_recurrent_context::clear_fast_ssm_verify_b1() const {
             if (seq >= 0 && (size_t) seq < mem->fast_verify.size()) {
                 mem->fast_verify[seq] = {};
             }
+        }
+    }
+}
+
+void llama_memory_recurrent::bind_tapefold_backend(ggml_backend_t be) {
+    if (be == nullptr) {
+        return;
+    }
+    ggml_backend_dev_t dev = ggml_backend_get_device(be);
+    if (dev != nullptr) {
+        gdp_tf_backends[dev] = be;
+    }
+}
+
+bool llama_memory_recurrent::is_gdp_tapefold_ubatch(const llama_ubatch & ubatch) const {
+    if (!gdp_tapefold || is_empty()) {
+        return false;
+    }
+    if (!ubatch.equal_seqs() || ubatch.n_seqs < 1 || ubatch.n_seq_tokens < 1 ||
+            ubatch.n_seq_tokens > (uint32_t) GGML_GDP_TAPE_MAX_TOK) {
+        return false;
+    }
+    return true;
+}
+
+bool llama_memory_recurrent::flush_gdp_tapefold(llama_seq_id seq_only, bool sync) {
+    GGML_UNUSED(sync);
+    if (!gdp_tapefold || is_empty()) {
+        return true;
+    }
+
+    struct flush_item {
+        llama_seq_id seq;
+        int32_t      cell;
+        uint32_t     pending_len;
+        uint8_t      tape_bank;
+    };
+    std::vector<flush_item> items;
+    std::vector<llama_seq_id> clear_seqs;
+
+    const llama_seq_id s_beg = seq_only >= 0 ? seq_only : 0;
+    const llama_seq_id s_end = seq_only >= 0 ? seq_only + 1 : (llama_seq_id) gdp_tf.size();
+    for (llama_seq_id s = s_beg; s < s_end && (size_t) s < gdp_tf.size(); ++s) {
+        const auto & tf = gdp_tf[s];
+        if (!tf.active) {
+            continue;
+        }
+        clear_seqs.push_back(s);
+        const uint32_t keep = tf.n_tokens > tf.pending_rb ? (tf.n_tokens - tf.pending_rb) : 0u;
+        if (keep == 0u) {
+            continue;
+        }
+        if (tf.cell < 0 || (uint32_t) tf.cell >= size) {
+            LLAMA_LOG_ERROR("%s: [GDP-TAPEFOLD] invalid cell %d during flush for seq %d\n", __func__, tf.cell, s);
+            return false;
+        }
+        items.push_back({ s, tf.cell, keep, tf.tape_bank });
+    }
+
+    if (items.empty()) {
+        for (const llama_seq_id s : clear_seqs) {
+            gdp_tf[s] = {};
+            if ((size_t) s < rs_valid.size()) {
+                rs_valid[s] = 0;
+            }
+        }
+        return true;
+    }
+
+    const int64_t H  = hparams.ssm_n_group;
+    const int64_t D  = hparams.ssm_d_state;
+    const int64_t Dv = hparams.ssm_d_inner / H;
+    const int64_t R  = hparams.ssm_householder_count;
+
+    // Group active recurrent layers by device so multi-GPU layer split flushes cleanly per device.
+    std::map<ggml_backend_dev_t, std::vector<int>> dev_layers;
+    for (int il = 0; il < (int) s_l.size(); ++il) {
+        if (s_l[il] == nullptr || r_l[il] == nullptr ||
+                (size_t) il >= gdp_tape_l.size() || gdp_tape_l[il] == nullptr ||
+                (size_t) il >= gdp_conv_w_l.size() || gdp_conv_w_l[il] == nullptr) {
+            continue;
+        }
+        if (s_l[il]->buffer == nullptr) {
+            continue;
+        }
+        ggml_backend_buffer_type_t buft = ggml_backend_buffer_get_type(s_l[il]->buffer);
+        ggml_backend_dev_t         dev  = buft ? ggml_backend_buft_get_device(buft) : nullptr;
+        dev_layers[dev].push_back(il);
+    }
+
+    const int n_flush = (int) items.size();
+    std::vector<int32_t> ctrl_host((size_t) n_flush * GGML_GDP_TF_CTRL_STRIDE, 0);
+    for (int i = 0; i < n_flush; ++i) {
+        int32_t * row = ctrl_host.data() + (size_t) i * GGML_GDP_TF_CTRL_STRIDE;
+        row[0] = items[i].cell;
+        row[1] = (int32_t) items[i].pending_len;
+        row[2] = 0; // cur_len == 0 (flush-only)
+        row[3] = (int32_t) (items[i].tape_bank & 1u);
+        row[4] = (int32_t) ((items[i].tape_bank ^ 1u) & 1u);
+        row[5] = 0; // flags = 0 (commit pending tape only)
+        row[6] = items[i].cell;
+        row[7] = 0;
+    }
+
+    for (const auto & kv : dev_layers) {
+        ggml_backend_dev_t dev = kv.first;
+        const auto & layer_ids = kv.second;
+
+        ggml_backend_t be = nullptr;
+        bool owned_be = false;
+        auto it = gdp_tf_backends.find(dev);
+        if (it != gdp_tf_backends.end() && it->second != nullptr) {
+            be = it->second;
+        } else if (fast_cuda_be != nullptr && ggml_backend_get_device(fast_cuda_be) == dev) {
+            be = fast_cuda_be;
+        } else if (dev != nullptr) {
+            be = ggml_backend_dev_init(dev, nullptr);
+            owned_be = (be != nullptr);
+        }
+        if (be == nullptr) {
+            LLAMA_LOG_ERROR("%s: [GDP-TAPEFOLD] no backend available to flush %zu layers\n", __func__, layer_ids.size());
+            return false;
+        }
+
+        const size_t n_nodes = layer_ids.size();
+        const size_t mem_sz  = (n_nodes + 4) * ggml_tensor_overhead() + ggml_graph_overhead_custom(n_nodes + 4, false);
+        ggml_init_params gparams = {
+            /*.mem_size   =*/ mem_sz,
+            /*.mem_buffer =*/ nullptr,
+            /*.no_alloc   =*/ true,
+        };
+        ggml_context * ctx = ggml_init(gparams);
+        if (!ctx) {
+            if (owned_be) { ggml_backend_free(be); }
+            return false;
+        }
+
+        ggml_tensor * ctrl_t = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, GGML_GDP_TF_CTRL_STRIDE, n_flush);
+        ggml_cgraph * gf     = ggml_new_graph_custom(ctx, n_nodes + 4, false);
+        for (const int il : layer_ids) {
+            ggml_tensor * node = ggml_gdp_net_tapefold(
+                    ctx, s_l[il], r_l[il], gdp_tape_l[il],
+                    const_cast<ggml_tensor *>(gdp_conv_w_l[il]), ctrl_t,
+                    nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr,
+                    H, D, Dv, R, /*T=*/0, GGML_GDP_TAPE_MAX_TOK,
+                    1e-6f, hparams.f_norm_rms_eps, hparams.ssm_decay_min);
+            ggml_build_forward_expand(gf, node);
+        }
+
+        ggml_backend_buffer_t buf = ggml_backend_alloc_ctx_tensors(ctx, be);
+        if (!buf) {
+            ggml_free(ctx);
+            if (owned_be) { ggml_backend_free(be); }
+            LLAMA_LOG_ERROR("%s: [GDP-TAPEFOLD] failed to allocate tiny flush buffer\n", __func__);
+            return false;
+        }
+
+        ggml_backend_tensor_set(ctrl_t, ctrl_host.data(), 0, ctrl_host.size() * sizeof(int32_t));
+        const ggml_status st = ggml_backend_graph_compute(be, gf);
+        // Always synchronize before freeing temporary ctrl/dst buffer so async GPU streams never read freed memory.
+        ggml_backend_synchronize(be);
+
+        ggml_backend_buffer_free(buf);
+        ggml_free(ctx);
+        if (owned_be) {
+            ggml_backend_free(be);
+        }
+        if (st != GGML_STATUS_SUCCESS) {
+            LLAMA_LOG_ERROR("%s: [GDP-TAPEFOLD] flush graph compute failed (%d)\n", __func__, (int) st);
+            return false;
+        }
+    }
+
+    for (const llama_seq_id s : clear_seqs) {
+        gdp_tf[s] = {};
+        if ((size_t) s < rs_valid.size()) {
+            rs_valid[s] = 0;
+        }
+    }
+    return true;
+}
+
+bool llama_memory_recurrent_context::get_gdp_tapefold() const {
+    return mem->gdp_tapefold;
+}
+
+bool llama_memory_recurrent_context::is_gdp_tapefold_live() const {
+    if (!mem->gdp_tapefold) {
+        return false;
+    }
+    if (is_full || ubatches.empty() || i_next >= ubatches.size()) {
+        // Reserve/probe builds: allowed for single-seq T <= 8 (pp bs=512 > 8 takes prefill fallback)
+        return false;
+    }
+    const auto & ub = ubatches[i_next];
+    if (!mem->is_gdp_tapefold_ubatch(ub)) {
+        return false;
+    }
+    // Guard against in-place cross-CTA read/write aliasing during multi-seq cell swaps or bystander moves:
+    // fall back cleanly to 1-plane gather + ggml_gdp_net(n_snap=1) for that one transition step.
+    if (mem->n != ub.n_seqs) {
+        return false;
+    }
+    for (uint32_t s = 0; s < ub.n_seqs; ++s) {
+        const uint32_t cell_id = mem->head + s;
+        const int32_t  src0    = mem->cells[cell_id].src0;
+        const bool     fresh   = (mem->rs_z >= 0 && src0 == mem->rs_z) || src0 < 0;
+        if (fresh || src0 == (int32_t) cell_id) {
+            continue;
+        }
+        if (src0 >= (int32_t) mem->head && src0 < (int32_t) (mem->head + ub.n_seqs)) {
+            return false; // src0 aliases another active seq's destination cell
+        }
+    }
+    return true;
+}
+
+ggml_tensor * llama_memory_recurrent_context::get_gdp_tape_l(int32_t il) const {
+    if ((size_t) il >= mem->gdp_tape_l.size()) {
+        return nullptr;
+    }
+    return mem->gdp_tape_l[il];
+}
+
+ggml_tensor * llama_memory_recurrent_context::get_gdp_params_l(int32_t il) const {
+    if ((size_t) il >= mem->gdp_params_l.size()) {
+        return nullptr;
+    }
+    return mem->gdp_params_l[il];
+}
+
+void llama_memory_recurrent_context::fill_gdp_tapefold_ctrl(int32_t * ctrl_out, const llama_ubatch & ubatch) const {
+    GGML_ASSERT(mem->gdp_tapefold && ctrl_out != nullptr);
+    const uint32_t n_seqs = ubatch.n_seqs;
+    const bool commit_cur = (mem->n_rs_seq == 0);
+    for (uint32_t s = 0; s < n_seqs; ++s) {
+        const uint32_t cell_id = mem->head + s;
+        const uint32_t tok0    = ubatch.set_first(s);
+        const uint32_t cur_len = ubatch.set_rows(s);
+        const llama_seq_id seq_id = ubatch.seq_id[tok0][0];
+        GGML_ASSERT(seq_id >= 0 && (size_t) seq_id < mem->gdp_tf.size());
+        GGML_ASSERT(cur_len <= (uint32_t) GGML_GDP_TAPE_MAX_TOK);
+
+        const int32_t src0     = mem->cells[cell_id].src0;
+        const bool    is_fresh = (mem->rs_z >= 0 && src0 == mem->rs_z) || src0 < 0;
+        const int32_t src_cell = is_fresh ? -1 : src0;
+
+        auto & tf = mem->gdp_tf[seq_id];
+        const uint32_t pending_len = (!is_fresh && tf.active && tf.n_tokens > tf.pending_rb)
+            ? (tf.n_tokens - tf.pending_rb)
+            : 0u;
+        const uint32_t tape_in_bank  = tf.tape_bank & 1u;
+        const uint32_t tape_out_bank = (pending_len > 0u) ? (tape_in_bank ^ 1u) : tape_in_bank;
+        const int32_t  flags         = commit_cur ? GGML_GDP_TF_FLAG_COMMIT_CUR : GGML_GDP_TF_FLAG_WRITE_TAPE;
+
+        int32_t * row = ctrl_out + (size_t) s * GGML_GDP_TF_CTRL_STRIDE;
+        row[0] = (int32_t) cell_id;
+        row[1] = (int32_t) pending_len;
+        row[2] = (int32_t) cur_len;
+        row[3] = (int32_t) tape_in_bank;
+        row[4] = (int32_t) tape_out_bank;
+        row[5] = flags;
+        row[6] = src_cell;
+        row[7] = 0;
+
+        if (commit_cur) {
+            tf = {};
+        } else {
+            tf.active     = (cur_len > 0u);
+            tf.cell       = (int32_t) cell_id;
+            tf.n_tokens   = cur_len;
+            tf.pending_rb = 0;
+            tf.tape_bank  = (uint8_t) tape_out_bank;
         }
     }
 }

@@ -260,6 +260,7 @@ struct llama_hparams {
     uint32_t ssm_householder_count = 0; // delta-product updates of the state per token (NemoChonk 3), 0 = one
     float    ssm_decay_min = 0.0f;      // < 0: lower bound of the log decay per update
     bool     ssm_gdp_fused = false;     // NemoChonk: the fused ggml_gdp_net op sizes the state 128 x 64 per head, not the padded 128 x 128
+    bool     ssm_gdp_tapefold = false;  // NemoChonk: deferred tape-fold + single-kernel SMEM-fused GDP (LLAMA_M5_GDP_TAPEFOLD=1)
     float    ssm_norm_eps = 0.0f; // 0 = use f_norm_rms_eps
 
     // for MiniMax-Text-01 linear attention
