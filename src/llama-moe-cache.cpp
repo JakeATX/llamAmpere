@@ -5331,6 +5331,16 @@ bool llama_moe_cache::og_prefetch_shares_tail(int32_t il_a, int32_t il_b) const 
     return pimpl->og_prefetch_shares_tail(il_a, il_b);
 }
 
+bool llama_moe_cache::needs_bucket_order(int32_t il) const {
+    if (il < 0 || (size_t) il >= pimpl->n_model_layers) {
+        return false;
+    }
+    const size_t cold = il + pimpl->n_model_layers;
+    const int32_t ig = pimpl->layers[il].ig;
+    return ig >= 0 && cold < pimpl->layers.size() && pimpl->layers[cold].ig == ig &&
+            (pimpl->groups[ig].lru.prior_keep > 0 || og_prefetch_active());
+}
+
 bool llama_moe_cache::og_prefetch_active() const {
     for (const auto & p : pimpl->og_devs) {
         if (p && p->prefetch_active()) {

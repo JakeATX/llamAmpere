@@ -120,6 +120,7 @@ public:
     bool          og_prefetch_active() const;
     // PFPRIOR: true if prefetches of cache layers a and b would use the same tail slots of one bank group
     bool          og_prefetch_shares_tail(int32_t il_a, int32_t il_b) const;
+    bool          needs_bucket_order(int32_t il) const;
     int32_t       og_prefetch_k() const;
     void          og_prepare();
     void          og_check_result(); // fork (ONEGRAPH): abort on a timed-out lookup before results are read

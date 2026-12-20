@@ -4298,6 +4298,10 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
                     b_ids, post_exp_norm, post_exp_norm_eps);
             moe_defer_reduce = false;
             bucket_ep2[s]    = moe_last_ep2;
+            if (s == 0 && moe_cache && moe_cache->needs_bucket_order(il)) {
+                // The cold lookup can evict a demand slot still needed by the hot matmuls.
+                ggml_build_forward_expand(gf, bucket_out[s]);
+            }
         }
         auto tag_ep_partial = [&](ggml_tensor * t) {
             cb(t, "ep_partial", il);
@@ -5155,6 +5159,9 @@ llm_graph_moe_cache_slots llm_graph_context::build_moe_cache_slots(
             n_tokens * std::max(n_expert_used, selected_experts->ne[0]) <= GGML_MOE_OG_MAX_IDS) {
         ggml_tensor * og_ids = ggml_reshape_1d(ctx0, ids_2d, ggml_nelements(ids_2d));
         if (ggml_tensor * og = moe_cache->og_slots(ctx0, og_ids, cache_il, selected_experts->ne[1], selected_experts->ne[0])) {
+            if (moe_cache->needs_bucket_order(il)) {
+                og->op_params[8] = 1; // preserve bank order under concurrent graph optimization
+            }
             ggml_backend_sched_set_tensor_backend(sched, og, moe_cache->backend(cache_il));
             cb(og, "ffn_moe_og_slots", il);
             ggml_build_forward_expand(gf, og);
