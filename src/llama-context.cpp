@@ -18734,9 +18734,39 @@ bool llama_context::sched_copy_mtp_inputs(ggml_backend_t backend, const ggml_ten
                         }
                     } else {
                         const int64_t fail_n = g_gm_fail.fetch_add(1, std::memory_order_relaxed) + 1;
-                        LLAMA_LOG_ERROR("[NANO_GPU_MASK_CHECK] MISMATCH #%lld tag=%s type=%s n_rows=%zu n_kv=%lld\n",
-                                (long long) fail_n, tag ? tag : "?", src->type == GGML_TYPE_F16 ? "f16" : "f32",
-                                gm_rows.size(), (long long) n_kv);
+                        const bool is_f16 = src->type == GGML_TYPE_F16;
+                        const size_t elem_sz = is_f16 ? sizeof(uint16_t) : sizeof(uint32_t);
+                        const int64_t n_elem = (int64_t) (nbytes / elem_sz);
+                        int64_t first_idx = -1, n_diff = 0;
+                        uint32_t dev_hex = 0, host_hex = 0;
+                        for (int64_t ei = 0; ei < n_elem; ++ei) {
+                            uint32_t dv = 0, hv = 0;
+                            if (is_f16) {
+                                uint16_t d16 = 0, h16 = 0;
+                                std::memcpy(&d16, dev_buf.data() + (size_t) ei * 2, 2);
+                                std::memcpy(&h16, (const uint8_t *) src->data + (size_t) ei * 2, 2);
+                                dv = d16; hv = h16;
+                            } else {
+                                std::memcpy(&dv, dev_buf.data() + (size_t) ei * 4, 4);
+                                std::memcpy(&hv, (const uint8_t *) src->data + (size_t) ei * 4, 4);
+                            }
+                            if (dv != hv) {
+                                if (first_idx < 0) { first_idx = ei; dev_hex = dv; host_hex = hv; }
+                                ++n_diff;
+                            }
+                        }
+                        const int64_t f_row = (first_idx >= 0 && n_kv > 0) ? (first_idx / n_kv) : -1;
+                        const int64_t f_col = (first_idx >= 0 && n_kv > 0) ? (first_idx % n_kv) : -1;
+                        const ggml_gpu_mask_row gr = (f_row >= 0 && f_row < (int64_t) gm_rows.size())
+                                ? gm_rows[(size_t) f_row] : ggml_gpu_mask_row{ -1, -1, -1 };
+                        LLAMA_LOG_ERROR("[NANO_GPU_MASK_CHECK] MISMATCH #%lld tag=%s type=%s n_rows=%zu n_kv=%lld "
+                                "diff=%lld first=(r=%lld,c=%lld) dev=0x%x host=0x%x gm=[s=%d,b=%d,e=%d) "
+                                "src=%p dst=%p flags=0x%x vg_slot=%d\n",
+                                (long long) fail_n, tag ? tag : "?", is_f16 ? "f16" : "f32",
+                                gm_rows.size(), (long long) n_kv, (long long) n_diff,
+                                (long long) f_row, (long long) f_col, dev_hex, host_hex,
+                                gr.sink_end, gr.win_beg, gr.win_end,
+                                src->data, dst->data, (unsigned) src->flags, lctx ? lctx->vg_slot : -2);
                     }
                 }
                 return true;

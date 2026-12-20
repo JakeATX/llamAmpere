@@ -10029,6 +10029,14 @@ static bool llama_tree1seq_gpu_mask_row(
     return true;
 }
 
+static bool nano_gpu_mask_tree_enabled() {
+    static const bool on = [] {
+        const char * e = std::getenv("LLAMA_NANO_GPU_MASK_TREE");
+        return e != nullptr && std::atoi(e) != 0;
+    }();
+    return on;
+}
+
 void llama_kv_cache::set_input_attn_mask(const llm_attn_mask & attn_mask, const llama_ubatch * ubatch, bool causal_attn) const {
     // fill the cell rows of each slice (upstream kv_rows; get_n_kv_rows() keeps them off on the fork's KV paths)
     if (attn_mask.rows && attn_mask.rows->buffer) {
@@ -10055,13 +10063,12 @@ void llama_kv_cache::set_input_attn_mask(const llm_attn_mask & attn_mask, const 
             GGML_ASSERT(attn_mask.rows->ne[0] == dst->ne[0] && attn_mask.rows->ne[1] == dst->ne[3]);
         }
 
-        // TREE1SEQ: prefer deferred GPU mask (LLAMA_NANO_GPU_MASK=1) when non-SWA causal with <=2 visible
-        // intervals per row (exact for 1-branch trees like [r,A,B], [r,A,A2,B], [r,A,A2,B,B2]; zero H2D copy);
-        // otherwise fill on the host and patch ancestor bits.
+        // TREE1SEQ: opt-in deferred GPU mask (LLAMA_NANO_GPU_MASK=1 + LLAMA_NANO_GPU_MASK_TREE=1, default OFF)
+        // when non-SWA causal with <=2 visible intervals per row; otherwise fill on the host and patch ancestor bits.
         const bool tree = tree1seq_live(ubatch);
         const bool eff_causal = causal_attn ||
                 (hparams.non_causal_type == LLAMA_NON_CAUSAL_TYPE_SWA_ONLY && swa_type == LLAMA_SWA_TYPE_NONE);
-        if (tree && ggml_gpu_mask_enabled() && kq_mask_defer_ok &&
+        if (tree && nano_gpu_mask_tree_enabled() && ggml_gpu_mask_enabled() && kq_mask_defer_ok &&
                 (dst->type == GGML_TYPE_F16 || dst->type == GGML_TYPE_F32) &&
                 swa_type == LLAMA_SWA_TYPE_NONE && eff_causal && !hparams.use_alibi &&
                 rows == nullptr && !attn_mask.block_uniform && ubatch != nullptr &&
