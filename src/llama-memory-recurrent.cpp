@@ -43,7 +43,7 @@ llama_memory_recurrent::llama_memory_recurrent(
                  uint32_t   n_rs_seq,
                      bool   gdn_replay_req,
     const layer_filter_cb & filter,
-       ggml_backend_dev_t   dev_override) : hparams(model.hparams), n_seq_max(n_seq_max), hydra_active(llama_hydra_active(model)), ctxs_bufs(no_alloc) {
+       ggml_backend_dev_t   dev_override) : hparams(model.hparams), n_seq_max(n_seq_max), hydra_active(llama_hydra_active(model)), ctxs_bufs(no_alloc), gdp_params_bufs(no_alloc) {
     const int32_t n_layer = hparams.n_layer();
 
     head = 0;
@@ -207,14 +207,15 @@ llama_memory_recurrent::llama_memory_recurrent(
         }
     };
     std::map<ggml_backend_buffer_type_t, ggml_context_ptr, ggml_backend_buft_comparator> ctx_map;
+    std::map<ggml_backend_buffer_type_t, ggml_context_ptr, ggml_backend_buft_comparator> lp_ctx_map;
 
     // create a context for each buffer type
     auto ctx_for_buft = [&](ggml_backend_buffer_type_t buft) -> ggml_context * {
         auto it = ctx_map.find(buft);
         if (it == ctx_map.end()) {
             // r_l + s_l per layer always; gdn_replay adds ingr_l + s_ckpt_l + the state/checkpoint
-            // pair they view; gdp_tapefold adds gdp_tape_l + gdp_params_l; PLE layers add p_l.
-            const uint32_t tensors_per_layer = (gdn_replay ? 5u : 2u) + (gdp_tapefold ? 2u : 0u) + (hparams.ple_conv_state() > 0 ? 1u : 0u);
+            // pair they view; gdp_tapefold adds gdp_tape_l (gdp_params_l lives in lp_ctx_map); PLE layers add p_l.
+            const uint32_t tensors_per_layer = (gdn_replay ? 5u : 2u) + (gdp_tapefold ? 1u : 0u) + (hparams.ple_conv_state() > 0 ? 1u : 0u);
             ggml_init_params params = {
                 /*.mem_size   =*/ size_t((tensors_per_layer*n_layer + 1)*ggml_tensor_overhead()), // + 1: r_all (CONVGATHER)
                 /*.mem_buffer =*/ NULL,
@@ -231,6 +232,24 @@ llama_memory_recurrent::llama_memory_recurrent(
             return ctx;
         }
 
+        return it->second.get();
+    };
+
+    auto lp_ctx_for_buft = [&](ggml_backend_buffer_type_t buft) -> ggml_context * {
+        auto it = lp_ctx_map.find(buft);
+        if (it == lp_ctx_map.end()) {
+            ggml_init_params params = {
+                /*.mem_size   =*/ size_t((size_t(n_layer) + 1)*ggml_tensor_overhead()),
+                /*.mem_buffer =*/ NULL,
+                /*.no_alloc   =*/ true,
+            };
+            ggml_context * ctx = ggml_init(params);
+            if (!ctx) {
+                return nullptr;
+            }
+            lp_ctx_map.emplace(buft, ctx);
+            return ctx;
+        }
         return it->second.get();
     };
 
@@ -392,9 +411,10 @@ llama_memory_recurrent::llama_memory_recurrent(
             ggml_format_name(tape, "cache_gdp_tape_l%d", i);
             gdp_tape_l[i] = tape;
 
-            // Pack tiny static per-layer constants [ssm_norm (Dv*H), dt_b (H), ssm_a (H)] on a non-lazy buffer
+            // Pack tiny static per-layer constants [ssm_norm (Dv*H), dt_b (H), ssm_a (H)] on a dedicated
+            // read-only buffer outside ctxs_bufs so clear(data=true) never wipes static model weights.
             ggml_backend_buffer_type_t lp_buft = offload ? ggml_backend_dev_buffer_type(layer_dev(i)) : ggml_backend_cpu_buffer_type();
-            ggml_context * lp_ctx = ctx_for_buft(lp_buft);
+            ggml_context * lp_ctx = lp_ctx_for_buft(lp_buft);
             if (!lp_ctx) {
                 throw std::runtime_error("failed to create ggml context for gdp_tapefold params");
             }
@@ -443,6 +463,10 @@ llama_memory_recurrent::llama_memory_recurrent(
         }
 
         LLAMA_LOG_INFO("%s: %10s RS buffer size = %8.2f MiB\n", __func__, ggml_backend_buffer_name(buf), ggml_backend_buffer_get_size(buf)/1024.0/1024.0);
+    }
+    for (auto & [buft, ctx] : lp_ctx_map) {
+        ggml_backend_buffer_t buf = gdp_params_bufs.emplace(std::move(ctx), buft, "gdp params");
+        LLAMA_LOG_INFO("%s: %10s GDP params buffer size = %8.2f MiB\n", __func__, ggml_backend_buffer_name(buf), ggml_backend_buffer_get_size(buf)/1024.0/1024.0);
     }
     if (!lazy_bufs.empty()) {
         lazy_mapped.assign(mem_size, 0);
@@ -1243,6 +1267,9 @@ void llama_memory_recurrent::set_rs_idx(llama_seq_id seq_id, uint32_t idx) {
 
 std::map<ggml_backend_buffer_type_t, size_t> llama_memory_recurrent::memory_breakdown() const {
     auto res = ctxs_bufs.memory_breakdown();
+    for (const auto & [buft, sz] : gdp_params_bufs.memory_breakdown()) {
+        res[buft] += sz;
+    }
     auto add_pool = [&](const tree_staging_bufs & pool) {
         for (size_t k = 0; k < pool.bufs.size(); ++k) {
             ggml_backend_buffer_t buf = pool.bufs[k].get();

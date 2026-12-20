@@ -419,6 +419,10 @@ private:
     // ggml contexts for the RS cache along with the allocated backend buffers:
     llama_memory_bufs ctxs_bufs;
 
+    // Immutable per-layer static constants [ssm_norm, dt_b, ssm_a] for GDP-TAPEFOLD.
+    // Kept separate from ctxs_bufs so clear(data=true) never zeroes static model weights.
+    llama_memory_bufs gdp_params_bufs;
+
     // LLAMA_SLOT_STATE_LAZY=1: per-device elastic VMM buffers and their owned non-view tensors
     struct lazy_vmm_tensor {
         ggml_tensor * t        = nullptr;
