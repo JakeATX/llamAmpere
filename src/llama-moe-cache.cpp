@@ -5176,7 +5176,7 @@ bool llama_moe_cache::og_enabled() const {
 }
 
 bool llama_moe_cache::xbyte_row_stats(uint64_t * misses, uint64_t * bytes, uint64_t * lookups, int32_t n_rows) const {
-    if (!pimpl->xbyte_on) {
+    if (!pimpl->xbyte_on || pimpl->ep2) {
         return false;
     }
     for (int32_t r = 0; r < n_rows; ++r) {

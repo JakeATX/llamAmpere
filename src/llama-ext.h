@@ -492,7 +492,7 @@ LLAMA_API int32_t llama_moe_cache_decode_capacity(const struct llama_context * c
 // [XBYTE] (LLAMA_SPEC_XBYTE=1, default off) cumulative MoE cache counters of decode lookups (<= 8 rows) split by row
 // index: row r is charged the experts it selects that were not resident and not selected by an earlier row of the same
 // lookup (misses, bytes that lookup copies for it) and the layer lookups that contained it. Arrays of n_rows (rows past 8
-// read 0). False without a MoE cache or with the flag off (the counters are then not kept).
+// read 0). Read after decode synchronization. False without a cache, on EP2 (separate per-card LRUs), or with the flag off.
 LLAMA_API bool    llama_moe_cache_xbyte_row_stats(const struct llama_context * ctx, uint64_t * misses, uint64_t * bytes,
                                                   uint64_t * lookups, int32_t n_rows);
 // same as above, but only the rows of the given tokens, in order (n_tokens * n_embd elements)
