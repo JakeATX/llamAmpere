@@ -5382,7 +5382,11 @@ llm_graph_moe_cache_slots llm_graph_context::build_moe_cache_slots(
         if (want_verify) {
             res->moe_verify_fallback_layers++;
         }
-        if (ggml_tensor * og = moe_cache->og_slots(ctx0, og_ids, cache_il, selected_experts->ne[1], selected_experts->ne[0])) {
+        // fork (ONEGRAPH skip): the router weights, flat in the ids' order, when the device skip is on (flag off: nullptr, graph unchanged)
+        ggml_tensor * og_w = (allow_ssd_skip && weights != nullptr && moe_cache->og_skip_enabled() && weights->type == GGML_TYPE_F32 &&
+                ggml_nelements(weights) == ggml_nelements(ids_2d))
+            ? ggml_reshape_1d(ctx0, ggml_is_contiguous(weights) ? weights : ggml_cont(ctx0, weights), ggml_nelements(weights)) : nullptr; // no copy when already contiguous
+        if (ggml_tensor * og = moe_cache->og_slots(ctx0, og_ids, cache_il, selected_experts->ne[1], selected_experts->ne[0], og_w)) {
             if (moe_cache->needs_bucket_order(il)) {
                 og->op_params[8] = 1; // preserve bank order under concurrent graph optimization
             }
@@ -5391,9 +5395,12 @@ llm_graph_moe_cache_slots llm_graph_context::build_moe_cache_slots(
             ggml_build_forward_expand(gf, og);
             auto * slots = ggml_reshape_2d(ctx0, og, selected_experts->ne[0], selected_experts->ne[1]);
             if (early_only) {
-                // Keep the copy stream's input alive through the join, including when the IDs were made contiguous.
+                // Keep the copy stream's inputs alive through the join, including when IDs or skip weights were made contiguous.
                 og->op_params[5] = GGML_MOE_OG_EARLY;
                 slots->src[1] = og_ids;
+                if (og_w) {
+                    slots->src[2] = og_w;
+                }
             }
             return { slots, nullptr };
         }

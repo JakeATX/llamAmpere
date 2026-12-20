@@ -6713,6 +6713,26 @@ struct ggml_tensor * ggml_moe_og_slots(
     return result;
 }
 
+struct ggml_tensor * ggml_moe_og_slots_skip(
+        struct ggml_context * ctx,
+        struct ggml_tensor  * slots,
+        struct ggml_tensor  * weights,
+        float                 budget,
+        int                   rank_floor) {
+    GGML_UNUSED(ctx);
+    GGML_ASSERT(slots->op == GGML_OP_MOE_OG_SLOTS && slots->src[3] == NULL);
+    const int32_t n_used = ((const int32_t *) slots->op_params)[3];
+    GGML_ASSERT(isfinite(budget) && budget > 0.0f && rank_floor >= 1 && n_used > 0 && ggml_nelements(slots->src[0]) % n_used == 0);
+    GGML_ASSERT(weights->type == GGML_TYPE_F32 && ggml_is_contiguous(weights) && ggml_nelements(weights) == ggml_nelements(slots->src[0]));
+    int32_t bits;
+    memcpy(&bits, &budget, sizeof(bits));
+    // op_params[8] is reserved for the bank-order flag and [9] for EXACT_VERIFY metadata; store skip params at [10..11]
+    ((int32_t *) slots->op_params)[10] = bits;
+    ((int32_t *) slots->op_params)[11] = rank_floor;
+    slots->src[3] = weights;
+    return slots;
+}
+
 // ggml_lsa_prefetch
 
 struct ggml_tensor * ggml_lsa_prefetch(

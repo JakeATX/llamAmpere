@@ -362,8 +362,9 @@ llama_moe_og::~llama_moe_og() {
     }
     llama_moe_og_verify_log_summary(verify_stats);
     if (n_records.load() > 0) {
-        LLAMA_LOG_INFO("llama_moe_og: [ONEGRAPH] %llu lookups served, %llu released a waiting GPU, %llu reader lags\n",
-                (unsigned long long) n_records.load(), (unsigned long long) n_waits.load(), (unsigned long long) n_lag.load());
+        LLAMA_LOG_INFO("llama_moe_og: [ONEGRAPH] %llu lookups served, %llu released a waiting GPU, %llu reader lags, %llu of %llu routes masked (skipped or staged)\n",
+                (unsigned long long) n_records.load(), (unsigned long long) n_waits.load(), (unsigned long long) n_lag.load(),
+                (unsigned long long) n_masked, (unsigned long long) n_routes);
     }
     for (void * p : pinned) {
         unpin(p);
@@ -876,6 +877,10 @@ void llama_moe_og::run() {
             {
                 std::lock_guard<std::mutex> lock(mu);
                 ++n_visits;
+                n_routes += (uint64_t) n_id_save;
+                for (int32_t i = 0; i < n_id_save; ++i) {
+                    n_masked += rec.ids[i] < 0 ? 1 : 0;
+                }
                 copies.clear();
                 raw_upd.clear();
                 int32_t pre_slots[GGML_MOE_OG_RECORD_IDS] = {};

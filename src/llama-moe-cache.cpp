@@ -1162,7 +1162,7 @@ struct llama_moe_cache::impl {
             fewrow_use  = 0;
         }
         cpu_tier_on = !tsplit && ((cpu_share > 0.0f && !det_on) || round_on || fewrow_r > 0);
-        n_zero = (cpu_tier_on || (!tsplit && ssd_skip_budget > 0.0f))
+        n_zero = (cpu_tier_on || (!tsplit && ssd_skip_budget > 0.0f && !og_skip_on)) // og_skip_on: the device skip needs no zero slots (they would switch ONEGRAPH off)
             ? std::min<int32_t>(n_expert_used, 64) : 0; // merge: cache + prompt + ssd-skip zero-slot users
         prior_vram_bonus = parse_prior_env("LLAMA_MOE_CACHE_PRIOR_BONUS");
         prior_ram_bonus  = parse_prior_env("LLAMA_MOE_CACHE_PRIOR_RAM_BONUS");
@@ -1179,7 +1179,10 @@ struct llama_moe_cache::impl {
             LLAMA_LOG_WARN("%s: [CACHE-PRIOR] decode-only router prior configured: vram_bonus=%.4f ram_bonus=%.4f (prompt processing 100%% unbiased)\n",
                     __func__, prior_vram_bonus, prior_ram_bonus);
         }
-        if (ssd_skip_budget > 0.0f && !no_alloc) {
+        if (ssd_skip_budget > 0.0f && og_skip_on && !no_alloc) {
+            LLAMA_LOG_WARN("%s: [OG-SKIP] low-weight cold-route skipping on the DEVICE inside ONEGRAPH (decode only, lossy): rank_floor=%d budget=%.2f, unscaled weights\n",
+                    __func__, ssd_skip_rank_floor, ssd_skip_budget);
+        } else if (ssd_skip_budget > 0.0f && !no_alloc) {
             LLAMA_LOG_WARN("%s: [SSD-SKIP] cold-SSD low-weight expert skipping ON (decode only): rank_floor=%d budget=%.2f renorm=%d (%s; prompt processing 100%% lossless)\n",
                     __func__, ssd_skip_rank_floor, ssd_skip_budget, (int) ssd_skip_renorm,
                     ssd_skip_renorm ? "rescaled total/kept" : "unscaled");
@@ -2530,7 +2533,10 @@ struct llama_moe_cache::impl {
         }
     }
 
-    ggml_tensor * og_slots(ggml_context * ctx, ggml_tensor * ids, int32_t il, int64_t n_tokens, int64_t n_used) const {
+    // fork (ONEGRAPH skip, flag LLAMA_MOE_OG_SKIP=1, off by default): the SSD-skip rule runs on the device inside the ONEGRAPH lookup, so it stacks
+    // with the page-locked path (the host skip needs zero slots, which switch ONEGRAPH off). Same knobs: LLAMA_MOE_SSD_SKIP_BUDGET / _RANK_FLOOR.
+    const bool og_skip_on = [] { const char * e = getenv("LLAMA_MOE_OG_SKIP"); return e && e[0] && atoi(e) == 1; }();
+    ggml_tensor * og_slots(ggml_context * ctx, ggml_tensor * ids, int32_t il, int64_t n_tokens, int64_t n_used, ggml_tensor * skip_weights = nullptr) const {
         if (is_suspended || il < 0 || il >= (int32_t) layers.size() || layers[il].ig < 0 || n_tokens < 1 || n_tokens > 8 ||
                 n_tokens*n_used > og_id_limit || n_tokens*n_expert_used > og_id_limit || ggml_nelements(ids) != n_tokens*n_used) {
             return nullptr;
@@ -2541,7 +2547,12 @@ struct llama_moe_cache::impl {
                 (ggml_nelements(ids) > GGML_MOE_OG_MAX_IDS && g.ref.size()*ggml_nelements(ids) > GGML_MOE_OG_MAX_COPY)) {
             return nullptr;
         }
-        return g.n_slots > 0 ? dev_og->slots(ctx, ids, canon[il], il, g.n_slots, (int32_t) n_used) : nullptr;
+        ggml_tensor * node = g.n_slots > 0 ? dev_og->slots(ctx, ids, canon[il], il, g.n_slots, (int32_t) n_used) : nullptr;
+        if (node && skip_weights && og_skip_on && ssd_skip_budget > 0.0f && ggml_nelements(skip_weights) == ggml_nelements(ids) &&
+                skip_weights->type == GGML_TYPE_F32 && ggml_is_contiguous(skip_weights)) {
+            node = ggml_moe_og_slots_skip(ctx, node, skip_weights, ssd_skip_budget, ssd_skip_rank_floor);
+        }
+        return node;
     }
 
     ggml_tensor * og_prefetch(ggml_context * ctx, ggml_tensor * pred_ids, int32_t tgt_il) const {
@@ -6779,8 +6790,12 @@ void llama_moe_cache::request_end() {
     pimpl->request_end();
 }
 
-ggml_tensor * llama_moe_cache::og_slots(ggml_context * ctx, ggml_tensor * ids, int32_t il, int64_t n_tokens, int64_t n_expert_used) const {
-    return pimpl->og_slots(ctx, ids, il, n_tokens, n_expert_used);
+ggml_tensor * llama_moe_cache::og_slots(ggml_context * ctx, ggml_tensor * ids, int32_t il, int64_t n_tokens, int64_t n_expert_used, ggml_tensor * skip_weights) const {
+    return pimpl->og_slots(ctx, ids, il, n_tokens, n_expert_used, skip_weights);
+}
+
+bool llama_moe_cache::og_skip_enabled() const {
+    return pimpl->og_skip_on && pimpl->ssd_skip_budget > 0.0f;
 }
 
 ggml_tensor * llama_moe_cache::og_prefetch(ggml_context * ctx, ggml_tensor * pred_ids, int32_t tgt_il) const {

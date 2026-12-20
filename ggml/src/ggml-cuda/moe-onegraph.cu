@@ -6,6 +6,7 @@
 
 #include <algorithm>
 #include <chrono>
+#include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
@@ -74,9 +75,12 @@ static __device__ __forceinline__ unsigned long long og_now_ns() {
 }
 
 // kernel 1: one block with at least one thread per route
+// fork (ONEGRAPH skip): when skip_w != nullptr, drops low-weight cold routes (not resident and not prefetched)
+// on the device before publish/miss using the host SSD-skip rule, up to GGML_MOE_OG_RECORD_IDS routes.
 static __global__ void k_moe_og_publish(const int32_t * __restrict__ ids, int n_ids, int n_used, const int32_t * map_row,
         int row, int n_expert, int n_slots, unsigned long long * ctrl, ggml_moe_og_ring * ring, int layer,
-        int32_t * __restrict__ out, unsigned long long timeout_ns) {
+        int32_t * __restrict__ out, unsigned long long timeout_ns,
+        const float * __restrict__ skip_w, float skip_budget, int skip_rank_floor) {
     __shared__ unsigned long long s_seq;
     __shared__ uint32_t s_pf_stamp;
     __shared__ int s_pf_k;
@@ -131,7 +135,7 @@ static __global__ void k_moe_og_publish(const int32_t * __restrict__ ids, int n_
     const bool valid = e >= 0 && e < n_expert;
     int slot0 = valid ? og_ld_volatile_i32(map_row + e) : -1;
     // Masked/sentinel routes (e < 0, e >= n_expert, or padded map_row[e] < 0 for smaller buckets) stay -1 and never miss.
-    const bool active = valid && slot0 >= 0;
+    bool active = valid && slot0 >= 0;
     bool pf_hit = false;
     if (active && slot0 >= n_slots && s_pf_stamp != 0 && s_pf_tags != nullptr && s_pf_k > 0) {
         const uint64_t want = og_pf_pack_tag(s_pf_stamp, layer, e);
@@ -143,6 +147,65 @@ static __global__ void k_moe_og_publish(const int32_t * __restrict__ ids, int n_
                 atomicOr(&s_pf_used, 1u << j);
                 break;
             }
+        }
+    }
+    if (skip_w != nullptr) {
+        __shared__ uint8_t s_cold[GGML_MOE_OG_RECORD_IDS];
+        __shared__ uint8_t s_drop[GGML_MOE_OG_RECORD_IDS];
+        if (t < n_ids) {
+            s_cold[t] = (active && !pf_hit && slot0 >= n_slots) ? 1 : 0;
+            s_drop[t] = 0;
+        }
+        __syncthreads();
+        if (t == 0) {
+            const int n_tok = n_ids / n_used;
+            const int floor_c = min(max(skip_rank_floor, 1), n_used);
+            unsigned long long n_dropped = 0;
+            for (int tok = 0; tok < n_tok; ++tok) {
+                const int base = tok * n_used;
+                int order[GGML_MOE_OG_RECORD_IDS];
+                double total = 0.0;
+                for (int j = 0; j < n_used; ++j) {
+                    order[j] = j;
+                    if (skip_w[base + j] > 0.0f) { total += (double) skip_w[base + j]; }
+                }
+                if (total <= 0.0) { continue; }
+                for (int a = 1; a < n_used; ++a) { // insertion sort, weight descending, ties keep original rank
+                    const int v = order[a];
+                    int b = a - 1;
+                    while (b >= 0 && (skip_w[base + order[b]] < skip_w[base + v] || (skip_w[base + order[b]] == skip_w[base + v] && order[b] > v))) {
+                        order[b + 1] = order[b];
+                        --b;
+                    }
+                    order[b + 1] = v;
+                }
+                const double max_drop = (double) skip_budget * total + 1e-12 * total;
+                double dropped_mass = 0.0;
+                for (int r = n_used - 1; r >= floor_c; --r) {
+                    const int idx = base + order[r];
+                    if (!s_cold[idx]) { continue; }
+                    const double wi = skip_w[idx] > 0.0f ? (double) skip_w[idx] : 0.0;
+                    if (dropped_mass + wi <= max_drop) {
+                        s_drop[idx] = 1;
+                        dropped_mass += wi;
+                        ++n_dropped;
+                    }
+                }
+            }
+            if (n_tok > 1 && n_dropped > 0) { // as the host rule: an expert another token of the batch keeps is not dropped
+                for (int i = 0; i < n_ids; ++i) {
+                    if (!s_drop[i]) { continue; }
+                    for (int j = 0; j < n_ids; ++j) {
+                        if (!s_drop[j] && ids[j] == ids[i]) { s_drop[i] = 0; --n_dropped; break; }
+                    }
+                }
+            }
+            ctrl[5] += n_dropped;
+        }
+        __syncthreads();
+        if (t < n_ids && s_drop[t]) {
+            active = false;
+            slot0  = -1;
         }
     }
     if (s_pf_enabled && active && !pf_hit && slot0 >= n_slots) {
@@ -214,9 +277,9 @@ static __global__ void k_moe_og_publish(const int32_t * __restrict__ ids, int n_
     }
     if (t < n_ids) {
         if (!miss) {
-            out[t] = slot0;
+            out[t] = active ? slot0 : -1;
         } else {
-            out[t] = pf_hit ? slot0 : -1;
+            out[t] = pf_hit ? slot0 : (active ? -1 : -2);
         }
     }
 }
@@ -467,6 +530,8 @@ static __global__ void k_moe_og_apply(const int32_t * __restrict__ ids, int n_id
         const int prev_out = out[t];
         if (prev_out >= n_slots) {
             slot = prev_out; // already resolved to a valid prefetch slot by k_moe_og_publish
+        } else if (prev_out == -2) {
+            slot = -1; // masked or skipped route (dropped by OG skip or originally invalid)
         } else {
             const int e = ids[t];
             if (e >= 0 && e < n_expert) {
@@ -554,12 +619,24 @@ bool ggml_cuda_moe_og_supported(const ggml_tensor * op) {
         return false;
     }
     if (op_mode == GGML_MOE_OG_MODE_SLOTS || op_mode == GGML_MOE_OG_EARLY) {
-        if (op->src[3] != nullptr || ggml_nbytes(ctrl) < GGML_MOE_OG_CTRL_BYTES || ids->type != GGML_TYPE_I32) {
+        if (ggml_nbytes(ctrl) < GGML_MOE_OG_CTRL_BYTES || ids->type != GGML_TYPE_I32) {
             return false;
         }
         // fork: Nano verify and early demand records carry up to 8 rows x 10 routes
         const int64_t n_ids = ggml_nelements(ids);
-        return n_ids >= 1 && n_ids <= GGML_MOE_OG_RECORD_IDS && (n_ids % n_used) == 0 && ggml_nelements(op) == n_ids;
+        if (n_ids < 1 || n_ids > GGML_MOE_OG_RECORD_IDS || (n_ids % n_used) != 0 || ggml_nelements(op) != n_ids) {
+            return false;
+        }
+        if (op->src[3] != nullptr) { // skip weights: F32, contiguous, one per id
+            const ggml_tensor * w = op->src[3];
+            float budget = 0.0f;
+            memcpy(&budget, p + 10, sizeof(budget));
+            if (w->type != GGML_TYPE_F32 || !ggml_is_contiguous(w) || ggml_nelements(w) != n_ids ||
+                    !std::isfinite(budget) || !(budget > 0.0f) || p[11] < 1) {
+                return false;
+            }
+        }
+        return true;
     }
     if (op_mode == GGML_MOE_OG_MODE_PF_SUBMIT) {
         const ggml_tensor * remap = op->src[3];
@@ -915,9 +992,18 @@ void ggml_cuda_moe_og_slots(ggml_backend_cuda_context & ctx, ggml_tensor * dst) 
     const unsigned long long timeout_ns = (unsigned long long) (timeout_ms > 0 ? timeout_ms : 10000) * 1000000ULL;
 
     int32_t * map_base = (int32_t *) map->data;
+    const float * skip_w = nullptr;
+    float skip_budget = 0.0f;
+    int skip_rank_floor = 1;
+    if (dst->src[3] != nullptr) { // ONEGRAPH skip: inline cold-route drop in k_moe_og_publish (no pool alloc / stream race)
+        skip_w = (const float *) dst->src[3]->data;
+        memcpy(&skip_budget, p + 10, sizeof(skip_budget));
+        skip_rank_floor = p[11];
+    }
     const int threads = n_ids > GGML_MOE_OG_MAX_IDS ? GGML_MOE_OG_RECORD_IDS : GGML_MOE_OG_MAX_IDS;
     k_moe_og_publish<<<1, threads, 0, ctx.stream()>>>((const int32_t *) ids->data, n_ids, n_used, map_row, row, n_expert,
-        n_slots, (unsigned long long *) ctrl->data, ring, layer, (int32_t *) dst->data, timeout_ns);
+        n_slots, (unsigned long long *) ctrl->data, ring, layer, (int32_t *) dst->data, timeout_ns,
+        skip_w, skip_budget, skip_rank_floor);
     CUDA_CHECK(cudaGetLastError());
     if (op_mode == GGML_MOE_OG_EARLY) {
         static_assert(3*((GGML_MOE_OG_MAX_COPY + 63)/64) <= 128, "one thread per descriptor word");
