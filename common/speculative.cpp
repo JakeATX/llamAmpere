@@ -1405,7 +1405,8 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
 
     const int32_t * target_layer_ids   = nullptr; // model_dft's extract layer indices
     uint32_t        target_layer_ids_n = 0;
-    int32_t         n_layer_tgt        = 0;       // extract id == n_layer_tgt -> pre-final-norm state (nextn)
+    int32_t         n_layer_tgt        = 0;       // extract id == n_layer_tgt -> pre-final-norm state (nextn or layer_inp[n_layer])
+    bool            use_layer_inp_final = false;  // extract id == n_layer_tgt via layer_inp[n_layer] instead of nextn
 
     // (upstream 2cbca389f injects the target features from the target's device buffer through common_batch
     //  add_embd_row; this tree's DFlash drafter feeds llama_batch host copies, so that path is not ported)
@@ -1529,6 +1530,14 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
             lilicorr_pos.assign(lilicorr_slots, -1);
         }
         mask_token_id = llama_vocab_mask(llama_model_get_vocab(model_dft));
+        if (is_dflash2) {
+            const int32_t n_vocab_tgt = llama_vocab_n_tokens(llama_model_get_vocab(model_tgt));
+            if (mask_token_id < 0 || mask_token_id >= n_vocab_tgt) {
+                throw std::runtime_error(string_format(
+                        "DFlash2 draft model has invalid mask_token_id=%d (target vocab size %d)",
+                        (int) mask_token_id, (int) n_vocab_tgt));
+            }
+        }
 
         {
             char buf[32] = {};
@@ -1786,13 +1795,31 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
         }
 
         // turn on extraction of the target layers' input embeddings
-        // (Inkling2 DSpark: id n_layer_tgt is the final normed state, layer input index n_layer of the target graph)
+        // (Inkling2 DSpark: id n_layer_tgt is the final normed state, layer input index n_layer of the target graph;
+        //  NemoChonk with tap_mode="block_readout": t_h_nextn is post-output_norm for built-in MTP, while
+        //  layer_inp[n_layer] is the pre-RMSNorm wide-residual readout after the final trunk block, which also
+        //  keeps device-side injection active)
+        char tgt_arch_buf[64] = {};
+        const bool is_nemochonk_tgt =
+                llama_model_meta_val_str(model_tgt, "general.architecture", tgt_arch_buf, sizeof(tgt_arch_buf)) >= 0 &&
+                std::strcmp(tgt_arch_buf, "nemochonk") == 0;
+        char tap_mode_buf[64] = {};
+        const bool has_tap_mode =
+                llama_model_meta_val_str(model_dft, "dflash.tap_mode", tap_mode_buf, sizeof(tap_mode_buf)) >= 0;
+        const bool tap_block_readout = has_tap_mode && std::strcmp(tap_mode_buf, "block_readout") == 0;
+        if (is_nemochonk_tgt && is_dflash2 && !has_tap_mode) {
+            LOG_WRN("%s: DFlash2 on nemochonk target has no dflash.tap_mode metadata; "
+                    "using legacy post-norm final tap (set dflash.tap_mode=\"block_readout\" for pre-RMSNorm readout)\n",
+                    __func__);
+        }
+        use_layer_inp_final = has_rnn_context || (is_nemochonk_tgt && tap_block_readout);
+
         bool all_layer_inp_ascending = target_layer_ids_n > 0;
         for (uint32_t k = 0; k < target_layer_ids_n; ++k) {
             if (k > 0 && target_layer_ids[k] <= target_layer_ids[k - 1]) {
                 all_layer_inp_ascending = false;
             }
-            if (target_layer_ids[k] == n_layer_tgt && !has_rnn_context) {
+            if (target_layer_ids[k] == n_layer_tgt && !use_layer_inp_final) {
                 llama_set_embeddings_nextn(ctx_tgt, true, /*masked*/ false);
                 all_layer_inp_ascending = false;
             } else {
@@ -2349,7 +2376,7 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
                     // injects them into the K/V cache at the target positions
                     batch_inject.n_tokens = n_chunk;
                     for (uint32_t k = 0; k < target_layer_ids_n; ++k) {
-                        const float * layer = target_layer_ids[k] == n_layer_tgt && !has_rnn_context
+                        const float * layer = target_layer_ids[k] == n_layer_tgt && !use_layer_inp_final
                             ? llama_get_embeddings_nextn(ctx_tgt)
                             : llama_get_embeddings_layer_inp(ctx_tgt, (uint32_t) target_layer_ids[k]);
                         if (!layer) {

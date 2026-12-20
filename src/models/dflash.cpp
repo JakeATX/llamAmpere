@@ -4,6 +4,7 @@
 #include "llama-kv-cache.h"
 #include "llama-kv-cache-iswa.h"
 #include "../llama-head-tiers.h"
+#include "../llama-nano-draft-shortlist.h"
 
 #include <atomic>
 #include <cstdlib>
@@ -204,6 +205,13 @@ void llama_model_dflash::load_arch_hparams(llama_model_loader & ml) {
         ml.get_arr(LLM_KV_ATTENTION_SLIDING_WINDOW_PATTERN, hparams.is_swa_impl);
         hparams.rope_freq_base_train_swa  = hparams.rope_freq_base_train;
         hparams.rope_freq_scale_train_swa = hparams.rope_freq_scale_train;
+    }
+    if (ml.get_arr(LLM_KV_ATTENTION_ROPE_PATTERN, hparams.rope_pattern, false)) {
+        uint32_t n_rope = 0;
+        ml.get_arr_n(LLM_KV_ATTENTION_ROPE_PATTERN, n_rope);
+        if (n_rope != hparams.n_layer()) {
+            throw std::runtime_error(format("invalid DFlash rope_pattern length %u (expected %u)", n_rope, hparams.n_layer()));
+        }
     }
     // Laguna drafters follow the target-architecture decoder contract; see the
     // decoder_laguna member for the behavioral differences.
@@ -827,6 +835,10 @@ static ggml_tensor * build_dflash2_conv(
     }
     if (!ggml_is_contiguous(dynamic) || dynamic->ne[1] != n_tokens) {
         dynamic = ggml_cont_2d(ctx0, dynamic, dynamic->ne[0], n_tokens);
+    }
+
+    if (base->type != GGML_TYPE_F32) {
+        base = ggml_cast(ctx0, base, GGML_TYPE_F32);
     }
 
     static const bool fused_conv = [] {
@@ -1647,7 +1659,9 @@ llama_model_dflash::graph<false>::graph(const llm_graph_params & params) : llm_g
             if (shared_kv) {
                 Vcur = ggml_rms_norm(ctx0, Vcur, hparams.f_norm_rms_eps);
             }
-            Kcur = build_rope(Kcur, inp_pos);
+            if (hparams.has_rope(il)) {
+                Kcur = build_rope(Kcur, inp_pos);
+            }
             cb(Kcur, "Kcur_injected", il);
             cb(Vcur, "Vcur_injected", il);
 
@@ -1768,8 +1782,10 @@ llama_model_dflash::graph<false>::graph(const llm_graph_params & params) : llm_g
             Vcur = ggml_rms_norm(ctx0, Vcur, hparams.f_norm_rms_eps);
         }
 
-        Qcur = build_rope(Qcur, inp_pos);
-        Kcur = build_rope(Kcur, inp_pos);
+        if (hparams.has_rope(il)) {
+            Qcur = build_rope(Qcur, inp_pos);
+            Kcur = build_rope(Kcur, inp_pos);
+        }
         cb(Qcur, "Qcur", il);
         cb(Kcur, "Kcur", il);
         cb(Vcur, "Vcur", il);
@@ -1938,10 +1954,64 @@ llama_model_dflash::graph<false>::graph(const llm_graph_params & params) : llm_g
     const bool dflash2_short = output != nullptr && model.dflash_selector_hidden != nullptr && draft_vocab_ids && draft_vocab_compact &&
             draft_vocab_compact_src == output && !model.d2t && n_outputs == 0 &&
             !model.dspine_codebook && !model.dspark_markov_w1 && !model.lilicorr_pass_hidden_proj;
+    // [NANO-SHORTLIST] zero-copy prefix view [0, n_sel) of target output head for DFlash2 (0 extra weight VRAM);
+    // prefix row indices are identity token IDs, so build_dflash2_selector needs no remap gather.
+    bool dflash2_prefix = output != nullptr && model.dflash_selector_hidden != nullptr && draft_vocab_ids && !draft_vocab_compact &&
+            draft_vocab_prefix_src == output && !model.d2t && n_outputs == 0 &&
+            draft_vocab_ids->ne[0] >= (int64_t) hparams.dflash_selector_top_k &&
+            draft_vocab_ids->ne[0] < output->ne[1] &&
+            (!loras || loras->empty()) &&
+            (!output_s || ggml_nelements(output_s) == 1) &&
+            ggml_n_dims(output) == 2 && ggml_is_contiguous(output) &&
+            !model.dspine_codebook && !model.dspark_markov_w1 && !model.lilicorr_pass_hidden_proj;
+    if (dflash2_prefix) {
+        const char * why = nullptr;
+        if (!llama_nano_draft_shortlist_prefix_type_ok(
+                output->type, output->ne[0], output->ne[1], draft_vocab_ids->ne[0], output->nb[1], &why)) {
+            dflash2_prefix = false;
+        }
+        if (dflash2_prefix && output->type == GGML_TYPE_Q8_0) {
+            using head2_reg_fn = bool (*)(const ggml_tensor *);
+            ggml_backend_reg_t reg = ggml_backend_reg_by_name("CUDA");
+            head2_reg_fn is_h2 = reg ? (head2_reg_fn) ggml_backend_reg_get_proc_address(reg, "ggml_backend_cuda_head2_is_registered") : nullptr;
+            if (is_h2 != nullptr && is_h2(output)) {
+                dflash2_prefix = false;
+            }
+        }
+    }
+    if (!is_reserve && output != nullptr && model.dflash_selector_hidden != nullptr &&
+            draft_vocab_ids != nullptr && !dflash2_short && !dflash2_prefix && !model.d2t && n_outputs == 0) {
+        static std::atomic<int> told_inactive{-1};
+        if (llama_log_once(told_inactive)) {
+            LLAMA_LOG_WARN("%s: [NANO-SHORTLIST] draft shortlist (%lld ids) is loaded but inactive on DFlash2 "
+                    "(neither compact head nor prefix view matched %s); scoring full %lld-row head "
+                    "(use an integer/prefix shortlist or set LLAMA_DRAFT_VOCAB_COMPACT=1)\n",
+                    __func__, (long long) draft_vocab_ids->ne[0], ggml_get_name(output), (long long) output->ne[1]);
+        }
+    }
     if (dspine_short || dflash2_short) {
         cur = build_draft_vocab_compact(output, output_s, cur); // [n_sel, n_tokens]
         if (dspine_short) {
             res->t_logits_ids = draft_vocab_ids;
+        }
+    } else if (dflash2_prefix) {
+        const int64_t n_sel = draft_vocab_ids->ne[0];
+        ggml_tensor * head_sub = ggml_view_2d(ctx0, output, output->ne[0], n_sel, output->nb[1], 0);
+        ggml_set_name(head_sub, "draft_vocab_prefix_head");
+        cur = ggml_mul_mat(ctx0, head_sub, cur);
+        if (output_s) {
+            cur = ggml_mul(ctx0, cur, output_s);
+        }
+        if (!is_reserve) {
+            static std::atomic<int> told{-1};
+            if (llama_log_once(told)) {
+                const double read_mib = (double) n_sel * (double) output->nb[1] / 1048576.0;
+                const double full_mib = (double) ggml_nbytes(output) / 1048576.0;
+                LLAMA_LOG_WARN("%s: [NANO-SHORTLIST] ENGAGED zero-copy DFlash2 prefix shortlist: "
+                        "scoring %lld of %lld rows of %s (%s, %.1f of %.1f MiB read/step, 0.0 MiB extra weight VRAM)\n",
+                        __func__, (long long) n_sel, (long long) output->ne[1],
+                        ggml_get_name(output), ggml_type_name(output->type), read_mib, full_mib);
+            }
         }
     } else if (head_tiers) {
         cur = build_target_head(*this, *head_tiers, cur);

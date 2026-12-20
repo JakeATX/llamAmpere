@@ -1383,11 +1383,17 @@ llama_context::llama_context(const llama_model & model, llama_context_params par
                 path = env;
             }
         }
-        // [NANO-SHORTLIST] Opt-in LLAMA_NANO_DRAFT_SHORTLIST=<K|file> for nemochonk MTP draft contexts
+        // [NANO-SHORTLIST] Opt-in LLAMA_NANO_DRAFT_SHORTLIST=<K|file> for nemochonk MTP or DFlash2 draft contexts
         // (default OFF; respects explicit --spec-draft-vocab-map none or custom map file).
+        const bool is_nano_dflash2_ctx =
+                model.arch == LLM_ARCH_DFLASH &&
+                model.dflash_selector_hidden != nullptr &&
+                model.output == nullptr &&
+                cparams.ctx_other != nullptr &&
+                llama_get_model(cparams.ctx_other)->arch == LLM_ARCH_NEMOCHONK;
         const bool nano_shortlist_slot =
-                cparams.ctx_type == LLAMA_CONTEXT_TYPE_MTP &&
-                model.arch == LLM_ARCH_NEMOCHONK &&
+                ((cparams.ctx_type == LLAMA_CONTEXT_TYPE_MTP && model.arch == LLM_ARCH_NEMOCHONK) ||
+                 is_nano_dflash2_ctx) &&
                 (path == nullptr || path[0] == '\0' || std::strcmp(path, "auto") == 0 || std::strcmp(path, "auto:rm24h") == 0);
         const bool nano_shortlist_on = nano_shortlist_slot &&
                 llama_nano_draft_shortlist_env().mode != LLAMA_NANO_DRAFT_SHORTLIST_OFF;
@@ -4022,12 +4028,23 @@ void llama_context::init_nano_draft_shortlist(int32_t n_hot, size_t * dry_bytes)
         return;
     }
 
-    const int64_t n_vocab = model.vocab.n_tokens();
-    const ggml_tensor * head = model.output;
+    const llama_model * head_model = &model;
+    int64_t n_vocab = model.vocab.n_tokens();
+    const ggml_tensor * head   = model.output;
+    const ggml_tensor * head_s = model.output_s;
+    if (model.arch == LLM_ARCH_DFLASH && head == nullptr && cparams.ctx_other != nullptr) {
+        head_model = llama_get_model(cparams.ctx_other);
+        head       = cparams.output_dev ? cparams.output_dev : head_model->output;
+        head_s     = cparams.output_s_dev ? cparams.output_s_dev : head_model->output_s;
+        if (n_vocab <= 0) {
+            n_vocab = head_model->vocab.n_tokens();
+        }
+    }
     if (model.hparams.n_layer_nextn > 0 && model.hparams.n_layer() < model.layers.size()) {
         const auto & nextn = model.layers[model.hparams.n_layer()].nextn;
         if (nextn.shared_head_head) {
-            head = nextn.shared_head_head;
+            head   = nextn.shared_head_head;
+            head_s = nullptr;
         }
     }
     if (head != nullptr && !draft_one_card_weights.empty()) {
@@ -4059,12 +4076,12 @@ void llama_context::init_nano_draft_shortlist(int32_t n_hot, size_t * dry_bytes)
                     __func__, ggml_get_name(head));
             return false;
         }
-        if (model.hadamard_rotations.count(head) || model.hadamard_inverses.count(head)) {
+        if (head_model->hadamard_rotations.count(head) || head_model->hadamard_inverses.count(head)) {
             LLAMA_LOG_WARN("%s: [NANO-SHORTLIST] head %s is Hadamard-rotated; draft scores the full head\n",
                     __func__, ggml_get_name(head));
             return false;
         }
-        if (head == model.output && model.output_s != nullptr && ggml_nelements(model.output_s) != 1) {
+        if (head_s != nullptr && ggml_nelements(head_s) != 1) {
             LLAMA_LOG_WARN("%s: [NANO-SHORTLIST] head %s has a per-row output scale; draft scores the full head\n",
                     __func__, ggml_get_name(head));
             return false;

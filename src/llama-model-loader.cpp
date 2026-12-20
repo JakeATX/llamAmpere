@@ -1757,6 +1757,20 @@ llama_model_loader::llama_model_loader(
     this->check_tensors = check_tensors;
     this->no_alloc = no_alloc;
     this->load_mtp = load_mtp;
+    if (this->load_mtp && get_arch() == LLM_ARCH_NEMOCHONK) {
+        const char * skip_mtp = getenv("LLAMA_NANO_SKIP_MTP_LOAD");
+        if (skip_mtp != nullptr && skip_mtp[0] != '\0') {
+            std::string val(skip_mtp);
+            std::transform(val.begin(), val.end(), val.begin(), [](unsigned char c) { return (char) std::tolower(c); });
+            if (val != "0" && val != "false" && val != "off" && val != "no") {
+                this->load_mtp = false;
+                if (!this->no_alloc) {
+                    LLAMA_LOG_INFO("%s: skipping built-in MTP block load for nemochonk (LLAMA_NANO_SKIP_MTP_LOAD=%s)\n",
+                            __func__, skip_mtp);
+                }
+            }
+        }
+    }
     {
         uint32_t n_phys_layers = 0, n_phys_nextn = 0;
         if (get_key(LLM_KV_BLOCK_COUNT, n_phys_layers, false)) {

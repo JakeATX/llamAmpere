@@ -406,9 +406,10 @@ static bool tensor_allows_quantization(const llama_model_quantize_params * param
         quantize &= name.find("indexer.proj")     == std::string::npos;
     }
 
-    // dspine: the code bridge projections are small and steer every draft row, keep them accurate
+    // dspine / dflash2: preserve stored precision for code bridge projections and dynamic conv base kernels
     if (arch == LLM_ARCH_DFLASH) {
         quantize &= name.find("dspine_") == std::string::npos || name.find("dspine_codebook") != std::string::npos;
+        quantize &= name.find("_conv_base") == std::string::npos;
     }
 
     // glm5-next

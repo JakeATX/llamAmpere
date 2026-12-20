@@ -1016,12 +1016,26 @@ static std::vector<llama_device_memory_data> common_get_device_memory_data_impl(
         devs.push_back(llama_model_get_device(model.get(), i));
     }
 
+    bool eff_load_mtp = mparams->load_mtp;
+    if (eff_load_mtp) {
+        const char * skip_mtp = getenv("LLAMA_NANO_SKIP_MTP_LOAD");
+        char arch_buf[64] = {};
+        if (skip_mtp != nullptr && skip_mtp[0] != '\0' &&
+                llama_model_meta_val_str(model.get(), "general.architecture", arch_buf, sizeof(arch_buf)) >= 0 &&
+                strcmp(arch_buf, "nemochonk") == 0) {
+            std::string val(skip_mtp);
+            std::transform(val.begin(), val.end(), val.begin(), [](unsigned char c) { return (char) std::tolower(c); });
+            if (val != "0" && val != "false" && val != "off" && val != "no") {
+                eff_load_mtp = false;
+            }
+        }
+    }
     hp_ngl         = llama_model_n_layer(model.get());
-    if (mparams->load_mtp) {
+    if (eff_load_mtp) {
         hp_ngl    += llama_model_n_layer_nextn(model.get());
     }
     // without MTP the NextN layers hold no weights but the model loader still counts them for n_gpu_layers
-    hp_ngl_skip    = mparams->load_mtp ? 0 : llama_model_n_layer_nextn(model.get());
+    hp_ngl_skip    = eff_load_mtp ? 0 : llama_model_n_layer_nextn(model.get());
     hp_n_ctx_train = llama_model_n_ctx_train(model.get());
     hp_n_expert    = llama_model_n_expert(model.get());
 
