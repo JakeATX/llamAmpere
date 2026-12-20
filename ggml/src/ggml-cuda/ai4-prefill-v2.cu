@@ -7,6 +7,7 @@
 
 #include "ai4-prefill-v2.cuh"
 #include "ai4-kern.cuh"
+#include "ampere-opt.cuh"
 
 #include <algorithm>
 #include <atomic>
@@ -119,7 +120,7 @@ constexpr __host__ __device__ int ai4_pv2_stage_bytes() {
     return M_SLABS * (2048 + 32) + BN * 128;
 }
 
-template <int BN, int M_SLABS>
+template <int BN, int M_SLABS, bool SWIZZLE = false>
 static __global__ void __launch_bounds__(M_SLABS * 32, (M_SLABS == 4) ? 2 : 1) k_ai4_prefill_v2_gemm(
         const uint8_t * __restrict__ W,
         const int8_t  * __restrict__ Xq,
@@ -132,7 +133,8 @@ static __global__ void __launch_bounds__(M_SLABS * 32, (M_SLABS == 4) ? 2 : 1) k
         int K,
         int64_t sbytes,
         int sc_mode,
-        int xsh) {
+        int xsh,
+        int swizzle_gm) {
     static_assert(BN == 128 || BN == 256, "prefill_v2 BN");
     static_assert(M_SLABS == 4 || M_SLABS == 8, "prefill_v2 M_SLABS");
     constexpr int STAGES  = 2;
@@ -148,27 +150,54 @@ static __global__ void __launch_bounds__(M_SLABS * 32, (M_SLABS == 4) ? 2 : 1) k
     static_assert((M_SLABS * CHP) % THREADS == 0, "weight copies divide threads");
     static_assert((BN * 8) % THREADS == 0, "activation copies divide threads");
     static_assert(SB % 16 == 0, "stage alignment");
-    static_assert(STAGES * SB <= (M_SLABS == 4 ? 50176 : 101376), "SM 8.6 dynamic SMEM budget");
+    static_assert(STAGES * SB + (SWIZZLE ? 16 : 0) <= (M_SLABS == 4 ? 50176 : 101376), "SM 8.6 dynamic SMEM budget");
     static_assert(ai4k::u_bytes<ai4k::LAY_AIT5_U>() % 16 == 0 &&
                   ai4k::v2_block_bytes<ai4k::LAY_AIT4_U2_512>() % 16 == 0 &&
                   ai4k::v2_block_bytes<ai4k::LAY_AIT4_U2>() % 16 == 0,
                   "16-B scale header alignment");
 
     extern __shared__ __align__(16) uint8_t smem[];
+    __shared__ int s_tile[SWIZZLE ? 2 : 1];
 
     const int tid   = threadIdx.x;
     const int lane  = tid & 31;
     const int mw    = tid >> 5;
     const int g     = lane >> 2;
     const int t     = lane & 3;
-    const int slab0 = static_cast<int>(blockIdx.x) * M_SLABS;
+    if constexpr (SWIZZLE) {
+        if (tid == 0) {
+            int mt = 0, nt = 0;
+            amp_l2_swizzle_2d(
+                static_cast<int>(blockIdx.x), static_cast<int>(blockIdx.y),
+                static_cast<int>(gridDim.x), static_cast<int>(gridDim.y), swizzle_gm,
+                mt, nt);
+            s_tile[0] = mt * M_SLABS;
+            s_tile[1] = nt * BN;
+        }
+        __syncthreads();
+    }
+    auto get_slab0 = [&]() -> int {
+        if constexpr (SWIZZLE) {
+            return *static_cast<const volatile int *>(&s_tile[0]);
+        } else {
+            return static_cast<int>(blockIdx.x) * M_SLABS;
+        }
+    };
+    auto get_n0 = [&]() -> int {
+        if constexpr (SWIZZLE) {
+            return *static_cast<const volatile int *>(&s_tile[1]);
+        } else {
+            return static_cast<int>(blockIdx.y) * BN;
+        }
+    };
     const int nslab = M / 16;
-    const int n0    = static_cast<int>(blockIdx.y) * BN;
     const int nk    = K / 128;
     const int XSN   = K >> (7 + xsh);
 
     auto load_stage = [&](int kc) {
         uint8_t * st = smem + (kc & 1) * SB;
+        const int slab0 = get_slab0();
+        const int n0    = get_n0();
 
         // Decoded A fragments: M_SLABS * 128 x 16 B
 #pragma unroll
@@ -263,7 +292,7 @@ static __global__ void __launch_bounds__(M_SLABS * 32, (M_SLABS == 4) ? 2 : 1) k
                 const int p1 = (2 * t + 1) ^ (c & 7);
                 xf[u][0] = *reinterpret_cast<const uint4 *>(sx + c * 128 + p0 * 16);
                 xf[u][1] = *reinterpret_cast<const uint4 *>(sx + c * 128 + p1 * 16);
-                const int col0 = n0 + (nb + u) * 8 + 2 * t;
+                const int col0 = get_n0() + (nb + u) * 8 + 2 * t;
                 dx[u][0] = (col0     < N) ? __ldg(Xs + static_cast<int64_t>(col0)     * XSN + xsk) : 0.0f;
                 dx[u][1] = (col0 + 1 < N) ? __ldg(Xs + static_cast<int64_t>(col0 + 1) * XSN + xsk) : 0.0f;
             }
@@ -294,24 +323,69 @@ static __global__ void __launch_bounds__(M_SLABS * 32, (M_SLABS == 4) ? 2 : 1) k
     }
     ai4k::cp_async_wait<0>();
 
-    if (slab0 + mw >= nslab) {
+    const int slab0_epi = get_slab0();
+    const int n0_epi    = get_n0();
+    if (slab0_epi + mw >= nslab) {
         return;
     }
-    const int r = (slab0 + mw) * 16 + g;
+    const int r = (slab0_epi + mw) * 16 + g;
 #pragma unroll
     for (int nt = 0; nt < NTI; ++nt) {
         const int c = nt * 8 + 2 * t;
-        if (n0 + c < N) {
-            const int64_t y = static_cast<int64_t>(n0 + c);
+        if (n0_epi + c < N) {
+            const int64_t y = static_cast<int64_t>(n0_epi + c);
             Y[y * ldy + r]     = acc[nt][0];
             Y[y * ldy + r + 8] = acc[nt][2];
         }
-        if (n0 + c + 1 < N) {
-            const int64_t y = static_cast<int64_t>(n0 + c + 1);
+        if (n0_epi + c + 1 < N) {
+            const int64_t y = static_cast<int64_t>(n0_epi + c + 1);
             Y[y * ldy + r]     = acc[nt][1];
             Y[y * ldy + r + 8] = acc[nt][3];
         }
     }
+}
+
+template <int BN, int M_SLABS, bool SWIZZLE>
+static void ai4_pv2_launch_gemm_impl(
+        int dev,
+        const uint8_t * W,
+        const int8_t * Xq,
+        const float * Xs,
+        const int8_t * decoded,
+        float * Y,
+        int64_t ldy,
+        int M,
+        int N,
+        int K,
+        int64_t sbytes,
+        int sc_mode,
+        int xsh,
+        int grid_m,
+        int grid_n,
+        int swizzle_gm,
+        cudaStream_t stream) {
+    constexpr int smem = 2 * ai4_pv2_stage_bytes<BN, M_SLABS>();
+    static std::atomic<uint64_t> attr_mask{ 0 };
+    const bool track = (dev >= 0 && dev < 64);
+    const uint64_t bit = track ? (1ull << dev) : 0ull;
+    if (!track || (attr_mask.load(std::memory_order_acquire) & bit) == 0ull) {
+        CUDA_CHECK(cudaFuncSetAttribute(
+            k_ai4_prefill_v2_gemm<BN, M_SLABS, SWIZZLE>,
+            cudaFuncAttributeMaxDynamicSharedMemorySize, smem));
+        CUDA_CHECK(cudaFuncSetAttribute(
+            k_ai4_prefill_v2_gemm<BN, M_SLABS, SWIZZLE>,
+            cudaFuncAttributePreferredSharedMemoryCarveout, cudaSharedmemCarveoutMaxShared));
+        if (track) {
+            attr_mask.fetch_or(bit, std::memory_order_release);
+        }
+    }
+    const dim3 grid(
+        static_cast<unsigned>(grid_m),
+        static_cast<unsigned>(grid_n),
+        1u);
+    k_ai4_prefill_v2_gemm<BN, M_SLABS, SWIZZLE><<<grid, M_SLABS * 32, smem, stream>>>(
+        W, Xq, Xs, decoded, Y, ldy, M, N, K, sbytes, sc_mode, xsh, swizzle_gm);
+    CUDA_CHECK(cudaGetLastError());
 }
 
 template <int BN, int M_SLABS>
@@ -330,28 +404,20 @@ static void ai4_pv2_launch_gemm(
         int sc_mode,
         int xsh,
         cudaStream_t stream) {
-    constexpr int smem = 2 * ai4_pv2_stage_bytes<BN, M_SLABS>();
-    static std::atomic<uint64_t> attr_mask{ 0 };
-    const bool track = (dev >= 0 && dev < 64);
-    const uint64_t bit = track ? (1ull << dev) : 0ull;
-    if (!track || (attr_mask.load(std::memory_order_acquire) & bit) == 0ull) {
-        CUDA_CHECK(cudaFuncSetAttribute(
-            k_ai4_prefill_v2_gemm<BN, M_SLABS>,
-            cudaFuncAttributeMaxDynamicSharedMemorySize, smem));
-        CUDA_CHECK(cudaFuncSetAttribute(
-            k_ai4_prefill_v2_gemm<BN, M_SLABS>,
-            cudaFuncAttributePreferredSharedMemoryCarveout, cudaSharedmemCarveoutMaxShared));
-        if (track) {
-            attr_mask.fetch_or(bit, std::memory_order_release);
-        }
+    const int grid_m = (M / 16 + M_SLABS - 1) / M_SLABS;
+    const int grid_n = (N + BN - 1) / BN;
+    const int nsm = (dev >= 0 && dev < ggml_cuda_info().device_count)
+        ? ggml_cuda_info().devices[dev].nsm : 82;
+    const int swizzle_gm = ggml_cuda_amp_l2_swizzle_on()
+        ? amp_l2_swizzle_group_m(grid_m, grid_n, static_cast<int64_t>(M_SLABS) * 16 * K, static_cast<int64_t>(BN) * K, nsm)
+        : 0;
+    if (swizzle_gm > 0) {
+        ai4_pv2_launch_gemm_impl<BN, M_SLABS, true>(
+            dev, W, Xq, Xs, decoded, Y, ldy, M, N, K, sbytes, sc_mode, xsh, grid_m, grid_n, swizzle_gm, stream);
+    } else {
+        ai4_pv2_launch_gemm_impl<BN, M_SLABS, false>(
+            dev, W, Xq, Xs, decoded, Y, ldy, M, N, K, sbytes, sc_mode, xsh, grid_m, grid_n, 0, stream);
     }
-    const dim3 grid(
-        static_cast<unsigned>((M / 16 + M_SLABS - 1) / M_SLABS),
-        static_cast<unsigned>((N + BN - 1) / BN),
-        1u);
-    k_ai4_prefill_v2_gemm<BN, M_SLABS><<<grid, M_SLABS * 32, smem, stream>>>(
-        W, Xq, Xs, decoded, Y, ldy, M, N, K, sbytes, sc_mode, xsh);
-    CUDA_CHECK(cudaGetLastError());
 }
 
 template <int LAY, int SC_MODE>

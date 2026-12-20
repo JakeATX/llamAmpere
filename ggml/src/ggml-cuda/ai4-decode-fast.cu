@@ -4,6 +4,7 @@
 
 #include "ai4-decode-fast.cuh"
 #include "l2-hints.cuh"
+#include "ampere-opt.cuh"
 #include "../ggml-aif25.h"
 #include "../ggml-aif175.h"
 
@@ -143,13 +144,13 @@ constexpr __host__ __device__ int unit_smem_bytes() {
     return ring_b > red_b ? ring_b : red_b;
 }
 
-template <int LAY, int XSH, bool ID, int KT, int WARPS, int MINB, int LOOP = 0, bool PACKED = false>
+template <int LAY, int XSH, bool ID, int KT, int WARPS, int MINB, int LOOP = 0, bool PACKED = false, bool EF = false>
 static __global__ void __launch_bounds__(WARPS * 32, MINB) k_ai4_decode_fast_unit(
         const uint8_t * __restrict__ W,
         const int8_t  * __restrict__ Xq,
         const float   * __restrict__ Xs,
         float         * __restrict__ Y,
-        int64_t ldy, int M, int N_in, int Kr, const ai4k::idmap idm) {
+        int64_t ldy, int M, int N_in, int Kr, const ai4k::idmap idm, bool ef256 = false) {
     static_assert(LOOP == 0 || LOOP == 1 || LOOP == 2, "invalid LOOP mode");
     static_assert(KT == 0 || LOOP != 1 || (KT % (128 * WARPS) == 0 && (KT / (128 * WARPS)) >= 1), "invalid KT for LOOP==1");
     static_assert(KT == 0 || LOOP != 2 || (KT % (256 * WARPS) == 0 && (KT / (128 * WARPS)) >= 2), "invalid KT for LOOP==2");
@@ -300,13 +301,25 @@ static __global__ void __launch_bounds__(WARPS * 32, MINB) k_ai4_decode_fast_uni
     const uint32_t * pb0_s0 = tl0 + wb.w0;
     const uint32_t * pb1_s0 = tl0 + wb.w1;
 
+    const uint64_t l2_pol = EF ? amp_l2_policy_evict_first() : 0ull;
+    (void) ef256;
+
     auto load_chunk = [&](const uint8_t * uptr, int kc, int slot) {
         uint8_t * st = ring + slot * ST;
         const uint8_t * tiles = uptr + ai4k::U_SC;
 #pragma unroll
         for (int r = 0; r < (CHP + 31) / 32; ++r) {
             if (CHP % 32 == 0 || lane + 32 * r < CHP) {
-                cp_async16(st + r * 512 + lane * 16, tiles + r * 512 + lane * 16, true);
+                if constexpr (EF) {
+                    // Every unit layout pass is 512 B or 256 B contiguous (>=256 B).
+                    if (ef256) {
+                        amp_cp_async_cg16_ef256(st + r * 512 + lane * 16, tiles + r * 512 + lane * 16, l2_pol);
+                    } else {
+                        amp_cp_async_cg16_ef(st + r * 512 + lane * 16, tiles + r * 512 + lane * 16, l2_pol);
+                    }
+                } else {
+                    cp_async16(st + r * 512 + lane * 16, tiles + r * 512 + lane * 16, true);
+                }
             }
         }
         const bool is_wsc = (lane < 8);
@@ -492,14 +505,15 @@ constexpr __host__ __device__ int frac_stage_bytes() {
     return frac_payload_bytes<B, V>() + 32;
 }
 
-template <int B, int V, uint32_t C, int XSH, bool ROW_SCALE, int SCALE_CHUNKS, bool MASK>
+template <int B, int V, uint32_t C, int XSH, bool ROW_SCALE, int SCALE_CHUNKS, bool MASK, bool EF = false>
 static __global__ void __launch_bounds__(128, 6) k_aif_decode_fast(
         const uint8_t * __restrict__ weights,
         const int8_t  * __restrict__ x,
         const float   * __restrict__ xs,
         float         * __restrict__ y,
         int M, int K, int N,
-        const uint8_t * __restrict__ group_mask) {
+        const uint8_t * __restrict__ group_mask,
+        bool ef256 = false) {
     if constexpr (MASK) {
         if (group_mask[blockIdx.x] == 0) {
             return;
@@ -541,13 +555,25 @@ static __global__ void __launch_bounds__(128, 6) k_aif_decode_fast(
         : (slab_base + (int64_t) warp * BLK_B);
     int cur_sub = ROW_SCALE ? (SCALE_CHUNKS == 4 ? warp : (warp % SCALE_CHUNKS)) : 0;
 
+    const uint64_t l2_pol = EF ? amp_l2_policy_evict_first() : 0ull;
+    (void) ef256;
+
     auto load_cur = [&](int slot) {
         uint8_t * st = ring + slot * ST;
         const uint8_t * pay = ROW_SCALE ? (blk_ptr + 32 + cur_sub * PB) : (blk_ptr + 32);
 #pragma unroll
         for (int r = 0; r < (CHP + 31) / 32; ++r) {
             if (lane + 32 * r < CHP) {
-                cp_async16(st + r * 512 + lane * 16, pay + r * 512 + lane * 16, true);
+                if constexpr (EF) {
+                    // Pass r==0 is 448 B (AIF175) or 512 B (AIF25) >=256 B; pass r==1 is 128 B (<256 B).
+                    if (r == 0 && ef256) {
+                        amp_cp_async_cg16_ef256(st + r * 512 + lane * 16, pay + r * 512 + lane * 16, l2_pol);
+                    } else {
+                        amp_cp_async_cg16_ef(st + r * 512 + lane * 16, pay + r * 512 + lane * 16, l2_pol);
+                    }
+                } else {
+                    cp_async16(st + r * 512 + lane * 16, pay + r * 512 + lane * 16, true);
+                }
             }
         }
         if (lane < 2) {
@@ -659,11 +685,18 @@ static void launch_unit(
         int M, int N, int K, int n_used, const ai4k::idmap & idm, cudaStream_t stream) {
     constexpr int smem = unit_smem_bytes<LAY, WARPS>();
     const dim3 grid = ID ? dim3(M / 16, n_used, N) : dim3(M / 16, 1, 1);
-    k_ai4_decode_fast_unit<LAY, XSH, ID, KT, WARPS, MINB, LOOP, PACKED><<<grid, WARPS * 32, smem, stream>>>(
-            W, Xq, Xs, Y, M, M, N, K, idm);
+    const int ef_mode = ggml_cuda_amp_evict_first_mode();
+    if (ef_mode != 0) {
+        k_ai4_decode_fast_unit<LAY, XSH, ID, KT, WARPS, MINB, LOOP, PACKED, true><<<grid, WARPS * 32, smem, stream>>>(
+                W, Xq, Xs, Y, M, M, N, K, idm, ef_mode == 1);
+    } else {
+        k_ai4_decode_fast_unit<LAY, XSH, ID, KT, WARPS, MINB, LOOP, PACKED, false><<<grid, WARPS * 32, smem, stream>>>(
+                W, Xq, Xs, Y, M, M, N, K, idm, false);
+    }
 }
 
 // H256 activation writer for PACKED (Mode-30) layout: 2 contiguous uint4 reads/lane + transposed 8-col scales.
+template <bool QPTX = false>
 static __global__ void k_ai4_quantize_m30(
         const float * __restrict__ x, int8_t * __restrict__ q, float * __restrict__ s, int K, int N) {
     const int lane = threadIdx.x & 31;
@@ -696,10 +729,15 @@ static __global__ void k_ai4_quantize_m30(
     }
 #pragma unroll
     for (int m = 1; m < 32; m <<= 1) {
+        const float sign = (lane & m) ? -1.0f : 1.0f;
 #pragma unroll
         for (int e = 0; e < 8; ++e) {
             const float o = __shfl_xor_sync(0xffffffff, v[e], m);
-            v[e] = (lane & m) ? (o - v[e]) : (v[e] + o);
+            if constexpr (QPTX) {
+                v[e] = amp_fwht_butterfly_fma(v[e], o, sign);
+            } else {
+                v[e] = (lane & m) ? (o - v[e]) : (v[e] + o);
+            }
         }
     }
     float amax = 0.0f;
@@ -708,17 +746,26 @@ static __global__ void k_ai4_quantize_m30(
         v[e] *= 1.0f / 16.0f;
         amax = fmaxf(amax, fabsf(v[e]));
     }
+    if constexpr (QPTX) {
+        amax = amp_warp_reduce_max_nonneg_f32(amax);
+    } else {
 #pragma unroll
-    for (int m = 16; m > 0; m >>= 1) {
-        amax = fmaxf(amax, __shfl_xor_sync(0xffffffff, amax, m));
+        for (int m = 16; m > 0; m >>= 1) {
+            amax = fmaxf(amax, __shfl_xor_sync(0xffffffff, amax, m));
+        }
     }
     const float d  = amax / 127.0f;
     const float id = amax > 0.0f ? 127.0f / amax : 0.0f;
     uint32_t w[2] = { 0, 0 };
+    if constexpr (QPTX) {
+        w[0] = amp_q8_pack4_rn_clamp127(v[0], v[1], v[2], v[3], id);
+        w[1] = amp_q8_pack4_rn_clamp127(v[4], v[5], v[6], v[7], id);
+    } else {
 #pragma unroll
-    for (int e = 0; e < 8; ++e) {
-        const int qi = __float2int_rn(v[e] * id);
-        w[e >> 2] |= ((uint32_t) (qi & 0xff)) << ((e & 3) * 8);
+        for (int e = 0; e < 8; ++e) {
+            const int qi = __float2int_rn(v[e] * id);
+            w[e >> 2] |= ((uint32_t) (qi & 0xff)) << ((e & 3) * 8);
+        }
     }
     const int c = lane >> 4;
     const int j = (lane & 15) >> 2;
@@ -845,12 +892,23 @@ static void launch_frac(
         const uint8_t * w, const int8_t * q, const float * scales, float * y,
         int M, int K, int N, const uint8_t * group_mask, cudaStream_t stream) {
     const dim3 grid(M / 16, (N + 7) / 8);
-    if (group_mask != nullptr) {
-        k_aif_decode_fast<B, V, C, XSH, ROW_SCALE, SCALE_CHUNKS, true><<<grid, 128, 0, stream>>>(
-                w, q, scales, y, M, K, N, group_mask);
+    const int ef_mode = ggml_cuda_amp_evict_first_mode();
+    if (ef_mode != 0) {
+        if (group_mask != nullptr) {
+            k_aif_decode_fast<B, V, C, XSH, ROW_SCALE, SCALE_CHUNKS, true, true><<<grid, 128, 0, stream>>>(
+                    w, q, scales, y, M, K, N, group_mask, ef_mode == 1);
+        } else {
+            k_aif_decode_fast<B, V, C, XSH, ROW_SCALE, SCALE_CHUNKS, false, true><<<grid, 128, 0, stream>>>(
+                    w, q, scales, y, M, K, N, nullptr, ef_mode == 1);
+        }
     } else {
-        k_aif_decode_fast<B, V, C, XSH, ROW_SCALE, SCALE_CHUNKS, false><<<grid, 128, 0, stream>>>(
-                w, q, scales, y, M, K, N, nullptr);
+        if (group_mask != nullptr) {
+            k_aif_decode_fast<B, V, C, XSH, ROW_SCALE, SCALE_CHUNKS, true, false><<<grid, 128, 0, stream>>>(
+                    w, q, scales, y, M, K, N, group_mask, false);
+        } else {
+            k_aif_decode_fast<B, V, C, XSH, ROW_SCALE, SCALE_CHUNKS, false, false><<<grid, 128, 0, stream>>>(
+                    w, q, scales, y, M, K, N, nullptr, false);
+        }
     }
 }
 
@@ -861,7 +919,11 @@ void ggml_cuda_ai4_quantize_m30(
         int8_t * q, float * s, cudaStream_t stream) {
     GGML_ASSERT(N >= 1 && N <= 8 && K > 0 && K % 256 == 0);
     const dim3 grid((K + 1023) / 1024, (unsigned) N);
-    ai4_fast::k_ai4_quantize_m30<<<grid, 128, 0, stream>>>(X, q, s, K, (int) N);
+    if (ggml_cuda_amp_qptx_on()) {
+        ai4_fast::k_ai4_quantize_m30<true><<<grid, 128, 0, stream>>>(X, q, s, K, (int) N);
+    } else {
+        ai4_fast::k_ai4_quantize_m30<false><<<grid, 128, 0, stream>>>(X, q, s, K, (int) N);
+    }
     CUDA_CHECK(cudaGetLastError());
 }
 
