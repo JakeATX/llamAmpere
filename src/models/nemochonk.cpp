@@ -158,12 +158,19 @@ static bool nc_mtp_narrow_requested(const llm_graph_params & params) {
 //   1. Causal dead-tile skipping via compact I32 [2, n_tok_s, 1, n_stream] range mask (mrange) instead of dense F16 mask
 //   2. Sub-tiled score + top-k (LLAMA_NANO_IDX_TILE, default 32 rows) + 1-bit packed selection mask (saves ~3 GiB @ 512K)
 //   3. Batched multi-pass histogram radix top-2048 with exact lowest-column tie-breaking
+// Prefill-only cutoff (n_tok_s > 16): aligned with SJ_KVARN_ROWSPLIT_MAX=16 in ggml/src/ggml-cuda/fattn.cu for default
+// single-stream routing (opt-in GGML_SJKVARN_MU_SPLIT / GGML_SJKVARN_DIRECT_VERIFY expand packed masks cleanly). At
+// n_tok_s <= 16, SJ-KVaRN 4/4 decode/rowsplit requires F16 masks, GPU-resident mrange triggers sync_before_set_inputs()
+// host sync, and radix_hint routes n_kv > 16384 through 4-launch topk_hist_direct instead of Nano's decode top-k path.
+static constexpr int64_t NC_IDX_PREFILL_MIN_TOKENS = 16;
+
 static bool nc_idx_prefill_enabled() {
-    static const bool on = [] {
-        const char * e = getenv("LLAMA_NANO_IDX_PREFILL");
-        return e != nullptr && e[0] != '\0' && atoi(e) != 0;
-    }();
-    return on;
+    const char * e = getenv("LLAMA_NANO_IDX_PREFILL");
+    return e != nullptr && e[0] != '\0' && atoi(e) != 0;
+}
+
+static bool nc_idx_prefill_active(int64_t n_tok_s) {
+    return nc_idx_prefill_enabled() && n_tok_s > NC_IDX_PREFILL_MIN_TOKENS;
 }
 
 static int64_t nc_idx_prefill_tile() {
@@ -191,13 +198,14 @@ static bool nc_idx_want_mrange(
         int64_t                                 h,
         bool                                    mtp_ahead_active,
         bool                                    is_reserve) {
-    if (!nc_idx_prefill_enabled() || mtp_ahead_active || cparams.training || !cparams.causal_attn ||
+    if (mtp_ahead_active || cparams.training || !cparams.causal_attn ||
             !cparams.fused_lid || !llama_nc_indexer_fused_ok(d, h) || mctx == nullptr ||
             mctx->get_idx() == nullptr || mctx->get_attn() == nullptr) {
         return false;
     }
     // Unified single-stream KV with multiple slots (n_seq_max > 1) can serve interleaved multi-sequence batches
-    // that fall back to the dense mask; decline mrange so reserve sizing matches the worst-case dense path.
+    // that fall back to the dense mask; decline mrange so reserve sizing matches the worst-case dense path
+    // while keeping sub-tiling + radix top-k available for n_tok_s > NC_IDX_PREFILL_MIN_TOKENS.
     if (cparams.kv_unified && cparams.n_seq_max > 1) {
         return false;
     }
@@ -208,6 +216,10 @@ static bool nc_idx_want_mrange(
     const int64_t ns_idx  = (int64_t) mctx->get_idx()->get_n_stream_cur();
     const int64_t ns_attn = (int64_t) mctx->get_attn()->get_n_stream_cur();
     if (ns_idx <= 0 || ns_idx != ns_attn || (ubatch.n_tokens % ns_idx) != 0) {
+        return false;
+    }
+    const int64_t n_tok_s = (int64_t) ubatch.n_tokens / ns_idx;
+    if (!nc_idx_prefill_active(n_tok_s)) {
         return false;
     }
     return mctx->get_attn()->can_use_causal_mrange(&ubatch, cparams.causal_attn, is_reserve);
@@ -236,13 +248,17 @@ public:
 
     bool can_reuse(const llm_graph_params & params) override {
         mctx = static_cast<const llama_memory_hybrid_idx_context *>(params.mctx);
+        const int64_t cur_n_stream = (int64_t) mctx->get_idx()->get_n_stream_cur();
+        const int64_t cur_n_tok_s  = cur_n_stream > 0 ? (int64_t) params.ubatch.n_tokens / cur_n_stream : 0;
+        const bool want_idx_pf = nc_idx_prefill_active(cur_n_tok_s);
         const bool want_mrange = nc_idx_want_mrange(
                 mctx, params.ubatch, params.cparams, indexer_top_k, d, h,
                 params.mtp_ahead_active, params.is_reserve);
         return k_idxs->ne[0] == params.ubatch.n_tokens &&
                 n_kv == mctx->get_idx()->get_n_kv() &&
-                n_stream == (int64_t) mctx->get_idx()->get_n_stream_cur() &&
+                n_stream == cur_n_stream &&
                 narrow_requested == nc_mtp_narrow_requested(params) &&
+                idx_pf_active == want_idx_pf &&
                 use_mrange == want_mrange;
     }
 
@@ -255,6 +271,7 @@ public:
     int64_t  d = 0;
     int64_t  h = 0;
     bool narrow_requested = false;
+    bool idx_pf_active = false;
     bool use_mrange = false;
     bool causal_attn = true;
 };
@@ -605,12 +622,13 @@ llm_graph_input_nc_idx * llm_build_nemochonk_base::build_inp_nc_idx(
     inp->h             = hparams.indexer_n_head;
     inp->causal_attn   = cparams.causal_attn;
     inp->k_idxs        = mctx_hyb->get_idx()->build_input_k_idxs(ctx0, ubatch);
+    const int64_t n_tok_s = inp->n_stream > 0 ? (int64_t) ubatch.n_tokens / inp->n_stream : 0;
+    inp->idx_pf_active = nc_idx_prefill_active(n_tok_s);
     inp->use_mrange    = nc_idx_want_mrange(
             mctx_hyb, ubatch, cparams, hparams.indexer_top_k,
             hparams.indexer_head_size, hparams.indexer_n_head,
             mtp_ahead_active, is_reserve);
     if (inp->use_mrange) {
-        const int64_t n_tok_s = ubatch.n_tokens / inp->n_stream;
         inp->mrange = ggml_new_tensor_4d(ctx0, GGML_TYPE_I32, 2, n_tok_s, 1, inp->n_stream);
         ggml_set_input(inp->mrange);
         ggml_set_name(inp->mrange, "nc_idx_mrange");
@@ -817,7 +835,7 @@ ggml_tensor * llm_build_nemochonk_base::build_dsa(
     const int64_t n_kv_i    = ik->ne[2];
     const int64_t n_top_k   = std::min<int64_t>(n_kv_i, hparams.indexer_top_k);
     const bool    fused_lid = cparams.fused_lid && llama_nc_indexer_fused_ok(d, h);
-    const bool    idx_pf_on = nc_idx_prefill_enabled();
+    const bool    idx_pf_on = nc_idx_prefill_active(n_tok_s);
     const bool    use_mrange = idx_pf_on && fused_lid && inp_idx->use_mrange && inp_idx->mrange != nullptr &&
             inp_idx->mrange->ne[1] == n_tok_s && inp_idx->mrange->ne[3] == n_stream;
     // Only emit a 1-bit packed selection mask when FlashAttention consumes it natively without pool expansion
