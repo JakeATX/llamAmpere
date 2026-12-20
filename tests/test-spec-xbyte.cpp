@@ -222,6 +222,21 @@ int main() {
         CHECK(x.fit_ok && x.th[3] == 0);
         CHECK(std::fabs(x.t_pred(0, false) - x.y_sum/x.w_sum) < 1);
     }
+    // A head threshold can stop every attempt before token one. Paying the draft overhead never helps here.
+    {
+        common_spec_xbyte x(cfg);
+        int64_t now = 0;
+        for (int i = 0; i < 256; ++i) {
+            const int d = x.plan(3, now, nullptr, nullptr, nullptr);
+            if (d > 0) {
+                x.on_draft(0);
+            }
+            now += d ? 15000 : 10000;
+        }
+        CHECK(x.hist[0] > 200);
+        CHECK(x.acc_d[1] == 0);
+        CHECK(x.e_tok(3) < 1.2);
+    }
     if (g_fail == 0) {
         std::printf("test-spec-xbyte: OK\n");
     }

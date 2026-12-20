@@ -8,7 +8,7 @@
 // accepted. This controller picks the depth n in [0, cap] (0 = a plain step) that maximizes the expected tokens per
 // second of a round:
 //
-//   E(n) = 1 + sum_{k=1..n} prod_{j<=k} p_j            (p_j: conditional acceptance of draft position j)
+//   E(n) = 1 + sum_{k=1..n} prod_{j<=k} (h_j * p_j)    (h_j: head emits position j, p_j: conditional acceptance)
 //   T(n) = a + s*[n>=1] + c*n + u*(B_0 + sum_{k=1..n} B_k)   (us)
 //
 // B_r is the running (decayed) mean of the expert bytes row r of a lookup makes the step copy, measured by the cache
@@ -18,9 +18,8 @@
 // regression of the measured round wall time on [1, drafted?, rows, MiB]. Nothing is a constant except weak
 // starting priors that the data replaces within a few dozen rounds.
 //
-// argmax E/T is the same as the marginal rule "draft row k only if its cost (c + u*B_k, + s for k = 1) is below its
-// gain (prod_{j<=k} p_j) x the current time per token", where the current time per token starts at the plain
-// step time T(0)/1 for k = 1.
+// T is fitted on actual widths. Predictions weight each extra row by its probability of being emitted before a
+// head stop (e.g. p_min). A drafting attempt pays s even if no token is emitted.
 //
 // Inside the draft loop, after token k is drawn with draft confidence q_k, p_k is replaced by the calibrated
 // acceptance of that confidence (decayed per-bucket acceptance, shrunk to p_k) and the cap is re-evaluated over
@@ -91,6 +90,7 @@ struct common_spec_xbyte {
 
     // decayed estimates
     double acc_n[R]  = {}; double acc_d[R]  = {}; // [k] acceptance of draft position k (1-based; [0] unused)
+    double emitted[R] = {}, attempts[R] = {};
     double cb_n[NB]  = {}; double cb_d[NB]  = {}; // acceptance of a reached draft token by its confidence bucket
     double mb_n[R]   = {}; double mb_d[R]   = {}; // MiB row r makes the step copy
     double ms_n[R]   = {};                        // misses of row r (same weights as mb_d; for the log)
@@ -105,6 +105,7 @@ struct common_spec_xbyte {
     bool     probe = false;  // measure warm-up and exploration depths without the XBYTE confidence stop
     int64_t  t0 = 0;
     int      plan_n = 0;     // depth handed to the drafter
+    int      limit = 0;      // depth still requested after XBYTE confidence cuts
     int      drafted = -1;   // tokens the drafter returned (-1: drafter not run this round)
     int      accepted = -1;  // accepted draft tokens (-1: no verify result seen)
     uint64_t c_miss[R] = {}, c_bytes[R] = {}, c_look[R] = {}; // counters at round start
@@ -148,18 +149,25 @@ struct common_spec_xbyte {
     double miss_row(int r) const {
         return mb_d[r] > 0.5 ? ms_n[r] / mb_d[r] : 0.0;
     }
-    double t_pred(int n, bool ran) const { // predicted round wall (us) at n draft rows
-        double mib = 0.0;
-        for (int r = 0; r <= n && r < R; ++r) {
-            mib += mib_row(r);
+    double p_emit(int k) const {
+        return (emitted[k] + 1.0) / (attempts[k] + 1.0);
+    }
+    double t_pred(int n, bool ran, int known = 0) const {
+        double t = th[0] + (ran ? th[1] : 0.0) + th[3] * mib_row(0);
+        double reach = 1.0;
+        for (int k = 1; k <= n && k < R; ++k) {
+            if (k > known) {
+                reach *= p_emit(k);
+            }
+            t += reach * (th[2] + th[3] * mib_row(k));
         }
-        return std::max(1.0, th[0] + (ran ? th[1] : 0.0) + th[2] * n + th[3] * mib);
+        return std::max(1.0, t);
     }
     // expected tokens of a round of n draft rows; p[0..m) overrides the first m positions (calibrated confidences)
     double e_tok(int n, const float * p = nullptr, int m = 0) const {
         double e = 1.0, prod = 1.0;
-        for (int k = 1; k <= n; ++k) {
-            prod *= (k - 1 < m && p) ? (double) p[k - 1] : p_acc(k);
+        for (int k = 1; k <= n && k < R; ++k) {
+            prod *= (k - 1 < m && p) ? (double) p[k - 1] : p_emit(k) * p_acc(k);
             e += prod;
         }
         return e;
@@ -282,13 +290,14 @@ struct common_spec_xbyte {
         int    best = k;
         double best_sc = -1.0;
         for (int n = k; n <= std::min(cap, R - 1); ++n) {
-            const double sc = e_tok(n, q.data(), k) / t_pred(n, true);
+            const double sc = e_tok(n, q.data(), k) / t_pred(n, true, k);
             if (sc > best_sc) {
                 best_sc = sc;
                 best = n;
             }
         }
         if (best < cap) {
+            limit = best;
             conf_stops += best == k ? 1 : 0;
         }
         return best;
@@ -341,6 +350,7 @@ struct common_spec_xbyte {
         counters = look && miss && bytes;
         t0 = now_us;
         plan_n = pick;
+        limit = pick;
         drafted = pick == 0 ? 0 : -1;
         accepted = pick == 0 ? 0 : -1;
         for (int r = 0; r < R; ++r) {
@@ -381,7 +391,7 @@ struct common_spec_xbyte {
                 }
             }
         }
-        if (ok && fit_ok && valid > 8 && t > 4.0 * t_pred(rows - 1, drafted > 0 || plan_n > 0)) {
+        if (ok && fit_ok && valid > 8 && t > 4.0 * t_pred(drafted, plan_n > 0, drafted)) {
             ok = false; // a stall (graph rebuild, host hiccup) is not a property of the depth
         }
         if (!ok) {
@@ -389,6 +399,10 @@ struct common_spec_xbyte {
             return;
         }
         valid++;
+        for (int k = 1; k <= std::min(limit, drafted + 1); ++k) {
+            attempts[k] = cfg.decay * attempts[k] + 1.0;
+            emitted[k] = cfg.decay * emitted[k] + (k <= drafted ? 1.0 : 0.0);
+        }
         if (drafted > 0) {
             update_acceptance();
         }
