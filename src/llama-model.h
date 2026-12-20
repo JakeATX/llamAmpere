@@ -869,6 +869,23 @@ const char * llama_tsplit_half_sync_check(
 // Returns true iff `tensor_name` stays tensor-split (FFN / output head) under LLAMA_TSPLIT_HALF_SYNC=1.
 bool llama_tsplit_half_sync_keep_split(const std::string & tensor_name);
 
+// NemoChonk alternating-card DSA attention under -sm tensor (LLAMA_NC_ALT_ATTN, default ON; =0 restores mirrored DSA).
+// Trunk DSA layers alternate across devices (for 2x GPU: GPU0={3,12,22,32}, GPU1={7,17,27,36}); MTP DSA (blk.40) pins
+// to the last device (GPU1). indexer.q_norm.{weight,bias} stays MIRRORED to prevent false double-NONE AllReduce.
+bool llama_nemochonk_alt_attn_enabled();
+int  llama_nemochonk_alt_attn_owner(const llama_hparams & hparams, uint32_t il, size_t n_devices);
+bool llama_nemochonk_alt_attn_is_owner_tensor(const std::string & tensor_name, uint32_t * il_out = nullptr);
+
+// Returns true when NemoChonk -sm tensor with SJ-KVaRN and --kv-unified would allocate n_seq_max separate
+// full-context indexer streams (n_seq_max x waste) because mem_idx does not yet share a unified pool.
+bool llama_nemochonk_idx_unified_trap(
+    llm_arch         arch,
+    llama_split_mode split_mode,
+    bool             unified,
+    bool             sj_kvarn_enabled,
+    bool             sj_kvarn_shared_pool,
+    uint32_t         n_seq_max);
+
 struct llama_prec_policy {
     // the key is the weight tensor `res->src[0]`, stores the recommended accumulation type of the op
     std::unordered_map<const ggml_tensor *, ggml_prec> prec_acc;
