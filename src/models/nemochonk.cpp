@@ -406,8 +406,15 @@ ggml_tensor * llm_build_nemochonk_base::build_dsa(
     if (sj) {
         sj_fused = build_attn_sj_kvarn_rot(inp, q, k, v, il);
     }
-    // CUDA groups same-type projections of x. Dropping a partner can switch a remaining AI65NL or AIT5_U product to split-K and change its rounding.
     const auto keep_projection = [&](const ggml_tensor * w) {
+        // Quantized consumers can select scalar fused RMSNorm even when the standalone norm uses a different float4 reduction.
+        if (ggml_is_quantized(w->type)) {
+            const char * vec = getenv("GGML_CUDA_RMS_NORM_VEC");
+            if (vec && atoi(vec) != 0) {
+                return true;
+            }
+        }
+        // CUDA groups same-type projections of x. Dropping a partner can switch the remaining product to split-K.
         return w->ne[1] >= 16 && (w->type == GGML_TYPE_AI65NL || w->type == GGML_TYPE_AIT5_U) &&
                 (w->type == l.wk->type || w->type == l.wv->type || w->type == l.indexer_attn_k->type);
     };
