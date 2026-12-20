@@ -241,10 +241,22 @@ static int test_qptx_clamp_and_pack() {
     return 0;
 }
 
+// Matches CUDA PTX max.f32 / fmaxf: if either operand is NaN (qNaN or sNaN), return the other.
+// (glibc std::fmax on x86-64 quiets sNaN to qNaN instead of returning the finite operand.)
+static inline float cuda_fmaxf_ref(float a, float b) {
+    if (std::isnan(a)) return b;
+    if (std::isnan(b)) return a;
+    return std::fmax(a, b);
+}
+
 static int test_qptx_redux_max_and_fwht() {
     uint32_t rng = 0xCAFEBABEu;
 
-    // 1. Verify REDUX.SYNC.MAX.U32 bit-exactness vs 5-step butterfly fmaxf across 10,000 warps.
+    // 1. Verify REDUX.SYNC.MAX.U32 (with NaN lane masking) bit-exactness vs 5-step butterfly fmaxf
+    //    across 10,000 warps including mixed qNaN/sNaN + finite/zero/Inf, all-NaN, and subnormal cases.
+    const float qnan = std::numeric_limits<float>::quiet_NaN();
+    const float snan = amp_host_u32_to_float(0x7F833D92u);
+    const float pinf = std::numeric_limits<float>::infinity();
     for (int w = 0; w < 10000; ++w) {
         float vals[32];
         if (w == 0) {
@@ -252,28 +264,53 @@ static int test_qptx_redux_max_and_fwht() {
         } else if (w == 1) {
             for (int i = 0; i < 32; ++i) vals[i] = (i == 17) ? -1e-45f : 0.0f; // subnormal
         } else if (w == 2) {
-            for (int i = 0; i < 32; ++i) vals[i] = (i == 31) ? -std::numeric_limits<float>::infinity() : 42.0f;
+            for (int i = 0; i < 32; ++i) vals[i] = (i == 31) ? -pinf : 42.0f;
+        } else if (w == 3) {
+            // Regression for Finding 1: 1 qNaN lane mixed with 1.0f must return 1.0f (not NaN)
+            for (int i = 0; i < 32; ++i) vals[i] = (i == 7) ? qnan : 1.0f;
+        } else if (w == 4) {
+            // 31 NaN lanes + 1 +0.0f lane -> must return +0.0f
+            for (int i = 0; i < 32; ++i) vals[i] = (i == 23) ? 0.0f : qnan;
+        } else if (w == 5) {
+            // 31 NaN lanes + 1 +Inf lane -> must return +Inf
+            for (int i = 0; i < 32; ++i) vals[i] = (i == 0) ? pinf : qnan;
+        } else if (w == 6) {
+            // 31 NaN lanes + 1 subnormal lane -> must return subnormal
+            for (int i = 0; i < 32; ++i) vals[i] = (i == 31) ? 1e-45f : qnan;
+        } else if (w == 7) {
+            // All 32 lanes NaN -> must return NaN
+            for (int i = 0; i < 32; ++i) vals[i] = qnan;
+        } else if (w == 8) {
+            // 1 sNaN lane mixed with 1.0f -> must return 1.0f
+            for (int i = 0; i < 32; ++i) vals[i] = (i == 31) ? snan : 1.0f;
         } else {
             for (int i = 0; i < 32; ++i) {
-                uint32_t u = xorshift32(rng);
-                // Keep non-NaN IEEE-754 floats (exponent != 0xFF or mantissa == 0)
-                if (((u >> 23) & 0xFFu) == 0xFFu) {
-                    u &= 0xFF800000u; // +-Inf
-                }
-                vals[i] = amp_host_u32_to_float(u);
+                const uint32_t u = xorshift32(rng);
+                // Keep full float bit patterns including NaNs (~1/16 injected NaNs to stress mixed warps)
+                vals[i] = ((u & 0xFu) == 0u && (w & 3) == 0) ? qnan : amp_host_u32_to_float(u);
             }
         }
+        // Apply fabsf at the call site, matching the actual CUDA kernels.
+        float abs_vals[32];
         float ref[32];
-        for (int i = 0; i < 32; ++i) ref[i] = std::fabs(vals[i]);
+        for (int i = 0; i < 32; ++i) {
+            abs_vals[i] = std::fabs(vals[i]);
+            ref[i]      = abs_vals[i];
+        }
         for (int o = 16; o > 0; o >>= 1) {
             float nxt[32];
-            for (int i = 0; i < 32; ++i) nxt[i] = std::fmax(ref[i], ref[i ^ o]);
+            for (int i = 0; i < 32; ++i) nxt[i] = cuda_fmaxf_ref(ref[i], ref[i ^ o]);
             std::memcpy(ref, nxt, sizeof(ref));
         }
-        const float got = amp_host_redux_max_nonneg_f32(vals);
-        CHECK(amp_host_float_to_u32(got) == amp_host_float_to_u32(ref[0]),
-              "redux_max mismatch warp=%d got=0x%08x ref=0x%08x",
-              w, amp_host_float_to_u32(got), amp_host_float_to_u32(ref[0]));
+        const float got = amp_host_redux_max_nonneg_f32(abs_vals);
+        if (std::isnan(ref[0])) {
+            CHECK(std::isnan(got), "redux_max expected NaN for all-NaN warp=%d got=0x%08x",
+                  w, amp_host_float_to_u32(got));
+        } else {
+            CHECK(amp_host_float_to_u32(got) == amp_host_float_to_u32(ref[0]),
+                  "redux_max mismatch warp=%d got=0x%08x ref=0x%08x",
+                  w, amp_host_float_to_u32(got), amp_host_float_to_u32(ref[0]));
+        }
     }
 
     // 2. Verify branchless FMA FWHT butterfly bit-exactness (incl. all 4 signed-zero combos!).

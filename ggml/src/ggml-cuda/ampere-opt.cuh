@@ -219,14 +219,22 @@ static inline float amp_host_u32_to_float(uint32_t u) {
     return f;
 }
 
-// Models sm_80+ REDUX.SYNC.MAX.U32 on 32 nonnegative floats (fabsf output).
-static inline float amp_host_redux_max_nonneg_f32(const float v[32]) {
+// Models the exact sm_80+ device path in amp_warp_reduce_max_nonneg_f32 as written:
+// consumes caller-provided fabsf() outputs directly (no implicit fabs), masks NaN lanes
+// to 0u before u32 max, and returns NaN only when all 32 lanes are NaN.
+static inline float amp_host_redux_max_nonneg_f32(const float x[32]) {
     uint32_t m = 0u;
+    bool all_nan = true;
     for (int i = 0; i < 32; ++i) {
-        const uint32_t u = amp_host_float_to_u32(std::fabs(v[i]));
+        const bool is_nan = std::isnan(x[i]);
+        all_nan = all_nan && is_nan;
+        const uint32_t u = is_nan ? 0u : amp_host_float_to_u32(x[i]);
         if (u > m) {
             m = u;
         }
+    }
+    if (all_nan) {
+        return x[0];
     }
     return amp_host_u32_to_float(m);
 }
@@ -286,6 +294,9 @@ static __device__ __forceinline__ void amp_cp_async_cg16_ef_u32(
         :: "r"(sm_addr), "l"(src_gmem), "l"(policy) : "memory");
 #else
     (void) sm_addr; (void) src_gmem; (void) policy;
+#if defined(__CUDA_ARCH__)
+    __trap(); // no cp.async below sm_80: fail loudly instead of leaving SMEM unwritten
+#endif
 #endif
 }
 
@@ -295,7 +306,7 @@ static __device__ __forceinline__ void amp_cp_async_cg16_ef256_u32(
         uint32_t sm_addr, const void * src_gmem, uint64_t policy) {
 #ifdef GGML_CUDA_AMP_OPT_SM80
 #if CUDART_VERSION >= 11040
-    asm volatile("cp.async.cg.shared.global.L2::256B.L2::cache_hint [%0], [%1], 16, %2;"
+    asm volatile("cp.async.cg.shared.global.L2::cache_hint.L2::256B [%0], [%1], 16, %2;"
         :: "r"(sm_addr), "l"(src_gmem), "l"(policy) : "memory");
 #else
     asm volatile("cp.async.cg.shared.global.L2::cache_hint [%0], [%1], 16, %2;"
@@ -303,6 +314,9 @@ static __device__ __forceinline__ void amp_cp_async_cg16_ef256_u32(
 #endif
 #else
     (void) sm_addr; (void) src_gmem; (void) policy;
+#if defined(__CUDA_ARCH__)
+    __trap(); // no cp.async below sm_80: fail loudly instead of leaving SMEM unwritten
+#endif
 #endif
 }
 
@@ -313,6 +327,9 @@ static __device__ __forceinline__ void amp_cp_async_cg16_ef(
     amp_cp_async_cg16_ef_u32(dst, src_gmem, policy);
 #else
     (void) smem; (void) src_gmem; (void) policy;
+#if defined(__CUDA_ARCH__)
+    __trap(); // no cp.async below sm_80: fail loudly instead of leaving SMEM unwritten
+#endif
 #endif
 }
 
@@ -323,6 +340,9 @@ static __device__ __forceinline__ void amp_cp_async_cg16_ef256(
     amp_cp_async_cg16_ef256_u32(dst, src_gmem, policy);
 #else
     (void) smem; (void) src_gmem; (void) policy;
+#if defined(__CUDA_ARCH__)
+    __trap(); // no cp.async below sm_80: fail loudly instead of leaving SMEM unwritten
+#endif
 #endif
 }
 
@@ -347,12 +367,17 @@ static __device__ __forceinline__ void amp_cp_async_cg16_stream(
     }
 }
 
-// 1-instruction full-warp nonnegative float max (REDUX.SYNC.MAX.U32 on sm_80+).
-// Precondition: ALL 32 lanes in warp are active and hold nonnegative non-NaN IEEE-754 floats.
+// Full-warp nonnegative float max (REDUX.SYNC.MAX.U32 on sm_80+), bit-exact to the fmaxf
+// shuffle tree it replaces: NaN lanes are ignored (fmaxf drops NaN) unless every lane is NaN.
+// Precondition: ALL 32 lanes in warp are active; non-NaN inputs are >= +0.0f (fabsf output;
+// -0.0f or negatives would win the unsigned compare).
 static __device__ __forceinline__ float amp_warp_reduce_max_nonneg_f32(float x) {
 #ifdef GGML_CUDA_AMP_OPT_SM80
-    const uint32_t u = __float_as_uint(x);
-    const uint32_t m = __reduce_max_sync(0xFFFFFFFFu, u);
+    const bool     is_nan = isnan(x);
+    const uint32_t m      = __reduce_max_sync(0xFFFFFFFFu, is_nan ? 0u : __float_as_uint(x));
+    if (__all_sync(0xFFFFFFFFu, is_nan)) {
+        return x;
+    }
     return __uint_as_float(m);
 #else
 #pragma unroll
@@ -384,7 +409,9 @@ static __device__ __forceinline__ uint32_t amp_pack_s8x4_sat_i32(int q0, int q1,
 
 // Convert 4 scaled floats via round-to-nearest-even and pack into s8x4 clamped to [-127, 127].
 // On sm_86 compiles to 2x F2IP.S8.F32.NTZ + 4-op SWAR -128->-127 clamp; 100% bit-exact to
-// scalar max(-127, min(127, __float2int_rn(v * inv_s))) across all 2^32 IEEE-754 float values.
+// clamped scalar call sites (max(-127, min(127, __float2int_rn(v * inv_s)))) across all 2^32
+// IEEE-754 float values. For unclamped callers (e.g. k_ai4_quantize_m30), bit-exact for all
+// normal scales (amax >= ~3.73e-37f) and safely saturates to +-127 on extreme subnormal overflow.
 static __device__ __forceinline__ uint32_t amp_q8_pack4_rn_clamp127(
         float v0, float v1, float v2, float v3, float inv_s) {
     const int q0 = __float2int_rn(v0 * inv_s);
