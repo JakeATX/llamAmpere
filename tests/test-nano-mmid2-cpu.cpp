@@ -298,7 +298,19 @@ static int test_classifier_contract() {
         bank.cache_bank = true;
         CHECK(nano_mmid2_classify(bank, up_only, true) == NANO_MMID2_ROUTE_NONE, "large DOWN cache bank rejected under up_only");
         CHECK(nano_mmid2_classify(bank, all_on, true) != NANO_MMID2_ROUTE_NONE, "large DOWN cache bank accepted under all_on");
+        // Out-of-envelope shape rejections (replace legacy hardcoded Nano-only checks with exact mathematical guards)
+        CHECK(nano_mmid2_classify(make_valid_desc(type, 768, 4097, 64, 8, 1, true), all_on, true) == NANO_MMID2_ROUTE_NONE, "M > 4096 rejected");
+        CHECK(nano_mmid2_classify(make_valid_desc(type, 768, 1,    64, 8, 1, true), all_on, true) == NANO_MMID2_ROUTE_NONE, "M <= 1 rejected");
+        CHECK(nano_mmid2_classify(make_valid_desc(type, 768, 64, 65536, 8, 1, true), all_on, true) == NANO_MMID2_ROUTE_NONE, "n_exp > 65535 rejected");
+        CHECK(nano_mmid2_classify(make_valid_desc(type, 768, 64,    4, 8, 1, true), all_on, true) == NANO_MMID2_ROUTE_NONE, "n_ids > n_exp rejected");
+        auto bad_ne11 = make_valid_desc(type, 768, 64, 64, 8, 1, true);
+        bad_ne11.ne11 = 2;
+        bad_ne11.x_nb2 = bad_ne11.x_nb1 * 2;
+        CHECK(nano_mmid2_classify(bad_ne11, all_on, true) == NANO_MMID2_ROUTE_NONE, "ne11 != 1 && ne11 != n_ids rejected");
     }
+    CHECK(nano_mmid2_classify(make_valid_desc(GGML_TYPE_MXFP4, 384, 64, 64, 8, 1, true), all_on, true) == NANO_MMID2_ROUTE_NONE, "MXFP4 K=384 (nb=12 % 8 != 0) rejected");
+    CHECK(nano_mmid2_classify(make_valid_desc(GGML_TYPE_MXFP4, 2304, 64, 64, 8, 1, false), all_on, true) == NANO_MMID2_ROUTE_NONE, "MXFP4 large K=2304 (nb=72 % 16 != 0) rejected");
+    CHECK(nano_mmid2_classify(make_valid_desc(GGML_TYPE_AIF25_V3, 768, 40, 64, 8, 1, true), all_on, true) == NANO_MMID2_ROUTE_NONE, "AIF25 M % 16 != 0 rejected");
     CHECK(nano_mmid2_classify(make_valid_desc(GGML_TYPE_MXFP4, 4096, 1, 512, 10, 1, true), experimental, true) == NANO_MMID2_ROUTE_NONE, "indexed rows");
     CHECK(nano_mmid2_classify(make_valid_desc(GGML_TYPE_AIF25_V3, 768, 64, 64, 43, 3, true), experimental, true) == NANO_MMID2_ROUTE_NONE, "129 routes");
     const auto valid = make_valid_desc(GGML_TYPE_MXFP4, 768, 4096, 512, 10, 4, true);

@@ -9526,6 +9526,24 @@ bool llama_context::mtp_ahead_init(llama_context & target) {
     if (!dev_dft || dev_dft != dev_tgt || ggml_backend_dev_type(dev_dft) != GGML_BACKEND_DEVICE_TYPE_GPU) {
         return false;
     }
+    // Auto-guard paired draft-ahead + exact-pq + GPU verify when auto-fit expanded context past 160K
+    // or when the target GPU is below 24 GB class (user-explicit LLAMA_MTP_DRAFT_AHEAD=1 has no LLAMA_MTP_AUTO_CTX_MAX).
+    if (const char * auto_ctx = getenv("LLAMA_MTP_AUTO_CTX_MAX"); auto_ctx && auto_ctx[0]) {
+        const uint32_t max_ctx = (uint32_t) std::max(0, atoi(auto_ctx));
+        size_t free_b = 0, total_b = 0;
+        ggml_backend_dev_memory(dev_tgt, &free_b, &total_b);
+        const bool ctx_over = max_ctx > 0 && target.cparams.n_ctx > max_ctx;
+        const bool vram_low = total_b > 0 && (total_b >> 20) < 23552;
+        if (ctx_over || vram_low) {
+            static std::atomic<bool> logged_da_guard{false};
+            if (!logged_da_guard.exchange(true)) {
+                LLAMA_LOG_INFO("%s: [DRAFT-AHEAD] auto paired trio disabled for n_ctx=%u / gpu=%zu MiB (limit %u / 23552 MiB)\n",
+                        __func__, target.cparams.n_ctx, total_b >> 20, max_ctx);
+            }
+            ah.failed = true;
+            return false;
+        }
+    }
     ggml_backend_t be_dft = backend_from_dev(dev_dft);
     ggml_backend_t be_tgt = target.backend_from_dev(dev_tgt);
     if (!be_dft || !be_tgt) {
@@ -14224,14 +14242,14 @@ uint32_t llama_context::ub_fit_rows(uint32_t rows, uint32_t floor, uint32_t n_to
                 if (rows > 0) {
                     floor_ink_extra = (size_t) ((double) ink_pool_extra * ((double) floor / (double) rows));
                 }
-            } else if (moe_cache != nullptr && rows > floor && model.hparams.n_expert > 0) {
+            } else if (moe_boot_rows_cap && moe_cache != nullptr && rows > floor && model.hparams.n_expert > 0) {
                 // Account for mul_mat_id temporary quantized activation / gathered-row scratch on the CUDA pool
                 // outside sizes[i] so promoted rungs (2048/4096) step down cleanly before OOM on 24 GB cards.
+                // Gated on moe_boot_rows_cap so LLAMA_DEFAULTS=legacy is 100% untouched.
                 const auto & hp = model.hparams;
                 uint32_t ff_max = 0;
                 for (uint32_t il = 0; il < hp.n_layer(); ++il) { ff_max = std::max(ff_max, hp.n_ff_exp(il)); }
-                const uint32_t k_max = std::max(hp.n_embd, ff_max);
-                const double per_row = 1.5 * (double) hp.n_expert_used_max() * (double) k_max;
+                const double per_row = 2.0 * (double) hp.n_expert_used_max() * ((double) hp.n_embd + (double) ff_max);
                 ink_pool_extra = (size_t) (per_row * rows);
                 floor_ink_extra = (size_t) (per_row * floor);
             }
@@ -22187,11 +22205,11 @@ static bool llama_context_vgraph_env_enabled(
         }
         return true;
     }
-    // Generalized 1-slot verify graph reuse (removes HYBRID_TREE gate for 1-slot spec on >=16 GiB GPUs).
+    // Remove HYBRID_TREE gate for 1-slot nemochonk verify graph plan reuse on >=16 GiB GPUs
+    // (never enabled on CPU-only or small cards <16 GiB; other shipped models keep their existing gated rules).
     // Kill switches: LLAMA_SPEC_VGRAPH=0 or LLAMA_DEFAULTS=legacy.
-    if (!ggml_defaults_legacy() && cparams.n_seq_max == 1 &&
-            cparams.ctx_type == LLAMA_CONTEXT_TYPE_DEFAULT &&
-            !cparams.pipeline_parallel && model.arch != LLM_ARCH_DFLASH) {
+    if (!ggml_defaults_legacy() && model.arch == LLM_ARCH_NEMOCHONK && cparams.n_seq_max == 1 &&
+            cparams.ctx_type == LLAMA_CONTEXT_TYPE_DEFAULT && !cparams.pipeline_parallel) {
         size_t min_gpu_total = SIZE_MAX;
         for (const auto & d : model.devices) {
             if (!d.dev) {
@@ -22206,12 +22224,12 @@ static bool llama_context_vgraph_env_enabled(
                 }
             }
         }
-        if (min_gpu_total == SIZE_MAX || min_gpu_total >= ((size_t) 16u << 30)) {
+        if (min_gpu_total != SIZE_MAX && min_gpu_total >= ((size_t) 16u << 30)) {
             const int maxw = std::min(vgraph_default_maxw(), 32);
             if (log_vgraph2c) {
                 static std::atomic<bool> logged{false};
                 if (!logged.exchange(true)) {
-                    LLAMA_LOG_INFO("llama_context: [VGRAPH] per-width verify graph plans default on (1-slot; widths <= %d kept; LLAMA_SPEC_VGRAPH=0 or LLAMA_DEFAULTS=legacy disables)\n",
+                    LLAMA_LOG_INFO("llama_context: [VGRAPH] per-width verify graph plans default on (nemochonk 1-slot; widths <= %d kept; LLAMA_SPEC_VGRAPH=0 or LLAMA_DEFAULTS=legacy disables)\n",
                             maxw);
                 }
             }

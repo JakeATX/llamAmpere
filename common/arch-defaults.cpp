@@ -210,7 +210,7 @@ R"ARCHJSON(
       ],
       "apply_env": [
         {"env": "GGML_CUDA_TOPK_TIE_KEY",     "value": "1",     "why": "tie-stable large-k selector: the top-2048 token selection of the sparse-attention layers must not flip on ties between runs (=0 kill switch)"},
-        {"env": "LLAMA_M5_GDP_TAPEFOLD",      "value": "1",     "cap_default": true, "single_slot": true, "no_tsplit": true, "why": "1-plane 128x64 fused GDP linear attention (+4.0% decode, -57 MiB/seq RS; layer-split 1-slot only; =0 or LLAMA_DEFAULTS=legacy off)"},
+        {"env": "LLAMA_M5_GDP_TAPEFOLD",      "value": "1",     "cap_default": true, "single_slot": true, "no_tsplit": true, "sm80_only": true, "why": "1-plane 128x64 fused GDP linear attention (+4.0% decode, -57 MiB/seq RS; sm_80+ layer-split 1-slot only; =0 or LLAMA_DEFAULTS=legacy off)"},
         {"env": "LLAMA_NANO_DRAFT_SHORTLIST", "value": "65536", "cap_default": true, "why": "zero-copy 65K Tekken frequency-ranked prefix draft head (target verify stays full vocab so p/q is exact; +7.3% decode; =0 or LLAMA_DEFAULTS=legacy off)"},
         {"env": "LLAMA_MTP_DRAFT_AHEAD",      "value": "1",     "cap_default": true, "single_slot": true, "single_card": true, "small_skip": true, "no_tsplit": true, "max_ctx": 163840, "paired_group": "mtp_draft_ahead", "why": "overlapped GPU draft-ahead paired with EXACT_PQ=1 and GPU_VERIFY=1 (24 GB 1-card 1-slot <=160K ctx only; =0 or LLAMA_DEFAULTS=legacy off)"},
         {"env": "LLAMA_MTP_AHEAD_EXACT_PQ",   "value": "1",     "cap_default": true, "single_slot": true, "single_card": true, "small_skip": true, "no_tsplit": true, "max_ctx": 163840, "paired_group": "mtp_draft_ahead", "why": "exact p/q acceptance paired with LLAMA_MTP_DRAFT_AHEAD=1 (=0 disables paired trio)"},
@@ -953,6 +953,12 @@ static bool apply_env_entry_skipped(
     return false;
 }
 
+static bool arch_has_frozen_ship_row(const std::string & arch) {
+    return arch == "inkling2" || arch == "inkling2_loop" ||
+           arch == "qwen35" || arch == "qwen35moe" || arch == "qwen4exp" ||
+           arch == "nanbeige" || arch == "gemma4";
+}
+
 static void apply_capability_defaults(const common_params & params, const common_runtime_caps & caps) {
     if (ggml_defaults_legacy()) {
         return;
@@ -963,14 +969,18 @@ static void apply_capability_defaults(const common_params & params, const common
             env_by_table().insert(name);
         }
     };
-    // Hardware-gated sm_86 Ampere bit-exact kernel defaults
-    if (caps.all_sm86) {
+    // Preserve already-gated shipped model rows (inkling2, qwen35, qwen35moe, qwen4exp, nanbeige, gemma4)
+    // untouched by un-ablated cross-model Ampere/GPU-mask tweaks until each model passes its own ABBA gate.
+    const bool frozen_ship = arch_has_frozen_ship_row(caps.arch);
+
+    // Hardware-gated sm_86 Ampere bit-exact kernel defaults (nemochonk + new un-rowed models)
+    if (!frozen_ship && caps.all_sm86) {
         set_if_unset("GGML_CUDA_AMP_EVICT_FIRST", "1");
         set_if_unset("GGML_CUDA_AMP_L2_SWIZZLE",  "1");
         set_if_unset("GGML_CUDA_AMP_QPTX",        "1");
     }
-    // Hardware-gated sm_80+ GPU causal/SWA mask (respects GGML_CUDA_GPU_MASK=0 alias)
-    if (caps.all_sm80_plus && !getenv("GGML_CUDA_GPU_MASK")) {
+    // Hardware-gated sm_80+ GPU causal/SWA mask (nemochonk + new un-rowed models; respects GGML_CUDA_GPU_MASK=0 alias)
+    if (!frozen_ship && caps.all_sm80_plus && !getenv("GGML_CUDA_GPU_MASK")) {
         set_if_unset("LLAMA_NANO_GPU_MASK", "1");
     }
     // Model-capability-gated sm_80+ 3-stream hyper-connection fusion
@@ -981,21 +991,27 @@ static void apply_capability_defaults(const common_params & params, const common
     if (caps.all_sm80_plus && caps.indexer_top_k > 64 && !caps.has_compress_ratios) {
         set_if_unset("GGML_CUDA_TOPK_HIST_DIRECT", "1");
     }
-    // Model-capability-gated Householder-3 GDP tapefold (layer-split, single-slot only)
-    if (caps.has_gdp_r3 && !caps.is_tensor_split && caps.single_slot) {
+    // Model-capability-gated sm_80+ Householder-3 GDP tapefold (layer-split, single-slot only)
+    if (caps.all_sm80_plus && caps.has_gdp_r3 && !caps.is_tensor_split && caps.single_slot) {
         set_if_unset("LLAMA_M5_GDP_TAPEFOLD", "1");
     }
     // Frequency-ranked Tekken 262K BPE draft shortlist (nemochonk single-block MTP)
     if (caps.arch == "nemochonk" && caps.n_layer_nextn == 1 && (caps.n_vocab == 0 || caps.n_vocab > 65536)) {
         set_if_unset("LLAMA_NANO_DRAFT_SHORTLIST", "65536");
     }
-    // Paired-only GPU draft-ahead + exact p/q + GPU verify (nemochonk, 24 GB 1-card 1-slot <=160K ctx)
+    // Paired-only GPU draft-ahead + exact p/q + GPU verify (nemochonk, 24 GB 1-card 1-slot <=160K ctx).
+    // When params.n_ctx == 0 (auto-fit), also publish LLAMA_MTP_AUTO_CTX_MAX=163840 so both llama-context
+    // (mtp_draft_ahead_init) and server-context disable ALL THREE together if --fit expands past 160K.
     if (caps.arch == "nemochonk" && caps.n_layer_nextn == 1 && caps.single_slot && caps.single_card &&
             caps.card_24g && !caps.is_tensor_split && caps.all_cuda &&
             (params.n_ctx <= 0 || params.n_ctx <= 163840) && !mtp_draft_ahead_pair_killed()) {
+        const bool auto_da = !getenv("LLAMA_MTP_DRAFT_AHEAD");
         set_if_unset("LLAMA_MTP_DRAFT_AHEAD",    "1");
         set_if_unset("LLAMA_MTP_AHEAD_EXACT_PQ", "1");
         set_if_unset("LLAMA_MTP_GPU_VERIFY",     "1");
+        if (auto_da) {
+            set_if_unset("LLAMA_MTP_AUTO_CTX_MAX", "163840");
+        }
     }
 }
 
@@ -1012,7 +1028,8 @@ void common_arch_defaults_apply(const common_params & params) {
             "GGML_CUDA_AMP_EVICT_FIRST", "GGML_CUDA_AMP_L2_SWIZZLE", "GGML_CUDA_AMP_QPTX",
             "LLAMA_NANO_GPU_MASK", "GGML_CUDA_GPU_MASK", "GGML_CUDA_NANO_HC_FUSE",
             "GGML_CUDA_TOPK_HIST_DIRECT", "LLAMA_M5_GDP_TAPEFOLD", "LLAMA_NANO_DRAFT_SHORTLIST",
-            "LLAMA_MTP_DRAFT_AHEAD", "LLAMA_MTP_AHEAD_EXACT_PQ", "LLAMA_MTP_GPU_VERIFY"}) {
+            "LLAMA_MTP_DRAFT_AHEAD", "LLAMA_MTP_AHEAD_EXACT_PQ", "LLAMA_MTP_GPU_VERIFY",
+            "LLAMA_MTP_AUTO_CTX_MAX"}) {
         note_env(cap_env);
     }
     const json * row = arch_row(arch);

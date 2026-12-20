@@ -2141,7 +2141,7 @@ static bool nanonarrow_cb(struct ggml_tensor * t, bool ask, void * user_data) {
     return true;
 }
 
-static int test_nemochonk_mtp_narrow(const size_t seed, const float stdev) {
+static int test_nemochonk_mtp_narrow_mode(const size_t seed, const float stdev, const uint32_t indexer_top_k, const char * mode_label) {
     const char * env = std::getenv("LLAMA_NANO_MTP_NARROW");
     struct restore_env {
         bool present;
@@ -2164,7 +2164,7 @@ static int test_nemochonk_mtp_narrow(const size_t seed, const float stdev) {
         ms.add_kv(LLM_KV_ATTENTION_HEAD_COUNT_KV, kv);
         ms.add_kv(LLM_KV_FEED_FORWARD_LENGTH, ff);
         ms.add_kv(LLM_KV_EXPERT_FEED_FORWARD_LENGTH, ff_exp);
-        ms.add_kv(LLM_KV_ATTENTION_INDEXER_TOP_K, uint32_t(8));
+        ms.add_kv(LLM_KV_ATTENTION_INDEXER_TOP_K, indexer_top_k);
     }
     llama_model_ptr model = get_model(gguf_ctx.get(), nullptr, seed, stdev, {}, LLAMA_SPLIT_MODE_LAYER, nullptr, false, true);
     llama_context_params cp = llama_context_default_params();
@@ -2280,18 +2280,27 @@ static int test_nemochonk_mtp_narrow(const size_t seed, const float stdev) {
     for (const int nextn : { 0, 1, 2 }) {
         const auto off = run("0", nextn);
         const auto on  = run("1", nextn);
-        bool finite = !off.logits.empty() && off.logits.size() == on.logits.size();
+        const auto def = run(nullptr, nextn); // verify default-ON (unset) matches explicit =1
+        bool finite = !off.logits.empty() && off.logits.size() == on.logits.size() && def.logits.size() == on.logits.size();
         for (float x : on.logits) { finite &= std::isfinite(x); }
-        const bool same = finite && std::memcmp(off.logits.data(), on.logits.data(), off.logits.size()*sizeof(float)) == 0;
-        const bool same_cache = !off.states.empty() && off.states == on.states;
+        const bool same = finite && std::memcmp(off.logits.data(), on.logits.data(), off.logits.size()*sizeof(float)) == 0 &&
+                std::memcmp(off.logits.data(), def.logits.data(), off.logits.size()*sizeof(float)) == 0;
+        const bool same_cache = !off.states.empty() && off.states == on.states && off.states == def.states;
         // masked or no nextn: the narrow graph must engage; an unmasked nextn reader keeps the full graph
-        const bool engaged_ok = off.n_attn > 0 && (nextn != 1 ? on.n_attn == 0 : on.n_attn == off.n_attn);
+        const bool engaged_ok = off.n_attn > 0 && (nextn != 1 ? (on.n_attn == 0 && def.n_attn == 0) : (on.n_attn == off.n_attn && def.n_attn == off.n_attn));
         const bool ok = same && same_cache && engaged_ok;
-        printf("nemochonk MTP narrow catch-up, nextn %s: %zu draft rows bit-identical %s, %zu cache states bit-identical %s, catch-up attention tensors off %" PRId64 " on %" PRId64 " %s\n",
-                nextn_name[nextn], off.logits.size()/n_vocab, same ? "yes" : "NO", off.states.size(), same_cache ? "yes" : "NO", off.n_attn, on.n_attn, ok ? "OK" : "FAIL");
+        printf("nemochonk MTP narrow catch-up (%s, top_k=%u), nextn %s: %zu draft rows bit-identical %s, %zu cache states bit-identical %s, catch-up attention tensors off %" PRId64 " on %" PRId64 " def %" PRId64 " %s\n",
+                mode_label, indexer_top_k, nextn_name[nextn], off.logits.size()/n_vocab, same ? "yes" : "NO", off.states.size(), same_cache ? "yes" : "NO", off.n_attn, on.n_attn, def.n_attn, ok ? "OK" : "FAIL");
         rc |= !ok;
     }
     run("0", 0, true);
+    return rc;
+}
+
+static int test_nemochonk_mtp_narrow(const size_t seed, const float stdev) {
+    int rc = 0;
+    rc |= test_nemochonk_mtp_narrow_mode(seed, stdev, 8,  "sparse");
+    rc |= test_nemochonk_mtp_narrow_mode(seed, stdev, 64, "dense");
     return rc;
 }
 

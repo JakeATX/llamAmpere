@@ -1313,9 +1313,10 @@ struct llama_moe_cache::impl {
                     "(exact-PF uses its own router-first copy stream; idle-PF currently hooks the ONEGRAPH staging ring)\n", __func__);
         }
         // Generalized early ONEGRAPH demand dispatch: LLAMA_MOE_OG_EARLY_DEMAND (alias LLAMA_NANO_EARLY_DEMAND).
-        // Default ON for 1-GPU ONEGRAPH host-MoE models with a pre-attention parallel MoE shortcut (no manual
-        // --moe-prefetch needed); =0 or LLAMA_DEFAULTS=legacy disables. Explicit =1 with --moe-prefetch also
-        // opts in for other 1-GPU ONEGRAPH host-MoE models without breaking predictive ONEGRAPH-PF when unset.
+        // Default ON for 1-GPU ONEGRAPH host-MoE models with a pre-attention parallel MoE shortcut (hc_moe_read != nullptr)
+        // without requiring manual --moe-prefetch; =0 or LLAMA_DEFAULTS=legacy disables. Strictly gated on
+        // has_parallel_moe_shortcut so architectures without a pre-attention shortcut (e.g. qwen4exp) keep predictive
+        // ONEGRAPH-PF (--moe-prefetch) untouched.
         const char * early_env = getenv("LLAMA_MOE_OG_EARLY_DEMAND");
         if (early_env == nullptr || early_env[0] == '\0') {
             early_env = getenv("LLAMA_NANO_EARLY_DEMAND");
@@ -1327,7 +1328,14 @@ struct llama_moe_cache::impl {
         const bool early_eligible = !no_alloc && !tsplit && devices.size() == 1 && !kvtail_ok &&
                 n_zero == 0 && !round_on && !stage_on && fewrow_r == 0 && !trace_requested &&
                 ram_tier == nullptr && !exact_pf_active_cfg && !want_idle_pf;
-        og_early = early_eligible && early_req && (has_parallel_moe_shortcut || (early_explicit && moe_prefetch != 0));
+        if (early_explicit && early_req && !has_parallel_moe_shortcut && !no_alloc) {
+            LLAMA_LOG_WARN("%s: [ONEGRAPH] LLAMA_MOE_OG_EARLY_DEMAND=1 ignored: model has no pre-attention parallel MoE shortcut (hc_moe_read)\n", __func__);
+        }
+        og_early = early_eligible && early_req && has_parallel_moe_shortcut;
+        if (og_early && moe_prefetch != 0 && !no_alloc) {
+            LLAMA_LOG_INFO("%s: [ONEGRAPH] exact early demand active and supersedes predictive ONEGRAPH-PF (--moe-prefetch %d); set LLAMA_MOE_OG_EARLY_DEMAND=0 to use predictive prefetch\n",
+                    __func__, moe_prefetch);
+        }
         if (og_early || og_verify) {
             og_id_limit = GGML_MOE_OG_RECORD_IDS;
         }
