@@ -50,6 +50,7 @@
 #include "ggml-cuda/exl3-buun.cuh"
 #include "ggml-cuda/fattn.cuh"
 #include "ggml-cuda/fattn-sjkvarn-rows.cuh"
+#include "ggml-cuda/sjkvarn-seal-keep.cuh"
 #include "ggml-cuda/fp8.cuh"
 #include "ggml-cuda/fwht.cuh"
 #include "ggml-cuda/getrows.cuh"
@@ -2006,6 +2007,7 @@ struct ggml_backend_cuda_buffer_context {
 static void ggml_backend_cuda_buffer_free_buffer(ggml_backend_buffer_t buffer) {
     ggml_cuda_q8p_on_buffer_free(buffer);
     ggml_cuda_nvfp4_planar_on_buffer_free(buffer);
+    ggml_cuda_sj_kvarn_seal_keep_on_buffer_free(buffer);
     ggml_backend_cuda_buffer_context * ctx = (ggml_backend_cuda_buffer_context *)buffer->context;
     delete ctx;
 }
@@ -2102,6 +2104,10 @@ static enum ggml_status ggml_backend_cuda_buffer_init_tensor(ggml_backend_buffer
 
 static void ggml_backend_cuda_prepare_write(ggml_backend_cuda_buffer_context * ctx, const ggml_tensor * tensor,
         size_t offset, size_t size, size_t count = 1, size_t stride = 0) {
+    if (size > 0) {
+        const size_t span = count > 1 ? (count - 1) * stride + size : size;
+        ggml_cuda_sj_kvarn_seal_keep_on_tensor_write(tensor, offset, span);
+    }
     if (!ctx->elastic || size == 0) {
         return;
     }
@@ -2382,6 +2388,7 @@ static void ggml_backend_cuda_buffer_clear(ggml_backend_buffer_t buffer, uint8_t
     ggml_cuda_set_device(ctx->device);
     ggml_cuda_q8p_on_buffer_clear(buffer);
     ggml_cuda_nvfp4_planar_on_buffer_clear(buffer);
+    ggml_cuda_sj_kvarn_seal_keep_on_buffer_clear(buffer);
     if (ctx->elastic != nullptr) {
         ggml_cuda_elastic_clear(ctx->elastic, value); // unmapped pages take the value when they are mapped
         return;
@@ -8254,6 +8261,11 @@ static bool ggml_cuda_graph_check_compability_fast(ggml_cgraph * cgraph) {
                   ggml_cuda_flash_attn_ext_sj_kvarn_rows_is_prefill(node)))) {
             return false;
         }
+        if (ggml_cuda_sj_kvarn_seal_keep_emu_enabled() && !ggml_cuda_is_view_or_noop(node) &&
+                ((node->op == GGML_OP_FLASH_ATTN_EXT && node->src[6] != nullptr) ||
+                 node->op == GGML_OP_SJKVARN_SEAL)) {
+            return false;
+        }
         if (node->op == GGML_OP_LSA_PREFETCH) {
             if (!ggml_cuda_lsa_j3_graphs()) {
                 return false; // same rule as the plain check
@@ -8362,6 +8374,11 @@ static bool ggml_cuda_graph_check_compability_plain(ggml_cgraph * cgraph) {
                 (ggml_cuda_flash_attn_ext_bounded_prefill_applies(ggml_cuda_get_device(), node) ||
                  (ggml_flash_attn_ext_get_kv_rows(node) != nullptr && node->src[6] != nullptr &&
                   ggml_cuda_flash_attn_ext_sj_kvarn_rows_is_prefill(node)))) {
+            use_cuda_graph = false;
+        }
+        if (ggml_cuda_sj_kvarn_seal_keep_emu_enabled() &&
+                ((node->op == GGML_OP_FLASH_ATTN_EXT && node->src[6] != nullptr) ||
+                 node->op == GGML_OP_SJKVARN_SEAL)) {
             use_cuda_graph = false;
         }
 

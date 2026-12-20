@@ -1,6 +1,7 @@
 #include "llama-kv-cache.h"
 #include "llama-hydra.h"
 #include "../ggml/src/ggml-backend-impl.h" // ggml_backend_buft_is_meta (as llama-context.cpp)
+#include "../ggml/src/ggml-sjkvarn-seal-keep.h"
 #include "llama-memory-hybrid.h"
 #include "llama-split-buft.h"
 #include "llama-inklsa.h"
@@ -11990,6 +11991,11 @@ uint32_t llama_kv_cache::state_read_sj_kvarn(llama_io_read_i & io, llama_seq_id 
         R_keep = std::min(B, S + G*((n - sj_kvarn_cap - S + G - 1)/G));
     }
     const uint32_t n_rec = (B - S)/G;
+    if (ggml_sj_kvarn::seal_keep::state_restore_blocked_by_env(n_rec)) {
+        throw std::runtime_error("SJ-KVaRN cache: restoring " + std::to_string(n_rec) +
+                " sealed group(s) is not supported under phase-1 SEALTOP5 EMU with positive LLAMA_SJKVARN_SEAL_KEEP_PCT "
+                "(side-buffer masks and TQ6 payloads are not serialized)");
+    }
     if (n_rec > sj_kvarn_n_groups_seq) {
         throw std::runtime_error("SJ-KVaRN cache: state holds " + std::to_string(n_rec) + " sealed groups per head, this cache holds " +
                 std::to_string(sj_kvarn_n_groups_seq) + " per sequence (context too small)");
