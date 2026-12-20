@@ -1367,6 +1367,9 @@ llama_test(test-mtp-draft-ahead-cpu LABEL "main;cpu")
 # CPU regression test for hybrid KV input skip_kq_mask / non-host draft-ahead mask
 llama_build_and_test(test-mtp-draft-ahead-mask.cpp LABEL "main")
 target_include_directories(test-mtp-draft-ahead-mask PRIVATE ${PROJECT_SOURCE_DIR}/ggml/src)
+
+# CPU parity test for exact p/q GPU draft-ahead acceptance & anchor prediction (LLAMA_MTP_AHEAD_EXACT_PQ=1)
+llama_build_and_test(test-mtp-draft-ahead-pq.cpp LABEL "main")
 # Split-head LSA parity harness (runs on 2 CUDA GPUs if present, else 2 CPU backends via meta device)
 add_executable(test-lsa-headsplit test-lsa-headsplit.cpp)
 target_link_libraries(test-lsa-headsplit PRIVATE ggml ggml-base)

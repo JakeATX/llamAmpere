@@ -23,6 +23,8 @@
 
 #define GGML_MTP_AHEAD_MAX_DRAFT 8
 #define GGML_MTP_AHEAD_MAX_ROWS  (GGML_MTP_AHEAD_MAX_DRAFT + 2)
+#define GGML_MTP_AHEAD_PQ_MAX_K  64
+#define GGML_MTP_AHEAD_PQ_MAX_Q  64
 
 // Exact IEEE-754 binary16 bit patterns for 0.0 and -INFINITY.
 #define GGML_MTP_AHEAD_F16_KEEP 0x0000u
@@ -42,6 +44,19 @@ struct ggml_mtp_ahead_params {
     int32_t has_embd_gather;                     // 1 if kernel gathers tok_embd -> dst_embd; 0 if GPU get_rows
     int32_t tok_embd_type;                       // ggml_type of tok_embd when has_embd_gather == 1
     int64_t tok_embd_nb1;                        // byte stride per row of tok_embd when has_embd_gather == 1
+};
+
+// Compact POD exact p/q verification payload uploaded once per draft-ahead launch
+// when LLAMA_MTP_AHEAD_EXACT_PQ=1 (default OFF). Carries the draft proposal distributions q[0..D-1]
+// and D+1 sequential uniform [0, 1) draws peeked non-destructively from the host p/q RNG so
+// k_mtp_ahead_prep computes the exact lossless p/q accepted_count and next_anchor_token on GPU.
+struct ggml_mtp_ahead_pq_input {
+    int32_t enabled;                                              // 1 if exact p/q active for this launch
+    int32_t p_k;                                                  // target p candidate count per row (1..GGML_MTP_AHEAD_PQ_MAX_K)
+    int32_t q_len[GGML_MTP_AHEAD_MAX_DRAFT];                      // draft q candidate count per draft pos (0..GGML_MTP_AHEAD_PQ_MAX_Q)
+    double  u_draws[GGML_MTP_AHEAD_MAX_DRAFT + 1];                // D+1 sequential uniform [0, 1) draws peeked from host pq_rng
+    int32_t q_ids[GGML_MTP_AHEAD_MAX_DRAFT][GGML_MTP_AHEAD_PQ_MAX_Q];
+    float   q_probs[GGML_MTP_AHEAD_MAX_DRAFT][GGML_MTP_AHEAD_PQ_MAX_Q];
 };
 
 // Device-computed draft-ahead metadata written by k_mtp_ahead_prep and mirrored
@@ -106,6 +121,16 @@ static inline bool ggml_mtp_draft_ahead_enabled() {
     return on;
 }
 
+// Strict env parser for exact p/q GPU draft-ahead acceptance (default OFF, enabled iff exact "1").
+static inline bool ggml_mtp_ahead_exact_pq_parse_env(const char * env) {
+    return env != nullptr && std::strcmp(env, "1") == 0;
+}
+
+static inline bool ggml_mtp_ahead_exact_pq_enabled() {
+    static const bool on = ggml_mtp_ahead_exact_pq_parse_env(std::getenv("LLAMA_MTP_AHEAD_EXACT_PQ"));
+    return on;
+}
+
 static inline const char * ggml_mtp_ahead_miss_reason_str(int32_t reason) {
     switch (reason) {
         case GGML_MTP_AHEAD_HIT:                  return "hit";
@@ -146,6 +171,152 @@ GGML_MTP_AHEAD_HD bool ggml_mtp_ahead_compute_accept(
         ++acc;
     }
     int32_t anchor = verify_ids[acc];
+    const bool ok = (anchor >= 0 && anchor < n_vocab);
+    if (!ok) {
+        anchor = 0;
+    }
+    out_acc    = acc;
+    out_anchor = anchor;
+    return ok;
+}
+
+GGML_MTP_AHEAD_HD double ggml_mtp_ahead_q_of(
+        const int32_t * q_ids,
+        const float *   q_probs,
+        int32_t         q_len,
+        int32_t         tok_id) {
+    for (int32_t j = 0; j < q_len; ++j) {
+        if (q_ids[j] == tok_id) {
+            return (double) q_probs[j];
+        }
+    }
+    return 0.0;
+}
+
+// Exact lossless p/q speculative verification on device (mirrors common_sampler_verify_pq_impl
+// with beat=false, weighted=false in IEEE-754 double). Consumes sequential draws from u_draws[0..n_draft]
+// in exact host order; host ggml_mtp_ahead_check_hit remains the authoritative final gate.
+GGML_MTP_AHEAD_HD bool ggml_mtp_ahead_compute_accept_pq(
+        const int32_t * verify_ids,
+        const float *   p_probs,
+        const int32_t * p_cands,
+        int32_t         p_k,
+        const int32_t * draft_ids,
+        const int32_t * q_len,
+        const int32_t * q_ids_flat,
+        const float *   q_probs_flat,
+        const double *  u_draws,
+        int32_t         n_draft,
+        int32_t         n_vocab,
+        int32_t &       out_acc,
+        int32_t &       out_anchor) {
+    if (n_draft < 1 || n_draft > GGML_MTP_AHEAD_MAX_DRAFT || n_vocab <= 0 ||
+            !verify_ids || !draft_ids || !p_probs || !p_cands || !q_len || !q_ids_flat || !q_probs_flat || !u_draws ||
+            p_k <= 0 || p_k > GGML_MTP_AHEAD_PQ_MAX_K) {
+        return ggml_mtp_ahead_compute_accept(verify_ids, draft_ids, n_draft, n_vocab, out_acc, out_anchor);
+    }
+
+    int32_t draw_idx = 0;
+    int32_t acc      = 0;
+    int32_t anchor   = 0;
+    bool    stopped  = false;
+
+    for (int32_t i = 0; i < n_draft; ++i) {
+        const int32_t d = draft_ids[i];
+        const int32_t x = verify_ids[i];
+        const int32_t qn = q_len[i];
+
+        if (qn <= 0 || qn > GGML_MTP_AHEAD_PQ_MAX_Q) {
+            // Empty draft distribution falls back to id-match for this position (matching host !have_q).
+            if (x == d) {
+                ++acc;
+                continue;
+            }
+            anchor  = x;
+            stopped = true;
+            break;
+        }
+
+        const float *   p_pr_row = p_probs      + (int64_t) i * p_k;
+        const int32_t * p_id_row = p_cands      + (int64_t) i * p_k;
+        const int32_t * q_id_row = q_ids_flat   + (int64_t) i * GGML_MTP_AHEAD_PQ_MAX_Q;
+        const float *   q_pr_row = q_probs_flat + (int64_t) i * GGML_MTP_AHEAD_PQ_MAX_Q;
+
+        bool   found_x = false;
+        double p_d = 0.0;
+        double q_d = 0.0;
+        for (int32_t k = 0; k < p_k; ++k) {
+            if (p_id_row[k] == x) {
+                found_x = true;
+            }
+            if (p_id_row[k] == d) {
+                p_d = (double) p_pr_row[k];
+                q_d = ggml_mtp_ahead_q_of(q_id_row, q_pr_row, qn, d);
+            }
+        }
+        if (!found_x) {
+            // Mirrors host sampled_backend_has_probs requiring cur_p.selected >= 0; falls back to id-match.
+            if (x == d) {
+                ++acc;
+                continue;
+            }
+            anchor  = x;
+            stopped = true;
+            break;
+        }
+
+        bool accepted = (x == d);
+        if (!accepted && p_d > 0.0 && q_d > 0.0 && p_d < 1.0) {
+            const double ratio = p_d / q_d;
+            const double a     = ratio < 1.0 ? ratio : 1.0;
+            const double r     = (a - p_d) / (1.0 - p_d);
+            if (r > 0.0) {
+                const double u = (draw_idx <= n_draft) ? u_draws[draw_idx++] : 1.0;
+                if (u < r) {
+                    accepted = true;
+                }
+            }
+        }
+
+        if (accepted) {
+            ++acc;
+            continue;
+        }
+
+        // Rejected: sample replacement token from normalized residual (p - q)_+.
+        double total = 0.0;
+        for (int32_t k = 0; k < p_k; ++k) {
+            const double pk   = (double) p_pr_row[k];
+            const double qk   = ggml_mtp_ahead_q_of(q_id_row, q_pr_row, qn, p_id_row[k]);
+            const double mass = pk > qk ? (pk - qk) : 0.0;
+            total += mass;
+        }
+
+        int32_t repl = x;
+        if (total > 0.0) {
+            const double u      = (draw_idx <= n_draft) ? u_draws[draw_idx++] : 0.0;
+            const double target = u * total;
+            double run = 0.0;
+            for (int32_t k = 0; k < p_k; ++k) {
+                const double pk   = (double) p_pr_row[k];
+                const double qk   = ggml_mtp_ahead_q_of(q_id_row, q_pr_row, qn, p_id_row[k]);
+                const double mass = pk > qk ? (pk - qk) : 0.0;
+                run += mass;
+                if (run >= target) {
+                    repl = p_id_row[k];
+                    break;
+                }
+            }
+        }
+        anchor  = repl;
+        stopped = true;
+        break;
+    }
+
+    if (!stopped) {
+        anchor = verify_ids[n_draft];
+    }
+
     const bool ok = (anchor >= 0 && anchor < n_vocab);
     if (!ok) {
         anchor = 0;

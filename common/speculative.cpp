@@ -348,6 +348,10 @@ struct common_speculative_impl {
     virtual bool draft_ahead_enabled() const { return false; }
     virtual bool draft_ahead_arm_verify(llama_seq_id /*seq_id*/, llama_pos /*base_pos*/, llama_token /*tok_0*/,
             const llama_token * /*draft_ids*/, int32_t /*n_draft*/) { return false; }
+    virtual bool draft_ahead_arm_verify_pq(llama_seq_id seq_id, llama_pos base_pos, llama_token tok_0,
+            const llama_token * draft_ids, int32_t n_draft, const struct ggml_mtp_ahead_pq_input * /*pq_in*/) {
+        return draft_ahead_arm_verify(seq_id, base_pos, tok_0, draft_ids, n_draft);
+    }
     virtual bool draft_ahead_launch() { return false; }
     virtual void draft_ahead_invalidate(int32_t /*miss_reason*/) {}
     virtual bool can_pipe_process(int32_t /*n_tokens*/) const { return false; }
@@ -4709,11 +4713,17 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
 
     bool draft_ahead_arm_verify(llama_seq_id seq_id, llama_pos base_pos, llama_token tok_0,
             const llama_token * draft_ids, int32_t n_draft) override {
+        return draft_ahead_arm_verify_pq(seq_id, base_pos, tok_0, draft_ids, n_draft, nullptr);
+    }
+
+    bool draft_ahead_arm_verify_pq(llama_seq_id seq_id, llama_pos base_pos, llama_token tok_0,
+            const llama_token * draft_ids, int32_t n_draft,
+            const struct ggml_mtp_ahead_pq_input * pq_in) override {
         if (!draft_ahead_enabled() || !ahead_fallback.empty() || !defer.tok.empty() ||
                 llama_mtp_ahead_in_flight(params.ctx_dft)) {
             return false;
         }
-        return llama_mtp_ahead_arm_verify(params.ctx_tgt, seq_id, base_pos, tok_0, draft_ids, n_draft);
+        return llama_mtp_ahead_arm_verify_pq(params.ctx_tgt, seq_id, base_pos, tok_0, draft_ids, n_draft, pq_in);
     }
 
     bool draft_ahead_launch() override {
@@ -10048,6 +10058,15 @@ bool common_speculative_draft_ahead_arm_verify(common_speculative * spec, llama_
         return false;
     }
     return spec->impls[0]->draft_ahead_arm_verify(seq_id, base_pos, tok_0, draft_ids, n_draft);
+}
+
+bool common_speculative_draft_ahead_arm_verify_pq(common_speculative * spec, llama_seq_id seq_id, llama_pos base_pos,
+        llama_token tok_0, const llama_token * draft_ids, int32_t n_draft,
+        const struct ggml_mtp_ahead_pq_input * pq_in) {
+    if (!spec || spec->impls.size() != 1) {
+        return false;
+    }
+    return spec->impls[0]->draft_ahead_arm_verify_pq(seq_id, base_pos, tok_0, draft_ids, n_draft, pq_in);
 }
 
 bool common_speculative_draft_ahead_launch(common_speculative * spec) {

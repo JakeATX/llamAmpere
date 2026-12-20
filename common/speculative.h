@@ -199,9 +199,13 @@ bool common_speculative_ingraph_ckpt_state(const common_speculative * spec, llam
         std::vector<uint8_t> & data);
 
 // GPU Tail Speculative Draft-Ahead (LLAMA_MTP_DRAFT_AHEAD=1, default OFF)
+struct ggml_mtp_ahead_pq_input;
 bool common_speculative_draft_ahead_enabled(const common_speculative * spec);
 bool common_speculative_draft_ahead_arm_verify(common_speculative * spec, llama_seq_id seq_id, llama_pos base_pos,
         llama_token tok_0, const llama_token * draft_ids, int32_t n_draft);
+bool common_speculative_draft_ahead_arm_verify_pq(common_speculative * spec, llama_seq_id seq_id, llama_pos base_pos,
+        llama_token tok_0, const llama_token * draft_ids, int32_t n_draft,
+        const struct ggml_mtp_ahead_pq_input * pq_in);
 bool common_speculative_draft_ahead_launch(common_speculative * spec);
 void common_speculative_draft_ahead_invalidate(common_speculative * spec, int32_t miss_reason);
 

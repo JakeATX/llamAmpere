@@ -35,18 +35,21 @@ void ggml_backend_cuda_mtp_draft_ahead_unmap_host(
 //     directly on device using the device-computed accepted_count (zero host sync).
 
 bool ggml_backend_cuda_mtp_draft_ahead_prep(
-        ggml_backend_t                backend_dft,
-        const ggml_mtp_ahead_params * params,
-        const int32_t *               d_verify_ids,
-        const float *                 d_verify_h,
-        const float *                 d_carry_h,
-        const void *                  tok_embd_ptr,
-        bool                          tok_embd_is_host,
-        ggml_tensor *                 t_dst_tokens,
-        ggml_tensor *                 t_dst_embd,
-        ggml_tensor *                 t_dst_h,
-        ggml_tensor *                 t_dst_mask,
-        ggml_mtp_ahead_meta *         d_meta,
-        ggml_mtp_ahead_meta *         h_meta_pinned);
+        ggml_backend_t                    backend_dft,
+        const ggml_mtp_ahead_params *     params,
+        const int32_t *                   d_verify_ids,
+        const float *                     d_verify_h,
+        const float *                     d_carry_h,
+        const void *                      tok_embd_ptr,
+        bool                              tok_embd_is_host,
+        ggml_tensor *                     t_dst_tokens,
+        ggml_tensor *                     t_dst_embd,
+        ggml_tensor *                     t_dst_h,
+        ggml_tensor *                     t_dst_mask,
+        ggml_mtp_ahead_meta *             d_meta,
+        ggml_mtp_ahead_meta *             h_meta_pinned,
+        const float *                     d_verify_p_probs,
+        const int32_t *                   d_verify_p_cands,
+        const ggml_mtp_ahead_pq_input *   d_pq);
 
 int64_t ggml_cuda_mtp_draft_ahead_launch_count();

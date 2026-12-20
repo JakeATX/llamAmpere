@@ -342,6 +342,9 @@ static __global__ void k_mtp_ahead_prep(
         const float * __restrict__ d_verify_h,
         const float * __restrict__ d_carry_h,
         const uint8_t * __restrict__ d_tok_embd,
+        const float * __restrict__ d_verify_p_probs,
+        const int32_t * __restrict__ d_verify_p_cands,
+        const ggml_mtp_ahead_pq_input * __restrict__ d_pq,
         int32_t * __restrict__ dst_tokens,
         float * __restrict__ dst_embd,
         float * __restrict__ dst_h,
@@ -355,8 +358,14 @@ static __global__ void k_mtp_ahead_prep(
     if (threadIdx.x == 0) {
         int32_t acc    = 0;
         int32_t anchor = 0;
-        const bool ok = ggml_mtp_ahead_compute_accept(
-                d_verify_ids, params.draft_ids, n_draft, params.n_vocab, acc, anchor);
+        const bool ok = (d_pq != nullptr && d_pq->enabled != 0 &&
+                         d_verify_p_probs != nullptr && d_verify_p_cands != nullptr)
+                ? ggml_mtp_ahead_compute_accept_pq(
+                        d_verify_ids, d_verify_p_probs, d_verify_p_cands, d_pq->p_k,
+                        params.draft_ids, d_pq->q_len, &d_pq->q_ids[0][0], &d_pq->q_probs[0][0],
+                        d_pq->u_draws, n_draft, params.n_vocab, acc, anchor)
+                : ggml_mtp_ahead_compute_accept(
+                        d_verify_ids, params.draft_ids, n_draft, params.n_vocab, acc, anchor);
 
         s_acc = acc;
 
@@ -496,19 +505,22 @@ static __global__ void k_mtp_ahead_fill_mask(
 }
 
 bool ggml_backend_cuda_mtp_draft_ahead_prep(
-        ggml_backend_t                backend_dft,
-        const ggml_mtp_ahead_params * params,
-        const int32_t *               d_verify_ids,
-        const float *                 d_verify_h,
-        const float *                 d_carry_h,
-        const void *                  tok_embd_ptr,
-        bool                          tok_embd_is_host,
-        ggml_tensor *                 t_dst_tokens,
-        ggml_tensor *                 t_dst_embd,
-        ggml_tensor *                 t_dst_h,
-        ggml_tensor *                 t_dst_mask,
-        ggml_mtp_ahead_meta *         d_meta,
-        ggml_mtp_ahead_meta *         h_meta_pinned) {
+        ggml_backend_t                    backend_dft,
+        const ggml_mtp_ahead_params *     params,
+        const int32_t *                   d_verify_ids,
+        const float *                     d_verify_h,
+        const float *                     d_carry_h,
+        const void *                      tok_embd_ptr,
+        bool                              tok_embd_is_host,
+        ggml_tensor *                     t_dst_tokens,
+        ggml_tensor *                     t_dst_embd,
+        ggml_tensor *                     t_dst_h,
+        ggml_tensor *                     t_dst_mask,
+        ggml_mtp_ahead_meta *             d_meta,
+        ggml_mtp_ahead_meta *             h_meta_pinned,
+        const float *                     d_verify_p_probs,
+        const int32_t *                   d_verify_p_cands,
+        const ggml_mtp_ahead_pq_input *   d_pq) {
     if (!backend_dft || !ggml_backend_is_cuda(backend_dft) || !params ||
             !d_verify_ids || !d_verify_h || !d_carry_h ||
             !t_dst_h || !t_dst_h->data || t_dst_h->type != GGML_TYPE_F32 ||
@@ -571,6 +583,9 @@ bool ggml_backend_cuda_mtp_draft_ahead_prep(
             d_verify_h,
             d_carry_h,
             d_tok_embd,
+            d_verify_p_probs,
+            d_verify_p_cands,
+            d_pq,
             dst_tokens,
             dst_embd,
             (float *) t_dst_h->data,
