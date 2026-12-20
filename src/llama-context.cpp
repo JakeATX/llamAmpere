@@ -24850,6 +24850,14 @@ void llama_set_embeddings_nextn(llama_context * ctx, bool value, bool masked) {
     ctx->set_embeddings_nextn(value, masked);
 }
 
+void llama_set_pos_jump_ok(llama_context * ctx, bool ok) {
+    ctx->set_pos_jump_ok(ok);
+}
+
+void llama_context::set_pos_jump_ok(bool ok) {
+    balloc->set_pos_jump_ok(ok);
+}
+
 bool llama_set_embeddings_nextn_dev(llama_context * ctx, bool value) {
     return ctx->set_embeddings_nextn_dev(value);
 }

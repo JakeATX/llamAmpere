@@ -445,7 +445,12 @@ bool llama_batch_allocr::init(
                 bool ok = true;
 
                 if (seq_pos_min(s) != p0 + 1) {
-                    ok = false;
+                    // a drafter that skipped a media span (llama_set_pos_jump_ok) continues past the gap
+                    ok = pos_jump_ok && seq_pos_min(s) > p0 + 1;
+                    if (ok) {
+                        LLAMA_LOG_DEBUG("%s: seq %d continues at %d past a gap after %d (media span not in this cache)\n",
+                                __func__, s, seq_pos_min(s), p0);
+                    }
                 }
 
                 if (!ok) {
