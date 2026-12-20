@@ -38,7 +38,7 @@ int main() {
     CHECK(host_buft);
     ggml_backend_reg_t reg = ggml_backend_dev_backend_reg(dev);
     auto pf_bind = (void (*)(void *, void *)) ggml_backend_reg_get_proc_address(reg, "ggml_backend_cuda_moe_og_pf_bind");
-    auto host_alias = (void * (*)(ggml_backend_t, void *, size_t)) ggml_backend_reg_get_proc_address(reg, "ggml_backend_cuda_moe_og_host_alias");
+    auto host_alias = (void * (*)(ggml_backend_t, void *, size_t)) ggml_backend_reg_get_proc_address(reg, GGML_MOE_OG_HOST_ALIAS);
     CHECK(pf_bind && host_alias);
 
     ggml_backend_buffer_t buf_ring = ggml_backend_buft_alloc_buffer(host_buft, sizeof(ggml_moe_og_ring));

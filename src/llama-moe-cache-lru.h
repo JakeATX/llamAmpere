@@ -64,6 +64,12 @@ struct moe_cache_lru {
     std::vector<uint32_t> busy;
     uint32_t busy_gen = 0;
 
+    // [XBYTE] read-only: whether expert e of layer il is resident (no LRU, CRF, clock or slot change)
+    bool resident(int32_t il, int32_t e) const {
+        return il >= 0 && (size_t) il < slot_map.size() && slot_map[il] != nullptr && e >= 0 && e < n_expert &&
+               slot_map[il][e] < n_slots;
+    }
+
     void init(int32_t n_layer, int32_t n_expert, int32_t n_slots) {
         GGML_ASSERT(n_class == (int) std::log2(1.0f/(1.0f - std::exp2(-1.0f/crf_half_life))) + 1);
         this->n_expert = n_expert;

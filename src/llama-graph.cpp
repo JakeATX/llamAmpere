@@ -4363,6 +4363,9 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
     const bool shared_bank = moe_bucket.on() && moe_cache && moe_cache->og_nano_enabled() &&
             llama_moe_bucket_shared_bank(moe_cache->get_experts(moe_bucket.down[0]), moe_cache->get_experts(moe_bucket.down[1]));
     if (moe_overlap) {
+        const bool allow_early_og_skip = moe_cache != nullptr && moe_cache->og_skip_enabled() && moe_cache->ssd_skip_enabled() &&
+                !cparams.embeddings && !weight_before_ffn && down_exps_b == nullptr &&
+                n_tokens >= 1 && n_tokens <= 8 && n_outputs == n_tokens && weights != nullptr;
         if (moe_bucket.on()) {
             for (int s = 0; s < 2; ++s) {
                 early_ids[s] = llama_moe_bucket_remap_ids(ctx0, moe_bucket.map[s], selected_experts, n_expert);
@@ -4370,11 +4373,12 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
                     continue;
                 }
                 early_slots[s] = build_moe_cache_slots(early_ids[s], moe_bucket.up[s], moe_bucket.gate[s],
-                        moe_bucket.down[s], moe_bucket.gate_up[s], false, il, nullptr, false, true).slots;
+                        moe_bucket.down[s], moe_bucket.gate_up[s], false, il,
+                        allow_early_og_skip ? weights : nullptr, allow_early_og_skip, true).slots;
             }
         } else {
             early_slots[0] = build_moe_cache_slots(selected_experts, up_exps, gate_exps, down_exps, gate_up_exps,
-                    false, il, nullptr, false, true).slots;
+                    false, il, allow_early_og_skip ? weights : nullptr, allow_early_og_skip, true).slots;
         }
         moe_overlap();
         moe_overlap = {};
@@ -4396,6 +4400,7 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
                     !moe_defer_reduce && moe_weights_override == nullptr && res->get_b1_ffn_phase() == 0);
         ggml_tensor * bucket_out[2] = {};
         bool          bucket_ep2[2] = { false, false };
+        moe_ssd_skip_weights = (down_exps_b == nullptr) ? weights : nullptr;
         for (int s = 0; s < 2; ++s) {
             ggml_tensor * b_ids = early_ids[s] ? early_ids[s] : llama_moe_bucket_remap_ids(ctx0, bucket.map[s], selected_experts, n_expert);
             moe_bucket_slots = early_slots[s];
@@ -4416,6 +4421,7 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
                 ggml_build_forward_expand(gf, bucket_out[0]);
             }
         }
+        moe_ssd_skip_weights = nullptr;
         auto tag_ep_partial = [&](ggml_tensor * t) {
             cb(t, "ep_partial", il);
             if (strncmp(t->name, "ep_partial", 10) != 0) {
@@ -4709,14 +4715,16 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
     }
     ggml_tensor * stream_slots = stream_ok ? build_moe_stream_slots(selected_experts, il) : nullptr;
     moe_stream_il = stream_slots ? il : -1;
+    ggml_tensor * ssd_w = weights != nullptr ? weights :
+        (moe_cache != nullptr && moe_cache->og_skip_enabled() ? moe_ssd_skip_weights : nullptr);
     const bool allow_ssd_skip = moe_cache != nullptr && moe_cache->ssd_skip_enabled() &&
-        !cparams.embeddings && !weight_before_ffn &&
-        n_tokens >= 1 && n_tokens <= 8 && n_outputs == n_tokens && weights != nullptr;
+        !cparams.embeddings && !weight_before_ffn && down_exps_b == nullptr &&
+        n_tokens >= 1 && n_tokens <= 8 && n_outputs == n_tokens && ssd_w != nullptr;
     ggml_tensor * ready = moe_bucket_slots ? moe_bucket_slots : early_slots[0];
     moe_bucket_slots = nullptr;
     const llm_graph_moe_cache_slots cache = ready ? llm_graph_moe_cache_slots{ ready, nullptr } : stream_slots ? llm_graph_moe_cache_slots{ stream_slots, nullptr } :
         build_moe_cache_slots(selected_experts, up_exps, gate_exps, down_exps, gate_up_exps, can_cpu_share, il,
-                weights, allow_ssd_skip);
+                ssd_w, allow_ssd_skip);
 
     // [EP2] Uncached large-batch expert-parallel path (e.g. prompt chunks where cache.slots == nullptr):
     // mask selected_experts on GPU via the static per-card pass map (GPU 0: even, GPU 1: odd, peer = -1)
@@ -5382,9 +5390,33 @@ llm_graph_moe_cache_slots llm_graph_context::build_moe_cache_slots(
         if (want_verify) {
             res->moe_verify_fallback_layers++;
         }
-        // fork (ONEGRAPH skip): the router weights, flat in the ids' order, when the device skip is on (flag off: nullptr, graph unchanged)
-        ggml_tensor * og_w = (allow_ssd_skip && weights != nullptr && moe_cache->og_skip_enabled() && weights->type == GGML_TYPE_F32 &&
-                ggml_nelements(weights) == ggml_nelements(ids_2d))
+        // fork (ONEGRAPH skip): the router weights, flat in the ids' order, when the device skip is on (flag off: nullptr, graph unchanged).
+        // Gate out projections whose kernels do not tolerate negative (-1) masked IDs (native TQ4_1S / TQ3_1S) or have expert LoRA.
+        bool og_skip_safe = allow_ssd_skip && weights != nullptr && moe_cache->og_skip_enabled() && weights->type == GGML_TYPE_F32 &&
+                ggml_nelements(weights) == ggml_nelements(ids_2d);
+        if (og_skip_safe) {
+            for (const ggml_tensor * w : { up_exps, gate_exps, down_exps, gate_up_exps }) {
+                if (!w) {
+                    continue;
+                }
+                if (w->type == GGML_TYPE_TQ4_1S || w->type == GGML_TYPE_TQ3_1S) {
+                    og_skip_safe = false;
+                    break;
+                }
+                if (loras) {
+                    for (const auto & lora : *loras) {
+                        if (lora.first != nullptr && lora.first->has_weight(w)) {
+                            og_skip_safe = false;
+                            break;
+                        }
+                    }
+                }
+                if (!og_skip_safe) {
+                    break;
+                }
+            }
+        }
+        ggml_tensor * og_w = og_skip_safe
             ? ggml_reshape_1d(ctx0, ggml_is_contiguous(weights) ? weights : ggml_cont(ctx0, weights), ggml_nelements(weights)) : nullptr; // no copy when already contiguous
         if (ggml_tensor * og = moe_cache->og_slots(ctx0, og_ids, cache_il, selected_experts->ne[1], selected_experts->ne[0], og_w)) {
             if (moe_cache->needs_bucket_order(il)) {
