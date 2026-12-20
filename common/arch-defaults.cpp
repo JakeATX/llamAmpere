@@ -191,7 +191,7 @@ R"ARCHJSON(
       "name": "Mistral 5 NemoChonk (Nano, Flash)",
       "arch": ["nemochonk"],
       "ub": {"ladder": true, "ceiling_24g": 4096, "needs_ctx": false, "batch_24g": 0,
-             "why": "with --no-op-offload (moe_boot_rows_cap) or LLAMA_NANO_B1_PREFILL=1 (nano_b1_cap), permanent MoE cache reserve stays capped at 512 rows while dynamic ub runs up to 4096; default op-offload without B1 keeps the 1024 cap so decode expert cache is preserved"},
+             "why": "with --no-op-offload (moe_boot_rows_cap) or default-ON LLAMA_NANO_B1_PREFILL (nano_b1_cap), permanent MoE cache reserve stays capped at 512 rows while dynamic ub runs up to 4096; disabling B1 (=0 or LLAMA_DEFAULTS=legacy) with op-offload keeps the 1024 cap so decode expert cache is preserved"},
       "lean_prompt": {"24g": "auto", "small": "auto",
              "why": "auto = the engine's free-MiB rule"},
       "kv": {"type_k": "sjkvarn4", "type_v": "sjkvarn4", "why": "Jake 12-17: KV is SJ-KVaRN 4/4 on every NemoChonk target (indexer keys Q8_0 in code)"},
@@ -205,8 +205,12 @@ R"ARCHJSON(
         {"env": "LLAMA_GRAMMAR_SHARED_RULES", "off": "0", "why": "share immutable grammar rules across clones (29.7 -> 2.6 us, exact; =0 or LLAMA_DEFAULTS=legacy off)"},
         {"env": "LLAMA_NANO_MMID2",           "off": "0", "why": "sm_86 UP-only MXFP4/AIF25_V3 routed-expert decode kernel (LARGE=false, AIF25_MAX_N=5, +2.14..+2.21% bit-exact; =0 or LLAMA_DEFAULTS=legacy off)"},
         {"env": "LLAMA_MOE_OG_EARLY_DEMAND",  "off": "0", "why": "1-GPU ONEGRAPH exact early demand overlap behind attention (+4.31 warm / +5.44 cold tok/s bit-exact; =0 or LLAMA_DEFAULTS=legacy off)"},
-        {"env": "LLAMA_NANO_MTP_NARROW",      "off": "0", "why": "1-slot MTP catch-up stores K/V + indexer keys only (F16 + SJ-KVaRN 4/4, +0.56 tok/s decode +2.0% prefill bit-exact; =0 or LLAMA_DEFAULTS=legacy off)"},
-        {"env": "LLAMA_SPEC_VGRAPH",          "off": "0", "why": "1-slot per-width verify graph plan reuse (+0.9% decode, >=16 GiB GPU; =0 or LLAMA_DEFAULTS=legacy off)"}
+        {"env": "LLAMA_NANO_MTP_NARROW",          "off": "0", "why": "1-slot MTP catch-up stores K/V + indexer keys only (F16 + SJ-KVaRN 4/4, +0.56 tok/s decode +2.0% prefill bit-exact; =0 or LLAMA_DEFAULTS=legacy off)"},
+        {"env": "LLAMA_SPEC_VGRAPH",              "off": "0", "why": "1-slot per-width verify graph plan reuse (+0.9% decode, >=16 GiB GPU; =0 or LLAMA_DEFAULTS=legacy off)"},
+        {"env": "GGML_CUDA_ROUTER_EPILOGUE_FUSE", "off": "0", "why": "single-launch fused sigmoid-MoE router epilogue (+2.0..+3.2% decode, 0.000000 KLD drift; =0 or LLAMA_DEFAULTS=legacy off)"},
+        {"env": "LLAMA_NANO_MMID_DOWN",           "off": "0", "why": "sm_86 large-K MXFP4 routed-expert down-proj decode kernel (+1.5..+1.6% decode, bit-exact n=1..7; =0 or LLAMA_DEFAULTS=legacy off)"},
+        {"env": "LLAMA_NANO_B1_PREFILL",          "off": "0", "why": "Nano layer-major prefill (+190% 98K prefill, preserves decode MoE cache at ub 4096; =0 or LLAMA_DEFAULTS=legacy off)"},
+        {"env": "LLAMA_NANO_IDX_PREFILL",         "off": "0", "why": "DSA prefill-only (n_tok_s > 16) causal mrange + sub-tiled packed mask + radix top-2048 (0.00e+00 NMSE; =0 or LLAMA_DEFAULTS=legacy off)"}
       ],
       "apply_env": [
         {"env": "GGML_CUDA_TOPK_TIE_KEY",     "value": "1",     "why": "tie-stable large-k selector: the top-2048 token selection of the sparse-attention layers must not flip on ties between runs (=0 kill switch)"},

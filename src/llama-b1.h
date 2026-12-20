@@ -13,6 +13,7 @@
 #include "ggml.h"
 #include "ggml-backend.h"
 #include "ggml-cpp.h"
+#include "ggml-defaults.h"
 
 #include <algorithm>
 #include <atomic>
@@ -28,6 +29,7 @@
 
 #include "llama-model.h"
 
+struct llama_cparams;
 struct llm_b1_ffn;
 
 struct llama_b1_stats {
@@ -89,11 +91,43 @@ public:
     bool ok() const { return init_ok; }
     bool has_plan() const { return !steps.empty() || fresh_buf != nullptr || carry_host_buf != nullptr; }
 
-    // Opt-in layer-major prefill for LLM_ARCH_NEMOCHONK (LLAMA_NANO_B1_PREFILL=1, default OFF).
+    // Layer-major prefill for Nano (default ON; LLAMA_NANO_B1_PREFILL=0 or LLAMA_DEFAULTS=legacy disables).
     static bool nano_prefill_enabled() {
         const char * value = std::getenv("LLAMA_NANO_B1_PREFILL");
-        return value && *value && std::atoll(value) != 0;
+        if (value && *value) {
+            return std::atoll(value) != 0;
+        }
+        return !ggml_defaults_legacy();
     }
+    static bool nano_model_single_gpu(const llama_model & model) {
+        if (model.n_gpu_layers() == 0 || model.split_mode() == LLAMA_SPLIT_MODE_TENSOR ||
+                model.n_layer_loop_slots > 0) {
+            return false;
+        }
+        int n_gpu = 0;
+        for (const auto & d : model.devices) {
+            if (d.dev != nullptr && ggml_backend_dev_type(d.dev) == GGML_BACKEND_DEVICE_TYPE_GPU) {
+                ++n_gpu;
+            }
+        }
+        return n_gpu == 1;
+    }
+    static bool nano_prefill_eligible_raw(
+            bool is_nano, bool single_gpu, bool has_host_experts,
+            bool op_offload, llama_context_type ctx_type, bool causal_attn,
+            bool embeddings, bool training, uint32_t n_seq_max) {
+        return nano_prefill_enabled() &&
+               is_nano &&
+               single_gpu &&
+               has_host_experts &&
+               op_offload &&
+               ctx_type == LLAMA_CONTEXT_TYPE_DEFAULT &&
+               causal_attn &&
+               !embeddings &&
+               !training &&
+               n_seq_max <= 1;
+    }
+    static bool nano_prefill_eligible(const llama_model & model, const llama_cparams & cparams);
     static int64_t nano_min_tokens() {
         const char * value = std::getenv("LLAMA_NANO_B1_MIN_TOKENS");
         const int64_t v = value && *value ? std::atoll(value) : 512;

@@ -2813,11 +2813,7 @@ llama_context::llama_context(const llama_model & model, llama_context_params par
         // S34d, SJ-KVaRN 4/4, --no-op-offload, ub 512, RTX 3090 capped at 7,168/9,216/11,264 MiB (INKSMALL2).
         // One GPU only; the main context only. Kill switch: LLAMA_MOE_CACHE_AUTO=0 (cache stays off, as before).
         // fork (INKSTREAM): Inkling / Qwen4 with host experts boots at 512 rows whatever -ub is (see the streamer below)
-        nano_b1_cap = model.arch == LLM_ARCH_NEMOCHONK && llama_b1::nano_prefill_enabled() &&
-                cparams.op_offload && llama_moe_cache_host_expert_bytes(model) > 0 &&
-                cparams.n_ubatch > 512 && cparams.ctx_type == LLAMA_CONTEXT_TYPE_DEFAULT &&
-                cparams.causal_attn && !cparams.embeddings && !cparams.training &&
-                model.split_mode() != LLAMA_SPLIT_MODE_TENSOR;
+        nano_b1_cap = llama_b1::nano_prefill_eligible(model, cparams) && cparams.n_ubatch > 512;
         ink_rows_cap = (((model.arch == LLM_ARCH_INKLING2 || model.arch == LLM_ARCH_INKLING2_LOOP) && !cparams.op_offload) ||
                         (model.arch == LLM_ARCH_QWEN4EXP && llama_moe_cache_host_expert_bytes(model) > 0 && llama_ink_stream::wanted(model))) &&
                 dynamic_ubatch && cparams.n_ubatch > 512 && cparams.ctx_type == LLAMA_CONTEXT_TYPE_DEFAULT &&
@@ -5393,7 +5389,7 @@ static bool llama_q4_mtp_ub_enabled(const llama_model & model) {
     return !(env && strcmp(env, "0") == 0);
 }
 static int64_t llama_b1_min_tokens(const llama_model & model) {
-    if (model.arch == LLM_ARCH_NEMOCHONK && llama_b1::nano_prefill_enabled()) {
+    if (llama_arch_is_nano(model.arch, model.hparams.indexer_n_head) && llama_b1::nano_prefill_enabled()) {
         return llama_b1::nano_min_tokens();
     }
     const char * env = getenv("LLAMA_B1_MIN_TOKENS");
@@ -5535,11 +5531,12 @@ void llama_context::sched_reserve(bool suspend_prompt_cache) {
             if (!is_rotate) {
                 sched_reserve_ubfit = true;
             }
-        } else if (ubdefault && dynamic_ubatch && cparams.ctx_type == LLAMA_CONTEXT_TYPE_MTP &&
-                compute_peer != nullptr && compute_peer->sched_reserve_ubfit &&
-                compute_peer->sched_reserve_tokens > 0) {
-            // Match the donor's dynamic-ub boot reserve so MTP shares donor_arena instead of allocating a
-            // full n_ubatch private compute buffer on top of a tight auto-fit budget (e.g. 24dense).
+        } else if (cparams.ctx_type == LLAMA_CONTEXT_TYPE_MTP && compute_peer != nullptr &&
+                compute_peer->sched_reserve_tokens > 0 &&
+                (compute_peer->nano_b1_cap || (ubdefault && dynamic_ubatch && compute_peer->sched_reserve_ubfit))) {
+            // Match the donor's boot reserve (dynamic-ub ubfit or Nano B1 decode-sized boot reserve) so MTP shares
+            // donor_arena instead of allocating a full n_ubatch private compute buffer (e.g. 2.6 GiB at ub 4096
+            // with LLAMA_NANO_IDX_PREFILL=0) on top of a tight auto-fit / MoE-cache budget.
             sched_reserve_tokens = std::min(cparams.n_ubatch, compute_peer->sched_reserve_tokens);
         }
     }
@@ -10789,6 +10786,10 @@ bool llama_context_og_active(const struct llama_context * ctx) {
     return ctx != nullptr && ctx->og_active();
 }
 
+bool llama_context_nano_b1_eligible(const struct llama_context * ctx) {
+    return ctx != nullptr && llama_b1::nano_prefill_eligible(ctx->get_model(), ctx->get_cparams());
+}
+
 void llama_context::og_check_result() {
     if (moe_cache) {
         moe_cache->og_check_result();
@@ -12740,6 +12741,13 @@ bool llama_context::prompt_buffers_resize(uint32_t n_tokens, const llama_batch_e
         // allocating a larger private compute buffer when ub_fit_rows stepped the target down.
         rows = std::min(rows, compute_peer->sched_reserve_tokens);
     }
+    if (cparams.ctx_type == LLAMA_CONTEXT_TYPE_MTP && compute_peer != nullptr && compute_peer->nano_b1_cap &&
+            compute_peer->moe_cache != nullptr && compute_peer->decode_phase != LLAMA_DECODE_PHASE_GENERATION) {
+        // Target's full decode MoE cache owns VRAM while donor compute stays decode-sized under Nano B1;
+        // keep MTP catch-up chunks bounded (matching target's nano_b1_cap normal-path cap) so disabling
+        // LLAMA_NANO_IDX_PREFILL=0 never asks for a multi-GiB private DSA reserve at ub 4096.
+        rows = std::min(rows, 256u);
+    }
     if (cparams.ctx_type == LLAMA_CONTEXT_TYPE_MTP && compute_peer != nullptr && compute_peer->ub_loan_active &&
             compute_peer->ub_peer_rows > 0) {
         // fork (UBPEER): while the target's compute is in the KV-tail loan this helper runs on its own buffer, which the
@@ -12818,9 +12826,8 @@ bool llama_context::prompt_buffers_resize(uint32_t n_tokens, const llama_batch_e
     }
     const char * layer_reserve = getenv("LLAMA_B1_LAYER_RESERVE");
     const char * layer_major = getenv("LLAMA_B1");
-    const bool nano_b1_layer_reserve = model.arch == LLM_ARCH_NEMOCHONK && llama_b1::nano_prefill_enabled() &&
-            cparams.op_offload && llama_moe_cache_host_expert_bytes(model) > 0 &&
-            model.split_mode() != LLAMA_SPLIT_MODE_TENSOR && !(b1_tried && !b1) &&
+    const bool nano_b1_layer_reserve = llama_b1::nano_prefill_eligible(model, cparams) &&
+            !(b1_tried && !b1) &&
             (int64_t) n_tokens >= llama_b1::nano_min_tokens();
     if (one_gpu && !ink_armed && !b1_ffn_scratch_active && alone &&
             cparams.ctx_type == LLAMA_CONTEXT_TYPE_DEFAULT && loras->empty() &&
@@ -15330,7 +15337,7 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
     // [B1] layer-major prefill: plan the call and apply every ubatch up front, or give lent experts back first
     int b1_mode = b1_prepare(mctx.get(), batch_inp, n_tokens_all, n_outputs_all);
     while (b1_mode == 2 || b1_mode == 3) {
-        const bool nano_retry = model.arch == LLM_ARCH_NEMOCHONK && llama_b1::nano_prefill_enabled();
+        const bool nano_retry = llama_b1::nano_prefill_eligible(model, cparams);
         const uint32_t smaller = b1_mode == 3 ?
             llama_b1::smaller_tail_ubatch(std::min(turn_ubatch, n_tokens_all)) :
             (nano_retry ? llama_b1::smaller_nano_ubatch(std::min(turn_ubatch, n_tokens_all)) : llama_b1::smaller_ubatch(turn_ubatch));
@@ -17549,7 +17556,7 @@ bool llama_context::b1_reserve_legacy_layers(const std::vector<uint32_t> & sizes
 }
 
 int llama_context::b1_prepare(llama_memory_context_i * mctx, const llama_batch_ext & batch_inp, uint32_t n_tokens_all, int64_t n_outputs_all) {
-    const bool nano_b1_want = model.arch == LLM_ARCH_NEMOCHONK && llama_b1::nano_prefill_enabled();
+    const bool nano_b1_want = llama_b1::nano_prefill_eligible(model, cparams);
     if (!b1_tried) {
         b1_tried = true;
         b1_env   = b1_ctx_env("LLAMA_B1", 0) != 0 || nano_b1_want;
@@ -17568,7 +17575,7 @@ int llama_context::b1_prepare(llama_memory_context_i * mctx, const llama_batch_e
                 }
             }
             if (model.arch != LLM_ARCH_QWEN4EXP && !nano_b1_want) {
-                why = "only qwen4exp (LLAMA_B1=1) and nemochonk (LLAMA_NANO_B1_PREFILL=1) build layer-range graphs";
+                why = "only qwen4exp (LLAMA_B1=1) and Nano (LLAMA_NANO_B1_PREFILL) build layer-range graphs";
             } else if (cparams.ctx_type != LLAMA_CONTEXT_TYPE_DEFAULT) {
                 why = "this is a draft (MTP) context; only the main context reads prompts layer-major";
             } else if (n_gpu != 1) {

@@ -3631,13 +3631,14 @@ common_init_result::common_init_result(common_params & params, bool model_only, 
     if (nano_ub_policy_ok && !nano_ub_env_invalid && cparams.ctx_type == LLAMA_CONTEXT_TYPE_DEFAULT && params.n_gpu_layers != 0 && llama_model_is_nano(model) &&
             llama_model_host_expert_bytes(model) > 0) {
         // Lifting the dynamic ub ceiling above 1024 only avoids permanent decode MoE cache loss when either
-        // moe_boot_rows_cap (--no-op-offload) or nano_b1_cap (LLAMA_NANO_B1_PREFILL=1) caps the permanent reserve
-        // at 512 rows. With default op-offload (or LLAMA_MOE_BOOT_ROWS_CAP=0 / LLAMA_DEFAULTS=legacy) without B1,
-        // keep the 1024 ceiling cut so ~5.8 GiB of decode expert cache is preserved (LLAMA_NANO_UB_DEFAULT=0 off).
+        // moe_boot_rows_cap (--no-op-offload) or nano_b1_cap (LLAMA_NANO_B1_PREFILL, default ON) caps the permanent reserve
+        // at 512 rows. With default op-offload when B1 is disabled (LLAMA_NANO_B1_PREFILL=0 / LLAMA_DEFAULTS=legacy)
+        // or LLAMA_MOE_BOOT_ROWS_CAP=0 without B1, keep the 1024 ceiling cut so ~5.8 GiB of decode expert cache is preserved
+        // (LLAMA_NANO_UB_DEFAULT=0 off).
         const char * nub = getenv("LLAMA_NANO_UB_DEFAULT");
         const bool nano_off = nub && nub[0] && atoi(nub) == 0; // exact rollback: the whole Nano post-load adjustment is off, ceilings included
-        const char * nano_b1_env = getenv("LLAMA_NANO_B1_PREFILL");
-        const bool nano_b1_on = cparams.op_offload && nano_b1_env && nano_b1_env[0] && atoi(nano_b1_env) != 0;
+        const bool nano_b1_on = llama_model_nano_b1_eligible(model, &cparams) &&
+                params.n_parallel <= 1 && !params.embedding;
         const char * moe_cap_env = getenv("LLAMA_MOE_BOOT_ROWS_CAP");
         const bool moe_cap_off = moe_cap_env && moe_cap_env[0] && atoi(moe_cap_env) == 0;
         const int32_t uc_v = nano_ub_env();
@@ -3650,7 +3651,7 @@ common_init_result::common_init_result(common_params & params, bool model_only, 
             }
         }
         if (nano_b1_on && !nano_off && uc_v <= 0) {
-            LOG_INF("%s: [NANOUB] LLAMA_NANO_B1_PREFILL=1: keeping dynamic ub ceiling %d (layer-major prefill preserves full decode MoE cache)\n",
+            LOG_INF("%s: [NANOUB] LLAMA_NANO_B1_PREFILL: keeping dynamic ub ceiling %d (layer-major prefill preserves full decode MoE cache; LLAMA_NANO_B1_PREFILL=0 or LLAMA_DEFAULTS=legacy disables)\n",
                     __func__, cparams.n_ubatch);
         }
         if (uc_v > 0 && !nano_off) {
@@ -3676,20 +3677,17 @@ common_init_result::common_init_result(common_params & params, bool model_only, 
         }
     }
 
-    // Opt-in Nano layer-major prefill (LLAMA_NANO_B1_PREFILL=1): raise logical n_batch automatically so
-    // single-slot prompts up to 128K run in a single layer-major pass (1x PCIe expert read) instead of slicing at -b 4096.
+    // Nano layer-major prefill (LLAMA_NANO_B1_PREFILL, default ON; =0 or LLAMA_DEFAULTS=legacy disables): raise logical
+    // n_batch automatically so single-slot prompts up to 128K run in a single layer-major pass (1x PCIe expert read)
+    // instead of slicing at -b 4096.
     // Respects explicit -b/--batch-size/LLAMA_ARG_BATCH, multi-slot (-np > 1), embeddings/perplexity/imatrix, and low-RAM hosts.
     {
-        const char * nano_b1_env = getenv("LLAMA_NANO_B1_PREFILL");
-        const bool nano_b1_on = cparams.op_offload && nano_b1_env && nano_b1_env[0] && atoll(nano_b1_env) != 0;
+        const bool nano_b1_on = llama_model_nano_b1_eligible(model, &cparams) &&
+                params.n_parallel <= 1 && !params.embedding;
         const char * batch_env = getenv("LLAMA_NANO_B1_BATCH");
         const int64_t batch_cfg = batch_env && batch_env[0] ? atoll(batch_env) : 131072LL;
         if (nano_b1_on && batch_cfg > 0 && !params.batch_size_explicit && !params.all_logits_tool &&
-                params.n_parallel <= 1 && cparams.n_seq_max <= 1 &&
-                cparams.ctx_type == LLAMA_CONTEXT_TYPE_DEFAULT && params.n_gpu_layers != 0 &&
-                cparams.attention_type != LLAMA_ATTENTION_TYPE_NON_CAUSAL &&
-                !cparams.embeddings && !params.embedding &&
-                llama_model_is_nano(model) && llama_model_host_expert_bytes(model) > 0) {
+                params.n_gpu_layers != 0) {
             uint32_t target_b = (uint32_t) std::clamp<int64_t>(batch_cfg, 4096LL, 524288LL);
             const uint32_t ctx_eff = cparams.n_ctx > 0 ? cparams.n_ctx : (uint32_t) llama_model_n_ctx_train(model);
             if (ctx_eff > 0) {

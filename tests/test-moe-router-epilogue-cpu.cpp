@@ -675,7 +675,21 @@ static void test_parity_and_edges() {
     }
 }
 
+static void test_env_defaults() {
+    CHECK(ggml_cuda_router_epilogue_fuse_parse_env(nullptr, false), "router epilogue must default ON");
+    CHECK(ggml_cuda_router_epilogue_fuse_parse_env("",      false), "empty env must default ON");
+    CHECK(!ggml_cuda_router_epilogue_fuse_parse_env("0",    false), "=0 kill switch must disable");
+    CHECK(ggml_cuda_router_epilogue_fuse_parse_env("1",     false), "=1 must enable");
+    CHECK(!ggml_cuda_router_epilogue_fuse_parse_env(nullptr, ggml_defaults_legacy_str("legacy")),
+          "LLAMA_DEFAULTS=legacy must disable default");
+    CHECK(!ggml_cuda_router_epilogue_fuse_parse_env("",      ggml_defaults_legacy_str("LEGACY")),
+          "LLAMA_DEFAULTS=LEGACY must disable default");
+    CHECK(ggml_cuda_router_epilogue_fuse_parse_env("1",      ggml_defaults_legacy_str("legacy")),
+          "explicit =1 must override LLAMA_DEFAULTS=legacy");
+}
+
 int main() {
+    test_env_defaults();
     test_matcher();
     test_parity_and_edges();
     if (g_failures == 0) {

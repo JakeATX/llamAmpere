@@ -1,4 +1,5 @@
 #include "llama-model.h"
+#include "llama-b1.h"
 #include "llama-ink-headloan.h"
 #include "llama-ink-host.h"
 #include "llama-ink-stream.h"
@@ -4333,9 +4334,10 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
     // [B1] remember where the expert tensors live in the files, so the layer-major prefill can copy borrowed resident
     // experts back from there (the loader closes its files when it returns)
     const char * b1_env_load = getenv("LLAMA_B1");
-    const char * nano_b1_env_load = getenv("LLAMA_NANO_B1_PREFILL");
     const bool want_b1_src = (b1_env_load && atoi(b1_env_load) != 0) ||
-            (arch == LLM_ARCH_NEMOCHONK && nano_b1_env_load && atoi(nano_b1_env_load) != 0);
+            (llama_arch_is_nano(arch, hparams.indexer_n_head) &&
+             llama_b1::nano_prefill_enabled() &&
+             llama_b1::nano_model_single_gpu(*this));
     if (want_b1_src) {
 #ifndef _WIN32
         std::map<uint16_t, int> fd_of;

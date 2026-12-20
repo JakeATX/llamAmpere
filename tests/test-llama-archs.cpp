@@ -2333,6 +2333,14 @@ static int nanoidxpf_setenv(const char * val) {
 #endif
 }
 
+static int llamadefaults_setenv(const char * val) {
+#ifdef _WIN32
+    return _putenv_s("LLAMA_DEFAULTS", val ? val : "");
+#else
+    return val ? setenv("LLAMA_DEFAULTS", val, 1) : unsetenv("LLAMA_DEFAULTS");
+#endif
+}
+
 struct nanoidxpf_cb_state {
     int64_t n_lid_mrange     = 0;
     int64_t n_lid_dense      = 0;
@@ -2377,17 +2385,24 @@ static bool nanoidxpf_cb(struct ggml_tensor * t, bool ask, void * user_data) {
     return true;
 }
 
-// Verify LLAMA_NANO_IDX_PREFILL=1 engages mrange + packed_sel + radix_hint strictly for prefill (n_tok_s > 16)
-// while decode/verify batches (n_tok_s <= 16) stay on the zero-cost dense path (mrange=0, packed_sel=0, radix_hint=0),
-// and unified multi-slot contexts (kv_unified && n_seq_max > 1) keep mrange=0 / packed_sel=0 while retaining sub-tiling
-// + radix top-k above 16 rows. Checks routing via cb_eval and graph reuse via n_reused.
+// Verify LLAMA_NANO_IDX_PREFILL (default ON; =0 or LLAMA_DEFAULTS=legacy off) engages mrange + packed_sel + radix_hint
+// strictly for prefill (n_tok_s > 16) while decode/verify batches (n_tok_s <= 16) stay on the zero-cost dense path
+// (mrange=0, packed_sel=0, radix_hint=0), and unified multi-slot contexts (kv_unified && n_seq_max > 1) keep
+// mrange=0 / packed_sel=0 while retaining sub-tiling + radix top-k above 16 rows. Checks routing via cb_eval and graph
+// reuse via n_reused.
 static int test_nemochonk_idx_prefill_threshold(const size_t seed, const float stdev) {
     const char * env = std::getenv("LLAMA_NANO_IDX_PREFILL");
+    const char * env_def = std::getenv("LLAMA_DEFAULTS");
     struct restore_env {
         bool present;
         std::string value;
-        ~restore_env() { GGML_ASSERT(nanoidxpf_setenv(present ? value.c_str() : nullptr) == 0); }
-    } restore { env != nullptr, env ? env : "" };
+        bool def_present;
+        std::string def_value;
+        ~restore_env() {
+            GGML_ASSERT(nanoidxpf_setenv(present ? value.c_str() : nullptr) == 0);
+            GGML_ASSERT(llamadefaults_setenv(def_present ? def_value.c_str() : nullptr) == 0);
+        }
+    } restore { env != nullptr, env ? env : "", env_def != nullptr, env_def ? env_def : "" };
 
     const llm_arch arch = LLM_ARCH_NEMOCHONK;
     gguf_context_ptr gguf_ctx = get_gguf_ctx(arch, true);
@@ -2490,11 +2505,20 @@ static int test_nemochonk_idx_prefill_threshold(const size_t seed, const float s
         return logits;
     };
 
+    GGML_ASSERT(llamadefaults_setenv(nullptr) == 0);
     const std::vector<float> off = run_single("0", false);
     const std::vector<float> on  = run_single("1", true);
-    bool finite = !off.empty() && off.size() == on.size();
-    for (float x : on) { finite &= std::isfinite(x); }
-    const double e = finite ? nmse(off, on) : 1.0;
+    const std::vector<float> def = run_single(nullptr, true); // default ON when LLAMA_DEFAULTS is unset
+    // Note: toggling LLAMA_DEFAULTS mid-process only affects per-call flags (like nc_idx_prefill_enabled);
+    // CUDA static-latched defaults are unaffected in-process, which is fine for this IDX routing assertion.
+    GGML_ASSERT(llamadefaults_setenv("legacy") == 0);
+    const std::vector<float> leg = run_single(nullptr, false); // LLAMA_DEFAULTS=legacy turns default OFF
+    GGML_ASSERT(llamadefaults_setenv(nullptr) == 0);
+    bool finite = !off.empty() && off.size() == on.size() && def.size() == on.size() && leg.size() == on.size();
+    for (float x : on)  { finite &= std::isfinite(x); }
+    for (float x : def) { finite &= std::isfinite(x); }
+    for (float x : leg) { finite &= std::isfinite(x); }
+    const double e = finite ? std::max({ nmse(off, on), nmse(off, def), nmse(off, leg) }) : 1.0;
 
     // 2. Multi-stream (kv_unified=false, n_seq_max=2): 2 x 12 = 24 total tokens has n_tok_s = 12 <= 16 -> dense.
     //    Then 2 x 20 = 40 total tokens has n_tok_s = 20 > 16 -> mrange + packed + radix.

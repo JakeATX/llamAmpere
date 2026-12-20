@@ -8602,10 +8602,6 @@ private:
             const char * ib = getenv("LLAMA_INK_B1"); // [INKB1] layer-major prompt groups on the expert streamer
             return (b1 && atoi(b1) != 0) || (ib && atoi(ib) != 0);
         }();
-        static const bool nb1_env = [] {
-            const char * nb1 = getenv("LLAMA_NANO_B1_PREFILL");
-            return nb1 && nb1[0] && atoll(nb1) != 0;
-        }();
         static const bool ck_off = [] {
             const char * ck = getenv("LLAMA_B1_CKPT");
             return ck && atoi(ck) == 0;
@@ -8613,7 +8609,7 @@ private:
         if (ck_off) {
             return false;
         }
-        const bool nano_b1_on = nb1_env && model_tgt != nullptr && llama_model_is_nano(model_tgt) && !params_base.no_op_offload;
+        const bool nano_b1_on = ctx_tgt != nullptr && llama_context_nano_b1_eligible(ctx_tgt);
         return b1_or_ib || nano_b1_on;
     }
 

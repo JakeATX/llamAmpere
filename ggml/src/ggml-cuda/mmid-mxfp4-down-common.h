@@ -5,6 +5,7 @@
 // Zero CUDA runtime dependency so pure-CPU unit tests can verify every invariant directly.
 
 #include "ggml.h"
+#include "ggml-defaults.h"
 
 #include <cstddef>
 #include <cstdint>
@@ -81,6 +82,10 @@ static inline bool mmid_mxfp4_down_parse_bool_env(const char * val, bool def_val
         return def_val;
     }
     return std::atoi(val) != 0;
+}
+
+static inline bool mmid_mxfp4_down_env_enabled_str(const char * val, const char * defaults_val) {
+    return mmid_mxfp4_down_parse_bool_env(val, !ggml_defaults_legacy_str(defaults_val));
 }
 
 static inline int mmid_mxfp4_down_parse_max_tok_env(const char * val, int def_val) {

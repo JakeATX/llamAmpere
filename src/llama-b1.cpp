@@ -1,4 +1,5 @@
 #include "llama-b1.h"
+#include "llama-ext.h"
 #include "llama-graph.h"
 #include <cmath>
 
@@ -26,6 +27,40 @@ static int64_t b1_env_int(const char * name, int64_t def) {
 
 static size_t b1_align_up(size_t x, size_t a) {
     return (x + a - 1) / a * a;
+}
+
+bool llama_b1::nano_prefill_eligible(const llama_model & model, const llama_cparams & cparams) {
+    if (!llama_arch_is_nano(model.arch, model.hparams.indexer_n_head) || !nano_prefill_enabled()) {
+        return false;
+    }
+    return nano_prefill_eligible_raw(
+        true,
+        nano_model_single_gpu(model),
+        llama_model_host_expert_bytes(&model) > 0,
+        cparams.op_offload,
+        cparams.ctx_type,
+        cparams.causal_attn,
+        cparams.embeddings,
+        cparams.training,
+        cparams.n_seq_max);
+}
+
+bool llama_model_nano_b1_eligible(const struct llama_model * model, const struct llama_context_params * cparams) {
+    if (model == nullptr || cparams == nullptr ||
+            !llama_arch_is_nano(model->arch, model->hparams.indexer_n_head) ||
+            !llama_b1::nano_prefill_enabled()) {
+        return false;
+    }
+    return llama_b1::nano_prefill_eligible_raw(
+        true,
+        llama_b1::nano_model_single_gpu(*model),
+        llama_model_host_expert_bytes(model) > 0,
+        cparams->op_offload,
+        cparams->ctx_type,
+        cparams->attention_type != LLAMA_ATTENTION_TYPE_NON_CAUSAL,
+        cparams->embeddings,
+        /*training=*/false,
+        cparams->n_seq_max);
 }
 
 // Saturate the final loan, not free-minus-keep: a full expert cache may

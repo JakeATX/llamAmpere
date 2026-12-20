@@ -289,6 +289,15 @@ static int test_classifier_guards() {
         auto d = make_valid_desc(768, 4096, 512, 20, 7, 20); // 140 > 128 routes
         CHECK(!mmid_mxfp4_down_supported(d, pol_on, true), "n_routes>128 must reject");
     }
+
+    // Default-ON, =0 kill switch, and LLAMA_DEFAULTS=legacy opt-out checks
+    CHECK(mmid_mxfp4_down_env_enabled_str(nullptr, nullptr), "LLAMA_NANO_MMID_DOWN must default ON");
+    CHECK(mmid_mxfp4_down_env_enabled_str("",      nullptr), "empty LLAMA_NANO_MMID_DOWN must default ON");
+    CHECK(!mmid_mxfp4_down_env_enabled_str("0",    nullptr), "LLAMA_NANO_MMID_DOWN=0 must disable");
+    CHECK(mmid_mxfp4_down_env_enabled_str("1",     nullptr), "LLAMA_NANO_MMID_DOWN=1 must enable");
+    CHECK(!mmid_mxfp4_down_env_enabled_str(nullptr, "legacy"), "LLAMA_DEFAULTS=legacy must disable LLAMA_NANO_MMID_DOWN");
+    CHECK(!mmid_mxfp4_down_env_enabled_str("",      "LEGACY"), "LLAMA_DEFAULTS=LEGACY must disable LLAMA_NANO_MMID_DOWN");
+    CHECK(mmid_mxfp4_down_env_enabled_str("1",      "legacy"), "explicit LLAMA_NANO_MMID_DOWN=1 must override legacy");
     return 0;
 }
 

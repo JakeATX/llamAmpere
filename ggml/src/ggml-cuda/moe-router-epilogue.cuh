@@ -1,6 +1,6 @@
 #pragma once
 
-// [ROUTER_EPILOGUE_FUSE] Opt-in (GGML_CUDA_ROUTER_EPILOGUE_FUSE=1, default OFF):
+// [ROUTER_EPILOGUE_FUSE] Default ON (GGML_CUDA_ROUTER_EPILOGUE_FUSE=0 or LLAMA_DEFAULTS=legacy disables):
 // Single-launch fused sigmoid-MoE router epilogue for T=1..8, n_expert<=512, n_used<=16.
 // Fuses SIGMOID -> RESHAPE -> [ADD exp_probs_b (score or logit space)] ->
 // [MUL(prior_b, prior_scale) -> ADD cache_prior] -> ARGSORT(DESC) -> VIEW(topk) ->
@@ -9,6 +9,7 @@
 // Keeps exact Step 1 biased selection vs Step 2 unbiased sigmoid mixing weights and lower-expert-id tie-breaking.
 
 #include "ggml.h"
+#include "ggml-defaults.h"
 #include "ggml-impl.h"
 
 #include <cmath>
@@ -21,11 +22,16 @@ struct ggml_backend_cuda_context;
 #define GGML_CUDA_ROUTER_EPILOGUE_MAX_EXPERTS 512
 #define GGML_CUDA_ROUTER_EPILOGUE_MAX_USED    16
 
+static inline bool ggml_cuda_router_epilogue_fuse_parse_env(const char * e, bool legacy) {
+    if (e != nullptr && e[0] != '\0') {
+        return atoi(e) != 0;
+    }
+    return !legacy;
+}
+
 static inline bool ggml_cuda_router_epilogue_fuse_enabled() {
-    static const bool on = [] {
-        const char * e = getenv("GGML_CUDA_ROUTER_EPILOGUE_FUSE");
-        return e != nullptr && atoi(e) != 0;
-    }();
+    static const bool on = ggml_cuda_router_epilogue_fuse_parse_env(
+        getenv("GGML_CUDA_ROUTER_EPILOGUE_FUSE"), ggml_defaults_legacy());
     return on;
 }
 

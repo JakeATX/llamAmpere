@@ -2,7 +2,8 @@
 // LLAMA_NANO_MMID_DOWN: sm_86 large-K MXFP4 routed-expert MUL_MAT_ID dispatch
 //   Target: GGML_TYPE_MXFP4, K >= 2048, K % 512 == 0, ne11 == n_ids, n_tok = 1..8, n_routes <= 128
 //           (primary target: ffn_moe_down M=768, K=4096, n_exp=512, n_ids=10).
-//   Default OFF (LLAMA_NANO_MMID_DOWN=1 enables; LLAMA_NANO_MMID_DOWN_MAX_TOK=1..8 caps n_tok;
+//   Default ON on sm_86 (LLAMA_NANO_MMID_DOWN=0 or LLAMA_DEFAULTS=legacy disables;
+//   LLAMA_NANO_MMID_DOWN_MAX_TOK=1..8 caps n_tok;
 //   LLAMA_NANO_MMID_DOWN_BCAST_X=1 optionally allows ne11 == 1 large-K shapes).
 // =================================================================================================
 
@@ -22,7 +23,8 @@ static std::atomic<uint64_t> g_mmid_mxfp4_down_fires[5] = {};
 static std::atomic<uint64_t> g_mmid_mxfp4_down_path_logs{0};
 
 static bool mmid_mxfp4_down_env_enabled() {
-    static const bool on = mmid_mxfp4_down_parse_bool_env(std::getenv("LLAMA_NANO_MMID_DOWN"), false);
+    static const bool on = mmid_mxfp4_down_env_enabled_str(
+        std::getenv("LLAMA_NANO_MMID_DOWN"), std::getenv("LLAMA_DEFAULTS"));
     return on;
 }
 

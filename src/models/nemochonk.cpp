@@ -154,7 +154,7 @@ static bool nc_mtp_narrow_requested(const llm_graph_params & params) {
     return !ggml_defaults_legacy() && cp.n_seq_max == 1;
 }
 
-// Opt-in DSA prefill indexer path (LLAMA_NANO_IDX_PREFILL=1, default OFF):
+// DSA prefill indexer path (LLAMA_NANO_IDX_PREFILL, default ON; =0 or LLAMA_DEFAULTS=legacy disables):
 //   1. Causal dead-tile skipping via compact I32 [2, n_tok_s, 1, n_stream] range mask (mrange) instead of dense F16 mask
 //   2. Sub-tiled score + top-k (LLAMA_NANO_IDX_TILE, default 32 rows) + 1-bit packed selection mask (saves ~3 GiB @ 512K)
 //   3. Batched multi-pass histogram radix top-2048 with exact lowest-column tie-breaking
@@ -166,7 +166,10 @@ static constexpr int64_t NC_IDX_PREFILL_MIN_TOKENS = 16;
 
 static bool nc_idx_prefill_enabled() {
     const char * e = getenv("LLAMA_NANO_IDX_PREFILL");
-    return e != nullptr && e[0] != '\0' && atoi(e) != 0;
+    if (e != nullptr && e[0] != '\0') {
+        return atoi(e) != 0;
+    }
+    return !ggml_defaults_legacy();
 }
 
 static bool nc_idx_prefill_active(int64_t n_tok_s) {
@@ -263,7 +266,7 @@ public:
     }
 
     ggml_tensor * k_idxs = nullptr; // I64 [n_tokens]
-    ggml_tensor * mrange = nullptr; // I32 [2, n_tok_s, 1, n_stream] (opt-in LLAMA_NANO_IDX_PREFILL=1)
+    ggml_tensor * mrange = nullptr; // I32 [2, n_tok_s, 1, n_stream] (LLAMA_NANO_IDX_PREFILL, default ON for n_tok_s > 16)
     const llama_memory_hybrid_idx_context * mctx;
     uint32_t n_kv = 0;
     uint32_t indexer_top_k = 0;

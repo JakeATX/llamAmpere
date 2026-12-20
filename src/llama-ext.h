@@ -565,6 +565,8 @@ static inline bool llama_elastic_kv_mu_enabled(bool * explicit_out = nullptr) {
 // total bytes of host-resident routed MoE experts (used by common auto-ub sizing for Qwen4 streaming)
 LLAMA_API size_t llama_model_host_expert_bytes(const struct llama_model * model);
 LLAMA_API bool   llama_model_is_nano(const struct llama_model * model);
+LLAMA_API bool   llama_model_nano_b1_eligible(const struct llama_model * model, const struct llama_context_params * cparams);
+LLAMA_API bool   llama_context_nano_b1_eligible(const struct llama_context * ctx);
 LLAMA_API bool   llama_model_nano_anon_loaded(const struct llama_model * model);   // the Nano auto default loaded the experts into anonymous (pinnable) memory
 LLAMA_API bool   llama_context_og_active(const struct llama_context * ctx);        // a ONEGRAPH expert cache is live in this context // Nano 95B-A7B only (not Flash); see llama-model.h
 

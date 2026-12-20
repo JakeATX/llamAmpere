@@ -26,14 +26,52 @@ static void set_env_var(const char * name, const char * val) {
 }
 
 int main() {
-    // 1. Default-OFF gating and env parsers
+    // 1. Default-ON gating, =0 kill switch, LLAMA_DEFAULTS=legacy opt-out, and env parsers
+    set_env_var("LLAMA_DEFAULTS", nullptr);
     set_env_var("LLAMA_NANO_B1_PREFILL", nullptr);
-    CHECK(!llama_b1::nano_prefill_enabled(), "LLAMA_NANO_B1_PREFILL must default OFF");
+    CHECK(llama_b1::nano_prefill_enabled(), "LLAMA_NANO_B1_PREFILL must default ON");
     set_env_var("LLAMA_NANO_B1_PREFILL", "0");
     CHECK(!llama_b1::nano_prefill_enabled(), "LLAMA_NANO_B1_PREFILL=0 must be OFF");
     set_env_var("LLAMA_NANO_B1_PREFILL", "1");
     CHECK(llama_b1::nano_prefill_enabled(), "LLAMA_NANO_B1_PREFILL=1 must be ON");
     set_env_var("LLAMA_NANO_B1_PREFILL", nullptr);
+    set_env_var("LLAMA_DEFAULTS", "legacy");
+    CHECK(!llama_b1::nano_prefill_enabled(), "LLAMA_DEFAULTS=legacy must turn LLAMA_NANO_B1_PREFILL OFF");
+    set_env_var("LLAMA_NANO_B1_PREFILL", "1");
+    CHECK(llama_b1::nano_prefill_enabled(), "explicit LLAMA_NANO_B1_PREFILL=1 must override LLAMA_DEFAULTS=legacy");
+    set_env_var("LLAMA_NANO_B1_PREFILL", nullptr);
+    set_env_var("LLAMA_DEFAULTS", nullptr);
+
+    // 1b. Unified Nano B1 eligibility predicate (Nano-only, 1-GPU, host experts, op_offload, single-slot, causal, non-embedding)
+    auto elig = [](bool is_nano, bool single_gpu, bool host_exp, bool op_offload,
+                   llama_context_type ctype, bool causal, bool embd, bool train, uint32_t n_seq_max) {
+        return llama_b1::nano_prefill_eligible_raw(
+            is_nano, single_gpu, host_exp, op_offload, ctype, causal, embd, train, n_seq_max);
+    };
+    CHECK(elig(true, true, true, true, LLAMA_CONTEXT_TYPE_DEFAULT, true, false, false, 1),
+          "1-GPU single-slot host-offloaded Nano must be eligible by default");
+    CHECK(!elig(false, true, true, true, LLAMA_CONTEXT_TYPE_DEFAULT, true, false, false, 1),
+          "non-Nano (e.g. Flash) must NOT be eligible");
+    CHECK(!elig(true, false, true, true, LLAMA_CONTEXT_TYPE_DEFAULT, true, false, false, 1),
+          "CPU-only / multi-GPU / tensor-split must NOT be eligible");
+    CHECK(!elig(true, true, false, true, LLAMA_CONTEXT_TYPE_DEFAULT, true, false, false, 1),
+          "fully-resident (0 host expert bytes) must NOT be eligible");
+    CHECK(!elig(true, true, true, false, LLAMA_CONTEXT_TYPE_DEFAULT, true, false, false, 1),
+          "--no-op-offload must NOT be eligible");
+    CHECK(!elig(true, true, true, true, LLAMA_CONTEXT_TYPE_MTP, true, false, false, 1),
+          "MTP draft context must NOT be eligible");
+    CHECK(!elig(true, true, true, true, LLAMA_CONTEXT_TYPE_DEFAULT, false, false, false, 1),
+          "non-causal context must NOT be eligible");
+    CHECK(!elig(true, true, true, true, LLAMA_CONTEXT_TYPE_DEFAULT, true, true, false, 1),
+          "embeddings context must NOT be eligible");
+    CHECK(!elig(true, true, true, true, LLAMA_CONTEXT_TYPE_DEFAULT, true, false, true, 1),
+          "training context must NOT be eligible");
+    CHECK(!elig(true, true, true, true, LLAMA_CONTEXT_TYPE_DEFAULT, true, false, false, 2),
+          "multi-slot (-np > 1) must NOT be eligible");
+    set_env_var("LLAMA_DEFAULTS", "legacy");
+    CHECK(!elig(true, true, true, true, LLAMA_CONTEXT_TYPE_DEFAULT, true, false, false, 1),
+          "LLAMA_DEFAULTS=legacy must make Nano B1 ineligible");
+    set_env_var("LLAMA_DEFAULTS", nullptr);
 
     set_env_var("LLAMA_NANO_B1_MIN_TOKENS", nullptr);
     CHECK(llama_b1::nano_min_tokens() == 512, "default nano_min_tokens should be 512");

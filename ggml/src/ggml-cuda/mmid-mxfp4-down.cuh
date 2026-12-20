@@ -8,10 +8,10 @@
 #ifdef __cplusplus
 #include "common.cuh"
 
-// Opt-in sm_86 large-K MXFP4 routed-expert MUL_MAT_ID kernel (LLAMA_NANO_MMID_DOWN=1, default OFF).
+// sm_86 large-K MXFP4 routed-expert MUL_MAT_ID kernel (default ON on sm_86; LLAMA_NANO_MMID_DOWN=0 or LLAMA_DEFAULTS=legacy disables).
 // Targets ffn_moe_down shapes (K >= 2048, K % 512 == 0, ne11 == n_ids, e.g. M=768, K=4096, n_exp=512, n_ids=10).
 // Runtime switches:
-//   LLAMA_NANO_MMID_DOWN=0|1         : master enable (default 0)
+//   LLAMA_NANO_MMID_DOWN=0|1         : master enable (default 1 on sm_86 unless LLAMA_DEFAULTS=legacy)
 //   LLAMA_NANO_MMID_DOWN_MAX_TOK=1..8: max tokens (default 8; set 7 to match stock mmvq max batch)
 //   LLAMA_NANO_MMID_DOWN_BCAST_X=0|1 : also allow ne11 == 1 broadcast-X large-K shapes (default 0)
 // Numerics:

@@ -22125,7 +22125,26 @@ struct test_nano_mmid2 : public test_mul_mat_id {
         return (s == nullptr || s[0] == '\0') ? def_v : (atoi(s) != 0);
     }
 
+    bool env_allows_mmid_down() const {
+        if (!env_bool("LLAMA_NANO_MMID_DOWN", !ggml_defaults_legacy())) {
+            return false;
+        }
+        const char * max_s = getenv("LLAMA_NANO_MMID_DOWN_MAX_TOK");
+        const int max_tok  = (max_s == nullptr || max_s[0] == '\0') ? 8 : std::max(0, std::min(8, atoi(max_s)));
+        const bool bcast_x = env_bool("LLAMA_NANO_MMID_DOWN_BCAST_X", false);
+        return type_a == GGML_TYPE_MXFP4 &&
+               k >= 2048 && k <= 16384 && (k % 512) == 0 &&
+               m >= 1 && m <= 65536 &&
+               n_mats >= 1 && n_mats <= 65535 &&
+               n >= 1 && n <= max_tok &&
+               n_used > 0 && n_used <= 128 / n &&
+               (!b || bcast_x);
+    }
+
     bool env_allows_route() const {
+        if (env_allows_mmid_down()) {
+            return false; // ggml_cuda_mmid_mxfp4_down_try runs before nano_mmid2 under force == 0
+        }
         const bool is_aif       = is_aif25_v3_family(type_a);
         const bool env_master   = env_bool("LLAMA_NANO_MMID2", !ggml_defaults_legacy());
         const bool env_sub      = is_aif ? env_bool("LLAMA_NANO_MMID2_AIF25", true) : env_bool("LLAMA_NANO_MMID2_MXFP4", true);
@@ -22274,7 +22293,45 @@ struct test_nano_mmid2 : public test_mul_mat_id {
         }
         ggml_backend_tensor_get(out_tensor, out_off.data(), 0, nb);
 
-        if (memcmp(out_off.data(), out_replay.data(), nb) != 0) {
+        const bool mmid_down_n8 = capable && env_allows_mmid_down() && n == 8;
+        if (mmid_down_n8) {
+            // At n=8, LLAMA_NANO_MMID_DOWN runs 1-warp Q8_1 (FP16 scale) while stock force=-1 runs MMQ (FP32 D4 scale).
+            // Verify finiteness, exact zeroing on skipped routes, and tight NMSE against stock MMQ.
+            for (size_t i = 0; i < n_el; ++i) {
+                if (!std::isfinite(out_replay[i])) {
+                    printf("[NANO_MMID2] mmid_mxfp4_down n=8 non-finite at %zu: %f ", i, out_replay[i]);
+                    return false;
+                }
+            }
+            if (skip && out_tensor->src[2] != nullptr) {
+                const ggml_tensor * ids_t = out_tensor->src[2];
+                std::vector<int32_t> row_ids((size_t) n_used);
+                for (int64_t tok = 0; tok < n; ++tok) {
+                    ggml_backend_tensor_get(ids_t, row_ids.data(), (size_t) tok * ids_t->nb[1], (size_t) n_used * sizeof(int32_t));
+                    for (int64_t s = 0; s < n_used; ++s) {
+                        if (row_ids[(size_t) s] < 0 || row_ids[(size_t) s] >= n_mats) {
+                            const size_t base = ((size_t) tok * (size_t) n_used + (size_t) s) * (size_t) m;
+                            for (int64_t r = 0; r < m; ++r) {
+                                uint32_t bits = 0;
+                                memcpy(&bits, &out_replay[base + (size_t) r], sizeof(bits));
+                                if (bits != 0u) {
+                                    printf("[NANO_MMID2] mmid_mxfp4_down n=8 skipped route (tok=%lld,s=%lld,r=%lld) not zero: 0x%08x ",
+                                           (long long) tok, (long long) s, (long long) r, bits);
+                                    return false;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            const double err = all_skipped
+                ? (memcmp(out_off.data(), out_replay.data(), nb) == 0 ? 0.0 : 1.0)
+                : nmse(out_off.data(), out_replay.data(), n_el);
+            if (!std::isfinite(err) || err > 1e-4) {
+                printf("[NANO_MMID2] mmid_mxfp4_down n=8 NMSE vs stock MMQ too large: %.3e ", err);
+                return false;
+            }
+        } else if (memcmp(out_off.data(), out_replay.data(), nb) != 0) {
             printf("[NANO_MMID2] environment result differs from stock ");
             return false;
         }
