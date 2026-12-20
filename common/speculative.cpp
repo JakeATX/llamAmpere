@@ -7,6 +7,7 @@
 #include "host-prof.h"
 #include "ggml.h"
 #include "ggml-cpp.h"
+#include "ggml-mtp-draft-ahead.h"
 #include "llama.h"
 #include "log.h"
 #include "ngram-cache.h"
@@ -343,6 +344,12 @@ struct common_speculative_impl {
     virtual bool ingraph_begin(llama_seq_id /*seq_id*/, llama_pos /*pos0*/, const llama_pos * /*ckpt_spots*/, int32_t /*n_ckpt_spots*/) { return false; }
     virtual void ingraph_end(bool /*ok*/) {}
     virtual bool ingraph_ckpt_state(llama_seq_id /*seq_id*/, int32_t /*idx*/, std::vector<uint8_t> & /*data*/) const { return false; }
+    // GPU Tail Speculative Draft-Ahead hooks (LLAMA_MTP_DRAFT_AHEAD=1, default OFF)
+    virtual bool draft_ahead_enabled() const { return false; }
+    virtual bool draft_ahead_arm_verify(llama_seq_id /*seq_id*/, llama_pos /*base_pos*/, llama_token /*tok_0*/,
+            const llama_token * /*draft_ids*/, int32_t /*n_draft*/) { return false; }
+    virtual bool draft_ahead_launch() { return false; }
+    virtual void draft_ahead_invalidate(int32_t /*miss_reason*/) {}
     virtual bool can_pipe_process(int32_t /*n_tokens*/) const { return false; }
     virtual bool is_pipe_dflash() const { return false; }
     // VERIFY-PRESTAGE: draft rows of seq_id that the last verify decode replaced in place (read once; 0 = none)
@@ -3492,6 +3499,23 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
     bool device_feedback = false;
     bool mtp_pipe = false; // [RTPORT] LLAMA_MTP_PIPELINE=1: next guess step queued on the card before its token is drawn
 
+    // GPU Tail Speculative Draft-Ahead (LLAMA_MTP_DRAFT_AHEAD=1, default OFF)
+    bool    draft_ahead_on          = false;
+    bool    ahead_last_accept_valid = false;
+    int32_t ahead_last_accepted     = 0;
+    bool    ahead_stopped_or_eos    = false;
+    bool    ahead_prefill_int       = false;
+    bool    ahead_grammar_changed   = false;
+    bool    ahead_vocab_changed     = false;
+    struct {
+        std::vector<llama_token>  tok;
+        std::vector<llama_pos>    pos;
+        std::vector<llama_seq_id> seq;
+        std::vector<float>        embd;
+        bool empty() const { return tok.empty(); }
+        void clear() { tok.clear(); pos.clear(); seq.clear(); embd.clear(); }
+    } ahead_fallback;
+
     // One MTP draft driver, three modes (set once in the ctor):
     //   is_mem_shared (gemma4): shares the target KV, runs all heads in one graph.
     //   chain_heads (step35): n_mtp_layers trained heads, one per draft step.
@@ -4091,6 +4115,9 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
         if (mtp_pipe) {
             SPC_INF("%s", "sequential MTP: next guess step queued before its token is drawn (LLAMA_MTP_PIPELINE)\n");
         }
+        draft_ahead_on = !is_mem_shared && !chain_heads && !chain_graph && !head_confidence &&
+                !mtp_pipe && !device_feedback && n_seq == 1 &&
+                llama_mtp_ahead_init(ctx_dft, ctx_tgt);
 
         if (chain_heads) {
             this->params.n_max = std::min(this->params.n_max, n_mtp_layers);
@@ -4460,6 +4487,10 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
         dev_ring_mask = 0;
 
         drop_deferred_from(seq_id, 0);
+        if (draft_ahead_on) {
+            draft_ahead_invalidate(GGML_MTP_AHEAD_MISS_KV_DRIFT);
+            ahead_fallback.clear();
+        }
         llama_mtp_prefill_reset(params.ctx_tgt, seq_id);
         std::memcpy(pending_h[seq_id].data(), data.data() + sizeof(header), row_bytes);
         if (use_dev_h_nextn) {
@@ -4524,6 +4555,10 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
         defer_state_row.clear();
         dev_ring_mask = 0;
         if (data.empty()) {
+            if (draft_ahead_on) {
+                draft_ahead_invalidate(GGML_MTP_AHEAD_MISS_KV_DRIFT);
+                ahead_fallback.clear();
+            }
             std::fill(pending_h[seq_id].begin(), pending_h[seq_id].end(), 0.0f);
             if (use_dev_h_nextn) {
                 dev_carry_valid[seq_id] = 0;
@@ -4556,6 +4591,10 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
             if (tok < 0 || tok >= llama_vocab_n_tokens(llama_model_get_vocab(llama_get_model(params.ctx_dft))) || pos < 0) { return false; }
         }
         drop_deferred_from(seq_id, 0);
+        if (draft_ahead_on) {
+            draft_ahead_invalidate(GGML_MTP_AHEAD_MISS_KV_DRIFT);
+            ahead_fallback.clear();
+        }
         const size_t k0 = defer.tok.size();
         defer.tok.resize(k0 + hdr[4]); defer.pos.resize(k0 + hdr[4]); defer.seq.resize(k0 + hdr[4]);
         defer.embd.resize((k0 + hdr[4]) * (size_t) n_embd);
@@ -4582,6 +4621,10 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
         // note: the server calls begin() after the prefill decode, so stale defer
         // rows are already handled by the position-rewind trim in process(). Rows
         // that remain here belong to this prompt and feed the next draft decode.
+        if (draft_ahead_on) {
+            draft_ahead_invalidate(GGML_MTP_AHEAD_MISS_PREFILL_INT);
+            ahead_fallback.clear();
+        }
 
         if (seq_id >= 0 && seq_id < (llama_seq_id) wc_cut.size()) {
             wc_cut[seq_id] = 0;
@@ -4659,6 +4702,110 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
 
     // process() skips an embedding batch
     bool needs_embd_rows() const override { return false; }
+
+    bool draft_ahead_enabled() const override {
+        return draft_ahead_on && llama_mtp_ahead_is_enabled(params.ctx_dft);
+    }
+
+    bool draft_ahead_arm_verify(llama_seq_id seq_id, llama_pos base_pos, llama_token tok_0,
+            const llama_token * draft_ids, int32_t n_draft) override {
+        if (!draft_ahead_enabled() || !ahead_fallback.empty() || !defer.tok.empty() ||
+                llama_mtp_ahead_in_flight(params.ctx_dft)) {
+            return false;
+        }
+        return llama_mtp_ahead_arm_verify(params.ctx_tgt, seq_id, base_pos, tok_0, draft_ids, n_draft);
+    }
+
+    bool draft_ahead_launch() override {
+        if (!draft_ahead_enabled() || !ahead_fallback.empty() || !defer.tok.empty()) {
+            return false;
+        }
+        ensure_host_carry(0);
+        const bool ok = llama_mtp_ahead_launch(params.ctx_dft, params.ctx_tgt, pending_h[0].data());
+        if (ok) {
+            ahead_last_accept_valid = false;
+            ahead_last_accepted     = 0;
+            ahead_stopped_or_eos    = false;
+            ahead_prefill_int       = false;
+            ahead_grammar_changed   = false;
+            ahead_vocab_changed     = false;
+        }
+        return ok;
+    }
+
+    void draft_ahead_invalidate(int32_t miss_reason) override {
+        if (!draft_ahead_on) {
+            return;
+        }
+        if (miss_reason == GGML_MTP_AHEAD_MISS_STOP_OR_EOS) {
+            ahead_stopped_or_eos = true;
+            ahead_fallback.clear();
+        } else if (miss_reason == GGML_MTP_AHEAD_MISS_PREFILL_INT) {
+            ahead_prefill_int = true;
+            ahead_fallback.clear();
+        } else if (miss_reason == GGML_MTP_AHEAD_MISS_GRAMMAR_MASK) {
+            ahead_grammar_changed = true;
+        } else if (miss_reason == GGML_MTP_AHEAD_MISS_VOCAB_CHANGE) {
+            ahead_vocab_changed = true;
+        }
+        llama_mtp_ahead_discard(params.ctx_dft, miss_reason);
+        llama_mtp_ahead_invalidate_carry(params.ctx_dft);
+    }
+
+    bool flush_ahead_fallback(llama_pos pos_limit) {
+        if (ahead_fallback.empty()) {
+            return true;
+        }
+        auto * ctx_dft = this->params.ctx_dft;
+        auto * mem_dft = llama_get_memory(ctx_dft);
+        const size_t row_bytes = (size_t) n_embd * sizeof(float);
+
+        // Keep only accepted catch-up rows strictly below pos_limit (when pos_limit >= 0).
+        size_t n_keep = 0;
+        for (size_t k = 0; k < ahead_fallback.tok.size(); ++k) {
+            if (pos_limit >= 0 && ahead_fallback.pos[k] >= pos_limit) {
+                continue;
+            }
+            if (n_keep != k) {
+                ahead_fallback.tok[n_keep] = ahead_fallback.tok[k];
+                ahead_fallback.pos[n_keep] = ahead_fallback.pos[k];
+                ahead_fallback.seq[n_keep] = ahead_fallback.seq[k];
+                std::memmove(ahead_fallback.embd.data() + n_keep * (size_t) n_embd,
+                             ahead_fallback.embd.data() + k * (size_t) n_embd, row_bytes);
+            }
+            ++n_keep;
+        }
+        if (n_keep == 0) {
+            ahead_fallback.clear();
+            return true;
+        }
+        llama_pos pos_min = ahead_fallback.pos[0];
+        for (size_t k = 1; k < n_keep; ++k) {
+            pos_min = std::min(pos_min, ahead_fallback.pos[k]);
+        }
+        if (llama_memory_seq_pos_max(mem_dft, ahead_fallback.seq[0]) >= pos_min) {
+            if (!llama_memory_seq_rm(mem_dft, ahead_fallback.seq[0], pos_min, -1)) {
+                ahead_fallback.clear();
+                return false;
+            }
+        }
+        const size_t cap = (size_t) std::min(batch_capacity, ubatch_capacity);
+        for (size_t k0 = 0; k0 < n_keep; k0 += cap) {
+            const size_t end = std::min(k0 + cap, n_keep);
+            common_batch_clear(batch);
+            for (size_t k = k0; k < end; ++k) {
+                common_batch_add(batch, ahead_fallback.tok[k], ahead_fallback.pos[k], { ahead_fallback.seq[k] }, false);
+                std::memcpy(batch.embd + (size_t) (batch.n_tokens - 1) * n_embd,
+                            ahead_fallback.embd.data() + k * (size_t) n_embd, row_bytes);
+            }
+            if (llama_decode(ctx_dft, batch) != 0) {
+                ahead_fallback.clear();
+                return false;
+            }
+        }
+        ahead_fallback.clear();
+        return true;
+    }
 
     // fork (Q4ARCH-G4): arm/commit/checkpoint hooks for in-graph MTP prompt pass
     bool ingraph_begin(llama_seq_id seq_id, llama_pos pos0, const llama_pos * ckpt_spots, int32_t n_ckpt_spots) override {
@@ -4875,6 +5022,47 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
         }
         // if kv is shared with target (e.g Gemma4), then we can skip this catch-up decode
         const int32_t defer_cap = defer_capacity();
+        if (draft_ahead_on && llama_mtp_ahead_in_flight(ctx_dft)) {
+            if (!is_mem_shared && one_seq && batch_in.seq_id[0][0] == 0 && !use_handoff && !skip_call &&
+                    n_tokens >= 2 && n_tokens <= GGML_MTP_AHEAD_MAX_DRAFT + 1) {
+                // Draft-ahead already evaluates these catch-up rows + draft step 0 on stream_dft in parallel
+                // with host post_decode(); stash a host fallback copy without touching ctx_dft or syncing GPU.
+                ahead_fallback.clear();
+                ahead_fallback.tok.resize(n_tokens);
+                ahead_fallback.pos.resize(n_tokens);
+                ahead_fallback.seq.resize(n_tokens);
+                ahead_fallback.embd.resize((size_t) n_tokens * (size_t) n_embd);
+                for (int k = 0; k < n_tokens; ++k) {
+                    ahead_fallback.tok[k] = batch_in.token[k];
+                    ahead_fallback.pos[k] = batch_in.pos[k];
+                    ahead_fallback.seq[k] = batch_in.seq_id[k][0];
+                }
+                ensure_host_carry(0);
+                std::memcpy(ahead_fallback.embd.data(), pending_h[0].data(), row_bytes);
+                if (n_tokens > 1 &&
+                        !llama_copy_embeddings_nextn(ctx_tgt, ahead_fallback.embd.data() + (size_t) n_embd,
+                                output_offset, n_tokens - 1)) {
+                    ahead_fallback.clear();
+                    return false;
+                }
+                verify_h_rows[0]         = n_tokens;
+                verify_h_beg[0]          = output_offset;
+                verify_h_on_dev[0]       = 0;
+                verify_h_col_override[0] = -1;
+                if (!llama_copy_embeddings_nextn(ctx_tgt, pending_h[0].data(), output_offset + n_tokens - 1, 1)) {
+                    return false;
+                }
+                return llama_release_embeddings_nextn(ctx_tgt, output_offset, n_tokens);
+            }
+            // Unexpected batch (e.g. prefill / multi-seq) while draft-ahead is in flight: discard and proceed normally.
+            draft_ahead_invalidate(GGML_MTP_AHEAD_MISS_PREFILL_INT);
+        }
+        if (draft_ahead_on && !ahead_fallback.empty()) {
+            const llama_pos pos_lim = i_batch_beg[0] >= 0 ? batch_in.pos[i_batch_beg[0]] : -1;
+            if (!flush_ahead_fallback(pos_lim)) {
+                return false;
+            }
+        }
         if (skip_call) {
             // carry only (below)
         } else if (!is_mem_shared && defer_enabled && n_tokens <= defer_cap && !use_handoff) {
@@ -6333,6 +6521,52 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
 
         int i = 0;
 
+        // GPU Tail Speculative Draft-Ahead (LLAMA_MTP_DRAFT_AHEAD=1):
+        // Verify host-side preconditions and, on hit, skip step 0 prep + forward pass completely.
+        bool    ahead_hit        = false;
+        int32_t ahead_sample_idx = -1;
+        if (draft_ahead_on && llama_mtp_ahead_in_flight(ctx_dft)) {
+            const bool single_slot = (n_drafting == 1 && n_seq >= 1 && drafting[0]);
+            const llama_seq_id s0 = 0;
+            const auto & dp0 = dparams[s0];
+            const bool grammar_changed = ahead_grammar_changed ||
+                    (dp0.sampling != nullptr && !dp0.sampling->grammar.empty());
+            const int32_t cap0 = single_slot ? n_cap[s0] : 0;
+            const int32_t acc0 = ahead_last_accept_valid ? ahead_last_accepted : -1;
+            ahead_hit = llama_mtp_ahead_try_consume(ctx_dft, s0, acc0, dp0.id_last, dp0.pos0,
+                    cap0, single_slot, ahead_stopped_or_eos, ahead_prefill_int,
+                    grammar_changed, ahead_vocab_changed, &ahead_sample_idx);
+            ahead_last_accept_valid = false;
+            if (ahead_hit) {
+                ahead_fallback.clear();
+                i_last[s0] = ahead_sample_idx;
+            } else {
+                // Miss: private scratch discarded, committed KV untouched; flush catch-up and run normal step 0.
+                if (!flush_ahead_fallback(single_slot ? dp0.pos0 : -1)) {
+                    return;
+                }
+                if (single_slot) {
+                    common_batch_clear(batch);
+                    ensure_host_carry(s0);
+                    common_batch_add(batch, dp0.id_last, dp0.pos0, { s0 }, true);
+                    std::memcpy(batch.embd, pending_h[s0].data(), row_bytes);
+                    i_last[s0] = 0;
+                }
+            }
+        } else if (draft_ahead_on && !ahead_fallback.empty()) {
+            const llama_pos pos_lim = (n_seq >= 1 && drafting[0]) ? dparams[0].pos0 : -1;
+            if (!flush_ahead_fallback(pos_lim)) {
+                return;
+            }
+            if (n_drafting == 1 && n_seq >= 1 && drafting[0]) {
+                common_batch_clear(batch);
+                ensure_host_carry(0);
+                common_batch_add(batch, dparams[0].id_last, dparams[0].pos0, { 0 }, true);
+                std::memcpy(batch.embd, pending_h[0].data(), row_bytes);
+                i_last[0] = 0;
+            }
+        }
+
         // [RTPORT] pipelined guess steps: while the card runs step i, the host already queues step i + 1 (batch,
         // memory slot, graph reuse, inputs, launch); that step's first kernel waits on the card for the token row the
         // host publishes right after drawing token i. Only when step i + 1 is certain to run (fixed cap this round, no
@@ -6391,7 +6625,10 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
             }
 
             int ret = 0;
-            if (pipe_round) {
+            if (i == 0 && ahead_hit) {
+                // Step 0 already executed on GPU behind verify; consume ready logits/token and h_out directly.
+                ret = 0;
+            } else if (pipe_round) {
                 if (!pipe_queued) {
                     if (i == 0 && step0_fused_ext) {
                         ret = llama_mtp_device_feedback_decode_ext(ctx_dft, batch_chain.get());
@@ -6917,9 +7154,22 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
                 pending_h_host_valid[seq_id] = 1;
             }
         }
+        if (draft_ahead_on && seq_id == 0) {
+            if (is_other || col_ovr >= 0) {
+                llama_mtp_ahead_invalidate_carry(params.ctx_dft);
+                ahead_last_accept_valid = false;
+            } else {
+                ahead_last_accepted     = (int32_t) n_accepted;
+                ahead_last_accept_valid = true;
+            }
+        }
     }
 
     void on_skip_draft(llama_seq_id seq_id, llama_pos pos0) override {
+        if (draft_ahead_on && seq_id == 0) {
+            draft_ahead_invalidate(GGML_MTP_AHEAD_MISS_ZERO_CAP);
+            flush_ahead_fallback(pos0);
+        }
         if (seq_id >= 0 && seq_id < (llama_seq_id) n_seq && defer_enabled && !defer.tok.empty()) {
             drop_deferred_from(seq_id, pos0);
         }
@@ -9776,6 +10026,35 @@ bool common_speculative_ingraph_ckpt_state(const common_speculative * spec, llam
         return false;
     }
     return spec->impls[0]->ingraph_ckpt_state(seq_id, idx, data);
+}
+
+bool common_speculative_draft_ahead_enabled(const common_speculative * spec) {
+    if (!spec || spec->impls.size() != 1) {
+        return false;
+    }
+    return spec->impls[0]->draft_ahead_enabled();
+}
+
+bool common_speculative_draft_ahead_arm_verify(common_speculative * spec, llama_seq_id seq_id, llama_pos base_pos,
+        llama_token tok_0, const llama_token * draft_ids, int32_t n_draft) {
+    if (!spec || spec->impls.size() != 1) {
+        return false;
+    }
+    return spec->impls[0]->draft_ahead_arm_verify(seq_id, base_pos, tok_0, draft_ids, n_draft);
+}
+
+bool common_speculative_draft_ahead_launch(common_speculative * spec) {
+    if (!spec || spec->impls.size() != 1) {
+        return false;
+    }
+    return spec->impls[0]->draft_ahead_launch();
+}
+
+void common_speculative_draft_ahead_invalidate(common_speculative * spec, int32_t miss_reason) {
+    if (!spec || spec->impls.size() != 1) {
+        return;
+    }
+    spec->impls[0]->draft_ahead_invalidate(miss_reason);
 }
 
 bool common_speculative_process_range(common_speculative * spec, const common_batch & batch, int32_t first, int32_t count) {

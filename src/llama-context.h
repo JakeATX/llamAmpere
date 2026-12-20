@@ -16,6 +16,7 @@
 
 #include "ggml-cpp.h"
 #include "ggml-opt.h"
+#include "ggml-mtp-draft-ahead.h"
 
 #include <array>
 #include <atomic>
@@ -361,6 +362,25 @@ struct llama_context {
     bool mtp_pipe_stats(uint64_t * n_steps, uint64_t * n_deferred, uint64_t * n_cancel) const;
     void mtp_pipe_input(llm_graph_input_embd_h & input);
     void mtp_pipe_publish(uint32_t seq, llama_token token);
+
+    // GPU Tail Speculative Draft-Ahead (LLAMA_MTP_DRAFT_AHEAD=1, default OFF)
+    bool mtp_ahead_init(llama_context & target);
+    bool mtp_ahead_is_enabled() const { return mtp_ahead.enabled && !mtp_ahead.failed; }
+    bool mtp_ahead_arm_verify(llama_seq_id seq_id, llama_pos base_pos, llama_token tok_0,
+            const llama_token * draft_ids, int32_t n_draft);
+    bool mtp_ahead_launch(llama_context & target, const float * host_carry_h);
+    bool mtp_ahead_in_flight() const { return mtp_ahead.in_flight; }
+    bool mtp_ahead_try_consume(llama_seq_id seq_id, int32_t actual_accepted, llama_token actual_anchor,
+            llama_pos actual_draft_pos, int32_t n_cap, bool single_slot, bool stopped_or_eos,
+            bool prefill_interrupted, bool grammar_or_mask_changed, bool vocab_or_sampler_changed,
+            int32_t * out_sample_idx);
+    void mtp_ahead_discard(int32_t miss_reason);
+    void mtp_ahead_invalidate_carry() { mtp_ahead.carry_h_valid = false; }
+    void mtp_ahead_log_stats(bool force) const;
+    bool mtp_ahead_ensure_mask(const llama_memory_context_i * mctx);
+    bool mtp_ahead_prep_launch(const llama_memory_context_i * mctx);
+    void mtp_ahead_capture_verify(const llm_graph_result * res, const llama_ubatch & ubatch,
+            ggml_tensor * t_h_nextn, bool write_h_nextn);
 
     // [SPLITOVL] LLAMA_SPLIT_OVERLAP=1: overlapped verify windows under -sm layer on 2+ cards (see llama-split-overlap.cpp)
     bool    split_overlap_init();
@@ -935,6 +955,69 @@ private:
         bool (*row_wait)(ggml_backend_t, ggml_tensor *, const uint32_t *, uint32_t, const float *, uint32_t *, uint64_t) = nullptr;
         uint64_t n_steps = 0, n_deferred = 0, n_cancel = 0;
     } mtp_pipe;
+    // GPU Tail Speculative Draft-Ahead source snapshot on ctx_tgt (LLAMA_MTP_DRAFT_AHEAD=1, default OFF)
+    struct {
+        bool armed_next_decode = false;
+        bool captured          = false;
+        llama_seq_id seq_id    = 0;
+        llama_pos    base_pos  = -1;
+        llama_token  tok_0     = LLAMA_TOKEN_NULL;
+        int32_t      n_draft   = 0;
+        llama_token  draft_ids[GGML_MTP_AHEAD_MAX_DRAFT] = {};
+        llama_context *         dft_peer = nullptr;
+        ggml_backend_t          backend = nullptr;
+        ggml_context_ptr        ctx;
+        ggml_backend_buffer_ptr buf;
+        ggml_tensor *           t_verify_ids = nullptr; // I32 [GGML_MTP_AHEAD_MAX_DRAFT + 1]
+        ggml_tensor *           t_verify_h   = nullptr; // F32 [n_embd, GGML_MTP_AHEAD_MAX_DRAFT + 1]
+        ggml_backend_event_ptr  ev_verify_done;
+    } mtp_ahead_src;
+    // GPU Tail Speculative Draft-Ahead private scratch & state on ctx_dft (LLAMA_MTP_DRAFT_AHEAD=1, default OFF)
+    struct {
+        bool enabled         = false;
+        bool failed          = false;
+        bool active          = false; // true only while draft-ahead decode() is building/submitting on stream_dft
+        bool in_flight       = false; // true while GPU draft-ahead is executing or waiting to be consumed/discarded
+        bool carry_h_valid   = false;
+        bool has_embd_gather = false;
+        bool tok_embd_host   = false;
+        bool tok_embd_pinned = false;
+        llama_context * tgt  = nullptr;
+        ggml_backend_t  backend = nullptr;
+        ggml_context_ptr        ctx_scratch;
+        ggml_backend_buffer_ptr buf_scratch;
+        ggml_tensor *           t_tokens   = nullptr; // I32 [GGML_MTP_AHEAD_MAX_ROWS]
+        ggml_tensor *           t_embd     = nullptr; // F32 [n_embd, GGML_MTP_AHEAD_MAX_ROWS]
+        ggml_tensor *           t_h        = nullptr; // F32 [n_embd, GGML_MTP_AHEAD_MAX_ROWS]
+        ggml_tensor *           t_carry_h  = nullptr; // F32 [n_embd]
+        ggml_tensor *           t_meta_dev = nullptr; // I32 [sizeof(ggml_mtp_ahead_meta) / 4]
+        ggml_context_ptr        ctx_mask;
+        ggml_backend_buffer_ptr buf_mask;
+        ggml_tensor *           t_mask     = nullptr; // F16 [mask_n_kv_cap, GGML_MTP_AHEAD_MAX_ROWS]
+        int32_t                 mask_n_kv_cap = 0;
+        ggml_backend_buffer_ptr buf_meta_host;
+        ggml_mtp_ahead_meta *   h_meta_pinned = nullptr;
+        ggml_backend_event_ptr  ev_done;
+        bool (*prep_fn)(
+                ggml_backend_t, const ggml_mtp_ahead_params *,
+                const int32_t *, const float *, const float *,
+                const void *, bool,
+                ggml_tensor *, ggml_tensor *, ggml_tensor *, ggml_tensor *,
+                ggml_mtp_ahead_meta *, ggml_mtp_ahead_meta *) = nullptr;
+        bool (*upload_small)(ggml_backend_t, const void *, ggml_tensor *, size_t) = nullptr;
+        void (*unpin_fn)(void *) = nullptr;
+        void * pinned_tok_ptr = nullptr;
+        llama_seq_id seq_id       = 0;
+        llama_pos    base_pos     = -1;
+        llama_token  tok_0        = LLAMA_TOKEN_NULL;
+        int32_t      n_draft      = 0;
+        int32_t      scratch_cell = -1;
+        llama_token  draft_ids[GGML_MTP_AHEAD_MAX_DRAFT] = {};
+        uint64_t n_launches = 0;
+        uint64_t n_hits     = 0;
+        uint64_t n_misses   = 0;
+        uint64_t n_miss_reasons[GGML_MTP_AHEAD_MISS_COUNT] = {};
+    } mtp_ahead;
     std::vector<ggml_backend_buffer_ptr> mtp_input_uploads;
     size_t mtp_input_upload_next = 0;
     ggml_backend_event_ptr mtp_input_upload_done;

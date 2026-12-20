@@ -29,6 +29,7 @@
 #include "llama.h"
 #include "llama-cpp.h"
 #include "ggml-cpp.h"
+#include "ggml-mtp-draft-ahead.h"
 #include "ggml-nano-q8mv.h"
 #include "gguf.h"
 #include "src/llama-ext.h"
@@ -8535,6 +8536,9 @@ private:
             any = any || (s.is_processing() && s.draft_vocab_bypass);
         }
         if (llama_draft_vocab_set_bypass(ctx_dft, any)) {
+            if (spec) {
+                common_speculative_draft_ahead_invalidate(spec.get(), GGML_MTP_AHEAD_MISS_VOCAB_CHANGE);
+            }
             SRV_INF("draft vocab bypass: draft context now scores %s\n", any ? "the full head" : "the shortlist");
         }
     }
@@ -13190,8 +13194,30 @@ private:
                         llama_moe_cache_verify(ctx_tgt, rows.front() - off, (int32_t) rows.size(), 0);
                     }
                 }
+                bool draft_ahead_armed = false;
+                if (spec && ctx_dft && common_speculative_draft_ahead_enabled(spec.get()) &&
+                        batch_phase == LLAMA_DECODE_PHASE_GENERATION && !ovl_win && !ckpt_armed && !handoff_on &&
+                        !ingraph_on && !spec_tree1seq && !spec_q4s_tree && !params_base.speculative.grammar_forced &&
+                        !batch.has_embd() && slots.size() == 1 && !batch.view.tokens.empty()) {
+                    const auto & slot = slots[0];
+                    if (slot.state == SLOT_STATE_GENERATING && slot.can_speculate() && !slot.spec_draft.empty() &&
+                            !slot.spec_is_replay && !slot.spec_smpl_after_verify && slot.spec_tree.empty() &&
+                            !slot.spec_leaf_armed && !slot.spec_media && !slot.prompt.tokens.has_mtmd &&
+                            slot.task && slot.task->params.sampling.grammar.empty() &&
+                            slot.spec_i_batch.size() == slot.spec_draft.size() + 1 &&
+                            n_view == (int32_t) slot.spec_i_batch.size() &&
+                            slot.spec_i_batch.front() == off &&
+                            slot.spec_i_batch.back() == off + n_view - 1) {
+                        draft_ahead_armed = common_speculative_draft_ahead_arm_verify(
+                                spec.get(), slot.id, batch.view.tokens[0].pos[0],
+                                batch.view.tokens[0].id, slot.spec_draft.data(), (int32_t) slot.spec_draft.size());
+                    }
+                }
                 ret = llama_process(ctx_tgt, LLAMA_PROCESS_TYPE_DECODE, batch.view.get());
                 mmproj_rotate_prompt_left = -1; // [GH172] only valid inside the decode above
+                if (ret == 0 && draft_ahead_armed) {
+                    common_speculative_draft_ahead_launch(spec.get());
+                }
                 if (ret == 0 && (spec_tree1seq || spec_q4s_tree)) {
                     batch.tree1seq_hide(off, (llama_seq_id) params_base.n_parallel);
                 }
@@ -14882,6 +14908,9 @@ private:
                 slot.draft_vocab_bypass_note(ids[i], params_base.speculative.draft.vocab_bypass);
 
                 if (!process_token(result, slot, i + 1 == ids.size())) {
+                    if (spec) {
+                        common_speculative_draft_ahead_invalidate(spec.get(), GGML_MTP_AHEAD_MISS_STOP_OR_EOS);
+                    }
                     slot.print_timings();
                     send_final_response(slot);
                     if (ckpt_reply_on() && ckreply_take(slot, "reply-end")) { // [CKREPLY] after the response is out
