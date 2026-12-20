@@ -9987,7 +9987,8 @@ bool llama_context::mtp_ahead_try_consume(llama_seq_id seq_id, int32_t actual_ac
 
     const ggml_mtp_ahead_miss_reason reason = ggml_mtp_ahead_check_hit(pc, *ah.h_meta_pinned);
     if (reason != GGML_MTP_AHEAD_HIT) {
-        ah.carry_h_valid = false;
+        ah.carry_h_valid   = false;
+        mtp_feedback.valid = false;
         ah.n_misses++;
         if (reason >= 0 && reason < GGML_MTP_AHEAD_MISS_COUNT) {
             ah.n_miss_reasons[reason]++;
@@ -9997,7 +9998,8 @@ bool llama_context::mtp_ahead_try_consume(llama_seq_id seq_id, int32_t actual_ac
     }
 
     if (!mem_hyb->ahead_commit_rows(seq_id, ah.base_pos, n_keep_catchup, ah.scratch_cell, keep_draft_row, this)) {
-        ah.carry_h_valid = false;
+        ah.carry_h_valid   = false;
+        mtp_feedback.valid = false;
         ah.n_misses++;
         ah.n_miss_reasons[GGML_MTP_AHEAD_MISS_KV_DRIFT]++;
         mtp_ahead_log_stats(/*force=*/ false);
@@ -10013,6 +10015,22 @@ bool llama_context::mtp_ahead_try_consume(llama_seq_id seq_id, int32_t actual_ac
     src_carry.nb[1] = (size_t) n_embd_h * sizeof(float); src_carry.nb[2] = src_carry.nb[1]; src_carry.nb[3] = src_carry.nb[1];
     ggml_backend_tensor_copy_async(ah.backend, ah.backend, &src_carry, ah.t_carry_h);
     ah.carry_h_valid = true;
+
+    // Seed sequential MTP device feedback (step i >= 1 when n_cap >= 2) with the draft step-0 output h_nextn.
+    if (mtp_feedback.rows != nullptr && mtp_feedback.backend == ah.backend) {
+        const float * h_out = get_embeddings_nextn_ith(ah.n_draft + 1);
+        if (h_out != nullptr && mtp_feedback.rows->ne[0] == n_embd_h) {
+            auto dst_fb = mtp_row_view(mtp_feedback.rows, 0, 1);
+            const size_t nbytes = (size_t) n_embd_h * sizeof(float);
+            if (!ah.upload_small || !ah.upload_small(ah.backend, h_out, &dst_fb, nbytes)) {
+                ggml_backend_tensor_set(&dst_fb, h_out, 0, nbytes);
+            }
+            mtp_feedback.valid = true;
+            mtp_feedback.pos   = actual_draft_pos;
+        } else {
+            mtp_feedback.valid = false;
+        }
+    }
 
     if (out_sample_idx) {
         *out_sample_idx = ah.n_draft + 1;
@@ -10032,6 +10050,7 @@ void llama_context::mtp_ahead_discard(int32_t miss_reason) {
     }
     ah.in_flight       = false;
     ah.carry_h_valid   = false;
+    mtp_feedback.valid = false;
     if (sched) {
         ggml_backend_sched_synchronize(sched.get());
     }

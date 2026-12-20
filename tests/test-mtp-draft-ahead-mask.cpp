@@ -18,6 +18,7 @@
 #include "../src/llama-graph.h"
 #include "../src/llama-kv-cache.h"
 #include "../src/llama-memory-hybrid.h"
+#include "../src/llama-memory-hybrid-idx.h"
 #include "../src/llama-model.h"
 #include "test-kv-writer.h"
 
@@ -81,6 +82,136 @@ static const char * fake_dev_buft_name(ggml_backend_buffer_type_t) {
 
 static bool fake_dev_buft_is_host(ggml_backend_buffer_type_t) {
     return false;
+}
+
+static void apply_contiguous_batch(
+        const llama_model & model,
+        llama_memory_i & mem,
+        llama_pos pos_start,
+        uint32_t n_tok) {
+    llama_batch_ext be(
+            /*n_tokens_max=*/   n_tok,
+            /*n_embd_inp=*/     0,
+            /*n_embd_inp_enc=*/ 0,
+            /*n_seq_max=*/      1,
+            /*mem=*/            &mem,
+            /*n_vocab=*/        (llama_token) k_vocab,
+            /*n_pos_per_embd=*/ model.hparams.n_pos_per_embd());
+    for (uint32_t i = 0; i < n_tok; ++i) {
+        const int32_t idx = be.add_token(0);
+        require(idx == (int32_t) i, "apply_contiguous_batch add_token");
+        require(be.set_token_id(idx, (llama_token) ((pos_start + (llama_pos) i) % (k_vocab - 1) + 1)), "set_token_id");
+        const llama_pos p = pos_start + (llama_pos) i;
+        require(be.set_token_pos(idx, &p), "set_token_pos");
+        require(be.set_output(idx, i == n_tok - 1), "set_output");
+    }
+    llama_batch_allocr balloc(model.hparams.n_pos_per_embd());
+    require(balloc.init(be, model.vocab, /*output_all=*/ false), "balloc.init consecutive check (Y == X + 1)");
+    auto mctx = mem.init_batch(balloc, /*n_ubatch=*/ n_tok, /*embd_all=*/ false);
+    require(mctx != nullptr && mctx->get_status() == LLAMA_MEMORY_STATUS_SUCCESS, "mem.init_batch");
+    require(mctx->apply(), "mctx.apply");
+}
+
+// Regression test for multi-cycle DRAFT-AHEAD KV position consistency across mem_attn + empty mem_recr:
+// Before the fix, ahead_commit_rows() updated mem_attn/mem_idx but left mem_recr stuck at the pre-cycle-1
+// position X, so llama_memory_hybrid::seq_pos_max() = min(mem_attn, mem_recr) returned X on cycle 2 while
+// the next batch started at Y = X + n_keep_catchup + 1, failing llama_batch_allocr::init() with Y != X + 1.
+static void test_hybrid_idx_multi_cycle_commit(const llama_model & model) {
+    llama_memory_hybrid_idx mem(
+            model,
+            /*no_alloc=*/       false,
+            /*type_k=*/         GGML_TYPE_F16,
+            /*type_v=*/         GGML_TYPE_F16,
+            /*v_trans=*/        false,
+            /*kv_size=*/        k_kv_size,
+            /*n_swa=*/          0,
+            /*swa_type=*/       LLAMA_SWA_TYPE_NONE,
+            /*type_r=*/         GGML_TYPE_F32,
+            /*type_s=*/         GGML_TYPE_F32,
+            /*rs_size=*/        1,
+            /*n_seq_max=*/      1,
+            /*n_rs_seq=*/       1,
+            /*gdn_replay_req=*/ false,
+            /*offload=*/        false,
+            /*unified=*/        false,
+            /*filter_attn=*/    [](int32_t) { return true; },
+            /*filter_recr=*/    [](int32_t) { return false; },
+            /*filter_idx=*/     nullptr);
+
+    // Prefill 6 tokens (positions 0..5).
+    apply_contiguous_batch(model, mem, 0, 6);
+    require(mem.seq_pos_max(0) == 5, "prefill seq_pos_max == 5");
+    require(mem.get_mem_attn()->seq_pos_max(0) == 5, "prefill attn pos_max == 5");
+    require(mem.get_mem_recr()->seq_pos_max(0) == 5, "prefill recr pos_max == 5");
+
+    struct cycle_spec {
+        int32_t n_draft;
+        int32_t actual_accepted;
+        int32_t n_cap;
+    };
+    const cycle_spec cycles[] = {
+        { 1, 1, 1 }, // Cycle 1: n_draft=1, acc=1, keep_draft_row=false (exact X=5, Y=8 failure case)
+        { 2, 1, 2 }, // Cycle 2: n_draft=2, acc=1, keep_draft_row=true + compaction + step i=1 decode
+        { 3, 0, 3 }, // Cycle 3: n_draft=3, acc=0, keep_draft_row=true + compaction + step i=1,2 decode
+        { 3, 3, 2 }, // Cycle 4: n_draft=3, acc=3 (full accept, no compaction) + step i=1 decode
+        { 2, 0, 1 }, // Cycle 5: n_draft=2, acc=0, keep_draft_row=false
+    };
+
+    llama_pos base_pos = 6;
+    for (const auto & cy : cycles) {
+        const int32_t n_rows       = cy.n_draft + 2;
+        const int32_t scratch_cell = (int32_t) base_pos + cy.n_draft + 1;
+        const int32_t n_keep       = cy.actual_accepted + 1;
+        const bool    keep_draft   = cy.n_cap >= 2;
+        const int32_t total_commit = n_keep + (keep_draft ? 1 : 0);
+
+        // 1. Draft-ahead launch: stage [base_pos .. scratch_cell], then immediately roll back CPU metadata.
+        require(mem.ahead_can_stage(0, base_pos, n_rows), "ahead_can_stage before launch");
+        apply_contiguous_batch(model, mem, base_pos, (uint32_t) n_rows);
+        require(mem.seq_rm(0, base_pos, -1), "rollback after draft-ahead launch");
+        require(mem.seq_pos_max(0) == base_pos - 1, "rollback restores hybrid seq_pos_max");
+        require(mem.get_mem_recr()->seq_pos_max(0) == base_pos - 1, "rollback restores recr seq_pos_max");
+
+        // 2. Draft-ahead HIT commit: advance mem_attn and mem_recr in lockstep.
+        require(mem.ahead_commit_rows(0, base_pos, n_keep, scratch_cell, keep_draft, nullptr),
+                "ahead_commit_rows succeeds");
+        const llama_pos committed_end = base_pos + total_commit - 1;
+        require(mem.seq_pos_max(0) == committed_end, "hybrid seq_pos_max matches committed_end");
+        require(mem.get_mem_attn()->seq_pos_max(0) == committed_end, "attn seq_pos_max matches committed_end");
+        require(mem.get_mem_recr()->seq_pos_max(0) == committed_end, "recr seq_pos_max matches committed_end");
+
+        // 3. Follow-up draft steps i = 1..n_cap-1 when keep_draft_row == true.
+        if (keep_draft) {
+            for (int32_t step = 1; step < cy.n_cap; ++step) {
+                const llama_pos step_pos = base_pos + n_keep + step;
+                apply_contiguous_batch(model, mem, step_pos, 1);
+                require(mem.seq_pos_max(0) == step_pos, "follow-up draft step advances seq_pos_max");
+            }
+        }
+
+        // 4. Server post-draft trim (tools/server/server-context.cpp: ckpt.pos_max + 1 == base_pos + n_keep).
+        const llama_pos next_base = base_pos + n_keep;
+        require(mem.seq_rm(0, next_base, -1), "post-draft server trim");
+        require(mem.seq_pos_max(0) == next_base - 1, "post-trim hybrid seq_pos_max == next_base - 1");
+        require(mem.get_mem_attn()->seq_pos_max(0) == next_base - 1, "post-trim attn seq_pos_max");
+        require(mem.get_mem_recr()->seq_pos_max(0) == next_base - 1, "post-trim recr seq_pos_max");
+
+        base_pos = next_base;
+    }
+
+    // 5. Cold-start (base_pos == 0) commit on a fresh hybrid-idx memory.
+    llama_memory_hybrid_idx mem_cold(
+            model, false, GGML_TYPE_F16, GGML_TYPE_F16, false, k_kv_size, 0, LLAMA_SWA_TYPE_NONE,
+            GGML_TYPE_F32, GGML_TYPE_F32, 1, 1, 1, false, false, false,
+            [](int32_t) { return true; }, [](int32_t) { return false; }, nullptr);
+    require(mem_cold.ahead_can_stage(0, 0, 3), "cold ahead_can_stage at base_pos=0");
+    apply_contiguous_batch(model, mem_cold, 0, 3);
+    require(mem_cold.seq_rm(0, 0, -1), "cold rollback to empty");
+    require(mem_cold.ahead_commit_rows(0, 0, 2, 2, false, nullptr), "cold commit at base_pos=0");
+    require(mem_cold.seq_pos_max(0) == 1, "cold hybrid seq_pos_max == 1");
+    require(mem_cold.get_mem_recr()->seq_pos_max(0) == 1, "cold recr seq_pos_max == 1");
+    apply_contiguous_batch(model, mem_cold, 2, 2);
+    require(mem_cold.seq_pos_max(0) == 3, "follow-up batch after cold commit");
 }
 
 int main() {
@@ -279,6 +410,8 @@ int main() {
     ggml_backend_buffer_free(host_buf);
     ggml_free(gctx);
     }
+
+    test_hybrid_idx_multi_cycle_commit(*model);
 
     llama_model_free(model);
     llama_backend_free();

@@ -77,6 +77,10 @@ public:
     int32_t      tree1seq_live_r_base_row(const llama_ubatch * ubatch) const;
     bool         tree1seq_commit(llama_context * lctx, llama_seq_id seq, const int32_t * path_cols, int32_t n);
 
+    // GPU Tail Speculative Draft-Ahead (LLAMA_MTP_DRAFT_AHEAD=1): position-only commit for empty (0-layer) recurrent memory
+    bool         ahead_can_stage  (llama_seq_id seq_id, llama_pos base_pos) const;
+    bool         ahead_commit_rows(llama_seq_id seq_id, llama_pos base_pos, int32_t total);
+
     ggml_tensor * get_ingr_tree_l(int32_t il) const;
     ggml_tensor * get_s_tree_base_l(int32_t il) const;
     ggml_tensor * get_r_tree_l(int32_t il) const;

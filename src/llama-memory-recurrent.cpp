@@ -5481,3 +5481,40 @@ ggml_tensor * llama_memory_recurrent_context::get_r_tree_l(int32_t il) const {
 ggml_tensor * llama_memory_recurrent_context::get_p_tree_l(int32_t il) const {
     return mem != nullptr ? mem->get_p_tree_l(il) : nullptr;
 }
+
+bool llama_memory_recurrent::ahead_can_stage(llama_seq_id seq_id, llama_pos base_pos) const {
+    if (!is_empty() || seq_id != 0 || base_pos < 0 || (uint32_t) seq_id >= size) {
+        return false;
+    }
+    const int32_t tail_id = cells[seq_id].tail;
+    if (base_pos == 0) {
+        return tail_id < 0 && used == 0;
+    }
+    if (tail_id < 0 || (uint32_t) tail_id >= size) {
+        return false;
+    }
+    const auto & cell = cells[tail_id];
+    return cell.seq_id.size() == 1 && cell.has_seq_id(seq_id) && cell.pos == base_pos - 1;
+}
+
+bool llama_memory_recurrent::ahead_commit_rows(llama_seq_id seq_id, llama_pos base_pos, int32_t total) {
+    if (total < 1 || !ahead_can_stage(seq_id, base_pos)) {
+        return false;
+    }
+    const llama_pos new_pos = base_pos + total - 1;
+    if (base_pos == 0) {
+        cells[0].pos = new_pos;
+        cells[0].src = 0;
+        cells[0].seq_id.clear();
+        cells[0].seq_id.insert(seq_id);
+        cells[seq_id].tail = 0;
+        head = 0;
+        n    = 1;
+        used = 1;
+    } else {
+        const int32_t tail_id = cells[seq_id].tail;
+        cells[tail_id].pos = new_pos;
+        cells[tail_id].src = tail_id;
+    }
+    return true;
+}
