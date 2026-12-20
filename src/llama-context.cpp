@@ -3616,14 +3616,15 @@ llama_context::~llama_context() {
             mtp_ahead.tgt->mtp_ahead_src.dft_peer = nullptr;
         }
     }
-    // unpin even when ~ctx_tgt ran first and cleared mtp_ahead.enabled (else the host registration leaks)
-    if (mtp_ahead.tok_embd_pinned && mtp_ahead.unpin_fn && mtp_ahead.pinned_tok_ptr) {
+    // release owned host tok_embd mapping/copy even when ~ctx_tgt ran first and cleared mtp_ahead.enabled
+    if (mtp_ahead.tok_embd_cleanup_ptr && mtp_ahead.unmap_host_fn && mtp_ahead.tok_embd_cleanup_mode != 0) {
         if (sched) {
             ggml_backend_sched_synchronize(sched.get());
         }
-        mtp_ahead.unpin_fn(mtp_ahead.pinned_tok_ptr);
-        mtp_ahead.tok_embd_pinned = false;
-        mtp_ahead.pinned_tok_ptr  = nullptr;
+        mtp_ahead.unmap_host_fn(mtp_ahead.tok_embd_cleanup_ptr, mtp_ahead.tok_embd_cleanup_mode);
+        mtp_ahead.tok_embd_cleanup_ptr  = nullptr;
+        mtp_ahead.tok_embd_cleanup_mode = 0;
+        mtp_ahead.tok_embd_dev_ptr      = nullptr;
     }
     perf_print_gdn_state_dst(__func__);
     if (n_mtp_mixed_evals > 0 || n_mtp_mixed_builds > 0) {
@@ -9456,7 +9457,10 @@ bool llama_context::mtp_ahead_init(llama_context & target) {
         return false;
     }
     auto & ah = mtp_ahead;
-    if (ah.enabled && !ah.failed) {
+    if (ah.failed) {
+        return false;
+    }
+    if (ah.enabled) {
         return true;
     }
     const char * upload_env = getenv("GGML_SCHED_UPLOAD_KERNEL");
@@ -9505,8 +9509,15 @@ bool llama_context::mtp_ahead_init(llama_context & target) {
         return false;
     }
 
+    ggml_backend_buffer_type_t dev_buft  = ggml_backend_get_default_buffer_type(be_dft);
+    ggml_backend_buffer_type_t host_buft = ggml_backend_dev_host_buffer_type(dev_dft);
+    if (!dev_buft || !host_buft) {
+        return false;
+    }
+
     const bool tok_is_host = ggml_backend_buffer_is_host(model.tok_embd->buffer);
     bool has_gather = false;
+    const void * tok_embd_dev_ptr = model.tok_embd->data;
     if (tok_is_host) {
         // k_mtp_ahead_prep strides dst_embd by n_embd_nextn and the prep validator requires t_embd->ne[0] == n_embd_nextn,
         // while t_embd is n_embd_inp wide: refuse instead of failing every launch
@@ -9520,42 +9531,50 @@ bool llama_context::mtp_ahead_init(llama_context & target) {
                     __func__, ggml_type_name(ttype));
             return false;
         }
-        auto pin_contains = (bool (*)(const void *, size_t)) ggml_backend_reg_get_proc_address(reg, "ggml_backend_cuda_host_pin_contains");
-        auto pin_ro       = (bool (*)(void *, size_t)) ggml_backend_reg_get_proc_address(reg, "ggml_backend_cuda_host_pin_ro");
-        ah.unpin_fn       = (void (*)(void *)) ggml_backend_reg_get_proc_address(reg, "ggml_backend_cuda_host_unpin");
+        auto map_host = (bool (*)(ggml_backend_t, const void *, size_t, bool, const void **, void **, int32_t *))
+                ggml_backend_reg_get_proc_address(reg, "ggml_backend_cuda_mtp_draft_ahead_map_host");
+        ah.unmap_host_fn = (void (*)(void *, int32_t))
+                ggml_backend_reg_get_proc_address(reg, "ggml_backend_cuda_mtp_draft_ahead_unmap_host");
         const size_t tok_bytes = ggml_nbytes(model.tok_embd);
-        if (!pin_contains || !pin_contains(model.tok_embd->data, tok_bytes)) {
-            if (!pin_ro || !pin_ro(model.tok_embd->data, tok_bytes)) {
-                LLAMA_LOG_WARN("%s: [DRAFT-AHEAD] disabled: could not map/pin host tok_embd (%.1f MiB)\n",
-                        __func__, tok_bytes / 1048576.0);
-                return false;
-            }
-            ah.tok_embd_pinned = true;
-            ah.pinned_tok_ptr  = model.tok_embd->data;
+        const bool known_cuda_host = ggml_backend_buffer_get_type(model.tok_embd->buffer) == host_buft;
+        const void * dev_ptr = nullptr;
+        void * cleanup_ptr = nullptr;
+        int32_t cleanup_mode = 0;
+        if (!map_host || !ah.unmap_host_fn ||
+                !map_host(be_dft, model.tok_embd->data, tok_bytes, known_cuda_host, &dev_ptr, &cleanup_ptr, &cleanup_mode) ||
+                !dev_ptr) {
+            const char * buft_name = ggml_backend_buft_name(ggml_backend_buffer_get_type(model.tok_embd->buffer));
+            LLAMA_LOG_WARN("%s: [DRAFT-AHEAD] disabled: could not map/pin host tok_embd (%.1f MiB, buft=%s)\n",
+                    __func__, tok_bytes / 1048576.0, buft_name ? buft_name : "unknown");
+            return false;
         }
+        tok_embd_dev_ptr         = dev_ptr;
+        ah.tok_embd_dev_ptr      = dev_ptr;
+        ah.tok_embd_cleanup_ptr  = cleanup_ptr;
+        ah.tok_embd_cleanup_mode = cleanup_mode;
         has_gather = true;
+    } else {
+        ah.tok_embd_dev_ptr      = tok_embd_dev_ptr;
+        ah.tok_embd_cleanup_ptr  = nullptr;
+        ah.tok_embd_cleanup_mode = 0;
     }
-    // undo the pin on every failed return below
+    // release owned host mapping/copy on every failed return below
     struct ahead_pin_guard {
         llama_context * c;
         bool armed = true;
         ~ahead_pin_guard() {
             auto & a = c->mtp_ahead;
-            if (armed && a.tok_embd_pinned && a.unpin_fn && a.pinned_tok_ptr) {
-                a.unpin_fn(a.pinned_tok_ptr);
-                a.tok_embd_pinned = false;
-                a.pinned_tok_ptr  = nullptr;
+            if (armed && a.tok_embd_cleanup_ptr && a.unmap_host_fn && a.tok_embd_cleanup_mode != 0) {
+                a.unmap_host_fn(a.tok_embd_cleanup_ptr, a.tok_embd_cleanup_mode);
+                a.tok_embd_cleanup_ptr  = nullptr;
+                a.tok_embd_cleanup_mode = 0;
+                a.tok_embd_dev_ptr      = nullptr;
             }
         }
     } pin_guard{this};
 
     const int64_t n_embd_h   = model.hparams.n_embd_nextn();
     const int64_t n_embd_inp = model.hparams.n_embd_inp();
-    ggml_backend_buffer_type_t dev_buft  = ggml_backend_get_default_buffer_type(be_dft);
-    ggml_backend_buffer_type_t host_buft = ggml_backend_dev_host_buffer_type(dev_dft);
-    if (!dev_buft || !host_buft) {
-        return false;
-    }
 
     // Allocate target-side verify capture scratch + verify-done CUDA event once.
     auto & src = target.mtp_ahead_src;
@@ -9622,9 +9641,12 @@ bool llama_context::mtp_ahead_init(llama_context & target) {
 
     const auto * mem_hyb = static_cast<const llama_memory_hybrid_idx *>(memory.get());
     const bool is_sj = mem_hyb->get_mem_attn() && mem_hyb->get_mem_attn()->is_sj_kvarn();
+    const char * tok_mode = !tok_is_host ? "gpu"
+            : (ah.tok_embd_cleanup_mode == 0 ? "host-existing"
+            : (ah.tok_embd_cleanup_mode == 1 ? "host-registered" : "host-pinned-copy"));
     LLAMA_LOG_WARN("%s: [DRAFT-AHEAD] enabled (LLAMA_MTP_DRAFT_AHEAD=1): GPU tail speculative draft-ahead active "
             "(arch=nemochonk, tok_embd=%s, sj_kvarn=%d, n_embd=%lld, scratch=%.3f MiB)\n",
-            __func__, tok_is_host ? "host-pinned" : "gpu", is_sj ? 1 : 0, (long long) n_embd_h,
+            __func__, tok_mode, is_sj ? 1 : 0, (long long) n_embd_h,
             (ggml_backend_buffer_get_size(ah.buf_scratch.get()) + ggml_backend_buffer_get_size(src.buf.get())) / 1048576.0);
     return true;
 }
@@ -9805,8 +9827,8 @@ bool llama_context::mtp_ahead_prep_launch(const llama_memory_context_i * mctx) {
             (const int32_t *) src.t_verify_ids->data,
             (const float *)   src.t_verify_h->data,
             (const float *)   ah.t_carry_h->data,
-            model.tok_embd->data,
-            ah.tok_embd_host,
+            ah.tok_embd_dev_ptr ? ah.tok_embd_dev_ptr : model.tok_embd->data,
+            ah.tok_embd_dev_ptr == nullptr && ah.tok_embd_host,
             ah.has_embd_gather ? nullptr : ah.t_tokens,
             ah.has_embd_gather ? ah.t_embd : nullptr,
             ah.t_h,
