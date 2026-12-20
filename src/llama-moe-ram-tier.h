@@ -190,6 +190,9 @@ public:
     void  add_scores(int32_t layer, const float * w, int64_t n_expert);
     void  scale_scores(float f);
     float score(const void * host, int64_t e) const;
+    // admission victims must belong to a layer below `layer` (B1: the layers this prompt has passed, so an expert a
+    // later layer of the same prompt will hit is not evicted first); INT32_MAX = any layer
+    void  set_admit_layer_floor(int32_t layer);
 
     llama_moe_ram_stats stats() const;
     void print_stats(const char * tag) const;

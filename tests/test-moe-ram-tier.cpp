@@ -366,6 +366,32 @@ int main() {
         CHECK(tier.stats().resident <= budget);
     }
 
+    // Test 2e: set_admit_layer_floor(): admission victims only from layers below the floor
+    {
+        const size_t sb = align_up_64(stride_a);
+        llama_moe_ram_tier tier(align_up_4k(2 * sb), 2);
+        const int64_t half = n_exp / 2;
+        CHECK(tier.add(host_a, fd, head_a, stride_a, half, 0, &tier));
+        CHECK(tier.add(host_a + (size_t) half * stride_a, fd, head_a + (size_t) half * stride_a, stride_a, half, 1, &tier));
+        CHECK(tier.finalize(false));
+        tier.epoch();
+        std::vector<char> one(stride_a);
+        for (int64_t e = half; e < half + 2; ++e) { // layer 1, free slots
+            CHECK(tier.read(host_a + (size_t) e * stride_a, stride_a, one.data(), true, 32));
+        }
+        CHECK(tier.resident(host_a + (size_t) half * stride_a, 0) && tier.resident(host_a + (size_t) half * stride_a, 1));
+        std::vector<float> w(half, 0.0f);
+        w[0] = 50.0f;
+        tier.add_scores(0, w.data(), half);
+        tier.set_admit_layer_floor(1); // layer 0 is being read: layer-1 residents are protected
+        CHECK(tier.read(host_a, stride_a, one.data(), true, 32));
+        CHECK(!tier.resident(host_a, 0));
+        tier.set_admit_layer_floor(2); // layer 1 passed
+        CHECK(tier.read(host_a, stride_a, one.data(), true, 32));
+        CHECK(tier.resident(host_a, 0));
+        CHECK(memcmp(one.data(), file_a(0), stride_a) == 0);
+    }
+
     // -------------------------------------------------------------------------
     // Test 3: STRP ranked warm-seeding (gate/down loaded together, 0 evictions)
     // -------------------------------------------------------------------------

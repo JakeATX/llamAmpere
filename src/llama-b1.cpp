@@ -1554,6 +1554,7 @@ void llama_b1::start_streaming() {
         if (b1_tier_admit()) {
             static const float decay = (float) std::clamp(atof(getenv("LLAMA_B1_TIER_DECAY") ? getenv("LLAMA_B1_TIER_DECAY") : "0.5"), 0.0, 1.0);
             tier->scale_scores(decay);
+            tier->set_admit_layer_floor(0);
         }
         ram_at_begin = tier->stats();
     }
@@ -1838,6 +1839,12 @@ void llama_b1::coordinator() {
 
         const int il   = steps[k].il;
         const int slot = steps[k].slot;
+        if (b1_tier_admit()) {
+            // [B1A] admissions of this layer may only evict experts of the layers this prompt has passed
+            if (llama_moe_ram_tier * t = llama_moe_ram_tier_global()) {
+                t->set_admit_layer_floor(il);
+            }
+        }
         if (k >= n_exp_slots()) {
             std::lock_guard<std::mutex> ls(mtx_stream);
             ggml_backend_event_wait(backend_copy, ev_free[slot]);
@@ -2248,6 +2255,7 @@ void llama_b1::end(bool failed) {
                 read_s, read_s > 0 ? (rs.bytes_read - ram_at_begin.bytes_read)/1e9/read_s : 0.0,
                 (unsigned long long) (rs.fallbacks - ram_at_begin.fallbacks));
         if (b1_tier_admit()) {
+            tier->set_admit_layer_floor(INT32_MAX);
             LLAMA_LOG_WARN("%s: [B1A] tier admission: %llu experts admitted (%.2f GiB), %llu rejected, %llu evictions; "
                     "pool %.2f of %.2f GiB in use\n", __func__,
                     (unsigned long long) (rs.admitted - ram_at_begin.admitted),

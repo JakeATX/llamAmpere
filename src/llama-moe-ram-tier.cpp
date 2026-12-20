@@ -672,6 +672,7 @@ struct llama_moe_ram_tier::impl {
     std::map<uintptr_t, size_t> by_host; // host begin -> region index
     std::unordered_map<int32_t, std::vector<size_t>> by_layer; // layer -> region indices
     std::vector<ram_entry> entries;
+    int32_t admit_floor = INT32_MAX; // set_admit_layer_floor(): victims only from layers below it
     std::vector<float> score; // per entry: frequency score for read(..., admit) (add_scores / ensure touches)
     std::vector<ram_pool> pools;
 
@@ -1020,6 +1021,10 @@ struct llama_moe_ram_tier::impl {
                 best = (int64_t) s; // freed by remove()
                 best_score = -1.0f;
                 break;
+            }
+            const ram_region & vr = regions[entries[(size_t) sl.entry_id].region];
+            if (vr.layer >= admit_floor) {
+                continue;
             }
             seen++;
             const float sc = score[(size_t) sl.entry_id];
@@ -2104,6 +2109,11 @@ void llama_moe_ram_tier::scale_scores(float f) {
     }
 }
 
+void llama_moe_ram_tier::set_admit_layer_floor(int32_t layer) {
+    std::lock_guard<std::mutex> lk(pimpl->mtx);
+    pimpl->admit_floor = layer;
+}
+
 float llama_moe_ram_tier::score(const void * host, int64_t e) const {
     auto & P = *pimpl;
     std::lock_guard<std::mutex> lk(P.mtx);
@@ -2212,6 +2222,7 @@ bool llama_moe_ram_tier::read(const void *, size_t, void *, bool, size_t) { retu
 void llama_moe_ram_tier::add_scores(int32_t, const float *, int64_t) {}
 void llama_moe_ram_tier::scale_scores(float) {}
 float llama_moe_ram_tier::score(const void *, int64_t) const { return 0.0f; }
+void llama_moe_ram_tier::set_admit_layer_floor(int32_t) {}
 llama_moe_ram_stats llama_moe_ram_tier::stats() const { return {}; }
 void llama_moe_ram_tier::print_stats(const char *) const {}
 bool llama_moe_ram_tier::resident(const void *, int64_t) const { return false; }
