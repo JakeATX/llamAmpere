@@ -6856,6 +6856,7 @@ static bool ggml_cuda_compute_forward(ggml_backend_cuda_context & ctx, struct gg
             break;
         case GGML_OP_MUL_MAT_ID:
             if (ggml_cuda_moe_cache_device_compute(ctx, dst)) {
+                ggml_cuda_nano_mmid2_warn_device_cache_bypass(ctx, dst);
                 // KLM-TYPECOV: the small-card expert cache route (device-side hit/miss kernels; its inner routes are not itemised)
                 GGML_CUDA_PATH_FAM("moe-cache:entry", "mul_mat_id", dst->src[0], dst->ne[2]);
             } else {
@@ -20963,8 +20964,8 @@ static int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph 
     if (ggml_cuda_fusion_disabled()) {
         return 0;
     }
-    // [MOE_REDUCE_PAR] (moe-reduce-par.cuh, GGML_CUDA_MOE_REDUCE_PAR=1, default off): decode expert sum in one launch
-    if ((cgraph->nodes[i]->op == GGML_OP_ADD || cgraph->nodes[i]->op == GGML_OP_MUL) && ggml_cuda_moe_reduce_par_on() &&
+    // [MOE_REDUCE_PAR] (moe-reduce-par.cuh, default ON on sm_80+; GGML_CUDA_MOE_REDUCE_PAR=0 or LLAMA_DEFAULTS=legacy disables): decode expert sum in one launch
+    if ((cgraph->nodes[i]->op == GGML_OP_ADD || cgraph->nodes[i]->op == GGML_OP_MUL) && ggml_cuda_moe_reduce_par_on(cuda_ctx->device) &&
             cuda_ctx->curr_stream_no == 0 && cuda_ctx->stream_context().concurrent_events.empty()) {
         ggml_cuda_moe_reduce_par_match mrp;
         const int n_mrp = ggml_cuda_match_moe_reduce_par(cgraph, i, ggml_cuda_info().devices[cuda_ctx->device].nsm, mrp);

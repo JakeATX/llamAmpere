@@ -8,6 +8,7 @@
 #include "llama-moe-og-exact.h"
 #include "ggml-moe-onegraph.h"
 #include "ggml-top-k-mr.h"
+#include "ggml-defaults.h"
 #include "llama-nano-draft-shortlist.h"
 
 #include <atomic>
@@ -84,7 +85,13 @@ static bool nc_mtp_narrow_requested(const llm_graph_params & params) {
         return false;
     }
     const char * e = getenv("LLAMA_NANO_MTP_NARROW");
-    return e && strcmp(e, "1") == 0;
+    if (e == nullptr || e[0] == '\0') {
+        e = getenv("LLAMA_MTP_NARROW");
+    }
+    if (e != nullptr && e[0] != '\0') {
+        return strcmp(e, "0") != 0 && atoi(e) != 0;
+    }
+    return !ggml_defaults_legacy() && cp.n_seq_max == 1;
 }
 
 // the rows of the indexer cache that this ubatch writes. The attention cache of an SJ-KVaRN context addresses its ring by
@@ -575,9 +582,31 @@ ggml_tensor * llm_build_nemochonk_base::build_dsa(
     cb(ik_cur, "indexer_k", il);
     ggml_build_forward_expand(gf, mctx_idx->cpy_k(ctx0, ik_cur, inp_idx->k_idxs, il));
 
-    // fork (NANO-MTPNARROW): q == nullptr asks for the cache stores only (the MTP catch-up rows); see graph_mtp
+    // fork (NANO-MTPNARROW): q == nullptr asks for the cache stores only (the MTP catch-up rows); see graph_mtp.
+    // Supports both F16/plain KV and SJ-KVaRN 4/4 (via build_attn_store) and both dense and sparse n_kv regimes.
     const bool store_only = q == nullptr;
-    GGML_ASSERT((!store_only || mctx_cur->get_n_kv() > hparams.indexer_top_k) && "store-only needs the sparse path");
+    if (store_only) {
+        const auto keep_projection = [&](const ggml_tensor * w) {
+            // Quantized consumers can select scalar fused RMSNorm even when the standalone norm uses a different float4 reduction.
+            if (ggml_is_quantized(w->type)) {
+                const char * vec = getenv("GGML_CUDA_RMS_NORM_VEC");
+                if (vec && atoi(vec) != 0) {
+                    return true;
+                }
+            }
+            // CUDA groups same-type projections of x. Dropping a partner can switch the remaining product to split-K.
+            return w->ne[1] >= 16 && (w->type == GGML_TYPE_AI65NL || w->type == GGML_TYPE_AIT5_U) &&
+                    (w->type == l.wk->type || w->type == l.wv->type || w->type == l.indexer_attn_k->type);
+        };
+        if (keep_projection(l.wq)) {
+            ggml_build_forward_expand(gf, ggml_reshape_3d(ctx0, build_lora_mm(l.wq, x), n_embd_head_k, n_head, n_tokens));
+        }
+        build_attn_store(inp, k, v, il);
+        if (mctx_cur->get_n_kv() > hparams.indexer_top_k && keep_projection(l.indexer_proj)) {
+            ggml_build_forward_expand(gf, build_lora_mm(l.indexer_proj, x));
+        }
+        return nullptr;
+    }
 
     // with at most top-k cells every visible cell is selected: plain attention, which stores K/V itself
     if (mctx_cur->get_n_kv() <= hparams.indexer_top_k) {
@@ -587,63 +616,32 @@ ggml_tensor * llm_build_nemochonk_base::build_dsa(
     }
 
     // lightning indexer: 4 (Nano) or 8 (Flash) query heads of 128, one shared key; q reads the same normed input
-    // (store-only: the nodes are left out; nothing would consume them)
-    ggml_tensor * iq = nullptr;
-    ggml_tensor * iw = nullptr;
-    if (!store_only) {
-        iq = build_norm(x, l.indexer_q_norm, l.indexer_q_norm_b, LLM_NORM, il);
-        iq = ggml_reshape_3d(ctx0, build_lora_mm(l.indexer_attn_q_b, iq), d, h, n_tokens);
-        cb(iq, "indexer_q", il);
-        // pre-scaled, so that the score tensor is not scaled afterwards
-        iw = ggml_scale(ctx0, build_lora_mm(l.indexer_proj, x), 1.0f/sqrtf(float(d*h)));
-    }
+    auto * iq = build_norm(x, l.indexer_q_norm, l.indexer_q_norm_b, LLM_NORM, il);
+    iq = ggml_reshape_3d(ctx0, build_lora_mm(l.indexer_attn_q_b, iq), d, h, n_tokens);
+    cb(iq, "indexer_q", il);
+    // pre-scaled, so that the score tensor is not scaled afterwards
+    auto * iw = ggml_scale(ctx0, build_lora_mm(l.indexer_proj, x), 1.0f/sqrtf(float(d*h)));
 
     // store K/V as build_attn does: Hadamard rotation of rotated caches, SJ-KVaRN rotation, cache writes, SJ-KVaRN records
     if (inp->self_k_rot[il]) {
-        if (!store_only) {
-            q = llama_mul_mat_hadamard(ctx0, q, inp->self_k_rot[il]);
-        }
+        q = llama_mul_mat_hadamard(ctx0, q, inp->self_k_rot[il]);
         k = llama_mul_mat_hadamard(ctx0, k, inp->self_k_rot[il]);
     }
     if (inp->self_v_rot[il]) {
         v = llama_mul_mat_hadamard(ctx0, v, inp->self_v_rot[il]);
     }
     const bool sj = inp->self_sj_kvarn_desc != nullptr;
-    // the SJ-KVaRN rotation reads q too: graph_mtp never asks for store-only on such a cache
-    GGML_ASSERT(!(sj && store_only) && "store-only does not cover SJ-KVaRN caches");
     bool sj_fused = false;
     if (sj) {
         sj_fused = build_attn_sj_kvarn_rot(inp, q, k, v, il);
     }
-    const auto keep_projection = [&](const ggml_tensor * w) {
-        // Quantized consumers can select scalar fused RMSNorm even when the standalone norm uses a different float4 reduction.
-        if (ggml_is_quantized(w->type)) {
-            const char * vec = getenv("GGML_CUDA_RMS_NORM_VEC");
-            if (vec && atoi(vec) != 0) {
-                return true;
-            }
-        }
-        // CUDA groups same-type projections of x. Dropping a partner can switch the remaining product to split-K.
-        return w->ne[1] >= 16 && (w->type == GGML_TYPE_AI65NL || w->type == GGML_TYPE_AIT5_U) &&
-                (w->type == l.wk->type || w->type == l.wv->type || w->type == l.indexer_attn_k->type);
-    };
-    if (!store_only) {
-        ggml_build_forward_expand(gf, q);
-    } else if (keep_projection(l.wq)) {
-        ggml_build_forward_expand(gf, ggml_reshape_3d(ctx0, build_lora_mm(l.wq, x), n_embd_head_k, n_head, n_tokens));
-    }
+    ggml_build_forward_expand(gf, q);
     ggml_build_forward_expand(gf, v);
     ggml_build_forward_expand(gf, k);
     ggml_build_forward_expand(gf, mctx_cur->cpy_k(ctx0, k, inp->get_k_idxs(), il));
     ggml_build_forward_expand(gf, mctx_cur->cpy_v(ctx0, v, inp->get_v_idxs(), il));
     if (sj) {
         build_attn_sj_kvarn_pend(inp, sj_fused, il);
-    }
-    if (store_only) {
-        if (keep_projection(l.indexer_proj)) {
-            ggml_build_forward_expand(gf, build_lora_mm(l.indexer_proj, x));
-        }
-        return nullptr;
     }
 
     auto * ik = mctx_idx->get_k(ctx0, il); // [d, 1, n_kv, n_stream]
@@ -1192,15 +1190,13 @@ llama_model_nemochonk::graph_mtp::graph_mtp(const llm_graph_params & params) :
     auto * inp_idx = build_inp_nc_idx(mctx_hyb);
 
     // fork: only K/V and indexer keys survive a catch-up with no output or hidden-row reader.
-    // Dense attention stores its own K/V and SJ-KVaRN rotation needs q. Keep the flag in the per-width plan's reuse check.
+    // Works for both F16/plain KV and SJ-KVaRN 4/4 via build_attn_store. Keep the flag in the per-width plan's reuse check.
     inp_idx->narrow_requested = nc_mtp_narrow_requested(params);
-    const auto * inp_attn = inp_hyb->get_attn();
-    const bool kv_only = inp_idx->narrow_requested && inp_attn->mctx->get_n_kv() > hparams.indexer_top_k &&
-            inp_attn->self_sj_kvarn_desc == nullptr;
+    const bool kv_only = inp_idx->narrow_requested;
     if (kv_only) {
         static std::atomic_flag noted = ATOMIC_FLAG_INIT;
         if (!noted.test_and_set()) {
-            LLAMA_LOG_INFO("%s: [NANO-MTPNARROW] MTP catch-up decodes store K/V + indexer keys only (LLAMA_NANO_MTP_NARROW=1)\n", __func__);
+            LLAMA_LOG_INFO("%s: [NANO-MTPNARROW] MTP catch-up decodes store K/V + indexer keys only (LLAMA_NANO_MTP_NARROW=0 disables)\n", __func__);
         }
     }
     auto * ids = kv_only ? nullptr : build_inp_out_ids();

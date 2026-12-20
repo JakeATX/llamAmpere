@@ -1452,8 +1452,12 @@ struct common_gguf_info {
     uint32_t             n_ctx_train         = 0;                            // 0 if unknown
     uint32_t             head_k              = 0;                            // <arch>.attention.key_length, 0 if unknown
     uint32_t             n_layer             = 0;                            // <arch>.block_count, 0 if unknown
+    uint32_t             n_layer_nextn       = 0;                            // <arch>.nextn_predict_layers, 0 if unknown/absent
     uint32_t             head_v              = 0;                            // <arch>.attention.value_length (defaults to head_k)
-    uint32_t             indexer_top_k       = 0;                            // <arch>.attention.indexer_top_k, 0 if unknown/absent
+    uint32_t             indexer_top_k       = 0;                            // <arch>.attention.indexer.top_k, 0 if unknown/absent
+    uint32_t             indexer_n_head      = 0;                            // <arch>.attention.indexer.head_count, 0 if unknown/absent
+    uint32_t             hc_streams          = 0;                            // <arch>.hyper_connection.count, 0 if unknown/absent
+    uint32_t             n_vocab             = 0;                            // tokenizer.ggml.tokens count, 0 if unknown/absent
     bool                 has_compress_ratios = false;                        // GGUF declares <arch>.attention.compress_ratios
     bool                 has_qsa_clock_pool  = false;                        // any layer uses a 4-cell QSA CLOCK pool (compress_ratio == 4)
     bool                 has_chat_tmpl       = false;                        // has the default tokenizer.chat_template

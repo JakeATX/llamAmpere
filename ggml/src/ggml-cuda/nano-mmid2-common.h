@@ -179,14 +179,10 @@ static inline enum nano_mmid2_route nano_mmid2_classify(
         return NANO_MMID2_ROUTE_NONE;
     }
     if (!pol.test_shapes) {
-        // The FFN axis is split across cards for both projections (equal or 1:3 split).
-        const bool up = d.K == 768 && d.ne11 == 1;
-        const bool down = d.M == 768 && d.ne11 == 10;
-        const int64_t ffn = up ? d.M : d.K;
-        const bool bank = d.n_exp == 512 || d.cache_bank || (d.bucket && d.n_exp < 512);
-        if (!d.nano || d.n_ids != 10 || !bank || (!up && !down) ||
-                (ffn != 4096 && ffn != 2048 && ffn != 1024 && ffn != 3072) ||
-                (down && !pol.allow_large)) {
+        // Default UP-only policy (allow_large=false): restrict to broadcast-X (UP/GATE) projections
+        // so split-card small-K DOWN projections (ne11 == n_ids > 1) stay on stock dispatch.
+        // All mathematical bounds, divisibility, alignment, and stride invariants are verified below.
+        if (!pol.allow_large && d.ne11 != 1) {
             return NANO_MMID2_ROUTE_NONE;
         }
     }
