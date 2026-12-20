@@ -15,6 +15,7 @@
 #include <cstdio>
 #include <cstring>
 #include <cstdint>
+#include <cstdlib>
 #include <filesystem>
 #include <memory>
 #include <random>
@@ -2113,6 +2114,187 @@ static int test_nemochonk_mtp(const size_t seed, const float stdev) {
     return !ok;
 }
 
+// [NANO-MTPNARROW] Compare the cache after each catch-up, before a draft can overwrite a row or top-k can hide a changed key.
+static int nanonarrow_setenv(const char * v) {
+#ifdef _WIN32
+    return _putenv_s("LLAMA_NANO_MTP_NARROW", v ? v : "");
+#else
+    return v ? setenv("LLAMA_NANO_MTP_NARROW", v, 1) : unsetenv("LLAMA_NANO_MTP_NARROW");
+#endif
+}
+
+struct nanonarrow_cb_state {
+    bool    counting = false;
+    int64_t n_score  = 0; // indexer_score / kqv_out / attention-residual tensors seen while counting
+};
+
+static bool nanonarrow_cb(struct ggml_tensor * t, bool ask, void * user_data) {
+    auto * st = (nanonarrow_cb_state *) user_data;
+    const bool hit = std::strncmp(t->name, "indexer_score", 13) == 0 || std::strncmp(t->name, "kqv_out", 7) == 0 ||
+            std::strncmp(t->name, "mtp_attn_residual", 17) == 0;
+    if (ask) {
+        return hit;
+    }
+    if (hit && st->counting) {
+        st->n_score++;
+    }
+    return true;
+}
+
+static int test_nemochonk_mtp_narrow(const size_t seed, const float stdev) {
+    const char * env = std::getenv("LLAMA_NANO_MTP_NARROW");
+    struct restore_env {
+        bool present;
+        std::string value;
+        ~restore_env() { GGML_ASSERT(nanonarrow_setenv(present ? value.c_str() : nullptr) == 0); }
+    } restore { env != nullptr, env ? env : "" };
+
+    const llm_arch arch = LLM_ARCH_NEMOCHONK;
+    gguf_context_ptr gguf_ctx = get_gguf_ctx(arch, true);
+    {
+        kv_writer ms(arch, gguf_ctx.get());
+        const uint32_t n_layer = 3;
+        const uint32_t n_ff = 384;
+        std::vector<uint32_t> kv(n_layer), ff(n_layer), ff_exp(n_layer);
+        kv[1] = kv[2] = 1;
+        ff[0] = n_ff;
+        ff_exp[1] = ff_exp[2] = n_ff;
+        ms.add_kv(LLM_KV_BLOCK_COUNT, n_layer);
+        ms.add_kv(LLM_KV_NEXTN_PREDICT_LAYERS, uint32_t(1));
+        ms.add_kv(LLM_KV_ATTENTION_HEAD_COUNT_KV, kv);
+        ms.add_kv(LLM_KV_FEED_FORWARD_LENGTH, ff);
+        ms.add_kv(LLM_KV_EXPERT_FEED_FORWARD_LENGTH, ff_exp);
+        ms.add_kv(LLM_KV_ATTENTION_INDEXER_TOP_K, uint32_t(8));
+    }
+    llama_model_ptr model = get_model(gguf_ctx.get(), nullptr, seed, stdev, {}, LLAMA_SPLIT_MODE_LAYER, nullptr, false, true);
+    llama_context_params cp = llama_context_default_params();
+    cp.n_ctx = 0; cp.n_threads = 4; cp.n_threads_batch = 4; cp.n_ubatch = 64;
+    llama_context_ptr trunk(llama_init_from_model(model.get(), cp));
+    if (!trunk) {
+        throw std::runtime_error("failed to create the trunk context");
+    }
+    const uint32_t n_vocab = llama_vocab_n_tokens(llama_model_get_vocab(model.get()));
+    const uint32_t n_embd  = llama_model_n_embd(model.get());
+    const uint32_t n = 24;
+    std::vector<llama_token> tok;
+    for (uint32_t i = 0; i <= n; i++) { tok.push_back((llama_token) ((11*i + 5) % n_vocab)); }
+    llama_set_embeddings_nextn(trunk.get(), true, false);
+    {
+        common_batch batch(trunk.get());
+        for (uint32_t i = 0; i < n; i++) { batch.add(tok[i], i, 0, true); }
+        if (llama_process(trunk.get(), LLAMA_PROCESS_TYPE_DECODE, batch.get())) {
+            throw std::runtime_error("failed to decode the trunk batch");
+        }
+    }
+    std::vector<float> h((size_t) n*n_embd);
+    for (uint32_t i = 0; i < n; i++) {
+        const float * r = llama_get_embeddings_nextn_ith(trunk.get(), (int32_t) i);
+        if (r == nullptr) {
+            throw std::runtime_error("the trunk returned no nextn embedding");
+        }
+        std::copy(r, r + n_embd, h.begin() + (size_t) i*n_embd);
+    }
+
+    struct result {
+        std::vector<float> logits;
+        std::vector<std::vector<uint8_t>> states;
+        int64_t n_attn = 0;
+    };
+
+    // nextn: 0 = masked (as common/speculative.cpp sets the draft context), 1 = unmasked reader, 2 = not requested
+    auto run = [&](const char * flag, int nextn, bool toggle = false) {
+        result out;
+        GGML_ASSERT(nanonarrow_setenv(flag) == 0);
+        nanonarrow_cb_state st;
+        llama_context_params dp = cp;
+        dp.ctx_type = LLAMA_CONTEXT_TYPE_MTP;
+        dp.cb_eval = nanonarrow_cb;
+        dp.cb_eval_user_data = &st;
+        llama_context_ptr draft(llama_init_from_model(model.get(), dp));
+        if (!draft) {
+            throw std::runtime_error("failed to create the MTP context");
+        }
+        if (nextn != 2) {
+            llama_set_embeddings_nextn(draft.get(), true, /*masked*/ nextn == 0);
+        }
+        auto decode = [&](uint32_t i0, uint32_t cnt, bool logits) {
+            llama_batch_ext_ptr batch(llama_batch_ext_init(draft.get()));
+            for (uint32_t i = i0; i < i0 + cnt; i++) {
+                const int32_t idx = llama_batch_ext_add_token(batch.get(), 0, tok[i + 1]);
+                GGML_ASSERT(idx >= 0);
+                const llama_pos pos[4] = { (llama_pos) i, (llama_pos) i, (llama_pos) i, 0 };
+                llama_batch_ext_set_pos(batch.get(), idx, pos);
+                GGML_ASSERT(llama_batch_ext_set_embd_state(batch.get(), idx, { h.data() + (size_t) i*n_embd, 1, n_embd }));
+                llama_batch_ext_set_output_logits(batch.get(), idx, logits);
+            }
+            st.counting = !logits;
+            if (llama_process(draft.get(), LLAMA_PROCESS_TYPE_DECODE, batch.get())) {
+                throw std::runtime_error("failed to decode the MTP batch");
+            }
+            st.counting = false;
+            if (logits) {
+                const float * l = llama_get_logits_ith(draft.get(), (int32_t) cnt - 1);
+                if (!l) {
+                    throw std::runtime_error("missing MTP draft logits");
+                }
+                out.logits.insert(out.logits.end(), l, l + n_vocab);
+            } else {
+                // Full hybrid sequence state includes the attention K/V and the separate indexer cache.
+                auto & state = out.states.emplace_back(llama_state_seq_get_size(draft.get(), 0));
+                if (state.empty() || llama_state_seq_get_data(draft.get(), state.data(), state.size(), 0) != state.size()) {
+                    throw std::runtime_error("failed to save MTP catch-up state");
+                }
+            }
+        };
+        if (toggle) {
+            // Once the recurrent input layout settles, successive rows can reuse the same catch-up plan.
+            decode(0, 1, false);
+            for (uint32_t i = 1; i <= 3; ++i) {
+                const bool narrow = i == 2;
+                GGML_ASSERT(nanonarrow_setenv(narrow ? "1" : "0") == 0);
+                const auto before = st.n_score;
+                decode(i, 1, false);
+                if ((st.n_score == before) != narrow) {
+                    throw std::runtime_error("MTP catch-up reused the wrong graph after a flag change");
+                }
+            }
+            return out;
+        }
+
+        // M1 advances by one row on rejection and two on acceptance.
+        decode(0, 4, false);
+        for (uint32_t i = 4, cnt = 1; i + cnt < n; cnt = 3 - cnt) {
+            decode(i, cnt, false);
+            i += cnt;
+            decode(i, 1, true);
+            if (!llama_memory_seq_rm(llama_get_memory(draft.get()), 0, (llama_pos) i, -1)) {
+                throw std::runtime_error("failed to remove the MTP draft row");
+            }
+        }
+        out.n_attn = st.n_score;
+        return out;
+    };
+
+    int rc = 0;
+    static const char * nextn_name[3] = { "masked", "unmasked", "off" };
+    for (const int nextn : { 0, 1, 2 }) {
+        const auto off = run("0", nextn);
+        const auto on  = run("1", nextn);
+        bool finite = !off.logits.empty() && off.logits.size() == on.logits.size();
+        for (float x : on.logits) { finite &= std::isfinite(x); }
+        const bool same = finite && std::memcmp(off.logits.data(), on.logits.data(), off.logits.size()*sizeof(float)) == 0;
+        const bool same_cache = !off.states.empty() && off.states == on.states;
+        // masked or no nextn: the narrow graph must engage; an unmasked nextn reader keeps the full graph
+        const bool engaged_ok = off.n_attn > 0 && (nextn != 1 ? on.n_attn == 0 : on.n_attn == off.n_attn);
+        const bool ok = same && same_cache && engaged_ok;
+        printf("nemochonk MTP narrow catch-up, nextn %s: %zu draft rows bit-identical %s, %zu cache states bit-identical %s, catch-up attention tensors off %" PRId64 " on %" PRId64 " %s\n",
+                nextn_name[nextn], off.logits.size()/n_vocab, same ? "yes" : "NO", off.states.size(), same_cache ? "yes" : "NO", off.n_attn, on.n_attn, ok ? "OK" : "FAIL");
+        rc |= !ok;
+    }
+    run("0", 0, true);
+    return rc;
+}
+
 int main(int argc, char ** argv) {
     // init the logger at max verbosity. filter with a custom callback respecting the user-configure verbosity
     common_log_set_verbosity_thold(LOG_LEVEL_DEBUG);
@@ -2222,6 +2404,7 @@ int main(int argc, char ** argv) {
             rc |= test_nemochonk_multiseq(seed, stdev) != 0;
             rc |= test_nemochonk_rollback(seed, stdev) != 0;
             rc |= test_nemochonk_mtp(seed, stdev) != 0;
+            rc |= test_nemochonk_mtp_narrow(seed, stdev) != 0;
         }
         return rc;
     } catch (const std::exception & err) {
