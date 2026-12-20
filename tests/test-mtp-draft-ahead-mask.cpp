@@ -1,0 +1,288 @@
+// Regression test for GPU Tail Speculative Draft-Ahead hybrid KV input mask handling:
+// verifies that llm_graph_input_mem_hybrid::set_input() honors inp_attn->skip_kq_mask
+// when self_attn_mask.raw is a GPU/non-host view (avoiding the host-buffer assert at
+// llama-kv-cache.cpp:set_input_kq_mask), while still filling k_idxs/v_idxs/s_copy,
+// and that llm_graph_input_mem_hybrid::can_reuse() gates on skip_kq_mask,
+// mtp_ahead_active, and mtp_ahead_mask pointer identity.
+
+#include "ggml.h"
+#include "ggml-backend.h"
+#include "ggml-backend-impl.h"
+#include "ggml-cpu.h"
+#include "gguf.h"
+#include "llama.h"
+
+#include "../src/llama-arch.h"
+#include "../src/llama-batch.h"
+#include "../src/llama-cparams.h"
+#include "../src/llama-graph.h"
+#include "../src/llama-kv-cache.h"
+#include "../src/llama-memory-hybrid.h"
+#include "../src/llama-model.h"
+#include "test-kv-writer.h"
+
+#include <cstdint>
+#include <cstdio>
+#include <cstring>
+#include <memory>
+#include <stdexcept>
+#include <string>
+#include <vector>
+
+static const uint32_t k_vocab   = 64;
+static const uint32_t k_head    = 64;
+static const uint32_t k_layers  = 2;
+static const uint32_t k_kv_size = 64;
+
+static void require(bool ok, const char * what) {
+    if (!ok) {
+        std::fprintf(stderr, "test-mtp-draft-ahead-mask FAILED: %s\n", what);
+        throw std::runtime_error(what);
+    }
+}
+
+static void init_zero_tensor(ggml_tensor * tensor, void * /*userdata*/) {
+    std::vector<uint8_t> zeros(ggml_nbytes(tensor), 0);
+    ggml_backend_tensor_set(tensor, zeros.data(), 0, zeros.size());
+}
+
+static llama_model * make_test_model() {
+    gguf_context * meta = gguf_init_empty();
+    {
+        test_kv_writer ms(LLM_ARCH_LLAMA, meta);
+        ms.add_kv(LLM_KV_GENERAL_ARCHITECTURE,        llm_arch_name(LLM_ARCH_LLAMA));
+        ms.add_kv(LLM_KV_VOCAB_SIZE,                  k_vocab);
+        ms.add_kv(LLM_KV_CONTEXT_LENGTH,              uint32_t(4096));
+        ms.add_kv(LLM_KV_EMBEDDING_LENGTH,            2 * k_head);
+        ms.add_kv(LLM_KV_BLOCK_COUNT,                 k_layers);
+        ms.add_kv(LLM_KV_FEED_FORWARD_LENGTH,         uint32_t(256));
+        ms.add_kv(LLM_KV_ATTENTION_HEAD_COUNT,        uint32_t(2));
+        ms.add_kv(LLM_KV_ATTENTION_HEAD_COUNT_KV,     uint32_t(2));
+        ms.add_kv(LLM_KV_ATTENTION_LAYERNORM_RMS_EPS, 1e-5f);
+        std::vector<std::string> tokens(k_vocab);
+        for (uint32_t i = 0; i < k_vocab; ++i) {
+            tokens[i] = "t_" + std::to_string(i);
+        }
+        ms.add_kv(LLM_KV_TOKENIZER_MODEL,  "test");
+        ms.add_kv(LLM_KV_TOKENIZER_LIST,   tokens);
+        ms.add_kv(LLM_KV_TOKENIZER_SCORES, std::vector<float>(k_vocab, 0.0f));
+    }
+    llama_model_params mp = llama_model_default_params();
+    ggml_backend_dev_t no_devices[] = { nullptr };
+    mp.devices = no_devices;
+    llama_model * model = llama_model_init_from_user(meta, init_zero_tensor, nullptr, mp);
+    gguf_free(meta);
+    return model;
+}
+
+static const char * fake_dev_buft_name(ggml_backend_buffer_type_t) {
+    return "FAKE_DEVICE";
+}
+
+static bool fake_dev_buft_is_host(ggml_backend_buffer_type_t) {
+    return false;
+}
+
+int main() {
+    llama_backend_init();
+
+    llama_model * model = make_test_model();
+    require(model != nullptr, "make_test_model");
+
+    {
+    // Attention-only hybrid memory (matches NemoChonk MTP draft context: attention layers, 0 recurrent layers).
+    llama_memory_hybrid mem(
+            *model,
+            /*no_alloc=*/       false,
+            /*type_k=*/         GGML_TYPE_F16,
+            /*type_v=*/         GGML_TYPE_F16,
+            /*v_trans=*/        false,
+            /*kv_size=*/        k_kv_size,
+            /*n_swa=*/          0,
+            /*swa_type=*/       LLAMA_SWA_TYPE_NONE,
+            /*type_r=*/         GGML_TYPE_F32,
+            /*type_s=*/         GGML_TYPE_F32,
+            /*rs_size=*/        1,
+            /*n_seq_max=*/      1,
+            /*n_rs_seq=*/       1,
+            /*gdn_replay_req=*/ false,
+            /*offload=*/        false,
+            /*unified=*/        false,
+            /*filter_attn=*/    [](int32_t) { return true; },
+            /*filter_recr=*/    [](int32_t) { return false; });
+
+    const uint32_t n_tok = 4;
+    llama_batch_ext batch_ext(
+            /*n_tokens_max=*/   n_tok,
+            /*n_embd_inp=*/     0,
+            /*n_embd_inp_enc=*/ 0,
+            /*n_seq_max=*/      1,
+            /*mem=*/            &mem,
+            /*n_vocab=*/        (llama_token) k_vocab,
+            /*n_pos_per_embd=*/ model->hparams.n_pos_per_embd());
+    for (uint32_t i = 0; i < n_tok; ++i) {
+        const int32_t idx = batch_ext.add_token(0);
+        require(idx == (int32_t) i, "add_token");
+        require(batch_ext.set_token_id(idx, (llama_token) (i + 1)), "set_token_id");
+        const llama_pos p = (llama_pos) i;
+        require(batch_ext.set_token_pos(idx, &p), "set_token_pos");
+        require(batch_ext.set_output(idx, i == n_tok - 1), "set_output");
+    }
+
+    llama_batch_allocr balloc(model->hparams.n_pos_per_embd());
+    require(balloc.init(batch_ext, model->vocab, /*output_all=*/ false), "balloc.init");
+
+    auto mctx_base = mem.init_batch(balloc, /*n_ubatch=*/ n_tok, /*embd_all=*/ false);
+    require(mctx_base != nullptr && mctx_base->get_status() == LLAMA_MEMORY_STATUS_SUCCESS, "mem.init_batch");
+    require(mctx_base->apply(), "mctx.apply");
+
+    const auto * mctx_hyb = static_cast<const llama_memory_hybrid_context *>(mctx_base.get());
+    const llama_ubatch & ubatch = mctx_hyb->get_ubatch();
+    const uint32_t n_kv = mctx_hyb->get_attn()->get_n_kv();
+    require(n_kv >= n_tok, "n_kv >= n_tok");
+
+    llama_cparams cparams = {};
+    cparams.n_ctx         = k_kv_size;
+    cparams.n_ctx_seq     = k_kv_size;
+    cparams.n_batch       = n_tok;
+    cparams.n_ubatch      = n_tok;
+    cparams.n_seq_max     = 1;
+    cparams.causal_attn   = true;
+    cparams.flash_attn    = true;
+
+    // Allocate host input tensors (k_idxs, v_idxs, s_copy, s_copy_main, host_mask) in a real CPU buffer.
+    ggml_init_params gip = { ggml_tensor_overhead() * 16, nullptr, /*no_alloc=*/ true };
+    ggml_context * gctx = ggml_init(gip);
+    require(gctx != nullptr, "ggml_init host");
+
+    ggml_tensor * t_k_idxs      = ggml_new_tensor_1d(gctx, GGML_TYPE_I64, n_tok);
+    ggml_tensor * t_v_idxs      = ggml_new_tensor_1d(gctx, GGML_TYPE_I64, n_tok);
+    ggml_tensor * t_s_copy      = ggml_new_tensor_1d(gctx, GGML_TYPE_I32, mctx_hyb->get_recr()->get_n_rs());
+    ggml_tensor * t_s_copy_main = ggml_new_tensor_1d(gctx, GGML_TYPE_I32, ubatch.n_seqs);
+    ggml_tensor * t_host_mask   = ggml_new_tensor_2d(gctx, GGML_TYPE_F16, n_kv, n_tok);
+
+    ggml_backend_buffer_t host_buf = ggml_backend_alloc_ctx_tensors_from_buft(gctx, ggml_backend_cpu_buffer_type());
+    require(host_buf != nullptr && ggml_backend_buffer_is_host(host_buf), "alloc host_buf");
+
+    // Create two non-host device mask tensors backed by a fake non-host buffer (is_host() == false).
+    ggml_backend_buffer_type fake_dev_buft = {};
+    fake_dev_buft.iface.get_name = fake_dev_buft_name;
+    fake_dev_buft.iface.is_host  = fake_dev_buft_is_host;
+
+    ggml_backend_buffer fake_dev_buf = {};
+    fake_dev_buf.buft = &fake_dev_buft;
+
+    ggml_init_params dip = { ggml_tensor_overhead() * 8, nullptr, /*no_alloc=*/ true };
+    ggml_context * dctx = ggml_init(dip);
+    require(dctx != nullptr, "ggml_init dev");
+
+    std::vector<uint16_t> dev_mask_backing((size_t) n_kv * n_tok, 0x5A5Au);
+    std::vector<uint16_t> dev_mask_alt_backing((size_t) n_kv * n_tok, 0x3C3Cu);
+
+    ggml_tensor * dev_mask     = ggml_new_tensor_2d(dctx, GGML_TYPE_F16, n_kv, n_tok);
+    ggml_tensor * dev_mask_alt = ggml_new_tensor_2d(dctx, GGML_TYPE_F16, n_kv, n_tok);
+    dev_mask->buffer     = &fake_dev_buf;
+    dev_mask->data       = dev_mask_backing.data();
+    dev_mask_alt->buffer = &fake_dev_buf;
+    dev_mask_alt->data   = dev_mask_alt_backing.data();
+
+    ggml_tensor * dev_mask_view = ggml_view_2d(
+            dctx, dev_mask, n_kv, n_tok, (size_t) n_kv * ggml_type_size(GGML_TYPE_F16), 0);
+    // Simulate ggml_backend_view_init() during graph allocation, which attaches the view to its source's device buffer.
+    dev_mask_view->buffer = dev_mask->buffer;
+    require(dev_mask_view->buffer == &fake_dev_buf && !ggml_backend_buffer_is_host(dev_mask_view->buffer),
+            "dev_mask_view must be non-host");
+
+    // Assemble llm_graph_input_mem_hybrid exactly as nemochonk::graph_mtp does with LLAMA_MTP_DRAFT_AHEAD=1.
+    auto inp_attn = std::make_unique<llm_graph_input_attn_kv>(model->hparams, cparams, mctx_hyb->get_attn());
+    inp_attn->self_k_idxs          = t_k_idxs;
+    inp_attn->self_v_idxs          = t_v_idxs;
+    inp_attn->skip_kq_mask         = true;
+    inp_attn->self_attn_mask.raw   = dev_mask_view;
+    inp_attn->self_attn_mask.rows  = nullptr;
+    inp_attn->tree1seq_live        = mctx_hyb->get_attn()->tree1seq_live(&ubatch);
+
+    auto inp_rs = std::make_unique<llm_graph_input_rs>(mctx_hyb->get_recr());
+    inp_rs->s_copy      = t_s_copy;
+    inp_rs->s_copy_main = t_s_copy_main;
+    inp_rs->head        = mctx_hyb->get_recr()->get_head();
+    inp_rs->rs_z        = mctx_hyb->get_recr()->get_rs_z();
+    inp_rs->snap_shift  = mctx_hyb->get_recr()->get_snap_shift();
+    inp_rs->n_written   = mctx_hyb->get_recr()->get_n_written();
+    inp_rs->n_older     = mctx_hyb->get_recr()->get_n_older();
+    inp_rs->tree1seq_live   = mctx_hyb->get_recr()->tree1seq_live(&ubatch);
+    inp_rs->tree1seq_n_cols = mctx_hyb->get_recr()->get_tree_n_cols(&ubatch);
+    inp_rs->tree1seq_need_s = mctx_hyb->get_recr()->tree1seq_need_s_base(&ubatch);
+    inp_rs->fast_verify     = mctx_hyb->get_recr()->get_fast_verify();
+
+    llm_graph_input_mem_hybrid inp_hyb(cparams, std::move(inp_attn), std::move(inp_rs), mctx_hyb);
+
+    // 1. Regression check for llama-kv-cache.cpp:set_input_kq_mask host-buffer assert:
+    //    set_input() MUST skip set_input_attn_mask() when skip_kq_mask == true and leave the device mask untouched.
+    inp_hyb.set_input(&ubatch);
+    for (uint16_t v : dev_mask_backing) {
+        require(v == 0x5A5Au, "device mask must stay untouched when skip_kq_mask=true");
+    }
+    const auto * k_idxs = (const int64_t *) t_k_idxs->data;
+    const auto * v_idxs = (const int64_t *) t_v_idxs->data;
+    for (uint32_t i = 0; i < n_tok; ++i) {
+        require(k_idxs[i] == (int64_t) i, "k_idxs populated");
+        require(v_idxs[i] == (int64_t) i, "v_idxs populated");
+    }
+
+    // 2. Graph reuse gating when skip_kq_mask == true:
+    llm_graph_params gp = {};
+    gp.model            = model;
+    gp.hparams          = model->hparams;
+    gp.cparams          = cparams;
+    gp.ubatch           = ubatch;
+    gp.mctx             = mctx_hyb;
+    gp.mtp_ahead_active = true;
+    gp.mtp_ahead_mask   = dev_mask;
+    require(inp_hyb.can_reuse(gp), "can_reuse true for matching draft-ahead mask");
+
+    gp.mtp_ahead_active = false;
+    require(!inp_hyb.can_reuse(gp), "can_reuse false when mtp_ahead_active=false");
+
+    gp.mtp_ahead_active = true;
+    gp.mtp_ahead_mask   = nullptr;
+    require(!inp_hyb.can_reuse(gp), "can_reuse false when mtp_ahead_mask=nullptr");
+
+    gp.mtp_ahead_mask   = dev_mask_alt;
+    require(!inp_hyb.can_reuse(gp), "can_reuse false when mtp_ahead_mask reallocated");
+
+    // 3. Control check: normal host-mask path (skip_kq_mask == false) still fills host F16 causal mask
+    //    and rejects reuse when mtp_ahead_active == true.
+    inp_hyb.get_attn()->skip_kq_mask         = false;
+    inp_hyb.get_attn()->self_attn_mask.raw   = t_host_mask;
+    inp_hyb.get_attn()->self_attn_mask.rows  = nullptr;
+    std::memset(t_host_mask->data, 0x77, ggml_nbytes(t_host_mask));
+
+    inp_hyb.set_input(&ubatch);
+    const auto * hm = (const uint16_t *) t_host_mask->data;
+    for (uint32_t r = 0; r < n_tok; ++r) {
+        for (uint32_t c = 0; c < n_kv; ++c) {
+            const uint16_t want = (c <= r) ? 0x0000u : 0xFC00u;
+            require(hm[(size_t) r * n_kv + c] == want, "host F16 causal mask parity");
+        }
+    }
+
+    gp.mtp_ahead_active = true;
+    gp.mtp_ahead_mask   = dev_mask;
+    require(!inp_hyb.can_reuse(gp), "host-mask graph must not reuse under mtp_ahead_active=true");
+
+    gp.mtp_ahead_active = false;
+    gp.mtp_ahead_mask   = nullptr;
+    require(inp_hyb.can_reuse(gp), "host-mask graph reuses under mtp_ahead_active=false");
+
+    ggml_free(dctx);
+    ggml_backend_buffer_free(host_buf);
+    ggml_free(gctx);
+    }
+
+    llama_model_free(model);
+    llama_backend_free();
+
+    std::printf("test-mtp-draft-ahead-mask: ALL PASSED\n");
+    return 0;
+}

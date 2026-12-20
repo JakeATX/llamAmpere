@@ -1460,6 +1460,7 @@ bool llm_graph_input_attn_kv::can_reuse_impl(const llm_graph_params & params) {
     if (skip_kq_mask) {
         res &= params.mtp_ahead_active && params.mtp_ahead_mask != nullptr &&
                self_attn_mask.raw != nullptr &&
+               self_attn_mask.raw->view_src == params.mtp_ahead_mask &&
                self_attn_mask.raw->ne[0] == (int64_t) mctx->get_n_kv() &&
                self_attn_mask.raw->ne[1] == (int64_t) params.ubatch.n_tokens;
     } else if (!skip_unused || (self_attn_mask.raw && self_attn_mask.raw->buffer)) {
@@ -2076,8 +2077,9 @@ void llm_graph_input_mem_hybrid::set_input(const llama_ubatch * ubatch) {
         mctx->get_attn()->set_input_v_idxs(inp_attn->self_v_idxs, ubatch);
     }
 
-    // kv_rows and the mask stay unallocated if all attention layers have their own (e.g. qwen4exp QSA)
-    if (inp_attn->self_attn_mask.raw && inp_attn->self_attn_mask.raw->buffer) {
+    // kv_rows and the mask stay unallocated if all attention layers have their own (e.g. qwen4exp QSA),
+    // or skipped when filled directly on GPU by draft-ahead (skip_kq_mask = true; device buffer, not host)
+    if (!inp_attn->skip_kq_mask && inp_attn->self_attn_mask.raw && inp_attn->self_attn_mask.raw->buffer) {
         mctx->get_attn()->set_input_attn_mask(inp_attn->self_attn_mask, ubatch, cparams.causal_attn);
     }
 
@@ -2110,7 +2112,16 @@ bool llm_graph_input_mem_hybrid::can_reuse(const llm_graph_params & params) {
     res &= inp_attn->tree1seq_live == mctx->get_attn()->tree1seq_live(&params.ubatch);
   //res &= inp_attn->self_v_idxs->ne[0] == params.ubatch.n_tokens; // TODO: need to move this to the unified cache and check there
 
-    res &= can_reuse_attn_mask(inp_attn->self_attn_mask, mctx->get_attn(), params.ubatch, params.cparams);
+    if (inp_attn->skip_kq_mask) {
+        res &= params.mtp_ahead_active && params.mtp_ahead_mask != nullptr &&
+               inp_attn->self_attn_mask.raw != nullptr &&
+               inp_attn->self_attn_mask.raw->view_src == params.mtp_ahead_mask &&
+               inp_attn->self_attn_mask.raw->ne[0] == (int64_t) mctx->get_attn()->get_n_kv() &&
+               inp_attn->self_attn_mask.raw->ne[1] == (int64_t) params.ubatch.n_tokens;
+    } else {
+        res &= !params.mtp_ahead_active;
+        res &= can_reuse_attn_mask(inp_attn->self_attn_mask, mctx->get_attn(), params.ubatch, params.cparams);
+    }
 
     if (inp_attn->self_sj_kvarn_desc) {
         res &= inp_attn->sj_kvarn_n_kv_streams == mctx->get_attn()->get_sj_kvarn_n_kv_streams();
