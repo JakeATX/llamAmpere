@@ -644,6 +644,7 @@ struct llama_moe_cache::impl {
     std::vector<int32_t> ids;
     std::vector<moe_cache_lru::fill> fills;
     std::vector<moe_cache_lru::fill> cpu;
+    uint8_t xbyte_first[LLAMA_MAX_EXPERTS]; // first selecting row, legacy copy() only
 
     float    cpu_share   = 0.0f;
     uint32_t cpu_share_q = 0; // cpu_share in 1/65536, integer so that a simulator can reproduce the rounding
@@ -2949,9 +2950,7 @@ struct llama_moe_cache::impl {
             }
         }
 
-        if (xbyte_on) {
-            xbyte_count(g, ci, ids.data(), ids.size(), n_used);
-        }
+        const size_t xbyte_upload = xbyte_on ? xbyte_count(g, ci, ids.data(), ids.size(), n_used, xbyte_first) : 0;
         if (did_ssd_skip) {
             auto no_cpu = [](size_t) { return (size_t) 0; };
             if (!g.lru.plan(ci, ssd_kept_ids.data(), ssd_kept_ids.size(), n_tok, (int32_t) ssd_kept_ids.size(), 0, no_cpu, fills, cpu, n_hit, ci == il, 0)) {
@@ -2987,6 +2986,14 @@ struct llama_moe_cache::impl {
                         nw_n_waits++;
                         break;
                     }
+                }
+            }
+        }
+        if (xbyte_upload) {
+            // fork: CPU and SSD-skipped misses don't upload. Only the final fill list incurs transfer cost.
+            for (const auto & f : fills) {
+                if (f.expert >= 0 && f.expert < LLAMA_MAX_EXPERTS) {
+                    xbyte_bytes[xbyte_first[f.expert]].fetch_add(xbyte_upload, std::memory_order_relaxed);
                 }
             }
         }
@@ -4570,11 +4577,11 @@ struct llama_moe_cache::impl {
         nvme->epoch();
     }
 
-    // [XBYTE] charge the would-be misses of one decode lookup to its rows (read-only query of the LRU, see xbyte_miss)
-    void xbyte_count(const group & g, int32_t ci, const int32_t * ids, size_t n_ids, int32_t n_used) {
+    // [XBYTE] ONEGRAPH uploads every miss. Legacy copy() needs the row of each expert after plan() chooses the CPU share.
+    size_t xbyte_count(const group & g, int32_t ci, const int32_t * ids, size_t n_ids, int32_t n_used, uint8_t * first = nullptr) {
         if (ids == nullptr || n_used <= 0 || n_ids == 0 || n_ids % (size_t) n_used != 0 ||
                 n_ids / (size_t) n_used > (size_t) xbyte_rows) {
-            return;
+            return 0;
         }
         size_t tuple = 0;
         for (const ggml_tensor * b : g.banks) {
@@ -4590,14 +4597,20 @@ struct llama_moe_cache::impl {
                     continue;
                 }
                 seen[e] = true;
+                if (first) {
+                    first[e] = (uint8_t) r;
+                }
                 miss += g.lru.resident(ci, e) ? 0 : 1;
             }
             xbyte_look[r].fetch_add(1, std::memory_order_relaxed);
             if (miss > 0) {
                 xbyte_miss[r].fetch_add(miss, std::memory_order_relaxed);
-                xbyte_bytes[r].fetch_add(miss*tuple, std::memory_order_relaxed);
+                if (!first) {
+                    xbyte_bytes[r].fetch_add(miss*tuple, std::memory_order_relaxed);
+                }
             }
         }
+        return tuple;
     }
 
     void log_stats() const {
