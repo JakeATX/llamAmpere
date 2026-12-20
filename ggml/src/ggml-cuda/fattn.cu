@@ -5259,7 +5259,11 @@ static bool ggml_cuda_fattn_mask_packed_native(const ggml_tensor * dst, ggml_bac
         return true;
     }
     const bool sj_prompt = dst->src[6] != nullptr && dst->src[0]->ne[1] > 8;
-    if (!enabled || mask->ne[2] != 1 || (mask->nb[1] & 3) != 0 || (ggml_get_op_params_i32(dst, 4) > 0 && !sj_prompt)) {
+    const bool f16_sparse_prompt = dst->src[6] == nullptr && dst->src[0]->ne[1] > 8 &&
+            dst->src[1]->type == GGML_TYPE_F16 && dst->src[2]->type == GGML_TYPE_F16 &&
+            dst->src[0]->ne[0] == 256 && dst->src[2]->ne[0] == 256;
+    if (!enabled || mask->ne[2] != 1 || (mask->nb[1] & 3) != 0 ||
+            (ggml_get_op_params_i32(dst, 4) > 0 && !sj_prompt && !f16_sparse_prompt)) {
         return false;
     }
     // fork: the non-compact resident/CLOCK fetchers expect F16 visibility. Prompt batches (> 8 queries) skip them and read packed visibility (LLAMA_QSA_ROWS_MASK).

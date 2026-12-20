@@ -128,8 +128,107 @@ static void top_k_mask_cuda(ggml_backend_cuda_context & ctx, ggml_tensor * dst) 
             vec);
 }
 
+static __global__ void top_k_mask_packed_mrange_kernel(
+        const int32_t * __restrict__ mrange,
+        const int32_t * __restrict__ top_k,
+        uint32_t      * __restrict__ dst,
+        const int64_t                n_kv,
+        const int64_t                n_words,
+        const int64_t                ne1,
+        const int64_t                ne2,
+        const int64_t                m1,
+        const int64_t                m2,
+        const int64_t                m3,
+        const int64_t                n_top,
+        const int64_t                sm1,
+        const int64_t                sm2,
+        const int64_t                sm3,
+        const int64_t                sd1,
+        const int64_t                sd2,
+        const int64_t                sd3,
+        const int64_t                sk0,
+        const int64_t                sk1,
+        const int64_t                sk2,
+        const int64_t                sk3,
+        const bool                   vec) {
+    ggml_cuda_pdl_lc();
+
+    const int64_t ir = blockIdx.x;
+    const int64_t i1 = ir % ne1;
+    const int64_t i2 = (ir / ne1) % ne2;
+    const int64_t i3 = ir / (ne1 * ne2);
+
+    const int32_t * mr_row    = mrange + (i1 % m1) * sm1 + (i2 % m2) * sm2 + (i3 % m3) * sm3;
+    uint32_t      * dst_row   = dst    + i1 * sd1 + i2 * sd2 + i3 * sd3;
+    const int32_t * top_k_row = top_k  + i1 * sk1 + i2 * sk2 + i3 * sk3;
+
+    ggml_cuda_pdl_sync();
+
+    if (vec) {
+        const uint4 zero4 = make_uint4(0u, 0u, 0u, 0u);
+        for (int64_t i = threadIdx.x; i < n_words / 4; i += blockDim.x) {
+            ((uint4 *) dst_row)[i] = zero4;
+        }
+    } else {
+        for (int64_t i = threadIdx.x; i < n_words; i += blockDim.x) {
+            dst_row[i] = 0u;
+        }
+    }
+
+    __syncthreads();
+
+    const int32_t n_kv32 = (int32_t) n_kv;
+    const int32_t lo = max(0, min(n_kv32, mr_row[0]));
+    const int32_t hi = max(lo, min(n_kv32, mr_row[1]));
+
+    for (int64_t i = threadIdx.x; i < n_top; i += blockDim.x) {
+        const int32_t p = top_k_row[i * sk0];
+        if (p >= lo && p < hi) {
+            atomicOr(&dst_row[p >> 5], 1u << (uint32_t) (p & 31));
+        }
+    }
+}
+
+static void top_k_mask_packed_mrange_cuda(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
+    const ggml_tensor * mrange = dst->src[0];
+    const ggml_tensor * top_k  = dst->src[1];
+
+    GGML_ASSERT(dst->type == GGML_TYPE_I32 && dst->nb[0] == sizeof(uint32_t));
+    GGML_ASSERT(mrange->type == GGML_TYPE_I32 && mrange->ne[0] == 2 && mrange->nb[0] == sizeof(int32_t));
+    GGML_ASSERT(top_k->type == GGML_TYPE_I32 && top_k->nb[0] == sizeof(int32_t));
+    GGML_ASSERT(dst->nb[1] % sizeof(uint32_t) == 0 && mrange->nb[1] % sizeof(int32_t) == 0);
+
+    const int64_t n_kv    = ggml_get_op_params_i32(dst, 1);
+    const int64_t n_words = dst->ne[0];
+    GGML_ASSERT(n_kv > 0 && n_words * 32 >= n_kv);
+
+    const bool vec = (n_words % 4) == 0 &&
+        dst->nb[1] % sizeof(uint4) == 0 && dst->nb[2] % sizeof(uint4) == 0 && dst->nb[3] % sizeof(uint4) == 0 &&
+        (uintptr_t) dst->data % sizeof(uint4) == 0;
+
+    const size_t si = sizeof(int32_t);
+    const dim3 block_dims(CUDA_TOP_K_MASK_BLOCK_SIZE, 1, 1);
+    const dim3 grid_dims(ggml_nrows(dst), 1, 1);
+    const ggml_cuda_kernel_launch_params launch_params = ggml_cuda_kernel_launch_params(grid_dims, block_dims, 0, ctx.stream());
+
+    ggml_cuda_kernel_launch(top_k_mask_packed_mrange_kernel, launch_params,
+            (const int32_t *) mrange->data, (const int32_t *) top_k->data, (uint32_t *) dst->data,
+            n_kv, n_words, dst->ne[1], dst->ne[2],
+            mrange->ne[1], mrange->ne[2], mrange->ne[3],
+            top_k->ne[0],
+            mrange->nb[1] / si, mrange->nb[2] / si, mrange->nb[3] / si,
+            dst->nb[1] / si, dst->nb[2] / si, dst->nb[3] / si,
+            top_k->nb[0] / si, top_k->nb[1] / si, top_k->nb[2] / si, top_k->nb[3] / si,
+            vec);
+}
+
 void ggml_cuda_op_top_k_mask(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
-    if (dst->op_params[0] != 0) {
+    const int32_t mode = dst->op_params[0];
+    if (mode == 3) {
+        top_k_mask_packed_mrange_cuda(ctx, dst);
+        return;
+    }
+    if (mode != 0) {
         ggml_cuda_op_sampler_tool(ctx, dst);
         return;
     }

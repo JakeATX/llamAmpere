@@ -669,6 +669,9 @@ public:
     void set_input_k_shift(ggml_tensor * dst) const;
 
     void set_input_attn_mask (const llm_attn_mask & attn_mask, const llama_ubatch * ubatch, bool causal_attn) const;
+    // fork: exact per-row causal cell range [lo, hi) (I32 [2, n_tok_s, 1, n_stream]) when KV cells form a contiguous monotonic prefix
+    bool can_use_causal_mrange(const llama_ubatch * ubatch, uint32_t n_kv, bool causal_attn, bool is_reserve, const slot_info * sinfo = nullptr) const;
+    bool set_input_causal_mrange(ggml_tensor * dst, const llama_ubatch * ubatch, uint32_t n_kv, bool causal_attn, const slot_info * sinfo = nullptr) const;
     // fork: the dense KQ mask fill behind set_input_attn_mask (rows: upstream kv_rows, nullptr = all n_kv cells)
     void set_input_kq_mask(ggml_tensor * dst, const llama_ubatch * ubatch, bool causal_attn,
             const int32_t * rows = nullptr, bool block_uniform = false, bool allow_defer = true) const;
@@ -1510,6 +1513,9 @@ public:
 
     void set_input_k_shift   (ggml_tensor * dst) const;
     void set_input_attn_mask (const llm_attn_mask & attn_mask, const llama_ubatch * ubatch, bool causal_attn) const;
+    uint32_t get_n_stream_cur() const;
+    bool can_use_causal_mrange(const llama_ubatch * ubatch, bool causal_attn, bool is_reserve) const;
+    bool set_input_causal_mrange(ggml_tensor * dst, const llama_ubatch * ubatch, bool causal_attn) const;
     // fork compat: dense mask without kv_rows
     void set_input_kq_mask(ggml_tensor * dst, const llama_ubatch * ubatch, bool causal_attn) const;
     void set_input_pos_bucket(ggml_tensor * dst, const llama_ubatch * ubatch) const;

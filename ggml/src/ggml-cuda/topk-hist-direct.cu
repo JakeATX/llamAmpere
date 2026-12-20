@@ -112,17 +112,43 @@ static __global__ void __launch_bounds__(256) k_topk_hist_identity(
 }
 
 // Kernel 2: Multi-CTA 12-bit histogram (4096 bins, 16 KB static smem -> 6 blocks/SM = 100% occ on sm_86).
+// Optional mrange (I32 [2, ...]) skips dead causal tiles completely without reading scores from DRAM.
 static __global__ void __launch_bounds__(256) k_topk_hist12_count(
-        const float * __restrict__ src,
-        int32_t     * __restrict__ g_hist,
-        const int                  ncols,
-        const int                  tile_cols) {
+        const float   * __restrict__ src,
+        int32_t       * __restrict__ g_hist,
+        const int                    ncols,
+        const int                    tile_cols,
+        const int32_t * __restrict__ range_mask,
+        const int                    m_ne1,
+        const int                    m_ne3,
+        const size_t                 m_nb1,
+        const size_t                 m_nb3) {
     __shared__ int32_t s_hist[TOPK_HIST_BINS];
     const int tid    = threadIdx.x;
     const int lane   = tid & 31;
     const int row_id = blockIdx.y;
     const int c0     = blockIdx.x * tile_cols;
     const int c1     = min(ncols, c0 + tile_cols);
+
+    int l0     = c0;
+    int l1     = c1;
+    int dead_n = 0;
+    if (range_mask != nullptr) {
+        const int r1 = row_id % m_ne1;
+        const int r3 = (row_id / m_ne1) % m_ne3;
+        const int32_t * mr = (const int32_t *) ((const char *) range_mask + (size_t) r1 * m_nb1 + (size_t) r3 * m_nb3);
+        const int lo = max(0, min(ncols, (int) mr[0]));
+        const int hi = max(lo, min(ncols, (int) mr[1]));
+        l0 = max(c0, lo);
+        l1 = min(c1, hi);
+        if (l0 >= l1) {
+            if (tid == 0 && c1 > c0) {
+                atomicAdd(g_hist + (size_t) row_id * TOPK_HIST_BINS + TOPK_HIST_BIN_NINF, c1 - c0);
+            }
+            return;
+        }
+        dead_n = (c1 - c0) - (l1 - l0);
+    }
 
     int4 * s_hist4 = reinterpret_cast<int4 *>(s_hist);
     const int4 zero4 = make_int4(0, 0, 0, 0);
@@ -133,12 +159,12 @@ static __global__ void __launch_bounds__(256) k_topk_hist12_count(
     __syncthreads();
 
     const float * row = src + (size_t) row_id * ncols;
-    const int len = c1 - c0;
+    const int len = l1 - l0;
     if (len > 0) {
-        const bool vec4_ok = (((uintptr_t) (row + c0)) & 15u) == 0u;
+        const bool vec4_ok = (((uintptr_t) (row + l0)) & 15u) == 0u;
         if (vec4_ok) {
             const int n_vec = len >> 2;
-            const float4 * row4 = reinterpret_cast<const float4 *>(row + c0);
+            const float4 * row4 = reinterpret_cast<const float4 *>(row + l0);
             const int n_iters = (n_vec + 255) >> 8;
             for (int it = 0; it < n_iters; ++it) {
                 const int v = it * 256 + tid;
@@ -149,15 +175,15 @@ static __global__ void __launch_bounds__(256) k_topk_hist12_count(
                 topk_hist_accum_bin(s_hist, in, vals.z, lane);
                 topk_hist_accum_bin(s_hist, in, vals.w, lane);
             }
-            const int tail0 = c0 + (n_vec << 2);
+            const int tail0 = l0 + (n_vec << 2);
             const int c = tail0 + tid;
-            const bool in_tail = c < c1;
+            const bool in_tail = c < l1;
             topk_hist_accum_bin(s_hist, in_tail, in_tail ? __ldg(row + c) : 0.0f, lane);
         } else {
             const int n_iters = (len + 255) >> 8;
             for (int it = 0; it < n_iters; ++it) {
-                const int c = c0 + it * 256 + tid;
-                const bool in = c < c1;
+                const int c = l0 + it * 256 + tid;
+                const bool in = c < l1;
                 topk_hist_accum_bin(s_hist, in, in ? __ldg(row + c) : 0.0f, lane);
             }
         }
@@ -174,6 +200,9 @@ static __global__ void __launch_bounds__(256) k_topk_hist12_count(
         if (v.y != 0) atomicAdd(g_hist_row + b + 1, v.y);
         if (v.z != 0) atomicAdd(g_hist_row + b + 2, v.z);
         if (v.w != 0) atomicAdd(g_hist_row + b + 3, v.w);
+    }
+    if (tid == 0 && dead_n > 0) {
+        atomicAdd(g_hist_row + TOPK_HIST_BIN_NINF, dead_n);
     }
 }
 
@@ -261,7 +290,12 @@ static __global__ void __launch_bounds__(256) k_topk_hist12_extract(
         int32_t       * __restrict__ eq_col,
         const int                    ncols,
         const int                    k,
-        const int                    tile_cols) {
+        const int                    tile_cols,
+        const int32_t * __restrict__ range_mask,
+        const int                    m_ne1,
+        const int                    m_ne3,
+        const size_t                 m_nb1,
+        const size_t                 m_nb3) {
     const int tid    = threadIdx.x;
     const int lane   = tid & 31;
     const uint32_t lt = lane == 0 ? 0u : ((1u << lane) - 1u);
@@ -279,41 +313,56 @@ static __global__ void __launch_bounds__(256) k_topk_hist12_extract(
         return;
     }
 
+    int l0 = c0;
+    int l1 = c1;
+    if (range_mask != nullptr && b_thresh > TOPK_HIST_BIN_NINF) {
+        const int r1 = row_id % m_ne1;
+        const int r3 = (row_id / m_ne1) % m_ne3;
+        const int32_t * mr = (const int32_t *) ((const char *) range_mask + (size_t) r1 * m_nb1 + (size_t) r3 * m_nb3);
+        const int lo = max(0, min(ncols, (int) mr[0]));
+        const int hi = max(lo, min(ncols, (int) mr[1]));
+        l0 = max(c0, lo);
+        l1 = min(c1, hi);
+        if (l0 >= l1) {
+            return;
+        }
+    }
+
     const float * row        = src + (size_t) row_id * ncols;
     int         * dst_row    = dst + (size_t) row_id * k;
     uint32_t    * eq_key_row = eq_key + (size_t) row_id * TOPK_HIST_EQ_CAP;
     int32_t     * eq_col_row = eq_col + (size_t) row_id * TOPK_HIST_EQ_CAP;
 
-    const int len = c1 - c0;
+    const int len = l1 - l0;
     if (len <= 0) {
         return;
     }
 
-    const bool vec4_ok = (((uintptr_t) (row + c0)) & 15u) == 0u;
+    const bool vec4_ok = (((uintptr_t) (row + l0)) & 15u) == 0u;
     if (vec4_ok) {
         const int n_vec = len >> 2;
-        const float4 * row4 = reinterpret_cast<const float4 *>(row + c0);
+        const float4 * row4 = reinterpret_cast<const float4 *>(row + l0);
         const int n_iters = (n_vec + 255) >> 8;
         for (int it = 0; it < n_iters; ++it) {
             const int v = it * 256 + tid;
             const bool in = v < n_vec;
-            const int base_c = c0 + (v << 2);
+            const int base_c = l0 + (v << 2);
             const float4 vals = in ? __ldg(row4 + v) : make_float4(0.0f, 0.0f, 0.0f, 0.0f);
             topk_hist_extract_emit(in, base_c + 0, vals.x, b_thresh, eq_fits, lane, lt, m_row, dst_row, eq_key_row, eq_col_row);
             topk_hist_extract_emit(in, base_c + 1, vals.y, b_thresh, eq_fits, lane, lt, m_row, dst_row, eq_key_row, eq_col_row);
             topk_hist_extract_emit(in, base_c + 2, vals.z, b_thresh, eq_fits, lane, lt, m_row, dst_row, eq_key_row, eq_col_row);
             topk_hist_extract_emit(in, base_c + 3, vals.w, b_thresh, eq_fits, lane, lt, m_row, dst_row, eq_key_row, eq_col_row);
         }
-        const int tail0 = c0 + (n_vec << 2);
+        const int tail0 = l0 + (n_vec << 2);
         const int c = tail0 + tid;
-        const bool in_tail = c < c1;
+        const bool in_tail = c < l1;
         topk_hist_extract_emit(in_tail, c, in_tail ? __ldg(row + c) : 0.0f,
                                b_thresh, eq_fits, lane, lt, m_row, dst_row, eq_key_row, eq_col_row);
     } else {
         const int n_iters = (len + 255) >> 8;
         for (int it = 0; it < n_iters; ++it) {
-            const int c = c0 + it * 256 + tid;
-            const bool in = c < c1;
+            const int c = l0 + it * 256 + tid;
+            const bool in = c < l1;
             topk_hist_extract_emit(in, c, in ? __ldg(row + c) : 0.0f,
                                    b_thresh, eq_fits, lane, lt, m_row, dst_row, eq_key_row, eq_col_row);
         }
@@ -1023,11 +1072,12 @@ static bool fa_guaranteed_sparse_nc1(const int device, const ggml_tensor * fa, c
 
 } // namespace
 
-bool ggml_cuda_topk_hist_direct_try(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
-    if (!ggml_cuda_topk_hist_direct_enabled() || dst == nullptr || dst->op != GGML_OP_TOP_K) {
+bool ggml_cuda_topk_hist_direct_try_ex(ggml_backend_cuda_context & ctx, ggml_tensor * dst, const bool force_enable) {
+    if ((!force_enable && !ggml_cuda_topk_hist_direct_enabled()) || dst == nullptr || dst->op != GGML_OP_TOP_K) {
         return false;
     }
-    const int cc = ggml_cuda_info().devices[ggml_cuda_get_device()].cc;
+    const int device = ctx.device;
+    const int cc = ggml_cuda_info().devices[device].cc;
     if (!GGML_CUDA_CC_IS_NVIDIA(cc)) {
         return false;
     }
@@ -1056,13 +1106,34 @@ bool ggml_cuda_topk_hist_direct_try(ggml_backend_cuda_context & ctx, ggml_tensor
         return true;
     }
 
+    const ggml_tensor * range_mask = nullptr;
+    if (src0->op == GGML_OP_LIGHTNING_INDEXER && src0->view_src == nullptr &&
+        src0->ne[2] == 1 && src0->ne[1] * src0->ne[3] == nrows &&
+        src0->src[3] != nullptr) {
+        const ggml_tensor * m = src0->src[3];
+        const bool m_immut = m->op == GGML_OP_NONE ||
+            (m->op == GGML_OP_VIEW && m->view_src != nullptr && m->view_src->op == GGML_OP_NONE);
+        const ggml_backend_buffer_t m_buf = m->buffer != nullptr ? m->buffer :
+            (m->view_src != nullptr ? m->view_src->buffer : nullptr);
+        const ggml_backend_buffer_type_t m_buft = m_buf != nullptr ? ggml_backend_buffer_get_type(m_buf) : nullptr;
+        const bool m_local = m_buft != nullptr &&
+            (m_buft == ggml_backend_cuda_buffer_type(device) ||
+             m_buft == ggml_backend_cuda_host_buffer_type());
+        if (m_immut && m_local && m->type == GGML_TYPE_I32 && m->data != nullptr &&
+            m->ne[0] == 2 && m->ne[1] == src0->ne[1] && m->ne[2] == 1 &&
+            (m->ne[3] == 1 || m->ne[3] == src0->ne[3]) &&
+            m->nb[0] == sizeof(int32_t) && ((((uintptr_t) m->data | m->nb[1] | m->nb[3]) & 3u) == 0u)) {
+            range_mask = m;
+        }
+    }
+
     const int tile_cols = ggml_cuda_topk_hist_direct_tile_cols(ncols, nrows);
     const int n_tiles   = (int) ((ncols + tile_cols - 1) / tile_cols);
 
     static std::atomic<bool> logged{false};
     if (!logged.exchange(true, std::memory_order_relaxed)) {
-        GGML_LOG_INFO("[TOPK_HIST_DIRECT] engaged (ncols=%lld, nrows=%lld, k=%lld, n_tiles=%d, tile_cols=%d)\n",
-            (long long) ncols, (long long) nrows, (long long) k, n_tiles, tile_cols);
+        GGML_LOG_INFO("[TOPK_HIST_DIRECT] engaged (ncols=%lld, nrows=%lld, k=%lld, n_tiles=%d, tile_cols=%d, range_mask=%d)\n",
+            (long long) ncols, (long long) nrows, (long long) k, n_tiles, tile_cols, range_mask != nullptr ? 1 : 0);
     }
 
     ggml_cuda_pool & pool = ctx.pool();
@@ -1071,18 +1142,30 @@ bool ggml_cuda_topk_hist_direct_try(ggml_backend_cuda_context & ctx, ggml_tensor
     ggml_cuda_pool_alloc<uint32_t> eq_key(pool, (size_t) nrows * TOPK_HIST_EQ_CAP);
     ggml_cuda_pool_alloc<int32_t>  eq_col(pool, (size_t) nrows * TOPK_HIST_EQ_CAP);
 
+    const int32_t * mr_d   = range_mask ? (const int32_t *) range_mask->data : nullptr;
+    const int       m_ne1  = range_mask ? (int) range_mask->ne[1] : 1;
+    const int       m_ne3  = range_mask ? (int) range_mask->ne[3] : 1;
+    const size_t    m_nb1  = range_mask ? range_mask->nb[1] : 0;
+    const size_t    m_nb3  = range_mask ? range_mask->nb[3] : 0;
+
     CUDA_CHECK(cudaMemsetAsync(g_hist.get(), 0, (size_t) nrows * TOPK_HIST_BINS * sizeof(int32_t), stream));
     const dim3 grid_t((unsigned) n_tiles, (unsigned) nrows, 1);
-    k_topk_hist12_count<<<grid_t, 256, 0, stream>>>(src0_d, g_hist.get(), (int) ncols, tile_cols);
+    k_topk_hist12_count<<<grid_t, 256, 0, stream>>>(
+        src0_d, g_hist.get(), (int) ncols, tile_cols, mr_d, m_ne1, m_ne3, m_nb1, m_nb3);
     k_topk_hist12_thresh<<<(unsigned) nrows, 512, 0, stream>>>(g_hist.get(), g_meta.get(), (int) k);
     k_topk_hist12_extract<<<grid_t, 256, 0, stream>>>(
-        src0_d, g_meta.get(), dst_d, eq_key.get(), eq_col.get(), (int) ncols, (int) k, tile_cols);
+        src0_d, g_meta.get(), dst_d, eq_key.get(), eq_col.get(), (int) ncols, (int) k, tile_cols,
+        mr_d, m_ne1, m_ne3, m_nb1, m_nb3);
     k_topk_hist12_finalize<<<(unsigned) nrows, 512, 0, stream>>>(
         src0_d, g_meta.get(), eq_key.get(), eq_col.get(), dst_d, (int) ncols, (int) k);
     CUDA_CHECK(cudaGetLastError());
 
     ctx.fusion_stats.topk_hist_direct++;
     return true;
+}
+
+bool ggml_cuda_topk_hist_direct_try(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
+    return ggml_cuda_topk_hist_direct_try_ex(ctx, dst, false);
 }
 
 void ggml_cuda_topk_hist_direct_add_alloc_deps(
@@ -1349,6 +1432,11 @@ bool ggml_cuda_topk_hist_direct_sparse_indices(
 
 bool ggml_cuda_topk_hist_direct_try(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
     GGML_UNUSED_VARS(ctx, dst);
+    return false;
+}
+
+bool ggml_cuda_topk_hist_direct_try_ex(ggml_backend_cuda_context & ctx, ggml_tensor * dst, const bool force_enable) {
+    GGML_UNUSED_VARS(ctx, dst, force_enable);
     return false;
 }
 

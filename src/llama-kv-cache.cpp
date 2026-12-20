@@ -10037,6 +10037,163 @@ static bool nano_gpu_mask_tree_enabled() {
     return on;
 }
 
+bool llama_kv_cache::can_use_causal_mrange(
+        const llama_ubatch * ubatch,
+        uint32_t             n_kv,
+        bool                 causal_attn,
+        bool                 is_reserve,
+        const slot_info    * sinfo) const {
+    if (!causal_attn || swa_type != LLAMA_SWA_TYPE_NONE || hparams.use_alibi ||
+            ubatch == nullptr || ubatch->n_tokens == 0 || ubatch->is_ragged() ||
+            n_kv == 0 || n_kv > (uint32_t) INT32_MAX) {
+        return false;
+    }
+
+    const int64_t n_strm = (n_stream == 1) ? 1 : (int64_t) ubatch->n_seqs_unq;
+    if (n_strm <= 0 || (ubatch->n_tokens % n_strm) != 0) {
+        return false;
+    }
+    if (n_strm > 1 && !ubatch->equal_seqs()) {
+        return false;
+    }
+    if (sinfo != nullptr) {
+        const uint32_t ns = sinfo->s1 - sinfo->s0 + 1;
+        if ((int64_t) ns != n_strm || (n_strm > 1 && sinfo->n_stream() != ns)) {
+            return false;
+        }
+    }
+
+    if (is_reserve) {
+        return true;
+    }
+
+    if (tree1seq_live(ubatch) || ubatch->is_pos_2d() ||
+            ubatch->pos == nullptr || ubatch->seq_id == nullptr || ubatch->n_seq_id == nullptr) {
+        return false;
+    }
+
+    const int64_t n_tps = (int64_t) ubatch->n_tokens / n_strm;
+    if (n_strm == 1) {
+        if (ubatch->n_seq_id[0] != 1) {
+            return false;
+        }
+        const llama_seq_id seq0 = ubatch->seq_id[0][0];
+        if (seq0 < 0 || (size_t) seq0 >= seq_to_stream.size()) {
+            return false;
+        }
+        const auto & cells = v_cells.at(seq_to_stream[seq0]);
+        const int64_t n_prefix = std::min<int64_t>((int64_t) n_kv, cells.used_max_p1());
+        if ((int64_t) n_kv > (int64_t) cells.size() || !cells.seq_covers_used(seq0) ||
+                cells.used_min() != 0 || cells.used_max_p1() != cells.get_used() ||
+                !cells.is_prefix_pos_ordered((uint32_t) n_prefix)) {
+            return false;
+        }
+        if (n_prefix > 0 && cells.pos_data()[0] < 0) {
+            return false;
+        }
+        for (uint32_t i = 0; i < ubatch->n_tokens; ++i) {
+            if (ubatch->n_seq_id[i] != 1 || ubatch->pos[i] < 0) {
+                return false;
+            }
+            const llama_seq_id s = ubatch->seq_id[i][0];
+            if (s != seq0 && !cells.seq_covers_used(s)) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    for (int64_t s = 0; s < n_strm; ++s) {
+        const uint32_t i0 = (uint32_t) (s * n_tps);
+        if (ubatch->n_seq_id[i0] != 1) {
+            return false;
+        }
+        const llama_seq_id seq_id = ubatch->seq_id[i0][0];
+        if (seq_id < 0 || (size_t) seq_id >= seq_to_stream.size()) {
+            return false;
+        }
+        if (sinfo != nullptr && seq_to_stream[seq_id] != sinfo->s0 + (uint32_t) s) {
+            return false;
+        }
+        const auto & cells = v_cells.at(seq_to_stream[seq_id]);
+        const int64_t n_prefix = std::min<int64_t>((int64_t) n_kv, cells.used_max_p1());
+        if ((int64_t) n_kv > (int64_t) cells.size() || !cells.seq_covers_used(seq_id) ||
+                cells.used_min() != 0 || cells.used_max_p1() != cells.get_used() ||
+                !cells.is_prefix_pos_ordered((uint32_t) n_prefix)) {
+            return false;
+        }
+        if (n_prefix > 0 && cells.pos_data()[0] < 0) {
+            return false;
+        }
+        for (int64_t ii = 0; ii < n_tps; ++ii) {
+            const uint32_t i = i0 + (uint32_t) ii;
+            if (ubatch->n_seq_id[i] != 1 || ubatch->seq_id[i][0] != seq_id || ubatch->pos[i] < 0) {
+                return false;
+            }
+        }
+    }
+    return true;
+}
+
+bool llama_kv_cache::set_input_causal_mrange(
+        ggml_tensor        * dst,
+        const llama_ubatch * ubatch,
+        uint32_t             n_kv,
+        bool                 causal_attn,
+        const slot_info    * sinfo) const {
+    if (dst == nullptr || dst->buffer == nullptr ||
+            !can_use_causal_mrange(ubatch, n_kv, causal_attn, /*is_reserve=*/ false, sinfo)) {
+        return false;
+    }
+
+    const int64_t n_strm = (n_stream == 1) ? 1 : (int64_t) ubatch->n_seqs_unq;
+    const int64_t n_tps  = (int64_t) ubatch->n_tokens / n_strm;
+    GGML_ASSERT(dst->type == GGML_TYPE_I32 && dst->ne[0] == 2 &&
+                dst->ne[1] == n_tps && dst->ne[2] == 1 && dst->ne[3] == n_strm &&
+                ggml_is_contiguous(dst));
+
+    std::vector<int32_t> tmp;
+    int32_t * out = nullptr;
+    const bool is_host = ggml_backend_buffer_is_host(dst->buffer);
+    if (is_host) {
+        out = (int32_t *) dst->data;
+    } else {
+        tmp.resize((size_t) ubatch->n_tokens * 2);
+        out = tmp.data();
+    }
+
+    if (n_strm == 1) {
+        const llama_seq_id seq0 = ubatch->seq_id[0][0];
+        const auto & cells = v_cells.at(seq_to_stream[seq0]);
+        const llama_pos * pos = cells.pos_data();
+        const int64_t n_prefix = std::min<int64_t>((int64_t) n_kv, cells.used_max_p1());
+        for (uint32_t i = 0; i < ubatch->n_tokens; ++i) {
+            const int64_t hi = std::upper_bound(pos, pos + n_prefix, ubatch->pos[i]) - pos;
+            out[2 * (size_t) i + 0] = 0;
+            out[2 * (size_t) i + 1] = (int32_t) hi;
+        }
+    } else {
+        for (int64_t s = 0; s < n_strm; ++s) {
+            const uint32_t i0 = (uint32_t) (s * n_tps);
+            const llama_seq_id seq_id = ubatch->seq_id[i0][0];
+            const auto & cells = v_cells.at(seq_to_stream[seq_id]);
+            const llama_pos * pos = cells.pos_data();
+            const int64_t n_prefix = std::min<int64_t>((int64_t) n_kv, cells.used_max_p1());
+            for (int64_t ii = 0; ii < n_tps; ++ii) {
+                const uint32_t i = i0 + (uint32_t) ii;
+                const int64_t hi = std::upper_bound(pos, pos + n_prefix, ubatch->pos[i]) - pos;
+                out[2 * (size_t) i + 0] = 0;
+                out[2 * (size_t) i + 1] = (int32_t) hi;
+            }
+        }
+    }
+
+    if (!is_host) {
+        ggml_backend_tensor_set(dst, out, 0, tmp.size() * sizeof(int32_t));
+    }
+    return true;
+}
+
 void llama_kv_cache::set_input_attn_mask(const llm_attn_mask & attn_mask, const llama_ubatch * ubatch, bool causal_attn) const {
     // fill the cell rows of each slice (upstream kv_rows; get_n_kv_rows() keeps them off on the fork's KV paths)
     if (attn_mask.rows && attn_mask.rows->buffer) {
@@ -13719,6 +13876,23 @@ void llama_kv_cache_context::set_input_v_idxs(ggml_tensor * dst, const llama_uba
 
 void llama_kv_cache_context::set_input_attn_mask(const llm_attn_mask & attn_mask, const llama_ubatch * ubatch, bool causal_attn) const {
     kv->set_input_attn_mask(attn_mask, ubatch, causal_attn);
+}
+
+uint32_t llama_kv_cache_context::get_n_stream_cur() const {
+    if (sinfos.empty() || i_cur >= sinfos.size()) {
+        return 1;
+    }
+    return sinfos[i_cur].s1 - sinfos[i_cur].s0 + 1;
+}
+
+bool llama_kv_cache_context::can_use_causal_mrange(const llama_ubatch * ubatch, bool causal_attn, bool is_reserve) const {
+    const auto * sinfo = (!sinfos.empty() && i_cur < sinfos.size()) ? &sinfos[i_cur] : nullptr;
+    return kv->can_use_causal_mrange(ubatch, n_kv, causal_attn, is_reserve, sinfo);
+}
+
+bool llama_kv_cache_context::set_input_causal_mrange(ggml_tensor * dst, const llama_ubatch * ubatch, bool causal_attn) const {
+    const auto * sinfo = (!sinfos.empty() && i_cur < sinfos.size()) ? &sinfos[i_cur] : nullptr;
+    return kv->set_input_causal_mrange(dst, ubatch, n_kv, causal_attn, sinfo);
 }
 
 bool llama_kv_cache_context::tree1seq_live(const llama_ubatch * ubatch) const {

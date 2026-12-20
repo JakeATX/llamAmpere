@@ -8873,6 +8873,27 @@ struct ggml_tensor * ggml_top_k_mask(
     return result;
 }
 
+struct ggml_tensor * ggml_top_k_mask_packed_mrange(
+        struct ggml_context * ctx,
+        struct ggml_tensor  * mrange,
+        struct ggml_tensor  * top_k,
+        int64_t               n_kv) {
+    GGML_ASSERT(mrange != NULL && mrange->type == GGML_TYPE_I32 && mrange->ne[0] == 2 && mrange->nb[0] == sizeof(int32_t));
+    GGML_ASSERT(top_k != NULL && top_k->type == GGML_TYPE_I32 && top_k->nb[0] == sizeof(int32_t));
+    GGML_ASSERT(top_k->ne[1] % mrange->ne[1] == 0 && top_k->ne[2] % mrange->ne[2] == 0 && top_k->ne[3] % mrange->ne[3] == 0);
+    GGML_ASSERT(n_kv > 0 && n_kv <= INT32_MAX && (n_kv % 32) == 0);
+
+    struct ggml_tensor * result = ggml_new_tensor_4d(ctx, GGML_TYPE_I32, n_kv / 32, top_k->ne[1], top_k->ne[2], top_k->ne[3]);
+
+    result->op     = GGML_OP_TOP_K_MASK;
+    result->src[0] = mrange;
+    result->src[1] = top_k;
+    ggml_set_op_params_i32(result, 0, 3);
+    ggml_set_op_params_i32(result, 1, (int32_t) n_kv);
+
+    return result;
+}
+
 struct ggml_tensor * ggml_sampler_grammar_bitmask(
         struct ggml_context * ctx,
         struct ggml_tensor  * logits,

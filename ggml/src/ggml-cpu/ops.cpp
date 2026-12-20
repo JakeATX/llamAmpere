@@ -14192,6 +14192,53 @@ void ggml_compute_forward_top_k_mask(
         return;
     }
 
+    if (mode == 3) {
+        // Packed 1-bit top-k sparse attention mask from mrange [lo, hi) + top_k (ggml_top_k_mask_packed_mrange)
+        const ggml_tensor * mrange = dst->src[0];
+        const ggml_tensor * top_k  = dst->src[1];
+        GGML_ASSERT(dst->type == GGML_TYPE_I32 && dst->nb[0] == sizeof(int32_t));
+        GGML_ASSERT(mrange->type == GGML_TYPE_I32 && mrange->ne[0] == 2 && mrange->nb[0] == sizeof(int32_t));
+        GGML_ASSERT(top_k->type == GGML_TYPE_I32 && top_k->nb[0] == sizeof(int32_t));
+
+        const int64_t n_kv    = ggml_get_op_params_i32(dst, 1);
+        const int64_t n_words = dst->ne[0];
+        GGML_ASSERT(n_kv > 0 && n_words * 32 >= n_kv);
+
+        const int64_t ne1    = dst->ne[1];
+        const int64_t ne2    = dst->ne[2];
+        const int64_t n_rows = ggml_nrows(dst);
+        const int64_t n_top  = top_k->ne[0];
+        const int     ith    = params->ith;
+        const int     nth    = params->nth;
+
+        for (int64_t ir = ith; ir < n_rows; ir += nth) {
+            const int64_t i1 = ir % ne1;
+            const int64_t i2 = (ir / ne1) % ne2;
+            const int64_t i3 = ir / (ne1 * ne2);
+
+            const int32_t * mr = (const int32_t *) ((const char *) mrange->data
+                + (i1 % mrange->ne[1]) * mrange->nb[1]
+                + (i2 % mrange->ne[2]) * mrange->nb[2]
+                + (i3 % mrange->ne[3]) * mrange->nb[3]);
+            const int32_t lo = std::max<int32_t>(0, std::min<int32_t>((int32_t) n_kv, mr[0]));
+            const int32_t hi = std::max<int32_t>(lo, std::min<int32_t>((int32_t) n_kv, mr[1]));
+
+            uint32_t * dst_row = (uint32_t *) ((char *) dst->data
+                + i1 * dst->nb[1] + i2 * dst->nb[2] + i3 * dst->nb[3]);
+            memset(dst_row, 0, (size_t) n_words * sizeof(uint32_t));
+
+            const char * top_k_row = (const char *) top_k->data
+                + i1 * top_k->nb[1] + i2 * top_k->nb[2] + i3 * top_k->nb[3];
+            for (int64_t j = 0; j < n_top; ++j) {
+                const int32_t p = *(const int32_t *) (top_k_row + j * top_k->nb[0]);
+                if (p >= lo && p < hi) {
+                    dst_row[p >> 5] |= (1u << (uint32_t) (p & 31));
+                }
+            }
+        }
+        return;
+    }
+
     const ggml_tensor * mask   = dst->src[0];
     const ggml_tensor * top_k  = dst->src[1];
     const ggml_tensor * score  = dst->src[2];

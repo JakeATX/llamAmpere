@@ -1402,6 +1402,13 @@ target_include_directories(test-topk-hist-direct-cpu PRIVATE ${PROJECT_SOURCE_DI
 target_compile_features(test-topk-hist-direct-cpu PRIVATE cxx_std_17)
 llama_test(test-topk-hist-direct-cpu LABEL "main;cpu")
 
+# Pure-CPU & host-emulation verification harness for DSA prefill indexer (mrange + sub-tile + packed mask + radix top-2048)
+add_executable(test-nano-idx-prefill-cpu test-nano-idx-prefill-cpu.cpp)
+target_link_libraries(test-nano-idx-prefill-cpu PRIVATE ggml)
+target_include_directories(test-nano-idx-prefill-cpu PRIVATE ${PROJECT_SOURCE_DIR}/ggml/src/ggml-cuda ${PROJECT_SOURCE_DIR}/ggml/src)
+target_compile_features(test-nano-idx-prefill-cpu PRIVATE cxx_std_17)
+llama_test(test-nano-idx-prefill-cpu LABEL "main;cpu")
+
 # Pure-CPU mathematical equivalence verification harness for [UNION-SFA]
 add_executable(test-union-sfa-cpu test-union-sfa-cpu.cpp)
 target_link_libraries(test-union-sfa-cpu PRIVATE ggml-base)

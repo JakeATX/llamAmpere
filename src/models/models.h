@@ -3045,7 +3045,7 @@ struct llm_build_nemochonk_base : public llm_build_delta_net_base {
     // linear attention with n_upd updates per token (see delta-net-base.cpp: build_recurrent_attn_upd)
     ggml_tensor * build_gdp(llm_graph_input_rs * inp, ggml_tensor * x, int il);
 
-    llm_graph_input_nc_idx * build_inp_nc_idx(const llama_memory_hybrid_idx_context * mctx_hyb);
+    llm_graph_input_nc_idx * build_inp_nc_idx(const llama_memory_hybrid_idx_context * mctx_hyb, bool mtp_ahead_active = false);
 
     ggml_tensor * cached_dsa_mask = nullptr;
     ggml_tensor * gdp_tf_ctrl     = nullptr; // I32 [8, n_seqs]: per-step control block for LLAMA_M5_GDP_TAPEFOLD=1

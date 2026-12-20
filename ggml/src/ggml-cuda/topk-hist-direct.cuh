@@ -17,6 +17,10 @@ bool ggml_cuda_topk_hist_direct_enabled();
 // Returns true if dst (GGML_OP_TOP_K) was handled by the multi-CTA histogram selector (or identity fast path).
 bool ggml_cuda_topk_hist_direct_try(ggml_backend_cuda_context & ctx, ggml_tensor * dst);
 
+// Extended entry point allowing explicit opt-in callers (e.g. batched radix top-2048) to invoke the
+// multi-CTA 12-bit histogram selector (with mrange dead-tile skipping) even when GGML_CUDA_TOPK_HIST_DIRECT is unset.
+bool ggml_cuda_topk_hist_direct_try_ex(ggml_backend_cuda_context & ctx, ggml_tensor * dst, bool force_enable);
+
 // Registers ggml_gallocr alloc_deps so top_k and orig_mask stay alive until their consuming FLASH_ATTN_EXT finishes.
 void ggml_cuda_topk_hist_direct_add_alloc_deps(
         const ggml_cgraph *                 cgraph,

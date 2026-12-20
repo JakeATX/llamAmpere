@@ -20,3 +20,10 @@ static inline void ggml_top_k_mr_hint(ggml_tensor * top_k) {
         top_k->op_params[0] = 1;
     }
 }
+
+// TOP_K op_params[1] = 1 requests batched histogram radix top-k (k <= 2048) with exact lowest-column tie-break.
+static inline void ggml_top_k_radix_hint(ggml_tensor * top_k) {
+    if (top_k != nullptr && top_k->op == GGML_OP_TOP_K) {
+        top_k->op_params[1] = 1;
+    }
+}
