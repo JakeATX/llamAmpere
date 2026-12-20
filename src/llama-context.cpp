@@ -3615,11 +3615,15 @@ llama_context::~llama_context() {
         if (mtp_ahead.tgt && mtp_ahead.tgt->mtp_ahead_src.dft_peer == this) {
             mtp_ahead.tgt->mtp_ahead_src.dft_peer = nullptr;
         }
-        if (mtp_ahead.tok_embd_pinned && mtp_ahead.unpin_fn && mtp_ahead.pinned_tok_ptr) {
-            mtp_ahead.unpin_fn(mtp_ahead.pinned_tok_ptr);
-            mtp_ahead.tok_embd_pinned = false;
-            mtp_ahead.pinned_tok_ptr  = nullptr;
+    }
+    // unpin even when ~ctx_tgt ran first and cleared mtp_ahead.enabled (else the host registration leaks)
+    if (mtp_ahead.tok_embd_pinned && mtp_ahead.unpin_fn && mtp_ahead.pinned_tok_ptr) {
+        if (sched) {
+            ggml_backend_sched_synchronize(sched.get());
         }
+        mtp_ahead.unpin_fn(mtp_ahead.pinned_tok_ptr);
+        mtp_ahead.tok_embd_pinned = false;
+        mtp_ahead.pinned_tok_ptr  = nullptr;
     }
     perf_print_gdn_state_dst(__func__);
     if (n_mtp_mixed_evals > 0 || n_mtp_mixed_builds > 0) {
@@ -9494,10 +9498,22 @@ bool llama_context::mtp_ahead_init(llama_context & target) {
     if (!ah.prep_fn) {
         return false;
     }
+    // A borrowed target expert cache (GGML_MOE_CACHE_MTP_SHARED=1) is refilled on the target side after verify
+    // (moe_cache->window_end) while draft-ahead runs on stream_dft: not ordered, so refuse.
+    if (const char * shx = getenv("GGML_MOE_CACHE_MTP_SHARED"); shx && strcmp(shx, "1") == 0) {
+        LLAMA_LOG_WARN("%s: [DRAFT-AHEAD] disabled: GGML_MOE_CACHE_MTP_SHARED=1 shares the target expert cache\n", __func__);
+        return false;
+    }
 
     const bool tok_is_host = ggml_backend_buffer_is_host(model.tok_embd->buffer);
     bool has_gather = false;
     if (tok_is_host) {
+        // k_mtp_ahead_prep strides dst_embd by n_embd_nextn and the prep validator requires t_embd->ne[0] == n_embd_nextn,
+        // while t_embd is n_embd_inp wide: refuse instead of failing every launch
+        if (model.hparams.n_embd_inp() != model.hparams.n_embd_nextn()) {
+            LLAMA_LOG_WARN("%s: [DRAFT-AHEAD] disabled: host gather needs n_embd_inp == n_embd_nextn\n", __func__);
+            return false;
+        }
         const ggml_type ttype = model.tok_embd->type;
         if (ttype != GGML_TYPE_F32 && ttype != GGML_TYPE_F16 && ttype != GGML_TYPE_BF16 && ttype != GGML_TYPE_Q8_0) {
             LLAMA_LOG_WARN("%s: [DRAFT-AHEAD] disabled: host tok_embd type %s unsupported for GPU gather\n",
@@ -9519,6 +9535,19 @@ bool llama_context::mtp_ahead_init(llama_context & target) {
         }
         has_gather = true;
     }
+    // undo the pin on every failed return below
+    struct ahead_pin_guard {
+        llama_context * c;
+        bool armed = true;
+        ~ahead_pin_guard() {
+            auto & a = c->mtp_ahead;
+            if (armed && a.tok_embd_pinned && a.unpin_fn && a.pinned_tok_ptr) {
+                a.unpin_fn(a.pinned_tok_ptr);
+                a.tok_embd_pinned = false;
+                a.pinned_tok_ptr  = nullptr;
+            }
+        }
+    } pin_guard{this};
 
     const int64_t n_embd_h   = model.hparams.n_embd_nextn();
     const int64_t n_embd_inp = model.hparams.n_embd_inp();
@@ -9589,6 +9618,7 @@ bool llama_context::mtp_ahead_init(llama_context & target) {
     ah.active          = false;
     ah.failed          = false;
     ah.enabled         = true;
+    pin_guard.armed    = false;
 
     const auto * mem_hyb = static_cast<const llama_memory_hybrid_idx *>(memory.get());
     const bool is_sj = mem_hyb->get_mem_attn() && mem_hyb->get_mem_attn()->is_sj_kvarn();
@@ -9872,6 +9902,11 @@ bool llama_context::mtp_ahead_launch(llama_context & target, const float * host_
         memory->seq_rm(ah.seq_id, ah.base_pos, -1);
     }
     if (rc != 0) {
+        // a failed draft-ahead decode (prep/mask/graph) fails the same way every round: drain whatever reached
+        // stream_dft (it may still write the staging cells) and stop trying for this session
+        ggml_backend_synchronize(ah.backend);
+        ah.failed = true;
+        LLAMA_LOG_WARN("%s: [DRAFT-AHEAD] draft-ahead decode failed (rc=%d), disabled for this context\n", __func__, rc);
         return false;
     }
     ggml_backend_event_record(ah.ev_done.get(), ah.backend);
@@ -9892,6 +9927,11 @@ bool llama_context::mtp_ahead_try_consume(llama_seq_id seq_id, int32_t actual_ac
         ggml_backend_event_synchronize(ah.ev_done.get());
     }
     ah.in_flight = false;
+    // ev_done covers stream_dft only; clearing sched_sync_pending lets ctx_tgt skip its peer sync, so drain the
+    // whole draft scheduler (other backends / copy streams) first. The stream is already idle, so this is cheap.
+    if (sched) {
+        ggml_backend_sched_synchronize(sched.get());
+    }
     sched_sync_pending = false;
 
     auto * mem_hyb = dynamic_cast<llama_memory_hybrid_idx *>(memory.get());
@@ -9963,6 +10003,9 @@ void llama_context::mtp_ahead_discard(int32_t miss_reason) {
     }
     ah.in_flight       = false;
     ah.carry_h_valid   = false;
+    if (sched) {
+        ggml_backend_sched_synchronize(sched.get());
+    }
     sched_sync_pending = false;
     ah.n_misses++;
     if (miss_reason >= 0 && miss_reason < GGML_MTP_AHEAD_MISS_COUNT) {
@@ -15840,6 +15883,11 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
 
     if (layer_inp_dev_call && ev_layer_inp_written) {
         ggml_backend_event_record(ev_layer_inp_written.get(), layer_inp_backend);
+    }
+    if (mtp_ahead_src.captured && mtp_ahead_src.ev_verify_done && mtp_ahead_src.backend) {
+        // [DRAFT-AHEAD] re-record after every later stream_tgt op of this decode (expert-cache window work above),
+        // so stream_dft never overlaps target work enqueued after the capture
+        ggml_backend_event_record(mtp_ahead_src.ev_verify_done.get(), mtp_ahead_src.backend);
     }
     if (write_h_nextn) {
         ggml_backend_event_record(ev_h_nextn_written.get(), h_nextn_backend);

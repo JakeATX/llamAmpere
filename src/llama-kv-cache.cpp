@@ -14288,6 +14288,12 @@ bool llama_kv_cache::ahead_can_stage(llama_seq_id seq_id, llama_pos base_pos, in
     if (cells.get_has_shift() || cells.get_used() != (uint32_t) base_pos || cells.used_max_p1() != (uint32_t) base_pos) {
         return false;
     }
+    // find_slot() starts at v_heads[0] unless it is more than 2*n_tokens past the used count: a head in
+    // (base_pos, base_pos + 2*n_rows] would place the staging rows off base_pos, so the GPU mask / scratch_cell
+    // (cell == pos) would not match the written cells (silent draft KV corruption; SJ-KVaRN asserts instead).
+    if (v_heads[0] > (uint32_t) base_pos) {
+        return false;
+    }
     if (base_pos > 0) {
         if (!cells.seq_covers_used(seq_id) ||
                 cells.seq_pos_min(seq_id) != 0 ||
