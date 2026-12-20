@@ -407,6 +407,7 @@ if (NOT WIN32 OR NOT BUILD_SHARED_LIBS)
     llama_test(test-mtp-state NAME test-prompt-tail-chunks ARGS --tail-chunks)
     llama_test(test-mtp-state NAME test-mtp-draft-ring-restore ARGS --draft-ring-restore-only)
     llama_test(test-mtp-state NAME test-mtp-chain-merge ARGS --chain-merge-only)
+    llama_test(test-mtp-state NAME test-gemma4-device-feedback ARGS --gemma4-feedback-only)
     llama_test(test-mtp-state NAME test-kv-empty-seq-restore ARGS --empty-seq-restore-only)
     # [S2-BORROW] explicit KV copy completion, with and without the copy-only reserve skip
     llama_test(test-mtp-state NAME test-memcp-update ARGS --qwen4exp-indexer-layout-only)
