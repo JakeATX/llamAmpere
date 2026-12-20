@@ -980,6 +980,60 @@ static void test_validators_and_guards(std::mt19937 & rng) {
     std::printf("[PASS] test_validators_and_guards (nested view_src, cycle, bounds, NaN, OOB ctrl canaries)\n");
 }
 
+// Test 7: 32-layer flush cgraph leaf/node budget regression test (catches n_leafs >= cgraph->size)
+static void test_flush_32layer_graph_budget() {
+    const int n_layers = 32;
+    const int H = 24;
+    const int mem_size = 1;
+    const int64_t state_w   = (int64_t) kD * kDv * H;
+    const int64_t conv_w_st = (int64_t) kKhist * H * kChead;
+    const int64_t tape_w    = 2 * kMaxTape * ggml_gdp_tapefold_tape_elems_per_tok(H, kD, kDv, kR);
+
+    // Separate context for persistent layer tensors (4 unique leafs per layer = 128 leafs)
+    ggml_init_params lp = { (size_t) (n_layers * 4 + 4) * ggml_tensor_overhead(), nullptr, true };
+    ggml_context * lctx = ggml_init(lp);
+    std::vector<ggml_tensor *> s_l(n_layers), r_l(n_layers), tape_l(n_layers), cw_l(n_layers);
+    for (int il = 0; il < n_layers; ++il) {
+        s_l[il]    = ggml_new_tensor_2d(lctx, GGML_TYPE_F32, state_w, mem_size);
+        r_l[il]    = ggml_new_tensor_2d(lctx, GGML_TYPE_F32, conv_w_st, mem_size);
+        tape_l[il] = ggml_new_tensor_2d(lctx, GGML_TYPE_F32, tape_w, mem_size);
+        cw_l[il]   = ggml_new_tensor_2d(lctx, GGML_TYPE_F32, kKconv, (int64_t) H * kChead);
+    }
+
+    // Exact flush_gdp_tapefold sizing formula: graph_size = max(n_nodes * 8 + 16, 64)
+    const size_t n_nodes    = (size_t) n_layers;
+    const size_t graph_size = std::max<size_t>(n_nodes * 8 + 16, 64);
+    const size_t mem_sz     = (n_nodes + 4) * ggml_tensor_overhead() + ggml_graph_overhead_custom(graph_size, false);
+    ggml_init_params gp = { mem_sz, nullptr, true };
+    ggml_context * gctx = ggml_init(gp);
+    if (!gctx) {
+        std::fprintf(stderr, "FAIL [flush_32layer_budget]: ggml_init returned nullptr\n");
+        ++g_failures;
+        ggml_free(lctx);
+        return;
+    }
+
+    ggml_tensor * ctrl_t = ggml_new_tensor_2d(gctx, GGML_TYPE_I32, GGML_GDP_TF_CTRL_STRIDE, 1);
+    ggml_cgraph * gf     = ggml_new_graph_custom(gctx, graph_size, false);
+    for (int il = 0; il < n_layers; ++il) {
+        ggml_tensor * node = ggml_gdp_net_tapefold(
+            gctx, s_l[il], r_l[il], tape_l[il], cw_l[il], ctrl_t,
+            nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr,
+            H, kD, kDv, kR, /*T=*/0, kMaxTape, 1e-6f, 1e-5f, -4.0f);
+        ggml_build_forward_expand(gf, node);
+    }
+
+    if (gf->n_nodes != n_layers || gf->n_leafs != n_layers * 4 + 1 || (size_t) gf->n_leafs >= graph_size) {
+        std::fprintf(stderr, "FAIL [flush_32layer_budget]: n_nodes=%d (want %d) n_leafs=%d (want %d < %zu)\n",
+                gf->n_nodes, n_layers, gf->n_leafs, n_layers * 4 + 1, graph_size);
+        ++g_failures;
+    }
+    ggml_free(gctx);
+    ggml_free(lctx);
+    std::printf("[PASS] test_flush_32layer_graph_budget (32 layers: n_nodes=%d, n_leafs=%d < graph_size=%zu)\n",
+            n_layers, n_layers * 4 + 1, graph_size);
+}
+
 } // namespace
 
 int main() {
@@ -990,6 +1044,7 @@ int main() {
     test_flush_reset_prefill_transition(rng);
     test_ragged_batch(rng);
     test_validators_and_guards(rng);
+    test_flush_32layer_graph_budget();
 
     if (g_failures != 0) {
         std::fprintf(stderr, "test-gdp-tapefold-cpu: FAILED (%d failures)\n", g_failures);
