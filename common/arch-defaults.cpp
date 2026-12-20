@@ -199,18 +199,18 @@ R"ARCHJSON(
       "spec_note": "built-in MTP head on by default: spec-defaults.cpp row nemochonk (draft-mtp-adaptive)",
       "parallel": 1,
       "env_on": [
-        {"env": "GGML_CUDA_MOE_REDUCE_PAR",   "off": "0", "why": "sm_80+ bit-exact parallel MoE expert combine (-34.5% two-bank combine; =0 or LLAMA_DEFAULTS=legacy off)"},
-        {"env": "GGML_CUDA_TOPK_REDUX",       "off": "0", "why": "sm_80+ bit-exact warp-reduction router top-k (-3.2..-8.2%; =0 or LLAMA_DEFAULTS=legacy off)"},
-        {"env": "LLAMA_HOST_LITE1",           "off": "0", "why": "single-thread submit for tiny lite CPU graph parts (+0.5 tok/s Nano / +2.7% Qwen4 / +7.3% Inkling, bit-exact; =0 or LLAMA_DEFAULTS=legacy off)"},
-        {"env": "LLAMA_GRAMMAR_SHARED_RULES", "off": "0", "why": "share immutable grammar rules across clones (29.7 -> 2.6 us, exact; =0 or LLAMA_DEFAULTS=legacy off)"},
-        {"env": "LLAMA_NANO_MMID2",           "off": "0", "why": "sm_86 UP-only MXFP4/AIF25_V3 routed-expert decode kernel (LARGE=false, AIF25_MAX_N=5, +2.14..+2.21% bit-exact; =0 or LLAMA_DEFAULTS=legacy off)"},
-        {"env": "LLAMA_MOE_OG_EARLY_DEMAND",  "off": "0", "why": "1-GPU ONEGRAPH exact early demand overlap behind attention (+4.31 warm / +5.44 cold tok/s bit-exact; =0 or LLAMA_DEFAULTS=legacy off)"},
-        {"env": "LLAMA_NANO_MTP_NARROW",          "off": "0", "why": "1-slot MTP catch-up stores K/V + indexer keys only (F16 + SJ-KVaRN 4/4, +0.56 tok/s decode +2.0% prefill bit-exact; =0 or LLAMA_DEFAULTS=legacy off)"},
-        {"env": "LLAMA_SPEC_VGRAPH",              "off": "0", "why": "1-slot per-width verify graph plan reuse (+0.9% decode, >=16 GiB GPU; =0 or LLAMA_DEFAULTS=legacy off)"},
-        {"env": "GGML_CUDA_ROUTER_EPILOGUE_FUSE", "off": "0", "why": "single-launch fused sigmoid-MoE router epilogue (+2.0..+3.2% decode, 0.000000 KLD drift; =0 or LLAMA_DEFAULTS=legacy off)"},
-        {"env": "LLAMA_NANO_MMID_DOWN",           "off": "0", "why": "sm_86 large-K MXFP4 routed-expert down-proj decode kernel (+1.5..+1.6% decode, bit-exact n=1..7; =0 or LLAMA_DEFAULTS=legacy off)"},
-        {"env": "LLAMA_NANO_B1_PREFILL",          "off": "0", "why": "Nano layer-major prefill (+190% 98K prefill, preserves decode MoE cache at ub 4096; =0 or LLAMA_DEFAULTS=legacy off)"},
-        {"env": "LLAMA_NANO_IDX_PREFILL",         "off": "0", "why": "DSA prefill-only (n_tok_s > 16) causal mrange + sub-tiled packed mask + radix top-2048 (0.00e+00 NMSE; =0 or LLAMA_DEFAULTS=legacy off)"}
+        {"env": "GGML_CUDA_MOE_REDUCE_PAR",       "off": "0", "legacy_off": true, "why": "sm_80+ bit-exact parallel MoE expert combine (-34.5% two-bank combine; =0 or LLAMA_DEFAULTS=legacy off)"},
+        {"env": "GGML_CUDA_TOPK_REDUX",           "off": "0", "legacy_off": true, "why": "sm_80+ bit-exact warp-reduction router top-k (-3.2..-8.2%; =0 or LLAMA_DEFAULTS=legacy off)"},
+        {"env": "LLAMA_HOST_LITE1",               "off": "0", "legacy_off": true, "why": "single-thread submit for tiny lite CPU graph parts (+0.5 tok/s Nano / +2.7% Qwen4 / +7.3% Inkling, bit-exact; =0 or LLAMA_DEFAULTS=legacy off)"},
+        {"env": "LLAMA_GRAMMAR_SHARED_RULES",     "off": "0", "legacy_off": true, "why": "share immutable grammar rules across clones (29.7 -> 2.6 us, exact; =0 or LLAMA_DEFAULTS=legacy off)"},
+        {"env": "LLAMA_NANO_MMID2",               "off": "0", "legacy_off": true, "why": "sm_86 UP-only MXFP4/AIF25_V3 routed-expert decode kernel (LARGE=false, AIF25_MAX_N=5, +2.14..+2.21% bit-exact; =0 or LLAMA_DEFAULTS=legacy off)"},
+        {"env": "LLAMA_MOE_OG_EARLY_DEMAND",      "off": "0", "legacy_off": true, "why": "1-GPU ONEGRAPH exact early demand overlap behind attention (+4.31 warm / +5.44 cold tok/s bit-exact; =0 or LLAMA_DEFAULTS=legacy off)"},
+        {"env": "LLAMA_NANO_MTP_NARROW",          "off": "0", "legacy_off": true, "why": "1-slot MTP catch-up stores K/V + indexer keys only (F16 + SJ-KVaRN 4/4, +0.56 tok/s decode +2.0% prefill bit-exact; =0 or LLAMA_DEFAULTS=legacy off)"},
+        {"env": "LLAMA_SPEC_VGRAPH",              "off": "0", "legacy_off": true, "why": "1-slot per-width verify graph plan reuse (+0.9% decode, >=16 GiB GPU; =0 or LLAMA_DEFAULTS=legacy off)"},
+        {"env": "GGML_CUDA_ROUTER_EPILOGUE_FUSE", "off": "0", "legacy_off": true, "why": "single-launch fused sigmoid-MoE router epilogue (+2.0..+3.2% decode, 0.000000 KLD drift; =0 or LLAMA_DEFAULTS=legacy off)"},
+        {"env": "LLAMA_NANO_MMID_DOWN",           "off": "0", "legacy_off": true, "why": "sm_86 large-K MXFP4 routed-expert down-proj decode kernel (+1.5..+1.6% decode, bit-exact n=1..7; =0 or LLAMA_DEFAULTS=legacy off)"},
+        {"env": "LLAMA_NANO_B1_PREFILL",          "off": "0", "legacy_off": true, "why": "Nano layer-major prefill (+190% 98K prefill, preserves decode MoE cache at ub 4096; =0 or LLAMA_DEFAULTS=legacy off)"},
+        {"env": "LLAMA_NANO_IDX_PREFILL",         "off": "0", "legacy_off": true, "why": "DSA prefill-only (n_tok_s > 16) causal mrange + sub-tiled packed mask + radix top-2048 (0.00e+00 NMSE; =0 or LLAMA_DEFAULTS=legacy off)"}
       ],
       "apply_env": [
         {"env": "GGML_CUDA_TOPK_TIE_KEY",     "value": "1",     "why": "tie-stable large-k selector: the top-2048 token selection of the sparse-attention layers must not flip on ties between runs (=0 kill switch)"},
@@ -1368,10 +1368,17 @@ void common_arch_defaults_report(const common_params & params, const llama_model
         for (const auto & e : (*row)["env_on"]) {
             const std::string name = e["env"].get<std::string>();
             const char * v = getenv(name.c_str());
-            if (v && src_env(name) == "engine") { mismatch(name, "default-ON in code"); continue; }
-            const bool killed = v && e.value("off", "0") == v;
-            add(killed ? "OFF" : "ON", name, v ? v : "unset", (killed ? "kill switch set (" + src_env(name) + "); " : "") + e.value("why", ""));
-            if (killed) differ.push_back(name);
+            const bool has_v = v != nullptr && v[0] != '\0';
+            if (has_v && src_env(name) == "engine") { mismatch(name, "default-ON in code"); continue; }
+            const bool killed = has_v && e.value("off", "0") == v;
+            const bool legacy_off = !has_v && e.value("legacy_off", false) && ggml_defaults_legacy();
+            if (legacy_off) {
+                add("OFF", name, "unset", "LLAMA_DEFAULTS=legacy; " + e.value("why", ""));
+                differ.push_back(name);
+            } else {
+                add(killed ? "OFF" : "ON", name, has_v ? v : "unset", (killed ? "kill switch set (" + src_env(name) + "); " : "") + e.value("why", ""));
+                if (killed) differ.push_back(name);
+            }
         }
         const common_runtime_caps caps = probe_runtime_caps(params);
         const uint32_t effective_ctx = llama_n_ctx(ctx);
