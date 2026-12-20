@@ -4,6 +4,7 @@
 #include "ggml.h"
 #include "hc-fuse-common.h"
 
+#include <algorithm>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>

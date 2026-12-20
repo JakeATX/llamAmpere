@@ -152,10 +152,12 @@ k_hc_write_add_read_norm(const float * __restrict__ p_mix,
             const int col = base_col + e;
             const int off = col * GGML_CUDA_HC_FUSE_STREAMS;
 
+            // explicit round-to-nearest mul then add (no FMA contraction): bit-identical to unfused
+            // MUL_MAT(w[1,3], u[1,N]) (K=1, one rounded product) followed by ADD(p_mix, p_wu)
             const float ue = u[col];
-            const float d0 = p_mix[off + 0] + w0 * ue;
-            const float d1 = p_mix[off + 1] + w1 * ue;
-            const float d2 = p_mix[off + 2] + w2 * ue;
+            const float d0 = __fadd_rn(p_mix[off + 0], __fmul_rn(w0, ue));
+            const float d1 = __fadd_rn(p_mix[off + 1], __fmul_rn(w1, ue));
+            const float d2 = __fadd_rn(p_mix[off + 2], __fmul_rn(w2, ue));
 
             dst[off + 0] = d0;
             dst[off + 1] = d1;
@@ -244,9 +246,9 @@ k_hc_write_add(const float * __restrict__ p_mix,
     const float w0 = w[0], w1 = w[1], w2 = w[2];
     const float ue = u[col];
     const int off  = col * GGML_CUDA_HC_FUSE_STREAMS;
-    dst[off + 0] = p_mix[off + 0] + w0 * ue;
-    dst[off + 1] = p_mix[off + 1] + w1 * ue;
-    dst[off + 2] = p_mix[off + 2] + w2 * ue;
+    dst[off + 0] = __fadd_rn(p_mix[off + 0], __fmul_rn(w0, ue)); // no FMA: matches unfused MUL_MAT + ADD
+    dst[off + 1] = __fadd_rn(p_mix[off + 1], __fmul_rn(w1, ue));
+    dst[off + 2] = __fadd_rn(p_mix[off + 2], __fmul_rn(w2, ue));
 }
 
 static __global__ void __launch_bounds__(256, 4)
