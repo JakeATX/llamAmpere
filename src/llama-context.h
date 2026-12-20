@@ -980,7 +980,6 @@ private:
         bool carry_h_valid   = false;
         bool has_embd_gather = false;
         bool tok_embd_host   = false;
-        bool tok_embd_pinned = false;
         llama_context * tgt  = nullptr;
         ggml_backend_t  backend = nullptr;
         ggml_context_ptr        ctx_scratch;
@@ -1004,8 +1003,10 @@ private:
                 ggml_tensor *, ggml_tensor *, ggml_tensor *, ggml_tensor *,
                 ggml_mtp_ahead_meta *, ggml_mtp_ahead_meta *) = nullptr;
         bool (*upload_small)(ggml_backend_t, const void *, ggml_tensor *, size_t) = nullptr;
-        void (*unpin_fn)(void *) = nullptr;
-        void * pinned_tok_ptr = nullptr;
+        void (*unmap_host_fn)(void *, int32_t) = nullptr;
+        const void * tok_embd_dev_ptr     = nullptr;
+        void *       tok_embd_cleanup_ptr = nullptr;
+        int32_t      tok_embd_cleanup_mode = 0;
         llama_seq_id seq_id       = 0;
         llama_pos    base_pos     = -1;
         llama_token  tok_0        = LLAMA_TOKEN_NULL;

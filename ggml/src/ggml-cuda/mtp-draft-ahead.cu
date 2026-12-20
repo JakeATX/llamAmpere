@@ -20,11 +20,266 @@
 
 #include <atomic>
 #include <cstdint>
+#include <cstdio>
+#include <cstring>
+
+#if defined(__linux__)
+#include <unistd.h>
+#endif
 
 static std::atomic<int64_t> g_mtp_ahead_launches{0};
 
 int64_t ggml_cuda_mtp_draft_ahead_launch_count() {
     return g_mtp_ahead_launches.load(std::memory_order_relaxed);
+}
+
+namespace {
+
+struct mtp_ahead_dev_guard {
+    int  prev_dev = 0;
+    bool restore  = false;
+    ~mtp_ahead_dev_guard() {
+        if (restore) {
+            (void) cudaSetDevice(prev_dev);
+        }
+    }
+};
+
+static size_t mtp_ahead_os_page_size() {
+#if defined(__linux__)
+    static const size_t page = [] {
+        const long ps = sysconf(_SC_PAGESIZE);
+        return ps > 0 ? (size_t) ps : (size_t) 4096;
+    }();
+    return page;
+#else
+    return 4096;
+#endif
+}
+
+static bool mtp_ahead_host_copy_ram_ok(size_t need_bytes) {
+    // Hard cap: never copy multi-GiB tables blindly; only intended for embedding tables when in-place pin fails.
+    constexpr size_t max_copy_bytes = 2ULL << 30;
+    if (need_bytes == 0 || need_bytes > max_copy_bytes) {
+        return false;
+    }
+#if defined(__linux__)
+    FILE * f = std::fopen("/proc/meminfo", "r");
+    if (!f) {
+        return true;
+    }
+    char line[256];
+    unsigned long long avail_kb = 0;
+    bool found = false;
+    while (std::fgets(line, sizeof(line), f)) {
+        if (std::strncmp(line, "MemAvailable:", 13) == 0) {
+            if (std::sscanf(line + 13, "%llu", &avail_kb) == 1) {
+                found = true;
+            }
+            break;
+        }
+    }
+    std::fclose(f);
+    if (found) {
+        const uint64_t avail_bytes = (uint64_t) avail_kb * 1024ULL;
+        const uint64_t headroom    = 2ULL << 30;
+        if (avail_bytes < (uint64_t) need_bytes + headroom) {
+            GGML_LOG_WARN("mtp_ahead_map_host: [DRAFT-AHEAD] skipping pinned host copy fallback "
+                    "(need %.1f MiB + 2048 MiB headroom, MemAvailable %.1f MiB)\n",
+                    need_bytes / 1048576.0, avail_bytes / 1048576.0);
+            return false;
+        }
+    }
+#endif
+    return true;
+}
+
+// Resolve a device-accessible pointer for a contiguous pinned/mapped host range [ptr, ptr + size).
+// Verifies both endpoints so the mapped device span matches the full byte length.
+static bool mtp_ahead_resolve_host_dev_alias(const void * ptr, size_t size, const void ** out_dev, cudaError_t * out_err) {
+    *out_dev = nullptr;
+    if (out_err) { *out_err = cudaSuccess; }
+    if (!ptr || size == 0) {
+        if (out_err) { *out_err = cudaErrorInvalidValue; }
+        return false;
+    }
+    const void * last_ptr = (const uint8_t *) ptr + (size - 1);
+
+    cudaPointerAttributes attr_lo = {};
+    cudaPointerAttributes attr_hi = {};
+    cudaError_t err_lo = cudaPointerGetAttributes(&attr_lo, ptr);
+    cudaError_t err_hi = (err_lo == cudaSuccess) ? cudaPointerGetAttributes(&attr_hi, last_ptr) : err_lo;
+    if (err_lo == cudaSuccess && err_hi == cudaSuccess &&
+            attr_lo.type == cudaMemoryTypeHost && attr_lo.devicePointer != nullptr &&
+            attr_hi.type == cudaMemoryTypeHost && attr_hi.devicePointer != nullptr &&
+            (uintptr_t) attr_hi.devicePointer >= (uintptr_t) attr_lo.devicePointer &&
+            (uintptr_t) attr_hi.devicePointer - (uintptr_t) attr_lo.devicePointer == size - 1) {
+        *out_dev = attr_lo.devicePointer;
+        return true;
+    }
+    (void) cudaGetLastError();
+
+    void * d_lo = nullptr;
+    void * d_hi = nullptr;
+    cudaError_t g_lo = cudaHostGetDevicePointer(&d_lo, const_cast<void *>(ptr), 0);
+    cudaError_t g_hi = (g_lo == cudaSuccess) ? cudaHostGetDevicePointer(&d_hi, const_cast<void *>(last_ptr), 0) : g_lo;
+    if (g_lo == cudaSuccess && g_hi == cudaSuccess && d_lo != nullptr && d_hi != nullptr &&
+            (uintptr_t) d_hi >= (uintptr_t) d_lo &&
+            (uintptr_t) d_hi - (uintptr_t) d_lo == size - 1) {
+        *out_dev = d_lo;
+        return true;
+    }
+    if (out_err) {
+        *out_err = (g_lo != cudaSuccess) ? g_lo : (g_hi != cudaSuccess ? g_hi : cudaErrorInvalidValue);
+    }
+    (void) cudaGetLastError();
+    return false;
+}
+
+} // namespace
+
+bool ggml_backend_cuda_mtp_draft_ahead_map_host(
+        ggml_backend_t  backend_dft,
+        const void *    host_ptr,
+        size_t          size,
+        bool            known_pinned_buf,
+        const void **   out_dev_ptr,
+        void **         out_cleanup_ptr,
+        int32_t *       out_cleanup_mode) {
+    if (!backend_dft || !ggml_backend_is_cuda(backend_dft) || !host_ptr || size == 0 ||
+            !out_dev_ptr || !out_cleanup_ptr || !out_cleanup_mode) {
+        return false;
+    }
+    *out_dev_ptr      = nullptr;
+    *out_cleanup_ptr  = nullptr;
+    *out_cleanup_mode = GGML_MTP_AHEAD_HOST_MAP_NONE;
+
+    auto * ctx = static_cast<ggml_backend_cuda_context *>(backend_dft->context);
+    int prev_dev = ctx->device;
+    const bool restore_dev = cudaGetDevice(&prev_dev) == cudaSuccess && prev_dev != ctx->device;
+    if (!restore_dev) {
+        (void) cudaGetLastError();
+    }
+    mtp_ahead_dev_guard dev_guard{ prev_dev, restore_dev };
+    ggml_cuda_set_device(ctx->device);
+
+    // 1. Fast path (zero VRAM, zero copy, zero register): already pinned & mapped
+    //    (e.g. CUDA_Host via cudaMallocHost, or already tracked in ggml_cuda_host_pins).
+    const bool in_pin_table = ggml_cuda_host_pin_contains(host_ptr, size);
+    if (known_pinned_buf || in_pin_table) {
+        cudaError_t alias_err = cudaSuccess;
+        if (mtp_ahead_resolve_host_dev_alias(host_ptr, size, out_dev_ptr, &alias_err)) {
+            GGML_LOG_INFO("%s: [DRAFT-AHEAD] using already-pinned host tok_embd (%.1f MiB, %s, dev=%p)\n",
+                    __func__, size / 1048576.0, known_pinned_buf ? "CUDA_Host" : "tracked pin", *out_dev_ptr);
+            return true;
+        }
+        GGML_LOG_WARN("%s: [DRAFT-AHEAD] already-pinned host tok_embd (%.1f MiB, %s) has no device alias: %s (%s)\n",
+                __func__, size / 1048576.0, known_pinned_buf ? "CUDA_Host" : "tracked pin",
+                cudaGetErrorName(alias_err), cudaGetErrorString(alias_err));
+    }
+
+    // 2. Zero-copy, zero-VRAM in-place page-aligned registration (handles both read-only mmap and anonymous CPU buffers).
+    const size_t page     = mtp_ahead_os_page_size();
+    const uintptr_t begin = (uintptr_t) host_ptr;
+    cudaError_t reg_err   = cudaErrorInvalidValue;
+    if (!known_pinned_buf && size <= UINTPTR_MAX - begin && begin + size <= UINTPTR_MAX - (page - 1)) {
+        const uintptr_t base = begin & ~(uintptr_t) (page - 1);
+        const uintptr_t end  = (begin + size + page - 1) & ~(uintptr_t) (page - 1);
+        const size_t rsize   = end - base;
+
+        int ro_ok = 0;
+        if (cudaDeviceGetAttribute(&ro_ok, cudaDevAttrHostRegisterReadOnlySupported, ctx->device) != cudaSuccess) {
+            (void) cudaGetLastError();
+            ro_ok = 0;
+        }
+        const unsigned int flags_rw = cudaHostRegisterPortable | cudaHostRegisterMapped;
+        const unsigned int flags_ro = flags_rw | (ro_ok ? cudaHostRegisterReadOnly : 0u);
+
+        reg_err = ggml_cuda_host_register((void *) base, rsize, flags_ro);
+        if (reg_err != cudaSuccess && ro_ok) {
+            (void) cudaGetLastError();
+            reg_err = ggml_cuda_host_register((void *) base, rsize, flags_rw);
+        }
+
+        if (reg_err == cudaErrorHostMemoryAlreadyRegistered) {
+            (void) cudaGetLastError();
+            cudaError_t alias_err = cudaSuccess;
+            if (mtp_ahead_resolve_host_dev_alias(host_ptr, size, out_dev_ptr, &alias_err)) {
+                GGML_LOG_INFO("%s: [DRAFT-AHEAD] reusing already-registered host tok_embd (%.1f MiB, dev=%p)\n",
+                        __func__, size / 1048576.0, *out_dev_ptr);
+                return true;
+            }
+            GGML_LOG_WARN("%s: [DRAFT-AHEAD] host tok_embd already registered but device alias failed: %s (%s)\n",
+                    __func__, cudaGetErrorName(alias_err), cudaGetErrorString(alias_err));
+        } else if (reg_err == cudaSuccess) {
+            void * d_base = nullptr;
+            cudaError_t alias_err = cudaHostGetDevicePointer(&d_base, (void *) base, 0);
+            if (alias_err == cudaSuccess && d_base != nullptr) {
+                *out_dev_ptr      = (const void *) ((uintptr_t) d_base + (begin - base));
+                *out_cleanup_ptr  = (void *) base;
+                *out_cleanup_mode = GGML_MTP_AHEAD_HOST_MAP_REGISTERED;
+                GGML_LOG_INFO("%s: [DRAFT-AHEAD] page-locked host tok_embd in place (%.1f MiB, base=%p, dev=%p)\n",
+                        __func__, size / 1048576.0, (void *) base, *out_dev_ptr);
+                return true;
+            }
+            (void) cudaGetLastError();
+            GGML_LOG_WARN("%s: [DRAFT-AHEAD] cudaHostGetDevicePointer failed after registering %.1f MiB: %s (%s)\n",
+                    __func__, size / 1048576.0, cudaGetErrorName(alias_err), cudaGetErrorString(alias_err));
+            ggml_cuda_host_unregister((void *) base);
+        } else {
+            (void) cudaGetLastError();
+            GGML_LOG_WARN("%s: [DRAFT-AHEAD] in-place host register failed for %.1f MiB (ptr=%p, base=%p, rsize=%zu, ro=%d): %s (%s)\n",
+                    __func__, size / 1048576.0, host_ptr, (void *) base, rsize, ro_ok,
+                    cudaGetErrorName(reg_err), cudaGetErrorString(reg_err));
+        }
+    }
+
+    // 3. Zero-VRAM pinned mapped host copy fallback (e.g. if read-only mmap registration failed or overlapped a partial page).
+    if (!mtp_ahead_host_copy_ram_ok(size)) {
+        return false;
+    }
+    void * copy_ptr = nullptr;
+    const cudaError_t alloc_err = cudaHostAlloc(&copy_ptr, size, cudaHostAllocPortable | cudaHostAllocMapped);
+    if (alloc_err != cudaSuccess || !copy_ptr) {
+        (void) cudaGetLastError();
+        GGML_LOG_WARN("%s: [DRAFT-AHEAD] cudaHostAlloc pinned copy fallback failed (%.1f MiB): %s (%s)\n",
+                __func__, size / 1048576.0, cudaGetErrorName(alloc_err), cudaGetErrorString(alloc_err));
+        return false;
+    }
+    void * d_copy = nullptr;
+    const cudaError_t d_err = cudaHostGetDevicePointer(&d_copy, copy_ptr, 0);
+    if (d_err != cudaSuccess || !d_copy) {
+        (void) cudaGetLastError();
+        GGML_LOG_WARN("%s: [DRAFT-AHEAD] cudaHostGetDevicePointer failed on pinned copy (%.1f MiB): %s (%s)\n",
+                __func__, size / 1048576.0, cudaGetErrorName(d_err), cudaGetErrorString(d_err));
+        (void) cudaFreeHost(copy_ptr);
+        return false;
+    }
+    std::memcpy(copy_ptr, host_ptr, size);
+    *out_dev_ptr      = d_copy;
+    *out_cleanup_ptr  = copy_ptr;
+    *out_cleanup_mode = GGML_MTP_AHEAD_HOST_MAP_COPY;
+    GGML_LOG_WARN("%s: [DRAFT-AHEAD] using pinned host copy fallback for tok_embd (%.1f MiB, 0 MiB VRAM, dev=%p)\n",
+            __func__, size / 1048576.0, d_copy);
+    return true;
+}
+
+void ggml_backend_cuda_mtp_draft_ahead_unmap_host(
+        void *  cleanup_ptr,
+        int32_t cleanup_mode) {
+    if (!cleanup_ptr) {
+        return;
+    }
+    if (cleanup_mode == GGML_MTP_AHEAD_HOST_MAP_REGISTERED) {
+        ggml_cuda_host_unregister(cleanup_ptr);
+    } else if (cleanup_mode == GGML_MTP_AHEAD_HOST_MAP_COPY) {
+        const cudaError_t err = cudaFreeHost(cleanup_ptr);
+        if (err != cudaSuccess) {
+            (void) cudaGetLastError();
+            GGML_LOG_WARN("%s: [DRAFT-AHEAD] cudaFreeHost failed during cleanup: %s (%s)\n",
+                    __func__, cudaGetErrorName(err), cudaGetErrorString(err));
+        }
+    }
 }
 
 static __device__ __forceinline__ void mtp_ahead_copy_row_f32(
@@ -289,8 +544,11 @@ bool ggml_backend_cuda_mtp_draft_ahead_prep(
         }
         if (tok_embd_is_host) {
             void * mapped = nullptr;
-            if (cudaHostGetDevicePointer(&mapped, const_cast<void *>(tok_embd_ptr), 0) != cudaSuccess || !mapped) {
+            const cudaError_t ptr_err = cudaHostGetDevicePointer(&mapped, const_cast<void *>(tok_embd_ptr), 0);
+            if (ptr_err != cudaSuccess || !mapped) {
                 (void) cudaGetLastError();
+                GGML_LOG_WARN("%s: [DRAFT-AHEAD] cudaHostGetDevicePointer failed for tok_embd (%p): %s (%s)\n",
+                        __func__, tok_embd_ptr, cudaGetErrorName(ptr_err), cudaGetErrorString(ptr_err));
                 return false;
             }
             d_tok_embd = (const uint8_t *) mapped;
@@ -317,7 +575,9 @@ bool ggml_backend_cuda_mtp_draft_ahead_prep(
             dst_embd,
             (float *) t_dst_h->data,
             d_meta);
-    if (cudaGetLastError() != cudaSuccess) {
+    if (const cudaError_t err = cudaGetLastError(); err != cudaSuccess) {
+        GGML_LOG_WARN("%s: [DRAFT-AHEAD] k_mtp_ahead_prep launch failed: %s (%s)\n",
+                __func__, cudaGetErrorName(err), cudaGetErrorString(err));
         return false;
     }
 
@@ -331,12 +591,16 @@ bool ggml_backend_cuda_mtp_draft_ahead_prep(
             params->base_pos,
             params->n_draft,
             params->scratch_cell);
-    if (cudaGetLastError() != cudaSuccess) {
+    if (const cudaError_t err = cudaGetLastError(); err != cudaSuccess) {
+        GGML_LOG_WARN("%s: [DRAFT-AHEAD] k_mtp_ahead_fill_mask launch failed: %s (%s)\n",
+                __func__, cudaGetErrorName(err), cudaGetErrorString(err));
         return false;
     }
 
-    if (cudaMemcpyAsync(h_meta_pinned, d_meta, sizeof(ggml_mtp_ahead_meta), cudaMemcpyDeviceToHost, stream) != cudaSuccess) {
+    if (const cudaError_t err = cudaMemcpyAsync(h_meta_pinned, d_meta, sizeof(ggml_mtp_ahead_meta), cudaMemcpyDeviceToHost, stream); err != cudaSuccess) {
         (void) cudaGetLastError();
+        GGML_LOG_WARN("%s: [DRAFT-AHEAD] cudaMemcpyAsync meta D2H failed: %s (%s)\n",
+                __func__, cudaGetErrorName(err), cudaGetErrorString(err));
         return false;
     }
 

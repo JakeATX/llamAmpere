@@ -29881,6 +29881,12 @@ static void * ggml_backend_cuda_reg_get_proc_address(ggml_backend_reg_t reg, con
     if (strcmp(name, "ggml_backend_cuda_mtp_draft_ahead_prep") == 0) {
         return (void *) ggml_backend_cuda_mtp_draft_ahead_prep;
     }
+    if (strcmp(name, "ggml_backend_cuda_mtp_draft_ahead_map_host") == 0) {
+        return (void *) ggml_backend_cuda_mtp_draft_ahead_map_host;
+    }
+    if (strcmp(name, "ggml_backend_cuda_mtp_draft_ahead_unmap_host") == 0) {
+        return (void *) ggml_backend_cuda_mtp_draft_ahead_unmap_host;
+    }
     if (strcmp(name, "ggml_cuda_mtp_draft_ahead_launch_count") == 0) {
         return (void *) ggml_cuda_mtp_draft_ahead_launch_count;
     }
