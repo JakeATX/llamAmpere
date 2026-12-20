@@ -2005,6 +2005,9 @@ struct ggml_backend_cuda_context {
         int64_t prefill_mix_actq = 0;       // [PREFILL-GLUE] depth mix + norm runs that also wrote one
         int64_t prefill_actq_hits = 0;      // [PREFILL-GLUE] consumer matmuls that took a cached activation
         int64_t m5_ai8h_vgroup = 0;         // [M5-RES] AI8H verify groups (shared activation quantize) launched by this context
+        int64_t topk_hist_direct = 0;       // [TOPK_HIST_DIRECT] multi-CTA 12-bit histogram Top-K dispatches
+        int64_t topk_hist_direct_sparse = 0; // [TOPK_HIST_DIRECT] direct sparse-index list builds (bypassing mask scan)
+        int64_t topk_hist_direct_mask_elide = 0; // [TOPK_HIST_DIRECT] TOP_K_MASK nodes elided on ncols1==1 sparse FA
     } fusion_stats;
     // Landing slots for paged-in experts. One slab per expert tensor, n_slots experts wide; the
     // address table is pointed at a slot instead of at the expert's home address once it is copied.
@@ -2033,6 +2036,14 @@ struct ggml_backend_cuda_context {
     // [#87] gated_delta_net nodes of the graph being evaluated whose GET_ROWS state gather is skipped:
     // the launch reads sequence s's input state from base + rows[s] * row_stride instead of src[5].
     // Filled by ggml_cuda_gdn_state_read_plan at the start of each evaluation, cleared at its end.
+    struct topk_hist_direct_fa_entry {
+        const ggml_tensor * fa         = nullptr;
+        const ggml_tensor * orig_mask  = nullptr;
+        const ggml_tensor * top_k      = nullptr;
+        bool                elide_mask = false;
+    };
+    std::vector<topk_hist_direct_fa_entry> topk_hist_direct_fas;
+
     struct gdn_state_read_entry {
         const ggml_tensor * gdn        = nullptr;
         const float *       base       = nullptr;

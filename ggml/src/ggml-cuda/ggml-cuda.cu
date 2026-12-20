@@ -220,6 +220,7 @@
 #include "ggml-cuda/dspine-ops.cuh"
 #include "ggml-cuda/keep-warm.cuh"
 #include "ggml-cuda/mmq-few-exact.cuh"
+#include "ggml-cuda/topk-hist-direct.cuh"
 #include "ggml.h"
 
 #include <algorithm>
@@ -24094,11 +24095,14 @@ static bool ggml_cuda_graph_evaluate_and_capture(
             ink_pfconv_plan_t ink_pfconv_plan;
             // [Q4P-EW] opt-in strided-qkvz GDN conv-ring + direct conv-state + conv-norm (GGML_CUDA_Q4P_EW=1|check)
             ggml_cuda_q4p_ew_conv_plan ew_conv_plan;
+            // [TOPK_HIST_DIRECT] opt-in direct sparse-index plan & elidable TOP_K_MASK skip list
+            std::vector<uint8_t> topk_hist_mask_skip;
             if (should_launch_concurrent_events) {
                 cuda_ctx->gdn_replay_directs.clear();
                 cuda_ctx->gdn_state_reads.clear();
                 cuda_ctx->conv_rings.clear();
                 cuda_ctx->lid_gathers.clear();
+                cuda_ctx->topk_hist_direct_fas.clear();
             } else {
                 ggml_cuda_gdn_state_read_plan(cuda_ctx, cgraph, gdn_state_read_skip);
                 ggml_cuda_gdn_replay_direct_plan(cuda_ctx, cgraph, gdn_direct_skip);
@@ -24137,6 +24141,11 @@ static bool ggml_cuda_graph_evaluate_and_capture(
                 ggml_cuda_conv_ring_plan(cuda_ctx, cgraph, conv_ring_skip, conv_ring_ext_ptr);
                 g_ink_ring_skip = &conv_ring_skip;
                 ggml_cuda_lid_gather_plan(cuda_ctx, cgraph, lid_gather_skip);
+                if (stream_ctx.concurrent_events.empty() && ggml_cuda_topk_hist_direct_enabled()) {
+                    ggml_cuda_topk_hist_direct_plan(*cuda_ctx, cgraph, topk_hist_mask_skip);
+                } else {
+                    cuda_ctx->topk_hist_direct_fas.clear();
+                }
             }
             // shexp_runs already planned cleanly above (either preplanned or via ggml_cuda_aux_stream_plan)
             size_t shexp_next  = 0;
@@ -24422,6 +24431,10 @@ static bool ggml_cuda_graph_evaluate_and_capture(
                 }
 
                 if (!conv_ring_skip.empty() && conv_ring_skip[i]) {
+                    continue;
+                }
+
+                if (!topk_hist_mask_skip.empty() && topk_hist_mask_skip[i]) {
                     continue;
                 }
 
@@ -24742,6 +24755,7 @@ static bool ggml_cuda_graph_evaluate_and_capture(
             host_block.end("gdn_state_read_finish", nullptr);
             host_block.begin();
             ggml_cuda_lid_gather_finish(cuda_ctx);
+            ggml_cuda_topk_hist_direct_finish(*cuda_ctx);
             host_block.end("lid_gather_finish", nullptr);
             host_block.begin();
             ggml_cuda_conv_ring_finish(cuda_ctx);
@@ -25621,6 +25635,10 @@ static void ggml_backend_cuda_graph_optimize(ggml_backend_t backend, ggml_cgraph
                 i += n;
             }
         }
+    }
+
+    if (!disable_fusion && ggml_cuda_topk_hist_direct_enabled()) {
+        ggml_cuda_topk_hist_direct_add_alloc_deps(cgraph, params);
     }
 
     if (!disable_fusion) {
@@ -27544,6 +27562,15 @@ int64_t ggml_backend_cuda_fusion_count(ggml_backend_t backend, const char * name
     }
     if (strcmp(name, "m5_ai8h_vgroup") == 0) {   // [M5-RES] AI8H verify groups launched by THIS backend context
         return ctx->fusion_stats.m5_ai8h_vgroup;
+    }
+    if (strcmp(name, "topk_hist_direct") == 0) {
+        return ctx->fusion_stats.topk_hist_direct;
+    }
+    if (strcmp(name, "topk_hist_direct_sparse") == 0) {
+        return ctx->fusion_stats.topk_hist_direct_sparse;
+    }
+    if (strcmp(name, "topk_hist_direct_mask_elide") == 0) {
+        return ctx->fusion_stats.topk_hist_direct_mask_elide;
     }
     if (strcmp(name, "elem_chain") == 0) {
         return ctx->fusion_stats.elem_chain;
