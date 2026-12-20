@@ -10,6 +10,7 @@
 
 #include "aif35v3.cuh"
 #include "common.cuh"
+#include "ampere-opt.cuh"
 #include "ggml-aif35v3.h"
 #include "ggml-backend-impl.h"
 
@@ -119,15 +120,24 @@ static __device__ __forceinline__ void cp_async_cg16(uint32_t sm_addr, const voi
     asm volatile("cp.async.cg.shared.global [%0], [%1], 16;" :: "r"(sm_addr), "l"(src_gmem) : "memory");
 }
 
-static __device__ __forceinline__ uint64_t l2_evict_first() {
-    uint64_t p;
-    asm volatile("createpolicy.fractional.L2::evict_first.b64 %0, 1.0;" : "=l"(p));
-    return p;
-}
-
-static __device__ __forceinline__ void cp_async_cg16_ef(uint32_t sm_addr, const void * src_gmem, uint64_t policy) {
-    asm volatile("cp.async.cg.shared.global.L2::cache_hint [%0], [%1], 16, %2;"
-        :: "r"(sm_addr), "l"(src_gmem), "l"(policy) : "memory");
+template <bool EF>
+static __device__ __forceinline__ void aif35v3_cp_chunk896(
+        uint32_t sm_cp0, uint32_t sm_cp1, const uint8_t * pp, int lane, bool is_lane24,
+        uint64_t l2_pol, bool ef256) {
+    if constexpr (EF) {
+        // Both passes are >=256 B contiguous (512 B + 384 B).
+        if (ef256) {
+            amp_cp_async_cg16_ef256_u32(sm_cp0, pp + lane * 16, l2_pol);
+            if (is_lane24) amp_cp_async_cg16_ef256_u32(sm_cp1, pp + 512 + lane * 16, l2_pol);
+        } else {
+            amp_cp_async_cg16_ef_u32(sm_cp0, pp + lane * 16, l2_pol);
+            if (is_lane24) amp_cp_async_cg16_ef_u32(sm_cp1, pp + 512 + lane * 16, l2_pol);
+        }
+    } else {
+        (void) l2_pol; (void) ef256;
+        cp_async_ca16(sm_cp0, pp + lane * 16);
+        if (is_lane24) cp_async_ca16(sm_cp1, pp + 512 + lane * 16);
+    }
 }
 
 static __device__ __forceinline__ void cp_async_cg16_zfill(uint32_t sm_addr, const void * src_gmem, bool valid) {
@@ -235,7 +245,7 @@ static __device__ __forceinline__ int32_t pack4_i8(int8_t a, int8_t b, int8_t c,
         ((uint32_t) (uint8_t) d << 24));
 }
 
-template <int RB>
+template <int RB, bool QPTX = false>
 static __device__ __forceinline__ void warp_fwht(float * v, int lane) {
     static_assert(RB == 128 || RB == 256, "RB must be 128 or 256");
     constexpr int VPT = RB / 32;
@@ -265,10 +275,15 @@ static __device__ __forceinline__ void warp_fwht(float * v, int lane) {
 #pragma unroll
     for (int mask = 1; mask < 32; mask <<= 1) {
         const bool hi = (lane & mask) != 0;
+        const float sign = hi ? -1.0f : 1.0f;
 #pragma unroll
         for (int i = 0; i < VPT; ++i) {
             const float other = __shfl_xor_sync(0xffffffffu, v[i], mask);
-            v[i] = other + (hi ? -v[i] : v[i]);
+            if constexpr (QPTX) {
+                v[i] = amp_fwht_butterfly_fma(v[i], other, sign);
+            } else {
+                v[i] = other + (hi ? -v[i] : v[i]);
+            }
         }
     }
 }
@@ -278,7 +293,7 @@ static __device__ __forceinline__ void warp_fwht(float * v, int lane) {
 // =================================================================================================
 // KERNEL 0: Fused H128/H256 WHT + Per-128 Q8_1 Prep in Unified Transposed (t, kg, h) Layout
 // =================================================================================================
-template <int RB>
+template <int RB, bool QPTX = false>
 __global__ void __launch_bounds__(32, 16)
 k_aif35v3_prep_q8_1(
         const float * __restrict__ X_f32,
@@ -313,27 +328,37 @@ k_aif35v3_prep_q8_1(
             v[1] = (sw & 2u) ? -f4.y : f4.y;
             v[2] = (sw & 4u) ? -f4.z : f4.z;
             v[3] = (sw & 8u) ? -f4.w : f4.w;
-            warp_fwht<128>(v, lane);
+            warp_fwht<128, QPTX>(v, lane);
             constexpr float norm = 0.08838834764831845f;
             v[0] *= norm; v[1] *= norm; v[2] *= norm; v[3] *= norm;
 
             float amax = fmaxf(fmaxf(fabsf(v[0]), fabsf(v[1])), fmaxf(fabsf(v[2]), fabsf(v[3])));
+            if constexpr (QPTX) {
+                amax = amp_warp_reduce_max_nonneg_f32(amax);
+            } else {
 #pragma unroll
-            for (int o = 16; o > 0; o >>= 1) {
-                amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, o));
+                for (int o = 16; o > 0; o >>= 1) {
+                    amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, o));
+                }
             }
             const float dx = amax * (1.0f / 127.0f);
             const float id = (amax > 0.0f) ? (127.0f / amax) : 0.0f;
-            const int8_t q0 = quant_i8_clamp(v[0] * id);
-            const int8_t q1 = quant_i8_clamp(v[1] * id);
-            const int8_t q2 = quant_i8_clamp(v[2] * id);
-            const int8_t q3 = quant_i8_clamp(v[3] * id);
 
             int32_t * dst_q = (int32_t *) (X_q8 + (int64_t) row * K + (int64_t) blk * 128);
             const int tw = ((lane & 3) << 3) | (lane >> 2);
-            dst_q[tw] = pack4_i8(q0, q1, q2, q3);
-
-            int32_t sum_q = (int32_t) q0 + (int32_t) q1 + (int32_t) q2 + (int32_t) q3;
+            int32_t sum_q;
+            if constexpr (QPTX) {
+                const uint32_t packed = amp_q8_pack4_rn_clamp127(v[0], v[1], v[2], v[3], id);
+                dst_q[tw] = (int32_t) packed;
+                sum_q = amp_dp4a_sum_s8x4(packed);
+            } else {
+                const int8_t q0 = quant_i8_clamp(v[0] * id);
+                const int8_t q1 = quant_i8_clamp(v[1] * id);
+                const int8_t q2 = quant_i8_clamp(v[2] * id);
+                const int8_t q3 = quant_i8_clamp(v[3] * id);
+                dst_q[tw] = pack4_i8(q0, q1, q2, q3);
+                sum_q = (int32_t) q0 + (int32_t) q1 + (int32_t) q2 + (int32_t) q3;
+            }
 #pragma unroll
             for (int o = 16; o > 0; o >>= 1) {
                 sum_q += __shfl_xor_sync(0xffffffffu, sum_q, o);
@@ -360,7 +385,7 @@ k_aif35v3_prep_q8_1(
             v[5] = (sw &  32u) ? -f4b.y : f4b.y;
             v[6] = (sw &  64u) ? -f4b.z : f4b.z;
             v[7] = (sw & 128u) ? -f4b.w : f4b.w;
-            warp_fwht<256>(v, lane);
+            warp_fwht<256, QPTX>(v, lane);
             constexpr float norm = 0.0625f;
 #pragma unroll
             for (int i = 0; i < 8; ++i) {
@@ -378,20 +403,28 @@ k_aif35v3_prep_q8_1(
             }
             const float dx = amax * (1.0f / 127.0f);
             const float id = (amax > 0.0f) ? (127.0f / amax) : 0.0f;
-            int8_t q[8];
-            int32_t sum_q = 0;
-#pragma unroll
-            for (int i = 0; i < 8; ++i) {
-                q[i] = quant_i8_clamp(v[i] * id);
-                sum_q += (int32_t) q[i];
-            }
 
             const int ch = blk * 2 + (lane >> 4);
             const int kh = (lane & 15) >> 1;
             const int t0 = (lane & 1) << 1;
             int32_t * dst_ch = (int32_t *) (X_q8 + (int64_t) row * K + (int64_t) ch * 128);
-            dst_ch[(t0 << 3) | kh]       = pack4_i8(q[0], q[1], q[2], q[3]);
-            dst_ch[((t0 | 1) << 3) | kh] = pack4_i8(q[4], q[5], q[6], q[7]);
+            int32_t sum_q = 0;
+            if constexpr (QPTX) {
+                const uint32_t p0 = amp_q8_pack4_rn_clamp127(v[0], v[1], v[2], v[3], id);
+                const uint32_t p1 = amp_q8_pack4_rn_clamp127(v[4], v[5], v[6], v[7], id);
+                dst_ch[(t0 << 3) | kh]       = (int32_t) p0;
+                dst_ch[((t0 | 1) << 3) | kh] = (int32_t) p1;
+                sum_q = amp_dp4a_sum_s8x4(p0) + amp_dp4a_sum_s8x4(p1);
+            } else {
+                int8_t q[8];
+#pragma unroll
+                for (int i = 0; i < 8; ++i) {
+                    q[i] = quant_i8_clamp(v[i] * id);
+                    sum_q += (int32_t) q[i];
+                }
+                dst_ch[(t0 << 3) | kh]       = pack4_i8(q[0], q[1], q[2], q[3]);
+                dst_ch[((t0 | 1) << 3) | kh] = pack4_i8(q[4], q[5], q[6], q[7]);
+            }
 
 #pragma unroll
             for (int o = 8; o > 0; o >>= 1) {
@@ -582,7 +615,7 @@ __global__ void k_aif35v3_moe_scatter(
 // =================================================================================================
 // KERNEL 1: T = 1 Dense & MoE Direct Decode (dp4a, 2x LDG.128 X, 56x16B cp.async)
 // =================================================================================================
-template <int SPAN, bool IS_MOE, int WARPS, bool SPLIT_K = false>
+template <int SPAN, bool IS_MOE, int WARPS, bool SPLIT_K = false, bool EF = false>
 __global__ void __launch_bounds__(WARPS * 32, (WARPS == 3) ? 8 : ((WARPS <= 8) ? (24 / WARPS) : 2))
 k_aif35v3_decode_t1(
         const uint8_t  * __restrict__ W_slab,
@@ -591,7 +624,8 @@ k_aif35v3_decode_t1(
         const char     * __restrict__ ids_ptr,
         int64_t ids_nb0, int n_exp, int ne11,
         float          * __restrict__ Y,
-        int M, int K, int64_t expert_stride_bytes, int64_t y_nb1) {
+        int M, int K, int64_t expert_stride_bytes, int64_t y_nb1,
+        bool ef256 = false) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
     const int mbase = (int) blockIdx.x * 16;
     if (mbase >= M) return;
@@ -660,11 +694,11 @@ k_aif35v3_decode_t1(
     const float2 * xds_cur = xds_ptr + ch_me;
     const bool is_lane24   = (lane < 24);
     const float bias_t     = (t == 0) ? NEG_BIAS : 0.0f;
+    const uint64_t l2_pol  = EF ? amp_l2_policy_evict_first() : 0ull;
 
     if (nmy > 0) {
         const uint8_t * pp = st_cp.pay_ptr();
-        cp_async_ca16(sm_cp0, pp + lane * 16);
-        if (is_lane24) cp_async_ca16(sm_cp1, pp + 512 + lane * 16);
+        aif35v3_cp_chunk896<EF>(sm_cp0, sm_cp1, pp, lane, is_lane24, l2_pol, ef256);
         cp_async_commit();
         st_cp.advance();
     }
@@ -706,8 +740,7 @@ k_aif35v3_decode_t1(
 
         if (issue_next) {
             const uint8_t * pp = st_cp.pay_ptr();
-            cp_async_ca16(sm_cp0 + nxt, pp + lane * 16);
-            if (is_lane24) cp_async_ca16(sm_cp1 + nxt, pp + 512 + lane * 16);
+            aif35v3_cp_chunk896<EF>(sm_cp0 + nxt, sm_cp1 + nxt, pp, lane, is_lane24, l2_pol, ef256);
             cp_async_commit();
             st_cp.advance();
         }
@@ -756,7 +789,7 @@ k_aif35v3_decode_t1(
     }
 #else
     (void) W_slab; (void) X_q8; (void) X_ds; (void) ids_ptr; (void) ids_nb0; (void) n_exp; (void) ne11;
-    (void) Y; (void) M; (void) K; (void) expert_stride_bytes; (void) y_nb1;
+    (void) Y; (void) M; (void) K; (void) expert_stride_bytes; (void) y_nb1; (void) ef256;
 #endif
 }
 
@@ -770,7 +803,8 @@ k_aif35v3_decode_t8_imma(
         const int8_t   * __restrict__ X_q8,
         const float2   * __restrict__ X_ds,
         float          * __restrict__ Y,
-        int M, int K, int N) {
+        int M, int K, int N,
+        bool ef256 = false) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
     const int mbase = (int) blockIdx.x * 16;
     if (mbase >= M) return;
@@ -827,17 +861,11 @@ k_aif35v3_decode_t8_imma(
     const float2 * xds0_cur = X_ds + (int64_t) tok_c0 * nch + ch_me;
     const float2 * xds1_cur = X_ds + (int64_t) tok_c1 * nch + ch_me;
     const bool is_lane24 = (lane < 24);
+    const uint64_t l2_pol = EVICT_FIRST ? amp_l2_policy_evict_first() : 0ull;
 
     if (nmy > 0) {
         const uint8_t * pp = st_cp.pay_ptr();
-        if constexpr (EVICT_FIRST) {
-            const uint64_t pol = l2_evict_first();
-            cp_async_cg16_ef(sm_cp0, pp + lane * 16, pol);
-            if (is_lane24) cp_async_cg16_ef(sm_cp1, pp + 512 + lane * 16, pol);
-        } else {
-            cp_async_ca16(sm_cp0, pp + lane * 16);
-            if (is_lane24) cp_async_ca16(sm_cp1, pp + 512 + lane * 16);
-        }
+        aif35v3_cp_chunk896<EVICT_FIRST>(sm_cp0, sm_cp1, pp, lane, is_lane24, l2_pol, ef256);
         cp_async_commit();
         st_cp.advance();
     }
@@ -861,14 +889,7 @@ k_aif35v3_decode_t8_imma(
 
         if (issue_next) {
             const uint8_t * pp = st_cp.pay_ptr();
-            if constexpr (EVICT_FIRST) {
-                const uint64_t pol = l2_evict_first();
-                cp_async_cg16_ef(sm_cp0 + nxt, pp + lane * 16, pol);
-                if (is_lane24) cp_async_cg16_ef(sm_cp1 + nxt, pp + 512 + lane * 16, pol);
-            } else {
-                cp_async_ca16(sm_cp0 + nxt, pp + lane * 16);
-                if (is_lane24) cp_async_ca16(sm_cp1 + nxt, pp + 512 + lane * 16);
-            }
+            aif35v3_cp_chunk896<EVICT_FIRST>(sm_cp0 + nxt, sm_cp1 + nxt, pp, lane, is_lane24, l2_pol, ef256);
             cp_async_commit();
             st_cp.advance();
         }
@@ -959,7 +980,7 @@ k_aif35v3_decode_t8_imma(
         }
     }
 #else
-    (void) W_slab; (void) X_q8; (void) X_ds; (void) Y; (void) M; (void) K; (void) N;
+    (void) W_slab; (void) X_q8; (void) X_ds; (void) Y; (void) M; (void) K; (void) N; (void) ef256;
 #endif
 }
 
@@ -973,7 +994,7 @@ union MoeEvalSmem {
 };
 
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
-template <int SPAN, int WARPS>
+template <int SPAN, int WARPS, bool EF = false>
 static __device__ __forceinline__ void aif35v3_moe_eval_imma8(
         const uint8_t  * my_slab,
         const int8_t   * X_q8,
@@ -982,7 +1003,8 @@ static __device__ __forceinline__ void aif35v3_moe_eval_imma8(
         const int64_t  * s_y,
         float          * Y,
         MoeEvalSmem<WARPS> & smem,
-        int done, int cnt, int mbase, int M, int K, int nch) {
+        int done, int cnt, int mbase, int M, int K, int nch,
+        bool ef256 = false) {
     const int tid  = threadIdx.x;
     const int warp = tid >> 5;
     const int lane = tid & 31;
@@ -1016,11 +1038,11 @@ static __device__ __forceinline__ void aif35v3_moe_eval_imma8(
     const float2 * xds0_cur = X_ds + (int64_t) act_c0 * nch + warp;
     const float2 * xds1_cur = X_ds + (int64_t) act_c1 * nch + warp;
     const bool is_lane24    = (lane < 24);
+    const uint64_t l2_pol   = EF ? amp_l2_policy_evict_first() : 0ull;
 
     if (nmy > 0) {
         const uint8_t * pp = st_cp.pay_ptr();
-        cp_async_ca16(sm_cp0, pp + lane * 16);
-        if (is_lane24) cp_async_ca16(sm_cp1, pp + 512 + lane * 16);
+        aif35v3_cp_chunk896<EF>(sm_cp0, sm_cp1, pp, lane, is_lane24, l2_pol, ef256);
         cp_async_commit();
         st_cp.advance();
     }
@@ -1044,8 +1066,7 @@ static __device__ __forceinline__ void aif35v3_moe_eval_imma8(
 
         if (issue_next) {
             const uint8_t * pp = st_cp.pay_ptr();
-            cp_async_ca16(sm_cp0 + nxt, pp + lane * 16);
-            if (is_lane24) cp_async_ca16(sm_cp1 + nxt, pp + 512 + lane * 16);
+            aif35v3_cp_chunk896<EF>(sm_cp0 + nxt, sm_cp1 + nxt, pp, lane, is_lane24, l2_pol, ef256);
             cp_async_commit();
             st_cp.advance();
         }
@@ -1140,7 +1161,7 @@ static __device__ __forceinline__ void aif35v3_moe_eval_imma8(
 // =================================================================================================
 // KERNEL 3: Single-Launch Inline Warp-Ballot Dedup MoE Kernel (T = 2..5, n_routes <= 64)
 // =================================================================================================
-template <int SPAN, int WARPS>
+template <int SPAN, int WARPS, bool EF = false>
 __global__ void __launch_bounds__(WARPS * 32, 8)
 k_aif35v3_moe_ballot_dedup(
         const uint8_t  * __restrict__ W_slab,
@@ -1150,7 +1171,8 @@ k_aif35v3_moe_ballot_dedup(
         float          * __restrict__ Y,
         int M, int K, int n_exp, int n_ids, int n_tok, int ne11,
         int64_t expert_stride_bytes, int64_t ids_nb0, int64_t ids_nb1,
-        int64_t y_nb1, int64_t y_nb2) {
+        int64_t y_nb1, int64_t y_nb2,
+        bool ef256 = false) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
     constexpr int MAX_MATCH = 64;
     const int mbase    = (int) blockIdx.x * 16;
@@ -1226,19 +1248,19 @@ k_aif35v3_moe_ballot_dedup(
     const int total_m = s_cnt;
     for (int done = 0; done < total_m; done += 8) {
         const int cnt = min(8, total_m - done);
-        aif35v3_moe_eval_imma8<SPAN, WARPS>(my_slab, X_q8, X_ds, s_act, s_y, Y, smem, done, cnt, mbase, M, K, nch);
+        aif35v3_moe_eval_imma8<SPAN, WARPS, EF>(my_slab, X_q8, X_ds, s_act, s_y, Y, smem, done, cnt, mbase, M, K, nch, ef256);
     }
 #else
     (void) W_slab; (void) X_q8; (void) X_ds; (void) ids; (void) Y;
     (void) M; (void) K; (void) n_exp; (void) n_ids; (void) n_tok; (void) ne11;
-    (void) expert_stride_bytes; (void) ids_nb0; (void) ids_nb1; (void) y_nb1; (void) y_nb2;
+    (void) expert_stride_bytes; (void) ids_nb0; (void) ids_nb1; (void) y_nb1; (void) y_nb2; (void) ef256;
 #endif
 }
 
 // =================================================================================================
 // KERNEL 4: Unified Indirect MoE Tile IMMA Kernel (T = 6..64 / avg_tok <= 6.0)
 // =================================================================================================
-template <int SPAN, int WARPS>
+template <int SPAN, int WARPS, bool EF = false>
 __global__ void __launch_bounds__(WARPS * 32, 8)
 k_aif35v3_moe_tile_imma(
         const uint8_t  * __restrict__ W_slab,
@@ -1249,7 +1271,8 @@ k_aif35v3_moe_tile_imma(
         const int32_t  * __restrict__ sorted_xrow,
         const int64_t  * __restrict__ sorted_yoff,
         float          * __restrict__ Y,
-        int M, int K, int64_t expert_stride_bytes) {
+        int M, int K, int64_t expert_stride_bytes,
+        bool ef256 = false) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
     const int mbase    = (int) blockIdx.x * 16;
     const int tile_idx = (int) blockIdx.y;
@@ -1283,10 +1306,10 @@ k_aif35v3_moe_tile_imma(
     const int64_t slab_stride = (int64_t) (nch / chunks_per_span<SPAN>()) * span_bytes<SPAN>();
     const uint8_t * my_slab   = W_slab + (int64_t) tile.eid * expert_stride_bytes + (int64_t) blockIdx.x * slab_stride;
 
-    aif35v3_moe_eval_imma8<SPAN, WARPS>(my_slab, X_q8, X_ds, s_act, s_y, Y, smem, 0, total_m, mbase, M, K, nch);
+    aif35v3_moe_eval_imma8<SPAN, WARPS, EF>(my_slab, X_q8, X_ds, s_act, s_y, Y, smem, 0, total_m, mbase, M, K, nch, ef256);
 #else
     (void) W_slab; (void) X_q8; (void) X_ds; (void) d_tiles; (void) d_ntiles;
-    (void) sorted_xrow; (void) sorted_yoff; (void) Y; (void) M; (void) K; (void) expert_stride_bytes;
+    (void) sorted_xrow; (void) sorted_yoff; (void) Y; (void) M; (void) K; (void) expert_stride_bytes; (void) ef256;
 #endif
 }
 
@@ -1304,7 +1327,8 @@ k_aif35v3_prefill_imma(
         const int32_t  * __restrict__ sorted_xrow,
         const int64_t  * __restrict__ sorted_yoff,
         float          * __restrict__ Y,
-        int M, int N, int K, int64_t expert_stride_bytes) {
+        int M, int N, int K, int64_t expert_stride_bytes,
+        int swizzle_gm = 0) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
     static_assert(BN == 16 || BN == 32 || BN == 64 || BN == 128, "BN must be 16, 32, 64, or 128");
     static_assert(!(IS_MOE && SPLIT_K), "SPLIT_K is dense-only");
@@ -1313,8 +1337,13 @@ k_aif35v3_prefill_imma(
     constexpr int SC_N     = chunks_per_span<SPAN>();
     constexpr int BLK_B    = span_bytes<SPAN>();
 
-    const int mblk  = (int) blockIdx.x;
-    const int nblk  = (int) blockIdx.y;
+    int mblk = (int) blockIdx.x;
+    int nblk = (int) blockIdx.y;
+    if constexpr (!IS_MOE && !SPLIT_K) {
+        amp_l2_swizzle_2d((int) blockIdx.x, (int) blockIdx.y, (int) gridDim.x, (int) gridDim.y, swizzle_gm, mblk, nblk);
+    } else {
+        (void) swizzle_gm;
+    }
     const int mbase = mblk * BM;
     if (mbase >= M) return;
 
@@ -1543,7 +1572,7 @@ k_aif35v3_prefill_imma(
     }
 #else
     (void) W_slab; (void) X_q8; (void) X_ds; (void) d_tiles; (void) d_ntiles;
-    (void) sorted_xrow; (void) sorted_yoff; (void) Y; (void) M; (void) N; (void) K; (void) expert_stride_bytes;
+    (void) sorted_xrow; (void) sorted_yoff; (void) Y; (void) M; (void) N; (void) K; (void) expert_stride_bytes; (void) swizzle_gm;
 #endif
 }
 
@@ -1559,7 +1588,11 @@ static void launch_prep_q8_1(
     }
     const int grid_y = (N_rows < 65535) ? N_rows : 65535;
     const dim3 grid(nblk, grid_y);
-    k_aif35v3_prep_q8_1<SPAN><<<grid, 32, 0, stream>>>(X_f32, X_q8, X_ds, K, ne11, ne12, N_rows, s11, s12, s13);
+    if (ggml_cuda_amp_qptx_on()) {
+        k_aif35v3_prep_q8_1<SPAN, true><<<grid, 32, 0, stream>>>(X_f32, X_q8, X_ds, K, ne11, ne12, N_rows, s11, s12, s13);
+    } else {
+        k_aif35v3_prep_q8_1<SPAN, false><<<grid, 32, 0, stream>>>(X_f32, X_q8, X_ds, K, ne11, ne12, N_rows, s11, s12, s13);
+    }
 }
 
 static void launch_moe_bucket(
@@ -1687,25 +1720,28 @@ static void dispatch_dense_slice(
     const int nch = K >> 7;
     const bool allow_splitk = aif35v3_env_on("GGML_CUDA_AIF35_V3_SPLITK", true);
     const bool use_splitk   = allow_splitk && M <= 6144 && K >= 4096 && nch >= 8;
+    const int  amp_ef_mode  = ggml_cuda_amp_evict_first_mode();
+    const bool amp_ef       = (amp_ef_mode != 0);
+    const bool amp_ef256    = (amp_ef_mode == 1);
 
     if (N == 1) {
         const int ng = M >> 4;
         if (use_splitk) {
             if (M > 2560 && nch >= 16) {
-                k_aif35v3_decode_t1<SPAN, false, 8, false><<<dim3(ng, 1), 256, 0, stream>>>(
-                    W, X_q8, X_ds, nullptr, 0, 0, 1, Y, M, K, 0, M);
+                if (amp_ef) k_aif35v3_decode_t1<SPAN, false, 8, false, true ><<<dim3(ng, 1), 256, 0, stream>>>(W, X_q8, X_ds, nullptr, 0, 0, 1, Y, M, K, 0, M, amp_ef256);
+                else        k_aif35v3_decode_t1<SPAN, false, 8, false, false><<<dim3(ng, 1), 256, 0, stream>>>(W, X_q8, X_ds, nullptr, 0, 0, 1, Y, M, K, 0, M, false);
             } else if (M > 1024 && nch >= 32) {
-                k_aif35v3_decode_t1<SPAN, false, 16, false><<<dim3(ng, 1), 512, 0, stream>>>(
-                    W, X_q8, X_ds, nullptr, 0, 0, 1, Y, M, K, 0, M);
+                if (amp_ef) k_aif35v3_decode_t1<SPAN, false, 16, false, true ><<<dim3(ng, 1), 512, 0, stream>>>(W, X_q8, X_ds, nullptr, 0, 0, 1, Y, M, K, 0, M, amp_ef256);
+                else        k_aif35v3_decode_t1<SPAN, false, 16, false, false><<<dim3(ng, 1), 512, 0, stream>>>(W, X_q8, X_ds, nullptr, 0, 0, 1, Y, M, K, 0, M, false);
             } else {
                 CUDA_CHECK(cudaMemsetAsync(Y, 0, (size_t) M * sizeof(float), stream));
-                k_aif35v3_decode_t1<SPAN, false, 4, true><<<dim3(ng, 2), 128, 0, stream>>>(
-                    W, X_q8, X_ds, nullptr, 0, 0, 1, Y, M, K, 0, M);
+                if (amp_ef) k_aif35v3_decode_t1<SPAN, false, 4, true, true ><<<dim3(ng, 2), 128, 0, stream>>>(W, X_q8, X_ds, nullptr, 0, 0, 1, Y, M, K, 0, M, amp_ef256);
+                else        k_aif35v3_decode_t1<SPAN, false, 4, true, false><<<dim3(ng, 2), 128, 0, stream>>>(W, X_q8, X_ds, nullptr, 0, 0, 1, Y, M, K, 0, M, false);
             }
             g_aif35v3_fire[1].fetch_add(1, std::memory_order_relaxed);
         } else {
-            k_aif35v3_decode_t1<SPAN, false, 4, false><<<dim3(ng, 1), 128, 0, stream>>>(
-                W, X_q8, X_ds, nullptr, 0, 0, 1, Y, M, K, 0, M);
+            if (amp_ef) k_aif35v3_decode_t1<SPAN, false, 4, false, true ><<<dim3(ng, 1), 128, 0, stream>>>(W, X_q8, X_ds, nullptr, 0, 0, 1, Y, M, K, 0, M, amp_ef256);
+            else        k_aif35v3_decode_t1<SPAN, false, 4, false, false><<<dim3(ng, 1), 128, 0, stream>>>(W, X_q8, X_ds, nullptr, 0, 0, 1, Y, M, K, 0, M, false);
             g_aif35v3_fire[0].fetch_add(1, std::memory_order_relaxed);
         }
         return;
@@ -1715,16 +1751,16 @@ static void dispatch_dense_slice(
         const int ng = M >> 4;
         if (use_splitk) {
             if (M > 2560 && nch >= 16) {
-                k_aif35v3_decode_t8_imma<SPAN, 8, false, true><<<dim3(ng, 1), 256, 0, stream>>>(W, X_q8, X_ds, Y, M, K, N);
+                k_aif35v3_decode_t8_imma<SPAN, 8, false, true><<<dim3(ng, 1), 256, 0, stream>>>(W, X_q8, X_ds, Y, M, K, N, amp_ef256);
             } else if (M > 1024 && nch >= 32) {
-                k_aif35v3_decode_t8_imma<SPAN, 16, false, true><<<dim3(ng, 1), 512, 0, stream>>>(W, X_q8, X_ds, Y, M, K, N);
+                k_aif35v3_decode_t8_imma<SPAN, 16, false, true><<<dim3(ng, 1), 512, 0, stream>>>(W, X_q8, X_ds, Y, M, K, N, amp_ef256);
             } else {
                 CUDA_CHECK(cudaMemsetAsync(Y, 0, (size_t) N * (size_t) M * sizeof(float), stream));
-                k_aif35v3_decode_t8_imma<SPAN, 4, true, true><<<dim3(ng, 2), 128, 0, stream>>>(W, X_q8, X_ds, Y, M, K, N);
+                k_aif35v3_decode_t8_imma<SPAN, 4, true, true><<<dim3(ng, 2), 128, 0, stream>>>(W, X_q8, X_ds, Y, M, K, N, amp_ef256);
             }
             g_aif35v3_fire[3].fetch_add(1, std::memory_order_relaxed);
         } else {
-            k_aif35v3_decode_t8_imma<SPAN, 4, false, true><<<dim3(ng, 1), 128, 0, stream>>>(W, X_q8, X_ds, Y, M, K, N);
+            k_aif35v3_decode_t8_imma<SPAN, 4, false, true><<<dim3(ng, 1), 128, 0, stream>>>(W, X_q8, X_ds, Y, M, K, N, amp_ef256);
             g_aif35v3_fire[2].fetch_add(1, std::memory_order_relaxed);
         }
         return;
@@ -1734,7 +1770,7 @@ static void dispatch_dense_slice(
         if (M <= 4096) {
             const int ng = M >> 4;
             const int ny = (N + 7) >> 3;
-            k_aif35v3_decode_t8_imma<SPAN, 4, false, true><<<dim3(ng, ny), 128, 0, stream>>>(W, X_q8, X_ds, Y, M, K, N);
+            k_aif35v3_decode_t8_imma<SPAN, 4, false, true><<<dim3(ng, ny), 128, 0, stream>>>(W, X_q8, X_ds, Y, M, K, N, false);
             g_aif35v3_fire[2].fetch_add(1, std::memory_order_relaxed);
             return;
         }
@@ -1742,11 +1778,11 @@ static void dispatch_dense_slice(
             CUDA_CHECK(cudaMemsetAsync(Y, 0, (size_t) N * (size_t) M * sizeof(float), stream));
             const dim3 grid((M + 63) / 64, 2);
             k_aif35v3_prefill_imma<SPAN, 16, false, true><<<grid, 128, 0, stream>>>(
-                W, X_q8, X_ds, nullptr, nullptr, nullptr, nullptr, Y, M, N, K, 0);
+                W, X_q8, X_ds, nullptr, nullptr, nullptr, nullptr, Y, M, N, K, 0, 0);
         } else {
             const dim3 grid((M + 63) / 64, 1);
             k_aif35v3_prefill_imma<SPAN, 16, false, false><<<grid, 128, 0, stream>>>(
-                W, X_q8, X_ds, nullptr, nullptr, nullptr, nullptr, Y, M, N, K, 0);
+                W, X_q8, X_ds, nullptr, nullptr, nullptr, nullptr, Y, M, N, K, 0, 0);
         }
         g_aif35v3_fire[4].fetch_add(1, std::memory_order_relaxed);
         return;
@@ -1757,42 +1793,57 @@ static void dispatch_dense_slice(
             CUDA_CHECK(cudaMemsetAsync(Y, 0, (size_t) N * (size_t) M * sizeof(float), stream));
             const dim3 grid((M + 63) / 64, 2);
             k_aif35v3_prefill_imma<SPAN, 32, false, true><<<grid, 128, 0, stream>>>(
-                W, X_q8, X_ds, nullptr, nullptr, nullptr, nullptr, Y, M, N, K, 0);
+                W, X_q8, X_ds, nullptr, nullptr, nullptr, nullptr, Y, M, N, K, 0, 0);
         } else {
             const dim3 grid((M + 63) / 64, 1);
             k_aif35v3_prefill_imma<SPAN, 32, false, false><<<grid, 128, 0, stream>>>(
-                W, X_q8, X_ds, nullptr, nullptr, nullptr, nullptr, Y, M, N, K, 0);
+                W, X_q8, X_ds, nullptr, nullptr, nullptr, nullptr, Y, M, N, K, 0, 0);
         }
         g_aif35v3_fire[4].fetch_add(1, std::memory_order_relaxed);
         return;
     }
 
+    const int64_t w_tile_b = 4LL * (int64_t) (nch / chunks_per_span<SPAN>()) * span_bytes<SPAN>();
+    const bool swiz_on = ggml_cuda_amp_l2_swizzle_on();
+
     if (N <= 64) {
         if (M <= 4096) {
-            const dim3 grid((M + 63) / 64, (N + 31) / 32);
+            const int gm = (M + 63) / 64;
+            const int gn = (N + 31) / 32;
+            const int swiz = swiz_on ? amp_l2_swizzle_group_m(gm, gn, w_tile_b, 32LL * K) : 0;
+            const dim3 grid(gm, gn);
             k_aif35v3_prefill_imma<SPAN, 32, false, false><<<grid, 128, 0, stream>>>(
-                W, X_q8, X_ds, nullptr, nullptr, nullptr, nullptr, Y, M, N, K, 0);
+                W, X_q8, X_ds, nullptr, nullptr, nullptr, nullptr, Y, M, N, K, 0, swiz);
             g_aif35v3_fire[4].fetch_add(1, std::memory_order_relaxed);
         } else {
-            const dim3 grid((M + 63) / 64, (N + 63) / 64);
+            const int gm = (M + 63) / 64;
+            const int gn = (N + 63) / 64;
+            const int swiz = swiz_on ? amp_l2_swizzle_group_m(gm, gn, w_tile_b, 64LL * K) : 0;
+            const dim3 grid(gm, gn);
             k_aif35v3_prefill_imma<SPAN, 64, false, false><<<grid, 128, 0, stream>>>(
-                W, X_q8, X_ds, nullptr, nullptr, nullptr, nullptr, Y, M, N, K, 0);
+                W, X_q8, X_ds, nullptr, nullptr, nullptr, nullptr, Y, M, N, K, 0, swiz);
             g_aif35v3_fire[5].fetch_add(1, std::memory_order_relaxed);
         }
         return;
     }
 
     if (aif35v3_env_on("GGML_CUDA_AIF35_V3_PREFILL_BN128", true) && (M > 4096 || N > 128)) {
-        const dim3 grid((M + 63) / 64, (N + 127) / 128);
+        const int gm = (M + 63) / 64;
+        const int gn = (N + 127) / 128;
+        const int swiz = swiz_on ? amp_l2_swizzle_group_m(gm, gn, w_tile_b, 128LL * K) : 0;
+        const dim3 grid(gm, gn);
         k_aif35v3_prefill_imma<SPAN, 128, false, false><<<grid, 128, 0, stream>>>(
-            W, X_q8, X_ds, nullptr, nullptr, nullptr, nullptr, Y, M, N, K, 0);
+            W, X_q8, X_ds, nullptr, nullptr, nullptr, nullptr, Y, M, N, K, 0, swiz);
         g_aif35v3_fire[6].fetch_add(1, std::memory_order_relaxed);
         return;
     }
 
-    const dim3 grid((M + 63) / 64, (N + 63) / 64);
+    const int gm = (M + 63) / 64;
+    const int gn = (N + 63) / 64;
+    const int swiz = swiz_on ? amp_l2_swizzle_group_m(gm, gn, w_tile_b, 64LL * K) : 0;
+    const dim3 grid(gm, gn);
     k_aif35v3_prefill_imma<SPAN, 64, false, false><<<grid, 128, 0, stream>>>(
-        W, X_q8, X_ds, nullptr, nullptr, nullptr, nullptr, Y, M, N, K, 0);
+        W, X_q8, X_ds, nullptr, nullptr, nullptr, nullptr, Y, M, N, K, 0, swiz);
     g_aif35v3_fire[5].fetch_add(1, std::memory_order_relaxed);
 }
 
@@ -1832,22 +1883,38 @@ static void dispatch_moe(
 
     const uint8_t * W = (const uint8_t *) src0->data;
     float * Y         = (float *) dst->data;
+    const int  amp_ef_mode = ggml_cuda_amp_evict_first_mode();
+    const bool amp_ef      = (amp_ef_mode != 0);
+    const bool amp_ef256   = (amp_ef_mode == 1);
 
     if (n_tok == 1) {
         const int ng = M >> 4;
-        k_aif35v3_decode_t1<SPAN, true, 3, false><<<dim3(ng, n_ids), 96, 0, stream>>>(
-            W, x_q8_ptr, x_ds_ptr, (const char *) ids->data,
-            ids->nb[0], n_exp, ne11, Y, M, K, exp_stride, y_nb1);
+        if (amp_ef) {
+            k_aif35v3_decode_t1<SPAN, true, 3, false, true><<<dim3(ng, n_ids), 96, 0, stream>>>(
+                W, x_q8_ptr, x_ds_ptr, (const char *) ids->data,
+                ids->nb[0], n_exp, ne11, Y, M, K, exp_stride, y_nb1, amp_ef256);
+        } else {
+            k_aif35v3_decode_t1<SPAN, true, 3, false, false><<<dim3(ng, n_ids), 96, 0, stream>>>(
+                W, x_q8_ptr, x_ds_ptr, (const char *) ids->data,
+                ids->nb[0], n_exp, ne11, Y, M, K, exp_stride, y_nb1, false);
+        }
         g_aif35v3_fire[7].fetch_add(1, std::memory_order_relaxed);
         return;
     }
 
     if (n_tok <= 5 && n_routes <= 64 && aif35v3_env_on("GGML_CUDA_AIF35_V3_MOE_BALLOT", true)) {
         const int ng = M >> 4;
-        k_aif35v3_moe_ballot_dedup<SPAN, 3><<<dim3(ng, n_routes), 96, 0, stream>>>(
-            W, x_q8_ptr, x_ds_ptr, (const char *) ids->data, Y,
-            M, K, n_exp, n_ids, n_tok, ne11,
-            exp_stride, ids->nb[0], ids->nb[1], y_nb1, y_nb2);
+        if (amp_ef) {
+            k_aif35v3_moe_ballot_dedup<SPAN, 3, true><<<dim3(ng, n_routes), 96, 0, stream>>>(
+                W, x_q8_ptr, x_ds_ptr, (const char *) ids->data, Y,
+                M, K, n_exp, n_ids, n_tok, ne11,
+                exp_stride, ids->nb[0], ids->nb[1], y_nb1, y_nb2, amp_ef256);
+        } else {
+            k_aif35v3_moe_ballot_dedup<SPAN, 3, false><<<dim3(ng, n_routes), 96, 0, stream>>>(
+                W, x_q8_ptr, x_ds_ptr, (const char *) ids->data, Y,
+                M, K, n_exp, n_ids, n_tok, ne11,
+                exp_stride, ids->nb[0], ids->nb[1], y_nb1, y_nb2, false);
+        }
         g_aif35v3_fire[8].fetch_add(1, std::memory_order_relaxed);
         return;
     }
@@ -1871,9 +1938,15 @@ static void dispatch_moe(
             d_tiles.get(), d_ntiles.get(), d_sorted_xrow.get(), d_sorted_yoff.get(), stream);
 
         const int ng = M >> 4;
-        k_aif35v3_moe_tile_imma<SPAN, 3><<<dim3(ng, max_tiles), 96, 0, stream>>>(
-            W, x_q8_ptr, x_ds_ptr, d_tiles.get(), d_ntiles.get(),
-            d_sorted_xrow.get(), d_sorted_yoff.get(), Y, M, K, exp_stride);
+        if (amp_ef && n_tok <= 8) {
+            k_aif35v3_moe_tile_imma<SPAN, 3, true><<<dim3(ng, max_tiles), 96, 0, stream>>>(
+                W, x_q8_ptr, x_ds_ptr, d_tiles.get(), d_ntiles.get(),
+                d_sorted_xrow.get(), d_sorted_yoff.get(), Y, M, K, exp_stride, amp_ef256);
+        } else {
+            k_aif35v3_moe_tile_imma<SPAN, 3, false><<<dim3(ng, max_tiles), 96, 0, stream>>>(
+                W, x_q8_ptr, x_ds_ptr, d_tiles.get(), d_ntiles.get(),
+                d_sorted_xrow.get(), d_sorted_yoff.get(), Y, M, K, exp_stride, false);
+        }
         g_aif35v3_fire[9].fetch_add(1, std::memory_order_relaxed);
         return;
     }

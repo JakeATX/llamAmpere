@@ -1,4 +1,5 @@
 #include "quantize.cuh"
+#include "ampere-opt.cuh"
 #include <cstdint>
 
 #if defined(BLACKWELL_MMA_AVAILABLE)
@@ -84,6 +85,55 @@ static __global__ void quantize_q8_1(
 
     ggml_cuda_pdl_sync();
     quantize_q8_1_elem<swizzle_iq4>(x, vy, i_cont, i0 < ne00 ? i03*s03 + i02*s02 + i01*s01 + i00 : -1);
+}
+
+// Opt-in Ampere QPTX variant of quantize_q8_1 (GGML_CUDA_AMP_QPTX=1, default 0):
+// replaces 5-step shuffle max with 1-instruction sm_80+ REDUX.MAX.U32 on nonnegative floats.
+// Bit-exact for all finite/+Inf nonnegative activations; ne0 % QK8_1 == 0 guarantees all 32 lanes active.
+template <bool swizzle_iq4>
+__launch_bounds__(CUDA_QUANTIZE_BLOCK_SIZE, 1)
+static __global__ void quantize_q8_1_amp_qptx(
+        const float * x_ptr, void * vy_ptr,
+        const int64_t ne00, const int64_t s01, const int64_t s02, const int64_t s03,
+        const int64_t ne0, const uint32_t ne1, const uint3 ne2) {
+    ggml_cuda_pdl_lc();
+    const float * GGML_CUDA_RESTRICT x  = x_ptr;
+    void        * GGML_CUDA_RESTRICT vy = vy_ptr;
+    const int64_t i0 = (int64_t)blockDim.x*blockIdx.x + threadIdx.x;
+
+    if (i0 >= ne0) {
+        return;
+    }
+
+    const int64_t i3 = fastdiv(blockIdx.z, ne2);
+    const int64_t i2 = blockIdx.z - i3*ne2.z;
+    const int64_t i1 = blockIdx.y;
+    const int64_t i_cont = ((i3*ne2.z + i2) * ne1 + i1) * ne0 + i0;
+    const int64_t src    = i0 < ne00 ? i3*s03 + i2*s02 + i1*s01 + i0 : -1;
+
+    ggml_cuda_pdl_sync();
+    block_q8_1 * y = (block_q8_1 *) vy;
+    const int64_t ib  = i_cont / QK8_1;
+    const int64_t iqs = i_cont % QK8_1;
+
+    const float xi = src >= 0 ? x[src] : 0.0f;
+    float amax = amp_warp_reduce_max_nonneg_f32(fabsf(xi));
+
+    const float  d = amax / 127.0f;
+    const int8_t q = amax == 0.0f ? 0 : roundf(xi / d);
+
+    if constexpr (swizzle_iq4) {
+        y[ib].qs[2*(iqs % 16) + iqs/16] = q;
+    } else {
+        y[ib].qs[iqs] = q;
+    }
+    const float sum = warp_reduce_sum<QK8_1>((float) q);
+
+    if (iqs > 0) {
+        return;
+    }
+
+    y[ib].ds = make_half2(d, d * sum);
 }
 
 __device__ __forceinline__ uint8_t compute_e8m0_scale(float amax) {
@@ -319,7 +369,7 @@ static __global__ void quantize_mmq_nvfp4(
 // quantize values in the format mxfp4 is stored which is interleaved nibbles
 // i.e. a block a0-a31 is represented as a0a16,a1a17 ...a15a31
 // scatter: grid over tokens, quantize once, write to all the token's compact rows
-template <bool scatter>
+template <bool scatter, bool QPTX = false>
 static __global__ void quantize_mmq_mxfp4(const float * __restrict__ x,
                                           const int32_t * __restrict__ ids,
                                           void * __restrict__ vy,
@@ -373,9 +423,13 @@ static __global__ void quantize_mmq_mxfp4(const float * __restrict__ x,
         const float xi = (i0 < ne00) ? x[base_pos + i0] : 0.0f;
 
         float amax = fabsf(xi);
+        if constexpr (QPTX) {
+            amax = amp_warp_reduce_max_nonneg_f32(amax);
+        } else {
 #pragma unroll
-        for (int mask = 16; mask > 0; mask >>= 1) {
-            amax = fmaxf(amax, __shfl_xor_sync(0xFFFFFFFF, amax, mask, WARP_SIZE));
+            for (int mask = 16; mask > 0; mask >>= 1) {
+                amax = fmaxf(amax, __shfl_xor_sync(0xFFFFFFFF, amax, mask, WARP_SIZE));
+            }
         }
 
         const uint8_t e = compute_e8m0_scale(amax);
@@ -439,7 +493,7 @@ static __global__ void quantize_mmq_mxfp4(const float * __restrict__ x,
 }
 
 // scatter: grid over tokens, quantize once, write to all the token's compact rows
-template <mmq_q8_1_ds_layout ds_layout, bool scatter, bool swizzle_iq4 = false, bool qsum = false>
+template <mmq_q8_1_ds_layout ds_layout, bool scatter, bool swizzle_iq4 = false, bool qsum = false, bool QPTX = false>
 static __global__ void quantize_mmq_q8_1(
         const float * __restrict__ x, const int32_t * __restrict__ ids, void * __restrict__ vy,
         const int64_t ne00, const int64_t s01, const int64_t s02, const int64_t s03,
@@ -484,9 +538,13 @@ static __global__ void quantize_mmq_q8_1(
     amax = fmaxf(amax, fabsf(xi.w));
 
     // Exchange max. abs. value between vals_per_scale/4 threads.
+    if constexpr (QPTX && vals_per_scale == 128) {
+        amax = amp_warp_reduce_max_nonneg_f32(amax);
+    } else {
 #pragma unroll
-    for (int offset = vals_per_scale/8; offset > 0; offset >>= 1) {
-        amax = fmaxf(amax, __shfl_xor_sync(0xFFFFFFFF, amax, offset, WARP_SIZE));
+        for (int offset = vals_per_scale/8; offset > 0; offset >>= 1) {
+            amax = fmaxf(amax, __shfl_xor_sync(0xFFFFFFFF, amax, offset, WARP_SIZE));
+        }
     }
 
     // unquantized correction sum: only kept for GGML_CUDA_MMQ_QSUM=0 (qsum below overwrites it, see ggml_cuda_mmq_qsum)
@@ -579,10 +637,19 @@ void quantize_row_q8_1_cuda(
     const dim3 num_blocks(block_num_x, ne1, ne2*ne3);
     const dim3 block_size(CUDA_QUANTIZE_BLOCK_SIZE, 1, 1);
     const ggml_cuda_kernel_launch_params launch_params = ggml_cuda_kernel_launch_params(num_blocks, block_size, 0, stream);
+    const bool qptx = ggml_cuda_amp_qptx_on();
     if (type_src0 == GGML_TYPE_IQ4_XS) {
-        ggml_cuda_kernel_launch(quantize_q8_1<true>, launch_params, x, vy, ne00, s01, s02, s03, ne0, ne1, ne2_fastdiv);
+        if (qptx) {
+            ggml_cuda_kernel_launch(quantize_q8_1_amp_qptx<true>, launch_params, x, vy, ne00, s01, s02, s03, ne0, ne1, ne2_fastdiv);
+        } else {
+            ggml_cuda_kernel_launch(quantize_q8_1<true>, launch_params, x, vy, ne00, s01, s02, s03, ne0, ne1, ne2_fastdiv);
+        }
     } else {
-        ggml_cuda_kernel_launch(quantize_q8_1<false>, launch_params, x, vy, ne00, s01, s02, s03, ne0, ne1, ne2_fastdiv);
+        if (qptx) {
+            ggml_cuda_kernel_launch(quantize_q8_1_amp_qptx<false>, launch_params, x, vy, ne00, s01, s02, s03, ne0, ne1, ne2_fastdiv);
+        } else {
+            ggml_cuda_kernel_launch(quantize_q8_1<false>, launch_params, x, vy, ne00, s01, s02, s03, ne0, ne1, ne2_fastdiv);
+        }
     }
 }
 
@@ -770,8 +837,13 @@ void quantize_scatter_mmq_fp4_cuda(
         const int64_t block_num_y = (ne0 + vals_per_block - 1) / vals_per_block;
         const dim3 block_size(WARP_SIZE, nwarps, 1);
         const dim3 num_blocks(n_tokens, block_num_y, 1);
-        quantize_mmq_mxfp4<true><<<num_blocks, block_size, 0, stream>>>(
-            x, ids_src1_inv, vy, ne00, /*s01=*/0, /*s02=*/stride_token, /*s03=*/0, ne0, /*ne1=*/(int) nrows_dst, /*ne2=*/1, n_expert_used);
+        if (ggml_cuda_amp_qptx_on()) {
+            quantize_mmq_mxfp4<true, true><<<num_blocks, block_size, 0, stream>>>(
+                x, ids_src1_inv, vy, ne00, /*s01=*/0, /*s02=*/stride_token, /*s03=*/0, ne0, /*ne1=*/(int) nrows_dst, /*ne2=*/1, n_expert_used);
+        } else {
+            quantize_mmq_mxfp4<true, false><<<num_blocks, block_size, 0, stream>>>(
+                x, ids_src1_inv, vy, ne00, /*s01=*/0, /*s02=*/stride_token, /*s03=*/0, ne0, /*ne1=*/(int) nrows_dst, /*ne2=*/1, n_expert_used);
+        }
     }
 }
 
@@ -805,7 +877,11 @@ void quantize_mmq_fp4_cuda(
         const dim3    num_blocks(ne1, block_num_y, ne2 * ne3);
         const dim3    block_size(WARP_SIZE, nwarps, 1);
 
-        quantize_mmq_mxfp4<false><<<num_blocks, block_size, 0, stream>>>(x, ids, vy, ne00, s01, s02, s03, ne0, ne1, ne2, /*n_expert_used=*/0);
+        if (ggml_cuda_amp_qptx_on()) {
+            quantize_mmq_mxfp4<false, true><<<num_blocks, block_size, 0, stream>>>(x, ids, vy, ne00, s01, s02, s03, ne0, ne1, ne2, /*n_expert_used=*/0);
+        } else {
+            quantize_mmq_mxfp4<false, false><<<num_blocks, block_size, 0, stream>>>(x, ids, vy, ne00, s01, s02, s03, ne0, ne1, ne2, /*n_expert_used=*/0);
+        }
     }
 }
 
@@ -819,8 +895,13 @@ void quantize_mmq_q8_1_d128_cuda(
     const int64_t block_num_y = (ne0 + 4*CUDA_QUANTIZE_BLOCK_SIZE_MMQ - 1) / (4*CUDA_QUANTIZE_BLOCK_SIZE_MMQ);
     const dim3 num_blocks(ne1, block_num_y, ne2*ne3);
     const dim3 block_size(CUDA_QUANTIZE_BLOCK_SIZE_MMQ, 1, 1);
-    quantize_mmq_q8_1<MMQ_Q8_1_DS_LAYOUT_D1_128, false>
-        <<<num_blocks, block_size, 0, stream>>>(x, ids, vy, ne00, s01, s02, s03, ne0, ne1, ne2, /*n_expert_used=*/0);
+    if (ggml_cuda_amp_qptx_on()) {
+        quantize_mmq_q8_1<MMQ_Q8_1_DS_LAYOUT_D1_128, false, false, false, true>
+            <<<num_blocks, block_size, 0, stream>>>(x, ids, vy, ne00, s01, s02, s03, ne0, ne1, ne2, /*n_expert_used=*/0);
+    } else {
+        quantize_mmq_q8_1<MMQ_Q8_1_DS_LAYOUT_D1_128, false, false, false, false>
+            <<<num_blocks, block_size, 0, stream>>>(x, ids, vy, ne00, s01, s02, s03, ne0, ne1, ne2, /*n_expert_used=*/0);
+    }
 }
 
 void quantize_scatter_mmq_q8_1_d128_cuda(
@@ -833,8 +914,13 @@ void quantize_scatter_mmq_q8_1_d128_cuda(
     const int64_t block_num_y = (ne0 + 4*CUDA_QUANTIZE_BLOCK_SIZE_MMQ - 1) / (4*CUDA_QUANTIZE_BLOCK_SIZE_MMQ);
     const dim3 num_blocks(n_tokens, block_num_y, 1);
     const dim3 block_size(CUDA_QUANTIZE_BLOCK_SIZE_MMQ, 1, 1);
-    quantize_mmq_q8_1<MMQ_Q8_1_DS_LAYOUT_D1_128, true><<<num_blocks, block_size, 0, stream>>>(
-        x, ids_src1_inv, vy, ne00, /*s01=*/0, /*s02=*/stride_token, /*s03=*/0, ne0, /*ne1=*/(int) nrows_dst, /*ne2=*/1, n_expert_used);
+    if (ggml_cuda_amp_qptx_on()) {
+        quantize_mmq_q8_1<MMQ_Q8_1_DS_LAYOUT_D1_128, true, false, false, true><<<num_blocks, block_size, 0, stream>>>(
+            x, ids_src1_inv, vy, ne00, /*s01=*/0, /*s02=*/stride_token, /*s03=*/0, ne0, /*ne1=*/(int) nrows_dst, /*ne2=*/1, n_expert_used);
+    } else {
+        quantize_mmq_q8_1<MMQ_Q8_1_DS_LAYOUT_D1_128, true, false, false, false><<<num_blocks, block_size, 0, stream>>>(
+            x, ids_src1_inv, vy, ne00, /*s01=*/0, /*s02=*/stride_token, /*s03=*/0, ne0, /*ne1=*/(int) nrows_dst, /*ne2=*/1, n_expert_used);
+    }
 }
 
 static __device__ __forceinline__ uint32_t quantize_bf16x2_rn(const float a, const float b) {
