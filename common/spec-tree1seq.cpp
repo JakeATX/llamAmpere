@@ -1,6 +1,7 @@
 #include "spec-tree1seq.h"
 
 #include <algorithm>
+#include <cmath>
 #include <cstdlib>
 
 bool common_tree1seq_on() {
@@ -327,5 +328,110 @@ common_q4s_tree_plan common_q4s_tree_build(
     }
     plan.tree     = std::move(tree);
     plan.n_leaves = placed;
+    return plan;
+}
+
+bool common_nano_hybrid_tree_on() {
+    static const bool v = [] {
+        const char * e = std::getenv("LLAMA_NANO_HYBRID_TREE");
+        return e != nullptr && std::atoi(e) != 0;
+    }();
+    return v;
+}
+
+float common_nano_hybrid_tree_hi() {
+    static const float v = [] {
+        const char * e = std::getenv("LLAMA_NANO_HT_HI");
+        if (!e || !*e) {
+            return 0.70f;
+        }
+        const float f = std::strtof(e, nullptr);
+        return std::isfinite(f) ? std::max(0.0f, std::min(1.0f, f)) : 0.70f;
+    }();
+    return v;
+}
+
+float common_nano_hybrid_tree_lo() {
+    static const float v = [] {
+        const float hi = common_nano_hybrid_tree_hi();
+        const char * e = std::getenv("LLAMA_NANO_HT_LO");
+        if (!e || !*e) {
+            return std::min(0.45f, hi);
+        }
+        const float f = std::strtof(e, nullptr);
+        return std::isfinite(f) ? std::max(0.0f, std::min(hi, f)) : std::min(0.45f, hi);
+    }();
+    return v;
+}
+
+common_q4s_tree_plan common_nano_hybrid_tree_build(
+        llama_token anchor,
+        const std::vector<llama_token> & chain,
+        const std::vector<std::vector<llama_token_data>> & draft_q,
+        int32_t max_cols,
+        std::mt19937 & rng) {
+    common_q4s_tree_plan plan;
+    if (chain.empty() || draft_q.size() != chain.size() || draft_q[0].empty()) {
+        return plan;
+    }
+    const int32_t col_cap = std::max<int32_t>(1, std::min<int32_t>(8, max_cols));
+    if ((int32_t) chain.size() + 2 > col_cap) {
+        return plan;
+    }
+
+    const llama_token c0 = chain[0];
+    double q0_tot = 0.0;
+    double q0_c0  = 0.0;
+    double rem    = 0.0;
+    for (const auto & c : draft_q[0]) {
+        if (c.p > 0.0f) {
+            q0_tot += (double) c.p;
+            if (c.id == c0) {
+                q0_c0 += (double) c.p;
+            } else {
+                rem += (double) c.p;
+            }
+        }
+    }
+    if (!(q0_tot > 0.0) || !(rem > 1e-6)) {
+        return plan;
+    }
+    const double conf = q0_c0 / q0_tot;
+    if (conf >= (double) common_nano_hybrid_tree_hi()) {
+        return plan; // confident round: keep plain chain (e.g. 3-row M2)
+    }
+
+    // Sample 1 depth-0 sibling B without replacement from draft_q[0] \ {c0}
+    std::uniform_real_distribution<double> uniform(0.0, 1.0);
+    const double target = uniform(rng) * rem;
+    double run = 0.0;
+    llama_token pick = LLAMA_TOKEN_NULL;
+    for (const auto & c : draft_q[0]) {
+        if (c.p <= 0.0f || c.id == c0) {
+            continue;
+        }
+        pick = c.id;
+        run += (double) c.p;
+        if (run >= target) {
+            break;
+        }
+    }
+    if (pick == LLAMA_TOKEN_NULL) {
+        return plan;
+    }
+
+    std::vector<std::vector<llama_token>> paths = { { pick } };
+    common_tree1seq tree = common_tree1seq_build(anchor, chain, paths, col_cap);
+    if (tree.size() != chain.size() + 2 || !common_tree1seq_valid(tree, chain.size())) {
+        return plan;
+    }
+    const int32_t col = tree.child(0, pick);
+    if (col <= (int32_t) chain.size()) {
+        return plan;
+    }
+    plan.depth_leaves.resize(chain.size());
+    plan.depth_leaves[0].push_back({ pick, col, 0 });
+    plan.tree     = std::move(tree);
+    plan.n_leaves = 1;
     return plan;
 }

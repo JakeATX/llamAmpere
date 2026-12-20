@@ -15,6 +15,7 @@
 #include "ngram-mod.h"
 #include "sampling.h"
 #include "spec-tree.h"
+#include "spec-tree1seq.h"
 #include "spec-tree-light.h"
 #include "spec-pipestop.h"
 #include "speculative-adaptive.h"
@@ -6830,6 +6831,28 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
                 }
 
                 result.push_back(id);
+                // Confidence-gated hybrid tree (LLAMA_NANO_HYBRID_TREE=1): when q0(A) < LO and a sibling B exists,
+                // stop drafting after depth 1 so the round skips the depth-2 MTP forward pass (-0.85 ms) and
+                // verifies the 3-row 2-child tree [root, A, B] instead of [root, A, A2].
+                if (common_nano_hybrid_tree_on() && pq && i == 0 && n_seq == 1 && n_cap[seq_id] >= 2 &&
+                        !pipe_queued && dp.result_q && !dp.result_q->empty() && !dp.result_q->back().empty()) {
+                    double q0_tot = 0.0, q0_a = 0.0, q0_rem = 0.0;
+                    for (const auto & c : dp.result_q->back()) {
+                        if (c.p > 0.0f) {
+                            q0_tot += (double) c.p;
+                            if (c.id == id) {
+                                q0_a += (double) c.p;
+                            } else {
+                                q0_rem += (double) c.p;
+                            }
+                        }
+                    }
+                    if (q0_tot > 0.0 && q0_rem > 1e-6 && (q0_a / q0_tot) < (double) common_nano_hybrid_tree_lo()) {
+                        drafting[seq_id] = false;
+                        n_drafting--;
+                        continue;
+                    }
+                }
                 spec_ple_hint(params.ctx_tgt, dp, &result);
                 if (pipestop_round) {
                     float q_used = cur_p->data[0].p;

@@ -64,6 +64,7 @@ public:
 
     // TREE1SEQ (N1/N2): parent-indexed GDN tree verify and accepted-path commit replay
     bool         q4s_tree_enabled() const { return q4s_tree_on; }
+    bool         nano_hybrid_tree_enabled() const { return nano_hybrid_tree_on; }
     const char * tree1seq_unsupported() const;
     bool         tree1seq_arm(llama_seq_id seq, const int32_t * parent, int32_t n_cols);
     void         tree1seq_disarm(llama_seq_id seq) { tree1.erase(seq); }
@@ -391,11 +392,12 @@ public:
     // Keeps 1 committed plane in s_l and r_l (never polluted by unverified verify tokens), plus a fixed-capacity
     // 2-bank verify tape (<= GGML_GDP_TAPE_MAX_TOK = 8 tokens per bank, 0 prefill scaling) in gdp_tape_l.
     struct gdp_tapefold_state {
-        bool     active     = false;
-        int32_t  cell       = -1;
-        uint32_t n_tokens   = 0;
-        uint32_t pending_rb = 0;
-        uint8_t  tape_bank  = 0;
+        bool     active       = false;
+        int32_t  cell         = -1;
+        uint32_t n_tokens     = 0;
+        uint32_t pending_rb   = 0;
+        uint8_t  tape_bank    = 0;
+        uint8_t  pending_mask = 0;
     };
     bool                                        gdp_tapefold = false;
     std::vector<gdp_tapefold_state>             gdp_tf;
@@ -436,8 +438,9 @@ private:
     std::vector<lazy_vmm_buf> lazy_bufs;
     std::vector<uint8_t>      lazy_mapped; // per cell: 1 if currently mapped in VMM
 
-    bool q4s_tree_on      = false;
-    bool tree1seq_arch_ok = false;
+    bool q4s_tree_on         = false;
+    bool nano_hybrid_tree_on = false;
+    bool tree1seq_arch_ok    = false;
 
     struct tree1seq_state {
         std::vector<int32_t> parent;

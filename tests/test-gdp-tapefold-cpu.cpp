@@ -1034,6 +1034,146 @@ static void test_flush_32layer_graph_budget() {
             n_layers, n_layers * 4 + 1, graph_size);
 }
 
+// Test 8: 1-branch 2-child hybrid trees ([r, A, B] and [r, A, A2, B]) + sparse pending_mask commit & flush
+static void test_hybrid_tree_1branch(std::mt19937 & rng) {
+    const int H = 2;
+    LayerWeights lw = make_weights(H, rng, -4.0f);
+
+    auto pack_tree_parent = [](const std::vector<int> & parent) -> uint32_t {
+        uint32_t tc = GGML_GDP_TF_TREE_PARENT_BIT;
+        for (size_t tt = 1; tt < parent.size(); ++tt) {
+            tc |= ((uint32_t) parent[tt] & 7u) << (GGML_GDP_TF_TREE_PARENT_SH + (tt - 1) * 3);
+        }
+        return tc;
+    };
+
+    struct tree_case {
+        const char *     name;
+        std::vector<int> parent;
+        std::vector<std::vector<int>> commit_paths;
+    };
+    const tree_case cases[] = {
+        { "3row_rAB",   { -1, 0, 0 },    { { 0 }, { 0, 1 }, { 0, 2 } } },
+        { "4row_rAA2B", { -1, 0, 1, 0 }, { { 0 }, { 0, 1 }, { 0, 1, 2 }, { 0, 3 } } },
+    };
+
+    double worst_nmse = 0.0;
+    for (const auto & tc : cases) {
+        const int T_tree = (int) tc.parent.size();
+        const uint32_t tree_bits = pack_tree_parent(tc.parent);
+
+        for (const auto & path : tc.commit_paths) {
+            TapefoldRunner r;
+            r.init(lw, 1);
+            OracleState base_oracle;
+            base_oracle.reset(H);
+
+            // Warm up 2 committed tokens so S_commit and R_commit are non-zero
+            std::vector<std::vector<TokenInput>> warm(1);
+            for (int t = 0; t < 2; ++t) {
+                warm[0].push_back(make_token(H, rng));
+                base_oracle.step(lw, warm[0].back());
+            }
+            {
+                std::vector<int32_t> c = { 0, 0, 2, 0, 0, GGML_GDP_TF_FLAG_COMMIT_CUR, -1, 0 };
+                std::vector<float> co, go;
+                r.run(c, 1, 2, warm, co, go);
+            }
+
+            // Build tree tokens and per-node oracle states/outputs
+            std::vector<std::vector<TokenInput>> tree_toks(1);
+            std::vector<OracleState> node_states(T_tree);
+            std::vector<float> tree_ref((size_t) T_tree * H * kDv);
+            for (int tt = 0; tt < T_tree; ++tt) {
+                tree_toks[0].push_back(make_token(H, rng));
+                OracleState st = (tt == 0) ? base_oracle : node_states[tc.parent[tt]];
+                auto o = st.step(lw, tree_toks[0].back());
+                node_states[tt] = st;
+                std::memcpy(&tree_ref[(size_t) tt * H * kDv], o.data(), o.size() * sizeof(float));
+            }
+
+            // Run tree verify (bank 0, WRITE_TAPE, packed parent in c_row[7])
+            {
+                std::vector<int32_t> c = { 0, 0, T_tree, 0, 0, GGML_GDP_TF_FLAG_WRITE_TAPE, 0, (int32_t) tree_bits };
+                std::vector<float> co, go;
+                r.run(c, 1, T_tree, tree_toks, co, go);
+                auto sc = compare_f32_f32(co.data(), tree_ref.data(), tree_ref.size());
+                auto sg = compare_f32_f32(go.data(), tree_ref.data(), tree_ref.size());
+                worst_nmse = std::max(worst_nmse, std::max(sc.nmse, sg.nmse));
+                check_stats((std::string(tc.name) + " tree cpu_out").c_str(), sc);
+                check_stats((std::string(tc.name) + " tree gpu_out").c_str(), sg);
+            }
+
+            // Next round: fold ONLY the committed path via sparse pending_mask in c_row[7]
+            uint32_t pmask = 0;
+            for (int col : path) { pmask |= (1u << col); }
+            const OracleState & committed_oracle = node_states[path.back()];
+
+            // Follow with a 3-token linear chain round (bank 0 -> bank 1)
+            OracleState o2 = committed_oracle;
+            const int T2 = 3;
+            std::vector<std::vector<TokenInput>> r2(1);
+            std::vector<float> r2_ref((size_t) T2 * H * kDv);
+            for (int t = 0; t < T2; ++t) {
+                r2[0].push_back(make_token(H, rng));
+                auto o = o2.step(lw, r2[0].back());
+                std::memcpy(&r2_ref[(size_t) t * H * kDv], o.data(), o.size() * sizeof(float));
+            }
+            {
+                std::vector<int32_t> c = { 0, (int32_t) path.size(), T2, 0, 1, GGML_GDP_TF_FLAG_WRITE_TAPE, 0, (int32_t) pmask };
+                std::vector<float> co, go;
+                r.run(c, 1, T2, r2, co, go);
+                auto sc = compare_f32_f32(co.data(), r2_ref.data(), r2_ref.size());
+                auto sg = compare_f32_f32(go.data(), r2_ref.data(), r2_ref.size());
+                worst_nmse = std::max(worst_nmse, std::max(sc.nmse, sg.nmse));
+                check_stats((std::string(tc.name) + " next cpu_out").c_str(), sc);
+                check_stats((std::string(tc.name) + " next gpu_out").c_str(), sg);
+                check_stats((std::string(tc.name) + " next cpu_S_commit").c_str(),
+                        compare_f32_f64(r.cpu_state.data(), committed_oracle.S.data(), committed_oracle.S.size()));
+                check_stats((std::string(tc.name) + " next gpu_S_commit").c_str(),
+                        compare_f32_f64(r.gpu_state.data(), committed_oracle.S.data(), committed_oracle.S.size()));
+                check_stats((std::string(tc.name) + " next cpu_R_commit").c_str(),
+                        compare_f32_f64(r.cpu_conv.data(),  committed_oracle.R.data(), committed_oracle.R.size()));
+                check_stats((std::string(tc.name) + " next gpu_R_commit").c_str(),
+                        compare_f32_f64(r.gpu_conv.data(),  committed_oracle.R.data(), committed_oracle.R.size()));
+            }
+        }
+    }
+
+    // Also test T=0 flush with sparse pending_mask = 0b1001 (commit [root, B] from 4-row tree)
+    {
+        TapefoldRunner r;
+        r.init(lw, 1);
+        OracleState base_oracle;
+        base_oracle.reset(H);
+        std::vector<std::vector<TokenInput>> tree_toks(1);
+        std::vector<OracleState> node_states(4);
+        const std::vector<int> parent = { -1, 0, 1, 0 };
+        for (int tt = 0; tt < 4; ++tt) {
+            tree_toks[0].push_back(make_token(H, rng));
+            OracleState st = (tt == 0) ? base_oracle : node_states[parent[tt]];
+            (void) st.step(lw, tree_toks[0].back());
+            node_states[tt] = st;
+        }
+        std::vector<float> co, go;
+        std::vector<int32_t> c_tree = { 0, 0, 4, 0, 0, GGML_GDP_TF_FLAG_WRITE_TAPE, -1, (int32_t) pack_tree_parent(parent) };
+        r.run(c_tree, 1, 4, tree_toks, co, go);
+        std::vector<int32_t> c_flush = { 0, 2, 0, 0, 1, 0, 0, (int32_t) ((1u << 0) | (1u << 3)) };
+        r.run(c_flush, 1, 0, {}, co, go);
+        auto ss = compare_f32_f64(r.gpu_state.data(), node_states[3].S.data(), node_states[3].S.size());
+        auto sr = compare_f32_f64(r.gpu_conv.data(),  node_states[3].R.data(), node_states[3].R.size());
+        worst_nmse = std::max(worst_nmse, std::max(ss.nmse, sr.nmse));
+        check_stats("4row_flush_B gpu_S", ss);
+        check_stats("4row_flush_B gpu_R", sr);
+    }
+
+    if (worst_nmse >= 1e-12) {
+        std::fprintf(stderr, "FAIL [hybrid_tree_1branch]: worst_nmse=%.3e >= 1e-12\n", worst_nmse);
+        ++g_failures;
+    }
+    std::printf("[PASS] test_hybrid_tree_1branch ([r,A,B] & [r,A,A2,B], all commit paths + T=0 flush, worst_nmse=%.3e)\n", worst_nmse);
+}
+
 } // namespace
 
 int main() {
@@ -1045,6 +1185,7 @@ int main() {
     test_ragged_batch(rng);
     test_validators_and_guards(rng);
     test_flush_32layer_graph_budget();
+    test_hybrid_tree_1branch(rng);
 
     if (g_failures != 0) {
         std::fprintf(stderr, "test-gdp-tapefold-cpu: FAILED (%d failures)\n", g_failures);

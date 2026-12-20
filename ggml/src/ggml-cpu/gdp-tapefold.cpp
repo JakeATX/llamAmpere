@@ -141,6 +141,7 @@ void ggml_cpu_gdp_tapefold_compute(const struct ggml_compute_params * params, st
         const int64_t tape_out_b   = c_row[4];
         const int32_t flags        = c_row[5];
         const int64_t src_cell_id  = c_row[6];
+        const uint32_t tree_ctrl   = (uint32_t) c_row[7];
 
         if (cell_id < 0 || cell_id >= mem_size ||
             src_cell_id < -1 || src_cell_id >= mem_size ||
@@ -150,11 +151,33 @@ void ggml_cpu_gdp_tapefold_compute(const struct ggml_compute_params * params, st
             continue;
         }
 
-        const int64_t eff_pending = (src_cell_id < 0) ? 0 : pending_raw;
-        const bool    commit_cur  = (flags & GGML_GDP_TF_FLAG_COMMIT_CUR) != 0;
-        const bool    write_tape  = (flags & GGML_GDP_TF_FLAG_WRITE_TAPE) != 0 && !commit_cur;
+        const uint32_t valid_tape_mask = (max_tape >= 32) ? 0xFFFFFFFFu : ((1u << max_tape) - 1u);
+        const uint32_t raw_pending_mask = (src_cell_id < 0) ? 0u : (tree_ctrl & GGML_GDP_TF_TREE_MASK_BITS);
+        if ((raw_pending_mask & ~valid_tape_mask) != 0u) {
+            continue;
+        }
+        const bool has_tree_parent = (tree_ctrl & GGML_GDP_TF_TREE_PARENT_BIT) != 0u;
+        if (has_tree_parent) {
+            bool ok = (cur_len <= 8);
+            for (int64_t tt = 1; ok && tt < cur_len; ++tt) {
+                const int p_tt = (int) ((tree_ctrl >> (GGML_GDP_TF_TREE_PARENT_SH + (tt - 1) * 3)) & 7u);
+                if (p_tt != tt - 1 && p_tt != 0) {
+                    ok = false;
+                }
+            }
+            if (!ok) {
+                continue;
+            }
+        }
 
-        if (eff_pending == 0 && cur_len == 0 && src_cell_id == cell_id) {
+        const int64_t  eff_pending  = (src_cell_id < 0) ? 0 : pending_raw;
+        const uint32_t pending_mask = (raw_pending_mask != 0u)
+            ? raw_pending_mask
+            : (eff_pending > 0 ? ((1u << eff_pending) - 1u) : 0u);
+        const bool     commit_cur   = (flags & GGML_GDP_TF_FLAG_COMMIT_CUR) != 0;
+        const bool     write_tape   = (flags & GGML_GDP_TF_FLAG_WRITE_TAPE) != 0 && !commit_cur;
+
+        if (pending_mask == 0u && cur_len == 0 && src_cell_id == cell_id) {
             for (int64_t tp = 0; tp < T; ++tp) {
                 memset(out_dst + ((seq * T + tp) * H + h) * Dv, 0, (size_t) Dv * sizeof(float));
             }
@@ -223,12 +246,15 @@ void ggml_cpu_gdp_tapefold_compute(const struct ggml_compute_params * params, st
             }
         };
 
-        // Phase 1: Fold accepted pending_len tokens from tape_in_bank
-        const float * tape_in_base = (eff_pending > 0)
+        // Phase 1: Fold accepted pending tokens (contiguous or sparse pending_mask) from tape_in_bank
+        const float * tape_in_base = (pending_mask != 0u)
             ? (g_tape + src_cell_id * tape_stride + tape_in_b * max_tape * H * tape_head)
             : nullptr;
 
-        for (int64_t p = 0; p < eff_pending; ++p) {
+        for (int64_t p = 0; p < max_tape; ++p) {
+            if ((pending_mask & (1u << p)) == 0u) {
+                continue;
+            }
             const float * tp = tape_in_base + (p * H + h) * tape_head;
             const int64_t slot_new = win_pos % K_conv;
 
@@ -260,7 +286,7 @@ void ggml_cpu_gdp_tapefold_compute(const struct ggml_compute_params * params, st
         }
 
         // Phase 2: Commit updated S_commit' and R_commit'
-        if (!commit_cur && (eff_pending > 0 || src_cell_id < 0 || cell_id != src_cell_id)) {
+        if ((!commit_cur || has_tree_parent) && (pending_mask != 0u || src_cell_id < 0 || cell_id != src_cell_id)) {
             commit_state();
         }
         if (T == 0) {
@@ -273,6 +299,70 @@ void ggml_cpu_gdp_tapefold_compute(const struct ggml_compute_params * params, st
             : nullptr;
 
         for (int64_t tt = 0; tt < cur_len; ++tt) {
+            if (has_tree_parent && tt > 1 &&
+                    (int) ((tree_ctrl >> (GGML_GDP_TF_TREE_PARENT_SH + (tt - 1) * 3)) & 7u) == 0) {
+                memcpy(s_buf, g_state + cell_id * state_stride + h * D * Dv, (size_t) (D * Dv) * sizeof(float));
+                const float * rp_base = g_conv + cell_id * conv_stride;
+                for (int64_t ch = 0; ch < C_head; ++ch) {
+                    const int64_t gch = tf_cpu_global_ch(h, H, D, Dv, R, ch);
+                    const float * rs  = rp_base + gch * K_hist;
+                    for (int64_t tap = 0; tap < K_hist; ++tap) {
+                        ring_buf[tap * C_head + ch] = rs[tap];
+                    }
+                }
+                win_pos = K_hist;
+
+                const int64_t n0 = seq * T;
+                const int64_t slot0 = win_pos % K_conv;
+                for (int64_t ch = 0; ch < C_head; ++ch) {
+                    float x_new;
+                    if (ch < D) {
+                        x_new = raw_q[n0 * H * D + h * D + ch];
+                    } else if (ch < D + R * D) {
+                        const int64_t rem = ch - D;
+                        const int64_t a   = rem / D;
+                        const int64_t e   = rem % D;
+                        x_new = raw_k[n0 * R * H * D + (a * H + h) * D + e];
+                    } else {
+                        const int64_t rem = ch - (D + R * D);
+                        const int64_t a   = rem / Dv;
+                        const int64_t j   = rem % Dv;
+                        x_new = raw_v[n0 * R * H * Dv + (a * H + h) * Dv + j];
+                    }
+                    ring_buf[slot0 * C_head + ch] = x_new;
+                    if (ch >= D) {
+                        const int64_t gch = tf_cpu_global_ch(h, H, D, Dv, R, ch);
+                        const float * cw  = conv_w + gch * K_conv;
+                        float acc = 0.0f;
+                        for (int64_t tap = 0; tap < K_conv; ++tap) {
+                            const int64_t sl = (win_pos - K_hist + tap) % K_conv;
+                            acc += ring_buf[sl * C_head + ch] * cw[tap];
+                        }
+                        const float y = tf_cpu_silu(acc);
+                        if (ch < D + R * D) {
+                            k_buf[ch - D] = y;
+                        } else {
+                            v_buf[ch - (D + R * D)] = y;
+                        }
+                    }
+                }
+                float b0[16];
+                for (int64_t a = 0; a < R; ++a) {
+                    b0[a] = tf_cpu_sigmoid(raw_b[(n0 * R + a) * H + h]);
+                }
+                const float dt_b  = lparams[Dv * H + h];
+                const float ssm_a = lparams[Dv * H + H + h];
+                float g0 = tf_cpu_softplus(raw_a[n0 * H + h] + dt_b) * ssm_a;
+                if (dec_min < 0.0f) {
+                    g0 = std::min(std::max(g0, dec_min), 0.0f);
+                }
+                for (int64_t a = 0; a < R; ++a) {
+                    tf_cpu_l2_norm(k_buf + a * D, D, l2_eps);
+                }
+                run_recurrence(b0, expf(g0), /*want_out=*/false);
+                ++win_pos;
+            }
+
             const int64_t n = seq * T + tt;
             float * tp_out  = write_tape ? (tape_out_base + (tt * H + h) * tape_head) : nullptr;
             const int64_t slot_new = win_pos % K_conv;

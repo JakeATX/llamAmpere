@@ -965,6 +965,7 @@ llama_build_and_test(test-fattn-bounded-prefill.cpp) # [#22/#29] forks one child
 llama_build_and_test(test-mtp-chain-sample.cpp) # [#69] CPU always, the GPU when present
 llama_build_and_test(test-spec-dev-accept.cpp) # [DEVACCEPT] p/q/RNG identity + async upload ring (CPU always, GPU when present)
 llama_build_and_test(test-mtp-gpu-verify-pq.cpp) # exact p/q verification on backend multi-row sampled outputs (LLAMA_MTP_GPU_VERIFY=1)
+llama_build_and_test(test-nano-hybrid-tree-pq.cpp) # confidence-gated 2-child hybrid tree gating + 200K exact p/q marginal proof
 llama_build_and_test(test-mtp-batch-draft.cpp) # batched multi-slot MTP chain parity & isolation
 llama_build_and_test(test-gdn-ingr-compact.cpp) # [#63] CPU always, the GPU when present
 llama_build_and_test(test-draft-vocab-hot.cpp)

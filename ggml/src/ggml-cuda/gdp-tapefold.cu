@@ -154,6 +154,7 @@ gdp_tapefold_cuda(
     const int tape_out_bank    = (int) c_row[4];
     const int flags            = (int) c_row[5];
     const int src_cell_id      = (int) c_row[6];
+    const uint32_t tree_ctrl   = (uint32_t) c_row[7];
 
     if (cell_id < 0 || cell_id >= mem_size) {
         return;
@@ -171,12 +172,33 @@ gdp_tapefold_cuda(
         return;
     }
 
-    const int  eff_pending = (src_cell_id < 0) ? 0 : pending_len_raw;
+    const uint32_t valid_tape_mask = (max_tape >= 32) ? 0xFFFFFFFFu : ((1u << max_tape) - 1u);
+    const uint32_t raw_pending_mask = (src_cell_id < 0) ? 0u : (tree_ctrl & GGML_GDP_TF_TREE_MASK_BITS);
+    if ((raw_pending_mask & ~valid_tape_mask) != 0u) {
+        return;
+    }
+    const bool has_tree_parent = (tree_ctrl & GGML_GDP_TF_TREE_PARENT_BIT) != 0u;
+    if (has_tree_parent) {
+        if (cur_len > 8) {
+            return;
+        }
+        for (int tt = 1; tt < cur_len; ++tt) {
+            const int p_tt = (int) ((tree_ctrl >> (GGML_GDP_TF_TREE_PARENT_SH + (tt - 1) * 3)) & 7u);
+            if (p_tt != tt - 1 && p_tt != 0) {
+                return;
+            }
+        }
+    }
+
+    const int      eff_pending  = (src_cell_id < 0) ? 0 : pending_len_raw;
+    const uint32_t pending_mask = (raw_pending_mask != 0u)
+        ? raw_pending_mask
+        : (eff_pending > 0 ? ((1u << eff_pending) - 1u) : 0u);
     const bool commit_cur  = (flags & GGML_GDP_TF_FLAG_COMMIT_CUR) != 0;
     const bool write_tape  = (flags & GGML_GDP_TF_FLAG_WRITE_TAPE) != 0 && !commit_cur;
 
     // Fast exit when nothing to fold, nothing to run, and cell is already in place
-    if (eff_pending == 0 && cur_len == 0 && src_cell_id == cell_id) {
+    if (pending_mask == 0u && cur_len == 0 && src_cell_id == cell_id) {
         if (T > 0 && lane == 0) {
             for (int tp = 0; tp < T; ++tp) {
                 const int64_t n = (int64_t) seq * T + tp;
@@ -245,12 +267,15 @@ gdp_tapefold_cuda(
 
     int win_pos = 3;
 
-    // 3. Phase 1: Fold accepted pending_len tokens from tape_in_bank into register state & conv ring
-    const float * tape_in_base = (eff_pending > 0)
+    // 3. Phase 1: Fold accepted pending tokens (contiguous 0..eff_pending-1, or sparse pending_mask) into register state & conv ring
+    const float * tape_in_base = (pending_mask != 0u)
         ? (tape + (int64_t) src_cell_id * tape_stride + (int64_t) tape_in_bank * max_tape * H * TAPE_HEAD)
         : nullptr;
 
-    for (int p = 0; p < eff_pending; ++p) {
+    for (int p = 0; p < max_tape; ++p) {
+        if ((pending_mask & (1u << p)) == 0u) {
+            continue;
+        }
         const float * tp = tape_in_base + ((int64_t) p * H + h) * TAPE_HEAD;
         const int slot3 = win_pos & 3;
         const int slot2 = (win_pos - 1) & 3;
@@ -323,7 +348,7 @@ gdp_tapefold_cuda(
     }
 
     // 4. Phase 2: Commit updated S_commit' and R_commit' ONCE before speculative verify tokens
-    if (!commit_cur && (eff_pending > 0 || src_cell_id < 0 || cell_id != src_cell_id)) {
+    if ((!commit_cur || has_tree_parent) && (pending_mask != 0u || src_cell_id < 0 || cell_id != src_cell_id)) {
         float * sp_out = state + (int64_t) cell_id * state_stride
                        + (int64_t) h * D * DV + (int64_t) col0 * D;
 #pragma unroll
@@ -358,6 +383,112 @@ gdp_tapefold_cuda(
         : nullptr;
 
     for (int tt = 0; tt < cur_len; ++tt) {
+        // 1-branch tree support: when parent[tt] == 0 for tt > 1 (e.g. sibling childB in [root, A, B] or
+        // [root, A, A2, B]), reload S_commit'/R_commit' from cell_id and replay root token tt=0 in registers/SMEM
+        // (zero extra VRAM, zero extra SMEM, zero extra registers, bit-exact to sequential FP32).
+        if (has_tree_parent && tt > 1 &&
+                (int) ((tree_ctrl >> (GGML_GDP_TF_TREE_PARENT_SH + (tt - 1) * 3)) & 7u) == 0) {
+            const float * sp_base = state + (int64_t) cell_id * state_stride
+                                  + (int64_t) h * D * DV + (int64_t) col0 * D;
+#pragma unroll
+            for (int c = 0; c < NC; ++c) {
+#pragma unroll
+                for (int r = 0; r < RPL; ++r) {
+                    s[c][r] = sp_base[c * D + r * 32 + lane];
+                }
+            }
+            const float * rp_base = conv_state + (int64_t) cell_id * conv_stride;
+            for (int ch = tid; ch < C_HEAD; ch += NTHR) {
+                const int gch = gdp_tf_global_ch(h, H, ch);
+                const float * rs = rp_base + (int64_t) gch * 3;
+                s_ring[0][ch] = rs[0];
+                s_ring[1][ch] = rs[1];
+                s_ring[2][ch] = rs[2];
+            }
+            win_pos = 3;
+            __syncthreads();
+
+            const int64_t n0 = (int64_t) seq * T;
+            for (int ch = tid; ch < C_HEAD; ch += NTHR) {
+                float x3;
+                if (ch < D) {
+                    x3 = raw_q[n0 * (int64_t) H * D + (int64_t) h * D + ch];
+                } else if (ch < D + R * D) {
+                    const int rem = ch - D;
+                    const int a   = rem >> 7;
+                    const int e   = rem & 127;
+                    x3 = raw_k[n0 * (int64_t) R * H * D + ((int64_t) a * H + h) * D + e];
+                } else {
+                    const int rem = ch - (D + R * D);
+                    const int a   = rem >> 6;
+                    const int j   = rem & 63;
+                    x3 = raw_v[n0 * (int64_t) R * H * DV + ((int64_t) a * H + h) * DV + j];
+                }
+                s_ring[3][ch] = x3;
+                if (ch >= D) {
+                    const float acc = s_ring[0][ch] * s_cw[0][ch]
+                                    + s_ring[1][ch] * s_cw[1][ch]
+                                    + s_ring[2][ch] * s_cw[2][ch]
+                                    + x3            * s_cw[3][ch];
+                    const float y = gdp_tf_silu(acc);
+                    if (ch < D + R * D) {
+                        s_k[ch - D] = y;
+                    } else {
+                        s_v[ch - (D + R * D)] = y;
+                    }
+                }
+            }
+            if (tid < R) {
+                s_b[tid] = gdp_tf_sigmoid(raw_beta[(n0 * R + tid) * H + h]);
+            }
+            if (tid == R) {
+                const float dt_b  = lparams[(int64_t) DV * H + h];
+                const float ssm_a = lparams[(int64_t) DV * H + H + h];
+                const float sp    = gdp_tf_softplus(raw_alpha[n0 * H + h] + dt_b);
+                float g_val       = sp * ssm_a;
+                if (decay_min < 0.0f) {
+                    g_val = fminf(fmaxf(g_val, decay_min), 0.0f);
+                }
+                s_dg = expf(g_val);
+            }
+            __syncthreads();
+            if (w < R) {
+                gdp_tf_warp_l2_norm_128(s_k + w * D, lane, l2_eps);
+            }
+            __syncthreads();
+            const float dg0 = s_dg;
+#pragma unroll
+            for (int a = 0; a < R; ++a) {
+                const float g_val = (a == 0) ? dg0 : 1.0f;
+                float kr[RPL];
+#pragma unroll
+                for (int r = 0; r < RPL; ++r) {
+                    kr[r] = s_k[a * D + r * 32 + lane];
+                }
+                float kv[NC];
+#pragma unroll
+                for (int c = 0; c < NC; ++c) {
+                    kv[c] = 0.0f;
+#pragma unroll
+                    for (int r = 0; r < RPL; ++r) {
+                        kv[c] += s[c][r] * kr[r];
+                    }
+                }
+                gdp_tf_warp_sum<NC>(kv);
+                const float b = s_b[a];
+#pragma unroll
+                for (int c = 0; c < NC; ++c) {
+                    const float delta = (s_v[a * DV + col0 + c] - g_val * kv[c]) * b;
+#pragma unroll
+                    for (int r = 0; r < RPL; ++r) {
+                        s[c][r] = g_val * s[c][r] + kr[r] * delta;
+                    }
+                }
+            }
+            win_pos = 4;
+            __syncthreads();
+        }
+
         const int64_t n = (int64_t) seq * T + tt;
         float * tp_out  = write_tape ? (tape_out_base + ((int64_t) tt * H + h) * TAPE_HEAD) : nullptr;
 
