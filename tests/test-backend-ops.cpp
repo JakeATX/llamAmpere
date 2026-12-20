@@ -42928,6 +42928,10 @@ struct test_top_k_negzero_ties : public test_top_k {
             if (t->op != GGML_OP_NONE) {
                 continue;
             }
+            if (t != input) {
+                init_tensor_uniform(t);
+                continue;
+            }
             const int64_t ncols = t->ne[0];
             const int64_t nrows = ggml_nrows(t);
             std::vector<float> data((size_t) (ncols * nrows));
@@ -43115,6 +43119,9 @@ struct test_top_k_mask_packed_mrange : public test_case {
     void initialize_tensors(ggml_context * ctx) override {
         std::mt19937 gen(0x504B4D33u);
         for (ggml_tensor * t = ggml_get_first_tensor(ctx); t != NULL; t = ggml_get_next_tensor(ctx, t)) {
+            if (t->op != GGML_OP_NONE) {
+                continue;
+            }
             if (strcmp(t->name, "mrange") == 0) {
                 const int64_t nrows = ggml_nrows(t);
                 std::vector<int32_t> data((size_t) nrows * 2);
@@ -43152,6 +43159,8 @@ struct test_top_k_mask_packed_mrange : public test_case {
                     }
                 }
                 ggml_backend_tensor_set(t, data.data(), 0, data.size() * sizeof(int32_t));
+            } else {
+                init_tensor_uniform(t);
             }
         }
     }
@@ -43185,6 +43194,10 @@ struct test_top_k_radix_2048 : public test_top_k {
     void initialize_tensors(ggml_context * ctx) override {
         for (ggml_tensor * t = ggml_get_first_tensor(ctx); t != NULL; t = ggml_get_next_tensor(ctx, t)) {
             if (t->op != GGML_OP_NONE) {
+                continue;
+            }
+            if (t != input) {
+                init_tensor_uniform(t);
                 continue;
             }
             const int64_t ncols = t->ne[0];
@@ -43356,6 +43369,9 @@ struct test_lightning_indexer_mrange_radix_topk : public test_case {
 
     void initialize_tensors(ggml_context * ctx) override {
         for (ggml_tensor * t = ggml_get_first_tensor(ctx); t != NULL; t = ggml_get_next_tensor(ctx, t)) {
+            if (t->op != GGML_OP_NONE) {
+                continue;
+            }
             if (strcmp(t->name, "q") == 0) {
                 std::vector<float> data((size_t) ggml_nelements(t), 0.0f);
                 // Unit vector in dim 0 so dot(q, k) == k[0] cleanly without FP16/F32 tie flips
@@ -43388,6 +43404,8 @@ struct test_lightning_indexer_mrange_radix_topk : public test_case {
                     data[(size_t) tok * 2 + 1] = hi;
                 }
                 ggml_backend_tensor_set(t, data.data(), 0, data.size() * sizeof(int32_t));
+            } else {
+                init_tensor_uniform(t);
             }
         }
     }
