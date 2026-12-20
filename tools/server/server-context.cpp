@@ -12093,9 +12093,12 @@ private:
                     // in-call checkpoints: a spot may stay inside the batch when the batch is this slot's alone and the
                     // spot ends one of its ubatches, i.e. it is a whole number of ubatches from the batch start and at
                     // least min_tail tokens before the batch end (the ubatch split keeps that many trailing tokens
-                    // together). The drafter must not need a checkpoint of its own, nor keep speculative state in one.
+                    // together). Scoped to SJ-KVaRN and Nano (plain-KV hybrid without indexer ring) so other hybrids
+                    // keep their existing checkpoint layout. The drafter must not need a checkpoint of its own, nor
+                    // keep speculative state in one.
                     int32_t ckpt_min_tail = -1;
-                    if (do_checkpoint && sj_align && ckpt_in_call_enabled() && n_tokens_prev == 0 && !has_mtmd && !input_tokens.has_mtmd &&
+                    const bool ckpt_in_call_arch_ok = sj_align || (model_tgt != nullptr && llama_model_is_nano(model_tgt));
+                    if (do_checkpoint && ckpt_in_call_arch_ok && ckpt_in_call_enabled() && n_tokens_prev == 0 && !has_mtmd && !input_tokens.has_mtmd &&
                             alora_scale <= 0.0f && slot.task->decision.order.empty() && n_decision_first < 0 &&
                             !wait_shared && (!ckpt_needs_dft() || (ckpt_mtp_ranges && !dft_windowed())) && mix_prompt_cap < 0) {
                         std::vector<uint8_t> spec_state;
@@ -12447,6 +12450,31 @@ private:
                         }
                     }
 
+                    // Plain-KV in-call checkpoints must also leave >= ckpt_min_tail tokens before any later forced
+                    // end/tail break so a planned spot is never queued and then trimmed away by the post-loop guard.
+                    auto ckpt_in_call_plain = [&](int64_t pos) {
+                        if (!ckpt_in_call(pos)) {
+                            return false;
+                        }
+                        int64_t n_end = std::min<int64_t>(n_task, ckpt_call0 + n_batch);
+                        const int64_t end_spots[2] = {
+                            n_task - std::min<int64_t>(n_batch, 4 + n_ubatch),
+                            n_task - std::min<int64_t>(n_batch, 4),
+                        };
+                        for (int64_t p : end_spots) {
+                            if (p > pos && p < n_end && !ckpt_msg_has_existing(p)) {
+                                n_end = p;
+                            }
+                        }
+                        for (int64_t off : ckpt_tail_offsets()) {
+                            const int64_t p = n_task - off;
+                            if (p > pos && p < n_end && p >= ckpt_msg_min_gap && !ckpt_msg_has_existing(p)) {
+                                n_end = p;
+                            }
+                        }
+                        return n_end - pos >= ckpt_min_tail;
+                    };
+
                     // add prompt tokens for processing in the current batch
                     while (slot.prompt.n_tokens() < slot.task->n_tokens() && batch.size() < n_batch) {
                         // warm prefill adds at most one ubatch per iteration, so a request that
@@ -12507,12 +12535,21 @@ private:
 
                         if (do_checkpoint && ckpt_plan) {
                             // [CKPLAN] end the batch only at a ubatch boundary with a target in the ubatch that starts
-                            // there, or at the near-end spots (4 + n_ubatch and 4 tokens before the end)
+                            // there, or at the near-end spots (4 + n_ubatch and 4 tokens before the end). Under
+                            // in-call checkpoints (B1), interior ubatch-boundary targets stay inside the single batch
+                            // and capture per layer instead of paying another pass over streamed experts.
                             const int64_t pos = slot.prompt.n_tokens();
-                            if (pos > 0 && pos < n_task &&
-                                    ((batch.size() % n_ubatch == 0 && ckpt_plan_hit(pos, pos + n_ubatch) >= 0) ||
-                                     ckpt_msg_is_end_spot(pos) || ckpt_tail_spot(pos)) && !ckpt_msg_has_existing(pos)) {
-                                break;
+                            if (pos > 0 && pos < n_task && !ckpt_msg_has_existing(pos)) {
+                                const int hit_kind = (batch.size() % n_ubatch == 0) ? ckpt_plan_hit(pos, pos + n_ubatch) : -1;
+                                const bool end_or_tail = ckpt_msg_is_end_spot(pos) || ckpt_tail_spot(pos);
+                                if (hit_kind >= 0 && !end_or_tail && ckpt_in_call_plain(pos)) {
+                                    batch.ckpt_spots.push_back((llama_pos) pos);
+                                    batch.ckpt_branch.push_back(hit_kind <= 3);
+                                    batch.ckpt_pinned.push_back(hit_kind == 0);
+                                    batch.ckpt_reason.push_back(ckpt_plan_names[hit_kind]);
+                                } else if (hit_kind >= 0 || end_or_tail) {
+                                    break;
+                                }
                             }
                         } else if (do_checkpoint && ckpt_msg) {
                             const int64_t pos = slot.prompt.n_tokens();
@@ -12520,7 +12557,10 @@ private:
                             const char * spot_reason = ckpt_msg_classify(pos, ckpt_msg_last_loop, ckpt_msg_last_msg_loop,
                                     /*include_near_end=*/ true, spot_pinned, spot_branch, spot_force_exact);
                             if (spot_reason != nullptr && !ckpt_msg_has_existing(pos)) {
-                                if (sj_align && !spot_force_exact && !sj_exact_spot(pos) && ckpt_in_call(pos)) {
+                                const bool can_in_call = sj_align
+                                        ? (!spot_force_exact && !sj_exact_spot(pos) && ckpt_in_call(pos))
+                                        : (!ckpt_msg_is_end_spot(pos) && !ckpt_tail_spot(pos) && ckpt_in_call_plain(pos));
+                                if (can_in_call) {
                                     batch.ckpt_spots.push_back((llama_pos) pos);
                                     batch.ckpt_branch.push_back(spot_branch);
                                     batch.ckpt_pinned.push_back(spot_pinned);
@@ -12678,8 +12718,12 @@ private:
                     if (ckpt_msg) {
                         if (do_checkpoint && ckpt_plan) {
                             // [CKPLAN] a target inside this batch is taken at its start (the batch was ended at the
-                            // ubatch boundary before any later target)
-                            const int kind = n_tokens_start > 0 ? ckpt_plan_hit(n_tokens_start, slot.prompt.n_tokens()) : -1;
+                            // ubatch boundary before any later target; when in-call checkpoints are active, only the
+                            // first ubatch belongs to n_tokens_start while later ubatch targets capture inside decode)
+                            const int64_t plan_hi = ckpt_min_tail >= 0
+                                    ? std::min<int64_t>(slot.prompt.n_tokens(), n_tokens_start + n_ubatch)
+                                    : slot.prompt.n_tokens();
+                            const int kind = n_tokens_start > 0 ? ckpt_plan_hit(n_tokens_start, plan_hi) : -1;
                             if (kind >= 0) {
                                 ckpt_msg_reason = ckpt_plan_names[kind];
                                 ckpt_msg_pinned = kind == 0;
