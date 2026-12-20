@@ -636,6 +636,38 @@ static void llama_sampler_backend_copy_state(const struct llama_sampler * src, s
     ((T *) dst->ctx)->copy_state(*(const T *) src->ctx);
 }
 
+// Active cgraph scope for stateful backend samplers so multiple cached VGRAPH
+// slots can share one sampler chain without overwriting each other's graph input tensors.
+static thread_local const ggml_cgraph * g_sampler_active_gf = nullptr;
+
+llama_sampler_backend_graph_scope::llama_sampler_backend_graph_scope(const ggml_cgraph * gf)
+    : prev(g_sampler_active_gf) {
+    g_sampler_active_gf = gf;
+}
+
+llama_sampler_backend_graph_scope::~llama_sampler_backend_graph_scope() {
+    g_sampler_active_gf = prev;
+}
+
+template <typename MapT>
+static void llama_sampler_graph_inp_put(
+        MapT & map,
+        const ggml_cgraph * gf,
+        typename MapT::mapped_type val,
+        uint64_t & clock) {
+    val.stamp = ++clock;
+    if (map.size() >= 256 && map.find(gf) == map.end()) {
+        auto oldest = map.begin();
+        for (auto it = map.begin(); it != map.end(); ++it) {
+            if (it->second.stamp < oldest->second.stamp) {
+                oldest = it;
+            }
+        }
+        map.erase(oldest);
+    }
+    map[gf] = val;
+}
+
 struct llama_sampler_backend_probe {
     ggml_context_ptr ctx;
     ggml_cgraph * gf;
@@ -667,6 +699,7 @@ static llama_sampler_backend_probe llama_sampler_backend_probe_graph(
         /*.candidates   =*/ with_candidates ? ggml_new_tensor_1d(ctx, GGML_TYPE_I32, n_candidates) : nullptr,
     };
 
+    llama_sampler_backend_graph_scope gf_scope(gf);
     if (sampler->iface->backend_reset) {
         sampler->iface->backend_reset(sampler);
     }
@@ -1252,6 +1285,14 @@ struct llama_sampler_dist : public llama_sampler_backend {
     ggml_tensor * inp_uniform;
     int64_t       n_rows = 1;
 
+    struct graph_inp {
+        ggml_tensor * inp_uniform = nullptr;
+        int64_t       n_rows      = 1;
+        uint64_t      stamp       = 0;
+    };
+    std::unordered_map<const ggml_cgraph *, graph_inp> graph_inps = {};
+    uint64_t graph_inp_clock = 0;
+
     void copy_state(const llama_sampler_dist & src) {
         // note: inp_uniform and backend_transactional belong to the current sampling graph
         seed_cur                  = src.seed_cur;
@@ -1396,17 +1437,20 @@ static void llama_sampler_dist_backend_apply(
         struct ggml_context       * ctx,
         struct ggml_cgraph        * gf,
         struct llama_sampler_data * data) {
-    GGML_UNUSED(gf);
-
     auto * sctx = (llama_sampler_dist *) smpl->ctx;
 
     struct ggml_tensor * logits = llama_sampler_backend_rows_2d(ctx, data->logits); // [n, n_rows]
     const int64_t n_rows = logits->ne[1];
 
-    sctx->n_rows = n_rows;
-    sctx->inp_uniform = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 1, n_rows);
-    ggml_set_name (sctx->inp_uniform, "uniform");
-    ggml_set_input(sctx->inp_uniform);
+    ggml_tensor * inp_uniform = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 1, n_rows);
+    ggml_set_name (inp_uniform, "uniform");
+    ggml_set_input(inp_uniform);
+
+    sctx->n_rows      = n_rows;
+    sctx->inp_uniform = inp_uniform;
+    if (gf != nullptr) {
+        llama_sampler_graph_inp_put(sctx->graph_inps, gf, { inp_uniform, n_rows, 0 }, sctx->graph_inp_clock);
+    }
 
     struct ggml_tensor * probs = ggml_soft_max(ctx, logits);
     ggml_set_name(probs, "dist_probs");
@@ -1418,7 +1462,7 @@ static void llama_sampler_dist_backend_apply(
     // Recall that each entry in cumsum is the cumulative probability up to that
     // index so values stay negative while the cumulative total is below the
     // random value, and become zero/positive once the threshold is crossed.
-    struct ggml_tensor * diff = ggml_sub(ctx, cumsum, sctx->inp_uniform);
+    struct ggml_tensor * diff = ggml_sub(ctx, cumsum, inp_uniform);
     ggml_set_name(diff, "dist_cumsum");
 
     // The ggml_step function produces a tensor where entries are 1 if the
@@ -1455,8 +1499,18 @@ static void llama_sampler_dist_backend_apply(
 static void llama_sampler_dist_backend_set_input(struct llama_sampler * smpl) {
     auto * sctx = (llama_sampler_dist *) smpl->ctx;
 
-    GGML_ASSERT(sctx->inp_uniform != nullptr);
-    GGML_ASSERT(ggml_nelements(sctx->inp_uniform) == sctx->n_rows);
+    ggml_tensor * inp_uniform = sctx->inp_uniform;
+    int64_t       n_rows      = sctx->n_rows;
+    if (g_sampler_active_gf != nullptr) {
+        auto it = sctx->graph_inps.find(g_sampler_active_gf);
+        GGML_ASSERT(it != sctx->graph_inps.end());
+        it->second.stamp = ++sctx->graph_inp_clock;
+        inp_uniform      = it->second.inp_uniform;
+        n_rows           = it->second.n_rows;
+    }
+
+    GGML_ASSERT(inp_uniform != nullptr);
+    GGML_ASSERT(ggml_nelements(inp_uniform) == n_rows);
 
     // We sample in double precision and cast to float to match rnd numbers of
     // llama_sampler_dist which uses double precision (sampling from
@@ -1467,8 +1521,8 @@ static void llama_sampler_dist_backend_set_input(struct llama_sampler * smpl) {
     std::uniform_real_distribution<double> dist(0.0f, 1.0f);
     auto & rng = sctx->backend_transactional ? sctx->rng_backend : sctx->rng;
 
-    std::vector<float> rnd(sctx->n_rows);
-    for (int64_t i = 0; i < sctx->n_rows; ++i) {
+    std::vector<float> rnd(n_rows);
+    for (int64_t i = 0; i < n_rows; ++i) {
         rnd[i] = dist(rng);
 
         if (sctx->backend_transactional) {
@@ -1476,11 +1530,23 @@ static void llama_sampler_dist_backend_set_input(struct llama_sampler * smpl) {
         }
     }
 
-    ggml_backend_tensor_set(sctx->inp_uniform, rnd.data(), 0, sctx->n_rows * sizeof(float));
+    ggml_backend_tensor_set(inp_uniform, rnd.data(), 0, n_rows * sizeof(float));
 }
 
 static void llama_sampler_dist_backend_reset(struct llama_sampler * smpl) {
     auto * sctx = (llama_sampler_dist *) smpl->ctx;
+    if (g_sampler_active_gf != nullptr) {
+        const auto it = sctx->graph_inps.find(g_sampler_active_gf);
+        if (it != sctx->graph_inps.end()) {
+            if (sctx->inp_uniform == it->second.inp_uniform) {
+                sctx->inp_uniform = nullptr;
+                sctx->n_rows      = 1;
+            }
+            sctx->graph_inps.erase(it);
+        }
+        return;
+    }
+    sctx->graph_inps.clear();
     sctx->inp_uniform = nullptr;
     sctx->n_rows      = 1;
 }
@@ -2961,6 +3027,20 @@ struct llama_sampler_penalties : public llama_sampler_backend {
     bool    has_candidates = false;
     bool    use_rows_op    = false;
 
+    struct graph_inp {
+        ggml_tensor * inp_token_ids  = nullptr;
+        ggml_tensor * inp_counts     = nullptr;
+        ggml_tensor * inp_step_meta  = nullptr;
+        ggml_tensor * inp_base_table = nullptr;
+        int32_t       n_max          = 0;
+        int32_t       n_rows_graph   = 0;
+        int32_t       cap_base       = 0;
+        bool          use_rows_op    = false;
+        uint64_t      stamp          = 0;
+    };
+    std::unordered_map<const ggml_cgraph *, graph_inp> graph_inps = {};
+    uint64_t graph_inp_clock = 0;
+
     std::vector<int32_t>     host_token_ids;
     std::vector<int32_t>     host_counts;
     std::vector<int32_t>     host_step_meta;
@@ -3173,8 +3253,6 @@ static void llama_sampler_penalties_backend_apply(
         struct ggml_context       * ctx,
         struct ggml_cgraph        * gf,
         struct llama_sampler_data * data) {
-    GGML_UNUSED(gf);
-
     auto * sctx = (llama_sampler_penalties *) smpl->ctx;
 
     if (sctx->is_disabled()) {
@@ -3189,26 +3267,41 @@ static void llama_sampler_penalties_backend_apply(
     if (sctx->use_rows_op) {
         const bool was_1d = ggml_n_dims(data->logits) == 1;
         ggml_tensor * logits_2d = llama_sampler_backend_rows_2d(ctx, data->logits);
-        sctx->n_rows_graph = (int32_t) logits_2d->ne[1];
-        sctx->cap_base     = std::max<int32_t>(1, std::min<int32_t>(sctx->penalty_last_n, sctx->n_vocab));
+        const int32_t n_rows_graph = (int32_t) logits_2d->ne[1];
+        const int32_t cap_base     = std::max<int32_t>(1, std::min<int32_t>(sctx->penalty_last_n, sctx->n_vocab));
+        sctx->n_rows_graph = n_rows_graph;
+        sctx->cap_base     = cap_base;
 
+        ggml_tensor * inp_step_meta  = nullptr;
+        ggml_tensor * inp_base_table = nullptr;
         ggml_tensor * t_meta = nullptr;
         ggml_tensor * t_base = nullptr;
         if (sctx->dev_step_meta != nullptr && sctx->dev_base_table != nullptr &&
-                sctx->n_rows_graph <= sctx->dev_max_rows) {
+                n_rows_graph <= sctx->dev_max_rows) {
             t_meta = sctx->dev_step_meta;
             t_base = sctx->dev_base_table;
         } else {
-            sctx->inp_step_meta = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, 4, sctx->n_rows_graph);
-            ggml_set_name(sctx->inp_step_meta, "penalties_step_meta");
-            ggml_set_input(sctx->inp_step_meta);
+            inp_step_meta = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, 4, n_rows_graph);
+            ggml_set_name(inp_step_meta, "penalties_step_meta");
+            ggml_set_input(inp_step_meta);
 
-            sctx->inp_base_table = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, 2, sctx->cap_base);
-            ggml_set_name(sctx->inp_base_table, "penalties_base_table");
-            ggml_set_input(sctx->inp_base_table);
+            inp_base_table = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, 2, cap_base);
+            ggml_set_name(inp_base_table, "penalties_base_table");
+            ggml_set_input(inp_base_table);
 
-            t_meta = sctx->inp_step_meta;
-            t_base = sctx->inp_base_table;
+            t_meta = inp_step_meta;
+            t_base = inp_base_table;
+        }
+        sctx->inp_token_ids  = nullptr;
+        sctx->inp_counts     = nullptr;
+        sctx->inp_step_meta  = inp_step_meta;
+        sctx->inp_base_table = inp_base_table;
+        if (gf != nullptr) {
+            llama_sampler_graph_inp_put(
+                sctx->graph_inps,
+                gf,
+                { nullptr, nullptr, inp_step_meta, inp_base_table, 0, n_rows_graph, cap_base, true, 0 },
+                sctx->graph_inp_clock);
         }
 
         ggml_tensor * out = ggml_sampler_penalties_rows(
@@ -3216,31 +3309,43 @@ static void llama_sampler_penalties_backend_apply(
             sctx->penalty_repeat, sctx->penalty_freq, sctx->penalty_present);
         ggml_set_name(out, "penalties_rows_out");
 
-        data->logits = (was_1d && sctx->n_rows_graph == 1)
+        data->logits = (was_1d && n_rows_graph == 1)
             ? ggml_reshape_1d(ctx, out, out->ne[0])
             : out;
         return;
     }
 
-    sctx->n_max   = std::min(sctx->penalty_last_n, sctx->n_vocab);
+    const int32_t n_max = std::min(sctx->penalty_last_n, sctx->n_vocab);
+    ggml_tensor * inp_token_ids = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, n_max);
+    ggml_set_name(inp_token_ids, "penalties_token_ids");
+    ggml_set_input(inp_token_ids);
 
-    sctx->inp_token_ids = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, sctx->n_max);
-    ggml_set_name(sctx->inp_token_ids, "penalties_token_ids");
-    ggml_set_input(sctx->inp_token_ids);
+    ggml_tensor * inp_counts = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, n_max);
+    ggml_set_name(inp_counts, "penalties_counts");
+    ggml_set_input(inp_counts);
 
-    sctx->inp_counts = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, sctx->n_max);
-    ggml_set_name(sctx->inp_counts, "penalties_counts");
-    ggml_set_input(sctx->inp_counts);
+    sctx->n_max          = n_max;
+    sctx->inp_token_ids  = inp_token_ids;
+    sctx->inp_counts     = inp_counts;
+    sctx->inp_step_meta  = nullptr;
+    sctx->inp_base_table = nullptr;
+    if (gf != nullptr) {
+        llama_sampler_graph_inp_put(
+            sctx->graph_inps,
+            gf,
+            { inp_token_ids, inp_counts, nullptr, nullptr, n_max, 0, 0, false, 0 },
+            sctx->graph_inp_clock);
+    }
 
-    if ((int32_t) sctx->host_token_ids.size() != sctx->n_max) {
-        sctx->host_token_ids.assign(sctx->n_max, 0);
-        sctx->host_counts.assign(sctx->n_max, 0);
+    if ((int32_t) sctx->host_token_ids.size() < n_max) {
+        sctx->host_token_ids.assign(n_max, 0);
+        sctx->host_counts.assign(n_max, 0);
     }
 
     // flatten
     ggml_tensor * logits = ggml_reshape_1d(ctx, data->logits, ggml_nelements(data->logits));
     ggml_tensor * gathered = logits;
-    ggml_tensor * counts_f32 = ggml_cast(ctx, sctx->inp_counts, GGML_TYPE_F32);
+    ggml_tensor * counts_f32 = ggml_cast(ctx, inp_counts, GGML_TYPE_F32);
 
     if (sctx->has_candidates) {
         ggml_tensor * candidates = ggml_reshape_1d(
@@ -3250,14 +3355,14 @@ static void llama_sampler_penalties_backend_apply(
 
         ggml_tensor * counts_rows = ggml_fill(
                 ctx, ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 1, sctx->n_vocab), 0.0f);
-        ggml_tensor * scatter_rows = ggml_reshape_2d(ctx, counts_f32, 1, sctx->n_max);
-        counts_rows = ggml_set_rows(ctx, counts_rows, scatter_rows, sctx->inp_token_ids);
+        ggml_tensor * scatter_rows = ggml_reshape_2d(ctx, counts_f32, 1, n_max);
+        counts_rows = ggml_set_rows(ctx, counts_rows, scatter_rows, inp_token_ids);
         counts_f32 = ggml_get_rows(ctx, counts_rows, candidates);
         counts_f32 = ggml_reshape_1d(ctx, counts_f32, n_candidates);
     } else {
         ggml_tensor * logits_rows = ggml_reshape_2d(ctx, logits, 1, ggml_nelements(logits));
-        gathered = ggml_get_rows(ctx, logits_rows, sctx->inp_token_ids);
-        gathered = ggml_reshape_1d(ctx, gathered, sctx->n_max);
+        gathered = ggml_get_rows(ctx, logits_rows, inp_token_ids);
+        gathered = ggml_reshape_1d(ctx, gathered, n_max);
     }
 
     ggml_tensor * active_mask = ggml_step(ctx, counts_f32);
@@ -3293,8 +3398,8 @@ static void llama_sampler_penalties_backend_apply(
         data->logits = penalized;
     } else {
         ggml_tensor * logits_rows = ggml_reshape_2d(ctx, logits, 1, ggml_nelements(logits));
-        ggml_tensor * scatter_rows = ggml_reshape_2d(ctx, penalized, 1, sctx->n_max);
-        logits_rows = ggml_set_rows(ctx, logits_rows, scatter_rows, sctx->inp_token_ids);
+        ggml_tensor * scatter_rows = ggml_reshape_2d(ctx, penalized, 1, n_max);
+        logits_rows = ggml_set_rows(ctx, logits_rows, scatter_rows, inp_token_ids);
         data->logits = ggml_reshape_1d(ctx, logits_rows, ggml_nelements(logits));
     }
 }
@@ -3306,23 +3411,43 @@ static void llama_sampler_penalties_backend_set_input(struct llama_sampler * smp
         return;
     }
 
+    llama_sampler_penalties::graph_inp gi {
+        sctx->inp_token_ids,
+        sctx->inp_counts,
+        sctx->inp_step_meta,
+        sctx->inp_base_table,
+        sctx->n_max,
+        sctx->n_rows_graph,
+        sctx->cap_base,
+        sctx->use_rows_op,
+        0,
+    };
+    if (g_sampler_active_gf != nullptr) {
+        auto it = sctx->graph_inps.find(g_sampler_active_gf);
+        if (it == sctx->graph_inps.end()) {
+            return;
+        }
+        it->second.stamp = ++sctx->graph_inp_clock;
+        gi = it->second;
+    }
+
     const bool has_dev_rows = sctx->dev_step_meta != nullptr && sctx->dev_base_table != nullptr;
-    if (sctx->use_rows_op || (has_dev_rows && sctx->inp_token_ids == nullptr)) {
-        const bool use_dev = has_dev_rows && sctx->inp_step_meta == nullptr;
-        ggml_tensor * t_meta = use_dev ? sctx->dev_step_meta : sctx->inp_step_meta;
-        ggml_tensor * t_base = use_dev ? sctx->dev_base_table : sctx->inp_base_table;
-        const int32_t cap_base = use_dev ? sctx->dev_cap_base : sctx->cap_base;
+    if (gi.use_rows_op || (has_dev_rows && gi.inp_token_ids == nullptr)) {
+        const bool use_dev = has_dev_rows && gi.inp_step_meta == nullptr;
+        ggml_tensor * t_meta = use_dev ? sctx->dev_step_meta : gi.inp_step_meta;
+        ggml_tensor * t_base = use_dev ? sctx->dev_base_table : gi.inp_base_table;
+        const int32_t cap_base = use_dev ? sctx->dev_cap_base : gi.cap_base;
         if (!t_meta || !t_base || cap_base <= 0) {
             return;
         }
-        const int32_t max_rows = use_dev ? sctx->dev_max_rows : sctx->n_rows_graph;
+        const int32_t max_rows = use_dev ? sctx->dev_max_rows : gi.n_rows_graph;
         if (max_rows <= 0) {
             return;
         }
         // When using persistent dev_step_meta, upload enough rows to cover both the upcoming draft and any cached graph width
         const int32_t n_rows = use_dev
             ? std::min<int32_t>(max_rows, std::max<int32_t>(2, 1 + (int32_t) sctx->verify_draft.size()))
-            : sctx->n_rows_graph;
+            : gi.n_rows_graph;
         const int32_t n_base = (int32_t) sctx->token_count.size();
         GGML_ASSERT(n_base <= cap_base);
 
@@ -3396,15 +3521,20 @@ static void llama_sampler_penalties_backend_set_input(struct llama_sampler * smp
         return;
     }
 
-    if (!sctx->inp_token_ids || !sctx->inp_counts || sctx->n_max <= 0) {
+    if (!gi.inp_token_ids || !gi.inp_counts || gi.n_max <= 0) {
         return;
+    }
+
+    if ((int32_t) sctx->host_token_ids.size() < gi.n_max) {
+        sctx->host_token_ids.assign(gi.n_max, 0);
+        sctx->host_counts.assign(gi.n_max, 0);
     }
 
     // fill active entries from the map
     int32_t n_active = 0;
 
     for (const auto & it : sctx->token_count) {
-        GGML_ASSERT(n_active < sctx->n_max);
+        GGML_ASSERT(n_active < gi.n_max);
         sctx->host_token_ids[n_active] = it.first;
         sctx->host_counts   [n_active] = it.second;
         ++n_active;
@@ -3428,7 +3558,7 @@ static void llama_sampler_penalties_backend_set_input(struct llama_sampler * smp
     // Use it to do padding for the arrays, it avoids resizing every time.
     // The arrays must always have exactly n_max entries (the GPU tensor is a fixed size).
     int32_t filler = 0;
-    if (n_active < sctx->n_max) {
+    if (n_active < gi.n_max) {
         while (sctx->token_count.find(filler) != sctx->token_count.end()) {
             ++filler;
         }
@@ -3439,13 +3569,13 @@ static void llama_sampler_penalties_backend_set_input(struct llama_sampler * smp
     // Inactive slots are padded with a unique dummy token ID (count = 0).
     // The uniqueness matters because ggml_set_rows with duplicate indices can produce non-deterministic or incorrect results.
     // Using a filler token with count 0 that isn't in the active set is safe, because the active_mask step in backend_apply filters them out via ggml_step(counts_f32)
-    for (int32_t i = n_active; i < sctx->n_max; ++i) {
+    for (int32_t i = n_active; i < gi.n_max; ++i) {
         sctx->host_token_ids[i] = filler;
         sctx->host_counts   [i] = 0;
     }
 
-    ggml_backend_tensor_set(sctx->inp_token_ids, sctx->host_token_ids.data(), 0, sctx->n_max * sizeof(int32_t));
-    ggml_backend_tensor_set(sctx->inp_counts,    sctx->host_counts.data(),    0, sctx->n_max * sizeof(int32_t));
+    ggml_backend_tensor_set(gi.inp_token_ids, sctx->host_token_ids.data(), 0, gi.n_max * sizeof(int32_t));
+    ggml_backend_tensor_set(gi.inp_counts,    sctx->host_counts.data(),    0, gi.n_max * sizeof(int32_t));
 }
 
 static bool llama_sampler_penalties_is_disabled(const llama_sampler * smpl) {
@@ -3454,6 +3584,24 @@ static bool llama_sampler_penalties_is_disabled(const llama_sampler * smpl) {
 
 static void llama_sampler_penalties_backend_reset(struct llama_sampler * smpl) {
     auto * sctx = (llama_sampler_penalties *) smpl->ctx;
+    if (g_sampler_active_gf != nullptr) {
+        const auto it = sctx->graph_inps.find(g_sampler_active_gf);
+        if (it != sctx->graph_inps.end()) {
+            if ((sctx->inp_token_ids != nullptr && sctx->inp_token_ids == it->second.inp_token_ids) ||
+                (sctx->inp_step_meta != nullptr && sctx->inp_step_meta == it->second.inp_step_meta)) {
+                sctx->inp_token_ids  = nullptr;
+                sctx->inp_counts     = nullptr;
+                sctx->inp_step_meta  = nullptr;
+                sctx->inp_base_table = nullptr;
+                sctx->n_rows_graph   = 0;
+                sctx->cap_base       = 0;
+                sctx->use_rows_op    = false;
+            }
+            sctx->graph_inps.erase(it);
+        }
+        return;
+    }
+    sctx->graph_inps.clear();
     sctx->inp_token_ids  = nullptr;
     sctx->inp_counts     = nullptr;
     sctx->inp_step_meta  = nullptr;
@@ -4199,8 +4347,16 @@ struct llama_sampler_logit_bias : public llama_sampler_backend {
     // per-round H2D copies.
     struct ggml_context * dev_ctx        = nullptr;
     ggml_backend_buffer_t dev_buf        = nullptr;
-    struct ggml_tensor  * dev_logit_bias = nullptr;
-    struct ggml_tensor  * dev_logit_idxs = nullptr;
+    struct ggml_tensor * dev_logit_bias = nullptr;
+    struct ggml_tensor * dev_logit_idxs = nullptr;
+
+    struct graph_inp {
+        struct ggml_tensor * inp_logit_bias = nullptr;
+        struct ggml_tensor * inp_logit_idxs = nullptr;
+        uint64_t             stamp          = 0;
+    };
+    std::unordered_map<const ggml_cgraph *, graph_inp> graph_inps = {};
+    uint64_t graph_inp_clock = 0;
 
     void free_dev() {
         if (dev_buf != nullptr) {
@@ -4270,9 +4426,6 @@ static void llama_sampler_logit_bias_backend_apply(
         struct ggml_context       * ctx,
         struct ggml_cgraph        * gf,
         struct llama_sampler_data * data) {
-    GGML_UNUSED(gf);
-    GGML_UNUSED(ctx);
-
     auto * sctx = (llama_sampler_logit_bias *) smpl->ctx;
     if (sctx->logit_bias.empty()) {
         return;
@@ -4283,19 +4436,33 @@ static void llama_sampler_logit_bias_backend_apply(
     ggml_tensor * t_bias = sctx->dev_logit_bias;
     ggml_tensor * t_idxs = sctx->dev_logit_idxs;
     if (t_bias == nullptr || t_idxs == nullptr) {
-        if (sctx->inp_logit_bias == nullptr) {
-            GGML_ASSERT(sctx->inp_logit_idxs == nullptr);
-
-            sctx->inp_logit_bias = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 1, n);
-            ggml_set_name(sctx->inp_logit_bias, "logit_bias");
-            ggml_set_input(sctx->inp_logit_bias);
-
-            sctx->inp_logit_idxs = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, n);
-            ggml_set_name(sctx->inp_logit_idxs, "logit_idxs");
-            ggml_set_input(sctx->inp_logit_idxs);
+        if (gf != nullptr) {
+            const auto it = sctx->graph_inps.find(gf);
+            if (it != sctx->graph_inps.end()) {
+                t_bias = it->second.inp_logit_bias;
+                t_idxs = it->second.inp_logit_idxs;
+            }
+        } else {
+            t_bias = sctx->inp_logit_bias;
+            t_idxs = sctx->inp_logit_idxs;
         }
-        t_bias = sctx->inp_logit_bias;
-        t_idxs = sctx->inp_logit_idxs;
+        if (t_bias == nullptr) {
+            GGML_ASSERT(t_idxs == nullptr);
+
+            t_bias = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 1, n);
+            ggml_set_name(t_bias, "logit_bias");
+            ggml_set_input(t_bias);
+
+            t_idxs = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, n);
+            ggml_set_name(t_idxs, "logit_idxs");
+            ggml_set_input(t_idxs);
+
+            sctx->inp_logit_bias = t_bias;
+            sctx->inp_logit_idxs = t_idxs;
+            if (gf != nullptr) {
+                llama_sampler_graph_inp_put(sctx->graph_inps, gf, { t_bias, t_idxs, 0 }, sctx->graph_inp_clock);
+            }
+        }
     }
 
     // one bias row over the vocabulary, broadcast over all output rows of the block
@@ -4315,8 +4482,18 @@ static void llama_sampler_logit_bias_backend_set_input(struct llama_sampler * sm
         return;
     }
 
-    GGML_ASSERT(sctx->inp_logit_bias != nullptr);
-    GGML_ASSERT(sctx->inp_logit_idxs != nullptr);
+    ggml_tensor * inp_logit_bias = sctx->inp_logit_bias;
+    ggml_tensor * inp_logit_idxs = sctx->inp_logit_idxs;
+    if (g_sampler_active_gf != nullptr) {
+        auto it = sctx->graph_inps.find(g_sampler_active_gf);
+        GGML_ASSERT(it != sctx->graph_inps.end());
+        it->second.stamp = ++sctx->graph_inp_clock;
+        inp_logit_bias   = it->second.inp_logit_bias;
+        inp_logit_idxs   = it->second.inp_logit_idxs;
+    }
+
+    GGML_ASSERT(inp_logit_bias != nullptr);
+    GGML_ASSERT(inp_logit_idxs != nullptr);
 
     const size_t n = sctx->logit_bias.size();
 
@@ -4329,12 +4506,24 @@ static void llama_sampler_logit_bias_backend_set_input(struct llama_sampler * sm
         data_logit_idxs[i] = lb.token;
     }
 
-    ggml_backend_tensor_set(sctx->inp_logit_bias, data_logit_bias.data(), 0, ggml_nbytes(sctx->inp_logit_bias));
-    ggml_backend_tensor_set(sctx->inp_logit_idxs, data_logit_idxs.data(), 0, ggml_nbytes(sctx->inp_logit_idxs));
+    ggml_backend_tensor_set(inp_logit_bias, data_logit_bias.data(), 0, ggml_nbytes(inp_logit_bias));
+    ggml_backend_tensor_set(inp_logit_idxs, data_logit_idxs.data(), 0, ggml_nbytes(inp_logit_idxs));
 }
 
 static void llama_sampler_logit_bias_backend_reset(struct llama_sampler * smpl) {
     auto * sctx = (llama_sampler_logit_bias *) smpl->ctx;
+    if (g_sampler_active_gf != nullptr) {
+        const auto it = sctx->graph_inps.find(g_sampler_active_gf);
+        if (it != sctx->graph_inps.end()) {
+            if (sctx->inp_logit_bias == it->second.inp_logit_bias) {
+                sctx->inp_logit_bias = nullptr;
+                sctx->inp_logit_idxs = nullptr;
+            }
+            sctx->graph_inps.erase(it);
+        }
+        return;
+    }
+    sctx->graph_inps.clear();
     sctx->inp_logit_bias = nullptr;
     sctx->inp_logit_idxs = nullptr;
 }
