@@ -150,9 +150,13 @@ static __global__ void k_moe_og_publish(const int32_t * __restrict__ ids, int n_
         }
     }
     if (skip_w != nullptr) {
+        __shared__ int32_t s_ids[GGML_MOE_OG_RECORD_IDS];
+        __shared__ float   s_w[GGML_MOE_OG_RECORD_IDS];
         __shared__ uint8_t s_cold[GGML_MOE_OG_RECORD_IDS];
         __shared__ uint8_t s_drop[GGML_MOE_OG_RECORD_IDS];
         if (t < n_ids) {
+            s_ids[t]  = e;
+            s_w[t]    = skip_w[t];
             s_cold[t] = (active && !pf_hit && slot0 >= n_slots) ? 1 : 0;
             s_drop[t] = 0;
         }
@@ -167,13 +171,13 @@ static __global__ void k_moe_og_publish(const int32_t * __restrict__ ids, int n_
                 double total = 0.0;
                 for (int j = 0; j < n_used; ++j) {
                     order[j] = j;
-                    if (skip_w[base + j] > 0.0f) { total += (double) skip_w[base + j]; }
+                    if (s_w[base + j] > 0.0f) { total += (double) s_w[base + j]; }
                 }
                 if (total <= 0.0) { continue; }
                 for (int a = 1; a < n_used; ++a) { // insertion sort, weight descending, ties keep original rank
                     const int v = order[a];
                     int b = a - 1;
-                    while (b >= 0 && (skip_w[base + order[b]] < skip_w[base + v] || (skip_w[base + order[b]] == skip_w[base + v] && order[b] > v))) {
+                    while (b >= 0 && (s_w[base + order[b]] < s_w[base + v] || (s_w[base + order[b]] == s_w[base + v] && order[b] > v))) {
                         order[b + 1] = order[b];
                         --b;
                     }
@@ -184,7 +188,7 @@ static __global__ void k_moe_og_publish(const int32_t * __restrict__ ids, int n_
                 for (int r = n_used - 1; r >= floor_c; --r) {
                     const int idx = base + order[r];
                     if (!s_cold[idx]) { continue; }
-                    const double wi = skip_w[idx] > 0.0f ? (double) skip_w[idx] : 0.0;
+                    const double wi = s_w[idx] > 0.0f ? (double) s_w[idx] : 0.0;
                     if (dropped_mass + wi <= max_drop) {
                         s_drop[idx] = 1;
                         dropped_mass += wi;
@@ -196,11 +200,11 @@ static __global__ void k_moe_og_publish(const int32_t * __restrict__ ids, int n_
                 for (int i = 0; i < n_ids; ++i) {
                     if (!s_drop[i]) { continue; }
                     for (int j = 0; j < n_ids; ++j) {
-                        if (!s_drop[j] && ids[j] == ids[i]) { s_drop[i] = 0; --n_dropped; break; }
+                        if (!s_drop[j] && s_ids[j] == s_ids[i]) { s_drop[i] = 0; --n_dropped; break; }
                     }
                 }
             }
-            ctrl[5] += n_dropped;
+            (void) n_dropped; // no ctrl[] word: [5] is CTRL_T_BEGIN of the exact-PF modes sharing this ctrl tensor
         }
         __syncthreads();
         if (t < n_ids && s_drop[t]) {

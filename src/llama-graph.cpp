@@ -4372,9 +4372,12 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
                 if (s == 1 && shared_bank) {
                     continue;
                 }
+                // [B2] the device skip runs on the cold bucket only: each bucket's lookup sees the token's full weight total,
+                // so skipping in both would let the two lookups drop up to 2x the budget between them.
+                const bool bucket_skip = allow_early_og_skip && s == 1;
                 early_slots[s] = build_moe_cache_slots(early_ids[s], moe_bucket.up[s], moe_bucket.gate[s],
                         moe_bucket.down[s], moe_bucket.gate_up[s], false, il,
-                        allow_early_og_skip ? weights : nullptr, allow_early_og_skip, true).slots;
+                        bucket_skip ? weights : nullptr, bucket_skip, true).slots;
             }
         } else {
             early_slots[0] = build_moe_cache_slots(selected_experts, up_exps, gate_exps, down_exps, gate_up_exps,
@@ -4400,8 +4403,9 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
                     !moe_defer_reduce && moe_weights_override == nullptr && res->get_b1_ffn_phase() == 0);
         ggml_tensor * bucket_out[2] = {};
         bool          bucket_ep2[2] = { false, false };
-        moe_ssd_skip_weights = (down_exps_b == nullptr) ? weights : nullptr;
         for (int s = 0; s < 2; ++s) {
+            // [B2] cold bucket only (see the early lookup above): one budget per token across both buckets
+            moe_ssd_skip_weights = (s == 1 && down_exps_b == nullptr) ? weights : nullptr;
             ggml_tensor * b_ids = early_ids[s] ? early_ids[s] : llama_moe_bucket_remap_ids(ctx0, bucket.map[s], selected_experts, n_expert);
             moe_bucket_slots = early_slots[s];
             cb(b_ids, s == 0 ? "ffn_moe_bucket_hot_ids" : "ffn_moe_bucket_cold_ids", il);
@@ -4715,10 +4719,11 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
     }
     ggml_tensor * stream_slots = stream_ok ? build_moe_stream_slots(selected_experts, il) : nullptr;
     moe_stream_il = stream_slots ? il : -1;
-    ggml_tensor * ssd_w = weights != nullptr ? weights :
-        (moe_cache != nullptr && moe_cache->og_skip_enabled() ? moe_ssd_skip_weights : nullptr);
+    const bool og_skip_on = moe_cache != nullptr && moe_cache->og_skip_enabled();
+    ggml_tensor * ssd_w = weights != nullptr ? weights : (og_skip_on ? moe_ssd_skip_weights : nullptr);
+    // the down-bias guard is for the device skip only: the host SSD skip (LLAMA_MOE_OG_SKIP unset) keeps its old gating
     const bool allow_ssd_skip = moe_cache != nullptr && moe_cache->ssd_skip_enabled() &&
-        !cparams.embeddings && !weight_before_ffn && down_exps_b == nullptr &&
+        !cparams.embeddings && !weight_before_ffn && (down_exps_b == nullptr || !og_skip_on) &&
         n_tokens >= 1 && n_tokens <= 8 && n_outputs == n_tokens && ssd_w != nullptr;
     ggml_tensor * ready = moe_bucket_slots ? moe_bucket_slots : early_slots[0];
     moe_bucket_slots = nullptr;

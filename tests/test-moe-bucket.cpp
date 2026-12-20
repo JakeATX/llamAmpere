@@ -4,6 +4,7 @@
 #include "ggml-ai4-decode.h"
 #include "ggml-backend.h"
 #include "ggml-cpu.h"
+#include "ggml-moe-onegraph.h"
 #include "../src/llama-moe-bucket.h"
 #include "../src/llama-moe-cache.h"
 
@@ -931,6 +932,163 @@ static int test_cache_prior_routing(ggml_backend_t cpu) {
     return 0;
 }
 
+// Verify ONEGRAPH device skip node encoding at 8 tokens x 10 routes (80 IDs = GGML_MOE_OG_RECORD_IDS),
+// zero op_params collision with PFPRIOR bank-order flag (op_params[8]), and the split hot/cold single-budget invariant.
+static int test_og_skip_split_and_80id_bounds() {
+    static_assert(GGML_MOE_OG_RECORD_IDS >= 80, "Nano 8-token x 10-route verify requires >= 80 record IDs");
+    const int n_tok = 8;
+    const int n_used = 10;
+    const int n_ids = n_tok * n_used;
+    const int n_slots = 64;
+    const int n_expert = 384;
+    const float budget = 0.15f;
+    const int rank_floor = 4;
+
+    // (1) Real ggml_moe_og_slots + ggml_moe_og_slots_skip node contract at 80 routes + bank-order flag [8]
+    {
+        ggml_init_params p = { 1024 * 1024, nullptr, true };
+        ggml_context * ctx = ggml_init(p);
+        ggml_tensor * ids     = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, n_ids);
+        ggml_tensor * map     = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, n_expert, 82);
+        ggml_tensor * ctrl    = ggml_new_tensor_1d(ctx, GGML_TYPE_I64, GGML_MOE_OG_CTRL_BYTES / (int) sizeof(int64_t));
+        ggml_tensor * weights = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, n_ids);
+        int dummy_ring = 0;
+
+        ggml_tensor * slots = ggml_moe_og_slots(ctx, ids, map, ctrl, &dummy_ring, /*row=*/41, /*layer=*/41, n_slots, n_used, 1000);
+        slots->op_params[8] = 1; // PFPRIOR needs_bucket_order flag
+        ggml_tensor * skipped = ggml_moe_og_slots_skip(ctx, slots, weights, budget, rank_floor);
+        skipped->op_params[5] = GGML_MOE_OG_EARLY;
+
+        CHECK(skipped == slots, "ggml_moe_og_slots_skip modifies slots node in place");
+        CHECK(skipped->src[3] == weights, "skip weights attached to src[3]");
+        CHECK(skipped->op_params[5] == GGML_MOE_OG_EARLY, "GGML_MOE_OG_EARLY preserved with skip");
+        CHECK(skipped->op_params[8] == 1, "op_params[8] bank-order flag must not collide with skip params");
+        float dec_budget = 0.0f;
+        memcpy(&dec_budget, ((const int32_t *) skipped->op_params) + 10, sizeof(dec_budget));
+        const int32_t dec_floor = ((const int32_t *) skipped->op_params)[11];
+        CHECK(dec_budget == budget, "skip budget stored at op_params[10]");
+        CHECK(dec_floor == rank_floor, "skip rank_floor stored at op_params[11]");
+        ggml_free(ctx);
+    }
+
+    // (2) Split hot/cold single-budget invariant + 8x10=80-route selection & cross-token rescue model
+    // Mirror k_moe_og_publish skip pass (staged ids/weights, full-batch rescue across all 80 routes).
+    auto run_og_skip_ref = [&](const std::vector<int32_t> & b_ids, const std::vector<float> & w,
+                               const std::vector<int32_t> & map_row) {
+        std::vector<uint8_t> cold((size_t) n_ids, 0u);
+        std::vector<uint8_t> drop((size_t) n_ids, 0u);
+        for (int i = 0; i < n_ids; ++i) {
+            const int e = b_ids[(size_t) i];
+            cold[(size_t) i] = (e >= 0 && e < n_expert && map_row[(size_t) e] >= n_slots) ? 1u : 0u;
+        }
+        const int floor_c = std::min(std::max(rank_floor, 1), n_used);
+        int n_dropped = 0;
+        for (int tok = 0; tok < n_tok; ++tok) {
+            const int base = tok * n_used;
+            int order[GGML_MOE_OG_RECORD_IDS];
+            double total = 0.0;
+            for (int j = 0; j < n_used; ++j) {
+                order[j] = j;
+                if (w[(size_t) (base + j)] > 0.0f) { total += (double) w[(size_t) (base + j)]; }
+            }
+            if (total <= 0.0) { continue; }
+            for (int a = 1; a < n_used; ++a) {
+                const int v = order[a];
+                int b = a - 1;
+                while (b >= 0 && (w[(size_t) (base + order[b])] < w[(size_t) (base + v)] ||
+                        (w[(size_t) (base + order[b])] == w[(size_t) (base + v)] && order[b] > v))) {
+                    order[b + 1] = order[b];
+                    --b;
+                }
+                order[b + 1] = v;
+            }
+            const double max_drop = (double) budget * total + 1e-12 * total;
+            double dropped_mass = 0.0;
+            for (int r = n_used - 1; r >= floor_c; --r) {
+                const int idx = base + order[r];
+                if (!cold[(size_t) idx]) { continue; }
+                const double wi = w[(size_t) idx] > 0.0f ? (double) w[(size_t) idx] : 0.0;
+                if (dropped_mass + wi <= max_drop) {
+                    drop[(size_t) idx] = 1u;
+                    dropped_mass += wi;
+                    ++n_dropped;
+                }
+            }
+        }
+        if (n_tok > 1 && n_dropped > 0) {
+            for (int i = 0; i < n_ids; ++i) {
+                if (!drop[(size_t) i]) { continue; }
+                for (int j = 0; j < n_ids; ++j) {
+                    if (!drop[(size_t) j] && b_ids[(size_t) j] == b_ids[(size_t) i]) {
+                        drop[(size_t) i] = 0u;
+                        --n_dropped;
+                        break;
+                    }
+                }
+            }
+        }
+        return drop;
+    };
+
+    // Build an 8-token x 10-route split batch:
+    // Ranks 0..3 = strong experts (sum = 0.64), ranks 4..6 = cold bucket misses (0.06 each = 0.18),
+    // ranks 7..9 = hot bucket misses (0.06 each = 0.18); total = 1.00 per token.
+    // Cold expert id=200 appears at rank 6 of token 0 AND rank 1 (protected!) of token 7 -> must be rescued at index 6!
+    const float rank_w[10] = { 0.22f, 0.18f, 0.14f, 0.10f, 0.06f, 0.06f, 0.06f, 0.06f, 0.06f, 0.06f };
+    std::vector<int32_t> hot_ids((size_t) n_ids, -1), cold_ids((size_t) n_ids, -1);
+    std::vector<float>   w((size_t) n_ids, 0.0f);
+    std::vector<int32_t> hot_map((size_t) n_expert, n_slots);  // all cold misses unless set < n_slots
+    std::vector<int32_t> cold_map((size_t) n_expert, n_slots); // all cold misses unless set < n_slots
+
+    for (int tok = 0; tok < n_tok; ++tok) {
+        for (int r = 0; r < n_used; ++r) {
+            const int idx = tok * n_used + r;
+            w[(size_t) idx] = rank_w[r];
+            if (r < 4) {
+                // protected top-4 (even if cold in bucket map!)
+                if (tok == 7 && r == 1) {
+                    cold_ids[(size_t) idx] = 200; // rescues token 0 rank 6 across the 80-route batch
+                } else {
+                    hot_ids[(size_t) idx] = tok * 4 + r;
+                }
+            } else if (r < 7) {
+                cold_ids[(size_t) idx] = (tok == 0 && r == 6) ? 200 : (100 + tok * 3 + (r - 4));
+            } else {
+                hot_ids[(size_t) idx] = 250 + tok * 3 + (r - 7);
+            }
+        }
+    }
+
+    const std::vector<uint8_t> drop_cold = run_og_skip_ref(cold_ids, w, cold_map);
+    const std::vector<uint8_t> drop_hot  = run_og_skip_ref(hot_ids,  w, hot_map);
+
+    // Cold-only policy (s == 1 only, per MAJOR 1 fix): every token drops <= budget * total (<= 0.15)
+    for (int tok = 0; tok < n_tok; ++tok) {
+        double cold_only_mass = 0.0;
+        double both_buckets_mass = 0.0;
+        for (int r = 0; r < n_used; ++r) {
+            const int idx = tok * n_used + r;
+            if (r < rank_floor) {
+                CHECK(drop_cold[(size_t) idx] == 0u && drop_hot[(size_t) idx] == 0u, "top rank_floor routes must never drop");
+            }
+            if (drop_cold[(size_t) idx]) { cold_only_mass    += (double) w[(size_t) idx]; both_buckets_mass += (double) w[(size_t) idx]; }
+            if (drop_hot[(size_t) idx])  { both_buckets_mass += (double) w[(size_t) idx]; }
+        }
+        CHECK(cold_only_mass <= (double) budget + 1e-9, "cold-only B2 OG skip must stay within 1x budget per token");
+        CHECK(cold_only_mass > 0.0, "cold-only B2 OG skip must actually drop eligible cold misses");
+        if (tok > 0) {
+            CHECK(both_buckets_mass > (double) budget + 0.05, "both-bucket skipping would violate 1x budget (confirms MAJOR 1 guard)");
+        }
+    }
+    // Cross-token rescue across full 80-route batch: token 0 index 6 (expert 200) rescued by token 7 index 71 (rank 1);
+    // index 5 stays dropped (0.06 + 0.06 <= 0.15), while index 4 stayed kept because 0.18 > 0.15 budget cap.
+    CHECK(drop_cold[6] == 0u, "expert 200 at token 0 rank 6 must be rescued by token 7 rank 1 across 80-ID batch");
+    CHECK(drop_cold[5] == 1u && drop_cold[4] == 0u, "token 0 cold drop respects 0.15 budget cap before cross-token rescue");
+
+    printf("  [PASS] test_og_skip_split_and_80id_bounds (8x10=80 IDs, op_params[8]/[10]/[11] isolation, B2 cold-only 1x budget, cross-token rescue)\n");
+    return 0;
+}
+
 int main() {
     ggml_backend_load_all();
 
@@ -976,6 +1134,7 @@ int main() {
     ggml_backend_t cpu = ggml_backend_cpu_init();
     int rc = run_all_for(cpu, "CPU");
     if (rc == 0) rc = test_cache_prior_routing(cpu);
+    if (rc == 0) rc = test_og_skip_split_and_80id_bounds();
     ggml_backend_free(cpu);
     if (rc != 0) {
         if (gpu) ggml_backend_free(gpu);
