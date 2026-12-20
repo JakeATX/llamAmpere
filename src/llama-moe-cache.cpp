@@ -608,9 +608,12 @@ struct llama_moe_cache::impl {
         const char * e = getenv("LLAMA_SPEC_XBYTE");
         return e != nullptr && strcmp(e, "1") == 0;
     }();
-    std::atomic<uint64_t> xbyte_miss[xbyte_rows]  = {};
-    std::atomic<uint64_t> xbyte_bytes[xbyte_rows] = {};
-    std::atomic<uint64_t> xbyte_look[xbyte_rows]  = {}; // layer lookups that contained the row
+    struct xbyte_row {
+        std::atomic<uint64_t> misses{0};
+        std::atomic<uint64_t> bytes{0};
+        std::atomic<uint64_t> lookups{0};
+    };
+    xbyte_row xbyte_stats[xbyte_rows];
 
     // fork (INKOFFLOAD / MOE-RAM-TIER): LLAMA_MOE_CACHE_MAX_BATCH raises the largest ubatch that runs through the cache
     // (default 32; 512 when the bounded hot-expert RAM tier is active on non-EP2 so 33..512-token prompts stay on
@@ -2993,7 +2996,7 @@ struct llama_moe_cache::impl {
             // fork: CPU and SSD-skipped misses don't upload. Only the final fill list incurs transfer cost.
             for (const auto & f : fills) {
                 if (f.expert >= 0 && f.expert < LLAMA_MAX_EXPERTS) {
-                    xbyte_bytes[xbyte_first[f.expert]].fetch_add(xbyte_upload, std::memory_order_relaxed);
+                    xbyte_stats[xbyte_first[f.expert]].bytes.fetch_add(xbyte_upload, std::memory_order_relaxed);
                 }
             }
         }
@@ -4602,11 +4605,11 @@ struct llama_moe_cache::impl {
                 }
                 miss += g.lru.resident(ci, e) ? 0 : 1;
             }
-            xbyte_look[r].fetch_add(1, std::memory_order_relaxed);
+            xbyte_stats[r].lookups.fetch_add(1, std::memory_order_relaxed);
             if (miss > 0) {
-                xbyte_miss[r].fetch_add(miss, std::memory_order_relaxed);
+                xbyte_stats[r].misses.fetch_add(miss, std::memory_order_relaxed);
                 if (!first) {
-                    xbyte_bytes[r].fetch_add(miss*tuple, std::memory_order_relaxed);
+                    xbyte_stats[r].bytes.fetch_add(miss*tuple, std::memory_order_relaxed);
                 }
             }
         }
@@ -5178,9 +5181,9 @@ bool llama_moe_cache::xbyte_row_stats(uint64_t * misses, uint64_t * bytes, uint6
     }
     for (int32_t r = 0; r < n_rows; ++r) {
         const bool in = r < impl::xbyte_rows;
-        if (misses)  { misses[r]  = in ? pimpl->xbyte_miss[r].load(std::memory_order_relaxed)  : 0; }
-        if (bytes)   { bytes[r]   = in ? pimpl->xbyte_bytes[r].load(std::memory_order_relaxed) : 0; }
-        if (lookups) { lookups[r] = in ? pimpl->xbyte_look[r].load(std::memory_order_relaxed)  : 0; }
+        if (misses)  { misses[r]  = in ? pimpl->xbyte_stats[r].misses.load(std::memory_order_relaxed)  : 0; }
+        if (bytes)   { bytes[r]   = in ? pimpl->xbyte_stats[r].bytes.load(std::memory_order_relaxed)   : 0; }
+        if (lookups) { lookups[r] = in ? pimpl->xbyte_stats[r].lookups.load(std::memory_order_relaxed) : 0; }
     }
     return true;
 }
