@@ -176,6 +176,9 @@ void ggml_cpu_gdp_tapefold_compute(const struct ggml_compute_params * params, st
             : (eff_pending > 0 ? ((1u << eff_pending) - 1u) : 0u);
         const bool     commit_cur   = (flags & GGML_GDP_TF_FLAG_COMMIT_CUR) != 0;
         const bool     write_tape   = (flags & GGML_GDP_TF_FLAG_WRITE_TAPE) != 0 && !commit_cur;
+        if (commit_cur && has_tree_parent) {
+            continue; // commit_cur would commit the last tree column's state; tree mode requires deferred tape
+        }
 
         if (pending_mask == 0u && cur_len == 0 && src_cell_id == cell_id) {
             for (int64_t tp = 0; tp < T; ++tp) {
@@ -286,7 +289,7 @@ void ggml_cpu_gdp_tapefold_compute(const struct ggml_compute_params * params, st
         }
 
         // Phase 2: Commit updated S_commit' and R_commit'
-        if ((!commit_cur || has_tree_parent) && (pending_mask != 0u || src_cell_id < 0 || cell_id != src_cell_id)) {
+        if (!commit_cur && (pending_mask != 0u || src_cell_id < 0 || cell_id != src_cell_id)) {
             commit_state();
         }
         if (T == 0) {

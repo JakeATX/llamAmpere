@@ -13202,7 +13202,8 @@ private:
                 bool draft_ahead_armed = false;
                 if (spec && ctx_dft && common_speculative_draft_ahead_enabled(spec.get()) &&
                         batch_phase == LLAMA_DECODE_PHASE_GENERATION && !ovl_win && !ckpt_armed && !handoff_on &&
-                        !ingraph_on && !spec_tree1seq && !params_base.speculative.grammar_forced &&
+                        !ingraph_on && !spec_tree1seq && (!spec_q4s_tree || common_nano_hybrid_tree_on()) &&
+                        !params_base.speculative.grammar_forced &&
                         !batch.has_embd() && slots.size() == 1 && !batch.view.tokens.empty()) {
                     const auto & slot = slots[0];
                     if (slot.state == SLOT_STATE_GENERATING && slot.can_speculate() && !slot.spec_draft.empty() &&

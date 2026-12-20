@@ -4591,11 +4591,12 @@ void llama_memory_recurrent_context::fill_gdp_tapefold_ctrl(int32_t * ctrl_out, 
         if (s == 0 && tree1seq_live(&ubatch)) {
             const uint32_t  n_cols = mem->tree1seq_live_cols(&ubatch);
             const int32_t * parent = mem->tree1seq_live_parent(&ubatch);
-            if (parent != nullptr && n_cols == cur_len && cur_len <= (uint32_t) GGML_GDP_TAPE_MAX_TOK) {
-                tree_ctrl |= GGML_GDP_TF_TREE_PARENT_BIT;
-                for (uint32_t tt = 1; tt < cur_len; ++tt) {
-                    tree_ctrl |= ((uint32_t) parent[tt] & 7u) << (GGML_GDP_TF_TREE_PARENT_SH + (tt - 1u) * 3u);
-                }
+            // Patch A: never run a live tree as a linear chain, never with commit_cur
+            GGML_ASSERT(!commit_cur && parent != nullptr && n_cols == cur_len &&
+                        cur_len <= (uint32_t) GGML_GDP_TAPE_MAX_TOK);
+            tree_ctrl |= GGML_GDP_TF_TREE_PARENT_BIT;
+            for (uint32_t tt = 1; tt < cur_len; ++tt) {
+                tree_ctrl |= ((uint32_t) parent[tt] & 7u) << (GGML_GDP_TF_TREE_PARENT_SH + (tt - 1u) * 3u);
             }
         }
 
@@ -4643,7 +4644,8 @@ const char * llama_memory_recurrent::tree1seq_unsupported() const {
         return "recurrent short-conv kernel size != 4";
     }
     if (gdp_tapefold && nano_hybrid_tree_on) {
-        return nullptr;
+        // Patch A: commit_cur (n_rs_seq == 0) would commit the last tree column's state
+        return n_rs_seq == 0 ? "tapefold hybrid tree needs n_rs_seq > 0" : nullptr;
     }
     const uint32_t n_layer = hparams.n_layer();
     for (uint32_t il = 0; il < n_layer; ++il) {
@@ -5230,7 +5232,9 @@ bool llama_memory_recurrent::tree1seq_commit(llama_context * lctx, llama_seq_id 
     }
 
     if (gdp_tapefold) {
-        if (seq < 0 || (size_t) seq >= gdp_tf.size() || !gdp_tf[seq].active || n > GGML_GDP_TAPE_MAX_TOK) {
+        // Patch B: verify the tapefold kernel ran this exact tree step
+        if (seq < 0 || (size_t) seq >= gdp_tf.size() || !gdp_tf[seq].active || n > GGML_GDP_TAPE_MAX_TOK ||
+                gdp_tf[seq].n_tokens != (uint32_t) t.parent.size()) {
             return false;
         }
         uint8_t mask = 0u;
