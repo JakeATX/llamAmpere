@@ -20,6 +20,16 @@ static bool nc_gdp_fused_requested() {
     return e != nullptr && e[0] != '\0' && strcmp(e, "0") != 0;
 }
 
+static bool nc_mtp_narrow_requested(const llm_graph_params & params) {
+    const auto & cp = params.cparams;
+    if (params.gtype != LLM_GRAPH_TYPE_DECODER_MTP || params.n_outputs != 0 || params.ubatch.n_tokens == 0 ||
+            cp.embeddings || cp.mtp_chain || cp.training || (cp.embeddings_nextn && !cp.embeddings_nextn_masked)) {
+        return false;
+    }
+    const char * e = getenv("LLAMA_NANO_MTP_NARROW");
+    return e && strcmp(e, "1") == 0;
+}
+
 // the rows of the indexer cache that this ubatch writes. The attention cache of an SJ-KVaRN context addresses its ring by
 // its own row numbers, so the indexer cache has its own index input (same as qwen4exp's k-pool store)
 class llm_graph_input_nc_idx : public llm_graph_input_i {
@@ -33,12 +43,14 @@ public:
 
     bool can_reuse(const llm_graph_params & params) override {
         mctx = static_cast<const llama_memory_hybrid_idx_context *>(params.mctx);
-        return k_idxs->ne[0] == params.ubatch.n_tokens && n_kv == mctx->get_idx()->get_n_kv();
+        return k_idxs->ne[0] == params.ubatch.n_tokens && n_kv == mctx->get_idx()->get_n_kv() &&
+                narrow_requested == nc_mtp_narrow_requested(params);
     }
 
     ggml_tensor * k_idxs = nullptr; // I64 [n_tokens]
     const llama_memory_hybrid_idx_context * mctx;
     uint32_t n_kv = 0;
+    bool narrow_requested = false;
 };
 
 void llama_model_nemochonk::load_arch_hparams(llama_model_loader & ml) {
@@ -702,24 +714,12 @@ llama_model_nemochonk::graph_mtp::graph_mtp(const llm_graph_params & params) :
     ggml_build_forward_expand(gf, inp_hyb->get_recr()->s_copy);
     auto * inp_idx = build_inp_nc_idx(mctx_hyb);
 
-    // fork (NANO-MTPNARROW, LLAMA_NANO_MTP_NARROW=1, default off): a decode with no output row is the catch-up of the
-    // verified rows (common/speculative.cpp process(): every row is added with logits off). Of its work only the
-    // attention K/V and the indexer key reach later calls: the queries, the indexer scores and their top-k sort, the
-    // attention output, the expert block, the head norm and the head are all discarded (n_outputs == 0, and the draft
-    // context's nextn rows are masked, so no hidden row is read back). Build the cache stores only. The stores are the
-    // same ops on the same inputs in the same order, so the cache contents, and every later draft, are unchanged.
-    // Same idea as qwen4exp's LLAMA_MTP_UPDATE_KV_ONLY. Conditions: no output and no reader of the hidden rows, the
-    // sparse path (n_kv > top-k: below it build_attn stores K/V itself) and no SJ-KVaRN cache (its rotation reads q).
-    const bool kv_only = [&] {
-        const char * env = getenv("LLAMA_NANO_MTP_NARROW");
-        if (env == nullptr || strcmp(env, "1") != 0) {
-            return false;
-        }
-        const auto * inp_attn = inp_hyb->get_attn();
-        return n_outputs == 0 && n_tokens > 0 && !cparams.embeddings && !cparams.mtp_chain && !cparams.training &&
-                (!cparams.embeddings_nextn || cparams.embeddings_nextn_masked) &&
-                inp_attn->mctx->get_n_kv() > hparams.indexer_top_k && inp_attn->self_sj_kvarn_desc == nullptr;
-    }();
+    // fork: only K/V and indexer keys survive a catch-up with no output or hidden-row reader.
+    // Dense attention stores its own K/V and SJ-KVaRN rotation needs q. Keep the flag in the per-width plan's reuse check.
+    inp_idx->narrow_requested = nc_mtp_narrow_requested(params);
+    const auto * inp_attn = inp_hyb->get_attn();
+    const bool kv_only = inp_idx->narrow_requested && inp_attn->mctx->get_n_kv() > hparams.indexer_top_k &&
+            inp_attn->self_sj_kvarn_desc == nullptr;
     if (kv_only) {
         static std::atomic_flag noted = ATOMIC_FLAG_INIT;
         if (!noted.test_and_set()) {

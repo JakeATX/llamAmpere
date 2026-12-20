@@ -2115,11 +2115,11 @@ static int test_nemochonk_mtp(const size_t seed, const float stdev) {
 }
 
 // [NANO-MTPNARROW] Compare the cache after each catch-up, before a draft can overwrite a row or top-k can hide a changed key.
-static void nanonarrow_setenv(const char * v) {
+static int nanonarrow_setenv(const char * v) {
 #ifdef _WIN32
-    _putenv_s("LLAMA_NANO_MTP_NARROW", v);
+    return _putenv_s("LLAMA_NANO_MTP_NARROW", v ? v : "");
 #else
-    setenv("LLAMA_NANO_MTP_NARROW", v, 1);
+    return v ? setenv("LLAMA_NANO_MTP_NARROW", v, 1) : unsetenv("LLAMA_NANO_MTP_NARROW");
 #endif
 }
 
@@ -2142,6 +2142,13 @@ static bool nanonarrow_cb(struct ggml_tensor * t, bool ask, void * user_data) {
 }
 
 static int test_nemochonk_mtp_narrow(const size_t seed, const float stdev) {
+    const char * env = std::getenv("LLAMA_NANO_MTP_NARROW");
+    struct restore_env {
+        bool present;
+        std::string value;
+        ~restore_env() { GGML_ASSERT(nanonarrow_setenv(present ? value.c_str() : nullptr) == 0); }
+    } restore { env != nullptr, env ? env : "" };
+
     const llm_arch arch = LLM_ARCH_NEMOCHONK;
     gguf_context_ptr gguf_ctx = get_gguf_ctx(arch, true);
     {
@@ -2195,9 +2202,9 @@ static int test_nemochonk_mtp_narrow(const size_t seed, const float stdev) {
     };
 
     // nextn: 0 = masked (as common/speculative.cpp sets the draft context), 1 = unmasked reader, 2 = not requested
-    auto run = [&](const char * flag, int nextn) {
+    auto run = [&](const char * flag, int nextn, bool toggle = false) {
         result out;
-        nanonarrow_setenv(flag);
+        GGML_ASSERT(nanonarrow_setenv(flag) == 0);
         nanonarrow_cb_state st;
         llama_context_params dp = cp;
         dp.ctx_type = LLAMA_CONTEXT_TYPE_MTP;
@@ -2239,6 +2246,21 @@ static int test_nemochonk_mtp_narrow(const size_t seed, const float stdev) {
                 }
             }
         };
+        if (toggle) {
+            // Once the recurrent input layout settles, successive rows can reuse the same catch-up plan.
+            decode(0, 1, false);
+            for (uint32_t i = 1; i <= 3; ++i) {
+                const bool narrow = i == 2;
+                GGML_ASSERT(nanonarrow_setenv(narrow ? "1" : "0") == 0);
+                const auto before = st.n_score;
+                decode(i, 1, false);
+                if ((st.n_score == before) != narrow) {
+                    throw std::runtime_error("MTP catch-up reused the wrong graph after a flag change");
+                }
+            }
+            return out;
+        }
+
         // M1 advances by one row on rejection and two on acceptance.
         decode(0, 4, false);
         for (uint32_t i = 4, cnt = 1; i + cnt < n; cnt = 3 - cnt) {
@@ -2269,7 +2291,7 @@ static int test_nemochonk_mtp_narrow(const size_t seed, const float stdev) {
                 nextn_name[nextn], off.logits.size()/n_vocab, same ? "yes" : "NO", off.states.size(), same_cache ? "yes" : "NO", off.n_attn, on.n_attn, ok ? "OK" : "FAIL");
         rc |= !ok;
     }
-    nanonarrow_setenv("0");
+    run("0", 0, true);
     return rc;
 }
 
