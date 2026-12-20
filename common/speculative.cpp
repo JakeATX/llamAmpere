@@ -5351,6 +5351,10 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
                 break;
             }
         }
+        if (xbyte && any_drafting && xb[0].pend) {
+            // fork: XBYTE can stop based on a sampled token. Discarding that prefix on n_min would bias p/q verification.
+            dparams[0].n_min = 0;
+        }
         const bool pipestop_round = pipestop_on && !cdepth;
         const auto & ps_cfg = common_q4s_pipestop::cfg();
 
