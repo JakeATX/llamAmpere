@@ -215,6 +215,7 @@
 #include "ggml-cuda/inkrouter.cuh"
 #include "ggml-cuda/router-f32.cuh"
 #include "ggml-cuda/moe-reduce-par.cuh"
+#include "ggml-cuda/moe-router-epilogue.cuh"
 #include "ggml-cuda/router-union.cuh"
 #include "ggml-cuda/q8a16.cuh"
 #include "ggml-cuda/q8tc-wide.cuh"
@@ -21612,6 +21613,38 @@ static int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph 
         }
     }
 
+    // [ROUTER_EPILOGUE_FUSE] (moe-router-epilogue.cuh, GGML_CUDA_ROUTER_EPILOGUE_FUSE=1, default off):
+    // single-launch fused sigmoid-MoE router epilogue (supports with/without exp_probs_b, bias_on_logits, cache_prior, norm, scale).
+    if (cgraph->nodes[i]->op == GGML_OP_UNARY && ggml_cuda_router_epilogue_fuse_enabled()) {
+        ggml_cuda_router_epilogue_match rem;
+        if (ggml_cuda_match_router_epilogue(cgraph, i, rem) > 0) {
+            const bool local_ok =
+                ggml_cuda_nano_is_local(*cuda_ctx, rem.logits) &&
+                ggml_cuda_nano_is_local(*cuda_ctx, rem.ids) &&
+                ggml_cuda_nano_is_local(*cuda_ctx, rem.weights) &&
+                (!rem.bias        || ggml_cuda_nano_is_local(*cuda_ctx, rem.bias)) &&
+                (!rem.prior_b     || ggml_cuda_nano_is_local(*cuda_ctx, rem.prior_b)) &&
+                (!rem.prior_scale || ggml_cuda_nano_is_local(*cuda_ctx, rem.prior_scale));
+            const auto aligned4 = [](const ggml_tensor * t) {
+                return !t || ((uintptr_t) t->data % sizeof(float)) == 0;
+            };
+            const bool align_ok =
+                aligned4(rem.logits) && aligned4(rem.ids) && aligned4(rem.weights) &&
+                aligned4(rem.bias) && aligned4(rem.prior_b) && aligned4(rem.prior_scale);
+            const bool no_alias =
+                !ink_overlap(rem.ids, rem.weights) &&
+                !ink_overlap(rem.ids->view_src, rem.weights) &&
+                (!rem.bias        || (!ink_overlap(rem.ids, rem.bias)        && !ink_overlap(rem.weights, rem.bias))) &&
+                (!rem.prior_b     || (!ink_overlap(rem.ids, rem.prior_b)     && !ink_overlap(rem.weights, rem.prior_b))) &&
+                (!rem.prior_scale || (!ink_overlap(rem.ids, rem.prior_scale) && !ink_overlap(rem.weights, rem.prior_scale))) &&
+                ggml_cuda_check_fusion_memory_ranges(cgraph, i, rem.n_nodes, rem.out_nodes, 2, /*is_topk_moe=*/true);
+            if (local_ok && align_ok && no_alias) {
+                ggml_cuda_op_router_epilogue(*cuda_ctx, rem);
+                return rem.n_nodes - 1;
+            }
+        }
+    }
+
     //topk-moe
     if (cgraph->nodes[i]->op == GGML_OP_UNARY || cgraph->nodes[i]->op == GGML_OP_SOFT_MAX ||
             cgraph->nodes[i]->op == GGML_OP_ARGSORT) {
@@ -26531,6 +26564,15 @@ static void ggml_backend_cuda_graph_optimize(ggml_backend_t backend, ggml_cgraph
                     }
                 }
                 i += match.node_count - 1;
+            }
+
+            if (cgraph->nodes[i]->op == GGML_OP_UNARY && ggml_cuda_router_epilogue_fuse_enabled()) {
+                ggml_cuda_router_epilogue_match rem;
+                if (ggml_cuda_match_router_epilogue(cgraph, i, rem) > 0) {
+                    add_alloc_deps(i, i + rem.n_nodes - 1);
+                    i += rem.n_nodes - 1;
+                    continue;
+                }
             }
 
             if (cgraph->nodes[i]->op == GGML_OP_UNARY || cgraph->nodes[i]->op == GGML_OP_SOFT_MAX ||
