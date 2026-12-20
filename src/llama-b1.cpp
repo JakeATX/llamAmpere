@@ -768,7 +768,9 @@ bool llama_b1::begin(const std::vector<uint32_t> & ub_tokens, uint32_t group_ub_
     ggml_backend_dev_memory(dev, &free_mem, &total_mem);
     // deepseek41 runs the packed experts as grouped GEMMs only (no per-expert pieces, so no 4 GiB piece floor)
     const bool ffn_grouped_only = model.arch == LLM_ARCH_DEEPSEEK41;
-    size_t phase_scratch = ffn_requested && !ffn_grouped_only ? (size_t) 4096 << 20 : 0;
+    // LLAMA_B1_PHASE_SCRATCH_MIB: the per-expert piece floor of the packed FFN (default 4096 MiB)
+    size_t phase_scratch = ffn_requested && !ffn_grouped_only ?
+        (size_t) std::max<int64_t>(0, b1_env_int("LLAMA_B1_PHASE_SCRATCH_MIB", 4096)) << 20 : 0;
     if (ffn_requested && (ffn_grouped_only || b1_env_int("LLAMA_B1_FFN_MMID", 1) != 0)) {
         const size_t rows = (size_t) std::clamp<int64_t>(b1_env_int("LLAMA_B1_FFN_ROUTED_ROWS", 32768), 8192, 65536);
         uint32_t hidden = 0;
