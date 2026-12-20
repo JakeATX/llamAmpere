@@ -595,6 +595,7 @@ public:
     uint32_t sj_kvarn_strm_min = UINT32_MAX;
     int64_t  sj_kvarn_s0_strm  = 0;
     bool skip_unused = false; // fork: KV-only device-input graphs do not consume attention geometry
+    bool skip_kq_mask = false; // LLAMA_MTP_DRAFT_AHEAD: device-filled F16 mask supplied directly by GPU prep kernel
     bool tree1seq_live = false; // TREE1SEQ (N5): live tree ubatch (keeps chain and tree graphs distinct)
 
     // LSA probe (llama-lsa.h): F32 [n_kv, 1] position of each KV cell (1e9 for empty cells) and F32 [1, n_tokens]
@@ -1514,6 +1515,14 @@ struct llm_graph_params {
     // [NANO-SHORTLIST] zero-copy prefix slice [0, draft_vocab_ids->ne[0]) of this head tensor via ggml_view_2d, or nullptr
     const ggml_tensor * draft_vocab_prefix_src = nullptr;
 
+    // GPU Tail Speculative Draft-Ahead (LLAMA_MTP_DRAFT_AHEAD=1): persistent private GPU scratch
+    // base tensors populated by k_mtp_ahead_prep + k_mtp_ahead_fill_mask on the draft stream.
+    bool          mtp_ahead_active = false;
+    ggml_tensor * mtp_ahead_tokens = nullptr; // I32 [max_rows] on GPU (used when tok_embd is on GPU)
+    ggml_tensor * mtp_ahead_embd   = nullptr; // F32 [n_embd, max_rows] on GPU (used when tok_embd is host-pinned)
+    ggml_tensor * mtp_ahead_h      = nullptr; // F32 [n_embd, max_rows] on GPU
+    ggml_tensor * mtp_ahead_mask   = nullptr; // F16 [mask_n_kv_cap, max_rows] on GPU
+
 
     // return true if the "other" params would result in a graph with the same topology as with the current params
     //   having the same topology allows us to reuse the graph in some cases
@@ -1620,6 +1629,14 @@ struct llm_graph_params {
         }
 
         if (mtp_tok_row != other.mtp_tok_row) {
+            return false;
+        }
+
+        if (mtp_ahead_active != other.mtp_ahead_active ||
+            mtp_ahead_tokens != other.mtp_ahead_tokens ||
+            mtp_ahead_embd   != other.mtp_ahead_embd   ||
+            mtp_ahead_h      != other.mtp_ahead_h      ||
+            mtp_ahead_mask   != other.mtp_ahead_mask) {
             return false;
         }
 
@@ -1806,6 +1823,7 @@ public:
 
     std::vector<llm_graph_input_ptr> inputs;
     bool mtp_device_input = false; // fork: device-input and host-input allocations cannot share a graph
+    bool mtp_ahead_input  = false; // LLAMA_MTP_DRAFT_AHEAD: draft-ahead scratch graph cannot share with normal draft
     bool mtp_mixed_kvonly = false; // [MTPKVC] this graph ran the mixed catch-up K/V-only + output-only MTP path
     std::vector<std::pair<int32_t, ggml_tensor *>> moe_verify_routes;
     bool    moe_verify_emitted         = false; // Blocker #6: true iff this graph emitted at least one EXACT_VERIFY node

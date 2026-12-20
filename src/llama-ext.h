@@ -157,6 +157,23 @@ LLAMA_API bool llama_ple_hint_needed(const struct llama_context * target);
 LLAMA_API void llama_ple_refresh_prefetch_budget(const struct llama_model * model);
 // steps run, steps queued ahead of their token, queued steps released unused; false if off or stopped by a timeout
 LLAMA_API bool llama_mtp_pipe_stats(struct llama_context * draft, uint64_t * n_steps, uint64_t * n_deferred, uint64_t * n_cancel);
+// GPU Tail Speculative Draft-Ahead (LLAMA_MTP_DRAFT_AHEAD=1, default OFF):
+// Chains a 1-CTA GPU prep kernel + MTP draft step 0 directly behind target GPU verification on the draft stream
+// (strictly in private scratch; never mutates committed KV cache or recurrent states), overlapping verify->host
+// bookkeeping with the next cycle's MTP forward pass.
+LLAMA_API bool llama_mtp_ahead_init(struct llama_context * draft, struct llama_context * target);
+LLAMA_API bool llama_mtp_ahead_is_enabled(const struct llama_context * draft);
+LLAMA_API bool llama_mtp_ahead_arm_verify(struct llama_context * target, llama_seq_id seq_id, llama_pos base_pos,
+        llama_token tok_0, const llama_token * draft_ids, int32_t n_draft);
+LLAMA_API bool llama_mtp_ahead_launch(struct llama_context * draft, struct llama_context * target, const float * host_carry_h);
+LLAMA_API bool llama_mtp_ahead_in_flight(const struct llama_context * draft);
+LLAMA_API bool llama_mtp_ahead_try_consume(struct llama_context * draft, llama_seq_id seq_id,
+        int32_t actual_accepted, llama_token actual_anchor, llama_pos actual_draft_pos,
+        int32_t n_cap, bool single_slot, bool stopped_or_eos, bool prefill_interrupted,
+        bool grammar_or_mask_changed, bool vocab_or_sampler_changed, int32_t * out_sample_idx);
+LLAMA_API void llama_mtp_ahead_discard(struct llama_context * draft, int32_t miss_reason);
+LLAMA_API void llama_mtp_ahead_invalidate_carry(struct llama_context * draft);
+LLAMA_API void llama_mtp_ahead_log_stats(const struct llama_context * draft, bool force);
 // [SPLITOVL] LLAMA_SPLIT_OVERLAP=1 (default off): overlapped verify windows under -sm layer on 2+ cards.
 // init returns false (and changes nothing) unless the flag is set, the model is layer split over 2+ devices, the
 // scheduler is pipeline parallel and no backend sampler is attached. split_overlap_decode decodes into output slot

@@ -1042,6 +1042,32 @@ bool llama_memory_hybrid_idx::tree1seq_commit(llama_context * lctx, llama_seq_id
     return ok_attn;
 }
 
+bool llama_memory_hybrid_idx::ahead_can_stage(llama_seq_id seq_id, llama_pos base_pos, int32_t n_extra) const {
+    if (!get_mem_attn() || !get_mem_attn()->ahead_can_stage(seq_id, base_pos, n_extra)) {
+        return false;
+    }
+    if (mem_idx && !mem_idx->ahead_can_stage(seq_id, base_pos, n_extra)) {
+        return false;
+    }
+    return true;
+}
+
+bool llama_memory_hybrid_idx::ahead_commit_rows(llama_seq_id seq_id, llama_pos base_pos, int32_t n_keep_catchup,
+        int32_t scratch_cell, bool keep_draft_row, llama_context * lctx) {
+    const int32_t total = n_keep_catchup + (keep_draft_row ? 1 : 0);
+    if (!ahead_can_stage(seq_id, base_pos, total)) {
+        return false;
+    }
+    const bool ok_attn = get_mem_attn()->ahead_commit_rows(seq_id, base_pos, n_keep_catchup, scratch_cell, keep_draft_row, lctx);
+    if (!ok_attn) {
+        return false;
+    }
+    if (mem_idx) {
+        return mem_idx->ahead_commit_rows(seq_id, base_pos, n_keep_catchup, scratch_cell, keep_draft_row, lctx);
+    }
+    return true;
+}
+
 llama_kv_cache * llama_memory_hybrid_idx::get_mem_idx() const {
     return mem_idx.get();
 }

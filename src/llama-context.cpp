@@ -3604,6 +3604,23 @@ llama_context::~llama_context() {
                 (unsigned long long) mtp_pipe.n_steps, (unsigned long long) mtp_pipe.n_deferred,
                 (unsigned long long) mtp_pipe.n_cancel, mtp_pipe.failed ? ", stopped after a timeout" : "");
     }
+    if (mtp_ahead.enabled) {
+        if (mtp_ahead.in_flight) {
+            mtp_ahead_discard(GGML_MTP_AHEAD_MISS_STOP_OR_EOS);
+        }
+        if (sched) {
+            ggml_backend_sched_synchronize(sched.get());
+        }
+        mtp_ahead_log_stats(/*force=*/ true);
+        if (mtp_ahead.tgt && mtp_ahead.tgt->mtp_ahead_src.dft_peer == this) {
+            mtp_ahead.tgt->mtp_ahead_src.dft_peer = nullptr;
+        }
+        if (mtp_ahead.tok_embd_pinned && mtp_ahead.unpin_fn && mtp_ahead.pinned_tok_ptr) {
+            mtp_ahead.unpin_fn(mtp_ahead.pinned_tok_ptr);
+            mtp_ahead.tok_embd_pinned = false;
+            mtp_ahead.pinned_tok_ptr  = nullptr;
+        }
+    }
     perf_print_gdn_state_dst(__func__);
     if (n_mtp_mixed_evals > 0 || n_mtp_mixed_builds > 0) {
         LLAMA_LOG_WARN("[MTPKVC] mixed MTP graph summary: builds=%llu, evals=%llu, catchup_rows=%llu, output_rows=%llu\n",
@@ -3624,7 +3641,20 @@ llama_context::~llama_context() {
         auto & clients = mtp_scratch_target->mtp_scratch_clients;
         clients.erase(std::remove(clients.begin(), clients.end(), this), clients.end());
     }
+    if (mtp_ahead_src.dft_peer != nullptr) {
+        if (mtp_ahead_src.dft_peer->mtp_ahead.in_flight) {
+            mtp_ahead_src.dft_peer->mtp_ahead_discard(GGML_MTP_AHEAD_MISS_STOP_OR_EOS);
+        }
+        if (mtp_ahead_src.dft_peer->mtp_ahead.tgt == this) {
+            mtp_ahead_src.dft_peer->mtp_ahead.tgt     = nullptr;
+            mtp_ahead_src.dft_peer->mtp_ahead.enabled = false;
+        }
+        mtp_ahead_src.dft_peer = nullptr;
+    }
     if (compute_peer != nullptr) {
+        if (compute_peer->mtp_ahead.in_flight) {
+            compute_peer->mtp_ahead_discard(GGML_MTP_AHEAD_MISS_STOP_OR_EOS);
+        }
         vram_ledger_detach_peer();
         compute_peer->synchronize();
         if (compute_peer->sched) { ggml_backend_sched_set_donor(compute_peer->sched.get(), nullptr); }
@@ -6099,6 +6129,9 @@ void llama_context::synchronize_impl(bool drain_d1) {
     LLAMA_HOSTPROF_SCOPE(model.arch == LLM_ARCH_DFLASH ? "dft.sync" : "tgt.sync");
     ckpt_async_finish(); // [CKPTASYNC]
 
+    if (mtp_ahead.in_flight && !mtp_ahead.active && mtp_ahead.ev_done) {
+        ggml_backend_event_synchronize(mtp_ahead.ev_done.get());
+    }
     if (mtp_pipe.pending) {
         // [RTPORT] the newest step waits on the card for its token: wait only for the step before it
         if (mtp_pipe.seq > 1) {
@@ -9413,6 +9446,606 @@ bool llama_mtp_pipe_stats(llama_context * draft, uint64_t * n_steps, uint64_t * 
     return draft->mtp_pipe_stats(n_steps, n_deferred, n_cancel);
 }
 
+// GPU Tail Speculative Draft-Ahead (LLAMA_MTP_DRAFT_AHEAD=1, default OFF).
+bool llama_context::mtp_ahead_init(llama_context & target) {
+    if (!ggml_mtp_draft_ahead_enabled()) {
+        return false;
+    }
+    auto & ah = mtp_ahead;
+    if (ah.enabled && !ah.failed) {
+        return true;
+    }
+    const char * upload_env = getenv("GGML_SCHED_UPLOAD_KERNEL");
+    if (upload_env && atoi(upload_env) == 0) {
+        LLAMA_LOG_WARN("%s: [DRAFT-AHEAD] disabled because GGML_SCHED_UPLOAD_KERNEL=0\n", __func__);
+        return false;
+    }
+    if (model.arch != LLM_ARCH_NEMOCHONK || target.model.arch != LLM_ARCH_NEMOCHONK ||
+            model.hparams.n_layer_nextn != 1 || model.hparams.n_embd_nextn() == 0 ||
+            model.no_alloc() || target.model.no_alloc() ||
+            model.n_devices() != 1 || target.model.n_devices() != 1 ||
+            model.split_mode() == LLAMA_SPLIT_MODE_TENSOR || target.model.split_mode() == LLAMA_SPLIT_MODE_TENSOR ||
+            cparams.ctx_type != LLAMA_CONTEXT_TYPE_MTP || target.cparams.ctx_type != LLAMA_CONTEXT_TYPE_DEFAULT ||
+            cparams.n_seq_max != 1 || cparams.training || cparams.embeddings ||
+            !cparams.embeddings_nextn || !cparams.embeddings_nextn_masked || cparams.mtp_chain ||
+            cparams.pooling_type != LLAMA_POOLING_TYPE_NONE ||
+            !model.tok_embd || !model.tok_embd->buffer || !model.tok_embd->data ||
+            dynamic_cast<llama_memory_hybrid_idx *>(memory.get()) == nullptr) {
+        return false;
+    }
+
+    ggml_backend_dev_t dev_dft = model.dev_output();
+    ggml_backend_dev_t dev_tgt = target.model.dev_output();
+    if (!dev_dft || dev_dft != dev_tgt || ggml_backend_dev_type(dev_dft) != GGML_BACKEND_DEVICE_TYPE_GPU) {
+        return false;
+    }
+    ggml_backend_t be_dft = backend_from_dev(dev_dft);
+    ggml_backend_t be_tgt = target.backend_from_dev(dev_tgt);
+    if (!be_dft || !be_tgt) {
+        return false;
+    }
+    ggml_backend_reg_t reg = ggml_backend_dev_backend_reg(dev_dft);
+    if (!reg || strcmp(ggml_backend_reg_name(reg), "CUDA") != 0) {
+        return false;
+    }
+
+    ah.prep_fn = (decltype(ah.prep_fn)) ggml_backend_reg_get_proc_address(reg, "ggml_backend_cuda_mtp_draft_ahead_prep");
+    ah.upload_small = (decltype(ah.upload_small)) ggml_backend_reg_get_proc_address(reg, "ggml_backend_cuda_upload_host_small");
+    if (!ah.prep_fn) {
+        return false;
+    }
+
+    const bool tok_is_host = ggml_backend_buffer_is_host(model.tok_embd->buffer);
+    bool has_gather = false;
+    if (tok_is_host) {
+        const ggml_type ttype = model.tok_embd->type;
+        if (ttype != GGML_TYPE_F32 && ttype != GGML_TYPE_F16 && ttype != GGML_TYPE_BF16 && ttype != GGML_TYPE_Q8_0) {
+            LLAMA_LOG_WARN("%s: [DRAFT-AHEAD] disabled: host tok_embd type %s unsupported for GPU gather\n",
+                    __func__, ggml_type_name(ttype));
+            return false;
+        }
+        auto pin_contains = (bool (*)(const void *, size_t)) ggml_backend_reg_get_proc_address(reg, "ggml_backend_cuda_host_pin_contains");
+        auto pin_ro       = (bool (*)(void *, size_t)) ggml_backend_reg_get_proc_address(reg, "ggml_backend_cuda_host_pin_ro");
+        ah.unpin_fn       = (void (*)(void *)) ggml_backend_reg_get_proc_address(reg, "ggml_backend_cuda_host_unpin");
+        const size_t tok_bytes = ggml_nbytes(model.tok_embd);
+        if (!pin_contains || !pin_contains(model.tok_embd->data, tok_bytes)) {
+            if (!pin_ro || !pin_ro(model.tok_embd->data, tok_bytes)) {
+                LLAMA_LOG_WARN("%s: [DRAFT-AHEAD] disabled: could not map/pin host tok_embd (%.1f MiB)\n",
+                        __func__, tok_bytes / 1048576.0);
+                return false;
+            }
+            ah.tok_embd_pinned = true;
+            ah.pinned_tok_ptr  = model.tok_embd->data;
+        }
+        has_gather = true;
+    }
+
+    const int64_t n_embd_h   = model.hparams.n_embd_nextn();
+    const int64_t n_embd_inp = model.hparams.n_embd_inp();
+    ggml_backend_buffer_type_t dev_buft  = ggml_backend_get_default_buffer_type(be_dft);
+    ggml_backend_buffer_type_t host_buft = ggml_backend_dev_host_buffer_type(dev_dft);
+    if (!dev_buft || !host_buft) {
+        return false;
+    }
+
+    // Allocate target-side verify capture scratch + verify-done CUDA event once.
+    auto & src = target.mtp_ahead_src;
+    if (!src.t_verify_ids) {
+        src.ctx.reset(ggml_init({ ggml_tensor_overhead() * 4, nullptr, true }));
+        if (!src.ctx) {
+            return false;
+        }
+        src.t_verify_ids = ggml_new_tensor_1d(src.ctx.get(), GGML_TYPE_I32, GGML_MTP_AHEAD_MAX_DRAFT + 1);
+        src.t_verify_h   = ggml_new_tensor_2d(src.ctx.get(), GGML_TYPE_F32, n_embd_h, GGML_MTP_AHEAD_MAX_DRAFT + 1);
+        ggml_set_name(src.t_verify_ids, "mtp_ahead_verify_ids");
+        ggml_set_name(src.t_verify_h,   "mtp_ahead_verify_h");
+        src.buf.reset(ggml_backend_alloc_ctx_tensors_from_buft(src.ctx.get(), ggml_backend_get_default_buffer_type(be_tgt)));
+        src.ev_verify_done.reset(ggml_backend_event_new(dev_tgt));
+        if (!src.buf || !src.ev_verify_done) {
+            src.t_verify_ids = nullptr;
+            src.t_verify_h   = nullptr;
+            src.buf.reset();
+            src.ctx.reset();
+            return false;
+        }
+        src.backend = be_tgt;
+    }
+
+    // Allocate draft-side private scratch tensors + pinned meta + completion event.
+    ah.ctx_scratch.reset(ggml_init({ ggml_tensor_overhead() * 8, nullptr, true }));
+    if (!ah.ctx_scratch) {
+        return false;
+    }
+    ah.t_tokens   = ggml_new_tensor_1d(ah.ctx_scratch.get(), GGML_TYPE_I32, GGML_MTP_AHEAD_MAX_ROWS);
+    ah.t_embd     = has_gather ? ggml_new_tensor_2d(ah.ctx_scratch.get(), GGML_TYPE_F32, n_embd_inp, GGML_MTP_AHEAD_MAX_ROWS) : nullptr;
+    ah.t_h        = ggml_new_tensor_2d(ah.ctx_scratch.get(), GGML_TYPE_F32, n_embd_h, GGML_MTP_AHEAD_MAX_ROWS);
+    ah.t_carry_h  = ggml_new_tensor_1d(ah.ctx_scratch.get(), GGML_TYPE_F32, n_embd_h);
+    ah.t_meta_dev = ggml_new_tensor_1d(ah.ctx_scratch.get(), GGML_TYPE_I32, (int64_t) (sizeof(ggml_mtp_ahead_meta) / sizeof(int32_t)));
+    ggml_set_name(ah.t_tokens,   "mtp_ahead_tokens");
+    if (ah.t_embd) { ggml_set_name(ah.t_embd, "mtp_ahead_embd"); }
+    ggml_set_name(ah.t_h,        "mtp_ahead_h");
+    ggml_set_name(ah.t_carry_h,  "mtp_ahead_carry_h");
+    ggml_set_name(ah.t_meta_dev, "mtp_ahead_meta");
+    ah.buf_scratch.reset(ggml_backend_alloc_ctx_tensors_from_buft(ah.ctx_scratch.get(), dev_buft));
+    ah.buf_meta_host.reset(ggml_backend_buft_alloc_buffer(host_buft, sizeof(ggml_mtp_ahead_meta)));
+    ah.ev_done.reset(ggml_backend_event_new(dev_dft));
+    if (!ah.buf_scratch || !ah.buf_meta_host || !ah.ev_done) {
+        ah.buf_scratch.reset();
+        ah.buf_meta_host.reset();
+        ah.ctx_scratch.reset();
+        ah.t_tokens = ah.t_embd = ah.t_h = ah.t_carry_h = ah.t_meta_dev = nullptr;
+        return false;
+    }
+    ah.h_meta_pinned = (ggml_mtp_ahead_meta *) ggml_backend_buffer_get_base(ah.buf_meta_host.get());
+    std::memset(ah.h_meta_pinned, 0, sizeof(ggml_mtp_ahead_meta));
+
+    ah.tgt             = &target;
+    src.dft_peer       = this;
+    ah.backend         = be_dft;
+    ah.has_embd_gather = has_gather;
+    ah.tok_embd_host   = tok_is_host;
+    ah.carry_h_valid   = false;
+    ah.in_flight       = false;
+    ah.active          = false;
+    ah.failed          = false;
+    ah.enabled         = true;
+
+    const auto * mem_hyb = static_cast<const llama_memory_hybrid_idx *>(memory.get());
+    const bool is_sj = mem_hyb->get_mem_attn() && mem_hyb->get_mem_attn()->is_sj_kvarn();
+    LLAMA_LOG_WARN("%s: [DRAFT-AHEAD] enabled (LLAMA_MTP_DRAFT_AHEAD=1): GPU tail speculative draft-ahead active "
+            "(arch=nemochonk, tok_embd=%s, sj_kvarn=%d, n_embd=%lld, scratch=%.3f MiB)\n",
+            __func__, tok_is_host ? "host-pinned" : "gpu", is_sj ? 1 : 0, (long long) n_embd_h,
+            (ggml_backend_buffer_get_size(ah.buf_scratch.get()) + ggml_backend_buffer_get_size(src.buf.get())) / 1048576.0);
+    return true;
+}
+
+bool llama_context::mtp_ahead_arm_verify(llama_seq_id seq_id, llama_pos base_pos, llama_token tok_0,
+        const llama_token * draft_ids, int32_t n_draft) {
+    auto & src = mtp_ahead_src;
+    src.armed_next_decode = false;
+    src.captured          = false;
+    if (!src.t_verify_ids || !src.t_verify_h || !src.ev_verify_done || !src.backend ||
+            seq_id != 0 || base_pos < 0 || !draft_ids || n_draft < 1 || n_draft > GGML_MTP_AHEAD_MAX_DRAFT) {
+        return false;
+    }
+    src.seq_id   = seq_id;
+    src.base_pos = base_pos;
+    src.tok_0    = tok_0;
+    src.n_draft  = n_draft;
+    for (int32_t j = 0; j < n_draft; ++j) {
+        src.draft_ids[j] = draft_ids[j];
+    }
+    src.armed_next_decode = true;
+    return true;
+}
+
+void llama_context::mtp_ahead_capture_verify(const llm_graph_result * res, const llama_ubatch & ubatch,
+        ggml_tensor * t_h_nextn, bool write_h_nextn) {
+    auto & src = mtp_ahead_src;
+    src.captured = false;
+    if (!src.armed_next_decode || !res || !src.t_verify_ids || !src.t_verify_h || !src.ev_verify_done || !src.backend) {
+        return;
+    }
+    const int32_t n_verify = src.n_draft + 1;
+    if (ubatch.n_seqs_unq != 1 || ubatch.seq_id_unq[0] != src.seq_id ||
+            (int32_t) ubatch.n_tokens != n_verify || ubatch.pos == nullptr || ubatch.output == nullptr) {
+        return;
+    }
+    for (int32_t j = 0; j < n_verify; ++j) {
+        if (ubatch.pos[j] != src.base_pos + j || ubatch.output[j] == 0) {
+            return;
+        }
+    }
+
+    ggml_tensor * t_vids = res->t_greedy_rows;
+    if (!t_vids) {
+        const auto it = res->t_sampled_rows.find(src.seq_id);
+        if (it != res->t_sampled_rows.end()) {
+            t_vids = it->second;
+        }
+    }
+    if (!t_vids || t_vids->type != GGML_TYPE_I32 || !ggml_is_contiguous(t_vids) ||
+            ggml_nelements(t_vids) < n_verify) {
+        static std::atomic<bool> logged_no_gv{false};
+        if (!logged_no_gv.exchange(true)) {
+            LLAMA_LOG_WARN("%s: [DRAFT-AHEAD] waiting for GPU-side verify IDs (set LLAMA_MTP_GPU_VERIFY=1 or greedy)\n", __func__);
+        }
+        return;
+    }
+    ggml_tensor * t_h_src = (write_h_nextn && h_nextn_dev != nullptr) ? h_nextn_dev : t_h_nextn;
+    if (!t_h_src || t_h_src->type != GGML_TYPE_F32 || !ggml_is_contiguous(t_h_src) ||
+            t_h_src->ne[0] != src.t_verify_h->ne[0] || t_h_src->ne[1] < n_verify) {
+        return;
+    }
+
+    ggml_backend_t be_vids = ggml_backend_sched_get_tensor_backend(sched.get(), t_vids);
+    ggml_backend_t be_h    = (write_h_nextn && h_nextn_dev != nullptr)
+            ? h_nextn_backend
+            : ggml_backend_sched_get_tensor_backend(sched.get(), t_h_src);
+    if (be_vids != src.backend || be_h != src.backend) {
+        return;
+    }
+
+    ggml_tensor vids_s = *t_vids;
+    vids_s.view_src = nullptr;
+    vids_s.ne[0] = n_verify; vids_s.ne[1] = 1; vids_s.ne[2] = 1; vids_s.ne[3] = 1;
+    vids_s.nb[1] = (size_t) n_verify * sizeof(int32_t); vids_s.nb[2] = vids_s.nb[1]; vids_s.nb[3] = vids_s.nb[1];
+
+    ggml_tensor vids_d = *src.t_verify_ids;
+    vids_d.view_src = nullptr;
+    vids_d.ne[0] = n_verify; vids_d.ne[1] = 1; vids_d.ne[2] = 1; vids_d.ne[3] = 1;
+    vids_d.nb[1] = (size_t) n_verify * sizeof(int32_t); vids_d.nb[2] = vids_d.nb[1]; vids_d.nb[3] = vids_d.nb[1];
+
+    ggml_tensor h_s = *t_h_src;
+    h_s.view_src = nullptr;
+    h_s.ne[1] = n_verify; h_s.ne[2] = 1; h_s.ne[3] = 1;
+    h_s.nb[2] = h_s.nb[1] * (size_t) n_verify; h_s.nb[3] = h_s.nb[2];
+
+    ggml_tensor h_d = *src.t_verify_h;
+    h_d.view_src = nullptr;
+    h_d.ne[1] = n_verify; h_d.ne[2] = 1; h_d.ne[3] = 1;
+    h_d.nb[2] = h_d.nb[1] * (size_t) n_verify; h_d.nb[3] = h_d.nb[2];
+
+    ggml_backend_tensor_copy_async(src.backend, src.backend, &vids_s, &vids_d);
+    ggml_backend_tensor_copy_async(src.backend, src.backend, &h_s,    &h_d);
+    ggml_backend_event_record(src.ev_verify_done.get(), src.backend);
+    src.captured = true;
+}
+
+bool llama_context::mtp_ahead_ensure_mask(const llama_memory_context_i * mctx) {
+    auto & ah = mtp_ahead;
+    const auto * mctx_hyb = dynamic_cast<const llama_memory_hybrid_idx_context *>(mctx);
+    if (!mctx_hyb || !mctx_hyb->get_attn() || !ah.backend) {
+        return false;
+    }
+    const int32_t need_n_kv = (int32_t) mctx_hyb->get_attn()->get_n_kv();
+    if (need_n_kv <= 0) {
+        return false;
+    }
+    if (ah.t_mask && ah.mask_n_kv_cap >= need_n_kv) {
+        return true;
+    }
+    if (ah.in_flight && ah.ev_done) {
+        ggml_backend_event_synchronize(ah.ev_done.get());
+    }
+    const int32_t new_cap = (int32_t) GGML_PAD((uint32_t) (need_n_kv + 4096), 4096u);
+    ggml_context_ptr new_ctx(ggml_init({ ggml_tensor_overhead() * 2, nullptr, true }));
+    if (!new_ctx) {
+        return false;
+    }
+    ggml_tensor * new_mask = ggml_new_tensor_2d(new_ctx.get(), GGML_TYPE_F16, new_cap, GGML_MTP_AHEAD_MAX_ROWS);
+    ggml_set_name(new_mask, "mtp_ahead_mask");
+    ggml_backend_buffer_ptr new_buf(ggml_backend_alloc_ctx_tensors_from_buft(
+            new_ctx.get(), ggml_backend_get_default_buffer_type(ah.backend)));
+    if (!new_buf) {
+        return false;
+    }
+    ah.buf_mask      = std::move(new_buf);
+    ah.ctx_mask      = std::move(new_ctx);
+    ah.t_mask        = new_mask;
+    ah.mask_n_kv_cap = new_cap;
+    return true;
+}
+
+bool llama_context::mtp_ahead_prep_launch(const llama_memory_context_i * mctx) {
+    auto & ah = mtp_ahead;
+    const auto * mctx_hyb = dynamic_cast<const llama_memory_hybrid_idx_context *>(mctx);
+    if (!ah.active || !ah.prep_fn || !ah.tgt || !ah.tgt->mtp_ahead_src.captured ||
+            !mctx_hyb || !mctx_hyb->get_attn() || !ah.t_mask) {
+        return false;
+    }
+    const auto & src = ah.tgt->mtp_ahead_src;
+    const int32_t n_kv   = (int32_t) mctx_hyb->get_attn()->get_n_kv();
+    const int32_t n_rows = ah.n_draft + 2;
+    if (n_kv > ah.mask_n_kv_cap || ah.scratch_cell >= n_kv) {
+        return false;
+    }
+
+    // Order stream_dft strictly after ctx_tgt's verify outputs + ev_verify_done on GPU (zero host sync).
+    ggml_backend_event_wait(ah.backend, src.ev_verify_done.get());
+
+    ggml_mtp_ahead_params p = {};
+    p.base_pos        = (int32_t) ah.base_pos;
+    p.n_draft         = ah.n_draft;
+    p.n_kv            = n_kv;
+    p.n_embd          = (int32_t) model.hparams.n_embd_nextn();
+    p.n_vocab         = (int32_t) model.vocab.n_tokens();
+    p.tok_0           = (int32_t) ah.tok_0;
+    for (int32_t j = 0; j < ah.n_draft; ++j) {
+        p.draft_ids[j] = (int32_t) ah.draft_ids[j];
+    }
+    p.scratch_cell    = ah.scratch_cell;
+    p.has_embd_gather = ah.has_embd_gather ? 1 : 0;
+    p.tok_embd_type   = (int32_t) model.tok_embd->type;
+    p.tok_embd_nb1    = (int64_t) model.tok_embd->nb[1];
+
+    ggml_tensor mask_view = *ah.t_mask;
+    mask_view.view_src = nullptr;
+    mask_view.ne[0] = n_kv;
+    mask_view.ne[1] = n_rows;
+    mask_view.ne[2] = 1;
+    mask_view.ne[3] = 1;
+    mask_view.nb[1] = (size_t) n_kv * ggml_type_size(GGML_TYPE_F16);
+    mask_view.nb[2] = mask_view.nb[1] * (size_t) n_rows;
+    mask_view.nb[3] = mask_view.nb[2];
+
+    return ah.prep_fn(
+            ah.backend,
+            &p,
+            (const int32_t *) src.t_verify_ids->data,
+            (const float *)   src.t_verify_h->data,
+            (const float *)   ah.t_carry_h->data,
+            model.tok_embd->data,
+            ah.tok_embd_host,
+            ah.has_embd_gather ? nullptr : ah.t_tokens,
+            ah.has_embd_gather ? ah.t_embd : nullptr,
+            ah.t_h,
+            &mask_view,
+            (ggml_mtp_ahead_meta *) ah.t_meta_dev->data,
+            ah.h_meta_pinned);
+}
+
+bool llama_context::mtp_ahead_launch(llama_context & target, const float * host_carry_h) {
+    auto & ah = mtp_ahead;
+    if (!ah.enabled || ah.failed || ah.in_flight || ah.active || mtp_pipe.pending ||
+            cparams.mtp_chain || mtp_hidden_source != nullptr || mtp_feedback.active) {
+        return false;
+    }
+    auto & src = target.mtp_ahead_src;
+    if (!src.captured || ah.tgt != &target) {
+        return false;
+    }
+    auto * mem_hyb = dynamic_cast<llama_memory_hybrid_idx *>(memory.get());
+    if (!mem_hyb) {
+        return false;
+    }
+    const int32_t n_draft = src.n_draft;
+    const int32_t n_rows  = n_draft + 2;
+    if (n_draft < 1 || n_draft > GGML_MTP_AHEAD_MAX_DRAFT ||
+            n_rows > (int32_t) cparams.n_ubatch || n_rows > (int32_t) cparams.n_batch) {
+        return false;
+    }
+    if (!mem_hyb->ahead_can_stage(src.seq_id, src.base_pos, n_rows)) {
+        return false;
+    }
+    if (!ah.carry_h_valid) {
+        if (!host_carry_h) {
+            return false;
+        }
+        const size_t nbytes = (size_t) model.hparams.n_embd_nextn() * sizeof(float);
+        if (!ah.upload_small || !ah.upload_small(ah.backend, host_carry_h, ah.t_carry_h, nbytes)) {
+            ggml_backend_synchronize(ah.backend);
+            ggml_backend_tensor_set(ah.t_carry_h, host_carry_h, 0, nbytes);
+        }
+        ah.carry_h_valid = true;
+    }
+
+    ah.seq_id       = src.seq_id;
+    ah.base_pos     = src.base_pos;
+    ah.tok_0        = src.tok_0;
+    ah.n_draft      = n_draft;
+    ah.scratch_cell = (int32_t) src.base_pos + n_draft + 1;
+    for (int32_t j = 0; j < n_draft; ++j) {
+        ah.draft_ids[j] = src.draft_ids[j];
+    }
+
+    llama_batch b = {};
+    llama_token  b_toks[GGML_MTP_AHEAD_MAX_ROWS];
+    llama_pos    b_pos[GGML_MTP_AHEAD_MAX_ROWS];
+    int32_t      b_n_seq[GGML_MTP_AHEAD_MAX_ROWS];
+    llama_seq_id b_seq_store[GGML_MTP_AHEAD_MAX_ROWS];
+    llama_seq_id * b_seqs[GGML_MTP_AHEAD_MAX_ROWS];
+    int8_t       b_logits[GGML_MTP_AHEAD_MAX_ROWS];
+    for (int32_t r = 0; r < n_rows; ++r) {
+        b_toks[r]      = (r == 0) ? ah.tok_0 : (r <= n_draft ? ah.draft_ids[r - 1] : 0);
+        b_pos[r]       = ah.base_pos + r;
+        b_n_seq[r]     = 1;
+        b_seq_store[r] = ah.seq_id;
+        b_seqs[r]      = &b_seq_store[r];
+        b_logits[r]    = (r == n_rows - 1) ? 1 : 0;
+    }
+    b.n_tokens = n_rows;
+    b.token    = b_toks;
+    b.pos      = b_pos;
+    b.n_seq_id = b_n_seq;
+    b.seq_id   = b_seqs;
+    b.logits   = b_logits;
+
+    ah.active = true;
+    int rc = -1;
+    try {
+        rc = decode(b);
+    } catch (...) {
+        ah.active = false;
+        if (memory) {
+            memory->seq_rm(ah.seq_id, ah.base_pos, -1);
+        }
+        src.captured = false;
+        throw;
+    }
+    ah.active    = false;
+    src.captured = false;
+
+    // Immediately roll back CPU KV cell metadata so committed KV state is never mutated by speculative scratch.
+    // (The GPU tensors still hold the written K/V/idx rows in uncommitted cells [base_pos..scratch_cell] until commit.)
+    if (memory) {
+        memory->seq_rm(ah.seq_id, ah.base_pos, -1);
+    }
+    if (rc != 0) {
+        return false;
+    }
+    ggml_backend_event_record(ah.ev_done.get(), ah.backend);
+    ah.in_flight = true;
+    ah.n_launches++;
+    return true;
+}
+
+bool llama_context::mtp_ahead_try_consume(llama_seq_id seq_id, int32_t actual_accepted, llama_token actual_anchor,
+        llama_pos actual_draft_pos, int32_t n_cap, bool single_slot, bool stopped_or_eos,
+        bool prefill_interrupted, bool grammar_or_mask_changed, bool vocab_or_sampler_changed,
+        int32_t * out_sample_idx) {
+    auto & ah = mtp_ahead;
+    if (!ah.in_flight) {
+        return false;
+    }
+    if (ah.ev_done) {
+        ggml_backend_event_synchronize(ah.ev_done.get());
+    }
+    ah.in_flight = false;
+    sched_sync_pending = false;
+
+    auto * mem_hyb = dynamic_cast<llama_memory_hybrid_idx *>(memory.get());
+    const int32_t n_keep_catchup = actual_accepted + 1;
+    const bool    keep_draft_row = n_cap >= 2;
+    const bool    kv_ok = mem_hyb != nullptr && actual_accepted >= 0 && actual_accepted <= ah.n_draft &&
+            mem_hyb->ahead_can_stage(seq_id, ah.base_pos, n_keep_catchup + (keep_draft_row ? 1 : 0));
+
+    ggml_mtp_ahead_precond pc = {};
+    pc.armed                    = true;
+    pc.single_slot              = single_slot;
+    pc.armed_seq_id             = (int32_t) ah.seq_id;
+    pc.active_seq_id            = (int32_t) seq_id;
+    pc.stopped_or_eos           = stopped_or_eos;
+    pc.prefill_interrupted      = prefill_interrupted;
+    pc.grammar_or_mask_changed  = grammar_or_mask_changed;
+    pc.vocab_or_sampler_changed = vocab_or_sampler_changed;
+    pc.kv_can_commit            = kv_ok;
+    pc.n_cap                    = n_cap;
+    pc.actual_accepted          = actual_accepted;
+    pc.actual_anchor            = (int32_t) actual_anchor;
+    pc.actual_draft_pos         = (int32_t) actual_draft_pos;
+    pc.expected_base_pos        = (int32_t) ah.base_pos;
+
+    const ggml_mtp_ahead_miss_reason reason = ggml_mtp_ahead_check_hit(pc, *ah.h_meta_pinned);
+    if (reason != GGML_MTP_AHEAD_HIT) {
+        ah.carry_h_valid = false;
+        ah.n_misses++;
+        if (reason >= 0 && reason < GGML_MTP_AHEAD_MISS_COUNT) {
+            ah.n_miss_reasons[reason]++;
+        }
+        mtp_ahead_log_stats(/*force=*/ false);
+        return false;
+    }
+
+    if (!mem_hyb->ahead_commit_rows(seq_id, ah.base_pos, n_keep_catchup, ah.scratch_cell, keep_draft_row, this)) {
+        ah.carry_h_valid = false;
+        ah.n_misses++;
+        ah.n_miss_reasons[GGML_MTP_AHEAD_MISS_KV_DRIFT]++;
+        mtp_ahead_log_stats(/*force=*/ false);
+        return false;
+    }
+
+    // Carry forward t_h[n_draft + 1] (which is already verify_h[accepted_count]) as next round's d_carry_h on GPU.
+    const int64_t n_embd_h = model.hparams.n_embd_nextn();
+    ggml_tensor src_carry = *ah.t_h;
+    src_carry.view_src = nullptr;
+    src_carry.data     = (char *) ah.t_h->data + (size_t) (ah.n_draft + 1) * ah.t_h->nb[1];
+    src_carry.ne[0] = n_embd_h; src_carry.ne[1] = 1; src_carry.ne[2] = 1; src_carry.ne[3] = 1;
+    src_carry.nb[1] = (size_t) n_embd_h * sizeof(float); src_carry.nb[2] = src_carry.nb[1]; src_carry.nb[3] = src_carry.nb[1];
+    ggml_backend_tensor_copy_async(ah.backend, ah.backend, &src_carry, ah.t_carry_h);
+    ah.carry_h_valid = true;
+
+    if (out_sample_idx) {
+        *out_sample_idx = ah.n_draft + 1;
+    }
+    ah.n_hits++;
+    mtp_ahead_log_stats(/*force=*/ ah.n_hits == 1);
+    return true;
+}
+
+void llama_context::mtp_ahead_discard(int32_t miss_reason) {
+    auto & ah = mtp_ahead;
+    if (!ah.in_flight) {
+        return;
+    }
+    if (ah.ev_done) {
+        ggml_backend_event_synchronize(ah.ev_done.get());
+    }
+    ah.in_flight       = false;
+    ah.carry_h_valid   = false;
+    sched_sync_pending = false;
+    ah.n_misses++;
+    if (miss_reason >= 0 && miss_reason < GGML_MTP_AHEAD_MISS_COUNT) {
+        ah.n_miss_reasons[miss_reason]++;
+    }
+    mtp_ahead_log_stats(/*force=*/ false);
+}
+
+void llama_context::mtp_ahead_log_stats(bool force) const {
+    const auto & ah = mtp_ahead;
+    const uint64_t total = ah.n_hits + ah.n_misses;
+    if (!ah.enabled || total == 0) {
+        return;
+    }
+    if (!force && (total % 100) != 0) {
+        return;
+    }
+    const double rate = 100.0 * (double) ah.n_hits / (double) total;
+    const uint64_t m_stop = ah.n_miss_reasons[GGML_MTP_AHEAD_MISS_STOP_OR_EOS];
+    const uint64_t m_mis  = ah.n_miss_reasons[GGML_MTP_AHEAD_MISS_ACCEPT_MISMATCH] +
+                            ah.n_miss_reasons[GGML_MTP_AHEAD_MISS_ANCHOR_MISMATCH] +
+                            ah.n_miss_reasons[GGML_MTP_AHEAD_MISS_POS_MISMATCH];
+    const uint64_t m_mul  = ah.n_miss_reasons[GGML_MTP_AHEAD_MISS_MULTI_SLOT] +
+                            ah.n_miss_reasons[GGML_MTP_AHEAD_MISS_SLOT_MISMATCH];
+    const uint64_t m_pre  = ah.n_miss_reasons[GGML_MTP_AHEAD_MISS_PREFILL_INT];
+    const uint64_t m_st   = ah.n_miss_reasons[GGML_MTP_AHEAD_MISS_GRAMMAR_MASK] +
+                            ah.n_miss_reasons[GGML_MTP_AHEAD_MISS_VOCAB_CHANGE] +
+                            ah.n_miss_reasons[GGML_MTP_AHEAD_MISS_KV_DRIFT];
+    const uint64_t m_oth  = ah.n_misses - (m_stop + m_mis + m_mul + m_pre + m_st);
+    LLAMA_LOG_WARN("[DRAFT-AHEAD] hits=%llu misses=%llu rate=%.1f%% (launches=%llu stop=%llu mismatch=%llu multi=%llu prefill=%llu state=%llu other=%llu)\n",
+            (unsigned long long) ah.n_hits, (unsigned long long) ah.n_misses, rate,
+            (unsigned long long) ah.n_launches, (unsigned long long) m_stop, (unsigned long long) m_mis,
+            (unsigned long long) m_mul, (unsigned long long) m_pre, (unsigned long long) m_st, (unsigned long long) m_oth);
+}
+
+bool llama_mtp_ahead_init(llama_context * draft, llama_context * target) {
+    return draft && target && draft->mtp_ahead_init(*target);
+}
+
+bool llama_mtp_ahead_is_enabled(const llama_context * draft) {
+    return draft && draft->mtp_ahead_is_enabled();
+}
+
+bool llama_mtp_ahead_arm_verify(llama_context * target, llama_seq_id seq_id, llama_pos base_pos,
+        llama_token tok_0, const llama_token * draft_ids, int32_t n_draft) {
+    return target && target->mtp_ahead_arm_verify(seq_id, base_pos, tok_0, draft_ids, n_draft);
+}
+
+bool llama_mtp_ahead_launch(llama_context * draft, llama_context * target, const float * host_carry_h) {
+    return draft && target && draft->mtp_ahead_launch(*target, host_carry_h);
+}
+
+bool llama_mtp_ahead_in_flight(const llama_context * draft) {
+    return draft && draft->mtp_ahead_in_flight();
+}
+
+bool llama_mtp_ahead_try_consume(llama_context * draft, llama_seq_id seq_id,
+        int32_t actual_accepted, llama_token actual_anchor, llama_pos actual_draft_pos,
+        int32_t n_cap, bool single_slot, bool stopped_or_eos, bool prefill_interrupted,
+        bool grammar_or_mask_changed, bool vocab_or_sampler_changed, int32_t * out_sample_idx) {
+    return draft && draft->mtp_ahead_try_consume(seq_id, actual_accepted, actual_anchor, actual_draft_pos,
+            n_cap, single_slot, stopped_or_eos, prefill_interrupted, grammar_or_mask_changed,
+            vocab_or_sampler_changed, out_sample_idx);
+}
+
+void llama_mtp_ahead_discard(llama_context * draft, int32_t miss_reason) {
+    if (draft) {
+        draft->mtp_ahead_discard(miss_reason);
+    }
+}
+
+void llama_mtp_ahead_invalidate_carry(llama_context * draft) {
+    if (draft) {
+        draft->mtp_ahead_invalidate_carry();
+    }
+}
+
+void llama_mtp_ahead_log_stats(const llama_context * draft, bool force) {
+    if (draft) {
+        draft->mtp_ahead_log_stats(force);
+    }
+}
+
 void llama_context::set_dspark_walk(int32_t n) {
     cparams.dspark_walk = n > 0 ? n : 0;
 }
@@ -9581,6 +10214,9 @@ void llama_context::sampler_reserve_check() {
 }
 
 bool llama_context::set_sampler(llama_seq_id seq_id, llama_sampler * sampler) {
+    if (mtp_ahead.in_flight) {
+        mtp_ahead_discard(GGML_MTP_AHEAD_MISS_VOCAB_CHANGE);
+    }
     if (!sampler && sampling.samplers.count(seq_id) == 0) {
         return true;
     }
@@ -10056,6 +10692,12 @@ build_graph:
             //   slots 18..33 = standalone catch-up (n_outputs=0, width 1..16)
             //   slot 1       = sequential draft steps 1..N (n_outputs=1, h_device)
             want = (n_outputs == 1 ? 1 : 17) + (int) ubatch.n_tokens;
+        } else if (mtp_ahead.active && cparams.ctx_type == LLAMA_CONTEXT_TYPE_MTP &&
+                ubatch.n_tokens >= 3 && ubatch.n_tokens <= GGML_MTP_AHEAD_MAX_ROWS &&
+                32 + (int) ubatch.n_tokens < LLAMA_PLAN_SLOTS_MAX) {
+            // [DRAFT-AHEAD] dedicated CUDA graph plan slots (35..42) per draft-ahead width (3..10 rows),
+            // disjoint from sequential draft slot 1 and catch-up slots 2..32.
+            want = 32 + (int) ubatch.n_tokens;
         } else if (cparams.ctx_type == LLAMA_CONTEXT_TYPE_MTP &&
                 !cparams.mtp_chain && !(llama_q4s_win_enabled() && (model.arch == LLM_ARCH_QWEN4EXP || model.arch == LLM_ARCH_QWEN35)) &&
                 n_outputs == 0 && ubatch.n_tokens >= 2 && ubatch.n_tokens <= 32 &&
@@ -10134,6 +10776,12 @@ build_graph:
                : get_gf_res_prev(dflash_split_slots ? want_slot : -1);
     auto * gf  = res->get_gf();
 
+    // Ensure private GPU mask scratch is sized before graph_params binds its pointer.
+    if (mtp_ahead.active && !mtp_ahead_ensure_mask(mctx)) {
+        ret = GGML_STATUS_FAILED;
+        return nullptr;
+    }
+
     // the new graph parameters
     // in order to correctly reuse a graph, it's full topology has to be uniquely determined by these parameters
     const auto gparams = graph_params(res, ubatch, mctx, gtype);
@@ -10142,7 +10790,8 @@ build_graph:
     bool graph_reused = false;
     if (!graph_reuse_disable && !b1_cur.active && gf_res_prev_active == res &&
             gf_res_prev_epoch == ggml_backend_sched_get_alloc_epoch(sched.get()) &&
-            res->mtp_device_input == (mtp_hidden_source != nullptr || mtp_feedback.active) && res->can_reuse(gparams)) {
+            res->mtp_device_input == (mtp_hidden_source != nullptr || mtp_feedback.active) &&
+            res->mtp_ahead_input == mtp_ahead.active && res->can_reuse(gparams)) {
         graph_reused = true;
         //LLAMA_LOG_DEBUG("%s: reusing previous graph\n", __func__);
 
@@ -10301,7 +10950,12 @@ build_graph:
             return;
         }
         bool peer_ordered = false;
-        if ((llama_q4p_round_enabled() || llama_q4s_win_enabled()) && graph_reused) {
+        if (mtp_ahead.active && mtp_ahead.tgt == compute_peer && mtp_ahead.backend &&
+                compute_peer->mtp_ahead_src.ev_verify_done) {
+            // GPU-side event wait: draft-ahead on stream_dft waits for ctx_tgt verify without blocking the host.
+            ggml_backend_event_wait(mtp_ahead.backend, compute_peer->mtp_ahead_src.ev_verify_done.get());
+            peer_ordered = true;
+        } else if ((llama_q4p_round_enabled() || llama_q4s_win_enabled()) && graph_reused) {
             if (!compute_peer->sched_sync_pending && !compute_peer->ev_peer_compute_recorded) {
                 peer_ordered = true;
             } else if (compute_peer->ev_peer_compute_recorded && compute_peer->ev_peer_h_nextn_only &&
@@ -10442,6 +11096,12 @@ build_graph:
         sync_compute_peer();
     }
 
+    if (mtp_ahead.active && !mtp_ahead_prep_launch(mctx)) {
+        LLAMA_LOG_ERROR("%s: [DRAFT-AHEAD] GPU prep kernel launch failed\n", __func__);
+        ret = GGML_STATUS_FAILED;
+        return nullptr;
+    }
+
     // Window kind for the expert cache's decode-only host policies (GGML_MOE_SWAP_ASYNC_AUTO): every token an output,
     // at most 8 tokens per sequence, and not tagged as a prompt batch (a 1-token prompt tail is still a prompt).
     ggml_backend_sched_moe_cache_set_decode_window(sched.get(),
@@ -10540,6 +11200,15 @@ build_graph:
 }
 
 int llama_context::encode(const llama_batch_ext & batch_inp) {
+    if (!mtp_ahead.active && mtp_ahead.in_flight) {
+        mtp_ahead_discard(GGML_MTP_AHEAD_MISS_PREFILL_INT);
+    }
+    if (compute_peer != nullptr && compute_peer->mtp_ahead.in_flight) {
+        compute_peer->mtp_ahead_discard(GGML_MTP_AHEAD_MISS_PREFILL_INT);
+    }
+    if (mtp_ahead_src.dft_peer != nullptr && mtp_ahead_src.dft_peer->mtp_ahead.in_flight) {
+        mtp_ahead_src.dft_peer->mtp_ahead_discard(GGML_MTP_AHEAD_MISS_PREFILL_INT);
+    }
     const llama_ple_warm_activity_guard ple_warm_guard;
     gdn_fold_wait(); // [FOLDAHEAD]
     if (!prompt_warm_join()) {
@@ -13800,6 +14469,18 @@ void llama_context::ub_loan_end() {
 }
 
 int llama_context::decode(const llama_batch_ext & batch_inp) {
+    if (!mtp_ahead.active && mtp_ahead.in_flight) {
+        mtp_ahead_discard(GGML_MTP_AHEAD_MISS_NOT_ARMED);
+    }
+    if (compute_peer != nullptr && compute_peer->mtp_ahead.in_flight) {
+        compute_peer->mtp_ahead_discard(GGML_MTP_AHEAD_MISS_PREFILL_INT);
+    }
+    struct ahead_arm_reset {
+        llama_context * ctx;
+        ~ahead_arm_reset() {
+            ctx->mtp_ahead_src.armed_next_decode = false;
+        }
+    } ahead_arm_guard{this};
     const llama_ple_warm_activity_guard ple_warm_guard;
     h_nextn_dev_last_written = false;
     gdn_fold_wait(); // [FOLDAHEAD] the fold writes the checkpoint rows this decode reads
@@ -15113,6 +15794,10 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
                                      seq_to_output_row, sched.get());
             copy_tensor_async_candidates(res->t_candidates, sampling.candidates, stride, sampling.candidates_count,
                                          seq_to_output_row, sched.get());
+        }
+
+        if (mtp_ahead_src.armed_next_decode && n_tokens_prev == 0 && ubatch.n_tokens == n_tokens_all) {
+            mtp_ahead_capture_verify(res, ubatch, t_h_nextn, write_h_nextn);
         }
 
         n_outputs_prev += n_outputs;
@@ -17406,6 +18091,13 @@ llm_graph_params llama_context::graph_params(llm_graph_result *             res,
     p.tsplit_shard_offs = tsplit_shard_offs.empty() ? nullptr : &tsplit_shard_offs;
     p.draft_vocab_backend = draft_vocab.ids ? draft_vocab_tsplit_backend : nullptr;
     p.mtp_tok_row = mtp_pipe.active;
+    if (mtp_ahead.active) {
+        p.mtp_ahead_active = true;
+        p.mtp_ahead_tokens = mtp_ahead.has_embd_gather ? nullptr : mtp_ahead.t_tokens;
+        p.mtp_ahead_embd   = mtp_ahead.has_embd_gather ? mtp_ahead.t_embd : nullptr;
+        p.mtp_ahead_h      = mtp_ahead.t_h;
+        p.mtp_ahead_mask   = mtp_ahead.t_mask;
+    }
     p.moe_onepath_live = ggml_moe_bank_onepath_live();
     p.moe_verify_prefix = llama_moe_og_effective_verify_prefix(
             moe_cache != nullptr && moe_cache->og_exact_verify_enabled(),

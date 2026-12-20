@@ -14275,6 +14275,94 @@ bool llama_kv_cache::tree1seq_commit(llama_seq_id seq, const int32_t * path_cols
     return true;
 }
 
+bool llama_kv_cache::ahead_can_stage(llama_seq_id seq_id, llama_pos base_pos, int32_t n_extra) const {
+    if (seq_id != 0 || base_pos < 0 || n_extra < 1 || n_stream != 1 || v_cells.empty() ||
+            cow_forked || kv_stream_runtime.runtime != nullptr || idx_ring_rows > 0 ||
+            !tree1.empty() || n_swa > 0) {
+        return false;
+    }
+    const auto & cells = v_cells[0];
+    if ((int64_t) base_pos + (int64_t) n_extra > (int64_t) cells.size()) {
+        return false;
+    }
+    if (cells.get_has_shift() || cells.get_used() != (uint32_t) base_pos || cells.used_max_p1() != (uint32_t) base_pos) {
+        return false;
+    }
+    if (base_pos > 0) {
+        if (!cells.seq_covers_used(seq_id) ||
+                cells.seq_pos_min(seq_id) != 0 ||
+                cells.seq_pos_max(seq_id) != base_pos - 1 ||
+                cells.pos_get(0) != 0 ||
+                cells.pos_get((uint32_t) (base_pos - 1)) != base_pos - 1 ||
+                !cells.is_prefix_pos_ordered((uint32_t) base_pos)) {
+            return false;
+        }
+    }
+    for (int32_t i = 0; i < n_extra; ++i) {
+        if (!cells.is_empty((uint32_t) (base_pos + i))) {
+            return false;
+        }
+    }
+    if (sj_kvarn.enabled()) {
+        if (sj_kvarn_st.empty() || has_sj_kvarn_maintenance()) {
+            return false;
+        }
+        const auto & st = sj_kvarn_st[0];
+        if ((uint32_t) base_pos < sj_kvarn.sink ||
+                st.B_pending != st.B ||
+                st.N != (uint32_t) base_pos ||
+                st.N + (uint32_t) n_extra > st.B + sj_kvarn.tail_max ||
+                (st.N - st.B) + (uint32_t) n_extra >= sj_kvarn_cap) {
+            return false;
+        }
+    }
+    return true;
+}
+
+bool llama_kv_cache::ahead_commit_rows(llama_seq_id seq_id, llama_pos base_pos, int32_t n_keep_catchup,
+        int32_t scratch_cell, bool keep_draft_row, llama_context * lctx) {
+    if (n_keep_catchup < 1 || (keep_draft_row && scratch_cell < base_pos + n_keep_catchup)) {
+        return false;
+    }
+    const int32_t total = n_keep_catchup + (keep_draft_row ? 1 : 0);
+    if (!ahead_can_stage(seq_id, base_pos, total)) {
+        return false;
+    }
+    const int32_t dst_draft_cell = base_pos + n_keep_catchup;
+    if (keep_draft_row && scratch_cell != dst_draft_cell) {
+        if ((uint32_t) scratch_cell >= v_cells[0].size()) {
+            return false;
+        }
+        const uint32_t src_row = sj_kvarn.enabled()
+                ? sj_kvarn_ring_row((uint32_t) scratch_cell)
+                : (uint32_t) scratch_cell;
+        const uint32_t dst_row = sj_kvarn.enabled()
+                ? sj_kvarn_ring_row((uint32_t) dst_draft_cell)
+                : (uint32_t) dst_draft_cell;
+        if (src_row != dst_row) {
+            const std::vector<uint32_t> src_rows = { src_row };
+            const std::vector<uint32_t> dst_rows = { dst_row };
+            tree1seq_compact_rows(lctx, src_rows, dst_rows, /*move_f16_sink=*/ false);
+            lsa_idx_invalidate("ahead_commit_rows");
+        }
+    }
+    auto & cells = v_cells[0];
+    for (int32_t i = 0; i < total; ++i) {
+        const uint32_t cell = (uint32_t) (base_pos + i);
+        cells.pos_set(cell, base_pos + i);
+        cells.seq_add(cell, seq_id);
+        mark_idx_ring_cell(0, cell);
+    }
+    const uint32_t new_end = (uint32_t) (base_pos + total);
+    v_heads[0] = new_end;
+    if (sj_kvarn.enabled()) {
+        auto & st = sj_kvarn_st[0];
+        st.N        = new_end;
+        st.exact_at = -1;
+    }
+    return true;
+}
+
 bool llama_tree1seq_armed(const llama_memory_i * mem, llama_seq_id seq) {
     if (const auto * kv = dynamic_cast<const llama_kv_cache *>(mem)) {
         return kv->tree1seq_armed(seq);

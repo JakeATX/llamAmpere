@@ -643,6 +643,13 @@ public:
     void tree1seq_patch_mask(ggml_tensor * dst, const llama_ubatch * ubatch) const;
     bool tree1seq_commit(llama_seq_id seq, const int32_t * path_cols, int32_t n, llama_context * lctx = nullptr);
 
+    // GPU Tail Speculative Draft-Ahead (LLAMA_MTP_DRAFT_AHEAD=1):
+    // O(1) check that cells [0..base_pos-1] hold contiguous seq_id with empty staging cells [base_pos..base_pos+n_extra-1]
+    // and that SJ-KVaRN (if active) will not seal or wrap during staging; commit accepted rows without re-evaluation.
+    bool ahead_can_stage(llama_seq_id seq_id, llama_pos base_pos, int32_t n_extra) const;
+    bool ahead_commit_rows(llama_seq_id seq_id, llama_pos base_pos, int32_t n_keep_catchup,
+            int32_t scratch_cell, bool keep_draft_row, llama_context * lctx);
+
     // emplace the ubatch context into slot: [sinfo.idxs[0...ubatch.n_tokens - 1]]
     void apply_ubatch(const slot_info & sinfo, const llama_ubatch & ubatch);
 

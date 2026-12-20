@@ -995,26 +995,56 @@ llama_model_nemochonk::graph_mtp::graph_mtp(const llm_graph_params & params) :
     GGML_ASSERT(l.nextn.eh_proj && l.nextn.enorm && l.nextn.hnorm && l.nextn.shared_head_norm &&
             "MTP block missing, load the model with MTP enabled");
 
-    auto inp = std::make_unique<llm_graph_input_embd_h>(hparams.n_embd_inp(), hparams.n_embd);
+    const bool use_ahead = params.mtp_ahead_active && params.mtp_ahead_h != nullptr && params.mtp_ahead_mask != nullptr;
 
-    inp->tokens = ggml_new_tensor_1d(ctx0, GGML_TYPE_I32, n_tokens);
-    ggml_set_input(inp->tokens);
+    ggml_tensor * e = nullptr;
+    ggml_tensor * h = nullptr;
+    if (use_ahead) {
+        if (params.mtp_ahead_embd != nullptr) {
+            e = ggml_view_2d(ctx0, params.mtp_ahead_embd, hparams.n_embd_inp(), n_tokens,
+                    params.mtp_ahead_embd->nb[1], 0);
+        } else {
+            GGML_ASSERT(params.mtp_ahead_tokens != nullptr);
+            ggml_tensor * tok_v = ggml_view_1d(ctx0, params.mtp_ahead_tokens, n_tokens, 0);
+            e = ggml_get_rows(ctx0, model.tok_embd, tok_v);
+        }
+        cb(e, "mtp_tok_embd", il);
+        h = ggml_view_2d(ctx0, params.mtp_ahead_h, hparams.n_embd, n_tokens,
+                params.mtp_ahead_h->nb[1], 0);
+    } else {
+        auto inp = std::make_unique<llm_graph_input_embd_h>(hparams.n_embd_inp(), hparams.n_embd);
 
-    inp->embd = ggml_new_tensor_2d(ctx0, GGML_TYPE_F32, hparams.n_embd_inp(), n_tokens);
-    ggml_set_input(inp->embd);
+        inp->tokens = ggml_new_tensor_1d(ctx0, GGML_TYPE_I32, n_tokens);
+        ggml_set_input(inp->tokens);
 
-    ggml_tensor * e = ubatch.token ? ggml_get_rows(ctx0, model.tok_embd, inp->tokens) : inp->embd;
-    cb(e, "mtp_tok_embd", il);
+        inp->embd = ggml_new_tensor_2d(ctx0, GGML_TYPE_F32, hparams.n_embd_inp(), n_tokens);
+        ggml_set_input(inp->embd);
 
-    inp->h = build_inp_embd_state(inp.get(), hparams.n_embd);
-    ggml_tensor * h = inp->h;
+        e = ubatch.token ? ggml_get_rows(ctx0, model.tok_embd, inp->tokens) : inp->embd;
+        cb(e, "mtp_tok_embd", il);
 
-    res->add_input(std::move(inp));
+        inp->h = build_inp_embd_state(inp.get(), hparams.n_embd);
+        h = inp->h;
+
+        res->add_input(std::move(inp));
+    }
 
     auto * inp_hyb = build_inp_mem_hybrid();
     const auto * mctx_hyb = static_cast<const llama_memory_hybrid_idx_context *>(inp_hyb->mctx);
     // the draft memory has no recurrent layer, but its input still has to be allocated
     ggml_build_forward_expand(gf, inp_hyb->get_recr()->s_copy);
+    if (use_ahead) {
+        auto * inp_attn = inp_hyb->get_attn();
+        const int64_t n_kv_ahead = (int64_t) mctx_hyb->get_attn()->get_n_kv();
+        GGML_ASSERT(params.mtp_ahead_mask->type == GGML_TYPE_F16 &&
+                params.mtp_ahead_mask->ne[0] >= n_kv_ahead &&
+                params.mtp_ahead_mask->ne[1] >= n_tokens);
+        inp_attn->skip_kq_mask = true;
+        inp_attn->self_attn_mask.raw = ggml_view_2d(ctx0, params.mtp_ahead_mask, n_kv_ahead, n_tokens,
+                (size_t) n_kv_ahead * ggml_type_size(GGML_TYPE_F16), 0);
+        inp_attn->self_attn_mask.rows = nullptr;
+        res->mtp_ahead_input = true;
+    }
     auto * inp_idx = build_inp_nc_idx(mctx_hyb);
     auto * ids     = build_inp_out_ids();
 

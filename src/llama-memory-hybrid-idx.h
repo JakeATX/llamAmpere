@@ -90,6 +90,10 @@ public:
     void         tree1seq_check_batch(const llama_batch & batch) override;
     bool         tree1seq_commit(llama_context * lctx, llama_seq_id seq, const int32_t * path_cols, int32_t n) override;
 
+    bool         ahead_can_stage(llama_seq_id seq_id, llama_pos base_pos, int32_t n_extra) const;
+    bool         ahead_commit_rows(llama_seq_id seq_id, llama_pos base_pos, int32_t n_keep_catchup,
+            int32_t scratch_cell, bool keep_draft_row, llama_context * lctx);
+
     llama_kv_cache * get_mem_idx() const;   // nullptr when the model carries no indexer
     llama_seq_id get_cow_write_failure() const { return cow_write_failure; }
 
