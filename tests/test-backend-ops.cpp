@@ -22119,11 +22119,12 @@ struct test_nano_mmid2 : public test_mul_mat_id {
         init_mul_mat_id_ids(ctx, n_mats, false);
     }
 
+    static bool env_bool(const char * name, bool def_v) {
+        const char * s = getenv(name);
+        return (s == nullptr || s[0] == '\0') ? def_v : (atoi(s) != 0);
+    }
+
     bool env_allows_route() const {
-        auto env_bool = [](const char * name, bool def_v) -> bool {
-            const char * s = getenv(name);
-            return (s == nullptr || s[0] == '\0') ? def_v : (atoi(s) != 0);
-        };
         const bool is_aif       = is_aif25_v3_family(type_a);
         const bool env_master   = env_bool("LLAMA_NANO_MMID2", false);
         const bool env_sub      = is_aif ? env_bool("LLAMA_NANO_MMID2_AIF25", true) : env_bool("LLAMA_NANO_MMID2_MXFP4", true);
