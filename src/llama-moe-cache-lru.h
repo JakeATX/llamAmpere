@@ -10,8 +10,15 @@
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <cstdlib>
 #include <utility>
 #include <vector>
+
+// Opt-in scan-resistant ARC replacement for MoE expert cache (default OFF; ClassLRU stays default).
+static inline bool llama_moe_cache_arc_enabled() {
+    const char * e = getenv("LLAMA_MOE_CACHE_ARC");
+    return e != nullptr && e[0] != '\0' && atoi(e) != 0;
+}
 
 // ClassLRU: one LRU list per frequency class, over the experts of a group of layers
 // slot_map[il][e] is the slot of expert e of layer il, n_slots or later if not cached, the host slot map tensor
@@ -64,6 +71,39 @@ struct moe_cache_lru {
     std::vector<uint32_t> busy;
     uint32_t busy_gen = 0;
 
+    // Scan-resistant ARC replacement state (LLAMA_MOE_CACHE_ARC=1, default OFF).
+    // Resident lists reuse head[]/tail[]/prev[]/next[]/list_of[]:
+    //   ARC_LIST_FREE (0): empty live slots (compatible with kvtail revive into head[0])
+    //   ARC_LIST_T1   (1): recency resident list (head = LRU victim end, tail = MRU end)
+    //   ARC_LIST_T2   (2): frequency resident list (head = LRU victim end, tail = MRU end)
+    // Ghost lists B1 (1) and B2 (2) are zero-alloc flat arrays indexed directly by expert key [0..n_layer*n_expert).
+    static constexpr int ARC_LIST_FREE = 0;
+    static constexpr int ARC_LIST_T1   = 1;
+    static constexpr int ARC_LIST_T2   = 2;
+
+    bool                 arc_enabled = false;
+    int32_t              arc_target  = 0; // adaptive T1 target size p in [0, n_slots - n_dead]
+    int32_t              arc_t1_len  = 0;
+    int32_t              arc_t2_len  = 0;
+    int32_t              arc_b1_head = -1;
+    int32_t              arc_b1_tail = -1;
+    int32_t              arc_b1_len  = 0;
+    int32_t              arc_b2_head = -1;
+    int32_t              arc_b2_tail = -1;
+    int32_t              arc_b2_len  = 0;
+    std::vector<int8_t>  arc_ghost_list;   // [n_layer*n_expert] 0=none, 1=B1, 2=B2
+    std::vector<int32_t> arc_ghost_prev;   // [n_layer*n_expert] -1 at LRU head
+    std::vector<int32_t> arc_ghost_next;   // [n_layer*n_expert] -1 at MRU tail
+    std::vector<uint8_t> arc_is_scan_slot; // [n_slots] 1 = scan/unconfirmed cold fill (creates NO ghost on eviction)
+
+    // ARC telemetry counters (updated only when arc_enabled == true)
+    uint64_t arc_b1_hits      = 0;
+    uint64_t arc_b2_hits      = 0;
+    uint64_t arc_scan_batches = 0;
+    uint64_t arc_scan_hits    = 0;
+    uint64_t arc_scan_misses  = 0;
+    mutable uint64_t arc_floor_saves = 0;
+
     void init(int32_t n_layer, int32_t n_expert, int32_t n_slots) {
         GGML_ASSERT(n_class == (int) std::log2(1.0f/(1.0f - std::exp2(-1.0f/crf_half_life))) + 1);
         this->n_expert = n_expert;
@@ -93,6 +133,205 @@ struct moe_cache_lru {
         last_use.assign((size_t) n_layer*n_expert, -1);
         clock.assign(n_layer, 0);
         seen.assign(n_expert, 0);
+        arc_reset_state((size_t) n_layer * (size_t) n_expert, n_slots);
+    }
+
+    void arc_reset_state(size_t n_keys, int32_t slots_n) {
+        arc_target       = 0;
+        arc_t1_len       = 0;
+        arc_t2_len       = 0;
+        arc_b1_head      = -1;
+        arc_b1_tail      = -1;
+        arc_b1_len       = 0;
+        arc_b2_head      = -1;
+        arc_b2_tail      = -1;
+        arc_b2_len       = 0;
+        arc_b1_hits      = 0;
+        arc_b2_hits      = 0;
+        arc_scan_batches = 0;
+        arc_scan_hits    = 0;
+        arc_scan_misses  = 0;
+        arc_floor_saves  = 0;
+        if (arc_enabled) {
+            arc_ghost_list.assign(n_keys, 0);
+            arc_ghost_prev.assign(n_keys, -1);
+            arc_ghost_next.assign(n_keys, -1);
+            arc_is_scan_slot.assign((size_t) std::max<int32_t>(0, slots_n), 0);
+        } else {
+            arc_ghost_list.clear();
+            arc_ghost_prev.clear();
+            arc_ghost_next.clear();
+            arc_is_scan_slot.clear();
+        }
+    }
+
+    void set_arc(bool on) {
+        if (arc_enabled == on) {
+            return;
+        }
+        arc_enabled = on;
+        arc_reset_state(crf.size(), n_slots);
+        if (arc_enabled) {
+            // Migrate any already-resident slots into T1/T2 cleanly and empty slots into FREE (0).
+            for (int32_t s = 0; s < n_slots; ++s) {
+                if (list_of[s] < 0) {
+                    continue;
+                }
+                if (key_of[s] >= 0) {
+                    const int dst_list = (is_prior_floor(key_of[s]) || crf[key_of[s]] >= 2.0f) ? ARC_LIST_T2 : ARC_LIST_T1;
+                    move(s, dst_list, false);
+                } else if (list_of[s] != ARC_LIST_FREE) {
+                    move(s, ARC_LIST_FREE, true);
+                }
+            }
+            arc_sync_lengths_force();
+        }
+    }
+
+    bool resident(int32_t il, int32_t e) const {
+        if (il < 0 || il >= (int32_t) slot_map.size() || slot_map[il] == nullptr || e < 0 || e >= n_expert) {
+            return false;
+        }
+        const int32_t s = slot_map[il][e];
+        return s >= 0 && s < n_slots && key_of[s] == make_key(il, e);
+    }
+
+    bool is_prior_floor(int32_t key) const {
+        return prior_limit > 0 && key >= 0 && (size_t) key < prior_rank.size() &&
+               prior_rank[key] > 0 && prior_rank[key] <= prior_limit;
+    }
+
+    bool is_scan_batch(int64_t n_tokens, int32_t n_used, size_t n_uniq) const {
+        if (n_tokens <= 1 || n_expert <= 0 || n_used <= 0) {
+            return false;
+        }
+        if (n_tokens * (int64_t) n_used >= 3LL * (int64_t) n_expert) {
+            return true;
+        }
+        return n_tokens > 8 && (int64_t) n_uniq * 2 >= (int64_t) n_expert;
+    }
+
+    void arc_sync_lengths_force() {
+        int32_t t1 = 0;
+        int32_t t2 = 0;
+        for (int32_t s = head[ARC_LIST_T1]; s >= 0; s = next[s]) {
+            if (key_of[s] >= 0) {
+                t1++;
+            }
+        }
+        for (int32_t s = head[ARC_LIST_T2]; s >= 0; s = next[s]) {
+            if (key_of[s] >= 0) {
+                t2++;
+            }
+        }
+        arc_t1_len = t1;
+        arc_t2_len = t2;
+        const int32_t live = std::max<int32_t>(0, n_slots - n_dead);
+        if (arc_target > live) {
+            arc_target = live;
+        }
+        while (arc_b1_len + arc_b2_len > live) {
+            if (arc_b1_len > arc_b2_len && arc_b1_len > 0) {
+                arc_ghost_pop_lru(1);
+            } else if (arc_b2_len > 0) {
+                arc_ghost_pop_lru(2);
+            } else if (arc_b1_len > 0) {
+                arc_ghost_pop_lru(1);
+            } else {
+                break;
+            }
+        }
+    }
+
+    // O(1) fast path: recounts only if kvtail_retire unlinked resident slots directly without calling move().
+    void arc_sync_lengths() {
+        const int32_t live = std::max<int32_t>(0, n_slots - n_dead);
+        if (arc_t1_len + arc_t2_len != n_filled || arc_target > live || arc_b1_len + arc_b2_len > live) {
+            arc_sync_lengths_force();
+        }
+    }
+
+    void arc_ghost_remove(int32_t key) {
+        if (key < 0 || (size_t) key >= arc_ghost_list.size()) {
+            return;
+        }
+        const int8_t which = arc_ghost_list[key];
+        if (which == 0) {
+            return;
+        }
+        int32_t & g_head = (which == 1) ? arc_b1_head : arc_b2_head;
+        int32_t & g_tail = (which == 1) ? arc_b1_tail : arc_b2_tail;
+        int32_t & g_len  = (which == 1) ? arc_b1_len  : arc_b2_len;
+        const int32_t p = arc_ghost_prev[key];
+        const int32_t n = arc_ghost_next[key];
+        if (p >= 0) {
+            arc_ghost_next[p] = n;
+        } else {
+            g_head = n;
+        }
+        if (n >= 0) {
+            arc_ghost_prev[n] = p;
+        } else {
+            g_tail = p;
+        }
+        arc_ghost_prev[key] = -1;
+        arc_ghost_next[key] = -1;
+        arc_ghost_list[key] = 0;
+        g_len--;
+    }
+
+    int32_t arc_ghost_pop_lru(int8_t which) {
+        const int32_t k = (which == 1) ? arc_b1_head : arc_b2_head;
+        if (k >= 0) {
+            arc_ghost_remove(k);
+        }
+        return k;
+    }
+
+    void arc_ghost_push_mru(int8_t which, int32_t key) {
+        const int32_t live = std::max<int32_t>(0, n_slots - n_dead);
+        if (live <= 0 || key < 0 || (size_t) key >= arc_ghost_list.size()) {
+            return;
+        }
+        if (arc_ghost_list[key] != 0) {
+            arc_ghost_remove(key);
+        }
+        // Maintain strict ghost cap |B1| + |B2| <= live (so |T1| + |T2| + |B1| + |B2| <= 2 * live).
+        while (arc_b1_len + arc_b2_len >= live) {
+            if (which == 1) {
+                if (arc_b1_len > 0) {
+                    arc_ghost_pop_lru(1);
+                } else if (arc_b2_len > 0) {
+                    arc_ghost_pop_lru(2);
+                } else {
+                    break;
+                }
+            } else {
+                if (arc_b2_len > 0) {
+                    arc_ghost_pop_lru(2);
+                } else if (arc_b1_len > 0) {
+                    arc_ghost_pop_lru(1);
+                } else {
+                    break;
+                }
+            }
+        }
+        if (arc_b1_len + arc_b2_len >= live) {
+            return;
+        }
+        int32_t & g_head = (which == 1) ? arc_b1_head : arc_b2_head;
+        int32_t & g_tail = (which == 1) ? arc_b1_tail : arc_b2_tail;
+        int32_t & g_len  = (which == 1) ? arc_b1_len  : arc_b2_len;
+        arc_ghost_prev[key] = g_tail;
+        arc_ghost_next[key] = -1;
+        if (g_tail >= 0) {
+            arc_ghost_next[g_tail] = key;
+        } else {
+            g_head = key;
+        }
+        g_tail = key;
+        arc_ghost_list[key] = which;
+        g_len++;
     }
 
     // move slot s to the most recently used end of list c
@@ -102,6 +341,12 @@ struct moe_cache_lru {
         GGML_ASSERT(c >= 0 && c < n_class);
         const int from = list_of[s];
         GGML_ASSERT(from >= 0 && from < n_class);
+        if (arc_enabled && from != c) {
+            if (from == ARC_LIST_T1) { arc_t1_len--; }
+            else if (from == ARC_LIST_T2) { arc_t2_len--; }
+            if (c == ARC_LIST_T1) { arc_t1_len++; }
+            else if (c == ARC_LIST_T2) { arc_t2_len++; }
+        }
         if (from == c && s == (cold ? head[from] : tail[from])) {
             return;
         }
@@ -153,7 +398,14 @@ struct moe_cache_lru {
     // Centralized class-zero guard for uncredited / sub-1.0 / non-finite CRF keys before taking log2.
     // For any credited key (crf >= 1.0f), returns floor(log2(crf)) clamped to [0, n_class - 1].
     // With PFPRIOR active, ranked keys within prior_limit receive at least prior_class.
+    // With ARC active, maps floor/frequent keys to ARC_LIST_T2 and single-use keys to ARC_LIST_T1.
     int class_of(int32_t key) const {
+        if (arc_enabled) {
+            if (key < 0 || (size_t) key >= crf.size()) {
+                return ARC_LIST_T1;
+            }
+            return (is_prior_floor(key) || crf[key] >= 2.0f) ? ARC_LIST_T2 : ARC_LIST_T1;
+        }
         if (key < 0 || (size_t) key >= crf.size()) {
             return 0;
         }
@@ -217,7 +469,72 @@ struct moe_cache_lru {
         return -1;
     }
 
+    // ARC victim picker with strict PFPRIOR eviction-floor preservation:
+    //   1. Always take an empty live slot from ARC_LIST_FREE first.
+    //   2. Pass 1 (skip_floor = true): pick LRU non-selected, non-busy, non-keep, NON-FLOOR slot from preferred
+    //      ARC list (for_scan prefers T1; otherwise T1 iff t1_len > arc_target or (b2_hit && t1_len == arc_target)),
+    //      falling back to the other resident list so floor experts are NEVER evicted while any non-floor slot exists.
+    //   3. Pass 2 (skip_floor = false): only when every remaining evictable slot is a floor expert, pick the
+    //      lowest-priority (highest prior_rank) LRU floor slot so we never spuriously abort.
+    template <typename K>
+    int32_t arc_victim_keep(int32_t il, bool b2_hit, bool for_scan, K && keep) const {
+        for (int32_t s = head[ARC_LIST_FREE]; s >= 0; s = next[s]) {
+            if (!is_busy(s) && !keep(s)) {
+                return s;
+            }
+        }
+        const bool prefer_t1 = for_scan
+                ? (head[ARC_LIST_T1] >= 0)
+                : (arc_t1_len > 0 && (arc_t1_len > arc_target || (b2_hit && arc_t1_len == arc_target)));
+        const int order[2] = { prefer_t1 ? ARC_LIST_T1 : ARC_LIST_T2, prefer_t1 ? ARC_LIST_T2 : ARC_LIST_T1 };
+
+        // Pass 1: strictly preserve PFPRIOR floor experts.
+        for (int pass = 0; pass < 2; ++pass) {
+            const int lst = order[pass];
+            for (int32_t s = head[lst]; s >= 0; s = next[s]) {
+                const int32_t key = key_of[s];
+                if (is_selected(il, key) || is_busy(s) || keep(s)) {
+                    continue;
+                }
+                if (key < 0) {
+                    return s;
+                }
+                if (is_prior_floor(key)) {
+                    arc_floor_saves++;
+                    continue;
+                }
+                return s;
+            }
+        }
+
+        // Pass 2: every evictable slot is floor-ranked; evict the lowest-priority (highest prior_rank) LRU floor slot.
+        int32_t best_s    = -1;
+        int32_t best_rank = -1;
+        for (int pass = 0; pass < 2; ++pass) {
+            const int lst = order[pass];
+            for (int32_t s = head[lst]; s >= 0; s = next[s]) {
+                const int32_t key = key_of[s];
+                if (is_selected(il, key) || is_busy(s) || keep(s)) {
+                    continue;
+                }
+                const int32_t r = (key >= 0 && (size_t) key < prior_rank.size()) ? prior_rank[key] : 0;
+                if (best_s < 0 || r > best_rank) {
+                    best_s    = s;
+                    best_rank = r;
+                }
+            }
+        }
+        return best_s;
+    }
+
     int32_t victim(int32_t il) const {
+        if (arc_enabled) {
+            const int32_t s = arc_victim_keep(il, /*b2_hit=*/false, /*for_scan=*/false, [](int32_t) { return false; });
+            if (s < 0) {
+                GGML_ABORT("no MoE cache victim");
+            }
+            return s;
+        }
         int32_t res = -1;
         double res_score = -1.0;
         for (int c = 0; c < n_class; ++c) {
@@ -245,6 +562,9 @@ struct moe_cache_lru {
     // fork (R4, NEXTPF): victim() that also skips the slots for which keep(s) is true; -1 if every slot is kept
     template <typename K>
     int32_t victim_keep(int32_t il, K && keep) const {
+        if (arc_enabled) {
+            return arc_victim_keep(il, /*b2_hit=*/false, /*for_scan=*/false, keep);
+        }
         int32_t res = -1;
         double res_score = -1.0;
         for (int c = 0; c < n_class; ++c) {
@@ -338,7 +658,95 @@ struct moe_cache_lru {
                 }
             }
         }
+        if (arc_enabled) {
+            const int32_t live = n_slots - n_dead;
+            if (arc_target < 0 || arc_target > live || arc_b1_len < 0 || arc_b2_len < 0 || arc_b1_len + arc_b2_len > live) {
+                return false;
+            }
+            if (arc_ghost_list.size() != crf.size() || arc_ghost_prev.size() != crf.size() ||
+                    arc_ghost_next.size() != crf.size() || (int32_t) arc_is_scan_slot.size() != n_slots) {
+                return false;
+            }
+            int32_t t1_cnt = 0;
+            int32_t t2_cnt = 0;
+            for (int32_t s = 0; s < n_slots; ++s) {
+                if (list_of[s] < 0) {
+                    continue;
+                }
+                if (key_of[s] >= 0) {
+                    if (list_of[s] == ARC_LIST_T1) {
+                        t1_cnt++;
+                    } else if (list_of[s] == ARC_LIST_T2) {
+                        t2_cnt++;
+                    } else {
+                        return false; // resident slot must be in T1 or T2
+                    }
+                } else if (list_of[s] != ARC_LIST_FREE) {
+                    return false; // empty live slot must be in FREE (0)
+                }
+            }
+            if (t1_cnt != arc_t1_len || t2_cnt != arc_t2_len || t1_cnt + t2_cnt != n_filled) {
+                return false;
+            }
+            const int32_t n_keys = (int32_t) arc_ghost_list.size();
+            auto check_ghost = [&](int8_t which, int32_t g_head, int32_t g_tail, int32_t g_len) {
+                int32_t walked = 0;
+                int32_t cur = g_head;
+                int32_t p   = -1;
+                while (cur >= 0) {
+                    if (cur >= n_keys || arc_ghost_list[cur] != which || arc_ghost_prev[cur] != p || walked > n_keys) {
+                        return false;
+                    }
+                    const int32_t il = key_layer(cur);
+                    const int32_t e  = key_expert(cur);
+                    if (il >= 0 && il < (int32_t) slot_map.size() && slot_map[il] != nullptr &&
+                            e >= 0 && e < n_expert && slot_map[il][e] >= 0 && slot_map[il][e] < n_slots) {
+                        return false; // ghost key must never be resident
+                    }
+                    walked++;
+                    p   = cur;
+                    cur = arc_ghost_next[cur];
+                }
+                return p == g_tail && walked == g_len;
+            };
+            if (!check_ghost(1, arc_b1_head, arc_b1_tail, arc_b1_len) ||
+                    !check_ghost(2, arc_b2_head, arc_b2_tail, arc_b2_len)) {
+                return false;
+            }
+            int32_t total_ghost_marks = 0;
+            for (int32_t k = 0; k < n_keys; ++k) {
+                if (arc_ghost_list[k] != 0) {
+                    if (arc_ghost_list[k] != 1 && arc_ghost_list[k] != 2) {
+                        return false;
+                    }
+                    total_ghost_marks++;
+                }
+            }
+            if (total_ghost_marks != arc_b1_len + arc_b2_len) {
+                return false;
+            }
+        }
         return true;
+    }
+
+    // Evict current occupant of slot s under ARC, recording non-scan evictions in B1/B2 ghost lists.
+    void arc_evict_slot(int32_t s, std::vector<std::pair<int32_t, int32_t>> * upd) {
+        if (key_of[s] >= 0) {
+            const int32_t old_k    = key_of[s];
+            const int     old_list = list_of[s];
+            const bool    was_scan = (size_t) s < arc_is_scan_slot.size() && arc_is_scan_slot[s] != 0;
+            slot_map[key_layer(old_k)][key_expert(old_k)] = empty;
+            if (upd) {
+                upd->emplace_back(old_k, empty);
+            }
+            key_of[s] = -1;
+            if (!was_scan) {
+                const int8_t ghost_dst = (old_list == ARC_LIST_T2) ? 2 : 1;
+                arc_ghost_push_mru(ghost_dst, old_k);
+            }
+        } else {
+            n_filled++;
+        }
     }
 
     // give a slot to each expert selected by ids (n_tokens tokens) in layer il
@@ -351,7 +759,8 @@ struct moe_cache_lru {
     template <typename F>
     bool plan(int32_t il, const int32_t * ids, size_t n_ids, int64_t n_tokens, int32_t n_used, int32_t n_zero, F && n_cpu,
             std::vector<fill> & fills, std::vector<fill> & cpu, size_t & n_hit, bool advance = true, int32_t few_rows = 0,
-            std::vector<std::pair<int32_t, int32_t>> * upd = nullptr, const int32_t * deferred = nullptr) {
+            std::vector<std::pair<int32_t, int32_t>> * upd = nullptr, const int32_t * deferred = nullptr,
+            int scan_hint = -1) {
         fills.clear();
         cpu.clear();
         n_hit = 0;
@@ -390,19 +799,47 @@ struct moe_cache_lru {
             }
             return false;
         };
+
+        const bool is_scan = arc_enabled && ((scan_hint > 0) || (scan_hint < 0 && is_scan_batch(n_tokens, n_used, uniq.size())));
+        if (arc_enabled) {
+            arc_sync_lengths();
+            if (is_scan) {
+                arc_scan_batches++;
+            }
+        }
+
         misses.clear();
         for (int32_t e : uniq) {
             const int32_t key = make_key(il, e);
-            if (confirmed(e)) {
-                use(il, key);
+            if (arc_enabled) {
                 if (slots[e] < n_slots) {
-                    move(slots[e], class_of(key));
+                    n_hit++;
+                    if (is_scan) {
+                        // Scan hits do NOT promote T1 -> T2 and do NOT disturb T2 MRU order.
+                        arc_scan_hits++;
+                    } else if (confirmed(e)) {
+                        use(il, key);
+                        move(slots[e], ARC_LIST_T2, false);
+                        arc_is_scan_slot[slots[e]] = 0;
+                    }
+                } else {
+                    if (!is_scan && confirmed(e)) {
+                        use(il, key);
+                    }
+                    misses.push_back(e);
                 }
-            }
-            if (slots[e] < n_slots) {
-                n_hit++;
             } else {
-                misses.push_back(e);
+                if (confirmed(e)) {
+                    use(il, key);
+                    if (slots[e] < n_slots) {
+                        move(slots[e], class_of(key));
+                    }
+                }
+                if (slots[e] < n_slots) {
+                    n_hit++;
+                } else {
+                    misses.push_back(e);
+                }
             }
         }
 
@@ -477,11 +914,98 @@ struct moe_cache_lru {
         // so consecutive experts often get consecutive slots and one upload
         std::sort(misses.begin(), misses.end());
         int32_t n_staged = 0;
+        const int32_t live_cap = n_slots - n_dead;
         for (int32_t e : misses) {
+            const int32_t key = make_key(il, e);
+            if (arc_enabled) {
+                const bool conf = confirmed(e);
+                int8_t ghost = 0;
+                bool b2_hit = false;
+                if (is_scan) {
+                    arc_scan_misses++;
+                    if (arc_ghost_list[key] != 0) {
+                        arc_ghost_remove(key);
+                    }
+                } else {
+                    ghost = arc_ghost_list[key];
+                    if (ghost == 1) {
+                        arc_b1_hits++;
+                        const int32_t delta = (arc_b1_len >= arc_b2_len) ? 1 : std::max<int32_t>(1, arc_b2_len / std::max<int32_t>(1, arc_b1_len));
+                        arc_target = std::min<int32_t>(live_cap, arc_target + delta);
+                        arc_ghost_remove(key);
+                    } else if (ghost == 2) {
+                        arc_b2_hits++;
+                        b2_hit = true;
+                        const int32_t delta = (arc_b2_len >= arc_b1_len) ? 1 : std::max<int32_t>(1, arc_b1_len / std::max<int32_t>(1, arc_b2_len));
+                        arc_target = std::max<int32_t>(0, arc_target - delta);
+                        arc_ghost_remove(key);
+                    } else if (live_cap > 0 && arc_b1_len + arc_b2_len >= live_cap) {
+                        if (arc_b1_len >= arc_b2_len && arc_b1_len > 0) {
+                            arc_ghost_pop_lru(1);
+                        } else if (arc_b2_len > 0) {
+                            arc_ghost_pop_lru(2);
+                        }
+                    }
+                }
+
+                const int32_t s = arc_victim_keep(il, b2_hit, is_scan, [](int32_t) { return false; });
+                if (s < 0) {
+                    GGML_ABORT("no MoE cache victim");
+                }
+                if (admit_budget >= 0 && n_filled == live_cap) {
+                    const int32_t old = key_of[s];
+                    const bool better = old < 0 || ghost != 0 || crf[key] > decayed_crf(key_layer(old), old) + admit_margin;
+                    const bool admit  = better && admit_budget > 0;
+                    if (!admit && n_staged < n_stage) {
+                        if (better) {
+                            declined_budget = true;
+                            declined.push_back(key);
+                        }
+                        slots[e] = stage_base + n_staged;
+                        fills.push_back({ e, stage_base + n_staged });
+                        if (upd) {
+                            upd->emplace_back(key, stage_base + n_staged);
+                        }
+                        n_staged++;
+                        continue;
+                    }
+                    if (admit) {
+                        admit_budget--;
+                    }
+                }
+
+                arc_evict_slot(s, upd);
+                key_of[s] = key;
+                slots[e]  = s;
+                if (is_scan) {
+                    if (is_prior_floor(key)) {
+                        move(s, ARC_LIST_T2, false);
+                        arc_is_scan_slot[s] = 0;
+                    } else {
+                        // Scan miss inserts at T1 LRU head and leaves NO ghost entry when evicted.
+                        move(s, ARC_LIST_T1, true);
+                        arc_is_scan_slot[s] = 1;
+                    }
+                } else if (!conf) {
+                    move(s, ARC_LIST_T1, n_filled == live_cap);
+                    arc_is_scan_slot[s] = 1;
+                } else if (ghost != 0 || is_prior_floor(key)) {
+                    move(s, ARC_LIST_T2, false);
+                    arc_is_scan_slot[s] = 0;
+                } else {
+                    move(s, ARC_LIST_T1, false);
+                    arc_is_scan_slot[s] = 0;
+                }
+                fills.push_back({ e, s });
+                if (upd) {
+                    upd->emplace_back(key, s);
+                }
+                continue;
+            }
+
             const int32_t s = victim(il);
             if (admit_budget >= 0 && n_filled == n_slots - n_dead) {
                 // fork (INKMISS, R3): admit, or stage while staging slots last
-                const int32_t key = make_key(il, e);
                 const int32_t old = key_of[s];
                 const bool better = old < 0 || crf[key] > decayed_crf(key_layer(old), old) + admit_margin;
                 const bool admit  = better && admit_budget > 0;
@@ -511,7 +1035,6 @@ struct moe_cache_lru {
             } else {
                 n_filled++;
             }
-            const int32_t key = make_key(il, e);
             key_of[s] = key;
             slots[e]  = s;
             if (confirmed(e)) {
@@ -546,6 +1069,21 @@ struct moe_cache_lru {
         std::vector<int64_t> last_use;
         std::vector<int64_t> clock;
         std::vector<int32_t> slot_maps; // [slot_map.size() * n_expert]
+        // ARC snapshot fields (populated only when arc_enabled == true)
+        bool                 arc_saved   = false;
+        int32_t              arc_target  = 0;
+        int32_t              arc_t1_len  = 0;
+        int32_t              arc_t2_len  = 0;
+        int32_t              arc_b1_head = -1;
+        int32_t              arc_b1_tail = -1;
+        int32_t              arc_b1_len  = 0;
+        int32_t              arc_b2_head = -1;
+        int32_t              arc_b2_tail = -1;
+        int32_t              arc_b2_len  = 0;
+        std::vector<int8_t>  arc_ghost_list;
+        std::vector<int32_t> arc_ghost_prev;
+        std::vector<int32_t> arc_ghost_next;
+        std::vector<uint8_t> arc_is_scan_slot;
     };
 
     struct verify_replay_step {
@@ -585,6 +1123,22 @@ struct moe_cache_lru {
                 std::copy_n(slot_map[il], n_expert, snap.slot_maps.data() + il * (size_t) n_expert);
             }
         }
+        snap.arc_saved = arc_enabled;
+        if (arc_enabled) {
+            snap.arc_target       = arc_target;
+            snap.arc_t1_len       = arc_t1_len;
+            snap.arc_t2_len       = arc_t2_len;
+            snap.arc_b1_head      = arc_b1_head;
+            snap.arc_b1_tail      = arc_b1_tail;
+            snap.arc_b1_len       = arc_b1_len;
+            snap.arc_b2_head      = arc_b2_head;
+            snap.arc_b2_tail      = arc_b2_tail;
+            snap.arc_b2_len       = arc_b2_len;
+            snap.arc_ghost_list   = arc_ghost_list;
+            snap.arc_ghost_prev   = arc_ghost_prev;
+            snap.arc_ghost_next   = arc_ghost_next;
+            snap.arc_is_scan_slot = arc_is_scan_slot;
+        }
     }
 
     void restore_policy_snapshot(const policy_snapshot & snap) {
@@ -606,6 +1160,21 @@ struct moe_cache_lru {
             if (slot_map[il] != nullptr) {
                 std::copy_n(snap.slot_maps.data() + il * (size_t) n_expert, n_expert, slot_map[il]);
             }
+        }
+        if (arc_enabled && snap.arc_saved) {
+            arc_target       = snap.arc_target;
+            arc_t1_len       = snap.arc_t1_len;
+            arc_t2_len       = snap.arc_t2_len;
+            arc_b1_head      = snap.arc_b1_head;
+            arc_b1_tail      = snap.arc_b1_tail;
+            arc_b1_len       = snap.arc_b1_len;
+            arc_b2_head      = snap.arc_b2_head;
+            arc_b2_tail      = snap.arc_b2_tail;
+            arc_b2_len       = snap.arc_b2_len;
+            arc_ghost_list   = snap.arc_ghost_list;
+            arc_ghost_prev   = snap.arc_ghost_prev;
+            arc_ghost_next   = snap.arc_ghost_next;
+            arc_is_scan_slot = snap.arc_is_scan_slot;
         }
     }
 
@@ -695,20 +1264,34 @@ struct moe_cache_lru {
 
         for (int32_t i = 0; i < n_borrow; ++i) {
             const int32_t e = borrow_list[i];
-            const int32_t s = victim(il);
-            if (key_of[s] >= 0) {
-                const int32_t old_k = key_of[s];
-                slot_map[key_layer(old_k)][key_expert(old_k)] = empty;
-                if (upd) {
-                    upd->emplace_back(old_k, empty);
-                }
-            } else {
-                n_filled++;
+            if (arc_enabled) {
+                arc_sync_lengths();
             }
+            const int32_t s = victim(il);
             const int32_t key = make_key(il, e);
-            key_of[s] = key;
-            slots[e]  = s;
-            move(s, class_of(key));
+            if (arc_enabled) {
+                if (arc_ghost_list[key] != 0) {
+                    arc_ghost_remove(key);
+                }
+                arc_evict_slot(s, upd);
+                key_of[s] = key;
+                slots[e]  = s;
+                move(s, is_prior_floor(key) ? ARC_LIST_T2 : ARC_LIST_T1, false);
+                arc_is_scan_slot[s] = 0;
+            } else {
+                if (key_of[s] >= 0) {
+                    const int32_t old_k = key_of[s];
+                    slot_map[key_layer(old_k)][key_expert(old_k)] = empty;
+                    if (upd) {
+                        upd->emplace_back(old_k, empty);
+                    }
+                } else {
+                    n_filled++;
+                }
+                key_of[s] = key;
+                slots[e]  = s;
+                move(s, class_of(key));
+            }
             fills.push_back({ e, s });
             if (upd) {
                 upd->emplace_back(key, s);
@@ -904,7 +1487,12 @@ struct moe_cache_lru {
                 const int32_t key = make_key(il, e);
                 use(il, key);
                 if (slots[e] >= 0 && slots[e] < n_slots) {
-                    move(slots[e], class_of(key));
+                    if (arc_enabled) {
+                        move(slots[e], ARC_LIST_T2, false);
+                        arc_is_scan_slot[slots[e]] = 0;
+                    } else {
+                        move(slots[e], class_of(key));
+                    }
                 }
             }
             if (advance) {

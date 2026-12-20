@@ -97,6 +97,11 @@ static __global__ void k_moe_og_publish(const int32_t * __restrict__ ids, int n_
         s_pf_used = 0;
         s_pf_enabled = false;
         ggml_moe_og_pf_ring * pf = (ggml_moe_og_pf_ring *) (uintptr_t) ring->pf_ring_ptr;
+        if (pf && og_ld_volatile_u64((const unsigned long long *) &pf->idle_mode) != 0) {
+            // Immediate doorbell halt signal for idle-window prefetch before miss check or demand copies.
+            *(volatile uint64_t *) &pf->demand_doorbell = ctrl[0] + 1ULL;
+            __threadfence_system();
+        }
         if (pf && og_ld_volatile_u64((const unsigned long long *) &pf->enabled) != 0 &&
                 layer >= 0 && layer < GGML_MOE_OG_PF_MAX_LAYERS) {
             s_pf_enabled = true;
@@ -226,6 +231,19 @@ static __global__ void k_moe_og_pf_tag(uint64_t * dst, uint64_t val) {
     __threadfence();
     atomicExch((unsigned long long *) dst, (unsigned long long) val);
     __threadfence();
+}
+
+// Signals exact demand copy completion on ctx.stream() so idle-window prefetch opens only after exact misses finish.
+static __global__ void k_moe_og_pf_idle_open(const unsigned long long * ctrl, ggml_moe_og_ring * ring) {
+    if (threadIdx.x != 0 || blockIdx.x != 0) {
+        return;
+    }
+    ggml_moe_og_pf_ring * pf = (ggml_moe_og_pf_ring *) (uintptr_t) ring->pf_ring_ptr;
+    if (pf && og_ld_volatile_u64((const unsigned long long *) &pf->idle_mode) != 0) {
+        __threadfence_system();
+        *(volatile uint64_t *) &pf->demand_done_seq = ctrl[1];
+        __threadfence_system();
+    }
 }
 
 // Non-blocking GPU prefetch submitter (runs after layer L FFN to prefetch cold predicted experts for layer L+1)
@@ -722,6 +740,11 @@ static void og_pf_worker_main(int dev, ggml_moe_og_pf_ring * pf) {
         ggml_moe_og_store_rel(&pf->stopped, 1);
         return;
     }
+    cudaEvent_t chunk_ev = nullptr;
+    if (cudaEventCreateWithFlags(&chunk_ev, cudaEventDisableTiming) != cudaSuccess) {
+        (void) cudaGetLastError();
+        chunk_ev = nullptr;
+    }
     uint64_t * d_tags  = (uint64_t *) (uintptr_t) ggml_moe_og_load_acq(&pf->d_tags_ptr);
     uint64_t * d_stamp = (uint64_t *) (uintptr_t) ggml_moe_og_load_acq(&pf->d_stamp_ptr);
     const size_t tags_bytes  = (size_t) GGML_MOE_OG_PF_MAX_LAYERS * GGML_MOE_OG_PF_MAX_K * sizeof(uint64_t);
@@ -767,6 +790,121 @@ static void og_pf_worker_main(int dev, ggml_moe_og_pf_ring * pf) {
         const int set = ly.set;
         const int slot_stride = pf->budget > 0 ? (std::min)(pf->budget, ly.k_pf) : ly.k_pf;
         int lim = (std::min)(rec.n_cold, slot_stride);
+        const bool idle_mode = ggml_moe_og_load_acq(&pf->idle_mode) != 0;
+
+        if (idle_mode) {
+            const uint64_t arm_seq = ggml_moe_og_load_acq(&pf->demand_doorbell);
+            const size_t chunk_sz_raw = (size_t) ggml_moe_og_load_acq(&pf->idle_chunk_bytes);
+            const size_t chunk_sz = chunk_sz_raw >= 65536u ? chunk_sz_raw : 524288u;
+            auto is_preempted = [&]() -> bool {
+                if (ggml_moe_og_load_acq(&pf->pause_req) || ggml_moe_og_load_acq(&pf->stop_req) ||
+                        ggml_moe_og_load_acq(&pf->enabled) == 0) {
+                    return true;
+                }
+                if (ggml_moe_og_load_acq(&pf->demand_doorbell) != arm_seq) {
+                    return true;
+                }
+                const uint64_t entered   = ggml_moe_og_load_acq(&pf->entered_layer);
+                const uint64_t ent_stamp = entered >> 16;
+                const int32_t  ent_layer = (int32_t) (entered & 0xffff);
+                return ent_stamp > rec.stamp || (ent_stamp == rec.stamp && ent_layer == rec.layer);
+            };
+            // Wait until layer L's exact demand copies complete (demand_done_seq >= arm_seq) before starting any chunk.
+            bool wait_aborted = false;
+            while (ggml_moe_og_load_acq(&pf->demand_done_seq) < arm_seq) {
+                if (is_preempted()) {
+                    og_pf_count(&pf->stat_idle_preempted, (uint64_t) lim);
+                    og_pf_count(&pf->stat_aborted_late,   (uint64_t) lim);
+                    wait_aborted = true;
+                    break;
+                }
+                og_cpu_pause();
+            }
+            if (wait_aborted) {
+                continue;
+            }
+            bool halted = false;
+            for (int j = 0; j < lim && !halted; ++j) {
+                if (is_preempted()) {
+                    og_pf_count(&pf->stat_idle_preempted, (uint64_t) (lim - j));
+                    og_pf_count(&pf->stat_aborted_late,   (uint64_t) (lim - j));
+                    break;
+                }
+                const int e = rec.experts[j];
+                if (e < 0 || e >= ly.n_expert) {
+                    continue;
+                }
+                const int slot = ly.pf_base + set * slot_stride + j;
+                og_pf_count(&pf->stat_idle_issued);
+                bool ok = true;
+                uint64_t cbytes = 0;
+                for (int ip = 0; ip < ly.n_tensors && ok; ++ip) {
+                    char * dst_base = (char *) (uintptr_t) (ly.bank_base[ip] + (uint64_t) slot * ly.bank_stride[ip]);
+                    const char * src_base = (const char *) (uintptr_t) (ly.host_base[ip] + (uint64_t) e * ly.host_stride[ip]);
+                    const size_t nbytes = (size_t) ly.copy_bytes[ip];
+                    if (!dst_base || !src_base || nbytes == 0) {
+                        ok = false;
+                        break;
+                    }
+                    for (size_t off = 0; off < nbytes; off += chunk_sz) {
+                        if (is_preempted()) {
+                            uint64_t rem_chunks = (uint64_t) ((nbytes - off + chunk_sz - 1u) / chunk_sz);
+                            for (int ip2 = ip + 1; ip2 < ly.n_tensors; ++ip2) {
+                                rem_chunks += (uint64_t) (((size_t) ly.copy_bytes[ip2] + chunk_sz - 1u) / chunk_sz);
+                            }
+                            og_pf_count(&pf->stat_idle_preempted);
+                            og_pf_count(&pf->stat_aborted_late, (uint64_t) (lim - j));
+                            og_pf_count(&pf->stat_idle_aborted_chunks, rem_chunks);
+                            ok = false;
+                            halted = true;
+                            break;
+                        }
+                        const size_t len = (std::min)(chunk_sz, nbytes - off);
+                        if (cudaMemcpyAsync(dst_base + off, src_base + off, len, cudaMemcpyHostToDevice, pf_stream) != cudaSuccess) {
+                            (void) cudaGetLastError();
+                            og_pf_count(&pf->stat_errors);
+                            ok = false;
+                            break;
+                        }
+                        if (chunk_ev != nullptr && cudaEventRecord(chunk_ev, pf_stream) == cudaSuccess) {
+                            while (cudaEventQuery(chunk_ev) == cudaErrorNotReady) {
+                                if (ggml_moe_og_load_acq(&pf->pause_req) || ggml_moe_og_load_acq(&pf->stop_req)) {
+                                    ok = false;
+                                    halted = true;
+                                    break;
+                                }
+                                og_cpu_pause();
+                            }
+                        } else {
+                            (void) cudaStreamSynchronize(pf_stream);
+                        }
+                        og_pf_count(&pf->stat_idle_chunks);
+                        cbytes += len;
+                        if (!ok) {
+                            break;
+                        }
+                    }
+                }
+                // Publish zero-copy takeover tag ONLY if every chunk of every projection completed without preemption.
+                if (ok && !is_preempted()) {
+                    k_moe_og_pf_tag<<<1, 1, 0, pf_stream>>>(d_tags + ly.tail * GGML_MOE_OG_PF_MAX_K + j,
+                            og_pf_pack_tag((uint32_t) rec.stamp, rec.layer, e));
+                    if (cudaGetLastError() != cudaSuccess) {
+                        og_pf_count(&pf->stat_errors);
+                    } else {
+                        og_pf_count(&pf->stat_copied_experts);
+                        og_pf_count(&pf->stat_copied_bytes, cbytes);
+                    }
+                } else if (ok) {
+                    // Finished last chunk just as doorbell fired; skip tag write and record late preemption.
+                    og_pf_count(&pf->stat_idle_preempted);
+                    og_pf_count(&pf->stat_aborted_late);
+                    halted = true;
+                }
+            }
+            continue;
+        }
+
         for (int j = 0; j < lim; ++j) {
             if (ggml_moe_og_load_acq(&pf->pause_req) || ggml_moe_og_load_acq(&pf->stop_req) ||
                     ggml_moe_og_load_acq(&pf->enabled) == 0) {
@@ -817,6 +955,9 @@ static void og_pf_worker_main(int dev, ggml_moe_og_pf_ring * pf) {
         }
     }
     (void) cudaStreamSynchronize(pf_stream);
+    if (chunk_ev != nullptr) {
+        (void) cudaEventDestroy(chunk_ev);
+    }
     (void) cudaStreamDestroy(pf_stream);
     ggml_moe_og_store_rel(&pf->stopped, 1);
 }
@@ -928,6 +1069,11 @@ void ggml_cuda_moe_og_slots(ggml_backend_cuda_context & ctx, ggml_tensor * dst) 
             (const unsigned long long *) ctrl->data, ring, (int32_t *) dst->data);
     }
     CUDA_CHECK(cudaGetLastError());
+    ggml_moe_og_pf_ring * pf_idle = og_pf_lookup(ring);
+    if (pf_idle != nullptr && ggml_moe_og_load_acq(&pf_idle->idle_mode) != 0) {
+        k_moe_og_pf_idle_open<<<1, 1, 0, ctx.stream()>>>((const unsigned long long *) ctrl->data, ring);
+        CUDA_CHECK(cudaGetLastError());
+    }
 }
 
 static size_t og_page_size() {

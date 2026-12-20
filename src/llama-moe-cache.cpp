@@ -14,6 +14,7 @@
 #include "llama-moe-onegraph.h"
 #include "llama-moe-og-exact.h"
 #include "llama-moe-cache-lru.h"
+#include "llama-moe-idle-prefetch.h"
 #include "ggml-h2d-budget.h"
 #include "../ggml/src/ggml-backend-impl.h" // [EP2] ggml_backend_is_meta, ggml_backend_meta_simple_backend, ggml_backend_meta_mirrored_simple_tensor
 
@@ -614,6 +615,8 @@ struct llama_moe_cache::impl {
     int32_t og_pf_k = 0;
     int32_t og_pf_budget = 0;
     int32_t n_pf = 0; // ping-pong async prefetch slots appended to each bank when ONEGRAPH prefetch is active
+    bool    og_idle_pf_on = false; // LLAMA_MOE_IDLE_PREFETCH=1 (default OFF)
+    bool    arc_on = false;        // LLAMA_MOE_CACHE_ARC=1 (default OFF)
     int32_t n_vstage = 0; // fork (NANO-EXACT-PF B5/S1): temporary verify staging slots (0 unless LLAMA_NANO_EXACT_PF_VERIFY=1)
     llama_moe_verify_tx_tracker verify_tx;
     struct verify_tx_layer {
@@ -906,17 +909,32 @@ struct llama_moe_cache::impl {
         if (og_early || og_verify) {
             og_id_limit = GGML_MOE_OG_RECORD_IDS;
         }
+        arc_on = llama_moe_cache_arc_enabled();
+        const bool want_idle_pf = llama_moe_idle_prefetch_enabled();
         const bool exact_placement = llama_moe_og_exact_placement_ok(devices.size(), model.split_mode() == LLAMA_SPLIT_MODE_TENSOR, model.has_moe_bucket_splits, layers.size());
-        if (!og_early && moe_prefetch != 0 && !no_alloc && !tsplit && devices.size() == 1 && !kvtail_ok &&
+        const bool exact_pf_active_cfg = (model.arch == LLM_ARCH_NEMOCHONK && llama_moe_og_exact_enabled() && exact_placement);
+        if (want_idle_pf && exact_pf_active_cfg) {
+            LLAMA_LOG_WARN("%s: [IDLE-PF] LLAMA_MOE_IDLE_PREFETCH=1 deferred while LLAMA_NANO_EXACT_PF=1 is active "
+                    "(exact-PF uses its own router-first copy stream; idle-PF currently hooks the ONEGRAPH staging ring)\n", __func__);
+        }
+        if (!og_early && (moe_prefetch != 0 || want_idle_pf) && !no_alloc && !tsplit && devices.size() == 1 && !kvtail_ok &&
                 n_zero == 0 && !round_on && !stage_on && fewrow_r == 0 && !trace_requested &&
                 ram_tier == nullptr &&
-                !(model.arch == LLM_ARCH_NEMOCHONK && llama_moe_og_exact_enabled() && exact_placement) &&
+                !exact_pf_active_cfg &&
                 layers.size() <= GGML_MOE_OG_PF_MAX_LAYERS &&
                 llama_moe_og::mode((model.arch == LLM_ARCH_QWEN4EXP && !kvtail_ok) || (model.arch == LLM_ARCH_NEMOCHONK && model.nano_og_auto)) == 1) {
             const char * kv = getenv("LLAMA_MOE_PREFETCH_K");
             const char * bv = getenv("LLAMA_MOE_PREFETCH_BUDGET");
-            og_pf_k = (kv && kv[0]) ? std::clamp(atoi(kv), 1, GGML_MOE_OG_PF_MAX_K) : 8;
-            og_pf_budget = (bv && bv[0]) ? std::clamp(atoi(bv), 1, og_pf_k) : std::min<int32_t>(2, og_pf_k);
+            og_idle_pf_on = want_idle_pf;
+            if (og_idle_pf_on) {
+                const int32_t ring_slots = llama_moe_idle_prefetch_slots();
+                const int32_t def_budget = std::max<int32_t>(1, ring_slots / GGML_MOE_OG_PF_SETS);
+                og_pf_k = (kv && kv[0]) ? std::clamp(atoi(kv), 1, GGML_MOE_OG_PF_MAX_K) : std::max<int32_t>(llama_moe_idle_prefetch_k(), def_budget);
+                og_pf_budget = (bv && bv[0]) ? std::clamp(atoi(bv), 1, og_pf_k) : std::min<int32_t>(def_budget, og_pf_k);
+            } else {
+                og_pf_k = (kv && kv[0]) ? std::clamp(atoi(kv), 1, GGML_MOE_OG_PF_MAX_K) : 8;
+                og_pf_budget = (bv && bv[0]) ? std::clamp(atoi(bv), 1, og_pf_k) : std::min<int32_t>(2, og_pf_k);
+            }
             n_pf = GGML_MOE_OG_PF_SETS * og_pf_budget;
         }
         if (og_pf_k == 0 && !no_alloc && !tsplit && devices.size() == 1 && !kvtail_ok &&
@@ -1048,7 +1066,7 @@ struct llama_moe_cache::impl {
                 // the optional prefetch/verify tail slots took the bytes the experts of one token need: drop them, size again
                 LLAMA_LOG_WARN("%s: %s off: reserving %d tail slots per group left %d demand slots (< %d experts per token)\n",
                         __func__, n_vstage > 0 ? "[NANO-EXACT-PF-VERIFY]" : "[ONEGRAPH-PF]", n_pf, g.n_slots, n_expert_used);
-                n_pf = 0; og_pf_k = 0; og_pf_budget = 0; n_vstage = 0;
+                n_pf = 0; og_pf_k = 0; og_pf_budget = 0; n_vstage = 0; og_idle_pf_on = false;
                 g.n_slots = 0;
                 while (g.n_slots < max_slots && alloc_size(g, g.n_slots + 1) <= grow_lim) {
                     g.n_slots++;
@@ -1060,9 +1078,15 @@ struct llama_moe_cache::impl {
                 continue;
             }
             g.lru.init((int32_t) layers.size(), n_expert, g.n_slots);
+            if (arc_on) {
+                g.lru.set_arc(true);
+            }
             if (ep2) {
                 for (int d = 0; d < 2; ++d) {
                     g.ep2_lru[d].init((int32_t) layers.size(), n_expert, g.n_slots);
+                    if (arc_on) {
+                        g.ep2_lru[d].set_arc(true);
+                    }
                 }
             }
             init_stage(g);
@@ -1071,6 +1095,10 @@ struct llama_moe_cache::impl {
         }
         if (n_tensors_host == 0) {
             throw std::runtime_error("MoE cache is too small to hold the experts of one token");
+        }
+        if (arc_on) {
+            LLAMA_LOG_WARN("%s: [MOE-ARC] scan-resistant ARC replacement enabled (LLAMA_MOE_CACHE_ARC=1, %zu group(s))\n",
+                    __func__, groups.size());
         }
 
         auto init_ctx = [](size_t n_tensors) {
@@ -1511,7 +1539,8 @@ struct llama_moe_cache::impl {
                 [this, id](const ggml_moe_og_rec & rec, std::vector<ggml_moe_og_copy> & copies,
                            std::vector<std::pair<int32_t, int32_t>> & upd) { return og_serve(id, rec, copies, upd); },
                 [this, id](int32_t * table) { og_snapshot(id, table); },
-                want_og, exact_pf_arg ? 0 : og_pf_k, exact_pf_arg ? 0 : og_pf_budget, /*pre_pinned=*/false, exact_pf_arg));
+                want_og, exact_pf_arg ? 0 : og_pf_k, exact_pf_arg ? 0 : og_pf_budget, /*pre_pinned=*/false, exact_pf_arg,
+                exact_pf_arg ? false : og_idle_pf_on));
             if (og_early && og_devs[id] && want_og == 1) {
                 LLAMA_LOG_INFO("%s: [ONEGRAPH] exact early demand enabled (up to %d routes per bank)\n", __func__, og_id_limit);
             }
@@ -3390,6 +3419,9 @@ struct llama_moe_cache::impl {
                 const int32_t key = lru.key_of[s];
                 if (key >= 0 && lru.list_of[s] >= 0 && lru.class_of(key) != lru.list_of[s]) {
                     lru.move(s, lru.class_of(key));
+                    if (lru.arc_enabled && (size_t) s < lru.arc_is_scan_slot.size()) {
+                        lru.arc_is_scan_slot[s] = 0;
+                    }
                 }
             }
             if (lru.prior_limit == 0) {
@@ -3599,6 +3631,20 @@ struct llama_moe_cache::impl {
             ggml_backend_synchronize(nw_backend);
             ggml_backend_event_free(nw_event);
             ggml_backend_free(nw_backend);
+        }
+        if (arc_on) {
+            for (size_t ig = 0; ig < groups.size(); ++ig) {
+                const moe_cache_lru & lru = groups[ig].lru;
+                if (groups[ig].n_slots <= 0 || !lru.arc_enabled) {
+                    continue;
+                }
+                LLAMA_LOG_WARN("llama_moe_cache: [MOE-ARC] group %zu: target=%d T1=%d T2=%d B1=%d B2=%d "
+                        "b1_hits=%llu b2_hits=%llu scan_batches=%llu scan_hits=%llu scan_misses=%llu floor_saves=%llu\n",
+                        ig, lru.arc_target, lru.arc_t1_len, lru.arc_t2_len, lru.arc_b1_len, lru.arc_b2_len,
+                        (unsigned long long) lru.arc_b1_hits, (unsigned long long) lru.arc_b2_hits,
+                        (unsigned long long) lru.arc_scan_batches, (unsigned long long) lru.arc_scan_hits,
+                        (unsigned long long) lru.arc_scan_misses, (unsigned long long) lru.arc_floor_saves);
+            }
         }
         log_stats();
         split.log_summary();
@@ -5243,16 +5289,26 @@ struct llama_moe_cache::impl {
         for (size_t ig = 0; ig < groups.size(); ++ig) {
             group & g = groups[ig];
             moe_cache_lru & lru = g.lru;
+            const bool    was_arc    = lru.arc_enabled;
+            const int32_t old_slots  = lru.n_slots;
+            const int32_t old_target = lru.arc_target;
             // the filled slots in list order (classes low to high, each least recently used first) and their scores
             std::vector<std::pair<int32_t, int>> order;
             std::vector<std::pair<double, int32_t>> score;
             for (int c = 0; c < moe_cache_lru::n_class; ++c) {
-                for (int32_t s = lru.head[c]; s >= 0; s = lru.next[s]) {
+                int32_t pos = 0;
+                for (int32_t s = lru.head[c]; s >= 0; s = lru.next[s], ++pos) {
                     const int32_t key = lru.key_of[s];
                     if (key >= 0) {
                         order.emplace_back(key, c);
-                        const int64_t age = lru.clock[lru.key_layer(key)] - lru.last_use[key];
-                        score.push_back({ std::ldexp((double) age, -c), key });
+                        if (was_arc) {
+                            // Preserve PFPRIOR floor > T2 MRU > T1 MRU (lower score = keep).
+                            const double tier = lru.is_prior_floor(key) ? -3.0 : (c == moe_cache_lru::ARC_LIST_T2 ? -2.0 : -1.0);
+                            score.push_back({ tier - (double) pos * 1e-7, key });
+                        } else {
+                            const int64_t age = lru.clock[lru.key_layer(key)] - lru.last_use[key];
+                            score.push_back({ std::ldexp((double) age, -c), key });
+                        }
                     }
                 }
             }
@@ -5269,6 +5325,9 @@ struct llama_moe_cache::impl {
             std::vector<int64_t>   last_use = std::move(lru.last_use);
             std::vector<int64_t>   clock    = std::move(lru.clock);
             lru.init((int32_t) maps.size(), lru.n_expert, want[ig]);
+            if (was_arc) {
+                lru.arc_target = old_slots > 0 ? std::clamp<int32_t>((int32_t) ((int64_t) old_target * want[ig] / old_slots), 0, want[ig]) : 0;
+            }
             lru.slot_map = maps;
             lru.crf      = std::move(crf);
             lru.last_use = std::move(last_use);
@@ -5288,7 +5347,7 @@ struct llama_moe_cache::impl {
             for (const auto & [key, cls] : order) {
                 const int32_t s = lru.slot_map[lru.key_layer(key)][lru.key_expert(key)];
                 if (s < lru.n_slots) {
-                    lru.move(s, og_verify ? cls : lru.class_of(key)); // unconfirmed fills can have historical CRF but still belong to class zero
+                    lru.move(s, (was_arc || og_verify) ? cls : lru.class_of(key)); // unconfirmed fills can have historical CRF but still belong to class zero
                 }
             }
             g.n_slots = want[ig];
@@ -6344,6 +6403,15 @@ bool llama_moe_cache::needs_bucket_order(int32_t il) const {
 bool llama_moe_cache::og_prefetch_active() const {
     for (const auto & p : pimpl->og_devs) {
         if (p && p->prefetch_active()) {
+            return true;
+        }
+    }
+    return false;
+}
+
+bool llama_moe_cache::og_idle_prefetch_active() const {
+    for (const auto & p : pimpl->og_devs) {
+        if (p && p->idle_prefetch_active()) {
             return true;
         }
     }

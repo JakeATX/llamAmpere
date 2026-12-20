@@ -1,6 +1,7 @@
 // fork (ONEGRAPH, backlog #101): see llama-moe-onegraph.h
 #include "llama-moe-onegraph.h"
 #include "llama-moe-og-exact.h"
+#include "llama-moe-idle-prefetch.h"
 
 #include "llama-impl.h"
 
@@ -46,7 +47,8 @@ bool llama_moe_og::is_explicit() {
 
 llama_moe_og * llama_moe_og::create(ggml_backend_t main, ggml_backend_buffer_type_t buft, int32_t n_expert, int32_t n_rows,
                                     const std::vector<std::pair<void *, size_t>> & pins, serve_fn serve, snapshot_fn snapshot,
-                                    int mode_val, int32_t pf_k, int32_t pf_budget, bool pre_pinned, bool enable_exact_pf) {
+                                    int mode_val, int32_t pf_k, int32_t pf_budget, bool pre_pinned, bool enable_exact_pf,
+                                    bool enable_idle_pf) {
     if (!main || (mode_val != 1 && mode_val != 2)) {
         return nullptr;
     }
@@ -253,6 +255,13 @@ llama_moe_og * llama_moe_og::create(ggml_backend_t main, ggml_backend_buffer_typ
                 og->pf_ring->k_pf     = og->pf_k_val;
                 og->pf_ring->budget   = og->pf_budget_val;
                 og->pf_ring->n_layers = n_rows;
+                if (enable_idle_pf) {
+                    og->pf_ring->idle_mode        = 1;
+                    og->pf_ring->idle_chunk_bytes = (uint64_t) llama_moe_idle_prefetch_chunk_bytes();
+                    LLAMA_LOG_WARN("%s: [IDLE-PF] on: idle-window preemptible staging prefetch (slots=%d sets=%d budget=%d k=%d chunk=%zu KiB)\n",
+                            __func__, GGML_MOE_OG_PF_SETS * og->pf_budget_val, GGML_MOE_OG_PF_SETS,
+                            og->pf_budget_val, og->pf_k_val, (size_t) (og->pf_ring->idle_chunk_bytes / 1024u));
+                }
                 og->ring->pf_ring_ptr = (uint64_t) (uintptr_t) pf_dev;
                 og->pf_bind(og->ring_dev, og->pf_ring);
             } else {
@@ -639,6 +648,26 @@ void llama_moe_og::pf_log_counters(const char * where) const {
             (unsigned long long) sub, (unsigned long long) polled, (unsigned long long) copied, (double) bytes / 1048576.0,
             (unsigned long long) hits, (unsigned long long) dmiss, hits + dmiss ? 100.0 * (double) hits / (double) (hits + dmiss) : 0.0,
             (unsigned long long) used, (unsigned long long) (copied > used ? copied - used : 0), (unsigned long long) late, (unsigned long long) errors);
+    if (ggml_moe_og_load_acq(&pf_ring->idle_mode) != 0) {
+        const uint64_t issued         = ggml_moe_og_load_acq(&pf_ring->stat_idle_issued);
+        const uint64_t taken          = used;
+        const uint64_t wasted         = issued > taken ? issued - taken : 0;
+        const uint64_t preempted      = ggml_moe_og_load_acq(&pf_ring->stat_idle_preempted);
+        const uint64_t chunks         = ggml_moe_og_load_acq(&pf_ring->stat_idle_chunks);
+        const uint64_t aborted_chunks = ggml_moe_og_load_acq(&pf_ring->stat_idle_aborted_chunks);
+        LLAMA_LOG_WARN("llama_moe_og: [IDLE-PF] %s: issued=%llu taken=%llu wasted=%llu preempted=%llu "
+                "(chunks=%llu aborted=%llu copied=%.1f MiB hit=%.1f%% errors=%llu)\n",
+                where,
+                (unsigned long long) issued,
+                (unsigned long long) taken,
+                (unsigned long long) wasted,
+                (unsigned long long) preempted,
+                (unsigned long long) chunks,
+                (unsigned long long) aborted_chunks,
+                (double) bytes / 1048576.0,
+                issued ? 100.0 * (double) taken / (double) issued : 0.0,
+                (unsigned long long) errors);
+    }
 }
 
 void llama_moe_og::pf_pause() {
