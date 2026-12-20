@@ -3293,6 +3293,9 @@ extern "C" {
     #define GGML_GDP_TF_CTRL_STRIDE      8
     #define GGML_GDP_TF_FLAG_COMMIT_CUR  1
     #define GGML_GDP_TF_FLAG_WRITE_TAPE  2
+    #define GGML_GDP_TF_TREE_MASK_BITS   0xFFu
+    #define GGML_GDP_TF_TREE_PARENT_SH   8
+    #define GGML_GDP_TF_TREE_PARENT_BIT  (1u << 29)
 
     // Compact per-token tape float count across all H heads: H * (D + R * (D + Dv) + R + 1).
     GGML_API int64_t ggml_gdp_tapefold_tape_elems_per_tok(int64_t H, int64_t D, int64_t Dv, int64_t R);

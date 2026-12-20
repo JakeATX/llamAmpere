@@ -97,7 +97,9 @@ llama_memory_recurrent::llama_memory_recurrent(
         const bool   arch_ok = model.arch == LLM_ARCH_QWEN35 || model.arch == LLM_ARCH_QWEN35MOE ||
                                model.arch == LLM_ARCH_QWEN3NEXT;
         const char * env_q4s_tree = getenv("LLAMA_Q4S_TREE");
-        this->q4s_tree_on = env_q4s_tree != nullptr && atoi(env_q4s_tree) != 0;
+        const char * env_nano_ht  = getenv("LLAMA_NANO_HYBRID_TREE");
+        this->nano_hybrid_tree_on = env_nano_ht != nullptr && atoi(env_nano_ht) != 0;
+        this->q4s_tree_on = (env_q4s_tree != nullptr && atoi(env_q4s_tree) != 0) || this->nano_hybrid_tree_on;
         this->tree1seq_arch_ok = arch_ok || (this->q4s_tree_on && model.arch == LLM_ARCH_QWEN4EXP);
         if (this->q4s_tree_on && model.arch == LLM_ARCH_QWEN4EXP && !no_alloc) {
             static std::atomic<bool> q4s_tree_logged{false};
@@ -166,6 +168,9 @@ llama_memory_recurrent::llama_memory_recurrent(
             this->rs_shift_skip = false;
             this->conv_span     = false;
             this->conv_span_cols = 0;
+            if (this->nano_hybrid_tree_on && model.arch == LLM_ARCH_NEMOCHONK) {
+                this->tree1seq_arch_ok = true;
+            }
         }
         if (this->gdp_tapefold) {
             LLAMA_LOG_INFO("%s: [GDP-TAPEFOLD] rollback layout = tapefold (1-plane S/R, 2x%d fixed verify tape, n_rs_seq %u)\n",
@@ -932,10 +937,20 @@ bool llama_memory_recurrent::seq_rm(llama_seq_id seq_id, llama_pos p0, llama_pos
                             return false;
                         }
                         tf.pending_rb += (uint32_t) rollback;
-                        if (tf.pending_rb >= tf.n_tokens) {
-                            tf.active     = false;
-                            tf.n_tokens   = 0;
-                            tf.pending_rb = 0;
+                        if (tf.pending_mask != 0u) {
+                            uint32_t drop = (uint32_t) rollback;
+                            for (int b = GGML_GDP_TAPE_MAX_TOK - 1; b >= 0 && drop > 0u; --b) {
+                                if ((tf.pending_mask & (uint8_t) (1u << b)) != 0u) {
+                                    tf.pending_mask &= (uint8_t) ~(1u << b);
+                                    --drop;
+                                }
+                            }
+                        }
+                        if (tf.pending_rb >= tf.n_tokens || (tf.pending_mask == 0u && tf.pending_rb > 0u && tf.n_tokens <= tf.pending_rb)) {
+                            tf.active       = false;
+                            tf.n_tokens     = 0;
+                            tf.pending_rb   = 0;
+                            tf.pending_mask = 0;
                         }
                     } else if (conv_span) {
                         GGML_ASSERT((size_t) seq_id < rs_off.size() && rs_off[seq_id] >= (uint32_t) rollback);
@@ -2243,13 +2258,16 @@ bool llama_memory_recurrent::find_slot(const llama_ubatch & ubatch, bool dry_run
                 const uint32_t s_pl  = r_idx > 0 ? r_idx : (uint32_t) fast_s_plane[src0];
                 s_base_row = (int32_t) (s_pl * size) + src0;
                 r_base_row = (int32_t) (r_idx * size) + src0;
+            } else if (gdp_tapefold) {
+                s_base_row = src0;
+                r_base_row = src0;
             } else if (n_rs_seq > 0) {
                 const uint32_t plane = rs_idx[tree_seq];
                 s_base_row = (int32_t) (plane * size) + src0;
                 r_base_row = s_base_row;
             }
-            const bool need_s_base = (t_tree0 > 0) ||
-                (gdn_replay && (replay_len[tree_seq] > 0 || s_stale[tree_seq] != 0));
+            const bool need_s_base = !gdp_tapefold && ((t_tree0 > 0) ||
+                (gdn_replay && (replay_len[tree_seq] > 0 || s_stale[tree_seq] != 0)));
             t.ub_pos       = ubatch.pos;
             t.n_seq_tokens = n_seq_tokens;
             t.t_tree0      = t_tree0;
@@ -2261,7 +2279,7 @@ bool llama_memory_recurrent::find_slot(const llama_ubatch & ubatch, bool dry_run
             t.armed        = false;
             t.recorded     = true;
             t.live         = true;
-            if (!ensure_tree_staging(n_cols, n_seq_tokens, need_s_base)) {
+            if (!gdp_tapefold && !ensure_tree_staging(n_cols, n_seq_tokens, need_s_base)) {
                 tree1.erase(tree_seq);
                 return false;
             }
@@ -4354,9 +4372,16 @@ bool llama_memory_recurrent::flush_gdp_tapefold(llama_seq_id seq_only, bool sync
         int32_t      cell;
         uint32_t     pending_len;
         uint8_t      tape_bank;
+        uint8_t      pending_mask;
     };
     std::vector<flush_item> items;
     std::vector<llama_seq_id> clear_seqs;
+
+    auto popcnt8 = [](uint8_t m) -> uint32_t {
+        uint32_t c = 0;
+        for (uint8_t x = m; x != 0; x &= (uint8_t) (x - 1)) { ++c; }
+        return c;
+    };
 
     const llama_seq_id s_beg = seq_only >= 0 ? seq_only : 0;
     const llama_seq_id s_end = seq_only >= 0 ? seq_only + 1 : (llama_seq_id) gdp_tf.size();
@@ -4366,7 +4391,9 @@ bool llama_memory_recurrent::flush_gdp_tapefold(llama_seq_id seq_only, bool sync
             continue;
         }
         clear_seqs.push_back(s);
-        const uint32_t keep = tf.n_tokens > tf.pending_rb ? (tf.n_tokens - tf.pending_rb) : 0u;
+        const uint32_t keep = tf.pending_mask != 0u
+            ? popcnt8(tf.pending_mask)
+            : (tf.n_tokens > tf.pending_rb ? (tf.n_tokens - tf.pending_rb) : 0u);
         if (keep == 0u) {
             continue;
         }
@@ -4374,7 +4401,7 @@ bool llama_memory_recurrent::flush_gdp_tapefold(llama_seq_id seq_only, bool sync
             LLAMA_LOG_ERROR("%s: [GDP-TAPEFOLD] invalid cell %d during flush for seq %d\n", __func__, tf.cell, s);
             return false;
         }
-        items.push_back({ s, tf.cell, keep, tf.tape_bank });
+        items.push_back({ s, tf.cell, keep, tf.tape_bank, tf.pending_mask });
     }
 
     if (items.empty()) {
@@ -4419,7 +4446,7 @@ bool llama_memory_recurrent::flush_gdp_tapefold(llama_seq_id seq_only, bool sync
         row[4] = (int32_t) ((items[i].tape_bank ^ 1u) & 1u);
         row[5] = 0; // flags = 0 (commit pending tape only)
         row[6] = items[i].cell;
-        row[7] = 0;
+        row[7] = (int32_t) items[i].pending_mask;
     }
 
     for (const auto & kv : dev_layers) {
@@ -4517,8 +4544,14 @@ bool llama_memory_recurrent_context::is_gdp_tapefold_live() const {
         return false;
     }
     const auto & ub = ubatches[i_next];
-    if (!mem->is_gdp_tapefold_ubatch(ub) || tree1seq_live(&ub)) {
+    if (!mem->is_gdp_tapefold_ubatch(ub)) {
         return false;
+    }
+    if (tree1seq_live(&ub)) {
+        if (!mem->nano_hybrid_tree_enabled() || ub.n_seqs != 1 ||
+                mem->tree1seq_live_cols(&ub) != ub.n_seq_tokens) {
+            return false;
+        }
     }
     // Guard against in-place cross-CTA read/write aliasing during multi-seq cell swaps or bystander moves:
     // fall back cleanly to 1-plane gather + ggml_gdp_net(n_snap=1) for that one transition step.
@@ -4570,12 +4603,29 @@ void llama_memory_recurrent_context::fill_gdp_tapefold_ctrl(int32_t * ctrl_out, 
         const int32_t src_cell = is_fresh ? -1 : src0;
 
         auto & tf = mem->gdp_tf[seq_id];
-        const uint32_t pending_len = (!is_fresh && tf.active && tf.n_tokens > tf.pending_rb)
-            ? (tf.n_tokens - tf.pending_rb)
-            : 0u;
+        const uint8_t p_mask = (!is_fresh && tf.active) ? tf.pending_mask : 0u;
+        uint32_t pending_len = 0u;
+        if (p_mask != 0u) {
+            for (uint8_t x = p_mask; x != 0; x &= (uint8_t) (x - 1)) { ++pending_len; }
+        } else if (!is_fresh && tf.active && tf.n_tokens > tf.pending_rb) {
+            pending_len = tf.n_tokens - tf.pending_rb;
+        }
         const uint32_t tape_in_bank  = tf.tape_bank & 1u;
         const uint32_t tape_out_bank = (pending_len > 0u) ? (tape_in_bank ^ 1u) : tape_in_bank;
         const int32_t  flags         = commit_cur ? GGML_GDP_TF_FLAG_COMMIT_CUR : GGML_GDP_TF_FLAG_WRITE_TAPE;
+
+        uint32_t tree_ctrl = (uint32_t) p_mask;
+        if (s == 0 && tree1seq_live(&ubatch)) {
+            const uint32_t  n_cols = mem->tree1seq_live_cols(&ubatch);
+            const int32_t * parent = mem->tree1seq_live_parent(&ubatch);
+            // Patch A: never run a live tree as a linear chain, never with commit_cur
+            GGML_ASSERT(!commit_cur && parent != nullptr && n_cols == cur_len &&
+                        cur_len <= (uint32_t) GGML_GDP_TAPE_MAX_TOK);
+            tree_ctrl |= GGML_GDP_TF_TREE_PARENT_BIT;
+            for (uint32_t tt = 1; tt < cur_len; ++tt) {
+                tree_ctrl |= ((uint32_t) parent[tt] & 7u) << (GGML_GDP_TF_TREE_PARENT_SH + (tt - 1u) * 3u);
+            }
+        }
 
         int32_t * row = ctrl_out + (size_t) s * GGML_GDP_TF_CTRL_STRIDE;
         row[0] = (int32_t) cell_id;
@@ -4585,16 +4635,17 @@ void llama_memory_recurrent_context::fill_gdp_tapefold_ctrl(int32_t * ctrl_out, 
         row[4] = (int32_t) tape_out_bank;
         row[5] = flags;
         row[6] = src_cell;
-        row[7] = 0;
+        row[7] = (int32_t) tree_ctrl;
 
         if (commit_cur) {
             tf = {};
         } else {
-            tf.active     = (cur_len > 0u);
-            tf.cell       = (int32_t) cell_id;
-            tf.n_tokens   = cur_len;
-            tf.pending_rb = 0;
-            tf.tape_bank  = (uint8_t) tape_out_bank;
+            tf.active       = (cur_len > 0u);
+            tf.cell         = (int32_t) cell_id;
+            tf.n_tokens     = cur_len;
+            tf.pending_rb   = 0;
+            tf.tape_bank    = (uint8_t) tape_out_bank;
+            tf.pending_mask = 0;
         }
     }
 }
@@ -4618,6 +4669,10 @@ const char * llama_memory_recurrent::tree1seq_unsupported() const {
     }
     if (hparams.ssm_d_conv != 4) {
         return "recurrent short-conv kernel size != 4";
+    }
+    if (gdp_tapefold && nano_hybrid_tree_on) {
+        // Patch A: commit_cur (n_rs_seq == 0) would commit the last tree column's state
+        return n_rs_seq == 0 ? "tapefold hybrid tree needs n_rs_seq > 0" : nullptr;
     }
     const uint32_t n_layer = hparams.n_layer();
     for (uint32_t il = 0; il < n_layer; ++il) {
@@ -4664,20 +4719,35 @@ bool llama_memory_recurrent::tree1seq_arm(llama_seq_id seq, const int32_t * pare
     if (!ggml_tree1seq_plan_slots(parent, n_cols, GGML_TREE1SEQ_MAX_LIVE, nullptr, nullptr)) {
         return false;
     }
+    if (gdp_tapefold && n_cols > GGML_GDP_TAPE_MAX_TOK) {
+        return false;
+    }
     tree1seq_state t;
     t.parent.assign(parent, parent + n_cols);
     t.depth.assign(n_cols, 0);
+    int32_t n_root_branches = 0;
     for (int32_t c = 1; c < n_cols; ++c) {
         const int32_t p = parent[c];
         if (p < 0 || p >= c) {
             return false;
+        }
+        if (gdp_tapefold) {
+            if (p != c - 1 && p != 0) {
+                return false;
+            }
+            if (c > 1 && p == 0) {
+                ++n_root_branches;
+                if (n_root_branches > 1) {
+                    return false; // tapefold hybrid tree supports at most 1 root branch
+                }
+            }
         }
         t.depth[c] = t.depth[p] + 1;
         if (t.depth[c] > GGML_TREE1SEQ_MAX_DEPTH) {
             return false;
         }
     }
-    if (!ensure_tree_staging((uint32_t) n_cols, (uint32_t) n_cols, false)) {
+    if (!gdp_tapefold && !ensure_tree_staging((uint32_t) n_cols, (uint32_t) n_cols, false)) {
         return false;
     }
     t.armed = true;
@@ -5185,6 +5255,30 @@ bool llama_memory_recurrent::tree1seq_commit(llama_context * lctx, llama_seq_id 
     if (is_empty()) {
         cells[t.cell_id].pos = t.pos0 + n - 1;
         cells[t.cell_id].src = t.cell_id;
+        return true;
+    }
+
+    if (gdp_tapefold) {
+        // Patch B: verify the tapefold kernel ran this exact tree step
+        if (seq < 0 || (size_t) seq >= gdp_tf.size() || !gdp_tf[seq].active || n > GGML_GDP_TAPE_MAX_TOK ||
+                gdp_tf[seq].n_tokens != (uint32_t) t.parent.size()) {
+            return false;
+        }
+        uint8_t mask = 0u;
+        for (int32_t d = 0; d < n; ++d) {
+            if (path_cols[d] < 0 || path_cols[d] >= GGML_GDP_TAPE_MAX_TOK) {
+                return false;
+            }
+            mask |= (uint8_t) (1u << path_cols[d]);
+        }
+        auto & tf = gdp_tf[seq];
+        tf.pending_mask = mask;
+        tf.pending_rb   = tf.n_tokens > (uint32_t) n ? (tf.n_tokens - (uint32_t) n) : 0u;
+        cells[t.cell_id].pos = t.pos0 + n - 1;
+        cells[t.cell_id].src = t.cell_id;
+        if ((size_t) seq < rs_valid.size()) {
+            rs_valid[seq] = 0;
+        }
         return true;
     }
 

@@ -4433,9 +4433,9 @@ private:
                 }
             }
         }
-        // Q4S-TREE (LLAMA_Q4S_TREE=1, default off): MTP 1-seq multi-leaf tree verify (1-3 leaves at depths 0/1)
+        // Q4S-TREE (LLAMA_Q4S_TREE=1) / NANO-HYBRID-TREE (LLAMA_NANO_HYBRID_TREE=1), default off
         spec_q4s_tree = false;
-        if (common_q4s_tree_on()) {
+        if (common_q4s_tree_on() || common_nano_hybrid_tree_on()) {
             const char * why = nullptr;
             if (spec_tree_n > 0 || spec_leaf_on) {
                 why = "conflicts with LLAMA_SPEC_TREE / LLAMA_SPEC_TREE_LIGHT";
@@ -4449,9 +4449,14 @@ private:
                 why = "not with synthetic acceptance";
             }
             if (why) {
-                SRV_WRN("[Q4S-TREE] refused: %s; drafts stay chains\n", why);
+                SRV_WRN("[%s] refused: %s; drafts stay chains\n",
+                        common_nano_hybrid_tree_on() ? "NANO-HT" : "Q4S-TREE", why);
             } else {
                 spec_q4s_tree = true;
+                if (common_nano_hybrid_tree_on()) {
+                    SRV_INF("[NANO-HT] confidence-gated hybrid tree enabled (LLAMA_NANO_HT_LO=%.2f, LLAMA_NANO_HT_HI=%.2f)\n",
+                            common_nano_hybrid_tree_lo(), common_nano_hybrid_tree_hi());
+                }
             }
         }
 
@@ -13197,11 +13202,13 @@ private:
                 bool draft_ahead_armed = false;
                 if (spec && ctx_dft && common_speculative_draft_ahead_enabled(spec.get()) &&
                         batch_phase == LLAMA_DECODE_PHASE_GENERATION && !ovl_win && !ckpt_armed && !handoff_on &&
-                        !ingraph_on && !spec_tree1seq && !spec_q4s_tree && !params_base.speculative.grammar_forced &&
+                        !ingraph_on && !spec_tree1seq && (!spec_q4s_tree || common_nano_hybrid_tree_on()) &&
+                        !params_base.speculative.grammar_forced &&
                         !batch.has_embd() && slots.size() == 1 && !batch.view.tokens.empty()) {
                     const auto & slot = slots[0];
                     if (slot.state == SLOT_STATE_GENERATING && slot.can_speculate() && !slot.spec_draft.empty() &&
                             !slot.spec_is_replay && !slot.spec_smpl_after_verify && slot.spec_tree.empty() &&
+                            slot.spec_q4s_tree.n_leaves == 0 && slot.spec_tree1.size() == 0 &&
                             !slot.spec_leaf_armed && !slot.spec_media && !slot.prompt.tokens.has_mtmd &&
                             slot.task && slot.task->params.sampling.grammar.empty() &&
                             slot.spec_i_batch.size() == slot.spec_draft.size() + 1 &&
@@ -15050,7 +15057,8 @@ private:
         slot.spec_tree1_b0 = -1;
         slot.spec_tree1_cols.clear();
 
-        const int32_t want_leaves = common_q4s_tree_leaves();
+        const bool nano_ht = common_nano_hybrid_tree_on();
+        const int32_t want_leaves = nano_ht ? 1 : common_q4s_tree_leaves();
         const auto & draft = slot.spec_draft;
         if (want_leaves <= 0 || !single_generating || draft.empty() || slot.spec_draft_q.size() != draft.size() ||
                 slot.spec_smpl_after_verify || slot.spec_is_replay || slot.prompt.tokens.has_mtmd ||
@@ -15063,7 +15071,7 @@ private:
         }
         if (!common_sampler_pq_supported(slot.smpl.get()) || common_sampler_rtb_hash_enabled() ||
                 !common_speculative_get_synth_probs(spec.get()).empty() ||
-                common_sampler_backend_verify_ready(slot.smpl.get()) ||
+                (!nano_ht && common_sampler_backend_verify_ready(slot.smpl.get())) ||
                 common_sampler_greedy_backend_ready(slot.smpl.get())) {
             return;
         }
@@ -15086,7 +15094,9 @@ private:
             slot.spec_q4s_tree_rng_seeded = true;
         }
 
-        auto plan = common_q4s_tree_build(slot.sampled, draft, slot.spec_draft_q, want_leaves, max_cols, slot.spec_q4s_tree_rng);
+        auto plan = nano_ht
+            ? common_nano_hybrid_tree_build(slot.sampled, draft, slot.spec_draft_q, max_cols, slot.spec_q4s_tree_rng)
+            : common_q4s_tree_build(slot.sampled, draft, slot.spec_draft_q, want_leaves, max_cols, slot.spec_q4s_tree_rng);
         if (plan.n_leaves <= 0 || !common_tree1seq_valid(plan.tree, draft.size())) {
             return;
         }

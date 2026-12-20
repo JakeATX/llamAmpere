@@ -24,6 +24,7 @@
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
 
 static constexpr int GDP_TF_D          = 128; // key dim
 static constexpr int GDP_TF_DV         = 64;  // value dim
@@ -103,8 +104,9 @@ static __device__ __forceinline__ void gdp_tf_warp_l2_norm_128(float * vec, int 
     }
 }
 
+template <bool AllowTree>
 __global__ void __launch_bounds__(32 * GDP_TF_NW)
-gdp_tapefold_cuda(
+gdp_tapefold_cuda_impl(
         float *       __restrict__ state,       // [D*Dv*H, mem_size], row stride = state_stride floats
         float *       __restrict__ conv_state,  // [3*C_conv, mem_size], row stride = conv_stride floats
         float *       __restrict__ tape,        // [2*max_tape*H*708, mem_size], row stride = tape_stride floats
@@ -154,6 +156,7 @@ gdp_tapefold_cuda(
     const int tape_out_bank    = (int) c_row[4];
     const int flags            = (int) c_row[5];
     const int src_cell_id      = (int) c_row[6];
+    const uint32_t tree_ctrl   = AllowTree ? (uint32_t) c_row[7] : 0u;
 
     if (cell_id < 0 || cell_id >= mem_size) {
         return;
@@ -171,12 +174,43 @@ gdp_tapefold_cuda(
         return;
     }
 
-    const int  eff_pending = (src_cell_id < 0) ? 0 : pending_len_raw;
+    const int eff_pending = (src_cell_id < 0) ? 0 : pending_len_raw;
+    uint32_t pending_mask = 0u;
+    bool has_tree_parent  = false;
+    if constexpr (AllowTree) {
+        const uint32_t valid_tape_mask = (max_tape >= 32) ? 0xFFFFFFFFu : ((1u << max_tape) - 1u);
+        const uint32_t raw_pending_mask = (src_cell_id < 0) ? 0u : (tree_ctrl & GGML_GDP_TF_TREE_MASK_BITS);
+        if ((raw_pending_mask & ~valid_tape_mask) != 0u) {
+            return;
+        }
+        has_tree_parent = (tree_ctrl & GGML_GDP_TF_TREE_PARENT_BIT) != 0u;
+        if (has_tree_parent) {
+            if (cur_len > 8) {
+                return;
+            }
+            for (int tt = 1; tt < cur_len; ++tt) {
+                const int p_tt = (int) ((tree_ctrl >> (GGML_GDP_TF_TREE_PARENT_SH + (tt - 1) * 3)) & 7u);
+                if (p_tt != tt - 1 && p_tt != 0) {
+                    return;
+                }
+            }
+        }
+        pending_mask = (raw_pending_mask != 0u)
+            ? raw_pending_mask
+            : (eff_pending > 0 ? ((1u << eff_pending) - 1u) : 0u);
+    }
+
     const bool commit_cur  = (flags & GGML_GDP_TF_FLAG_COMMIT_CUR) != 0;
     const bool write_tape  = (flags & GGML_GDP_TF_FLAG_WRITE_TAPE) != 0 && !commit_cur;
+    if constexpr (AllowTree) {
+        if (commit_cur && has_tree_parent) {
+            return; // commit_cur would commit the last tree column's state; tree mode requires deferred tape
+        }
+    }
 
     // Fast exit when nothing to fold, nothing to run, and cell is already in place
-    if (eff_pending == 0 && cur_len == 0 && src_cell_id == cell_id) {
+    const bool has_pending = AllowTree ? (pending_mask != 0u) : (eff_pending > 0);
+    if (!has_pending && cur_len == 0 && src_cell_id == cell_id) {
         if (T > 0 && lane == 0) {
             for (int tp = 0; tp < T; ++tp) {
                 const int64_t n = (int64_t) seq * T + tp;
@@ -245,12 +279,18 @@ gdp_tapefold_cuda(
 
     int win_pos = 3;
 
-    // 3. Phase 1: Fold accepted pending_len tokens from tape_in_bank into register state & conv ring
-    const float * tape_in_base = (eff_pending > 0)
+    // 3. Phase 1: Fold accepted pending tokens (contiguous 0..eff_pending-1, or sparse pending_mask) into register state & conv ring
+    const float * tape_in_base = has_pending
         ? (tape + (int64_t) src_cell_id * tape_stride + (int64_t) tape_in_bank * max_tape * H * TAPE_HEAD)
         : nullptr;
 
-    for (int p = 0; p < eff_pending; ++p) {
+    const int p_end = AllowTree ? max_tape : eff_pending;
+    for (int p = 0; p < p_end; ++p) {
+        if constexpr (AllowTree) {
+            if ((pending_mask & (1u << p)) == 0u) {
+                continue;
+            }
+        }
         const float * tp = tape_in_base + ((int64_t) p * H + h) * TAPE_HEAD;
         const int slot3 = win_pos & 3;
         const int slot2 = (win_pos - 1) & 3;
@@ -322,8 +362,8 @@ gdp_tapefold_cuda(
         __syncthreads();
     }
 
-    // 4. Phase 2: Commit updated S_commit' and R_commit' ONCE before speculative verify tokens
-    if (!commit_cur && (eff_pending > 0 || src_cell_id < 0 || cell_id != src_cell_id)) {
+    // Phase 2: Commit updated S_commit' and R_commit' ONCE before speculative verify tokens
+    if (!commit_cur && (has_pending || src_cell_id < 0 || cell_id != src_cell_id)) {
         float * sp_out = state + (int64_t) cell_id * state_stride
                        + (int64_t) h * D * DV + (int64_t) col0 * D;
 #pragma unroll
@@ -357,9 +397,43 @@ gdp_tapefold_cuda(
         ? (tape + (int64_t) cell_id * tape_stride + (int64_t) tape_out_bank * max_tape * H * TAPE_HEAD)
         : nullptr;
 
-    for (int tt = 0; tt < cur_len; ++tt) {
-        const int64_t n = (int64_t) seq * T + tt;
-        float * tp_out  = write_tape ? (tape_out_base + ((int64_t) tt * H + h) * TAPE_HEAD) : nullptr;
+    bool root_replay  = false;
+    bool replayed_cur = false;
+    for (int tt = 0; tt < cur_len; ) {
+        if constexpr (AllowTree) {
+            // 1-branch tree support: when parent[tt] == 0 for tt > 1 (e.g. sibling childB in [root, A, B] or
+            // [root, A, A2, B]), reload S_commit'/R_commit' from cell_id and replay root token 0 through this
+            // exact same loop body (0 extra VRAM, 0 extra SMEM, 0 duplicate recurrence, bit-identical FMA order).
+            if (has_tree_parent && tt > 1 && !root_replay && !replayed_cur &&
+                    (int) ((tree_ctrl >> (GGML_GDP_TF_TREE_PARENT_SH + (tt - 1) * 3)) & 7u) == 0) {
+                const float * sp_base = state + (int64_t) cell_id * state_stride
+                                      + (int64_t) h * D * DV + (int64_t) col0 * D;
+#pragma unroll
+                for (int c = 0; c < NC; ++c) {
+#pragma unroll
+                    for (int r = 0; r < RPL; ++r) {
+                        s[c][r] = sp_base[c * D + r * 32 + lane];
+                    }
+                }
+                const float * rp_base = conv_state + (int64_t) cell_id * conv_stride;
+                for (int ch = tid; ch < C_HEAD; ch += NTHR) {
+                    const int gch = gdp_tf_global_ch(h, H, ch);
+                    const float * rs = rp_base + (int64_t) gch * 3;
+                    s_ring[0][ch] = rs[0];
+                    s_ring[1][ch] = rs[1];
+                    s_ring[2][ch] = rs[2];
+                }
+                win_pos = 3;
+                __syncthreads();
+                root_replay  = true;
+                replayed_cur = true;
+            }
+        }
+
+        const int64_t n = (int64_t) seq * T + ((AllowTree && root_replay) ? 0 : tt);
+        float * tp_out  = (!(AllowTree && root_replay) && write_tape)
+            ? (tape_out_base + ((int64_t) tt * H + h) * TAPE_HEAD)
+            : nullptr;
 
         const int slot3 = win_pos & 3;
         const int slot2 = (win_pos - 1) & 3;
@@ -471,30 +545,41 @@ gdp_tapefold_cuda(
         }
         gdp_tf_warp_sum<NC>(attn_c);
 
-        // Apply output gate: y = (attn * q_scale) * silu(raw_wg)
-        if (lane == 0) {
-            const float * wg_h = raw_wg + n * (int64_t) H * DV + (int64_t) h * DV + col0;
+        // Apply output gate + per-head RMSNorm + write dst (skipped during root replay)
+        if (!(AllowTree && root_replay)) {
+            if (lane == 0) {
+                const float * wg_h = raw_wg + n * (int64_t) H * DV + (int64_t) h * DV + col0;
 #pragma unroll
-            for (int c = 0; c < NC; ++c) {
-                s_out[col0 + c] = (attn_c[c] * q_scale) * gdp_tf_silu(wg_h[c]);
+                for (int c = 0; c < NC; ++c) {
+                    s_out[col0 + c] = (attn_c[c] * q_scale) * gdp_tf_silu(wg_h[c]);
+                }
             }
-        }
-        __syncthreads();
+            __syncthreads();
 
-        // Per-head RMSNorm over DV=64 + multiply by ssm_norm, write directly to dst
-        if (w == 0) {
-            const float v0 = s_out[lane];
-            const float v1 = s_out[lane + 32];
-            const float sq = gdp_tf_warp_sum1(v0 * v0 + v1 * v1);
-            const float inv_rms = rsqrtf(sq * (1.0f / (float) DV) + rms_eps);
-            const float * sn = lparams + (int64_t) h * DV;
-            float * out_h    = dst + n * (int64_t) H * DV + (int64_t) h * DV;
-            out_h[lane]      = v0 * inv_rms * sn[lane];
-            out_h[lane + 32] = v1 * inv_rms * sn[lane + 32];
+            if (w == 0) {
+                const float v0 = s_out[lane];
+                const float v1 = s_out[lane + 32];
+                const float sq = gdp_tf_warp_sum1(v0 * v0 + v1 * v1);
+                const float inv_rms = rsqrtf(sq * (1.0f / (float) DV) + rms_eps);
+                const float * sn = lparams + (int64_t) h * DV;
+                float * out_h    = dst + n * (int64_t) H * DV + (int64_t) h * DV;
+                out_h[lane]      = v0 * inv_rms * sn[lane];
+                out_h[lane + 32] = v1 * inv_rms * sn[lane + 32];
+            }
         }
 
         ++win_pos;
         __syncthreads();
+        if constexpr (AllowTree) {
+            if (root_replay) {
+                root_replay = false;
+            } else {
+                ++tt;
+                replayed_cur = false;
+            }
+        } else {
+            ++tt;
+        }
     }
 
     // 6. Optional direct commit (plain decode / non-speculative path)
@@ -533,7 +618,30 @@ gdp_tapefold_cuda(
     }
 }
 
-#ifndef GDP_TAPEFOLD_HOST_EMU
+#ifdef GDP_TAPEFOLD_HOST_EMU
+static void gdp_tapefold_cuda(
+        float * state, float * conv_state, float * tape, const float * conv_w,
+        const int32_t * ctrl, const float * lparams,
+        const float * raw_q, const float * raw_k, const float * raw_v,
+        const float * raw_beta, const float * raw_alpha, const float * raw_wg,
+        float * dst, int H, int T, int max_tape, int mem_size,
+        int64_t state_stride, int64_t conv_stride, int64_t tape_stride,
+        float l2_eps, float rms_eps, float decay_min) {
+    gdp_tapefold_cuda_impl<true>(
+        state, conv_state, tape, conv_w, ctrl, lparams,
+        raw_q, raw_k, raw_v, raw_beta, raw_alpha, raw_wg, dst,
+        H, T, max_tape, mem_size, state_stride, conv_stride, tape_stride,
+        l2_eps, rms_eps, decay_min);
+}
+#else
+
+static bool gdp_tf_tree_enabled() {
+    static const bool on = [] {
+        const char * e = std::getenv("LLAMA_NANO_HYBRID_TREE");
+        return e != nullptr && std::atoi(e) != 0;
+    }();
+    return on;
+}
 
 static std::atomic<uint64_t> g_gdp_tf_eager[GGML_CUDA_MAX_DEVICES];
 static std::atomic<uint64_t> g_gdp_tf_captures[GGML_CUDA_MAX_DEVICES];
@@ -591,23 +699,43 @@ void ggml_cuda_gdp_tapefold(ggml_backend_cuda_context & ctx, ggml_tensor * dst) 
     const dim3 grid((unsigned) H, (unsigned) S, 1);
     const dim3 block(32, GDP_TF_NW);
 
-    gdp_tapefold_cuda<<<grid, block, 0, ctx.stream()>>>(
-        (float *) t_state->data,
-        (float *) t_conv->data,
-        (float *) t_tape->data,
-        (const float *) t_cw->data,
-        (const int32_t *) t_ctrl->data,
-        dst->src[5]  ? (const float *) dst->src[5]->data  : nullptr,
-        dst->src[6]  ? (const float *) dst->src[6]->data  : nullptr,
-        dst->src[7]  ? (const float *) dst->src[7]->data  : nullptr,
-        dst->src[8]  ? (const float *) dst->src[8]->data  : nullptr,
-        dst->src[9]  ? (const float *) dst->src[9]->data  : nullptr,
-        dst->src[10] ? (const float *) dst->src[10]->data : nullptr,
-        dst->src[11] ? (const float *) dst->src[11]->data : nullptr,
-        (float *) dst->data,
-        H, T, max_tape, mem_size,
-        state_stride, conv_stride, tape_stride,
-        l2_eps, rms_eps, dec_min);
+    if (gdp_tf_tree_enabled()) {
+        gdp_tapefold_cuda_impl<true><<<grid, block, 0, ctx.stream()>>>(
+            (float *) t_state->data,
+            (float *) t_conv->data,
+            (float *) t_tape->data,
+            (const float *) t_cw->data,
+            (const int32_t *) t_ctrl->data,
+            dst->src[5]  ? (const float *) dst->src[5]->data  : nullptr,
+            dst->src[6]  ? (const float *) dst->src[6]->data  : nullptr,
+            dst->src[7]  ? (const float *) dst->src[7]->data  : nullptr,
+            dst->src[8]  ? (const float *) dst->src[8]->data  : nullptr,
+            dst->src[9]  ? (const float *) dst->src[9]->data  : nullptr,
+            dst->src[10] ? (const float *) dst->src[10]->data : nullptr,
+            dst->src[11] ? (const float *) dst->src[11]->data : nullptr,
+            (float *) dst->data,
+            H, T, max_tape, mem_size,
+            state_stride, conv_stride, tape_stride,
+            l2_eps, rms_eps, dec_min);
+    } else {
+        gdp_tapefold_cuda_impl<false><<<grid, block, 0, ctx.stream()>>>(
+            (float *) t_state->data,
+            (float *) t_conv->data,
+            (float *) t_tape->data,
+            (const float *) t_cw->data,
+            (const int32_t *) t_ctrl->data,
+            dst->src[5]  ? (const float *) dst->src[5]->data  : nullptr,
+            dst->src[6]  ? (const float *) dst->src[6]->data  : nullptr,
+            dst->src[7]  ? (const float *) dst->src[7]->data  : nullptr,
+            dst->src[8]  ? (const float *) dst->src[8]->data  : nullptr,
+            dst->src[9]  ? (const float *) dst->src[9]->data  : nullptr,
+            dst->src[10] ? (const float *) dst->src[10]->data : nullptr,
+            dst->src[11] ? (const float *) dst->src[11]->data : nullptr,
+            (float *) dst->data,
+            H, T, max_tape, mem_size,
+            state_stride, conv_stride, tape_stride,
+            l2_eps, rms_eps, dec_min);
+    }
     CUDA_CHECK(cudaGetLastError());
 
     const int dev = ctx.device;
