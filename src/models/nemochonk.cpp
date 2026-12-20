@@ -406,8 +406,15 @@ ggml_tensor * llm_build_nemochonk_base::build_dsa(
     if (sj) {
         sj_fused = build_attn_sj_kvarn_rot(inp, q, k, v, il);
     }
+    // CUDA groups same-type projections of x. Dropping a partner can switch a remaining AI65NL or AIT5_U product to split-K and change its rounding.
+    const auto keep_projection = [&](const ggml_tensor * w) {
+        return w->ne[1] >= 16 && (w->type == GGML_TYPE_AI65NL || w->type == GGML_TYPE_AIT5_U) &&
+                (w->type == l.wk->type || w->type == l.wv->type || w->type == l.indexer_attn_k->type);
+    };
     if (!store_only) {
         ggml_build_forward_expand(gf, q);
+    } else if (keep_projection(l.wq)) {
+        ggml_build_forward_expand(gf, ggml_reshape_3d(ctx0, build_lora_mm(l.wq, x), n_embd_head_k, n_head, n_tokens));
     }
     ggml_build_forward_expand(gf, v);
     ggml_build_forward_expand(gf, k);
@@ -417,6 +424,9 @@ ggml_tensor * llm_build_nemochonk_base::build_dsa(
         build_attn_sj_kvarn_pend(inp, sj_fused, il);
     }
     if (store_only) {
+        if (keep_projection(l.indexer_proj)) {
+            ggml_build_forward_expand(gf, build_lora_mm(l.indexer_proj, x));
+        }
         return nullptr;
     }
 
