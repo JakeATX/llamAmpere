@@ -8,6 +8,7 @@
 #include "q4p-mu.cuh"
 #include "q4-qsa-topk-split.cuh"
 #include "qsa-prefill-tc.cuh"
+#include "topk-hist-direct.cuh"
 
 // Adjusted implementation thresholds from #28547, can be overridden at build time
 #ifndef GGML_CUDA_TOP_K_NCOLS_THRESHOLD_BITONIC
@@ -1337,6 +1338,13 @@ void ggml_cuda_op_top_k(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
     const bool can_ampere_topk      = ampere_topk_enabled && GGML_CUDA_CC_IS_NVIDIA(cc);
 #else
     const bool can_ampere_topk      = false;
+#endif
+#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+    // [TOPK_HIST_DIRECT] Opt-in multi-CTA 12-bit histogram Top-K (k <= 2048, nrows <= 32, ncols <= 16M).
+    if (select_mode < 2 && split_mode != 2 && !explicit_upstream && !explicit_select_fast &&
+            ggml_cuda_topk_hist_direct_try(ctx, dst)) {
+        return;
+    }
 #endif
     // [HOSTGAP08] wide rows (> 32768), small k (<= 64): multi-CTA split path across SMs for 248K vocab logits
     if (select_mode != 2 && select_mode != 3 && split_mode > 0 && ggml_cuda_top_k_split_fits(ncols, nrows, k) &&

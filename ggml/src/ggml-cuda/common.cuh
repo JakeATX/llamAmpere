@@ -2097,6 +2097,9 @@ struct ggml_backend_cuda_context {
         int64_t hc_fuse_rn     = 0;         // [NANO-HC-FUSE] fused read + rms_norm + mul
         int64_t hc_fuse_wa     = 0;         // [NANO-HC-FUSE] fused write_add
         int64_t hc_fuse_mix    = 0;         // [NANO-HC-FUSE] standalone 3x3 HC stream mix
+        int64_t topk_hist_direct = 0;       // [TOPK_HIST_DIRECT] multi-CTA 12-bit histogram Top-K dispatches
+        int64_t topk_hist_direct_sparse = 0; // [TOPK_HIST_DIRECT] direct sparse-index list builds (bypassing mask scan)
+        int64_t topk_hist_direct_mask_elide = 0; // [TOPK_HIST_DIRECT] TOP_K_MASK nodes elided on ncols1==1 sparse FA
     } fusion_stats;
     // Landing slots for paged-in experts. One slab per expert tensor, n_slots experts wide; the
     // address table is pointed at a slot instead of at the expert's home address once it is copied.
@@ -2125,6 +2128,15 @@ struct ggml_backend_cuda_context {
     // [#87] gated_delta_net nodes of the graph being evaluated whose GET_ROWS state gather is skipped:
     // the launch reads sequence s's input state from base + rows[s] * row_stride instead of src[5].
     // Filled by ggml_cuda_gdn_state_read_plan at the start of each evaluation, cleared at its end.
+    struct topk_hist_direct_fa_entry {
+        const ggml_tensor * fa         = nullptr;
+        const ggml_tensor * orig_mask  = nullptr;
+        const ggml_tensor * top_k      = nullptr;
+        bool                elide_mask = false;
+        mutable bool        mask_consumed = false; // set when launch_fattn swapped in orig_mask (sparse ncols1 == 1)
+    };
+    std::vector<topk_hist_direct_fa_entry> topk_hist_direct_fas;
+
     struct gdn_state_read_entry {
         const ggml_tensor * gdn        = nullptr;
         const float *       base       = nullptr;

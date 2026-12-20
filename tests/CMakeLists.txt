@@ -1367,6 +1367,12 @@ target_include_directories(test-hc-fuse-cpu PRIVATE ${PROJECT_SOURCE_DIR}/ggml/s
 target_compile_features(test-hc-fuse-cpu PRIVATE cxx_std_17)
 llama_test(test-hc-fuse-cpu LABEL "main;cpu")
 
+# Pure-CPU & host-emulation verification harness for [TOPK_HIST_DIRECT]
+add_executable(test-topk-hist-direct-cpu test-topk-hist-direct-cpu.cpp)
+target_link_libraries(test-topk-hist-direct-cpu PRIVATE ggml-base)
+target_include_directories(test-topk-hist-direct-cpu PRIVATE ${PROJECT_SOURCE_DIR}/ggml/src/ggml-cuda ${PROJECT_SOURCE_DIR}/ggml/src)
+target_compile_features(test-topk-hist-direct-cpu PRIVATE cxx_std_17)
+llama_test(test-topk-hist-direct-cpu LABEL "main;cpu")
 if (GGML_CUDA)
     # GPU parity & physical FP32-skip verification harness for runtime activation & prefill optimizations
     add_executable(test-ai-act-opt-gpu test-ai-act-opt-gpu.cpp)
