@@ -25316,6 +25316,110 @@ struct test_topk_moe : public test_case {
     }
 };
 
+// [ROUTER_EPILOGUE_FUSE] Cross-model sigmoid-MoE router epilogue (with/without exp_probs_b, bias_on_logits, cache_prior, norm, scale).
+struct test_router_epilogue : public test_case {
+    const int64_t n_expert, n_rows;
+    const int     n_used;
+    const bool    has_bias, bias_on_logits, has_prior, with_norm, norm_eps;
+    const float   prior_scale_val, scale_w;
+    ggml_tensor * logits {};
+    ggml_tensor * exp_probs_b {};
+    ggml_tensor * prior_b {};
+    ggml_tensor * prior_scale {};
+    ggml_tensor * selected_experts {};
+    ggml_tensor * weights {};
+
+    test_router_epilogue(int64_t n_expert, int64_t n_rows, int n_used,
+                         bool has_bias, bool bias_on_logits, bool has_prior, float prior_scale_val,
+                         bool with_norm, bool norm_eps, float scale_w) :
+        n_expert(n_expert), n_rows(n_rows), n_used(n_used),
+        has_bias(has_bias), bias_on_logits(bias_on_logits), has_prior(has_prior),
+        with_norm(with_norm), norm_eps(norm_eps),
+        prior_scale_val(prior_scale_val), scale_w(scale_w) {}
+
+    std::string op_desc(ggml_tensor *) override { return "ROUTER_EPILOGUE"; }
+    std::string vars() override {
+        return VARS_TO_STR10(n_expert, n_rows, n_used, has_bias, bias_on_logits, has_prior, prior_scale_val, with_norm, norm_eps, scale_w);
+    }
+    bool run_whole_graph() override { return true; }
+
+    void initialize_tensors(ggml_context * ctx) override {
+        std::mt19937 rng((uint32_t) (n_expert * 131 + n_rows * 17 + n_used * 7 + (has_prior ? 3 : 0) + (bias_on_logits ? 5 : 0)));
+        std::vector<float> b(n_expert, 0.0f);
+        std::vector<float> pr(n_expert, 0.0f);
+        if (exp_probs_b) {
+            for (int64_t e = 0; e < n_expert; ++e) {
+                b[e] = ((float) ((e * 19 + 3) % 17) - 8.0f) * 0.015625f;
+            }
+            ggml_backend_tensor_set(exp_probs_b, b.data(), 0, ggml_nbytes(exp_probs_b));
+        }
+        if (prior_b) {
+            for (int64_t e = 0; e < n_expert; ++e) {
+                pr[e] = (e % 7 == 0) ? 0.125f : ((e % 11 == 0) ? 0.0625f : 0.0f);
+            }
+            ggml_backend_tensor_set(prior_b, pr.data(), 0, ggml_nbytes(prior_b));
+            ggml_backend_tensor_set(prior_scale, &prior_scale_val, 0, sizeof(float));
+        }
+        // Construct well-separated selection scores so expf approximation never flips rank order
+        std::vector<int> perm(n_expert);
+        for (int64_t e = 0; e < n_expert; ++e) {
+            perm[e] = (int) e;
+        }
+        std::vector<float> x((size_t) n_expert * (size_t) n_rows);
+        const double step = 0.4 / (double) n_expert;
+        for (int64_t r = 0; r < n_rows; ++r) {
+            std::shuffle(perm.begin(), perm.end(), rng);
+            for (int64_t e = 0; e < n_expert; ++e) {
+                const double target_sel = 0.30 + (double) perm[e] * step;
+                if (has_bias && bias_on_logits) {
+                    x[(size_t) r * n_expert + e] = (float) (target_sel * 4.0 - b[e] - (has_prior ? pr[e] * prior_scale_val : 0.0));
+                } else {
+                    const double p = std::clamp(target_sel - b[e] - (has_prior ? pr[e] * prior_scale_val : 0.0), 0.02, 0.98);
+                    x[(size_t) r * n_expert + e] = (float) std::log(p / (1.0 - p));
+                }
+            }
+        }
+        ggml_backend_tensor_set(logits, x.data(), 0, ggml_nbytes(logits));
+        for (ggml_tensor * t = ggml_get_first_tensor(ctx); t != nullptr; t = ggml_get_next_tensor(ctx, t)) {
+            const ggml_tensor * src = t->view_src ? t->view_src : t;
+            if (src != logits && src != exp_probs_b && src != prior_b && src != prior_scale) {
+                init_tensor_uniform(t);
+            }
+        }
+    }
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        logits = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, n_expert, n_rows);
+        ggml_tensor * probs = ggml_sigmoid(ctx, logits);
+        ggml_tensor * sel   = probs;
+        if (has_bias) {
+            exp_probs_b = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, n_expert);
+            sel = ggml_add(ctx, bias_on_logits ? logits : probs, exp_probs_b);
+        }
+        if (has_prior) {
+            prior_b     = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, n_expert);
+            prior_scale = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, 1);
+            sel = ggml_add(ctx, sel, ggml_mul(ctx, prior_b, prior_scale));
+        }
+        selected_experts = ggml_argsort_top_k(ctx, sel, n_used);
+        weights = ggml_get_rows(ctx, ggml_reshape_3d(ctx, probs, 1, n_expert, n_rows), selected_experts);
+        if (with_norm) {
+            weights = ggml_reshape_2d(ctx, weights, n_used, n_rows);
+            ggml_tensor * w_sum = ggml_sum_rows(ctx, weights);
+            w_sum = norm_eps ? ggml_scale_bias(ctx, w_sum, 1.0f, 1e-20f)
+                             : ggml_clamp(ctx, w_sum, 6.103515625e-5f, INFINITY);
+            weights = ggml_div(ctx, weights, w_sum);
+            weights = ggml_reshape_3d(ctx, weights, 1, n_used, n_rows);
+        }
+        if (scale_w != 0.0f && scale_w != 1.0f) {
+            weights = ggml_scale(ctx, weights, scale_w);
+        }
+        return weights;
+    }
+
+    std::vector<ggml_tensor *> fusion_test_nodes() override { return { selected_experts, weights }; }
+};
+
 // INKROUTER: the BF16 router MUL_MAT in front of the sigmoid top-k chain (T = 1, and 2..8 rows with
 // ROUTERT, default on). Values are chosen so every dot product is exact in fp32 in any order (weights and inputs
 // with few mantissa bits): CPU and CUDA logits are equal bits, and selector columns give row r the expert order
@@ -55599,6 +55703,21 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
         test_cases.emplace_back(new test_topk_moe({8, 22, 1, 1}, 4, true, true, GATING_FUNC_SIGMOID, scale_w, 1, true));
         test_cases.emplace_back(new test_topk_moe({384,  1, 1, 1}, 6, true, true, GATING_FUNC_SIGMOID, scale_w, 1, true));
     }
+
+    // [ROUTER_EPILOGUE_FUSE] cross-model sigmoid-MoE epilogue covering all MAX_E buckets {32,64,128,256,512},
+    // K=1..16, T=1..8, with/without cache_prior, bias_on_logits, norm_eps/clamp, and non-pow2 E
+    for (int64_t T : { 1, 4, 8 }) {
+        test_cases.emplace_back(new test_router_epilogue(512, T, 10, true,  false, true,  1.0f, true,  false, 2.5f));
+        test_cases.emplace_back(new test_router_epilogue(512, T, 10, true,  false, true,  0.0f, true,  false, 2.5f));
+        test_cases.emplace_back(new test_router_epilogue(512, T, 10, true,  false, false, 0.0f, true,  false, 2.5f));
+        test_cases.emplace_back(new test_router_epilogue(512, T, 10, true,  true,  true,  1.0f, true,  false, 2.5f));
+    }
+    test_cases.emplace_back(new test_router_epilogue(32,  2, 1,  true,  false, true,  1.0f, true,  false, 1.0f));
+    test_cases.emplace_back(new test_router_epilogue(64,  3, 16, true,  false, true,  1.0f, true,  false, 2.0f));
+    test_cases.emplace_back(new test_router_epilogue(128, 4, 8,  true,  true,  true,  1.0f, true,  true,  2.5f));
+    test_cases.emplace_back(new test_router_epilogue(160, 3, 8,  true,  false, true,  1.0f, true,  true,  1.0f));
+    test_cases.emplace_back(new test_router_epilogue(288, 2, 6,  false, false, true,  1.0f, false, false, 0.0f));
+    test_cases.emplace_back(new test_router_epilogue(384, 4, 8,  true,  false, false, 0.0f, true,  true,  2.0f));
 
     // Cover the supported boundaries, common k = 8 shapes, interleaved views and adds, and k = 16 fallback.
     for (int64_t width : { 1, 3, 4, 5, 8, 9 }) {
