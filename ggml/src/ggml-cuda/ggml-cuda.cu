@@ -27489,6 +27489,12 @@ static bool ggml_backend_cuda_device_supports_op(ggml_backend_dev_t dev, const g
                     }
                     if (op->op == GGML_OP_MUL_MAT_ID) {
                         if (ggml_cuda_is_exl3_mixed(a->type)) {
+                            // An EXL3_MIX blob is one opaque byte tensor (ne[2] == 1), so the per-expert
+                            // upload of a host-resident bank cannot copy it expert by expert: the CPU runs it.
+                            if (a->buffer != nullptr && ggml_backend_buffer_is_host(a->buffer) &&
+                                    !ggml_backend_buft_is_cuda_host(a->buffer->buft)) {
+                                return false;
+                            }
                             return op->src[1] && op->src[1]->type == GGML_TYPE_F32 && op->type == GGML_TYPE_F32 &&
                                    op->src[2] && op->src[2]->type == GGML_TYPE_I32;
                         }
