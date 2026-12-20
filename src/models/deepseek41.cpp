@@ -1255,11 +1255,30 @@ llama_model_deepseek41::graph::graph(const llm_graph_params & params) :
         cb(inpL, "hc_attn_post", il);
 
         residual = inpL;
-        const hc_mixes ffn_mix = build_hc_mixes(inpL, layer.hc_ffn_fn, layer.hc_ffn_scale, layer.hc_ffn_base, il);
+        hc_mixes ffn_mix = build_hc_mixes(inpL, layer.hc_ffn_fn, layer.hc_ffn_scale, layer.hc_ffn_base, il);
         pre_prev = ffn_mix.pre;
 
         cur = build_hc_pre(inpL, attn_mix.pre, il);
         cb(cur, "hc_ffn_pre", il);
+
+        // the last layer's FFN runs on the output rows only: the rows it adds to the hidden state of the other tokens
+        // are dropped at the output collapse below, and its attention (the KV this call writes) already ran on every
+        // row. The mixes were computed on every row (same values per row), only the FFN input and its mHC output are
+        // cropped. Reading only the output rows' experts is what lets a layer-major prompt leave that layer's routed
+        // experts on storage (llama_context::b1_final_rows)
+        if (il == (int) n_layer - 1 && inp_out_ids && inp_out_ids->ne[0] < n_tokens) {
+            const int64_t n_out = inp_out_ids->ne[0];
+            residual = ggml_reshape_3d(ctx0, ggml_get_rows(ctx0, ggml_reshape_2d(ctx0, residual, n_embd*hc, n_tokens), inp_out_ids),
+                    n_embd, hc, n_out);
+            ffn_mix.pre  = ggml_get_rows(ctx0, ffn_mix.pre, inp_out_ids);
+            ffn_mix.post = ggml_get_rows(ctx0, ffn_mix.post, inp_out_ids);
+            ffn_mix.comb = ggml_reshape_3d(ctx0, ggml_get_rows(ctx0, ggml_reshape_2d(ctx0, ffn_mix.comb, hc*hc, n_tokens), inp_out_ids),
+                    hc, hc, n_out);
+            pre_prev = ffn_mix.pre;
+            cur = ggml_get_rows(ctx0, cur, inp_out_ids);
+            cb(cur, "hc_ffn_pre_out", il);
+            inp_out_ids = nullptr; // cropped: the output collapse takes every row left
+        }
 
         ggml_build_forward_expand(gf, residual);
         ggml_build_forward_expand(gf, ffn_mix.post);

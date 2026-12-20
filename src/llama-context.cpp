@@ -18599,9 +18599,9 @@ int64_t llama_context::b1_final_rows(int64_t n_out, int64_t n_tok) const {
     if (mtp_ingraph.active && mtp_ingraph.cur_mode == llm_mtp_ingraph_params::MODE_SKIP && mtp_ingraph.cur_crop_carry_only) {
         return std::max<int64_t>(n_out, 1);
     }
-    // deepseek41 selects the output rows after the last layer (its mHC output collapse), so that layer's FFN sees every row
+    // deepseek41 crops the last layer's FFN input and mHC output to the output rows (its attention runs on every row)
     if (model.arch == LLM_ARCH_DEEPSEEK41) {
-        return n_tok;
+        return n_out;
     }
     // the graph crops the last layer to the output rows before its FFN unless the nextn hidden state needs every row
     return !cparams.embeddings_nextn || cparams.embeddings_nextn_masked ? n_out : n_tok;

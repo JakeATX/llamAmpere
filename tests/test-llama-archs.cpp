@@ -2877,6 +2877,163 @@ static int test_b1_layer_major(const std::string & arch_filter, const size_t see
                 }
             }
 #endif
+            // [B1F] the last layer: its FFN runs on the output rows only (deepseek41 crops it), so a prompt with one
+            // output needs only that row's routed experts of the last layer. A normal decode records the last layer's
+            // routing (rows and experts) and expert tensors; then every other expert of that layer is poisoned with
+            // NaN for the prompt (restored for the decode steps), and the normal and the layer-major (packed FFN,
+            // routed-only) orders must give the same logits bit for bit as unpoisoned.
+            {
+                struct final_obs_t {
+                    std::string topk_name;
+                    std::string exps_prefix;
+                    bool        record = false;
+                    int64_t     rows   = 0;
+                    std::vector<uint8_t> routed;
+                    std::vector<ggml_tensor *> exps;
+                };
+                final_obs_t obs;
+                obs.topk_name   = "ffn_moe_topk-" + std::to_string(n_layer - 1);
+                obs.exps_prefix = "blk." + std::to_string(n_layer - 1) + ".ffn_";
+                auto obs_cb = [](ggml_tensor * t, bool ask, void * ud) -> bool {
+                    auto * o = (final_obs_t *) ud;
+                    const bool topk = o->record && o->topk_name == t->name;
+                    const bool mmid = o->record && t->op == GGML_OP_MUL_MAT_ID && t->src[0] &&
+                        strncmp(t->src[0]->name, o->exps_prefix.c_str(), o->exps_prefix.size()) == 0;
+                    if (ask) {
+                        return topk || mmid;
+                    }
+                    if (mmid && std::find(o->exps.begin(), o->exps.end(), t->src[0]) == o->exps.end()) {
+                        o->exps.push_back(t->src[0]);
+                    }
+                    if (topk && t->type == GGML_TYPE_I32 && ggml_nelements(t) > 0) {
+                        // the top-k is a view of the argsort rows: read it with its strides
+                        o->rows += t->ne[1];
+                        std::vector<uint8_t> raw(ggml_nbytes(t));
+                        ggml_backend_tensor_get(t, raw.data(), 0, raw.size());
+                        for (int64_t r = 0; r < t->ne[1]; ++r) {
+                            for (int64_t k = 0; k < t->ne[0]; ++k) {
+                                int32_t e;
+                                std::memcpy(&e, raw.data() + r*t->nb[1] + k*t->nb[0], sizeof(e));
+                                if (e >= 0 && e < (1 << 20)) {
+                                    o->routed.resize(std::max<size_t>(o->routed.size(), (size_t) e + 1), 0);
+                                    o->routed[e] = 1;
+                                }
+                            }
+                        }
+                    }
+                    return true;
+                };
+                llama_model * mdl = model_sparse.get();
+                // random tokens: the whole prompt routes to most of the 32 experts, the output row to its top-k
+                const std::vector<llama_token> & toks = tokens_all;
+                struct poison_t { ggml_tensor * t; size_t offs; std::vector<uint8_t> saved; };
+                std::vector<poison_t> poisoned;
+                auto restore = [&]() {
+                    for (const auto & pz : poisoned) {
+                        ggml_backend_tensor_set(pz.t, pz.saved.data(), pz.offs, pz.saved.size());
+                    }
+                    poisoned.clear();
+                };
+                // prompt with one output (the last token), then the decode steps
+                auto run_last = [&](const std::vector<int32_t> * ranges, std::vector<float> & out, bool poison,
+                        int64_t * skipped) -> int {
+                    llama_context_params cp = ctx_params;
+                    cp.cb_eval           = obs_cb;
+                    cp.cb_eval_user_data = &obs;
+                    llama_context_ptr lctx(llama_init_from_model(mdl, cp));
+                    if (!lctx) {
+                        return -100;
+                    }
+                    out.clear();
+                    llama_batch_ext_ptr batch(llama_batch_ext_init(lctx.get()));
+                    for (uint32_t i = 0; i < n_prompt; ++i) {
+                        const int32_t idx = llama_batch_ext_add_token(batch.get(), 0, toks[i]);
+                        const llama_pos pos[4] = { (llama_pos) i, (llama_pos) i, (llama_pos) i, 0 };
+                        llama_batch_ext_set_pos(batch.get(), idx, pos);
+                        llama_batch_ext_set_output_logits(batch.get(), idx, i + 1 == n_prompt);
+                    }
+                    if (poison) {
+                        for (ggml_tensor * t : obs.exps) {
+                            for (int64_t e = 0; e < t->ne[2]; ++e) {
+                                if ((size_t) e < obs.routed.size() && obs.routed[e]) {
+                                    continue;
+                                }
+                                poisoned.push_back({ t, (size_t) e*t->nb[2], std::vector<uint8_t>(t->nb[2]) });
+                                auto & pz = poisoned.back();
+                                ggml_backend_tensor_get(t, pz.saved.data(), pz.offs, pz.saved.size());
+                                const std::vector<uint8_t> nan_bytes(pz.saved.size(), 0xff);
+                                ggml_backend_tensor_set(t, nan_bytes.data(), pz.offs, nan_bytes.size());
+                            }
+                        }
+                    }
+                    obs.record = !poison;
+                    int ret = 0;
+                    if (ranges) {
+                        ret = llama_b1_reference_decode(lctx.get(), batch.get(), *ranges, out, true, skipped);
+                    } else {
+                        ret = llama_process(lctx.get(), LLAMA_PROCESS_TYPE_DECODE, batch.get());
+                        if (ret == 0) {
+                            const float * l = llama_get_logits_ith(lctx.get(), -1);
+                            out.insert(out.end(), l, l + n_vocab);
+                        }
+                    }
+                    obs.record = false;
+                    restore();
+                    for (uint32_t i = n_prompt; ret == 0 && i < n_prompt + n_probe; ++i) {
+                        llama_batch_ext_clear(batch.get());
+                        const int32_t idx = llama_batch_ext_add_token(batch.get(), 0, toks[i]);
+                        const llama_pos pos[4] = { (llama_pos) i, (llama_pos) i, (llama_pos) i, 0 };
+                        llama_batch_ext_set_pos(batch.get(), idx, pos);
+                        llama_batch_ext_set_output_logits(batch.get(), idx, true);
+                        ret = llama_process(lctx.get(), LLAMA_PROCESS_TYPE_DECODE, batch.get());
+                        if (ret == 0) {
+                            const float * l = llama_get_logits_ith(lctx.get(), 0);
+                            out.insert(out.end(), l, l + n_vocab);
+                        }
+                    }
+                    return ret;
+                };
+                auto same_bits = [](const std::vector<float> & a, const std::vector<float> & b) {
+                    return a.size() == b.size() && !a.empty() && std::memcmp(a.data(), b.data(), a.size()*sizeof(float)) == 0;
+                };
+                // the normal order: records the routing of the output row, then the poisoned run
+                std::vector<float> base_n, got_n, base_b, got_b;
+                const int r0 = run_last(nullptr, base_n, false, nullptr);
+                const int64_t rows_n = obs.rows;
+                size_t n_routed = 0;
+                for (uint8_t r : obs.routed) {
+                    n_routed += r;
+                }
+                const int r1 = r0 == 0 && !obs.exps.empty() ? run_last(nullptr, got_n, true, nullptr) : -1;
+                const size_t n_pois = (size_t) obs.exps.size()*(size_t) (obs.exps.empty() ? 0 : obs.exps[0]->ne[2]) - n_routed*obs.exps.size();
+                const bool ok_n = r0 == 0 && r1 == 0 && rows_n == 1 && n_routed > 0 && n_pois > 0 && same_bits(base_n, got_n);
+                n_tests++;
+                n_failed += !ok_n;
+                LOG("%s FA=%d final layer, 1 output: last-layer FFN rows %lld, %zu routed experts, %zu (tensor, expert) "
+                        "poisoned, normal order %s%s\n", llama_arch_name(arch), fa, (long long) rows_n, n_routed, n_pois,
+                        r0 || r1 ? "ERROR" : same_bits(base_n, got_n) ? "bit-identical" : "differs",
+                        ok_n ? " \033[1;32mOK\033[0m" : " \033[1;31mFAIL\033[0m");
+                // the layer-major order (packed FFN, routed-only below the last layer): the last range is cropped too
+                obs.rows = 0;
+                obs.routed.clear();
+                int64_t skipped = 0;
+                const int r2 = run_last(&each, base_b, false, nullptr);
+                const int64_t rows_b = obs.rows;
+                size_t n_routed_b = 0;
+                for (uint8_t r : obs.routed) {
+                    n_routed_b += r;
+                }
+                const int r3 = r2 == 0 ? run_last(&each, got_b, true, &skipped) : -1;
+                const bool ok_b = r2 == 0 && r3 == 0 && rows_b == 1 && n_routed_b > 0 && skipped > 0 && same_bits(base_b, got_b) &&
+                    nmse(base_n, base_b) < 1e-6;
+                n_tests++;
+                n_failed += !ok_b;
+                LOG("%s FA=%d final layer, 1 output: layer-major packed routed-only, last-layer FFN rows %lld, %zu routed "
+                        "experts, %lld earlier (layer, expert) pairs skipped, %s, nmse vs normal %.3e%s\n", llama_arch_name(arch), fa,
+                        (long long) rows_b, n_routed_b, (long long) skipped,
+                        r2 || r3 ? "ERROR" : same_bits(base_b, got_b) ? "bit-identical" : "differs", nmse(base_n, base_b),
+                        ok_b ? " \033[1;32mOK\033[0m" : " \033[1;31mFAIL\033[0m");
+            }
         }
     }
 
