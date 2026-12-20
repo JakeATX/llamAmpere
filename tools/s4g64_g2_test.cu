@@ -1,11 +1,11 @@
 // G2 Comprehensive Bit-Exactness, Exhaustive 2^32 Unpack & Kernel Parity Verification Suite for S4G64
-// Covers Opus section 3.6 G2 + Astra section 1.1:
+// Covers G2 bit-exactness, exhaustive unpack, and adversarial edge-case regressions:
 //   CPU checks (--cpu-only or full run):
 //     - Bijection pi / pi_inv, 544B unit geometry, dimension rejection paths (K%64!=0, M%16!=0, K<=0)
 //     - Bent flat-Walsh D64 spectrum & seeded SplitMix64 D parity
 //     - Packer/unpacker round-trip across all 16 nibble values [-8..7] at every slot
 //     - FWHT FP32 vs FP64 (rel_err <= 1e-6) up to 65,504, inverse R^T(R(x)) == x, all-zero -> 0/no NaN
-//     - Astra flat-block & Walsh counterexamples + Guard A MSE guarantee (E_sel <= E_1.00)
+//     - Flat-block & Walsh counterexamples + Guard A MSE guarantee (E_sel <= E_1.00)
 //     - Adversarial weights/acts: extremes, zero, one-hot, unique scales, subnormals, neg-only, rounding ties, tscale
 //   GPU checks:
 //     - Exhaustive 2^32-word test of s4g64_unpack_s4_to_s8 (all 4,294,967,296 uint32_t values)
@@ -209,7 +209,7 @@ static bool run_cpu_tests() {
             if (x[i] >  65504.0f) x[i] =  65504.0f;
             if (x[i] < -65504.0f) x[i] = -65504.0f;
         }
-        if (trial == 0) { // pure 65504 DC / Astra flat counterexample
+        if (trial == 0) { // pure 65504 DC / flat-block counterexample
             for (int i = 0; i < 64; ++i) x[i] = 65504.0f;
         } else if (trial == 1) { // negative-only peak
             for (int i = 0; i < 64; ++i) x[i] = -65504.0f * ((i & 1) ? 1.0f : 0.25f);
@@ -252,7 +252,7 @@ static bool run_cpu_tests() {
     printf("  [PASS] FWHT FP32 vs FP64 max_rel_err=%.3e (<1e-6), max_inv_err=%.3e, zero=exact 0\n",
            max_rel_err, max_inv_err);
 
-    // 5. Astra Guard A guarantee + flat/Walsh counterexample check
+    // 5. Guard A guarantee + flat/Walsh counterexample check
     {
         float x_flat[64], x_rot[64];
         for (int i = 0; i < 64; ++i) x_flat[i] = 64.0f;
@@ -284,7 +284,7 @@ static bool run_cpu_tests() {
             G2_CHECK(e_guard <= e_100 + 1e-12, "Guard A violated: %.6f > %.6f", e_guard, e_100);
         }
     }
-    printf("  [PASS] Astra flat-block spread (Bent D64) & Guard A MSE guarantee (E_sel <= E_1.0)\n");
+    printf("  [PASS] Flat-block spread (Bent D64) & Guard A MSE guarantee (E_sel <= E_1.0)\n");
 
     // 6. Packer round-trip across ALL 16 nibble values [-8..+7] & adversarial scale tests
     {
@@ -342,6 +342,427 @@ static bool run_cpu_tests() {
         }
     }
     printf("  [PASS] All 16 nibbles [-8..7] pack/unpack, zero/subnormal/ties/tscale & dot exact\n");
+
+    // 7. P0-1 & P0-2 CPU Equivalence Suite:
+    //    (a) Direct dp4a warp/half-row mapping & 4/8-warp K-split parity vs s4g64_vec_dot_slab_i32_ref
+    //    (b) Dense Split-K balanced partition & S6 (K=2112, nu=33, split_k=8) empty-split regression
+    //    (c) 2D L2 CTA swizzle bijection across dense prefill grids
+    //    (d) Small-route 256-thread bitonic sort + segmented tile builder & 32-wide warp scan vs serial ids_helper ref
+    //    (e) Inline SMEM sizing & 16-byte alignment check
+    {
+        auto host_unpack_s4_to_s8 = [](uint32_t w, uint32_t & s8_even, uint32_t & s8_odd) {
+            const uint32_t e_low = w & 0x0F0F0F0Fu;
+            const uint32_t e_sgn = w & 0x08080808u;
+            s8_even = e_low + (e_sgn * 0x1Eu);
+            const uint32_t w_odd = w >> 4;
+            const uint32_t o_low = w_odd & 0x0F0F0F0Fu;
+            const uint32_t o_sgn = w_odd & 0x08080808u;
+            s8_odd = o_low + (o_sgn * 0x1Eu);
+        };
+        auto host_dp4a = [](uint32_t a, uint32_t b, int c) -> int {
+            int sum = c;
+            for (int i = 0; i < 4; ++i) {
+                const int8_t sa = (int8_t) ((a >> (8 * i)) & 0xFFu);
+                const int8_t sb = (int8_t) ((b >> (8 * i)) & 0xFFu);
+                sum += (int) sa * (int) sb;
+            }
+            return sum;
+        };
+
+        // (a) Verify direct dp4a lane/half-row mapping & 4/8-warp K-split exactness across odd & large nu
+        for (int nu : { 1, 2, 3, 5, 12, 16, 33, 64 }) {
+            const int K = nu * 64;
+            std::vector<uint8_t> slab(s4g64_slab_nbytes(K));
+            for (int u = 0; u < nu; ++u) {
+                uint16_t dh[16];
+                int8_t ql[16][64];
+                for (int r = 0; r < 16; ++r) {
+                    dh[r] = (r == 5 && u == 0) ? 0u : s4g64_fp32_to_fp16(0.03125f * (float) (1 + ((u + r) & 7)));
+                    for (int k = 0; k < 64; ++k) {
+                        ql[r][k] = (int8_t) ((rng() % 16) - 8);
+                    }
+                }
+                s4g64_pack_unit(dh, ql, slab.data() + (size_t) u * S4G64_UNIT_BYTES);
+            }
+            std::vector<int8_t> xq(K);
+            std::vector<float>  xs(nu);
+            for (int u = 0; u < nu; ++u) {
+                xs[u] = (u == 2) ? 0.0f : (0.015625f * (float) (1 + (u & 3)));
+                for (int k = 0; k < 64; ++k) xq[u * 64 + k] = (int8_t) ((rng() % 255) - 127);
+            }
+            std::vector<int32_t> ref_dots((size_t) nu * 16);
+            float  ref_y32[16];
+            double ref_y64[16];
+            s4g64_vec_dot_slab_i32_ref(K, slab.data(), xq.data(), xs.data(), ref_y32, ref_y64, ref_dots.data(), 1.0f);
+
+            for (int nw : { 4, 8 }) {
+                std::vector<float> red((size_t) nw * 16, 0.0f);
+                for (int warp = 0; warp < nw; ++warp) {
+                    for (int u = warp; u < nu; u += nw) {
+                        const uint8_t * up = slab.data() + (size_t) u * S4G64_UNIT_BYTES;
+                        int idot_lane[32];
+                        for (int lane = 0; lane < 32; ++lane) {
+                            const int h = lane >> 4;
+                            uint32_t w4[4];
+                            memcpy(w4, up + S4G64_SCALE_BYTES + (size_t) lane * 16, 16);
+                            uint32_t xe[4], xo[4];
+                            memcpy(xe, xq.data() + (size_t) u * 64 + h * 32, 16);
+                            memcpy(xo, xq.data() + (size_t) u * 64 + h * 32 + 16, 16);
+                            uint32_t we0, wo0, we1, wo1, we2, wo2, we3, wo3;
+                            host_unpack_s4_to_s8(w4[0], we0, wo0);
+                            host_unpack_s4_to_s8(w4[1], we1, wo1);
+                            host_unpack_s4_to_s8(w4[2], we2, wo2);
+                            host_unpack_s4_to_s8(w4[3], we3, wo3);
+                            int idot = 0;
+                            idot = host_dp4a(we0, xe[0], idot);
+                            idot = host_dp4a(we1, xe[1], idot);
+                            idot = host_dp4a(we2, xe[2], idot);
+                            idot = host_dp4a(we3, xe[3], idot);
+                            idot = host_dp4a(wo0, xo[0], idot);
+                            idot = host_dp4a(wo1, xo[1], idot);
+                            idot = host_dp4a(wo2, xo[2], idot);
+                            idot = host_dp4a(wo3, xo[3], idot);
+                            idot_lane[lane] = idot;
+                        }
+                        for (int r = 0; r < 16; ++r) {
+                            const int idot_full = idot_lane[r] + idot_lane[r + 16];
+                            G2_CHECK(idot_full == ref_dots[u * 16 + r],
+                                     "dp4a int32 dot mismatch nu=%d u=%d r=%d: got=%d ref=%d",
+                                     nu, u, r, idot_full, ref_dots[u * 16 + r]);
+                            uint16_t dh;
+                            memcpy(&dh, up + (size_t) r * 2, 2);
+                            const float sw = s4g64_fp16_to_fp32(dh);
+                            red[warp * 16 + r] = fmaf((float) idot_full, sw * xs[u], red[warp * 16 + r]);
+                        }
+                    }
+                }
+                for (int r = 0; r < 16; ++r) {
+                    float sum = red[r];
+                    for (int w = 1; w < nw; ++w) sum += red[w * 16 + r];
+                    const double diff = fabs((double) sum - ref_y64[r]);
+                    G2_CHECK(diff <= 1e-5 * fmax(1.0, fabs(ref_y64[r])),
+                             "dp4a K-split FP32 mismatch nu=%d nw=%d r=%d: got=%f ref=%f",
+                             nu, nw, r, sum, ref_y64[r]);
+                }
+            }
+        }
+        printf("  [PASS] P0-1 CPU model: dp4a lane/half-row INT32 bit-exact + 4/8-warp K-split parity\n");
+
+        // (b) Dense Split-K balanced partition & S6 (K=2112 -> nu=33, split_k=8) empty-split check
+        {
+            // Explicit S6 case: nu=33, grid_m=1 (M=64), nsm=82 -> split_k=8
+            const int sk_s6 = s4g64_choose_split_k(33, 1, 82, -1);
+            G2_CHECK(sk_s6 == 8, "Expected split_k=8 for S6 case, got %d", sk_s6);
+            int prev_end = 0;
+            for (int sk = 0; sk < sk_s6; ++sk) {
+                int us = -1, ue = -1;
+                s4g64_splitk_range(33, sk_s6, sk, us, ue);
+                G2_CHECK(us == prev_end && ue > us, "S6 empty/non-contiguous split sk=%d [%d,%d)", sk, us, ue);
+                prev_end = ue;
+            }
+            G2_CHECK(prev_end == 33, "S6 split cover != 33: %d", prev_end);
+
+            // Exhaustive sweep across nu=1..128, grid_m in {1,2,4,16,80,164}, sk_ov in {-1,0,1,2,3,5,8,16}
+            for (int nu = 1; nu <= 128; ++nu) {
+                for (int gm : { 1, 2, 4, 16, 80, 164 }) {
+                    for (int ov : { -1, 0, 1, 2, 3, 5, 8, 16 }) {
+                        const int sk = s4g64_choose_split_k(nu, gm, 82, ov);
+                        G2_CHECK(sk >= 1 && sk <= nu, "Invalid split_k=%d for nu=%d gm=%d ov=%d", sk, nu, gm, ov);
+                        int cur = 0, min_len = nu + 1, max_len = 0;
+                        for (int s = 0; s < sk; ++s) {
+                            int us = 0, ue = 0;
+                            s4g64_splitk_range(nu, sk, s, us, ue);
+                            G2_CHECK(us == cur && ue > us, "Empty/bad split nu=%d sk=%d s=%d [%d,%d)", nu, sk, s, us, ue);
+                            const int len = ue - us;
+                            if (len < min_len) min_len = len;
+                            if (len > max_len) max_len = len;
+                            cur = ue;
+                        }
+                        G2_CHECK(cur == nu && (max_len - min_len) <= 1,
+                                 "Imbalanced split nu=%d sk=%d min=%d max=%d cur=%d", nu, sk, min_len, max_len, cur);
+                    }
+                }
+            }
+            // Hostile direct call where split_k > nu: verify empty splits safely yield u_start == u_end == nu
+            for (int s = 0; s < 8; ++s) {
+                int us = 0, ue = 0;
+                s4g64_splitk_range(3, 8, s, us, ue);
+                if (s < 3) G2_CHECK(us == s && ue == s + 1, "Hostile split s=%d bad [%d,%d)", s, us, ue);
+                else       G2_CHECK(us == 3 && ue == 3, "Hostile empty split s=%d bad [%d,%d)", s, us, ue);
+            }
+        }
+        printf("  [PASS] P0-1 Split-K balanced partition: 0 empty splits across all nu=1..128 (incl. S6 nu=33/sk=8)\n");
+
+        // (c) 2D L2 CTA swizzle bijection check
+        {
+            struct SwzCase { int gm; int gn; int grp; };
+            const SwzCase cases[] = {
+                { 1, 1, 0 }, { 1, 8, 4 }, { 8, 1, 4 }, { 2, 2, 1 }, { 5, 7, 2 },
+                { 7, 5, 3 }, { 13, 17, 4 }, { 32, 16, 8 }, { 40, 16, 6 }, { 40, 32, 8 },
+                { 96, 8, 8 }, { 136, 16, 8 }, { 17, 19, 16 }, { 17, 19, 17 }, { 17, 19, 25 },
+            };
+            for (const SwzCase & c : cases) {
+                std::vector<uint8_t> seen((size_t) c.gm * c.gn, 0);
+                for (int by = 0; by < c.gn; ++by) {
+                    for (int bx = 0; bx < c.gm; ++bx) {
+                        int mt = -1, nt = -1;
+                        s4g64_l2_swizzle_2d(bx, by, c.gm, c.gn, c.grp, mt, nt);
+                        G2_CHECK(mt >= 0 && mt < c.gm && nt >= 0 && nt < c.gn,
+                                 "Swizzle OOB (%d,%d)->(%d,%d) for (%d,%d,%d)", bx, by, mt, nt, c.gm, c.gn, c.grp);
+                        const size_t idx = (size_t) nt * c.gm + mt;
+                        G2_CHECK(seen[idx] == 0, "Swizzle collision at (%d,%d) for (%d,%d,%d)", mt, nt, c.gm, c.gn, c.grp);
+                        seen[idx] = 1;
+                    }
+                }
+            }
+            // Verify s4g64_l2_swizzle_group_m returns valid strip height on real 27B/Nano prefill grids
+            const int g27 = s4g64_l2_swizzle_group_m(136, 16, 8LL * 80 * S4G64_UNIT_BYTES, 128LL * 5120 + 128LL * 80 * 4LL, 82);
+            G2_CHECK(g27 >= 2 && g27 < 136, "Unexpected 27B prefill swizzle group_m=%d", g27);
+        }
+        printf("  [PASS] P0-2 2D L2 CTA swizzle: 100%% bijective across all grids & real 27B prefill shapes\n");
+
+        // (d) MoE ids_helper small-route bitonic+segmented & 32-wide warp-parallel scan vs serial reference
+        {
+            struct IdOut {
+                int n_tiles = 0;
+                int n_active = 0;
+                std::vector<int> tile_exp, tile_off, tile_cnt, pair_act;
+                std::vector<int64_t> pair_y;
+            };
+            auto ref_serial_ids = [](const std::vector<int32_t> & ids, int n_ids, int n_tok, int ne11, int n_exp, int bn, int64_t y_nb1, int64_t y_nb2) -> IdOut {
+                const int n_routes = n_ids * n_tok;
+                std::vector<int> cnt(n_exp + 1, 0), off(n_exp + 1, 0);
+                for (int r = 0; r < n_routes; ++r) {
+                    const int e = ids[r];
+                    cnt[(e >= 0 && e < n_exp) ? e : n_exp]++;
+                }
+                IdOut out;
+                int acc = 0;
+                for (int e = 0; e <= n_exp; ++e) {
+                    off[e] = acc;
+                    const int ce = cnt[e];
+                    acc += ce;
+                    if (ce > 0) {
+                        if (e < n_exp) ++out.n_active;
+                        const int tag = (e < n_exp) ? e : -1;
+                        for (int bo = 0; bo < ce; bo += bn) {
+                            out.tile_exp.push_back(tag);
+                            out.tile_off.push_back(off[e] + bo);
+                            out.tile_cnt.push_back(std::min(bn, ce - bo));
+                        }
+                    }
+                    cnt[e] = off[e];
+                }
+                out.n_tiles = (int) out.tile_exp.size();
+                out.pair_act.resize(n_routes);
+                out.pair_y.resize(n_routes);
+                for (int r = 0; r < n_routes; ++r) {
+                    const int ii = r % n_ids;
+                    const int it = r / n_ids;
+                    const int e  = ids[r];
+                    const int b  = (e >= 0 && e < n_exp) ? e : n_exp;
+                    const int pos = cnt[b]++;
+                    out.pair_act[pos] = (e >= 0 && e < n_exp) ? (it * ne11 + (ii % ne11)) : -1;
+                    out.pair_y[pos]   = (int64_t) ii * y_nb1 + (int64_t) it * y_nb2;
+                }
+                return out;
+            };
+            auto model_small_bitonic = [](const std::vector<int32_t> & ids, int n_ids, int n_tok, int ne11, int n_exp, int bn, int64_t y_nb1, int64_t y_nb2) -> IdOut {
+                const int n_routes = n_ids * n_tok;
+                uint64_t kv[256];
+                for (int tid = 0; tid < 256; ++tid) {
+                    if (tid < n_routes) {
+                        const int e = ids[tid];
+                        const uint32_t key = (e >= 0 && e < n_exp) ? (uint32_t) e : (uint32_t) n_exp;
+                        kv[tid] = ((uint64_t) key << 32) | (uint32_t) tid;
+                    } else {
+                        kv[tid] = UINT64_MAX;
+                    }
+                }
+                for (int k = 2; k <= 256; k <<= 1) {
+                    for (int j = k >> 1; j > 0; j >>= 1) {
+                        for (int tid = 0; tid < 256; ++tid) {
+                            const int ixj = tid ^ j;
+                            if (ixj > tid) {
+                                const bool asc = ((tid & k) == 0);
+                                if ((asc && kv[tid] > kv[ixj]) || (!asc && kv[tid] < kv[ixj])) {
+                                    std::swap(kv[tid], kv[ixj]);
+                                }
+                            }
+                        }
+                    }
+                }
+                int seg[256] = {}, end_arr[256] = {}, tsum[256] = {}, asum[256] = {}, tflag[256] = {}, aflag[256] = {};
+                for (int tid = 0; tid < n_routes; ++tid) {
+                    const uint32_t k0 = (uint32_t) (kv[tid] >> 32);
+                    const bool is_start = (tid == 0) || (k0 != (uint32_t) (kv[tid - 1] >> 32));
+                    seg[tid] = is_start ? tid : seg[tid - 1];
+                }
+                for (int tid = 0; tid < n_routes; ++tid) {
+                    const uint32_t k0 = (uint32_t) (kv[tid] >> 32);
+                    const bool is_end = (tid + 1 == n_routes) || (k0 != (uint32_t) (kv[tid + 1] >> 32));
+                    if (is_end) end_arr[seg[tid]] = tid + 1;
+                }
+                for (int tid = 0; tid < n_routes; ++tid) {
+                    const uint32_t k0 = (uint32_t) (kv[tid] >> 32);
+                    const bool is_start = (tid == 0) || (k0 != (uint32_t) (kv[tid - 1] >> 32));
+                    tflag[tid] = (((tid - seg[tid]) % bn) == 0) ? 1 : 0;
+                    aflag[tid] = (is_start && (int) k0 < n_exp) ? 1 : 0;
+                    tsum[tid]  = tflag[tid] + (tid > 0 ? tsum[tid - 1] : 0);
+                    asum[tid]  = aflag[tid] + (tid > 0 ? asum[tid - 1] : 0);
+                }
+                IdOut out;
+                out.n_tiles  = tsum[n_routes - 1];
+                out.n_active = asum[n_routes - 1];
+                out.tile_exp.resize(out.n_tiles);
+                out.tile_off.resize(out.n_tiles);
+                out.tile_cnt.resize(out.n_tiles);
+                out.pair_act.resize(n_routes);
+                out.pair_y.resize(n_routes);
+                for (int tid = 0; tid < n_routes; ++tid) {
+                    const uint32_t k0 = (uint32_t) (kv[tid] >> 32);
+                    const int      r  = (int) (kv[tid] & 0xFFFFFFFFu);
+                    if (tflag[tid]) {
+                        const int ti = tsum[tid] - 1;
+                        out.tile_exp[ti] = ((int) k0 < n_exp) ? (int) k0 : -1;
+                        out.tile_off[ti] = tid;
+                        out.tile_cnt[ti] = std::min(bn, end_arr[seg[tid]] - tid);
+                    }
+                    const int ii = r % n_ids;
+                    const int it = r / n_ids;
+                    out.pair_act[tid] = ((int) k0 < n_exp) ? (it * ne11 + (ii % ne11)) : -1;
+                    out.pair_y[tid]   = (int64_t) ii * y_nb1 + (int64_t) it * y_nb2;
+                }
+                return out;
+            };
+            auto model_warp32_scan = [](const std::vector<int32_t> & ids, int n_ids, int n_tok, int ne11, int n_exp, int bn, int64_t y_nb1, int64_t y_nb2) -> IdOut {
+                const int n_routes = n_ids * n_tok;
+                const int n_buckets = n_exp + 1;
+                std::vector<int> cnt(n_buckets, 0), off(n_buckets, 0);
+                for (int r = 0; r < n_routes; ++r) {
+                    const int e = ids[r];
+                    cnt[(e >= 0 && e < n_exp) ? e : n_exp]++;
+                }
+                IdOut out;
+                const int max_t = std::min(n_routes, n_exp + 2 + n_routes / bn);
+                out.tile_exp.resize(max_t);
+                out.tile_off.resize(max_t);
+                out.tile_cnt.resize(max_t);
+                int run_off = 0, run_tiles = 0, run_active = 0;
+                for (int base = 0; base < n_buckets; base += 32) {
+                    int inc_c[32], inc_t[32], inc_a[32];
+                    for (int lane = 0; lane < 32; ++lane) {
+                        const int e  = base + lane;
+                        const int ce = (e < n_buckets) ? cnt[e] : 0;
+                        const int tc = (ce > 0) ? ((ce + bn - 1) / bn) : 0;
+                        const int ac = (ce > 0 && e < n_exp) ? 1 : 0;
+                        inc_c[lane] = ce + (lane > 0 ? inc_c[lane - 1] : 0);
+                        inc_t[lane] = tc + (lane > 0 ? inc_t[lane - 1] : 0);
+                        inc_a[lane] = ac + (lane > 0 ? inc_a[lane - 1] : 0);
+                    }
+                    for (int lane = 0; lane < 32; ++lane) {
+                        const int e = base + lane;
+                        if (e < n_buckets) {
+                            const int ce = cnt[e];
+                            const int tc = (ce > 0) ? ((ce + bn - 1) / bn) : 0;
+                            const int exc_c = run_off + inc_c[lane] - ce;
+                            const int exc_t = run_tiles + inc_t[lane] - tc;
+                            off[e] = exc_c;
+                            if (ce > 0) {
+                                const int tag = (e < n_exp) ? e : -1;
+                                int tp = exc_t;
+                                for (int bo = 0; bo < ce; bo += bn) {
+                                    out.tile_exp[tp] = tag;
+                                    out.tile_off[tp] = exc_c + bo;
+                                    out.tile_cnt[tp] = std::min(bn, ce - bo);
+                                    ++tp;
+                                }
+                            }
+                        }
+                    }
+                    run_off    += inc_c[31];
+                    run_tiles  += inc_t[31];
+                    run_active += inc_a[31];
+                }
+                out.n_tiles  = run_tiles;
+                out.n_active = run_active;
+                out.tile_exp.resize(run_tiles);
+                out.tile_off.resize(run_tiles);
+                out.tile_cnt.resize(run_tiles);
+                out.pair_act.resize(n_routes);
+                out.pair_y.resize(n_routes);
+                for (int r = 0; r < n_routes; ++r) {
+                    const int ii = r % n_ids;
+                    const int it = r / n_ids;
+                    const int e  = ids[r];
+                    const int b  = (e >= 0 && e < n_exp) ? e : n_exp;
+                    const int pos = off[b]++;
+                    out.pair_act[pos] = (e >= 0 && e < n_exp) ? (it * ne11 + (ii % ne11)) : -1;
+                    out.pair_y[pos]   = (int64_t) ii * y_nb1 + (int64_t) it * y_nb2;
+                }
+                return out;
+            };
+
+            struct IdCase { int n_ids; int n_tok; int ne11; int n_exp; int bn; int mode; };
+            const IdCase id_cases[] = {
+                {  1,  1,  1, 3073,  4, 0 }, // single valid route
+                {  1,  1,  1, 3073,  4, 1 }, // single invalid route
+                { 10,  1, 10, 3073,  4, 2 }, // Nano T=1 3073 ONEGRAPH slots
+                { 10,  4,  1, 3073,  4, 2 }, // Nano T=4 bn=4 3073 ONEGRAPH slots
+                { 10,  4, 10, 3073,  4, 3 }, // Nano T=4 all-same-expert (>bn) + invalid
+                {  8, 16,  2,  512,  8, 2 }, // T=16 verify
+                {  8, 32,  1, 4096, 16, 2 }, // exact n_routes=256 boundary & n_exp=4096
+                { 10, 32,  1, 3073, 16, 2 }, // n_routes=320 (>256 -> warp32 scan)
+                { 10, 64, 10, 3073, 64, 2 }, // prefill large route count
+                {  8,  4,  1,    8,  4, 1 }, // all invalid routes
+            };
+            for (const IdCase & c : id_cases) {
+                const int n_routes = c.n_ids * c.n_tok;
+                std::vector<int32_t> ids(n_routes);
+                for (int r = 0; r < n_routes; ++r) {
+                    if (c.mode == 0) ids[r] = 42 % c.n_exp;
+                    else if (c.mode == 1) ids[r] = (r & 1) ? -1 : c.n_exp;
+                    else if (c.mode == 3) ids[r] = (r % 7 == 0) ? -1 : (17 % c.n_exp);
+                    else ids[r] = (r % 13 == 0) ? ((r & 1) ? -1 : c.n_exp) : (int32_t) (rng() % c.n_exp);
+                }
+                const int64_t y_nb1 = 768, y_nb2 = (int64_t) c.n_ids * 768;
+                const IdOut ref = ref_serial_ids(ids, c.n_ids, c.n_tok, c.ne11, c.n_exp, c.bn, y_nb1, y_nb2);
+                const int max_tiles = std::min(n_routes, c.n_exp + 2 + n_routes / c.bn);
+                G2_CHECK(ref.n_tiles <= max_tiles, "max_tiles=%d < n_tiles=%d", max_tiles, ref.n_tiles);
+
+                const IdOut w32 = model_warp32_scan(ids, c.n_ids, c.n_tok, c.ne11, c.n_exp, c.bn, y_nb1, y_nb2);
+                G2_CHECK(w32.n_tiles == ref.n_tiles && w32.n_active == ref.n_active &&
+                         w32.tile_exp == ref.tile_exp && w32.tile_off == ref.tile_off &&
+                         w32.tile_cnt == ref.tile_cnt && w32.pair_act == ref.pair_act &&
+                         w32.pair_y == ref.pair_y,
+                         "warp32 ids_helper mismatch n_routes=%d n_exp=%d bn=%d", n_routes, c.n_exp, c.bn);
+
+                if (n_routes <= 256) {
+                    const IdOut sm = model_small_bitonic(ids, c.n_ids, c.n_tok, c.ne11, c.n_exp, c.bn, y_nb1, y_nb2);
+                    G2_CHECK(sm.n_tiles == ref.n_tiles && sm.n_active == ref.n_active &&
+                             sm.tile_exp == ref.tile_exp && sm.tile_off == ref.tile_off &&
+                             sm.tile_cnt == ref.tile_cnt && sm.pair_act == ref.pair_act &&
+                             sm.pair_y == ref.pair_y,
+                             "small bitonic ids_helper mismatch n_routes=%d n_exp=%d bn=%d", n_routes, c.n_exp, c.bn);
+                }
+            }
+        }
+        printf("  [PASS] P0-1 ids_helper CPU models (bitonic <=256 & warp32 >256, n_exp=3073/4096) bit-exact vs serial ref\n");
+
+        // (e) Inline SMEM sizing & 16-byte alignment check
+        for (int nw : { 4, 8 }) {
+            for (int K = 64; K <= S4G64_INLINE_MAX_K; K += 64) {
+                const size_t bytes = s4g64_inline_smem_bytes(nw, K);
+                G2_CHECK((bytes % 16u) == 0u && bytes <= 10240u,
+                         "Bad inline SMEM size=%zu for nw=%d K=%d", bytes, nw, K);
+                const size_t xs_off = (size_t) nw * 16u * sizeof(float);
+                const size_t xq_off = xs_off + (size_t) (((K >> 6) + 3) & ~3) * sizeof(float);
+                G2_CHECK((xs_off % 16u) == 0u && (xq_off % 16u) == 0u && xq_off + (size_t) K == bytes,
+                         "Unaligned inline SMEM layout for nw=%d K=%d", nw, K);
+            }
+        }
+        printf("  [PASS] P0-1 inline SMEM sizing & 16-byte alignment verified for all K in 64..8192 (NW=4,8)\n");
+    }
     return true;
 }
 
@@ -1020,6 +1441,486 @@ static bool run_gpu_moe_mul_mat_id() {
     return true;
 }
 
+static bool run_gpu_p0_kernels() {
+    printf("=== G2.7 GPU P0-1 & P0-2 Kernels (Direct dp4a GEMV MODE 0/1/2, Inline T=1, Small/Warp32 ids_helper n_exp=3073/4096, S6 Split-K, Swizzled Prefill) ===\n");
+    std::mt19937 rng(20261220);
+    std::normal_distribution<float> nd(0.0f, 1.0f);
+
+    // 1. Dense & MoE T=1 inline single-launch + pre-quantized dp4a T=1..4 (incl. K=64 nu=1 < NW & Nano down/up shapes)
+    {
+        struct Case { int M; int K; int n_exp; int n_ids; int ne11; int n_tok; int nw; float tscale; };
+        const Case cases[] = {
+            {   64,   64,    1,  1,  1, 1, 4, 1.0f }, // dense nu=1 < NW=4
+            {  192,  320,    1,  1,  1, 1, 8, 0.5f }, // dense odd nu=5 < NW=8, tscale!=1
+            {  768, 4096, 3073, 10, 10, 1, 8, 1.0f }, // Nano down T=1 with 3073 ONEGRAPH slots!
+            {  256,  768, 3073, 10,  1, 1, 4, 1.0f }, // Nano up-like T=1 with 3073 ONEGRAPH slots!
+            {  192,  512, 3073, 10,  1, 4, 4, 1.0f }, // Nano T=4 bn=4 with k_s4g64_ids_helper_small!
+            {  192,  512, 3073, 10, 10, 3, 8, 1.0f }, // Nano T=3 bn=4 ne11=10 NW=8!
+        };
+        for (const Case & c : cases) {
+            const int nu = c.K >> 6;
+            const int n_slabs = c.M >> 4;
+            const size_t slab_b = s4g64_slab_nbytes(c.K);
+            const size_t exp_b  = (size_t) n_slabs * slab_b;
+            const int active_bank = (c.n_exp > 16) ? 16 : c.n_exp; // sparse active experts inside 3073 slot bank
+
+            // Allocate full n_exp bank only if small, else map active ids into [0..active_bank-1] inside n_exp logical space
+            const int alloc_exp = active_bank;
+            std::vector<uint8_t> h_w((size_t) alloc_exp * exp_b);
+            for (int e = 0; e < alloc_exp; ++e) {
+                for (int g = 0; g < n_slabs; ++g) {
+                    for (int u = 0; u < nu; ++u) {
+                        uint16_t dh[16]; int8_t ql[16][64];
+                        for (int r = 0; r < 16; ++r) {
+                            dh[r] = s4g64_fp32_to_fp16(0.02f * (1 + ((e + g + r + u) & 7)));
+                            for (int k = 0; k < 64; ++k) ql[r][k] = (int8_t) ((rng() % 16) - 8);
+                        }
+                        s4g64_pack_unit(dh, ql, h_w.data() + (size_t) e * exp_b + g * slab_b + u * S4G64_UNIT_BYTES);
+                    }
+                }
+            }
+
+            const int act_cols = c.ne11 * c.n_tok;
+            const int s11 = c.K + 64; // non-contiguous stride!
+            std::vector<float> h_X((size_t) act_cols * s11, 0.0f);
+            for (int a = 0; a < act_cols; ++a) {
+                for (int k = 0; k < c.K; ++k) h_X[(size_t) a * s11 + k] = nd(rng);
+            }
+
+            void * d_w = nullptr;
+            float * d_src = nullptr, * d_xs = nullptr, * d_y = nullptr;
+            int8_t * d_xq = nullptr;
+            const int xs_stride = (act_cols + 3) & ~3;
+            CUDA_CHECK(cudaMalloc(&d_w, h_w.size()));
+            CUDA_CHECK(cudaMalloc(&d_src, h_X.size() * sizeof(float)));
+            CUDA_CHECK(cudaMalloc(&d_xq, (size_t) act_cols * c.K));
+            CUDA_CHECK(cudaMalloc(&d_xs, (size_t) nu * xs_stride * sizeof(float)));
+            CUDA_CHECK(cudaMemcpy(d_w, h_w.data(), h_w.size(), cudaMemcpyHostToDevice));
+            CUDA_CHECK(cudaMemcpy(d_src, h_X.data(), h_X.size() * sizeof(float), cudaMemcpyHostToDevice));
+
+            // Produce reference quantized x_q, xs via K1 write_a8
+            s4g64_launch_write_a8(d_src, d_xq, d_xs, c.K, c.ne11, c.n_tok, act_cols, xs_stride,
+                                  s11, (int64_t) c.ne11 * s11, (int64_t) act_cols * s11, 0ULL, 0, 0);
+            CUDA_CHECK(cudaDeviceSynchronize());
+            std::vector<int8_t> h_xq((size_t) act_cols * c.K);
+            std::vector<float>  h_xs((size_t) nu * xs_stride);
+            CUDA_CHECK(cudaMemcpy(h_xq.data(), d_xq, h_xq.size(), cudaMemcpyDeviceToHost));
+            CUDA_CHECK(cudaMemcpy(h_xs.data(), d_xs, h_xs.size() * sizeof(float), cudaMemcpyDeviceToHost));
+
+            if (c.n_exp == 1) {
+                // Dense T=1 inline single-launch test
+                CUDA_CHECK(cudaMalloc(&d_y, (size_t) c.M * sizeof(float)));
+                CUDA_CHECK(cudaMemset(d_y, 0xFF, (size_t) c.M * sizeof(float))); // quiet -NaN poison
+                const size_t smem = s4g64_inline_smem_bytes(c.nw, c.K);
+                if (c.nw == 8) {
+                    k_s4g64_gemv_t1_inline<8, false, true><<<dim3(n_slabs, 1), 256, smem>>>(
+                        d_w, d_src, d_y, c.M, c.K, 1, 1, s11, 0, nullptr, 0, 0, 0ULL, 0, c.tscale);
+                } else {
+                    k_s4g64_gemv_t1_inline<4, false, true><<<dim3(n_slabs, 1), 128, smem>>>(
+                        d_w, d_src, d_y, c.M, c.K, 1, 1, s11, 0, nullptr, 0, 0, 0ULL, 0, c.tscale);
+                }
+                CUDA_CHECK(cudaDeviceSynchronize());
+                std::vector<float> h_y(c.M);
+                CUDA_CHECK(cudaMemcpy(h_y.data(), d_y, (size_t) c.M * sizeof(float), cudaMemcpyDeviceToHost));
+                std::vector<float> xs_t(nu);
+                for (int u = 0; u < nu; ++u) xs_t[u] = h_xs[(size_t) u * xs_stride];
+                for (int g = 0; g < n_slabs; ++g) {
+                    double ref64[16];
+                    s4g64_vec_dot_slab_i32_ref(c.K, h_w.data() + g * slab_b, h_xq.data(), xs_t.data(), nullptr, ref64, nullptr, c.tscale);
+                    for (int r = 0; r < 16; ++r) {
+                        const double diff = fabs((double) h_y[g * 16 + r] - ref64[r]);
+                        G2_CHECK(diff <= 1e-4 * fmax(1.0, fabs(ref64[r])),
+                                 "Inline dense T=1 mismatch M=%d K=%d row=%d: %f vs %f", c.M, c.K, g * 16 + r, h_y[g * 16 + r], ref64[r]);
+                    }
+                }
+            } else {
+                const int n_routes = c.n_ids * c.n_tok;
+                std::vector<int32_t> h_ids(n_routes);
+                for (int t = 0; t < c.n_tok; ++t) {
+                    for (int ii = 0; ii < c.n_ids; ++ii) {
+                        if (ii == 0) h_ids[t * c.n_ids + ii] = (t & 1) ? c.n_exp : -1; // invalid route!
+                        else         h_ids[t * c.n_ids + ii] = (ii * 3 + t) % alloc_exp;
+                    }
+                }
+                int32_t * d_ids = nullptr;
+                CUDA_CHECK(cudaMalloc(&d_ids, h_ids.size() * sizeof(int32_t)));
+                CUDA_CHECK(cudaMemcpy(d_ids, h_ids.data(), h_ids.size() * sizeof(int32_t), cudaMemcpyHostToDevice));
+                CUDA_CHECK(cudaMalloc(&d_y, (size_t) n_routes * c.M * sizeof(float)));
+                CUDA_CHECK(cudaMemset(d_y, 0xFF, (size_t) n_routes * c.M * sizeof(float))); // quiet -NaN poison
+
+                if (c.n_tok == 1) {
+                    const size_t smem = s4g64_inline_smem_bytes(c.nw, c.K);
+                    if (c.nw == 8) {
+                        k_s4g64_gemv_t1_inline<8, true, true><<<dim3(n_slabs, c.n_ids), 256, smem>>>(
+                            d_w, d_src, d_y, c.M, c.K, c.ne11, alloc_exp, s11, (int64_t) exp_b,
+                            (const char *) d_ids, sizeof(int32_t), (int64_t) c.M, 0ULL, 0, c.tscale);
+                    } else {
+                        k_s4g64_gemv_t1_inline<4, true, true><<<dim3(n_slabs, c.n_ids), 128, smem>>>(
+                            d_w, d_src, d_y, c.M, c.K, c.ne11, alloc_exp, s11, (int64_t) exp_b,
+                            (const char *) d_ids, sizeof(int32_t), (int64_t) c.M, 0ULL, 0, c.tscale);
+                    }
+                } else {
+                    const int bn = 4;
+                    const int max_tiles = std::min(n_routes, alloc_exp + 2 + n_routes / bn);
+                    int * d_idbuf = nullptr;
+                    CUDA_CHECK(cudaMalloc(&d_idbuf, s4g64_idmap_ints(max_tiles, n_routes) * sizeof(int)));
+                    S4g64IdMap idmap;
+                    int * p = d_idbuf;
+                    idmap.hdr = p; p += 2;
+                    idmap.tile_exp = p; p += max_tiles;
+                    idmap.tile_off = p; p += max_tiles;
+                    idmap.tile_cnt = p; p += max_tiles;
+                    idmap.pair_act = p; p += n_routes;
+                    uintptr_t pa = (uintptr_t) p; pa = (pa + 7u) & ~((uintptr_t) 7u);
+                    idmap.pair_y = (int64_t *) pa;
+
+                    k_s4g64_ids_helper_small<<<1, 256, 0>>>(
+                        (const char *) d_ids, sizeof(int32_t), (int64_t) c.n_ids * sizeof(int32_t),
+                        c.n_ids, c.n_tok, c.ne11, alloc_exp, bn, (int64_t) c.M, (int64_t) c.n_ids * c.M, idmap);
+                    if (c.nw == 8) {
+                        k_s4g64_gemv_dp4a<8, 4, 2, true><<<dim3(n_slabs, max_tiles), 256>>>(
+                            d_w, d_xq, d_xs, d_y, c.M, c.K, c.ne11, alloc_exp, xs_stride, (int64_t) exp_b,
+                            nullptr, 0, (int64_t) c.M, idmap, c.tscale);
+                    } else {
+                        k_s4g64_gemv_dp4a<4, 4, 2, true><<<dim3(n_slabs, max_tiles), 128>>>(
+                            d_w, d_xq, d_xs, d_y, c.M, c.K, c.ne11, alloc_exp, xs_stride, (int64_t) exp_b,
+                            nullptr, 0, (int64_t) c.M, idmap, c.tscale);
+                    }
+                    CUDA_CHECK(cudaDeviceSynchronize());
+                    CUDA_CHECK(cudaFree(d_idbuf));
+                }
+                CUDA_CHECK(cudaDeviceSynchronize());
+                std::vector<float> h_y((size_t) n_routes * c.M);
+                CUDA_CHECK(cudaMemcpy(h_y.data(), d_y, h_y.size() * sizeof(float), cudaMemcpyDeviceToHost));
+                for (int t = 0; t < c.n_tok; ++t) {
+                    for (int ii = 0; ii < c.n_ids; ++ii) {
+                        const int e = h_ids[t * c.n_ids + ii];
+                        const size_t y_off = ((size_t) t * c.n_ids + ii) * c.M;
+                        if (e < 0 || e >= alloc_exp) {
+                            for (int m = 0; m < c.M; ++m) G2_CHECK(h_y[y_off + m] == 0.0f, "Invalid route not zeroed");
+                            continue;
+                        }
+                        const int a_col = t * c.ne11 + (ii % c.ne11);
+                        std::vector<float> xs_t(nu);
+                        for (int u = 0; u < nu; ++u) xs_t[u] = h_xs[(size_t) u * xs_stride + a_col];
+                        for (int g = 0; g < n_slabs; ++g) {
+                            double ref64[16];
+                            s4g64_vec_dot_slab_i32_ref(c.K, h_w.data() + (size_t) e * exp_b + g * slab_b,
+                                                       &h_xq[(size_t) a_col * c.K], xs_t.data(),
+                                                       nullptr, ref64, nullptr, c.tscale);
+                            for (int r = 0; r < 16; ++r) {
+                                const double diff = fabs((double) h_y[y_off + g * 16 + r] - ref64[r]);
+                                G2_CHECK(diff <= 2e-4 * fmax(1.0, fabs(ref64[r])),
+                                         "P0 MoE mismatch M=%d K=%d n_tok=%d t=%d ii=%d row=%d: %f vs %f",
+                                         c.M, c.K, c.n_tok, t, ii, g * 16 + r, h_y[y_off + g * 16 + r], ref64[r]);
+                            }
+                        }
+                    }
+                }
+                CUDA_CHECK(cudaFree(d_ids));
+            }
+            CUDA_CHECK(cudaFree(d_w)); CUDA_CHECK(cudaFree(d_src)); CUDA_CHECK(cudaFree(d_xq));
+            CUDA_CHECK(cudaFree(d_xs)); CUDA_CHECK(cudaFree(d_y));
+        }
+    }
+
+    // 1b. Pre-quantized dp4a GEMV MODE 0 (Dense NT=1,2,3,4 incl. K=12288 > S4G64_INLINE_MAX_K) & MODE 1 (Direct MoE T=1 K=12288)
+    {
+        const int M = 192, K = 12288; // K > 8192 exercises non-inline dp4a path!
+        const int nu = K >> 6, n_slabs = M >> 4;
+        const size_t slab_b = s4g64_slab_nbytes(K);
+        const size_t exp_b  = (size_t) n_slabs * slab_b;
+        const int n_exp_m1 = 4;
+        std::vector<uint8_t> h_w((size_t) n_exp_m1 * exp_b);
+        for (int e = 0; e < n_exp_m1; ++e) {
+            for (int g = 0; g < n_slabs; ++g) {
+                for (int u = 0; u < nu; ++u) {
+                    uint16_t dh[16]; int8_t ql[16][64];
+                    for (int r = 0; r < 16; ++r) {
+                        dh[r] = s4g64_fp32_to_fp16(0.01f * (1 + ((e + g + r + u) & 7)));
+                        for (int k = 0; k < 64; ++k) ql[r][k] = (int8_t) (((e * 11 + g * 7 + u * 5 + r * 3 + k) % 16) - 8);
+                    }
+                    s4g64_pack_unit(dh, ql, h_w.data() + (size_t) e * exp_b + g * slab_b + u * S4G64_UNIT_BYTES);
+                }
+            }
+        }
+        void * d_w = nullptr;
+        CUDA_CHECK(cudaMalloc(&d_w, h_w.size()));
+        CUDA_CHECK(cudaMemcpy(d_w, h_w.data(), h_w.size(), cudaMemcpyHostToDevice));
+
+        // MODE 0: Dense NT = 1, 2, 3, 4 (with NW=4 and NW=8)
+        for (int NT : { 1, 2, 3, 4 }) {
+            const int xs_stride = 4;
+            std::vector<int8_t> h_xq((size_t) NT * K);
+            std::vector<float>  h_xs((size_t) nu * xs_stride, 0.0f);
+            for (int t = 0; t < NT; ++t) {
+                for (int u = 0; u < nu; ++u) {
+                    h_xs[(size_t) u * xs_stride + t] = 0.02f * (1 + ((t + u) & 3));
+                    for (int k = 0; k < 64; ++k) h_xq[(size_t) t * K + u * 64 + k] = (int8_t) ((rng() % 255) - 127);
+                }
+            }
+            int8_t * d_xq = nullptr; float * d_xs = nullptr, * d_y = nullptr;
+            CUDA_CHECK(cudaMalloc(&d_xq, h_xq.size()));
+            CUDA_CHECK(cudaMalloc(&d_xs, h_xs.size() * sizeof(float)));
+            CUDA_CHECK(cudaMalloc(&d_y, (size_t) NT * M * sizeof(float)));
+            CUDA_CHECK(cudaMemset(d_y, 0xFF, (size_t) NT * M * sizeof(float)));
+            CUDA_CHECK(cudaMemcpy(d_xq, h_xq.data(), h_xq.size(), cudaMemcpyHostToDevice));
+            CUDA_CHECK(cudaMemcpy(d_xs, h_xs.data(), h_xs.size() * sizeof(float), cudaMemcpyHostToDevice));
+
+            S4g64IdMap dummy = {};
+            if (NT == 1)      k_s4g64_gemv_dp4a<8, 1, 0, true><<<dim3(n_slabs, 1), 256>>>(d_w, d_xq, d_xs, d_y, M, K, 1, 1, xs_stride, 0, nullptr, 0, 0, dummy, 1.0f);
+            else if (NT == 2) k_s4g64_gemv_dp4a<4, 2, 0, true><<<dim3(n_slabs, 1), 128>>>(d_w, d_xq, d_xs, d_y, M, K, 1, 1, xs_stride, 0, nullptr, 0, 0, dummy, 1.0f);
+            else if (NT == 3) k_s4g64_gemv_dp4a<8, 3, 0, true><<<dim3(n_slabs, 1), 256>>>(d_w, d_xq, d_xs, d_y, M, K, 1, 1, xs_stride, 0, nullptr, 0, 0, dummy, 1.0f);
+            else              k_s4g64_gemv_dp4a<4, 4, 0, true><<<dim3(n_slabs, 1), 128>>>(d_w, d_xq, d_xs, d_y, M, K, 1, 1, xs_stride, 0, nullptr, 0, 0, dummy, 1.0f);
+            CUDA_CHECK(cudaDeviceSynchronize());
+
+            std::vector<float> h_y((size_t) NT * M);
+            CUDA_CHECK(cudaMemcpy(h_y.data(), d_y, h_y.size() * sizeof(float), cudaMemcpyDeviceToHost));
+            for (int t = 0; t < NT; ++t) {
+                std::vector<float> xs_t(nu);
+                for (int u = 0; u < nu; ++u) xs_t[u] = h_xs[(size_t) u * xs_stride + t];
+                for (int g = 0; g < n_slabs; ++g) {
+                    double ref64[16];
+                    s4g64_vec_dot_slab_i32_ref(K, h_w.data() + g * slab_b, &h_xq[(size_t) t * K], xs_t.data(), nullptr, ref64, nullptr, 1.0f);
+                    for (int r = 0; r < 16; ++r) {
+                        const double diff = fabs((double) h_y[(size_t) t * M + g * 16 + r] - ref64[r]);
+                        G2_CHECK(isfinite(h_y[(size_t) t * M + g * 16 + r]) && diff <= 2e-4 * fmax(1.0, fabs(ref64[r])),
+                                 "dp4a MODE0 mismatch NT=%d K=%d t=%d row=%d: %f vs %f", NT, K, t, g * 16 + r, h_y[(size_t) t * M + g * 16 + r], ref64[r]);
+                    }
+                }
+            }
+            CUDA_CHECK(cudaFree(d_xq)); CUDA_CHECK(cudaFree(d_xs)); CUDA_CHECK(cudaFree(d_y));
+        }
+
+        // MODE 1: Direct MoE T=1 K=12288 (> S4G64_INLINE_MAX_K), ne11=2, n_ids=4 (with 1 invalid route)
+        {
+            const int n_ids = 4, ne11 = 2, xs_stride = 4;
+            std::vector<int32_t> h_ids = { -1, 2, 0, 3 };
+            std::vector<int8_t>  h_xq((size_t) ne11 * K);
+            std::vector<float>   h_xs((size_t) nu * xs_stride, 0.0f);
+            for (int a = 0; a < ne11; ++a) {
+                for (int u = 0; u < nu; ++u) {
+                    h_xs[(size_t) u * xs_stride + a] = 0.03f * (1 + ((a + u) & 3));
+                    for (int k = 0; k < 64; ++k) h_xq[(size_t) a * K + u * 64 + k] = (int8_t) ((rng() % 255) - 127);
+                }
+            }
+            int8_t * d_xq = nullptr; float * d_xs = nullptr, * d_y = nullptr; int32_t * d_ids = nullptr;
+            CUDA_CHECK(cudaMalloc(&d_xq, h_xq.size()));
+            CUDA_CHECK(cudaMalloc(&d_xs, h_xs.size() * sizeof(float)));
+            CUDA_CHECK(cudaMalloc(&d_ids, h_ids.size() * sizeof(int32_t)));
+            CUDA_CHECK(cudaMalloc(&d_y, (size_t) n_ids * M * sizeof(float)));
+            CUDA_CHECK(cudaMemset(d_y, 0xFF, (size_t) n_ids * M * sizeof(float)));
+            CUDA_CHECK(cudaMemcpy(d_xq, h_xq.data(), h_xq.size(), cudaMemcpyHostToDevice));
+            CUDA_CHECK(cudaMemcpy(d_xs, h_xs.data(), h_xs.size() * sizeof(float), cudaMemcpyHostToDevice));
+            CUDA_CHECK(cudaMemcpy(d_ids, h_ids.data(), h_ids.size() * sizeof(int32_t), cudaMemcpyHostToDevice));
+
+            S4g64IdMap dummy = {};
+            k_s4g64_gemv_dp4a<8, 1, 1, true><<<dim3(n_slabs, n_ids), 256>>>(
+                d_w, d_xq, d_xs, d_y, M, K, ne11, n_exp_m1, xs_stride, (int64_t) exp_b,
+                (const char *) d_ids, sizeof(int32_t), (int64_t) M, dummy, 1.0f);
+            CUDA_CHECK(cudaDeviceSynchronize());
+
+            std::vector<float> h_y((size_t) n_ids * M);
+            CUDA_CHECK(cudaMemcpy(h_y.data(), d_y, h_y.size() * sizeof(float), cudaMemcpyDeviceToHost));
+            for (int ii = 0; ii < n_ids; ++ii) {
+                const int e = h_ids[ii];
+                if (e < 0 || e >= n_exp_m1) {
+                    for (int m = 0; m < M; ++m) G2_CHECK(h_y[(size_t) ii * M + m] == 0.0f, "MODE1 invalid route not zeroed");
+                    continue;
+                }
+                const int a_col = ii % ne11;
+                std::vector<float> xs_t(nu);
+                for (int u = 0; u < nu; ++u) xs_t[u] = h_xs[(size_t) u * xs_stride + a_col];
+                for (int g = 0; g < n_slabs; ++g) {
+                    double ref64[16];
+                    s4g64_vec_dot_slab_i32_ref(K, h_w.data() + (size_t) e * exp_b + g * slab_b,
+                                               &h_xq[(size_t) a_col * K], xs_t.data(), nullptr, ref64, nullptr, 1.0f);
+                    for (int r = 0; r < 16; ++r) {
+                        const double diff = fabs((double) h_y[(size_t) ii * M + g * 16 + r] - ref64[r]);
+                        G2_CHECK(isfinite(h_y[(size_t) ii * M + g * 16 + r]) && diff <= 2e-4 * fmax(1.0, fabs(ref64[r])),
+                                 "dp4a MODE1 mismatch K=%d ii=%d e=%d row=%d: %f vs %f", K, ii, e, g * 16 + r, h_y[(size_t) ii * M + g * 16 + r], ref64[r]);
+                    }
+                }
+            }
+            CUDA_CHECK(cudaFree(d_xq)); CUDA_CHECK(cudaFree(d_xs)); CUDA_CHECK(cudaFree(d_ids)); CUDA_CHECK(cudaFree(d_y));
+        }
+        CUDA_CHECK(cudaFree(d_w));
+    }
+
+    // 1c. GPU parity of k_s4g64_ids_helper_small & k_s4g64_ids_helper at real n_exp = 3073 and 4096
+    for (int n_exp : { 3073, 4096 }) {
+        for (int n_tok : { 4, 32 }) {
+            const int n_ids = 10, ne11 = 10, bn = (n_tok <= 4) ? 4 : 16;
+            const int n_routes = n_ids * n_tok;
+            const int max_tiles = std::min(n_routes, n_exp + 2 + n_routes / bn);
+            std::vector<int32_t> h_ids(n_routes);
+            for (int r = 0; r < n_routes; ++r) {
+                h_ids[r] = (r % 19 == 0) ? ((r & 1) ? -1 : n_exp) : (int32_t) (rng() % n_exp);
+            }
+            int32_t * d_ids = nullptr; int * d_idbuf = nullptr;
+            const size_t id_ints = s4g64_idmap_ints(max_tiles, n_routes);
+            CUDA_CHECK(cudaMalloc(&d_ids, h_ids.size() * sizeof(int32_t)));
+            CUDA_CHECK(cudaMalloc(&d_idbuf, id_ints * sizeof(int)));
+            CUDA_CHECK(cudaMemcpy(d_ids, h_ids.data(), h_ids.size() * sizeof(int32_t), cudaMemcpyHostToDevice));
+            S4g64IdMap idmap;
+            int * p = d_idbuf;
+            idmap.hdr = p; p += 2;
+            idmap.tile_exp = p; p += max_tiles;
+            idmap.tile_off = p; p += max_tiles;
+            idmap.tile_cnt = p; p += max_tiles;
+            idmap.pair_act = p; p += n_routes;
+            uintptr_t pa = (uintptr_t) p; pa = (pa + 7u) & ~((uintptr_t) 7u);
+            idmap.pair_y = (int64_t *) pa;
+
+            if (n_routes <= 256) {
+                k_s4g64_ids_helper_small<<<1, 256, 0>>>(
+                    (const char *) d_ids, sizeof(int32_t), (int64_t) n_ids * sizeof(int32_t),
+                    n_ids, n_tok, ne11, n_exp, bn, 768, (int64_t) n_ids * 768, idmap);
+            } else {
+                k_s4g64_ids_helper<<<1, 256, (size_t) (2 * n_exp + 2) * sizeof(int)>>>(
+                    (const char *) d_ids, sizeof(int32_t), (int64_t) n_ids * sizeof(int32_t),
+                    n_ids, n_tok, ne11, n_exp, bn, 768, (int64_t) n_ids * 768, idmap);
+            }
+            CUDA_CHECK(cudaDeviceSynchronize());
+            int hdr[2] = {};
+            CUDA_CHECK(cudaMemcpy(hdr, idmap.hdr, 2 * sizeof(int), cudaMemcpyDeviceToHost));
+            // Verify exact tile & active expert counts on CPU
+            std::vector<int> cnt(n_exp + 1, 0);
+            for (int r = 0; r < n_routes; ++r) cnt[(h_ids[r] >= 0 && h_ids[r] < n_exp) ? h_ids[r] : n_exp]++;
+            int exp_tiles = 0, exp_active = 0;
+            for (int e = 0; e <= n_exp; ++e) {
+                if (cnt[e] > 0) {
+                    if (e < n_exp) ++exp_active;
+                    exp_tiles += (cnt[e] + bn - 1) / bn;
+                }
+            }
+            G2_CHECK(hdr[0] == exp_tiles && hdr[1] == exp_active,
+                     "GPU ids_helper hdr mismatch n_exp=%d n_routes=%d: got=(%d,%d) exp=(%d,%d)",
+                     n_exp, n_routes, hdr[0], hdr[1], exp_tiles, exp_active);
+            CUDA_CHECK(cudaFree(d_ids)); CUDA_CHECK(cudaFree(d_idbuf));
+        }
+    }
+
+    // 2. S6 Dense Split-K empty-split regression on GPU (K=2112 -> nu=33, M=64, N=1, split_k=8; plus nu=1, split_k=4)
+    for (int nu : { 33, 1 }) {
+        const int K = nu * 64, M = 64, N = 1, split_k = (nu == 33) ? 8 : 4;
+        const int n_slabs = M / 16, xs_stride = 4;
+        const size_t slab_b = s4g64_slab_nbytes(K);
+        std::vector<uint8_t> h_w(n_slabs * slab_b);
+        for (int g = 0; g < n_slabs; ++g) {
+            for (int u = 0; u < nu; ++u) {
+                uint16_t dh[16]; int8_t ql[16][64];
+                for (int r = 0; r < 16; ++r) {
+                    dh[r] = s4g64_fp32_to_fp16(0.02f * (1 + ((g + u + r) & 7)));
+                    for (int k = 0; k < 64; ++k) ql[r][k] = (int8_t) ((rng() % 15) - 7);
+                }
+                s4g64_pack_unit(dh, ql, h_w.data() + g * slab_b + u * S4G64_UNIT_BYTES);
+            }
+        }
+        std::vector<int8_t> h_xq(K);
+        std::vector<float>  h_xs(nu * xs_stride, 0.0f);
+        for (int u = 0; u < nu; ++u) {
+            h_xs[u * xs_stride] = 0.05f;
+            for (int k = 0; k < 64; ++k) h_xq[u * 64 + k] = (int8_t) ((rng() % 127) - 63);
+        }
+        void * d_w = nullptr; int8_t * d_xq = nullptr; float * d_xs = nullptr, * d_yp = nullptr, * d_y = nullptr;
+        CUDA_CHECK(cudaMalloc(&d_w, h_w.size()));
+        CUDA_CHECK(cudaMalloc(&d_xq, h_xq.size()));
+        CUDA_CHECK(cudaMalloc(&d_xs, h_xs.size() * sizeof(float)));
+        CUDA_CHECK(cudaMalloc(&d_yp, (size_t) split_k * M * sizeof(float)));
+        CUDA_CHECK(cudaMalloc(&d_y, (size_t) M * sizeof(float)));
+        CUDA_CHECK(cudaMemset(d_yp, 0xFF, (size_t) split_k * M * sizeof(float))); // quiet -NaN poison!
+        CUDA_CHECK(cudaMemcpy(d_w, h_w.data(), h_w.size(), cudaMemcpyHostToDevice));
+        CUDA_CHECK(cudaMemcpy(d_xq, h_xq.data(), h_xq.size(), cudaMemcpyHostToDevice));
+        CUDA_CHECK(cudaMemcpy(d_xs, h_xs.data(), h_xs.size() * sizeof(float), cudaMemcpyHostToDevice));
+
+        S4g64IdMap dummy = {};
+        k_s4g64_w4a8_decode<64, 1, false, true><<<dim3(1, split_k), 128>>>(
+            d_w, d_xq, d_xs, d_yp, M, K, N, xs_stride, split_k, 0, M, dummy, 1.0f);
+        k_s4g64_splitk_reduce<<<1, 256>>>(d_yp, d_y, M / 4, split_k);
+        CUDA_CHECK(cudaDeviceSynchronize());
+        std::vector<float> h_y(M);
+        CUDA_CHECK(cudaMemcpy(h_y.data(), d_y, M * sizeof(float), cudaMemcpyDeviceToHost));
+        std::vector<float> xs_t(nu, 0.05f);
+        for (int g = 0; g < n_slabs; ++g) {
+            double ref64[16];
+            s4g64_vec_dot_slab_i32_ref(K, h_w.data() + g * slab_b, h_xq.data(), xs_t.data(), nullptr, ref64, nullptr, 1.0f);
+            for (int r = 0; r < 16; ++r) {
+                G2_CHECK(isfinite(h_y[g * 16 + r]) && fabs((double) h_y[g * 16 + r] - ref64[r]) <= 1e-4 * fmax(1.0, fabs(ref64[r])),
+                         "S6 Split-K mismatch nu=%d sk=%d row=%d: %f vs %f", nu, split_k, g * 16 + r, h_y[g * 16 + r], ref64[r]);
+            }
+        }
+        CUDA_CHECK(cudaFree(d_w)); CUDA_CHECK(cudaFree(d_xq)); CUDA_CHECK(cudaFree(d_xs));
+        CUDA_CHECK(cudaFree(d_yp)); CUDA_CHECK(cudaFree(d_y));
+    }
+
+    // 3. P0-2 Swizzled multi-N-tile dense prefill (BN=64 & BN=128, L2_EF=false, non-trivial swizzle_group_m)
+    for (int T : { 127, 257, 512 }) {
+        const int M = 640, K = 320; // grid_m = 5, grid_n = 2..8
+        const int nu = K / 64, n_slabs = M / 16, xs_stride = (T + 3) & ~3;
+        const size_t slab_b = s4g64_slab_nbytes(K);
+        std::vector<uint8_t> h_w(n_slabs * slab_b);
+        for (int g = 0; g < n_slabs; ++g) {
+            for (int u = 0; u < nu; ++u) {
+                uint16_t dh[16]; int8_t ql[16][64];
+                for (int r = 0; r < 16; ++r) {
+                    dh[r] = s4g64_fp32_to_fp16(0.015f * (1 + ((g + u + r) & 7)));
+                    for (int k = 0; k < 64; ++k) ql[r][k] = (int8_t) ((rng() % 16) - 8);
+                }
+                s4g64_pack_unit(dh, ql, h_w.data() + g * slab_b + u * S4G64_UNIT_BYTES);
+            }
+        }
+        std::vector<int8_t> h_xq((size_t) T * K);
+        std::vector<float>  h_xs((size_t) nu * xs_stride, 0.0f);
+        for (int t = 0; t < T; ++t) {
+            for (int u = 0; u < nu; ++u) {
+                h_xs[(size_t) u * xs_stride + t] = 0.025f * (1 + ((t + u) & 3));
+                for (int k = 0; k < 64; ++k) h_xq[(size_t) t * K + u * 64 + k] = (int8_t) ((rng() % 255) - 127);
+            }
+        }
+        void * d_w = nullptr; int8_t * d_xq = nullptr; float * d_xs = nullptr, * d_y = nullptr;
+        CUDA_CHECK(cudaMalloc(&d_w, h_w.size()));
+        CUDA_CHECK(cudaMalloc(&d_xq, h_xq.size()));
+        CUDA_CHECK(cudaMalloc(&d_xs, h_xs.size() * sizeof(float)));
+        CUDA_CHECK(cudaMalloc(&d_y, (size_t) T * M * sizeof(float)));
+        CUDA_CHECK(cudaMemcpy(d_w, h_w.data(), h_w.size(), cudaMemcpyHostToDevice));
+        CUDA_CHECK(cudaMemcpy(d_xq, h_xq.data(), h_xq.size(), cudaMemcpyHostToDevice));
+        CUDA_CHECK(cudaMemcpy(d_xs, h_xs.data(), h_xs.size() * sizeof(float), cudaMemcpyHostToDevice));
+
+        S4g64IdMap dummy = {};
+        const int grid_m = (n_slabs + 7) / 8;
+        if (T < 128) {
+            const int grid_n = (T + 63) / 64;
+            k_s4g64_w4a8_prefill<64, 3, false, false><<<dim3(grid_m, grid_n), 256>>>(
+                d_w, d_xq, d_xs, d_y, M, K, T, xs_stride, 0, dummy, 1.0f, 2);
+        } else {
+            const int grid_n = (T + 127) / 128;
+            k_s4g64_w4a8_prefill<128, 2, false, false><<<dim3(grid_m, grid_n), 256>>>(
+                d_w, d_xq, d_xs, d_y, M, K, T, xs_stride, 0, dummy, 1.0f, 2);
+        }
+        CUDA_CHECK(cudaDeviceSynchronize());
+        std::vector<float> h_y((size_t) T * M);
+        CUDA_CHECK(cudaMemcpy(h_y.data(), d_y, h_y.size() * sizeof(float), cudaMemcpyDeviceToHost));
+        for (int t = 0; t < T; t += 17) {
+            std::vector<float> xs_t(nu);
+            for (int u = 0; u < nu; ++u) xs_t[u] = h_xs[(size_t) u * xs_stride + t];
+            for (int g = 0; g < n_slabs; g += 5) {
+                double ref64[16];
+                s4g64_vec_dot_slab_i32_ref(K, h_w.data() + g * slab_b, &h_xq[(size_t) t * K], xs_t.data(), nullptr, ref64, nullptr, 1.0f);
+                for (int r = 0; r < 16; ++r) {
+                    const double diff = fabs((double) h_y[(size_t) t * M + g * 16 + r] - ref64[r]);
+                    G2_CHECK(diff <= 2e-4 * fmax(1.0, fabs(ref64[r])),
+                             "Swizzled prefill mismatch T=%d t=%d row=%d: %f vs %f", T, t, g * 16 + r, h_y[(size_t) t * M + g * 16 + r], ref64[r]);
+                }
+            }
+        }
+        CUDA_CHECK(cudaFree(d_w)); CUDA_CHECK(cudaFree(d_xq)); CUDA_CHECK(cudaFree(d_xs)); CUDA_CHECK(cudaFree(d_y));
+    }
+
+    printf("  [PASS] G2.7 P0-1 & P0-2 GPU kernels (inline T=1, dp4a MODE 0/1/2, small/warp32 ids_helper 3073/4096, S6 Split-K, swizzled prefill) PASSED\n");
+    return true;
+}
+
 int main(int argc, char ** argv) {
     bool cpu_only = false;
     for (int i = 1; i < argc; ++i) {
@@ -1041,6 +1942,7 @@ int main(int argc, char ** argv) {
     if (!run_gpu_cross_path_identity()) return 1;
     if (!run_gpu_dense_all_T_and_shapes()) return 1;
     if (!run_gpu_moe_mul_mat_id()) return 1;
+    if (!run_gpu_p0_kernels()) return 1;
 
     printf("\n=== G2 FULL SUITE: 100%% PASSED ===\n");
     return 0;

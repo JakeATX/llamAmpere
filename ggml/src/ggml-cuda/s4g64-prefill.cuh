@@ -2,14 +2,15 @@
 
 // K4: High-throughput zero-spill cp.async W4A8 prefill kernel for GGML_TYPE_S4G64.
 // Supports BN=64 (3-stage, 29.2 KB SMEM) and BN=128 (2-stage, 30.2 KB SMEM),
-// np-outer / m-inner register reuse (halves LDSM traffic), arbitrary N tail safety,
-// dense MUL_MAT and grouped-MoE MUL_MAT_ID, and zero register spills.
+// once-per-K64 weight unpack reused across all N-tiles (eliminates 4x/2x redundant unpack),
+// 2D L2-aware CTA swizzle on dense prefill, selective L2::evict_first (off on multi-N-tile),
+// arbitrary N tail safety, dense MUL_MAT and grouped-MoE MUL_MAT_ID, and zero register spills.
 
 #include "s4g64-decode.cuh"
 
 #include <stddef.h>
 
-template <int BN, int STAGES, bool USE_ID>
+template <int BN, int STAGES, bool USE_ID, bool L2_EF = false>
 __global__ void __launch_bounds__(256, 2)
 k_s4g64_w4a8_prefill(
         const void *   __restrict__ w_data,
@@ -22,7 +23,8 @@ k_s4g64_w4a8_prefill(
         int            xs_stride,
         int64_t        exp_w_stride_bytes,
         S4g64IdMap     idmap,
-        float          tensor_scale) {
+        float          tensor_scale,
+        int            swizzle_group_m = 0) {
     static_assert(BN == 64 || BN == 128, "BN must be 64 or 128");
     static_assert(STAGES == 2 || STAGES == 3, "STAGES must be 2 or 3");
 
@@ -31,20 +33,25 @@ k_s4g64_w4a8_prefill(
     constexpr int WN_TILES = (BN / 2) / 8;     // 4 (BN=64) or 8 (BN=128)
     constexpr int X_STRIDE = 80;               // 80 B/tok -> 20 banks -> 0 bank conflicts on ldmatrix.x4
 
+    int m_tile = blockIdx.x;
+    int n_tile = blockIdx.y;
+    if constexpr (!USE_ID) {
+        s4g64_l2_swizzle_2d(blockIdx.x, blockIdx.y, gridDim.x, gridDim.y, swizzle_group_m, m_tile, n_tile);
+    }
+
     const int n_units     = K >> 6;
     const int n_slabs_m   = (M + 15) >> 4;
-    const int m_slab_base = blockIdx.x * NW_UNITS;
+    const int m_slab_base = m_tile * NW_UNITS;
     if (m_slab_base >= n_slabs_m) return;
 
     int exp_id = 0, n_start = 0, n_valid = 0;
     if constexpr (USE_ID) {
         const int n_tiles = idmap.hdr[0];
-        const int tile_n  = blockIdx.y;
-        if (tile_n >= n_tiles) return;
-        exp_id  = idmap.tile_exp[tile_n];
-        n_valid = idmap.tile_cnt[tile_n];
+        if (n_tile >= n_tiles) return;
+        exp_id  = idmap.tile_exp[n_tile];
+        n_valid = idmap.tile_cnt[n_tile];
     } else {
-        n_start = blockIdx.y * BN;
+        n_start = n_tile * BN;
         if (n_start >= N) return;
         n_valid = min(BN, N - n_start);
     }
@@ -75,11 +82,13 @@ k_s4g64_w4a8_prefill(
     __shared__ StageSmem sm[STAGES];
     __shared__ int       tok_act[USE_ID ? BN : 1];
     __shared__ int       s_tile_off;
+    __shared__ int       s_n_valid;
 
     if constexpr (USE_ID) {
-        const int tile_off_init = idmap.tile_off[blockIdx.y];
+        const int tile_off_init = idmap.tile_off[n_tile];
         if (tid == 0) {
             s_tile_off = tile_off_init;
+            s_n_valid  = n_valid;
         }
         if (tid < BN) {
             tok_act[tid] = (tid < n_valid) ? idmap.pair_act[tile_off_init + tid] : -1;
@@ -91,19 +100,33 @@ k_s4g64_w4a8_prefill(
     constexpr uint32_t STAGE_BYTES = (uint32_t) sizeof(StageSmem);
     constexpr uint32_t W_OFF       = (uint32_t) offsetof(StageSmem, w);
     constexpr uint32_t XQ_OFF      = (uint32_t) offsetof(StageSmem, xq);
-    const uint64_t     w_policy    = s4g64_l2_evict_first();
+    const uint64_t     w_policy    = L2_EF ? s4g64_l2_evict_first() : 0ull;
 
     auto issue_stage = [&](int s, int u) {
         const uint32_t st_s = sm_base_s + (uint32_t) s * STAGE_BYTES;
-        if (load_valid) {
-            const uint32_t dst_q = st_s + W_OFF + (uint32_t) (warp * (int) sizeof(S4g64SmemUnit) + S4G64_SCALE_BYTES + lane * 16);
-            const void *   src_q = ((const uint4 *) (load_w_ptr + (size_t) u * S4G64_UNIT_BYTES + S4G64_SCALE_BYTES)) + lane;
-            s4g64_cp_async16_l2_addr(dst_q, src_q, w_policy);
-        }
-        if (d_valid) {
-            const uint32_t dst_d = st_s + W_OFF + (uint32_t) (s_loc_d * (int) sizeof(S4g64SmemUnit) + h8_d * 16);
-            const void *   src_d = ((const uint4 *) (load_d_ptr + (size_t) u * S4G64_UNIT_BYTES)) + h8_d;
-            s4g64_cp_async16_l2_addr(dst_d, src_d, w_policy);
+        if constexpr (USE_ID) {
+            if (load_valid) {
+                const uint32_t  dst_w = st_s + W_OFF + (uint32_t) (warp * (int) sizeof(S4g64SmemUnit));
+                const uint8_t * src_u = load_w_ptr + (size_t) u * S4G64_UNIT_BYTES;
+                if (lane < 2) {
+                    s4g64_cp_async16_stream_addr<L2_EF, false>(
+                        dst_w + (uint32_t) (lane * 16), ((const uint4 *) src_u) + lane, w_policy);
+                }
+                s4g64_cp_async16_stream_addr<L2_EF, true>(
+                    dst_w + (uint32_t) (S4G64_SCALE_BYTES + lane * 16),
+                    ((const uint4 *) (src_u + S4G64_SCALE_BYTES)) + lane, w_policy);
+            }
+        } else {
+            if (load_valid) {
+                const uint32_t dst_q = st_s + W_OFF + (uint32_t) (warp * (int) sizeof(S4g64SmemUnit) + S4G64_SCALE_BYTES + lane * 16);
+                const void *   src_q = ((const uint4 *) (load_w_ptr + (size_t) u * S4G64_UNIT_BYTES + S4G64_SCALE_BYTES)) + lane;
+                s4g64_cp_async16_stream_addr<L2_EF, true>(dst_q, src_q, w_policy);
+            }
+            if (d_valid) {
+                const uint32_t dst_d = st_s + W_OFF + (uint32_t) (s_loc_d * (int) sizeof(S4g64SmemUnit) + h8_d * 16);
+                const void *   src_d = ((const uint4 *) (load_d_ptr + (size_t) u * S4G64_UNIT_BYTES)) + h8_d;
+                s4g64_cp_async16_stream_addr<L2_EF, false>(dst_d, src_d, w_policy);
+            }
         }
         constexpr int N_X_PASS = (BN == 64) ? 1 : 2;
 #pragma unroll
@@ -111,7 +134,7 @@ k_s4g64_w4a8_prefill(
             const int idx  = pass * 256 + tid;
             const int tok  = idx >> 2;
             const int c16  = idx & 3;
-            const int act  = USE_ID ? ((tok < n_valid) ? tok_act[tok] : -1) : ((tok < n_valid) ? (n_start + tok) : -1);
+            const int act  = USE_ID ? tok_act[tok] : ((tok < n_valid) ? (n_start + tok) : -1);
             if (act >= 0) {
                 const int8_t * src_p = x_q + (size_t) act * K + (size_t) u * 64 + c16 * 16;
                 const uint32_t dst_x = st_s + XQ_OFF + (uint32_t) (tok * X_STRIDE + c16 * 16);
@@ -121,7 +144,7 @@ k_s4g64_w4a8_prefill(
             }
         }
         if (tid < BN) {
-            const int act = USE_ID ? ((tid < n_valid) ? tok_act[tid] : -1) : ((tid < n_valid) ? (n_start + tid) : -1);
+            const int act = USE_ID ? tok_act[tid] : ((tid < n_valid) ? (n_start + tid) : -1);
             sm[s].xs[tid] = (act >= 0) ? __ldg(&xs[(size_t) u * xs_stride + act]) : 0.0f;
         }
         s4g64_cp_async_commit();
@@ -136,52 +159,114 @@ k_s4g64_w4a8_prefill(
         }
     }
 
-    const int m_idx    = lane >> 3;
-    const int r8       = lane & 7;
-    const int nt_local = m_idx >> 1;
-    const int ch       = m_idx & 1;
+    const int      m_idx     = lane >> 3;
+    const int      r8        = lane & 7;
+    const int      nt_local  = m_idx >> 1;
+    const int      ch        = m_idx & 1;
+    const uint32_t x_ldm_off = (uint32_t) ((wn * (BN / 2) + nt_local * 8 + r8) * X_STRIDE + ch * 16);
+    const int      tb_base   = wn * (BN / 2) + t * 2;
 
     auto compute_stage = [&](int cur) {
-        const uint32_t x_sm_s = sm_base_s + (uint32_t) cur * STAGE_BYTES + XQ_OFF;
-#pragma unroll
-        for (int np = 0; np < WN_TILES / 2; ++np) {
-            const int r = wn * (BN / 2) + (np * 2 + nt_local) * 8 + r8;
-            uint32_t t0[4], t1[4];
-            s4g64_ldmatrix_x4_addr(t0, x_sm_s + (uint32_t) (r * X_STRIDE + (0 + ch) * 16));
-            s4g64_ldmatrix_x4_addr(t1, x_sm_s + (uint32_t) (r * X_STRIDE + (2 + ch) * 16));
+        const uint32_t x_sm_s = sm_base_s + (uint32_t) cur * STAGE_BYTES + XQ_OFF + x_ldm_off;
 
-            const int tb0 = wn * (BN / 2) + (np * 2 + 0) * 8 + t * 2;
-            const int tb1 = tb0 + 8;
-            const float sx00 = sm[cur].xs[tb0];
-            const float sx01 = sm[cur].xs[tb0 + 1];
-            const float sx10 = sm[cur].xs[tb1];
-            const float sx11 = sm[cur].xs[tb1 + 1];
+        if constexpr (BN == 64 || !USE_ID) {
+            // Unpack both weight slabs (m=0, 1) and FP16 scale pairs ONCE per K=64 unit
+            // (eliminates 4x/2x redundant unpack) and load each x pair ONCE via ldmatrix.x4 (0 spills).
+            uint32_t a_h0[2][4];
+            uint32_t a_h1[2][4];
+            half2    d_h2[2];
 #pragma unroll
             for (int m = 0; m < 2; ++m) {
                 const int        ws = wm * 2 + m;
                 const uint32_t * qp = sm[cur].w[ws].q[0];
-                uint32_t a_h[4];
-                int32_t id0[4] = { 0, 0, 0, 0 };
-                int32_t id1[4] = { 0, 0, 0, 0 };
+                s4g64_unpack_s4_to_s8(qp[0 * 32 + lane], a_h0[m][0], a_h0[m][2]);
+                s4g64_unpack_s4_to_s8(qp[1 * 32 + lane], a_h0[m][1], a_h0[m][3]);
+                s4g64_unpack_s4_to_s8(qp[2 * 32 + lane], a_h1[m][0], a_h1[m][2]);
+                s4g64_unpack_s4_to_s8(qp[3 * 32 + lane], a_h1[m][1], a_h1[m][3]);
+                d_h2[m] = __halves2half2(
+                    __ushort_as_half(sm[cur].w[ws].d[g]),
+                    __ushort_as_half(sm[cur].w[ws].d[g + 8]));
+            }
 
-                s4g64_unpack_s4_to_s8(qp[0 * 32 + lane], a_h[0], a_h[2]);
-                s4g64_unpack_s4_to_s8(qp[1 * 32 + lane], a_h[1], a_h[3]);
+#pragma unroll
+            for (int np = 0; np < WN_TILES / 2; ++np) {
+                const uint32_t xp = x_sm_s + (uint32_t) (np * 16 * X_STRIDE);
+                uint32_t t0[4], t1[4];
+                s4g64_ldmatrix_x4_addr(t0, xp);
+                s4g64_ldmatrix_x4_addr(t1, xp + 32u);
+
+                const int tb0 = tb_base + np * 16;
+                const int tb1 = tb0 + 8;
+                const float sx00 = sm[cur].xs[tb0];
+                const float sx01 = sm[cur].xs[tb0 + 1];
+                const float sx10 = sm[cur].xs[tb1];
+                const float sx11 = sm[cur].xs[tb1 + 1];
+
                 const uint32_t b00[2] = { t0[0], t0[1] };
                 const uint32_t b01[2] = { t0[2], t0[3] };
-                s4g64_mma_m16n8k32_s8(id0, a_h, b00, id0);
-                s4g64_mma_m16n8k32_s8(id1, a_h, b01, id1);
-
-                s4g64_unpack_s4_to_s8(qp[2 * 32 + lane], a_h[0], a_h[2]);
-                s4g64_unpack_s4_to_s8(qp[3 * 32 + lane], a_h[1], a_h[3]);
                 const uint32_t b10[2] = { t1[0], t1[1] };
                 const uint32_t b11[2] = { t1[2], t1[3] };
-                s4g64_mma_m16n8k32_s8(id0, a_h, b10, id0);
-                s4g64_mma_m16n8k32_s8(id1, a_h, b11, id1);
 
-                const float s0 = __half2float(__ushort_as_half(sm[cur].w[ws].d[g]));
-                const float s1 = __half2float(__ushort_as_half(sm[cur].w[ws].d[g + 8]));
-                s4g64_epilogue_i2fp_mma(id0, s0, s1, sx00, sx01, acc[m][np * 2 + 0]);
-                s4g64_epilogue_i2fp_mma(id1, s0, s1, sx10, sx11, acc[m][np * 2 + 1]);
+#pragma unroll
+                for (int m = 0; m < 2; ++m) {
+                    int32_t id0[4] = { 0, 0, 0, 0 };
+                    int32_t id1[4] = { 0, 0, 0, 0 };
+
+                    s4g64_mma_m16n8k32_s8(id0, a_h0[m], b00, id0);
+                    s4g64_mma_m16n8k32_s8(id1, a_h0[m], b01, id1);
+                    s4g64_mma_m16n8k32_s8(id0, a_h1[m], b10, id0);
+                    s4g64_mma_m16n8k32_s8(id1, a_h1[m], b11, id1);
+
+                    const float2 sw = __half22float2(d_h2[m]);
+                    s4g64_epilogue_i2fp_mma(id0, sw.x, sw.y, sx00, sx01, acc[m][np * 2 + 0]);
+                    s4g64_epilogue_i2fp_mma(id1, sw.x, sw.y, sx10, sx11, acc[m][np * 2 + 1]);
+                }
+            }
+        } else {
+            // BN=128 (64 acc regs): m-outer / np-inner unpacks each weight slab & FP16 scale ONCE per
+            // K=64 unit (4x fewer unpacks & scale conversions). Volatile SMEM read of xs prevents ptxas
+            // from CSE-hoisting all 16 sx floats across m=0..1, keeping live regs well under 128 (0 spills).
+            const volatile float * xs_sm = sm[cur].xs;
+#pragma unroll
+            for (int m = 0; m < 2; ++m) {
+                const int                 ws = wm * 2 + m;
+                const volatile uint32_t * qp = sm[cur].w[ws].q[0];
+                uint32_t a_h0[4], a_h1[4];
+                s4g64_unpack_s4_to_s8(qp[0 * 32 + lane], a_h0[0], a_h0[2]);
+                s4g64_unpack_s4_to_s8(qp[1 * 32 + lane], a_h0[1], a_h0[3]);
+                s4g64_unpack_s4_to_s8(qp[2 * 32 + lane], a_h1[0], a_h1[2]);
+                s4g64_unpack_s4_to_s8(qp[3 * 32 + lane], a_h1[1], a_h1[3]);
+                const volatile uint16_t * dp = sm[cur].w[ws].d;
+                const half2 d_h2 = __halves2half2(__ushort_as_half(dp[g]), __ushort_as_half(dp[g + 8]));
+
+#pragma unroll
+                for (int np = 0; np < WN_TILES / 2; ++np) {
+                    const uint32_t xp = x_sm_s + (uint32_t) (np * 16 * X_STRIDE);
+                    int32_t id0[4] = { 0, 0, 0, 0 };
+                    int32_t id1[4] = { 0, 0, 0, 0 };
+
+                    {
+                        uint32_t t0[4];
+                        s4g64_ldmatrix_x4_addr(t0, xp);
+                        const uint32_t b00[2] = { t0[0], t0[1] };
+                        const uint32_t b01[2] = { t0[2], t0[3] };
+                        s4g64_mma_m16n8k32_s8(id0, a_h0, b00, id0);
+                        s4g64_mma_m16n8k32_s8(id1, a_h0, b01, id1);
+                    }
+                    {
+                        uint32_t t1[4];
+                        s4g64_ldmatrix_x4_addr(t1, xp + 32u);
+                        const uint32_t b10[2] = { t1[0], t1[1] };
+                        const uint32_t b11[2] = { t1[2], t1[3] };
+                        s4g64_mma_m16n8k32_s8(id0, a_h1, b10, id0);
+                        s4g64_mma_m16n8k32_s8(id1, a_h1, b11, id1);
+                    }
+
+                    const float2 sw = __half22float2(d_h2);
+                    const int tb0 = tb_base + np * 16;
+                    s4g64_epilogue_i2fp_mma(id0, sw.x, sw.y, xs_sm[tb0], xs_sm[tb0 + 1], acc[m][np * 2 + 0]);
+                    s4g64_epilogue_i2fp_mma(id1, sw.x, sw.y, xs_sm[tb0 + 8], xs_sm[tb0 + 9], acc[m][np * 2 + 1]);
+                }
             }
         }
     };
@@ -233,6 +318,7 @@ k_s4g64_w4a8_prefill(
     }
 
     const int tile_off_st = USE_ID ? s_tile_off : 0;
+    const int n_valid_st  = USE_ID ? s_n_valid  : n_valid;
 
 #pragma unroll
     for (int m = 0; m < 2; ++m) {
@@ -249,23 +335,23 @@ k_s4g64_w4a8_prefill(
             const float o2 = (tensor_scale == 1.0f) ? acc[m][nt][2] : (acc[m][nt][2] * tensor_scale);
             const float o3 = (tensor_scale == 1.0f) ? acc[m][nt][3] : (acc[m][nt][3] * tensor_scale);
             if constexpr (USE_ID) {
-                if (tok0 < n_valid) {
+                if (tok0 < n_valid_st) {
                     const int64_t off0 = idmap.pair_y[tile_off_st + tok0];
                     if (row0 < M) y_out[off0 + row0] = o0;
                     if (row1 < M) y_out[off0 + row1] = o2;
                 }
-                if (tok1 < n_valid) {
+                if (tok1 < n_valid_st) {
                     const int64_t off1 = idmap.pair_y[tile_off_st + tok1];
                     if (row0 < M) y_out[off1 + row0] = o1;
                     if (row1 < M) y_out[off1 + row1] = o3;
                 }
             } else {
-                if (tok0 < n_valid) {
+                if (tok0 < n_valid_st) {
                     const size_t col0 = (size_t) (n_start + tok0) * M;
                     if (row0 < M) y_out[col0 + row0] = o0;
                     if (row1 < M) y_out[col0 + row1] = o2;
                 }
-                if (tok1 < n_valid) {
+                if (tok1 < n_valid_st) {
                     const size_t col1 = (size_t) (n_start + tok1) * M;
                     if (row0 < M) y_out[col1 + row0] = o1;
                     if (row1 < M) y_out[col1 + row1] = o3;

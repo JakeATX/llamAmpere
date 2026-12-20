@@ -14,8 +14,12 @@ bool ggml_cuda_s4g64_id_needs_sync(int cc, enum ggml_type type);
 #endif
 
 // Runtime tuning & diagnostics:
-//   GGML_CUDA_S4G64_A16=0|1      : use W4A16 (HMMA.16816) instead of default W4A8 (IMMA.16832) (default 0)
-//   GGML_CUDA_S4G64_SPLITK=N     : override Split-K factor for small-M decode (default auto)
+//   GGML_CUDA_S4G64_A16=0|1         : use W4A16 (HMMA.16816) instead of default W4A8 (default 0)
+//   GGML_CUDA_S4G64_SPLITK=N        : override Split-K factor for small-M IMMA decode (default auto)
+//   GGML_CUDA_S4G64_GEMV_DP4A=1|0   : direct dp4a GEMV for T=1..4 & zero-ids_helper T=1 MoE (default 1)
+//   GGML_CUDA_S4G64_INLINE_T1=1|0|2 : fuse D*H64 + A8 into single-launch T=1 GEMV (1=auto K<=8192 & slabs*nu<=8192, 2=force K<=8192, 0=off)
+//   GGML_CUDA_S4G64_EVICT_FIRST=1|0 : L2::evict_first streaming hints on 1-shot weight loads (default 1)
+//   GGML_CUDA_S4G64_L2_SWIZZLE=1|0  : 2D L2-aware CTA swizzle on dense prefill (default 1)
 #ifdef __cplusplus
 extern "C" {
 #endif
