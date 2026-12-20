@@ -1,3 +1,4 @@
+#include "ggml-gpu-mask.h"
 #include "sampling.h"
 #include "spec-tree1seq.h"
 
@@ -10,6 +11,7 @@
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
+#include <cstring>
 #include <functional>
 #include <random>
 #include <unordered_map>
@@ -228,9 +230,202 @@ static void test_verify_pq_multi_2child_exact() {
     }
 }
 
+// Mirrors llama_tree1seq_gpu_mask_row in src/llama-kv-cache.cpp + prefix/SWA gating checks.
+static bool tree1seq_gpu_mask_build_rows(
+        const std::vector<int32_t>  & cell_pos,
+        int64_t                       c0,
+        int64_t                       n_kv,
+        const std::vector<int32_t>  & parent,
+        const std::vector<int32_t>  & q_pos,
+        int32_t                       swa_type,
+        std::vector<ggml_gpu_mask_row> & out_rows) {
+    const int64_t n = (int64_t) parent.size();
+    if (swa_type != GGML_GPU_MASK_SWA_NONE || n <= 0 || n > 64 || n_kv <= 0 || c0 < 0 ||
+            (int64_t) cell_pos.size() < c0 + n || (int64_t) q_pos.size() != n) {
+        return false;
+    }
+    int32_t min_q_pos = INT32_MAX;
+    for (int32_t p : q_pos) {
+        if (p < 0) { return false; }
+        min_q_pos = std::min(min_q_pos, p);
+    }
+    for (int64_t j = 1; j < c0; ++j) {
+        if (cell_pos[j - 1] > cell_pos[j]) {
+            return false; // unordered prefix [0, c0) -> fallback to host fill
+        }
+    }
+    if (c0 > 0 && cell_pos[c0 - 1] > min_q_pos) {
+        return false;
+    }
+    std::vector<uint64_t> anc((size_t) n, 0ull);
+    for (int64_t ci = 0; ci < n; ++ci) {
+        uint64_t bits = 0ull;
+        for (int64_t cur = ci; cur >= 0; cur = parent[cur]) {
+            bits |= (1ull << cur);
+        }
+        anc[ci] = bits;
+    }
+    out_rows.resize((size_t) n);
+    const int64_t pre    = std::min<int64_t>(c0, n_kv);
+    const int64_t n_tail = std::min<int64_t>(n, std::max<int64_t>(0, n_kv - c0));
+    for (int64_t ci = 0; ci < n; ++ci) {
+        uint64_t vis = 0ull;
+        for (int64_t cj = 0; cj < n_tail; ++cj) {
+            const bool anc_ok = (cj == 0) || (((anc[ci] >> cj) & 1ull) != 0ull);
+            if (anc_ok && cell_pos[c0 + cj] <= q_pos[ci]) {
+                vis |= (1ull << cj);
+            }
+        }
+        int64_t cj = 0;
+        while (cj < n_tail && ((vis >> cj) & 1ull) != 0ull) { ++cj; }
+        const int64_t k0 = cj;
+        while (cj < n_tail && ((vis >> cj) & 1ull) == 0ull) { ++cj; }
+        ggml_gpu_mask_row r = { 0, 0, 0 };
+        if (cj == n_tail) {
+            r.win_end = (int32_t) (pre + k0);
+        } else {
+            const int64_t b = cj;
+            while (cj < n_tail && ((vis >> cj) & 1ull) != 0ull) { ++cj; }
+            const int64_t e = cj;
+            while (cj < n_tail) {
+                if (((vis >> cj) & 1ull) != 0ull) {
+                    return false; // >= 3 disjoint intervals -> fallback to host fill
+                }
+                ++cj;
+            }
+            r.sink_end = (int32_t) (pre + k0);
+            r.win_beg  = (int32_t) (pre + b);
+            r.win_end  = (int32_t) (pre + e);
+        }
+        out_rows[ci] = ggml_gpu_mask_normalize_row(r, n_kv);
+    }
+    return true;
+}
+
+static void test_tree1seq_gpu_mask_bit_exact() {
+    struct tree_case {
+        const char *         name;
+        std::vector<int32_t> parent;
+        std::vector<int32_t> depth;
+    };
+    const tree_case cases[] = {
+        { "[r,A,B]",       { -1, 0, 0 },          { 0, 1, 1 } },
+        { "[r,A,A2,B]",    { -1, 0, 1, 0 },       { 0, 1, 2, 1 } },
+        { "[r,A,A2,B,B2]", { -1, 0, 1, 0, 3 },    { 0, 1, 2, 1, 2 } },
+    };
+    const int64_t c0   = 128;
+    const int64_t n_kv = 192;
+
+    for (const auto & tc : cases) {
+        const int64_t n = (int64_t) tc.parent.size();
+        std::vector<int32_t> cell_pos((size_t) (c0 + n));
+        for (int64_t j = 0; j < c0; ++j) {
+            cell_pos[j] = (int32_t) j;
+        }
+        std::vector<int32_t> q_pos((size_t) n);
+        for (int64_t ci = 0; ci < n; ++ci) {
+            q_pos[ci]        = (int32_t) c0 + tc.depth[ci];
+            cell_pos[c0 + ci] = q_pos[ci];
+        }
+
+        // Exact host reference: causal prefix + tree1seq_patch_mask ancestor pruning
+        std::vector<uint64_t> anc((size_t) n, 0ull);
+        for (int64_t ci = 0; ci < n; ++ci) {
+            for (int64_t cur = ci; cur >= 0; cur = tc.parent[cur]) { anc[ci] |= (1ull << cur); }
+        }
+        std::vector<uint16_t> ref16((size_t) (n * n_kv), (uint16_t) GGML_GPU_MASK_F16_DROP);
+        std::vector<uint32_t> ref32((size_t) (n * n_kv), GGML_GPU_MASK_F32_DROP);
+        for (int64_t ci = 0; ci < n; ++ci) {
+            for (int64_t j = 0; j < c0 + n && j < n_kv; ++j) {
+                if (cell_pos[j] <= q_pos[ci]) {
+                    ref16[ci * n_kv + j] = (uint16_t) GGML_GPU_MASK_F16_KEEP;
+                    ref32[ci * n_kv + j] = GGML_GPU_MASK_F32_KEEP;
+                }
+            }
+            for (int64_t cj = 1; cj < n; ++cj) {
+                if (((anc[ci] >> cj) & 1ull) == 0ull && c0 + cj < n_kv) {
+                    ref16[ci * n_kv + c0 + cj] = (uint16_t) GGML_GPU_MASK_F16_DROP;
+                    ref32[ci * n_kv + c0 + cj] = GGML_GPU_MASK_F32_DROP;
+                }
+            }
+        }
+
+        std::vector<ggml_gpu_mask_row> gm_rows;
+        const bool ok = tree1seq_gpu_mask_build_rows(cell_pos, c0, n_kv, tc.parent, q_pos, GGML_GPU_MASK_SWA_NONE, gm_rows);
+        assert(ok);
+
+        std::vector<uint16_t> got16((size_t) (n * n_kv), 0x1234u);
+        std::vector<uint32_t> got32((size_t) (n * n_kv), 0x12345678u);
+        ggml_gpu_mask_fill_host_f16(got16.data(), gm_rows.data(), n, n_kv);
+        ggml_gpu_mask_fill_host_f32(got32.data(), gm_rows.data(), n, n_kv);
+        assert(std::memcmp(got16.data(), ref16.data(), ref16.size() * sizeof(uint16_t)) == 0);
+        assert(std::memcmp(got32.data(), ref32.data(), ref32.size() * sizeof(uint32_t)) == 0);
+    }
+
+    // Fallback guards: SWA active, unordered prefix [0, c0), and >=3 disjoint intervals
+    {
+        std::vector<int32_t> cell_pos(c0 + 4);
+        for (int64_t j = 0; j < c0; ++j) { cell_pos[j] = (int32_t) j; }
+        const std::vector<int32_t> p4 = { -1, 0, 1, 0 };
+        const std::vector<int32_t> q4 = { (int32_t) c0, (int32_t) c0 + 1, (int32_t) c0 + 2, (int32_t) c0 + 1 };
+        for (int i = 0; i < 4; ++i) { cell_pos[c0 + i] = q4[i]; }
+        std::vector<ggml_gpu_mask_row> gm;
+
+        // SWA active -> must reject
+        assert(!tree1seq_gpu_mask_build_rows(cell_pos, c0, n_kv, p4, q4, GGML_GPU_MASK_SWA_STANDARD, gm));
+
+        // Unordered prefix [0, c0) -> must reject
+        auto bad_pos = cell_pos;
+        bad_pos[c0 - 2] = (int32_t) c0;
+        assert(!tree1seq_gpu_mask_build_rows(bad_pos, c0, n_kv, p4, q4, GGML_GPU_MASK_SWA_NONE, gm));
+
+        // >=3 disjoint intervals: [r, A, B, A2, C, A3] -> A3 (col 5) has anc={0,1,3,5} => vis=0b101011 (3 runs!)
+        const std::vector<int32_t> p6 = { -1, 0, 0, 1, 0, 3 };
+        const std::vector<int32_t> q6 = { (int32_t) c0, (int32_t) c0 + 1, (int32_t) c0 + 1,
+                                          (int32_t) c0 + 2, (int32_t) c0 + 1, (int32_t) c0 + 3 };
+        std::vector<int32_t> pos6(c0 + 6);
+        for (int64_t j = 0; j < c0; ++j) { pos6[j] = (int32_t) j; }
+        for (int i = 0; i < 6; ++i) { pos6[c0 + i] = q6[i]; }
+        assert(!tree1seq_gpu_mask_build_rows(pos6, c0, n_kv, p6, q6, GGML_GPU_MASK_SWA_NONE, gm));
+    }
+
+    std::printf("[PASS] test_tree1seq_gpu_mask_bit_exact ([r,A,B], [r,A,A2,B], [r,A,A2,B,B2] F16/F32 + SWA/prefix/3-run fallbacks)\n");
+}
+
+static void test_vgraph_slot_offset_disjoint() {
+    constexpr int PLAN_SLOTS_MAX = 64;
+    auto pick_slot = [&](uint32_t n_tokens, uint32_t n_outputs, bool tree_live, int vgraph_maxw) -> int {
+        const int  slot_off = tree_live ? 32 : 0;
+        const int  max_w    = std::min(vgraph_maxw, PLAN_SLOTS_MAX - slot_off);
+        const bool verify   = n_tokens >= 2 && n_tokens <= (uint32_t) max_w && n_outputs == n_tokens;
+        return verify ? (slot_off + (int) n_tokens - 1) : 0;
+    };
+
+    assert(pick_slot(3, 3, false, 8)  == 2);  // M2 chain
+    assert(pick_slot(4, 4, false, 8)  == 3);  // 4-row chain
+    assert(pick_slot(3, 3, true,  8)  == 34); // [r,A,B] tree (disjoint from M2!)
+    assert(pick_slot(4, 4, true,  8)  == 35); // [r,A,A2,B] tree
+    assert(pick_slot(1, 1, false, 8)  == 0);  // single-token decode
+    assert(pick_slot(4, 1, false, 8)  == 0);  // prefill chunk
+    assert(pick_slot(33, 33, true, 64) == 0); // >32 tree safe fallback (< 64)
+    assert(pick_slot(32, 32, true, 64) == 63); // max valid tree slot < 64
+
+    // Every chain width [2..32] is strictly disjoint from every tree width [2..32]
+    for (uint32_t w = 2; w <= 32; ++w) {
+        const int sc = pick_slot(w, w, false, 32);
+        const int st = pick_slot(w, w, true,  32);
+        assert(sc >= 1 && sc < 32);
+        assert(st >= 33 && st < PLAN_SLOTS_MAX);
+        assert(sc != st);
+    }
+    std::printf("[PASS] test_vgraph_slot_offset_disjoint (M2->2, [r,A,B]->34, [r,A,A2,B]->35, bounds <64)\n");
+}
+
 int main() {
     test_hybrid_tree_gating_topologies();
     test_verify_pq_multi_2child_exact();
+    test_tree1seq_gpu_mask_bit_exact();
+    test_vgraph_slot_offset_disjoint();
     std::printf("test-nano-hybrid-tree-pq: ALL PASS\n");
     return 0;
 }

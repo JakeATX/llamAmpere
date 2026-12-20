@@ -105,6 +105,11 @@ static bool llama_q4p_round_enabled() {
     return e != nullptr && std::atoi(e) != 0;
 }
 
+static bool llama_nano_hybrid_tree_enabled() {
+    const char * e = std::getenv("LLAMA_NANO_HYBRID_TREE");
+    return e != nullptr && std::atoi(e) != 0;
+}
+
 static bool llama_q4p_mu_enabled() {
     auto is_on = [](const char * v) {
         if (!v || !*v) {
@@ -10898,9 +10903,12 @@ build_graph:
                 n_outputs > 0 && n_outputs < ubatch.n_tokens;
         int want = want_slot;
         if (use_vgraph) {
-            const bool verify = ubatch.n_tokens >= 2 && ubatch.n_tokens <= (uint32_t) std::min(vgraph_maxw, (int) LLAMA_PLAN_SLOTS_MAX) &&
+            const bool tree_live = mctx != nullptr && mctx->tree1seq_live(&ubatch);
+            const int  slot_off  = tree_live ? 32 : 0;
+            const int  max_w     = std::min(vgraph_maxw, (int) LLAMA_PLAN_SLOTS_MAX - slot_off);
+            const bool verify    = ubatch.n_tokens >= 2 && ubatch.n_tokens <= (uint32_t) max_w &&
                     n_outputs == ubatch.n_tokens;
-            want = verify ? (int) ubatch.n_tokens - 1 : 0;
+            want = verify ? (slot_off + (int) ubatch.n_tokens - 1) : 0;
         } else if (chain_plan_slots_env && cparams.ctx_type == LLAMA_CONTEXT_TYPE_MTP &&
                 model.arch == LLM_ARCH_QWEN4EXP && cparams.mtp_chain &&
                 n_outputs >= 1 && n_outputs <= LLAMA_MTP_QWEN4EXP_CHAIN_MAX &&
@@ -22102,6 +22110,20 @@ static bool llama_context_vgraph_env_enabled(
         }
         if (maxw_out) {
             *maxw_out = vgraph_default_maxw();
+        }
+        return true;
+    }
+    if (model.arch == LLM_ARCH_NEMOCHONK && llama_nano_hybrid_tree_enabled()) {
+        const int maxw = std::min(vgraph_default_maxw(), 32);
+        if (log_vgraph2c) {
+            static std::atomic<bool> logged{false};
+            if (!logged.exchange(true)) {
+                LLAMA_LOG_INFO("llama_context: [NANO-HT-VGRAPH] per-width + tree-disjoint verify graph plans enabled (chain slots 1..%d, tree slots 33..%d; LLAMA_SPEC_VGRAPH=0 turns it off)\n",
+                        maxw - 1, 32 + maxw - 1);
+            }
+        }
+        if (maxw_out) {
+            *maxw_out = maxw;
         }
         return true;
     }
