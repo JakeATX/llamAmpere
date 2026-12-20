@@ -1680,11 +1680,12 @@ static bool common_params_parse_ex(int argc, char ** argv, common_params_context
         // (INKUB) still pins 24ink alone.
         const char * ink_ubauto = std::getenv("LLAMA_INK_UBAUTO");
         const bool v0801_auto = params.card_preset.empty() || (params.card_preset == "24dense" && params.n_parallel == 1);
+        params.all_logits_tool = params.embedding || ctx_arg.ex == LLAMA_EXAMPLE_PERPLEXITY || ctx_arg.ex == LLAMA_EXAMPLE_IMATRIX;
         params.n_ubatch_fixed_why =
             given("--ubatch-size") || given("--batch-size") ? "-ub/-b given" :
             !params.ub_auto && !v0801_auto ? "--no-ub-auto" :
             params.card_preset == "24ink" && ink_ubauto && ink_ubauto[0] == '0' ? "LLAMA_INK_UBAUTO=0" :
-            params.embedding || ctx_arg.ex == LLAMA_EXAMPLE_PERPLEXITY || ctx_arg.ex == LLAMA_EXAMPLE_IMATRIX ?
+            params.all_logits_tool ?
                 "embedding/perplexity/imatrix" : "";
         params.n_ubatch_auto = params.n_ubatch_fixed_why.empty();
     }

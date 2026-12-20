@@ -8582,13 +8582,24 @@ private:
     // that ends there has run (llama_state_seq_capture_arm), and the checkpoint is made from the copy after the call.
     // A B1 call that ended at the spot would pay another pass over the streamed experts for the tokens after it.
     bool ckpt_in_call_enabled() const {
-        static const bool on = [] {
+        static const bool b1_or_ib = [] {
             const char * b1 = getenv("LLAMA_B1");
             const char * ib = getenv("LLAMA_INK_B1"); // [INKB1] layer-major prompt groups on the expert streamer
-            const char * ck = getenv("LLAMA_B1_CKPT");
-            return ((b1 && atoi(b1) != 0) || (ib && atoi(ib) != 0)) && !(ck && atoi(ck) == 0);
+            return (b1 && atoi(b1) != 0) || (ib && atoi(ib) != 0);
         }();
-        return on;
+        static const bool nb1_env = [] {
+            const char * nb1 = getenv("LLAMA_NANO_B1_PREFILL");
+            return nb1 && nb1[0] && atoll(nb1) != 0;
+        }();
+        static const bool ck_off = [] {
+            const char * ck = getenv("LLAMA_B1_CKPT");
+            return ck && atoi(ck) == 0;
+        }();
+        if (ck_off) {
+            return false;
+        }
+        const bool nano_b1_on = nb1_env && model_tgt != nullptr && llama_model_is_nano(model_tgt) && !params_base.no_op_offload;
+        return b1_or_ib || nano_b1_on;
     }
 
     // [#197] prompt-checkpoint boundary at or below n: on the seal grid (n_ubatch) as well as a group boundary, so cold

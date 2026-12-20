@@ -3659,6 +3659,44 @@ common_init_result::common_init_result(common_params & params, bool model_only, 
         }
     }
 
+    // Opt-in Nano layer-major prefill (LLAMA_NANO_B1_PREFILL=1): raise logical n_batch automatically so
+    // single-slot prompts up to 128K run in a single layer-major pass (1x PCIe expert read) instead of slicing at -b 4096.
+    // Respects explicit -b/--batch-size/LLAMA_ARG_BATCH, multi-slot (-np > 1), embeddings/perplexity/imatrix, and low-RAM hosts.
+    {
+        const char * nano_b1_env = getenv("LLAMA_NANO_B1_PREFILL");
+        const bool nano_b1_on = cparams.op_offload && nano_b1_env && nano_b1_env[0] && atoll(nano_b1_env) != 0;
+        const char * batch_env = getenv("LLAMA_NANO_B1_BATCH");
+        const int64_t batch_cfg = batch_env && batch_env[0] ? atoll(batch_env) : 131072LL;
+        if (nano_b1_on && batch_cfg > 0 && !params.batch_size_explicit && !params.all_logits_tool &&
+                params.n_parallel <= 1 && cparams.n_seq_max <= 1 &&
+                cparams.ctx_type == LLAMA_CONTEXT_TYPE_DEFAULT && params.n_gpu_layers != 0 &&
+                cparams.attention_type != LLAMA_ATTENTION_TYPE_NON_CAUSAL &&
+                !cparams.embeddings && !params.embedding &&
+                llama_model_is_nano(model) && llama_model_host_expert_bytes(model) > 0) {
+            uint32_t target_b = (uint32_t) std::clamp<int64_t>(batch_cfg, 4096LL, 524288LL);
+            const uint32_t ctx_eff = cparams.n_ctx > 0 ? cparams.n_ctx : (uint32_t) llama_model_n_ctx_train(model);
+            if (ctx_eff > 0) {
+                target_b = std::min(target_b, ctx_eff);
+            }
+            // Guard temporary host MTP hidden buffer (12 KiB/tok, shrunk back on decode) on low-RAM hosts.
+            uint64_t ram_total = 0, ram_avail = 0;
+            if (!batch_env && common_host_memory(ram_total, ram_avail)) {
+                if (ram_avail < (uint64_t(4) << 30)) {
+                    target_b = std::min<uint32_t>(target_b, 16384u);
+                } else if (ram_avail < (uint64_t(8) << 30)) {
+                    target_b = std::min<uint32_t>(target_b, 32768u);
+                }
+            }
+            if (target_b > cparams.n_batch) {
+                const uint32_t old_b = cparams.n_batch;
+                cparams.n_batch = target_b;
+                params.n_batch  = (int32_t) target_b;
+                LOG_INF("%s: [NANO-B1] auto n_batch %u -> %u for single-pass layer-major prefill (LLAMA_NANO_B1_BATCH=0 or explicit -b overrides)\n",
+                        __func__, old_b, target_b);
+            }
+        }
+    }
+
     // embeddings need the whole batch in one ubatch, so n_batch must not be larger than n_ubatch
     // (server.cpp does this check for --embedding, but before the model is loaded)
     if (cparams.embeddings && cparams.n_batch > cparams.n_ubatch) {
