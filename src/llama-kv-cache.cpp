@@ -9610,7 +9610,9 @@ void llama_kv_cache::set_input_kq_mask(ggml_tensor * dst, const llama_ubatch * u
     if (allow_defer && (llama_kq_mask_device_enabled() || llama_nk_dev_mask_enabled())) {
         kq_mask_deferred_drop(dst);  // a previous deferred fill of this tensor is stale now
     }
-    if (allow_defer && ggml_gpu_mask_enabled()) {
+    if (ggml_gpu_mask_enabled()) {
+        // always: a TREE1SEQ ubatch (allow_defer == false) fills + patches the host mask, and a record kept
+        // from an earlier ubatch of this tensor would otherwise overwrite it on the card
         llama_gpu_mask_deferred_drop(dst);
     }
 
@@ -10138,6 +10140,9 @@ int64_t llama_kv_cache::set_input_sj_far_mask(ggml_tensor * dst, const llama_uba
     GGML_ASSERT((packed || dst->type == GGML_TYPE_F16) && dst->ne[2] == 1 && sj_kvarn.enabled());
     if (llama_nk_dev_mask_enabled()) {
         kq_mask_deferred_drop(dst);
+    }
+    if (ggml_gpu_mask_enabled()) {
+        llama_gpu_mask_deferred_drop(dst);
     }
     const int64_t n_kv = packed ? dst->op_params[0] : dst->ne[0];
     const int64_t T    = dst->ne[1]*dst->ne[3];
