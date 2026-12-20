@@ -25,12 +25,12 @@ static __device__ __forceinline__ unsigned int router_epilogue_order_key(const f
 // All warps load all logits before __syncthreads(), so ids/weights may safely alias logits.
 template <int MAX_E, bool HAS_BIAS, bool HAS_PRIOR>
 static __global__ void __launch_bounds__(GGML_CUDA_ROUTER_EPILOGUE_MAX_ROWS * WARP_SIZE, 1)
-k_moe_router_epilogue(const float * __restrict__ logits,
+k_moe_router_epilogue(const float *              logits,
                       const float * __restrict__ bias,
                       const float * __restrict__ prior_b,
                       const float * __restrict__ prior_scale,
-                      int32_t * __restrict__     ids,
-                      float * __restrict__       weights,
+                      int32_t *                  ids,
+                      float *                    weights,
                       const int                  n_expert,
                       const int                  n_used,
                       const bool                 bias_on_logits,
@@ -77,7 +77,7 @@ k_moe_router_epilogue(const float * __restrict__ logits,
                 const float bonus = __fmul_rn(prior_b[e], p_scale);
                 sc = __fadd_rn(sc, bonus);
             }
-            if (__isnanf(sc)) {
+            if (isnan(sc)) {
                 sc = -FLT_MAX;
             }
             sel[i] = sc;

@@ -21613,38 +21613,6 @@ static int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph 
         }
     }
 
-    // [ROUTER_EPILOGUE_FUSE] (moe-router-epilogue.cuh, GGML_CUDA_ROUTER_EPILOGUE_FUSE=1, default off):
-    // single-launch fused sigmoid-MoE router epilogue (supports with/without exp_probs_b, bias_on_logits, cache_prior, norm, scale).
-    if (cgraph->nodes[i]->op == GGML_OP_UNARY && ggml_cuda_router_epilogue_fuse_enabled()) {
-        ggml_cuda_router_epilogue_match rem;
-        if (ggml_cuda_match_router_epilogue(cgraph, i, rem) > 0) {
-            const bool local_ok =
-                ggml_cuda_nano_is_local(*cuda_ctx, rem.logits) &&
-                ggml_cuda_nano_is_local(*cuda_ctx, rem.ids) &&
-                ggml_cuda_nano_is_local(*cuda_ctx, rem.weights) &&
-                (!rem.bias        || ggml_cuda_nano_is_local(*cuda_ctx, rem.bias)) &&
-                (!rem.prior_b     || ggml_cuda_nano_is_local(*cuda_ctx, rem.prior_b)) &&
-                (!rem.prior_scale || ggml_cuda_nano_is_local(*cuda_ctx, rem.prior_scale));
-            const auto aligned4 = [](const ggml_tensor * t) {
-                return !t || ((uintptr_t) t->data % sizeof(float)) == 0;
-            };
-            const bool align_ok =
-                aligned4(rem.logits) && aligned4(rem.ids) && aligned4(rem.weights) &&
-                aligned4(rem.bias) && aligned4(rem.prior_b) && aligned4(rem.prior_scale);
-            const bool no_alias =
-                !ink_overlap(rem.ids, rem.weights) &&
-                !ink_overlap(rem.ids->view_src, rem.weights) &&
-                (!rem.bias        || (!ink_overlap(rem.ids, rem.bias)        && !ink_overlap(rem.weights, rem.bias))) &&
-                (!rem.prior_b     || (!ink_overlap(rem.ids, rem.prior_b)     && !ink_overlap(rem.weights, rem.prior_b))) &&
-                (!rem.prior_scale || (!ink_overlap(rem.ids, rem.prior_scale) && !ink_overlap(rem.weights, rem.prior_scale))) &&
-                ggml_cuda_check_fusion_memory_ranges(cgraph, i, rem.n_nodes, rem.out_nodes, 2, /*is_topk_moe=*/true);
-            if (local_ok && align_ok && no_alias) {
-                ggml_cuda_op_router_epilogue(*cuda_ctx, rem);
-                return rem.n_nodes - 1;
-            }
-        }
-    }
-
     //topk-moe
     if (cgraph->nodes[i]->op == GGML_OP_UNARY || cgraph->nodes[i]->op == GGML_OP_SOFT_MAX ||
             cgraph->nodes[i]->op == GGML_OP_ARGSORT) {
@@ -21719,6 +21687,39 @@ static int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph 
                     ggml_cuda_op_topk_moe(*cuda_ctx, logits, weights, ids, clamp, scale, bias, args);
                     return ops.size() - 1;
                 }
+            }
+        }
+    }
+
+    // [ROUTER_EPILOGUE_FUSE] (moe-router-epilogue.cuh, GGML_CUDA_ROUTER_EPILOGUE_FUSE=1, default off):
+    // runs AFTER topk-moe so existing fused plain-sigmoid graphs keep topk-moe unchanged, while catching
+    // cache_prior, bias_on_logits, and non-power-of-2 sigmoid-MoE epilogues (E<=512, K<=16, T=1..8).
+    if (cgraph->nodes[i]->op == GGML_OP_UNARY && ggml_cuda_router_epilogue_fuse_enabled()) {
+        ggml_cuda_router_epilogue_match rem;
+        if (ggml_cuda_match_router_epilogue(cgraph, i, rem) > 0) {
+            const bool local_ok =
+                ggml_cuda_nano_is_local(*cuda_ctx, rem.logits) &&
+                ggml_cuda_nano_is_local(*cuda_ctx, rem.ids) &&
+                ggml_cuda_nano_is_local(*cuda_ctx, rem.weights) &&
+                (!rem.bias        || ggml_cuda_nano_is_local(*cuda_ctx, rem.bias)) &&
+                (!rem.prior_b     || ggml_cuda_nano_is_local(*cuda_ctx, rem.prior_b)) &&
+                (!rem.prior_scale || ggml_cuda_nano_is_local(*cuda_ctx, rem.prior_scale));
+            const auto aligned4 = [](const ggml_tensor * t) {
+                return !t || ((uintptr_t) t->data % sizeof(float)) == 0;
+            };
+            const bool align_ok =
+                aligned4(rem.logits) && aligned4(rem.ids) && aligned4(rem.weights) &&
+                aligned4(rem.bias) && aligned4(rem.prior_b) && aligned4(rem.prior_scale);
+            const bool no_alias =
+                !ink_overlap(rem.ids, rem.weights) &&
+                !ink_overlap(rem.ids->view_src, rem.weights) &&
+                (!rem.bias        || (!ink_overlap(rem.ids, rem.bias)        && !ink_overlap(rem.weights, rem.bias))) &&
+                (!rem.prior_b     || (!ink_overlap(rem.ids, rem.prior_b)     && !ink_overlap(rem.weights, rem.prior_b))) &&
+                (!rem.prior_scale || (!ink_overlap(rem.ids, rem.prior_scale) && !ink_overlap(rem.weights, rem.prior_scale))) &&
+                ggml_cuda_check_fusion_memory_ranges(cgraph, i, rem.n_nodes, rem.out_nodes, 2, /*is_topk_moe=*/true);
+            if (local_ok && align_ok && no_alias) {
+                ggml_cuda_op_router_epilogue(*cuda_ctx, rem);
+                return rem.n_nodes - 1;
             }
         }
     }
@@ -26566,15 +26567,6 @@ static void ggml_backend_cuda_graph_optimize(ggml_backend_t backend, ggml_cgraph
                 i += match.node_count - 1;
             }
 
-            if (cgraph->nodes[i]->op == GGML_OP_UNARY && ggml_cuda_router_epilogue_fuse_enabled()) {
-                ggml_cuda_router_epilogue_match rem;
-                if (ggml_cuda_match_router_epilogue(cgraph, i, rem) > 0) {
-                    add_alloc_deps(i, i + rem.n_nodes - 1);
-                    i += rem.n_nodes - 1;
-                    continue;
-                }
-            }
-
             if (cgraph->nodes[i]->op == GGML_OP_UNARY || cgraph->nodes[i]->op == GGML_OP_SOFT_MAX ||
                     cgraph->nodes[i]->op == GGML_OP_ARGSORT) {
                 ggml_cuda_topk_moe_args args;
@@ -26583,6 +26575,7 @@ static void ggml_backend_cuda_graph_optimize(ggml_backend_t backend, ggml_cgraph
                 ops.reserve(13);  // max ops; avoids gcc -Wstringop-overflow false positive
 
                 const ggml_tensor * node = cgraph->nodes[i];
+                bool matched_topk = false;
 
                 if (can_fuse) {
                     const ggml_tensor * logits  = node->src[0];
@@ -26627,7 +26620,15 @@ static void ggml_backend_cuda_graph_optimize(ggml_backend_t backend, ggml_cgraph
 
                             add_alloc_deps(i, i + ops.size());
                             i += ops.size() - 1;
+                            matched_topk = true;
                         }
+                    }
+                }
+                if (!matched_topk && cgraph->nodes[i]->op == GGML_OP_UNARY && ggml_cuda_router_epilogue_fuse_enabled()) {
+                    ggml_cuda_router_epilogue_match rem;
+                    if (ggml_cuda_match_router_epilogue(cgraph, i, rem) > 0) {
+                        add_alloc_deps(i, i + rem.n_nodes - 1);
+                        i += rem.n_nodes - 1;
                     }
                 }
             }

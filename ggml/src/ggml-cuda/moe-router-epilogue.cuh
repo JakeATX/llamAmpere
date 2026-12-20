@@ -14,7 +14,6 @@
 #include <cmath>
 #include <cstdint>
 #include <cstdlib>
-#include <vector>
 
 struct ggml_backend_cuda_context;
 
@@ -90,9 +89,9 @@ static inline int ggml_cuda_match_router_epilogue(
         return 0;
     }
 
-    std::vector<ggml_op> ops;
-    ops.reserve(16);
-    ops.push_back(GGML_OP_UNARY);
+    ggml_op ops[16];
+    int     n_ops = 0;
+    ops[n_ops++] = GGML_OP_UNARY;
 
     int p = i + 1;
     // RESHAPE(probs) -> [1, E, T]
@@ -103,7 +102,7 @@ static inline int ggml_cuda_match_router_epilogue(
             probs_r->ne[0] != 1 || probs_r->ne[1] != E || probs_r->ne[2] != T || probs_r->ne[3] != 1) {
         return 0;
     }
-    ops.push_back(GGML_OP_RESHAPE);
+    ops[n_ops++] = GGML_OP_RESHAPE;
     ++p;
 
     const ggml_tensor * selection = probs;
@@ -122,7 +121,7 @@ static inline int ggml_cuda_match_router_epilogue(
         bias           = b;
         bias_on_logits = (b_add->src[0] == logits);
         selection      = b_add;
-        ops.push_back(GGML_OP_ADD);
+        ops[n_ops++]   = GGML_OP_ADD;
         ++p;
     }
 
@@ -142,11 +141,11 @@ static inline int ggml_cuda_match_router_epilogue(
                 !ggml_cuda_router_epilogue_f32_contig(padd) || !ggml_are_same_shape(padd, logits)) {
             return 0;
         }
-        prior_b     = pb;
-        prior_scale = ps;
-        selection   = padd;
-        ops.push_back(GGML_OP_MUL);
-        ops.push_back(GGML_OP_ADD);
+        prior_b      = pb;
+        prior_scale  = ps;
+        selection    = padd;
+        ops[n_ops++] = GGML_OP_MUL;
+        ops[n_ops++] = GGML_OP_ADD;
         p += 2;
     }
 
@@ -182,10 +181,12 @@ static inline int ggml_cuda_match_router_epilogue(
         return 0;
     }
     const int ids_idx = p + 1;
-    ops.insert(ops.end(), { GGML_OP_ARGSORT, GGML_OP_VIEW, GGML_OP_GET_ROWS });
+    ops[n_ops++] = GGML_OP_ARGSORT;
+    ops[n_ops++] = GGML_OP_VIEW;
+    ops[n_ops++] = GGML_OP_GET_ROWS;
     p += 3;
 
-    const int     base_n_ops   = (int) ops.size();
+    const int     base_n_ops   = n_ops;
     ggml_tensor * cur_weights  = get_rows;
     bool          with_norm    = false;
     bool          norm_eps     = false;
@@ -221,14 +222,17 @@ static inline int ggml_cuda_match_router_epilogue(
             norm_eps  = is_eps;
             clamp_min = is_eps ? ggml_get_op_params_f32(den, 1) : ggml_get_op_params_f32(den, 0);
             clamp_max = is_eps ? INFINITY : ggml_get_op_params_f32(den, 1);
-            ops.insert(ops.end(),
-                       { GGML_OP_RESHAPE, GGML_OP_SUM_ROWS, is_eps ? GGML_OP_SCALE : GGML_OP_CLAMP, GGML_OP_DIV, GGML_OP_RESHAPE });
+            ops[n_ops++] = GGML_OP_RESHAPE;
+            ops[n_ops++] = GGML_OP_SUM_ROWS;
+            ops[n_ops++] = is_eps ? GGML_OP_SCALE : GGML_OP_CLAMP;
+            ops[n_ops++] = GGML_OP_DIV;
+            ops[n_ops++] = GGML_OP_RESHAPE;
             cur_weights = r3d;
             p += 5;
         }
     }
 
-    const int     pre_scale_n_ops = (int) ops.size();
+    const int     pre_scale_n_ops = n_ops;
     ggml_tensor * pre_scale_w     = cur_weights;
     bool          has_scale       = false;
     float         scale_val       = 1.0f;
@@ -239,16 +243,16 @@ static inline int ggml_cuda_match_router_epilogue(
             ggml_cuda_router_epilogue_f32_contig(nodes[p]) &&
             ggml_are_same_shape(nodes[p], cur_weights) &&
             ggml_get_op_params_f32(nodes[p], 1) == 0.0f) {
-        has_scale   = true;
-        scale_val   = ggml_get_op_params_f32(nodes[p], 0);
-        ops.push_back(GGML_OP_SCALE);
-        cur_weights = nodes[p];
+        has_scale    = true;
+        scale_val    = ggml_get_op_params_f32(nodes[p], 0);
+        ops[n_ops++] = GGML_OP_SCALE;
+        cur_weights  = nodes[p];
         ++p;
     }
 
-    auto try_finalize = [&](int n_ops, ggml_tensor * w_out, bool wn, bool ne, float cmin, float cmax, bool hs, float sv) -> bool {
-        const int out_nodes[2] = { ids_idx, i + n_ops - 1 };
-        if (!ggml_can_fuse_subgraph(cgraph, i, n_ops, ops.data(), out_nodes, 2)) {
+    auto try_finalize = [&](int count, ggml_tensor * w_out, bool wn, bool ne, float cmin, float cmax, bool hs, float sv) -> bool {
+        const int out_nodes[2] = { ids_idx, i + count - 1 };
+        if (!ggml_can_fuse_subgraph(cgraph, i, count, ops, out_nodes, 2)) {
             return false;
         }
         m.logits         = logits;
@@ -259,7 +263,7 @@ static inline int ggml_cuda_match_router_epilogue(
         m.weights        = w_out;
         m.out_nodes[0]   = out_nodes[0];
         m.out_nodes[1]   = out_nodes[1];
-        m.n_nodes        = n_ops;
+        m.n_nodes        = count;
         m.bias_on_logits = bias_on_logits;
         m.with_norm      = wn;
         m.norm_eps       = ne;
@@ -270,7 +274,7 @@ static inline int ggml_cuda_match_router_epilogue(
         return true;
     };
 
-    if (try_finalize((int) ops.size(), cur_weights, with_norm, norm_eps, clamp_min, clamp_max, has_scale, scale_val)) {
+    if (try_finalize(n_ops, cur_weights, with_norm, norm_eps, clamp_min, clamp_max, has_scale, scale_val)) {
         return m.n_nodes;
     }
     if (has_scale && try_finalize(pre_scale_n_ops, pre_scale_w, with_norm, norm_eps, clamp_min, clamp_max, false, 1.0f)) {

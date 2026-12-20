@@ -25339,7 +25339,7 @@ struct test_router_epilogue : public test_case {
 
     std::string op_desc(ggml_tensor *) override { return "ROUTER_EPILOGUE"; }
     std::string vars() override {
-        return VARS_TO_STR8(n_expert, n_rows, n_used, has_bias, bias_on_logits, has_prior, with_norm, scale_w);
+        return VARS_TO_STR10(n_expert, n_rows, n_used, has_bias, bias_on_logits, has_prior, prior_scale_val, with_norm, norm_eps, scale_w);
     }
     bool run_whole_graph() override { return true; }
 
@@ -55704,16 +55704,20 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
         test_cases.emplace_back(new test_topk_moe({384,  1, 1, 1}, 6, true, true, GATING_FUNC_SIGMOID, scale_w, 1, true));
     }
 
-    // [ROUTER_EPILOGUE_FUSE] cross-model sigmoid-MoE epilogue (with/without cache_prior, bias_on_logits, non-pow2 E)
+    // [ROUTER_EPILOGUE_FUSE] cross-model sigmoid-MoE epilogue covering all MAX_E buckets {32,64,128,256,512},
+    // K=1..16, T=1..8, with/without cache_prior, bias_on_logits, norm_eps/clamp, and non-pow2 E
     for (int64_t T : { 1, 4, 8 }) {
         test_cases.emplace_back(new test_router_epilogue(512, T, 10, true,  false, true,  1.0f, true,  false, 2.5f));
         test_cases.emplace_back(new test_router_epilogue(512, T, 10, true,  false, true,  0.0f, true,  false, 2.5f));
         test_cases.emplace_back(new test_router_epilogue(512, T, 10, true,  false, false, 0.0f, true,  false, 2.5f));
         test_cases.emplace_back(new test_router_epilogue(512, T, 10, true,  true,  true,  1.0f, true,  false, 2.5f));
     }
-    test_cases.emplace_back(new test_router_epilogue(160, 3, 8, true,  false, true,  1.0f, true,  true,  1.0f));
-    test_cases.emplace_back(new test_router_epilogue(288, 2, 6, false, false, true,  1.0f, false, false, 0.0f));
-    test_cases.emplace_back(new test_router_epilogue(384, 4, 8, true,  false, false, 0.0f, true,  true,  2.0f));
+    test_cases.emplace_back(new test_router_epilogue(32,  2, 1,  true,  false, true,  1.0f, true,  false, 1.0f));
+    test_cases.emplace_back(new test_router_epilogue(64,  3, 16, true,  false, true,  1.0f, true,  false, 2.0f));
+    test_cases.emplace_back(new test_router_epilogue(128, 4, 8,  true,  true,  true,  1.0f, true,  true,  2.5f));
+    test_cases.emplace_back(new test_router_epilogue(160, 3, 8,  true,  false, true,  1.0f, true,  true,  1.0f));
+    test_cases.emplace_back(new test_router_epilogue(288, 2, 6,  false, false, true,  1.0f, false, false, 0.0f));
+    test_cases.emplace_back(new test_router_epilogue(384, 4, 8,  true,  false, false, 0.0f, true,  true,  2.0f));
 
     // Cover the supported boundaries, common k = 8 shapes, interleaved views and adds, and k = 16 fallback.
     for (int64_t width : { 1, 3, 4, 5, 8, 9 }) {
