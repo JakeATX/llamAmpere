@@ -11551,186 +11551,191 @@ private:
                             if (n_past > 0 && n_past <= slot.prompt.n_tokens()) {
                                 const auto pos_min = llama_memory_seq_pos_min(llama_get_memory(ctx_tgt), slot.id);
                                 if (pos_min == -1) {
-                                    SLT_ERR(slot, "n_past = %d, slot.prompt.tokens.size() = %d, seq_id = %d, pos_min = %d\n", n_past, (int) slot.prompt.tokens.size(), slot.id, pos_min);
-                                    GGML_ABORT("pos_min == -1, but n_past > 0 - should not happen: https://github.com/ggml-org/llama.cpp/pull/13833#discussion_r2116181237");
-                                }
+                                    // GH #245: the slot lists cached tokens but its KV memory holds no positions (a restore that
+                                    // failed half way, or cells taken back from an idle slot). Aborting the server loses every
+                                    // other request: drop the slot's cached state and read the prompt from token 0 instead.
+                                    SLT_ERR(slot, "n_past = %d, slot.prompt.tokens.size() = %d, seq_id = %d, pos_min = %d: KV memory is empty, dropping the cached prompt and re-reading it from token 0\n", n_past, (int) slot.prompt.tokens.size(), slot.id, pos_min);
+                                    slot.prompt_clear();
+                                    n_past   = 0;
+                                    pos_next = 0;
+                                } else {
+                                    // when the prompt prefix does not match, print the tokens around the mismatch
+                                    // this is useful for debugging prompt caching
+                                    if (slots_debug) {
+                                        const int np0 = std::max<int>(n_past - slots_n_diff, 0);
+                                        const int np1 = std::min<int>(n_past + slots_n_diff + 2, std::min(slot.prompt.tokens.size(), slot.task->tokens.size()));
 
-                                // when the prompt prefix does not match, print the tokens around the mismatch
-                                // this is useful for debugging prompt caching
-                                if (slots_debug) {
-                                    const int np0 = std::max<int>(n_past - slots_n_diff, 0);
-                                    const int np1 = std::min<int>(n_past + slots_n_diff + 2, std::min(slot.prompt.tokens.size(), slot.task->tokens.size()));
+                                        std::stringstream ss0;
+                                        std::stringstream ss1;
 
-                                    std::stringstream ss0;
-                                    std::stringstream ss1;
+                                        std::stringstream st0;
+                                        std::stringstream st1;
 
-                                    std::stringstream st0;
-                                    std::stringstream st1;
+                                        ss0 << "old: ... ";
+                                        ss1 << "new: ... ";
 
-                                    ss0 << "old: ... ";
-                                    ss1 << "new: ... ";
+                                        for (int i = np0; i < np1; i++) {
+                                            if (i == n_past) {
+                                                ss0 << " | ";
+                                                ss1 << " | ";
+                                            }
 
-                                    for (int i = np0; i < np1; i++) {
-                                        if (i == n_past) {
-                                            ss0 << " | ";
-                                            ss1 << " | ";
+                                            {
+                                                const auto token = slot.prompt.tokens[i];
+                                                const auto piece = token != LLAMA_TOKEN_NULL ? common_token_to_piece(ctx_tgt, token) : "[mtmd]";
+                                                ss0 << piece;
+                                                st0 << std::setw(8) << token;
+                                            }
+
+                                            {
+                                                const auto token = slot.task->tokens[i];
+                                                const auto piece = token != LLAMA_TOKEN_NULL ? common_token_to_piece(ctx_tgt, token) : "[mtmd]";
+                                                ss1 << piece;
+                                                st1 << std::setw(8) << token;
+                                            }
                                         }
 
-                                        {
-                                            const auto token = slot.prompt.tokens[i];
-                                            const auto piece = token != LLAMA_TOKEN_NULL ? common_token_to_piece(ctx_tgt, token) : "[mtmd]";
-                                            ss0 << piece;
-                                            st0 << std::setw(8) << token;
-                                        }
+                                        SLT_WRN(slot, "%s\n", ss0.str().c_str());
+                                        SLT_WRN(slot, "%s\n", ss1.str().c_str());
 
-                                        {
-                                            const auto token = slot.task->tokens[i];
-                                            const auto piece = token != LLAMA_TOKEN_NULL ? common_token_to_piece(ctx_tgt, token) : "[mtmd]";
-                                            ss1 << piece;
-                                            st1 << std::setw(8) << token;
-                                        }
+                                        SLT_WRN(slot, "%s\n", st0.str().c_str());
+                                        SLT_WRN(slot, "%s\n", st1.str().c_str());
                                     }
 
-                                    SLT_WRN(slot, "%s\n", ss0.str().c_str());
-                                    SLT_WRN(slot, "%s\n", ss1.str().c_str());
-
-                                    SLT_WRN(slot, "%s\n", st0.str().c_str());
-                                    SLT_WRN(slot, "%s\n", st1.str().c_str());
-                                }
-
-                                // [EVALFLAG] an eval-cache entry is a full snapshot taken at a batch boundary of a cold
-                                // prefill: SWA layers hold exactly the window that prefill had and the recurrent state
-                                // ends at the entry's last token, so continuing at n_past == entry length is the cold
-                                // computation. The checkpoint search below would otherwise fall back to an early
-                                // checkpoint (or a full re-prefill) on SWA and hybrid models.
-                                const bool eval_cache_exact = slot.eval_cache_restored && has_new_tokens &&
-                                                              n_past == (int) slot.prompt.n_tokens();
-                                // the live state of a hybrid is reused only when the target memory ends right before
-                                // pos_next (the invariant the n_swa_reuse rule relies on); otherwise search a checkpoint
-                                const bool live_ok = n_swa_reuse == n_swa ||
-                                    llama_memory_seq_pos_max(llama_get_memory(ctx_tgt), slot.id) + 1 == pos_next;
-                                if (!live_ok) {
-                                    SLT_WRN(slot, "live state ends at %d, not before pos_next = %d: searching a checkpoint\n",
-                                            llama_memory_seq_pos_max(llama_get_memory(ctx_tgt), slot.id), pos_next);
-                                }
-                                const bool live_prefix_exact = slot.live_prefix_reused && has_new_tokens &&
-                                    n_past == slot.prompt.n_tokens() &&
-                                    llama_memory_seq_pos_max(llama_get_memory(ctx_tgt), slot.id) + 1 == pos_next;
-                                if (live_prefix_exact || (eval_cache_exact && pos_min >= pos_min_thold_swa)) {
-                                    slot.prompt_checkpoint_restored = true;
-                                    slot.loop_guard = {};
-                                    SLT_INF(slot, "%s: continuing from the restored entry at n_past = %d (pos_min = %d)\n",
-                                            live_prefix_exact ? "live prefix" : "eval cache", n_past, pos_min);
-                                } else if (pos_min >= pos_min_thold || !live_ok) {
-                                    // --cache-admission (default off): count the position-eligible checkpoints refused
-                                    size_t n_ckpt_refused = 0;
-                                    ckreply_searched = true;
-                                    // search for a context checkpoint
-                                    const auto it = std::find_if(
-                                        slot.prompt.checkpoints.rbegin(),
-                                        slot.prompt.checkpoints.rend(),
-                                        [&](const auto & ckpt) {
-                                            const auto & cur = ckpt;
-                                            // guarantee that a checkpoint will result in at least one token being processed [TAG_PROMPT_LOGITS]
-                                            SLT_TRC(slot, "checking checkpoint with [%d, %d] against %d...\n", cur.pos_min, cur.pos_max, pos_min_thold);
-                                            // workaround for [TAG_CHECKPOINTS_FIX_POS_MIN]
-                                            if (cur.pos_max > pos_next) {
-                                                return false;
-                                            }
-                                            // made before the drafter part was kept (older sidecar / cache entry): try an earlier one
-                                            if (ckpt_needs_dft() && cur.data_dft.empty()) {
-                                                return false;
-                                            }
-                                            // SJ-KVaRN: seq_rm can only cut the sealed body at a group boundary
-                                            if (!sj_kvarn_ckpt_reachable(slot.id, cur)) {
-                                                return false;
-                                            }
-                                            const bool eligible = cur.pos_min < pos_min_thold || cur.pos_min == 0;
-                                            if (eligible && params_base.cache_admission) {
-                                                // the rule only ever refuses: a refused checkpoint falls back to an
-                                                // earlier one or to a full re-process, as a missing one does
-                                                pc_admit::admission_input in;
-                                                in.kind             = pc_admit::entry_kind::checkpoint;
-                                                in.multimodal       = slot.prompt.tokens.has_media();
-                                                in.single_recurrent = llama_model_is_hybrid(model_tgt) || llama_model_is_recurrent(model_tgt);
-                                                in.n_tokens         = cur.n_tokens;
-                                                in.pos_min          = cur.pos_min;
-                                                in.pos_max          = cur.pos_max;
-                                                in.resume           = cur.n_tokens; // text-only: positions equal token indices
-                                                in.bytes_tgt        = cur.data_tgt.size();
-                                                in.bytes_dft        = cur.data_dft.size();
-                                                in.has_draft_ctx    = ckpt_needs_dft();
-                                                in.spec             = ckpt_needs_dft() ? pc_admit::spec_kind::draft_kv_only : pc_admit::spec_kind::none;
-                                                in.limit            = pos_next;
-                                                in.live_end         = (int64_t) llama_memory_seq_pos_max(llama_get_memory(ctx_tgt), slot.id) + 1;
-                                                const pc_admit::reason r = pc_admit::check(in);
-                                                if (r != pc_admit::reason::ok) {
-                                                    n_ckpt_refused++;
-                                                    SLT_INF(slot, "cache admission: context checkpoint refused at restore (pos_min = %d, pos_max = %d, n_tokens = %" PRId64 ", pos_next = %d): %s\n",
-                                                            cur.pos_min, cur.pos_max, cur.n_tokens, pos_next, pc_admit::reason_str(r));
+                                    // [EVALFLAG] an eval-cache entry is a full snapshot taken at a batch boundary of a cold
+                                    // prefill: SWA layers hold exactly the window that prefill had and the recurrent state
+                                    // ends at the entry's last token, so continuing at n_past == entry length is the cold
+                                    // computation. The checkpoint search below would otherwise fall back to an early
+                                    // checkpoint (or a full re-prefill) on SWA and hybrid models.
+                                    const bool eval_cache_exact = slot.eval_cache_restored && has_new_tokens &&
+                                                                  n_past == (int) slot.prompt.n_tokens();
+                                    // the live state of a hybrid is reused only when the target memory ends right before
+                                    // pos_next (the invariant the n_swa_reuse rule relies on); otherwise search a checkpoint
+                                    const bool live_ok = n_swa_reuse == n_swa ||
+                                        llama_memory_seq_pos_max(llama_get_memory(ctx_tgt), slot.id) + 1 == pos_next;
+                                    if (!live_ok) {
+                                        SLT_WRN(slot, "live state ends at %d, not before pos_next = %d: searching a checkpoint\n",
+                                                llama_memory_seq_pos_max(llama_get_memory(ctx_tgt), slot.id), pos_next);
+                                    }
+                                    const bool live_prefix_exact = slot.live_prefix_reused && has_new_tokens &&
+                                        n_past == slot.prompt.n_tokens() &&
+                                        llama_memory_seq_pos_max(llama_get_memory(ctx_tgt), slot.id) + 1 == pos_next;
+                                    if (live_prefix_exact || (eval_cache_exact && pos_min >= pos_min_thold_swa)) {
+                                        slot.prompt_checkpoint_restored = true;
+                                        slot.loop_guard = {};
+                                        SLT_INF(slot, "%s: continuing from the restored entry at n_past = %d (pos_min = %d)\n",
+                                                live_prefix_exact ? "live prefix" : "eval cache", n_past, pos_min);
+                                    } else if (pos_min >= pos_min_thold || !live_ok) {
+                                        // --cache-admission (default off): count the position-eligible checkpoints refused
+                                        size_t n_ckpt_refused = 0;
+                                        ckreply_searched = true;
+                                        // search for a context checkpoint
+                                        const auto it = std::find_if(
+                                            slot.prompt.checkpoints.rbegin(),
+                                            slot.prompt.checkpoints.rend(),
+                                            [&](const auto & ckpt) {
+                                                const auto & cur = ckpt;
+                                                // guarantee that a checkpoint will result in at least one token being processed [TAG_PROMPT_LOGITS]
+                                                SLT_TRC(slot, "checking checkpoint with [%d, %d] against %d...\n", cur.pos_min, cur.pos_max, pos_min_thold);
+                                                // workaround for [TAG_CHECKPOINTS_FIX_POS_MIN]
+                                                if (cur.pos_max > pos_next) {
                                                     return false;
                                                 }
+                                                // made before the drafter part was kept (older sidecar / cache entry): try an earlier one
+                                                if (ckpt_needs_dft() && cur.data_dft.empty()) {
+                                                    return false;
+                                                }
+                                                // SJ-KVaRN: seq_rm can only cut the sealed body at a group boundary
+                                                if (!sj_kvarn_ckpt_reachable(slot.id, cur)) {
+                                                    return false;
+                                                }
+                                                const bool eligible = cur.pos_min < pos_min_thold || cur.pos_min == 0;
+                                                if (eligible && params_base.cache_admission) {
+                                                    // the rule only ever refuses: a refused checkpoint falls back to an
+                                                    // earlier one or to a full re-process, as a missing one does
+                                                    pc_admit::admission_input in;
+                                                    in.kind             = pc_admit::entry_kind::checkpoint;
+                                                    in.multimodal       = slot.prompt.tokens.has_media();
+                                                    in.single_recurrent = llama_model_is_hybrid(model_tgt) || llama_model_is_recurrent(model_tgt);
+                                                    in.n_tokens         = cur.n_tokens;
+                                                    in.pos_min          = cur.pos_min;
+                                                    in.pos_max          = cur.pos_max;
+                                                    in.resume           = cur.n_tokens; // text-only: positions equal token indices
+                                                    in.bytes_tgt        = cur.data_tgt.size();
+                                                    in.bytes_dft        = cur.data_dft.size();
+                                                    in.has_draft_ctx    = ckpt_needs_dft();
+                                                    in.spec             = ckpt_needs_dft() ? pc_admit::spec_kind::draft_kv_only : pc_admit::spec_kind::none;
+                                                    in.limit            = pos_next;
+                                                    in.live_end         = (int64_t) llama_memory_seq_pos_max(llama_get_memory(ctx_tgt), slot.id) + 1;
+                                                    const pc_admit::reason r = pc_admit::check(in);
+                                                    if (r != pc_admit::reason::ok) {
+                                                        n_ckpt_refused++;
+                                                        SLT_INF(slot, "cache admission: context checkpoint refused at restore (pos_min = %d, pos_max = %d, n_tokens = %" PRId64 ", pos_next = %d): %s\n",
+                                                                cur.pos_min, cur.pos_max, cur.n_tokens, pos_next, pc_admit::reason_str(r));
+                                                        return false;
+                                                    }
+                                                }
+                                                return eligible;
                                             }
-                                            return eligible;
+                                        );
+
+                                        bool do_reset = it == slot.prompt.checkpoints.rend();
+                                        if (params_base.cache_admission) {
+                                            // printed on every checkpoint search of the serving loop: the engage proof
+                                            SLT_INF(slot, "cache admission ENGAGED: %zu checkpoint(s) stored, %zu refused, %s at pos_next = %d\n",
+                                                    slot.prompt.checkpoints.size(), n_ckpt_refused, do_reset ? "miss (full prompt re-processing)" : "hit", pos_next);
                                         }
-                                    );
 
-                                    bool do_reset = it == slot.prompt.checkpoints.rend();
-                                    if (params_base.cache_admission) {
-                                        // printed on every checkpoint search of the serving loop: the engage proof
-                                        SLT_INF(slot, "cache admission ENGAGED: %zu checkpoint(s) stored, %zu refused, %s at pos_next = %d\n",
-                                                slot.prompt.checkpoints.size(), n_ckpt_refused, do_reset ? "miss (full prompt re-processing)" : "hit", pos_next);
-                                    }
+                                        if (!do_reset) {
+                                            try {
+                                                // fork: invalid disk checkpoints must fall back without aborting the server.
+                                                const bool dft_sj_exact = ctx_dft && !it->data_dft.empty() &&
+                                                        llama_sj_kvarn_ckpt_sealed_end(it->data_dft.data(), it->data_dft.size(), nullptr) >= 0;
+                                                const llama_state_seq_flags dft_restore_flags =
+                                                        (ckpt_needs_dft() ? ckpt_dft_flags(LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY) : LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY) |
+                                                        (dft_sj_exact ? LLAMA_STATE_SEQ_FLAGS_SJ_EXACT : 0);
+                                                if (it->n_tokens < 0 || it->n_tokens > slot.prompt.n_tokens() || it->pos_min < 0 || it->pos_max < it->pos_min ||
+                                                        it->data_tgt.empty() ||
+                                                        (ckpt_needs_dft() && it->data_dft.empty()) ||
+                                                        llama_state_seq_set_data_ext(ctx_tgt, it->data_tgt.data(), it->data_tgt.size(), slot.id, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY) != it->data_tgt.size() ||
+                                                        (ctx_dft && !it->data_dft.empty() && llama_state_seq_set_data_ext(ctx_dft, it->data_dft.data(), it->data_dft.size(), slot.id,
+                                                                dft_restore_flags) != it->data_dft.size()) ||
+                                                        !common_speculative_restore_state(spec.get(), slot.id, it->data_spec)) {
+                                                    throw std::runtime_error("Invalid context checkpoint");
+                                                }
 
-                                    if (!do_reset) {
-                                        try {
-                                            // fork: invalid disk checkpoints must fall back without aborting the server.
-                                            const bool dft_sj_exact = ctx_dft && !it->data_dft.empty() &&
-                                                    llama_sj_kvarn_ckpt_sealed_end(it->data_dft.data(), it->data_dft.size(), nullptr) >= 0;
-                                            const llama_state_seq_flags dft_restore_flags =
-                                                    (ckpt_needs_dft() ? ckpt_dft_flags(LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY) : LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY) |
-                                                    (dft_sj_exact ? LLAMA_STATE_SEQ_FLAGS_SJ_EXACT : 0);
-                                            if (it->n_tokens < 0 || it->n_tokens > slot.prompt.n_tokens() || it->pos_min < 0 || it->pos_max < it->pos_min ||
-                                                    it->data_tgt.empty() ||
-                                                    (ckpt_needs_dft() && it->data_dft.empty()) ||
-                                                    llama_state_seq_set_data_ext(ctx_tgt, it->data_tgt.data(), it->data_tgt.size(), slot.id, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY) != it->data_tgt.size() ||
-                                                    (ctx_dft && !it->data_dft.empty() && llama_state_seq_set_data_ext(ctx_dft, it->data_dft.data(), it->data_dft.size(), slot.id,
-                                                            dft_restore_flags) != it->data_dft.size()) ||
-                                                    !common_speculative_restore_state(spec.get(), slot.id, it->data_spec)) {
-                                                throw std::runtime_error("Invalid context checkpoint");
+                                                pos_next = std::min(pos_next, std::max(it->pos_min + 1, it->pos_max));
+                                                n_past   = std::min(slot.prompt.tokens.size_up_to_pos(pos_next), (size_t) it->n_tokens);
+                                                slot.prompt_checkpoint_restored = true;
+                                                slot.loop_guard = {};
+                                                ckreply_used = it->n_tokens;
+                                                SLT_TRC(slot, "restored context checkpoint (pos_min = %d, pos_max = %d, n_tokens = %" PRId64 ", n_past = %d, size = %.3f MiB)\n", it->pos_min, it->pos_max, it->n_tokens, n_past, (float) it->size() / 1024 / 1024);
+                                                if (ckpt_msg_on()) {
+                                                    SLT_INF(slot, "[CKMSG] resume from checkpoint at n_tokens = %" PRId64 " (common prefix %d, n_past = %d, %d prompt tokens)\n",
+                                                            it->n_tokens, n_prefix, n_past, slot.task->n_tokens());
+                                                }
+                                                if (getenv("LLAMA_GH171_DIAG")) {
+                                                    SLT_WRN(slot, "[GH171DIAG] restored checkpoint pos %d..%d n_tokens %" PRId64 " (n_prefix %d, n_past %d, pos_next %d, sj_end tgt %d dft %d, %zu ckpts) tgt mem %d..%d\n",
+                                                            it->pos_min, it->pos_max, it->n_tokens, n_prefix, n_past, pos_next,
+                                                            llama_sj_kvarn_ckpt_sealed_end(it->data_tgt.data(), it->data_tgt.size(), nullptr),
+                                                            it->data_dft.empty() ? -2 : llama_sj_kvarn_ckpt_sealed_end(it->data_dft.data(), it->data_dft.size(), nullptr),
+                                                            slot.prompt.checkpoints.size(),
+                                                            llama_memory_seq_pos_min(llama_get_memory(ctx_tgt), slot.id), llama_memory_seq_pos_max(llama_get_memory(ctx_tgt), slot.id));
+                                                }
+                                            } catch (const std::exception & err) {
+                                                SLT_WRN(slot, "invalid context checkpoint: %s; reprocessing the prompt\n", err.what());
+                                                slot.prompt_clear();
+                                                slot.prompt_checkpoint_restored = false;
+                                                do_reset = true;
                                             }
-
-                                            pos_next = std::min(pos_next, std::max(it->pos_min + 1, it->pos_max));
-                                            n_past   = std::min(slot.prompt.tokens.size_up_to_pos(pos_next), (size_t) it->n_tokens);
-                                            slot.prompt_checkpoint_restored = true;
-                                            slot.loop_guard = {};
-                                            ckreply_used = it->n_tokens;
-                                            SLT_TRC(slot, "restored context checkpoint (pos_min = %d, pos_max = %d, n_tokens = %" PRId64 ", n_past = %d, size = %.3f MiB)\n", it->pos_min, it->pos_max, it->n_tokens, n_past, (float) it->size() / 1024 / 1024);
-                                            if (ckpt_msg_on()) {
-                                                SLT_INF(slot, "[CKMSG] resume from checkpoint at n_tokens = %" PRId64 " (common prefix %d, n_past = %d, %d prompt tokens)\n",
-                                                        it->n_tokens, n_prefix, n_past, slot.task->n_tokens());
-                                            }
-                                            if (getenv("LLAMA_GH171_DIAG")) {
-                                                SLT_WRN(slot, "[GH171DIAG] restored checkpoint pos %d..%d n_tokens %" PRId64 " (n_prefix %d, n_past %d, pos_next %d, sj_end tgt %d dft %d, %zu ckpts) tgt mem %d..%d\n",
-                                                        it->pos_min, it->pos_max, it->n_tokens, n_prefix, n_past, pos_next,
-                                                        llama_sj_kvarn_ckpt_sealed_end(it->data_tgt.data(), it->data_tgt.size(), nullptr),
-                                                        it->data_dft.empty() ? -2 : llama_sj_kvarn_ckpt_sealed_end(it->data_dft.data(), it->data_dft.size(), nullptr),
-                                                        slot.prompt.checkpoints.size(),
-                                                        llama_memory_seq_pos_min(llama_get_memory(ctx_tgt), slot.id), llama_memory_seq_pos_max(llama_get_memory(ctx_tgt), slot.id));
-                                            }
-                                        } catch (const std::exception & err) {
-                                            SLT_WRN(slot, "invalid context checkpoint: %s; reprocessing the prompt\n", err.what());
-                                            slot.prompt_clear();
-                                            slot.prompt_checkpoint_restored = false;
-                                            do_reset = true;
                                         }
-                                    }
 
-                                    if (do_reset) {
-                                        SLT_TRC(slot, "forcing full prompt re-processing due to lack of cache data (likely due to SWA or hybrid/recurrent memory, see %s)\n",
-                                                "https://github.com/ggml-org/llama.cpp/pull/13194#issuecomment-2868343055");
-                                        pos_next = 0;
-                                        n_past = 0;
+                                        if (do_reset) {
+                                            SLT_TRC(slot, "forcing full prompt re-processing due to lack of cache data (likely due to SWA or hybrid/recurrent memory, see %s)\n",
+                                                    "https://github.com/ggml-org/llama.cpp/pull/13194#issuecomment-2868343055");
+                                            pos_next = 0;
+                                            n_past = 0;
+                                        }
                                     }
                                 }
                             }
