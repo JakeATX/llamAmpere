@@ -3630,20 +3630,22 @@ common_init_result::common_init_result(common_params & params, bool model_only, 
 
     if (nano_ub_policy_ok && !nano_ub_env_invalid && cparams.ctx_type == LLAMA_CONTEXT_TYPE_DEFAULT && params.n_gpu_layers != 0 && llama_model_is_nano(model) &&
             llama_model_host_expert_bytes(model) > 0) {
-        // Permanent MoE cache reserve is now capped at 512 rows for single-GPU host-MoE (moe_boot_rows_cap), so
-        // keeping the dynamic ub ceiling at 2048/4096 costs 0 permanent decode VRAM while ub_fit_rows steps down
-        // automatically if temp scratch does not fit. Only apply explicit LLAMA_UB_CEILING lowering here;
-        // LLAMA_DEFAULTS=legacy restores the prior 1024 ceiling cut (unless LLAMA_NANO_UB_DEFAULT=0).
+        // Lifting the dynamic ub ceiling above 1024 only avoids permanent decode MoE cache loss when either
+        // moe_boot_rows_cap (--no-op-offload) or nano_b1_cap (LLAMA_NANO_B1_PREFILL=1) caps the permanent reserve
+        // at 512 rows. With default op-offload (or LLAMA_MOE_BOOT_ROWS_CAP=0 / LLAMA_DEFAULTS=legacy) without B1,
+        // keep the 1024 ceiling cut so ~5.8 GiB of decode expert cache is preserved (LLAMA_NANO_UB_DEFAULT=0 off).
         const char * nub = getenv("LLAMA_NANO_UB_DEFAULT");
         const bool nano_off = nub && nub[0] && atoi(nub) == 0; // exact rollback: the whole Nano post-load adjustment is off, ceilings included
         const char * nano_b1_env = getenv("LLAMA_NANO_B1_PREFILL");
         const bool nano_b1_on = cparams.op_offload && nano_b1_env && nano_b1_env[0] && atoi(nano_b1_env) != 0;
+        const char * moe_cap_env = getenv("LLAMA_MOE_BOOT_ROWS_CAP");
+        const bool moe_cap_off = moe_cap_env && moe_cap_env[0] && atoi(moe_cap_env) == 0;
         const int32_t uc_v = nano_ub_env();
         int32_t target = 0;
         if (!nano_off) {
             if (uc_v > 0) {
                 target = uc_v;
-            } else if (ggml_defaults_legacy() && !nano_b1_on) {
+            } else if ((ggml_defaults_legacy() || cparams.op_offload || moe_cap_off) && !nano_b1_on) {
                 target = 1024;
             }
         }
@@ -3659,14 +3661,18 @@ common_init_result::common_init_result(common_params & params, bool model_only, 
             const uint32_t old_ub = params.n_ubatch;
             params.n_ubatch  = target;
             cparams.n_ubatch = std::min<uint32_t>(cparams.n_ubatch, (uint32_t) target);
-            params.n_ubatch_cap_src = uc_v > 0 ? "LLAMA_UB_CEILING" : "Nano host experts (legacy)";
+            const char * cap_reason = uc_v > 0 ? "LLAMA_UB_CEILING"
+                    : (ggml_defaults_legacy() ? "legacy 1024 cap"
+                    : (cparams.op_offload ? "op-offload 1024 cap" : "boot-cap off 1024 cap"));
+            params.n_ubatch_cap_src = uc_v > 0 ? "LLAMA_UB_CEILING"
+                    : (ggml_defaults_legacy() ? "Nano host experts (legacy)" : "Nano host experts");
             if (!params.card_preset.empty()) {
                 const std::string from = " --ubatch-size " + std::to_string(old_ub);
                 const size_t pos = params.card_preset_flags.find(from);
                 if (pos != std::string::npos) { params.card_preset_flags.replace(pos, from.size(), " --ubatch-size " + std::to_string(target)); }
             }
             LOG_INF("%s: [NANOUB] Nano with host experts: dynamic ub ceiling %d (%s); LLAMA_NANO_UB_DEFAULT=0 restores the table\n", __func__,
-                    target, uc_v > 0 ? "LLAMA_UB_CEILING" : "legacy 1024 cap");
+                    target, cap_reason);
         }
     }
 

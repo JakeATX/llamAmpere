@@ -191,7 +191,7 @@ R"ARCHJSON(
       "name": "Mistral 5 NemoChonk (Nano, Flash)",
       "arch": ["nemochonk"],
       "ub": {"ladder": true, "ceiling_24g": 4096, "needs_ctx": false, "batch_24g": 0,
-             "why": "moe_boot_rows_cap keeps permanent MoE cache reserve at 512 rows while ub_fit_rows grows temp scratch to 2048/4096 (+55..+64% Gen4x8 prefill) and steps down cleanly if VRAM is tight; LLAMA_DEFAULTS=legacy restores prior 1024 cap"},
+             "why": "with --no-op-offload (moe_boot_rows_cap) or LLAMA_NANO_B1_PREFILL=1 (nano_b1_cap), permanent MoE cache reserve stays capped at 512 rows while dynamic ub runs up to 4096; default op-offload without B1 keeps the 1024 cap so decode expert cache is preserved"},
       "lean_prompt": {"24g": "auto", "small": "auto",
              "why": "auto = the engine's free-MiB rule"},
       "kv": {"type_k": "sjkvarn4", "type_v": "sjkvarn4", "why": "Jake 12-17: KV is SJ-KVaRN 4/4 on every NemoChonk target (indexer keys Q8_0 in code)"},

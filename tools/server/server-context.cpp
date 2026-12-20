@@ -12562,7 +12562,8 @@ private:
                             if (pos > 0 && pos < n_task && !ckpt_msg_has_existing(pos)) {
                                 const int hit_kind = (batch.size() % n_ubatch == 0) ? ckpt_plan_hit(pos, pos + n_ubatch) : -1;
                                 const bool end_or_tail = ckpt_msg_is_end_spot(pos) || ckpt_tail_spot(pos);
-                                if (hit_kind >= 0 && !end_or_tail && ckpt_in_call_plain(pos)) {
+                                const bool ckpt_plan_in_call_ok = model_tgt != nullptr && llama_model_is_nano(model_tgt) && ckpt_in_call_plain(pos);
+                                if (hit_kind >= 0 && !end_or_tail && ckpt_plan_in_call_ok) {
                                     batch.ckpt_spots.push_back((llama_pos) pos);
                                     batch.ckpt_branch.push_back(hit_kind <= 3);
                                     batch.ckpt_pinned.push_back(hit_kind == 0);

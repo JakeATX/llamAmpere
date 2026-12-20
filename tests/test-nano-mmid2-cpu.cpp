@@ -308,9 +308,9 @@ static int test_classifier_contract() {
         bad_ne11.x_nb2 = bad_ne11.x_nb1 * 2;
         CHECK(nano_mmid2_classify(bad_ne11, all_on, true) == NANO_MMID2_ROUTE_NONE, "ne11 != 1 && ne11 != n_ids rejected");
     }
-    CHECK(nano_mmid2_classify(make_valid_desc(GGML_TYPE_MXFP4, 384, 64, 64, 8, 1, true), all_on, true) == NANO_MMID2_ROUTE_NONE, "MXFP4 K=384 (nb=12 % 8 != 0) rejected");
-    CHECK(nano_mmid2_classify(make_valid_desc(GGML_TYPE_MXFP4, 2304, 64, 64, 8, 1, false), all_on, true) == NANO_MMID2_ROUTE_NONE, "MXFP4 large K=2304 (nb=72 % 16 != 0) rejected");
-    CHECK(nano_mmid2_classify(make_valid_desc(GGML_TYPE_AIF25_V3, 768, 40, 64, 8, 1, true), all_on, true) == NANO_MMID2_ROUTE_NONE, "AIF25 M % 16 != 0 rejected");
+    CHECK(nano_mmid2_classify(make_valid_desc(GGML_TYPE_MXFP4, 384, 64, 64, 8, 1, true), all_on, true) == NANO_MMID2_ROUTE_NONE, "MXFP4 K=384 (nb=12 %% 8 != 0) rejected");
+    CHECK(nano_mmid2_classify(make_valid_desc(GGML_TYPE_MXFP4, 2304, 64, 64, 8, 1, false), all_on, true) == NANO_MMID2_ROUTE_NONE, "MXFP4 large K=2304 (nb=72 %% 16 != 0) rejected");
+    CHECK(nano_mmid2_classify(make_valid_desc(GGML_TYPE_AIF25_V3, 768, 40, 64, 8, 1, true), all_on, true) == NANO_MMID2_ROUTE_NONE, "AIF25 M %% 16 != 0 rejected");
     CHECK(nano_mmid2_classify(make_valid_desc(GGML_TYPE_MXFP4, 4096, 1, 512, 10, 1, true), experimental, true) == NANO_MMID2_ROUTE_NONE, "indexed rows");
     CHECK(nano_mmid2_classify(make_valid_desc(GGML_TYPE_AIF25_V3, 768, 64, 64, 43, 3, true), experimental, true) == NANO_MMID2_ROUTE_NONE, "129 routes");
     const auto valid = make_valid_desc(GGML_TYPE_MXFP4, 768, 4096, 512, 10, 4, true);
