@@ -310,7 +310,8 @@ static __global__ void __launch_bounds__(SMQA_THREADS, 2) smqa_attn_kernel(
         // decode: warp w -> pick c0 + w
         {
             const int i = c0 + warp;
-            bool valid = i < end;
+            // sorted picks: deduplicate adjacent repeats (including across split boundaries) so each key counts once, matching masked FA
+            bool valid = i < end && (i == 0 || pk[i] != pk[i - 1]);
             float kf[8], vf[8];
 #pragma unroll
             for (int e = 0; e < 8; ++e) {

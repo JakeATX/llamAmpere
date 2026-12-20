@@ -112,6 +112,7 @@ struct Case {
     bool sink_span       = false; // Q8_0 view, 3 rows at nb1 = 512, S=1 cap=1, appended F16 sink: reads past the real span: zeros
     bool ring_wrap       = false; // S=B=0, cap=2, N=3, QPOS0=2, pick 0: position 0 is overwritten by 2: zeros
     bool big_qpos        = false; // QPOS0 = INT32_MAX, T=1, N=1: the causal bound must not overflow; pick 0 is valid
+    bool dup_picks       = false; // duplicate valid picks (including across split boundaries): each key must count once
     int  cap_override    = 0;
     int  rs_override     = 0;     // K/V row stride in bytes (default: the packed row)
 };
@@ -199,6 +200,9 @@ static int run_case(const Case & c, int seed) {
             int32_t * row = idx.data() + ((size_t) s*c.T + t)*c.topk;
             for (int i = 0; i < n; ++i) { row[i] = pool[i]; }
             row[c.topk - 1] = -1; row[c.topk - 2] = N_s[s] + 5; // never valid
+            if (c.dup_picks && n >= 4) {
+                for (int i = n / 2; i < n; ++i) { row[i] = row[i - n / 2]; } // duplicate half the picks so repeats straddle splits
+            }
             std::shuffle(row, row + c.topk, rng);
         }
     }
@@ -215,6 +219,7 @@ static int run_case(const Case & c, int seed) {
             const int32_t * row = idx.data() + ((size_t) s*c.T + t)*c.topk;
             for (int i = 0; i < c.topk; ++i) { if (ok && row[i] >= 0 && row[i] < limit) { picks.push_back(row[i]); } }
             std::sort(picks.begin(), picks.end());
+            picks.erase(std::unique(picks.begin(), picks.end()), picks.end());
             std::vector<std::vector<float>> K, V;
             for (int p : picks) {
                 std::vector<float> kr(D), vr(D);
@@ -283,9 +288,9 @@ static int run_case(const Case & c, int seed) {
     double worst = 0, scale = 1e-9;
     for (size_t i = 0; i < out.size(); ++i) { worst = std::max(worst, std::fabs((double) out[i] - ref[i])); scale = std::max(scale, std::fabs(ref[i])); }
     const bool pass = worst <= 2e-4*scale + 1e-7 && std::isfinite(worst);
-    std::printf("  T=%d ns=%d S=%d groups=%d ring=%d topk=%d nsplit=%d %s%s%s%s%s%s%s%s%s%s%s : max|err| %.3g (max |ref| %.3g) %s\n", c.T, c.ns, c.S, c.n_groups, c.n_ring, c.topk, c.nsplit,
+    std::printf("  T=%d ns=%d S=%d groups=%d ring=%d topk=%d nsplit=%d %s%s%s%s%s%s%s%s%s%s%s%s : max|err| %.3g (max |ref| %.3g) %s\n", c.T, c.ns, c.S, c.n_groups, c.n_ring, c.topk, c.nsplit,
         c.ring == GGML_TYPE_F16 ? "F16" : "Q8_0", c.f16_sink ? " f16sink" : "", c.ties ? " ties" : "", c.bad_table_entry ? " BAD-TABLE-ENTRY" : "",
-        c.short_table ? " SHORT-TABLE" : "", c.bad_group ? " BAD-G" : "", c.bad_format ? " BAD-FORMAT" : "", c.bad_rows ? " BAD-ROWS" : "", c.sink_span ? " SINK-SPAN" : "", c.ring_wrap ? " RING-WRAP" : "", c.big_qpos ? " BIG-QPOS" : "", worst, scale, pass ? "ok" : "FAIL");
+        c.short_table ? " SHORT-TABLE" : "", c.bad_group ? " BAD-G" : "", c.bad_format ? " BAD-FORMAT" : "", c.bad_rows ? " BAD-ROWS" : "", c.sink_span ? " SINK-SPAN" : "", c.ring_wrap ? " RING-WRAP" : "", c.big_qpos ? " BIG-QPOS" : "", c.dup_picks ? " DUP-PICKS" : "", worst, scale, pass ? "ok" : "FAIL");
     if (c.no_cap) { std::printf("    (no-cap case)\n"); }
     return pass ? 0 : 1;
 }
@@ -380,6 +385,10 @@ int main() {
         w.ring_wrap = true; w.cap_override = 2; fails += run_case(w, seed++);                       // N = 3 > B + cap = 2
         Case q = { 1, 1, 0, 0, 1, 64, 1, GGML_TYPE_F16, false, false };
         q.big_qpos = true; fails += run_case(q, seed++);                                            // QPOS0 = INT32_MAX
+        Case d1 = { 2, 1, 8, 2, 100, 64, 1, GGML_TYPE_Q8_0, true, false };
+        d1.dup_picks = true; fails += run_case(d1, seed++);                                         // duplicate picks, single split
+        Case d3 = { 1, 1, 8, 2, 100, 64, 3, GGML_TYPE_Q8_0, true, false };
+        d3.dup_picks = true; fails += run_case(d3, seed++);                                         // duplicate picks straddling 3 splits
     }
     std::printf("%s (%d failing)\n", fails ? "FAIL" : "PASS", fails);
     return fails ? 1 : 0;
