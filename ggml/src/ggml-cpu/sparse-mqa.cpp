@@ -109,6 +109,7 @@ extern "C" void ggml_compute_forward_sparse_mqa(const struct ggml_compute_params
             }
         }
         std::sort(picks.begin(), picks.end());
+        picks.erase(std::unique(picks.begin(), picks.end()), picks.end());
 
         std::fill(acc.begin(), acc.end(), 0.0f);
         std::fill(M.begin(), M.end(), -INFINITY);
