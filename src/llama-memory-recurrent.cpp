@@ -149,6 +149,17 @@ llama_memory_recurrent::llama_memory_recurrent(
                              hparams.ssm_d_state == 128 &&
                              hparams.ssm_n_group > 0 && hparams.ssm_d_inner == 64 * hparams.ssm_n_group &&
                              hparams.ssm_householder_count == 3 && hparams.ssm_d_conv == 4;
+        // [GDP-TAPEFOLD] spot guard: with rollback on (n_rs_seq > 0), a flush or a 1-plane
+        // fallback step between a verify decode and its seq_rm commits unverified tokens and the rollback is then
+        // refused (common_memory::seq_rm aborts). That happens with >1 sequence (find_slot flush(-1), cell swaps)
+        // and with verify batches wider than the tape (T > GGML_GDP_TAPE_MAX_TOK). Keep tapefold to the safe
+        // configurations until multi-seq relocation is redesigned.
+        if (this->gdp_tapefold && n_rs_seq > 0 &&
+                (n_seq_max != 1 || n_rs_seq + 1 > (uint32_t) GGML_GDP_TAPE_MAX_TOK)) {
+            LLAMA_LOG_WARN("%s: [GDP-TAPEFOLD] disabled: n_rs_seq %u with n_seq_max %u needs n_seq_max == 1 and n_rs_seq + 1 <= %d\n",
+                    __func__, n_rs_seq, n_seq_max, GGML_GDP_TAPE_MAX_TOK);
+            this->gdp_tapefold = false;
+        }
         if (this->gdp_tapefold) {
             this->gdn_replay    = false;
             this->rs_ring       = false;
@@ -460,9 +471,12 @@ llama_memory_recurrent::llama_memory_recurrent(
                 continue;
             }
             const auto & ly = model.layers[i];
-            if (ly.ssm_norm == nullptr || ly.ssm_dt_b == nullptr || ly.ssm_a == nullptr || ly.ssm_conv1d == nullptr) {
-                this->gdp_tapefold = false;
-                break;
+            if (ly.ssm_norm == nullptr || ly.ssm_dt_b == nullptr || ly.ssm_a == nullptr || ly.ssm_conv1d == nullptr ||
+                    ly.ssm_norm->type != GGML_TYPE_F32 || ly.ssm_dt_b->type != GGML_TYPE_F32 ||
+                    ly.ssm_a->type != GGML_TYPE_F32 || ly.ssm_conv1d->type != GGML_TYPE_F32) {
+                // s_l / r_l are already sized to 1 plane: falling back to the K-plane path here would index rows
+                // that do not exist, so refuse instead of silently disabling.
+                throw std::runtime_error("LLAMA_M5_GDP_TAPEFOLD=1: recurrent layer is missing F32 ssm_norm/ssm_dt_b/ssm_a/ssm_conv1d");
             }
             ggml_backend_tensor_get(ly.ssm_norm, tmp.data(),            0, (size_t) (Dv * H) * sizeof(float));
             ggml_backend_tensor_get(ly.ssm_dt_b, tmp.data() + Dv * H,   0, (size_t) H        * sizeof(float));
@@ -619,6 +633,11 @@ bool llama_memory_recurrent::lazy_sync_cells(bool include_ubatch, bool allow_unm
     for (const auto & fv : fast_verify) {
         if (fv.active) {
             mark(fv.cell);
+        }
+    }
+    for (const auto & tf : gdp_tf) {
+        if (tf.active) {
+            mark(tf.cell);
         }
     }
     if (include_ubatch) {
@@ -4467,7 +4486,7 @@ bool llama_memory_recurrent_context::is_gdp_tapefold_live() const {
         return false;
     }
     const auto & ub = ubatches[i_next];
-    if (!mem->is_gdp_tapefold_ubatch(ub)) {
+    if (!mem->is_gdp_tapefold_ubatch(ub) || tree1seq_live(&ub)) {
         return false;
     }
     // Guard against in-place cross-CTA read/write aliasing during multi-seq cell swaps or bystander moves:
