@@ -160,6 +160,15 @@ int main() {
         }
         CHECK(x.valid > 150);
     }
+    // A first-head stop still pays the draft overhead, but verifies just the anchor and has no accept callback.
+    {
+        common_spec_xbyte x(cfg);
+        CHECK(x.plan(3, 0, nullptr, nullptr, nullptr) == 3);
+        x.on_draft(0);
+        x.plan(3, 20000, nullptr, nullptr, nullptr);
+        CHECK(x.valid == 1 && x.S[0][1] == 1 && x.S[0][2] == 0);
+        CHECK(x.acc_d[1] == 0);
+    }
     if (g_fail == 0) {
         std::printf("test-spec-xbyte: OK\n");
     }

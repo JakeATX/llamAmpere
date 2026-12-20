@@ -5334,6 +5334,21 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
     }
 
     void draft(common_speculative_draft_params_vec & dparams) override {
+        if (!xbyte || !xb[0].pend || !dparams[0].drafting) {
+            return draft_mtp(dparams);
+        }
+
+        auto & dp = dparams[0];
+        const int32_t n_min = dp.n_min;
+        // fork: XBYTE can stop based on a sampled token. Discarding that prefix on n_min would bias p/q verification.
+        dp.n_min = 0;
+        draft_mtp(dparams);
+        dp.n_min = n_min;
+        // An empty draft gets no accept(), and restoring a draft checkpoint can overwrite n_last before verification.
+        xb[0].on_draft((int) dp.result->size());
+    }
+
+    void draft_mtp(common_speculative_draft_params_vec & dparams) {
         auto & ctx_dft = params.ctx_dft;
 
         common_batch_clear(batch);
@@ -5350,10 +5365,6 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
                 any_drafting = true;
                 break;
             }
-        }
-        if (xbyte && any_drafting && xb[0].pend) {
-            // fork: XBYTE can stop based on a sampled token. Discarding that prefix on n_min would bias p/q verification.
-            dparams[0].n_min = 0;
         }
         const bool pipestop_round = pipestop_on && !cdepth;
         const auto & ps_cfg = common_q4s_pipestop::cfg();
@@ -6821,8 +6832,9 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
         }
 
         if (xbyte && seq_id < (llama_seq_id) xb.size()) {
-            xb[seq_id].on_draft(n_last[seq_id]);
-            xb[seq_id].on_accept(n_accepted_real >= 0 ? n_accepted_real : n_accepted, is_other);
+            auto & x = xb[seq_id];
+            const bool changed = n_drafted_ctrl >= 0 && n_drafted_ctrl != x.drafted;
+            x.on_accept(n_accepted_real >= 0 ? n_accepted_real : n_accepted, is_other || changed);
         }
 
         // update the adaptive controller only when this implementation produced the
