@@ -10,6 +10,7 @@
 #include "quantize.cuh"
 #include "unary.cuh"
 #include "vecdotq.cuh"
+#include "mmvq-lowbit-vdr2.cuh"
 #include "q8a16.cuh"
 #include "q8p.cuh"
 #include "g15-q4u-s4.cuh"
@@ -412,6 +413,20 @@ static constexpr __device__ vec_dot_q_cuda_t get_vec_dot_q_cuda(ggml_type type) 
         case GGML_TYPE_IQ3_S:   return vec_dot_iq3_s_q8_1;
         default:                return nullptr;
     }
+}
+
+// fork: GGML_CUDA_MMVQ_LOWBIT_VDR2=1 runs the unfused Q2_K / Q3_K / Q6_K mul_mat_vec_q with upstream #30517's VDR 2 vec
+// dots (two ints per thread and step; faster, last bits differ from the default VDR 1). Default off.
+static constexpr __host__ __device__ bool mmvq_lowbit_vdr2_type(ggml_type type) {
+    return type == GGML_TYPE_Q2_K || type == GGML_TYPE_Q3_K || type == GGML_TYPE_Q6_K;
+}
+
+static bool ggml_cuda_mmvq_lowbit_vdr2() {
+    static const bool on = [] {
+        const char * e = getenv("GGML_CUDA_MMVQ_LOWBIT_VDR2");
+        return e != nullptr && atoi(e) != 0;
+    }();
+    return on;
 }
 
 static constexpr __host__ __device__ int get_vdr_mmvq(ggml_type type) {
@@ -1069,7 +1084,8 @@ static constexpr __host__ __device__ int calc_rows_per_block(ggml_type type, int
 }
 
 template <ggml_type type, int ncols_dst, bool has_fusion, bool small_k = false, bool halve_iters = false,
-          bool reuse_weights = false, bool nw1 = false, bool smem_grid = false, bool check_rows = true, int rows_override = 0>
+          bool reuse_weights = false, bool nw1 = false, bool smem_grid = false, bool check_rows = true, int rows_override = 0,
+          bool lowbit_vdr2 = false>
 static __device__ __forceinline__ void mul_mat_vec_q_body(
         const void * vx_ptr, const void * vy_ptr, const int32_t * ids_ptr, const ggml_cuda_mm_fusion_args_device & fusion, float * dst_ptr,
         const uint32_t ncols_x, const uint3 nchannels_y, const uint32_t stride_row_x, const uint32_t stride_col_y,
@@ -1089,7 +1105,9 @@ static __device__ __forceinline__ void mul_mat_vec_q_body(
     // PTQ1_0 verify widths (reuse path, ncols_dst >= 2) split each 128-weight block over 4 lanes
     // (VDR 1) so a lane unpacks a quarter block once and dots every column; width 1 keeps the
     // whole-block VDR 4 so K=5120 still takes the small-K launch shape (measured faster at T=1).
-    constexpr int vdr = (type == GGML_TYPE_PTQ1_0 && reuse_weights) ? 1 : get_vdr_mmvq(type);
+    // lowbit_vdr2 (GGML_CUDA_MMVQ_LOWBIT_VDR2): upstream #30517's VDR 2 Q2_K / Q3_K / Q6_K vec dots (mmvq-lowbit-vdr2.cuh)
+    static_assert(!lowbit_vdr2 || mmvq_lowbit_vdr2_type(type), "lowbit_vdr2 is for Q2_K / Q3_K / Q6_K");
+    constexpr int vdr = lowbit_vdr2 ? 2 : (type == GGML_TYPE_PTQ1_0 && reuse_weights) ? 1 : get_vdr_mmvq(type);
     constexpr mmvq_parameter_table_id table_id = get_device_table_id();
     constexpr int nwarps = calc_nwarps(type, ncols_dst, table_id, small_k, halve_iters, nw1);
     constexpr int rows_per_cuda_block = calc_rows_per_block(type, ncols_dst, table_id, small_k, nwarps, rows_override);
@@ -1143,6 +1161,12 @@ static __device__ __forceinline__ void mul_mat_vec_q_body(
             return vec_dot_iq2_xs_q8_1_impl((const uint2 *) grid_s, vbq, bq8, kbx_, iqs_);
         } else if constexpr (use_smem_grid && type == GGML_TYPE_IQ2_S) {
             return vec_dot_iq2_s_q8_1_impl((const uint2 *) grid_s, vbq, bq8, kbx_, iqs_);
+        } else if constexpr (lowbit_vdr2 && type == GGML_TYPE_Q2_K) {
+            return vec_dot_q2_K_q8_1_vdr2(vbq, bq8, kbx_, iqs_);
+        } else if constexpr (lowbit_vdr2 && type == GGML_TYPE_Q3_K) {
+            return vec_dot_q3_K_q8_1_vdr2(vbq, bq8, kbx_, iqs_);
+        } else if constexpr (lowbit_vdr2 && type == GGML_TYPE_Q6_K) {
+            return vec_dot_q6_K_q8_1_vdr2(vbq, bq8, kbx_, iqs_);
         } else {
             return vec_dot_q_cuda(vbq, bq8, kbx_, iqs_);
         }
@@ -1442,7 +1466,8 @@ static __device__ __forceinline__ void mul_mat_vec_q_body(
 }
 
 template <ggml_type type, int ncols_dst, bool has_fusion, bool small_k = false, bool halve_iters = false,
-          bool reuse_weights = false, bool nw1 = false, bool smem_grid = false, bool check_rows = true, int rows_override = 0>
+          bool reuse_weights = false, bool nw1 = false, bool smem_grid = false, bool check_rows = true, int rows_override = 0,
+          bool lowbit_vdr2 = false>
 __launch_bounds__(calc_nwarps(type, ncols_dst, get_device_table_id(), small_k, halve_iters, nw1)*ggml_cuda_get_physical_warp_size(), 1)
 static __global__ void mul_mat_vec_q(
         const void * vx_ptr, const void * vy_ptr, const int32_t * ids_ptr, const ggml_cuda_mm_fusion_args_device fusion, float * dst_ptr,
@@ -1451,7 +1476,8 @@ static __global__ void mul_mat_vec_q(
         const uint32_t stride_channel_y, const uint32_t stride_channel_dst, const uint3 sample_ratio,
         const uint32_t stride_sample_x, const uint32_t stride_sample_y, const uint32_t stride_sample_dst,
         const uint32_t nrows_x) {
-    mul_mat_vec_q_body<type, ncols_dst, has_fusion, small_k, halve_iters, reuse_weights, nw1, smem_grid, check_rows, rows_override>(
+    mul_mat_vec_q_body<type, ncols_dst, has_fusion, small_k, halve_iters, reuse_weights, nw1, smem_grid, check_rows, rows_override,
+        lowbit_vdr2>(
         vx_ptr, vy_ptr, ids_ptr, fusion, dst_ptr, ncols_x, nchannels_y, stride_row_x, stride_col_y, stride_col_dst,
         channel_ratio, stride_channel_x, stride_channel_y, stride_channel_dst, sample_ratio,
         stride_sample_x, stride_sample_y, stride_sample_dst, nrows_x, blockIdx.x);
@@ -2025,6 +2051,15 @@ static void mul_mat_vec_q_switch_fusion(
                                type == GGML_TYPE_Q5_0   ? ggml_cuda_sm86_q5_0_reuse() : ggml_cuda_sm86_exact_reuse();
             if (cc == 860 && reuse) {
                 ggml_cuda_kernel_launch(mul_mat_vec_q<type, c_ncols_dst, false, small_k, halve_iters, true, nw1, false, check_rows, rows_override>, launch_params,
+                    vx, vy, ids, fusion, dst, ncols_x, nchannels_y, stride_row_x, stride_col_y, stride_col_dst,
+                    channel_ratio, stride_channel_x, stride_channel_y, stride_channel_dst,
+                    sample_ratio, stride_sample_x, stride_sample_y, stride_sample_dst, nrows_x);
+                return;
+            }
+        }
+        if constexpr (mmvq_lowbit_vdr2_type(type)) {
+            if (ggml_cuda_mmvq_lowbit_vdr2()) {
+                ggml_cuda_kernel_launch(mul_mat_vec_q<type, c_ncols_dst, false, small_k, halve_iters, false, nw1, false, check_rows, rows_override, true>, launch_params,
                     vx, vy, ids, fusion, dst, ncols_x, nchannels_y, stride_row_x, stride_col_y, stride_col_dst,
                     channel_ratio, stride_channel_x, stride_channel_y, stride_channel_dst,
                     sample_ratio, stride_sample_x, stride_sample_y, stride_sample_dst, nrows_x);
