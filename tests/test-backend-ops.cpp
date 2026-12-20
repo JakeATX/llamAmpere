@@ -22119,6 +22119,26 @@ struct test_nano_mmid2 : public test_mul_mat_id {
         init_mul_mat_id_ids(ctx, n_mats, false);
     }
 
+    bool env_allows_route() const {
+        auto env_bool = [](const char * name, bool def_v) -> bool {
+            const char * s = getenv(name);
+            return (s == nullptr || s[0] == '\0') ? def_v : (atoi(s) != 0);
+        };
+        const bool is_aif       = is_aif25_v3_family(type_a);
+        const bool env_master   = env_bool("LLAMA_NANO_MMID2", false);
+        const bool env_sub      = is_aif ? env_bool("LLAMA_NANO_MMID2_AIF25", true) : env_bool("LLAMA_NANO_MMID2_MXFP4", true);
+        const bool aif_disabled = is_aif && !env_bool("GGML_CUDA_AIF25_V3", true);
+        const bool env_large    = env_bool("LLAMA_NANO_MMID2_LARGE", false);
+        const char * max_s      = getenv("LLAMA_NANO_MMID2_AIF25_MAX_N");
+        const int aif_max_n     = (max_s == nullptr || max_s[0] == '\0') ? 5 : std::max(0, std::min(8, atoi(max_s)));
+        const bool is_large     = expected_fire_idx == 2 || expected_fire_idx == 3 ||
+                                  expected_fire_idx == 6 || expected_fire_idx == 7;
+        const bool is_aif_small = expected_fire_idx == 4 || expected_fire_idx == 5;
+        const bool is_prod_down = bank != layout::fixture && !b;
+        return expected_fire_idx >= 0 && env_master && env_sub && !aif_disabled &&
+               ((!is_large && !is_prod_down) || env_large) && (!is_aif_small || n <= aif_max_n);
+    }
+
     bool eval_perf(ggml_backend_t backend, const char * filter, printer * output) override {
         if (!getenv("GGML_TEST_NANO_MMID2_EXPECT")) {
             return test_case::eval_perf(backend, filter, output);
@@ -22137,8 +22157,7 @@ struct test_nano_mmid2 : public test_mul_mat_id {
         }
         // The first launch warms up a single node. Require evidence from the repeated graph too.
         const uint64_t total = fires(backend, -1);
-        const char * master = getenv("LLAMA_NANO_MMID2");
-        const bool engage = master && atoi(master) != 0 && expected_fire_idx >= 0;
+        const bool engage = env_allows_route();
         if (engage ? (total <= 1 || total != fires(backend, expected_fire_idx)) : total != 0) {
             return false;
         }
@@ -22187,19 +22206,13 @@ struct test_nano_mmid2 : public test_mul_mat_id {
             return false;
         }
 
-        auto env_bool = [](const char * name, bool def_v) -> bool {
-            const char * s = getenv(name);
-            return (s == nullptr || s[0] == '\0') ? def_v : (atoi(s) != 0);
-        };
         const bool is_aif       = is_aif25_v3_family(type_a);
-        const bool env_master   = env_bool("LLAMA_NANO_MMID2", false);
-        const bool env_sub      = is_aif ? env_bool("LLAMA_NANO_MMID2_AIF25", true) : env_bool("LLAMA_NANO_MMID2_MXFP4", true);
-        const bool aif_disabled = is_aif && !env_bool("GGML_CUDA_AIF25_V3", true);
+        const bool aif_disabled = is_aif && !(getenv("GGML_CUDA_AIF25_V3") == nullptr || getenv("GGML_CUDA_AIF25_V3")[0] == '\0' || atoi(getenv("GGML_CUDA_AIF25_V3")) != 0);
 
         // 1. Check the env-driven initial evaluation just completed by eval().
         const uint64_t env_total = fire_fn(backend, -1);
         const uint64_t env_exp   = (expected_fire_idx >= 0) ? fire_fn(backend, expected_fire_idx) : 0;
-        const bool expect_env_fire = bank != layout::fixture && capable && (expected_fire_idx >= 0) && env_master && env_sub && !aif_disabled;
+        const bool expect_env_fire = bank != layout::fixture && capable && env_allows_route();
         if (expect_env_fire) {
             if (env_exp < 1 || env_total != env_exp) {
                 printf("[NANO_MMID2] env-on fire mismatch: expected idx=%d >=1, got idx=%llu total=%llu ",

@@ -1,7 +1,8 @@
 // =================================================================================================
 // LLAMA_NANO_MMID2: sm_86 routed-expert MUL_MAT_ID decode kernels
 //   Target types: GGML_TYPE_MXFP4, GGML_TYPE_AIF25_V3 (SPAN=256), GGML_TYPE_AIF25_V3_128 (SPAN=128)
-//   MXFP4 uses N = 1..7, AIF25 uses N = 1..8. Other widths use stock dispatch.
+//   MXFP4 uses N = 1..7, AIF25 defaults to small-K N = 1..5 (LLAMA_NANO_MMID2_LARGE=1 and
+//   LLAMA_NANO_MMID2_AIF25_MAX_N=8 unlock full coverage). Other shapes/widths use stock dispatch.
 //   Default OFF (LLAMA_NANO_MMID2=1 enables).
 //   CUDA-graph capture safe: zero host sync, zero global scratch allocations, zero mallocs.
 // =================================================================================================
@@ -36,6 +37,26 @@ static bool nano_mmid2_env_aif25() {
     return on;
 }
 
+static bool nano_mmid2_env_large() {
+    static const bool on = nano_mmid2_parse_bool_env(std::getenv("LLAMA_NANO_MMID2_LARGE"), false);
+    return on;
+}
+
+static int nano_mmid2_env_aif25_max_n() {
+    static const int max_n = [] {
+        const char * val = std::getenv("LLAMA_NANO_MMID2_AIF25_MAX_N");
+        if (val == nullptr || val[0] == '\0') {
+            return NANO_MMID2_AIF25_SMALL_MAX_TOK;
+        }
+        const int parsed = std::atoi(val);
+        if (parsed <= 0) {
+            return 0;
+        }
+        return std::min<int>(parsed, NANO_MMID2_MAX_TOK);
+    }();
+    return max_n;
+}
+
 static bool nano_mmid2_aif25_global_on() {
     static const bool on = nano_mmid2_parse_bool_env(std::getenv("GGML_CUDA_AIF25_V3"), true);
     return on;
@@ -65,13 +86,16 @@ static nano_mmid2_desc nano_mmid2_make_desc(const ggml_tensor * dst) {
 static nano_mmid2_policy nano_mmid2_current_policy(int cc, int force) {
     const int mxfp4_max_tok = std::min<int>(NANO_MMID2_MAX_TOK, get_mmvq_mmid_max_batch(GGML_TYPE_MXFP4, cc));
     if (force > 0) {
-        return { true, true, nano_mmid2_aif25_global_on(), mxfp4_max_tok, force == 2 };
+        return { true, true, nano_mmid2_aif25_global_on(), mxfp4_max_tok, force == 2, true, NANO_MMID2_MAX_TOK };
     }
     return {
         nano_mmid2_env_mxfp4(),
         nano_mmid2_env_aif25(),
         nano_mmid2_aif25_global_on(),
         mxfp4_max_tok,
+        false,
+        nano_mmid2_env_large(),
+        nano_mmid2_env_aif25_max_n(),
     };
 }
 

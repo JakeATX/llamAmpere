@@ -7,12 +7,13 @@ out=${3:?expected new output directory}
 mkdir "$out"
 export LC_ALL=C GGML_TEST_SEED=17 LLAMA_NANO_MMID2=1 GGML_TEST_NANO_MMID2_EXPECT=1
 unset GGML_CUDA_DISABLE_GRAPHS GGML_TEST_REQUIRE_GRAPH_REPLAY GGML_TEST_DUMP_HASH
-unset GGML_CUDA_PATH_LOG GGML_CUDA_GRAPH_LOG LLAMA_NANO_MMID2_MXFP4 LLAMA_NANO_MMID2_AIF25
+unset GGML_CUDA_PATH_LOG GGML_CUDA_GRAPH_LOG LLAMA_NANO_MMID2_MXFP4 LLAMA_NANO_MMID2_AIF25 LLAMA_NANO_MMID2_LARGE LLAMA_NANO_MMID2_AIF25_MAX_N
 suite=("$bin/test-backend-ops" test -b CUDA0 -o NANO_MMID2)
 
 case "$gate" in
 identity)
     "$bin/test-nano-mmid2-cpu"
+    export LLAMA_NANO_MMID2_LARGE=1 LLAMA_NANO_MMID2_AIF25_MAX_N=8
     export GGML_TEST_DUMP_HASH=1 GGML_CUDA_GRAPH_LOG=1 GGML_CUDA_GRAPH_WARMUP=2 GGML_TEST_REQUIRE_GRAPH_REPLAY=1
     for seed in 1 17 1234; do
         for cfg in 011 111 110 101 100; do
@@ -56,6 +57,7 @@ mixed)
     test "$(grep -c 'NM2CHECK env=0 forced=0 unsupported=1 ' "$out/mixed.log")" -eq 54
     ;;
 sanitize)
+    export LLAMA_NANO_MMID2_LARGE=1 LLAMA_NANO_MMID2_AIF25_MAX_N=8
     export GGML_TEST_DUMP_HASH=1 GGML_CUDA_GRAPH_WARMUP=2
     for tool in memcheck racecheck synccheck initcheck; do
         GGML_CUDA_DISABLE_GRAPHS=1 compute-sanitizer --tool "$tool" --error-exitcode 99 "${suite[@]}" -j 1 > "$out/$tool.log" 2>&1
@@ -86,12 +88,22 @@ onegraph)
         for dims in 768,4096 4096,768; do
             for n in {1..8}; do
                 family=nano-mmid2
-                if [[ $type == mxfp4 && $n == 8 ]]; then family=mmq-id; fi
+                if [[ $dims == 4096,768 ]]; then
+                    family=aif25-v3
+                    if [[ $type == mxfp4 ]]; then family=mmvq-id; fi
+                    if [[ $type == mxfp4 && $n == 8 ]]; then family=mmq-id; fi
+                elif [[ $type == mxfp4 && $n == 8 ]]; then
+                    family=mmq-id
+                elif [[ $type == aif25_v3 && $n -ge 6 ]]; then
+                    family=aif25-v3
+                fi
                 grep -Eq "PATHFAM fam=$family op=mul_mat_id type=$type .* nx=$n tensor=moe_cache[.].* ne=$dims," "$out/on.log"
             done
         done
     done
     if grep -q 'PATHFAM fam=nano-mmid2 .*type=mxfp4 .* nx=8 ' "$out/on.log"; then exit 1; fi
+    if grep -q 'PATHFAM fam=nano-mmid2 .*type=aif25_v3 .* nx=[678] ' "$out/on.log"; then exit 1; fi
+    if grep -q 'PATHFAM fam=nano-mmid2 .* ne=4096,768,' "$out/on.log"; then exit 1; fi
     ;;
 perf)
     # Repeated nodes share one input pointer. Charge stock for preparing each independent activation.
@@ -106,7 +118,7 @@ perf)
             test "$(wc -l < "$file.routes")" -eq 32
             test "$(grep -Ec 'MUL_MAT_ID\(.* [1-9][0-9]* runs - +[0-9]+[.][0-9]+ us/run' "$file.log")" -eq 32
             test "$(grep -c '^NM2PERF ' "$file.err")" -eq 32
-            test "$(awk '/^NM2PERF engaged=1 / { n++ } END { print n+0 }' "$file.err")" -eq "$((30 * flag))"
+            test "$(awk '/^NM2PERF engaged=1 / { n++ } END { print n+0 }' "$file.err")" -eq "$((12 * flag))"
             cmp "$out/1-1-0.routes" "$file.routes"
         done
     done

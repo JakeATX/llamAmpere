@@ -13,9 +13,11 @@ bool ggml_cuda_nano_mmid2_try(ggml_backend_cuda_context & ctx, ggml_tensor * dst
 #endif
 
 // Runtime switches (all gated behind master LLAMA_NANO_MMID2=1, default 0):
-//   LLAMA_NANO_MMID2=0|1       : master enable (default 0)
-//   LLAMA_NANO_MMID2_MXFP4=0|1 : isolate MXFP4 routed-expert kernels (default = master)
-//   LLAMA_NANO_MMID2_AIF25=0|1 : isolate AIF25_V3 / AIF25_V3_128 routed-expert kernels (default = master)
+//   LLAMA_NANO_MMID2=0|1           : master enable (default 0)
+//   LLAMA_NANO_MMID2_MXFP4=0|1     : isolate MXFP4 routed-expert kernels (default = master)
+//   LLAMA_NANO_MMID2_AIF25=0|1     : isolate AIF25_V3 / AIF25_V3_128 routed-expert kernels (default = master)
+//   LLAMA_NANO_MMID2_LARGE=0|1     : enable large-K (DOWN) kernels (default 0; regressed vs stock on sm_86)
+//   LLAMA_NANO_MMID2_AIF25_MAX_N=n : max tokens (0..8) for AIF25 small-K (UP) kernels (default 5)
 //
 // Fire counter indices (ggml_cuda_nano_mmid2_fire_count):
 //   0 = mxfp4_small_t1   1 = mxfp4_small_tn   2 = mxfp4_large_t1   3 = mxfp4_large_tn

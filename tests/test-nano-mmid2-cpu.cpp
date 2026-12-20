@@ -212,10 +212,13 @@ static nano_mmid2_desc make_valid_desc(ggml_type wt, int64_t K, int64_t M, int64
 }
 
 static int test_classifier_contract() {
-    const nano_mmid2_policy all_on   = { true, true, true,  NANO_MMID2_MXFP4_MAX_TOK_SM86 };
-    const nano_mmid2_policy only_mx  = { true, false, true, NANO_MMID2_MXFP4_MAX_TOK_SM86 };
-    const nano_mmid2_policy only_aif = { false, true, true, NANO_MMID2_MXFP4_MAX_TOK_SM86 };
-    const nano_mmid2_policy aif_off  = { true, true, false, NANO_MMID2_MXFP4_MAX_TOK_SM86 };
+    const nano_mmid2_policy all_on   = { true, true, true,  NANO_MMID2_MXFP4_MAX_TOK_SM86, false, true, NANO_MMID2_MAX_TOK };
+    const nano_mmid2_policy only_mx  = { true, false, true, NANO_MMID2_MXFP4_MAX_TOK_SM86, false, true, NANO_MMID2_MAX_TOK };
+    const nano_mmid2_policy only_aif = { false, true, true, NANO_MMID2_MXFP4_MAX_TOK_SM86, false, true, NANO_MMID2_MAX_TOK };
+    const nano_mmid2_policy aif_off  = { true, true, false, NANO_MMID2_MXFP4_MAX_TOK_SM86, false, true, NANO_MMID2_MAX_TOK };
+    const nano_mmid2_policy up_only  = { true, true, true,  NANO_MMID2_MXFP4_MAX_TOK_SM86 };
+    const nano_mmid2_policy aif_n0   = { true, true, true,  NANO_MMID2_MXFP4_MAX_TOK_SM86, false, false, 0 };
+    const nano_mmid2_policy lg_cap5  = { true, true, true,  NANO_MMID2_MXFP4_MAX_TOK_SM86, false, true,  5 };
 
     auto experimental = all_on;
     experimental.test_shapes = true;
@@ -240,6 +243,34 @@ static int test_classifier_contract() {
     CHECK(nano_mmid2_classify(make_valid_desc(GGML_TYPE_AIF25_V3, 768, 4096, 512, 10, 1, true),  only_mx,  true) == NANO_MMID2_ROUTE_NONE, "aif25 disabled");
     CHECK(nano_mmid2_classify(make_valid_desc(GGML_TYPE_AIF25_V3, 768, 4096, 512, 10, 1, true),  aif_off,  true) == NANO_MMID2_ROUTE_NONE, "aif25 master off");
     CHECK(nano_mmid2_classify(make_valid_desc(GGML_TYPE_MXFP4,    768, 4096, 512, 10, 1, true),  aif_off,  true) == NANO_MMID2_ROUTE_MXFP4_SMALL_T1, "mxfp4 unaffected by aif25 master off");
+
+    // Default UP-only policy: allow_large=false, aif25_small_max_tok=5
+    CHECK(up_only.allow_large == false, "default allow_large must be false");
+    CHECK(up_only.aif25_small_max_tok == 5, "default aif25_small_max_tok must be 5");
+    CHECK(nano_mmid2_classify(make_valid_desc(GGML_TYPE_MXFP4, 768, 4096, 512, 10, 1, true), up_only, true) == NANO_MMID2_ROUTE_MXFP4_SMALL_T1, "up_only mxfp4 n=1");
+    CHECK(nano_mmid2_classify(make_valid_desc(GGML_TYPE_MXFP4, 768, 4096, 512, 10, 7, true), up_only, true) == NANO_MMID2_ROUTE_MXFP4_SMALL_TN, "up_only mxfp4 n=7");
+    CHECK(nano_mmid2_classify(make_valid_desc(GGML_TYPE_MXFP4, 768, 4096, 512, 10, 8, true), up_only, true) == NANO_MMID2_ROUTE_NONE, "up_only mxfp4 n=8");
+    for (ggml_type type : { GGML_TYPE_AIF25_V3, GGML_TYPE_AIF25_V3_128 }) {
+        CHECK(nano_mmid2_classify(make_valid_desc(type, 768, 4096, 512, 10, 1, true), up_only, true) == NANO_MMID2_ROUTE_AIF25_SMALL_T1, "up_only aif25 n=1");
+        CHECK(nano_mmid2_classify(make_valid_desc(type, 768, 4096, 512, 10, 5, true), up_only, true) == NANO_MMID2_ROUTE_AIF25_SMALL_TN, "up_only aif25 n=5");
+        for (int n = 6; n <= 8; ++n) {
+            CHECK(nano_mmid2_classify(make_valid_desc(type, 768, 4096, 512, 10, n, true), up_only, true) == NANO_MMID2_ROUTE_NONE, "up_only aif25 n=%d must fall back", n);
+        }
+        CHECK(nano_mmid2_classify(make_valid_desc(type, 768, 4096, 512, 10, 1, true), aif_n0, true) == NANO_MMID2_ROUTE_NONE, "aif25_max_n=0 disables aif25 small");
+    }
+    for (ggml_type type : { GGML_TYPE_MXFP4, GGML_TYPE_AIF25_V3, GGML_TYPE_AIF25_V3_128 }) {
+        CHECK(nano_mmid2_classify(make_valid_desc(type, 4096, 768, 512, 10, 1, false), up_only, true) == NANO_MMID2_ROUTE_NONE, "up_only large n=1 must fall back");
+        CHECK(nano_mmid2_classify(make_valid_desc(type, 4096, 768, 512, 10, 4, false), up_only, true) == NANO_MMID2_ROUTE_NONE, "up_only large n=4 must fall back");
+        // 1:3 split-card DOWN (K=1024 hits small-K geometry) is also gated off under default UP-only policy.
+        auto down1k = make_valid_desc(type, 1024, 768, 384, 10, 1, false);
+        down1k.bucket = true;
+        CHECK(nano_mmid2_classify(down1k, up_only, true) == NANO_MMID2_ROUTE_NONE, "up_only split down K=1024 must fall back");
+        CHECK(nano_mmid2_classify(down1k, all_on,  true) != NANO_MMID2_ROUTE_NONE, "all_on split down K=1024 allowed");
+    }
+    CHECK(nano_mmid2_classify(make_valid_desc(GGML_TYPE_MXFP4, 768, 4096, 512, 10, 1, true), aif_n0, true) == NANO_MMID2_ROUTE_MXFP4_SMALL_T1, "aif25_max_n=0 leaves mxfp4 on");
+    CHECK(nano_mmid2_classify(make_valid_desc(GGML_TYPE_AIF25_V3, 4096, 768, 512, 10, 8, false), lg_cap5, true) == NANO_MMID2_ROUTE_AIF25_LARGE_TN, "allow_large ignores small_max_tok");
+    CHECK(nano_mmid2_classify(make_valid_desc(GGML_TYPE_AIF25_V3, 768, 4096, 512, 10, 5, true), lg_cap5, true) == NANO_MMID2_ROUTE_AIF25_SMALL_TN, "lg_cap5 aif25 small n=5 ok");
+    CHECK(nano_mmid2_classify(make_valid_desc(GGML_TYPE_AIF25_V3, 768, 4096, 512, 10, 6, true), lg_cap5, true) == NANO_MMID2_ROUTE_NONE, "lg_cap5 aif25 small n=6 falls back");
 
     for (ggml_type type : { GGML_TYPE_MXFP4, GGML_TYPE_AIF25_V3, GGML_TYPE_AIF25_V3_128 }) {
         for (int ffn : { 1024, 2048, 3072, 4096 }) {
@@ -310,7 +341,7 @@ static int test_classifier_contract() {
 // 3b. Real GGML tensor metadata classifier test (proves real as->nb[0] == 82 / 42 engages AIF25)
 // =================================================================================================
 static int test_classifier_real_ggml_tensors() {
-    const nano_mmid2_policy all_on = { true, true, true, NANO_MMID2_MXFP4_MAX_TOK_SM86 };
+    const nano_mmid2_policy all_on = { true, true, true, NANO_MMID2_MXFP4_MAX_TOK_SM86, false, true, NANO_MMID2_MAX_TOK };
     struct tc {
         ggml_type wt;
         int64_t   K, M, n_exp, n_ids, n_tok;

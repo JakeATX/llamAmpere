@@ -13,8 +13,9 @@
 #include <cstdlib>
 #include <cstring>
 
-static constexpr int NANO_MMID2_MAX_TOK         = 8;
-static constexpr int NANO_MMID2_MXFP4_MAX_TOK_SM86 = 7; // matches get_mmvq_mmid_max_batch(MXFP4, sm_86)
+static constexpr int NANO_MMID2_MAX_TOK             = 8;
+static constexpr int NANO_MMID2_MXFP4_MAX_TOK_SM86  = 7; // matches get_mmvq_mmid_max_batch(MXFP4, sm_86)
+static constexpr int NANO_MMID2_AIF25_SMALL_MAX_TOK = 5; // default UP cutoff; n=6..8 regressed vs stock on sm_86
 static constexpr int NANO_MMID2_MAX_ROUTES      = 128;
 static constexpr int NANO_MMID2_NUM_FIRES       = 8;
 
@@ -90,6 +91,8 @@ struct nano_mmid2_policy {
     bool aif25_master_on;
     int  mxfp4_max_tok; // <= get_mmvq_mmid_max_batch(GGML_TYPE_MXFP4, cc); e.g. 7 on sm_86
     bool test_shapes = false;
+    bool allow_large = false; // default OFF: large-K (DOWN) regressed vs stock on sm_86
+    int  aif25_small_max_tok = NANO_MMID2_AIF25_SMALL_MAX_TOK;
 };
 
 static inline nano_mmid2_desc nano_mmid2_desc_from_tensor(const ggml_tensor * dst, bool w_is_host) {
@@ -182,7 +185,8 @@ static inline enum nano_mmid2_route nano_mmid2_classify(
         const int64_t ffn = up ? d.M : d.K;
         const bool bank = d.n_exp == 512 || d.cache_bank || (d.bucket && d.n_exp < 512);
         if (!d.nano || d.n_ids != 10 || !bank || (!up && !down) ||
-                (ffn != 4096 && ffn != 2048 && ffn != 1024 && ffn != 3072)) {
+                (ffn != 4096 && ffn != 2048 && ffn != 1024 && ffn != 3072) ||
+                (down && !pol.allow_large)) {
             return NANO_MMID2_ROUTE_NONE;
         }
     }
@@ -225,6 +229,9 @@ static inline enum nano_mmid2_route nano_mmid2_classify(
         }
         // Large-K path: K >= 2048, K % 512 == 0 (nb >= 64, nb % 16 == 0 -> row_bytes % 16 == 0, any M)
         if (nb >= NANO_MXFP4_LG_MIN_NB && (nb % 16) == 0) {
+            if (!pol.allow_large) {
+                return NANO_MMID2_ROUTE_NONE;
+            }
             return d.n_tok == 1 ? NANO_MMID2_ROUTE_MXFP4_LARGE_T1 : NANO_MMID2_ROUTE_MXFP4_LARGE_TN;
         }
         return NANO_MMID2_ROUTE_NONE;
@@ -260,10 +267,16 @@ static inline enum nano_mmid2_route nano_mmid2_classify(
         const int64_t nch = d.K / AIF25_V3_CHUNK_K;
         // Small-K path: nch in {4, 6, 8} (e.g. K=512, 768, 1024; 1 warp per chunk, multi-slab up to 4)
         if (nch == 4 || nch == 6 || nch == 8) {
+            if (pol.aif25_small_max_tok <= 0 || d.n_tok > pol.aif25_small_max_tok) {
+                return NANO_MMID2_ROUTE_NONE;
+            }
             return d.n_tok == 1 ? NANO_MMID2_ROUTE_AIF25_SMALL_T1 : NANO_MMID2_ROUTE_AIF25_SMALL_TN;
         }
         // Large-K path: nch >= 16 (e.g. K=2048, 3072, 4096, 6144, 8192; 8-warp WHT-overlapped + exact 3-chain reduction)
         if (nch >= 16) {
+            if (!pol.allow_large) {
+                return NANO_MMID2_ROUTE_NONE;
+            }
             return d.n_tok == 1 ? NANO_MMID2_ROUTE_AIF25_LARGE_T1 : NANO_MMID2_ROUTE_AIF25_LARGE_TN;
         }
         return NANO_MMID2_ROUTE_NONE;
