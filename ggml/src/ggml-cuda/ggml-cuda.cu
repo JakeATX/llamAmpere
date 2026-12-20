@@ -220,6 +220,7 @@
 #include "ggml-cuda/dspine-ops.cuh"
 #include "ggml-cuda/keep-warm.cuh"
 #include "ggml-cuda/mmq-few-exact.cuh"
+#include "ggml-cuda/hc-fuse.cuh"
 #include "ggml.h"
 
 #include <algorithm>
@@ -20513,6 +20514,12 @@ static int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph 
     if (ggml_cuda_fusion_disabled()) {
         return 0;
     }
+    if (cgraph->nodes[i]->op == GGML_OP_MUL_MAT && ggml_cuda_hc_fuse_enabled()) {
+        const int n_hc = ggml_cuda_try_fuse_hc(*cuda_ctx, cgraph, i);
+        if (n_hc > 0) {
+            return n_hc;
+        }
+    }
     {
         const int n_ink = ggml_cuda_try_fuse_inkglue(cuda_ctx, cgraph, i);
         if (n_ink > 0) {
@@ -24652,6 +24659,12 @@ static bool ggml_cuda_graph_evaluate_and_capture(
                             lid_gather_skip, gdn_state_read_skip, gdn_direct_skip, conv_ring_skip,
                             ink_pfconv_plan, head_topk_plan, pf_on);
                 }
+                // [NANO-HC-FUSE] fast custom 3x3 HC stream mix (GGML_CUDA_NANO_HC_FUSE=1, default off)
+                if (!ok && node->op == GGML_OP_MUL_MAT && !head2_nofuse && !ggml_cuda_fusion_disabled() &&
+                        !is_concurrent_event_active && cuda_ctx->curr_stream_no == 0 &&
+                        ggml_cuda_hc_fuse_enabled()) {
+                    ok = ggml_cuda_try_hc_mix(*cuda_ctx, node);
+                }
                 int qgf_skip = 0;
                 if (!ok) {
                     ggml_cuda_q4_qsa_gate_fuse_scope qgf_scope;
@@ -25621,6 +25634,10 @@ static void ggml_backend_cuda_graph_optimize(ggml_backend_t backend, ggml_cgraph
                 i += n;
             }
         }
+    }
+
+    if (!disable_fusion && ggml_cuda_hc_fuse_enabled()) {
+        ggml_cuda_hc_fuse_add_alloc_deps(cgraph, params);
     }
 
     if (!disable_fusion) {
@@ -27544,6 +27561,26 @@ int64_t ggml_backend_cuda_fusion_count(ggml_backend_t backend, const char * name
     }
     if (strcmp(name, "m5_ai8h_vgroup") == 0) {   // [M5-RES] AI8H verify groups launched by THIS backend context
         return ctx->fusion_stats.m5_ai8h_vgroup;
+    }
+    if (strcmp(name, "hc_fuse_wmrn") == 0) {
+        return ctx->fusion_stats.hc_fuse_wmrn;
+    }
+    if (strcmp(name, "hc_fuse_wrn") == 0) {
+        return ctx->fusion_stats.hc_fuse_wrn;
+    }
+    if (strcmp(name, "hc_fuse_rn") == 0) {
+        return ctx->fusion_stats.hc_fuse_rn;
+    }
+    if (strcmp(name, "hc_fuse_wa") == 0) {
+        return ctx->fusion_stats.hc_fuse_wa;
+    }
+    if (strcmp(name, "hc_fuse_mix") == 0) {
+        return ctx->fusion_stats.hc_fuse_mix;
+    }
+    if (strcmp(name, "hc_fuse_total") == 0) {
+        return ctx->fusion_stats.hc_fuse_wmrn + ctx->fusion_stats.hc_fuse_wrn +
+               ctx->fusion_stats.hc_fuse_rn   + ctx->fusion_stats.hc_fuse_wa  +
+               ctx->fusion_stats.hc_fuse_mix;
     }
     if (strcmp(name, "elem_chain") == 0) {
         return ctx->fusion_stats.elem_chain;
