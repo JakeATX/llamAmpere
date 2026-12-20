@@ -180,19 +180,25 @@ static void launch_candidate(
     mmid_mxfp4_down::k_quant_q8_1<<<q_grid, 256, 0, stream>>>(
         d_X, d_ids, d_qs, d_d, nb, n_exp, n_ids, ne11, x_s1, x_s2, ids_stride);
 
-    const dim3 g_grid((unsigned) ((M + 7) / 8), (unsigned) n_routes);
     if (n_tok == 1) {
-        mmid_mxfp4_down::k_gemv<1><<<g_grid, 128, 0, stream>>>(
-            d_W, d_qs, d_d, d_ids, d_Y, M, nb, n_exp, n_ids, n_tok, ne11, w_nb2, y_s1, y_s2, ids_stride);
-    } else if (n_tok == 2) {
-        mmid_mxfp4_down::k_gemv<2><<<g_grid, 128, 0, stream>>>(
-            d_W, d_qs, d_d, d_ids, d_Y, M, nb, n_exp, n_ids, n_tok, ne11, w_nb2, y_s1, y_s2, ids_stride);
-    } else if (n_tok == 3) {
-        mmid_mxfp4_down::k_gemv<3><<<g_grid, 128, 0, stream>>>(
-            d_W, d_qs, d_d, d_ids, d_Y, M, nb, n_exp, n_ids, n_tok, ne11, w_nb2, y_s1, y_s2, ids_stride);
+        const dim3 g1_grid((unsigned) M, (unsigned) n_ids);
+        mmid_mxfp4_down::k_gemv_t1<<<g1_grid, 128, 0, stream>>>(
+            d_W, d_qs, d_d, d_ids, d_Y, M, nb, n_exp, n_ids, ne11, w_nb2, y_s1);
     } else {
-        mmid_mxfp4_down::k_gemv<4><<<g_grid, 128, 0, stream>>>(
-            d_W, d_qs, d_d, d_ids, d_Y, M, nb, n_exp, n_ids, n_tok, ne11, w_nb2, y_s1, y_s2, ids_stride);
+        const dim3 g_grid((unsigned) ((M + 3) / 4), (unsigned) n_routes);
+        if (n_tok == 2) {
+            mmid_mxfp4_down::k_gemv<2><<<g_grid, 128, 0, stream>>>(
+                d_W, d_qs, d_d, d_ids, d_Y, M, nb, n_exp, n_ids, n_tok, ne11, w_nb2, y_s1, y_s2, ids_stride);
+        } else if (n_tok == 3) {
+            mmid_mxfp4_down::k_gemv<3><<<g_grid, 128, 0, stream>>>(
+                d_W, d_qs, d_d, d_ids, d_Y, M, nb, n_exp, n_ids, n_tok, ne11, w_nb2, y_s1, y_s2, ids_stride);
+        } else if (n_tok == 4) {
+            mmid_mxfp4_down::k_gemv<4><<<g_grid, 128, 0, stream>>>(
+                d_W, d_qs, d_d, d_ids, d_Y, M, nb, n_exp, n_ids, n_tok, ne11, w_nb2, y_s1, y_s2, ids_stride);
+        } else {
+            mmid_mxfp4_down::k_gemv<6><<<g_grid, 128, 0, stream>>>(
+                d_W, d_qs, d_d, d_ids, d_Y, M, nb, n_exp, n_ids, n_tok, ne11, w_nb2, y_s1, y_s2, ids_stride);
+        }
     }
 }
 
@@ -336,23 +342,13 @@ static int verify_case(
     cudaFree(d_W); cudaFree(d_X); cudaFree(d_ids);
     cudaFree(d_Y_ref); cudaFree(d_Y_got); cudaFree(d_q8_ref); cudaFree(d_scratch);
 
-    // n_tok >= 2 matches stock mul_mat_vec_q_moe 0-ULP bit-for-bit.
-    // n_tok == 1 uses 1-warp reduction vs stock 4-warp cooperative-K (same integer dots, reordered FP32 sum).
-    const bool require_0ulp = (n_tok >= 2);
-    if (require_0ulp && mismatches != 0) {
-        fprintf(stderr, "FAIL %-32s mismatches=%zu/%zu max_abs=%.9g\n", name, mismatches, y_elems, max_abs);
+    // Both n_tok == 1 (4-warp coop-K) and n_tok >= 2 (1-warp/row) are 0-ULP bit-exact vs stock mmvq / mmvq_moe!
+    if (mismatches != 0) {
+        fprintf(stderr, "FAIL %-32s mismatches=%zu/%zu max_abs=%.9g max_rel=%.9g\n",
+                name, mismatches, y_elems, max_abs, max_rel);
         return 1;
     }
-    if (!require_0ulp && max_rel > 1e-5f) {
-        fprintf(stderr, "FAIL %-32s max_rel=%.9g max_abs=%.9g\n", name, max_rel, max_abs);
-        return 1;
-    }
-    if (require_0ulp) {
-        printf("PASS %-32s 0-ULP exact (%zu floats%s)\n", name, y_elems, test_graph ? ", graph" : "");
-    } else {
-        printf("PASS %-32s near-tie vs 4-warp T1 (max_rel=%.2e, %zu floats%s)\n",
-               name, max_rel, y_elems, test_graph ? ", graph" : "");
-    }
+    printf("PASS %-32s 0-ULP exact (%zu floats%s)\n", name, y_elems, test_graph ? ", graph" : "");
     return 0;
 }
 
@@ -394,11 +390,6 @@ static int bench_suite() {
     CHECK_CUDA(cudaMemset(d_W, 0x55, w_bytes));
     CHECK_CUDA(cudaMemset(d_X, 0x3C, (size_t) max_routes * K * sizeof(float)));
 
-    cudaFuncSetAttribute(mmid_mxfp4_down::k_gemv<1>, cudaFuncAttributePreferredSharedMemoryCarveout, (int) cudaSharedmemCarveoutMaxShared);
-    cudaFuncSetAttribute(mmid_mxfp4_down::k_gemv<2>, cudaFuncAttributePreferredSharedMemoryCarveout, (int) cudaSharedmemCarveoutMaxShared);
-    cudaFuncSetAttribute(mmid_mxfp4_down::k_gemv<3>, cudaFuncAttributePreferredSharedMemoryCarveout, (int) cudaSharedmemCarveoutMaxShared);
-    cudaFuncSetAttribute(mmid_mxfp4_down::k_gemv<4>, cudaFuncAttributePreferredSharedMemoryCarveout, (int) cudaSharedmemCarveoutMaxShared);
-
     cudaStream_t stream = nullptr;
     cudaEvent_t ev0 = nullptr, ev1 = nullptr;
     CHECK_CUDA(cudaStreamCreate(&stream));
@@ -427,11 +418,11 @@ static int bench_suite() {
                     if (regime == 0) {
                         do { eid = (int32_t) (next_u64() % (uint64_t) n_exp); } while (used_tok[eid]);
                     } else {
-                        // ~75% hot MXFP4 routes skewed across top-56 experts, ~25% cold (-1 skipped)
+                        // ~75% hot MXFP4 routes skewed across top-36 experts (~20-35% dupes), ~25% cold (-1 skipped)
                         if ((next_u64() % 4u) == 0u) {
                             eid = -1;
                         } else {
-                            do { eid = (int32_t) (next_u64() % 56u); } while (used_tok[eid]);
+                            do { eid = (int32_t) (next_u64() % 36u); } while (used_tok[eid]);
                         }
                     }
                     h_ids[(size_t) t * n_ids + s] = eid;
@@ -505,7 +496,13 @@ static int bench_suite() {
 
 } // namespace
 
-int main() {
+int main(int argc, char ** argv) {
+    bool run_bench = true;
+    for (int i = 1; i < argc; ++i) {
+        if (std::strcmp(argv[i], "--identity-only") == 0) {
+            run_bench = false;
+        }
+    }
     cudaDeviceProp prop{};
     if (cudaGetDeviceProperties(&prop, 0) != cudaSuccess) {
         fprintf(stderr, "No CUDA device found\n");
@@ -563,8 +560,22 @@ int main() {
         if (verify_case("M768_K4096_512exp_graph", 768, 4096, 512, n_ids, n_tok, n_ids, n_ids, ids, true)) return 1;
     }
 
+    // 5b. Max-routes (128 routes = n_ids=16 x n_tok=8, exercises ballot word m[3] + multi-pass >6 dupes) & nt=1 ne11=1
+    {
+        const int n_ids = 16, n_tok = 8;
+        std::vector<int32_t> ids((size_t) n_tok * n_ids);
+        for (int i = 0; i < n_tok * n_ids; ++i) {
+            ids[i] = (i % 13 == 0) ? -1 : (int32_t) (next_u64() % 12u);
+        }
+        if (verify_case("M768_K4096_128routes_m3", 768, 4096, 16, n_ids, n_tok, n_ids, n_ids, ids, false)) return 1;
+    }
+    {
+        std::vector<int32_t> ids = {0, 3, -1, 5, 3, 7, 1, 2, 4, 6};
+        if (verify_case("M768_K4096_nt1_ne11_1", 768, 4096, 16, 10, 1, 1, 10, ids, false)) return 1;
+    }
+
     // 6. Microbenchmark
-    if (bench_suite()) return 1;
+    if (run_bench && bench_suite()) return 1;
 
     printf("\ntest-mmid-mxfp4-down-cuda: ALL PASS\n");
     return 0;

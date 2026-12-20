@@ -18,7 +18,7 @@
 namespace {
 
 static std::atomic<uint32_t> g_mmid_mxfp4_down_logged_mask{0};
-static std::atomic<uint64_t> g_mmid_mxfp4_down_fires[4] = {};
+static std::atomic<uint64_t> g_mmid_mxfp4_down_fires[5] = {};
 static std::atomic<uint64_t> g_mmid_mxfp4_down_path_logs{0};
 
 static bool mmid_mxfp4_down_env_enabled() {
@@ -82,39 +82,6 @@ static void mmid_mxfp4_down_log_once(int device, const ggml_tensor * src0, int n
     }
 }
 
-#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
-
-static void mmid_mxfp4_down_set_carveout_once(
-        std::atomic<uint32_t> & dev_mask, int device, const void * fn, int carveout, cudaStream_t stream) {
-    if (device < 0 || device >= 32) {
-        return;
-    }
-    const uint32_t bit = 1u << (unsigned) device;
-    if ((dev_mask.load(std::memory_order_acquire) & bit) != 0u) {
-        return;
-    }
-#if CUDART_VERSION >= 10000
-    cudaStreamCaptureStatus cap = cudaStreamCaptureStatusNone;
-    if (cudaStreamIsCapturing(stream, &cap) != cudaSuccess) {
-        (void) cudaGetLastError();
-        return;
-    }
-    if (cap != cudaStreamCaptureStatusNone) {
-        return;
-    }
-#else
-    (void) stream;
-#endif
-    const cudaError_t err = cudaFuncSetAttribute(fn, cudaFuncAttributePreferredSharedMemoryCarveout, carveout);
-    if (err == cudaSuccess) {
-        dev_mask.fetch_or(bit, std::memory_order_release);
-    } else {
-        (void) cudaGetLastError();
-    }
-}
-
-#endif // !GGML_USE_HIP && !GGML_USE_MUSA
-
 } // namespace
 
 bool ggml_cuda_mmid_mxfp4_down_try(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
@@ -176,41 +143,37 @@ bool ggml_cuda_mmid_mxfp4_down_try(ggml_backend_cuda_context & ctx, ggml_tensor 
         q8_qs, q8_d, nb, n_exp, n_ids, ne11, x_s1, x_s2, ids_stride);
     CUDA_CHECK(cudaGetLastError());
 
-    // Launch 2: deduplicated double-buffered cp.async.cg.16 GEMV
-    const dim3 g_grid((unsigned) ((M + 7) / 8), (unsigned) n_routes);
-    int fire_bucket = 3;
+    // Launch 2: 0-ULP cooperative-K at n_tok==1; 0-SMEM deduplicated 1-row/warp GEMV at n_tok=2..8.
+    int fire_bucket = 4;
     if (n_tok == 1) {
         fire_bucket = 0;
-        static std::atomic<uint32_t> co1{0};
-        mmid_mxfp4_down_set_carveout_once(co1, ctx.device, (const void *) mmid_mxfp4_down::k_gemv<1>,
-                                          (int) cudaSharedmemCarveoutMaxShared, stream);
-        mmid_mxfp4_down::k_gemv<1><<<g_grid, 128, 0, stream>>>(
+        const dim3 g1_grid((unsigned) M, (unsigned) n_ids);
+        mmid_mxfp4_down::k_gemv_t1<<<g1_grid, 128, 0, stream>>>(
             (const uint8_t *) src0->data, q8_qs, q8_d, (const int32_t *) ids->data, (float *) dst->data,
-            M, nb, n_exp, n_ids, n_tok, ne11, w_nb2, y_s1, y_s2, ids_stride);
-    } else if (n_tok == 2) {
-        fire_bucket = 1;
-        static std::atomic<uint32_t> co2{0};
-        mmid_mxfp4_down_set_carveout_once(co2, ctx.device, (const void *) mmid_mxfp4_down::k_gemv<2>,
-                                          (int) cudaSharedmemCarveoutMaxShared, stream);
-        mmid_mxfp4_down::k_gemv<2><<<g_grid, 128, 0, stream>>>(
-            (const uint8_t *) src0->data, q8_qs, q8_d, (const int32_t *) ids->data, (float *) dst->data,
-            M, nb, n_exp, n_ids, n_tok, ne11, w_nb2, y_s1, y_s2, ids_stride);
-    } else if (n_tok == 3) {
-        fire_bucket = 2;
-        static std::atomic<uint32_t> co3{0};
-        mmid_mxfp4_down_set_carveout_once(co3, ctx.device, (const void *) mmid_mxfp4_down::k_gemv<3>,
-                                          (int) cudaSharedmemCarveoutMaxShared, stream);
-        mmid_mxfp4_down::k_gemv<3><<<g_grid, 128, 0, stream>>>(
-            (const uint8_t *) src0->data, q8_qs, q8_d, (const int32_t *) ids->data, (float *) dst->data,
-            M, nb, n_exp, n_ids, n_tok, ne11, w_nb2, y_s1, y_s2, ids_stride);
+            M, nb, n_exp, n_ids, ne11, w_nb2, y_s1);
     } else {
-        fire_bucket = 3;
-        static std::atomic<uint32_t> co4{0};
-        mmid_mxfp4_down_set_carveout_once(co4, ctx.device, (const void *) mmid_mxfp4_down::k_gemv<4>,
-                                          (int) cudaSharedmemCarveoutMaxShared, stream);
-        mmid_mxfp4_down::k_gemv<4><<<g_grid, 128, 0, stream>>>(
-            (const uint8_t *) src0->data, q8_qs, q8_d, (const int32_t *) ids->data, (float *) dst->data,
-            M, nb, n_exp, n_ids, n_tok, ne11, w_nb2, y_s1, y_s2, ids_stride);
+        const dim3 g_grid((unsigned) ((M + 3) / 4), (unsigned) n_routes);
+        if (n_tok == 2) {
+            fire_bucket = 1;
+            mmid_mxfp4_down::k_gemv<2><<<g_grid, 128, 0, stream>>>(
+                (const uint8_t *) src0->data, q8_qs, q8_d, (const int32_t *) ids->data, (float *) dst->data,
+                M, nb, n_exp, n_ids, n_tok, ne11, w_nb2, y_s1, y_s2, ids_stride);
+        } else if (n_tok == 3) {
+            fire_bucket = 2;
+            mmid_mxfp4_down::k_gemv<3><<<g_grid, 128, 0, stream>>>(
+                (const uint8_t *) src0->data, q8_qs, q8_d, (const int32_t *) ids->data, (float *) dst->data,
+                M, nb, n_exp, n_ids, n_tok, ne11, w_nb2, y_s1, y_s2, ids_stride);
+        } else if (n_tok == 4) {
+            fire_bucket = 3;
+            mmid_mxfp4_down::k_gemv<4><<<g_grid, 128, 0, stream>>>(
+                (const uint8_t *) src0->data, q8_qs, q8_d, (const int32_t *) ids->data, (float *) dst->data,
+                M, nb, n_exp, n_ids, n_tok, ne11, w_nb2, y_s1, y_s2, ids_stride);
+        } else {
+            fire_bucket = 4;
+            mmid_mxfp4_down::k_gemv<6><<<g_grid, 128, 0, stream>>>(
+                (const uint8_t *) src0->data, q8_qs, q8_d, (const int32_t *) ids->data, (float *) dst->data,
+                M, nb, n_exp, n_ids, n_tok, ne11, w_nb2, y_s1, y_s2, ids_stride);
+        }
     }
     CUDA_CHECK(cudaGetLastError());
     g_mmid_mxfp4_down_fires[fire_bucket].fetch_add(1, std::memory_order_relaxed);
@@ -224,19 +187,19 @@ extern "C" {
 uint64_t ggml_cuda_mmid_mxfp4_down_fire_count(int which) {
     if (which == -1) {
         uint64_t sum = 0;
-        for (int i = 0; i < 4; ++i) {
+        for (int i = 0; i < 5; ++i) {
             sum += g_mmid_mxfp4_down_fires[i].load(std::memory_order_relaxed);
         }
         return sum;
     }
-    if (which < 0 || which >= 4) {
+    if (which < 0 || which >= 5) {
         return 0;
     }
     return g_mmid_mxfp4_down_fires[which].load(std::memory_order_relaxed);
 }
 
 void ggml_cuda_mmid_mxfp4_down_reset_fire_count(void) {
-    for (int i = 0; i < 4; ++i) {
+    for (int i = 0; i < 5; ++i) {
         g_mmid_mxfp4_down_fires[i].store(0, std::memory_order_relaxed);
     }
     g_mmid_mxfp4_down_path_logs.store(0, std::memory_order_relaxed);

@@ -15,9 +15,9 @@
 //   LLAMA_NANO_MMID_DOWN_MAX_TOK=1..8: max tokens (default 8; set 7 to match stock mmvq max batch)
 //   LLAMA_NANO_MMID_DOWN_BCAST_X=0|1 : also allow ne11 == 1 broadcast-X large-K shapes (default 0)
 // Numerics:
-//   - n_tok = 2..7: 0-ULP bit-identical to stock mul_mat_vec_q_moe (same 1-warp lane/K reduction order).
-//   - n_tok = 1, 8: same 1-warp Q8_1 order (batch-size invariant across n=1..8; reordered FP32 sum vs
-//     stock 4-warp mul_mat_vec_q at n=1 and FP16 vs FP32 Q8 scales vs stock MMQ at n=8).
+//   - n_tok = 1:    0-ULP bit-identical to stock mul_mat_vec_q<GGML_TYPE_MXFP4, 1> (4-warp coop-K).
+//   - n_tok = 2..7: 0-ULP bit-identical to stock mul_mat_vec_q_moe<GGML_TYPE_MXFP4> (1-warp/row).
+//   - n_tok = 8:    same 1-warp Q8_1 order (FP16 Q8 scales vs stock MMQ FP32 D4 scales).
 bool ggml_cuda_mmid_mxfp4_down_try(ggml_backend_cuda_context & ctx, ggml_tensor * dst);
 #endif
 
@@ -25,8 +25,8 @@ bool ggml_cuda_mmid_mxfp4_down_try(ggml_backend_cuda_context & ctx, ggml_tensor 
 extern "C" {
 #endif
 // Host dispatch counters (note: under CUDA graphs these count graph captures, not replays):
-//   which: 0 = MAX_FC=1 (n_tok=1), 1 = MAX_FC=2 (n_tok=2), 2 = MAX_FC=3 (n_tok=3),
-//          3 = MAX_FC=4 (n_tok=4..8), -1 = total across all 4 buckets.
+//   which: 0 = T1 coop4 (n_tok=1), 1 = MAX_FC=2 (n_tok=2), 2 = MAX_FC=3 (n_tok=3),
+//          3 = MAX_FC=4 (n_tok=4), 4 = MAX_FC=6 (n_tok=5..8), -1 = total across all 5 buckets.
 GGML_BACKEND_API uint64_t ggml_cuda_mmid_mxfp4_down_fire_count(int which);
 GGML_BACKEND_API void     ggml_cuda_mmid_mxfp4_down_reset_fire_count(void);
 #ifdef __cplusplus
