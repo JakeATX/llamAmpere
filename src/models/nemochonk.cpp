@@ -1028,7 +1028,7 @@ llama_model_nemochonk::graph::graph(const llm_graph_params & params) :
 
     // the indexer cache sits next to the attention cache and shares its cells
     const auto * mctx_hyb = static_cast<const llama_memory_hybrid_idx_context *>(inp->mctx);
-    auto * inp_idx = build_inp_nc_idx(mctx_hyb, use_ahead);
+    auto * inp_idx = build_inp_nc_idx(mctx_hyb);
 
     // [GDP-TAPEFOLD] Allocate shared per-step control input for T <= 8 verify/decode batches (0 prefill overhead)
     const auto * mctx_recr = inp->get_recr() ? inp->get_recr()->mctx : nullptr;
