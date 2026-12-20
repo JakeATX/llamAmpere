@@ -622,15 +622,24 @@ static void test_end_to_end_subtiled_cpu(
     }
 
     if (check_mem_ratio) {
-        // Untiled allocates dense F16 mask + full [n_kv, n_tok_s] F32 score + dense F16 sel.
-        // Sub-tiled allocates only [n_kv, idx_tile] F32 score + [n_top_k, n_tok_s] I32 + [n_kv/32, n_tok_s] I32.
-        CHECK(tiled_buf_bytes * 3 < untiled_buf_bytes,
-            "expected >=3x gallocr reduction (untiled=%zu B, tiled=%zu B)", untiled_buf_bytes, tiled_buf_bytes);
-        std::printf("  [mem proof] n_kv=%lld n_tok_s=%lld tile=%lld: untiled=%.2f MiB -> sub-tiled=%.2f MiB (%.1fx smaller)\n",
+        // Subtract fixed shared inputs (iq, ik, iw) so we verify the pure indexer+mask workspace reduction.
+        // Untiled workspace: dense F16 mask + full [n_kv, n_tok_s] F32 score (+ top_k / dense F16 sel).
+        // Sub-tiled workspace: tiny mrange + 1-tile [n_kv, idx_tile] F32 score + [n_top_k, n_tok_s] I32 + packed sel.
+        const size_t fixed_in_bytes = (q_data.size() + k_data.size() + w_data.size()) * sizeof(float);
+        const size_t untiled_ws = untiled_buf_bytes > fixed_in_bytes ? (untiled_buf_bytes - fixed_in_bytes) : 0;
+        const size_t tiled_ws   = tiled_buf_bytes   > fixed_in_bytes ? (tiled_buf_bytes   - fixed_in_bytes) : 0;
+        const size_t full_score_bytes = (size_t) n_kv * (size_t) n_tok_s * (size_t) n_stream * sizeof(float);
+        CHECK(tiled_ws < full_score_bytes,
+            "expected sub-tiled workspace (%zu B) strictly below untiled score tensor (%zu B)",
+            tiled_ws, full_score_bytes);
+        CHECK(tiled_ws * 3 < untiled_ws,
+            "expected >=3x indexer+mask workspace reduction (untiled_ws=%zu B, tiled_ws=%zu B)",
+            untiled_ws, tiled_ws);
+        std::printf("  [mem proof] n_kv=%lld n_tok_s=%lld tile=%lld: workspace %.2f MiB -> %.2f MiB (%.1fx smaller)\n",
             (long long) n_kv, (long long) n_tok_s, (long long) idx_tile,
-            (double) untiled_buf_bytes / (1024.0 * 1024.0),
-            (double) tiled_buf_bytes / (1024.0 * 1024.0),
-            (double) untiled_buf_bytes / (double) tiled_buf_bytes);
+            (double) untiled_ws / (1024.0 * 1024.0),
+            (double) tiled_ws / (1024.0 * 1024.0),
+            (double) untiled_ws / (double) tiled_ws);
     }
 }
 
