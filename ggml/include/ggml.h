@@ -3601,6 +3601,17 @@ extern "C" {
             struct ggml_tensor  * blocks,
             struct ggml_tensor  * extra);
 
+    // Packed 1-bit top-k sparse attention mask from causal/range bounds (built on GGML_OP_TOP_K_MASK, op_params[0] = 3):
+    // mrange: [2,      m1,  m2,  m3]  i32, per-row half-open visible cell range [lo, hi)
+    // top_k:  [n_top,  ne1, ne2, ne3] i32, selected cell indices of each row
+    // n_kv:   total KV cells (multiple of 32)
+    // res:    [n_kv/32, ne1, ne2, ne3] i32, bit (c & 31) of word (c >> 5) is 1 iff c is in top_k and lo <= c < hi
+    GGML_API struct ggml_tensor * ggml_top_k_mask_packed_mrange(
+            struct ggml_context * ctx,
+            struct ggml_tensor  * mrange,
+            struct ggml_tensor  * top_k,
+            int64_t               n_kv);
+
     // Packed 32-bit grammar bitmask apply (built on GGML_OP_TOP_K_MASK, op_params[0] = 1):
     // logits:  [n_vocab, n_rows] f32
     // bitmask: [(n_vocab + 31)/32, n_rows] i32 (bit b of word w == 1 keeps token 32*w+b, else -inf)

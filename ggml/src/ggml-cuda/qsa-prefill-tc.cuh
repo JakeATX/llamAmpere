@@ -21,3 +21,9 @@ bool ggml_cuda_qsa_prefill_tc_indexer_try(
 bool ggml_cuda_qsa_prefill_tc_topk_try(
         ggml_backend_cuda_context & ctx,
         ggml_tensor               * dst);
+
+// Extended entry point allowing k <= 2048 and nrows >= 1 when explicitly requested (e.g. opt-in radix top-2048).
+bool ggml_cuda_qsa_prefill_tc_topk_try_ex(
+        ggml_backend_cuda_context & ctx,
+        ggml_tensor               * dst,
+        bool                        allow_k2048);

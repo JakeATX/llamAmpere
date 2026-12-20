@@ -1336,10 +1336,32 @@ void ggml_cuda_op_top_k(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
 #if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
     const int  cc                   = ggml_cuda_info().devices[ggml_cuda_get_device()].cc;
     const bool can_ampere_topk      = ampere_topk_enabled && GGML_CUDA_CC_IS_NVIDIA(cc);
+    static const bool radix_2048_env = [] {
+        const char * e = getenv("GGML_CUDA_TOPK_RADIX_2048");
+        return e != nullptr && e[0] != '\0' && atoi(e) != 0;
+    }();
+    const bool radix_2048_req = GGML_CUDA_CC_IS_NVIDIA(cc) && (dst->op_params[1] == 1 || radix_2048_env);
 #else
     const bool can_ampere_topk      = false;
+    const bool radix_2048_req       = false;
 #endif
 #if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+    // [RADIX-2048] Opt-in batched multi-pass histogram radix top-k (k <= 2048, exact lowest-column tie-break).
+    // Multi-CTA 12-bit histogram saturates all SMs on long rows when nrows <= 32; 1-launch 11-bit histogram
+    // (zero pool scratch, mrange-aware) serves wider batches / medium rows; Ampere register radix serves small ncols.
+    if (radix_2048_req && select_mode < 2 && split_mode != 2 && !explicit_upstream && !explicit_select_fast &&
+            k >= 65 && k <= 2048) {
+        if (nrows <= TOPK_HIST_MAX_ROWS && ncols > 16384 &&
+                ggml_cuda_topk_hist_direct_try_ex(ctx, dst, true)) {
+            return;
+        }
+        if (ggml_cuda_qsa_prefill_tc_topk_try_ex(ctx, dst, true)) {
+            return;
+        }
+        if (ggml_cuda_top_k_ampere_launch(src0_d, dst_d, ncols, nrows, k, stream)) {
+            return;
+        }
+    }
     // [TOPK_HIST_DIRECT] Opt-in multi-CTA 12-bit histogram Top-K (k <= 2048, nrows <= 32, ncols <= 16M).
     if (select_mode < 2 && split_mode != 2 && !explicit_upstream && !explicit_select_fast &&
             ggml_cuda_topk_hist_direct_try(ctx, dst)) {

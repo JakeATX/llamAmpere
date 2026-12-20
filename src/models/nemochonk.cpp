@@ -87,6 +87,65 @@ static bool nc_mtp_narrow_requested(const llm_graph_params & params) {
     return e && strcmp(e, "1") == 0;
 }
 
+// Opt-in DSA prefill indexer path (LLAMA_NANO_IDX_PREFILL=1, default OFF):
+//   1. Causal dead-tile skipping via compact I32 [2, n_tok_s, 1, n_stream] range mask (mrange) instead of dense F16 mask
+//   2. Sub-tiled score + top-k (LLAMA_NANO_IDX_TILE, default 32 rows) + 1-bit packed selection mask (saves ~3 GiB @ 512K)
+//   3. Batched multi-pass histogram radix top-2048 with exact lowest-column tie-breaking
+static bool nc_idx_prefill_enabled() {
+    static const bool on = [] {
+        const char * e = getenv("LLAMA_NANO_IDX_PREFILL");
+        return e != nullptr && e[0] != '\0' && atoi(e) != 0;
+    }();
+    return on;
+}
+
+static int64_t nc_idx_prefill_tile() {
+    static const int64_t tile = [] {
+        const char * e = getenv("LLAMA_NANO_IDX_TILE");
+        if (e == nullptr || e[0] == '\0') {
+            return (int64_t) 32;
+        }
+        char * end = nullptr;
+        const long v = strtol(e, &end, 10);
+        if (end == e || *end != '\0' || v < 1) {
+            return (int64_t) 32;
+        }
+        return std::max<int64_t>((int64_t) 16, std::min<int64_t>((int64_t) v, 4096));
+    }();
+    return tile;
+}
+
+static bool nc_idx_want_mrange(
+        const llama_memory_hybrid_idx_context * mctx,
+        const llama_ubatch                    & ubatch,
+        const llama_cparams                   & cparams,
+        uint32_t                                indexer_top_k,
+        int64_t                                 d,
+        int64_t                                 h,
+        bool                                    mtp_ahead_active,
+        bool                                    is_reserve) {
+    if (!nc_idx_prefill_enabled() || mtp_ahead_active || cparams.training || !cparams.causal_attn ||
+            !cparams.fused_lid || !llama_nc_indexer_fused_ok(d, h) || mctx == nullptr ||
+            mctx->get_idx() == nullptr || mctx->get_attn() == nullptr) {
+        return false;
+    }
+    // Unified single-stream KV with multiple slots (n_seq_max > 1) can serve interleaved multi-sequence batches
+    // that fall back to the dense mask; decline mrange so reserve sizing matches the worst-case dense path.
+    if (cparams.kv_unified && cparams.n_seq_max > 1) {
+        return false;
+    }
+    if (mctx->get_idx()->get_n_kv() <= indexer_top_k ||
+            mctx->get_idx()->get_n_kv() != mctx->get_attn()->get_n_kv()) {
+        return false;
+    }
+    const int64_t ns_idx  = (int64_t) mctx->get_idx()->get_n_stream_cur();
+    const int64_t ns_attn = (int64_t) mctx->get_attn()->get_n_stream_cur();
+    if (ns_idx <= 0 || ns_idx != ns_attn || (ubatch.n_tokens % ns_idx) != 0) {
+        return false;
+    }
+    return mctx->get_attn()->can_use_causal_mrange(&ubatch, cparams.causal_attn, is_reserve);
+}
+
 // the rows of the indexer cache that this ubatch writes. The attention cache of an SJ-KVaRN context addresses its ring by
 // its own row numbers, so the indexer cache has its own index input (same as qwen4exp's k-pool store)
 class llm_graph_input_nc_idx : public llm_graph_input_i {
@@ -98,18 +157,39 @@ public:
         if (k_idxs && k_idxs->buffer) {
             mctx->get_idx()->set_input_k_idxs(k_idxs, ubatch);
         }
+        if (mrange != nullptr && mrange->buffer != nullptr) {
+            const bool ok = mctx->get_attn()->set_input_causal_mrange(mrange, ubatch, causal_attn);
+            GGML_ASSERT(ok && "nc_idx_mrange: causal range precondition violated");
+        }
+    }
+
+    bool sync_before_set_inputs() const override {
+        return mrange != nullptr && mrange->buffer != nullptr && !ggml_backend_buffer_is_host(mrange->buffer);
     }
 
     bool can_reuse(const llm_graph_params & params) override {
         mctx = static_cast<const llama_memory_hybrid_idx_context *>(params.mctx);
-        return k_idxs->ne[0] == params.ubatch.n_tokens && n_kv == mctx->get_idx()->get_n_kv() &&
-                narrow_requested == nc_mtp_narrow_requested(params);
+        const bool want_mrange = nc_idx_want_mrange(
+                mctx, params.ubatch, params.cparams, indexer_top_k, d, h,
+                params.mtp_ahead_active, params.is_reserve);
+        return k_idxs->ne[0] == params.ubatch.n_tokens &&
+                n_kv == mctx->get_idx()->get_n_kv() &&
+                n_stream == (int64_t) mctx->get_idx()->get_n_stream_cur() &&
+                narrow_requested == nc_mtp_narrow_requested(params) &&
+                use_mrange == want_mrange;
     }
 
     ggml_tensor * k_idxs = nullptr; // I64 [n_tokens]
+    ggml_tensor * mrange = nullptr; // I32 [2, n_tok_s, 1, n_stream] (opt-in LLAMA_NANO_IDX_PREFILL=1)
     const llama_memory_hybrid_idx_context * mctx;
     uint32_t n_kv = 0;
+    uint32_t indexer_top_k = 0;
+    int64_t  n_stream = 1;
+    int64_t  d = 0;
+    int64_t  h = 0;
     bool narrow_requested = false;
+    bool use_mrange = false;
+    bool causal_attn = true;
 };
 
 // Per-step control input for LLAMA_M5_GDP_TAPEFOLD=1 (I32 [GGML_GDP_TF_CTRL_STRIDE, n_seqs]).
@@ -446,11 +526,28 @@ std::unique_ptr<llm_graph_context> llama_model_nemochonk::build_arch_graph(const
 llm_build_nemochonk_base::llm_build_nemochonk_base(const llm_graph_params & params) :
     llm_build_delta_net_base(params) {}
 
-llm_graph_input_nc_idx * llm_build_nemochonk_base::build_inp_nc_idx(const llama_memory_hybrid_idx_context * mctx_hyb) {
+llm_graph_input_nc_idx * llm_build_nemochonk_base::build_inp_nc_idx(
+        const llama_memory_hybrid_idx_context * mctx_hyb,
+        bool                                    mtp_ahead_active) {
     GGML_ASSERT(mctx_hyb->get_idx() != nullptr && "NemoChonk needs the indexer cache");
     auto inp = std::make_unique<llm_graph_input_nc_idx>(mctx_hyb);
-    inp->n_kv   = mctx_hyb->get_idx()->get_n_kv();
-    inp->k_idxs = mctx_hyb->get_idx()->build_input_k_idxs(ctx0, ubatch);
+    inp->n_kv          = mctx_hyb->get_idx()->get_n_kv();
+    inp->indexer_top_k = hparams.indexer_top_k;
+    inp->n_stream      = (int64_t) mctx_hyb->get_idx()->get_n_stream_cur();
+    inp->d             = hparams.indexer_head_size;
+    inp->h             = hparams.indexer_n_head;
+    inp->causal_attn   = cparams.causal_attn;
+    inp->k_idxs        = mctx_hyb->get_idx()->build_input_k_idxs(ctx0, ubatch);
+    inp->use_mrange    = nc_idx_want_mrange(
+            mctx_hyb, ubatch, cparams, hparams.indexer_top_k,
+            hparams.indexer_head_size, hparams.indexer_n_head,
+            mtp_ahead_active, is_reserve);
+    if (inp->use_mrange) {
+        const int64_t n_tok_s = ubatch.n_tokens / inp->n_stream;
+        inp->mrange = ggml_new_tensor_4d(ctx0, GGML_TYPE_I32, 2, n_tok_s, 1, inp->n_stream);
+        ggml_set_input(inp->mrange);
+        ggml_set_name(inp->mrange, "nc_idx_mrange");
+    }
     return (llm_graph_input_nc_idx *) res->add_input(std::move(inp));
 }
 
@@ -658,37 +755,99 @@ ggml_tensor * llm_build_nemochonk_base::build_dsa(
     iq = ggml_view_4d(ctx0, iq, d, h, n_tok_s, n_stream, iq->nb[1], iq->nb[2], iq->nb[3]/n_stream, 0);
     iw = ggml_view_4d(ctx0, iw, h, n_tok_s, 1, n_stream, iw->nb[1], iw->nb[2]/n_stream, iw->nb[2]/n_stream, 0);
 
-    // the plain causal / per-sequence mask of the ubatch (F16 for flash attention); packed masks are off for this arch
-    auto * mask = inp->self_attn_mask.raw;
-    GGML_ASSERT(mask->type != GGML_TYPE_I32 && inp->self_attn_mask.rows == nullptr);
-    if (ggml_gpu_mask_enabled()) {
-        // Avoid creating 8 duplicate per-layer reshape views of inp->self_attn_mask.raw when its shape already
-        // matches [n_kv, n_tok_s, 1, n_stream] (otherwise share one view across all sparse attention layers).
-        // This eliminates 7x redundant GPU mask copies and enables direct GPU-side mask fill without host staging.
-        if (mask->ne[1] != n_tok_s || mask->ne[2] != 1 || mask->ne[3] != n_stream) {
-            if (!cached_dsa_mask || cached_dsa_mask->view_src != mask ||
-                    cached_dsa_mask->ne[1] != n_tok_s || cached_dsa_mask->ne[3] != n_stream) {
-                cached_dsa_mask = ggml_reshape_4d(ctx0, mask, mask->ne[0], n_tok_s, 1, n_stream);
+    // the CUDA scorer takes 128 x {4, 16, 32, 64} heads; Flash has 8, which scores with plain ops
+    const int64_t n_kv_i    = ik->ne[2];
+    const int64_t n_top_k   = std::min<int64_t>(n_kv_i, hparams.indexer_top_k);
+    const bool    fused_lid = cparams.fused_lid && llama_nc_indexer_fused_ok(d, h);
+    const bool    idx_pf_on = nc_idx_prefill_enabled();
+    const bool    use_mrange = idx_pf_on && fused_lid && inp_idx->use_mrange && inp_idx->mrange != nullptr &&
+            inp_idx->mrange->ne[1] == n_tok_s && inp_idx->mrange->ne[3] == n_stream;
+    // Only emit a 1-bit packed selection mask when FlashAttention consumes it natively without pool expansion
+    // (SJ-KVaRN 4/4 prompt batches or plain F16 K/V with head dim 256).
+    const bool    packed_fa_native = sj ||
+            (K->type == GGML_TYPE_F16 && V->type == GGML_TYPE_F16 &&
+             n_embd_head_k == 256 && n_embd_head_v == 256);
+    const bool    use_packed_sel = use_mrange && packed_fa_native &&
+            cparams.fused_top_k_mask && cparams.flash_attn && (n_kv_i % 128 == 0);
+
+    // Dense causal / per-sequence mask is only needed when not using compact mrange + 1-bit packed selection mask.
+    // Leaving inp->self_attn_mask.raw unreferenced avoids allocating or uploading the [n_kv, n_tok_s] F16 mask (1.0 GiB @ 512K).
+    ggml_tensor * mask = nullptr;
+    if (!use_packed_sel) {
+        mask = inp->self_attn_mask.raw;
+        GGML_ASSERT(mask->type != GGML_TYPE_I32 && inp->self_attn_mask.rows == nullptr);
+        if (ggml_gpu_mask_enabled()) {
+            // Avoid creating 8 duplicate per-layer reshape views of inp->self_attn_mask.raw when its shape already
+            // matches [n_kv, n_tok_s, 1, n_stream] (otherwise share one view across all sparse attention layers).
+            // This eliminates 7x redundant GPU mask copies and enables direct GPU-side mask fill without host staging.
+            if (mask->ne[1] != n_tok_s || mask->ne[2] != 1 || mask->ne[3] != n_stream) {
+                if (!cached_dsa_mask || cached_dsa_mask->view_src != mask ||
+                        cached_dsa_mask->ne[1] != n_tok_s || cached_dsa_mask->ne[3] != n_stream) {
+                    cached_dsa_mask = ggml_reshape_4d(ctx0, mask, mask->ne[0], n_tok_s, 1, n_stream);
+                }
+                mask = cached_dsa_mask;
             }
-            mask = cached_dsa_mask;
+        } else {
+            mask = ggml_reshape_4d(ctx0, mask, mask->ne[0], n_tok_s, 1, n_stream);
         }
-    } else {
-        mask = ggml_reshape_4d(ctx0, mask, mask->ne[0], n_tok_s, 1, n_stream);
     }
 
-    ggml_tensor * score = nullptr;
-    // the CUDA scorer takes 128 x {4, 16, 32, 64} heads; Flash has 8, which scores with plain ops
-    const bool fused_lid = cparams.fused_lid && llama_nc_indexer_fused_ok(d, h);
+    ggml_tensor * top_k = nullptr;
     if (fused_lid) {
-        auto * mask_f16 = mask->type == GGML_TYPE_F16 ? mask : ggml_cast(ctx0, mask, GGML_TYPE_F16);
-        score = ggml_lightning_indexer(ctx0, iq, ik, iw, mask_f16);
-        res->add_fused_node({LLM_FUSED_OP_LIGHTNING_INDEXER, score, il});
+        ggml_tensor * lid_mask = use_mrange
+                ? inp_idx->mrange
+                : (mask->type == GGML_TYPE_F16 ? mask : ggml_cast(ctx0, mask, GGML_TYPE_F16));
+        const int64_t idx_tile = nc_idx_prefill_tile();
+        const bool    sub_tile = idx_pf_on && n_tok_s > idx_tile &&
+                ((uint64_t) n_tok_s * (uint64_t) n_top_k * sizeof(int32_t) < (uint64_t) (1u << 30));
+
+        if (idx_pf_on && !is_reserve && !model.no_alloc()) {
+            static std::atomic<bool> logged_idx_pf{false};
+            if (!logged_idx_pf.exchange(true, std::memory_order_relaxed)) {
+                LLAMA_LOG_INFO("%s: [NANO-IDX-PREFILL] engaged (n_tok_s=%lld, n_kv=%lld, n_stream=%lld, tile=%lld, sub_tile=%d, mrange=%d, packed_sel=%d)\n",
+                        __func__, (long long) n_tok_s, (long long) n_kv_i, (long long) n_stream,
+                        (long long) idx_tile, sub_tile ? 1 : 0, use_mrange ? 1 : 0, use_packed_sel ? 1 : 0);
+            }
+        }
+
+        if (sub_tile) {
+            // Sub-tile indexer score + top-k along the query axis so only [n_kv, idx_tile] F32 scores exist at once
+            // (e.g. 64 MiB @ 512K, tile=32 instead of 2.0 GiB @ 512K, ub=1024).
+            top_k = ggml_fill_inplace(ctx0, ggml_new_tensor_4d(ctx0, GGML_TYPE_I32, n_top_k, n_tok_s, 1, n_stream), 0.0f);
+            for (int64_t t0 = 0; t0 < n_tok_s; t0 += idx_tile) {
+                const int64_t tt = std::min<int64_t>(idx_tile, n_tok_s - t0);
+                auto * iq_t = ggml_view_4d(ctx0, iq, d, h, tt, n_stream,
+                        iq->nb[1], iq->nb[2], iq->nb[3], t0 * iq->nb[2]);
+                auto * iw_t = ggml_view_4d(ctx0, iw, h, tt, 1, n_stream,
+                        iw->nb[1], iw->nb[2], iw->nb[3], t0 * iw->nb[1]);
+                auto * mk_t = ggml_view_4d(ctx0, lid_mask, lid_mask->ne[0], tt, 1, lid_mask->ne[3],
+                        lid_mask->nb[1], lid_mask->nb[2], lid_mask->nb[3], t0 * lid_mask->nb[1]);
+                auto * sc_t = ggml_lightning_indexer(ctx0, iq_t, ik, iw_t, mk_t);
+                res->add_fused_node({LLM_FUSED_OP_LIGHTNING_INDEXER, sc_t, il});
+                auto * tk_t = ggml_top_k(ctx0, sc_t, n_top_k);
+                ggml_top_k_radix_hint(tk_t);
+                top_k = ggml_set_inplace(ctx0, top_k, tk_t, top_k->nb[1], top_k->nb[2], top_k->nb[3], t0 * top_k->nb[1]);
+                ggml_build_forward_expand(gf, top_k);
+            }
+        } else {
+            auto * score = ggml_lightning_indexer(ctx0, iq, ik, iw, lid_mask);
+            res->add_fused_node({LLM_FUSED_OP_LIGHTNING_INDEXER, score, il});
+            cb(score, "indexer_score", il);
+
+            top_k = ggml_top_k(ctx0, score, n_top_k);
+            if (idx_pf_on) {
+                ggml_top_k_radix_hint(top_k);
+            } else if (llama_arch_is_nano(model.arch, hparams.indexer_n_head)) {
+                ggml_top_k_mr_hint(top_k);
+            }
+            top_k = ggml_cont(ctx0, top_k);
+        }
     } else {
         // plain-op scorer (Flash: 8 heads). The h x tokens x cells intermediate is 16 GiB for 2048 tokens over 262144 cells
         // and its element count overflows the int of the CUDA unary kernels, so it is built per tile of query tokens
         // (at most 2^28 elements, 1 GiB, per intermediate) and the tiles are concatenated along the token axis
-        const int64_t n_kv_i = ik->ne[2];
-        const int64_t tile   = llama_nc_indexer_tile(n_tok_s, h, n_kv_i, n_stream);
+        ggml_tensor * score = nullptr;
+        const int64_t tile  = llama_nc_indexer_tile(n_tok_s, h, n_kv_i, n_stream);
         auto * k_p = ggml_permute(ctx0, ik, 0, 2, 1, 3); // [d, n_kv, 1, n_stream]
         for (int64_t t0 = 0; t0 < n_tok_s; t0 += tile) {
             const int64_t tt = std::min<int64_t>(tile, n_tok_s - t0);
@@ -704,18 +863,23 @@ ggml_tensor * llm_build_nemochonk_base::build_dsa(
             sc = ggml_add(ctx0, sc, mk_t);
             score = score ? ggml_concat(ctx0, score, sc, 1) : sc;
         }
-    }
-    cb(score, "indexer_score", il);
+        cb(score, "indexer_score", il);
 
-    // only the top-k cells of each token stay visible
-    const int64_t n_top_k = std::min<int64_t>(score->ne[0], hparams.indexer_top_k);
-    auto * top_k = ggml_top_k(ctx0, score, n_top_k);
-    if (llama_arch_is_nano(model.arch, hparams.indexer_n_head)) {
-        ggml_top_k_mr_hint(top_k);
+        top_k = ggml_top_k(ctx0, score, n_top_k);
+        if (llama_arch_is_nano(model.arch, hparams.indexer_n_head)) {
+            ggml_top_k_mr_hint(top_k);
+        }
+        top_k = ggml_cont(ctx0, top_k);
     }
-    top_k = ggml_cont(ctx0, top_k);
     cb(top_k, "indexer_top_k", il);
-    auto * sel = build_top_k_mask(mask, top_k, il);
+
+    ggml_tensor * sel = nullptr;
+    if (use_packed_sel) {
+        sel = ggml_top_k_mask_packed_mrange(ctx0, inp_idx->mrange, top_k, n_kv_i);
+        res->add_fused_node({LLM_FUSED_OP_TOP_K_MASK, sel, il});
+    } else {
+        sel = build_top_k_mask(mask, top_k, il);
+    }
     cb(sel, "kq_mask_dsa", il);
 
     // Where a fused sparse kernel plugs in (lane M5-ATTN, ggml_sparse_mqa, switch LLAMA_M5_SMQA): K/V of the layer and top_k
@@ -1224,7 +1388,7 @@ llama_model_nemochonk::graph_mtp::graph_mtp(const llm_graph_params & params) :
         inp_attn->self_attn_mask.rows = nullptr;
         res->mtp_ahead_input = true;
     }
-    auto * inp_idx = build_inp_nc_idx(mctx_hyb);
+    auto * inp_idx = build_inp_nc_idx(mctx_hyb, use_ahead);
 
     // fork: only K/V and indexer keys survive a catch-up with no output or hidden-row reader.
     // Dense attention stores its own K/V and SJ-KVaRN rotation needs q. Keep the flag in the per-width plan's reuse check.
