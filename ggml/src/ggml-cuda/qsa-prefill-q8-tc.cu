@@ -1,8 +1,8 @@
 // Clean-room Ampere (sm_86) INT8 Tensor-Core (m16n8k32.s8) prefill & DP4A decode
-// QSA sparse attention indexer for Q8_0 block-32 pooled keys (d=128, 4 blocks/key),
+// QSA sparse attention indexer for Q8_0 and Q4_0 block-32 keys (d=128, 4 blocks/key),
 // with optional orthogonal 128-point Walsh-Hadamard transform (WHT-128).
 //
-// Kill switch: GGML_CUDA_QSA_Q8_TC=0 (default ON).
+// Kill switches: GGML_CUDA_QSA_Q8_TC=0 (disables both Q8_0 and Q4_0), GGML_CUDA_QSA_Q4_TC=0 (Q4_0 only).
 // Ablation knob: GGML_CUDA_QSA_Q8_TC_SINGLE=1 uses 1-pass int8 Q instead of split-INT8 Q (default 0).
 
 #include "qsa-prefill-q8-tc.cuh"
@@ -52,6 +52,14 @@ bool ggml_cuda_qsa_q8_tc_enabled() {
     return on;
 }
 
+bool ggml_cuda_qsa_q4_tc_enabled() {
+    static const bool on = [] {
+        const char * e = std::getenv("GGML_CUDA_QSA_Q4_TC");
+        return ggml_cuda_qsa_q8_tc_enabled() && !q8tc_env_is_off(e);
+    }();
+    return on;
+}
+
 #if defined(GGML_USE_HIP) || defined(GGML_USE_MUSA)
 
 bool ggml_cuda_qsa_q8_tc_supports_rot(int, const ggml_tensor *) {
@@ -63,7 +71,7 @@ bool ggml_cuda_qsa_prefill_q8_tc_try(ggml_backend_cuda_context &, ggml_tensor *)
 }
 
 bool ggml_cuda_qsa_decode_q8_dp4a_try(
-        ggml_backend_cuda_context &, ggml_tensor *, const char *, size_t, size_t, const int32_t *, bool) {
+        ggml_backend_cuda_context &, ggml_tensor *, ggml_type, const char *, size_t, size_t, const int32_t *, bool) {
     return false;
 }
 
@@ -272,8 +280,54 @@ static __device__ __forceinline__ bool q8tc_unpack_q8_row_warp(
     return !isfinite(dk);
 }
 
+// Q4_0 (4 blocks x 18 B = 72 B = 18 u32 words per 128-element key): lanes 0..17 load 18 u32 words;
+// warp shuffle + branchless nibble sign-offset unpacks 4 signed int8s in [-8..+7] per lane and 4 fp16 scales.
+template <bool STREAMING_LDCS>
+static __device__ __forceinline__ void q8tc_fetch_q4_row_raw(
+        const uint32_t * __restrict__ row_u32,
+        const int                     lane,
+        uint32_t &                    u) {
+    u = 0u;
+    if (lane < 18) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 700
+        if constexpr (STREAMING_LDCS) {
+            u = __ldcs(row_u32 + lane);
+        } else {
+            u = row_u32[lane];
+        }
+#else
+        u = row_u32[lane];
+#endif
+    }
+}
+
+static __device__ __forceinline__ bool q8tc_unpack_q4_row_warp(
+        const uint32_t u,
+        const int      lane,
+        uint32_t &     k_word,
+        float    &     dk) {
+    const int b      = lane >> 3; // 0..3 (block_q4_0 index)
+    const int sub    = lane & 7;  // 0..3 low nibbles (elems 0..15), 4..7 high nibbles (elems 16..31)
+    const int j      = sub & 3;
+    const int base_u = (b >> 1) * 9 + (b & 1) * 5;
+    const int src0   = base_u + j;
+    const uint32_t w0 = __shfl_sync(0xffffffffu, u, src0);
+    const uint32_t w1 = __shfl_sync(0xffffffffu, u, (b & 1) == 0 ? (src0 + 1) : src0);
+    const uint32_t q4 = ((b & 1) == 0) ? __funnelshift_r(w0, w1, 16) : w0;
+    const uint32_t y  = ((sub & 4) ? (q4 >> 4) : q4) & 0x0f0f0f0fu;
+    k_word = (((~y) & 0x08080808u) * 0x1fu) | (y & 0x07070707u);
+
+    const int      d_lane = (b >> 1) * 9 + (b & 1) * 4;
+    const uint32_t sw     = __shfl_sync(0xffffffffu, u, d_lane);
+    const uint16_t dh     = (b & 1) ? (uint16_t) (sw >> 16) : (uint16_t) (sw & 0xffffu);
+    half h;
+    memcpy(&h, &dh, sizeof(h));
+    dk = __half2float(h);
+    return !isfinite(dk);
+}
+
 // =================================================================================================
-// Part 1: Ampere sm_86 INT8 Tensor-Core Prefill QSA Indexer (n_embd=128, n_head=4, k=Q8_0)
+// Part 1: Ampere sm_86 INT8 Tensor-Core Prefill QSA Indexer (n_embd=128, n_head=4, k=Q8_0|Q4_0)
 // =================================================================================================
 // Tile geometry:
 //   T_TILE = 16 tokens -> M_TILE = 64 query rows (token-major, head-minor: r = 4*lt + h)
@@ -281,7 +335,7 @@ static __device__ __forceinline__ bool q8tc_unpack_q8_row_warp(
 //   4 warps (128 threads), 2x2 warp tiling -> each warp owns 32x32 (2x4 m16n8k32.s8 tiles per block)
 //   4 blocks of k=32 cover d=128 natively (1 m16n8k32.s8 per block for q_hi, 1 for q_lo)
 //   SMEM: s_qhi[64][36] + s_qlo[64][36] + s_k[64][36] + scales = ~30.1 KB -> 3 CTAs/SM on sm_86, 0-way bank conflicts
-template <bool ROTATE, bool SINGLE_PASS>
+template <ggml_type TYPE_K, bool ROTATE, bool SINGLE_PASS>
 static __global__ void __launch_bounds__(128, 3) qsa_prefill_q8_tc_kernel(
         const float * __restrict__ Q,
         const char  * __restrict__ K,
@@ -495,7 +549,7 @@ static __global__ void __launch_bounds__(128, 3) qsa_prefill_q8_tc_kernel(
             all_full = (flags & 2) != 0;
         }
 
-        // Load 64 Q8_0 keys into s_k[64][36] and s_dk[64][4] (4 warps -> 16 keys/warp).
+        // Load 64 Q8_0 or Q4_0 keys into s_k[64][36] and s_dk[64][4] (4 warps -> 16 keys/warp).
         // Batch 4 key loads in flight per warp before warp-shuffle unpack to hide GDDR6X latency (4x MLP).
         bool k_nonfinite = false;
         const char * k_stream_base = K + stream * nbk3;
@@ -508,7 +562,12 @@ static __global__ void __launch_bounds__(128, 3) qsa_prefill_q8_tc_kernel(
                 const int64_t i_kv = start_kv + kr;
                 if (i_kv < n_kv) {
                     const uint32_t * row_u32 = (const uint32_t *) (k_stream_base + i_kv * nbk2);
-                    q8tc_fetch_q8_row_raw<false>(row_u32, lane, ku[u], ku_tail[u]);
+                    if constexpr (TYPE_K == GGML_TYPE_Q8_0) {
+                        q8tc_fetch_q8_row_raw<false>(row_u32, lane, ku[u], ku_tail[u]);
+                    } else {
+                        q8tc_fetch_q4_row_raw<false>(row_u32, lane, ku[u]);
+                        ku_tail[u] = 0u;
+                    }
                 } else {
                     ku[u] = 0u;
                     ku_tail[u] = 0u;
@@ -521,7 +580,11 @@ static __global__ void __launch_bounds__(128, 3) qsa_prefill_q8_tc_kernel(
                 uint32_t kw = 0u;
                 float    dk = 0.0f;
                 if (i_kv < n_kv) {
-                    k_nonfinite |= q8tc_unpack_q8_row_warp(ku[u], ku_tail[u], lane, kw, dk);
+                    if constexpr (TYPE_K == GGML_TYPE_Q8_0) {
+                        k_nonfinite |= q8tc_unpack_q8_row_warp(ku[u], ku_tail[u], lane, kw, dk);
+                    } else {
+                        k_nonfinite |= q8tc_unpack_q4_row_warp(ku[u], lane, kw, dk);
+                    }
                 }
                 s_k[kr][lane] = kw;
                 if ((lane & 7) == 0) {
@@ -550,15 +613,31 @@ static __global__ void __launch_bounds__(128, 3) qsa_prefill_q8_tc_kernel(
                 if (tid < K_SUB) {
                     const int64_t i_kv = start_kv + tid;
                     if (i_kv < n_kv) {
-                        const block_q8_0 * k_blks = (const block_q8_0 *) (k_stream_base + i_kv * nbk2);
+                        const char * k_row = k_stream_base + i_kv * nbk2;
                         float score = 0.0f;
                         for (int h = 0; h < N_HEAD; ++h) {
                             const float * qh = s_qtmp + h * N_EMBD;
                             float dot = 0.0f;
-                            for (int b = 0; b < 4; ++b) {
-                                const float dk_b = __half2float(k_blks[b].d);
-                                for (int e = 0; e < 32; ++e) {
-                                    dot = fmaf(dk_b * (float) k_blks[b].qs[e], qh[b * 32 + e], dot);
+                            if constexpr (TYPE_K == GGML_TYPE_Q8_0) {
+                                const block_q8_0 * k_blks = (const block_q8_0 *) k_row;
+                                for (int b = 0; b < 4; ++b) {
+                                    const float dk_b = __half2float(k_blks[b].d);
+                                    for (int e = 0; e < 32; ++e) {
+                                        dot = fmaf(dk_b * (float) k_blks[b].qs[e], qh[b * 32 + e], dot);
+                                    }
+                                }
+                            } else {
+                                const block_q4_0 * k_blks = (const block_q4_0 *) k_row;
+                                for (int b = 0; b < 4; ++b) {
+                                    const float dk_b = __half2float(k_blks[b].d);
+                                    for (int j = 0; j < 16; ++j) {
+                                        const uint8_t qv_b = k_blks[b].qs[j];
+                                        dot = fmaf(dk_b * (float) ((int) (qv_b & 0x0fu) - 8), qh[b * 32 + j], dot);
+                                    }
+                                    for (int j = 0; j < 16; ++j) {
+                                        const uint8_t qv_b = k_blks[b].qs[j];
+                                        dot = fmaf(dk_b * (float) ((int) (qv_b >> 4) - 8), qh[b * 32 + 16 + j], dot);
+                                    }
                                 }
                             }
                             score += fmaxf(dot, 0.0f) * s_w[lt][h];
@@ -692,12 +771,12 @@ static __global__ void __launch_bounds__(128, 3) qsa_prefill_q8_tc_kernel(
 }
 
 // =================================================================================================
-// Part 2: Streaming DP4A Q8_0 Decode QSA Indexer (n_embd=128, n_head=4, 1<=n_batch<=8)
+// Part 2: Streaming DP4A Q8_0 / Q4_0 Decode QSA Indexer (n_embd=128, n_head=4, 1<=n_batch<=8)
 // =================================================================================================
-// Streams 136 B/key Q8_0 pooled keys via __ldcs (nearly 2x less VRAM bandwidth than F16's 256 B/key),
+// Streams 136 B/key (Q8_0) or 72 B/key (Q4_0) keys via __ldcs (1.88x / 3.56x less VRAM bandwidth than F16's 256 B/key),
 // holds split-INT8 Q in tiny SMEM (4.5 KB at MAXT=4, 8.8 KB at MAXT=8 -> high sm_86 occupancy),
 // and computes exact-grade (~2e-11 NMSE) dot products via DP4A + 8-key warp reduce-scatter.
-template <int MAXT, bool ROTATE>
+template <ggml_type TYPE_K, int MAXT, bool ROTATE>
 static __device__ __noinline__ void qsa_decode_q8_nonfinite_fallback(
         const float * __restrict__   Q,
         const char  * __restrict__   k_stream_base,
@@ -750,16 +829,32 @@ static __device__ __noinline__ void qsa_decode_q8_nonfinite_fallback(
         if (tid < KPB) {
             const int64_t i_kv = start_kv_block + tid;
             if (i_kv < n_kv) {
-                const int64_t      i_row  = K_rows != nullptr ? (int64_t) K_rows[i_kv] : i_kv;
-                const block_q8_0 * k_blks = (const block_q8_0 *) (k_stream_base + i_row * nbk2);
+                const int64_t i_row = K_rows != nullptr ? (int64_t) K_rows[i_kv] : i_kv;
+                const char *  k_row = k_stream_base + i_row * nbk2;
                 float score = 0.0f;
                 for (int h = 0; h < N_HEAD; ++h) {
                     const float * qh = s_qtmp + h * N_EMBD;
                     float dot = 0.0f;
-                    for (int b = 0; b < 4; ++b) {
-                        const float dk_b = __half2float(k_blks[b].d);
-                        for (int e = 0; e < 32; ++e) {
-                            dot = fmaf(dk_b * (float) k_blks[b].qs[e], qh[b * 32 + e], dot);
+                    if constexpr (TYPE_K == GGML_TYPE_Q8_0) {
+                        const block_q8_0 * k_blks = (const block_q8_0 *) k_row;
+                        for (int b = 0; b < 4; ++b) {
+                            const float dk_b = __half2float(k_blks[b].d);
+                            for (int e = 0; e < 32; ++e) {
+                                dot = fmaf(dk_b * (float) k_blks[b].qs[e], qh[b * 32 + e], dot);
+                            }
+                        }
+                    } else {
+                        const block_q4_0 * k_blks = (const block_q4_0 *) k_row;
+                        for (int b = 0; b < 4; ++b) {
+                            const float dk_b = __half2float(k_blks[b].d);
+                            for (int j = 0; j < 16; ++j) {
+                                const uint8_t qv_b = k_blks[b].qs[j];
+                                dot = fmaf(dk_b * (float) ((int) (qv_b & 0x0fu) - 8), qh[b * 32 + j], dot);
+                            }
+                            for (int j = 0; j < 16; ++j) {
+                                const uint8_t qv_b = k_blks[b].qs[j];
+                                dot = fmaf(dk_b * (float) ((int) (qv_b >> 4) - 8), qh[b * 32 + 16 + j], dot);
+                            }
                         }
                     }
                     score += fmaxf(dot, 0.0f) * s_w[t][h];
@@ -778,7 +873,7 @@ static __device__ __noinline__ void qsa_decode_q8_nonfinite_fallback(
     }
 }
 
-template <int MAXT, bool ROTATE, bool SINGLE_PASS>
+template <ggml_type TYPE_K, int MAXT, bool ROTATE, bool SINGLE_PASS>
 static __global__ void __launch_bounds__(256, 3) qsa_decode_q8_dp4a_kernel(
         const float * __restrict__   Q,
         const char  * __restrict__   K,
@@ -885,7 +980,7 @@ static __global__ void __launch_bounds__(256, 3) qsa_decode_q8_dp4a_kernel(
         }
     }
 
-    // Stream KPW = 8 Q8_0 keys per warp via __ldcs in two 4-key MLP batches (4 DRAM cache lines in flight per warp).
+    // Stream KPW = 8 Q8_0 or Q4_0 keys per warp via __ldcs in two 4-key MLP batches (4 DRAM cache lines in flight per warp).
     uint32_t k_w[KPW];
     float    k_d[KPW];
     const char * k_stream_base = K + i_stream * nbk3;
@@ -898,7 +993,12 @@ static __global__ void __launch_bounds__(256, 3) qsa_decode_q8_dp4a_kernel(
             if (i_kv < n_kv) {
                 const int64_t    i_row   = K_rows != nullptr ? (int64_t) __ldg(K_rows + i_kv) : i_kv;
                 const uint32_t * row_u32 = (const uint32_t *) (k_stream_base + i_row * nbk2);
-                q8tc_fetch_q8_row_raw<true>(row_u32, lane, ku[u], ku_tail[u]);
+                if constexpr (TYPE_K == GGML_TYPE_Q8_0) {
+                    q8tc_fetch_q8_row_raw<true>(row_u32, lane, ku[u], ku_tail[u]);
+                } else {
+                    q8tc_fetch_q4_row_raw<true>(row_u32, lane, ku[u]);
+                    ku_tail[u] = 0u;
+                }
             } else {
                 ku[u] = 0u;
                 ku_tail[u] = 0u;
@@ -908,7 +1008,11 @@ static __global__ void __launch_bounds__(256, 3) qsa_decode_q8_dp4a_kernel(
         for (int u = 0; u < 4; ++u) {
             const int64_t i_kv = start_kv + k0 + u;
             if (i_kv < n_kv) {
-                nonfinite |= q8tc_unpack_q8_row_warp(ku[u], ku_tail[u], lane, k_w[k0 + u], k_d[k0 + u]);
+                if constexpr (TYPE_K == GGML_TYPE_Q8_0) {
+                    nonfinite |= q8tc_unpack_q8_row_warp(ku[u], ku_tail[u], lane, k_w[k0 + u], k_d[k0 + u]);
+                } else {
+                    nonfinite |= q8tc_unpack_q4_row_warp(ku[u], lane, k_w[k0 + u], k_d[k0 + u]);
+                }
             } else {
                 k_w[k0 + u] = 0u;
                 k_d[k0 + u] = 0.0f;
@@ -917,7 +1021,7 @@ static __global__ void __launch_bounds__(256, 3) qsa_decode_q8_dp4a_kernel(
     }
 
     if (__syncthreads_or(nonfinite)) {
-        qsa_decode_q8_nonfinite_fallback<MAXT, ROTATE>(
+        qsa_decode_q8_nonfinite_fallback<TYPE_K, MAXT, ROTATE>(
             Q, k_stream_base, M, dst, n_batch, n_kv, nb1, nb3, nbq1, nbq2, nbq3, nbk2, nbm1, nbm3, nem3, mrange,
             K_rows, i_stream, i_warp, lane, tid, start_kv_block, live_mask, s_w, s_range,
             reinterpret_cast<float *>(&s_qhi[0][0][0]));
@@ -1009,7 +1113,10 @@ bool ggml_cuda_qsa_prefill_q8_tc_try(
         q->data == nullptr || k->data == nullptr || w->data == nullptr || m->data == nullptr || dst->data == nullptr) {
         return false;
     }
-    if (dst->type != GGML_TYPE_F32 || q->type != GGML_TYPE_F32 || w->type != GGML_TYPE_F32 || k->type != GGML_TYPE_Q8_0) {
+    if (dst->type != GGML_TYPE_F32 || q->type != GGML_TYPE_F32 || w->type != GGML_TYPE_F32) {
+        return false;
+    }
+    if (k->type != GGML_TYPE_Q8_0 && !(k->type == GGML_TYPE_Q4_0 && ggml_cuda_qsa_q4_tc_enabled())) {
         return false;
     }
     const bool mrange = m->type == GGML_TYPE_I32;
@@ -1026,19 +1133,20 @@ bool ggml_cuda_qsa_prefill_q8_tc_try(
     const int64_t n_stream = q->ne[3];
     const int64_t n_kv     = k->ne[2];
 
-    if (n_embd != 128 || n_head != 4 || n_batch < 8 || n_stream <= 0 || n_kv < 0) {
+    if (n_embd != 128 || n_head != 4 || n_batch < 8 || n_stream <= 0 || n_kv < 0 ||
+            k->ne[0] != 128 || k->ne[1] != 1 || k->ne[3] != n_stream) {
         return false;
     }
     if (n_kv == 0) {
         return true;
     }
 
-    if (q->nb[0] != sizeof(float) || k->nb[0] != ggml_type_size(GGML_TYPE_Q8_0) ||
+    if (q->nb[0] != sizeof(float) || k->nb[0] != ggml_type_size(k->type) ||
             w->nb[0] != sizeof(float) || m->nb[0] != ggml_type_size(m->type) ||
             dst->nb[0] != sizeof(float)) {
         return false;
     }
-    // Q requires 16-byte alignment (float4 loads); K requires 4-byte alignment (u32 loads of 136-byte Q8_0 rows).
+    // Q requires 16-byte alignment (float4 loads); K requires 4-byte alignment (u32 loads of 136 B Q8_0 / 72 B Q4_0 rows).
     if ((((uintptr_t) q->data | q->nb[1] | q->nb[2] | q->nb[3]) & 15u) != 0u ||
         (((uintptr_t) k->data | k->nb[2] | k->nb[3]) & 3u) != 0u) {
         return false;
@@ -1059,37 +1167,47 @@ bool ggml_cuda_qsa_prefill_q8_tc_try(
     const bool rotate      = (dst->op_params[0] & 1) != 0;
     const bool single_pass = q8tc_single_pass_enabled();
 
-    static std::atomic<bool> logged{false};
+    static std::atomic<bool> logged_q8{false};
+    static std::atomic<bool> logged_q4{false};
+    std::atomic<bool> & logged = (k->type == GGML_TYPE_Q4_0) ? logged_q4 : logged_q8;
     if (!logged.exchange(true, std::memory_order_relaxed)) {
-        GGML_LOG_WARN("[QSA-Q8-TC] Ampere INT8 TC (m16n8k32.s8) prefill indexer engaged (n_batch=%lld, n_kv=%lld, rot=%d, single=%d, mrange=%d)\n",
-            (long long) n_batch, (long long) n_kv, rotate ? 1 : 0, single_pass ? 1 : 0, mrange ? 1 : 0);
+        GGML_LOG_WARN("[QSA-Q8-TC] Ampere INT8 TC (m16n8k32.s8) prefill indexer engaged (type=%s, n_batch=%lld, n_kv=%lld, rot=%d, single=%d, mrange=%d)\n",
+            ggml_type_name(k->type), (long long) n_batch, (long long) n_kv, rotate ? 1 : 0, single_pass ? 1 : 0, mrange ? 1 : 0);
     }
 
     const dim3 grid((unsigned) n_kv_tiles, (unsigned) n_batch_tiles, (unsigned) n_stream);
-    if (!rotate && !single_pass) {
-        qsa_prefill_q8_tc_kernel<false, false><<<grid, 128, 0, ctx.stream()>>>(
-            (const float *) q->data, (const char *) k->data, (const float *) w->data, (const half *) m->data,
-            (float *) dst->data, n_batch, n_kv, dst->nb[1], dst->nb[3],
-            q->nb[1], q->nb[2], q->nb[3], k->nb[2], k->nb[3],
-            w->nb[1], w->nb[3], m->nb[1], m->nb[3], m->ne[3], mrange);
-    } else if (rotate && !single_pass) {
-        qsa_prefill_q8_tc_kernel<true, false><<<grid, 128, 0, ctx.stream()>>>(
-            (const float *) q->data, (const char *) k->data, (const float *) w->data, (const half *) m->data,
-            (float *) dst->data, n_batch, n_kv, dst->nb[1], dst->nb[3],
-            q->nb[1], q->nb[2], q->nb[3], k->nb[2], k->nb[3],
-            w->nb[1], w->nb[3], m->nb[1], m->nb[3], m->ne[3], mrange);
-    } else if (!rotate && single_pass) {
-        qsa_prefill_q8_tc_kernel<false, true><<<grid, 128, 0, ctx.stream()>>>(
-            (const float *) q->data, (const char *) k->data, (const float *) w->data, (const half *) m->data,
-            (float *) dst->data, n_batch, n_kv, dst->nb[1], dst->nb[3],
-            q->nb[1], q->nb[2], q->nb[3], k->nb[2], k->nb[3],
-            w->nb[1], w->nb[3], m->nb[1], m->nb[3], m->ne[3], mrange);
+    auto launch_type = [&](auto type_tag) {
+        constexpr ggml_type TK = decltype(type_tag)::value;
+        if (!rotate && !single_pass) {
+            qsa_prefill_q8_tc_kernel<TK, false, false><<<grid, 128, 0, ctx.stream()>>>(
+                (const float *) q->data, (const char *) k->data, (const float *) w->data, (const half *) m->data,
+                (float *) dst->data, n_batch, n_kv, dst->nb[1], dst->nb[3],
+                q->nb[1], q->nb[2], q->nb[3], k->nb[2], k->nb[3],
+                w->nb[1], w->nb[3], m->nb[1], m->nb[3], m->ne[3], mrange);
+        } else if (rotate && !single_pass) {
+            qsa_prefill_q8_tc_kernel<TK, true, false><<<grid, 128, 0, ctx.stream()>>>(
+                (const float *) q->data, (const char *) k->data, (const float *) w->data, (const half *) m->data,
+                (float *) dst->data, n_batch, n_kv, dst->nb[1], dst->nb[3],
+                q->nb[1], q->nb[2], q->nb[3], k->nb[2], k->nb[3],
+                w->nb[1], w->nb[3], m->nb[1], m->nb[3], m->ne[3], mrange);
+        } else if (!rotate && single_pass) {
+            qsa_prefill_q8_tc_kernel<TK, false, true><<<grid, 128, 0, ctx.stream()>>>(
+                (const float *) q->data, (const char *) k->data, (const float *) w->data, (const half *) m->data,
+                (float *) dst->data, n_batch, n_kv, dst->nb[1], dst->nb[3],
+                q->nb[1], q->nb[2], q->nb[3], k->nb[2], k->nb[3],
+                w->nb[1], w->nb[3], m->nb[1], m->nb[3], m->ne[3], mrange);
+        } else {
+            qsa_prefill_q8_tc_kernel<TK, true, true><<<grid, 128, 0, ctx.stream()>>>(
+                (const float *) q->data, (const char *) k->data, (const float *) w->data, (const half *) m->data,
+                (float *) dst->data, n_batch, n_kv, dst->nb[1], dst->nb[3],
+                q->nb[1], q->nb[2], q->nb[3], k->nb[2], k->nb[3],
+                w->nb[1], w->nb[3], m->nb[1], m->nb[3], m->ne[3], mrange);
+        }
+    };
+    if (k->type == GGML_TYPE_Q8_0) {
+        launch_type(std::integral_constant<ggml_type, GGML_TYPE_Q8_0>{});
     } else {
-        qsa_prefill_q8_tc_kernel<true, true><<<grid, 128, 0, ctx.stream()>>>(
-            (const float *) q->data, (const char *) k->data, (const float *) w->data, (const half *) m->data,
-            (float *) dst->data, n_batch, n_kv, dst->nb[1], dst->nb[3],
-            q->nb[1], q->nb[2], q->nb[3], k->nb[2], k->nb[3],
-            w->nb[1], w->nb[3], m->nb[1], m->nb[3], m->ne[3], mrange);
+        launch_type(std::integral_constant<ggml_type, GGML_TYPE_Q4_0>{});
     }
     CUDA_CHECK(cudaGetLastError());
     return true;
@@ -1098,12 +1216,16 @@ bool ggml_cuda_qsa_prefill_q8_tc_try(
 bool ggml_cuda_qsa_decode_q8_dp4a_try(
         ggml_backend_cuda_context & ctx,
         ggml_tensor               * dst,
+        const ggml_type             eff_k_type,
         const char                * kp,
         const size_t                kstride,
         const size_t                kstream,
         const int32_t             * krows,
         const bool                  rows_skip_dead) {
     if (!ggml_cuda_qsa_q8_tc_enabled() || dst == nullptr || kp == nullptr) {
+        return false;
+    }
+    if (eff_k_type != GGML_TYPE_Q8_0 && !(eff_k_type == GGML_TYPE_Q4_0 && ggml_cuda_qsa_q4_tc_enabled())) {
         return false;
     }
     const int device = ctx.device;
@@ -1140,12 +1262,15 @@ bool ggml_cuda_qsa_decode_q8_dp4a_try(
     if (n_embd != 128 || n_head != 4 || n_batch < 1 || n_batch > 8 || n_stream <= 0 || n_kv < 0) {
         return false;
     }
+    if (krows == nullptr && (k->type != eff_k_type || k->ne[0] != 128 || k->ne[1] != 1 || k->ne[3] != n_stream)) {
+        return false;
+    }
     if (n_kv == 0) {
         return true;
     }
 
     if (q->nb[0] != sizeof(float) || w->nb[0] != sizeof(float) ||
-            (krows == nullptr && k->nb[0] != ggml_type_size(GGML_TYPE_Q8_0)) ||
+            (krows == nullptr && k->nb[0] != ggml_type_size(eff_k_type)) ||
             m->nb[0] != ggml_type_size(m->type) || dst->nb[0] != sizeof(float)) {
         return false;
     }
@@ -1168,42 +1293,45 @@ bool ggml_cuda_qsa_decode_q8_dp4a_try(
     const bool rotate      = (dst->op_params[0] & 1) != 0;
     const bool single_pass = q8tc_single_pass_enabled();
 
-    if (ggml_cuda_nano_qsa_decode_imma_try(
+    if (eff_k_type == GGML_TYPE_Q8_0 && ggml_cuda_nano_qsa_decode_imma_try(
             ctx, dst, kp, kstride, kstream, krows, rows_skip_dead, rotate, single_pass)) {
         return true;
     }
 
-    static std::atomic<bool> logged{false};
+    static std::atomic<bool> logged_q8{false};
+    static std::atomic<bool> logged_q4{false};
+    std::atomic<bool> & logged = (eff_k_type == GGML_TYPE_Q4_0) ? logged_q4 : logged_q8;
     if (!logged.exchange(true, std::memory_order_relaxed)) {
-        GGML_LOG_WARN("[QSA-Q8-TC] Streaming DP4A decode indexer engaged (n_batch=%lld, n_kv=%lld, direct_gather=%d, rot=%d, single=%d, mrange=%d)\n",
-            (long long) n_batch, (long long) n_kv, krows != nullptr ? 1 : 0, rotate ? 1 : 0, single_pass ? 1 : 0, mrange ? 1 : 0);
+        GGML_LOG_WARN("[QSA-Q8-TC] Streaming DP4A decode indexer engaged (type=%s, n_batch=%lld, n_kv=%lld, direct_gather=%d, rot=%d, single=%d, mrange=%d)\n",
+            ggml_type_name(eff_k_type), (long long) n_batch, (long long) n_kv, krows != nullptr ? 1 : 0, rotate ? 1 : 0, single_pass ? 1 : 0, mrange ? 1 : 0);
     }
 
     const dim3 grid((unsigned) n_kv_blocks, 1, (unsigned) n_stream);
     const dim3 block(32, 8);
 
-    auto launch = [&](auto maxt_tag) {
-        constexpr int MAXT = decltype(maxt_tag)::value;
+    auto launch = [&](auto type_tag, auto maxt_tag) {
+        constexpr ggml_type TK = decltype(type_tag)::value;
+        constexpr int MAXT     = decltype(maxt_tag)::value;
         if (!rotate && !single_pass) {
-            qsa_decode_q8_dp4a_kernel<MAXT, false, false><<<grid, block, 0, ctx.stream()>>>(
+            qsa_decode_q8_dp4a_kernel<TK, MAXT, false, false><<<grid, block, 0, ctx.stream()>>>(
                 (const float *) q->data, kp, (const float *) w->data, (const half *) m->data,
                 (float *) dst->data, n_batch, n_kv, dst->nb[1], dst->nb[3],
                 q->nb[1], q->nb[2], q->nb[3], kstride, kstream,
                 w->nb[1], w->nb[3], m->nb[1], m->nb[3], m->ne[3], mrange, rows_skip_dead, krows);
         } else if (rotate && !single_pass) {
-            qsa_decode_q8_dp4a_kernel<MAXT, true, false><<<grid, block, 0, ctx.stream()>>>(
+            qsa_decode_q8_dp4a_kernel<TK, MAXT, true, false><<<grid, block, 0, ctx.stream()>>>(
                 (const float *) q->data, kp, (const float *) w->data, (const half *) m->data,
                 (float *) dst->data, n_batch, n_kv, dst->nb[1], dst->nb[3],
                 q->nb[1], q->nb[2], q->nb[3], kstride, kstream,
                 w->nb[1], w->nb[3], m->nb[1], m->nb[3], m->ne[3], mrange, rows_skip_dead, krows);
         } else if (!rotate && single_pass) {
-            qsa_decode_q8_dp4a_kernel<MAXT, false, true><<<grid, block, 0, ctx.stream()>>>(
+            qsa_decode_q8_dp4a_kernel<TK, MAXT, false, true><<<grid, block, 0, ctx.stream()>>>(
                 (const float *) q->data, kp, (const float *) w->data, (const half *) m->data,
                 (float *) dst->data, n_batch, n_kv, dst->nb[1], dst->nb[3],
                 q->nb[1], q->nb[2], q->nb[3], kstride, kstream,
                 w->nb[1], w->nb[3], m->nb[1], m->nb[3], m->ne[3], mrange, rows_skip_dead, krows);
         } else {
-            qsa_decode_q8_dp4a_kernel<MAXT, true, true><<<grid, block, 0, ctx.stream()>>>(
+            qsa_decode_q8_dp4a_kernel<TK, MAXT, true, true><<<grid, block, 0, ctx.stream()>>>(
                 (const float *) q->data, kp, (const float *) w->data, (const half *) m->data,
                 (float *) dst->data, n_batch, n_kv, dst->nb[1], dst->nb[3],
                 q->nb[1], q->nb[2], q->nb[3], kstride, kstream,
@@ -1211,10 +1339,18 @@ bool ggml_cuda_qsa_decode_q8_dp4a_try(
         }
     };
 
-    if (n_batch <= 4) {
-        launch(std::integral_constant<int, 4>{});
+    if (eff_k_type == GGML_TYPE_Q8_0) {
+        if (n_batch <= 4) {
+            launch(std::integral_constant<ggml_type, GGML_TYPE_Q8_0>{}, std::integral_constant<int, 4>{});
+        } else {
+            launch(std::integral_constant<ggml_type, GGML_TYPE_Q8_0>{}, std::integral_constant<int, 8>{});
+        }
     } else {
-        launch(std::integral_constant<int, 8>{});
+        if (n_batch <= 4) {
+            launch(std::integral_constant<ggml_type, GGML_TYPE_Q4_0>{}, std::integral_constant<int, 4>{});
+        } else {
+            launch(std::integral_constant<ggml_type, GGML_TYPE_Q4_0>{}, std::integral_constant<int, 8>{});
+        }
     }
     CUDA_CHECK(cudaGetLastError());
     return true;
@@ -1245,13 +1381,16 @@ bool ggml_cuda_qsa_q8_tc_supports_rot(const int device, const ggml_tensor * dst)
     if (mrange && m->ne[0] != 2) {
         return false;
     }
+    const auto k_type_ok = [](const ggml_type t) {
+        return t == GGML_TYPE_Q8_0 || (t == GGML_TYPE_Q4_0 && ggml_cuda_qsa_q4_tc_enabled());
+    };
     const int64_t n_batch = q->ne[2];
     if (n_batch >= 8) {
         static const int exact_mode = [] {
             const char * v = std::getenv("GGML_CUDA_LID_EXACT");
             return v != nullptr ? std::atoi(v) : 0;
         }();
-        return ampere_mma_available(cc) && exact_mode != 2 && k->type == GGML_TYPE_Q8_0 &&
+        return ampere_mma_available(cc) && exact_mode != 2 && k_type_ok(k->type) &&
                ((k->nb[2] | k->nb[3]) & 3u) == 0u;
     }
     static const int lid_rows = [] {
@@ -1265,7 +1404,7 @@ bool ggml_cuda_qsa_q8_tc_supports_rot(const int device, const ggml_tensor * dst)
     if (lid_rows != 1 || (lid_multi == 2 && n_batch > 1)) {
         return false;
     }
-    if (k->type == GGML_TYPE_Q8_0) {
+    if (k_type_ok(k->type)) {
         return ((k->nb[2] | k->nb[3]) & 3u) == 0u;
     }
     // Decode direct-gather: k is F32 RESHAPE(GET_ROWS(Q8_0 pool, cells)) and lid_gather skips GET_ROWS.

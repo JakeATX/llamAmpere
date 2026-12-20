@@ -34868,6 +34868,17 @@ struct test_lightning_indexer_maskw : public test_lightning_indexer {
                         row[off + sizeof(d) + i] = 2;
                     }
                 }
+            } else if (t->type == GGML_TYPE_Q4_0) {
+                // Negative scale -65504 and nibble 10 (10 - 8 = +2): tests negative Q4_0 scale and f16 overflow magnitude.
+                const size_t blk = sizeof(ggml_fp16_t) + 16;
+                GGML_ASSERT(row.size() % blk == 0);
+                const ggml_fp16_t d = ggml_fp32_to_fp16(-65504.0f);
+                for (size_t off = 0; off < row.size(); off += blk) {
+                    std::memcpy(row.data() + off, &d, sizeof(d));
+                    for (size_t i = 0; i < 16; ++i) {
+                        row[off + sizeof(d) + i] = 0xAAu;
+                    }
+                }
             } else {
                 GGML_ABORT("lightning indexer maskw: unsupported type");
             }
@@ -56736,6 +56747,20 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     }
     test_cases.emplace_back(new test_lightning_indexer_rmask(128, 4, 129, 17, 2, 2, GGML_TYPE_Q8_0, true));
     test_cases.emplace_back(new test_lightning_indexer_rmask(128, 4, 129,  3, 1, 1, GGML_TYPE_Q8_0, true));
+    // Q4_0 block-32 indexer (Ampere INT8 TC prefill + streaming DP4A decode) across odd kv, masks, streams, WHT-128
+    for (int nb : { 1, 3, 4, 7, 8, 16, 65, 300 }) {
+        test_cases.emplace_back(new test_lightning_indexer(128, 4, 1001, nb, 1, 1, GGML_TYPE_Q4_0));
+        test_cases.emplace_back(new test_lightning_indexer_rmask(128, 4, 1001, nb, 1, 1, GGML_TYPE_Q4_0));
+    }
+    for (int kv : { 1, 63, 64, 65, 129 }) {
+        test_cases.emplace_back(new test_lightning_indexer(128, 4, kv, 17, 2, 1, GGML_TYPE_Q4_0));
+        test_cases.emplace_back(new test_lightning_indexer_rmask(128, 4, kv, 17, 2, 2, GGML_TYPE_Q4_0));
+        test_cases.emplace_back(new test_lightning_indexer_rmask(128, 4, kv, 5, 2, 2, GGML_TYPE_Q4_0));
+    }
+    test_cases.emplace_back(new test_lightning_indexer_rmask(128, 4, 129, 17, 2, 2, GGML_TYPE_Q4_0, true));
+    test_cases.emplace_back(new test_lightning_indexer_rmask(128, 4, 129,  3, 1, 1, GGML_TYPE_Q4_0, true));
+    test_cases.emplace_back(new test_lightning_indexer_maskw(GGML_TYPE_Q4_0, 4, 65, 9, 2, 2, -0.001f, -131008.0f, 1.0f, 2));
+    test_cases.emplace_back(new test_lightning_indexer_maskw(GGML_TYPE_Q4_0, 4, 65, 3, 1, 1, -0.001f, -131008.0f, 0.0f, 0));
     // rotated (WHT-128) pool keys that reach the indexer as a plain F32/F16 gather (graph evaluator could not
     // fuse the gather, e.g. multi-sequence decode next to a GDN state read): the query must be rotated too
     for (int ns : { 1, 2 }) {
