@@ -1555,6 +1555,7 @@ void llama_b1::start_streaming() {
             static const float decay = (float) std::clamp(atof(getenv("LLAMA_B1_TIER_DECAY") ? getenv("LLAMA_B1_TIER_DECAY") : "0.5"), 0.0, 1.0);
             tier->scale_scores(decay);
             tier->set_admit_layer_floor(0);
+            tier->clear_admit_state();
         }
         ram_at_begin = tier->stats();
     }
@@ -1843,6 +1844,17 @@ void llama_b1::coordinator() {
             // [B1A] admissions of this layer may only evict experts of the layers this prompt has passed
             if (llama_moe_ram_tier * t = llama_moe_ram_tier_global()) {
                 t->set_admit_layer_floor(il);
+                // the lent VRAM cache refills from the tier after the prompt: its experts of this layer stay
+                if (lent_probe && b1_env_int("LLAMA_B1_TIER_KEEP_LENT", 1) != 0) {
+                    for (int ti : layers[il].tensors) {
+                        const auto & et = exps[ti];
+                        for (int64_t e = 0; e < et.t->ne[2]; ++e) {
+                            if (lent_probe(et.t, e)) {
+                                t->set_keep(et.home_data, e);
+                            }
+                        }
+                    }
+                }
             }
         }
         if (k >= n_exp_slots()) {
@@ -2256,6 +2268,7 @@ void llama_b1::end(bool failed) {
                 (unsigned long long) (rs.fallbacks - ram_at_begin.fallbacks));
         if (b1_tier_admit()) {
             tier->set_admit_layer_floor(INT32_MAX);
+            tier->clear_admit_state();
             LLAMA_LOG_WARN("%s: [B1A] tier admission: %llu experts admitted (%.2f GiB), %llu rejected, %llu evictions; "
                     "pool %.2f of %.2f GiB in use\n", __func__,
                     (unsigned long long) (rs.admitted - ram_at_begin.admitted),
@@ -2416,7 +2429,7 @@ void llama_b1::route_layer(int il) {
         mask[e] = !ffn_all->expert_rows[e].empty();
         used += mask[e];
     }
-    if (b1_tier_admit() && !early_reads) {
+    if (b1_tier_admit()) {
         if (llama_moe_ram_tier * t = llama_moe_ram_tier_global()) {
             std::vector<float> w(mask.size(), 0.0f);
             for (size_t e = 0; e < w.size() && e < ffn_all->expert_rows.size(); ++e) {
@@ -2479,6 +2492,7 @@ void llama_b1::route_ubatch(int il, size_t u) {
 // [B1E] one routed step with early reads: read the experts each ubatch adds to the union as its ids land, then the
 // ones only the final routing shows (none when every ubatch was posted), and wait for all the pieces
 int llama_b1::early_step(size_t k) {
+    std::vector<float> adm_cnt; // [B1A] routed tokens per expert over the ubatches taken so far
     const int il   = steps[k].il;
     const int slot = steps[k].slot;
     const size_t n_roles = roles.size();
@@ -2516,16 +2530,13 @@ int llama_b1::early_step(size_t k) {
         for (; taken < n; ++taken) {
             ggml_backend_event_synchronize(early_ev[taken]);
             if (b1_tier_admit()) {
-                if (llama_moe_ram_tier * t = llama_moe_ram_tier_global()) {
-                    // [B1A] this ubatch's routed tokens raise the scores before its experts are read (and offered)
-                    std::vector<float> w(n_exp, 0.0f);
-                    const int32_t * ids = early_ids + (size_t) ub_row0[taken] * used;
-                    for (size_t i = 0; i < (size_t) ub_n[taken] * used; ++i) {
-                        if (ids[i] >= 0 && (uint32_t) ids[i] < n_exp) {
-                            w[(size_t) ids[i]] += 1.0f;
-                        }
+                // [B1A] this ubatch's routed tokens: the layer's counts so far, extrapolated for admission below
+                const int32_t * ids = early_ids + (size_t) ub_row0[taken] * used;
+                adm_cnt.resize(n_exp, 0.0f);
+                for (size_t i = 0; i < (size_t) ub_n[taken] * used; ++i) {
+                    if (ids[i] >= 0 && (uint32_t) ids[i] < n_exp) {
+                        adm_cnt[(size_t) ids[i]] += 1.0f;
                     }
-                    t->add_scores(il, w.data(), (int64_t) w.size());
                 }
             }
             const auto add = union_add(have, early_ids + (size_t) ub_row0[taken] * used, (size_t) ub_n[taken] * used);
@@ -2538,6 +2549,17 @@ int llama_b1::early_step(size_t k) {
                     have[x] = 1;
                     fresh.push_back(x);
                 }
+            }
+        }
+        if (b1_tier_admit() && taken > 0 && !adm_cnt.empty()) {
+            if (llama_moe_ram_tier * t = llama_moe_ram_tier_global()) {
+                std::vector<float> est(adm_cnt.size());
+                // final: route_layer already added the true counts to the scores
+                const float f = final ? 0.0f : (float) ub_n.size() / (float) taken;
+                for (size_t x = 0; x < est.size(); ++x) {
+                    est[x] = adm_cnt[x] * f;
+                }
+                t->set_admit_estimate(il, est.data(), (int64_t) est.size());
             }
         }
         if (!fresh.empty()) {

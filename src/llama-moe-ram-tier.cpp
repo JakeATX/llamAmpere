@@ -673,6 +673,8 @@ struct llama_moe_ram_tier::impl {
     std::unordered_map<int32_t, std::vector<size_t>> by_layer; // layer -> region indices
     std::vector<ram_entry> entries;
     int32_t admit_floor = INT32_MAX; // set_admit_layer_floor(): victims only from layers below it
+    std::vector<uint8_t> keep; // per entry: set_keep(), never an admission victim
+    std::unordered_map<int32_t, std::vector<float>> admit_est; // set_admit_estimate(): layer -> per-expert estimate
     std::vector<float> score; // per entry: frequency score for read(..., admit) (add_scores / ensure touches)
     std::vector<ram_pool> pools;
 
@@ -1023,7 +1025,7 @@ struct llama_moe_ram_tier::impl {
                 break;
             }
             const ram_region & vr = regions[entries[(size_t) sl.entry_id].region];
-            if (vr.layer >= admit_floor) {
+            if (vr.layer >= admit_floor || keep[(size_t) sl.entry_id]) {
                 continue;
             }
             seen++;
@@ -1301,6 +1303,7 @@ bool llama_moe_ram_tier::add(const void * host, int fd, size_t file_offset, size
     const size_t ridx = P.regions.size();
     P.entries.resize(P.entries.size() + (size_t) n_expert);
     P.score.resize(P.entries.size(), 0.0f);
+    P.keep.resize(P.entries.size(), 0);
     for (int64_t e = 0; e < n_expert; ++e) {
         P.entries[(size_t) (r.first + e)].region = (uint32_t) ridx;
     }
@@ -2028,6 +2031,8 @@ bool llama_moe_ram_tier::read(const void * host, size_t len, void * dst, bool ad
         {
             std::lock_guard<std::mutex> lk(P.mtx);
             ram_pool & pool = P.pools[r->pool_idx];
+            const auto est_it = P.admit_est.find(r->layer);
+            const std::vector<float> * est = est_it != P.admit_est.end() ? &est_it->second : nullptr;
             for (const seg & s : segs) {
                 if (s.ram_ptr != nullptr) {
                     continue;
@@ -2038,7 +2043,8 @@ bool llama_moe_ram_tier::read(const void * host, size_t len, void * dst, bool ad
                     if (en.slot >= 0 || en.loading) {
                         continue;
                     }
-                    const int32_t sidx = P.find_admit_victim_locked(pool, P.score[(size_t) id], scan);
+                    const float s_new = P.score[(size_t) id] + (est && (size_t) e < est->size() ? (*est)[(size_t) e] : 0.0f);
+                    const int32_t sidx = P.find_admit_victim_locked(pool, s_new, scan);
                     if (sidx < 0) {
                         P.st.admit_rejected++;
                         continue;
@@ -2107,6 +2113,25 @@ void llama_moe_ram_tier::scale_scores(float f) {
     for (float & x : P.score) {
         x *= f;
     }
+}
+
+void llama_moe_ram_tier::set_admit_estimate(int32_t layer, const float * est, int64_t n_expert) {
+    std::lock_guard<std::mutex> lk(pimpl->mtx);
+    pimpl->admit_est[layer].assign(est, est + std::max<int64_t>(n_expert, 0));
+}
+
+void llama_moe_ram_tier::set_keep(const void * host, int64_t e) {
+    std::lock_guard<std::mutex> lk(pimpl->mtx);
+    const ram_region * r = pimpl->find_locked(host, 1);
+    if (r != nullptr && e >= 0 && e < r->n_expert) {
+        pimpl->keep[(size_t) (r->first + e)] = 1;
+    }
+}
+
+void llama_moe_ram_tier::clear_admit_state() {
+    std::lock_guard<std::mutex> lk(pimpl->mtx);
+    pimpl->admit_est.clear();
+    std::fill(pimpl->keep.begin(), pimpl->keep.end(), 0);
 }
 
 void llama_moe_ram_tier::set_admit_layer_floor(int32_t layer) {
@@ -2223,6 +2248,9 @@ void llama_moe_ram_tier::add_scores(int32_t, const float *, int64_t) {}
 void llama_moe_ram_tier::scale_scores(float) {}
 float llama_moe_ram_tier::score(const void *, int64_t) const { return 0.0f; }
 void llama_moe_ram_tier::set_admit_layer_floor(int32_t) {}
+void llama_moe_ram_tier::set_admit_estimate(int32_t, const float *, int64_t) {}
+void llama_moe_ram_tier::set_keep(const void *, int64_t) {}
+void llama_moe_ram_tier::clear_admit_state() {}
 llama_moe_ram_stats llama_moe_ram_tier::stats() const { return {}; }
 void llama_moe_ram_tier::print_stats(const char *) const {}
 bool llama_moe_ram_tier::resident(const void *, int64_t) const { return false; }

@@ -193,6 +193,12 @@ public:
     // admission victims must belong to a layer below `layer` (B1: the layers this prompt has passed, so an expert a
     // later layer of the same prompt will hit is not evicted first); INT32_MAX = any layer
     void  set_admit_layer_floor(int32_t layer);
+    // admission: a newcomer of `layer` competes with score + estimate[e] (B1: this prompt's routed tokens extrapolated
+    // from the ubatches seen so far; its true count is added to the score once the layer's routing is final)
+    void  set_admit_estimate(int32_t layer, const float * est, int64_t n_expert);
+    // admission never evicts a kept entry (B1: experts the lent VRAM cache refills from the tier after the prompt)
+    void  set_keep(const void * host, int64_t e);
+    void  clear_admit_state(); // drops estimates and keeps
 
     llama_moe_ram_stats stats() const;
     void print_stats(const char * tag) const;

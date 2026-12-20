@@ -392,6 +392,38 @@ int main() {
         CHECK(memcmp(one.data(), file_a(0), stride_a) == 0);
     }
 
+    // Test 2f: set_admit_estimate() lifts a newcomer of its layer; set_keep() entries are never admission victims;
+    // clear_admit_state() drops both
+    {
+        const size_t sb = align_up_64(stride_a);
+        llama_moe_ram_tier tier(align_up_4k(2 * sb), 2);
+        CHECK(tier.add(host_a, fd, head_a, stride_a, n_exp, 0, &tier));
+        CHECK(tier.finalize(false));
+        std::vector<float> w(n_exp, 0.0f);
+        w[0] = 10.0f; w[1] = 20.0f; w[5] = 5.0f;
+        tier.add_scores(0, w.data(), n_exp);
+        tier.epoch();
+        std::vector<char> one(stride_a);
+        CHECK(tier.read(host_a, stride_a, one.data(), true, 32));
+        CHECK(tier.read(host_a + stride_a, stride_a, one.data(), true, 32));
+        CHECK(tier.read(host_a + 5 * stride_a, stride_a, one.data(), true, 32)); // 5 < 10: rejected
+        CHECK(!tier.resident(host_a, 5));
+        std::vector<float> est(n_exp, 0.0f);
+        est[5] = 30.0f; // 5 + 30 > 20 > 10
+        tier.set_admit_estimate(0, est.data(), n_exp);
+        tier.set_keep(host_a, 0);                         // expert 0 (score 10) kept: the victim must be expert 1
+        CHECK(tier.read(host_a + 5 * stride_a, stride_a, one.data(), true, 32));
+        CHECK(tier.resident(host_a, 5) && tier.resident(host_a, 0) && !tier.resident(host_a, 1));
+        CHECK(memcmp(one.data(), file_a(5 * stride_a), stride_a) == 0);
+        tier.clear_admit_state();
+        w.assign(n_exp, 0.0f);
+        w[5] = 30.0f; // the layer's true count arrives (route_layer): 35
+        w[7] = 12.0f; // 12 > 10 (expert 0, no longer kept) but < 35
+        tier.add_scores(0, w.data(), n_exp);
+        CHECK(tier.read(host_a + 7 * stride_a, stride_a, one.data(), true, 32));
+        CHECK(tier.resident(host_a, 7) && !tier.resident(host_a, 0) && tier.resident(host_a, 5));
+    }
+
     // -------------------------------------------------------------------------
     // Test 3: STRP ranked warm-seeding (gate/down loaded together, 0 evictions)
     // -------------------------------------------------------------------------
