@@ -9,6 +9,7 @@
 
 #include "nano-mmid2.cuh"
 #include "nano-mmid2-common.h"
+#include "mmid-mxfp4-down.cuh"
 #include "mmvq.cuh"
 #include "ggml-backend-impl.h"
 
@@ -2668,6 +2669,9 @@ bool ggml_cuda_nano_mmid2_try(ggml_backend_cuda_context & ctx, ggml_tensor * dst
     return false;
 #else
     const int force = ctx.nano_mmid2_force;
+    if (force == 0 && ggml_cuda_mmid_mxfp4_down_try(ctx, dst)) {
+        return true;
+    }
     if (force < 0 || (force == 0 && !nano_mmid2_env_master())) {
         return false;
     }
