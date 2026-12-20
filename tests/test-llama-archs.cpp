@@ -2114,10 +2114,7 @@ static int test_nemochonk_mtp(const size_t seed, const float stdev) {
     return !ok;
 }
 
-// [NANO-MTPNARROW] LLAMA_NANO_MTP_NARROW=1: an MTP decode with no output row (the catch-up of the verified rows) stores the
-// attention K/V and the indexer key only. Rounds as in sequential MTP drafting: a 2-row catch-up (no output), then the
-// 1-row draft step (logits), then the draft row is removed (the next catch-up rewrites it). The draft logits must be
-// bit-identical with the flag off and on, and with the flag on no catch-up decode may compute the indexer scores.
+// [NANO-MTPNARROW] Compare the cache after each catch-up, before a draft can overwrite a row or top-k can hide a changed key.
 static void nanonarrow_setenv(const char * v) {
 #ifdef _WIN32
     _putenv_s("LLAMA_NANO_MTP_NARROW", v);
@@ -2191,9 +2188,15 @@ static int test_nemochonk_mtp_narrow(const size_t seed, const float stdev) {
         std::copy(r, r + n_embd, h.begin() + (size_t) i*n_embd);
     }
 
-    // one full drafting run; returns the draft-step logits and counts the attention tensors computed in catch-up decodes
+    struct result {
+        std::vector<float> logits;
+        std::vector<std::vector<uint8_t>> states;
+        int64_t n_attn = 0;
+    };
+
     // nextn: 0 = masked (as common/speculative.cpp sets the draft context), 1 = unmasked reader, 2 = not requested
-    auto run = [&](const char * flag, int nextn, std::vector<float> & out, int64_t & n_catchup_attn) {
+    auto run = [&](const char * flag, int nextn) {
+        result out;
         nanonarrow_setenv(flag);
         nanonarrow_cb_state st;
         llama_context_params dp = cp;
@@ -2224,34 +2227,46 @@ static int test_nemochonk_mtp_narrow(const size_t seed, const float stdev) {
             st.counting = false;
             if (logits) {
                 const float * l = llama_get_logits_ith(draft.get(), (int32_t) cnt - 1);
-                out.insert(out.end(), l, l + n_vocab);
+                if (!l) {
+                    throw std::runtime_error("missing MTP draft logits");
+                }
+                out.logits.insert(out.logits.end(), l, l + n_vocab);
+            } else {
+                // Full hybrid sequence state includes the attention K/V and the separate indexer cache.
+                auto & state = out.states.emplace_back(llama_state_seq_get_size(draft.get(), 0));
+                if (state.empty() || llama_state_seq_get_data(draft.get(), state.data(), state.size(), 0) != state.size()) {
+                    throw std::runtime_error("failed to save MTP catch-up state");
+                }
             }
         };
-        // a 4-row prompt catch-up, then rounds of 2-row catch-up + 1-row draft step
+        // M1 advances by one row on rejection and two on acceptance.
         decode(0, 4, false);
-        for (uint32_t i = 4; i + 3 <= n; i += 2) {
-            decode(i, 2, false);
-            decode(i + 2, 1, true);
-            llama_memory_seq_rm(llama_get_memory(draft.get()), 0, (llama_pos) (i + 2), -1);
+        for (uint32_t i = 4, cnt = 1; i + cnt < n; cnt = 3 - cnt) {
+            decode(i, cnt, false);
+            i += cnt;
+            decode(i, 1, true);
+            if (!llama_memory_seq_rm(llama_get_memory(draft.get()), 0, (llama_pos) i, -1)) {
+                throw std::runtime_error("failed to remove the MTP draft row");
+            }
         }
-        n_catchup_attn = st.n_score;
+        out.n_attn = st.n_score;
+        return out;
     };
 
     int rc = 0;
     static const char * nextn_name[3] = { "masked", "unmasked", "off" };
     for (const int nextn : { 0, 1, 2 }) {
-        std::vector<float> off, on;
-        int64_t attn_off = 0, attn_on = 0;
-        run("0", nextn, off, attn_off);
-        run("1", nextn, on, attn_on);
-        bool finite = !off.empty() && off.size() == on.size();
-        for (float x : on) { finite &= std::isfinite(x); }
-        const bool same = finite && std::memcmp(off.data(), on.data(), off.size()*sizeof(float)) == 0;
+        const auto off = run("0", nextn);
+        const auto on  = run("1", nextn);
+        bool finite = !off.logits.empty() && off.logits.size() == on.logits.size();
+        for (float x : on.logits) { finite &= std::isfinite(x); }
+        const bool same = finite && std::memcmp(off.logits.data(), on.logits.data(), off.logits.size()*sizeof(float)) == 0;
+        const bool same_cache = !off.states.empty() && off.states == on.states;
         // masked or no nextn: the narrow graph must engage; an unmasked nextn reader keeps the full graph
-        const bool engaged_ok = attn_off > 0 && (nextn != 1 ? attn_on == 0 : attn_on == attn_off);
-        const bool ok = same && engaged_ok;
-        printf("nemochonk MTP narrow catch-up, nextn %s: %zu draft rows bit-identical %s, catch-up attention tensors off %" PRId64 " on %" PRId64 " %s\n",
-                nextn_name[nextn], off.size()/n_vocab, same ? "yes" : "NO", attn_off, attn_on, ok ? "OK" : "FAIL");
+        const bool engaged_ok = off.n_attn > 0 && (nextn != 1 ? on.n_attn == 0 : on.n_attn == off.n_attn);
+        const bool ok = same && same_cache && engaged_ok;
+        printf("nemochonk MTP narrow catch-up, nextn %s: %zu draft rows bit-identical %s, %zu cache states bit-identical %s, catch-up attention tensors off %" PRId64 " on %" PRId64 " %s\n",
+                nextn_name[nextn], off.logits.size()/n_vocab, same ? "yes" : "NO", off.states.size(), same_cache ? "yes" : "NO", off.n_attn, on.n_attn, ok ? "OK" : "FAIL");
         rc |= !ok;
     }
     nanonarrow_setenv("0");
