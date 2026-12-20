@@ -1,4 +1,5 @@
 #include "models.h"
+#include "../../ggml/src/ggml-sparse-mqa.h" // ggml_smqa_dims_ok_impl: the op's size limits, shared with the validator
 #include "ggml-nano-q8mv.h"
 #include "llama-ext.h"
 #include "ggml-gpu-mask.h"
@@ -13,6 +14,7 @@
 #include <atomic>
 #include <cstdlib>
 #include <cstring>
+#include <mutex>
 
 // Mistral 5 NemoChonk. Ported by hand from the upstream NemoChonk pull requests (MIT; Xuan Son Nguyen, Theophile Lafargue)
 // and adapted to this tree: the sparse attention path follows qwen4exp's store / SJ-KVaRN / attention sequence, the MoE
@@ -29,6 +31,64 @@ static bool nc_gdp_fused_requested() {
 static bool nc_gdp_tapefold_requested() {
     const char * e = getenv("LLAMA_M5_GDP_TAPEFOLD");
     return e != nullptr && e[0] != '\0' && strcmp(e, "0") != 0;
+}
+
+// LLAMA_M5_SMQA=1 (default 0): sparse MQA op for the 8 sparse attention layers (lane M5-ATTN, wired by M5-WIRE-ATTN).
+// Strict values: unset/""/"0" = off, "1" = decode/draft (<= 8 tokens), "2" = decode + prefill. Any other value warns once and stays off.
+static int nc_smqa_mode() {
+    const char * e = getenv("LLAMA_M5_SMQA");
+    if (e == nullptr || e[0] == '\0' || strcmp(e, "0") == 0) {
+        return 0;
+    }
+    if (strcmp(e, "1") == 0) {
+        return 1;
+    }
+    if (strcmp(e, "2") == 0) {
+        return 2;
+    }
+    static std::atomic<int> n_bad{-1};
+    if (llama_log_once(n_bad)) {
+        LLAMA_LOG_WARN("%s: [M5-WIRE-ATTN] ignoring invalid LLAMA_M5_SMQA='%s' (expected 0, 1, or 2); staying off\n", __func__, e);
+    }
+    return 0;
+}
+
+static bool nc_smqa_width_once(uint32_t bit) {
+    static std::mutex mtx;
+    static int eng_epoch = -1;
+    static uint32_t eng_mask = 0;
+    const int epoch = ggml_log_once_epoch();
+    std::lock_guard<std::mutex> lock(mtx);
+    if (eng_epoch != epoch) {
+        eng_epoch = epoch;
+        eng_mask = 0;
+    }
+    const bool first = (eng_mask & bit) == 0;
+    eng_mask |= bit;
+    return first;
+}
+
+static bool nc_smqa_reason_once(const char * why) {
+    static std::mutex mtx;
+    static int seen_epoch = -1;
+    static const char * seen[24];
+    static size_t n_seen = 0;
+    const int epoch = ggml_log_once_epoch();
+    std::lock_guard<std::mutex> lock(mtx);
+    if (seen_epoch != epoch) {
+        seen_epoch = epoch;
+        n_seen = 0;
+    }
+    for (size_t i = 0; i < n_seen; ++i) {
+        if (seen[i] == why || strcmp(seen[i], why) == 0) {
+            return false;
+        }
+    }
+    if (n_seen < sizeof(seen) / sizeof(seen[0])) {
+        seen[n_seen++] = why;
+        return true;
+    }
+    return false;
 }
 
 static bool nc_fuse_tail_enabled() {
@@ -713,22 +773,122 @@ ggml_tensor * llm_build_nemochonk_base::build_dsa(
     }
     top_k = ggml_cont(ctx0, top_k);
     cb(top_k, "indexer_top_k", il);
+
+    // LLAMA_M5_SMQA=1 (default off): the sparse MQA op reads only the picked rows of the cache (lane M5-ATTN). Any shape it
+    // does not take falls back to the masked flash attention below, which is the unchanged plain graph.
+    const int smqa_mode = nc_smqa_mode();
+    if (smqa_mode != 0) {
+        const char * why = nullptr;
+        ggml_tensor * out = build_dsa_smqa(inp, q, K, V, top_k, n_stream, il, &why);
+        if (out != nullptr) {
+            const uint32_t bit = n_tokens == 1 ? 1u : (n_tokens <= 8 ? 2u : 4u);
+            if (nc_smqa_width_once(bit)) {
+                LLAMA_LOG_WARN("%s: [M5-WIRE-ATTN] graph SELECTED sparse MQA (LLAMA_M5_SMQA=%d, width=%s; chosen at graph build, not proof of a run): reads the top-%lld rows of the SJ-KVaRN cache (layer %d, K %s, %lld tokens, cache rows %lld; logged once per width class)\n",
+                        __func__, smqa_mode, n_tokens == 1 ? "decode-1" : (n_tokens <= 8 ? "draft-2..8" : "prefill"),
+                        (long long) n_top_k, il, ggml_type_name(K->type), (long long) n_tokens, (long long) K->ne[2]);
+            }
+            return finish_dsa_out(inp, out, V, il);
+        }
+        const char * reason = why ? why : "unsupported shape";
+        if (nc_smqa_reason_once(reason)) {
+            LLAMA_LOG_WARN("%s: [M5-WIRE-ATTN] NOT ENGAGED, plain masked attention: %s (layer %d, %lld tokens, first occurrence of this reason)\n",
+                    __func__, reason, il, (long long) n_tokens);
+        }
+    }
+
     auto * sel = build_top_k_mask(mask, top_k, il);
     cb(sel, "kq_mask_dsa", il);
 
-    // Where a fused sparse kernel plugs in (lane M5-ATTN, ggml_sparse_mqa, switch LLAMA_M5_SMQA): K/V of the layer and top_k
-    // replace the mask below. Until then n_kv_max lets the CUDA flash attention gather the visible cells.
+    // n_kv_max lets the CUDA flash attention gather the visible cells.
     q = build_attn_turbo_q(q, K, mctx_cur);
     auto * out = build_attn_mha(q, K, V, nullptr, sel, nullptr, nullptr, nullptr, n_top_k, kq_scale, il);
     cb(out, "kqv_out", il);
     GGML_ASSERT(sj_kvarn_pending.body == nullptr && "SJ-KVaRN cache requires the flash-attention path");
 
+    return finish_dsa_out(inp, out, V, il);
+}
+
+ggml_tensor * llm_build_nemochonk_base::finish_dsa_out(
+        llm_graph_input_attn_kv * inp, ggml_tensor * out, ggml_tensor * V, int il) {
+    const auto & l = model.layers[il];
     out = build_attn_turbo_v_out(out, V, il);
     // the rotation is its own inverse, so undo it on the value side of the output
     if (inp->self_v_rot[il]) {
         out = llama_mul_mat_hadamard(ctx0, out, inp->self_v_rot[il]);
     }
     return build_lora_mm(l.wo, out);
+}
+
+// The sparse MQA path of build_dsa. Returns the attention output [256*16, n_tokens] (cache basis undone), or nullptr with *why
+// set when this layer / ubatch shape is not supported (the caller then builds the plain masked attention; nothing has been
+// added to the graph in that case). Single stream, single sequence, SJ-KVaRN scalar 4/4 body, F16 or Q8_0 ring.
+ggml_tensor * llm_build_nemochonk_base::build_dsa_smqa(
+        llm_graph_input_attn_kv * inp, ggml_tensor * q, ggml_tensor * K, ggml_tensor * V, ggml_tensor * top_k,
+        int64_t n_stream, int il, const char ** why) {
+    const auto * mctx_cur = inp->mctx;
+    auto & p = sj_kvarn_pending;
+    if (model.split_mode() == LLAMA_SPLIT_MODE_TENSOR)    { *why = "tensor-split multi-GPU (-sm tensor) is not supported"; return nullptr; }
+    if (p.body == nullptr)                                { *why = "no SJ-KVaRN body (plain cache)"; return nullptr; }
+    if (p.selected != nullptr || p.wush_ao != nullptr || p.kunrot || p.inksj || p.half_side >= 0 || p.swa_plain || mctx_cur->is_sj_kvarn_swa()) {
+                                                            *why = "SJ-KVaRN variant (QSA / WUSH / INKKV / half / SWA) not covered"; return nullptr; }
+    if (p.bits_k != 4 || p.bits_v != 4 || p.body->op_params[7] != 0) {
+                                                            *why = "body is not scalar 4/4"; return nullptr; }
+    const int32_t sj_group = (int32_t) mctx_cur->get_sj_kvarn().group;
+    if (sj_group != 128)                                  { *why = "SJ-KVaRN group size is not 128 (CUDA op requires G=128)"; return nullptr; }
+    if (n_stream != 1 || (p.n_kv_streams && p.n_kv_streams->size() > 1) || ubatch.n_seqs_unq > 1 || ubatch.is_ragged() || ubatch.is_pos_2d()) {
+                                                            *why = "more than one stream or sequence or 2D pos in the ubatch"; return nullptr; }
+    if (K->type != GGML_TYPE_F16 && K->type != GGML_TYPE_Q8_0) { *why = "ring/sink K type is not F16 or Q8_0"; return nullptr; }
+    if (V->type != K->type)                               { *why = "K and V ring types differ"; return nullptr; }
+    if (q->ne[0] != 256 || q->ne[1] != 16 || K->ne[0] != 256 || V->ne[0] != 256 ||
+            K->ne[1] != 1 || V->ne[1] != 1 || K->ne[2] < 1 || V->ne[2] != K->ne[2] || K->ne[3] != 1 || V->ne[3] != 1) {
+                                                            *why = "head layout is not 16 x 256 with one K/V head"; return nullptr; }
+    // tiered KV (--kv-tier): the body may sit in hybrid storage whose evicted records need the tier's device-map lookup; the sparse
+    // kernel reads the body pointer directly. Refuse for the whole tier-enabled lifetime so a captured graph cannot turn unsafe.
+    if (mctx_cur->kv_tier_on())                           { *why = "tiered KV storage (--kv-tier) is on"; return nullptr; }
+    if (!cparams.causal_attn)                             { *why = "non-causal attention (the op always applies the causal bound)"; return nullptr; }
+    if (!ggml_smqa_dims_ok_impl(top_k->ne[0], n_tokens, 1)) { *why = "top-k or token count outside the op limits (top-k <= 4096, tokens <= 65535, scratch)"; return nullptr; }
+    if (n_tokens > 8 && nc_smqa_mode() != 2)              { *why = "prefill gather is opt-in (LLAMA_M5_SMQA=2): larger compute buffer"; return nullptr; }
+    if (!ggml_sparse_mqa_prefer_gather((int64_t) mctx_cur->get_n_kv(), n_tokens, top_k->ne[0])) {
+                                                            *why = "masked tiled pass preferred at this depth (GGML_SMQA_XOVER)"; return nullptr; }
+    if (p.desc == nullptr || p.desc->ne[1] != 1 || mctx_cur->tree1seq_live(&ubatch)) { *why = "descriptor/tree mask"; return nullptr; }
+    // Mirror the CUDA backend checks (ggml_sparse_mqa_cuda_ok) before adding any node so an unsupported view/body falls back
+    // to masked flash attention instead of silently running the op on the CPU backend.
+    const size_t kv_row_bytes = ggml_row_size(K->type, 256);
+    if (K->nb[0] != ggml_type_size(K->type) || V->nb[0] != ggml_type_size(V->type) ||
+            K->nb[2] < kv_row_bytes || V->nb[2] < kv_row_bytes ||
+            !ggml_smqa_view_ok(K, 16) || !ggml_smqa_view_ok(V, 16)) {
+                                                            *why = "K/V ring layout or alignment rejected by CUDA op"; return nullptr; }
+    if (top_k->type != GGML_TYPE_I32 || top_k->nb[0] != sizeof(int32_t) || !ggml_smqa_view_ok(top_k, 4) ||
+            p.desc->type != GGML_TYPE_I32 || p.desc->nb[0] != sizeof(int32_t) || p.desc->ne[0] < GGML_SJKVARN_DESC_N_ENTRIES ||
+            !ggml_smqa_view_ok(p.desc, 4)) {
+                                                            *why = "indices/descriptor alignment or type rejected by CUDA op"; return nullptr; }
+    const size_t rec_bytes = ggml_sj_kvarn_rec_bytes(256, sj_group, p.bits_k, p.bits_v);
+    if (p.body->type != GGML_TYPE_I8 || !ggml_is_contiguous(p.body) || !ggml_smqa_view_ok(p.body, 4) ||
+            rec_bytes == 0 || ggml_nbytes(p.body) == 0 || ggml_nbytes(p.body) % rec_bytes != 0) {
+                                                            *why = "SJ-KVaRN body storage rejected by CUDA op"; return nullptr; }
+    if (!p.fused_rot && ggml_is_contiguous(q) && q->type == GGML_TYPE_F32 && !ggml_smqa_view_ok(q, 16)) {
+                                                            *why = "q alignment or stride rejected by CUDA op"; return nullptr; }
+
+    const int group = p.rot_group ? p.rot_group : 256;
+    const int64_t T = n_tokens;
+    // q is in the cache basis already unless the FA node would have rotated it itself (fused rotation)
+    if (p.fused_rot) {
+        q = ggml_turbo_wht(ctx0, ggml_is_contiguous(q) ? q : ggml_cont(ctx0, q), 0, group, nullptr);
+    }
+    if (!ggml_is_contiguous(q)) { q = ggml_cont(ctx0, q); }
+    if (q->type != GGML_TYPE_F32) { q = ggml_cast(ctx0, q, GGML_TYPE_F32); }
+    q = ggml_reshape_4d(ctx0, q, 256, 16, T, 1);
+    // K/V [d, 1, rows, 1] -> [d, rows, 1, 1], the layout of the op
+    auto * k = ggml_permute(ctx0, K, 0, 2, 1, 3);
+    auto * v = ggml_permute(ctx0, V, 0, 2, 1, 3);
+    auto * idx = ggml_reshape_4d(ctx0, top_k, top_k->ne[0], T, 1, 1);
+    auto * op = ggml_sparse_mqa(ctx0, q, k, v, idx, p.desc, 1.0f/sqrtf(float(n_embd_head_k)));
+    ggml_sparse_mqa_set_sj_kvarn(op, p.body, p.bits_k, p.bits_v, (int32_t) mctx_cur->get_sj_kvarn().group);
+    cb(op, "smqa_out", il);
+    p = {}; // consumed, as build_attn_mha does
+    // output is in the cache basis: undo the rotation
+    ggml_tensor * out = ggml_turbo_wht(ctx0, op, 1, group, nullptr);
+    return ggml_reshape_2d(ctx0, out, 256*16, T);
 }
 
 // linear attention layer. Three chained delta updates per token (Householder-style), one q read after the last.

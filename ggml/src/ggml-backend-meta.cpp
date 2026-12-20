@@ -225,8 +225,8 @@ static bool ggml_backend_meta_device_supports_op(ggml_backend_dev_t dev, const g
     if (ggml_flash_attn_ext_has_bias(op) || op->op == GGML_OP_LSA_PREFETCH) {
         return false;
     }
-    if (op->op == GGML_OP_GDP_NET) {
-        return false; // no split-state rule for GDP_NET yet (-sm tensor): refuse instead of aborting in the split-state switch
+    if (op->op == GGML_OP_GDP_NET || op->op == GGML_OP_SPARSE_MQA) {
+        return false; // no split-state rule for GDP_NET/SPARSE_MQA yet (-sm tensor): refuse instead of aborting in the split-state switch
     }
 
     GGML_ASSERT(ggml_backend_dev_is_meta(dev));
