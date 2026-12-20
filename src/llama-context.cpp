@@ -8320,12 +8320,21 @@ void llama_context::layer_inp_dev_alloc() {
         // tight 8/10/12 GB cards (including --fit off) keep CUDA Graph/pool headroom and fall back cleanly to host copies.
         if (layer_inp_dev_dev && !ggml_backend_buft_is_host(buft) && !forced) {
             const size_t need_bytes     = ggml_nbytes(layer_inp_dev);
-            const size_t min_free_bytes = (size_t) (min_e ? std::max(0, std::atoi(min_e)) : default_headroom_mib) << 20;
             size_t free_mem = 0, total_mem = 0;
             ggml_backend_dev_memory(layer_inp_dev_dev, &free_mem, &total_mem);
             if (ggml_backend_dev_type(layer_inp_dev_dev) == GGML_BACKEND_DEVICE_TYPE_META) {
                 ggml_backend_meta_device_get_memory_min(layer_inp_dev_dev, &free_mem, &total_mem);
             }
+            // opt-in (LLAMA_DSPARK_DEV_INJECT_SCALED_HEADROOM=1): on a 24 GB-class card a small buffer (a few hundred
+            // prompt rows) needs less headroom than a full-batch one: 4x its size, at least 128 MiB, at most the
+            // caller's default; off (default) and small cards keep the flat rule.
+            // Case: -b 512 on a 30B dense target + 5-layer DFlash drafter at 1M ctx on a 3090 = 65 MiB with 390 MiB
+            // free, refused by the flat 512 MiB rule; the host-copy fallback idles the GPU ~50 ms per 512 prompt rows.
+            const int    need_mib       = (int) (need_bytes >> 20);
+            const char * scaled_e       = std::getenv("LLAMA_DSPARK_DEV_INJECT_SCALED_HEADROOM");
+            const bool   big_card       = scaled_e && std::atoi(scaled_e) > 0 && total_mem >= ((size_t) 23552 << 20);
+            const int    scaled_mib     = big_card ? std::min(default_headroom_mib, std::max(128, 4 * need_mib)) : default_headroom_mib;
+            const size_t min_free_bytes = (size_t) (min_e ? std::max(0, std::atoi(min_e)) : scaled_mib) << 20;
             if (total_mem > 0 && free_mem < need_bytes + min_free_bytes) {
                 if (log_skip) {
                     LLAMA_LOG_INFO("%s: skipping %.2f MiB layer_inp_dev (free %.2f MiB < need + %.2f MiB headroom; set LLAMA_DSPARK_DEV_INJECT=1 to force)\n",
