@@ -127,6 +127,10 @@ public:
         ggml_backend_tensor_set(ctrl, host.data(), 0, host.size() * sizeof(int32_t));
     }
 
+    bool sync_before_set_inputs() const override {
+        return ctrl != nullptr && ctrl->buffer != nullptr && !ggml_backend_buffer_is_host(ctrl->buffer);
+    }
+
     bool can_reuse(const llm_graph_params & params) override {
         const auto * mctx_hyb = static_cast<const llama_memory_hybrid_idx_context *>(params.mctx);
         const auto * mctx_new = mctx_hyb ? mctx_hyb->get_recr() : nullptr;
