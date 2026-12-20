@@ -9988,6 +9988,47 @@ void llama_kv_cache::set_input_kq_mask(ggml_tensor * dst, const llama_ubatch * u
     //LLAMA_LOG_ERROR("%s: kq mask time: %0.3f ms\n", __func__, (t_end - t_start)/1000.0);
 }
 
+// Convert a non-SWA causal TREE1SEQ row's visible cells ([0, c0) plus vis_bits over contiguous
+// tail cells [c0, c0 + n_tail)) into at most 2 disjoint intervals for ggml_gpu_mask_row:
+//   (j < sink_end) || (j >= win_beg && j < win_end)
+// Returns false if >2 disjoint visible intervals are required (caller falls back to host fill).
+static bool llama_tree1seq_gpu_mask_row(
+        int64_t c0, int64_t n_kv, int64_t n_tail, uint64_t vis_bits, ggml_gpu_mask_row & out) {
+    if (n_kv <= 0 || c0 < 0 || n_tail < 0 || n_tail > 64) {
+        return false;
+    }
+    const int64_t pre = std::min<int64_t>(c0, n_kv);
+    int64_t cj = 0;
+    while (cj < n_tail && ((vis_bits >> cj) & 1ull) != 0ull) {
+        ++cj;
+    }
+    const int64_t k0 = cj;
+    while (cj < n_tail && ((vis_bits >> cj) & 1ull) == 0ull) {
+        ++cj;
+    }
+    ggml_gpu_mask_row r = { 0, 0, 0 };
+    if (cj == n_tail) {
+        r.win_end = (int32_t) (pre + k0);
+    } else {
+        const int64_t b = cj;
+        while (cj < n_tail && ((vis_bits >> cj) & 1ull) != 0ull) {
+            ++cj;
+        }
+        const int64_t e = cj;
+        while (cj < n_tail) {
+            if (((vis_bits >> cj) & 1ull) != 0ull) {
+                return false;
+            }
+            ++cj;
+        }
+        r.sink_end = (int32_t) (pre + k0);
+        r.win_beg  = (int32_t) (pre + b);
+        r.win_end  = (int32_t) (pre + e);
+    }
+    out = ggml_gpu_mask_normalize_row(r, n_kv);
+    return true;
+}
+
 void llama_kv_cache::set_input_attn_mask(const llm_attn_mask & attn_mask, const llama_ubatch * ubatch, bool causal_attn) const {
     // fill the cell rows of each slice (upstream kv_rows; get_n_kv_rows() keeps them off on the fork's KV paths)
     if (attn_mask.rows && attn_mask.rows->buffer) {
@@ -10014,8 +10055,101 @@ void llama_kv_cache::set_input_attn_mask(const llm_attn_mask & attn_mask, const 
             GGML_ASSERT(attn_mask.rows->ne[0] == dst->ne[0] && attn_mask.rows->ne[1] == dst->ne[3]);
         }
 
-        // TREE1SEQ: the tree's ubatch fills the mask on the host (no deferred device fill) and gets the ancestor bits
+        // TREE1SEQ: prefer deferred GPU mask (LLAMA_NANO_GPU_MASK=1) when non-SWA causal with <=2 visible
+        // intervals per row (exact for 1-branch trees like [r,A,B], [r,A,A2,B], [r,A,A2,B,B2]; zero H2D copy);
+        // otherwise fill on the host and patch ancestor bits.
         const bool tree = tree1seq_live(ubatch);
+        const bool eff_causal = causal_attn ||
+                (hparams.non_causal_type == LLAMA_NON_CAUSAL_TYPE_SWA_ONLY && swa_type == LLAMA_SWA_TYPE_NONE);
+        if (tree && ggml_gpu_mask_enabled() && kq_mask_defer_ok &&
+                (dst->type == GGML_TYPE_F16 || dst->type == GGML_TYPE_F32) &&
+                swa_type == LLAMA_SWA_TYPE_NONE && eff_causal && !hparams.use_alibi &&
+                rows == nullptr && !attn_mask.block_uniform && ubatch != nullptr &&
+                !ubatch->is_pos_2d() && !(ubatch->is_ragged() && this->n_stream > 1) &&
+                dst->ne[2] == 1 && dst->ne[3] == 1 && ggml_is_contiguous(dst) &&
+                ggml_backend_buffer_is_host(dst->buffer) &&
+                ubatch->n_tokens > 0 && ubatch->n_tokens <= 64 &&
+                ggml_nrows(dst) == (int64_t) ubatch->n_tokens &&
+                ubatch->pos != nullptr && ubatch->seq_id != nullptr && ubatch->n_seq_id != nullptr) {
+            const uint32_t n_tokens = ubatch->n_tokens;
+            const int64_t  n_kv     = dst->ne[0];
+            llama_seq_id seq0 = -1;
+            const tree1seq_state * live_t = nullptr;
+            int live_cnt = 0;
+            for (const auto & [seq, t] : tree1) {
+                if (t.live && std::find(t.col_ubpos.begin(), t.col_ubpos.end(), ubatch->pos) != t.col_ubpos.end()) {
+                    seq0   = seq;
+                    live_t = &t;
+                    ++live_cnt;
+                }
+            }
+            bool ok = live_cnt == 1 && live_t != nullptr && n_kv > 0 &&
+                    seq0 >= 0 && (size_t) seq0 < seq_to_stream.size() &&
+                    live_t->parent.size() == n_tokens && live_t->anc.size() == n_tokens &&
+                    live_t->col_ub.size() == n_tokens && live_t->col_ubpos.size() == n_tokens &&
+                    live_t->col_cell.size() == n_tokens;
+            std::vector<ggml_gpu_mask_row> gm_rows;
+            if (ok) {
+                const auto & cells = v_cells.at(seq_to_stream[seq0]);
+                const uint32_t c0 = live_t->col_cell[0];
+                ok = n_kv <= (int64_t) cells.size() && cells.seq_covers_used(seq0) &&
+                     cells.used_min() == 0 && cells.used_max_p1() == cells.get_used() &&
+                     c0 + n_tokens == cells.get_used();
+                uint64_t seen_rows = 0ull;
+                llama_pos min_q_pos = INT32_MAX;
+                for (uint32_t ci = 0; ok && ci < n_tokens; ++ci) {
+                    const int32_t r = live_t->col_ub[ci];
+                    if (live_t->col_ubpos[ci] != ubatch->pos || live_t->col_cell[ci] != c0 + ci ||
+                            r < 0 || (uint32_t) r >= n_tokens || ((seen_rows >> r) & 1ull) != 0ull ||
+                            ubatch->n_seq_id[r] != 1 || ubatch->seq_id[r][0] != seq0 || ubatch->pos[r] < 0) {
+                        ok = false;
+                        break;
+                    }
+                    seen_rows |= (1ull << r);
+                    min_q_pos = std::min(min_q_pos, ubatch->pos[r]);
+                }
+                if (ok && c0 > 0) {
+                    ok = cells.is_prefix_pos_ordered(c0) && cells.pos_get(c0 - 1) <= min_q_pos;
+                }
+                if (ok) {
+                    gm_rows.resize(n_tokens);
+                    const int64_t n_tail = std::min<int64_t>(n_tokens, std::max<int64_t>(0, n_kv - (int64_t) c0));
+                    for (uint32_t ci = 0; ok && ci < n_tokens; ++ci) {
+                        const int32_t r = live_t->col_ub[ci];
+                        uint64_t vis_bits = 0ull;
+                        for (int64_t cj = 0; cj < n_tail; ++cj) {
+                            const bool anc_ok = (cj == 0) || (((live_t->anc[ci] >> cj) & 1ull) != 0ull);
+                            if (anc_ok && cells.pos_get(c0 + (uint32_t) cj) <= ubatch->pos[r]) {
+                                vis_bits |= (1ull << cj);
+                            }
+                        }
+                        ok = llama_tree1seq_gpu_mask_row((int64_t) c0, n_kv, n_tail, vis_bits, gm_rows[r]);
+                    }
+                }
+            }
+            if (ok) {
+                const bool check = ggml_gpu_mask_check_enabled();
+                if (check) {
+                    set_input_kq_mask(dst, ubatch, causal_attn, rows, attn_mask.block_uniform, /*allow_defer=*/ false);
+                    tree1seq_patch_mask(dst, ubatch);
+                } else {
+                    if (llama_kq_mask_device_enabled() || llama_nk_dev_mask_enabled()) {
+                        kq_mask_deferred_drop(dst);
+                    }
+                    llama_gpu_mask_deferred_drop(dst);
+                }
+                if (llama_gpu_mask_deferred_set(dst, n_kv, std::move(gm_rows), "gm_tree1seq", check)) {
+                    static std::atomic<bool> gm_tree_logged{false};
+                    if (!gm_tree_logged.exchange(true)) {
+                        LLAMA_LOG_INFO("%s: [NANO-GPU-MASK] TREE1SEQ deferred GPU mask active (gm_tree1seq; zero H2D mask upload)\n", __func__);
+                    }
+                    return;
+                }
+                if (check) {
+                    return; // host mask already filled and patched above
+                }
+            }
+        }
         set_input_kq_mask(dst, ubatch, causal_attn, rows, attn_mask.block_uniform, /*allow_defer=*/ !tree);
         if (tree) {
             GGML_ASSERT(rows == nullptr && "TREE1SEQ: kv_rows not supported");
