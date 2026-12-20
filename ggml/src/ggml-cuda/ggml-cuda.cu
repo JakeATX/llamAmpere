@@ -24755,7 +24755,7 @@ static bool ggml_cuda_graph_evaluate_and_capture(
             host_block.end("gdn_state_read_finish", nullptr);
             host_block.begin();
             ggml_cuda_lid_gather_finish(cuda_ctx);
-            ggml_cuda_topk_hist_direct_finish(*cuda_ctx);
+            ggml_cuda_topk_hist_direct_finish(*cuda_ctx, !graph_failed);
             host_block.end("lid_gather_finish", nullptr);
             host_block.begin();
             ggml_cuda_conv_ring_finish(cuda_ctx);

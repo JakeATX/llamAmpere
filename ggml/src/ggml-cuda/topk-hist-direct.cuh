@@ -28,8 +28,9 @@ void ggml_cuda_topk_hist_direct_plan(
         const ggml_cgraph *         cgraph,
         std::vector<uint8_t> &      skip_mask);
 
-// Clears per-eval plan at end of graph evaluation.
-void ggml_cuda_topk_hist_direct_finish(ggml_backend_cuda_context & ctx);
+// Clears per-eval plan at end of graph evaluation; with check_consumed, aborts if an elided
+// TOP_K_MASK's FA never took the sparse ncols1 == 1 route (it would have read the unwritten mask).
+void ggml_cuda_topk_hist_direct_finish(ggml_backend_cuda_context & ctx, bool check_consumed);
 
 // If fa's TOP_K_MASK was elided for ncols1 == 1 sparse FA, returns orig_mask (sel->src[0]); otherwise nullptr.
 const ggml_tensor * ggml_cuda_topk_hist_direct_effective_mask(

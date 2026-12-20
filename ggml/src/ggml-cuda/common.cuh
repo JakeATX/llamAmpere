@@ -2041,6 +2041,7 @@ struct ggml_backend_cuda_context {
         const ggml_tensor * orig_mask  = nullptr;
         const ggml_tensor * top_k      = nullptr;
         bool                elide_mask = false;
+        mutable bool        mask_consumed = false; // set when launch_fattn swapped in orig_mask (sparse ncols1 == 1)
     };
     std::vector<topk_hist_direct_fa_entry> topk_hist_direct_fas;
 

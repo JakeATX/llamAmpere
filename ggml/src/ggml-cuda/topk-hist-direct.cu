@@ -559,7 +559,10 @@ static __global__ void __launch_bounds__(512) k_topk_hist12_finalize(
                     }
                 }
                 __syncthreads();
-                if (s_write_cnt >= k) {
+                // snapshot before the next chunk's atomicAdd (no barrier precedes it when done == 1)
+                const int write_cnt = s_write_cnt;
+                __syncthreads();
+                if (write_cnt >= k) {
                     break;
                 }
             }
@@ -1185,8 +1188,11 @@ void ggml_cuda_topk_hist_direct_plan(
 
         bool can_elide = false;
         auto it_use = use_cnt.find(sel);
+        // elide only for decode/verify widths (Q rows <= 4) on device-resident K/V of a computed FA node
         if (it_use != use_cnt.end() && it_use->second == 1 &&
                 (sel->flags & GGML_TENSOR_FLAG_OUTPUT) == 0 &&
+                (fa->flags & GGML_TENSOR_FLAG_COMPUTE) != 0 && fa->src[0]->ne[1] <= 4 &&
+                is_local_cuda_tensor(ctx, fa->src[1]) && is_local_cuda_tensor(ctx, fa->src[2]) &&
                 fa_guaranteed_sparse_nc1(ctx.device, fa, sel, orig_mask)) {
             can_elide = true;
             if (skip_mask.empty()) {
@@ -1200,7 +1206,13 @@ void ggml_cuda_topk_hist_direct_plan(
     }
 }
 
-void ggml_cuda_topk_hist_direct_finish(ggml_backend_cuda_context & ctx) {
+void ggml_cuda_topk_hist_direct_finish(ggml_backend_cuda_context & ctx, const bool check_consumed) {
+    if (check_consumed) {
+        for (const auto & e : ctx.topk_hist_direct_fas) {
+            // an elided TOP_K_MASK is never written: any FA route other than sparse ncols1 == 1 read garbage
+            GGML_ASSERT((!e.elide_mask || e.mask_consumed) && "[TOPK_HIST_DIRECT] elided TOP_K_MASK read by a non-sparse FA route");
+        }
+    }
     ctx.topk_hist_direct_fas.clear();
 }
 
@@ -1213,6 +1225,7 @@ const ggml_tensor * ggml_cuda_topk_hist_direct_effective_mask(
     }
     for (const auto & e : ctx.topk_hist_direct_fas) {
         if (e.fa == fa && e.elide_mask) {
+            e.mask_consumed = true;
             return e.orig_mask;
         }
     }
@@ -1331,7 +1344,8 @@ void ggml_cuda_topk_hist_direct_plan(
     GGML_UNUSED(cgraph);
 }
 
-void ggml_cuda_topk_hist_direct_finish(ggml_backend_cuda_context & ctx) {
+void ggml_cuda_topk_hist_direct_finish(ggml_backend_cuda_context & ctx, const bool check_consumed) {
+    GGML_UNUSED(check_consumed);
     ctx.topk_hist_direct_fas.clear();
 }
 
