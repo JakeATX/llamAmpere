@@ -9515,6 +9515,9 @@ bool llama_context::mtp_ahead_init(llama_context & target) {
     ah.prep_fn = (decltype(ah.prep_fn)) ggml_backend_reg_get_proc_address(reg, "ggml_backend_cuda_mtp_draft_ahead_prep");
     ah.upload_small = (decltype(ah.upload_small)) ggml_backend_reg_get_proc_address(reg, "ggml_backend_cuda_upload_host_small");
     ah.upload_flush = (decltype(ah.upload_flush)) ggml_backend_reg_get_proc_address(reg, "ggml_backend_cuda_upload_flush");
+    if (!ah.upload_flush) {
+        ah.upload_small = nullptr; // staged batch uploads could otherwise land after k_mtp_ahead_prep: use sync path
+    }
     if (!ah.prep_fn) {
         return false;
     }
