@@ -2874,11 +2874,9 @@ llama_context::llama_context(const llama_model & model, llama_context_params par
                 const double swa_extra = reserve_rows_cap && n_swa_max > 0 ?
                     (double) (cparams.n_ubatch - 512) * 512.0 * model.hparams.n_head() * 4.0 / (1024.0 * 1024.0) : 0.0;
                 const uint32_t ub_for_reserve = (reserve_rows_cap || nano_b1_cap) ? 512u : cparams.n_ubatch;
-                const double reserve0_formula = dsv41_ep2
-                    ? (900.0 + 256.0 + (double) cparams.n_ctx * 1.0 / 1024.0 +
-                       std::max(0.0, (double) ub_for_reserve - 512.0) * 1.45 + swa_extra + extra)
-                    : (900.0 + 256.0 + (double) cparams.n_ctx * 2.0 / 1024.0 +
-                       std::max(0.0, (double) ub_for_reserve - 512.0) * 1.9 + swa_extra + extra);
+                // fork (MOEOOM): the arithmetic lives in llama-moe-cache-policy.cpp (pure, unit-tested; same math as before)
+                const double reserve0_formula = llama_moe_cache_auto_reserve_mib({
+                        cparams.n_ctx, ub_for_reserve, swa_extra, extra, dsv41_ep2 });
                 // fork (NANOUB): large-graph DSA+HC models (Nano and similar >=24-layer DSA+HC host-MoE models) need
                 // >= 1,906 MiB + ctx term at ub=512 so CUDA graph instantiation never OOMs.
                 const bool large_graph_floor = is_nano_arch ||
@@ -2956,12 +2954,12 @@ llama_context::llama_context(const llama_model & model, llama_context_params par
                             eff_reserve = bottleneck_res;
                             want_mib    = std::min(min_sub_want, host_cap_mib);
                         } else {
-                            want_mib = std::min(free_mib - (reserve + kv_tier_extra), host_cap_mib);
+                            want_mib = llama_moe_cache_auto_size_mib(free_mib, reserve, kv_tier_extra, host_cap_mib);
                         }
                     } else {
                         ggml_backend_dev_memory(gpu, &free, &total);
                         free_mib = (double) free / (1024.0 * 1024.0);
-                        want_mib = std::min(free_mib - (reserve + kv_tier_extra), host_cap_mib);
+                        want_mib = llama_moe_cache_auto_size_mib(free_mib, reserve, kv_tier_extra, host_cap_mib);
                     }
                     if (sf.on) {
                         const double total_mib = (double) total / (1024.0 * 1024.0);
@@ -2977,6 +2975,15 @@ llama_context::llama_context(const llama_model & model, llama_context_params par
                     static const bool test_nocache = [] { const char * e = getenv("LLAMA_NANO_TEST_FORCE_NOCACHE"); return e && e[0] && atoi(e) == 1; }(); // test hook for the mmap fallback
                     if (want_mib >= 256.0 && !(test_nocache && model.nano_og_auto)) { // the hook only acts on the anonymous Nano attempt
                         cparams.moe_cache_size = (size_t) want_mib * 1024 * 1024;
+                        // fork (MOEOOM): what the boot retry needs if the compute buffer does not fit beside this cache
+                        // sizes the user fixed through the environment (LLAMA_MOE_CACHE_DEV_MIB / _SLOTS) override this budget inside
+                        // the cache: such a cache is explicit and never retried
+                        moe_boot.auto_sized = ggml_backend_dev_type(gpu) != GGML_BACKEND_DEVICE_TYPE_META &&
+                                !llama_moe_cache_env_sizes_explicit((int32_t) model.layers.size());
+                        moe_boot.dev        = gpu;
+                        moe_boot.later_mib  = extra + kv_tier_extra;
+                        // the fit target and SMALLFIT margin the first sizing kept free (fit_keep_mib = target + 128 MiB guard)
+                        moe_boot.margin_mib = std::max({ moe_margin_mib, fit_keep_mib, sf.on ? llama_smallfit_keep_mib(sf) : 0.0 });
                         LLAMA_LOG_WARN("%s: MoE cache auto-size %.0f MiB (free %.0f MiB - reserve %.0f MiB [ctx %u, ub %u, extra %.0f]; "
                                        "host experts %.0f MiB; --moe-cache-mib N sets it, LLAMA_MOE_CACHE_AUTO=0 turns it off)\n", __func__,
                                        want_mib, free_mib, eff_reserve, cparams.n_ctx, cparams.n_ubatch, extra,
@@ -3232,6 +3239,7 @@ llama_context::llama_context(const llama_model & model, llama_context_params par
             // (VMM banks are only enabled inside llama_moe_cache when LLAMA_INK_PLOAN=1 or LLAMA_MOE_KVTAIL=1)
             const bool ploan = ink_rows_cap && !kv_stream_phase_arena.configured &&
                     llama_ink_stream::wanted(model);
+            moe_boot.ploan = ploan; // fork (MOEOOM): the boot retry rebuilds the cache the same way
             moe_cache = std::make_unique<llama_moe_cache>(model, model.no_alloc(), backend_ptrs, backend_buft, cparams.moe_cache_size,
                     cparams.moe_cache_cpu_share, ploan, cparams.moe_prefetch, moe_cache_dev_budgets);
             if (moe_cache->size() == 0) {
@@ -3385,7 +3393,7 @@ llama_context::llama_context(const llama_model & model, llama_context_params par
                     "prompt split independent of the cache loan, tiled MMQ for expert matmuls %s\n", __func__, tiled ? "on" : "OFF");
         }
 
-        sched_reserve();
+        sched_reserve_boot();
 
         // fork (ELASTICMEM): build per-device VRAM ledger only when the elastic KV pool is active
         if (!model.no_alloc() && cparams.ctx_type == LLAMA_CONTEXT_TYPE_DEFAULT && elastic_kv && elastic_kv->elastic_on()) {
@@ -5490,6 +5498,163 @@ static void llama_sched_set_moe_layer_backends(ggml_backend_sched_t sched, const
     ggml_backend_sched_set_moe_cache_layer_backends(sched, layer_backends.data(), (int) layer_backends.size());
 }
 
+// fork: kernel temporaries are outside graph sizing. Leave 128 MiB beyond the card cap by default.
+// LLAMA_PROMPT_TEMP_HEADROOM=0 restores 64 MiB; nonzero retains the larger 512 MiB cushion.
+// (shared by the turn scratch below and the boot retry of an automatic MoE cache, fork MOEOOM)
+static size_t llama_prompt_scratch_headroom_bytes(size_t total) {
+    const size_t card_limit = (size_t) 23552 << 20;
+    static const int headroom_mode = [] { const char * e = getenv("LLAMA_PROMPT_TEMP_HEADROOM"); return e ? (atoi(e) != 0 ? 1 : 0) : -1; }();
+    const size_t headroom_min = headroom_mode > 0 ? (512u << 20) : (256u << 20);
+    const size_t headroom_pad = headroom_mode > 0 ? (512u << 20) : (headroom_mode == 0 ? (64u << 20) : (128u << 20));
+    return std::max<size_t>(headroom_min, total > card_limit ? total - card_limit + headroom_pad : 0);
+}
+
+// fork (MOEOOM): the prompt compute buffer did not fit beside an automatic MoE cache; carries the measured numbers
+struct llama_moe_boot_oom : public std::runtime_error {
+    size_t need_bytes, free_bytes, headroom_bytes;
+    llama_moe_boot_oom(size_t need, size_t free, size_t headroom)
+        : std::runtime_error("failed to allocate compute pp buffers"), need_bytes(need), free_bytes(free), headroom_bytes(headroom) {}
+};
+
+void llama_context::moe_boot_reserve_failed(uint32_t n_tokens, uint32_t n_seqs, uint32_t n_outputs,
+        const llama_memory_context_i * mctx, bool preserve_cache) {
+    // LLAMA_MOE_CACHE_BOOT_RETRY=0 (or any reserve outside the constructor's first one): return before measuring, the caller throws as it always did
+    if (!moe_boot.scope || !moe_boot.enabled || !moe_cache || model.no_alloc() || preserve_cache ||
+            cparams.ctx_type != LLAMA_CONTEXT_TYPE_DEFAULT || model.n_devices() > 1) {
+        return;
+    }
+    size_t bi = SIZE_MAX;
+    ggml_backend_dev_t dev = nullptr;
+    for (size_t i = 0; i < backend_ptrs.size() && bi == SIZE_MAX; ++i) {
+        if (backend_ptrs[i] == backend_tsplit_sampler) { continue; }
+        ggml_backend_dev_t d = ggml_backend_get_device(backend_ptrs[i]);
+        if (d && ggml_backend_dev_type(d) == GGML_BACKEND_DEVICE_TYPE_GPU && (!moe_boot.auto_sized || d == moe_boot.dev)) {
+            bi = i;
+            dev = d;
+        }
+    }
+    std::vector<size_t> req(backend_ptrs.size(), 0);
+    if (bi == SIZE_MAX || !graph_reserve(n_tokens, n_seqs, n_outputs, mctx, true, req.data())) { // measure only, no allocation
+        return;
+    }
+    size_t free_b = 0, total_b = 0;
+    ggml_backend_dev_memory(dev, &free_b, &total_b);
+    const size_t headroom = llama_prompt_scratch_headroom_bytes(total_b);
+    if (moe_boot.armed) {
+        throw llama_moe_boot_oom(req[bi], free_b, headroom);
+    }
+    const double MiB = 1024.0 * 1024.0;
+    llama_moe_cache_boot_fit_in in;
+    in.cache_bytes     = moe_cache->allocated_bytes();
+    in.free_bytes      = free_b;
+    in.need_bytes      = req[bi];
+    in.headroom_bytes  = std::max(headroom, (size_t) (moe_boot.margin_mib * MiB));
+    in.later_bytes     = moe_boot.auto_sized ? (size_t) (moe_boot.later_mib * MiB) : 0;
+    in.min_cache_bytes = (size_t) 256 << 20;
+    in.step_bytes      = (size_t) 1 << 20;
+    const auto plan = llama_moe_cache_boot_fit(in);
+    LLAMA_LOG_ERROR("%s: [MOEOOM] the prompt compute buffer needs %.0f MiB (+ %.0f MiB headroom) but only %.0f MiB are free beside the "
+                    "%.0f MiB MoE cache. %s; a cache of %.0f MiB or less leaves room\n", __func__, req[bi] / MiB, in.headroom_bytes / MiB,
+                    free_b / MiB, in.cache_bytes / MiB,
+                    moe_boot.auto_sized ? "The cache is automatic but the boot retry cannot run here (a prompt streamer, cache loan, "
+                                          "elastic KV or KV loan owns it)"
+                                        : "The cache size was set explicitly (--moe-cache-mib / LLAMA_MOE_CACHE_DEV_MIB / _SLOTS), so it is left as set: "
+                                          "lower it or leave it unset for the automatic size",
+                    plan.new_cache_bytes / MiB);
+}
+
+void llama_context::sched_reserve_boot() {
+    const char * kill = getenv("LLAMA_MOE_CACHE_BOOT_RETRY");
+    moe_boot.enabled = !(kill && strcmp(kill, "0") == 0);
+    moe_boot.scope   = true;
+    struct scope_end { decltype(moe_boot) & b; ~scope_end() { b.scope = false; b.armed = false; } } scope_guard{ moe_boot };
+    // an automatic cache only: explicit sizes (--moe-cache-mib, DEV_MIB, SLOTS) are never changed (auto_sized stays false)
+    moe_boot.armed = moe_boot.enabled && moe_cache && moe_boot.auto_sized && !model.no_alloc() &&
+            !ink_stream && !ink_loan && !elastic_kv && !ub_loan_active && !(memory && llama_sj_kvarn_cache(memory.get()) &&
+            llama_sj_kvarn_cache(memory.get())->kv_tier_on()) &&
+            !kv_stream_phase_arena.configured && !moe_peer && !compute_peer; // fork (MOECACHE-FIT): v0.9.3 owners of the scheduler/cache
+    if (moe_cache && moe_boot.auto_sized && !model.no_alloc()) {
+        // fork (MOECACHE-FIT): say once whether the boot check covers this automatic cache (boot-matrix evidence)
+        LLAMA_LOG_INFO("%s: [MOEOOM] boot retry %s for the automatic MoE cache (%.0f MiB)%s\n", __func__,
+                       moe_boot.armed ? "armed" : "NOT armed", moe_cache->allocated_bytes() / 1048576.0,
+                       moe_boot.armed ? "" : !moe_boot.enabled ? ": LLAMA_MOE_CACHE_BOOT_RETRY=0"
+                                         : ": the prompt streamer / cache loan / elastic KV / KV loan / KV tier / phase arena / peer owns it");
+    }
+    if (!moe_boot.armed) {
+        sched_reserve(); // the old path; with an explicit cache a failed reserve also prints what would fit
+        return;
+    }
+    const double MiB = 1024.0 * 1024.0;
+    llama_moe_boot_cfg cfg;
+    cfg.enabled         = true;
+    cfg.later_bytes     = (size_t) (moe_boot.later_mib * MiB);
+    cfg.margin_bytes    = (size_t) (moe_boot.margin_mib * MiB);
+    cfg.min_cache_bytes = (size_t) 256 << 20;
+    cfg.step_bytes      = (size_t) 1 << 20;
+    cfg.force_min_bytes = (size_t) 128 << 20; // the reserve failed: cut at least this, whatever the numbers say
+    // fork (MOECACHE-FIT): a cut leaves at least 1,024 MiB free beside the buffer (besides the drafter / vision projector
+    // bytes loaded after this context), or LLAMA_MOE_CACHE_KEEP_FREE_MIB if larger. LLAMA_MOE_CACHE_KEEP_FREE_MIB=N
+    // (default off) also judges a boot that fits: one that leaves less than N MiB is cut to N (never failed).
+    const size_t keep_free_mib = llama_moe_cache_keep_free_mib();
+    cfg.keep_bytes      = std::max<size_t>(1024, keep_free_mib) << 20;
+    cfg.check_first     = keep_free_mib > 0;
+    llama_moe_boot_ops ops;
+    ops.reserve = [this](llama_moe_boot_fail & f) {
+        try {
+            sched_reserve();
+            return true;
+        } catch (const llama_moe_boot_oom & e) {
+            f.need_bytes = e.need_bytes; f.free_bytes = e.free_bytes; f.headroom_bytes = e.headroom_bytes;
+            return false;
+        }
+    };
+    ops.cache_bytes = [this]() { return moe_cache ? moe_cache->allocated_bytes() : (size_t) 0; };
+    ops.free_bytes = [this]() { size_t f = 0, t = 0; ggml_backend_dev_memory(moe_boot.dev, &f, &t); return f; };
+    ops.rebuild = [this](size_t bytes) {
+        // free everything the failed (or too tight) reserve built before the cache goes: the scheduler (graphs, plans,
+        // compute buffers), then the cache, then rebuild. Nothing else holds the cache here (no streamer, no loan, no
+        // peer context yet); sched_reserve() builds a fresh scheduler when `sched` is null.
+        synchronize();
+        sched.reset();
+        for (auto & res : gf_res_prev) { res.reset(); }
+        gf_res_prev_active = nullptr;
+        gf_res_reserve.reset();
+        moe_cache.reset();
+        cparams.moe_cache_size = bytes;
+        if (bytes > 0) {
+            moe_cache = std::make_unique<llama_moe_cache>(model, model.no_alloc(), backend_ptrs, backend_buft, bytes,
+                    cparams.moe_cache_cpu_share, moe_boot.ploan, cparams.moe_prefetch);
+            if (moe_cache->size() == 0) {
+                moe_cache.reset();
+            } else {
+                moe_cache->set_op_offload(cparams.op_offload);
+                moe_cache->calibrate(cparams.n_threads, cparams.n_threads_batch);
+            }
+        }
+        sched_need_reserve = true; // sched_reserve() cleared it before it failed
+        return moe_cache ? moe_cache->allocated_bytes() : (size_t) 0;
+    };
+    ops.on_shrunk = [this, MiB](size_t before, size_t planned, size_t actual, const llama_moe_boot_fail & f) {
+        LLAMA_LOG_WARN("%s: [MOEOOM] ENGAGED%s: automatic MoE cache %.0f -> %.0f MiB held (planned %.0f MiB; buffer %.0f MiB, free beside "
+                       "the cache %.0f MiB, headroom %.0f MiB, %.0f MiB for the drafter / vision projector)%s "
+                       "(LLAMA_MOE_CACHE_BOOT_RETRY=0 = off, --moe-cache-mib N = fixed size)\n", "sched_reserve_boot",
+                       f.need_bytes == 0 ? " (boot fits, LLAMA_MOE_CACHE_KEEP_FREE_MIB floor; buffer 0 = already allocated)" : "", before / MiB,
+                       actual / MiB, planned / MiB, f.need_bytes / MiB, f.free_bytes / MiB, f.headroom_bytes / MiB, moe_boot.later_mib,
+                       actual == 0 ? "; no cache stays (as LLAMA_MOE_CACHE_AUTO=0)" : "");
+    };
+    const auto res = llama_moe_boot_run(cfg, ops);
+    if (res.ok && res.short_keep) {
+        size_t f = 0, t = 0;
+        ggml_backend_dev_memory(moe_boot.dev, &f, &t);
+        LLAMA_LOG_WARN("%s: [MOEOOM] LLAMA_MOE_CACHE_KEEP_FREE_MIB=%zu not met (%s): %.0f MiB free beside the buffer, %.0f MiB for the "
+                       "drafter / vision projector; the boot is kept as it stands\n", __func__, keep_free_mib, res.why, f / MiB, moe_boot.later_mib);
+    }
+    if (!res.ok) {
+        LLAMA_LOG_ERROR("%s: [MOEOOM] the boot retry gave up after %d reserves, %d cache cuts: %s\n", __func__, res.reserves, res.shrinks, res.why);
+        throw std::runtime_error("failed to allocate compute pp buffers");
+    }
+}
+
 void llama_context::sched_reserve(bool suspend_prompt_cache) {
     sampler_reserve_check();
     if (!sched_need_reserve) {
@@ -5948,13 +6113,7 @@ void llama_context::sched_reserve(bool suspend_prompt_cache) {
             }
             size_t free = 0, total = 0;
             ggml_backend_dev_memory(dev, &free, &total);
-            const size_t card_limit = (size_t) 23552 << 20;
-            // fork: kernel temporaries are outside graph sizing. Leave 128 MiB beyond the card cap by default.
-            // LLAMA_PROMPT_TEMP_HEADROOM=0 restores 64 MiB; nonzero retains the larger 512 MiB cushion.
-            static const int headroom_mode = [] { const char * e = getenv("LLAMA_PROMPT_TEMP_HEADROOM"); return e ? (atoi(e) != 0 ? 1 : 0) : -1; }();
-            const size_t headroom_min = headroom_mode > 0 ? (512u << 20) : (256u << 20);
-            const size_t headroom_pad = headroom_mode > 0 ? (512u << 20) : (headroom_mode == 0 ? (64u << 20) : (128u << 20));
-            const size_t headroom = std::max<size_t>(headroom_min, total > card_limit ? total - card_limit + headroom_pad : 0);
+            const size_t headroom = llama_prompt_scratch_headroom_bytes(total);
             size_t handoff_growth = 0;
             if (mtp_hidden.ring && ubatch_rows_cb && dev == model.dev_output()) {
                 // Handoff storage is allocated after this reserve, outside the compute graph.
@@ -6010,6 +6169,7 @@ void llama_context::sched_reserve(bool suspend_prompt_cache) {
                 gf = graph_reserve(n_tokens, n_seqs, n_outputs_pp, mctx.get());
             }
             if (!gf) {
+                moe_boot_reserve_failed(n_tokens, n_seqs, n_outputs_pp, mctx.get(), preserve_cache);
                 throw std::runtime_error("failed to allocate compute pp buffers");
             }
         }
@@ -12258,7 +12418,11 @@ bool llama_context::prompt_buffers_resize(uint32_t n_tokens, const llama_batch_e
                 : 0;
         // fork (PROMPTOOM): + 512 MiB once a cut was needed (another process grabs VRAM: keep room for the prompt rows
         // and the CUDA pool beside the cache instead of cutting it again on every request)
-        const size_t loan_margin_raw = std::max(llama_smallfit_loan_margin(sf, loan_margin_base), fit_keep_bytes) +
+        // fork (MOECACHE-FIT): LLAMA_MOE_CACHE_KEEP_FREE_MIB=N (default off) keeps at least N MiB (+ the vision scratch) free
+        // beside the lent / regrown cache; unset = the line above, byte for byte
+        static const size_t keep_free_mib = llama_moe_cache_keep_free_mib();
+        const size_t keep_free_bytes = keep_free_mib > 0 ? (keep_free_mib << 20) + mmproj_scratch : 0;
+        const size_t loan_margin_raw = std::max({ llama_smallfit_loan_margin(sf, loan_margin_base), fit_keep_bytes, keep_free_bytes }) +
                 slot_loan_extra + prompt_oom_extra;
         ggml_backend_dev_t loan_gpu = nullptr;
         for (ggml_backend_t backend : backend_ptrs) {

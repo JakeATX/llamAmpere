@@ -75,6 +75,12 @@ struct llama_context {
     //   - changing attention type
     //   - etc.
     void sched_reserve(bool suspend_prompt_cache = false);
+    // fork (MOEOOM): the first reserve of the constructor; with an automatic MoE cache that leaves no room for the
+    // prompt compute buffer it shrinks the cache to what the measured buffer allows and reserves again
+    void sched_reserve_boot();
+    // fork (MOEOOM): the pp reserve failed with a MoE cache: measure the buffer; throws llama_moe_boot_oom while armed
+    // (an automatic cache the boot retry can shrink), else logs why an explicit cache cannot fit
+    void moe_boot_reserve_failed(uint32_t n_tokens, uint32_t n_seqs, uint32_t n_outputs, const llama_memory_context_i * mctx, bool preserve_cache);
     void detach_compute_borrower(bool stream_only = false);
 
     // release the backend scheduler and hand its compute buffers back to the
@@ -1062,6 +1068,17 @@ private:
     bool sched_reserve_ubfit = false;
     // true while prompt_buffers_resize can retry a failed reserve with fewer rows
     bool sched_reserve_retry = false;
+    // fork (MOEOOM, LLAMA_MOE_CACHE_BOOT_RETRY=0 = off): the single-GPU automatic cache size, kept for the boot retry
+    struct {
+        bool                auto_sized = false;   // cparams.moe_cache_size came from the automatic sizing
+        bool                ploan      = false;   // the cache was built for the prompt streamer's loan
+        bool                scope      = false;   // inside sched_reserve_boot(): the constructor's first reserve
+        bool                enabled    = true;    // LLAMA_MOE_CACHE_BOOT_RETRY != 0
+        double              margin_mib = 0.0;     // free VRAM the first sizing kept beside the buffer: fit target (+128 guard) / SMALLFIT margin
+        bool                armed      = false;   // inside sched_reserve_boot(): a failed pp reserve may measure and throw
+        ggml_backend_dev_t  dev        = nullptr; // the cache's GPU
+        double              later_mib  = 0.0;     // drafter + vision projector + KV-tier reserve (allocated after this context)
+    } moe_boot;
     // The scheduler owns expert residency independently of its compute allocator.
     // Reuse it for graph-shape changes while its fixed capacity/configuration fits.
     size_t sched_node_capacity = 0;
