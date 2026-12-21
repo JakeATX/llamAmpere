@@ -706,6 +706,13 @@ json server_chat_convert_anthropic_to_oai(const json & body, bool think_on_reque
             std::string type = json_value(tc, "type", std::string());
             if (type == "auto") {
                 oai_body["tool_choice"] = "auto";
+            } else if (type == "tool" && common_chat_upstream_enabled() && tc.contains("name")) {
+                // LLAMA_CHAT_UPSTREAM=1: a named Anthropic tool becomes a named function tool_choice (upstream);
+                // off, it is "required" (any tool)
+                oai_body["tool_choice"] = {
+                    {"type", "function"},
+                    {"function", {{"name", tc.at("name")}}},
+                };
             } else if (type == "any" || type == "tool") {
                 oai_body["tool_choice"] = "required";
             }

@@ -523,6 +523,13 @@ common_reasoning_format common_reasoning_format_from_name(const std::string & fo
 
 common_chat_tool_choice common_chat_tool_choice_parse_oaicompat(const common_json & tool_choice, const std::vector<common_chat_tool> & tools);
 
+// LLAMA_CHAT_UPSTREAM=1 (default off): the request rules of upstream llama.cpp's chat stack that this tree does not apply
+// by default: a -INFINITY bias on an EOG token together with a grammar is rejected (sampler, --ignore-eos + --grammar),
+// an unknown grammar trigger type throws, the server honors a named / allowed_tools tool_choice object (OpenAI and
+// Anthropic "tool"), and tools together with response_format / json_schema are rejected. The parsers, the jinja engine
+// and the PEG grammars are the same either way. Read once per process.
+bool common_chat_upstream_enabled();
+
 bool common_chat_templates_support_enable_thinking(const common_chat_templates * chat_templates);
 
 // Parses a JSON array of messages in OpenAI's chat completion API format.

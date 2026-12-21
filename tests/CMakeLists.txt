@@ -319,6 +319,15 @@ if (NOT WIN32 OR NOT BUILD_SHARED_LIBS)
     llama_build_and_test(test-chat.cpp  LABEL behavior  WORKING_DIRECTORY ${PROJECT_SOURCE_DIR})
     target_include_directories(test-chat PRIVATE ${PROJECT_SOURCE_DIR}/tools/server)
     target_link_libraries(test-chat PRIVATE server-context)
+    # UPSYNC-P2f: upstream chat request rules, once with our default and once with LLAMA_CHAT_UPSTREAM=1 (separate process)
+    llama_build_and_test(test-chat-upstream-rules.cpp  LABEL behavior  WORKING_DIRECTORY ${PROJECT_SOURCE_DIR}
+                         ARGS ${PROJECT_SOURCE_DIR}/models/ggml-vocab-llama-bpe.gguf)
+    target_include_directories(test-chat-upstream-rules PRIVATE ${PROJECT_SOURCE_DIR}/tools/server)
+    target_link_libraries(test-chat-upstream-rules PRIVATE server-context)
+    llama_test(test-chat-upstream-rules  NAME test-chat-upstream-rules-on  LABEL behavior  WORKING_DIRECTORY ${PROJECT_SOURCE_DIR}
+               ARGS ${PROJECT_SOURCE_DIR}/models/ggml-vocab-llama-bpe.gguf)
+    set_property(TEST test-chat-upstream-rules    PROPERTY ENVIRONMENT "LLAMA_CHAT_UPSTREAM=0")
+    set_property(TEST test-chat-upstream-rules-on PROPERTY ENVIRONMENT "LLAMA_CHAT_UPSTREAM=1")
     llama_build_and_test(test-server-tfsrv.cpp) # --heat-gate (#236) + receipt (#230) unit tests
     target_include_directories(test-server-tfsrv PRIVATE ${PROJECT_SOURCE_DIR}/tools/server)
     target_link_libraries(test-server-tfsrv PRIVATE server-context)

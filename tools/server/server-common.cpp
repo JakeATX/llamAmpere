@@ -1840,7 +1840,10 @@ json oaicompat_chat_params_parse(
         }
     }
     auto stream = json_value(body, "stream", false);
-    auto tool_choice = json_value(body, "tool_choice", std::string("auto"));
+    // LLAMA_CHAT_UPSTREAM=1: a tool_choice object (named function / allowed_tools) is honored as upstream does; off, only
+    // the strings are read and an object falls back to "auto" (with a warning)
+    const json tool_choice = common_chat_upstream_enabled() ? json_value(body, "tool_choice", json("auto"))
+                                                            : json(json_value(body, "tool_choice", std::string("auto")));
 
     if (!opt.use_jinja) {
         if (has_tools) {
@@ -1961,6 +1964,10 @@ json oaicompat_chat_params_parse(
     if (!inputs.tools.empty() && inputs.tool_choice != COMMON_CHAT_TOOL_CHOICE_NONE) {
         if (body.contains("grammar")) {
             throw std::invalid_argument("Cannot use custom grammar constraints with tools.");
+        }
+        if (common_chat_upstream_enabled() && !json_schema.is_null()) {
+            // upstream rule: only a few models natively support response_format and tools, none is supported yet
+            throw std::invalid_argument("Cannot use response_format or json_schema with tools.");
         }
     }
 
