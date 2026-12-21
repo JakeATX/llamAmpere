@@ -63,7 +63,8 @@ struct server_replica_ram_override {
 };
 // Bytes of host-placed weights for ONE replica. First matching override wins (as the loader); on nemochonk an _exps_hot.
 // tensor matches by its _exps_cold. name; a host override skips the kept-on-GPU MTP blocks (last n_mtp) unless it names
-// them ("nextn" or "blk.<id>"); ngl >= 0 below n_layer puts blocks [0, n_layer - ngl) on the host.
+// them ("nextn" or "blk.<id>"); overrides win over the layer placement; ngl >= 0 puts blocks [0, n_layer + 1 - ngl) and,
+// at ngl 0, the output layer on the host (the loader's i_gpu_start).
 uint64_t server_replica_host_bytes(const std::vector<server_replica_ram_tensor> & tensors,
                                    const std::vector<server_replica_ram_override> & overrides,
                                    const std::string & arch, uint32_t n_layer, uint32_t n_mtp, int32_t n_gpu_layers,
@@ -75,6 +76,11 @@ uint64_t server_replica_available_ram(); // MemAvailable (Linux) / ullAvailPhys 
 // whole check from params (GGUF header only): "" = fits / not applicable / LLAMA_REPLICA_RAM_CHECK=0; else the refusal.
 // Env: LLAMA_REPLICA_RAM_OVERHEAD_MIB (per replica, default 4096), LLAMA_REPLICA_RAM_MARGIN_MIB (default 8192).
 std::string server_replica_ram_check(const common_params & p, int n_replicas);
+bool     server_replica_ram_check_enabled();                                  // LLAMA_REPLICA_RAM_CHECK, any case
+uint64_t server_replica_ram_env_bytes(const char * name, uint64_t def_mib);  // env MiB -> bytes; unset/invalid -> def_mib MiB
+// all tensors of the model, every shard of a split GGUF; false if the file or a shard cannot be read
+bool server_replica_model_tensors(const std::string & path, std::string & arch, uint32_t & n_layer, uint32_t & n_mtp,
+                                  std::vector<server_replica_ram_tensor> & tensors);
 
 struct server_replica_plan {
     bool ok          = true;
