@@ -198,7 +198,8 @@ R"ARCHJSON(
       "parallel": 1,
       "env_on": [],
       "apply_env": [
-        {"env": "GGML_CUDA_TOPK_TIE_KEY", "value": "1", "why": "tie-stable large-k selector: the top-2048 token selection of the sparse-attention layers must not flip on ties between runs (=0 kill switch)"}
+        {"env": "GGML_CUDA_TOPK_TIE_KEY", "value": "1", "why": "tie-stable large-k selector: the top-2048 token selection of the sparse-attention layers must not flip on ties between runs (=0 kill switch)"},
+        {"env": "GGML_CUDA_TOPK_SELECT", "value": "1", "why": "zero-scratch radix select for k=2048 sparse-attention top-k: avoids ~450+ MiB CUB sort fallback OOM on 100K prefill and speeds up deep decode (=0 kill switch)"}
       ],
       "watch": [],
       "best": {

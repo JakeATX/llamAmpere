@@ -4527,8 +4527,22 @@ static enum ggml_status ggml_backend_meta_graph_compute(ggml_backend_t backend, 
         if (n_subgraphs > 1) {
             // Under -sm tensor each token executes ~n_subgraphs subgraphs per GPU across decode/verify
             // shapes (27B has 226 distinct graphs vs the default 64). Raise the CUDA graph cache floor
-            // automatically so all per-token subgraphs fit (explicit GGML_CUDA_GRAPH_MAX still overrides).
-            const size_t want_graphs = std::min<size_t>(2048, std::max<size_t>(1024, 4 * n_subgraphs));
+            // automatically so hot per-token subgraphs fit, while capping it on tight VRAM (< 4 GiB free)
+            // so CUDA driver graph allocations do not crowd 24 GB headroom (explicit GGML_CUDA_GRAPH_MAX still overrides).
+            size_t min_free_mib = SIZE_MAX;
+            for (size_t j = 0; j < n_backends; j++) {
+                ggml_backend_dev_t simple_dev = ggml_backend_get_device(backend_ctx->backend_configs[j].backend);
+                if (simple_dev != nullptr && ggml_backend_dev_type(simple_dev) == GGML_BACKEND_DEVICE_TYPE_GPU) {
+                    size_t f = 0, t = 0;
+                    ggml_backend_dev_memory(simple_dev, &f, &t);
+                    if (t > 0) {
+                        min_free_mib = std::min<size_t>(min_free_mib, f >> 20);
+                    }
+                }
+            }
+            const size_t want_graphs =
+                    (min_free_mib < 4096) ? std::min<size_t>(256, std::max<size_t>(192, 2 * n_subgraphs)) :
+                                            std::min<size_t>(2048, std::max<size_t>(1024, 4 * n_subgraphs));
             if (want_graphs > backend_ctx->graph_cache_min_sent) {
                 typedef void (*set_graph_cache_min_t)(ggml_backend_t, size_t);
                 for (size_t j = 0; j < n_backends; j++) {
