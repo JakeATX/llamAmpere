@@ -3790,6 +3790,8 @@ private:
     server_chunkstall             chunkstall = server_chunkstall::from_env();
     int32_t                       chunkstall_round_writer_rows = 0; // this round's writer rows (set by pre_decode)
     int32_t                       chunkstall_round_prompt_rows = 0; // this round's prompt rows (set by pre_decode)
+    bool                          chunkstall_round_ok          = true; // false: the round was cut short (cancel / error)
+    int64_t                       chunkstall_round_wait_us     = 0;    // heat-gate waits inside the round (not prompt cost)
     std::vector<warm_parked_task> warm_parked; // warm tasks waiting for their turn, at most one per slot
 
     // --keep-warm N (opt-in, default 0 = off): keep GPU clocks boosted between requests via optional CUDA hooks
@@ -10502,6 +10504,8 @@ private:
         const int64_t chunkstall_t0 = chunkstall.on ? ggml_time_us() : 0;
         chunkstall_round_writer_rows = 0;
         chunkstall_round_prompt_rows = 0;
+        chunkstall_round_ok          = true;
+        chunkstall_round_wait_us     = 0;
 
         try {
             scoped_timer t(t_pre_decode, n_pre_decode);
@@ -10566,7 +10570,9 @@ private:
                     has_prompt = batch.tokens[i].is_prompt;
                 }
                 if (has_prompt) {
+                    const int64_t t_wait0 = ggml_time_us();
                     const int64_t waited = server_heat_gate_wait(heat_cfg, [this]() { return heat_nvml.read(); }, heat_stats);
+                    chunkstall_round_wait_us += ggml_time_us() - t_wait0;
                     if (waited > 0) {
                         SRV_INF("heat gate: waited %" PRId64 " ms before a prompt chunk (now %d C, gate %d/%d C; pauses %" PRIu64 ", timeouts %" PRIu64 ")\n",
                                 waited, heat_stats.last_c, heat_cfg.high_c, heat_cfg.low_c, heat_stats.n_pauses, heat_stats.n_timeout);
@@ -10588,6 +10594,7 @@ private:
                 if (prefill_cancel_stopped) {
                     // every request in this batch was cancelled and its slot released: nothing left to process
                     prefill_cancel_stopped = false;
+                    chunkstall_round_ok = false;
                     break;
                 }
 #ifdef DEBUG_TIMINGS
@@ -10607,6 +10614,7 @@ private:
             } catch (const std::exception & e) {
                 SRV_ERR("decode() failed: %s\n", e.what());
                 abort_all_slots("decode() failed: " + std::string(e.what()));
+                chunkstall_round_ok = false;
                 break; // stop any further processing
             }
 
@@ -10616,12 +10624,14 @@ private:
             } catch (const std::exception & e) {
                 SRV_ERR("post_decode() failed: %s\n", e.what());
                 abort_all_slots("post_decode() failed: " + std::string(e.what()));
+                chunkstall_round_ok = false;
                 break; // stop any further processing
             }
         }
 
-        if (chunkstall.on && batch.size() > 0) {
-            chunkstall.observe(chunkstall_round_writer_rows, chunkstall_round_prompt_rows, (ggml_time_us() - chunkstall_t0) / 1000.0);
+        if (chunkstall.on && chunkstall_round_ok && batch.size() > 0) {
+            chunkstall.observe(chunkstall_round_writer_rows, chunkstall_round_prompt_rows,
+                    (ggml_time_us() - chunkstall_t0 - chunkstall_round_wait_us) / 1000.0);
         }
     }
 
@@ -11326,7 +11336,8 @@ private:
         // SWP-CHUNKSTALL: while writers wait (in this batch, or sitting out for a checkpoint-restored prompt), the call
         // holds at most one chunk of rows in total; the writers' rows count against it, as they do against n_batch
         bool chunkstall_capped_round = false;
-        if (chunkstall_writers_waiting && (mix_batch0 > 0 || has_checkpoint_restored_prompt)) {
+        const bool chunkstall_restored_on = has_checkpoint_restored_prompt && chunkstall.restored;
+        if (chunkstall_writers_waiting && (mix_batch0 > 0 || chunkstall_restored_on)) {
             const int32_t chunk = chunkstall.pick(n_ubatch, n_batch);
             const int32_t cap   = server_chunkstall::prompt_cap(chunk, mix_batch0);
             mix_prompt_cap = mix_prompt_cap >= 0 ? std::min(mix_prompt_cap, cap) : cap;
@@ -12965,7 +12976,7 @@ private:
         chunkstall_round_writer_rows = mix_batch0;
         chunkstall_round_prompt_rows = batch.size() - mix_batch0;
         if (chunkstall_capped_round) {
-            chunkstall_log_round(mix_batch0, batch.size() - mix_batch0, has_checkpoint_restored_prompt, chunkstall_restored_writers);
+            chunkstall_log_round(mix_batch0, batch.size() - mix_batch0, chunkstall_restored_on, chunkstall_restored_writers);
         }
     }
 

@@ -13,32 +13,44 @@
 static int n_fail = 0;
 #define CHECK(c) do { if (!(c)) { fprintf(stderr, "FAIL %s:%d: %s\n", __FILE__, __LINE__, #c); ++n_fail; } } while (0)
 
+static void set_env(const char * name, const char * value) {
+#ifdef _WIN32
+    _putenv_s(name, value ? value : "");
+#else
+    if (value) {
+        setenv(name, value, 1);
+    } else {
+        unsetenv(name);
+    }
+#endif
+}
+
 static void test_env() {
-    unsetenv("LLAMA_SERVER_CHUNKSTALL");
-    unsetenv("LLAMA_SERVER_CHUNKSTALL_MAX");
-    unsetenv("LLAMA_SERVER_CHUNKSTALL_MIN");
-    unsetenv("LLAMA_SERVER_CHUNKSTALL_TARGET_MS");
-    unsetenv("LLAMA_SERVER_CHUNKSTALL_RESTORED");
+    set_env("LLAMA_SERVER_CHUNKSTALL", nullptr);
+    set_env("LLAMA_SERVER_CHUNKSTALL_MAX", nullptr);
+    set_env("LLAMA_SERVER_CHUNKSTALL_MIN", nullptr);
+    set_env("LLAMA_SERVER_CHUNKSTALL_TARGET_MS", nullptr);
+    set_env("LLAMA_SERVER_CHUNKSTALL_RESTORED", nullptr);
     auto c = server_chunkstall::from_env();
     CHECK(!c.on && c.restored && c.max_rows == 0 && c.min_rows == 1024 && c.target_ms == 0.0);
-    setenv("LLAMA_SERVER_CHUNKSTALL", "1", 1);
-    setenv("LLAMA_SERVER_CHUNKSTALL_MAX", "2048", 1);
-    setenv("LLAMA_SERVER_CHUNKSTALL_MIN", "256", 1);
-    setenv("LLAMA_SERVER_CHUNKSTALL_TARGET_MS", "200", 1);
-    setenv("LLAMA_SERVER_CHUNKSTALL_RESTORED", "0", 1);
+    set_env("LLAMA_SERVER_CHUNKSTALL", "1");
+    set_env("LLAMA_SERVER_CHUNKSTALL_MAX", "2048");
+    set_env("LLAMA_SERVER_CHUNKSTALL_MIN", "256");
+    set_env("LLAMA_SERVER_CHUNKSTALL_TARGET_MS", "200");
+    set_env("LLAMA_SERVER_CHUNKSTALL_RESTORED", "0");
     c = server_chunkstall::from_env();
     CHECK(c.on && !c.restored && c.max_rows == 2048 && c.min_rows == 256 && c.target_ms == 200.0);
-    setenv("LLAMA_SERVER_CHUNKSTALL", "garbage", 1);
-    setenv("LLAMA_SERVER_CHUNKSTALL_MAX", "-5", 1);
+    set_env("LLAMA_SERVER_CHUNKSTALL", "garbage");
+    set_env("LLAMA_SERVER_CHUNKSTALL_MAX", "-5");
     c = server_chunkstall::from_env();
     CHECK(!c.on && c.max_rows == 0);
-    setenv("LLAMA_SERVER_CHUNKSTALL", "0", 1);
+    set_env("LLAMA_SERVER_CHUNKSTALL", "0");
     CHECK(!server_chunkstall::from_env().on);
-    unsetenv("LLAMA_SERVER_CHUNKSTALL");
-    unsetenv("LLAMA_SERVER_CHUNKSTALL_MAX");
-    unsetenv("LLAMA_SERVER_CHUNKSTALL_MIN");
-    unsetenv("LLAMA_SERVER_CHUNKSTALL_TARGET_MS");
-    unsetenv("LLAMA_SERVER_CHUNKSTALL_RESTORED");
+    set_env("LLAMA_SERVER_CHUNKSTALL", nullptr);
+    set_env("LLAMA_SERVER_CHUNKSTALL_MAX", nullptr);
+    set_env("LLAMA_SERVER_CHUNKSTALL_MIN", nullptr);
+    set_env("LLAMA_SERVER_CHUNKSTALL_TARGET_MS", nullptr);
+    set_env("LLAMA_SERVER_CHUNKSTALL_RESTORED", nullptr);
 }
 
 static void test_pick() {
