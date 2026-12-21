@@ -132,7 +132,7 @@ static void hc_free_entry(hc_entry * e) {
 
 } // namespace
 
-bool ggml_cuda_hotcold_head_touches(const ggml_tensor * node) {
+static bool hc_touches(const ggml_tensor * node) {
     if (!g_ggml_cuda_hotcold_head_on || node == nullptr) {
         return false;
     }
@@ -145,6 +145,10 @@ bool ggml_cuda_hotcold_head_touches(const ggml_tensor * node) {
         }
     }
     return false;
+}
+
+bool ggml_cuda_hotcold_head_touches(const ggml_tensor * node) {
+    return ggml_cuda_outcold_touches(node) || hc_touches(node);
 }
 
 ggml_cuda_hotcold_stats ggml_cuda_hotcold_head_get_stats() {
@@ -1508,9 +1512,12 @@ static void hc_forward_full(
 } // namespace
 
 bool ggml_cuda_hotcold_head_forward(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
+    if (g_ggml_cuda_outcold_on && ggml_cuda_outcold_forward(ctx, dst)) {
+        return true;
+    }
     const hc_entry * e = dst->op == GGML_OP_MUL_MAT ? hc_find(dst->src[0]) : nullptr;
     if (e == nullptr) {
-        if (ggml_cuda_hotcold_head_touches(dst)) {
+        if (hc_touches(dst)) {
             GGML_ABORT("hotcold_head: %s (%s) reads the split hot/cold output head; only MUL_MAT is supported",
                        dst->name, ggml_op_name(dst->op));
         }
@@ -2043,6 +2050,11 @@ bool ggml_cuda_hotcold_head_map_ids(
         int               * mode_out) {
     const hc_entry * e = hc_find(t);
     if (e == nullptr) {
+        // [OUTCOLD] mode 3: every physical row is an intact AI8H row, only permuted
+        if (ggml_cuda_outcold_map_ids(t, orig_ids, n_ids, out_rows, n_hot_out)) {
+            if (mode_out) *mode_out = 3;
+            return true;
+        }
         return false;
     }
     if (n_hot_out) *n_hot_out = e->N_hot;

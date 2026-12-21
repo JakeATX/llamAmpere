@@ -242,6 +242,8 @@ llama_build_and_test(test-d1-rescore.cpp LABEL "turbo")
 llama_build_and_test(test-head2.cpp) # [HEAD2] CPU reference of the exact two-stage head (optional args: model.gguf rows)
 llama_build_and_test(test-hotcold-head.cpp) # [Q4-HOTCOLD-HEAD] split hot/cold AI65NL+OUTCOLD bounds, permutation, & CUDA parity
 target_include_directories(test-hotcold-head PRIVATE ${PROJECT_SOURCE_DIR}/ggml/src)
+llama_build_and_test(test-outcold.cpp) # [OUTCOLD] hot/cold AI8H head: layout, codec, permutation, bounds, e2e exactness (pure, no model)
+target_include_directories(test-outcold PRIVATE ${PROJECT_SOURCE_DIR}/ggml/src)
 llama_build_and_test(test-head-tiers.cpp) # [HEADTIERS] tiered output head == single head on CPU (pure, no model)
 llama_build_and_test(test-moe-kvtail.cpp) # [ING-S1] LLAMA_MOE_KVTAIL tail-slot accounting and give-back order (pure, no model)
 llama_build_and_test(test-moe-copy-dense.cpp) # [GS12] dense penalty table for expert copy coalescing: parser, run planner, byte equality (pure, no model)

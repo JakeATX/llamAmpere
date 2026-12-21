@@ -14815,6 +14815,7 @@ static bool ggml_cuda_ai8h_group_member(const ggml_tensor * n) {
     const ggml_tensor * w = n->src[0];
     // type test first: the env lookup is only reached for AI8H weights
     return w->type == GGML_TYPE_AI8H && ggml_cuda_ai8h_group_enabled() &&
+           !(ggml_cuda_hotcold_head_active() && ggml_cuda_hotcold_head_touches(n)) &&
            w->op == GGML_OP_NONE && w->ne[2] == 1 && w->ne[3] == 1 &&
            w->ne[0] > 0 && w->ne[0] % 128 == 0 && w->ne[1] >= 16 && w->ne[1] % 16 == 0 &&
            n->src[1]->type == GGML_TYPE_F32 && n->type == GGML_TYPE_F32 && ggml_get_op_params_i32(n, 1) == 0;
@@ -29414,6 +29415,27 @@ static void * ggml_backend_cuda_reg_get_proc_address(ggml_backend_reg_t reg, con
     }
     if (strcmp(name, "ggml_backend_cuda_hotcold_head_release") == 0) {
         return (void *) ggml_cuda_hotcold_head_release;
+    }
+    // [OUTCOLD] GGML_CUDA_OUTCOLD (default off): usage-ranked hot/cold AI8H head with exact rescoring
+    if (strcmp(name, "ggml_backend_cuda_outcold_prepare") == 0) {
+        return (void *) +[](ggml_tensor * t, const int32_t * hot_ids, int64_t n_ids, int64_t n_hot, int bits, float z, float L,
+                int topk_stats, int cmax, int verify) -> bool {
+            if (t == nullptr || t->buffer == nullptr || t->buffer->buft == nullptr ||
+                    t->buffer->buft->iface.alloc_buffer != ggml_backend_cuda_buffer_type_alloc_buffer) {
+                GGML_LOG_WARN("[OUTCOLD] %s not prepared: the head is not in a plain CUDA buffer\n", t ? t->name : "(null)");
+                return false;
+            }
+            const int device = ((ggml_backend_cuda_buffer_type_context *) t->buffer->buft->context)->device;
+            if (device < 0 || device >= ggml_backend_cuda_get_device_count()) {
+                return false;
+            }
+            ggml_cuda_outcold_params p;
+            p.bits = bits; p.z = z; p.L = L; p.topk_stats = topk_stats; p.cmax = cmax; p.verify = verify;
+            return ggml_cuda_outcold_prepare(t, device, hot_ids, n_ids, n_hot, p);
+        };
+    }
+    if (strcmp(name, "ggml_backend_cuda_outcold_release") == 0) {
+        return (void *) ggml_cuda_outcold_release;
     }
     if (strcmp(name, "ggml_backend_cuda_hotcold_head_map_ids") == 0) {
         return (void *) ggml_cuda_hotcold_head_map_ids;
