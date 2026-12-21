@@ -4,6 +4,7 @@
 #include <thread>
 #include "base64.hpp"
 #include "server-chat.h"
+#include "server-keepthink.h"
 #include "server-eval-cache.h"
 #include "server-numerics-probe.h"
 #include "server-prefix-borrow.h"
@@ -5513,6 +5514,11 @@ private:
                 if (slot_ctx_share_budget > 0) {
                     slot_ctx_share_update();
                 }
+                if (server_keepthink_enabled()) {
+                    if (server_slot * s = get_slot_by_id(id_slot)) {
+                        keepthink_revalidate(*s); // [KEEPTHINK] the task may have rewritten the slot's tokens
+                    }
+                }
                 if (callback_slot_state) {
                     if (server_slot * s = get_slot_by_id(id_slot)) {
                         const llama_tokens toks = s->prompt.tokens.get_text_tokens();
@@ -8125,8 +8131,82 @@ private:
         queue_results.send(std::move(res));
     }
 
+    // [KEEPTHINK] global slot id, as in the results (replica offset)
+    int keepthink_slot_id(const server_slot & slot) const {
+        return replica_id >= 0 ? (slot_id_offset + slot.id) : slot.id;
+    }
+
+    // [KEEPTHINK] remember where this reply's generation sits in the slot cache; the HTTP side attaches the text
+    void keepthink_record(server_slot & slot) {
+        if (!slot.task || slot.prompt.tokens.has_media() ||
+                (slot.task->params.res_type != TASK_RESPONSE_TYPE_OAI_CHAT &&
+                 slot.task->params.res_type != TASK_RESPONSE_TYPE_OAI_RESP &&
+                 slot.task->params.res_type != TASK_RESPONSE_TYPE_ANTHROPIC)) {
+            return;
+        }
+        const auto & cache     = slot.prompt.tokens;
+        const int64_t gen_start = slot.task->n_tokens();
+        // slot.generated keeps one id per emitted piece (generated_tokens is filled only for return_tokens)
+        llama_tokens head;
+        for (const llama_token t : slot.generated.tokens) {
+            if (head.size() >= KEEPTHINK_HEAD) {
+                break;
+            }
+            if (t != LLAMA_TOKEN_NULL) {
+                head.push_back(t);
+            }
+        }
+        const size_t n_head = head.size();
+        if (slot.truncated || n_head < 2 || gen_start <= 0 || (size_t) gen_start + n_head > cache.size()) {
+            SLT_DBG(slot, "[KEEPTHINK] reply too short or not in the cache (%zu head tokens), not recorded\n", n_head);
+            return;
+        }
+        for (size_t j = 0; j < n_head; ++j) {
+            if (cache[(size_t) gen_start + j] != head[j]) {
+                SLT_DBG(slot, "[KEEPTHINK] generation not at the prompt end of the cache (token %zu), not recorded\n", j);
+                return;
+            }
+        }
+        uint64_t h = keepthink_hash(nullptr, 0);
+        for (int64_t i = 0; i < gen_start; ++i) {
+            const llama_token t = cache[(size_t) i];
+            h = keepthink_hash(&t, 1, h);
+        }
+        server_keepthink_store().record(keepthink_slot_id(slot), slot.task->id, slot.n_ctx, gen_start, h, std::move(head));
+    }
+
+    // [KEEPTHINK] drop the slot's entries its cache no longer holds
+    void keepthink_revalidate(const server_slot & slot) {
+        const auto & cache = slot.prompt.tokens;
+        const size_t n_drop = server_keepthink_store().revalidate(keepthink_slot_id(slot), cache.size(),
+                                                                   [&](size_t i) { return cache[i]; });
+        if (n_drop > 0) {
+            SLT_DBG(slot, "[KEEPTHINK] %zu reasoning entries no longer in the slot cache\n", n_drop);
+        }
+    }
+
+    // [KEEPTHINK] the line tests grep: reasoning put back, and what it saved against the stripped prompt
+    void keepthink_engage_log(const server_slot & slot, int32_t n_past) {
+        static std::atomic<bool> first{true};
+        const auto & p = slot.task->params;
+        if (first.exchange(false)) {
+            SRV_WRN("%s", "[KEEPTHINK] ENGAGED: earlier reasoning re-inserted (LLAMA_SERVER_KEEP_THINKING=1)\n");
+        }
+        // the stripped prompt leaves the cache where it first differs from this one: it could reuse at most n_diverge
+        const int32_t n_saved = std::max<int32_t>(0, n_past - p.keepthink_n_diverge);
+        const bool    hit     = n_past > p.keepthink_n_diverge;
+        SLT_INF(slot, "[KEEPTHINK] engage: re-inserted %d replies (+%d tokens, prompt %d -> %d), cache reuse n_past = %d, "
+                "stripped prompt would reuse <= %d: prefill saved >= %d tokens, prefill now %d tokens%s%s\n",
+                p.keepthink_n_reinserted, p.keepthink_n_added, p.keepthink_n_without, slot.task->n_tokens(), n_past,
+                p.keepthink_n_diverge, n_saved, slot.task->n_tokens() - n_past, hit ? "" : " (MISS: cache did not hold it)",
+                (p.keepthink_id_slot >= 0 && p.keepthink_id_slot != keepthink_slot_id(slot)) ? " (other slot)" : "");
+    }
+
     void send_final_response(server_slot & slot) {
         slot.draft_vocab_observe_generated();
+        if (server_keepthink_enabled()) {
+            keepthink_record(slot); // [KEEPTHINK] before the result takes the generated text
+        }
 
         auto res = std::make_unique<server_task_result_cmpl_final>();
 
@@ -10190,6 +10270,9 @@ private:
                     res->n_tokens = slot->prompt.tokens.size();
                     res->n_bytes  = nread;
                     res->t_ms     = t_restore_ms;
+                    if (server_keepthink_enabled()) {
+                        keepthink_revalidate(*slot); // [KEEPTHINK] restored tokens replace the cache
+                    }
                     if (callback_slot_state) {
                         const llama_tokens restored_toks = slot->prompt.tokens.get_text_tokens();
                         callback_slot_state(replica_id, slot->id, false, &restored_toks, slot->t_last_used);
@@ -10217,6 +10300,9 @@ private:
                     const size_t n_erased = slot->prompt.tokens.size();
 
                     slot->prompt_clear();
+                    if (server_keepthink_enabled()) {
+                        keepthink_revalidate(*slot); // [KEEPTHINK]
+                    }
 
                     if (callback_slot_state) {
                         const llama_tokens empty_toks;
@@ -12134,6 +12220,10 @@ private:
                         slot.stats.n_prompt_processed = 0;
 
                         metrics.add_prompt_cached(n_past);
+
+                        if (slot.task->params.keepthink_n_reinserted > 0) { // [KEEPTHINK]
+                            keepthink_engage_log(slot, n_past);
+                        }
 
                         slot.prompt.tokens.keep_first(n_past);
 
@@ -16524,6 +16614,14 @@ std::unique_ptr<server_res_generator> server_routes::handle_completions_impl(
             task.apply_chat_session(chat_session);
             if (server_ckpt_fureuse_on()) {
                 task.params.fureuse_turn_start = server_fureuse_turn_start(data); // [FUREUSE]
+            }
+            if (server_keepthink_enabled() && data.contains("__keepthink") && data.at("__keepthink").is_object()) {
+                const json & kt = data.at("__keepthink"); // [KEEPTHINK] set by oaicompat_chat_params_parse only
+                task.params.keepthink_n_reinserted = json_value(kt, "n_reinserted", 0);
+                task.params.keepthink_n_added      = json_value(kt, "n_tokens_added", 0);
+                task.params.keepthink_n_without    = json_value(kt, "n_tokens_without", 0);
+                task.params.keepthink_n_diverge    = json_value(kt, "n_diverge", 0);
+                task.params.keepthink_id_slot      = json_value(kt, "id_slot", -1);
             }
 
             task.id_slot = local_id_slot;

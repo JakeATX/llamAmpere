@@ -8,6 +8,7 @@
 #include "base64.hpp"
 
 #include "server-common.h"
+#include "server-keepthink.h"
 
 #include <cpp-httplib/httplib.h>
 
@@ -2007,6 +2008,59 @@ json oaicompat_chat_params_parse(
 
     inputs.force_pure_content = opt.force_pure_content;
 
+    // [KEEPTHINK] LLAMA_SERVER_KEEP_THINKING=1: put back the reasoning a slot still holds for replies sent without it
+    json keepthink_info;
+    if (server_keepthink_enabled() && opt.use_jinja && vocab != nullptr && out_files.empty()) {
+        const bool body_off = body.contains("keep_thinking") && body.at("keep_thinking").is_boolean() &&
+                              !body.at("keep_thinking").get<bool>();
+        if (keepthink_client_opted_out(inputs.chat_template_kwargs, body_off)) {
+            LOG_DBG("[KEEPTHINK] skipped: the client asked for earlier reasoning to be dropped\n");
+        } else {
+            const auto t0 = std::chrono::steady_clock::now();
+            const int n_predict = json_value(body, "n_predict",
+                                  json_value(body, "max_completion_tokens", json_value(body, "max_tokens", -1)));
+            common_chat_templates_inputs probe = inputs;
+            auto render = [&](const std::vector<common_chat_msg> & msgs, const std::map<std::string, std::string> & kw) {
+                probe.messages             = msgs;
+                probe.chat_template_kwargs = kw;
+                return common_chat_templates_apply(opt.tmpls.get(), probe).prompt.str();
+            };
+            auto tokenize = [&](const std::string & s) { return common_tokenize(vocab, s, true, true); };
+            keepthink_result kt;
+            try {
+                kt = keepthink_apply(inputs.messages, inputs.chat_template_kwargs,
+                                     common_chat_templates_source(opt.tmpls.get()), n_predict,
+                                     server_keepthink_store(), render, tokenize);
+            } catch (const std::exception & e) {
+                kt     = keepthink_result();
+                kt.why = std::string("render failed: ") + e.what(); // messages untouched: they change only at the end
+            }
+            const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+            const auto & st = kt.st;
+            if (kt.engaged) {
+                LOG_INF("[KEEPTHINK] re-insert %d of %d replies without reasoning (+%d tokens: prompt %d -> %d, "
+                        "first change at token %d, slot %d); skipped: missing %d, ambiguous %d, other slot %d, order %d, "
+                        "prefix %d, n_ctx %d (%d tokens); %.1f ms\n",
+                        kt.n_reinserted, st.n_candidates, kt.n_tokens_with - kt.n_tokens_without, kt.n_tokens_without,
+                        kt.n_tokens_with, kt.n_diverge, kt.id_slot, st.n_missing, st.n_ambiguous, st.n_other_slot,
+                        st.n_order, st.n_prefix, st.n_dropped_ctx, st.n_tokens_dropped_ctx, ms);
+                keepthink_info = {
+                    { "n_reinserted",     kt.n_reinserted },
+                    { "n_tokens_added",   kt.n_tokens_with - kt.n_tokens_without },
+                    { "n_tokens_without", kt.n_tokens_without },
+                    { "n_diverge",        kt.n_diverge },
+                    { "id_slot",          kt.id_slot },
+                    { "n_dropped_ctx",    st.n_dropped_ctx },
+                };
+            } else if (st.n_candidates > 0) {
+                LOG_INF("[KEEPTHINK] not re-inserted (%s): %d replies without reasoning; missing %d, ambiguous %d, "
+                        "other slot %d, order %d, prefix %d, n_ctx %d; %.1f ms\n",
+                        kt.why.c_str(), st.n_candidates, st.n_missing, st.n_ambiguous, st.n_other_slot, st.n_order,
+                        st.n_prefix, st.n_dropped_ctx, ms);
+            }
+        }
+    }
+
     // Apply chat template to the list of messages
     common_chat_session_params session_params;
     session_params.echo = json_value(body, "echo", false);
@@ -2049,6 +2103,12 @@ json oaicompat_chat_params_parse(
         // Exception: if "n_predict" is present, we overwrite the value specified earlier by "max_tokens"
         if (!llama_params.contains(item.key()) || item.key() == "n_predict") {
             llama_params[item.key()] = item.value();
+        }
+    }
+    if (server_keepthink_enabled()) {
+        llama_params.erase("__keepthink"); // never taken from the client
+        if (!keepthink_info.is_null()) {
+            llama_params["__keepthink"] = keepthink_info;
         }
     }
     // Forward Anthropic output_config.effort / chat_template_kwargs.reasoning_effort for loop-adapter scaling

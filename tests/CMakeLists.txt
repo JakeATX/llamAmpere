@@ -332,6 +332,15 @@ if (NOT WIN32 OR NOT BUILD_SHARED_LIBS)
     llama_build_and_test(test-server-tfsrv.cpp) # --heat-gate (#236) + receipt (#230) unit tests
     target_include_directories(test-server-tfsrv PRIVATE ${PROJECT_SOURCE_DIR}/tools/server)
     target_link_libraries(test-server-tfsrv PRIVATE server-context)
+    # KEEPTHINK: re-insert of cached reasoning (LLAMA_SERVER_KEEP_THINKING), once on and once off (separate process)
+    llama_build_and_test(test-server-keepthink.cpp  LABEL behavior  WORKING_DIRECTORY ${PROJECT_SOURCE_DIR}
+                         ARGS ${PROJECT_SOURCE_DIR}/models/ggml-vocab-qwen35.gguf)
+    target_include_directories(test-server-keepthink PRIVATE ${PROJECT_SOURCE_DIR}/tools/server)
+    target_link_libraries(test-server-keepthink PRIVATE server-context)
+    llama_test(test-server-keepthink  NAME test-server-keepthink-off  LABEL behavior  WORKING_DIRECTORY ${PROJECT_SOURCE_DIR}
+               ARGS ${PROJECT_SOURCE_DIR}/models/ggml-vocab-qwen35.gguf)
+    set_property(TEST test-server-keepthink     PROPERTY ENVIRONMENT "LLAMA_SERVER_KEEP_THINKING=1")
+    set_property(TEST test-server-keepthink-off PROPERTY ENVIRONMENT "LLAMA_SERVER_KEEP_THINKING=0")
     llama_build_and_test(test-server-sortkeys.cpp) # SORTKEYS tool schema key sort
     target_include_directories(test-server-sortkeys PRIVATE ${PROJECT_SOURCE_DIR}/tools/server)
     target_link_libraries(test-server-sortkeys PRIVATE server-context)
