@@ -295,6 +295,12 @@ struct llama_moe_cache::impl {
 
     // LLAMA_MOE_CACHE_TRACE: the selected experts of each slot lookup, for a simulator of the cache
     FILE * trace = nullptr;
+    // fork (EXPTRACE-REPLAY): LLAMA_MOE_CACHE_TRACE_SCORES=<file> (needs the trace, off by default): one record per trace record
+    // with the router selection scores of a lookup of <= 8 rows (the argsort input, kept alive by the graph), for an offline
+    // replay of the decode router bias (LLAMA_MOE_CACHE_PRIOR_BONUS); nullptr when unset
+    FILE * trace_scores = nullptr;
+    size_t trace_scores_n = 0, trace_scores_miss = 0; // records with scores, small lookups without (no reachable argsort input)
+    std::vector<float> trace_scores_buf;
 
     // fork (#130, RAMLOCK): LLAMA_MOE_RAM_LOCK_GIB, nullptr when unset (see llama-moe-ramlock.h)
     std::unique_ptr<llama_moe_ramlock> ramlock;
@@ -1467,6 +1473,26 @@ struct llama_moe_cache::impl {
                 throw std::runtime_error(std::string("failed to open the MoE cache trace ") + path);
             }
             write_trace_header(split_sum);
+            if (const char * sp = getenv("LLAMA_MOE_CACHE_TRACE_SCORES"); sp != nullptr && *sp != '\0') {
+                if (prior_on) {
+                    // the argsort input would carry the bias: a replay needs the unbiased scores
+                    LLAMA_LOG_WARN("%s: [EXPTRACE] LLAMA_MOE_CACHE_TRACE_SCORES ignored with LLAMA_MOE_CACHE_PRIOR_BONUS / _RAM_BONUS on "
+                            "(record the scores without the router prior)\n", __func__);
+                } else {
+                    trace_scores = fopen(sp, "wb");
+                    if (trace_scores == nullptr) {
+                        fclose(trace); // the dtor does not run for a throwing ctor
+                        trace = nullptr;
+                        throw std::runtime_error(std::string("failed to open the MoE cache score trace ") + sp);
+                    }
+                    const uint32_t n_layer_u = (uint32_t) layers.size();
+                    fwrite("MCS1", 1, 4, trace_scores);
+                    fwrite(&n_layer_u, sizeof(n_layer_u), 1, trace_scores);
+                    LLAMA_LOG_WARN("%s: [EXPTRACE] router selection scores of <= 8-row lookups -> %s (one record per trace record)\n", __func__, sp);
+                }
+            }
+        } else if (const char * sp = getenv("LLAMA_MOE_CACHE_TRACE_SCORES"); sp != nullptr && *sp != '\0' && !no_alloc) {
+            LLAMA_LOG_WARN("%s: [EXPTRACE] LLAMA_MOE_CACHE_TRACE_SCORES needs LLAMA_MOE_CACHE_TRACE: off\n", __func__);
         }
         std::vector<size_t> n_tensors(devices.size(), 0);
         size_t n_tensors_host = 0;
@@ -4169,6 +4195,40 @@ struct llama_moe_cache::impl {
         fwrite(ids.data(), sizeof(int32_t), ids.size(), trace);
     }
 
+    // fork (EXPTRACE-REPLAY) score record: i32 layer, rows, scores per row (0 = none), then rows*scores f32. sel = the lookup's
+    // ids (copy()); the scores are the input of the argsort/top-k the ids come from, read only when the graph marked it an
+    // output (llm_graph_context::build_moe_ffn does with the score trace on), so its memory still holds this compute's values.
+    void write_trace_scores(int32_t il, const ggml_tensor * sel, int64_t n_tok) {
+        const ggml_tensor * src = nullptr;
+        if (sel != nullptr && n_tok >= 1 && n_tok <= 8) {
+            const ggml_tensor * t = sel->src[0];
+            for (int hop = 0; t != nullptr && hop < 8; ++hop) {
+                if (t->op == GGML_OP_ARGSORT || t->op == GGML_OP_TOP_K) {
+                    src = t->src[0];
+                    break;
+                }
+                if (t->op != GGML_OP_VIEW && t->op != GGML_OP_RESHAPE && t->op != GGML_OP_CONT && t->op != GGML_OP_CPY) {
+                    break;
+                }
+                t = t->src[0];
+            }
+            if (src != nullptr && (src->type != GGML_TYPE_F32 || src->ne[1] != n_tok || src->ne[2] != 1 || src->ne[3] != 1 ||
+                    !ggml_is_contiguous(src) || !(src->flags & GGML_TENSOR_FLAG_OUTPUT) || src->buffer == nullptr || src->data == nullptr)) {
+                src = nullptr;
+            }
+            trace_scores_miss += src == nullptr ? 1 : 0;
+        }
+        const int32_t n_sc = src != nullptr ? (int32_t) src->ne[0] : 0;
+        const int32_t rec[3] = { il, (int32_t) n_tok, n_sc };
+        fwrite(rec, sizeof(int32_t), 3, trace_scores);
+        if (src != nullptr) {
+            trace_scores_buf.resize((size_t) n_sc * (size_t) n_tok);
+            ggml_backend_tensor_get(src, trace_scores_buf.data(), 0, trace_scores_buf.size() * sizeof(float));
+            fwrite(trace_scores_buf.data(), sizeof(float), trace_scores_buf.size(), trace_scores);
+            trace_scores_n++;
+        }
+    }
+
     ~impl() {
         // Stop every ONEGRAPH worker before tearing down shared pins, staging buffers, banks, or logging final stats.
         og_devs.clear();
@@ -4212,6 +4272,11 @@ struct llama_moe_cache::impl {
         }
         if (trace != nullptr) {
             fclose(trace);
+        }
+        if (trace_scores != nullptr) {
+            LLAMA_LOG_WARN("llama_moe_cache: [EXPTRACE] %zu score records written, %zu lookups of <= 8 rows without reachable scores\n",
+                    trace_scores_n, trace_scores_miss);
+            fclose(trace_scores);
         }
     }
 
@@ -4454,6 +4519,9 @@ struct llama_moe_cache::impl {
 
         if (trace != nullptr) {
             write_trace(il, n_used);
+            if (trace_scores != nullptr) {
+                write_trace_scores(il, sel, n_tok);
+            }
         }
         if (ramlock) {
             ramlock->observe(ci, ids.data(), ids.size());
@@ -4855,6 +4923,9 @@ struct llama_moe_cache::impl {
         }
         if (trace != nullptr) {
             write_trace(il, n_used);
+            if (trace_scores != nullptr) {
+                write_trace_scores(il, nullptr, n_tok); // EP2: no scores (an empty record keeps the files aligned)
+            }
         }
         if (ramlock) {
             ramlock->observe(ci, ids.data(), ids.size());
@@ -7292,6 +7363,10 @@ void llama_moe_cache::og_prepare() {
 
 void llama_moe_cache::calibrate(int32_t n_threads, int32_t n_threads_batch) {
     pimpl->calibrate(n_threads, n_threads_batch);
+}
+
+bool llama_moe_cache::trace_scores_enabled() const {
+    return pimpl->trace_scores != nullptr;
 }
 
 bool llama_moe_cache::ssd_skip_enabled() const {

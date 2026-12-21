@@ -16,6 +16,9 @@ if (EMSCRIPTEN)
 else()
     add_subdirectory(kld-depth)
     add_subdirectory(m5)             # [M5-ENC] llama-m5-trace
+    if (NOT WIN32 OR NOT BUILD_SHARED_LIBS) # [EXPTRACE-REPLAY] llama-moe-cache-replay (MCT1 trace policy replay)
+        add_subdirectory(moe-cache-replay)  # uses libllama internals llama.dll does not export (as the internal-header tests)
+    endif()
     add_subdirectory(loop-anchors)   # LOOPQ4: loop trainer anchors from the shipped runtime
     add_subdirectory(batched-bench)
     add_subdirectory(gguf-split)
